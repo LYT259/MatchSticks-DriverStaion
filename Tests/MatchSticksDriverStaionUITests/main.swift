@@ -69,6 +69,13 @@ struct UIStateTests {
             exit(failures.isEmpty ? 0 : 1)
         }
 
+        if CommandLine.arguments.contains("--room-only") {
+            practiceRoomTests(check)
+            print("MatchSticks Driver Station practice room state: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
         let model = DSModel()
         check(model.uiStatus == "未连接机器人", "initial status explains missing connection")
         check(!model.canEnable, "offline enable stays unavailable")
@@ -484,6 +491,7 @@ struct UIStateTests {
         appLifecycleTests(check)
         practiceProgressTests(check)
         practiceCountdownSpeechTests(check)
+        practiceRoomTests(check)
         macHardwareMonitoringTests(check)
         macHardwareInterfaceTests(check)
         audioOutputMuteTests(check)
