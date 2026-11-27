@@ -2,7 +2,7 @@
 //
 // 轴序样本锚定 2026-11-18 真机实测（XInputAxisOrder.swift 头注）：
 // 冰原狼 4 USB（自报 045E:028E）经归一后 usage 序 [X, Y, Z, Rz, Rx, Ry] =
-// [左X, 左Y(上=-1), LT, RT, 右X, 右Y(上=-1)]。按键号按公开惯例落种子，待实测核对。
+// [左X, 左Y(上=-1), LT, RT, 右X, 右Y(上=-1)]。普通按键号已于 2026-11-27 核对实物描述符与错位现象。
 
 import Foundation
 import DSCore
@@ -136,22 +136,26 @@ func gamepadProfileDirewolfStateTests() {
         name: "Xbox 360 Controller", vendorID: 0x045E, productID: 0x028E,
         axes: [0.6, -0.8, 0.0, 1.0, -0.4, 0.9],
         axisUsages: direwolfUsages,
-        buttons: (1 << 0) | (1 << 4) | (1 << 8) | (1 << 9),  // A(1) LB(5) Guide(9) L3(10)
+        buttons: (1 << 0) | (1 << 4) | (1 << 10) | (1 << 6),  // A(1) LB(5) Guide(11) L3(7)
         povs: [45], mode: .xinput, polarity: GamepadStickPolarity(xRightIsNegative: false, yUpIsNegative: true))
     let s = layout.state(for: sample)
 
     check(s.leftStick.x == 0.6, "左摇杆 X 取自 usage X（得到 \(s.leftStick.x)）")
     check(s.leftStick.yUp == 0.8, "左摇杆 Y 上=-1 翻转为 yUp=+0.8（得到 \(s.leftStick.yUp)）")
-    check(s.leftStick.pressed, "L3=按键10 → 左摇杆按下")
-    check(s.rightStick.x == -0.4, "右摇杆 X 取自 Rx（usage 重排后仍在位）")
-    check(s.rightStick.yUp == -0.9, "右摇杆 Y 上=-1 → yUp=-0.9（下）")
+    check(s.leftStick.pressed, "L3=按键7 → 左摇杆按下")
+    let rightMagnitude = sqrt(0.4 * 0.4 + 0.9 * 0.9)
+    let rightScale = Float((rightMagnitude - 0.03) / ((1 - 0.03) * rightMagnitude))
+    check(abs(s.rightStick.x - (-0.4 * rightScale)) < 1e-6,
+          "右摇杆 X 取自 Rx，并随径向中心校准保持原方向（得到 \(s.rightStick.x)）")
+    check(abs(s.rightStick.yUp - (-0.9 * rightScale)) < 1e-6,
+          "右摇杆 Y 上=-1，校准后仍向下且保留满量程（得到 \(s.rightStick.yUp)）")
     check(abs((s.triggerL.depth ?? -1) - 0.5) < 1e-6, "LT 归一 0 → 深度 0.5（得到 \(String(describing: s.triggerL.depth))）")
     check(abs((s.triggerR.depth ?? -1) - 1.0) < 1e-6, "RT 归一 +1 → 深度 1.0")
     check(s.triggerL.pressed, "LT 深度 0.5 → 按压态")
     check(s.face[.south] == true, "按键1 → A（南）")
     check(s.face[.north] == false && s.face[.east] == false && s.face[.west] == false, "其余面键未按下")
     check(s.shoulderL && !s.shoulderR, "按键5 → LB")
-    check(s.guide, "按键9 → Guide")
+    check(s.guide, "按键11 → Guide")
     check(s.dpad == [.up, .right], "POV 45° → 上+右")
     check(s.unmapped.isEmpty, "全部已映射按键，无未映射")
 
@@ -165,12 +169,12 @@ func gamepadProfileDirewolfStateTests() {
     check(neutral.dpad.isEmpty, "中立无方向")
     check(neutral.unmapped.isEmpty, "中立无未映射")
 
-    // 未映射自揭示：按键 15（映射表外）按下必须浮出
+    // 未映射自揭示：按键 64（映射表外）按下必须浮出
     let withExtra = layout.state(for: GamepadSample(
         name: "Xbox 360 Controller", vendorID: 0x045E, productID: 0x028E,
         axes: [0, 0, -1, -1, 0, 0], axisUsages: direwolfUsages,
-        buttons: 1 << 14, povs: [-1], mode: .xinput, polarity: GamepadStickPolarity(xRightIsNegative: false, yUpIsNegative: true)))
-    check(withExtra.unmapped == [15], "按键 15 落入未映射（得到 \(withExtra.unmapped)）")
+        buttons: 1 << 63, povs: [-1], mode: .xinput, polarity: GamepadStickPolarity(xRightIsNegative: false, yUpIsNegative: true)))
+    check(withExtra.unmapped == [64], "按键 64 落入未映射（得到 \(withExtra.unmapped)）")
 
     // POV 其余方向
     func povDirections(_ angle: Int16) -> Set<GamepadDirection> {
@@ -182,6 +186,77 @@ func gamepadProfileDirewolfStateTests() {
     check(povDirections(180) == [.down], "POV 180° → 下")
     check(povDirections(225) == [.down, .left], "POV 225° → 下+左")
     check(povDirections(315) == [.up, .left], "POV 315° → 上+左")
+}
+
+func gamepadProfileDirewolfPhysicalInputTests() {
+    let layout = direwolfLayout()
+    func state(button: Int) -> GamepadElementState {
+        layout.state(for: GamepadSample(
+            name: "Flydigi Direwolf 4", vendorID: 0x045E, productID: 0x028E,
+            axes: [0, 0, -1, -1, 0, 0], axisUsages: direwolfUsages,
+            buttons: 1 << UInt64(button - 1), povs: [], mode: .xinput,
+            polarity: GamepadStickPolarity(xRightIsNegative: false, yUpIsNegative: true)))
+    }
+
+    let central: [(number: Int, name: String, matches: (GamepadElementState) -> Bool)] = [
+        (7, "左摇杆下压", { $0.leftStick.pressed }),
+        (8, "右摇杆下压", { $0.rightStick.pressed }),
+        (9, "Logo 右侧 Start", { $0.start }),
+        (10, "Logo 左侧 Back", { $0.back }),
+        (11, "Logo / Guide", { $0.guide }),
+    ]
+    for item in central {
+        let s = state(button: item.number)
+        let selected = [s.leftStick.pressed, s.rightStick.pressed, s.start, s.back, s.guide]
+        check(item.matches(s) && selected.filter { $0 }.count == 1,
+              "冰原狼真机按键 \(item.number) 只映射到\(item.name)，实际 \(selected)")
+        check(s.unmapped.isEmpty, "冰原狼真机按键 \(item.number) 不再是未映射")
+    }
+
+    let directions: [(number: Int, direction: GamepadDirection)] = [
+        (12, .up), (13, .down), (14, .left), (15, .right),
+    ]
+    for item in directions {
+        let s = state(button: item.number)
+        check(s.dpad == [item.direction],
+              "冰原狼方向键按钮 \(item.number) 只映射 \(item.direction)，实际 \(s.dpad)")
+        check(s.unmapped.isEmpty, "冰原狼方向键按钮 \(item.number) 不再是未映射")
+    }
+    let diagonal = layout.state(for: GamepadSample(
+        axes: [0, 0, -1, -1, 0, 0], axisUsages: direwolfUsages,
+        buttons: (1 << 11) | (1 << 14), povs: [], mode: .xinput))
+    check(diagonal.dpad == [.up, .right] && diagonal.unmapped.isEmpty,
+          "冰原狼按钮 12+15 同时按下显示上+右，实际 \(diagonal.dpad)")
+}
+
+func gamepadProfileDirewolfCalibrationTests() {
+    let layout = direwolfLayout()
+    func rightState(x: Float, y: Float) -> GamepadStickState {
+        layout.state(for: GamepadSample(
+            axes: [0, 0, -1, -1, x, y], axisUsages: direwolfUsages,
+            povs: [], mode: .xinput,
+            polarity: GamepadStickPolarity(xRightIsNegative: false, yUpIsNegative: true))).rightStick
+    }
+
+    for (x, y) in [(Float(0), Float(-0.02)), (0.029, 0), (-0.02, 0.02)] {
+        let state = rightState(x: x, y: y)
+        check(state.x == 0 && state.yUp == 0,
+              "冰原狼右摇杆中心 3% 内的偏移 (\(x), \(y)) 回中，实际 (\(state.x), \(state.yUp))")
+    }
+    let up = rightState(x: 0, y: -1)
+    let down = rightState(x: 0, y: 1)
+    let right = rightState(x: 1, y: 0)
+    let left = rightState(x: -1, y: 0)
+    check(up.yUp == 1 && down.yUp == -1 && right.x == 1 && left.x == -1,
+          "中心校准不改变右摇杆上下左右方向或满量程")
+    let outside = rightState(x: 0, y: -0.5)
+    check(outside.yUp > 0 && outside.yUp < 0.5,
+          "中心校准区外保留连续向上行程，实际 \(outside.yUp)")
+    let leftStick = layout.state(for: GamepadSample(
+        axes: [0, 0.02, -1, -1, 0, 0], axisUsages: direwolfUsages,
+        povs: [], mode: .xinput,
+        polarity: GamepadStickPolarity(xRightIsNegative: false, yUpIsNegative: true))).leftStick
+    check(leftStick.yUp == -0.02, "右摇杆校准不修改左摇杆或其他输入")
 }
 
 // MARK: F310（macOS 实际可见的 D 档：X/Y/Z/Rz 四轴、数字扳机、12 键）
