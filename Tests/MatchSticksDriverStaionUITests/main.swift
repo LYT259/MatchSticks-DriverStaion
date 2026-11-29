@@ -479,6 +479,7 @@ struct UIStateTests {
         miniDriverStationTests(check)
         localNetworkDiscoveryTests(check)
         updateChannelTests(check)
+        selectControlToggleTests(check)
         updateSchedulerTests(check)
         updateReachabilityTests(check)
         updateRequestRoutingTests(check)
@@ -1872,7 +1873,7 @@ struct UIStateTests {
             check(panel.contains("HStack(") && !panel.contains("VStack"),
                   "Launch Dashboard shares the Dashboard row's HStack instead of stacking below")
             if let controlStart = panel.range(of: "DSMultiSelectControl(")?.lowerBound,
-               let controlEnd = panel.range(of: ".frame(width: 460)")?.upperBound,
+               let controlEnd = panel.range(of: ".frame(minWidth: 160, maxWidth: 460)")?.upperBound,
                let launchStart = panel.range(of: "Button(tr(\"启动 Dashboard\"))")?.lowerBound {
                 check(controlStart < controlEnd && controlEnd <= launchStart &&
                       panel[controlEnd..<launchStart].allSatisfy(\.isWhitespace),
@@ -1880,12 +1881,64 @@ struct UIStateTests {
             } else {
                 check(false, "Dashboard control and Launch button can be located in the row")
             }
+            check(panel.contains(".lineLimit(1)") && panel.contains(".fixedSize()"),
+                  "Launch Dashboard stays one unwrapped line so a narrow row can never squeeze it into a vertical bar")
             check(panel.components(separatedBy: "DSSelectOption(value:").count - 1 == 1,
                   "Launch Dashboard is a separate button, not a fourth segment")
             check(panel.contains(".disabled(model.dashboardSelection.isEmpty)"),
                   "Launch Dashboard stays disabled for an empty selection")
         } else {
             check(false, "Dashboard panel source can be located")
+        }
+        // 行布局根因守卫：标题不能撑满剩余宽度。HStack 会把「撑满的标题」和可伸缩控件平分空间，
+        // 控件最多拿到行宽的一半——旧布局在主窗口最小宽度下就把启动按钮压成了 198pt 高的竖条。
+        if let rowStart = settingsSource.range(of: "private func settingsRow")?.lowerBound,
+           let rowEnd = settingsSource.range(of: "static let rowTitleFont")?.lowerBound {
+            let row = String(settingsSource[rowStart..<rowEnd])
+            check(row.contains("Spacer(minLength: 0)") && !row.contains(".frame(maxWidth: .infinity"),
+                  "settings rows keep the title at its own width and give the control first claim on the space")
+        } else {
+            check(false, "the settingsRow helper can be isolated")
+        }
+
+        // 设置页整页（真实离屏窗口）：Dashboard 行在宽窗、窄窗、甚至比主窗口最小宽度还窄时都保持一行高。
+        // 回归（旧布局实测）：内容区 843pt（主窗口最小宽度）时卡片高 198pt，启动按钮被压成一字一行。
+        let settingsModel = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.settings-row").defaults,
+                                    persistenceEnabled: false)
+        for settingsWidth in [843, 700, 560] {
+            guard let settings = windowRenderedBitmap(SettingsView(model: settingsModel)
+                .frame(width: CGFloat(settingsWidth), height: 1400)
+                .background(DSTheme.canvas),
+                width: settingsWidth, height: 1400) else {
+                check(false, "Settings renders a bitmap at \(settingsWidth) points wide")
+                continue
+            }
+            // 卡片左内边距处（x = 30）自上而下的白底区段 = 各分组卡片；第 3 块是 Dashboard。
+            guard let dashboardCard = whiteCardRuns(settings, x: 30).dropFirst(2).first else {
+                check(false, "the Dashboard card can be located at \(settingsWidth) points wide")
+                continue
+            }
+            check(dashboardCard.end - dashboardCard.start <= 64,
+                  "the Dashboard row stays one row high at \(settingsWidth) points wide (card is \(dashboardCard.end - dashboardCard.start) pt)")
+            // 主窗口最小宽度下，控件组合还要保持自然宽度（分段控件 460 + 间距 + 按钮），不被挤到右半边。
+            if settingsWidth == 843 {
+                let midY = (dashboardCard.start + dashboardCard.end) / 2
+                let borders = (141..<(settingsWidth - 24)).filter {
+                    colorNear(settings, x: $0, y: midY, hex: 0xDEDEE3, tolerance: 0.03)
+                }
+                if borders.count >= 3 {
+                    let trackLeft = borders.first!
+                    let buttonRight = borders.dropLast().last!
+                    let cardRight = borders.last!
+                    // 自然宽度 = 分段控件 460 + 间距 10 + 启动按钮（约 112）；留 10pt 余量给字体渲染差异。
+                    check(buttonRight - trackLeft >= 570,
+                          "the Dashboard control keeps its natural width at the minimum window width (\(buttonRight - trackLeft) pt)")
+                    check(abs((cardRight - buttonRight) - 16) <= 1,
+                          "Launch Dashboard ends one row inset from the card edge (gap \(cardRight - buttonRight) pt)")
+                } else {
+                    check(false, "the Dashboard track and Launch button borders can be measured at 843 points")
+                }
+            }
         }
         check(!settingsSource.contains("checkmark.square") && !settingsSource.contains("\"square\"") &&
               !controlsSource.contains("checkmark.square") && !controlsSource.contains("\"square\""),
@@ -2185,6 +2238,22 @@ private func colorDistance(_ bitmap: NSBitmapImageRep, x: Int, y: Int, hex: UInt
     let dg = Double(c.greenComponent) - expected.1
     let db = Double(c.blueComponent) - expected.2
     return (dr * dr + dg * dg + db * db).squareRoot()
+}
+
+/// 竖直扫描线 x 上自上而下的白底区段（浅色外观下设置页的分组卡片），忽略短于 8pt 的碎段。
+private func whiteCardRuns(_ bitmap: NSBitmapImageRep, x: Int) -> [(start: Int, end: Int)] {
+    var runs: [(start: Int, end: Int)] = []
+    var runStart: Int? = nil
+    func isWhite(_ y: Int) -> Bool {
+        guard let c = bitmap.colorAt(x: x, y: y) else { return false }
+        return c.redComponent > 0.985 && c.greenComponent > 0.985 && c.blueComponent > 0.985
+    }
+    for y in 0..<bitmap.pixelsHigh where y == 0 || isWhite(y - 1) != isWhite(y) {
+        if isWhite(y) { runStart = y }
+        else if let start = runStart, y - start >= 8 { runs.append((start, y - 1)) }
+    }
+    if let start = runStart, bitmap.pixelsHigh - start >= 8 { runs.append((start, bitmap.pixelsHigh - 1)) }
+    return runs
 }
 
 /// 时间线轨道行：同一行里同时出现深蓝 / 红 / 蓝 / 黄四种区段填充色（滑杆行最多只有一种色调）。

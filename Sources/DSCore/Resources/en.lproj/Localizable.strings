@@ -538,7 +538,6 @@
 "更新渠道" = "Update Channel";
 "稳定版" = "Stable";
 "测试版" = "Beta";
-"测试版会同时接收稳定版与测试版更新；切换渠道后在 GitHub 可达时立即重新检查。" = "Beta receives both stable and beta updates. Switching channels re-checks immediately once GitHub is reachable.";
 
 /* ===== CameraView（摄像头页：MOCK 图像源）===== */
 "模拟器 MOCK 图像源（真实 SystemCore 流协议待实测）" = "Simulator MOCK image source (real SystemCore stream protocol TBD)";

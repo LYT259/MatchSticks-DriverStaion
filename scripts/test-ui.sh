@@ -91,8 +91,10 @@ swiftc -parse-as-library -swift-version 5 \
   Sources/MatchSticksDriverStaion/Views/DriverStationBrand.swift \
   Sources/MatchSticksDriverStaion/Views/AppIconAppearanceCards.swift \
   Sources/MatchSticksDriverStaion/Views/PermissionsView.swift \
+  Sources/MatchSticksDriverStaion/Views/SettingsView.swift \
   Tests/MatchSticksDriverStaionUITests/main.swift Tests/MatchSticksDriverStaionUITests/F310XInputReportTests.swift \
   Tests/MatchSticksDriverStaionUITests/UpdateChannelTests.swift \
+  Tests/MatchSticksDriverStaionUITests/SelectControlToggleTests.swift \
   Tests/MatchSticksDriverStaionUITests/UpdateSchedulerTests.swift \
   Tests/MatchSticksDriverStaionUITests/UpdateReachabilityTests.swift \
   Tests/MatchSticksDriverStaionUITests/UpdateRequestRoutingTests.swift \

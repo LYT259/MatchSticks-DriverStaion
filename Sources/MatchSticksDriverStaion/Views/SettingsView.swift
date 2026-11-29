@@ -44,11 +44,13 @@ struct SettingsView: View {
             }
             settingsSeparator
             settingsRow(tr("Mini UI 参考")) {
-                DSSelectControl(title: tr("Mini UI 参考"), selection: $model.miniReferenceStyle, options: [
-                    DSSelectOption(value: .niClassic, label: "NI Classic"),
-                    DSSelectOption(value: .firstModern, label: "FIRST Modern"),
-                ])
-                    .frame(width: 200)
+                // 选项名用官方产品名（FRC Driver Station = NI 经典款，FIRST Driver Station = 2027 新款）；
+                // 持久化值仍是 niClassic / firstModern，老设置原样读回。
+                DSSelectControl(title: tr("Mini UI 参考"), selection: $model.miniReferenceStyle, options:
+                    MiniReferenceStyle.allCases.map {
+                        DSSelectOption(value: $0, label: $0.displayName)
+                    })
+                    .frame(width: 220)
             }
             settingsSeparator
             settingsRow(tr("比赛年份")) {
@@ -71,13 +73,16 @@ struct SettingsView: View {
     private var dashboardPanel: some View {
         settingsGroup("Dashboard") {
             settingsRow(tr("Dashboard 应用")) {
+                // 分段控件在窄行里先收窄（最窄 160），启动按钮始终保持完整一字，不会被挤成竖条。
                 HStack(spacing: 10) {
                     DSMultiSelectControl(title: tr("Dashboard 应用"),
                                          selection: $model.dashboardSelection,
                                          options: DashboardKind.allCases.map { DSSelectOption(value: $0, label: $0.rawValue) })
-                        .frame(width: 460)
+                        .frame(minWidth: 160, maxWidth: 460)
                     Button(tr("启动 Dashboard")) { model.launchSelectedDashboards() }
                         .buttonStyle(DSActionStyle())
+                        .lineLimit(1)
+                        .fixedSize()
                         .disabled(model.dashboardSelection.isEmpty)
                         .help(model.dashboardSelection.isEmpty
                               ? tr("至少选择一个 Dashboard 才能启动")
@@ -118,12 +123,6 @@ struct SettingsView: View {
                 ])
                 .frame(width: 360)
             }
-            settingsSeparator
-            Text(tr("测试版会同时接收稳定版与测试版更新；切换渠道后在 GitHub 可达时立即重新检查。"))
-                .font(.system(size: 11))
-                .foregroundStyle(DSTheme.textSecondary)
-                .padding(.horizontal, 16).padding(.vertical, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -189,24 +188,31 @@ struct SettingsView: View {
         }
     }
 
+    // 行布局：标题保持自身宽度，中间弹性空白占位，控件先拿到它需要的宽度。
+    // 标题不能 frame(maxWidth: .infinity)——HStack 会把它和可伸缩的控件平分空间，控件最多拿到
+    // 行宽的一半；「Dashboard 应用」行的启动按钮因此在非全屏窗口里被压成一个字一行的竖条。
     private func settingsRow<Control: View>(_ title: String,
                                             @ViewBuilder control: () -> Control) -> some View {
         HStack(alignment: .center, spacing: 16) {
             Text(title)
-                .font(.system(size: 13, weight: .medium))
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .font(Self.rowTitleFont)
+            Spacer(minLength: 0)
             control()
         }
         .padding(.horizontal, 16).padding(.vertical, 14)
         .frame(minHeight: 60)
     }
 
-    // 全宽子分组（PathBlender preferences-icon-subgroup legend 式）：小标题在卡片上方，内容占满面板内宽
+    /// 设置页行标题与子分组标题共用的字体。
+    static let rowTitleFont = Font.system(size: 13, weight: .medium)
+
+    // 全宽子分组（PathBlender preferences-icon-subgroup legend 式）：小标题在卡片上方，内容占满面板内宽。
+    // 标题字体与 settingsRow 的行标题一致（13pt 中等、主文字色），和设置页其它行统一。
     private func settingsSubgroup<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(title)
-                .font(.system(size: 12))
-                .foregroundStyle(DSTheme.textSecondary)
+                .font(Self.rowTitleFont)
+                .foregroundStyle(DSTheme.textPrimary)
             content()
                 .frame(maxWidth: .infinity)
         }
