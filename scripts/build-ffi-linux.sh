@@ -29,7 +29,8 @@ echo "远端临时目录：$HOST:${REMOTE_DIR}（退出时删除）"
 
 "${SSH[@]}" "mkdir -p '$REMOTE_DIR/.build/checkouts' '$REMOTE_DIR/.build/artifacts'" || fail "远端建目录失败"
 git archive --format=tar "$HEAD_SHA" | "${SSH[@]}" "tar -xf - -C '$REMOTE_DIR'"
-[ "${PIPESTATUS[0]}" = "0" ] && [ "${PIPESTATUS[1]}" = "0" ] || fail "git archive / 远端解包失败"
+archive_status=("${PIPESTATUS[@]}")
+[ "${archive_status[0]}" = "0" ] && [ "${archive_status[1]}" = "0" ] || fail "git archive / 远端解包失败（退出码 ${archive_status[*]}）"
 
 if [ -d .build/checkouts/Sparkle ] && [ -d .build/artifacts/sparkle ] && [ -f .build/workspace-state.json ]; then
     echo "复制本机 Sparkle 缓存到远端…"
