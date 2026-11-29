@@ -32,3 +32,11 @@ captures/
 可行性研究报告.md
 verification-artifacts/
 .zcode/
+
+# Tauri 壳（ADR-0010）：依赖、构建产物与本地运行日志
+app/node_modules/
+app/web/dist/
+app/src-tauri/target/
+app/src-tauri/gen/
+app/.tauri-dev.log
+app/.tauri-dev.pid
