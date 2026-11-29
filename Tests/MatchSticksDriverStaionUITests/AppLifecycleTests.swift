@@ -14,8 +14,10 @@ func appLifecycleTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
         "Sources/MatchSticksDriverStaion/MatchSticksDriverStaionApp.swift"), encoding: .utf8)) ?? ""
     let buildScript = (try? String(contentsOf: repositoryRoot.appendingPathComponent(
         "scripts/build-app.sh"), encoding: .utf8)) ?? ""
-    check(appSource.contains("NSApplication.shared.delegate = appDelegate"),
-          "the main app installs the native last-window lifecycle delegate")
+    check(appSource.contains("@NSApplicationDelegateAdaptor(AppLifecycleDelegate.self)"),
+          "the main app installs the last-window lifecycle delegate through NSApplicationDelegateAdaptor")
+    check(!appSource.contains("NSApplication.shared.delegate ="),
+          "the main app does not assign NSApplication.shared.delegate directly (SwiftUI overwrites it in App.run())")
     check(!buildScript.contains("LSBackgroundOnly") && !buildScript.contains("LSUIElement"),
           "the packaged app is not declared as a background-only or agent application")
 }

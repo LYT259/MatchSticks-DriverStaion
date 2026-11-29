@@ -7,10 +7,12 @@ struct MatchSticksDriverStaionApp: App {
     @State private var shortcuts = ShortcutManager()
     @State private var updates = UpdateCenter()
     @State private var windowFlow = DriverStationWindowFlow()
-    private let appDelegate = AppLifecycleDelegate()
+    // SwiftUI 在 App.run() 阶段会安装自己的 NSApplication.delegate；在 init() 里直接赋值会被覆盖，
+    // applicationShouldTerminateAfterLastWindowClosed 永远不会被调用（2026-11-29 真机验收发现）。
+    // 官方做法是 NSApplicationDelegateAdaptor：SwiftUI 会把代理方法转发给它。
+    @NSApplicationDelegateAdaptor(AppLifecycleDelegate.self) private var appDelegate
 
     init() {
-        NSApplication.shared.delegate = appDelegate
         if !Bundle.main.bundlePath.hasSuffix(".app") {
             NSApplication.shared.setActivationPolicy(.regular)
         }
