@@ -90,19 +90,20 @@ public struct ReplaySource {
         try self.init(data: try Data(contentsOf: fileURL))
     }
 
-    /// 按「一组应答对应一个控制包」分组：从游标处取 responseIn，直到遇到 controlOut 边界。
-    /// 返回 (本批应答, 是否推进了游标)；末尾循环回放由调用方 rewind 控制。
+    /// 按「一组应答对应一个控制包」分组，忽略 TCP 记录，直到下一个 controlOut 边界。
+    /// 返回本批应答与下一游标；末尾循环回放由调用方 rewind 控制。
     public func responseBatch(from index: Int) -> (batch: [Data], next: Int) {
         var batch: [Data] = []
         var i = index
-        // 跳过开头可能存在的 controlOut 记录（上一组自己的边界）
-        while i < records.count, records[i].direction == .controlOut { i += 1 }
-        while i < records.count, records[i].direction == .responseIn {
-            batch.append(records[i].payload)
+        while i < records.count {
+            let record = records[i]
+            if record.direction == .responseIn {
+                batch.append(record.payload)
+            } else if record.direction == .controlOut, !batch.isEmpty {
+                break
+            }
             i += 1
         }
-        // 推进到下一个 controlOut（其后的 responseIn 属下一组）
-        while i < records.count, records[i].direction != .controlOut { i += 1 }
         return (batch, i)
     }
 
