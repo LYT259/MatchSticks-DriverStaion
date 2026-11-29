@@ -64,6 +64,13 @@ struct UIStateTests {
             exit(failures.isEmpty ? 0 : 1)
         }
 
+        if CommandLine.arguments.contains("--first-ds-only") {
+            firstDriverStationTests(check)
+            print("MatchSticks Driver Station FIRST DS replica state: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
         if CommandLine.arguments.contains("--practice-only") {
             practiceProgressTests(check)
             print("MatchSticks Driver Station practice state: \(checks) checks, \(failures.count) failures")
@@ -479,6 +486,7 @@ struct UIStateTests {
         permissionRuntimeMonitorTests(check)
         firewallVerificationProbeTests(check)
         miniDriverStationTests(check)
+        firstDriverStationTests(check)
         localNetworkDiscoveryTests(check)
         updateChannelTests(check)
         selectControlToggleTests(check)

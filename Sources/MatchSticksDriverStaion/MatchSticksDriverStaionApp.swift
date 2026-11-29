@@ -16,6 +16,8 @@ struct MatchSticksDriverStaionApp: App {
         if !Bundle.main.bundlePath.hasSuffix(".app") {
             NSApplication.shared.setActivationPolicy(.regular)
         }
+        // Mini 的 FIRST Driver Station 界面用随包的 Roboto / Roboto Mono；只对显式引用它们的视图生效。
+        AppFonts.registerBundled()
     }
 
     var body: some Scene {
@@ -46,6 +48,10 @@ struct MatchSticksDriverStaionApp: App {
                 .background(MiniFloatingWindowConfigurator())
                 .background(WindowIdentity(identifier: DriverStationWindowPresenter.miniWindowIdentifier,
                                            onAttach: { windowFlow.noteMiniWindowAttached($0) }))
+                // 标题栏右端：界面样式切换 + 返回完整驾驶台。不占两套官方界面的内容区。
+                .background(WindowChromeAccessory {
+                    MiniChromeControls(model: model, windowFlow: windowFlow)
+                })
                 .background(MiniWindowCloseObserver { windowFlow.send(.miniWindowClosed) })
         }
         .defaultSize(width: 1280, height: MiniFloatingWindow.contentHeight)

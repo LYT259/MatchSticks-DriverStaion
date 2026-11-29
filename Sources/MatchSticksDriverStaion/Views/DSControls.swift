@@ -269,7 +269,8 @@ final class SelectTriggerDismissal {
     }
 }
 
-private struct DSInstantPopover<Content: View>: NSViewRepresentable {
+/// 即时弹出的选项列表（选择框共用）。FIRST Driver Station 界面的下拉框也用它。
+struct DSInstantPopover<Content: View>: NSViewRepresentable {
     @Binding var isPresented: Bool
     let dismissal: SelectTriggerDismissal
     let contentSize: CGSize
