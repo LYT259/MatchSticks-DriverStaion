@@ -78,7 +78,7 @@ for ICON_SRC in app-icon-day.png app-icon-night.png app-icon-mono-day.png app-ic
   fi
   DIMS="$(sips -g pixelWidth -g pixelHeight "$ICON_SRC_DIR/$ICON_SRC" 2>/dev/null | awk '/^  pixel(Width|Height):/ {print $2}' | paste -sd 'x' -)"
   if [ "$DIMS" != "1024x1024" ]; then
-    echo "  ✗ 图标原稿损坏或非 1024×1024：$ICON_SRC_DIR/$ICON_SRC（实际：${DIMS:-不可解码}）" >&2
+    echo "  ✗ 图标原稿损坏或非 1024×1024：${ICON_SRC_DIR}/${ICON_SRC}（实际：${DIMS:-不可解码}）" >&2
     exit 1
   fi
 done

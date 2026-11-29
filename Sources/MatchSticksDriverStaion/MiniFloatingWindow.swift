@@ -57,7 +57,7 @@ struct MiniFloatingWindowConfigurator: NSViewRepresentable {
 
         private func applyConfiguration() {
             guard let window else { return }
-            MiniFloatingWindow.configure(window, on: window.screen ?? NSScreen.main)
+            MiniFloatingWindow.configure(window, on: WindowScreenPolicy.preferredScreen(for: window))
         }
 
         private func observeWindow() {

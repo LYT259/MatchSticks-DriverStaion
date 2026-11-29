@@ -27,6 +27,7 @@ struct MatchSticksDriverStaionApp: App {
                     updates.start()
                 }
                 .background(WindowIdentity(identifier: DriverStationWindowPresenter.mainWindowIdentifier))
+                .background(WindowScreenConfigurator())
         }
         .defaultSize(width: 1180, height: 820)
         .windowStyle(.hiddenTitleBar)

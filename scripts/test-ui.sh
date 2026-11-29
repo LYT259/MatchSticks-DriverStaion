@@ -64,6 +64,7 @@ swiftc -parse-as-library -swift-version 5 \
   Sources/MatchSticksDriverStaion/MacStatusMonitor.swift Sources/MatchSticksDriverStaion/MacHardware.swift \
   Sources/MatchSticksDriverStaion/MacHardwareSources.swift Sources/MatchSticksDriverStaion/Views/DSStyle.swift \
   Sources/MatchSticksDriverStaion/Views/DSControls.swift Sources/MatchSticksDriverStaion/PracticeAudioPlayer.swift \
+  Sources/MatchSticksDriverStaion/AudioOutputPolicy.swift \
   Sources/MatchSticksDriverStaion/PracticeCountdownSpeech.swift \
   Sources/MatchSticksDriverStaion/AppLifecycle.swift \
   Sources/MatchSticksDriverStaion/UpdateFlow.swift Sources/MatchSticksDriverStaion/UpdateChannel.swift \
@@ -114,6 +115,7 @@ swiftc -parse-as-library -swift-version 5 \
   Sources/MatchSticksDriverStaion/Views/MiniFIRSTModernView.swift \
   Sources/MatchSticksDriverStaion/Views/MiniView.swift Sources/MatchSticksDriverStaion/MiniDriverStation.swift \
   Sources/MatchSticksDriverStaion/MiniFloatingWindow.swift \
+  Sources/MatchSticksDriverStaion/WindowScreenPolicy.swift \
   Tests/MatchSticksDriverStaionUITests/MiniDriverStationTests.swift \
   Tests/MatchSticksDriverStaionUITests/LocalNetworkDiscoveryTests.swift \
   Tests/MatchSticksDriverStaionUITests/PermissionRuntimeMonitorTests.swift \
@@ -122,6 +124,7 @@ swiftc -parse-as-library -swift-version 5 \
   Tests/MatchSticksDriverStaionUITests/PracticeCountdownSpeechTests.swift \
   Tests/MatchSticksDriverStaionUITests/MacHardwareMonitoringTests.swift \
   Tests/MatchSticksDriverStaionUITests/MacHardwareInterfaceTests.swift \
+  Tests/MatchSticksDriverStaionUITests/AcceptanceHooksTests.swift \
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuite.swift \
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuiteTests.swift \
   -o .build/MatchSticksDriverStaionUIStateTests
