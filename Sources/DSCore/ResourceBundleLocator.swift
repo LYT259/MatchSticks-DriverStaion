@@ -39,11 +39,9 @@ enum DSCoreResources {
     /// 动态库所在目录（基于本类型中一个静态变量的地址反查所属镜像）。
     static var libraryDirectory: String? {
         #if canImport(WinSDK)
-        var hModule: HMODULE? = nil
-        let addr = unsafeBitCast(bundleNameStorage, to: UnsafeRawPointer.self)
-        // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (0x4) | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT (0x2)
-        guard GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG(rawValue: 6), LPCWSTR(bitPattern: Int(bitPattern: addr)), &hModule),
-              hModule != nil else { return nil }
+        // Windows：按 SwiftPM 产物名取模块句柄（DSCoreFFI.dll）；取不到则交给后续候选路径。
+        let wideName = Array("DSCoreFFI.dll".utf16CString)
+        guard let hModule = wideName.withUnsafeBufferPointer({ GetModuleHandleW($0.baseAddress) }) else { return nil }
         var buffer = [WCHAR](repeating: 0, count: 32768)
         let length = GetModuleFileNameW(hModule, &buffer, DWORD(buffer.count))
         guard length > 0 else { return nil }
