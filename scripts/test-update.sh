@@ -193,21 +193,34 @@ done
 defaults write "$BETA_SETTINGS_SUITE" matchsticks.updateChannel -string beta
 defaults write "$BETA_SETTINGS_SUITE" ghds.updateChannel -string beta
 
-# 本地升级源端口：8123 空闲则用；被占用则挑 8124–8180 的空闲端口，绝不抢占。
-port_is_free() {
-    ! lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1
-}
-command -v lsof >/dev/null 2>&1 || fail "需要 lsof 检测端口占用（macOS 自带）"
-FEED_PORT=8123
-if ! port_is_free "$FEED_PORT"; then
-    echo "▶ 127.0.0.1:8123 已被占用，自动选择可用端口（不干扰现有进程）"
-    FEED_PORT=""
-    for candidate in $(seq 8124 8180); do
-        if port_is_free "$candidate"; then FEED_PORT="$candidate"; break; fi
+# 本地升级源：一进来就启动并按 8123–8180 的顺序绑定，绑定成功才算选定（scripts/update-feed-server.py）。
+# 从这里到整个升级链结束，端口都由升级源进程占着——不再有「先查空闲 → 三次构建约 1 分钟 → 才绑定」
+# 的间隙（并行会话曾同时选中 8123，后绑定的一方以 Errno 48 失败）。被占用的候选只会顺延，绝不抢占。
+# 此刻 web 目录还是空的：健康检查（appcast 可取）挪到 appcast 生成之后，由 wait_feed_ready 负责。
+FEED_PORT_FILE="$WORK/feed-port"
+start_feed_server() { # $1=候选端口（逗号分隔，按顺序尝试绑定）
+    rm -f "$FEED_PORT_FILE"
+    python3 scripts/update-feed-server.py --candidates "$1" --port-file "$FEED_PORT_FILE" \
+        --web "$WORK/web" --requests "$HTTP_REQUEST_LOG" &
+    HTTP_PID=$!
+    local waited=0
+    while [ "$waited" -lt 50 ] && [ ! -s "$FEED_PORT_FILE" ]; do
+        kill -0 "$HTTP_PID" 2>/dev/null || break
+        sleep 0.1
+        waited=$((waited + 1))
     done
-    [ -n "$FEED_PORT" ] || fail "8123–8180 均被占用，无法启动本地升级源；本测试不会抢占其他会话端口"
-fi
-echo "▶ 本地升级源端口：127.0.0.1:${FEED_PORT}"
+    [ -s "$FEED_PORT_FILE" ] \
+        || fail "本地升级源未能绑定候选端口（$1）：均被占用或启动失败；本测试不会抢占其他会话端口"
+    FEED_PORT="$(tr -d '[:space:]' < "$FEED_PORT_FILE")"
+    echo "▶ 本地升级源端口：127.0.0.1:${FEED_PORT}（启动即绑定）"
+}
+wait_feed_ready() {
+    curl -fsS --max-time 3 "http://127.0.0.1:${FEED_PORT}/appcast.xml" >/dev/null 2>&1 \
+        || fail "本地升级源 127.0.0.1:${FEED_PORT} 未提供 appcast.xml"
+    curl -fsS --max-time 3 "http://127.0.0.1:${FEED_PORT}/appcast-stable-only.xml" >/dev/null 2>&1 \
+        || fail "本地升级源 127.0.0.1:${FEED_PORT} 未提供 appcast-stable-only.xml"
+}
+start_feed_server "$(seq -s, 8123 8180)"
 
 # 全量正式域快照：export 整个域再哈希，覆盖所有键（含 Sparkle 键与未来新增键），
 # 不输出实际值。域不存在时 export 为空 plist，前后同样比较；导出失败则明确失败。
@@ -436,45 +449,6 @@ wait_log() { # $1=文件 $2=扩展正则 $3=超时秒
     return 1
 }
 
-start_feed_server() {
-    python3 - "$FEED_PORT" "$WORK/web" "$HTTP_REQUEST_LOG" <<'PY' &
-import functools
-import http.server
-import sys
-import threading
-
-port, directory, request_log = int(sys.argv[1]), sys.argv[2], sys.argv[3]
-log_lock = threading.Lock()
-
-class LoggingHandler(http.server.SimpleHTTPRequestHandler):
-    def log_request_headers(self):
-        with log_lock, open(request_log, "a", encoding="utf-8") as stream:
-            stream.write(f"{self.command} {self.path} {self.request_version}\n")
-            stream.write(str(self.headers))
-            stream.write("\n")
-
-    def do_GET(self):
-        self.log_request_headers()
-        super().do_GET()
-
-    def do_HEAD(self):
-        self.log_request_headers()
-        super().do_HEAD()
-
-handler = functools.partial(LoggingHandler, directory=directory)
-server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
-server.serve_forever()
-PY
-    HTTP_PID=$!
-    sleep 1
-    kill -0 "$HTTP_PID" 2>/dev/null \
-        || fail "本地升级源未能在 127.0.0.1:${FEED_PORT} 启动（端口被抢占？）"
-    curl -fsS --max-time 3 "http://127.0.0.1:${FEED_PORT}/appcast.xml" >/dev/null 2>&1 \
-        || fail "本地升级源 127.0.0.1:${FEED_PORT} 未提供 appcast.xml"
-    curl -fsS --max-time 3 "http://127.0.0.1:${FEED_PORT}/appcast-stable-only.xml" >/dev/null 2>&1 \
-        || fail "本地升级源 127.0.0.1:${FEED_PORT} 未提供 appcast-stable-only.xml"
-}
-
 stop_feed_server() {
     if [ -n "${HTTP_PID:-}" ]; then
         kill -TERM "$HTTP_PID" 2>/dev/null || true
@@ -520,8 +494,8 @@ stop_leg_app() { # $1=leg 字母；升级后进程必须能正常退出
     sleep 2
 }
 
-echo "▶ 启动本地升级源（双条目 appcast：stable 9.9.9 + beta 9.9.10；另备仅 stable 的 appcast-stable-only.xml）"
-start_feed_server
+echo "▶ 本地升级源自构建前起一直在线：127.0.0.1:${FEED_PORT}（双条目 appcast：stable 9.9.9 + beta 9.9.10；另备仅 stable 的 appcast-stable-only.xml）"
+wait_feed_ready
 
 echo "▶ Leg A：stable 渠道 + 双条目 appcast → 只升级到 9.9.9（beta 条目 9.9.10 对 stable 必须不可见；安全门放行态）"
 launch_leg A "$SUPPORT_A" "$WORK/legA.log" "$MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE" appcast.xml
@@ -601,7 +575,9 @@ grep -Eq "GitHub 不可达|GitHub unreachable" "$WORK/legC.log" || fail "Leg C�
     || { cat "$WORK/legC.log"; fail "Leg C：升级源离线期间不应有任何检查结果日志（闸门失效）"; }
 [ "$(version_of "$WORK/MatchSticksDriverStaion-C.app")" = "9.9.8" ] || fail "Leg C：离线期间版本被改写"
 
-start_feed_server
+# 离线窗口只有几十秒；端口若恰好被其他会话占走，这里会明确失败而不是换端口——
+# appcast 与 SUFeedURL 已写死 FEED_PORT，换了端口被测 App 就找不到升级源。
+start_feed_server "$FEED_PORT"
 wait_for_upgrade C 9.9.9 180 || { cat "$WORK/legC.log" 2>/dev/null; fail "Leg C：升级源上线后未自动重试完成升级（版本仍为 $(version_of "$WORK/MatchSticksDriverStaion-C.app")）"; }
 pgrep -f "$WORK/MatchSticksDriverStaion-C.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 || { cat "$WORK/legC.log" 2>/dev/null; fail "Leg C：新版本进程未存活"; }
 assert_bundle_id "$WORK/MatchSticksDriverStaion-C.app"
