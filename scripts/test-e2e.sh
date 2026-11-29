@@ -26,7 +26,18 @@
 # 可调：MATCHSTICKS_DRIVER_STAION_E2E_HZ_FLOOR（默认 40——本机控制环 50Hz；慢机器场景用 8）
 set -euo pipefail
 cd "$(dirname "$0")/.."
-DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode-beta.app/Contents/Developer}"
+# 本机完整 Xcode：未设时按 test-update.sh / build-app.sh 同一顺序探测（有 Xcode-beta 用 beta，否则 /Applications/Xcode.app），
+# 都没有就明确失败。之前写死 Xcode-beta 路径，本机无该目录时 xcrun 直接报错退出。
+if [ -z "${DEVELOPER_DIR:-}" ]; then
+  if [ -d /Applications/Xcode-beta.app ]; then
+    DEVELOPER_DIR=/Applications/Xcode-beta.app/Contents/Developer
+  elif [ -d /Applications/Xcode.app ]; then
+    DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+  else
+    echo "✗ 未找到 /Applications/Xcode.app 或 Xcode-beta.app，请显式设置 DEVELOPER_DIR" >&2
+    exit 1
+  fi
+fi
 export DEVELOPER_DIR
 HZ_FLOOR="${MATCHSTICKS_DRIVER_STAION_E2E_HZ_FLOOR:-${MATCHSTICKS_DRIVER_STATION_E2E_HZ_FLOOR:-${MATCHSTICKS_DS_E2E_HZ_FLOOR:-${GHDS_E2E_HZ_FLOOR:-40}}}}"
 
