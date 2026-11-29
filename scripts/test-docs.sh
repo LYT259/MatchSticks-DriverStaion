@@ -50,10 +50,14 @@ def heading_slugs(text):
     return slugs
 
 
+readmes = ["README.md", "README.zh-CN.md", "README.zh-Hant.md", "README.es.md",
+           "README.fr.md", "README.tr.md", "README.pt-BR.md", "README.he.md"]
 readme = "README.md"
+development = "docs/development.md"
 release_kit = "docs/release-kit.md"
 adr = "docs/decisions/0003-three-platform-validation.md"
-public_docs = [readme, release_kit, adr]
+rule_docs = [development, release_kit, adr]
+public_docs = readmes + rule_docs
 
 for doc in public_docs:
     text = Path(doc).read_text(encoding="utf-8")
@@ -72,12 +76,27 @@ for doc in public_docs:
                 require(fragment in heading_slugs(anchor_doc.read_text(encoding="utf-8")),
                         f"{doc}: 链接锚点不存在：{target}")
 
-contains(readme, "发布线当前 v0.1.0-alpha.7")
-absent(readme, "发布线当前 v0.1.0-alpha.6")
-contains(readme, "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer")
-absent(readme, "Xcode-beta.app")
+contains(development, "发布线当前 v0.1.0-alpha.7")
+absent(development, "发布线当前 v0.1.0-alpha.6")
+contains(development, "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer")
+absent(development, "Xcode-beta.app")
 
-for doc in public_docs:
+# 8 份 README：语言集合与 PathBlender 一致（ADR-0009）；面向用户，不承载开发者内容。
+for name in readmes:
+    text = Path(name).read_text(encoding="utf-8")
+    head = "\n".join(text.splitlines()[:5])
+    for other in readmes:
+        if other != name:  # 当前语言按 PathBlender 写法加粗显示，不链接自身
+            contains(name, f"]({other})")
+    absent(name, "DEVELOPER_DIR=")
+    absent(name, "scripts/validate-all.sh")
+    absent(name, "scripts/test-*.sh")
+    contains(name, "MatchSticks-DriverStaion-<")
+    contains(name, "Apache-2.0")
+contains(readme, "Not available")
+contains("README.zh-CN.md", "不提供 Windows / Linux 版 App")
+
+for doc in rule_docs:
     contains(doc, "自动发现")
     contains(doc, "scripts/test-*.sh")
     contains(doc, "同一 SHA")
@@ -92,17 +111,24 @@ for doc in public_docs:
     contains(doc, "不得宣称现网应用内更新可用")
     contains(doc, "ADR-0004")
 
-contains(readme, "不提供 Windows / Linux 版 App")
 contains(release_kit, "不运行 Windows / Linux App")
 contains(adr, "不意味着 Windows / Linux 上有可用的 App")
-contains(readme, "可移植性 ADR")
+contains(development, "可移植性 ADR")
 contains(adr, "可移植性 ADR")
-contains(readme, "[ADR-0004](docs/decisions/0004-update-channels-and-connectivity.md)")
+contains(development, "[ADR-0004](decisions/0004-update-channels-and-connectivity.md)")
 contains(release_kit, "[ADR-0004](decisions/0004-update-channels-and-connectivity.md)")
 contains(adr, "[ADR-0004](0004-update-channels-and-connectivity.md)")
-contains(readme, "[ADR-0005](docs/decisions/0005-portable-dscore-validation.md)")
+contains(development, "[ADR-0005](decisions/0005-portable-dscore-validation.md)")
 contains(adr, "[ADR-0005](0005-portable-dscore-validation.md)")
+contains(development, "[ADR-0009](decisions/0009-release-format-and-doc-languages.md)")
+contains(release_kit, "[ADR-0009](decisions/0009-release-format-and-doc-languages.md)")
+contains(development, "简体中文 / English")
+contains(release_kit, "简体中文 / English")
+# 可行性研究报告属内部文档：不得被跟踪，也不得被公开文档链接
+contains(development, "内部文档，不入公开库")
 for doc in public_docs:
+    absent(doc, "](可行性研究报告.md)")
+for doc in rule_docs:
     absent(doc, "文件随对应功能分支合入")
     absent(doc, "本页暂不预设链接")
     absent(doc, "编号与文件路径以并行任务最终报告为准")
@@ -117,14 +143,15 @@ absent(adr, "`gh workflow run")
 contains(adr, "不声称三平台验证已经通过")
 
 # GitHub Release 标题格式 / 正文边界 / Pre-release 时机与 Latest 边界（2026-11-24 用户规则）。
-# 三份公开文档与私有协作规则（AGENTS.md / CLAUDE.md）措辞一致，避免规则与操作单漂移。
+# 开发者文档 / 发版操作单与私有协作规则（AGENTS.md / CLAUDE.md）措辞一致，避免规则与操作单漂移。
+# 2026-11-29（ADR-0009）：标题 = 产品名 + 版本号（= tag），不带改动描述。
 TAG = r"v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?"
 rule_files = [name for name in ["AGENTS.md", "CLAUDE.md"] if Path(name).exists()]
-for doc in public_docs + rule_files:
+for doc in [development, release_kit] + rule_files:
     text = Path(doc).read_text(encoding="utf-8")
-    # 标题格式：stable 与 beta 都只写版本号（= tag）
-    contains(doc, "标题只写版本号（= tag）")
+    contains(doc, "标题 = 产品名 + 版本号（= tag）")
     contains(doc, "`v0.1.0-alpha.8`")
+    contains(doc, "MatchSticks Driver Station v0.1.0-alpha.8")
     for match in re.finditer(r"标题[^\n`]{0,40}`(v[^`\n]+)`", text):
         require(re.fullmatch(TAG, match.group(1)),
                 f"{doc}: 标题示例不是纯版本号 / tag：{match.group(1)!r}")
@@ -145,8 +172,10 @@ for doc in public_docs + rule_files:
     contains(doc, "只突出 Latest")
     contains(doc, "完整列表才会展示所有带 Pre-release 标记的版本")
     # 历史 Release
-    contains(doc, "历史 Release 本轮不改写")
+    contains(doc, "历史 Release")
     contains(doc, "批量改历史须另行点名")
+    # beta → stable 之后复查对外物料（ADR-0009）
+    contains(doc, "About")
     # 双渠道 appcast 与 beta Pre-release 是同一次操作
     contains(doc, "同一次 beta 发布操作")
     contains(doc, "stable 默认条目原样不动")

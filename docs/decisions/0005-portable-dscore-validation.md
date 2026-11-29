@@ -121,5 +121,5 @@ Windows 另有一组独立差异：Winsock 的句柄、错误码（`WSAE*`）、
 ## 相关文档
 
 - [ADR-0001：产品更名为 MatchSticks DS](0001-matchsticks-ds-rename.md)
-- [可行性研究报告](../../可行性研究报告.md)
+- 可行性研究报告（内部文档，不入公开库）
 - [scripts/validate-all.sh](../../scripts/validate-all.sh)、[scripts/test-core.sh](../../scripts/test-core.sh)、[.github/workflows/full-validation.yml](../../.github/workflows/full-validation.yml)
