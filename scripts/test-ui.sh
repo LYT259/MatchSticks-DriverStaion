@@ -125,6 +125,7 @@ swiftc -parse-as-library -swift-version 5 \
   Tests/MatchSticksDriverStaionUITests/MacHardwareMonitoringTests.swift \
   Tests/MatchSticksDriverStaionUITests/MacHardwareInterfaceTests.swift \
   Tests/MatchSticksDriverStaionUITests/AcceptanceHooksTests.swift \
+  Tests/MatchSticksDriverStaionUITests/SessionRecordingTests.swift \
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuite.swift \
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuiteTests.swift \
   -o .build/MatchSticksDriverStaionUIStateTests

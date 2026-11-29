@@ -133,7 +133,11 @@ func check(_ cond: Bool, _ label: String, file: StaticString = #file, line: UInt
     if !cond { failures.append("\(file):\(line) — \(label)") }
 }
 
+// 本地定位用：MATCHSTICKS_DRIVER_STAION_TEST_ONLY=<子串> 只跑名字包含该子串的测试；不设 = 全量
+nonisolated(unsafe) let testOnlyFilter = ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_TEST_ONLY"]
+
 func runTest(_ name: String, _ body: () -> Void) {
+    if let testOnlyFilter, !name.localizedCaseInsensitiveContains(testOnlyFilter) { return }
     let before = failures.count
     body()
     print(failures.count == before ? "  PASS  \(name)" : "  FAIL  \(name)")
@@ -426,6 +430,8 @@ runTest("appSupportConcurrentOverwrite", appSupportConcurrentOverwriteTests)
 runTest("appSupportFailureCleanup", appSupportFailureCleanupTests)
 runTest("appSupportOverride", appSupportOverrideTests)
 runTest("legacyReplayMagic", legacyReplayCompatibilityTests)
+// 使能诊断记录（格式 / 记录器状态机 / 目录维护 / 真实控制环只读探针端到端）
+runAllSessionLogTests()
 // 双语（放最后：enTableTests 会临时切 shared 语言并在 defer 恢复 system）
 runTest("languageResolve", languageResolveTests)
 runTest("languageManager", languageManagerTests)

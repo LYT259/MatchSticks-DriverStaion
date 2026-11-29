@@ -9,7 +9,9 @@
 #   ⑤ 本次新建的 MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT 支持目录出现新会话日志
 #      （按本次启动时间校验 mtime，迁移来的旧日志不能冒充通过证据）；
 #   ⑥ 正式域 org.ghfrc.driverstation 全量 UserDefaults 键级前后一致（不只看 4 个键）：只有 AppKit 为
-#      SwiftUI Window 场景自动持久化的 NSWindow Frame main/mini 允许变化并单独报告，其余任何键变化都失败。
+#      SwiftUI Window 场景自动持久化的 NSWindow Frame main/mini 允许变化并单独报告，其余任何键变化都失败；
+#   ⑦ 使能诊断记录（ADR-0011）：E2E 探针让应用连上本机模拟器后自动使能 3 秒再失能，新支持目录的
+#      Sessions/ 下出现一份 .mssession，以 operatorDisable 收尾、使能约 3 秒、无发送失败、无断链。
 # 全部产物来自 build-app.sh 打出的 .app（含包内 MatchSticksDriverStaionSim）。
 #
 # 隔离与清理：每次运行 mktemp 独立 WORK；前置发现已有的 MatchSticksDriverStaion /
@@ -136,6 +138,19 @@ require_builtin_display() {
 }
 require_builtin_display
 
+# 按端口再查一遍占用：占用固定端口的不一定叫上面那几个名字（2026-11-29 实测，本机的
+# /Applications/FirstDriverStation.app 同样监听 6767/6768）。开跑前点名占用者并退出，
+# 好过等到状态轮询超时才报一句看不懂的失败。本测试同样不会强杀。
+require_fixed_ports_free() {
+    local holders=""
+    # lsof 没有匹配时退出码是 1：严格模式下要兜住，否则「没人占用」反而会让脚本静默退出
+    holders="$(lsof -nP -iTCP:6767 -iTCP:6768 -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 { print $1 "(" $2 ")" }' | sort -u | tr '\n' ' ' || true)"
+    holders="${holders}$(lsof -nP -iUDP:1110 -iUDP:1150 2>/dev/null | awk 'NR > 1 { print $1 "(" $2 ")" }' | sort -u | tr '\n' ' ' || true)"
+    [ -z "$(printf '%s' "$holders" | tr -d '[:space:]')" ] \
+        || fail "固定端口 6767/6768（TCP）或 1110/1150（UDP）已被占用：${holders}——请先退出该应用再跑。"
+}
+require_fixed_ports_free
+
 WORK="$(mktemp -d "$TMP_BASE/matchsticks-driver-staion-packaged-e2e.XXXXXX")"
 SUPPORT_ROOT="$WORK/support"
 mkdir -p "$SUPPORT_ROOT"
@@ -189,6 +204,7 @@ MATCHSTICKS_DRIVER_STAION_AUTO_SIM=1 MATCHSTICKS_DRIVER_STATION_AUTO_SIM=1 MATCH
 MATCHSTICKS_DRIVER_STAION_DISABLE_UPDATE=1 MATCHSTICKS_DRIVER_STATION_DISABLE_UPDATE=1 MATCHSTICKS_DS_DISABLE_UPDATE=1 GHDS_DISABLE_UPDATE=1 \
 MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin \
 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
+MATCHSTICKS_DRIVER_STAION_E2E_ENABLE_PROBE=3 \
   "$WORK/MatchSticksDriverStaion-E2E.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 &
 APP_PID=$!
 
@@ -316,6 +332,29 @@ EOF_LOGS
 [ "$MATCHED_API_NAME" = "1" ] || fail "/api/logs 未列出本次新支持目录中的日志（日志目录未隔离？）"
 echo "  ✓ 本次新支持目录已落盘 .dslog + .wpilog，且 /api/logs 列出同一批文件"
 
+echo "▶ 使能诊断记录检查（E2E 探针：连上本机模拟器后自动使能 3 秒再失能；ADR-0011）"
+# 探针有三重闸门（AUTO_SIM 会话 + 已连接 + 对端是回环地址），只在本机模拟器上触发。
+grep -Eq "E2E 使能探针|E2E enable probe" "$WORK/e2e.log" 2>/dev/null \
+    || { grep -v "UI stall" "$WORK/e2e.log" 2>/dev/null | tail -8; fail "e2e.log 未见探针启动行（MATCHSTICKS_DRIVER_STAION_E2E_ENABLE_PROBE 未生效？）"; }
+DIAG_DIR="$SUPPORT_ROOT/MatchSticksDriverStaion/Sessions"
+DIAG_FILE="$(find "$DIAG_DIR" -type f -name '*.mssession' -print -quit 2>/dev/null || true)"
+[ -n "$DIAG_FILE" ] \
+    || { grep -v "UI stall" "$WORK/e2e.log" 2>/dev/null | tail -8; fail "新支持目录未产生 .mssession 使能诊断记录（${DIAG_DIR}）"; }
+# 失能后还有 3 秒尾段才收尾：最多等 12s 出现 end 行
+i=0
+while [ "$i" -lt 12 ] && ! grep -q '"type":"end"' "$DIAG_FILE" 2>/dev/null; do
+    sleep 1
+    i=$((i + 1))
+done
+DIAG_CHECK="$(python3 scripts/check-session-log.py "$DIAG_FILE" 2>&1)" \
+    || { echo "  ✗ $(basename "$DIAG_FILE")：$DIAG_CHECK"; fail "使能诊断记录内容不符合预期"; }
+echo "  ✓ $(basename "$DIAG_FILE")：$DIAG_CHECK"
+# 记录必须诞生于本次运行，且应用日志里有收尾回报
+mtime="$(stat -f %m "$DIAG_FILE" 2>/dev/null || echo 0)"
+[ "$mtime" -ge "$RUN_START_EPOCH" ] || fail "使能诊断记录早于本次启动：$(basename "$DIAG_FILE")"
+grep -Eq "诊断记录已保存|Diagnostic log saved" "$WORK/e2e.log" 2>/dev/null \
+    || fail "e2e.log 未见「诊断记录已保存」（记录器没有正常收尾）"
+
 # 先停进程再读正式域：确保 app 的设置写入已结算，不会在比较之后才落盘。
 echo "▶ 停打包版并核对正式域全量设置未被测试改动（键级比较，只输出变化键名）"
 stop_packaged_app
@@ -340,4 +379,4 @@ esac
 echo "  ✓ 正式域 ${PROD_DOMAIN} 除 AppKit 窗口框架键外全部一致（框架键变化已逐键报告，实际值不输出）"
 
 echo ""
-echo "✅ 打包版 E2E 通过：进程存活 + 控制环吞吐 ≥ ${HZ_FLOOR}Hz + connected + radio 已响应 + 本次新支持目录日志 + 正式域除 AppKit 窗口框架键外未变"
+echo "✅ 打包版 E2E 通过：进程存活 + 控制环吞吐 ≥ ${HZ_FLOOR}Hz + connected + radio 已响应 + 本次新支持目录日志 + 使能诊断记录 + 正式域除 AppKit 窗口框架键外未变"

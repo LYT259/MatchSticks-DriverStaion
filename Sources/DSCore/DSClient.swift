@@ -45,6 +45,29 @@ public final class DSClient {
         case connected(host: String)
     }
 
+    /// 控制环只读探针的数据（tick 末尾、loop queue 上交给 tickObserver）：每个 20ms tick 一份收发快照。
+    /// 只读，不改控制环状态；用途是使能诊断记录（SessionRecorder），与 recordSink / tickHook 互不相干。
+    public struct TickTrace: Equatable, Sendable {
+        /// 本 tick 是否成功发出一个控制包
+        public var sent: Bool
+        /// 本 tick 收到并通过来源校验的应答数
+        public var responses: Int
+        /// 本 tick 结束时是否处于已连接
+        public var connected: Bool
+        /// 本 tick 结束时的发送目标（搜索态轮换中可能为空串）
+        public var target: String
+        /// 本 tick 的时刻：单调秒，与统计窗口同一时钟
+        public var at: Double
+
+        public init(sent: Bool, responses: Int, connected: Bool, target: String, at: Double) {
+            self.sent = sent
+            self.responses = responses
+            self.connected = connected
+            self.target = target
+            self.at = at
+        }
+    }
+
     public enum Event: Sendable {
         case commState(CommState)
         case response(NICodec.ResponsePacket)
@@ -90,6 +113,9 @@ public final class DSClient {
     public var recordSink: ((RecordedDirection, Data) -> Void)?
     /// 每 20ms tick 回调（MRC 模式下发 NT4 ControlData 用；loop queue）
     public var tickHook: (() -> Void)?
+    /// 控制环只读探针（tick 末尾、loop queue 上调用，每个 20ms tick 一次）。
+    /// 实现方不得阻塞、不得做 I/O、不得回读本类；默认 nil = 零开销。
+    public var tickObserver: ((TickTrace) -> Void)?
     /// UDP 直连绑定注入（测试用；start 前设置）
     public var udpBindProviderForTest: (Int32, String) -> DirectInterface.BindResult = DirectInterface.bind
     /// 首连日期 tag 的来源
@@ -97,6 +123,11 @@ public final class DSClient {
     public var timeZoneProvider: () -> String = { TimeZone.current.identifier }
 
     public private(set) var config = Configuration()
+
+    /// 当前配置的线程安全快照。config 归 loop queue 所有：updateConfig 之外不要在别的线程直接读它。
+    public var configurationSnapshot: Configuration {
+        queue.sync(execute: { config })
+    }
 
     // MARK: 内部状态（全部归 loop queue 所有）
 
@@ -849,10 +880,18 @@ public final class DSClient {
     private func tick() {
         guard running else { return }
         let now = monotonicNow()
+        // 只读探针的基准：tx / rx 计数在一个 tick 内只增不减，前后相减即本 tick 的发出数与应答数
+        let txBefore = txCount
+        let rxBefore = rxCount
         drainUDPLocked(now: now)
+        let responses = rxCount >= rxBefore ? Int(rxCount - rxBefore) : 0
         let allowTickHook = sendControlPacketLocked(now: now)
         ensureTCPLocked(now: now)
         if allowTickHook { tickHook?() }
+        if let tickObserver {
+            tickObserver(TickTrace(sent: txCount != txBefore, responses: responses,
+                                   connected: isConnectedLocked, target: currentTarget ?? "", at: now))
+        }
 
         // 每秒发一次统计；窗口起点未连接（含连接瞬间的半窗）不计，
         // 否则连接初期会出现 100% 丢包伪影
