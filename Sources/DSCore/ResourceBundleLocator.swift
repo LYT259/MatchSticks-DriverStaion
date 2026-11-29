@@ -39,12 +39,13 @@ enum DSCoreResources {
     /// 动态库所在目录（基于本类型中一个静态变量的地址反查所属镜像）。
     static var libraryDirectory: String? {
         #if canImport(WinSDK)
-        var handle = HMODULE()
+        var hModule: HMODULE? = nil
         let addr = unsafeBitCast(bundleNameStorage, to: UnsafeRawPointer.self)
-        guard GetModuleHandleExW(DWORD(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT),
-                                 LPCWSTR(bitPattern: Int(bitPattern: addr)), &handle) != 0 else { return nil }
+        // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (0x4) | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT (0x2)
+        guard GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG(rawValue: 6), LPCWSTR(bitPattern: Int(bitPattern: addr)), &hModule),
+              hModule != nil else { return nil }
         var buffer = [WCHAR](repeating: 0, count: 32768)
-        let length = GetModuleFileNameW(handle, &buffer, DWORD(buffer.count))
+        let length = GetModuleFileNameW(hModule, &buffer, DWORD(buffer.count))
         guard length > 0 else { return nil }
         let path = String(decoding: buffer[..<Int(length)], as: UTF16.self)
         return URL(fileURLWithPath: path).deletingLastPathComponent().path
