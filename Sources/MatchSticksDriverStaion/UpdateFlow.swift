@@ -3,11 +3,14 @@ import DSCore
 
 // MARK: - 更新流状态机（Sparkle 无关；test-ui.sh 干测试覆盖）
 //
-// 「ChatGPT 式」UX（报告 §5.5）的纯状态侧：下载进度 → 就绪 → 点击重启安装。
-// 角标形态：下载中初始为圆形下载图标，点击展开成胶囊显示 0–100%，再点收起；
-// 展开/收起只是呈现（isExpanded），不改变下载阶段、进度或版本——下载从不因收起而停止。
-// 就绪（100%）后再次点击 = 请求安装：沿用 UpdateSafetyGate 在点击时刻现场求值，
-// 不缓存判定（下载完成到点击之间机器人状态可能变化）；未接入门状态时保守阻断。
+// 「ChatGPT 式」UX（报告 §5.5；2026-11-29 修订，ADR-0008）的纯状态侧：
+// - 检查更新完全静默（checking 不显示任何 UI）；
+// - 发现新版立即后台下载，角标为蓝底白字的百分比小胶囊（无进度条、无展开 / 收起）；
+// - 下载就绪后角标收成蓝色下载图标小圆，点击一下 = 请求安装（无第二下确认）：
+//   UpdateCenter.requestRestartAndRelaunch 在点击时刻现场求值 UpdateSafetyGate；
+//   使能中 / 通信活跃 / 急停锁存时角标直接显示锁——按实时安全门状态，而非上次点击的记录，
+//   条件解除后自动变回下载图标。
+// - 应用退出时若已就绪：UpdateCenter 走「退出即安装」（见 ADR-0008）。
 
 @MainActor
 @Observable
@@ -15,7 +18,7 @@ final class UpdateFlowModel {
 
     enum Phase: Equatable {
         case idle                    // 完全无感（无更新 / 检查完毕）
-        case checking                // Sparkle 检查进行中（仅 GitHub 可达后才会进入）
+        case checking                // Sparkle 检查进行中（仅 GitHub 可达后才会进入；UI 不显示）
         case downloading(progress: Double, version: String)
         case ready(version: String)
         case failed                  // 下载失败静默跳过，网络恢复后自动重试
@@ -23,12 +26,10 @@ final class UpdateFlowModel {
     }
 
     private(set) var phase: Phase = .idle
-    /// 胶囊展开态（纯呈现）：收起/展开不影响下载；新一轮下载从收起态开始。
-    private(set) var isExpanded = false
-    /// 最近一次阻断原因（角标 tooltip 用；nil = 当前无阻断记录）
+    /// 最近一次点击被安全门拒绝的原因（tooltip 用）。角标锁形按实时安全门状态显示，不依赖此值。
     private(set) var lastBlockReason: String?
 
-    /// 安全门状态源；nil = 未接入（保守阻断）。生产环境由 UpdateCenter 注入 DSModel。
+    /// 安全门状态源；nil = 未接入（点击时保守阻断）。生产环境由 UpdateCenter 注入 DSModel。
     var gateStateProvider: (() -> UpdateSafetyGate.State?)?
 
     enum RestartOutcome: Equatable {
@@ -37,10 +38,8 @@ final class UpdateFlowModel {
         case notReady
     }
 
-    /// 角标点击的呈现层语义：下载中 = 切换展开；就绪 = 请求安装（视图转发给 onTap）；
-    /// 其余阶段忽略。
+    /// 角标点击的呈现层语义：就绪 = 请求安装（视图转发给 onTap）；其余阶段忽略。
     enum BadgeTap: Equatable {
-        case expansionToggled
         case installRequested
         case ignored
     }
@@ -53,11 +52,11 @@ final class UpdateFlowModel {
 
     func updateNotFound() {
         if phase != .installing { phase = .idle }
-        isExpanded = false
+        lastBlockReason = nil
     }
 
     func downloadStarted(version: String) {
-        isExpanded = false
+        lastBlockReason = nil
         phase = .downloading(progress: 0, version: version)
     }
 
@@ -77,13 +76,13 @@ final class UpdateFlowModel {
 
     func failedQuietly() {
         if phase != .installing { phase = .failed }
-        isExpanded = false
+        lastBlockReason = nil
     }
 
     var badgeVisible: Bool {
         switch phase {
-        case .idle, .failed: return false
-        case .checking, .downloading, .ready, .installing: return true
+        case .idle, .failed, .checking: return false
+        case .downloading, .ready, .installing: return true
         }
     }
 
@@ -95,31 +94,28 @@ final class UpdateFlowModel {
         return min(max(Int((progress * 100).rounded()), 0), 100)
     }
 
-    /// 就绪态仍沿用上次展开：胶囊直接变成「重启更新」。
-    var showsCapsule: Bool {
-        switch phase {
-        case .downloading, .ready: return isExpanded
-        case .checking, .installing, .idle, .failed: return false
-        }
+    /// 实时安全门（呈现用）：按当前驾驶台状态求值，nil = 当前允许重启。
+    /// 未接入门状态源时视为不阻断；点击时 requestRestart 仍按保守规则阻断并给出原因。
+    var gateBlockReasonNow: String? {
+        guard let state = gateStateProvider?() else { return nil }
+        if case .blocked(let reason) = UpdateSafetyGate.evaluate(state) { return reason }
+        return nil
     }
 
-    /// 角标点击：下载中只切换展开（下载照常）；就绪时请求安装。
+    var gateBlockedNow: Bool { gateBlockReasonNow != nil }
+
+    /// 角标点击：就绪时请求安装；下载中 / 检查中 / 安装中 / 空闲一律忽略（下载在后台自动进行）。
     @discardableResult
     func badgeTapped() -> BadgeTap {
         switch phase {
-        case .downloading:
-            isExpanded.toggle()
-            return .expansionToggled
-        case .ready:
-            return .installRequested
-        case .checking, .installing, .idle, .failed:
-            return .ignored
+        case .ready: return .installRequested
+        case .checking, .downloading, .installing, .idle, .failed: return .ignored
         }
     }
 
     // MARK: 安装咽喉点
 
-    /// 点击「重启更新」：唯一放行通道，现场求值安全门
+    /// 点击下载图标：唯一放行通道，现场求值安全门
     func requestRestart() -> RestartOutcome {
         guard case .ready = phase else { return .notReady }
         guard let state = gateStateProvider?() else {
