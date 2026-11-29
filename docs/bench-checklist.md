@@ -312,10 +312,11 @@
 - [ ] 0x0C tag 轴 usage 顺序（X,Y,Z,Rx,Ry,Rz,Slider,Dial,Wheel）与 roboRIO
       `setAxis` 索引语义对应
 - [ ] **手柄造型按键号核对（2026-11-19 新增；皮肤悬停提示即显原始按键号）**：
-      映射表除冰原狼轴序（已核查）外均按公开惯例落种子，逐款实物逐键按下核对
-      「点亮位置 = 物理按键」——不对的记下按键号改 `GamepadLayout.layout(for:)` 表
-  - [ ] 冰原狼 4（USB，045E:028E）：A1/B2/X3/Y4、LB5/RB6、View7/Menu8、Guide9、L3/R3 10/11、
-        POV 方向键、M1/M2 背键的上报形态（现不落表，靠「未映射按键」芯片自揭示）
+      冰原狼轴序与普通按键已核查，其余型号继续逐款实物核对「点亮位置 = 物理按键」——不对的记下按键号改 `GamepadLayout.layout(for:)` 表
+  - [x] 冰原狼 4（USB，045E:028E）：A1/B2/X3/Y4、LB5/RB6、L3/R3 7/8、Start9/Back10、Guide11；
+        方向键为按钮 12上/13下/14左/15右，无 POV 时也兼容 POV 样本（2026-11-27 HID 描述符 + 用户错位矩阵）
+  - [x] 冰原狼特殊键证据：XInput 的 A 键对照可捕获，底部 Turbo/Fn 与 M1/M2 均无独立 HID 输出，不能由应用映射；
+        DInput 实测 Turbo=10、M1=16、M2=17，FN 无独立事件。机器人驾驶推荐 XInput，M1/M2 通过官方软件映射为已有 Xbox 按键/宏
   - [ ] F310（D 档，046D:C216）：北1/西2/南3/东4、L5/R6、LT7/RT8（数字）、Back9/Start10、
         L3/R3 11/12、右摇杆 = Z/Rz 轴
   - [ ] DualSense（054C:0CE6）：□1/✕2/○3/△4、L1 5/R1 6、L2 7/R2 8、Create9/Options10、

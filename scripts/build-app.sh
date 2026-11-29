@@ -55,7 +55,7 @@ if [ ! -d "$BUILD_DIR/MatchSticksDriverStaion_MatchSticksDriverStaion.bundle" ];
 fi
 cp -R "$BUILD_DIR/MatchSticksDriverStaion_MatchSticksDriverStaion.bundle" "$APP/Contents/Resources/"
 RESOURCE_DIR="$APP/Contents/Resources/MatchSticksDriverStaion_MatchSticksDriverStaion.bundle/Contents/Resources"
-for REQUIRED in FOGHORN.wav ArtworkCredits.txt dualsense.png dualshock4.png xbox-series.png f310.png direwolf4.png \
+for REQUIRED in FOGHORN.wav ArtworkCredits.txt dualsense.png dualshock4.png xbox-series.png f310.png direwolf4-reference.png \
     extreme3dpro.png extreme3dpro-base.png extreme3dpro-handle.png DriversBehindTheLine.wav Go.wav \
     one.wav two.wav three.wav four.wav five.wav six.wav seven.wav eight.wav nine.wav ten.wav; do
     if [ ! -f "$RESOURCE_DIR/$REQUIRED" ]; then

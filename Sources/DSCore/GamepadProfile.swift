@@ -7,8 +7,12 @@ import Foundation
 //   飞智冰原狼 4 USB 自报 Xbox 360 签名 VID 045E / PID 028E，
 //   usage 序 [X, Y, Z, Rx, Ry, Rz]，Z/Rz 为扳机量程 → 经 XInputAxisOrder 归一后
 //   语义稳定为 左摇杆 X/Y、LT=Z、RT=Rz、右摇杆 Rx/Ry（usage 跟随重排，仍可按 usage 取值）。
-// - 待实测（映射表按公开惯例落种子，皮肤悬停提示显示原始按键号，台架插入即可核对修正）：
-//   各款按键号顺序、DualSense 的轴 usage 分布与方向键形态、Xbox Series 的 Share/Guide 暴露情况。
+// - 已核查（2026-11-27 macOS USB 实物与 HID 描述符）：
+//   冰原狼 4 为 L3/R3 7/8、Start9、Back10、Guide11，方向键 12上/13下/14左/15右；
+//   右摇杆显示采用厂商所述 3% 中心偏移校准，不修改机器人原始轴。
+// - 已核查：冰原狼 XInput 的底部 Turbo/Fn 与 M1/M2 不提供独立 HID 输出；
+//   DInput 实测为 Turbo=10、M1=16、M2=17，但该模式不作为机器人驾驶推荐，当前 XInput 映射不虚构这些键。
+// - 待实测：DualSense 的轴 usage 分布与方向键形态、Xbox Series 的 Share/Guide 暴露情况。
 
 /// 可选手柄外观与对应的输入映射。
 public enum GamepadSkin: String, CaseIterable, Sendable {
@@ -277,13 +281,15 @@ public struct GamepadLayout: Sendable {
     public let stickUsage: (lx: UInt32, ly: UInt32, rx: UInt32, ry: UInt32?)
     /// 模拟扳机轴 usage（0…255 类量程归一为 -1…+1，静止 -1）。
     public let triggerUsage: (lt: UInt32?, rt: UInt32?)
+    /// 右摇杆显示用径向中心校准；不改变发往机器人的原始轴。
+    public let rightStickDeadzone: Float
 
     init(face: [GamepadFace: Int], shoulder: (l: Int, r: Int),
          triggerButton: (l: Int?, r: Int?), stickPress: (l: Int?, r: Int?),
          back: Int?, start: Int?, guide: Int?, extras: [GamepadExtra: Int],
          dpadPOV: Int?, dpadButtons: [GamepadDirection: Int]?,
          stickUsage: (lx: UInt32, ly: UInt32, rx: UInt32, ry: UInt32?),
-         triggerUsage: (lt: UInt32?, rt: UInt32?)) {
+         triggerUsage: (lt: UInt32?, rt: UInt32?), rightStickDeadzone: Float = 0) {
         self.face = face
         self.shoulder = shoulder
         self.triggerButton = triggerButton
@@ -296,9 +302,10 @@ public struct GamepadLayout: Sendable {
         self.dpadButtons = dpadButtons
         self.stickUsage = stickUsage
         self.triggerUsage = triggerUsage
+        self.rightStickDeadzone = rightStickDeadzone
     }
 
-    /// 各款映射表。按键号证据状态见文件头注（冰原狼轴序已核查；按键号待实测）。
+    /// 各款映射表。冰原狼轴序与普通按键已核查；其余证据状态见文件头注。
     public static func layout(for skin: GamepadSkin, mode: GamepadInputMode = .directInput) -> GamepadLayout {
         switch skin {
         case .f310:
@@ -327,19 +334,19 @@ public struct GamepadLayout: Sendable {
                 stickUsage: (lx: 0x30, ly: 0x31, rx: 0x32, ry: 0x35),
                 triggerUsage: (lt: nil, rt: nil))
         case .direwolf4:
-            // Xbox 360 兼容序（xpad 惯例）：A1 B2 X3 Y4、LB5 RB6、Back7 Start8、Guide9、L3/R3 10/11；
-            // M1/M2 背键暴露形态未知（待实测）——不落表，按「未映射芯片」自揭示。
+            // macOS USB 实物（045E:028E）：A1 B2 X3 Y4、LB5 RB6、L3/R3 7/8、
+            // Start9 Back10 Guide11；方向键为独立按钮 12上/13下/14左/15右，不是 POV。
             // 轴 = 已核查实测签名（经 XInputAxisOrder 归一，usage 跟随重排）。
             return GamepadLayout(
                 face: [.south: 1, .east: 2, .west: 3, .north: 4],
                 shoulder: (l: 5, r: 6),
                 triggerButton: (l: nil, r: nil),
-                stickPress: (l: 10, r: 11),
-                back: 7, start: 8, guide: 9,
+                stickPress: (l: 7, r: 8),
+                back: 10, start: 9, guide: 11,
                 extras: [:],
-                dpadPOV: 0, dpadButtons: nil,
+                dpadPOV: 0, dpadButtons: [.up: 12, .down: 13, .left: 14, .right: 15],
                 stickUsage: (lx: 0x30, ly: 0x31, rx: 0x33, ry: 0x34),
-                triggerUsage: (lt: 0x32, rt: 0x35))
+                triggerUsage: (lt: 0x32, rt: 0x35), rightStickDeadzone: 0.03)
         case .dualsense, .dualshock4:
             // PS HID 惯例序：□1 ✕2 ○3 △4、L1 5 R1 6、L2 7 R2 8、Create 9 Options 10、L3/R3 11/12、
             // PS 13、触控板 14。轴：左摇杆 X/Y，右摇杆 Z/Rz，扳机 Rx/Ry（macOS 暴露形态待实测，
@@ -425,7 +432,7 @@ public struct GamepadLayout: Sendable {
         s.leftStick = stickState(x: axis(stickUsage.lx), y: axis(stickUsage.ly), press: stickPress.l,
                                  polarity: sample.polarity, pressed: pressed)
         s.rightStick = stickState(x: axis(stickUsage.rx), y: axis(stickUsage.ry), press: stickPress.r,
-                                  polarity: sample.polarity, pressed: pressed)
+                                  polarity: sample.polarity, pressed: pressed, deadzone: rightStickDeadzone)
 
         s.back = pressed(back)
         s.start = pressed(start)
@@ -448,14 +455,22 @@ public struct GamepadLayout: Sendable {
         return GamepadTriggerState(pressed: down, depth: nil)
     }
 
-    private func stickState(x: Float?, y: Float?, press: Int?,
-                            polarity: GamepadStickPolarity, pressed: (Int?) -> Bool) -> GamepadStickState {
+    private func stickState(x: Float?, y: Float?, press: Int?, polarity: GamepadStickPolarity,
+                            pressed: (Int?) -> Bool, deadzone: Float = 0) -> GamepadStickState {
         let rawX = x ?? 0
         let rawY = y ?? 0
-        return GamepadStickState(
-            x: polarity.xRightIsNegative ? -rawX : rawX,
-            yUp: polarity.yUpIsNegative ? -rawY : rawY,
-            pressed: pressed(press))
+        var displayX = polarity.xRightIsNegative ? -rawX : rawX
+        var displayY = polarity.yUpIsNegative ? -rawY : rawY
+        let magnitude = min(1, hypot(displayX, displayY))
+        if magnitude <= deadzone {
+            displayX = 0
+            displayY = 0
+        } else if deadzone > 0 {
+            let scale = (magnitude - deadzone) / ((1 - deadzone) * hypot(displayX, displayY))
+            displayX *= scale
+            displayY *= scale
+        }
+        return GamepadStickState(x: displayX, yUp: displayY, pressed: pressed(press))
     }
 
     private func dpadDirections(sample: GamepadSample) -> Set<GamepadDirection> {
