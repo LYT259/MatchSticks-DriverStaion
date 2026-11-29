@@ -87,7 +87,7 @@ struct GitHubStarButtonTests {
         let starScript = (try? String(contentsOf: repositoryRoot.appendingPathComponent(
             "scripts/test-star-link.sh"), encoding: .utf8)) ?? ""
 
-        check(!viewSource.isEmpty && !appSource.isEmpty && !englishTable.isEmpty && !starScript.isEmpty,
+        check(!viewSource.isEmpty && !appSource.isEmpty && !chromeSource.isEmpty && !englishTable.isEmpty && !starScript.isEmpty,
               "star-button source fixtures load")
         check(viewSource.contains("NSWorkspace.shared.open"),
               "the default opener delegates to the system browser")
@@ -117,8 +117,9 @@ struct GitHubStarButtonTests {
         check(appSource.contains(".background(WindowChromeAccessory {") &&
               appSource.contains("WindowChromeControls(windowFlow: windowFlow, updates: updates)"),
               "the window chrome controls are mounted as the title bar's right-end accessory")
-        check(appSource.contains("UpdateBadge(flow: updates.flow) { updates.requestRestartAndRelaunch() }"),
-              "the update badge tap action is unchanged")
+        check(chromeSource.contains("UpdateBadge(flow: updates.flow) { updates.requestRestartAndRelaunch() }") &&
+              !appSource.contains("UpdateBadge(flow:"),
+              "the update badge tap action is unchanged and lives with the window chrome controls")
         check(chromeSource.components(separatedBy: "GitHubStarButton()").count - 1 == 1 && !appSource.contains("GitHubStarButton()"),
               "the window chrome contains exactly one GitHub Star button")
 
