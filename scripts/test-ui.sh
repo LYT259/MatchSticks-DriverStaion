@@ -122,5 +122,7 @@ swiftc -parse-as-library -swift-version 5 \
   Tests/MatchSticksDriverStaionUITests/PracticeCountdownSpeechTests.swift \
   Tests/MatchSticksDriverStaionUITests/MacHardwareMonitoringTests.swift \
   Tests/MatchSticksDriverStaionUITests/MacHardwareInterfaceTests.swift \
+  Tests/MatchSticksDriverStaionUITests/TestSettingsSuite.swift \
+  Tests/MatchSticksDriverStaionUITests/TestSettingsSuiteTests.swift \
   -o .build/MatchSticksDriverStaionUIStateTests
 .build/MatchSticksDriverStaionUIStateTests "$@"

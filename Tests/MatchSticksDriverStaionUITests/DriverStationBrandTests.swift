@@ -99,11 +99,11 @@ func driverStationBrandTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
           !rootSource.contains("tr(\"机器人驾驶台\")"),
           "the actual sidebar embeds the branded view and no longer translates the old subtitle")
 
-    let suiteName = "org.ghfrc.driverstation.test.brand.startup.\(UUID().uuidString)"
+    let suiteName = TestSettingsSuite.register("org.ghfrc.driverstation.test.brand.startup")
     let defaults = UserDefaults(suiteName: suiteName)!
     defaults.set("monochrome", forKey: "matchsticks.appIconStyle")
     defaults.set("dark", forKey: "matchsticks.appIconAppearance")
-    defer { defaults.removePersistentDomain(forName: suiteName) }
+    defer { TestSettingsSuite.delete(suiteName) }
     var restoredDockImage: NSImage?
     let restored = DSModel(settingsDefaults: defaults, persistenceEnabled: true) { center in
         center.artworkLoader = { $0 == "app-icon-mono-night" ? dark : light }

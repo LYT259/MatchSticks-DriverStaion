@@ -118,9 +118,9 @@ func openStepStringsTableTests() {
 }
 
 func settingsStoreTypeKindTests() {
-    let name = "matchsticks-ds-kind-" + UUID().uuidString
+    let name = TestSettingsSuite.register("matchsticks-ds-kind")
     let defaults = UserDefaults(suiteName: name)!
-    defer { defaults.removePersistentDomain(forName: name) }
+    defer { TestSettingsSuite.delete(name) }
     let store = SettingsStore(defaults: defaults, prefix: "kind.")
 
     store.set("n", 1)

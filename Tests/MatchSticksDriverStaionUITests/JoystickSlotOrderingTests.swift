@@ -133,9 +133,9 @@ func joystickSlotOrderingTests(_ check: (@autoclosure () -> Bool, String) -> Voi
           "旧 moveSlot(up: false) 与拖到下一槽位等价：b 挪进空洞 1")
 
     // 槽位标题型号显示名：经 DSModel 读取按 uniqueID 持久化的手动覆盖
-    let suiteName = "org.ghfrc.driverstation.test.uitests.slot-name.\(UUID().uuidString)"
+    let suiteName = TestSettingsSuite.register("org.ghfrc.driverstation.test.uitests.slot-name")
     let suite = UserDefaults(suiteName: suiteName)!
-    defer { suite.removePersistentDomain(forName: suiteName) }
+    defer { TestSettingsSuite.delete(suiteName) }
     let nameModel = DSModel(settingsDefaults: suite, persistenceEnabled: true)
     let ds4 = model.joystickSlots[2]
     check(nameModel.gamepadDisplayName(for: ds4) == GamepadSkin.dualshock4.displayName,

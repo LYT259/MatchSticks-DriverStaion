@@ -335,9 +335,9 @@ func wpilogTests() {
 // MARK: SettingsStore 单测
 
 func settingsStoreTests() {
-    let name = "matchsticks-driver-staion-test-" + String(Int.random(in: 0...999_999))
+    let name = TestSettingsSuite.register("matchsticks-driver-staion-test")
     let defaults = UserDefaults(suiteName: name)!
-    defer { defaults.removePersistentDomain(forName: name) }
+    defer { TestSettingsSuite.delete(name) }
     let store = SettingsStore(defaults: defaults, prefix: "p1.")
 
     check(store.integer("team") == nil, "缺省键读出 nil")
