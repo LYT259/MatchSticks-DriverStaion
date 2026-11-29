@@ -1577,10 +1577,10 @@ struct UIStateTests {
         check(!operationSource.contains("PracticeTimingEditor(model: model)") &&
               operationSource.components(separatedBy: "PracticeMatchTimeline(model: model)").count - 1 == 1,
               "Drive removes Practice Timing and keeps exactly one Match Timeline")
-        check(!settingsSource.contains("applyPracticeTimingPreset") &&
-              !operationSource.contains("applyPracticeTimingPreset()") &&
-              timingSource.components(separatedBy: "applyPracticeTimingPreset()").count - 1 == 1,
-              "the official timing preset stays in the Match Timeline header, exactly once")
+        check(operationSource.components(separatedBy: "applyPracticeTimingPreset()").count - 1 == 1 &&
+              !settingsSource.contains("applyPracticeTimingPreset") &&
+              !timingSource.contains("applyPracticeTimingPreset"),
+              "the official timing preset is applied exactly once, from the Match Timeline panel header on the Drive page")
         check(!operationSource.contains("openSettings") && !appSource.contains("OperationView(model: model, openSettings:"),
               "the obsolete Adjust Practice Durations navigation is removed")
         check(!appSource.contains("tr(\"驾驶控制\")") && !appSource.contains(": model.uiStatus)"),
@@ -1595,7 +1595,8 @@ struct UIStateTests {
               !englishTable.contains("Shortcuts apply only in the foreground"),
               "translations for the removed safety-bar texts are deleted")
 
-        // Task 1 放置守卫：恢复左驾驶、右练习赛与时间线的窄分栏；Practice Timing 移除。
+        // Task 1 放置守卫（2026-11-29 修订）：上排仍是左驾驶、右练习赛两栏；比赛时间线不再进栏，
+        // 恢复成整幅横条（从内容区最左缘到最右缘），「应用官方时序」在面板标题行右端。
         check(!setupSource.contains("1040") && !settingsSource.contains("1040"),
               "Connection and Settings content no longer caps at 1040 points")
         check(setupSource.contains(".frame(maxWidth: .infinity)") &&
@@ -1613,11 +1614,28 @@ struct UIStateTests {
               !englishTable.contains("Start Auto Practice"),
               "Start Practice Match is translated and the Auto wording is retired")
         check(sourceOrder(["DSPanel(title: tr(\"驾驶模式\"))", "DSPanel(title: tr(\"联盟站位\"))", "maintenancePanel",
-                           "DSPanel(title: tr(\"练习赛\"))", "DSPanel(title: tr(\"比赛时间线\"),",
-                           "PracticeMatchTimeline(model: model)", "if model.practiceSeasonYear == 2022"], in: operationSource),
-              "Drive uses the narrow left driving column and the right practice/timeline column")
+                           "DSPanel(title: tr(\"练习赛\"))", "if model.practiceSeasonYear == 2022",
+                           "matchTimelinePanel", "DSPanel(title: tr(\"比赛时间线\"))",
+                           "PracticeMatchTimeline(model: model)"], in: operationSource),
+              "Drive keeps the two top columns (driving | practice) and puts the Match Timeline after them as its own full-width row")
+        check(sourceOrder(["DSPanel(title: tr(\"练习赛\"))", "if model.practiceSeasonYear == 2022", "matchTimelinePanel"],
+                          in: operationSource) &&
+              operationSource.components(separatedBy: "matchTimelinePanel").count - 1 == 2,
+              "the 2022 Timeout panel stays in the practice column and the timeline panel is defined and used exactly once")
         check(!operationSource.contains("practiceTimingPanel"),
               "the old practice timing panel is removed")
+        check(!operationSource.contains("subtitle: tr(\"比赛时间线\")") &&
+              !operationSource.contains("DSPanel(title: tr(\"比赛时间线\"), subtitle:") &&
+              !timingSource.contains("拖动分隔线调整各阶段时长；用于下一次练习。") &&
+              !timingSource.contains("0 秒关闭；开启至少 5 秒，保证完整播报"),
+              "the Match Timeline panel loses its two gray helper lines (panel subtitle and preparation-time hint)")
+        check(!englishTable.contains("拖动分隔线调整各阶段时长；用于下一次练习。") &&
+              !englishTable.contains("0 秒关闭；开启至少 5 秒，保证完整播报"),
+              "translations for the two removed timeline helper lines are deleted")
+        check(operationSource.contains(".trailingAccessory {") &&
+              sourceOrder(["DSPanel(title: tr(\"比赛时间线\")) {", ".trailingAccessory {",
+                           "Button(tr(\"应用官方时序\"))"], in: operationSource),
+              "Apply Official Timing sits at the trailing end of the Match Timeline panel's title row")
 
         check(timingSource.contains("struct PracticeMatchTimeline: View") &&
               timingSource.contains("struct PracticeDurationCards: View") &&
@@ -1646,7 +1664,7 @@ struct UIStateTests {
               "every segment, including the 3-second Transition Shift, receives start/end time labels")
         check(timingSource.contains("if item.segment.duration <= 3 {"),
               "any segment of 3 seconds or less, including Transition Shift or Auto→Teleop, suppresses its title and shows only seconds")
-        for key in ["拖动分隔线调整各阶段时长；用于下一次练习。", "左右拖动，松开后保存", "拖动调整 %@ 与 %@ 的时长"] {
+        for key in ["左右拖动，松开后保存", "拖动调整 %@ 与 %@ 的时长"] {
             check(englishTable.contains("\"\(key)\" = \""), "English translation exists for timeline drag text: \(key)")
         }
 
@@ -1765,7 +1783,8 @@ struct UIStateTests {
             check(false, "duration cards render a bitmap")
         }
 
-        // 整页渲染：左侧 Drive Mode / Alliance Station / 维护，右侧 Practice Match / Match Timeline。
+        // 整页渲染：上排左 Drive Mode / Alliance Station / 维护、右 Practice Match；比赛时间线整幅横条在最下面一行，
+        // 从内容区最左缘铺到最右缘，「应用官方时序」在它标题行的右端。
         // ScrollView 在 ImageRenderer 下不出内容，改走真实离屏窗口 + cacheDisplay。
         for (driveWidth, driveHeight) in [(1200, 1150), (760, 1050)] {
             guard let drive = windowRenderedBitmap(OperationView(model: timelineModel)
@@ -1792,18 +1811,30 @@ struct UIStateTests {
                   "Alliance Selection stays narrow in the left driving column at \(driveWidth) points")
             if let trackStart = segmentPixel(drive, y: fillRow, last: false),
                let trackEnd = segmentPixel(drive, y: fillRow, last: true) {
-                check(trackStart > driveWidth / 2 - 20 && trackStart > alliance.end + 8,
-                      "the match timeline lives in the right practice column at \(driveWidth) points")
+                // 内容区左缘 = 页面内边距 24 + 面板内边距 16 = 40。
+                check(abs(trackStart - 40) <= 4,
+                      "the match timeline starts at the left content edge at \(driveWidth) points (starts at \(trackStart))")
+                check(trackStart < alliance.start + 60,
+                      "the match timeline is a full-width row instead of living in the right column at \(driveWidth) points")
                 check(trackEnd >= driveWidth - 31 - scrollerWidth,
                       "the timeline track reaches the right content edge at \(driveWidth) points")
             } else {
                 check(false, "the timeline track extents can be measured at \(driveWidth) points")
             }
+            check(track.rows.lowerBound > allianceLast + 40,
+                  "the match timeline row sits below the two-column top row at \(driveWidth) points")
             check(maxVerticalRunOutsideRows(drive, hex: 0xF2D14B, rows: track.rows) < 30,
                   "no leftover Transition Shift card renders outside the timeline at \(driveWidth) points")
 
+            // 时间线面板标题行在轨道上方 67–97pt；它的右半边应有按钮文字（「应用官方时序」在标题行右端）。
+            let titleBand = max(0, track.rows.lowerBound - 104)..<(max(1, track.rows.lowerBound - 60))
+            let titleRightHalf = (driveWidth / 2)..<max(driveWidth / 2 + 1, driveWidth - 24)
+            check(!pixelsWhere(drive, hex: 0x232327, xRange: titleRightHalf, yRange: titleBand).isEmpty,
+                  "Apply Official Timing renders in the top-right of the Match Timeline panel at \(driveWidth) points")
+
             // 上排右列 Practice Match：两张时长卡（Auto 深蓝 + Teleop 蓝），无黄色摘要卡。
-            let topRows = 0..<max(1, track.rows.lowerBound - 8)
+            // 只在时间线卡片（轨道上方 113pt 起）以上找，避免把时间线里的深蓝自动段算进来。
+            let topRows = 0..<max(1, track.rows.lowerBound - 125)
             let rightColumns = max(0, driveWidth / 2 - 60)..<driveWidth
             let navyPixels = pixelsWhere(drive, hex: 0x131F25, xRange: rightColumns, yRange: topRows)
             check(!navyPixels.isEmpty,
@@ -2204,7 +2235,16 @@ private func windowRenderedBitmap<V: View>(_ view: V, width: Int, height: Int) -
     NSGraphicsContext.restoreGraphicsState()
     window.orderOut(nil)
     window.close()
+    dumpBitmapIfRequested(rep, name: "page-\(width)x\(height)")
     return rep
+}
+
+/// 可选：设置 MATCHSTICKS_UI_DUMP_DIR（绝对路径）时把整页渲染结果存成 PNG，供人工目检；不影响任何断言。
+private func dumpBitmapIfRequested(_ bitmap: NSBitmapImageRep, name: String) {
+    guard let dir = ProcessInfo.processInfo.environment["MATCHSTICKS_UI_DUMP_DIR"], dir.hasPrefix("/"),
+          let png = bitmap.representation(using: .png, properties: [:]) else { return }
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
 }
 
 private func segmentFill(_ kind: PracticeTimeline.SegmentKind) -> UInt32 {

@@ -139,7 +139,6 @@
 "比赛年份" = "Season";
 "应用官方时序" = "Apply Official Timing";
 "比赛时间线" = "Match Timeline";
-"拖动分隔线调整各阶段时长；用于下一次练习。" = "Drag the dividers to adjust phase durations for the next practice run.";
 "左右拖动，松开后保存" = "Drag horizontally; release to save";
 "拖动调整 %@ 与 %@ 的时长" = "Drag to adjust the durations of %@ and %@";
 "过渡" = "Transition";
@@ -154,7 +153,6 @@
 "自动识别" = "Auto Detect";
 "准备时间" = "Preparation Time";
 "关闭" = "Off";
-"0 秒关闭；开启至少 5 秒，保证完整播报" = "0s disables preparation; enabling requires at least 5s for the full announcement";
 "准备时间须为 0 秒或至少 %d 秒，才能完整播报" = "Preparation time must be 0s or at least %ds for the full announcement";
 "播放阶段提示音" = "Play Phase Sounds";
 "播放使能/失能音效" = "Play Enable/Disable Sounds";
