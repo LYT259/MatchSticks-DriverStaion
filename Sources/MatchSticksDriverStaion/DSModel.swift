@@ -1433,7 +1433,10 @@ final class DSModel {
             guard let url = Bundle.module.url(forResource: "FOGHORN", withExtension: "wav") else { return }
             estopSound = NSSound(contentsOf: url, byReference: false)
         }
-        _ = estopSound?.play()
+        if let estopSound {
+            SoundOutputMute.apply(to: estopSound)
+            _ = estopSound.play()
+        }
     }
 
     private func playPracticeCountdownCue(_ cue: PracticeCountdownCue) {

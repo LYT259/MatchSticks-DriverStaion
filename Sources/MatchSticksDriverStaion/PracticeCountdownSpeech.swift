@@ -31,6 +31,8 @@ final class PracticeCountdownSpeech: NSObject, NSSoundDelegate, PracticeCountdow
     var playHandler: ((String) -> Void)?
     var stopHandler: (() -> Void)?
     var soundFactory: ((String) -> NSSound?)?
+    /// 测试注入：静音钩子的环境字典；nil 时读进程环境。
+    var muteEnvironment: [String: String]?
     var diagnosticHandler: (String) -> Void = { NSLog("Practice countdown audio: %@", $0) }
     private var currentSound: NSSound?
     private(set) var activeSoundName: String?
@@ -59,6 +61,7 @@ final class PracticeCountdownSpeech: NSObject, NSSoundDelegate, PracticeCountdow
         }
         currentSound = sound
         sound.delegate = self
+        SoundOutputMute.apply(to: sound, environment: muteEnvironment ?? ProcessInfo.processInfo.environment)
         _ = sound.play()
     }
 

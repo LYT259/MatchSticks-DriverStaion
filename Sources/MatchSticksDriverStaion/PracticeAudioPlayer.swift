@@ -3,10 +3,14 @@ import AppKit
 @MainActor
 final class PracticeAudioPlayer: NSObject, NSSoundDelegate {
     private var queue: [String] = []
-    private var currentName: String?
+    private(set) var currentName: String?
     private var currentSound: NSSound?
     var playHandler: ((String) -> Void)?
     var finishHandler: (() -> Void)?
+    /// 测试注入：用真实 NSSound 走播放路径并捕获它；nil 时按包资源加载。
+    var soundFactory: ((String) -> NSSound?)?
+    /// 测试注入：静音钩子的环境字典；nil 时读进程环境。
+    var muteEnvironment: [String: String]?
 
     func enqueue(_ filename: String) {
         queue.append(filename)
@@ -42,13 +46,21 @@ final class PracticeAudioPlayer: NSObject, NSSoundDelegate {
             playHandler(filename)
             return
         }
-        guard let url = Bundle.module.url(forResource: filename, withExtension: "wav"),
-              let sound = NSSound(contentsOf: url, byReference: false) else {
+        let sound: NSSound?
+        if let soundFactory {
+            sound = soundFactory(filename)
+        } else if let url = Bundle.module.url(forResource: filename, withExtension: "wav") {
+            sound = NSSound(contentsOf: url, byReference: false)
+        } else {
+            sound = nil
+        }
+        guard let sound else {
             finishCurrent()
             return
         }
         currentSound = sound
         sound.delegate = self
+        SoundOutputMute.apply(to: sound, environment: muteEnvironment ?? ProcessInfo.processInfo.environment)
         _ = sound.play()
     }
 

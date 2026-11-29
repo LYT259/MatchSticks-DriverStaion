@@ -33,6 +33,7 @@ app_sources=(
   Sources/MatchSticksDriverStaion/Views/DSStyle.swift
   Sources/MatchSticksDriverStaion/Views/DSControls.swift
   Sources/MatchSticksDriverStaion/PracticeAudioPlayer.swift
+  Sources/MatchSticksDriverStaion/AudioOutputPolicy.swift
   Sources/MatchSticksDriverStaion/PracticeCountdownSpeech.swift
   Sources/MatchSticksDriverStaion/UpdateFlow.swift
   Sources/MatchSticksDriverStaion/MainWindowDoubleClick.swift

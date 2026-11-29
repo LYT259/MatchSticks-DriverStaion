@@ -486,6 +486,8 @@ struct UIStateTests {
         practiceCountdownSpeechTests(check)
         macHardwareMonitoringTests(check)
         macHardwareInterfaceTests(check)
+        audioOutputMuteTests(check)
+        windowScreenPolicyTests(check)
 
         // ③ Mac 状态重采样在后台：主线程睡眠（不跑 runloop）期间采样仍推进
         let sampler = MacStatusMonitor.BackgroundSampler()

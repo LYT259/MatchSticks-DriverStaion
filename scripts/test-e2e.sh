@@ -17,6 +17,11 @@
 # 检测），绝不 pkill -x 或按宽匹配抢占；结束只清理由本脚本记录的 PID 或唯一 WORK 路径下的进程。
 # 测试设置只写 org.ghfrc.driverstation.test.* suite。
 #
+# 屏幕与声音（AGENTS.md「工作流」）：被测 App 以 MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin 启动，
+# 主窗 / Mini 只落 Mac 内建屏，不在外接主屏上弹窗；启动前预检 system_profiler 必须看到内建屏
+# （合盖外接模式直接停止报告，不猜），启动后断言日志出现「测试窗口已放到内建屏」。
+# 同时 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1：声音照常播放、音量为 0，不打扰用户。
+#
 # 用法：bash scripts/test-e2e.sh
 # 可调：MATCHSTICKS_DRIVER_STAION_E2E_HZ_FLOOR（默认 40——本机控制环 50Hz；慢机器场景用 8）
 set -euo pipefail
@@ -112,6 +117,14 @@ require_no_existing_processes() {
 }
 require_no_existing_processes
 
+# 内建屏规则：会弹窗的测试只在本机内建屏上做，不得在外接主屏（用户工作屏）上。
+# 探测不到内建屏（合盖外接模式）就停下报告，不猜、不开窗。
+require_builtin_display() {
+    system_profiler SPDisplaysDataType 2>/dev/null | grep -q "Built-in" \
+        || fail "未探测到内建屏（合盖外接模式？）：按规则不在外接屏上测试，停止。"
+}
+require_builtin_display
+
 WORK="$(mktemp -d "$TMP_BASE/matchsticks-driver-staion-packaged-e2e.XXXXXX")"
 SUPPORT_ROOT="$WORK/support"
 mkdir -p "$SUPPORT_ROOT"
@@ -163,6 +176,8 @@ MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT="$SUPPORT_ROOT" \
 MATCHSTICKS_DRIVER_STAION_LOG_FILE="$WORK/e2e.log" MATCHSTICKS_DRIVER_STATION_LOG_FILE="$WORK/e2e.log" MATCHSTICKS_DS_LOG_FILE="$WORK/e2e.log" GHDS_LOG_FILE="$WORK/e2e.log" \
 MATCHSTICKS_DRIVER_STAION_AUTO_SIM=1 MATCHSTICKS_DRIVER_STATION_AUTO_SIM=1 MATCHSTICKS_DS_AUTO_SIM=1 GHDS_AUTO_SIM=1 \
 MATCHSTICKS_DRIVER_STAION_DISABLE_UPDATE=1 MATCHSTICKS_DRIVER_STATION_DISABLE_UPDATE=1 MATCHSTICKS_DS_DISABLE_UPDATE=1 GHDS_DISABLE_UPDATE=1 \
+MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin \
+MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
   "$WORK/MatchSticksDriverStaion-E2E.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 &
 APP_PID=$!
 
@@ -180,6 +195,25 @@ wait_for_support_log() {
     fail "30s 内新支持目录未产生 .dslog（MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT 未生效？）"
 }
 wait_for_support_log
+
+# 窗口必须真的落到了内建屏：应用放置成功会写「测试窗口已放到内建屏」，探测不到会写另一行。
+wait_placed_on_builtin() {
+    local i=0
+    while [ "$i" -lt 30 ]; do
+        if grep -q "测试窗口已放到内建屏" "$WORK/e2e.log" 2>/dev/null; then
+            echo "  ✓ $(grep -m1 "测试窗口已放到内建屏" "$WORK/e2e.log")"
+            return 0
+        fi
+        if grep -q "未探测到内建屏" "$WORK/e2e.log" 2>/dev/null; then
+            cat "$WORK/e2e.log" | tail -5
+            fail "应用未探测到内建屏，窗口落在系统默认位置（外接主屏）"
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    fail "30s 内日志未见「测试窗口已放到内建屏」（MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN 钩子未生效？）"
+}
+wait_placed_on_builtin
 
 stop_packaged_app() {
     [ -n "${APP_PID:-}" ] || return 0
