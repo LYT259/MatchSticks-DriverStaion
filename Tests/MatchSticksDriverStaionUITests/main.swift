@@ -753,6 +753,16 @@ struct UIStateTests {
         check(cudyDraft.apply(to: cudyDraftModel) && cudyDraftModel.manualRadioIP == "192.168.10.1",
               "changing the robot target never silently clears the independent Radio address")
 
+        let cudyTutorialModel = DSModel(settingsDefaults: makeSuite(suiteNames[16]), persistenceEnabled: true)
+        cudyTutorialModel.teamNumber = 1023
+        let cudyTutorialDraft = ConnectionDraft()
+        cudyTutorialDraft.load(from: cudyTutorialModel)
+        check(cudyTutorialDraft.targetText == "1023" && cudyTutorialDraft.radioIPText.isEmpty &&
+              cudyTutorialDraft.parsedRadioTarget == .automatic && !cudyTutorialDraft.hasChanges(comparedTo: cudyTutorialModel),
+              "the Cudy tutorial profile keeps robot team input and blank automatic Radio input")
+        check(cudyTutorialModel.currentRadioTarget?.host == "10.10.23.1",
+              "the Cudy tutorial profile uses the team-derived Radio address without manualRadioIP")
+
         // ⑧ Radio 状态日志：仅真实翻转回调记录，重复不刷
         let radioModel = DSModel(settingsDefaults: makeSuite(suiteNames[4]), persistenceEnabled: true)
         func radioLogCount(_ needle: String) -> Int {
@@ -1558,6 +1568,9 @@ struct UIStateTests {
         check(setupSource.contains("$draft.radioIPText") && setupSource.contains("Cudy TR1200") &&
               setupSource.contains("model.manualRadioIP"),
               "Connection exposes and synchronizes the independent Cudy TR1200 Radio address field")
+        check(setupSource.contains("Cudy TR1200 教程配置") && setupSource.contains("IP/MAC binding") &&
+              !setupSource.contains("192.168.10.1"),
+              "Cudy tutorial guidance uses automatic team-derived Radio and roboRIO addresses")
         check(!settingsSource.contains("PracticeTimingEditor(model: model)"),
               "Settings no longer contains the practice duration editor")
         check(!operationSource.contains("PracticeTimingEditor(model: model)") &&
