@@ -51,7 +51,7 @@ v0.1.0-alpha.7'ye kadar olan sürümler yeni güncelleme imzasını doğrulayama
 
 ## Gizlilik
 
-Her şey Mac'inizde çalışır. Robot bağlantıları, günlükler ve yakalamalar orada kalır. Başka tek ağ trafiği GitHub'a yapılan güncelleme kontrolüdür.
+Her şey Mac'inizde çalışır. Robot bağlantıları, günlükler ve yakalamalar orada kalır. Her etkinleştirmede ayrıca Mac'inizde bir tanı günlüğü kaydedilir ve 14 gün sonra silinir. “Tanı verilerini paylaş” ayarı varsayılan olarak kapalıdır. Açarsanız, bu günlük her etkinleştirme bittiğinde geliştiriciye yüklenir. İçinde takım numaranız ve robotun IP adresi bulunur; oyun kumandası girişi veya robot programı çıktısı bulunmaz. Başka tek ağ trafiği GitHub'a yapılan güncelleme kontrolüdür.
 
 ## Diller
 

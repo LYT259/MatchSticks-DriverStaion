@@ -11,7 +11,12 @@
 #   ⑥ 正式域 org.ghfrc.driverstation 全量 UserDefaults 键级前后一致（不只看 4 个键）：只有 AppKit 为
 #      SwiftUI Window 场景自动持久化的 NSWindow Frame main/mini 允许变化并单独报告，其余任何键变化都失败；
 #   ⑦ 使能诊断记录（ADR-0011）：E2E 探针让应用连上本机模拟器后自动使能 3 秒再失能，新支持目录的
-#      Sessions/ 下出现一份 .mssession，以 operatorDisable 收尾、使能约 3 秒、无发送失败、无断链。
+#      Sessions/ 下出现一份 .mssession，以 operatorDisable 收尾、使能约 3 秒、无发送失败、无断链；
+#   ⑧ 诊断数据共享（ADR-0011）：AUTO_SIM 会话不读持久化设置，共享开关用测试钩子打开
+#      （MATCHSTICKS_DRIVER_STAION_E2E_DIAGNOSTICS_SHARING=1，仅当上传地址来自显式环境变量时生效），
+#      上传地址指向本机回环上的替身接收端（scripts/diagnostics-receiver-mock.py，:8796）。失能收尾后那一份
+#      记录被自动上传：替身按正式接收端的约定校验（4 字节清单长度 + 清单 JSON + gzip），
+#      恰好收到 1 份且 id 与本地记录一致，Outbox 清空。
 # 全部产物来自 build-app.sh 打出的 .app（含包内 MatchSticksDriverStaionSim）。
 #
 # 隔离与清理：每次运行 mktemp 独立 WORK；前置发现已有的 MatchSticksDriverStaion /
@@ -100,8 +105,15 @@ stop_work_processes() {
         kill -9 $pids 2>/dev/null || true
     fi
 }
+stop_receiver_mock() {
+    [ -n "${MOCK_PID:-}" ] || return 0
+    kill -TERM "$MOCK_PID" 2>/dev/null || true
+    wait "$MOCK_PID" 2>/dev/null || true
+    MOCK_PID=""
+}
 cleanup() {
     stop_work_processes
+    stop_receiver_mock
     cleanup_settings_suite
     if [ -n "${WORK:-}" ]; then
         case "$WORK" in
@@ -186,6 +198,21 @@ snapshot_production_domain() {
 echo "▶ 记录正式域全量设置快照（${PROD_DOMAIN}，不输出实际值）"
 snapshot_production_domain "$WORK/production-before.plist"
 
+# 诊断上传的替身接收端（⑧）：只监听回环，收到第一份合法上传后自行退出
+RECEIVER_PORT=8796
+lsof -nP -iTCP:"$RECEIVER_PORT" -sTCP:LISTEN 2>/dev/null | awk 'NR > 1' | grep -q . \
+    && fail "回环端口 $RECEIVER_PORT 已被占用，替身接收端起不来（本测试不会强杀）"
+python3 scripts/diagnostics-receiver-mock.py --port "$RECEIVER_PORT" --out "$WORK/received" \
+    >"$WORK/receiver.log" 2>&1 &
+MOCK_PID=$!
+i=0
+while [ "$i" -lt 20 ] && ! grep -q "listening on" "$WORK/receiver.log" 2>/dev/null; do
+    kill -0 "$MOCK_PID" 2>/dev/null || { cat "$WORK/receiver.log"; fail "替身接收端启动后立即退出"; }
+    sleep 0.25
+    i=$((i + 1))
+done
+grep -q "listening on" "$WORK/receiver.log" 2>/dev/null || { cat "$WORK/receiver.log"; fail "替身接收端 5s 内未开始监听"; }
+
 echo "▶ 启动包内 MatchSticksDriverStaionSim + 打包版 app（AUTO_SIM 连 127.0.0.1，radio 端口 8080）"
 "$WORK/MatchSticksDriverStaion-E2E.app/Contents/MacOS/MatchSticksDriverStaionSim" --quiet --radio-port 8080 >/dev/null 2>&1 &
 SIM_PID=$!
@@ -205,6 +232,8 @@ MATCHSTICKS_DRIVER_STAION_DISABLE_UPDATE=1 MATCHSTICKS_DRIVER_STATION_DISABLE_UP
 MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin \
 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
 MATCHSTICKS_DRIVER_STAION_E2E_ENABLE_PROBE=3 \
+MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT="http://127.0.0.1:${RECEIVER_PORT}/v1/sessions" \
+MATCHSTICKS_DRIVER_STAION_E2E_DIAGNOSTICS_SHARING=1 \
   "$WORK/MatchSticksDriverStaion-E2E.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 &
 APP_PID=$!
 
@@ -355,6 +384,37 @@ mtime="$(stat -f %m "$DIAG_FILE" 2>/dev/null || echo 0)"
 grep -Eq "诊断记录已保存|Diagnostic log saved" "$WORK/e2e.log" 2>/dev/null \
     || fail "e2e.log 未见「诊断记录已保存」（记录器没有正常收尾）"
 
+echo "▶ 诊断数据共享上传检查（本机回环替身接收端 :${RECEIVER_PORT}；ADR-0011）"
+# 记录收尾后入队、压缩、上传；替身收到第一份合法上传后自行退出。最多等 20s。
+i=0
+while [ "$i" -lt 20 ] && [ ! -s "$WORK/received/summary.json" ]; do
+    sleep 1
+    i=$((i + 1))
+done
+[ -s "$WORK/received/summary.json" ] \
+    || { grep -E "诊断记录|Diagnostic log" "$WORK/e2e.log" 2>/dev/null | tail -6; fail "20s 内替身接收端没有收到上传"; }
+python3 - "$WORK/received/summary.json" "$DIAG_FILE" <<'PY' || fail "上传内容不符合预期"
+import json
+import sys
+
+summary = json.load(open(sys.argv[1], encoding="utf-8"))
+with open(sys.argv[2], encoding="utf-8") as handle:
+    begin = json.loads(handle.readline())
+assert summary["rejected"] == 0, f"有被替身拒绝的上传：{summary['errors']}"
+assert summary["accepted"] == 1, f"应恰好收到 1 份，实际 {summary['accepted']}"
+last = summary["last"]
+assert last["id"] == begin["id"], "上传的会话 id 与本地记录不一致"
+assert last["reason"] == "operatorDisable", f"结束原因应为 operatorDisable：{last['reason']}"
+print(f"收到 1 份合法上传：id {last['id']}，{last['lines']} 行，清单与 gzip 校验通过")
+PY
+# 发完之后 Outbox 不留请求体；应用日志有已上传的回报
+OUTBOX_DIR="$SUPPORT_ROOT/MatchSticksDriverStaion/Outbox"
+[ -z "$(find "$OUTBOX_DIR" -type f -name '*.msdiag' -print -quit 2>/dev/null)" ] \
+    || fail "上传成功后 Outbox 仍有请求体：$(ls "$OUTBOX_DIR" 2>/dev/null | tr '\n' ' ')"
+grep -Eq "诊断记录已上传|Diagnostic log uploaded" "$WORK/e2e.log" 2>/dev/null \
+    || fail "e2e.log 未见「诊断记录已上传」"
+echo "  ✓ 失能后自动上传 1 份，替身校验通过，Outbox 已清空"
+
 # 先停进程再读正式域：确保 app 的设置写入已结算，不会在比较之后才落盘。
 echo "▶ 停打包版并核对正式域全量设置未被测试改动（键级比较，只输出变化键名）"
 stop_packaged_app
@@ -379,4 +439,4 @@ esac
 echo "  ✓ 正式域 ${PROD_DOMAIN} 除 AppKit 窗口框架键外全部一致（框架键变化已逐键报告，实际值不输出）"
 
 echo ""
-echo "✅ 打包版 E2E 通过：进程存活 + 控制环吞吐 ≥ ${HZ_FLOOR}Hz + connected + radio 已响应 + 本次新支持目录日志 + 使能诊断记录 + 正式域除 AppKit 窗口框架键外未变"
+echo "✅ 打包版 E2E 通过：进程存活 + 控制环吞吐 ≥ ${HZ_FLOOR}Hz + connected + radio 已响应 + 本次新支持目录日志 + 使能诊断记录 + 共享上传 + 正式域除 AppKit 窗口框架键外未变"

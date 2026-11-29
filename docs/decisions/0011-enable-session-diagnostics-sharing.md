@@ -72,6 +72,8 @@
 
 `MATCHSTICKS_DRIVER_STAION_E2E_ENABLE_PROBE=<秒>`：连上本机模拟器 1 秒后自动使能一次，到点自动失能。三重闸门，缺一不可：`AUTO_SIM` 会话、已连接、对端是回环地址。它不会对真实机器人生效。
 
+`MATCHSTICKS_DRIVER_STAION_E2E_DIAGNOSTICS_SHARING=1`（PR ③）：`AUTO_SIM` 会话按设计不读持久化设置，端到端测试用这个钩子打开共享开关。三重闸门，缺一不可：`AUTO_SIM` 会话、钩子为 1、上传地址来自显式的 `MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT`。最后一条保证测试数据只会发往测试自己指定的地址，到不了正式接收端。
+
 ## 命名即契约
 
 以下名字随本 ADR 冻结，改动须升版本并同步所有消费者：
@@ -81,7 +83,7 @@
 - tick 编码的位义、游程数组的元素顺序；
 - `SessionEndReason`、`SessionMark`、`SessionSummary` 的取值名；
 - 设置键 `diagnosticsSharing`、Info.plist 键 `MSDiagnosticsEndpoint`；
-- 环境变量 `MATCHSTICKS_DRIVER_STAION_SESSION_LOG`、`_DIAGNOSTICS_ENDPOINT`、`_DIAGNOSTICS_UPLOAD`、`_E2E_ENABLE_PROBE`；
+- 环境变量 `MATCHSTICKS_DRIVER_STAION_SESSION_LOG`、`_DIAGNOSTICS_ENDPOINT`、`_DIAGNOSTICS_UPLOAD`、`_E2E_ENABLE_PROBE`、`_E2E_DIAGNOSTICS_SHARING`；
 - 上传路径 `/v1/sessions` 与请求体的分段格式；
 - 接收端的三档标签名与归因提示名。
 

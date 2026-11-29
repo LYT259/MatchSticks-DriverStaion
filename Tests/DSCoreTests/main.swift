@@ -432,6 +432,8 @@ runTest("appSupportOverride", appSupportOverrideTests)
 runTest("legacyReplayMagic", legacyReplayCompatibilityTests)
 // 使能诊断记录（格式 / 记录器状态机 / 目录维护 / 真实控制环只读探针端到端）
 runAllSessionLogTests()
+// 诊断记录上传队列（退避 / 超限 / 拒绝不重试 / 落盘恢复 / 请求体封帧 / 清单拼装）
+runAllDiagnosticsQueueTests()
 // 双语（放最后：enTableTests 会临时切 shared 语言并在 defer 恢复 system）
 runTest("languageResolve", languageResolveTests)
 runTest("languageManager", languageManagerTests)

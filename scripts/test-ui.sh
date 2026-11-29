@@ -71,6 +71,7 @@ swiftc -parse-as-library -swift-version 5 \
   Sources/MatchSticksDriverStaion/UpdateCheckScheduler.swift Sources/MatchSticksDriverStaion/UpdateReachability.swift \
   Sources/MatchSticksDriverStaion/UpdateProbeTransport.swift Sources/MatchSticksDriverStaion/UpdateRequestRouting.swift \
   Sources/MatchSticksDriverStaion/UpdateRequestTransport.swift Sources/MatchSticksDriverStaion/Views/UpdateBadge.swift \
+  Sources/MatchSticksDriverStaion/DiagnosticsUploader.swift \
   Sources/MatchSticksDriverStaion/MainWindowDoubleClick.swift \
   .build/uitest/BundleModuleShim.swift Sources/MatchSticksDriverStaion/Shortcuts.swift \
   Sources/MatchSticksDriverStaion/XInputUSB/F310XInputReport.swift \
@@ -129,6 +130,7 @@ swiftc -parse-as-library -swift-version 5 \
   Tests/MatchSticksDriverStaionUITests/MacHardwareInterfaceTests.swift \
   Tests/MatchSticksDriverStaionUITests/AcceptanceHooksTests.swift \
   Tests/MatchSticksDriverStaionUITests/SessionRecordingTests.swift \
+  Tests/MatchSticksDriverStaionUITests/DiagnosticsSharingTests.swift \
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuite.swift \
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuiteTests.swift \
   -o .build/MatchSticksDriverStaionUIStateTests

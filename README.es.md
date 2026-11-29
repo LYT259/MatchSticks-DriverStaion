@@ -51,7 +51,7 @@ Las versiones hasta la v0.1.0-alpha.7 no pueden verificar la nueva firma de actu
 
 ## Privacidad
 
-Todo se ejecuta en tu Mac. Las conexiones al robot, los registros y las capturas se quedan ahí. El único otro tráfico de red es la comprobación de actualizaciones en GitHub.
+Todo se ejecuta en tu Mac. Las conexiones al robot, los registros y las capturas se quedan ahí. Cada vez que habilitas también se guarda un registro de diagnóstico en tu Mac, que se borra a los 14 días. La opción «Compartir datos de diagnóstico» está desactivada por defecto. Si la activas, ese registro se sube al desarrollador cuando termina cada habilitación. Contiene tu número de equipo y la dirección IP del robot, pero no las entradas del mando ni la salida del programa del robot. El único otro tráfico de red es la comprobación de actualizaciones en GitHub.
 
 ## Idiomas
 
