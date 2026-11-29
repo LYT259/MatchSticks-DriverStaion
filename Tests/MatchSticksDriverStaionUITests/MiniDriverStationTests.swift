@@ -29,23 +29,31 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
     let styleDefaults = UserDefaults(suiteName: styleSuiteName)!
     let styleModel = DSModel(settingsDefaults: styleDefaults, persistenceEnabled: true)
     check(styleModel.miniReferenceStyle == .niClassic,
-          "Mini reference defaults to NI Classic")
+          "Mini reference defaults to the NI-built FRC Driver Station")
     styleModel.miniReferenceStyle = .firstModern
     check(styleDefaults.string(forKey: "matchsticks.miniReferenceStyle") == "firstModern",
-          "selecting FIRST Modern persists immediately")
+          "selecting FIRST Driver Station persists immediately under the unchanged firstModern value")
     let restoredStyleModel = DSModel(settingsDefaults: styleDefaults, persistenceEnabled: true)
     restoredStyleModel.loadPersistedSettings()
     check(restoredStyleModel.miniReferenceStyle == .firstModern,
-          "FIRST Modern survives a settings restore")
+          "FIRST Driver Station survives a settings restore")
     styleDefaults.set("not-a-real-style", forKey: "matchsticks.miniReferenceStyle")
     let invalidStyleModel = DSModel(settingsDefaults: styleDefaults, persistenceEnabled: true)
     invalidStyleModel.loadPersistedSettings()
     check(invalidStyleModel.miniReferenceStyle == .niClassic,
-          "invalid persisted style falls back to NI Classic")
+          "invalid persisted style falls back to the FRC Driver Station")
     TestSettingsSuite.delete(styleSuiteName)
+    // 显示名用官方产品名；持久化值（rawValue）不随显示名改，老设置原样读回。
+    check(MiniReferenceStyle.niClassic.displayName == "FRC Driver Station" &&
+          MiniReferenceStyle.firstModern.displayName == "FIRST Driver Station" &&
+          MiniReferenceStyle.niClassic.rawValue == "niClassic" &&
+          MiniReferenceStyle.firstModern.rawValue == "firstModern",
+          "Mini reference display names are the official product names with unchanged persisted values")
     check(settingsSource.contains("$model.miniReferenceStyle") &&
-          settingsSource.contains("NI Classic") && settingsSource.contains("FIRST Modern"),
-          "Settings exposes both Mini UI references")
+          settingsSource.contains("label: $0.displayName"),
+          "Settings exposes the Mini UI reference options by their display names")
+    check(!settingsSource.contains("NI Classic") && !settingsSource.contains("FIRST Modern"),
+          "Settings no longer shows the retired NI Classic / FIRST Modern names")
 
     let niSource = source("Sources/MatchSticksDriverStaion/Views/MiniNIClassicView.swift")
     let firstSource = source("Sources/MatchSticksDriverStaion/Views/MiniFIRSTModernView.swift")
@@ -53,9 +61,9 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
     let firstImplementation = firstSource + miniSource
     check(["macStatus.batteryPercent", "macStatus.systemCPUPercent", "enabledElapsed",
            "robotStatus", "joystickSlots", "alliance"].allSatisfy(niImplementation.contains),
-          "NI Classic exposes real Team/status lights/enabled time/PC metrics and Alliance")
+          "the FRC Driver Station reference exposes real Team/status lights/enabled time/PC metrics and Alliance")
     check(["batteryHistory", "Canvas", "model.mode", "model.alliance", "model.connectionDetail"].allSatisfy(firstImplementation.contains),
-          "FIRST Modern exposes real mode, Alliance, Team/IP and live battery history")
+          "the FIRST Driver Station reference exposes real mode, Alliance, Team/IP and live battery history")
 
     // ===== ① 窗口声明：标准标题栏（原生 standardWindowButton 位置与行为，无自绘背景）=====
     let miniScene = String(appSource.slice(from: "Window(\"Mini Driver Station\"", to: "struct RootView"))
