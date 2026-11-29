@@ -27,7 +27,7 @@ func gamepadArtworkTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
     check(GamepadArtworkCatalog.spec(for: .dualsense).imageName == "dualsense",
           "PS5 使用 DualSense 实机资源")
     let generationImages: [GamepadSkin: String] = [
-        .dualshock4: "dualshock4", .dualsense: "dualsense", .direwolf4: "direwolf4",
+        .dualshock4: "dualshock4", .dualsense: "dualsense", .direwolf4: "direwolf4-reference",
     ]
     for (skin, imageName) in generationImages {
         check(GamepadArtworkCatalog.spec(for: skin).imageName == imageName,
@@ -41,8 +41,8 @@ func gamepadArtworkTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
     check(abs((ps4.regions[.leftStickCap]?.midY ?? -1) - (ps4.regions[.rightStickCap]?.midY ?? 0)) <= 1,
           "PS4 对称布局的双摇杆中心应在同一水平线")
     let d4 = GamepadArtworkCatalog.spec(for: .direwolf4)
-    check(d4.referenceSize == CGSize(width: 1968, height: 1364),
-          "冰原狼 4 使用原轮廓和颜色重建的高清正视素材")
+    check(d4.referenceSize == CGSize(width: 492, height: 341),
+          "冰原狼 4 使用飞智官方原生正视商品图，而非重建设备图")
     check((d4.regions[.rightStickCap]?.midY ?? 0) > (d4.regions[.leftStickCap]?.midY ?? 0) &&
           (d4.regions[.rightStickCap]?.midX ?? 0) > (d4.regions[.leftStickCap]?.midX ?? 0),
           "冰原狼 4 正视保留真实的非对称摇杆布局，不强行拉平")
@@ -138,7 +138,7 @@ func gamepadArtworkTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
         check(alpha == 0, "Xbox 握把外阴影 (原图 \(x), \(y)) 必须完全透明，当前 alpha \(alpha)")
     }
 
-    for name in ["dualshock4", "direwolf4"] {
+    for name in ["dualshock4", "direwolf4-reference"] {
         guard let image = NSImage(contentsOf: imageURL.deletingLastPathComponent().appendingPathComponent("\(name).png"))?
             .cgImage(forProposedRect: nil, context: nil, hints: nil), let data = image.dataProvider?.data else {
             check(false, "\(name) 原生透明度可读取")

@@ -55,7 +55,7 @@ if [ ! -d "$BUILD_DIR/MatchSticksDriverStaion_MatchSticksDriverStaion.bundle" ];
 fi
 cp -R "$BUILD_DIR/MatchSticksDriverStaion_MatchSticksDriverStaion.bundle" "$APP/Contents/Resources/"
 RESOURCE_DIR="$APP/Contents/Resources/MatchSticksDriverStaion_MatchSticksDriverStaion.bundle/Contents/Resources"
-for REQUIRED in FOGHORN.wav ArtworkCredits.txt dualsense.png dualshock4.png xbox-series.png f310.png direwolf4.png \
+for REQUIRED in FOGHORN.wav ArtworkCredits.txt dualsense.png dualshock4.png xbox-series.png f310.png direwolf4-reference.png \
     extreme3dpro.png extreme3dpro-base.png extreme3dpro-handle.png; do
     if [ ! -f "$RESOURCE_DIR/$REQUIRED" ]; then
         echo "  ✗ 应用资源缺失：$REQUIRED" >&2
