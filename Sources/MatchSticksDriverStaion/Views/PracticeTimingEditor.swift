@@ -17,9 +17,6 @@ struct PracticePreparationTimeControl: View {
             Slider(value: $model.practiceStartDelay, in: 0...30, step: 1)
                 .accessibilityLabel(tr("准备时间"))
                 .controlSize(.small)
-            Text(tr("0 秒关闭；开启至少 5 秒，保证完整播报"))
-                .font(.caption)
-                .foregroundStyle(DSTheme.textSecondary)
         }
     }
 }
@@ -72,6 +69,7 @@ private struct PracticeTimelineDragSession {
 }
 
 /// 真实比例比赛时间线：拖动相邻阶段的分隔线调整时长，松开后一次性写回模型。
+/// 「应用官方时序」不在这里，在面板标题行右端（OperationView.matchTimelinePanel）。
 struct PracticeMatchTimeline: View {
     let model: DSModel
     @State private var dragSession: PracticeTimelineDragSession?
@@ -79,12 +77,11 @@ struct PracticeMatchTimeline: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            PracticePreparationTimeControl(model: model)
-            HStack {
-                Button(tr("应用官方时序")) { model.applyPracticeTimingPreset() }
-                    .buttonStyle(DSActionStyle())
-                    .controlSize(.small)
-                Spacer(minLength: 12)
+            // 准备时间滑杆靠左（最宽 420），总时长靠右。
+            HStack(alignment: .center, spacing: 16) {
+                PracticePreparationTimeControl(model: model)
+                    .frame(maxWidth: 420)
+                Spacer(minLength: 0)
                 Text(practiceClock(configuration.totalDuration))
                     .font(.system(size: 20, weight: .semibold).monospacedDigit())
             }
