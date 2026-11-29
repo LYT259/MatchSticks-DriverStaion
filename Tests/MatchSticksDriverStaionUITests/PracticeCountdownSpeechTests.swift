@@ -58,9 +58,9 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
               "\(invalid) 秒自动归一到 5 秒并完整播报")
     }
 
-    let persistenceSuiteName = "org.ghfrc.driverstation.test.uitests.practice-start-delay.\(UUID().uuidString)"
+    let persistenceSuiteName = TestSettingsSuite.register("org.ghfrc.driverstation.test.uitests.practice-start-delay")
     let persistenceSuite = UserDefaults(suiteName: persistenceSuiteName)!
-    defer { persistenceSuite.removePersistentDomain(forName: persistenceSuiteName) }
+    defer { TestSettingsSuite.delete(persistenceSuiteName) }
     let persisted = DSModel(settingsDefaults: persistenceSuite, persistenceEnabled: true)
     persisted.practiceStartDelay = 0
     persisted.practiceStartDelay = 1

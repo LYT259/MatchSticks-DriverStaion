@@ -9,9 +9,9 @@ import DSCore
 
 @MainActor
 func practiceProgressTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
-    let suiteName = "org.ghfrc.driverstation.test.uitests.practice-progress.\(UUID().uuidString)"
+    let suiteName = TestSettingsSuite.register("org.ghfrc.driverstation.test.uitests.practice-progress")
     let suite = UserDefaults(suiteName: suiteName)!
-    defer { suite.removePersistentDomain(forName: suiteName) }
+    defer { TestSettingsSuite.delete(suiteName) }
 
     // ===== A. 主线程停顿跨越阶段边界：恢复后进入正确阶段 =====
     // 定时器已挂在 .common 模式，但 NSTimer 在主线程停顿后只补发一次：固定 tick(0.1)

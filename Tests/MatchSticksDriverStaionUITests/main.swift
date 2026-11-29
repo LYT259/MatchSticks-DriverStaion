@@ -167,7 +167,7 @@ struct UIStateTests {
         check(snap.enabled == false, "estop path keeps operator disabled")
 
         // E-Stop 全场雾号：首次触发立即播放，锁存期间不叠放，复位本身静音
-        let estopAudioSuiteName = "org.ghfrc.driverstation.test.uitests.estop-audio.\(UUID().uuidString)"
+        let estopAudioSuiteName = TestSettingsSuite.register("org.ghfrc.driverstation.test.uitests.estop-audio")
         let estopAudio = DSModel(settingsDefaults: makeSuite(estopAudioSuiteName), persistenceEnabled: false)
         var estopAudioPlayCount = 0
         estopAudio.estopSoundPlayer = { estopAudioPlayCount += 1 }
@@ -511,9 +511,12 @@ struct UIStateTests {
         check(jmRun.latestPublishedJoysticks.first?.axes.first == 0.25, "timer-driven polling feeds the control snapshot")
         try? FileManager.default.removeItem(atPath: stallPath)
 
+        // 测试套件自身的清理契约：删除 suite 必须连它的 plist 一起删掉
+        testSettingsSuiteTests(check)
+
         // ===== 设置域隔离 / manualIP 持久化 / 已应用地址警告 / 状态日志（2026-11-21）=====
 
-        let suiteNames = (0..<19).map { _ in "org.ghfrc.driverstation.test.uitests.\(UUID().uuidString)" }
+        let suiteNames = (0..<19).map { _ in TestSettingsSuite.register("org.ghfrc.driverstation.test.uitests") }
         func makeSuite(_ name: String) -> UserDefaults { UserDefaults(suiteName: name)! }
 
         // ⑤ MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE 解析：非空有效 → 独立 suite；
@@ -1221,7 +1224,7 @@ struct UIStateTests {
 
         // ===== Task 2：比赛信息 / 录制持久化（2026-11-22）=====
 
-        let task2SuiteNames = (0..<8).map { _ in "org.ghfrc.driverstation.test.uitests.task2.\(UUID().uuidString)" }
+        let task2SuiteNames = (0..<8).map { _ in TestSettingsSuite.register("org.ghfrc.driverstation.test.uitests.task2") }
 
         // ⑮ 比赛信息：赛事 / Game Data / 场次类型 即时落盘、重启恢复、清空不残留、非法场次类型忽略
         let matchSuite = makeSuite(task2SuiteNames[1])
@@ -1442,7 +1445,7 @@ struct UIStateTests {
               "recording test scratch directory is removed")
 
         for name in suiteNames + [estopAudioSuiteName] + task2SuiteNames {
-            UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
+            TestSettingsSuite.delete(name)
         }
 
         // ===== 点击输入框外部退出编辑（2026-11-21）=====
@@ -2012,6 +2015,10 @@ struct UIStateTests {
               englishTable.contains("\"已请求打开系统设置；若未跳转到对应页面，请按上方路径进入。\" = \"Requested to open System Settings; if the right pane didn't come up, follow the path above.\";"),
               "the Privacy & Security button and request wording have English translations")
 
+        // 整轮运行的最后：所有登记过的测试 suite 必须连同 plist 一起消失（任何一个仍在都算失败）
+        let leftoverSuites = TestSettingsSuite.deleteAll()
+        check(leftoverSuites.isEmpty,
+              "the test run leaves no settings suite plist behind (left: \(leftoverSuites.prefix(3).joined(separator: ", ")))")
         print("MatchSticks Driver Station UI state: \(checks) checks, \(failures.count) failures")
         for failure in failures { print("FAIL: \(failure)") }
         exit(failures.isEmpty ? 0 : 1)

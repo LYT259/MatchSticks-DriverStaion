@@ -98,9 +98,9 @@ func macHardwareMonitoringTests(_ check: @MainActor (@autoclosure () -> Bool, St
           temperatures.batteryCelsius == 30,
           "Temperature summaries retain their actual sensor boundaries without guessing CPU or GPU mappings")
 
-    let suiteName = "org.ghfrc.driverstation.test.mac-history.\(UUID().uuidString)"
+    let suiteName = TestSettingsSuite.register("org.ghfrc.driverstation.test.mac-history")
     let suite = UserDefaults(suiteName: suiteName)!
-    defer { suite.removePersistentDomain(forName: suiteName) }
+    defer { TestSettingsSuite.delete(suiteName) }
     let historyModel = DSModel(settingsDefaults: suite, persistenceEnabled: false)
     let sampled = MacStatusSnapshot(systemCPUPercent: 12.5, coreCPUPercentages: [10, 20],
                                     processMemoryMB: 128, memory: memory, gpu: gpu,

@@ -106,9 +106,9 @@ func environmentCompatibilityTests() {
 func settingsMigrationTests() {
     check(SettingsStore.defaultPrefix == "matchsticks." && SettingsStore.legacyPrefix == "ghds.",
           "设置前缀映射固定")
-    let name = "matchsticks-driver-staion-settings-" + UUID().uuidString
+    let name = TestSettingsSuite.register("matchsticks-driver-staion-settings")
     let defaults = UserDefaults(suiteName: name)!
-    defer { defaults.removePersistentDomain(forName: name) }
+    defer { TestSettingsSuite.delete(name) }
 
     // 默认前缀 = matchsticks.；旧 ghds. 自动参与回退迁移
     defaults.set(254, forKey: "ghds.teamNumber")

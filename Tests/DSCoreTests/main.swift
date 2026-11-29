@@ -432,6 +432,12 @@ runTest("languageManager", languageManagerTests)
 runTest("enTable", enTableTests)
 runTest("localizationSourceCoverage", localizationSourceCoverageTests)
 runTest("webuiLanguage", webuiLanguageTests)
+runTest("testSettingsSuite", testSettingsSuiteTests)
+
+// 整轮运行的最后：所有登记过的测试 suite 必须连同 plist 一起消失（任何一个仍在都算失败）
+let leftoverSuites = TestSettingsSuite.deleteAll()
+check(leftoverSuites.isEmpty,
+      "the test run leaves no settings suite plist behind (left: \(leftoverSuites.prefix(3).joined(separator: ", ")))")
 
 print("\n\(checks) checks, \(failures.count) failures")
 for f in failures { print("  ✗ \(f)") }

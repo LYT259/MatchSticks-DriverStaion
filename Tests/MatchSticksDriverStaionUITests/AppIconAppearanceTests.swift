@@ -246,7 +246,7 @@ func appIconAppearanceTests(_ check: @MainActor (@autoclosure () -> Bool, String
     NSApplication.shared.appearance = previousAppearance
 
     // ===== F. 独立设置键持久化 / 恢复 / 非法值 =====
-    let iconSuiteNames = (0..<3).map { _ in "org.ghfrc.driverstation.test.uitests.appicon.\(UUID().uuidString)" }
+    let iconSuiteNames = (0..<3).map { _ in TestSettingsSuite.register("org.ghfrc.driverstation.test.uitests.appicon") }
     func makeIconSuite(_ name: String) -> UserDefaults { UserDefaults(suiteName: name)! }
 
     let suite = makeIconSuite(iconSuiteNames[0])
@@ -352,7 +352,7 @@ func appIconAppearanceTests(_ check: @MainActor (@autoclosure () -> Bool, String
     NSApplication.shared.appearance = previousAppAppearance
 
     for name in iconSuiteNames {
-        UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
+        TestSettingsSuite.delete(name)
     }
 
     // ===== H. 设置页放置守卫：并入 General 的卡片选择器，无独立面板 / 灰色脚注 / 分段+28px 旧形态 =====

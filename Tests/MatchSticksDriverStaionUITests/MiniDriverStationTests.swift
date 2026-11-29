@@ -25,7 +25,7 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
     check(!appSource.isEmpty && !miniSource.isEmpty,
           "mini driver station tests load their source fixtures")
 
-    let styleSuiteName = "org.ghfrc.driverstation.test.uitests.mini-style.\(UUID().uuidString)"
+    let styleSuiteName = TestSettingsSuite.register("org.ghfrc.driverstation.test.uitests.mini-style")
     let styleDefaults = UserDefaults(suiteName: styleSuiteName)!
     let styleModel = DSModel(settingsDefaults: styleDefaults, persistenceEnabled: true)
     check(styleModel.miniReferenceStyle == .niClassic,
@@ -42,7 +42,7 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
     invalidStyleModel.loadPersistedSettings()
     check(invalidStyleModel.miniReferenceStyle == .niClassic,
           "invalid persisted style falls back to NI Classic")
-    styleDefaults.removePersistentDomain(forName: styleSuiteName)
+    TestSettingsSuite.delete(styleSuiteName)
     check(settingsSource.contains("$model.miniReferenceStyle") &&
           settingsSource.contains("NI Classic") && settingsSource.contains("FIRST Modern"),
           "Settings exposes both Mini UI references")
@@ -121,7 +121,7 @@ private func miniDriverStationRenderTests(_ check: @MainActor (@autoclosure () -
     let previousAppearance = NSApplication.shared.appearance
     NSApplication.shared.appearance = NSAppearance(named: .aqua)
     defer { NSApplication.shared.appearance = previousAppearance }
-    let model = DSModel(settingsDefaults: UserDefaults(suiteName: "org.ghfrc.driverstation.test.uitests.mini.\(UUID().uuidString)"),
+    let model = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.mini").defaults,
                         persistenceEnabled: false)
     let bar = MiniConsoleBar(model: model, flow: DriverStationWindowFlow(), refresh: RobotRefreshFlow())
         .frame(width: CGFloat(width), height: CGFloat(height))
@@ -175,7 +175,7 @@ private func miniReferenceStyleRenderTests(_ check: @MainActor (@autoclosure () 
     defer { NSApplication.shared.appearance = previousAppearance }
 
     for style in MiniReferenceStyle.allCases {
-        let model = DSModel(settingsDefaults: UserDefaults(suiteName: "org.ghfrc.driverstation.test.uitests.mini-style-render.\(UUID().uuidString)"),
+        let model = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.mini-style-render").defaults,
                             persistenceEnabled: false)
         model.miniReferenceStyle = style
         model.teamNumber = 8810
@@ -213,7 +213,7 @@ private func miniReferenceStyleRenderTests(_ check: @MainActor (@autoclosure () 
 private func miniNarrowReferenceStyleRenderTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
     let width = 736, height = 200
     for style in MiniReferenceStyle.allCases {
-        let model = DSModel(settingsDefaults: UserDefaults(suiteName: "org.ghfrc.driverstation.test.uitests.mini-narrow.\(UUID().uuidString)"),
+        let model = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.mini-narrow").defaults,
                             persistenceEnabled: false)
         model.miniReferenceStyle = style
         let renderer = ImageRenderer(content: MiniConsoleBar(model: model, flow: DriverStationWindowFlow(), refresh: RobotRefreshFlow())
@@ -435,7 +435,7 @@ private func makeOffscreenDriverStationWindow(identifier: NSUserInterfaceItemIde
 @MainActor
 private func miniDriverStationRefreshTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
     // 模型层：未连接 → 注入的刷新动作被真实调用；已连接 → 不打断链路、不假装刷新
-    let refreshModel = DSModel(settingsDefaults: UserDefaults(suiteName: "org.ghfrc.driverstation.test.uitests.refresh.\(UUID().uuidString)"),
+    let refreshModel = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.refresh").defaults,
                                persistenceEnabled: false)
     var refreshCalls = 0
     refreshModel.robotConnectionRefresher = { refreshCalls += 1 }
@@ -453,7 +453,7 @@ private func miniDriverStationRefreshTests(_ check: @MainActor (@autoclosure () 
           "refresh while connected explains itself in the log")
 
     // 未注入（生产路径）：调用真实 DSClient.refreshConnection（未 start → 无副作用，不崩溃）
-    let productionModel = DSModel(settingsDefaults: UserDefaults(suiteName: "org.ghfrc.driverstation.test.uitests.refresh2.\(UUID().uuidString)"),
+    let productionModel = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.refresh2").defaults,
                                   persistenceEnabled: false)
     check(productionModel.refreshRobotConnection(),
           "the production refresh path stays callable without a started control loop")

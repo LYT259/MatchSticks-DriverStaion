@@ -23,7 +23,7 @@ func updateChannelTests(_ check: @MainActor (@autoclosure () -> Bool, String) ->
           "the beta channel adds Sparkle's beta channel on top of the default channel")
 
     // ===== B. 持久化：即时落盘（新旧键）、重启恢复、变化钩子 =====
-    let suiteNames = (0..<5).map { _ in "org.ghfrc.driverstation.test.uitests.updatechannel.\(UUID().uuidString)" }
+    let suiteNames = (0..<5).map { _ in TestSettingsSuite.register("org.ghfrc.driverstation.test.uitests.updatechannel") }
     func makeSuite(_ name: String) -> UserDefaults { UserDefaults(suiteName: name)! }
 
     let suite = makeSuite(suiteNames[0])
@@ -91,7 +91,7 @@ func updateChannelTests(_ check: @MainActor (@autoclosure () -> Bool, String) ->
     check(autoSim.updateChannel == .beta, "channel restores before the persistence gate like language and appearance")
 
     for name in suiteNames {
-        UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
+        TestSettingsSuite.delete(name)
     }
 
     // ===== C. 设置页放置守卫：独立「软件更新」面板、即时绑定、英文表 =====
