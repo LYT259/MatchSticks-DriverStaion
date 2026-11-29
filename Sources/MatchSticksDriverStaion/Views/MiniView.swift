@@ -15,7 +15,9 @@ struct MiniView: View {
                 flow.perform = { effect in
                     DriverStationWindowPresenter.apply(effect,
                                                        openMini: { openWindow(id: "mini") },
-                                                       openMain: { openWindow(id: "main") })
+                                                       openMain: { openWindow(id: "main") },
+                                                       knownMini: flow.attachedMiniWindow,
+                                                       knownMain: flow.attachedMainWindow)
                 }
                 flow.send(.miniWindowAppeared)
             }
