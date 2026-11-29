@@ -46,7 +46,8 @@ echo "== remote: MDS_SMOKE under xvfb =="
 SIM_PID=""
 if [ -n "$SIM_BIN" ]; then "$SIM_BIN" > "$REMOTE_DIR/sim.log" 2>&1 & SIM_PID=$!; sleep 2; fi
 set +e
-xvfb-run -a -s "-screen 0 1280x800x24" env MDS_SMOKE=1 "$APP" > "$REMOTE_DIR/smoke.log" 2>&1
+SMOKE_MODE=core; [ -n "$SIM_BIN" ] && SMOKE_MODE=robot
+xvfb-run -a -s "-screen 0 1280x800x24" env MDS_SMOKE="$SMOKE_MODE" "$APP" > "$REMOTE_DIR/smoke.log" 2>&1
 RC=$?
 set -e
 [ -n "$SIM_PID" ] && kill "$SIM_PID" 2>/dev/null

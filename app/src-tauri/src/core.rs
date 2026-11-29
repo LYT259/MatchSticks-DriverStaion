@@ -87,12 +87,15 @@ pub fn spawn_pump(app: AppHandle) {
     }).ok();
 }
 
-/// Dev-only smoke (`MDS_SMOKE=1`): drives the real in-process core the way the UI commands do —
-/// configure → connect to the simulator at 127.0.0.1 → enable → E-Stop → reset → stats — prints
-/// `MDS_SMOKE: PASS|FAIL <label>` lines and exits. Lets CI / scripts validate Rust → Swift → network
-/// without a UI automation driver.
+/// Dev-only smoke, driven inside the real app process the way the UI commands do:
+///   MDS_SMOKE=core  — no robot: configure / start / state polling / enable refused while disconnected /
+///                     E-Stop latch on the DS side / reset / stop (for hosts without the macOS simulator, CI, xvfb).
+///   MDS_SMOKE=robot — with the roboRIO simulator at 127.0.0.1: adds connected / enable reaches the robot /
+///                     E-Stop latched on the robot / cleared / stats (macOS dev machine).
+/// Prints `MDS_SMOKE: PASS|FAIL <label>` lines and exits.
 pub fn spawn_smoke(app: AppHandle) {
-    if std::env::var("MDS_SMOKE").is_err() { return; }
+    let Ok(mode) = std::env::var("MDS_SMOKE") else { return };
+    let mode = if mode == "core" { "core" } else { "robot" };
     std::thread::Builder::new().name("ds-core-smoke".into()).spawn(move || {
         let state = app.state::<AppState>();
         let mut failed = 0;
@@ -101,43 +104,52 @@ pub fn spawn_smoke(app: AppHandle) {
             if !ok { failed += 1; }
         };
         let core = { let mut g = state.core.lock().unwrap(); g.get_or_insert_with(|| Core::new().expect("core")).clone_ref() };
+        let mut status;
+        let pump = |secs: f64, until: &dyn Fn(&serde_json::Value) -> bool| -> serde_json::Value {
+            let mut s = serde_json::Value::Null;
+            let t0 = Instant::now();
+            while Instant::now() - t0 < Duration::from_secs_f64(secs) {
+                core.heartbeat(); std::thread::sleep(Duration::from_millis(100));
+                s = serde_json::from_str::<serde_json::Value>(&core.poll_json().unwrap_or_default()).unwrap_or(serde_json::Value::Null);
+                if until(&s) { break; }
+            }
+            s
+        };
         check(core.configure(0, Some("127.0.0.1"), 0) == 0, "configure".into());
         check(core.start() == 0, "start".into());
-        let mut status = serde_json::Value::Null;
-        let t0 = Instant::now();
-        while Instant::now() - t0 < Duration::from_secs(8) {
-            core.heartbeat(); std::thread::sleep(Duration::from_millis(100));
-            status = serde_json::from_str::<serde_json::Value>(&core.poll_json().unwrap_or_default()).unwrap_or(serde_json::Value::Null);
-            if status["commState"] == "connected" { break; }
-        }
-        check(status["commState"] == "connected", format!("connected host={}", status["host"]));
+        status = pump(8.0, &|s| s["commState"] == "connected" || (mode == "core" && s["commState"] == "searching"));
+        let connected = status["commState"] == "connected";
+        check(connected || mode == "core", format!("connected host={}", status["host"]));
+        check(connected || mode == "core", format!("commState={}", status["commState"]));
+        for _ in 0..5 { core.heartbeat(); std::thread::sleep(Duration::from_millis(100)); }
+        status = serde_json::from_str::<serde_json::Value>(&core.poll_json().unwrap_or_default()).unwrap_or(serde_json::Value::Null);
+        check(status["watchdogTripped"] == false, "healthy after heartbeats".into());
         check(core.set_control(true, false, 0, 0) == 0, "enable command".into());
-        let t0 = Instant::now();
-        while Instant::now() - t0 < Duration::from_secs(3) {
-            core.heartbeat(); std::thread::sleep(Duration::from_millis(100));
-            status = serde_json::from_str::<serde_json::Value>(&core.poll_json().unwrap_or_default()).unwrap_or(serde_json::Value::Null);
-            if status["robot"]["enabled"] == true { break; }
+        if connected {
+            status = pump(3.0, &|s| s["robot"]["enabled"] == true);
+            check(status["robot"]["enabled"] == true, format!("robot enabled battery={}", status["batteryVoltage"]));
+        } else {
+            status = pump(2.0, &|s| s["enabled"] == false && s["enableRefused"] == "not connected");
+            check(status["enabled"] == false && status["enableRefused"] == "not connected", format!("enable refused: {}", status["enableRefused"]));
         }
-        check(status["robot"]["enabled"] == true, format!("robot enabled battery={}", status["batteryVoltage"]));
         check(core.set_control(false, true, 0, 0) == 0, "estop command".into());
-        let t0 = Instant::now();
-        while Instant::now() - t0 < Duration::from_secs(3) {
-            core.heartbeat(); std::thread::sleep(Duration::from_millis(100));
-            status = serde_json::from_str::<serde_json::Value>(&core.poll_json().unwrap_or_default()).unwrap_or(serde_json::Value::Null);
-            if status["robot"]["estop"] == true { break; }
+        if !connected { status = pump(2.0, &|s| s["estopLatched"] == true); }
+        check(status["estopLatched"] == true, "estop latched on DS".into());
+        if connected {
+            status = pump(3.0, &|s| s["robot"]["estop"] == true);
+            check(status["robot"]["estop"] == true, "robot estop latched".into());
         }
-        check(status["robot"]["estop"] == true, "robot estop latched".into());
         check(core.clear_estop() == 0, "estop reset command".into());
-        let t0 = Instant::now();
-        while Instant::now() - t0 < Duration::from_secs(4) {
-            core.heartbeat(); std::thread::sleep(Duration::from_millis(100));
-            status = serde_json::from_str::<serde_json::Value>(&core.poll_json().unwrap_or_default()).unwrap_or(serde_json::Value::Null);
-            if status["robot"]["estop"] == false && status["lossPercent"].is_u64() || status["lossPercent"].is_f64() { break; }
+        if connected {
+            status = pump(4.0, &|s| s["robot"]["estop"] == false && s["lossPercent"].is_number());
+            check(status["robot"]["estop"] == false, "robot estop cleared".into());
+            check(status["lossPercent"].is_number(), format!("stats loss={}", status["lossPercent"]));
+        } else {
+            status = pump(2.0, &|s| s["estopLatched"] == false);
+            check(status["estopLatched"] == false, "estop cleared on DS".into());
         }
-        check(status["robot"]["estop"] == false, "robot estop cleared".into());
-        check(status["lossPercent"].is_number(), format!("stats loss={}", status["lossPercent"]));
         let _ = core.stop();
-        eprintln!("MDS_SMOKE: {}", if failed == 0 { "ALL PASS" } else { "{failed} FAILED" });
+        eprintln!("MDS_SMOKE: {} (mode {mode})", if failed == 0 { "ALL PASS".to_string() } else { format!("{failed} FAILED") });
         std::process::exit(if failed == 0 { 0 } else { 1 });
     }).ok();
 }
