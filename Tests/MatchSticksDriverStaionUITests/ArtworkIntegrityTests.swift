@@ -335,7 +335,7 @@ func direwolfGuideCalibrationTest(_ check: (@autoclosure () -> Bool, String) -> 
     var minY = Double.greatestFiniteMagnitude, maxY = -Double.greatestFiniteMagnitude
     for y in max(0, Int(window.minY))..<min(bytes.height, Int(window.maxY)) {
         for x in max(0, Int(window.minX))..<min(bytes.width, Int(window.maxX))
-        where bytes.alpha[y * bytes.width + x] >= 0.9 && bytes.luminance(y * bytes.width + x) < 0.5 {
+        where bytes.alpha[y * bytes.width + x] >= 0.9 && bytes.luminance(y * bytes.width + x) < 0.65 {
             sumX += Double(x); sumY += Double(y); count += 1
             minX = min(minX, Double(x)); maxX = max(maxX, Double(x))
             minY = min(minY, Double(y)); maxY = max(maxY, Double(y))
