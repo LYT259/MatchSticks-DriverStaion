@@ -546,6 +546,29 @@ func recordReplayScenario() {
     try? FileManager.default.removeItem(at: recURL)
 }
 
+func replayResponseBatchTCPBoundaryTest() {
+    let recURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        .appendingPathComponent("matchsticks-replay-boundary-\(Int.random(in: 0...999_999)).dsrec")
+    let recorder = try! PacketRecorder(fileURL: recURL)
+    recorder.record(.controlOut, Data([0]))
+    recorder.record(.responseIn, Data([1]))
+    recorder.record(.tcpOut, Data([2]))
+    recorder.record(.responseIn, Data([3]))
+    recorder.record(.controlOut, Data([4]))
+    recorder.record(.responseIn, Data([5]))
+    recorder.close()
+    defer { try? FileManager.default.removeItem(at: recURL) }
+
+    let source = try! ReplaySource(fileURL: recURL)
+    let first = source.responseBatch(from: 0)
+    check(first.batch == [Data([1]), Data([3])],
+          "TCP 记录不得截断同一控制包的应答批次（got \(first.batch.map { Array($0) })）")
+    check(first.next == 4, "第一批游标停在下一个 controlOut（got \(first.next)）")
+    let second = source.responseBatch(from: first.next)
+    check(second.batch == [Data([5])], "下一控制包的应答仍独立成组（got \(second.batch.map { Array($0) })）")
+    check(second.next == source.records.count, "末尾游标前进到记录结束（got \(second.next)/\(source.records.count)）")
+}
+
 import Foundation
 import DSCore
 
@@ -1468,6 +1491,7 @@ func runAllPhase2Tests() {
     runTest("watchdogScenario", watchdogScenario)
     runTest("brownoutScenario", brownoutScenario)
     runTest("longRunScenario", longRunScenario)
+    runTest("replayResponseBatchTCPBoundary", replayResponseBatchTCPBoundaryTest)
     runTest("recordReplayScenario", recordReplayScenario)
     runTest("dslogTests", dslogTests)
     runTest("settingsStoreTests", settingsStoreTests)
