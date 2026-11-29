@@ -291,6 +291,9 @@ final class DSModel {
     /// @Observable 数组会让 USB 页每 20ms 整页失效重建。控制路径不读它（见 controlSlots）。
     var joystickSlots: [JoystickSlot] = []
     var lastHIDScanAt: Date?
+    /// 手柄造型手动覆盖（uniqueID → 造型；缺键 = 自动识别）。@Observable：写入即让读取
+    /// 造型 / 型号标题 / 覆盖值的界面失效重画——下拉改型号后不必等轴/按键变化就换图。
+    private(set) var gamepadSkinOverrides: [String: GamepadSkin] = [:]
     /// 控制槽位（非 UI 发布）：50Hz 每 tick 刷新最新手柄值并进控制快照。结构真值在此，
     /// rebuildSlots/moveSlot 先改它，再按需发布到 joystickSlots。紧凑数组按 slot.index 升序，
     /// 空洞不在其中，只在 wireJoysticks 输出时占位。
@@ -1685,11 +1688,14 @@ final class DSModel {
     }
 
     /// 手动覆盖（nil = 回自动识别）。key 含 uniqueID：同款两只手柄可分别指定。
+    /// 本会话改过的设备以内存表为准；没改过的回落到已持久化的值。
     func gamepadSkinOverride(for slot: JoystickSlot) -> GamepadSkin? {
-        settings.string("gamepadSkin." + slot.uniqueID).flatMap(GamepadSkin.init(rawValue:))
+        if let skin = gamepadSkinOverrides[slot.uniqueID] { return skin }
+        return settings.string("gamepadSkin." + slot.uniqueID).flatMap(GamepadSkin.init(rawValue:))
     }
 
     func setGamepadSkinOverride(_ skin: GamepadSkin?, for slot: JoystickSlot) {
+        gamepadSkinOverrides[slot.uniqueID] = skin
         settings.set("gamepadSkin." + slot.uniqueID, skin?.rawValue)
     }
 
