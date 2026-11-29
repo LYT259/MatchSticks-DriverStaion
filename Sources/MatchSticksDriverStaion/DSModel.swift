@@ -227,6 +227,10 @@ final class DSModel {
     private(set) var watchdogNotFed = false
     private var watchdogMissCount = 0
     var macStatus = MacStatusSnapshot(systemCPUPercent: 0, processMemoryMB: 0)
+    var macCPUHistory: [MacCPUHistorySample] = []
+    var macGPUHistory: [MacGPUHistorySample] = []
+    var macTemperatureHistory: [MacTemperatureHistorySample] = []
+    var macBatteryHistory: [MacBatteryHistorySample] = []
     var localNetworkSummary = tr("检测中…")
     let permissionMonitor = PermissionRuntimeMonitor()
     private let networkMonitor = NetworkPathMonitor()
@@ -266,6 +270,7 @@ final class DSModel {
     var ramTotal: UInt32 = 0
     var diskFree: UInt32 = 0
     var can = CANMetrics()
+    var canHistory: [CANHistorySample] = []
     var joystickOutputs: [JoystickOutput] = []
     var lossPercent: Double = 0
     var txCount: UInt64 = 0
@@ -356,8 +361,17 @@ final class DSModel {
     var practiceDelayTime: TimeInterval = 2 {
         didSet { settings.set("practiceDelayTime", practiceDelayTime) }
     }
-    var practiceStartDelay: TimeInterval = 2 {
-        didSet { settings.set("practiceStartDelay", practiceStartDelay) }
+    var practiceStartDelay: TimeInterval = PracticeCountdownPlan.minimumStartDelay {
+        didSet {
+            if practiceStartDelay > 0 && practiceStartDelay < PracticeCountdownPlan.minimumStartDelay {
+                practiceStartDelay = PracticeCountdownPlan.minimumStartDelay
+            } else {
+                settings.set("practiceStartDelay", practiceStartDelay)
+            }
+        }
+    }
+    var practicePreparationIsValid: Bool {
+        practiceStartDelay == 0 || practiceStartDelay >= PracticeCountdownPlan.minimumStartDelay
     }
     var practiceSeasonYear = 2026 {
         didSet {
@@ -434,6 +448,10 @@ final class DSModel {
         }
     }
 
+    var miniReferenceStyle = MiniReferenceStyle.niClassic {
+        didSet { settings.set("miniReferenceStyle", miniReferenceStyle.rawValue) }
+    }
+
     // MARK: 应用图标（运行中 Dock 图标；独立两维偏好：样式 × 外观，与界面主题互不影响）
 
     var iconStyle = IconStyle.color {
@@ -452,6 +470,19 @@ final class DSModel {
     }
     let appIconCenter = AppIconCenter()
     private var isRestoringIconPreferences = false
+
+    // MARK: 更新渠道（stable / beta；UpdateCenter 映射为 Sparkle allowedChannels）
+
+    /// 渠道偏好：didSet 即时落盘（键 updateChannel，新旧键规则由 SettingsStore 统一处理）；
+    /// 真实变化时通知 UpdateCenter（attach 注入），由其在 GitHub 可达时重新检查。
+    var onUpdateChannelChange: ((UpdateChannel) -> Void)?
+    var updateChannel: UpdateChannel = .stable {
+        didSet {
+            guard updateChannel != oldValue else { return }
+            settings.set("updateChannel", updateChannel.rawValue)
+            onUpdateChannelChange?(updateChannel)
+        }
+    }
 
     // MARK: 事件日志
 
@@ -550,6 +581,13 @@ final class DSModel {
         if let raw = settings.string("appearance"), let mode = AppearanceMode(rawValue: raw) {
             appearanceMode = mode
         }
+        if let raw = settings.string("miniReferenceStyle"), let style = MiniReferenceStyle(rawValue: raw) {
+            miniReferenceStyle = style
+        }
+        // 更新渠道与语言 / 外观 / 图标同属偏好：门控前恢复（AUTO_SIM 会话同样按上次选择检查更新）
+        if let raw = settings.string("updateChannel"), let channel = UpdateChannel(rawValue: raw) {
+            updateChannel = channel
+        }
         guard persistenceEnabled else { return }
         if let t = settings.integer("teamNumber"), t > 0 { teamNumber = t }
         if let ip = settings.string("manualIP") { manualIP = ip }
@@ -564,7 +602,10 @@ final class DSModel {
         if let v = settings.double("practiceAutoTime"), v >= 1 { practiceAutoTime = v }
         if let v = settings.double("practiceTeleopTime"), v >= 15 { practiceTeleopTime = v }
         if let v = settings.double("practiceDelayTime"), v >= 0 { practiceDelayTime = v }
-        if let v = settings.double("practiceStartDelay"), v >= 0 { practiceStartDelay = v }
+        if let v = settings.double("practiceStartDelay"), v >= 0 {
+            practiceStartDelay = v > 0 && v < PracticeCountdownPlan.minimumStartDelay
+                ? PracticeCountdownPlan.minimumStartDelay : v
+        }
         if let year = settings.integer("practiceSeasonYear"), PracticeTimingPreset.forYear(year) != nil {
             practiceSeasonYear = year
         }
@@ -1209,6 +1250,10 @@ final class DSModel {
 
     func startPractice() {
         guard !sequencer.phase.isActive, !timeoutActive else { return }
+        guard practicePreparationIsValid else {
+            log(tr("准备时间须为 0 秒或至少 %d 秒，才能完整播报", Int(PracticeCountdownPlan.minimumStartDelay)))
+            return
+        }
         practiceAudio.stop()
         practiceCountdownSpeech.stop()
         let breakdown: PracticeSequencer.TeleopBreakdown? = practiceSeasonYear >= 2026
@@ -1685,7 +1730,7 @@ final class DSModel {
         seatPositions = seatPositions.filter { present.contains($0.key) || seatMemory.contains($0.key) }
     }
 
-    // MARK: .dslog 采样（1Hz）
+    // MARK: 本机监控历史与 .dslog 采样（1Hz）
 
     private func updateDSLogWriter() {
         if dslogEnabled {
@@ -1710,11 +1755,43 @@ final class DSModel {
         }
     }
 
+    func recordMacStatusSample(_ sample: MacStatusSnapshot) {
+        let now = sample.sampledAt
+        guard now != .distantPast else { return }
+        macCPUHistory = MacHardwareMath.trimmed(macCPUHistory, at: now, timestamp: \.timestamp)
+        macGPUHistory = MacHardwareMath.trimmed(macGPUHistory, at: now, timestamp: \.timestamp)
+        macTemperatureHistory = MacHardwareMath.trimmed(macTemperatureHistory, at: now, timestamp: \.timestamp)
+        macBatteryHistory = MacHardwareMath.trimmed(macBatteryHistory, at: now, timestamp: \.timestamp)
+        macCPUHistory.append(MacCPUHistorySample(timestamp: now, systemPercent: sample.systemCPUPercent,
+                                                 loads: sample.coreCPUPercentages))
+        if let gpu = sample.gpu {
+            macGPUHistory.append(MacGPUHistorySample(timestamp: now, deviceUtilization: gpu.deviceUtilization,
+                                                     rendererUtilization: gpu.rendererUtilization,
+                                                     tilerUtilization: gpu.tilerUtilization))
+        }
+        if !sample.temperatures.isEmpty {
+            macTemperatureHistory.append(MacTemperatureHistorySample(timestamp: now, readings: sample.temperatures))
+        }
+        if let percent = sample.batteryPercent {
+            macBatteryHistory.append(MacBatteryHistorySample(timestamp: now, percent: percent,
+                                                             onAC: sample.onAC ?? false, charging: sample.isCharging))
+        }
+    }
+
+    func recordCANSample(utilization: Float, connected: Bool, at now: Date = Date()) {
+        canHistory = MacHardwareMath.trimmed(canHistory, at: now, window: 3_600, timestamp: \.timestamp)
+        guard connected, utilization.isFinite else { return }
+        canHistory.append(CANHistorySample(timestamp: now,
+                                          utilization: Double(min(100, max(0, utilization)))))
+    }
+
     private func appendDSLogEntry() {
         // 读后台采样缓存（IOKit/mach 重采样已移出主线程）；日志写器仍在本主线程 tick 内
-        if let sampled = macStatusSampler.latest {
+        if let sampled = macStatusSampler.latest, sampled.sampledAt != macStatus.sampledAt {
             macStatus = sampled
+            recordMacStatusSample(sampled)
         }
+        recordCANSample(utilization: can.utilizationPercent, connected: commConnected)
         applyLocalNetworkSummary(networkMonitor.summary)
         appendWPILogSamples()
         guard let w = dslogWriter, commConnected else { return }

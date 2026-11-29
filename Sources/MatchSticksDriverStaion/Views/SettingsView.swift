@@ -9,6 +9,7 @@ struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 generalPanel
+                updatePanel
                 dashboardPanel
                 audioPanel
                 matchPanel
@@ -40,6 +41,14 @@ struct SettingsView: View {
                     DSSelectOption(value: AppearanceMode.dark, label: tr("深色")),
                 ])
                 .frame(width: 360)
+            }
+            settingsSeparator
+            settingsRow(tr("Mini UI 参考")) {
+                DSSelectControl(title: tr("Mini UI 参考"), selection: $model.miniReferenceStyle, options: [
+                    DSSelectOption(value: .niClassic, label: "NI Classic"),
+                    DSSelectOption(value: .firstModern, label: "FIRST Modern"),
+                ])
+                    .frame(width: 200)
             }
             settingsSeparator
             settingsRow(tr("比赛年份")) {
@@ -95,6 +104,26 @@ struct SettingsView: View {
                     .controlSize(.small)
                     .tint(DSTheme.accent)
             }
+        }
+    }
+
+    // 软件更新：stable / beta 渠道（Sparkle 原生渠道过滤，每次加载 appcast 时重读 allowedChannels）。
+    // 切换即时生效并持久化；UpdateCenter 在 GitHub 可达时立即重新检查（不可达则退避重试，见 ADR-0004）。
+    private var updatePanel: some View {
+        settingsGroup(tr("软件更新")) {
+            settingsRow(tr("更新渠道")) {
+                DSSegmentedControl(title: tr("更新渠道"), selection: $model.updateChannel, options: [
+                    DSSelectOption(value: UpdateChannel.stable, label: tr("稳定版")),
+                    DSSelectOption(value: UpdateChannel.beta, label: tr("测试版")),
+                ])
+                .frame(width: 360)
+            }
+            settingsSeparator
+            Text(tr("测试版会同时接收稳定版与测试版更新；切换渠道后在 GitHub 可达时立即重新检查。"))
+                .font(.system(size: 11))
+                .foregroundStyle(DSTheme.textSecondary)
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 

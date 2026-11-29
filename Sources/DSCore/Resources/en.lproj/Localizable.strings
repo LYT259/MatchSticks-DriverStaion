@@ -6,6 +6,7 @@
 "跟随系统" = "Follow System";
 "界面语言" = "Language";
 "外观" = "Appearance";
+"Mini UI 参考" = "Mini UI Reference";
 "浅色" = "Light";
 "深色" = "Dark";
 "默认跟随系统语言；手动选择立即生效。" = "Follows the system language by default; a manual choice takes effect immediately.";
@@ -50,6 +51,15 @@
 "已请求重新搜索机器人" = "Robot re-search requested";
 "已连接机器人，无需刷新；刷新仅在未连接时重新搜索。" = "The robot is already connected; refresh only re-searches while disconnected.";
 "失能机器人" = "Disable the robot";
+"已使能时间" = "Enabled Time";
+"PC 电池" = "PC Battery";
+"正常" = "OK";
+"未就绪" = "Not Ready";
+"机器人电压历史" = "Robot Battery History";
+
+/* ===== GitHub Star（Views/GitHubStarButton，主窗口工具栏可访问名称与帮助）===== */
+"在 GitHub 上给 MatchSticks Driver Station 点 Star" = "Star MatchSticks Driver Station on GitHub";
+"在默认浏览器中打开 MatchSticks Driver Station 的 GitHub 仓库页面" = "Opens the MatchSticks Driver Station repository on GitHub in your default browser";
 
 /* ===== 侧栏与页面导航（MatchSticksDriverStaionApp：操作 / 监测两组，监测含 Mac · 机器人 · 摄像头 · 控制台）===== */
 "驾驶" = "Drive";
@@ -127,26 +137,29 @@
 "未选择" = "Not selected";
 "Dashboard 须为 AdvantageScope / Elastic / Shuffleboard 的逗号分隔列表" = "Dashboard must be a comma-separated list of AdvantageScope / Elastic / Shuffleboard";
 "比赛年份" = "Season";
-"官方时序" = "Official Timing";
 "应用官方时序" = "Apply Official Timing";
 "比赛时间线" = "Match Timeline";
+"拖动分隔线调整各阶段时长；用于下一次练习。" = "Drag the dividers to adjust phase durations for the next practice run.";
+"左右拖动，松开后保存" = "Drag horizontally; release to save";
+"拖动调整 %@ 与 %@ 的时长" = "Drag to adjust the durations of %@ and %@";
 "过渡" = "Transition";
 "Transition Shift" = "Transition Shift";
 "每个 Alliance Shift" = "Each Alliance Shift";
 "Endgame" = "Endgame";
-"将开始前等待设为 0，并应用所选年份的官方比赛时长。" = "Sets Start Delay to 0 and applies the selected season's official match timing.";
-"自动阶段" = "Autonomous";
+   "自动阶段" = "Autonomous";
 "遥控阶段" = "Teleoperated";
 "阶段间等待" = "Delay Between Phases";
 "Auto → Teleop 过渡" = "Auto → Teleop Transition";
 "开始前等待" = "Start Delay";
+"自动识别" = "Auto Detect";
+"准备时间" = "Preparation Time";
+"关闭" = "Off";
+"0 秒关闭；开启至少 5 秒，保证完整播报" = "0s disables preparation; enabling requires at least 5s for the full announcement";
+"准备时间须为 0 秒或至少 %d 秒，才能完整播报" = "Preparation time must be 0s or at least %ds for the full announcement";
 "播放阶段提示音" = "Play Phase Sounds";
 "播放使能/失能音效" = "Play Enable/Disable Sounds";
 "声音" = "Sound";
-"在「驾驶」页面开始练习；时长设置用于下一次练习。" = "Start practice on the Drive page; durations apply to the next practice run.";
-"练习时序" = "Practice Timing";
-"时长设置用于下一次练习。" = "Durations apply to the next practice run.";
-"自动 %d 秒 · 遥控 %d 秒" = "Auto %d s · Teleop %d s";
+   "自动 %d 秒 · 遥控 %d 秒" = "Auto %d s · Teleop %d s";
 "%d 秒" = "%d s";
 "赛事名称" = "Event Name";
 "可选" = "Optional";
@@ -204,8 +217,63 @@
 "%@ · 类型 %d" = "%@ · Type %d";
 "等待控制器回传资源数据" = "Waiting for controller resource data";
 
-/* ===== MacStatusView（Mac 页：Mac 状态面板）===== */
+/* ===== MacStatusView（Mac 页：逐核心 CPU / GPU / 内存 / 温度 / 电池）===== */
 "Mac 状态" = "Mac Status";
+"CPU" = "CPU";
+"GPU" = "GPU";
+"物理内存" = "Physical Memory";
+"本机网络" = "Local Network";
+"%d 个核心" = "%d Cores";
+"总占用" = "Total Usage";
+"最近 10 分钟" = "Last 10 Minutes";
+"正在采集逐核心 CPU 数据" = "Collecting Per-Core CPU Data";
+"至少获得两次采样后显示各核心占用。" = "Per-core usage appears after at least two samples.";
+"GPU 核心" = "GPU Cores";
+"GPU 使用中的统一内存" = "GPU Unified Memory in Use";
+"GPU 数据不可用" = "GPU Data Unavailable";
+"当前系统没有提供可读取的 GPU 性能统计。" = "The system is not providing readable GPU performance statistics.";
+"系统没有提供逐核心 GPU 占用；这里只显示真实可用的指标，不生成逐核心估计值。" = "The system does not provide per-core GPU utilization. Only actual available metrics are shown; per-core values are not estimated.";
+"曲线为 GPU Device 总占用 · 最近 10 分钟" = "The chart shows total GPU Device utilization · last 10 minutes";
+"已用 %@ / 共 %@" = "%@ Used of %@";
+"内存分类：App、联动内存、已压缩" = "Memory categories: App, wired, compressed";
+"App 内存" = "App Memory";
+"联动内存" = "Wired Memory";
+"已压缩" = "Compressed";
+"可用内存" = "Available Memory";
+"物理内存数据暂不可用" = "Physical memory data is temporarily unavailable";
+"主要进程（按常驻内存排序）" = "Top Processes by Resident Memory";
+"进程内存数据暂不可用" = "Process memory data is temporarily unavailable";
+"温度" = "Temperature";
+"SoC 最高温" = "SoC Maximum";
+"电池温度" = "Battery Temperature";
+"未检测到可用的温度传感器" = "No Usable Temperature Sensors";
+"读取失败或当前硬件不提供温度数据时，不会显示估计温度。" = "No estimated temperatures are shown when readings fail or the hardware does not provide them.";
+"全部传感器" = "All Sensors";
+"SoC 取 PMU tdie 传感器最高值。其他名称来自系统；没有依据时不猜测其与 CPU 或 GPU 的对应关系。" = "SoC is the highest PMU tdie reading. Other names come from the system; mappings to CPU or GPU are not guessed without evidence.";
+"风扇转速" = "Fan Speed";
+"不可用" = "Unavailable";
+"风扇转速不可用：macOS 未授权当前应用读取风扇；本应用不安装特权辅助工具。" = "Fan speed is unavailable: macOS does not grant this app access to fan readings; no privileged helper is installed.";
+"电池电量" = "Battery Level";
+"电量" = "Charge";
+"正在充电" = "Charging";
+"绿色区间为正在充电；其余时间为未充电。仅保留最近 10 分钟。" = "Green intervals are charging; other intervals are not charging. Only the last 10 minutes are retained.";
+"没有检测到电池。" = "No battery detected.";
+"正在积累历史数据" = "Collecting History";
+"至少获得两次采样后显示曲线。" = "The chart appears after at least two samples.";
+"正在积累温度历史" = "Collecting Temperature History";
+"正在积累电池历史" = "Collecting Battery History";
+"传感器" = "Sensor";
+"开始" = "Start";
+"结束" = "End";
+"最小" = "Minimum";
+"最大" = "Maximum";
+"CAN 总线历史" = "CAN Bus History";
+"连接期间每秒记录 · 最近 1 小时" = "Recorded once per second while connected · last hour";
+"当前 %.1f%% · 仅在机器人连接期间记录，不用离线零值填充曲线。" = "Current: %.1f%% · Recorded only while the robot is connected; no offline zero-value filler.";
+"等待 CAN 采样" = "Waiting for CAN Samples";
+"连接机器人后持续记录 CAN 总线占用率，便于回看异常。" = "CAN bus utilization is recorded continuously after connecting, making earlier anomalies visible.";
+"自动识别" = "Auto-Detect";
+
 "电池" = "Battery";
 "供电方式" = "Power Source";
 "外接电源" = "AC Power";
@@ -433,6 +501,7 @@
 /* ===== UpdateBadge / UpdateFlow / UpdateCenter ===== */
 "正在检查更新（后台静默，不影响使用）" = "Checking for updates (silent background, no disruption)";
 "正在后台下载新版本 %d%%（低优先级，可忽略，不影响使用）" = "Downloading the new version in the background: %d%% (low priority, ignorable)";
+"正在下载更新" = "Downloading update";
 "正在安装更新，应用即将重启…" = "Installing the update; the app will restart…";
 "重启更新" = "Restart to Update";
 "暂不能重启更新：%@。角标保留；满足条件后即可点击。" = "Can't restart for update: %@. The badge stays; click once conditions allow.";
@@ -440,7 +509,7 @@
 "驾驶台状态未接入（安全门保守阻断）" = "Driver station state not wired (safety gate blocking conservatively)";
 "更新组件已禁用（MATCHSTICKS_DRIVER_STAION_DISABLE_UPDATE=1）" = "Updater disabled (MATCHSTICKS_DRIVER_STAION_DISABLE_UPDATE=1)";
 "未配置" = "not configured";
-"更新组件就绪（当前版本 %@，feed %@）" = "Updater ready (version %@, feed %@)";
+"更新组件就绪（当前版本 %@，feed %@，渠道 %@）" = "Updater ready (version %@, feed %@, channel %@)";
 "更新组件未启动：%@（不影响使用）" = "Updater not started: %@ (app still works)";
 "重启更新被安全门阻断：%@" = "Restart-for-update blocked by safety gate: %@";
 "重启更新：安全门放行（%@ → %@），立即安装并重启" = "Restart for update: safety gate open (%@ → %@), installing and restarting now";
@@ -449,8 +518,21 @@
 "AUTOTAP：%ds 后替操作员点击重启更新（安全门照常现场求值）" = "AUTOTAP: clicking restart-for-update for the operator in %d s (safety gate evaluated live)";
 "AUTOTAP：替操作员点击重启更新（安全门照常现场求值）" = "AUTOTAP: clicked restart-for-update for the operator (safety gate evaluated live)";
 "更新检查完成：已是最新版本" = "Update check complete: up to date";
-"更新检查/下载失败（静默跳过，下次启动再试）%@" = "Update check/download failed (skipped silently, retried next launch) %@";
+"更新检查失败（静默跳过，%d 秒后重试）：%@" = "Update check failed (silent; retrying in %d s): %@";
 "更新：应用即将重启（安装器接管）" = "Update: app restarting now (installer taking over)";
+"GitHub 可达，开始检查更新（渠道 %@）" = "GitHub reachable; checking for updates (channel %@)";
+"默认路由不可达，经有线 Ethernet 连通 GitHub：%@" = "Default route unreachable; GitHub reached over wired Ethernet: %@";
+"GitHub 不可达，%d 秒后重试（第 %d 次）：%@" = "GitHub unreachable; retrying in %d s (attempt %d): %@";
+"网络路径变化，立即重新探测 GitHub" = "Network path changed; probing GitHub again now";
+"更新渠道切换为 %@（GitHub 可达时重新检查）" = "Update channel switched to %@ (re-checking when GitHub is reachable)";
+"检查触发被 Sparkle 拒绝（已有检查进行中），稍后重试" = "Check trigger refused by Sparkle (another check in progress); retrying shortly";
+
+/* ===== Settings：软件更新渠道 ===== */
+"软件更新" = "Software Updates";
+"更新渠道" = "Update Channel";
+"稳定版" = "Stable";
+"测试版" = "Beta";
+"测试版会同时接收稳定版与测试版更新；切换渠道后在 GitHub 可达时立即重新检查。" = "Beta receives both stable and beta updates. Switching channels re-checks immediately once GitHub is reachable.";
 
 /* ===== CameraView（摄像头页：MOCK 图像源）===== */
 "模拟器 MOCK 图像源（真实 SystemCore 流协议待实测）" = "Simulator MOCK image source (real SystemCore stream protocol TBD)";
