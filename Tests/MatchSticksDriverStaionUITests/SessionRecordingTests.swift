@@ -1,0 +1,169 @@
+import AppKit
+import DSCore
+
+// MARK: 使能诊断记录的应用层接线（DSModel）：每次使能一份、结束原因取自触发路径、运行环境快照。
+//
+// 不调用 start()（不启动控制环、不开套接字）：只启动诊断记录，目录指向临时位置；
+// 链路与客户端事件由测试直接投递，走与 client.eventHandler 相同的处理路径。
+
+@MainActor
+func sessionRecordingTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let fileManager = FileManager.default
+    let root = fileManager.temporaryDirectory
+        .appendingPathComponent("matchsticks-driver-staion-sessionrecording-\(UUID().uuidString)", isDirectory: true)
+    try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fileManager.removeItem(at: root) }
+
+    func directory(_ label: String) -> URL { root.appendingPathComponent(label, isDirectory: true) }
+    func makeModel(_ label: String) -> DSModel {
+        let model = DSModel()
+        model.estopSoundPlayer = {}
+        model.startSessionRecording(directory: directory(label))
+        return model
+    }
+    func files(_ label: String) -> [URL] {
+        ((try? fileManager.contentsOfDirectory(at: directory(label), includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == SessionLogFormat.fileExtension }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+    func lines(_ label: String) -> [[String: Any]] {
+        guard let url = files(label).first else { return [] }
+        return SessionLogReader.lines(in: (try? Data(contentsOf: url)) ?? Data())
+    }
+    func int(_ line: [String: Any], _ key: String) -> Int? { (line[key] as? NSNumber)?.intValue }
+    func text(_ line: [String: Any], _ key: String) -> String? { line[key] as? String }
+    func types(_ rows: [[String: Any]]) -> [String] { rows.compactMap { $0["type"] as? String } }
+    func summary(_ rows: [[String: Any]]) -> [String: Any] { (rows.last?["summary"] as? [String: Any]) ?? [:] }
+
+    // ① 操作员使能 → 失能：一份文件，原因 operatorDisable；事件日志、链路状态都在时间线里
+    let model = makeModel("operator")
+    check(files("operator").isEmpty, "只启动诊断记录不建文件")
+    model.teamNumber = 254
+    model.manualIP = "127.0.0.1"
+    model.handleClientEventForTest(.commState(.connected(host: "127.0.0.1")))
+    model.handleClientEventForTest(.log("link established with 127.0.0.1"))
+    model.pumpSessionRecording()
+    check(files("operator").isEmpty, "未使能不建文件")
+    model.setEnabled(true)
+    check(model.enabled, "已连接时使能成功")
+    model.pumpSessionRecording()
+    check(files("operator").count == 1, "按下使能即建一份文件（\(files("operator").count)）")
+    model.handleClientEventForTest(.log("tcp channel open (127.0.0.1:1740)"))
+    model.setEnabled(false)
+    check(model.enabled == false, "失能")
+    model.finishSessionRecordingNow()
+    let operatorRows = lines("operator")
+    let operatorKinds = types(operatorRows)
+    check(operatorKinds == ["begin", "event", "event", "event", "disabled", "event", "end"],
+          "行序：预卷事件 → 使能事件 → 客户端事件 → disabled → 失能事件 → end（\(operatorKinds)）")
+    check(text(operatorRows.last ?? [:], "reason") == "operatorDisable", "结束原因 = 操作员失能")
+    let begin = operatorRows.first ?? [:]
+    check(int(begin, "team") == 254 && text(begin, "manualIP") == "127.0.0.1", "begin 带队伍号与机器人地址")
+    check((begin["simulator"] as? NSNumber)?.boolValue == true && text(begin, "connectedHost") == "127.0.0.1",
+          "回环地址标明是模拟器")
+    check(int(begin, "connectedBeforeMs") ?? -1 >= 0, "begin 记下使能前已连接")
+    let operatorSummary = summary(operatorRows)
+    check(int(operatorSummary, "enabledMs") ?? -1 >= 0 && int(operatorSummary, "uncleanExit") == 0,
+          "summary：使能时长已知、非异常退出")
+    let preRollEvent = operatorRows.first { text($0, "text")?.hasPrefix("link established") == true } ?? [:]
+    check((preRollEvent["t"] as? NSNumber)?.doubleValue ?? 0 <= 0, "连上机器人之后的事件以负 t 进预卷")
+
+    // ② 急停：原因 estop，summary.estop，带 estop 标记
+    let estop = makeModel("estop")
+    estop.handleClientEventForTest(.commState(.connected(host: "10.2.54.2")))
+    estop.setEnabled(true)
+    estop.triggerEstop()
+    estop.finishSessionRecordingNow()
+    let estopRows = lines("estop")
+    check(text(estopRows.last ?? [:], "reason") == "estop", "急停：结束原因 = estop（\(text(estopRows.last ?? [:], "reason") ?? "nil")）")
+    check((summary(estopRows)["estop"] as? NSNumber)?.boolValue == true, "急停：summary.estop")
+    check(estopRows.contains { text($0, "type") == "mark" && text($0, "kind") == "estop" }, "急停：带 estop 标记")
+    check((estopRows.first?["simulator"] as? NSNumber)?.boolValue == false, "非回环地址标明是真机器人")
+
+    // ③ UI 看门狗：原因 watchdog，带冻结时长
+    let watchdog = makeModel("watchdog")
+    watchdog.handleClientEventForTest(.commState(.connected(host: "10.2.54.2")))
+    watchdog.setEnabled(true)
+    watchdog.handleClientEventForTest(.watchdogTripped(frozenSeconds: 0.21))
+    check(watchdog.enabled == false, "看门狗触发后失能")
+    watchdog.finishSessionRecordingNow()
+    let watchdogRows = lines("watchdog")
+    let watchdogSummary = summary(watchdogRows)
+    check(text(watchdogRows.last ?? [:], "reason") == "watchdog", "看门狗：结束原因 = watchdog")
+    check(int(watchdogSummary, "uiStalls") == 1 && int(watchdogSummary, "maxUiStallMs") == 210,
+          "看门狗：UI 卡顿 1 次、210ms（\(String(describing: watchdogSummary["uiStalls"]))）")
+
+    // ④ 通信失联：原因 autoDisable，带原因细节与链路落下标记
+    let auto = makeModel("auto")
+    auto.handleClientEventForTest(.commState(.connected(host: "10.2.54.2")))
+    auto.setEnabled(true)
+    auto.handleClientEventForTest(.commState(.searching))
+    auto.handleClientEventForTest(.autoDisabled(reason: "communication lost (> 1250ms silence)"))
+    check(auto.enabled == false, "自动失能后失能")
+    auto.finishSessionRecordingNow()
+    let autoRows = lines("auto")
+    check(text(autoRows.last ?? [:], "reason") == "autoDisable", "失联：结束原因 = autoDisable")
+    let autoDisabled = autoRows.first { text($0, "type") == "disabled" } ?? [:]
+    check(text(autoDisabled, "detail") == "communication lost (> 1250ms silence)", "失联：disabled 行带原因细节")
+    check(autoRows.contains { text($0, "type") == "mark" && text($0, "kind") == "linkDown" },
+          "失联：时间线里有链路落下标记")
+
+    // ⑤ 使能中应用退出：按 appQuit 收尾
+    let quit = makeModel("quit")
+    quit.handleClientEventForTest(.commState(.connected(host: "127.0.0.1")))
+    quit.setEnabled(true)
+    quit.finishSessionRecordingNow()
+    check(text(lines("quit").last ?? [:], "reason") == "appQuit", "使能中退出：结束原因 = appQuit")
+
+    // ⑥ 安全门拒绝的使能不建文件
+    let denied = makeModel("denied")
+    denied.commState = .searching
+    denied.setEnabled(true)
+    denied.pumpSessionRecording()
+    check(denied.enabled == false && files("denied").isEmpty, "未连接时使能被拒，不建文件")
+
+    // ⑦ 运行环境快照
+    let snapshot = makeModel("snapshot")
+    snapshot.teamNumber = 8
+    snapshot.commState = .connected(host: "172.22.11.2")
+    let manifest = snapshot.sessionManifest(practice: true)
+    check(manifest.teamNumber == 8 && manifest.simulator == false && manifest.practice == true, "快照：队伍号、真机器人、练习赛")
+    check(manifest.candidates == ["10.0.8.2", "172.22.11.2"] && manifest.connectedHost == "172.22.11.2",
+          "快照：发送候选与当前主机（\(manifest.candidates)）")
+    check(manifest.mode == "teleoperated" && manifest.alliance == "red1" && manifest.protocolKind == "ni",
+          "快照：模式、站位、协议")
+    check(manifest.controlPeriodMS == 20 && manifest.silenceLimitMS == 1250 && manifest.heartbeatLimitMS == 200,
+          "快照：控制环节拍与两个阈值")
+    check(manifest.cpuCores > 0 && manifest.memoryGB > 0 && ["arm64", "x86_64"].contains(manifest.architecture),
+          "快照：本机硬件概况")
+    check(manifest.osVersion.isEmpty == false, "快照：带操作系统版本")
+    check(manifest.appVersion.contains("/") == false && manifest.build.contains("/") == false,
+          "快照：版本号与构建号里不夹带路径")
+    snapshot.commState = .connected(host: "127.0.0.1")
+    check(snapshot.sessionManifest(practice: false).simulator == true, "快照：回环主机判为模拟器")
+
+    // ⑧ 环境开关：只认最新前缀
+    check(SessionLogFormat.disabledByEnvironment(environment: [:]) == false, "默认开启诊断记录")
+    check(SessionLogFormat.disabledByEnvironment(environment: ["MATCHSTICKS_DRIVER_STAION_SESSION_LOG": "0"]),
+          "MATCHSTICKS_DRIVER_STAION_SESSION_LOG=0 关闭诊断记录")
+    check(SessionLogFormat.disabledByEnvironment(environment: ["GHDS_SESSION_LOG": "0"]) == false,
+          "旧前缀别名不会关掉新功能")
+
+    // ⑨ 再次启动：上次没写完的记录被补上「异常退出」
+    let relaunchDirectory = directory("relaunch")
+    try? fileManager.createDirectory(at: relaunchDirectory, withIntermediateDirectories: true)
+    let unfinished = relaunchDirectory.appendingPathComponent("session-old.\(SessionLogFormat.fileExtension)")
+    try? "{\"type\":\"begin\",\"format\":1}\n".write(to: unfinished, atomically: true, encoding: .utf8)
+    try? fileManager.setAttributes(
+        [.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: unfinished.path)
+    let relaunch = makeModel("relaunch")
+    relaunch.pumpSessionRecording() // 补标记在记录队列上执行，等它落盘
+    let relaunchRows = SessionLogReader.lines(in: (try? Data(contentsOf: unfinished)) ?? Data())
+    check(text(relaunchRows.last ?? [:], "reason") == "uncleanExit", "再次启动：补上「异常退出」标记")
+
+    // 每个场景恰好一份文件
+    for label in ["operator", "estop", "watchdog", "auto", "quit", "relaunch"] {
+        check(files(label).count == 1, "\(label)：恰好一份记录（\(files(label).count)）")
+    }
+    check(files("snapshot").isEmpty, "只取快照不建文件")
+}

@@ -677,3 +677,9 @@
 "开始 Timeout" = "Start Timeout";
 "取消 Timeout" = "Cancel Timeout";
 "Timeout 进行中" = "Timeout in progress";
+
+/* ===== 使能诊断记录（DSModel：每次使能一份；SessionRecorder 回报与 E2E 探针）===== */
+"诊断记录已保存：%@" = "Diagnostic log saved: %@";
+"诊断记录无法创建（%@），本次使能没有记录" = "Could not create the diagnostic log (%@); this enable run was not recorded";
+"诊断记录写入中断（%@），本次使能的记录不完整" = "Diagnostic log write failed (%@); the record of this enable run is incomplete";
+"E2E 使能探针：1 秒后自动使能，%.1f 秒后自动失能（仅本机模拟器）" = "E2E enable probe: enabling in 1 s, disabling after %.1f s (local simulator only)";
