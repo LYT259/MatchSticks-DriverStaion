@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Sparkle
 import DSCore
@@ -59,6 +60,11 @@ final class UpdateCenter {
     private var immediateInstallHandler: (() -> Void)?
     /// showReadyToInstallAndRelaunch 的回复（immediateInstallHandler 缺席时的兜底路径）
     private var readyReply: ((SPUUserUpdateChoice) -> Void)?
+    /// 退出即安装（ADR-0008）：应用退出时已就绪 → 走安装回复但不重启（安装器只替换、不重开）
+    fileprivate var installingOnQuit = false
+    /// E2E 测试钩子：MATCHSTICKS_DRIVER_STAION_UPDATE_AUTOQUIT=1 时就绪后不点击、延时正常退出（走 NSApp.terminate，与 Cmd+Q 同路径）
+    private let autoQuit = DSEnvironment.isEnabled("UPDATE_AUTOQUIT")
+    private let autoQuitDelay = TimeInterval(DSEnvironment.string("UPDATE_AUTOQUIT_DELAY") ?? "") ?? 3
     private var reachability: UpdateReachability?
     private var delegate: UpdateDelegate?
     private var driver: SilentUpdateDriver?
@@ -104,6 +110,13 @@ final class UpdateCenter {
             }
             logLine?(tr("更新组件已禁用（MATCHSTICKS_DRIVER_STAION_DISABLE_UPDATE=1）") + legacyNote)
             return
+        }
+        // 退出即安装（ADR-0008）：正常退出（Cmd+Q / NSApp.terminate）时若新版本已就绪，退出前触发安装回复；
+        // Sparkle 的独立安装器等本进程退出后替换 bundle，不自动重开（updaterShouldRelaunchApplication 在该路径返回 false）。
+        // 不做安全门判定：进程本身正在结束，机器人侧看门狗随进程退出失能，安装不产生新的控制中断。
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applicationWillTerminate() }
         }
         let delegate = UpdateDelegate(center: self)
         let driver = SilentUpdateDriver(center: self)
@@ -322,6 +335,28 @@ final class UpdateCenter {
                 requestRestartAndRelaunch()
             }
         }
+        if autoQuit {
+            logLine?(tr("AUTOQUIT：新版本已就绪，%ds 后不点击直接退出（退出即安装）", Int(autoQuitDelay)))
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(autoQuitDelay))
+                guard case .ready = flow.phase else { return }
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
+    // MARK: 退出即安装（ADR-0008）
+
+    /// 正常退出时若新版本已就绪且尚未安装：触发安装回复，让 Sparkle 的独立安装器在本进程退出后完成替换。
+    /// 不走安全门（进程正在结束，看门狗随之失能）；不自动重开（见 updaterShouldRelaunchApplication）。
+    fileprivate func applicationWillTerminate() {
+        guard case .ready = flow.phase, readyReply != nil || immediateInstallHandler != nil else { return }
+        installingOnQuit = true
+        logLine?(tr("应用退出：新版本 %@ 已就绪，退出时安装（不自动重启）", pendingVersion))
+        flow.beganInstalling()
+        triggerInstall()
+        // 给 Sparkle 启动独立安装器留出时间：安装器等待本进程退出后再替换 bundle
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
     }
 
     /// willInstallUpdateOnQuit 拦截（Sparkle 语义：返回 YES 即接管，见文件头注释）
@@ -522,7 +557,8 @@ private final class UpdateDelegate: NSObject, SPUUpdaterDelegate {
         return true
     }
 
-    func updaterShouldRelaunchApplication(_ updater: SPUUpdater) -> Bool { true }
+    /// 退出即安装路径（ADR-0008）只替换 bundle、不自动重开；点击安装路径照常重启进新版本
+    func updaterShouldRelaunchApplication(_ updater: SPUUpdater) -> Bool { !(center?.installingOnQuit ?? false) }
 
     func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
         center?.logLine?(tr("更新：应用即将重启（安装器接管）"))

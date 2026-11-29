@@ -18,6 +18,10 @@
 #   可能完成已挂起的安装（退出后版本可能变为 9.9.9），但不会自动重启应用——断言
 #   「存活期版本不变」与「强退后无重启进程」。使能 / 急停锁存分支由 UpdateSafetyGate
 #   全组合单测覆盖；本 E2E 只覆盖通信活跃这一真实阻塞态。
+# Leg F（就绪不点击 + 正常退出 → 退出即安装，ADR-0008）：旧版 9.9.8 下载就绪后**全程不点击**
+#   （UPDATE_AUTOQUIT 钩子就绪 3s 后走 NSApp.terminate 正常退出，与 Cmd+Q 同路径）→ 断言存活期
+#   版本不变、无 AUTOTAP/放行日志 → 退出时 UpdateCenter 触发安装回复（不自动重启）→ 磁盘 Info.plist
+#   变为 **9.9.9**、无重启进程 → 手动重开即为新版本且不再提示同一更新。
 #
 # 顺序：A 最先跑——C/D/E 升级后的进程都带 payload 的 LSEnvironment（写到 legA.log / support-A），
 # A 先跑才能保证 A 对 legA.log 的「重启后继承测试环境」断言不是被别的 leg 的重启满足的。
@@ -350,6 +354,7 @@ SUPPORT_B="$WORK/support-B"
 SUPPORT_C="$WORK/support-C"
 SUPPORT_D="$WORK/support-D"
 SUPPORT_E="$WORK/support-E"
+SUPPORT_F="$WORK/support-F"
 mkdir -p "$SUPPORT_A" "$SUPPORT_B" "$SUPPORT_C" "$SUPPORT_D" "$SUPPORT_E"
 
 assert_bundle_id "$WORK/old.app"
@@ -384,10 +389,12 @@ cp -R "$WORK/old.app" "$WORK/MatchSticksDriverStaion-D.app"
 prepare_leg_app "$WORK/MatchSticksDriverStaion-D.app" "$SUPPORT_D" "$WORK/legD.log" "" 0 "$BETA_SETTINGS_SUITE"
 cp -R "$WORK/old.app" "$WORK/MatchSticksDriverStaion-E.app"
 prepare_leg_app "$WORK/MatchSticksDriverStaion-E.app" "$SUPPORT_E" "$WORK/legE.log" "" 0 "$BETA_SETTINGS_SUITE" appcast-stable-only.xml
-for app in A B C D E; do assert_bundle_id "$WORK/MatchSticksDriverStaion-$app.app"; done
+cp -R "$WORK/old.app" "$WORK/MatchSticksDriverStaion-F.app"
+prepare_leg_app "$WORK/MatchSticksDriverStaion-F.app" "$SUPPORT_F" "$WORK/legF.log"
+for app in A B C D E F; do assert_bundle_id "$WORK/MatchSticksDriverStaion-$app.app"; done
 assert_bundle_id "$WORK/new.app"
 assert_bundle_id "$WORK/beta.app"
-for app in A B C D E; do assert_no_downloader_service "$WORK/MatchSticksDriverStaion-$app.app"; done
+for app in A B C D E F; do assert_no_downloader_service "$WORK/MatchSticksDriverStaion-$app.app"; done
 assert_no_downloader_service "$WORK/new.app"
 assert_no_downloader_service "$WORK/beta.app"
 
@@ -481,6 +488,24 @@ wait_for_upgrade() { # $1=leg 字母 $2=期望版本 $3=超时秒
     while [ $SECONDS -lt $deadline ]; do
         if pgrep -f "$WORK/MatchSticksDriverStaion-$leg.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 \
            && [ "$(version_of "$WORK/MatchSticksDriverStaion-$leg.app")" = "$expected" ]; then return 0; fi
+        sleep 2
+    done
+    return 1
+}
+
+wait_pid_exit() { # $1=PID $2=超时秒：只等待，不发信号
+    local deadline=$((SECONDS + $2))
+    while [ $SECONDS -lt $deadline ]; do
+        kill -0 "$1" 2>/dev/null || return 0
+        sleep 1
+    done
+    return 1
+}
+
+wait_bundle_version() { # $1=app 路径 $2=期望版本 $3=超时秒（安装器写盘有竞态，只读轮询）
+    local deadline=$((SECONDS + $3))
+    while [ $SECONDS -lt $deadline ]; do
+        [ "$(version_of "$1" 2>/dev/null || true)" = "$2" ] && return 0
         sleep 2
     done
     return 1
@@ -638,6 +663,52 @@ echo "  ✓ Leg B：通信活跃阻断点击安装；存活期版本不变；强
 stop_pid "$SIM_PID"
 SIM_PID=""
 stop_work_processes
+
+echo "▶ Leg F：就绪后不点击、正常退出 → 退出即安装（不自动重启）→ 重开为新版本"
+MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT="$SUPPORT_F" \
+MATCHSTICKS_DRIVER_STAION_LOG_FILE="$WORK/legF.log" GHDS_LOG_FILE="$WORK/legF.log" \
+MATCHSTICKS_DRIVER_STAION_FEED_URL="http://127.0.0.1:${FEED_PORT}/appcast.xml" GHDS_FEED_URL="http://127.0.0.1:${FEED_PORT}/appcast.xml" \
+MATCHSTICKS_DRIVER_STAION_UPDATE_AUTOQUIT=1 GHDS_UPDATE_AUTOQUIT=1 \
+MATCHSTICKS_DRIVER_STAION_UPDATE_AUTOQUIT_DELAY=3 GHDS_UPDATE_AUTOQUIT_DELAY=3 \
+MATCHSTICKS_DRIVER_STAION_DISABLE_UPDATE=0 \
+  "$WORK/MatchSticksDriverStaion-F.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 &
+APP_F_PID=$!
+wait_for_support_log "Leg F（首次启动）" "$SUPPORT_F"
+wait_log "$WORK/legF.log" "下载就绪|Version .* downloaded" 60 || { cat "$WORK/legF.log" 2>/dev/null; fail "Leg F：60s 内未见下载就绪"; }
+# 全程不点击：存活期版本不变，且不得出现 AUTOTAP / 放行日志
+sleep 1
+[ "$(version_of "$WORK/MatchSticksDriverStaion-F.app")" = "9.9.8" ] || fail "Leg F：未点击却已安装（存活期版本 $(version_of "$WORK/MatchSticksDriverStaion-F.app")）"
+! grep -Eq "AUTOTAP|安全门放行|safety gate open" "$WORK/legF.log" || { cat "$WORK/legF.log"; fail "Leg F：出现 AUTOTAP 或放行日志（本 leg 全程不点击）"; }
+# AUTOQUIT：就绪 3s 后正常退出（NSApp.terminate）→ 退出即安装日志
+wait_pid_exit "$APP_F_PID" 40 || { cat "$WORK/legF.log" 2>/dev/null; fail "Leg F：AUTOQUIT 未在 40s 内正常退出"; }
+wait_log "$WORK/legF.log" "应用退出：新版本 9\.9\.9 已就绪|App quitting: version 9\.9\.9" 10 \
+    || { cat "$WORK/legF.log" 2>/dev/null; fail "Leg F：未见「应用退出：新版本已就绪，退出时安装」日志（退出即安装未触发）"; }
+# 退出后：独立安装器完成替换（磁盘版本 → 9.9.9），且绝不自动重启
+wait_bundle_version "$WORK/MatchSticksDriverStaion-F.app" 9.9.9 90 \
+    || fail "Leg F：退出后 90s 内未安装（磁盘版本仍为 $(version_of "$WORK/MatchSticksDriverStaion-F.app")）"
+if pgrep -f "$WORK/MatchSticksDriverStaion-F.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1; then
+    fail "Leg F：退出后被自动重启（退出即安装不应重开应用）"
+fi
+assert_bundle_id "$WORK/MatchSticksDriverStaion-F.app"
+assert_version "$WORK/MatchSticksDriverStaion-F.app" 9.9.9
+# 重开：直接是新版本，且不再提示同一更新
+MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT="$SUPPORT_F" \
+MATCHSTICKS_DRIVER_STAION_LOG_FILE="$WORK/legF-reopen.log" GHDS_LOG_FILE="$WORK/legF-reopen.log" \
+MATCHSTICKS_DRIVER_STAION_FEED_URL="http://127.0.0.1:${FEED_PORT}/appcast.xml" GHDS_FEED_URL="http://127.0.0.1:${FEED_PORT}/appcast.xml" \
+MATCHSTICKS_DRIVER_STAION_DISABLE_UPDATE=0 \
+  "$WORK/MatchSticksDriverStaion-F.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 &
+APP_F2_PID=$!
+wait_for_support_log "Leg F（重开）" "$SUPPORT_F"
+wait_log "$WORK/legF-reopen.log" "更新组件就绪（当前版本 9\.9\.9|Updater ready \(version 9\.9\.9" 30 \
+    || { cat "$WORK/legF-reopen.log" 2>/dev/null; fail "Leg F：重开后未见「更新组件就绪（当前版本 9.9.9）」"; }
+! grep -Eq "发现新版本 9\.9\.9|New version 9\.9\.9 found" "$WORK/legF-reopen.log" \
+    || { cat "$WORK/legF-reopen.log"; fail "Leg F：重开后再次提示同一更新（应已是最新）"; }
+assert_routing_hit "Leg F" "$WORK/legF.log"
+assert_support_logs "Leg F" "$SUPPORT_F"
+stop_pid "$APP_F2_PID" 20
+wait "$APP_F2_PID" 2>/dev/null || true
+echo "  ✓ Leg F：就绪不点击正常退出 → 磁盘版本 9.9.8 → 9.9.9、无自动重启 → 重开即为新版本且不再提示"
+
 [ -s "$HTTP_REQUEST_LOG" ] || fail "本地升级源未记录任何请求行与 headers"
 grep -Eq '^GET /appcast\.xml HTTP/' "$HTTP_REQUEST_LOG" \
     || fail "本地源站未收到真实 appcast GET（feed 请求未到达？）"
@@ -670,4 +741,4 @@ if [ "$BEFORE_PRODUCTION" != "$AFTER_PRODUCTION" ]; then
 fi
 
 echo ""
-echo "✅ Sparkle 升级链路 E2E 通过（Leg A stable→9.9.9 且 beta 条目不可见；Leg D beta→9.9.10；Leg E beta 收 stable；Leg C 离线零检查、上线后自动重试升级；Leg B 通信活跃安全门阻断 + 强退后不自动重启；生产 URLProtocol 实际命中且源站零 token/凭证；正式域除 AppKit 窗口框架键外未变）"
+echo "✅ Sparkle 升级链路 E2E 通过（Leg A stable→9.9.9 且 beta 条目不可见；Leg D beta→9.9.10；Leg E beta 收 stable；Leg C 离线零检查、上线后自动重试升级；Leg B 通信活跃安全门阻断 + 强退后不自动重启；Leg F 就绪不点击正常退出即安装且重开为新版本；生产 URLProtocol 实际命中且源站零 token/凭证；正式域除 AppKit 窗口框架键外未变）"

@@ -212,7 +212,7 @@ struct UIStateTests {
         let flow = UpdateFlowModel()
         check(!flow.badgeVisible, "idle badge hidden")
         flow.beganCheck()
-        check(flow.badgeVisible && flow.phase == .checking, "checking badge visible")
+        check(!flow.badgeVisible && flow.phase == .checking, "checking is silent (no badge while checking)")
         flow.updateNotFound()
         check(!flow.badgeVisible && flow.phase == .idle, "no update → quiet idle")
         flow.downloadStarted(version: "9.9.9")

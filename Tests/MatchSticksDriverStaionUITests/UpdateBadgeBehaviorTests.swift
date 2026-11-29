@@ -2,46 +2,46 @@ import AppKit
 import SwiftUI
 import DSCore
 
-// MARK: 更新角标行为测试（2026-11-23）
+// MARK: 更新角标行为测试（2026-11-23；2026-11-29 按 ADR-0008 改为 ChatGPT Desktop 式）
 //
-// 「ChatGPT 式」角标的纯行为侧：
-// - 下载中初始为圆形下载图标，点击展开成胶囊显示 0–100%，再点收起；展开/收起只是呈现，
-//   不改变下载阶段、进度或版本（下载从不因收起而停止）；
-// - 100%（就绪）后再次点击 = 请求安装，沿用 UpdateSafetyGate 点击时刻现场求值；
-// - 渲染：收起为紧凑圆形，展开为明显更宽的胶囊；
+// - 检查更新完全静默：checking 阶段角标不显示、点击忽略；
+// - 下载中角标 = 蓝底白字百分比小胶囊（只有百分比，无进度条、无展开 / 收起），点击一律忽略，下载照常推进；
+// - 下载就绪后角标 = 蓝色圆形下载图标，点击一下 = 请求安装，沿用 UpdateSafetyGate 点击时刻现场求值；
+// - 就绪态锁形按**实时**安全门状态显示（未点击也会显示锁；条件解除后自动变回下载图标）；
+// - 渲染：下载中为小胶囊（宽 > 高），就绪为 20pt 圆；
 // - 配色 / 动画只复用 DSTheme 与系统默认动画（源码守卫：不出现自造颜色与时长）。
 
 @MainActor
 func updateBadgeBehaviorTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
-    // ===== A. 下载中点击：只切换展开；收起不改变下载状态 =====
+    // ===== A. 检查静默；下载中点击忽略、下载照常 =====
     let flow = UpdateFlowModel()
-    check(!flow.isExpanded && !flow.badgeVisible, "badge starts collapsed and hidden")
+    check(!flow.badgeVisible, "badge starts hidden")
     check(flow.badgeTapped() == .ignored, "tap while idle is ignored")
     flow.beganCheck()
-    check(flow.badgeTapped() == .ignored && !flow.isExpanded, "tap while checking does not expand")
+    check(!flow.badgeVisible && flow.badgeTapped() == .ignored, "checking is silent: no badge, tap ignored")
     flow.downloadStarted(version: "9.9.9")
-    check(flow.badgeVisible && !flow.isExpanded, "a new download starts as the collapsed download circle")
-    check(flow.badgeTapped() == .expansionToggled && flow.isExpanded, "the first tap during download expands the badge")
+    check(flow.badgeVisible, "a new download shows the badge immediately (no click needed)")
+    check(flow.badgeTapped() == .ignored, "tap during download is ignored (no expand/collapse)")
     if case .downloading(let progress, let version) = flow.phase {
-        check(progress == 0 && version == "9.9.9", "expanding leaves the download state untouched")
+        check(progress == 0 && version == "9.9.9", "an ignored tap leaves the download state untouched")
     } else {
-        check(false, "expanding keeps the downloading phase")
+        check(false, "an ignored tap keeps the downloading phase")
     }
     flow.downloadProgress(0.42)
     check(flow.progressPercent == 42, "progress percent follows the download fraction")
-    check(flow.badgeTapped() == .expansionToggled && !flow.isExpanded, "the second tap collapses the badge")
+    _ = flow.badgeTapped()
     if case .downloading(let progress, let version) = flow.phase {
-        check(abs(progress - 0.42) < 1e-9 && version == "9.9.9", "collapsing keeps progress and version")
+        check(abs(progress - 0.42) < 1e-9 && version == "9.9.9", "a tap during download changes neither progress nor version")
     } else {
-        check(false, "collapsing keeps the downloading phase")
+        check(false, "a tap during download keeps the downloading phase")
     }
     flow.downloadProgress(0.9)
     if case .downloading(let progress, _) = flow.phase {
-        check(abs(progress - 0.9) < 1e-9, "the download keeps advancing while collapsed")
+        check(abs(progress - 0.9) < 1e-9, "the download keeps advancing regardless of taps")
     } else {
-        check(false, "download continues while collapsed")
+        check(false, "download continues regardless of taps")
     }
-    check(flow.badgeVisible, "the badge stays visible while collapsed")
+    check(flow.badgeVisible, "the badge stays visible while downloading")
 
     // 百分比文本夹在 0–100
     flow.downloadProgress(-0.5)
@@ -49,67 +49,86 @@ func updateBadgeBehaviorTests(_ check: @MainActor (@autoclosure () -> Bool, Stri
     flow.downloadProgress(2)
     check(flow.progressPercent == 100, "over-unity progress shows 100%")
 
-    // ===== B. 100% 后点击：请求安装，沿用安全门点击时刻现场求值 =====
+    // ===== B. 就绪后点击：请求安装，沿用安全门点击时刻现场求值 =====
     flow.downloadCompleted(version: "9.9.9")
     check(flow.phase == .ready(version: "9.9.9"), "download completion becomes ready")
     var gate = UpdateSafetyGate.State(enabled: true, commConnected: false, estopEngaged: false)
     flow.gateStateProvider = { gate }
+    // 实时安全门：未点击就按当前状态显示锁；阻断原因来自 UpdateSafetyGate
+    check(flow.gateBlockedNow && flow.gateBlockReasonNow != nil, "ready badge shows the lock while the robot is enabled, without any click")
     check(flow.badgeTapped() == .installRequested && flow.phase == .ready(version: "9.9.9"),
-          "tap at 100% requests installation instead of toggling the capsule")
+          "tap at 100% requests installation")
     if case .blocked = flow.requestRestart() {} else { check(false, "the install request still passes the live safety gate") }
     check(flow.phase == .ready(version: "9.9.9") && flow.lastBlockReason != nil,
           "a blocked install keeps the downloaded update ready and surfaces the reason")
     gate = UpdateSafetyGate.State(enabled: false, commConnected: false, estopEngaged: false)
+    check(!flow.gateBlockedNow, "the lock clears as soon as the gate opens, before any click")
     check(flow.badgeTapped() == .installRequested, "tap after the gate opens requests installation again")
     check(flow.requestRestart() == .initiated && flow.phase == .installing, "an open gate installs the downloaded update")
     check(flow.badgeTapped() == .ignored, "tap while installing is ignored")
 
-    // 就绪态保留展开：胶囊直接变成「重启更新」
-    let readyFlow = UpdateFlowModel()
-    readyFlow.downloadStarted(version: "2.0")
-    _ = readyFlow.badgeTapped()
-    readyFlow.downloadCompleted(version: "2.0")
-    check(readyFlow.isExpanded, "an expanded capsule stays expanded when the download completes")
+    // 实时安全门全分支：通信活跃 / 急停锁存同样显示锁；全部解除则不显示
+    let live = UpdateFlowModel()
+    live.downloadStarted(version: "2.0")
+    live.downloadCompleted(version: "2.0")
+    check(!live.gateBlockedNow, "no gate provider means no lock is shown (click still blocks conservatively)")
+    var liveGate = UpdateSafetyGate.State(enabled: false, commConnected: true, estopEngaged: false)
+    live.gateStateProvider = { liveGate }
+    check(live.gateBlockedNow, "active comms show the lock")
+    liveGate = UpdateSafetyGate.State(enabled: false, commConnected: false, estopEngaged: true)
+    check(live.gateBlockedNow, "a latched E-Stop shows the lock")
+    liveGate = UpdateSafetyGate.State(enabled: false, commConnected: false, estopEngaged: false)
+    check(!live.gateBlockedNow, "a fully released gate hides the lock")
+    if case .initiated = live.requestRestart() {} else { check(false, "sanity: open gate allows restart") }
+    check(live.phase == .installing, "sanity: open gate moves to installing")
 
-    // 新一轮下载从收起态开始；失败 / 无更新重置展开
+    // 无 provider 时点击仍保守阻断（与 requestRestart 既有契约一致）
+    let unwired = UpdateFlowModel()
+    unwired.downloadStarted(version: "3.0")
+    unwired.downloadCompleted(version: "3.0")
+    check(!unwired.gateBlockedNow && unwired.badgeTapped() == .installRequested, "unwired gate shows the download icon and still requests installation")
+    if case .blocked = unwired.requestRestart() {} else { check(false, "unwired gate blocks conservatively on request") }
+    check(unwired.phase == .ready(version: "3.0") && unwired.lastBlockReason != nil, "unwired gate keeps the update ready and explains why")
+
+    // 失败 / 无更新 / 新一轮下载清除上次阻断记录
     let again = UpdateFlowModel()
     again.downloadStarted(version: "1")
-    _ = again.badgeTapped()
-    again.downloadStarted(version: "2")
-    check(!again.isExpanded, "a new download starts collapsed again")
-    _ = again.badgeTapped()
+    again.downloadCompleted(version: "1")
+    again.gateStateProvider = { UpdateSafetyGate.State(enabled: true, commConnected: false, estopEngaged: false) }
+    _ = again.requestRestart()
+    check(again.lastBlockReason != nil, "a blocked request records the reason")
     again.failedQuietly()
-    check(!again.isExpanded, "a failed download resets the expansion")
+    check(again.lastBlockReason == nil && !again.badgeVisible, "a failed download clears the recorded reason and hides the badge")
     let idleFlow = UpdateFlowModel()
     idleFlow.downloadStarted(version: "1")
-    _ = idleFlow.badgeTapped()
     idleFlow.updateNotFound()
-    check(!idleFlow.isExpanded, "a reset flow clears the expansion")
+    check(idleFlow.lastBlockReason == nil && !idleFlow.badgeVisible, "a reset flow clears the state and hides the badge")
 
-    // ===== C. 渲染：收起 = 紧凑圆形；展开 = 胶囊；就绪收起 = 紧凑 =====
+    // ===== C. 渲染：下载中 = 小胶囊（宽 > 高，高约 20pt）；就绪 = 20pt 圆 =====
     let rendering = UpdateFlowModel()
     rendering.downloadStarted(version: "9.9.9")
     rendering.downloadProgress(0.4)
-    let collapsed = badgeSize(rendering)
-    check(collapsed.width > 0 && collapsed.width <= 24 && collapsed.height <= 24 && collapsed.height >= 14,
-          "collapsed badge is a compact download circle")
-    check(abs(collapsed.width - collapsed.height) <= 1, "collapsed badge is round")
-    _ = rendering.badgeTapped()
-    let expanded = badgeSize(rendering)
-    check(expanded.width >= collapsed.width * 2.5 && expanded.width >= 64,
-          "expanded badge widens into a capsule showing the progress")
-    check(expanded.height >= 20 && expanded.height <= 30, "expanded badge keeps a capsule height")
-    check(expanded.width / expanded.height >= 2.2, "expanded badge is a wide capsule, not a circle")
+    let pill = badgeSize(rendering)
+    check(pill.height >= 18 && pill.height <= 24, "the downloading badge is a small pill (≈20pt tall)")
+    check(pill.width >= 36 && pill.width <= 72, "the downloading badge only shows the percentage (compact width)")
+    check(pill.width / pill.height >= 1.6, "the downloading badge is a pill, not a circle")
+    let checkingFlow = UpdateFlowModel()
+    checkingFlow.beganCheck()
+    let silent = badgeSize(checkingFlow)
+    check(silent == .zero, "checking renders nothing")
     rendering.downloadCompleted(version: "9.9.9")
-    let readyExpanded = badgeSize(rendering)
-    check(readyExpanded.width >= 60, "the ready capsule shows the restart action")
-    let readyCollapsedFlow = UpdateFlowModel()
-    readyCollapsedFlow.downloadCompleted(version: "9.9.9")
-    let readyCollapsed = badgeSize(readyCollapsedFlow)
-    check(readyCollapsed.width <= 24 && abs(readyCollapsed.width - readyCollapsed.height) <= 1,
-          "a collapsed ready badge is a compact round install affordance")
+    let ready = badgeSize(rendering)
+    check(abs(ready.width - 20) <= 1 && abs(ready.height - 20) <= 1, "the ready badge is a 20pt round install affordance")
+    var blockedGate = UpdateSafetyGate.State(enabled: true, commConnected: false, estopEngaged: false)
+    rendering.gateStateProvider = { blockedGate }
+    let locked = badgeSize(rendering)
+    check(locked == ready, "the locked ready badge keeps the same footprint as the download icon")
+    blockedGate = UpdateSafetyGate.State(enabled: false, commConnected: false, estopEngaged: false)
+    rendering.requestRestart()
+    let installing = badgeSize(rendering)
+    check(installing == ready, "the installing badge keeps the same footprint")
 
-    // ===== D. 源码守卫：只复用 DSTheme 与系统默认动画 =====
+    // ===== D. 源码守卫：只复用 DSTheme 与系统默认动画；没有进度条 =====
     let repositoryRoot = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
@@ -125,14 +144,17 @@ func updateBadgeBehaviorTests(_ check: @MainActor (@autoclosure () -> Bool, Stri
           !badgeSource.contains("Color(hue:") && !badgeSource.contains(".orange") && !badgeSource.contains(".purple"),
           "badge invents no colors of its own")
     check(!badgeSource.contains("duration:"), "badge uses the system default animation, no invented durations")
-    check(badgeSource.contains("ProgressView(value:"), "the capsule uses the system progress indicator")
-    check(englishTable.contains("\"正在后台下载新版本 %d%%（低优先级，可忽略，不影响使用）\" = \"Downloading the new version"),
+    check(!badgeSource.contains("ProgressView(value:"), "the badge shows only the percentage (no progress bar)")
+    check(badgeSource.contains("arrow.down.to.line"), "the ready icon is the download glyph (arrow onto a line)")
+    check(englishTable.contains("\"正在后台下载新版本 %d%%（自动进行，无需操作）\" = \"Downloading the new version"),
           "the download tooltip has an English translation")
+    check(englishTable.contains("\"新版本已下载完成，点击重启安装\" = \"New version downloaded"),
+          "the ready tooltip has an English translation")
     check(englishTable.contains("\"重启更新\" = \"Restart to Update\";"),
-          "the ready action keeps its English translation")
+          "the ready accessibility label keeps its English translation")
 }
 
-/// 角标的内在尺寸（无外部 frame）：收起与展开的差异必须来自视图本身。
+/// 角标的内在尺寸（无外部 frame）：胶囊与圆形的差异必须来自视图本身。
 @MainActor
 private func badgeSize(_ flow: UpdateFlowModel) -> CGSize {
     let renderer = ImageRenderer(content: UpdateBadge(flow: flow) {})

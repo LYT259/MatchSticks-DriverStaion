@@ -517,6 +517,12 @@
 "新版本 %@ 下载就绪（点击角标重启安装；使能/连接/急停锁存期间点击无效）" = "Version %@ downloaded (click the badge to restart and install; no effect while enabled/connected/E-Stopped)";
 "AUTOTAP：%ds 后替操作员点击重启更新（安全门照常现场求值）" = "AUTOTAP: clicking restart-for-update for the operator in %d s (safety gate evaluated live)";
 "AUTOTAP：替操作员点击重启更新（安全门照常现场求值）" = "AUTOTAP: clicked restart-for-update for the operator (safety gate evaluated live)";
+"AUTOQUIT：新版本已就绪，%ds 后不点击直接退出（退出即安装）" = "AUTOQUIT: new version ready, quitting in %d s without clicking (install on quit)";
+"应用退出：新版本 %@ 已就绪，退出时安装（不自动重启）" = "App quitting: version %@ is ready, installing on quit (no automatic relaunch)";
+"正在后台下载新版本 %d%%（自动进行，无需操作）" = "Downloading the new version in the background: %d%% (automatic, nothing to do)";
+"新版本已下载完成，点击重启安装" = "New version downloaded — click to restart and install";
+"暂不能重启更新：%@。机器人使能中、通信活跃或急停锁存期间点击无效（安全门）。" = "Can't restart for update: %@. Clicking has no effect while the robot is enabled, comms are active or E-Stop is latched (safety gate).";
+"重启更新暂不可用" = "Restart for update unavailable";
 "更新检查完成：已是最新版本" = "Update check complete: up to date";
 "更新检查失败（静默跳过，%d 秒后重试）：%@" = "Update check failed (silent; retrying in %d s): %@";
 "更新：应用即将重启（安装器接管）" = "Update: app restarting now (installer taking over)";
