@@ -2,6 +2,12 @@ import Foundation
 
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif canImport(WinSDK)
+import WinSDK
 #endif
 
 // MARK: - DS 客户端：UDP 控制环 + TCP 慢速通道 + 连接管理 + 看门狗
@@ -84,6 +90,8 @@ public final class DSClient {
     public var recordSink: ((RecordedDirection, Data) -> Void)?
     /// 每 20ms tick 回调（MRC 模式下发 NT4 ControlData 用；loop queue）
     public var tickHook: (() -> Void)?
+    /// UDP 直连绑定注入（测试用；start 前设置）
+    public var udpBindProviderForTest: (Int32, String) -> DirectInterface.BindResult = DirectInterface.bind
     /// 首连日期 tag 的来源
     public var dateProvider: () -> Date = { Date() }
     public var timeZoneProvider: () -> String = { TimeZone.current.identifier }
@@ -92,11 +100,20 @@ public final class DSClient {
 
     // MARK: 内部状态（全部归 loop queue 所有）
 
-    private let queue = DispatchQueue(label: "gh.driverstation.control-loop", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "matchsticks.driverstaion.control-loop", qos: .userInitiated)
     private var timer: DispatchSourceTimer?
     private var running = false
 
     private var udpSock: Int32 = -1
+    /// UDP 直连绑定缓存（目标/结果/时刻），只在目标切换或约 2s 刷新时重绑
+    private var udpBindTarget: String?
+    private var udpBindResult: DirectInterface.BindResult?
+    private var udpBindAt: Double = 0
+    private var udpBindLogState: [String: (at: Double, line: String)] = [:]
+    private static let udpBindRefreshInterval = 2.0
+    private static let udpBindFailureRetryInterval = 0.1
+    private static let udpBindLogWindow = 10.0
+    private static let udpBindLogMaxTargets = 16
     private var tcpSock: Int32 = -1
     private var tcpBuffer = Data()
     private var tcpConnected = false
@@ -131,8 +148,17 @@ public final class DSClient {
     private var watchdogTripped = false
     private var watchdogTripStart: Double = 0
     private var statsWindowConnected = false
+    /// 自动失能后等待上层实际落 enabled=false 的安全闩锁
+    private var awaitingUpperDisabled = false
+    /// 当前连续绑定失败 episode 是否已上报 autoDisabled
+    private var bindFailureNotified = false
 
-    private let resolverQueue = DispatchQueue(label: "gh.driverstation.resolver", qos: .utility)
+    /// 坏应答限流状态（loop queue 所有；按来源 IP 一份）
+    private var malformedLogState: [String: (at: Double, suppressed: Int)] = [:]
+    private static let malformedLogWindow = 10.0
+    private static let malformedLogMaxSources = 32
+
+    private let resolverQueue = DispatchQueue(label: "matchsticks.driverstaion.resolver", qos: .utility)
     private var resolvedMDNS: [String] = []
     private var lastResolveAt: Double = 0
 
@@ -155,6 +181,26 @@ public final class DSClient {
         }
     }
 
+    /// 手动刷新决策（纯函数，可测）：仅在控制环已启动且未连接时执行真重搜。
+    /// 已连接时 rebuild 候选会强制 autoDisabled——刷新绝不能变成误失能。
+    public static func shouldRefreshConnection(running: Bool, connected: Bool) -> Bool {
+        running && !connected
+    }
+
+    /// 手动机器人刷新（Mini Driver Station 刷新按钮的真实动作）：
+    /// 清 mDNS 解析缓存与 2s 节流、重建发送候选并宣告搜索态——等价一次全新搜索，
+    /// 不只是视觉反馈。已连接/未启动时为空操作（见 shouldRefreshConnection）。
+    public func refreshConnection() {
+        queue.async {
+            guard Self.shouldRefreshConnection(running: self.running, connected: self.isConnectedLocked) else { return }
+            self.lastResolveAt = 0
+            self.rebuildCandidatesLocked()
+            guard self.commState != .searching else { return }
+            self.commState = .searching
+            self.emit(.commState(.searching))
+        }
+    }
+
     public func start() {
         queue.async { [weak self] in
             guard let self else { return }
@@ -162,6 +208,11 @@ public final class DSClient {
             self.running = true
             self.rebuildCandidatesLocked()
             self.openUDPLocked()
+            // 启动即宣告搜索态：否则无应答时 UI 停在 idle，看不出正在找机器人（root cause ④）
+            if !self.isConnectedLocked {
+                self.commState = .searching
+                self.emit(.commState(.searching))
+            }
             let t = DispatchSource.makeTimerSource(queue: self.queue)
             t.schedule(deadline: .now(), repeating: self.config.controlPeriod, leeway: .microseconds(200))
             t.setEventHandler { [weak self] in self?.tick() }
@@ -201,74 +252,169 @@ public final class DSClient {
     }
 
     private func rebuildCandidatesLocked() {
-        var list: [String] = []
-        if let manual = config.manualIP, !manual.isEmpty {
-            list.append(manual)
-        } else {
-            let team = max(config.teamNumber, 0)
-            if team > 0 {
-                list.append("roboRIO-\(team)-FRC.local")
-                list.append(String(format: "10.%d.%d.2", team / 100, team % 100))
-            }
-            list.append("172.22.11.2") // USB
-        }
-        candidates = list
+        candidates = Self.sendCandidates(manualIP: config.manualIP, teamNumber: config.teamNumber)
         resolvedMDNS = []
         currentTarget = nil
         candidateIndex = 0
         if tcpConnected { closeTCPLocked() }
+        if isConnectedLocked {
+            commState = .searching
+            emit(.commState(.searching))
+            emit(.autoDisabled(reason: "connection target changed"))
+        }
+    }
+
+    /// 发送候选构造（纯函数，可测）：手动模式只发 manualIP；自动模式 = 队号 .2 + USB。
+    /// mDNS 主机名（roboRIO-<team>-FRC.local）只作解析输入（scheduleMDNSResolveLocked），
+    /// 不进发送轮换——sockaddrFor 只收数字 IP，.local 槽位等于整窗空发（root cause ③，
+    /// 每 3 槽一窗 500ms 全废，发包速率天花板 ~33Hz）。
+    public static func sendCandidates(manualIP: String?, teamNumber: Int) -> [String] {
+        var list: [String] = []
+        if let manual = manualIP, !manual.isEmpty {
+            list.append(manual)
+        } else {
+            let team = max(teamNumber, 0)
+            if team > 0 {
+                list.append(String(format: "10.%d.%d.2", team / 100, team % 100))
+            }
+            list.append("172.22.11.2") // USB
+        }
+        return list
+    }
+
+    /// 发送轮换 = 静态候选 + mDNS 解析结果（可测纯函数；保持顺序、去重）。
+    public static func sendRotation(staticCandidates: [String], resolvedMDNS: [String]) -> [String] {
+        var seen = Set<String>()
+        var rotation: [String] = []
+        for candidate in staticCandidates + resolvedMDNS where seen.insert(candidate).inserted {
+            rotation.append(candidate)
+        }
+        return rotation
     }
 
     // MARK: UDP
 
+    private func resetUDPBindCacheLocked() {
+        udpBindTarget = nil
+        udpBindResult = nil
+        udpBindAt = 0
+        udpBindLogState.removeAll()
+        bindFailureNotified = false
+    }
+
+    private func refreshUDPBindLocked(target: String, now: Double) -> (result: DirectInterface.BindResult, attempted: Bool) {
+        if target == udpBindTarget, let cached = udpBindResult {
+            let interval: Double
+            if case .failed = cached {
+                interval = Self.udpBindFailureRetryInterval
+            } else {
+                interval = Self.udpBindRefreshInterval
+            }
+            if now - udpBindAt < interval { return (cached, false) }
+        }
+        let result = udpBindProviderForTest(udpSock, target)
+        udpBindTarget = target
+        udpBindResult = result
+        udpBindAt = now
+        logUDPBindLocked(target: target, result: result, now: now)
+        return (result, true)
+    }
+
+    private func logUDPBindLocked(target: String, result: DirectInterface.BindResult, now: Double) {
+        let line: String
+        switch result {
+        case .bound(let name, let index):
+            line = tr("UDP 机器人直连：%@ → 网卡 %@（索引 %d）", target, name, Int(index))
+        case .noMatch:
+            line = tr("UDP 未匹配机器人网卡：%@，暂按系统路由发送", target)
+        case .failed(let code):
+            line = tr("UDP 机器人网卡绑定失败：%@（errno %d）", target, Int(code))
+        }
+        if let last = udpBindLogState[target], last.line == line {
+            switch result {
+            case .bound, .noMatch:
+                return
+            case .failed:
+                if now - last.at < Self.udpBindLogWindow { return }
+            }
+        }
+        if udpBindLogState.count >= Self.udpBindLogMaxTargets { udpBindLogState.removeAll() }
+        udpBindLogState[target] = (at: now, line: line)
+        emit(.log(line))
+    }
+
     private func openUDPLocked() {
         closeUDPLocked()
-        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        let fd = SocketCompat.udpSocket()
         guard fd >= 0 else { emit(.log("UDP socket create failed")); return }
-        let flags = fcntl(fd, F_GETFL, 0)
-        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        _ = SocketCompat.setNonBlocking(fd)
+        _ = SocketCompat.setReuseAddress(fd)
+        // 2026-11-14 roboRIO 2.0 真机验证：应答固定发往 DS UDP 1150。
+        // 旧实现不 bind，内核分配临时端口，真机应答因此全部收不到。
+        var local = SocketCompat.anyAddress(port: NICodec.udpResponsePort)
+        guard SocketCompat.bindSocket(fd, &local) == 0 else {
+            emit(.log("UDP bind 1150 failed: errno \(SocketCompat.lastError)"))
+            SocketCompat.closeSocket(fd)
+            return
+        }
         udpSock = fd
+        flushStaleUDPPacketsLocked()
+    }
+
+    private func flushStaleUDPPacketsLocked() {
+        guard udpSock >= 0 else { return }
+        while true {
+            var src = SocketCompat.emptyAddress()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            let n = SocketCompat.receiveFrom(udpSock, &buffer, buffer.count, &src)
+            if n <= 0 { break }
+        }
+    }
+
+    public var localUDPPortForTest: UInt16? {
+        queue.sync {
+            guard udpSock >= 0, let addr = SocketCompat.localAddress(udpSock) else { return nil }
+            return SocketCompat.port(of: addr)
+        }
+    }
+
+    public var localUDPBoundInterfaceIndexForTest: UInt32? {
+        queue.sync { DirectInterface.boundInterfaceIndex(fd: udpSock) }
     }
 
     private func closeUDPLocked() {
+        resetUDPBindCacheLocked()
         guard udpSock >= 0 else { return }
-        close(udpSock)
+        SocketCompat.closeSocket(udpSock)
         udpSock = -1
     }
 
     private func sockaddrFor(_ ip: String, port: UInt16) -> sockaddr_in? {
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
-        guard inet_pton(AF_INET, ip, &addr.sin_addr) == 1 else { return nil }
-        return addr
+        SocketCompat.address(ip, port: port)
     }
 
     private func drainUDPLocked(now: Double) {
         guard udpSock >= 0 else { return }
         var count = 0
         while count < 12 {
-            var src = sockaddr_in()
-            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            var src = SocketCompat.emptyAddress()
             var buffer = [UInt8](repeating: 0, count: 4096)
-            let n = withUnsafeMutablePointer(to: &src) { srcPtr in
-                srcPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    recvfrom(udpSock, &buffer, buffer.count, 0, sa, &len)
-                }
-            }
+            let n = SocketCompat.receiveFrom(udpSock, &buffer, buffer.count, &src)
             guard n > 0 else { break }
             count += 1
 
-            let srcIP = Self.ipString(from: src)
-            // 已连接：严格只收当前目标；搜索中：接受任何能解出合法应答的来源（LAN 上即机器人）
-            if case .connected(let host) = commState, srcIP != host { continue }
+            let srcIP = SocketCompat.ipString(of: &src)
+            let connectedHost: String? = { if case .connected(let h) = commState { return h }; return nil }()
+            let allowedHosts = Self.sendRotation(staticCandidates: candidates, resolvedMDNS: resolvedMDNS)
+            guard Self.shouldAcceptResponse(srcIP: srcIP, connectedHost: connectedHost,
+                                            manualIP: config.manualIP, allowedHosts: allowedHosts) else { continue }
             let decoded: NICodec.ResponsePacket?
             switch config.protocolKind {
             case .ni:
                 decoded = NICodec.decodeResponse(Data(buffer[0 ..< n]))
             case .mrc:
                 if let errorCode = MRCPackets.decodeErrorPacket(Data(buffer[0..<n])) {
-                    emit(.log("MRC 错误包：code \(errorCode)（版本不匹配？）"))
+                    emit(.log(tr("MRC 错误包：code %d（版本不匹配？）", Int(errorCode))))
                     continue
                 }
                 decoded = MRCPackets.decodeReply(Data(buffer[0..<n])).map { reply in
@@ -303,9 +449,20 @@ public final class DSClient {
                 }
             }
             guard let packet = decoded else {
-                // 搜索期静默丢弃异协议应答（避免 NI/MRC 混布误建链）；已连接时的坏包才记日志
-                if isConnectedLocked {
-                    emit(.log("malformed response packet from \(srcIP), dropped"))
+                // 坏包留痕但按源限流（root cause ⑤）：真实「零应答」台架排查要能区分
+                // 「链路静默」与「协议版本漂移」；证据含来源 IP、字节数与前缀 hex。
+                // 坏包不建链、不进录制流（.dsrec 方向/schema 不变）。
+                if malformedLogState.count > Self.malformedLogMaxSources { malformedLogState.removeAll() }
+                var entry = malformedLogState[srcIP] ?? (at: -Self.malformedLogWindow, suppressed: 0)
+                if now - entry.at >= Self.malformedLogWindow {
+                    let prefix = Data(buffer[0 ..< min(n, 8)]).map { String(format: "%02x", $0) }.joined()
+                    var line = tr("无法解码应答（来自 %@，%d 字节，前缀 %@）——已丢弃，不建立连接", srcIP, Int(n), prefix)
+                    if entry.suppressed > 0 { line += tr("（本窗口另抑制 %d 条同类包）", entry.suppressed) }
+                    emit(.log(line))
+                    malformedLogState[srcIP] = (at: now, suppressed: 0)
+                } else {
+                    entry.suppressed += 1
+                    malformedLogState[srcIP] = entry
                 }
                 continue
             }
@@ -329,15 +486,17 @@ public final class DSClient {
         }
     }
 
-    static func ipString(from addr: sockaddr_in) -> String {
-        var a = addr.sin_addr
-        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        inet_ntop(AF_INET, &a, &buf, socklen_t(INET_ADDRSTRLEN))
-        return String(cString: buf)
+    /// 已连接时只收当前主机；手动 IP 模式只收指定主机；自动发现才接受其他合法来源。
+    public static func shouldAcceptResponse(srcIP: String, connectedHost: String?, manualIP: String?,
+                                             allowedHosts: [String]? = nil) -> Bool {
+        if let connectedHost { return srcIP == connectedHost }
+        if let manualIP { return srcIP == manualIP }
+        if let allowedHosts { return allowedHosts.contains(srcIP) }
+        return true
     }
 
-    private func sendControlPacketLocked(now: Double) {
-        guard udpSock >= 0, !candidates.isEmpty else { return }
+    private func sendControlPacketLocked(now: Double) -> Bool {
+        guard udpSock >= 0, !candidates.isEmpty else { return !awaitingUpperDisabled }
 
         // 目标轮换：搜索态每 500ms 换下一个候选
         if !isConnectedLocked {
@@ -348,10 +507,25 @@ public final class DSClient {
             }
         }
         guard let target = currentTarget,
-              let addr = sockaddrFor(target, port: config.controlPort) else { return }
+              var addr = sockaddrFor(target, port: config.controlPort) else {
+            return !awaitingUpperDisabled
+        }
+
+        let bind = refreshUDPBindLocked(target: target, now: now)
+        let bindFailure: Int32?
+        if case .failed(let code) = bind.result {
+            bindFailure = code
+        } else {
+            bindFailure = nil
+            bindFailureNotified = false
+        }
 
         let snapshot = snapshotProvider()
         var control = snapshot.control
+
+        if awaitingUpperDisabled, !snapshot.control.enabled {
+            awaitingUpperDisabled = false
+        }
 
         // 看门狗：主线程冻结 → 冻结使能（estop 状态保持透传）
         let beatAge = heartbeatAge()
@@ -374,6 +548,28 @@ public final class DSClient {
             emit(.commState(.searching))
             emit(.autoDisabled(reason: "communication lost (> \(Int(config.silenceLimit * 1000))ms silence)"))
             sentDateTag = false
+            awaitingUpperDisabled = true
+        }
+
+        if let code = bindFailure {
+            if bind.attempted, isConnectedLocked {
+                commState = .searching
+                closeTCPLocked()
+                emit(.commState(.searching))
+                if !bindFailureNotified {
+                    emit(.autoDisabled(reason: "direct interface bind failed for \(target) (errno \(code))"))
+                    bindFailureNotified = true
+                }
+                sentDateTag = false
+            }
+            if bind.attempted {
+                awaitingUpperDisabled = true
+                control.enabled = false
+                return false
+            }
+            control.enabled = false
+        } else if awaitingUpperDisabled {
+            control.enabled = false
         }
 
         var request = RequestWord()
@@ -413,23 +609,18 @@ public final class DSClient {
             )
         }
 
-        let sent = withUnsafePointer(to: addr) { addrPtr in
-            addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                packet.withUnsafeBytes { raw in
-                    sendto(udpSock, raw.baseAddress, raw.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-        }
+        let sent = SocketCompat.sendDatagram(udpSock, packet, &addr)
         if sent >= 0 {
             txSeq &+= 1; txCount += 1
             recordSink?(.controlOut, packet)
         }
+        return !awaitingUpperDisabled && bindFailure == nil
     }
 
     private func nextCandidateLocked() -> String {
-        guard !candidates.isEmpty else { return "" }
-        let merged = candidates + resolvedMDNS.filter { !candidates.contains($0) }
-        let target = merged[candidateIndex % merged.count]
+        let rotation = Self.sendRotation(staticCandidates: candidates, resolvedMDNS: resolvedMDNS)
+        guard !rotation.isEmpty else { return "" }
+        let target = rotation[candidateIndex % rotation.count]
         candidateIndex += 1
         return target
     }
@@ -441,23 +632,8 @@ public final class DSClient {
         guard team > 0, config.manualIP == nil else { return }
         resolverQueue.async { [weak self] in
             let name = "roboRIO-\(team)-FRC.local"
-            var hints = addrinfo()
-            hints.ai_family = AF_INET
-            hints.ai_socktype = SOCK_DGRAM
-            var result: UnsafeMutablePointer<addrinfo>?
-            guard getaddrinfo(name, nil, &hints, &result) == 0, let first = result else { return }
-            defer { freeaddrinfo(result) }
-            var ips: [String] = []
-            var info: UnsafeMutablePointer<addrinfo>? = first
-            while let i = info {
-                if i.pointee.ai_family == AF_INET {
-                    let ip = i.pointee.ai_addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
-                        Self.ipString(from: $0.pointee)
-                    }
-                    ips.append(ip)
-                }
-                info = i.pointee.ai_next
-            }
+            // 名字解析是 Winsock API：可能先于任何套接字创建走到这里，Winsock 初始化由 resolveIPv4Hosts 负责
+            let ips = SocketCompat.resolveIPv4Hosts(name)
             guard !ips.isEmpty else { return }
             self?.queue.async { self?.resolvedMDNS = ips }
         }
@@ -468,8 +644,8 @@ public final class DSClient {
     private func ensureTCPLocked(now: Double) {
         guard isConnectedLocked, let host = currentTarget else { return }
         if tcpConnected { drainTCPLocked(); serviceTCPTagsLocked(now: now); return }
-        // 后台阻塞式连接（2s 超时）；in-flight 守卫 + 失败 1s 退避，
-        // 防止未建立期间每 tick 排队新连接（连接风暴）
+        // 后台有界连接（2s 截止，与 RadioProbe 同一 boundedTCPConnect）；in-flight 守卫 +
+        // 失败 1s 退避，防止未建立期间每 tick 排队新连接（连接风暴）
         guard tcpSock < 0, !tcpConnectInFlight, now >= tcpRetryAfter else { return }
         tcpConnectInFlight = true
         tcpConnectAttempts += 1
@@ -477,21 +653,20 @@ public final class DSClient {
         let port = config.tcpPort
         resolverQueue.async { [weak self] in
             guard let self else { return }
-            let fd = Self.blockingTCPConnect(to: target, port: port, timeout: 2.0)
+            let outcome = Self.boundedTCPConnect(to: target, port: port, timeout: 2.0)
             self.queue.async {
                 self.tcpConnectInFlight = false
                 guard self.running, self.isConnectedLocked(to: target), self.currentTarget == target else {
-                    if fd >= 0 { close(fd) }
+                    // 丢弃连接结果：套接字必须经 SocketCompat 关闭（Windows 上 C close() 不能关套接字）
+                    if case .connected(let fd) = outcome { SocketCompat.closeSocket(fd) }
                     self.tcpRetryAfter = self.monotonicNow() + 1.0
                     return
                 }
-                guard fd >= 0 else {
+                guard case .connected(let fd) = outcome else {
                     self.tcpRetryAfter = self.monotonicNow() + 1.0
                     return
                 }
-                let flags = fcntl(fd, F_GETFL, 0)
-                _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-                self.tcpSock = fd
+                self.tcpSock = fd // boundedTCPConnect 返回的 fd 已是非阻塞
                 self.tcpConnected = true
                 self.tcpBuffer = Data()
                 self.lastDescriptorHash = 0 // 触发描述符重发
@@ -500,32 +675,96 @@ public final class DSClient {
         }
     }
 
-    static func blockingTCPConnect(to ip: String, port: UInt16, timeout: Double) -> Int32 {
-        guard let addr = { () -> sockaddr_in? in
-            var a = sockaddr_in()
-            a.sin_family = sa_family_t(AF_INET)
-            a.sin_port = port.bigEndian
-            guard inet_pton(AF_INET, ip, &a.sin_addr) == 1 else { return nil }
-            return a
-        }() else { return -1 }
+    /// 有界 TCP 连接的结局分类：
+    /// - connected：已建立（fd 已是非阻塞，归调用者所有，用毕须关闭）
+    /// - refused：ECONNREFUSED——主机在线但端口关（2026-10-31 实测 OM5P:80 形态）
+    /// - timedOut：等待截止时间到（黑洞链路/物理断线；阻塞式 connect 会挂到内核超时，
+    ///   回环实测 ~7.8s、真机 en4 实测 ~75s）
+    /// - unreachable：ENETUNREACH / EHOSTUNREACH
+    /// - error：其余错误（含非数字 IP 的 EINVAL、直连绑定失败）
+    /// 非 connected 路径均已关闭 fd。
+    public enum TCPConnectOutcome: Equatable, Sendable {
+        case connected(fd: Int32)
+        case refused
+        case timedOut
+        case unreachable
+        case error(errno: Int32)
+    }
 
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return -1 }
-        var tv = timeval(tv_sec: Int(timeout), tv_usec: Int32((timeout * 1_000_000).truncatingRemainder(dividingBy: 1_000_000)))
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    /// 非阻塞 connect + 有界等待（SocketCompat：Darwin select / Linux poll / Windows WSAPoll）
+    /// + SO_ERROR 分类。旧实现（blockingTCPConnect，已移除）设 SO_SNDTIMEO/RCVTIMEO 后直接阻塞
+    /// connect——这两个选项不约束 connect 本身，黑洞链路会挂到内核 TCP 超时（~75s），且把
+    /// ECONNREFUSED 与其他失败一并吞成 -1，OM5P 在线时的 RST 被误判离线
+    /// （engineering-log/2026.10.31.md root cause ①）。
+    public static func boundedTCPConnect(to ip: String, port: UInt16, timeout: Double) -> TCPConnectOutcome {
+        guard var addr = SocketCompat.address(ip, port: port) else {
+            return .error(errno: SocketCompat.einval)
+        }
 
-        let rc = withUnsafePointer(to: addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+        let fd = SocketCompat.tcpSocket()
+        guard fd >= 0 else { return .error(errno: SocketCompat.lastError) }
+        guard SocketCompat.setNonBlocking(fd) else {
+            let e = SocketCompat.lastError
+            SocketCompat.closeSocket(fd)
+            return .error(errno: e)
+        }
+        switch DirectInterface.bind(fd: fd, target: ip) {
+        case .bound, .noMatch:
+            break
+        case .failed(let code):
+            SocketCompat.closeSocket(fd)
+            return .error(errno: code)
+        }
+
+        let rc = SocketCompat.connectSocket(fd, &addr)
+        if rc == 0 { return .connected(fd: fd) } // 回环可立即完成
+        let pending = SocketCompat.lastError
+        guard SocketCompat.connectPending(pending) else {
+            SocketCompat.closeSocket(fd)
+            switch pending {
+            case SocketCompat.econnrefused: return .refused
+            case SocketCompat.enetunreach, SocketCompat.ehostunreach: return .unreachable
+            default: return .error(errno: pending)
             }
         }
-        if rc != 0 { close(fd); return -1 }
-        return fd
+
+        switch SocketCompat.waitForConnect(fd, timeoutMs: max(1, Int(timeout * 1000))) {
+        case .ready:
+            break
+        case .timedOut:
+            SocketCompat.closeSocket(fd)
+            return .timedOut
+        case .failed(let code):
+            // 等待阶段拿到的就是套接字错误码：与 connect 同步失败走同一套分类
+            SocketCompat.closeSocket(fd)
+            switch code {
+            case SocketCompat.econnrefused: return .refused
+            case SocketCompat.enetunreach, SocketCompat.ehostunreach: return .unreachable
+            case SocketCompat.etimedout: return .timedOut
+            default: return .error(errno: code)
+            }
+        }
+        guard let soError = SocketCompat.getSocketError(fd) else {
+            let e = SocketCompat.lastError
+            SocketCompat.closeSocket(fd)
+            return .error(errno: e)
+        }
+        switch soError {
+        case 0:
+            return .connected(fd: fd)
+        case SocketCompat.econnrefused:
+            SocketCompat.closeSocket(fd); return .refused
+        case SocketCompat.etimedout:
+            SocketCompat.closeSocket(fd); return .timedOut
+        case SocketCompat.enetunreach, SocketCompat.ehostunreach:
+            SocketCompat.closeSocket(fd); return .unreachable
+        default:
+            SocketCompat.closeSocket(fd); return .error(errno: soError)
+        }
     }
 
     private func closeTCPLocked() {
-        if tcpSock >= 0 { close(tcpSock) }
+        if tcpSock >= 0 { SocketCompat.closeSocket(tcpSock) }
         tcpSock = -1
         tcpConnected = false
         tcpBuffer = Data()
@@ -535,7 +774,7 @@ public final class DSClient {
         guard tcpSock >= 0 else { return }
         var buffer = [UInt8](repeating: 0, count: 16384)
         while true {
-            let n = recv(tcpSock, &buffer, buffer.count, 0)
+            let n = SocketCompat.receive(tcpSock, &buffer, buffer.count)
             if n > 0 {
                 tcpBuffer.append(Data(buffer[0 ..< n]))
                 if n < buffer.count { break }
@@ -544,7 +783,7 @@ public final class DSClient {
                 closeTCPLocked()
                 return
             } else {
-                if errno == EAGAIN || errno == EWOULDBLOCK { break }
+                if SocketCompat.wouldBlock(SocketCompat.lastError) { break }
                 closeTCPLocked()
                 return
             }
@@ -597,10 +836,7 @@ public final class DSClient {
     private func tcpSend(_ data: Data) -> Bool {
         guard tcpSock >= 0, tcpConnected else { return false }
         recordSink?(.tcpOut, data)
-        let ok = data.withUnsafeBytes { raw -> Bool in
-            guard let base = raw.baseAddress else { return false }
-            return send(tcpSock, base, raw.count, 0) == raw.count
-        }
+        let ok = SocketCompat.sendData(tcpSock, data) == data.count
         if !ok {
             emit(.log("tcp send failed, channel closed"))
             closeTCPLocked()
@@ -614,9 +850,9 @@ public final class DSClient {
         guard running else { return }
         let now = monotonicNow()
         drainUDPLocked(now: now)
-        sendControlPacketLocked(now: now)
+        let allowTickHook = sendControlPacketLocked(now: now)
         ensureTCPLocked(now: now)
-        tickHook?()
+        if allowTickHook { tickHook?() }
 
         // 每秒发一次统计；窗口起点未连接（含连接瞬间的半窗）不计，
         // 否则连接初期会出现 100% 丢包伪影

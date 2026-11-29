@@ -1,7 +1,7 @@
 
 // MARK: Phase 3/4：msgpack + protobuf-lite + NT4 server 往返
 
-import Network
+import Foundation
 
 func msgPackTests() {
     // 正负整数 / bool / double / string / bin / 数组 的 pack→unpack 往返
@@ -62,26 +62,20 @@ func nt4ServerTests() {
     Thread.sleep(forTimeInterval: 0.3)
 
     // 裸 WebSocket 客户端（RFC6455；服务器要求 Upgrade 握手）
-    let sock = socket(AF_INET, SOCK_STREAM, 0)
-    var addr = sockaddr_in()
-    addr.sin_family = sa_family_t(AF_INET)
-    addr.sin_port = UInt16(18_767).bigEndian
-    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-    let connected = withUnsafePointer(to: &addr) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
-    }
+    let sock = SocketCompat.tcpSocket()
+    var addr = SocketCompat.loopbackAddress(port: 18_767)
+    let connected = SocketCompat.connectSocket(sock, &addr)
     check(connected == 0, "NT4：TCP 连接")
-    var tv = timeval(tv_sec: 3, tv_usec: 0)
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    SocketCompat.setReceiveTimeout(sock, seconds: 3)
     let handshake = "GET /nt/test HTTP/1.1\r\nHost: 127.0.0.1:18767\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
         + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     let handshakeData = Data(handshake.utf8)
-    _ = handshakeData.withUnsafeBytes { raw in send(sock, raw.baseAddress, raw.count, 0) }
+    _ = SocketCompat.sendData(sock, handshakeData)
     // 读握手响应头（至 \r\n\r\n）
     var headerData = Data()
     var byte: UInt8 = 0
     while headerData.count < 4096 {
-        let n = recv(sock, &byte, 1, 0)
+        let n = SocketCompat.receive(sock, &byte, 1)
         guard n == 1 else { break }
         headerData.append(byte)
         if [UInt8](headerData.suffix(4)) == [0x0D, 0x0A, 0x0D, 0x0A] { break }
@@ -104,7 +98,7 @@ func nt4ServerTests() {
         var masked = [UInt8](payload)
         for i in 0..<masked.count { masked[i] ^= mask[i % 4] }
         frame.append(contentsOf: masked)
-        frame.withUnsafeBytes { raw in _ = send(sock, raw.baseAddress, raw.count, 0) }
+        _ = SocketCompat.sendData(sock, frame)
     }
 
     func recvServerFrame() -> (opcode: UInt8, payload: Data)? {
@@ -154,7 +148,7 @@ func nt4ServerTests() {
         }
         Thread.sleep(forTimeInterval: 0.1)
     }
-    close(sock)
+    SocketCompat.closeSocket(sock)
     server.stop()
 }
 
@@ -297,7 +291,7 @@ func wpilogTests() {
     check(header2 == [0x01, 0x2C, 0x01, 0x01, 0x01], "多字节 entry 变长（" + header2.map { String(format: "%02X", $0) }.joined() + "）")
 
     // 全文件往返：START/double/boolean/string/FINISH
-    let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ghds-\(Int.random(in: 0...999_999)).wpilog")
+    let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("matchsticks-driver-staion-\(Int.random(in: 0...999_999)).wpilog")
     var ts = Int64(1_700_000_000_000)
     let writer = try! WPILogWriter(fileURL: url, timestampProvider: { ts })
     let batteryID = writer.startEntry(name: "/DS/Battery", type: "double", metadata: "{\"unit\":\"V\"}")
@@ -341,9 +335,9 @@ func wpilogTests() {
 // MARK: SettingsStore 单测
 
 func settingsStoreTests() {
-    let name = "ghds-test-" + String(Int.random(in: 0...999_999))
+    let name = TestSettingsSuite.register("matchsticks-driver-staion-test")
     let defaults = UserDefaults(suiteName: name)!
-    defer { defaults.removePersistentDomain(forName: name) }
+    defer { TestSettingsSuite.delete(name) }
     let store = SettingsStore(defaults: defaults, prefix: "p1.")
 
     check(store.integer("team") == nil, "缺省键读出 nil")
@@ -368,32 +362,33 @@ func settingsStoreTests() {
 
 func radioProbeTests() {
     // 监听 127.0.0.1:18123（可达）
-    let listener = socket(AF_INET, SOCK_STREAM, 0)
-    var yes: Int32 = 1
-    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-    var addr = sockaddr_in()
-    addr.sin_family = sa_family_t(AF_INET)
-    addr.sin_port = UInt16(18_123).bigEndian
-    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-    let bound = withUnsafePointer(to: &addr) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
-    }
-    guard bound == 0, listen(listener, 4) == 0 else {
+    let listener = SocketCompat.tcpSocket()
+    SocketCompat.setReuseAddress(listener)
+    var addr = SocketCompat.loopbackAddress(port: 18_123)
+    let bound = SocketCompat.bindSocket(listener, &addr)
+    guard bound == 0, SocketCompat.listenSocket(listener, backlog: 4) == 0 else {
         check(false, "radio 测试监听失败")
         return
     }
 
-    let probe = RadioProbe(configuration: RadioProbe.Configuration(interval: 0.5, timeout: 0.5, port: 18_123))
+    // Windows 上「被拒」要 ~2s 才由系统报出：截止时间给足，才能验证「监听关闭（RST）→ 仍在线」
+    #if os(Windows)
+    let probeTimeout = 3.0
+    #else
+    let probeTimeout = 0.5
+    #endif
+    let probe = RadioProbe(configuration: RadioProbe.Configuration(interval: 0.5, timeout: probeTimeout, port: 18_123))
     probe.hostProvider = { return (host: "127.0.0.1", port: 18_123) }
     probe.start()
-    Thread.sleep(forTimeInterval: 1.6)
-    check(probe.isReachable, "监听时可达（attempts " + String(probe.probeAttempts) + "）")
+    check(waitUntil(8.0) { probe.isReachable }, "监听时可达（attempts " + String(probe.probeAttempts) + "）")
 
-    // 关闭监听 → 不可达
-    close(listener)
-    Thread.sleep(forTimeInterval: 1.6)
-    check(!probe.isReachable, "监听关闭后不可达")
-    check(probe.probeAttempts >= 4, "探测按间隔进行（" + String(probe.probeAttempts) + " 次）")
+    // 关闭监听 → RST（Connection refused）。2026-10-31 真机实测 OM5P:80 活着但拒绝：
+    // ECONNREFUSED 证明 radio 主机在线，必须仍判可达；黑洞/超时路径的不可达判定
+    // 由 OM5PReadinessTests.radioProbeClassification 覆盖。
+    let attemptsBeforeClose = probe.probeAttempts
+    SocketCompat.closeSocket(listener)
+    check(waitUntil(8.0) { probe.probeAttempts >= attemptsBeforeClose + 2 }, "关闭后新探测已运行")
+    check(probe.isReachable, "监听关闭（RST）→ radio 主机仍在线")
     probe.stop()
 }
 
@@ -465,7 +460,7 @@ func dslogTests() {
     }
 
     // 全文件往返
-    let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ghds-\(Int.random(in: 0...999_999)).dslog")
+    let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("matchsticks-driver-staion-\(Int.random(in: 0...999_999)).dslog")
     let writer = try! DSLogWriter(fileURL: url, version: 2, timestamp: date)
     writer.append(e)
     var e2 = DSLogEntry()
@@ -495,7 +490,7 @@ func recordReplayScenario() {
     Thread.sleep(forTimeInterval: 0.05)
 
     let dir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-    let recURL = dir.appendingPathComponent("ghds-e2e-\(Int.random(in: 0...999_999)).dsrec")
+    let recURL = dir.appendingPathComponent("matchsticks-driver-staion-e2e-\(Int.random(in: 0...999_999)).dsrec")
     let recorder = try! PacketRecorder(fileURL: recURL)
     let boot = Date()
 
@@ -522,6 +517,10 @@ func recordReplayScenario() {
     // 下限 8Hz × 3s（CI VM 定时器降频容差，见长跑注）
     check(controlCount >= 24, "录制：控制包 ≥24（" + String(controlCount) + "）")
     check(responseCount >= 24, "录制：应答包 ≥24（" + String(responseCount) + "）")
+    let directlyDecoded = source.records.filter { $0.direction == .responseIn }
+        .filter { NICodec.decodeResponse($0.payload) != nil }.count
+    check(directlyDecoded == responseCount,
+          "录制应答独立解码 100% 成功（" + String(directlyDecoded) + "/" + String(responseCount) + "）")
 
     var batches = 0
     var decoded = 0
@@ -547,8 +546,30 @@ func recordReplayScenario() {
     try? FileManager.default.removeItem(at: recURL)
 }
 
+func replayResponseBatchTCPBoundaryTest() {
+    let recURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        .appendingPathComponent("matchsticks-replay-boundary-\(Int.random(in: 0...999_999)).dsrec")
+    let recorder = try! PacketRecorder(fileURL: recURL)
+    recorder.record(.controlOut, Data([0]))
+    recorder.record(.responseIn, Data([1]))
+    recorder.record(.tcpOut, Data([2]))
+    recorder.record(.responseIn, Data([3]))
+    recorder.record(.controlOut, Data([4]))
+    recorder.record(.responseIn, Data([5]))
+    recorder.close()
+    defer { try? FileManager.default.removeItem(at: recURL) }
+
+    let source = try! ReplaySource(fileURL: recURL)
+    let first = source.responseBatch(from: 0)
+    check(first.batch == [Data([1]), Data([3])],
+          "TCP 记录不得截断同一控制包的应答批次（got \(first.batch.map { Array($0) })）")
+    check(first.next == 4, "第一批游标停在下一个 controlOut（got \(first.next)）")
+    let second = source.responseBatch(from: first.next)
+    check(second.batch == [Data([5])], "下一控制包的应答仍独立成组（got \(second.batch.map { Array($0) })）")
+    check(second.next == source.records.count, "末尾游标前进到记录结束（got \(second.next)/\(source.records.count)）")
+}
+
 import Foundation
-import Darwin
 import DSCore
 
 // MARK: - Phase 2 验证套件：安全逻辑单测 + 场景级集成测试
@@ -556,25 +577,23 @@ import DSCore
 // UI 冻结看门狗冻结使能 / brownout 解码 / 30s 长跑稳定性。
 
 /// bind 并断言成功。**此前所有 bind 返回值都被丢弃**，症状是「应答数为 0」的
-/// 误导性失败——真凶往往是残留的 GHDS/GHDSSim 进程占着 1110/1150（2026-09-16
+/// 误导性失败——真凶往往是残留的 MatchSticksDriverStaion/MatchSticksDriverStaionSim 进程占着 1110/1150（2026-09-16
 /// 通宵段就因残留实例误判过一次负向测试）。失败时给出可执行的排查提示。
 @discardableResult
 func bindChecked(_ sock: Int32, port: UInt16, host: String = "127.0.0.1", soft: Bool = false, what: String) -> Bool {
     guard sock >= 0 else { check(false, "\(what)：套接字创建失败"); return false }
-    var addr = sockaddr_in()
-    addr.sin_family = sa_family_t(AF_INET)
-    addr.sin_port = port.bigEndian
-    addr.sin_addr = in_addr(s_addr: inet_addr(host))
-    let rc = withUnsafePointer(to: &addr) { ptr in
-        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-            bind(sock, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
-        }
+    // DS 现在按真机要求 bind 1150；测试应答器保持临时源端口，避免同机抢端口。
+    if soft && port == NICodec.udpResponsePort { return true }
+    guard var addr = SocketCompat.address(host, port: port) else {
+        check(false, "\(what)：非数字主机 \(host)")
+        return false
     }
+    let rc = SocketCompat.bindSocket(sock, &addr)
     if rc != 0 {
         guard soft else {
             let held = portInUse(port)
-            check(false, "\(what)：bind \(host):\(port) 失败（errno \(errno)）"
-                + (held ? " —— 端口被占用，先 `pgrep -lf GHDS` 清残留进程"
+            check(false, "\(what)：bind \(host):\(port) 失败（errno \(SocketCompat.lastError)）"
+                + (held ? " —— 端口被占用，先 `pgrep -lf MatchSticksDriverStaion` 清残留进程"
                         : "（端口探测空闲，可能是权限问题）"))
             return false
         }
@@ -583,21 +602,13 @@ func bindChecked(_ sock: Int32, port: UInt16, host: String = "127.0.0.1", soft: 
     return true
 }
 
-/// 端口是否已被别的进程占用（用一次性 bind 探测，EADDRINUSE = 占用）
+/// 端口是否已被别的进程占用（用一次性 bind 探测，失败 = 占用）
 func portInUse(_ port: UInt16) -> Bool {
-    let s = socket(AF_INET, SOCK_DGRAM, 0)
+    let s = SocketCompat.udpSocket()
     guard s >= 0 else { return false }
-    defer { close(s) }
-    var addr = sockaddr_in()
-    addr.sin_family = sa_family_t(AF_INET)
-    addr.sin_port = port.bigEndian
-    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-    let rc = withUnsafePointer(to: &addr) { ptr in
-        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-            bind(s, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
-        }
-    }
-    return rc != 0
+    defer { SocketCompat.closeSocket(s) }
+    var addr = SocketCompat.loopbackAddress(port: port)
+    return SocketCompat.bindSocket(s, &addr) != 0
 }
 
 final class MRCResponder {
@@ -611,10 +622,11 @@ final class MRCResponder {
     private var seq: UInt16 = 0
 
     func start() {
-        rxSock = socket(AF_INET, SOCK_DGRAM, 0)
-        txSock = socket(AF_INET, SOCK_DGRAM, 0)
+        rxSock = SocketCompat.udpSocket()
+        txSock = SocketCompat.udpSocket()
+        _ = SocketCompat.setNonBlocking(rxSock)
         guard bindChecked(rxSock, port: NICodec.udpControlPort, what: "MRC 应答器 控制口") else { return }
-        // 应答口 1150 只是真机形态；被占时不绑（内核给临时源端口）——DS 按源端口收包，语义不变
+        // soft 恒不绑 1150（DS 按真机要求占用该口）；应答器从临时源端口回送 DS 1150，语义不变
         _ = bindChecked(txSock, port: NICodec.udpResponsePort, soft: true,
                         what: "MRC 应答器 应答口（未绑上则退回临时源端口，不影响本场景）")
         Thread.detachNewThread { [weak self] in self?.loop() }
@@ -623,14 +635,9 @@ final class MRCResponder {
     private func loop() {
         var buf = [UInt8](repeating: 0, count: 2048)
         while !stopFlag {
-            var src = sockaddr_in()
-            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let n = withUnsafeMutablePointer(to: &src) { p in
-                p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    recvfrom(rxSock, &buf, buf.count, 0, sa, &len)
-                }
-            }
-            guard n > 0 else { continue }
+            var src = SocketCompat.emptyAddress()
+            let n = SocketCompat.receiveFrom(rxSock, &buf, buf.count, &src)
+            if n <= 0 { Thread.sleep(forTimeInterval: 0.02); continue }
             rawPackets += 1
             guard let packet = MRCPackets.decodeControl(Data(buf[0..<n])) else { continue }
             packets += 1
@@ -645,20 +652,14 @@ final class MRCResponder {
                                                enabled: packet.control.enabled && !packet.control.estop,
                                                batteryVolts: 12.1,
                                                payload: payload)
-            withUnsafePointer(to: &src) { dst in
-                dst.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    reply.withUnsafeBytes { raw in
-                        _ = sendto(txSock, raw.baseAddress, raw.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
-                    }
-                }
-            }
+            _ = SocketCompat.sendDatagram(txSock, reply, &src)
         }
     }
 
     func stop() {
         stopFlag = true
-        if rxSock >= 0 { close(rxSock) }
-        if txSock >= 0 { close(txSock) }
+        if rxSock >= 0 { SocketCompat.shutdownReadWrite(rxSock); SocketCompat.closeSocket(rxSock) }
+        if txSock >= 0 { SocketCompat.closeSocket(txSock) }
     }
 }
 
@@ -695,10 +696,10 @@ final class ScenarioServer {
 
     @discardableResult
     func start() -> Bool {
-        rxSock = socket(AF_INET, SOCK_DGRAM, 0)
-        txSock = socket(AF_INET, SOCK_DGRAM, 0)
-        var reuse: Int32 = 1
-        setsockopt(rxSock, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        rxSock = SocketCompat.udpSocket()
+        txSock = SocketCompat.udpSocket()
+        _ = SocketCompat.setNonBlocking(rxSock)
+        SocketCompat.setReuseAddress(rxSock)
         guard bindChecked(rxSock, port: controlPort, what: "场景应答器 控制口") else { return false }
         // 应答口绑不上时用内核临时源端口：DS 只按源地址/源端口收应答，语义不变
         _ = bindChecked(txSock, port: responsePort, soft: true, what: "场景应答器 应答口")
@@ -710,14 +711,10 @@ final class ScenarioServer {
         var buf = [UInt8](repeating: 0, count: 2048)
         var seq: UInt16 = 0
         while !stopFlag {
-            var src = sockaddr_in()
-            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let n = withUnsafeMutablePointer(to: &src) { p in
-                p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    recvfrom(rxSock, &buf, buf.count, 0, sa, &len)
-                }
-            }
-            guard n > 0, let packet = NICodec.decodeControl(Data(buf[0..<n])) else { continue }
+            var src = SocketCompat.emptyAddress()
+            let n = SocketCompat.receiveFrom(rxSock, &buf, buf.count, &src)
+            if n <= 0 { Thread.sleep(forTimeInterval: 0.02); continue }
+            guard let packet = NICodec.decodeControl(Data(buf[0..<n])) else { continue }
             lock.lock()
             packets += 1
             if packet.control.enabled { sawEnabled = true }
@@ -754,22 +751,16 @@ final class ScenarioServer {
             NICodec.appendTag(0x06, ram.data, to: &w)
             lock.unlock()
 
-            withUnsafePointer(to: &src) { dst in
-                dst.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    for _ in 0 ..< max(1, repliesPerPacket) {
-                        w.data.withUnsafeBytes { raw in
-                            _ = sendto(txSock, raw.baseAddress, raw.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
-                        }
-                    }
-                }
+            for _ in 0 ..< max(1, repliesPerPacket) {
+                _ = SocketCompat.sendDatagram(txSock, w.data, &src)
             }
         }
     }
 
     func stop() {
         stopFlag = true
-        if rxSock >= 0 { close(rxSock) }
-        if txSock >= 0 { close(txSock) }
+        if rxSock >= 0 { SocketCompat.shutdownReadWrite(rxSock); SocketCompat.closeSocket(rxSock) }
+        if txSock >= 0 { SocketCompat.closeSocket(txSock) }
     }
 }
 
@@ -998,7 +989,7 @@ func safetyGateTests() {
     s.commConnected = true
     s.watchdogHealthy = false
     if case .deny(let reason) = SafetyGate.evaluateEnable(s) {
-        check(reason.contains("心跳"), "看门狗异常拒绝并给原因")
+        check(reason.contains("心跳") || reason.contains("heartbeat"), "看门狗异常拒绝并给原因")
     } else { check(false, "看门狗应拒绝") }
 
     s.watchdogHealthy = true
@@ -1085,13 +1076,191 @@ func practiceSequencerTests() {
     check(seq2.phase == .finished, "A-Stop 后 finished")
     check(abortEvents.contains(.disable) && abortEvents.contains(.aborted), "A-Stop 发失能")
     check(seq2.abort().isEmpty, "重复 A-Stop 幂等")
+
+    check(PracticeTimingPreset.all.map(\.year) == [2022, 2023, 2024, 2025, 2026], "年份预设覆盖 2022–2026")
+    let expectedPresets: [(year: Int, auto: Double, teleop: Double, transition: Double, warning: Double?)] = [
+        (2022, 15, 135, 0, 30),
+        (2023, 15, 135, 3, 30),
+        (2024, 15, 135, 3, 20),
+        (2025, 15, 135, 3, 20),
+        (2026, 20, 140, 3, nil),
+    ]
+    for expected in expectedPresets {
+        guard let preset = PracticeTimingPreset.forYear(expected.year) else {
+            check(false, "缺少 \(expected.year) 官方时序")
+            continue
+        }
+        check(preset.autoTime == expected.auto && preset.teleopTime == expected.teleop && preset.teleopDelay == expected.transition,
+              "\(expected.year) 官方 Auto/Teleop/过渡时长")
+        check(preset.endgameWarningTime == expected.warning, "\(expected.year) 官方提示音剩余时间")
+    }
+
+    for expected in [(remaining: 30.0, tick: 1050), (remaining: 20.0, tick: 1150)] {
+        var warningSequence = PracticeSequencer(config: .init(
+            autoTime: 15, teleopTime: 135, delayTime: 0, startDelay: 0,
+            teleopWarningTime: expected.remaining
+        ))
+        _ = warningSequence.start()
+        for _ in 0..<150 { _ = warningSequence.tick(0.1) }
+        var warningTicks: [Int] = []
+        for tick in 1...1350 {
+            if warningSequence.tick(0.1).contains(.endgameWarning) { warningTicks.append(tick) }
+        }
+        check(warningTicks == [expected.tick], "Teleop 剩余 \(Int(expected.remaining)) 秒时仅发一次提示事件")
+    }
+
+    // 开始前等待与 Auto→Teleop 是独立时长；0 秒不应再空耗一个 tick。
+    var split = PracticeSequencer(config: .init(autoTime: 20, teleopTime: 140, delayTime: 3, startDelay: 0))
+    var splitEvents = split.start()
+    check(split.phase == .autonomous && split.remaining == 20 && splitEvents.contains(.enable), "0 秒开始等待直接进入 Auto")
+    for _ in 0..<200 { splitEvents = split.tick(0.1) }
+    check(split.phase == .delayBeforeTeleop && abs(split.remaining - 3) < 0.001, "Auto 后独立使用 3 秒过渡")
+
+    var direct = PracticeSequencer(config: .init(autoTime: 15, teleopTime: 135, delayTime: 0, startDelay: 0))
+    _ = direct.start()
+    for _ in 0..<150 { splitEvents = direct.tick(0.1) }
+    check(direct.phase == .teleoperated && direct.remaining == 135 && !splitEvents.contains(.disable),
+          "2022 零过渡直接 Auto→Teleop 且不额外失能")
+
+    var independentStart = PracticeSequencer(config: .init(autoTime: 1, teleopTime: 1, delayTime: 3, startDelay: 2))
+    _ = independentStart.start()
+    check(independentStart.phaseDuration == 2, "开始阶段进度使用独立 startDelay")
+
+    var rebuilt = PracticeSequencer(config: .init(
+        autoTime: 20, teleopTime: 140, delayTime: 3, startDelay: 0,
+        teleopBreakdown: .init(transitionShift: 10, allianceShift: 25, endgame: 30)
+    ))
+    _ = rebuilt.start()
+    for _ in 0..<200 { _ = rebuilt.tick(0.1) }
+    for _ in 0..<30 { splitEvents = rebuilt.tick(0.1) }
+    check(rebuilt.phase == .transitionShift && rebuilt.remaining == 10 && splitEvents.contains(.enable),
+          "2026 Teleop 从 10 秒 Transition Shift 开始")
+    for _ in 0..<100 { splitEvents = rebuilt.tick(0.1) }
+    check(rebuilt.phase == .allianceShift1 && rebuilt.remaining == 25 && !splitEvents.contains(.disable),
+          "Transition Shift 后进入 Shift 1 且不额外失能")
+    for _ in 0..<250 { _ = rebuilt.tick(0.1) }
+    check(rebuilt.phase == .allianceShift2, "进入 Alliance Shift 2")
+    for _ in 0..<250 { _ = rebuilt.tick(0.1) }
+    check(rebuilt.phase == .allianceShift3, "进入 Alliance Shift 3")
+    for _ in 0..<250 { _ = rebuilt.tick(0.1) }
+    check(rebuilt.phase == .allianceShift4, "进入 Alliance Shift 4")
+    for _ in 0..<250 { _ = rebuilt.tick(0.1) }
+    check(rebuilt.phase == .endgame && rebuilt.remaining == 30, "四次 Shift 后进入 30 秒 Endgame")
+    for _ in 0..<300 { splitEvents = rebuilt.tick(0.1) }
+    check(rebuilt.phase == .finished && splitEvents.contains(.disable) && splitEvents.contains(.finished),
+          "Endgame 结束后失能并完成练习")
+}
+
+// MARK: PracticeSequencer 大 dt 追赶（主 runloop 停顿后按真实 elapsed 推进到正确阶段）
+
+private func practiceControlEvents(_ events: [PracticeSequencer.Event]) -> [PracticeSequencer.Event] {
+    events.filter { event in
+        if case .countdown = event { return false }
+        return true
+    }
+}
+
+private func practiceCountdownCues(_ events: [PracticeSequencer.Event]) -> [PracticeCountdownCue] {
+    events.compactMap { event in
+        guard case .countdown(let cue) = event else { return nil }
+        return cue
+    }
+}
+
+func practiceSequencerCatchUpTests() {
+    // 跨阶段余量：开始等待 2s，一次 2.5s 的 dt 应让 Auto 从 19.5 起算，而不是从满 20 重新开始
+    var carried = PracticeSequencer(config: .init(autoTime: 20, teleopTime: 140, delayTime: 3, startDelay: 2))
+    _ = carried.start()
+    let carriedEvents = carried.tick(2.5)
+    check(carried.phase == .autonomous, "大 dt 跨过开始等待后进入 Auto")
+    check(abs(carried.remaining - 19.5) < 1e-9, "跨阶段余量带入 Auto：剩余 19.5，实际 \(carried.remaining)")
+    check(practiceControlEvents(carriedEvents) == [.entered(.autonomous), .enable],
+          "跨阶段只发一次进入与使能")
+    check(practiceCountdownCues(carriedEvents) == [.go], "跨阶段进入 Auto 只发一次 go")
+    check(carriedEvents.filter { $0 == .enable }.count == 1, "跨阶段不重复 Auto 使能")
+
+    // 一次 dt 跨三个阶段：事件序列与逐 0.1s 推进完全一致，最终状态一致
+    var jumped = PracticeSequencer(config: .init(autoTime: 20, teleopTime: 140, delayTime: 3, startDelay: 2))
+    _ = jumped.start()
+    let jumpedEvents = jumped.tick(25.5)
+    check(jumped.phase == .teleoperated, "25.5s 后已在 Teleop，实际 \(jumped.phase)")
+    check(abs(jumped.remaining - 139.5) < 1e-9, "余量穿过三个阶段后 Teleop 剩余 139.5，实际 \(jumped.remaining)")
+    var stepped = PracticeSequencer(config: .init(autoTime: 20, teleopTime: 140, delayTime: 3, startDelay: 2))
+    _ = stepped.start()
+    var steppedEvents: [PracticeSequencer.Event] = []
+    for _ in 0..<255 { steppedEvents += stepped.tick(0.1) }
+    check(practiceControlEvents(jumpedEvents) == practiceControlEvents(steppedEvents),
+          "一次大 dt 与 255 次小 tick 的控制事件序列相同")
+    check(practiceCountdownCues(jumpedEvents) == [.go], "大 dt 跨过等待只报当前 go，不补数字")
+    check(stepped.phase == .teleoperated && abs(stepped.remaining - jumped.remaining) < 1e-9,
+          "两种推进方式的最终阶段与剩余一致")
+    check(jumpedEvents.filter { $0 == .enable }.count == 2 && jumpedEvents.filter { $0 == .disable }.count == 1,
+          "追赶不重复使能/失能：进入 Auto 与 Teleop 各使能一次、过渡失能一次")
+
+    // 超过全程的 dt：按顺序失能 + 结束，之后空转
+    var overrun = PracticeSequencer(config: .init(autoTime: 15, teleopTime: 135, delayTime: 3, startDelay: 2))
+    _ = overrun.start()
+    let overrunEvents = overrun.tick(1_000)
+    check(overrun.phase == .finished && overrun.remaining == 0, "超长 dt 直接结束且剩余为 0")
+    check(practiceControlEvents(overrunEvents) == [.entered(.autonomous), .enable, .entered(.delayBeforeTeleop), .disable,
+                                                   .entered(.teleoperated), .enable, .disable, .finished],
+          "超长 dt 控制事件顺序：进入 → 使能 → 失能 → 使能 → 失能 → 结束，实际 \(overrunEvents)")
+    check(practiceCountdownCues(overrunEvents) == [.go], "超长 dt 倒数仍只发一次 go")
+    check(overrun.tick(5).isEmpty, "结束后大 dt 空转")
+
+    // Teleop 内提示与结束落在同一 tick：提示先于失能
+    var warned = PracticeSequencer(config: .init(
+        autoTime: 15, teleopTime: 135, delayTime: 0, startDelay: 0, teleopWarningTime: 30
+    ))
+    _ = warned.start()
+    let warnedEvents = warned.tick(151)
+    check(warned.phase == .finished, "提示与结束同 tick 时练习结束")
+    check(warnedEvents == [.entered(.teleoperated), .enable, .endgameWarning, .disable, .finished],
+          "提示 → 失能 → 结束的顺序不变，实际 \(warnedEvents)")
+
+    // 2026 子阶段：余量穿过 Auto → 过渡 → Transition Shift，进入 Shift 1 时已扣 0.5s
+    var rebuilt = PracticeSequencer(config: .init(
+        autoTime: 20, teleopTime: 140, delayTime: 3, startDelay: 0,
+        teleopBreakdown: .init(transitionShift: 10, allianceShift: 25, endgame: 30)
+    ))
+    _ = rebuilt.start()
+    let rebuiltEvents = rebuilt.tick(33.5)
+    check(rebuilt.phase == .allianceShift1 && abs(rebuilt.remaining - 24.5) < 1e-9,
+          "余量穿过 Transition Shift 后 Shift 1 剩余 24.5，实际 \(rebuilt.phase) \(rebuilt.remaining)")
+    check(rebuiltEvents == [.entered(.delayBeforeTeleop), .disable, .entered(.transitionShift), .enable,
+                            .entered(.allianceShift1)],
+          "子阶段切换事件顺序不变，实际 \(rebuiltEvents)")
+
+    // 0 时长子阶段不得死循环，余量继续向后传递直到结束
+    var zeroPhases = PracticeSequencer(config: .init(
+        autoTime: 5, teleopTime: 0, delayTime: 0, startDelay: 0,
+        teleopBreakdown: .init(transitionShift: 0, allianceShift: 0, endgame: 0)
+    ))
+    _ = zeroPhases.start()
+    let zeroEvents = zeroPhases.tick(5.5)
+    check(zeroPhases.phase == .finished, "全 0 时长子阶段一次 tick 内走完")
+    check(zeroEvents == [.entered(.transitionShift), .enable, .entered(.allianceShift1), .entered(.allianceShift2),
+                         .entered(.allianceShift3), .entered(.allianceShift4), .entered(.endgame), .disable, .finished],
+          "0 时长子阶段事件顺序保持，实际 \(zeroEvents)")
+
+    // 浮点噪声不是余量：250 次 0.1s 恰好走完 25s 开始等待，下一阶段必须仍是整长
+    var noise = PracticeSequencer(config: .init(autoTime: 20, teleopTime: 140, delayTime: 3, startDelay: 25))
+    _ = noise.start()
+    for _ in 0..<250 { _ = noise.tick(0.1) }
+    check(noise.phase == .autonomous && noise.remaining == 20,
+          "累加浮点误差不当作余量带入下一阶段，实际 \(noise.remaining)")
+
+    // A-Stop：追赶后的阶段里仍立即失能并结束
+    let abortEvents = jumped.abort()
+    check(jumped.phase == .finished && abortEvents == [.disable, .aborted, .finished],
+          "A-Stop 在追赶后的阶段仍立即失能结束")
 }
 
 // MARK: PacketRecorder / ReplaySource 单测
 
 func recorderTests() {
     let dir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-    let url = dir.appendingPathComponent("ghds-test-\(Int.random(in: 0...999_999)).dsrec")
+    let url = dir.appendingPathComponent("matchsticks-driver-staion-test-\(Int.random(in: 0...999_999)).dsrec")
 
     let recorder = try! PacketRecorder(fileURL: url)
     recorder.record(.controlOut, Data([1, 2, 3]))
@@ -1193,29 +1362,27 @@ final class PositiveTCPServer {
 
     @discardableResult
     func start(port: UInt16) -> Bool {
-        listenSock = socket(AF_INET, SOCK_STREAM, 0)
+        listenSock = SocketCompat.tcpSocket()
         guard listenSock >= 0 else { check(false, "TCP 正向场景：socket 创建失败"); return false }
-        var reuse: Int32 = 1
-        setsockopt(listenSock, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        SocketCompat.setReuseAddress(listenSock)
         guard bindChecked(listenSock, port: port, what: "TCP 正向场景 监听口") else { return false }
-        guard listen(listenSock, 4) == 0 else { check(false, "TCP 正向场景：listen 失败"); return false }
+        guard SocketCompat.listenSocket(listenSock, backlog: 4) == 0 else { check(false, "TCP 正向场景：listen 失败"); return false }
         Thread.detachNewThread { [weak self] in self?.run() }
         return true
     }
 
     private func run() {
-        let fd = accept(listenSock, nil, nil)
+        let fd = SocketCompat.acceptSocket(listenSock)
         guard fd >= 0 else { return }
         lock.lock(); accepted = true; lock.unlock()
-        var tv = timeval(tv_sec: 0, tv_usec: 150_000)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        SocketCompat.setReceiveTimeout(fd, seconds: 0, microseconds: 150_000)
         for frame in Self.robotFrames() {
-            frame.withUnsafeBytes { raw in _ = send(fd, raw.baseAddress, raw.count, 0) }
+            _ = SocketCompat.sendData(fd, frame)
         }
         var buf = [UInt8](repeating: 0, count: 4096)
         var pending = Data()
         while !stopped {
-            let n = recv(fd, &buf, buf.count, 0)
+            let n = SocketCompat.receive(fd, &buf, buf.count)
             if n > 0 {
                 pending.append(Data(buf[0 ..< n]))
                 let (frames, remainder) = NICodec.extractTCPFrames(from: pending)
@@ -1223,11 +1390,11 @@ final class PositiveTCPServer {
                 lock.lock(); dsFrameIDs.append(contentsOf: frames.map(\.id)); lock.unlock()
             } else if n == 0 {
                 break
-            } else if errno != EAGAIN && errno != EWOULDBLOCK {
+            } else if !SocketCompat.wouldBlock(SocketCompat.lastError) {
                 break
             }
         }
-        close(fd)
+        SocketCompat.closeSocket(fd)
     }
 
     var keepAliveCount: Int { lock.lock(); defer { lock.unlock() }; return dsFrameIDs.filter { $0 == 0 }.count }
@@ -1235,7 +1402,7 @@ final class PositiveTCPServer {
 
     func stop() {
         stopped = true
-        if listenSock >= 0 { close(listenSock) }
+        if listenSock >= 0 { SocketCompat.closeSocket(listenSock) }
     }
 
     /// robot → DS 慢速帧（布局依 docs/protocol/ds-protocol-2026.md 已核查条目）
@@ -1316,12 +1483,15 @@ func runAllPhase2Tests() {
     runTest("safetyGateTests", safetyGateTests)
     runTest("povHatTests", povHatTests)
     runTest("practiceSequencerTests", practiceSequencerTests)
+    runTest("practiceSequencerCatchUpTests", practiceSequencerCatchUpTests)
+    runTest("practiceTimelineTests", practiceTimelineTests)
     runTest("recorderTests", recorderTests)
     runTest("estopLatchScenario", estopLatchScenario)
     runTest("rebootOutageScenario", rebootOutageScenario)
     runTest("watchdogScenario", watchdogScenario)
     runTest("brownoutScenario", brownoutScenario)
     runTest("longRunScenario", longRunScenario)
+    runTest("replayResponseBatchTCPBoundary", replayResponseBatchTCPBoundaryTest)
     runTest("recordReplayScenario", recordReplayScenario)
     runTest("dslogTests", dslogTests)
     runTest("settingsStoreTests", settingsStoreTests)

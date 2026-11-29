@@ -34,15 +34,15 @@ func updateSafetyGateReasonPrecedence() {
     guard case .blocked(let r1) = UpdateSafetyGate.evaluate(.init(enabled: true, commConnected: true, estopEngaged: true)) else {
         check(false, "三态全真应阻断"); return
     }
-    check(r1.contains("使能"), "优先报使能中（得到：\(r1)）")
+    check(r1.contains("使能") || r1.contains("enabled"), "优先报使能中（得到：\(r1)）")
     guard case .blocked(let r2) = UpdateSafetyGate.evaluate(.init(enabled: false, commConnected: true, estopEngaged: true)) else {
         check(false, "连接+锁存应阻断"); return
     }
-    check(r2.contains("通信"), "其次报通信活跃（得到：\(r2)）")
+    check(r2.contains("通信") || r2.contains("Comms"), "其次报通信活跃（得到：\(r2)）")
     guard case .blocked(let r3) = UpdateSafetyGate.evaluate(.init(enabled: false, commConnected: false, estopEngaged: true)) else {
         check(false, "仅锁存应阻断"); return
     }
-    check(r3.contains("急停"), "最后报急停锁存（得到：\(r3)）")
+    check(r3.contains("急停") || r3.contains("E-Stop"), "最后报急停锁存（得到：\(r3)）")
 }
 
 func updateSafetyGateBlockingDrivesUiState() {
@@ -60,7 +60,7 @@ import DSCore
 
 func makeWebUITempEnv() -> (WebUIServer.Environment, URL) {
     let dir = FileManager.default.temporaryDirectory
-        .appendingPathComponent("ghds-webui-test-\(UUID().uuidString)", isDirectory: true)
+        .appendingPathComponent("matchsticks-driver-staion-webui-test-\(UUID().uuidString)", isDirectory: true)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     var store: [String: String] = ["teamNumber": "2590", "soundsEnabled": "true"]
     let env = WebUIServer.Environment(
@@ -80,18 +80,10 @@ func makeWebUITempEnv() -> (WebUIServer.Environment, URL) {
 
 /// 连接 127.0.0.1:port 的 TCP 客户端（WebUI 回环测试用）
 func socketConnect(host: String, port: UInt16) -> Int32? {
-    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    let fd = SocketCompat.tcpSocket()
     guard fd >= 0 else { return nil }
-    var addr = sockaddr_in()
-    addr.sin_family = sa_family_t(AF_INET)
-    addr.sin_port = port.bigEndian
-    addr.sin_addr = in_addr(s_addr: inet_addr(host))
-    let ok = withUnsafePointer(to: &addr) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-        }
-    }
-    guard ok == 0 else { close(fd); return nil }
+    var addr = SocketCompat.address(host, port: port) ?? SocketCompat.loopbackAddress(port: port)
+    guard SocketCompat.connectSocket(fd, &addr) == 0 else { SocketCompat.closeSocket(fd); return nil }
     return fd
 }
 
@@ -101,7 +93,7 @@ func webuiRoutingTests() {
 
     // 首页
     let index = WebUIServer.route(method: "GET", target: "/", body: Data(), env: env)
-    check(index.status == 200 && String(data: index.body, encoding: .utf8)?.contains("GH Driver Station") == true,
+    check(index.status == 200 && String(data: index.body, encoding: .utf8)?.contains("MatchSticks Driver Station") == true,
           "index page serves")
 
     // 状态
@@ -162,7 +154,7 @@ func webuiSocketRoundTripTests() {
     server.start()
     var port: UInt16 = 0
     for _ in 0..<100 where port == 0 { // 轮询 boundPort（最多 ~5s）
-        usleep(50_000)
+        Thread.sleep(forTimeInterval: 0.05)
         port = server.boundPort
     }
     logLock.lock(); let logs = serverLogs.joined(separator: " | "); logLock.unlock()
@@ -171,12 +163,12 @@ func webuiSocketRoundTripTests() {
 
     func httpGet(_ raw: String) -> String? {
         guard let fd = socketConnect(host: "127.0.0.1", port: port) else { return nil }
-        defer { close(fd) }
+        defer { SocketCompat.closeSocket(fd) }
         guard WebUIServer.send(fd, Data(raw.utf8)) else { return nil }
         var data = Data()
         var buf = [UInt8](repeating: 0, count: 65536)
         while true {
-            let n = recv(fd, &buf, buf.count, 0)
+            let n = SocketCompat.receive(fd, &buf, buf.count)
             if n <= 0 { break }
             data.append(contentsOf: buf[0..<n])
             if data.range(of: Data("}\r\n".utf8)) != nil || data.count > 1_000_000 { break }
@@ -211,7 +203,7 @@ func mockCameraServerTests() {
     server.start()
     var port: UInt16 = 0
     for _ in 0..<100 where port == 0 {
-        usleep(50_000)
+        Thread.sleep(forTimeInterval: 0.05)
         port = server.boundPort
     }
     check(port > 0, "mock camera binds ephemeral port (got \(port))")
@@ -219,12 +211,12 @@ func mockCameraServerTests() {
 
     func httpGetRaw(_ path: String) -> Data? {
         guard let fd = socketConnect(host: "127.0.0.1", port: port) else { return nil }
-        defer { close(fd) }
+        defer { SocketCompat.closeSocket(fd) }
         guard WebUIServer.send(fd, Data("GET \(path) HTTP/1.1\r\nHost: localhost\r\n\r\n".utf8)) else { return nil }
         var data = Data()
         var buf = [UInt8](repeating: 0, count: 65536)
         while true {
-            let n = recv(fd, &buf, buf.count, 0)
+            let n = SocketCompat.receive(fd, &buf, buf.count)
             if n <= 0 { break }
             data.append(contentsOf: buf[0..<n])
         }
