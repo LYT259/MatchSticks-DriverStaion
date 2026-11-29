@@ -43,6 +43,8 @@ docs/                                  协议档案 / 发版操作单（release-
 
 `feat/*`、`fix/*`、`docs/*` → PR → **beta**（集成分支）→ 累计用户可感知改动达标后提醒用户 → **用户明确同意** → 重新跑三平台全量验证 → **stable**（稳定分支名 = `stable`；**主干与发布基线**，仓库默认分支；Latest Release 从 stable 打 tag）。GitHub Releases 的标题 = 产品名 + 版本号（= tag）：合入 `beta` 且三端全量通过的功能先有对应的 beta Pre-release（不标记为 Latest），`stable` 发布后才标记为 Latest Release——规则见 [发版工具包](release-kit.md) 第六节。
 
+**长期实验分支 `experimental/*`**（2026-11-29 起）：尚不成熟、暂不进 beta / stable 的功能放在这里（当前只有 `experimental/multiplayer`：联机练习房间的本机 UI 预览）。规则：从 `beta` 开出，定期从 `beta` 合入以免漂移；成熟之前**不向 beta / stable 发 PR、不 tag、不发 Release、不进 appcast**；`full-validation.yml` 不在它上面触发，验证靠本机 `scripts/test-*.sh`。做得足够成熟后，再按 `feat/*` 的正常流程发 PR → beta → 三平台全量验证。
+
 ### 三平台全量验证（发版门禁）
 
 - **平台**：macOS（本机）、Linux（优先配置的实体 SSH 主机）、Windows（GitHub Actions）；
