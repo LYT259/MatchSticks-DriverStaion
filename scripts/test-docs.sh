@@ -126,6 +126,10 @@ contains(development, "简体中文 / English")
 contains(release_kit, "简体中文 / English")
 # 可行性研究报告属内部文档：不得被跟踪，也不得被公开文档链接
 contains(development, "内部文档，不入公开库")
+# 可行性研究报告不得被 git 跟踪（2026-11-29 曾因误 add 回索引而漏删）
+_report_tracked = subprocess.run(["git", "-c", "core.quotepath=false", "ls-files", "--", "可行性研究报告.md"],
+                                 check=False, capture_output=True, text=True)
+require(not _report_tracked.stdout.strip(), "可行性研究报告.md 仍被 git 跟踪：必须 git rm --cached 并加入 .gitignore")
 for doc in public_docs:
     absent(doc, "](可行性研究报告.md)")
 for doc in rule_docs:
