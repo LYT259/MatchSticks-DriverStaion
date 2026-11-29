@@ -25,7 +25,7 @@ case "$REMOTE_DIR" in
 esac
 cleanup() { "${SSH[@]}" "rm -rf -- '$REMOTE_DIR'" >/dev/null 2>&1 || true; }
 trap cleanup EXIT INT TERM
-echo "远端临时目录：$HOST:$REMOTE_DIR（退出时删除）"
+echo "远端临时目录：$HOST:${REMOTE_DIR}（退出时删除）"
 
 "${SSH[@]}" "mkdir -p '$REMOTE_DIR/.build/checkouts' '$REMOTE_DIR/.build/artifacts'" || fail "远端建目录失败"
 git archive --format=tar "$HEAD_SHA" | "${SSH[@]}" "tar -xf - -C '$REMOTE_DIR'"
