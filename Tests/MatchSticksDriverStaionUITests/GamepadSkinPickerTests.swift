@@ -12,7 +12,7 @@ func gamepadSkinPickerTests(_ check: (@autoclosure () -> Bool, String) -> Void) 
     }
     func search(_ query: String) -> [GamepadSkin?] {
         DSSelectControl<GamepadSkin?>.filter(options: options, query: query) {
-            $0?.searchableText ?? "自动识别 自动检测 Auto Detect"
+            $0?.searchableText ?? "自动识别 自动检测 自动 Auto Detect"
         }.map(\.value)
     }
     check(search("") == options.map(\.value), "空查询恢复自动、通用与所有具体型号")
@@ -33,21 +33,49 @@ func gamepadSkinPickerTests(_ check: (@autoclosure () -> Bool, String) -> Void) 
     check(search("自动检测") == [nil], "自动项可通过其中文别名找到")
 }
 
-/// 2026-11-29 用户报告：USB 页槽位卡自动识别为 PS4，在「手柄造型」下拉里手动改成 Xbox 后图片不变，
-/// 要动一下摇杆或按一个键才换图。修复前改覆盖只写设置、没有可观察状态变化，读取造型的视图
-/// 直到轴/按键数值变化才顺带重画。
+// MARK: 手柄造型即时刷新（2026-11-29 用户报告：下拉改型号后要动一下摇杆/按键才换图）
+
+/// 修复前改覆盖只写设置、没有可观察状态变化，读取造型的视图直到轴/按键数值变化才顺带重画。
+
+/// 测试用 PS4 设备快照（模型与 USB 页只认 HIDDeviceSnapshot）。
+@MainActor
+private func gamepadTestPS4(uniqueID: String) -> HIDDeviceSnapshot {
+    HIDDeviceSnapshot(uniqueID: uniqueID, name: "Wireless Controller",
+                      vendorID: 0x054C, productID: 0x05C4,
+                      axes: [0], axisUsages: [0x30], buttons: 0, buttonCount: 14, povs: [-1],
+                      isXbox: false, mode: .directInput,
+                      polarity: GamepadStickPolarity(xRightIsNegative: false, yUpIsNegative: false),
+                      usbLocationID: nil)
+}
+
+@MainActor
+private func gamepadTestDescendants(_ view: NSView) -> [NSView] {
+    [view] + view.subviews.flatMap(gamepadTestDescendants)
+}
+
+/// 托管视图里的三维摇杆场景（左右各一）。
+@MainActor
+private func gamepadTestSceneViews(in view: NSView) -> [ThumbstickSceneView] {
+    gamepadTestDescendants(view).compactMap { $0 as? ThumbstickSceneView }
+}
+
+/// 三维摇杆场景的机身贴图宽度 = 该造型原图宽度（PS4 967、Xbox 1023）。
+@MainActor
+private func gamepadTestBodyImageWidth(_ scene: SCNScene?) -> Int? {
+    guard let contents = scene?.rootNode.childNode(withName: "body", recursively: false)?
+        .geometry?.materials.first?.diffuse.contents,
+        CFGetTypeID(contents as CFTypeRef) == CGImage.typeID else { return nil }
+    return (contents as! CGImage).width
+}
+
+@MainActor
+private func gamepadTestSettle(_ seconds: TimeInterval = 0.2) {
+    RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+}
+
+/// 模型层与托管造型视图：改覆盖即通知读取造型 / 标题 / 覆盖值的视图，图片当场换。
 @MainActor
 func gamepadSkinOverrideRefreshTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
-    final class OnePS4Feed {
-        var devices: [HIDDeviceSnapshot] {
-            [HIDDeviceSnapshot(uniqueID: "ps4-skin-refresh:s", name: "Wireless Controller",
-                              vendorID: 0x054C, productID: 0x05C4,
-                              axes: [0], axisUsages: [0x30], buttons: 0, buttonCount: 14, povs: [-1],
-                              isXbox: false, mode: .directInput,
-                              polarity: GamepadStickPolarity(xRightIsNegative: false, yUpIsNegative: false),
-                              usbLocationID: nil)]
-        }
-    }
     final class Flag: @unchecked Sendable { var raised = false }
     final class SkinReadProbeState {
         var evaluations = 0
@@ -66,22 +94,9 @@ func gamepadSkinOverrideRefreshTests(_ check: (@autoclosure () -> Bool, String) 
                 state: GamepadLayout.layout(for: skin).state(for: GamepadSample(slot: slot)))
         }
     }
-    func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.2)) }
-    func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
-    func sceneViews(in view: NSView) -> [ThumbstickSceneView] {
-        descendants(view).compactMap { $0 as? ThumbstickSceneView }
-    }
-    /// 三维摇杆场景的机身贴图宽度 = 该造型原图宽度（PS4 967、Xbox 1023）。
-    func bodyImageWidth(_ scene: SCNScene?) -> Int? {
-        guard let contents = scene?.rootNode.childNode(withName: "body", recursively: false)?
-            .geometry?.materials.first?.diffuse.contents,
-            CFGetTypeID(contents as CFTypeRef) == CGImage.typeID else { return nil }
-        return (contents as! CGImage).width
-    }
 
     let model = DSModel()
-    let feed = OnePS4Feed()
-    model.hidPoller = { feed.devices }
+    model.hidPoller = { [gamepadTestPS4(uniqueID: "ps4-skin-refresh:s")] }
     model.pollAndPublishSnapshot()
     guard let slot = model.joystickSlots.first else {
         check(false, "即时刷新测试前 PS4 槽位已就绪")
@@ -120,29 +135,211 @@ func gamepadSkinOverrideRefreshTests(_ check: (@autoclosure () -> Bool, String) 
     defer { window.orderOut(nil); window.close() }
     host.layoutSubtreeIfNeeded()
     host.display()
-    settle()
+    gamepadTestSettle()
     let ps4Width = Int(GamepadArtworkCatalog.spec(for: .dualshock4).referenceSize.width)
     let xboxWidth = Int(GamepadArtworkCatalog.spec(for: .xboxSeries).referenceSize.width)
-    let initialScenes = sceneViews(in: host).map(\.scene)
-    check(probe.skin == .dualshock4 && initialScenes.count == 2 &&
-          initialScenes.allSatisfy { bodyImageWidth($0) == ps4Width },
+    func sceneWidths() -> [Int] {
+        gamepadTestSceneViews(in: host).compactMap { gamepadTestBodyImageWidth($0.scene) }
+    }
+    check(probe.skin == .dualshock4 && sceneWidths() == [ps4Width, ps4Width],
           "托管的手柄造型首帧画出 PS4 图片")
 
     // 改型号：不重新发布槽位，也没有任何轴/按键输入。
     let evaluationsBefore = probe.evaluations
     model.setGamepadSkinOverride(.xboxSeries, for: slot)
-    settle()
-    let xboxScenes = sceneViews(in: host).map(\.scene)
+    gamepadTestSettle()
     check(probe.evaluations > evaluationsBefore, "改型号后读取造型的视图立即重画，不等待轴/按键变化")
-    check(probe.skin == .xboxSeries && xboxScenes.count == 2 &&
-          xboxScenes.allSatisfy { bodyImageWidth($0) == xboxWidth },
+    check(probe.skin == .xboxSeries && sceneWidths() == [xboxWidth, xboxWidth],
           "重画后的三维摇杆场景换成 Xbox 图片")
 
     let evaluationsXbox = probe.evaluations
     model.setGamepadSkinOverride(nil, for: slot)
-    settle()
-    let autoScenes = sceneViews(in: host).map(\.scene)
+    gamepadTestSettle()
     check(probe.evaluations > evaluationsXbox && probe.skin == .dualshock4 &&
-          autoScenes.allSatisfy { bodyImageWidth($0) == ps4Width },
+          sceneWidths() == [ps4Width, ps4Width],
           "改回自动识别后立即恢复 PS4 图片")
+}
+
+/// 真实界面路径（用户的复现步骤）：托管 USB 设备页 → 在辅助功能树里找到槽位卡的
+/// 「手柄造型」下拉 → 点开 → 输入 → 回车。全程不发布槽位、不产生轴/按键输入，
+/// 卡片上的手柄图片必须当场换掉。
+@MainActor
+func gamepadSkinPickerCardRefreshTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
+    /// SwiftUI 的辅助功能树仅在辅助技术接入后才构建（同 GitHubStarButtonTests）；只影响本测试进程。
+    func setEnhancedUserInterface(_ enabled: Bool) {
+        let selector = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        guard NSApp.responds(to: selector) else { return }
+        _ = NSApp.perform(selector, with: NSNumber(value: enabled), with: "AXEnhancedUserInterface")
+    }
+    /// SwiftUI 的 AccessibilityNode 以 ObjC 非正式协议响应 AX getter（Swift 侧不可 as? 转换），按 selector 动态读取。
+    func axAttribute(_ element: AnyObject, _ getter: String) -> Any? {
+        let selector = NSSelectorFromString(getter)
+        guard element.responds(to: selector) else { return nil }
+        return element.perform(selector)?.takeUnretainedValue()
+    }
+    func axNode(role: String?, label: String? = nil, labelPrefix: String? = nil,
+                in object: Any, depth: Int = 0) -> AnyObject? {
+        guard depth < 40 else { return nil }
+        let element = object as AnyObject
+        let nodeRole = axAttribute(element, "accessibilityRole") as? String
+        let nodeLabel = axAttribute(element, "accessibilityLabel") as? String
+        let roleMatches = role.map { nodeRole == $0 } ?? true
+        let labelMatches: Bool
+        if let label {
+            labelMatches = nodeLabel == label
+        } else if let labelPrefix {
+            labelMatches = nodeLabel?.hasPrefix(labelPrefix) ?? false
+        } else {
+            labelMatches = true
+        }
+        if roleMatches && labelMatches { return element }
+        for child in axAttribute(element, "accessibilityChildren") as? [Any] ?? [] {
+            if let found = axNode(role: role, label: label, labelPrefix: labelPrefix,
+                                  in: child, depth: depth + 1) {
+                return found
+            }
+        }
+        return nil
+    }
+    func axPress(_ element: AnyObject) -> Bool {
+        let selector = NSSelectorFromString("accessibilityPerformPress")
+        guard element.responds(to: selector) else { return false }
+        typealias PressIMP = @convention(c) (AnyObject, Selector) -> Bool
+        return unsafeBitCast(element.method(for: selector), to: PressIMP.self)(element, selector)
+    }
+    /// AX 帧是「主屏左上角为原点、y 向下」的全局坐标；NSWindow 用「左下角为原点」。
+    func axCenter(in element: AnyObject, window: NSWindow) -> CGPoint {
+        let selector = NSSelectorFromString("accessibilityFrame")
+        typealias FrameIMP = @convention(c) (AnyObject, Selector) -> CGRect
+        var frame = CGRect.zero
+        if element.responds(to: selector) {
+            frame = unsafeBitCast(element.method(for: selector), to: FrameIMP.self)(element, selector)
+        }
+        let screenTop = NSScreen.screens.first?.frame.maxY ?? 0
+        return CGPoint(x: frame.midX - window.frame.minX, y: screenTop - frame.midY - window.frame.minY)
+    }
+    func click(_ element: AnyObject, in window: NSWindow) {
+        if axPress(element) { return }
+        let point = axCenter(in: element, window: window)
+        let timestamp = ProcessInfo.processInfo.systemUptime
+        guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
+                                            timestamp: timestamp, windowNumber: window.windowNumber, context: nil,
+                                            eventNumber: 0, clickCount: 1, pressure: 1),
+              let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
+                                          timestamp: timestamp, windowNumber: window.windowNumber, context: nil,
+                                          eventNumber: 1, clickCount: 1, pressure: 0) else { return }
+        window.makeKey()
+        NSApp.postEvent(up, atStart: true)
+        NSApp.sendEvent(down)
+        if let pending = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) {
+            NSApp.sendEvent(pending)
+        }
+    }
+    func searchField(in view: NSView?) -> NSTextField? {
+        guard let view else { return nil }
+        return gamepadTestDescendants(view).compactMap { $0 as? NSTextField }.first(where: \.isEditable)
+    }
+    func visiblePopover(excluding window: NSWindow) -> NSWindow? {
+        NSApp.windows.first { $0 !== window && $0.isVisible && searchField(in: $0.contentView) != nil }
+    }
+    func setQuery(_ query: String, in window: NSWindow) {
+        guard let field = searchField(in: window.contentView) else { return }
+        field.selectText(nil)
+        window.makeKey()
+        for character in query {
+            let text = String(character)
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                              timestamp: ProcessInfo.processInfo.systemUptime,
+                                              windowNumber: window.windowNumber, context: nil,
+                                              characters: text, charactersIgnoringModifiers: text,
+                                              isARepeat: false, keyCode: 0) else { continue }
+            NSApp.sendEvent(event)
+        }
+        gamepadTestSettle(0.15)
+    }
+    func key(_ code: UInt16, _ characters: String, in window: NSWindow) {
+        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                          timestamp: ProcessInfo.processInfo.systemUptime,
+                                          windowNumber: window.windowNumber, context: nil,
+                                          characters: characters, charactersIgnoringModifiers: characters,
+                                          isARepeat: false, keyCode: code) else { return }
+        window.makeKey()
+        NSApp.postEvent(event, atStart: false)
+        if let pending = NSApp.nextEvent(matching: .keyDown, until: Date(), inMode: .default, dequeue: true) {
+            NSApp.sendEvent(pending)
+        }
+        gamepadTestSettle(0.15)
+    }
+    /// 在下拉里输入查询词并回车选中首项。
+    func pick(_ query: String, triggerLabel: String, in window: NSWindow, host: NSHostingView<USBDevicesView>) -> Bool {
+        guard let trigger = axNode(role: NSAccessibility.Role.button.rawValue, label: triggerLabel, in: host) else {
+            return false
+        }
+        click(trigger, in: window)
+        gamepadTestSettle()
+        guard let popover = visiblePopover(excluding: window) else { return false }
+        setQuery(query, in: popover)
+        key(36, "\r", in: popover)
+        return true
+    }
+
+    NSApplication.shared.finishLaunching()
+    let previousPolicy = NSApplication.shared.activationPolicy()
+    NSApplication.shared.setActivationPolicy(.accessory)
+    setEnhancedUserInterface(true)
+    defer {
+        setEnhancedUserInterface(false)
+        NSApplication.shared.setActivationPolicy(previousPolicy)
+    }
+
+    let model = DSModel()
+    model.hidPoller = { [gamepadTestPS4(uniqueID: "ps4-card-refresh:s")] }
+    model.pollAndPublishSnapshot()
+    guard let slot = model.joystickSlots.first else {
+        check(false, "界面路径测试前 PS4 槽位已就绪")
+        return
+    }
+    defer { model.setGamepadSkinOverride(nil, for: slot) }
+
+    let host = NSHostingView(rootView: USBDevicesView(model: model))
+    let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 1_000, height: 2_400),
+                          styleMask: [.titled], backing: .buffered, defer: false)
+    window.contentView = host
+    window.isReleasedWhenClosed = false
+    window.orderFront(nil)
+    window.layoutIfNeeded()
+    host.layoutSubtreeIfNeeded()
+    gamepadTestSettle(0.4)
+    defer { visiblePopover(excluding: window)?.close(); window.close() }
+
+    let ps4Width = Int(GamepadArtworkCatalog.spec(for: .dualshock4).referenceSize.width)
+    let xboxWidth = Int(GamepadArtworkCatalog.spec(for: .xboxSeries).referenceSize.width)
+    func sceneWidths() -> [Int] {
+        gamepadTestSceneViews(in: host).compactMap { gamepadTestBodyImageWidth($0.scene) }
+    }
+    func artworkLabel() -> String? {
+        axNode(role: nil, labelPrefix: tr("手柄造型 · "), in: host)
+            .flatMap { axAttribute($0, "accessibilityLabel") as? String }
+    }
+    check(sceneWidths() == [ps4Width, ps4Width] && artworkLabel() == tr("手柄造型 · %@", GamepadSkin.dualshock4.displayName),
+          "USB 设备页首帧：槽位卡画出自动识别的 PS4 图片")
+
+    let pickedXbox = pick("Xbox", triggerLabel: tr("手柄造型"), in: window, host: host)
+    check(pickedXbox, "点开槽位卡的「手柄造型」下拉并回车选中 Xbox")
+    guard pickedXbox else { return }
+    check(visiblePopover(excluding: window) == nil && model.gamepadSkinOverride(for: slot) == .xboxSeries,
+          "回车后下拉关闭，手动覆盖写入模型")
+    // 没有重新发布槽位，也没有任何轴/按键输入。
+    check(sceneWidths() == [xboxWidth, xboxWidth] && artworkLabel() == tr("手柄造型 · %@", GamepadSkin.xboxSeries.displayName),
+          "改型号后卡片的手柄图片当场换成 Xbox，不用动摇杆或按键")
+    check(axNode(role: NSAccessibility.Role.button.rawValue, label: tr("手柄造型"), in: host)
+            .flatMap { axAttribute($0, "accessibilityValue") as? String } == GamepadSkin.xboxSeries.displayName,
+          "下拉自己的显示文字同步变成 Xbox")
+
+    let pickedAuto = pick("自动检测", triggerLabel: tr("手柄造型"), in: window, host: host)
+    check(pickedAuto, "再次点开下拉并回车选回自动识别")
+    guard pickedAuto else { return }
+    check(model.gamepadSkinOverride(for: slot) == nil && sceneWidths() == [ps4Width, ps4Width] &&
+          artworkLabel() == tr("手柄造型 · %@", GamepadSkin.dualshock4.displayName),
+          "改回自动识别后卡片当场恢复 PS4 图片")
 }

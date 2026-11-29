@@ -58,6 +58,7 @@ struct UIStateTests {
             gamepadRenderingTests(check)
             gamepadTriggerRangeTests(check)
             gamepadSkinOverrideRefreshTests(check)
+            gamepadSkinPickerCardRefreshTests(check)
             print("MatchSticks Driver Station gamepad state: \(checks) checks, \(failures.count) failures")
             for failure in failures { print("FAIL: \(failure)") }
             exit(failures.isEmpty ? 0 : 1)
@@ -462,6 +463,7 @@ struct UIStateTests {
         gamepadSkinPickerTests(check)
         gamepadSkinPickerInteractionTests(check)
         gamepadSkinOverrideRefreshTests(check)
+        gamepadSkinPickerCardRefreshTests(check)
         thumbstickMotionTests(check)
         thumbstickSceneTests(check)
         flightStickSceneTests(check)
