@@ -710,9 +710,11 @@ MATCHSTICKS_DRIVER_STAION_FEED_URL="http://127.0.0.1:${FEED_PORT}/appcast.xml" G
 MATCHSTICKS_DRIVER_STAION_UPDATE_AUTOQUIT=1 GHDS_UPDATE_AUTOQUIT=1 \
 MATCHSTICKS_DRIVER_STAION_UPDATE_AUTOQUIT_DELAY=3 GHDS_UPDATE_AUTOQUIT_DELAY=3 \
 MATCHSTICKS_DRIVER_STAION_DISABLE_UPDATE=0 \
+MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
   "$WORK/MatchSticksDriverStaion-F.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 &
 APP_F_PID=$!
 wait_for_support_log "Leg F（首次启动）" "$SUPPORT_F"
+wait_placed_on_builtin F "$WORK/legF.log"
 wait_log "$WORK/legF.log" "下载就绪|Version .* downloaded" 60 || { cat "$WORK/legF.log" 2>/dev/null; fail "Leg F：60s 内未见下载就绪"; }
 # 全程不点击：存活期版本不变，且不得出现 AUTOTAP / 放行日志
 sleep 1
@@ -735,9 +737,11 @@ MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT="$SUPPORT_F" \
 MATCHSTICKS_DRIVER_STAION_LOG_FILE="$WORK/legF-reopen.log" GHDS_LOG_FILE="$WORK/legF-reopen.log" \
 MATCHSTICKS_DRIVER_STAION_FEED_URL="http://127.0.0.1:${FEED_PORT}/appcast.xml" GHDS_FEED_URL="http://127.0.0.1:${FEED_PORT}/appcast.xml" \
 MATCHSTICKS_DRIVER_STAION_DISABLE_UPDATE=0 \
+MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
   "$WORK/MatchSticksDriverStaion-F.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 &
 APP_F2_PID=$!
 wait_for_support_log "Leg F（重开）" "$SUPPORT_F"
+wait_placed_on_builtin F "$WORK/legF-reopen.log"
 wait_log "$WORK/legF-reopen.log" "更新组件就绪（当前版本 9\.9\.9|Updater ready \(version 9\.9\.9" 30 \
     || { cat "$WORK/legF-reopen.log" 2>/dev/null; fail "Leg F：重开后未见「更新组件就绪（当前版本 9.9.9）」"; }
 ! grep -Eq "发现新版本 9\.9\.9|New version 9\.9\.9 found" "$WORK/legF-reopen.log" \
