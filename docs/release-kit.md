@@ -68,16 +68,16 @@
 2. `beta` → `stable` 合并（稳定分支名 = `stable`；用户点名后执行）。验证与合并之间 beta 不得再合入新改动；若有，回到上一步重新验证
 3. `git tag vX.Y.Z && git push origin vX.Y.Z`（tag 等点名）
 4. 打包 + 校验：`bash scripts/build-app.sh X.Y.Z`（含 universal 构建、deep 签名自检、dmg、SHA256SUMS）
-5. 创建 Release（草稿）：**标题只写版本号（= tag）**，与 tag 逐字一致（示例 `v0.1.0-alpha.8`）；不得在标题写改动内容、功能名、Phase、摘要或破折号，改动内容只放 Release 正文（安装教程、命令、镜像链接也在正文）。上传 dmg 与 SHA256SUMS
+5. 创建 Release（草稿）：**标题 = 产品名 + 版本号（= tag）**，如 `MatchSticks Driver Station v0.1.0-alpha.8`（2026-11-29 起，[ADR-0009](decisions/0009-release-format-and-doc-languages.md)；此前为「标题只写版本号（= tag）」）；不得在标题写改动内容、功能名、Phase、摘要或破折号，改动内容只放 Release 正文——按「六」的正文模板：英文在前 + 7 个 `<details>` 语言折叠块 + 平台下载对照表（安装教程、命令、镜像链接也在正文）。上传 dmg 与 SHA256SUMS
 6. 生成 appcast（sign 命令见一、3；组包规则见五、5.2）：本次 **stable 条目放第一个 `<item>`（置顶）**、不带 `<sparkle:channel>`、`<sparkle:version>` = 本次版本，enclosure url = 步骤 5 的最终附件地址；**移除已被本次正式版覆盖的 beta 条目**→ 上传为草稿 Release 的附件 → Releases 描述附 `appcast.xml` 链接
 7. 粘贴安装教程与命令；填镜像链接并实测
-8. 发布并**标记为 Latest Release**（标题仍只写版本号（= tag））——`releases/latest/download/appcast.xml` 随之解析到本 Release 的 `appcast.xml`（旧 Latest Release 的附件不动）。发布后按「四」回读核对 appcast（公开发布 = 对外动作：stable 只在用户批准的 stable 链内发布；beta Pre-release 走「五、5.1」与「六」的规则，此外不发布任何 GitHub Release）
+8. 发布并**标记为 Latest Release**（标题仍为产品名 + 版本号（= tag））——`releases/latest/download/appcast.xml` 随之解析到本 Release 的 `appcast.xml`（旧 Latest Release 的附件不动）。发布后按「四」回读核对 appcast（公开发布 = 对外动作：stable 只在用户批准的 stable 链内发布；beta Pre-release 走「五、5.1」与「六」的规则，此外不发布任何 GitHub Release）
 
 ## 三、密钥与安全
 
 - Sparkle Ed25519 私钥：`~/.ghds-release-keys/ghds-ed25519`（0600，仓库外）。**2026-11-25 已轮换**：旧私钥无法恢复，新构建使用新公钥；旧版本必须手动安装一次新版本，历史 Release 不改写（[ADR-0007](decisions/0007-update-signing-key-rotation.md)）。
 - 公钥已固化 `scripts/build-app.sh` 默认值；**新构建**的 Info.plist 默认使用 SUFeedURL = `https://github.com/LYT259/MatchSticks-DriverStaion/releases/latest/download/appcast.xml`（构建前可用 `SU_FEED_URL` 覆盖，仅测试/镜像场景）。stable 与 beta 通道客户端用的是**同一个** SUFeedURL，渠道只决定 appcast 里哪些条目可见（见「五」）
-- **历史 Release 不改写**（唯一例外：当前 Latest Release 上的 `appcast.xml` 附件是活 feed，发 beta 时按「五、5.1」更新——它是同一次 beta 发布操作的一部分，前置见「六」；更早的 Release 一律不动。已有 Release 的标题、正文与 Pre-release / Latest 标记同样不动，批量改历史须另行点名）：已发布旧版本的 Info.plist 内置其构建时的旧地址（`LYT259/MatchSticks-DS/…`、2026-11-23 中间形态 `LYT259/MatchSticks-Driver-Station/…` 或更早 `LYT259/ghdriverstation/…`），不会因历次改名自动切换；旧 Release 的附件与 appcast 保持原样、不回填也不删除。旧客户端经 GitHub 仓库改名后的重定向继续检查更新；若重定向失效，需手动安装一次新构建。新构建发布后使用新地址。
+- **历史 Release 不改写**（唯一例外：当前 Latest Release 上的 `appcast.xml` 附件是活 feed，发 beta 时按「五、5.1」更新——它是同一次 beta 发布操作的一部分，前置见「六」；更早的 Release 一律不动。已有 Release 的标题、正文与 Pre-release / Latest 标记同样不动，批量改历史须另行点名；例外记录：2026-11-29 已按用户点名把历史 Release 标题统一为「产品名 + tag」，正文与标记未改）：已发布旧版本的 Info.plist 内置其构建时的旧地址（`LYT259/MatchSticks-DS/…`、2026-11-23 中间形态 `LYT259/MatchSticks-Driver-Station/…` 或更早 `LYT259/ghdriverstation/…`），不会因历次改名自动切换；旧 Release 的附件与 appcast 保持原样、不回填也不删除。旧客户端经 GitHub 仓库改名后的重定向继续检查更新；若重定向失效，需手动安装一次新构建。新构建发布后使用新地址。
 - 更名不影响应用身份：bundle ID 保持 `org.ghfrc.driverstation`，Sparkle 私钥路径不变；`SUPublicEDKey` 已按 [ADR-0007](decisions/0007-update-signing-key-rotation.md) 轮换，旧版本需手动安装一次新版本。appcast / 下载地址使用 `LYT259/MatchSticks-DriverStaion`。
 - 签名红线：**签名后不得再改 bundle 内任何文件**（改 Info.plist = 破坏资源密封 → Sparkle 拒收 + 用户侧「已损坏」假警告）；测试密钥走构建前注入（SU_PUBLIC_ED_KEY）
 
@@ -88,7 +88,8 @@
 - [ ] 本地网络弹窗一次覆盖全部 socket 用途（UDP 1110/1150 + TCP 1740 + mDNS）
 - [ ] `bash scripts/test-e2e.sh` 打包版判活全绿
 - [ ] `bash scripts/validate-all.sh` 三端全绿（Mac / Linux / Windows 各自结果摘要记入工程日志；任一端失败或未运行 = 不得发版）
-- [ ] Release 标题只写版本号（= tag）：与 tag 逐字一致，没有改动内容、功能名、Phase、摘要或破折号；改动内容只在 Release 正文
+- [ ] Release 标题 = 产品名 + 版本号（= tag）：与 tag 逐字一致，没有改动内容、功能名、Phase、摘要或破折号；改动内容只在 Release 正文（英文在前 + 7 个 `<details>` 语言折叠块 + 平台下载对照表）
+- [ ] beta → stable 之后：GitHub About（简介、homepage、topics）、8 份 README 与正文模板已对照现状复查（平台范围、语言、更新通道、下载对照表）
 - [ ] beta：勾选了 Set as a pre-release 且**不标记为 Latest**；stable：已标记为 Latest Release——Latest 只随用户批准的 stable 链移动
 - [ ] stable 条目的 enclosure URL 指向本次 Latest Release 的最终附件（先传 dmg 拿到 URL 再生成 appcast）
 - [ ] appcast 结构（按「五」核对）：stable 条目是**第一个 item**、无 `<sparkle:channel>`、`<sparkle:version>` = 本次版本；所有 beta 条目都带 `<sparkle:channel>beta</sparkle:channel>`——**stable 客户端永远看不到 beta**
@@ -118,7 +119,7 @@
 前提（缺一不发，见「六」）：对应功能已合入 `beta`，并已按「二」步骤 1 的同一标准跑过三平台全量验证、三端全部实际通过——**未全绿不得发布**。
 
 1. 构建与签名：`bash scripts/build-app.sh X.Y.Z-beta.N`（版本号带 `-beta.N`）→ `dist/MatchSticks-DS-X.Y.Z-beta.N.dmg` + `SHA256SUMS`。
-2. 创建 **beta Pre-release**：tag `vX.Y.Z-beta.N`，标题与 tag 逐字一致（**标题只写版本号（= tag）**，示例 `v0.1.0-alpha.8`；不得在标题写改动内容、功能名、Phase、摘要或破折号）；Release 正文写改动内容（安装说明与已知问题也放正文）；勾选 **Set as a pre-release**，**不标记为 Latest**（pre-release 不会被 `latest` 选中，仓库首页与 Releases 页顶部仍只突出 Latest）；上传 dmg 与 SHA256SUMS；发布后拿到附件最终 URL（`https://github.com/LYT259/MatchSticks-DS/releases/download/vX.Y.Z-beta.N/MatchSticks-DS-X.Y.Z-beta.N.dmg`）。
+2. 创建 **beta Pre-release**：tag `vX.Y.Z-beta.N`，标题 = `MatchSticks Driver Station vX.Y.Z-beta.N`（**标题 = 产品名 + 版本号（= tag）**，2026-11-29 起；不得在标题写改动内容、功能名、Phase、摘要或破折号）；Release 正文写改动内容——按「六」的正文模板：英文在前 + 7 个 `<details>` 语言折叠块 + 平台下载对照表（安装说明与已知问题也放正文）；勾选 **Set as a pre-release**，**不标记为 Latest**（pre-release 不会被 `latest` 选中，仓库首页与 Releases 页顶部仍只突出 Latest）；上传 dmg 与 SHA256SUMS；发布后拿到附件最终 URL（`https://github.com/LYT259/MatchSticks-DS/releases/download/vX.Y.Z-beta.N/MatchSticks-DS-X.Y.Z-beta.N.dmg`）。
 3. **更新当前 Latest Release 的 `appcast.xml`**（与第 2 步属于**同一次 beta 发布操作**；改动的是已发布正式 Release 的附件，**stable 默认条目原样不动**）：
    1. 取回当前 feed：`releases/latest/download/appcast.xml`（仓库现为 Public，匿名 Latest appcast 返回 200，可直接匿名取回；回读非 200 或拿到的不是当前 Latest 的附件时停手排查。凭证只用于确有必要的维护操作，不得嵌入客户端或 appcast）；
    2. 追加一个 beta `<item>`：`<sparkle:version>X.Y.Z-beta.N</sparkle:version>`、**`<sparkle:channel>beta</sparkle:channel>`**、enclosure url = 步骤 2 的最终附件地址（edSignature 与 length 来自一、3 的 sign 输出）；**stable 条目原样保留**（不改版本、不改 enclosure、不加 channel——stable 默认条目原样不动）；
@@ -134,19 +135,54 @@
    - **移除已被本次正式版覆盖的 beta 条目**（版本不高于本次 stable 的全部 `-beta.N` 条目）；
    - 若仍有版本高于本次 stable 的 beta 条目，可以保留，但必须带 `<sparkle:channel>beta</sparkle:channel>`（stable 客户端看不到）；
    - 上传为草稿 Release 的附件。
-3. 发布并**标记为 Latest Release**（标题只写版本号（= tag）；stable Latest 仍需用户批准 stable 链）：`releases/latest/download/appcast.xml` 自动解析到本 Release 的 `appcast.xml`；旧 Latest Release 的附件不动（不改写历史）。
+3. 发布并**标记为 Latest Release**（标题 = 产品名 + 版本号（= tag）；stable Latest 仍需用户批准 stable 链）：`releases/latest/download/appcast.xml` 自动解析到本 Release 的 `appcast.xml`；旧 Latest Release 的附件不动（不改写历史）。
 4. 核对：回读 `releases/latest/download/appcast.xml`——第一个 item = 本次 stable、版本正确、无 channel；全部 beta 条目都带 channel——**stable 客户端永远看不到 beta**。
 5. 记入工程日志。
 
-## 六、GitHub Release 标题、正文边界与 Pre-release 规则（2026-11-24 起）
+## 六、GitHub Release 标题、正文边界与 Pre-release 规则（2026-11-24 起；2026-11-29 修订标题格式与正文模板）
 
-> 决策记录 = [ADR-0003](decisions/0003-three-platform-validation.md) 第 7 节。本节只约束**今后新建**的 Release。
+> 决策记录 = [ADR-0003](decisions/0003-three-platform-validation.md) 第 7 节（Pre-release 门禁与 Latest 边界）与 [ADR-0009](decisions/0009-release-format-and-doc-languages.md)（标题格式、正文模板与文档语言）。本节约束**今后新建**的 Release；历史标题已于 2026-11-29 按用户点名统一。
 
 ### 标题与正文的边界
 
-- **标题只写版本号（= tag）**：stable 与 beta 一视同仁，标题与 tag 逐字一致，示例 `v0.1.0-alpha.8`。
+- **标题 = 产品名 + 版本号（= tag）**（2026-11-29 起，[ADR-0009](decisions/0009-release-format-and-doc-languages.md)；此前为「标题只写版本号（= tag）」，示例 `v0.1.0-alpha.8`）：stable 与 beta 一视同仁，如 `MatchSticks Driver Station v0.1.0-alpha.8`。
 - **不得在标题写改动内容、功能名、Phase、摘要或破折号**；**改动内容只放 Release 正文**（安装教程、命令、镜像链接、已知问题同样在正文）。版本号自带的连字符（`-alpha.8`、`-beta.3`）是版本号的一部分；禁止的是在 tag 后面接破折号（`—`、`–`、`--`）或任何说明文字。
 - 本规则只管 GitHub Release 的标题。appcast 条目的 `<title>` 是 feed 字段，按「一、3」模板。
+
+### 正文模板（用户向；英文在前 + 7 个语言折叠块 + 平台下载对照表）
+
+参照 PathBlender：正文面向 FIRST 用户，不写分支 / 验证 / 构建细节（这些在本文件与 development.md）。结构固定为：
+
+```
+## What's new
+- <本版本用户可感知的改动；每条一行；验证结果单列一小节「Validation」>
+
+## Platforms & download
+| Platform | Download |
+| --- | --- |
+| macOS 14+ (Apple Silicon and Intel) | `MatchSticks-DriverStaion-<version>.dmg` (universal; see Assets) |
+| Windows | **Not available** — Windows only runs `DSCoreTests` for validation; there is no installable app |
+| Linux | **Not available** — Linux only runs `DSCoreTests` for validation; there is no installable app |
+
+## Known issues & limitations
+- Practice Only；macOS only；真机联调未完成项；alpha.7 及更早版本需手动安装一次（密钥轮换）
+
+## How to update
+- stable / beta 通道；后台下载 → 圆形按钮展开为胶囊 → 100% 后点击重启安装；安全门
+
+<details><summary>简体中文</summary>
+（与英文一致的四节，简体中文）
+</details>
+
+<details><summary>繁體中文（香港）</summary> … </details>
+<details><summary>Español</summary> … </details>
+<details><summary>Français</summary> … </details>
+<details><summary>Türkçe</summary> … </details>
+<details><summary>Português (Brasil)</summary> … </details>
+<details><summary>עברית</summary> … </details>
+```
+
+语言集合 = PathBlender 的 8 种（English、简体中文、繁體中文（香港）、Español、Français、Türkçe、Português (Brasil)、עברית），与 8 份 README 一致；应用界面语言仍只有简体中文 / English。正文不得出现个人路径、SSH 主机别名、个人邮箱（`scripts/test-docs.sh` 断言）。
 
 ### Pre-release 的可见性（为什么每个功能都要有一个）
 
@@ -155,8 +191,8 @@
 ### beta Pre-release：时机、门禁与 Latest 边界
 
 - **时机**：功能合入 `beta` 且三端全量通过后，创建对应 beta Pre-release（用户可感知的功能 / 改动批次；纯文档 / 内部 CI / 重构不算）；**未全绿不得发布**——任一端失败 / 未运行 / 跳过都不发。
-- **同一次 beta 发布操作** = ① 创建 beta Pre-release（标题只写版本号、勾选 Set as a pre-release、**不标记为 Latest**）+ ② 把 beta 条目并入当前 Latest Release 的 appcast（**stable 默认条目原样不动**）。步骤见「五、5.1」。
-- **Latest 边界**：beta Pre-release 永不标记 Latest；**stable Latest 仍需用户批准 stable 链**（按累计用户可感知改动分量提醒 → 用户明确同意 → 重新跑三平台全量验证三端全过 → 合并 `stable` → 发布并标记为 Latest Release，标题同样只写版本号）。
+- **同一次 beta 发布操作** = ① 创建 beta Pre-release（标题 = 产品名 + 版本号、勾选 Set as a pre-release、**不标记为 Latest**）+ ② 把 beta 条目并入当前 Latest Release 的 appcast（**stable 默认条目原样不动**）。步骤见「五、5.1」。
+- **Latest 边界**：beta Pre-release 永不标记 Latest；**stable Latest 仍需用户批准 stable 链**（按累计用户可感知改动分量提醒 → 用户明确同意 → 重新跑三平台全量验证三端全过 → 合并 `stable` → 发布并标记为 Latest Release，标题同样为产品名 + 版本号）。
 
 ### 历史 Release
 
