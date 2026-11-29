@@ -10,8 +10,9 @@ import Foundation
 // - 已核查（2026-11-27 macOS USB 实物与 HID 描述符）：
 //   冰原狼 4 为 L3/R3 7/8、Start9、Back10、Guide11，方向键 12上/13下/14左/15右；
 //   右摇杆显示采用厂商所述 3% 中心偏移校准，不修改机器人原始轴。
-// - 待实测：DualSense 的轴 usage 分布与方向键形态、Xbox Series 的 Share/Guide 暴露情况；
-//   冰原狼底部两键与 M1/M2 是否通过保留报告字节输出（不得凭空分配按钮号）。
+// - 已核查：冰原狼 XInput 的底部 Turbo/Fn 与 M1/M2 不提供独立 HID 输出；
+//   DInput 实测为 Turbo=10、M1=16、M2=17，但该模式不作为机器人驾驶推荐，当前 XInput 映射不虚构这些键。
+// - 待实测：DualSense 的轴 usage 分布与方向键形态、Xbox Series 的 Share/Guide 暴露情况。
 
 /// 可选手柄外观与对应的输入映射。
 public enum GamepadSkin: String, CaseIterable, Sendable {
