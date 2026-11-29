@@ -2,79 +2,65 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [繁體中文（香港）](README.zh-Hant.md) | [Español](README.es.md) | [Français](README.fr.md) | [Türkçe](README.tr.md) | **Português (Brasil)** | [עברית](README.he.md)
 
-MatchSticks Driver Station é uma **driver station FRC nativa para macOS**, gratuita, feita para equipes que querem dirigir o robô a partir de um Mac. Ela fala com **roboRIO 1.0 e roboRIO 2.0** (protocolo NI) e, de forma experimental, com **SystemCore** (MRCCOMM V2), e segue a linguagem de design da Apple — parece um app de Mac de verdade, não uma versão portada.
+Uma driver station gratuita para equipes FRC que usam Mac. Fala com o roboRIO 1.0 e 2.0 pelo protocolo NI e, de forma experimental, com o SystemCore (MRCCOMM V2). A interface segue a linguagem de design da Apple e vem em chinês simplificado e inglês.
 
-[**Baixar a versão mais recente**](https://github.com/LYT259/MatchSticks-DriverStaion/releases) · [**Dar uma Star no GitHub**](https://github.com/LYT259/MatchSticks-DriverStaion) · [Relatar um problema](https://github.com/LYT259/MatchSticks-DriverStaion/issues)
+[Baixar](https://github.com/LYT259/MatchSticks-DriverStaion/releases) · [Star](https://github.com/LYT259/MatchSticks-DriverStaion) · [Issues](https://github.com/LYT259/MatchSticks-DriverStaion/issues)
 
-> ⚠️ **Apenas para prática.** Driver stations de terceiros não são permitidas em competições oficiais (regras R710 / R901). MatchSticks Driver Station é uma ferramenta para prática, depuração e testes de bancada.
+> ⚠️ Apenas para prática. Driver stations de terceiros não são permitidas em competições oficiais (R710 / R901).
 
-## Primeiros passos
+## O que faz
 
-1. **Baixe** o `.dmg` para macOS na [página de Releases](https://github.com/LYT259/MatchSticks-DriverStaion/releases) e arraste **MatchSticks Driver Station** para **Applications**.
-2. **Abra uma vez.** No macOS 15 ou posterior, confirme em **Ajustes do Sistema → Privacidade e Segurança → «Abrar mesmo assim»** (o app é distribuído gratuitamente sem notarização; acontece uma vez por Mac).
-3. **Conecte o robô.** Digite o número da equipe, escolha roboRIO ou SystemCore e permita o acesso à **Rede Local** quando o macOS pedir — se o robô não for encontrado, essa permissão é a primeira coisa a verificar. Ainda sem robô? Inicie o **simulador roboRIO integrado** na página Connection e dirija um robô virtual.
-
-A interface está disponível em **chinês simplificado e inglês**.
-
-## O que você pode fazer
-
-- **Dirigir** — Teleop / Autonomous / Test, Enable / Disable, **E-Stop** com o som da buzina do FMS, reinício do E-Stop, estação de aliança e cronômetro de partida, **Reboot roboRIO** e **Restart Robot Code** remotos.
-- **Praticar como em uma partida de verdade** — a linha do tempo Practice reproduz os cronogramas 2022–2026 com áudios de fase, durações de segmento ajustáveis e A-Stop, para ensaiar uma partida completa sem FMS.
-- **Conectar de qualquer lugar** — roboRIO via mDNS, `10.T.E.2` estático, USB ou IP manual; o rádio (OM5P ou roteadores de terceiros como o Cudy TR1200) é verificado antes do robô; funciona atrás do proxy do sistema e do modo TUN do Clash Verge sem regras extras.
-- **Usar o seu próprio controle** — qualquer joystick ou gamepad HID (Attack3, Extreme 3D Pro, Xbox, PlayStation, Logitech, DireWolf 4 e outros) com a arte real do controle, eixos / botões / POV ao vivo, ordem dos slots e bloqueio de slot.
-- **Ver o que o robô vê** — uma página Robot com qualidade do enlace e perda de pacotes, CPU por núcleo, memória, disco, saúde do barramento CAN, falhas de alimentação e informações de versão, além de gráficos históricos de bateria, CPU e qualidade do enlace.
-- **Ler o robô** — console, mensagens de erro e fluxo de eventos da driver station em um só lugar.
-- **Deixar registro** — cada conexão grava arquivos `.dslog` e `.wpilog` que abrem direto no AdvantageScope; capturas de pacotes podem ser gravadas e reproduzidas contra o simulador.
-- **Ficar em segurança** — Enable é recusado sem conexão, com E-Stop travado ou com o watchdog disparado; o robô é desabilitado automaticamente se a comunicação cair ou o app travar.
-- **Mini Driver Station** — uma pequena janela sempre visível com status, Enable / Disable / E-Stop e bateria, para uma segunda tela.
-- **WebUI integrada** — `http://127.0.0.1:6768` no Mac mostra logs, ajustes e estado de segurança pelo navegador.
-- **Atalhos** — `Space` E-Stop · `Enter` Disable · `[ + ] + \` Enable · `Esc + I` reinício do E-Stop · `F1` reescanear controles.
+- Modos Teleop, Autonomous e Test, Enable / Disable, E-Stop com a buzina do FMS, estação de aliança e cronômetro de partida, reinício remoto do roboRIO ou do código do robô.
+- Uma linha do tempo Practice que reproduz os cronogramas 2022–2026 com áudios de fase, segmentos ajustáveis e A-Stop, para ensaiar uma partida completa sem FMS.
+- Conexão por mDNS, `10.T.E.2`, USB ou IP manual. O rádio (OM5P, Cudy TR1200 e outros roteadores de terceiros) é verificado primeiro. Funciona atrás dos proxies e do modo TUN do Clash Verge sem regras extras.
+- Qualquer joystick ou gamepad HID, com a arte real do controle, eixos e botões ao vivo, ordem dos slots e bloqueio de slot.
+- Uma página Robot com qualidade do enlace, CPU, memória, disco, estado do CAN, falhas de alimentação e gráficos históricos de bateria, CPU e enlace.
+- Console do robô, mensagens de erro e eventos da driver station em um só lugar. Cada conexão grava arquivos `.dslog` e `.wpilog` que abrem no AdvantageScope.
+- Enable é recusado sem conexão, com o E-Stop travado ou com o watchdog disparado. O robô se desabilita sozinho se a comunicação cair ou o app travar.
+- Uma janela Mini Driver Station sempre visível, uma WebUI local em `http://127.0.0.1:6768` e atalhos (`Space` E-Stop, `Enter` Disable, `[ + ] + \` Enable).
+- Um simulador roboRIO integrado, então todo o fluxo funciona sem robô.
 
 ## Download
 
 | Plataforma | Download |
 | --- | --- |
-| macOS 14+ (Apple Silicon e Intel) | `MatchSticks-DriverStaion-<versão>.dmg` — universal, na seção **Assets** de cada release |
-| Windows | **Não disponível** — Windows faz parte apenas da matriz de testes automatizados; não há um app instalável |
-| Linux | **Não disponível** — Linux faz parte apenas da matriz de testes automatizados; não há um app instalável |
+| macOS 14+ (Apple Silicon e Intel) | `MatchSticks-DriverStaion-<versão>.dmg`, universal, em Assets de cada release |
+| Windows | Não disponível. Windows faz parte apenas da matriz de testes automatizados. |
+| Linux | Não disponível. Linux faz parte apenas da matriz de testes automatizados. |
 
-Verifique o download com o arquivo `SHA256SUMS` do mesmo release (`shasum -a 256 -c SHA256SUMS`).
+Confira o arquivo com o `SHA256SUMS` do mesmo release.
 
-## Como atualizar
+## Instalação
 
-- O app verifica atualizações ao abrir e **baixa as novas versões em segundo plano**. Um botão redondo de download aparece na barra de ferramentas; clique para ver o progresso de 0 % a 100 % e clique de novo para **reiniciar e instalar**.
-- Escolha o canal **stable** ou **beta** nos Ajustes. Os dois canais leem a mesma fonte de versões; builds beta só são oferecidos a usuários do canal beta.
-- Reiniciar para uma atualização é bloqueado enquanto o robô está **habilitado**, **conectado** ou com o **E-Stop travado** — o botão explica por quê. Não há atualizações forçadas nem diálogos em tela cheia.
-- Se o GitHub estiver inacessível (por exemplo, logo depois de entrar na rede do rádio do robô), o app continua tentando em segundo plano e nunca atrapalha.
-- **Vindo da v0.1.0-alpha.7 ou anterior?** A chave de assinatura das atualizações foi trocada em novembro de 2026, então essas versões não conseguem verificar atualizações novas — instale **manualmente uma vez** a v0.1.0-beta.20261128.1 ou posterior; depois disso, as atualizações integradas voltam a funcionar.
+1. Abra o `.dmg` e arraste o app para Applications.
+2. No macOS 15 ou posterior, permita uma vez em Ajustes do Sistema → Privacidade e Segurança → «Abrir mesmo assim». O app é gratuito e não notarizado.
+3. Digite o número da equipe, escolha roboRIO ou SystemCore e permita Rede Local quando pedido. Se o robô não for encontrado, verifique essa permissão primeiro.
 
-## Problemas conhecidos e limitações
+## Atualizações
 
-- **Apenas para prática** — não para competições oficiais.
-- **Somente macOS.** Windows e Linux são validados no nível do núcleo de protocolo, mas não têm um app instalável.
-- **A colocação em serviço com o robô real ainda está em andamento** — itens como vibração física do controle e o fluxo de câmera do SystemCore estão implementados no lado do protocolo e aguardam verificação de bancada (veja a lista de bancada no repositório).
-- **As atualizações integradas contra a fonte real do GitHub ainda não foram verificadas em um cliente real**; o espelho Cloudflare ainda não foi implantado. Se uma atualização não aparecer, baixe o `.dmg` na página de Releases.
+O app consulta o GitHub ao abrir e baixa as novas versões em segundo plano. Um botão redondo na barra de ferramentas mostra o progresso; clique de novo ao chegar a 100 % para reiniciar e instalar. Escolha o canal stable ou beta nos Ajustes. Não reinicia enquanto o robô está habilitado, conectado ou com o E-Stop travado.
+
+Versões até a v0.1.0-alpha.7 não conseguem verificar a nova assinatura de atualização. Instale manualmente a v0.1.0-beta.20261128.1 ou posterior uma vez; depois disso, as atualizações integradas voltam a funcionar.
+
+## Limites
+
+- Não para competições oficiais.
+- Somente macOS.
+- A colocação em serviço com o robô real segue em andamento; a vibração do controle e o fluxo de câmera do SystemCore aguardam verificação de bancada.
+- As atualizações integradas contra o GitHub real ainda não foram verificadas em um cliente real. Se nada aparecer, baixe o `.dmg`.
 
 ## Privacidade
 
-- O app roda inteiramente no seu Mac. Conexões com o robô, logs e capturas ficam neste computador.
-- O único tráfego de rede, além do robô, é a **verificação de atualizações**, que baixa a fonte de versões do GitHub. Nada sobre o seu robô ou equipe é enviado.
+Tudo roda no seu Mac. Conexões com o robô, logs e capturas ficam lá. O único outro tráfego de rede é a verificação de atualizações no GitHub.
 
-## Idiomas da documentação
+## Idiomas
 
-O README e as notas de versão estão disponíveis em **English, 简体中文, 繁體中文（香港）, Español, Français, Türkçe, Português (Brasil) e עברית**. O app em si fala **chinês simplificado e inglês**.
+Este README e as notas de versão existem em English, 简体中文, 繁體中文（香港）, Español, Français, Türkçe, Português (Brasil) e עברית. O app em si está apenas em chinês simplificado e inglês.
 
-## Feedback e suporte
+## Desenvolvedores
 
-- Achou um bug ou tem uma ideia? Abra uma [issue](https://github.com/LYT259/MatchSticks-DriverStaion/issues).
-- Se o MatchSticks Driver Station ajuda a sua equipe, [dé uma Star](https://github.com/LYT259/MatchSticks-DriverStaion).
+Instruções de compilação, modelo de branches, porta de validação e regras de release em [docs/development.md](docs/development.md) e [docs/release-kit.md](docs/release-kit.md).
 
-## Para desenvolvedores
+## Licença
 
-Instruções de compilação, estrutura do repositório, modelo de branches, porta de validação em três plataformas e regras de release estão em [docs/development.md](docs/development.md) e [docs/release-kit.md](docs/release-kit.md); as decisões de arquitetura, em [docs/decisions/](docs/decisions/).
-
-## Licença e atribuição
-
-- Licença: **Apache-2.0** (veja [LICENSE](LICENSE)).
-- Fontes dos fatos do protocolo: [docs/protocol/ds-protocol-2026.md](docs/protocol/ds-protocol-2026.md) e [frcnetworking.readthedocs.io](https://frcnetworking.readthedocs.io/).
-- MatchSticks Driver Station é um projeto independente e não é afiliado à FIRST nem à Apple.
+Apache-2.0. Veja [LICENSE](LICENSE). Referências do protocolo: [docs/protocol/ds-protocol-2026.md](docs/protocol/ds-protocol-2026.md). Sem afiliação com a FIRST ou a Apple.
