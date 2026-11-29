@@ -40,7 +40,7 @@ enum DSCoreResources {
     static var libraryDirectory: String? {
         #if canImport(WinSDK)
         // Windows：按 SwiftPM 产物名取模块句柄（DSCoreFFI.dll）；取不到则交给后续候选路径。
-        let wideName = Array("DSCoreFFI.dll".utf16CString)
+        let wideName = "DSCoreFFI.dll".utf16.map { UInt16($0) } + [0] // 核心 Foundation 没有 utf16CString
         guard let hModule = wideName.withUnsafeBufferPointer({ GetModuleHandleW($0.baseAddress) }) else { return nil }
         var buffer = [WCHAR](repeating: 0, count: 32768)
         let length = GetModuleFileNameW(hModule, &buffer, DWORD(buffer.count))
