@@ -48,11 +48,21 @@ enum DSCoreResources {
         guard length > 0 else { return nil }
         let path = String(decoding: buffer[..<Int(length)], as: UTF16.self)
         return URL(fileURLWithPath: path).deletingLastPathComponent().path
-        #else
+        #elseif canImport(Darwin)
         var info = dl_info()
         let addr = unsafeBitCast(bundleNameStorage, to: UnsafeRawPointer.self)
         guard dladdr(addr, &info) != 0, let fname = info.dli_fname else { return nil }
         return URL(fileURLWithPath: String(cString: fname)).deletingLastPathComponent().path
+        #else
+        // Linux：Glibc 模块未暴露 dladdr；从 /proc/self/maps 找含 DSCore 代码的镜像（libDSCoreFFI.so 或宿主）。
+        guard let maps = try? String(contentsOfFile: "/proc/self/maps", encoding: .utf8) else { return nil }
+        for line in maps.split(separator: "\n") {
+            let fields = line.split(separator: " ", omittingEmptySubsequences: true)
+            if fields.count >= 6, fields[5].contains("libDSCore") {
+                return URL(fileURLWithPath: String(fields[5])).deletingLastPathComponent().path
+            }
+        }
+        return nil
         #endif
     }
 
