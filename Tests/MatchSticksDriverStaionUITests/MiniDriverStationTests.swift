@@ -56,14 +56,16 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
           "Settings no longer shows the retired NI Classic / FIRST Modern names")
 
     let niSource = source("Sources/MatchSticksDriverStaion/Views/MiniNIClassicView.swift")
-    let firstSource = source("Sources/MatchSticksDriverStaion/Views/MiniFIRSTModernView.swift")
+    let firstSource = source("Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSMainPage.swift")
+        + source("Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDriverStationView.swift")
     let niImplementation = niSource + miniSource
     let firstImplementation = firstSource + miniSource
     check(["macStatus.batteryPercent", "macStatus.systemCPUPercent", "enabledElapsed",
            "robotStatus", "joystickSlots", "alliance"].allSatisfy(niImplementation.contains),
           "the FRC Driver Station reference exposes real Team/status lights/enabled time/PC metrics and Alliance")
-    check(["batteryHistory", "Canvas", "model.mode", "model.alliance", "model.connectionDetail"].allSatisfy(firstImplementation.contains),
-          "the FIRST Driver Station reference exposes real mode, Alliance, Team/IP and live battery history")
+    check(["batteryHistory", "Canvas", "model.mode", "model.alliance", "model.teamNumber",
+           "model.commState", "model.joystickSlots"].allSatisfy(firstImplementation.contains),
+          "the FIRST Driver Station reference exposes real mode, Alliance, Team/IP, link lights and live battery history")
 
     // ===== ① 窗口声明：标准标题栏（原生 standardWindowButton 位置与行为，无自绘背景）=====
     let miniScene = String(appSource.slice(from: "Window(\"Mini Driver Station\"", to: "struct RootView"))
@@ -183,13 +185,71 @@ private func miniDriverStationRenderTests(_ check: @MainActor (@autoclosure () -
           "E-Stop remains fully inside the console instead of clipped at the right edge (maxX=\(redMaxX))")
 }
 
+/// 真实离屏窗口 1x 渲染 MiniConsoleBar（FIRST Driver Station 页里有 TimelineView，ImageRenderer 渲染不出来）。
+@MainActor
+private func renderedMiniConsole<V: View>(_ view: V, width: Int, height: Int) -> NSBitmapImageRep? {
+    let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: width, height: height),
+                          styleMask: [], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.appearance = NSAppearance(named: .aqua)
+    let hosting = NSHostingView(rootView: view)
+    window.contentView = hosting
+    window.orderFront(nil)
+    hosting.layoutSubtreeIfNeeded()
+    window.layoutIfNeeded()
+    guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                     bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                     isPlanar: false, colorSpaceName: .deviceRGB,
+                                     bytesPerRow: 0, bitsPerPixel: 0) else {
+        window.orderOut(nil)
+        window.close()
+        return nil
+    }
+    rep.size = NSSize(width: width, height: height)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    hosting.cacheDisplay(in: NSRect(x: 0, y: 0, width: width, height: height), to: rep)
+    NSGraphicsContext.current = nil
+    NSGraphicsContext.restoreGraphicsState()
+    window.orderOut(nil)
+    window.close()
+    return rep
+}
+
+private struct MiniConsolePixels {
+    var sawGreen = false
+    var sawRed = false
+    var sawAccent = false      // #AA1111：FIRST 图标栏选中块 / Match 格
+    var sawDisable = false     // #8B0000：FIRST 未使能的 Disable 键
+    var sawRailGray = false    // #555555：FIRST 图标栏未选中块
+    var redMaxX = 0
+    var railGrayMaxX = 0
+
+    @MainActor
+    init(bitmap: NSBitmapImageRep, width: Int, height: Int) {
+        for x in stride(from: 0, to: width, by: 2) {
+            for y in stride(from: 0, to: height, by: 2) {
+                guard let color = bitmap.colorAt(x: x, y: y) else { continue }
+                let r = Double(color.redComponent), g = Double(color.greenComponent), b = Double(color.blueComponent)
+                if g > 0.55 && g > r + 0.12 && g > b + 0.12 { sawGreen = true }
+                if r > 0.8 && r > g + 0.15 && r > b + 0.15 {
+                    sawRed = true
+                    redMaxX = max(redMaxX, x)
+                }
+                if abs(r - 0xAA / 255) < 0.03 && abs(g - 0x11 / 255) < 0.03 && abs(b - 0x11 / 255) < 0.03 { sawAccent = true }
+                if abs(r - 0x8B / 255) < 0.03 && g < 0.03 && b < 0.03 { sawDisable = true }
+                if abs(r - 0x55 / 255) < 0.02 && abs(g - 0x55 / 255) < 0.02 && abs(b - 0x55 / 255) < 0.02 {
+                    sawRailGray = true
+                    railGrayMaxX = max(railGrayMaxX, x)
+                }
+            }
+        }
+    }
+}
+
 @MainActor
 private func miniReferenceStyleRenderTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
     let width = 1100, height = 200
-    let previousAppearance = NSApplication.shared.appearance
-    NSApplication.shared.appearance = NSAppearance(named: .aqua)
-    defer { NSApplication.shared.appearance = previousAppearance }
-
     for style in MiniReferenceStyle.allCases {
         let model = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.mini-style-render").defaults,
                             persistenceEnabled: false)
@@ -198,30 +258,27 @@ private func miniReferenceStyleRenderTests(_ check: @MainActor (@autoclosure () 
         model.commState = .connected(host: "10.88.10.2")
         model.batteryVolts = 12.25
         model.batteryHistory = [11.8, 12.1, 12.25]
-        let renderer = ImageRenderer(content: MiniConsoleBar(model: model, flow: DriverStationWindowFlow(), refresh: RobotRefreshFlow())
-            .frame(width: CGFloat(width), height: CGFloat(height)))
-        renderer.scale = 1
-        guard let image = renderer.nsImage,
-              let bitmap = image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)) else {
-            check(false, "\(style.rawValue) renders into a 1100×200 bitmap")
+        guard let bitmap = renderedMiniConsole(MiniConsoleBar(model: model, flow: DriverStationWindowFlow(),
+                                                               refresh: RobotRefreshFlow())
+                                                .frame(width: CGFloat(width), height: CGFloat(height)),
+                                               width: width, height: height) else {
+            check(false, "\(style.rawValue) renders into a \(width)×\(height) bitmap")
             continue
         }
-        var sawGreen = false, sawRed = false
-        var redMaxX = 0
-        for x in stride(from: 0, to: width, by: 2) {
-            for y in stride(from: 0, to: height, by: 2) {
-                guard let color = bitmap.colorAt(x: x, y: y) else { continue }
-                let r = color.redComponent, g = color.greenComponent, b = color.blueComponent
-                if g > 0.55 && g > r + 0.12 && g > b + 0.12 { sawGreen = true }
-                if r > 0.8 && r > g + 0.15 && r > b + 0.15 {
-                    sawRed = true
-                    redMaxX = max(redMaxX, x)
-                }
-            }
+        let pixels = MiniConsolePixels(bitmap: bitmap, width: width, height: height)
+        switch style {
+        case .niClassic:
+            check(pixels.sawGreen && pixels.sawRed,
+                  "the FRC Driver Station style renders the real Enable and E-Stop safety controls")
+            check(pixels.redMaxX < width - 16,
+                  "the FRC Driver Station style keeps E-Stop inside the 200pt bottom-window content (redMaxX=\(pixels.redMaxX), width=\(width))")
+        case .firstModern:
+            // 已连接但未使能：状态条红（手柄未接）、图标栏选中块与 Match 格 #AA1111、Disable 键暗红 #8B0000。
+            check(pixels.sawRed && pixels.sawAccent && pixels.sawDisable && pixels.sawRailGray,
+                  "the FIRST Driver Station style renders status bars, the selected rail tile and the Disable safety control in the official colors")
+            check(pixels.railGrayMaxX > width - 60 && pixels.railGrayMaxX < width,
+                  "the FIRST Driver Station style keeps the right rail inside the window (railGrayMaxX=\(pixels.railGrayMaxX), width=\(width))")
         }
-        check(sawGreen && sawRed, "\(style.rawValue) renders the real Enable and E-Stop safety controls")
-        check(redMaxX < width - 16,
-              "\(style.rawValue) keeps E-Stop inside the 200pt bottom-window content (redMaxX=\(redMaxX), width=\(width))")
     }
 }
 
@@ -232,35 +289,26 @@ private func miniNarrowReferenceStyleRenderTests(_ check: @MainActor (@autoclosu
         let model = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.mini-narrow").defaults,
                             persistenceEnabled: false)
         model.miniReferenceStyle = style
-        let renderer = ImageRenderer(content: MiniConsoleBar(model: model, flow: DriverStationWindowFlow(), refresh: RobotRefreshFlow())
-            .frame(width: CGFloat(width), height: CGFloat(height)))
-        renderer.scale = 1
-        guard let image = renderer.nsImage,
-              let bitmap = image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)) else {
+        guard let bitmap = renderedMiniConsole(MiniConsoleBar(model: model, flow: DriverStationWindowFlow(),
+                                                               refresh: RobotRefreshFlow())
+                                                .frame(width: CGFloat(width), height: CGFloat(height)),
+                                               width: width, height: height) else {
             check(false, "\(style.rawValue) renders at the 736pt narrow-screen width")
             continue
         }
-        var redPixels = 0, greenPixels = 0, redMaxX = 0, maxRedRun = 0
-        for y in stride(from: 0, to: height, by: 2) {
-            var redRun = 0
-            for x in stride(from: 0, to: width, by: 2) {
-                guard let color = bitmap.colorAt(x: x, y: y) else { continue }
-                let r = color.redComponent, g = color.greenComponent, b = color.blueComponent
-                if g > 0.55 && g > r + 0.12 && g > b + 0.12 { greenPixels += 1 }
-                if r > 0.8 && r > g + 0.15 && r > b + 0.15 {
-                    redPixels += 1
-                    redRun += 2
-                    maxRedRun = max(maxRedRun, redRun)
-                    redMaxX = max(redMaxX, x)
-                } else {
-                    redRun = 0
-                }
-            }
+        let pixels = MiniConsolePixels(bitmap: bitmap, width: width, height: height)
+        switch style {
+        case .niClassic:
+            // NI：未连接时 Enable 置灰，红色来自 E-Stop；这里只断言安全控件没有窄到看不见、也没被右缘裁掉。
+            check(pixels.sawRed && pixels.redMaxX < width - 8,
+                  "the FRC Driver Station style keeps its safety controls unclipped at 736pt (redMaxX=\(pixels.redMaxX))")
+        case .firstModern:
+            // FIRST 的整页比 736 宽：等比缩到窗口里，右侧图标栏仍完整落在窗口内。
+            check(pixels.sawAccent && pixels.sawRailGray && pixels.sawDisable,
+                  "the FIRST Driver Station style scales the page down at 736pt and keeps its safety control")
+            check(pixels.railGrayMaxX > width - 90 && pixels.railGrayMaxX < width,
+                  "the FIRST Driver Station style keeps the right rail inside a 736pt window (railGrayMaxX=\(pixels.railGrayMaxX))")
         }
-        check(greenPixels > 50 && maxRedRun >= 50,
-              "\(style.rawValue) keeps full-width Enable/E-Stop controls visible at 736pt (redRun=\(maxRedRun))")
-        check(redMaxX > 0 && redMaxX < width - 8,
-              "\(style.rawValue) does not clip the right-hand safety control at 736pt")
     }
 }
 

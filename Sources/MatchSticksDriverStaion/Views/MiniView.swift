@@ -35,7 +35,7 @@ struct MiniConsoleBar: View {
             case .niClassic:
                 MiniNIClassicView(model: model, flow: flow, refresh: refresh)
             case .firstModern:
-                MiniFIRSTModernView(model: model, flow: flow, refresh: refresh)
+                FIRSTDriverStationView(model: model, flow: flow, refresh: refresh)
             }
         }
         .frame(minWidth: 768, minHeight: 128, alignment: .leading)
@@ -51,20 +51,6 @@ struct MiniConsoleBar: View {
             try? await Task.sleep(for: .seconds(RobotRefreshFlow.maxSpinInterval))
             refresh.settle()
         }
-    }
-}
-
-struct MiniRestoreButton: View {
-    let flow: DriverStationWindowFlow
-
-    var body: some View {
-        Button { flow.send(.returnToMainTapped) } label: {
-            Label(tr("返回完整驾驶台"), systemImage: "arrow.up.left.and.arrow.down.right")
-                .labelStyle(.iconOnly)
-                .frame(minWidth: 32, minHeight: 30)
-        }
-        .help(tr("隐藏迷你驾驶台并恢复完整主窗口。"))
-        .accessibilityLabel(tr("返回完整驾驶台"))
     }
 }
 
@@ -160,5 +146,47 @@ struct MiniAlliancePicker: View {
             DSSelectOption(value: $0, label: $0.displayName)
         })
         .tint(DSTheme.allianceColor(for: model.alliance))
+    }
+}
+
+// MARK: - Mini 窗口标题栏右端的窗口级操作区
+//
+// 「界面样式」切换（FRC Driver Station / FIRST Driver Station）和「返回完整驾驶台」放在 Mini 窗口
+// 标题栏的右端（WindowChromeAccessory）。标题栏是系统区域，不占官方界面的内容区，
+// 两套界面下位置相同，不会和任何官方控件重叠。控件高度压到标题栏的 28pt 以内。
+
+struct MiniChromeControls: View {
+    @Bindable var model: DSModel
+    let windowFlow: DriverStationWindowFlow
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Picker(tr("Mini UI 参考"), selection: $model.miniReferenceStyle) {
+                ForEach(MiniReferenceStyle.allCases, id: \.self) { style in
+                    Text(style.displayName).tag(style)
+                }
+            }
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(width: 196)
+            .accessibilityLabel(tr("Mini UI 参考"))
+
+            Button { windowFlow.send(.returnToMainTapped) } label: {
+                Label(tr("返回完整驾驶台"), systemImage: "arrow.up.left.and.arrow.down.right")
+                    .labelStyle(.titleAndIcon)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                    .padding(.horizontal, 9)
+                    .frame(height: 22)
+                    .background(DSTheme.button, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(DSTheme.line))
+                    .foregroundStyle(DSTheme.textPrimary)
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help(tr("隐藏迷你驾驶台并恢复完整主窗口。"))
+            .accessibilityLabel(tr("返回完整驾驶台"))
+        }
+        .padding(.leading, 12)
     }
 }

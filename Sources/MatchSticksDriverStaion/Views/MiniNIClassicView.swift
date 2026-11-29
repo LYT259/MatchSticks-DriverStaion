@@ -15,8 +15,7 @@ struct MiniNIClassicView: View {
 
     private var compactBody: some View {
         HStack(spacing: 8) {
-            MiniRestoreButton(flow: flow)
-            VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 4) {
                 Text("Team # \(model.teamNumber > 0 ? String(model.teamNumber) : "—")")
                     .font(.system(size: 14, weight: .semibold)).monospacedDigit()
                 Text(model.mode.displayName)
@@ -38,8 +37,7 @@ struct MiniNIClassicView: View {
 
     private var fullBody: some View {
         HStack(spacing: 12) {
-            MiniRestoreButton(flow: flow)
-            statusPane
+                        statusPane
             Divider()
             operationPane
             Divider()

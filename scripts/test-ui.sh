@@ -115,12 +115,21 @@ swiftc -parse-as-library -swift-version 5 \
   Tests/MatchSticksDriverStaionUITests/AppIconAppearanceTests.swift \
   Tests/MatchSticksDriverStaionUITests/DriverStationBrandTests.swift \
   Sources/MatchSticksDriverStaion/Views/MiniNIClassicView.swift \
-  Sources/MatchSticksDriverStaion/Views/MiniFIRSTModernView.swift \
   Sources/MatchSticksDriverStaion/Views/MiniView.swift Sources/MatchSticksDriverStaion/MiniDriverStation.swift \
+  Sources/MatchSticksDriverStaion/AppFonts.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSSkin.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSControls.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSPresentation.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSMainPage.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSGamepadPage.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSSettingsPage.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSLogPage.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDriverStationView.swift \
   Sources/MatchSticksDriverStaion/MiniFloatingWindow.swift \
   Sources/MatchSticksDriverStaion/WindowChromeAccessory.swift \
   Sources/MatchSticksDriverStaion/WindowScreenPolicy.swift \
   Tests/MatchSticksDriverStaionUITests/MiniDriverStationTests.swift \
+  Tests/MatchSticksDriverStaionUITests/FIRSTDriverStationTests.swift \
   Tests/MatchSticksDriverStaionUITests/LocalNetworkDiscoveryTests.swift \
   Tests/MatchSticksDriverStaionUITests/PermissionRuntimeMonitorTests.swift \
   Tests/MatchSticksDriverStaionUITests/FirewallVerificationProbeTests.swift \
