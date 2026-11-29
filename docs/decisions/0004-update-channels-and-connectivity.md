@@ -1,6 +1,6 @@
 # ADR-0004：更新渠道（stable / beta）与连通性门控
 
-- 状态：已接受（Accepted）
+- 状态：已接受（Accepted）；「角标形态」一节已由 ADR-0010 取代（2026-11-29：静默检查、百分比小胶囊、就绪蓝圆一下即重启、退出即安装），渠道 / 可达性门控 / 路由决策不变
 - 日期：2026-11-23（同日第二轮 review 修订：默认路由 → 非 Wi‑Fi 路径的实际探测 fallback、调度器活性规则、E2E 渠道覆盖；2026-11-24 第三轮修订：Sparkle feed / enclosure 请求跟随同一探测 route；同日第四轮修订：更新传输解析、跳转、凭据与生产 session 路由加固）
 - 决策：产品所有者（LYT259）
 - 编号核查：新建前检查本地全部分支与 `origin/*` 的 `docs/decisions/`：`0001`（更名）已合入 beta；`0002-natural-controller-motion.md` 存在于 `fix/natural-controller-motion`、`fix/flight-scene-integration`、`fix/direwolf4-hires-assets` 三个分支（均未合入 beta）；`0003` 已分配给三平台验证 ADR。本 ADR 取 `0004`，避免与并行分支撞号。
