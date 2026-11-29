@@ -1,0 +1,13 @@
+# 使能诊断记录的接收端（ADR-0011）。部署步骤见本目录 README.md。
+# 免费额度内运行：Workers Free + D1 Free（单个库 500 MB），不需要绑卡。
+
+name = "matchsticks-diagnostics"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "matchsticks-diagnostics"
+# 2026-11-30 由 `npm run db:create` 建立；本地 `npm run dev` 用的是本地模拟库，与此无关。
+database_id = "da109971-5d68-43b9-9e0d-d49fd5c714ab"

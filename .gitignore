@@ -44,3 +44,7 @@ app/.tauri-dev.pid
 # tauri icon 生成的移动端图标用不到（三平台桌面软件）
 app/src-tauri/icons/android/
 app/src-tauri/icons/ios/
+
+# 使能诊断接收端（ADR-0011）：依赖与本地运行状态
+services/diagnostics-worker/node_modules/
+services/diagnostics-worker/.wrangler/

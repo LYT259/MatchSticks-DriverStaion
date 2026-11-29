@@ -1,0 +1,23 @@
+{
+  "name": "matchsticks-diagnostics-worker",
+  "private": true,
+  "version": "0.0.0",
+  "description": "MatchSticks Driver Station 使能诊断记录的接收端（ADR-0011）",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "wrangler dev --local --port 8787",
+    "deploy": "wrangler deploy",
+    "db:create": "wrangler d1 create matchsticks-diagnostics",
+    "db:init": "wrangler d1 execute matchsticks-diagnostics --remote --file=schema.sql --yes"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.0.0",
+    "typescript": "^5.6.0",
+    "wrangler": "^4.0.0"
+  }
+}
