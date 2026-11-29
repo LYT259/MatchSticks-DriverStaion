@@ -109,8 +109,8 @@ final class MainWindowDoubleClickView: NSView {
         }
     }
 
-    /// 排除标题栏/工具栏上的已知控件：标准窗口按钮、toolbar items（含 group
-    /// subitems）的视图，以及 theme/content 父视图 hitTest 命中的 NSControl
+    /// 排除标题栏/工具栏上的已知控件：标准窗口按钮、标题栏附属视图（右上角的窗口操作区）、
+    /// toolbar items（含 group subitems）的视图，以及 theme/content 父视图 hitTest 命中的 NSControl
     /// 祖先（覆盖窗口共享等系统控件）。全部用 view 坐标与 bounds 判断。
     private func hasInteractiveControl(at locationInWindow: NSPoint, in window: NSWindow) -> Bool {
         for view in knownControlViews(in: window) {
@@ -135,6 +135,7 @@ final class MainWindowDoubleClickView: NSView {
             .toolbarButton, .documentIconButton, .documentVersionsButton,
         ]
         var views: [NSView] = buttonTypes.compactMap { window.standardWindowButton($0) }
+        views.append(contentsOf: window.titlebarAccessoryViewControllers.map(\.view))
         if let toolbar = window.toolbar {
             appendToolbarItemViews(toolbar.items, to: &views)
         }
