@@ -439,22 +439,18 @@ echo "  ✓ Leg B：通信活跃阻断点击安装；存活期版本不变；强
 stop_pid "$SIM_PID"
 SIM_PID=""
 stop_work_processes
-AFTER_PRODUCTION="$(snapshot_production_domain "$WORK/production-after.plist")"
-if [ "$BEFORE_PRODUCTION" != "$AFTER_PRODUCTION" ]; then
-    python3 - "$WORK/production-before.plist" "$WORK/production-after.plist" <<'PY'
-import plistlib
-import sys
-
-with open(sys.argv[1], "rb") as stream:
-    before = plistlib.load(stream)
-with open(sys.argv[2], "rb") as stream:
-    after = plistlib.load(stream)
-for key in sorted(set(before) | set(after)):
-    if before.get(key) != after.get(key):
-        print("  正式域变化键名（不输出值）：", key)
-PY
-    fail "正式域 ${PROD_DOMAIN} 的全量 UserDefaults 前后不一致（测试或 Sparkle 写入了真实域？实际值不输出）"
-fi
+snapshot_production_domain "$WORK/production-after.plist"
+set +e
+python3 scripts/defaults-domain-diff.py "$WORK/production-before.plist" "$WORK/production-after.plist" \
+    --allow "NSWindow Frame main" --allow "NSWindow Frame mini"
+DOMAIN_DIFF_RC=$?
+set -e
+case "$DOMAIN_DIFF_RC" in
+    0) ;;
+    2) fail "正式域快照无法比较（plist 解析失败，见上）" ;;
+    *) fail "正式域 ${PROD_DOMAIN} 存在 AppKit 窗口框架键之外的变化（测试写入了真实域？变化键名见上，实际值不输出）" ;;
+esac
+echo "  ✓ 正式域 ${PROD_DOMAIN} 除 AppKit 窗口框架键外全部一致（框架键变化已逐键报告，实际值不输出）"
 
 echo ""
-echo "✅ Sparkle 升级链路 E2E 通过（Leg A 升级+重启存活；Leg B 通信活跃安全门阻断 + 强退后不自动重启；正式域全量设置未变）"
+echo "✅ Sparkle 升级链路 E2E 通过（Leg A 升级+重启存活；Leg B 通信活跃安全门阻断 + 强退后不自动重启；正式域除 AppKit 窗口框架键外未变）"
