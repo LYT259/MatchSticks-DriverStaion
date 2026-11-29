@@ -27,3 +27,8 @@ engineering-log/
 *.dsevents
 *.wpilog
 captures/
+
+# 内部文档：可行性研究报告只留工作区本地，不入公开库（2026-11-29 用户指令）
+可行性研究报告.md
+verification-artifacts/
+.zcode/

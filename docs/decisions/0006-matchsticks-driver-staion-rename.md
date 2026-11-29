@@ -104,6 +104,6 @@ ADR-0001（2026-11-22）把产品由 **GH Driver Station** 更名为 **MatchStic
 
 - [ADR-0001：产品更名为 MatchSticks DS](0001-matchsticks-ds-rename.md)
 - [README](../../README.md)
-- [可行性研究报告](../../可行性研究报告.md)
+- 可行性研究报告（内部文档，不入公开库）
 - [发版工具包](../release-kit.md)
 - [真机台架手册](../bench-checklist.md)
