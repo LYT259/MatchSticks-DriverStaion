@@ -56,7 +56,7 @@ prefix=$PREFIX
 Name: libudev
 Description: user-level shim over the system libudev.so.1 (no libudev-dev installed)
 Version: 1.7.12
-Libs: -L\$prefix/lib -ludev
+Libs: -L${prefix}/lib -ludev
 EOF
 fi
 PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --modversion libudev
