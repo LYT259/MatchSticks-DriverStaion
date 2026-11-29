@@ -38,7 +38,7 @@ echo "767354f7dead260f2bf5d1b65cac710ceec0c035fff6e5c7dfab86a7e02cc761  Sources/
 swift build   # 先确认主工程可构建（常规门禁）
 mkdir -p .build/uitest
 # 手工编译无 SPM 资源代码生成：Bundle.module 指向按 SwiftPM 扁平结构组装的测试资源包。
-# 手柄图片走真实包资源；DSCore 英文表不加载，既有中文测试路径保持不变。
+# 手柄与倒数音频按 SwiftPM .process 的真实平铺布局组装；DSCore 英文表不加载，既有中文测试路径保持不变。
 cat > .build/uitest/BundleModuleShim.swift <<'EOF'
 import Foundation
 extension Bundle {
@@ -49,6 +49,8 @@ rm -rf .build/uitest/TestResources.bundle
 mkdir -p .build/uitest/TestResources.bundle/Contents/Resources
 ditto Sources/MatchSticksDriverStaion/Resources/ .build/uitest/TestResources.bundle/Contents/Resources/
 ditto Sources/MatchSticksDriverStaion/Resources/Gamepads/ .build/uitest/TestResources.bundle/Contents/Resources/
+ditto Sources/MatchSticksDriverStaion/Resources/Countdown/ .build/uitest/TestResources.bundle/Contents/Resources/
+rm -rf .build/uitest/TestResources.bundle/Contents/Resources/Countdown
 swiftc -swift-version 5 -emit-library -emit-module -module-name DSCore \
   -emit-module-path .build/uitest/DSCore.swiftmodule \
   Sources/DSCore/*.swift .build/uitest/BundleModuleShim.swift -o .build/uitest/libDSCore.dylib

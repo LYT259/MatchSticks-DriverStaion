@@ -27,12 +27,16 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
     check(PracticeCountdownAudioCatalog.fileName(for: .ten) == "ten",
           "数字 10 使用固定录音")
     check(PracticeCountdownAudioCatalog.fileName(for: .go) == "Go", "go 使用固定录音")
+    let packagedGoURL = PracticeCountdownAudioCatalog.url(for: .go)
+    check(packagedGoURL?.lastPathComponent == "Go.wav" &&
+          packagedGoURL?.deletingLastPathComponent().lastPathComponent != "Countdown",
+          "SwiftPM 平铺的 Go.wav 能从真实包资源根目录解析")
 
     for delay in [5, 6, 7, 8, 9, 10, 30] {
         var duration: TimeInterval = 0
         for cue in PracticeCountdownPlan.cues(for: TimeInterval(delay)) {
             let name = PracticeCountdownAudioCatalog.fileName(for: cue)
-            guard let url = Bundle.module.url(forResource: name, withExtension: "wav", subdirectory: "Countdown"),
+            guard let url = PracticeCountdownAudioCatalog.url(for: cue),
                   let file = try? AVAudioFile(forReading: url) else {
                 check(false, "缺少倒数音频：\(name)")
                 continue
@@ -173,7 +177,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
     var created: [NSSound] = []
     speech.stopHandler = { stopCalls += 1 }
     speech.soundFactory = { name in
-        guard let url = Bundle.module.url(forResource: name, withExtension: "wav", subdirectory: "Countdown") else { return nil }
+        guard let url = Bundle.module.url(forResource: name, withExtension: "wav") else { return nil }
         guard let sound = NSSound(contentsOf: url, byReference: false) else { return nil }
         sound.volume = 0
         created.append(sound)

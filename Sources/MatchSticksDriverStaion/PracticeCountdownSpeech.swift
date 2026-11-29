@@ -12,6 +12,12 @@ enum PracticeCountdownAudioCatalog {
             return words[number]
         }
     }
+    static func url(for cue: PracticeCountdownCue) -> URL? {
+        let name = fileName(for: cue)
+        guard !name.isEmpty else { return nil }
+        return Bundle.module.url(forResource: name, withExtension: "wav", subdirectory: "Countdown")
+            ?? Bundle.module.url(forResource: name, withExtension: "wav")
+    }
 }
 
 @MainActor
@@ -41,7 +47,7 @@ final class PracticeCountdownSpeech: NSObject, NSSoundDelegate, PracticeCountdow
         let sound: NSSound?
         if let soundFactory {
             sound = soundFactory(name)
-        } else if let url = Bundle.module.url(forResource: name, withExtension: "wav", subdirectory: "Countdown") {
+        } else if let url = PracticeCountdownAudioCatalog.url(for: cue) {
             sound = NSSound(contentsOf: url, byReference: false)
         } else {
             sound = nil
