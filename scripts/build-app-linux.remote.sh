@@ -12,6 +12,10 @@ export LD_LIBRARY_PATH="$(dirname "$SO_PATH"):$TOOLCHAIN_USR/lib/swift/linux:${L
 cd "$REMOTE_DIR" || exit 90
 export SWIFTPM_CACHE_PATH="$REMOTE_DIR/swiftpm-cache" SWIFTPM_MANIFEST_CACHE=local CLANG_MODULE_CACHE_PATH="$REMOTE_DIR/clang-module-cache"
 export npm_config_registry=https://registry.npmmirror.com
+# /tmp 是 3.6 GB 的 tmpfs，Tauri debug 构建的 target/ 会把它撑爆（2026-11-29 实测 Disk quota exceeded）；
+# 放到根分区的持久目录，后续构建还能复用增量缓存。
+export CARGO_TARGET_DIR="$HOME/.cache/matchsticks-driver-staion/cargo-target"
+mkdir -p "$CARGO_TARGET_DIR"
 
 echo "== remote: toolchains =="
 echo "cargo $(cargo --version) | node $(node --version) | npm $(npm --version)"
@@ -34,7 +38,7 @@ npm run build 2>&1 | tail -4 || { echo "web build failed"; exit 93; }
 echo "== remote: cargo build (debug) =="
 cd "$REMOTE_DIR/app/src-tauri" || exit 94
 DSCORE_FFI_DIR="$(dirname "$SO_PATH")" cargo build 2>&1 | tail -25
-APP="$REMOTE_DIR/app/src-tauri/target/debug/matchsticks-driver-station"
+APP="$CARGO_TARGET_DIR/debug/matchsticks-driver-station"
 [ -x "$APP" ] || { echo "app binary missing"; exit 95; }
 ldd "$APP" | grep -E 'not found|DSCoreFFI|swiftCore' | head -5
 
