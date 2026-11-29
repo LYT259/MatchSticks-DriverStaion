@@ -14,6 +14,7 @@ struct SettingsView: View {
                 audioPanel
                 matchPanel
                 loggingPanel
+                diagnosticsPanel
             }
             .padding(24)
             .frame(maxWidth: .infinity)
@@ -171,6 +172,36 @@ struct SettingsView: View {
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .tint(DSTheme.accent)
+            }
+        }
+    }
+
+    // 诊断数据共享（ADR-0011）：默认关闭。开关、说明、状态行；没配上传地址的构建开关置灰并说明原因。
+    private var diagnosticsPanel: some View {
+        settingsGroup(tr("诊断数据")) {
+            settingsRow(tr("共享诊断数据，帮助改进软件")) {
+                Toggle(tr("共享诊断数据，帮助改进软件"), isOn: $model.diagnosticsSharing)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(DSTheme.accent)
+                    .disabled(!model.diagnosticsSharingAvailable)
+            }
+            settingsSeparator
+            Text(model.diagnosticsSharingAvailable ? tr("默认关闭。开启后，每次使能结束且网络可用时，自动上传一份连接诊断记录；上不了网就等能上网再发。记录包含队伍号与机器人 IP 地址、连接状态与收发时序，不含手柄输入、机器人程序输出、Game Data 和赛事名称。") : tr("这个构建没有配置上传地址，暂时无法共享。"))
+                .font(.system(size: 11))
+                .foregroundStyle(DSTheme.textSecondary)
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if model.diagnosticsSharing {
+                settingsSeparator
+                settingsRow(tr("上传状态")) {
+                    Text(model.diagnosticsPendingCount > 0
+                         ? tr("已上传 %d 份，待发送 %d 份", model.diagnosticsUploadedCount, model.diagnosticsPendingCount)
+                         : tr("已上传 %d 份，没有待发送的", model.diagnosticsUploadedCount))
+                        .font(.system(size: 12))
+                        .foregroundStyle(DSTheme.textSecondary)
+                }
             }
         }
     }
