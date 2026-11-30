@@ -52,6 +52,7 @@ export const core = {
     invoke<number>("core_configure", { team, manualIp, protocolKind }),
   start: () => invoke<number>("core_start"),
   stop: () => invoke<number>("core_stop"),
+  refresh: () => invoke<number>("core_refresh"),
   setControl: (enabled: boolean, estop: boolean, mode: number, alliance: number) =>
     invoke<number>("core_set_control", { enabled, estop, mode, alliance }),
   clearEstop: () => invoke<number>("core_clear_estop"),
