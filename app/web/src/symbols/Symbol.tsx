@@ -15,7 +15,11 @@ export function Symbol({ name, size, weight = "regular", style }: {
   const key = `${name}@${size}-${weight}`;
   const url = files[`../assets/symbols/${key}@2x.png`];
   const box = sizes[key];
-  if (!url || !box) throw new Error(`SF Symbol "${key}" has not been exported (run scripts/export-sf-symbols.swift)`);
+  // Unknown names render nothing, like `Image(systemName:)` for a name the system does not have.
+  if (!url || !box) {
+    console.warn(`SF Symbol "${key}" is not available`);
+    return null;
+  }
   return (
     <span
       aria-hidden="true"

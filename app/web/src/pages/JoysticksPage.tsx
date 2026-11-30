@@ -2,6 +2,7 @@ import { t, registerTranslations } from "../i18n";
 import { core } from "../core";
 import { Symbol } from "../symbols/Symbol";
 import { Panel } from "../components/Panel";
+import { EmptyState } from "../components/EmptyState";
 import type { PageProps } from "./types";
 import "./Joysticks.css";
 
@@ -43,11 +44,8 @@ export function JoysticksPage({ status }: PageProps) {
       </div>
       {count === 0 ? (
         <Panel>
-          <div className="empty-state">
-            <span className="empty-icon"><Symbol name="gamecontroller" size={30} weight="light" /></span>
-            <span className="empty-title">{t("连接你的手柄")}</span>
-            <span className="empty-detail secondary">{t("通过 USB 连接 HID 手柄或游戏控制器，设备会自动出现。\n如果没有出现，请检查连接线，然后重新扫描。")}</span>
-          </div>
+          <EmptyState symbol="gamecontroller" title={t("连接你的手柄")}
+            detail={t("通过 USB 连接 HID 手柄或游戏控制器，设备会自动出现。\n如果没有出现，请检查连接线，然后重新扫描。")} />
         </Panel>
       ) : (
         <div className="callout secondary with-symbol"><Symbol name="info.circle" size={12} />{t("只有槽位 0–5 会发送到机器人。将要使用的手柄移到这些槽位。")}</div>
