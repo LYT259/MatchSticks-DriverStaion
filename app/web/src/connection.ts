@@ -41,11 +41,11 @@ export function useConnection(): {
   setDraft: (d: ConnectionDraft) => void;
   applied: AppliedConnection | null;
   running: boolean;
-  apply: () => Promise<string | null>;
+  apply: (override?: ConnectionDraft) => Promise<string | null>;
   revert: () => void;
 } {
   const [applied, setApplied] = useState<AppliedConnection | null>(loadApplied);
-  const [draft, setDraftState] = useState<ConnectionDraft>(() => {
+  const [draftState, setDraftState] = useState<ConnectionDraft>(() => {
     const a = loadApplied();
     return a ? { targetText: a.targetText, protocolKind: a.protocolKind } : { targetText: "", protocolKind: 0 };
   });
@@ -64,7 +64,8 @@ export function useConnection(): {
   const revert = useCallback(() => {
     if (applied) setDraftState({ targetText: applied.targetText, protocolKind: applied.protocolKind });
   }, [applied]);
-  const apply = useCallback(async () => {
+  const apply = useCallback(async (override?: ConnectionDraft) => {
+    const draft = override ?? draftState;
     const target = parseTarget(draft.targetText);
     if (!target) return "invalid-target";
     const team = target.kind === "team" ? target.team : 0;
@@ -79,7 +80,7 @@ export function useConnection(): {
     setApplied(next);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
     return null;
-  }, [draft]);
+  }, [draftState]);
 
-  return { draft, setDraft, applied, running, apply, revert };
+  return { draft: draftState, setDraft, applied, running, apply, revert };
 }

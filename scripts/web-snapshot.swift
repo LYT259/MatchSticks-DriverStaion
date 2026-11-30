@@ -18,10 +18,14 @@ let waitMs = args.count > 6 ? Int(args[6]) ?? 450 : 450
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-// Put the window on a Retina screen so the backing scale is 2, like the Tauri reference window (built-in display).
-let screen = NSScreen.screens.max(by: { $0.backingScaleFactor < $1.backingScaleFactor }) ?? NSScreen.main!
+// Force a 2x backing scale regardless of the attached displays (clamshell / external 1x monitors):
+// WebKit sizes and snapshots the page from the window's backingScaleFactor.
+final class RetinaWindow: NSWindow {
+    override var backingScaleFactor: CGFloat { 2 }
+}
 let size = NSSize(width: 1100, height: 720)
-let window = NSWindow(contentRect: NSRect(origin: screen.frame.origin, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+let origin = NSScreen.screens.first?.frame.origin ?? .zero
+let window = RetinaWindow(contentRect: NSRect(origin: origin, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
 window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
 window.isReleasedWhenClosed = false
 let configuration = WKWebViewConfiguration()
@@ -41,7 +45,7 @@ func finish() {
         guard let snapshot, let tiff = snapshot.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
               let png = rep.representation(using: .png, properties: [:]) else { print("snapshot failed"); exit(1) }
         guard rep.pixelsWide == 2200, rep.pixelsHigh == 1440 else {
-            print("snapshot is \(rep.pixelsWide)x\(rep.pixelsHigh), expected 2200x1440 (no 2x display available: \(screen.localizedName), scale \(screen.backingScaleFactor))")
+            print("snapshot is \(rep.pixelsWide)x\(rep.pixelsHigh), expected 2200x1440")
             exit(1)
         }
         do { try png.write(to: out) } catch { print("cannot write \(out.path): \(error)"); exit(1) }

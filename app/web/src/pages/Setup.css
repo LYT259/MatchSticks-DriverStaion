@@ -1,1 +1,30 @@
-/* Setup page — port of the SwiftUI view of the same name. */
+/* Connection page — port of SetupView (+ DSBadge, DSTextFieldStyle). */
+.callout { font-size: 12px; line-height: 16px; }            /* Font.callout: 12pt, 16pt line box */
+.footnote, .caption { font-size: 10px; line-height: var(--lh10); position: relative; top: -0.5px; }
+.warning-text { color: var(--warning); }
+
+.setup-status-row { display: flex; align-items: center; gap: 10px; }
+/* DSBadge: 11/medium label, 7×3 padding, 5pt radius, tint at 10 %. */
+.badge { display: inline-flex; align-items: center; gap: 8px; padding: 3px 7px; border-radius: 5px; font-size: 11px; line-height: var(--lh11); font-weight: 500; white-space: nowrap; }
+.badge .sym { width: 13px; height: 13px; } /* the 11pt symbols report a 14pt box; SwiftUI draws them at 13 */
+.badge.green { color: var(--success); background: color-mix(in srgb, var(--success) 10%, transparent); }
+.badge.secondary { color: var(--label-secondary); background: var(--badge-secondary-bg); }
+.with-symbol { display: inline-flex; align-items: center; gap: 8px; }
+
+.setup-field { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+/* The reference stacks this group 13pt under the first field (SwiftUI rounds the label frame to 15.5). */
+.setup-field.radio { margin-top: -1px; }
+/* DSTextFieldStyle: 13pt monospaced, 8×5 padding, min height 32, 6pt radius, focus ring when focused. */
+.text-field {
+  height: 32px; padding: 0 8px; border-radius: 6px; background: var(--button); color: var(--text-primary);
+  font-size: 13px; line-height: var(--lh13); box-shadow: inset 0 0 0 1px var(--line);
+}
+.text-field:focus { box-shadow: inset 0 0 0 1px var(--focus-ring); }
+.text-field::placeholder { color: var(--label-secondary); }
+.text-field:disabled { opacity: 0.5; }
+
+.panel-divider { height: 1px; background: var(--separator); flex: none; }
+.setup-actions { display: flex; align-items: center; gap: 12px; }
+.setup-sim-row { display: flex; align-items: center; gap: 16px; }
+.sim-icon { width: 44px; flex: none; display: flex; justify-content: center; color: var(--text-secondary); line-height: 0; }
+.setup-footnote { padding: 0 4px; display: flex; }

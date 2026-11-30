@@ -1,7 +1,8 @@
 /* Design tokens — one-to-one port of DSTheme (Sources/MatchSticksDriverStaion/Views/DSStyle.swift).
    Light values in :root, dark values under prefers-color-scheme (WKWebView follows the window appearance). */
 :root {
-  color-scheme: light dark;
+  /* Pinned (not "light dark"): WebKit picks native control colors from the system appearance otherwise. */
+  color-scheme: light;
   --canvas: #f4f4f6;
   --surface: #ffffff;
   --sidebar: #f1f1f3;
@@ -26,6 +27,7 @@
   --separator: #ceced1;
   --separator-inset: #ccccce;
   --label-secondary: #79797a;
+  --badge-secondary-bg: rgba(0, 0, 0, 0.05);
   /* macOS linear ProgressView (small) */
   --progress-track: #f0f0f0;
   --progress-line: #dfdfdf;
@@ -54,6 +56,7 @@
   --separator: #3f3f41;
   --separator-inset: #464649;
   --label-secondary: #9b9b9c;
+  --badge-secondary-bg: rgba(255, 255, 255, 0.055);
   --progress-track: #3a3a3c;
   --progress-line: #2e2e30;
   }
@@ -93,7 +96,7 @@ body {
   overflow: hidden;
 }
 /* Native control appearance is off everywhere: every control is drawn by the ported styles (SwiftUI has no bezels/shadows here). */
-button, input, select, textarea { font: inherit; color: inherit; margin: 0; -webkit-appearance: none; appearance: none; }
+button, input, select, textarea { font: inherit; color: inherit; margin: 0; border: 0; -webkit-appearance: none; appearance: none; }
 /* macOS buttons keep the arrow cursor, like SwiftUI's plain / custom button styles. */
 button { cursor: default; border: 0; padding: 0; }
 :focus { outline: none; }

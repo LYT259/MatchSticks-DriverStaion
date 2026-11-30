@@ -131,7 +131,7 @@ button.status-item:hover { background: var(--hover); }
 .btn:hover:not(:disabled) { background: var(--button-hover); }
 .btn:active:not(:disabled) { background: color-mix(in srgb, var(--text-primary) 12%, var(--button-hover)); }
 .btn:disabled { opacity: 0.4; }
-.btn.tinted { border-color: transparent; color: #fff; }
+.btn.tinted { color: #fff; background: var(--accent); }
 .btn.tinted.success { background: var(--success); }
 .btn.tinted.danger { background: var(--danger); }
 
@@ -179,20 +179,3 @@ button.status-item:hover { background: var(--hover); }
 .seg > button:hover:not([aria-pressed="true"]) { background: color-mix(in srgb, var(--hover) 65%, transparent); }
 .seg > button[aria-pressed="true"] { background: var(--segment-selected); box-shadow: 0 -1px 1px rgba(0, 0, 0, 0.12); }
 .seg > button[aria-pressed="true"].tinted { background: var(--seg-color); color: #fff; }
-
-/* ---------- legacy page rules (replaced as each page is ported) ---------- */
-.connection-head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
-.badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--segment-track); color: var(--text-secondary); }
-.badge.on { background: color-mix(in srgb, var(--success) 18%, transparent); color: var(--success); }
-.field { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
-.field-label { font-size: 13px; font-weight: 500; }
-.text { min-height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--button); }
-.text:disabled { opacity: 0.5; }
-.validation { font-size: 13px; color: var(--warning); margin-bottom: 12px; }
-.connection-actions { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
-.footnote { margin: 0; font-size: 11px; color: var(--text-secondary); padding: 0 4px; }
-.confirm-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.25); display: flex; align-items: center; justify-content: center; z-index: 50; }
-.confirm { min-width: 320px; max-width: 420px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22); }
-.confirm h2 { margin: 0 0 6px; font-size: 14px; }
-.confirm p { margin: 0 0 14px; font-size: 12px; color: var(--text-secondary); }
-.confirm .actions { display: flex; justify-content: flex-end; gap: 10px; }

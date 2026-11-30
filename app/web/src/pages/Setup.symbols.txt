@@ -1,0 +1,6 @@
+checkmark.circle.fill 11 medium
+network 11 medium
+exclamationmark.circle 12 regular
+lock.fill 12 regular
+desktopcomputer 26 light
+flag.2.crossed 10 regular
