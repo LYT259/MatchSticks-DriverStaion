@@ -53,6 +53,7 @@ app_sources=(
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadKeyHighlight.swift
   Sources/MatchSticksDriverStaion/Views/GamepadSkinView.swift
   Sources/MatchSticksDriverStaion/AppIconAppearance.swift
+  Sources/MatchSticksDriverStaion/WindowScreenPolicy.swift
   Sources/MatchSticksDriverStaion/Views/GitHubStarButton.swift
 )
 if [ -f Sources/MatchSticksDriverStaion/UpdateChannel.swift ]; then

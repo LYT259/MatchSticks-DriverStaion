@@ -116,6 +116,8 @@ func gamepadSkinPickerInteractionTests(_ check: (@autoclosure () -> Bool, String
     host.frame = CGRect(x: 0, y: 0, width: 320, height: 80)
     host.autoresizingMask = [.width, .height]
     window.isReleasedWhenClosed = false
+    // 钩子开启时（MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin）先放到内建屏再显示，不落在外接主屏上。
+    WindowScreenPolicy.place(window)
     window.orderFront(nil)
     window.layoutIfNeeded()
     host.layoutSubtreeIfNeeded()
