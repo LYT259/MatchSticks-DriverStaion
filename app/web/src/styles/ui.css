@@ -185,6 +185,9 @@ button.status-item:hover { background: var(--hover); }
 .empty-title { font-size: 15px; line-height: var(--lh15); font-weight: 600; text-align: center; }
 .empty-detail { font-size: 12px; line-height: var(--lh12); text-align: center; white-space: pre-line; }
 
+/* Title + value row (RobotView.metricRow / macMetricRow): 12pt, baseline aligned, measured 15pt line box. */
+.metric-row { display: flex; align-items: baseline; gap: 16px; font-size: 12px; line-height: var(--lh12); }
+
 /* ---------- panels (DSPanel) ---------- */
 .panel {
   display: flex; flex-direction: column; align-items: stretch; gap: 14px; padding: 16px;

@@ -10,7 +10,9 @@ export const REFERENCE_TEAM: Record<ReferenceState, number> = {
 };
 
 export function referenceStatus(state: ReferenceState): CoreStatus {
+  // DSModel defaults for a fresh connected model: zero loss / counters.
   const base: CoreStatus = { ...idleStatus, team: 1234, commState: "connected", host: "10.12.34.2", batteryVoltage: 12.42,
+    lossPercent: 0, txCount: 0, rxCount: 0, canUtilizationPercent: 0, canBusOffCount: 0, canTxFullCount: 0,
     robot: { hasRobotCode: true, isRoboRIO: true, teleopMode: true, disabled: true } };
   switch (state) {
     case "disconnected": return idleStatus;

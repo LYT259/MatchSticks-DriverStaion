@@ -3,6 +3,10 @@
     "h" : 18,
     "w" : 18
   },
+  "antenna.radiowaves.left.and.right@17-regular" : {
+    "h" : 18,
+    "w" : 20
+  },
   "arrow.clockwise@12-medium" : {
     "h" : 15,
     "w" : 13
@@ -10,6 +14,10 @@
   "battery.75percent@12-regular" : {
     "h" : 10,
     "w" : 20
+  },
+  "cable.connector@10-regular" : {
+    "h" : 14,
+    "w" : 6
   },
   "chart.xyaxis.line@30-light" : {
     "h" : 34,
@@ -182,6 +190,14 @@
   "video@14-regular" : {
     "h" : 14,
     "w" : 20
+  },
+  "waveform.path@12-regular" : {
+    "h" : 16,
+    "w" : 17
+  },
+  "wifi@17-regular" : {
+    "h" : 16,
+    "w" : 23
   },
   "wrench.and.screwdriver@19-regular" : {
     "h" : 27,

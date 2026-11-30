@@ -1,1 +1,15 @@
-/* Robot page — port of the SwiftUI view of the same name. */
+/* Robot page — port of RobotView. */
+.robot { gap: 16px; }
+.conn-columns { display: flex; align-items: flex-start; gap: 24px; }
+.conn-col { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 14px; }
+.conn-col:last-child { gap: 12px; }
+.vdivider { width: 1px; align-self: stretch; flex: none; background: var(--separator); }
+/* connectionRow: 17pt symbol in a 24pt slot, 12/medium title, caption detail 3pt below. */
+.conn-row { display: flex; align-items: center; gap: 12px; }
+.conn-symbol { width: 24px; flex: none; display: flex; justify-content: center; color: var(--text-secondary); line-height: 0; }
+.conn-symbol.on { color: var(--success); }
+.conn-text { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
+.conn-text .callout { line-height: var(--lh12); } /* measured 15pt title line in these rows */
+.conn-footer { display: flex; align-items: flex-start; gap: 12px; }
+.empty-telemetry { flex: 1 1 0; min-height: 80px; display: flex; align-items: center; justify-content: center; }
+.robot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; align-items: start; }

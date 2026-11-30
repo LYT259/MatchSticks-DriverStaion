@@ -1,0 +1,4 @@
+antenna.radiowaves.left.and.right 17 regular
+wifi 17 regular
+waveform.path 12 regular
+cable.connector 10 regular

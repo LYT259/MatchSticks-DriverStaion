@@ -35,7 +35,7 @@ function Metric({ title, value, symbol }: { title: string; value: string; symbol
 }
 
 function MetricRow({ title, value }: { title: string; value: string }) {
-  return <div className="metric-row callout"><span className="secondary">{title}</span><span className="grow" /><span className="tabular">{value}</span></div>;
+  return <div className="metric-row"><span className="secondary">{title}</span><span className="grow" /><span className="tabular">{value}</span></div>;
 }
 
 /** Mac page — port of MacStatusView. Only per-core CPU data could come from the core today; the Mac-specific
