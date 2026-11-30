@@ -31,8 +31,9 @@ impl Gamepads {
     }
 
     /// One 20 ms tick: drain hotplug events, then read the current state of every gamepad.
-    pub fn snapshot(&mut self) -> String {
-        let Some(gilrs) = self.gilrs.as_mut() else { return "[]".to_string() };
+    /// Returns the joystick JSON array and the number of connected gamepads (for the status bar).
+    pub fn snapshot(&mut self) -> (String, usize) {
+        let Some(gilrs) = self.gilrs.as_mut() else { return ("[]".to_string(), 0) };
         while gilrs.next_event().is_some() {}
         let mut sticks: Vec<Joystick> = Vec::new();
         for (_id, pad) in gilrs.gamepads() {
@@ -58,7 +59,8 @@ impl Gamepads {
                 axisTypes: vec![0, 1, 2, 5, 4, 4], povCount: 1,
             });
         }
-        serde_json::to_string(&sticks).unwrap_or_else(|_| "[]".into())
+        let count = sticks.len();
+        (serde_json::to_string(&sticks).unwrap_or_else(|_| "[]".into()), count)
     }
 }
 

@@ -1,0 +1,93 @@
+@import "./tokens.css";
+
+/* Base — mirrors RootView defaults: system font 13px, textPrimary, accent tint, DSActionStyle for buttons. */
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; margin: 0; }
+body {
+  font: 13px/1.25 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  color: var(--text-primary);
+  background: var(--canvas);
+  -webkit-font-smoothing: antialiased;
+  -webkit-user-select: none; user-select: none;
+  cursor: default;
+  overflow: hidden;
+}
+button { font: inherit; color: inherit; }
+
+/* Scroll view: macOS-like thin overlay scrollbar. */
+.scroll { overflow: auto; }
+.scroll::-webkit-scrollbar { width: 10px; height: 10px; }
+.scroll::-webkit-scrollbar-thumb { background: rgba(128, 128, 128, 0.45); border-radius: 6px; border: 3px solid transparent; background-clip: content-box; }
+.scroll::-webkit-scrollbar-track { background: transparent; }
+
+/* DSActionStyle */
+.ds-button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  font-size: 12px; font-weight: 500; line-height: 1;
+  padding: 5px 11px; min-height: 30px;
+  border-radius: 7px; border: 1px solid var(--line);
+  background: var(--button); color: var(--text-primary);
+  transition: background 120ms ease;
+  position: relative;
+}
+.ds-button:hover:not(:disabled) { background: var(--button-hover); }
+.ds-button:active:not(:disabled) { box-shadow: inset 0 0 0 999px rgba(35, 35, 39, 0.12); }
+.ds-button:disabled { opacity: 0.4; cursor: default; }
+.ds-button.tinted { color: var(--tint, var(--text-primary)); }
+.ds-button.prominent { background: var(--tint); color: #fff; border-color: transparent; }
+.ds-button.prominent:hover:not(:disabled) { background: var(--tint); filter: brightness(1.04); }
+.ds-button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.ds-button .icon { width: 14px; height: 14px; }
+
+/* DSPanel */
+.ds-panel {
+  display: flex; flex-direction: column; gap: 14px; align-items: stretch;
+  padding: 16px; border-radius: 10px;
+  background: var(--surface); border: 1px solid var(--line);
+  min-width: 0;
+}
+.ds-panel-head { display: flex; align-items: center; gap: 12px; }
+.ds-panel-head .titles { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
+.ds-panel-title { font-size: 13px; font-weight: 600; }
+.ds-panel-subtitle { font-size: 12px; color: var(--text-secondary); }
+
+/* DSSegmentedControl */
+.ds-segment { display: flex; gap: 2px; padding: 2px; min-height: 32px; border-radius: 8px; background: var(--segment-track); border: 1px solid var(--line); }
+.ds-segment button {
+  flex: 1 1 0; min-width: 0; min-height: 26px; padding: 3px 10px;
+  font-size: 12px; font-weight: 500; border: 0; border-radius: 5px; background: transparent; color: var(--text-primary);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ds-segment button:hover:not(.selected) { background: rgba(128, 128, 128, 0.12); }
+.ds-segment button.selected { background: var(--segment-selected); box-shadow: 0 1px 1px rgba(0, 0, 0, 0.12); }
+.ds-segment button.selected.tinted { background: var(--tint); color: #fff; }
+.ds-segment button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+
+/* DSBadge */
+.ds-badge { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 500; padding: 3px 7px; border-radius: 5px; color: var(--tint, var(--text-secondary)); background: color-mix(in srgb, var(--tint, var(--text-secondary)) 10%, transparent); }
+
+/* DSMetric */
+.ds-metric { display: flex; flex-direction: column; gap: 7px; }
+.ds-metric .title { font-size: 12px; color: var(--text-secondary); display: inline-flex; gap: 5px; align-items: center; }
+.ds-metric .value { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+/* Monospaced digits (SwiftUI .monospacedDigit) */
+.mono { font-variant-numeric: tabular-nums; }
+
+/* Generic form controls (match AppKit sizing used by the SwiftUI screens). */
+.ds-field { display: inline-flex; align-items: center; gap: 6px; }
+.ds-field label { font-size: 12px; color: var(--text-secondary); }
+.ds-input, .ds-select {
+  font: inherit; font-size: 13px; height: 24px; padding: 0 6px;
+  border-radius: 6px; border: 1px solid var(--line); background: var(--button); color: var(--text-primary);
+}
+.ds-input:focus, .ds-select:focus { outline: 2px solid var(--focus-ring); outline-offset: 0; border-color: transparent; }
+
+/* Confirmation dialog (SwiftUI confirmationDialog look-alike). */
+.ds-dialog-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.18); display: flex; align-items: center; justify-content: center; z-index: 50; }
+.ds-dialog { min-width: 260px; max-width: 360px; padding: 20px; border-radius: 12px; background: var(--surface); border: 1px solid var(--line); box-shadow: 0 18px 50px rgba(0, 0, 0, 0.28); display: flex; flex-direction: column; gap: 14px; text-align: center; }
+.ds-dialog .title { font-size: 13px; font-weight: 600; }
+.ds-dialog .message { font-size: 12px; color: var(--text-secondary); }
+.ds-dialog .actions { display: flex; flex-direction: column; gap: 8px; }
+.ds-dialog .actions .ds-button { width: 100%; min-height: 28px; }
+.ds-dialog .actions .destructive { color: var(--danger); }

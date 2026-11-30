@@ -44,6 +44,8 @@ export interface CoreStatus {
   opModes: Record<string, string>[];
   logs: string[];
   logSeq: number;
+  /** Connected gamepads (reported by the Rust pump). */
+  gamepads?: number;
 }
 
 export const core = {

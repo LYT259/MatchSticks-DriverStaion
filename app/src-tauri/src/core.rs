@@ -65,7 +65,7 @@ pub fn spawn_pump(app: AppHandle) {
         let mut tick: u64 = 0;
         loop {
             tick = tick.wrapping_add(1);
-            let joysticks = gamepads.snapshot();
+            let (joysticks, gamepad_count) = gamepads.snapshot();
             let status = {
                 let Ok(mut guard) = state.core.lock() else { std::thread::sleep(Duration::from_millis(20)); continue };
                 match guard.as_mut() {
@@ -78,8 +78,9 @@ pub fn spawn_pump(app: AppHandle) {
                 }
             };
             if let Some(json) = status {
-                let payload = serde_json::from_str::<serde_json::Value>(&json)
+                let mut payload = serde_json::from_str::<serde_json::Value>(&json)
                     .unwrap_or_else(|_| serde_json::json!({ "error": "bad status json" }));
+                if let Some(object) = payload.as_object_mut() { object.insert("gamepads".into(), serde_json::json!(gamepad_count)); }
                 let _ = app.emit("core://status", payload);
             }
             std::thread::sleep(Duration::from_millis(20));
