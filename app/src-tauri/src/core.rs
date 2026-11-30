@@ -135,7 +135,7 @@ pub fn spawn_smoke(app: AppHandle) {
             check(status["enabled"] == false && status["enableRefused"] == "not connected", format!("enable refused: {}", status["enableRefused"]));
         }
         check(core.set_control(false, true, 0, 0) == 0, "estop command".into());
-        if !connected { status = pump(2.0, &|s| s["estopLatched"] == true); }
+        status = pump(2.0, &|s| s["estopLatched"] == true);
         check(status["estopLatched"] == true, "estop latched on DS".into());
         if connected {
             status = pump(3.0, &|s| s["robot"]["estop"] == true);
@@ -149,6 +149,12 @@ pub fn spawn_smoke(app: AppHandle) {
         } else {
             status = pump(2.0, &|s| s["estopLatched"] == false);
             check(status["estopLatched"] == false, "estop cleared on DS".into());
+        }
+        if failed > 0 {
+            eprintln!("MDS_SMOKE: core logs:");
+            for line in status["logs"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>()).unwrap_or_default() {
+                eprintln!("  {line}");
+            }
         }
         let _ = core.stop();
         eprintln!("MDS_SMOKE: {} (mode {mode})", if failed == 0 { "ALL PASS".to_string() } else { format!("{failed} FAILED") });
