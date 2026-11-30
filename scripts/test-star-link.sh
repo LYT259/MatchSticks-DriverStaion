@@ -48,6 +48,8 @@ app_sources=(
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/FlightStickSceneView.swift
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadArtwork.swift
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadArtworkOverlay.swift
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadKeyShapes.swift
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadKeyHighlight.swift
   Sources/MatchSticksDriverStaion/Views/GamepadSkinView.swift
   Sources/MatchSticksDriverStaion/AppIconAppearance.swift
   Sources/MatchSticksDriverStaion/Views/GitHubStarButton.swift

@@ -350,8 +350,69 @@ func direwolfGuideCalibrationTest(_ check: (@autoclosure () -> Bool, String) -> 
           "冰原狼 4 Home 键高亮框大小贴合 Logo（框 \(String(format: "%.0f", rect.width))x\(String(format: "%.0f", rect.height))，Logo \(String(format: "%.0f", maxX - minX))x\(String(format: "%.0f", maxY - minY))）")
 }
 
+/// The Xbox Series artwork was photographed on a light ground, and below the shoulder line its matte
+/// stayed fully opaque: the ground reflection under the grip tips, a bright line under the body
+/// between the grips, specks along the silhouette. The shell there is black and lit from above, so
+/// nothing genuine within seven pixels of the outside is brighter than 0.40, and nothing genuine is
+/// brighter than 0.62 anywhere. The rim along the top and the shoulder bevels are real highlights
+/// and have to survive the cleaning; so does the canvas, which the calibration is measured on.
+func xboxShellEdgeTest(_ check: (@autoclosure () -> Bool, String) -> Void) {
+    guard let bytes = ArtworkBytes(url: artworkRoot().appendingPathComponent("xbox-series.png")) else {
+        check(false, "xbox-series 素材可按原始像素读取")
+        return
+    }
+    let width = bytes.width, height = bytes.height
+    check(width == 1023 && height == 736, "xbox-series 清理白边后沿用原画布尺寸（\(width)x\(height)）")
+    let distance = bytes.distanceToClear()
+    var brightBelow = 0, specks = 0, highlights = 0
+    var worst = 0.0, worstAt = (0, 0)
+    for index in 0..<(width * height) where bytes.alpha[index] >= 0.98 && distance[index] <= 7 {
+        let value = bytes.luminance(index)
+        if index / width < 126 {
+            if value >= 0.40 { highlights += 1 }
+        } else if value >= 0.40 {
+            brightBelow += 1
+            if value > worst {
+                worst = value
+                worstAt = (index % width, index / width)
+            }
+        }
+        if value >= 0.62 { specks += 1 }
+    }
+    check(brightBelow == 0,
+          "xbox-series 肩线以下的外轮廓七像素内没有亮的完全不透明像素（\(brightBelow) 个，最亮 \(String(format: "%.2f", worst)) 在 \(worstAt.0),\(worstAt.1)，阈值 0.40）")
+    check(specks == 0, "xbox-series 外轮廓附近没有白点（\(specks) 个不低于 0.62）")
+    check(highlights >= 2500, "xbox-series 顶沿和肩部倒角的反光保留（\(highlights) 个亮像素，原画 2644）")
+    // With the matte gone the shell is one piece: an island of opaque pixels is leftover shadow.
+    var visited = [Bool](repeating: false, count: width * height)
+    var islands = 0, largest = 0
+    for start in 0..<(width * height) where bytes.alpha[start] >= 0.98 && !visited[start] {
+        var frontier = [start]
+        var size = 0
+        visited[start] = true
+        while let current = frontier.popLast() {
+            size += 1
+            let x = current % width, y = current / width
+            for dy in -1...1 {
+                for dx in -1...1 where !(dx == 0 && dy == 0) {
+                    let sampleX = x + dx, sampleY = y + dy
+                    guard sampleX >= 0, sampleY >= 0, sampleX < width, sampleY < height else { continue }
+                    let sample = sampleY * width + sampleX
+                    guard !visited[sample], bytes.alpha[sample] >= 0.98 else { continue }
+                    visited[sample] = true
+                    frontier.append(sample)
+                }
+            }
+        }
+        islands += 1
+        largest = max(largest, size)
+    }
+    check(islands == 1, "xbox-series 清理后壳体是完整的一块，握把尖端下不留阴影碎块（\(islands) 块，最大 \(largest) 像素）")
+}
+
 func artworkIntegrityTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
     artworkEdgeTests(check)
+    xboxShellEdgeTest(check)
     faceButtonCalibrationTests(check)
     direwolfGuideCalibrationTest(check)
 }

@@ -85,6 +85,8 @@ swiftc -parse-as-library -swift-version 5 \
   Sources/MatchSticksDriverStaion/Views/PracticeTimingEditor.swift \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadArtwork.swift \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadArtworkOverlay.swift \
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadKeyShapes.swift \
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadKeyHighlight.swift \
   Sources/MatchSticksDriverStaion/Views/GamepadSkinView.swift \
   Sources/MatchSticksDriverStaion/Views/USBDevicesView.swift \
   Sources/MatchSticksDriverStaion/AppIconAppearance.swift \
@@ -101,6 +103,7 @@ swiftc -parse-as-library -swift-version 5 \
   Tests/MatchSticksDriverStaionUITests/F310XInputLifecycleTests.swift \
   Tests/MatchSticksDriverStaionUITests/GamepadArtworkTests.swift Tests/MatchSticksDriverStaionUITests/GamepadSkinPickerTests.swift \
   Tests/MatchSticksDriverStaionUITests/GamepadSkinPickerInteractionTests.swift \
+  Tests/MatchSticksDriverStaionUITests/GamepadKeyFeedbackTests.swift \
   Tests/MatchSticksDriverStaionUITests/ThumbstickMotionTests.swift \
   Tests/MatchSticksDriverStaionUITests/ThumbstickSceneTests.swift \
   Tests/MatchSticksDriverStaionUITests/FlightStickSceneTests.swift \
