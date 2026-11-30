@@ -1,1 +1,16 @@
-/* Permissions page — port of the SwiftUI view of the same name. */
+/* Permissions page — port of PermissionsView. */
+.perm-row { display: flex; align-items: flex-start; gap: 14px; }
+.perm-icon { width: 36px; flex: none; display: flex; justify-content: center; color: var(--text-secondary); line-height: 0; }
+.perm-text { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; min-width: 0; flex: 1 1 0; }
+.perm-steps { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
+.perm-step { display: flex; align-items: flex-start; gap: 10px; }
+.step-number {
+  width: 20px; height: 20px; flex: none; border-radius: 50%; background: var(--canvas); top: 0;
+  display: flex; align-items: center; justify-content: center; color: var(--text-secondary);
+}
+.perm-step > .callout { flex: 1 1 0; min-width: 0; }
+.perm-footer { display: flex; align-items: center; gap: 12px; }
+/* SwiftUI stacks this block on half points here (the reference frames sit at .5): match its ink. */
+.perm-text .callout { position: relative; top: -0.5px; }
+.perm-text .caption { top: -1.5px; }
+.perm-text { margin-bottom: -1px; }

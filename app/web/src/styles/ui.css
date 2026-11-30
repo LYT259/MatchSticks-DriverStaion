@@ -153,6 +153,30 @@ button.status-item:hover { background: var(--hover); }
 .control-hint.fs10 { top: 0; }
 .control-hint { font-family: var(--font-mono); font-size: 10px; line-height: 12px; font-weight: 500; position: relative; top: -0.5px; }
 
+/* ---------- shared text styles / small primitives ---------- */
+/* Font.callout is 12pt with a 16pt line box; .caption / .footnote are 10pt with 13pt. */
+.callout { font-size: 12px; line-height: 16px; }
+.footnote, .caption { font-size: 10px; line-height: var(--lh10); position: relative; top: -0.5px; }
+/* DSBadge: 11/medium label, 7×3 padding, 5pt radius, tint at 10 %. */
+.badge { display: inline-flex; align-items: center; gap: 8px; padding: 3px 7px; border-radius: 5px; font-size: 11px; line-height: var(--lh11); font-weight: 500; white-space: nowrap; }
+.badge .sym { width: 13px; height: 13px; } /* the 11pt symbols report a 14pt box; SwiftUI draws them at 13 */
+.badge.green, .badge.tone-success { color: var(--success); background: color-mix(in srgb, var(--success) 10%, transparent); }
+.badge.tone-warning { color: var(--warning); background: color-mix(in srgb, var(--warning) 10%, transparent); }
+.badge.tone-danger { color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); }
+.badge.tone-neutral { color: var(--text-secondary); background: color-mix(in srgb, var(--text-secondary) 10%, transparent); }
+.badge.secondary { color: var(--label-secondary); background: var(--badge-secondary-bg); }
+.with-symbol { display: inline-flex; align-items: center; gap: 8px; }
+.warning-text { color: var(--warning); }
+.panel-divider { height: 1px; background: var(--separator); flex: none; }
+/* DSTextFieldStyle: 13pt monospaced, 8×5 padding, min height 32, 6pt radius, focus ring when focused. */
+.text-field {
+  height: 32px; padding: 0 8px; border-radius: 6px; background: var(--button); color: var(--text-primary);
+  font-size: 13px; line-height: var(--lh13); box-shadow: inset 0 0 0 1px var(--line);
+}
+.text-field:focus { box-shadow: inset 0 0 0 1px var(--focus-ring); }
+.text-field::placeholder { color: var(--label-secondary); }
+.text-field:disabled { opacity: 0.5; }
+
 /* ---------- panels (DSPanel) ---------- */
 .panel {
   display: flex; flex-direction: column; align-items: stretch; gap: 14px; padding: 16px;

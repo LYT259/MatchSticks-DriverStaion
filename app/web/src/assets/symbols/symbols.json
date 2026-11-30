@@ -19,6 +19,10 @@
     "h" : 16,
     "w" : 16
   },
+  "checkmark.circle@11-medium" : {
+    "h" : 14,
+    "w" : 14
+  },
   "circle.inset.filled@14-semibold" : {
     "h" : 17,
     "w" : 17
@@ -47,6 +51,10 @@
     "h" : 19,
     "w" : 22
   },
+  "exclamationmark.triangle.fill@11-medium" : {
+    "h" : 13,
+    "w" : 14
+  },
   "exclamationmark.triangle.fill@14-semibold" : {
     "h" : 16,
     "w" : 17
@@ -67,6 +75,18 @@
     "h" : 17,
     "w" : 17
   },
+  "info.circle@11-medium" : {
+    "h" : 14,
+    "w" : 14
+  },
+  "info.circle@12-regular" : {
+    "h" : 14,
+    "w" : 14
+  },
+  "keyboard@25-light" : {
+    "h" : 23,
+    "w" : 37
+  },
   "lock.fill@12-regular" : {
     "h" : 14,
     "w" : 12
@@ -82,6 +102,10 @@
   "network@14-regular" : {
     "h" : 16,
     "w" : 16
+  },
+  "network@25-light" : {
+    "h" : 29,
+    "w" : 29
   },
   "play.circle@12-medium" : {
     "h" : 15,
@@ -102,6 +126,10 @@
   "questionmark.circle@14-regular" : {
     "h" : 16,
     "w" : 16
+  },
+  "shield@25-light" : {
+    "h" : 29,
+    "w" : 26
   },
   "steeringwheel@14-regular" : {
     "h" : 16,
