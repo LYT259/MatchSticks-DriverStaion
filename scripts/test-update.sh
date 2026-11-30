@@ -87,16 +87,19 @@ APP_E_PID=""
 
 fail() { echo "✗ $1" >&2; exit 1; }
 
-# 内建屏规则（AGENTS.md「工作流」）：会弹窗的测试只在本机内建屏上做，不得在外接主屏（用户工作屏）上。
+# 屏幕规则（AGENTS.md「工作流」）：会弹窗的测试默认只在本机内建屏上做；MacBook 合盖、探测不到
+# 内建屏时，允许在外接主屏（用户工作屏）上测试（2026-11-30 用户指令）。
 # 每个 leg 的 App 以 MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin 启动（也写进 LSEnvironment，
-# Sparkle 重启后的新版本进程同样继承），首次启动后断言日志出现「测试窗口已放到内建屏」。
+# Sparkle 重启后的新版本进程同样继承），首次启动后断言日志出现「测试窗口已放到…」。
 # 同时 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1：声音照常播放、音量为 0。
-# 探测不到内建屏（合盖外接模式）就在构建前停下报告，不猜、不开窗。
-require_builtin_display() {
-    system_profiler SPDisplaysDataType 2>/dev/null | grep -q "Built-in" \
-        || fail "未探测到内建屏（合盖外接模式？）：按规则不在外接屏上测试，停止。"
+report_test_display() {
+    if system_profiler SPDisplaysDataType 2>/dev/null | grep -q "Built-in"; then
+        echo "  测试窗口落内建屏"
+    else
+        echo "  未探测到内建屏（合盖外接）：测试窗口落外接主屏"
+    fi
 }
-require_builtin_display
+report_test_display
 
 # 只按唯一 WORK 路径清理本测试启动的 app/sim，不碰其他会话。
 work_app_pids() {
@@ -497,22 +500,19 @@ launch_leg() {
         "$WORK/MatchSticksDriverStaion-$leg.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 &
 }
 
-# 窗口必须真的落到了内建屏：应用放置成功会写「测试窗口已放到内建屏」，探测不到会写另一行。
+# 窗口必须真的被钩子放好了：应用放置成功会写「测试窗口已放到内建屏…」，
+# 合盖回退会写「测试窗口已放到主显示器（合盖外接…）…」，两者都算数。
 # $1=leg 字母 $2=日志
-wait_placed_on_builtin() {
+wait_placed_on_test_display() {
     local leg="$1" logfile="$2" deadline=$((SECONDS + 30))
     while [ $SECONDS -lt $deadline ]; do
-        if grep -q "测试窗口已放到内建屏" "$logfile" 2>/dev/null; then
-            echo "  ✓ Leg ${leg}：$(grep -m1 "测试窗口已放到内建屏" "$logfile")"
+        if grep -q "测试窗口已放到" "$logfile" 2>/dev/null; then
+            echo "  ✓ Leg ${leg}：$(grep -m1 "测试窗口已放到" "$logfile")"
             return 0
-        fi
-        if grep -q "未探测到内建屏" "$logfile" 2>/dev/null; then
-            tail -5 "$logfile" 2>/dev/null
-            fail "Leg ${leg}：应用未探测到内建屏，窗口落在系统默认位置（外接主屏）"
         fi
         sleep 1
     done
-    fail "Leg ${leg}：30s 内日志未见「测试窗口已放到内建屏」（MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN 钩子未生效？）"
+    fail "Leg ${leg}：30s 内日志未见「测试窗口已放到…」（MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN 钩子未生效？）"
 }
 
 # 等待某 leg 的 bundle 被 Sparkle 替换成期望版本且新进程存活
@@ -559,7 +559,7 @@ echo "▶ Leg A：stable 渠道 + 双条目 appcast → 只升级到 9.9.9（bet
 launch_leg A "$SUPPORT_A" "$WORK/legA.log" "$MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE" appcast.xml
 APP_A_PID=$!
 wait_for_support_log "Leg A（首次启动）" "$SUPPORT_A"
-wait_placed_on_builtin A "$WORK/legA.log"
+wait_placed_on_test_display A "$WORK/legA.log"
 wait_for_upgrade A 9.9.9 180 || { cat "$WORK/legA.log" 2>/dev/null; fail "Leg A：升级未完成（版本仍为 $(version_of "$WORK/MatchSticksDriverStaion-A.app")）"; }
 pgrep -f "$WORK/MatchSticksDriverStaion-A.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 || { cat "$WORK/legA.log" 2>/dev/null; fail "Leg A：新版本进程未存活"; }
 assert_bundle_id "$WORK/MatchSticksDriverStaion-A.app"
@@ -584,7 +584,7 @@ echo "▶ Leg D：beta 渠道（独立 suite 预写 matchsticks.updateChannel=be
 launch_leg D "$SUPPORT_D" "$WORK/legD.log" "$BETA_SETTINGS_SUITE" appcast.xml
 APP_D_PID=$!
 wait_for_support_log "Leg D（首次启动）" "$SUPPORT_D"
-wait_placed_on_builtin D "$WORK/legD.log"
+wait_placed_on_test_display D "$WORK/legD.log"
 wait_for_upgrade D 9.9.10 180 || { cat "$WORK/legD.log" 2>/dev/null; fail "Leg D：升级未完成（版本仍为 $(version_of "$WORK/MatchSticksDriverStaion-D.app")）"; }
 pgrep -f "$WORK/MatchSticksDriverStaion-D.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 || { cat "$WORK/legD.log" 2>/dev/null; fail "Leg D：新版本进程未存活"; }
 assert_bundle_id "$WORK/MatchSticksDriverStaion-D.app"
@@ -603,7 +603,7 @@ echo "▶ Leg E：beta 渠道 + 仅 stable 条目的 appcast-stable-only.xml →
 launch_leg E "$SUPPORT_E" "$WORK/legE.log" "$BETA_SETTINGS_SUITE" appcast-stable-only.xml
 APP_E_PID=$!
 wait_for_support_log "Leg E（首次启动）" "$SUPPORT_E"
-wait_placed_on_builtin E "$WORK/legE.log"
+wait_placed_on_test_display E "$WORK/legE.log"
 wait_for_upgrade E 9.9.9 180 || { cat "$WORK/legE.log" 2>/dev/null; fail "Leg E：升级未完成（版本仍为 $(version_of "$WORK/MatchSticksDriverStaion-E.app")）"; }
 pgrep -f "$WORK/MatchSticksDriverStaion-E.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 || { cat "$WORK/legE.log" 2>/dev/null; fail "Leg E：新版本进程未存活"; }
 assert_bundle_id "$WORK/MatchSticksDriverStaion-E.app"
@@ -626,7 +626,7 @@ echo "▶ Leg C：升级源离线启动 → 退避重试且零 Sparkle 检查 �
 launch_leg C "$SUPPORT_C" "$WORK/legC.log" "$MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE" appcast.xml
 APP_C_PID=$!
 wait_for_support_log "Leg C（首次启动）" "$SUPPORT_C"
-wait_placed_on_builtin C "$WORK/legC.log"
+wait_placed_on_test_display C "$WORK/legC.log"
 wait_log "$WORK/legC.log" "GitHub 不可达|GitHub unreachable" 30 \
     || { cat "$WORK/legC.log" 2>/dev/null; fail "Leg C：30s 内未见「GitHub 不可达」重试日志（可达探测未生效？）"; }
 sleep 3   # 再跨过一个 3s 退避周期：期间仍只会有「不可达」重试日志
@@ -673,7 +673,7 @@ MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin MATCHSTICKS_DRIVER_STAION_MUTE_A
   "$WORK/MatchSticksDriverStaion-B.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 &
 APP_B_PID=$!
 wait_for_support_log "Leg B（首次启动）" "$SUPPORT_B"
-wait_placed_on_builtin B "$WORK/legB.log"
+wait_placed_on_test_display B "$WORK/legB.log"
 wait_log "$WORK/legB.log" "收到版本信息|Version info received" 20 || { cat "$WORK/legB.log" 2>/dev/null; fail "Leg B：20s 内未见 TCP 版本信息（未连上模拟器）"; }
 wait_log "$WORK/legB.log" "下载就绪|Version .* downloaded" 60 || { cat "$WORK/legB.log" 2>/dev/null; fail "Leg B：60s 内未见下载就绪"; }
 wait_log "$WORK/legB.log" "被安全门阻断|blocked by safety gate" 30 || { cat "$WORK/legB.log" 2>/dev/null; fail "Leg B：延时 AUTOTAP 未被安全门阻断"; }
@@ -714,7 +714,7 @@ MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin MATCHSTICKS_DRIVER_STAION_MUTE_A
   "$WORK/MatchSticksDriverStaion-F.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 &
 APP_F_PID=$!
 wait_for_support_log "Leg F（首次启动）" "$SUPPORT_F"
-wait_placed_on_builtin F "$WORK/legF.log"
+wait_placed_on_test_display F "$WORK/legF.log"
 wait_log "$WORK/legF.log" "下载就绪|Version .* downloaded" 60 || { cat "$WORK/legF.log" 2>/dev/null; fail "Leg F：60s 内未见下载就绪"; }
 # 全程不点击：存活期版本不变，且不得出现 AUTOTAP / 放行日志
 sleep 1
@@ -741,7 +741,7 @@ MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin MATCHSTICKS_DRIVER_STAION_MUTE_A
   "$WORK/MatchSticksDriverStaion-F.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 &
 APP_F2_PID=$!
 wait_for_support_log "Leg F（重开）" "$SUPPORT_F"
-wait_placed_on_builtin F "$WORK/legF-reopen.log"
+wait_placed_on_test_display F "$WORK/legF-reopen.log"
 wait_log "$WORK/legF-reopen.log" "更新组件就绪（当前版本 9\.9\.9|Updater ready \(version 9\.9\.9" 30 \
     || { cat "$WORK/legF-reopen.log" 2>/dev/null; fail "Leg F：重开后未见「更新组件就绪（当前版本 9.9.9）」"; }
 ! grep -Eq "发现新版本 9\.9\.9|New version 9\.9\.9 found" "$WORK/legF-reopen.log" \

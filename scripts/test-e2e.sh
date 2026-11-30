@@ -25,8 +25,8 @@
 # 测试设置只写 org.ghfrc.driverstation.test.* suite。
 #
 # 屏幕与声音（AGENTS.md「工作流」）：被测 App 以 MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin 启动，
-# 主窗 / Mini 只落 Mac 内建屏，不在外接主屏上弹窗；启动前预检 system_profiler 必须看到内建屏
-# （合盖外接模式直接停止报告，不猜），启动后断言日志出现「测试窗口已放到内建屏」。
+# 主窗 / Mini 落 Mac 内建屏；合盖、探测不到内建屏时按 2026-11-30 规则落外接主屏。
+# 启动前用 system_profiler 判定是哪种情况并打印，启动后断言日志出现「测试窗口已放到…」。
 # 同时 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1：声音照常播放、音量为 0，不打扰用户。
 #
 # 用法：bash scripts/test-e2e.sh
@@ -142,13 +142,16 @@ require_no_existing_processes() {
 }
 require_no_existing_processes
 
-# 内建屏规则：会弹窗的测试只在本机内建屏上做，不得在外接主屏（用户工作屏）上。
-# 探测不到内建屏（合盖外接模式）就停下报告，不猜、不开窗。
-require_builtin_display() {
-    system_profiler SPDisplaysDataType 2>/dev/null | grep -q "Built-in" \
-        || fail "未探测到内建屏（合盖外接模式？）：按规则不在外接屏上测试，停止。"
+# 屏幕规则（AGENTS.md「工作流」）：会弹窗的测试默认只在本机内建屏上做；MacBook 合盖、
+# 探测不到内建屏时，允许在外接主屏（用户工作屏）上测试（2026-11-30 用户指令）。
+report_test_display() {
+    if system_profiler SPDisplaysDataType 2>/dev/null | grep -q "Built-in"; then
+        echo "  测试窗口落内建屏"
+    else
+        echo "  未探测到内建屏（合盖外接）：测试窗口落外接主屏"
+    fi
 }
-require_builtin_display
+report_test_display
 
 # 按端口再查一遍占用：占用固定端口的不一定叫上面那几个名字（2026-11-29 实测，本机的
 # /Applications/FirstDriverStation.app 同样监听 6767/6768）。开跑前点名占用者并退出，
@@ -252,24 +255,21 @@ wait_for_support_log() {
 }
 wait_for_support_log
 
-# 窗口必须真的落到了内建屏：应用放置成功会写「测试窗口已放到内建屏」，探测不到会写另一行。
-wait_placed_on_builtin() {
+# 窗口必须真的被钩子放好了：应用放置成功会写「测试窗口已放到内建屏…」，
+# 合盖回退会写「测试窗口已放到主显示器（合盖外接…）…」，两者都算数。
+wait_placed_on_test_display() {
     local i=0
     while [ "$i" -lt 30 ]; do
-        if grep -q "测试窗口已放到内建屏" "$WORK/e2e.log" 2>/dev/null; then
-            echo "  ✓ $(grep -m1 "测试窗口已放到内建屏" "$WORK/e2e.log")"
+        if grep -q "测试窗口已放到" "$WORK/e2e.log" 2>/dev/null; then
+            echo "  ✓ $(grep -m1 "测试窗口已放到" "$WORK/e2e.log")"
             return 0
-        fi
-        if grep -q "未探测到内建屏" "$WORK/e2e.log" 2>/dev/null; then
-            cat "$WORK/e2e.log" | tail -5
-            fail "应用未探测到内建屏，窗口落在系统默认位置（外接主屏）"
         fi
         sleep 1
         i=$((i + 1))
     done
-    fail "30s 内日志未见「测试窗口已放到内建屏」（MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN 钩子未生效？）"
+    fail "30s 内日志未见「测试窗口已放到…」（MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN 钩子未生效？）"
 }
-wait_placed_on_builtin
+wait_placed_on_test_display
 
 stop_packaged_app() {
     [ -n "${APP_PID:-}" ] || return 0
