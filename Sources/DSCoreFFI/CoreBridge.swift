@@ -51,6 +51,7 @@ public final class CoreBridge: @unchecked Sendable {
         public var canTxFullCount: UInt32?
         public var robot: [String: Bool] = [:]
         public var opModes: [[String: String]] = []
+        public var joystickCount = 0
         public var logs: [String] = []
         public var logSeq: UInt64 = 0
     }
@@ -178,6 +179,7 @@ public final class CoreBridge: @unchecked Sendable {
         current.estopLatched = estopLatched
         current.mode = Int(snapshot.control.mode.rawValue)
         current.alliance = Int(snapshot.alliance.rawValue)
+        current.joystickCount = snapshot.joysticks.count
         let encoder = JSONEncoder()
         guard let data = try? encoder.encode(current), let text = String(data: data, encoding: .utf8) else {
             return "{}"

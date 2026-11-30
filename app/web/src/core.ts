@@ -42,6 +42,7 @@ export interface CoreStatus {
   canTxFullCount: number | null;
   robot: RobotFlags;
   opModes: Record<string, string>[];
+  joystickCount: number;
   logs: string[];
   logSeq: number;
 }

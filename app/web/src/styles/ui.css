@@ -1,0 +1,164 @@
+/* Panels, buttons and segmented controls — port of DSPanel / DSActionStyle / DSSegmentedControl. */
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
+  padding: 16px 18px;
+  min-width: 0;
+}
+.panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.panel-title { font-size: 15px; font-weight: 600; margin: 0; }
+.panel-subtitle { font-size: 12px; color: var(--text-secondary); margin: 2px 0 0; }
+.panel-note { font-size: 12px; color: var(--text-secondary); }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  min-height: 30px; padding: 0 14px;
+  border: 1px solid var(--line); border-radius: var(--radius-control);
+  background: var(--button); color: var(--text-primary);
+}
+.btn:hover:not(:disabled) { background: var(--button-hover); }
+.btn:active:not(:disabled) { background: color-mix(in srgb, var(--text-primary) 12%, transparent); }
+.btn:disabled { opacity: 0.45; }
+.btn.tinted { background: var(--button); }
+.btn.prominent { background: var(--accent); border-color: transparent; color: #fff; font-weight: 600; }
+.btn.prominent.success { background: var(--success); }
+.btn.prominent.danger { background: var(--danger); }
+
+/* Segmented control (DSSegmentedControl): track with a selected pill tinted by `--seg-color`. */
+.seg {
+  display: inline-flex; padding: 2px; gap: 2px;
+  background: var(--segment-track); border-radius: 8px;
+}
+.seg > button {
+  flex: 1; border: 0; background: transparent; color: var(--text-primary);
+  padding: 4px 10px; border-radius: 6px; min-height: 24px; white-space: nowrap;
+}
+.seg > button[aria-pressed="true"] {
+  background: var(--segment-selected);
+  color: var(--seg-color, var(--accent));
+  box-shadow: 0 0 0 1px var(--line);
+}
+.seg > button:focus-visible { outline-offset: 0; }
+
+/* Status items (DSStatusBar.StatusItem) */
+.status-item {
+  display: inline-flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 4px 6px; border-radius: var(--radius-chip); border: 0; background: transparent;
+  font-size: 11px; color: var(--text-secondary); min-width: 48px;
+}
+.status-item .dot { width: 14px; height: 14px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; }
+.status-item.on .dot { background: var(--success); color: #fff; }
+.status-item.off .dot { background: var(--text-secondary); color: var(--surface); }
+.status-item .dot::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.status-item.on .dot::before { width: 7px; height: 4px; border-radius: 0; border-left: 2px solid #fff; border-bottom: 2px solid #fff; transform: rotate(-45deg) translate(1px, -1px); background: none; }
+button.status-item:hover { background: var(--hover); }
+
+/* App shell: sidebar 196px + main column */
+.shell { display: flex; height: 100%; }
+.sidebar {
+  width: var(--sidebar-width); flex: none; display: flex; flex-direction: column; align-items: stretch;
+  padding: 0 10px; background: var(--sidebar); border-right: 1px solid var(--line);
+}
+.brand { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 46px 12px 32px; }
+.brand img { width: 56px; height: 56px; object-fit: contain; }
+.brand h1 { margin: 0; font: 600 16px/1.25 var(--font-ui); letter-spacing: 0.01em; text-align: center; }
+.nav-group { display: flex; flex-direction: column; gap: 5px; }
+.nav-group + .nav-group { margin-top: 22px; }
+.nav-group h2 { margin: 0 0 5px 12px; font-size: 11px; font-weight: 600; color: var(--text-secondary); }
+.nav-row {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 7px 12px; border: 0; border-radius: 8px; background: transparent; color: var(--text-primary);
+  text-align: left; font-size: 13px;
+}
+.nav-row:hover { background: var(--hover); }
+.nav-row[aria-current="page"] { background: var(--accent); color: #fff; }
+.nav-row svg { width: 17px; height: 17px; flex: none; }
+.sidebar .spacer { flex: 1; min-height: 24px; }
+.sidebar .bottom { display: flex; flex-direction: column; gap: 5px; }
+.sidebar hr { border: 0; border-top: 1px solid var(--line); margin: 16px 10px; }
+.team { padding: 0 12px 22px; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.team small { display: block; font-weight: 400; color: var(--text-secondary); font-size: 11px; margin-top: 2px; }
+
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--canvas); }
+.page-head { padding: 20px var(--pad-page) 16px; }
+.page-head h1 { margin: 0; font-size: 22px; font-weight: 600; }
+.status-bar {
+  display: flex; align-items: center; gap: 18px;
+  margin: 0 var(--pad-page) 16px; padding: 15px 18px;
+  background: var(--sidebar); border: 1px solid var(--line); border-radius: var(--radius-panel);
+}
+.status-bar .robot-status { display: flex; flex-direction: column; gap: 6px; min-width: 170px; }
+.status-bar .robot-status .label { font-size: 11px; color: var(--text-secondary); }
+.status-bar .robot-status .value { display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; }
+.status-bar .items { display: flex; gap: 2px; margin-left: auto; }
+.status-bar .vdivider { width: 1px; height: 30px; background: var(--line); margin: 0 6px; }
+.status-bar .battery { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; }
+.status-bar .battery .label { font-size: 11px; color: var(--text-secondary); }
+.status-bar .battery .value { font-size: 19px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.main .content { flex: 1; min-height: 0; overflow: auto; border-top: 1px solid var(--line); }
+.main .hdivider { border: 0; border-top: 1px solid var(--line); margin: 0; }
+
+/* Safety bar — port of SafetyControlBar */
+.safety { display: flex; flex-direction: column; gap: 12px; padding: 16px var(--pad-page); background: var(--sidebar); }
+.safety .row { display: flex; align-items: center; gap: 12px; }
+.safety .elapsed { display: flex; flex-direction: column; gap: 3px; min-width: 110px; }
+.safety .elapsed .label { font-size: 11px; color: var(--text-secondary); }
+.safety .elapsed .value { font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.safety .grow { flex: 1; min-width: 8px; }
+.safety .vdivider { width: 1px; height: 36px; background: var(--line); margin: 0 3px; }
+.control {
+  display: inline-flex; align-items: center; gap: 9px;
+  min-width: 92px; min-height: 34px; justify-content: flex-start;
+  padding: 0 14px; border: 1px solid var(--line); border-radius: var(--radius-control);
+  background: var(--button); text-align: left;
+}
+.control:hover:not(:disabled) { background: var(--button-hover); }
+.control:disabled { opacity: 0.45; }
+.control.prominent.success { background: var(--success); border-color: transparent; color: #fff; }
+.control.prominent.danger { background: var(--danger); border-color: transparent; color: #fff; }
+.control .symbol { font-size: 17px; font-weight: 600; width: 18px; text-align: center; }
+.control .text { display: flex; flex-direction: column; gap: 3px; }
+.control .title { font-size: 14px; font-weight: 600; }
+.control .hint { font: 500 10px/1 var(--font-mono); opacity: 0.85; }
+.safety .explain { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--text-secondary); }
+.safety .explain .link { border: 0; background: none; color: var(--accent); padding: 0; font-size: 12px; }
+.safety .explain .danger { color: var(--danger); }
+
+/* Operation page */
+.operation { padding: var(--pad-page); display: flex; flex-direction: column; gap: var(--gap-panel); max-width: 1400px; }
+.operation .columns { display: grid; grid-template-columns: 1fr 1fr; gap: var(--gap-panel); align-items: start; }
+.operation .column { display: flex; flex-direction: column; gap: var(--gap-panel); min-width: 0; }
+.mode-row {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); text-align: left;
+}
+.mode-row[aria-pressed="true"] { background: var(--accent-dim); border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
+.mode-row .symbol { width: 26px; font-size: 19px; color: var(--text-secondary); text-align: center; }
+.mode-row[aria-pressed="true"] .symbol { color: var(--accent); }
+.mode-row .title { font-size: 14px; font-weight: 600; flex: 1; }
+.mode-row .check { width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid color-mix(in srgb, var(--text-secondary) 40%, transparent); }
+.mode-row[aria-pressed="true"] .check { background: var(--accent); border-color: var(--accent); }
+.mode-row:disabled { opacity: 0.55; }
+.alliance { display: flex; gap: 12px; align-items: flex-start; }
+.alliance .group { flex: 1; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.alliance .group h3 { margin: 0; font-size: 12px; font-weight: 600; }
+.alliance .blue h3, .alliance .blue .seg { --seg-color: var(--alliance-blue); color: var(--alliance-blue); }
+.alliance .red h3, .alliance .red .seg { --seg-color: var(--alliance-red); color: var(--alliance-red); }
+.alliance .seg > button { color: var(--text-primary); }
+.maintenance .actions { display: flex; gap: 12px; }
+.placeholder { padding: 14px; border: 1px dashed var(--line); border-radius: 8px; color: var(--text-secondary); font-size: 12px; }
+
+.color-danger { color: var(--danger); }
+.color-warning { color: var(--warning); }
+.color-success { color: var(--success); }
+.color-secondary { color: var(--text-secondary); }
+.mono { font-variant-numeric: tabular-nums; }
+@media (max-width: 900px) { .operation .columns { grid-template-columns: 1fr; } }
+
+/* Confirmation dialog (SwiftUI confirmationDialog equivalent) */
+.confirm-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.25); display: flex; align-items: center; justify-content: center; z-index: 50; }
+.confirm { min-width: 320px; max-width: 420px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22); }
+.confirm h2 { margin: 0 0 6px; font-size: 14px; }
+.confirm p { margin: 0 0 14px; font-size: 12px; color: var(--text-secondary); }
+.confirm .actions { display: flex; justify-content: flex-end; gap: 10px; }

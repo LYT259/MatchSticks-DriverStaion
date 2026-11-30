@@ -1,0 +1,42 @@
+import { useEffect, useRef, useState } from "react";
+import { core, type CoreStatus } from "./core";
+
+// The Rust pump has not emitted anything yet; this is a neutral, fully-off status.
+export const idleStatus: CoreStatus = {
+  commState: "idle", host: null, enabled: false, estopLatched: false, mode: 0, alliance: 0,
+  enableRefused: null, watchdogTripped: false, autoDisabledReason: null, lossPercent: null,
+  rttMillis: null, txCount: null, rxCount: null, batteryVoltage: null, ramUsedBytes: null,
+  ramTotalBytes: null, diskFreeBytes: null, watchdogFed: null, cpuCores: [],
+  canUtilizationPercent: null, canBusOffCount: null, canTxFullCount: null, robot: {}, opModes: [],
+  joystickCount: 0, logs: [], logSeq: 0,
+};
+
+export function useCoreStatus(): CoreStatus {
+  const [status, setStatus] = useState<CoreStatus>(idleStatus);
+  useEffect(() => {
+    const subscription = core.onStatus(setStatus);
+    return () => { subscription.then((unlisten) => unlisten()).catch(() => undefined); };
+  }, []);
+  return status;
+}
+
+/** Seconds since `active` last became true (0 while inactive). */
+export function useElapsed(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  const since = useRef<number | null>(null);
+  useEffect(() => {
+    if (active && since.current === null) since.current = Date.now();
+    if (!active) since.current = null;
+    if (!active) return;
+    const id = window.setInterval(() => setNow(Date.now()), 100);
+    return () => window.clearInterval(id);
+  }, [active]);
+  if (!active || since.current === null) return 0;
+  return Math.max(0, (now - since.current) / 1000);
+}
+
+export function formatElapsed(seconds: number): string {
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds - minutes * 60;
+  return `${String(minutes).padStart(2, "0")}:${rest.toFixed(1).padStart(4, "0")}`;
+}
