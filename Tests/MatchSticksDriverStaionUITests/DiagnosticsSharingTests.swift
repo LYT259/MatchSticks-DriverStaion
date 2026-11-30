@@ -94,11 +94,12 @@ func diagnosticsSharingTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     func directory(_ label: String, _ kind: String) -> URL {
         root.appendingPathComponent("\(label)-\(kind)", isDirectory: true)
     }
-    func makeModel(_ label: String, transport: FakeDiagnosticsTransport, sharing: Bool = false, withEndpoint: Bool = true) -> DSModel {
+    func makeModel(_ label: String, transport: FakeDiagnosticsTransport, sharing: Bool = false, withEndpoint: Bool = true,
+                   endpoints: [URL]? = nil) -> DSModel {
         let model = DSModel()
         model.estopSoundPlayer = {}
         model.startSessionRecording(directory: directory(label, "sessions"), outboxDirectory: directory(label, "outbox"),
-                                    transport: transport, endpoint: withEndpoint ? endpoint : nil)
+                                    transport: transport, endpoints: endpoints ?? (withEndpoint ? [endpoint] : []))
         if sharing { model.diagnosticsSharing = true }
         return model
     }
@@ -131,6 +132,19 @@ func diagnosticsSharingTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     check(DSModel.diagnosticsEndpoint(environment: ["MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT": "ftp://x.example/a"]) == nil,
           "非 http(s) 地址不要")
     check(DSModel.diagnosticsEndpoint(environment: ["MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT": ""]) == nil, "空地址不要")
+
+    // 上传地址队列：空格或逗号分隔，保持顺序；重复的、空的、不合法的条目丢掉（ADR-0013）
+    let firstHost = URL(string: "https://pages.example/v1/sessions")!
+    let secondHost = URL(string: "https://workers.example/v1/sessions")!
+    let key = "MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT"
+    check(DSModel.diagnosticsEndpoints(environment: [key: "https://pages.example/v1/sessions https://workers.example/v1/sessions"]) == [firstHost, secondHost],
+          "空格分隔的两个地址，保持顺序")
+    check(DSModel.diagnosticsEndpoints(environment: [key: "https://pages.example/v1/sessions,https://workers.example/v1/sessions , https://pages.example/v1/sessions"]) == [firstHost, secondHost],
+          "逗号分隔、去重、丢掉空的")
+    check(DSModel.diagnosticsEndpoints(environment: [key: "https://pages.example/v1/sessions ftp://x.example/a"]) == [firstHost], "不合法的条目丢掉")
+    check(DSModel.diagnosticsEndpoints(environment: [key: " , ftp://x.example/a"]) == [], "全不合法 → 空队列，开关不可用")
+    check(DSModel.diagnosticsEndpoint(environment: [key: "https://pages.example/v1/sessions https://workers.example/v1/sessions"]) == firstHost,
+          "兼容旧调用：取第一个")
 
     // E2E 共享钩子的三重闸门：AUTO_SIM、钩子为 1、地址来自显式环境变量，缺一不可
     let hook: [String: String] = ["MATCHSTICKS_DRIVER_STAION_E2E_DIAGNOSTICS_SHARING": "1",
@@ -293,7 +307,7 @@ func diagnosticsSharingTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     secondModel.loadPersistedSettings()
     check(secondModel.diagnosticsSharing, "设置从上次的运行恢复：开关仍开着")
     secondModel.startSessionRecording(directory: directory("restart", "sessions"), outboxDirectory: directory("restart", "outbox"),
-                                      transport: second, endpoint: endpoint)
+                                      transport: second, endpoints: [endpoint])
     secondModel.diagnosticsUploaderForTest?.clock = { restartNow }
     check(secondModel.diagnosticsPendingCount == 1, "新进程读回上次没发完的队列")
     check(second.requests.isEmpty, "读回时不立刻重发：上一份还在退避期内")
@@ -305,4 +319,24 @@ func diagnosticsSharingTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     settle()
     check(secondModel.diagnosticsUploadedCount == 1 && secondModel.diagnosticsPendingCount == 0, "发完队列为空")
     secondModel.diagnosticsSharing = false
+
+    // ⑪ 多个上传地址轮换（ADR-0013）：失败一次，下一次换第二个地址；再到头绕回第一个
+    var rotateNow = Date()
+    let rotate = FakeDiagnosticsTransport()
+    let rotateModel = makeModel("rotate", transport: rotate, sharing: true, endpoints: [firstHost, secondHost])
+    rotateModel.diagnosticsUploaderForTest?.clock = { rotateNow }
+    rotate.scripted = [.success(503), .failure(URLError(.timedOut))]
+    runSession(rotateModel)
+    rotateNow = rotateNow.addingTimeInterval(61)     // 第一次失败后等 60 秒
+    rotateModel.diagnosticsUploaderForTest?.resume()
+    settle()                                        // 第二次的应答回来、记入失败，才会排第三次
+    rotateNow = rotateNow.addingTimeInterval(301)    // 第二次失败后等 5 分钟
+    rotateModel.diagnosticsUploaderForTest?.resume()
+    let rotateHosts = rotate.requests.map { $0.url.host ?? "?" }
+    check(rotate.requests.map(\.url) == [firstHost, secondHost, firstHost],
+          "第 1、2、3 次尝试分别用第 1、2、1 个地址（\(rotateHosts)）")
+    check(rotate.unanswered.count == 1 && rotateModel.diagnosticsPendingCount == 1, "第三次尝试在途，记录仍在队列")
+    rotate.answer(.success(200))
+    settle()
+    check(rotateModel.diagnosticsUploadedCount == 1 && rotateModel.diagnosticsPendingCount == 0, "绕回第一个地址后成功")
 }

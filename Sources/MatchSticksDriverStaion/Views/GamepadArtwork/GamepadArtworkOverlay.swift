@@ -63,9 +63,31 @@ struct GamepadArtworkOverlay: View {
                    help: help.button(layout.face[face]), shape: .ellipse, in: container)
         }
         ForEach(GamepadDirection.allCases, id: \.self) { direction in
-            if state.dpad.contains(direction) {
-                dpadHighlight(dpadRegion(direction, in: container), help: help.dpad)
-            }
+            directionHighlight(direction, in: container)
+        }
+    }
+
+    /// 方向键：有真实键形就亮那一段键面（沿按下方向轻微变暗），没有就退回原来的象限方框。
+    @ViewBuilder private func directionHighlight(_ direction: GamepadDirection, in container: CGSize) -> some View {
+        let pressed = state.dpad.contains(direction)
+        if let shape = GamepadKeyShapes.dpad(direction, for: skin) {
+            GamepadKeyHighlight(
+                shape: shape, spec: spec, container: container, pressed: pressed,
+                dip: CGPoint(x: direction == .left ? -1 : direction == .right ? 1 : 0,
+                             y: direction == .up ? -1 : direction == .down ? 1 : 0),
+                help: help.dpad)
+        } else if pressed {
+            dpadHighlight(dpadRegion(direction, in: container), help: help.dpad)
+        }
+    }
+
+    /// 单个键：有真实键形就沿键面描边，没有就退回标定框里的方框 / 椭圆。
+    @ViewBuilder private func keyHighlight(_ region: GamepadArtworkRegion, pressed: Bool, help text: String?,
+                                           shape: ArtworkRegionShape, in container: CGSize) -> some View {
+        if let key = GamepadKeyShapes.key(region, for: skin) {
+            GamepadKeyHighlight(shape: key, spec: spec, container: container, pressed: pressed, help: text)
+        } else {
+            self.region(region, pressed: pressed, help: text, shape: shape, in: container)
         }
     }
 
@@ -74,18 +96,18 @@ struct GamepadArtworkOverlay: View {
             trigger(.triggerR, state: state.triggerR,
                     help: help.trigger(layout.triggerUsage.rt, layout.triggerButton.r), in: container)
         }
-        region(.back, pressed: state.back, help: help.button(layout.back), shape: .rounded, in: container)
-        region(.start, pressed: state.start, help: help.button(layout.start), shape: .rounded, in: container)
-        region(.guide, pressed: state.guide, help: help.button(layout.guide), shape: .ellipse, in: container)
-        region(.share, pressed: state.extras[.share] ?? false,
-               help: help.button(layout.extras[.share]), shape: .rounded, in: container)
-        region(.touchpad, pressed: state.extras[.touchpad] ?? false,
-               help: help.button(layout.extras[.touchpad]), shape: .rounded, in: container)
+        keyHighlight(.back, pressed: state.back, help: help.button(layout.back), shape: .rounded, in: container)
+        keyHighlight(.start, pressed: state.start, help: help.button(layout.start), shape: .rounded, in: container)
+        keyHighlight(.guide, pressed: state.guide, help: help.button(layout.guide), shape: .ellipse, in: container)
+        keyHighlight(.share, pressed: state.extras[.share] ?? false,
+                     help: help.button(layout.extras[.share]), shape: .rounded, in: container)
+        keyHighlight(.touchpad, pressed: state.extras[.touchpad] ?? false,
+                     help: help.button(layout.extras[.touchpad]), shape: .rounded, in: container)
         region(.backL, pressed: state.extras[.backL] ?? false,
                help: help.button(layout.extras[.backL]), shape: .rounded, in: container)
         region(.backR, pressed: state.extras[.backR] ?? false,
                help: help.button(layout.extras[.backR]), shape: .rounded, in: container)
-        region(.mode, pressed: false, help: nil, shape: .rounded, in: container)
+        keyHighlight(.mode, pressed: false, help: nil, shape: .rounded, in: container)
         region(.modeLED, pressed: false, help: nil, shape: .ellipse, in: container)
     }
 
@@ -161,23 +183,30 @@ struct GamepadArtworkOverlay: View {
 
     @ViewBuilder private func trigger(_ region: GamepadArtworkRegion,
                                       state: GamepadTriggerState, help text: String?, in container: CGSize) -> some View {
-        let rect = spec.region(region, in: container)
-        if !rect.isEmpty {
-            ZStack(alignment: .bottom) {
-                RoundedRectangle(cornerRadius: 7)
-                    .stroke(state.pressed ? Color.accentColor : Color.clear, lineWidth: 3)
-                if let depth = state.depth {
+        let depth = state.depth ?? (state.pressed ? 1 : 0)
+        // 量得了扳机可见段的，只亮那一段、亮度跟随行程；否则退回标定框里的方框。
+        if let shape = GamepadKeyShapes.trigger(region, for: skin), let sourceImage {
+            GamepadTriggerHighlight(trigger: shape, spec: spec, container: container,
+                                    artwork: sourceImage, depth: depth, help: text)
+        } else {
+            let rect = spec.region(region, in: container)
+            if !rect.isEmpty {
+                ZStack(alignment: .bottom) {
                     RoundedRectangle(cornerRadius: 7)
-                        .fill(Color.accentColor.opacity(0.28))
-                        .frame(height: rect.height * CGFloat(depth))
-                } else if state.pressed {
-                    RoundedRectangle(cornerRadius: 7)
-                        .fill(Color.accentColor.opacity(0.28))
+                        .stroke(state.pressed ? Color.accentColor : Color.clear, lineWidth: 3)
+                    if state.depth != nil {
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(Color.accentColor.opacity(0.28))
+                            .frame(height: rect.height * CGFloat(depth))
+                    } else if state.pressed {
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(Color.accentColor.opacity(0.28))
+                    }
                 }
+                .frame(width: rect.width, height: rect.height)
+                .position(x: rect.midX, y: rect.midY)
+                .modifier(ArtworkHelpAttachment(text: text))
             }
-            .frame(width: rect.width, height: rect.height)
-            .position(x: rect.midX, y: rect.midY)
-            .modifier(ArtworkHelpAttachment(text: text))
         }
     }
 

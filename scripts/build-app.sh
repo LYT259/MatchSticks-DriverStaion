@@ -288,11 +288,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <string>${SU_FEED_URL:-https://github.com/LYT259/MatchSticks-DriverStaion/releases/latest/download/appcast.xml}</string>
     <key>SUPublicEDKey</key>
     <string>${SU_PUBLIC_ED_KEY:-qQwltPD68k5anSzJBvRC+Z0xvUSfEvKbEarPKhFHyfA=}</string>
-    <!-- 诊断数据共享的上传地址（ADR-0011）：接收端 Worker 的 /v1/sessions，见
+    <!-- 诊断数据共享的上传地址（ADR-0011 / ADR-0013）：接收端的 /v1/sessions，多个地址用空格分隔、按顺序轮换。
+         第一个走 Cloudflare Pages（pages.dev 在国内不经代理也能连），第二个走 Workers（workers.dev 要代理），见
          services/diagnostics-worker/README.md。测试可用 MS_DIAGNOSTICS_ENDPOINT= 覆盖或留空（留空 = 不提供共享开关）；
          运行期应用还认 MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT。 -->
     <key>MSDiagnosticsEndpoint</key>
-    <string>${MS_DIAGNOSTICS_ENDPOINT-https://matchsticks-diagnostics.liuyutong259.workers.dev/v1/sessions}</string>
+    <string>${MS_DIAGNOSTICS_ENDPOINT-https://matchsticks-diagnostics.pages.dev/v1/sessions https://matchsticks-diagnostics.liuyutong259.workers.dev/v1/sessions}</string>
 </dict>
 </plist>
 PLIST
