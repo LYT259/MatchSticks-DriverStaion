@@ -12,6 +12,10 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "dev": "wrangler dev --local --port 8787",
     "deploy": "wrangler deploy",
+    "deploy:pages": "npm run bundle:pages && cd pages && wrangler pages deploy . --branch main",
+    "bundle:pages": "wrangler deploy --dry-run --outdir .pages-build && node -e \"fs.copyFileSync('.pages-build/index.js','pages/_worker.js')\"",
+    "secret:pages": "wrangler pages secret put ACCESS_KEY --project-name matchsticks-diagnostics",
+    "project:pages": "wrangler pages project create matchsticks-diagnostics --production-branch main",
     "db:create": "wrangler d1 create matchsticks-diagnostics",
     "db:init": "wrangler d1 execute matchsticks-diagnostics --remote --file=schema.sql --yes"
   },

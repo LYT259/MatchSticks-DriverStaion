@@ -1910,7 +1910,7 @@ final class DSModel {
         }
     }
     /// 上传地址配置了这个构建才有开关；没有时开关置灰并说明原因
-    var diagnosticsSharingAvailable: Bool { diagnosticsUploader?.endpoint != nil }
+    var diagnosticsSharingAvailable: Bool { diagnosticsUploader?.endpoints.isEmpty == false }
     var diagnosticsPendingCount: Int { diagnosticsUploader?.pendingCount ?? 0 }
     var diagnosticsUploadedCount: Int { diagnosticsUploader?.uploadedCount ?? 0 }
     /// 使能 / 失能瞬间的上下文：enabled 的 didSet 拿不到调用方参数，由触发路径在翻转前填写
@@ -1928,19 +1928,31 @@ final class DSModel {
         #endif
     }()
 
-    /// 上传地址：打包版读 Info.plist 的 MSDiagnosticsEndpoint（build-app.sh 写入）；
-    /// 测试可用 MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT 覆盖，
-    /// MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_UPLOAD=0 整体关闭上传。只认最新前缀。
-    static func diagnosticsEndpoint(environment: [String: String] = ProcessInfo.processInfo.environment,
-                                    bundle: Bundle = .main) -> URL? {
-        if environment["MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_UPLOAD"] == "0" { return nil }
+    /// 上传地址队列：打包版读 Info.plist 的 MSDiagnosticsEndpoint（build-app.sh 写入）；
+    /// 测试可用 MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT 覆盖；
+    /// 两处都可以给多个地址，用空格或逗号分隔。MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_UPLOAD=0 整体关闭上传。
+    /// 只认最新前缀。返回的顺序就是尝试顺序；不合法或重复的条目直接丢掉。
+    static func diagnosticsEndpoints(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                     bundle: Bundle = .main) -> [URL] {
+        if environment["MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_UPLOAD"] == "0" { return [] }
         let raw = environment["MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT"]
             ?? (bundle.object(forInfoDictionaryKey: "MSDiagnosticsEndpoint") as? String)
-        guard let raw, let url = URL(string: raw),
-              let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme), url.host != nil else {
-            return nil
+        guard let raw else { return [] }
+        var seen: Set<String> = []
+        var urls: [URL] = []
+        for piece in raw.split(whereSeparator: { $0.isWhitespace || $0 == "," }) {
+            guard let url = URL(string: String(piece)),
+                  let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme), url.host != nil,
+                  seen.insert(url.absoluteString).inserted else { continue }
+            urls.append(url)
         }
-        return url
+        return urls
+    }
+
+    /// 上传地址队列里的第一个；nil = 这个构建没有可用的上传地址。
+    static func diagnosticsEndpoint(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                    bundle: Bundle = .main) -> URL? {
+        diagnosticsEndpoints(environment: environment, bundle: bundle).first
     }
 
     /// E2E 专用（`MATCHSTICKS_DRIVER_STAION_E2E_DIAGNOSTICS_SHARING=1`）：AUTO_SIM 会话按设计不读持久化设置，
@@ -1956,7 +1968,7 @@ final class DSModel {
     /// 诊断记录启动：建目录、补上次异常退出的标记、清理过期文件、接控制环探针与系统通知，
     /// 并建好上传队列（共享开关打开时才会上传）。不启动控制环，测试可直接调用并指定目录与传输层。
     func startSessionRecording(directory sessionsDirectory: URL? = nil, outboxDirectory: URL? = nil,
-                               transport: (any DiagnosticsTransport)? = nil, endpoint: URL? = nil) {
+                               transport: (any DiagnosticsTransport)? = nil, endpoints: [URL]? = nil) {
         guard !SessionLogFormat.disabledByEnvironment() else { return }
         sessionRecorder.onDiagnostic = { [weak self] message in
             Task { @MainActor in
@@ -1970,7 +1982,7 @@ final class DSModel {
             Task { @MainActor in self?.diagnosticsUploader?.enqueue(sessionFile: url) }
         }
         client.tickObserver = { [sessionRecorder] trace in sessionRecorder.noteTick(trace) }
-        let uploader = DiagnosticsUploader(endpoint: endpoint ?? Self.diagnosticsEndpoint(),
+        let uploader = DiagnosticsUploader(endpoints: endpoints ?? Self.diagnosticsEndpoints(),
                                            outboxDirectory: outboxDirectory ?? appSupport().subdirectory("Outbox"),
                                            transport: transport ?? URLSessionDiagnosticsTransport())
         uploader.onEvent = { [weak self] event in

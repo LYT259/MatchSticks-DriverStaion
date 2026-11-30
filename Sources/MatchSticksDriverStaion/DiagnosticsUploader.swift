@@ -102,8 +102,10 @@ enum DiagnosticsPreparer {
 @Observable
 final class DiagnosticsUploader {
 
-    /// 上传地址；nil = 这个构建没配置（或被环境变量关掉），开关不可用。
-    let endpoint: URL?
+    /// 上传地址，按尝试顺序排列；空 = 这个构建没配置（或被环境变量关掉），开关不可用。
+    /// 每次失败后的下一次尝试换下一个地址（轮换）：第一个地址照顾没代理的国内队伍，
+    /// 后面的照顾另一种网络环境——哪个先成功算哪个。
+    let endpoints: [URL]
     private(set) var sharingEnabled = false
     /// 设置页的状态行读这两个
     private(set) var pendingCount = 0
@@ -123,8 +125,8 @@ final class DiagnosticsUploader {
     private var pathMonitor: NWPathMonitor?
     private var started = false
 
-    init(endpoint: URL?, outboxDirectory: URL, transport: any DiagnosticsTransport) {
-        self.endpoint = endpoint
+    init(endpoints: [URL], outboxDirectory: URL, transport: any DiagnosticsTransport) {
+        self.endpoints = endpoints
         self.outboxDirectory = outboxDirectory
         self.transport = transport
         stateURL = outboxDirectory.appendingPathComponent("queue.json")
@@ -153,7 +155,7 @@ final class DiagnosticsUploader {
     }
 
     func setSharing(_ enabled: Bool) {
-        if enabled, endpoint == nil { return }
+        if enabled, endpoints.isEmpty { return }
         sharingEnabled = enabled
         // 不论开关是开是关，都先读回上次的队列再动作：清空必须在读回之后，
         // 否则调用顺序一变，落盘的待发记录会在没看一眼的情况下被覆盖掉
@@ -185,7 +187,7 @@ final class DiagnosticsUploader {
 
     /// 一份记录收尾后调用。共享没开或地址没配时什么都不做（记录本身仍留在本地）。
     func enqueue(sessionFile: URL) {
-        guard sharingEnabled, endpoint != nil else { return }
+        guard sharingEnabled, !endpoints.isEmpty else { return }
         let outboxDirectory = outboxDirectory
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let prepared = DiagnosticsPreparer.prepare(sessionFile: sessionFile, outboxDirectory: outboxDirectory)
@@ -206,7 +208,7 @@ final class DiagnosticsUploader {
     func pump() {
         retryTimer?.invalidate()
         retryTimer = nil
-        guard sharingEnabled, endpoint != nil else { return }
+        guard sharingEnabled, !endpoints.isEmpty else { return }
         guard inFlight == nil else { return }
         guard mayUpload() else { return }
         while let item = DiagnosticsQueue.nextDue(in: state, now: clock()) {
@@ -217,7 +219,8 @@ final class DiagnosticsUploader {
                 refreshCounts()
                 continue
             }
-            var request = URLRequest(url: endpoint!)
+            // 这份记录已经失败过 item.attempts 次：第 n 次尝试用第 n 个地址，到头再绕回
+            var request = URLRequest(url: endpoints[item.attempts % endpoints.count])
             request.httpMethod = "POST"
             request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             inFlight = (item.id, transport.send(request, body: body) { [weak self] result in
