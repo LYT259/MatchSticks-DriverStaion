@@ -18,8 +18,8 @@ let waitMs = args.count > 6 ? Int(args[6]) ?? 450 : 450
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-// Pin to the built-in (Retina) display so the backing scale is 2, like the Tauri reference window.
-let screen = NSScreen.screens.min(by: { $0.frame.minY < $1.frame.minY }) ?? NSScreen.main!
+// Put the window on a Retina screen so the backing scale is 2, like the Tauri reference window (built-in display).
+let screen = NSScreen.screens.max(by: { $0.backingScaleFactor < $1.backingScaleFactor }) ?? NSScreen.main!
 let size = NSSize(width: 1100, height: 720)
 let window = NSWindow(contentRect: NSRect(origin: screen.frame.origin, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
 window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
@@ -40,6 +40,10 @@ func finish() {
     webview.takeSnapshot(with: nil) { snapshot, _ in
         guard let snapshot, let tiff = snapshot.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
               let png = rep.representation(using: .png, properties: [:]) else { print("snapshot failed"); exit(1) }
+        guard rep.pixelsWide == 2200, rep.pixelsHigh == 1440 else {
+            print("snapshot is \(rep.pixelsWide)x\(rep.pixelsHigh), expected 2200x1440 (no 2x display available: \(screen.localizedName), scale \(screen.backingScaleFactor))")
+            exit(1)
+        }
         do { try png.write(to: out) } catch { print("cannot write \(out.path): \(error)"); exit(1) }
         print("wrote \(out.path) \(rep.pixelsWide)x\(rep.pixelsHigh)")
         exit(0)

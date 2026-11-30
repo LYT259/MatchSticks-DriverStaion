@@ -10,7 +10,7 @@ export const REFERENCE_TEAM: Record<ReferenceState, number> = {
 };
 
 export function referenceStatus(state: ReferenceState): CoreStatus {
-  const base: CoreStatus = { ...idleStatus, commState: "connected", host: "10.12.34.2", batteryVoltage: 12.42,
+  const base: CoreStatus = { ...idleStatus, team: 1234, commState: "connected", host: "10.12.34.2", batteryVoltage: 12.42,
     robot: { hasRobotCode: true, isRoboRIO: true, teleopMode: true, disabled: true } };
   switch (state) {
     case "disconnected": return idleStatus;
