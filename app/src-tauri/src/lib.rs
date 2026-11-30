@@ -22,6 +22,7 @@ pub fn run() {
         .setup(|app| {
             core::spawn_pump(app.handle().clone());
             core::spawn_smoke(app.handle().clone());
+            core::spawn_reference(app.handle().clone());
             Ok(())
         })
         .run(tauri::generate_context!())

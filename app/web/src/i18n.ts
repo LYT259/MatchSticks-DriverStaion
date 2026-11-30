@@ -94,9 +94,13 @@ const en: Record<string, string> = {
   "仅供练习与测试使用，第三方 Driver Station 不用于正式比赛。": "Practice and testing only; third-party driver stations are not for official competitions.",
 };
 
-const chinese = typeof navigator !== "undefined" && /^zh\b/i.test(navigator.language);
+let forcedChinese: boolean | null = null;
+const systemChinese = typeof navigator !== "undefined" && /^zh\b/i.test(navigator.language);
+/** Reference mode pins the language so captures match the SwiftUI reference set. */
+export function forceLanguage(lang: "zh" | "en" | null): void { forcedChinese = lang === null ? null : lang === "zh"; }
 
 export function t(source: string): string {
+  const chinese = forcedChinese ?? systemChinese;
   if (chinese) return source;
   return en[source] ?? source;
 }

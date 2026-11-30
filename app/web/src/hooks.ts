@@ -8,7 +8,7 @@ export const idleStatus: CoreStatus = {
   rttMillis: null, txCount: null, rxCount: null, batteryVoltage: null, ramUsedBytes: null,
   ramTotalBytes: null, diskFreeBytes: null, watchdogFed: null, cpuCores: [],
   canUtilizationPercent: null, canBusOffCount: null, canTxFullCount: null, robot: {}, opModes: [],
-  joystickCount: 0, logs: [], logSeq: 0,
+  joystickCount: 0, practice: { active: false, phase: "idle", phaseName: "", remaining: 0, progress: 0 }, events: [], logs: [], logSeq: 0,
 };
 
 export function useCoreStatus(): CoreStatus {

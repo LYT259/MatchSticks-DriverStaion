@@ -153,3 +153,60 @@ pub fn spawn_smoke(app: AppHandle) {
         std::process::exit(if failed == 0 { 0 } else { 1 });
     }).ok();
 }
+
+/// Pixel-parity capture mode (`MDS_REFERENCE=<outDir>`): borderless window pinned at the built-in
+/// display origin, then for every page × state × appearance drive the front end and capture the window
+/// region with `screencapture -R`. Writes `<outDir>/.done` and exits. Compare against
+/// `test-ui.sh --ui-reference` output with the same file names.
+pub fn spawn_reference(app: AppHandle) {
+    let Ok(out_dir) = std::env::var("MDS_REFERENCE") else { return };
+    std::thread::Builder::new().name("ds-reference".into()).spawn(move || {
+        use tauri::{Manager, PhysicalPosition, Theme};
+        let Some(window) = app.get_webview_window("main") else { eprintln!("MDS_REFERENCE: no main window"); std::process::exit(2) };
+        let _ = window.set_decorations(false);
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_size(tauri::LogicalSize::new(1100.0, 720.0));
+        // Pin to the built-in display (the topmost monitor in the arrangement; the external Dell sits at the
+        // primary origin) — GUI checks stay on the built-in screen per AGENTS.md.
+        if let Ok(monitors) = window.available_monitors() {
+            if let Some(built_in) = monitors.iter().min_by_key(|m| (m.position().y, m.position().x)) {
+                let origin = built_in.position();
+                let _ = window.set_position(PhysicalPosition::new(origin.x, origin.y));
+            }
+        }
+        let _ = window.show();
+        let _ = window.set_focus();
+        std::thread::sleep(Duration::from_millis(600));
+        // Reload with ?reference=1 so the front end mounts in reference mode (dev and bundled URLs alike).
+        let _ = window.eval("window.location.href = window.location.origin + window.location.pathname + '?reference=1'");
+        std::thread::sleep(Duration::from_millis(2500));
+        let pages = ["operation", "setup", "joysticks", "mac", "robot", "camera", "messages", "permissions", "settings"];
+        let states = ["disconnected", "connected", "enabled", "estop", "practice"];
+        let mut captured = 0usize;
+        for state in states {
+            for page in pages {
+                for (appearance, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+                    let _ = window.set_theme(Some(theme));
+                    let _ = window.eval(&format!("window.__msdsReference && window.__msdsReference.render('{page}', '{state}')"));
+                    std::thread::sleep(Duration::from_millis(450));
+                    let Ok(pos) = window.outer_position() else { continue };
+                    let Ok(size) = window.outer_size() else { continue };
+                    let scale = window.scale_factor().unwrap_or(1.0);
+                    let x = pos.x as f64 / scale; let y = pos.y as f64 / scale;
+                    let w = size.width as f64 / scale; let h = size.height as f64 / scale;
+                    let path = std::path::Path::new(&out_dir).join(format!("{page}-{state}-{appearance}@2x.png"));
+                    let status = std::process::Command::new("screencapture")
+                        .args(["-x", "-R", &format!("{x},{y},{w},{h}"), &path.to_string_lossy()])
+                        .status();
+                    match status {
+                        Ok(s) if s.success() => captured += 1,
+                        _ => eprintln!("MDS_REFERENCE: screencapture failed for {}", path.display()),
+                    }
+                }
+            }
+        }
+        eprintln!("MDS_REFERENCE: captured {captured} images → {out_dir}");
+        let _ = std::fs::write(std::path::Path::new(&out_dir).join(".done"), format!("{captured}\n"));
+        std::process::exit(0);
+    }).ok();
+}

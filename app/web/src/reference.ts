@@ -1,0 +1,31 @@
+// Reference fixtures for pixel-parity acceptance: the same model states as
+// Tests/MatchSticksDriverStaionUITests/UiReferenceSnapshots.swift, expressed as CoreStatus.
+import type { CoreStatus } from "./core";
+import { idleStatus } from "./hooks";
+
+export type ReferenceState = "disconnected" | "connected" | "enabled" | "estop" | "practice";
+
+export const REFERENCE_TEAM: Record<ReferenceState, number> = {
+  disconnected: 0, connected: 1234, enabled: 1234, estop: 1234, practice: 1234,
+};
+
+export function referenceStatus(state: ReferenceState): CoreStatus {
+  const base: CoreStatus = { ...idleStatus, commState: "connected", host: "10.12.34.2", batteryVoltage: 12.42,
+    robot: { hasRobotCode: true, isRoboRIO: true, teleopMode: true, disabled: true } };
+  switch (state) {
+    case "disconnected": return idleStatus;
+    case "connected": return base;
+    case "enabled": return { ...base, batteryVoltage: 12.31, enabled: true, robot: { ...base.robot, enabled: true, disabled: false } };
+    case "estop": return { ...base, batteryVoltage: 12.31, estopLatched: true, robot: { ...base.robot, estop: true } };
+    case "practice": return { ...base, batteryVoltage: 12.2, enabled: true, robot: { ...base.robot, enabled: true, disabled: false },
+      practice: { active: true, phase: "teleoperated", phaseName: "遥控阶段", remaining: 63.4, progress: 0.6 } };
+  }
+}
+
+export function isReferenceMode(): boolean {
+  return new URLSearchParams(window.location.search).get("reference") === "1";
+}
+
+export function referenceLanguage(): "zh" | "en" {
+  return new URLSearchParams(window.location.search).get("lang") === "en" ? "en" : "zh";
+}

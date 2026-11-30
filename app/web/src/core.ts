@@ -43,6 +43,8 @@ export interface CoreStatus {
   robot: RobotFlags;
   opModes: Record<string, string>[];
   joystickCount: number;
+  practice: { active: boolean; phase: string; phaseName: string; remaining: number; progress: number };
+  events: { seq: number; kind: string; value: string }[];
   logs: string[];
   logSeq: number;
 }
