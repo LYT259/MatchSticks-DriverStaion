@@ -66,6 +66,14 @@ struct UIStateTests {
             exit(failures.isEmpty ? 0 : 1)
         }
 
+        // 只跑按键反馈这一组：出图窗口全在屏幕外，合盖外接时也可以用它出前后对照图。
+        if CommandLine.arguments.contains("--key-feedback-only") {
+            gamepadKeyFeedbackTests(check)
+            print("MatchSticks Driver Station key feedback state: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
         if CommandLine.arguments.contains("--first-ds-only") {
             firstDriverStationTests(check)
             print("MatchSticks Driver Station FIRST DS replica state: \(checks) checks, \(failures.count) failures")

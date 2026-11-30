@@ -8,8 +8,8 @@ import AppKit
 //  * trace: where a key reads clearly darker or lighter than the shell, its pixels are taken
 //    directly and enclosed lighter areas (a printed logo, a highlight) are filled in;
 //  * disc: a round key is located by the dark gap around it (48 rays, least-squares circle).
-// The outline of the result is traced through pixel corners and simplified. Re-run after
-// replacing an artwork:
+// The outline of the result is traced through pixel corners, resampled every pixel, smoothed and
+// simplified. Re-run after replacing an artwork:
 //
 //   swift scripts/calibrate-gamepad-keys.swift [--review <dir>] [--only <skin>]
 //
@@ -297,6 +297,39 @@ func outline(_ region: Set<Int>, _ bitmap: Bitmap) -> [CGPoint] {
     return points
 }
 
+/// A vertex every pixel along a closed loop. An outline traced through pixel corners has a vertex
+/// at every step of a staircase but only the two ends of a straight edge, and a smoothing that
+/// weighs by vertex would pull those ends a long way inward.
+func resampled(_ points: [CGPoint]) -> [CGPoint] {
+    guard points.count > 2 else { return points }
+    var result = [CGPoint]()
+    for index in points.indices {
+        let a = points[index], b = points[(index + 1) % points.count]
+        let steps = max(1, Int(hypot(b.x - a.x, b.y - a.y).rounded()))
+        for step in 0..<steps {
+            let t = Double(step) / Double(steps)
+            result.append(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+        }
+    }
+    return result
+}
+
+/// A traced outline is a staircase on every slanted edge. Three binomial passes (1-2-1) on a loop
+/// resampled every pixel iron it out; a real corner loses about a pixel, which the rounded key faces
+/// do not miss. Applied before simplifying, so that a straight edge collapses to two points instead
+/// of keeping every step.
+func smoothed(_ points: [CGPoint]) -> [CGPoint] {
+    guard points.count > 6 else { return points }
+    var current = points
+    for _ in 0..<3 {
+        current = current.indices.map { index in
+            let a = current[(index + current.count - 1) % current.count], b = current[index], c = current[(index + 1) % current.count]
+            return CGPoint(x: (a.x + 2 * b.x + c.x) / 4, y: (a.y + 2 * b.y + c.y) / 4)
+        }
+    }
+    return current
+}
+
 /// Ramer–Douglas–Peucker on a closed loop.
 func simplified(_ points: [CGPoint], epsilon: Double) -> [CGPoint] {
     guard points.count > 4 else { return points }
@@ -332,7 +365,7 @@ func polygon(_ name: String, _ region: Set<Int>?, _ bitmap: Bitmap, epsilon: Dou
         print("!! \(name): nothing measured")
         return []
     }
-    let points = simplified(outline(region, bitmap), epsilon: epsilon)
+    let points = simplified(smoothed(resampled(outline(region, bitmap))), epsilon: epsilon)
     report(name, region, bitmap, points)
     return points
 }
@@ -475,8 +508,11 @@ func rays(_ bitmap: Bitmap, _ name: String, centre: CGPoint, count: Int = 48, ma
         }
         radii.append(edge)
     }
-    // One rounding pass so a single stray sample cannot put a spike on the outline.
-    let rounded = radii.indices.map { (radii[($0 + radii.count - 1) % radii.count] + radii[$0] * 2 + radii[($0 + 1) % radii.count]) / 4 }
+    // Rounding so a single stray sample cannot put a spike on the outline.
+    var rounded = radii
+    for _ in 0..<3 {
+        rounded = rounded.indices.map { (rounded[($0 + rounded.count - 1) % rounded.count] + rounded[$0] * 2 + rounded[($0 + 1) % rounded.count]) / 4 }
+    }
     let points = rounded.enumerated().map { step, radius in
         let angle = Double(step) * 2 * Double.pi / Double(count)
         return CGPoint(x: centre.x + radius * cos(angle), y: centre.y + radius * sin(angle))
@@ -673,7 +709,14 @@ if only == nil || only == "direwolf4" {
         // The diagonal on the right arm is real: the lit bevel between the centre and the shoulder.
         let pieces = cross.map { arms(b, $0) }
         for (name, part) in [("up", pieces?.up), ("down", pieces?.down), ("left", pieces?.left), ("right", pieces?.right)] {
-            all.append(polygon("direwolf4 dpad \(name)", part, b, epsilon: 0.9))
+            var shape = polygon("direwolf4 dpad \(name)", part, b, epsilon: 0.9)
+            // The lit bevel cuts the right arm's face diagonally. The darker triangle between the bevel
+            // and the hub is the same key, so the arm is closed along the hub's top-right corner instead
+            // of along the bevel (the traced piece starts on the top edge and ends on the bottom edge).
+            if name == "right", shape.count > 3 {
+                shape.insert(CGPoint(x: 202, y: 153), at: 0)
+            }
+            all.append(shape)
         }
         for (name, seed) in [("back", CGPoint(x: 205, y: 84)), ("start", CGPoint(x: 281, y: 86))] {
             if let fit = pill("direwolf4 \(name)", grown(b, seed: seed, window: CGRect(x: seed.x - 24, y: seed.y - 22, width: 48, height: 44), tolerance: 0.035, line: 1), b) {
@@ -750,7 +793,12 @@ if only == nil || only == "dualsense" {
         all.append(rays(b, "dualsense guide (PS button)", centre: CGPoint(x: 596, y: 458), maxRadius: 34, inside: { $0 > 0.15 }, epsilon: 0.8))
         all.append(polygon("dualsense guide (PS button)", traced(b, seed: CGPoint(x: 595, y: 458), window: CGRect(x: 560, y: 444, width: 70, height: 26),
                                                                  isKey: opaque(b) { $0 > 0.15 }), b, epsilon: 0.8))
-        all.append(polygon("dualsense touchpad", grown(b, seed: CGPoint(x: 590, y: 150), window: CGRect(x: 356, y: 24, width: 470, height: 262), tolerance: 0.030, line: 1), b, epsilon: 1.5))
+        if let pad = grown(b, seed: CGPoint(x: 590, y: 150), window: CGRect(x: 356, y: 24, width: 470, height: 262), tolerance: 0.030, line: 1) {
+            // The dark edge between the touchpad and the light bar beside it only starts at (368, 47), so
+            // the flood steps over its top end into the light bar. Cut the region along that line.
+            let edge = pad.filter { Double($0 % b.width) + 1.04 * (Double($0 / b.width) - 47) >= 368 }
+            all.append(polygon("dualsense touchpad", edge, b, epsilon: 1.5))
+        }
         all.append(polygon("dualsense trigger L", traced(b, seed: CGPoint(x: 235, y: 38), window: CGRect(x: 156, y: 12, width: 162, height: 62),
                                                           isKey: opaque(b) { $0 < 0.3 }), b, epsilon: 1.2))
         all.append(polygon("dualsense trigger R", traced(b, seed: CGPoint(x: 958, y: 38), window: CGRect(x: 874, y: 12, width: 162, height: 62),
