@@ -149,7 +149,7 @@ jobs:
           if errorlevel 1 exit 1
           echo SDKROOT=%SDKROOT%
           rem -static-msvcrt：把 MSVC 运行库（vcruntime / msvcp）静态链进 DLL——全新 Windows 没有 MSVCP140.dll（2026-11-30 虚拟机实测 System Error）
-          swift build -c release --product DSCoreFFI -Xswiftc -static-stdlib -Xfrontend -static-msvcrt
+          swift build -c release --product DSCoreFFI -Xswiftc -static-stdlib -Xswiftc -Xfrontend -Xswiftc -static-msvcrt
           if errorlevel 1 (echo DSCoreFFI build failed & exit 1)
           if not exist .build\release\DSCoreFFI.dll (echo DSCoreFFI.dll missing & exit 1)
           dir .build\release\DSCoreFFI.dll
