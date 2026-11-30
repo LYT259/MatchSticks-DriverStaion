@@ -99,6 +99,17 @@ const systemChinese = typeof navigator !== "undefined" && /^zh\b/i.test(navigato
 /** Reference mode pins the language so captures match the SwiftUI reference set. */
 export function forceLanguage(lang: "zh" | "en" | null): void { forcedChinese = lang === null ? null : lang === "zh"; }
 
+export function isChinese(): boolean { return forcedChinese ?? systemChinese; }
+
+/** 页面语言：决定 WebKit 给汉字等选哪个回退字体（与 SwiftUI 的中文界面一致，用简体中文字体）。 */
+export function applyDocumentLanguage(): void {
+  if (typeof document !== "undefined") document.documentElement.lang = isChinese() ? "zh-Hans" : "en";
+}
+
+export function hasCJK(text: string): boolean {
+  return /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]/.test(text);
+}
+
 export function t(source: string): string {
   const chinese = forcedChinese ?? systemChinese;
   if (chinese) return source;

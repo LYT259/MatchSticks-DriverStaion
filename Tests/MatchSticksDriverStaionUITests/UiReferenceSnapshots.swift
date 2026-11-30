@@ -86,6 +86,10 @@ enum UiReferenceSnapshots {
                     RunLoop.main.run(until: Date().addingTimeInterval(0.05))
                     hosting.layoutSubtreeIfNeeded()
                     let name = "\(page.id)-\(state.name)-\(appearance == .light ? "light" : "dark")@2x.png"
+                    // UI_REFERENCE_FILTER=<前缀>：只渲染名字以此开头的截图（调试单张用）。
+                    if let filter = ProcessInfo.processInfo.environment["UI_REFERENCE_FILTER"], !name.hasPrefix(filter) {
+                        window.close(); continue
+                    }
                     guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
                         failed.append("\(name): no bitmap rep"); window.close(); continue
                     }

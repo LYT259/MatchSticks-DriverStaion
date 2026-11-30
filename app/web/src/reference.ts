@@ -29,3 +29,8 @@ export function isReferenceMode(): boolean {
 export function referenceLanguage(): "zh" | "en" {
   return new URLSearchParams(window.location.search).get("lang") === "en" ? "en" : "zh";
 }
+
+/** The shell passes the real system appearance (before it overrides the window theme for captures). */
+export function referenceSystemDark(): boolean {
+  return new URLSearchParams(window.location.search).get("system") === "dark";
+}

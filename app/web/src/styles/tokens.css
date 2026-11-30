@@ -1,5 +1,5 @@
 /* Design tokens — one-to-one port of DSTheme (Sources/MatchSticksDriverStaion/Views/DSStyle.swift).
-   Light values in :root, dark values under prefers-color-scheme. */
+   Light values in :root, dark values under prefers-color-scheme (WKWebView follows the window appearance). */
 :root {
   color-scheme: light dark;
   --canvas: #f4f4f6;
@@ -22,40 +22,56 @@
   --danger: #ff3b30;
   --alliance-blue: var(--accent);
   --alliance-red: var(--danger);
+  /* AppKit separatorColor (Divider) */
+  --separator: #ceced1;
+  --separator-inset: #ccccce;
+  --label-secondary: #79797a;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --canvas: #19191b;
-    --surface: #232326;
-    --sidebar: #212124;
-    --card: #2b2b2f;
-    --button: #323237;
-    --button-hover: #3c3c42;
-    --hover: #303035;
-    --line: #37373b;
-    --text-primary: #ededf0;
-    --text-secondary: #a1a1aa;
-    --accent: #0a84ff;
-    --accent-dim: rgba(10, 132, 255, 0.18);
-    --segment-track: #19191c;
-    --segment-selected: #45454b;
-    --focus-ring: #64acff;
-    --success: #30d158;
-    --warning: #ff9f0a;
-    --danger: #ff453a;
+  color-scheme: dark;
+  --canvas: #19191b;
+  --surface: #232326;
+  --sidebar: #212124;
+  --card: #2b2b2f;
+  --button: #323237;
+  --button-hover: #3c3c42;
+  --hover: #303035;
+  --line: #37373b;
+  --text-primary: #ededf0;
+  --text-secondary: #a1a1aa;
+  --accent: #0a84ff;
+  --accent-dim: rgba(10, 132, 255, 0.18);
+  --segment-track: #19191c;
+  --segment-selected: #45454b;
+  --focus-ring: #64acff;
+  --success: #30d158;
+  --warning: #ff9f0a;
+  --danger: #ff453a;
+  --separator: #3f3f41;
+  --separator-inset: #464649;
+  --label-secondary: #9b9b9c;
   }
 }
 
-/* Typography and geometry shared with the SwiftUI app: 13px base, 10px panel radius, 7px control radius. */
+/* Typography: 13px base like the SwiftUI app. Line heights are SwiftUI's for each point size. */
 :root {
-  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", Roboto, "Helvetica Neue", Arial, "Noto Sans CJK SC", sans-serif;
+  --font-rounded: ui-rounded, -apple-system, BlinkMacSystemFont, "SF Pro Rounded", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", Roboto, "Noto Sans CJK SC", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "Microsoft YaHei UI", "Noto Sans Mono CJK SC", monospace;
+  --lh10: 12px;
+  --lh11: 14px;
+  --lh12: 15px;
+  --lh13: 16px;
+  --lh14: 17px;
+  --lh15: 18px;
+  --lh16: 20px;
+  --lh17: 21px;
+  --lh19: 23px;
+  --lh20: 25px;
+  --lh22: 26px;
   --radius-panel: 10px;
   --radius-control: 7px;
-  --radius-chip: 6px;
-  --sidebar-width: 196px;
-  --pad-page: 24px;
-  --gap-panel: 18px;
 }
 
 * { box-sizing: border-box; }
@@ -63,14 +79,26 @@ html, body, #root { height: 100%; margin: 0; }
 body {
   font-family: var(--font-ui);
   font-size: 13px;
-  line-height: 1.35;
+  line-height: var(--lh13);
   color: var(--text-primary);
   background: var(--canvas);
-  -webkit-font-smoothing: antialiased;
+  /* No -webkit-font-smoothing override: the default matches SwiftUI's text rasterization pixel for pixel. */
   -webkit-user-select: none;
   user-select: none;
+  overflow: hidden;
 }
-button, input, select { font: inherit; color: inherit; }
-button { cursor: pointer; }
-button:disabled { cursor: default; }
-:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+button, input, select, textarea { font: inherit; color: inherit; margin: 0; }
+/* macOS buttons keep the arrow cursor, like SwiftUI's plain / custom button styles. */
+button { cursor: default; }
+:focus { outline: none; }
+.sym {
+  display: inline-block;
+  flex: none;
+  background-color: currentColor;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+}

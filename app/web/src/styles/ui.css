@@ -1,169 +1,186 @@
-/* Panels, buttons and segmented controls — port of DSPanel / DSActionStyle / DSSegmentedControl. */
-.panel {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-panel);
-  padding: 16px 18px;
-  min-width: 0;
-}
-.panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
-.panel-title { font-size: 15px; font-weight: 600; margin: 0; }
-.panel-subtitle { font-size: 12px; color: var(--text-secondary); margin: 2px 0 0; }
-.panel-note { font-size: 12px; color: var(--text-secondary); }
+/* Shell (RootView), status bar, safety bar and the shared control primitives — ported from
+   DSStyle.swift / DSControls.swift / DSStatusBar.swift. Geometry is in logical points and follows
+   the SwiftUI layout exactly (verified against the reference snapshots). */
 
+/* ---------- text helpers ----------
+   One class per point size: SwiftUI's line height for that size, plus the sub-point baseline nudge that
+   puts WebKit's (pixel-rounded) baseline exactly where SwiftUI draws it. Verified against the reference
+   snapshots: 11px, 14px and 22px need no nudge; 10/12/16px sit 0.5–1px low without one. */
+.secondary { color: var(--text-secondary); }
+.fs10 { font-size: 10px; line-height: var(--lh10); position: relative; top: -1px; }
+.fs11 { font-size: 11px; line-height: var(--lh11); }
+.fs12 { font-size: 12px; line-height: var(--lh12); }
+.fs13 { font-size: 13px; line-height: var(--lh13); }
+.fs14 { font-size: 14px; line-height: var(--lh14); }
+.fs15 { font-size: 15px; line-height: var(--lh15); }
+.fs16 { font-size: 16px; line-height: var(--lh16); }
+.fs19 { font-size: 19px; line-height: var(--lh19); position: relative; top: -0.5px; }
+.fs22 { font-size: 22px; line-height: var(--lh22); }
+.w-medium { font-weight: 500; }
+.w-semibold { font-weight: 600; }
+.tabular { font-variant-numeric: tabular-nums; }
+.mono { font-family: var(--font-mono); }
+
+/* ---------- app shell ---------- */
+.shell { display: flex; height: 100%; }
+
+.sidebar {
+  width: 197px; /* 196pt content + the 1pt divider on its right edge, as in RootView */
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  padding: 0 10px;
+  background: var(--sidebar);
+  border-right: 1px solid var(--separator);
+}
+.brand { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 46px 22px 32px; }
+.brand-icon { width: 56px; height: 56px; display: block; }
+.brand-title {
+  margin: 0; align-self: stretch; text-align: center; position: relative; top: -0.5px;
+  font-family: var(--font-rounded); font-weight: 600; font-size: 16px; line-height: 19px;
+  color: var(--text-primary);
+}
+.nav-group { display: flex; flex-direction: column; align-items: stretch; gap: 5px; }
+.nav-group + .nav-group { margin-top: 22px; }
+.nav-group-title {
+  margin: 0 0 5px; padding-left: 12px;
+  font-size: 11px; line-height: var(--lh11); font-weight: 600; color: var(--text-secondary);
+}
+.nav-row {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 8px 12px; border: 0; border-radius: 7px; background: transparent;
+  color: var(--text-primary); text-align: left; white-space: nowrap;
+  font-size: 12px; font-weight: 500;
+}
+/* Row height is content-driven like SwiftUI: 16 + max(symbol height, text line height). */
+.nav-row > span:last-child { line-height: 15px; }
+.nav-row[aria-current="page"] { background: var(--accent-dim); color: var(--accent); font-weight: 600; }
+.nav-icon { width: 20px; flex: none; display: flex; align-items: center; justify-content: center; line-height: 0; }
+.sidebar-spacer { flex: 1 1 0; min-height: 24px; }
+.sidebar-bottom { display: flex; flex-direction: column; align-items: stretch; gap: 5px; }
+.sidebar-divider { height: 1px; flex: none; background: var(--separator-inset); margin: 16px 10px; }
+.team {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 5px; padding: 0 12px 22px; position: relative;
+  font-size: 12px; line-height: var(--lh12); font-weight: 600; font-variant-numeric: tabular-nums;
+}
+.team > span { position: relative; top: -1px; }
+.team small { font-size: 10px; line-height: var(--lh10); font-weight: 400; color: var(--text-secondary); position: relative; top: -1px; }
+
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--canvas); }
+.page-head { padding: 20px 24px 16px; flex: none; }
+.page-head h1 { margin: 0; font-size: 22px; line-height: var(--lh22); font-weight: 600; color: var(--text-primary); }
+/* The system UI PingFang (what SwiftUI falls back to) advances 0.952em at ≥20pt; browsers use the 1em
+   family. Tighten CJK titles by the same amount so glyph positions line up. */
+.cjk-tight { letter-spacing: -1.05px; }
+
+/* ---------- status bar (DSStatusBar) ---------- */
+.status-bar {
+  flex: none; display: flex; align-items: center; gap: 18px;
+  margin: 0 24px 16px; padding: 15px 18.5px 15px 18px; height: 74px;
+  background: var(--sidebar); border-radius: var(--radius-panel);
+}
+/* SwiftUI's strokeBorder draws inside the frame without moving the content: same here (no layout border). */
+.hairline { box-shadow: inset 0 0 0 1px var(--line); }
+.robot-status { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 170px; }
+.status-label { display: flex; align-items: center; gap: 7.5px; font-size: 14px; line-height: var(--lh14); font-weight: 600; }
+.tone-danger { color: var(--danger); }
+.tone-warning { color: var(--warning); }
+.tone-success { color: var(--success); }
+.tone-secondary { color: var(--text-secondary); }
+.tone-primary { color: var(--text-primary); }
+.status-items { display: flex; align-items: center; gap: 2px; margin-left: auto; }
+.status-item {
+  display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 4px 6px;
+  border: 0; border-radius: 6px; background: transparent;
+  font-size: 11px; line-height: var(--lh11); color: var(--text-secondary);
+}
+button.status-item:hover { background: var(--hover); }
+.status-item-icon { display: flex; align-items: center; justify-content: center; }
+.status-item-icon.on { color: var(--success); }
+.status-item-icon.off { color: var(--text-secondary); }
+.status-divider { width: 1px; height: 30px; flex: none; background: var(--separator); }
+.battery { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; }
+.battery-value.tone-secondary { color: var(--label-secondary); }
+
+/* ---------- page frame ---------- */
+.main-content { flex: 1 1 0; min-height: 0; overflow: auto; position: relative; }
+.main-divider { height: 1px; flex: none; background: var(--separator); }
+
+/* ---------- safety bar (SafetyControlBar) ---------- */
+.safety { flex: none; display: flex; flex-direction: column; align-items: stretch; gap: 12px; padding: 16px 24px; background: var(--sidebar); }
+.safety-row { display: flex; align-items: center; gap: 12px; }
+.safety-spacer { flex: 1 1 0; min-width: 8px; }
+.elapsed { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; min-width: 110px; }
+.elapsed-value { font-size: 15px; line-height: var(--lh15); font-weight: 600; font-variant-numeric: tabular-nums; }
+.safety-divider { width: 1px; height: 36px; flex: none; background: var(--separator); margin: 0 3px; }
+.safety-explain { display: flex; align-items: center; gap: 10px; font-size: 12px; line-height: var(--lh12); color: var(--text-secondary); }
+.safety-explain > span:first-child { flex: 1 1 0; min-width: 0; }
+
+/* ---------- buttons ---------- */
+/* DSActionStyle: label in 12/medium, 11×5 padding, min height 30, 7px radius. */
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 7px;
-  min-height: 30px; padding: 0 14px;
-  border: 1px solid var(--line); border-radius: var(--radius-control);
-  background: var(--button); color: var(--text-primary);
+  min-height: 30px; padding: 5px 11px; flex: none;
+  border-radius: var(--radius-control); background: var(--button);
+  color: var(--text-primary); font-size: 12px; line-height: var(--lh12); font-weight: 500; white-space: nowrap;
 }
+.btn:not(.tinted) { box-shadow: inset 0 0 0 1px var(--line); }
 .btn:hover:not(:disabled) { background: var(--button-hover); }
-.btn:active:not(:disabled) { background: color-mix(in srgb, var(--text-primary) 12%, transparent); }
-.btn:disabled { opacity: 0.45; }
-.btn.tinted { background: var(--button); }
-.btn.prominent { background: var(--accent); border-color: transparent; color: #fff; font-weight: 600; }
-.btn.prominent.success { background: var(--success); }
-.btn.prominent.danger { background: var(--danger); }
+.btn:active:not(:disabled) { background: color-mix(in srgb, var(--text-primary) 12%, var(--button-hover)); }
+.btn:disabled { opacity: 0.4; }
+.btn.tinted { border-color: transparent; color: #fff; }
+.btn.tinted.success { background: var(--success); }
+.btn.tinted.danger { background: var(--danger); }
 
-/* Segmented control (DSSegmentedControl): track with a selected pill tinted by `--seg-color`. */
+/* Safety control: symbol 17/semibold + (title 14/semibold, hint 10/medium mono), label ≥ 92×34. */
+.control {
+  display: inline-flex; align-items: center; justify-content: flex-start; gap: 9px;
+  padding: 5px 11px; flex: none; border: 0; border-radius: var(--radius-control); min-width: 114px;
+  color: #fff; font-size: 12px; line-height: var(--lh12); font-weight: 500; text-align: left; white-space: nowrap;
+}
+.control:hover:not(:disabled) { filter: brightness(1); }
+.control:disabled { opacity: 0.4; }
+.control.success { background: var(--success); }
+.control:not(.success):not(.danger) { background: var(--button); color: var(--text-primary); box-shadow: inset 0 0 0 1px var(--line); }
+.control:not(.success):not(.danger):hover:not(:disabled) { background: var(--button-hover); }
+.control.danger { background: var(--danger); }
+.control-icon { display: flex; align-items: center; justify-content: center; flex: none; }
+.control-text { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; min-height: 34px; justify-content: center; }
+.control-title { font-size: 14px; line-height: var(--lh14); font-weight: 600; position: relative; top: -0.5px; }
+.control-hint.fs10 { top: 0; }
+.control-hint { font-family: var(--font-mono); font-size: 10px; line-height: 12px; font-weight: 500; position: relative; top: -0.5px; }
+
+/* ---------- panels (DSPanel) ---------- */
+.panel {
+  display: flex; flex-direction: column; align-items: stretch; gap: 14px; padding: 16px;
+  background: var(--surface); border-radius: var(--radius-panel);
+  min-width: 0;
+}
+.panel-title-row { display: flex; align-items: center; gap: 12px; }
+.panel-title { margin: 0; font-size: 13px; line-height: var(--lh13); font-weight: 600; color: var(--text-primary); }
+.panel-subtitle { margin: 0; font-size: 12px; line-height: var(--lh12); color: var(--text-secondary); }
+.panel-heading { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.panel-heading + .panel-title-row { flex: 1 1 0; }
+
+/* ---------- segmented control (DSSegmentedControl) ---------- */
 .seg {
-  display: inline-flex; padding: 2px; gap: 2px;
+  display: flex; align-items: stretch; gap: 2px; padding: 2px; min-height: 32px;
   background: var(--segment-track); border-radius: 8px;
 }
 .seg > button {
-  flex: 1; border: 0; background: transparent; color: var(--text-primary);
-  padding: 4px 10px; border-radius: 6px; min-height: 24px; white-space: nowrap;
+  flex: 1 1 0; min-width: 0; border: 0; border-radius: 5px; background: transparent; color: var(--text-primary);
+  font-size: 12px; line-height: 12px; font-weight: 500; white-space: nowrap; min-height: 26px; align-items: center; display: flex; justify-content: center;
 }
-.seg > button[aria-pressed="true"] {
-  background: var(--segment-selected);
-  color: var(--seg-color, var(--accent));
-  box-shadow: 0 0 0 1px var(--line);
-}
-.seg > button:focus-visible { outline-offset: 0; }
+.seg > button:hover:not([aria-pressed="true"]) { background: color-mix(in srgb, var(--hover) 65%, transparent); }
+.seg > button[aria-pressed="true"] { background: var(--segment-selected); box-shadow: 0 1px 1px rgba(0, 0, 0, 0.12); }
+.seg > button[aria-pressed="true"].tinted { background: var(--seg-color); color: #fff; }
 
-/* Status items (DSStatusBar.StatusItem) */
-.status-item {
-  display: inline-flex; flex-direction: column; align-items: center; gap: 6px;
-  padding: 4px 6px; border-radius: var(--radius-chip); border: 0; background: transparent;
-  font-size: 11px; color: var(--text-secondary); min-width: 48px;
-}
-.status-item .dot { width: 14px; height: 14px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; }
-.status-item.on .dot { background: var(--success); color: #fff; }
-.status-item.off .dot { background: var(--text-secondary); color: var(--surface); }
-.status-item .dot::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.status-item.on .dot::before { width: 7px; height: 4px; border-radius: 0; border-left: 2px solid #fff; border-bottom: 2px solid #fff; transform: rotate(-45deg) translate(1px, -1px); background: none; }
-button.status-item:hover { background: var(--hover); }
-
-/* App shell: sidebar 196px + main column */
-.shell { display: flex; height: 100%; }
-.sidebar {
-  width: var(--sidebar-width); flex: none; display: flex; flex-direction: column; align-items: stretch;
-  padding: 0 10px; background: var(--sidebar); border-right: 1px solid var(--line);
-}
-.brand { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 46px 12px 32px; }
-.brand img { width: 56px; height: 56px; object-fit: contain; }
-.brand h1 { margin: 0; font: 600 16px/1.25 var(--font-ui); letter-spacing: 0.01em; text-align: center; }
-.nav-group { display: flex; flex-direction: column; gap: 5px; }
-.nav-group + .nav-group { margin-top: 22px; }
-.nav-group h2 { margin: 0 0 5px 12px; font-size: 11px; font-weight: 600; color: var(--text-secondary); }
-.nav-row {
-  display: flex; align-items: center; gap: 10px; width: 100%;
-  padding: 7px 12px; border: 0; border-radius: 8px; background: transparent; color: var(--text-primary);
-  text-align: left; font-size: 13px;
-}
-.nav-row:hover { background: var(--hover); }
-.nav-row[aria-current="page"] { background: var(--accent); color: #fff; }
-.nav-row svg { width: 17px; height: 17px; flex: none; }
-.sidebar .spacer { flex: 1; min-height: 24px; }
-.sidebar .bottom { display: flex; flex-direction: column; gap: 5px; }
-.sidebar hr { border: 0; border-top: 1px solid var(--line); margin: 16px 10px; }
-.team { padding: 0 12px 22px; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.team small { display: block; font-weight: 400; color: var(--text-secondary); font-size: 11px; margin-top: 2px; }
-
-.main { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--canvas); }
-.page-head { padding: 20px var(--pad-page) 16px; }
-.page-head h1 { margin: 0; font-size: 22px; font-weight: 600; }
-.status-bar {
-  display: flex; align-items: center; gap: 18px;
-  margin: 0 var(--pad-page) 16px; padding: 15px 18px;
-  background: var(--sidebar); border: 1px solid var(--line); border-radius: var(--radius-panel);
-}
-.status-bar .robot-status { display: flex; flex-direction: column; gap: 6px; min-width: 170px; }
-.status-bar .robot-status .label { font-size: 11px; color: var(--text-secondary); }
-.status-bar .robot-status .value { display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; }
-.status-bar .items { display: flex; gap: 2px; margin-left: auto; }
-.status-bar .vdivider { width: 1px; height: 30px; background: var(--line); margin: 0 6px; }
-.status-bar .battery { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; }
-.status-bar .battery .label { font-size: 11px; color: var(--text-secondary); }
-.status-bar .battery .value { font-size: 19px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.main .content { flex: 1; min-height: 0; overflow: auto; border-top: 1px solid var(--line); }
-.main .hdivider { border: 0; border-top: 1px solid var(--line); margin: 0; }
-
-/* Safety bar — port of SafetyControlBar */
-.safety { display: flex; flex-direction: column; gap: 12px; padding: 16px var(--pad-page); background: var(--sidebar); }
-.safety .row { display: flex; align-items: center; gap: 12px; }
-.safety .elapsed { display: flex; flex-direction: column; gap: 3px; min-width: 110px; }
-.safety .elapsed .label { font-size: 11px; color: var(--text-secondary); }
-.safety .elapsed .value { font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.safety .grow { flex: 1; min-width: 8px; }
-.safety .vdivider { width: 1px; height: 36px; background: var(--line); margin: 0 3px; }
-.control {
-  display: inline-flex; align-items: center; gap: 9px;
-  min-width: 92px; min-height: 34px; justify-content: flex-start;
-  padding: 0 14px; border: 1px solid var(--line); border-radius: var(--radius-control);
-  background: var(--button); text-align: left;
-}
-.control:hover:not(:disabled) { background: var(--button-hover); }
-.control:disabled { opacity: 0.45; }
-.control.prominent.success { background: var(--success); border-color: transparent; color: #fff; }
-.control.prominent.danger { background: var(--danger); border-color: transparent; color: #fff; }
-.control .symbol { font-size: 17px; font-weight: 600; width: 18px; text-align: center; }
-.control .text { display: flex; flex-direction: column; gap: 3px; }
-.control .title { font-size: 14px; font-weight: 600; }
-.control .hint { font: 500 10px/1 var(--font-mono); opacity: 0.85; }
-.safety .explain { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--text-secondary); }
-.safety .explain .link { border: 0; background: none; color: var(--accent); padding: 0; font-size: 12px; }
-.safety .explain .danger { color: var(--danger); }
-
-/* Operation page */
-.operation { padding: var(--pad-page); display: flex; flex-direction: column; gap: var(--gap-panel); max-width: 1400px; }
-.operation .columns { display: grid; grid-template-columns: 1fr 1fr; gap: var(--gap-panel); align-items: start; }
-.operation .column { display: flex; flex-direction: column; gap: var(--gap-panel); min-width: 0; }
-.mode-row {
-  display: flex; align-items: center; gap: 12px; width: 100%;
-  padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); text-align: left;
-}
-.mode-row[aria-pressed="true"] { background: var(--accent-dim); border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
-.mode-row .symbol { width: 26px; font-size: 19px; color: var(--text-secondary); text-align: center; }
-.mode-row[aria-pressed="true"] .symbol { color: var(--accent); }
-.mode-row .title { font-size: 14px; font-weight: 600; flex: 1; }
-.mode-row .check { width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid color-mix(in srgb, var(--text-secondary) 40%, transparent); }
-.mode-row[aria-pressed="true"] .check { background: var(--accent); border-color: var(--accent); }
-.mode-row:disabled { opacity: 0.55; }
-.alliance { display: flex; gap: 12px; align-items: flex-start; }
-.alliance .group { flex: 1; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.alliance .group h3 { margin: 0; font-size: 12px; font-weight: 600; }
-.alliance .blue h3, .alliance .blue .seg { --seg-color: var(--alliance-blue); color: var(--alliance-blue); }
-.alliance .red h3, .alliance .red .seg { --seg-color: var(--alliance-red); color: var(--alliance-red); }
-.alliance .seg > button { color: var(--text-primary); }
-.maintenance .actions { display: flex; gap: 12px; }
-.placeholder { padding: 14px; border: 1px dashed var(--line); border-radius: 8px; color: var(--text-secondary); font-size: 12px; }
-
-.color-danger { color: var(--danger); }
-.color-warning { color: var(--warning); }
-.color-success { color: var(--success); }
-.color-secondary { color: var(--text-secondary); }
-.mono { font-variant-numeric: tabular-nums; }
-@media (max-width: 900px) { .operation .columns { grid-template-columns: 1fr; } }
-
-/* Confirmation dialog (SwiftUI confirmationDialog equivalent) */
-.confirm-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.25); display: flex; align-items: center; justify-content: center; z-index: 50; }
-.confirm { min-width: 320px; max-width: 420px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22); }
-.confirm h2 { margin: 0 0 6px; font-size: 14px; }
-.confirm p { margin: 0 0 14px; font-size: 12px; color: var(--text-secondary); }
-.confirm .actions { display: flex; justify-content: flex-end; gap: 10px; }
-
-/* Connection page */
+/* ---------- legacy page rules (replaced as each page is ported) ---------- */
+.operation { padding: 24px; display: flex; flex-direction: column; gap: 18px; }
+.operation .columns { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: start; }
+.operation .column { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+.operation .placeholder { padding: 14px; border: 1px dashed var(--line); border-radius: 8px; color: var(--text-secondary); font-size: 12px; }
 .connection-head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
 .badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--segment-track); color: var(--text-secondary); }
 .badge.on { background: color-mix(in srgb, var(--success) 18%, transparent); color: var(--success); }
@@ -173,5 +190,9 @@ button.status-item:hover { background: var(--hover); }
 .text:disabled { opacity: 0.5; }
 .validation { font-size: 13px; color: var(--warning); margin-bottom: 12px; }
 .connection-actions { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
-.operation hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0 0; }
 .footnote { margin: 0; font-size: 11px; color: var(--text-secondary); padding: 0 4px; }
+.confirm-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.25); display: flex; align-items: center; justify-content: center; z-index: 50; }
+.confirm { min-width: 320px; max-width: 420px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22); }
+.confirm h2 { margin: 0 0 6px; font-size: 14px; }
+.confirm p { margin: 0 0 14px; font-size: 12px; color: var(--text-secondary); }
+.confirm .actions { display: flex; justify-content: flex-end; gap: 10px; }

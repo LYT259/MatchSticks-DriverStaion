@@ -28,28 +28,28 @@ export function derive(s: CoreStatus): Derived {
 
   let statusText = t("已失能");
   let statusTone: Tone = "secondary";
-  let statusSymbol = "○";
+  let statusSymbol = "circle.inset.filled";
   if (s.estopLatched || robotEstop) {
-    statusText = t("急停已锁定"); statusTone = "danger"; statusSymbol = "⛔";
+    statusText = t("急停已锁定"); statusTone = "danger"; statusSymbol = "exclamationmark.octagon.fill";
   } else if (s.watchdogTripped) {
-    statusText = t("控制已冻结"); statusTone = "warning"; statusSymbol = "⚠";
+    statusText = t("控制已冻结"); statusTone = "warning"; statusSymbol = "exclamationmark.triangle.fill";
   } else if (!connected) {
-    statusText = t("未连接机器人"); statusTone = "secondary"; statusSymbol = "ᛒ";
+    statusText = t("未连接机器人"); statusTone = "secondary"; statusSymbol = "antenna.radiowaves.left.and.right.slash";
   } else if (s.robot.brownout) {
-    statusText = t("电池欠压"); statusTone = "danger"; statusSymbol = "●";
+    statusText = t("电池欠压"); statusTone = "danger"; statusSymbol = "circle.inset.filled";
   } else if (s.robot.codeStarting) {
-    statusText = t("机器人程序启动中"); statusTone = "primary"; statusSymbol = "●";
+    statusText = t("机器人程序启动中"); statusTone = "primary"; statusSymbol = "circle.inset.filled";
   } else if (s.enabled && !robotEnabled) {
-    statusText = t("等待机器人使能"); statusTone = "warning"; statusSymbol = "●";
+    statusText = t("等待机器人使能"); statusTone = "warning"; statusSymbol = "circle.inset.filled";
   } else if (!s.enabled && robotEnabled) {
-    statusText = t("等待机器人失能"); statusTone = "warning"; statusSymbol = "●";
+    statusText = t("等待机器人失能"); statusTone = "warning"; statusSymbol = "circle.inset.filled";
   } else if (robotEnabled) {
-    statusText = format("已使能 · %@", t(MODE_NAMES[s.mode] ?? MODE_NAMES[0])); statusTone = "success"; statusSymbol = "●";
+    statusText = format("已使能 · %@", t(MODE_NAMES[s.mode] ?? MODE_NAMES[0])); statusTone = "success"; statusSymbol = "circle.inset.filled";
   } else {
-    statusText = t("已失能"); statusTone = "secondary"; statusSymbol = "●";
+    statusText = t("已失能"); statusTone = "secondary"; statusSymbol = "circle.inset.filled";
   }
 
-  const batteryText = s.batteryVoltage === null ? "— V" : `${s.batteryVoltage.toFixed(2)} V`;
+  const batteryText = s.commState === "connected" && s.batteryVoltage !== null ? `${s.batteryVoltage.toFixed(2)} V` : "— V";
   let batteryTone: Tone = "primary";
   if (s.batteryVoltage !== null) {
     if (s.robot.brownout || s.batteryVoltage < 7) batteryTone = "danger";

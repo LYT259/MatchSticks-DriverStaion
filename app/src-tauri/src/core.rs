@@ -154,9 +154,11 @@ pub fn spawn_smoke(app: AppHandle) {
     }).ok();
 }
 
-/// Pixel-parity capture mode (`MDS_REFERENCE=<outDir>`): borderless window pinned at the built-in
-/// display origin, then for every page × state × appearance drive the front end and capture the window
-/// region with `screencapture -R`. Writes `<outDir>/.done` and exits. Compare against
+/// Pixel-parity capture mode (`MDS_REFERENCE=<outDir>`): borderless window pinned at the built-in display
+/// origin; for every page × state × appearance drive the front end and hand the frame to
+/// scripts/ui-reference-capture.sh, which screenshots the window (`screencapture -l`, so overlapping windows
+/// do not matter). Handshake per frame: app writes `.ready-<name>`, script writes `.captured-<name>`.
+/// The window number goes to `<outDir>/.window-id`; `<outDir>/.done` marks the end. Compare against
 /// `test-ui.sh --ui-reference` output with the same file names.
 pub fn spawn_reference(app: AppHandle) {
     let Ok(out_dir) = std::env::var("MDS_REFERENCE") else { return };
@@ -176,9 +178,24 @@ pub fn spawn_reference(app: AppHandle) {
         }
         let _ = window.show();
         let _ = window.set_focus();
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::{c_char, c_void, CString};
+            extern "C" {
+                fn sel_registerName(name: *const c_char) -> *const c_void;
+                fn objc_msgSend(receiver: *mut c_void, sel: *const c_void) -> i64;
+            }
+            if let Ok(ns_window) = window.ns_window() {
+                let selector = CString::new("windowNumber").expect("static selector");
+                let number = unsafe { objc_msgSend(ns_window, sel_registerName(selector.as_ptr())) };
+                let _ = std::fs::write(std::path::Path::new(&out_dir).join(".window-id"), number.to_string());
+            }
+        }
         std::thread::sleep(Duration::from_millis(600));
+        // The app icon follows the real system appearance (not the theme override below): read it before overriding.
+        let system = window.theme().map(|t| if t == Theme::Dark { "dark" } else { "light" }).unwrap_or("light");
         // Reload with ?reference=1 so the front end mounts in reference mode (dev and bundled URLs alike).
-        let _ = window.eval("window.location.href = window.location.origin + window.location.pathname + '?reference=1'");
+        let _ = window.eval(&format!("window.location.href = window.location.origin + window.location.pathname + '?reference=1&system={system}'"));
         std::thread::sleep(Duration::from_millis(2500));
         let pages = ["operation", "setup", "joysticks", "mac", "robot", "camera", "messages", "permissions", "settings"];
         let states = ["disconnected", "connected", "enabled", "estop", "practice"];
@@ -186,22 +203,30 @@ pub fn spawn_reference(app: AppHandle) {
         for state in states {
             for page in pages {
                 for (appearance, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+                    // MDS_REFERENCE_FILTER=<name prefix>: capture a subset while iterating on one page.
+                    let name = format!("{page}-{state}-{appearance}");
+                    // "<prefix>" matches from the start; "-<suffix>" matches from the end (e.g. all pages of one state).
+                    if let Ok(filter) = std::env::var("MDS_REFERENCE_FILTER") {
+                        let suffix = filter.strip_prefix('-').unwrap_or("");
+                        if !name.starts_with(&filter) && (suffix.is_empty() || !name.ends_with(suffix)) { continue; }
+                    }
                     let _ = window.set_theme(Some(theme));
                     let _ = window.eval(&format!("window.__msdsReference && window.__msdsReference.render('{page}', '{state}')"));
                     std::thread::sleep(Duration::from_millis(450));
-                    let Ok(pos) = window.outer_position() else { continue };
-                    let Ok(size) = window.outer_size() else { continue };
-                    let scale = window.scale_factor().unwrap_or(1.0);
-                    let x = pos.x as f64 / scale; let y = pos.y as f64 / scale;
-                    let w = size.width as f64 / scale; let h = size.height as f64 / scale;
-                    let path = std::path::Path::new(&out_dir).join(format!("{page}-{state}-{appearance}@2x.png"));
-                    let status = std::process::Command::new("screencapture")
-                        .args(["-x", "-R", &format!("{x},{y},{w},{h}"), &path.to_string_lossy()])
-                        .status();
-                    match status {
-                        Ok(s) if s.success() => captured += 1,
-                        _ => eprintln!("MDS_REFERENCE: screencapture failed for {}", path.display()),
+                    let out = std::path::Path::new(&out_dir);
+                    // The capture itself is done by scripts/ui-reference-capture.sh (this process has no Screen
+                    // Recording entitlement, so `screencapture -l` from here would return black): announce the frame,
+                    // then wait for the script's acknowledgement.
+                    let ready = out.join(format!(".ready-{name}"));
+                    let done = out.join(format!(".captured-{name}"));
+                    let _ = std::fs::write(&ready, b"");
+                    let mut acknowledged = false;
+                    for _ in 0..300 {
+                        if done.exists() { acknowledged = true; break; }
+                        std::thread::sleep(Duration::from_millis(10));
                     }
+                    if acknowledged { captured += 1; }
+                    let _ = std::fs::remove_file(&ready);
                 }
             }
         }

@@ -1,0 +1,74 @@
+{
+  "antenna.radiowaves.left.and.right.slash@14-semibold" : {
+    "h" : 18,
+    "w" : 18
+  },
+  "checkmark.circle.fill@14-regular" : {
+    "h" : 16,
+    "w" : 16
+  },
+  "circle.inset.filled@14-semibold" : {
+    "h" : 17,
+    "w" : 17
+  },
+  "desktopcomputer@14-regular" : {
+    "h" : 16,
+    "w" : 20
+  },
+  "exclamationmark.octagon.fill@14-semibold" : {
+    "h" : 16,
+    "w" : 18
+  },
+  "exclamationmark.octagon.fill@17-semibold" : {
+    "h" : 20,
+    "w" : 22
+  },
+  "exclamationmark.triangle.fill@14-semibold" : {
+    "h" : 16,
+    "w" : 18
+  },
+  "gamecontroller@14-regular" : {
+    "h" : 15,
+    "w" : 23
+  },
+  "gearshape@14-regular" : {
+    "h" : 17,
+    "w" : 17
+  },
+  "minus.circle@14-regular" : {
+    "h" : 16,
+    "w" : 16
+  },
+  "network@14-regular" : {
+    "h" : 16,
+    "w" : 16
+  },
+  "play.fill@17-semibold" : {
+    "h" : 18,
+    "w" : 16
+  },
+  "questionmark.circle@14-regular" : {
+    "h" : 16,
+    "w" : 16
+  },
+  "steeringwheel@14-regular" : {
+    "h" : 16,
+    "w" : 16
+  },
+  "stethoscope@14-regular" : {
+    "h" : 17,
+    "w" : 21
+  },
+  "stop.fill@17-semibold" : {
+    "h" : 17,
+    "w" : 18
+  },
+  "terminal@14-regular" : {
+    "h" : 15,
+    "w" : 20
+  },
+  "video@14-regular" : {
+    "h" : 14,
+    "w" : 20
+  }
+}
