@@ -32,6 +32,8 @@ struct GitHubStarButtonTests {
         window.isReleasedWhenClosed = false
         window.contentView = host
         host.frame = CGRect(x: 0, y: 0, width: 120, height: 50)
+        // 钩子开启时（MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin）先放到内建屏再显示，不落在外接主屏上。
+        WindowScreenPolicy.place(window)
         window.orderFront(nil)
         window.layoutIfNeeded()
         host.layoutSubtreeIfNeeded()

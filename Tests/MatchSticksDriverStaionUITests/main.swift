@@ -59,7 +59,17 @@ struct UIStateTests {
             gamepadTriggerRangeTests(check)
             gamepadSkinOverrideRefreshTests(check)
             gamepadSkinPickerCardRefreshTests(check)
+            gamepadKeyFeedbackTests(check)
+            artworkIntegrityTests(check)
             print("MatchSticks Driver Station gamepad state: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
+        // 只跑按键反馈这一组：出图窗口全在屏幕外，合盖外接时也可以用它出前后对照图。
+        if CommandLine.arguments.contains("--key-feedback-only") {
+            gamepadKeyFeedbackTests(check)
+            print("MatchSticks Driver Station key feedback state: \(checks) checks, \(failures.count) failures")
             for failure in failures { print("FAIL: \(failure)") }
             exit(failures.isEmpty ? 0 : 1)
         }
@@ -471,6 +481,7 @@ struct UIStateTests {
         gamepadSkinPickerInteractionTests(check)
         gamepadSkinOverrideRefreshTests(check)
         gamepadSkinPickerCardRefreshTests(check)
+        gamepadKeyFeedbackTests(check)
         thumbstickMotionTests(check)
         thumbstickSceneTests(check)
         flightStickSceneTests(check)
