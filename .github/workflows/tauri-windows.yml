@@ -148,14 +148,35 @@ jobs:
           swift --version
           if errorlevel 1 exit 1
           echo SDKROOT=%SDKROOT%
-          rem -static-msvcrt：把 MSVC 运行库（vcruntime / msvcp）静态链进 DLL——全新 Windows 没有 MSVCP140.dll（2026-11-30 虚拟机实测 System Error）
-          swift build -c release --product DSCoreFFI -Xswiftc -static-stdlib -Xswiftc -Xfrontend -Xswiftc -static-msvcrt
+          rem Swift 运行库静态链入；MSVC C++ 运行库（MSVCP140 等）无法静态链入，改为 app-local 随安装包分发（见下一步与 tauri.windows.conf.json）。
+          rem 2026-11-30 全新 Windows 11 虚拟机实测：缺 MSVCP140.dll 时程序报 System Error 无法启动。
+          swift build -c release --product DSCoreFFI -Xswiftc -static-stdlib
           if errorlevel 1 (echo DSCoreFFI build failed & exit 1)
           if not exist .build\release\DSCoreFFI.dll (echo DSCoreFFI.dll missing & exit 1)
           dir .build\release\DSCoreFFI.dll
-          echo --- DSCoreFFI.dll dependents (must not list MSVCP140 / VCRUNTIME140 / api-ms-win-crt) ---
+          echo --- DSCoreFFI.dll dependents (MSVCP140 / VCRUNTIME140 are shipped app-local by the next step; api-ms-win-crt-* is part of Windows 10+) ---
           dumpbin /dependents .build\release\DSCoreFFI.dll | findstr /I /C:".dll"
           if errorlevel 1 (echo dumpbin failed & exit 1)
+
+      - name: Stage VC++ runtime DLLs next to the app (app-local deployment, redistributable files)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:VCVARSALL) { throw "VCVARSALL was not located by the toolchain step" }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsInstall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (-not $vsInstall) { throw "vswhere found no Visual Studio installation" }
+          $crt = Get-ChildItem (Join-Path $vsInstall 'VC\Redist\MSVC') -Recurse -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC\d+\.CRT$' } | Select-Object -First 1
+          if (-not $crt) { throw "VC++ Redist x64 CRT folder not found under $vsInstall\VC\Redist" }
+          Write-Host "Redist CRT: $($crt.FullName)"
+          $wanted = 'msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','msvcp140_atomic_wait.dll','concrt140.dll','vcruntime140.dll','vcruntime140_1.dll'
+          foreach ($name in $wanted) {
+            $src = Join-Path $crt.FullName $name
+            if (-not (Test-Path $src)) { throw "missing redistributable $name in $($crt.FullName)" }
+            Copy-Item $src (Join-Path '.build\release' $name) -Force
+          }
+          Get-ChildItem .build\release\*.dll | ForEach-Object { Write-Host ("staged " + $_.Name + " " + $_.Length) }
 
       - name: Set up Node
         uses: actions/setup-node@v4 # pin to a commit SHA on first use
@@ -192,5 +213,5 @@ jobs:
           path: |
             app/src-tauri/target/release/bundle/nsis/*.exe
             app/src-tauri/target/release/matchsticks-driver-station.exe
-            .build/release/DSCoreFFI.dll
+            .build/release/*.dll
           if-no-files-found: error
