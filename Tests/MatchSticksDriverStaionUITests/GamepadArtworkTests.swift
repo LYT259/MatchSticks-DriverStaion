@@ -58,7 +58,7 @@ func gamepadArtworkTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
     let flightNeutral = flight.flightPose(left: .init(x: 0, yUp: 0, pressed: false),
                                           twist: .init(x: 0, yUp: 0, pressed: false), in: container)
     check(flightNeutral == .zero, "Extreme 中立姿态不偏移、不倾斜")
-    check(flight.flightPivot == CGPoint(x: 765.5, y: 710),
+    check(flight.flightPivot == CGPoint(x: 765.5, y: 601),
           "Extreme 球关节使用座圈等宽轮廓标定的中心")
     let flightRight = flight.flightPose(left: .init(x: 1, yUp: 0, pressed: false),
                                         twist: .init(x: 1, yUp: 0, pressed: false), in: container)
