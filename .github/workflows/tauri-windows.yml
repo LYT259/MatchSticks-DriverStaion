@@ -167,7 +167,7 @@ jobs:
           $vsInstall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
           if (-not $vsInstall) { throw "vswhere found no Visual Studio installation" }
           $crt = Get-ChildItem (Join-Path $vsInstall 'VC\Redist\MSVC') -Recurse -Directory -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC\d+\.CRT$' } | Select-Object -First 1
+            Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC\d+\.CRT$' -and $_.FullName -notmatch 'onecore' } | Select-Object -First 1
           if (-not $crt) { throw "VC++ Redist x64 CRT folder not found under $vsInstall\VC\Redist" }
           Write-Host "Redist CRT: $($crt.FullName)"
           $wanted = 'msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','msvcp140_atomic_wait.dll','concrt140.dll','vcruntime140.dll','vcruntime140_1.dll'
