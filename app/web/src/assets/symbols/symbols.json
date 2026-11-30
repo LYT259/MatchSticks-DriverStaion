@@ -71,6 +71,10 @@
     "h" : 21,
     "w" : 31
   },
+  "gamecontroller@30-light" : {
+    "h" : 33,
+    "w" : 50
+  },
   "gearshape@14-regular" : {
     "h" : 17,
     "w" : 17
@@ -86,6 +90,10 @@
   "keyboard@25-light" : {
     "h" : 23,
     "w" : 37
+  },
+  "line.3.horizontal@12-semibold" : {
+    "h" : 9,
+    "w" : 15
   },
   "lock.fill@12-regular" : {
     "h" : 14,
