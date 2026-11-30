@@ -26,6 +26,9 @@
   --separator: #ceced1;
   --separator-inset: #ccccce;
   --label-secondary: #79797a;
+  /* macOS linear ProgressView (small) */
+  --progress-track: #f0f0f0;
+  --progress-line: #dfdfdf;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -51,6 +54,8 @@
   --separator: #3f3f41;
   --separator-inset: #464649;
   --label-secondary: #9b9b9c;
+  --progress-track: #3a3a3c;
+  --progress-line: #2e2e30;
   }
 }
 
@@ -87,9 +92,10 @@ body {
   user-select: none;
   overflow: hidden;
 }
-button, input, select, textarea { font: inherit; color: inherit; margin: 0; }
+/* Native control appearance is off everywhere: every control is drawn by the ported styles (SwiftUI has no bezels/shadows here). */
+button, input, select, textarea { font: inherit; color: inherit; margin: 0; -webkit-appearance: none; appearance: none; }
 /* macOS buttons keep the arrow cursor, like SwiftUI's plain / custom button styles. */
-button { cursor: default; }
+button { cursor: default; border: 0; padding: 0; }
 :focus { outline: none; }
 .sym {
   display: inline-block;

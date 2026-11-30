@@ -1,0 +1,10 @@
+# 驾驶页用到的 SF Symbols：名字 字号 字重
+gamecontroller 19 regular
+point.topleft.down.to.point.bottomright.curvepath 19 regular
+wrench.and.screwdriver 19 regular
+checkmark.circle.fill 13 regular
+circle 13 regular
+arrow.clockwise 12 medium
+power 12 medium
+play.circle 12 medium
+stop.fill 12 medium

@@ -10,6 +10,8 @@ use std::time::Instant;
 #[derive(Default)]
 pub struct AppState {
     pub core: Mutex<Option<Core>>,
+    /// Team number of the last `core_configure`; the status JSON carries it for the sidebar's "TEAM n".
+    pub team: std::sync::atomic::AtomicI32,
 }
 
 /// Locks the state and makes sure a core exists. Errors: -1 lock poisoned, -2 core alloc failed.
@@ -31,7 +33,9 @@ pub fn core_hello() -> serde_json::Value {
 
 #[tauri::command]
 pub fn core_configure(state: State<'_, AppState>, team: i32, manual_ip: Option<String>, protocol_kind: i32) -> i32 {
-    with_core(&state, |c| c.configure(team, manual_ip.as_deref(), protocol_kind)).unwrap_or_else(|e| e)
+    let rc = with_core(&state, |c| c.configure(team, manual_ip.as_deref(), protocol_kind)).unwrap_or_else(|e| e);
+    if rc == 0 { state.team.store(team, std::sync::atomic::Ordering::Relaxed); }
+    rc
 }
 
 #[tauri::command]
@@ -56,6 +60,17 @@ pub fn core_request(state: State<'_, AppState>, reboot_roborio: bool, restart_co
     with_core(&state, |c| c.request(reboot_roborio, restart_code)).unwrap_or_else(|e| e)
 }
 
+#[tauri::command]
+pub fn core_practice_start(state: State<'_, AppState>, json: String) -> i32 {
+    with_core(&state, |c| c.practice_start(&json)).unwrap_or_else(|e| e)
+}
+
+#[tauri::command]
+pub fn core_practice_stop(state: State<'_, AppState>) -> i32 { with_core(&state, |c| c.practice_stop()).unwrap_or_else(|e| e) }
+
+#[tauri::command]
+pub fn core_practice_presets() -> String { Core::practice_presets_json().to_string() }
+
 /// One thread: reads gamepads, feeds the core, emits status. The core is idle until the UI
 /// configures and starts it, so the pump simply reports whatever the core has.
 pub fn spawn_pump(app: AppHandle) {
@@ -78,8 +93,11 @@ pub fn spawn_pump(app: AppHandle) {
                 }
             };
             if let Some(json) = status {
-                let payload = serde_json::from_str::<serde_json::Value>(&json)
+                let mut payload = serde_json::from_str::<serde_json::Value>(&json)
                     .unwrap_or_else(|_| serde_json::json!({ "error": "bad status json" }));
+                if let serde_json::Value::Object(map) = &mut payload {
+                    map.insert("team".into(), serde_json::json!(state.team.load(std::sync::atomic::Ordering::Relaxed)));
+                }
                 let _ = app.emit("core://status", payload);
             }
             std::thread::sleep(Duration::from_millis(20));

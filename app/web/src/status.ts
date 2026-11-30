@@ -64,6 +64,7 @@ export function derive(s: CoreStatus): Derived {
   else if (!connected) explanation = t("先在「连接」页配置机器人。");
   else if (s.enabled) explanation = t("运行中。按 Return 失能，按空格急停。");
 
-  const canEnable = connected && !s.estopLatched && !robotEstop && !s.watchdogTripped;
+  // SafetyGate.canEnableNow: no re-enable while already enabled.
+  const canEnable = !s.enabled && connected && !s.estopLatched && !robotEstop && !s.watchdogTripped;
   return { team: s.team, connected, robotEnabled, remoteEstopReported, statusText, statusTone, statusSymbol, batteryText, batteryTone, canEnable, explanation };
 }

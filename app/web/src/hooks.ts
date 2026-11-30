@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { core, type CoreStatus } from "./core";
+import { isReferenceMode } from "./reference";
 
 // The Rust pump has not emitted anything yet; this is a neutral, fully-off status.
 export const idleStatus: CoreStatus = {
@@ -22,6 +23,8 @@ export function useCoreStatus(): CoreStatus {
 
 /** Seconds since `active` last became true (0 while inactive). */
 export function useElapsed(active: boolean): number {
+  // Reference captures are static: the SwiftUI fixture enables with 0 s elapsed.
+  const frozen = isReferenceMode();
   const [now, setNow] = useState(() => Date.now());
   const since = useRef<number | null>(null);
   useEffect(() => {
@@ -31,7 +34,7 @@ export function useElapsed(active: boolean): number {
     const id = window.setInterval(() => setNow(Date.now()), 100);
     return () => window.clearInterval(id);
   }, [active]);
-  if (!active || since.current === null) return 0;
+  if (frozen || !active || since.current === null) return 0;
   return Math.max(0, (now - since.current) / 1000);
 }
 

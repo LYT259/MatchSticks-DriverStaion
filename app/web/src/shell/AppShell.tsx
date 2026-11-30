@@ -23,6 +23,7 @@ export function AppShell({ render, reference }: {
       <main className="main">
         <header className="page-head"><h1 className={hasCJK(pageTitle(page)) ? "cjk-tight" : undefined}>{pageTitle(page)}</h1></header>
         <StatusBar status={status} derived={derived} onNavigate={setPage} />
+        <div className="main-divider" />
         <div className="main-content">
           {render(page, status, derived)}
         </div>

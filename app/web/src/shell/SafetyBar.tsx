@@ -55,6 +55,7 @@ export function SafetyBar({ status, derived }: { status: CoreStatus; derived: De
             <button type="button" className="btn" onClick={() => send(() => core.clearEstop())}
               title={t("请求重启机器人程序以解除急停锁存。快捷键：Esc + I。")}>{t("复位急停")}</button>
           ) : null}
+          <span className="grow" />
         </div>
       ) : null}
     </section>

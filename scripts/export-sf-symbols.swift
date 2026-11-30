@@ -29,7 +29,7 @@ func pageSpecs() -> [Spec] {
     let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
     var specs: [Spec] = []
     let weights: [String: NSFont.Weight] = ["light": .light, "regular": .regular, "medium": .medium, "semibold": .semibold, "bold": .bold]
-    for file in files.sorted(by: { $0.path < $1.path }) where file.pathExtension == "symbols" {
+    for file in files.sorted(by: { $0.path < $1.path }) where file.lastPathComponent.hasSuffix(".symbols.txt") {
         guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
         for line in text.split(whereSeparator: \.isNewline) {
             let parts = line.split(separator: " ").map(String.init)

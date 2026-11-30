@@ -18,6 +18,9 @@ pub fn run() {
             core::core_set_control,
             core::core_clear_estop,
             core::core_request,
+            core::core_practice_start,
+            core::core_practice_stop,
+            core::core_practice_presets,
         ])
         .setup(|app| {
             core::spawn_pump(app.handle().clone());

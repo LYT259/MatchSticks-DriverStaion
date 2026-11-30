@@ -51,6 +51,15 @@ export interface CoreStatus {
   logSeq: number;
 }
 
+export interface PracticeConfig {
+  autoTime: number; teleopTime: number; delayTime: number;
+  startDelay?: number; transitionShift?: number; allianceShift?: number; endgame?: number; warningTime?: number;
+}
+
+export interface PracticePreset {
+  year: number; autoTime: number; teleopTime: number; teleopDelay: number; endgameWarningTime: number | null;
+}
+
 export const core = {
   configure: (team: number, manualIp: string | null, protocolKind: number) =>
     invoke<number>("core_configure", { team, manualIp, protocolKind }),
@@ -60,6 +69,10 @@ export const core = {
   setControl: (enabled: boolean, estop: boolean, mode: number, alliance: number) =>
     invoke<number>("core_set_control", { enabled, estop, mode, alliance }),
   clearEstop: () => invoke<number>("core_clear_estop"),
+  /** Starts the practice sequencer; `config` matches CoreBridge.PracticeConfig (seconds). */
+  practiceStart: (config: PracticeConfig) => invoke<number>("core_practice_start", { json: JSON.stringify(config) }),
+  practiceStop: () => invoke<number>("core_practice_stop"),
+  practicePresets: () => invoke<PracticePreset[]>("core_practice_presets"),
   request: (rebootRoboRIO: boolean, restartCode: boolean) =>
     invoke<number>("core_request", { rebootRoboRIO, restartCode }),
   onStatus: (handler: (status: CoreStatus) => void) =>

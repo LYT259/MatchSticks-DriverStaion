@@ -18,7 +18,8 @@ export function referenceStatus(state: ReferenceState): CoreStatus {
     case "enabled": return { ...base, batteryVoltage: 12.31, enabled: true, robot: { ...base.robot, enabled: true, disabled: false } };
     case "estop": return { ...base, batteryVoltage: 12.31, estopLatched: true, robot: { ...base.robot, estop: true } };
     case "practice": return { ...base, batteryVoltage: 12.2, enabled: true, robot: { ...base.robot, enabled: true, disabled: false },
-      practice: { active: true, phase: "teleoperated", phaseName: "遥控阶段", remaining: 63.4, progress: 0.6 } };
+      // The SwiftUI fixture sets phase/remaining on an idle sequencer, so its per-phase progress reads 0.
+      practice: { active: true, phase: "teleoperated", phaseName: "遥控阶段", remaining: 63.4, progress: 0 } };
   }
 }
 
