@@ -115,7 +115,9 @@ pub fn spawn_smoke(app: AppHandle) {
             }
             s
         };
-        check(core.configure(0, Some("127.0.0.1"), 0) == 0, "configure".into());
+        // MDS_SMOKE_HOST 指向模拟器所在主机（默认本机；从 Windows 虚拟机测 Mac 上的模拟器时填 Mac 的 IP）。
+        let host = std::env::var("MDS_SMOKE_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+        check(core.configure(0, Some(&host), 0) == 0, format!("configure host={host}"));
         check(core.start() == 0, "start".into());
         status = pump(8.0, &|s| s["commState"] == "connected" || (mode == "core" && s["commState"] == "searching"));
         let connected = status["commState"] == "connected";
