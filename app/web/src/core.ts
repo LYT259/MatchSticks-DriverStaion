@@ -18,6 +18,8 @@ export interface RobotFlags {
 }
 
 export interface CoreStatus {
+  /** Team number passed to the last configure (0 = none); the sidebar shows it as "TEAM n". */
+  team: number;
   commState: CommState;
   host: string | null;
   enabled: boolean;

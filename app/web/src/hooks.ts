@@ -3,7 +3,7 @@ import { core, type CoreStatus } from "./core";
 
 // The Rust pump has not emitted anything yet; this is a neutral, fully-off status.
 export const idleStatus: CoreStatus = {
-  commState: "idle", host: null, enabled: false, estopLatched: false, mode: 0, alliance: 0,
+  team: 0, commState: "idle", host: null, enabled: false, estopLatched: false, mode: 0, alliance: 0,
   enableRefused: null, watchdogTripped: false, autoDisabledReason: null, lossPercent: null,
   rttMillis: null, txCount: null, rxCount: null, batteryVoltage: null, ramUsedBytes: null,
   ramTotalBytes: null, diskFreeBytes: null, watchdogFed: null, cpuCores: [],

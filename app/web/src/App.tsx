@@ -1,21 +1,36 @@
 import { useState } from "react";
-import { AppShell, PlaceholderPage } from "./shell/AppShell";
+import { AppShell } from "./shell/AppShell";
 import type { Page } from "./shell/Sidebar";
 import { OperationPage } from "./pages/OperationPage";
+import { SetupPage } from "./pages/SetupPage";
+import { JoysticksPage } from "./pages/JoysticksPage";
+import { MacPage } from "./pages/MacPage";
+import { RobotPage } from "./pages/RobotPage";
+import { CameraPage } from "./pages/CameraPage";
+import { MessagesPage } from "./pages/MessagesPage";
+import { PermissionsPage } from "./pages/PermissionsPage";
+import { SettingsPage } from "./pages/SettingsPage";
 import type { CoreStatus } from "./core";
 import type { Derived } from "./status";
+import type { PageProps } from "./pages/types";
 import { applyDocumentLanguage, forceLanguage } from "./i18n";
 import { isReferenceMode, referenceLanguage, referenceStatus, REFERENCE_TEAM, referenceSystemDark, type ReferenceState } from "./reference";
 
+const PAGES: Record<Page, (props: PageProps) => React.JSX.Element> = {
+  operation: OperationPage, setup: SetupPage, joysticks: JoysticksPage, mac: MacPage, robot: RobotPage,
+  camera: CameraPage, messages: MessagesPage, permissions: PermissionsPage, settings: SettingsPage,
+};
+
 function renderPage(page: Page, status: CoreStatus, derived: Derived) {
-  return page === "operation" ? <OperationPage status={status} derived={derived} /> : <PlaceholderPage />;
+  const Page = PAGES[page];
+  return <Page status={status} derived={derived} />;
 }
 
 function LiveApp() {
   return <AppShell render={renderPage} />;
 }
 
-/** Pixel-parity capture mode (`?reference=1`): the Rust shell drives page/state via window.__msdsReference. */
+/** Pixel-parity capture mode (`?reference=1`): the reference tools drive page/state via window.__msdsReference. */
 function ReferenceApp() {
   forceLanguage(referenceLanguage());
   applyDocumentLanguage();

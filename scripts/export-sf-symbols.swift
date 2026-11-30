@@ -5,7 +5,8 @@ import AppKit
 // 用法：swift scripts/export-sf-symbols.swift <outDir>
 // 清单 symbols.json：{ "<name>@<size>-<weight>": { "w": 点宽, "h": 点高 } }
 
-let outDir = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "app/web/src/assets/symbols"
+let outDirArg = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "app/web/src/assets/symbols"
+let outDir = URL(fileURLWithPath: outDirArg).standardizedFileURL.path
 let fm = FileManager.default
 try? fm.createDirectory(atPath: outDir, withIntermediateDirectories: true)
 
@@ -16,10 +17,30 @@ func semibold(_ names: [String], _ size: CGFloat) -> [Spec] { names.map { Spec(n
 func light(_ names: [String], _ size: CGFloat) -> [Spec] { names.map { Spec(name: $0, size: size, weight: .light) } }
 
 // 侧栏 / 状态栏 / 安全栏 / 驾驶页 / 连接页 …（随页面移植逐步补全）
-let specs: [Spec] = regular(["steeringwheel", "network", "gamecontroller", "desktopcomputer", "stethoscope", "video", "terminal", "questionmark.circle", "gearshape"], 14)
+let specs: [Spec] = pageSpecs() + regular(["steeringwheel", "network", "gamecontroller", "desktopcomputer", "stethoscope", "video", "terminal", "questionmark.circle", "gearshape"], 14)
     + regular(["checkmark.circle.fill", "minus.circle"], 14)
     + semibold(["exclamationmark.octagon.fill", "exclamationmark.triangle.fill", "circle.inset.filled", "antenna.radiowaves.left.and.right.slash"], 14)
     + semibold(["play.fill", "stop.fill", "exclamationmark.octagon.fill"], 17)
+
+// Pages keep their own lists next to the page: app/web/src/pages/*.symbols.txt, one `name size weight` per line
+// (weight: light | regular | medium | semibold | bold), `#` starts a comment.
+func pageSpecs() -> [Spec] {
+    let dir = URL(fileURLWithPath: outDir).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("pages")
+    let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+    var specs: [Spec] = []
+    let weights: [String: NSFont.Weight] = ["light": .light, "regular": .regular, "medium": .medium, "semibold": .semibold, "bold": .bold]
+    for file in files.sorted(by: { $0.path < $1.path }) where file.pathExtension == "symbols" {
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
+        for line in text.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: " ").map(String.init)
+            guard parts.count == 3, let size = Double(parts[1]), let weight = weights[parts[2]] else {
+                print("export-sf-symbols: bad line in \(file.lastPathComponent): \(line)"); continue
+            }
+            specs.append(Spec(name: parts[0], size: CGFloat(size), weight: weight))
+        }
+    }
+    return specs
+}
 
 func weightName(_ w: NSFont.Weight) -> String {
     switch w {

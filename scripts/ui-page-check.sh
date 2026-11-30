@@ -17,7 +17,8 @@ if [ ! -x .build/web-snapshot ] || [ scripts/web-snapshot.swift -nt .build/web-s
   swiftc -O -o .build/web-snapshot scripts/web-snapshot.swift 2>/dev/null || exit 1
 fi
 if ! curl -s "http://localhost:$PORT/" > /dev/null; then
-  (cd app && nohup npx vite --config web/vite.config.ts --port "$PORT" --strictPort > "$OUT_DIR/vite-$PORT.log" 2>&1 &)
+  # Detach the dev server completely (own subshell, no inherited stdio) so callers' pipes close when the check ends.
+  ( cd app && exec nohup npx vite --config web/vite.config.ts --port "$PORT" --strictPort > "$OUT_DIR/vite-$PORT.log" 2>&1 < /dev/null & )
   for _ in $(seq 1 80); do curl -s "http://localhost:$PORT/" > /dev/null && break; sleep 0.5; done
 fi
 SYSTEM="light"; [ "$(defaults read -g AppleInterfaceStyle 2>/dev/null)" = "Dark" ] && SYSTEM="dark"

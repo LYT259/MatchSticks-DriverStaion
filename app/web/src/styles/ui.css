@@ -7,7 +7,7 @@
    puts WebKit's (pixel-rounded) baseline exactly where SwiftUI draws it. Verified against the reference
    snapshots: 11px, 14px and 22px need no nudge; 10/12/16px sit 0.5–1px low without one. */
 .secondary { color: var(--text-secondary); }
-.fs10 { font-size: 10px; line-height: var(--lh10); position: relative; top: -1px; }
+.fs10 { font-size: 10px; line-height: var(--lh10); position: relative; top: -0.5px; }
 .fs11 { font-size: 11px; line-height: var(--lh11); }
 .fs12 { font-size: 12px; line-height: var(--lh12); }
 .fs13 { font-size: 13px; line-height: var(--lh13); }
@@ -64,8 +64,7 @@
   display: flex; flex-direction: column; align-items: flex-start; gap: 5px; padding: 0 12px 22px; position: relative;
   font-size: 12px; line-height: var(--lh12); font-weight: 600; font-variant-numeric: tabular-nums;
 }
-.team > span { position: relative; top: -1px; }
-.team small { font-size: 10px; line-height: var(--lh10); font-weight: 400; color: var(--text-secondary); position: relative; top: -1px; }
+.team small { font-size: 10px; line-height: var(--lh10); font-weight: 400; color: var(--text-secondary); position: relative; top: -0.5px; }
 
 .main { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--canvas); }
 .page-head { padding: 20px 24px 16px; flex: none; }

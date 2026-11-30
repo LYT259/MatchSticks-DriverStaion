@@ -5,6 +5,7 @@ import type { CoreStatus } from "./core";
 export type Tone = "danger" | "warning" | "success" | "secondary" | "primary";
 
 export interface Derived {
+  team: number;
   connected: boolean;
   robotEnabled: boolean;
   remoteEstopReported: boolean;
@@ -64,5 +65,5 @@ export function derive(s: CoreStatus): Derived {
   else if (s.enabled) explanation = t("运行中。按 Return 失能，按空格急停。");
 
   const canEnable = connected && !s.estopLatched && !robotEstop && !s.watchdogTripped;
-  return { connected, robotEnabled, remoteEstopReported, statusText, statusTone, statusSymbol, batteryText, batteryTone, canEnable, explanation };
+  return { team: s.team, connected, robotEnabled, remoteEstopReported, statusText, statusTone, statusSymbol, batteryText, batteryTone, canEnable, explanation };
 }
