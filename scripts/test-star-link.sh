@@ -21,6 +21,7 @@ swiftc -swift-version 5 -emit-library -emit-module -module-name DSCore \
   -o "$BUILD_DIR/libDSCore.dylib"
 app_sources=(
   Sources/MatchSticksDriverStaion/DSModel.swift
+  Sources/MatchSticksDriverStaion/DiagnosticsUploader.swift
   Sources/MatchSticksDriverStaion/MiniReferenceStyle.swift
   Sources/MatchSticksDriverStaion/LocalNetworkDiscovery.swift
   Sources/MatchSticksDriverStaion/HIDInputManager.swift

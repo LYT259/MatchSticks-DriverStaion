@@ -16,6 +16,8 @@ struct MatchSticksDriverStaionApp: App {
         if !Bundle.main.bundlePath.hasSuffix(".app") {
             NSApplication.shared.setActivationPolicy(.regular)
         }
+        // Mini 的 FIRST Driver Station 界面用随包的 Roboto / Roboto Mono；只对显式引用它们的视图生效。
+        AppFonts.registerBundled()
     }
 
     var body: some Scene {
@@ -28,12 +30,12 @@ struct MatchSticksDriverStaionApp: App {
                     updates.attach(model: model)
                     updates.start()
                 }
-                .background(WindowIdentity(identifier: DriverStationWindowPresenter.mainWindowIdentifier))
+                .background(WindowIdentity(identifier: DriverStationWindowPresenter.mainWindowIdentifier,
+                                           onAttach: { windowFlow.noteMainWindowAttached($0) }))
                 .background(WindowScreenConfigurator())
         }
         .defaultSize(width: 1180, height: 820)
         .windowStyle(.hiddenTitleBar)
-        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(replacing: .newItem) {}
         }
@@ -42,12 +44,17 @@ struct MatchSticksDriverStaionApp: App {
         // 内容不自绘标题栏背景；宽横向驾驶台见 MiniConsoleBar。
         Window("Mini Driver Station", id: "mini") {
             MiniView(model: model, flow: windowFlow)
-                .frame(minWidth: 768, minHeight: 200)
+                .frame(minWidth: 768, minHeight: MiniFloatingWindow.contentHeight)
                 .background(MiniFloatingWindowConfigurator())
-                .background(WindowIdentity(identifier: DriverStationWindowPresenter.miniWindowIdentifier))
+                .background(WindowIdentity(identifier: DriverStationWindowPresenter.miniWindowIdentifier,
+                                           onAttach: { windowFlow.noteMiniWindowAttached($0) }))
+                // 标题栏右端：界面样式切换 + 返回完整驾驶台。不占两套官方界面的内容区。
+                .background(WindowChromeAccessory {
+                    MiniChromeControls(model: model, windowFlow: windowFlow)
+                })
                 .background(MiniWindowCloseObserver { windowFlow.send(.miniWindowClosed) })
         }
-        .defaultSize(width: 1280, height: 200)
+        .defaultSize(width: 1280, height: MiniFloatingWindow.contentHeight)
         .windowResizability(.contentMinSize)
     }
 }
@@ -128,29 +135,22 @@ struct RootView: View {
                 .frame(width: 1, height: 1)
                 .allowsHitTesting(false)
         }
-        .toolbar {
-            // trailing 工具区（macOS 主流 App 右上角位置），不压侧栏与内容间竖线；
-            // 入口点击经窗口流：打开 Mini 并隐藏主窗（Mini 关闭即返回）。
-            ToolbarItem(placement: .confirmationAction) {
-                HStack(spacing: 10) {
-                    Button { windowFlow.send(.miniEntryTapped) } label: {
-                        Label(tr("迷你驾驶台"), systemImage: "pip")
-                            .labelStyle(.titleAndIcon)
-                    }
-                    .buttonStyle(DSActionStyle())
-                    .help(tr("切换到迷你驾驶台；主窗口将隐藏，关闭迷你窗口即可返回。"))
-                    UpdateBadge(flow: updates.flow) { updates.requestRestartAndRelaunch() }
-                    GitHubStarButton()
-                }
-            }
-        }
+        // 迷你驾驶台入口 / 更新角标 / Star 固定在窗口标题栏右端（见 WindowChromeAccessory）。
+        // 不用 .toolbar：其 placement 在当前 macOS 的非全屏窗口里会排到左侧、压住侧栏分隔线。
+        .background(WindowChromeAccessory {
+            WindowChromeControls(windowFlow: windowFlow, updates: updates)
+        })
         .onAppear { bindWindowFlow() }
     }
 
-    /// 绑定窗口效果执行器：Mini 窗口不存在时经 SwiftUI openWindow 创建。
+    /// 绑定窗口效果执行器：优先用 WindowIdentity 登记的真实窗口；Mini / 主窗口不存在时经 SwiftUI openWindow 重建。
     private func bindWindowFlow() {
         windowFlow.perform = { effect in
-            DriverStationWindowPresenter.apply(effect, openMini: { openWindow(id: "mini") })
+            DriverStationWindowPresenter.apply(effect,
+                                               openMini: { openWindow(id: "mini") },
+                                               openMain: { openWindow(id: "main") },
+                                               knownMini: windowFlow.attachedMiniWindow,
+                                               knownMain: windowFlow.attachedMainWindow)
         }
     }
 

@@ -252,7 +252,12 @@ final class DSModel {
     var alliance: AllianceStation = .red1 {
         didSet { settings.set("alliance", String(alliance.rawValue)) }
     }
-    private(set) var enabled = false
+    private(set) var enabled = false {
+        didSet {
+            // 使能诊断记录的唯一挂钩点：任何路径翻转使能状态都在这里被看到，不逐处补钩子
+            if oldValue != enabled { enabledChangedForSession(enabled) }
+        }
+    }
     private(set) var estopEngaged = false
     var estopSoundPlayer: (() -> Void)?
     private var estopSound: NSSound?
@@ -618,6 +623,7 @@ final class DSModel {
         if let b = settings.bool("soundsEnabled") { soundsEnabled = b }
         if let b = settings.bool("enableDisableSoundsEnabled") { enableDisableSoundsEnabled = b }
         if let b = settings.bool("dslogEnabled") { dslogEnabled = b }
+        if let b = settings.bool("diagnosticsSharing") { diagnosticsSharing = b }
         // 比赛信息：空串不落盘（见 didSet），恢复时只在有值时赋值；场次类型只接受 0...3
         if let v = settings.string("competition") { competition = v }
         if let v = settings.string("gameData") { gameData = v }
@@ -665,9 +671,13 @@ final class DSModel {
         // 并开始监听后续系统切换（跟随系统模式随系统重推；固定模式不受影响）
         appIconCenter.update(style: iconStyle, mode: iconAppearance)
         appIconCenter.startObservingSystemAppearance()
+        if Self.e2eSharingHookActive(environment: ProcessInfo.processInfo.environment, autoSim: Self.isAutoSim) {
+            diagnosticsSharing = true
+        }
         installTimers()
         networkMonitor.start()
         macStatusSampler.start()
+        startSessionRecording()
         GamepadInputManager.shared.onDevicesChanged = { [weak self] in
             Task { @MainActor in self?.rescanJoysticks() }
         }
@@ -1156,6 +1166,13 @@ final class DSModel {
                 return
             }
         }
+        if on {
+            sessionBeginIsPractice = soundSource == .automatic
+        } else {
+            sessionEndContext = soundSource == .automatic
+                ? (.practiceDisable, "practice sequencer")
+                : (.operatorDisable, "")
+        }
         enabled = on
         enabledSince = on ? Date() : nil
         if !on { enabledElapsed = 0 }
@@ -1166,6 +1183,7 @@ final class DSModel {
     func triggerEstop() {
         guard !estopEngaged else { return }
         estopEngaged = true
+        sessionEndContext = (.estop, "Space")
         enabled = false
         enabledSince = nil
         // 同步刷新控制快照：否则快照盒里还是 ≤20ms 前的 estop=0，急停位上线被拖延
@@ -1175,6 +1193,8 @@ final class DSModel {
         practiceCountdownSpeech.stop()
         playEstopSound()
         log(tr("E-STOP 触发（Space）"))
+        // 急停位上线之后的记录动作；记录器把失能瞬间 0.5 秒内的急停标记归到这次使能
+        sessionRecorder.noteMark(.estop)
     }
 
     /// FDS 语义复位：重启 robot code 解除 E-Stop 锁存
@@ -1480,11 +1500,17 @@ final class DSModel {
 
     // MARK: 事件处理（client 事件 → 主线程状态）
 
+    /// 测试入口：走与 client.eventHandler 相同的处理路径（干测试不启动控制环，事件由测试直接投递）
+    func handleClientEventForTest(_ event: DSClient.Event) {
+        handle(event)
+    }
+
     private func handle(_ event: DSClient.Event) {
         switch event {
         case .commState(let s):
             commState = s
             permissionMonitor.record(commState: s)
+            recordSessionLink(s)
         case .response(let p):
             // 逐应答执行（不随显示节流）：喂狗核算 + 电池历史采样（5Hz 内部节流）
             if p.watchdogFed {
@@ -1527,15 +1553,18 @@ final class DSModel {
                 cpuHistory.append(CPUPoint(t: Date(), loads: loads))
                 if cpuHistory.count > 300 { cpuHistory.removeFirst(cpuHistory.count - 300) }
             }
-        case .watchdogTripped:
+        case .watchdogTripped(let frozenSeconds):
             watchdogHealthy = false
+            sessionEndContext = (.watchdog, "UI 冻结 >200ms")
             enabled = false
             enabledSince = nil
+            sessionRecorder.noteMark(.uiStall, milliseconds: Int((frozenSeconds * 1000).rounded()))
             log(tr("看门狗触发：UI 冻结 >200ms，已冻结使能输出"))
         case .watchdogRecovered:
             watchdogHealthy = true
             log(tr("看门狗恢复：控制环心跳正常"))
         case .autoDisabled(let reason):
+            sessionEndContext = (.autoDisable, reason)
             enabled = false
             enabledSince = nil
             log(tr("自动失能：%@", reason))
@@ -1803,6 +1832,14 @@ final class DSModel {
         recordCANSample(utilization: can.utilizationPercent, connected: commConnected)
         applyLocalNetworkSummary(networkMonitor.summary)
         appendWPILogSamples()
+        sessionRecorder.noteSample(
+            SessionSample(lossPercent: lossPercent, txCount: txCount, rxCount: rxCount, batteryVolts: batteryVolts,
+                          rioCPUPercent: cpuCores.isEmpty ? nil : cpuCores.map { $0.reduce(0, +) }.max(),
+                          canUtilizationPercent: commConnected ? can.utilizationPercent : nil,
+                          macCPUPercent: macStatus.systemCPUPercent, macMemoryMB: macStatus.processMemoryMB,
+                          robotWatchdogNotFed: watchdogNotFed, brownout: robotStatus.brownout,
+                          radioReachable: radioReachable, hasRobotCode: robotTrace.hasRobotCode),
+            dsEnabled: enabled)
         guard let w = dslogWriter, commConnected else { return }
         var entry = DSLogEntry()
         entry.packetLossPercent = lossPercent
@@ -1854,6 +1891,220 @@ final class DSModel {
         w.finishEntry(ids.radio)
     }
 
+    // MARK: 使能诊断记录（每次使能一份；记录本身不受共享开关控制，ADR-0011）
+    //
+    // 挂钩点只有四处：enabled 的 didSet（开始 / 结束）、commState 转换（链路）、log()（事件）、
+    // appendDSLogEntry（1Hz 采样）；20ms 收发时序由控制环的只读探针直接喂给记录器，不经主线程。
+
+    private let sessionRecorder = SessionRecorder()
+    private var sessionObservers: [NSObjectProtocol] = []
+    private var diagnosticsUploader: DiagnosticsUploader?
+
+    /// 共享诊断数据（ADR-0011）：默认关闭；打开后每次使能结束自动上传一份记录。
+    var diagnosticsSharing = false {
+        didSet {
+            if persistenceEnabled {
+                settings.set("diagnosticsSharing", diagnosticsSharing)
+            }
+            diagnosticsUploader?.setSharing(diagnosticsSharing)
+        }
+    }
+    /// 上传地址配置了这个构建才有开关；没有时开关置灰并说明原因
+    var diagnosticsSharingAvailable: Bool { diagnosticsUploader?.endpoint != nil }
+    var diagnosticsPendingCount: Int { diagnosticsUploader?.pendingCount ?? 0 }
+    var diagnosticsUploadedCount: Int { diagnosticsUploader?.uploadedCount ?? 0 }
+    /// 使能 / 失能瞬间的上下文：enabled 的 didSet 拿不到调用方参数，由触发路径在翻转前填写
+    private var sessionBeginIsPractice = false
+    private var sessionEndContext: (reason: SessionEndReason, detail: String)?
+    private var e2eEnableProbeArmed = false
+
+    private static let compileArchitecture: String = {
+        #if arch(arm64)
+        return "arm64"
+        #elseif arch(x86_64)
+        return "x86_64"
+        #else
+        return "unknown"
+        #endif
+    }()
+
+    /// 上传地址：打包版读 Info.plist 的 MSDiagnosticsEndpoint（build-app.sh 写入）；
+    /// 测试可用 MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT 覆盖，
+    /// MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_UPLOAD=0 整体关闭上传。只认最新前缀。
+    static func diagnosticsEndpoint(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                    bundle: Bundle = .main) -> URL? {
+        if environment["MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_UPLOAD"] == "0" { return nil }
+        let raw = environment["MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT"]
+            ?? (bundle.object(forInfoDictionaryKey: "MSDiagnosticsEndpoint") as? String)
+        guard let raw, let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme), url.host != nil else {
+            return nil
+        }
+        return url
+    }
+
+    /// E2E 专用（`MATCHSTICKS_DRIVER_STAION_E2E_DIAGNOSTICS_SHARING=1`）：AUTO_SIM 会话按设计不读持久化设置，
+    /// 共享开关靠这个钩子打开。三重闸门：AUTO_SIM 会话、钩子为 1、上传地址来自显式的环境变量——
+    /// 最后一条保证测试数据只会发往测试自己指定的地址，永远到不了正式接收端。
+    static func e2eSharingHookActive(environment: [String: String], autoSim: Bool) -> Bool {
+        guard autoSim,
+              environment["MATCHSTICKS_DRIVER_STAION_E2E_DIAGNOSTICS_SHARING"] == "1",
+              environment["MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT"] != nil else { return false }
+        return diagnosticsEndpoint(environment: environment) != nil
+    }
+
+    /// 诊断记录启动：建目录、补上次异常退出的标记、清理过期文件、接控制环探针与系统通知，
+    /// 并建好上传队列（共享开关打开时才会上传）。不启动控制环，测试可直接调用并指定目录与传输层。
+    func startSessionRecording(directory sessionsDirectory: URL? = nil, outboxDirectory: URL? = nil,
+                               transport: (any DiagnosticsTransport)? = nil, endpoint: URL? = nil) {
+        guard !SessionLogFormat.disabledByEnvironment() else { return }
+        sessionRecorder.onDiagnostic = { [weak self] message in
+            Task { @MainActor in
+                guard let self else { return }
+                self.log(self.sessionDiagnosticText(message))
+            }
+        }
+        sessionRecorder.start(directory: sessionsDirectory ?? appSupport().subdirectory("Sessions"))
+        sessionRecorder.onFinish = { [weak self] url, _, _ in
+            // 记录队列上回调；入队的压缩与读盘在上传器里走后台
+            Task { @MainActor in self?.diagnosticsUploader?.enqueue(sessionFile: url) }
+        }
+        client.tickObserver = { [sessionRecorder] trace in sessionRecorder.noteTick(trace) }
+        let uploader = DiagnosticsUploader(endpoint: endpoint ?? Self.diagnosticsEndpoint(),
+                                           outboxDirectory: outboxDirectory ?? appSupport().subdirectory("Outbox"),
+                                           transport: transport ?? URLSessionDiagnosticsTransport())
+        uploader.onEvent = { [weak self] event in
+            guard let self else { return }
+            self.log(self.diagnosticsEventText(event))
+        }
+        // 安全门：使能期间绝不上传
+        uploader.mayUpload = { [weak self] in !(self?.enabled ?? true) }
+        diagnosticsUploader = uploader
+        uploader.setSharing(diagnosticsSharing)
+        // 正常退出：正在进行的记录按 appQuit 收尾（同步落盘）
+        // 睡眠 / 唤醒：单调钟停走，靠标记还原时间线
+        let workspace = NSWorkspace.shared.notificationCenter
+        sessionObservers = [
+            NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+                                                   object: nil, queue: nil) { [sessionRecorder] _ in
+                sessionRecorder.finishForAppQuit()
+            },
+            workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [sessionRecorder] _ in
+                sessionRecorder.noteMark(.sleep)
+            },
+            workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [sessionRecorder] _ in
+                sessionRecorder.noteMark(.wake)
+            },
+        ]
+    }
+
+    private func enabledChangedForSession(_ isOn: Bool) {
+        if isOn {
+            // 先停下在途的上传，再做别的：使能期间控制环与网络都不该被上传打扰
+            diagnosticsUploader?.pause()
+            sessionRecorder.begin(manifest: sessionManifest(practice: sessionBeginIsPractice))
+        } else {
+            let context = sessionEndContext ?? (.operatorDisable, "")
+            sessionEndContext = nil
+            sessionRecorder.end(reason: context.reason, detail: context.detail)
+            diagnosticsUploader?.resume()
+        }
+        sessionBeginIsPractice = false
+    }
+
+    func recordSessionLink(_ state: DSClient.CommState) {
+        switch state {
+        case .connected(let host):
+            sessionRecorder.noteLink(connected: true, host: host)
+            armE2EEnableProbeIfEligible(host: host)
+        case .searching, .idle:
+            sessionRecorder.noteLink(connected: false)
+        }
+    }
+
+    /// 运行环境快照（begin 行）。不含主机名、用户名、文件路径；队伍号与机器人地址按 ADR-0011 保留。
+    func sessionManifest(practice: Bool) -> SessionManifest {
+        var manifest = SessionManifest()
+        let info = Bundle.main.infoDictionary
+        let process = ProcessInfo.processInfo
+        manifest.appVersion = info?["CFBundleShortVersionString"] as? String ?? ""
+        manifest.build = info?["CFBundleVersion"] as? String ?? ""
+        manifest.osVersion = process.operatingSystemVersionString
+        manifest.architecture = Self.compileArchitecture
+        manifest.cpuCores = process.processorCount
+        manifest.memoryGB = Int((Double(process.physicalMemory) / 1_073_741_824).rounded())
+        manifest.language = languageMode.rawValue
+        manifest.protocolKind = protocolKind.rawValue
+        if case .connected(let host) = commState {
+            manifest.connectedHost = host
+            manifest.simulator = Self.isLoopbackIPv4(host)
+        }
+        manifest.teamNumber = teamNumber
+        manifest.manualIP = manualIP.trimmingCharacters(in: .whitespaces)
+        manifest.candidates = DSClient.sendCandidates(
+            manualIP: manifest.manualIP.isEmpty ? nil : manifest.manualIP, teamNumber: teamNumber)
+        manifest.mode = "\(mode)"
+        manifest.alliance = "\(alliance)"
+        manifest.practice = practice
+        let configuration = client.configurationSnapshot
+        manifest.controlPeriodMS = Int((configuration.controlPeriod * 1000).rounded())
+        manifest.silenceLimitMS = Int((configuration.silenceLimit * 1000).rounded())
+        manifest.heartbeatLimitMS = Int((configuration.heartbeatLimit * 1000).rounded())
+        return manifest
+    }
+
+    /// E2E 专用（`MATCHSTICKS_DRIVER_STAION_E2E_ENABLE_PROBE=<秒>`）：连上**本机模拟器** 1 秒后自动使能一次，
+    /// 到点自动失能，用来在打包版里端到端验证使能诊断记录与共享上传。三重闸门——AUTO_SIM 会话、
+    /// 已连接、对端是回环地址——任一不满足即忽略，绝不会对真实机器人生效。
+    private func armE2EEnableProbeIfEligible(host: String) {
+        guard !e2eEnableProbeArmed, DSModel.isAutoSim, Self.isLoopbackIPv4(host),
+              let raw = DSEnvironment.currentString("E2E_ENABLE_PROBE"),
+              let seconds = Double(raw), seconds > 0, seconds <= 60 else { return }
+        e2eEnableProbeArmed = true
+        log(tr("E2E 使能探针：1 秒后自动使能，%.1f 秒后自动失能（仅本机模拟器）", seconds))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            MainActor.assumeIsolated { self?.setEnabled(true) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 + seconds) { [weak self] in
+            MainActor.assumeIsolated { self?.setEnabled(false) }
+        }
+    }
+
+    private func sessionDiagnosticText(_ message: SessionRecorder.Diagnostic) -> String {
+        switch message {
+        case .saved(let name): return tr("诊断记录已保存：%@", name)
+        case .startFailed(let name): return tr("诊断记录无法创建（%@），本次使能没有记录", name)
+        case .writeFailed(let name): return tr("诊断记录写入中断（%@），本次使能的记录不完整", name)
+        }
+    }
+
+    private func diagnosticsEventText(_ event: DiagnosticsUploaderEvent) -> String {
+        switch event {
+        case .enqueued(let name): return tr("诊断记录已加入上传队列：%@", name)
+        case .uploaded(let name): return tr("诊断记录已上传：%@", name)
+        case .retryScheduled(let name, let attempts, let error):
+            return tr("诊断记录暂未发出（第 %d 次：%@），稍后重试：%@", attempts, error, name)
+        case .rejected(let name, let status): return tr("接收端拒收了诊断记录（HTTP %d）：%@", status, name)
+        case .prepareFailed(let name): return tr("诊断记录无法打包上传：%@", name)
+        case .dropped(let count): return tr("待发送的诊断记录超过上限，丢弃最旧的 %d 份", count)
+        case .sharingDisabled(let removed): return tr("已关闭共享，删除 %d 份待发送的诊断记录", removed)
+        }
+    }
+
+    /// 测试入口：拿到底层的上传器（注入时钟、模拟网络变化）。
+    var diagnosticsUploaderForTest: DiagnosticsUploader? { diagnosticsUploader }
+
+    /// 测试同步点：等此前提交的记录操作执行完，再推进一拍（取 tick 落盘、检查尾段到期）。
+    func pumpSessionRecording() {
+        sessionRecorder.flush()
+        sessionRecorder.pump()
+    }
+
+    /// 测试同步点：立即收尾正在进行的记录（保留已登记的结束原因），不等待尾段。
+    func finishSessionRecordingNow() {
+        sessionRecorder.finishForAppQuit()
+    }
+
     // MARK: 日志
 
     private func appendBattery(_ v: Float) {
@@ -1872,6 +2123,7 @@ final class DSModel {
         }
         dsEvents.append(LogLine(id: nextRowID(), text: text))
         if dsEvents.count > 1000 { dsEvents.removeFirst(500) }
+        sessionRecorder.noteEvent(line)
     }
 
     /// 列表行身份发号器：滑窗截断（removeFirst）会让 `id: \.offset` 的全部行身份

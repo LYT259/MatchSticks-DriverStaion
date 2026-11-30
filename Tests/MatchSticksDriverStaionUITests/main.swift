@@ -66,6 +66,13 @@ struct UIStateTests {
             exit(failures.isEmpty ? 0 : 1)
         }
 
+        if CommandLine.arguments.contains("--first-ds-only") {
+            firstDriverStationTests(check)
+            print("MatchSticks Driver Station FIRST DS replica state: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
         if CommandLine.arguments.contains("--practice-only") {
             practiceProgressTests(check)
             print("MatchSticks Driver Station practice state: \(checks) checks, \(failures.count) failures")
@@ -482,8 +489,10 @@ struct UIStateTests {
         permissionRuntimeMonitorTests(check)
         firewallVerificationProbeTests(check)
         miniDriverStationTests(check)
+        firstDriverStationTests(check)
         localNetworkDiscoveryTests(check)
         updateChannelTests(check)
+        selectControlToggleTests(check)
         updateSchedulerTests(check)
         updateReachabilityTests(check)
         updateRequestRoutingTests(check)
@@ -495,6 +504,8 @@ struct UIStateTests {
         macHardwareInterfaceTests(check)
         audioOutputMuteTests(check)
         windowScreenPolicyTests(check)
+        sessionRecordingTests(check)
+        diagnosticsSharingTests(check)
 
         // ③ Mac 状态重采样在后台：主线程睡眠（不跑 runloop）期间采样仍推进
         let sampler = MacStatusMonitor.BackgroundSampler()
@@ -1581,10 +1592,10 @@ struct UIStateTests {
         check(!operationSource.contains("PracticeTimingEditor(model: model)") &&
               operationSource.components(separatedBy: "PracticeMatchTimeline(model: model)").count - 1 == 1,
               "Drive removes Practice Timing and keeps exactly one Match Timeline")
-        check(!settingsSource.contains("applyPracticeTimingPreset") &&
-              !operationSource.contains("applyPracticeTimingPreset()") &&
-              timingSource.components(separatedBy: "applyPracticeTimingPreset()").count - 1 == 1,
-              "the official timing preset stays in the Match Timeline header, exactly once")
+        check(operationSource.components(separatedBy: "applyPracticeTimingPreset()").count - 1 == 1 &&
+              !settingsSource.contains("applyPracticeTimingPreset") &&
+              !timingSource.contains("applyPracticeTimingPreset"),
+              "the official timing preset is applied exactly once, from the Match Timeline panel header on the Drive page")
         check(!operationSource.contains("openSettings") && !appSource.contains("OperationView(model: model, openSettings:"),
               "the obsolete Adjust Practice Durations navigation is removed")
         check(!appSource.contains("tr(\"驾驶控制\")") && !appSource.contains(": model.uiStatus)"),
@@ -1599,7 +1610,8 @@ struct UIStateTests {
               !englishTable.contains("Shortcuts apply only in the foreground"),
               "translations for the removed safety-bar texts are deleted")
 
-        // Task 1 放置守卫：恢复左驾驶、右练习赛与时间线的窄分栏；Practice Timing 移除。
+        // Task 1 放置守卫（2026-11-29 修订）：上排仍是左驾驶、右练习赛两栏；比赛时间线不再进栏，
+        // 恢复成整幅横条（从内容区最左缘到最右缘），「应用官方时序」在面板标题行右端。
         check(!setupSource.contains("1040") && !settingsSource.contains("1040"),
               "Connection and Settings content no longer caps at 1040 points")
         check(setupSource.contains(".frame(maxWidth: .infinity)") &&
@@ -1617,11 +1629,28 @@ struct UIStateTests {
               !englishTable.contains("Start Auto Practice"),
               "Start Practice Match is translated and the Auto wording is retired")
         check(sourceOrder(["DSPanel(title: tr(\"驾驶模式\"))", "DSPanel(title: tr(\"联盟站位\"))", "maintenancePanel",
-                           "DSPanel(title: tr(\"练习赛\"))", "DSPanel(title: tr(\"比赛时间线\"),",
-                           "PracticeMatchTimeline(model: model)", "if model.practiceSeasonYear == 2022"], in: operationSource),
-              "Drive uses the narrow left driving column and the right practice/timeline column")
+                           "DSPanel(title: tr(\"练习赛\"))", "if model.practiceSeasonYear == 2022",
+                           "matchTimelinePanel", "DSPanel(title: tr(\"比赛时间线\"))",
+                           "PracticeMatchTimeline(model: model)"], in: operationSource),
+              "Drive keeps the two top columns (driving | practice) and puts the Match Timeline after them as its own full-width row")
+        check(sourceOrder(["DSPanel(title: tr(\"练习赛\"))", "if model.practiceSeasonYear == 2022", "matchTimelinePanel"],
+                          in: operationSource) &&
+              operationSource.components(separatedBy: "matchTimelinePanel").count - 1 == 2,
+              "the 2022 Timeout panel stays in the practice column and the timeline panel is defined and used exactly once")
         check(!operationSource.contains("practiceTimingPanel"),
               "the old practice timing panel is removed")
+        check(!operationSource.contains("subtitle: tr(\"比赛时间线\")") &&
+              !operationSource.contains("DSPanel(title: tr(\"比赛时间线\"), subtitle:") &&
+              !timingSource.contains("拖动分隔线调整各阶段时长；用于下一次练习。") &&
+              !timingSource.contains("0 秒关闭；开启至少 5 秒，保证完整播报"),
+              "the Match Timeline panel loses its two gray helper lines (panel subtitle and preparation-time hint)")
+        check(!englishTable.contains("拖动分隔线调整各阶段时长；用于下一次练习。") &&
+              !englishTable.contains("0 秒关闭；开启至少 5 秒，保证完整播报"),
+              "translations for the two removed timeline helper lines are deleted")
+        check(operationSource.contains(".trailingAccessory {") &&
+              sourceOrder(["DSPanel(title: tr(\"比赛时间线\")) {", ".trailingAccessory {",
+                           "Button(tr(\"应用官方时序\"))"], in: operationSource),
+              "Apply Official Timing sits at the trailing end of the Match Timeline panel's title row")
 
         check(timingSource.contains("struct PracticeMatchTimeline: View") &&
               timingSource.contains("struct PracticeDurationCards: View") &&
@@ -1650,7 +1679,7 @@ struct UIStateTests {
               "every segment, including the 3-second Transition Shift, receives start/end time labels")
         check(timingSource.contains("if item.segment.duration <= 3 {"),
               "any segment of 3 seconds or less, including Transition Shift or Auto→Teleop, suppresses its title and shows only seconds")
-        for key in ["拖动分隔线调整各阶段时长；用于下一次练习。", "左右拖动，松开后保存", "拖动调整 %@ 与 %@ 的时长"] {
+        for key in ["左右拖动，松开后保存", "拖动调整 %@ 与 %@ 的时长"] {
             check(englishTable.contains("\"\(key)\" = \""), "English translation exists for timeline drag text: \(key)")
         }
 
@@ -1769,7 +1798,8 @@ struct UIStateTests {
             check(false, "duration cards render a bitmap")
         }
 
-        // 整页渲染：左侧 Drive Mode / Alliance Station / 维护，右侧 Practice Match / Match Timeline。
+        // 整页渲染：上排左 Drive Mode / Alliance Station / 维护、右 Practice Match；比赛时间线整幅横条在最下面一行，
+        // 从内容区最左缘铺到最右缘，「应用官方时序」在它标题行的右端。
         // ScrollView 在 ImageRenderer 下不出内容，改走真实离屏窗口 + cacheDisplay。
         for (driveWidth, driveHeight) in [(1200, 1150), (760, 1050)] {
             guard let drive = windowRenderedBitmap(OperationView(model: timelineModel)
@@ -1796,18 +1826,30 @@ struct UIStateTests {
                   "Alliance Selection stays narrow in the left driving column at \(driveWidth) points")
             if let trackStart = segmentPixel(drive, y: fillRow, last: false),
                let trackEnd = segmentPixel(drive, y: fillRow, last: true) {
-                check(trackStart > driveWidth / 2 - 20 && trackStart > alliance.end + 8,
-                      "the match timeline lives in the right practice column at \(driveWidth) points")
+                // 内容区左缘 = 页面内边距 24 + 面板内边距 16 = 40。
+                check(abs(trackStart - 40) <= 4,
+                      "the match timeline starts at the left content edge at \(driveWidth) points (starts at \(trackStart))")
+                check(trackStart < alliance.start + 60,
+                      "the match timeline is a full-width row instead of living in the right column at \(driveWidth) points")
                 check(trackEnd >= driveWidth - 31 - scrollerWidth,
                       "the timeline track reaches the right content edge at \(driveWidth) points")
             } else {
                 check(false, "the timeline track extents can be measured at \(driveWidth) points")
             }
+            check(track.rows.lowerBound > allianceLast + 40,
+                  "the match timeline row sits below the two-column top row at \(driveWidth) points")
             check(maxVerticalRunOutsideRows(drive, hex: 0xF2D14B, rows: track.rows) < 30,
                   "no leftover Transition Shift card renders outside the timeline at \(driveWidth) points")
 
+            // 时间线面板标题行在轨道上方 67–97pt；它的右半边应有按钮文字（「应用官方时序」在标题行右端）。
+            let titleBand = max(0, track.rows.lowerBound - 104)..<(max(1, track.rows.lowerBound - 60))
+            let titleRightHalf = (driveWidth / 2)..<max(driveWidth / 2 + 1, driveWidth - 24)
+            check(!pixelsWhere(drive, hex: 0x232327, xRange: titleRightHalf, yRange: titleBand).isEmpty,
+                  "Apply Official Timing renders in the top-right of the Match Timeline panel at \(driveWidth) points")
+
             // 上排右列 Practice Match：两张时长卡（Auto 深蓝 + Teleop 蓝），无黄色摘要卡。
-            let topRows = 0..<max(1, track.rows.lowerBound - 8)
+            // 只在时间线卡片（轨道上方 113pt 起）以上找，避免把时间线里的深蓝自动段算进来。
+            let topRows = 0..<max(1, track.rows.lowerBound - 125)
             let rightColumns = max(0, driveWidth / 2 - 60)..<driveWidth
             let navyPixels = pixelsWhere(drive, hex: 0x131F25, xRange: rightColumns, yRange: topRows)
             check(!navyPixels.isEmpty,
@@ -1877,7 +1919,7 @@ struct UIStateTests {
             check(panel.contains("HStack(") && !panel.contains("VStack"),
                   "Launch Dashboard shares the Dashboard row's HStack instead of stacking below")
             if let controlStart = panel.range(of: "DSMultiSelectControl(")?.lowerBound,
-               let controlEnd = panel.range(of: ".frame(width: 460)")?.upperBound,
+               let controlEnd = panel.range(of: ".frame(minWidth: 160, maxWidth: 460)")?.upperBound,
                let launchStart = panel.range(of: "Button(tr(\"启动 Dashboard\"))")?.lowerBound {
                 check(controlStart < controlEnd && controlEnd <= launchStart &&
                       panel[controlEnd..<launchStart].allSatisfy(\.isWhitespace),
@@ -1885,12 +1927,64 @@ struct UIStateTests {
             } else {
                 check(false, "Dashboard control and Launch button can be located in the row")
             }
+            check(panel.contains(".lineLimit(1)") && panel.contains(".fixedSize()"),
+                  "Launch Dashboard stays one unwrapped line so a narrow row can never squeeze it into a vertical bar")
             check(panel.components(separatedBy: "DSSelectOption(value:").count - 1 == 1,
                   "Launch Dashboard is a separate button, not a fourth segment")
             check(panel.contains(".disabled(model.dashboardSelection.isEmpty)"),
                   "Launch Dashboard stays disabled for an empty selection")
         } else {
             check(false, "Dashboard panel source can be located")
+        }
+        // 行布局根因守卫：标题不能撑满剩余宽度。HStack 会把「撑满的标题」和可伸缩控件平分空间，
+        // 控件最多拿到行宽的一半——旧布局在主窗口最小宽度下就把启动按钮压成了 198pt 高的竖条。
+        if let rowStart = settingsSource.range(of: "private func settingsRow")?.lowerBound,
+           let rowEnd = settingsSource.range(of: "static let rowTitleFont")?.lowerBound {
+            let row = String(settingsSource[rowStart..<rowEnd])
+            check(row.contains("Spacer(minLength: 0)") && !row.contains(".frame(maxWidth: .infinity"),
+                  "settings rows keep the title at its own width and give the control first claim on the space")
+        } else {
+            check(false, "the settingsRow helper can be isolated")
+        }
+
+        // 设置页整页（真实离屏窗口）：Dashboard 行在宽窗、窄窗、甚至比主窗口最小宽度还窄时都保持一行高。
+        // 回归（旧布局实测）：内容区 843pt（主窗口最小宽度）时卡片高 198pt，启动按钮被压成一字一行。
+        let settingsModel = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.settings-row").defaults,
+                                    persistenceEnabled: false)
+        for settingsWidth in [843, 700, 560] {
+            guard let settings = windowRenderedBitmap(SettingsView(model: settingsModel)
+                .frame(width: CGFloat(settingsWidth), height: 1400)
+                .background(DSTheme.canvas),
+                width: settingsWidth, height: 1400) else {
+                check(false, "Settings renders a bitmap at \(settingsWidth) points wide")
+                continue
+            }
+            // 卡片左内边距处（x = 30）自上而下的白底区段 = 各分组卡片；第 3 块是 Dashboard。
+            guard let dashboardCard = whiteCardRuns(settings, x: 30).dropFirst(2).first else {
+                check(false, "the Dashboard card can be located at \(settingsWidth) points wide")
+                continue
+            }
+            check(dashboardCard.end - dashboardCard.start <= 64,
+                  "the Dashboard row stays one row high at \(settingsWidth) points wide (card is \(dashboardCard.end - dashboardCard.start) pt)")
+            // 主窗口最小宽度下，控件组合还要保持自然宽度（分段控件 460 + 间距 + 按钮），不被挤到右半边。
+            if settingsWidth == 843 {
+                let midY = (dashboardCard.start + dashboardCard.end) / 2
+                let borders = (141..<(settingsWidth - 24)).filter {
+                    colorNear(settings, x: $0, y: midY, hex: 0xDEDEE3, tolerance: 0.03)
+                }
+                if borders.count >= 3 {
+                    let trackLeft = borders.first!
+                    let buttonRight = borders.dropLast().last!
+                    let cardRight = borders.last!
+                    // 自然宽度 = 分段控件 460 + 间距 10 + 启动按钮（约 112）；留 10pt 余量给字体渲染差异。
+                    check(buttonRight - trackLeft >= 570,
+                          "the Dashboard control keeps its natural width at the minimum window width (\(buttonRight - trackLeft) pt)")
+                    check(abs((cardRight - buttonRight) - 16) <= 1,
+                          "Launch Dashboard ends one row inset from the card edge (gap \(cardRight - buttonRight) pt)")
+                } else {
+                    check(false, "the Dashboard track and Launch button borders can be measured at 843 points")
+                }
+            }
         }
         check(!settingsSource.contains("checkmark.square") && !settingsSource.contains("\"square\"") &&
               !controlsSource.contains("checkmark.square") && !controlsSource.contains("\"square\""),
@@ -2156,7 +2250,16 @@ private func windowRenderedBitmap<V: View>(_ view: V, width: Int, height: Int) -
     NSGraphicsContext.restoreGraphicsState()
     window.orderOut(nil)
     window.close()
+    dumpBitmapIfRequested(rep, name: "page-\(width)x\(height)")
     return rep
+}
+
+/// 可选：设置 MATCHSTICKS_UI_DUMP_DIR（绝对路径）时把整页渲染结果存成 PNG，供人工目检；不影响任何断言。
+private func dumpBitmapIfRequested(_ bitmap: NSBitmapImageRep, name: String) {
+    guard let dir = ProcessInfo.processInfo.environment["MATCHSTICKS_UI_DUMP_DIR"], dir.hasPrefix("/"),
+          let png = bitmap.representation(using: .png, properties: [:]) else { return }
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
 }
 
 private func segmentFill(_ kind: PracticeTimeline.SegmentKind) -> UInt32 {
@@ -2190,6 +2293,22 @@ private func colorDistance(_ bitmap: NSBitmapImageRep, x: Int, y: Int, hex: UInt
     let dg = Double(c.greenComponent) - expected.1
     let db = Double(c.blueComponent) - expected.2
     return (dr * dr + dg * dg + db * db).squareRoot()
+}
+
+/// 竖直扫描线 x 上自上而下的白底区段（浅色外观下设置页的分组卡片），忽略短于 8pt 的碎段。
+private func whiteCardRuns(_ bitmap: NSBitmapImageRep, x: Int) -> [(start: Int, end: Int)] {
+    var runs: [(start: Int, end: Int)] = []
+    var runStart: Int? = nil
+    func isWhite(_ y: Int) -> Bool {
+        guard let c = bitmap.colorAt(x: x, y: y) else { return false }
+        return c.redComponent > 0.985 && c.greenComponent > 0.985 && c.blueComponent > 0.985
+    }
+    for y in 0..<bitmap.pixelsHigh where y == 0 || isWhite(y - 1) != isWhite(y) {
+        if isWhite(y) { runStart = y }
+        else if let start = runStart, y - start >= 8 { runs.append((start, y - 1)) }
+    }
+    if let start = runStart, bitmap.pixelsHigh - start >= 8 { runs.append((start, bitmap.pixelsHigh - 1)) }
+    return runs
 }
 
 /// 时间线轨道行：同一行里同时出现深蓝 / 红 / 蓝 / 黄四种区段填充色（滑杆行最多只有一种色调）。

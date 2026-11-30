@@ -71,6 +71,7 @@ swiftc -parse-as-library -swift-version 5 \
   Sources/MatchSticksDriverStaion/UpdateCheckScheduler.swift Sources/MatchSticksDriverStaion/UpdateReachability.swift \
   Sources/MatchSticksDriverStaion/UpdateProbeTransport.swift Sources/MatchSticksDriverStaion/UpdateRequestRouting.swift \
   Sources/MatchSticksDriverStaion/UpdateRequestTransport.swift Sources/MatchSticksDriverStaion/Views/UpdateBadge.swift \
+  Sources/MatchSticksDriverStaion/DiagnosticsUploader.swift \
   Sources/MatchSticksDriverStaion/MainWindowDoubleClick.swift \
   .build/uitest/BundleModuleShim.swift Sources/MatchSticksDriverStaion/Shortcuts.swift \
   Sources/MatchSticksDriverStaion/XInputUSB/F310XInputReport.swift \
@@ -93,8 +94,10 @@ swiftc -parse-as-library -swift-version 5 \
   Sources/MatchSticksDriverStaion/Views/DriverStationBrand.swift \
   Sources/MatchSticksDriverStaion/Views/AppIconAppearanceCards.swift \
   Sources/MatchSticksDriverStaion/Views/PermissionsView.swift \
+  Sources/MatchSticksDriverStaion/Views/SettingsView.swift \
   Tests/MatchSticksDriverStaionUITests/main.swift Tests/MatchSticksDriverStaionUITests/F310XInputReportTests.swift \
   Tests/MatchSticksDriverStaionUITests/UpdateChannelTests.swift \
+  Tests/MatchSticksDriverStaionUITests/SelectControlToggleTests.swift \
   Tests/MatchSticksDriverStaionUITests/UpdateSchedulerTests.swift \
   Tests/MatchSticksDriverStaionUITests/UpdateReachabilityTests.swift \
   Tests/MatchSticksDriverStaionUITests/UpdateRequestRoutingTests.swift \
@@ -115,11 +118,21 @@ swiftc -parse-as-library -swift-version 5 \
   Tests/MatchSticksDriverStaionUITests/AppIconAppearanceTests.swift \
   Tests/MatchSticksDriverStaionUITests/DriverStationBrandTests.swift \
   Sources/MatchSticksDriverStaion/Views/MiniNIClassicView.swift \
-  Sources/MatchSticksDriverStaion/Views/MiniFIRSTModernView.swift \
   Sources/MatchSticksDriverStaion/Views/MiniView.swift Sources/MatchSticksDriverStaion/MiniDriverStation.swift \
+  Sources/MatchSticksDriverStaion/AppFonts.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSSkin.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSControls.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSPresentation.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSMainPage.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSGamepadPage.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSSettingsPage.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSLogPage.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDriverStationView.swift \
   Sources/MatchSticksDriverStaion/MiniFloatingWindow.swift \
+  Sources/MatchSticksDriverStaion/WindowChromeAccessory.swift \
   Sources/MatchSticksDriverStaion/WindowScreenPolicy.swift \
   Tests/MatchSticksDriverStaionUITests/MiniDriverStationTests.swift \
+  Tests/MatchSticksDriverStaionUITests/FIRSTDriverStationTests.swift \
   Tests/MatchSticksDriverStaionUITests/LocalNetworkDiscoveryTests.swift \
   Tests/MatchSticksDriverStaionUITests/PermissionRuntimeMonitorTests.swift \
   Tests/MatchSticksDriverStaionUITests/FirewallVerificationProbeTests.swift \
@@ -128,6 +141,8 @@ swiftc -parse-as-library -swift-version 5 \
   Tests/MatchSticksDriverStaionUITests/MacHardwareMonitoringTests.swift \
   Tests/MatchSticksDriverStaionUITests/MacHardwareInterfaceTests.swift \
   Tests/MatchSticksDriverStaionUITests/AcceptanceHooksTests.swift \
+  Tests/MatchSticksDriverStaionUITests/SessionRecordingTests.swift \
+  Tests/MatchSticksDriverStaionUITests/DiagnosticsSharingTests.swift \
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuite.swift \
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuiteTests.swift \
   -o .build/MatchSticksDriverStaionUIStateTests

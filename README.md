@@ -51,7 +51,7 @@ Versions up to v0.1.0-alpha.7 cannot verify the new update signature. Install v0
 
 ## Privacy
 
-Everything runs on your Mac. Robot connections, logs and captures stay there. The only other network traffic is the update check against GitHub.
+Everything runs on your Mac. Robot connections, logs and captures stay there. Each enable run also saves a diagnostic log on your Mac, deleted after 14 days. The setting “Share diagnostic data” is off by default. If you turn it on, that log is uploaded to the developer after each enable run ends. It contains your team number and the robot's IP address, but no gamepad input or robot program output. The only other network traffic is the update check against GitHub.
 
 ## Languages
 

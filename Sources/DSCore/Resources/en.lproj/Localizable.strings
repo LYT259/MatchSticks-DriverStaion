@@ -139,7 +139,6 @@
 "比赛年份" = "Season";
 "应用官方时序" = "Apply Official Timing";
 "比赛时间线" = "Match Timeline";
-"拖动分隔线调整各阶段时长；用于下一次练习。" = "Drag the dividers to adjust phase durations for the next practice run.";
 "左右拖动，松开后保存" = "Drag horizontally; release to save";
 "拖动调整 %@ 与 %@ 的时长" = "Drag to adjust the durations of %@ and %@";
 "过渡" = "Transition";
@@ -154,7 +153,6 @@
 "自动识别" = "Auto Detect";
 "准备时间" = "Preparation Time";
 "关闭" = "Off";
-"0 秒关闭；开启至少 5 秒，保证完整播报" = "0s disables preparation; enabling requires at least 5s for the full announcement";
 "准备时间须为 0 秒或至少 %d 秒，才能完整播报" = "Preparation time must be 0s or at least %ds for the full announcement";
 "播放阶段提示音" = "Play Phase Sounds";
 "播放使能/失能音效" = "Play Enable/Disable Sounds";
@@ -538,7 +536,6 @@
 "更新渠道" = "Update Channel";
 "稳定版" = "Stable";
 "测试版" = "Beta";
-"测试版会同时接收稳定版与测试版更新；切换渠道后在 GitHub 可达时立即重新检查。" = "Beta receives both stable and beta updates. Switching channels re-checks immediately once GitHub is reachable.";
 
 /* ===== CameraView（摄像头页：MOCK 图像源）===== */
 "模拟器 MOCK 图像源（真实 SystemCore 流协议待实测）" = "Simulator MOCK image source (real SystemCore stream protocol TBD)";
@@ -677,3 +674,25 @@
 "开始 Timeout" = "Start Timeout";
 "取消 Timeout" = "Cancel Timeout";
 "Timeout 进行中" = "Timeout in progress";
+
+/* ===== 使能诊断记录（DSModel：每次使能一份；SessionRecorder 回报与 E2E 探针）===== */
+"诊断记录已保存：%@" = "Diagnostic log saved: %@";
+"诊断记录无法创建（%@），本次使能没有记录" = "Could not create the diagnostic log (%@); this enable run was not recorded";
+"诊断记录写入中断（%@），本次使能的记录不完整" = "Diagnostic log write failed (%@); the record of this enable run is incomplete";
+"E2E 使能探针：1 秒后自动使能，%.1f 秒后自动失能（仅本机模拟器）" = "E2E enable probe: enabling in 1 s, disabling after %.1f s (local simulator only)";
+
+/* ===== 诊断数据共享（DSModel 上传器回报 / SettingsView 诊断数据面板；ADR-0011）===== */
+"诊断数据" = "Diagnostic data";
+"共享诊断数据，帮助改进软件" = "Share diagnostic data to help improve the app";
+"默认关闭。开启后，每次使能结束且网络可用时，自动上传一份连接诊断记录；上不了网就等能上网再发。记录包含队伍号与机器人 IP 地址、连接状态与收发时序，不含手柄输入、机器人程序输出、Game Data 和赛事名称。" = "Off by default. When on, a connection diagnostic log is uploaded automatically after each enable run ends, as soon as the network is available; if the network is down it waits until it is back. The log contains your team number and robot IP address, connection state and packet timing. It contains no gamepad input, robot program output, Game Data or event names.";
+"这个构建没有配置上传地址，暂时无法共享。" = "This build has no upload endpoint configured, so sharing is unavailable.";
+"上传状态" = "Upload status";
+"已上传 %d 份，待发送 %d 份" = "%d uploaded, %d waiting to send";
+"已上传 %d 份，没有待发送的" = "%d uploaded, nothing waiting";
+"诊断记录已加入上传队列：%@" = "Diagnostic log queued for upload: %@";
+"诊断记录已上传：%@" = "Diagnostic log uploaded: %@";
+"诊断记录暂未发出（第 %d 次：%@），稍后重试：%@" = "Diagnostic log not sent yet (attempt %d: %@), will retry: %@";
+"接收端拒收了诊断记录（HTTP %d）：%@" = "The server rejected a diagnostic log (HTTP %d): %@";
+"诊断记录无法打包上传：%@" = "Could not package a diagnostic log for upload: %@";
+"待发送的诊断记录超过上限，丢弃最旧的 %d 份" = "Too many diagnostic logs waiting; dropped the oldest %d";
+"已关闭共享，删除 %d 份待发送的诊断记录" = "Sharing turned off; deleted %d diagnostic logs waiting to be sent";

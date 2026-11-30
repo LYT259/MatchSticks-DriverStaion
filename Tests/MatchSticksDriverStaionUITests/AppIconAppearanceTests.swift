@@ -394,6 +394,18 @@ func appIconAppearanceTests(_ check: @MainActor (@autoclosure () -> Bool, String
     } else {
         check(false, "the settingsSubgroup helper exists")
     }
+    // 子分组标题的字体与本软件其它设置行一致（13pt 中等、主文字色），不再是一行灰色小字。
+    check(settingsSource.contains("static let rowTitleFont = Font.system(size: 13, weight: .medium)") &&
+          settingsSource.components(separatedBy: ".font(Self.rowTitleFont)").count - 1 == 2,
+          "Icon Style / Icon Appearance subgroup titles use the same 13pt medium font as every settings row title")
+    if let subgroupStart = settingsSource.range(of: "private func settingsSubgroup")?.lowerBound,
+       let subgroupEnd = settingsSource.range(of: "private var settingsSeparator")?.lowerBound {
+        let subgroup = String(settingsSource[subgroupStart..<subgroupEnd])
+        check(!subgroup.contains(".font(.system(size: 12))") && !subgroup.contains("DSTheme.textSecondary"),
+              "the subgroup title is no longer rendered as gray 12pt secondary text")
+    } else {
+        check(false, "the settingsSubgroup helper body can be isolated")
+    }
     check(!settingsSource.contains("iconPanel") && !settingsSource.contains("settingsGroup(tr(\"应用图标\"))"),
           "app-icon settings live inside General instead of their own panel group")
     check(!settingsSource.contains("Finder 与启动台图标由应用包提供") && !settingsSource.contains("只影响运行中的 Dock"),
