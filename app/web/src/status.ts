@@ -17,7 +17,8 @@ export interface Derived {
   explanation: string;
 }
 
-const MODE_NAMES = ["遥控", "自动", "测试"];
+// Indexed by NIMode raw value: 0 teleoperated, 1 test, 2 autonomous.
+const MODE_NAMES = ["遥控", "测试", "自动"];
 
 export function derive(s: CoreStatus): Derived {
   const connected = s.commState === "connected";

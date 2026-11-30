@@ -27,6 +27,13 @@ struct UIStateTests {
             if !condition() { failures.append(name) }
         }
 
+        if let index = CommandLine.arguments.firstIndex(of: "--ui-reference"), index + 1 < CommandLine.arguments.count {
+            let directory = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+            let result = UiReferenceSnapshots.render(into: directory)
+            print("UI reference snapshots: \(result.written) written, \(result.failed.count) failed → \(directory.path)")
+            for failure in result.failed { print("FAIL: \(failure)") }
+            exit(result.failed.isEmpty ? 0 : 1)
+        }
         if CommandLine.arguments.contains("--brand-only") {
             driverStationBrandTests(check)
             print("MatchSticks Driver Station brand state: \(checks) checks, \(failures.count) failures")

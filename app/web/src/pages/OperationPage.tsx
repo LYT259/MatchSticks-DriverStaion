@@ -18,10 +18,11 @@ function Panel({ title, subtitle, children, trailing }: { title: string; subtitl
   );
 }
 
+// NIMode raw values (DSCore): teleoperated = 0, test = 1, autonomous = 2. UI order follows OperationView.
 const MODES = [
   { mode: 0, title: t("遥控"), symbol: "🎮" },
-  { mode: 1, title: t("自动"), symbol: "⤴" },
-  { mode: 2, title: t("测试"), symbol: "🔧" },
+  { mode: 2, title: t("自动"), symbol: "⤴" },
+  { mode: 1, title: t("测试"), symbol: "🔧" },
 ] as const;
 
 // Labels in AllianceStation raw order: red1..red3 = 0..2, blue1..blue3 = 3..5.

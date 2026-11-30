@@ -1,0 +1,113 @@
+import AppKit
+import SwiftUI
+import DSCore
+
+/// UI 基准截图：把真实 RootView 在受控模型状态下离屏渲染为 PNG，作为 Tauri 前端「像素级一致」验收的基准。
+/// 用法：`.build/MatchSticksDriverStaionUIStateTests --ui-reference <输出目录>`
+/// 产物：`<page>-<state>-<light|dark>@2x.png`，内容区 1100×720（与 Tauri 窗口内容尺寸一致），scale 2。
+enum UiReferenceSnapshots {
+    static let size = CGSize(width: 1100, height: 720)
+
+    struct State: Sendable {
+        let name: String
+        let apply: @MainActor (DSModel) -> Void
+    }
+
+    static let states: [State] = [
+        State(name: "disconnected") { model in
+            model.teamNumber = 0
+            model.commState = .idle
+        },
+        State(name: "connected") { model in
+            model.teamNumber = 1234
+            model.commState = .connected(host: "10.12.34.2")
+            model.robotTrace.hasRobotCode = true
+            model.robotStatus = RobotStatus()
+            model.batteryVolts = 12.42
+        },
+        State(name: "enabled") { model in
+            model.teamNumber = 1234
+            model.commState = .connected(host: "10.12.34.2")
+            model.robotTrace.hasRobotCode = true
+            model.batteryVolts = 12.31
+            model.setEnabled(true)
+        },
+        State(name: "estop") { model in
+            model.teamNumber = 1234
+            model.commState = .connected(host: "10.12.34.2")
+            model.robotTrace.hasRobotCode = true
+            model.batteryVolts = 12.31
+            model.triggerEstop()
+        },
+        State(name: "practice") { model in
+            model.teamNumber = 1234
+            model.commState = .connected(host: "10.12.34.2")
+            model.robotTrace.hasRobotCode = true
+            model.batteryVolts = 12.2
+            model.setEnabled(true)
+            model.practicePhase = .teleoperated
+            model.practiceRemaining = 63.4
+        },
+    ]
+
+    static let pages: [(id: String, page: RootView.Page)] = [
+        ("operation", .operation), ("setup", .setup), ("joysticks", .usb), ("mac", .mac),
+        ("robot", .robot), ("camera", .camera), ("messages", .messages), ("permissions", .permissions), ("settings", .settings),
+    ]
+
+    /// 用离屏 NSWindow + NSHostingView 的 cacheDisplay 渲染：ImageRenderer 不渲染 ScrollView 内容，
+    /// 而真实布局与绘制路径（与窗口一致）只能经 hosting view 获得。
+    @MainActor
+    static func render(into directory: URL) -> (written: Int, failed: [String]) {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var written = 0
+        var failed: [String] = []
+        let icons = URL(fileURLWithPath: "Sources/MatchSticksDriverStaion/Resources/AppIcons")
+        for state in states {
+            for page in pages {
+                for appearance in [ColorScheme.light, .dark] {
+                    let suiteName = "org.ghfrc.driverstation.test.uireference.\(state.name).\(page.id)"
+                    let suite = UserDefaults(suiteName: suiteName) ?? .standard
+                    suite.removePersistentDomain(forName: suiteName)
+                    let model = DSModel(settingsDefaults: suite, persistenceEnabled: true) { center in
+                        center.artworkLoader = { name in NSImage(contentsOf: icons.appendingPathComponent("\(name).png")) }
+                        center.applier = { _ in }
+                    }
+                    state.apply(model)
+                    let view = RootView(model: model, updates: UpdateCenter(), windowFlow: DriverStationWindowFlow(), initialPage: page.page, chromeAccessoryEnabled: false)
+                        .environment(\.colorScheme, appearance)
+                    let hosting = NSHostingView(rootView: view)
+                    hosting.frame = NSRect(origin: .zero, size: size)
+                    let window = NSWindow(contentRect: hosting.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                    window.appearance = NSAppearance(named: appearance == .dark ? .darkAqua : .aqua)
+                    window.contentView = hosting
+                    window.layoutIfNeeded()
+                    hosting.layoutSubtreeIfNeeded()
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+                    hosting.layoutSubtreeIfNeeded()
+                    let name = "\(page.id)-\(state.name)-\(appearance == .light ? "light" : "dark")@2x.png"
+                    guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+                        failed.append("\(name): no bitmap rep"); window.close(); continue
+                    }
+                    hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                    guard let png = rep.representation(using: .png, properties: [:]) else {
+                        failed.append("\(name): png encode failed"); window.close(); continue
+                    }
+                    do {
+                        try png.write(to: directory.appendingPathComponent(name))
+                        written += 1
+                    } catch {
+                        failed.append("\(name): \(error.localizedDescription)")
+                    }
+                    window.close()
+                }
+            }
+        }
+        return (written, failed)
+    }
+
+    private static func suiteSuiteName(_ defaults: UserDefaults) -> String {
+        // volatile / persistent domain name for cleanup; not used for anything else
+        return "org.ghfrc.driverstation.test.uireference"
+    }
+}
