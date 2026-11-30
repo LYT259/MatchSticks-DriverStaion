@@ -1,7 +1,7 @@
 # 使能诊断接收端
 
 MatchSticks Driver Station 的使能诊断记录接收端（[ADR-0011](../../docs/decisions/0011-enable-session-diagnostics-sharing.md)）。
-一个 Cloudflare Worker 加一个 D1 库，都在免费额度内，不需要绑卡。
+一份代码、一个 D1 库，部署在 Cloudflare 的两个地方（Workers 和 Pages Functions），都在免费额度内，不需要绑卡，也不需要域名。
 
 它做三件事：收下应用上传的记录并按规则贴标签（正常 / 可疑 / 有问题）；提供一个带口令的清单页；
 给 AI 会话一个 JSON 接口用来复核。标签只是筛子，结论由人复核原始记录后写回。
@@ -16,22 +16,35 @@ npm run typecheck
 npm run dev          # 本地起在 http://127.0.0.1:8787，D1 用本地模拟
 ```
 
-## 首次部署
+## 两个地址，为什么要两个
 
-```bash
-npm run db:create    # 建库，把输出的 database_id 填进 wrangler.toml
-npm run db:init      # 建表（schema.sql 可重复执行）
-npx wrangler secret put ACCESS_KEY     # 清单页口令，自己生成一个长随机串
-npm run deploy
-```
+| 部署目标 | 地址 | 国内直连 |
+| --- | --- | --- |
+| Pages Functions | `https://matchsticks-diagnostics.pages.dev` | 能通，应用的第一顺位 |
+| Workers | `https://matchsticks-diagnostics.liuyutong259.workers.dev` | 不通，要代理；第二顺位 |
 
-部署后 Worker 的地址就是应用里 `MSDiagnosticsEndpoint` 要填的上传地址，路径是 `/v1/sessions`。
-现网地址是 `https://matchsticks-diagnostics.liuyutong259.workers.dev`（2026-11-30 部署），应用打包时默认写入的就是它。
+两者是同一份代码、同一个库。`workers.dev` 在国内被污染了 DNS，TLS 握手也会被拦；`pages.dev` 两样都没有。
+2026-11-30 从国内家庭宽带绑定物理网卡实测，IPv4 和 IPv6 都通。依据与取舍见 [ADR-0013](../../docs/decisions/0013-diagnostics-upload-via-pages-and-endpoint-rotation.md)。
+
+应用把两个地址都写进队列，一次失败就换下一个（`build-app.sh` 的默认值）。清单页用哪个地址打开都行，在国内不开代理就用 Pages 那个。
 
 访问口令保存在部署者本机 `~/.ghds-release-keys/diagnostics-access-key`，不入库。
 
-默认的 `workers.dev` 域名在国内直连访问不了，经代理可以。没代理的国内队伍上传会一直排队，
-要解决需要把自己托管在 Cloudflare 的域名绑到这个 Worker 上，再把 `build-app.sh` 里的默认地址换成自己的域名。
+## 首次部署
+
+```bash
+npm run db:create    # 建库，把输出的 database_id 填进两份 wrangler.toml（根目录一份、pages/ 一份）
+npm run db:init      # 建表（schema.sql 可重复执行）
+
+npx wrangler secret put ACCESS_KEY   # Workers 的清单页口令，自己生成一个长随机串
+npm run deploy                        # → workers.dev
+
+npm run project:pages                 # Pages 项目，只需建一次
+npm run secret:pages                  # 口令。一定要在部署之前设；部署后才设的，要重新部署一次才生效
+npm run deploy:pages                  # → pages.dev
+```
+
+改了代码，`npm run deploy` 和 `npm run deploy:pages` 都要跑，两边保持一致。
 
 ## 看清单
 
