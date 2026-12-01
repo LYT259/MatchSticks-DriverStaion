@@ -113,8 +113,9 @@ func updateChannelTests(_ check: @MainActor (@autoclosure () -> Bool, String) ->
     check(updateSourceOrder(["generalPanel", "updatePanel", "dashboardPanel"], in: settingsSource) &&
           !settingsSource.contains("private var iconPanel"),
           "the Software Updates panel sits after General's integrated App Icon cards, before Dashboard")
-    check(settingsSource.contains("测试版会同时接收稳定版与测试版更新"),
-          "the footnote explains that beta also receives stable updates")
+    check(!settingsSource.contains("测试版会同时接收稳定版与测试版更新") &&
+          !englishTable.contains("测试版会同时接收稳定版与测试版更新"),
+          "the gray beta-channel footnote under the update row is removed together with its translation")
     check(englishTable.contains("\"软件更新\" = \"Software Updates\";") &&
           englishTable.contains("\"更新渠道\" = \"Update Channel\";") &&
           englishTable.contains("\"稳定版\" = \"Stable\";") &&

@@ -1,7 +1,7 @@
 import SwiftUI
 import DSCore
 
-// MARK: - 更新角标（主窗口 trailing（.confirmationAction）工具区，紧邻「迷你驾驶台」按钮）
+// MARK: - 更新角标（主窗口标题栏右端的窗口操作区，紧邻「迷你驾驶台」按钮；见 WindowChromeControls）
 //
 // 形态（2026-11-29，ADR-0008）：检查更新完全静默，发现新版立即后台下载（无需点击）。
 // 下载中 = 蓝底白字的百分比小胶囊（只有百分比，无进度条、无展开 / 收起）；

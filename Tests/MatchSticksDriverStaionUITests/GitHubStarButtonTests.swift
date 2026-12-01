@@ -32,6 +32,8 @@ struct GitHubStarButtonTests {
         window.isReleasedWhenClosed = false
         window.contentView = host
         host.frame = CGRect(x: 0, y: 0, width: 120, height: 50)
+        // 钩子开启时（MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin）先放到内建屏再显示，不落在外接主屏上。
+        WindowScreenPolicy.place(window)
         window.orderFront(nil)
         window.layoutIfNeeded()
         host.layoutSubtreeIfNeeded()
@@ -80,12 +82,14 @@ struct GitHubStarButtonTests {
             "Sources/MatchSticksDriverStaion/Views/GitHubStarButton.swift"), encoding: .utf8)) ?? ""
         let appSource = (try? String(contentsOf: repositoryRoot.appendingPathComponent(
             "Sources/MatchSticksDriverStaion/MatchSticksDriverStaionApp.swift"), encoding: .utf8)) ?? ""
+        let chromeSource = (try? String(contentsOf: repositoryRoot.appendingPathComponent(
+            "Sources/MatchSticksDriverStaion/Views/WindowChromeControls.swift"), encoding: .utf8)) ?? ""
         let englishTable = (try? String(contentsOf: repositoryRoot.appendingPathComponent(
             "Sources/DSCore/Resources/en.lproj/Localizable.strings"), encoding: .utf8)) ?? ""
         let starScript = (try? String(contentsOf: repositoryRoot.appendingPathComponent(
             "scripts/test-star-link.sh"), encoding: .utf8)) ?? ""
 
-        check(!viewSource.isEmpty && !appSource.isEmpty && !englishTable.isEmpty && !starScript.isEmpty,
+        check(!viewSource.isEmpty && !appSource.isEmpty && !chromeSource.isEmpty && !englishTable.isEmpty && !starScript.isEmpty,
               "star-button source fixtures load")
         check(viewSource.contains("NSWorkspace.shared.open"),
               "the default opener delegates to the system browser")
@@ -100,22 +104,26 @@ struct GitHubStarButtonTests {
               !viewSource.contains("isLoggedIn") && !viewSource.contains("starCount") &&
               !viewSource.contains("api.github.com") && !viewSource.contains("GITHUB_TOKEN"),
               "the star link reads no login state, star count, or GitHub API")
-        check(!viewSource.contains(".primaryAction"),
-              "the star toolbar comment follows beta's confirmationAction placement")
         check(starScript.contains("Sources/MatchSticksDriverStaion/LocalNetworkDiscovery.swift"),
               "the standalone Star build compiles beta's LocalNetworkDiscovery source")
         check(starScript.contains("Sources/MatchSticksDriverStaion/UpdateChannel.swift"),
               "the standalone Star build includes auto-update's UpdateChannel source when integrated")
+        check(!appSource.contains(".toolbar {") && !appSource.contains("ToolbarItem(placement:") &&
+              !appSource.contains(".windowToolbarStyle("),
+              "the main window no longer uses a SwiftUI toolbar, whose items land at the leading edge over the sidebar divider")
         check(sourceOrder([
-            "ToolbarItem(placement: .confirmationAction)",
             "windowFlow.send(.miniEntryTapped)",
             "UpdateBadge(flow: updates.flow)",
             "GitHubStarButton()"
-        ], in: appSource), "star button remains inside beta's toolbar beside the window-flow mini view and updates")
-        check(appSource.contains("UpdateBadge(flow: updates.flow) { updates.requestRestartAndRelaunch() }"),
-              "the update badge tap action is unchanged")
-        check(appSource.components(separatedBy: "GitHubStarButton()").count == 2,
-              "the main toolbar contains exactly one GitHub Star button")
+        ], in: chromeSource), "the star button sits in the window chrome controls beside the window-flow mini entry and the update badge")
+        check(appSource.contains(".background(WindowChromeAccessory {") &&
+              appSource.contains("WindowChromeControls(windowFlow: windowFlow, updates: updates)"),
+              "the window chrome controls are mounted as the title bar's right-end accessory")
+        check(chromeSource.contains("UpdateBadge(flow: updates.flow) { updates.requestRestartAndRelaunch() }") &&
+              !appSource.contains("UpdateBadge(flow:"),
+              "the update badge tap action is unchanged and lives with the window chrome controls")
+        check(chromeSource.components(separatedBy: "GitHubStarButton()").count - 1 == 1 && !appSource.contains("GitHubStarButton()"),
+              "the window chrome contains exactly one GitHub Star button")
 
         window.close()
         print("GitHub Star: \(checks) checks, \(failures.count) failures")

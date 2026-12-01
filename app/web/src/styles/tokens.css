@@ -1,0 +1,51 @@
+/* DSTheme — mirrored from Sources/MatchSticksDriverStaion/Views/DSStyle.swift (light / dark hex pairs). */
+:root {
+  color-scheme: light dark;
+  --canvas: #F4F4F6;
+  --surface: #FFFFFF;
+  --sidebar: #F1F1F3;
+  --card: #F5F5F7;
+  --button: #FFFFFF;
+  --button-hover: #F3F3F6;
+  --hover: #E6E6EB;
+  --line: #DEDEE3;
+  --text-primary: #232327;
+  --text-secondary: #68686F;
+  --accent: #007AFF;
+  --accent-dim: rgba(0, 122, 255, 0.10);
+  --segment-track: #E8E8ED;
+  --segment-selected: #FFFFFF;
+  --focus-ring: #006CDB;
+  --success: #34C759;
+  --warning: #FF9500;
+  --danger: #FF3B30;
+  --alliance-blue: var(--accent);
+  --alliance-red: var(--danger);
+  --match-navy: #131F25;
+  --match-red: #C81623;
+  --match-blue: #007BC0;
+  --secondary: rgba(0, 0, 0, 0.5);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #19191B;
+    --surface: #232326;
+    --sidebar: #212124;
+    --card: #2B2B2F;
+    --button: #323237;
+    --button-hover: #3C3C42;
+    --hover: #303035;
+    --line: #37373B;
+    --text-primary: #EDEDF0;
+    --text-secondary: #A1A1AA;
+    --accent: #0A84FF;
+    --accent-dim: rgba(10, 132, 255, 0.18);
+    --segment-track: #19191C;
+    --segment-selected: #45454B;
+    --focus-ring: #64ACFF;
+    --success: #30D158;
+    --warning: #FF9F0A;
+    --danger: #FF453A;
+    --secondary: rgba(255, 255, 255, 0.55);
+  }
+}

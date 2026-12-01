@@ -1,0 +1,217 @@
+name: Tauri app build (Windows)
+
+# 用途：构建 Tauri 壳的 Windows x64 NSIS 安装包并产出 DSCoreFFI.dll（ADR-0010 第 0 / 2 阶段的 Windows 构建链）。
+# 触发：手动 workflow_dispatch；或在 feat/tauri-port-phase0 上 push 且改动涉及 app/、DSCoreFFI、DSCore、
+#       Package.swift 或本文件（移植合入 beta 后改为按需触发）。
+# 纪律：只在需要时触发、失败不自动重试（AGENTS.md 红线 5 对 Tauri Windows 构建的例外授权，2026-11-29）。
+# 不含：macOS 构建（本机）、Linux 构建（实体主机）、UI 自动化（待虚拟机环境）。
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/tauri-port-phase0]
+    paths:
+      - "app/**"
+      - "Sources/DSCoreFFI/**"
+      - "Sources/DSCore/**"
+      - "Package.swift"
+      - ".github/workflows/tauri-windows.yml"
+
+jobs:
+  windows-app:
+    name: Windows · Tauri app (x64, NSIS)
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Swift 6.4.2 (swift.org, pinned URL) and locate the toolchain, SDK and Visual Studio
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://download.swift.org/swift-6.4.2-release/windows10/swift-6.4.2-RELEASE/swift-6.4.2-RELEASE-windows10.exe'
+          $installer = Join-Path $env:RUNNER_TEMP 'swift-6.4.2-RELEASE-windows10.exe'
+          & curl.exe -L --fail --silent --show-error -o $installer $url
+          if ($LASTEXITCODE -ne 0) { throw "Swift installer download failed (curl exit $LASTEXITCODE)" }
+          $size = (Get-Item $installer).Length
+          Write-Host "installer bytes: $size"
+          if ($size -lt 1500000000) { throw "Swift installer looks truncated ($size bytes; swift.org reports 2098337696)" }
+          $process = Start-Process -FilePath $installer -ArgumentList '/quiet', '/norestart' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Swift installer exit code $($process.ExitCode)" }
+
+          $roots = @()
+          foreach ($scope in @('Machine', 'User')) {
+            $pathValue = [Environment]::GetEnvironmentVariable('Path', $scope)
+            if ($pathValue) {
+              foreach ($dir in ($pathValue -split ';')) {
+                $trimmed = $dir.Trim().Trim('"')
+                if ($trimmed -and (Test-Path (Join-Path $trimmed 'swift.exe'))) { $roots += (Split-Path $trimmed -Parent) }
+              }
+            }
+          }
+          $roots += (Join-Path $env:ProgramFiles 'Swift')
+          $roots += (Join-Path $env:LOCALAPPDATA 'Programs\Swift')
+          $swiftRoot = $roots | Where-Object { $_ -and (Test-Path (Join-Path $_ 'bin\swift.exe')) } | Select-Object -First 1
+          if (-not $swiftRoot) { throw "swift.exe not found after install (searched: $($roots -join '; '))" }
+          $swiftExe = Join-Path $swiftRoot 'bin\swift.exe'
+          $version = (& $swiftExe --version 2>&1 | Out-String)
+          Write-Host "swift root: $swiftRoot"
+          Write-Host $version
+          if ($version -notmatch 'Swift version 6\.4\.2') { throw "Unexpected Swift version (expected 6.4.2): $version" }
+          Add-Content -Path $env:GITHUB_ENV -Value "SWIFT_ROOT=$swiftRoot"
+
+          # Visual Studio 的年份/版本随 runner 镜像变化（windows-2025 标签 2026-11-24 实测为 VS 2026 镜像），
+          # 用镜像自带的 vswhere 定位带 x64 C++ 工具集的最新安装，不写死安装路径。
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe not found: $vswhere" }
+          $vsInstall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath |
+            Select-Object -First 1
+          if (-not $vsInstall) { throw "vswhere found no Visual Studio installation with the x64 C++ toolset" }
+          $vcvarsall = Join-Path $vsInstall 'VC\Auxiliary\Build\vcvarsall.bat'
+          if (-not (Test-Path -LiteralPath $vcvarsall)) { throw "vcvarsall.bat not found under $vsInstall" }
+          Write-Host "Visual Studio: $vsInstall"
+          Add-Content -Path $env:GITHUB_ENV -Value "VCVARSALL=$vcvarsall"
+
+          # Windows SDK：安装器把它装到 <安装根>\Platforms\<版本>\Windows.platform\Developer\SDKs\Windows.sdk
+          #（与 Toolchains\<版本>+<变体>\usr 平级），并写入用户环境变量 SDKROOT；当前进程不会刷新，
+          # 先从注册表读（只接受本次安装根之下的值），读不到再按安装布局找。找不到即失败，不留到编译期。
+          $toolchainVersion = (Split-Path $swiftRoot -Parent).Split('+')[0]
+          $installRoot = Split-Path (Split-Path (Split-Path $swiftRoot -Parent) -Parent) -Parent
+          $platformsRoot = Join-Path $installRoot 'Platforms'
+          $sdkRoot = $null
+          foreach ($scope in @('User', 'Machine')) {
+            $registered = [Environment]::GetEnvironmentVariable('SDKROOT', $scope)
+            $registered = if ($registered) { [Environment]::ExpandEnvironmentVariables($registered) } else { $null }
+            if ($registered -and $registered.StartsWith($platformsRoot, [StringComparison]::OrdinalIgnoreCase) -and
+                (Test-Path -LiteralPath $registered -PathType Container)) {
+              $sdkRoot = $registered
+              Write-Host "SDKROOT (from the $scope environment written by the installer): $sdkRoot"
+              break
+            }
+          }
+          if (-not $sdkRoot) {
+            $layoutSdk = Join-Path $platformsRoot "$toolchainVersion\Windows.platform\Developer\SDKs\Windows.sdk"
+            if (Test-Path -LiteralPath $layoutSdk -PathType Container) {
+              $sdkRoot = $layoutSdk
+              Write-Host "SDKROOT (from the install layout): $sdkRoot"
+            }
+          }
+          if (-not $sdkRoot) {
+            throw "Windows SDK (Windows.sdk) not found for toolchain ${toolchainVersion}: neither an SDKROOT environment variable under $platformsRoot nor $platformsRoot\$toolchainVersion\Windows.platform\Developer\SDKs\Windows.sdk"
+          }
+          # 安装器写进注册表的目录属性带末尾反斜杠（…\Windows.sdk\）；统一去掉再导出。
+          $sdkRoot = $sdkRoot.TrimEnd('\')
+          Add-Content -Path $env:GITHUB_ENV -Value "SDKROOT_VALUE=$sdkRoot"
+
+          # 运行期 DLL（swiftCore.dll / Foundation.dll 与 VC++ 运行库）由同一安装器装到
+          # <安装根>\Runtimes\<版本>\usr\bin，并只追加进用户 PATH；当前进程同样看不到。
+          # 新编译出的可执行文件（SwiftPM 清单程序、DSCoreTests.exe）没有它就 STATUS_DLL_NOT_FOUND。
+          # 先认安装器写进注册表 PATH 的那一项（须含 swiftCore.dll 且在安装根之下），读不到再按安装布局找。
+          $runtimeBin = $null
+          foreach ($scope in @('User', 'Machine')) {
+            $registeredPath = [Environment]::GetEnvironmentVariable('Path', $scope)
+            if ($registeredPath) {
+              foreach ($dir in ($registeredPath -split ';')) {
+                $trimmed = [Environment]::ExpandEnvironmentVariables($dir.Trim().Trim('"'))
+                if ($trimmed -and $trimmed.StartsWith($installRoot, [StringComparison]::OrdinalIgnoreCase) -and
+                    (Test-Path -LiteralPath (Join-Path $trimmed 'swiftCore.dll'))) {
+                  $runtimeBin = $trimmed
+                  break
+                }
+              }
+            }
+            if ($runtimeBin) { break }
+          }
+          if (-not $runtimeBin) {
+            $layoutRuntimeBin = Join-Path $installRoot "Runtimes\$toolchainVersion\usr\bin"
+            if (Test-Path -LiteralPath (Join-Path $layoutRuntimeBin 'swiftCore.dll')) { $runtimeBin = $layoutRuntimeBin }
+          }
+          if (-not $runtimeBin) {
+            throw "Swift runtime (swiftCore.dll) not found for toolchain ${toolchainVersion}: neither on the PATH entries under $installRoot nor under $installRoot\Runtimes\$toolchainVersion\usr\bin"
+          }
+          Write-Host "Swift runtime: $runtimeBin"
+          Add-Content -Path $env:GITHUB_ENV -Value "SWIFT_RUNTIME_BIN=$runtimeBin"
+
+      - name: Build DSCoreFFI.dll (release, static stdlib)
+        shell: cmd
+        run: |
+          if not defined VCVARSALL (echo VCVARSALL was not located by the toolchain step & exit 1)
+          call "%VCVARSALL%" x64
+          if errorlevel 1 (echo vcvarsall.bat failed & exit 1)
+          if not defined SWIFT_RUNTIME_BIN (echo SWIFT_RUNTIME_BIN was not located by the toolchain step & exit 1)
+          set "PATH=%SWIFT_ROOT%\bin;%SWIFT_RUNTIME_BIN%;%PATH%"
+          if not defined SDKROOT_VALUE (echo SDKROOT was not located by the toolchain step & exit 1)
+          set "SDKROOT=%SDKROOT_VALUE%"
+          if not exist "C:\Program Files\Git\bin\bash.exe" (echo Git Bash not found at C:\Program Files\Git\bin\bash.exe & exit 1)
+          where swift >nul 2>&1
+          if errorlevel 1 (echo swift.exe not found in PATH & exit 1)
+          swift --version
+          if errorlevel 1 exit 1
+          echo SDKROOT=%SDKROOT%
+          rem Swift 运行库静态链入；MSVC C++ 运行库（MSVCP140 等）无法静态链入，改为 app-local 随安装包分发（见下一步与 tauri.windows.conf.json）。
+          rem 2026-11-30 全新 Windows 11 虚拟机实测：缺 MSVCP140.dll 时程序报 System Error 无法启动。
+          swift build -c release --product DSCoreFFI -Xswiftc -static-stdlib
+          if errorlevel 1 (echo DSCoreFFI build failed & exit 1)
+          if not exist .build\release\DSCoreFFI.dll (echo DSCoreFFI.dll missing & exit 1)
+          dir .build\release\DSCoreFFI.dll
+          echo --- DSCoreFFI.dll dependents (MSVCP140 / VCRUNTIME140 are shipped app-local by the next step; api-ms-win-crt-* is part of Windows 10+) ---
+          dumpbin /dependents .build\release\DSCoreFFI.dll | findstr /I /C:".dll"
+          if errorlevel 1 (echo dumpbin failed & exit 1)
+
+      - name: Stage VC++ runtime DLLs next to the app (app-local deployment, redistributable files)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:VCVARSALL) { throw "VCVARSALL was not located by the toolchain step" }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsInstall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (-not $vsInstall) { throw "vswhere found no Visual Studio installation" }
+          $crt = Get-ChildItem (Join-Path $vsInstall 'VC\Redist\MSVC') -Recurse -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC\d+\.CRT$' -and $_.FullName -notmatch 'onecore' } | Select-Object -First 1
+          if (-not $crt) { throw "VC++ Redist x64 CRT folder not found under $vsInstall\VC\Redist" }
+          Write-Host "Redist CRT: $($crt.FullName)"
+          $wanted = 'msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','msvcp140_atomic_wait.dll','concrt140.dll','vcruntime140.dll','vcruntime140_1.dll'
+          foreach ($name in $wanted) {
+            $src = Join-Path $crt.FullName $name
+            if (-not (Test-Path $src)) { throw "missing redistributable $name in $($crt.FullName)" }
+            Copy-Item $src (Join-Path '.build\release' $name) -Force
+          }
+          Get-ChildItem .build\release\*.dll | ForEach-Object { Write-Host ("staged " + $_.Name + " " + $_.Length) }
+
+      - name: Set up Node
+        uses: actions/setup-node@v4 # pin to a commit SHA on first use
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Set up Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable # pin to a commit SHA on first use
+
+      - name: Install frontend dependencies
+        working-directory: app
+        run: npm ci --no-audit --no-fund
+
+      - name: Tauri build (NSIS installer)
+        shell: cmd
+        working-directory: app
+        env:
+          DSCORE_FFI_DIR: ${{ github.workspace }}\.build\release
+        run: |
+          if not defined VCVARSALL (echo VCVARSALL was not located by the toolchain step & exit 1)
+          call "%VCVARSALL%" x64
+          if errorlevel 1 (echo vcvarsall.bat failed & exit 1)
+          npx tauri build --bundles nsis
+          if errorlevel 1 (echo tauri build failed & exit 1)
+          echo --- app exe dependents ---
+          dumpbin /dependents app\src-tauri\target\release\matchsticks-driver-station.exe | findstr /I /C:".dll"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4 # pin to a commit SHA on first use
+        with:
+          name: matchsticks-driver-station-windows-x64
+          path: |
+            app/src-tauri/target/release/bundle/nsis/*.exe
+            app/src-tauri/target/release/matchsticks-driver-station.exe
+            .build/release/*.dll
+          if-no-files-found: error

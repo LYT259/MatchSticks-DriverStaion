@@ -51,7 +51,7 @@ Les versions jusqu'à la v0.1.0-alpha.7 ne peuvent pas vérifier la nouvelle sig
 
 ## Confidentialité
 
-Tout tourne sur votre Mac. Les connexions au robot, les journaux et les captures restent dessus. Le seul autre trafic réseau est la vérification des mises à jour vers GitHub.
+Tout tourne sur votre Mac. Les connexions au robot, les journaux et les captures restent dessus. À chaque activation, un journal de diagnostic est aussi enregistré sur votre Mac et supprimé au bout de 14 jours. L'option « Partager les données de diagnostic » est désactivée par défaut. Si vous l'activez, ce journal est envoyé au développeur à la fin de chaque activation. Il contient votre numéro d'équipe et l'adresse IP du robot, mais ni les entrées de la manette ni la sortie du programme du robot. Le seul autre trafic réseau est la vérification des mises à jour vers GitHub.
 
 ## Langues
 

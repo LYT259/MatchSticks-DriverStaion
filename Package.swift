@@ -8,6 +8,10 @@ let package = Package(
     name: "MatchSticksDriverStaion",
     defaultLocalization: "en", // 中英双语：中文文案即查找键，en.lproj 提供译文（键缺失回退中文）
     platforms: [.macOS(.v14)],
+    products: [
+        // C ABI over DSCore for the Tauri shell (macOS / Windows / Linux); built with --product DSCoreFFI
+        .library(name: "DSCoreFFI", type: .dynamic, targets: ["DSCoreFFI"]),
+    ],
     dependencies: [
         // 应用内自动更新（报告 §5.5 / CLAUDE.md 分发章；MIT，商用友好）。
         // 版本由 Package.resolved 钉住（随本文件入库）；升级属主动决策（通用 §6 版本冻结）。
@@ -18,6 +22,13 @@ let package = Package(
         .target(
             name: "DSCore",
             resources: [.process("Resources")], // 双语 en 表（Localization.swift 经 Bundle.module 查找）
+            swiftSettings: swiftV5
+        ),
+        // C ABI 桥接层：只依赖 DSCore，可在 macOS / Linux / Windows 构建（Tauri 壳经此调用核心）
+        .target(
+            name: "DSCoreFFI",
+            dependencies: ["DSCore"],
+            path: "Sources/DSCoreFFI",
             swiftSettings: swiftV5
         ),
         // SwiftUI 主应用（Sparkle 仅此目标依赖，DSCore 保持零外部依赖）

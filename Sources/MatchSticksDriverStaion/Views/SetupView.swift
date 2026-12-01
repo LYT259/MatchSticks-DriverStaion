@@ -79,11 +79,11 @@ struct SetupView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 Text(tr("Radio IP（可选）")).font(.callout.weight(.medium))
-                TextField(tr("自动：10.T.E.1；Cudy TR1200：192.168.10.1"), text: $draft.radioIPText)
+                TextField(tr("留空自动：10.T.E.1"), text: $draft.radioIPText)
                     .textFieldStyle(DSTextFieldStyle())
                     .font(.system(.body, design: .monospaced))
                     .accessibilityLabel(tr("Radio IP（可选）"))
-                Text(tr("留空按队号探测；Cudy TR1200 出厂网段填 192.168.10.1。"))
+                Text(tr("Cudy TR1200 教程配置时留空 Radio IP：自动探测 10.T.E.1，roboRIO 由 IP/MAC binding 使用 10.T.E.2。"))
                     .font(.footnote)
                     .foregroundStyle(DSTheme.textSecondary)
             }

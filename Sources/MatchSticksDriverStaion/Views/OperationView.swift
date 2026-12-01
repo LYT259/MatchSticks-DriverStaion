@@ -8,75 +8,76 @@ struct OperationView: View {
 
     var body: some View {
         ScrollView {
-            HStack(alignment: .top, spacing: 18) {
-                VStack(alignment: .leading, spacing: 18) {
-                    DSPanel(title: tr("驾驶模式")) {
-                        VStack(spacing: 8) {
-                            modeRow(.teleoperated, title: tr("遥控"), detail: tr("用手柄直接控制机器人"), symbol: "gamecontroller")
-                            modeRow(.autonomous, title: tr("自动"), detail: tr("运行机器人预设的自动程序"), symbol: "point.topleft.down.to.point.bottomright.curvepath")
-                            modeRow(.test, title: tr("测试"), detail: tr("调试机器人程序中的测试功能"), symbol: "wrench.and.screwdriver")
-                        }
-                        .disabled(model.enabled)
-                        if model.protocolKind == .mrc {
-                            Divider()
-                            opModePicker
-                        }
-                    }
-                    DSPanel(title: tr("联盟站位")) {
-                        ViewThatFits(in: .horizontal) {
-                            HStack(alignment: .top, spacing: 12) {
-                                blueAllianceGroup
-                                redAllianceGroup
+            VStack(alignment: .leading, spacing: 18) {
+                // 上排两栏：左驾驶 / 右练习赛。比赛时间线不进栏，整幅横条单独占一行（见下方时间线面板）。
+                HStack(alignment: .top, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        DSPanel(title: tr("驾驶模式")) {
+                            VStack(spacing: 8) {
+                                modeRow(.teleoperated, title: tr("遥控"), detail: tr("用手柄直接控制机器人"), symbol: "gamecontroller")
+                                modeRow(.autonomous, title: tr("自动"), detail: tr("运行机器人预设的自动程序"), symbol: "point.topleft.down.to.point.bottomright.curvepath")
+                                modeRow(.test, title: tr("测试"), detail: tr("调试机器人程序中的测试功能"), symbol: "wrench.and.screwdriver")
                             }
-                            VStack(alignment: .leading, spacing: 12) {
-                                blueAllianceGroup
-                                redAllianceGroup
+                            .disabled(model.enabled)
+                            if model.protocolKind == .mrc {
+                                Divider()
+                                opModePicker
                             }
                         }
-                    }
-                    maintenancePanel
-                }
-                .frame(maxWidth: .infinity)
-                VStack(alignment: .leading, spacing: 18) {
-                    DSPanel(title: tr("练习赛")) {
-                        VStack(alignment: .leading, spacing: 14) {
-                            PracticeDurationCards(model: model)
-                            if model.practicePhase != .idle {
-                                // 进度条与剩余文本随显示帧连续推进（同一时钟外推，不随 0.1s tick 跳格）；
-                                // 练习结束后暂停时间线，不再逐帧重绘。
-                                TimelineView(.animation(paused: !model.practiceActive)) { _ in
-                                    let display = model.livePracticeDisplay
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        HStack {
-                                            Text(model.practicePhase.displayName)
-                                            Spacer()
-                                            Text(String(format: "%.1f s", display.remaining)).monospacedDigit()
-                                        }.font(.callout)
-                                        ProgressView(value: display.progress)
-                                            .accessibilityValue(String(format: "%.0f%%", display.progress * 100))
-                                            .tint(DSTheme.accent)
-                                            .controlSize(.small)
-                                    }
+                        DSPanel(title: tr("联盟站位")) {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(alignment: .top, spacing: 12) {
+                                    blueAllianceGroup
+                                    redAllianceGroup
+                                }
+                                VStack(alignment: .leading, spacing: 12) {
+                                    blueAllianceGroup
+                                    redAllianceGroup
                                 }
                             }
-                            if model.practiceActive {
-                                Button(tr("停止练习（A-Stop）"), systemImage: "stop.fill") { model.aStop() }
-                                    .buttonStyle(DSActionStyle(color: DSTheme.danger))
-                                    .keyboardShortcut(.delete, modifiers: [])
-                            } else {
-                                Button(tr("开始练习赛"), systemImage: "play.circle") { model.startPractice() }
-                                    .disabled(model.estopEngaged)
+                        }
+                        maintenancePanel
+                    }
+                    .frame(maxWidth: .infinity)
+                    VStack(alignment: .leading, spacing: 18) {
+                        DSPanel(title: tr("练习赛")) {
+                            VStack(alignment: .leading, spacing: 14) {
+                                PracticeDurationCards(model: model)
+                                if model.practicePhase != .idle {
+                                    // 进度条与剩余文本随显示帧连续推进（同一时钟外推，不随 0.1s tick 跳格）；
+                                    // 练习结束后暂停时间线，不再逐帧重绘。
+                                    TimelineView(.animation(paused: !model.practiceActive)) { _ in
+                                        let display = model.livePracticeDisplay
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            HStack {
+                                                Text(model.practicePhase.displayName)
+                                                Spacer()
+                                                Text(String(format: "%.1f s", display.remaining)).monospacedDigit()
+                                            }.font(.callout)
+                                            ProgressView(value: display.progress)
+                                                .accessibilityValue(String(format: "%.0f%%", display.progress * 100))
+                                                .tint(DSTheme.accent)
+                                                .controlSize(.small)
+                                        }
+                                    }
+                                }
+                                if model.practiceActive {
+                                    Button(tr("停止练习（A-Stop）"), systemImage: "stop.fill") { model.aStop() }
+                                        .buttonStyle(DSActionStyle(color: DSTheme.danger))
+                                        .keyboardShortcut(.delete, modifiers: [])
+                                } else {
+                                    Button(tr("开始练习赛"), systemImage: "play.circle") { model.startPractice() }
+                                        .disabled(model.estopEngaged)
+                                }
                             }
                         }
+                        if model.practiceSeasonYear == 2022 {
+                            timeoutPanel
+                        }
                     }
-                    DSPanel(title: tr("比赛时间线"), subtitle: tr("拖动分隔线调整各阶段时长；用于下一次练习。")) {
-                        PracticeMatchTimeline(model: model)
-                    }
-                    if model.practiceSeasonYear == 2022 {
-                        timeoutPanel
-                    }
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: .infinity)
+                matchTimelinePanel
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(24)
@@ -90,6 +91,17 @@ struct OperationView: View {
             Button(tr("重启程序"), role: .destructive) { model.restartRobotCode() }
         } message: {
             Text(tr("重启会中断当前程序。请先确认机器人已失能。"))
+        }
+    }
+
+    /// 比赛时间线：整幅横条，从内容区最左缘到最右缘；「应用官方时序」在面板标题行右端。
+    private var matchTimelinePanel: some View {
+        DSPanel(title: tr("比赛时间线")) {
+            PracticeMatchTimeline(model: model)
+        }
+        .trailingAccessory {
+            Button(tr("应用官方时序")) { model.applyPracticeTimingPreset() }
+                .buttonStyle(DSActionStyle())
         }
     }
 
