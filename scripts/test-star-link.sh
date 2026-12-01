@@ -46,6 +46,7 @@ app_sources=(
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ThumbstickMotion.swift
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ThumbstickSceneView.swift
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ArtworkContour.swift
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/FlightGripSurface.swift
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/FlightStickSceneView.swift
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadArtwork.swift
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadArtworkOverlay.swift
