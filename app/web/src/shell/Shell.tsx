@@ -1,5 +1,6 @@
 // App shell — mirrors RootView (sidebar / page title / DSStatusBar / page / SafetyControlBar).
 import { useEffect, useState, type ReactNode } from "react";
+import { t as roomText } from "../pages/practice-room/text";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { DSButton, Icon, type IconName } from "../components/ui";
 import { core, type CoreStatus } from "../core";
@@ -7,10 +8,11 @@ import {
   batteryTone, enableExplanation, formatClock, remoteEstopReported, statusSymbol, toneColor, uiStatus, uiStatusTone,
 } from "../presentation";
 
-export type Page = "operation" | "setup" | "usb" | "mac" | "robot" | "camera" | "messages" | "permissions" | "settings";
+export type Page = "operation" | "room" | "setup" | "usb" | "mac" | "robot" | "camera" | "messages" | "permissions" | "settings";
 
 const PAGES: Record<Page, { title: string; symbol: IconName }> = {
   operation: { title: "驾驶", symbol: "steeringwheel" },
+  room: { title: roomText.page, symbol: "flag" },
   setup: { title: "连接", symbol: "network" },
   usb: { title: "手柄", symbol: "gamecontroller" },
   mac: { title: "Mac", symbol: "desktopcomputer" },
@@ -89,7 +91,9 @@ export function Shell({ page, onNavigate, team, children }: { page: Page; onNavi
 
 function Sidebar({ page, onNavigate, team }: { page: Page; onNavigate: (page: Page) => void; team: number }) {
   const row = (target: Page) => (
-    <button className={`nav-row ${page === target ? "selected" : ""}`} onClick={() => onNavigate(target)} aria-current={page === target ? "page" : undefined}>
+    <button className={`nav-row ${page === target ? "selected" : ""}`} onClick={() => onNavigate(target)}
+      onKeyDown={target === "room" ? event => { if (event.key === "Enter") event.stopPropagation(); } : undefined}
+      aria-current={page === target ? "page" : undefined}>
       <span className="icon"><Icon name={PAGES[target].symbol} /></span>
       <span>{PAGES[target].title}</span>
     </button>
@@ -102,7 +106,7 @@ function Sidebar({ page, onNavigate, team }: { page: Page; onNavigate: (page: Pa
       </div>
       <div className="nav-group" role="group" aria-label="操作">
         <div className="group-title">操作</div>
-        {row("operation")}{row("setup")}{row("usb")}
+        {row("operation")}{row("room")}{row("setup")}{row("usb")}
       </div>
       <div className="nav-group" role="group" aria-label="监测">
         <div className="group-title">监测</div>

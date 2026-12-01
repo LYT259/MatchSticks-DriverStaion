@@ -5,12 +5,13 @@ import { useEffect } from "react";
 import { createPortal } from "react-dom";
 
 export type IconName =
-  | "steeringwheel" | "network" | "gamecontroller" | "desktopcomputer" | "stethoscope" | "video" | "terminal"
+  | "flag" | "steeringwheel" | "network" | "gamecontroller" | "desktopcomputer" | "stethoscope" | "video" | "terminal"
   | "questionmark.circle" | "gearshape" | "checkmark.circle.fill" | "minus.circle" | "circle" | "checkmark.circle"
   | "exclamationmark.octagon.fill" | "exclamationmark.triangle.fill" | "circle.inset.filled"
   | "antenna.radiowaves.left.and.right.slash" | "play.circle" | "play.fill" | "stop.fill" | "arrow.clockwise" | "power" | "star" | "pip";
 
 const PATHS: Record<IconName, ReactNode> = {
+  flag: <><path d="M5 21V4m0 0c5-4 9 4 15 0v10c-6 4-10-4-15 0" /></>,
   steeringwheel: <><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="2.6" /><path d="M3.3 10.5 9.6 11.2M20.7 10.5 14.4 11.2M12 14.6V21" /></>,
   network: <><rect x="3" y="13" width="7" height="7" rx="1.5" /><rect x="14" y="13" width="7" height="7" rx="1.5" /><rect x="8.5" y="3" width="7" height="7" rx="1.5" /><path d="M12 10v3M7 16.5h10" /></>,
   gamecontroller: <><path d="M7 8h10a4 4 0 0 1 3.9 3.1l1 5.1a2.3 2.3 0 0 1-4 1.9L16.2 16H7.8l-1.7 2.1a2.3 2.3 0 0 1-4-1.9l1-5.1A4 4 0 0 1 7 8Z" /><path d="M8 11v3M6.5 12.5h3M15.5 11.5h.01M17.5 13.5h.01" /></>,
