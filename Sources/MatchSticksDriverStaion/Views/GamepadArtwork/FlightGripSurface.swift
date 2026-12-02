@@ -529,6 +529,25 @@ enum FlightStickHousing {
                 rgba[i + 3] = UInt8(clamping: Int((Float(rgba[i + 3]) * (1 - coverage) + 255 * alpha * coverage).rounded()))
             }
         }
+        // The palm's lower-right lip extends past the isolated grip in the photo.
+        // Join the restored silver above that seam to the photographed deck below.
+        let palmColumns: ClosedRange<Float> = 804...985
+        let palmRows = Int(775 * sy)...Int(835 * sy)
+        for x in Int(palmColumns.lowerBound * sx)...Int(palmColumns.upperBound * sx) {
+            guard let edge = palmRows.last(where: { gripAlpha(x, $0) > 16 }) else { continue }
+            let top = edge - max(1, Int(3 * sy)), bottom = edge + max(2, Int(22 * sy))
+            let above = rgb(x, top), below = rgb(x, bottom)
+            let refX = Float(x) / sx
+            let weight = smooth(min(refX - palmColumns.lowerBound, palmColumns.upperBound - refX) / 14)
+            for y in (top + 1)..<bottom {
+                let t = Float(y - top) / Float(bottom - top)
+                let silver = above + (below - above) * t
+                let original = rgb(x, y)
+                let mixed = original + (silver - original) * weight
+                let i = index(x, y)
+                for k in 0..<3 { rgba[i + k] = UInt8(clamping: Int(mixed[k].rounded())) }
+            }
+        }
         return true
     }
 }
