@@ -994,8 +994,29 @@ func safetyGateTests() {
 
     s.watchdogHealthy = true
     s.currentlyEnabled = true
-    s.estopEngaged = true // 即使 E-Stop，已使能状态评估为 allow（幂等路径；真实 E-Stop 由 triggerEstop 落地）
-    check(SafetyGate.canEnable(s), "已使能时重复请求幂等放行")
+    check(SafetyGate.canEnable(s), "安全条件仍满足时重复使能幂等放行")
+    for alreadyEnabled in [false, true] {
+        for estop in [false, true] {
+            for connected in [false, true] {
+                for healthy in [false, true] {
+                    for ready in [false, true] {
+                        let state = SafetyGate.State(commConnected: connected, watchdogHealthy: healthy,
+                            estopEngaged: estop, currentlyEnabled: alreadyEnabled, globalEstopReady: ready)
+                        let expected: SafetyGate.Decision
+                        if estop { expected = .deny(reason: tr("E-Stop 已触发，先复位（Esc+I 或重启代码）")) }
+                        else if !connected { expected = .deny(reason: tr("无机器人连接")) }
+                        else if !healthy { expected = .deny(reason: tr("控制环心跳异常")) }
+                        else if !ready { expected = .deny(reason: SafetyGate.globalEstopUnavailableReason) }
+                        else { expected = .allow }
+                        check(SafetyGate.evaluateEnable(state) == expected, "使能安全门优先级 \(state)")
+                        check(SafetyGate.evaluateEnable(state) == expected, "重复评估幂等 \(state)")
+                        check(SafetyGate.canEnableNow(state) == (!alreadyEnabled && expected == .allow),
+                              "按钮与使能门禁一致 \(state)")
+                    }
+                }
+            }
+        }
+    }
 
     // canEnableNow = UI 可用性（按钮该不该可点）：与 evaluateEnable 的「放行」语义不同
     s.estopEngaged = false

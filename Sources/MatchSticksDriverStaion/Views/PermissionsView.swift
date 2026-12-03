@@ -3,8 +3,7 @@ import AppKit
 import CoreGraphics
 import DSCore
 
-/// 权限面板徽章的色调，两项权限共用同一套含义：`.success` 只用于本次启动的真实非回环证据；
-/// `.danger` 只用于系统明确拒绝；`.warning` 表示尚未取得证据；`.neutral` 表示本次会话已跳过检测。
+/// Success requires positive runtime evidence for the specific permission or listener.
 enum PermissionTone: Equatable {
     case success, warning, neutral, danger
 
@@ -21,7 +20,6 @@ enum PermissionTone: Equatable {
 // Connection evidence is not the same as a direct permission query.
 struct PermissionsView: View {
     let model: DSModel
-    @State private var inputMonitoringOK = false
     @State private var settingsMessage = ""
 
     private var networkEvidence: LocalNetworkEvidence { model.permissionMonitor.networkEvidence }
@@ -42,7 +40,7 @@ struct PermissionsView: View {
             .frame(maxWidth: .infinity)
         }
         .background(DSTheme.canvas)
-        .onAppear { inputMonitoringOK = CGPreflightListenEventAccess() }
+        .onAppear { model.shortcuts.refresh() }
     }
 
     private var networkPanel: some View {
@@ -82,30 +80,37 @@ struct PermissionsView: View {
     }
 
     private var inputPanel: some View {
-        DSPanel(title: tr("键盘快捷键")) {
-            HStack(alignment: .top, spacing: 14) {
-                Image(systemName: "keyboard")
-                    .font(.system(size: 25, weight: .light)).foregroundStyle(DSTheme.textSecondary)
-                    .frame(width: 36)
-                VStack(alignment: .leading, spacing: 8) {
-                    // 前台本地事件监听不需要 Input Monitoring
-                    DSBadge(text: tr("无需额外授权"), color: DSTheme.success, symbol: "checkmark.circle")
-                    Text(tr("当前尚未提供后台全局快捷键。切换到其他应用后，请勿依赖键盘快捷键操作机器人。"))
-                        .font(.callout).fixedSize(horizontal: false, vertical: true)
-                    Text(inputMonitoringOK
-                         ? tr("系统的「输入监控」已授权，当前版本暂不使用此权限。")
-                         : tr("「输入监控」未授权不影响当前功能，无需为此开启权限。"))
-                        .font(.caption).foregroundStyle(DSTheme.textSecondary)
+        let evidence = model.shortcuts.currentEvidence
+        let tone: PermissionTone = evidence == .ready ? .success : .warning
+        return DSPanel(title: tr("键盘快捷键")) {
+            VStack(alignment: .leading, spacing: 8) {
+                DSBadge(text: evidence == .ready ? tr("全局急停监听已就绪") : tr("全局急停监听未就绪"),
+                        color: tone.color, symbol: evidence == .ready ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                switch evidence {
+                case .ready:
+                    Text(tr("机器人使能或练习运行时，在其他应用中也可按空格急停、按主键盘或小键盘回车失能。"))
+                case .permissionRequired:
+                    Text(SafetyGate.globalEstopUnavailableReason)
+                case .secureInput:
+                    Text(GlobalStopEvidence.secureInputReason)
+                case .tapUnavailable:
+                    Text(tr("输入监控已授权，但监听器未启动，无法使能机器人。请重新检测，必要时退出并重新打开应用。"))
                 }
-                Spacer(minLength: 0)
+                Text(tr("在「系统设置 → 隐私与安全性 → 输入监控」开启 MatchSticks Driver Station。安装新的未公证版本后，可能需要重新勾选。若已勾选仍未就绪，请退出并重新打开应用。"))
+                    .font(.caption).foregroundStyle(DSTheme.textSecondary)
             }
             HStack {
-                Text(tr("输入监控仅用于将来的后台按键功能。"))
-                    .font(.caption).foregroundStyle(DSTheme.textSecondary)
-                Spacer()
-                Button(tr("重新检测")) { inputMonitoringOK = CGPreflightListenEventAccess() }
-                    .buttonStyle(DSActionStyle())
+                Button(tr("请求输入监控权限")) {
+                    _ = CGRequestListenEventAccess()
+                    model.shortcuts.refresh()
+                }
+                .disabled(evidence == .ready)
+                Button(tr("打开隐私与安全性")) {
+                    openSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent")
+                }
+                Button(tr("重新检测")) { model.shortcuts.refresh() }
             }
+            .buttonStyle(DSActionStyle())
         }
     }
 

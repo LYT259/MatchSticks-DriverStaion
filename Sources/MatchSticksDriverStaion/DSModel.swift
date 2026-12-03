@@ -12,6 +12,13 @@ final class SnapshotBox: @unchecked Sendable {
         lock.lock(); snapshot = s; lock.unlock()
     }
 
+    func publishStop(estop: Bool) {
+        lock.lock()
+        snapshot.control.enabled = false
+        snapshot.control.estop = estop
+        lock.unlock()
+    }
+
     func get() -> DSClient.Snapshot {
         lock.lock(); defer { lock.unlock() }
         return snapshot
@@ -122,6 +129,8 @@ final class RadioTargetBox: @unchecked Sendable {
 @Observable
 final class DSModel {
     static let isAutoSim = DSEnvironment.isEnabled("AUTO_SIM")
+    let shortcuts: ShortcutManager
+    var globalEstopReady: Bool { shortcuts.isReady }
     /// log() 时间戳 formatter：创建一次复用（每次新建 DateFormatter 约 1ms，
     /// 消息高峰期会放大主线程负担）
     private static let logTimeFormatter: DateFormatter = {
@@ -150,12 +159,15 @@ final class DSModel {
     init(
         settingsDefaults: UserDefaults? = nil,
         persistenceEnabled: Bool? = nil,
+        globalStopTap: GlobalStopTap? = nil,
         configureAppIcon: ((AppIconCenter) -> Void)? = nil
     ) {
+        shortcuts = ShortcutManager(tap: globalStopTap ?? SessionStopTap())
         settings = SettingsStore(defaults: settingsDefaults ?? Self.resolvedSettingsDefaults())
         persistenceAllowed = persistenceEnabled ?? !Self.isAutoSim
         configureAppIcon?(appIconCenter)
         restoreIconPreferences()
+        shortcuts.model = self
     }
 
     // MARK: 连接与配置
@@ -169,6 +181,12 @@ final class DSModel {
     }
     var manualIP: String = "" {
         didSet {
+            // A probe's enable must never follow a reconfiguration, even if TCC is granted.
+            if (enabled || practiceActive), oldValue != manualIP,
+               Self.isAutoSimLoopbackDestination(autoSim: Self.isAutoSim, configuredHost: oldValue, link: commState) {
+                setEnabled(false)
+            }
+            protectActiveStopGate()
             // AUTO_SIM / 禁用持久化的会话仍更新内存与 client 配置，仅跳过落盘
             if persistenceEnabled {
                 settings.set("manualIP", manualIP.isEmpty ? nil : manualIP)
@@ -204,7 +222,7 @@ final class DSModel {
 
     static func isLoopbackIPv4(_ address: String) -> Bool {
         var addr = in_addr()
-        guard inet_pton(AF_INET, address, &addr) == 1 else { return false }
+        guard !address.utf8.contains(0), inet_pton(AF_INET, address, &addr) == 1 else { return false }
         return UInt32(bigEndian: addr.s_addr) >> 24 == 127
     }
     var radioReachable = false
@@ -236,7 +254,9 @@ final class DSModel {
     private let networkMonitor = NetworkPathMonitor()
     private let macStatusSampler = MacStatusMonitor.BackgroundSampler()
     private var wpilogWriter: WPILogWriter?
-    var commState: DSClient.CommState = .idle
+    var commState: DSClient.CommState = .idle {
+        didSet { protectActiveStopGate() }
+    }
     var watchdogHealthy = true
 
     /// 遥测显示合并（性能修复 2026-09-27）：应答包 50Hz 到达，逐包写 @Observable 属性
@@ -886,7 +906,9 @@ final class DSModel {
 
         let elapsed = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, let since = self.enabledSince else { return }
+                guard let self else { return }
+                if self.enabled || self.practiceActive { self.shortcuts.checkWhileDriving() }
+                guard let since = self.enabledSince else { return }
                 self.enabledElapsed = Date().timeIntervalSince(since)
             }
         }
@@ -897,6 +919,7 @@ final class DSModel {
     private var lastRescan = Date.distantPast
 
     func pollAndPublishSnapshot() {
+        if enabled || practiceActive { shortcuts.checkSecureInputWhileDriving() }
         // 控制路径（50Hz）：每 tick 刷新手柄实时值进 controlSlots（列表重建 0.5s 防抖）
         let devices = hidPoller()
         for (i, slot) in controlSlots.enumerated() {
@@ -1115,14 +1138,40 @@ final class DSModel {
         return dict
     }
 
-    var canEnable: Bool {
-        !timeoutActive && SafetyGate.canEnableNow(SafetyGate.State(
-            commConnected: commConnected,
-            watchdogHealthy: watchdogHealthy,
-            estopEngaged: estopEngaged,
-            currentlyEnabled: enabled
-        ))
+    static func isAutoSimLoopbackDestination(autoSim: Bool, configuredHost: String, link: DSClient.CommState) -> Bool {
+        guard autoSim, case .connected(let peer) = link else { return false }
+        // Check both ends of asynchronous reconfiguration. An old loopback reply cannot
+        // authorize a newly selected robot or automatic discovery.
+        return LocalNetworkEvidence.isLoopbackHost(configuredHost) && LocalNetworkEvidence.isLoopbackHost(peer)
     }
+
+    private var autoSimLoopbackDestination: Bool {
+        Self.isAutoSimLoopbackDestination(autoSim: Self.isAutoSim, configuredHost: manualIP, link: commState)
+    }
+
+    var stopGateAllowsEnable: Bool { autoSimLoopbackDestination || globalEstopReady }
+
+    private var enableState: SafetyGate.State {
+        .init(commConnected: commConnected, watchdogHealthy: watchdogHealthy, estopEngaged: estopEngaged,
+              currentlyEnabled: enabled, globalEstopReady: stopGateAllowsEnable)
+    }
+
+    var canEnable: Bool { !timeoutActive && SafetyGate.canEnableNow(enableState) }
+
+    private func protectActiveStopGate() {
+        guard enabled || practiceActive else { return }
+        if !stopGateAllowsEnable { stopForGlobalEstopLoss() }
+    }
+
+    func stopForGlobalEstopLoss() {
+        guard enabled || practiceActive else { return }
+        snapshotBox.publishStop(estop: estopEngaged)
+        cancelPracticeForSafetyStop()
+        setEnabled(false, soundSource: .globalStopLoss)
+        log(tr("全局急停监听失效：已强制失能并中止练习。请在「权限与帮助」重新检测。"))
+    }
+
+    var latestPublishedSnapshotEnabled: Bool { snapshotBox.get().control.enabled }
 
     /// 最近一次发布到控制环快照的 estop 位（UI 状态回归用：
     /// 验证急停触发/复位后快照同步刷新，不再依赖 50Hz 定时器时序）
@@ -1139,28 +1188,32 @@ final class DSModel {
 
     // MARK: 操作员指令（安全门全部集中在这里）
 
-    private enum EnableSoundSource { case operatorAction, automatic }
+    private enum EnableSoundSource { case operatorAction, automatic, globalStopLoss }
 
     func setEnabled(_ on: Bool) {
+        if !on && practiceActive {
+            snapshotBox.publishStop(estop: estopEngaged)
+            cancelPracticeForSafetyStop()
+            log(tr("Practice 已由操作员中止"))
+        }
         setEnabled(on, soundSource: .operatorAction)
     }
 
     private func setEnabled(_ on: Bool, soundSource: EnableSoundSource) {
         // 幂等：与当前状态相同则不动作——否则重复点 Enable 会把 enabledSince
         // 计时器复位并重复写日志（迷你视图 ENABLE 曾因此可被误点）
+        if on && enabled {
+            shortcuts.checkWhileDriving()
+            protectActiveStopGate()
+            return
+        }
         if on == enabled { return }
         if on {
             guard !timeoutActive else {
                 log(tr("拒绝使能：%@", tr("Timeout 进行中")))
                 return
             }
-            let state = SafetyGate.State(
-                commConnected: commConnected,
-                watchdogHealthy: watchdogHealthy,
-                estopEngaged: estopEngaged,
-                currentlyEnabled: enabled
-            )
-            let decision = SafetyGate.evaluateEnable(state)
+            let decision = SafetyGate.evaluateEnable(enableState)
             guard case .allow = decision else {
                 if case .deny(let reason) = decision { log(tr("拒绝使能：%@", reason)) }
                 return
@@ -1169,9 +1222,12 @@ final class DSModel {
         if on {
             sessionBeginIsPractice = soundSource == .automatic
         } else {
-            sessionEndContext = soundSource == .automatic
-                ? (.practiceDisable, "practice sequencer")
-                : (.operatorDisable, "")
+            snapshotBox.publishStop(estop: estopEngaged)
+            switch soundSource {
+            case .operatorAction: sessionEndContext = (.operatorDisable, "")
+            case .automatic: sessionEndContext = (.practiceDisable, "practice sequencer")
+            case .globalStopLoss: sessionEndContext = (.autoDisable, "global E-Stop listener unavailable")
+            }
         }
         enabled = on
         enabledSince = on ? Date() : nil
@@ -1182,12 +1238,13 @@ final class DSModel {
 
     func triggerEstop() {
         guard !estopEngaged else { return }
+        snapshotBox.publishStop(estop: true)
         estopEngaged = true
+        cancelPracticeForSafetyStop()
         sessionEndContext = (.estop, "Space")
         enabled = false
         enabledSince = nil
-        // 同步刷新控制快照：否则快照盒里还是 ≤20ms 前的 estop=0，急停位上线被拖延
-        pollAndPublishSnapshot()
+        enabledElapsed = 0
         cancelTimeout()
         practiceAudio.stop()
         practiceCountdownSpeech.stop()
@@ -1272,7 +1329,11 @@ final class DSModel {
     }
 
     func startPractice() {
-        guard !sequencer.phase.isActive, !timeoutActive else { return }
+        guard !sequencer.phase.isActive, !timeoutActive, !estopEngaged else { return }
+        guard stopGateAllowsEnable else {
+            log(tr("拒绝使能：%@", SafetyGate.globalEstopUnavailableReason))
+            return
+        }
         guard practicePreparationIsValid else {
             log(tr("准备时间须为 0 秒或至少 %d 秒，才能完整播报", Int(PracticeCountdownPlan.minimumStartDelay)))
             return
@@ -1293,7 +1354,25 @@ final class DSModel {
         schedulePracticeTick()
     }
 
+    // E-Stop and Disable must cancel the timer even in a disabled inter-period delay.
+    // Do not emit the sequencer's match-stopped sound over the E-Stop alarm.
+    private func cancelPracticeForSafetyStop() {
+        guard practiceActive else { return }
+        _ = sequencer.abort()
+        practiceTimer?.invalidate()
+        practiceTimer = nil
+        practiceRemaining = 0
+        practicePhase = .finished
+        practiceAudio.stop()
+        practiceCountdownSpeech.stop()
+    }
+
     func aStop() {
+        guard practiceActive else {
+            if enabled && mode == .autonomous { setEnabled(false) }
+            return
+        }
+        snapshotBox.publishStop(estop: estopEngaged)
         practiceCountdownSpeech.stop()
         applyPracticeEvents(sequencer.abort())
         practiceTimer?.invalidate()
@@ -1413,7 +1492,12 @@ final class DSModel {
                 }
                 if phase.isActive { log("Practice → \(phase.displayName)") }
             case .countdown(let cue): playPracticeCountdownCue(cue)
-            case .enable: setEnabled(true, soundSource: .automatic)
+            case .enable:
+                guard stopGateAllowsEnable else {
+                    stopForGlobalEstopLoss()
+                    return
+                }
+                setEnabled(true, soundSource: .automatic)
             case .disable: setEnabled(false, soundSource: .automatic)
             case .finished:
                 if practicePhase != .finished { playPracticeSound(.matchEnd) }
@@ -2028,7 +2112,7 @@ final class DSModel {
         switch state {
         case .connected(let host):
             sessionRecorder.noteLink(connected: true, host: host)
-            armE2EEnableProbeIfEligible(host: host)
+            armE2EEnableProbeIfEligible()
         case .searching, .idle:
             sessionRecorder.noteLink(connected: false)
         }
@@ -2068,18 +2152,24 @@ final class DSModel {
     /// E2E 专用（`MATCHSTICKS_DRIVER_STAION_E2E_ENABLE_PROBE=<秒>`）：连上**本机模拟器** 1 秒后自动使能一次，
     /// 到点自动失能，用来在打包版里端到端验证使能诊断记录与共享上传。三重闸门——AUTO_SIM 会话、
     /// 已连接、对端是回环地址——任一不满足即忽略，绝不会对真实机器人生效。
-    private func armE2EEnableProbeIfEligible(host: String) {
-        guard !e2eEnableProbeArmed, DSModel.isAutoSim, Self.isLoopbackIPv4(host),
+    private func armE2EEnableProbeIfEligible() {
+        guard !e2eEnableProbeArmed, autoSimLoopbackDestination,
               let raw = DSEnvironment.currentString("E2E_ENABLE_PROBE"),
               let seconds = Double(raw), seconds > 0, seconds <= 60 else { return }
         e2eEnableProbeArmed = true
         log(tr("E2E 使能探针：1 秒后自动使能，%.1f 秒后自动失能（仅本机模拟器）", seconds))
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            MainActor.assumeIsolated { self?.setEnabled(true) }
+            MainActor.assumeIsolated { self?.applyE2EProbeCommand(true) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 + seconds) { [weak self] in
-            MainActor.assumeIsolated { self?.setEnabled(false) }
+            MainActor.assumeIsolated { self?.applyE2EProbeCommand(false) }
         }
+    }
+
+    func applyE2EProbeCommand(_ enable: Bool) {
+        // The operator may have changed the destination since the timer was armed.
+        guard autoSimLoopbackDestination else { return }
+        setEnabled(enable)
     }
 
     private func sessionDiagnosticText(_ message: SessionRecorder.Diagnostic) -> String {

@@ -9,13 +9,16 @@ public enum SafetyGate {
         public var watchdogHealthy = true
         public var estopEngaged = false
         public var currentlyEnabled = false
+        public var globalEstopReady: Bool = true
 
         public init(commConnected: Bool = false, watchdogHealthy: Bool = true,
-                    estopEngaged: Bool = false, currentlyEnabled: Bool = false) {
+                    estopEngaged: Bool = false, currentlyEnabled: Bool = false,
+                    globalEstopReady: Bool = true) {
             self.commConnected = commConnected
             self.watchdogHealthy = watchdogHealthy
             self.estopEngaged = estopEngaged
             self.currentlyEnabled = currentlyEnabled
+            self.globalEstopReady = globalEstopReady
         }
     }
 
@@ -25,11 +28,15 @@ public enum SafetyGate {
     }
 
     public static func evaluateEnable(_ s: State) -> Decision {
-        if s.currentlyEnabled { return .allow } // 重复使能无害（幂等）
         if s.estopEngaged { return .deny(reason: tr("E-Stop 已触发，先复位（Esc+I 或重启代码）")) }
         if !s.commConnected { return .deny(reason: tr("无机器人连接")) }
         if !s.watchdogHealthy { return .deny(reason: tr("控制环心跳异常")) }
+        if !s.globalEstopReady { return .deny(reason: globalEstopUnavailableReason) }
         return .allow
+    }
+
+    public static var globalEstopUnavailableReason: String {
+        tr("全局急停监听未就绪。请在「权限与帮助」开启输入监控并重新检测。")
     }
 
     public static func canEnable(_ s: State) -> Bool {
@@ -39,7 +46,7 @@ public enum SafetyGate {
 
     /// UI 可用性判定：此刻「按下 Enable 是否有意义」——已使能时为 false。
     /// 与 evaluateEnable 的分工（勿混用）：evaluateEnable 管**使能指令是否放行**
-    /// （重复使能按幂等放行，见上），canEnableNow 管**按钮该不该可点**，
+    /// （安全条件仍满足时，重复使能幂等放行），canEnableNow 管**按钮该不该可点**，
     /// 避免已使能时再点 Enable 把 enabledSince 计时器复位。
     public static func canEnableNow(_ s: State) -> Bool {
         if s.currentlyEnabled { return false }

@@ -136,6 +136,7 @@ swiftc -parse-as-library -swift-version 5 \
   Tests/MatchSticksDriverStaionUITests/MiniDriverStationTests.swift \
   Tests/MatchSticksDriverStaionUITests/FIRSTDriverStationTests.swift \
   Tests/MatchSticksDriverStaionUITests/LocalNetworkDiscoveryTests.swift \
+  Tests/MatchSticksDriverStaionUITests/GlobalSafetyShortcutTests.swift \
   Tests/MatchSticksDriverStaionUITests/PermissionRuntimeMonitorTests.swift \
   Tests/MatchSticksDriverStaionUITests/FirewallVerificationProbeTests.swift \
   Tests/MatchSticksDriverStaionUITests/PracticeProgressTests.swift \
@@ -149,3 +150,6 @@ swiftc -parse-as-library -swift-version 5 \
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuiteTests.swift \
   -o .build/MatchSticksDriverStaionUIStateTests
 .build/MatchSticksDriverStaionUIStateTests "$@"
+if [[ $# -eq 0 || "$1" == "--safety-shortcuts-only" ]]; then
+  MATCHSTICKS_DRIVER_STAION_AUTO_SIM=1 .build/MatchSticksDriverStaionUIStateTests --sim-stop-gate-only
+fi

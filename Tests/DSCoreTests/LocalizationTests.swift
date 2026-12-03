@@ -52,6 +52,13 @@ func enTableTests() {
     } else {
         check(false, "无连接时必须拒绝使能")
     }
+    let unavailable = SafetyGate.State(commConnected: true, globalEstopReady: false)
+    check(SafetyGate.evaluateEnable(unavailable) == .deny(reason:
+        "Global E-Stop is unavailable. Open Permissions & Help, allow Input Monitoring, and check again."),
+          "未就绪门禁提供英文授权说明")
+    LanguageManager.shared.setMode(.chinese)
+    check(SafetyGate.evaluateEnable(unavailable) == .deny(reason:
+        "全局急停监听未就绪。请在「权限与帮助」开启输入监控并重新检测。"), "未就绪门禁提供中文授权说明")
 }
 
 func localizationSourceCoverageTests() {

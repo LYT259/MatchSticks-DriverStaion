@@ -16,7 +16,7 @@ func sessionRecordingTests(_ check: @MainActor (@autoclosure () -> Bool, String)
 
     func directory(_ label: String) -> URL { root.appendingPathComponent(label, isDirectory: true) }
     func makeModel(_ label: String) -> DSModel {
-        let model = DSModel()
+        let model = DSModel(globalStopTap: TestStopTap())
         model.estopSoundPlayer = {}
         model.startSessionRecording(directory: directory(label))
         return model

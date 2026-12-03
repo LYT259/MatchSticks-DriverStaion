@@ -4,7 +4,6 @@ import DSCore
 @main
 struct MatchSticksDriverStaionApp: App {
     @State private var model = DSModel()
-    @State private var shortcuts = ShortcutManager()
     @State private var updates = UpdateCenter()
     @State private var windowFlow = DriverStationWindowFlow()
     // SwiftUI 在 App.run() 阶段会安装自己的 NSApplication.delegate；在 init() 里直接赋值会被覆盖，
@@ -25,7 +24,7 @@ struct MatchSticksDriverStaionApp: App {
             RootView(model: model, updates: updates, windowFlow: windowFlow)
                 .frame(minWidth: 1040, minHeight: 740)
                 .task {
-                    shortcuts.install(model: model)
+                    model.shortcuts.install()
                     model.start()
                     updates.attach(model: model)
                     updates.start()
