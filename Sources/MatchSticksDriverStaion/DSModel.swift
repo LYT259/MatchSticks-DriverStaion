@@ -542,6 +542,7 @@ final class DSModel {
     let practiceAudio = PracticeAudioPlayer()
     var practiceCountdownSpeech: any PracticeCountdownSpeaking = PracticeCountdownSpeech()
     private var practiceTimer: Timer?
+    var practiceTimerScheduledForTest: Bool { practiceTimer != nil }
     /// 上一次有效 practiceTick 的时钟读数（nil = 尚无有效读数）：显示外推与真实 elapsed 的
     /// 共同基点。只前进不后退，非有限读数不写入。
     private var practiceLastTickAt: TimeInterval?
@@ -1158,9 +1159,12 @@ final class DSModel {
     }
 
     private func setEnabled(_ on: Bool, soundSource: EnableSoundSource) {
-        // 幂等：与当前状态相同则不动作——否则重复点 Enable 会把 enabledSince
-        // 计时器复位并重复写日志（迷你视图 ENABLE 曾因此可被误点）
-        if on == enabled { return }
+        // 重复失能在 Practice 延迟阶段仍须中止计时器；其他重复指令保持幂等。
+        if on == enabled {
+            if !on && soundSource == .operatorAction && practiceActive { aStop() }
+            return
+        }
+        let abortsPractice = !on && soundSource == .operatorAction && practiceActive
         if on {
             guard !timeoutActive else {
                 log(tr("拒绝使能：%@", tr("Timeout 进行中")))
@@ -1190,7 +1194,9 @@ final class DSModel {
         if !on { enabledElapsed = 0 }
         log(on ? "ENABLED（\(mode.displayName)）" : "Disabled")
         if soundSource == .operatorAction { playEnableDisableSound() }
-        if !on { pollAndPublishSnapshot() }
+        if !on {
+            if abortsPractice { aStop() } else { pollAndPublishSnapshot() }
+        }
     }
 
     func triggerEstop() {
@@ -1199,11 +1205,15 @@ final class DSModel {
         sessionEndContext = (.estop, "Space")
         enabled = false
         enabledSince = nil
-        // 同步刷新控制快照：否则快照盒里还是 ≤20ms 前的 estop=0，急停位上线被拖延
-        pollAndPublishSnapshot()
         cancelTimeout()
+        if practiceActive {
+            aStop()
+        } else {
+            practiceCountdownSpeech.stop()
+            pollAndPublishSnapshot()
+        }
+        // A-Stop 的音效不能覆盖急停雾号；先清空 Practice 音频再播放急停。
         practiceAudio.stop()
-        practiceCountdownSpeech.stop()
         playEstopSound()
         log(tr("E-STOP 触发（Space）"))
         // 急停位上线之后的记录动作；记录器把失能瞬间 0.5 秒内的急停标记归到这次使能
@@ -1328,9 +1338,15 @@ final class DSModel {
 
     func aStop() {
         practiceCountdownSpeech.stop()
+        guard practiceActive else {
+            practiceTimer?.invalidate()
+            practiceTimer = nil
+            return
+        }
         applyPracticeEvents(sequencer.abort())
         practiceTimer?.invalidate()
         practiceTimer = nil
+        pollAndPublishSnapshot()
     }
 
     /// 排程下一次 tick：与阶段截止时间对齐（最迟 0.1s），进度条在阶段边界不会停在满格等定时器。
@@ -1592,6 +1608,7 @@ final class DSModel {
             enabled = false
             enabledSince = nil
             sessionRecorder.noteMark(.uiStall, milliseconds: Int((frozenSeconds * 1000).rounded()))
+            if practiceActive { aStop() } else { pollAndPublishSnapshot() }
             log(tr("看门狗触发：UI 冻结 >200ms，已冻结使能输出"))
         case .watchdogRecovered:
             watchdogHealthy = true
@@ -1600,6 +1617,7 @@ final class DSModel {
             sessionEndContext = (.autoDisable, reason)
             enabled = false
             enabledSince = nil
+            if practiceActive { aStop() } else { pollAndPublishSnapshot() }
             log(tr("自动失能：%@", reason))
         case .log(let line):
             log(line)

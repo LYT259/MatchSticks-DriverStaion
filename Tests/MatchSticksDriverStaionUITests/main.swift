@@ -29,6 +29,7 @@ struct UIStateTests {
 
         if CommandLine.arguments.contains("--safety-only") {
             safetyHardeningTests(check)
+            practiceCountdownSpeechTests(check)
             print("MatchSticks Driver Station safety state: \(checks) checks, \(failures.count) failures")
             for failure in failures { print("FAIL: \(failure)") }
             exit(failures.isEmpty ? 0 : 1)

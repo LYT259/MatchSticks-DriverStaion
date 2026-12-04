@@ -16,6 +16,32 @@ private final class SafetyDisconnectFeed {
     ]
 }
 
+private final class SafetyPracticeClock {
+    var now: TimeInterval = 1_000
+}
+
+private enum SafetyPracticeInterruption: CaseIterable {
+    case disable, estop, autoDisable, watchdog
+}
+
+@MainActor
+private func makeActiveSafetyPractice(clock: SafetyPracticeClock) -> (DSModel, CountdownSpeechSpy) {
+    let model = DSModel(persistenceEnabled: false)
+    let speech = CountdownSpeechSpy()
+    model.enableDisableSoundsEnabled = false
+    model.soundsEnabled = false
+    model.practiceCountdownSpeech = speech
+    model.practiceSeasonYear = 2025
+    model.practiceStartDelay = 0
+    model.practiceAutoTime = 1
+    model.practiceDelayTime = 1
+    model.practiceTeleopTime = 15
+    model.practiceClock = { clock.now }
+    model.commState = .connected(host: "127.0.0.1")
+    model.startPractice()
+    return (model, speech)
+}
+
 @MainActor
 func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
     let remote = DSModel(persistenceEnabled: false)
@@ -127,4 +153,52 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     disconnect.pollAndPublishSnapshot()
     check(disconnect.joystickSlots.isEmpty && disconnect.latestPublishedJoysticks.isEmpty,
           "safety: removing all controllers leaves no stale control output")
+
+    for interruption in SafetyPracticeInterruption.allCases {
+        let clock = SafetyPracticeClock()
+        let (model, speech) = makeActiveSafetyPractice(clock: clock)
+        check(model.practiceActive && model.enabled && model.practiceTimerScheduledForTest,
+              "safety: Practice interruption fixture starts enabled with a live timer")
+        switch interruption {
+        case .disable:
+            model.setEnabled(false)
+        case .estop:
+            model.triggerEstop()
+            model.resetEstop()
+        case .autoDisable:
+            model.handleClientEventForTest(.autoDisabled(reason: "safety test silence"))
+        case .watchdog:
+            model.handleClientEventForTest(.watchdogTripped(frozenSeconds: 0.21))
+        }
+        check(!model.practiceActive && model.practicePhase == .finished,
+              "safety: \(interruption) immediately finishes Practice")
+        check(!model.practiceTimerScheduledForTest,
+              "safety: \(interruption) invalidates the Practice timer")
+        check(!model.enabled && !model.latestPublishedSnapshotEnabled,
+              "safety: \(interruption) leaves local and published state disabled")
+        check(model.latestPublishedMatchTime == nil,
+              "safety: \(interruption) removes Practice match time from the final snapshot")
+        check(speech.stopCount <= 1,
+              "safety: \(interruption) stops countdown speech without duplicate stops")
+        clock.now += 5
+        model.practiceTick()
+        check(!model.enabled && !model.practiceActive,
+              "safety: \(interruption) cannot re-enable at a later phase boundary")
+        model.aStop()
+        model.setEnabled(false)
+    }
+
+    let transitionClock = SafetyPracticeClock()
+    let (transition, _) = makeActiveSafetyPractice(clock: transitionClock)
+    transitionClock.now += 1
+    transition.practiceTick()
+    check(transition.practiceActive && transition.practicePhase == .delayBeforeTeleop && !transition.enabled,
+          "safety: Practice Auto to Delay automatic disable keeps the schedule alive")
+    check(transition.practiceTimerScheduledForTest,
+          "safety: automatic phase transition keeps the Practice timer scheduled")
+    transitionClock.now += 1
+    transition.practiceTick()
+    check(transition.practiceActive && transition.practicePhase == .teleoperated && transition.enabled,
+          "safety: Practice can enable again only on its normal Teleop boundary")
+    transition.aStop()
 }
