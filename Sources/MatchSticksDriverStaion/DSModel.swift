@@ -150,10 +150,14 @@ final class DSModel {
     init(
         settingsDefaults: UserDefaults? = nil,
         persistenceEnabled: Bool? = nil,
-        configureAppIcon: ((AppIconCenter) -> Void)? = nil
+        configureAppIcon: ((AppIconCenter) -> Void)? = nil,
+        transportStartedForTest: Bool = false,
+        nt4ServerStartForTest: (() -> Void)? = nil
     ) {
         settings = SettingsStore(defaults: settingsDefaults ?? Self.resolvedSettingsDefaults())
         persistenceAllowed = persistenceEnabled ?? !Self.isAutoSim
+        started = transportStartedForTest
+        self.nt4ServerStartForTest = nt4ServerStartForTest
         configureAppIcon?(appIconCenter)
         restoreIconPreferences()
     }
@@ -214,13 +218,11 @@ final class DSModel {
         didSet {
             settings.set("protocolKind", protocolKind.rawValue)
             syncClientConfig()
-            if protocolKind == .mrc, started {
-                nt4Server.start()
-                nt4Server.publish(name: "/Dscomm/Control/ControlData", type: "proto:mrc.proto.ProtobufControlData")
-            }
+            if started { configureMRCTransportIfNeeded() }
         }
     }
     private var started = false
+    private var mrcTransportConfigured = false
     private var startInvoked = false   // start() 幂等：多窗口/状态恢复会让 .task 再跑一次
     /// App Nap 抑制令牌（见 start()）：随模型常驻，进程退出即失效，故不调 endActivity
     private var latencyToken: NSObjectProtocol?
@@ -249,7 +251,7 @@ final class DSModel {
     // MARK: 控制状态（操作员意图）
 
     var mode: NIMode = .teleoperated
-    var alliance: AllianceStation = .red1 {
+    private(set) var alliance: AllianceStation = .red1 {
         didSet { settings.set("alliance", String(alliance.rawValue)) }
     }
     private(set) var enabled = false {
@@ -536,6 +538,7 @@ final class DSModel {
     var makeLocalNetworkDiscovery: @MainActor () -> LocalNetworkDiscovery = { LocalNetworkDiscovery() }
     private var localNetworkDiscovery: LocalNetworkDiscovery?
     private let nt4Server = NT4Server(port: 6767)
+    private let nt4ServerStartForTest: (() -> Void)?
     private var webUI: WebUIServer?
     private let opModeHashBox = OpModeHashBox()
     private var sequencer = PracticeSequencer()
@@ -719,43 +722,8 @@ final class DSModel {
         nt4Server.onLog = { [weak self] line in
             Task { @MainActor in self?.log(line) }
         }
-        // MRC：NT4 server（6767）随协议启动；ControlData 经 20ms tick 下发
-        if protocolKind == .mrc {
-            nt4Server.start()
-            nt4Server.publish(name: "/Dscomm/Control/ControlData", type: "proto:mrc.proto.ProtobufControlData")
-            var nt4ValueCount = 0
-            nt4Server.onValue = { [weak self] name, value in
-                Task { @MainActor in
-                    guard let self else { return }
-                    nt4ValueCount += 1
-                    if nt4ValueCount == 1 {
-                        self.log(tr("NT4 首个机器人写入：%@", name))
-                    }
-                }
-            }
-            client.tickHook = { [snapshotBox, opModeHashBox, nt4Server] in
-                let snap = snapshotBox.get()
-                var cw: UInt32 = 0
-                if snap.control.enabled { cw |= 1 }
-                if snap.control.mode == .autonomous { cw |= 2 }
-                if snap.control.mode == .test { cw |= 4 }
-                if snap.control.fmsAttached { cw |= 8 }
-                if snap.control.estop { cw |= 128 }
-                let joysticks = snap.joysticks.map {
-                    ProtobufLite.JoystickWire(buttons: $0.buttons, buttonCount: $0.buttonCount,
-                                              axes: $0.axes,
-                                              povsPacked: Self.packPOVs($0.povs))
-                }
-                let data = ProtobufLite.mrcControlData(
-                    controlWord: cw,
-                    matchTimeSec: Int32(snap.matchTime ?? 0),
-                    joysticks: joysticks,
-                    currentOpMode: snap.control.enabled ? opModeHashBox.get() : 0,
-                    gameData: snap.gameData ?? ""
-                )
-                nt4Server.set(name: "/Dscomm/Control/ControlData", .raw(data))
-            }
-        }
+        // MRC：NT4 server（6767）与 ControlData hook 在启动及运行时协议切换中共用同一配置。
+        configureMRCTransportIfNeeded()
 
         startLocalNetworkDiscovery()
         permissionMonitor.startFirewallVerification(autoSim: Self.isAutoSim)
@@ -773,6 +741,56 @@ final class DSModel {
         }
     }
 
+    var mrcTickHookInstalledForTest: Bool { client.tickHook != nil }
+
+    private func configureMRCTransportIfNeeded() {
+        guard protocolKind == .mrc else {
+            mrcTransportConfigured = false
+            client.tickHook = nil
+            return
+        }
+        guard !mrcTransportConfigured else { return }
+        mrcTransportConfigured = true
+        if let nt4ServerStartForTest {
+            nt4ServerStartForTest()
+        } else {
+            nt4Server.start()
+        }
+        nt4Server.publish(name: "/Dscomm/Control/ControlData", type: "proto:mrc.proto.ProtobufControlData")
+        var nt4ValueCount = 0
+        nt4Server.onValue = { [weak self] name, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                nt4ValueCount += 1
+                if nt4ValueCount == 1 {
+                    self.log(tr("NT4 首个机器人写入：%@", name))
+                }
+            }
+        }
+        client.tickHook = { [snapshotBox, opModeHashBox, nt4Server] in
+            let snap = snapshotBox.get()
+            var cw: UInt32 = 0
+            if snap.control.enabled { cw |= 1 }
+            if snap.control.mode == .autonomous { cw |= 2 }
+            if snap.control.mode == .test { cw |= 4 }
+            if snap.control.fmsAttached { cw |= 8 }
+            if snap.control.estop { cw |= 128 }
+            let joysticks = snap.joysticks.map {
+                ProtobufLite.JoystickWire(buttons: $0.buttons, buttonCount: $0.buttonCount,
+                                          axes: $0.axes,
+                                          povsPacked: Self.packPOVs($0.povs))
+            }
+            let data = ProtobufLite.mrcControlData(
+                controlWord: cw,
+                matchTimeSec: Int32(snap.matchTime ?? 0),
+                joysticks: joysticks,
+                currentOpMode: snap.control.enabled ? opModeHashBox.get() : 0,
+                gameData: snap.gameData ?? ""
+            )
+            nt4Server.set(name: "/Dscomm/Control/ControlData", .raw(data))
+        }
+    }
+
     private func syncClientConfig() {
         client.updateConfig { cfg in
             cfg.teamNumber = self.teamNumber
@@ -783,6 +801,7 @@ final class DSModel {
 
     /// 机器人重搜动作：默认走真实 DSClient.refreshConnection()；测试注入记录闭包。
     var robotConnectionRefresher: (() -> Void)?
+    var requestPulseSenderForTest: ((RequestWord) -> Void)?
 
     /// 手动刷新机器人连接（迷你驾驶台刷新按钮）：未连接时执行真重搜
     /// （清 mDNS 解析节流/缓存、重建发送候选）；已连接时拒绝——不打断活跃控制链路
@@ -1044,6 +1063,13 @@ final class DSModel {
 
     /// 设置覆盖（逐键校验；范围与 loadPersistedSettings 同源）。返回 nil = 应用成功。
     func applyWebSetting(key: String, value: String) -> String? {
+        let runtimeLockedKeys: Set<String> = [
+            "teamNumber", "manualIP", "protocolKind", "alliance",
+            "practiceAutoTime", "practiceTeleopTime", "practiceDelayTime",
+        ]
+        if runtimeLockedKeys.contains(key), uiConnectionEditingLocked {
+            return tr("机器人使能或 Practice 进行中，不能修改运行配置；请先失能并停止 Practice。")
+        }
         switch key {
         case "teamNumber":
             guard let t = Int(value), (0...99999).contains(t) else { return tr("队伍号须为 0–99999 的整数") }
@@ -1220,6 +1246,14 @@ final class DSModel {
         sessionRecorder.noteMark(.estop)
     }
 
+    private func sendRequestPulse(_ request: RequestWord) {
+        if let requestPulseSenderForTest {
+            requestPulseSenderForTest(request)
+        } else {
+            client.sendRequestPulse(request)
+        }
+    }
+
     /// FDS 语义复位：重启 robot code 解除 E-Stop 锁存
     func resetEstop() {
         guard estopEngaged else { return }
@@ -1229,23 +1263,41 @@ final class DSModel {
         // 先清锁存又被同包 estop 位重新锁上，复位永久失效。控制环与脉冲都排在本
         // MainActor 回合之后，此处同步刷新保证脉冲窗口内的每个包都已是 estop=0。
         pollAndPublishSnapshot()
-        client.sendRequestPulse(RequestWord(rebootRoboRIO: false, restartCode: true))
+        sendRequestPulse(RequestWord(rebootRoboRIO: false, restartCode: true))
         log(tr("E-Stop 复位请求已发送（重启 robot code）"))
     }
 
     func rebootRoboRIO() {
+        guard !enabled && !practiceActive else {
+            log(tr("使能或 Practice 期间拒绝机器人维护操作"))
+            return
+        }
         guard commConnected else { log(tr("Reboot 拒绝：无连接")); return }
-        client.sendRequestPulse(RequestWord(rebootRoboRIO: true, restartCode: false))
+        sendRequestPulse(RequestWord(rebootRoboRIO: true, restartCode: false))
         log(tr("已请求 roboRIO 重启"))
     }
 
     func restartRobotCode() {
+        guard !enabled && !practiceActive else {
+            log(tr("使能或 Practice 期间拒绝机器人维护操作"))
+            return
+        }
         guard commConnected else { log(tr("Restart Code 拒绝：无连接")); return }
-        client.sendRequestPulse(RequestWord(rebootRoboRIO: false, restartCode: true))
+        sendRequestPulse(RequestWord(rebootRoboRIO: false, restartCode: true))
         log(tr("已请求重启 robot code"))
     }
 
-    // MARK: 模式
+    // MARK: 模式与站位
+
+    func setAlliance(_ station: AllianceStation) {
+        guard alliance != station else { return }
+        guard !enabled && !practiceActive else {
+            log(tr("使能或 Practice 期间拒绝切换联盟站位"))
+            return
+        }
+        alliance = station
+        pollAndPublishSnapshot()
+    }
 
     func setMode(_ m: NIMode) {
         guard mode != m else { return }
@@ -1725,6 +1777,10 @@ final class DSModel {
     /// 原槽位真正留洞，其余卡片不动。源槽位为空洞、落点越界、原地不动，或末位拖到末尾（结果位置
     /// 不变）一律忽略——不重写座次记忆，离线设备记住的槽位不受无效果操作影响。
     func moveSlot(from source: Int, to destination: Int) {
+        guard !enabled && !practiceActive else {
+            log(tr("使能或 Practice 期间手柄槽位已锁定"))
+            return
+        }
         guard let offset = controlSlots.firstIndex(where: { $0.index == source }) else { return }
         let count = controlSlots.count
         let lastIndex = controlSlots[count - 1].index

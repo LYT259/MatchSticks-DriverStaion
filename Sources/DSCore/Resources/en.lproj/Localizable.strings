@@ -565,6 +565,7 @@
 "须为 true/false" = "Must be true/false";
 "未知设置项：%@" = "Unknown setting: %@";
 "WebUI 设置覆盖：%@ = %@" = "WebUI setting override: %@ = %@";
+"机器人使能或 Practice 进行中，不能修改运行配置；请先失能并停止 Practice。" = "Runtime settings are locked while the robot is enabled or Practice is running. Disable and stop Practice first.";
 "拒绝使能：%@" = "Enable denied: %@";
 "E-STOP 触发（Space）" = "E-STOP triggered (Space)";
 "E-Stop 复位请求已发送（重启 robot code）" = "E-Stop reset requested (restarts robot code)";
@@ -576,6 +577,9 @@
 "Practice 进行中，拒绝操作员切换模式" = "Practice is running; operator mode changes are rejected";
 "模式切换：已先失能，再切换为 %@" = "Mode change: disabled first, then switched to %@";
 "使能或 Practice 期间拒绝切换 OpMode" = "OpMode changes are rejected while enabled or during Practice";
+"使能或 Practice 期间拒绝切换联盟站位" = "Alliance changes are rejected while enabled or during Practice";
+"使能或 Practice 期间拒绝机器人维护操作" = "Robot maintenance is rejected while enabled or during Practice";
+"使能或 Practice 期间手柄槽位已锁定" = "Joystick slots are locked while enabled or during Practice";
 "Practice 结束" = "Practice finished";
 "A-STOP：Practice 中止" = "A-STOP: practice aborted";
 "Watchdog 恢复喂狗" = "Watchdog fed again";

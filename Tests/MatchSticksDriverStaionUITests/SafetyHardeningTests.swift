@@ -201,4 +201,98 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     check(transition.practiceActive && transition.practicePhase == .teleoperated && transition.enabled,
           "safety: Practice can enable again only on its normal Teleop boundary")
     transition.aStop()
+
+    let lockedSettings = [
+        ("teamNumber", "12345"),
+        ("manualIP", "127.0.0.2"),
+        ("protocolKind", "mrc"),
+        ("alliance", "3"),
+        ("practiceAutoTime", "20"),
+        ("practiceTeleopTime", "140"),
+        ("practiceDelayTime", "4"),
+    ]
+    for lock in ["enabled", "robot", "practice"] {
+        let model = DSModel(persistenceEnabled: false)
+        model.enableDisableSoundsEnabled = false
+        model.soundsEnabled = false
+        model.practiceCountdownSpeech = CountdownSpeechSpy()
+        model.commState = .connected(host: "127.0.0.1")
+        switch lock {
+        case "enabled": model.setEnabled(true)
+        case "robot": model.robotStatus.enabled = true
+        default:
+            model.practiceStartDelay = 5
+            model.startPractice()
+        }
+        let before = model.webSettingsSnapshot()
+        for (key, value) in lockedSettings {
+            check(model.applyWebSetting(key: key, value: value) != nil,
+                  "safety: \(lock) locks WebUI \(key)")
+        }
+        let after = model.webSettingsSnapshot()
+        for (key, _) in lockedSettings {
+            check(after[key] == before[key], "safety: rejected \(lock) \(key) keeps its old value")
+        }
+        model.aStop()
+        model.setEnabled(false)
+    }
+
+    let operationFeed = SafetyDisconnectFeed()
+    let operationLock = DSModel(persistenceEnabled: false)
+    operationLock.enableDisableSoundsEnabled = false
+    operationLock.soundsEnabled = false
+    operationLock.practiceCountdownSpeech = CountdownSpeechSpy()
+    operationLock.commState = .connected(host: "127.0.0.1")
+    operationLock.hidPoller = { operationFeed.devices }
+    operationLock.pollAndPublishSnapshot()
+    var requestPulses: [RequestWord] = []
+    operationLock.requestPulseSenderForTest = { requestPulses.append($0) }
+    let enabledOrder = operationLock.joystickSlots.map(\.uniqueID)
+    operationLock.setEnabled(true)
+    operationLock.setAlliance(.blue1)
+    operationLock.moveSlot(from: 0, to: 1)
+    operationLock.rebootRoboRIO()
+    operationLock.restartRobotCode()
+    check(operationLock.alliance == .red1, "safety: enabled alliance change is rejected")
+    check(operationLock.joystickSlots.map(\.uniqueID) == enabledOrder,
+          "safety: enabled slot reorder is rejected")
+    check(requestPulses.isEmpty, "safety: enabled Reboot and Restart Code send no request")
+
+    operationLock.setEnabled(false)
+    operationLock.setAlliance(.blue1)
+    operationLock.moveSlot(from: 0, to: 1)
+    operationLock.rebootRoboRIO()
+    operationLock.restartRobotCode()
+    check(operationLock.alliance == .blue1 && operationLock.joystickSlots.map(\.uniqueID) != enabledOrder,
+          "safety: disabled configuration controls remain usable")
+    check(requestPulses.count == 2, "safety: disabled maintenance requests still execute")
+
+    operationLock.startPractice()
+    let practiceAlliance = operationLock.alliance
+    let practiceOrder = operationLock.joystickSlots.map(\.uniqueID)
+    operationLock.setAlliance(.red2)
+    operationLock.moveSlot(from: 0, to: 1)
+    operationLock.rebootRoboRIO()
+    operationLock.restartRobotCode()
+    check(operationLock.alliance == practiceAlliance
+          && operationLock.joystickSlots.map(\.uniqueID) == practiceOrder,
+          "safety: Practice locks alliance and slot ordering")
+    check(requestPulses.count == 2, "safety: Practice maintenance commands send no request")
+    operationLock.aStop()
+
+    var nt4Starts = 0
+    let transport = DSModel(persistenceEnabled: false, transportStartedForTest: true,
+                            nt4ServerStartForTest: { nt4Starts += 1 })
+    check(!transport.mrcTickHookInstalledForTest, "safety: NI starts without an MRC control hook")
+    check(transport.applyWebSetting(key: "protocolKind", value: "mrc") == nil,
+          "safety: unlocked runtime protocol switch is accepted")
+    check(transport.mrcTickHookInstalledForTest && nt4Starts == 1,
+          "safety: runtime NI to MRC starts transport and installs the control hook")
+    _ = transport.applyWebSetting(key: "protocolKind", value: "mrc")
+    check(nt4Starts == 1, "safety: repeated MRC configuration is idempotent")
+    _ = transport.applyWebSetting(key: "protocolKind", value: "ni")
+    check(!transport.mrcTickHookInstalledForTest, "safety: switching back to NI clears the MRC hook")
+    _ = transport.applyWebSetting(key: "protocolKind", value: "mrc")
+    check(transport.mrcTickHookInstalledForTest && nt4Starts == 2,
+          "safety: a later MRC switch reinstalls the hook exactly once")
 }

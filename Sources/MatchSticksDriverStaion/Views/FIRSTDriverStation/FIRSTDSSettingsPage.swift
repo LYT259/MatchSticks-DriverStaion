@@ -34,10 +34,10 @@ struct FIRSTDSSettingsPage: View {
                             .accessibilityLabel("Team Number")
                     }
                     row("Reboot Robot") {
-                        actionButton("Reboot Robot", disabled: !model.commConnected) { confirmReboot = true }
+                        actionButton("Reboot Robot", disabled: !model.commConnected || model.enabled || model.practiceActive) { confirmReboot = true }
                     }
                     row("Restart Robot Code") {
-                        actionButton("Restart Robot Code", disabled: !model.commConnected) { confirmRestart = true }
+                        actionButton("Restart Robot Code", disabled: !model.commConnected || model.enabled || model.practiceActive) { confirmRestart = true }
                     }
                 }
                 section("Match Info") {

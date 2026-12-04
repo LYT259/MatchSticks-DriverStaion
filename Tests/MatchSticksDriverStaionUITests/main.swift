@@ -30,6 +30,7 @@ struct UIStateTests {
         if CommandLine.arguments.contains("--safety-only") {
             safetyHardeningTests(check)
             practiceCountdownSpeechTests(check)
+            joystickCardInteractionTests(check)
             print("MatchSticks Driver Station safety state: \(checks) checks, \(failures.count) failures")
             for failure in failures { print("FAIL: \(failure)") }
             exit(failures.isEmpty ? 0 : 1)
@@ -2055,7 +2056,7 @@ struct UIStateTests {
               operationSource.contains("model.restartRobotCode()") &&
               operationSource.contains("model.rebootRoboRIO()") &&
               operationSource.components(separatedBy: "confirmationDialog").count - 1 == 2 &&
-              operationSource.components(separatedBy: ".disabled(!model.commConnected)").count - 1 == 2,
+              operationSource.components(separatedBy: ".disabled(!model.commConnected || model.enabled || model.practiceActive)").count - 1 == 2,
               "Drive hosts both restart actions behind confirmations and safety disables")
         check(!robotSource.contains("restartRobotCode") && !robotSource.contains("rebootRoboRIO"),
               "Robot no longer offers the restart actions")

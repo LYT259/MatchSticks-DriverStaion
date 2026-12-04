@@ -126,10 +126,10 @@ struct OperationView: View {
             HStack(spacing: 12) {
                 Button(tr("重启机器人程序"), systemImage: "arrow.clockwise") { confirmRestart = true }
                     .buttonStyle(DSActionStyle())
-                    .disabled(!model.commConnected)
+                    .disabled(!model.commConnected || model.enabled || model.practiceActive)
                 Button(tr("重启控制器"), systemImage: "power") { confirmReboot = true }
                     .buttonStyle(DSActionStyle())
-                    .disabled(!model.commConnected)
+                    .disabled(!model.commConnected || model.enabled || model.practiceActive)
                 Spacer(minLength: 0)
             }
         }
@@ -150,10 +150,11 @@ struct OperationView: View {
                 .foregroundStyle(color)
             DSSegmentedControl(
                 title: title,
-                selection: Binding(get: { model.alliance }, set: { model.alliance = $0 }),
+                selection: Binding(get: { model.alliance }, set: { model.setAlliance($0) }),
                 options: stations.map { DSSelectOption(value: $0, label: stationLabel($0)) },
                 selectedColor: { _ in color }
             )
+            .disabled(model.enabled || model.practiceActive)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
