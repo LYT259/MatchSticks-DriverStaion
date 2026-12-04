@@ -295,4 +295,26 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     _ = transport.applyWebSetting(key: "protocolKind", value: "mrc")
     check(transport.mrcTickHookInstalledForTest && nt4Starts == 2,
           "safety: a later MRC switch reinstalls the hook exactly once")
+
+    var raw = DSClient.Snapshot()
+    raw.control.enabled = true
+    raw.control.estop = true
+    raw.control.mode = .autonomous
+    raw.matchTime = 12
+    raw.joysticks = [JoystickData(axes: [1], buttonCount: 2, buttons: 1, povs: [90])]
+    raw.gameData = "A"
+    var clipped = raw.control
+    clipped.enabled = false
+    let expected = ProtobufLite.mrcControlData(
+        controlWord: 130,
+        matchTimeSec: 12,
+        joysticks: raw.joysticks.map {
+            ProtobufLite.JoystickWire(buttons: $0.buttons, buttonCount: $0.buttonCount,
+                                      axes: $0.axes, povsPacked: DSModel.packPOVs($0.povs))
+        },
+        currentOpMode: 0,
+        gameData: "A"
+    )
+    check(DSModel.makeMRCControlData(snapshot: raw, control: clipped, opModeHash: 0x1234) == expected,
+          "safety: MRC payload uses clipped disable and clears CurrentOpMode")
 }

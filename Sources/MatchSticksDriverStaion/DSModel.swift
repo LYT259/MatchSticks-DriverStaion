@@ -767,26 +767,9 @@ final class DSModel {
                 }
             }
         }
-        client.tickHook = { [snapshotBox, opModeHashBox, nt4Server] in
-            let snap = snapshotBox.get()
-            var cw: UInt32 = 0
-            if snap.control.enabled { cw |= 1 }
-            if snap.control.mode == .autonomous { cw |= 2 }
-            if snap.control.mode == .test { cw |= 4 }
-            if snap.control.fmsAttached { cw |= 8 }
-            if snap.control.estop { cw |= 128 }
-            let joysticks = snap.joysticks.map {
-                ProtobufLite.JoystickWire(buttons: $0.buttons, buttonCount: $0.buttonCount,
-                                          axes: $0.axes,
-                                          povsPacked: Self.packPOVs($0.povs))
-            }
-            let data = ProtobufLite.mrcControlData(
-                controlWord: cw,
-                matchTimeSec: Int32(snap.matchTime ?? 0),
-                joysticks: joysticks,
-                currentOpMode: snap.control.enabled ? opModeHashBox.get() : 0,
-                gameData: snap.gameData ?? ""
-            )
+        client.tickHook = { [opModeHashBox, nt4Server] snap, control in
+            let data = Self.makeMRCControlData(snapshot: snap, control: control,
+                                               opModeHash: opModeHashBox.get())
             nt4Server.set(name: "/Dscomm/Control/ControlData", .raw(data))
         }
     }
@@ -1323,6 +1306,26 @@ final class DSModel {
         let p0 = povs.first.map { UInt32(UInt16(bitPattern: $0)) } ?? 0xFFFF
         let p1 = povs.dropFirst().first.map { UInt32(UInt16(bitPattern: $0)) } ?? 0xFFFF
         return p0 | (p1 << 16)
+    }
+
+    static func makeMRCControlData(snapshot: DSClient.Snapshot, control: ControlWord, opModeHash: UInt64) -> Data {
+        var cw: UInt32 = 0
+        if control.enabled { cw |= 1 }
+        if control.mode == .autonomous { cw |= 2 }
+        if control.mode == .test { cw |= 4 }
+        if control.fmsAttached { cw |= 8 }
+        if control.estop { cw |= 128 }
+        let joysticks = snapshot.joysticks.map {
+            ProtobufLite.JoystickWire(buttons: $0.buttons, buttonCount: $0.buttonCount,
+                                      axes: $0.axes, povsPacked: packPOVs($0.povs))
+        }
+        return ProtobufLite.mrcControlData(
+            controlWord: cw,
+            matchTimeSec: Int32(snapshot.matchTime ?? 0),
+            joysticks: joysticks,
+            currentOpMode: control.enabled ? opModeHash : 0,
+            gameData: snapshot.gameData ?? ""
+        )
     }
 
     func selectOpMode(_ op: MRCOpModeInfo) {

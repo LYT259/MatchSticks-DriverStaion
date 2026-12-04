@@ -612,6 +612,7 @@ func portInUse(_ port: UInt16) -> Bool {
 }
 
 final class MRCResponder {
+    private let controlPort: UInt16
     var rxSock: Int32 = -1
     var txSock: Int32 = -1
     private(set) var packets = 0        // 通过 MRC 解码的包
@@ -621,11 +622,15 @@ final class MRCResponder {
     private var stopFlag = false
     private var seq: UInt16 = 0
 
+    init(controlPort: UInt16 = NICodec.udpControlPort) {
+        self.controlPort = controlPort
+    }
+
     func start() {
         rxSock = SocketCompat.udpSocket()
         txSock = SocketCompat.udpSocket()
         _ = SocketCompat.setNonBlocking(rxSock)
-        guard bindChecked(rxSock, port: NICodec.udpControlPort, what: "MRC 应答器 控制口") else { return }
+        guard bindChecked(rxSock, port: controlPort, what: "MRC 应答器 控制口") else { return }
         // soft 恒不绑 1150（DS 按真机要求占用该口）；应答器从临时源端口回送 DS 1150，语义不变
         _ = bindChecked(txSock, port: NICodec.udpResponsePort, soft: true,
                         what: "MRC 应答器 应答口（未绑上则退回临时源端口，不影响本场景）")
