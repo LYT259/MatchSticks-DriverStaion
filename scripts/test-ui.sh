@@ -5,6 +5,8 @@
 # differs between the Xcode and native toolchains.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
+export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 
 # 测试隔离：每次运行生成唯一、合法的反 DNS suite 名，导出给被测进程。
 # 新前缀 MATCHSTICKS_DRIVER_STAION_*；中间形态 MATCHSTICKS_DRIVER_STATION_SETTINGS_SUITE 与旧
