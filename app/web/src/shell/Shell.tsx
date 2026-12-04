@@ -47,7 +47,7 @@ export function Shell({ page, onNavigate, team, children }: { page: Page; onNavi
     let armed = false;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement) return;
-      const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+      const key = event.code === "Space" || event.key === " " ? "Space" : (event.key.length === 1 ? event.key.toLowerCase() : event.key);
       if (["Space", "Enter", "[", "]", "\\", "Escape", "i", "F1"].includes(key)) event.preventDefault();
       down.add(key);
       if (key === "Space" && !event.repeat) { core.setControl(false, true, status.mode, status.alliance); return; }
@@ -59,7 +59,7 @@ export function Shell({ page, onNavigate, team, children }: { page: Page; onNavi
         down.delete("["); down.delete("]"); down.delete("\\");
       }
     };
-    const onKeyUp = (event: KeyboardEvent) => { down.delete(event.key.length === 1 ? event.key.toLowerCase() : event.key); };
+    const onKeyUp = (event: KeyboardEvent) => { down.delete(event.code === "Space" || event.key === " " ? "Space" : (event.key.length === 1 ? event.key.toLowerCase() : event.key)); };
     const onBlur = () => down.clear();
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
