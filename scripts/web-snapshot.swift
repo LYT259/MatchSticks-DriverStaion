@@ -24,7 +24,17 @@ final class RetinaWindow: NSWindow {
     override var backingScaleFactor: CGFloat { 2 }
 }
 let size = NSSize(width: 1100, height: 720)
-let origin = NSScreen.screens.first?.frame.origin ?? .zero
+func isBuiltIn(_ screen: NSScreen) -> Bool {
+    screen.localizedName.contains("Built-in")
+}
+let screens = NSScreen.screens
+guard let target = screens.first(where: isBuiltIn) ?? screens.first else {
+    print("snapshot failed: no target screen")
+    exit(1)
+}
+let visible = target.visibleFrame
+let origin = NSPoint(x: (visible.midX - size.width / 2).rounded(.down),
+                     y: (visible.midY - size.height / 2).rounded(.down))
 let window = RetinaWindow(contentRect: NSRect(origin: origin, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
 window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
 window.isReleasedWhenClosed = false
@@ -32,6 +42,12 @@ let configuration = WKWebViewConfiguration()
 let webview = WKWebView(frame: NSRect(origin: .zero, size: size), configuration: configuration)
 window.contentView = webview
 window.orderBack(nil)
+guard let actual = window.screen, actual === target, target.visibleFrame.contains(window.frame) else {
+    print("snapshot failed: window is outside \(target.localizedName)")
+    exit(1)
+}
+let placement = isBuiltIn(target) ? "内建屏" : "主显示器（合盖外接，未探测到内建屏）"
+print("测试窗口已放到\(placement)：\(target.localizedName) \(window.frame)")
 
 final class Delegate: NSObject, WKNavigationDelegate {
     var onLoad: (() -> Void)?

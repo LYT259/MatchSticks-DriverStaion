@@ -317,6 +317,30 @@ assert_contains "test-ui 独立运行也默认静音" scripts/test-ui.sh \
 assert_contains "UI 测试二进制拒绝有声运行" Tests/MatchSticksDriverStaionUITests/main.swift \
     'guard SoundOutputMute.isMuted() else'
 
+echo "== Tauri 截图：统一内建屏与静音 =="
+assert_contains "单页截图继承内建屏约束" scripts/ui-page-check.sh \
+    'export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin'
+assert_contains "单页截图继承静音约束" scripts/ui-page-check.sh \
+    'export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1'
+assert_contains "截图工具按 Built-in 名称选屏" scripts/web-snapshot.swift \
+    'screens.first(where: isBuiltIn)'
+assert_absent "截图工具不再把列表首屏当目标屏" scripts/web-snapshot.swift \
+    'NSScreen.screens.first?.frame.origin'
+assert_contains "截图工具显示后回读实际屏幕" scripts/web-snapshot.swift \
+    'guard let actual = window.screen'
+assert_contains "真实窗口截图继承内建屏约束" scripts/ui-reference-capture.sh \
+    'export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin'
+assert_contains "真实窗口截图继承静音约束" scripts/ui-reference-capture.sh \
+    'export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1'
+assert_contains "真实窗口通过 CoreGraphics 识别内建屏" app/src-tauri/src/test_screen.rs \
+    'CGDisplayIsBuiltin'
+assert_absent "真实窗口不再按坐标排序猜内建屏" app/src-tauri/src/core.rs \
+    'min_by_key(|m| (m.position().y, m.position().x))'
+assert_contains "真实窗口调用原生落屏与身份校验" app/src-tauri/src/core.rs \
+    'test_screen::place_and_verify'
+assert_contains "真实窗口回读并比对显示器身份" app/src-tauri/src/test_screen.rs \
+    'actual_id != target_id'
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     echo "validation script tests: $PASS passed"

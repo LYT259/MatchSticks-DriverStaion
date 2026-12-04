@@ -2,6 +2,7 @@
 mod core;
 mod ffi;
 mod input;
+mod test_screen;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {

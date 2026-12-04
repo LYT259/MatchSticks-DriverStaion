@@ -3,9 +3,11 @@
 # 本脚本按窗口号截应用窗口（screencapture -l，不受其他窗口遮挡影响）并写 .captured-<name> 应答；应用写 .done 后清理。
 # 用法：scripts/ui-reference-capture.sh <outDir>      （环境变量 MDS_REFERENCE_FILTER=<名字前缀> 可只截一部分）
 # 前置：swift build --product DSCoreFFI（.build/debug/libDSCoreFFI.dylib）、app/src-tauri 已 cargo build。
-# 窗口钉在内建屏原点（无边框）。
+# 窗口钉在内建屏原点（无边框；探测不到内建屏时落到主显示器）。
 set -uo pipefail
 cd "$(dirname "$0")/.."
+export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
+export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 OUT="${1:?usage: ui-reference-capture.sh <outDir>}"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
