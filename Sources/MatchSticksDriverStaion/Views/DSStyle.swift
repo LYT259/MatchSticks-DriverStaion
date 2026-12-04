@@ -84,13 +84,20 @@ struct DSPanel<Content: View>: View {
     let title: String
     var subtitle: String? = nil
     @ViewBuilder let content: Content
+    /// 标题行右端的操作（如比赛时间线的「应用官方时序」）。为 nil 时标题行布局与原来完全一致。
+    var trailing: AnyView? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if !title.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.system(size: 13, weight: .semibold))
-                    if let subtitle { Text(subtitle).font(.system(size: 12)).foregroundStyle(DSTheme.textSecondary) }
+                if let trailing {
+                    HStack(alignment: .center, spacing: 12) {
+                        titleBlock
+                        Spacer(minLength: 0)
+                        trailing
+                    }
+                } else {
+                    titleBlock
                 }
             }
             content
@@ -99,6 +106,22 @@ struct DSPanel<Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(DSTheme.surface, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DSTheme.line))
+    }
+
+    private var titleBlock: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.system(size: 13, weight: .semibold))
+            if let subtitle { Text(subtitle).font(.system(size: 12)).foregroundStyle(DSTheme.textSecondary) }
+        }
+    }
+}
+
+extension DSPanel {
+    /// 在面板标题行右端放一个操作控件，与标题同一行、贴面板右缘。
+    func trailingAccessory<Accessory: View>(@ViewBuilder _ accessory: () -> Accessory) -> DSPanel {
+        var panel = self
+        panel.trailing = AnyView(accessory())
+        return panel
     }
 }
 

@@ -21,6 +21,7 @@ swiftc -swift-version 5 -emit-library -emit-module -module-name DSCore \
   -o "$BUILD_DIR/libDSCore.dylib"
 app_sources=(
   Sources/MatchSticksDriverStaion/DSModel.swift
+  Sources/MatchSticksDriverStaion/DiagnosticsUploader.swift
   Sources/MatchSticksDriverStaion/MiniReferenceStyle.swift
   Sources/MatchSticksDriverStaion/LocalNetworkDiscovery.swift
   Sources/MatchSticksDriverStaion/HIDInputManager.swift
@@ -45,11 +46,15 @@ app_sources=(
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ThumbstickMotion.swift
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ThumbstickSceneView.swift
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ArtworkContour.swift
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/FlightGripSurface.swift
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/FlightStickSceneView.swift
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadArtwork.swift
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadArtworkOverlay.swift
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadKeyShapes.swift
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadKeyHighlight.swift
   Sources/MatchSticksDriverStaion/Views/GamepadSkinView.swift
   Sources/MatchSticksDriverStaion/AppIconAppearance.swift
+  Sources/MatchSticksDriverStaion/WindowScreenPolicy.swift
   Sources/MatchSticksDriverStaion/Views/GitHubStarButton.swift
 )
 if [ -f Sources/MatchSticksDriverStaion/UpdateChannel.swift ]; then

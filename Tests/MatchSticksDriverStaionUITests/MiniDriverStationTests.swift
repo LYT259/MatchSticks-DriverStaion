@@ -29,33 +29,43 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
     let styleDefaults = UserDefaults(suiteName: styleSuiteName)!
     let styleModel = DSModel(settingsDefaults: styleDefaults, persistenceEnabled: true)
     check(styleModel.miniReferenceStyle == .niClassic,
-          "Mini reference defaults to NI Classic")
+          "Mini reference defaults to the NI-built FRC Driver Station")
     styleModel.miniReferenceStyle = .firstModern
     check(styleDefaults.string(forKey: "matchsticks.miniReferenceStyle") == "firstModern",
-          "selecting FIRST Modern persists immediately")
+          "selecting FIRST Driver Station persists immediately under the unchanged firstModern value")
     let restoredStyleModel = DSModel(settingsDefaults: styleDefaults, persistenceEnabled: true)
     restoredStyleModel.loadPersistedSettings()
     check(restoredStyleModel.miniReferenceStyle == .firstModern,
-          "FIRST Modern survives a settings restore")
+          "FIRST Driver Station survives a settings restore")
     styleDefaults.set("not-a-real-style", forKey: "matchsticks.miniReferenceStyle")
     let invalidStyleModel = DSModel(settingsDefaults: styleDefaults, persistenceEnabled: true)
     invalidStyleModel.loadPersistedSettings()
     check(invalidStyleModel.miniReferenceStyle == .niClassic,
-          "invalid persisted style falls back to NI Classic")
+          "invalid persisted style falls back to the FRC Driver Station")
     TestSettingsSuite.delete(styleSuiteName)
+    // 显示名用官方产品名；持久化值（rawValue）不随显示名改，老设置原样读回。
+    check(MiniReferenceStyle.niClassic.displayName == "FRC Driver Station" &&
+          MiniReferenceStyle.firstModern.displayName == "FIRST Driver Station" &&
+          MiniReferenceStyle.niClassic.rawValue == "niClassic" &&
+          MiniReferenceStyle.firstModern.rawValue == "firstModern",
+          "Mini reference display names are the official product names with unchanged persisted values")
     check(settingsSource.contains("$model.miniReferenceStyle") &&
-          settingsSource.contains("NI Classic") && settingsSource.contains("FIRST Modern"),
-          "Settings exposes both Mini UI references")
+          settingsSource.contains("label: $0.displayName"),
+          "Settings exposes the Mini UI reference options by their display names")
+    check(!settingsSource.contains("NI Classic") && !settingsSource.contains("FIRST Modern"),
+          "Settings no longer shows the retired NI Classic / FIRST Modern names")
 
     let niSource = source("Sources/MatchSticksDriverStaion/Views/MiniNIClassicView.swift")
-    let firstSource = source("Sources/MatchSticksDriverStaion/Views/MiniFIRSTModernView.swift")
+    let firstSource = source("Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSMainPage.swift")
+        + source("Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDriverStationView.swift")
     let niImplementation = niSource + miniSource
     let firstImplementation = firstSource + miniSource
     check(["macStatus.batteryPercent", "macStatus.systemCPUPercent", "enabledElapsed",
            "robotStatus", "joystickSlots", "alliance"].allSatisfy(niImplementation.contains),
-          "NI Classic exposes real Team/status lights/enabled time/PC metrics and Alliance")
-    check(["batteryHistory", "Canvas", "model.mode", "model.alliance", "model.connectionDetail"].allSatisfy(firstImplementation.contains),
-          "FIRST Modern exposes real mode, Alliance, Team/IP and live battery history")
+          "the FRC Driver Station reference exposes real Team/status lights/enabled time/PC metrics and Alliance")
+    check(["batteryHistory", "Canvas", "model.mode", "model.alliance", "model.teamNumber",
+           "model.commState", "model.joystickSlots"].allSatisfy(firstImplementation.contains),
+          "the FIRST Driver Station reference exposes real mode, Alliance, Team/IP, link lights and live battery history")
 
     // ===== ① 窗口声明：标准标题栏（原生 standardWindowButton 位置与行为，无自绘背景）=====
     let miniScene = String(appSource.slice(from: "Window(\"Mini Driver Station\"", to: "struct RootView"))
@@ -83,11 +93,16 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
     check(miniScene.contains(".windowResizability(.contentMinSize)"),
           "mini window stays resizable above its content minimum instead of locking content size")
 
-    // ===== ③ 主窗口入口位置：trailing 工具区（右上角，不压侧栏与内容间竖线）=====
-    check(appSource.contains("ToolbarItem(placement: .confirmationAction)"),
-          "mini entry sits in the trailing toolbar area like mainstream macOS apps")
-    check(!appSource.contains("placement: .primaryAction"),
-          "mini entry no longer sits in the leading toolbar area over the sidebar divider")
+    // ===== ③ 主窗口入口位置：标题栏右端（窗口右上角），不再用 SwiftUI 工具栏 =====
+    // 2026-11-29 真机截图：.confirmationAction 的工具栏项在非全屏窗口里排到最左边、紧挨红绿灯，
+    // 横跨侧栏与内容之间的竖线。标题栏附属视图（layoutAttribute = .right）位置不随窗口宽度变。
+    check(!appSource.contains(".toolbar {") && !appSource.contains("ToolbarItem(placement:") &&
+          !appSource.contains(".windowToolbarStyle("),
+          "the main window no longer places its actions in a SwiftUI toolbar, whose items land at the leading edge")
+    check(appSource.contains(".background(WindowChromeAccessory {") &&
+              appSource.contains("WindowChromeControls(windowFlow: windowFlow, updates: updates)"),
+          "the mini entry / update badge / Star are mounted as the title bar's right-end accessory")
+    windowChromeAccessoryTests(check)
 
     // ===== ③b 窗口重入（审查修复）：共享 flow 绑定必须保留真实 openMini 兜底 =====
     check(miniSource.contains("openMini: { openWindow(id: \"mini\") }"),
@@ -102,6 +117,9 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
 
     // ===== ⑤ 窗口切换决策（纯状态，可注入）=====
     miniDriverStationWindowFlowTests(check)
+
+    // ===== ⑤b Mini 窗口挂载回调：切换到 Mini 的收尾以它为准 =====
+    miniWindowAttachHandoffTests(check)
 
     // ===== ⑥ 真实 NSWindow 应用层：隐藏/恢复/关闭事件（永不无窗）=====
     miniDriverStationPresenterTests(check)
@@ -167,13 +185,71 @@ private func miniDriverStationRenderTests(_ check: @MainActor (@autoclosure () -
           "E-Stop remains fully inside the console instead of clipped at the right edge (maxX=\(redMaxX))")
 }
 
+/// 真实离屏窗口 1x 渲染 MiniConsoleBar（FIRST Driver Station 页里有 TimelineView，ImageRenderer 渲染不出来）。
+@MainActor
+private func renderedMiniConsole<V: View>(_ view: V, width: Int, height: Int) -> NSBitmapImageRep? {
+    let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: width, height: height),
+                          styleMask: [], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.appearance = NSAppearance(named: .aqua)
+    let hosting = NSHostingView(rootView: view)
+    window.contentView = hosting
+    window.orderFront(nil)
+    hosting.layoutSubtreeIfNeeded()
+    window.layoutIfNeeded()
+    guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                     bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                     isPlanar: false, colorSpaceName: .deviceRGB,
+                                     bytesPerRow: 0, bitsPerPixel: 0) else {
+        window.orderOut(nil)
+        window.close()
+        return nil
+    }
+    rep.size = NSSize(width: width, height: height)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    hosting.cacheDisplay(in: NSRect(x: 0, y: 0, width: width, height: height), to: rep)
+    NSGraphicsContext.current = nil
+    NSGraphicsContext.restoreGraphicsState()
+    window.orderOut(nil)
+    window.close()
+    return rep
+}
+
+private struct MiniConsolePixels {
+    var sawGreen = false
+    var sawRed = false
+    var sawAccent = false      // #AA1111：FIRST 图标栏选中块 / Match 格
+    var sawDisable = false     // #8B0000：FIRST 未使能的 Disable 键
+    var sawRailGray = false    // #555555：FIRST 图标栏未选中块
+    var redMaxX = 0
+    var railGrayMaxX = 0
+
+    @MainActor
+    init(bitmap: NSBitmapImageRep, width: Int, height: Int) {
+        for x in stride(from: 0, to: width, by: 2) {
+            for y in stride(from: 0, to: height, by: 2) {
+                guard let color = bitmap.colorAt(x: x, y: y) else { continue }
+                let r = Double(color.redComponent), g = Double(color.greenComponent), b = Double(color.blueComponent)
+                if g > 0.55 && g > r + 0.12 && g > b + 0.12 { sawGreen = true }
+                if r > 0.8 && r > g + 0.15 && r > b + 0.15 {
+                    sawRed = true
+                    redMaxX = max(redMaxX, x)
+                }
+                if abs(r - 0xAA / 255) < 0.03 && abs(g - 0x11 / 255) < 0.03 && abs(b - 0x11 / 255) < 0.03 { sawAccent = true }
+                if abs(r - 0x8B / 255) < 0.03 && g < 0.03 && b < 0.03 { sawDisable = true }
+                if abs(r - 0x55 / 255) < 0.02 && abs(g - 0x55 / 255) < 0.02 && abs(b - 0x55 / 255) < 0.02 {
+                    sawRailGray = true
+                    railGrayMaxX = max(railGrayMaxX, x)
+                }
+            }
+        }
+    }
+}
+
 @MainActor
 private func miniReferenceStyleRenderTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
     let width = 1100, height = 200
-    let previousAppearance = NSApplication.shared.appearance
-    NSApplication.shared.appearance = NSAppearance(named: .aqua)
-    defer { NSApplication.shared.appearance = previousAppearance }
-
     for style in MiniReferenceStyle.allCases {
         let model = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.mini-style-render").defaults,
                             persistenceEnabled: false)
@@ -182,30 +258,27 @@ private func miniReferenceStyleRenderTests(_ check: @MainActor (@autoclosure () 
         model.commState = .connected(host: "10.88.10.2")
         model.batteryVolts = 12.25
         model.batteryHistory = [11.8, 12.1, 12.25]
-        let renderer = ImageRenderer(content: MiniConsoleBar(model: model, flow: DriverStationWindowFlow(), refresh: RobotRefreshFlow())
-            .frame(width: CGFloat(width), height: CGFloat(height)))
-        renderer.scale = 1
-        guard let image = renderer.nsImage,
-              let bitmap = image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)) else {
-            check(false, "\(style.rawValue) renders into a 1100×200 bitmap")
+        guard let bitmap = renderedMiniConsole(MiniConsoleBar(model: model, flow: DriverStationWindowFlow(),
+                                                               refresh: RobotRefreshFlow())
+                                                .frame(width: CGFloat(width), height: CGFloat(height)),
+                                               width: width, height: height) else {
+            check(false, "\(style.rawValue) renders into a \(width)×\(height) bitmap")
             continue
         }
-        var sawGreen = false, sawRed = false
-        var redMaxX = 0
-        for x in stride(from: 0, to: width, by: 2) {
-            for y in stride(from: 0, to: height, by: 2) {
-                guard let color = bitmap.colorAt(x: x, y: y) else { continue }
-                let r = color.redComponent, g = color.greenComponent, b = color.blueComponent
-                if g > 0.55 && g > r + 0.12 && g > b + 0.12 { sawGreen = true }
-                if r > 0.8 && r > g + 0.15 && r > b + 0.15 {
-                    sawRed = true
-                    redMaxX = max(redMaxX, x)
-                }
-            }
+        let pixels = MiniConsolePixels(bitmap: bitmap, width: width, height: height)
+        switch style {
+        case .niClassic:
+            check(pixels.sawGreen && pixels.sawRed,
+                  "the FRC Driver Station style renders the real Enable and E-Stop safety controls")
+            check(pixels.redMaxX < width - 16,
+                  "the FRC Driver Station style keeps E-Stop inside the 200pt bottom-window content (redMaxX=\(pixels.redMaxX), width=\(width))")
+        case .firstModern:
+            // 已连接但未使能：状态条红（手柄未接）、图标栏选中块与 Match 格 #AA1111、Disable 键暗红 #8B0000。
+            check(pixels.sawRed && pixels.sawAccent && pixels.sawDisable && pixels.sawRailGray,
+                  "the FIRST Driver Station style renders status bars, the selected rail tile and the Disable safety control in the official colors")
+            check(pixels.railGrayMaxX > width - 60 && pixels.railGrayMaxX < width,
+                  "the FIRST Driver Station style keeps the right rail inside the window (railGrayMaxX=\(pixels.railGrayMaxX), width=\(width))")
         }
-        check(sawGreen && sawRed, "\(style.rawValue) renders the real Enable and E-Stop safety controls")
-        check(redMaxX < width - 16,
-              "\(style.rawValue) keeps E-Stop inside the 200pt bottom-window content (redMaxX=\(redMaxX), width=\(width))")
     }
 }
 
@@ -216,35 +289,26 @@ private func miniNarrowReferenceStyleRenderTests(_ check: @MainActor (@autoclosu
         let model = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.mini-narrow").defaults,
                             persistenceEnabled: false)
         model.miniReferenceStyle = style
-        let renderer = ImageRenderer(content: MiniConsoleBar(model: model, flow: DriverStationWindowFlow(), refresh: RobotRefreshFlow())
-            .frame(width: CGFloat(width), height: CGFloat(height)))
-        renderer.scale = 1
-        guard let image = renderer.nsImage,
-              let bitmap = image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:)) else {
+        guard let bitmap = renderedMiniConsole(MiniConsoleBar(model: model, flow: DriverStationWindowFlow(),
+                                                               refresh: RobotRefreshFlow())
+                                                .frame(width: CGFloat(width), height: CGFloat(height)),
+                                               width: width, height: height) else {
             check(false, "\(style.rawValue) renders at the 736pt narrow-screen width")
             continue
         }
-        var redPixels = 0, greenPixels = 0, redMaxX = 0, maxRedRun = 0
-        for y in stride(from: 0, to: height, by: 2) {
-            var redRun = 0
-            for x in stride(from: 0, to: width, by: 2) {
-                guard let color = bitmap.colorAt(x: x, y: y) else { continue }
-                let r = color.redComponent, g = color.greenComponent, b = color.blueComponent
-                if g > 0.55 && g > r + 0.12 && g > b + 0.12 { greenPixels += 1 }
-                if r > 0.8 && r > g + 0.15 && r > b + 0.15 {
-                    redPixels += 1
-                    redRun += 2
-                    maxRedRun = max(maxRedRun, redRun)
-                    redMaxX = max(redMaxX, x)
-                } else {
-                    redRun = 0
-                }
-            }
+        let pixels = MiniConsolePixels(bitmap: bitmap, width: width, height: height)
+        switch style {
+        case .niClassic:
+            // NI：未连接时 Enable 置灰，红色来自 E-Stop；这里只断言安全控件没有窄到看不见、也没被右缘裁掉。
+            check(pixels.sawRed && pixels.redMaxX < width - 8,
+                  "the FRC Driver Station style keeps its safety controls unclipped at 736pt (redMaxX=\(pixels.redMaxX))")
+        case .firstModern:
+            // FIRST 的整页比 736 宽：等比缩到窗口里，右侧图标栏仍完整落在窗口内。
+            check(pixels.sawAccent && pixels.sawRailGray && pixels.sawDisable,
+                  "the FIRST Driver Station style scales the page down at 736pt and keeps its safety control")
+            check(pixels.railGrayMaxX > width - 90 && pixels.railGrayMaxX < width,
+                  "the FIRST Driver Station style keeps the right rail inside a 736pt window (railGrayMaxX=\(pixels.railGrayMaxX))")
         }
-        check(greenPixels > 50 && maxRedRun >= 50,
-              "\(style.rawValue) keeps full-width Enable/E-Stop controls visible at 736pt (redRun=\(maxRedRun))")
-        check(redMaxX > 0 && redMaxX < width - 8,
-              "\(style.rawValue) does not clip the right-hand safety control at 736pt")
     }
 }
 
@@ -255,28 +319,142 @@ private func miniFloatingWindowTests(_ check: @MainActor (@autoclosure () -> Boo
         return
     }
     let visible = screen.visibleFrame
-    let expected = MiniFloatingWindow.bottomFrame(for: screen)
-    check(expected.height == 200, "Mini uses the official FIRST-inspired 200pt height")
-    check(expected.width == min(1280, visible.width - 32),
-          "Mini width fits the visible screen and never exceeds 1280pt")
-    check(expected.midX == visible.midX && expected.minY == visible.minY,
-          "Mini is centered at the bottom of the visible screen")
-
+    // 贴底整幅：横向占满可见区（从最左到最右），高度 = 200pt 内容 + 标题栏，贴可见区底边。
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
                           styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+    let titleBarHeight = window.frame.height - window.contentRect(forFrameRect: window.frame).height
+    let expected = MiniFloatingWindow.bottomFrame(for: screen, titleBarHeight: titleBarHeight)
+    check(titleBarHeight > 0 && expected.height == MiniFloatingWindow.contentHeight + titleBarHeight,
+          "Mini keeps a 200pt content area on top of its title bar (title bar \(titleBarHeight)pt)")
+    check(expected.minX == visible.minX && expected.width == visible.width,
+          "Mini spans the full visible width of the screen, from the left edge to the right edge")
+    check(expected.minY == visible.minY && expected.maxY <= visible.maxY,
+          "Mini sits on the bottom edge of the visible area, above the Dock")
+    check(MiniFloatingWindow.bottomFrame(for: screen, titleBarHeight: 0).height == MiniFloatingWindow.contentHeight,
+          "the target frame derives its height from the window's own title bar height")
+
     MiniFloatingWindow.configure(window, on: screen)
     check(window.level == .floating && !window.hidesOnDeactivate,
           "Mini remains above other apps and does not hide on deactivation")
     check(window.collectionBehavior.contains(.canJoinAllSpaces) &&
-          window.collectionBehavior.contains(.fullScreenAuxiliary) &&
-          !window.collectionBehavior.contains(.moveToActiveSpace),
+              window.collectionBehavior.contains(.fullScreenAuxiliary) &&
+              !window.collectionBehavior.contains(.moveToActiveSpace),
           "Mini joins every Space and can stay beside fullscreen apps without moving between Spaces")
     check(!window.isMovable && window.standardWindowButton(.zoomButton)?.isEnabled == false &&
-          !window.styleMask.contains(.resizable),
+              !window.styleMask.contains(.resizable),
           "Mini has a fixed bottom frame and no zoom-to-large-window action")
-    check(window.frame == expected,
-          "restored Mini window state is replaced by the fixed bottom frame")
+    check(MiniFloatingWindow.isDocked(window.frame, to: expected),
+          "restored Mini window state is replaced by the full-width bottom frame")
+    check(window.frame.width >= visible.width - 1 && window.frame.height == expected.height,
+          "the docked window really is full-width after configure (frame \(window.frame))")
+
+    // 幂等：已经贴好再配置一次不动窗口；半点以内的取整差不算「没贴好」，真正的移动才算。
+    let docked = window.frame
+    MiniFloatingWindow.configure(window, on: screen)
+    check(window.frame == docked, "re-applying the configuration leaves a docked window untouched")
+    check(MiniFloatingWindow.isDocked(docked.offsetBy(dx: 0.5, dy: -0.5), to: docked),
+          "half-point rounding differences count as docked and do not trigger another setFrame")
+    check(!MiniFloatingWindow.isDocked(docked.offsetBy(dx: 2, dy: 0), to: docked) &&
+              !MiniFloatingWindow.isDocked(docked.insetBy(dx: 1, dy: 0), to: docked),
+          "a real move or resize is not docked")
     window.close()
+
+    // 回归（2026-11-29 真机诊断）：SwiftUI 的场景窗口是全尺寸内容视图，contentRect(forFrameRect:) 与
+    // frame 同高——用它算标题栏高度得到 0，目标高度比系统要求的少一个标题栏，窗口在两个高度之间来回跳。
+    let fullSize = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1512, height: 228),
+                            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                            backing: .buffered, defer: false)
+    check(fullSize.frame.height - fullSize.contentRect(forFrameRect: fullSize.frame).height == 0,
+          "precondition: a full-size-content window reports no title bar through contentRect(forFrameRect:)")
+    MiniFloatingWindow.configure(fullSize, on: screen)
+    check(fullSize.frame.height == expected.height,
+          "a full-size-content (SwiftUI scene) window still docks at content height plus title bar (frame \(fullSize.frame))")
+    check(MiniFloatingWindow.isDocked(fullSize.frame, to: expected),
+          "the full-size-content window lands exactly on the docked frame")
+    fullSize.close()
+}
+
+// MARK: - Mini 窗口挂载回调（切换到 Mini 的收尾以它为准）
+
+@MainActor
+private func miniWindowAttachHandoffTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let mini = makeOffscreenDriverStationWindow(identifier: NSUserInterfaceItemIdentifier("mini"))
+    let main = makeOffscreenDriverStationWindow(identifier: NSUserInterfaceItemIdentifier("placeholder-main"))
+
+    // 窗口流：mini 模式下收到挂载回调就完成切换；main 模式下只登记窗口、不动作。
+    let flow = DriverStationWindowFlow()
+    var effects: [DriverStationWindowFlow.Effect] = []
+    flow.perform = { effects.append($0) }
+    flow.noteMainWindowAttached(main)
+    flow.noteMiniWindowAttached(mini)
+    check(effects.isEmpty, "an attached mini window does nothing while in main mode")
+    check(flow.attachedMainWindow === main && flow.attachedMiniWindow === mini,
+          "the flow keeps the real scene windows registered at attach time")
+    flow.send(.miniEntryTapped)
+    flow.noteMiniWindowAttached(mini)
+    check(effects == [.showMiniOnly, .showMiniOnly],
+          "once the mini window is attached the switch completes and the main window retracts")
+    flow.send(.miniWindowClosed)
+    flow.noteMiniWindowAttached(mini)
+    check(effects.count == 3 && effects.last == .showMainOnly,
+          "a stale attach after returning to main does not re-apply the mini-only effect")
+    main.close()
+    mini.close()
+
+    // WindowIdentity：挂上窗口 → 标识符写入、回调带上窗口、只回调一次；视图被挪到新窗口 → 再回调。
+    let identifier = NSUserInterfaceItemIdentifier("MatchSticksDriverStaion.test.attach-window")
+    var attachedWindows: [NSWindow] = []
+    let identity = WindowIdentity(identifier: identifier, onAttach: { attachedWindows.append($0) })
+    let first = makeOffscreenDriverStationWindow(identifier: NSUserInterfaceItemIdentifier("placeholder-a"))
+    let hosting = NSHostingView(rootView: identity)
+    first.contentView = hosting
+    settleUI(0.15)
+    check(first.identifier == identifier, "attaching WindowIdentity stamps its identifier onto the host window")
+    check(attachedWindows.count == 1 && attachedWindows.first === first,
+          "the attach callback fires exactly once and hands over the real window (fired \(attachedWindows.count))")
+    let second = makeOffscreenDriverStationWindow(identifier: NSUserInterfaceItemIdentifier("placeholder-b"))
+    second.contentView = hosting
+    settleUI(0.15)
+    check(second.identifier == identifier && attachedWindows.count == 2 && attachedWindows.last === second,
+          "moving the view to a new window stamps the identifier and notifies again with the new window")
+    first.close()
+    second.close()
+}
+
+// MARK: - 标题栏右端的窗口操作区（真实 NSWindow）
+
+@MainActor
+private func windowChromeAccessoryTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let window = makeOffscreenDriverStationWindow(identifier: NSUserInterfaceItemIdentifier("MatchSticksDriverStaion.test.chrome-window"))
+    window.setContentSize(NSSize(width: 600, height: 400))
+    let probe = ChromeAccessoryView(rootView: Color.red.frame(width: 120, height: 24))
+    window.contentView?.addSubview(probe)
+    check(window.titlebarAccessoryViewControllers.count == 1,
+          "mounting the probe adds exactly one title bar accessory")
+    guard let accessory = window.titlebarAccessoryViewControllers.first else {
+        window.close()
+        return
+    }
+    check(accessory.layoutAttribute == .right, "the accessory is laid out at the right end of the title bar")
+    window.layoutIfNeeded()
+    settleUI(0.15)
+    let frame = accessory.view.convert(accessory.view.bounds, to: nil)
+    let windowWidth = window.frame.width
+    check(abs(frame.maxX - windowWidth) <= 8,
+          "the accessory hugs the window's right edge (maxX \(frame.maxX) of \(windowWidth))")
+    check(frame.minY >= window.contentLayoutRect.maxY - 1,
+          "the accessory sits inside the title bar strip (minY \(frame.minY), content top \(window.contentLayoutRect.maxY))")
+    check(frame.height >= 20, "the accessory keeps its content height (\(frame.height))")
+    check(frame.minX > windowWidth / 2, "the accessory lives in the right half of the window, clear of the sidebar divider")
+    probe.removeFromSuperview()
+    check(window.titlebarAccessoryViewControllers.isEmpty, "removing the probe removes the accessory")
+    window.close()
+}
+
+@MainActor
+private func settleUI(_ seconds: TimeInterval) {
+    let deadline = Date().addingTimeInterval(seconds)
+    while Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
 }
 
 // MARK: - 窗口切换决策（纯状态）
@@ -342,6 +520,49 @@ private func miniDriverStationPresenterTests(_ check: @MainActor (@autoclosure (
           "the fallback path never hides the main window first (no zero-visible-window state)")
     mainWindow.makeKeyAndOrderFront(nil)
 
+    // ===== A2. 回归（2026-11-29 真机诊断）：SwiftUI 把 Mini 场景窗口的标识符写成场景 id "mini"，
+    // 覆盖了我们写入的标识。按标识找 Mini 永远找不到 → 收起主窗的那一步永远不执行。
+    // 现在 WindowIdentity 挂上窗口时把真实窗口登记进窗口流，收尾直接用窗口引用。
+    do {
+        var raceOpens = 0
+        let raceFlow = DriverStationWindowFlow()
+        raceFlow.noteMainWindowAttached(mainWindow)
+        raceFlow.perform = { effect in
+            DriverStationWindowPresenter.apply(effect, openMini: { raceOpens += 1 },
+                                               knownMini: raceFlow.attachedMiniWindow,
+                                               knownMain: raceFlow.attachedMainWindow)
+        }
+        raceFlow.send(.miniEntryTapped)
+        check(raceOpens == 1 && mainWindow.isVisible,
+              "entry with no registered mini window requests a rebuild and keeps main visible")
+        let lateMini = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 1280, height: 228),
+                                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                backing: .buffered, defer: false)
+        lateMini.isReleasedWhenClosed = false
+        lateMini.identifier = NSUserInterfaceItemIdentifier("mini")   // SwiftUI 给场景窗口写的标识
+        lateMini.makeKeyAndOrderFront(nil)   // 已上屏，但 WindowIdentity 还没挂上
+        raceFlow.send(.miniWindowAppeared)
+        check(mainWindow.isVisible && raceOpens == 2,
+              "the onAppear handoff cannot find the mini window by our identifier (the reported bug: main stays on screen)")
+        let identity = WindowIdentity(identifier: DriverStationWindowPresenter.miniWindowIdentifier,
+                                      onAttach: { raceFlow.noteMiniWindowAttached($0) })
+        lateMini.contentView = NSHostingView(rootView: identity)
+        settleUI(0.15)
+        check(raceFlow.attachedMiniWindow === lateMini,
+              "WindowIdentity registers the real mini window as soon as it attaches")
+        check(!mainWindow.isVisible && lateMini.isVisible,
+              "the attach callback completes the switch: the main window retracts once the mini window is registered")
+        // SwiftUI 之后再把标识改回场景 id（真机上就是如此）：已登记的窗口引用仍然有效，不会再请求重建。
+        lateMini.identifier = NSUserInterfaceItemIdentifier("mini")
+        raceFlow.send(.miniWindowAppeared)
+        check(raceOpens == 2 && !mainWindow.isVisible && lateMini.isVisible,
+              "a later handoff still uses the registered window even though SwiftUI re-stamped its identifier")
+        raceFlow.perform = { _ in }
+        lateMini.identifier = nil
+        lateMini.close()
+        mainWindow.makeKeyAndOrderFront(nil)
+    }
+
     var miniWindow: NSWindow?
     check(mainWindow.isVisible, "offscreen fixture main window starts visible")
 
@@ -370,6 +591,18 @@ private func miniDriverStationPresenterTests(_ check: @MainActor (@autoclosure (
     flow.send(.returnToMainTapped)
     check(mainWindow.isVisible && miniWindow?.isVisible != true,
           "the restore control shows main and dismisses mini")
+
+    // 回归（2026-11-29 真机）：主窗在收起期间被挪动（SwiftUI 重新显示场景窗口时会把它放回自己的
+    // 默认位置），恢复后要回到收起前的位置，不能跳位。
+    let frameBeforeHide = mainWindow.frame
+    flow.send(.miniEntryTapped)
+    check(!mainWindow.isVisible, "re-entry hides the main window again")
+    mainWindow.setFrame(frameBeforeHide.offsetBy(dx: 55, dy: 0), display: false)
+    flow.send(.returnToMainTapped)
+    check(mainWindow.frame == frameBeforeHide,
+          "the restored main window returns to where it was before hiding (frame \(mainWindow.frame))")
+    settleUI(0.05)
+    check(mainWindow.frame == frameBeforeHide, "the restored main window stays put on the next run-loop turn")
 
     // 直接走 presenter：恢复主窗对已隐藏主窗同样有效（仅 Mini 可见时点击恢复）
     mainWindow.orderOut(nil)

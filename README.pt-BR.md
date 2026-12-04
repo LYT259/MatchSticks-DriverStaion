@@ -51,7 +51,7 @@ Versões até a v0.1.0-alpha.7 não conseguem verificar a nova assinatura de atu
 
 ## Privacidade
 
-Tudo roda no seu Mac. Conexões com o robô, logs e capturas ficam lá. O único outro tráfego de rede é a verificação de atualizações no GitHub.
+Tudo roda no seu Mac. Conexões com o robô, logs e capturas ficam lá. A cada habilitação, um log de diagnóstico também é salvo no seu Mac e apagado depois de 14 dias. A opção “Compartilhar dados de diagnóstico” vem desligada por padrão. Se você ligá-la, esse log é enviado ao desenvolvedor quando cada habilitação termina. Ele contém o número da sua equipe e o endereço IP do robô, mas não contém a entrada do controle nem a saída do programa do robô. O único outro tráfego de rede é a verificação de atualizações no GitHub.
 
 ## Idiomas
 

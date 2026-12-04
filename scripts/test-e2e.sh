@@ -9,7 +9,14 @@
 #   ⑤ 本次新建的 MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT 支持目录出现新会话日志
 #      （按本次启动时间校验 mtime，迁移来的旧日志不能冒充通过证据）；
 #   ⑥ 正式域 org.ghfrc.driverstation 全量 UserDefaults 键级前后一致（不只看 4 个键）：只有 AppKit 为
-#      SwiftUI Window 场景自动持久化的 NSWindow Frame main/mini 允许变化并单独报告，其余任何键变化都失败。
+#      SwiftUI Window 场景自动持久化的 NSWindow Frame main/mini 允许变化并单独报告，其余任何键变化都失败；
+#   ⑦ 使能诊断记录（ADR-0011）：E2E 探针让应用连上本机模拟器后自动使能 3 秒再失能，新支持目录的
+#      Sessions/ 下出现一份 .mssession，以 operatorDisable 收尾、使能约 3 秒、无发送失败、无断链；
+#   ⑧ 诊断数据共享（ADR-0011）：AUTO_SIM 会话不读持久化设置，共享开关用测试钩子打开
+#      （MATCHSTICKS_DRIVER_STAION_E2E_DIAGNOSTICS_SHARING=1，仅当上传地址来自显式环境变量时生效），
+#      上传地址指向本机回环上的替身接收端（scripts/diagnostics-receiver-mock.py，:8796）。失能收尾后那一份
+#      记录被自动上传：替身按正式接收端的约定校验（4 字节清单长度 + 清单 JSON + gzip），
+#      恰好收到 1 份且 id 与本地记录一致，Outbox 清空。
 # 全部产物来自 build-app.sh 打出的 .app（含包内 MatchSticksDriverStaionSim）。
 #
 # 隔离与清理：每次运行 mktemp 独立 WORK；前置发现已有的 MatchSticksDriverStaion /
@@ -18,15 +25,26 @@
 # 测试设置只写 org.ghfrc.driverstation.test.* suite。
 #
 # 屏幕与声音（AGENTS.md「工作流」）：被测 App 以 MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin 启动，
-# 主窗 / Mini 只落 Mac 内建屏，不在外接主屏上弹窗；启动前预检 system_profiler 必须看到内建屏
-# （合盖外接模式直接停止报告，不猜），启动后断言日志出现「测试窗口已放到内建屏」。
+# 主窗 / Mini 落 Mac 内建屏；合盖、探测不到内建屏时按 2026-11-30 规则落外接主屏。
+# 启动前用 system_profiler 判定是哪种情况并打印，启动后断言日志出现「测试窗口已放到…」。
 # 同时 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1：声音照常播放、音量为 0，不打扰用户。
 #
 # 用法：bash scripts/test-e2e.sh
 # 可调：MATCHSTICKS_DRIVER_STAION_E2E_HZ_FLOOR（默认 40——本机控制环 50Hz；慢机器场景用 8）
 set -euo pipefail
 cd "$(dirname "$0")/.."
-DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode-beta.app/Contents/Developer}"
+# 本机完整 Xcode：未设时按 test-update.sh / build-app.sh 同一顺序探测（有 Xcode-beta 用 beta，否则 /Applications/Xcode.app），
+# 都没有就明确失败。之前写死 Xcode-beta 路径，本机无该目录时 xcrun 直接报错退出。
+if [ -z "${DEVELOPER_DIR:-}" ]; then
+  if [ -d /Applications/Xcode-beta.app ]; then
+    DEVELOPER_DIR=/Applications/Xcode-beta.app/Contents/Developer
+  elif [ -d /Applications/Xcode.app ]; then
+    DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+  else
+    echo "✗ 未找到 /Applications/Xcode.app 或 Xcode-beta.app，请显式设置 DEVELOPER_DIR" >&2
+    exit 1
+  fi
+fi
 export DEVELOPER_DIR
 HZ_FLOOR="${MATCHSTICKS_DRIVER_STAION_E2E_HZ_FLOOR:-${MATCHSTICKS_DRIVER_STATION_E2E_HZ_FLOOR:-${MATCHSTICKS_DS_E2E_HZ_FLOOR:-${GHDS_E2E_HZ_FLOOR:-40}}}}"
 
@@ -87,8 +105,15 @@ stop_work_processes() {
         kill -9 $pids 2>/dev/null || true
     fi
 }
+stop_receiver_mock() {
+    [ -n "${MOCK_PID:-}" ] || return 0
+    kill -TERM "$MOCK_PID" 2>/dev/null || true
+    wait "$MOCK_PID" 2>/dev/null || true
+    MOCK_PID=""
+}
 cleanup() {
     stop_work_processes
+    stop_receiver_mock
     cleanup_settings_suite
     if [ -n "${WORK:-}" ]; then
         case "$WORK" in
@@ -117,13 +142,29 @@ require_no_existing_processes() {
 }
 require_no_existing_processes
 
-# 内建屏规则：会弹窗的测试只在本机内建屏上做，不得在外接主屏（用户工作屏）上。
-# 探测不到内建屏（合盖外接模式）就停下报告，不猜、不开窗。
-require_builtin_display() {
-    system_profiler SPDisplaysDataType 2>/dev/null | grep -q "Built-in" \
-        || fail "未探测到内建屏（合盖外接模式？）：按规则不在外接屏上测试，停止。"
+# 屏幕规则（AGENTS.md「工作流」）：会弹窗的测试默认只在本机内建屏上做；MacBook 合盖、
+# 探测不到内建屏时，允许在外接主屏（用户工作屏）上测试（2026-11-30 用户指令）。
+report_test_display() {
+    if system_profiler SPDisplaysDataType 2>/dev/null | grep -q "Built-in"; then
+        echo "  测试窗口落内建屏"
+    else
+        echo "  未探测到内建屏（合盖外接）：测试窗口落外接主屏"
+    fi
 }
-require_builtin_display
+report_test_display
+
+# 按端口再查一遍占用：占用固定端口的不一定叫上面那几个名字（2026-11-29 实测，本机的
+# /Applications/FirstDriverStation.app 同样监听 6767/6768）。开跑前点名占用者并退出，
+# 好过等到状态轮询超时才报一句看不懂的失败。本测试同样不会强杀。
+require_fixed_ports_free() {
+    local holders=""
+    # lsof 没有匹配时退出码是 1：严格模式下要兜住，否则「没人占用」反而会让脚本静默退出
+    holders="$(lsof -nP -iTCP:6767 -iTCP:6768 -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 { print $1 "(" $2 ")" }' | sort -u | tr '\n' ' ' || true)"
+    holders="${holders}$(lsof -nP -iUDP:1110 -iUDP:1150 2>/dev/null | awk 'NR > 1 { print $1 "(" $2 ")" }' | sort -u | tr '\n' ' ' || true)"
+    [ -z "$(printf '%s' "$holders" | tr -d '[:space:]')" ] \
+        || fail "固定端口 6767/6768（TCP）或 1110/1150（UDP）已被占用：${holders}——请先退出该应用再跑。"
+}
+require_fixed_ports_free
 
 WORK="$(mktemp -d "$TMP_BASE/matchsticks-driver-staion-packaged-e2e.XXXXXX")"
 SUPPORT_ROOT="$WORK/support"
@@ -160,6 +201,21 @@ snapshot_production_domain() {
 echo "▶ 记录正式域全量设置快照（${PROD_DOMAIN}，不输出实际值）"
 snapshot_production_domain "$WORK/production-before.plist"
 
+# 诊断上传的替身接收端（⑧）：只监听回环，收到第一份合法上传后自行退出
+RECEIVER_PORT=8796
+lsof -nP -iTCP:"$RECEIVER_PORT" -sTCP:LISTEN 2>/dev/null | awk 'NR > 1' | grep -q . \
+    && fail "回环端口 $RECEIVER_PORT 已被占用，替身接收端起不来（本测试不会强杀）"
+python3 scripts/diagnostics-receiver-mock.py --port "$RECEIVER_PORT" --out "$WORK/received" \
+    >"$WORK/receiver.log" 2>&1 &
+MOCK_PID=$!
+i=0
+while [ "$i" -lt 20 ] && ! grep -q "listening on" "$WORK/receiver.log" 2>/dev/null; do
+    kill -0 "$MOCK_PID" 2>/dev/null || { cat "$WORK/receiver.log"; fail "替身接收端启动后立即退出"; }
+    sleep 0.25
+    i=$((i + 1))
+done
+grep -q "listening on" "$WORK/receiver.log" 2>/dev/null || { cat "$WORK/receiver.log"; fail "替身接收端 5s 内未开始监听"; }
+
 echo "▶ 启动包内 MatchSticksDriverStaionSim + 打包版 app（AUTO_SIM 连 127.0.0.1，radio 端口 8080）"
 "$WORK/MatchSticksDriverStaion-E2E.app/Contents/MacOS/MatchSticksDriverStaionSim" --quiet --radio-port 8080 >/dev/null 2>&1 &
 SIM_PID=$!
@@ -178,6 +234,9 @@ MATCHSTICKS_DRIVER_STAION_AUTO_SIM=1 MATCHSTICKS_DRIVER_STATION_AUTO_SIM=1 MATCH
 MATCHSTICKS_DRIVER_STAION_DISABLE_UPDATE=1 MATCHSTICKS_DRIVER_STATION_DISABLE_UPDATE=1 MATCHSTICKS_DS_DISABLE_UPDATE=1 GHDS_DISABLE_UPDATE=1 \
 MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin \
 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
+MATCHSTICKS_DRIVER_STAION_E2E_ENABLE_PROBE=3 \
+MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT="http://127.0.0.1:${RECEIVER_PORT}/v1/sessions" \
+MATCHSTICKS_DRIVER_STAION_E2E_DIAGNOSTICS_SHARING=1 \
   "$WORK/MatchSticksDriverStaion-E2E.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 &
 APP_PID=$!
 
@@ -196,24 +255,21 @@ wait_for_support_log() {
 }
 wait_for_support_log
 
-# 窗口必须真的落到了内建屏：应用放置成功会写「测试窗口已放到内建屏」，探测不到会写另一行。
-wait_placed_on_builtin() {
+# 窗口必须真的被钩子放好了：应用放置成功会写「测试窗口已放到内建屏…」，
+# 合盖回退会写「测试窗口已放到主显示器（合盖外接…）…」，两者都算数。
+wait_placed_on_test_display() {
     local i=0
     while [ "$i" -lt 30 ]; do
-        if grep -q "测试窗口已放到内建屏" "$WORK/e2e.log" 2>/dev/null; then
-            echo "  ✓ $(grep -m1 "测试窗口已放到内建屏" "$WORK/e2e.log")"
+        if grep -q "测试窗口已放到" "$WORK/e2e.log" 2>/dev/null; then
+            echo "  ✓ $(grep -m1 "测试窗口已放到" "$WORK/e2e.log")"
             return 0
-        fi
-        if grep -q "未探测到内建屏" "$WORK/e2e.log" 2>/dev/null; then
-            cat "$WORK/e2e.log" | tail -5
-            fail "应用未探测到内建屏，窗口落在系统默认位置（外接主屏）"
         fi
         sleep 1
         i=$((i + 1))
     done
-    fail "30s 内日志未见「测试窗口已放到内建屏」（MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN 钩子未生效？）"
+    fail "30s 内日志未见「测试窗口已放到…」（MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN 钩子未生效？）"
 }
-wait_placed_on_builtin
+wait_placed_on_test_display
 
 stop_packaged_app() {
     [ -n "${APP_PID:-}" ] || return 0
@@ -305,6 +361,60 @@ EOF_LOGS
 [ "$MATCHED_API_NAME" = "1" ] || fail "/api/logs 未列出本次新支持目录中的日志（日志目录未隔离？）"
 echo "  ✓ 本次新支持目录已落盘 .dslog + .wpilog，且 /api/logs 列出同一批文件"
 
+echo "▶ 使能诊断记录检查（E2E 探针：连上本机模拟器后自动使能 3 秒再失能；ADR-0011）"
+# 探针有三重闸门（AUTO_SIM 会话 + 已连接 + 对端是回环地址），只在本机模拟器上触发。
+grep -Eq "E2E 使能探针|E2E enable probe" "$WORK/e2e.log" 2>/dev/null \
+    || { grep -v "UI stall" "$WORK/e2e.log" 2>/dev/null | tail -8; fail "e2e.log 未见探针启动行（MATCHSTICKS_DRIVER_STAION_E2E_ENABLE_PROBE 未生效？）"; }
+DIAG_DIR="$SUPPORT_ROOT/MatchSticksDriverStaion/Sessions"
+DIAG_FILE="$(find "$DIAG_DIR" -type f -name '*.mssession' -print -quit 2>/dev/null || true)"
+[ -n "$DIAG_FILE" ] \
+    || { grep -v "UI stall" "$WORK/e2e.log" 2>/dev/null | tail -8; fail "新支持目录未产生 .mssession 使能诊断记录（${DIAG_DIR}）"; }
+# 失能后还有 3 秒尾段才收尾：最多等 12s 出现 end 行
+i=0
+while [ "$i" -lt 12 ] && ! grep -q '"type":"end"' "$DIAG_FILE" 2>/dev/null; do
+    sleep 1
+    i=$((i + 1))
+done
+DIAG_CHECK="$(python3 scripts/check-session-log.py "$DIAG_FILE" 2>&1)" \
+    || { echo "  ✗ $(basename "$DIAG_FILE")：$DIAG_CHECK"; fail "使能诊断记录内容不符合预期"; }
+echo "  ✓ $(basename "$DIAG_FILE")：$DIAG_CHECK"
+# 记录必须诞生于本次运行，且应用日志里有收尾回报
+mtime="$(stat -f %m "$DIAG_FILE" 2>/dev/null || echo 0)"
+[ "$mtime" -ge "$RUN_START_EPOCH" ] || fail "使能诊断记录早于本次启动：$(basename "$DIAG_FILE")"
+grep -Eq "诊断记录已保存|Diagnostic log saved" "$WORK/e2e.log" 2>/dev/null \
+    || fail "e2e.log 未见「诊断记录已保存」（记录器没有正常收尾）"
+
+echo "▶ 诊断数据共享上传检查（本机回环替身接收端 :${RECEIVER_PORT}；ADR-0011）"
+# 记录收尾后入队、压缩、上传；替身收到第一份合法上传后自行退出。最多等 20s。
+i=0
+while [ "$i" -lt 20 ] && [ ! -s "$WORK/received/summary.json" ]; do
+    sleep 1
+    i=$((i + 1))
+done
+[ -s "$WORK/received/summary.json" ] \
+    || { grep -E "诊断记录|Diagnostic log" "$WORK/e2e.log" 2>/dev/null | tail -6; fail "20s 内替身接收端没有收到上传"; }
+python3 - "$WORK/received/summary.json" "$DIAG_FILE" <<'PY' || fail "上传内容不符合预期"
+import json
+import sys
+
+summary = json.load(open(sys.argv[1], encoding="utf-8"))
+with open(sys.argv[2], encoding="utf-8") as handle:
+    begin = json.loads(handle.readline())
+assert summary["rejected"] == 0, f"有被替身拒绝的上传：{summary['errors']}"
+assert summary["accepted"] == 1, f"应恰好收到 1 份，实际 {summary['accepted']}"
+last = summary["last"]
+assert last["id"] == begin["id"], "上传的会话 id 与本地记录不一致"
+assert last["reason"] == "operatorDisable", f"结束原因应为 operatorDisable：{last['reason']}"
+print(f"收到 1 份合法上传：id {last['id']}，{last['lines']} 行，清单与 gzip 校验通过")
+PY
+# 发完之后 Outbox 不留请求体；应用日志有已上传的回报
+OUTBOX_DIR="$SUPPORT_ROOT/MatchSticksDriverStaion/Outbox"
+[ -z "$(find "$OUTBOX_DIR" -type f -name '*.msdiag' -print -quit 2>/dev/null)" ] \
+    || fail "上传成功后 Outbox 仍有请求体：$(ls "$OUTBOX_DIR" 2>/dev/null | tr '\n' ' ')"
+grep -Eq "诊断记录已上传|Diagnostic log uploaded" "$WORK/e2e.log" 2>/dev/null \
+    || fail "e2e.log 未见「诊断记录已上传」"
+echo "  ✓ 失能后自动上传 1 份，替身校验通过，Outbox 已清空"
+
 # 先停进程再读正式域：确保 app 的设置写入已结算，不会在比较之后才落盘。
 echo "▶ 停打包版并核对正式域全量设置未被测试改动（键级比较，只输出变化键名）"
 stop_packaged_app
@@ -329,4 +439,4 @@ esac
 echo "  ✓ 正式域 ${PROD_DOMAIN} 除 AppKit 窗口框架键外全部一致（框架键变化已逐键报告，实际值不输出）"
 
 echo ""
-echo "✅ 打包版 E2E 通过：进程存活 + 控制环吞吐 ≥ ${HZ_FLOOR}Hz + connected + radio 已响应 + 本次新支持目录日志 + 正式域除 AppKit 窗口框架键外未变"
+echo "✅ 打包版 E2E 通过：进程存活 + 控制环吞吐 ≥ ${HZ_FLOOR}Hz + connected + radio 已响应 + 本次新支持目录日志 + 使能诊断记录 + 共享上传 + 正式域除 AppKit 窗口框架键外未变"

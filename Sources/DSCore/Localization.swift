@@ -88,7 +88,7 @@ public final class LanguageManager: @unchecked Sendable {
 extension LanguageManager: ObservableObject {}
 #endif
 
-// MARK: - 英文表加载（Bundle.module 资源）
+// MARK: - 英文表加载（DSCoreResources 资源包定位，找不到不崩溃）
 //
 // SwiftPM 把 en.lproj/Localizable.strings 原样拷进资源包（macOS 原生构建与 Linux/Windows 均为文本）；
 // 若某工具链把它处理成二进制/XML plist，交给 PropertyListSerialization 兜底。
@@ -107,7 +107,8 @@ enum EnglishStrings {
     }
 
     static func resourceData() -> Data? {
-        let bundle = Bundle.module
+        // 经 DSCoreResources 定位（被 dlopen 的宿主里 Bundle.module 会直接 fatal）；找不到则英文表为空。
+        guard let bundle = DSCoreResources.current else { return nil }
         let candidates: [URL?] = [
             bundle.url(forResource: "Localizable", withExtension: "strings", subdirectory: "en.lproj"),
             bundle.url(forResource: "Localizable", withExtension: "strings", subdirectory: nil, localization: "en"),

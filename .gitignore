@@ -32,3 +32,22 @@ captures/
 可行性研究报告.md
 verification-artifacts/
 .zcode/
+
+# Tauri 壳（ADR-0010）：依赖、构建产物与本地运行日志
+app/node_modules/
+app/web/dist/
+app/src-tauri/target/
+app/src-tauri/gen/
+app/.tauri-dev.log
+app/.tauri-dev.pid
+
+# tauri icon 生成的移动端图标用不到（三平台桌面软件）
+app/src-tauri/icons/android/
+app/src-tauri/icons/ios/
+
+# 使能诊断接收端（ADR-0011）：依赖与本地运行状态
+services/diagnostics-worker/node_modules/
+services/diagnostics-worker/.wrangler/
+# Pages 部署产物（由 npm run bundle:pages 从同一份代码生成，不入库；pages/wrangler.toml 入库）
+services/diagnostics-worker/pages/_worker.js
+services/diagnostics-worker/.pages-build/
