@@ -331,9 +331,7 @@ extension DSModel {
     }
 
     /// 机器人侧回传的急停（区别于本地锁存 estopEngaged）。
-    /// 呈现层用它压住使能按钮：机器人处于急停时使能指令不会产生运动，
-    /// 「急停状态 + 可点击的使能」组合只会误导操作员（2026-09-27 复位竞态 E2E 发现）。
-    /// 仅影响按钮可用性呈现，不改 SafetyGate / 控制包内容。
+    /// 按钮可用性与 DSModel / SafetyGate 共用此状态，快捷键和 Practice 自动使能同样受门禁约束。
     var remoteEstopReported: Bool { commConnected && robotStatus.estop }
 
     var uiConnectionEditingLocked: Bool {

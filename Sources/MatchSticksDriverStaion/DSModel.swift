@@ -1120,13 +1120,17 @@ final class DSModel {
             commConnected: commConnected,
             watchdogHealthy: watchdogHealthy,
             estopEngaged: estopEngaged,
-            currentlyEnabled: enabled
+            currentlyEnabled: enabled, remoteEstopReported: remoteEstopReported
         ))
     }
 
     /// 最近一次发布到控制环快照的 estop 位（UI 状态回归用：
     /// 验证急停触发/复位后快照同步刷新，不再依赖 50Hz 定时器时序）
     var latestPublishedSnapshotEstop: Bool { snapshotBox.get().control.estop }
+
+    var latestPublishedSnapshotEnabled: Bool { snapshotBox.get().control.enabled }
+
+    var latestPublishedSnapshotMode: NIMode { snapshotBox.get().control.mode }
 
     /// 最近一次发布到控制环快照的手柄数据（控制路径行为回归用）
     var latestPublishedJoysticks: [JoystickData] { snapshotBox.get().joysticks }
@@ -1158,7 +1162,7 @@ final class DSModel {
                 commConnected: commConnected,
                 watchdogHealthy: watchdogHealthy,
                 estopEngaged: estopEngaged,
-                currentlyEnabled: enabled
+                currentlyEnabled: enabled, remoteEstopReported: remoteEstopReported
             )
             let decision = SafetyGate.evaluateEnable(state)
             guard case .allow = decision else {
@@ -1178,6 +1182,7 @@ final class DSModel {
         if !on { enabledElapsed = 0 }
         log(on ? "ENABLED（\(mode.displayName)）" : "Disabled")
         if soundSource == .operatorAction { playEnableDisableSound() }
+        if !on { pollAndPublishSnapshot() }
     }
 
     func triggerEstop() {

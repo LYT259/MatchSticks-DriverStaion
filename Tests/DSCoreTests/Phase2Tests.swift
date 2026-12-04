@@ -1007,6 +1007,15 @@ func safetyGateTests() {
     s.estopEngaged = false
     s.commConnected = false
     check(!SafetyGate.canEnableNow(s), "断联 → 不可点")
+
+    check(!SafetyGate.State().remoteEstopReported, "远端急停默认关闭，兼容既有调用方")
+    let remote = SafetyGate.State(commConnected: true, currentlyEnabled: true, remoteEstopReported: true)
+    if case .deny(let reason) = SafetyGate.evaluateEnable(remote) {
+        check(reason.contains("仍报告急停") || reason.contains("still reports E-Stop"),
+              "远端急停即使重复使能也拒绝并说明原因")
+    } else {
+        check(false, "远端急停必须拒绝使能")
+    }
 }
 
 // MARK: hatswitch → POV 角度（三种 macOS 描述器实现）
