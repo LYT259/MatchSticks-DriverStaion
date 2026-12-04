@@ -2,6 +2,7 @@
 mod core;
 mod ffi;
 mod input;
+mod test_screen;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -18,10 +19,14 @@ pub fn run() {
             core::core_set_control,
             core::core_clear_estop,
             core::core_request,
+            core::core_practice_start,
+            core::core_practice_stop,
+            core::core_practice_presets,
         ])
         .setup(|app| {
             core::spawn_pump(app.handle().clone());
             core::spawn_smoke(app.handle().clone());
+            core::spawn_reference(app.handle().clone());
             Ok(())
         })
         .run(tauri::generate_context!())

@@ -1,0 +1,11 @@
+/* Joysticks page — port of USBDevicesView (slot summary cards, empty state). */
+.joysticks { gap: 20px; }
+.headline { font-size: 13px; line-height: var(--lh13); font-weight: 700; }
+.joy-header { display: flex; align-items: center; gap: 12px; }
+.joy-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+.slot-card {
+  display: flex; flex-direction: column; align-items: stretch; gap: 9px; padding: 12px;
+  background: var(--surface); border-radius: 8px; box-shadow: inset 0 0 0 1px var(--line);
+}
+.slot-number { font-size: 12px; line-height: var(--lh12); font-weight: 600; font-variant-numeric: tabular-nums; position: relative; top: -0.5px; }
+.slot-title { font-size: 12px; line-height: var(--lh12); height: 32px; overflow: hidden; }

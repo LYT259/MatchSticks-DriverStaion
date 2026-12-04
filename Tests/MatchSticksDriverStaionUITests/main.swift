@@ -20,6 +20,10 @@ fileprivate final class FocusTestProbe: NSObject, NSTextFieldDelegate {
 @main
 struct UIStateTests {
     @MainActor static func main() {
+        guard SoundOutputMute.isMuted() else {
+            print("UIStateTests: 测试必须静音；请设置 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1")
+            exit(2)
+        }
         var checks = 0
         var failures: [String] = []
         func check(_ condition: @autoclosure () -> Bool, _ name: String) {
@@ -41,6 +45,13 @@ struct UIStateTests {
             exit(failures.isEmpty ? 0 : 1)
         }
 
+        if let index = CommandLine.arguments.firstIndex(of: "--ui-reference"), index + 1 < CommandLine.arguments.count {
+            let directory = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+            let result = UiReferenceSnapshots.render(into: directory)
+            print("UI reference snapshots: \(result.written) written, \(result.failed.count) failed → \(directory.path)")
+            for failure in result.failed { print("FAIL: \(failure)") }
+            exit(result.failed.isEmpty ? 0 : 1)
+        }
         if CommandLine.arguments.contains("--brand-only") {
             driverStationBrandTests(check)
             print("MatchSticks Driver Station brand state: \(checks) checks, \(failures.count) failures")
@@ -105,6 +116,13 @@ struct UIStateTests {
         if CommandLine.arguments.contains("--mini-only") {
             miniDriverStationTests(check)
             print("MatchSticks Driver Station Mini state: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
+        if CommandLine.arguments.contains("--room-only") {
+            practiceRoomTests(check)
+            print("MatchSticks Driver Station practice room state: \(checks) checks, \(failures.count) failures")
             for failure in failures { print("FAIL: \(failure)") }
             exit(failures.isEmpty ? 0 : 1)
         }
@@ -530,6 +548,7 @@ struct UIStateTests {
         appLifecycleTests(check)
         practiceProgressTests(check)
         practiceCountdownSpeechTests(check)
+        practiceRoomTests(check)
         macHardwareMonitoringTests(check)
         macHardwareInterfaceTests(check)
         audioOutputMuteTests(check)

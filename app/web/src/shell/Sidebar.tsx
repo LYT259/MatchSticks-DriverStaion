@@ -1,0 +1,82 @@
+import { Symbol } from "../symbols/Symbol";
+import { t } from "../i18n";
+import iconDay from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-day.png";
+import iconNight from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-night.png";
+import iconMonoDay from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-mono-day.png";
+import iconMonoNight from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-mono-night.png";
+
+export type Page = "operation" | "setup" | "joysticks" | "mac" | "robot" | "camera" | "messages" | "permissions" | "settings";
+export type IconStyle = "color" | "monochrome";
+
+// RootView.Page: title and SF Symbol per page. Titles are resolved at render time so a language
+// switch (or the reference mode pin) applies everywhere.
+const PAGES: { id: Page; title: () => string; symbol: string }[] = [
+  { id: "operation", title: () => t("驾驶"), symbol: "steeringwheel" },
+  { id: "setup", title: () => t("连接"), symbol: "network" },
+  { id: "joysticks", title: () => t("手柄"), symbol: "gamecontroller" },
+  { id: "mac", title: () => t("Mac"), symbol: "desktopcomputer" },
+  { id: "robot", title: () => t("机器人"), symbol: "stethoscope" },
+  { id: "camera", title: () => t("摄像头"), symbol: "video" },
+  { id: "messages", title: () => t("控制台"), symbol: "terminal" },
+  { id: "permissions", title: () => t("权限与帮助"), symbol: "questionmark.circle" },
+  { id: "settings", title: () => t("设置"), symbol: "gearshape" },
+];
+
+export function pageTitle(page: Page): string {
+  return PAGES.find((p) => p.id === page)?.title() ?? "";
+}
+
+/** DriverStationBrandView: app icon (style × system appearance, same four artworks as AppIconArtwork). */
+export function Brand({ iconStyle = "color", systemDark = false }: { iconStyle?: IconStyle; systemDark?: boolean }) {
+  const icon = iconStyle === "monochrome" ? (systemDark ? iconMonoNight : iconMonoDay) : (systemDark ? iconNight : iconDay);
+  return (
+    <div className="brand">
+      <img className="brand-icon" src={icon} alt="" />
+      <h1 className="brand-title">MatchSticks Driver Station</h1>
+    </div>
+  );
+}
+
+function NavRow({ page, current, onSelect }: { page: (typeof PAGES)[number]; current: Page; onSelect: (p: Page) => void }) {
+  const selected = current === page.id;
+  return (
+    <button type="button" className="nav-row" aria-current={selected ? "page" : undefined} onClick={() => onSelect(page.id)}>
+      <span className="nav-icon"><Symbol name={page.symbol} size={14} /></span>
+      <span>{page.title()}</span>
+    </button>
+  );
+}
+
+export function Sidebar({ current, onSelect, team, iconStyle, systemDark }: {
+  current: Page; onSelect: (p: Page) => void; team: number; iconStyle?: IconStyle; systemDark?: boolean;
+}) {
+  const by = (id: Page) => PAGES.find((p) => p.id === id)!;
+  return (
+    <nav className="sidebar">
+      <Brand iconStyle={iconStyle} systemDark={systemDark} />
+      <div className="nav-group">
+        <h2 className="nav-group-title">{t("操作")}</h2>
+        <NavRow page={by("operation")} current={current} onSelect={onSelect} />
+        <NavRow page={by("setup")} current={current} onSelect={onSelect} />
+        <NavRow page={by("joysticks")} current={current} onSelect={onSelect} />
+      </div>
+      <div className="nav-group">
+        <h2 className="nav-group-title">{t("监测")}</h2>
+        <NavRow page={by("mac")} current={current} onSelect={onSelect} />
+        <NavRow page={by("robot")} current={current} onSelect={onSelect} />
+        <NavRow page={by("camera")} current={current} onSelect={onSelect} />
+        <NavRow page={by("messages")} current={current} onSelect={onSelect} />
+      </div>
+      <div className="sidebar-spacer" />
+      <div className="sidebar-bottom">
+        <NavRow page={by("settings")} current={current} onSelect={onSelect} />
+        <NavRow page={by("permissions")} current={current} onSelect={onSelect} />
+      </div>
+      <div className="sidebar-divider" />
+      <div className="team">
+        <span>{team > 0 ? `TEAM ${team}` : t("尚未设置队伍")}</span>
+        <small>{t("仅供练习与调试")}</small>
+      </div>
+    </nav>
+  );
+}

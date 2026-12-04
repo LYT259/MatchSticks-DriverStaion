@@ -1,0 +1,7 @@
+npm notice run matchsticks-driver-station@0.1.0 dev
+npm notice run vite --config web/vite.config.ts
+
+  VITE v6.4.6  ready in 66 ms
+
+  ➜  Local:   http://localhost:5173/
+  ➜  Network: use --host to expose

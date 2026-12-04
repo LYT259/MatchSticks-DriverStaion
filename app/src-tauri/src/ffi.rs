@@ -41,6 +41,25 @@ impl Core {
         }
     }
     pub fn heartbeat(&self) -> i32 { self.with(|c| unsafe { ds_core_heartbeat(c) }) }
+    /// Starts the practice sequencer (0 ok, -2 bad json / already running).
+    pub fn practice_start(&self, json: &str) -> i32 {
+        match CString::new(json) {
+            Ok(s) => self.with(|c| unsafe { ds_core_practice_start(c, s.as_ptr()) }),
+            Err(_) => -2,
+        }
+    }
+    /// A-Stop for the practice sequencer.
+    pub fn practice_stop(&self) -> i32 { self.with(|c| unsafe { ds_core_practice_stop(c) }) }
+    /// Season presets JSON (year / autoTime / teleopTime / teleopDelay / endgameWarningTime), cached.
+    pub fn practice_presets_json() -> &'static str {
+        static PRESETS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        PRESETS.get_or_init(|| unsafe {
+            let ptr = ds_core_practice_presets_json();
+            if ptr.is_null() { return "[]".to_string(); }
+            // The ABI keeps this buffer alive for the process lifetime; it is not freed.
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        })
+    }
     /// Returns the status JSON as an owned String.
     pub fn poll_json(&self) -> Option<String> {
         let ptr = self.with(|c| unsafe { ds_core_poll_json(c) });
@@ -70,6 +89,9 @@ extern "C" {
     fn ds_core_request(core: *mut c_void, reboot_roborio: u8, restart_code: u8) -> i32;
     fn ds_core_push_joysticks(core: *mut c_void, json: *const c_char) -> i32;
     fn ds_core_heartbeat(core: *mut c_void) -> i32;
+    fn ds_core_practice_start(core: *mut c_void, json: *const c_char) -> i32;
+    fn ds_core_practice_stop(core: *mut c_void) -> i32;
+    fn ds_core_practice_presets_json() -> *const c_char;
     fn ds_core_poll_json(core: *mut c_void) -> *mut c_char;
     fn ds_core_free_string(s: *mut c_char);
 }

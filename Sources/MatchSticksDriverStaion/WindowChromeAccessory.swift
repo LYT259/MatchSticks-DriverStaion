@@ -42,6 +42,8 @@ final class ChromeAccessoryView<Content: View>: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        // 离屏基准截图（UiReferenceSnapshots）没有标题栏可挂：跳过附属视图，避免离屏布局阶段崩溃。
+        if ProcessInfo.processInfo.environment["MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY"] == "1" { return }
         detach()
         guard let window else { return }
         attach(to: window)

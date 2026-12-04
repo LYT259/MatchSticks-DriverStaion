@@ -64,6 +64,8 @@
 set -uo pipefail
 export GIT_TERMINAL_PROMPT=0  # 凭据不可用时让 git 立即失败，不在预检或归档阶段挂起
 cd "$(dirname "$0")/.."
+export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
+export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 
 HOST="${MATCHSTICKS_DS_LINUX_SSH_HOST:-dkc-home}"
 SWIFT_BIN="${MATCHSTICKS_DS_LINUX_SWIFT_BIN:-swift}"
