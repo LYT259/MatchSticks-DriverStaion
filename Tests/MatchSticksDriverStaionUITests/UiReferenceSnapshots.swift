@@ -5,6 +5,11 @@ import DSCore
 /// UI 基准截图：把真实 RootView 在受控模型状态下离屏渲染为 PNG，作为 Tauri 前端「像素级一致」验收的基准。
 /// 用法：`.build/MatchSticksDriverStaionUIStateTests --ui-reference <输出目录>`
 /// 产物：`<page>-<state>-<light|dark>@2x.png`，内容区 1100×720（与 Tauri 窗口内容尺寸一致），scale 2。
+/// 离屏截图窗口：backingScaleFactor 固定 2，保证任何显示器配置下都出 2x 基准图。
+private final class UiReferenceWindow: NSWindow {
+    override var backingScaleFactor: CGFloat { 2 }
+}
+
 enum UiReferenceSnapshots {
     static let size = CGSize(width: 1100, height: 720)
 
@@ -78,7 +83,8 @@ enum UiReferenceSnapshots {
                         .environment(\.colorScheme, appearance)
                     let hosting = NSHostingView(rootView: view)
                     hosting.frame = NSRect(origin: .zero, size: size)
-                    let window = NSWindow(contentRect: hosting.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                    // 强制 2x 后备缩放：内建 Retina 屏不在线（合盖 / 外接 1x 显示器）时也要出 @2x 基准图。
+                    let window = UiReferenceWindow(contentRect: hosting.frame, styleMask: [.borderless], backing: .buffered, defer: false)
                     window.appearance = NSAppearance(named: appearance == .dark ? .darkAqua : .aqua)
                     window.contentView = hosting
                     window.layoutIfNeeded()
@@ -90,9 +96,13 @@ enum UiReferenceSnapshots {
                     if let filter = ProcessInfo.processInfo.environment["UI_REFERENCE_FILTER"], !name.hasPrefix(filter) {
                         window.close(); continue
                     }
-                    guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+                    // 用显式 2x 位图：不依赖任何真实显示器的 backingScaleFactor（合盖 / 外接 1x 也出 @2x）。
+                    guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+                                                     bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                                     colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
                         failed.append("\(name): no bitmap rep"); window.close(); continue
                     }
+                    rep.size = size
                     hosting.cacheDisplay(in: hosting.bounds, to: rep)
                     guard let png = rep.representation(using: .png, properties: [:]) else {
                         failed.append("\(name): png encode failed"); window.close(); continue

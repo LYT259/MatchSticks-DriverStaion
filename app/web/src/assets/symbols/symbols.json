@@ -4,24 +4,28 @@
     "w" : 18
   },
   "antenna.radiowaves.left.and.right@17-regular" : {
-    "h" : 18,
-    "w" : 20
+    "h" : 19,
+    "w" : 21
   },
   "arrow.clockwise@12-medium" : {
     "h" : 15,
     "w" : 13
   },
+  "arrow.down.to.line@12-medium" : {
+    "h" : 15,
+    "w" : 13
+  },
   "battery.75percent@12-regular" : {
     "h" : 10,
-    "w" : 20
+    "w" : 21
   },
   "cable.connector@10-regular" : {
     "h" : 14,
     "w" : 6
   },
   "chart.xyaxis.line@30-light" : {
-    "h" : 34,
-    "w" : 40
+    "h" : 33,
+    "w" : 39
   },
   "checkmark.circle.fill@11-medium" : {
     "h" : 14,
@@ -39,6 +43,18 @@
     "h" : 14,
     "w" : 14
   },
+  "checkmark.circle@30-light" : {
+    "h" : 35,
+    "w" : 35
+  },
+  "checkmark@12-semibold" : {
+    "h" : 13,
+    "w" : 14
+  },
+  "chevron.down@9-semibold" : {
+    "h" : 7,
+    "w" : 10
+  },
   "circle.inset.filled@14-semibold" : {
     "h" : 17,
     "w" : 17
@@ -49,18 +65,18 @@
   },
   "cpu@12-regular" : {
     "h" : 14,
-    "w" : 14
+    "w" : 15
   },
   "cpu@30-light" : {
-    "h" : 35,
-    "w" : 37
+    "h" : 34,
+    "w" : 36
   },
   "desktopcomputer@14-regular" : {
     "h" : 16,
-    "w" : 21
+    "w" : 20
   },
   "desktopcomputer@26-light" : {
-    "h" : 29,
+    "h" : 30,
     "w" : 36
   },
   "exclamationmark.circle@12-regular" : {
@@ -69,10 +85,10 @@
   },
   "exclamationmark.octagon.fill@14-semibold" : {
     "h" : 16,
-    "w" : 19
+    "w" : 18
   },
   "exclamationmark.octagon.fill@17-semibold" : {
-    "h" : 19,
+    "h" : 20,
     "w" : 22
   },
   "exclamationmark.triangle.fill@11-medium" : {
@@ -81,23 +97,27 @@
   },
   "exclamationmark.triangle.fill@14-semibold" : {
     "h" : 16,
-    "w" : 17
+    "w" : 18
+  },
+  "exclamationmark.triangle.fill@18-regular" : {
+    "h" : 20,
+    "w" : 23
   },
   "flag.2.crossed@10-regular" : {
     "h" : 14,
-    "w" : 21
+    "w" : 20
   },
   "gamecontroller@14-regular" : {
     "h" : 15,
-    "w" : 24
+    "w" : 23
   },
   "gamecontroller@19-regular" : {
-    "h" : 21,
-    "w" : 31
+    "h" : 20,
+    "w" : 32
   },
   "gamecontroller@30-light" : {
-    "h" : 33,
-    "w" : 50
+    "h" : 32,
+    "w" : 49
   },
   "gearshape@14-regular" : {
     "h" : 17,
@@ -117,11 +137,15 @@
   },
   "line.3.horizontal@12-semibold" : {
     "h" : 9,
-    "w" : 15
+    "w" : 16
   },
   "lock.fill@12-regular" : {
     "h" : 14,
-    "w" : 12
+    "w" : 11
+  },
+  "magnifyingglass@12-regular" : {
+    "h" : 14,
+    "w" : 15
   },
   "minus.circle@14-regular" : {
     "h" : 16,
@@ -139,17 +163,21 @@
     "h" : 29,
     "w" : 29
   },
+  "pause@12-medium" : {
+    "h" : 13,
+    "w" : 9
+  },
   "play.circle@12-medium" : {
     "h" : 15,
     "w" : 15
   },
   "play.fill@17-semibold" : {
-    "h" : 17,
+    "h" : 18,
     "w" : 16
   },
   "point.topleft.down.to.point.bottomright.curvepath@19-regular" : {
-    "h" : 25,
-    "w" : 21
+    "h" : 24,
+    "w" : 22
   },
   "power@12-medium" : {
     "h" : 15,
@@ -169,23 +197,31 @@
   },
   "stethoscope@14-regular" : {
     "h" : 17,
-    "w" : 22
+    "w" : 21
   },
   "stop.fill@12-medium" : {
     "h" : 12,
-    "w" : 12
+    "w" : 13
   },
   "stop.fill@17-semibold" : {
-    "h" : 16,
+    "h" : 17,
     "w" : 18
   },
   "terminal@14-regular" : {
     "h" : 15,
-    "w" : 21
+    "w" : 20
+  },
+  "text.alignleft@30-light" : {
+    "h" : 30,
+    "w" : 37
   },
   "thermometer.medium@30-light" : {
-    "h" : 39,
+    "h" : 38,
     "w" : 23
+  },
+  "trash@12-medium" : {
+    "h" : 16,
+    "w" : 14
   },
   "video@14-regular" : {
     "h" : 14,
@@ -196,11 +232,19 @@
     "w" : 17
   },
   "wifi@17-regular" : {
-    "h" : 16,
+    "h" : 17,
     "w" : 23
   },
   "wrench.and.screwdriver@19-regular" : {
-    "h" : 27,
+    "h" : 26,
     "w" : 27
+  },
+  "xmark.circle.fill@12-regular" : {
+    "h" : 14,
+    "w" : 14
+  },
+  "xmark.octagon.fill@18-regular" : {
+    "h" : 21,
+    "w" : 23
   }
 }

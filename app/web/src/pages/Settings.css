@@ -1,1 +1,59 @@
-/* Settings page — port of the SwiftUI view of the same name. */
+/* Settings page — port of SettingsView (group card, rows, separators, subgroups). */
+.settings { gap: 20px; font-size: 13px; line-height: var(--lh13); }
+.settings-group { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+.group-title { margin: 0; font-size: 13px; line-height: var(--lh13); font-weight: 600; color: var(--text-primary); }
+.settings-card { display: flex; flex-direction: column; align-items: stretch; background: var(--surface); border-radius: 10px; overflow: hidden; box-shadow: inset 0 0 0 1px var(--line); }
+.settings-row { display: flex; align-items: center; gap: 16px; padding: 14px 16px; min-height: 60px; }
+.row-title { font-size: 13px; line-height: var(--lh13); font-weight: 500; color: var(--text-primary); }
+.settings-row > .grow { flex: 1 1 0; min-width: 0; }
+.settings-row > .seg { width: 360px; flex: none; }
+.settings-separator { height: 1px; background: var(--line); margin-left: 16px; flex: none; }
+.settings-subgroup { display: flex; flex-direction: column; align-items: stretch; gap: 10px; padding: 14px 16px; }
+
+/* DSSelectControl trigger: 12pt label, chevron 9/semibold, 9×4 padding, min height 32, 6pt radius. */
+.select { position: relative; flex: none; }
+.select-trigger {
+  display: flex; align-items: center; gap: 12px; width: 100%; padding: 4px 9px; min-height: 32px;
+  border-radius: 6px; background: var(--button); color: var(--text-primary); text-align: left;
+  font-size: 12px; line-height: var(--lh12); box-shadow: inset 0 0 0 1px var(--line);
+}
+.select-trigger:hover { background: var(--hover); }
+.select-trigger > span:first-child { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.select-trigger .sym { color: var(--text-secondary); }
+.select-popover {
+  position: absolute; top: calc(100% + 3px); left: 0; width: 240px; padding: 5px; z-index: 40;
+  background: var(--surface); border-radius: 8px; box-shadow: 0 0 0 1px var(--line), 0 8px 24px rgba(0, 0, 0, 0.16);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.select-option { display: flex; align-items: center; gap: 12px; padding: 8px 10px; min-height: 42px; border-radius: 6px; background: transparent; color: var(--text-primary); font-size: 12px; text-align: left; }
+.select-option:hover { background: var(--hover); }
+.select-option.selected { background: var(--segment-track); }
+.select-option .sym { color: var(--accent); }
+.check-space { width: 16px; flex: none; }
+
+/* Icon option cards: 80pt preview stage (neutral hover fill, 7pt radius, 1pt line), 9pt label gap. */
+.icon-cards { display: flex; align-items: flex-start; gap: 12px; }
+.icon-card { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: stretch; gap: 9px; background: transparent; }
+.icon-stage {
+  position: relative; height: 80px; border-radius: 7px; background: var(--hover); display: flex; align-items: center; justify-content: center;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.icon-card.selected .icon-stage { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 7px; }
+.icon-card:active { opacity: 0.82; }
+.icon-label { font-size: 12px; line-height: var(--lh12); text-align: center; color: var(--text-secondary); }
+.icon-card.selected .icon-label { font-weight: 500; color: var(--text-primary); }
+.icon-pair { position: relative; width: 78px; height: 60px; }
+.icon-pair .tile { position: absolute; width: 48px; height: 48px; top: 0; left: 0; object-fit: contain; }
+.icon-pair .tile.b { transform: translate(30px, 12px); }
+.tile.single { width: 56px; height: 56px; object-fit: contain; }
+
+.dashboard-row { display: flex; align-items: center; gap: 10px; }
+.dashboard-multi { min-width: 160px; max-width: 460px; flex: 1 1 0; }
+.match-field { width: 240px; }
+.diagnostics-note { padding: 10px 16px; font-size: 11px; line-height: var(--lh11); color: var(--text-secondary); }
+
+/* Small macOS switch: 38×22 track, 20pt knob, accent when on. */
+.switch { position: relative; width: 38px; height: 22px; flex: none; border-radius: 11px; background: var(--hover); transition: background 0.15s; }
+.switch.on { background: var(--accent); }
+.switch-knob { position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25); transition: left 0.15s; }
+.switch.on .switch-knob { left: 18px; }
