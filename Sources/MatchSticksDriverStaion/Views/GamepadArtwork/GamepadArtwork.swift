@@ -27,7 +27,9 @@ struct GamepadArtworkSpec {
             value.isFinite ? min(1, max(-1, CGFloat(value))) : 0
         }
         let x = clamp(left.x), y = clamp(left.yUp)
-        return FlightStickPose(pitch: Double(y * 7), roll: Double(x * 7), twist: Double(clamp(twist.x) * 16))
+        let gain = CGFloat(FlightGripSurface.maxTilt) / max(1, hypot(x, y))
+        return FlightStickPose(pitch: Double(y * gain), roll: Double(x * gain),
+                              twist: Double(clamp(twist.x)) * Double(FlightGripSurface.maxTwist))
     }
 
     func region(_ region: GamepadArtworkRegion, in size: CGSize) -> CGRect {
@@ -162,7 +164,7 @@ enum GamepadArtworkCatalog {
             .share: CGRect(x: 476, y: 615, width: 53, height: 127),
             .backR: CGRect(x: 930, y: 364, width: 67, height: 72),
         ],
-        movingImageName: "extreme3dpro-handle", flightPivot: CGPoint(x: 765.5, y: 710))
+        movingImageName: "extreme3dpro-handle", flightPivot: CGPoint(x: 765.5, y: 601))
 
     private static let direwolf4 = GamepadArtworkSpec(
         imageName: "direwolf4-reference", referenceSize: CGSize(width: 492, height: 341),

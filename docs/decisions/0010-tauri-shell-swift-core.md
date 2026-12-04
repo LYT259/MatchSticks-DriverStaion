@@ -25,6 +25,16 @@
 - 新增 `app/`（Tauri 壳 + Web 前端）随第 0 阶段后续提交；现有 SwiftUI 应用与测试不动。
 - 工作量量级 9–14 周到三平台功能对等（阶段拆分见评估文档）；每阶段走分支 → PR → beta → 三端全量验证。
 
+
+## 第 0 阶段验证记录（2026-11-29/30）
+
+- Mac：ctypes ABI 16/16；模拟器端到端 7/7；Tauri 壳 `MDS_SMOKE=robot` 13/13、`=core` 11/11；DSCoreTests 1230/0。
+- Linux 实体主机：`libDSCoreFFI.so` + C 冒烟；Tauri 壳 xvfb 下 `MDS_SMOKE=core` 11/11。
+- Windows CI：首个 x64 NSIS 安装包（run 46269190353）；修正 VC++ 运行库 app-local 分发后 run 46409259969 产出含 8 个 DLL 的安装包。
+- Windows 虚拟机（ARM64）：自给自足构建 `MDS_SMOKE=core` 11/11；关闭官方 FRC Driver Station 后 `MDS_SMOKE=robot` 连 Mac 模拟器通过（连接 / 使能 / 急停 / 复位 / 统计）。
+- 修复的真问题：`Bundle.module` 在 dlopen 宿主里 fatalError（`DSCoreResources` 定位器）；Windows 缺 MSVCP140（app-local 运行库）；Linux tmpfs 被构建产物撑爆（cargo target 放磁盘）；libudev-dev 缺失（用户级 shim）。
+- 未验证：Windows 实体手柄映射、`.local` mDNS、NSIS 安装体验。构建与操作细节见 `docs/development.md`「Tauri 移植」。
+
 ## 第 1 阶段：主界面移植与像素对照验收（2026-12-04）
 
 主窗口的九个页面（驾驶、连接、手柄、Mac、机器人、摄像头、控制台、权限、设置）已全部移植到 React + TS。

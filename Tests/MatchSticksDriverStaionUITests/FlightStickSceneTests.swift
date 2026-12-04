@@ -4,6 +4,7 @@ import DSCore
 
 @MainActor
 func flightStickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
+    flightGripSurfaceTests(check)
     let spec = GamepadArtworkCatalog.spec(for: .extreme3DPro)
     let root = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -16,8 +17,41 @@ func flightStickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
           !overlay.contains("offset(pose.offset)") && !artwork.contains("flightAnchor") &&
           !artwork.contains("let offset: CGSize"),
           "Extreme 不再使用整图旋转、图片平移或旧锚点")
-    check(spec.flightPivot == CGPoint(x: 765.5, y: 710),
+    check(spec.flightPivot == CGPoint(x: 765.5, y: 601),
           "Extreme 球关节使用原图座圈等宽轮廓标定的固定中心")
+    let assets = root.appendingPathComponent("Sources/MatchSticksDriverStaion/Resources/Gamepads")
+    func cgImage(_ name: String) -> CGImage? {
+        NSImage(contentsOf: assets.appendingPathComponent(name + ".png"))?
+            .cgImage(forProposedRect: nil, context: nil, hints: nil)
+    }
+    if let baseImage = cgImage(spec.imageName), let handleImage = cgImage(spec.movingImageName!),
+       let restored = ArtworkContour.cleanedBase(image: baseImage, handle: handleImage, pivot: spec.flightPivot!),
+       let data = restored.dataProvider?.data {
+        let bytes = [UInt8](data as Data)
+        func alpha(_ x: Int, _ y: Int) -> UInt8 { bytes[y * restored.bytesPerRow + x * 4 + 3] }
+        check((40..<151).allSatisfy { y in (600..<915).allSatisfy { alpha($0, y) == 0 } },
+              "握把移开后，底座后缘上方没有悬空残片")
+        check((250...380).allSatisfy { y in
+            let i = y * restored.bytesPerRow + 750 * 4
+            return bytes[i + 3] == 255 && bytes[i] > 135
+        }, "满行程露出的银色底板连续")
+        check(bytes[434 * restored.bytesPerRow + 636 * 4] > 150,
+              "拇指按键的黑色外圈只随握把出现一次")
+        let row = restored.bytesPerRow
+        let palmDeckIsContinuous = (799...837).allSatisfy { y in
+            (882...972).allSatisfy { x in
+                let pixel = y * row + x * 4
+                return bytes[pixel + 3] == 255 && (0..<3).allSatisfy { channel in
+                    let i = pixel + channel
+                    let nearby = (Int(bytes[i - 8 * row]) + Int(bytes[i + 8 * row])) / 2
+                    return abs(Int(bytes[i]) - nearby) <= 16
+                }
+            }
+        }
+        check(palmDeckIsContinuous, "掌托移开后，Logitech 字样右侧的银色底板没有残留弧线")
+    } else {
+        check(false, "飞行摇杆静态底座可从原图恢复")
+    }
     let view = FlightStickSceneView(frame: CGRect(origin: .zero, size: spec.referenceSize))
     check(view.update(spec: spec, state: .neutral, container: spec.referenceSize),
           "Extreme 三维装配可创建")
@@ -25,7 +59,7 @@ func flightStickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
         check(false, "Extreme 场景存在")
         return
     }
-    for name in ["base", "baseSurface", "socket", "pivot", "shaft", "twist", "handle"] {
+    for name in ["base", "baseSurface", "socket", "ball", "pivot", "shaft", "twist", "handle"] {
         check(scene.rootNode.childNode(withName: name, recursively: true) != nil,
               "Extreme 具有独立 \(name) 部件")
     }
@@ -34,12 +68,18 @@ func flightStickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
           let pivot = scene.rootNode.childNode(withName: "pivot", recursively: true),
           let handle = scene.rootNode.childNode(withName: "handle", recursively: true),
           let twist = scene.rootNode.childNode(withName: "twist", recursively: true) else { return }
-    check(view.handleDepth == 105 && handle.geometry!.boundingBox.max.z - handle.geometry!.boundingBox.min.z > 0,
-          "Extreme 手柄使用原图颈部直径作为真实几何厚度")
-    check(handle.childNodes.contains { $0.geometry != nil },
-          "Extreme 手柄具有真实侧壁和倒角而不是一张平面")
-    check(handle.geometry?.sources.contains { $0.semantic == .texcoord } == true,
-          "Extreme 立体表面保留原厂纹理 UV")
+    for name in ["gripShell", "palmRest", "gripTrigger"] {
+        guard let piece = handle.childNode(withName: name, recursively: false)?.geometry else {
+            check(false, "Extreme 缺少握把零件 \(name)")
+            return
+        }
+        check(piece.boundingBox.max.z - piece.boundingBox.min.z > 20 &&
+              piece.sources.contains { $0.semantic == .texcoord } &&
+              piece.firstMaterial?.lightingModel == .blinn, "Extreme \(name) 具有厚度、独立材质和侧面纹理")
+    }
+    let shell = handle.childNode(withName: "gripShell", recursively: false)!.geometry!
+    let head = scene.rootNode.childNode(withName: "highlight-facenorth", recursively: true)!
+    let restingHead = head.worldPosition
     let basePosition = base.worldPosition
     let socketPosition = socket.worldPosition
     let pivotPosition = pivot.worldPosition
@@ -51,7 +91,7 @@ func flightStickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
     state.triggerR = GamepadTriggerState(pressed: true, depth: 0.65)
     check(view.update(spec: spec, state: state, container: spec.referenceSize),
           "Extreme 右倾与按钮状态可更新")
-    check(abs(pivot.eulerAngles.y - 7 * CGFloat.pi / 180) < 0.0001,
+    check(head.worldPosition.x > restingHead.x + 70,
           "Extreme 右倾是真实球关节旋转")
     check(base.worldPosition.x == basePosition.x && base.worldPosition.y == basePosition.y &&
           base.worldPosition.z == basePosition.z && socket.worldPosition.x == socketPosition.x &&
@@ -82,26 +122,32 @@ func flightStickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
     state.leftStick = GamepadStickState(x: 0, yUp: 1, pressed: false)
     check(view.update(spec: spec, state: state, container: spec.referenceSize),
           "Extreme 前倾可更新")
-    check(abs(pivot.eulerAngles.x - 7 * CGFloat.pi / 180) < 0.0001,
-          "Extreme 前倾保持既有输入幅度")
+    check(head.worldPosition.y > restingHead.y + 70,
+          "Extreme 前推时杆头绕座圈向前运动")
     check(view.accessibilityControls[.faceNorth]?.frame != movingAccessibilityFrame &&
           view.accessibilityControls[.back]?.frame == fixedAccessibilityFrame,
           "Extreme 可访问性区域跟随真实手柄运动而固定底座不移动")
     saveFlightReview(view.snapshot(), name: "forward")
     state.leftStick = .init(x: -1, yUp: 0, pressed: false)
-    check(view.update(spec: spec, state: state, container: spec.referenceSize) && pivot.eulerAngles.y < 0,
+    check(view.update(spec: spec, state: state, container: spec.referenceSize) && head.worldPosition.x < restingHead.x - 70,
           "Extreme 左倾方向与右倾相反")
     saveFlightReview(view.snapshot(), name: "left")
     state.leftStick = .init(x: 0, yUp: -1, pressed: false)
-    check(view.update(spec: spec, state: state, container: spec.referenceSize) && pivot.eulerAngles.x < 0,
+    check(view.update(spec: spec, state: state, container: spec.referenceSize) && head.worldPosition.y < restingHead.y - 70,
           "Extreme 后倾方向与前倾相反")
     saveFlightReview(view.snapshot(), name: "back")
     state.leftStick = .init(x: 0, yUp: 0, pressed: false)
     state.rightStick = .init(x: 1, yUp: 0, pressed: false)
     check(view.update(spec: spec, state: state, container: spec.referenceSize),
           "Extreme 扭转可更新")
-    check(abs(twist.eulerAngles.z + 16 * CGFloat.pi / 180) < 0.0001,
-          "Extreme Z 轴仅扭转手柄并保留屏幕方向")
+    let axis = FlightGripSurface.up
+    let shaftTip = SCNVector3(0, CGFloat(axis.y) * 70, CGFloat(axis.z) * 70)
+    let rotatedTip = twist.convertPosition(shaftTip, to: pivot)
+    check(abs(rotatedTip.x) < 0.001 && abs(rotatedTip.y - shaftTip.y) < 0.001 &&
+          abs(rotatedTip.z - shaftTip.z) < 0.001 && head.worldPosition.x > restingHead.x + 60,
+          "扭转时底部杆轴留在原位，倾斜的杆头绕轴画弧")
+    check(handle.childNode(withName: "gripShell", recursively: false)?.geometry === shell,
+          "连续输入复用握把网格")
     check(neutral.cgImage(forProposedRect: nil, context: nil, hints: nil)?.dataProvider?.data !=
           view.snapshot().cgImage(forProposedRect: nil, context: nil, hints: nil)?.dataProvider?.data,
           "Extreme 三维扭转产生真实像素变化")

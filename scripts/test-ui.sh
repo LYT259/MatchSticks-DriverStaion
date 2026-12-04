@@ -56,15 +56,16 @@ swiftc -swift-version 5 -emit-library -emit-module -module-name DSCore \
   Sources/DSCore/*.swift .build/uitest/BundleModuleShim.swift -o .build/uitest/libDSCore.dylib
 SPARKLE_FW="$(ls -d .build/artifacts/sparkle/Sparkle/Sparkle.xcframework/*/Sparkle.framework 2>/dev/null | head -1)"
 if [ -z "$SPARKLE_FW" ]; then echo "test-ui.sh: Sparkle.framework not found under .build/artifacts (run swift build first)"; exit 1; fi
-swiftc -parse-as-library -swift-version 5 \
+swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
   -I .build/uitest -L .build/uitest -lDSCore \
   -F "$(dirname "$SPARKLE_FW")" -framework Sparkle -Xlinker -rpath -Xlinker "$(dirname "$SPARKLE_FW")" \
-  Sources/MatchSticksDriverStaion/DSModel.swift Sources/MatchSticksDriverStaion/MiniReferenceStyle.swift \
+  Sources/MatchSticksDriverStaion/MatchSticksDriverStaionApp.swift Sources/MatchSticksDriverStaion/DSModel.swift Sources/MatchSticksDriverStaion/MiniReferenceStyle.swift \
   Sources/MatchSticksDriverStaion/LocalNetworkDiscovery.swift \
   Sources/MatchSticksDriverStaion/PermissionRuntimeMonitor.swift \
   Sources/MatchSticksDriverStaion/FirewallVerificationProbe.swift \
   Sources/MatchSticksDriverStaion/HIDInputManager.swift \
-  Sources/MatchSticksDriverStaion/MacStatusMonitor.swift Sources/MatchSticksDriverStaion/MacHardware.swift \
+  Sources/MatchSticksDriverStaion/MacStatusMonitor.swift Sources/MatchSticksDriverStaion/PracticeRoomState.swift \
+  Sources/MatchSticksDriverStaion/MacHardware.swift \
   Sources/MatchSticksDriverStaion/MacHardwareSources.swift Sources/MatchSticksDriverStaion/Views/DSStyle.swift \
   Sources/MatchSticksDriverStaion/Views/DSControls.swift Sources/MatchSticksDriverStaion/PracticeAudioPlayer.swift \
   Sources/MatchSticksDriverStaion/AudioOutputPolicy.swift \
@@ -76,7 +77,6 @@ swiftc -parse-as-library -swift-version 5 \
   Sources/MatchSticksDriverStaion/UpdateRequestTransport.swift Sources/MatchSticksDriverStaion/Views/UpdateBadge.swift \
   Sources/MatchSticksDriverStaion/DiagnosticsUploader.swift \
   Sources/MatchSticksDriverStaion/MainWindowDoubleClick.swift \
-  Sources/MatchSticksDriverStaion/Views/RootView.swift \
   Sources/MatchSticksDriverStaion/UpdateCenter.swift \
   Sources/MatchSticksDriverStaion/Views/DSStatusBar.swift \
   Sources/MatchSticksDriverStaion/Views/SetupView.swift \
@@ -95,9 +95,10 @@ swiftc -parse-as-library -swift-version 5 \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ThumbstickMotion.swift \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ThumbstickSceneView.swift \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ArtworkContour.swift \
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/FlightGripSurface.swift \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/FlightStickSceneView.swift \
   Sources/MatchSticksDriverStaion/Views/OperationView.swift \
-  Sources/MatchSticksDriverStaion/Views/PracticeTimingEditor.swift \
+  Sources/MatchSticksDriverStaion/Views/PracticeTimingEditor.swift Sources/MatchSticksDriverStaion/Views/PracticeRoomView.swift \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadArtwork.swift \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadArtworkOverlay.swift \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadKeyShapes.swift \
@@ -124,6 +125,7 @@ swiftc -parse-as-library -swift-version 5 \
   Tests/MatchSticksDriverStaionUITests/GamepadKeyFeedbackTests.swift \
   Tests/MatchSticksDriverStaionUITests/ThumbstickMotionTests.swift \
   Tests/MatchSticksDriverStaionUITests/ThumbstickSceneTests.swift \
+  Tests/MatchSticksDriverStaionUITests/FlightGripSurfaceTests.swift \
   Tests/MatchSticksDriverStaionUITests/FlightStickSceneTests.swift \
   Tests/MatchSticksDriverStaionUITests/DirewolfArtworkTests.swift \
   Tests/MatchSticksDriverStaionUITests/ArtworkIntegrityTests.swift \
@@ -152,6 +154,7 @@ swiftc -parse-as-library -swift-version 5 \
   Tests/MatchSticksDriverStaionUITests/PermissionRuntimeMonitorTests.swift \
   Tests/MatchSticksDriverStaionUITests/FirewallVerificationProbeTests.swift \
   Tests/MatchSticksDriverStaionUITests/PracticeProgressTests.swift \
+  Tests/MatchSticksDriverStaionUITests/PracticeRoomTests.swift \
   Tests/MatchSticksDriverStaionUITests/PracticeCountdownSpeechTests.swift \
   Tests/MatchSticksDriverStaionUITests/MacHardwareMonitoringTests.swift \
   Tests/MatchSticksDriverStaionUITests/MacHardwareInterfaceTests.swift \

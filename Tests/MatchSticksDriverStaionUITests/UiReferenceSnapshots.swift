@@ -60,10 +60,12 @@ enum UiReferenceSnapshots {
         ("robot", .robot), ("camera", .camera), ("messages", .messages), ("permissions", .permissions), ("settings", .settings),
     ]
 
-    /// 用离屏 NSWindow + NSHostingView 的 cacheDisplay 渲染：ImageRenderer 不渲染 ScrollView 内容，
-    /// 而真实布局与绘制路径（与窗口一致）只能经 hosting view 获得。
+    /// 离屏渲染真实 RootView：ImageRenderer 不渲染 ScrollView 内容，必须用 hosting view 的绘制路径。
+    /// 输出位图固定 2200×1440（1100×720 的 2 倍），并在 2x 缩放的图形上下文里绘制，
+    /// 所以内建 Retina 屏不在线（合盖或外接 1x 显示器）时基准图仍与真机一致。
     @MainActor
     static func render(into directory: URL) -> (written: Int, failed: [String]) {
+        setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", "1", 1)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var written = 0
         var failed: [String] = []
@@ -79,7 +81,7 @@ enum UiReferenceSnapshots {
                         center.applier = { _ in }
                     }
                     state.apply(model)
-                    let view = RootView(model: model, updates: UpdateCenter(), windowFlow: DriverStationWindowFlow(), initialPage: page.page, chromeAccessoryEnabled: false)
+                    let view = RootView(model: model, updates: UpdateCenter(), windowFlow: DriverStationWindowFlow(), initialPage: page.page)
                         .environment(\.colorScheme, appearance)
                     let hosting = NSHostingView(rootView: view)
                     hosting.frame = NSRect(origin: .zero, size: size)
