@@ -326,12 +326,19 @@ extension DSModel {
         if remoteEstopReported { return tr("机器人仍报告急停；请在机器人页检查，或在驾驶页重启机器人程序。") }
         if !commConnected { return tr("先在「连接」页配置机器人。") }
         if !watchdogHealthy { return tr("界面心跳异常，使能输出已冻结。") }
-        if !stopGateAllowsEnable {
-            return shortcuts.currentEvidence == .secureInput
-                ? GlobalStopEvidence.secureInputReason : SafetyGate.globalEstopUnavailableReason
-        }
+        if !stopGateAllowsEnable { return globalStopExplanation }
         if enabled { return tr("运行中。按 Return 失能，按空格急停。") }
         return ""
+    }
+
+    var globalStopExplanation: String {
+        guard !stopGateAllowsEnable else { return "" }
+        return shortcuts.currentEvidence == .secureInput
+            ? GlobalStopEvidence.secureInputReason : SafetyGate.globalEstopUnavailableReason
+    }
+
+    var enableActionExplanation: String {
+        enableExplanation.isEmpty ? tr("使能机器人（需已连接且无急停）") : enableExplanation
     }
 
     /// 机器人侧回传的急停（区别于本地锁存 estopEngaged）。

@@ -5,6 +5,7 @@ struct MiniNIClassicView: View {
     let model: DSModel
     let flow: DriverStationWindowFlow
     let refresh: RobotRefreshFlow
+    var openPermissions: () -> Void = {}
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -14,21 +15,24 @@ struct MiniNIClassicView: View {
     }
 
     private var compactBody: some View {
-        HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 4) {
-                Text("Team # \(model.teamNumber > 0 ? String(model.teamNumber) : "—")")
-                    .font(.system(size: 14, weight: .semibold)).monospacedDigit()
-                Text(model.mode.displayName)
-                    .font(.system(size: 11, weight: .medium))
-                Text(model.uiStatus)
-                    .font(.system(size: 10)).foregroundStyle(model.uiStatusColor)
-                    .lineLimit(1).truncationMode(.tail)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Team # \(model.teamNumber > 0 ? String(model.teamNumber) : "—")")
+                        .font(.system(size: 14, weight: .semibold)).monospacedDigit()
+                    Text(model.mode.displayName)
+                        .font(.system(size: 11, weight: .medium))
+                    Text(model.uiStatus)
+                        .font(.system(size: 10)).foregroundStyle(model.uiStatusColor)
+                        .lineLimit(1).truncationMode(.tail)
+                }
+                .frame(width: 130, alignment: .leading)
+                MiniAlliancePicker(model: model).frame(width: 110)
+                Spacer(minLength: 0)
+                MiniSafetyControls(model: model)
+                MiniRefreshButton(model: model, refresh: refresh)
             }
-            .frame(width: 130, alignment: .leading)
-            MiniAlliancePicker(model: model).frame(width: 110)
-            Spacer(minLength: 0)
-            MiniSafetyControls(model: model)
-            MiniRefreshButton(model: model, refresh: refresh)
+            MiniEnableGateNotice(model: model, openPermissions: openPermissions)
         }
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -107,10 +111,7 @@ struct MiniNIClassicView: View {
                 }
             }
             MiniSafetyControls(model: model)
-            Text(model.enableExplanation)
-                .font(.system(size: 10)).foregroundStyle(DSTheme.textSecondary)
-                .lineLimit(1).truncationMode(.tail)
-                .frame(maxWidth: 300, alignment: .trailing)
+            MiniEnableGateNotice(model: model, openPermissions: openPermissions)
         }
     }
 }

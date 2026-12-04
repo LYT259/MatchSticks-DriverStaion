@@ -9,6 +9,7 @@ import DSCore
 struct FIRSTDSMainPage<Trailing: View>: View {
     @Bindable var model: DSModel
     let refresh: RobotRefreshFlow
+    var openPermissions: () -> Void = {}
     /// 右栏选中的那一页（图表 / 清单 / 告警），由外层传进来，占余下的宽度。
     @ViewBuilder let trailing: () -> Trailing
     /// 三组 OpMode 各自记住的选择（我们的模型一次只携带一个 OpMode，切到哪一组就把哪一组的选择交给它）。
@@ -25,7 +26,7 @@ struct FIRSTDSMainPage<Trailing: View>: View {
         TimelineView(.animation(paused: !(practiceRunning || model.enabled))) { _ in
             HStack(alignment: .top, spacing: 0) {
                 leftPart
-                trailing()
+                trailingWithGateNotice
                     .padding(.leading, L.chartGapLeading)
                     .padding(.trailing, L.chartGapTrailing)
             }
@@ -39,6 +40,16 @@ struct FIRSTDSMainPage<Trailing: View>: View {
     }
 
     // MARK: 左侧固定宽度的部分
+
+    private var trailingWithGateNotice: some View {
+        VStack(spacing: 6) {
+            if !model.enabled && !model.enableExplanation.isEmpty {
+                FIRSTDSEnableGateNotice(model: model, openPermissions: openPermissions)
+            }
+            trailing()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
 
     private var leftPart: some View {
         ZStack(alignment: .topLeading) {
@@ -299,8 +310,8 @@ struct FIRSTDSMainPage<Trailing: View>: View {
                         tileLabel("Match")
                     }
                     .buttonStyle(.plain)
-                    .disabled(model.estopEngaged || practiceRunning || model.enabled)
-                    .help(tr("开始练习赛"))
+                    .disabled(model.estopEngaged || practiceRunning || model.enabled || !model.stopGateAllowsEnable)
+                    .help(model.stopGateAllowsEnable ? tr("开始练习赛") : model.globalStopExplanation)
                 }
             }
         }
@@ -389,9 +400,7 @@ struct FIRSTDSMainPage<Trailing: View>: View {
                     title: model.enabled ? "Enabled" : "Enable",
                     fill: model.enabled ? FIRSTDS.enableOn : FIRSTDS.enableIdle,
                     disabled: !model.enabled && (!model.canEnable || model.remoteEstopReported),
-                    help: model.remoteEstopReported
-                        ? tr("机器人仍报告急停，使能不可用；等待复位生效或到驾驶页重启机器人程序。")
-                        : tr("使能机器人（需已连接且无急停）")
+                    help: model.enableActionExplanation
                 ) {
                     model.setEnabled(true)
                 }
@@ -527,6 +536,36 @@ struct FIRSTDSMainPage<Trailing: View>: View {
         case .test: choice = utilChoice
         }
         if let choice { model.selectOpMode(choice) }
+    }
+}
+
+struct FIRSTDSEnableGateNotice: View {
+    let model: DSModel
+    var openPermissions: () -> Void = {}
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(FIRSTDS.aStop)
+                .accessibilityHidden(true)
+            Text(model.enableExplanation)
+                .font(FIRSTDS.label(11))
+                .foregroundStyle(FIRSTDS.text)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if !model.stopGateAllowsEnable {
+                Button(tr("权限与帮助"), action: openPermissions)
+                    .buttonStyle(.plain)
+                    .font(FIRSTDS.label(11, weight: .medium))
+                    .foregroundStyle(FIRSTDS.text)
+                    .padding(6)
+                    .background(FIRSTDS.button, in: RoundedRectangle(cornerRadius: 6))
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(FIRSTDS.control, in: RoundedRectangle(cornerRadius: FIRSTDS.Layout.cardRadius))
+        .accessibilityElement(children: .contain)
     }
 }
 

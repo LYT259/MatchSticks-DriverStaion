@@ -22,8 +22,26 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
     let appSource = source("Sources/MatchSticksDriverStaion/MatchSticksDriverStaionApp.swift")
     let miniSource = source("Sources/MatchSticksDriverStaion/Views/MiniView.swift")
     let settingsSource = source("Sources/MatchSticksDriverStaion/Views/SettingsView.swift")
+    let operationSource = source("Sources/MatchSticksDriverStaion/Views/OperationView.swift")
     check(!appSource.isEmpty && !miniSource.isEmpty,
           "mini driver station tests load their source fixtures")
+
+    check(appSource.contains("onChange(of: windowFlow.permissionsRequestPending)") &&
+              appSource.contains("consumePermissionsRequest()") &&
+              appSource.contains("selection = .permissions"),
+          "RootView presents and consumes permission navigation even after recreating the main window")
+    check(appSource.contains("SafetyControlBar(model: model, openPermissions:") &&
+              appSource.contains("OperationView(model: model, openPermissions:") &&
+              appSource.contains(".help(model.enableActionExplanation)"),
+          "the main safety controls expose the real gate reason and a permission-help route")
+    check(operationSource.contains("MiniEnableGateNotice") &&
+              operationSource.contains(".disabled(model.estopEngaged || !model.stopGateAllowsEnable)"),
+          "Practice presents the global-stop refusal beside its start button without adding a connection requirement")
+    check(miniSource.contains("struct MiniEnableGateNotice") &&
+              miniSource.contains(".fixedSize(horizontal: false, vertical: true)") &&
+              miniSource.contains("var openPermissions: () -> Void = {}") &&
+              miniSource.contains(".help(model.enableActionExplanation)"),
+          "the shared Mini controls provide full-length gate guidance and a permission-help action")
 
     let styleSuiteName = TestSettingsSuite.register("org.ghfrc.driverstation.test.uitests.mini-style")
     let styleDefaults = UserDefaults(suiteName: styleSuiteName)!
@@ -56,6 +74,9 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
           "Settings no longer shows the retired NI Classic / FIRST Modern names")
 
     let niSource = source("Sources/MatchSticksDriverStaion/Views/MiniNIClassicView.swift")
+    check(niSource.components(separatedBy: "MiniEnableGateNotice(model: model").count == 3 &&
+              niSource.contains("MiniSafetyControls(model: model)"),
+          "both the full and compact NI Mini layouts show the gate explanation without one-line truncation")
     let firstSource = source("Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSMainPage.swift")
         + source("Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDriverStationView.swift")
     let niImplementation = niSource + miniSource
@@ -495,6 +516,22 @@ private func miniDriverStationWindowFlowTests(_ check: @MainActor (@autoclosure 
     flow.send(.miniWindowClosed)
     check(flow.mode == .main && effects == [.showMiniOnly, .showMainOnly],
           "duplicate close events do not stack window actions")
+
+    check(DriverStationWindowFlow.decide(.permissionsRequested, mode: .mini) == (.main, .showMainOnly),
+          "permission help restores the main window from Mini")
+    check(DriverStationWindowFlow.decide(.permissionsRequested, mode: .main) == (.main, .none),
+          "permission help does not duplicate window work in the main window")
+    let permissionFlow = DriverStationWindowFlow()
+    var permissionEffects: [DriverStationWindowFlow.Effect] = []
+    permissionFlow.perform = { permissionEffects.append($0) }
+    permissionFlow.send(.miniEntryTapped)
+    permissionFlow.send(.permissionsRequested)
+    permissionFlow.send(.permissionsRequested)
+    check(permissionFlow.permissionsRequestPending && permissionEffects == [.showMiniOnly, .showMainOnly],
+          "permission help leaves one pending navigation and one main-window effect")
+    check(permissionFlow.consumePermissionsRequest(), "the main view consumes the pending permission navigation")
+    check(!permissionFlow.permissionsRequestPending && !permissionFlow.consumePermissionsRequest(),
+          "consumed permission navigation cannot select the page again")
 }
 
 // MARK: - 真实 NSWindow 应用层（隐藏主窗 / 恢复主窗 / 真实关闭事件联动）

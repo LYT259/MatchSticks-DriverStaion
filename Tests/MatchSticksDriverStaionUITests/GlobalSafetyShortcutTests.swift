@@ -258,6 +258,11 @@ func globalSafetyShortcutTests(_ check: @MainActor (@autoclosure () -> Bool, Str
     if !DSModel.isAutoSim {
         ordinary.setEnabled(true)
         check(!ordinary.enabled && !ordinary.globalEstopReady, "manual loopback still needs a real tap")
+        check(ordinary.globalStopExplanation == SafetyGate.globalEstopUnavailableReason,
+              "Practice sees the global-stop refusal even when Enable would report a different prerequisite")
+        let readyForEnable = model()
+        check(readyForEnable.enableActionExplanation == tr("使能机器人（需已连接且无急停）"),
+              "an actionable Enable keeps the original tooltip while denied states show the real reason")
     }
 }
 
@@ -274,6 +279,7 @@ func autoSimStopGateTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
         ds.commState = .connected(host: host)
         ds.applyE2EProbeCommand(true)
         check(ds.enabled && !ds.globalEstopReady, "E2E gate allows \(host) without claiming permission")
+        check(ds.globalStopExplanation.isEmpty, "an eligible AUTO_SIM loopback shows no permission warning")
         ds.pollAndPublishSnapshot()
         ds.manualIP = "192.0.2.2"
         check(!ds.enabled && !ds.latestPublishedSnapshotEnabled && !ds.canEnable, "changing the target disarms before reconnect")

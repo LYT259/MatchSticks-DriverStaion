@@ -102,6 +102,13 @@ struct UIStateTests {
             exit(failures.isEmpty ? 0 : 1)
         }
 
+        if CommandLine.arguments.contains("--mini-only") {
+            miniDriverStationTests(check)
+            print("MatchSticks Driver Station Mini state: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
         globalSafetyShortcutTests(check)
         let model = DSModel(globalStopTap: TestStopTap())
         check(model.uiStatus == "未连接机器人", "initial status explains missing connection")

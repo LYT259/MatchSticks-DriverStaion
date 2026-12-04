@@ -3,6 +3,7 @@ import DSCore
 
 struct OperationView: View {
     let model: DSModel
+    var openPermissions: () -> Void = {}
     @State private var confirmReboot = false
     @State private var confirmRestart = false
 
@@ -43,6 +44,9 @@ struct OperationView: View {
                         DSPanel(title: tr("练习赛")) {
                             VStack(alignment: .leading, spacing: 14) {
                                 PracticeDurationCards(model: model)
+                                MiniEnableGateNotice(model: model,
+                                    explanation: model.estopEngaged ? model.enableExplanation : model.globalStopExplanation,
+                                    openPermissions: openPermissions)
                                 if model.practicePhase != .idle {
                                     // 进度条与剩余文本随显示帧连续推进（同一时钟外推，不随 0.1s tick 跳格）；
                                     // 练习结束后暂停时间线，不再逐帧重绘。
@@ -67,7 +71,8 @@ struct OperationView: View {
                                         .keyboardShortcut(.delete, modifiers: [])
                                 } else {
                                     Button(tr("开始练习赛"), systemImage: "play.circle") { model.startPractice() }
-                                        .disabled(model.estopEngaged)
+                                        .disabled(model.estopEngaged || !model.stopGateAllowsEnable)
+                                        .help(model.stopGateAllowsEnable ? tr("开始练习赛") : model.globalStopExplanation)
                                 }
                             }
                         }

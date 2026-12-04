@@ -66,7 +66,7 @@ docs/                                  协议档案 / 发版操作单（release-
 | Phase 1 | NI 协议栈 + Apple 风格核心 UI（roboRIO 1/2 可用 MVP） | ✅ 完成 |
 | Phase 2 | NI 全功能：Practice ✅、dslog + WPILog ✅、Charts ✅、Dashboard 启动 ✅、DS 自身监控 ✅（XInput 震动待硬件：GCDeviceHaptics 引擎链路 + 实物手柄） | ✅ 基本完成 |
 | Phase 3 | MRCCOMM V2 协议栈 ✅（金样本验证）+ NT4 server（6767，异构联测通过）+ OpMode 选择 ✅（Alerts/Display 待真机核对） | ✅ 协议层完成 |
-| Phase 4 | 迷你视图 ✅、权限引导页 ✅、应用内更新（Sparkle，含安全门与本地升级链路 E2E）✅、内置 WebUI ✅、摄像头 MOCK 通道 + DS 槽位 ✅（真实协议待真机）、0x2E 手柄输出协议侧 ✅（物理震动待真机）、打包版 E2E ✅、分发配套 ✅；余全局后台快捷键与真机联调项（[台架手册](bench-checklist.md)） | ✅ 无硬件部分完成 |
+| Phase 4 | 迷你视图 ✅、权限引导页 ✅、应用内更新（Sparkle，含安全门与本地升级链路 E2E）✅、内置 WebUI ✅、摄像头 MOCK 通道 + DS 槽位 ✅（真实协议待真机）、0x2E 手柄输出协议侧 ✅（物理震动待真机）、打包版 E2E ✅、分发配套 ✅、全局后台停机键与输入监控门禁 ✅（系统权限与台架验收按实测记录）；余真机联调项（[台架手册](bench-checklist.md)） | ✅ 无硬件部分完成 |
 ## 改名与兼容（2026-11-22 / 2026-11-23 / 2026-11-24）
 
 本仓库自 2026-11-22 起由 **GH Driver Station** 更名为 **MatchSticks DS**，2026-11-23 二级更名为 **MatchSticks Driver Station**，2026-11-24 按用户指定把无空格名称修正为 **`MatchSticks-DriverStaion`**（"Staion" 少一个 o，属用户指定拼写，原样使用；仓库 `LYT259/MatchSticks-DriverStaion`）。带空格显示名仍为 **MatchSticks Driver Station**；2026-11-23 的中间形态 `MatchSticks-Driver-Station` / `MatchSticksDriverStation` / `MATCHSTICKS_DRIVER_STATION_*` 降级为兼容别名。兼容约定：

@@ -26,6 +26,8 @@ final class DriverStationWindowFlow {
         case miniEntryTapped
         /// Mini 内的「返回完整驾驶台」控件被点击。
         case returnToMainTapped
+        /// 任一驾驶界面要求打开主窗口的「权限与帮助」。
+        case permissionsRequested
         /// Mini 窗口被用户关闭（红绿灯 / Cmd-W）。
         case miniWindowClosed
         /// Mini 窗口上屏（onAppear）。主窗模式下（状态恢复误开）归一回主窗；
@@ -42,6 +44,7 @@ final class DriverStationWindowFlow {
     }
 
     private(set) var mode: Mode = .main
+    private(set) var permissionsRequestPending = false
 
     /// 场景窗口的真实引用，由 WindowIdentity 在内容视图挂上窗口的那一刻登记。
     ///
@@ -60,7 +63,7 @@ final class DriverStationWindowFlow {
         switch (event, mode) {
         case (.miniEntryTapped, .main):
             return (.mini, .showMiniOnly)
-        case (.returnToMainTapped, .mini), (.miniWindowClosed, .mini):
+        case (.returnToMainTapped, .mini), (.miniWindowClosed, .mini), (.permissionsRequested, .mini):
             return (.main, .showMainOnly)
         case (.miniWindowAppeared, .main):
             return (.main, .showMainOnly)
@@ -68,18 +71,26 @@ final class DriverStationWindowFlow {
             return (.mini, .showMiniOnly)
         case (.miniEntryTapped, .mini),
              (.miniWindowClosed, .main),
-             (.returnToMainTapped, .main):
+             (.returnToMainTapped, .main),
+             (.permissionsRequested, .main):
             return (mode, .none)
         }
     }
 
     func send(_ event: Event) {
+        if case .permissionsRequested = event { permissionsRequestPending = true }
         let decision = Self.decide(event, mode: mode)
         mode = decision.mode
         // 无效果事件不惊动执行器（重复/过时点击不叠加窗口动作）。
         if decision.effect != .none {
             perform(decision.effect)
         }
+    }
+
+    func consumePermissionsRequest() -> Bool {
+        let pending = permissionsRequestPending
+        permissionsRequestPending = false
+        return pending
     }
 
     /// 主窗口的内容视图已挂上窗口。
