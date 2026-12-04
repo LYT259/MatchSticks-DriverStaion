@@ -5,12 +5,14 @@ struct DSSelectOption<Value: Hashable>: Identifiable {
     let value: Value
     let label: String
     let triggerLabel: String?
+    var isEnabled: Bool = true
     var id: Value { value }
 
-    init(value: Value, label: String, triggerLabel: String? = nil) {
+    init(value: Value, label: String, triggerLabel: String? = nil, isEnabled: Bool = true) {
         self.value = value
         self.label = label
         self.triggerLabel = triggerLabel
+        self.isEnabled = isEnabled
     }
 }
 
@@ -29,6 +31,11 @@ struct DSSelectControl<Value: Hashable>: View {
 
     private var filteredOptions: [DSSelectOption<Value>] {
         Self.filter(options: options, query: query, searchText: searchText)
+    }
+
+    /// 禁用的选项仍占位显示（灰显、不可选），键盘导航与开房默认焦点都跳过它们。
+    private var enabledOptions: [DSSelectOption<Value>] {
+        filteredOptions.filter(\.isEnabled)
     }
 
     var body: some View {
@@ -51,6 +58,8 @@ struct DSSelectControl<Value: Hashable>: View {
         }
         .buttonStyle(DSSelectTriggerStyle())
         .focused($triggerFocused)
+        .overlay(RoundedRectangle(cornerRadius: 6)
+            .strokeBorder(triggerFocused ? DSTheme.focusRing : .clear, lineWidth: 2))
         .accessibilityLabel(title)
         .accessibilityValue(selectedLabel)
         .onKeyPress(.downArrow) { open(); return .handled }
@@ -127,6 +136,10 @@ struct DSSelectControl<Value: Hashable>: View {
                                 }
                                 .buttonStyle(DSSelectOptionStyle())
                                 .focused($focusedOption, equals: option.value)
+                                .overlay(RoundedRectangle(cornerRadius: 6)
+                                    .strokeBorder(focusedOption == option.value ? DSTheme.focusRing : .clear,
+                                                  lineWidth: 2))
+                                .disabled(!option.isEnabled)
                                 .accessibilityAddTraits(option.value == selection ? .isSelected : [])
                             }
                         }
@@ -151,7 +164,8 @@ struct DSSelectControl<Value: Hashable>: View {
             searchFocused = false
         }
         .onChange(of: query) {
-            active = filteredOptions.contains(where: { $0.value == selection }) ? selection : filteredOptions.first?.value
+            let current = filteredOptions.first(where: { $0.value == selection })
+            active = current?.isEnabled == true ? selection : enabledOptions.first?.value
         }
         .onKeyPress { handleKey($0) }
     }
@@ -170,10 +184,11 @@ struct DSSelectControl<Value: Hashable>: View {
     }
 
     private func open(last: Bool = false) {
-        guard !options.isEmpty else { return }
+        guard !enabledOptions.isEmpty else { return }
         query = ""
-        active = filteredOptions.contains(where: { $0.value == selection }) ? selection :
-            (last ? filteredOptions.last?.value : filteredOptions.first?.value)
+        let current = filteredOptions.first(where: { $0.value == selection })
+        active = current?.isEnabled == true ? selection :
+            (last ? enabledOptions.last?.value : enabledOptions.first?.value)
         isOpen = true
         DispatchQueue.main.async {
             if self.searchText != nil { self.searchFocused = true } else { self.focusedOption = self.active }
@@ -181,15 +196,25 @@ struct DSSelectControl<Value: Hashable>: View {
     }
 
     private func focusCurrent() {
-        active = filteredOptions.contains(where: { $0.value == selection }) ? selection : filteredOptions.first?.value
+        let current = filteredOptions.first(where: { $0.value == selection })
+        active = current?.isEnabled == true ? selection : enabledOptions.first?.value
         focusedOption = active
     }
 
     private func move(_ offset: Int) {
-        guard !filteredOptions.isEmpty else { return }
-        let index = filteredOptions.firstIndex(where: { $0.value == (active ?? selection) }) ?? 0
-        let next = min(max(index + offset, 0), filteredOptions.count - 1)
-        focus(filteredOptions[next].value)
+        guard !enabledOptions.isEmpty else { return }
+        guard var index = filteredOptions.firstIndex(where: { $0.value == (active ?? selection) }) else {
+            focus(offset > 0 ? enabledOptions.first?.value : enabledOptions.last?.value)
+            return
+        }
+        index += offset
+        while filteredOptions.indices.contains(index) {
+            if filteredOptions[index].isEnabled {
+                focus(filteredOptions[index].value)
+                return
+            }
+            index += offset
+        }
     }
 
     private func focus(_ value: Value?) {
@@ -198,6 +223,7 @@ struct DSSelectControl<Value: Hashable>: View {
     }
 
     private func choose(_ value: Value) {
+        guard options.first(where: { $0.value == value })?.isEnabled == true else { return }
         selection = value
         close()
     }
@@ -227,10 +253,10 @@ struct DSSelectControl<Value: Hashable>: View {
         switch command {
         case .down: move(1)
         case .up: move(-1)
-        case .home: focus(filteredOptions.first?.value)
-        case .end: focus(filteredOptions.last?.value)
+        case .home: focus(enabledOptions.first?.value)
+        case .end: focus(enabledOptions.last?.value)
         case .confirm:
-            guard let active, filteredOptions.contains(where: { $0.value == active }) else { return false }
+            guard let active, filteredOptions.first(where: { $0.value == active })?.isEnabled == true else { return false }
             choose(active)
         case .escape: close()
         }
@@ -389,13 +415,15 @@ private struct DSSelectTriggerStyle: ButtonStyle {
 }
 
 private struct DSSelectOptionStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .background(hovering || configuration.isPressed ? DSTheme.hover : .clear,
                         in: RoundedRectangle(cornerRadius: 6))
-            .onHover { hovering = $0 }
+            .opacity(isEnabled ? 1 : 0.4)
+            .onHover { hovering = isEnabled && $0 }
     }
 }
 
@@ -453,6 +481,7 @@ struct DSSegmentedControl<Value: Hashable>: View {
                                    selectedColor: selectedColor?(option.value))
                 }
                 .buttonStyle(DSSegmentButtonStyle(isSelected: isSelected))
+                .disabled(!option.isEnabled)
                 .accessibilityLabel("\(title)，\(option.label)")
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
@@ -462,13 +491,15 @@ struct DSSegmentedControl<Value: Hashable>: View {
 
 private struct DSSegmentButtonStyle: ButtonStyle {
     let isSelected: Bool
+    @Environment(\.isEnabled) private var isEnabled
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .background(!isSelected && (hovering || configuration.isPressed) ? DSTheme.hover.opacity(0.65) : .clear,
                         in: RoundedRectangle(cornerRadius: 5))
-            .onHover { hovering = $0 }
+            .opacity(isEnabled ? 1 : 0.4)
+            .onHover { hovering = isEnabled && $0 }
     }
 }
 
@@ -489,6 +520,7 @@ struct DSMultiSelectControl<Value: Hashable>: View {
                     DSSegmentLabel(text: option.label, isSelected: isSelected)
                 }
                 .buttonStyle(DSSegmentButtonStyle(isSelected: isSelected))
+                .disabled(!option.isEnabled)
                 .accessibilityLabel("\(title)，\(option.label)")
                 .accessibilityValue(isSelected ? tr("已选择") : tr("未选择"))
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
