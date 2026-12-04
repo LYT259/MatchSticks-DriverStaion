@@ -84,3 +84,9 @@ UI_PROBE_SHIFT=1 …   # 顺带找最佳整数像素位移；UI_PROBE_ROWS=40 �
 - 不要跑 `scripts/ui-reference-capture.sh`（要占用 Tauri 窗口），不要 commit / push。
 - 行为：能接到核心的用 `core.ts` 里的 API（`core.setControl / configure / start / …`）；
   核心没有的能力（比如启动模拟器、读摄像头、改系统权限）只做界面和本地状态，并在汇报里列出来，不要臆造后端行为。
+
+## 进度（2026-12-04）
+
+九个页面都已按上面的方法移植并对齐，断开状态浅色帧的差异约 0.7–1.6%，其余帧约 0.8–2.0%。
+最终全量对照（90 帧）在 `.build/ui-full-report.txt`，由 `ui-page-check.sh` 循环产出。
+下一步是分支 → PR → 三平台全量验证（见工作流），之后接更新器与剩余后端能力。
