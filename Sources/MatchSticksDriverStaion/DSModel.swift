@@ -897,13 +897,21 @@ final class DSModel {
     private var lastRescan = Date.distantPast
 
     func pollAndPublishSnapshot() {
-        // 控制路径（50Hz）：每 tick 刷新手柄实时值进 controlSlots（列表重建 0.5s 防抖）
+        // 控制路径（50Hz）：掉线槽当帧归零并重建；只有稳定在线时才使用 0.5s 周期防抖。
         let devices = hidPoller()
+        var removedDevice = false
         for (i, slot) in controlSlots.enumerated() {
-            guard let device = devices.first(where: { $0.uniqueID == slot.uniqueID }) else { continue }
+            guard let device = devices.first(where: { $0.uniqueID == slot.uniqueID }) else {
+                controlSlots[i].axes = []
+                controlSlots[i].buttons = 0
+                controlSlots[i].buttonCount = 0
+                controlSlots[i].povs = []
+                removedDevice = true
+                continue
+            }
             controlSlots[i].apply(device)
         }
-        if Date().timeIntervalSince(lastRescan) > 0.5 {
+        if removedDevice || Date().timeIntervalSince(lastRescan) > 0.5 {
             lastRescan = Date()
             rebuildSlots(from: devices)
         }
@@ -1230,7 +1238,22 @@ final class DSModel {
     // MARK: 模式
 
     func setMode(_ m: NIMode) {
+        guard mode != m else { return }
+        guard !practiceActive else {
+            log(tr("Practice 进行中，拒绝操作员切换模式"))
+            return
+        }
+        if enabled { setEnabled(false) }
         mode = m
+        pollAndPublishSnapshot()
+        log(tr("模式切换：已先失能，再切换为 %@", m.displayName))
+    }
+
+    private func applyPracticeMode(_ m: NIMode) {
+        guard mode != m else { return }
+        if enabled { setEnabled(false, soundSource: .automatic) }
+        mode = m
+        pollAndPublishSnapshot()
     }
 
     static func packPOVs(_ povs: [Int16]) -> UInt32 {
@@ -1241,6 +1264,11 @@ final class DSModel {
     }
 
     func selectOpMode(_ op: MRCOpModeInfo) {
+        guard selectedOpModeHash != op.hash else { return }
+        guard !enabled && !practiceActive else {
+            log(tr("使能或 Practice 期间拒绝切换 OpMode"))
+            return
+        }
         selectedOpModeHash = op.hash
         opModeHashBox.set(op.hash)
         log(tr("OpMode 选择：%@（hash 0x%@）", op.name, String(op.hash, radix: 16)))
@@ -1399,9 +1427,9 @@ final class DSModel {
                 practicePhase = mapPhase(phase)
                 practiceRemaining = sequencer.remaining
                 switch phase {
-                case .autonomous: setMode(.autonomous)
+                case .autonomous: applyPracticeMode(.autonomous)
                 case .teleoperated, .transitionShift, .allianceShift1, .allianceShift2,
-                     .allianceShift3, .allianceShift4, .endgame: setMode(.teleoperated)
+                     .allianceShift3, .allianceShift4, .endgame: applyPracticeMode(.teleoperated)
                 default: break
                 }
                 if previousPhase == .autonomous && phase == .teleoperated {

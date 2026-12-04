@@ -132,7 +132,7 @@ struct MiniModePicker: View {
             DSSelectOption(value: NIMode.autonomous, label: "Auto"),
             DSSelectOption(value: NIMode.test, label: "Test"),
         ])
-        .disabled(model.enabled)
+        .disabled(model.enabled || model.practiceActive)
     }
 }
 

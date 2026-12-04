@@ -18,7 +18,7 @@ struct OperationView: View {
                                 modeRow(.autonomous, title: tr("自动"), detail: tr("运行机器人预设的自动程序"), symbol: "point.topleft.down.to.point.bottomright.curvepath")
                                 modeRow(.test, title: tr("测试"), detail: tr("调试机器人程序中的测试功能"), symbol: "wrench.and.screwdriver")
                             }
-                            .disabled(model.enabled)
+                            .disabled(model.enabled || model.practiceActive)
                             if model.protocolKind == .mrc {
                                 Divider()
                                 opModePicker
@@ -202,6 +202,7 @@ struct OperationView: View {
                     DSSelectOption(value: $0.hash, label: "\($0.group) · \($0.name)")
                 })
                 .frame(maxWidth: 420)
+                .disabled(model.enabled || model.practiceActive)
                 Text(tr("所选程序将在使能时发送给机器人。")).font(.caption).foregroundStyle(DSTheme.textSecondary)
             }
         }

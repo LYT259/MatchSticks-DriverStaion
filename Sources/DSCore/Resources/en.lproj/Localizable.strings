@@ -573,6 +573,9 @@
 "Restart Code 拒绝：无连接" = "Restart code denied: not connected";
 "已请求重启 robot code" = "Robot code restart requested";
 "OpMode 选择：%@（hash 0x%@）" = "OpMode selected: %@ (hash 0x%@)";
+"Practice 进行中，拒绝操作员切换模式" = "Practice is running; operator mode changes are rejected";
+"模式切换：已先失能，再切换为 %@" = "Mode change: disabled first, then switched to %@";
+"使能或 Practice 期间拒绝切换 OpMode" = "OpMode changes are rejected while enabled or during Practice";
 "Practice 结束" = "Practice finished";
 "A-STOP：Practice 中止" = "A-STOP: practice aborted";
 "Watchdog 恢复喂狗" = "Watchdog fed again";
