@@ -108,6 +108,10 @@ func joystickSlotOrderingTests(_ check: (@autoclosure () -> Bool, String) -> Voi
 
     // 热插拔：拖放后的座次在拔出/插回后保持（离线设备回原槽，在场设备不压缩）
     feed.third = nil
+    model.pollAndPublishSnapshot()
+    check(model.joystickSlots.map(\.uniqueID) == ["b:2:s", "a:1:s"]
+          && model.latestPublishedJoysticks.map { $0.axes.first } == [nil, 2, nil, 1],
+          "拔出后首帧即移除设备并以中性槽占位，不等待 0.5s 防抖")
     settle(model)
     check(model.joystickSlots.map(\.uniqueID) == ["b:2:s", "a:1:s"] && model.joystickSlots.map(\.index) == [1, 3],
           "拔出 c 后在场设备保持原槽（槽 2 留给 c）")

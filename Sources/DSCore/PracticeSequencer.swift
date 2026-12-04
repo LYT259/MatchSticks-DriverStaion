@@ -9,13 +9,16 @@ public enum SafetyGate {
         public var watchdogHealthy = true
         public var estopEngaged = false
         public var currentlyEnabled = false
+        public var remoteEstopReported = false
 
         public init(commConnected: Bool = false, watchdogHealthy: Bool = true,
-                    estopEngaged: Bool = false, currentlyEnabled: Bool = false) {
+                    estopEngaged: Bool = false, currentlyEnabled: Bool = false,
+                    remoteEstopReported: Bool = false) {
             self.commConnected = commConnected
             self.watchdogHealthy = watchdogHealthy
             self.estopEngaged = estopEngaged
             self.currentlyEnabled = currentlyEnabled
+            self.remoteEstopReported = remoteEstopReported
         }
     }
 
@@ -25,6 +28,9 @@ public enum SafetyGate {
     }
 
     public static func evaluateEnable(_ s: State) -> Decision {
+        if s.remoteEstopReported {
+            return .deny(reason: tr("机器人仍报告急停，使能不可用；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。"))
+        }
         if s.currentlyEnabled { return .allow } // 重复使能无害（幂等）
         if s.estopEngaged { return .deny(reason: tr("E-Stop 已触发，先复位（Esc+I 或重启代码）")) }
         if !s.commConnected { return .deny(reason: tr("无机器人连接")) }

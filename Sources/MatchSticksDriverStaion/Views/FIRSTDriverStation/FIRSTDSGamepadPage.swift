@@ -24,9 +24,9 @@ struct FIRSTDSGamepadPage: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 5) {
                 moveButton("arrow.up", help: "Move Up") { model.moveSlot(selectedIndex ?? 0, up: true) }
-                    .disabled(selectedIndex == nil || selectedIndex == 0)
+                    .disabled(model.enabled || model.practiceActive || selectedIndex == nil || selectedIndex == 0)
                 moveButton("arrow.down", help: "Move Down") { model.moveSlot(selectedIndex ?? 0, up: false) }
-                    .disabled(selectedIndex == nil || selectedIndex! >= slots.count - 1)
+                    .disabled(model.enabled || model.practiceActive || selectedIndex == nil || selectedIndex! >= slots.count - 1)
                 moveButton("arrow.left.arrow.right", help: "Swap") {}
                     .disabled(true)
                 lockControl

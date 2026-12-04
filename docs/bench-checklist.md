@@ -328,6 +328,7 @@
 - [ ] 使能→拔网线：robot 侧看门狗自动 disable 时延实测（预期 ~200ms 量级）
 - [ ] DS 强杀（kill -9）同上对照
 - [ ] E-Stop 空格键全局触发（前台/非文本输入）+ Esc+I 复位全流程
+- [ ] 真机 NI roboRIO：实测 `restartCode` 能否解除 E-Stop 锁存；若不能，验证 `rebootRoboRIO` 并分别记录结果
 - [ ] 应用内更新在真机连接态点击角标：安全门阻断 tooltip 呈现
 
 ## 5. 回写要求

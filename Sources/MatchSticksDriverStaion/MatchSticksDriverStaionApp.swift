@@ -262,7 +262,7 @@ struct SafetyControlBar: View {
                 }
                 .buttonStyle(DSActionStyle(color: DSTheme.success, prominent: true))
                 .disabled(!model.canEnable || model.remoteEstopReported)
-                .help(model.remoteEstopReported ? tr("机器人仍报告急停，使能不可用；等待复位生效或到驾驶页重启机器人程序。") : tr("使能机器人（需已连接且无急停）"))
+                .help(model.remoteEstopReported ? tr("机器人仍报告急停，使能不可用；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。") : tr("使能机器人（需已连接且无急停）"))
                 // Intentionally no keyboardShortcut: only ShortcutManager's three-key chord enables.
                 Button { model.setEnabled(false) } label: {
                     controlLabel(tr("失能"), hint: "Return", symbol: "stop.fill")
@@ -280,7 +280,7 @@ struct SafetyControlBar: View {
                     Text(model.enableExplanation).font(.system(size: 12)).foregroundStyle(DSTheme.textSecondary)
                     if model.estopEngaged {
                         Button(tr("复位急停")) { model.resetEstop() }
-                            .help(tr("请求重启机器人程序以解除急停锁存。快捷键：Esc + I。"))
+                            .help(tr("先请求重启机器人程序；若急停锁存未解除，请在 roboRIO 上重启控制器（Reboot）。快捷键：Esc + I。"))
                     }
                     Spacer(minLength: 0)
                 }

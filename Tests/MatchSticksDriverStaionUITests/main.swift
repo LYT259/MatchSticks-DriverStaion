@@ -31,6 +31,16 @@ struct UIStateTests {
             if !condition() { failures.append(name) }
         }
 
+        if CommandLine.arguments.contains("--safety-only") {
+            safetyHardeningTests(check)
+            practiceCountdownSpeechTests(check)
+            sessionRecordingTests(check)
+            joystickCardInteractionTests(check)
+            print("MatchSticks Driver Station safety state: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
         if let index = CommandLine.arguments.firstIndex(of: "--ui-reference"), index + 1 < CommandLine.arguments.count {
             let directory = URL(fileURLWithPath: CommandLine.arguments[index + 1])
             let result = UiReferenceSnapshots.render(into: directory)
@@ -186,12 +196,14 @@ struct UIStateTests {
         practice.aStop()
         check(!practice.practiceActive && !practice.enabled, "A-Stop ends practice disabled")
 
-        // 2026-09-27 回归：机器人侧急停报告 → 呈现层压住使能（不改 SafetyGate）
+        // 机器人侧急停同时进入模型门禁，快捷键与 Practice 自动使能不能绕过。
         let remote = DSModel()
         remote.commState = .connected(host: "127.0.0.1")
         remote.robotStatus.estop = true
         check(remote.remoteEstopReported, "remote estop is reported while connected")
-        check(remote.canEnable, "model-level gate is unchanged by presentation gating")
+        check(!remote.canEnable, "remote estop blocks the model-level gate")
+        remote.setEnabled(true)
+        check(!remote.enabled, "remote estop rejects direct enable requests")
         remote.commState = .searching
         check(!remote.remoteEstopReported, "stale remote estop is not reported while offline")
 
@@ -533,6 +545,7 @@ struct UIStateTests {
         windowScreenPolicyTests(check)
         sessionRecordingTests(check)
         diagnosticsSharingTests(check)
+        safetyHardeningTests(check)
 
         // ③ Mac 状态重采样在后台：主线程睡眠（不跑 runloop）期间采样仍推进
         let sampler = MacStatusMonitor.BackgroundSampler()
@@ -2063,7 +2076,7 @@ struct UIStateTests {
               operationSource.contains("model.restartRobotCode()") &&
               operationSource.contains("model.rebootRoboRIO()") &&
               operationSource.components(separatedBy: "confirmationDialog").count - 1 == 2 &&
-              operationSource.components(separatedBy: ".disabled(!model.commConnected)").count - 1 == 2,
+              operationSource.components(separatedBy: ".disabled(!model.commConnected || model.enabled || model.practiceActive)").count - 1 == 2,
               "Drive hosts both restart actions behind confirmations and safety disables")
         check(!robotSource.contains("restartRobotCode") && !robotSource.contains("rebootRoboRIO"),
               "Robot no longer offers the restart actions")

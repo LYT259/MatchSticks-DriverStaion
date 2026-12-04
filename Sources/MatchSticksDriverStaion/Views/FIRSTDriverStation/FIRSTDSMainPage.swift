@@ -348,12 +348,12 @@ struct FIRSTDSMainPage<Trailing: View>: View {
                     FIRSTDSPicker(
                         title: "Alliance Station",
                         id: \.self,
-                        selection: Binding(get: { model.alliance }, set: { if let station = $0 { model.alliance = station } }),
+                        selection: Binding(get: { model.alliance }, set: { if let station = $0 { model.setAlliance(station) } }),
                         options: [AllianceStation.red1, .red2, .red3, .blue1, .blue2, .blue3],
                         label: FIRSTDSReadout.stationLabel,
                         color: { _ in FIRSTDS.text },
                         size: CGSize(width: 85, height: 30),
-                        enabled: !model.enabled
+                        enabled: !model.enabled && !model.practiceActive
                     )
                     .padding(.trailing, 3.5)
                 }
@@ -390,7 +390,7 @@ struct FIRSTDSMainPage<Trailing: View>: View {
                     fill: model.enabled ? FIRSTDS.enableOn : FIRSTDS.enableIdle,
                     disabled: !model.enabled && (!model.canEnable || model.remoteEstopReported),
                     help: model.remoteEstopReported
-                        ? tr("机器人仍报告急停，使能不可用；等待复位生效或到驾驶页重启机器人程序。")
+                        ? tr("机器人仍报告急停，使能不可用；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。")
                         : tr("使能机器人（需已连接且无急停）")
                 ) {
                     model.setEnabled(true)
