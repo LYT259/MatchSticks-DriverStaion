@@ -1,0 +1,10 @@
+/* Mac monitoring page — port of MacStatusView (DSMetric, metric rows). */
+.mac { gap: 16px; }
+.metric-row-flex { display: flex; align-items: center; gap: 12px; }
+/* DSMetric: 12pt label with symbol, 22/semibold tabular value, 7pt apart, leading-aligned. */
+.metric { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; flex: 1 1 0; min-width: 0; }
+.metric-value { position: relative; top: -0.5px; }
+.core-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 10px; }
+.core-cell { display: flex; flex-direction: column; gap: 5px; padding: 9px; background: var(--card); border-radius: 7px; }
+.core-head { display: flex; align-items: center; }
+.core-head > :last-child { margin-left: auto; }

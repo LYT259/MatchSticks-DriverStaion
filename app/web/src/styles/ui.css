@@ -1,0 +1,216 @@
+/* Shell (RootView), status bar, safety bar and the shared control primitives — ported from
+   DSStyle.swift / DSControls.swift / DSStatusBar.swift. Geometry is in logical points and follows
+   the SwiftUI layout exactly (verified against the reference snapshots). */
+
+/* ---------- text helpers ----------
+   One class per point size: SwiftUI's line height for that size, plus the sub-point baseline nudge that
+   puts WebKit's (pixel-rounded) baseline exactly where SwiftUI draws it. Verified against the reference
+   snapshots: 11px, 14px and 22px need no nudge; 10/12/16px sit 0.5–1px low without one. */
+.secondary { color: var(--text-secondary); }
+.fs10 { font-size: 10px; line-height: var(--lh10); position: relative; top: -0.5px; }
+.fs11 { font-size: 11px; line-height: var(--lh11); }
+.fs12 { font-size: 12px; line-height: var(--lh12); }
+.fs13 { font-size: 13px; line-height: var(--lh13); }
+.fs14 { font-size: 14px; line-height: var(--lh14); }
+.fs15 { font-size: 15px; line-height: var(--lh15); }
+.fs16 { font-size: 16px; line-height: var(--lh16); }
+.fs19 { font-size: 19px; line-height: var(--lh19); position: relative; top: -0.5px; }
+.fs20 { font-size: 20px; line-height: 24px; }
+.fs22 { font-size: 22px; line-height: var(--lh22); }
+.w-medium { font-weight: 500; }
+.w-semibold { font-weight: 600; }
+/* SF Pro Semibold has a taller line box at 12pt (16 vs 15): same as SwiftUI. */
+.fs12.w-semibold { line-height: 16px; top: -0.5px; }
+.tabular { font-variant-numeric: tabular-nums; }
+.mono { font-family: var(--font-mono); }
+
+/* ---------- app shell ---------- */
+.shell { display: flex; height: 100%; }
+
+.sidebar {
+  width: 197px; /* 196pt content + the 1pt divider on its right edge, as in RootView */
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  padding: 0 10px;
+  background: var(--sidebar);
+  border-right: 1px solid var(--separator);
+}
+.brand { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 46px 22px 32px; }
+.brand-icon { width: 56px; height: 56px; display: block; }
+.brand-title {
+  margin: 0; align-self: stretch; text-align: center; position: relative; top: -0.5px;
+  font-family: var(--font-rounded); font-weight: 600; font-size: 16px; line-height: 19px;
+  color: var(--text-primary);
+}
+.nav-group { display: flex; flex-direction: column; align-items: stretch; gap: 5px; }
+.nav-group + .nav-group { margin-top: 22px; }
+.nav-group-title {
+  margin: 0 0 5px; padding-left: 12px;
+  font-size: 11px; line-height: var(--lh11); font-weight: 600; color: var(--text-secondary);
+}
+.nav-row {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 8px 12px; border: 0; border-radius: 7px; background: transparent;
+  color: var(--text-primary); text-align: left; white-space: nowrap;
+  font-size: 12px; font-weight: 500;
+}
+/* Row height is content-driven like SwiftUI: 16 + max(symbol height, text line height). */
+.nav-row > span:last-child { line-height: 15px; }
+.nav-row[aria-current="page"] { background: var(--accent-dim); color: var(--accent); font-weight: 600; }
+.nav-icon { width: 20px; flex: none; display: flex; align-items: center; justify-content: center; line-height: 0; }
+.sidebar-spacer { flex: 1 1 0; min-height: 24px; }
+.sidebar-bottom { display: flex; flex-direction: column; align-items: stretch; gap: 5px; }
+.sidebar-divider { height: 1px; flex: none; background: var(--separator-inset); margin: 16px 10px; }
+.team {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 5px; padding: 0 12px 22px; position: relative;
+  font-size: 12px; line-height: var(--lh12); font-weight: 600; font-variant-numeric: tabular-nums;
+}
+.team small { font-size: 10px; line-height: var(--lh10); font-weight: 400; color: var(--text-secondary); position: relative; top: -0.5px; }
+
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--canvas); }
+.page-head { padding: 20px 24px 16px; flex: none; }
+.page-head h1 { margin: 0; font-size: 22px; line-height: var(--lh22); font-weight: 600; color: var(--text-primary); }
+/* The system UI PingFang (what SwiftUI falls back to) advances 0.952em at ≥20pt; browsers use the 1em
+   family. Tighten CJK titles by the same amount so glyph positions line up. */
+.cjk-tight { letter-spacing: -1.05px; }
+
+/* ---------- status bar (DSStatusBar) ---------- */
+.status-bar {
+  flex: none; display: flex; align-items: center; gap: 18px;
+  margin: 0 24px 16px; padding: 15px 18.5px 15px 18px; height: 74px;
+  background: var(--sidebar); border-radius: var(--radius-panel);
+}
+/* SwiftUI's strokeBorder draws inside the frame without moving the content: same here (no layout border). */
+.hairline { box-shadow: inset 0 0 0 1px var(--line); }
+.robot-status { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 170px; }
+.status-label { display: flex; align-items: center; gap: 7.5px; font-size: 14px; line-height: var(--lh14); font-weight: 600; }
+.tone-danger { color: var(--danger); }
+.tone-warning { color: var(--warning); }
+.tone-success { color: var(--success); }
+.tone-secondary { color: var(--text-secondary); }
+.tone-primary { color: var(--text-primary); }
+.status-items { display: flex; align-items: center; gap: 2px; margin-left: auto; }
+.status-item {
+  display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 4px 6px;
+  border: 0; border-radius: 6px; background: transparent;
+  font-size: 11px; line-height: var(--lh11); color: var(--text-secondary);
+}
+button.status-item:hover { background: var(--hover); }
+.status-item-icon { display: flex; align-items: center; justify-content: center; }
+.status-item-icon.on { color: var(--success); }
+.status-item-icon.off { color: var(--text-secondary); }
+.status-divider { width: 1px; height: 30px; flex: none; background: var(--separator); }
+.battery { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; }
+.battery-value.tone-secondary { color: var(--label-secondary); }
+
+/* ---------- page frame ---------- */
+.main-content { flex: 1 1 0; min-height: 0; overflow: auto; position: relative; }
+.main-divider { height: 1px; flex: none; background: var(--separator); }
+
+/* ---------- safety bar (SafetyControlBar) ---------- */
+.safety { flex: none; display: flex; flex-direction: column; align-items: stretch; gap: 12px; padding: 16px 24px; background: var(--sidebar); }
+.safety-row { display: flex; align-items: center; gap: 12px; }
+.safety-spacer { flex: 1 1 0; min-width: 8px; }
+.elapsed { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; min-width: 110px; }
+.elapsed .fs11, .elapsed-value { position: relative; top: -0.5px; }
+.elapsed-value { font-size: 15px; line-height: var(--lh15); font-weight: 600; font-variant-numeric: tabular-nums; }
+.safety-divider { width: 1px; height: 36px; flex: none; background: var(--separator); margin: 0 3px; }
+.safety-explain { display: flex; align-items: center; gap: 10px; font-size: 12px; line-height: var(--lh12); color: var(--text-secondary); }
+
+/* ---------- buttons ---------- */
+/* DSActionStyle: label in 12/medium, 11×5 padding, min height 30, 7px radius. */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 30px; padding: 5px 11px; flex: none;
+  border-radius: var(--radius-control); background: var(--button);
+  color: var(--text-primary); font-size: 12px; line-height: var(--lh12); font-weight: 500; white-space: nowrap;
+}
+.btn:not(.tinted) { box-shadow: inset 0 0 0 1px var(--line); }
+.btn:hover:not(:disabled) { background: var(--button-hover); }
+.btn:active:not(:disabled) { background: color-mix(in srgb, var(--text-primary) 12%, var(--button-hover)); }
+.btn:disabled { opacity: 0.4; }
+.btn.tinted { color: #fff; background: var(--accent); }
+.btn.tinted.success { background: var(--success); }
+.btn.tinted.danger { background: var(--danger); }
+
+/* Safety control: symbol 17/semibold + (title 14/semibold, hint 10/medium mono), label ≥ 92×34. */
+.control {
+  display: inline-flex; align-items: center; justify-content: flex-start; gap: 9px;
+  padding: 5px 11px; flex: none; border: 0; border-radius: var(--radius-control); min-width: 114px;
+  color: #fff; font-size: 12px; line-height: var(--lh12); font-weight: 500; text-align: left; white-space: nowrap;
+}
+.control:hover:not(:disabled) { filter: brightness(1); }
+.control:disabled { opacity: 0.4; }
+.control.success { background: var(--success); }
+.control:not(.success):not(.danger) { background: var(--button); color: var(--text-primary); box-shadow: inset 0 0 0 1px var(--line); }
+.control:not(.success):not(.danger):hover:not(:disabled) { background: var(--button-hover); }
+.control.danger { background: var(--danger); }
+.control-icon { display: flex; align-items: center; justify-content: center; flex: none; }
+.control-text { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; min-height: 34px; justify-content: center; }
+.control-title { font-size: 14px; line-height: var(--lh14); font-weight: 600; position: relative; top: -0.5px; }
+.control-hint.fs10 { top: 0; }
+.control-hint { font-family: var(--font-mono); font-size: 10px; line-height: 12px; font-weight: 500; position: relative; top: -0.5px; }
+
+/* ---------- shared text styles / small primitives ---------- */
+/* Font.callout is 12pt with a 16pt line box; .caption / .footnote are 10pt with 13pt. */
+.callout { font-size: 12px; line-height: 16px; }
+.footnote, .caption { font-size: 10px; line-height: var(--lh10); position: relative; top: -0.5px; }
+/* DSBadge: 11/medium label, 7×3 padding, 5pt radius, tint at 10 %. */
+.badge { display: inline-flex; align-items: center; gap: 8px; padding: 3px 7px; border-radius: 5px; font-size: 11px; line-height: var(--lh11); font-weight: 500; white-space: nowrap; }
+.badge .sym { width: 13px; height: 13px; } /* the 11pt symbols report a 14pt box; SwiftUI draws them at 13 */
+.badge.green, .badge.tone-success { color: var(--success); background: color-mix(in srgb, var(--success) 10%, transparent); }
+.badge.tone-warning { color: var(--warning); background: color-mix(in srgb, var(--warning) 10%, transparent); }
+.badge.tone-danger { color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); }
+.badge.tone-neutral { color: var(--text-secondary); background: color-mix(in srgb, var(--text-secondary) 10%, transparent); }
+.badge.secondary { color: var(--label-secondary); background: var(--badge-secondary-bg); }
+.with-symbol { display: inline-flex; align-items: center; gap: 8px; }
+.warning-text { color: var(--warning); }
+.panel-divider { height: 1px; background: var(--separator); flex: none; }
+/* DSTextFieldStyle: 13pt monospaced, 8×5 padding, min height 32, 6pt radius, focus ring when focused. */
+.text-field {
+  height: 32px; padding: 0 8px; border-radius: 6px; background: var(--button); color: var(--text-primary);
+  font-size: 13px; line-height: var(--lh13); box-shadow: inset 0 0 0 1px var(--line);
+}
+.text-field:focus { box-shadow: inset 0 0 0 1px var(--focus-ring); }
+.text-field::placeholder { color: var(--label-secondary); }
+.text-field:disabled { opacity: 0.5; }
+
+/* DSEmptyState: content centered inside min-height (the caller adds the 20pt padding to the min height). */
+.empty-state {
+  flex: 1 1 0; padding: 20px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+}
+.empty-icon { line-height: 0; color: var(--text-secondary); }
+.empty-title { font-size: 15px; line-height: var(--lh15); font-weight: 600; text-align: center; }
+.empty-detail { font-size: 12px; line-height: var(--lh12); text-align: center; white-space: pre-line; }
+
+/* Title + value row (RobotView.metricRow / macMetricRow): 12pt, baseline aligned, measured 15pt line box. */
+.metric-row { display: flex; align-items: baseline; gap: 16px; font-size: 12px; line-height: var(--lh12); }
+
+/* ---------- panels (DSPanel) ---------- */
+.panel {
+  display: flex; flex-direction: column; align-items: stretch; gap: 14px; padding: 16px;
+  background: var(--surface); border-radius: var(--radius-panel);
+  min-width: 0; box-shadow: inset 0 0 0 1px var(--line);
+}
+.panel-title-row { display: flex; align-items: center; gap: 12px; }
+.panel-title { margin: 0; font-size: 13px; line-height: var(--lh13); font-weight: 600; color: var(--text-primary); }
+.panel-subtitle { margin: 0; font-size: 12px; line-height: var(--lh12); color: var(--text-secondary); }
+.panel-heading { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.panel-heading + .panel-title-row { flex: 1 1 0; }
+
+/* ---------- segmented control (DSSegmentedControl) ----------
+   Track: 2pt padding, 1pt hairline, 30pt tall; labels 26pt tall, top-aligned, with a 1pt shadow above
+   (measured from the reference: border, shadow, 26pt label, 1pt track, border). */
+.seg {
+  display: flex; align-items: flex-start; gap: 2px; padding: 2px; min-height: 30px;
+  background: var(--segment-track); border-radius: 8px; box-shadow: inset 0 0 0 1px var(--line);
+}
+.seg > button {
+  flex: 1 1 0; min-width: 0; height: 26px; min-height: 26px; border: 0; border-radius: 5px; background: transparent; color: var(--text-primary);
+  font-size: 12px; line-height: var(--lh12); font-weight: 500; white-space: nowrap; display: flex; align-items: center; justify-content: center;
+}
+.seg > button:hover:not([aria-pressed="true"]) { background: color-mix(in srgb, var(--hover) 65%, transparent); }
+.seg > button[aria-pressed="true"] { background: var(--segment-selected); box-shadow: 0 -1px 1px rgba(0, 0, 0, 0.12); }
+.seg > button[aria-pressed="true"].tinted { background: var(--seg-color); color: #fff; }

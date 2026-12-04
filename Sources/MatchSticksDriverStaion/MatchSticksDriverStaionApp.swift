@@ -1,7 +1,11 @@
 import SwiftUI
 import DSCore
 
+// UI 干测试 bundle 有自己的 @main（main.swift）：编译时经 -DMATCHSTICKS_DS_UI_TEST_BUNDLE
+// 去掉这里的入口，RootView 才能被 UiReferenceSnapshots 直接使用。
+#if !MATCHSTICKS_DS_UI_TEST_BUNDLE
 @main
+#endif
 struct MatchSticksDriverStaionApp: App {
     @State private var model = DSModel()
     @State private var shortcuts = ShortcutManager()
@@ -66,7 +70,18 @@ struct RootView: View {
     let model: DSModel
     let updates: UpdateCenter
     let windowFlow: DriverStationWindowFlow
+
+    @State private var room = PracticeRoomState()
     @State private var selection: Page = .operation
+
+    /// 仅供 UI 基准截图工具（UiReferenceSnapshots）指定要渲染的页面；生产入口用默认值。
+    init(model: DSModel, updates: UpdateCenter, windowFlow: DriverStationWindowFlow, initialPage: Page = .operation) {
+        self.model = model
+        self.updates = updates
+        self.windowFlow = windowFlow
+        _selection = State(initialValue: initialPage)
+    }
+
     @State private var simProcess: Process?
     @State private var connectionDraft = ConnectionDraft()
     @Environment(\.openWindow) private var openWindow
@@ -74,9 +89,10 @@ struct RootView: View {
     @ObservedObject private var language = LanguageManager.shared
 
     enum Page: String, CaseIterable, Hashable {
-        case operation, setup, usb, mac, robot, camera, messages, permissions, settings
+        case operation, room, setup, usb, mac, robot, camera, messages, permissions, settings
         var title: String {
             switch self {
+            case .room: return tr("联机练习赛")
             case .operation: return tr("驾驶")
             case .setup: return tr("连接")
             case .usb: return tr("手柄")
@@ -90,6 +106,7 @@ struct RootView: View {
         }
         var symbol: String {
             switch self {
+            case .room: return "person.3"
             case .operation: return "steeringwheel"
             case .setup: return "network"
             case .usb: return "gamecontroller"
@@ -158,7 +175,7 @@ struct RootView: View {
         VStack(alignment: .leading, spacing: 0) {
             DriverStationBrandView(model: model)
                 .padding(.horizontal, 22).padding(.top, 46).padding(.bottom, 32)
-            navGroup(tr("操作"), pages: [.operation, .setup, .usb])
+            navGroup(tr("操作"), pages: [.operation, .room, .setup, .usb])
             navGroup(tr("监测"), pages: [.mac, .robot, .camera, .messages])
                 .padding(.top, 22)
             Spacer(minLength: 24)
@@ -191,7 +208,11 @@ struct RootView: View {
         Button { selection = page } label: {
             HStack(spacing: 10) {
                 Image(systemName: page.symbol).font(.system(size: 14)).frame(width: 20)
-                Text(page.title).font(.system(size: 12, weight: selection == page ? .semibold : .medium))
+                Text(page.title)
+                    .font(.system(size: 12, weight: selection == page ? .semibold : .medium))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
@@ -206,6 +227,7 @@ struct RootView: View {
 
     @ViewBuilder private var pageContent: some View {
         switch selection {
+        case .room: PracticeRoomView(room: room)
         case .operation: OperationView(model: model)
         case .setup: SetupView(model: model, simProcess: $simProcess, draft: connectionDraft)
         case .settings: SettingsView(model: model)

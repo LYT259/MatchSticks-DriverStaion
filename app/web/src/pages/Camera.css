@@ -1,0 +1,12 @@
+/* Camera page — port of CameraMockPanel. */
+.camera { gap: 16px; }
+.camera-body { display: flex; flex-direction: column; align-items: stretch; gap: 12px; }
+.camera-head { display: flex; align-items: center; gap: 10px; }
+/* Preview slot: 190pt tall, canvas fill, 8pt radius, 1pt line; the empty state is centered inside. */
+.camera-frame {
+  height: 190px; border-radius: 8px; background: var(--canvas); overflow: hidden; flex: none;
+  display: flex; align-items: stretch; box-shadow: inset 0 0 0 1px var(--line);
+}
+/* The empty state sits 12pt above the slot's centre in the reference (its 170pt min height overflows the 190pt slot). */
+.camera-frame .empty-state { padding-top: 20px; padding-bottom: 44px; }
+.camera-image { flex: 1 1 0; min-width: 0; object-fit: contain; padding: 8px; }

@@ -90,6 +90,24 @@ public func ds_core_heartbeat(_ ptr: OpaquePointer?) -> Int32 {
     bridge.heartbeat(); return 0
 }
 
+@_cdecl("ds_core_practice_start")
+public func ds_core_practice_start(_ ptr: OpaquePointer?, json: UnsafePointer<CChar>?) -> Int32 {
+    guard let bridge = bridge(ptr), let json else { return -1 }
+    return bridge.practiceStart(json: String(cString: json)) ? 0 : -2
+}
+
+@_cdecl("ds_core_practice_stop")
+public func ds_core_practice_stop(_ ptr: OpaquePointer?) -> Int32 {
+    guard let bridge = bridge(ptr) else { return -1 }
+    bridge.practiceStop(); return 0
+}
+
+/// 预设年份表 JSON（进程生命周期内有效，不释放）。
+@_cdecl("ds_core_practice_presets_json")
+public func ds_core_practice_presets_json() -> UnsafePointer<CChar> {
+    UnsafePointer(strdup(CoreBridge.practicePresetsJSON())!)
+}
+
 /// 返回本次状态 JSON（UTF-8，调用方 ds_core_free_string 释放）。
 @_cdecl("ds_core_poll_json")
 public func ds_core_poll_json(_ ptr: OpaquePointer?) -> UnsafeMutablePointer<CChar>? {

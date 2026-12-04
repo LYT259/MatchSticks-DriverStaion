@@ -37,6 +37,18 @@ func flightStickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
         }, "满行程露出的银色底板连续")
         check(bytes[434 * restored.bytesPerRow + 636 * 4] > 150,
               "拇指按键的黑色外圈只随握把出现一次")
+        let row = restored.bytesPerRow
+        let palmDeckIsContinuous = (799...837).allSatisfy { y in
+            (882...972).allSatisfy { x in
+                let pixel = y * row + x * 4
+                return bytes[pixel + 3] == 255 && (0..<3).allSatisfy { channel in
+                    let i = pixel + channel
+                    let nearby = (Int(bytes[i - 8 * row]) + Int(bytes[i + 8 * row])) / 2
+                    return abs(Int(bytes[i]) - nearby) <= 16
+                }
+            }
+        }
+        check(palmDeckIsContinuous, "掌托移开后，Logitech 字样右侧的银色底板没有残留弧线")
     } else {
         check(false, "飞行摇杆静态底座可从原图恢复")
     }

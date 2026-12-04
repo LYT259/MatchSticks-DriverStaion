@@ -1,0 +1,5 @@
+cpu 30 light
+chart.xyaxis.line 30 light
+cpu 12 regular
+thermometer.medium 30 light
+battery.75percent 12 regular

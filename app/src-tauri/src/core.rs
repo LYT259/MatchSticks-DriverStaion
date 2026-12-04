@@ -2,6 +2,7 @@
 //! status JSON → `core://status` event for the frontend.
 use crate::ffi::Core;
 use crate::input::Gamepads;
+use crate::test_screen;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -10,6 +11,8 @@ use std::time::Instant;
 #[derive(Default)]
 pub struct AppState {
     pub core: Mutex<Option<Core>>,
+    /// Team number of the last `core_configure`; the status JSON carries it for the sidebar's "TEAM n".
+    pub team: std::sync::atomic::AtomicI32,
 }
 
 /// Locks the state and makes sure a core exists. Errors: -1 lock poisoned, -2 core alloc failed.
@@ -31,7 +34,9 @@ pub fn core_hello() -> serde_json::Value {
 
 #[tauri::command]
 pub fn core_configure(state: State<'_, AppState>, team: i32, manual_ip: Option<String>, protocol_kind: i32) -> i32 {
-    with_core(&state, |c| c.configure(team, manual_ip.as_deref(), protocol_kind)).unwrap_or_else(|e| e)
+    let rc = with_core(&state, |c| c.configure(team, manual_ip.as_deref(), protocol_kind)).unwrap_or_else(|e| e);
+    if rc == 0 { state.team.store(team, std::sync::atomic::Ordering::Relaxed); }
+    rc
 }
 
 #[tauri::command]
@@ -56,6 +61,17 @@ pub fn core_request(state: State<'_, AppState>, reboot_roborio: bool, restart_co
     with_core(&state, |c| c.request(reboot_roborio, restart_code)).unwrap_or_else(|e| e)
 }
 
+#[tauri::command]
+pub fn core_practice_start(state: State<'_, AppState>, json: String) -> i32 {
+    with_core(&state, |c| c.practice_start(&json)).unwrap_or_else(|e| e)
+}
+
+#[tauri::command]
+pub fn core_practice_stop(state: State<'_, AppState>) -> i32 { with_core(&state, |c| c.practice_stop()).unwrap_or_else(|e| e) }
+
+#[tauri::command]
+pub fn core_practice_presets() -> String { Core::practice_presets_json().to_string() }
+
 /// One thread: reads gamepads, feeds the core, emits status. The core is idle until the UI
 /// configures and starts it, so the pump simply reports whatever the core has.
 pub fn spawn_pump(app: AppHandle) {
@@ -78,8 +94,11 @@ pub fn spawn_pump(app: AppHandle) {
                 }
             };
             if let Some(json) = status {
-                let payload = serde_json::from_str::<serde_json::Value>(&json)
+                let mut payload = serde_json::from_str::<serde_json::Value>(&json)
                     .unwrap_or_else(|_| serde_json::json!({ "error": "bad status json" }));
+                if let serde_json::Value::Object(map) = &mut payload {
+                    map.insert("team".into(), serde_json::json!(state.team.load(std::sync::atomic::Ordering::Relaxed)));
+                }
                 let _ = app.emit("core://status", payload);
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -159,5 +178,92 @@ pub fn spawn_smoke(app: AppHandle) {
         let _ = core.stop();
         eprintln!("MDS_SMOKE: {} (mode {mode})", if failed == 0 { "ALL PASS".to_string() } else { format!("{failed} FAILED") });
         std::process::exit(if failed == 0 { 0 } else { 1 });
+    }).ok();
+}
+
+/// Pixel-parity capture mode (`MDS_REFERENCE=<outDir>`): borderless window pinned at the target display
+/// (built-in when online, primary in clamshell mode); for every page × state × appearance drive the front end and hand the frame to
+/// scripts/ui-reference-capture.sh, which screenshots the window (`screencapture -l`, so overlapping windows
+/// do not matter). Handshake per frame: app writes `.ready-<name>`, script writes `.captured-<name>`.
+/// The window number goes to `<outDir>/.window-id`; `<outDir>/.done` marks the end. Compare against
+/// `test-ui.sh --ui-reference` output with the same file names.
+pub fn spawn_reference(app: AppHandle) {
+    let Ok(out_dir) = std::env::var("MDS_REFERENCE") else { return };
+    std::thread::Builder::new().name("ds-reference".into()).spawn(move || {
+        use tauri::{Manager, Theme};
+        let Some(window) = app.get_webview_window("main") else { eprintln!("MDS_REFERENCE: no main window"); std::process::exit(2) };
+        let _ = window.set_decorations(false);
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_size(tauri::LogicalSize::new(1100.0, 720.0));
+        let _ = window.show();
+        let _ = window.set_focus();
+        let window_for_task = window.clone();
+        let (screen_tx, screen_rx) = std::sync::mpsc::channel();
+        let placement = (|| -> Result<String, String> {
+            window.app_handle().run_on_main_thread(move || {
+                let _ = screen_tx.send(test_screen::place_and_verify(&window_for_task));
+            }).map_err(|error| error.to_string())?;
+            screen_rx.recv().map_err(|error| error.to_string())?
+        })();
+        let screen_log = placement.unwrap_or_else(|error| {
+            eprintln!("MDS_REFERENCE: {error}");
+            std::process::exit(1);
+        });
+        eprintln!("{screen_log}");
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::{c_char, c_void, CString};
+            extern "C" {
+                fn sel_registerName(name: *const c_char) -> *const c_void;
+                fn objc_msgSend(receiver: *mut c_void, sel: *const c_void) -> i64;
+            }
+            if let Ok(ns_window) = window.ns_window() {
+                let selector = CString::new("windowNumber").expect("static selector");
+                let number = unsafe { objc_msgSend(ns_window, sel_registerName(selector.as_ptr())) };
+                let _ = std::fs::write(std::path::Path::new(&out_dir).join(".window-id"), number.to_string());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        // The app icon follows the real system appearance (not the theme override below): read it before overriding.
+        let system = window.theme().map(|t| if t == Theme::Dark { "dark" } else { "light" }).unwrap_or("light");
+        // Reload with ?reference=1 so the front end mounts in reference mode (dev and bundled URLs alike).
+        let _ = window.eval(&format!("window.location.href = window.location.origin + window.location.pathname + '?reference=1&system={system}'"));
+        std::thread::sleep(Duration::from_millis(2500));
+        let pages = ["operation", "setup", "joysticks", "mac", "robot", "camera", "messages", "permissions", "settings"];
+        let states = ["disconnected", "connected", "enabled", "estop", "practice"];
+        let mut captured = 0usize;
+        for state in states {
+            for page in pages {
+                for (appearance, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+                    // MDS_REFERENCE_FILTER=<name prefix>: capture a subset while iterating on one page.
+                    let name = format!("{page}-{state}-{appearance}");
+                    // "<prefix>" matches from the start; "-<suffix>" matches from the end (e.g. all pages of one state).
+                    if let Ok(filter) = std::env::var("MDS_REFERENCE_FILTER") {
+                        let suffix = filter.strip_prefix('-').unwrap_or("");
+                        if !name.starts_with(&filter) && (suffix.is_empty() || !name.ends_with(suffix)) { continue; }
+                    }
+                    let _ = window.set_theme(Some(theme));
+                    let _ = window.eval(&format!("window.__msdsReference && window.__msdsReference.render('{page}', '{state}')"));
+                    std::thread::sleep(Duration::from_millis(450));
+                    let out = std::path::Path::new(&out_dir);
+                    // The capture itself is done by scripts/ui-reference-capture.sh (this process has no Screen
+                    // Recording entitlement, so `screencapture -l` from here would return black): announce the frame,
+                    // then wait for the script's acknowledgement.
+                    let ready = out.join(format!(".ready-{name}"));
+                    let done = out.join(format!(".captured-{name}"));
+                    let _ = std::fs::write(&ready, b"");
+                    let mut acknowledged = false;
+                    for _ in 0..300 {
+                        if done.exists() { acknowledged = true; break; }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if acknowledged { captured += 1; }
+                    let _ = std::fs::remove_file(&ready);
+                }
+            }
+        }
+        eprintln!("MDS_REFERENCE: captured {captured} images → {out_dir}");
+        let _ = std::fs::write(std::path::Path::new(&out_dir).join(".done"), format!("{captured}\n"));
+        std::process::exit(0);
     }).ok();
 }

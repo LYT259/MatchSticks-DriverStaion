@@ -51,6 +51,21 @@ public final class CoreBridge: @unchecked Sendable {
         public var canTxFullCount: UInt32?
         public var robot: [String: Bool] = [:]
         public var opModes: [[String: String]] = []
+        public var joystickCount = 0
+        public struct Practice: Codable {
+            public var active = false
+            public var phase = "idle"
+            public var phaseName = ""
+            public var remaining: Double = 0
+            public var progress: Double = 0
+        }
+        public struct Event: Codable {
+            public var seq: UInt64
+            public var kind: String
+            public var value: String
+        }
+        public var practice = Practice()
+        public var events: [Event] = []
         public var logs: [String] = []
         public var logSeq: UInt64 = 0
     }
@@ -63,11 +78,17 @@ public final class CoreBridge: @unchecked Sendable {
     private var status = Status()
     private var logRing: [String] = []
     private let logLimit = 200
+    private var sequencer = PracticeSequencer()
+    private var practiceLastTick: Date?
+    private var eventSeq: UInt64 = 0
+    private var eventRing: [Status.Event] = []
+    private let eventLimit = 50
 
     public init() {
         client.snapshotProvider = { [weak self] in self?.currentSnapshot() ?? DSClient.Snapshot() }
         client.heartbeatAge = { [weak self] in self?.heartbeatAge() ?? 0 }
         client.eventHandler = { [weak self] event in self?.handle(event) }
+        client.tickHook = { [weak self] _, _ in self?.practiceTick() }
     }
 
     // MARK: - 输入
@@ -163,6 +184,120 @@ public final class CoreBridge: @unchecked Sendable {
         return true
     }
 
+    // MARK: - 练习赛（PracticeSequencer 由控制环 tick 推进；事件经状态 JSON 的 events 环交给 UI 放音效 / 显示）
+
+    public struct PracticeConfig: Decodable {
+        public var autoTime: Double
+        public var teleopTime: Double
+        public var delayTime: Double
+        public var startDelay: Double?
+        public var transitionShift: Double?
+        public var allianceShift: Double?
+        public var endgame: Double?
+        public var warningTime: Double?
+    }
+
+    /// 预设年份表（PracticeTimingPreset.all）。
+    public static func practicePresetsJSON() -> String {
+        struct Preset: Codable { var year: Int; var autoTime: Double; var teleopTime: Double; var teleopDelay: Double; var endgameWarningTime: Double? }
+        let presets = PracticeTimingPreset.all.map { Preset(year: $0.year, autoTime: $0.autoTime, teleopTime: $0.teleopTime, teleopDelay: $0.teleopDelay, endgameWarningTime: $0.endgameWarningTime) }
+        let data = (try? JSONEncoder().encode(presets)) ?? Data("[]".utf8)
+        return String(data: data, encoding: .utf8) ?? "[]"
+    }
+
+    @discardableResult
+    public func practiceStart(json: String) -> Bool {
+        guard let data = json.data(using: .utf8),
+              let cfg = try? JSONDecoder().decode(PracticeConfig.self, from: data) else { return false }
+        lock.lock()
+        guard !sequencer.phase.isActive else { lock.unlock(); return false }
+        let breakdown: PracticeSequencer.TeleopBreakdown? = (cfg.transitionShift != nil && cfg.allianceShift != nil && cfg.endgame != nil)
+            ? .init(transitionShift: cfg.transitionShift ?? 0, allianceShift: cfg.allianceShift ?? 0, endgame: cfg.endgame ?? 0)
+            : nil
+        let config = PracticeSequencer.Config(
+            autoTime: cfg.autoTime, teleopTime: cfg.teleopTime, delayTime: cfg.delayTime,
+            startDelay: cfg.startDelay, teleopBreakdown: breakdown, teleopWarningTime: cfg.warningTime)
+        sequencer = PracticeSequencer(config: config)
+        practiceLastTick = Date()
+        status.practice.active = true
+        let events = sequencer.start()
+        applyPracticeEvents(events)
+        lock.unlock()
+        return true
+    }
+
+    public func practiceStop() {
+        lock.lock()
+        let events = sequencer.abort()
+        applyPracticeEvents(events)
+        lock.unlock()
+    }
+
+    private func practiceTick() {
+        lock.lock(); defer { lock.unlock() }
+        guard sequencer.phase.isActive else { practiceLastTick = nil; return }
+        let now = Date()
+        let dt = practiceLastTick.map { max(0, now.timeIntervalSince($0)) } ?? 0
+        practiceLastTick = now
+        let events = sequencer.tick(dt)
+        applyPracticeEvents(events)
+    }
+
+    /// 与 DSModel.applyPracticeEvents 同语义：切模式、使能 / 失能、音效与倒计时事件、结束 / 中止。
+    private func applyPracticeEvents(_ events: [PracticeSequencer.Event]) {
+        for event in events {
+            switch event {
+            case .entered(let phase):
+                let previous = status.practice.phase
+                switch phase {
+                case .autonomous: snapshot.control.mode = .autonomous
+                case .teleoperated, .transitionShift, .allianceShift1, .allianceShift2, .allianceShift3, .allianceShift4, .endgame:
+                    snapshot.control.mode = .teleoperated
+                default: break
+                }
+                if previous == "autonomous" && phase == .teleoperated { pushEvent("sound", "autoEnd") }
+                switch phase {
+                case .autonomous: pushEvent("sound", "matchStart")
+                case .delayBeforeTeleop: pushEvent("sound", "autoEnd")
+                case .teleoperated, .transitionShift: pushEvent("sound", "teleopStart")
+                case .allianceShift1, .allianceShift2, .allianceShift3, .allianceShift4: pushEvent("sound", "allianceShift")
+                case .endgame: pushEvent("sound", "endgame")
+                default: break
+                }
+                status.practice.phase = String(describing: phase)
+                status.practice.phaseName = phase.displayName
+                if phase.isActive { appendLog("Practice → \(phase.displayName)") }
+            case .countdown(let cue):
+                pushEvent("countdown", cue.rawValue)
+            case .enable:
+                let gate = SafetyGate.State(commConnected: status.commState == "connected", watchdogHealthy: !status.watchdogTripped,
+                                            estopEngaged: estopLatched, currentlyEnabled: snapshot.control.enabled)
+                if SafetyGate.canEnableNow(gate) { snapshot.control.enabled = true; status.enableRefused = nil }
+                else { appendLog("Practice enable refused: \(status.enableRefused ?? "gate closed")") }
+            case .disable:
+                snapshot.control.enabled = false
+            case .finished:
+                if status.practice.phase != "finished" { pushEvent("sound", "matchEnd") }
+                status.practice.phase = "finished"; status.practice.phaseName = PracticeSequencer.Phase.finished.displayName
+                status.practice.active = false
+                appendLog("Practice finished")
+            case .endgameWarning:
+                pushEvent("sound", "endgame")
+            case .aborted:
+                status.practice.phase = "finished"; status.practice.phaseName = PracticeSequencer.Phase.finished.displayName
+                status.practice.active = false
+                pushEvent("sound", "matchStopped")
+                appendLog("A-STOP: Practice aborted")
+            }
+        }
+    }
+
+    private func pushEvent(_ kind: String, _ value: String) {
+        eventSeq &+= 1
+        eventRing.append(Status.Event(seq: eventSeq, kind: kind, value: value))
+        if eventRing.count > eventLimit { eventRing.removeFirst(eventRing.count - eventLimit) }
+    }
+
     /// UI 心跳打点。
     public func heartbeat() {
         lock.lock(); heartbeatAt = Date(); lock.unlock()
@@ -178,6 +313,13 @@ public final class CoreBridge: @unchecked Sendable {
         current.estopLatched = estopLatched
         current.mode = Int(snapshot.control.mode.rawValue)
         current.alliance = Int(snapshot.alliance.rawValue)
+        current.joystickCount = snapshot.joysticks.count
+        current.practice.remaining = max(0, sequencer.remaining)
+        // 与 DSModel.practiceDisplay 同口径：进度条表示当前阶段内的进度。
+        let phaseDuration = sequencer.phaseDuration
+        current.practice.progress = sequencer.phase.isActive && phaseDuration > 0
+            ? min(1, max(0, 1 - sequencer.remaining / phaseDuration)) : 0
+        current.events = eventRing
         let encoder = JSONEncoder()
         guard let data = try? encoder.encode(current), let text = String(data: data, encoding: .utf8) else {
             return "{}"
