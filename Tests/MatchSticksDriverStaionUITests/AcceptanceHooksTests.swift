@@ -1,7 +1,7 @@
 import AppKit
 import DSCore
 
-// MARK: 验收钩子：声音照常播放但音量为 0；测试窗口只落内建屏
+// MARK: 验收钩子：声音照常播放但音量为 0；测试窗口落内建屏，合盖时落主显示器（2026-11-30 规则）
 
 @MainActor
 private func packagedSound(_ name: String) -> NSSound? {
@@ -66,21 +66,40 @@ func windowScreenPolicyTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     check(WindowScreenPolicy.targetScreen(environment: [:]) == nil, "未设钩子：不改窗口位置（正常启动零变化）")
     check(WindowScreenPolicy.targetScreen(environment: ["MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN": "primary"]) == nil,
           "未知取值不生效")
-    check(WindowScreenPolicy.targetScreen(environment: builtin, screens: externalOnly) == nil,
-          "钩子开启但没有内建屏（合盖外接模式）：不猜、返回 nil")
     if let builtinScreen {
         check(WindowScreenPolicy.targetScreen(environment: builtin) === builtinScreen, "钩子解析到内建屏")
+        check(WindowScreenPolicy.placement(environment: builtin) == .builtIn, "有内建屏时按内建屏放置")
         check(WindowScreenPolicy.targetScreen(environment: ["GHDS_WINDOW_SCREEN": "builtin"]) === builtinScreen,
               "旧前缀别名同样生效")
     } else {
-        check(false, "本机应有内建屏可供放置窗口（合盖外接模式需在对话里说明）")
+        check(WindowScreenPolicy.placement(environment: builtin, screens: externalOnly) == .primaryWhileClamshell,
+              "合盖外接（本机当前没有内建屏）：按主显示器放置")
     }
+    // 规则（2026-11-30）：合盖、探测不到内建屏时退到主显示器（列表首项），不再返回 nil。
+    if let primary = externalOnly.first {
+        check(WindowScreenPolicy.targetScreen(environment: builtin, screens: externalOnly) === primary,
+              "钩子开启但没有内建屏（合盖外接）：退到列表首项（主显示器）")
+        check(WindowScreenPolicy.placement(environment: builtin, screens: externalOnly) == .primaryWhileClamshell,
+              "合盖回退的放置方式标记为主显示器")
+        // 只给外接屏时，即使其中一块被命名为别的，也不会被当成内建屏。
+        check(WindowScreenPolicy.isBuiltIn(primary) == false, "外接屏不被误判为内建屏")
+    }
+    check(WindowScreenPolicy.targetScreen(environment: builtin, screens: []) == nil,
+          "一块屏幕都没有时才返回 nil")
+    check(WindowScreenPolicy.logLine(.builtIn, screen: builtinScreen ?? NSScreen.screens[0],
+                                     target: NSRect(x: 1920, y: 108, width: 1180, height: 820))
+              .hasPrefix("测试窗口已放到内建屏："),
+          "内建屏放置的日志行以「测试窗口已放到内建屏」开头")
+    check(WindowScreenPolicy.logLine(.primaryWhileClamshell, screen: NSScreen.screens[0],
+                                     target: NSRect(x: 370, y: 130, width: 1180, height: 820))
+              .hasPrefix("测试窗口已放到主显示器（合盖外接，未探测到内建屏）："),
+          "合盖回退的日志行写明是主显示器、合盖外接")
 
     // 纯几何：任意窗口尺寸都完整落在 visibleFrame 内并居中
     let visible = NSRect(x: 1920, y: 25, width: 1512, height: 930)
     let fitted = WindowScreenPolicy.centeredFrame(windowSize: NSSize(width: 1180, height: 820), in: visible)
-    check(visible.contains(fitted), "主窗默认尺寸整体落在内建屏可见区内")
-    check(fitted.midX == visible.midX && fitted.midY == visible.midY, "窗口在内建屏可见区居中")
+    check(visible.contains(fitted), "主窗默认尺寸整体落在目标屏可见区内")
+    check(fitted.midX == visible.midX && fitted.midY == visible.midY, "窗口在目标屏可见区居中")
     check(fitted.size == NSSize(width: 1180, height: 820), "放得下时不改窗口尺寸")
     let oversized = WindowScreenPolicy.centeredFrame(windowSize: NSSize(width: 4000, height: 3000), in: visible)
     check(visible.contains(oversized), "比屏幕还大的窗口被夹到可见区内")
@@ -88,7 +107,12 @@ func windowScreenPolicyTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     check(negative.contains(WindowScreenPolicy.centeredFrame(windowSize: NSSize(width: 200, height: 100), in: negative)),
           "负坐标屏幕同样成立")
 
-    guard let builtinScreen else { return }
+    // 真实窗口：内建屏在线就落内建屏；合盖就落主显示器。两种情况下钩子都必须把窗口放好。
+    guard let target = WindowScreenPolicy.targetScreen(environment: builtin) else {
+        check(false, "钩子开启时总能解析到一块目标屏（内建屏或合盖时的主显示器）")
+        return
+    }
+    let expectedPlacement: WindowScreenPolicy.Placement = builtinScreen == nil ? .primaryWhileClamshell : .builtIn
     let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 480, height: 320),
                           styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
@@ -97,8 +121,12 @@ func windowScreenPolicyTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     check(WindowScreenPolicy.place(window, environment: [:]) == nil && window.frame.origin == origin,
           "未设钩子：place 为空操作")
     let placed = WindowScreenPolicy.place(window, environment: builtin)
-    check(placed != nil && builtinScreen.visibleFrame.contains(window.frame), "设了钩子：离屏窗口被放进内建屏可见区")
+    check(placed != nil && target.visibleFrame.contains(window.frame),
+          "设了钩子：离屏窗口被放进目标屏（\(target.localizedName)）可见区")
     check(window.frame.size == sizeBefore, "放置只改位置，不改窗口尺寸（含标题栏的 frame 尺寸前后一致）")
-    check(WindowScreenPolicy.preferredScreen(for: window) === builtinScreen, "Mini 贴底优先内建屏")
+    check(WindowScreenPolicy.placement(environment: builtin) == expectedPlacement,
+          "本机当前按\(expectedPlacement == .builtIn ? "内建屏" : "合盖回退（主显示器）")放置")
+    check(WindowScreenPolicy.preferredScreen(for: window) === target,
+          "Mini 贴底优先同一块目标屏（内建屏，或合盖时的主显示器）")
     window.close()
 }

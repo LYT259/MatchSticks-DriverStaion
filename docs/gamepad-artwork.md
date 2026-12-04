@@ -41,3 +41,5 @@ Xbox 图片做过边缘白底透明化与透明边界裁切，再用 `scripts/cl
 按下高亮画在键面上，不画标定框。各款键形存放在 `GamepadKeyShapes.swift`，坐标是素材像素，由 `scripts/calibrate-gamepad-keys.swift` 从图片里量出来（漫水找键面、沿暗缝描轮廓、按亮度的低谷找扳机接缝）；`swift scripts/calibrate-gamepad-keys.swift --review <目录>` 会把量出的键形叠画到素材上，供人眼核对。方向键四个方向各占一块、互不重叠；Xbox 扳机只亮正面可见的弧面，由素材的透明通道裁掉被壳体挡住的部分。没有键形的外观退回标定框。`GamepadKeyFeedbackTests` 固定键形的几何位置与实际渲染，`ArtworkIntegrityTests` 固定 Xbox 外轮廓的清理结果。
 
 摇杆帽使用独立 `leftStickCap` / `rightStickCap` 区域。可移动行程逐款由「井区域与帽区域之差」计算，不手写统一行程；`GamepadArtworkTests` 对 aspect-fit 留白、零值回中、超量程钳制和系列资源映射做回归。
+
+Extreme 3D Pro 的握把、掌托和扳机根据原厂俯视与侧视照片建模。俯仰和横滚共用座圈中心，按圆形行程限制到 17°。Z 轴绕底座杆轴扭转，最大显示角为 22°。角度用于可视化，输入值沿用原有映射。

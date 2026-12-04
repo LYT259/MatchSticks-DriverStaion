@@ -133,7 +133,9 @@ pub fn spawn_smoke(app: AppHandle) {
             }
             s
         };
-        check(core.configure(0, Some("127.0.0.1"), 0) == 0, "configure".into());
+        // MDS_SMOKE_HOST 指向模拟器所在主机（默认本机；从 Windows 虚拟机测 Mac 上的模拟器时填 Mac 的 IP）。
+        let host = std::env::var("MDS_SMOKE_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+        check(core.configure(0, Some(&host), 0) == 0, format!("configure host={host}"));
         check(core.start() == 0, "start".into());
         status = pump(8.0, &|s| s["commState"] == "connected" || (mode == "core" && s["commState"] == "searching"));
         let connected = status["commState"] == "connected";
@@ -151,7 +153,7 @@ pub fn spawn_smoke(app: AppHandle) {
             check(status["enabled"] == false && status["enableRefused"] == "not connected", format!("enable refused: {}", status["enableRefused"]));
         }
         check(core.set_control(false, true, 0, 0) == 0, "estop command".into());
-        if !connected { status = pump(2.0, &|s| s["estopLatched"] == true); }
+        status = pump(2.0, &|s| s["estopLatched"] == true);
         check(status["estopLatched"] == true, "estop latched on DS".into());
         if connected {
             status = pump(3.0, &|s| s["robot"]["estop"] == true);
@@ -165,6 +167,12 @@ pub fn spawn_smoke(app: AppHandle) {
         } else {
             status = pump(2.0, &|s| s["estopLatched"] == false);
             check(status["estopLatched"] == false, "estop cleared on DS".into());
+        }
+        if failed > 0 {
+            eprintln!("MDS_SMOKE: core logs:");
+            for line in status["logs"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>()).unwrap_or_default() {
+                eprintln!("  {line}");
+            }
         }
         let _ = core.stop();
         eprintln!("MDS_SMOKE: {} (mode {mode})", if failed == 0 { "ALL PASS".to_string() } else { format!("{failed} FAILED") });

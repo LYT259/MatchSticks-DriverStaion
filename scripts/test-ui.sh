@@ -95,6 +95,7 @@ swiftc -parse-as-library -swift-version 5 \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ThumbstickMotion.swift \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ThumbstickSceneView.swift \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ArtworkContour.swift \
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/FlightGripSurface.swift \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/FlightStickSceneView.swift \
   Sources/MatchSticksDriverStaion/Views/OperationView.swift \
   Sources/MatchSticksDriverStaion/Views/PracticeTimingEditor.swift \
@@ -124,6 +125,7 @@ swiftc -parse-as-library -swift-version 5 \
   Tests/MatchSticksDriverStaionUITests/GamepadKeyFeedbackTests.swift \
   Tests/MatchSticksDriverStaionUITests/ThumbstickMotionTests.swift \
   Tests/MatchSticksDriverStaionUITests/ThumbstickSceneTests.swift \
+  Tests/MatchSticksDriverStaionUITests/FlightGripSurfaceTests.swift \
   Tests/MatchSticksDriverStaionUITests/FlightStickSceneTests.swift \
   Tests/MatchSticksDriverStaionUITests/DirewolfArtworkTests.swift \
   Tests/MatchSticksDriverStaionUITests/ArtworkIntegrityTests.swift \
