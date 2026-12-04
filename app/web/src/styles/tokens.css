@@ -1,0 +1,113 @@
+/* Design tokens — one-to-one port of DSTheme (Sources/MatchSticksDriverStaion/Views/DSStyle.swift).
+   Light values in :root, dark values under prefers-color-scheme (WKWebView follows the window appearance). */
+:root {
+  /* Pinned (not "light dark"): WebKit picks native control colors from the system appearance otherwise. */
+  color-scheme: light;
+  --canvas: #f4f4f6;
+  --surface: #ffffff;
+  --sidebar: #f1f1f3;
+  --card: #f5f5f7;
+  --button: #ffffff;
+  --button-hover: #f3f3f6;
+  --hover: #e6e6eb;
+  --line: #dedee3;
+  --text-primary: #232327;
+  --text-secondary: #68686f;
+  --accent: #007aff;
+  --accent-dim: rgba(0, 122, 255, 0.10);
+  --segment-track: #e8e8ed;
+  --segment-selected: #ffffff;
+  --focus-ring: #006cdb;
+  --success: #34c759;
+  --warning: #ff9500;
+  --danger: #ff3b30;
+  --alliance-blue: var(--accent);
+  --alliance-red: var(--danger);
+  /* AppKit separatorColor (Divider) */
+  --separator: #ceced1;
+  --separator-inset: #ccccce;
+  --label-secondary: #79797a;
+  --badge-secondary-bg: rgba(0, 0, 0, 0.05);
+  /* macOS linear ProgressView (small) */
+  --progress-track: #f0f0f0;
+  --progress-line: #dfdfdf;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+  color-scheme: dark;
+  --canvas: #19191b;
+  --surface: #232326;
+  --sidebar: #212124;
+  --card: #2b2b2f;
+  --button: #323237;
+  --button-hover: #3c3c42;
+  --hover: #303035;
+  --line: #37373b;
+  --text-primary: #ededf0;
+  --text-secondary: #a1a1aa;
+  --accent: #0a84ff;
+  --accent-dim: rgba(10, 132, 255, 0.18);
+  --segment-track: #19191c;
+  --segment-selected: #45454b;
+  --focus-ring: #64acff;
+  --success: #30d158;
+  --warning: #ff9f0a;
+  --danger: #ff453a;
+  --separator: #3f3f41;
+  --separator-inset: #464649;
+  --label-secondary: #9b9b9c;
+  --badge-secondary-bg: rgba(255, 255, 255, 0.055);
+  --progress-track: #3a3a3c;
+  --progress-line: #2e2e30;
+  }
+}
+
+/* Typography: 13px base like the SwiftUI app. Line heights are SwiftUI's for each point size. */
+:root {
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", Roboto, "Helvetica Neue", Arial, "Noto Sans CJK SC", sans-serif;
+  --font-rounded: ui-rounded, -apple-system, BlinkMacSystemFont, "SF Pro Rounded", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", Roboto, "Noto Sans CJK SC", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "Microsoft YaHei UI", "Noto Sans Mono CJK SC", monospace;
+  --lh10: 13px;
+  --lh11: 14px;
+  --lh12: 15px;
+  --lh13: 16px;
+  --lh14: 17px;
+  --lh15: 18px;
+  --lh16: 20px;
+  --lh17: 21px;
+  --lh19: 23px;
+  --lh20: 25px;
+  --lh22: 26px;
+  --radius-panel: 10px;
+  --radius-control: 7px;
+}
+
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; margin: 0; }
+body {
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: var(--lh13);
+  color: var(--text-primary);
+  background: var(--canvas);
+  /* No -webkit-font-smoothing override: the default matches SwiftUI's text rasterization pixel for pixel. */
+  -webkit-user-select: none;
+  user-select: none;
+  overflow: hidden;
+}
+/* Native control appearance is off everywhere: every control is drawn by the ported styles (SwiftUI has no bezels/shadows here). */
+button, input, select, textarea { font: inherit; color: inherit; margin: 0; border: 0; -webkit-appearance: none; appearance: none; }
+/* macOS buttons keep the arrow cursor, like SwiftUI's plain / custom button styles. */
+button { cursor: default; border: 0; padding: 0; }
+:focus { outline: none; }
+.sym {
+  display: inline-block;
+  flex: none;
+  background-color: currentColor;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+}

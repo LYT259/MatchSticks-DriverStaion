@@ -18,6 +18,8 @@ export interface RobotFlags {
 }
 
 export interface CoreStatus {
+  /** Team number passed to the last configure (0 = none); the sidebar shows it as "TEAM n". */
+  team: number;
   commState: CommState;
   host: string | null;
   enabled: boolean;
@@ -42,8 +44,20 @@ export interface CoreStatus {
   canTxFullCount: number | null;
   robot: RobotFlags;
   opModes: Record<string, string>[];
+  joystickCount: number;
+  practice: { active: boolean; phase: string; phaseName: string; remaining: number; progress: number };
+  events: { seq: number; kind: string; value: string }[];
   logs: string[];
   logSeq: number;
+}
+
+export interface PracticeConfig {
+  autoTime: number; teleopTime: number; delayTime: number;
+  startDelay?: number; transitionShift?: number; allianceShift?: number; endgame?: number; warningTime?: number;
+}
+
+export interface PracticePreset {
+  year: number; autoTime: number; teleopTime: number; teleopDelay: number; endgameWarningTime: number | null;
 }
 
 export const core = {
@@ -51,9 +65,14 @@ export const core = {
     invoke<number>("core_configure", { team, manualIp, protocolKind }),
   start: () => invoke<number>("core_start"),
   stop: () => invoke<number>("core_stop"),
+  refresh: () => invoke<number>("core_refresh"),
   setControl: (enabled: boolean, estop: boolean, mode: number, alliance: number) =>
     invoke<number>("core_set_control", { enabled, estop, mode, alliance }),
   clearEstop: () => invoke<number>("core_clear_estop"),
+  /** Starts the practice sequencer; `config` matches CoreBridge.PracticeConfig (seconds). */
+  practiceStart: (config: PracticeConfig) => invoke<number>("core_practice_start", { json: JSON.stringify(config) }),
+  practiceStop: () => invoke<number>("core_practice_stop"),
+  practicePresets: () => invoke<PracticePreset[]>("core_practice_presets"),
   request: (rebootRoboRIO: boolean, restartCode: boolean) =>
     invoke<number>("core_request", { rebootRoboRIO, restartCode }),
   onStatus: (handler: (status: CoreStatus) => void) =>

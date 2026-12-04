@@ -1,0 +1,9 @@
+/* Connection page — port of SetupView. */
+.setup-status-row { display: flex; align-items: center; gap: 10px; }
+.setup-field { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+/* The reference stacks this group 13pt under the first field (SwiftUI rounds the label frame to 15.5). */
+.setup-field.radio { margin-top: -1px; }
+.setup-actions { display: flex; align-items: center; gap: 12px; }
+.setup-sim-row { display: flex; align-items: center; gap: 16px; }
+.sim-icon { width: 44px; flex: none; display: flex; justify-content: center; color: var(--text-secondary); line-height: 0; }
+.setup-footnote { padding: 0 4px; display: flex; }

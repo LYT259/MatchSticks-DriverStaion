@@ -1,0 +1,9 @@
+magnifyingglass 12 regular
+xmark.circle.fill 12 regular
+pause 12 medium
+arrow.down.to.line 12 medium
+trash 12 medium
+text.alignleft 30 light
+checkmark.circle 30 light
+xmark.octagon.fill 18 regular
+exclamationmark.triangle.fill 18 regular
