@@ -20,6 +20,10 @@ fileprivate final class FocusTestProbe: NSObject, NSTextFieldDelegate {
 @main
 struct UIStateTests {
     @MainActor static func main() {
+        guard SoundOutputMute.isMuted() else {
+            print("UIStateTests: 测试必须静音；请设置 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1")
+            exit(2)
+        }
         var checks = 0
         var failures: [String] = []
         func check(_ condition: @autoclosure () -> Bool, _ name: String) {
