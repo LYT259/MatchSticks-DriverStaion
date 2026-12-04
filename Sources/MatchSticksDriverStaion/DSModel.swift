@@ -211,6 +211,13 @@ final class DSModel {
         guard inet_pton(AF_INET, address, &addr) == 1 else { return false }
         return UInt32(bigEndian: addr.s_addr) >> 24 == 127
     }
+
+    static func e2eQuitProbeDelay(environment: [String: String], autoSim: Bool, host: String) -> TimeInterval? {
+        guard autoSim, isLoopbackIPv4(host),
+              let raw = DSEnvironment.currentString("E2E_QUIT_PROBE", environment: environment),
+              let seconds = Double(raw), seconds.isFinite, seconds > 2, seconds <= 120 else { return nil }
+        return seconds
+    }
     var radioReachable = false
     var opModes: [MRCOpModeInfo] = []
     var selectedOpModeHash: UInt64 = 0
@@ -681,6 +688,7 @@ final class DSModel {
         installTimers()
         networkMonitor.start()
         macStatusSampler.start()
+        installLifecycleObservers()
         startSessionRecording()
         GamepadInputManager.shared.onDevicesChanged = { [weak self] in
             Task { @MainActor in self?.rescanJoysticks() }
@@ -785,6 +793,7 @@ final class DSModel {
     /// 机器人重搜动作：默认走真实 DSClient.refreshConnection()；测试注入记录闭包。
     var robotConnectionRefresher: (() -> Void)?
     var requestPulseSenderForTest: ((RequestWord) -> Void)?
+    var synchronousDisableSenderForTest: (() -> Void)?
 
     /// 手动刷新机器人连接（迷你驾驶台刷新按钮）：未连接时执行真重搜
     /// （清 mDNS 解析节流/缓存、重建发送候选）；已连接时拒绝——不打断活跃控制链路
@@ -1167,7 +1176,8 @@ final class DSModel {
         setEnabled(on, soundSource: .operatorAction)
     }
 
-    private func setEnabled(_ on: Bool, soundSource: EnableSoundSource) {
+    private func setEnabled(_ on: Bool, soundSource: EnableSoundSource,
+                            endContext: (reason: SessionEndReason, detail: String)? = nil) {
         // 重复失能在 Practice 延迟阶段仍须中止计时器；其他重复指令保持幂等。
         if on == enabled {
             if !on && soundSource == .operatorAction && practiceActive { aStop() }
@@ -1194,9 +1204,9 @@ final class DSModel {
         if on {
             sessionBeginIsPractice = soundSource == .automatic
         } else {
-            sessionEndContext = soundSource == .automatic
+            sessionEndContext = endContext ?? (soundSource == .automatic
                 ? (.practiceDisable, "practice sequencer")
-                : (.operatorDisable, "")
+                : (.operatorDisable, ""))
         }
         enabled = on
         enabledSince = on ? Date() : nil
@@ -2075,7 +2085,49 @@ final class DSModel {
         return diagnosticsEndpoint(environment: environment) != nil
     }
 
-    /// 诊断记录启动：建目录、补上次异常退出的标记、清理过期文件、接控制环探针与系统通知，
+    private func disableForLifecycleBoundary(endReason: SessionEndReason? = nil) {
+        guard enabled || practiceActive else { return }
+        let context = endReason.map { (reason: $0, detail: "") }
+        setEnabled(false, soundSource: .operatorAction, endContext: context)
+        if let synchronousDisableSenderForTest {
+            synchronousDisableSenderForTest()
+        } else {
+            client.sendDisableNow()
+        }
+    }
+
+    func handleAppWillTerminate() {
+        disableForLifecycleBoundary(endReason: .appQuit)
+        sessionRecorder.finishForAppQuit()
+    }
+
+    func handleWorkspaceWillSleep() {
+        disableForLifecycleBoundary()
+        sessionRecorder.noteMark(.sleep)
+    }
+
+    func handleWorkspaceDidWake() {
+        sessionRecorder.noteMark(.wake)
+    }
+
+    private func installLifecycleObservers() {
+        guard sessionObservers.isEmpty else { return }
+        let workspace = NSWorkspace.shared.notificationCenter
+        sessionObservers = [
+            NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+                                                   object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleAppWillTerminate() }
+            },
+            workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleWorkspaceWillSleep() }
+            },
+            workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleWorkspaceDidWake() }
+            },
+        ]
+    }
+
+    /// 诊断记录启动：建目录、补上次异常退出的标记、清理过期文件并接控制环探针，
     /// 并建好上传队列（共享开关打开时才会上传）。不启动控制环，测试可直接调用并指定目录与传输层。
     func startSessionRecording(directory sessionsDirectory: URL? = nil, outboxDirectory: URL? = nil,
                                transport: (any DiagnosticsTransport)? = nil, endpoints: [URL]? = nil) {
@@ -2103,21 +2155,6 @@ final class DSModel {
         uploader.mayUpload = { [weak self] in !(self?.enabled ?? true) }
         diagnosticsUploader = uploader
         uploader.setSharing(diagnosticsSharing)
-        // 正常退出：正在进行的记录按 appQuit 收尾（同步落盘）
-        // 睡眠 / 唤醒：单调钟停走，靠标记还原时间线
-        let workspace = NSWorkspace.shared.notificationCenter
-        sessionObservers = [
-            NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
-                                                   object: nil, queue: nil) { [sessionRecorder] _ in
-                sessionRecorder.finishForAppQuit()
-            },
-            workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [sessionRecorder] _ in
-                sessionRecorder.noteMark(.sleep)
-            },
-            workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [sessionRecorder] _ in
-                sessionRecorder.noteMark(.wake)
-            },
-        ]
     }
 
     private func enabledChangedForSession(_ isOn: Bool) {
@@ -2189,6 +2226,21 @@ final class DSModel {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 + seconds) { [weak self] in
             MainActor.assumeIsolated { self?.setEnabled(false) }
+        }
+        if let quitDelay = Self.e2eQuitProbeDelay(environment: ProcessInfo.processInfo.environment,
+                                                  autoSim: Self.isAutoSim, host: host) {
+            recording = true
+            log(tr("E2E 退出探针：%.1f 秒后使能并正常退出（仅本机模拟器）", quitDelay))
+            DispatchQueue.main.asyncAfter(deadline: .now() + quitDelay) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, case .connected(let currentHost) = self.commState,
+                          Self.isLoopbackIPv4(currentHost), !self.estopEngaged else { return }
+                    self.setEnabled(true)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                        NSApp.terminate(nil)
+                    }
+                }
+            }
         }
     }
 

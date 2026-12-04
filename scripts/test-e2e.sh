@@ -235,6 +235,7 @@ MATCHSTICKS_DRIVER_STAION_DISABLE_UPDATE=1 MATCHSTICKS_DRIVER_STATION_DISABLE_UP
 MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin \
 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
 MATCHSTICKS_DRIVER_STAION_E2E_ENABLE_PROBE=3 \
+MATCHSTICKS_DRIVER_STAION_E2E_QUIT_PROBE=40 \
 MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT="http://127.0.0.1:${RECEIVER_PORT}/v1/sessions" \
 MATCHSTICKS_DRIVER_STAION_E2E_DIAGNOSTICS_SHARING=1 \
   "$WORK/MatchSticksDriverStaion-E2E.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 &
@@ -415,6 +416,47 @@ grep -Eq "诊断记录已上传|Diagnostic log uploaded" "$WORK/e2e.log" 2>/dev/
     || fail "e2e.log 未见「诊断记录已上传」"
 echo "  ✓ 失能后自动上传 1 份，替身校验通过，Outbox 已清空"
 
+echo "▶ 正常退出安全链（本机模拟器使能中 NSApp.terminate；抓包末尾必须有 3 帧失能）"
+grep -Eq "E2E 退出探针|E2E quit probe" "$WORK/e2e.log" 2>/dev/null \
+    || fail "E2E 退出探针未启动"
+i=0
+while [ "$i" -lt 20 ] && kill -0 "$APP_PID" 2>/dev/null; do
+    sleep 1
+    i=$((i + 1))
+done
+if kill -0 "$APP_PID" 2>/dev/null; then
+    fail "正常退出探针 20s 内未退出"
+fi
+CAPTURE="$(find "$SUPPORT_ROOT/MatchSticksDriverStaion/captures" -type f -name '*.dsrec' -print 2>/dev/null | sort | tail -1)"
+[ -n "$CAPTURE" ] || fail "退出探针未产生 .dsrec 抓包"
+python3 - "$CAPTURE" <<'PY' || fail "正常退出抓包末尾不是连续 3 帧失能"
+import struct
+import sys
+
+raw = open(sys.argv[1], "rb").read()
+assert raw[:8] == b"GHDSREC1", "录制魔数错误"
+offset = 8
+controls = []
+while offset < len(raw):
+    assert offset + 9 <= len(raw), "记录头截断"
+    direction = raw[offset + 4]
+    length = struct.unpack(">I", raw[offset + 5:offset + 9])[0]
+    offset += 9
+    payload = raw[offset:offset + length]
+    assert len(payload) == length, "记录载荷截断"
+    offset += length
+    if direction == 0 and len(payload) >= 6 and payload[2] == 1:
+        controls.append((payload[3] & 0x04) != 0)
+trailing_disabled = 0
+for enabled in reversed(controls):
+    if enabled:
+        break
+    trailing_disabled += 1
+assert any(controls), "没有使能包，退出探针未覆盖使能中场景"
+assert trailing_disabled >= 3, f"末尾失能帧不足 3：{trailing_disabled}"
+print(f"正常退出抓包：{len(controls)} 个控制包，末尾连续 {trailing_disabled} 个失能包")
+PY
+
 # 先停进程再读正式域：确保 app 的设置写入已结算，不会在比较之后才落盘。
 echo "▶ 停打包版并核对正式域全量设置未被测试改动（键级比较，只输出变化键名）"
 stop_packaged_app
@@ -439,4 +481,4 @@ esac
 echo "  ✓ 正式域 ${PROD_DOMAIN} 除 AppKit 窗口框架键外全部一致（框架键变化已逐键报告，实际值不输出）"
 
 echo ""
-echo "✅ 打包版 E2E 通过：进程存活 + 控制环吞吐 ≥ ${HZ_FLOOR}Hz + connected + radio 已响应 + 本次新支持目录日志 + 使能诊断记录 + 共享上传 + 正式域除 AppKit 窗口框架键外未变"
+echo "✅ 打包版 E2E 通过：进程存活 + 控制环吞吐 ≥ ${HZ_FLOOR}Hz + connected + radio 已响应 + 日志 + 诊断上传 + 使能中正常退出末尾失能 + 正式域未变"

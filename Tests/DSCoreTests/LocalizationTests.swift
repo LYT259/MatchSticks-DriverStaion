@@ -52,6 +52,12 @@ func enTableTests() {
     } else {
         check(false, "无连接时必须拒绝使能")
     }
+    if case .deny(let reason) = SafetyGate.evaluateEnable(.init(commConnected: true, remoteEstopReported: true)) {
+        check(reason == "The robot still reports E-Stop; Enable is unavailable. Restart robot code, or reboot the roboRIO controller (Reboot) to clear the E-Stop latch.",
+              "远端急停拒判说明包含重启程序和 roboRIO Reboot")
+    } else {
+        check(false, "远端急停必须拒绝使能")
+    }
 }
 
 func localizationSourceCoverageTests() {

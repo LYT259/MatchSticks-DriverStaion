@@ -29,7 +29,7 @@ public enum SafetyGate {
 
     public static func evaluateEnable(_ s: State) -> Decision {
         if s.remoteEstopReported {
-            return .deny(reason: tr("机器人仍报告急停，使能不可用；等待复位生效或到驾驶页重启机器人程序。"))
+            return .deny(reason: tr("机器人仍报告急停，使能不可用；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。"))
         }
         if s.currentlyEnabled { return .allow } // 重复使能无害（幂等）
         if s.estopEngaged { return .deny(reason: tr("E-Stop 已触发，先复位（Esc+I 或重启代码）")) }

@@ -50,6 +50,8 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     remote.robotStatus.estop = true
     check(remote.remoteEstopReported, "safety: remote E-Stop is reported while connected")
     check(!remote.canEnable, "safety: remote E-Stop blocks the model gate")
+    check(remote.enableExplanation.contains("Reboot") && remote.enableExplanation.contains("重启机器人程序"),
+          "safety: NI remote E-Stop explains restart-code and Reboot recovery")
     remote.setEnabled(true)
     check(!remote.enabled, "safety: direct enable cannot bypass remote E-Stop")
     remote.setEnabled(false)
@@ -317,4 +319,51 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     )
     check(DSModel.makeMRCControlData(snapshot: raw, control: clipped, opModeHash: 0x1234) == expected,
           "safety: MRC payload uses clipped disable and clears CurrentOpMode")
+
+    let quitClock = SafetyPracticeClock()
+    let (quit, _) = makeActiveSafetyPractice(clock: quitClock)
+    var quitObservations: [(enabled: Bool, practice: Bool)] = []
+    quit.synchronousDisableSenderForTest = {
+        quitObservations.append((quit.enabled, quit.practiceActive))
+    }
+    quit.handleAppWillTerminate()
+    check(quitObservations.count == 1 && !quitObservations[0].enabled && !quitObservations[0].practice,
+          "safety: app termination sends final disable after disabling and aborting Practice")
+    check(!quit.enabled && !quit.practiceActive && !quit.latestPublishedSnapshotEnabled
+          && quit.latestPublishedMatchTime == nil,
+          "safety: app termination leaves a final disabled non-Practice snapshot")
+    quit.handleAppWillTerminate()
+    check(quitObservations.count == 1, "safety: repeated termination does not duplicate the active-run disable")
+
+    let sleepClock = SafetyPracticeClock()
+    let sleep = DSModel(persistenceEnabled: false)
+    sleep.enableDisableSoundsEnabled = false
+    sleep.soundsEnabled = false
+    let sleepSpeech = CountdownSpeechSpy()
+    sleep.practiceCountdownSpeech = sleepSpeech
+    sleep.practiceStartDelay = 5
+    sleep.practiceClock = { sleepClock.now }
+    sleep.commState = .connected(host: "127.0.0.1")
+    sleep.startPractice()
+    check(sleep.practiceActive && !sleep.enabled, "safety: sleep fixture is in disabled Practice delay")
+    var sleepDisableCalls = 0
+    sleep.synchronousDisableSenderForTest = { sleepDisableCalls += 1 }
+    sleep.handleWorkspaceWillSleep()
+    check(sleepDisableCalls == 1 && !sleep.practiceActive && !sleep.enabled,
+          "safety: sleep aborts even an already-disabled Practice before sending final disable")
+    sleep.handleWorkspaceDidWake()
+    sleepClock.now += 20
+    sleep.practiceTick()
+    check(!sleep.enabled && !sleep.practiceActive,
+          "safety: wake and later phase boundaries never auto-enable an interrupted Practice")
+
+    let quitEnvironment = ["MATCHSTICKS_DRIVER_STAION_E2E_QUIT_PROBE": "40"]
+    check(DSModel.e2eQuitProbeDelay(environment: quitEnvironment, autoSim: true, host: "127.0.0.1") == 40,
+          "safety: E2E quit probe accepts only its explicit local simulator configuration")
+    check(DSModel.e2eQuitProbeDelay(environment: quitEnvironment, autoSim: false, host: "127.0.0.1") == nil,
+          "safety: E2E quit probe is disabled outside AUTO_SIM")
+    check(DSModel.e2eQuitProbeDelay(environment: quitEnvironment, autoSim: true, host: "10.0.0.2") == nil,
+          "safety: E2E quit probe never targets a robot address")
+    check(DSModel.e2eQuitProbeDelay(environment: [:], autoSim: true, host: "127.0.0.1") == nil,
+          "safety: E2E quit probe requires an explicit delay")
 }
