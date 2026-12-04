@@ -305,6 +305,18 @@ assert_contains "云端结果明确标为 GitHub Ubuntu" "$case_dir/stdout" 'Lin
 assert_contains "云端结果不冒充实体验证" "$case_dir/stdout" '用户已批准'
 assert_absent "批准 fallback 后不跑实体 Linux 测试" "$case_dir/commands.log" 'scripts/test-core.sh'
 
+echo "== 本机测试环境：统一内建屏与静音 =="
+assert_contains "validate-all 给全部 Mac 测试统一落屏" scripts/validate-all.sh \
+    'export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin'
+assert_contains "validate-all 给全部 Mac 测试统一静音" scripts/validate-all.sh \
+    'export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1'
+assert_contains "test-ui 独立运行也默认落内建屏" scripts/test-ui.sh \
+    'export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin'
+assert_contains "test-ui 独立运行也默认静音" scripts/test-ui.sh \
+    'export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1'
+assert_contains "UI 测试二进制拒绝有声运行" Tests/MatchSticksDriverStaionUITests/main.swift \
+    'guard SoundOutputMute.isMuted() else'
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     echo "validation script tests: $PASS passed"
