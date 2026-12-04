@@ -7,6 +7,8 @@
 # 输出：整图差异比例 + 内容区（状态栏以下、安全栏以上）的差值统计；diff 图在 $MDS_SNAP_DIR-diff/。
 set -uo pipefail
 cd "$(dirname "$0")/.."
+export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
+export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 PAGE="${1:?usage: ui-page-check.sh <page> <state> [light|dark]}"
 STATE="${2:?state}"
 APPEARANCE="${3:-light}"

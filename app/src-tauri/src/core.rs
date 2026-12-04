@@ -2,6 +2,7 @@
 //! status JSON → `core://status` event for the frontend.
 use crate::ffi::Core;
 use crate::input::Gamepads;
+use crate::test_screen;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -172,8 +173,8 @@ pub fn spawn_smoke(app: AppHandle) {
     }).ok();
 }
 
-/// Pixel-parity capture mode (`MDS_REFERENCE=<outDir>`): borderless window pinned at the built-in display
-/// origin; for every page × state × appearance drive the front end and hand the frame to
+/// Pixel-parity capture mode (`MDS_REFERENCE=<outDir>`): borderless window pinned at the target display
+/// (built-in when online, primary in clamshell mode); for every page × state × appearance drive the front end and hand the frame to
 /// scripts/ui-reference-capture.sh, which screenshots the window (`screencapture -l`, so overlapping windows
 /// do not matter). Handshake per frame: app writes `.ready-<name>`, script writes `.captured-<name>`.
 /// The window number goes to `<outDir>/.window-id`; `<outDir>/.done` marks the end. Compare against
@@ -181,21 +182,26 @@ pub fn spawn_smoke(app: AppHandle) {
 pub fn spawn_reference(app: AppHandle) {
     let Ok(out_dir) = std::env::var("MDS_REFERENCE") else { return };
     std::thread::Builder::new().name("ds-reference".into()).spawn(move || {
-        use tauri::{Manager, PhysicalPosition, Theme};
+        use tauri::{Manager, Theme};
         let Some(window) = app.get_webview_window("main") else { eprintln!("MDS_REFERENCE: no main window"); std::process::exit(2) };
         let _ = window.set_decorations(false);
         let _ = window.set_always_on_top(true);
         let _ = window.set_size(tauri::LogicalSize::new(1100.0, 720.0));
-        // Pin to the built-in display (the topmost monitor in the arrangement; the external Dell sits at the
-        // primary origin) — GUI checks stay on the built-in screen per AGENTS.md.
-        if let Ok(monitors) = window.available_monitors() {
-            if let Some(built_in) = monitors.iter().min_by_key(|m| (m.position().y, m.position().x)) {
-                let origin = built_in.position();
-                let _ = window.set_position(PhysicalPosition::new(origin.x, origin.y));
-            }
-        }
         let _ = window.show();
         let _ = window.set_focus();
+        let window_for_task = window.clone();
+        let (screen_tx, screen_rx) = std::sync::mpsc::channel();
+        let placement = (|| -> Result<String, String> {
+            window.app_handle().run_on_main_thread(move || {
+                let _ = screen_tx.send(test_screen::place_and_verify(&window_for_task));
+            }).map_err(|error| error.to_string())?;
+            screen_rx.recv().map_err(|error| error.to_string())?
+        })();
+        let screen_log = placement.unwrap_or_else(|error| {
+            eprintln!("MDS_REFERENCE: {error}");
+            std::process::exit(1);
+        });
+        eprintln!("{screen_log}");
         #[cfg(target_os = "macos")]
         {
             use std::ffi::{c_char, c_void, CString};
