@@ -29,7 +29,7 @@ scripts/build-app.sh 0.1.0-alpha.1   # 产出 dist/MatchSticks-DriverStaion-0.1.
 
 ```
 Sources/DSCore/                        协议核心：NI 编解码、20ms 控制环、看门狗、连接管理（平台无关）
-Sources/MatchSticksDriverStaion/      SwiftUI 应用：DSModel 状态源、九页 UI + 迷你驾驶台、DSStyle 设计系统、HID、快捷键
+Sources/MatchSticksDriverStaion/      SwiftUI 应用：DSModel 状态源、十页 UI + 迷你驾驶台、DSStyle 设计系统、HID、快捷键
 Sources/MatchSticksDriverStaionSim/   roboRIO 模拟器（本机端到端验证）
 Tests/DSCoreTests/                     协议回归测试（自带 runner）+ 回环集成测试
 Tests/MatchSticksDriverStaionUITests/ UI 状态干测试（无 socket/HID/定时器；scripts/test-ui.sh 运行）
@@ -39,11 +39,12 @@ packaging/                             Homebrew cask 模板 `matchsticks-driver-
 mirror/                                Cloudflare Pages 镜像 `matchsticks-driver-staion-mirror`（下载页 + appcast 镜像；部署待定）
 docs/                                  协议档案 / 发版操作单（release-kit）/ 真机台架手册（bench-checklist）/ 架构决策记录（decisions/）
 ```
+
+联机练习房间当前是本机 UI 预览，不建立网络连接，也不控制机器人。
+
 ## 分支模型
 
 `feat/*`、`fix/*`、`docs/*` → PR → **beta**（集成分支）→ 累计用户可感知改动达标后提醒用户 → **用户明确同意** → 重新跑三平台全量验证 → **stable**（稳定分支名 = `stable`；**主干与发布基线**，仓库默认分支；Latest Release 从 stable 打 tag）。GitHub Releases 的标题 = 产品名 + 版本号（= tag）：合入 `beta` 且三端全量通过的功能先有对应的 beta Pre-release（不标记为 Latest），`stable` 发布后才标记为 Latest Release——规则见 [发版工具包](release-kit.md) 第六节。
-
-**长期实验分支 `experimental/*`**（2026-11-29 起）：尚不成熟、暂不进 beta / stable 的功能放在这里（当前只有 `experimental/multiplayer`：联机练习房间的本机 UI 预览）。规则：从 `beta` 开出，定期从 `beta` 合入以免漂移；成熟之前**不向 beta / stable 发 PR、不 tag、不发 Release、不进 appcast**；`full-validation.yml` 不在它上面触发，验证靠本机 `scripts/test-*.sh`。做得足够成熟后，再按 `feat/*` 的正常流程发 PR → beta → 三平台全量验证。
 
 ### 三平台全量验证（发版门禁）
 
