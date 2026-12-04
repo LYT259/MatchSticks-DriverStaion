@@ -102,8 +102,13 @@ enum UiReferenceSnapshots {
                                                      colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
                         failed.append("\(name): no bitmap rep"); window.close(); continue
                     }
-                    rep.size = size
-                    hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                    // 在 2x 缩放的图形上下文里直接绘制：位图像素数固定 2200×1440，不依赖显示器缩放。
+                    NSGraphicsContext.saveGraphicsState()
+                    let context = NSGraphicsContext(bitmapImageRep: rep)
+                    NSGraphicsContext.current = context
+                    context?.cgContext.scaleBy(x: 2, y: 2)
+                    hosting.displayIgnoringOpacity(hosting.bounds, in: context!)
+                    NSGraphicsContext.restoreGraphicsState()
                     guard let png = rep.representation(using: .png, properties: [:]) else {
                         failed.append("\(name): png encode failed"); window.close(); continue
                     }
