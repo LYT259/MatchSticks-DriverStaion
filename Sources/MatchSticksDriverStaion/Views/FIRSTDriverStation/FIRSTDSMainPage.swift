@@ -359,12 +359,12 @@ struct FIRSTDSMainPage<Trailing: View>: View {
                     FIRSTDSPicker(
                         title: "Alliance Station",
                         id: \.self,
-                        selection: Binding(get: { model.alliance }, set: { if let station = $0 { model.alliance = station } }),
+                        selection: Binding(get: { model.alliance }, set: { if let station = $0 { model.setAlliance(station) } }),
                         options: [AllianceStation.red1, .red2, .red3, .blue1, .blue2, .blue3],
                         label: FIRSTDSReadout.stationLabel,
                         color: { _ in FIRSTDS.text },
                         size: CGSize(width: 85, height: 30),
-                        enabled: !model.enabled
+                        enabled: !model.enabled && !model.practiceActive
                     )
                     .padding(.trailing, 3.5)
                 }

@@ -71,7 +71,7 @@ func firstDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     model.commState = .connected(host: "10.0.100.5")
     model.batteryVolts = 13.66
     model.mode = .autonomous
-    model.alliance = .blue1
+    model.setAlliance(.blue1)
     model.opModes = [
         MRCOpModeInfo(name: "Auto Mode 3", group: "Auto", description: "", hash: 3, textColor: 0xFF00FF00),
         MRCOpModeInfo(name: "Tele Op Mode 2", group: "Teleop", description: "", hash: 5, textColor: 0xFF00FFFF),

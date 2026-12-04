@@ -163,7 +163,28 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
     stopped.startPractice()
     stopped.triggerEstop()
     check(stoppedSpy.stopCount == 2, "E-Stop 立即停止当前录音")
+    check(!stopped.practiceActive, "E-Stop 同时中止 Practice 时序")
     stopped.aStop()
+
+    let abortAudio = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
+    abortAudio.practiceCountdownSpeech = CountdownSpeechSpy()
+    abortAudio.enableDisableSoundsEnabled = false
+    abortAudio.practiceStartDelay = 0
+    abortAudio.commState = .connected(host: "127.0.0.1")
+    var abortCues: [String] = []
+    abortAudio.practiceAudio.playHandler = {
+        abortCues.append($0)
+        abortAudio.practiceAudio.finishCurrent()
+    }
+    abortAudio.practiceAudio.finishHandler = {}
+    abortAudio.startPractice()
+    let cuesBeforeAbort = abortCues.count
+    abortAudio.aStop()
+    check(abortCues.count == cuesBeforeAbort + 1 && abortCues.last == "FOGHORN",
+          "活动 Practice 的 A-Stop 播放一次中止音效")
+    abortAudio.aStop()
+    check(abortCues.count == cuesBeforeAbort + 1,
+          "非活动 Practice 的重复 A-Stop 不重复播放中止音效")
 
     let playback = PracticeCountdownSpeech()
     var played: [String] = []

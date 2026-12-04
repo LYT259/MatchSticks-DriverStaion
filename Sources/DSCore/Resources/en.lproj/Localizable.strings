@@ -34,14 +34,14 @@
 "正在寻找机器人" = "Searching for Robot";
 "复位急停（请求重启程序）" = "Reset E-Stop (requests code restart)";
 "急停已锁定；复位将请求重启机器人程序。" = "E-Stop latched; resetting will request a robot code restart.";
-"机器人仍报告急停；请在机器人页检查，或在驾驶页重启机器人程序。" = "The robot still reports E-Stop; check the Robot page or restart robot code from the Drive page.";
+"机器人仍报告急停；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。" = "The robot still reports E-Stop. Restart robot code, or reboot the roboRIO controller (Reboot) to clear the E-Stop latch.";
 "界面心跳异常，使能输出已冻结。" = "UI heartbeat abnormal; enable output is frozen.";
 "先在「连接」页配置机器人。" = "Configure the robot on the Connection page first.";
 "运行中。按 Return 失能，按空格急停。" = "Running. Press Return to disable, Space to E-Stop.";
 "复位急停" = "Reset E-Stop";
-"请求重启机器人程序以解除急停锁存。快捷键：Esc + I。" = "Requests a robot code restart to clear the E-Stop latch. Shortcut: Esc + I.";
+"先请求重启机器人程序；若急停锁存未解除，请在 roboRIO 上重启控制器（Reboot）。快捷键：Esc + I。" = "Requests a robot code restart first. If the E-Stop latch remains, reboot the roboRIO controller (Reboot). Shortcut: Esc + I.";
 "运行时间" = "Run Time";
-"机器人仍报告急停，使能不可用；等待复位生效或到驾驶页重启机器人程序。" = "The robot still reports E-Stop; Enable is unavailable. Wait for the reset to take effect or restart robot code from the Drive page.";
+"机器人仍报告急停，使能不可用；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。" = "The robot still reports E-Stop; Enable is unavailable. Restart robot code, or reboot the roboRIO controller (Reboot) to clear the E-Stop latch.";
 "使能机器人（需已连接且无急停）" = "Enable the robot (requires connection and no E-Stop)";
 "迷你驾驶台" = "Mini Driver Station";
 "切换到迷你驾驶台；主窗口将隐藏，关闭迷你窗口即可返回。" = "Switch to the mini driver station; the main window hides and returns when the mini window closes.";
@@ -559,6 +559,7 @@
 "须为 true/false" = "Must be true/false";
 "未知设置项：%@" = "Unknown setting: %@";
 "WebUI 设置覆盖：%@ = %@" = "WebUI setting override: %@ = %@";
+"机器人使能或 Practice 进行中，不能修改运行配置；请先失能并停止 Practice。" = "Runtime settings are locked while the robot is enabled or Practice is running. Disable and stop Practice first.";
 "拒绝使能：%@" = "Enable denied: %@";
 "E-STOP 触发（Space）" = "E-STOP triggered (Space)";
 "E-Stop 复位请求已发送（重启 robot code）" = "E-Stop reset requested (restarts robot code)";
@@ -567,6 +568,12 @@
 "Restart Code 拒绝：无连接" = "Restart code denied: not connected";
 "已请求重启 robot code" = "Robot code restart requested";
 "OpMode 选择：%@（hash 0x%@）" = "OpMode selected: %@ (hash 0x%@)";
+"Practice 进行中，拒绝操作员切换模式" = "Practice is running; operator mode changes are rejected";
+"模式切换：已先失能，再切换为 %@" = "Mode change: disabled first, then switched to %@";
+"使能或 Practice 期间拒绝切换 OpMode" = "OpMode changes are rejected while enabled or during Practice";
+"使能或 Practice 期间拒绝切换联盟站位" = "Alliance changes are rejected while enabled or during Practice";
+"使能或 Practice 期间拒绝机器人维护操作" = "Robot maintenance is rejected while enabled or during Practice";
+"使能或 Practice 期间手柄槽位已锁定" = "Joystick slots are locked while enabled or during Practice";
 "Practice 结束" = "Practice finished";
 "A-STOP：Practice 中止" = "A-STOP: practice aborted";
 "Watchdog 恢复喂狗" = "Watchdog fed again";
@@ -761,6 +768,7 @@
 "诊断记录无法创建（%@），本次使能没有记录" = "Could not create the diagnostic log (%@); this enable run was not recorded";
 "诊断记录写入中断（%@），本次使能的记录不完整" = "Diagnostic log write failed (%@); the record of this enable run is incomplete";
 "E2E 使能探针：1 秒后自动使能，%.1f 秒后自动失能（仅本机模拟器）" = "E2E enable probe: enabling in 1 s, disabling after %.1f s (local simulator only)";
+"E2E 退出探针：%.1f 秒后使能并正常退出（仅本机模拟器）" = "E2E quit probe: enabling and terminating normally after %.1f s (local simulator only)";
 
 /* ===== 诊断数据共享（DSModel 上传器回报 / SettingsView 诊断数据面板；ADR-0011）===== */
 "诊断数据" = "Diagnostic data";

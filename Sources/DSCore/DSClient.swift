@@ -98,6 +98,8 @@ public final class DSClient {
         /// 控制通道端口：协议默认 1110（FMS 下 1115，档案「待实测」项）；
         /// 做成配置项是为了场景测试可与实机/模拟器隔离（见 DSCoreTests 端口污染事故 2026-09-16）
         public var controlPort: UInt16 = NICodec.udpControlPort
+        /// robot→DS 应答端口：真机固定 1150；仅隔离测试覆盖，避免并行会话争抢同一 UDP 端口。
+        public var responsePort: UInt16 = NICodec.udpResponsePort
         /// 慢速通道端口（协议 1740）
         public var tcpPort: UInt16 = NICodec.tcpPort
 
@@ -111,8 +113,9 @@ public final class DSClient {
     public var heartbeatAge: () -> Double = { 0 }
     /// 抓包录制 sink（报告 §6 决策 3「录制即测试」；loop queue 上调用，须自行保证线程安全）
     public var recordSink: ((RecordedDirection, Data) -> Void)?
-    /// 每 20ms tick 回调（MRC 模式下发 NT4 ControlData 用；loop queue）
-    public var tickHook: (() -> Void)?
+    /// 每 20ms tick 回调（MRC 模式下发 NT4 ControlData 用；loop queue）。
+    /// 参数为原始快照与经过看门狗/失联/闩锁/绑卡失败裁剪的最终控制字，调用方不得重读原始使能位覆盖它。
+    public var tickHook: ((Snapshot, ControlWord) -> Void)?
     /// 控制环只读探针（tick 末尾、loop queue 上调用，每个 20ms tick 一次）。
     /// 实现方不得阻塞、不得做 I/O、不得回读本类；默认 nil = 零开销。
     public var tickObserver: ((TickTrace) -> Void)?
@@ -264,6 +267,24 @@ public final class DSClient {
         }
     }
 
+    /// 退出/睡眠前在控制队列外同步调用：已连接目标立即发 3 帧失能，并同步发布最终失能给 MRC hook。
+    /// 保留 E-Stop、模式、站位和手柄快照；未连接/已停止时不向搜索候选发送 UDP。
+    public func sendDisableNow() {
+        queue.sync {
+            let snapshot = snapshotProvider()
+            var control = snapshot.control
+            control.enabled = false
+            if snapshot.control.enabled { awaitingUpperDisabled = true }
+            defer { tickHook?(snapshot, control) }
+            guard running, udpSock >= 0, isConnectedLocked, let target = currentTarget,
+                  var addr = sockaddrFor(target, port: config.controlPort) else { return }
+            for _ in 0..<3 {
+                sendEncodedControlPacketLocked(snapshot: snapshot, control: control, request: RequestWord(),
+                                               addr: &addr, date: nil, timeZone: nil)
+            }
+        }
+    }
+
     // MARK: Loop queue 内部
 
     private func emit(_ event: Event) { eventHandler(event) }
@@ -382,9 +403,9 @@ public final class DSClient {
         _ = SocketCompat.setReuseAddress(fd)
         // 2026-11-14 roboRIO 2.0 真机验证：应答固定发往 DS UDP 1150。
         // 旧实现不 bind，内核分配临时端口，真机应答因此全部收不到。
-        var local = SocketCompat.anyAddress(port: NICodec.udpResponsePort)
+        var local = SocketCompat.anyAddress(port: config.responsePort)
         guard SocketCompat.bindSocket(fd, &local) == 0 else {
-            emit(.log("UDP bind 1150 failed: errno \(SocketCompat.lastError)"))
+            emit(.log("UDP bind \(config.responsePort) failed: errno \(SocketCompat.lastError)"))
             SocketCompat.closeSocket(fd)
             return
         }
@@ -526,8 +547,13 @@ public final class DSClient {
         return true
     }
 
-    private func sendControlPacketLocked(now: Double) -> Bool {
-        guard udpSock >= 0, !candidates.isEmpty else { return !awaitingUpperDisabled }
+    private func sendControlPacketLocked(now: Double) -> (snapshot: Snapshot, control: ControlWord) {
+        let snapshot = snapshotProvider()
+        var control = snapshot.control
+        guard udpSock >= 0, !candidates.isEmpty else {
+            control.enabled = false
+            return (snapshot, control)
+        }
 
         // 目标轮换：搜索态每 500ms 换下一个候选
         if !isConnectedLocked {
@@ -539,7 +565,8 @@ public final class DSClient {
         }
         guard let target = currentTarget,
               var addr = sockaddrFor(target, port: config.controlPort) else {
-            return !awaitingUpperDisabled
+            control.enabled = false
+            return (snapshot, control)
         }
 
         let bind = refreshUDPBindLocked(target: target, now: now)
@@ -550,9 +577,6 @@ public final class DSClient {
             bindFailure = nil
             bindFailureNotified = false
         }
-
-        let snapshot = snapshotProvider()
-        var control = snapshot.control
 
         if awaitingUpperDisabled, !snapshot.control.enabled {
             awaitingUpperDisabled = false
@@ -596,7 +620,7 @@ public final class DSClient {
             if bind.attempted {
                 awaitingUpperDisabled = true
                 control.enabled = false
-                return false
+                return (snapshot, control)
             }
             control.enabled = false
         } else if awaitingUpperDisabled {
@@ -618,6 +642,13 @@ public final class DSClient {
             sentDateTag = true
         }
 
+        sendEncodedControlPacketLocked(snapshot: snapshot, control: control, request: request,
+                                       addr: &addr, date: date, timeZone: timeZone)
+        return (snapshot, control)
+    }
+
+    private func sendEncodedControlPacketLocked(snapshot: Snapshot, control: ControlWord, request: RequestWord,
+                                                 addr: inout sockaddr_in, date: Date?, timeZone: String?) {
         let packet: Data
         switch config.protocolKind {
         case .ni:
@@ -645,7 +676,6 @@ public final class DSClient {
             txSeq &+= 1; txCount += 1
             recordSink?(.controlOut, packet)
         }
-        return !awaitingUpperDisabled && bindFailure == nil
     }
 
     private func nextCandidateLocked() -> String {
@@ -885,9 +915,9 @@ public final class DSClient {
         let rxBefore = rxCount
         drainUDPLocked(now: now)
         let responses = rxCount >= rxBefore ? Int(rxCount - rxBefore) : 0
-        let allowTickHook = sendControlPacketLocked(now: now)
+        let effective = sendControlPacketLocked(now: now)
         ensureTCPLocked(now: now)
-        if allowTickHook { tickHook?() }
+        tickHook?(effective.snapshot, effective.control)
         if let tickObserver {
             tickObserver(TickTrace(sent: txCount != txBefore, responses: responses,
                                    connected: isConnectedLocked, target: currentTarget ?? "", at: now))

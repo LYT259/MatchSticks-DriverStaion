@@ -158,7 +158,7 @@ struct MiniModePicker: View {
             DSSelectOption(value: NIMode.autonomous, label: "Auto"),
             DSSelectOption(value: NIMode.test, label: "Test"),
         ])
-        .disabled(model.enabled)
+        .disabled(model.enabled || model.practiceActive)
     }
 }
 
@@ -167,10 +167,11 @@ struct MiniAlliancePicker: View {
 
     var body: some View {
         DSSelectControl(title: "Alliance Station", selection: Binding(
-            get: { model.alliance }, set: { model.alliance = $0 }
+            get: { model.alliance }, set: { model.setAlliance($0) }
         ), options: [AllianceStation.blue1, .blue2, .blue3, .red1, .red2, .red3].map {
             DSSelectOption(value: $0, label: $0.displayName)
         })
+        .disabled(model.enabled || model.practiceActive)
         .tint(DSTheme.allianceColor(for: model.alliance))
     }
 }

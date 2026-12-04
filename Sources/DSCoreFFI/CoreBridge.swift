@@ -88,7 +88,7 @@ public final class CoreBridge: @unchecked Sendable {
         client.snapshotProvider = { [weak self] in self?.currentSnapshot() ?? DSClient.Snapshot() }
         client.heartbeatAge = { [weak self] in self?.heartbeatAge() ?? 0 }
         client.eventHandler = { [weak self] event in self?.handle(event) }
-        client.tickHook = { [weak self] in self?.practiceTick() }
+        client.tickHook = { [weak self] _, _ in self?.practiceTick() }
     }
 
     // MARK: - 输入

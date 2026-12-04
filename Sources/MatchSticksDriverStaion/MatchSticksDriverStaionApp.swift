@@ -297,7 +297,7 @@ struct SafetyControlBar: View {
                     }
                     if model.estopEngaged {
                         Button(tr("复位急停")) { model.resetEstop() }
-                            .help(tr("请求重启机器人程序以解除急停锁存。快捷键：Esc + I。"))
+                            .help(tr("先请求重启机器人程序；若急停锁存未解除，请在 roboRIO 上重启控制器（Reboot）。快捷键：Esc + I。"))
                     }
                     Spacer(minLength: 0)
                 }

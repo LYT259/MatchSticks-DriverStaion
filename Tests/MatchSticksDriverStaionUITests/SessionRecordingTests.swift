@@ -112,7 +112,10 @@ func sessionRecordingTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     let quit = makeModel("quit")
     quit.handleClientEventForTest(.commState(.connected(host: "127.0.0.1")))
     quit.setEnabled(true)
-    quit.finishSessionRecordingNow()
+    var quitSentDisable = false
+    quit.synchronousDisableSenderForTest = { quitSentDisable = true }
+    quit.handleAppWillTerminate()
+    check(quitSentDisable && !quit.enabled, "使能中退出：先同步发送失能再收尾")
     check(text(lines("quit").last ?? [:], "reason") == "appQuit", "使能中退出：结束原因 = appQuit")
 
     // ⑥ 安全门拒绝的使能不建文件

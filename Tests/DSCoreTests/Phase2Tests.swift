@@ -612,6 +612,7 @@ func portInUse(_ port: UInt16) -> Bool {
 }
 
 final class MRCResponder {
+    private let controlPort: UInt16
     var rxSock: Int32 = -1
     var txSock: Int32 = -1
     private(set) var packets = 0        // 通过 MRC 解码的包
@@ -621,11 +622,15 @@ final class MRCResponder {
     private var stopFlag = false
     private var seq: UInt16 = 0
 
+    init(controlPort: UInt16 = NICodec.udpControlPort) {
+        self.controlPort = controlPort
+    }
+
     func start() {
         rxSock = SocketCompat.udpSocket()
         txSock = SocketCompat.udpSocket()
         _ = SocketCompat.setNonBlocking(rxSock)
-        guard bindChecked(rxSock, port: NICodec.udpControlPort, what: "MRC 应答器 控制口") else { return }
+        guard bindChecked(rxSock, port: controlPort, what: "MRC 应答器 控制口") else { return }
         // soft 恒不绑 1150（DS 按真机要求占用该口）；应答器从临时源端口回送 DS 1150，语义不变
         _ = bindChecked(txSock, port: NICodec.udpResponsePort, soft: true,
                         what: "MRC 应答器 应答口（未绑上则退回临时源端口，不影响本场景）")
@@ -1028,6 +1033,15 @@ func safetyGateTests() {
     s.estopEngaged = false
     s.commConnected = false
     check(!SafetyGate.canEnableNow(s), "断联 → 不可点")
+
+    check(!SafetyGate.State().remoteEstopReported, "远端急停默认关闭，兼容既有调用方")
+    let remote = SafetyGate.State(commConnected: true, currentlyEnabled: true, remoteEstopReported: true)
+    if case .deny(let reason) = SafetyGate.evaluateEnable(remote) {
+        check(reason.contains("仍报告急停") || reason.contains("still reports E-Stop"),
+              "远端急停即使重复使能也拒绝并说明原因")
+    } else {
+        check(false, "远端急停必须拒绝使能")
+    }
 }
 
 // MARK: hatswitch → POV 角度（三种 macOS 描述器实现）

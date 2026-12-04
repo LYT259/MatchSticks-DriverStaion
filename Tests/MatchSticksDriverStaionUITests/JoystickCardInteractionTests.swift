@@ -13,6 +13,8 @@ func joystickCardInteractionTests(_ check: (@autoclosure () -> Bool, String) -> 
     let source = (try? String(contentsOf: repositoryRoot.appendingPathComponent(
         "Sources/MatchSticksDriverStaion/Views/USBDevicesView.swift"), encoding: .utf8)) ?? ""
     check(!source.isEmpty, "joystick card interaction tests load USBDevicesView source")
+    check(source.contains("slotOrderLocked") && source.contains("使能或 Practice 期间手柄槽位已锁定"),
+          "USB view presents the runtime slot lock")
 
     let dragProvider: NSItemProvider = JoystickSlotDrag.provider(uniqueID: "ps4-card:s")
     check(dragProvider is NSPasteboardWriting,
@@ -200,4 +202,19 @@ private func joystickCardInteractionCoordinatorTests(_ check: (@autoclosure () -
     let untrackedStarts = coordinator.mouseDragged(at: .zero, startingDrag: { true })
     coordinator.mouseUp(at: .zero)
     check(!untrackedStarts && clicks == 3, "events without a preceding mouse-down cannot click or drag")
+
+    let lockedCoordinator = JoystickCardInteractionCoordinator(onClick: { clicks += 1 })
+    lockedCoordinator.dragLocked = true
+    lockedCoordinator.mouseDown(at: .zero)
+    var lockedDrags = 0
+    let lockedStarted = lockedCoordinator.mouseDragged(at: NSPoint(x: 20, y: 20), startingDrag: {
+        lockedDrags += 1
+        return true
+    })
+    lockedCoordinator.mouseUp(at: NSPoint(x: 20, y: 20))
+    check(!lockedStarted && lockedDrags == 0, "runtime lock prevents AppKit drag start")
+    check(clicks == 4, "runtime lock still allows a light click for details")
+
+    let lockedDrop = JoystickSlotDropDelegate(locked: true, onTargeted: { _ in }, dropHandler: { _ in true })
+    check(lockedDrop.effectiveOperation == .cancel, "runtime lock rejects drop targeting")
 }

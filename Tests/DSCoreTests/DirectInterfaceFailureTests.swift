@@ -83,6 +83,7 @@ final class BindFailureEventBox: @unchecked Sendable {
     private var statesValue: [DSClient.CommState] = []
     private var logsValue: [String] = []
     private var tickCountValue = 0
+    private var tickEnabledHistoryValue: [Bool] = []
     private var watchdogTripsValue = 0
     private var watchdogRecoveriesValue = 0
 
@@ -98,8 +99,11 @@ final class BindFailureEventBox: @unchecked Sendable {
         }
     }
 
-    func tick() {
-        lock.lock(); tickCountValue += 1; lock.unlock()
+    func tick(control: ControlWord) {
+        lock.lock()
+        tickCountValue += 1
+        tickEnabledHistoryValue.append(control.enabled)
+        lock.unlock()
     }
 
     var autoDisabledReasons: [String] {
@@ -125,6 +129,11 @@ final class BindFailureEventBox: @unchecked Sendable {
     var tickCount: Int {
         lock.lock(); defer { lock.unlock() }
         return tickCountValue
+    }
+
+    var tickEnabledHistory: [Bool] {
+        lock.lock(); defer { lock.unlock() }
+        return tickEnabledHistoryValue
     }
 
     var watchdogTrips: Int {
@@ -256,7 +265,7 @@ private func bindFailureMakeClient(controlPort: UInt16, tcpPort: UInt16,
         return snap
     }
     client.eventHandler = { events.handle($0) }
-    client.tickHook = { events.tick() }
+    client.tickHook = { _, control in events.tick(control: control) }
     client.udpBindProviderForTest = { fd, target in script.provider(fd, target) }
     client.updateConfig {
         $0.manualIP = "127.0.0.1"
@@ -311,8 +320,10 @@ func directInterfaceBindFailureSafetyTests() {
     let disabledAtFailure = responder.disabledCount
 
     Thread.sleep(forTimeInterval: 0.4)
-    check(events.tickCount == ticksAtFailure,
-          "latch 期间 tickHook 暂停（\(ticksAtFailure) → \(events.tickCount)）")
+    let failedTicks = Array(events.tickEnabledHistory.dropFirst(ticksAtFailure))
+    check(events.tickCount > ticksAtFailure && !failedTicks.isEmpty && failedTicks.allSatisfy { !$0 },
+          "latch 期间 tickHook 持续发布最终失能控制字")
+    check(snapshot.enabled, "绑卡失败时原始快照仍故意保持 enabled，验证 DSClient 裁剪")
     check(responder.enabledCount == enabledAtFailure, "绑定失败后不再发送 enabled")
     check(responder.disabledCount > disabledAtFailure, "latch 期间仍发送 disabled UDP")
 
@@ -325,12 +336,14 @@ func directInterfaceBindFailureSafetyTests() {
     let ticksBeforeRecovery = events.tickCount
     script.set(.bound(name: SocketCompat.loopbackInterfaceName, index: loIndex))
     Thread.sleep(forTimeInterval: 0.3)
-    check(events.tickCount == ticksBeforeRecovery,
-          "绑定恢复但 snapshot 仍 enabled 时 latch 保持、tickHook 不恢复")
+    let latchedRecoveryTicks = Array(events.tickEnabledHistory.dropFirst(ticksBeforeRecovery))
+    check(events.tickCount > ticksBeforeRecovery && latchedRecoveryTicks.allSatisfy { !$0 },
+          "绑定恢复但 snapshot 仍 enabled 时 latch 保持，hook 仍只发布失能")
     check(responder.enabledCount == enabledAtFailure, "恢复瞬间陈旧 enabled 未发出")
 
+    let ticksBeforeUpperDisable = events.tickCount
     snapshot.enabled = false
-    check(bindFailureWait(1.0) { events.tickCount > ticksBeforeRecovery },
+    check(bindFailureWait(1.0) { events.tickCount > ticksBeforeUpperDisable },
           "上层实际落 enabled=false 后 latch 解除")
     check(responder.enabledCount == enabledAtFailure, "latch 解除时仍不补发 enabled")
 
@@ -361,7 +374,8 @@ func directInterfaceBindFailureRetryTests() {
     let deltas = zip(times.dropFirst(), times).map { $0 - $1 }
     check(deltas.allSatisfy { $0 > 0.02 && $0 < 1.0 },
           "失败重试间隔约 100ms（\(deltas.map { String(format: "%.3f", $0) })）")
-    check(events.tickCount == 0, "持续绑定失败 + enabled 快照时 tickHook 全程暂停")
+    check(events.tickCount > 0 && events.tickEnabledHistory.allSatisfy { !$0 },
+          "持续绑定失败 + enabled 原始快照时 tickHook 仍持续发布失能")
 
     heartbeat.age = 1.0
     check(bindFailureWait(0.5) { events.watchdogTrips == 1 },
@@ -370,9 +384,12 @@ func directInterfaceBindFailureRetryTests() {
     check(bindFailureWait(0.5) { events.watchdogRecoveries == 1 },
           "绑定失败时看门狗恢复事件仍上报")
 
+    let ticksBeforeUpperFalse = events.tickCount
     snapshot.enabled = false
     Thread.sleep(forTimeInterval: 0.2)
-    check(events.tickCount == 0, "绑定仍失败时 tickHook 不因上层 false 提前恢复")
+    let upperFalseTicks = Array(events.tickEnabledHistory.dropFirst(ticksBeforeUpperFalse))
+    check(events.tickCount > ticksBeforeUpperFalse && upperFalseTicks.allSatisfy { !$0 },
+          "上层 false 后绑定仍失败，tickHook 继续发布失能")
 
     let loIndex = SocketCompat.interfaceIndex(named: SocketCompat.loopbackInterfaceName)
     script.set(.bound(name: SocketCompat.loopbackInterfaceName, index: loIndex))
@@ -417,12 +434,16 @@ func directInterfaceSilenceDisableLatchTests() {
     let enabledAtDisable = responder.enabledCount
     let disabledAtDisable = responder.disabledCount
     Thread.sleep(forTimeInterval: 0.3)
-    check(events.tickCount == ticksAtDisable, "失联 latch 期间 tickHook 暂停")
+    let silenceTicks = Array(events.tickEnabledHistory.dropFirst(ticksAtDisable))
+    check(events.tickCount > ticksAtDisable && silenceTicks.allSatisfy { !$0 },
+          "失联 latch 期间 tickHook 持续发布最终失能控制字")
+    check(snapshot.enabled, "失联时原始快照仍故意保持 enabled，验证 DSClient 裁剪")
     check(responder.enabledCount == enabledAtDisable, "失联 latch 期间不补发 enabled")
     check(responder.disabledCount > disabledAtDisable, "失联 latch 期间继续发送 disabled UDP")
 
+    let ticksBeforeUpperDisable = events.tickCount
     snapshot.enabled = false
-    check(bindFailureWait(1.0) { events.tickCount > ticksAtDisable },
+    check(bindFailureWait(1.0) { events.tickCount > ticksBeforeUpperDisable },
           "上层实际落 enabled=false 后失联 latch 解除")
     check(responder.enabledCount == enabledAtDisable, "失联 latch 解除时仍不补发 enabled")
 
