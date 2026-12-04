@@ -1,6 +1,6 @@
 /* DSTheme — mirrored from Sources/MatchSticksDriverStaion/Views/DSStyle.swift (light / dark hex pairs). */
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --canvas: #F4F4F6;
   --surface: #FFFFFF;
   --sidebar: #F1F1F3;
@@ -25,9 +25,12 @@
   --match-red: #C81623;
   --match-blue: #007BC0;
   --secondary: rgba(0, 0, 0, 0.5);
+  /* Divider() lines, and SwiftUI strokeBorder strokes (drawn inside, never in layout). */
+  --separator: rgba(0, 0, 0, 0.12);
+  --hairline: inset 0 0 0 1px var(--line);
 }
-@media (prefers-color-scheme: dark) {
-  :root {
+:root[data-theme="dark"] {
+  color-scheme: dark;
     --canvas: #19191B;
     --surface: #232326;
     --sidebar: #212124;
@@ -47,5 +50,6 @@
     --warning: #FF9F0A;
     --danger: #FF453A;
     --secondary: rgba(255, 255, 255, 0.55);
-  }
+    --separator: rgba(255, 255, 255, 0.12);
 }
+

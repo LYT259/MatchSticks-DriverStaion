@@ -1,7 +1,9 @@
 //! MatchSticks Driver Station — Tauri shell over the DSCore Swift protocol core (ADR-0010).
+mod chrome;
 mod core;
 mod ffi;
 mod input;
+use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -18,8 +20,12 @@ pub fn run() {
             core::core_set_control,
             core::core_clear_estop,
             core::core_request,
+            chrome::symbol_image,
+            chrome::appearance_override,
         ])
+        .on_window_event(chrome::keep)
         .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") { chrome::apply(&window); }
             core::spawn_pump(app.handle().clone());
             core::spawn_smoke(app.handle().clone());
             Ok(())
