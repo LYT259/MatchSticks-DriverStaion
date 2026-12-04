@@ -74,8 +74,6 @@ struct RootView: View {
     @State private var room = PracticeRoomState()
     @State private var selection: Page = .operation
 
-    @State private var selection: Page
-
     /// 仅供 UI 基准截图工具（UiReferenceSnapshots）指定要渲染的页面；生产入口用默认值。
     init(model: DSModel, updates: UpdateCenter, windowFlow: DriverStationWindowFlow, initialPage: Page = .operation) {
         self.model = model
