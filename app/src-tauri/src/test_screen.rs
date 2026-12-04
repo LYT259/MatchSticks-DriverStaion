@@ -169,7 +169,7 @@ pub use imp::place_and_verify;
 pub fn place_and_verify(window: &WebviewWindow) -> Result<String, String> {
     let primary = window.primary_monitor().ok().flatten().ok_or("no primary monitor")?;
     let origin = primary.position().clone();
-    let name = primary.name().unwrap_or_else(|| "unknown".into());
+    let name = primary.name().map_or("unknown", String::as_str);
     window.set_position(origin.clone()).map_err(|error| error.to_string())?;
     let actual_origin = window.current_monitor().ok().flatten().map(|m| m.position().clone());
     if actual_origin.as_ref() != Some(&origin) {
