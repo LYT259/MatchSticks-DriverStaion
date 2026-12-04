@@ -340,6 +340,10 @@ assert_contains "真实窗口调用原生落屏与身份校验" app/src-tauri/sr
     'test_screen::place_and_verify'
 assert_contains "真实窗口回读并比对显示器身份" app/src-tauri/src/test_screen.rs \
     'actual_id != target_id'
+assert_contains "非 macOS 显示器名称按引用读取" app/src-tauri/src/test_screen.rs \
+    'primary.name().map_or("unknown", String::as_str)'
+assert_absent "非 macOS 不把名称借用误当拥有值" app/src-tauri/src/test_screen.rs \
+    'primary.name().unwrap_or_else'
 
 echo
 if [ "$FAIL" -eq 0 ]; then
