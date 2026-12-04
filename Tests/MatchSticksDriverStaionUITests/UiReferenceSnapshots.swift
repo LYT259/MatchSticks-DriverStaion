@@ -64,6 +64,7 @@ enum UiReferenceSnapshots {
     /// 而真实布局与绘制路径（与窗口一致）只能经 hosting view 获得。
     @MainActor
     static func render(into directory: URL) -> (written: Int, failed: [String]) {
+        setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", "1", 1)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var written = 0
         var failed: [String] = []
@@ -79,7 +80,7 @@ enum UiReferenceSnapshots {
                         center.applier = { _ in }
                     }
                     state.apply(model)
-                    let view = RootView(model: model, updates: UpdateCenter(), windowFlow: DriverStationWindowFlow(), initialPage: page.page, chromeAccessoryEnabled: false)
+                    let view = RootView(model: model, updates: UpdateCenter(), windowFlow: DriverStationWindowFlow(), initialPage: page.page)
                         .environment(\.colorScheme, appearance)
                     let hosting = NSHostingView(rootView: view)
                     hosting.frame = NSRect(origin: .zero, size: size)

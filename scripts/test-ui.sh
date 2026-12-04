@@ -56,10 +56,10 @@ swiftc -swift-version 5 -emit-library -emit-module -module-name DSCore \
   Sources/DSCore/*.swift .build/uitest/BundleModuleShim.swift -o .build/uitest/libDSCore.dylib
 SPARKLE_FW="$(ls -d .build/artifacts/sparkle/Sparkle/Sparkle.xcframework/*/Sparkle.framework 2>/dev/null | head -1)"
 if [ -z "$SPARKLE_FW" ]; then echo "test-ui.sh: Sparkle.framework not found under .build/artifacts (run swift build first)"; exit 1; fi
-swiftc -parse-as-library -swift-version 5 \
+swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
   -I .build/uitest -L .build/uitest -lDSCore \
   -F "$(dirname "$SPARKLE_FW")" -framework Sparkle -Xlinker -rpath -Xlinker "$(dirname "$SPARKLE_FW")" \
-  Sources/MatchSticksDriverStaion/DSModel.swift Sources/MatchSticksDriverStaion/MiniReferenceStyle.swift \
+  Sources/MatchSticksDriverStaion/MatchSticksDriverStaionApp.swift Sources/MatchSticksDriverStaion/DSModel.swift Sources/MatchSticksDriverStaion/MiniReferenceStyle.swift \
   Sources/MatchSticksDriverStaion/LocalNetworkDiscovery.swift \
   Sources/MatchSticksDriverStaion/PermissionRuntimeMonitor.swift \
   Sources/MatchSticksDriverStaion/FirewallVerificationProbe.swift \
@@ -76,7 +76,6 @@ swiftc -parse-as-library -swift-version 5 \
   Sources/MatchSticksDriverStaion/UpdateRequestTransport.swift Sources/MatchSticksDriverStaion/Views/UpdateBadge.swift \
   Sources/MatchSticksDriverStaion/DiagnosticsUploader.swift \
   Sources/MatchSticksDriverStaion/MainWindowDoubleClick.swift \
-  Sources/MatchSticksDriverStaion/Views/RootView.swift \
   Sources/MatchSticksDriverStaion/UpdateCenter.swift \
   Sources/MatchSticksDriverStaion/Views/DSStatusBar.swift \
   Sources/MatchSticksDriverStaion/Views/SetupView.swift \
