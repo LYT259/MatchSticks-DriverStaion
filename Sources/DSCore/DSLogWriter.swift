@@ -59,14 +59,28 @@ public enum DSLogFormat {
             | (e.robotAuton ? 0x02 : 0) | (e.robotDisabled ? 0x01 : 0)
     }
 
+    private static func scaledByte(_ value: Double, scale: Double) -> UInt8 {
+        guard value.isFinite else { return 0 }
+        if value <= 0 { return 0 }
+        if value >= 255 / scale { return 255 }
+        return UInt8((value * scale).rounded())
+    }
+
+    private static func scaledWord(_ value: Double, scale: Double) -> UInt16 {
+        guard value.isFinite else { return 0 }
+        if value <= 0 { return 0 }
+        if value >= 65_535 / scale { return 65_535 }
+        return UInt16((value * scale).rounded())
+    }
+
     public static func encodeEntry(_ e: DSLogEntry) -> Data {
         var w = ByteWriter()
-        w.u8(UInt8(clamping: Int(((e.tripTimeMs ?? 0) * 15).rounded())))          // trip time：x/15 ms
-        w.u8(UInt8(clamping: Int((e.packetLossPercent / 4).rounded())))            // loss：x*4 %
+        w.u8(scaledByte(e.tripTimeMs ?? 0, scale: 15))                              // trip time：x/15 ms
+        w.u8(scaledByte(e.packetLossPercent, scale: 0.25))                          // loss：x*4 %
         w.u16be(batteryRaw(e.batteryVolts))
-        w.u8(UInt8(clamping: Int(((e.cpuPercent ?? 0) * 2).rounded())))            // cpu：x/2 %
+        w.u8(scaledByte(Double(e.cpuPercent ?? 0), scale: 2))                      // cpu：x/2 %
         w.u8(traceByte(e))
-        w.u8(UInt8(clamping: Int(((e.canPercent ?? 0) * 2).rounded())))            // can：x/2 %
+        w.u8(scaledByte(Double(e.canPercent ?? 0), scale: 2))                      // can：x/2 %
         w.u8(UInt8(clamping: ((e.wifiDB ?? 0) * 2)))                               // wifi dB：x/2
         w.u8(UInt8(clamping: e.wifiMb ?? 0))
         w.u16be(0)                                                                 // unknown
@@ -76,15 +90,18 @@ public enum DSLogFormat {
     }
 
     public static func batteryRaw(_ volts: Float) -> UInt16 {
-        let int = UInt8(clamping: Int(volts))
-        let frac = UInt8(clamping: Int((volts - Float(int)) * 256))
+        guard volts.isFinite, volts > 0 else { return 0 }
+        guard volts < 255 else { return UInt16.max }
+        let int = UInt8(volts)
+        let frac = UInt8((volts - Float(int)) * 256)
         return UInt16(int) << 8 | UInt16(frac)
     }
 
     /// 16 端口电流 → 21B：0-5（60bit+4pad→8B）、6-11（60bit+4pad→8B）、12-15（40bit→5B），MSB-first
     public static func pdpPacked(_ currents: [Double]?) -> [UInt8] {
-        let values = (currents ?? Array(repeating: 0, count: 16)).prefix(16).map {
-            UInt16(clamping: Int(($0 * 8).rounded()))
+        let input = currents ?? []
+        let values = (0 ..< 16).map {
+            scaledWord(input.indices.contains($0) ? input[$0] : 0, scale: 8)
         }
         var out: [UInt8] = []
         var stream: [UInt8] = []
