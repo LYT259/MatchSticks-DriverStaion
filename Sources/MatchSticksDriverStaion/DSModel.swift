@@ -1789,11 +1789,11 @@ final class DSModel {
         robotStatus = p.status
         robotTrace = p.trace
         batteryVolts = p.batteryVoltage
-        cpuCores = p.cpu.cores
+        if p.presentTags.contains(0x05) { cpuCores = p.cpu.cores }
         ramUsed = p.ramUsedBytes
         ramTotal = p.ramTotalBytes
         diskFree = p.diskFreeBytes
-        can = p.can
+        if p.presentTags.contains(0x0E) { can = p.can }
         if !p.joystickOutputs.isEmpty { joystickOutputs = p.joystickOutputs }
     }
 
