@@ -196,6 +196,7 @@
 "尚未连接机器人" = "Not Connected to Robot";
 "内存" = "Memory";
 "可用磁盘" = "Disk Free";
+"待复核" = "Pending review";
 "CAN 总线" = "CAN Bus";
 "总线利用率" = "Bus Utilization";
 "总线离线次数" = "Bus Off Count";

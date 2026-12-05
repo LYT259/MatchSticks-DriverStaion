@@ -352,7 +352,7 @@ public final class CoreBridge: @unchecked Sendable {
             status.batteryVoltage = packet.batteryVoltage
             status.ramUsedBytes = packet.ramUsedBytes
             status.ramTotalBytes = packet.ramTotalBytes
-            status.diskFreeBytes = packet.diskFreeBytes
+            status.diskFreeBytes = packet.diskFreeBytesValid ? packet.diskFreeBytes : nil
             status.watchdogFed = packet.watchdogFed
             status.cpuCores = packet.cpu.cores
             status.canUtilizationPercent = packet.can.utilizationPercent

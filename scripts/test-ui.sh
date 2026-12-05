@@ -162,6 +162,7 @@ swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
   Tests/MatchSticksDriverStaionUITests/PracticeCountdownSpeechTests.swift \
   Tests/MatchSticksDriverStaionUITests/MacHardwareMonitoringTests.swift \
   Tests/MatchSticksDriverStaionUITests/MacHardwareInterfaceTests.swift \
+  Tests/MatchSticksDriverStaionUITests/RobotTelemetryTests.swift \
   Tests/MatchSticksDriverStaionUITests/AcceptanceHooksTests.swift \
   Tests/MatchSticksDriverStaionUITests/SessionRecordingTests.swift \
   Tests/MatchSticksDriverStaionUITests/DiagnosticsSharingTests.swift \

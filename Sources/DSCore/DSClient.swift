@@ -222,12 +222,13 @@ public final class DSClient {
     }
 
     /// 手动机器人刷新（Mini Driver Station 刷新按钮的真实动作）：
-    /// 清 mDNS 解析缓存与 2s 节流、重建发送候选并宣告搜索态——等价一次全新搜索，
+    /// 清 mDNS 解析缓存与 2s 节流、清 UDP 网卡缓存、重建发送候选并宣告搜索态——等价一次全新搜索，
     /// 不只是视觉反馈。已连接/未启动时为空操作（见 shouldRefreshConnection）。
     public func refreshConnection() {
         queue.async {
             guard Self.shouldRefreshConnection(running: self.running, connected: self.isConnectedLocked) else { return }
             self.lastResolveAt = 0
+            self.resetUDPBindCacheLocked()
             self.rebuildCandidatesLocked()
             guard self.commState != .searching else { return }
             self.commState = .searching
@@ -247,7 +248,8 @@ public final class DSClient {
                 self.commState = .searching
                 self.emit(.commState(.searching))
             }
-            let t = DispatchSource.makeTimerSource(queue: self.queue)
+            // 20ms 控制节拍是安全边界，不接受 UI 隐藏时的系统级定时器合并延迟。
+            let t = DispatchSource.makeTimerSource(flags: .strict, queue: self.queue)
             t.schedule(deadline: .now(), repeating: self.config.controlPeriod, leeway: .microseconds(200))
             t.setEventHandler { [weak self] in self?.tick() }
             t.resume()

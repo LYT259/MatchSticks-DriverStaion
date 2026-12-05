@@ -24,6 +24,7 @@ struct Args {
     var replayPath: String? = nil     // --replay <file.dsrec>：按录制应答回放
     var radioPort: UInt16 = 0         // --radio-port <n>：模拟 radio 可达性端口
     var cameraPort: UInt16 = 6769     // --camera-port <n|0>：MOCK 摄像头通道端口（0 = 关闭；非 SystemCore 真实协议，见协议档案待实测）
+    var statsFile: String? = nil       // --stats-file <path>：每秒追加真实收包数与单调时钟
     var mrc = false                   // --mrc：扮演 SystemCore（MrcComm V2 协议）
 }
 
@@ -40,6 +41,7 @@ let args: Args = {
         case "--replay": a.replayPath = value()
         case "--radio-port": if let v = value(), let p = UInt16(v) { a.radioPort = p }
         case "--camera-port": if let v = value(), let p = UInt16(v) { a.cameraPort = p }
+        case "--stats-file": a.statsFile = value()
         case "--mrc": a.mrc = true
         case "--quiet": a.quiet = true
         default: break
@@ -286,6 +288,8 @@ let mrcStart = Date()   // Sendable 常量，无需 nonisolated(unsafe)
 
 let robot = SimRobot()
 nonisolated(unsafe) var replayCursor = 0
+nonisolated(unsafe) var packetStatsHandle: FileHandle?
+nonisolated(unsafe) var packetStatsTimer: DispatchSourceTimer?
 
 func runUDP(_ a: Args) {
     let rxSock = socket(AF_INET, SOCK_DGRAM, 0)
@@ -305,6 +309,25 @@ func runUDP(_ a: Args) {
     }
     // DS 按真机要求 bind 1150；模拟器 txSock 保持临时源端口，避免同机抢占。
     guard rxBind == 0 else { simLog("udp bind failed (port \(a.udpPort) in use?)"); exit(1) }
+
+    if let path = a.statsFile {
+        FileManager.default.createFile(atPath: path, contents: nil)
+        guard let handle = FileHandle(forWritingAtPath: path) else {
+            FileHandle.standardError.write(Data("cannot open packet stats file\n".utf8))
+            exit(1)
+        }
+        packetStatsHandle = handle
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now(), repeating: 1.0, leeway: .milliseconds(50))
+        timer.setEventHandler {
+            let line = String(format: "{\"at\":%.6f,\"packets\":%llu}\n",
+                              ProcessInfo.processInfo.systemUptime, robot.packetCount)
+            _ = handle.seekToEndOfFile()
+            handle.write(Data(line.utf8))
+        }
+        timer.resume()
+        packetStatsTimer = timer
+    }
 
     DispatchQueue.global(qos: .userInitiated).async {
         var buffer = [UInt8](repeating: 0, count: 4096)

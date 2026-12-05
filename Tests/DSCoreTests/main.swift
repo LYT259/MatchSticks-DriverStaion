@@ -254,6 +254,7 @@ func responseDecodeTags() {
     check(p?.ramUsedBytes == 100, "ram used")
     check(p?.ramTotalBytes == 200, "ram total")
     check(p?.diskFreeBytes == 300, "disk free")
+    check(p?.diskFreeBytesValid == true, "合法 4 字节 Disk 布局保留有效值")
     check(abs((p?.can.utilizationPercent ?? 0) - 0.25) < 0.001, "can util")
     check(p?.can.busOffCount == 1, "can busOff")
     check(p?.can.txFullCount == 2, "can txFull")
@@ -262,6 +263,17 @@ func responseDecodeTags() {
     check(p?.joystickOutputs.count == 1, "joy output count")
     check(p?.joystickOutputs.first?.leftRumble == 11, "left rumble")
     check(p?.joystickOutputs.first?.rightRumble == 22, "right rumble")
+}
+
+func rio1UnknownDiskLayoutIsNotInvented() {
+    var w = ByteWriter()
+    w.u16be(41); w.u8(0x01); w.u8(0x00); w.u8(0x31); w.u16be(0x0C8D); w.u8(0x01)
+    NICodec.appendTag(0x04, Data([0x00, 0x00, 0x00, 0x06, 0xC4, 0x2C, 0x70, 0x00]), to: &w)
+    let p = NICodec.decodeResponse(w.data)
+    check(p != nil, "roboRIO 1.0 实物 8 字节 Disk 标签不使整个应答失效")
+    check(p?.presentTags.contains(0x04) == true, "未知 Disk 布局仍保留实物标签事实")
+    check(p?.diskFreeBytes == 0, "未知 Disk 布局不把前四字节 6 伪造成可用空间")
+    check(p?.diskFreeBytesValid == false, "未知 Disk 布局明确无有效值")
 }
 
 func rio1CPUCountAndCoreGolden() {
@@ -388,6 +400,7 @@ runTest("controlPacketDateAndTimezoneTags", controlPacketDateAndTimezoneTags)
 runTest("controlDecodeRoundTrip", controlDecodeRoundTrip)
 runTest("responseGoldenHeader", responseGoldenHeader)
 runTest("responseDecodeTags", responseDecodeTags)
+runTest("rio1UnknownDiskLayoutIsNotInvented", rio1UnknownDiskLayoutIsNotInvented)
 runTest("rio1CPUCountAndCoreGolden", rio1CPUCountAndCoreGolden)
 runTest("responseRejectsWrongVersionAndShortData", responseRejectsWrongVersionAndShortData)
 runTest("malformedTagBounds", malformedTagBounds)
@@ -410,6 +423,7 @@ runTest("sendDisableNowSynchronous", sendDisableNowSynchronousTests)
 runTest("sendDisableNowLatch", sendDisableNowLatchTests)
 runTest("loopbackIntegration", loopbackIntegrationTest)
 runTest("refreshConnectionDecision", refreshConnectionDecisionTests)
+runTest("refreshConnectionRebindsImmediately", refreshConnectionRebindsImmediately)
 runTest("refreshConnectionSafety", refreshConnectionSafetyScenario)
 runTest("refreshConnectionRescue", refreshConnectionRescueScenario)
 runAllPhase2Tests()
