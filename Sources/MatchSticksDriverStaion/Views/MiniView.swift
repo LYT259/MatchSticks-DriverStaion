@@ -33,7 +33,8 @@ struct MiniConsoleBar: View {
         Group {
             switch model.miniReferenceStyle {
             case .niClassic:
-                MiniNIClassicView(model: model, flow: flow, refresh: refresh)
+                MiniNIClassicView(model: model, flow: flow, refresh: refresh,
+                                  openPermissions: { flow.send(.permissionsRequested) })
             case .firstModern:
                 FIRSTDriverStationView(model: model, flow: flow, refresh: refresh)
             }
@@ -84,9 +85,7 @@ struct MiniSafetyControls: View {
             }
             .buttonStyle(DSActionStyle(color: DSTheme.success, prominent: true))
             .disabled(!model.canEnable || model.remoteEstopReported)
-            .help(model.remoteEstopReported
-                  ? tr("机器人仍报告急停，使能不可用；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。")
-                  : tr("使能机器人（需已连接且无急停）"))
+            .help(model.enableActionExplanation)
             Button { model.setEnabled(false) } label: {
                 Label(tr("失能"), systemImage: "stop.fill").frame(minWidth: 64, minHeight: 26)
             }
@@ -97,6 +96,33 @@ struct MiniSafetyControls: View {
             .buttonStyle(DSActionStyle(color: DSTheme.danger, prominent: true))
             .disabled(model.estopEngaged)
             .help(tr("急停"))
+        }
+    }
+}
+
+struct MiniEnableGateNotice: View {
+    let model: DSModel
+    var explanation: String? = nil
+    var openPermissions: () -> Void = {}
+
+    var body: some View {
+        let text = explanation ?? model.enableExplanation
+        if !text.isEmpty && (explanation != nil || !model.enabled) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(text)
+                    .font(.system(size: 10))
+                    .foregroundStyle(DSTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 300, alignment: .leading)
+                if !model.stopGateAllowsEnable {
+                    Button(tr("权限与帮助"), action: openPermissions)
+                        .font(.system(size: 10, weight: .medium))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(DSTheme.accentText)
+                }
+            }
+            .frame(maxWidth: 300, alignment: .leading)
+            .accessibilityElement(children: .contain)
         }
     }
 }

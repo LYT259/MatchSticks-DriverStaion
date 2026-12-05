@@ -49,7 +49,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
     }
 
     for invalid in [1, 2, 3, 4] {
-        let model = DSModel(persistenceEnabled: false)
+        let model = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
         let spy = CountdownSpeechSpy()
         model.practiceCountdownSpeech = spy
         model.practiceStartDelay = TimeInterval(invalid)
@@ -73,7 +73,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
           "normalized preparation delay survives recreating the model")
 
     for language in [LanguageMode.chinese, .english] {
-        let model = DSModel(persistenceEnabled: false)
+        let model = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
         let spy = CountdownSpeechSpy()
         var now: TimeInterval = 100
         model.practiceCountdownSpeech = spy
@@ -99,7 +99,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
     }
     LanguageManager.shared.setMode(.system)
 
-    let partialCatchUp = DSModel(persistenceEnabled: false)
+    let partialCatchUp = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     let partialCatchUpSpy = CountdownSpeechSpy()
     var partialCatchUpNow: TimeInterval = 0
     partialCatchUp.practiceCountdownSpeech = partialCatchUpSpy
@@ -119,7 +119,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
           "partial catch-up still plays 1 at its normal threshold")
     partialCatchUp.aStop()
 
-    let seven = DSModel(persistenceEnabled: false)
+    let seven = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     let sevenSpy = CountdownSpeechSpy()
     var sevenNow: TimeInterval = 0
     seven.practiceCountdownSpeech = sevenSpy
@@ -137,7 +137,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
     check(sevenSpy.cues.last == .go, "长倒数最终报 go")
     seven.aStop()
 
-    let immediate = DSModel(persistenceEnabled: false)
+    let immediate = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     let immediateSpy = CountdownSpeechSpy()
     immediate.practiceCountdownSpeech = immediateSpy
     immediate.practiceStartDelay = 0
@@ -145,7 +145,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
     check(immediateSpy.cues == [.go], "0 秒只说 go，不说准备句")
     immediate.aStop()
 
-    let muted = DSModel(persistenceEnabled: false)
+    let muted = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     let mutedSpy = CountdownSpeechSpy()
     muted.practiceCountdownSpeech = mutedSpy
     muted.soundsEnabled = false
@@ -153,7 +153,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
     muted.startPractice()
     check(mutedSpy.cues.isEmpty, "从开始就静音时不播放倒数")
 
-    let stopped = DSModel(persistenceEnabled: false)
+    let stopped = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     let stoppedSpy = CountdownSpeechSpy()
     stopped.practiceCountdownSpeech = stoppedSpy
     stopped.practiceStartDelay = 5
@@ -166,7 +166,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
     check(!stopped.practiceActive, "E-Stop 同时中止 Practice 时序")
     stopped.aStop()
 
-    let abortAudio = DSModel(persistenceEnabled: false)
+    let abortAudio = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     abortAudio.practiceCountdownSpeech = CountdownSpeechSpy()
     abortAudio.enableDisableSoundsEnabled = false
     abortAudio.practiceStartDelay = 0

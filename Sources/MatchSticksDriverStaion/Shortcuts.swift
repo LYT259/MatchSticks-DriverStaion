@@ -1,58 +1,190 @@
 import AppKit
+import CoreGraphics
+import Carbon.HIToolbox
 import DSCore
 
-// MARK: - 前台输入：键盘快捷键 + 输入框外点击退出编辑
-// 键盘（NI DS 语义；本阶段为应用前台监听，全局 CGEventTap 属 Phase 4 + Input Monitoring 权限）
-//
-// Space        = E-Stop
-// Enter        = Disable
-// [ + ] + \    = Enable（按住 [ 与 ] 再按 \）
-// Esc + I      = E-Stop 复位（First DS 语义：按住 Esc 再按 I）
-// F1           = 重扫手柄
-//
-// 鼠标：聚焦输入框时，点击其 bounds 之外结束编辑；框内点击不处理。
+enum GlobalStopEvidence {
+    case permissionRequired, tapUnavailable, secureInput, ready
+
+    static var secureInputReason: String {
+        tr("macOS 安全输入正在阻止全局停机键。请退出密码输入或关闭终端的安全键盘输入，然后重新检测。")
+    }
+}
 
 @MainActor
-final class ShortcutManager {
-    private var model: DSModel?
-    private var keyDownMonitor: Any?
-    private var keyUpMonitor: Any?
-    private var mouseDownMonitor: Any?
-    private var pressedKeys = Set<UInt16>()
-    private var escPressedAt: Date?
+protocol GlobalStopTap: AnyObject {
+    var permissionGranted: Bool { get }
+    var secureInputActive: Bool { get }
+    var isEnabled: Bool { get }
+    func install(_ receive: @escaping (CGEventType, CGEvent) -> Void)
+    func reenable()
+    func invalidate()
+}
 
-    private enum Codes {
-        static let space: UInt16 = 49
-        static let enter: UInt16 = 36
-        static let bracketL: UInt16 = 33
-        static let bracketR: UInt16 = 30
-        static let backslash: UInt16 = 42
-        static let esc: UInt16 = 53
-        static let i: UInt16 = 34
-        static let f1: UInt16 = 122
-        static let backspace: UInt16 = 51
+@MainActor
+final class SessionStopTap: GlobalStopTap {
+    private var port: CFMachPort?
+    private var source: CFRunLoopSource?
+    private var receive: ((CGEventType, CGEvent) -> Void)?
+
+    var permissionGranted: Bool { CGPreflightListenEventAccess() }
+    var secureInputActive: Bool { IsSecureEventInputEnabled() }
+    var isEnabled: Bool {
+        guard let port, let source, CFMachPortIsValid(port), CFRunLoopSourceIsValid(source) else { return false }
+        return CGEvent.tapIsEnabled(tap: port)
     }
 
-    func install(model: DSModel) {
-        self.model = model
-        guard keyDownMonitor == nil else { return }
-
-        keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self else { return event }
-            // 输入框聚焦时不拦截（队伍号 / Game Data 等字段）
-            if Self.isTextInputFocused() {
-                self.pressedKeys.insert(event.keyCode)
-                return event
-            }
-            return self.handleKeyDown(event)
+    func install(_ receive: @escaping (CGEventType, CGEvent) -> Void) {
+        invalidate()
+        guard permissionGranted else { return }
+        let mask = CGEventMask(1) << CGEventType.keyDown.rawValue
+        guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+            options: .listenOnly, eventsOfInterest: mask, callback: { _, type, event, context in
+                if let context {
+                    // The source is installed exclusively on the main run loop, including event tracking.
+                    MainActor.assumeIsolated {
+                        Unmanaged<SessionStopTap>.fromOpaque(context).takeUnretainedValue().receive?(type, event)
+                    }
+                }
+                return Unmanaged.passUnretained(event)
+            }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return }
+        guard let source = CFMachPortCreateRunLoopSource(nil, port, 0) else {
+            CFMachPortInvalidate(port)
+            return
         }
-        keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
+        self.receive = receive
+        self.port = port
+        self.source = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        reenable()
+    }
+
+    func reenable() {
+        if let port { CGEvent.tapEnable(tap: port, enable: true) }
+    }
+
+    func invalidate() {
+        if let source { CFRunLoopSourceInvalidate(source) }
+        if let port { CFMachPortInvalidate(port) }
+        source = nil
+        port = nil
+        receive = nil
+    }
+
+    deinit {
+        if let source { CFRunLoopSourceInvalidate(source) }
+        if let port { CFMachPortInvalidate(port) }
+    }
+}
+
+enum SafetyShortcut {
+    enum Source { case local, session }
+    enum Action { case estop, disable, autonomousStop }
+
+    static func action(code: UInt16, source: Source, enabled: Bool, practice: Bool, autonomous: Bool,
+                       textFocused: Bool, commandModified: Bool) -> Action? {
+        // While driving, a modifier must never mask a stop. Idle foreground editing and
+        // Command/Control/Option chords belong to the operator's application.
+        if !enabled && !practice && (source == .session || textFocused || commandModified) { return nil }
+        switch code {
+        case 49: return .estop
+        case 36, 76: return .disable
+        case 51 where enabled && autonomous: return .autonomousStop
+        default: return nil
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class ShortcutManager: NSObject {
+    @ObservationIgnored weak var model: DSModel?
+    @ObservationIgnored private let tap: GlobalStopTap
+    @ObservationIgnored private var monitors: [Any] = []
+    @ObservationIgnored private var pressedKeys = Set<UInt16>()
+    // Both APIs see the same hardware timestamp. Keep only handled stop keys (at most four).
+    @ObservationIgnored private var lastHandled: [UInt16: CGEventTimestamp] = [:]
+    private(set) var evidence: GlobalStopEvidence = .permissionRequired
+
+    init(tap: GlobalStopTap) {
+        self.tap = tap
+        super.init()
+        evidence = liveEvidence
+    }
+
+    private var liveEvidence: GlobalStopEvidence {
+        guard tap.permissionGranted else { return .permissionRequired }
+        guard tap.isEnabled else { return .tapUnavailable }
+        return tap.secureInputActive ? .secureInput : .ready
+    }
+
+    var currentEvidence: GlobalStopEvidence {
+        // Observe the published state for SwiftUI, and require fresh system evidence before enabling.
+        let confirmed = evidence == .ready
+        let current = liveEvidence
+        return current == .ready && !confirmed ? .tapUnavailable : current
+    }
+    var isReady: Bool { currentEvidence == .ready }
+
+    func refresh() {
+        if evidence == .ready && liveEvidence != .ready { recoverDisabledTap() }
+        if tap.permissionGranted && !tap.isEnabled {
+            tap.install { [weak self] type, event in self?.receive(type, event) }
+        }
+        if !tap.permissionGranted { tap.invalidate() }
+        publishEvidence()
+    }
+
+    private func publishEvidence() {
+        let current = liveEvidence
+        if evidence != current { evidence = current }
+    }
+
+    // The callback retries the existing port first. Losing either piece of evidence trips
+    // the interlock synchronously, even during a disabled Practice countdown.
+    func recoverDisabledTap() {
+        tap.reenable()
+        let enabled = tap.isEnabled
+        if !enabled || !tap.permissionGranted { tap.invalidate() }
+        publishEvidence()
+        if evidence != .ready { model?.stopForGlobalEstopLoss() }
+    }
+
+    // Secure Event Input suppresses key delivery without necessarily disabling the port.
+    // Sample the read-only system flag before publishing each active control snapshot.
+    func checkSecureInputWhileDriving() {
+        guard evidence == .ready, tap.secureInputActive else { return }
+        publishEvidence()
+        model?.stopForGlobalEstopLoss()
+    }
+
+    func checkWhileDriving() {
+        guard evidence == .ready, liveEvidence != .ready else { return }
+        recoverDisabledTap()
+    }
+
+    private func receive(_ type: CGEventType, _ event: CGEvent) {
+        switch type {
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            recoverDisabledTap()
+        case .keyDown:
+            guard let code = UInt16(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else { return }
+            _ = handleSafetyKey(code: code, timestamp: event.timestamp, source: .session)
+        default: break
+        }
+    }
+
+    func install() {
+        guard monitors.isEmpty else { return }
+        let down = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
-            self.pressedKeys.remove(event.keyCode)
-            if event.keyCode == Codes.esc { self.escPressedAt = nil }
+            return self.localKeyDown(event, in: event.window ?? NSApp.keyWindow)
+        }
+        let up = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
+            self?.pressedKeys.remove(event.keyCode)
             return event
         }
-        mouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
+        let mouse = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
             guard let window = event.window, Self.isTextInput(window.firstResponder),
                   let input = window.firstResponder as? NSView else { return event }
             if !input.convert(input.bounds, to: nil).contains(event.locationInWindow) {
@@ -60,49 +192,80 @@ final class ShortcutManager {
             }
             return event
         }
+        monitors = [down, up, mouse].compactMap { $0 }
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(becameActive(_:)), name: NSApplication.didBecomeActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(resignedActive(_:)), name: NSApplication.didResignActiveNotification, object: nil)
+        refresh()
     }
 
-    private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
-        let code = event.keyCode
-        pressedKeys.insert(code)
+    @objc private func becameActive(_ notification: Notification) { refresh() }
+    @objc private func resignedActive(_ notification: Notification) { pressedKeys.removeAll() }
 
-        switch code {
-        case Codes.space:
-            model?.triggerEstop()
-            return nil
-        case Codes.enter:
-            model?.setEnabled(false)
-            return nil
-        case Codes.backslash:
-            if pressedKeys.contains(Codes.bracketL), pressedKeys.contains(Codes.bracketR) {
-                model?.setEnabled(true)
-                return nil
-            }
-        case Codes.i:
-            // Esc 按住 ≥0（First DS 为长按 1s；此处按下即计，抬起清零，长按体验一致）
-            if let at = escPressedAt, Date().timeIntervalSince(at) >= 0, pressedKeys.contains(Codes.esc) {
-                model?.resetEstop()
-                return nil
-            }
-        case Codes.esc:
-            escPressedAt = Date()
-        case Codes.f1:
+    func uninstall() {
+        for monitor in monitors { NSEvent.removeMonitor(monitor) }
+        monitors.removeAll()
+        NotificationCenter.default.removeObserver(self)
+        pressedKeys.removeAll()
+        lastHandled.removeAll()
+        tap.invalidate()
+        publishEvidence()
+        model?.stopForGlobalEstopLoss()
+    }
+
+    func localKeyDown(_ event: NSEvent, in window: NSWindow?) -> NSEvent? {
+        let focused = Self.isTextInput(window?.firstResponder)
+        let commandModified = !event.modifierFlags.intersection([.command, .control, .option]).isEmpty
+        if handleSafetyKey(code: event.keyCode,
+                           timestamp: event.cgEvent?.timestamp ?? UInt64((event.timestamp * 1e9).rounded()),
+                           source: .local, textFocused: focused, commandModified: commandModified,
+                           endEditing: { Self.endEditingForStop(in: window) }) { return nil }
+
+        if focused { return event }
+        pressedKeys.insert(event.keyCode)
+        switch event.keyCode {
+        case 42 where pressedKeys.contains(33) && pressedKeys.contains(30):
+            model?.setEnabled(true)
+        case 34 where pressedKeys.contains(53):
+            model?.resetEstop()
+        case 122:
             model?.rescanJoysticks()
-            return nil
-        case Codes.backspace:
-            model?.aStop() // NI DS 语义：Backspace = A-Stop
-            return nil
-        default:
-            break
+        default: return event
         }
-        return event
+        return nil
+    }
+
+    // true asks only the local AppKit caller to swallow the key. The passive session tap
+    // always passes the event on. A global-first stop must still dismiss a focused editor.
+    @discardableResult
+    func handleSafetyKey(code: UInt16, timestamp: CGEventTimestamp, source: SafetyShortcut.Source,
+                         textFocused: Bool = false, commandModified: Bool = false,
+                         endEditing: () -> Void = {}) -> Bool {
+        guard let model else { return false }
+        if timestamp == 0 || lastHandled[code] != timestamp {
+            guard let action = SafetyShortcut.action(code: code, source: source, enabled: model.enabled,
+                practice: model.practiceActive, autonomous: model.mode == .autonomous,
+                textFocused: textFocused, commandModified: commandModified) else { return false }
+            lastHandled[code] = timestamp
+            switch action {
+            case .estop: model.triggerEstop()
+            case .disable: model.setEnabled(false)
+            case .autonomousStop: model.aStop()
+            }
+        }
+        if source == .local && textFocused { endEditing() }
+        return true
+    }
+
+    private static func endEditingForStop(in window: NSWindow?) {
+        if let editor = window?.firstResponder as? NSTextView, editor.isFieldEditor,
+           let control = editor.delegate as? NSControl {
+            _ = control.abortEditing()
+        }
+        window?.makeFirstResponder(nil)
     }
 
     private static func isTextInput(_ responder: NSResponder?) -> Bool {
         responder is NSTextView || responder is NSTextField
-    }
-
-    private static func isTextInputFocused() -> Bool {
-        isTextInput(NSApp.keyWindow?.firstResponder)
     }
 }

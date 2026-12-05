@@ -121,7 +121,8 @@ struct FIRSTDriverStationView: View {
 
     @ViewBuilder private var pageContent: some View {
         if leftPage == .opModes {
-            FIRSTDSMainPage(model: model, refresh: refresh) {
+            FIRSTDSMainPage(model: model, refresh: refresh,
+                            openPermissions: { flow.send(.permissionsRequested) }) {
                 rightPane
             }
         } else {

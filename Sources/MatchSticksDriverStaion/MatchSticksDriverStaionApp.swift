@@ -8,7 +8,6 @@ import DSCore
 #endif
 struct MatchSticksDriverStaionApp: App {
     @State private var model = DSModel()
-    @State private var shortcuts = ShortcutManager()
     @State private var updates = UpdateCenter()
     @State private var windowFlow = DriverStationWindowFlow()
     // SwiftUI 在 App.run() 阶段会安装自己的 NSApplication.delegate；在 init() 里直接赋值会被覆盖，
@@ -29,7 +28,7 @@ struct MatchSticksDriverStaionApp: App {
             RootView(model: model, updates: updates, windowFlow: windowFlow)
                 .frame(minWidth: 1040, minHeight: 740)
                 .task {
-                    shortcuts.install(model: model)
+                    model.shortcuts.install()
                     model.start()
                     updates.attach(model: model)
                     updates.start()
@@ -138,7 +137,7 @@ struct RootView: View {
                 Divider()
                 pageContent.frame(maxWidth: .infinity, maxHeight: .infinity)
                 Divider()
-                SafetyControlBar(model: model)
+                SafetyControlBar(model: model, openPermissions: { windowFlow.send(.permissionsRequested) })
             }
             .background(DSTheme.canvas)
         }
@@ -157,7 +156,17 @@ struct RootView: View {
         .background(WindowChromeAccessory {
             WindowChromeControls(windowFlow: windowFlow, updates: updates)
         })
-        .onAppear { bindWindowFlow() }
+        .onAppear {
+            bindWindowFlow()
+            presentPermissionsRequest()
+        }
+        .onChange(of: windowFlow.permissionsRequestPending) { _, _ in
+            presentPermissionsRequest()
+        }
+    }
+
+    private func presentPermissionsRequest() {
+        if windowFlow.consumePermissionsRequest() { selection = .permissions }
     }
 
     /// 绑定窗口效果执行器：优先用 WindowIdentity 登记的真实窗口；Mini / 主窗口不存在时经 SwiftUI openWindow 重建。
@@ -228,7 +237,7 @@ struct RootView: View {
     @ViewBuilder private var pageContent: some View {
         switch selection {
         case .room: PracticeRoomView(room: room)
-        case .operation: OperationView(model: model)
+        case .operation: OperationView(model: model, openPermissions: { windowFlow.send(.permissionsRequested) })
         case .setup: SetupView(model: model, simProcess: $simProcess, draft: connectionDraft)
         case .settings: SettingsView(model: model)
         case .usb: USBDevicesView(model: model)
@@ -244,6 +253,7 @@ struct RootView: View {
 // Available from every page; all actions call the existing safety-gated model.
 struct SafetyControlBar: View {
     let model: DSModel
+    var openPermissions: () -> Void = {}
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
@@ -262,7 +272,7 @@ struct SafetyControlBar: View {
                 }
                 .buttonStyle(DSActionStyle(color: DSTheme.success, prominent: true))
                 .disabled(!model.canEnable || model.remoteEstopReported)
-                .help(model.remoteEstopReported ? tr("机器人仍报告急停，使能不可用；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。") : tr("使能机器人（需已连接且无急停）"))
+                .help(model.enableActionExplanation)
                 // Intentionally no keyboardShortcut: only ShortcutManager's three-key chord enables.
                 Button { model.setEnabled(false) } label: {
                     controlLabel(tr("失能"), hint: "Return", symbol: "stop.fill")
@@ -276,8 +286,15 @@ struct SafetyControlBar: View {
                 .disabled(model.estopEngaged)
             }
             if !model.enableExplanation.isEmpty || model.estopEngaged {
-                HStack(alignment: .center, spacing: 10) {
-                    Text(model.enableExplanation).font(.system(size: 12)).foregroundStyle(DSTheme.textSecondary)
+                HStack(alignment: .top, spacing: 10) {
+                    Text(model.enableExplanation)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DSTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if !model.stopGateAllowsEnable {
+                        Button(tr("权限与帮助"), action: openPermissions)
+                    }
                     if model.estopEngaged {
                         Button(tr("复位急停")) { model.resetEstop() }
                             .help(tr("先请求重启机器人程序；若急停锁存未解除，请在 roboRIO 上重启控制器（Reboot）。快捷键：Esc + I。"))

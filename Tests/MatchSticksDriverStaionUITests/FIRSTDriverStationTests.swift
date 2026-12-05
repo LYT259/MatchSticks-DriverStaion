@@ -65,7 +65,7 @@ func firstDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
 
     // ===== ③ 整页 @2x 渲染，按官方截图取色 =====
     let model = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.firstds").defaults,
-                        persistenceEnabled: false)
+                        persistenceEnabled: false, globalStopTap: TestStopTap())
     model.protocolKind = .mrc
     model.teamNumber = 1
     model.commState = .connected(host: "10.0.100.5")
@@ -147,6 +147,25 @@ func firstDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     }
     check(gridlineSitsAtTopEdge(), "the plot's top gridline stays 18.5pt below the chart card's top edge")
 
+    let deniedTap = TestStopTap(enabled: false)
+    deniedTap.permissionGranted = false
+    let deniedModel = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.firstds-denied").defaults,
+                              persistenceEnabled: false, globalStopTap: deniedTap)
+    deniedModel.commState = .connected(host: "127.0.0.1")
+    guard let deniedPage = renderedRetina(FIRSTDriverStationView(model: deniedModel, flow: DriverStationWindowFlow(),
+                                                                 refresh: RobotRefreshFlow())
+                                            .frame(width: 1250, height: 200),
+                                        width: 1250, height: 200),
+          let deniedPixel = deniedPage.colorAt(x: 2000, y: 20) else {
+        check(false, "the FIRST gate-denied page renders for its visible explanation")
+        return
+    }
+    dumpBitmapIfRequested(deniedPage, name: "first-ds-gate-denied-1250x200@2x")
+    check(abs(Double(deniedPixel.redComponent) - 0x46 / 255) <= 0.04 &&
+              abs(Double(deniedPixel.greenComponent) - 0x46 / 255) <= 0.04 &&
+              abs(Double(deniedPixel.blueComponent) - 0x46 / 255) <= 0.04,
+          "FIRST reserves a visible banner for the gate explanation instead of hiding it in a tooltip")
+
     // ===== ③b 其它页：手柄 / 设置 / 日志 / 告警各渲染一张（存盘供目检），并确认关键控件画出来了 =====
     let gamepad = HIDDeviceSnapshot(
         uniqueID: "test-pad", name: "DualSense Edge Wireless Controller",
@@ -195,6 +214,13 @@ func firstDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     }
     let miniSource = source("Sources/MatchSticksDriverStaion/Views/MiniView.swift")
     let appSource = source("Sources/MatchSticksDriverStaion/MatchSticksDriverStaionApp.swift")
+    let mainSource = source("Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSMainPage.swift")
+    check(mainSource.contains("struct FIRSTDSEnableGateNotice") &&
+              mainSource.contains(".fixedSize(horizontal: false, vertical: true)") &&
+              mainSource.contains("openPermissions") &&
+              mainSource.contains("help: model.enableActionExplanation") &&
+              mainSource.contains(".disabled(model.estopEngaged || practiceRunning || model.enabled || !model.stopGateAllowsEnable)"),
+          "FIRST Enable and Match expose the real refusal, full-length guidance and permission navigation")
     check(!miniSource.isEmpty && !appSource.isEmpty, "FIRST Driver Station tests load their source fixtures")
     check(miniSource.contains("case .firstModern:") &&
               miniSource.contains("FIRSTDriverStationView(model: model, flow: flow, refresh: refresh)"),

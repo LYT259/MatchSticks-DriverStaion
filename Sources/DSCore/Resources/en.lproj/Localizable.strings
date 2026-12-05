@@ -384,12 +384,6 @@
 "打开本地网络设置" = "Open Local Network Settings";
 "打开隐私与安全性" = "Open Privacy & Security";
 "键盘快捷键" = "Keyboard Shortcuts";
-"当前版本的快捷键仅在应用处于前台时生效。" = "In this version, shortcuts work only while the app is in the foreground.";
-"无需额外授权" = "No extra permission needed";
-"当前尚未提供后台全局快捷键。切换到其他应用后，请勿依赖键盘快捷键操作机器人。" = "No background global shortcuts yet. After switching to another app, don't rely on keyboard shortcuts to control the robot.";
-"系统的「输入监控」已授权，当前版本暂不使用此权限。" = "The system's Input Monitoring is granted; this version does not use it.";
-"「输入监控」未授权不影响当前功能，无需为此开启权限。" = "Input Monitoring not being granted doesn't affect current features; no need to enable it.";
-"输入监控仅用于将来的后台按键功能。" = "Input Monitoring is only for future background key features.";
 "重新检测" = "Re-check";
 "防火墙" = "Firewall";
 "仅在启用防火墙且通信异常时检查。" = "Check only if the firewall is on and comms misbehave.";
@@ -791,3 +785,14 @@
 "诊断记录无法打包上传：%@" = "Could not package a diagnostic log for upload: %@";
 "待发送的诊断记录超过上限，丢弃最旧的 %d 份" = "Too many diagnostic logs waiting; dropped the oldest %d";
 "已关闭共享，删除 %d 份待发送的诊断记录" = "Sharing turned off; deleted %d diagnostic logs waiting to be sent";
+
+"全局急停监听未就绪。请在「权限与帮助」开启输入监控并重新检测。" = "Global E-Stop is unavailable. Open Permissions & Help, allow Input Monitoring, and check again.";
+"全局急停监听失效：已强制失能并中止练习。请在「权限与帮助」重新检测。" = "Global E-Stop lost. Outputs disabled and any running Practice stopped. Check again in Permissions & Help.";
+"Practice 已由操作员中止" = "Practice stopped by the operator";
+"全局急停监听已就绪" = "Global E-Stop ready";
+"全局急停监听未就绪" = "Global E-Stop unavailable";
+"机器人使能或练习运行时，在其他应用中也可按空格急停、按主键盘或小键盘回车失能。" = "While enabled or running Practice, press Space to E-Stop or Return or keypad Enter to disable from any app.";
+"输入监控已授权，但监听器未启动，无法使能机器人。请重新检测，必要时退出并重新打开应用。" = "Input Monitoring is allowed, but the listener is inactive. Robot enable is blocked. Check again, then quit and reopen the app if needed.";
+"在「系统设置 → 隐私与安全性 → 输入监控」开启 MatchSticks Driver Station。安装新的未公证版本后，可能需要重新勾选。若已勾选仍未就绪，请退出并重新打开应用。" = "In System Settings → Privacy & Security → Input Monitoring, turn on MatchSticks Driver Station. You may need to toggle it again after installing an updated ad-hoc build. If it is on but the listener is still unavailable, quit and reopen the app.";
+"请求输入监控权限" = "Request Input Monitoring";
+"macOS 安全输入正在阻止全局停机键。请退出密码输入或关闭终端的安全键盘输入，然后重新检测。" = "macOS Secure Event Input is blocking global stop keys. Leave the password field or turn off Secure Keyboard Entry in Terminal, then check again.";

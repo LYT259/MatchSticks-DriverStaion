@@ -26,7 +26,7 @@ private enum SafetyPracticeInterruption: CaseIterable {
 
 @MainActor
 private func makeActiveSafetyPractice(clock: SafetyPracticeClock) -> (DSModel, CountdownSpeechSpy) {
-    let model = DSModel(persistenceEnabled: false)
+    let model = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     let speech = CountdownSpeechSpy()
     model.enableDisableSoundsEnabled = false
     model.soundsEnabled = false
@@ -44,7 +44,7 @@ private func makeActiveSafetyPractice(clock: SafetyPracticeClock) -> (DSModel, C
 
 @MainActor
 func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
-    let remote = DSModel(persistenceEnabled: false)
+    let remote = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     remote.enableDisableSoundsEnabled = false
     remote.commState = .connected(host: "127.0.0.1")
     remote.robotStatus.estop = true
@@ -56,7 +56,7 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     check(!remote.enabled, "safety: direct enable cannot bypass remote E-Stop")
     remote.setEnabled(false)
 
-    let practice = DSModel(persistenceEnabled: false)
+    let practice = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     practice.enableDisableSoundsEnabled = false
     practice.soundsEnabled = false
     practice.practiceCountdownSpeech = CountdownSpeechSpy()
@@ -68,7 +68,7 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     check(!practice.enabled, "safety: Practice automatic enable honors remote E-Stop")
     practice.aStop()
 
-    let disable = DSModel(persistenceEnabled: false)
+    let disable = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     disable.enableDisableSoundsEnabled = false
     disable.commState = .connected(host: "127.0.0.1")
     disable.setEnabled(true)
@@ -77,7 +77,7 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     disable.setEnabled(false)
     check(!disable.latestPublishedSnapshotEnabled, "safety: manual disable refreshes the snapshot synchronously")
 
-    let modeSwitch = DSModel(persistenceEnabled: false)
+    let modeSwitch = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     modeSwitch.enableDisableSoundsEnabled = false
     modeSwitch.commState = .connected(host: "127.0.0.1")
     modeSwitch.setEnabled(true)
@@ -98,7 +98,7 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
           && !modeSwitch.latestPublishedSnapshotEnabled,
           "safety: Test to Teleop also disables before publishing the new mode")
 
-    let practiceMode = DSModel(persistenceEnabled: false)
+    let practiceMode = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     practiceMode.enableDisableSoundsEnabled = false
     practiceMode.soundsEnabled = false
     practiceMode.practiceCountdownSpeech = CountdownSpeechSpy()
@@ -111,7 +111,7 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     practiceMode.aStop()
 
     let opMode = MRCOpModeInfo(name: "Auto A", group: "Auto", description: "", hash: 0x1234)
-    let opModeSwitch = DSModel(persistenceEnabled: false)
+    let opModeSwitch = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     opModeSwitch.enableDisableSoundsEnabled = false
     opModeSwitch.commState = .connected(host: "127.0.0.1")
     opModeSwitch.setEnabled(true)
@@ -119,7 +119,7 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     check(opModeSwitch.selectedOpModeHash == 0, "safety: enabled OpMode change is rejected")
     opModeSwitch.setEnabled(false)
 
-    let practiceOpMode = DSModel(persistenceEnabled: false)
+    let practiceOpMode = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     practiceOpMode.enableDisableSoundsEnabled = false
     practiceOpMode.soundsEnabled = false
     practiceOpMode.practiceCountdownSpeech = CountdownSpeechSpy()
@@ -130,7 +130,7 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     practiceOpMode.aStop()
 
     let feed = SafetyDisconnectFeed()
-    let disconnect = DSModel(persistenceEnabled: false)
+    let disconnect = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     disconnect.hidPoller = { feed.devices }
     disconnect.pollAndPublishSnapshot()
     check(disconnect.latestPublishedJoysticks.count == 2
@@ -214,7 +214,7 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
         ("practiceDelayTime", "4"),
     ]
     for lock in ["enabled", "robot", "practice"] {
-        let model = DSModel(persistenceEnabled: false)
+        let model = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
         model.enableDisableSoundsEnabled = false
         model.soundsEnabled = false
         model.practiceCountdownSpeech = CountdownSpeechSpy()
@@ -240,7 +240,7 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     }
 
     let operationFeed = SafetyDisconnectFeed()
-    let operationLock = DSModel(persistenceEnabled: false)
+    let operationLock = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     operationLock.enableDisableSoundsEnabled = false
     operationLock.soundsEnabled = false
     operationLock.practiceCountdownSpeech = CountdownSpeechSpy()
@@ -336,7 +336,7 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     check(quitObservations.count == 1, "safety: repeated termination does not duplicate the active-run disable")
 
     let sleepClock = SafetyPracticeClock()
-    let sleep = DSModel(persistenceEnabled: false)
+    let sleep = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     sleep.enableDisableSoundsEnabled = false
     sleep.soundsEnabled = false
     let sleepSpeech = CountdownSpeechSpy()

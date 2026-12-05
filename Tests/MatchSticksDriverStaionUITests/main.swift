@@ -31,6 +31,20 @@ struct UIStateTests {
             if !condition() { failures.append(name) }
         }
 
+        if CommandLine.arguments.contains("--safety-shortcuts-only") {
+            globalSafetyShortcutTests(check)
+            print("Global safety shortcuts: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
+        if CommandLine.arguments.contains("--sim-stop-gate-only") {
+            autoSimStopGateTests(check)
+            print("AUTO_SIM stop gate: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
         if CommandLine.arguments.contains("--safety-only") {
             safetyHardeningTests(check)
             practiceCountdownSpeechTests(check)
@@ -109,6 +123,13 @@ struct UIStateTests {
             exit(failures.isEmpty ? 0 : 1)
         }
 
+        if CommandLine.arguments.contains("--mini-only") {
+            miniDriverStationTests(check)
+            print("MatchSticks Driver Station Mini state: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
         if CommandLine.arguments.contains("--room-only") {
             practiceRoomTests(check)
             print("MatchSticks Driver Station practice room state: \(checks) checks, \(failures.count) failures")
@@ -116,7 +137,8 @@ struct UIStateTests {
             exit(failures.isEmpty ? 0 : 1)
         }
 
-        let model = DSModel()
+        globalSafetyShortcutTests(check)
+        let model = DSModel(globalStopTap: TestStopTap())
         check(model.uiStatus == "未连接机器人", "initial status explains missing connection")
         check(!model.canEnable, "offline enable stays unavailable")
         check(DSTheme.allianceRed == DSTheme.danger &&
@@ -186,7 +208,7 @@ struct UIStateTests {
         model.robotStatus.enabled = false
         check(!model.uiConnectionEditingLocked, "live disabled state allows connection editing")
 
-        let practice = DSModel()
+        let practice = DSModel(globalStopTap: TestStopTap())
         practice.practiceCountdownSpeech = CountdownSpeechSpy()
         practice.commState = .connected(host: "127.0.0.1")
         practice.startPractice()
@@ -197,7 +219,7 @@ struct UIStateTests {
         check(!practice.practiceActive && !practice.enabled, "A-Stop ends practice disabled")
 
         // 机器人侧急停同时进入模型门禁，快捷键与 Practice 自动使能不能绕过。
-        let remote = DSModel()
+        let remote = DSModel(globalStopTap: TestStopTap())
         remote.commState = .connected(host: "127.0.0.1")
         remote.robotStatus.estop = true
         check(remote.remoteEstopReported, "remote estop is reported while connected")
@@ -241,7 +263,7 @@ struct UIStateTests {
         check(draft.targetText == "2590" && !draft.userEdited, "reload discards edits and clears the flag")
 
         // 更新安全门映射（Phase 4 / Sparkle 重启门）：点击时刻现场求值自 DSModel 三态
-        let upd = DSModel()
+        let upd = DSModel(globalStopTap: TestStopTap())
         let updateBlockReason: (DSModel) -> String? = { m in
             if case .blocked(let r) = UpdateSafetyGate.evaluate(m.updateGateState) { return r }
             return nil
@@ -918,7 +940,7 @@ struct UIStateTests {
         player.finishCurrent()
         check(played == ["CHARGE", "3BELLS"], "stopping clears pending audio")
 
-        let rebuiltAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false)
+        let rebuiltAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false, globalStopTap: TestStopTap())
         rebuiltAudio.practiceCountdownSpeech = CountdownSpeechSpy()
         rebuiltAudio.practiceSeasonYear = 2026
         rebuiltAudio.practiceAutoTime = 0.1
@@ -947,7 +969,7 @@ struct UIStateTests {
             (year: 2025, warning: "Sonar"),
         ]
         for season in legacySeasons {
-            let legacyAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false)
+            let legacyAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false, globalStopTap: TestStopTap())
             legacyAudio.practiceCountdownSpeech = CountdownSpeechSpy()
             legacyAudio.practiceSeasonYear = season.year
             legacyAudio.practiceAutoTime = 0.1
@@ -967,7 +989,7 @@ struct UIStateTests {
                   "\(season.year) practice plays its warning before the match-end Buzzer")
         }
 
-        let stopAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false)
+        let stopAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false, globalStopTap: TestStopTap())
         stopAudio.practiceCountdownSpeech = CountdownSpeechSpy()
         stopAudio.practiceStartDelay = 0
         var stopPlayed: [String] = []
@@ -980,7 +1002,7 @@ struct UIStateTests {
         stopAudio.aStop()
         check(stopPlayed == ["CHARGE", "FOGHORN"], "A-Stop plays match-stopped Foghorn")
 
-        let interruptedAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false)
+        let interruptedAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false, globalStopTap: TestStopTap())
         interruptedAudio.practiceCountdownSpeech = CountdownSpeechSpy()
         interruptedAudio.practiceSeasonYear = 2026
         interruptedAudio.practiceAutoTime = 0.1
@@ -1012,7 +1034,7 @@ struct UIStateTests {
         check(PracticeSoundCatalog.fileName(for: .timeoutWarning, year: 2023) == nil,
               "later seasons do not inherit the 2022 Timeout Fanfare")
 
-        let timeoutAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false)
+        let timeoutAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false, globalStopTap: TestStopTap())
         timeoutAudio.practiceSeasonYear = 2022
         timeoutAudio.timeoutDuration = 0.3
         var timeoutPlayed: [String] = []
@@ -1199,7 +1221,7 @@ struct UIStateTests {
               DSModel.enableDisableSoundFileName(mode: .test, enabled: false, year: 2026) == nil,
               "Test mode has no unspecified Enable/Disable cue")
 
-        let cueModel = DSModel(settingsDefaults: makeSuite(suiteNames[13]), persistenceEnabled: false)
+        let cueModel = DSModel(settingsDefaults: makeSuite(suiteNames[13]), persistenceEnabled: false, globalStopTap: TestStopTap())
         cueModel.commState = .connected(host: "127.0.0.1")
         cueModel.soundsEnabled = false
         var cues: [String] = []
@@ -1242,7 +1264,7 @@ struct UIStateTests {
         check(cueModel.estopEngaged && estopPlayed && cues == cuesBeforeEstop,
               "turning Enable/Disable sounds back on restores the E-Stop horn")
 
-        let readyModel = DSModel(settingsDefaults: makeSuite(suiteNames[13]), persistenceEnabled: false)
+        let readyModel = DSModel(settingsDefaults: makeSuite(suiteNames[13]), persistenceEnabled: false, globalStopTap: TestStopTap())
         readyModel.commState = .connected(host: "127.0.0.1")
         check(readyModel.enableExplanation.isEmpty, "the ready state no longer shows the area-clear reminder")
         readyModel.commState = .searching
@@ -1254,7 +1276,7 @@ struct UIStateTests {
         deniedModel.setEnabled(true)
         check(!deniedModel.enabled && deniedCues.isEmpty, "safety-gate denial does not play an Enable cue")
 
-        let timeoutCueModel = DSModel(settingsDefaults: makeSuite(suiteNames[15]), persistenceEnabled: false)
+        let timeoutCueModel = DSModel(settingsDefaults: makeSuite(suiteNames[15]), persistenceEnabled: false, globalStopTap: TestStopTap())
         timeoutCueModel.practiceSeasonYear = 2022
         timeoutCueModel.commState = .connected(host: "127.0.0.1")
         timeoutCueModel.setMode(.teleoperated)
@@ -1269,7 +1291,7 @@ struct UIStateTests {
         check(timeoutCues == ["3BELLS"], "starting Timeout auto-disables without an extra match-end cue")
         timeoutCueModel.cancelTimeout()
 
-        let connectedPractice = DSModel(settingsDefaults: makeSuite(suiteNames[15]), persistenceEnabled: false)
+        let connectedPractice = DSModel(settingsDefaults: makeSuite(suiteNames[15]), persistenceEnabled: false, globalStopTap: TestStopTap())
         connectedPractice.practiceCountdownSpeech = CountdownSpeechSpy()
         connectedPractice.commState = .connected(host: "127.0.0.1")
         connectedPractice.practiceSeasonYear = 2026
@@ -1542,8 +1564,9 @@ struct UIStateTests {
         focusWindow.orderFront(nil)
         focusWindow.makeFirstResponder(focusField)
 
-        let shortcutManager = ShortcutManager()
-        shortcutManager.install(model: DSModel())
+        let focusModel = DSModel(globalStopTap: TestStopTap())
+        let shortcutManager = focusModel.shortcuts
+        shortcutManager.install()
 
         func click(_ point: NSPoint) {
             let timestamp = ProcessInfo.processInfo.systemUptime
@@ -1598,6 +1621,7 @@ struct UIStateTests {
             check(focusField.currentEditor() == nil, "clicking the second field releases the first editor")
             check(secondField.currentEditor() != nil, "clicking the second field starts editing there")
         }
+        shortcutManager.uninstall()
         focusWindow.orderOut(nil)
         focusWindow.close()
         NSApplication.shared.setActivationPolicy(previousActivationPolicy)
@@ -2127,18 +2151,16 @@ struct UIStateTests {
               PermissionTone.neutral.color == DSTheme.textSecondary,
               "permission tones map to the theme's success, warning and neutral colors")
 
-        // 键盘快捷键：前台本地事件监听无需 Input Monitoring，徽章为 success；页面不得发起权限请求
-        check(permissionsSource.contains("DSBadge(text: tr(\"无需额外授权\"), color: DSTheme.success"),
-              "keyboard shortcuts badge uses the semantic success color")
-        check(!permissionsSource.contains("CGRequestListenEventAccess") &&
-              !permissionsSource.contains("CGRequestPostEventAccess"),
-              "permissions page never requests Input Monitoring or Post Event access")
         let shortcutsSource = (try? String(contentsOf: repositoryRoot.appendingPathComponent(
             "Sources/MatchSticksDriverStaion/Shortcuts.swift"), encoding: .utf8)) ?? ""
-        check(shortcutsSource.contains("addLocalMonitorForEvents") &&
-              !shortcutsSource.contains("addGlobalMonitorForEvents") &&
-              !shortcutsSource.contains("CGEvent.tapCreate"),
-              "keyboard shortcuts stay foreground-only local monitors that need no Input Monitoring")
+        check(shortcutsSource.contains("CGEvent.tapCreate(tap: .cgSessionEventTap") &&
+              shortcutsSource.contains(".headInsertEventTap") && shortcutsSource.contains("options: .listenOnly") &&
+              shortcutsSource.contains("addLocalMonitorForEvents") && !shortcutsSource.contains(".defaultTap"),
+              "session tap is passive and AppKit can consume the local copy")
+        check(permissionsSource.contains("Button(tr(\"请求输入监控权限\")) {\n                    _ = CGRequestListenEventAccess()") &&
+              !shortcutsSource.contains("CGRequestListenEventAccess") && !permissionsSource.contains("CGRequestPostEventAccess") &&
+              permissionsSource.contains("Privacy_ListenEvent") && permissionsSource.contains("model.shortcuts.currentEvidence"),
+              "only the explicit request button asks for Input Monitoring and the badge uses runtime evidence")
 
         // 防火墙与本地网络：徽章读取启动级真实证据，不再把未检测写成永久状态
         check(permissionsSource.contains("DSBadge(text: firewallEvidence.badge") &&

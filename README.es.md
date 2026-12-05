@@ -16,8 +16,9 @@ Una driver station gratuita para equipos FRC que usan Mac. Habla con roboRIO 1.0
 - Cualquier joystick o gamepad HID, con la imagen real del mando, ejes y botones en vivo, orden de ranuras y bloqueo de ranura.
 - Una página Robot con calidad de enlace, CPU, memoria, disco, estado del CAN, fallos de alimentación y gráficas históricas de batería, CPU y enlace.
 - Consola del robot, mensajes de error y eventos de la driver station en un solo lugar. Cada conexión escribe archivos `.dslog` y `.wpilog` que se abren en AdvantageScope.
-- Enable se rechaza sin conexión, con el E-Stop activado o con el watchdog disparado. El robot se deshabilita solo si se pierde la comunicación o la app se congela.
-- Una ventana Mini Driver Station siempre visible, una WebUI local en `http://127.0.0.1:6768` y atajos de teclado (`Space` E-Stop, `Enter` Disable, `[ + ] + \` Enable).
+- Enable se rechaza sin conexión, con E-Stop activado, con el watchdog disparado o si el listener global de parada no está listo. Enable y Practice requieren Input Monitoring. Si se pierde el permiso o el listener, o se activa Secure Event Input, la app deshabilita las salidas y detiene Practice.
+- Una ventana Mini Driver Station siempre visible, una WebUI local en `http://127.0.0.1:6768` y el atajo `[ + ] + \` para Enable.
+- Durante Enable o Practice, Space activa E-Stop y Return o Enter del teclado numérico deshabilita desde cualquier app, incluso al editar un campo. Los cambios incompletos no se envían.
 - Un simulador roboRIO integrado, así que todo el flujo funciona sin robot.
 
 ## Descarga
@@ -35,6 +36,7 @@ Comprueba el archivo con `SHA256SUMS` del mismo release.
 1. Abre el `.dmg` y arrastra la app a Applications.
 2. En macOS 15 o posterior, permítela una vez en Ajustes del Sistema → Privacidad y seguridad → «Abrir de todos modos». La app es gratuita y no está notarizada.
 3. Escribe el número de equipo, elige roboRIO o SystemCore y permite Red local cuando lo pida. Si no encuentra el robot, revisa primero ese permiso.
+4. Abre Permissions & Help, permite Input Monitoring y pulsa Check Again. Si el listener sigue sin estar listo, cierra y vuelve a abrir la app. Solo las sondas automáticas del simulador loopback están exentas; las conexiones manuales al simulador también necesitan este permiso.
 
 ## Actualizaciones
 

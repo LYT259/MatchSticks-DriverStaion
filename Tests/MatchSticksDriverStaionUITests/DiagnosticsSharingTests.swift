@@ -96,7 +96,7 @@ func diagnosticsSharingTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     }
     func makeModel(_ label: String, transport: FakeDiagnosticsTransport, sharing: Bool = false, withEndpoint: Bool = true,
                    endpoints: [URL]? = nil) -> DSModel {
-        let model = DSModel()
+        let model = DSModel(globalStopTap: TestStopTap())
         model.estopSoundPlayer = {}
         model.startSessionRecording(directory: directory(label, "sessions"), outboxDirectory: directory(label, "outbox"),
                                     transport: transport, endpoints: endpoints ?? (withEndpoint ? [endpoint] : []))

@@ -16,8 +16,9 @@ A free driver station for FRC teams that use a Mac. It talks to roboRIO 1.0 and 
 - Any HID joystick or gamepad, with real controller artwork, live axes and buttons, slot ordering and slot locking.
 - A Robot page with link quality, CPU, memory, disk, CAN health, power faults and history charts for battery, CPU and link quality.
 - Robot console, error messages and DS events in one place. Every connection writes `.dslog` and `.wpilog` files that open in AdvantageScope.
-- Enable is refused while disconnected, E-Stop latched or the watchdog tripped. The robot disables itself if comms drop or the app freezes.
-- A small always-on-top Mini Driver Station window, a local WebUI at `http://127.0.0.1:6768`, and keyboard shortcuts (`Space` E-Stop, `Enter` Disable, `[ + ] + \` Enable).
+- Enable is refused while disconnected, E-Stop latched, the watchdog tripped or the global stop listener unavailable. Enable and Practice require Input Monitoring. Losing permission or the listener, or entering Secure Event Input, disables outputs and stops Practice.
+- A small always-on-top Mini Driver Station window, a local WebUI at `http://127.0.0.1:6768`, and the `[ + ] + \` Enable chord.
+- While enabled or running Practice, Space E-Stops and Return or keypad Enter disables from any app, including while editing a field. Unfinished edits are not submitted.
 - A built-in roboRIO simulator, so the whole flow works without a robot.
 
 ## Download
@@ -35,6 +36,7 @@ Check the file against `SHA256SUMS` from the same release.
 1. Open the `.dmg` and drag the app to Applications.
 2. On macOS 15 or later, allow it once in System Settings → Privacy & Security → "Open Anyway". The app is free and not notarized.
 3. Enter your team number, pick roboRIO or SystemCore, and allow Local Network access when asked. If the robot is not found, check that permission first.
+4. Open Permissions & Help, allow Input Monitoring, then choose Check Again. Quit and reopen the app if the listener stays unavailable. Only automated loopback simulator probes are exempt; manual simulator connections also need this permission.
 
 ## Updates
 

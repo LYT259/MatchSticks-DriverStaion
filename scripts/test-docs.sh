@@ -93,6 +93,11 @@ for name in readmes:
     absent(name, "scripts/test-*.sh")
     contains(name, "MatchSticks-DriverStaion-<")
     contains(name, "Apache-2.0")
+    contains(name, "Input Monitoring")
+    contains(name, "Secure Event Input")
+    require(len(text.splitlines()) <= 70, f"{name}: README 超过 70 行（{len(text.splitlines())} 行）")
+contains(readme, "automated loopback simulator probes")
+contains("README.zh-CN.md", "输入监控")
 contains(readme, "Not available")
 contains("README.zh-CN.md", "不提供 Windows / Linux 版 App")
 
