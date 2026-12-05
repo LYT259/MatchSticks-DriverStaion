@@ -121,10 +121,15 @@
 1. 构建与签名：`bash scripts/build-app.sh X.Y.Z-beta.N`（版本号带 `-beta.N`）→ `dist/MatchSticks-DS-X.Y.Z-beta.N.dmg` + `SHA256SUMS`。
 2. 创建 **beta Pre-release**：tag `vX.Y.Z-beta.N`，标题 = `MatchSticks Driver Station vX.Y.Z-beta.N`（**标题 = 产品名 + 版本号（= tag）**，2026-11-29 起；不得在标题写改动内容、功能名、Phase、摘要或破折号）；Release 正文写改动内容——按「六」的正文模板：英文在前 + 7 个 `<details>` 语言折叠块 + 平台下载对照表（安装说明与已知问题也放正文）；勾选 **Set as a pre-release**，**不标记为 Latest**（pre-release 不会被 `latest` 选中，仓库首页与 Releases 页顶部仍只突出 Latest）；上传 dmg 与 SHA256SUMS；发布后拿到附件最终 URL（`https://github.com/LYT259/MatchSticks-DS/releases/download/vX.Y.Z-beta.N/MatchSticks-DS-X.Y.Z-beta.N.dmg`）。
 3. **更新当前 Latest Release 的 `appcast.xml`**（与第 2 步属于**同一次 beta 发布操作**；改动的是已发布正式 Release 的附件，**stable 默认条目原样不动**）：
-   1. 取回当前 feed：`releases/latest/download/appcast.xml`（仓库现为 Public，匿名 Latest appcast 返回 200，可直接匿名取回；回读非 200 或拿到的不是当前 Latest 的附件时停手排查。凭证只用于确有必要的维护操作，不得嵌入客户端或 appcast）；
-   2. 追加一个 beta `<item>`：`<sparkle:version>X.Y.Z-beta.N</sparkle:version>`、**`<sparkle:channel>beta</sparkle:channel>`**、enclosure url = 步骤 2 的最终附件地址（edSignature 与 length 来自一、3 的 sign 输出）；**stable 条目原样保留**（不改版本、不改 enclosure、不加 channel——stable 默认条目原样不动）；
-   3. 删除该 Latest Release 上的旧 `appcast.xml` 附件，再上传新的 `appcast.xml`（文件名不变，feed 地址不变）。
-4. 核对：新 feed 里 stable 条目仍无 `<sparkle:channel>`、新 beta 条目带 channel、enclosure URL 可直达 beta 附件；stable 通道客户端此时**不应**提示更新到 beta。Releases 页：beta Pre-release 只在完整列表里带 Pre-release 标记出现，首页侧栏与 Releases 页顶部仍只突出 Latest。
+   1. **临上传前现拉最新线上文件**，不得复用旧本地快照。先确认当前 Latest 的 tag，再在一个新建空目录执行（例如当前为 `v0.1.0-alpha.8`）：
+      ```bash
+      gh release download v0.1.0-alpha.8 -p appcast.xml --dir <新建空目录> --clobber
+      ```
+      即使本次发布之前已经下载过，也要在这里重新取回。不要把编辑结果或补回的条目放进用于再次现拉的目录。
+   2. **stable 第一项以及线上现存全部 `<item>` 必须逐字保留**，包括其他会话刚追加的 beta 条目。新增或补回条目不得重复已有版本；URL、DMG 字节长度与 `sparkle:edSignature` 必须来自对应 Release 的真实附件和本地发布私钥，不能手抄未经校验的值。
+   3. 上传前**逐项断言**每个线上旧条目在新文件中仍逐字存在，**旧条目数只增不减**，新增版本唯一，XML 合法且 stable 第一项不变。断言失败不得上传。之后才可执行 `gh release upload <当前LatestTag> <新目录>/appcast.xml --clobber`。
+   4. 上传后分别用 `gh release download <当前LatestTag> -p appcast.xml` 和**公开 URL** `https://github.com/LYT259/MatchSticks-DriverStaion/releases/latest/download/appcast.xml` 回读。两路内容必须一致；再次核对 XML、stable 置顶、旧条目零丢失及新增/补回条目的 URL、length、签名与真实附件一致。
+4. 核对客户端语义：新 beta 条目带 `<sparkle:channel>beta</sparkle:channel>`，stable 通道客户端此时**不应**提示更新到 beta。Releases 页：beta Pre-release 只在完整列表里带 Pre-release 标记出现，首页侧栏与 Releases 页顶部仍只突出 Latest。
 5. 记入工程日志：版本、tag、Release URL、改的是哪个 Release 的附件、三端全绿的运行记录。
 
 ### 5.2 发 stable 时的 appcast 组包规则（完整流程走「二」，本节只管 appcast）
