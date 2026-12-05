@@ -154,6 +154,7 @@ swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
   Tests/MatchSticksDriverStaionUITests/FIRSTDriverStationTests.swift \
   Tests/MatchSticksDriverStaionUITests/LocalNetworkDiscoveryTests.swift \
   Tests/MatchSticksDriverStaionUITests/GlobalSafetyShortcutTests.swift \
+  Tests/MatchSticksDriverStaionUITests/E2EProbeIsolationTests.swift \
   Tests/MatchSticksDriverStaionUITests/PermissionRuntimeMonitorTests.swift \
   Tests/MatchSticksDriverStaionUITests/FirewallVerificationProbeTests.swift \
   Tests/MatchSticksDriverStaionUITests/PracticeProgressTests.swift \

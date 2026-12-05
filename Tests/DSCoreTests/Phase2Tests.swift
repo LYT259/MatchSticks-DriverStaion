@@ -1565,4 +1565,5 @@ func runAllPhase2Tests() {
     runTest("msgPackTests", msgPackTests)
     runTest("protobufLiteTests", protobufLiteTests)
     runTest("nt4ServerTests", nt4ServerTests)
+    runTest("nt4LoopbackIsolation", nt4LoopbackIsolationTests)
 }

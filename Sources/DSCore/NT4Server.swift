@@ -48,13 +48,19 @@ public final class NT4Server: @unchecked Sendable {
         return runningFlag
     }
 
-    public func start() {
+    public var listeningEndpoint: (host: String, port: UInt16)? {
+        lock.lock(); defer { lock.unlock() }
+        guard runningFlag, listenSock >= 0, var address = SocketCompat.localAddress(listenSock) else { return nil }
+        return (SocketCompat.ipString(of: &address), SocketCompat.port(of: address))
+    }
+
+    public func start(loopbackOnly: Bool = false) {
         lock.lock()
         guard !runningFlag else { lock.unlock(); return }
         runningFlag = true
         lock.unlock()
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            self?.listenLoop()
+            self?.listenLoop(loopbackOnly: loopbackOnly)
         }
     }
 
@@ -71,22 +77,39 @@ public final class NT4Server: @unchecked Sendable {
 
     // MARK: 监听与握手
 
-    private func listenLoop() {
+    private func listenLoop(loopbackOnly: Bool) {
         let fd = SocketCompat.tcpSocket()
-        guard fd >= 0 else { onLog?(tr("NT4 socket 创建失败")); return }
+        guard fd >= 0 else {
+            lock.lock(); runningFlag = false; lock.unlock()
+            onLog?(tr("NT4 socket 创建失败"))
+            return
+        }
         SocketCompat.setReuseAddress(fd)
 
-        var addr = SocketCompat.anyAddress(port: port)
+        var addr = loopbackOnly ? SocketCompat.loopbackAddress(port: port) : SocketCompat.anyAddress(port: port)
         let bound = SocketCompat.bindSocket(fd, &addr)
         guard bound == 0, SocketCompat.listenSocket(fd, backlog: 8) == 0 else {
+            lock.lock(); runningFlag = false; lock.unlock()
+            if loopbackOnly {
+                onLog?(tr("NT4 回环监听失败 %@:%d（errno %d）", "127.0.0.1", port, Int(SocketCompat.lastError)))
+            } else {
+                onLog?(tr("NT4 监听失败 :%d（errno %d）", port, Int(SocketCompat.lastError)))
+            }
+            SocketCompat.closeSocket(fd)
+            return
+        }
+        guard var actualAddress = SocketCompat.localAddress(fd) else {
+            lock.lock(); runningFlag = false; lock.unlock()
             onLog?(tr("NT4 监听失败 :%d（errno %d）", port, Int(SocketCompat.lastError)))
             SocketCompat.closeSocket(fd)
             return
         }
+        let actualHost = SocketCompat.ipString(of: &actualAddress)
+        let actualPort = SocketCompat.port(of: actualAddress)
         lock.lock()
         listenSock = fd
         lock.unlock()
-        onLog?(tr("NT4 server 监听 :%d", port))
+        onLog?(tr("NT4 server 监听 %@:%d", actualHost, actualPort))
 
         while true {
             lock.lock()
