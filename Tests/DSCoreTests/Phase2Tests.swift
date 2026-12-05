@@ -481,6 +481,26 @@ func dslogTests() {
     try? FileManager.default.removeItem(at: url)
 }
 
+func dslogExtremeValues() {
+    let invalid = DSLogEntry(tripTimeMs: .infinity, packetLossPercent: .infinity,
+                             batteryVolts: .infinity, cpuPercent: .infinity,
+                             canPercent: .nan, pdpCurrents: [.infinity])
+    let invalidData = DSLogFormat.encodeEntry(invalid)
+    check(invalidData.count == DSLogFormat.entrySize, "非有限遥测仍编码为完整 34B 条目")
+    check(invalidData[0] == 0 && invalidData[1] == 0 && invalidData[4] == 0 && invalidData[6] == 0,
+          "非有限 trip/loss/CPU/CAN 不触发 Int 转换陷阱")
+    check(Array(invalidData[2..<4]) == [0, 0], "非有限电池编码为 0，不影响 trace 的默认失能位")
+
+    let saturated = DSLogEntry(tripTimeMs: 1000, packetLossPercent: 4000,
+                               batteryVolts: 1000, cpuPercent: 1000,
+                               canPercent: 1000, pdpCurrents: [10000])
+    let data = DSLogFormat.encodeEntry(saturated)
+    check(data.count == DSLogFormat.entrySize, "超范围遥测仍编码为完整条目")
+    check(data[0] == 255 && data[1] == 255 && data[4] == 255 && data[6] == 255,
+          "超范围 trip/loss/CPU/CAN 饱和到 u8 上限而非崩溃")
+    check(Array(data[2..<4]) == [255, 255], "超范围电池饱和到 u16 上限")
+}
+
 
 // MARK: 场景 6：录制 → 回放 → 解析 全链路（真实抓包回归的预演）
 
@@ -1529,6 +1549,7 @@ func runAllPhase2Tests() {
     runTest("replayResponseBatchTCPBoundary", replayResponseBatchTCPBoundaryTest)
     runTest("recordReplayScenario", recordReplayScenario)
     runTest("dslogTests", dslogTests)
+    runTest("dslogExtremeValues", dslogExtremeValues)
     runTest("settingsStoreTests", settingsStoreTests)
     runTest("radioProbeTests", radioProbeTests)
     runTest("tcpBackoffScenario", tcpBackoffScenario)

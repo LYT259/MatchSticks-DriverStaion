@@ -193,13 +193,13 @@ final class SimRobot: @unchecked Sendable {
         w.u16be(batteryRaw)
         w.u8(0x00) // requestDate：首包由 UDP 层改写
 
-        // CPU tag：首 4 字节 float = 核数，随后每核 4 档 float（time-critical/above/normal/low）
+        // CPU tag：首字节 u8 = 核数，随后每核 4 档 big-endian float（roboRIO 1.0 实物布局）
         for i in 0 ..< cpuLoads.count {
             let target: Float = (enabled ? 0.55 : 0.12) + Float(sin(t * Double(1.3 + Float(i)))) * 0.1
             cpuLoads[i] = cpuLoads[i] * 0.95 + target * 0.05
         }
         var cpuTag = ByteWriter()
-        cpuTag.f32be(Float(cpuLoads.count))
+        cpuTag.u8(UInt8(clamping: cpuLoads.count))
         for load in cpuLoads {
             let clamped = max(0, min(1, load))
             cpuTag.f32be(clamped * 0.6)
