@@ -570,6 +570,7 @@
 "OpMode 选择：%@（hash 0x%@）" = "OpMode selected: %@ (hash 0x%@)";
 "Practice 进行中，拒绝操作员切换模式" = "Practice is running; operator mode changes are rejected";
 "模式切换：已先失能，再切换为 %@" = "Mode change: disabled first, then switched to %@";
+"模式切换：%@" = "Mode switched to %@";
 "使能或 Practice 期间拒绝切换 OpMode" = "OpMode changes are rejected while enabled or during Practice";
 "使能或 Practice 期间拒绝切换联盟站位" = "Alliance changes are rejected while enabled or during Practice";
 "使能或 Practice 期间拒绝机器人维护操作" = "Robot maintenance is rejected while enabled or during Practice";

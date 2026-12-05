@@ -277,7 +277,7 @@ final class DSModel {
 
     // MARK: 控制状态（操作员意图）
 
-    var mode: NIMode = .teleoperated
+    private(set) var mode: NIMode = .teleoperated
     private(set) var alliance: AllianceStation = .red1 {
         didSet { settings.set("alliance", String(alliance.rawValue)) }
     }
@@ -1218,7 +1218,7 @@ final class DSModel {
 
     // MARK: 操作员指令（安全门全部集中在这里）
 
-    private enum EnableSoundSource { case operatorAction, automatic, globalStopLoss }
+    private enum EnableSoundSource { case operatorAction, automatic, globalStopLoss, lifecycleBoundary }
 
     func setEnabled(_ on: Bool) {
         if !on && practiceActive {
@@ -1238,9 +1238,15 @@ final class DSModel {
             protectActiveStopGate()
             return
         }
+        let cancelsPracticeForLifecycle = !on && soundSource == .lifecycleBoundary && practiceActive
+        if cancelsPracticeForLifecycle {
+            snapshotBox.publishStop(estop: estopEngaged)
+            cancelPracticeForSafetyStop()
+        }
         // 重复失能在 Practice 延迟阶段仍须中止计时器；其他重复指令保持幂等。
         if on == enabled {
             if !on && soundSource == .operatorAction && practiceActive { aStop() }
+            if cancelsPracticeForLifecycle { pollAndPublishSnapshot() }
             return
         }
         let abortsPractice = !on && soundSource == .operatorAction && practiceActive
@@ -1251,7 +1257,11 @@ final class DSModel {
             }
             let decision = SafetyGate.evaluateEnable(enableState)
             guard case .allow = decision else {
-                if case .deny(let reason) = decision { log(tr("拒绝使能：%@", reason)) }
+                if case .deny(let reason) = decision {
+                    let detail = reason == SafetyGate.globalEstopUnavailableReason
+                        && shortcuts.currentEvidence == .secureInput ? GlobalStopEvidence.secureInputReason : reason
+                    log(tr("拒绝使能：%@", detail))
+                }
                 return
             }
         }
@@ -1266,6 +1276,8 @@ final class DSModel {
                 sessionEndContext = endContext ?? (.practiceDisable, "practice sequencer")
             case .globalStopLoss:
                 sessionEndContext = endContext ?? (.autoDisable, "global E-Stop listener unavailable")
+            case .lifecycleBoundary:
+                sessionEndContext = endContext ?? (.operatorDisable, "")
             }
         }
         enabled = on
@@ -1280,20 +1292,20 @@ final class DSModel {
 
     func triggerEstop() {
         guard !estopEngaged else { return }
+        let wasPracticing = practiceActive
         snapshotBox.publishStop(estop: true)
         estopEngaged = true
-        cancelPracticeForSafetyStop()
+        if wasPracticing {
+            cancelPracticeForSafetyStop()
+        } else {
+            practiceCountdownSpeech.stop()
+        }
         sessionEndContext = (.estop, "Space")
         enabled = false
         enabledSince = nil
         enabledElapsed = 0
         cancelTimeout()
-        if practiceActive {
-            aStop()
-        } else {
-            practiceCountdownSpeech.stop()
-            pollAndPublishSnapshot()
-        }
+        pollAndPublishSnapshot()
         // A-Stop 的音效不能覆盖急停雾号；先清空 Practice 音频再播放急停。
         practiceAudio.stop()
         playEstopSound()
@@ -1361,10 +1373,12 @@ final class DSModel {
             log(tr("Practice 进行中，拒绝操作员切换模式"))
             return
         }
-        if enabled { setEnabled(false) }
+        let wasEnabled = enabled
+        if wasEnabled { setEnabled(false) }
         mode = m
         pollAndPublishSnapshot()
-        log(tr("模式切换：已先失能，再切换为 %@", m.displayName))
+        log(wasEnabled ? tr("模式切换：已先失能，再切换为 %@", m.displayName)
+                       : tr("模式切换：%@", m.displayName))
     }
 
     private func applyPracticeMode(_ m: NIMode) {
@@ -1445,7 +1459,7 @@ final class DSModel {
     func startPractice() {
         guard !sequencer.phase.isActive, !timeoutActive, !estopEngaged else { return }
         guard stopGateAllowsEnable else {
-            log(tr("拒绝使能：%@", SafetyGate.globalEstopUnavailableReason))
+            log(tr("拒绝使能：%@", globalStopExplanation))
             return
         }
         guard practicePreparationIsValid else {
@@ -2178,7 +2192,7 @@ final class DSModel {
     private func disableForLifecycleBoundary(endReason: SessionEndReason? = nil) {
         guard enabled || practiceActive else { return }
         let context = endReason.map { (reason: $0, detail: "") }
-        setEnabled(false, soundSource: .operatorAction, endContext: context)
+        setEnabled(false, soundSource: .lifecycleBoundary, endContext: context)
         if let synchronousDisableSenderForTest {
             synchronousDisableSenderForTest()
         } else {
@@ -2256,7 +2270,7 @@ final class DSModel {
             let context = sessionEndContext ?? (.operatorDisable, "")
             sessionEndContext = nil
             sessionRecorder.end(reason: context.reason, detail: context.detail)
-            diagnosticsUploader?.resume()
+            if context.reason != .appQuit { diagnosticsUploader?.resume() }
         }
         sessionBeginIsPractice = false
     }

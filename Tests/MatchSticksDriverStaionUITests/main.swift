@@ -45,7 +45,15 @@ struct UIStateTests {
             exit(failures.isEmpty ? 0 : 1)
         }
 
+        if CommandLine.arguments.contains("--safety-acceptance-polish-only") {
+            safetyAcceptancePolishTests(check)
+            print("Safety acceptance polish: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
         if CommandLine.arguments.contains("--safety-only") {
+            safetyAcceptancePolishTests(check)
             safetyHardeningTests(check)
             practiceCountdownSpeechTests(check)
             sessionRecordingTests(check)
@@ -567,6 +575,7 @@ struct UIStateTests {
         windowScreenPolicyTests(check)
         sessionRecordingTests(check)
         diagnosticsSharingTests(check)
+        safetyAcceptancePolishTests(check)
         safetyHardeningTests(check)
 
         // ③ Mac 状态重采样在后台：主线程睡眠（不跑 runloop）期间采样仍推进

@@ -202,6 +202,15 @@ for doc in [development, release_kit] + rule_files:
 
 contains(release_kit, "勾选 **Set as a pre-release**")
 contains(release_kit, "Release 正文写改动内容")
+# 并发发布会话不得用旧 appcast 快照覆盖线上新增条目。
+contains(release_kit, "gh release download v0.1.0-alpha.8 -p appcast.xml")
+contains(release_kit, "临上传前")
+contains(release_kit, "旧条目数只增不减")
+contains(release_kit, "逐项断言")
+contains(release_kit, "stable 第一项")
+contains(release_kit, "gh release download")
+contains(release_kit, "公开 URL")
+contains(release_kit, "sparkle:edSignature")
 adr4 = "docs/decisions/0004-update-channels-and-connectivity.md"
 contains(adr4, "2026-11-24 更正")
 
