@@ -52,7 +52,7 @@
 | 8+ | Tags | 同上框架 |
 
 - `0x01` Joystick Output（可多条 7B 记录）：outputs u32 + 左/右 rumble u16
-- `0x04` Disk：文档记载剩余字节 u32；2026-12-05 roboRIO 1.0 实物出现 8 字节 payload，位宽与语义待复核，当前实现仍只读前 4 字节
+- `0x04` Disk：已核查 4 字节 payload 为剩余空间 u32；2026-12-05 roboRIO 1.0 实物另有 8 字节 payload，位宽与语义待复核。解码保留标签存在事实，但只有 4 字节布局令 `diskFreeBytesValid=true`；未知布局不发布数值，UI 显示「待复核」，FFI 不返回伪造的容量
 - `0x05` CPU：**核数为 u8** + 每核 4×big-endian float32（time-critical/above/normal/low）；依据 = 2026-12-05 roboRIO 1.0 实物应答 `00290100310c8d012205…`，`DSCoreTests rio1CPUCountAndCoreGolden` 逐位回归
 - `0x06` RAM：used u32 + total u32
 - `0x08` PDP Log / `0x09` 未知：跳过（未解析）

@@ -310,6 +310,7 @@ public enum NICodec {
         public var battery: UInt16 = 0
         public var joystickOutputs: [JoystickOutput] = []
         public var diskFreeBytes: UInt32 = 0
+        public var diskFreeBytesValid = false
         public var cpu = CPUInfo()
         public var ramUsedBytes: UInt32 = 0
         public var ramTotalBytes: UInt32 = 0
@@ -347,8 +348,11 @@ public enum NICodec {
                     out.rightRumble = tr.u16be() ?? 0
                     p.joystickOutputs.append(out)
                 }
-            case 0x04: // Disk：剩余空间 u32
-                p.diskFreeBytes = tr.u32be() ?? 0
+            case 0x04: // Disk：仅接受已核查的 u32；实物 8 字节布局语义未确认，不伪造数值
+                if payload.count == 4 {
+                    p.diskFreeBytes = tr.u32be() ?? 0
+                    p.diskFreeBytesValid = true
+                }
             case 0x05: // CPU：u8 核数，随后每核 4 个 big-endian float（roboRIO 1.0 实物样本）
                 if let count = tr.u8() {
                     for _ in 0 ..< min(Int(count), 16) {

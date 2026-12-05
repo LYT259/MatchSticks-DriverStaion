@@ -71,7 +71,9 @@ struct RobotView: View {
                         .tint(DSTheme.accent)
                         .controlSize(.small)
                 }
-                metricRow(tr("可用磁盘"), value: String(format: "%.1f GB", Double(model.diskFree) / 1e9))
+                metricRow(tr("可用磁盘"), value: model.diskFree.map {
+                    String(format: "%.1f GB", Double($0) / 1e9)
+                } ?? tr("待复核"))
             } else {
                 emptyTelemetry
             }

@@ -33,7 +33,7 @@ final class HeartbeatBox: @unchecked Sendable {
         var stallMS: Int?
         lock.lock()
         // 主线程停滞探针（Diag 输出开启时生效）：心跳本应 10ms 一跳，
-        // 间隔超过 100ms 说明主 runloop 被阻塞过——记录实际停滞毫秒数。
+        // 间隔超过 100ms 说明主队列/主线程被阻塞过——记录实际停滞毫秒数。
         let gap = Date().timeIntervalSince(lastBeat)
         if gap > 0.1 { stallMS = Int(gap * 1000) }
         lastBeat = Date()
@@ -51,7 +51,7 @@ final class HeartbeatBox: @unchecked Sendable {
     }
 }
 
-// MARK: 诊断输出（log() 在 MainActor、心跳探针在主 runloop、测试线程均可能调用；写器自身线程安全）
+// MARK: 诊断输出（log() 在 MainActor、心跳探针在主队列、测试线程均可能调用；写器自身线程安全）
 enum Diag {
     /// 事件日志镜像到 stderr（性能测量 / E2E 验证用；默认关闭，行为零差异）
     static let toStderr = DSEnvironment.isEnabled("LOG_STDERR")
@@ -308,7 +308,7 @@ final class DSModel {
     var cpuCores: [[Float]] = []
     var ramUsed: UInt32 = 0
     var ramTotal: UInt32 = 0
-    var diskFree: UInt32 = 0
+    var diskFree: UInt32?
     var can = CANMetrics()
     var canHistory: [CANHistorySample] = []
     var joystickOutputs: [JoystickOutput] = []
@@ -598,7 +598,8 @@ final class DSModel {
     }
     private var timeoutSequencer = TimeoutSequencer()
     private var timeoutTimer: Timer?
-    private var pollTimer: Timer?
+    private var pollTimer: DispatchSourceTimer?
+    private var heartbeatTimer: DispatchSourceTimer?
     private var tickers: [Timer] = []
     // 吞吐汇总行状态（打包版 E2E 判活断言用；Diag 镜像，不进 UI 日志）
     private var statsTickCount = 0
@@ -690,7 +691,7 @@ final class DSModel {
     }
 
     func start() {
-        // 幂等：installTimers 往 main runloop 加 4 个定时器且从不清理，
+        // 幂等：installTimers 创建多个常驻定时器且从不清理，
         // 重复执行（多窗口 / 状态恢复再跑一次 .task）会叠加定时器与心跳源
         guard !startInvoked else { return }
         startInvoked = true
@@ -824,7 +825,7 @@ final class DSModel {
     var synchronousDisableSenderForTest: (() -> Void)?
 
     /// 手动刷新机器人连接（迷你驾驶台刷新按钮）：未连接时执行真重搜
-    /// （清 mDNS 解析节流/缓存、重建发送候选）；已连接时拒绝——不打断活跃控制链路
+    /// （清 mDNS 解析节流/缓存、清 UDP 网卡缓存、重建发送候选）；已连接时拒绝——不打断活跃控制链路
     /// （重建候选会触发 autoDisabled，等于误失能）。返回是否真的执行了重搜。
     @discardableResult
     func refreshRobotConnection() -> Bool {
@@ -904,8 +905,8 @@ final class DSModel {
     }
 
     // MARK: 主线程 50Hz：轮询 HID → 刷新槽位 → 填快照盒子
-    // 定时器都挂在主 runloop 上，回调天然在主线程：直接 MainActor.assumeIsolated 直达，
-    // 不再每 tick 包一层 Task { @MainActor }（50Hz×4 个定时器的无谓堆分配 + 执行器跳转）。
+    // 快照与心跳使用严格主队列定时器，避免窗口隐藏时系统把它们合并到低频。
+    // 回调直接 MainActor.assumeIsolated，不逐 tick 创建 Task；HID 仍只留在主线程。
 
     func installTimers() {
         updateDSLogWriter()
@@ -913,16 +914,19 @@ final class DSModel {
             MainActor.assumeIsolated { self?.appendDSLogEntry() }
         }
         RunLoop.main.add(dslog, forMode: .common)
-        let poll = Timer(timeInterval: 0.02, repeats: true) { [weak self] _ in
+        let poll = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        poll.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .microseconds(200))
+        poll.setEventHandler { [weak self] in
             MainActor.assumeIsolated { self?.pollAndPublishSnapshot() }
         }
-        RunLoop.main.add(poll, forMode: .common)
+        poll.resume()
         pollTimer = poll
 
-        let beat = Timer(timeInterval: 0.01, repeats: true) { [heartbeatBox] _ in
-            heartbeatBox.beat()
-        }
-        RunLoop.main.add(beat, forMode: .common)
+        let beat = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        beat.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .microseconds(200))
+        beat.setEventHandler { [heartbeatBox] in heartbeatBox.beat() }
+        beat.resume()
+        heartbeatTimer = beat
 
         let elapsed = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -1522,8 +1526,8 @@ final class DSModel {
     }
 
     /// 排程下一次 tick：与阶段截止时间对齐（最迟 0.1s），进度条在阶段边界不会停在满格等定时器。
-    /// 与 installTimers 一致用 .common 模式：scheduledTimer 默认 .default 模式，
-    /// 拖窗口/跟踪菜单期间不触发。定时器只负责唤醒，不假定准时。
+    /// Practice 的 NSTimer 使用 .common 模式，避免拖窗口/跟踪菜单期间不触发。
+    /// 定时器只负责唤醒，不假定准时。
     private func schedulePracticeTick() {
         practiceTimer?.invalidate()
         let t = Timer(timeInterval: min(0.1, max(0, sequencer.remaining)), repeats: false) { [weak self] _ in
@@ -1825,7 +1829,7 @@ final class DSModel {
         if p.presentTags.contains(0x05) { cpuCores = p.cpu.cores }
         ramUsed = p.ramUsedBytes
         ramTotal = p.ramTotalBytes
-        diskFree = p.diskFreeBytes
+        if p.presentTags.contains(0x04) { diskFree = p.diskFreeBytesValid ? p.diskFreeBytes : nil }
         if p.presentTags.contains(0x0E) { can = p.can }
         if !p.joystickOutputs.isEmpty { joystickOutputs = p.joystickOutputs }
     }

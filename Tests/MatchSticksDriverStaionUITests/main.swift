@@ -571,6 +571,7 @@ struct UIStateTests {
         practiceRoomTests(check)
         macHardwareMonitoringTests(check)
         macHardwareInterfaceTests(check)
+        robotTelemetryTests(check)
         audioOutputMuteTests(check)
         windowScreenPolicyTests(check)
         sessionRecordingTests(check)
