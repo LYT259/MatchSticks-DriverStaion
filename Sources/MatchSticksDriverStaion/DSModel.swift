@@ -1728,7 +1728,18 @@ final class DSModel {
                 }
             }
             appendBattery(p.batteryVoltage)
-            pendingResponse = p
+            var staged = p
+            if let pending = pendingResponse {
+                if !staged.presentTags.contains(0x05), pending.presentTags.contains(0x05) {
+                    staged.cpu = pending.cpu
+                    staged.presentTags.insert(0x05)
+                }
+                if !staged.presentTags.contains(0x0E), pending.presentTags.contains(0x0E) {
+                    staged.can = pending.can
+                    staged.presentTags.insert(0x0E)
+                }
+            }
+            pendingResponse = staged
             publishTelemetryIfDue()
         case .tcpEvent(let e):
             handleTCP(e)

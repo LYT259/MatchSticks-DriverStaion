@@ -197,6 +197,15 @@ func sessionRecordingTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     check(telemetry.cpuCores == expectedCores, "后续无 0x05 标签的应答不清空上一次 CPU 数据")
     check(abs(telemetry.can.utilizationPercent - 0.25) < 0.000001, "后续无 0x0E 标签的应答不把 CAN 重置为 0")
 
+    let coalesced = makeModel("coalesced")
+    coalesced.handleClientEventForTest(.response(nextWithoutTelemetryTags!))
+    coalesced.handleClientEventForTest(.response(realResponse!))
+    coalesced.handleClientEventForTest(.response(nextWithoutTelemetryTags!))
+    Thread.sleep(forTimeInterval: 0.11)
+    coalesced.handleClientEventForTest(.response(nextWithoutTelemetryTags!))
+    check(coalesced.cpuCores == expectedCores, "100ms 节流窗内，后续无标签包不覆盖待发布 CPU 数据")
+    check(abs(coalesced.can.utilizationPercent - 0.25) < 0.000001, "100ms 节流窗内不覆盖待发布 CAN 数据")
+
     // 每个场景恰好一份文件
     for label in ["operator", "estop", "watchdog", "auto", "quit", "relaunch"] {
         check(files(label).count == 1, "\(label)：恰好一份记录（\(files(label).count)）")
