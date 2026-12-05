@@ -71,20 +71,35 @@ private func nt4TestSubscribeAndRead(_ server: NT4Server, host: String, port: UI
 
 private func nt4TestNonLoopbackHost() -> String? {
     #if os(Windows)
-    return SocketCompat.resolveIPv4Hosts(ProcessInfo.processInfo.hostName).first { !$0.hasPrefix("127.") }
+    let sock = SocketCompat.udpSocket()
+    guard sock >= 0, var target = SocketCompat.address("192.0.2.1", port: 9) else { return nil }
+    // UDP connect only selects a route; it sends no packet to this documentation-only address.
+    guard SocketCompat.connectSocket(sock, &target) == 0, var local = SocketCompat.localAddress(sock) else {
+        SocketCompat.closeSocket(sock)
+        return nil
+    }
+    let host = SocketCompat.ipString(of: &local)
+    SocketCompat.closeSocket(sock)
+    return host == "0.0.0.0" || host.hasPrefix("127.") ? nil : host
     #else
     var head: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&head) == 0, let first = head else { return nil }
     defer { freeifaddrs(head) }
+    let virtualPrefixes = ["utun", "ipsec", "ppp", "gif", "stf", "awdl", "llw", "nan", "tun", "tap"]
     var cursor = first
     while true {
         let entry = cursor.pointee
         if let address = entry.ifa_addr, Int(address.pointee.sa_family) == SocketCompat.afINET {
-            let host = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sockaddr -> String in
-                var value = sockaddr.pointee
-                return SocketCompat.ipString(of: &value)
+            let name = String(cString: entry.ifa_name)
+            let flags = entry.ifa_flags
+            let isUp = flags & UInt32(IFF_UP) != 0
+            let isLoopback = flags & UInt32(IFF_LOOPBACK) != 0
+            if isUp && !isLoopback && !virtualPrefixes.contains(where: { name.hasPrefix($0) }) {
+                return address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sockaddr -> String in
+                    var value = sockaddr.pointee
+                    return SocketCompat.ipString(of: &value)
+                }
             }
-            if !host.hasPrefix("127.") { return host }
         }
         guard let next = entry.ifa_next else { return nil }
         cursor = next
@@ -117,7 +132,7 @@ func nt4LoopbackIsolationTests() {
           "AUTO_SIM NT4: loopback client receives the expected raw value")
     if let nonLoopback = nt4TestNonLoopbackHost() {
         let outside = nt4TestConnect(nonLoopback, port: endpoint.port)
-        check(outside < 0, "AUTO_SIM NT4: the Mac's non-loopback address refuses the connection")
+        check(outside < 0, "AUTO_SIM NT4: non-loopback \(nonLoopback):\(endpoint.port) refuses the connection")
         if outside >= 0 { SocketCompat.closeSocket(outside) }
     } else {
         check(false, "AUTO_SIM NT4: a local non-loopback IPv4 is available for the negative socket test")
@@ -149,7 +164,7 @@ func nt4LoopbackIsolationTests() {
     check(failureLogs.contains { $0.contains("NT4") && ($0.contains("回环") || $0.contains("loopback")) && $0.contains("errno") },
           "NT4 loopback bind failure is reported explicitly")
     let failedOutside = nt4TestNonLoopbackHost().map { nt4TestConnect($0, port: blockerPort) } ?? -1
-    check(failedOutside < 0, "NT4 bind failure never falls back to a non-loopback listener")
+    check(failedOutside < 0, "NT4 bind failure has no non-loopback listener (blocker=\(blockerPort))")
     if failedOutside >= 0 { SocketCompat.closeSocket(failedOutside) }
     SocketCompat.closeSocket(blocker)
     rejected.stop()
