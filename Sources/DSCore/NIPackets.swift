@@ -315,6 +315,7 @@ public enum NICodec {
         public var ramTotalBytes: UInt32 = 0
         public var can = CANMetrics()
         /// NI 协议无此概念（恒 true）；MRC 应答 bit0（连续 5 包缺失 → DS 显示 Watchdog Not Fed）
+        public var presentTags: Set<UInt8> = []
         public var watchdogFed = true
     }
 
@@ -335,6 +336,7 @@ public enum NICodec {
         while !r.isExhausted {
             guard let size = r.u8(), let id = r.u8(), size >= 1 else { return nil }
             guard let payload = r.bytes(Int(size) - 1) else { return nil }
+            p.presentTags.insert(id)
             var tr = ByteReader(payload)
             switch id {
             case 0x01: // Joystick Output（可多个 7 字节记录拼接）

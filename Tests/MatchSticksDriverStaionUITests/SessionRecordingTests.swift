@@ -164,6 +164,39 @@ func sessionRecordingTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     let relaunchRows = SessionLogReader.lines(in: (try? Data(contentsOf: unfinished)) ?? Data())
     check(text(relaunchRows.last ?? [:], "reason") == "uncleanExit", "再次启动：补上「异常退出」标记")
 
+    let telemetry = makeModel("telemetry")
+    let realBytes = Data([
+        0x00, 0x29, 0x01, 0x00, 0x31, 0x0C, 0x8D, 0x01,
+        0x22, 0x05, 0x02,
+        0x41, 0x86, 0x43, 0x8F, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x98, 0xCE, 0x75,
+        0x41, 0x81, 0x3B, 0xBE, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x65, 0xA0, 0x9E,
+    ])
+    var realCAN = ByteWriter()
+    realCAN.f32be(0.25)
+    realCAN.u32be(0); realCAN.u32be(0); realCAN.u8(0); realCAN.u8(0)
+    var realWriter = ByteWriter()
+    realWriter.bytes(realBytes)
+    NICodec.appendTag(0x0E, realCAN.data, to: &realWriter)
+    let realResponse = NICodec.decodeResponse(realWriter.data)
+    let expectedCores = [
+        [Float(bitPattern: 0x4186438F), 0, 0, Float(bitPattern: 0x4098CE75)],
+        [Float(bitPattern: 0x41813BBE), 0, 0, Float(bitPattern: 0x4065A09E)],
+    ]
+    telemetry.handleClientEventForTest(.response(realResponse!))
+    check(telemetry.cpuCores == expectedCores, "真实 CPU 应答经 DSModel 发布后保留两核逐位数据")
+    check(abs(telemetry.batteryVolts - 12.55078125) < 0.000001, "真实应答同时发布电池字段")
+    check(abs(telemetry.can.utilizationPercent - 0.25) < 0.000001, "真实 CAN 标签同时发布")
+
+    Thread.sleep(forTimeInterval: 0.11)
+    let nextWithoutTelemetryTags = NICodec.decodeResponse(Data([
+        0x00, 0x2A, 0x01, 0x00, 0x31, 0x0C, 0x70, 0x00,
+    ]))
+    telemetry.handleClientEventForTest(.response(nextWithoutTelemetryTags!))
+    check(telemetry.cpuCores == expectedCores, "后续无 0x05 标签的应答不清空上一次 CPU 数据")
+    check(abs(telemetry.can.utilizationPercent - 0.25) < 0.000001, "后续无 0x0E 标签的应答不把 CAN 重置为 0")
+
     // 每个场景恰好一份文件
     for label in ["operator", "estop", "watchdog", "auto", "quit", "relaunch"] {
         check(files(label).count == 1, "\(label)：恰好一份记录（\(files(label).count)）")
