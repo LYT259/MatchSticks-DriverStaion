@@ -264,6 +264,27 @@ func responseDecodeTags() {
     check(p?.joystickOutputs.first?.rightRumble == 22, "right rumble")
 }
 
+func rio1CPUCountAndCoreGolden() {
+    let golden = Data([
+        0x00, 0x29, 0x01, 0x00, 0x31, 0x0C, 0x8D, 0x01,
+        0x22, 0x05,
+        0x02,
+        0x41, 0x86, 0x43, 0x8F, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x98, 0xCE, 0x75,
+        0x41, 0x81, 0x3B, 0xBE, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x65, 0xA0, 0x9E,
+    ])
+    let p = NICodec.decodeResponse(golden)
+    let expected: [[Float]] = [
+        [Float(bitPattern: 0x4186438F), 0, 0, Float(bitPattern: 0x4098CE75)],
+        [Float(bitPattern: 0x41813BBE), 0, 0, Float(bitPattern: 0x4065A09E)],
+    ]
+    check(p != nil, "roboRIO 1.0 实物 CPU 包解码")
+    check(p?.seq == 41, "roboRIO 1.0 CPU 包 seq 保持")
+    check(p?.cpu.cores == expected, "0x05 = u8 核数 + 每核四个 big-endian float；实物两核逐位一致（got \(p?.cpu.cores ?? [])）")
+    check(abs((p?.batteryVoltage ?? 0) - 12.55078125) < 0.000001, "实物 CPU 标签不影响电池字段")
+}
+
 func responseRejectsWrongVersionAndShortData() {
     check(NICodec.decodeResponse(Data([0x00])) == nil, "short packet rejected")
     let bad = Data([0x00, 0x01, 0x02, 0x00, 0x00, 0x0C, 0x40, 0x00])
@@ -367,6 +388,7 @@ runTest("controlPacketDateAndTimezoneTags", controlPacketDateAndTimezoneTags)
 runTest("controlDecodeRoundTrip", controlDecodeRoundTrip)
 runTest("responseGoldenHeader", responseGoldenHeader)
 runTest("responseDecodeTags", responseDecodeTags)
+runTest("rio1CPUCountAndCoreGolden", rio1CPUCountAndCoreGolden)
 runTest("responseRejectsWrongVersionAndShortData", responseRejectsWrongVersionAndShortData)
 runTest("malformedTagBounds", malformedTagBounds)
 runTest("tcpFrameSplitAcrossChunks", tcpFrameSplitAcrossChunks)
