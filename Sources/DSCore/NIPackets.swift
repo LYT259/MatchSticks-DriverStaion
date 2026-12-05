@@ -347,10 +347,9 @@ public enum NICodec {
                 }
             case 0x04: // Disk：剩余空间 u32
                 p.diskFreeBytes = tr.u32be() ?? 0
-            case 0x05: // CPU：首 4 字节 float = 核数，随后每核 4 个 float
-                if let count = tr.f32be() {
-                    let n = Int(count.rounded())
-                    for _ in 0 ..< min(max(n, 0), 16) {
+            case 0x05: // CPU：u8 核数，随后每核 4 个 big-endian float（roboRIO 1.0 实物样本）
+                if let count = tr.u8() {
+                    for _ in 0 ..< min(Int(count), 16) {
                         let quad = [tr.f32be(), tr.f32be(), tr.f32be(), tr.f32be()]
                         if quad.allSatisfy({ $0 != nil }) {
                             p.cpu.cores.append(quad.map { $0 ?? 0 })

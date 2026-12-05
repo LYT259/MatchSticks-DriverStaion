@@ -10,7 +10,7 @@
 |---|---|---|
 | [frcnetworking.readthedocs.io](https://frcnetworking.readthedocs.io/)（ds_to_rio / rio_to_ds） | 已核查（2026-09-15 抓取） | 本档案主依据；实现 `Sources/DSCore/NIPackets.swift` |
 | MatchSticksDriverStaionSim ↔ MatchSticksDriverStaion 本机回环 + 回归测试 | 已实测（本机） | 协议两端均我方实现，互通验证通过（78 checks + 50Hz E2E） |
-| 真机 roboRIO 抓包 | **待实测** | 硬件到位后逐字段核对；差异回写本文件并同步代码 |
+| 真机 roboRIO 抓包 | 已实测（NI，部分字段） | 2026-12-05 roboRIO 1.0 + OM5P-AC 失能态 `.dsrec`；不代表所有字段与协议年份均已覆盖 |
 
 ## 已核查条目（含实现验证）
 
@@ -52,8 +52,8 @@
 | 8+ | Tags | 同上框架 |
 
 - `0x01` Joystick Output（可多条 7B 记录）：outputs u32 + 左/右 rumble u16
-- `0x04` Disk：剩余字节 u32
-- `0x05` CPU：**核数为 float32**（roboRIO 上 2.0）+ 每核 4×float32（time-critical/above/normal/low）
+- `0x04` Disk：文档记载剩余字节 u32；2026-12-05 roboRIO 1.0 实物出现 8 字节 payload，位宽与语义待复核，当前实现仍只读前 4 字节
+- `0x05` CPU：**核数为 u8** + 每核 4×big-endian float32（time-critical/above/normal/low）；依据 = 2026-12-05 roboRIO 1.0 实物应答 `00290100310c8d012205…`，`DSCoreTests rio1CPUCountAndCoreGolden` 逐位回归
 - `0x06` RAM：used u32 + total u32
 - `0x08` PDP Log / `0x09` 未知：跳过（未解析）
 - `0x0E` CAN：利用率 f32 + BusOff u32 + TxFull u32 + RxErr u8 + TxErr u8
@@ -109,7 +109,7 @@ robot → DS：
 - [ ] 0x0C 手柄 tag：多手柄时确为「每手柄一 tag」还是单 tag 多条目（两实现兼容性以真机为准）
 - [ ] 0x0F/0x10 首连触发条件：requestDate=1 的确切时机与 DS 重发策略
 - [ ] TCP keepalive 频率与描述符重发时序
-- [ ] CPU tag 核数 float 的实际值；PDP 0x08 布局（当前跳过）
+- [ ] PDP 0x08 布局（当前跳过）；Disk 0x04 在 roboRIO 1.0 实物中的 8 字节 payload 位宽与语义
 - [ ] FMS 1115 路径（季外赛 Cheesy Arena 扩展时核对）
 - [ ] roboRIO 1.0 与 2.0 在同一实现下行为一致性（报告 §3.1：协议层同构）
 
