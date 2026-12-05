@@ -618,6 +618,8 @@
 "NT4 socket 创建失败" = "NT4 socket creation failed";
 "NT4 监听失败 :%d（errno %d）" = "NT4 listen failed :%d (errno %d)";
 "NT4 server 监听 :%d" = "NT4 server listening :%d";
+"NT4 server 监听 %@:%d" = "NT4 server listening on %@:%d";
+"NT4 回环监听失败 %@:%d（errno %d）" = "NT4 loopback listen failed on %@:%d (errno %d)";
 "NT4 客户端已连接" = "NT4 client connected";
 "WebUI socket 创建失败" = "WebUI socket creation failed";
 "WebUI 监听失败 :%d（errno %d）" = "WebUI listen failed :%d (errno %d)";

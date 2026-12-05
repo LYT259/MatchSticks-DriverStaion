@@ -162,12 +162,14 @@ final class DSModel {
         globalStopTap: GlobalStopTap? = nil,
         configureAppIcon: ((AppIconCenter) -> Void)? = nil,
         transportStartedForTest: Bool = false,
+        nt4Server: NT4Server = NT4Server(port: 6767),
         nt4ServerStartForTest: (() -> Void)? = nil
     ) {
         shortcuts = ShortcutManager(tap: globalStopTap ?? SessionStopTap())
         settings = SettingsStore(defaults: settingsDefaults ?? Self.resolvedSettingsDefaults())
         persistenceAllowed = persistenceEnabled ?? !Self.isAutoSim
         started = transportStartedForTest
+        self.nt4Server = nt4Server
         self.nt4ServerStartForTest = nt4ServerStartForTest
         configureAppIcon?(appIconCenter)
         restoreIconPreferences()
@@ -185,6 +187,7 @@ final class DSModel {
     }
     var manualIP: String = "" {
         didSet {
+            e2eSessionGeneration &+= 1
             // A probe's enable must never follow a reconfiguration, even if TCC is granted.
             if (enabled || practiceActive), oldValue != manualIP,
                Self.isAutoSimLoopbackDestination(autoSim: Self.isAutoSim, configuredHost: oldValue, link: commState) {
@@ -264,7 +267,10 @@ final class DSModel {
     private let macStatusSampler = MacStatusMonitor.BackgroundSampler()
     private var wpilogWriter: WPILogWriter?
     var commState: DSClient.CommState = .idle {
-        didSet { protectActiveStopGate() }
+        didSet {
+            e2eSessionGeneration &+= 1
+            protectActiveStopGate()
+        }
     }
     var watchdogHealthy = true
 
@@ -564,7 +570,7 @@ final class DSModel {
     /// NI 服务发现（`_ni._tcp` Bonjour 浏览，start() 启动）：默认真实 NWBrowser，测试注入假浏览器（无套接字）。
     var makeLocalNetworkDiscovery: @MainActor () -> LocalNetworkDiscovery = { LocalNetworkDiscovery() }
     private var localNetworkDiscovery: LocalNetworkDiscovery?
-    private let nt4Server = NT4Server(port: 6767)
+    private let nt4Server: NT4Server
     private let nt4ServerStartForTest: (() -> Void)?
     private var webUI: WebUIServer?
     private let opModeHashBox = OpModeHashBox()
@@ -770,8 +776,10 @@ final class DSModel {
     }
 
     var mrcTickHookInstalledForTest: Bool { client.tickHook != nil }
+    var mrcNT4IsRunningForTest: Bool { nt4Server.isRunning }
+    var mrcTickHookForTest: ((DSClient.Snapshot, ControlWord) -> Void)? { client.tickHook }
 
-    private func configureMRCTransportIfNeeded() {
+    func configureMRCTransportIfNeeded() {
         guard protocolKind == .mrc else {
             mrcTransportConfigured = false
             client.tickHook = nil
@@ -782,7 +790,7 @@ final class DSModel {
         if let nt4ServerStartForTest {
             nt4ServerStartForTest()
         } else {
-            nt4Server.start()
+            nt4Server.start(loopbackOnly: Self.isAutoSim)
         }
         nt4Server.publish(name: "/Dscomm/Control/ControlData", type: "proto:mrc.proto.ProtobufControlData")
         var nt4ValueCount = 0
@@ -2151,7 +2159,10 @@ final class DSModel {
     /// 使能 / 失能瞬间的上下文：enabled 的 didSet 拿不到调用方参数，由触发路径在翻转前填写
     private var sessionBeginIsPractice = false
     private var sessionEndContext: (reason: SessionEndReason, detail: String)?
+    private var e2eSessionGeneration: UInt64 = 0
     private var e2eEnableProbeArmed = false
+    var e2eScheduleAfterForTest: ((TimeInterval, @escaping @MainActor () -> Void) -> Void)?
+    var e2eTerminateForTest: (() -> Void)?
 
     private static let compileArchitecture: String = {
         #if arch(arm64)
@@ -2336,34 +2347,51 @@ final class DSModel {
               let raw = DSEnvironment.currentString("E2E_ENABLE_PROBE"),
               let seconds = Double(raw), seconds > 0, seconds <= 60 else { return }
         e2eEnableProbeArmed = true
+        let generation = e2eSessionGeneration
         log(tr("E2E 使能探针：1 秒后自动使能，%.1f 秒后自动失能（仅本机模拟器）", seconds))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            MainActor.assumeIsolated { self?.applyE2EProbeCommand(true) }
+        scheduleE2ECallback(after: 1.0) { [weak self] in
+            self?.applyE2EProbeCommand(true, sessionGeneration: generation)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 + seconds) { [weak self] in
-            MainActor.assumeIsolated { self?.applyE2EProbeCommand(false) }
+        scheduleE2ECallback(after: 1.0 + seconds) { [weak self] in
+            self?.applyE2EProbeCommand(false, sessionGeneration: generation)
         }
         if let quitDelay = Self.e2eQuitProbeDelay(environment: ProcessInfo.processInfo.environment,
                                                   autoSim: Self.isAutoSim, host: host) {
             recording = true
             log(tr("E2E 退出探针：%.1f 秒后使能并正常退出（仅本机模拟器）", quitDelay))
-            DispatchQueue.main.asyncAfter(deadline: .now() + quitDelay) { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self, case .connected(let currentHost) = self.commState,
-                          Self.isLoopbackIPv4(currentHost), !self.estopEngaged else { return }
-                    self.setEnabled(true)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                        NSApp.terminate(nil)
-                    }
+            scheduleE2ECallback(after: quitDelay) { [weak self] in
+                guard let self, self.e2eSessionGeneration == generation,
+                      self.autoSimLoopbackDestination, !self.estopEngaged else { return }
+                self.setEnabled(true)
+                guard self.enabled else { return }
+                self.scheduleE2ECallback(after: 1.0) { [weak self] in
+                    guard let self, self.e2eSessionGeneration == generation,
+                          self.autoSimLoopbackDestination, self.enabled, !self.estopEngaged else { return }
+                    self.performE2EProbeTermination()
                 }
             }
         }
     }
 
-    func applyE2EProbeCommand(_ enable: Bool) {
+    func applyE2EProbeCommand(_ enable: Bool, sessionGeneration: UInt64? = nil) {
         // The operator may have changed the destination since the timer was armed.
         guard autoSimLoopbackDestination else { return }
+        if let sessionGeneration, sessionGeneration != e2eSessionGeneration { return }
         setEnabled(enable)
+    }
+
+    private func scheduleE2ECallback(after delay: TimeInterval, operation: @MainActor @escaping () -> Void) {
+        if let e2eScheduleAfterForTest {
+            e2eScheduleAfterForTest(delay, operation)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                MainActor.assumeIsolated { operation() }
+            }
+        }
+    }
+
+    private func performE2EProbeTermination() {
+        if let e2eTerminateForTest { e2eTerminateForTest() } else { NSApp.terminate(nil) }
     }
 
     private func sessionDiagnosticText(_ message: SessionRecorder.Diagnostic) -> String {

@@ -264,6 +264,9 @@ func globalSafetyShortcutTests(_ check: @MainActor (@autoclosure () -> Bool, Str
         check(readyForEnable.enableActionExplanation == tr("使能机器人（需已连接且无急停）"),
               "an actionable Enable keeps the original tooltip while denied states show the real reason")
     }
+
+    autoSimNT4LoopbackTests(check)
+    e2eProbeIsolationTests(check)
 }
 
 @MainActor
@@ -304,4 +307,7 @@ func autoSimStopGateTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     ready.applyE2EProbeCommand(false)
     check(ready.enabled, "a delayed probe disable cannot operate a different session")
     ready.setEnabled(false)
+
+    autoSimNT4LoopbackTests(check)
+    e2eProbeIsolationTests(check)
 }
