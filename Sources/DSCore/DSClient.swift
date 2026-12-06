@@ -15,7 +15,10 @@ import WinSDK
 // 安全设计（报告 §6 决策 2）：
 // - 控制包固定 20ms 周期；UI/主线程心跳停滞 >200ms 时冻结使能（robot 因失包自动 disable）；
 // - 通信中断 >1.25s 判定失联（发 .autoDisabled 事件，由上层落 enabled=false）；
-// - E-Stop 位随每个控制包发送，本类不做任何使能侧「优化」；请求位（重启/重启代码）脉冲 6 周期。
+// - E-Stop 位随每个控制包发送，本类不做任何使能侧「优化」；请求位（重启/重启代码）脉冲 6 周期；
+// - 传输层 fail-closed 兜底（不单靠上层自觉）：未建链或急停位时强制失能；断链（失联 / 绑卡失败 /
+//   候选重建）与看门狗触发都置 awaitingUpperDisabled 闩锁，观察到上层真正落下 enabled=false 之前
+//   不恢复使能输出——上层快照可能来自任何调用方，解冻与事件处理之间也有竞态窗口。
 
 public final class DSClient {
     public struct Snapshot: Sendable {
@@ -313,6 +316,8 @@ public final class DSClient {
         if tcpConnected { closeTCPLocked() }
         if isConnectedLocked {
             commState = .searching
+            // 断链闩锁：与失联 / 绑卡失败同一语义——重连后不因旧快照自动恢复使能
+            awaitingUpperDisabled = true
             emit(.commState(.searching))
             emit(.autoDisabled(reason: "connection target changed"))
         }
@@ -549,9 +554,18 @@ public final class DSClient {
         return true
     }
 
+    /// 传输层兜底裁剪（纯函数，可测）：未建链或急停位时强制失能，其余位原样。
+    /// 上层快照由调用方提供（FFI、外部调用方都可能是它），控制环不能指望上层一定先检查：
+    /// 搜索态的包会发往每个候选地址，急停位与使能位同包发出会让对端状态不确定。
+    public static func failClosedControl(_ raw: ControlWord, connected: Bool) -> ControlWord {
+        var control = raw
+        if !connected || control.estop { control.enabled = false }
+        return control
+    }
+
     private func sendControlPacketLocked(now: Double) -> (snapshot: Snapshot, control: ControlWord) {
         let snapshot = snapshotProvider()
-        var control = snapshot.control
+        var control = Self.failClosedControl(snapshot.control, connected: isConnectedLocked)
         guard udpSock >= 0, !candidates.isEmpty else {
             control.enabled = false
             return (snapshot, control)
@@ -591,6 +605,9 @@ public final class DSClient {
             if !watchdogTripped {
                 watchdogTripped = true
                 watchdogTripStart = now
+                // 闩锁：解冻后心跳恢复与上层处理 watchdogTripped 事件之间有竞态窗口。
+                // 触发即上锁，上层真正落下 enabled=false 之前不恢复使能输出。
+                awaitingUpperDisabled = true
                 emit(.watchdogTripped(frozenSeconds: beatAge))
             }
         } else if watchdogTripped {

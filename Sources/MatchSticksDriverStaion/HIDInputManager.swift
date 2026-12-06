@@ -101,7 +101,9 @@ final class HIDInputManager {
             }
         }, context)
 
-        IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.defaultMode!.rawValue)
+        // common 模式：菜单跟踪、拖动窗口期间（主运行循环切到 eventTracking / modal 模式）也要照常
+        // 收到设备拔出 / 接入回调——只挂在 default 模式上时，手柄拔线要等操作结束才被发现。
+        IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         IOHIDManagerOpen(m, IOOptionBits(kIOHIDOptionsTypeNone))
         manager = m
         enumerateDevices()
@@ -201,6 +203,13 @@ final class HIDInputManager {
         return result == kIOReturnSuccess ? value : nil
     }
 
+    /// usage → 逻辑最小值（扳机归一用）。同一 usage 出现多次时（个别设备的描述符把一根轴声明两次）
+    /// 取第一项：按唯一键建表的 Dictionary(uniqueKeysWithValues:) 遇到重复键会直接 trap，
+    /// 而这张表在 50Hz 控制路径上每只手柄每帧都重建。
+    static func logicalMinimums(usages: [UInt32], mins: [Int32]) -> [UInt32: Int32] {
+        Dictionary(zip(usages, mins), uniquingKeysWith: { first, _ in first })
+    }
+
     /// 全量轮询（控制环对齐：每 UI 帧或每快照调用一次）
     func pollAll() -> [HIDDeviceSnapshot] {
         enumerateDeviceListIfNeeded()
@@ -260,8 +269,9 @@ final class HIDInputManager {
                 povs: povs, isXbox: record.isXbox,
                 mode: record.mode, polarity: record.polarity, usbLocationID: record.usbLocationID
             )
-            result.append(snapshot.normalizingAnalogTriggers(logicalMins: Dictionary(
-                uniqueKeysWithValues: record.axisElements.map { ($0.usage, $0.min) })))
+            result.append(snapshot.normalizingAnalogTriggers(
+                logicalMins: Self.logicalMinimums(usages: record.axisElements.map(\.usage),
+                                                  mins: record.axisElements.map(\.min))))
         }
         return result
     }

@@ -55,6 +55,7 @@ struct UIStateTests {
         if CommandLine.arguments.contains("--safety-only") {
             safetyAcceptancePolishTests(check)
             safetyHardeningTests(check)
+            nativeSafetyGapTests(check)
             practiceCountdownSpeechTests(check)
             sessionRecordingTests(check)
             joystickCardInteractionTests(check)
@@ -578,6 +579,7 @@ struct UIStateTests {
         diagnosticsSharingTests(check)
         safetyAcceptancePolishTests(check)
         safetyHardeningTests(check)
+        nativeSafetyGapTests(check)
 
         // ③ Mac 状态重采样在后台：主线程睡眠（不跑 runloop）期间采样仍推进
         let sampler = MacStatusMonitor.BackgroundSampler()
@@ -965,6 +967,7 @@ struct UIStateTests {
             rebuiltAudio.practiceAudio.finishCurrent()
         }
         rebuiltAudio.practiceAudio.finishHandler = {}
+        rebuiltAudio.commState = .connected(host: "127.0.0.1")
         rebuiltAudio.startPractice()
         let audioDeadline = Date().addingTimeInterval(1.4)
         while Date() < audioDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
@@ -992,6 +995,7 @@ struct UIStateTests {
                 legacyAudio.practiceAudio.finishCurrent()
             }
             legacyAudio.practiceAudio.finishHandler = {}
+            legacyAudio.commState = .connected(host: "127.0.0.1")
             legacyAudio.startPractice()
             let legacyDeadline = Date().addingTimeInterval(0.8)
             while Date() < legacyDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
@@ -1008,6 +1012,7 @@ struct UIStateTests {
             stopAudio.practiceAudio.finishCurrent()
         }
         stopAudio.practiceAudio.finishHandler = {}
+        stopAudio.commState = .connected(host: "127.0.0.1")
         stopAudio.startPractice()
         stopAudio.aStop()
         check(stopPlayed == ["CHARGE", "FOGHORN"], "A-Stop plays match-stopped Foghorn")
@@ -1025,6 +1030,7 @@ struct UIStateTests {
         // 不自动 finishCurrent：模拟音效仍在播放，后续普通音效只能排队
         interruptedAudio.practiceAudio.playHandler = { interruptedPlayed.append($0) }
         interruptedAudio.practiceAudio.finishHandler = {}
+        interruptedAudio.commState = .connected(host: "127.0.0.1")
         interruptedAudio.startPractice()
         let interruptedDeadline = Date().addingTimeInterval(0.45)
         while Date() < interruptedDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }

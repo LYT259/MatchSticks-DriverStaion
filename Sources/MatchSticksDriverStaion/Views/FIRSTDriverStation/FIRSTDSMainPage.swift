@@ -138,14 +138,11 @@ struct FIRSTDSMainPage<Trailing: View>: View {
             }
             .frame(width: L.statusCardWidth, height: L.statusCardHeight)
 
+            // 锁定态只压暗、不再充当复位：急停方块上连点（或连按）绝不能解除锁存。
+            // 复位走横幅上的独立控件或 Esc + I，与应用其余界面一致。
             FIRSTDSSquareButton(icon: .estop, size: L.estopSize,
-                                help: model.estopEngaged ? tr("复位急停（请求重启程序）") : tr("急停")) {
-                if model.estopEngaged {
-                    model.resetEstop()
-                } else {
-                    model.triggerEstop()
-                }
-            }
+                                disabled: model.estopEngaged, help: tr("急停"),
+                                action: model.triggerEstop)
             .padding(.top, L.estopTop - L.statusCardHeight)
             .padding(.leading, 0.5)
         }
@@ -236,7 +233,9 @@ struct FIRSTDSMainPage<Trailing: View>: View {
             }
             .frame(width: L.batteryColumnWidth, height: L.sparklineHeight)
 
-            let lines = FIRSTDSReadout.stateLines(mode: model.mode, enabled: model.enabled, estop: model.estopEngaged)
+            // 机器人回传的急停与本地锁存同样读 E-Stopped。
+            let lines = FIRSTDSReadout.stateLines(mode: model.mode, enabled: model.enabled,
+                                                  estop: model.estopEngaged || model.remoteEstopReported)
             FIRSTDSCard {
                 VStack(spacing: -0.6) {
                     Text(lines.mode)
@@ -310,8 +309,8 @@ struct FIRSTDSMainPage<Trailing: View>: View {
                         tileLabel("Match")
                     }
                     .buttonStyle(.plain)
-                    .disabled(model.estopEngaged || practiceRunning || model.enabled || !model.stopGateAllowsEnable)
-                    .help(model.stopGateAllowsEnable ? tr("开始练习赛") : model.globalStopExplanation)
+                    .disabled(!model.canStartPractice)
+                    .help(model.canStartPractice ? tr("开始练习赛") : model.practiceStartRefusal)
                 }
             }
         }
@@ -554,18 +553,27 @@ struct FIRSTDSEnableGateNotice: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if !model.stopGateAllowsEnable {
-                Button(tr("权限与帮助"), action: openPermissions)
-                    .buttonStyle(.plain)
-                    .font(FIRSTDS.label(11, weight: .medium))
-                    .foregroundStyle(FIRSTDS.text)
-                    .padding(6)
-                    .background(FIRSTDS.button, in: RoundedRectangle(cornerRadius: 6))
+                noticeButton(tr("权限与帮助"), action: openPermissions)
+            }
+            if model.estopEngaged {
+                noticeButton(tr("复位急停")) { model.resetEstop() }
+                    .help(tr("先请求重启机器人程序；若急停锁存未解除，请在 roboRIO 上重启控制器（Reboot）。快捷键：Esc + I。"))
             }
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(FIRSTDS.control, in: RoundedRectangle(cornerRadius: FIRSTDS.Layout.cardRadius))
         .accessibilityElement(children: .contain)
+    }
+
+    /// 横幅右侧的操作按钮（权限与帮助 / 复位急停）。
+    private func noticeButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .buttonStyle(.plain)
+            .font(FIRSTDS.label(11, weight: .medium))
+            .foregroundStyle(FIRSTDS.text)
+            .padding(6)
+            .background(FIRSTDS.button, in: RoundedRectangle(cornerRadius: 6))
     }
 }
 

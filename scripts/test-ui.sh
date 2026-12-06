@@ -168,6 +168,7 @@ swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
   Tests/MatchSticksDriverStaionUITests/DiagnosticsSharingTests.swift \
   Tests/MatchSticksDriverStaionUITests/SafetyHardeningTests.swift \
   Tests/MatchSticksDriverStaionUITests/SafetyAcceptancePolishTests.swift \
+  Tests/MatchSticksDriverStaionUITests/NativeSafetyGapTests.swift \
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuite.swift \
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuiteTests.swift \
   -o .build/MatchSticksDriverStaionUIStateTests

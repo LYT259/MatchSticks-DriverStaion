@@ -64,9 +64,10 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     practice.commState = .connected(host: "127.0.0.1")
     practice.robotStatus.estop = true
     practice.startPractice()
-    check(practice.practiceActive, "safety: remote E-Stop practice enters its schedule")
-    check(!practice.enabled, "safety: Practice automatic enable honors remote E-Stop")
-    practice.aStop()
+    check(!practice.practiceActive && !practice.enabled && !practice.practiceTimerScheduledForTest,
+          "safety: remote E-Stop refuses to start Practice instead of running a schedule that can never enable")
+    check(practice.dsEvents.last?.text.contains(tr("拒绝开始练习")) == true,
+          "safety: the Practice refusal names its real reason in the log")
 
     let disable = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     disable.enableDisableSoundsEnabled = false
@@ -133,7 +134,7 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     let disconnect = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     disconnect.hidPoller = { feed.devices }
     disconnect.pollAndPublishSnapshot()
-    check(disconnect.latestPublishedJoysticks.count == 2
+    check(disconnect.latestPublishedJoysticks.count == 6
           && disconnect.latestPublishedJoysticks[0].axes == [1]
           && disconnect.latestPublishedJoysticks[0].buttons == 0b11
           && disconnect.latestPublishedJoysticks[0].povs == [90],
@@ -145,7 +146,7 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
           "safety: unplugged slot is rebuilt on the first frame")
     check(disconnect.latestPublishedJoysticks.first == JoystickData(),
           "safety: unplugged slot is neutral on the first frame")
-    check(disconnect.latestPublishedJoysticks.count == 2
+    check(disconnect.latestPublishedJoysticks.count == 6
           && disconnect.latestPublishedJoysticks[1].axes == [0.75]
           && disconnect.latestPublishedJoysticks[1].buttons == 0b10
           && disconnect.latestPublishedJoysticks[1].povs == [180],
@@ -153,8 +154,14 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
 
     feed.devices.removeAll()
     disconnect.pollAndPublishSnapshot()
-    check(disconnect.joystickSlots.isEmpty && disconnect.latestPublishedJoysticks.isEmpty,
-          "safety: removing all controllers leaves no stale control output")
+    check(disconnect.joystickSlots.isEmpty
+          && disconnect.latestPublishedJoysticks.count == 6
+          && disconnect.latestPublishedJoysticks.allSatisfy { $0 == JoystickData() }
+          && disconnect.latestPublishedJoystickDescriptors.count == 6
+          && disconnect.latestPublishedJoystickDescriptors.enumerated().allSatisfy {
+              $0.element == JoystickSlot.emptyDescriptor(index: $0.offset)
+          },
+          "safety: removing all controllers leaves six explicitly empty slots, never stale output")
 
     for interruption in SafetyPracticeInterruption.allCases {
         let clock = SafetyPracticeClock()

@@ -562,6 +562,10 @@
 "WebUI 设置覆盖：%@ = %@" = "WebUI setting override: %@ = %@";
 "机器人使能或 Practice 进行中，不能修改运行配置；请先失能并停止 Practice。" = "Runtime settings are locked while the robot is enabled or Practice is running. Disable and stop Practice first.";
 "拒绝使能：%@" = "Enable denied: %@";
+"拒绝开始练习：%@" = "Practice start denied: %@";
+"机器人回传 E-Stop：已当帧失能并中止练习，机器人解除急停前使能保持锁定。" = "Robot reported E-Stop: outputs disabled and Practice aborted immediately; Enable stays locked until the robot clears E-Stop.";
+"机器人回传 E-Stop：机器人解除急停前使能保持锁定。" = "Robot reported E-Stop: Enable stays locked until the robot clears E-Stop.";
+"Practice 进行中" = "Practice in progress";
 "E-STOP 触发（Space）" = "E-STOP triggered (Space)";
 "E-Stop 复位请求已发送（重启 robot code）" = "E-Stop reset requested (restarts robot code)";
 "Reboot 拒绝：无连接" = "Reboot denied: not connected";
@@ -626,6 +630,7 @@
 "WebUI socket 创建失败" = "WebUI socket creation failed";
 "WebUI 监听失败 :%d（errno %d）" = "WebUI listen failed :%d (errno %d)";
 "WebUI 服务已启动：http://127.0.0.1:%d（仅本机）" = "WebUI running at http://127.0.0.1:%d (local only)";
+"WebUI 已拒绝请求：%@ %@（HTTP %d）" = "WebUI refused request: %1$@ %2$@ (HTTP %3$d)";
 "MRC 错误包：code %d（版本不匹配？）" = "MRC error packet: code %d (version mismatch?)";
 "无法解码应答（来自 %@，%d 字节，前缀 %@）——已丢弃，不建立连接" = "Undecodable reply (from %@, %d bytes, prefix %@) — dropped, no connection made";
 "（本窗口另抑制 %d 条同类包）" = " (%d similar packets suppressed in this window)";

@@ -92,52 +92,52 @@ func webuiRoutingTests() {
     defer { try? FileManager.default.removeItem(at: dir) }
 
     // 首页
-    let index = WebUIServer.route(method: "GET", target: "/", body: Data(), env: env)
+    let index = WebUIServer.route(method: "GET", target: "/", headers: ["Host": "127.0.0.1:6768"], body: Data(), env: env)
     check(index.status == 200 && String(data: index.body, encoding: .utf8)?.contains("MatchSticks Driver Station") == true,
           "index page serves")
 
     // 状态
-    let status = WebUIServer.route(method: "GET", target: "/api/status", body: Data(), env: env)
+    let status = WebUIServer.route(method: "GET", target: "/api/status", headers: ["Host": "127.0.0.1:6768"], body: Data(), env: env)
     check(status.status == 200 && String(data: status.body, encoding: .utf8)?.contains("updateGateAllowed") == true,
           "status JSON exposes update gate")
 
     // 设置查看
-    let get = WebUIServer.route(method: "GET", target: "/api/settings", body: Data(), env: env)
+    let get = WebUIServer.route(method: "GET", target: "/api/settings", headers: ["Host": "127.0.0.1:6768"], body: Data(), env: env)
     check(get.status == 200 && String(data: get.body, encoding: .utf8)?.contains("\"teamNumber\":\"2590\"") == true,
           "settings JSON lists store values")
 
     // 设置覆盖：合法键应用 + 非法值拒绝 + 未知键拒绝
     let good = Data("{\"teamNumber\":\"2591\",\"soundsEnabled\":\"maybe\",\"evil\":\"1\"}".utf8)
     // 注：mock 校验器只拒 teamNumber 非整数与未知键；soundsEnabled 任意值按 mock 通过
-    let apply = WebUIServer.route(method: "POST", target: "/api/settings", body: good, env: env)
+    let apply = WebUIServer.route(method: "POST", target: "/api/settings", headers: ["Host": "127.0.0.1:6768", "Content-Type": "application/json"], body: good, env: env)
     let applyText = String(data: apply.body, encoding: .utf8) ?? ""
     check(apply.status == 200 && applyText.contains("\"teamNumber\"") && applyText.contains("evil"),
           "apply reports applied + rejected keys, got \(applyText)")
 
     // 坏 JSON / 非平面对象 → 400
-    let bad = WebUIServer.route(method: "POST", target: "/api/settings", body: Data("not json".utf8), env: env)
+    let bad = WebUIServer.route(method: "POST", target: "/api/settings", headers: ["Host": "127.0.0.1:6768", "Content-Type": "application/json"], body: Data("not json".utf8), env: env)
     check(bad.status == 400, "malformed settings body rejected 400")
 
     // 日志列表 + 下载 + 白名单
     let name = "2099_12_31 23_59_59.dslog"
     FileManager.default.createFile(atPath: dir.appendingPathComponent(name).path, contents: Data([0xAB, 0xCD]))
     FileManager.default.createFile(atPath: dir.appendingPathComponent("hidden.sh").path, contents: Data([0x01]))
-    let logs = WebUIServer.route(method: "GET", target: "/api/logs", body: Data(), env: env)
+    let logs = WebUIServer.route(method: "GET", target: "/api/logs", headers: ["Host": "127.0.0.1:6768"], body: Data(), env: env)
     let logsText = String(data: logs.body, encoding: .utf8) ?? ""
     check(logs.status == 200 && logsText.contains(name) && !logsText.contains("hidden.sh"),
           "logs list shows .dslog only, hides non-whitelisted")
 
-    let dl = WebUIServer.route(method: "GET", target: "/logs/\(name.replacingOccurrences(of: " ", with: "%20"))", body: Data(), env: env)
+    let dl = WebUIServer.route(method: "GET", target: "/logs/\(name.replacingOccurrences(of: " ", with: "%20"))", headers: ["Host": "127.0.0.1:6768"], body: Data(), env: env)
     check(dl.status == 200 && dl.body == Data([0xAB, 0xCD]), "log download returns exact bytes")
 
     // 目录逃逸与非法名 → 404（编码后的 ../ 与绝对路径与控制字符）
     for evil in ["/logs/..%2F..%2Fetc%2Fpasswd", "/logs/%2e%2e%2fsecret.dslog", "/logs//etc/passwd.dslog", "/logs/%00.dslog", "/logs/a.dslog%00.txt"] {
-        let r = WebUIServer.route(method: "GET", target: evil, body: Data(), env: env)
+        let r = WebUIServer.route(method: "GET", target: evil, headers: ["Host": "127.0.0.1:6768"], body: Data(), env: env)
         check(r.status == 404, "traversal attempt rejected: \(evil)")
     }
 
     // 未知路由 → 404
-    check(WebUIServer.route(method: "GET", target: "/nope", body: Data(), env: env).status == 404, "unknown route 404")
+    check(WebUIServer.route(method: "GET", target: "/nope", headers: ["Host": "127.0.0.1:6768"], body: Data(), env: env).status == 404, "unknown route 404")
 }
 
 func webuiSocketRoundTripTests() {
@@ -181,7 +181,8 @@ func webuiSocketRoundTripTests() {
           "socket GET /api/status round trip")
 
     let body = "{\"teamNumber\":\"1234\"}"
-    let post = "POST /api/settings HTTP/1.1\r\nHost: localhost\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
+    // 写操作必须带 JSON 内容类型（text/plain 的跨站简单请求会被 415 拒绝，见 webuiBoundarySocketTests）
+    let post = "POST /api/settings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
     let resp2 = httpGet(post)
     check(resp2?.hasPrefix("HTTP/1.1 200") == true && resp2?.contains("teamNumber") == true,
           "socket POST /api/settings round trip")

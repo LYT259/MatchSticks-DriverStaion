@@ -35,8 +35,9 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
               appSource.contains(".help(model.enableActionExplanation)"),
           "the main safety controls expose the real gate reason and a permission-help route")
     check(operationSource.contains("MiniEnableGateNotice") &&
-              operationSource.contains(".disabled(model.estopEngaged || !model.stopGateAllowsEnable)"),
-          "Practice presents the global-stop refusal beside its start button without adding a connection requirement")
+              operationSource.contains(".disabled(!model.canStartPractice)") &&
+              operationSource.contains(".help(model.canStartPractice ? tr(\"开始练习赛\") : model.practiceStartRefusal)"),
+          "Practice presents the same refusal as Enable beside its start button and disables it for every gated condition")
     check(miniSource.contains("struct MiniEnableGateNotice") &&
               miniSource.contains(".fixedSize(horizontal: false, vertical: true)") &&
               miniSource.contains("var openPermissions: () -> Void = {}") &&

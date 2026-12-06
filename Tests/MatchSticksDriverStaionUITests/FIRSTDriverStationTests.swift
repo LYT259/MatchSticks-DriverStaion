@@ -219,8 +219,15 @@ func firstDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
               mainSource.contains(".fixedSize(horizontal: false, vertical: true)") &&
               mainSource.contains("openPermissions") &&
               mainSource.contains("help: model.enableActionExplanation") &&
-              mainSource.contains(".disabled(model.estopEngaged || practiceRunning || model.enabled || !model.stopGateAllowsEnable)"),
+              mainSource.contains(".disabled(!model.canStartPractice)") &&
+              mainSource.contains(".help(model.canStartPractice ? tr(\"开始练习赛\") : model.practiceStartRefusal)"),
           "FIRST Enable and Match expose the real refusal, full-length guidance and permission navigation")
+    check(mainSource.contains("disabled: model.estopEngaged, help: tr(\"急停\"),\n                                action: model.triggerEstop)") &&
+              mainSource.components(separatedBy: "model.resetEstop()").count == 2 &&
+              mainSource.contains("noticeButton(tr(\"复位急停\")) { model.resetEstop() }"),
+          "the FIRST E-Stop square only ever triggers; resetting lives on its own control in the gate notice")
+    check(mainSource.contains("estop: model.estopEngaged || model.remoteEstopReported)"),
+          "the FIRST state box reads E-Stopped for a remote E-Stop too")
     check(!miniSource.isEmpty && !appSource.isEmpty, "FIRST Driver Station tests load their source fixtures")
     check(miniSource.contains("case .firstModern:") &&
               miniSource.contains("FIRSTDriverStationView(model: model, flow: flow, refresh: refresh)"),
