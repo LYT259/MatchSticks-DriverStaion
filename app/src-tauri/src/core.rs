@@ -97,6 +97,13 @@ pub fn core_set_control(state: State<'_, AppState>, enabled: bool, estop: bool, 
     with_core(&state, |c| c.set_control(enabled, estop, mode, alliance)).unwrap_or_else(|e| e)
 }
 
+/// 纯失能：不夹带模式 / 站位，直通桥接层的 `ds_core_trigger_disable`（失能、中止 Practice、手柄归零、补发失能帧）。
+/// 前端「失能」按钮应走这里：`core_set_control(false, …)` 要带模式与站位，而前端缓存的那一帧在 Practice 刚切阶段时会过期。
+#[tauri::command]
+pub fn core_trigger_disable(state: State<'_, AppState>) -> i32 {
+    with_core(&state, |c| c.trigger_disable()).unwrap_or_else(|e| e)
+}
+
 #[tauri::command]
 pub fn core_clear_estop(state: State<'_, AppState>) -> i32 { with_core(&state, |c| c.clear_estop()).unwrap_or_else(|e| e) }
 

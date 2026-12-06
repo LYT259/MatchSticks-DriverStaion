@@ -83,10 +83,16 @@ mod macos {
             let state = monitor_state.clone();
             Arc::new(move |value: i32| *state.lock().expect("monitor state") = Some(value))
         };
+        // 电源确认的记录器：测试不向 IOKit 确认任何电源变更（本机不会真的睡眠）
+        let acks: Arc<Mutex<Vec<(u32, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let ack = {
+            let acks = acks.clone();
+            Arc::new(move |connect: u32, notification_id: i64| acks.lock().expect("acks").push((connect, notification_id)))
+        };
         // 私有的锁屏通知名：不向登录会话广播伪造的 com.apple.screenIsLocked
         let lock_notification: &'static str =
             Box::leak(format!("org.matchsticks-driver-station.test.screenIsLocked.{}", std::process::id()).into_boxed_str());
-        matchsticks_driver_station_lib::lifecycle::install_with_lock_notification(sink, monitor, lock_notification);
+        matchsticks_driver_station_lib::lifecycle::install_with_lock_notification_and_ack(sink, monitor, lock_notification, Some(ack));
         let active = *monitor_state.lock().expect("monitor state") == Some(LifecycleMonitor::ACTIVE);
         check(active, "macOS 上生命周期监视器可用（IOKit + NSWorkspace + 分布式通知都已注册）".to_string());
 
@@ -116,6 +122,34 @@ mod macos {
         }
         let reasons = fired.lock().expect("fired").clone();
         check(reasons.contains(&Lifecycle::SCREEN_LOCKED), format!("分布式锁屏通知 → screenLocked（实际 {reasons:?}）"));
+
+        // IOKit 系统睡眠：按 IOKit 调用回调的方式投递（refcon = 注册时传入的 null），不真的睡眠
+        use matchsticks_driver_station_lib::lifecycle::{
+            simulate_power_message, power_connect, IO_MESSAGE_CAN_SYSTEM_SLEEP, IO_MESSAGE_SYSTEM_WILL_SLEEP,
+        };
+        let connect = power_connect();
+        check(connect != 0, format!("IORegisterForSystemPower 返回的 io_connect_t 已保存且非 0（实际 {connect}）"));
+        let before = fired.lock().expect("fired").len();
+        simulate_power_message(IO_MESSAGE_SYSTEM_WILL_SLEEP, 0x1234);
+        let reasons = fired.lock().expect("fired").clone();
+        check(reasons.len() == before + 1 && reasons.last() == Some(&Lifecycle::SYSTEM_SLEEP),
+              format!("kIOMessageSystemWillSleep → systemSleep（实际 {reasons:?}）"));
+        let acks_now = acks.lock().expect("acks").clone();
+        check(acks_now.last() == Some(&(connect, 0x1234)),
+              format!("SystemWillSleep 用保存的 io_connect_t 确认电源变更（实际 {:?}，保存的句柄 {connect}）", acks_now.last()));
+        check(acks_now.iter().all(|(used, _)| *used == connect && *used != 0),
+              "任何确认都不得用 refcon（注册时传的是 null → 0）：句柄为 0 的确认无效，系统会等到超时".to_string());
+        simulate_power_message(IO_MESSAGE_CAN_SYSTEM_SLEEP, 0x5678);
+        // 先取快再比对：同一条语句里锁两次会把自己锁死
+        let last_ack = acks.lock().expect("acks").last().copied();
+        check(last_ack == Some((connect, 0x5678)),
+              format!("kIOMessageCanSystemSleep 同样用保存的 io_connect_t 确认（实际 {last_ack:?}）"));
+        let fired_count = fired.lock().expect("fired").len();
+        check(fired_count == before + 1, "空闲睡眠请求（CanSystemSleep）不触发失能".to_string());
+        let acked = acks.lock().expect("acks").len();
+        simulate_power_message(0xE000_0300, 0x9);
+        let acked_after = acks.lock().expect("acks").len();
+        check(acked_after == acked, "其他电源消息不确认".to_string());
 
         println!("lifecycle_macos: {} ({checks} checks, {failures} failures)",
                  if failures == 0 { "ALL PASS" } else { "FAILED" });

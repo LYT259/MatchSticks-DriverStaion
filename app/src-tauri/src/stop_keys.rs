@@ -6,11 +6,12 @@
 //!
 //! 就绪状态如实上报给桥接层（`ds_core_set_global_stop_state`）：未就绪时后端拒绝使能，回环探针会话除外。
 //!   macOS   CGEventTap（session tap，listenOnly）+ 输入监控权限 + 安全输入检测；监听循环另有存活探测
-//!   Windows WH_KEYBOARD_LL 低级钩子（只观察、总是 CallNextHookEx）；钩子靠本线程的消息泵投递，所以存活
-//!           证据 = 钩子句柄有效 + 消息泵在转
-//!   Linux   X11 XInput2 原始按键事件（root 窗口上被动接收，不抓键）；Wayland 没有全局只读观察的手段，
-//!           如实上报 notSupported
+//!   Windows WH_KEYBOARD_LL 低级钩子（只观察、总是 CallNextHookEx）；钩子回调靠本线程的消息泵投递，所以存活
+//!           证据 = 消息泵在转。这只是必要条件：泵在转不等于钩子还挂着（见 Windows 段 watchdog 的说明）
+//!   Linux   X11 XInput2 原始按键事件（root 窗口上被动接收、只订阅主设备，不抓键）；Wayland 没有全局只读观察的
+//!           手段，如实上报 notSupported
 use crate::ffi::{Core, GLOBAL_STOP, StopKey, StopSource};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 // MARK: 键码映射（纯函数）
@@ -45,6 +46,89 @@ pub fn stop_key_from_x11_keysym(keysym: u32) -> Option<i32> {
     }
 }
 
+/// XInput2 原始按键事件订阅在哪些设备上（`XISelectEvents` 的 deviceid；x11rb 0.13 没有这两个常量，取值出自 XInput2.h）：
+/// `XIAllDevices = 0` 是主设备 + 从设备，一次物理按键会各发一条；`XIAllMasterDevices = 1` 只有主设备。
+///
+/// 只订阅主设备。实测（实体 Linux 主机的 Xvfb，XTEST 假按键，x11rb 与 xdotool 两种注入）：订阅 0 时 12 次按键收到
+/// 24 条（从设备一条、主设备一条，紧挨着到）；订阅 1 时恰好 12 条，keycode 相同。
+/// 已知限制（按 XInput2 的设备层级推断，未实测——Xvfb 上造不出这种事件源）：被客户端从主设备上摘下来的键盘
+/// （浮动从设备）没有主设备，这里收不到它的按键。
+pub const X11_RAW_KEY_DEVICES: u16 = 1;
+
+// MARK: keycode → 停机键（纯逻辑，三平台可测；X11 的事件循环只是它的数据来源与调用方）
+
+/// 一次 keycode 查询的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyLookup {
+    /// 该 keycode 的任一层 keysym 是停机键
+    StopKey(i32),
+    /// 不是停机键（包括超出表范围的 keycode）
+    NotStopKey,
+}
+
+/// 主键盘的 keycode → 停机键 表。数据来自核心协议的 `GetKeyboardMapping`（一次同步 IPC），
+/// 所以查表必须只查内存：换表只由 `MappingNotify` 触发。
+pub struct StopKeyTable {
+    first: u8,
+    per_keycode: usize,
+    keysyms: Vec<u32>,
+    cache: HashMap<u8, Option<i32>>,
+    reloads: usize,
+}
+
+impl StopKeyTable {
+    /// `keysyms` 是 `GetKeyboardMapping` 的原样结果：从 keycode `first` 起，每个 keycode `per_keycode` 层。
+    pub fn new(first: u8, per_keycode: usize, keysyms: Vec<u32>) -> Result<Self, &'static str> {
+        if per_keycode == 0 {
+            return Err("empty keyboard mapping");
+        }
+        if keysyms.len() % per_keycode != 0 {
+            return Err("keyboard mapping is not a whole number of keycodes");
+        }
+        Ok(Self { first, per_keycode, keysyms, cache: HashMap::new(), reloads: 0 })
+    }
+
+    /// 该 keycode 的任一层 keysym 是停机键才返回它。所有结果都进缓存（包括「不是停机键」和「不在表的范围里」），
+    /// 留到下一次换表；keycode 只有一个字节，缓存最多 256 项。
+    fn stop_key_in_table(&mut self, keycode: u8) -> Option<i32> {
+        if let Some(found) = self.cache.get(&keycode) {
+            return *found;
+        }
+        let index = keycode.checked_sub(self.first).map(usize::from);
+        let found = index
+            .and_then(|index| self.keysyms.get(index * self.per_keycode..(index + 1) * self.per_keycode))
+            .and_then(|layers| layers.iter().copied().find_map(stop_key_from_x11_keysym));
+        self.cache.insert(keycode, found);
+        found
+    }
+
+    /// 查一个 keycode。只查内存，不触发任何 IPC。
+    pub fn lookup(&mut self, keycode: u8) -> KeyLookup {
+        match self.stop_key_in_table(keycode) {
+            Some(key) => KeyLookup::StopKey(key),
+            None => KeyLookup::NotStopKey,
+        }
+    }
+
+    /// 换一张表（重新取 `GetKeyboardMapping` 的结果）。只应在 `MappingNotify` 时调用。
+    pub fn reload(&mut self, per_keycode: usize, keysyms: Vec<u32>) -> Result<(), &'static str> {
+        let mut fresh = Self::new(self.first, per_keycode, keysyms)?;
+        fresh.reloads = self.reloads + 1;
+        *self = fresh;
+        Ok(())
+    }
+
+    /// 重载次数。普通按键敲多少次它都不该变。
+    pub fn reloads(&self) -> usize {
+        self.reloads
+    }
+
+    /// 已有查询结果的 keycode 数。
+    pub fn cached_keycodes(&self) -> usize {
+        self.cache.len()
+    }
+}
+
 pub const WAYLAND_SESSION: &str = "Wayland sessions cannot observe keys globally";
 pub const NO_DISPLAY_SERVER: &str = "no display server to listen on";
 
@@ -70,28 +154,70 @@ pub fn linux_session_decision(
 
 // MARK: 就绪状态
 
-/// 就绪状态的唯一出口：去重后报给桥接层。
+/// Windows 看门狗：消息泵多久没转算失效
+pub const WINDOWS_WATCHDOG_STALE_AFTER_MS: u64 = 2_000;
+
+/// Windows 看门狗一次采样后该上报什么（纯函数，三平台可测）。`stale_millis` = 消息泵最近一次转动距今；
+/// `listener_running` 是发出探测之后对「监听线程仍在运行」的复核。`None` = 这一拍什么都不报：监听线程已经退出时
+/// 它自己会上报未就绪（并把状态锁死），看门狗晚到的这一拍不得再写回就绪。
+pub fn watchdog_evidence(stale_millis: u64, listener_running: bool) -> Option<i32> {
+    if !listener_running {
+        return None;
+    }
+    Some(if stale_millis > WINDOWS_WATCHDOG_STALE_AFTER_MS {
+        GLOBAL_STOP::LISTENER_UNAVAILABLE
+    } else {
+        GLOBAL_STOP::READY
+    })
+}
+
+/// 就绪状态的唯一出口：去重后报给桥接层；监听线程退出（`retire`）之后锁死，任何上报都不再生效。
 #[derive(Clone)]
-pub struct Readiness(Arc<(Mutex<i32>, Core)>);
+pub struct Readiness(Arc<ReadinessShared>);
+
+struct ReadinessShared {
+    state: Mutex<ReadinessState>,
+    core: Core,
+}
+
+/// 上一次报出去的状态，以及监听线程是否已经退出。
+struct ReadinessState {
+    last: i32,
+    retired: bool,
+}
 
 impl Readiness {
-    fn new(core: Core) -> Self {
-        Self(Arc::new((Mutex::new(GLOBAL_STOP::NOT_REPORTED), core)))
+    pub fn new(core: Core) -> Self {
+        Self(Arc::new(ReadinessShared {
+            state: Mutex::new(ReadinessState { last: GLOBAL_STOP::NOT_REPORTED, retired: false }),
+            core,
+        }))
     }
 
-    /// 上报；状态没变则不打扰桥接层。返回是否发生变化。
-    fn publish(&self, state: i32) -> bool {
-        let mut last = self.0 .0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *last == state {
+    /// 上报；状态没变则不打扰桥接层，监听线程退出之后一律不报。返回是否发生变化。
+    pub fn publish(&self, state: i32) -> bool {
+        let mut last = self.0.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.retired || last.last == state {
             return false;
         }
-        *last = state;
-        self.0 .1.set_global_stop_state(state);
+        last.last = state;
+        self.0.core.set_global_stop_state(state);
         true
     }
 
+    /// 监听线程退出时调用：上报未就绪，并从此锁死。判定与上报在同一把锁里：看门狗那一拍要么赶在锁死之前
+    /// （随后被这里的未就绪盖掉），要么落在之后（被拒），不存在「未就绪已报、又晚到一个就绪」的交错。
+    pub fn retire(&self) {
+        let mut last = self.0.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        last.retired = true;
+        if last.last != GLOBAL_STOP::LISTENER_UNAVAILABLE {
+            last.last = GLOBAL_STOP::LISTENER_UNAVAILABLE;
+            self.0.core.set_global_stop_state(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+        }
+    }
+
     fn core(&self) -> &Core {
-        &self.0 .1
+        &self.0.core
     }
 
     /// 把监听到的停机键交给桥接层裁决。全局来源：输入焦点与修饰键只有前台来源才有意义。
@@ -297,7 +423,7 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::{Readiness, GLOBAL_STOP};
+    use super::{Readiness, GLOBAL_STOP, watchdog_evidence};
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
@@ -310,9 +436,9 @@ mod platform {
     };
 
     const PING: u32 = WM_APP + 0x5D53; // "MS"
-    const STALE_AFTER_MS: u64 = 2_000;
 
     static READINESS: OnceLock<Readiness> = OnceLock::new();
+    /// 监听线程的消息泵所在线程；0 = 监听线程没在跑
     static THREAD_ID: AtomicU32 = AtomicU32::new(0);
     /// 消息泵最近一次转动的时间戳（毫秒）
     static LAST_PUMP: AtomicU64 = AtomicU64::new(0);
@@ -347,12 +473,14 @@ mod platform {
             let module = GetModuleHandleW(std::ptr::null());
             let hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard), module, 0);
             if hook.is_null() {
-                readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+                // 钩子没装上，本线程到此为止：没有之后恢复的路径，状态锁死为未就绪
+                readiness.retire();
                 return;
             }
             THREAD_ID.store(GetCurrentThreadId(), Ordering::Relaxed);
             readiness.publish(GLOBAL_STOP::READY);
             let mut message: MSG = std::mem::zeroed();
+            // GetMessageW：> 0 取到消息，0 = 收到 WM_QUIT，-1 = 出错。后两种都意味着泵停了，钩子再也收不到按键
             while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
                 LAST_PUMP.store(millis_since_start(), Ordering::Relaxed);
                 let _ = TranslateMessage(&message);
@@ -360,26 +488,35 @@ mod platform {
             }
             THREAD_ID.store(0, Ordering::Relaxed);
             let _ = UnhookWindowsHookEx(hook);
-            readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+            // 监听线程退出：上报未就绪并锁死。看门狗在它 100ms 的等待里晚到的那一拍写不回「就绪」
+            readiness.retire();
         }
     }
 
-    /// 钩子回调靠本线程的消息泵投递；泵不转 = 钩子已失效（系统会在超时后移除它）。
-    /// 每 500ms 给泵投一个空消息，2 秒内没被处理就报未就绪。
+    /// 存活探测：每 500ms 给监听线程的消息泵投一个空消息（PING），100ms 后看泵最近一次转动距今多久；
+    /// 超过 2 秒没转（泵卡死、线程被挂起）就报未就绪。探测之后会复核监听线程是否还在跑：不在跑就什么都不报，
+    /// 留给它自己退出时上报的未就绪。
+    ///
+    /// 证据的边界：PING 被处理只证明「消息泵还在转」，证明不了「钩子还挂在系统上」。低级钩子回调处理超过系统给的
+    /// 时限（LowLevelHooksTimeout）时，Windows 7 及以后会**静默移除** WH_KEYBOARD_LL——不产生错误，也没有任何
+    /// 通知（Microsoft 文档 LowLevelKeyboardProc：「the hook is silently removed without being called. There is no
+    /// way for the application to know whether the hook is removed」）。那之后泵照常转，本探测照常上报就绪：这种
+    /// 失效这里检测不到。本探测保证的只有另一半——监听线程一旦退出，状态锁死为未就绪。
     fn watchdog(readiness: Readiness) {
         loop {
             std::thread::sleep(Duration::from_millis(500));
             let thread = THREAD_ID.load(Ordering::Relaxed);
-            if thread == 0 { continue; }
+            if thread == 0 {
+                continue;
+            }
             unsafe {
                 let _ = PostThreadMessageW(thread, PING, 0, 0);
             }
             std::thread::sleep(Duration::from_millis(100));
-            let last = LAST_PUMP.load(Ordering::Relaxed);
-            if millis_since_start().saturating_sub(last) > STALE_AFTER_MS {
-                readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
-            } else {
-                readiness.publish(GLOBAL_STOP::READY);
+            let stale = millis_since_start().saturating_sub(LAST_PUMP.load(Ordering::Relaxed));
+            // 发出探测之后监听线程可能已经退出：以复核时的线程状态为准
+            if let Some(state) = watchdog_evidence(stale, THREAD_ID.load(Ordering::Relaxed) != 0) {
+                readiness.publish(state);
             }
         }
     }
@@ -397,8 +534,7 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{Readiness, GLOBAL_STOP};
-    use std::collections::HashMap;
+    use super::{KeyLookup, Readiness, StopKeyTable, GLOBAL_STOP};
     use std::time::Duration;
     use x11rb::connection::Connection;
     use x11rb::protocol::xinput;
@@ -407,9 +543,6 @@ mod platform {
     // x11rb 把扩展请求放在两个同名的 ConnectionExt trait 里，方法名带扩展前缀；不导入就调不到
     use x11rb::protocol::xinput::ConnectionExt as _; // xinput_xi_query_version / xinput_xi_select_events
     use x11rb::protocol::xproto::ConnectionExt as _; // get_keyboard_mapping
-
-    /// XIAllMasterDevices 之外的「所有设备」： XIAllMasterDevices = 1 不含从设备，原始事件来自从设备
-    const XI_ALL_DEVICES: xinput::DeviceId = 0;
 
     pub fn run(readiness: Readiness) {
         // 会话本身没有可监听的全局事件源（Wayland、没有显示服务器）：如实报不支持。这不是会自己变好的状态，
@@ -444,67 +577,45 @@ mod platform {
         let (conn, screen) = x11rb::connect(None)?;
         let root = conn.setup().roots.get(screen).map(|setup| setup.root).ok_or("no default screen")?;
         conn.xinput_xi_query_version(2, 0)?.reply()?;
-        // root 窗口上被动接收原始按键：不抓键（XGrabKey 会吞键），不影响任何客户端
+        // root 窗口上被动接收原始按键：不抓键（XGrabKey 会吞键），不影响任何客户端。只订阅主设备（见
+        // X11_RAW_KEY_DEVICES 的实测记录）：XIAllDevices 会让同一次按键从从设备、主设备各报一次停机键。
         conn.xinput_xi_select_events(root, &[xinput::EventMask {
-            deviceid: XI_ALL_DEVICES,
+            deviceid: super::X11_RAW_KEY_DEVICES,
             mask: vec![xinput::XIEventMask::RAW_KEY_PRESS],
         }])?.check()?;
-        let mut keymap = Keymap::load(&conn)?;
+        let mut table = load_stop_key_table(&conn)?;
         readiness.publish(GLOBAL_STOP::READY);
         loop {
             match conn.wait_for_event()? {
+                // 查表只查内存。查不到（普通键、不在表里的 keycode）就丢弃：不在事件循环里做任何同步 IPC
                 Event::XinputRawKeyPress(key) => {
-                    if let Some(keysym) = keymap.keysym(u8::try_from(key.detail).unwrap_or(u8::MAX)) {
-                        if let Some(stop_key) = super::stop_key_from_x11_keysym(keysym) {
-                            readiness.report(stop_key);
-                        }
-                    } else {
-                        // 键盘映射变了（换键盘 / 改布局）：重新加载再试一次
-                        keymap = Keymap::load(&conn)?;
-                        if let Some(keysym) = keymap.keysym(u8::try_from(key.detail).unwrap_or(u8::MAX)) {
-                            if let Some(stop_key) = super::stop_key_from_x11_keysym(keysym) {
-                                readiness.report(stop_key);
-                            }
-                        }
+                    let keycode = u8::try_from(key.detail).unwrap_or(u8::MAX);
+                    if let KeyLookup::StopKey(stop_key) = table.lookup(keycode) {
+                        readiness.report(stop_key);
                     }
                 }
-                Event::MappingNotify(_) => keymap = Keymap::load(&conn)?,
+                // 键盘映射变了（换键盘 / 改布局）：只有这时才重新取一次 GetKeyboardMapping
+                Event::MappingNotify(_) => {
+                    let (per_keycode, keysyms) = keyboard_mapping(&conn)?;
+                    table.reload(per_keycode, keysyms)?;
+                }
                 Event::Error(error) => return Err(format!("X11 error event: {error:?}").into()),
                 _ => {}
             }
         }
     }
 
-    /// 主键盘的 keycode → keysym 表（核心协议的 GetKeyboardMapping）。
-    struct Keymap {
-        first: u8,
-        keysyms: Vec<u32>,
-        per_keycode: usize,
-        cache: HashMap<u8, Option<u32>>,
+    /// 主键盘的 keycode → keysym 表（核心协议的 GetKeyboardMapping，一次同步 IPC）：每 keycode 的层数与原样的 keysym。
+    fn keyboard_mapping(conn: &RustConnection) -> Result<(usize, Vec<u32>), Box<dyn std::error::Error + Send + Sync>> {
+        let (first, last) = (conn.setup().min_keycode, conn.setup().max_keycode);
+        let reply = conn.get_keyboard_mapping(first, last - first + 1)?.reply()?;
+        Ok((usize::from(reply.keysyms_per_keycode), reply.keysyms))
     }
 
-    impl Keymap {
-        fn load(conn: &RustConnection) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-            let (first, last) = (conn.setup().min_keycode, conn.setup().max_keycode);
-            let reply = conn.get_keyboard_mapping(first, last - first + 1)?.reply()?;
-            let per_keycode = usize::from(reply.keysyms_per_keycode);
-            if per_keycode == 0 {
-                return Err("empty keyboard mapping".into());
-            }
-            Ok(Self { first, keysyms: reply.keysyms, per_keycode, cache: HashMap::new() })
-        }
-
-        /// 该 keycode 的任一层 keysym 是停机键才返回；不是停机键的 keycode 一律 None。
-        fn keysym(&mut self, keycode: u8) -> Option<u32> {
-            if let Some(found) = self.cache.get(&keycode) {
-                return *found;
-            }
-            let index = usize::from(keycode.checked_sub(self.first)?);
-            let layers = self.keysyms.get(index * self.per_keycode..(index + 1) * self.per_keycode)?;
-            let found = layers.iter().copied().find(|keysym| super::stop_key_from_x11_keysym(*keysym).is_some());
-            self.cache.insert(keycode, found);
-            found
-        }
+    fn load_stop_key_table(conn: &RustConnection) -> Result<StopKeyTable, Box<dyn std::error::Error + Send + Sync>> {
+        let first = conn.setup().min_keycode;
+        let (per_keycode, keysyms) = keyboard_mapping(conn)?;
+        Ok(StopKeyTable::new(first, per_keycode, keysyms)?)
     }
 
     pub fn request_listen_access() -> bool {

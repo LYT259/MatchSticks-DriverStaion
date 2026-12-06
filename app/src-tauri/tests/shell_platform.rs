@@ -248,6 +248,167 @@ fn pump_reads_the_poke_decision_from_the_default_on_switch() {
     assert!(!pump.contains("poke_ui."), "不得读/写已废弃的 poke_ui 字段（它默认关闭，曾让正常路径完全不戳）");
 }
 
+// MARK: X11：普通按键只查缓存，键盘映射只在 MappingNotify 时重载（审计 follow-up P2）
+
+#[test]
+fn x11_ordinary_keys_hit_the_cache_and_never_reload_the_keymap() {
+    use matchsticks_driver_station_lib::stop_keys::{KeyLookup, StopKeyTable};
+    // 标准 pc105 布局的最小片段（keycode 从 8 起、每键 1 层）：38 = a、56 = b、23 = Tab、9 = Esc、
+    // 65 = space、36 = Return、22 = BackSpace
+    let keysym = |keycode: u8| -> u32 {
+        match keycode {
+            23 => 0xFF09, 22 => 0xFF08, 36 => 0xFF0D, 65 => 0x20, 9 => 0xFF1B,
+            38 => 0x61, 56 => 0x62, _ => 0,
+        }
+    };
+    let mut table = StopKeyTable::new(8, 1, (8..250).map(keysym).collect()).expect("key table");
+    for keycode in [38u8, 56, 23, 38, 56, 23, 9] {
+        assert_eq!(table.lookup(keycode), KeyLookup::NotStopKey, "keycode {keycode} 不是停机键");
+    }
+    assert_eq!(table.reloads(), 0, "连续查普通键 a / b / Tab：重载次数必须是 0（每一次重载都是一趟同步 X11 IPC）");
+    assert!(table.cached_keycodes() >= 4, "普通键的查询结果必须留在缓存里");
+    assert_eq!(table.lookup(65), KeyLookup::StopKey(StopKey::SPACE));
+    assert_eq!(table.lookup(36), KeyLookup::StopKey(StopKey::ENTER));
+    assert_eq!(table.lookup(22), KeyLookup::StopKey(StopKey::BACKSPACE));
+    // 越界的 keycode：按非停机键丢弃；反复出现也不重载
+    for _ in 0..5 {
+        assert_eq!(table.lookup(250), KeyLookup::NotStopKey, "keycode 250 超出表的范围");
+        assert_eq!(table.lookup(7), KeyLookup::NotStopKey, "keycode 7 在表之前");
+    }
+    assert_eq!(table.reloads(), 0, "越界的 keycode 不得触发重载");
+    // 只有显式的 MappingNotify 才换表
+    let remapped = |keycode: u8| -> u32 { if keycode == 38 { 0x20 } else { keysym(keycode) } };
+    table.reload(1, (8..250).map(remapped).collect()).expect("reload");
+    assert_eq!(table.reloads(), 1);
+    assert_eq!(table.cached_keycodes(), 0, "换表后旧缓存作废");
+    assert_eq!(table.lookup(38), KeyLookup::StopKey(StopKey::SPACE), "换表后 a 键变成空格");
+    assert_eq!(table.lookup(56), KeyLookup::NotStopKey);
+    assert_eq!(table.reloads(), 1, "换表之后的查询不再重载");
+    // 多层键（Shift 层）：任一层是停机键才算停机键
+    let mut layered = StopKeyTable::new(8, 2, vec![0x31, 0x21, 0x0, 0x20]).expect("layered table");
+    assert_eq!(layered.lookup(8), KeyLookup::NotStopKey);
+    assert_eq!(layered.lookup(9), KeyLookup::StopKey(StopKey::SPACE));
+    assert_eq!(layered.reloads(), 0);
+    assert!(StopKeyTable::new(8, 0, Vec::new()).is_err(), "每键 0 层的表不合法");
+    assert!(StopKeyTable::new(8, 2, vec![0x61]).is_err(), "层数对不上的表不合法");
+}
+
+#[test]
+fn x11_raw_key_events_are_subscribed_on_master_devices_only() {
+    use matchsticks_driver_station_lib::stop_keys::X11_RAW_KEY_DEVICES;
+    // XInput2.h：XIAllDevices = 0（主设备 + 从设备，一次物理按键各发一条）、XIAllMasterDevices = 1（只有主设备）。
+    // 实测（实体 Linux 主机的 Xvfb，XTEST 假按键）：订阅 0 时每按一次收到从设备、主设备各一条；订阅 1 时恰好一条。
+    assert_eq!(X11_RAW_KEY_DEVICES, 1, "原始按键只订阅主设备：订阅所有设备会让一次按键报两次停机键");
+}
+
+// MARK: 订阅线程的失活必须立刻上报，不能等第 0 个线程（审计 follow-up P2）
+
+#[test]
+fn a_watcher_that_exits_is_reported_without_waiting_for_the_first_one() {
+    use matchsticks_driver_station_lib::lifecycle::WatcherLedger;
+    use std::sync::{Arc, Mutex};
+    let reported: Arc<Mutex<Vec<(i32, Duration)>>> = Arc::new(Mutex::new(Vec::new()));
+    let started = Instant::now();
+    let monitor = {
+        let reported = reported.clone();
+        Arc::new(move |state: i32| reported.lock().expect("reported").push((state, started.elapsed())))
+    };
+    // 四个订阅线程：0 号（PrepareForSleep）还要活 3 秒，2 号 50ms 后就退出，其余 4 秒。每个线程带自己在账本里的退出守卫。
+    let ledger = WatcherLedger::new(monitor.clone());
+    let watchers: Vec<_> = (0..4u8)
+        .map(|index| {
+            let guard = ledger.guard(index);
+            std::thread::spawn(move || {
+                let _exit = guard;
+                std::thread::sleep(match index {
+                    0 => Duration::from_millis(3000),
+                    2 => Duration::from_millis(50),
+                    _ => Duration::from_millis(4000),
+                });
+            })
+        })
+        .collect();
+    assert!(ledger.publish_active(), "四个订阅都起来了：上报可用");
+    assert!(ledger.is_intact());
+    let reported_unavailable = wait_until(Duration::from_millis(1500), || {
+        reported.lock().expect("reported").iter().any(|(state, _)| *state == LifecycleMonitor::UNAVAILABLE)
+    });
+    assert!(reported_unavailable,
+            "2 号订阅线程 50ms 就退出了、0 号还活着：必须立刻上报 UNAVAILABLE，不能等 0 号的 join 返回");
+    assert!(!ledger.is_intact(), "有线程退出之后不得再算完整");
+    let timeline = reported.lock().expect("reported").clone();
+    assert_eq!(timeline.first().map(|(state, _)| *state), Some(LifecycleMonitor::ACTIVE), "先报的应是可用：{timeline:?}");
+    assert_eq!(timeline.iter().filter(|(state, _)| *state == LifecycleMonitor::UNAVAILABLE).count(), 1,
+               "不可用只报一次（去重）：{timeline:?}");
+    // 其余线程不等了：测试进程退出时一并收掉
+    drop(watchers);
+}
+
+#[test]
+fn a_watcher_that_exits_before_the_others_are_up_blocks_the_active_report() {
+    use matchsticks_driver_station_lib::lifecycle::WatcherLedger;
+    use std::sync::{Arc, Mutex};
+    let reported: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
+    let monitor = {
+        let reported = reported.clone();
+        Arc::new(move |state: i32| reported.lock().expect("reported").push(state))
+    };
+    let states = || reported.lock().expect("reported").clone();
+    let ledger = WatcherLedger::new(monitor.clone());
+    // 3 号订阅线程先结束（比如连会话总线失败的线程退出），其余的这时才刚起来
+    drop(ledger.guard(3));
+    assert_eq!(states(), vec![LifecycleMonitor::UNAVAILABLE], "线程一退出就上报，不等别的线程");
+    assert!(!ledger.is_intact());
+    assert!(!ledger.publish_active(), "已经有订阅线程退出：不得把监视器报成可用");
+    assert!(!ledger.publish_active());
+    drop(ledger.guard(1));
+    drop(ledger.guard(2));
+    assert_eq!(states(), vec![LifecycleMonitor::UNAVAILABLE], "不可用只报一次：{:?}", states());
+}
+
+// MARK: Windows：监听线程退出后，看门狗不得把状态写回「就绪」（审计 follow-up）
+
+#[test]
+fn windows_watchdog_never_republishes_ready_once_the_listener_has_exited() {
+    use matchsticks_driver_station_lib::stop_keys::watchdog_evidence as evidence;
+    assert_eq!(evidence(10, true), Some(GLOBAL_STOP::READY));
+    assert_eq!(evidence(2_500, true), Some(GLOBAL_STOP::LISTENER_UNAVAILABLE), "泵 2.5 秒没转");
+    assert_eq!(evidence(10, false), None, "监听线程已退出：它自己会上报未就绪，看门狗这一拍不得再写回就绪");
+    assert_eq!(evidence(2_500, false), None);
+}
+
+#[test]
+fn readiness_cannot_go_back_to_ready_after_the_listener_retires() {
+    use matchsticks_driver_station_lib::stop_keys::Readiness;
+    let core = Core::new().expect("ds_core_new");
+    let readiness = Readiness::new(core.clone_ref());
+    let state = || core.status().expect("status json")["globalStopState"].clone();
+    assert!(readiness.publish(GLOBAL_STOP::READY));
+    assert_eq!(state(), "ready");
+    // 监听线程退出：上报未就绪
+    readiness.retire();
+    assert_eq!(state(), "listenerUnavailable");
+    // 看门狗晚到的一拍（探测发出之后监听线程才退出）：不得写回就绪
+    assert!(!readiness.publish(GLOBAL_STOP::READY), "监听线程已退出，就绪不得再写回");
+    assert_eq!(state(), "listenerUnavailable", "桥接层看到的必须仍是未就绪：未就绪时后端拒绝使能");
+    assert!(!readiness.publish(GLOBAL_STOP::SECURE_INPUT), "退出之后其他状态也不得再变");
+    assert_eq!(state(), "listenerUnavailable");
+    // 重复的 retire 是空操作
+    readiness.retire();
+    assert!(!readiness.publish(GLOBAL_STOP::READY));
+    assert_eq!(state(), "listenerUnavailable");
+}
+
+#[test]
+fn windows_monitor_needs_both_sleep_and_session_notifications() {
+    use matchsticks_driver_station_lib::lifecycle::windows_monitor_state as state;
+    assert_eq!(state(true, true), LifecycleMonitor::ACTIVE);
+    // 子类化成功但 WTSRegisterSessionNotification 失败：锁屏 / 切用户没人报，必须如实上报不可用（与 Linux 同口径）
+    assert_eq!(state(true, false), LifecycleMonitor::UNAVAILABLE, "会话通知注册失败时锁屏 / 切用户无人上报");
+    assert_eq!(state(false, true), LifecycleMonitor::UNAVAILABLE, "睡眠无人上报");
+    assert_eq!(state(false, false), LifecycleMonitor::UNAVAILABLE);
+}
+
 // MARK: Linux：Wayland 上绝不误报就绪（红线）
 
 #[test]

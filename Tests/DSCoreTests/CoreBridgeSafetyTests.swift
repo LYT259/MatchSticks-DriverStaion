@@ -519,6 +519,92 @@ private func coreBridgeRuntimeLockTests() {
     check(!status(bridge).configLocked, "Practice 结束：configLocked = false")
 }
 
+// MARK: ④b 失能方向永不被配置锁阻断（审计 follow-up：带过期模式 / 站位的失能请求）
+
+/// 驱动一次控制环 tick：与 DSClient 控制环调用的是同一个 tickHook（→ practiceTick），不起真控制环。
+private func tickPractice(_ bridge: CoreBridge, _ client: DSClient) {
+    client.tickHook?(bridge.currentSnapshot, ControlWord())
+}
+
+/// 把 Practice 推进到「Teleop 已使能」：后端已在控制环里把模式从 autonomous(2) 切成 teleoperated(0)。
+/// 前端要等下一帧状态才知道，这一帧里它缓存的模式仍是 2。
+private func drivePracticeToEnabledTeleop(_ bridge: CoreBridge, _ client: DSClient, _ clock: ClockBox) -> Bool {
+    guard bridge.practiceStart(json: practiceJSON) else { return false }
+    clock.advance(1.5); tickPractice(bridge, client)     // Auto 前延迟 1s → Autonomous（使能）
+    clock.advance(5.2); tickPractice(bridge, client)     // Autonomous 剩 4.5s → Teleop 前延迟（未使能，剩 0.3s）
+    clock.advance(1.5); tickPractice(bridge, client)     // Teleop 前延迟 1s → Teleop（使能）
+    let s = status(bridge)
+    return s.practice.active && s.practice.phase == "teleoperated" && s.enabled && s.mode == 0
+}
+
+private func coreBridgeDisableNotBlockedTests() {
+    // 前端「失能」按钮发的是 setControl(false, false, status.mode, status.alliance)。三种过期的夹带值都必须照样失能。
+    let cases: [(label: String, mode: Int, alliance: Int)] = [
+        ("带旧模式 autonomous", 2, 0),
+        ("带旧站位", 0, 3),
+        ("带旧模式与旧站位", 2, 3),
+    ]
+    for c in cases {
+        let client = DSClient()
+        let clock = ClockBox()
+        let bridge = CoreBridge(client: client, now: { clock.now })
+        let probe = DisableProbe()
+        bridge.setDisableSenderForTest { probe.record($0) }
+        bridge.handleClientEvent(.commState(.connected(host: "10.12.34.2")))
+        bridge.setGlobalStopState(.ready)
+        let reached = drivePracticeToEnabledTeleop(bridge, client, clock)
+        let reachedStatus = status(bridge)
+        check(reached, "\(c.label)：前置——Practice 走到 Teleop 且已使能（实际 phase=\(reachedStatus.practice.phase) enabled=\(reachedStatus.enabled) mode=\(reachedStatus.mode)）")
+        probe.reset()
+        bridge.setControl(enabled: false, estop: false, mode: c.mode, alliance: c.alliance)
+        check(!bridge.currentSnapshot.control.enabled, "\(c.label)：控制环快照当刻失能")
+        let s = status(bridge)
+        check(!s.enabled, "\(c.label)：失能请求立即失能（实际 enabled=\(s.enabled)）")
+        check(!s.practice.active && s.practice.phase == "finished", "\(c.label)：中止 Practice（实际 phase=\(s.practice.phase)）")
+        check(probe.count > 0, "\(c.label)：补发失能帧（\(probe.all)）")
+        check(s.mode == 0, "\(c.label)：模式保持后端的 teleoperated（实际 \(s.mode)）")
+        check(s.alliance == 0, "\(c.label)：站位保持不变（实际 \(s.alliance)）")
+    }
+
+    // 未使能的 Practice 阶段（Teleop 前延迟）保持原逻辑：被锁拒绝的模式 / 站位点击不算失能指令，不中止 Practice
+    let client = DSClient()
+    let clock = ClockBox()
+    let bridge = CoreBridge(client: client, now: { clock.now })
+    let probe = DisableProbe()
+    bridge.setDisableSenderForTest { probe.record($0) }
+    bridge.handleClientEvent(.commState(.connected(host: "10.12.34.2")))
+    bridge.setGlobalStopState(.ready)
+    check(bridge.practiceStart(json: practiceJSON), "Teleop 前延迟：开始 Practice")
+    clock.advance(1.5); tickPractice(bridge, client)
+    clock.advance(5.2); tickPractice(bridge, client)
+    var s = status(bridge)
+    // 与原生 DSModel.applyPracticeEvents 同语义：进入 Teleop 才切模式，延迟阶段模式仍是 autonomous
+    check(s.practice.active && s.practice.phase == "delayBeforeTeleop" && !s.enabled && s.mode == 2,
+          "Teleop 前延迟：Practice 进行中、未使能、模式仍是 autonomous（实际 phase=\(s.practice.phase) enabled=\(s.enabled) mode=\(s.mode)）")
+    probe.reset()
+    bridge.setControl(enabled: false, estop: false, mode: 1, alliance: 3)
+    s = status(bridge)
+    check(s.practice.active && s.practice.phase == "delayBeforeTeleop" && s.mode == 2 && s.alliance == 0,
+          "未使能阶段：被锁拒绝的模式 / 站位请求不算失能指令，Practice 不中止（实际 phase=\(s.practice.phase) mode=\(s.mode) alliance=\(s.alliance)）")
+    check(probe.count == 0, "未使能阶段：机器人本就未使能，没有失能帧可补（\(probe.all)）")
+    // 独立的纯失能通道（前台 / 全局 Enter、core_trigger_disable）：不夹带模式 / 站位，任何阶段都立即中止
+    bridge.triggerDisable()
+    s = status(bridge)
+    check(!s.practice.active && s.practice.phase == "finished", "纯失能通道：未使能阶段同样中止 Practice")
+    check(probe.count > 0, "纯失能通道：补发失能帧（\(probe.all)）")
+
+    // 不在 Practice 中、已使能：带不同模式的失能请求仍按「先失能再切模式」处理（原有行为）
+    bridge.setControl(enabled: false, estop: false, mode: 0, alliance: 0)
+    enable(bridge)
+    s = status(bridge)
+    check(s.enabled && s.mode == 0, "切到 teleoperated 后显式使能（enabled=\(s.enabled) mode=\(s.mode)）")
+    probe.reset()
+    bridge.setControl(enabled: false, estop: false, mode: 2, alliance: 0)
+    s = status(bridge)
+    check(!s.enabled && s.mode == 2 && probe.count > 0, "已使能且不在 Practice：带不同模式的失能请求先失能再切模式（enabled=\(s.enabled) mode=\(s.mode) frames=\(probe.all)）")
+    enable(bridge, false)
+}
+
 // MARK: ⑤ 停机键：与原生 SafetyShortcut.action 同语义
 
 private func coreBridgeStopKeyTests() {
@@ -869,6 +955,34 @@ private func coreBridgeCABITests() {
     check(ds_core_stop_key(nil, key: 1, source: 0, textFocused: 0, commandModified: 0) == -1, "空指针返回 -1")
 }
 
+// MARK: ⑫ 回环判定与 Rust is_loopback_target 同真值表（冒烟目标与回环探针豁免只对本机放行）
+
+private func coreBridgeLoopbackHostTests() {
+    // 与 app/src-tauri/tests/shell_safety.rs 的 smoke_target_is_locked_to_loopback 是同一张表：改任何一侧都要同步另一侧。
+    let accepted = ["127.0.0.1", "127.12.34.56", "127.0.0.127", "127.1.2.3", "::1", "[::1]", "localhost", "LOCALHOST", "Localhost",
+                    "[localhost]", "127.0.0.\u{30}"]
+    for host in accepted {
+        check(CoreBridge.isLoopbackHost(host), "回环地址 \(host.debugDescription) 应被认出")
+    }
+    let rejected = [
+        "", "0.0.0.0", "::", "10.0.0.5", "172.22.11.2", "192.168.1.127",
+        // 取值越界与前导零
+        "127.0.0.256", "127.999.0.1", "127.001.0.1", "127.000.000.001", "127.0.0.-1", "127.0.0.+1", "127.0.0.1a",
+        // 段数不对、缩写、空段、端口
+        "127.1", "127.0.0", "127.0.0.1.5", "127..0.1", "127.0.0.", ".127.0.0.1", "127.0.0.1:1110",
+        // 主机名后缀与空白
+        "127.0.0.1.evil.example", "localhost.evil.example", "localhost.", "localhost.evil", " 127.0.0.1", "127.0.0.1 ", "\t127.0.0.1",
+        // IPv4 映射 IPv6 不认（与 Rust 一致），其他 IPv6 更不认
+        "::ffff:127.0.0.1", "::ffff:127.evil", "::ffff:10.0.0.5", "fe80::1", "[::]",
+        "roborio-254-frc.local",
+        // 非 ASCII 数字：Int(...) 认得阿拉伯-印度数字，这里不能认
+        "127.0.0.\u{0661}",
+    ]
+    for host in rejected {
+        check(!CoreBridge.isLoopbackHost(host), "\(host.debugDescription) 不是回环地址（探针豁免与冒烟只能指向本机）")
+    }
+}
+
 // MARK: 入口（由 main.swift 登记）
 
 func runAllCoreBridgeSafetyTests() {
@@ -877,6 +991,8 @@ func runAllCoreBridgeSafetyTests() {
     runTest("coreBridgeSixSlotJoysticks", coreBridgeSixSlotJoystickTests)
     runTest("coreBridgePractice", coreBridgePracticeTests)
     runTest("coreBridgeRuntimeLocks", coreBridgeRuntimeLockTests)
+    runTest("coreBridgeDisableNotBlocked", coreBridgeDisableNotBlockedTests)
+    runTest("coreBridgeLoopbackHost", coreBridgeLoopbackHostTests)
     runTest("coreBridgeStopKeys", coreBridgeStopKeyTests)
     runTest("coreBridgeEstopReset", coreBridgeEstopResetTests)
     runTest("coreBridgeEstopResetLoop", coreBridgeEstopResetLoopTests)

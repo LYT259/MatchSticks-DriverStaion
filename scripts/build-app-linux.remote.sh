@@ -39,9 +39,19 @@ echo "== remote: cargo build (debug) =="
 cd "$REMOTE_DIR/app/src-tauri" || exit 94
 # 与 `tauri build` 一致：带 tauri/custom-protocol 才会把打包后的页面嵌进可执行文件（否则窗口去连开发服务器）。
 # 冒烟会断言页面在严格 CSP 下加载，所以这里必须是嵌入页面的那种构建。
-DSCORE_FFI_DIR="$(dirname "$SO_PATH")" cargo build --features tauri/custom-protocol 2>&1 | tail -25
+#
+# 构建失败必须在这里停下。CARGO_TARGET_DIR 是持久缓存，里面躺着上一次构建的可执行文件：不检查退出码就往下走，
+# 等于拿旧的二进制冒充本次产物，冒烟照样通过（2026-12-06 实测过一次这样的假绿灯）。源码每次都在新的临时目录里，
+# cargo 每次都会重新产出这个可执行文件；拿不到新产出的，同样按失败处理。
+: > "$REMOTE_DIR/.cargo-build-started"
+DSCORE_FFI_DIR="$(dirname "$SO_PATH")" cargo build --features tauri/custom-protocol 2>&1 | tail -25 \
+    || { echo "cargo build failed (exit $?)"; exit 94; }
 APP="$CARGO_TARGET_DIR/debug/matchsticks-driver-station"
 [ -x "$APP" ] || { echo "app binary missing"; exit 95; }
+if [ "$REMOTE_DIR/.cargo-build-started" -nt "$APP" ]; then
+    echo "app binary is stale: it was not produced by this build ($APP)"
+    exit 95
+fi
 ldd "$APP" | grep -E 'not found|DSCoreFFI|swiftCore' | head -5
 
 echo "== remote: MDS_SMOKE under xvfb =="
