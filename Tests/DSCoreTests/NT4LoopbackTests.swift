@@ -8,7 +8,7 @@ import Glibc
 import Musl
 #endif
 
-private func nt4ListeningEndpoint(_ server: NT4Server) -> (host: String, port: UInt16)? {
+func nt4ListeningEndpoint(_ server: NT4Server) -> (host: String, port: UInt16)? {
     let deadline = Date().addingTimeInterval(3)
     while Date() < deadline {
         if let endpoint = server.listeningEndpoint { return endpoint }
@@ -17,7 +17,7 @@ private func nt4ListeningEndpoint(_ server: NT4Server) -> (host: String, port: U
     return nil
 }
 
-private func nt4TestConnect(_ host: String, port: UInt16) -> Int32 {
+func nt4TestConnect(_ host: String, port: UInt16) -> Int32 {
     let sock = SocketCompat.tcpSocket()
     guard sock >= 0, var address = SocketCompat.address(host, port: port) else { return -1 }
     guard SocketCompat.connectSocket(sock, &address) == 0 else {
@@ -28,7 +28,7 @@ private func nt4TestConnect(_ host: String, port: UInt16) -> Int32 {
     return sock
 }
 
-private func nt4TestSendFrame(_ sock: Int32, payload: Data) {
+func nt4TestSendFrame(_ sock: Int32, payload: Data) {
     var frame = Data([0x81])
     let mask: [UInt8] = [0x11, 0x22, 0x33, 0x44]
     if payload.count < 126 {
@@ -213,7 +213,7 @@ func nt4LoopbackIsolationTests() {
 }
 
 /// 连上真实服务器、完成 HTTP Upgrade，再返回套接字；返回 -1 表示夹具失败
-private func nt4TestUpgradedClient(_ server: NT4Server, label: String) -> (sock: Int32, port: UInt16)? {
+func nt4TestUpgradedClient(_ server: NT4Server, label: String) -> (sock: Int32, port: UInt16)? {
     guard let endpoint = nt4ListeningEndpoint(server) else {
         check(false, "\(label): listener actually starts")
         return nil
@@ -379,7 +379,7 @@ private func nt4SetDescriptorLimit(_ limit: inout rlimit) -> Bool {
 
 /// 本进程当前打开的套接字描述符集合。只认 SO_TYPE 可读的描述符：进程里别的子系统会短暂打开
 /// 非套接字描述符（诊断时见到过），数「全部描述符」会偶发对不上。
-private func nt4OpenSocketDescriptors() -> Set<Int> {
+func nt4OpenSocketDescriptors() -> Set<Int> {
     var limit = rlimit()
     _ = nt4DescriptorLimit(&limit)
     let cap = max(Int(min(limit.rlim_cur, rlim_t(8192))), 256)

@@ -1,0 +1,981 @@
+import Foundation
+import DSCore
+
+// MARK: NT4 写方向背压与连接数上限
+//
+// 读方向（帧长上限、握手 / 读超时）由 PR #131 落地，描述符归属由 PR #135 落地。这里补写方向：
+// 50Hz 控制环调用的 set() 不能被任何一个慢客户端拖住；写往同一条连接的帧严格串行；
+// 慢客户端被断开而不是被迁就；服务端的客户端连接数有上限。全部用回环临时端口（port: 0）。
+
+let nt4BackpressureTopic = "/Dscomm/Control/ControlData"
+let nt4BackpressureType = "proto:mrc.proto.ProtobufControlData"
+let nt4BackpressureSubscribe = Data("[{\"method\":\"subscribe\",\"params\":{\"topics\":[\"/Dscomm/Control/\"],\"subuid\":7,\"options\":{\"prefix\":true,\"all\":true}}}]".utf8)
+
+// MARK: 夹具
+
+final class NT4BackpressureLogBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+    func append(_ line: String) { lock.lock(); lines.append(line); lock.unlock() }
+    var all: [String] { lock.lock(); defer { lock.unlock() }; return lines }
+}
+
+/// 三类限频日志。tr() 按运行环境挑语言，所以中文键和英文译文都认
+private func nt4Logs(_ lines: [String], zh: String, en: String) -> [String] {
+    lines.filter { $0.contains("NT4") && ($0.contains(zh) || $0.contains(en)) }
+}
+
+private func nt4QueueFullLogs(_ lines: [String]) -> [String] {
+    nt4Logs(lines, zh: "队列已满", en: "queue is full")
+}
+
+private func nt4WriteFailureLogs(_ lines: [String]) -> [String] {
+    nt4Logs(lines, zh: "写超时", en: "timed out")
+}
+
+private func nt4RefusalLogs(_ lines: [String]) -> [String] {
+    nt4Logs(lines, zh: "连接数已达上限", en: "connection limit")
+}
+
+/// 轮询等到条件成立；返回有没有等到
+private func nt4Wait(until done: () -> Bool, limit: TimeInterval) -> Bool {
+    let deadline = Date().addingTimeInterval(limit)
+    while Date() < deadline {
+        if done() { return true }
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    return done()
+}
+
+#if !os(Windows)
+/// 等本进程打开的套接字回到基线。返回 (多出来的描述符, 个数差)：fd 号被复用会把残留藏起来，个数要另算
+private func nt4LeftoverSockets(_ baseline: Set<Int>, limit: TimeInterval) -> (extra: Set<Int>, countDelta: Int) {
+    func measure() -> (Set<Int>, Int) {
+        let open = nt4OpenSocketDescriptors()
+        return (open.subtracting(baseline), open.count - baseline.count)
+    }
+    var (extra, countDelta) = measure()
+    let deadline = Date().addingTimeInterval(limit)
+    while (!extra.isEmpty || countDelta != 0) && Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.02)
+        (extra, countDelta) = measure()
+    }
+    return (extra, countDelta)
+}
+#endif
+
+/// 持续读一条连接，把收到的字节严格当成服务器帧流来解析：长度字段对不上、FIN 或 opcode 不对、
+/// 载荷校验不过，都记一次错乱。出现第一处错乱之后就不再往下数（后面的字节都没有意义了），
+/// 但继续把数据读走：否则对端写满缓冲后会一直卡着，测试本身就没有诊断可输出。
+final class NT4StreamProbe: @unchecked Sendable {
+    struct Stats {
+        var frames = 0
+        var corrupt = 0
+        var firstCorruption = ""
+        var bytes = 0
+        var maxGap: TimeInterval = 0
+        var eof = false
+        var receiveError: Int32?
+    }
+
+    /// 测试里会发出的最大帧载荷；64 位长度读到比它还大的数，说明长度字段已经被写乱
+    private static let maximumFrameBytes = 32 << 20
+    private let sock: Int32
+    private let validate: (Data) -> Bool
+    private let lock = NSLock()
+    private var stats = Stats()
+    private var stopped = false
+    private var finished = false
+    private var lastArrival: Date?
+    /// 起跑前先不读这么久：让内核缓冲写满，制造背压
+    var initialPause: TimeInterval = 0
+
+    init(sock: Int32, validate: @escaping (Data) -> Bool) {
+        self.sock = sock
+        self.validate = validate
+    }
+
+    func start() {
+        let thread = Thread { [self] in loop() }
+        thread.name = "matchsticks.driverstaion.tests.nt4-stream-probe"
+        thread.start()
+    }
+
+    func snapshot() -> Stats { lock.lock(); defer { lock.unlock() }; return stats }
+
+    private var isFinished: Bool { lock.lock(); defer { lock.unlock() }; return finished }
+
+    /// 停止读取并等读线程退出；关闭套接字之前先调它，免得读线程撞上被复用的描述符
+    func join(limit: TimeInterval) -> Bool {
+        lock.lock(); stopped = true; lock.unlock()
+        return nt4Wait(until: { [self] in isFinished }, limit: limit)
+    }
+
+    /// 等到连续 quiet 秒没有新帧（或到了 limit）再停，等读线程退出后返回统计
+    func finish(quiet: TimeInterval, limit: TimeInterval) -> Stats {
+        let deadline = Date().addingTimeInterval(limit)
+        while Date() < deadline {
+            let seen = snapshot().frames
+            let quietUntil = Date().addingTimeInterval(quiet)
+            while Date() < quietUntil && !isFinished { Thread.sleep(forTimeInterval: 0.01) }
+            if isFinished || snapshot().frames == seen { break }
+        }
+        _ = join(limit: 3)
+        return snapshot()
+    }
+
+    private func loop() {
+        if initialPause > 0 { Thread.sleep(forTimeInterval: initialPause) }
+        var pending: [UInt8] = []
+        var offset = 0
+        var chunk = [UInt8](repeating: 0, count: 1 << 16)
+        while true {
+            lock.lock(); let halt = stopped; lock.unlock()
+            if halt { break }
+            let received = SocketCompat.receive(sock, &chunk, chunk.count)
+            if received == 0 {
+                lock.lock(); stats.eof = true; lock.unlock()
+                break
+            }
+            if received < 0 {
+                let code = SocketCompat.lastError
+                if SocketCompat.wouldBlock(code) { continue }   // 接收超时：这一刻没有新数据
+                lock.lock(); stats.receiveError = code; lock.unlock()
+                break
+            }
+            pending.append(contentsOf: chunk[0..<received])
+            parse(&pending, offset: &offset, arrival: Date())
+            if offset == pending.count {
+                pending.removeAll(keepingCapacity: true); offset = 0
+            } else if offset > 1 << 20 {
+                pending.removeFirst(offset); offset = 0
+            }
+        }
+        lock.lock(); finished = true; lock.unlock()
+    }
+
+    private func parse(_ buffer: inout [UInt8], offset: inout Int, arrival: Date) {
+        while true {
+            guard buffer.count - offset >= 2 else { return }
+            let first = buffer[offset], second = buffer[offset + 1]
+            var header = 2
+            var length: Int
+            switch second & 0x7F {
+            case let seven where seven < 126:
+                length = Int(seven)
+            case 126:
+                guard buffer.count - offset >= 4 else { return }
+                length = Int(buffer[offset + 2]) << 8 | Int(buffer[offset + 3])
+                header = 4
+            default:
+                guard buffer.count - offset >= 10 else { return }
+                var extended: UInt64 = 0
+                for index in 0..<8 { extended = extended << 8 | UInt64(buffer[offset + 2 + index]) }
+                guard extended <= UInt64(Self.maximumFrameBytes) else {
+                    corrupt("64 位长度 \(extended) 出现在第 \(snapshot().frames + 1) 帧")
+                    return
+                }
+                length = Int(extended)
+                header = 10
+            }
+            guard buffer.count - offset >= header + length else { return }
+            // 服务器帧：FIN 置位、不带掩码，opcode 只会是文本（announce）或二进制
+            let opcode = first & 0x0F
+            guard first == 0x80 | opcode, opcode == 0x1 || opcode == 0x2 else {
+                corrupt("第 \(snapshot().frames + 1) 帧的首字节是 \(String(format: "0x%02X", first))")
+                return
+            }
+            let payload = Data(buffer[(offset + header) ..< (offset + header + length)])
+            offset += header + length
+            accept(payload, opcode: opcode, arrival: arrival)
+        }
+    }
+
+    private func accept(_ payload: Data, opcode: UInt8, arrival: Date) {
+        if let last = lastArrival, arrival.timeIntervalSince(last) > stats.maxGap {
+            stats.maxGap = arrival.timeIntervalSince(last)
+        }
+        lastArrival = arrival
+        stats.frames += 1
+        stats.bytes += payload.count
+        if opcode == 0x2 && !validate(payload) {
+            corrupt("第 \(stats.frames) 帧的载荷与发出的不一致（\(payload.count) 字节）")
+        }
+    }
+
+    private func corrupt(_ detail: String) {
+        guard stats.corrupt == 0 else { return }
+        stats.corrupt += 1
+        stats.firstCorruption = detail
+    }
+}
+
+/// 整帧载荷就是这一份常量填充的数据
+private func nt4ConstantValueValidator(_ expected: Data) -> (Data) -> Bool {
+    { payload in
+        guard let records = (try? MsgPack.unpackAll(payload)) as? [[Any]], records.count == 1, records[0].count == 4
+        else { return false }
+        return records[0][3] as? Data == expected
+    }
+}
+
+/// 带序号的原始值：前 4 字节是大端序号，第 5 字节是数据流编号，其余为 0
+private func nt4TaggedValue(_ stream: UInt8, _ sequence: UInt32, bytes: Int) -> Data {
+    var value = Data(count: bytes)
+    value[0] = UInt8(sequence >> 24)
+    value[1] = UInt8(sequence >> 16)
+    value[2] = UInt8(sequence >> 8)
+    value[3] = UInt8(sequence & 0xFF)
+    value[4] = stream
+    return value
+}
+
+/// 逐条数据流核对序号严格递增。set() 发出的是四元组 [id, ts, type, value]，
+/// 机器人写入经服务器转发的是三元组 [id, ts, value]，两种都认
+private final class NT4SequenceTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var next: [UInt8: UInt32] = [:]
+    private var counts: [UInt8: Int] = [:]
+    private var orderErrors = 0
+
+    var errors: Int { lock.lock(); defer { lock.unlock() }; return orderErrors }
+
+    func count(ofStream stream: UInt8) -> Int { lock.lock(); defer { lock.unlock() }; return counts[stream] ?? 0 }
+
+    /// 帧完好、序号接得上才返回 true
+    func check(_ payload: Data) -> Bool {
+        guard let records = (try? MsgPack.unpackAll(payload)) as? [[Any]], records.count == 1,
+              records[0].count == 3 || records[0].count == 4,
+              let value = records[0].last as? Data, value.count >= 5 else { return false }
+        let stream = value[4]
+        let sequence = UInt32(value[0]) << 24 | UInt32(value[1]) << 16 | UInt32(value[2]) << 8 | UInt32(value[3])
+        lock.lock(); defer { lock.unlock() }
+        counts[stream, default: 0] += 1
+        if let expected = next[stream], expected != sequence {
+            orderErrors += 1
+            return false
+        }
+        next[stream] = sequence &+ 1
+        return true
+    }
+}
+
+/// 订阅已经落地：服务器回的 announce 到了。这之后服务器的 set() 才会发给这条连接
+private func nt4AwaitAnnounce(_ sock: Int32) -> Bool {
+    SocketCompat.setReceiveTimeout(sock, seconds: 1)
+    for _ in 0..<3 {
+        guard let frame = NT4Server.readTestFrame(sock) else { return false }
+        if frame.opcode == 0x1 { return true }
+    }
+    return false
+}
+
+/// 读到对端关闭为止；接收超时或出错都算「服务器没有关这条连接」
+private func nt4DrainUntilEOF(_ sock: Int32, limit: TimeInterval) -> Bool {
+    let deadline = Date().addingTimeInterval(limit)
+    var chunk = [UInt8](repeating: 0, count: 1 << 16)
+    while Date() < deadline {
+        let received = SocketCompat.receive(sock, &chunk, chunk.count)
+        if received == 0 { return true }
+        if received < 0 { return false }
+    }
+    return false
+}
+
+/// 旧实现下 set() 会一直卡在慢客户端的 send 上。到期服务器还没断开它，就由测试关掉慢连接让 set() 返回；
+/// 这样断开不是服务器自己做的，断言照实记失败，但测试不会整个挂死。
+private final class NT4SlowClientWatchdog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var fired = false
+    var didFire: Bool { lock.lock(); defer { lock.unlock() }; return fired }
+
+    func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+
+    func arm(sock: Int32, server: NT4Server, after seconds: TimeInterval) {
+        Thread { [self] in
+            Thread.sleep(forTimeInterval: seconds)
+            lock.lock(); let skip = cancelled; lock.unlock()
+            guard !skip else { return }
+            guard server.connectionCount >= 2 else { return }
+            lock.lock(); fired = true; lock.unlock()
+            SocketCompat.shutdownReadWrite(sock)
+        }.start()
+    }
+}
+
+/// 客户端 → 服务器的二进制帧（客户端帧必须掩码）
+private func nt4SendMaskedBinary(_ sock: Int32, _ payload: Data) {
+    var frame = Data([0x82, 0x80 | 126])
+    frame.append(UInt8(payload.count >> 8)); frame.append(UInt8(payload.count & 0xFF))
+    let mask: [UInt8] = [0x55, 0x66, 0x77, 0x88]
+    frame.append(contentsOf: mask)
+    for (index, byte) in payload.enumerated() { frame.append(byte ^ mask[index % 4]) }
+    _ = SocketCompat.sendData(sock, frame)
+}
+
+/// 固定种子的 SplitMix64：压测里的随机时刻可以复现
+private struct NT4SeededRandom {
+    private var state: UInt64
+    init(seed: UInt64) { state = seed }
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+
+    /// [0, bound)
+    mutating func below(_ bound: UInt64) -> UInt64 { next() % bound }
+}
+
+// MARK: 慢客户端不拖住调用线程
+
+func nt4SlowClientNeverBlocksCallerTests() {
+    let frameBytes = 256 * 1024
+    let server = NT4Server(port: 0)
+    let logs = NT4BackpressureLogBox()
+    server.onLog = logs.append
+    server.start(loopbackOnly: true)
+    server.publish(name: nt4BackpressureTopic, type: nt4BackpressureType)
+    guard let healthy = nt4TestUpgradedClient(server, label: "NT4 慢客户端夹具（健康客户端）") else {
+        server.stop()
+        return
+    }
+    defer { SocketCompat.closeSocket(healthy.sock) }
+    nt4TestSendFrame(healthy.sock, payload: nt4BackpressureSubscribe)
+    guard let slow = nt4TestUpgradedClient(server, label: "NT4 慢客户端夹具（慢客户端）") else {
+        server.stop()
+        return
+    }
+    defer { SocketCompat.closeSocket(slow.sock) }
+    nt4TestSendFrame(slow.sock, payload: nt4BackpressureSubscribe)
+    // 两条订阅都确认落地（各读到自己的 announce）；慢客户端此后一个字节都不读
+    guard nt4AwaitAnnounce(slow.sock), nt4AwaitAnnounce(healthy.sock) else {
+        check(false, "NT4 慢客户端：两条订阅都被服务器处理")
+        server.stop()
+        return
+    }
+
+    let expected = Data(repeating: 0xA5, count: frameBytes)
+    let probe = NT4StreamProbe(sock: healthy.sock, validate: nt4ConstantValueValidator(expected))
+    SocketCompat.setReceiveTimeout(healthy.sock, seconds: 0, microseconds: 200_000)
+    probe.start()
+    let watchdog = NT4SlowClientWatchdog()
+    watchdog.arm(sock: slow.sock, server: server, after: 5)
+
+    // 模拟 50Hz 控制环：连续刷大帧，逐次计时
+    let started = Date()
+    var worst: TimeInterval = 0
+    var calls = 0
+    var droppedAfter: TimeInterval?
+    while Date() < started.addingTimeInterval(7.5) {
+        let began = Date()
+        server.set(name: nt4BackpressureTopic, .raw(expected))
+        worst = max(worst, Date().timeIntervalSince(began))
+        calls += 1
+        let elapsed = Date().timeIntervalSince(started)
+        if droppedAfter == nil && server.connectionCount == 1 { droppedAfter = elapsed }
+        if let droppedAfter, elapsed > droppedAfter + 1.5 { break }
+        Thread.sleep(forTimeInterval: 0.005)   // 200Hz，比 50Hz 控制环更急
+    }
+    watchdog.cancel()
+    let stats = probe.finish(quiet: 0.4, limit: 10)
+
+    check(!watchdog.didFire,
+          "NT4 慢客户端：服务器自己断开了慢客户端，不需要测试兜底（\(calls) 次 set，最慢一次 \(String(format: "%.3f", worst))s）")
+    check(worst < 0.05,
+          "NT4 慢客户端：set() 每次都在毫秒级返回（最慢一次 \(String(format: "%.3f", worst))s，共 \(calls) 次）")
+    check(droppedAfter.map { $0 < 3.5 } == true,
+          "NT4 慢客户端：慢客户端在 3.5 秒内被断开并移出连接表（\(droppedAfter.map { String(format: "%.2f", $0) } ?? "始终没有")s）")
+    check(server.connectionCount == 1, "NT4 慢客户端：断开之后只剩健康客户端（\(server.connectionCount)）")
+    SocketCompat.setReceiveTimeout(slow.sock, seconds: 0, microseconds: 400_000)
+    check(nt4DrainUntilEOF(slow.sock, limit: 10),
+          "NT4 慢客户端：慢客户端把缓冲读干净之后读到的是服务器的关闭")
+    check(stats.corrupt == 0 && stats.receiveError == nil && !stats.eof,
+          "NT4 慢客户端：健康客户端收到的每一帧都完好（\(stats.firstCorruption)）")
+    check(stats.frames == calls,
+          "NT4 慢客户端：健康客户端一帧不少地收到了全部 \(calls) 次更新（收到 \(stats.frames) 帧）")
+    check(stats.maxGap < 1.0,
+          "NT4 慢客户端：健康客户端全程持续收到更新，最长空档 \(String(format: "%.3f", stats.maxGap))s")
+    let drops = nt4QueueFullLogs(logs.all) + nt4WriteFailureLogs(logs.all)
+    check(!drops.isEmpty, "NT4 慢客户端：断开记了日志（\(logs.all.filter { $0.contains("NT4") }.suffix(3).joined(separator: " | "))）")
+    server.stop()
+}
+
+// MARK: 默认连接数上限
+
+func nt4DefaultClientCapTests() {
+    let server = NT4Server(port: 0)
+    server.start(loopbackOnly: true)
+    server.publish(name: nt4BackpressureTopic, type: nt4BackpressureType)
+    guard let endpoint = nt4ListeningEndpoint(server) else {
+        check(false, "NT4 默认上限：监听真实启动")
+        server.stop()
+        return
+    }
+    var keepers: [Int32] = []
+    for index in 0..<NT4Server.defaultMaxClients {
+        guard let client = nt4TestUpgradedClient(server, label: "NT4 默认上限：第 \(index + 1) 个客户端") else {
+            for sock in keepers { SocketCompat.closeSocket(sock) }
+            server.stop()
+            return
+        }
+        nt4TestSendFrame(client.sock, payload: nt4BackpressureSubscribe)
+        keepers.append(client.sock)
+    }
+    defer { for sock in keepers { SocketCompat.closeSocket(sock) } }
+    Thread.sleep(forTimeInterval: 0.1)
+    server.set(name: nt4BackpressureTopic, .raw(Data([9, 9, 9])))
+    // 第 1 个和最后一个客户端都收到了更新
+    for (label, sock) in [("第 1 个", keepers[0]), ("最后一个", keepers[keepers.count - 1])] {
+        var arrived = false
+        for _ in 0..<4 {
+            guard let frame = NT4Server.readTestFrame(sock), frame.opcode == 0x2 else { continue }
+            arrived = (try? MsgPack.unpackAll(frame.payload)) as? [[Any]] != nil
+            break
+        }
+        check(arrived, "NT4 默认上限：\(label)客户端在满员时照常收到更新")
+    }
+
+    var refusedByServerClose = 0
+    var extras: [Int32] = []
+    for index in 0..<2 {
+        let extra = nt4TestConnect("127.0.0.1", port: endpoint.port)
+        guard extra >= 0 else { check(false, "NT4 默认上限：第 \(NT4Server.defaultMaxClients + 1 + index) 条连接建立"); continue }
+        extras.append(extra)
+        var byte: UInt8 = 0
+        if SocketCompat.receive(extra, &byte, 1) == 0 { refusedByServerClose += 1 }
+    }
+    for sock in extras { SocketCompat.closeSocket(sock) }
+    check(refusedByServerClose == 2,
+          "NT4 默认上限：第 \(NT4Server.defaultMaxClients + 1)、\(NT4Server.defaultMaxClients + 2) 条连接被服务器立即关闭（收到 \(refusedByServerClose)/2 个关闭）")
+    check(server.connectionCount == NT4Server.defaultMaxClients,
+          "NT4 默认上限：连接表停在 \(NT4Server.defaultMaxClients)（\(server.connectionCount)）")
+    server.stop()
+}
+
+// MARK: 多生产者并发写严格串行
+
+func nt4ConcurrentWritersSerializeTests() {
+    let frameBytes = 64 * 1024
+    let perProducer = 75
+    // 队列开大到能装下整个突发：观察者 A 暂停期间它的帧全在队列里排队，不该被断开
+    let server = NT4Server(port: 0, outboundByteLimit: 32 << 20, outboundFrameLimit: 2048)
+    server.start(loopbackOnly: true)
+    server.publish(name: nt4BackpressureTopic, type: nt4BackpressureType)
+    // 每个观察者各自一条流、各自一个序号核对器
+    var viewers: [(sock: Int32, probe: NT4StreamProbe, tracker: NT4SequenceTracker)] = []
+    for (label, pause) in [("暂停 0.3 秒的观察者", 0.3), ("一直读的观察者", 0.0)] {
+        guard let viewer = nt4TestUpgradedClient(server, label: "NT4 并发写夹具（\(label)）") else {
+            for viewer in viewers { SocketCompat.closeSocket(viewer.sock) }
+            server.stop()
+            return
+        }
+        nt4TestSendFrame(viewer.sock, payload: nt4BackpressureSubscribe)
+        // 订阅确认落地之后才开始灌，否则第一帧可能赶在订阅前头
+        guard nt4AwaitAnnounce(viewer.sock) else {
+            check(false, "NT4 并发写夹具（\(label)）：订阅被服务器处理")
+            SocketCompat.closeSocket(viewer.sock)
+            for viewer in viewers { SocketCompat.closeSocket(viewer.sock) }
+            server.stop()
+            return
+        }
+        SocketCompat.setReceiveTimeout(viewer.sock, seconds: 0, microseconds: 200_000)
+        let tracker = NT4SequenceTracker()
+        let probe = NT4StreamProbe(sock: viewer.sock, validate: tracker.check)
+        probe.initialPause = pause     // 先不读，让内核缓冲写满，逼出并发写
+        probe.start()
+        viewers.append((viewer.sock, probe, tracker))
+    }
+    defer { for viewer in viewers { SocketCompat.closeSocket(viewer.sock) } }
+
+    let group = DispatchGroup()
+    for producer in 0..<4 {
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            for sequence in 0..<perProducer {
+                server.set(name: nt4BackpressureTopic,
+                            .raw(nt4TaggedValue(UInt8(0xA0 + producer), UInt32(sequence), bytes: frameBytes)))
+            }
+            group.leave()
+        }
+    }
+    let producersDone = group.wait(timeout: .now() + 20) == .success
+    if !producersDone {
+        // set() 不该被对端不读卡住。到这儿还没返回就是被卡住了：关掉连接让生产者返回，测试才能带着诊断退出
+        for viewer in viewers { SocketCompat.shutdownReadWrite(viewer.sock) }
+        _ = group.wait(timeout: .now() + 10)
+    }
+
+    for (index, viewer) in viewers.enumerated() {
+        let stats = viewer.probe.finish(quiet: 0.5, limit: 25)
+        check(stats.corrupt == 0 && viewer.tracker.errors == 0,
+              "NT4 并发写：观察者 \(index + 1) 收到的 4 路帧流零错乱（\(stats.firstCorruption)，乱序 \(viewer.tracker.errors)）")
+        check(stats.eof == false && stats.receiveError == nil, "NT4 并发写：观察者 \(index + 1) 的读端没有碰到关闭或读错误")
+        check(stats.frames == 4 * perProducer,
+              "NT4 并发写：观察者 \(index + 1) 收到的 \(4 * perProducer) 帧全部按帧边界送达（收到 \(stats.frames) 帧）")
+    }
+    check(producersDone, "NT4 并发写：4 个生产者在 20 秒内全部返回，set() 没有被不读的对端卡住")
+    server.stop()
+}
+
+// MARK: 可注入的连接数上限：拒绝、不漏描述符、腾出名额后恢复
+
+func nt4ClientCapTests() {
+    let server = NT4Server(port: 0, maxClients: 2)
+    let logs = NT4BackpressureLogBox()
+    server.onLog = logs.append
+    #if !os(Windows)
+    let baseline = nt4OpenSocketDescriptors()
+    #endif
+    server.start(loopbackOnly: true)
+    server.publish(name: nt4BackpressureTopic, type: nt4BackpressureType)
+    guard let endpoint = nt4ListeningEndpoint(server) else {
+        check(false, "NT4 连接上限：监听真实启动")
+        server.stop()
+        return
+    }
+    var keepers: [Int32] = []
+    defer { for sock in keepers { SocketCompat.closeSocket(sock) } }
+    for index in 0..<2 {
+        guard let client = nt4TestUpgradedClient(server, label: "NT4 连接上限：第 \(index + 1) 个客户端") else {
+            server.stop()
+            return
+        }
+        nt4TestSendFrame(client.sock, payload: nt4BackpressureSubscribe)
+        keepers.append(client.sock)
+    }
+    check(server.connectionCount == 2, "NT4 连接上限：两个客户端都登记在册（\(server.connectionCount)）")
+    #if !os(Windows)
+    // 监听套接字、在册的两条连接、测试手里的两个套接字此刻都已经打开；被拒的连接不该再留下任何描述符
+    let beforeRefusals = nt4OpenSocketDescriptors()
+    #endif
+
+    // 第 3、4 条连接：当场被关
+    var extras: [Int32] = []
+    var closedByServer = 0
+    var slowestRefusal: TimeInterval = 0
+    for index in 0..<2 {
+        let extra = nt4TestConnect("127.0.0.1", port: endpoint.port)
+        guard extra >= 0 else { check(false, "NT4 连接上限：第 \(3 + index) 条连接建立"); continue }
+        extras.append(extra)
+        var byte: UInt8 = 0
+        let began = Date()
+        let received = SocketCompat.receive(extra, &byte, 1)
+        slowestRefusal = max(slowestRefusal, Date().timeIntervalSince(began))
+        if received == 0 { closedByServer += 1 }
+    }
+    for sock in extras { SocketCompat.closeSocket(sock) }
+    check(closedByServer == 2 && slowestRefusal < 0.9,
+          "NT4 连接上限：第 3、4 条连接被服务器立即关闭（\(closedByServer)/2，最慢一次 \(String(format: "%.3f", slowestRefusal))s）")
+    check(server.connectionCount == 2, "NT4 连接上限：被拒的连接不占名额（连接表 \(server.connectionCount)）")
+    #if !os(Windows)
+    let released = nt4Wait(until: { nt4OpenSocketDescriptors() == beforeRefusals }, limit: 3)
+    let afterRefusals = nt4OpenSocketDescriptors()
+    check(released,
+          "NT4 连接上限：被拒连接的描述符全部释放（多出 \(afterRefusals.subtracting(beforeRefusals).sorted())，少了 \(beforeRefusals.subtracting(afterRefusals).sorted())）")
+    #endif
+    let refusals = nt4RefusalLogs(logs.all)
+    check(refusals.count == 1, "NT4 连接上限：两次拒绝只记一条限频日志（\(refusals.count) 条）")
+
+    // 拔掉一个旧连接：名额腾出来，新连接就能进来
+    SocketCompat.closeSocket(keepers.removeFirst())
+    guard nt4Wait(until: { server.connectionCount == 1 }, limit: 3) else {
+        check(false, "NT4 连接上限：旧连接断开后连接表降到 1（\(server.connectionCount)）")
+        server.stop()
+        return
+    }
+    guard let newcomer = nt4TestUpgradedClient(server, label: "NT4 连接上限：腾出名额后的新客户端") else {
+        server.stop()
+        return
+    }
+    nt4TestSendFrame(newcomer.sock, payload: nt4BackpressureSubscribe)
+    keepers.append(newcomer.sock)
+    Thread.sleep(forTimeInterval: 0.1)
+    check(server.connectionCount == 2, "NT4 连接上限：腾出名额后新连接恢复接入（连接表 \(server.connectionCount)）")
+    server.set(name: nt4BackpressureTopic, .raw(Data([7, 7, 7])))
+    for (label, sock) in [("留下的旧连接", keepers[0]), ("新进来的连接", keepers[1])] {
+        var arrived = false
+        for _ in 0..<4 {
+            guard let frame = NT4Server.readTestFrame(sock), frame.opcode == 0x2 else { continue }
+            arrived = (try? MsgPack.unpackAll(frame.payload)) as? [[Any]] != nil
+            break
+        }
+        check(arrived, "NT4 连接上限：\(label)照常收到更新")
+    }
+
+    for sock in keepers { SocketCompat.closeSocket(sock) }
+    keepers.removeAll()
+    server.stop()
+    check(nt4Wait(until: { server.writerThreadCountForTest == 0 }, limit: 3),
+          "NT4 连接上限：stop() 之后写线程全部退出（剩 \(server.writerThreadCountForTest)）")
+    #if !os(Windows)
+    let leftover = nt4LeftoverSockets(baseline, limit: 3)
+    check(leftover.extra.isEmpty && leftover.countDelta == 0,
+          "NT4 连接上限：收尾后套接字回到基线（多出 \(leftover.extra.sorted())，个数差 \(leftover.countDelta)）")
+    #endif
+}
+
+// MARK: 写超时断开
+//
+// 队列上限开到 64 MiB，远大于这里发出的总量：不读数据的客户端不可能因为溢出被断开，
+// 只能是它的写线程在 send 上等满 1 秒超时。
+
+func nt4SendTimeoutDropTests() {
+    let frameBytes = 1 << 20
+    let totalFrames = 32
+    let server = NT4Server(port: 0, outboundByteLimit: 64 << 20, outboundFrameLimit: 4096, sendTimeoutSeconds: 1)
+    let logs = NT4BackpressureLogBox()
+    server.onLog = logs.append
+    server.start(loopbackOnly: true)
+    server.publish(name: nt4BackpressureTopic, type: nt4BackpressureType)
+    guard let healthy = nt4TestUpgradedClient(server, label: "NT4 写超时夹具（健康客户端）"),
+          let slow = nt4TestUpgradedClient(server, label: "NT4 写超时夹具（不读的客户端）") else {
+        server.stop()
+        return
+    }
+    defer { SocketCompat.closeSocket(slow.sock) }
+    nt4TestSendFrame(healthy.sock, payload: nt4BackpressureSubscribe)
+    nt4TestSendFrame(slow.sock, payload: nt4BackpressureSubscribe)
+    // 两条订阅都确认落地（各读到自己的 announce）；不读的那个此后再不读
+    guard nt4AwaitAnnounce(slow.sock), nt4AwaitAnnounce(healthy.sock) else {
+        check(false, "NT4 写超时：两条订阅都被服务器处理")
+        SocketCompat.closeSocket(healthy.sock)
+        server.stop()
+        return
+    }
+
+    let expected = Data(repeating: 0x5A, count: frameBytes)
+    let probe = NT4StreamProbe(sock: healthy.sock, validate: nt4ConstantValueValidator(expected))
+    SocketCompat.setReceiveTimeout(healthy.sock, seconds: 0, microseconds: 200_000)
+    probe.start()
+
+    // 连发 32 MiB：任何平台的回环缓冲都装不下，写线程必然在 send 上等住
+    let started = Date()
+    var worst: TimeInterval = 0
+    var sent = 0
+    while sent < totalFrames {
+        let began = Date()
+        server.set(name: nt4BackpressureTopic, .raw(expected))
+        worst = max(worst, Date().timeIntervalSince(began))
+        sent += 1
+    }
+    var droppedAfter: TimeInterval? = server.connectionCount == 1 ? Date().timeIntervalSince(started) : nil
+    if droppedAfter == nil, nt4Wait(until: { server.connectionCount == 1 }, limit: 6) {
+        droppedAfter = Date().timeIntervalSince(started)
+    }
+    let stats = probe.finish(quiet: 0.4, limit: 20)
+    defer { SocketCompat.closeSocket(healthy.sock) }
+
+    check(worst < 0.05,
+          "NT4 写超时：set() 每次都在毫秒级返回（最慢一次 \(String(format: "%.3f", worst))s，共 \(sent) 次）")
+    // 等够大约一个发送超时才断：说明是 send 到期，不是别的原因
+    check(droppedAfter.map { $0 >= 0.8 && $0 < 8 } == true,
+          "NT4 写超时：不读的客户端在发送超时到期后被断开（\(droppedAfter.map { String(format: "%.2f", $0) } ?? "始终没有")s）")
+    check(server.connectionCount == 1, "NT4 写超时：断开之后只剩健康客户端（\(server.connectionCount)）")
+    let failures = nt4WriteFailureLogs(logs.all)
+    check(failures.count == 1 && nt4QueueFullLogs(logs.all).isEmpty,
+          "NT4 写超时：记了一条写失败日志、没有队列溢出日志（\(failures.count) / \(nt4QueueFullLogs(logs.all).count)）")
+    check(stats.corrupt == 0 && stats.receiveError == nil && !stats.eof && stats.frames == sent,
+          "NT4 写超时：健康客户端完好地收到了全部 \(sent) 帧（\(stats.firstCorruption)，收到 \(stats.frames)）")
+    SocketCompat.setReceiveTimeout(slow.sock, seconds: 0, microseconds: 400_000)
+    check(nt4DrainUntilEOF(slow.sock, limit: 15), "NT4 写超时：不读的客户端把缓冲读干净之后读到的是服务器的关闭")
+    check(nt4Wait(until: { server.writerThreadCountForTest == 1 }, limit: 3),
+          "NT4 写超时：被断开的连接的写线程退出了（剩 \(server.writerThreadCountForTest)）")
+    server.stop()
+}
+
+// MARK: 出站队列溢出断开
+//
+// 发送超时给到 5 秒、队列只有 512 KiB：不读的客户端在写超时之前很久就该因为队列满被断开。
+
+func nt4QueueOverflowDropTests() {
+    let frameBytes = 64 * 1024
+    let server = NT4Server(port: 0, outboundByteLimit: 512 << 10, outboundFrameLimit: 1024, sendTimeoutSeconds: 5)
+    let logs = NT4BackpressureLogBox()
+    server.onLog = logs.append
+    server.start(loopbackOnly: true)
+    server.publish(name: nt4BackpressureTopic, type: nt4BackpressureType)
+    guard let healthy = nt4TestUpgradedClient(server, label: "NT4 队列溢出夹具（健康客户端）"),
+          let slow = nt4TestUpgradedClient(server, label: "NT4 队列溢出夹具（不读的客户端）") else {
+        server.stop()
+        return
+    }
+    defer { SocketCompat.closeSocket(slow.sock) }
+    nt4TestSendFrame(healthy.sock, payload: nt4BackpressureSubscribe)
+    nt4TestSendFrame(slow.sock, payload: nt4BackpressureSubscribe)
+    // 两条订阅都确认落地（各读到自己的 announce）；不读的那个此后再不读
+    guard nt4AwaitAnnounce(slow.sock), nt4AwaitAnnounce(healthy.sock) else {
+        check(false, "NT4 队列溢出：两条订阅都被服务器处理")
+        SocketCompat.closeSocket(healthy.sock)
+        server.stop()
+        return
+    }
+
+    let expected = Data(repeating: 0xC3, count: frameBytes)
+    let probe = NT4StreamProbe(sock: healthy.sock, validate: nt4ConstantValueValidator(expected))
+    SocketCompat.setReceiveTimeout(healthy.sock, seconds: 0, microseconds: 200_000)
+    probe.start()
+
+    // 每 2 毫秒一帧。回环缓冲最多吃掉十几 MiB，之后每帧都堆在队列里：512 帧足够把 512 KiB 的队列撑爆。
+    // 持续在读的健康客户端队列上限相同，但不节流的话它被调度走几毫秒也会堆满，所以留出余量
+    let started = Date()
+    var worst: TimeInterval = 0
+    var sent = 0
+    var droppedAfter: TimeInterval?
+    while sent < 512 && Date() < started.addingTimeInterval(8) {
+        let began = Date()
+        server.set(name: nt4BackpressureTopic, .raw(expected))
+        worst = max(worst, Date().timeIntervalSince(began))
+        sent += 1
+        if server.connectionCount == 1 { droppedAfter = Date().timeIntervalSince(started); break }
+        Thread.sleep(forTimeInterval: 0.002)
+    }
+    let stats = probe.finish(quiet: 0.4, limit: 15)
+    defer { SocketCompat.closeSocket(healthy.sock) }
+
+    check(worst < 0.05,
+          "NT4 队列溢出：set() 每次都在毫秒级返回（最慢一次 \(String(format: "%.3f", worst))s，共 \(sent) 次）")
+    check(droppedAfter.map { $0 < 3 } == true,
+          "NT4 队列溢出：不读的客户端在写超时之前就因队列满被断开（第 \(sent) 次 set，\(droppedAfter.map { String(format: "%.2f", $0) } ?? "始终没有")s）")
+    check(server.connectionCount == 1, "NT4 队列溢出：断开之后只剩健康客户端（\(server.connectionCount)）")
+    let overflows = nt4QueueFullLogs(logs.all)
+    check(overflows.count == 1 && nt4WriteFailureLogs(logs.all).isEmpty,
+          "NT4 队列溢出：记了一条队列已满日志、没有写失败日志（\(overflows.count) / \(nt4WriteFailureLogs(logs.all).count)）")
+    check(stats.corrupt == 0 && stats.receiveError == nil && !stats.eof && stats.frames == sent,
+          "NT4 队列溢出：健康客户端完好地收到了全部 \(sent) 帧（\(stats.firstCorruption)，收到 \(stats.frames)）")
+    SocketCompat.setReceiveTimeout(slow.sock, seconds: 0, microseconds: 400_000)
+    check(nt4DrainUntilEOF(slow.sock, limit: 10), "NT4 队列溢出：不读的客户端把缓冲读干净之后读到的是服务器的关闭")
+    check(nt4Wait(until: { server.writerThreadCountForTest == 1 }, limit: 3),
+          "NT4 队列溢出：被断开的连接的写线程退出了（剩 \(server.writerThreadCountForTest)）")
+    server.stop()
+}
+
+// MARK: 写压测：并发 set / publish / forward，叠加暂停读取、随机断开与 stop()
+//
+// 第 5 个观察者先暂停读取：它的内核缓冲被写满之后，两个生产者会同时卡在写它这条连接上——
+// 旧实现在这一刻各写各的，字节流交错，set() 也跟着卡住。其余观察者持续读，随机被拔掉 0–2 个；
+// 流量进行中 stop()。
+
+/// 多个线程记录的最大值
+private final class NT4PeakBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var peak: TimeInterval = 0
+    var value: TimeInterval { lock.lock(); defer { lock.unlock() }; return peak }
+    func record(_ sample: TimeInterval) {
+        lock.lock(); defer { lock.unlock() }
+        peak = max(peak, sample)
+    }
+}
+
+func nt4WriterStressTests() {
+    let rounds = 6
+    // 不节流：两个生产者几十毫秒内灌满 32 MiB，足以写满回环缓冲，生产者（旧实现）必然卡在暂停的观察者身上
+    let frameBytes = 32 * 1024
+    let framesPerProducer = 512
+    // 观察者订阅 /Stress/ 前缀；set 的流量与机器人的转发都在这个前缀下，观察者两条都收得到
+    let stressTopic = "/Stress/Control"
+    let stressSubscribe = Data("[{\"method\":\"subscribe\",\"params\":{\"topics\":[\"/Stress/\"],\"subuid\":9,\"options\":{\"prefix\":true,\"all\":true}}}]".utf8)
+    let robotPublish = Data("[{\"method\":\"publish\",\"params\":{\"name\":\"/Stress/Robot\",\"pubuid\":42,\"type\":\"raw\",\"properties\":{}}}]".utf8)
+    #if !os(Windows)
+    let baseline = nt4OpenSocketDescriptors()
+    #endif
+    var corruption = 0
+    var orderErrors = 0
+    var deliveredFrames = 0
+    var pausedViewerFrames = 0
+    var forwardedFrames = 0
+    var slowestStop: TimeInterval = 0
+    var uncleanRounds: [String] = []
+    var slowProducers = 0
+    let slowestSet = NT4PeakBox()
+    var random = NT4SeededRandom(seed: 0x4E54_2026_1206)
+
+    for round in 0..<rounds {
+        let roundLabel = "NT4 写压测第 \(round + 1) 轮"
+        // 队列要装得下暂停观察者的全部流量（32 MiB），它才不会因为暂停被断开
+        let server = NT4Server(port: 0, outboundByteLimit: 64 << 20, outboundFrameLimit: 4096)
+        server.start(loopbackOnly: true)
+        server.publish(name: stressTopic, type: nt4BackpressureType)
+        // 每个观察者各自一条流、各自一个序号核对器
+        var viewers: [(sock: Int32, probe: NT4StreamProbe, tracker: NT4SequenceTracker, closedByTest: Bool)] = []
+        for index in 0..<5 {
+            guard let viewer = nt4TestUpgradedClient(server, label: "\(roundLabel)：观察者 \(index + 1)") else { break }
+            nt4TestSendFrame(viewer.sock, payload: stressSubscribe)
+            SocketCompat.setReceiveTimeout(viewer.sock, seconds: 0, microseconds: 200_000)
+            let tracker = NT4SequenceTracker()
+            let probe = NT4StreamProbe(sock: viewer.sock, validate: tracker.check)
+            if index == 4 { probe.initialPause = 0.25 }
+            probe.start()
+            viewers.append((viewer.sock, probe, tracker, false))
+        }
+        // 「机器人」：发布 /Stress/Robot 之后连发值，服务器把它们转发给观察者（forward 路径）
+        var robotSock: Int32 = -1
+        if let robot = nt4TestUpgradedClient(server, label: "\(roundLabel)：机器人") {
+            robotSock = robot.sock
+            nt4TestSendFrame(robot.sock, payload: robotPublish)
+        }
+        Thread.sleep(forTimeInterval: 0.05)   // 订阅与发布都落地之后才开始灌
+
+        let group = DispatchGroup()
+        for producer in 0..<2 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                for sequence in 0..<framesPerProducer {
+                    let began = Date()
+                    server.set(name: stressTopic,
+                                .raw(nt4TaggedValue(UInt8(0xA0 + producer), UInt32(sequence), bytes: frameBytes)))
+                    slowestSet.record(Date().timeIntervalSince(began))
+                }
+                group.leave()
+            }
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            for index in 0..<60 {
+                server.publish(name: "/Stress/Announced/\(index)", type: "raw")
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            if robotSock >= 0 {
+                for sequence in 0..<300 {
+                    let value = nt4TaggedValue(0xB0, UInt32(sequence), bytes: 300)
+                    nt4SendMaskedBinary(robotSock, MsgPack.pack([Int64(42), Int64(sequence), Int(5), value] as [Any]))
+                    Thread.sleep(forTimeInterval: 0.002)   // 约 0.6 秒，和 stop() 撞在一起
+                }
+            }
+            group.leave()
+        }
+
+        // 流量进行中，随机时刻从前 4 个观察者里拔掉 0–2 个（暂停的那个留着制造背压），再在随机时刻 stop()
+        let disconnects = Int(random.below(3))
+        for _ in 0..<disconnects {
+            Thread.sleep(forTimeInterval: 0.03 + Double(random.below(150)) / 1000)
+            let candidates = viewers.indices.filter { $0 < 4 && !viewers[$0].closedByTest }
+            guard !candidates.isEmpty else { break }
+            let index = candidates[Int(random.below(UInt64(candidates.count)))]
+            corruption += viewers[index].probe.snapshot().corrupt
+            _ = viewers[index].probe.join(limit: 1)   // 先让读线程退出，再关套接字
+            viewers[index].closedByTest = true
+            SocketCompat.shutdownReadWrite(viewers[index].sock)
+            SocketCompat.closeSocket(viewers[index].sock)
+        }
+        Thread.sleep(forTimeInterval: 0.35 + Double(random.below(200)) / 1000)   // 暂停的观察者已经开始追帧
+        let stopBegan = Date()
+        server.stop()
+        slowestStop = max(slowestStop, Date().timeIntervalSince(stopBegan))
+
+        // 生产者此刻多半还在发：stop() 之后 set / publish 必须照常立刻返回
+        if group.wait(timeout: .now() + 20) != .success {
+            slowProducers += 1
+            for viewer in viewers where !viewer.closedByTest { SocketCompat.shutdownReadWrite(viewer.sock) }
+            _ = group.wait(timeout: .now() + 10)
+        }
+        for viewer in viewers where !viewer.closedByTest {
+            let stats = viewer.probe.finish(quiet: 0.2, limit: 5)
+            corruption += stats.corrupt
+            deliveredFrames += stats.frames
+        }
+        if let paused = viewers.last, !paused.closedByTest { pausedViewerFrames += paused.probe.snapshot().frames }
+        // 被拔掉的观察者只算拔之前收到的部分：它的流停在一半是测试造成的
+        for viewer in viewers {
+            orderErrors += viewer.tracker.errors
+            forwardedFrames += viewer.tracker.count(ofStream: 0xB0)
+        }
+        if robotSock >= 0 { SocketCompat.closeSocket(robotSock) }
+        for viewer in viewers where !viewer.closedByTest { SocketCompat.closeSocket(viewer.sock) }
+
+        // stop() 之后：连接表清空、写线程全部退出、套接字回到基线
+        var problems: [String] = []
+        if !nt4Wait(until: { server.connectionCount == 0 && server.writerThreadCountForTest == 0 }, limit: 5) {
+            problems.append("连接 \(server.connectionCount)、写线程 \(server.writerThreadCountForTest)")
+        }
+        #if !os(Windows)
+        let leftover = nt4LeftoverSockets(baseline, limit: 5)
+        if !leftover.extra.isEmpty || leftover.countDelta != 0 {
+            problems.append("多出描述符 \(leftover.extra.sorted())，个数差 \(leftover.countDelta)")
+        }
+        #endif
+        if !problems.isEmpty { uncleanRounds.append("第 \(round + 1) 轮：" + problems.joined(separator: "；")) }
+    }
+
+    check(uncleanRounds.isEmpty,
+          "NT4 写压测：\(rounds) 轮 stop() 之后都是零连接、零写线程、零残留套接字（\(uncleanRounds.joined(separator: " | ")))")
+    check(corruption == 0 && orderErrors == 0,
+          "NT4 写压测：没被拔掉的观察者收到的 set / 转发帧流零错乱（错乱 \(corruption)，乱序 \(orderErrors)）")
+    check(deliveredFrames > 0 && pausedViewerFrames > 0 && forwardedFrames > 0,
+          "NT4 写压测：压测确实灌过了 set 与 forward 两条路径，暂停的观察者也收到了数据（送达 \(deliveredFrames) 帧，其中暂停的观察者 \(pausedViewerFrames) 帧、转发 \(forwardedFrames) 帧）")
+    check(slowestSet.value < 0.05,
+          "NT4 写压测：有观察者不读的时候 set() 也没被卡住（最慢一次 \(String(format: "%.3f", slowestSet.value))s）")
+    check(slowestStop < 1.0, "NT4 写压测：流量进行中 stop() 也在 1 秒内返回（最慢 \(String(format: "%.3f", slowestStop))s）")
+    check(slowProducers == 0, "NT4 写压测：stop() 之后生产者照常返回（卡住 \(slowProducers) 轮）")
+
+    // 压测之后服务器照常起停
+    let survivor = NT4Server(port: 0)
+    survivor.publish(name: nt4BackpressureTopic, type: nt4BackpressureType)
+    survivor.start(loopbackOnly: true)
+    if let client = nt4TestUpgradedClient(survivor, label: "NT4 写压测：压测之后的客户端") {
+        nt4TestSendFrame(client.sock, payload: nt4BackpressureSubscribe)
+        Thread.sleep(forTimeInterval: 0.1)
+        survivor.set(name: nt4BackpressureTopic, .raw(Data([1])))
+        var arrived = false
+        for _ in 0..<4 {
+            guard let frame = NT4Server.readTestFrame(client.sock), frame.opcode == 0x2 else { continue }
+            arrived = true
+            break
+        }
+        check(arrived, "NT4 写压测：压测之后新起的服务器照常下发值")
+        SocketCompat.closeSocket(client.sock)
+    } else {
+        check(false, "NT4 写压测：压测之后新起的服务器接受客户端")
+    }
+    survivor.stop()
+}
+
+// MARK: SocketCompat.setSendTimeout
+
+func nt4SendTimeoutWrapperTests() {
+    // 回环 TCP 一对：接收方不读，发送方把缓冲写满
+    let listener = SocketCompat.tcpSocket()
+    guard listener >= 0 else { check(false, "发送超时封装：创建监听套接字"); return }
+    defer { SocketCompat.closeSocket(listener) }
+    SocketCompat.setReuseAddress(listener)
+    var address = SocketCompat.loopbackAddress(port: 0)
+    guard SocketCompat.bindSocket(listener, &address) == 0, SocketCompat.listenSocket(listener, backlog: 1) == 0,
+          let local = SocketCompat.localAddress(listener) else {
+        check(false, "发送超时封装：绑定回环临时端口")
+        return
+    }
+    let writer = nt4TestConnect("127.0.0.1", port: SocketCompat.port(of: local))
+    guard writer >= 0 else { check(false, "发送超时封装：连接监听套接字"); return }
+    defer { SocketCompat.closeSocket(writer) }
+    let reader = SocketCompat.acceptSocket(listener)
+    guard reader >= 0 else { check(false, "发送超时封装：accept"); return }
+    defer { SocketCompat.closeSocket(reader) }   // 接收方全程不读
+
+    check(SocketCompat.setSendTimeout(writer, seconds: 0, microseconds: 200_000), "发送超时 0.2 秒设置成功")
+    check(SocketCompat.sendAll(writer, Data([1, 2, 3])), "设了发送超时之后，缓冲有空间时照常写得出去")
+
+    // 64 MiB 远大于任何平台的回环缓冲：写满之后 send 在 0.2 秒左右到期
+    let chunk = Data(repeating: 0, count: 1 << 16)
+    let began = Date()
+    var failure: Int32?
+    while Date() < began.addingTimeInterval(10) {
+        let sent = SocketCompat.sendData(writer, chunk)
+        if sent > 0 { continue }
+        failure = SocketCompat.lastError
+        break
+    }
+    let elapsed = Date().timeIntervalSince(began)
+    check(failure.map { SocketCompat.wouldBlock($0) } == true,
+          "发送超时到期报的是 EAGAIN/EWOULDBLOCK 一类（Windows 为 WSAETIMEDOUT）：得到 \(failure.map(String.init) ?? "没有失败")，用了 \(String(format: "%.2f", elapsed))s")
+    check(elapsed >= 0.15 && elapsed < 5, "发送超时在 0.2 秒左右到期（\(String(format: "%.2f", elapsed))s）")
+    check(SocketCompat.sendAllReportingError(writer, chunk) == failure,
+          "sendAllReportingError 带回同一个错误码（\(SocketCompat.sendAllReportingError(writer, chunk).map(String.init) ?? "nil")）")
+}
