@@ -122,6 +122,7 @@ ADR-0017 规定入房确认与拒绝只回给当事人。传输层照办，并�
 - 传输层与发现两个文件进入控制符号扫描，import 白名单只有 Foundation 与三平台的 C 模块。Network.framework、AppKit、SwiftUI 一律不许。
 - 发现层额外不许出现重连凭证，以及任何房间帧、命令、事件与状态机。
 - `DSCore` 里除 `SocketCompat` 外不得直接调用套接字 C API，这条守卫保持原样。新加的 `SO_BROADCAST`、`TCP_NODELAY` 与对端地址读取都是 `SocketCompat` 的薄封装。
+- 传输层与发现两个文件也不直接写 C 类型名，套接字地址用 `SocketCompat.Address`。只 import Foundation 的文件在 macOS 与 Linux 上写得出来，在 Windows 上编不过，本机发现不了。
 
 房间传输目前不接入任何控制路径，一台 DS 不能借它让机器人使能。将来接入时，远端指令不得绕过本地安全门、全局急停门禁与本地停机的优先权。
 

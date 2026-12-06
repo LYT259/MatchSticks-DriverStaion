@@ -45,6 +45,9 @@ public enum SocketCompat {
     public static let invalidHandle: Int32 = -1
     /// AF_INET（套接字族常量，供调用方比较 sin_family）
     public static let afINET: Int32 = AF_INET
+    /// IPv4 套接字地址。业务文件一律用这个别名，不直接写 C 类型名：
+    /// 只 import Foundation 的文件在 macOS / Linux 上写得出来，在 Windows 上编不过。
+    public typealias Address = sockaddr_in
 
     #if os(Windows)
     public typealias SocketLength = Int32

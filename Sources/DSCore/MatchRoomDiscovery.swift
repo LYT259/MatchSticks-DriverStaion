@@ -462,7 +462,7 @@ public final class MatchRoomDiscoveryResponder: @unchecked Sendable {
 
     private static let pollIntervalMs = 100
 
-    private func handle(_ bytes: [UInt8], from source: sockaddr_in, on listener: MatchRoomSocketOwner) {
+    private func handle(_ bytes: [UInt8], from source: SocketCompat.Address, on listener: MatchRoomSocketOwner) {
         var origin = source
         let originText = SocketCompat.ipString(of: &origin)
         guard case .success(.query(let nonce, let code)) = MatchRoomDiscoveryPacket.decode(Data(bytes)) else {
@@ -503,7 +503,7 @@ public final class MatchRoomDiscoveryResponder: @unchecked Sendable {
         return true
     }
 
-    private func answer(nonce: UInt64, room: MatchRoomDiscoveryRoomInfo, to source: inout sockaddr_in,
+    private func answer(nonce: UInt64, room: MatchRoomDiscoveryRoomInfo, to source: inout SocketCompat.Address,
                         originText: String, on listener: MatchRoomSocketOwner) {
         let data = MatchRoomDiscoveryPacket.response(nonce: nonce, roomCode: room.code, port: room.port,
                                                      hostName: room.hostName).encoded
@@ -731,7 +731,7 @@ public final class MatchRoomDiscoverySearch: @unchecked Sendable {
         return sent
     }
 
-    private func handle(_ bytes: [UInt8], from source: sockaddr_in) {
+    private func handle(_ bytes: [UInt8], from source: SocketCompat.Address) {
         var origin = source
         let originText = SocketCompat.ipString(of: &origin)
         guard case .success(.response(let echo, let code, let port, let hostName)) = MatchRoomDiscoveryPacket.decode(Data(bytes)),

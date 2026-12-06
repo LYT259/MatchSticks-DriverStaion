@@ -675,6 +675,11 @@ private let roomCoreForbiddenSymbols = ["SocketCompat", "DirectInterface", "sock
 /// 发现只负责定位房间入口，入房仍然走房主的权威流程。
 private let roomDiscoveryForbiddenSymbols = ["ResumeToken", "MatchRoomFrame", "MatchRoomCommand", "MatchRoomEvent",
                                              "MatchRoomHost", "MatchRoomClient", "MatchRoomSender"]
+/// 传输层与发现里不许直接写出 C 类型名。套接字地址这类类型要用 `SocketCompat` 的公开别名。
+/// Foundation 在 macOS / Linux 上顺带导出系统模块，`sockaddr_in` 写得出来也编得过；Windows 上它由 WinSDK 提供，
+/// 只 import Foundation 的文件编不过。这样的问题本机发现不了，只有 Windows runner 会红
+///（2026-12-06 PR #141 的第一次 Windows run 就是这么红的）。
+private let roomTransportForbiddenSymbols = ["sockaddr"]
 
 /// 把源码按行切开，LF、CRLF、CR 三种换行都认。
 /// Windows 上检出的源码是 CRLF，而 Swift 把「\r\n」当成一个字符：按字符找「\n」找不到，整份文件会算成一行
@@ -728,6 +733,11 @@ func matchRoomSafetyBoundaryTests() {
                                      extraSymbols: roomDiscoveryForbiddenSymbols)
     check(discovery.violations == ["D.swift:1: references ResumeToken", "D.swift:2: references MatchRoomFrame"],
           "the discovery guard catches a resume token and a room frame in code, but not in a comment")
+    let cType = roomBoundaryScan("var peer: sockaddr_in = sockaddr_in()\nlet x = 1",
+                                 file: "T.swift", allowedImports: roomTransportAllowedImports,
+                                 extraSymbols: roomTransportForbiddenSymbols)
+    check(cType.violations == ["T.swift:1: references sockaddr"],
+          "the transport guard catches a C socket type named directly, which would only fail to compile on Windows")
 
     let sources = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()   // Tests/DSCoreTests
@@ -759,7 +769,7 @@ func matchRoomSafetyBoundaryTests() {
           coreViolations.isEmpty ? "the room core imports only Foundation and never touches sockets, threads, control words, the robot client, Radio or the safety gate"
                                  : "the room core crossed the safety boundary: \(coreViolations.prefix(6))")
 
-    // 传输层与局域网发现：可以用 SocketCompat，但同样不得出现任何控制相关符号；
+    // 传输层与局域网发现：可以用 SocketCompat，但同样不得出现任何控制相关符号，也不得直接写出 C 类型名；
     // 发现层除此之外还不得出现重连凭证与房间帧。
     var transportViolations: [String] = []
     var transportLines = 0
@@ -768,7 +778,8 @@ func matchRoomSafetyBoundaryTests() {
             transportViolations.append("\(name): unreadable")
             continue
         }
-        let extra = name == "MatchRoomDiscovery.swift" ? roomDiscoveryForbiddenSymbols : []
+        let extra = roomTransportForbiddenSymbols
+            + (name == "MatchRoomDiscovery.swift" ? roomDiscoveryForbiddenSymbols : [])
         let scan = roomBoundaryScan(text, file: name, allowedImports: roomTransportAllowedImports, extraSymbols: extra)
         transportLines += scan.lines
         transportViolations += scan.violations
