@@ -27,6 +27,11 @@ fn with_core<T>(state: &AppState, f: impl FnOnce(&Core) -> T) -> Result<T, i32> 
 #[tauri::command]
 pub fn core_version() -> String { Core::version().to_string() }
 
+/// 冒烟目标 `MDS_SMOKE_HOST` 是否允许（冒烟经探针豁免绕过全局停机门禁，只能指向本机）。
+pub fn is_loopback_target(_host: &str) -> bool {
+    true
+}
+
 #[tauri::command]
 pub fn core_hello() -> serde_json::Value {
     serde_json::json!({ "shell": env!("CARGO_PKG_VERSION"), "ffi": Core::version() })

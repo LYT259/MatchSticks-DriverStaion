@@ -1,6 +1,6 @@
 //! MatchSticks Driver Station — Tauri shell over the DSCore Swift protocol core (ADR-0010).
-mod core;
-mod ffi;
+pub mod core;
+pub mod ffi;
 mod input;
 mod test_screen;
 
