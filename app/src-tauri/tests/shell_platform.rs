@@ -248,3 +248,24 @@ fn pump_reads_the_poke_decision_from_the_default_on_switch() {
     // poke_ui_thread 是执行戳的函数名；这里禁的是读/写那个默认关闭的旧字段。
     assert!(!pump.contains("poke_ui."), "不得读/写已废弃的 poke_ui 字段（它默认关闭，曾让正常路径完全不戳）");
 }
+
+// MARK: Linux：Wayland 上绝不误报就绪（红线）
+
+#[test]
+fn linux_global_stop_never_listens_on_wayland() {
+    use matchsticks_driver_station_lib::stop_keys::linux_session_decision as decide;
+    let wayland = Err("Wayland sessions cannot observe keys globally");
+    // 明示的 Wayland 会话
+    assert_eq!(decide(Some("wayland"), None, None), wayland, "XDG_SESSION_TYPE=wayland");
+    assert_eq!(decide(Some("wayland"), Some("wayland-0"), Some(":0")), wayland,
+               "Wayland 会话里也有 XWayland 的 DISPLAY：XWayland 只看得到 X 客户端的按键");
+    // 没写会话类型但设了 WAYLAND_DISPLAY：这是 Wayland 会话 + XWayland，连上也不代表全局
+    assert_eq!(decide(None, Some("wayland-0"), Some(":0")), wayland,
+               "缺 XDG_SESSION_TYPE 时不得把 XWayland 当成全局监听");
+    // 明示的 X11 会话才监听
+    assert_eq!(decide(Some("x11"), None, Some(":0")), Ok(()));
+    assert_eq!(decide(None, None, Some(":0")), Ok(()), "纯 X11 会话（没有 WAYLAND_DISPLAY）");
+    // 没有显示服务器：无处监听
+    assert!(decide(Some("tty"), None, None).is_err(), "没有 DISPLAY 就没有可监听的事件源");
+    assert!(decide(None, None, None).is_err());
+}

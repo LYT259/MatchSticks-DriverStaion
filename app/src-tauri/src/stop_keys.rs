@@ -45,6 +45,19 @@ pub fn stop_key_from_x11_keysym(keysym: u32) -> Option<i32> {
     }
 }
 
+/// Linux 上这份会话能不能做全局只读监听。`Err(原因)` = 没有可监听的全局事件源，必须如实报 `notSupported`，
+/// 绝不能连上什么就报就绪。三个参数取自环境变量 `XDG_SESSION_TYPE` / `WAYLAND_DISPLAY` / `DISPLAY`。
+pub fn linux_session_decision(
+    session_type: Option<&str>,
+    _wayland_display: Option<&str>,
+    _display: Option<&str>,
+) -> Result<(), &'static str> {
+    if session_type == Some("wayland") {
+        return Err("Wayland sessions cannot observe keys globally");
+    }
+    Ok(())
+}
+
 // MARK: 就绪状态
 
 /// 就绪状态的唯一出口：去重后报给桥接层。
@@ -405,10 +418,13 @@ mod platform {
     }
 
     fn listen(readiness: &Readiness) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "wayland") {
-            // Wayland 下 XWayland 只看得到 X 客户端的按键：不是全局观察，如实报不支持
+        if let Err(reason) = super::linux_session_decision(
+            std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+            std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+            std::env::var("DISPLAY").ok().as_deref(),
+        ) {
             readiness.publish(GLOBAL_STOP::NOT_SUPPORTED);
-            return Err("Wayland sessions cannot observe keys globally".into());
+            return Err(reason.into());
         }
         let (conn, screen) = x11rb::connect(None)?;
         let root = conn.setup().roots.get(screen).map(|setup| setup.root).ok_or("no default screen")?;
