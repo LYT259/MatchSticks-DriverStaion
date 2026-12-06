@@ -1578,4 +1578,10 @@ func runAllPhase2Tests() {
     runTest("nt4QueueOverflowDrop", nt4QueueOverflowDropTests)
     runTest("nt4WriterStress", nt4WriterStressTests)
     runTest("nt4SendTimeoutWrapper", nt4SendTimeoutWrapperTests)
+    runTest("nt4OutboundQueueCompaction", nt4OutboundQueueCompactionTests)
+    runTest("nt4WindowsTimeoutMilliseconds", nt4WindowsTimeoutMillisecondsTests)
+    runTest("nt4WindowsTimeoutNegativeInput", nt4WindowsTimeoutNegativeInputTests)
+    runTest("nt4WindowsTimeoutHugeInput", nt4WindowsTimeoutHugeInputTests)
+    runTest("nt4WindowsTimeoutMinimumInput", nt4WindowsTimeoutMinimumInputTests)
+    runTest("nt4RateLimitedLog", nt4RateLimitedLogTests)
 }

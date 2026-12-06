@@ -297,7 +297,7 @@ public enum SocketCompat {
     @discardableResult
     public static func setReceiveTimeout(_ fd: Int32, seconds: Int, microseconds: Int = 0) -> Bool {
         #if os(Windows)
-        var milliseconds: UInt32 = UInt32(seconds * 1000 + microseconds / 1000)
+        var milliseconds = windowsTimeoutMilliseconds(seconds: seconds, microseconds: microseconds)
         return setsockopt(socketHandle(fd), SOL_SOCKET, SO_RCVTIMEO, &milliseconds,
                           Int32(MemoryLayout<UInt32>.size)) == 0
         #else
@@ -306,14 +306,30 @@ public enum SocketCompat {
         #endif
     }
 
+    /// Windows 的 SO_RCVTIMEO / SO_SNDTIMEO 以毫秒 DWORD 计，这里把 (秒, 微秒) 换算成它。
+    /// 纯函数、三个平台都编得过，行为测试直接压它。规则：
+    /// - 全 0 照 POSIX 的惯例表示不设超时；
+    /// - 总时长为正时不足 1 毫秒按 1 毫秒算——向下取整成 0 等于把超时关掉；
+    /// - 负数分量与正数分量先合起来算，合完不为正同样按 0；
+    /// - 大到 UInt32 装不下就饱和到上限，换算过程不崩
+    public static func windowsTimeoutMilliseconds(seconds: Int, microseconds: Int) -> UInt32 {
+        // 先都换成微秒再相加；秒数那一项乘一百万可能溢出，溢出后真实值的正负跟秒数一致
+        let (secondsMicros, secondsOverflow) = seconds.multipliedReportingOverflow(by: 1_000_000)
+        if secondsOverflow { return seconds > 0 ? .max : 0 }
+        let (totalMicros, sumOverflow) = secondsMicros.addingReportingOverflow(microseconds)
+        if sumOverflow { return totalMicros < 0 ? .max : 0 }
+        if totalMicros <= 0 { return 0 }
+        let millis = totalMicros / 1000
+        return millis > Int(UInt32.max) ? .max : UInt32(max(millis, 1))
+    }
+
     /// 发送超时：与 setReceiveTimeout 同一形态，阻塞 send 在套接字发送缓冲上等满这么久就返回失败
     ///（POSIX 报 EAGAIN/EWOULDBLOCK，可能先返回已写的一截；Windows 报 WSAETIMEDOUT）。
     /// 全 0 照样表示不设超时；非 0 时 Windows 以毫秒 DWORD 计，不足 1 毫秒按 1 毫秒算
     @discardableResult
     public static func setSendTimeout(_ fd: Int32, seconds: Int, microseconds: Int = 0) -> Bool {
         #if os(Windows)
-        let total = seconds * 1000 + microseconds / 1000
-        var milliseconds: UInt32 = UInt32(total == 0 ? 0 : max(1, total))
+        var milliseconds = windowsTimeoutMilliseconds(seconds: seconds, microseconds: microseconds)
         return setsockopt(socketHandle(fd), SOL_SOCKET, SO_SNDTIMEO, &milliseconds,
                           Int32(MemoryLayout<UInt32>.size)) == 0
         #else
