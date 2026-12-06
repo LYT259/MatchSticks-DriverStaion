@@ -638,6 +638,10 @@
 "UDP 未匹配机器人网卡：%@，暂按系统路由发送" = "No robot interface matched for UDP target %@; using the system route";
 "UDP 机器人网卡绑定失败：%@（errno %d）" = "Robot interface binding failed for UDP target %1$@ (errno %2$d)";
 "NT4 机器人网卡绑定失败（errno %d），已关闭该连接" = "Robot interface binding failed for NT4 (errno %d); connection closed";
+"NT4 连接数已达上限 %d，拒绝新连接" = "NT4 connection limit (%d) reached; new connection refused";
+"NT4 客户端出站队列已满（上限 %d 帧 / %d 字节），已断开该慢客户端" = "NT4 client send queue is full (limit %d frames / %d bytes); slow client disconnected";
+"NT4 客户端写超时或写失败（errno %d），已断开" = "NT4 client write timed out or failed (errno %d); client disconnected";
+"（本窗口另抑制 %d 条同类日志）" = " (%d similar messages suppressed in this window)";
 
 /* ===== WebUI 语言键 ===== */
 "语言须为 system/chinese/english" = "Language must be system/chinese/english";

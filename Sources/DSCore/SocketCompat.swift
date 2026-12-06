@@ -298,6 +298,22 @@ public enum SocketCompat {
         #endif
     }
 
+    /// 发送超时：与 setReceiveTimeout 同一形态，阻塞 send 在套接字发送缓冲上等满这么久就返回失败
+    ///（POSIX 报 EAGAIN/EWOULDBLOCK，可能先返回已写的一截；Windows 报 WSAETIMEDOUT）。
+    /// 全 0 照样表示不设超时；非 0 时 Windows 以毫秒 DWORD 计，不足 1 毫秒按 1 毫秒算
+    @discardableResult
+    public static func setSendTimeout(_ fd: Int32, seconds: Int, microseconds: Int = 0) -> Bool {
+        #if os(Windows)
+        let total = seconds * 1000 + microseconds / 1000
+        var milliseconds: UInt32 = UInt32(total == 0 ? 0 : max(1, total))
+        return setsockopt(socketHandle(fd), SOL_SOCKET, SO_SNDTIMEO, &milliseconds,
+                          Int32(MemoryLayout<UInt32>.size)) == 0
+        #else
+        var tv = timeval(tv_sec: .init(seconds), tv_usec: .init(microseconds))
+        return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size)) == 0
+        #endif
+    }
+
     /// SO_ERROR 读回并清除待处理错误；读取失败返回 nil
     public static func getSocketError(_ fd: Int32) -> Int32? {
         var value: Int32 = 0
@@ -532,16 +548,22 @@ public enum SocketCompat {
 
     /// 全部发完才返回 true（半包续写；失败即 false，与旧 WebUIServer.send 一致）
     public static func sendAll(_ fd: Int32, _ data: Data) -> Bool {
-        guard !data.isEmpty else { return true }
-        return data.withUnsafeBytes { raw -> Bool in
-            guard let base = raw.baseAddress else { return false }
+        sendAllReportingError(fd, data) == nil
+    }
+
+    /// 与 sendAll 同一套写法，另外带回失败的 errno：nil = 全部发完，非 nil = 写失败 / 短写后续写不出 /
+    /// 发送超时到期（见 setSendTimeout）。errno 在 send 返回之后立刻取，调用方不必再猜 lastError 是谁留下的
+    public static func sendAllReportingError(_ fd: Int32, _ data: Data) -> Int32? {
+        guard !data.isEmpty else { return nil }
+        return data.withUnsafeBytes { raw -> Int32? in
+            guard let base = raw.baseAddress else { return einval }
             var sent = 0
             while sent < raw.count {
                 let n = sendBytes(fd, base.advanced(by: sent), raw.count - sent)
-                guard n > 0 else { return false }
-                sent += n
+                if n > 0 { sent += n; continue }
+                return lastError
             }
-            return true
+            return nil
         }
     }
 
