@@ -316,8 +316,15 @@ public final class MatchRoomSocketOwner: @unchecked Sendable {
     /// 标记关闭：之后不再开始新的调用；close 等进行中的调用返回后由最后一个返回者执行。
     public func retire() { retireLocked(shutdown: false) }
 
-    /// 先 shutdown 再关闭：阻塞在 recv / send 上的调用立刻返回，下面的等待才有界。
+    /// 先 shutdown 再关闭，等排空。阻塞在 recv / send 上的调用在 macOS / Linux 上被 shutdown 叫醒，随即返回；
+    /// Windows 上 shutdown 不打断它们（2026-12-06 三平台实测），调用要到自己的超时才返回。
+    /// 传输层的套接字都设了收发超时，所以这里的等待在任何一端都有界。
     public func retireAfterShutdown() { retireLocked(shutdown: true) }
+
+    /// 调用线程不能等的时候用（周期线程、读线程、本地操作要断开一条慢连接）：标记关闭并 shutdown，
+    /// 有进行中的调用就把 close 交给最后返回的那一个，没有就当场关。任何情况下都立刻返回。
+    /// 与 NT4Server 的 CloseOnce.shutdownWithoutWaiting 是同一做法。
+    public func retireWithoutWaiting() { retireLocked(shutdown: true, drain: false) }
 
     /// 已被标记关闭（描述符可能还在等最后一次调用返回）。
     public var isRetired: Bool {
@@ -331,12 +338,14 @@ public final class MatchRoomSocketOwner: @unchecked Sendable {
         return released
     }
 
-    /// 标记关闭，等排空，关闭。与 NT4Server 的 CloseOnce.retire（PR #140）是同一套做法：
+    /// 标记关闭，shutdown，等排空，关闭。与 NT4Server 的 CloseOnce.retire（PR #140）是同一套做法：
     /// - shutdown 在锁内做：close 也要拿锁（withSocket 的收尾与下面的排空都在锁内），所以 shutdown 一定先于 close。
     ///   放到解锁之后做，进行中的调用可能恰好自己返回并关掉描述符，这个号已被系统分给别的套接字——shutdown 就打到了别人身上。
     /// - 重复 retire 不重复 shutdown；但只要描述符还没 released（上一次等满了排空上限，或者别的线程还在等），
     ///   照常接着等排空，不能一看「已经标记关闭」就走人。
-    private func retireLocked(shutdown: Bool) {
+    /// - 不等的那种（`drain` 为 false）只标记、shutdown，能当场关就关：Windows 上 shutdown 叫不醒卡着的调用，
+    ///   等它等于白等；描述符由那个调用返回时自己收尾，不会泄漏，也不会被关两次。
+    private func retireLocked(shutdown: Bool, drain: Bool = true) {
         condition.lock()
         if released { condition.unlock(); return }
         closed = true
@@ -345,7 +354,7 @@ public final class MatchRoomSocketOwner: @unchecked Sendable {
             SocketCompat.shutdownReadWrite(fd)
         }
         let deadline = Date().addingTimeInterval(Self.drainTimeout)
-        while inFlight > 0 && !released && Date() < deadline { _ = condition.wait(until: deadline) }
+        while drain && inFlight > 0 && !released && Date() < deadline { _ = condition.wait(until: deadline) }
         let releaseNow = inFlight == 0 && !released
         if releaseNow { released = true }
         condition.unlock()
@@ -883,7 +892,7 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         state.unlock()
         listener?.retireAfterShutdown()
         // 各连接的写线程把排着的帧（比如刚排上的 roomClosed）按有界排空发完，自己关描述符、退出。
-        // 等不到的（卡在一次发送上）：现在就 shutdown 把它叫醒，它退出时照样自己收尾。
+        // 等不到的（卡在一次发送上）：现在就 shutdown。macOS / Linux 上它随即被叫醒；Windows 上它到发送超时才返回。两条路它都自己收尾。
         for connection in open { connection.outbox.close(drain: Self.gracefulDrain) }
         threads.waitAll(timeout: 3)
         for connection in open { connection.owner.retireAfterShutdown() }
@@ -1156,7 +1165,8 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
                 batch.closing.append((connection, .sendStalled))
             }
         }
-        // 关连接之后的排空到点了还有帧没发完：不再等，现在就关（写线程若正卡在一次发送上，shutdown 把它叫醒）
+        // 关连接之后的排空到点了还有帧没发完：不再等，现在就关。
+        // 写线程若正卡在一次发送上，macOS / Linux 上被 shutdown 叫醒；Windows 上 shutdown 不打断它，它到发送超时才返回，随后自己收尾。
         batch.abandoning += draining.filter { $0.outbox.drainExpired() }
     }
 
@@ -1409,13 +1419,16 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
     private func abandon(_ connections: [MatchRoomPeerConnection]) {
         for connection in connections {
             connection.outbox.drop()
-            connection.owner.retireAfterShutdown()
+            // 不等：这是周期线程，它自己不能被卡在一次发送上的写线程拖住
+            connection.owner.retireWithoutWaiting()
         }
     }
 
-    /// 关掉一条连接：先从名单里摘掉（关联随之消失）。排着的帧默认作废、描述符立刻关闭；
+    /// 关掉一条连接：先从名单里摘掉（关联随之消失）。排着的帧默认作废、描述符立刻标记关闭；
     /// `flush` 时排着的帧交给写线程按有界排空发完再关——关房、移出成员时刚排上的 roomClosed 之类，对端必须收到。
     /// 不在名单里的连接别人已经在收尾（比如同一批里先溢出了，或者正在排空）：这里什么都不做，不重复关，也不打断排空。
+    /// 这里不等写线程：断开一条慢连接的可能正是周期线程、别人的读线程或本地操作，Windows 上等它等于白等
+    ///（shutdown 叫不醒卡在发送上的调用）。写线程的发送一返回，描述符由它自己收尾。
     private func retireConnection(_ connection: MatchRoomPeerConnection, reason: MatchRoomPeerCloseReason,
                                   flush: Bool = false) {
         state.lock()
@@ -1433,7 +1446,7 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
             connection.outbox.close(drain: Self.gracefulDrain)
         } else {
             connection.outbox.drop()
-            connection.owner.retireAfterShutdown()
+            connection.owner.retireWithoutWaiting()
         }
         emit(.peerClosed(info, reason))
     }

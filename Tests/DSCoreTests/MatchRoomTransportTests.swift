@@ -6,6 +6,8 @@ import Darwin
 import Glibc
 #elseif canImport(Musl)
 import Musl
+#elseif canImport(WinSDK)
+import WinSDK
 #endif
 
 // MARK: 联机练习房间传输层与局域网发现（ADR-0020）
@@ -1686,6 +1688,7 @@ final class RoomFloodHost: @unchecked Sendable {
     private let writeLock = NSLock()
     private var running = true
     private var finished = false
+    private var closed = false
     private var room: MatchRoomHost
     /// 已确认入房的那个成员；从它入房起开始灌帧。
     private var member: MatchRoomMemberID?
@@ -1754,8 +1757,12 @@ final class RoomFloodHost: @unchecked Sendable {
             if done { break }
             Thread.sleep(forTimeInterval: 0.01)
         }
-        // 等循环线程退出之后才关监听套接字
-        SocketCompat.closeSocket(fd)
+        // 等循环线程退出之后才关监听套接字；只关一次（测试体与 defer 都会调 stop，第二次不能再关同一个号）
+        condition.lock()
+        let closeNow = !closed
+        closed = true
+        condition.unlock()
+        if closeNow { SocketCompat.closeSocket(fd) }
     }
 
     /// 调用方持 condition。把状态机要发的帧编出来，记住最近一份快照，并在成员入房时记下它的身份。
@@ -1952,6 +1959,21 @@ private func roomWireConnectedPair() -> (client: Int32, server: Int32)? {
     return (client, server)
 }
 
+/// 一个线程跑完没有。自己置位，不依赖 Thread.isFinished——这套测试的 Windows 运行里还没用过它。
+private final class RoomThreadFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored = false
+
+    var isSet: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return stored
+    }
+
+    func set() {
+        lock.lock(); stored = true; lock.unlock()
+    }
+}
+
 func matchRoomSocketOwnerRetireTests() {
     // 重复 retire：第一次排空等满上限返回时，进行中的调用还没回来，描述符也还没释放。
     // 第二次 retire 不能一看「已经标记关闭」就走人——它同样要等那个调用返回。
@@ -1980,20 +2002,32 @@ func matchRoomSocketOwnerRetireTests() {
     check(owner.withSocket { $0 } == nil, "no further call starts on a retired descriptor")
 
     // 第二次 retire，在另一个线程上：要等那个调用返回才回来
-    let second = Thread { owner.retireAfterShutdown() }
+    let secondDone = RoomThreadFlag()
+    let second = Thread {
+        owner.retireAfterShutdown()
+        secondDone.set()
+    }
     second.start()
     Thread.sleep(forTimeInterval: 0.2)
-    check(!second.isFinished, "a repeated retire waits for the call still in flight instead of returning at once")
+    check(!secondDone.isSet, "a repeated retire waits for the call still in flight instead of returning at once")
     gate.signal()
-    check(finished.wait(timeout: .now() + 3) == .success && roomWireWait(3, until: { second.isFinished })
+    check(finished.wait(timeout: .now() + 3) == .success && roomWireWait(3, until: { secondDone.isSet })
           && owner.isReleased,
           "and it releases the descriptor once the call has returned")
     owner.retireAfterShutdown()
     check(owner.isReleased, "retiring an already released descriptor does nothing")
 
-    // 阻塞在 recv 上的调用（已连接的 TCP，没有数据可读）：retireAfterShutdown 把它叫醒，不用等满排空上限
+    // 等着数据的调用（已连接的 TCP，没有数据可读）。传输层的套接字都设了收发超时，进行中的调用因此是有界的，
+    // 在排空上限之内回来，描述符就由 retire 自己关掉，不留到以后。macOS / Linux 上 shutdown 直接把它叫醒；
+    // Windows 上 shutdown 不打断它，它到自己的超时才返回（2026-12-06 三平台实测）——所以给它设上超时，这才是传输层里的样子。
     guard let pair = roomWireConnectedPair() else {
         check(false, "a connected TCP pair binds on the loopback")
+        return
+    }
+    guard SocketCompat.setReceiveTimeout(pair.server, seconds: 0, microseconds: 100_000) else {
+        check(false, "the reading side gets the transport's receive timeout")
+        SocketCompat.closeSocket(pair.client)
+        SocketCompat.closeSocket(pair.server)
         return
     }
     let blocked = MatchRoomSocketOwner(pair.server)
@@ -2009,7 +2043,38 @@ func matchRoomSocketOwnerRetireTests() {
     blocked.retireAfterShutdown()
     SocketCompat.closeSocket(pair.client)
     check(blocked.isReleased && Date().timeIntervalSince(wakeStarted) < 0.4,
-          "a call blocked in recv is woken by the shutdown, so the descriptor is released at once (\(Date().timeIntervalSince(wakeStarted))s)")
+          "a call waiting on the socket returns within the drain bound, so retire releases the descriptor itself (\(Date().timeIntervalSince(wakeStarted))s)")
+
+    // 调用线程不能等的场合：断开一条慢连接的可能正是周期线程、别人的读线程或本地操作。
+    // retireWithoutWaiting 标记关闭、shutdown 之后立刻返回，不等那个调用；描述符由调用返回时自己收尾，重复调用不会关两次。
+    let hurried = MatchRoomSocketOwner(SocketCompat.udpSocket())
+    let enteredAgain = DispatchSemaphore(value: 0)
+    let gateAgain = DispatchSemaphore(value: 0)
+    let finishedAgain = DispatchSemaphore(value: 0)
+    let held = Thread {
+        _ = hurried.withSocket { _ in
+            enteredAgain.signal()
+            gateAgain.wait()
+        }
+        finishedAgain.signal()
+    }
+    held.start()
+    guard enteredAgain.wait(timeout: .now() + 3) == .success else {
+        check(false, "precondition: a call is in flight on the second descriptor")
+        gateAgain.signal()
+        return
+    }
+    let began = Date()
+    hurried.retireWithoutWaiting()
+    let spent = Date().timeIntervalSince(began)
+    check(hurried.isRetired && !hurried.isReleased && spent < 0.3,
+          "retireWithoutWaiting returns at once with the call still in flight (\(spent)s)")
+    hurried.retireWithoutWaiting()
+    check(hurried.isRetired && !hurried.isReleased, "a repeated call still does not close the descriptor under the call")
+    gateAgain.signal()
+    check(finishedAgain.wait(timeout: .now() + 3) == .success && roomWireWait(3, until: { hurried.isReleased })
+          && hurried.withSocket { $0 } == nil,
+          "the returning call releases the descriptor, and nothing starts on it afterwards")
 
     // shutdown 在锁内做：close 也要拿锁（withSocket 的收尾与排空都在锁内），所以 shutdown 一定先于 close，
     // 碰不到已经被系统分给别的套接字的号。这是一个竞态，行为上没法稳定复现，用源码守卫把顺序钉住。
@@ -2184,6 +2249,9 @@ final class RoomStalledPeer {
             SocketCompat.closeSocket(fd)
             return nil
         }
+        // 入房前读、入房后心跳：都带超时。哪怕房主那头出了意外，这个夹具也不会永远卡在一个调用里
+        _ = SocketCompat.setReceiveTimeout(fd, seconds: 1, microseconds: 0)
+        _ = SocketCompat.setSendTimeout(fd, seconds: 0, microseconds: 500_000)
         self.fd = fd
         self.name = name
         localPort = SocketCompat.port(of: local)
@@ -2212,7 +2280,13 @@ final class RoomStalledPeer {
         let deadline = Date().addingTimeInterval(4)
         while Date() < deadline {
             let count = SocketCompat.receive(fd, &buffer, buffer.count)
-            if count <= 0 { break }
+            if count == 0 { break }
+            if count < 0 {
+                // 读超时：还没等到，接着等到期限
+                let code = SocketCompat.lastError
+                guard SocketCompat.wouldBlock(code) || code == SocketCompat.eintr else { break }
+                continue
+            }
             for step in stream.feed(Array(buffer[0 ..< count])) {
                 if case .frame(let frame) = step, case .success(.event(.joined(let header, let member, _, _, _))) = MatchRoomFrame.decode(frame) {
                     roomID = header.roomID
@@ -2241,13 +2315,14 @@ final class RoomStalledPeer {
 }
 
 /// 「一个房主 + 一个停读的成员（+ 一个健康的成员）」的共同布景。返回 nil 表示布景没搭起来（已经记了失败）。
-/// 发送超时统一给到五秒：这几条测试要看的都是比它先到的规则。
+/// 发送超时默认给到五秒：这几条测试要看的都是比它先到的规则；只看发送超时的那条自己给别的值。
 /// 健康的成员是真实的成员端：出帧一大它自己也会读不过来，只在本意就是看「健康成员不被拖累」的场景里带上。
-private func roomWireSlowPeerScene(seed: UInt64, limits limitsIn: MatchRoomTransportLimits, healthyMember: Bool = false)
+private func roomWireSlowPeerScene(seed: UInt64, limits limitsIn: MatchRoomTransportLimits, healthyMember: Bool = false,
+                                   sendTimeoutMs: Int = 5000)
     -> (host: MatchRoomHostTransport, healthy: RoomWireMember?, stalled: RoomStalledPeer,
         events: RoomLog<MatchRoomTransportEvent>)? {
     var limits = limitsIn
-    limits.sendTimeoutMs = 5000
+    limits.sendTimeoutMs = sendTimeoutMs
     let host = roomWireHost(seed: seed, limits: limits)
     guard let endpoint = try? host.start() else {
         check(false, "the host starts")
@@ -2318,10 +2393,11 @@ func matchRoomTransportSlowPeerIsolationTests() {
     // 写路径若是在调用线程上同步阻塞，卡住的就是驱动周期、别人的读线程和本地操作，健康成员要排在它后面才收得到帧。
     // 改成每条连接自己排队、自己的写线程去发：本地操作只入队，永不等待；排不满的那条连接当场断开；
     // 健康成员照常按时收到每一帧，顺序不变。全部在 127.0.0.1 的临时端口上。
-    // 排队时限给得很长：这里只看出站队列排满这一条规则
+    // 排队时限给得很长：这里只看出站队列排满这一条规则。发送超时也给长（写线程卡住之后还要再排 256 帧，每帧都等健康成员消化），
+    // 慢机器上发送超时也没有机会抢在排满的前面。
     var limits = MatchRoomTransportLimits()
     limits.sendStallTimeout = 30
-    guard let scene = roomWireSlowPeerScene(seed: 0x510_510, limits: limits, healthyMember: true),
+    guard let scene = roomWireSlowPeerScene(seed: 0x510_510, limits: limits, healthyMember: true, sendTimeoutMs: 15_000),
           let healthy = scene.healthy else { return }
     let host = scene.host
     let stalled = scene.stalled
@@ -2348,6 +2424,9 @@ func matchRoomTransportSlowPeerIsolationTests() {
           "a local operation only enqueues: it never waits behind a stalled client (the slowest of \(run.toggles) toggles took \(run.slowest)s)")
     check(roomWireCloses(scene.events, of: stalled) == [.sendQueueOverflow],
           "and it is dropped the moment its outbound queue overflows (got \(roomWireCloses(scene.events, of: stalled)))")
+    // 排满断开已经看到：关掉停读的对端，卡在发送上的写线程随即返回（Windows 上要等对端关或发送超时才回来），
+    // 后面检查收尾时三端都不必等发送超时
+    stalled.close()
     // 健康成员：停读的那条被断开之后照常按时收到每一次变化，全程顺序不变
     var roundTrips: [TimeInterval] = []
     var ready = false
@@ -2374,6 +2453,8 @@ func matchRoomTransportSlowPeerIsolationTests() {
     healthy.stop()
     check(roomWireWaitIdle(host.resources) && roomWireWaitIdle(healthy.transport.resources),
           "every reader and writer thread and every socket is gone after stop()")
+    check(roomWireCloses(scene.events, of: stalled) == [.sendQueueOverflow],
+          "the stalled connection is closed once: the writer's failed send afterwards is not news (got \(roomWireCloses(scene.events, of: stalled)))")
     if let before, let after = roomWireOpenDescriptors() {
         check(after <= before - 4, "no descriptor is left behind by the dropped connection (before \(before), after \(after))")
     }
@@ -2390,6 +2471,17 @@ func matchRoomTransportSlowPeerIsolationTests() {
           && write.contains("withSocket({ SocketCompat.sendAllReportingError($0, data) })")
           && route.contains("enqueueLocked(") && !route.contains("sendAll"),
           "only the per-connection writer loop writes, through sendAllReportingError inside withSocket; routeLocked only enqueues")
+    // 断开慢连接的线程不等写线程。Windows 上 shutdown 叫不醒卡在发送上的调用，等它等于白等；macOS / Linux 上叫得醒，
+    // 行为上看不出分别，所以钉源码：作废路径与周期线程切断排空的那里，用的都是不等的那种 retire。
+    guard let retire = roomTransportSourceSlice(from: "private func retireConnection(_ connection:", to: "\n    }\n"),
+          let abandon = roomTransportSourceSlice(from: "private func abandon(_ connections:", to: "\n    }\n") else {
+        check(false, "retireConnection and abandon are each found exactly once")
+        return
+    }
+    check(retire.contains("connection.outbox.drop()\n            connection.owner.retireWithoutWaiting()")
+          && !retire.contains("retireAfterShutdown")
+          && abandon.contains("connection.owner.retireWithoutWaiting()") && !abandon.contains("retireAfterShutdown"),
+          "dropping a connection and cutting off a drain never wait for the writer thread")
 }
 
 func matchRoomTransportStalledQueueTimesOutTests() {
@@ -2401,11 +2493,15 @@ func matchRoomTransportStalledQueueTimesOutTests() {
     limits.sendStallTimeout = 0.5
     guard let scene = roomWireSlowPeerScene(seed: 0x57A1_1000, limits: limits) else { return }
     defer { scene.stalled.close(); scene.host.stop() }
-    _ = roomWireToggleReady(scene.host, count: 40_000)
+    // 一直出到这条连接被断开为止：最早的一帧排上半个排队时限，周期护栏就该关掉它。这比发送超时早得多，
+    // 慢机器上发送超时也抢不到前面；写入队列很快（只入队），所以上限给得再高也用不到
+    _ = roomWireToggleReady(scene.host, count: 200_000, until: { roomWireCloses(scene.events, of: scene.stalled).first != nil })
     check(roomWireWait(6, until: { roomWireCloses(scene.events, of: scene.stalled).first != nil }),
           "a connection whose queue keeps a frame waiting is dropped")
     check(roomWireCloses(scene.events, of: scene.stalled) == [.sendStalled],
           "its oldest queued frame outlived the stall timeout (got \(roomWireCloses(scene.events, of: scene.stalled)))")
+    // 规则已经看到：关掉停读的对端，卡着的写线程随即返回，收尾检查不必等发送超时
+    scene.stalled.close()
     scene.host.stop()
     check(roomWireWaitIdle(scene.host.resources), "the host releases every socket and thread afterwards")
 }
@@ -2417,7 +2513,10 @@ func matchRoomTransportCloseRoomBoundedDrainTests() {
     limits.sendQueueFrames = 400_000
     limits.sendQueueBytes = 268_435_456
     limits.sendStallTimeout = 60        // 这里只看关房时的排空上限
-    guard let scene = roomWireSlowPeerScene(seed: 0xC105_E000, limits: limits) else { return }
+    // 发送超时给到十秒：出帧那一阵里写线程已经卡住了，发送超时不能抢在关房的前面（慢机器上出四万帧也要一两秒）。
+    // Windows 上写线程要等这个超时才返回，下面给足它
+    let sendTimeout = 10.0
+    guard let scene = roomWireSlowPeerScene(seed: 0xC105_E000, limits: limits, sendTimeoutMs: Int(sendTimeout * 1000)) else { return }
     defer { scene.stalled.close(); scene.host.stop() }
     _ = roomWireToggleReady(scene.host, count: 40_000)
     let started = Date()
@@ -2426,8 +2525,16 @@ func matchRoomTransportCloseRoomBoundedDrainTests() {
     check(taken < 0.5, "closing the room only enqueues roomClosed and returns at once (took \(taken)s)")
     check(roomWireCloses(scene.events, of: scene.stalled) == [.roomClosed],
           "a stalled member is closed as part of the room closure (got \(roomWireCloses(scene.events, of: scene.stalled)))")
-    check(roomWireWait(4, until: { [host = scene.host] in host.resources.liveThreads <= 2 }),
-          "its writer thread gives up at the drain bound instead of waiting out the send timeout (\(scene.host.resources))")
+    // 写线程不等对端：排空一到期就关，对端从始至终一个字节也没读。
+    // 卡在一次发送上的写线程，macOS / Linux 上被 shutdown 叫醒，排空时限一到就退出；
+    // Windows 上 shutdown 不打断阻塞的 send（2026-12-06 三平台实测），写线程要到发送超时才返回——那一端的上限因此多一个发送超时。
+    // 两端都有界：这里给足两种情况，再在 shutdown 叫得醒的那两端把上限钉在排空时限上。
+    let gaveUp = roomWireWait(1 + sendTimeout, until: { [host = scene.host] in host.resources.liveThreads <= 2 })
+    let took = Date().timeIntervalSince(started)
+    check(gaveUp, "the stalled member's writer thread gives up although the peer never reads (\(scene.host.resources))")
+    #if !os(Windows)
+    check(took < 2, "it gives up at the drain bound, long before the \(Int(sendTimeout * 1000)) ms send timeout (took \(took)s)")
+    #endif
 }
 
 // MARK: - 发送超时到一秒以上也是真的
@@ -2436,15 +2543,19 @@ func matchRoomTransportSendTimeoutCarriesTests() {
     // sendTimeoutMs 给到 1000：旧写法把 1000000 微秒原样塞进 timeval，SO_SNDTIMEO 设不上，
     // 写线程在一次发送上会永远等下去，停读的成员永远不会被断开。现在一秒的超时是真的。
     var limits = MatchRoomTransportLimits()
-    limits.sendTimeoutMs = 1000
     limits.sendQueueFrames = 400_000
     limits.sendQueueBytes = 268_435_456
     limits.sendStallTimeout = 60        // 这里只看发送超时
-    guard let scene = roomWireSlowPeerScene(seed: 0x51E7_1000, limits: limits) else { return }
+    guard let scene = roomWireSlowPeerScene(seed: 0x51E7_1000, limits: limits, sendTimeoutMs: 1000) else { return }
     defer { scene.stalled.close(); scene.host.stop() }
-    _ = roomWireToggleReady(scene.host, count: 40_000)
-    check(roomWireWait(8, until: { roomWireCloses(scene.events, of: scene.stalled).first != nil }),
-          "a stalled member is dropped once a send times out")
+    // 出帧开始后写线程几千帧以内就卡住（只入队，出帧本身很快）；一秒的超时到点就该断开。
+    // 出到断开为止，时间从出帧算起、给到四秒：与出帧快慢无关，五秒的发送超时也满足不了它。
+    let started = Date()
+    _ = roomWireToggleReady(scene.host, count: 200_000, until: { roomWireCloses(scene.events, of: scene.stalled).first != nil })
+    let firstClose = roomWireWait(4, until: { roomWireCloses(scene.events, of: scene.stalled).first != nil })
+    let elapsed = Date().timeIntervalSince(started)
+    check(firstClose && elapsed < 4,
+          "a stalled member is dropped once a send times out, about a second after the stream began (took \(elapsed)s)")
     var timedOut = false
     if case .writeFailed? = roomWireCloses(scene.events, of: scene.stalled).first { timedOut = true }
     check(timedOut, "and it is the send that gives up (got \(roomWireCloses(scene.events, of: scene.stalled)))")
