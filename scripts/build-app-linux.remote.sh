@@ -37,7 +37,9 @@ npm run build 2>&1 | tail -4 || { echo "web build failed"; exit 93; }
 
 echo "== remote: cargo build (debug) =="
 cd "$REMOTE_DIR/app/src-tauri" || exit 94
-DSCORE_FFI_DIR="$(dirname "$SO_PATH")" cargo build 2>&1 | tail -25
+# 与 `tauri build` 一致：带 tauri/custom-protocol 才会把打包后的页面嵌进可执行文件（否则窗口去连开发服务器）。
+# 冒烟会断言页面在严格 CSP 下加载，所以这里必须是嵌入页面的那种构建。
+DSCORE_FFI_DIR="$(dirname "$SO_PATH")" cargo build --features tauri/custom-protocol 2>&1 | tail -25
 APP="$CARGO_TARGET_DIR/debug/matchsticks-driver-station"
 [ -x "$APP" ] || { echo "app binary missing"; exit 95; }
 ldd "$APP" | grep -E 'not found|DSCoreFFI|swiftCore' | head -5

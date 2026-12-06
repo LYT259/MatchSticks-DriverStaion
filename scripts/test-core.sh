@@ -13,7 +13,9 @@
 #   TCP/UDP 与线程，全部绑 127.0.0.1 的临时端口，不占固定端口）、
 #   AI 专用 CLI Phase 1（权限策略 / 租约 / 输入仲裁 / 审计 / 不可信数据、机器人侧 NT4 客户端、只读本机 IPC、
 #   日志导出与只读 CLI；本机 IPC 走隔离的 Unix 域套接字 / 命名管道，NT4 用回环临时端口）、
-#   SocketCompat 薄层回环往返（Linux 用 poll，Windows 用 Winsock select）。
+#   SocketCompat 薄层回环往返（Linux 用 poll，Windows 用 Winsock select）、
+#   Tauri 壳安全对等（ADR-0021；CoreBridge 后端门禁 / 运行态锁 / 停机键 / 生命周期失能 / 看门狗与机器人急停回环；
+#   随 DSCoreTests 一起构建 libDSCoreFFI，回环用例只用隔离端口 UDP 12730/12731、TCP 12732）。
 # 不覆盖：macOS App / SwiftUI / Sparkle / 打包版 E2E（由 test-ui.sh、test-update.sh、test-e2e.sh 承担）。
 #
 # 用法：scripts/test-core.sh [--release]
