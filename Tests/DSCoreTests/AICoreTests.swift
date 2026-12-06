@@ -14,6 +14,7 @@ func runAllAICoreTests() {
     runTest("aiInputArbitrator", aiInputArbitratorTests)
     runTest("aiUntrustedData", aiUntrustedDataTests)
     runTest("aiAuditLog", aiAuditLogTests)
+    runTest("aiAuditLogReopen", aiAuditLogReopenTests)
 }
 
 func aiTempDirectory(_ label: String) -> URL {
@@ -985,7 +986,162 @@ func aiUntrustedDataTests() {
 // MARK: 审计
 
 func aiAuditLogTests() {
-    try? aiAuditLogBody()
+    do {
+        try aiAuditLogBody()
+    } catch {
+        // 测试体中途抛错也算失败。以前这里用 try? 吞掉：重开非空日志一失败，后面一整段断言被静默跳过，
+        // 套件照样报通过（#159 就是这样漏过去的）。
+        check(false, "the audit log test body ran to the end (\(error))")
+    }
+}
+
+/// 建一条悬空符号链接（目标不存在）。建不出来（平台不给权限）时返回 false，调用方据此跳过对应断言。
+private func aiMakeDanglingLink(_ link: URL, to target: URL) -> Bool {
+    try? FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+    return AISafePath.isSymbolicLink(link) && !FileManager.default.fileExists(atPath: target.path)
+}
+
+private func aiIsSymlinkRejection(_ error: Error?) -> Bool {
+    if case .symbolicLinkRejected? = error as? AIAuditLog.Failure { return true }
+    return false
+}
+
+func aiAuditLogReopenTests() {
+    do {
+        try aiAuditLogReopenBody()
+    } catch {
+        check(false, "the audit log reopen test body ran to the end (\(error))")
+    }
+}
+
+/// #159：非空日志关闭后要能重开并接着编号；指向不存在目标的符号链接在三处写入路径上都要被拒绝。
+private func aiAuditLogReopenBody() throws {
+    let root = aiTempDirectory("audit-reopen")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let manager = FileManager.default
+
+    // 重开一个非空的日志并接着写。只写打开的句柄读不了尾部，以前每次重启都报 cannot open。
+    let continuing = root.appendingPathComponent("continuing", isDirectory: true)
+    try manager.createDirectory(at: continuing, withIntermediateDirectories: true)
+    var tick = Date(timeIntervalSince1970: 2_000)
+    guard let first = try? AIAuditLog(directory: continuing, clock: { tick }) else {
+        check(false, "a fresh audit log opens")
+        return
+    }
+    first.append(session: "a", action: "one", decision: .allowed)
+    tick = tick.addingTimeInterval(1)
+    first.append(session: "a", action: "two", decision: .allowed)
+    first.close()
+    do {
+        let second = try AIAuditLog(directory: continuing, clock: { tick })
+        defer { second.close() }
+        tick = tick.addingTimeInterval(1)
+        check(second.append(session: "b", action: "three", decision: .allowed), "a reopened non-empty log accepts the next record")
+        let continued = try second.read(AIAuditLog.Query(newestFirst: false))
+        check(continued.map(\.sequence) == [1, 2, 3], "sequence numbers continue after a reopen (\(continued.map(\.sequence)))")
+        check(continued.map(\.action) == ["one", "two", "three"] && continued.map(\.sessionID) == ["a", "a", "b"],
+              "the records written before the reopen are intact")
+        let onDisk = try Data(contentsOf: second.fileURL)
+        check(try second.exportJSONL(AIAuditLog.Query(newestFirst: false)) == onDisk,
+              "the file on disk holds exactly the exported records, with nothing lost or doubled at the seam")
+    } catch {
+        check(false, "a non-empty audit log reopens (\(error))")
+    }
+    // 第三次重开：序号继续递增，不会从头再来
+    do {
+        let third = try AIAuditLog(directory: continuing, clock: { tick })
+        defer { third.close() }
+        check(third.append(session: "c", action: "four", decision: .allowed), "a second reopen accepts the next record")
+        let records = try third.read(AIAuditLog.Query(newestFirst: false))
+        check(records.map(\.sequence) == [1, 2, 3, 4] && records.map(\.action) == ["one", "two", "three", "four"],
+              "two reopens keep every record and keep the sequence strictly increasing (\(records.map(\.sequence)))")
+    } catch {
+        check(false, "the audit log reopens a second time (\(error))")
+    }
+    // 重开之前最后一条写了一半：续写的序号不与任何一条完整记录重复
+    let torn = root.appendingPathComponent("torn", isDirectory: true)
+    try manager.createDirectory(at: torn, withIntermediateDirectories: true)
+    try Data("{\"seq\":7,\"time\":1,\"session\":\"a\",\"action\":\"x\",\"params\":null,\"decision\":\"allowed\"}\n{\"seq\":8,\"ti".utf8)
+        .write(to: torn.appendingPathComponent(AIAuditLog.fileName))
+    do {
+        let healed = try AIAuditLog(directory: torn)
+        defer { healed.close() }
+        check(healed.append(session: "b", action: "next", decision: .allowed), "a log whose last line is torn still reopens")
+        let healedRecords = try healed.read(AIAuditLog.Query(newestFirst: false))
+        check(healedRecords.last?.sequence == 8 && healedRecords.count == 2,
+              "the record after a torn line takes the sequence the torn line claimed (\(healedRecords.map(\.sequence)))")
+    } catch {
+        check(false, "a log with a torn last line reopens (\(error))")
+    }
+
+    // 悬空的符号链接：FileManager 眼里它「不存在」，先查存在性会把它当成还没有文件，跟着链接去目录外建目标
+    let linkAtLog = root.appendingPathComponent("dangling").appendingPathComponent(AIAuditLog.fileName)
+    let dangling = root.appendingPathComponent("dangling", isDirectory: true)
+    try manager.createDirectory(at: dangling, withIntermediateDirectories: true)
+    let target1 = root.appendingPathComponent("outside-target-1.jsonl")
+    if aiMakeDanglingLink(linkAtLog, to: target1) {
+        do {
+            _ = try AIAuditLog(directory: dangling)
+            check(false, "a dangling symbolic link at the audit file is rejected at open")
+        } catch {
+            check(aiIsSymlinkRejection(error), "a dangling symbolic link at the audit file is rejected as a symbolic link (\(error))")
+        }
+        check(!manager.fileExists(atPath: target1.path), "opening does not follow the dangling link to create its target")
+        check(AISafePath.isSymbolicLink(linkAtLog), "the dangling link itself is left in place")
+    } else {
+        check(true, "a dangling symbolic link cannot be created on this platform; the dangling-link check at the audit file is skipped")
+    }
+
+    // 轮转备份的位置上是一条悬空链接：不轮转，记录照写，链接不被替换，目标不被建出来
+    let rotating = root.appendingPathComponent("rotating-link", isDirectory: true)
+    try manager.createDirectory(at: rotating, withIntermediateDirectories: true)
+    let linkAtRotated = rotating.appendingPathComponent(AIAuditLog.rotatedFileName)
+    let target2 = root.appendingPathComponent("outside-target-2.jsonl")
+    if aiMakeDanglingLink(linkAtRotated, to: target2) {
+        var small = AIAuditLog.Options()
+        small.maximumFileBytes = 600
+        guard let blocked = try? AIAuditLog(directory: rotating, options: small) else {
+            check(false, "an audit log opens next to a dangling link in the rotated slot")
+            return
+        }
+        defer { blocked.close() }
+        var written = 0
+        for index in 0..<40 where blocked.append(session: "s", action: "status", parameters: ["n": .int(Int64(index))], decision: .allowed) {
+            written += 1
+        }
+        check(written == 40, "records keep being written when the rotated slot is a dangling link (\(written) of 40)")
+        check(AISafePath.isSymbolicLink(linkAtRotated), "rotation does not replace a dangling link")
+        check(!manager.fileExists(atPath: target2.path), "rotation does not follow the dangling link")
+        check((try? blocked.read(AIAuditLog.Query(newestFirst: false)))?.count == 40, "no record is lost when rotation is blocked")
+        check(aiIsSymlinkRejection(blocked.lastWriteFailure),
+              "the blocked rotation is reported as a rejected symbolic link (\(String(describing: blocked.lastWriteFailure)))")
+    } else {
+        check(true, "a dangling symbolic link cannot be created on this platform; the dangling-link check at the rotated slot is skipped")
+    }
+
+    // 导出目标是一条悬空链接
+    let source = root.appendingPathComponent("source", isDirectory: true)
+    try manager.createDirectory(at: source, withIntermediateDirectories: true)
+    guard let exported = try? AIAuditLog(directory: source) else {
+        check(false, "an audit log opens for the export check")
+        return
+    }
+    defer { exported.close() }
+    exported.append(session: "s", action: "status", decision: .allowed)
+    let linkAtExport = root.appendingPathComponent("export-dangling.jsonl")
+    let target3 = root.appendingPathComponent("outside-target-3.jsonl")
+    if aiMakeDanglingLink(linkAtExport, to: target3) {
+        do {
+            try exported.export(to: linkAtExport)
+            check(false, "export(to:) refuses a dangling symbolic link as destination")
+        } catch {
+            check(aiIsSymlinkRejection(error), "export(to:) refuses a dangling symbolic link as a symbolic link (\(error))")
+        }
+        check(!manager.fileExists(atPath: target3.path), "export does not follow the dangling link to create its target")
+        check(AISafePath.isSymbolicLink(linkAtExport), "the dangling destination link is left in place")
+    } else {
+        check(true, "a dangling symbolic link cannot be created on this platform; the dangling-link check at the export destination is skipped")
+    }
 }
 
 private func aiAuditLogBody() throws {
@@ -1056,6 +1212,19 @@ private func aiAuditLogBody() throws {
     let parameterBytes = big.first.map { AIJSON.encodeToString($0.parameters).utf8.count } ?? -1
     check(parameterBytes > 0 && parameterBytes <= AIAuditRecord.defaultMaximumParameterBytes,
           "parameters are bounded in the log (\(parameterBytes) bytes)")
+    // 上限管的是换完之后的整个值：包装的键，以及转义之后还会变长的内容，都算在里面（#164）
+    let escapingBlob: AIJSON = ["blob": .string(String(repeating: "\"\\\u{1B}", count: 20_000))]
+    reopened.append(session: "s", action: "big-escaped", parameters: escapingBlob, decision: .allowed)
+    if let escapedDigest = try reopened.read(AIAuditLog.Query(limit: 1)).first {
+        let escapedBytes = AIJSON.encodeToString(escapedDigest.parameters).utf8.count
+        check(escapedBytes <= AIAuditRecord.defaultMaximumParameterBytes,
+              "a digest that grows when it is escaped is still within the limit (\(escapedBytes) bytes)")
+        check(escapedDigest.parameters["truncated"].boolValue == true
+              && escapedDigest.parameters["originalBytes"].intValue == Int64(AIJSON.encodeToString(escapingBlob).utf8.count),
+              "a truncated digest says so and keeps the original size (\(escapedDigest.parameters["originalBytes"].intValue))")
+    } else {
+        check(false, "the escaped digest is read back")
+    }
 
     // 轮转：到量就换文件，磁盘上最多两份
     var tinyOptions = AIAuditLog.Options()
@@ -1100,7 +1269,12 @@ private func aiAuditLogBody() throws {
     #if !os(Windows)
     let alias = root.appendingPathComponent("alias")
     try? FileManager.default.createSymbolicLink(at: alias, withDestinationURL: directory)
-    check(AISafePath.isSymbolicLink(alias) && AISafePath.isDirectory(alias), "a symbolic link is reported as a link")
-    check(AISafePath.canonicalURL(root.appendingPathComponent("alias/x")).path.hasSuffix("/log/x"), "canonicalURL resolves links")
+    check(AISafePath.isSymbolicLink(alias), "a symbolic link is reported as a link")
+    // isDirectory 只认路径本身，不跟随链接：指向目录的链接不算目录。这两条断言以前写成相反的期望，
+    // 而且因为测试体在重开处就断了，从来没有执行到（#159）
+    check(!AISafePath.isDirectory(alias), "a symbolic link to a directory is not reported as a directory")
+    try? Data("x".utf8).write(to: directory.appendingPathComponent("x"))
+    check(AISafePath.canonicalURL(root.appendingPathComponent("alias/x")).path.hasSuffix("/log/x"),
+          "canonicalURL resolves links in front of an existing file")
     #endif
 }
