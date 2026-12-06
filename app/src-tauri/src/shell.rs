@@ -11,15 +11,15 @@ pub const BRIDGE_SCRIPT: &str = include_str!("shell_bridge.js");
 pub enum WindowMode {
     /// 正常运行：可见窗口。
     Normal,
-    /// 冒烟（MDS_SMOKE）：窗口必须可见——隐藏的 WKWebView 不执行脚本，页面加载与 CSP 的断言无从谈起
-    /// （实测：隐藏窗口里连壳层 `eval` 进去的脚本都不跑）。可见窗口按规则放在内建屏上并读回核对，
-    /// 而且在首次显示之前就定位好，不会先在别的屏上闪一下。
+    /// 冒烟（MDS_SMOKE）与 UI 线程存活探针（MDS_PROBE=ui-liveness）：窗口必须可见——隐藏的 WKWebView
+    /// 不执行脚本，页面加载与 CSP 的断言无从谈起（实测：隐藏窗口里连壳层 `eval` 进去的脚本都不跑）。
+    /// 可见窗口按规则放在内建屏上并读回核对，而且在首次显示之前就定位好，不会先在别的屏上闪一下。
     Smoke,
 }
 
 impl WindowMode {
     pub fn from_env() -> Self {
-        if std::env::var("MDS_SMOKE").is_ok() { Self::Smoke } else { Self::Normal }
+        if std::env::var("MDS_SMOKE").is_ok() || std::env::var("MDS_PROBE").is_ok() { Self::Smoke } else { Self::Normal }
     }
 }
 
@@ -41,7 +41,8 @@ pub fn create_main_window(app: &tauri::App, mode: WindowMode) -> tauri::Result<W
     if let Ok((x, y)) = crate::test_screen::target_origin() {
         builder = builder.position(x, y);
     }
-    let window = builder.visible(false).build()?;
+    // 置顶 + 所有桌面可见：别的窗口盖住（或当前在别的桌面）时 WKWebView 不执行页面脚本，页面类检查会凭空失败。
+    let window = builder.visible(false).always_on_top(true).visible_on_all_workspaces(true).build()?;
     let placement = crate::test_screen::place_and_verify(&window)
         .map_err(|error| std::io::Error::other(format!("smoke window placement failed: {error}")))?;
     eprintln!("MDS_SMOKE: {placement}");

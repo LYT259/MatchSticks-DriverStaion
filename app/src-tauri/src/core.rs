@@ -19,9 +19,9 @@ pub struct AppState {
     pub core: Mutex<Option<Core>>,
     /// Team number of the last `core_configure`; the status JSON carries it for the sidebar's "TEAM n".
     pub team: std::sync::atomic::AtomicI32,
-    /// 泵线程是否在 UI 线程上戳心跳。冒烟（MDS_SMOKE）关掉它，由冒烟线程扮演前端：否则真 webview 会一直打点，
-    /// 冒烟就造不出「前端心跳停止」。
-    pub poke_ui: AtomicBool,
+    /// 冒烟（MDS_SMOKE）线程扮演前端 UI 线程时置位：泵线程不再戳 UI 线程。默认 false = 正常路径，泵线程必须戳——
+    /// 否则没有任何人打心跳，看门狗永远触发、永远使能不了（曾经就写成过默认不戳，见 MDS_PROBE=ui-liveness 探针）。
+    pub smoke_plays_frontend: AtomicBool,
     /// 页面报告的 CSP 违规（directive + 被拦来源）。严格 CSP 下界面必须照常工作：冒烟据此断言为空。
     pub csp_violations: Mutex<Vec<String>>,
     /// 页面加载完成的正向证据：(URL, #root 是否已挂载)。
@@ -29,6 +29,11 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// 泵线程此刻是否该在 UI 线程上戳心跳。正常运行恒为 true。
+    pub fn pump_pokes_ui(&self) -> bool {
+        !self.smoke_plays_frontend.load(Ordering::Relaxed)
+    }
+
     /// 进程内唯一的桥接实例。泵、冒烟、全局停机监听、生命周期监视拿的都是同一份：就绪状态必须报给 UI 驱动的那一个。
     /// Errors: -1 lock poisoned, -2 core alloc failed.
     pub fn core(&self) -> Result<Core, i32> {
@@ -167,7 +172,7 @@ pub fn spawn_pump(app: AppHandle) {
                 if let Value::Object(map) = &mut payload {
                     map.insert("team".into(), serde_json::json!(state.team.load(Ordering::Relaxed)));
                 }
-                if state.poke_ui.load(Ordering::Relaxed) {
+                if state.pump_pokes_ui() {
                     poke_ui_thread(&app, &payload);
                 }
                 let _ = app.emit("core://status", payload);
@@ -223,7 +228,7 @@ pub fn spawn_smoke(app: AppHandle) {
     let mode = if mode == "core" { "core" } else { "robot" };
     std::thread::Builder::new().name("ds-core-smoke".into()).spawn(move || {
         let state = app.state::<AppState>();
-        state.poke_ui.store(false, Ordering::Relaxed);
+        state.smoke_plays_frontend.store(true, Ordering::Relaxed);
         let mut failed = 0;
         let mut check = |ok: bool, label: String| {
             eprintln!("MDS_SMOKE: {} {label}", if ok { "PASS" } else { "FAIL" });
@@ -373,14 +378,19 @@ pub fn spawn_smoke(app: AppHandle) {
         // 正向证据二：现注一段没有 nonce 的内联脚本必须被拦——证明 CSP 真的在生效
         // （Tauri 2 经响应头下发 CSP，页面里没有 meta 标签，光看「没有违规」是空洞的）。
         // 上面的后端断言跑得比页面加载快：这里等页面把报告送来（load 之后 1.5s）。
+        eprintln!("MDS_SMOKE: info page wait{}", probe_native::main_window_state(&app));
         let mut loaded = None;
         let started_waiting = Instant::now();
-        while loaded.is_none() && started_waiting.elapsed() < Duration::from_secs(10) {
+        while loaded.is_none() && started_waiting.elapsed() < Duration::from_secs(15) {
             loaded = state.page_loaded.lock().ok().and_then(|guard| guard.clone());
             if loaded.is_none() { std::thread::sleep(Duration::from_millis(100)); }
         }
+        let missing = if loaded.is_some() { String::new() } else {
+            format!("{}（页面脚本没有报回。窗口不在屏上时 WKWebView 不执行脚本：被别的窗口盖住，或当前桌面是全屏应用的空间。让内建屏的普通桌面可见后重跑）",
+                    probe_native::main_window_state(&app))
+        };
         check(loaded.as_ref().is_some_and(|(url, mounted)| *mounted && (url.starts_with("tauri://localhost") || url.starts_with("http://tauri.localhost"))),
-              format!("page loads and mounts under the strict policy: {loaded:?}"));
+              format!("page loads and mounts under the strict policy: {loaded:?}{missing}"));
         let page_violations = state.csp_violations.lock().map(|violations| violations.clone()).unwrap_or_default();
         check(page_violations.is_empty(),
               format!("no CSP violations from the page itself ({}): {}", page_violations.len(), page_violations.join(" | ")));
@@ -402,6 +412,137 @@ pub fn spawn_smoke(app: AppHandle) {
         eprintln!("MDS_SMOKE: {} (mode {mode})", if failed == 0 { "ALL PASS".to_string() } else { format!("{failed} FAILED") });
         std::process::exit(if failed == 0 { 0 } else { 1 });
     }).ok();
+}
+
+/// 诊断探针（`MDS_PROBE=ui-liveness`）：量「窗口不可见 / 不在前台 / 被遮挡时 UI 线程心跳还在不在」。
+///
+/// 正常运行路径（泵线程戳 UI 线程，没有别人打点），不连机器人（回环探针豁免）。依次把主窗口置于各种状态，
+/// 每种状态采样 3 秒，打印看门狗触发的样本数，以及窗口当时真实的可见 / 关键 / 应用活跃状态。末尾的阳性对照让泵
+/// 停止戳，看门狗必须触发——每份日志都自证这套量具是灵的。结果写进 ADR-0020 的已知边界；任何人都可以在自己的
+/// 机器上重跑。某种状态下 `tripped` 不是 0，就说明那种状态下前端心跳会停、机器人会被失能。
+///
+/// 「应用不在前台」用的是系统自然产生的状态：从终端直接启动时应用不会被激活（基线打印 `app active=false`）。
+/// 进程没法可靠地让自己退出前台（macOS 14+ 的协同激活策略下 `deactivate` 可以被忽略），所以遮挡阶段排在任何
+/// `set_focus()` 之前量。
+pub fn spawn_ui_liveness_probe(app: AppHandle) {
+    if std::env::var("MDS_PROBE").as_deref() != Ok("ui-liveness") {
+        return;
+    }
+    std::thread::Builder::new().name("ds-ui-liveness-probe".into()).spawn(move || {
+        use tauri::{PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+        let state = app.state::<AppState>();
+        let Some(core) = state.core().ok() else { return };
+        let _ = core.set_probe_session(true);
+        let _ = core.configure(0, Some("127.0.0.1"), 0);
+        let _ = core.start();
+        let window = app.get_webview_window("main");
+        let sample = |label: &str, setup: &dyn Fn()| {
+            setup();
+            std::thread::sleep(Duration::from_millis(400));
+            let mut tripped = 0;
+            let mut samples = 0;
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(3) {
+                if let Some(status) = core.status() {
+                    samples += 1;
+                    if status["watchdogTripped"].as_bool() == Some(true) { tripped += 1; }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            eprintln!("MDS_PROBE: {label}: watchdog tripped in {tripped}/{samples} samples{}",
+                      probe_native::main_window_state(&app));
+        };
+        sample("visible (baseline)", &|| {});
+        if let Some(window) = window.as_ref() {
+            // 遮挡物是本进程里一个不透明的空白窗口（不注入壳层脚本，不会打点）：不借用别的应用，也不动它的窗口。
+            let cover = (|| -> Option<WebviewWindow> {
+                let (PhysicalPosition { x, y }, PhysicalSize { width, height }) =
+                    (window.outer_position().ok()?, window.outer_size().ok()?);
+                let scale = window.scale_factor().ok()?;
+                let url: tauri::Url = "about:blank".parse().ok()?;
+                Some(WebviewWindowBuilder::new(&app, "probe-cover", WebviewUrl::External(url))
+                    .title("MDS probe cover")
+                    .decorations(false)
+                    .resizable(false)
+                    .focused(false)
+                    .skip_taskbar(true)
+                    .visible(false)
+                    .always_on_top(true) // 主窗口在探针/冒烟模式下置顶：遮挡窗必须更高才能真盖住
+                    .position(x as f64 / scale - 2.0, y as f64 / scale - 2.0)
+                    .inner_size(width as f64 / scale + 4.0, height as f64 / scale + 4.0)
+                    .build()
+                    .ok()?)
+            })();
+            sample("covered by an opaque window", &|| {
+                if let Some(cover) = cover.as_ref() { let _ = cover.show(); }
+            });
+            sample("cover removed", &|| {
+                if let Some(cover) = cover.as_ref() { let _ = cover.close(); }
+            });
+            sample("hidden (window.hide)", &|| { let _ = window.hide(); });
+            sample("shown again", &|| { let _ = window.show(); let _ = window.set_focus(); });
+            sample("minimized", &|| { let _ = window.minimize(); });
+            sample("restored", &|| { let _ = window.unminimize(); let _ = window.show(); let _ = window.set_focus(); });
+        }
+        // 阳性对照：泵停止戳 = 没有任何人打心跳，看门狗必须触发。
+        sample("control: UI pokes suppressed (watchdog must trip)", &|| {
+            state.smoke_plays_frontend.store(true, Ordering::Relaxed);
+        });
+        let _ = core.stop();
+        let _ = std::process::exit(0);
+    }).ok();
+}
+
+/// 探针与冒烟用的原生状态读取，派发到主线程（AppKit 的主线程检查会拦别的线程），macOS 之外为空实现。
+mod probe_native {
+    type Object = *mut std::ffi::c_void;
+    type Selector = *const std::ffi::c_void;
+
+    #[cfg(target_os = "macos")]
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {
+        static NSApp: Object;
+        fn objc_msgSend(receiver: Object, selector: Selector) -> i64;
+        fn sel_registerName(name: *const std::ffi::c_char) -> Selector;
+    }
+
+    /// 无参消息（返回标量：位掩码或 BOOL）。只能在主线程上调。
+    #[cfg(target_os = "macos")]
+    unsafe fn send(receiver: Object, name: &str) -> i64 {
+        let name = std::ffi::CString::new(name).expect("selector without NUL");
+        objc_msgSend(receiver, sel_registerName(name.as_ptr()))
+    }
+
+    /// 只能在主线程上调。
+    #[cfg(target_os = "macos")]
+    fn window_state(window: Option<Object>) -> String {
+        let Some(window) = window.filter(|window| !window.is_null()) else { return String::new() };
+        // SAFETY: 三个都是无参的消息；地址来自 Tauri 的 ns_window()，主窗口存活期间有效。
+        let (visible, key, active) = unsafe {
+            (send(window, "occlusionState") & 0b10 != 0, send(window, "isKeyWindow") != 0, send(NSApp, "isActive") != 0)
+        };
+        format!(" [window visible={visible} key={key} app active={active}]")
+    }
+
+    /// 主窗口此刻的状态：WindowServer 是否认为它可见（NSWindowOcclusionStateVisible）、是否关键窗口、应用是否活跃。
+    /// 取句柄和读状态都在主线程上做；主线程卡死就读不到——如实标注，不干等。
+    #[cfg(target_os = "macos")]
+    pub fn main_window_state(app: &tauri::AppHandle) -> String {
+        use tauri::Manager;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task_app = app.clone();
+        let sent = app.run_on_main_thread(move || {
+            let native = task_app.get_webview_window("main").and_then(|window| window.ns_window().ok());
+            let _ = tx.send(window_state(native));
+        });
+        let state = sent.ok().and_then(|_| rx.recv_timeout(std::time::Duration::from_secs(1)).ok());
+        state.unwrap_or_else(|| " [window state unavailable: the main thread did not answer within 1s]".to_string())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn main_window_state(_app: &tauri::AppHandle) -> String {
+        String::new()
+    }
 }
 
 /// Pixel-parity capture mode (`MDS_REFERENCE=<outDir>`): borderless window pinned at the target display

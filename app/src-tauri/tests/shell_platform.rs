@@ -223,3 +223,28 @@ fn wait_helper_times_out() {
     assert!(!wait_until(Duration::from_millis(30), || false));
     assert!(wait_until(Duration::from_secs(1), || true));
 }
+
+// MARK: 泵线程的 UI 线程戳必须默认开启
+
+#[test]
+fn pump_pokes_the_ui_thread_by_default() {
+    use matchsticks_driver_station_lib::core::AppState;
+    let state = AppState::default();
+    assert!(state.pump_pokes_ui(), "正常运行时泵线程必须在 UI 线程上戳心跳：没有别的人会打点，看门狗会永远触发");
+    state.smoke_plays_frontend.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!state.pump_pokes_ui(), "冒烟线程扮演前端时泵线程让位，否则造不出「前端心跳停止」");
+    state.smoke_plays_frontend.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(state.pump_pokes_ui());
+}
+
+#[test]
+fn pump_reads_the_poke_decision_from_the_default_on_switch() {
+    // 源码守卫：泵线程里的戳必须经 pump_pokes_ui()（默认 true），不得再读别的开关。
+    let core = read("src/core.rs");
+    let start = core.find("pub fn spawn_pump").expect("spawn_pump");
+    let end = core[start..].find("pub fn spawn_smoke").expect("spawn_smoke");
+    let pump = &core[start..start + end];
+    assert!(pump.contains("if state.pump_pokes_ui() {"), "泵线程须经 pump_pokes_ui() 决定是否戳：\n{pump}");
+    // poke_ui_thread 是执行戳的函数名；这里禁的是读/写那个默认关闭的旧字段。
+    assert!(!pump.contains("poke_ui."), "不得读/写已废弃的 poke_ui 字段（它默认关闭，曾让正常路径完全不戳）");
+}

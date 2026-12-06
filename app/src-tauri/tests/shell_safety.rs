@@ -189,3 +189,17 @@ fn pump_pokes_the_ui_thread_with_the_driving_state() {
         assert!(body.contains(field), "戳给 UI 线程的状态缺 `{field}`");
     }
 }
+
+// MARK: 窗口关闭 → 失能只认主窗口
+
+#[test]
+fn window_close_disable_only_listens_to_the_main_window() {
+    // 关窗失能是生命周期边界；辅助窗口（诊断遮挡窗等）开关不代表驾驶界面没了，不能误触发。
+    let lib = read("src/lib.rs");
+    let start = lib.find(".on_window_event(").expect("on_window_event handler");
+    let handler = &lib[start..start + lib[start..].find(".setup(").expect("setup")];
+    let filter = handler.find("if window.label() != \"main\" {").expect("handler filters on the main label");
+    let disable = handler.find("lifecycle_disable(Lifecycle::WINDOW_CLOSED)").expect("window-closed disable");
+    assert!(filter < disable, "主窗口过滤必须挡在失能之前");
+    assert!(handler.contains("CloseRequested") && handler.contains("Destroyed"));
+}

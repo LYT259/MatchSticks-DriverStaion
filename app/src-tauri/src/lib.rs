@@ -39,6 +39,10 @@ pub fn run() {
             core::core_practice_presets,
         ])
         .on_window_event(|window, event| {
+            // 只认主窗口：别的窗口（诊断遮挡窗等）开关不代表驾驶界面没了。
+            if window.label() != "main" {
+                return;
+            }
             match event {
                 // 关窗 = 生命周期边界：界面不在了，输出不能保持使能（macOS 上进程可以继续驻留）
                 tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
@@ -59,6 +63,7 @@ pub fn run() {
             lifecycle::install(app.handle(), &window, &core);
             core::spawn_pump(app.handle().clone());
             core::spawn_smoke(app.handle().clone());
+            core::spawn_ui_liveness_probe(app.handle().clone());
             core::spawn_reference(app.handle().clone());
             Ok(())
         })
