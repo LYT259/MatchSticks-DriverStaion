@@ -404,6 +404,9 @@ mod platform {
     use x11rb::protocol::xinput;
     use x11rb::protocol::Event;
     use x11rb::rust_connection::RustConnection;
+    // x11rb 把扩展请求放在两个同名的 ConnectionExt trait 里，方法名带扩展前缀；不导入就调不到
+    use x11rb::protocol::xinput::ConnectionExt as _; // xinput_xi_query_version / xinput_xi_select_events
+    use x11rb::protocol::xproto::ConnectionExt as _; // get_keyboard_mapping
 
     /// XIAllMasterDevices 之外的「所有设备」： XIAllMasterDevices = 1 不含从设备，原始事件来自从设备
     const XI_ALL_DEVICES: xinput::DeviceId = 0;
@@ -440,9 +443,9 @@ mod platform {
     fn listen(readiness: &Readiness) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let (conn, screen) = x11rb::connect(None)?;
         let root = conn.setup().roots.get(screen).map(|setup| setup.root).ok_or("no default screen")?;
-        conn.xi_query_version(2, 0)?.reply()?;
+        conn.xinput_xi_query_version(2, 0)?.reply()?;
         // root 窗口上被动接收原始按键：不抓键（XGrabKey 会吞键），不影响任何客户端
-        conn.xi_select_events(root, &[xinput::EventMask {
+        conn.xinput_xi_select_events(root, &[xinput::EventMask {
             deviceid: XI_ALL_DEVICES,
             mask: vec![xinput::XIEventMask::RAW_KEY_PRESS],
         }])?.check()?;

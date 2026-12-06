@@ -394,8 +394,10 @@ mod platform {
     }
 
     fn handle_session_properties(message: &Message) -> Option<i32> {
+        // body() 按值返回：先绑定到局部变量，反序列化出的 Value 才有地方借
+        let body = message.body();
         let (_, changed, _): (String, HashMap<String, zbus::zvariant::Value>, Vec<String>) =
-            message.body().deserialize().ok()?;
+            body.deserialize().ok()?;
         login1_property_reason(&changed)
     }
 
