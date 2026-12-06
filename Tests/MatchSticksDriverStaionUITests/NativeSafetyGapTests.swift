@@ -250,7 +250,9 @@ func nativeSafetyGapFirstEstopTests(_ check: @MainActor (@autoclosure () -> Bool
         typealias PressIMP = @convention(c) (AnyObject, Selector) -> Bool
         return unsafeBitCast(element.method(for: selector), to: PressIMP.self)(element, selector)
     }
-    /// AX 帧是「主屏左上角为原点、y 向下」的全局坐标；NSWindow 用「左下角为原点」。
+    /// 节点的 accessibilityFrame 实测与 NSWindow.frame 同一坐标系（AppKit 屏幕坐标，原点在左下角，
+    /// y 向上）。本测试的窗口停在屏幕原点，所以按屏幕坐标换算；不要按「左上角原点、y 向下」翻转，
+    /// 那会把点击点算到窗口外面。
     func axCenter(in element: AnyObject, window: NSWindow) -> CGPoint {
         let selector = NSSelectorFromString("accessibilityFrame")
         typealias FrameIMP = @convention(c) (AnyObject, Selector) -> CGRect
@@ -258,33 +260,33 @@ func nativeSafetyGapFirstEstopTests(_ check: @MainActor (@autoclosure () -> Bool
         if element.responds(to: selector) {
             frame = unsafeBitCast(element.method(for: selector), to: FrameIMP.self)(element, selector)
         }
-        let screenTop = NSScreen.screens.first?.frame.maxY ?? 0
-        return CGPoint(x: frame.midX - window.frame.minX, y: screenTop - frame.midY - window.frame.minY)
+        return CGPoint(x: frame.midX - window.frame.minX, y: frame.midY - window.frame.minY)
     }
     func settle(_ seconds: TimeInterval = 0.3) {
         RunLoop.main.run(until: Date().addingTimeInterval(seconds))
     }
-    func press(_ element: AnyObject?, in window: NSWindow, _ name: String) {
+    /// 返回实际走的路径：ax = 辅助功能按压成功；mouse = 回落到真实鼠标点击；none = 没点成。
+    /// 不响应交互的格子（辅助功能标成点不动）不走 ax，只用真实鼠标，和用户操作一致。
+    @discardableResult
+    func press(_ element: AnyObject?, in window: NSWindow, _ name: String, mouseOnly: Bool = false) -> String {
         guard let element else {
             check(false, "FIRST：界面上找不到\(name)")
-            return
+            return "none"
         }
-        if axPress(element) { settle(0.15); return }
+        if !mouseOnly, axPress(element) { settle(0.15); return "ax" }
         let point = axCenter(in: element, window: window)
         let timestamp = ProcessInfo.processInfo.systemUptime
-        guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
-                                            timestamp: timestamp, windowNumber: window.windowNumber, context: nil,
-                                            eventNumber: 0, clickCount: 1, pressure: 1),
-              let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
-                                          timestamp: timestamp, windowNumber: window.windowNumber, context: nil,
-                                          eventNumber: 1, clickCount: 1, pressure: 0) else { return }
-        window.makeKey()
-        NSApp.postEvent(up, atStart: true)
-        NSApp.sendEvent(down)
-        if let pending = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) {
-            NSApp.sendEvent(pending)
+        // 直接送进窗口（和 RenderStage.click 同一做法）：经 NSApp.sendEvent 时，非激活应用的
+        // 第一下会被当成激活点击吃掉，格子收不到。
+        for (type, pressure) in [(NSEvent.EventType.leftMouseDown, Float(1)), (.leftMouseUp, Float(0))] {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                 timestamp: timestamp, windowNumber: window.windowNumber,
+                                                 context: nil, eventNumber: 0, clickCount: 1, pressure: pressure)
+            else { continue }
+            window.sendEvent(event)
         }
         settle(0.15)
+        return "mouse"
     }
 
     NSApplication.shared.finishLaunching()
@@ -306,10 +308,11 @@ func nativeSafetyGapFirstEstopTests(_ check: @MainActor (@autoclosure () -> Bool
     var pulses: [RequestWord] = []
     model.requestPulseSenderForTest = { pulses.append($0) }
 
+    // 1280×200：FIRST Driver Station 外观的实际窗口尺寸，和 FIRSTDriverStationTests 的舞台一致。
     let host = NSHostingView(rootView: FIRSTDriverStationView(model: model, flow: DriverStationWindowFlow(),
                                                                refresh: RobotRefreshFlow())
-        .frame(width: 1250, height: 200))
-    host.frame = NSRect(x: 0, y: 0, width: 1250, height: 200)
+        .frame(width: 1280, height: 200))
+    host.frame = NSRect(x: 0, y: 0, width: 1280, height: 200)
     let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
     window.appearance = NSAppearance(named: .darkAqua)
@@ -377,10 +380,12 @@ func nativeSafetyGapFirstEstopTests(_ check: @MainActor (@autoclosure () -> Bool
     settle()
     let before = model.dsEvents.count
     let matchButton = findNode(in: host) { label($0) == "Match" }
-    press(matchButton, in: window, "Match 格")
+    let matchPath = press(matchButton, in: window, "Match 格", mouseOnly: true)
+    // 日志行带时间戳前缀，所以按后缀比。
+    let matchLogged = model.dsEvents.count > before ? model.dsEvents[before...].map(\.text).joined(separator: " | ") : ""
     check(!model.practiceActive && !model.practiceTimerScheduledForTest && model.dsEvents.count == before + 1
-              && model.dsEvents.last?.text == tr("拒绝开始练习：%@", tr("先在「连接」页配置机器人。")),
-          "FIRST：未连接时点 Match 不进入 Practice，并记下拒绝原因")
+              && model.dsEvents.last?.text.hasSuffix(tr("拒绝开始练习：%@", tr("先在「连接」页配置机器人。"))) == true,
+          "FIRST：未连接时点 Match 不进入 Practice，并记下拒绝原因（路径 \(matchPath)：\(matchLogged)）")
     let matchHelp = matchButton.flatMap { axAttribute($0, "accessibilityHelp") as? String }
     check(matchHelp == tr("先在「连接」页配置机器人。"), "FIRST：Match 格的提示就是拒绝原因（\(matchHelp ?? "nil")）")
     model.aStop()

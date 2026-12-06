@@ -210,7 +210,7 @@ func firstDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     gated.dsEvents = []
     matchStage.click(x: 834, y: 189)
     check(!gated.practiceActive && gated.dsEvents.count == 1
-              && gated.dsEvents.last?.text == tr("拒绝开始练习：%@", tr("先在「连接」页配置机器人。")),
+              && gated.dsEvents.last?.text.hasSuffix(tr("拒绝开始练习：%@", tr("先在「连接」页配置机器人。"))) == true,
           "the Match tile refuses to start a practice without a robot and logs the connection reason")
     matchStage.close()
 
