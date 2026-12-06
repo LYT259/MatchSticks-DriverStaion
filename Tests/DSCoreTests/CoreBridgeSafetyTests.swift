@@ -399,7 +399,7 @@ private func coreBridgePracticeTests() {
     bridge.setGlobalStopState(.ready)
     check(status(bridge).canStartPractice, "就绪：canStartPractice")
     check(bridge.practiceStart(json: practiceJSON), "就绪：开始 Practice")
-    var s = status(bridge)
+    let s = status(bridge)
     check(s.practice.active && s.practice.phase == "delayBeforeAuto", "开始后处于 Auto 前延迟")
     check(s.configLocked, "Practice 进行中：运行态配置锁")
     check(!bridge.practiceStart(json: practiceJSON), "Practice 进行中：拒绝再次开始")

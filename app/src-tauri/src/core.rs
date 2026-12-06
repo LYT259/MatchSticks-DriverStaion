@@ -259,6 +259,23 @@ pub fn spawn_smoke(app: AppHandle) {
             }
             s
         };
+        // 等条件成立并连续保持 `hold` 秒，返回最后一次状态与是否等到。启动瞬间泵线程可能在冒烟线程关掉「戳」之前
+        // 恰好戳出一两次真实心跳，页面加载完才执行：那会让看门狗先恢复、再重新触发。负载高的慢机器上这一下可能
+        // 落在几秒之后，所以看的是「触发后保持住」，不是「某一拍读到触发」（实体 Linux 上实测到过一次后者被晃掉）。
+        let settle_stable = |secs: f64, hold: f64, until: &dyn Fn(&Value) -> bool| -> (Value, bool) {
+            let started = Instant::now();
+            let mut held_since: Option<Instant> = None;
+            let mut s = Value::Null;
+            while Instant::now() - started < Duration::from_secs_f64(secs) {
+                s = core.status().unwrap_or(Value::Null);
+                held_since = if until(&s) { Some(held_since.unwrap_or_else(Instant::now)) } else { None };
+                if held_since.is_some_and(|since| Instant::now() - since >= Duration::from_secs_f64(hold)) {
+                    return (s, true);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            (s, false)
+        };
         // 冒烟线程在这里扮演前端 UI 线程。
         let beat = |secs: f64, until: &dyn Fn(&Value) -> bool| -> Value {
             let mut s = Value::Null;
@@ -277,8 +294,8 @@ pub fn spawn_smoke(app: AppHandle) {
         let mut status = settle(8.0, &|s| s["commState"] == "connected" || (mode == "core" && s["commState"] == "searching"));
         let connected = status["commState"] == "connected";
         check(connected || mode == "core", format!("connected host={}", status["host"]));
-        status = settle(4.0, &|s| s["watchdogTripped"] == true);
-        check(status["watchdogTripped"] == true, "watchdog trips without front-end heartbeats".into());
+        let (_, tripped_and_held) = settle_stable(10.0, 0.5, &|s| s["watchdogTripped"] == true);
+        check(tripped_and_held, "watchdog trips without front-end heartbeats and stays tripped for 0.5 s".into());
         check(core.set_control(true, false, 0, 0) == 0, "enable command".into());
         // 拒绝原因与 SafetyGate 同优先级：未连接排在看门狗之前
         let expected = if connected { "watchdogUnhealthy" } else { "notConnected" };
