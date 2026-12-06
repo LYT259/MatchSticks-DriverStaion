@@ -606,6 +606,8 @@ func aiCLIProcessTests() {
         process.environment = environment
         let out = Pipe()
         let err = Pipe()
+        // 标准输入显式接空设备：Windows 上默认把测试进程自己的 stdin 句柄交给子进程，持续集成里那个句柄未必可用
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = out
         process.standardError = err
         do {
