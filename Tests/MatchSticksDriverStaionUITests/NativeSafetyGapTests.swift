@@ -334,46 +334,55 @@ func nativeSafetyGapFirstEstopTests(_ check: @MainActor (@autoclosure () -> Bool
         } while Date() < deadline
         return false
     }
-    // 急停方块：修复前锁定态的标签变成「复位急停（请求重启程序）」——同一个方块点第二下就复位了。
-    func estopSquare() -> AnyObject? {
+    // 这一页没有鼠标急停键（官方界面的急停是空格键）：大红键已使能时失能、未使能时请求使能，
+    // 锁存时只是状态。急停由模型直接触发（界面上走全局空格键或 Mini 标题栏），再真点大红键，
+    // 确认它既不复位也不使能，页面上也找不到任何复位控件。
+    func bigKey() -> AnyObject? {
         settle()
         return findNode(in: host) {
-            label($0) == tr("急停") || label($0) == tr("复位急停（请求重启程序）")
+            let text = label($0) ?? ""
+            return (text == "E-Stopped" || text == "Disabled" || text == "Enabled")
+                && $0.responds(to: NSSelectorFromString("accessibilityPerformPress"))
         }
-    }
-    func resetControl() -> AnyObject? {
-        findNode(in: host) { label($0) == tr("复位急停") }
     }
 
     check(stateBoxReads("Disabled"), "FIRST：失能时状态框读 Disabled")
-    press(estopSquare(), in: window, "急停方块")
-    check(model.estopEngaged && model.latestPublishedSnapshotEstop, "FIRST：点急停方块进入急停锁存")
+    model.triggerEstop()
+    settle()
+    check(model.estopEngaged && model.latestPublishedSnapshotEstop, "FIRST：急停锁存建立")
     check(stateBoxReads("E-Stopped"), "FIRST：本地急停锁存时状态框读 E-Stopped")
-    press(estopSquare(), in: window, "急停方块")
-    check(model.estopEngaged, "FIRST：锁定态再点急停方块不复位")
-    check(pulses.isEmpty, "FIRST：再点急停方块不发出重启程序请求")
-    check(resetControl() != nil, "FIRST：锁定态有独立的复位控件")
-    press(resetControl(), in: window, "复位急停控件")
-    check(!model.estopEngaged && !model.latestPublishedSnapshotEstop, "FIRST：独立复位控件解除本地锁存")
-    check(pulses.count == 1 && pulses.first?.restartCode == true && pulses.first?.rebootRoboRIO == false,
-          "FIRST：复位发出一次重启 robot code 请求")
+    check(bigKey().flatMap { label($0) } == "E-Stopped", "FIRST：锁定态大红键的读数是 E-Stopped")
+    press(bigKey(), in: window, "大红键")
+    check(model.estopEngaged, "FIRST：锁定态点大红键不复位")
+    check(!model.enabled && pulses.isEmpty, "FIRST：锁定态点大红键不使能，也不发重启程序请求")
+    check(findNode(in: host) { (label($0) ?? "").contains(tr("复位急停")) } == nil,
+          "FIRST：主页面没有复位急停的控件")
 
-    // 机器人回传的急停：状态框同样读 E-Stopped
+    // 机器人回传的急停：状态框同样读 E-Stopped，大红键点下去不使能。
+    model.resetEstop()
+    settle()
+    check(!model.estopEngaged, "FIRST：模型复位后锁存解除（复位入口在标题栏，不在这一页）")
+    pulses.removeAll()
     model.robotStatus.estop = true
     settle()
     check(stateBoxReads("E-Stopped"), "FIRST：机器人回传急停时状态框读 E-Stopped")
+    check(bigKey().flatMap { label($0) } == "E-Stopped", "FIRST：机器人回传急停时大红键的读数是 E-Stopped")
+    press(bigKey(), in: window, "大红键")
+    check(!model.enabled, "FIRST：机器人回传急停时点大红键不使能")
     model.robotStatus.estop = false
 
-    // Match 按钮：未连接时按钮禁用（点下去什么都不发生），提示文字就是真实拒绝原因
+    // Match 格：未连接时点下去进不了 Practice，拒绝原因记进日志，提示文字就是同一条原因。
+    // 格子不靠 .disabled 压暗（底色要是官方的灰），拒绝发生在模型里。
     model.commState = .idle
     settle()
     let before = model.dsEvents.count
     let matchButton = findNode(in: host) { label($0) == "Match" }
-    press(matchButton, in: window, "Match 按钮")
-    check(!model.practiceActive && !model.practiceTimerScheduledForTest && model.dsEvents.count == before,
-          "FIRST：未连接时点 Match 不进入 Practice")
+    press(matchButton, in: window, "Match 格")
+    check(!model.practiceActive && !model.practiceTimerScheduledForTest && model.dsEvents.count == before + 1
+              && model.dsEvents.last?.text == tr("拒绝开始练习：%@", tr("先在「连接」页配置机器人。")),
+          "FIRST：未连接时点 Match 不进入 Practice，并记下拒绝原因")
     let matchHelp = matchButton.flatMap { axAttribute($0, "accessibilityHelp") as? String }
-    check(matchHelp == tr("先在「连接」页配置机器人。"), "FIRST：Match 按钮的提示就是拒绝原因（\(matchHelp ?? "nil")）")
+    check(matchHelp == tr("先在「连接」页配置机器人。"), "FIRST：Match 格的提示就是拒绝原因（\(matchHelp ?? "nil")）")
     model.aStop()
 }
 

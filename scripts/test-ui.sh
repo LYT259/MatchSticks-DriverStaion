@@ -146,6 +146,8 @@ swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
   Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSGamepadPage.swift \
   Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSSettingsPage.swift \
   Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSLogPage.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSCameraPage.swift \
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSReportingPage.swift \
   Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDriverStationView.swift \
   Sources/MatchSticksDriverStaion/MiniFloatingWindow.swift \
   Sources/MatchSticksDriverStaion/WindowChromeAccessory.swift \

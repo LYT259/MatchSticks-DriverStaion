@@ -2,33 +2,44 @@ import SwiftUI
 
 // MARK: - FIRST Driver Station 界面的图标与共用控件
 //
-// 官方界面用一套线框图标。SF Symbols 里有形状接近的直接用（统一白色、中等线宽）；
-// 差得远的三枚（机器人头、八角叉、省略号框）按截图自己画。
+// 官方界面用一套实心线框图标。图标素材不能从官方程序里搬：SF Symbols 里有形状接近的直接用，
+// 差得远的（机器人手臂、图表折线）按截图自己画。
 
 enum FIRSTDSIcon {
-    case opModes, gamepad, settings, log       // 左侧图标栏
-    case chart, list, display, alerts          // 右侧图标栏
-    case radio, robot, joysticks, transfer     // 状态灯卡片
-    case refresh, estop, stopwatch
+    case opModes, gamepad, settings, reporting       // 左侧图标栏
+    case graph, logs, displayAlerts, camera          // 右侧图标栏
+    case radioPing, robotPing, connection, robotCode // 中间状态灯列
+    case stopwatch, team, stop, popOut, refresh, clear
+    case collapse, expand, leftArrow, rightArrow, moveUp, moveDown, rename
 
     /// 用 SF Symbols 的图标名；nil = 自己画。
     var symbol: String? {
         switch self {
-        case .opModes: return "checklist"
+        case .opModes: return nil
         case .gamepad: return "gamecontroller"
-        case .settings: return "gear"
-        case .log: return "list.clipboard"
-        case .chart: return "chart.xyaxis.line"
-        case .list: return "list.bullet"
-        case .display: return "tv"
-        case .alerts: return "exclamationmark.triangle"
-        case .radio: return "antenna.radiowaves.left.and.right"
-        case .joysticks: return nil
-        case .transfer: return "arrow.up.arrow.down"
-        case .refresh: return "arrow.triangle.2.circlepath"
-        case .estop: return nil
+        case .settings: return "gearshape"
+        case .reporting: return "ladybug"
+        case .graph: return nil
+        case .logs: return "list.bullet.rectangle"
+        case .displayAlerts: return "waveform.path.ecg.rectangle"
+        case .camera: return "video"
+        case .radioPing: return "antenna.radiowaves.left.and.right"
+        case .robotPing: return nil
+        case .connection: return "arrow.up.arrow.down"
+        case .robotCode: return "chevron.left.forwardslash.chevron.right"
         case .stopwatch: return "stopwatch"
-        case .robot: return nil
+        case .team: return "person.3.fill"
+        case .stop: return "stop.circle"
+        case .popOut: return "arrow.up.forward.app"
+        case .refresh: return "arrow.clockwise"
+        case .clear: return "trash"
+        case .collapse: return "chevron.left"
+        case .expand: return "chevron.right"
+        case .leftArrow: return "arrow.left"
+        case .rightArrow: return "arrow.right"
+        case .moveUp: return "arrow.up"
+        case .moveDown: return "arrow.down"
+        case .rename: return "pencil.and.list.clipboard"
         }
     }
 }
@@ -42,18 +53,18 @@ struct FIRSTDSIconView: View {
     var body: some View {
         Group {
             switch icon {
-            case .robot:
-                RobotHeadShape()
-                    .stroke(tint, style: StrokeStyle(lineWidth: size / 15, lineCap: .round, lineJoin: .round))
-            case .estop:
-                OctagonCrossShape()
+            case .opModes:
+                RocketShape()
+                    .stroke(tint, style: StrokeStyle(lineWidth: size / 12, lineCap: .round, lineJoin: .round))
+            case .robotPing:
+                RobotArmShape()
                     .stroke(tint, style: StrokeStyle(lineWidth: size / 13, lineCap: .round, lineJoin: .round))
-            case .joysticks:
-                EllipsisBoxShape()
-                    .stroke(tint, style: StrokeStyle(lineWidth: size / 13, lineCap: .round, lineJoin: .round))
+            case .graph:
+                ZigzagShape()
+                    .stroke(tint, style: StrokeStyle(lineWidth: size / 12, lineCap: .round, lineJoin: .round))
             default:
                 Image(systemName: icon.symbol ?? "questionmark")
-                    .font(.system(size: size * 0.92, weight: .medium))
+                    .font(.system(size: size * 0.95, weight: .light))
                     .symbolRenderingMode(.monochrome)
             }
         }
@@ -65,68 +76,72 @@ struct FIRSTDSIconView: View {
 
 // MARK: 自绘图标
 
-/// 机器人头：圆角方脸、两眼、头顶折角天线、两侧短耳（官方「Robot Code」状态灯的图标）。
-struct RobotHeadShape: Shape {
+/// 机器人手臂：左下底座、两段臂、末端夹爪（官方「Robot Ping」状态灯的图标）。
+struct RobotArmShape: Shape {
     func path(in rect: CGRect) -> Path {
         let w = rect.width, h = rect.height
         var p = Path()
-        let head = CGRect(x: rect.minX + w * 0.17, y: rect.minY + h * 0.30, width: w * 0.66, height: h * 0.60)
-        p.addRoundedRect(in: head, cornerSize: CGSize(width: w * 0.10, height: w * 0.10))
-        // 天线：从脸顶偏左向上，再折向右上。
-        p.move(to: CGPoint(x: rect.minX + w * 0.42, y: head.minY))
-        p.addLine(to: CGPoint(x: rect.minX + w * 0.42, y: rect.minY + h * 0.12))
-        p.addLine(to: CGPoint(x: rect.minX + w * 0.66, y: rect.minY + h * 0.12))
-        // 两眼
-        for eyeX in [0.36, 0.64] {
-            p.move(to: CGPoint(x: rect.minX + w * eyeX, y: rect.minY + h * 0.50))
-            p.addLine(to: CGPoint(x: rect.minX + w * eyeX, y: rect.minY + h * 0.68))
-        }
-        // 两耳
-        let earY = rect.minY + h * 0.52
-        p.move(to: CGPoint(x: rect.minX + w * 0.04, y: earY))
-        p.addLine(to: CGPoint(x: head.minX, y: earY))
-        p.move(to: CGPoint(x: head.maxX, y: earY))
-        p.addLine(to: CGPoint(x: rect.maxX - w * 0.04, y: earY))
+        let base = CGRect(x: rect.minX + w * 0.10, y: rect.minY + h * 0.78, width: w * 0.30, height: h * 0.14)
+        p.addRoundedRect(in: base, cornerSize: CGSize(width: w * 0.03, height: h * 0.03))
+        let joint = CGPoint(x: rect.minX + w * 0.22, y: rect.minY + h * 0.76)
+        let elbow = CGPoint(x: rect.minX + w * 0.40, y: rect.minY + h * 0.30)
+        let wrist = CGPoint(x: rect.minX + w * 0.70, y: rect.minY + h * 0.22)
+        p.move(to: joint)
+        p.addLine(to: elbow)
+        p.addLine(to: wrist)
+        // 夹爪：两片短弧。
+        p.move(to: CGPoint(x: rect.minX + w * 0.68, y: rect.minY + h * 0.20))
+        p.addQuadCurve(to: CGPoint(x: rect.minX + w * 0.88, y: rect.minY + h * 0.30),
+                       control: CGPoint(x: rect.minX + w * 0.80, y: rect.minY + h * 0.02))
+        p.move(to: CGPoint(x: rect.minX + w * 0.70, y: rect.minY + h * 0.26))
+        p.addQuadCurve(to: CGPoint(x: rect.minX + w * 0.92, y: rect.minY + h * 0.50),
+                       control: CGPoint(x: rect.minX + w * 0.86, y: rect.minY + h * 0.24))
+        p.addEllipse(in: CGRect(x: elbow.x - w * 0.05, y: elbow.y - h * 0.05, width: w * 0.10, height: h * 0.10))
         return p
     }
 }
 
-/// 八边形加叉（官方 E-Stop 按钮）。
-struct OctagonCrossShape: Shape {
+/// 斜着往上飞的火箭（官方 OpModes 页的图标）：箭形机身、两片尾翼、尾焰两道短线。SF 里没有火箭，自己画。
+struct RocketShape: Shape {
     func path(in rect: CGRect) -> Path {
         let w = rect.width, h = rect.height
-        let c = w * 0.29
+        let nose = CGPoint(x: rect.minX + w * 0.85, y: rect.minY + h * 0.15)
+        let tail = CGPoint(x: rect.minX + w * 0.28, y: rect.minY + h * 0.72)
+        let dx = (tail.x - nose.x), dy = (tail.y - nose.y)
+        // 与机身垂直的方向上的半宽。
+        let nx = 0.707 * w * 0.125, ny = 0.707 * h * 0.125
+        let tailLeft = CGPoint(x: tail.x + nx, y: tail.y + ny)
+        let tailRight = CGPoint(x: tail.x - nx, y: tail.y - ny)
         var p = Path()
-        p.move(to: CGPoint(x: rect.minX + c, y: rect.minY))
-        p.addLine(to: CGPoint(x: rect.maxX - c, y: rect.minY))
-        p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + c))
-        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - c))
-        p.addLine(to: CGPoint(x: rect.maxX - c, y: rect.maxY))
-        p.addLine(to: CGPoint(x: rect.minX + c, y: rect.maxY))
-        p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY - c))
-        p.addLine(to: CGPoint(x: rect.minX, y: rect.minY + c))
+        p.move(to: nose)
+        p.addLine(to: tailLeft)
+        p.addLine(to: tailRight)
         p.closeSubpath()
-        let k = w * 0.22
-        p.move(to: CGPoint(x: rect.midX - k, y: rect.midY - k * h / w))
-        p.addLine(to: CGPoint(x: rect.midX + k, y: rect.midY + k * h / w))
-        p.move(to: CGPoint(x: rect.midX + k, y: rect.midY - k * h / w))
-        p.addLine(to: CGPoint(x: rect.midX - k, y: rect.midY + k * h / w))
+        // 尾翼：从机身两侧靠近尾部的地方向外伸。
+        p.move(to: CGPoint(x: nose.x + dx * 0.62 + nx, y: nose.y + dy * 0.62 + ny))
+        p.addLine(to: CGPoint(x: nose.x + dx * 0.62 + nx * 2.3, y: nose.y + dy * 0.62 + ny * 2.3))
+        p.addLine(to: tailLeft)
+        p.move(to: CGPoint(x: nose.x + dx * 0.62 - nx, y: nose.y + dy * 0.62 - ny))
+        p.addLine(to: CGPoint(x: nose.x + dx * 0.62 - nx * 2.3, y: nose.y + dy * 0.62 - ny * 2.3))
+        p.addLine(to: tailRight)
+        // 尾焰。
+        p.move(to: CGPoint(x: rect.minX + w * 0.24, y: rect.minY + h * 0.86))
+        p.addLine(to: CGPoint(x: rect.minX + w * 0.14, y: rect.minY + h * 0.96))
+        p.move(to: CGPoint(x: rect.minX + w * 0.06, y: rect.minY + h * 0.70))
+        p.addLine(to: CGPoint(x: rect.minX + w * 0.01, y: rect.minY + h * 0.76))
         return p
     }
 }
 
-/// 圆角框里三点（官方「Joysticks」状态灯的图标）。
-struct EllipsisBoxShape: Shape {
+/// 一段折线（官方右侧图标栏的图表图标）。
+struct ZigzagShape: Shape {
     func path(in rect: CGRect) -> Path {
         let w = rect.width, h = rect.height
         var p = Path()
-        p.addRoundedRect(in: CGRect(x: rect.minX, y: rect.minY + h * 0.26, width: w, height: h * 0.48),
-                         cornerSize: CGSize(width: h * 0.14, height: h * 0.14))
-        for dotX in [0.28, 0.5, 0.72] {
-            let center = CGPoint(x: rect.minX + w * dotX, y: rect.minY + h * 0.5)
-            let r = w * 0.035
-            p.addEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
-        }
+        p.move(to: CGPoint(x: rect.minX + w * 0.10, y: rect.minY + h * 0.74))
+        p.addLine(to: CGPoint(x: rect.minX + w * 0.40, y: rect.minY + h * 0.40))
+        p.addLine(to: CGPoint(x: rect.minX + w * 0.58, y: rect.minY + h * 0.56))
+        p.addLine(to: CGPoint(x: rect.minX + w * 0.90, y: rect.minY + h * 0.22))
         return p
     }
 }
@@ -142,27 +157,71 @@ struct FIRSTDSPlainButtonStyle: ButtonStyle {
     }
 }
 
-/// 小方块按钮（E-Stop、刷新）：#464646 圆角方块，中间一枚图标。
+/// 状态灯：开是绿色实心圆，关是红色圆加一道白色斜线（官方的「禁止」标记）。
+struct FIRSTDSIndicator: View {
+    let on: Bool
+
+    var body: some View {
+        ZStack {
+            Circle().fill(on ? FIRSTDS.barOn : FIRSTDS.barOff)
+            if !on {
+                DiagonalShape()
+                    .stroke(FIRSTDS.text, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+            }
+        }
+        .firstDSSize(FIRSTDS.Layout.indicatorSize)
+        .accessibilityLabel(on ? "On" : "Off")
+    }
+}
+
+/// 外框的对角线（从左上到右下）。
+struct DiagonalShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path(from: CGPoint(x: rect.minX + rect.width * 0.27, y: rect.minY + rect.height * 0.27),
+             to: CGPoint(x: rect.minX + rect.width * 0.73, y: rect.minY + rect.height * 0.73))
+    }
+}
+
+/// 方形图标键：Refresh、View Camera 这类带底色的键，以及弹出、清空这类 32×32 的图标键。
 struct FIRSTDSSquareButton: View {
-    let icon: FIRSTDSIcon
+    var symbol: String? = nil
+    var icon: FIRSTDSIcon? = nil
     var size: CGSize
     var tint: Color = FIRSTDS.text
-    var fill: Color = FIRSTDS.control
+    /// nil = 没有底色（OpModes 页里的弹出键）。
+    var fill: Color? = FIRSTDS.button
+    var radius: CGFloat = FIRSTDS.Layout.controlRadius
     var disabled = false
+    /// 刷新进行中：图标转圈。只有动作被接受才置真，反馈不脱离真实动作。
+    var spin = false
     var help = ""
     let action: () -> Void
 
     var body: some View {
         Button {
-            // 不用 .disabled：它会连同底色一起压暗，方块就不再是官方的 #464646。
+            // 不用 .disabled：它会连同底色一起压暗，方块就不再是官方的底色。
             if !disabled { action() }
         } label: {
-            // 不可用时只把图标压暗。
-            FIRSTDSIconView(icon: icon, size: min(size.width, size.height) * 0.58, tint: tint)
-                .opacity(disabled ? 0.45 : 1)
-                .frame(width: size.width, height: size.height)
-                .background(fill, in: RoundedRectangle(cornerRadius: FIRSTDS.Layout.controlRadius, style: .continuous))
-                .contentShape(RoundedRectangle(cornerRadius: FIRSTDS.Layout.controlRadius, style: .continuous))
+            Group {
+                if let icon {
+                    FIRSTDSIconView(icon: icon, size: min(size.width, size.height) * 0.5, tint: tint)
+                        .rotationEffect(.degrees(spin ? 360 : 0))
+                        .animation(spin ? .linear(duration: 0.8).repeatForever(autoreverses: false) : .default,
+                                   value: spin)
+                } else {
+                    Image(systemName: symbol ?? "questionmark")
+                        .font(.system(size: min(size.width, size.height) * 0.47, weight: .medium))
+                        .foregroundStyle(tint)
+                }
+            }
+            .opacity(disabled ? 0.42 : 1)
+            .frame(width: size.width, height: size.height)
+            .background {
+                if let fill {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous).fill(fill)
+                }
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(FIRSTDSPlainButtonStyle())
         .help(help)
@@ -171,20 +230,8 @@ struct FIRSTDSSquareButton: View {
     }
 }
 
-/// 状态灯条：全圆角的横条，开为绿、关为红。
-struct FIRSTDSBar: View {
-    let on: Bool
-    var body: some View {
-        Capsule()
-            .fill(on ? FIRSTDS.barOn : FIRSTDS.barOff)
-            .frame(height: FIRSTDS.Layout.barHeight)
-            .accessibilityLabel(on ? "On" : "Off")
-    }
-}
-
-/// 下拉框：近黑底、1pt 浅灰描边、圆角 5；内容是等宽字体、按选项着色，右侧一枚灰色箭头。
-/// 选项按 `id` 认（OpMode 用 hash），选择值就是这个 id。点一下展开、再点一下收起
-/// （和应用里其它选择框同一套弹出与开关逻辑）。
+/// 下拉框：近黑底、1pt 浅灰描边、圆角 6；内容是等宽字体、按选项着色，右侧一枚灰色箭头。
+/// 不可用时是中灰底、无描边。选项按 `id` 认，选择值就是这个 id；点一下展开、再点一下收起。
 struct FIRSTDSPicker<Option, ID: Hashable>: View {
     let title: String
     let id: KeyPath<Option, ID>
@@ -194,6 +241,8 @@ struct FIRSTDSPicker<Option, ID: Hashable>: View {
     let color: (Option) -> Color
     var size: CGSize
     var enabled = true
+    /// 没有选项时也保持可用外观（官方的 TeleOperated 下拉在机器人没报 OpMode 时仍是深色带描边）。
+    var litWhenEmpty = false
 
     @State private var isOpen = false
     @State private var dismissal = SelectTriggerDismissal()
@@ -202,44 +251,52 @@ struct FIRSTDSPicker<Option, ID: Hashable>: View {
         options.first { $0[keyPath: id] == selection }
     }
 
+    private var usable: Bool { enabled && !options.isEmpty }
+    private var lit: Bool { enabled && (!options.isEmpty || litWhenEmpty) }
+
     private var listHeight: CGFloat {
-        CGFloat(min(192, max(44, options.count * 30 + 10)))
+        CGFloat(min(176, max(44, options.count * 30 + 10)))
     }
 
     var body: some View {
         Button {
+            // 不用 .disabled：它会连同底色一起压暗，不可用的下拉就不再是官方的中灰。
+            guard usable else { return }
             if dismissal.intent(isPresented: isOpen) == .close { close() } else { open() }
         } label: {
             HStack(spacing: 4) {
-                Text(selected.map(label) ?? "—")
+                Text(selected.map(label) ?? "")
                     .font(FIRSTDS.mono())
-                    .foregroundStyle(selected.map(color) ?? FIRSTDS.muted)
+                    .foregroundStyle(lit ? (selected.map(color) ?? FIRSTDS.text) : Color(sRGBHex: 0x3A3A3A))
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color(sRGBHex: 0xAAAAAA))
+                    .foregroundStyle(lit ? Color(sRGBHex: 0xB4B4B4) : Color(sRGBHex: 0x4E4E4E))
                     .accessibilityHidden(true)
             }
-            .padding(.horizontal, 9)
+            .padding(.leading, 12)
+            .padding(.trailing, 9)
             .frame(width: size.width, height: size.height, alignment: .leading)
-            .background(FIRSTDS.field, in: RoundedRectangle(cornerRadius: FIRSTDS.Layout.fieldRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: FIRSTDS.Layout.fieldRadius, style: .continuous)
-                    .strokeBorder(FIRSTDS.fieldBorder, lineWidth: FIRSTDS.Layout.fieldBorderWidth)
-            )
+            .background(lit ? FIRSTDS.field : FIRSTDS.fieldDisabled,
+                        in: RoundedRectangle(cornerRadius: FIRSTDS.Layout.fieldRadius, style: .continuous))
+            .overlay {
+                if lit {
+                    RoundedRectangle(cornerRadius: FIRSTDS.Layout.fieldRadius, style: .continuous)
+                        .strokeBorder(FIRSTDS.fieldBorder, lineWidth: 1)
+                }
+            }
             .contentShape(RoundedRectangle(cornerRadius: FIRSTDS.Layout.fieldRadius, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
         .accessibilityValue(selected.map(label) ?? "")
+        .accessibilityRespondsToUserInteraction(usable)
         .background(DSInstantPopover(isPresented: $isOpen, dismissal: dismissal,
                                      contentSize: CGSize(width: size.width, height: listHeight)) {
             optionList
         })
-        .disabled(!enabled || options.isEmpty)
-        .opacity(!enabled || options.isEmpty ? 0.55 : 1)
     }
 
     private var optionList: some View {
@@ -280,7 +337,7 @@ struct FIRSTDSPicker<Option, ID: Hashable>: View {
     }
 
     private func open() {
-        guard !options.isEmpty else { return }
+        guard usable else { return }
         isOpen = true
     }
 
@@ -289,36 +346,68 @@ struct FIRSTDSPicker<Option, ID: Hashable>: View {
     }
 }
 
-/// 大按钮（Enable / Disabled / A-Stop）：圆角 12，白字。
-struct FIRSTDSBigButton: View {
+/// 文本框：近黑底、1pt 浅灰描边、圆角 6；不可用时中灰底、无描边。
+struct FIRSTDSTextField: View {
     let title: String
-    let fill: Color
-    var disabled = false
-    var help = ""
-    let action: () -> Void
+    @Binding var text: String
+    var size: CGSize
+    var enabled = true
+    var mono = true
+    var onCommit: () -> Void = {}
 
     var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(FIRSTDS.label())
-                .foregroundStyle(FIRSTDS.text)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .padding(.horizontal, 8)
-                .padding(.bottom, 3)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(fill, in: RoundedRectangle(cornerRadius: FIRSTDS.Layout.bigButtonRadius, style: .continuous))
-                .contentShape(RoundedRectangle(cornerRadius: FIRSTDS.Layout.bigButtonRadius, style: .continuous))
-        }
-        .buttonStyle(FIRSTDSPlainButtonStyle())
-        .disabled(disabled)
-        .opacity(disabled ? 0.55 : 1)
-        .help(help)
-        .accessibilityLabel(title)
+        TextField("", text: $text)
+            .textFieldStyle(.plain)
+            .font(mono ? FIRSTDS.mono() : FIRSTDS.label())
+            .foregroundStyle(enabled ? FIRSTDS.text : Color(sRGBHex: 0x3A3A3A))
+            .padding(.horizontal, 12)
+            .frame(width: size.width, height: size.height, alignment: .leading)
+            .background(enabled ? FIRSTDS.field : FIRSTDS.fieldDisabled,
+                        in: RoundedRectangle(cornerRadius: FIRSTDS.Layout.fieldRadius, style: .continuous))
+            .overlay {
+                if enabled {
+                    RoundedRectangle(cornerRadius: FIRSTDS.Layout.fieldRadius, style: .continuous)
+                        .strokeBorder(FIRSTDS.fieldBorder, lineWidth: 1)
+                }
+            }
+            .disabled(!enabled)
+            .onSubmit(onCommit)
+            .accessibilityLabel(title)
     }
 }
 
-/// 卡片底：#2B2B2B 圆角 9。
+/// 开关：40×20 的胶囊。开：浅蓝轨道、白滑块在右；关：深灰轨道带灰边、白滑块在左。
+struct FIRSTDSToggle: View {
+    @Binding var isOn: Bool
+    var enabled = true
+    var action: (() -> Void)? = nil
+
+    var body: some View {
+        Button {
+            if let action { action() } else { isOn.toggle() }
+        } label: {
+            ZStack(alignment: isOn ? .trailing : .leading) {
+                Capsule()
+                    .fill(isOn ? FIRSTDS.toggleOn : Color(sRGBHex: 0x1A1A1A))
+                if !isOn {
+                    Capsule().strokeBorder(FIRSTDS.toggleOffBorder, lineWidth: 1)
+                }
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 16, height: 16)
+                    .padding(.horizontal, 2)
+            }
+            .frame(width: 40, height: 20)
+            .opacity(enabled ? 1 : 0.45)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(FIRSTDSPlainButtonStyle())
+        .disabled(!enabled)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
+    }
+}
+
+/// 卡片底：#2B2B2B 圆角 6。
 struct FIRSTDSCard<Content: View>: View {
     var radius: CGFloat = FIRSTDS.Layout.cardRadius
     @ViewBuilder let content: () -> Content
@@ -326,5 +415,34 @@ struct FIRSTDSCard<Content: View>: View {
     var body: some View {
         content()
             .background(FIRSTDS.card, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+    }
+}
+
+/// 置于给定内容区矩形的定位修饰：FIRST 风格的页面全按官方控件坐标摆放。
+private struct FIRSTDSFrameModifier: ViewModifier {
+    let rect: CGRect
+    let alignment: Alignment
+
+    func body(content: Content) -> some View {
+        content
+            .frame(width: rect.width, height: rect.height, alignment: alignment)
+            .position(x: rect.midX, y: rect.midY)
+    }
+}
+
+extension View {
+    /// 把视图放进所在区块的坐标 `rect`（原点在区块左上角）。
+    func firstDSFrame(_ rect: CGRect, alignment: Alignment = .topLeading) -> some View {
+        modifier(FIRSTDSFrameModifier(rect: rect, alignment: alignment))
+    }
+
+    /// 把视图放进内容区坐标 `rect`，所在区块的原点取页面区 `page` 的左上角。
+    func firstDSFrame(_ rect: CGRect, in page: CGRect, alignment: Alignment = .topLeading) -> some View {
+        firstDSFrame(rect.offsetBy(dx: -page.minX, dy: -page.minY), alignment: alignment)
+    }
+
+    /// 固定成给定尺寸。
+    func firstDSSize(_ size: CGSize) -> some View {
+        frame(width: size.width, height: size.height)
     }
 }
