@@ -53,6 +53,8 @@ enum NICDS {
         static let cardRadius: CGFloat = 3
         static let modeCard = CGRect(x: 48, y: 6, width: 181, height: 185.5)
         static let middleCard = CGRect(x: 230, y: 6, width: 214.5, height: 185.5)
+        /// 模式卡与时间卡共用的外框。
+        static let centerPanel = CGRect(x: 46, y: 4, width: 400, height: 190)
         static let teamColumnX: CGFloat = 446
         static let teamColumnWidth: CGFloat = 168.5
         static let messagesX: CGFloat = 617
@@ -117,9 +119,15 @@ struct MiniNIClassicView: View {
     private func layout(messagesWidth: CGFloat) -> some View {
         ZStack(alignment: .topLeading) {
             rail.nicFrame(CGRect(x: 0, y: 0, width: L.railWidth, height: L.height))
+            // 模式卡与时间卡共用一个外框（x 46…446、y 4…194，2pt 立体边框），中间一条分隔线。
+            NICCardSurface().nicFrame(L.centerPanel)
+            Rectangle().fill(Color(sRGBHex: 0x2D2D2D))
+                .nicFrame(CGRect(x: 229, y: 16.5, width: 1, height: 167))
             modeCard.nicFrame(L.modeCard)
             middleCard.nicFrame(L.middleCard)
             teamColumn.nicFrame(CGRect(x: L.teamColumnX, y: 0, width: L.teamColumnWidth, height: L.height))
+            // 消息面板的外框比内容大 2pt：x 615…（右缘 982）、y 4…194。
+            NICCardSurface().nicFrame(CGRect(x: L.messagesX - 2, y: 4, width: messagesWidth + 3.5, height: 190))
             messagesPanel
                 .frame(width: messagesWidth)
                 .nicFrame(CGRect(x: L.messagesX, y: L.cardTop, width: messagesWidth, height: 187))
@@ -210,12 +218,8 @@ struct MiniNIClassicView: View {
                 .stroke(NICDS.icon, style: StrokeStyle(lineWidth: 1.1, lineCap: .round, lineJoin: .round))
                 .frame(width: 8, height: 23)
         } else if index == 1 {
-            // 官方的电池图标是竖着的电池包，14×22：先把符号压到这个尺寸再转 90°。
-            Image(systemName: Self.railItems[index].symbol)
-                .font(.system(size: 20, weight: .regular))
-                .scaleEffect(x: 22.0 / 29, y: 14.0 / 13.5)
-                .rotationEffect(.degrees(90))
-                .foregroundStyle(NICDS.icon)
+            // 官方的电池图标是竖着的电池包，14×22，机身里一个带斜杠的圆窗。
+            NICBatteryGlyph()
         } else {
             // 官方的外框：方向盘和齿轮 19×19，闪电 11×19。
             Image(systemName: Self.railItems[index].symbol)
@@ -257,7 +261,6 @@ struct MiniNIClassicView: View {
 
     private var modeCard: some View {
         ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: L.cardRadius, style: .continuous).fill(NICDS.frame)
             // 清单：x 9…162，每行 21.5 高加 1pt 暗边，四周也是暗边。
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(modeRows.enumerated()), id: \.offset) { _, row in
@@ -294,6 +297,8 @@ struct MiniNIClassicView: View {
                     Text("Enable")
                         .font(NICDS.label(17, weight: .bold))
                         .foregroundStyle(enableTextColor)
+                        // 官方的字比按钮的几何正中低 2pt。
+                        .offset(y: 2)
                         .frame(width: 75.5, height: 58)
                         .background(NICDS.raised)
                         .contentShape(Rectangle())
@@ -306,6 +311,7 @@ struct MiniNIClassicView: View {
                     Text("Disable")
                         .font(NICDS.label(17, weight: .bold))
                         .foregroundStyle(NICDS.disableText)
+                        .offset(y: 2)
                         .frame(width: 75.5, height: 58)
                         .background(NICDS.sunken)
                         .contentShape(Rectangle())
@@ -338,7 +344,6 @@ struct MiniNIClassicView: View {
 
     private var middleCard: some View {
         ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: L.cardRadius, style: .continuous).fill(NICDS.frame)
             // Elapsed Time
             Rectangle().fill(NICDS.elapsedBox).nicFrame(CGRect(x: 106, y: 6, width: 94.5, height: 28))
             TimelineView(.animation(paused: !timerRunning)) { _ in
@@ -348,11 +353,9 @@ struct MiniNIClassicView: View {
             label("Elapsed Time", centerY: 23.5)
 
             // PC Battery / PC CPU %
-            Image(systemName: "powerplug.fill")
-                .font(.system(size: 13, weight: .medium))
-                .rotationEffect(.degrees(90))
-                .foregroundStyle(NICDS.plugIcon)
-                .nicFrame(CGRect(x: 7, y: 57, width: 18.5, height: 11))
+            // 状态栏左边的电源插头，22×9。
+            NICPlugShape().fill(NICDS.plugIcon)
+                .nicFrame(CGRect(x: 7, y: 58, width: 22, height: 9))
             label("PC Battery", centerY: 62.5)
             bar(fill: model.macStatus.batteryPercent.map { Double($0) / 100 }, color: NICDS.green, y: 57)
             label("PC CPU %", centerY: 85.5)
@@ -374,7 +377,7 @@ struct MiniNIClassicView: View {
             .font(NICDS.label())
             .foregroundStyle(.white)
             .lineLimit(1)
-            .nicFrame(CGRect(x: 0, y: centerY - 9, width: 98, height: 18), alignment: .trailing)
+            .nicFrame(CGRect(x: 0, y: centerY - 9, width: 101.5, height: 18), alignment: .trailing)
     }
 
     /// 横向电量表：1pt 暗边，里面 9pt 高的槽和填充。
@@ -571,7 +574,6 @@ struct MiniNIClassicView: View {
 
     private var messagesPanel: some View {
         ZStack(alignment: .topLeading) {
-            RoundedRectangle(cornerRadius: L.cardRadius, style: .continuous).fill(NICDS.frame)
             Image(systemName: "gearshape")
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(NICDS.headerIcon)
@@ -686,22 +688,26 @@ struct MiniNIClassicView: View {
         }
     }
 
-    /// 标签图标：30×50 的格子里居中，中心 x 1009.5。
+    /// 标签图标：照官方量到的外框自己画（信封 21.5×12、脉搏线 19×22.5、分栏 21×12），
+    /// 放在 30×50 的格子里居中，中心 x 1009.5、y 63 / 115 / 167。
     private func tabIcon(_ index: Int, y: CGFloat) -> some View {
-        // 官方的外框：信封 21×12、心电 19×22、分栏 21×12。SF 的宽高有出入，按外框校正。
-        let widthScale: [CGFloat] = [21.0 / 17, 19.0 / 21.5, 21.0 / 16.5]
-        let heightScale: [CGFloat] = [1, 1, 12.0 / 13]
-        return Image(systemName: Self.tabSymbols[index])
-            .font(.system(size: index == 1 ? 21 : 14, weight: .medium))
-            .scaleEffect(x: widthScale[index], y: heightScale[index])
-            .foregroundStyle(index == 0 ? NICDS.cyan : NICDS.icon)
-            .frame(width: 30, height: 50)
-            .offset(x: 5.5, y: y)
-            .help(index == 0 ? "Messages" : tr("本应用暂不支持这项设置"))
-            .accessibilityLabel(index == 0 ? "Messages" : "Not available")
+        Group {
+            switch index {
+            case 0: NICEnvelopeIcon()
+            case 1:
+                NICPulseShape()
+                    .stroke(NICDS.icon, style: StrokeStyle(lineWidth: 2, lineCap: .square, lineJoin: .miter, miterLimit: 2))
+                    .frame(width: 19, height: 22.5)
+            default:
+                NICColumnsShape().fill(NICDS.icon).frame(width: 21, height: 12)
+            }
+        }
+        .frame(width: 30, height: 50)
+        .offset(x: 5.5, y: y)
+        .help(index == 0 ? "Messages" : tr("本应用暂不支持这项设置"))
+        .accessibilityLabel(index == 0 ? "Messages" : "Not available")
     }
 
-    private static let tabSymbols = ["envelope.fill", "waveform.path.ecg", "rectangle.split.2x1"]
 }
 
 /// Team Station 下拉的选项列表。
@@ -817,6 +823,121 @@ struct NICFlagStrip: Shape {
         path.addLine(to: CGPoint(x: fullX, y: rect.maxY))
         // 不闭合：贴图标 / 标签的那一边不描边。
         return path
+    }
+}
+
+/// 官方卡片的立体边框：外圈左、上 #252525，右 #2C2C2C，下 #2D2D2D；
+/// 内圈左 #101010、上 #121212、右 #383838、下 #3F3F3F；圆角 3。
+struct NICCardSurface: View {
+    var body: some View {
+        Rectangle().fill(NICDS.frame)
+            .overlay(alignment: .top) { Self.strip(0x252525, 0x121212, vertical: true) }
+            .overlay(alignment: .leading) { Self.strip(0x252525, 0x101010, vertical: false) }
+            .overlay(alignment: .bottom) { Self.strip(0x3F3F3F, 0x2D2D2D, vertical: true) }
+            .overlay(alignment: .trailing) { Self.strip(0x383838, 0x2C2C2C, vertical: false) }
+            .clipShape(RoundedRectangle(cornerRadius: NICDS.Layout.cardRadius, style: .continuous))
+    }
+
+    /// 2pt 宽的渐变边条：`vertical` 为真时是横条（上下渐变），否则是竖条（左右渐变）。
+    private static func strip(_ outer: UInt32, _ inner: UInt32, vertical: Bool) -> some View {
+        LinearGradient(stops: [.init(color: Color(sRGBHex: outer), location: 0), .init(color: Color(sRGBHex: inner), location: 1)],
+                       startPoint: vertical ? .top : .leading, endPoint: vertical ? .bottom : .trailing)
+            .frame(maxWidth: vertical ? .infinity : 2, maxHeight: vertical ? 2 : .infinity)
+    }
+}
+
+/// Messages 标签的信封：圆角方块，上下各一道 V 形折线（折线用标签底色画）。
+struct NICEnvelopeIcon: View {
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 1, style: .continuous).fill(NICDS.cyan)
+            NICEnvelopeFoldShape()
+                .stroke(NICDS.rail, style: StrokeStyle(lineWidth: 0.75, lineCap: .butt, lineJoin: .miter))
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 1, style: .continuous))
+        .frame(width: 21.5, height: 12)
+    }
+}
+
+private struct NICEnvelopeFoldShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        // 上折线：两侧离顶 2/3 处汇到顶边正中；下折线：两侧离顶 1/5 处汇到底边正中。
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY + rect.height * 0.67))
+        path.addLine(to: CGPoint(x: rect.midX, y: rect.minY + 0.75))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + rect.height * 0.67))
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY + rect.height * 0.21))
+        path.addLine(to: CGPoint(x: rect.midX, y: rect.maxY - 2.75))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + rect.height * 0.21))
+        return path
+    }
+}
+
+/// Charts 标签的脉搏线：一条折线，两端平、中间先小起伏再一次高脉冲、一次深回落后回平。
+/// 用 2pt 描边画，所以顶点比量到的外框各缩进 1pt。
+struct NICPulseShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let x = rect.minX, y = rect.minY
+        let points: [CGPoint] = [
+            CGPoint(x: x + 1, y: y + 13), CGPoint(x: x + 3.5, y: y + 13), CGPoint(x: x + 4, y: y + 8),
+            CGPoint(x: x + 6, y: y + 16), CGPoint(x: x + 8, y: y + 2), CGPoint(x: x + 11.5, y: y + 21),
+            CGPoint(x: x + 15, y: y + 6.5), CGPoint(x: x + 16, y: y + 13), CGPoint(x: x + 18, y: y + 13),
+        ]
+        var path = Path()
+        path.move(to: points[0])
+        for point in points.dropFirst() { path.addLine(to: point) }
+        return path
+    }
+}
+
+/// Power 标签的分栏图标：顶上一道 2pt 横条，下面两个 9×9 的方块。
+struct NICColumnsShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.addPath(UnevenRoundedRectangle(topLeadingRadius: 1, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 1)
+            .path(in: CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: 2)))
+        for left in [rect.minX, rect.maxX - 9] {
+            path.addPath(UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 1, bottomTrailingRadius: 1, topTrailingRadius: 0)
+                .path(in: CGRect(x: left, y: rect.minY + 3, width: 9, height: 9)))
+        }
+        return path
+    }
+}
+
+/// PC 状态栏的电源插头：左边一段 3pt 高的线颈，中间 9×9 的圆角机身，右边两根 1pt 粗的插脚。
+struct NICPlugShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let x = rect.minX, y = rect.minY
+        var path = Path()
+        path.addRect(CGRect(x: x, y: y + 3, width: 9, height: 3))
+        path.addRoundedRect(in: CGRect(x: x + 8, y: y, width: 9, height: 9), cornerSize: CGSize(width: 1.5, height: 1.5))
+        path.addRect(CGRect(x: x + 17, y: y + 2, width: 5, height: 1))
+        path.addRect(CGRect(x: x + 17, y: y + 6, width: 5, height: 1))
+        return path
+    }
+}
+
+/// 图标栏的电池：14×16.5 的机身（顶上一道深色槽、中间一个带浅色斜杠的深色圆窗），底下两条腿。
+struct NICBatteryGlyph: View {
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            RoundedRectangle(cornerRadius: 1, style: .continuous)
+                .fill(NICDS.icon)
+                .frame(width: 14, height: 16.5)
+            Rectangle().fill(NICDS.rail).frame(width: 8, height: 0.8).offset(x: 2, y: 0.7)
+            Circle().fill(NICDS.rail)
+                .overlay {
+                    Rectangle().fill(Color(sRGBHex: 0xB4B4B4)).frame(width: 7, height: 1.6)
+                        .rotationEffect(.degrees(-39))
+                }
+                .clipShape(Circle())
+                .frame(width: 8, height: 8)
+                .offset(x: 3, y: 7)
+            Rectangle().fill(NICDS.icon).frame(width: 2, height: 5.5).offset(x: 3, y: 16.5)
+            Rectangle().fill(NICDS.icon).frame(width: 2.5, height: 5.5).offset(x: 10.5, y: 16.5)
+        }
+        .frame(width: 14, height: 22, alignment: .topLeading)
+        .accessibilityLabel("Battery")
     }
 }
 

@@ -190,6 +190,13 @@ private func checkFRCDriverStationFixedAreas(_ p: PixelPage, check: @MainActor (
           "Enable reads dark green while it cannot enable and Disable reads red")
     check(p.near(240, 100, 0x464646) && p.near(340, 14, 0x454545) && p.near(400, 55, 0x464646),
           "the middle card is the official gray with the darker elapsed-time box")
+    // 模式卡与时间卡共用一个外框：x 46…446、y 4…194，2pt 立体边框（上左深、右下较浅），中间 x 229 一条分隔线。
+    check(p.near(46.5, 100, 0x252525) && p.near(47.5, 100, 0x101010)
+              && p.near(100, 4.5, 0x252525) && p.near(100, 5.5, 0x121212)
+              && p.near(444.5, 100, 0x383838) && p.near(445.5, 100, 0x2C2C2C)
+              && p.near(100, 192.5, 0x3F3F3F) && p.near(100, 193.5, 0x2D2D2D)
+              && p.near(229.5, 100, 0x2D2D2D) && p.near(229.5, 10, 0x464646),
+          "the mode and middle cards share one frame with the official 2pt border and a 1pt divider")
     check(p.near(338.5, 68.5, 0x282828) && p.near(338.5, 91.5, 0x282828) && p.near(400, 150, 0x4B4B4B),
           "PC Battery and PC CPU % bars and the Team Station box carry the official 1pt border")
     if connected {
@@ -201,9 +208,11 @@ private func checkFRCDriverStationFixedAreas(_ p: PixelPage, check: @MainActor (
     }
     check(p.hasColor(0xFFFFFF, in: CGRect(x: 470, y: 144, width: 130, height: 44)),
           "the status text reads the official No Robot … line in white")
-    // 下沉底色取面板右缘内侧（文字排不到的地方），窄屏下也落在面板里。
-    check(p.near(621, 20, 0x464646) && p.near(width - 53, 150, 0x2D2D2D),
-          "the messages panel has the official frame and sunken message area")
+    // 下沉底色取面板右缘内侧（文字排不到的地方），窄屏下也落在面板里；外框 x 615…右缘 982 处是同样的 2pt 边框。
+    check(p.near(621, 20, 0x464646) && p.near(width - 53, 150, 0x2D2D2D)
+              && p.near(615.5, 100, 0x252525) && p.near(616.5, 100, 0x101010)
+              && p.near(width - 45.5, 100, 0x383838) && p.near(width - 44.5, 100, 0x2C2C2C),
+          "the messages panel has the official 2pt border, frame and sunken message area")
     if !connected, width >= 1026 {
         // 使能条件没满足时消息区顶上先排本应用的「权限与帮助」提示，44004 在它下面：搜整个消息区。
         let content = CGRect(x: 625, y: 33, width: width - 617 - 62, height: 154)
