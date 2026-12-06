@@ -1087,6 +1087,8 @@ public enum SocketCompat {
         public enum AcceptOutcome {
             case connected
             case stopped
+            /// 客户端在这个实例建好之后连上又断开了：这一轮没有连接可接，实例已复位，下一轮接着等
+            case vanished
             case failed(DWORD)
         }
 
@@ -1184,6 +1186,11 @@ public enum SocketCompat {
             let pending = GetLastError()
             // 客户端在 CreateNamedPipe 与 ConnectNamedPipe 之间就连上了
             if pending == errorPipeConnected { return .connected }
+            // 连上了又已经断开：不是监听器坏了。不断开复位的话这个实例再也接不了连接
+            if pending == errorNoData {
+                disconnect(listener)
+                return .vanished
+            }
             guard pending == errorIOPending else { return .failed(pending) }
             while true {
                 let wait = WaitForSingleObject(event, 100)
@@ -1228,16 +1235,21 @@ public enum SocketCompat {
             let pending = GetLastError()
             if pending == errorBrokenPipe || pending == errorNoData { return 0 }
             guard pending == errorIOPending else { return -2 }
-            guard WaitForSingleObject(event, DWORD(max(1, timeoutMs))) == waitObject0 else {
-                // 超时：先取消这次读并等它结束，之后才能释放 OVERLAPPED 与事件
+            if WaitForSingleObject(event, DWORD(max(1, timeoutMs))) != waitObject0 {
+                // 超时：先取消这次读并等它结束，之后才能释放 OVERLAPPED 与事件。
+                // 到点与取消之间这次读可能已经完成，数据已经进了缓冲：按完成的结果返回，不能当超时丢掉
                 CancelIoEx(pipe, &overlapped)
                 _ = WaitForSingleObject(event, infinite)
-                return -1
+                return completed(status: overlapped.Internal, bytes: overlapped.InternalHigh, fallback: -1)
             }
-            let status = overlapped.Internal
-            if status == 0 { return Int(overlapped.InternalHigh) }
+            return completed(status: overlapped.Internal, bytes: overlapped.InternalHigh, fallback: -2)
+        }
+
+        /// 重叠操作结束后的结果：成功是完成的字节数，对端关闭是 0，其余（取消、出错）取 fallback。
+        private static func completed(status: UInt, bytes: UInt, fallback: Int) -> Int {
+            if status == 0 { return Int(bytes) }
             if status == statusEndOfFile || status == statusPipeBroken { return 0 }
-            return -2
+            return fallback
         }
 
         /// 有界写入：全部写完才返回 true。
@@ -1252,10 +1264,11 @@ public enum SocketCompat {
                 var written: DWORD = 0
                 if WriteFile(pipe, base, DWORD(raw.count), &written, &overlapped) { return true }
                 guard GetLastError() == errorIOPending else { return false }
-                guard WaitForSingleObject(event, DWORD(max(1, timeoutMs))) == waitObject0 else {
+                if WaitForSingleObject(event, DWORD(max(1, timeoutMs))) != waitObject0 {
+                    // 超时：先取消这次写并等它结束，之后才能释放 OVERLAPPED 与事件。
+                    // 到点与取消之间这次写可能已经全部完成，那就按写完算；写了一截被取消的算失败，由调用方断开
                     CancelIoEx(pipe, &overlapped)
                     _ = WaitForSingleObject(event, infinite)
-                    return false
                 }
                 return overlapped.Internal == 0 && Int(overlapped.InternalHigh) == raw.count
             }

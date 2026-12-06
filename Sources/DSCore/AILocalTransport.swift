@@ -286,7 +286,7 @@ public final class AILocalListener: @unchecked Sendable {
             if pending === instance { pending = nil }
             lock.unlock()
             return .stream(AINamedPipeStream(pipe: instance.handle, peer: endpoint.address))
-        case .stopped, .none:
+        case .stopped, .none, .vanished:
             return .none
         case .failed(let code):
             throw Failure.system("connect_named_pipe_\(code)")
