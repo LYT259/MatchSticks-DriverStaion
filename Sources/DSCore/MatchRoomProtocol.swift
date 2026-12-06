@@ -189,13 +189,16 @@ public struct MatchRoomMatch: Sendable, Hashable {
         self.participants = participants
     }
 
-    /// 结构合法性：局次号从 1 起；参赛名单 1–6 人、成员标识互不重复、按升序、房主在列。
+    /// 结构合法性：局次号从 1 起；参赛名单 1–6 人、成员标识互不重复、按升序、站位互不重复、房主在列。
     /// 房主必须 Ready 才能开赛，所以任何一局都有房主——没有房主的开赛帧不成立。
     public var isValid: Bool {
         guard id.rawValue >= 1, (1...MatchRoomProtocol.maxMembers).contains(participants.count) else { return false }
         guard participants.first?.id == .host else { return false }
         let ids = participants.map(\.id)
         guard ids == ids.sorted(), Set(ids).count == ids.count else { return false }
+        // 站位互不重复。快照里还能靠成员名单交叉核对，单独一帧开赛帧只能靠这条。
+        let stations = participants.map(\.station)
+        guard Set(stations).count == stations.count else { return false }
         return participants.allSatisfy { MatchRoomText.isValidName($0.name) }
     }
 }
@@ -414,6 +417,15 @@ public enum MatchRoomCommand: Sendable, Hashable {
     }
 }
 
+extension MatchRoomCommand {
+    /// 请求号的下一个值：数到 UInt32.max 之后回绕，并跳过 0——0 固定属于心跳。
+    /// 房主与成员端的请求号计数都走这一条规则：每发出一条带请求号的命令推进一次。
+    public static func nextRequestID(after value: UInt32) -> UInt32 {
+        let next = value &+ 1
+        return next == heartbeatRequestID ? 1 : next
+    }
+}
+
 // MARK: - 事件（房主 → 成员）
 
 /// 一条房主事件的公共头。每一帧都带全，成员不依赖「上一帧」来解释这一帧。
@@ -485,8 +497,11 @@ extension MatchRoomEvent {
         let hasRoom = header.roomID.rawValue != 0
         switch self {
         case .joined(_, let memberID, let token, let requestID, let snapshot):
+            // 确认认下的成员必须在随附的权威快照里，不是房主，而且在线：
+            // 房主不会为一个自己名单里没有的身份背书，这样的确认不是它发的。
             return hasRoom && memberID.rawValue != 0 && token.rawValue != 0
                 && requestID != MatchRoomCommand.heartbeatRequestID && snapshot.isValid
+                && snapshot.members.contains { $0.id == memberID && !$0.isHost && $0.isConnected }
         case .snapshot(_, let value):
             return hasRoom && value.isValid
         // 「房主未开放房间」的拒绝帧没有房间可标识，roomID 允许为 0。

@@ -172,7 +172,7 @@ public struct MatchRoomHost: Sendable {
             guard sender != .local else { return [.local(.rejected(.notAMember))] }
             guard isHosting else { return reject(.notHosting, requestID: requestID, from: sender, at: now) }
             guard code == roomCode else { return reject(.roomNotFound, requestID: requestID, from: sender, at: now) }
-            if let index = roster.firstIndex(where: { $0.resumeToken == token }) {
+            if let index = memberIndex(resumeToken: token) {
                 // 同一个凭证重复入房：仍在线就只重发确认，不动任何状态；已失联按重连处理。
                 if roster[index].isConnected { return [acknowledge(index, requestID: requestID, at: now)] }
                 return readmit(index, requestID: requestID, at: now)
@@ -191,7 +191,7 @@ public struct MatchRoomHost: Sendable {
             guard sender != .local else { return [.local(.rejected(.notAMember))] }
             guard isHosting else { return reject(.notHosting, requestID: requestID, from: sender, at: now) }
             guard code == roomCode else { return reject(.roomNotFound, requestID: requestID, from: sender, at: now) }
-            guard let index = roster.firstIndex(where: { $0.resumeToken == token }) else {
+            guard let index = memberIndex(resumeToken: token) else {
                 return reject(.unknownResumeToken, requestID: requestID, from: sender, at: now)
             }
             return readmit(index, requestID: requestID, at: now)
@@ -336,12 +336,20 @@ public struct MatchRoomHost: Sendable {
         }
         if roster.count != before { changed = true }
 
-        // 房间状态按本机时钟推进。时钟跳过整个局次时直接到已结束，不补发中间事件。
+        // 房间状态按本机时钟推进。本机挂起或卡顿后醒来，时钟可能已经跳过统一开赛时刻：
+        // 这时不能先转成「进行中」再补发开赛——那一局要么早已结束，要么本机已不可能按统一时刻开始。直接结束。
         switch state {
         case .lobby, .finished:
             break
         case .armed(let match):
-            if now >= localStart(of: match) {
+            let start = localStart(of: match)
+            if now >= start + TimeInterval(schedule.totalSeconds) {
+                // 时钟跳过了整局：按时间表走完收尾，不补发任何开赛与阶段事件。
+                outputs += endMatch(match, reason: .completed, at: now)
+            } else if now > start + timings.startTolerance {
+                // 跳过了统一开赛时刻，而且超出了容差（与成员端「错过开赛」同一条线）：这一局作废。
+                outputs += endMatch(match, reason: .abortedByHost, at: now)
+            } else if now >= start {
                 state = .running(match)
                 changed = true
             }
@@ -354,6 +362,10 @@ public struct MatchRoomHost: Sendable {
 
         let interval = isActive(state) ? timings.armingInterval : timings.heartbeatInterval
         if changed {
+            // 权威状态变了（成员失联、身份到期、局次推进）：版本号 +1 并立刻广播。
+            // 不递增的话，这份快照与变化之前的快照版本号相同，成员分不出新旧：
+            // 变化之前的旧快照晚到也会被采纳，把已经掉线的成员「拉回在线」。
+            revision += 1
             outputs.append(snapshotOutput(at: now))
         } else if let last = lastSnapshotSentAt, now - last < interval {
             // 还没到下一次广播
@@ -387,9 +399,9 @@ public struct MatchRoomHost: Sendable {
             .map { MatchRoomParticipant(id: $0.id, name: $0.name, station: $0.station) }
         let matchID = MatchRoomMatchID(rawValue: nextMatchID)
         nextMatchID = nextMatchID == .max ? 1 : nextMatchID + 1
-        let match = MatchRoomMatch(id: matchID,
-                                   startAtMs: hostNowMs(at: now) + UInt64(timings.startLead * 1000),
-                                   participants: participants)
+        // 统一开赛时刻 = 房主当前毫秒数 + 提前量。两步都是饱和运算：时钟读数再离谱也不会溢出。
+        let (startAt, overflow) = Self.milliseconds(now).addingReportingOverflow(Self.milliseconds(timings.startLead))
+        let match = MatchRoomMatch(id: matchID, startAtMs: overflow ? .max : startAt, participants: participants)
         state = .armed(match)
         for index in roster.indices { roster[index].isReady = false }
         localTimeline = LocalTimeline(matchID: matchID, startAt: localStart(of: match))
@@ -414,6 +426,8 @@ public struct MatchRoomHost: Sendable {
     }
 
     private mutating func closeRoom(at now: TimeInterval) -> [MatchRoomOutput] {
+        // 关房也是一次权威状态变化：版本号 +1，关房帧带着新的版本号发出。
+        revision += 1
         var outputs: [MatchRoomOutput] = [
             .transmit(.event(.roomClosed(header: header(.broadcast, at: now), reason: .closedByHost))),
         ]
@@ -490,8 +504,9 @@ public struct MatchRoomHost: Sendable {
     }
 
     private mutating func nextRequestID() -> UInt32 {
-        defer { nextRequestValue += 1 }
-        return nextRequestValue
+        let value = nextRequestValue
+        nextRequestValue = MatchRoomCommand.nextRequestID(after: value)
+        return value
     }
 
     private func isCreating(_ command: MatchRoomCommand) -> Bool {
@@ -509,7 +524,17 @@ public struct MatchRoomHost: Sendable {
     /// 局次在本机单调时钟上的开赛时刻。
     private func localStart(of match: MatchRoomMatch) -> TimeInterval { TimeInterval(match.startAtMs) / 1000 }
 
-    private func hostNowMs(at now: TimeInterval) -> UInt64 { UInt64(max(0, now) * 1000) }
+    private func hostNowMs(at now: TimeInterval) -> UInt64 { Self.milliseconds(now) }
+
+    /// 本机时钟（秒）→ 房主单调毫秒数：向零截断，饱和不溢出。
+    /// 时钟读数来自注入的 MatchRoomClock：负数、NaN、不足 1 毫秒都记 0，超出 UInt64 毫秒范围的停在上限。
+    private static func milliseconds(_ seconds: TimeInterval) -> UInt64 {
+        guard seconds > 0 else { return 0 }
+        let value = (seconds * 1000).rounded(.towardZero)
+        guard value.isFinite else { return .max }
+        guard value >= 1 else { return 0 }
+        return value >= Double(UInt64.max) ? .max : UInt64(value)
+    }
 
     private func resolve(_ now: TimeInterval?) -> TimeInterval {
         guard let now, now.isFinite else { return clock.now() }
@@ -531,6 +556,12 @@ public struct MatchRoomHost: Sendable {
 
     private func freeStation() -> AllianceStation? {
         AllianceStation.allCases.first { station in !roster.contains { $0.station == station } }
+    }
+
+    /// 凭证对应的成员记录。房主自己也有一枚凭证，但它只存在于房主端：
+    /// 网络上的入房 / 重连拿它来认，谁也认不出来——否则对方会被当成房主自己接回。
+    private func memberIndex(resumeToken token: MatchRoomResumeToken) -> Int? {
+        roster.firstIndex { !$0.isHost && $0.resumeToken == token }
     }
 
     private func currentSnapshot() -> MatchRoomSnapshot {

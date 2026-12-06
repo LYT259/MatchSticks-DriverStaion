@@ -25,8 +25,8 @@ final class MatchRoomLoopback {
         var toHost = true
         var toClient = true
         var holdHostFrames = false
-        /// 丢弃发给该成员的开赛帧，其余照常：模拟「开赛指令这一帧丢了」。
-        var dropStartFrames = false
+        /// 丢弃发给该成员的这几种房主帧，其余照常：模拟「这一帧丢了」。
+        var droppedFrameTypes: Set<UInt8> = []
         /// 模拟本机卡顿：暂停期间不轮询该成员（收帧照常）。
         var paused = false
         /// 最近一次在房间里时的成员身份（离房命令投递时用）。
@@ -57,17 +57,42 @@ final class MatchRoomLoopback {
     let timings: MatchRoomTimings
     var host: MatchRoomHost
     private(set) var nodes: [Node] = []
-    private var hostOutbox: [Outgoing] = []
-    /// 开赛帧在线上的类型码：从一帧真实的编码结果里读，测试不依赖内部常量。
-    private static let startFrameType: UInt8 = {
-        let probe = MatchRoomEvent.matchStarted(
-            header: MatchRoomEventHeader(roomID: MatchRoomID(rawValue: 1), revision: 1, hostNowMs: 0, audience: .broadcast),
-            match: MatchRoomMatch(id: roomMatch(1), startAtMs: 1_000, participants: [
-                MatchRoomParticipant(id: .host, name: "DS H", station: .red1),
-            ]), schedule: MatchRoomSchedule())
-        let frame = (try? MatchRoomFrame.encode(.event(probe))) ?? Data()
-        return frame.count > 6 ? frame[6] : 0
+    /// 可以让某个成员收不到的那几种房主帧。
+    enum FrameKind {
+        /// 开赛帧。
+        case start
+        /// 结束帧。
+        case end
+        /// 权威快照。
+        case snapshots
+    }
+
+    /// 各种帧在线上的类型码：从一帧真实的编码结果里读，测试不依赖内部常量。
+    private static let frameTypeCodes: [FrameKind: UInt8] = {
+        let header = MatchRoomEventHeader(roomID: MatchRoomID(rawValue: 1), revision: 1, hostNowMs: 0, audience: .broadcast)
+        let probes: [(FrameKind, MatchRoomEvent)] = [
+            (.start, .matchStarted(
+                header: header,
+                match: MatchRoomMatch(id: roomMatch(1), startAtMs: 1_000, participants: [
+                    MatchRoomParticipant(id: .host, name: "DS H", station: .red1),
+                ]), schedule: MatchRoomSchedule())),
+            (.end, .matchEnded(header: header, matchID: roomMatch(1), reason: .completed)),
+            (.snapshots, .snapshot(
+                header: header,
+                value: MatchRoomSnapshot(roomCode: MatchRoomCode("000000")!, state: .lobby,
+                                         schedule: MatchRoomSchedule(), members: [
+                    MatchRoomMemberInfo(id: .host, name: "DS H", station: .red1, isHost: true, isReady: false),
+                ]))),
+        ]
+        var codes: [FrameKind: UInt8] = [:]
+        for (kind, event) in probes {
+            let frame = (try? MatchRoomFrame.encode(.event(event))) ?? Data()
+            codes[kind] = frame.count > 6 ? frame[6] : 0
+        }
+        return codes
     }()
+
+    private var hostOutbox: [Outgoing] = []
     private var hostNoticeBox: [MatchRoomOutput] = []
     private(set) var framesDelivered = 0
     private(set) var framesDropped = 0
@@ -164,9 +189,18 @@ final class MatchRoomLoopback {
         node(key)?.holdHostFrames = holding
     }
 
-    /// 让某成员收不到开赛帧（其余帧照常投递），或恢复。
-    func dropStartFrames(_ key: String, _ dropping: Bool) {
-        node(key)?.dropStartFrames = dropping
+    /// 让某成员收不到某一种房主帧（其余帧照常投递），或恢复。
+    func dropFrames(_ key: String, _ kind: FrameKind, _ dropping: Bool) {
+        guard let node = node(key) else {
+            failures.append("dropFrames(\(key)) on a missing node")
+            return
+        }
+        let type = Self.frameTypeCodes[kind] ?? 0
+        if dropping {
+            node.droppedFrameTypes.insert(type)
+        } else {
+            node.droppedFrameTypes.remove(type)
+        }
     }
 
     /// 把时钟按固定步长往前推，每一步房主与每个成员各轮询一次。
@@ -340,7 +374,7 @@ final class MatchRoomLoopback {
                 }
                 guard let data = frame(item.message) else { continue }
                 for node in nodes where item.target == nil || item.target === node {
-                    if node.dropStartFrames, data.count > 6, data[6] == Self.startFrameType {
+                    if data.count > 6, node.droppedFrameTypes.contains(data[6]) {
                         framesDropped += 1
                         continue
                     }
@@ -461,8 +495,8 @@ final class MatchRoomLoopback {
 
 /// 建一间房（Auto 2 / Transition 1 / Teleop 30），并让若干成员入房。
 /// Teleop 留得长，是为了让「比赛中途掉线」的场景不会撞上比赛自然结束。
-func roomNet(_ keys: [String]) -> MatchRoomLoopback {
-    let net = MatchRoomLoopback()
+func roomNet(_ keys: [String], timings: MatchRoomTimings = MatchRoomLoopback.timings) -> MatchRoomLoopback {
+    let net = MatchRoomLoopback(timings: timings)
     net.createRoom()
     for (phase, seconds) in [(MatchRoomPhase.auto, 2), (.transition, 1), (.teleop, 30)] {
         net.hostCall { host, now in host.setDuration(seconds, for: phase, at: now) }

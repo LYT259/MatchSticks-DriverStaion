@@ -95,9 +95,19 @@ public struct MatchRoomSeededGenerator: RandomNumberGenerator, Sendable {
 /// 需要复现时注入带种子的生成器：
 /// `MatchRoomRandomSource(seeded: MatchRoomSeededGenerator(seed: 42))`。
 public struct MatchRoomRandomSource: RandomNumberGenerator, @unchecked Sendable {
+    // 生成器的状态放在这个类里，值类型只是它的一张句柄：所有副本共用同一份状态，
+    // 可能被多个线程同时抽样（系统随机源就是一个全局共享的实例）。读写一律在锁里。
     private final class Storage {
-        let nextValue: () -> UInt64
-        init(nextValue: @escaping () -> UInt64) { self.nextValue = nextValue }
+        private let lock = NSLock()
+        private let draw: () -> UInt64
+
+        init(draw: @escaping () -> UInt64) { self.draw = draw }
+
+        func next() -> UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            return draw()
+        }
     }
 
     private let storage: Storage
@@ -111,7 +121,7 @@ public struct MatchRoomRandomSource: RandomNumberGenerator, @unchecked Sendable 
     /// 系统随机源。
     public static let system = MatchRoomRandomSource(seeded: SystemRandomNumberGenerator())
 
-    public mutating func next() -> UInt64 { storage.nextValue() }
+    public mutating func next() -> UInt64 { storage.next() }
 
     public func roomCode() -> MatchRoomCode {
         var source = self
