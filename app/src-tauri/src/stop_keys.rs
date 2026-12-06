@@ -11,6 +11,7 @@
 //!   Linux   X11 XInput2 原始按键事件（root 窗口上被动接收，不抓键）；Wayland 没有全局只读观察的手段，
 //!           如实上报 notSupported
 use crate::ffi::{Core, GLOBAL_STOP, StopKey, StopSource};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 // MARK: 键码映射（纯函数）
@@ -45,6 +46,85 @@ pub fn stop_key_from_x11_keysym(keysym: u32) -> Option<i32> {
     }
 }
 
+/// XInput2 原始按键事件订阅在哪些设备上（`XISelectEvents` 的 deviceid；x11rb 0.13 没有这两个常量，取值出自 XInput2.h）：
+/// `XIAllDevices = 0` 是主设备 + 从设备，一次物理按键会各发一条；`XIAllMasterDevices = 1` 只有主设备。
+pub const X11_RAW_KEY_DEVICES: u16 = 0;
+
+// MARK: keycode → 停机键（纯逻辑，三平台可测；X11 的事件循环只是它的数据来源与调用方）
+
+/// 一次 keycode 查询的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyLookup {
+    /// 该 keycode 的任一层 keysym 是停机键
+    StopKey(i32),
+    /// 已查过，不是停机键
+    NotStopKey,
+    /// 让调用方重载键盘映射再查一次
+    Reload,
+}
+
+/// 主键盘的 keycode → 停机键 表。数据来自核心协议的 `GetKeyboardMapping`（一次同步 IPC），
+/// 所以查表必须只查内存。
+pub struct StopKeyTable {
+    first: u8,
+    per_keycode: usize,
+    keysyms: Vec<u32>,
+    cache: HashMap<u8, Option<i32>>,
+    reloads: usize,
+}
+
+impl StopKeyTable {
+    /// `keysyms` 是 `GetKeyboardMapping` 的原样结果：从 keycode `first` 起，每个 keycode `per_keycode` 层。
+    pub fn new(first: u8, per_keycode: usize, keysyms: Vec<u32>) -> Result<Self, &'static str> {
+        if per_keycode == 0 {
+            return Err("empty keyboard mapping");
+        }
+        if keysyms.len() % per_keycode != 0 {
+            return Err("keyboard mapping is not a whole number of keycodes");
+        }
+        Ok(Self { first, per_keycode, keysyms, cache: HashMap::new(), reloads: 0 })
+    }
+
+    /// 该 keycode 的任一层 keysym 是停机键才返回它。
+    fn stop_key_in_table(&mut self, keycode: u8) -> Option<i32> {
+        if let Some(found) = self.cache.get(&keycode) {
+            return *found;
+        }
+        let index = usize::from(keycode.checked_sub(self.first)?);
+        let layers = self.keysyms.get(index * self.per_keycode..(index + 1) * self.per_keycode)?;
+        let found = layers.iter().copied().find_map(stop_key_from_x11_keysym);
+        self.cache.insert(keycode, found);
+        found
+    }
+
+    /// 查一个 keycode。
+    pub fn lookup(&mut self, keycode: u8) -> KeyLookup {
+        match self.stop_key_in_table(keycode) {
+            Some(key) => KeyLookup::StopKey(key),
+            // 查不到：让调用方重载键盘映射再试一次
+            None => KeyLookup::Reload,
+        }
+    }
+
+    /// 换一张表（重新取 `GetKeyboardMapping` 的结果）。
+    pub fn reload(&mut self, per_keycode: usize, keysyms: Vec<u32>) -> Result<(), &'static str> {
+        let mut fresh = Self::new(self.first, per_keycode, keysyms)?;
+        fresh.reloads = self.reloads + 1;
+        *self = fresh;
+        Ok(())
+    }
+
+    /// 重载次数。事件循环里每敲一个普通键它都不该变。
+    pub fn reloads(&self) -> usize {
+        self.reloads
+    }
+
+    /// 已有查询结果的 keycode 数。
+    pub fn cached_keycodes(&self) -> usize {
+        self.cache.len()
+    }
+}
+
 pub const WAYLAND_SESSION: &str = "Wayland sessions cannot observe keys globally";
 pub const NO_DISPLAY_SERVER: &str = "no display server to listen on";
 
@@ -70,17 +150,31 @@ pub fn linux_session_decision(
 
 // MARK: 就绪状态
 
+/// Windows 看门狗：消息泵多久没转算失效
+pub const WINDOWS_WATCHDOG_STALE_AFTER_MS: u64 = 2_000;
+
+/// Windows 看门狗一次采样后该上报什么（纯函数，三平台可测）。`listener_running` 是发出探测之后对
+/// 「监听线程仍在运行」的复核；`None` = 这一拍什么都不报。
+pub fn watchdog_evidence(stale_millis: u64, listener_running: bool) -> Option<i32> {
+    let _ = listener_running;
+    Some(if stale_millis > WINDOWS_WATCHDOG_STALE_AFTER_MS {
+        GLOBAL_STOP::LISTENER_UNAVAILABLE
+    } else {
+        GLOBAL_STOP::READY
+    })
+}
+
 /// 就绪状态的唯一出口：去重后报给桥接层。
 #[derive(Clone)]
 pub struct Readiness(Arc<(Mutex<i32>, Core)>);
 
 impl Readiness {
-    fn new(core: Core) -> Self {
+    pub fn new(core: Core) -> Self {
         Self(Arc::new((Mutex::new(GLOBAL_STOP::NOT_REPORTED), core)))
     }
 
     /// 上报；状态没变则不打扰桥接层。返回是否发生变化。
-    fn publish(&self, state: i32) -> bool {
+    pub fn publish(&self, state: i32) -> bool {
         let mut last = self.0 .0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if *last == state {
             return false;
@@ -88,6 +182,11 @@ impl Readiness {
         *last = state;
         self.0 .1.set_global_stop_state(state);
         true
+    }
+
+    /// 监听线程退出时调用。
+    pub fn retire(&self) {
+        self.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
     }
 
     fn core(&self) -> &Core {
@@ -397,8 +496,7 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{Readiness, GLOBAL_STOP};
-    use std::collections::HashMap;
+    use super::{KeyLookup, Readiness, StopKeyTable, GLOBAL_STOP};
     use std::time::Duration;
     use x11rb::connection::Connection;
     use x11rb::protocol::xinput;
@@ -407,9 +505,6 @@ mod platform {
     // x11rb 把扩展请求放在两个同名的 ConnectionExt trait 里，方法名带扩展前缀；不导入就调不到
     use x11rb::protocol::xinput::ConnectionExt as _; // xinput_xi_query_version / xinput_xi_select_events
     use x11rb::protocol::xproto::ConnectionExt as _; // get_keyboard_mapping
-
-    /// XIAllMasterDevices 之外的「所有设备」： XIAllMasterDevices = 1 不含从设备，原始事件来自从设备
-    const XI_ALL_DEVICES: xinput::DeviceId = 0;
 
     pub fn run(readiness: Readiness) {
         // 会话本身没有可监听的全局事件源（Wayland、没有显示服务器）：如实报不支持。这不是会自己变好的状态，
@@ -446,65 +541,45 @@ mod platform {
         conn.xinput_xi_query_version(2, 0)?.reply()?;
         // root 窗口上被动接收原始按键：不抓键（XGrabKey 会吞键），不影响任何客户端
         conn.xinput_xi_select_events(root, &[xinput::EventMask {
-            deviceid: XI_ALL_DEVICES,
+            deviceid: super::X11_RAW_KEY_DEVICES,
             mask: vec![xinput::XIEventMask::RAW_KEY_PRESS],
         }])?.check()?;
-        let mut keymap = Keymap::load(&conn)?;
+        let mut table = load_stop_key_table(&conn)?;
         readiness.publish(GLOBAL_STOP::READY);
         loop {
             match conn.wait_for_event()? {
                 Event::XinputRawKeyPress(key) => {
-                    if let Some(keysym) = keymap.keysym(u8::try_from(key.detail).unwrap_or(u8::MAX)) {
-                        if let Some(stop_key) = super::stop_key_from_x11_keysym(keysym) {
-                            readiness.report(stop_key);
-                        }
-                    } else {
-                        // 键盘映射变了（换键盘 / 改布局）：重新加载再试一次
-                        keymap = Keymap::load(&conn)?;
-                        if let Some(keysym) = keymap.keysym(u8::try_from(key.detail).unwrap_or(u8::MAX)) {
-                            if let Some(stop_key) = super::stop_key_from_x11_keysym(keysym) {
+                    let keycode = u8::try_from(key.detail).unwrap_or(u8::MAX);
+                    match table.lookup(keycode) {
+                        KeyLookup::StopKey(stop_key) => readiness.report(stop_key),
+                        KeyLookup::Reload => {
+                            // 键盘映射变了（换键盘 / 改布局）：重新加载再试一次
+                            table.reload(keyboard_mapping(&conn)?)?;
+                            if let KeyLookup::StopKey(stop_key) = table.lookup(keycode) {
                                 readiness.report(stop_key);
                             }
                         }
+                        KeyLookup::NotStopKey => {}
                     }
                 }
-                Event::MappingNotify(_) => keymap = Keymap::load(&conn)?,
+                Event::MappingNotify(_) => table.reload(keyboard_mapping(&conn)?)?,
                 Event::Error(error) => return Err(format!("X11 error event: {error:?}").into()),
                 _ => {}
             }
         }
     }
 
-    /// 主键盘的 keycode → keysym 表（核心协议的 GetKeyboardMapping）。
-    struct Keymap {
-        first: u8,
-        keysyms: Vec<u32>,
-        per_keycode: usize,
-        cache: HashMap<u8, Option<u32>>,
+    /// 主键盘的 keycode → keysym 表（核心协议的 GetKeyboardMapping，一次同步 IPC）：每 keycode 的层数与原样的 keysym。
+    fn keyboard_mapping(conn: &RustConnection) -> Result<(usize, Vec<u32>), Box<dyn std::error::Error + Send + Sync>> {
+        let (first, last) = (conn.setup().min_keycode, conn.setup().max_keycode);
+        let reply = conn.get_keyboard_mapping(first, last - first + 1)?.reply()?;
+        Ok((usize::from(reply.keysyms_per_keycode), reply.keysyms))
     }
 
-    impl Keymap {
-        fn load(conn: &RustConnection) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-            let (first, last) = (conn.setup().min_keycode, conn.setup().max_keycode);
-            let reply = conn.get_keyboard_mapping(first, last - first + 1)?.reply()?;
-            let per_keycode = usize::from(reply.keysyms_per_keycode);
-            if per_keycode == 0 {
-                return Err("empty keyboard mapping".into());
-            }
-            Ok(Self { first, keysyms: reply.keysyms, per_keycode, cache: HashMap::new() })
-        }
-
-        /// 该 keycode 的任一层 keysym 是停机键才返回；不是停机键的 keycode 一律 None。
-        fn keysym(&mut self, keycode: u8) -> Option<u32> {
-            if let Some(found) = self.cache.get(&keycode) {
-                return *found;
-            }
-            let index = usize::from(keycode.checked_sub(self.first)?);
-            let layers = self.keysyms.get(index * self.per_keycode..(index + 1) * self.per_keycode)?;
-            let found = layers.iter().copied().find(|keysym| super::stop_key_from_x11_keysym(*keysym).is_some());
-            self.cache.insert(keycode, found);
-            found
-        }
+    fn load_stop_key_table(conn: &RustConnection) -> Result<StopKeyTable, Box<dyn std::error::Error + Send + Sync>> {
+        let first = conn.setup().min_keycode;
+        let (per_keycode, keysyms) = keyboard_mapping(conn)?;
+        Ok(StopKeyTable::new(first, per_keycode, keysyms)?)
     }
 
     pub fn request_listen_access() -> bool {

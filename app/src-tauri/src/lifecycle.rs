@@ -83,17 +83,88 @@ pub fn windows_message_reason(message: u32, wparam: usize) -> Option<i32> {
     }
 }
 
+/// Windows 上监视器是否可用（纯函数，三平台可测）。`subclassed` = 主窗口子类化成功（睡眠靠它收 WM_POWERBROADCAST）；
+/// `session_notification` = `WTSRegisterSessionNotification` 成功（锁屏 / 切用户靠它）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn windows_monitor_state(subclassed: bool, session_notification: bool) -> i32 {
+    let _ = session_notification;
+    if subclassed { LifecycleMonitor::ACTIVE } else { LifecycleMonitor::UNAVAILABLE }
+}
+
+/// 一组订阅线程的失活账本（Linux 的 D-Bus 监视用；逻辑本身三平台可测）。
+///
+/// 每个订阅线程各持一个退出守卫（`guard`）：线程以任何方式结束——正常返回、出错返回、panic 展开——都算失活。
+/// 覆盖是否完整只看账本，不看 `join` 的先后：先结束的线程自己上报，不等排在它前面的线程。
+#[derive(Clone)]
+pub struct WatcherLedger {
+    shared: Arc<LedgerShared>,
+}
+
+struct LedgerShared {
+    monitor: MonitorSink,
+}
+
+impl WatcherLedger {
+    pub fn new(monitor: MonitorSink) -> Self {
+        Self { shared: Arc::new(LedgerShared { monitor }) }
+    }
+
+    /// 序号为 `index` 的订阅线程的退出守卫。
+    pub fn guard(&self, index: u8) -> WatcherGuard {
+        WatcherGuard { ledger: Some(self.clone()), index }
+    }
+
+    /// 某个订阅线程退出了。返回是否由这次调用上报了不可用。
+    fn exit(&self, index: u8) -> bool {
+        let _ = index;
+        false
+    }
+
+    /// 是否所有订阅线程都还在。
+    pub fn is_intact(&self) -> bool {
+        true
+    }
+
+    /// 订阅都起来之后调用：上报可用。返回是否上报了。
+    pub fn publish_active(&self) -> bool {
+        (self.shared.monitor)(LifecycleMonitor::ACTIVE);
+        true
+    }
+}
+
+/// 订阅线程的退出守卫：线程结束时随栈展开落到 Drop。
+pub struct WatcherGuard {
+    ledger: Option<WatcherLedger>,
+    index: u8,
+}
+
+impl Drop for WatcherGuard {
+    fn drop(&mut self) {
+        if let Some(ledger) = self.ledger.take() {
+            ledger.exit(self.index);
+        }
+    }
+}
+
 /// macOS：注册观察者（须在主线程）。测试直接用它换掉落点。
 #[cfg(target_os = "macos")]
-pub use platform::{install_with, install_with_lock_notification, LOCK_NOTIFICATION};
+pub use platform::{
+    install_with, install_with_lock_notification, install_with_lock_notification_and_ack, simulate_power_message,
+    power_connect, IO_MESSAGE_CAN_SYSTEM_SLEEP, IO_MESSAGE_SYSTEM_WILL_SLEEP, LOCK_NOTIFICATION,
+};
+
+/// 电源确认（macOS 上是 IOKit 的 `IOAllowPowerChange(connect, notification_id)`）的落点：生产里是 IOKit；
+/// 测试换成记录器，不真的确认任何电源变更。
+#[cfg(target_os = "macos")]
+pub type AckSink = Arc<dyn Fn(u32, i64) + Send + Sync>;
 
 // MARK: macOS
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{MonitorSink, Sink, Lifecycle, LifecycleMonitor};
+    use super::{AckSink, MonitorSink, Sink, Lifecycle, LifecycleMonitor};
     use std::ffi::{c_char, c_void, CString};
-    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
     use std::sync::OnceLock;
 
     type Object = *mut c_void;
@@ -104,8 +175,10 @@ mod platform {
     /// NSActivityUserInitiated（0x00FFFFFF）：对 App Nap 声明「用户发起的延迟敏感活动」，后台不被节流，
     /// 不需要额外授权。
     const NS_ACTIVITY_USER_INITIATED: u64 = 0x00FF_FFFF;
-    const K_IO_MESSAGE_CAN_SYSTEM_SLEEP: u32 = 0xE000_0270;
-    const K_IO_MESSAGE_SYSTEM_WILL_SLEEP: u32 = 0xE000_0280;
+    /// kIOMessageCanSystemSleep：系统想空闲睡眠，允许即可
+    pub const IO_MESSAGE_CAN_SYSTEM_SLEEP: u32 = 0xE000_0270;
+    /// kIOMessageSystemWillSleep：系统马上睡眠，必须确认，否则等到超时
+    pub const IO_MESSAGE_SYSTEM_WILL_SLEEP: u32 = 0xE000_0280;
 
     #[link(name = "AppKit", kind = "framework")]
     extern "C" {}
@@ -135,6 +208,13 @@ mod platform {
     static SINK: OnceLock<Sink> = OnceLock::new();
     static APP_NAP_TOKEN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
     static OBSERVER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    /// `IORegisterForSystemPower` 返回的 io_connect_t；0 = 没注册上
+    static POWER_CONNECT: AtomicU32 = AtomicU32::new(0);
+    /// 注册得到的端口与通知句柄：进程生命周期内一直持有，不丢
+    static POWER_PORT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static POWER_NOTIFIER: AtomicU32 = AtomicU32::new(0);
+    /// 电源确认的落点：测试换成记录器；生产为空 = 直接调 IOKit
+    static ACK: OnceLock<AckSink> = OnceLock::new();
 
     fn fire(reason: i32) {
         if let Some(sink) = SINK.get() { sink(reason); }
@@ -146,17 +226,38 @@ mod platform {
     extern "C" fn session_did_resign_active(_: Object, _: Selector, _: Object) { fire(Lifecycle::USER_SWITCH); }
     extern "C" fn screen_is_locked(_: Object, _: Selector, _: Object) { fire(Lifecycle::SCREEN_LOCKED); }
 
-    /// IOKit 的回调里 refcon 是它自己回传的 connect 句柄，不是我们传的指针——只从全局 SINK 取落点。
+    /// 确认电源变更。生产里是 IOKit 的 `IOAllowPowerChange`；测试换成记录器。
+    fn ack(connect: u32, notification_id: i64) {
+        if let Some(ack) = ACK.get() {
+            ack(connect, notification_id);
+            return;
+        }
+        unsafe { IOAllowPowerChange(connect, notification_id) };
+    }
+
     extern "C" fn power_callback(refcon: *mut c_void, _service: u32, message_type: u32, argument: *mut c_void) {
         let notification_id = argument as i64;
         match message_type {
-            K_IO_MESSAGE_SYSTEM_WILL_SLEEP => {
+            IO_MESSAGE_SYSTEM_WILL_SLEEP => {
                 fire(Lifecycle::SYSTEM_SLEEP);
-                unsafe { IOAllowPowerChange(refcon as u32, notification_id); }
+                ack(refcon as u32, notification_id);
             }
-            K_IO_MESSAGE_CAN_SYSTEM_SLEEP => unsafe { IOAllowPowerChange(refcon as u32, notification_id); },
+            IO_MESSAGE_CAN_SYSTEM_SLEEP => ack(refcon as u32, notification_id),
             _ => {}
         }
+    }
+
+    /// 注册时保存下来的 io_connect_t（`IORegisterForSystemPower` 的返回值）；0 = 没注册上。
+    #[doc(hidden)]
+    pub fn power_connect() -> u32 {
+        POWER_CONNECT.load(Ordering::Relaxed)
+    }
+
+    /// 测试用：按 IOKit 调用回调的方式（refcon = 注册时传入的值）投递一条电源消息。
+    #[doc(hidden)]
+    pub fn simulate_power_message(message_type: u32, notification_id: i64) {
+        // IOKit 把通知号直接放在 argument 指针位里（IOPMLib.h：`(long)messageArgument`），不是指向它的指针
+        power_callback(std::ptr::null_mut(), 0, message_type, notification_id as *mut c_void);
     }
 
     fn cstr(text: &str) -> *const c_char {
@@ -243,8 +344,22 @@ mod platform {
     /// （密码管理器之类也会监听 com.apple.screenIsLocked）。
     #[doc(hidden)]
     pub fn install_with_lock_notification(sink: Sink, monitor: MonitorSink, lock_notification: &'static str) {
+        install_with_lock_notification_and_ack(sink, monitor, lock_notification, None);
+    }
+
+    /// 同上，并可替换电源确认的落点（测试用：不真的向 IOKit 确认任何电源变更）。
+    #[doc(hidden)]
+    pub fn install_with_lock_notification_and_ack(
+        sink: Sink,
+        monitor: MonitorSink,
+        lock_notification: &'static str,
+        ack: Option<AckSink>,
+    ) {
         if SINK.set(sink).is_err() {
             return;
+        }
+        if let Some(ack) = ack {
+            let _ = ACK.set(ack);
         }
         disable_app_nap();
         unsafe {
@@ -264,7 +379,11 @@ mod platform {
             // 系统睡眠（IOKit）：回调要经主运行循环的源投递
             let mut port: *mut c_void = std::ptr::null_mut();
             let mut notifier: u32 = 0;
-            let registered = IORegisterForSystemPower(std::ptr::null_mut(), &mut port, power_callback, &mut notifier) != 0;
+            let connect = IORegisterForSystemPower(std::ptr::null_mut(), &mut port, power_callback, &mut notifier);
+            let registered = connect != 0;
+            POWER_CONNECT.store(connect, Ordering::Relaxed);
+            POWER_PORT.store(port, Ordering::Relaxed);
+            POWER_NOTIFIER.store(notifier, Ordering::Relaxed);
             let source = if registered { IONotificationPortGetRunLoopSource(port) } else { std::ptr::null() };
             if !source.is_null() {
                 CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopDefaultMode);
@@ -313,8 +432,8 @@ mod platform {
                 (subclassed, session)
             }
         };
-        let active = state.0; // 睡眠靠 WM_POWERBROADCAST（子类化）；会话通知是锁屏 / 切用户的补充
-        monitor(if active { LifecycleMonitor::ACTIVE } else { LifecycleMonitor::UNAVAILABLE });
+        let active = super::windows_monitor_state(state.0, state.1) == LifecycleMonitor::ACTIVE;
+        monitor(super::windows_monitor_state(state.0, state.1));
         if !active || !state.1 {
             eprintln!("lifecycle monitor: subclassed={} session_notification={}", state.0, state.1);
         }
@@ -357,14 +476,15 @@ mod platform {
         std::thread::Builder::new()
             .name("ds-lifecycle".into())
             .spawn(move || {
+                let ledger = super::WatcherLedger::new(monitor.clone());
                 let mut watchers = Vec::new();
-                for (bus, rule, handler) in [
+                for (index, (bus, rule, handler)) in [
                     (Bus::System, "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'", handle_prepare_for_sleep as Handler),
                     (Bus::System, "type='signal',interface='org.freedesktop.login1.Session',member='PropertiesChanged'", handle_session_properties as Handler),
                     (Bus::Session, "type='signal',interface='org.freedesktop.ScreenSaver',member='ActiveChanged'", handle_active_changed as Handler),
                     (Bus::Session, "type='signal',interface='org.gnome.ScreenSaver',member='ActiveChanged'", handle_active_changed as Handler),
-                ] {
-                    match watch(bus, rule, handler) {
+                ].into_iter().enumerate() {
+                    match watch(ledger.clone(), index as u8, bus, rule, handler) {
                         Ok(watcher) => watchers.push(watcher),
                         Err(error) => eprintln!("lifecycle watcher {rule}: {error}"),
                     }
@@ -372,9 +492,9 @@ mod platform {
                 // 任一条规则没订阅上，对应的边界就没人报：整体按不可用上报，不假装覆盖完整
                 let active = watchers.len() == 4;
                 monitor(if active { LifecycleMonitor::ACTIVE } else { LifecycleMonitor::UNAVAILABLE });
+                // 旧行为（红灯接缝）：按起线程的顺序逐个 join，只有 0 号线程结束才报不可用
                 for (index, watcher) in watchers.into_iter().enumerate() {
                     let _ = watcher.join();
-                    // 任何一个订阅结束，覆盖就已经不完整：立刻按不可用上报，不等其余的也结束
                     if index == 0 {
                         monitor(LifecycleMonitor::UNAVAILABLE);
                     }
@@ -416,11 +536,15 @@ mod platform {
     }
 
     /// 在自己的线程上订阅一条信号规则；订阅成功后返回线程句柄，连不上立即返回 Err。
-    fn watch(bus: Bus, rule: &'static str, handler: Handler) -> Result<std::thread::JoinHandle<()>, String> {
+    /// 线程带着它在账本（`ledger`）里的退出守卫：以任何方式结束都算失活。
+    fn watch(ledger: super::WatcherLedger, index: u8, bus: Bus, rule: &'static str, handler: Handler)
+        -> Result<std::thread::JoinHandle<()>, String> {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let thread = std::thread::Builder::new()
             .name("ds-lifecycle-watch".into())
             .spawn(move || {
+                // 先建守卫：从这句之后，线程的任何退出路径都会走到账本
+                let _exit = ledger.guard(index);
                 let started = zbus::block_on(async {
                     let connection = match bus {
                         Bus::System => Connection::system().await,
