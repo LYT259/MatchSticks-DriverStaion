@@ -63,6 +63,21 @@ public enum MatchRoomDiscoveryDecodeError: Error, Sendable, Hashable, CustomStri
     }
 }
 
+/// 发现报文编不出来（内容不合法）的原因。
+public enum MatchRoomDiscoveryEncodeError: Error, Sendable, Hashable, CustomStringConvertible {
+    /// 应答里的房间端口是 0：对端连不上，解码器也拒收。
+    case zeroPort
+    /// 应答里的显示名不合法：空、超过 32 字节、首尾空白或含控制字符。
+    case invalidHostName
+
+    public var description: String {
+        switch self {
+        case .zeroPort: return "the response port is 0"
+        case .invalidHostName: return "the response host name is not a valid display name"
+        }
+    }
+}
+
 /// 一条发现报文。
 public enum MatchRoomDiscoveryPacket: Sendable, Hashable {
     /// 查询：凭房间码找房主。随机数由查询方生成，应答原样回显。
@@ -70,7 +85,35 @@ public enum MatchRoomDiscoveryPacket: Sendable, Hashable {
     /// 应答：房主的房间端口与显示名。地址不需要写进去——应答的源地址就是它。
     case response(nonce: UInt64, roomCode: MatchRoomCode, port: UInt16, hostName: String)
 
-    public var encoded: Data {
+    /// 这条报文的内容编得出来，对端也解得回来。查询恒为合法；应答要求端口不为 0、显示名合法——
+    /// 与解码器收到应答时的判据一致，所以编得出来的报文对方一定认。
+    public var isWellFormed: Bool { refusal == nil }
+
+    /// 编码成线上字节。内容不合法时抛错：端口为 0 的应答对端解不回来；
+    /// 名字超过 255 个字节时一个字节的长度字段根本放不下，以前是在那里崩溃。
+    public func encode() throws -> Data {
+        switch encodeChecked() {
+        case .success(let data): return data
+        case .failure(let error): throw error
+        }
+    }
+
+    /// 不抛错的编码入口，给内部调用点用。
+    fileprivate func encodeChecked() -> Result<Data, MatchRoomDiscoveryEncodeError> {
+        if let error = refusal { return .failure(error) }
+        return .success(encodeUnchecked())
+    }
+
+    /// 内容不合法的原因。端口优先：两样都不对时，端口为 0 是更要紧的那个。
+    private var refusal: MatchRoomDiscoveryEncodeError? {
+        if case .response(_, _, let port, let hostName) = self {
+            guard port != 0 else { return .zeroPort }
+            guard MatchRoomText.isValidName(hostName) else { return .invalidHostName }
+        }
+        return nil
+    }
+
+    private func encodeUnchecked() -> Data {
         var writer = ByteWriter()
         writer.bytes(MatchRoomDiscovery.magic)
         writer.u8(MatchRoomDiscovery.version)
@@ -277,6 +320,8 @@ public enum MatchRoomDiscoveryEvent: Sendable, Hashable, CustomStringConvertible
     /// 应答太频繁：这次不回应。
     case rateLimited(String)
     case replyFailed(Int32)
+    /// 应答编不出来（房间信息不合法）：不回应。
+    case replyUnencodable(MatchRoomDiscoveryEncodeError)
     case interfacePinFailed(Int32)
     // 查询端
     case queriesSent(count: Int)
@@ -291,6 +336,7 @@ public enum MatchRoomDiscoveryEvent: Sendable, Hashable, CustomStringConvertible
         case .malformedQuery(let source): return "dropped a malformed datagram from \(source)"
         case .rateLimited(let source): return "did not answer \(source): too many queries"
         case .replyFailed(let code): return "could not send a reply (errno \(code))"
+        case .replyUnencodable(let error): return "did not answer: \(error)"
         case .interfacePinFailed(let code): return "could not pin the interface (errno \(code))"
         case .queriesSent(let count): return "sent \(count) quer\(count == 1 ? "y" : "ies")"
         case .hit(let hit): return "found \(hit)"
@@ -514,8 +560,15 @@ public final class MatchRoomDiscoveryResponder: @unchecked Sendable {
 
     private func answer(nonce: UInt64, room: MatchRoomDiscoveryRoomInfo, to source: inout SocketCompat.Address,
                         originText: String, on listener: MatchRoomSocketOwner) {
-        let data = MatchRoomDiscoveryPacket.response(nonce: nonce, roomCode: room.code, port: room.port,
-                                                     hostName: room.hostName).encoded
+        let response = MatchRoomDiscoveryPacket.response(nonce: nonce, roomCode: room.code, port: room.port, hostName: room.hostName)
+        let data: Data
+        switch response.encodeChecked() {
+        case .success(let encoded): data = encoded
+        // 房间信息编不出合法应答：不回应，记下原因
+        case .failure(let error):
+            emit(.replyUnencodable(error))
+            return
+        }
         var sent = false
         var failure: Int32?
         // 监听绑在 0.0.0.0 上时，回包从哪块网卡出由系统路由决定——双网卡下可能拐进 Wi-Fi 或 VPN 的虚拟网卡。
@@ -703,7 +756,9 @@ public final class MatchRoomDiscoverySearch: @unchecked Sendable {
 
     /// 发出查询，返回发出去的数据报个数。
     private func sendQueries(on socket: MatchRoomSocketOwner) -> Int {
-        let data = MatchRoomDiscoveryPacket.query(nonce: nonce, roomCode: request.roomCode).encoded
+        guard case .success(let data) = MatchRoomDiscoveryPacket.query(nonce: nonce, roomCode: request.roomCode).encodeChecked() else {
+            return 0
+        }
         var sent = 0
         for host in request.unicastHosts {
             guard var target = SocketCompat.address(host, port: request.port) else { continue }
@@ -713,9 +768,12 @@ public final class MatchRoomDiscoverySearch: @unchecked Sendable {
         var targets = MatchRoomDiscoveryInterfaces.broadcastTargets(from: DirectInterface.ipv4Candidates())
         // 受限广播 255.255.255.255 只在拿不到网卡清单时兜底；指定了网卡而清单里又没有它，就不发
         var limitedFallback = true
+        // 请求指定的网卡：广播发完要把套接字恢复到它上面。没指定（.any，或只给地址而它所在的网卡认不出）为 0
+        var requested: UInt32 = 0
         if case .success(let resolved) = MatchRoomBindingResolver.resolve(request.binding) {
             // 回环上的广播没有谁收得到：回环测试靠 unicastHosts 里的 127.0.0.1
             if resolved.address & 0xFF00_0000 == 0x7F00_0000 { return sent }
+            requested = resolved.interfaceIndex
             if resolved.interfaceIndex != 0 {
                 targets = targets.filter { $0.interfaceIndex == resolved.interfaceIndex }
                 limitedFallback = false
@@ -727,14 +785,31 @@ public final class MatchRoomDiscoverySearch: @unchecked Sendable {
             }
             return sent + (socket.withSocket({ SocketCompat.sendDatagram($0, data, &target) }) == data.count ? 1 : 0)
         }
-        // 每块网卡单独发：发之前把套接字钉到那块网卡上，定向广播不会拐进别的口
+        return sent + Self.sendBroadcasts(data, to: targets, port: request.port, on: socket, requestedInterface: requested)
+    }
+
+    /// 向每块目标网卡发一条定向广播：发之前把套接字钉到那块网卡上，定向广播不会拐进别的口。
+    /// 发完全部恢复成请求指定的网卡（0 = 解除绑定）。查询端只有这一个套接字，收发都用它：
+    /// 留在最后一块网卡上的话，别的网卡回来的应答全被内核滤掉，下一轮发给别处的查询也从那块网卡出去。
+    /// 钉与恢复都走 setEgressInterfaceIndex：Linux 上非特权进程用 SO_BINDTOIFINDEX 钉得住、解不开，
+    /// 上一版就是在这里把查询套接字永远留在了最后一块网卡上。
+    /// 返回发出去的数据报个数。公开仅供行为测试；搜索线程每一轮经 sendQueries 调它。
+    public static func sendBroadcasts(_ data: Data, to targets: [MatchRoomDiscoveryBroadcastTarget], port: UInt16,
+                                      on socket: MatchRoomSocketOwner, requestedInterface: UInt32) -> Int {
+        var sent = 0
         var pinned: UInt32 = 0
+        defer {
+            // 没钉过，或者钉的正是请求指定的网卡：不用动
+            if pinned != 0, pinned != requestedInterface {
+                _ = socket.withSocket { SocketCompat.setEgressInterfaceIndex($0, requestedInterface) }
+            }
+        }
         for target in targets {
             if SocketCompat.supportsInterfaceBinding, pinned != target.interfaceIndex,
-               socket.withSocket({ SocketCompat.setBoundInterfaceIndex($0, target.interfaceIndex) }) == 0 {
+               socket.withSocket({ SocketCompat.setEgressInterfaceIndex($0, target.interfaceIndex) }) == 0 {
                 pinned = target.interfaceIndex
             }
-            guard var destination = SocketCompat.address(target.broadcastAddress, port: request.port) else { continue }
+            guard var destination = SocketCompat.address(target.broadcastAddress, port: port) else { continue }
             if socket.withSocket({ SocketCompat.sendDatagram($0, data, &destination) }) == data.count { sent += 1 }
         }
         return sent

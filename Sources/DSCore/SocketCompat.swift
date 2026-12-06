@@ -26,7 +26,8 @@ import WinSDK
 //   Windows 用宽字符版 GetAddrInfoW / FreeAddrInfoW（getaddrinfoA 是宏别名，WinSDK 模块不导入）；
 // - 接口绑定（IP_BOUND_IF）只在 Darwin 实现，Linux 用 SO_BINDTOIFINDEX；Windows 不实现
 //   （该特性用于排除 macOS 的 Clash TUN 虚拟网卡，Windows 按系统路由）——三平台各有编译分支，
-//   Windows 分支不落入 Darwin 分支；
+//   Windows 分支不落入 Darwin 分支。钉一下马上要恢复的（发现查询的定向广播）走 setEgressInterfaceIndex：
+//   Linux 用 IP_UNICAST_IF，非特权进程也解得开，SO_BINDTOIFINDEX 解不开；
 // - 可变参数的 C 函数（_open 等）Swift 不导入：打开空设备改用定参的 _sopen_s；
 // - 「可重绑但不共享」的绑定语义三平台对齐（见 setReuseAddress）：DS 固定绑定 UDP 1150、被占即失败的不变量
 //   在 Windows 上不能靠 SO_REUSEADDR（它允许任意无特权进程强绑已占用端口），改用 SO_EXCLUSIVEADDRUSE。
@@ -329,9 +330,20 @@ public enum SocketCompat {
         return millis > Int(UInt32.max) ? .max : UInt32(max(millis, 1))
     }
 
+    /// 把 (秒, 微秒) 规范成 timeval 认的样子：非负的微秒里满一秒的部分进到秒上。
+    /// 负数与溢出原样交回，让内核去拒绝——不把不合法的输入悄悄改写成别的时长。
+    static func normalizedTimeout(seconds: Int, microseconds: Int) -> (seconds: Int, microseconds: Int) {
+        guard microseconds >= 0 else { return (seconds, microseconds) }
+        let (whole, overflow) = seconds.addingReportingOverflow(microseconds / 1_000_000)
+        guard !overflow else { return (seconds, microseconds) }
+        return (whole, microseconds % 1_000_000)
+    }
+
     /// 发送超时：与 setReceiveTimeout 同一形态，阻塞 send 在套接字发送缓冲上等满这么久就返回失败
     ///（POSIX 报 EAGAIN/EWOULDBLOCK，可能先返回已写的一截；Windows 报 WSAETIMEDOUT）。
-    /// 全 0 照样表示不设超时；非 0 时 Windows 以毫秒 DWORD 计，不足 1 毫秒按 1 毫秒算
+    /// 全 0 照样表示不设超时；非 0 时 Windows 以毫秒 DWORD 计，不足 1 毫秒按 1 毫秒算。
+    /// 微秒不小于一秒的部分进位到秒上：timeval 的 tv_usec 必须小于一秒，原样塞进去 POSIX 会拒绝设置，
+    /// 发送超时等于没设，阻塞的 send 就一直等下去。
     @discardableResult
     public static func setSendTimeout(_ fd: Int32, seconds: Int, microseconds: Int = 0) -> Bool {
         #if os(Windows)
@@ -339,7 +351,8 @@ public enum SocketCompat {
         return setsockopt(socketHandle(fd), SOL_SOCKET, SO_SNDTIMEO, &milliseconds,
                           Int32(MemoryLayout<UInt32>.size)) == 0
         #else
-        var tv = timeval(tv_sec: .init(seconds), tv_usec: .init(microseconds))
+        let normalized = normalizedTimeout(seconds: seconds, microseconds: microseconds)
+        var tv = timeval(tv_sec: .init(normalized.seconds), tv_usec: .init(normalized.microseconds))
         return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size)) == 0
         #endif
     }
@@ -755,6 +768,8 @@ public enum SocketCompat {
     /// 把出站 IPv4 套接字钉到接口索引（0 = 清除绑定）。返回 0 为成功，否则为套接字错误码。
     /// Darwin 用 IP_BOUND_IF；Linux 用 SO_BINDTOIFINDEX（内核 ≥ 5.12，无需特权）；
     /// Windows 不支持（返回 EOPNOTSUPP，调用方应按系统路由处理）。
+    /// Linux 上非特权进程只能钉，不能换也不能解（都报 EPERM）：用过一次，这个套接字就收不到别的网卡上来的包了。
+    /// 钉一下马上要恢复的场合用 setEgressInterfaceIndex。
     public static func setBoundInterfaceIndex(_ fd: Int32, _ index: UInt32) -> Int32 {
         #if os(Windows)
         return eopnotsupp
@@ -785,6 +800,40 @@ public enum SocketCompat {
         var length = socklen_t(MemoryLayout<UInt32>.size)
         guard getsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &value, &length) == 0 else { return nil }
         return value == 0 ? nil : value
+        #endif
+    }
+
+    /// 给「钉一下、马上恢复」的场合用的出站接口绑定（0 = 解除）。返回 0 为成功，否则为套接字错误码。
+    /// 与 setBoundInterfaceIndex 的分别在 Linux：IP_UNICAST_IF 非特权进程也能钉、能换、能解，
+    /// 定向广播同样只从这块网卡出去，而且不滤收包（2026-12-07 在 Linux 7.0 内核上实测）。
+    /// 已经用 setBoundInterfaceIndex 绑过的套接字上，Linux 只接受解除，设成别的索引报 EINVAL。
+    /// Darwin 上就是 IP_BOUND_IF，设与解除都不受限；Windows 不支持（返回 EOPNOTSUPP）。
+    public static func setEgressInterfaceIndex(_ fd: Int32, _ index: UInt32) -> Int32 {
+        #if os(Windows)
+        return eopnotsupp
+        #elseif os(Linux)
+        // 这个值按网络字节序给，内核收到后再转回主机字节序
+        var value = UInt32(index).bigEndian
+        return setsockopt(fd, ipprotoIP, linuxIPUnicastIf, &value, socklen_t(MemoryLayout<UInt32>.size)) == 0 ? 0 : errno
+        #else
+        return setBoundInterfaceIndex(fd, index)
+        #endif
+    }
+
+    /// 回读 setEgressInterfaceIndex 当前钉住的接口索引；未钉或读取失败返回 nil
+    public static func egressInterfaceIndex(_ fd: Int32) -> UInt32? {
+        guard fd >= 0, supportsInterfaceBinding else { return nil }
+        // 三个平台各有一个编译分支：Windows 不能落进 Darwin 分支（IP_BOUND_IF 与 POSIX 句柄类型在那里都不存在）
+        #if os(Windows)
+        return nil
+        #elseif os(Linux)
+        var value: UInt32 = 0
+        var length = socklen_t(MemoryLayout<UInt32>.size)
+        guard getsockopt(fd, ipprotoIP, linuxIPUnicastIf, &value, &length) == 0 else { return nil }
+        let index = UInt32(bigEndian: value)
+        return index == 0 ? nil : index
+        #else
+        return boundInterfaceIndex(fd)
         #endif
     }
 
@@ -1334,6 +1383,11 @@ public enum SocketCompat {
     /// C 枚举常量，Swift 导入后的类型不保证能直接传给 Int32 形参。
     private static let ipprotoTCP: Int32 = 6
 
+    #if os(Linux)
+    /// IPPROTO_IP 的固定值 0，理由同 ipprotoTCP。只有 IP_UNICAST_IF 用得到，别的平台走 IP_BOUND_IF 的现成常量。
+    private static let ipprotoIP: Int32 = 0
+    #endif
+
     #if os(Windows)
     /// Int32 句柄 → SOCKET。-1 必须映射成完整的 INVALID_SOCKET（UINT_PTR 全 1），否则 0xFFFFFFFF
     /// 只是个普通句柄值，Winsock 会报 WSAENOTSOCK 而不是 WSAEBADF。
@@ -1353,6 +1407,8 @@ public enum SocketCompat {
     /// Linux UAPI `SO_BINDTOIFINDEX` 的固定值（asm-generic/socket.h，内核 ≥ 5.12）；
     /// 不经头文件常量，避免不同 libc 版本的宏缺失。
     private static let linuxSO_BINDTOIFINDEX: Int32 = 62
+    /// Linux UAPI `IP_UNICAST_IF` 的固定值 50（linux/in.h）；不经头文件常量，理由同上。
+    private static let linuxIPUnicastIf: Int32 = 50
     #else
     private static let sendFlags: Int32 = 0
     #endif

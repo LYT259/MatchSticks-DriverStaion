@@ -339,12 +339,13 @@ public struct MatchRoomClient: Sendable {
         guard started.id.rawValue > (latestMatchID?.rawValue ?? 0) else { return [] }
         // 统一开赛时刻相对房主此刻已经过去：这一局对本机已经作废，不补入。这一步只看帧里的两个数，
         // 不依赖时钟估计，也就不必先采信这一帧。
-        let lead = started.startAtMs > header.hostNowMs ? Int64(exactly: started.startAtMs - header.hostNowMs) : nil
-        guard let lead else { return missStart(started.id, at: now) }
+        guard started.startAtMs > header.hostNowMs else { return missStart(started.id, at: now) }
         // 距开赛的余量必须在合理范围内：离谱的提前期与「刚下发开赛」的事实对不上，不予采纳。
+        // 余量大到放不进 Int64 的帧同属此类——它没过去，不能当作「错过开赛」处理。
         // 先过这一道再采信这一帧的时钟：被丢弃的帧碰不得时钟估计，否则一帧 hostNowMs 离谱的伪造开赛帧
         // 会把估计带偏，让之后真正的开赛被误判成迟到。
-        guard MatchRoomProtocol.acceptedLeadMs.contains(lead) else { return [] }
+        guard let lead = Int64(exactly: started.startAtMs - header.hostNowMs),
+              MatchRoomProtocol.acceptedLeadMs.contains(lead) else { return [] }
         // 走到这里这一帧已被采纳（本机照它武装或作废），它的时钟可以采信。
         // 先采信再换算开赛时刻：带着开赛时刻的这一帧，是手里最新的一份样本。
         adoptClock(header, at: now)
