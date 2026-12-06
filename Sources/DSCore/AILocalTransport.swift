@@ -289,7 +289,7 @@ public final class AILocalListener: @unchecked Sendable {
             // 接走一条连接之后，名字上要立刻有下一个实例在听。留到下一轮再建的话，两条连接之间这个管道名上
             // 没有任何实例，别的进程可以在这个空档里抢占它，第二个监听器也能建得起来。
             do {
-                try pendingInstance()
+                _ = try pendingInstance()
             } catch {
                 stream.close()
                 throw error
