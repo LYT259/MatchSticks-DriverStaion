@@ -1080,6 +1080,45 @@ public enum SocketCompat {
         }
     }
 
+    /// 客户端打开命名管道失败时，Win32 错误码的数值与分类。纯 Swift、三平台都编得出，测试在任何平台上都能核对。
+    ///
+    /// 数值取自 winerror.h。这里记错过一次：把 ERROR_PIPE_BUSY 当成 233，而 233 是 ERROR_PIPE_NOT_CONNECTED。
+    /// 结果客户端碰上「所有实例都忙」时不重试，直接报系统错误，偶发连不上正在接别的连接的宿主。
+    public enum LocalPipeOpenError {
+        /// ERROR_FILE_NOT_FOUND：这个名字上没有管道
+        public static let fileNotFound: UInt32 = 2
+        /// ERROR_ACCESS_DENIED
+        public static let accessDenied: UInt32 = 5
+        /// ERROR_PIPE_BUSY：所有管道实例都忙
+        public static let pipeBusy: UInt32 = 231
+        /// ERROR_NO_DATA：管道正在关闭
+        public static let noData: UInt32 = 232
+        /// ERROR_PIPE_NOT_CONNECTED：另一端已经没有进程
+        public static let pipeNotConnected: UInt32 = 233
+
+        /// 等满宽限还是这个错误时的归类。
+        public enum Outcome: Equatable, Sendable {
+            /// 名字始终没出现：宿主没在跑
+            case hostNotRunning
+            /// 宿主在，但它的实例始终腾不出来
+            case refused
+            /// 其余
+            case system
+        }
+
+        /// 等一小会儿再试就可能成功的错误：实例都忙、管道正在关闭或刚断开、名字还没出现、访问暂时被拒。
+        public static func isTransient(_ error: UInt32) -> Bool {
+            error == pipeBusy || error == noData || error == pipeNotConnected
+                || error == fileNotFound || error == accessDenied
+        }
+
+        public static func outcome(afterRetries error: UInt32) -> Outcome {
+            if error == fileNotFound { return .hostNotRunning }
+            if error == pipeBusy || error == noData || error == pipeNotConnected { return .refused }
+            return .system
+        }
+    }
+
     #if os(Windows)
     /// 本机 IPC 的命名管道层。常量按 SDK 头文件写字面量，理由同文件开头。
     public enum LocalPipe {
@@ -1111,14 +1150,13 @@ public enum SocketCompat {
         private static let waitObject0: DWORD = 0
         private static let waitTimeout: DWORD = 258
         private static let infinite: DWORD = 0xFFFF_FFFF
-        // Win32 错误
+        // Win32 错误。打开管道时那几个的数值与分类在 LocalPipeOpenError（三平台都编得出，测试能核对）
         private static let errorIOPending: DWORD = 997
         private static let errorPipeConnected: DWORD = 535
         private static let errorBrokenPipe: DWORD = 109
         private static let errorNoData: DWORD = 232
-        private static let errorPipeBusy: DWORD = 233
-        private static let errorFileNotFound: DWORD = 2
-        private static let errorAccessDenied: DWORD = 5
+        private static let errorPipeNotConnected: DWORD = 233
+        private static let errorAccessDenied: DWORD = LocalPipeOpenError.accessDenied
         // NTSTATUS（落在 OVERLAPPED.Internal 里；这个字段是 ULONG_PTR，SDK 里导入成 UInt64）
         private static let statusEndOfFile: UInt64 = 0xC000_00FF
         private static let statusPipeBroken: UInt64 = 0xC000_014B
@@ -1219,8 +1257,7 @@ public enum SocketCompat {
                 }
                 if !isInvalid(opened) { return (opened, 0) }
                 let failure = GetLastError()
-                let transient = failure == errorPipeBusy || failure == errorFileNotFound || failure == errorAccessDenied
-                if !transient || Date() >= deadline { return (nil, failure) }
+                if !LocalPipeOpenError.isTransient(failure) || Date() >= deadline { return (nil, failure) }
                 Sleep(20)
             }
         }
@@ -1234,7 +1271,7 @@ public enum SocketCompat {
             var transferred: DWORD = 0
             if ReadFile(pipe, buffer, DWORD(count), &transferred, &overlapped) { return Int(transferred) }
             let pending = GetLastError()
-            if pending == errorBrokenPipe || pending == errorNoData { return 0 }
+            if pending == errorBrokenPipe || pending == errorNoData || pending == errorPipeNotConnected { return 0 }
             guard pending == errorIOPending else { return -2 }
             if WaitForSingleObject(event, DWORD(max(1, timeoutMs))) != waitObject0 {
                 // 超时：先取消这次读并等它结束，之后才能释放 OVERLAPPED 与事件。

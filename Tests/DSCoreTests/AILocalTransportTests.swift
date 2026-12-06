@@ -9,8 +9,36 @@ import DSCore
 func aiRunLocalTransportTests() {
     runTest("aiIPCProtocolShape", aiIPCProtocolShapeTests)
     runTest("aiLocalEndpoint", aiLocalEndpointTests)
+    runTest("aiLocalPipeOpenError", aiLocalPipeOpenErrorTests)
     runTest("aiLocalTransportLoopback", aiLocalTransportLoopbackTests)
     runTest("aiTokenFile", aiTokenFileTests)
+}
+
+// MARK: 打开命名管道的错误码
+
+/// 客户端打开命名管道失败时怎么归类。数值取自 winerror.h；纯 Swift，三平台都跑得动——
+/// 这种错不必等到 Windows 上真撞上才知道（曾经把 ERROR_PIPE_BUSY 记成 233，客户端碰上「实例都忙」就不重试了）。
+func aiLocalPipeOpenErrorTests() {
+    check(SocketCompat.LocalPipeOpenError.pipeBusy == 231, "ERROR_PIPE_BUSY is 231 in winerror.h")
+    check(SocketCompat.LocalPipeOpenError.pipeNotConnected == 233, "ERROR_PIPE_NOT_CONNECTED is 233; it is not ERROR_PIPE_BUSY")
+    check(SocketCompat.LocalPipeOpenError.noData == 232 && SocketCompat.LocalPipeOpenError.fileNotFound == 2
+          && SocketCompat.LocalPipeOpenError.accessDenied == 5, "ERROR_NO_DATA, ERROR_FILE_NOT_FOUND and ERROR_ACCESS_DENIED have their winerror.h values")
+    // 宿主正接着别的连接的那一瞬间，所有实例都忙：必须等一下再试，不能当成硬错误
+    check(SocketCompat.LocalPipeOpenError.isTransient(231), "a busy pipe is retried")
+    check(SocketCompat.LocalPipeOpenError.isTransient(2) && SocketCompat.LocalPipeOpenError.isTransient(5)
+          && SocketCompat.LocalPipeOpenError.isTransient(232) && SocketCompat.LocalPipeOpenError.isTransient(233),
+          "a missing, denied, closing or just disconnected pipe is retried too")
+    check(!SocketCompat.LocalPipeOpenError.isTransient(3) && !SocketCompat.LocalPipeOpenError.isTransient(87)
+          && !SocketCompat.LocalPipeOpenError.isTransient(0), "an unrelated error is not retried")
+    check(SocketCompat.LocalPipeOpenError.outcome(afterRetries: 2) == .hostNotRunning,
+          "a name that never appears means the host is not running")
+    check(SocketCompat.LocalPipeOpenError.outcome(afterRetries: 231) == .refused, "a pipe that stays busy is a refusal")
+    check(SocketCompat.LocalPipeOpenError.outcome(afterRetries: 233) == .refused
+          && SocketCompat.LocalPipeOpenError.outcome(afterRetries: 232) == .refused,
+          "a pipe that stays disconnected or closing is a refusal")
+    check(SocketCompat.LocalPipeOpenError.outcome(afterRetries: 5) == .system
+          && SocketCompat.LocalPipeOpenError.outcome(afterRetries: 87) == .system,
+          "a denied open and anything else stay a system error")
 }
 
 func aiPosixPermissions(_ url: URL) -> Int? {

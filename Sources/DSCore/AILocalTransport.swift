@@ -528,10 +528,12 @@ public enum AILocalDialer {
         #if os(Windows)
         let (handle, error) = SocketCompat.LocalPipe.openClient(name: endpoint.address, timeoutMs: timeoutMs)
         guard let handle, error == 0 else {
-            // ERROR_FILE_NOT_FOUND = 2（管道不存在），ERROR_PIPE_BUSY = 233
-            if error == 2 { throw Failure.hostNotRunning }
-            if error == 233 { throw Failure.refused }
-            throw Failure.system("open_pipe_\(error)")
+            // 数值与分类见 LocalPipeOpenError：2 是名字上没有管道（宿主没在跑），231 是实例始终都忙（被拒）
+            switch SocketCompat.LocalPipeOpenError.outcome(afterRetries: error) {
+            case .hostNotRunning: throw Failure.hostNotRunning
+            case .refused: throw Failure.refused
+            case .system: throw Failure.system("open_pipe_\(error)")
+            }
         }
         return AINamedPipeStream(pipe: handle, peer: endpoint.address)
         #else
