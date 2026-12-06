@@ -186,7 +186,10 @@ func sendDisableNowLatchTests() {
     Thread.sleep(forTimeInterval: 0.15)
     let enabledAfterDisable = responder.enabledCount
     let ticksAfterDisable = events.tickCount
-    Thread.sleep(forTimeInterval: 0.25)
+    // 不靠固定延时：负载高时 0.25s 里可能一个 tick 都没跑完，「持续失能」会因为没有样本而误判
+    // （2026-12-06 beta 门禁在负载下挂过这一条）。等闩锁期间真有 tick 跑过，再多留一小段。
+    _ = bindFailureWait(2.0) { events.tickCount > ticksAfterDisable }
+    Thread.sleep(forTimeInterval: 0.1)
     let latchedTicks = Array(events.tickEnabledHistory.dropFirst(ticksAfterDisable))
     check(responder.enabledCount == enabledAfterDisable,
           "sendDisableNow latch：旧 enabled 快照不会在后续 tick 复活")
@@ -195,7 +198,7 @@ func sendDisableNowLatchTests() {
 
     let ticksBeforeFalse = events.tickCount
     snapshot.enabled = false
-    check(bindFailureWait(1.0) { events.tickCount > ticksBeforeFalse },
+    check(bindFailureWaitUpperDisabledObserved(ticksBeforeFalse) { events.tickCount },
           "sendDisableNow latch：控制环观察到上层失能")
     snapshot.enabled = true
     check(bindFailureWait(2.0) { responder.enabledCount > enabledAfterDisable },
