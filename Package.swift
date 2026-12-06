@@ -22,7 +22,12 @@ let package = Package(
         .target(
             name: "DSCore",
             resources: [.process("Resources")], // 双语 en 表（Localization.swift 经 Bundle.module 查找）
-            swiftSettings: swiftV5
+            swiftSettings: swiftV5,
+            // 本机 IPC 与安全随机在 Windows 上用到的系统库（advapi32：进程令牌；bcrypt：BCryptGenRandom）
+            linkerSettings: [
+                .linkedLibrary("advapi32", .when(platforms: [.windows])),
+                .linkedLibrary("bcrypt", .when(platforms: [.windows])),
+            ]
         ),
         // C ABI 桥接层：只依赖 DSCore，可在 macOS / Linux / Windows 构建（Tauri 壳经此调用核心）
         .target(
@@ -44,6 +49,13 @@ let package = Package(
         // roboRIO 模拟器（本机端到端验证用，报告 §6 设计决策 3「录制即测试」的最小起步）
         .executableTarget(
             name: "MatchSticksDriverStaionSim",
+            dependencies: ["DSCore"],
+            swiftSettings: swiftV5
+        ),
+        // AI 专用 CLI（Phase 1：纯只读底座，ADR-0022）。只依赖 DSCore，macOS / Linux / Windows 都能构建；
+        // built with --product MatchSticksDriverStaionCLI
+        .executableTarget(
+            name: "MatchSticksDriverStaionCLI",
             dependencies: ["DSCore"],
             swiftSettings: swiftV5
         ),

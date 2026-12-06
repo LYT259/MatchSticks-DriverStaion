@@ -2,7 +2,8 @@
 # scripts/test-core.sh — 跨平台核心回归（DSCore + DSCoreTests）的统一入口
 #
 # 在 macOS / Linux / Windows（原生 Swift 工具链，Git Bash 下运行）上构建并运行 DSCoreTests（自带 runner，无 XCTest）。
-# 只构建 `--product DSCoreTests`：Sparkle 与 SwiftUI 主程序（macOS 专用）不参与，Linux/Windows 也能跑。
+# 只构建 `--product DSCoreTests` 与 AI 只读 CLI（`--product MatchSticksDriverStaionCLI`）：Sparkle 与 SwiftUI 主程序
+# （macOS 专用）不参与，Linux/Windows 也能跑。CLI 的真进程用例要求两个产物在同一个构建目录里。
 #
 # 覆盖范围（三平台同一套断言）：
 #   NI / MRC 编解码金样本与往返、msgpack / protobuf-lite、NT4 WebSocket 握手与帧、控制环 / 看门狗 /
@@ -10,6 +11,8 @@
 #   手柄识别与映射、练习时序、设置前缀迁移、数据目录迁移、双语表、WebUI 路由与回环 socket、
 #   联机练习房间（协议编解码、房间码、房主权威状态机、多成员内存回环；局域网传输层与房间发现走真实
 #   TCP/UDP 与线程，全部绑 127.0.0.1 的临时端口，不占固定端口）、
+#   AI 专用 CLI Phase 1（权限策略 / 租约 / 输入仲裁 / 审计 / 不可信数据、机器人侧 NT4 客户端、只读本机 IPC、
+#   日志导出与只读 CLI；本机 IPC 走隔离的 Unix 域套接字 / 命名管道，NT4 用回环临时端口）、
 #   SocketCompat 薄层回环往返（Linux 用 poll，Windows 用 Winsock select）、
 #   Tauri 壳安全对等（ADR-0021；CoreBridge 后端门禁 / 运行态锁 / 停机键 / 生命周期失能 / 看门狗与机器人急停回环；
 #   随 DSCoreTests 一起构建 libDSCoreFFI，回环用例只用隔离端口 UDP 12730/12731、TCP 12732）。
@@ -107,6 +110,8 @@ fi
 
 echo "== test-core.sh [$PLATFORM] =="
 echo "swift: $(swift --version 2>&1 | head -1)"
+# AI 只读 CLI 一并构建：它的进程入口只有十几行，DSCoreTests 里有一组用例直接拿这个可执行文件跑
+swift build --product MatchSticksDriverStaionCLI ${CONFIG[@]+"${CONFIG[@]}"}
 swift build --product DSCoreTests ${CONFIG[@]+"${CONFIG[@]}"}
 BIN="$(swift build --show-bin-path ${CONFIG[@]+"${CONFIG[@]}"} | tail -1)"
 # Windows（Git Bash）：SwiftPM 输出的是反斜杠路径，转成 MSYS 路径再给 [ -x ] 与执行用
@@ -126,5 +131,5 @@ else
 fi
 RC=$?
 set -e
-echo "== test-core.sh [$PLATFORM] 退出码 ${RC}（覆盖：DSCore 协议/控制环/安全/日志/映射/迁移/双语/WebUI/SocketCompat/联机房间；不含 macOS App/UI/E2E）=="
+echo "== test-core.sh [$PLATFORM] 退出码 ${RC}（覆盖：DSCore 协议/控制环/安全/日志/映射/迁移/双语/WebUI/SocketCompat/联机房间/AI 只读 CLI；不含 macOS App/UI/E2E）=="
 exit $RC
