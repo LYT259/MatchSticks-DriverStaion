@@ -6,10 +6,10 @@
 //!
 //! 就绪状态如实上报给桥接层（`ds_core_set_global_stop_state`）：未就绪时后端拒绝使能，回环探针会话除外。
 //!   macOS   CGEventTap（session tap，listenOnly）+ 输入监控权限 + 安全输入检测；监听循环另有存活探测
-//!   Windows WH_KEYBOARD_LL 低级钩子（只观察、总是 CallNextHookEx）；钩子靠本线程的消息泵投递，所以存活
-//!           证据 = 钩子句柄有效 + 消息泵在转
-//!   Linux   X11 XInput2 原始按键事件（root 窗口上被动接收，不抓键）；Wayland 没有全局只读观察的手段，
-//!           如实上报 notSupported
+//!   Windows WH_KEYBOARD_LL 低级钩子（只观察、总是 CallNextHookEx）；钩子回调靠本线程的消息泵投递，所以存活
+//!           证据 = 消息泵在转。这只是必要条件：泵在转不等于钩子还挂着（见 Windows 段 watchdog 的说明）
+//!   Linux   X11 XInput2 原始按键事件（root 窗口上被动接收、只订阅主设备，不抓键）；Wayland 没有全局只读观察的
+//!           手段，如实上报 notSupported
 use crate::ffi::{Core, GLOBAL_STOP, StopKey, StopSource};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -157,10 +157,13 @@ pub fn linux_session_decision(
 /// Windows 看门狗：消息泵多久没转算失效
 pub const WINDOWS_WATCHDOG_STALE_AFTER_MS: u64 = 2_000;
 
-/// Windows 看门狗一次采样后该上报什么（纯函数，三平台可测）。`listener_running` 是发出探测之后对
-/// 「监听线程仍在运行」的复核；`None` = 这一拍什么都不报。
+/// Windows 看门狗一次采样后该上报什么（纯函数，三平台可测）。`stale_millis` = 消息泵最近一次转动距今；
+/// `listener_running` 是发出探测之后对「监听线程仍在运行」的复核。`None` = 这一拍什么都不报：监听线程已经退出时
+/// 它自己会上报未就绪（并把状态锁死），看门狗晚到的这一拍不得再写回就绪。
 pub fn watchdog_evidence(stale_millis: u64, listener_running: bool) -> Option<i32> {
-    let _ = listener_running;
+    if !listener_running {
+        return None;
+    }
     Some(if stale_millis > WINDOWS_WATCHDOG_STALE_AFTER_MS {
         GLOBAL_STOP::LISTENER_UNAVAILABLE
     } else {
@@ -168,33 +171,53 @@ pub fn watchdog_evidence(stale_millis: u64, listener_running: bool) -> Option<i3
     })
 }
 
-/// 就绪状态的唯一出口：去重后报给桥接层。
+/// 就绪状态的唯一出口：去重后报给桥接层；监听线程退出（`retire`）之后锁死，任何上报都不再生效。
 #[derive(Clone)]
-pub struct Readiness(Arc<(Mutex<i32>, Core)>);
+pub struct Readiness(Arc<ReadinessShared>);
+
+struct ReadinessShared {
+    state: Mutex<ReadinessState>,
+    core: Core,
+}
+
+/// 上一次报出去的状态，以及监听线程是否已经退出。
+struct ReadinessState {
+    last: i32,
+    retired: bool,
+}
 
 impl Readiness {
     pub fn new(core: Core) -> Self {
-        Self(Arc::new((Mutex::new(GLOBAL_STOP::NOT_REPORTED), core)))
+        Self(Arc::new(ReadinessShared {
+            state: Mutex::new(ReadinessState { last: GLOBAL_STOP::NOT_REPORTED, retired: false }),
+            core,
+        }))
     }
 
-    /// 上报；状态没变则不打扰桥接层。返回是否发生变化。
+    /// 上报；状态没变则不打扰桥接层，监听线程退出之后一律不报。返回是否发生变化。
     pub fn publish(&self, state: i32) -> bool {
-        let mut last = self.0 .0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *last == state {
+        let mut last = self.0.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.retired || last.last == state {
             return false;
         }
-        *last = state;
-        self.0 .1.set_global_stop_state(state);
+        last.last = state;
+        self.0.core.set_global_stop_state(state);
         true
     }
 
-    /// 监听线程退出时调用。
+    /// 监听线程退出时调用：上报未就绪，并从此锁死。判定与上报在同一把锁里：看门狗那一拍要么赶在锁死之前
+    /// （随后被这里的未就绪盖掉），要么落在之后（被拒），不存在「未就绪已报、又晚到一个就绪」的交错。
     pub fn retire(&self) {
-        self.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+        let mut last = self.0.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        last.retired = true;
+        if last.last != GLOBAL_STOP::LISTENER_UNAVAILABLE {
+            last.last = GLOBAL_STOP::LISTENER_UNAVAILABLE;
+            self.0.core.set_global_stop_state(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+        }
     }
 
     fn core(&self) -> &Core {
-        &self.0 .1
+        &self.0.core
     }
 
     /// 把监听到的停机键交给桥接层裁决。全局来源：输入焦点与修饰键只有前台来源才有意义。
@@ -400,7 +423,7 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::{Readiness, GLOBAL_STOP};
+    use super::{Readiness, GLOBAL_STOP, watchdog_evidence};
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
@@ -413,9 +436,9 @@ mod platform {
     };
 
     const PING: u32 = WM_APP + 0x5D53; // "MS"
-    const STALE_AFTER_MS: u64 = 2_000;
 
     static READINESS: OnceLock<Readiness> = OnceLock::new();
+    /// 监听线程的消息泵所在线程；0 = 监听线程没在跑
     static THREAD_ID: AtomicU32 = AtomicU32::new(0);
     /// 消息泵最近一次转动的时间戳（毫秒）
     static LAST_PUMP: AtomicU64 = AtomicU64::new(0);
@@ -450,12 +473,14 @@ mod platform {
             let module = GetModuleHandleW(std::ptr::null());
             let hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard), module, 0);
             if hook.is_null() {
-                readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+                // 钩子没装上，本线程到此为止：没有之后恢复的路径，状态锁死为未就绪
+                readiness.retire();
                 return;
             }
             THREAD_ID.store(GetCurrentThreadId(), Ordering::Relaxed);
             readiness.publish(GLOBAL_STOP::READY);
             let mut message: MSG = std::mem::zeroed();
+            // GetMessageW：> 0 取到消息，0 = 收到 WM_QUIT，-1 = 出错。后两种都意味着泵停了，钩子再也收不到按键
             while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
                 LAST_PUMP.store(millis_since_start(), Ordering::Relaxed);
                 let _ = TranslateMessage(&message);
@@ -463,26 +488,35 @@ mod platform {
             }
             THREAD_ID.store(0, Ordering::Relaxed);
             let _ = UnhookWindowsHookEx(hook);
-            readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+            // 监听线程退出：上报未就绪并锁死。看门狗在它 100ms 的等待里晚到的那一拍写不回「就绪」
+            readiness.retire();
         }
     }
 
-    /// 钩子回调靠本线程的消息泵投递；泵不转 = 钩子已失效（系统会在超时后移除它）。
-    /// 每 500ms 给泵投一个空消息，2 秒内没被处理就报未就绪。
+    /// 存活探测：每 500ms 给监听线程的消息泵投一个空消息（PING），100ms 后看泵最近一次转动距今多久；
+    /// 超过 2 秒没转（泵卡死、线程被挂起）就报未就绪。探测之后会复核监听线程是否还在跑：不在跑就什么都不报，
+    /// 留给它自己退出时上报的未就绪。
+    ///
+    /// 证据的边界：PING 被处理只证明「消息泵还在转」，证明不了「钩子还挂在系统上」。低级钩子回调处理超过系统给的
+    /// 时限（LowLevelHooksTimeout）时，Windows 7 及以后会**静默移除** WH_KEYBOARD_LL——不产生错误，也没有任何
+    /// 通知（Microsoft 文档 LowLevelKeyboardProc：「the hook is silently removed without being called. There is no
+    /// way for the application to know whether the hook is removed」）。那之后泵照常转，本探测照常上报就绪：这种
+    /// 失效这里检测不到。本探测保证的只有另一半——监听线程一旦退出，状态锁死为未就绪。
     fn watchdog(readiness: Readiness) {
         loop {
             std::thread::sleep(Duration::from_millis(500));
             let thread = THREAD_ID.load(Ordering::Relaxed);
-            if thread == 0 { continue; }
+            if thread == 0 {
+                continue;
+            }
             unsafe {
                 let _ = PostThreadMessageW(thread, PING, 0, 0);
             }
             std::thread::sleep(Duration::from_millis(100));
-            let last = LAST_PUMP.load(Ordering::Relaxed);
-            if millis_since_start().saturating_sub(last) > STALE_AFTER_MS {
-                readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
-            } else {
-                readiness.publish(GLOBAL_STOP::READY);
+            let stale = millis_since_start().saturating_sub(LAST_PUMP.load(Ordering::Relaxed));
+            // 发出探测之后监听线程可能已经退出：以复核时的线程状态为准
+            if let Some(state) = watchdog_evidence(stale, THREAD_ID.load(Ordering::Relaxed) != 0) {
+                readiness.publish(state);
             }
         }
     }

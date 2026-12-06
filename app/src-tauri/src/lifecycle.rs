@@ -84,11 +84,11 @@ pub fn windows_message_reason(message: u32, wparam: usize) -> Option<i32> {
 }
 
 /// Windows 上监视器是否可用（纯函数，三平台可测）。`subclassed` = 主窗口子类化成功（睡眠靠它收 WM_POWERBROADCAST）；
-/// `session_notification` = `WTSRegisterSessionNotification` 成功（锁屏 / 切用户靠它）。
+/// `session_notification` = `WTSRegisterSessionNotification` 成功（锁屏 / 切用户靠它）。两路缺一不可：缺哪一路，
+/// 哪一路的边界就没人报，与 Linux「任一订阅线程失活即不可用」同口径。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn windows_monitor_state(subclassed: bool, session_notification: bool) -> i32 {
-    let _ = session_notification;
-    if subclassed { LifecycleMonitor::ACTIVE } else { LifecycleMonitor::UNAVAILABLE }
+    if subclassed && session_notification { LifecycleMonitor::ACTIVE } else { LifecycleMonitor::UNAVAILABLE }
 }
 
 /// 一组订阅线程的失活账本（Linux 的 D-Bus 监视用；逻辑本身三平台可测）。
@@ -468,10 +468,11 @@ mod platform {
                 (subclassed, session)
             }
         };
-        let active = super::windows_monitor_state(state.0, state.1) == LifecycleMonitor::ACTIVE;
-        monitor(super::windows_monitor_state(state.0, state.1));
-        if !active || !state.1 {
-            eprintln!("lifecycle monitor: subclassed={} session_notification={}", state.0, state.1);
+        // 睡眠（WM_POWERBROADCAST）与锁屏 / 切用户（WM_WTSSESSION_CHANGE）两路都必须有人收；缺一路就按不可用上报
+        let reported = super::windows_monitor_state(state.0, state.1);
+        monitor(reported);
+        if reported != LifecycleMonitor::ACTIVE {
+            eprintln!("lifecycle monitor unavailable: subclassed={} session_notification={}", state.0, state.1);
         }
     }
 
