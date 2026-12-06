@@ -349,8 +349,10 @@ public final class AILocalListener: @unchecked Sendable {
         if pending != nil { return pending }
         let (handle, error) = SocketCompat.LocalPipe.createInstance(name: endpoint.address, firstInstance: false)
         guard let handle, error == 0 else { throw Failure.system("create_pipe_\(error)") }
-        let created = AICloseOnce(handle, interrupt: { SocketCompat.LocalPipe.cancelPendingIO($0) },
-                                  release: { SocketCompat.LocalPipe.release($0) })
+        // 句柄在这里已经解过可选；泛型参数写明，持有者存的仍是「可为空的句柄」，和 pending 一致
+        let created: AICloseOnce<SocketCompat.LocalPipe.PipeHandle> =
+            AICloseOnce(handle, interrupt: { SocketCompat.LocalPipe.cancelPendingIO($0) },
+                        release: { SocketCompat.LocalPipe.release($0) })
         pending = created
         return created
     }

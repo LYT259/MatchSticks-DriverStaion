@@ -1119,9 +1119,9 @@ public enum SocketCompat {
         private static let errorPipeBusy: DWORD = 233
         private static let errorFileNotFound: DWORD = 2
         private static let errorAccessDenied: DWORD = 5
-        // NTSTATUS（落在 OVERLAPPED.Internal 里）
-        private static let statusEndOfFile: UInt = 0xC000_00FF
-        private static let statusPipeBroken: UInt = 0xC000_014B
+        // NTSTATUS（落在 OVERLAPPED.Internal 里；这个字段是 ULONG_PTR，SDK 里导入成 UInt64）
+        private static let statusEndOfFile: UInt64 = 0xC000_00FF
+        private static let statusPipeBroken: UInt64 = 0xC000_014B
 
         static func isInvalid(_ handle: PipeHandle) -> Bool {
             guard let handle else { return true }
@@ -1163,11 +1163,11 @@ public enum SocketCompat {
             }
             var openMode: DWORD = pipeAccessDuplex | fileFlagOverlapped
             if firstInstance { openMode |= fileFlagFirstPipeInstance }
-            return descriptor.withUnsafeMutableBufferPointer { raw -> (PipeHandle, DWORD) in
+            return descriptor.withUnsafeBufferPointer { raw -> (PipeHandle, DWORD) in
                 // bInheritHandle 保持零值：子进程继承不到这条管道
                 var attributes = SECURITY_ATTRIBUTES()
                 attributes.nLength = DWORD(MemoryLayout<SECURITY_ATTRIBUTES>.size)
-                attributes.lpSecurityDescriptor = raw.baseAddress
+                attributes.lpSecurityDescriptor = UnsafeMutableRawPointer(mutating: raw.baseAddress)
                 let created: PipeHandle = name.withCString(encodedAs: UTF16.self) { wide in
                     CreateNamedPipeW(wide, openMode, pipeRejectRemoteClients, pipeUnlimitedInstances,
                                      65_536, 65_536, 1_000, &attributes)
@@ -1247,7 +1247,7 @@ public enum SocketCompat {
         }
 
         /// 重叠操作结束后的结果：成功是完成的字节数，对端关闭是 0，其余（取消、出错）取 fallback。
-        private static func completed(status: UInt, bytes: UInt, fallback: Int) -> Int {
+        private static func completed(status: UInt64, bytes: UInt64, fallback: Int) -> Int {
             if status == 0 { return Int(bytes) }
             if status == statusEndOfFile || status == statusPipeBroken { return 0 }
             return fallback
