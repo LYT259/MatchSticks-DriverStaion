@@ -63,8 +63,11 @@ public struct MatchRoomTimings: Sendable, Hashable {
         guard roomLostTimeout.isFinite, roomLostTimeout > hostTimeout else { return false }
         guard reservationRetention.isFinite, reservationRetention > memberTimeout else { return false }
         guard startLead.isFinite, startTolerance.isFinite, startTolerance > 0, startTolerance < startLead else { return false }
-        let leadMs = Int64(startLead * 1000)
-        return MatchRoomProtocol.acceptedLeadMs.contains(leadMs)
+        // 在 Double 里比，不先转成整数：先转 Int64 的话，大到离谱的有限值会溢出，进程直接崩溃。
+        // 房主下发开赛时刻用的是毫秒截断值，这里按同样的截断判范围。
+        let leadMs = (startLead * 1000).rounded(.towardZero)
+        return leadMs >= Double(MatchRoomProtocol.acceptedLeadMs.lowerBound)
+            && leadMs <= Double(MatchRoomProtocol.acceptedLeadMs.upperBound)
     }
 }
 

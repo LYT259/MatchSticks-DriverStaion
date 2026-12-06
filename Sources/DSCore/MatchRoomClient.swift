@@ -212,7 +212,9 @@ public struct MatchRoomClient: Sendable {
         // 一个成员会把别人的入房确认（连同别人的身份与凭证）当成自己的。
         case .joined(let header, let member, let token, let requestID, let value)
         where requestID == pending.requestID && token == resumeToken:
-            guard value.isValid else { return abandonPending(.inconsistentHost) }
+            // 随附的权威快照必须是本机要进的那个房间。房间码对不上，对端就不是自己要找的房主：
+            // 不能拿它的快照当房间状态，更不能按它给的成员号行事。
+            guard value.isValid, value.roomCode == roomCode else { return abandonPending(.inconsistentHost) }
             roomID = header.roomID
             memberID = member
             resumeToken = token
@@ -222,7 +224,7 @@ public struct MatchRoomClient: Sendable {
             lastHostFrameAt = now
             lastHeartbeatAt = nil
             self.pending = nil
-            noteHostClock(header.hostNowMs, at: now)
+            adoptClock(header, at: now)
             return [.local(pending.isRejoin ? .reattached : .joined(member))]
         // 入房 / 重连的发送者还没有身份：回给它的拒绝不带成员号，带成员号的是回给在册成员的。
         case .rejected(_, let memberID, let requestID, let reason) where requestID == pending.requestID:
@@ -241,7 +243,7 @@ public struct MatchRoomClient: Sendable {
         guard header.roomID == roomID else { return [] }
         // 任何本房间的合法报文都证明房主还活着，哪怕它的版本号已经过期。
         lastHostFrameAt = now
-        noteHostClock(header.hostNowMs, at: now)
+        // 时钟估计则只采信被采纳的帧（见 adoptClock）：被丢弃的帧碰不得它。
 
         switch event {
         case .joined:
@@ -250,6 +252,8 @@ public struct MatchRoomClient: Sendable {
             // 只认房主明确回给本机身份的拒绝：别的成员的请求号可能与本机还在等的那条相同。
             guard memberID == self.memberID, let index = outstanding.firstIndex(of: requestID) else { return [] }
             outstanding.remove(at: index)
+            // 回给在册成员的拒绝不看版本号：哪怕晚于更新的快照到达，它回答的那条请求仍然在等结果。
+            if header.revision >= (revision ?? 0) { adoptClock(header, at: now) }
             return [.local(.rejected(reason))]
         default:
             break
@@ -262,6 +266,7 @@ public struct MatchRoomClient: Sendable {
         switch event {
         case .snapshot(_, let value):
             guard value.isValid else { return endRoom(.inconsistentHostState, safety: .inconsistentHostState) }
+            adoptClock(header, at: now)
             let unseen = latestMatchID
             snapshot = value
             revision = header.revision
@@ -275,15 +280,22 @@ public struct MatchRoomClient: Sendable {
                 }
                 return outputs + beginRejoin(at: now)
             }
+            // 本机还在跟随的那一局必须和这份权威状态对得上：对不上就先收尾，再谈别的。
+            let aligned = alignMatch(with: value.state)
             // 房主把本机列在某一局里，而本机还没采纳过这一局的开始。开赛帧丢了也没关系：
             // 权威快照带着同一局的全部信息——还在等待开赛就照常开始，开赛时刻已经过了就作废。
             // 不这样处理，本机会一直不参赛，而房主仍把它当作参赛者。
-            if let listed = value.state.match, listed.participants.contains(where: { $0.id == memberID }),
+            // 只有仍在进行的局次（等待开赛 / 比赛中）可以这样补。已结束那一局的名单里也可能有本机：
+            // 那不是「还没开始」，本机既不能被它武装起来，也不算错过开赛——无从作废，更不必为此重连。
+            var ongoing: MatchRoomMatch?
+            if case .armed(let listed) = value.state { ongoing = listed }
+            if case .running(let listed) = value.state { ongoing = listed }
+            if let listed = ongoing, listed.participants.contains(where: { $0.id == memberID }),
                listed.id.rawValue > (unseen?.rawValue ?? 0) {
-                return arm(listed, schedule: value.schedule, header: header, at: now)
+                return aligned + arm(listed, schedule: value.schedule, header: header, at: now)
             }
             if let matchID = value.state.match?.id { noteLatest(matchID) }
-            return []
+            return aligned
 
         case .matchStarted(_, let started, let schedule):
             // 房间状态必须还是大厅（这一局是全新的一局），或已经是这一局的「等待开赛」（快照先到）。
@@ -300,6 +312,7 @@ public struct MatchRoomClient: Sendable {
         case .matchEnded(_, let matchID, let reason):
             // 只对本机正在跟随的那一局生效；别的局次的结束帧一律不理。
             guard let current = match, current.id == matchID else { return [] }
+            adoptClock(header, at: now)
             match = nil
             revision = header.revision
             return [.local(.matchEnded(matchID, reason))]
@@ -321,6 +334,9 @@ public struct MatchRoomClient: Sendable {
               started.participants.contains(where: { $0.id == memberID }) else { return [] }
         // 局次号只认权威快照与已采纳的开赛帧：旧的、重放的、作废过的一律不理。
         guard started.id.rawValue > (latestMatchID?.rawValue ?? 0) else { return [] }
+        // 走到这里这一帧已被采纳（本机照它武装或作废），它的时钟可以采信。
+        // 先采信再换算开赛时刻：带着开赛时刻的这一帧，是手里最新的一份样本。
+        adoptClock(header, at: now)
         let startAt = TimeInterval(started.startAtMs) / 1000 + (bestClockOffset ?? 0)
         // 统一开赛时刻在本机已经过去：不中途跳进已经开始的局次。
         // 成员端自己不参赛还不够——要立刻告诉房主把自己移出本局，否则房主仍把它当作参赛者。
@@ -333,6 +349,29 @@ public struct MatchRoomClient: Sendable {
         match = MatchRoomLocalMatch(id: started.id, schedule: schedule, startAt: startAt,
                                     participants: started.participants)
         return [.local(.matchArmed(started.id, startIn: startAt - now))]
+    }
+
+    /// 把本机还在跟随的那一局与房主的权威状态对齐。结束帧可能丢：快照说这一局已经结束、已经回到大厅、
+    /// 名单里已经没有本机、或者房主已经换到别的局次——本机就不能再按自己的时间表跑下去。
+    private mutating func alignMatch(with state: MatchRoomRoomState) -> [MatchRoomOutput] {
+        guard let current = match else { return [] }
+        // 这一局（或更新的局次）已经结束：按房主给的原因收尾。本机曾在这一局里，所以只报结束，不报失能。
+        if case .finished(_, let reason) = state, let ended = state.match, ended.id >= current.id {
+            match = nil
+            return [.local(.matchEnded(current.id, reason))]
+        }
+        if let listed = state.match {
+            if listed.id == current.id {
+                // 房主手里还是这一局，名单里也还有本机：一致。
+                if listed.participants.contains(where: { $0.id == memberID }) { return [] }
+            } else if listed.id < current.id {
+                // 房主手里的局次反而比本机的旧：对不上，不理（与结束帧同样的规矩）。
+                return []
+            }
+        }
+        // 房主不再确认本机在这一局里：立即失能并中止。
+        match = nil
+        return [.disableAndAbort(.droppedByHost, matchID: current.id)]
     }
 
     // MARK: 周期推进
@@ -469,16 +508,27 @@ public struct MatchRoomClient: Sendable {
 
     // MARK: 工具
 
+    /// 采纳一帧房主报文时给它记一个时钟样本。只有通过了版本号与身份校验、本机确实照它行事的帧才到这里：
+    /// 被丢弃的帧（过期版本号、名单里没有本机、别的局次）碰不得时钟估计——
+    /// 否则一帧伪造的报文就能把统一开赛时刻整体带偏。
+    private mutating func adoptClock(_ header: MatchRoomEventHeader, at now: TimeInterval) {
+        noteHostClock(header.hostNowMs, at: now)
+    }
+
     /// 房主时钟 → 本机时钟的偏移样本。网络延迟只会让样本偏大，所以取最近几秒里最小的那个，最接近真值。
     /// 已有估计时，离估计太远的样本不采：两个单调钟之间的偏移只会缓慢漂移，跳变只可能来自不可信的报文——
     /// 不设这道门，一帧伪造的报文就能把估计带偏，让之后真正的开赛被误判成迟到。
     private mutating func noteHostClock(_ hostNowMs: UInt64, at now: TimeInterval) {
-        let offset = now - TimeInterval(hostNowMs) / 1000
-        if let best = bestClockOffset, abs(offset - best) > Self.maxClockOffsetJump { return }
-        clockSamples.append((at: now, offset: offset))
+        // 先清掉观察窗口之外的旧样本，再判跳变。顺序反过来的话，一个迟迟不走的坏样本
+        // （比如第一帧迟到留下的）会一直把正常样本挡在门外，也就没有任何东西再去触发清理：估计永远卡死。
         while let first = clockSamples.first, now - first.at > Self.clockFilterWindow {
             clockSamples.removeFirst()
         }
+        let offset = now - TimeInterval(hostNowMs) / 1000
+        if let best = bestClockOffset, abs(offset - best) > Self.maxClockOffsetJump { return }
+        // 快照与紧跟其后的开赛帧常带着同一份帧头：同一样本不记两次。
+        if let last = clockSamples.last, last.at == now, last.offset == offset { return }
+        clockSamples.append((at: now, offset: offset))
     }
 
     /// 时钟偏移估计允许的最大跳变（秒）。
@@ -492,8 +542,9 @@ public struct MatchRoomClient: Sendable {
     }
 
     private mutating func nextRequestID() -> UInt32 {
-        defer { nextRequestValue += 1 }
-        return nextRequestValue
+        let value = nextRequestValue
+        nextRequestValue = MatchRoomCommand.nextRequestID(after: value)
+        return value
     }
 
     private func resolve(_ now: TimeInterval?) -> TimeInterval {

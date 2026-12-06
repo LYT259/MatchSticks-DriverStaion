@@ -681,7 +681,7 @@ func matchRoomLoopbackLostStartFrameTests() {
     lost.advance(0.4)
     check(lost.host.state.match?.id == roomMatch(1) && lost.client("a")?.isParticipating == false,
           "the host is waiting to start while the member has heard nothing")
-    lost.dropStartFrames("a", true)
+    lost.dropFrames("a", .start, true)
     lost.cut("a", toHost: true, toClient: true)
     lost.advance(0.3)
     check(lost.client("a")?.isParticipating == true, "the next authoritative snapshot starts the match for the member anyway")
@@ -738,6 +738,472 @@ func matchRoomLoopbackLostStartFrameTests() {
           && deaf.commandCount("a") == sendsBefore,
           "a retransmitted start frame for a match already forfeited changes nothing")
     deaf.assertConsistent()
+}
+
+// MARK: - 结束帧丢失：随后的权威快照同样让本机停赛
+
+func matchRoomLoopbackLostEndFrameTests() {
+    // 房主中止，结束帧丢了：随后的权威快照说这一局已经结束，本机立刻停，不等自己时间表走完
+    let aborted = roomNetStarted(ready: ["a"], waiting: ["b"])
+    aborted.advance(3)
+    check(roomLocal(aborted.notices("a")) == [.matchStarted(roomMatch(1))]
+          && roomLocal(aborted.takeHostNotices()) == [.matchStarted(roomMatch(1))],
+          "host and participant are both following the match before the abort")
+    aborted.dropFrames("a", .end, true)
+    aborted.abortMatch()
+    let aOut = aborted.notices("a")
+    check(roomLocal(aOut) == [.matchEnded(roomMatch(1), .abortedByHost)] && aborted.client("a")?.isParticipating == false,
+          "a participant that loses the end frame stops on the authoritative snapshot that says the match was aborted")
+    check(roomSafety(aOut).isEmpty, "a match ended by the host raises no disable event, only the end")
+    check(roomLocal(aborted.notices("b")).isEmpty && roomLocal(aborted.takeHostNotices()) == [.matchEnded(roomMatch(1), .abortedByHost)],
+          "the host ends its own timeline the same way; a waiting member hears nothing")
+    aborted.advance(5)
+    check(roomLocal(aborted.notices("a")).isEmpty && aborted.client("a")?.currentPhase == nil,
+          "it never produces another match event for the aborted match")
+    aborted.assertConsistent()
+
+    // 自然结束：本机的时钟估计比房主慢 1 秒（入房确认和开赛帧都被扣了 1 秒才送到，之前的快照都丢了），
+    // 所以它自己的时间表要比房主晚 1 秒才走完。结束帧丢了之后，它该跟着房主停，而不是多跑那 1 秒。
+    let natural = MatchRoomLoopback()
+    natural.createRoom()
+    for (phase, seconds) in [(MatchRoomPhase.auto, 2), (.transition, 1), (.teleop, 30)] {
+        natural.hostCall { host, now in host.setDuration(seconds, for: phase, at: now) }
+    }
+    natural.addNode("a")
+    natural.hold("a", true)
+    natural.dropFrames("a", .snapshots, true)
+    natural.join("a")
+    natural.join("b")
+    natural.advance(1)
+    natural.releaseHeld("a")
+    check(natural.client("a")?.stage == .inRoom, "the member is in the room once its delayed confirmation arrives")
+    natural.setReady("a")
+    natural.hostCall { host, now in host.setReady(true, at: now) }
+    natural.hold("a", true)
+    natural.startMatch()
+    natural.advance(1)
+    check(natural.client("a")?.isParticipating == false && natural.host.state.match?.id == roomMatch(1),
+          "precondition: the host has started match 1 and the member has not heard yet")
+    natural.releaseHeld("a")
+    natural.dropFrames("a", .snapshots, false)
+    natural.dropFrames("a", .end, true)
+    natural.drainAll()
+    if let startAt = natural.client("a")?.match?.startAt, let hostStart = natural.host.currentMatch?.startAtMs {
+        check(abs(startAt - 4) < 0.05 && abs(Double(hostStart) - 3_000) <= 1,
+              "precondition: the member's timeline runs one second behind the host's (host \(hostStart) ms, member \(startAt) s)")
+    } else {
+        check(false, "precondition: the member is armed for the match")
+    }
+    natural.advance(34.6)
+    let aNatural = roomLocal(natural.notices("a"))
+    check(aNatural == [.matchStarted(roomMatch(1)), .phaseChanged(roomMatch(1), .transition), .phaseChanged(roomMatch(1), .teleop),
+                       .matchEnded(roomMatch(1), .completed)]
+          && natural.client("a")?.isParticipating == false,
+          "a participant that loses the end frame stops with the host instead of running on to the end of its own lagging schedule")
+    check(natural.host.state.match?.id == roomMatch(1), "the host has finished the match by then")
+    natural.assertConsistent()
+
+    // 回大厅的快照：房主已经收尾回到大厅，本机还在跑那一局 → 失能并中止
+    let lobby = roomNetStarted(ready: ["a"], waiting: ["b"])
+    lobby.advance(5.6)
+    check(roomLocal(lobby.notices("a")) == [.matchStarted(roomMatch(1)), .phaseChanged(roomMatch(1), .transition),
+                                           .phaseChanged(roomMatch(1), .teleop)],
+          "the participant is in Teleop before it stops hearing the host")
+    lobby.cut("a", toHost: true, toClient: false)
+    lobby.abortMatch()
+    lobby.returnToLobby()
+    lobby.cut("a", toHost: true, toClient: true)
+    lobby.advance(1.2)
+    let aLobby = lobby.notices("a")
+    check(aLobby == [.disableAndAbort(.droppedByHost, matchID: roomMatch(1))] && lobby.client("a")?.isParticipating == false,
+          "a participant that only learns from a lobby snapshot that its match is over is told to disable and abort")
+    check(lobby.client("a")?.stage == .inRoom && lobby.client("a")?.roomState?.isLobby == true,
+          "it stays in the room, back in the lobby like everyone else")
+    lobby.assertConsistent()
+
+    // 名单里已经没有本机，但本机没收到带失联标记的快照（它在线，只是被移出了这一局）
+    let removed = roomNetStarted(ready: ["a"], waiting: ["b"])
+    removed.advance(3)
+    check(roomLocal(removed.notices("a")) == [.matchStarted(roomMatch(1))], "the participant is in Auto before the host drops it")
+    guard var thinner = removed.host.snapshot, case .running(var running) = thinner.state else {
+        check(false, "precondition: the host is running the match")
+        removed.assertConsistent()
+        return
+    }
+    running.participants.removeAll { $0.id != .host }
+    thinner.state = .running(running)
+    removed.inject("a", raw: roomEventFrame(.snapshot(
+        header: MatchRoomEventHeader(roomID: removed.host.roomID ?? MatchRoomID(rawValue: 0),
+                                     revision: (removed.client("a")?.revision ?? 0) + 5,
+                                     hostNowMs: UInt64(removed.now * 1000), audience: .broadcast),
+        value: thinner)))
+    let aRemoved = removed.notices("a")
+    check(aRemoved == [.disableAndAbort(.droppedByHost, matchID: roomMatch(1))] && removed.client("a")?.isParticipating == false,
+          "a participant missing from the match in the authoritative snapshot is told to disable and abort")
+    check(removed.client("a")?.stage == .inRoom, "it stays in the room as a spectator")
+    removed.assertConsistent()
+
+    // 房主已经开出了下一局，本机还在跑上一局：上一局按被房主移出收尾（失能并中止），本机在名单里就照常接受新一局
+    let next = roomNetStarted(ready: ["a"], waiting: ["b"])
+    next.advance(5.6)
+    check(roomLocal(next.notices("a")) == [.matchStarted(roomMatch(1)), .phaseChanged(roomMatch(1), .transition),
+                                          .phaseChanged(roomMatch(1), .teleop)],
+          "the participant is in Teleop before it stops hearing the host")
+    next.cut("a", toHost: true, toClient: false)
+    next.abortMatch()
+    next.returnToLobby()
+    // 本机不知道上一局已经结束，照常提交 Ready；房主在大厅里照常接受，并开出第二局
+    next.setReady("a")
+    next.hostCall { host, now in host.setReady(true, at: now) }
+    next.startMatch()
+    next.cut("a", toHost: true, toClient: true)
+    // 等待开赛期间房主每 0.2 秒重发一次快照：第一份在 0.2–0.3 秒后到，离开赛还有 1.7–1.8 秒
+    next.advance(1.2)
+    let aNext = next.notices("a")
+    if aNext.first == .disableAndAbort(.droppedByHost, matchID: roomMatch(1)),
+       case .local(.matchArmed(let matchID, let startIn))? = aNext.last, aNext.count == 2 {
+        check(matchID == roomMatch(2) && startIn > 1.5 && startIn <= 1.9,
+              "the stale match is closed out as dropped by the host, and the member is armed for the new one (start in \(startIn) s)")
+    } else {
+        check(false, "the stale match ends in a disable and the new match arms the member, got \(aNext)")
+    }
+    next.advance(2.2)
+    check(roomLocal(next.notices("a")) == [.matchStarted(roomMatch(2))] && next.client("a")?.currentPhase == .auto
+          && next.host.currentMatch?.participants.contains { $0.id == next.memberID("a") } == true,
+          "it starts the new match at its unified instant")
+    next.assertConsistent()
+}
+
+// MARK: - 已结束那一局的快照：不能把本机武装起来，也不算错过开赛
+
+func matchRoomLoopbackFinishedSnapshotTests() {
+    // 开赛帧与等待开赛期间的快照都没送到，等待期间房主就中止了这一局：
+    // 本机对这一局唯一见到的是「它已经结束」的权威快照，而名单里仍有本机。
+    let early = roomNet(["a", "b"])
+    early.hostCall { host, now in host.setReady(true, at: now) }
+    early.setReady("a")
+    early.cut("a", toHost: true, toClient: false)
+    early.startMatch()
+    early.abortMatch()
+    early.cut("a", toHost: true, toClient: true)
+    early.drainAll()
+    early.advance(1.2)
+    let aEarly = early.notices("a")
+    check(aEarly.isEmpty, "a snapshot of an already-finished match arms nobody: \(aEarly)")
+    check(early.client("a")?.isParticipating == false && early.client("a")?.currentPhase == nil,
+          "the member is not armed and has not started a match the host already aborted")
+    check(early.client("a")?.stage == .inRoom && early.client("a")?.roomState?.match?.id == roomMatch(1),
+          "it stays in the room and only sees the finished match")
+    check(early.sentCommands("a").allSatisfy { if case .rejoinRoom = $0 { return false }; return true },
+          "it never asks to rejoin over a match it was never armed for")
+    early.advance(3)
+    check(roomLocal(early.notices("a")).isEmpty && early.client("a")?.isParticipating == false,
+          "nothing ever starts for that match, not even at its long-passed start instant")
+    early.assertConsistent()
+
+    // 同样的快照在统一开赛时刻之后才到：也不算「错过开赛」。本机从未在这一局里，无从作废。
+    // 房主超时放宽到 8 秒，成员听不到房主的那 2.5 秒不算失联。
+    let patient = MatchRoomTimings(heartbeatInterval: 1, armingInterval: 0.2, memberTimeout: 3, hostTimeout: 8,
+                                   roomLostTimeout: 20, reservationRetention: 10, startLead: 2, joinTimeout: 2)
+    let late = roomNet(["a", "b"], timings: patient)
+    late.hostCall { host, now in host.setReady(true, at: now) }
+    late.setReady("a")
+    late.cut("a", toHost: true, toClient: false)
+    late.startMatch()
+    late.advance(1)
+    late.abortMatch()
+    late.advance(1.5)
+    late.cut("a", toHost: true, toClient: true)
+    late.drainAll()
+    late.advance(1.2)
+    check(late.client("a")?.roomState?.match?.id == roomMatch(1) && late.client("a")?.roomState?.isLobby == false,
+          "precondition: the member has adopted the finished-match snapshot")
+    let aLate = late.notices("a")
+    check(aLate.isEmpty, "a finished-match snapshot arriving after the start instant forfeits nothing: \(aLate)")
+    check(late.client("a")?.stage == .inRoom && late.client("a")?.isParticipating == false,
+          "the member is still in the room as a spectator, not stuck rejoining")
+    check(late.sentCommands("a").allSatisfy { if case .rejoinRoom = $0 { return false }; return true },
+          "no rejoin is requested")
+    late.assertConsistent()
+}
+
+// MARK: - 权威版本号：房主每次状态变化都 +1，包括周期推进与关房里的变化
+
+func matchRoomLoopbackRevisionTests() {
+    // 成员心跳超时：变化是在 poll() 里发现的。b 两个方向都断：发不出心跳，也收不到快照、无从重连。
+    let net = roomNet(["a", "b"])
+    let b = net.memberID("b")
+    net.cut("b", toHost: false, toClient: false)
+    let beforeTimeout = net.host.revision
+    net.advance(3.3)
+    check(net.host.members.first { $0.id == b }?.isConnected == false, "precondition: the silent member is marked disconnected")
+    check(net.host.revision == beforeTimeout + 1, "a member timing out in poll() advances the revision by exactly 1")
+
+    // 身份保留到期：记录是在 poll() 里删除的
+    let beforeExpiry = net.host.revision
+    net.advance(10.3)
+    check(net.host.members.allSatisfy({ $0.id != b }), "precondition: the reservation has expired")
+    check(net.host.revision == beforeExpiry + 1, "an expired reservation removed in poll() advances the revision by exactly 1")
+    net.assertConsistent()
+
+    // 等待开赛 → 比赛中
+    let started = roomNetStarted(ready: ["a"])
+    let beforeRunning = started.host.revision
+    started.advance(2.3)
+    check(started.client("a")?.currentPhase == .auto, "precondition: the match is running")
+    check(started.host.revision == beforeRunning + 1, "a match moving from armed to running in poll() advances the revision by exactly 1")
+    started.assertConsistent()
+
+    // 关闭房间
+    let closed = roomNet(["a"])
+    let beforeClose = closed.host.revision
+    closed.closeRoom()
+    check(!closed.host.isHosting && closed.host.revision == beforeClose + 1, "closing the room advances the revision by exactly 1")
+    closed.assertConsistent()
+
+    // 乱序：变化之前的旧快照晚到，不能把已经掉线的成员「拉回在线」
+    let reordered = roomNet(["a", "b"])
+    let offline = reordered.memberID("b")
+    guard let older = reordered.client("a")?.snapshot, let olderRevision = reordered.client("a")?.revision,
+          let room = reordered.host.roomID else {
+        check(false, "precondition: the room is open and member a has a snapshot")
+        reordered.assertConsistent()
+        return
+    }
+    reordered.cut("b", toHost: false, toClient: false)
+    reordered.advance(3.3)
+    guard let freshRevision = reordered.client("a")?.revision,
+          reordered.client("a")?.snapshot?.members.first { $0.id == offline }?.isConnected == false else {
+        check(false, "precondition: member a has seen member b drop")
+        reordered.assertConsistent()
+        return
+    }
+    check(freshRevision > olderRevision, "the snapshot that reports the disconnect carries a newer revision")
+    reordered.inject("a", raw: roomEventFrame(.snapshot(
+        header: MatchRoomEventHeader(roomID: room, revision: olderRevision, hostNowMs: UInt64(reordered.now * 1000),
+                                     audience: .broadcast),
+        value: older)))
+    check(reordered.client("a")?.revision == freshRevision
+          && reordered.client("a")?.snapshot?.members.first { $0.id == offline }?.isConnected == false,
+          "a delayed snapshot from before the change is rejected: the offline member is not rolled back to online")
+    reordered.assertConsistent()
+}
+
+// MARK: - 房主时钟跳过开赛时刻：直接结束，不补发开赛
+
+func matchRoomLoopbackSkippedMatchTests() {
+    // 本机挂起后醒来：统一开赛时刻（第 2 秒）与时间表结束时刻（第 35 秒）都已经过去。
+    // 时钟跳变是房主本机的事，成员都在线（跳变后先补一次心跳），场景里只有「跳过整局」这一件事。
+    let over = roomNetStarted(ready: ["a"], waiting: ["b"])
+    over.drainAll()
+    over.clock.time = 40
+    let room = over.host.roomID ?? MatchRoomID(rawValue: 0)
+    over.wireCommand(from: "a", .heartbeat(roomID: room, memberID: over.memberID("a")))
+    over.wireCommand(from: "b", .heartbeat(roomID: room, memberID: over.memberID("b")))
+    over.drainAll()
+    over.hostCall { host, now in host.poll(at: now) }
+    if case .finished(_, let reason) = over.host.state {
+        check(reason == .completed, "a match the clock skipped entirely ends as completed")
+    } else {
+        check(false, "a match the clock skipped entirely is over, but the room is in \(over.host.state)")
+    }
+    check(roomLocal(over.takeHostNotices()) == [.matchEnded(roomMatch(1), .completed)],
+          "the host reports the end of the skipped match and never reports a start for it")
+    check(roomLocal(over.notices("a")) == [.matchEnded(roomMatch(1), .completed)] && over.client("a")?.isParticipating == false,
+          "the participant is told the match ended and stops following it")
+    check(roomLocal(over.notices("b")).isEmpty, "a waiting member hears nothing")
+    over.advance(1)
+    check(roomLocal(over.notices("a")).isEmpty && roomLocal(over.takeHostNotices()).isEmpty,
+          "no start or phase event is ever produced for the skipped match")
+    over.assertConsistent()
+
+    // 跳过了统一开赛时刻，但没跳过整局，而且超出了容差（0.5 秒）：本机已不可能按统一时刻开始，这一局作废
+    let stalled = roomNetStarted(ready: ["a"], waiting: ["b"])
+    stalled.drainAll()
+    stalled.clock.time = 2.8
+    stalled.hostCall { host, now in host.poll(at: now) }
+    if case .finished(_, let reason) = stalled.host.state {
+        check(reason == .abortedByHost, "a match whose start instant the host overslept ends as aborted by the host")
+    } else {
+        check(false, "a match whose start instant the host overslept is over, but the room is in \(stalled.host.state)")
+    }
+    check(roomLocal(stalled.takeHostNotices()) == [.matchEnded(roomMatch(1), .abortedByHost)],
+          "the host reports the end and never a start for a match it overslept")
+    check(roomLocal(stalled.notices("a")) == [.matchEnded(roomMatch(1), .abortedByHost)]
+          && stalled.client("a")?.isParticipating == false,
+          "the participant is told the match was aborted instead of starting it late")
+    stalled.assertConsistent()
+
+    // 没超出容差：照常开始（对照组）
+    let prompt = roomNetStarted(ready: ["a"], waiting: ["b"])
+    prompt.drainAll()
+    prompt.clock.time = 2.3
+    prompt.hostCall { host, now in host.poll(at: now) }
+    check(roomLocal(prompt.takeHostNotices()) == [.matchStarted(roomMatch(1))], "within the tolerance the host starts the match as usual")
+    prompt.advance(0.1)
+    check(roomLocal(prompt.notices("a")) == [.matchStarted(roomMatch(1))] && prompt.client("a")?.currentPhase == .auto,
+          "and so does the participant")
+    prompt.assertConsistent()
+}
+
+// MARK: - 房主自己的凭证不能被网络上的入房 / 重连拿去用
+
+func matchRoomLoopbackHostTokenTests() {
+    // 房主建房时从随机源依次取房间标识、房间码、凭证：同一个种子能复现出房主那一枚（0x1000 是回环夹具的默认种子）。
+    let hostSource = MatchRoomRandomSource(seeded: MatchRoomSeededGenerator(seed: 0x1000))
+    _ = hostSource.roomID()
+    _ = hostSource.roomCode()
+    let hostToken = hostSource.resumeToken()
+
+    // 大厅里：拿房主的凭证来重连。把它认成房主自己的话，房主就成了「失联成员重新接回」——Ready 被清零。
+    let lobby = roomNet(["a"])
+    lobby.hostCall { host, now in host.setReady(true, at: now) }
+    let revision = lobby.host.revision
+    let rejoined = lobby.wireCommand(from: "a", sender: .unassociated,
+                                     .rejoinRoom(requestID: 700, roomCode: lobby.host.roomCode ?? MatchRoomCode("000000")!,
+                                                 resumeToken: hostToken))
+    check(roomRejection(rejoined, requestID: 700) == .unknownResumeToken,
+          "a rejoin that presents the host's own token is refused as an unknown token")
+    check(lobby.host.canStart && lobby.host.revision == revision, "the host's own Ready is untouched")
+    lobby.assertConsistent()
+
+    // 比赛中：把它认成房主自己的话，房主会被移出它正在进行的局次，之后的快照都不再自洽
+    let running = roomNetStarted(ready: ["a"], waiting: ["b"])
+    running.advance(3)
+    let before = running.host.revision
+    let midmatch = running.wireCommand(from: "a", sender: .unassociated,
+                                       .rejoinRoom(requestID: 701, roomCode: running.host.roomCode ?? MatchRoomCode("000000")!,
+                                                   resumeToken: hostToken))
+    check(roomRejection(midmatch, requestID: 701) == .unknownResumeToken,
+          "mid-match, a rejoin that presents the host's own token is refused the same way")
+    check(running.host.currentMatch?.participants.first?.id == .host && running.host.revision == before,
+          "the host stays in its own match")
+    check(running.client("a")?.currentPhase == .auto, "and the running match is undisturbed")
+    running.assertConsistent()
+
+    // 入房：把它认成房主自己的话，对方会收到写着「成员 1」——房主身份——的确认
+    let joining = roomNet(["a"])
+    joining.addNode("x")
+    let ack = joining.wireCommand(from: "x", sender: .unassociated,
+                                  .joinRoom(requestID: 702, roomCode: joining.host.roomCode ?? MatchRoomCode("000000")!,
+                                            name: "rogue", resumeToken: hostToken))
+    var granted: MatchRoomMemberID?
+    for event in ack {
+        if case .joined(_, let memberID, _, 702, _) = event { granted = memberID }
+    }
+    check(granted != nil && granted != .host,
+          "a join that presents the host's own token is never answered with the host's identity (got \(granted?.description ?? "no answer"))")
+    check(joining.host.members.filter { $0.isHost }.count == 1 && joining.host.members.first?.id == .host,
+          "the room still has exactly one host")
+    joining.assertConsistent()
+}
+
+// MARK: - 入房 / 重连确认里的房间码对不上：不进这个房间
+
+func matchRoomLoopbackForeignRoomCodeTests() {
+    let net = roomNet(["a", "b"])
+    let room = net.host.roomID ?? MatchRoomID(rawValue: 0)
+    let elsewhere = MatchRoomCode("999991")!
+
+    // 入房：确认回显了本机的凭证与请求号，随附的快照却属于另一个房间
+    net.addNode("y")
+    net.cut("y", toHost: false, toClient: false)
+    net.join("y")
+    guard case .joinRoom(let waiting, _, _, let token)? = net.sentCommands("y").first, let snapshot = net.host.snapshot else {
+        check(false, "precondition: y sent its join and the room is open")
+        net.assertConsistent()
+        return
+    }
+    var foreign = snapshot
+    foreign.roomCode = elsewhere
+    net.inject("y", raw: roomEventFrame(.joined(
+        header: MatchRoomEventHeader(roomID: room, revision: 50, hostNowMs: 0, audience: .sender),
+        memberID: net.memberID("b"), resumeToken: token, requestID: waiting, snapshot: foreign)))
+    check(roomLocal(net.notices("y")) == [.joinFailed(.inconsistentHost)] && net.client("y")?.stage == .entry
+          && net.client("y")?.memberID == nil,
+          "a join confirmation carrying another room's code is an inconsistent host, not a way in")
+    check(net.commandCount("y") == 1, "the member sends nothing more to that host")
+    net.assertConsistent()
+
+    // 重连：同样的确认让一个正在重连的成员「接回」一个陌生的房间
+    let mute = roomNet(["a"])
+    mute.cut("a", toHost: false, toClient: true)
+    mute.advance(3.3)
+    check(mute.client("a")?.stage == .rejoining, "precondition: the member is asking to rejoin")
+    mute.drainAll()
+    guard case .rejoinRoom(let waiting, _, let token)? = mute.sentCommands("a").last, let snapshot = mute.host.snapshot else {
+        check(false, "precondition: the member sent a rejoin")
+        mute.assertConsistent()
+        return
+    }
+    var stranger = snapshot
+    stranger.roomCode = elsewhere
+    for index in stranger.members.indices { stranger.members[index].isConnected = true }
+    mute.inject("a", raw: roomEventFrame(.joined(
+        header: MatchRoomEventHeader(roomID: room, revision: 50, hostNowMs: UInt64(mute.now * 1000), audience: .sender),
+        memberID: mute.memberID("a"), resumeToken: token, requestID: waiting, snapshot: stranger)))
+    check(roomLocal(mute.notices("a")) == [.roomEnded(.inconsistentHostState)] && mute.client("a")?.stage == .entry
+          && mute.client("a")?.snapshot == nil,
+          "a rejoin confirmation carrying another room's code ends the membership instead of reattaching it")
+    mute.assertConsistent()
+}
+
+// MARK: - 时钟滤波：只采信已采纳的帧，过期的坏样本不能卡住门限
+
+func matchRoomLoopbackClockFilterTests() {
+    // 过期版本号的伪造快照，hostNowMs 比真值大 1.5 秒（在跳变门限 2 秒之内）。
+    // 它本来就该被丢弃；丢弃之前也不许碰时钟估计，否则统一开赛时刻会被整体提前 1.5 秒。
+    let forged = roomNet(["a", "b"])
+    forged.hostCall { host, now in host.setReady(true, at: now) }
+    forged.setReady("a")
+    guard let snapshot = forged.client("a")?.snapshot, let revision = forged.client("a")?.revision,
+          let room = forged.host.roomID else {
+        check(false, "precondition: the room is open and member a has adopted a snapshot")
+        forged.assertConsistent()
+        return
+    }
+    forged.inject("a", raw: roomEventFrame(.snapshot(
+        header: MatchRoomEventHeader(roomID: room, revision: revision - 1, hostNowMs: 1_500, audience: .broadcast),
+        value: snapshot)))
+    check(forged.client("a")?.revision == revision, "precondition: the stale-revision frame is dropped")
+    forged.drainAll()
+    forged.startMatch()
+    check(roomArmed(forged.notices("a"), matchID: 1, lead: 2, then: []),
+          "a stale-revision frame with a skewed host clock leaves the member's clock estimate alone")
+    forged.assertConsistent()
+
+    // 第一帧迟到 3 秒：这个样本偏大 3 秒，之后正常的样本离它超过 2 秒，全被跳变门限挡在外面。
+    // 过了 5 秒观察窗口它就该被清掉，估计随之回到正常值。
+    // 判跳变若在清样本之前，它就会一直卡在那儿：正常样本进不来，也就没有任何东西去触发清理。
+    let patient = MatchRoomTimings(heartbeatInterval: 1, armingInterval: 0.2, memberTimeout: 3, hostTimeout: 3,
+                                   roomLostTimeout: 20, reservationRetention: 10, startLead: 2, joinTimeout: 6)
+    let late = MatchRoomLoopback(timings: patient)
+    late.createRoom()
+    for (phase, seconds) in [(MatchRoomPhase.auto, 2), (.transition, 1), (.teleop, 30)] {
+        late.hostCall { host, now in host.setDuration(seconds, for: phase, at: now) }
+    }
+    late.addNode("a")
+    late.hold("a", true)
+    late.dropFrames("a", .snapshots, true)
+    late.join("a")
+    late.join("b")
+    late.advance(3)
+    late.releaseHeld("a")
+    late.dropFrames("a", .snapshots, false)
+    check(late.client("a")?.stage == .inRoom, "the member is in the room once its 3-second-late confirmation arrives")
+    late.hostCall { host, now in host.setReady(true, at: now) }
+    late.setReady("a")
+    // 坏样本在第 3 秒记下，第 8 秒之后过期；第 9 秒的周期快照是第一份能被采信的正常样本
+    late.advance(7.2)
+    late.drainAll()
+    late.startMatch()
+    check(roomArmed(late.notices("a"), matchID: 1, lead: 2, then: []),
+          "after the observation window the clock estimate recovers from a first frame that arrived 3 seconds late")
+    late.advance(2.2)
+    check(roomLocal(late.notices("a")) == [.matchStarted(roomMatch(1))] && late.host.state.match?.id == roomMatch(1)
+          && late.client("a")?.currentPhase == .auto,
+          "so the member starts together with the host instead of 3 seconds behind");
+    late.assertConsistent()
 }
 
 // MARK: - 房主失联、房间关闭、房主中止、比赛中途离房

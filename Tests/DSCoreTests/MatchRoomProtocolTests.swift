@@ -583,6 +583,70 @@ func matchRoomSnapshotValidationTests() {
     }
 }
 
+// MARK: - 事件语义：参赛名单与入房确认
+
+func matchRoomEventSemanticsTests() {
+    let me = roomFixtureMember
+
+    // 一局的参赛名单：站位互不重复。快照里靠与成员名单交叉核对还拦得住，单独一帧开赛帧只能靠它自己。
+    let twins = MatchRoomMatch(id: roomFixtureMatch().id, startAtMs: 52_000, participants: [
+        MatchRoomParticipant(id: .host, name: "DS H", station: .red1),
+        MatchRoomParticipant(id: me, name: "DS A", station: .red1),
+    ])
+    check(!twins.isValid, "a match with two participants on the same station is not valid")
+    check(roomFixtureMatch().isValid, "the same participant list with distinct stations is valid")
+    let started = MatchRoomMessage.event(.matchStarted(header: roomFixtureHeader(), match: roomFixtureMatch(),
+                                                       schedule: roomFixtureSchedule()))
+    // 参赛者 0 的站位在第 47 字节，参赛者 1 的在第 57 字节
+    roomExpect(roomPatchedFrame(started) { $0[57] = $0[47] }, .invalidField("match"),
+               "matchStarted with two participants on the same station")
+
+    // 入房 / 重连确认：它认下的成员必须在随附的权威快照里，不是房主，而且在线。
+    // 对不上就等于房主确认了一个自己名单里没有的身份。
+    func confirmation(_ memberID: UInt32) -> MatchRoomMessage {
+        .event(.joined(header: roomFixtureHeader(audience: .sender), memberID: MatchRoomMemberID(rawValue: memberID),
+                       resumeToken: roomFixtureToken, requestID: 1, snapshot: roomFixtureSnapshot(.lobby)))
+    }
+    let legit = confirmation(2)
+    check(legit.isWellFormed, "a confirmation naming a connected member is well formed")
+    for (memberID, label) in [(UInt32(1), "the host"), (3, "a member the snapshot lists as disconnected"), (9, "an ID not in the snapshot")] {
+        check(!confirmation(memberID).isWellFormed, "a confirmation naming \(label) is not well formed")
+    }
+    // 成员号在负载第 25–28 字节（大端）
+    roomExpect(roomPatchedFrame(legit) { $0[28] = 1 }, .invalidField("message"), "confirmation naming the host")
+    roomExpect(roomPatchedFrame(legit) { $0[28] = 3 }, .invalidField("message"), "confirmation naming a disconnected member")
+    roomExpect(roomPatchedFrame(legit) { $0[28] = 9 }, .invalidField("message"), "confirmation naming an unknown member")
+    roomExpectSuccess(roomPatchedFrame(legit) { _ in }, legit, "rebuilding the legitimate confirmation still decodes")
+}
+
+// MARK: - 请求号：回绕时跳过 0
+
+func matchRoomRequestIDTests() {
+    // 回绕规则本身：0 固定属于心跳，任何一圈都落不到它上面。
+    check(MatchRoomCommand.nextRequestID(after: 1) == 2, "request IDs count up")
+    check(MatchRoomCommand.nextRequestID(after: UInt32.max - 1) == UInt32.max, "the last value of the range is handed out")
+    check(MatchRoomCommand.nextRequestID(after: UInt32.max) == 1, "wrapping around skips 0 and lands on 1")
+    check(MatchRoomCommand.nextRequestID(after: 0) == 1, "a counter caught on 0 moves off it")
+
+    // 房主与成员端的请求号计数都走同一条回绕规则。两份状态机里不许再有裸的 +1：
+    // 数到 UInt32.max 时它会溢出——调试构建直接崩溃，发布构建回绕到 0，而 0 固定属于心跳。
+    let sources = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()   // Tests/DSCoreTests
+        .deletingLastPathComponent()   // Tests
+        .deletingLastPathComponent()   // 包根
+        .appendingPathComponent("Sources/DSCore")
+    for file in ["MatchRoomHost.swift", "MatchRoomClient.swift"] {
+        guard let text = try? String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8) else {
+            check(false, "\(file) is readable")
+            continue
+        }
+        let code = roomSourceLines(text).map { line in line.range(of: "//").map { String(line[..<$0.lowerBound]) } ?? line }
+        check(!code.contains { $0.contains("nextRequestValue +=") }, "\(file) never steps its request counter with plain +1")
+        check(code.contains { $0.contains("MatchRoomCommand.nextRequestID(after:") },
+              "\(file) steps its request counter through the wrap-safe rule")
+    }
+}
+
 // MARK: - 安全边界守卫（静态）
 
 // 房间协议只同步时间表与协作状态。这条守卫把 ADR-0017 的安全边界变成三平台都能执行的断言：
