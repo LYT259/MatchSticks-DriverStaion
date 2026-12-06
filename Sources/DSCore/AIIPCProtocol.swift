@@ -6,7 +6,7 @@ import Foundation
 // 一行一个 JSON 对象，UTF-8，行内不带换行，单行有字节上限。
 //
 // 握手：客户端第一帧必须是 hello，带协议主版本与会话令牌。主版本不是 1、令牌不对，宿主回一个错误帧后
-// 立刻断开。令牌比较是常量时间的。之后的请求帧不带版本，版本只对握手有意义。
+// 断开（Windows 上先等对方关掉它那一端，见 awaitPeerClose）。令牌比较是常量时间的。之后的请求帧不带版本，版本只对握手有意义。
 //
 // 请求：{"id": 1, "method": "status", "params": {…}}
 // 响应：{"id": 1, "ok": true, "result": {…}, "final": true}
@@ -23,6 +23,16 @@ public enum AIIPC {
     /// 会话令牌长度：256 位
     public static let tokenByteCount = 32
     public static let defaultMaximumLineBytes = 1 << 20
+    /// 最后一帧写完之后、断开之前，宿主默认等对方关掉它那一端多久（毫秒）。
+    /// Windows 上服务端一断开，对方还没读走的数据就被丢弃（DisconnectNamedPipe 的文档），刚写完的回绝帧
+    /// 可能送不到；别的平台的内核会替对方留着这些字节，不必等。
+    public static let defaultCloseGraceMs: Int = {
+        #if os(Windows)
+        return 1_000
+        #else
+        return 0
+        #endif
+    }()
     public static let helloMethod = "hello"
     public static let clientName = "msds-ai-cli"
 
@@ -337,6 +347,8 @@ public final class AIIPCHost: @unchecked Sendable {
         public var maximumConsoleLines: Int64 = 1000
         /// 只数个数的流等第一条数据最多等这么久
         public var noDataLimitMs: Int64 = 5_000
+        /// 回绝帧或最后一帧写完之后、断开之前，等对方关掉它那一端的时间上限。0 表示写完就断开。
+        public var closeGraceMs = AIIPC.defaultCloseGraceMs
         public init() {}
     }
 
@@ -521,7 +533,10 @@ public final class AIIPCHost: @unchecked Sendable {
     /// 而不是撞上一个已经关掉的连接（那样只会看到「握手超时」）。就在接受循环里等，
     /// 不另开线程，所以同时最多只有一条被回绝的连接占着这个预算。
     private func refuseSession(_ stream: AILocalStream) {
-        defer { stream.close() }
+        defer {
+            if isRunning { awaitPeerClose(stream) }
+            stream.close()
+        }
         let framer = AILineFramer(stream: stream, maximumLineBytes: options.maximumLineBytes)
         var identifier: AIJSON = .null
         if case .line(let data) = framer.readLine(timeoutMs: Self.refusalBudgetMs),
@@ -544,6 +559,8 @@ public final class AIIPCHost: @unchecked Sendable {
 
     private func serve(_ stream: AILocalStream) {
         defer {
+            // 停宿主时不等：该断就断
+            if isRunning { awaitPeerClose(stream) }
             stream.close()
             endSession()
         }
@@ -551,6 +568,23 @@ public final class AIIPCHost: @unchecked Sendable {
         guard let session = handshake(framer, peer: stream.peerDescription) else { return }
         requestLoop(framer, session: session)
         record(sessionID: session.id, action: "session.end", decision: .event)
+    }
+
+    /// 最后一帧写完之后、断开之前：等对方关掉它那一端，期间它发来的东西读走丢弃，到时间就返回。
+    /// Windows 上服务端一断开，对方还没读走的数据就被丢弃，回绝之后立刻断开，对方可能只看到连接断了、
+    /// 拿不到原因。对方已经关了、连接坏了、宿主停了，这里都立刻返回；宿主停下时不调用它。
+    private func awaitPeerClose(_ stream: AILocalStream) {
+        let graceMs = max(0, options.closeGraceMs)
+        guard graceMs > 0 else { return }
+        let started = DispatchTime.now().uptimeNanoseconds
+        var sink = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let remainingMs = graceMs - Int((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
+            guard remainingMs > 0 else { return }
+            // 0 对端已关；-2 连接没了（宿主停了也会这样）；-1 只是这一轮等到时间，由循环头上的预算决定去留
+            let got = stream.read(into: &sink, count: sink.count, timeoutMs: remainingMs)
+            if got == 0 || got == -2 { return }
+        }
     }
 
     // MARK: 握手

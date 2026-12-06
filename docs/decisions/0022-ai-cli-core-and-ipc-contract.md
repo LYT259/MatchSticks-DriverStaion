@@ -81,6 +81,7 @@ AI 助手要读 Driver Station 的状态、控制台、日志和 NetworkTables�
 - 握手：首帧必须是 `hello`，带协议主版本与 256 位会话令牌。版本不对回 `PROTOCOL_MISMATCH`，令牌不对回 `UNAUTHORIZED`，然后断开。令牌比较是常量时间的，长度不对的令牌不进比较。
 - 令牌由宿主用系统安全随机源生成，写在端点旁的 0600 文件里，Windows 写在 `%LOCALAPPDATA%` 下。
 - 宿主对每个请求过 `AIPolicy` 并写审计。帧不合规矩时回一个错误就断开。
+- 断开之前，宿主先等对方关掉它那一端，期间对方发来的东西读走丢弃，到时间才自己断开。Windows 上服务端一断开，对方还没读走的数据就被丢弃，回绝之后立刻断开，对方可能只看到连接断了、拿不到原因。别的平台内核会替对方留着这些字节，所以只有 Windows 默认等。宿主停下时不等。
 
 | 限额 | 默认 |
 |---|---|
@@ -90,6 +91,8 @@ AI 助手要读 Driver Station 的状态、控制台、日志和 NetworkTables�
 | 流式方法时长 | 60 秒 |
 | 控制台行数 | 1000 |
 | 握手超时 | 5 秒 |
+| 会话已满时等对方第一帧 | 1 秒 |
+| 断开前等对方关闭 | 1 秒（仅 Windows） |
 | 只数个数的流等第一条数据 | 5 秒 |
 
 ### 7. 只读 CLI
@@ -139,7 +142,7 @@ AI 助手要读 Driver Station 的状态、控制台、日志和 NetworkTables�
 - `aiJSONCodec`、`aiPolicy*`、`aiLeaseGuard`、`aiInputArbitrator`、`aiUntrustedData`、`aiAuditLog`：内核的判定与边界，全部用注入时钟，没有真实等待。
 - `nt4Client*`：对着本仓库的 `NT4Server` 跑真实回环，隔离端口。覆盖握手校验、帧校验、线上格式、写入白名单、目标核验、描述符不泄漏。
 - `aiIPCProtocolShape`、`aiLocalEndpoint`、`aiLocalTransportLoopback`、`aiTokenFile`：方法表、帧格式、端点选择、0700 与 0600、符号链接、旧套接字清理、命名管道 ACL 的字节布局。
-- `aiIPCHost*`：真实本机字节流上的握手、10 个方法、限速、会话上限、无换行洪水、不合规矩的帧、NT4 与日志读取、审计。
+- `aiIPCHost*`：真实本机字节流上的握手、10 个方法、限速、会话上限、无换行洪水、不合规矩的帧、NT4 与日志读取、审计、断开前等对方关闭。
 - `aiLogExport*`：三种格式的摘要；每一处截短、逐字节翻改、声明长度超过文件，都只返回带错误码的结果。
 - `aiCLI*`：进程内与真进程各跑一遍，逐行断言 stdout 是合法 JSON、没有转义序列；34 种控制类命令的写法都是 `METHOD_NOT_FOUND`。
 - `socketCompatBoundary` 守卫：`DSCore` 里除 `SocketCompat.swift` 外，任何文件不得直接调用套接字相关系统调用。本阶段新增的 NT4 与 IPC 代码都在它的检查范围内。

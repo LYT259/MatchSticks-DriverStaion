@@ -10,6 +10,7 @@ func aiRunIPCHostTests() {
     runTest("aiIPCHostHandshake", aiIPCHostHandshakeTests)
     runTest("aiIPCHostMethods", aiIPCHostMethodsTests)
     runTest("aiIPCHostAbuse", aiIPCHostAbuseTests)
+    runTest("aiIPCHostCloseGrace", aiIPCHostCloseGraceTests)
     runTest("aiIPCHostNT4AndLogs", aiIPCHostNT4AndLogsTests)
 }
 
@@ -21,6 +22,15 @@ func aiWaitFor(timeoutMs: Int = 3000, _ condition: () -> Bool) -> Bool {
     }
     return condition()
 }
+
+/// 宿主断开之后，这一端读到的就是连接没了。.closed 是对端有序关闭。Linux 上宿主带着没读走的数据关套接字时，
+/// 内核给对端的是 ECONNRESET，读到的就是 .failed。两种都是断开，客户端对它们的处理也一样。
+private func aiDisconnected(_ outcome: AILineFramer.Outcome) -> Bool {
+    outcome == .closed || outcome == .failed
+}
+
+/// 等「宿主断开」的时间。Windows 上宿主写完最后一帧先等对方关掉（默认 1 秒），断开来得晚。
+private let aiHostCloseTimeoutMs = AIIPC.defaultCloseGraceMs + 3_000
 
 // MARK: 夹具
 
@@ -382,7 +392,7 @@ func aiIPCHostHandshakeTests() {
         let reply = probe.hello(token: offered)
         check(aiDenied(reply, "UNAUTHORIZED", "token_rejected"), "\(label) is refused as UNAUTHORIZED")
         check(reply?["id"].intValue == 0, "\(label): the hello id is still echoed")
-        check(probe.readLine(timeoutMs: 1_500) == .closed, "\(label): the host disconnects afterwards")
+        check(aiDisconnected(probe.readLine(timeoutMs: aiHostCloseTimeoutMs)), "\(label): the host disconnects afterwards")
         probe.close()
     }
 
@@ -401,7 +411,7 @@ func aiIPCHostHandshakeTests() {
               "\(label): the host says it supports version 1")
         check(reply?["error"]["offered"].intValue == offered, "\(label): the refusal echoes the offered version")
         check(reply?["id"].intValue == 0, "\(label): the hello id is echoed")
-        check(probe.readLine(timeoutMs: 1_500) == .closed, "\(label): the host disconnects afterwards")
+        check(aiDisconnected(probe.readLine(timeoutMs: aiHostCloseTimeoutMs)), "\(label): the host disconnects afterwards")
         probe.close()
     }
 
@@ -423,7 +433,7 @@ func aiIPCHostHandshakeTests() {
         let reply = probe.read()
         check(aiDenied(reply, "PROTOCOL_MISMATCH", "handshake_expected") && reply?["v"].intValue == 1,
               "\(label) is refused as a malformed handshake")
-        check(probe.readLine(timeoutMs: 1_500) == .closed, "\(label): the host disconnects afterwards")
+        check(aiDisconnected(probe.readLine(timeoutMs: aiHostCloseTimeoutMs)), "\(label): the host disconnects afterwards")
         probe.close()
     }
 
@@ -457,7 +467,7 @@ func aiIPCHostHandshakeTests() {
                   "\(name): the session survives the refused request")
         } else {
             check(aiDenied(reply, "INVALID_ARGUMENT", "malformed_request"), "\(name) is not even a well-formed request")
-            check(probe.readLine(timeoutMs: 1_500) == .closed, "\(name): the host disconnects afterwards")
+            check(aiDisconnected(probe.readLine(timeoutMs: aiHostCloseTimeoutMs)), "\(name): the host disconnects afterwards")
         }
         probe.close()
     }
@@ -498,7 +508,7 @@ func aiIPCHostHandshakeTests() {
         check(aiDenied(reply, "TIMEOUT", "handshake_timeout"), "a client that never says hello is timed out")
         let elapsed = Date().timeIntervalSince(started)
         check(elapsed >= 0.25 && elapsed < 2, "the handshake deadline is honoured (\(elapsed)s)")
-        check(silent.readLine(timeoutMs: 1_500) == .closed, "the host disconnects after the timeout")
+        check(aiDisconnected(silent.readLine(timeoutMs: aiHostCloseTimeoutMs)), "the host disconnects after the timeout")
         silent.close()
     }
 
@@ -856,7 +866,7 @@ func aiIPCHostAbuseTests() {
         check(aiDenied(reply, "EXCEEDED_LIMIT", "line_too_large")
               && reply?["error"]["limit"].intValue == Int64(AIIPC.defaultMaximumLineBytes),
               "an unterminated flood is refused as EXCEEDED_LIMIT (after a handshake: \(afterHandshake))")
-        check(flood.readLine(timeoutMs: 1_500) == .closed, "the host disconnects after the flood")
+        check(aiDisconnected(flood.readLine(timeoutMs: aiHostCloseTimeoutMs)), "the host disconnects after the flood")
         flood.close()
         check(aiWaitFor { fixture.host.activeSessionCount == 0 }, "the flooded session is released (\(afterHandshake))")
     }
@@ -885,7 +895,7 @@ func aiIPCHostAbuseTests() {
         }
         check(probe.sendLine(line), "\(label): the line is written")
         check(aiDenied(probe.read(), "INVALID_ARGUMENT", "malformed_request"), "\(label) is refused as a malformed request")
-        check(probe.readLine(timeoutMs: 1_500) == .closed, "\(label): the host disconnects")
+        check(aiDisconnected(probe.readLine(timeoutMs: aiHostCloseTimeoutMs)), "\(label): the host disconnects")
         aiEndSession(fixture, probe)
     }
     check(fixture.auditRecords().contains {
@@ -966,7 +976,7 @@ func aiIPCHostAbuseTests() {
         let reply = raw.hello(token: fixture.token, id: .int(77))
         check(aiDenied(reply, "RATE_LIMITED", "too_many_sessions") && reply?["id"].intValue == 77,
               "the refusal names the reason and echoes the id")
-        check(raw.readLine(timeoutMs: 1_500) == .closed, "the host disconnects after the refusal")
+        check(aiDisconnected(raw.readLine(timeoutMs: aiHostCloseTimeoutMs)), "the host disconnects after the refusal")
         raw.close()
     }
     if let mute = try? AIRawClient(fixture.endpoint) {
@@ -976,7 +986,7 @@ func aiIPCHostAbuseTests() {
         let elapsed = Date().timeIntervalSince(started)
         check(aiDenied(reply, "RATE_LIMITED", "too_many_sessions"), "a refused connection that never speaks is still answered")
         check(elapsed >= 0.9 && elapsed < 3, "the refusal does not wait for the full handshake deadline (\(elapsed)s)")
-        check(mute.readLine(timeoutMs: 1_500) == .closed, "the host disconnects after the refusal")
+        check(aiDisconnected(mute.readLine(timeoutMs: aiHostCloseTimeoutMs)), "the host disconnects after the refusal")
         mute.close()
     }
     check(aiWaitFor { fixture.auditRecords().filter { $0.reason == "too_many_sessions" }.count >= 3 },
@@ -988,6 +998,59 @@ func aiIPCHostAbuseTests() {
         check(fixture.host.activeSessionCount == 1, "the freed slot is reused")
         third.close()
     }
+}
+
+// MARK: 断开前等对方关闭
+
+/// Windows 上服务端一断开，对方还没读走的数据就被丢弃，回绝之后立刻断开，对方可能只看到连接断了、
+/// 拿不到原因。所以最后一帧写完之后宿主先等对方关掉它那一端，到时间才自己断开。
+/// 别的平台默认不等，这里显式打开来验这段逻辑。
+func aiIPCHostCloseGraceTests() {
+    #if os(Windows)
+    check(AIIPC.defaultCloseGraceMs > 0, "the host waits for its peer by default on Windows")
+    #else
+    check(AIIPC.defaultCloseGraceMs == 0, "the host does not wait by default where the kernel keeps written bytes for the peer")
+    #endif
+    check(AIIPCHost.Options().closeGraceMs == AIIPC.defaultCloseGraceMs, "the host starts from the platform default")
+
+    let graceMs = 1_500
+    let wrongToken = [UInt8](repeating: 0x5A, count: AIIPC.tokenByteCount)
+    guard let fixture = try? AITestHost(label: "ipc-grace", configure: { $0.closeGraceMs = graceMs }) else {
+        check(false, "a host fixture with a close grace is built")
+        return
+    }
+    defer { fixture.cleanup() }
+    guard aiStart(fixture) else { return }
+
+    // 对方读完回绝帧却赖着不关：宽限期内连接一直在，到时间宿主自己断开，不会一直陪着
+    guard let stubborn = try? AIRawClient(fixture.endpoint) else {
+        check(false, "a connection opens for the stubborn peer")
+        return
+    }
+    check(aiDenied(stubborn.hello(token: wrongToken), "UNAUTHORIZED", "token_rejected"),
+          "the refusal reaches a peer that will not close")
+    let refusedAt = DispatchTime.now().uptimeNanoseconds
+    check(stubborn.readLine(timeoutMs: 300) == .timedOut, "the host keeps the connection open after the refusal")
+    let outcome = stubborn.readLine(timeoutMs: graceMs + 6_000)
+    let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - refusedAt) / 1_000_000)
+    check(aiDisconnected(outcome), "the host disconnects by itself when the grace runs out (\(outcome))")
+    check(elapsedMs >= graceMs - 500 && elapsedMs <= graceMs + 4_000,
+          "the host waits about the grace period before it disconnects (\(elapsedMs) ms)")
+    check(aiWaitFor { fixture.host.activeSessionCount == 0 }, "the session is released once the grace runs out")
+    stubborn.close()
+
+    // 对方读完就关：宿主随即放手，不等满
+    guard let polite = try? AIRawClient(fixture.endpoint) else {
+        check(false, "a connection opens for the polite peer")
+        return
+    }
+    check(aiDenied(polite.hello(token: wrongToken), "UNAUTHORIZED", "token_rejected"),
+          "the refusal reaches a peer that closes right away")
+    check(fixture.host.activeSessionCount == 1 && polite.readLine(timeoutMs: 150) == .timedOut,
+          "the host is still holding the connection for the peer that has not closed yet")
+    polite.close()
+    check(aiWaitFor(timeoutMs: graceMs - 500) { fixture.host.activeSessionCount == 0 },
+          "the host lets go as soon as the peer closes, without waiting out the grace")
 }
 
 // MARK: NT4 与日志
