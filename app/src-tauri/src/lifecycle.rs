@@ -208,7 +208,8 @@ mod platform {
     static SINK: OnceLock<Sink> = OnceLock::new();
     static APP_NAP_TOKEN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
     static OBSERVER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-    /// `IORegisterForSystemPower` 返回的 io_connect_t；0 = 没注册上
+    /// `IORegisterForSystemPower` 的返回值，也是确认电源变更（`IOAllowPowerChange`）要用的句柄；0 = 没注册上。
+    /// 回调的 refcon 是注册时传入的 null，与它无关：确认时读这里。
     static POWER_CONNECT: AtomicU32 = AtomicU32::new(0);
     /// 注册得到的端口与通知句柄：进程生命周期内一直持有，不丢
     static POWER_PORT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -235,16 +236,29 @@ mod platform {
         unsafe { IOAllowPowerChange(connect, notification_id) };
     }
 
-    extern "C" fn power_callback(refcon: *mut c_void, _service: u32, message_type: u32, argument: *mut c_void) {
+    /// IOKit 的电源通知回调。第一个参数是注册时原样传回的 refcon（这里是 null），**不是**连接句柄：拿它去确认
+    /// 永远无效，系统等不到确认只能在超时后才睡。确认必须用自己保存的 io_connect_t（`POWER_CONNECT`）。
+    /// 通知号直接放在 `argument` 指针位里（IOPMLib.h：`(long)messageArgument`），不是指向它的指针。
+    extern "C" fn power_callback(_refcon: *mut c_void, _service: u32, message_type: u32, argument: *mut c_void) {
         let notification_id = argument as i64;
+        let connect = POWER_CONNECT.load(Ordering::Relaxed);
         match message_type {
             IO_MESSAGE_SYSTEM_WILL_SLEEP => {
                 fire(Lifecycle::SYSTEM_SLEEP);
-                ack(refcon as u32, notification_id);
+                acknowledge(connect, notification_id);
             }
-            IO_MESSAGE_CAN_SYSTEM_SLEEP => ack(refcon as u32, notification_id),
+            IO_MESSAGE_CAN_SYSTEM_SLEEP => acknowledge(connect, notification_id),
             _ => {}
         }
+    }
+
+    /// 用保存的 io_connect_t 确认电源变更。没注册上（句柄为 0）时无从确认：不拿 0 去调 IOKit。
+    fn acknowledge(connect: u32, notification_id: i64) {
+        if connect == 0 {
+            eprintln!("lifecycle: power change {notification_id} cannot be acknowledged (no io_connect_t)");
+            return;
+        }
+        ack(connect, notification_id);
     }
 
     /// 注册时保存下来的 io_connect_t（`IORegisterForSystemPower` 的返回值）；0 = 没注册上。
