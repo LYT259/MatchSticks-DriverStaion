@@ -83,8 +83,9 @@ private final class CloseOnce: @unchecked Sendable {
 
 /// 一条连接的出站队列：有界（字节数与帧数）。写往这个套接字的帧一律经它排队，由这条连接专用的写线程
 /// 逐帧发出——同一连接上的 send 永不并发，调用线程（50Hz 控制环、读线程）只入队。
-private final class OutboundQueue: @unchecked Sendable {
-    enum Enqueue {
+/// 公开仅供行为测试直接压这个队列；运行时只由 `NT4Server` 使用。
+public final class OutboundQueue: @unchecked Sendable {
+    public enum Enqueue {
         case enqueued
         /// 队列满了：这条连接不再收新帧，由调用方断开它
         case overflowed
@@ -92,7 +93,7 @@ private final class OutboundQueue: @unchecked Sendable {
         case closed
     }
 
-    enum Next {
+    public enum Next {
         case frame(Data)
         /// 回应客户端的关闭帧：排在已入队的帧之后，发完这条连接就收了
         case closing(Data)
@@ -103,19 +104,24 @@ private final class OutboundQueue: @unchecked Sendable {
     private let condition = NSCondition()
     private let byteLimit: Int
     private let frameLimit: Int
-    private var frames: [Data] = []
+    /// 还没发出的帧；下标小于 head 的槽位已经弹出，置 nil 放开那一帧的引用
+    private var frames: [Data?] = []
     private var head = 0
     private var pendingBytes = 0
     private var closing: Data?
     private var closed = false
 
-    init(byteLimit: Int, frameLimit: Int) {
+    /// 已弹出的槽位至少攒到这个数、并且占到数组一半以上，才把它们搬掉一次
+    private static let compactAfterPopped = 64
+
+    public init(byteLimit: Int, frameLimit: Int) {
         self.byteLimit = byteLimit
         self.frameLimit = frameLimit
     }
 
     /// 永不阻塞：要么排上，要么当场报溢出
-    func enqueue(_ frame: Data) -> Enqueue {
+    @discardableResult
+    public func enqueue(_ frame: Data) -> Enqueue {
         condition.lock(); defer { condition.unlock() }
         if closed { return .closed }
         if frames.count - head >= frameLimit || pendingBytes + frame.count > byteLimit {
@@ -132,7 +138,8 @@ private final class OutboundQueue: @unchecked Sendable {
     }
 
     /// 关连接之前要发出的最后一帧；队列已经在收了就不再排
-    func enqueueClosing(_ frame: Data) -> Bool {
+    @discardableResult
+    public func enqueueClosing(_ frame: Data) -> Bool {
         condition.lock(); defer { condition.unlock() }
         guard !closed else { return false }
         closing = frame
@@ -142,14 +149,22 @@ private final class OutboundQueue: @unchecked Sendable {
     }
 
     /// 没有可发帧时阻塞等新帧或关闭
-    func next() -> Next {
+    public func next() -> Next {
         condition.lock(); defer { condition.unlock() }
         while true {
             if head < frames.count {
-                let frame = frames[head]
+                // head 及其之后的槽位一定还有帧；不变量破了就当场崩，别悄悄落进等待
+                let frame = frames[head]!
+                frames[head] = nil
                 head += 1
                 pendingBytes -= frame.count
-                if head == frames.count { frames.removeAll(keepingCapacity: true); head = 0 }
+                // 队列排空就整个清掉；积压长期不归零时（50Hz 持续发包、客户端慢一两帧）数组前面那截
+                // 会一直往前挪，所以已弹出的槽位攒够了也搬一次，不让底层数组随着运行时间增长
+                if head == frames.count {
+                    frames.removeAll(keepingCapacity: true); head = 0
+                } else if head >= Self.compactAfterPopped && head * 2 >= frames.count {
+                    frames.removeFirst(head); head = 0
+                }
                 return .frame(frame)
             }
             if let frame = closing {
@@ -162,29 +177,52 @@ private final class OutboundQueue: @unchecked Sendable {
     }
 
     /// 丢弃还没发的帧并叫醒写线程。已经排上的关闭回应照发，写线程发完自己退出
-    func close() {
+    public func close() {
         condition.lock(); defer { condition.unlock() }
         closed = true
         frames.removeAll(); head = 0; pendingBytes = 0
         condition.broadcast()
     }
+
+    /// 测试用：底层数组当前的槽位数（含已经弹出的槽位）
+    public var storageSlotCountForTest: Int {
+        condition.lock(); defer { condition.unlock() }
+        return frames.count
+    }
+
+    /// 测试用：底层数组里仍被引用着的帧数
+    public var retainedFrameCountForTest: Int {
+        condition.lock(); defer { condition.unlock() }
+        return frames.reduce(0) { $0 + ($1 == nil ? 0 : 1) }
+    }
 }
 
 /// 同类日志限频（与 DSClient 的坏包日志同一做法）：窗口内第一条立刻记，其余只计数，
-/// 过了窗口的下一条带上窗口里压掉了几条
-private final class RateLimitedLog: @unchecked Sendable {
+/// 过了窗口的下一条带上窗口里压掉了几条。计时用单调时钟：系统时间回拨不会把窗口拉长
+public final class RateLimitedLog: @unchecked Sendable {
+    /// 读一次当前单调时间的函数
+    public typealias Clock = @Sendable () -> TimeInterval
+
     private let lock = NSLock()
     private let window: TimeInterval
-    private var lastLogged = -TimeInterval.infinity
+    private let clock: Clock
+    private var lastLogged: TimeInterval?
     private var suppressed = 0
 
-    init(window: TimeInterval) { self.window = window }
+    /// 公开仅供行为测试注入时钟；运行时只由 `NT4Server` 使用
+    public init(window: TimeInterval, clock: @escaping Clock = RateLimitedLog.monotonicClock) {
+        self.window = window
+        self.clock = clock
+    }
+
+    /// 开机以来的秒数：三个平台都有，只增不减，不受改系统时间影响
+    public static let monotonicClock: Clock = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 }
 
     /// 该记的时候返回要写的整行，否则返回 nil
-    func line(_ message: () -> String) -> String? {
+    public func line(_ message: () -> String) -> String? {
         lock.lock(); defer { lock.unlock() }
-        let now = Date().timeIntervalSinceReferenceDate
-        if now - lastLogged < window {
+        let now = clock()
+        if let lastLogged, now - lastLogged < window {
             suppressed += 1
             return nil
         }
