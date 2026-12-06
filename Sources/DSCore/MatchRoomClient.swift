@@ -215,6 +215,9 @@ public struct MatchRoomClient: Sendable {
             // 随附的权威快照必须是本机要进的那个房间。房间码对不上，对端就不是自己要找的房主：
             // 不能拿它的快照当房间状态，更不能按它给的成员号行事。
             guard value.isValid, value.roomCode == roomCode else { return abandonPending(.inconsistentHost) }
+            // 重连的确认必须还是原来那个房间。房间码相同、房间标识却变了，就是另一间房（房主重开，或别的房主撞码）：
+            // 本机原来的成员号在那间房里未必是同一台机器，不能凭它接着行事。初次入房还没有房间标识可比。
+            guard !pending.isRejoin || header.roomID == roomID else { return abandonPending(.inconsistentHost) }
             roomID = header.roomID
             memberID = member
             resumeToken = token
@@ -334,16 +337,21 @@ public struct MatchRoomClient: Sendable {
               started.participants.contains(where: { $0.id == memberID }) else { return [] }
         // 局次号只认权威快照与已采纳的开赛帧：旧的、重放的、作废过的一律不理。
         guard started.id.rawValue > (latestMatchID?.rawValue ?? 0) else { return [] }
+        // 统一开赛时刻相对房主此刻已经过去：这一局对本机已经作废，不补入。这一步只看帧里的两个数，
+        // 不依赖时钟估计，也就不必先采信这一帧。
+        let lead = started.startAtMs > header.hostNowMs ? Int64(exactly: started.startAtMs - header.hostNowMs) : nil
+        guard let lead else { return missStart(started.id, at: now) }
+        // 距开赛的余量必须在合理范围内：离谱的提前期与「刚下发开赛」的事实对不上，不予采纳。
+        // 先过这一道再采信这一帧的时钟：被丢弃的帧碰不得时钟估计，否则一帧 hostNowMs 离谱的伪造开赛帧
+        // 会把估计带偏，让之后真正的开赛被误判成迟到。
+        guard MatchRoomProtocol.acceptedLeadMs.contains(lead) else { return [] }
         // 走到这里这一帧已被采纳（本机照它武装或作废），它的时钟可以采信。
         // 先采信再换算开赛时刻：带着开赛时刻的这一帧，是手里最新的一份样本。
         adoptClock(header, at: now)
         let startAt = TimeInterval(started.startAtMs) / 1000 + (bestClockOffset ?? 0)
-        // 统一开赛时刻在本机已经过去：不中途跳进已经开始的局次。
+        // 换算到本机之后开赛时刻已经过去（时钟估计与房主对不上，或本机卡顿后醒来）：同样不补入。
         // 成员端自己不参赛还不够——要立刻告诉房主把自己移出本局，否则房主仍把它当作参赛者。
         guard startAt > now else { return missStart(started.id, at: now) }
-        // 距开赛的余量必须在合理范围内：房主时钟已过开赛时刻的帧与上面的事实对不上，不予采纳。
-        let lead = started.startAtMs > header.hostNowMs ? Int64(exactly: started.startAtMs - header.hostNowMs) : nil
-        guard let lead, MatchRoomProtocol.acceptedLeadMs.contains(lead) else { return [] }
         revision = max(revision ?? 0, header.revision)
         noteLatest(started.id)
         match = MatchRoomLocalMatch(id: started.id, schedule: schedule, startAt: startAt,
@@ -355,21 +363,23 @@ public struct MatchRoomClient: Sendable {
     /// 名单里已经没有本机、或者房主已经换到别的局次——本机就不能再按自己的时间表跑下去。
     private mutating func alignMatch(with state: MatchRoomRoomState) -> [MatchRoomOutput] {
         guard let current = match else { return [] }
-        // 这一局（或更新的局次）已经结束：按房主给的原因收尾。本机曾在这一局里，所以只报结束，不报失能。
-        if case .finished(_, let reason) = state, let ended = state.match, ended.id >= current.id {
-            match = nil
-            return [.local(.matchEnded(current.id, reason))]
-        }
         if let listed = state.match {
-            if listed.id == current.id {
-                // 房主手里还是这一局，名单里也还有本机：一致。
-                if listed.participants.contains(where: { $0.id == memberID }) { return [] }
-            } else if listed.id < current.id {
+            if listed.id < current.id {
                 // 房主手里的局次反而比本机的旧：对不上，不理（与结束帧同样的规矩）。
                 return []
             }
+            if listed.id == current.id {
+                if case .finished(_, let reason) = state {
+                    // 就是本机跟随的这一局结束了：按房主给的原因收尾。本机曾在这一局里，所以只报结束，不报失能。
+                    match = nil
+                    return [.local(.matchEnded(current.id, reason))]
+                }
+                // 房主手里还是这一局（等待开赛 / 比赛中）：名单里还有本机就一致，没有就不再被房主确认。
+                if listed.participants.contains(where: { $0.id == memberID }) { return [] }
+            }
+            // 房主已经换到更新的局次：那一局怎么结束的本机无从得知，不能拿新局次的原因冒充。
         }
-        // 房主不再确认本机在这一局里：立即失能并中止。
+        // 走到这里，房主都不再确认本机还在原来那一局里（换了局次、名单里没有本机、或已回到大厅）：立即失能并中止。
         match = nil
         return [.disableAndAbort(.droppedByHost, matchID: current.id)]
     }
@@ -382,6 +392,15 @@ public struct MatchRoomClient: Sendable {
     public mutating func linkLost(at now: TimeInterval? = nil) -> [MatchRoomOutput] {
         guard stage == .inRoom else { return [] }
         return enterHostLost(at: resolve(now))
+    }
+
+    /// 传输层重新接通了房主（断链后重连成功）时调用。房主失联状态下立刻凭原身份重连，不等房主的下一帧：
+    /// 新连接在房主那里还没有关联到成员，房主不会主动发来任何东西，等是等不到的。
+    /// 只会发出一条重连命令，不会产生任何使能信号；其余阶段什么都不做。
+    @discardableResult
+    public mutating func linkRestored(at now: TimeInterval? = nil) -> [MatchRoomOutput] {
+        guard stage == .hostLost else { return [] }
+        return beginRejoin(at: resolve(now))
     }
 
     /// 入房超时、房主失联、房间结束倒计时、心跳与本机时间线。由传输层定期调用；

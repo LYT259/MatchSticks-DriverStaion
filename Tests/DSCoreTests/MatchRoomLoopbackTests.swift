@@ -1495,3 +1495,211 @@ func matchRoomLoopbackMissedStartTests() {
           "the member is in Auto and the host still counts it as a participant")
     prompt.assertConsistent()
 }
+
+// MARK: - 第 1 步评审留下的三处纯核心修正，加上传输层重连要用的 linkRestored
+
+func matchRoomLoopbackRejoinRoomIdentityTests() {
+    /// 让成员 a 听得到房主、房主听不到 a：房主把 a 标成失联，a 随后请求重连。
+    /// 返回它那条重连的请求号与凭证。
+    func askingToRejoin(_ net: MatchRoomLoopback) -> (UInt32, MatchRoomResumeToken)? {
+        net.cut("a", toHost: false, toClient: true)
+        net.advance(3.3)
+        net.drainAll()
+        guard net.client("a")?.stage == .rejoining,
+              case .rejoinRoom(let requestID, _, let token)? = net.sentCommands("a").last else { return nil }
+        return (requestID, token)
+    }
+    /// 一份重连确认：凭证与请求号原样回显，帧头写 room，随附的快照是房主此刻的真实快照（人人都在线）。
+    func confirmation(_ net: MatchRoomLoopback, _ pending: (UInt32, MatchRoomResumeToken), room: MatchRoomID) -> Data {
+        var value = net.host.snapshot ?? MatchRoomSnapshot(roomCode: net.host.roomCode ?? MatchRoomCode("000000")!,
+                                                           state: .lobby, schedule: roomTestSchedule, members: [])
+        for index in value.members.indices { value.members[index].isConnected = true }
+        return roomEventFrame(.joined(
+            header: MatchRoomEventHeader(roomID: room, revision: 50, hostNowMs: UInt64(net.now * 1000), audience: .sender),
+            memberID: net.memberID("a"), resumeToken: pending.1, requestID: pending.0, snapshot: value))
+    }
+
+    // 对照：房间标识没变，同样的确认照常接回
+    let same = roomNet(["a", "b"])
+    guard let pending = askingToRejoin(same), let room = same.host.roomID, let memberID = same.client("a")?.memberID else {
+        check(false, "precondition: the member is asking to rejoin")
+        same.assertConsistent()
+        return
+    }
+    same.inject("a", raw: confirmation(same, pending, room: room))
+    check(roomLocal(same.notices("a")) == [.reattached] && same.client("a")?.stage == .inRoom
+          && same.client("a")?.memberID == memberID && same.client("a")?.roomID == room,
+          "a rejoin confirmation that still names the same room reattaches the member as before")
+    same.assertConsistent()
+
+    // 帧头写着另一间房的标识：房主重开过房间，或者同一场地另一台房主撞了码。
+    // 房间码与凭证都对得上，也不能接：接了，之后真房主的帧全被当成别的房间的广播而不理。
+    let swapped = roomNet(["a", "b"])
+    guard let foreign = askingToRejoin(swapped) else {
+        check(false, "precondition: the member is asking to rejoin")
+        swapped.assertConsistent()
+        return
+    }
+    swapped.inject("a", raw: confirmation(swapped, foreign, room: MatchRoomID(rawValue: 777)))
+    let out = swapped.notices("a")
+    check(roomLocal(out) == [.roomEnded(.inconsistentHostState)] && swapped.client("a")?.stage == .entry
+          && swapped.client("a")?.snapshot == nil && swapped.client("a")?.roomID == nil && swapped.client("a")?.memberID == nil,
+          "a rejoin confirmation whose header names another room ends the membership instead of reattaching it")
+    check(roomSafety(out).isEmpty, "it was not following a match, so nothing is asked to disable")
+    let sendsBefore = swapped.commandCount("a")
+    swapped.advance(2)
+    check(swapped.commandCount("a") == sendsBefore && swapped.client("a")?.stage == .entry,
+          "the member sends nothing more to that host")
+    swapped.assertConsistent()
+}
+
+func matchRoomLoopbackNewerMatchSnapshotTests() {
+    // a 在跟着第 1 局，此后听不到房主。房主中止了第 1 局、回到大厅、把时长改成最短，又开了第 2 局并让它跑完。
+    // a 听觉恢复时收到的是「第 2 局已结束」的快照：第 1 局怎么结束的，a 无从得知。
+    // 把第 2 局的原因安在第 1 局头上，等于替房主写了一份假记录（第 1 局明明是被中止的）。
+    // 房主超时放宽到 60 秒：听不到房主的这几秒不算失联。
+    let patient = MatchRoomTimings(heartbeatInterval: 1, armingInterval: 0.2, memberTimeout: 3, hostTimeout: 60,
+                                   roomLostTimeout: 120, reservationRetention: 10, startLead: 2, joinTimeout: 2)
+    let deaf = roomNet(["a", "b"], timings: patient)
+    deaf.hostCall { host, now in host.setReady(true, at: now) }
+    deaf.setReady("a")
+    deaf.startMatch()
+    deaf.drainAll()
+    deaf.advance(3)
+    check(deaf.client("a")?.currentPhase == .auto && deaf.host.currentMatch?.id == roomMatch(1),
+          "precondition: a is following match 1 in Auto")
+    deaf.drainAll()
+    deaf.cut("a", toHost: true, toClient: false)
+    deaf.abortMatch()
+    deaf.returnToLobby()
+    for (phase, seconds) in [(MatchRoomPhase.auto, 1), (.transition, 1), (.teleop, 1)] {
+        deaf.hostCall { host, now in host.setDuration(seconds, for: phase, at: now) }
+    }
+    deaf.hostCall { host, now in host.setReady(true, at: now) }
+    deaf.setReady("b")
+    deaf.startMatch()
+    deaf.advance(6)
+    if case .finished(let ended, let reason) = deaf.host.state {
+        check(ended.id == roomMatch(2) && reason == .completed, "precondition: the host has run match 2 to its natural end")
+    } else {
+        check(false, "precondition: match 2 is over on the host, but the room is in \(deaf.host.state)")
+    }
+    check(deaf.client("a")?.isParticipating == true && deaf.client("a")?.match?.id == roomMatch(1)
+          && deaf.client("a")?.stage == .inRoom,
+          "precondition: a still follows match 1, never having heard it end")
+    deaf.cut("a", toHost: true, toClient: true)
+    deaf.drainAll()
+    deaf.advance(1.2)
+    let out = deaf.notices("a")
+    check(roomSafety(out) == [.droppedByHost] && roomLocal(out).isEmpty,
+          "a snapshot that has already moved past a match this member never saw end asks it to disable, and invents no end for it: \(out)")
+    check(deaf.client("a")?.isParticipating == false && deaf.client("a")?.stage == .inRoom
+          && deaf.client("a")?.roomState?.match?.id == roomMatch(2),
+          "it stops following the stale match and adopts the room as the host has it")
+    deaf.advance(1)
+    check(deaf.notices("a").isEmpty, "the periodic snapshots about that match trigger nothing further")
+    deaf.assertConsistent()
+}
+
+func matchRoomLoopbackForgedLeadTests() {
+    // 离谱的开赛帧：版本号更高、名单里有本机、距开赛 61 秒（超出 1–60 秒的合理范围）。
+    // 这一帧本来就该被丢弃；丢弃之前也不许碰时钟估计：它的 hostNowMs 比真值大 1.9 秒（在 2 秒跳变门限之内），
+    // 采信了它，估计就被拉低 1.9 秒，之后真正的开赛会提前 1.9 秒。
+    let forged = roomNet(["a", "b"])
+    forged.hostCall { host, now in host.setReady(true, at: now) }
+    forged.setReady("a")
+    guard let revision = forged.client("a")?.revision, let room = forged.host.roomID, let a = forged.client("a")?.memberID else {
+        check(false, "precondition: the room is open and member a has adopted a snapshot")
+        forged.assertConsistent()
+        return
+    }
+    forged.inject("a", raw: roomEventFrame(.matchStarted(
+        header: MatchRoomEventHeader(roomID: room, revision: revision + 60, hostNowMs: 1_900, audience: .broadcast),
+        match: MatchRoomMatch(id: roomMatch(1), startAtMs: 62_900, participants: [
+            MatchRoomParticipant(id: .host, name: "DS H", station: .red1),
+            MatchRoomParticipant(id: a, name: "DS A", station: .red2),
+        ]), schedule: roomTestSchedule)))
+    check(roomLocal(forged.notices("a")).isEmpty && forged.client("a")?.isParticipating == false
+          && forged.client("a")?.revision == revision,
+          "a start frame with an absurd lead arms nobody and changes nothing")
+
+    // 修复前这一帧已经把时钟样本记下了：真正的开赛换算到本机只剩 0.1 秒，提前 1.9 秒开始。
+    forged.startMatch()
+    check(roomArmed(forged.notices("a"), matchID: 1, lead: 2, then: []),
+          "the discarded frame leaves the member's clock estimate alone: the real start still arms it 2 seconds ahead")
+    check(abs((forged.client("a")?.match?.startAt ?? 0) - 2) < 0.01, "for the same unified instant as the host")
+    forged.advance(2.2)
+    check(roomLocal(forged.notices("a")) == [.matchStarted(roomMatch(1))] && forged.host.state.match?.id == roomMatch(1)
+          && forged.client("a")?.currentPhase == .auto,
+          "so it starts together with the host")
+    forged.assertConsistent()
+}
+
+func matchRoomLoopbackLinkRestoredTests() {
+    // 链路断了又接通，传输层叫一声 linkRestored：失联中的成员立刻凭原身份重连，不等房主的下一帧
+    //（新连接在房主那里还没关联到成员，房主不会主动发来任何东西）。
+    let abrupt = roomNetStarted(ready: ["a"], waiting: ["b"])
+    abrupt.advance(3)
+    abrupt.cut("a", toHost: false, toClient: false)
+    abrupt.nodeCall("a") { client, now in client.linkLost(at: now) }
+    check(abrupt.client("a")?.stage == .hostLost, "precondition: the member knows the link is down")
+    abrupt.drainAll()
+    abrupt.cut("a", toHost: true, toClient: true)
+    let sentBefore = abrupt.commandCount("a")
+    abrupt.nodeCall("a") { client, now in client.linkRestored(at: now) }
+    let out = abrupt.notices("a")
+    check(roomLocal(out) == [.reattached] && abrupt.commandCount("a") == sentBefore + 1,
+          "one link-restored notification sends exactly one rejoin, and the member is back")
+    check(abrupt.client("a")?.stage == .inRoom && abrupt.client("a")?.isReady == false && abrupt.client("a")?.isParticipating == false,
+          "it is back as itself, not Ready, and not folded into the running match")
+    check(roomSafety(out).isEmpty, "nothing in it enables anything")
+    abrupt.nodeCall("a") { client, now in client.linkRestored(at: now) }
+    check(abrupt.commandCount("a") == sentBefore + 1 && abrupt.client("a")?.stage == .inRoom,
+          "a repeated notification outside the host-lost stage does nothing")
+
+    // 房主那头听得到、本机听不到房主：重连照样立刻发出，不会干等
+    let deaf = roomNetStarted(ready: ["a"])
+    deaf.advance(3)
+    deaf.cut("a", toHost: false, toClient: false)
+    deaf.nodeCall("a") { client, now in client.linkLost(at: now) }
+    deaf.drainAll()
+    deaf.cut("a", toHost: true, toClient: false)
+    guard case .joinRoom(_, let code, _, let token)? = deaf.sentCommands("a").first else {
+        check(false, "precondition: the member joined with a code and a token")
+        deaf.assertConsistent()
+        return
+    }
+    let before = deaf.commandCount("a")
+    deaf.nodeCall("a") { client, now in client.linkRestored(at: now) }
+    check(deaf.client("a")?.stage == .rejoining && deaf.commandCount("a") == before + 1,
+          "the rejoin goes out at once, without waiting for a host frame")
+    if case .rejoinRoom(let requestID, let sentCode, let sentToken)? = deaf.sentCommands("a").last {
+        check(requestID != 0 && sentCode == code && sentToken == token, "with the original room code and resume token")
+    } else {
+        check(false, "the command it sent is a rejoin")
+    }
+    deaf.nodeCall("a") { client, now in client.linkRestored(at: now) }
+    check(deaf.commandCount("a") == before + 1 && deaf.client("a")?.stage == .rejoining,
+          "a repeated notification while already rejoining sends nothing more")
+    // 房主没回应到入房超时：回到失联等待；链路再次接通，再重连一次
+    deaf.advance(2.2)
+    check(deaf.client("a")?.stage == .hostLost, "precondition: the unanswered rejoin falls back to the host-lost stage")
+    deaf.cut("a", toHost: true, toClient: true)
+    deaf.nodeCall("a") { client, now in client.linkRestored(at: now) }
+    check(roomLocal(deaf.notices("a")) == [.reattached] && deaf.client("a")?.stage == .inRoom && deaf.client("a")?.isReady == false && deaf.client("a")?.isParticipating == false,
+          "the next notification rejoins again and the member comes back as itself")
+    deaf.assertConsistent()
+
+    // 不在失联阶段：无事可做
+    abrupt.addNode("c")
+    abrupt.nodeCall("c") { client, now in client.linkRestored(at: now) }
+    check(abrupt.client("c")?.stage == .entry && abrupt.commandCount("c") == 0 && abrupt.notices("c").isEmpty,
+          "a notification outside any room is a no-op")
+    abrupt.addNode("x")
+    abrupt.cut("x", toHost: false, toClient: false)
+    abrupt.join("x")
+    abrupt.nodeCall("x") { client, now in client.linkRestored(at: now) }
+    check(abrupt.client("x")?.stage == .joining && abrupt.commandCount("x") == 1 && abrupt.notices("x").isEmpty,
+          "a notification while a first join is still pending changes nothing")
+    abrupt.assertConsistent()
+}

@@ -6,7 +6,8 @@
 // （注释、转义、坏条目容错）；④ SettingsStore 的持久化类型判定不依赖 CoreFoundation；
 // ⑤ 仅经 SocketCompat 的回环 UDP/TCP 往返（Linux 用 poll、Windows 用 Winsock select）；
 // ⑥ 同地址同端口独占绑定（Windows SO_EXCLUSIVEADDRUSE / Linux UDP 不设 SO_REUSEADDR）与 UDP 对
-//    「对端端口不可达」的表现（Windows 关闭 SIO_UDP_CONNRESET 后与 POSIX 一致）。
+//    「对端端口不可达」的表现（Windows 关闭 SIO_UDP_CONNRESET 后与 POSIX 一致）；
+// ⑦ 传输层新增的套接字选项（SO_BROADCAST / SO_SNDTIMEO / TCP_NODELAY）与对端地址读回。
 
 import Foundation
 import DSCore
@@ -287,6 +288,125 @@ func socketCompatUDPPortUnreachableTests() {
     check(SocketCompat.sendDatagram(sock, Data([0x02, 0x03]), &selfAddr) == 2, "之后仍可自发")
     let got = SocketCompat.receiveFrom(sock, &buffer, buffer.count, &source)
     check(got == 2 && buffer[0] == 0x02 && buffer[1] == 0x03, "之后仍可自收（n=\(got)）")
+}
+
+/// 联机房间传输层用到的三个套接字选项与对端地址读回（ADR-0020）：设了要能读回来，设完连接照常可用。
+/// SO_SNDTIMEO 在 Linux 上按内核节拍存取，读回值允许几十毫秒的取整误差。
+/// 测试直接调 getsockopt 读回，只绑 127.0.0.1 的临时端口。
+func socketCompatTransportOptionTests() {
+    // UDP：SO_BROADCAST 默认关，setBroadcast 之后读回为 1
+    let udp = SocketCompat.udpSocket()
+    guard udp >= 0 else { check(false, "UDP 套接字创建"); return }
+    defer { SocketCompat.closeSocket(udp) }
+    check(portableSocketFlag(udp, SO_BROADCAST) == 0, "SO_BROADCAST 默认关闭")
+    check(SocketCompat.setBroadcast(udp), "setBroadcast 成功")
+    // BSD 回的是选项位（0x20）而不是 1，Linux / Windows 回 1：只断言「非零即已开启」
+    check((portableSocketFlag(udp, SO_BROADCAST) ?? 0) != 0, "SO_BROADCAST 读回为已开启")
+
+    // TCP：回环连接一对（非阻塞 connect + 有界等待，不依赖阻塞调用的平台差异）
+    let listener = SocketCompat.tcpSocket()
+    guard listener >= 0 else { check(false, "TCP 监听创建"); return }
+    defer { SocketCompat.closeSocket(listener) }
+    var listenAddr = SocketCompat.loopbackAddress(port: 0)
+    check(SocketCompat.bindSocket(listener, &listenAddr) == 0, "TCP 监听绑定临时端口")
+    check(SocketCompat.listenSocket(listener, backlog: 1) == 0, "TCP listen")
+    guard let listenLocal = SocketCompat.localAddress(listener) else { check(false, "TCP getsockname"); return }
+    check(SocketCompat.peerAddress(listener) == nil, "未连接的套接字没有对端地址")
+
+    let client = SocketCompat.tcpSocket()
+    guard client >= 0 else { check(false, "TCP 客户端创建"); return }
+    var server: Int32 = -1
+    defer {
+        SocketCompat.closeSocket(client)
+        if server >= 0 { SocketCompat.closeSocket(server) }
+    }
+    check(SocketCompat.setNonBlocking(client), "TCP 非阻塞")
+    var target = SocketCompat.loopbackAddress(port: SocketCompat.port(of: listenLocal))
+    if SocketCompat.connectSocket(client, &target) != 0 {
+        check(SocketCompat.connectPending(SocketCompat.lastError), "非阻塞 connect in-progress")
+    }
+    check(SocketCompat.waitForConnect(client, timeoutMs: 3000) == .ready, "connect 等待就绪")
+    check(SocketCompat.waitReadable(listener, timeoutMs: 3000), "监听套接字出现待取连接")
+    server = SocketCompat.acceptSocket(listener)
+    guard server >= 0 else { check(false, "accept 回环连接"); return }
+    check(SocketCompat.setBlocking(server) && SocketCompat.setBlocking(client), "两端恢复阻塞")
+
+    // 对端地址：客户端看到监听端口，服务端看到客户端的临时端口
+    if var peer = SocketCompat.peerAddress(client) {
+        check(SocketCompat.ipString(of: &peer) == "127.0.0.1" && SocketCompat.port(of: peer) == SocketCompat.port(of: listenLocal),
+              "客户端看到的对端是监听地址（\(SocketCompat.ipString(of: &peer)):\(SocketCompat.port(of: peer))）")
+    } else {
+        check(false, "客户端 getpeername")
+    }
+    if var clientLocal = SocketCompat.localAddress(client), var fromServer = SocketCompat.peerAddress(server) {
+        check(SocketCompat.ipString(of: &fromServer) == "127.0.0.1"
+              && SocketCompat.port(of: fromServer) == SocketCompat.port(of: clientLocal),
+              "服务端看到的对端是客户端的临时端口（\(SocketCompat.ipString(of: &fromServer)):\(SocketCompat.port(of: fromServer))）")
+    } else {
+        check(false, "服务端 getpeername / 客户端 getsockname")
+    }
+    check(SocketCompat.peerAddress(SocketCompat.invalidHandle) == nil, "无效句柄 getpeername 返回 nil")
+
+    // TCP_NODELAY 与 SO_SNDTIMEO：设得上、读得回
+    check(SocketCompat.setNoDelay(server), "TCP_NODELAY 设置")
+    let noDelay = portableSocketNoDelay(server)
+    check((noDelay ?? 0) != 0, "TCP_NODELAY 读回为已开启（得到 \(String(describing: noDelay))）")
+    check(SocketCompat.setSendTimeout(server, seconds: 0, microseconds: 250_000), "SO_SNDTIMEO 设置")
+    let sendTimeout = portableSocketSendTimeoutMs(server)
+    check(sendTimeout.map { abs($0 - 250) <= 20 } ?? false,
+          "SO_SNDTIMEO 读回约 250 ms（得到 \(String(describing: sendTimeout))）")
+
+    // 设完选项连接照常可用
+    check(SocketCompat.setReceiveTimeout(client, seconds: 1), "客户端接收超时")
+    let payload = Data([0x4D, 0x53, 0x52, 0x4D])
+    check(SocketCompat.sendAll(server, payload), "设完选项后照常发送")
+    var buffer = [UInt8](repeating: 0, count: payload.count)
+    let received = SocketCompat.receive(client, &buffer, buffer.count)
+    check(received == payload.count && Array(buffer) == Array(payload), "设完选项后照常接收（n=\(received)）")
+}
+
+#if os(Windows)
+private func portableSocketHandle(_ fd: Int32) -> SOCKET { SOCKET(UInt(UInt32(bitPattern: fd))) }
+/// TCP_NODELAY = 0x0001（mstcpip.h），WinSDK 模块不保证导入，按头文件的值写字面量
+private let portableTCPNoDelay: Int32 = 0x0001
+/// Winsock 的 getsockopt 长度参数是 int；POSIX 是 socklen_t
+private typealias PortableSocketLength = Int32
+#else
+private func portableSocketHandle(_ fd: Int32) -> Int32 { fd }
+private let portableTCPNoDelay = TCP_NODELAY
+private typealias PortableSocketLength = socklen_t
+#endif
+/// IPPROTO_TCP，三平台同值
+private let portableIPProtoTCP: Int32 = 6
+
+/// 读回一个开关型的 SOL_SOCKET 选项（0 / 1）；读取失败返回 nil
+private func portableSocketFlag(_ fd: Int32, _ name: Int32) -> Int? {
+    var value: Int32 = 0
+    var length = PortableSocketLength(MemoryLayout<Int32>.size)
+    guard getsockopt(portableSocketHandle(fd), SOL_SOCKET, name, &value, &length) == 0 else { return nil }
+    return Int(value)
+}
+
+private func portableSocketNoDelay(_ fd: Int32) -> Int? {
+    var value: Int32 = 0
+    var length = PortableSocketLength(MemoryLayout<Int32>.size)
+    guard getsockopt(portableSocketHandle(fd), portableIPProtoTCP, portableTCPNoDelay, &value, &length) == 0 else { return nil }
+    return Int(value)
+}
+
+/// 读回 SO_SNDTIMEO，换算成毫秒（Windows 是 DWORD 毫秒；POSIX 是 timeval）
+private func portableSocketSendTimeoutMs(_ fd: Int32) -> Int? {
+    #if os(Windows)
+    var value: UInt32 = 0
+    var length = Int32(MemoryLayout<UInt32>.size)
+    guard getsockopt(portableSocketHandle(fd), SOL_SOCKET, SO_SNDTIMEO, &value, &length) == 0 else { return nil }
+    return Int(value)
+    #else
+    var value = timeval()
+    var length = socklen_t(MemoryLayout<timeval>.size)
+    guard getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &value, &length) == 0 else { return nil }
+    return Int(value.tv_sec) * 1000 + Int(value.tv_usec) / 1000
+    #endif
 }
 
 // MARK: 平台边界守卫（静态）：DSCore 里除 SocketCompat.swift 外不得直接调用套接字 C API

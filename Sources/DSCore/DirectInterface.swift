@@ -132,6 +132,15 @@ public enum DirectInterface {
         SocketCompat.boundInterfaceIndex(fd)
     }
 
+    /// 本机全部 IPv4 接口候选（地址、掩码、启用与回环状态），顺序即系统给出的顺序。
+    /// Windows 没有可移植的接口枚举，恒返回空；枚举失败也返回空，调用方按「没有候选」处理。
+    public static func ipv4Candidates() -> [Candidate] {
+        switch enumerateCandidates() {
+        case .success(let candidates): return candidates
+        case .failure: return []
+        }
+    }
+
     private static func parseIPv4(_ string: String) -> UInt32? {
         SocketCompat.parseIPv4(string)
     }
