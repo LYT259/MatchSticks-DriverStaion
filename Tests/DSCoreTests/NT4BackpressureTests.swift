@@ -814,11 +814,9 @@ func nt4WriterStressTests() {
             viewers.append((viewer.sock, probe, tracker, false))
         }
         // 「机器人」：发布 /Stress/Robot 之后连发值，服务器把它们转发给观察者（forward 路径）
-        var robotSock: Int32 = -1
-        if let robot = nt4TestUpgradedClient(server, label: "\(roundLabel)：机器人") {
-            robotSock = robot.sock
-            nt4TestSendFrame(robot.sock, payload: robotPublish)
-        }
+        let robot = nt4TestUpgradedClient(server, label: "\(roundLabel)：机器人")
+        if let robot { nt4TestSendFrame(robot.sock, payload: robotPublish) }
+        let robotSock: Int32 = robot?.sock ?? -1
         Thread.sleep(forTimeInterval: 0.05)   // 订阅与发布都落地之后才开始灌
 
         let group = DispatchGroup()
