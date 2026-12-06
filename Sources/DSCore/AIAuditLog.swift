@@ -1,0 +1,404 @@
+import Foundation
+
+// MARK: - AI 审计日志：结构化 JSONL（AI CLI Phase 1 内核安全引擎，ADR-0022）
+//
+// 每条记录一行 JSON，字段固定：序号、时间、会话、动作、参数摘要、判定、错误码、拦截原因。
+// 落盘路径做规范校验：目录取解析符号链接之后的规范路径，日志文件本身与轮转备份都不能是符号链接，
+// 防止有人用一条链接把审计写到别处。文件有大小上限，到量轮转一份备份，磁盘占用有界。
+
+/// 一次动作的判定结果类别。
+public enum AIAuditDecision: String, Sendable, CaseIterable {
+    case allowed
+    case denied
+    case failed
+    /// 不是动作，是宿主侧的状态变化（会话开始、结束、熔断、撤权）
+    case event
+}
+
+/// 一条审计记录。
+public struct AIAuditRecord: Sendable, Equatable {
+    public static let maximumActionBytes = 64
+    public static let maximumSessionBytes = 128
+    public static let maximumReasonBytes = 256
+    public static let defaultMaximumParameterBytes = 4096
+
+    public var sequence: Int64
+    public var timestamp: Date
+    public var sessionID: String
+    public var action: String
+    /// 参数摘要，已经截断
+    public var parameters: AIJSON
+    public var decision: AIAuditDecision
+    public var errorCode: AIErrorCode?
+    public var reason: String?
+
+    public init(sequence: Int64, timestamp: Date, sessionID: String, action: String, parameters: AIJSON,
+                decision: AIAuditDecision, errorCode: AIErrorCode?, reason: String?) {
+        self.sequence = sequence
+        self.timestamp = timestamp
+        self.sessionID = sessionID
+        self.action = action
+        self.parameters = parameters
+        self.decision = decision
+        self.errorCode = errorCode
+        self.reason = reason
+    }
+
+    public var json: AIJSON {
+        var object: [String: AIJSON] = [
+            "seq": .int(sequence),
+            "time": .double((timestamp.timeIntervalSince1970 * 1000).rounded() / 1000),
+            "session": .string(sessionID),
+            "action": .string(action),
+            "params": parameters,
+            "decision": .string(decision.rawValue),
+        ]
+        if let errorCode { object["errorCode"] = .string(errorCode.rawValue) }
+        if let reason { object["reason"] = .string(reason) }
+        return .object(object)
+    }
+
+    /// 容错读回：缺字段或类型不对就返回 nil，不崩溃。
+    public static func fromJSON(_ value: AIJSON) -> AIAuditRecord? {
+        guard let object = value.objectValue,
+              let session = object["session"]?.stringValue,
+              let action = object["action"]?.stringValue,
+              let decisionRaw = object["decision"]?.stringValue,
+              let decision = AIAuditDecision(rawValue: decisionRaw),
+              let time = object["time"]?.doubleValue else { return nil }
+        return AIAuditRecord(
+            sequence: object["seq"]?.intValue ?? 0,
+            timestamp: Date(timeIntervalSince1970: time),
+            sessionID: session,
+            action: action,
+            parameters: object["params"] ?? .null,
+            decision: decision,
+            errorCode: object["errorCode"]?.stringValue.flatMap(AIErrorCode.init(rawValue:)),
+            reason: object["reason"]?.stringValue
+        )
+    }
+
+    /// 参数摘要的字节上限。超了就换成「已截断 + 原始字节数 + 开头一段」。
+    static func boundedParameters(_ value: AIJSON, maximumBytes: Int) -> AIJSON {
+        let encoded = AIJSON.encodeToString(value)
+        guard encoded.utf8.count > maximumBytes else { return value }
+        return [
+            "truncated": true,
+            "originalBytes": .int(Int64(encoded.utf8.count)),
+            "preview": .string(AIUntrustedData.sanitizedText(encoded, maximumBytes: maximumBytes)),
+        ]
+    }
+}
+
+/// 路径的规范校验，三平台同一套（经 FileManager 的可移植 API，不用平台的 lstat）。
+public enum AISafePath {
+    /// 只看路径本身，不跟随：是符号链接（含悬空链接）返回 true。
+    public static func isSymbolicLink(_ url: URL) -> Bool {
+        var path = url.path
+        while path.count > 1, path.hasSuffix("/") || path.hasSuffix("\\") { path.removeLast() }
+        return (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) != nil
+    }
+
+    /// 解析符号链接之后的规范路径。
+    public static func canonicalURL(_ url: URL) -> URL {
+        url.resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    public static func isRegularFile(_ url: URL) -> Bool {
+        fileType(url) == .typeRegular
+    }
+
+    public static func isDirectory(_ url: URL) -> Bool {
+        fileType(url) == .typeDirectory
+    }
+
+    /// attributesOfItem 不跟随链接，所以链接的类型是 typeSymbolicLink。
+    private static func fileType(_ url: URL) -> FileAttributeType? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
+    }
+
+    /// 解析符号链接之后，url 必须严格位于 root 之内（相等不算）。Windows 上不分大小写。
+    public static func contained(_ url: URL, within root: URL) -> Bool {
+        var child = canonicalURL(url).path
+        var parent = canonicalURL(root).path
+        while parent.count > 1, parent.hasSuffix("/") || parent.hasSuffix("\\") { parent.removeLast() }
+        while child.count > 1, child.hasSuffix("/") || child.hasSuffix("\\") { child.removeLast() }
+        #if os(Windows)
+        child = child.lowercased()
+        parent = parent.lowercased()
+        #endif
+        guard child.hasPrefix(parent), child.count > parent.count else { return false }
+        let separator = child[child.index(child.startIndex, offsetBy: parent.count)]
+        return separator == "/" || separator == "\\"
+    }
+}
+
+/// JSONL 审计日志。线程安全；写入失败不抛出，记在 lastWriteFailure 里，不打断调用方的控制流。
+public final class AIAuditLog: @unchecked Sendable {
+    public static let fileName = "ai-audit.jsonl"
+    public static let rotatedFileName = "ai-audit.1.jsonl"
+
+    public struct Options: Sendable, Equatable {
+        /// 单个文件的上限，到量轮转。磁盘上最多两份。
+        public var maximumFileBytes: Int64 = 16 * 1024 * 1024
+        public var maximumParameterBytes = AIAuditRecord.defaultMaximumParameterBytes
+        public init() {}
+    }
+
+    public enum Failure: Error, Equatable, CustomStringConvertible {
+        case notDirectory(String)
+        case symbolicLinkRejected(String)
+        case escapesDirectory(String)
+        case notRegularFile(String)
+        case cannotOpen(String)
+        case cannotWrite(String)
+
+        public var description: String {
+            switch self {
+            case .notDirectory(let path): return "not a directory: \(path)"
+            case .symbolicLinkRejected(let path): return "symbolic link rejected: \(path)"
+            case .escapesDirectory(let path): return "path escapes the audit directory: \(path)"
+            case .notRegularFile(let path): return "not a regular file: \(path)"
+            case .cannotOpen(let path): return "cannot open: \(path)"
+            case .cannotWrite(let path): return "cannot write: \(path)"
+            }
+        }
+    }
+
+    /// 读取与导出的过滤条件。
+    public struct Query: Sendable, Equatable {
+        public var limit: Int?
+        public var since: Date?
+        public var until: Date?
+        public var newestFirst: Bool
+        public var session: String?
+
+        public init(limit: Int? = nil, since: Date? = nil, until: Date? = nil, newestFirst: Bool = true, session: String? = nil) {
+            self.limit = limit
+            self.since = since
+            self.until = until
+            self.newestFirst = newestFirst
+            self.session = session
+        }
+    }
+
+    /// 规范化之后的目录。
+    public let directory: URL
+    /// 最近一次写入失败的原因。
+    public private(set) var lastWriteFailure: Failure?
+
+    private let options: Options
+    private let clock: () -> Date
+    private let lock = NSLock()
+    private var handle: FileHandle?
+    private var currentBytes: Int64 = 0
+    private var nextSequence: Int64 = 1
+
+    public var fileURL: URL { directory.appendingPathComponent(AIAuditLog.fileName, isDirectory: false) }
+    public var rotatedFileURL: URL { directory.appendingPathComponent(AIAuditLog.rotatedFileName, isDirectory: false) }
+
+    /// 目录必须已经存在。不存在时不自动创建：审计落在哪应该是宿主明确决定的。
+    public init(directory: URL, options: Options = Options(), clock: @escaping () -> Date = Date.init) throws {
+        guard AISafePath.isDirectory(directory) else { throw Failure.notDirectory(directory.path) }
+        self.directory = AISafePath.canonicalURL(directory)
+        self.options = options
+        self.clock = clock
+        try openCurrentFile()
+    }
+
+    deinit {
+        try? handle?.close()
+    }
+
+    // MARK: 写
+
+    @discardableResult
+    public func append(session: String, action: String, parameters: AIJSON = .null,
+                       decision: AIAuditDecision, errorCode: AIErrorCode? = nil, reason: String? = nil) -> Bool {
+        var record = AIAuditRecord(sequence: 0, timestamp: Date(timeIntervalSince1970: 0), sessionID: session,
+                                   action: action, parameters: parameters, decision: decision,
+                                   errorCode: errorCode, reason: reason)
+        return append(&record)
+    }
+
+    /// 追加一条记录。序号与时间由日志分配；自由文本字段就地转义与截断。
+    @discardableResult
+    public func append(_ record: inout AIAuditRecord) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        record.sequence = nextSequence
+        record.timestamp = clock()
+        nextSequence += 1
+        record.sessionID = AIUntrustedData.sanitizedText(record.sessionID, maximumBytes: AIAuditRecord.maximumSessionBytes)
+        record.action = AIUntrustedData.sanitizedText(record.action, maximumBytes: AIAuditRecord.maximumActionBytes)
+        record.reason = record.reason.map { AIUntrustedData.sanitizedText($0, maximumBytes: AIAuditRecord.maximumReasonBytes) }
+        record.parameters = AIAuditRecord.boundedParameters(record.parameters, maximumBytes: options.maximumParameterBytes)
+        let line = AIJSON.encodeLine(record.json)
+        return writeLocked(line)
+    }
+
+    public func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        try? handle?.close()
+        handle = nil
+    }
+
+    // MARK: 读与导出
+
+    public func read(_ query: Query = Query()) throws -> [AIAuditRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        var records: [AIAuditRecord] = []
+        for url in [rotatedFileURL, fileURL] {
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            try validateExistingFile(url)
+            records += AIAuditLog.parse(try Data(contentsOf: url))
+        }
+        return AIAuditLog.apply(query, to: records)
+    }
+
+    /// 按时间顺序（旧 → 新）导出为 JSONL。
+    public func exportJSONL(_ query: Query = Query()) throws -> Data {
+        var oldestFirst = query
+        oldestFirst.newestFirst = false
+        var data = Data()
+        for record in try read(oldestFirst) { data.append(AIJSON.encodeLine(record.json)) }
+        return data
+    }
+
+    /// 导出到文件。目标已存在、是符号链接或不是落在已存在的目录里，都拒绝。
+    public func export(_ query: Query = Query(), to destination: URL) throws {
+        let data = try exportJSONL(query)
+        if FileManager.default.fileExists(atPath: destination.path) {
+            if AISafePath.isSymbolicLink(destination) { throw Failure.symbolicLinkRejected(destination.path) }
+            throw Failure.cannotWrite("destination_exists: \(destination.path)")
+        }
+        let parent = destination.deletingLastPathComponent()
+        guard AISafePath.isDirectory(parent) else { throw Failure.notDirectory(parent.path) }
+        // 链接是在上面那次检查之后才出现的：不写穿
+        if FileManager.default.createFile(atPath: destination.path, contents: data,
+                                          attributes: [.posixPermissions: 0o600]) { return }
+        if AISafePath.isSymbolicLink(destination) { throw Failure.symbolicLinkRejected(destination.path) }
+        throw Failure.cannotWrite(destination.path)
+    }
+
+    // MARK: 内部
+
+    private func validateExistingFile(_ url: URL) throws {
+        guard !AISafePath.isSymbolicLink(url) else { throw Failure.symbolicLinkRejected(url.path) }
+        guard AISafePath.isRegularFile(url) else { throw Failure.notRegularFile(url.path) }
+        guard AISafePath.contained(url, within: directory) else { throw Failure.escapesDirectory(url.path) }
+    }
+
+    private func openCurrentFile() throws {
+        let manager = FileManager.default
+        let url = fileURL
+        if manager.fileExists(atPath: url.path) {
+            try validateExistingFile(url)
+        } else {
+            guard manager.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                throw Failure.cannotOpen(url.path)
+            }
+        }
+        guard let opened = try? FileHandle(forWritingTo: url) else { throw Failure.cannotOpen(url.path) }
+        do {
+            let size = try opened.seekToEnd()
+            var tail = Data()
+            if size > 0 {
+                try opened.seek(toOffset: size > 65_536 ? size - 65_536 : 0)
+                tail = try opened.readToEnd() ?? Data()
+                try opened.seekToEnd()
+            }
+            handle = opened
+            currentBytes = Int64(size)
+            nextSequence = AIAuditLog.lastSequence(in: tail) + 1
+        } catch {
+            try? opened.close()
+            handle = nil
+            throw Failure.cannotOpen(url.path)
+        }
+    }
+
+    private func writeLocked(_ line: Data) -> Bool {
+        if currentBytes > 0, currentBytes + Int64(line.count) > options.maximumFileBytes, !rotateLocked() {
+            // 轮转没成功就继续写当前文件：宁可超出上限，不丢审计
+            lastWriteFailure = .cannotWrite("rotation_failed")
+        }
+        guard let handle else {
+            lastWriteFailure = .cannotOpen(fileURL.path)
+            return false
+        }
+        do {
+            try handle.write(contentsOf: line)
+            currentBytes += Int64(line.count)
+            return true
+        } catch {
+            lastWriteFailure = .cannotWrite(fileURL.path)
+            return false
+        }
+    }
+
+    /// 当前文件改名为备份，再开一个新文件。任何一步失败都退回继续写原文件。
+    private func rotateLocked() -> Bool {
+        guard let current = handle else { return false }
+        let rotated = rotatedFileURL
+        let manager = FileManager.default
+        if manager.fileExists(atPath: rotated.path) {
+            guard !AISafePath.isSymbolicLink(rotated), AISafePath.isRegularFile(rotated) else { return false }
+            do { try manager.removeItem(at: rotated) } catch { return false }
+        }
+        try? current.close()
+        handle = nil
+        do {
+            try manager.moveItem(at: fileURL, to: rotated)
+        } catch {
+            try? openCurrentFile()
+            return false
+        }
+        do {
+            try openCurrentFile()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// 末尾最后一条合法记录的序号；读不出来就数行数。序号只增不减，续写时接着往下编。
+    private static func lastSequence(in tail: Data) -> Int64 {
+        var lines: Int64 = 0
+        var last: Int64 = 0
+        for piece in tail.split(separator: 0x0A, omittingEmptySubsequences: true) {
+            lines += 1
+            if let value = try? AIJSON.decode(Data(piece)), let sequence = value["seq"].intValue {
+                last = sequence
+            }
+        }
+        return max(last, lines)
+    }
+
+    static func parse(_ data: Data) -> [AIAuditRecord] {
+        var records: [AIAuditRecord] = []
+        for piece in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
+            var line = Data(piece)
+            if line.last == 0x0D { line.removeLast() }
+            // 坏行跳过：日志是追加写的，最后一行可能是写到一半的
+            if let value = try? AIJSON.decode(line), let record = AIAuditRecord.fromJSON(value) {
+                records.append(record)
+            }
+        }
+        return records
+    }
+
+    static func apply(_ query: Query, to records: [AIAuditRecord]) -> [AIAuditRecord] {
+        var kept = records.filter { record in
+            (query.session == nil || record.sessionID == query.session)
+                && (query.since == nil || record.timestamp >= query.since!)
+                && (query.until == nil || record.timestamp < query.until!)
+        }
+        kept.sort { ($0.timestamp, $0.sequence) < ($1.timestamp, $1.sequence) }
+        if query.newestFirst { kept.reverse() }
+        if let limit = query.limit { kept = Array(kept.prefix(max(0, limit))) }
+        return kept
+    }
+}

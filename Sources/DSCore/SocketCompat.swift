@@ -29,7 +29,11 @@ import WinSDK
 //   Windows 分支不落入 Darwin 分支；
 // - 可变参数的 C 函数（_open 等）Swift 不导入：打开空设备改用定参的 _sopen_s；
 // - 「可重绑但不共享」的绑定语义三平台对齐（见 setReuseAddress）：DS 固定绑定 UDP 1150、被占即失败的不变量
-//   在 Windows 上不能靠 SO_REUSEADDR（它允许任意无特权进程强绑已占用端口），改用 SO_EXCLUSIVEADDRUSE。
+//   在 Windows 上不能靠 SO_REUSEADDR（它允许任意无特权进程强绑已占用端口），改用 SO_EXCLUSIVEADDRUSE；
+// - 本机 IPC（AI CLI，ADR-0022）：Darwin / Linux 用 Unix Domain Socket，Windows 用命名管道，都在这里
+//   （LocalSocket / LocalPipe），不占任何网卡地址与 TCP / UDP 端口。端点文件的系统调用也在这里
+//   （lstat / mkdir / chmod / unlink / 带凭据的 accept）；目录与旧路径是否可信的判断在 AILocalTransport；
+// - WebSocket 与本机 IPC 共用的有界读写（receiveWithin / sendWithin）与安全随机字节（secureRandomBytes）。
 //
 // Windows 常量导入说明：Swift 的 ClangImporter 只保证导入「纯整数字面量/简单表达式」的 C 宏；
 // WinSDK 里 FIONBIO（_IOW(...) 含 sizeof）、SO_EXCLUSIVEADDRUSE（(int)(~SO_REUSEADDR)）、SD_BOTH、
@@ -88,6 +92,7 @@ public enum SocketCompat {
     public static let eopnotsupp = EOPNOTSUPP
     public static let eaddrinuse = EADDRINUSE
     public static let eacces = EACCES
+    public static let eexist = EEXIST
     public static let eafnosupport = EAFNOSUPPORT
     public static let eagain = EAGAIN
     #endif
@@ -170,13 +175,14 @@ public enum SocketCompat {
     private static let streamSocketType = SOCK_STREAM
     #endif
 
-    private static func makeSocket(type: Int32) -> Int32 {
+    /// - AF_UNIX（本机 IPC）只在 Darwin / Linux 创建：streamSocket() 走这里，address 族由调用方填。
+    private static func makeSocket(type: Int32, family: Int32 = AF_INET) -> Int32 {
         #if os(Windows)
         ensureInitialized()
-        let created = socket(AF_INET, type, 0)
+        let created = socket(family, type, 0)
         return created == SOCKET.max ? invalidHandle : handle(created)
         #else
-        let fd = socket(AF_INET, type, 0)
+        let fd = socket(family, type, 0)
         #if canImport(Darwin)
         if fd >= 0 {
             var one: Int32 = 1
@@ -715,6 +721,487 @@ public enum SocketCompat {
         #endif
     }
 
+    // MARK: 非阻塞流式套接字的有界读写（NT4 客户端与本机 IPC 用；套接字须先 setNonBlocking）
+    //
+    // SO_RCVTIMEO 只约束单次 recv，对端每 0.9 秒滴一个字节就能把一次读取无限拖长。这里的超时是
+    // 整次操作的上限：先非阻塞地试，没数据就按剩余时间等，到点即返回。
+
+    /// 等待套接字可写。超时、被信号打断、出错都返回 false。
+    public static func waitWritable(_ fd: Int32, timeoutMs: Int) -> Bool {
+        let waitMs = max(1, timeoutMs)
+        #if os(Windows)
+        // POLLOUT = POLLWRNORM = 0x0010（winsock2.h）；用 WSAPoll 的原因见 waitForConnectOnce
+        var descriptor = WSAPOLLFD(fd: socketHandle(fd), events: Int16(0x0010), revents: 0)
+        return WSAPoll(&descriptor, 1, Int32(waitMs)) > 0
+        #else
+        // 可写就绪在 macOS 上用 poll 没有问题（connect 的 RST 检测才需要 select），且不受 select 的 FD_SETSIZE 限制
+        var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        return poll(&descriptor, 1, Int32(waitMs)) > 0
+        #endif
+    }
+
+    /// 一次有界读取：>0 读到的字节数；0 对端有序关闭；-1 到时间仍无数据；-2 硬错误。
+    public static func receiveWithin(_ fd: Int32, _ buffer: UnsafeMutableRawPointer, _ count: Int, timeoutMs: Int) -> Int {
+        let deadlineMs = max(1, timeoutMs)
+        let start = DispatchTime.now().uptimeNanoseconds
+        while true {
+            let got = receive(fd, buffer, count)
+            if got > 0 { return got }
+            if got == 0 { return 0 }
+            let code = lastError
+            guard wouldBlock(code) else { return -2 }
+            let remainingMs = deadlineMs - Self.elapsedMilliseconds(since: start)
+            if remainingMs <= 0 { return -1 }
+            _ = waitReadable(fd, timeoutMs: remainingMs)
+        }
+    }
+
+    /// 有界发送：全部发完才返回 true，到时间或出错返回 false。
+    public static func sendWithin(_ fd: Int32, _ data: Data, timeoutMs: Int) -> Bool {
+        guard !data.isEmpty else { return true }
+        let deadlineMs = max(1, timeoutMs)
+        let start = DispatchTime.now().uptimeNanoseconds
+        return data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var sent = 0
+            while sent < raw.count {
+                let wrote = sendBytes(fd, base.advanced(by: sent), raw.count - sent)
+                if wrote > 0 { sent += wrote; continue }
+                if wrote == 0 { return false }
+                let code = lastError
+                guard wouldBlock(code) || code == eintr else { return false }
+                let remainingMs = deadlineMs - Self.elapsedMilliseconds(since: start)
+                if remainingMs <= 0 { return false }
+                _ = waitWritable(fd, timeoutMs: remainingMs)
+            }
+            return true
+        }
+    }
+
+    /// getpeername：已连接对端的 IPv4 地址。未连接或不是 IPv4 套接字返回 nil。
+    public static func peerAddress(_ fd: Int32) -> sockaddr_in? {
+        var addr = sockaddr_in()
+        var length = SocketLength(MemoryLayout<sockaddr_in>.size)
+        let rc = withUnsafeMutablePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa -> Int32 in
+                #if os(Windows)
+                return getpeername(socketHandle(fd), sa, &length)
+                #else
+                return getpeername(fd, sa, &length)
+                #endif
+            }
+        }
+        guard rc == 0, Int(addr.sin_family) == AF_INET else { return nil }
+        return addr
+    }
+
+    private static func elapsedMilliseconds(since start: UInt64) -> Int {
+        Int(Double(DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000)
+    }
+
+    // MARK: 随机字节
+
+    /// 密码学安全的随机字节。WebSocket 掩码密钥与 IPC 会话令牌都用它；系统随机源不可用时返回 nil，
+    /// 调用方必须当作失败处理，不得退回可预测的伪随机。
+    public static func secureRandomBytes(_ count: Int) -> [UInt8]? {
+        guard count > 0, count <= 1 << 20 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: count)
+        #if os(Windows)
+        // BCryptGenRandom：系统 CSPRNG（bcrypt.dll）。算法句柄传空表示用系统默认提供程序。
+        let status = bytes.withUnsafeMutableBytes { raw -> Int32 in
+            BCryptGenRandom(nil, raw.bindMemory(to: UInt8.self).baseAddress, ULONG(count), 0)
+        }
+        return status == 0 ? bytes : nil
+        #else
+        // /dev/urandom：Darwin 与 Linux 都有。读不满或读不到返回 nil。
+        guard let source = FileHandle(forReadingAtPath: "/dev/urandom") else { return nil }
+        defer { try? source.close() }
+        var filled = 0
+        while filled < count {
+            guard let piece = try? source.read(upToCount: count - filled), !piece.isEmpty else { return nil }
+            bytes.replaceSubrange(filled..<(filled + piece.count), with: piece)
+            filled += piece.count
+        }
+        return bytes
+        #endif
+    }
+
+    // MARK: Unix Domain Socket（本机 IPC，Darwin / Linux）
+
+    #if !os(Windows)
+    /// 本机 IPC 的套接字层。目录权限、清理旧路径这类文件逻辑在 AILocalTransport 里，经 FileManager 完成。
+    public enum LocalSocket {
+        /// sun_path 的容量（macOS 104、Linux 108），含结尾的 0
+        public static var pathCapacity: Int { MemoryLayout.size(ofValue: sockaddr_un().sun_path) }
+
+        public static func streamSocket() -> Int32 {
+            makeSocket(type: streamSocketType, family: AF_UNIX)
+        }
+
+        /// 路径必须是裸字节长度小于容量的非空 UTF-8，不含 NUL。
+        public static func address(path: String) -> sockaddr_un? {
+            let bytes = Array(path.utf8)
+            guard !bytes.isEmpty, bytes.count < pathCapacity, !bytes.contains(0) else { return nil }
+            var addr = sockaddr_un()
+            addr.sun_family = Family(AF_UNIX)
+            withUnsafeMutableBytes(of: &addr.sun_path) { buffer in
+                for (index, byte) in bytes.enumerated() { buffer[index] = byte }
+                buffer[bytes.count] = 0
+            }
+            return addr
+        }
+
+        public static func bindSocket(_ fd: Int32, localAddress addr: inout sockaddr_un) -> Int32 {
+            withConstSockAddr(&addr) { sa, len in bind(fd, sa, len) }
+        }
+
+        public static func connectSocket(_ fd: Int32, localAddress addr: inout sockaddr_un) -> Int32 {
+            withConstSockAddr(&addr) { sa, len in connect(fd, sa, len) }
+        }
+
+        /// 已连接对端的套接字路径（getpeername）。客户端用它确认自己连上的就是拨号的那个端点。
+        public static func peerPath(_ fd: Int32) -> String? {
+            var addr = sockaddr_un()
+            var length = socklen_t(MemoryLayout<sockaddr_un>.size)
+            let rc = withUnsafeMutablePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(fd, $0, &length) }
+            }
+            guard rc == 0, Int(addr.sun_family) == AF_UNIX else { return nil }
+            return withUnsafeBytes(of: addr.sun_path) { raw -> String? in
+                let bytes = [UInt8](raw)
+                guard let end = bytes.firstIndex(of: 0) else { return nil }
+                return String(decoding: bytes[0..<end], as: UTF8.self)
+            }
+        }
+
+        public static var currentUserID: UInt32 { geteuid() }
+
+        // 端点文件的系统调用。是否可信的判断在 AILocalTransport，这里只报事实、不改动别的东西。
+
+        public enum FileKind: Sendable, Equatable {
+            case regular
+            case socket
+            case directory
+            case symbolicLink
+            case other
+        }
+
+        public struct FileStatus: Sendable, Equatable {
+            public let kind: FileKind
+            public let ownerID: UInt32
+            /// 低 12 位权限
+            public let permissionBits: UInt16
+        }
+
+        /// lstat，不跟随符号链接。路径不存在或读不到返回 nil。
+        public static func status(of path: String) -> FileStatus? {
+            path.withCString { pointer -> FileStatus? in
+                var info = stat()
+                guard lstat(pointer, &info) == 0 else { return nil }
+                // st_mode 的高 4 位是类型：S_IFSOCK 0140000、S_IFDIR 0040000、S_IFLNK 0120000、S_IFREG 0100000
+                let mode = UInt32(truncatingIfNeeded: info.st_mode)
+                let kind: FileKind
+                switch mode & 0o170_000 {
+                case 0o140_000: kind = .socket
+                case 0o040_000: kind = .directory
+                case 0o120_000: kind = .symbolicLink
+                case 0o100_000: kind = .regular
+                default: kind = .other
+                }
+                return FileStatus(kind: kind, ownerID: UInt32(info.st_uid),
+                                  permissionBits: UInt16(truncatingIfNeeded: mode & 0o7777))
+            }
+        }
+
+        /// 建目录，权限 0700。已存在时不改动它（EEXIST 由调用方处理）。
+        public static func makePrivateDirectory(_ path: String) -> Int32 {
+            path.withCString { mkdir($0, 0o700) }
+        }
+
+        public static func setPermissions(_ path: String, bits: UInt16) -> Bool {
+            path.withCString { chmod($0, bits) == 0 }
+        }
+
+        /// unlink。目录删不掉；符号链接删的是链接本身。
+        public static func remove(_ path: String) -> Bool {
+            path.withCString { unlink($0) == 0 }
+        }
+
+        /// 接受一条连接。得到的描述符非阻塞，且不会被子进程继承（close-on-exec）。
+        /// fd 为 -1 时 retry 表示只是没有连接可取或被打断，可以继续等；否则 error 是错误码。
+        public static func acceptClient(_ listener: Int32) -> (fd: Int32, retry: Bool, error: Int32) {
+            let fd = accept(listener, nil, nil)
+            guard fd >= 0 else {
+                let code = lastError
+                return (-1, code == EINTR || code == ECONNABORTED, code)
+            }
+            if fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 || !setNonBlocking(fd) {
+                let code = lastError
+                closeSocket(fd)
+                return (-1, false, code)
+            }
+            return (fd, false, 0)
+        }
+
+        /// 已连接对端的用户 ID：Linux 读 SO_PEERCRED，Darwin 读 LOCAL_PEERCRED。系统不给返回 nil。
+        /// 按稳定的 ABI 字节布局读，不依赖结构体能否导入；读到的版本号或长度不对也返回 nil。
+        public static func peerUserID(_ fd: Int32) -> UInt32? {
+            var buffer = [UInt8](repeating: 0, count: 76)
+            var length = SocketLength(buffer.count)
+            #if os(Linux)
+            // struct ucred { pid_t pid; uid_t uid; gid_t gid; }；SOL_SOCKET = 1，SO_PEERCRED = 17
+            let rc = buffer.withUnsafeMutableBytes { getsockopt(fd, 1, 17, $0.baseAddress, &length) }
+            guard rc == 0, length >= 12 else { return nil }
+            #else
+            // struct xucred { u_int cr_version; uid_t cr_uid; short cr_ngroups; gid_t cr_groups[16]; }
+            // 层级 SOL_LOCAL = 0，LOCAL_PEERCRED = 0x001；cr_version 必须是 XUCRED_VERSION(0)
+            let rc = buffer.withUnsafeMutableBytes { getsockopt(fd, 0, 1, $0.baseAddress, &length) }
+            guard rc == 0, length >= 8, buffer[0] == 0, buffer[1] == 0, buffer[2] == 0, buffer[3] == 0 else { return nil }
+            #endif
+            return UInt32(buffer[4]) | UInt32(buffer[5]) << 8 | UInt32(buffer[6]) << 16 | UInt32(buffer[7]) << 24
+        }
+    }
+    #endif
+
+    // MARK: 命名管道（本机 IPC，Windows）
+
+    /// 命名管道安全描述符的字节布局。纯 Swift、三平台都编得出，测试可以直接解析生成的字节。
+    ///
+    /// 生成的是自相对（self-relative）SECURITY_DESCRIPTOR，修订 1，64 位布局：
+    ///   偏移 0  UCHAR Revision = 1；1 Sbz1 = 0；2 USHORT Control = SE_DACL_PRESENT | SE_SELF_RELATIVE (0x8004)
+    ///   偏移 8/16/24  Owner / Group / Sacl 的偏移，全 0（所有者取自创建者令牌的默认所有者）
+    ///   偏移 32 Dacl 的偏移 = 40
+    ///   偏移 40 ACL 头：AclRevision 2、AclSize、AceCount 1
+    ///   偏移 48 一条 ACCESS_ALLOWED_ACE：AceType 0、AceFlags 0、AceSize、Mask = GENERIC_ALL，后面紧跟 SID
+    /// 只有当前登录用户的 SID 被授权；SYSTEM、Administrators、其他用户都不在其中。
+    public enum LocalPipeSecurity {
+        static let daclOffset = 40
+
+        /// 给一个 SID 生成「只许它访问」的描述符。SID 不合法返回 nil。
+        public static func descriptor(allowingOnly sid: [UInt8]) -> [UInt8]? {
+            guard sid.count >= 8, sid.count <= 68, sid[0] == 1,          // Revision 1，子权限数最多 15
+                  8 + Int(sid[1]) * 4 == sid.count else { return nil }
+            let aceSize = 8 + sid.count
+            let aclSize = 8 + aceSize
+            var out = [UInt8](repeating: 0, count: daclOffset + aclSize)
+            out[0] = 1
+            out[2] = 0x04
+            out[3] = 0x80
+            store32(&out, 32, UInt32(daclOffset))
+            out[daclOffset] = 2
+            store16(&out, daclOffset + 2, UInt16(aclSize))
+            store16(&out, daclOffset + 4, 1)
+            out[daclOffset + 8] = 0x00
+            store16(&out, daclOffset + 10, UInt16(aceSize))
+            store32(&out, daclOffset + 12, 0x1000_0000)                  // GENERIC_ALL
+            for (index, byte) in sid.enumerated() { out[daclOffset + 16 + index] = byte }
+            return out
+        }
+
+        private static func store16(_ bytes: inout [UInt8], _ offset: Int, _ value: UInt16) {
+            bytes[offset] = UInt8(value & 0xFF)
+            bytes[offset + 1] = UInt8(value >> 8)
+        }
+
+        private static func store32(_ bytes: inout [UInt8], _ offset: Int, _ value: UInt32) {
+            for index in 0..<4 { bytes[offset + index] = UInt8((value >> (8 * UInt32(index))) & 0xFF) }
+        }
+    }
+
+    #if os(Windows)
+    /// 本机 IPC 的命名管道层。常量按 SDK 头文件写字面量，理由同文件开头。
+    public enum LocalPipe {
+        public typealias PipeHandle = UnsafeMutableRawPointer?
+
+        public enum AcceptOutcome {
+            case connected
+            case stopped
+            case failed(DWORD)
+        }
+
+        // CreateNamedPipeW
+        private static let pipeAccessDuplex: DWORD = 0x0000_0003
+        private static let fileFlagOverlapped: DWORD = 0x4000_0000
+        /// 名字已被别的进程占用时创建失败（防抢占同一个管道名）
+        private static let fileFlagFirstPipeInstance: DWORD = 0x0008_0000
+        /// PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT 都是 0；PIPE_REJECT_REMOTE_CLIENTS = 0x00000008
+        private static let pipeRejectRemoteClients: DWORD = 0x0000_0008
+        private static let pipeUnlimitedInstances: DWORD = 255
+        // CreateFileW
+        private static let genericRead: DWORD = 0x8000_0000
+        private static let genericWrite: DWORD = 0x4000_0000
+        private static let openExisting: DWORD = 3
+        /// 客户端的 SQOS：只许服务端识别身份，不许冒充（SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION）
+        private static let clientSecurityFlags: DWORD = 0x0011_0000
+        // 等待
+        private static let waitObject0: DWORD = 0
+        private static let waitTimeout: DWORD = 258
+        private static let infinite: DWORD = 0xFFFF_FFFF
+        // Win32 错误
+        private static let errorIOPending: DWORD = 997
+        private static let errorPipeConnected: DWORD = 535
+        private static let errorBrokenPipe: DWORD = 109
+        private static let errorNoData: DWORD = 232
+        private static let errorPipeBusy: DWORD = 233
+        private static let errorFileNotFound: DWORD = 2
+        private static let errorAccessDenied: DWORD = 5
+        // NTSTATUS（落在 OVERLAPPED.Internal 里）
+        private static let statusEndOfFile: UInt = 0xC000_00FF
+        private static let statusPipeBroken: UInt = 0xC000_014B
+
+        static func isInvalid(_ handle: PipeHandle) -> Bool {
+            guard let handle else { return true }
+            // INVALID_HANDLE_VALUE 是所有位全 1 的句柄；按位型判断，不依赖那个带转换的宏能否导入
+            return UInt(bitPattern: handle) == UInt.max
+        }
+
+        /// 当前进程令牌里登录用户的 SID（原始字节）。
+        public static func currentUserSID() -> [UInt8]? {
+            var raw: PipeHandle = nil
+            guard OpenProcessToken(GetCurrentProcess(), DWORD(0x0008) /* TOKEN_QUERY */, &raw),
+                  let token = raw else { return nil }
+            defer { CloseHandle(token) }
+            var length: DWORD = 0
+            _ = GetTokenInformation(token, TokenUser, nil, 0, &length)
+            guard Int(length) >= MemoryLayout<TOKEN_USER>.size, length <= 4096 else { return nil }
+            let buffer = UnsafeMutableRawPointer.allocate(byteCount: Int(length), alignment: MemoryLayout<TOKEN_USER>.alignment)
+            defer { buffer.deallocate() }
+            var returned: DWORD = 0
+            guard GetTokenInformation(token, TokenUser, buffer, length, &returned) else { return nil }
+            let sid = buffer.load(as: TOKEN_USER.self).User.Sid
+            guard let sid else { return nil }
+            let revision = sid.load(as: UInt8.self)
+            let subAuthorities = sid.advanced(by: 1).load(as: UInt8.self)
+            let size = 8 + Int(subAuthorities) * 4
+            guard revision == 1, subAuthorities <= 15, size <= Int(length) else { return nil }
+            return Array(UnsafeRawBufferPointer(start: sid, count: size))
+        }
+
+        /// 创建一个服务端管道实例，访问只许当前登录用户。
+        /// firstInstance 为真时带 FILE_FLAG_FIRST_PIPE_INSTANCE：这个名字上已经有实例就失败。
+        public static func createInstance(name: String, firstInstance: Bool) -> (handle: PipeHandle, error: DWORD) {
+            guard let sid = currentUserSID(), let descriptor = LocalPipeSecurity.descriptor(allowingOnly: sid) else {
+                return (nil, errorAccessDenied)
+            }
+            var openMode: DWORD = pipeAccessDuplex | fileFlagOverlapped
+            if firstInstance { openMode |= fileFlagFirstPipeInstance }
+            return descriptor.withUnsafeMutableBufferPointer { raw -> (PipeHandle, DWORD) in
+                // bInheritHandle 保持零值：子进程继承不到这条管道
+                var attributes = SECURITY_ATTRIBUTES()
+                attributes.nLength = DWORD(MemoryLayout<SECURITY_ATTRIBUTES>.size)
+                attributes.lpSecurityDescriptor = raw.baseAddress
+                let created: PipeHandle = name.withCString(encodedAs: UTF16.self) { wide in
+                    CreateNamedPipeW(wide, openMode, pipeRejectRemoteClients, pipeUnlimitedInstances,
+                                     65_536, 65_536, 1_000, &attributes)
+                }
+                if isInvalid(created) { return (nil, GetLastError()) }
+                return (created, 0)
+            }
+        }
+
+        /// 等客户端连上这个实例。isStopping 变真时取消等待并返回 .stopped。
+        public static func waitForConnection(_ listener: PipeHandle, isStopping: () -> Bool) -> AcceptOutcome {
+            guard let event = CreateEventW(nil, true, false, nil) else { return .failed(DWORD(8)) }
+            defer { CloseHandle(event) }
+            var overlapped = OVERLAPPED()
+            overlapped.hEvent = event
+            if ConnectNamedPipe(listener, &overlapped) { return .connected }
+            let pending = GetLastError()
+            // 客户端在 CreateNamedPipe 与 ConnectNamedPipe 之间就连上了
+            if pending == errorPipeConnected { return .connected }
+            guard pending == errorIOPending else { return .failed(pending) }
+            while true {
+                let wait = WaitForSingleObject(event, 100)
+                if wait == waitObject0 {
+                    if isStopping() { return .stopped }
+                    let status = overlapped.Internal
+                    return status == 0 ? .connected : .failed(DWORD(truncatingIfNeeded: status))
+                }
+                if wait != waitTimeout { return .failed(GetLastError()) }
+                if isStopping() {
+                    // 取消这次 ConnectNamedPipe 并等它真正结束，OVERLAPPED 与事件才能安全释放
+                    CancelIoEx(listener, &overlapped)
+                    _ = WaitForSingleObject(event, infinite)
+                    return .stopped
+                }
+            }
+        }
+
+        /// 客户端打开一条命名管道。宿主没在跑（管道不存在）或所有实例忙时在超时内重试。
+        public static func openClient(name: String, timeoutMs: Int) -> (handle: PipeHandle, error: DWORD) {
+            let deadline = Date().addingTimeInterval(Double(max(0, timeoutMs)) / 1000)
+            while true {
+                let opened: PipeHandle = name.withCString(encodedAs: UTF16.self) { wide in
+                    CreateFileW(wide, genericRead | genericWrite, 0, nil, openExisting, fileFlagOverlapped | clientSecurityFlags, nil)
+                }
+                if !isInvalid(opened) { return (opened, 0) }
+                let failure = GetLastError()
+                let transient = failure == errorPipeBusy || failure == errorFileNotFound || failure == errorAccessDenied
+                if !transient || Date() >= deadline { return (nil, failure) }
+                Sleep(20)
+            }
+        }
+
+        /// 一次有界读取：>0 读到的字节数；0 对端有序关闭；-1 到时间仍无数据；-2 硬错误。
+        public static func read(_ pipe: PipeHandle, into buffer: UnsafeMutableRawPointer, count: Int, timeoutMs: Int) -> Int {
+            guard let event = CreateEventW(nil, true, false, nil) else { return -2 }
+            defer { CloseHandle(event) }
+            var overlapped = OVERLAPPED()
+            overlapped.hEvent = event
+            var transferred: DWORD = 0
+            if ReadFile(pipe, buffer, DWORD(count), &transferred, &overlapped) { return Int(transferred) }
+            let pending = GetLastError()
+            if pending == errorBrokenPipe || pending == errorNoData { return 0 }
+            guard pending == errorIOPending else { return -2 }
+            guard WaitForSingleObject(event, DWORD(max(1, timeoutMs))) == waitObject0 else {
+                // 超时：先取消这次读并等它结束，之后才能释放 OVERLAPPED 与事件
+                CancelIoEx(pipe, &overlapped)
+                _ = WaitForSingleObject(event, infinite)
+                return -1
+            }
+            let status = overlapped.Internal
+            if status == 0 { return Int(overlapped.InternalHigh) }
+            if status == statusEndOfFile || status == statusPipeBroken { return 0 }
+            return -2
+        }
+
+        /// 有界写入：全部写完才返回 true。
+        public static func write(_ pipe: PipeHandle, _ data: Data, timeoutMs: Int) -> Bool {
+            guard !data.isEmpty else { return true }
+            guard let event = CreateEventW(nil, true, false, nil) else { return false }
+            defer { CloseHandle(event) }
+            return data.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return false }
+                var overlapped = OVERLAPPED()
+                overlapped.hEvent = event
+                var written: DWORD = 0
+                if WriteFile(pipe, base, DWORD(raw.count), &written, &overlapped) { return true }
+                guard GetLastError() == errorIOPending else { return false }
+                guard WaitForSingleObject(event, DWORD(max(1, timeoutMs))) == waitObject0 else {
+                    CancelIoEx(pipe, &overlapped)
+                    _ = WaitForSingleObject(event, infinite)
+                    return false
+                }
+                return overlapped.Internal == 0 && Int(overlapped.InternalHigh) == raw.count
+            }
+        }
+
+        /// 取消这个句柄上所有进行中的重叠 I/O，让别处阻塞的等待立刻返回。
+        public static func cancelPendingIO(_ pipe: PipeHandle) {
+            CancelIoEx(pipe, nil)
+        }
+
+        public static func disconnect(_ pipe: PipeHandle) {
+            DisconnectNamedPipe(pipe)
+        }
+
+        /// 关闭句柄。调用方保证此后不再使用；重复关闭由 AICloseOnce 挡住。
+        public static func release(_ pipe: PipeHandle) {
+            if !isInvalid(pipe) { CloseHandle(pipe) }
+        }
+    }
+    #endif
+
     // MARK: 内部
 
     #if os(Windows)
@@ -756,4 +1243,16 @@ public enum SocketCompat {
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in body(sa, length) }
         }
     }
+
+    #if !os(Windows)
+    @inline(__always)
+    private static func withConstSockAddr<R>(_ addr: inout sockaddr_un,
+                                             _ body: (UnsafePointer<sockaddr>, socklen_t) -> R) -> R {
+        withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                body(sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+    }
+    #endif
 }
