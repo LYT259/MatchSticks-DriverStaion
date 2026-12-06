@@ -354,7 +354,8 @@ struct FIRSTDSShortcutsSheet: View {
             Text("Keyboard Shortcuts")
                 .font(FIRSTDS.label(16, weight: .bold))
                 .foregroundStyle(FIRSTDS.text)
-            Text(tr("这些快捷键在应用处于后台时同样生效。"))
+            // 只有三个停机键走全局监听（且要先有「输入监控」权限），其余只在应用位于前台时生效。
+            Text(tr("急停、失能和 A-Stop 在授权「输入监控」后，应用处于后台时同样生效；其余快捷键只在应用位于前台时生效。"))
                 .font(FIRSTDS.label())
                 .foregroundStyle(FIRSTDS.muted)
             ForEach(Array(shortcuts.enumerated()), id: \.offset) { _, item in
