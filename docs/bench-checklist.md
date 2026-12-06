@@ -336,7 +336,8 @@
 - [x] **未知 Disk 字段不再伪造数值**。roboRIO 1.0 的 8 字节 payload 位宽与语义仍未确认；解码只让已核查的 4 字节布局产生有效值，未知布局在 UI 显示「待复核」，FFI 不发布容量。此项是本地解析与呈现修正，不是 Disk 协议解码完成。
 - [x] **后台调度本机回归：通过**。`scripts/test-background-performance.sh` 在失能、无急停的打包版与本机模拟器上验证。隐藏窗口 185 秒，修前末 5 秒真实 UDP 最低 4.98Hz、26 条 UI stall、最长 207ms；修后末 5 秒最低 49.98Hz、无 UI stall、无看门狗触发。严格调度用于控制环和主线程关键心跳，200ms 看门狗与 HID 线程不变。
 - [x] **手动重搜立即重选网卡：通过本地回归**。未连接时刷新同时清 mDNS 与 UDP 网卡缓存，绑定评估由 1 次增至 2 次；已连接时仍拒绝刷新。此项不证明 Radio DHCP 或真实拔插恢复已修复。
-- [x] **NT4 关闭竞态与输入边界：通过本机回归**。GDB 捕获 `stop()` 与 `listenLoop` 对同一描述符重复 `close`，并在并发 `getifaddrs` 时触发 Linux netlink 中止。修复后监听和客户端句柄只关闭一次，旧代监听不能跨重启继续接入；重复 `stop`、同址重启、静默握手超时、半帧超时、空闲后对端关闭、握手期间 DS 侧发布与 64 位超长帧均有回归。实体 Linux 全量复验仍待完成。
+- [x] **NT4 关闭竞态与输入边界：通过本机回归**。GDB 捕获 `stop()` 与 `listenLoop` 对同一描述符重复 `close`，并在并发 `getifaddrs` 时触发 Linux netlink 中止。修复后监听和客户端句柄只关闭一次，旧代监听不能跨重启继续接入；重复 `stop`、同址重启、静默握手超时、半帧超时、空闲后对端关闭、握手期间 DS 侧发布与 64 位超长帧均有回归。PR #131 合入 beta（`71613ef`）后三端全量通过：Mac 16 个脚本、实体 Linux 2054 项 0 失败、Windows 2053 项 0 失败。
+- [x] **NT4 描述符归属、监听关闭与 SIGPIPE：通过本机回归**。对 NT4 套接字的调用一律经句柄，关闭后不再有新调用，也不会碰到被系统复用的描述符。监听改为非阻塞 accept 加 200ms poll：macOS 上 `shutdown` 唤不醒阻塞的 `accept`，此前每次 `stop()` 都会留下监听套接字和一个线程。accept 出错时保留监听、退避重试并只记一条日志。Darwin 上 `SocketCompat` 创建的套接字设 `SO_NOSIGPIPE`，写到已断开的客户端不再以 SIGPIPE 杀死进程。新增 `nt4DescriptorOwnership`：描述符耗尽、读进行中停止、30 轮发布与停止并发、套接字集合无残留；把 accept 处理或 `SO_NOSIGPIPE` 改回去，对应检查会失败。
 - [ ] **修复后的真机复验：未执行**。本机 UDP、UI、Disk 与刷新回归均不代替两代 roboRIO、真实手柄、Enable/Disable/E-Stop 或电机侧验证；本任务没有执行 Enable。
 
 ## 3. 手柄 HID → DS 报文

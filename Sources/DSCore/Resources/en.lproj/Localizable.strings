@@ -616,6 +616,7 @@
 "MOCK 摄像头 socket 创建失败" = "MOCK camera: socket creation failed";
 "MOCK 摄像头监听失败 :%d（errno %d）" = "MOCK camera listen failed :%d (errno %d)";
 "MOCK 摄像头通道：http://127.0.0.1:%d/frame.jpg" = "MOCK camera channel: http://127.0.0.1:%d/frame.jpg";
+"NT4 accept 失败（errno %d），保留监听并重试" = "NT4 accept failed (errno %d); the listener stays up and retries";
 "NT4 socket 创建失败" = "NT4 socket creation failed";
 "NT4 监听失败 :%d（errno %d）" = "NT4 listen failed :%d (errno %d)";
 "NT4 server 监听 :%d" = "NT4 server listening :%d";

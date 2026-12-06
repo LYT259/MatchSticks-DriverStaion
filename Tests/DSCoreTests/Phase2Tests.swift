@@ -1567,4 +1567,5 @@ func runAllPhase2Tests() {
     runTest("nt4ServerTests", nt4ServerTests)
     runTest("nt4LoopbackIsolation", nt4LoopbackIsolationTests)
     runTest("nt4LifecycleHardening", nt4LifecycleHardeningTests)
+    runTest("nt4DescriptorOwnership", nt4DescriptorOwnershipTests)
 }
