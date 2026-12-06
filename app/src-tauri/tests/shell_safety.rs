@@ -53,8 +53,9 @@ fn pump_thread_never_feeds_the_heartbeat() {
 }
 
 #[test]
-fn only_the_heartbeat_command_reaches_ds_core_heartbeat() {
-    // 壳层里只有 core_heartbeat 命令（由 webview 的 UI 线程经 Tauri IPC 调用）可以碰桥接层的心跳。
+fn only_the_heartbeat_command_and_the_smoke_actor_reach_ds_core_heartbeat() {
+    // 壳层里只有两处可以碰桥接层的心跳：core_heartbeat 命令（由 webview 的 UI 线程经 Tauri IPC 调用），
+    // 以及冒烟里扮演前端 UI 线程的 beat 闭包。泵线程、监听线程、生命周期监视都不得代打。
     let mut callers = Vec::new();
     let src_dir = manifest_dir().join("src");
     let mut files: Vec<_> = std::fs::read_dir(&src_dir).unwrap_or_else(|error| panic!("read {}: {error}", src_dir.display()))
@@ -71,11 +72,16 @@ fn only_the_heartbeat_command_reaches_ds_core_heartbeat() {
             }
         }
     }
-    assert_eq!(callers.len(), 1, "壳层里只允许有一处 `.heartbeat(` 调用：{callers:#?}");
-    assert!(callers[0].starts_with("core.rs:") && callers[0].contains("core.heartbeat()"), "调用点须在 core.rs 的 core_heartbeat 命令体里：{}", callers[0]);
-    let core = read("src/core.rs");
-    let command = between(&core, "pub fn core_heartbeat", "#[tauri::command]");
-    assert!(command.contains("core.heartbeat()"), "这一处调用必须属于 core_heartbeat 命令：{command}");
+    assert_eq!(callers.len(), 2, "壳层里只允许有两处 `.heartbeat(` 调用：{callers:#?}");
+    assert!(callers.iter().all(|caller| caller.starts_with("core.rs:")), "两处调用都必须在 core.rs：{callers:#?}");
+    let source = read("src/core.rs");
+    let command = between(&source, "pub fn core_heartbeat", "#[tauri::command]");
+    assert!(command.contains(".heartbeat()"), "第一处必须属于 core_heartbeat 命令（webview 的 UI 线程经 IPC 调用）：{command}");
+    let smoke = between(&source, "pub fn spawn_smoke", "pub fn spawn_reference");
+    let actor = between(smoke, "let beat = ", "let status_now");
+    assert!(actor.contains("core.heartbeat()"), "第二处只能是冒烟里扮演前端 UI 线程的 beat 闭包：{actor}");
+    assert_eq!(command.matches(".heartbeat(").count() + actor.matches(".heartbeat(").count(), 2,
+        "两处之外不得再有调用（泵线程、监听线程、生命周期监视都不许代打心跳）");
 }
 
 // MARK: ② 严格 CSP
@@ -155,7 +161,10 @@ fn smoke_asserts_the_watchdog_and_the_locks() {
 #[test]
 fn main_window_carries_the_shell_bridge() {
     let lib = read("src/lib.rs");
-    assert!(lib.contains("include_str!(\"shell_bridge.js\")"), "主窗口须经 initialization_script 带上壳层桥接脚本");
+    assert!(lib.contains("shell::create_main_window(app,"), "主窗口必须由壳层创建并带上桥接脚本");
+    let shell = read("src/shell.rs");
+    assert!(shell.contains("include_str!(\"shell_bridge.js\")") && shell.contains(".initialization_script(BRIDGE_SCRIPT)"),
+        "主窗口须经 initialization_script 带上壳层桥接脚本");
     let config = config("tauri.conf.json");
     assert_eq!(
         config["app"]["windows"][0]["create"], serde_json::Value::Bool(false),

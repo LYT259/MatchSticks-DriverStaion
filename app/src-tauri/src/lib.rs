@@ -1,12 +1,22 @@
 //! MatchSticks Driver Station — Tauri shell over the DSCore Swift protocol core (ADR-0010).
+//!
+//! 安全对等（ADR-0020）：壳层把原生 App 的安全基线补齐——主窗口带桥接脚本（UI 线程心跳 + 前台停机键）、
+//! 全局停机键只读监听并如实上报就绪状态、生命周期边界失能、严格 CSP。门禁与锁本身在 Swift 的
+//! CoreBridge 后端强制，壳层只负责把真实状态报上去。
 pub mod core;
 pub mod ffi;
 mod input;
+pub mod lifecycle;
+pub mod shell;
+pub mod stop_keys;
 mod test_screen;
+
+use crate::ffi::Lifecycle;
+use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(core::AppState::default())
         .invoke_handler(tauri::generate_handler![
@@ -19,16 +29,50 @@ pub fn run() {
             core::core_set_control,
             core::core_clear_estop,
             core::core_request,
+            core::core_heartbeat,
+            core::core_stop_key,
+            core::core_request_listen_access,
+            core::core_csp_violation,
+            core::core_page_loaded,
             core::core_practice_start,
             core::core_practice_stop,
             core::core_practice_presets,
         ])
+        .on_window_event(|window, event| {
+            match event {
+                // 关窗 = 生命周期边界：界面不在了，输出不能保持使能（macOS 上进程可以继续驻留）
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                    if let Ok(core) = window.state::<core::AppState>().core() {
+                        core.lifecycle_disable(Lifecycle::WINDOW_CLOSED);
+                    }
+                }
+                _ => {}
+            }
+        })
         .setup(|app| {
+            let window = shell::create_main_window(app, shell::WindowMode::from_env())?;
+            let core = app
+                .state::<core::AppState>()
+                .core()
+                .map_err(|code| std::io::Error::other(format!("DSCoreFFI alloc failed ({code})")))?;
+            stop_keys::spawn_global_stop_listener(core.clone_ref());
+            lifecycle::install(app.handle(), &window, &core);
             core::spawn_pump(app.handle().clone());
             core::spawn_smoke(app.handle().clone());
             core::spawn_reference(app.handle().clone());
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running the Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building the Tauri application");
+    app.run(|handle, event| {
+        match event {
+            // 退出 = 生命周期边界：失能、中止 Practice、补发失能帧，不等窗口销毁顺序
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+                if let Ok(core) = handle.state::<core::AppState>().core() {
+                    core.lifecycle_disable(Lifecycle::APP_QUIT);
+                }
+            }
+            _ => {}
+        }
+    });
 }

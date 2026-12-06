@@ -6,10 +6,15 @@
 // 运行：node --test tests/shell_bridge.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
 
-const require = createRequire(import.meta.url);
-const bridge = require("../src/shell_bridge.js");
+// app/package.json 是 "type": "module"，.js 会被 Node 当 ES 模块加载；这里按 CommonJS 求值脚本正文，
+// 拿到它的导出（不往 globalThis 上装任何东西）。webview 里没有 module，脚本走 install(window)。
+const script = readFileSync(new URL("../src/shell_bridge.js", import.meta.url), "utf8");
+const module = { exports: {} };
+new Function("module", "exports", script)(module, module.exports);
+const bridge = module.exports;
+assert.equal(typeof bridge.install, "function", "shell_bridge.js 须导出 { install, ... }");
 
 const INPUT = { tagName: "INPUT" };
 const TEXTAREA = { tagName: "TEXTAREA" };
@@ -17,15 +22,18 @@ const EDITABLE = { tagName: "DIV", isContentEditable: true };
 const BUTTON = { tagName: "BUTTON" };
 
 /** 装好桥接脚本的假 webview window。 */
+/** calls 只记安全命令；心跳（core_heartbeat）单独计数，免得每条用例都要把它滤掉。 */
 function harness(activeElement = null) {
   const calls = [];
+  let beats = 0;
   const handlers = {};
   const listeners = [];
   const window = {
     document: { activeElement },
     __TAURI_INTERNALS__: {
       invoke(command, args) {
-        calls.push({ command, args });
+        if (command === "core_heartbeat") beats += 1;
+        else calls.push({ command, args });
         return Promise.resolve(0);
       },
     },
@@ -47,27 +55,51 @@ function harness(activeElement = null) {
     return event;
   };
   const commands = () => calls.map((call) => call.command);
-  return { window, calls, listeners, key, fire, commands, count, active(element) { window.document.activeElement = element; } };
+  return {
+    window, calls, listeners, key, fire, commands, count,
+    beats: () => beats,
+    active(element) { window.document.activeElement = element; },
+  };
 }
 
 const IDLE = { enabled: false, practice: false, autonomous: false, mode: 0, alliance: 0 };
 const DRIVING = { enabled: true, practice: false, autonomous: false, mode: 0, alliance: 0 };
 const keydown = (h, init) => h.fire("keydown", h.key(init));
 
-test("install 在捕获阶段监听 keydown / keyup / blur，重复调用不叠加", () => {
+test("install 在捕获阶段监听 keydown / keyup / blur / load，重复调用不叠加", () => {
   const h = harness();
-  assert.deepEqual(h.listeners.map((l) => l.type).sort(), ["blur", "keydown", "keyup"]);
-  assert.ok(h.listeners.every((l) => l.options?.capture === true), "必须在捕获阶段先于应用拿到按键");
-  assert.equal(h.count, 3);
-  assert.equal(bridge.install(h.window), 3, "再次 install 不新增监听");
-  assert.equal(h.listeners.length, 3);
+  assert.deepEqual(h.listeners.map((l) => l.type).sort(), ["blur", "keydown", "keyup", "load"]);
+  assert.ok(h.listeners.filter((l) => l.type === "keydown" || l.type === "keyup").every((l) => l.options?.capture === true),
+    "按键必须在捕获阶段先于应用拿到按键");
+  assert.equal(h.count, 4);
+  assert.equal(bridge.install(h.window), 4, "再次 install 不新增监听");
+  assert.equal(h.listeners.length, 4);
+});
+
+test("页面加载后上报 core_page_loaded：URL 与 #root 是否已挂载（冒烟的正向证据）", async () => {
+  const h = harness();
+  h.window.document.getElementById = (id) => (id === "root" ? { firstElementChild: {} } : null);
+  h.window.location = { href: "tauri://localhost/" };
+  h.fire("load", {});
+  await new Promise((resolve) => setTimeout(resolve, 1700));
+  assert.deepEqual(h.calls, [{ command: "core_page_loaded", args: { phase: "load", url: "tauri://localhost/", mounted: true } }]);
+});
+
+test("页面没挂载时如实报 mounted = false", async () => {
+  const h = harness();
+  h.window.document.getElementById = () => ({ firstElementChild: null });
+  h.window.location = { href: "http://tauri.localhost/index.html" };
+  h.fire("load", {});
+  await new Promise((resolve) => setTimeout(resolve, 1700));
+  assert.deepEqual(h.calls, [{ command: "core_page_loaded", args: { phase: "load", url: "http://tauri.localhost/index.html", mounted: false } }]);
 });
 
 test("心跳戳在 UI 线程上打 core_heartbeat，并带上驾驶状态", () => {
   const h = harness();
   h.window.__MDS_UI_BEAT__(DRIVING);
   h.window.__MDS_UI_BEAT__(DRIVING);
-  assert.deepEqual(h.commands(), ["core_heartbeat", "core_heartbeat"]);
+  assert.equal(h.beats(), 2, "每次戳都在 UI 线程上打一次 core_heartbeat");
+  assert.deepEqual(h.commands(), [], "戳只打心跳，不发别的命令");
   // 状态更新后按键判定立即用新状态
   const event = keydown(h, { code: "Space", key: " " });
   assert.equal(event.prevented, true, "驾驶中 Space 被拦截");

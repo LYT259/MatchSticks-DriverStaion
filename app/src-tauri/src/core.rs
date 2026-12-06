@@ -1,36 +1,70 @@
-//! Tauri commands + the 50 Hz pump: gamepads → core (joystick JSON), heartbeat every 100 ms,
-//! status JSON → `core://status` event for the frontend.
-use crate::ffi::Core;
+//! Tauri commands + the 50 Hz pump: gamepads → core (joystick JSON), status JSON → `core://status` event for
+//! the frontend, and the liveness poke on the UI thread.
+//!
+//! 心跳（ADR-0020）：本文件里唯一碰 `Core::heartbeat` 的是 `core_heartbeat` 命令，它只由 webview 的 UI 线程
+//! 经 IPC 调用（壳层注入的 shell_bridge.js）。泵线程自己不打心跳，只是每 20ms 让 UI 线程执行一次
+//! `window.__MDS_UI_BEAT__(state)`：UI 线程还活着才会执行、才会打点；卡住则心跳停发，桥接层看门狗
+//! 触发并失能。
+use crate::ffi::{Core, Lifecycle, StopKey, StopSource};
 use crate::input::Gamepads;
 use crate::test_screen;
+use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
-use std::time::Instant;
 
 #[derive(Default)]
 pub struct AppState {
     pub core: Mutex<Option<Core>>,
     /// Team number of the last `core_configure`; the status JSON carries it for the sidebar's "TEAM n".
     pub team: std::sync::atomic::AtomicI32,
+    /// 泵线程是否在 UI 线程上戳心跳。冒烟（MDS_SMOKE）关掉它，由冒烟线程扮演前端：否则真 webview 会一直打点，
+    /// 冒烟就造不出「前端心跳停止」。
+    pub poke_ui: AtomicBool,
+    /// 页面报告的 CSP 违规（directive + 被拦来源）。严格 CSP 下界面必须照常工作：冒烟据此断言为空。
+    pub csp_violations: Mutex<Vec<String>>,
+    /// 页面加载完成的正向证据：(URL, #root 是否已挂载)。
+    pub page_loaded: Mutex<Option<(String, bool)>>,
+}
+
+impl AppState {
+    /// 进程内唯一的桥接实例。泵、冒烟、全局停机监听、生命周期监视拿的都是同一份：就绪状态必须报给 UI 驱动的那一个。
+    /// Errors: -1 lock poisoned, -2 core alloc failed.
+    pub fn core(&self) -> Result<Core, i32> {
+        let mut guard = self.core.lock().map_err(|_| -1)?;
+        if guard.is_none() { *guard = Some(Core::new().ok_or(-2)?); }
+        Ok(guard.as_ref().map(Core::clone_ref).ok_or(-2)?)
+    }
 }
 
 /// Locks the state and makes sure a core exists. Errors: -1 lock poisoned, -2 core alloc failed.
 fn with_core<T>(state: &AppState, f: impl FnOnce(&Core) -> T) -> Result<T, i32> {
-    let mut guard = state.core.lock().map_err(|_| -1)?;
-    if guard.is_none() {
-        *guard = Some(Core::new().ok_or(-2)?);
+    let core = state.core()?;
+    Ok(f(&core))
+}
+
+/// 冒烟目标 `MDS_SMOKE_HOST` 是否允许。冒烟经回环探针豁免绕过全局停机门禁，所以目标只能是本机：
+/// 127.0.0.0/8、::1、localhost。不认主机名后缀、端口、IPv4 缩写、IPv4 映射 IPv6 与前后空白。
+pub fn is_loopback_target(host: &str) -> bool {
+    let lower = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if lower == "localhost" || lower == "::1" {
+        return true;
     }
-    Ok(f(guard.as_ref().unwrap()))
+    let octets: Vec<&str> = lower.split('.').collect();
+    octets.len() == 4
+        && octets[0] == "127"
+        && octets.iter().all(|octet| {
+            !octet.is_empty()
+                && octet.len() <= 3
+                && (octet.len() == 1 || !octet.starts_with('0')) // 不认 127.000.000.001 这类前导零写法
+                && octet.bytes().all(|byte| byte.is_ascii_digit())
+                && octet.parse::<u16>().is_ok_and(|value| value <= 255)
+        })
 }
 
 #[tauri::command]
 pub fn core_version() -> String { Core::version().to_string() }
-
-/// 冒烟目标 `MDS_SMOKE_HOST` 是否允许（冒烟经探针豁免绕过全局停机门禁，只能指向本机）。
-pub fn is_loopback_target(_host: &str) -> bool {
-    true
-}
 
 #[tauri::command]
 pub fn core_hello() -> serde_json::Value {
@@ -40,7 +74,7 @@ pub fn core_hello() -> serde_json::Value {
 #[tauri::command]
 pub fn core_configure(state: State<'_, AppState>, team: i32, manual_ip: Option<String>, protocol_kind: i32) -> i32 {
     let rc = with_core(&state, |c| c.configure(team, manual_ip.as_deref(), protocol_kind)).unwrap_or_else(|e| e);
-    if rc == 0 { state.team.store(team, std::sync::atomic::Ordering::Relaxed); }
+    if rc == 0 { state.team.store(team, Ordering::Relaxed); }
     rc
 }
 
@@ -66,6 +100,41 @@ pub fn core_request(state: State<'_, AppState>, reboot_roborio: bool, restart_co
     with_core(&state, |c| c.request(reboot_roborio, restart_code)).unwrap_or_else(|e| e)
 }
 
+/// 前端 UI 线程心跳打点。只应由 webview 调用（shell_bridge.js 的 `__MDS_UI_BEAT__`）；壳层自己的线程
+/// 不得调用——看门狗要检测的正是 UI 线程冻结。
+#[tauri::command]
+pub fn core_heartbeat(state: State<'_, AppState>) -> i32 { with_core(&state, |c| c.heartbeat()).unwrap_or_else(|e| e) }
+
+/// 停机键上报（前台 webview 的 Space / Enter / Backspace，由 shell_bridge.js 在捕获阶段拦下后上报）。
+/// 返回 1 = 后端已处理，0 = 按当前状态忽略（空闲时、输入框内的前台空闲按键），-2 = 参数错。
+#[tauri::command]
+pub fn core_stop_key(state: State<'_, AppState>, key: i32, source: i32, text_focused: bool, command_modified: bool) -> i32 {
+    with_core(&state, |c| c.stop_key(key, source, text_focused, command_modified)).unwrap_or_else(|e| e)
+}
+
+/// 页面的 `securitypolicyviolation` 事件（shell_bridge.js 上报）。只记录：用来证明严格 CSP 没有拦住界面自己的资源。
+#[tauri::command]
+pub fn core_csp_violation(state: State<'_, AppState>, directive: String, blocked_uri: String) -> i32 {
+    let line = format!("{directive} {blocked_uri}");
+    eprintln!("CSP violation: {line}");
+    if let Ok(mut violations) = state.csp_violations.lock() { violations.push(line); }
+    0
+}
+
+/// 页面加载完成的上报（shell_bridge.js，load 之后 1.5s：给 React 挂载留时间）。
+/// 严格 CSP 下页面必须照常起来，冒烟据此做正向断言。
+#[tauri::command]
+pub fn core_page_loaded(state: State<'_, AppState>, phase: String, url: String, mounted: bool) -> i32 {
+    if phase == "load" {
+        if let Ok(mut loaded) = state.page_loaded.lock() { *loaded = Some((url, mounted)); }
+    }
+    0
+}
+
+/// 请求系统授予「输入监控」（macOS 全局停机监听所需；首次调用会弹系统提示）。其余平台恒为 0。
+#[tauri::command]
+pub fn core_request_listen_access() -> i32 { crate::stop_keys::request_listen_access() }
+
 #[tauri::command]
 pub fn core_practice_start(state: State<'_, AppState>, json: String) -> i32 {
     with_core(&state, |c| c.practice_start(&json)).unwrap_or_else(|e| e)
@@ -77,32 +146,29 @@ pub fn core_practice_stop(state: State<'_, AppState>) -> i32 { with_core(&state,
 #[tauri::command]
 pub fn core_practice_presets() -> String { Core::practice_presets_json().to_string() }
 
-/// One thread: reads gamepads, feeds the core, emits status. The core is idle until the UI
-/// configures and starts it, so the pump simply reports whatever the core has.
+/// One thread: reads gamepads, feeds the core, pokes the UI thread, emits status. The core is idle until the UI
+/// configures and starts it, so the pump simply reports whatever the core has. It never beats the heartbeat.
 pub fn spawn_pump(app: AppHandle) {
     std::thread::Builder::new().name("ds-core-pump".into()).spawn(move || {
         let state = app.state::<AppState>();
         let mut gamepads = Gamepads::new();
-        let mut tick: u64 = 0;
         loop {
-            tick = tick.wrapping_add(1);
             let joysticks = gamepads.snapshot();
             let status = {
                 let Ok(mut guard) = state.core.lock() else { std::thread::sleep(Duration::from_millis(20)); continue };
                 match guard.as_mut() {
-                    Some(core) => {
-                        core.push_joysticks(&joysticks);
-                        if tick % 5 == 0 { core.heartbeat(); }
-                        core.poll_json()
-                    }
+                    Some(core) => { core.push_joysticks(&joysticks); core.poll_json() }
                     None => None,
                 }
             };
             if let Some(json) = status {
-                let mut payload = serde_json::from_str::<serde_json::Value>(&json)
+                let mut payload = serde_json::from_str::<Value>(&json)
                     .unwrap_or_else(|_| serde_json::json!({ "error": "bad status json" }));
-                if let serde_json::Value::Object(map) = &mut payload {
-                    map.insert("team".into(), serde_json::json!(state.team.load(std::sync::atomic::Ordering::Relaxed)));
+                if let Value::Object(map) = &mut payload {
+                    map.insert("team".into(), serde_json::json!(state.team.load(Ordering::Relaxed)));
+                }
+                if state.poke_ui.load(Ordering::Relaxed) {
+                    poke_ui_thread(&app, &payload);
                 }
                 let _ = app.emit("core://status", payload);
             }
@@ -111,69 +177,221 @@ pub fn spawn_pump(app: AppHandle) {
     }).ok();
 }
 
-/// Dev-only smoke, driven inside the real app process the way the UI commands do:
-///   MDS_SMOKE=core  — no robot: configure / start / state polling / enable refused while disconnected /
-///                     E-Stop latch on the DS side / reset / stop (for hosts without the macOS simulator, CI, xvfb).
-///   MDS_SMOKE=robot — with the roboRIO simulator at 127.0.0.1: adds connected / enable reaches the robot /
-///                     E-Stop latched on the robot / cleared / stats (macOS dev machine).
+/// 在 UI 线程上戳一次心跳：带着驾驶状态让 webview 执行 `__MDS_UI_BEAT__(state)`（壳层注入的 shell_bridge.js）。
+/// UI 线程还活着才会执行并经 `core_heartbeat` 打点；卡住则 eval 排队不执行，心跳停发。
+fn poke_ui_thread(app: &AppHandle, status: &Value) {
+    let Some(window) = app.get_webview_window("main") else { return };
+    let flag = |value: &Value| if value.as_bool().unwrap_or(false) { "true" } else { "false" };
+    let number = |value: &Value| value.as_i64().unwrap_or(0).to_string();
+    let enabled = status["enabled"].as_bool().unwrap_or(false);
+    let autonomous = enabled && status["mode"].as_i64() == Some(2);
+    let poke = format!(
+        "window.__MDS_UI_BEAT__&&window.__MDS_UI_BEAT__({{enabled:{},practice:{},autonomous:{},mode:{},alliance:{}}})",
+        flag(&status["enabled"]), flag(&status["practice"]["active"]), if autonomous { "true" } else { "false" },
+        number(&status["mode"]), number(&status["alliance"])
+    );
+    let _ = window.eval(&poke);
+}
+
+#[cfg(target_os = "macos")]
+fn window_number(window: &tauri::WebviewWindow) -> Option<i64> {
+    use std::ffi::{c_char, c_void, CString};
+    extern "C" {
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_msgSend(receiver: *mut c_void, sel: *const c_void) -> i64;
+    }
+    let ns_window = window.ns_window().ok()?;
+    let selector = CString::new("windowNumber").ok()?;
+    Some(unsafe { objc_msgSend(ns_window, sel_registerName(selector.as_ptr())) })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn window_number(_window: &tauri::WebviewWindow) -> Option<i64> {
+    None
+}
+
+/// Dev-only smoke, driven inside the real app process the way the UI commands do. 只打回环目标
+/// （`MDS_SMOKE_HOST` 须是 127.0.0.0/8、::1 或 localhost）：冒烟经回环探针豁免绕过全局停机门禁，
+/// 不能被用来驱动真实机器人。冒烟线程扮演前端 UI 线程打心跳；窗口隐藏、泵线程不戳 UI 线程。
+///   MDS_SMOKE=core  — no robot: watchdog / gate refusals / E-Stop latch / reset / lifecycle / stop
+///                     (for hosts without the macOS simulator, CI, xvfb).
+///   MDS_SMOKE=robot — with the roboRIO simulator at 127.0.0.1: adds enable reaching the robot, watchdog trip
+///                     disabling it, E-Stop latched on the robot and cleared, stats.
 /// Prints `MDS_SMOKE: PASS|FAIL <label>` lines and exits.
 pub fn spawn_smoke(app: AppHandle) {
     let Ok(mode) = std::env::var("MDS_SMOKE") else { return };
     let mode = if mode == "core" { "core" } else { "robot" };
     std::thread::Builder::new().name("ds-core-smoke".into()).spawn(move || {
         let state = app.state::<AppState>();
+        state.poke_ui.store(false, Ordering::Relaxed);
         let mut failed = 0;
         let mut check = |ok: bool, label: String| {
             eprintln!("MDS_SMOKE: {} {label}", if ok { "PASS" } else { "FAIL" });
             if !ok { failed += 1; }
         };
-        let core = { let mut g = state.core.lock().unwrap(); g.get_or_insert_with(|| Core::new().expect("core")).clone_ref() };
-        let mut status;
-        let pump = |secs: f64, until: &dyn Fn(&serde_json::Value) -> bool| -> serde_json::Value {
-            let mut s = serde_json::Value::Null;
-            let t0 = Instant::now();
-            while Instant::now() - t0 < Duration::from_secs_f64(secs) {
-                core.heartbeat(); std::thread::sleep(Duration::from_millis(100));
-                s = serde_json::from_str::<serde_json::Value>(&core.poll_json().unwrap_or_default()).unwrap_or(serde_json::Value::Null);
+        // MDS_SMOKE_HOST 指向模拟器所在主机（须为回环地址）。
+        let host = std::env::var("MDS_SMOKE_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+        if !is_loopback_target(&host) {
+            eprintln!("MDS_SMOKE: FAIL smoke host {host:?} is not a loopback target (MDS_SMOKE_HOST must be 127.0.0.0/8, ::1 or localhost)");
+            std::process::exit(2);
+        }
+        let core = match state.core() {
+            Ok(core) => core,
+            Err(code) => { eprintln!("MDS_SMOKE: FAIL core alloc ({code})"); std::process::exit(2); }
+        };
+        // 显式的回环探针会话：桥接层只对「手动 IP 与对端都是回环」的目标豁免全局停机门禁。
+        check(core.set_probe_session(true) == 0, "loopback probe session".into());
+        check(core.configure(0, Some(&host), 0) == 0, format!("configure host={host}"));
+        check(core.start() == 0, "start".into());
+        // 等待但不打心跳。
+        let settle = |secs: f64, until: &dyn Fn(&Value) -> bool| -> Value {
+            let mut s = Value::Null;
+            let started = Instant::now();
+            while Instant::now() - started < Duration::from_secs_f64(secs) {
+                s = core.status().unwrap_or(Value::Null);
                 if until(&s) { break; }
+                std::thread::sleep(Duration::from_millis(50));
             }
             s
         };
-        // MDS_SMOKE_HOST 指向模拟器所在主机（默认本机；从 Windows 虚拟机测 Mac 上的模拟器时填 Mac 的 IP）。
-        let host = std::env::var("MDS_SMOKE_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-        check(core.configure(0, Some(&host), 0) == 0, format!("configure host={host}"));
-        check(core.start() == 0, "start".into());
-        status = pump(8.0, &|s| s["commState"] == "connected" || (mode == "core" && s["commState"] == "searching"));
+        // 冒烟线程在这里扮演前端 UI 线程。
+        let beat = |secs: f64, until: &dyn Fn(&Value) -> bool| -> Value {
+            let mut s = Value::Null;
+            let started = Instant::now();
+            while Instant::now() - started < Duration::from_secs_f64(secs) {
+                core.heartbeat();
+                s = core.status().unwrap_or(Value::Null);
+                if until(&s) { break; }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            s
+        };
+        let status_now = || core.status().unwrap_or(Value::Null);
+
+        // ① 前端还没打点：壳层不代打心跳，看门狗按配置触发，使能被拒
+        let mut status = settle(8.0, &|s| s["commState"] == "connected" || (mode == "core" && s["commState"] == "searching"));
         let connected = status["commState"] == "connected";
         check(connected || mode == "core", format!("connected host={}", status["host"]));
-        check(connected || mode == "core", format!("commState={}", status["commState"]));
-        for _ in 0..5 { core.heartbeat(); std::thread::sleep(Duration::from_millis(100)); }
-        status = serde_json::from_str::<serde_json::Value>(&core.poll_json().unwrap_or_default()).unwrap_or(serde_json::Value::Null);
-        check(status["watchdogTripped"] == false, "healthy after heartbeats".into());
+        status = settle(4.0, &|s| s["watchdogTripped"] == true);
+        check(status["watchdogTripped"] == true, "watchdog trips without front-end heartbeats".into());
+        check(core.set_control(true, false, 0, 0) == 0, "enable command".into());
+        // 拒绝原因与 SafetyGate 同优先级：未连接排在看门狗之前
+        let expected = if connected { "watchdogUnhealthy" } else { "notConnected" };
+        status = settle(1.0, &|s| s["enableRefused"] == expected);
+        check(status["enabled"] == false && status["enableRefused"] == expected,
+              format!("enable refused while the watchdog is tripped: enableRefused={}", status["enableRefused"]));
+        // ② 前端打点 → 恢复，但不自动使能
+        status = beat(2.0, &|s| s["watchdogTripped"] == false);
+        check(status["watchdogTripped"] == false, "watchdog recovers once the UI thread beats".into());
+        check(status["enabled"] == false, "no automatic re-enable after recovery".into());
+        // ③ 全局停机状态如实上报；回环探针豁免生效
+        eprintln!("MDS_SMOKE: info globalStopState={} stopGateExempt={} lifecycleMonitor={}",
+                  status["globalStopState"], status["stopGateExempt"], status["lifecycleMonitor"]);
+        check(status["probeSession"] == true, "loopback probe session reported".into());
+        if connected {
+            // 豁免的三条件：显式探针会话 + 手动 IP 是回环 + 对端是回环
+            check(status["stopGateExempt"] == true || status["globalStopReady"] == true,
+                  format!("loopback probe exemption applies while connected (globalStopState={}, stopGateExempt={})", status["globalStopState"], status["stopGateExempt"]));
+        } else {
+            check(status["stopGateExempt"] == false, "no exemption without a connected loopback peer".into());
+        }
+        // ④ 使能：已连接则到达机器人，并核对运行态配置锁与维护操作锁；未连接则被门禁拒绝并给出原因码
         check(core.set_control(true, false, 0, 0) == 0, "enable command".into());
         if connected {
-            status = pump(3.0, &|s| s["robot"]["enabled"] == true);
+            status = beat(3.0, &|s| s["robot"]["enabled"] == true);
             check(status["robot"]["enabled"] == true, format!("robot enabled battery={}", status["batteryVoltage"]));
+            check(status["enabled"] == true && status["configLocked"] == true, "runtime config lock while enabled".into());
+            check(core.configure(0, Some(&host), 0) == -3, "configure refused with -3 while enabled".into());
+            check(core.request(true, false) == -3, "maintenance request refused with -3 while enabled".into());
+            check(core.practice_start(r#"{"autoTime":5,"teleopTime":5,"delayTime":1}"#) == -2, "practice start refused while enabled".into());
+            // ⑤ 前端心跳停止（UI 线程冻结）：看门狗触发 → 桥接层失能，机器人不再收到使能；恢复后不自动使能
+            status = settle(4.0, &|s| s["watchdogTripped"] == true);
+            check(status["watchdogTripped"] == true && status["enabled"] == false, "watchdog trip disables".into());
+            status = beat(2.0, &|s| s["robot"]["enabled"] == false && s["watchdogTripped"] == false);
+            check(status["enabled"] == false, "still disabled after the watchdog recovers".into());
+            check(status["robot"]["enabled"] == false, "robot sees disabled".into());
         } else {
-            status = pump(2.0, &|s| s["enabled"] == false && s["enableRefused"] == "not connected");
-            check(status["enabled"] == false && status["enableRefused"] == "not connected", format!("enable refused: {}", status["enableRefused"]));
+            status = beat(2.0, &|s| s["enableRefused"] == "notConnected");
+            check(status["enabled"] == false && status["enableRefused"] == "notConnected",
+                  format!("enable refused: enableRefused={}", status["enableRefused"]));
         }
-        check(core.set_control(false, true, 0, 0) == 0, "estop command".into());
-        status = pump(2.0, &|s| s["estopLatched"] == true);
-        check(status["estopLatched"] == true, "estop latched on DS".into());
+        // ⑥ 驾驶中全局 Space（壳层只读监听走同一条 FFI 入口）→ 锁存急停；重复的急停意图不复位
         if connected {
-            status = pump(3.0, &|s| s["robot"]["estop"] == true);
+            check(core.set_control(true, false, 0, 0) == 0, "re-enable command".into());
+            status = beat(3.0, &|s| s["enabled"] == true);
+            check(status["enabled"] == true, "re-enabled".into());
+            check(core.stop_key(StopKey::SPACE, StopSource::GLOBAL, false, false) == 1, "global Space handled while driving".into());
+        } else {
+            check(core.set_control(false, true, 0, 0) == 0, "estop command".into());
+        }
+        status = beat(2.0, &|s| s["estopLatched"] == true);
+        check(status["estopLatched"] == true && status["enabled"] == false, "estop latched on DS".into());
+        if connected {
+            status = beat(3.0, &|s| s["robot"]["estop"] == true);
             check(status["robot"]["estop"] == true, "robot estop latched".into());
         }
+        check(core.set_control(true, true, 0, 0) == 0, "repeated estop intent".into());
+        status = status_now();
+        check(status["estopLatched"] == true && status["enabled"] == false, "repeated estop intent neither resets nor enables".into());
         check(core.clear_estop() == 0, "estop reset command".into());
         if connected {
-            status = pump(4.0, &|s| s["robot"]["estop"] == false && s["lossPercent"].is_number());
+            status = beat(4.0, &|s| s["robot"]["estop"] == false && s["lossPercent"].is_number());
             check(status["robot"]["estop"] == false, "robot estop cleared".into());
             check(status["lossPercent"].is_number(), format!("stats loss={}", status["lossPercent"]));
         } else {
-            status = pump(2.0, &|s| s["estopLatched"] == false);
+            status = beat(2.0, &|s| s["estopLatched"] == false);
             check(status["estopLatched"] == false, "estop cleared on DS".into());
         }
+        // ⑦ 手柄线上恒为 6 槽：joystickCount 是真实手柄数
+        check(core.push_joysticks("[]") == 0, "empty joystick snapshot accepted".into());
+        status = status_now();
+        check(status["joystickCount"] == 0, "joystickCount is the real stick count (wire slots are always 6)".into());
+        // ⑧ 生命周期边界：关窗即失能，不等前端
+        if connected {
+            check(core.set_control(true, false, 0, 0) == 0, "enable before the lifecycle boundary".into());
+            status = beat(3.0, &|s| s["enabled"] == true);
+            check(status["enabled"] == true, "enabled before the lifecycle boundary".into());
+            check(core.lifecycle_disable(Lifecycle::WINDOW_CLOSED) == 0, "lifecycle disable (window closed)".into());
+            status = status_now();
+            check(status["enabled"] == false, "lifecycle boundary disables".into());
+        }
+        // 诊断钩子：MDS_SMOKE_WINDOW_ID_FILE=<path> 时把窗口号写进去（给 screencapture -l 之类的外部截图用）
+        if let Ok(path) = std::env::var("MDS_SMOKE_WINDOW_ID_FILE") {
+            if let Some(window) = app.get_webview_window("main") {
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let task_window = window.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let number = window_number(&task_window);
+                    let _ = std::fs::write(&path, number.map(|value| value.to_string()).unwrap_or_default());
+                    let _ = done_tx.send(number);
+                });
+                eprintln!("MDS_SMOKE: window number {:?}", done_rx.recv_timeout(Duration::from_secs(2)));
+            }
+        }
+        // ⑨ 严格 CSP 下页面照常加载（真 webview 加载的是打包后的 dist 页面）。
+        // 正向证据一：页面自己上报「已加载 + #root 已挂载」。反向证据：页面自身没有触发任何 CSP 违规。
+        // 正向证据二：现注一段没有 nonce 的内联脚本必须被拦——证明 CSP 真的在生效
+        // （Tauri 2 经响应头下发 CSP，页面里没有 meta 标签，光看「没有违规」是空洞的）。
+        // 上面的后端断言跑得比页面加载快：这里等页面把报告送来（load 之后 1.5s）。
+        let mut loaded = None;
+        let started_waiting = Instant::now();
+        while loaded.is_none() && started_waiting.elapsed() < Duration::from_secs(10) {
+            loaded = state.page_loaded.lock().ok().and_then(|guard| guard.clone());
+            if loaded.is_none() { std::thread::sleep(Duration::from_millis(100)); }
+        }
+        check(loaded.as_ref().is_some_and(|(url, mounted)| *mounted && (url.starts_with("tauri://localhost") || url.starts_with("http://tauri.localhost"))),
+              format!("page loads and mounts under the strict policy: {loaded:?}"));
+        let page_violations = state.csp_violations.lock().map(|violations| violations.clone()).unwrap_or_default();
+        check(page_violations.is_empty(),
+              format!("no CSP violations from the page itself ({}): {}", page_violations.len(), page_violations.join(" | ")));
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.eval("var probe=document.createElement('script');probe.textContent='window.__mds_csp_probe=1';document.head.appendChild(probe);");
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        let after = state.csp_violations.lock().map(|violations| violations.clone()).unwrap_or_default();
+        // 没有 nonce 的内联 <script> 被 script-src-elem 拦下
+        let blocked = after.len() == page_violations.len() + 1 && after.last().is_some_and(|line| line.starts_with("script-src"));
+        check(blocked, format!("strict CSP is enforced: an ad-hoc inline script is blocked (violations now: {})", after.len()));
         if failed > 0 {
             eprintln!("MDS_SMOKE: core logs:");
             for line in status["logs"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>()).unwrap_or_default() {

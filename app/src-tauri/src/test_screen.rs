@@ -117,6 +117,34 @@ mod imp {
         CStr::from_ptr(utf8 as *const c_char).to_string_lossy().into_owned()
     }
 
+    /// 目标屏（开盖 = 内建屏；合盖 = 主屏）的左上角，用于窗口首次显示前就定位过去。
+    pub fn target_origin() -> Result<(f64, f64), String> {
+        let (_, bounds) = target_display()?;
+        Ok((bounds.origin.x, bounds.origin.y))
+    }
+
+    fn target_display() -> Result<(u32, Rect), String> {
+        unsafe {
+            let screens = send0(class("NSScreen"), selector("screens"));
+            if screens.is_null() {
+                return Err("NSScreen.screens is unavailable".into());
+            }
+            let count = send_usize(screens, selector("count"));
+            let mut first: Option<(u32, Rect)> = None;
+            for index in 0..count {
+                let screen = send_index(screens, selector("objectAtIndex:"), index);
+                let id = screen_id(screen)?;
+                if index == 0 {
+                    first = Some((id, CGDisplayBounds(id)));
+                }
+                if CGDisplayIsBuiltin(id) != 0 {
+                    return Ok((id, CGDisplayBounds(id)));
+                }
+            }
+            first.ok_or_else(|| "no target NSScreen".into())
+        }
+    }
+
     pub fn place_and_verify(window: &WebviewWindow) -> Result<String, String> {
         let ns_window = window.ns_window().map_err(|error| error.to_string())?;
         unsafe {
@@ -163,7 +191,13 @@ mod imp {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::place_and_verify;
+pub use imp::{place_and_verify, target_origin};
+
+#[cfg(not(target_os = "macos"))]
+pub fn target_origin() -> Result<(f64, f64), String> {
+    // 调用方须在主线程；这里拿不到 AppHandle，按惯例用主屏原点 (0, 0)
+    Ok((0.0, 0.0))
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn place_and_verify(window: &WebviewWindow) -> Result<String, String> {

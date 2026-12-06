@@ -20,6 +20,30 @@ serde_json = "1"
 gilrs = "0.11"
 libc = "0.2"
 
+# 平台相关的安全对等依赖（ADR-0020 逐项给出许可与取舍）。版本都已在 Cargo.lock 里（Tauri / wry 的传递依赖），
+# 这里只是把它们提升为直接依赖，不引入新的传递代码。
+[target.'cfg(target_os = "windows")'.dependencies]
+# MIT / Apache-2.0：Windows API 的类型化声明（低级键盘钩子、窗口子类化、会话通知）。
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# MIT / Apache-2.0：X11 客户端协议（XInput2 原始按键事件）；dl-libxcb = 运行时 dlopen，没有 X 的机器上照常启动。
+x11rb = { version = "0.13", features = ["xinput", "dl-libxcb"] }
+# MIT / Apache-2.0：D-Bus（logind 睡眠、会话锁、屏保信号）。
+zbus = { version = "5", default-features = false, features = ["async-io"] }
+
+# 自带 main 的端到端用例（见文件头）：观察者必须注册在主线程、主运行循环必须在转。
+[[test]]
+name = "lifecycle_macos"
+harness = false
+
 [profile.release]
 codegen-units = 1
 lto = true
