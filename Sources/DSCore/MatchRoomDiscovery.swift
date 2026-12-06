@@ -153,6 +153,15 @@ private extension ByteWriter {
     }
 }
 
+/// 收一条数据报。数据报比缓冲区长的时候，POSIX 返回截断后的长度，Windows 返回 -1 并报 EMSGSIZE。
+/// 两边都按「读到了缓冲区那么长」交回去：解码器看到长度超过上限，照常整包丢弃并记事件，不悄悄漏掉。
+private func discoveryReceive(_ fd: Int32, _ buffer: UnsafeMutableRawPointer, _ count: Int,
+                              _ source: inout SocketCompat.Address) -> Int {
+    let received = SocketCompat.receiveFrom(fd, buffer, count, &source)
+    guard received < 0 else { return received }
+    return SocketCompat.lastError == SocketCompat.emsgsize ? count : -1
+}
+
 // MARK: - 往哪些网卡发
 
 /// 一个可以发定向广播的网卡。
@@ -454,7 +463,7 @@ public final class MatchRoomDiscoveryResponder: @unchecked Sendable {
             guard readable else { continue }
             var source = SocketCompat.emptyAddress()
             // 0 是零长度数据报：同样是畸形查询，照常记下、不回应
-            let count = listener.withSocket { SocketCompat.receiveFrom($0, &buffer, buffer.count, &source) } ?? -1
+            let count = listener.withSocket { discoveryReceive($0, &buffer, buffer.count, &source) } ?? -1
             guard count >= 0 else { continue }
             handle(Array(buffer[0 ..< count]), from: source, on: listener)
         }
@@ -686,7 +695,7 @@ public final class MatchRoomDiscoverySearch: @unchecked Sendable {
             guard readable else { continue }
             var source = SocketCompat.emptyAddress()
             // 0 是零长度数据报：同样是畸形应答，照常记下
-            let count = socket.withSocket { SocketCompat.receiveFrom($0, &buffer, buffer.count, &source) } ?? -1
+            let count = socket.withSocket { discoveryReceive($0, &buffer, buffer.count, &source) } ?? -1
             guard count >= 0 else { continue }
             handle(Array(buffer[0 ..< count]), from: source)
         }

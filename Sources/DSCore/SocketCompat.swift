@@ -77,6 +77,8 @@ public enum SocketCompat {
     public static let eaddrinuse = WSAEADDRINUSE
     public static let eacces = WSAEACCES
     public static let eafnosupport = WSAEAFNOSUPPORT
+    /// 数据报比接收缓冲区长。Windows 的 recvfrom 这时返回 -1 并报这个码（POSIX 返回截断后的长度）。
+    public static let emsgsize = WSAEMSGSIZE
     #else
     public static let ebadf = EBADF
     public static let enotsock = ENOTSOCK
@@ -95,6 +97,7 @@ public enum SocketCompat {
     public static let eacces = EACCES
     public static let eafnosupport = EAFNOSUPPORT
     public static let eagain = EAGAIN
+    public static let emsgsize = EMSGSIZE
     #endif
 
     /// 非阻塞 connect 已被内核接受（POSIX EINPROGRESS；Windows 返回 WSAEWOULDBLOCK）

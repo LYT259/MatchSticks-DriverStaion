@@ -1278,6 +1278,15 @@ final class RoomFakeHost: @unchecked Sendable {
             let ordinal = count
             condition.unlock()
             script(client, ordinal)
+            // 脚本跑完先把连接攥一小会儿，顺手读走对方发来的字节：带着没读的数据关连接，内核发的是 RST 而不是 FIN。
+            // Windows 上 RST 可能抢在成员读到脚本发出的字节之前，成员看到的就是「连接被重置」，不再是字节本身的问题。
+            // 对端先关了就立刻结束，不会白等。
+            let hold = Date().addingTimeInterval(1.0)
+            var drain = [UInt8](repeating: 0, count: 4096)
+            while Date() < hold {
+                if !SocketCompat.waitReadable(client, timeoutMs: 50) { continue }
+                if SocketCompat.receive(client, &drain, drain.count) <= 0 { break }
+            }
             SocketCompat.shutdownReadWrite(client)
             SocketCompat.closeSocket(client)
         }

@@ -378,7 +378,8 @@ func matchRoomDiscoveryLoopbackTests() {
         _ = probe.send(datagram, to: endpoint)
     }
     check(probe.countReplies(limit: hostile.count) == 0, "malformed datagrams get no reply")
-    Thread.sleep(forTimeInterval: 0.1)
+    // 应答端逐个处理、逐个记事件；慢的机器上要等它记完再看，不靠固定的睡眠
+    _ = roomWireWait(3) { responderEvents.all.count - before >= hostile.count }
     let dropped = responderEvents.all.dropFirst(before)
     check(dropped.count == hostile.count && dropped.allSatisfy { if case .malformedQuery = $0 { return true }; return false },
           "every malformed datagram is dropped and recorded (\(dropped))")
