@@ -115,6 +115,78 @@ func aiJSONCodecTests() {
         check(false, "JSON rejects invalid UTF-8 with AIJSONDecodeError")
     }
 
+    // 指数标记大小写等价（#161）：大写 E 曾被写成 'n' 的字节，合法的数字因此报 trailing data
+    check((try? AIJSON.decode("1E5"))?.doubleValue == 100_000, "1E5 parses")
+    check((try? AIJSON.decode("1.5E-3"))?.doubleValue == 0.0015, "1.5E-3 parses")
+    check((try? AIJSON.decode("-2E+4"))?.doubleValue == -20_000, "-2E+4 parses")
+    check((try? AIJSON.decode("[1e5,1E5,1E+2,2.5E2]"))?.arrayValue?.compactMap { $0.doubleValue }
+          == [100_000, 100_000, 100, 250], "e and E mean the same thing")
+    check((try? AIJSON.decode("{\"v\":6.02E23}"))?["v"].doubleValue == 6.02e23, "an uppercase E inside an object")
+    rejects("1n5", "'n' where an exponent marker belongs", "trailingData")
+    rejects("{\"a\":1E}", "an uppercase exponent marker without digits", "invalidNumber")
+
+    // UTF-8 按字节严格校验（#161）：非法序列会被换成 3 字节的 U+FFFD，长度不变的那一类以前漏过
+    func rejectsBytes(_ bytes: [UInt8], _ label: String) {
+        do {
+            _ = try AIJSON.decode(Data(bytes))
+            check(false, "JSON rejects \(label)")
+        } catch let error as AIJSONDecodeError {
+            check(aiCaseName(error) == "invalidUTF8", "JSON rejects \(label) as invalidUTF8 (got \(error))")
+        } catch {
+            check(false, "JSON rejects \(label) with AIJSONDecodeError")
+        }
+    }
+    func quoted(_ bytes: [UInt8]) -> [UInt8] { [0x22] + bytes + [0x22] }
+    rejectsBytes(quoted([0xF0, 0x90, 0x80]), "a 4-byte sequence cut to 3 bytes")
+    rejectsBytes(quoted([0xE0, 0x80, 0x80]), "an overlong 3-byte encoding of NUL")
+    rejectsBytes(quoted([0xE0, 0x9F, 0xBF]), "an overlong 3-byte encoding of U+07FF")
+    rejectsBytes(quoted([0xED, 0xA0, 0x80]), "a UTF-8 encoded high surrogate")
+    rejectsBytes(quoted([0xED, 0xBF, 0xBF]), "a UTF-8 encoded low surrogate")
+    rejectsBytes([0x5B, 0x22, 0xEF, 0xBF, 0xBD, 0xF0, 0x90, 0x80, 0x22, 0x5D], "an invalid sequence after a real U+FFFD")
+    rejectsBytes([0x5B, 0x22, 0xF0, 0x9F, 0x98, 0x80, 0x22, 0x2C, 0x22, 0xE0, 0x80, 0x80, 0x22, 0x5D],
+                 "an invalid sequence after a valid 4-byte character")
+    rejectsBytes(quoted([0xC0, 0xAF]), "an overlong 2-byte encoding")
+    rejectsBytes(quoted([0xF0, 0x8F, 0xBF, 0xBF]), "an overlong 4-byte encoding")
+    rejectsBytes(quoted([0xF4, 0x90, 0x80, 0x80]), "a code point above U+10FFFF")
+    rejectsBytes(quoted([0xF8, 0x88, 0x80, 0x80, 0x80]), "a 5-byte sequence")
+    rejectsBytes(quoted([0xFF]), "0xFF")
+    rejectsBytes(quoted([0x80]), "a stray continuation byte")
+    rejectsBytes(quoted([0xBF, 0x41]), "a continuation byte followed by ASCII")
+    rejectsBytes(quoted([0xC2]), "a 2-byte lead at the end of input")
+    rejectsBytes(quoted([0xE4, 0xB8]), "a 3-byte sequence cut to 2 bytes")
+    rejectsBytes(quoted([0xF0, 0x9F, 0x98]), "a 4-byte sequence cut to 3 bytes before the closing quote")
+    rejectsBytes(quoted([0xF0, 0x9F, 0x98, 0x80, 0xC2]), "a lead byte at the end after a valid character")
+    rejectsBytes(quoted([0xC2, 0x41]), "a lead byte followed by ASCII")
+    rejectsBytes(quoted([0xE4, 0xB8, 0x41]), "a 3-byte lead followed by ASCII")
+    rejectsBytes(quoted([0xF0, 0x90, 0x41, 0x80]), "a 4-byte sequence with ASCII in the middle")
+    rejectsBytes(Data("[]".utf8) + [0xC2], "an invalid sequence after valid JSON")
+    check((try? AIJSON.decode(Data(quoted([0xE4, 0xB8, 0xAD, 0xF0, 0x9F, 0x98, 0x80, 0xEF, 0xBF, 0xBD]))))?.stringValue
+          == "中😀\u{FFFD}", "valid UTF-8 of every length passes unchanged, including a real U+FFFD")
+    check((try? AIJSON.decode(Data(quoted([0xEF, 0xBF, 0xBD]))))?.stringValue == "\u{FFFD}", "U+FFFD written by a client is kept as data")
+    // 与标准库的修复式解码器逐项对照：解码再编回 UTF-8，当且仅当输入合法时与原字节逐一相同
+    // （任何坏序列都会被换成 U+FFFD 而改变字节）。覆盖每一类首字节，配上全部第二字节和边界附近的后续字节。
+    var compared = 0
+    var mismatches = 0
+    func compareWithStandardLibrary(_ bytes: [UInt8]) {
+        compared += 1
+        let roundTrips = Array(String(decoding: bytes, as: UTF8.self).utf8) == bytes
+        if AIJSON.isValidUTF8(bytes) != roundTrips { mismatches += 1 }
+    }
+    for lead in [0x00, 0x7F, 0x80, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF4, 0xF5, 0xFF] {
+        compareWithStandardLibrary([UInt8(lead)])
+        for second in 0...255 {
+            compareWithStandardLibrary([UInt8(lead), UInt8(second)])
+            for third in [0x00, 0x7F, 0x80, 0x9F, 0xA0, 0xBF, 0xC0, 0xFF] {
+                compareWithStandardLibrary([UInt8(lead), UInt8(second), UInt8(third)])
+                for fourth in [0x7F, 0x80, 0xBF, 0xC0] {
+                    compareWithStandardLibrary([UInt8(lead), UInt8(second), UInt8(third), UInt8(fourth)])
+                }
+            }
+        }
+    }
+    check(compared > 100_000 && mismatches == 0,
+          "byte-level UTF-8 validation agrees with the standard library's strict decoder on \(compared) sequences (\(mismatches) mismatches)")
+
     // 嵌套深度有上限：默认 64 层，超了报错而不是栈溢出
     let deep = String(repeating: "[", count: 70) + String(repeating: "]", count: 70)
     rejects(deep, "nesting beyond the default depth", "nestingTooDeep")
