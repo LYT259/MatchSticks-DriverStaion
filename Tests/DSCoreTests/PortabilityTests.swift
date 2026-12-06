@@ -409,6 +409,41 @@ private func portableSocketSendTimeoutMs(_ fd: Int32) -> Int? {
     #endif
 }
 
+// MARK: SO_SNDTIMEO 的进位：微秒超过一秒的部分要进到秒上
+
+func socketCompatSendTimeoutCarryTests() {
+    // timeval 的 tv_usec 必须小于一秒。微秒给到 100 万以上还原样塞进去，POSIX 的 setsockopt 直接拒绝，
+    // 发送超时等于没设——阻塞的 send 会一直等下去。传输层按「毫秒 × 1000」传微秒，sendTimeoutMs ≥ 1000 就踩中。
+    let fd = SocketCompat.udpSocket()
+    guard fd >= 0 else {
+        check(false, "建一个 UDP 套接字")
+        return
+    }
+    defer { SocketCompat.closeSocket(fd) }
+    var local = SocketCompat.loopbackAddress(port: 0)
+    guard SocketCompat.bindSocket(fd, &local) == 0 else {
+        check(false, "绑在回环的临时端口上")
+        return
+    }
+    func readback(_ label: String, _ seconds: Int, _ microseconds: Int, expectedMs: Int) {
+        let set = SocketCompat.setSendTimeout(fd, seconds: seconds, microseconds: microseconds)
+        let ms = portableSocketSendTimeoutMs(fd)
+        check(set && ms.map { abs($0 - expectedMs) <= 20 } == true,
+              "\(label)：设得上、读得回约 \(expectedMs) ms（设置返回 \(set)，读回 \(String(describing: ms))）")
+    }
+    readback("刚好一秒", 0, 1_000_000, expectedMs: 1000)
+    readback("一秒又 250 毫秒", 0, 1_250_000, expectedMs: 1250)
+    readback("拆成秒与微秒的一秒又 250 毫秒", 1, 250_000, expectedMs: 1250)
+    readback("五秒", 0, 5_000_000, expectedMs: 5000)
+    // 负数不做进位：POSIX 照旧交给内核拒绝，免得把「不合法」悄悄改写成别的时长；
+    // Windows 以毫秒 DWORD 计，负的分量合成 0，照它自己的惯例表示不设超时
+    #if os(Windows)
+    check(SocketCompat.setSendTimeout(fd, seconds: 0, microseconds: -5), "Windows 上负的分量合成 0，设置照常成功")
+    #else
+    check(!SocketCompat.setSendTimeout(fd, seconds: 0, microseconds: -5), "负的微秒照旧被拒绝")
+    #endif
+}
+
 // MARK: 平台边界守卫（静态）：DSCore 里除 SocketCompat.swift 外不得直接调用套接字 C API
 //
 // 三平台差异全部收口在 SocketCompat。绕过它的直接调用在 macOS 上照样编译、照样通过，却会在 Windows 上

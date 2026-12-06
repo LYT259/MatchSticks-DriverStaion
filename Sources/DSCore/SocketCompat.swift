@@ -323,9 +323,20 @@ public enum SocketCompat {
         return millis > Int(UInt32.max) ? .max : UInt32(max(millis, 1))
     }
 
+    /// 把 (秒, 微秒) 规范成 timeval 认的样子：非负的微秒里满一秒的部分进到秒上。
+    /// 负数与溢出原样交回，让内核去拒绝——不把不合法的输入悄悄改写成别的时长。
+    static func normalizedTimeout(seconds: Int, microseconds: Int) -> (seconds: Int, microseconds: Int) {
+        guard microseconds >= 0 else { return (seconds, microseconds) }
+        let (whole, overflow) = seconds.addingReportingOverflow(microseconds / 1_000_000)
+        guard !overflow else { return (seconds, microseconds) }
+        return (whole, microseconds % 1_000_000)
+    }
+
     /// 发送超时：与 setReceiveTimeout 同一形态，阻塞 send 在套接字发送缓冲上等满这么久就返回失败
     ///（POSIX 报 EAGAIN/EWOULDBLOCK，可能先返回已写的一截；Windows 报 WSAETIMEDOUT）。
-    /// 全 0 照样表示不设超时；非 0 时 Windows 以毫秒 DWORD 计，不足 1 毫秒按 1 毫秒算
+    /// 全 0 照样表示不设超时；非 0 时 Windows 以毫秒 DWORD 计，不足 1 毫秒按 1 毫秒算。
+    /// 微秒不小于一秒的部分进位到秒上：timeval 的 tv_usec 必须小于一秒，原样塞进去 POSIX 会拒绝设置，
+    /// 发送超时等于没设，阻塞的 send 就一直等下去。
     @discardableResult
     public static func setSendTimeout(_ fd: Int32, seconds: Int, microseconds: Int = 0) -> Bool {
         #if os(Windows)
@@ -333,7 +344,8 @@ public enum SocketCompat {
         return setsockopt(socketHandle(fd), SOL_SOCKET, SO_SNDTIMEO, &milliseconds,
                           Int32(MemoryLayout<UInt32>.size)) == 0
         #else
-        var tv = timeval(tv_sec: .init(seconds), tv_usec: .init(microseconds))
+        let normalized = normalizedTimeout(seconds: seconds, microseconds: microseconds)
+        var tv = timeval(tv_sec: .init(normalized.seconds), tv_usec: .init(normalized.microseconds))
         return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size)) == 0
         #endif
     }

@@ -104,6 +104,11 @@ public struct MatchRoomTransportLimits: Sendable, Hashable {
     public var frameCompletionTimeout: TimeInterval = 5
     /// 单次阻塞发送的上限（毫秒）。写不完视为链路损坏，断开这条连接。
     public var sendTimeoutMs: Int = 250
+    /// 每条连接的出站队列最多排多少帧、多少字节。排满还来帧，说明对端读得太慢：立刻断开这条连接。
+    public var sendQueueFrames: Int = 256
+    public var sendQueueBytes: Int = 262_144
+    /// 出站队列里最早的一帧最多等多久（秒）。等太久说明对端跟不上房主的状态——不能让它按过期状态行事，断开这条连接。
+    public var sendStallTimeout: TimeInterval = 2
     /// 成员端发起连接的等待上限。
     public var connectTimeout: TimeInterval = 1
     /// 监听队列长度。
@@ -116,6 +121,7 @@ public struct MatchRoomTransportLimits: Sendable, Hashable {
             && handshakeTimeout.isFinite && handshakeTimeout > 0
             && frameCompletionTimeout.isFinite && frameCompletionTimeout > 0
             && sendTimeoutMs > 0 && connectTimeout.isFinite && connectTimeout > 0 && acceptBacklog > 0
+            && sendQueueFrames > 0 && sendQueueBytes > 0 && sendStallTimeout.isFinite && sendStallTimeout > 0
     }
 }
 
@@ -278,18 +284,20 @@ public struct MatchRoomFrameStream: Sendable {
 /// 套接字描述符的唯一持有者。对这个描述符的系统调用一律经 withSocket：标记关闭之后不再开始新的调用，
 /// close 只等该描述符上进行中的调用返回才执行，而且只执行一次。号被系统分给别的套接字后，旧代码碰不到它。
 /// 与 NT4Server 的 CloseOnce 是同一套做法（PR #135）。
-final class MatchRoomSocketOwner: @unchecked Sendable {
+/// 公开仅供行为测试：传输层与发现内部使用，应用层不需要直接持有它。
+public final class MatchRoomSocketOwner: @unchecked Sendable {
     let fd: Int32
     private let condition = NSCondition()
     private var closed = false
     private var inFlight = 0
     private var released = false
+    private var didShutdown = false
     /// retire 等进行中调用返回的上限；超过就交给最后一个返回的调用去关闭。
     private static let drainTimeout: TimeInterval = 0.5
 
-    init(_ fd: Int32) { self.fd = fd }
+    public init(_ fd: Int32) { self.fd = fd }
 
-    func withSocket<T>(_ body: (Int32) -> T) -> T? {
+    public func withSocket<T>(_ body: (Int32) -> T) -> T? {
         condition.lock()
         if closed || released { condition.unlock(); return nil }
         inFlight += 1
@@ -306,32 +314,38 @@ final class MatchRoomSocketOwner: @unchecked Sendable {
     }
 
     /// 标记关闭：之后不再开始新的调用；close 等进行中的调用返回后由最后一个返回者执行。
-    func retire() { retireLocked(shutdown: false) }
+    public func retire() { retireLocked(shutdown: false) }
 
     /// 先 shutdown 再关闭：阻塞在 recv / send 上的调用立刻返回，下面的等待才有界。
-    func retireAfterShutdown() { retireLocked(shutdown: true) }
+    public func retireAfterShutdown() { retireLocked(shutdown: true) }
 
     /// 已被标记关闭（描述符可能还在等最后一次调用返回）。
-    var isRetired: Bool {
+    public var isRetired: Bool {
         condition.lock(); defer { condition.unlock() }
         return closed
     }
 
     /// 描述符已经交还给系统。
-    var isReleased: Bool {
+    public var isReleased: Bool {
         condition.lock(); defer { condition.unlock() }
         return released
     }
 
+    /// 标记关闭，等排空，关闭。与 NT4Server 的 CloseOnce.retire（PR #140）是同一套做法：
+    /// - shutdown 在锁内做：close 也要拿锁（withSocket 的收尾与下面的排空都在锁内），所以 shutdown 一定先于 close。
+    ///   放到解锁之后做，进行中的调用可能恰好自己返回并关掉描述符，这个号已被系统分给别的套接字——shutdown 就打到了别人身上。
+    /// - 重复 retire 不重复 shutdown；但只要描述符还没 released（上一次等满了排空上限，或者别的线程还在等），
+    ///   照常接着等排空，不能一看「已经标记关闭」就走人。
     private func retireLocked(shutdown: Bool) {
         condition.lock()
-        if closed { condition.unlock(); return }
+        if released { condition.unlock(); return }
         closed = true
-        condition.unlock()
-        if shutdown { SocketCompat.shutdownReadWrite(fd) }
-        condition.lock()
+        if shutdown && !didShutdown {
+            didShutdown = true
+            SocketCompat.shutdownReadWrite(fd)
+        }
         let deadline = Date().addingTimeInterval(Self.drainTimeout)
-        while inFlight > 0 && Date() < deadline { _ = condition.wait(until: deadline) }
+        while inFlight > 0 && !released && Date() < deadline { _ = condition.wait(until: deadline) }
         let releaseNow = inFlight == 0 && !released
         if releaseNow { released = true }
         condition.unlock()
@@ -413,6 +427,10 @@ public enum MatchRoomPeerCloseReason: Sendable, Hashable, CustomStringConvertibl
     case frameStalled
     /// 未关联的连接超出上限。
     case handshakingLimit
+    /// 这条连接的出站队列排满了：对端读得太慢。
+    case sendQueueOverflow
+    /// 这条连接出站队列里最早的一帧等得太久：对端跟不上房主的状态。
+    case sendStalled
     /// 连接总数超出上限。
     case connectionLimit
     /// 同一个成员从新连接接回，旧连接让位。
@@ -435,6 +453,8 @@ public enum MatchRoomPeerCloseReason: Sendable, Hashable, CustomStringConvertibl
         case .handshakeTimedOut: return "joined nothing in time"
         case .frameStalled: return "a half-read frame never completed"
         case .handshakingLimit: return "too many handshaking connections"
+        case .sendQueueOverflow: return "the outbound queue overflowed"
+        case .sendStalled: return "the outbound queue fell too far behind"
         case .connectionLimit: return "too many connections"
         case .superseded: return "the same member came back on a new connection"
         case .memberRemoved: return "the member left or its reservation expired"
@@ -543,17 +563,129 @@ public enum MatchRoomTransportEvent: Sendable, Hashable, CustomStringConvertible
 
 // MARK: - 房主端
 
+/// 一条连接的出站队列：有界（帧数与字节数）。写往这条连接的帧一律经它排队，由这条连接专用的写线程
+/// 按入队顺序发出——同一条连接上帧的顺序就是房主状态变更的顺序；调用线程（驱动周期、读线程、本地操作）只入队，
+/// 不被慢客户端拖住。与 NT4Server 的 OutboundQueue（PR #135）是同一套做法，另有两样房间用得上的：排队时限与关连接时的有界排空。
+final class MatchRoomOutbox: @unchecked Sendable {
+    enum Enqueue {
+        case enqueued
+        /// 队列满了：没发的帧作废，这条连接不再收任何东西，由调用方断开它
+        case overflowed
+        /// 队列已经在收了：先前溢出过，或者连接正在关
+        case closed
+    }
+
+    enum Next {
+        /// 当前排着的全部帧，合并成一次写。
+        case frames(Data)
+        /// 这一阵没有帧，队列还开着。
+        case idle
+        /// 队列关了，没有东西可发，或者排空的时限到了。
+        case done
+    }
+
+    private let condition = NSCondition()
+    private var frames: [Data] = []
+    private var pendingBytes = 0
+    /// 最早一帧排进来的时刻；队列空着时为 nil。
+    private var oldestQueuedAt: Date?
+    private var closed = false
+    /// 关连接之后还允许把排着的帧发到什么时候；nil = 不等。
+    private var drainDeadline: Date?
+
+    /// 永不阻塞：要么排上，要么当场报溢出。
+    func enqueue(_ frame: Data, frameLimit: Int, byteLimit: Int) -> Enqueue {
+        condition.lock(); defer { condition.unlock() }
+        if closed { return .closed }
+        if frames.count >= frameLimit || pendingBytes + frame.count > byteLimit {
+            // 溢出即终止：这条连接的状态已经对不上了，发一半不如不发
+            abandonLocked()
+            return .overflowed
+        }
+        if frames.isEmpty { oldestQueuedAt = Date() }
+        frames.append(frame)
+        pendingBytes += frame.count
+        condition.broadcast()
+        return .enqueued
+    }
+
+    /// 不再收帧。`drain` 大于 0 时，已经排着的帧还给发这么久——关连接前排上的 roomClosed 要送到；
+    /// 到时限还发不完就作废。不大于 0 时立刻全部作废。
+    func close(drain: TimeInterval) {
+        condition.lock(); defer { condition.unlock() }
+        closed = true
+        if drain > 0 {
+            drainDeadline = Date().addingTimeInterval(drain)
+        } else {
+            abandonLocked()
+        }
+        condition.broadcast()
+    }
+
+    /// 不再收帧，排着的帧全部作废，叫醒写线程。
+    func drop() {
+        condition.lock(); defer { condition.unlock() }
+        abandonLocked()
+    }
+
+    private func abandonLocked() {
+        frames.removeAll(keepingCapacity: true)
+        pendingBytes = 0
+        oldestQueuedAt = nil
+        drainDeadline = nil
+        closed = true
+        condition.broadcast()
+    }
+
+    /// 取当前排着的全部帧；没有就等着，最多等 `waiting` 秒。
+    func next(waiting: TimeInterval) -> Next {
+        condition.lock(); defer { condition.unlock() }
+        let wakeAt = Date().addingTimeInterval(waiting)
+        while frames.isEmpty {
+            guard !closed else { return .done }
+            if Date() >= wakeAt { return .idle }
+            _ = condition.wait(until: wakeAt)
+        }
+        // 关连接之后的排空时限到了：剩下的帧作废
+        if closed, let deadline = drainDeadline, Date() >= deadline {
+            abandonLocked()
+            return .done
+        }
+        var data = Data()
+        for frame in frames { data.append(frame) }
+        frames.removeAll(keepingCapacity: true)
+        pendingBytes = 0
+        oldestQueuedAt = nil
+        return .frames(data)
+    }
+
+    /// 最早一帧已经等了多久；队列空着时为 nil。
+    func oldestWait() -> TimeInterval? {
+        condition.lock(); defer { condition.unlock() }
+        guard let since = oldestQueuedAt else { return nil }
+        return Date().timeIntervalSince(since)
+    }
+
+    /// 关连接之后的排空时限到了、却还有帧没发出去。
+    func drainExpired() -> Bool {
+        condition.lock(); defer { condition.unlock() }
+        guard let deadline = drainDeadline, !frames.isEmpty else { return false }
+        return Date() >= deadline
+    }
+}
+
 /// 一条已接入的连接。
 final class MatchRoomPeerConnection: @unchecked Sendable {
     let id: UInt64
     let address: String
     let port: UInt16
     let owner: MatchRoomSocketOwner
-    let writeLock = NSLock()
-    /// 已关联到的成员。nil = 未关联。由传输的状态锁保护。
-    var memberID: MatchRoomMemberID?
+    /// 要发给对端的帧都在这里排队，由这条连接的写线程发出。
+    let outbox = MatchRoomOutbox()
     /// 接入时刻。
     let openedAt: TimeInterval
+    /// 已关联到的成员。nil = 未关联。由传输的状态锁保护。
+    var memberID: MatchRoomMemberID?
     /// 一帧读到一半的起始时刻；没有半帧时为 nil。由状态锁保护。
     var frameStartedAt: TimeInterval?
 
@@ -620,22 +752,30 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
     private var host: MatchRoomHost
     private var listener: MatchRoomSocketOwner?
     private var connections: [MatchRoomPeerConnection] = []
+    /// 已经关了、但写线程还在把排着的帧发完的连接。
+    private var draining: [MatchRoomPeerConnection] = []
     private var nextConnectionID: UInt64 = 1
     private var runningFlag = false
     private var lifecycleGeneration: UInt64 = 0
     private var boundEndpointValue: MatchRoomTransportEndpoint?
     private let threads = MatchRoomThreadGroup()
 
-    /// 一次状态机调用产生的全部待办：要发的帧、交给上层的输出、要关的连接、观测事件。
+    /// 一次状态机调用产生的全部待办：交给上层的输出、要关的连接、观测事件。要发的帧在状态锁内直接排进各连接的队列。
     private struct Batch {
-        var outbound: [(connection: MatchRoomPeerConnection, data: Data)] = []
         var outputs: [MatchRoomOutput] = []
         var closing: [(connection: MatchRoomPeerConnection, reason: MatchRoomPeerCloseReason)] = []
+        /// 排空的时限过了、还没发完的连接：现在就关。
+        var abandoning: [MatchRoomPeerConnection] = []
         var events: [MatchRoomTransportEvent] = []
     }
 
     private static let acceptPollIntervalMs = 100
     private static let readerPollIntervalMs = 100
+    private static let writerPollInterval: TimeInterval = 0.1
+    /// 关连接之后，写线程最多还用这么久把排着的帧发完。
+    private static let gracefulDrain: TimeInterval = 0.5
+    /// 关掉之后要让写线程把排着的帧发完的原因：刚排上的帧对端必须收到。
+    private static let flushesBeforeClose: Set<MatchRoomPeerCloseReason> = [.roomClosed, .memberRemoved, .superseded]
     private static let receiveTimeoutMicros = 100_000
     private static let readChunkSize = 4096
 
@@ -742,8 +882,11 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         for connection in open { connection.memberID = nil }
         state.unlock()
         listener?.retireAfterShutdown()
-        for connection in open { connection.owner.retireAfterShutdown() }
+        // 各连接的写线程把排着的帧（比如刚排上的 roomClosed）按有界排空发完，自己关描述符、退出。
+        // 等不到的（卡在一次发送上）：现在就 shutdown 把它叫醒，它退出时照样自己收尾。
+        for connection in open { connection.outbox.close(drain: Self.gracefulDrain) }
         threads.waitAll(timeout: 3)
+        for connection in open { connection.owner.retireAfterShutdown() }
         return outputs
     }
 
@@ -817,7 +960,7 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
 
     public var resources: MatchRoomTransportResources {
         state.lock()
-        let open = connections.filter { !$0.owner.isReleased }.count
+        let open = (connections + draining).filter { !$0.owner.isReleased }.count
         let listening = (listener?.isReleased == false) ? 1 : 0
         state.unlock()
         return MatchRoomTransportResources(openSockets: open + listening, liveThreads: threads.activeCount)
@@ -881,8 +1024,8 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         routeLocked(host.poll(at: now), origin: nil, at: now, batch: &batch)
         retireStaleLocked(at: now, batch: &batch)
         state.unlock()
-        transmit(batch.outbound)
         retire(batch.closing)
+        abandon(batch.abandoning)
         deliver(batch)
         return batch.outputs
     }
@@ -894,7 +1037,6 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         let now = clock.now()
         routeLocked(body(&host, now), origin: nil, at: now, batch: &batch)
         state.unlock()
-        transmit(batch.outbound)
         retire(batch.closing)
         deliver(batch)
         return batch.outputs
@@ -924,11 +1066,11 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
                     if case .joined(_, let memberID, _, _, _) = event {
                         associateLocked(origin, with: memberID, batch: &batch)
                     }
-                    batch.outbound.append((origin, data))
+                    enqueueLocked(data, on: origin, batch: &batch)
                 case .broadcast:
                     // 广播只发给已经关联到在册成员的连接：没入房的连接什么也收不到。
                     for connection in connections where connection.memberID != nil {
-                        batch.outbound.append((connection, data))
+                        enqueueLocked(data, on: connection, batch: &batch)
                     }
                 }
             case .transmit(.command):
@@ -939,6 +1081,21 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
             }
         }
         reconcileLocked(batch: &batch)
+    }
+
+    /// 把一帧排进这条连接的出站队列。调用方持状态锁：同一条连接上的帧因此按房主状态的变更顺序入队。
+    /// 排不下说明对端读得太慢：当场断开这条连接，不让它拖住别人。
+    private func enqueueLocked(_ data: Data, on connection: MatchRoomPeerConnection, batch: inout Batch) {
+        switch connection.outbox.enqueue(data, frameLimit: configuration.limits.sendQueueFrames,
+                                         byteLimit: configuration.limits.sendQueueBytes) {
+        case .enqueued:
+            break
+        case .overflowed:
+            batch.closing.append((connection, .sendQueueOverflow))
+        case .closed:
+            // 这条连接已经在收了：先前溢出过，或者排队的关闭还没执行到
+            break
+        }
     }
 
     /// 房主为这条连接确认了入房 / 重连：从现在起，这条连接就是该成员。
@@ -993,6 +1150,14 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
                 batch.closing.append((connection, .handshakingLimit))
             }
         }
+        // 排队时限：这条连接最早的一帧等得太久，对端已经跟不上房主的状态——不能让它按过期状态行事，断开
+        for connection in connections {
+            if let waited = connection.outbox.oldestWait(), waited >= configuration.limits.sendStallTimeout {
+                batch.closing.append((connection, .sendStalled))
+            }
+        }
+        // 关连接之后的排空到点了还有帧没发完：不再等，现在就关（写线程若正卡在一次发送上，shutdown 把它叫醒）
+        batch.abandoning += draining.filter { $0.outbox.drainExpired() }
     }
 
     // MARK: 内部：线程
@@ -1012,8 +1177,8 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
             routeLocked(host.poll(at: now), origin: nil, at: now, batch: &batch)
             retireStaleLocked(at: now, batch: &batch)
             state.unlock()
-            transmit(batch.outbound)
             retire(batch.closing)
+            abandon(batch.abandoning)
             deliver(batch)
         }
     }
@@ -1051,7 +1216,11 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         let owner = MatchRoomSocketOwner(fd)
         _ = owner.withSocket { SocketCompat.setBlocking($0) }
         _ = owner.withSocket { SocketCompat.setReceiveTimeout($0, seconds: 0, microseconds: Self.receiveTimeoutMicros) }
-        _ = owner.withSocket { SocketCompat.setSendTimeout($0, seconds: 0, microseconds: configuration.limits.sendTimeoutMs * 1000) }
+        // 秒与微秒拆开给：毫秒数到 1000 以上时，全塞进微秒就不是 timeval 认的值
+        _ = owner.withSocket {
+            SocketCompat.setSendTimeout($0, seconds: configuration.limits.sendTimeoutMs / 1000,
+                                         microseconds: (configuration.limits.sendTimeoutMs % 1000) * 1000)
+        }
         _ = owner.withSocket { SocketCompat.setNoDelay($0) }
         // 把这条连接钉在它进来的那块网卡上：回包不走系统默认路由
         if case .failed(let code)? = owner.withSocket({ DirectInterface.bindAccepted(fd: $0) }) {
@@ -1079,16 +1248,30 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
             emit(.peerClosed(MatchRoomPeerInfo(id: 0, address: peerText, port: peerPort, memberID: nil), .connectionLimit))
             return
         }
+        // 未关联的连接（连上了还没入房或重连）在收下的这一刻就设限。只靠周期护栏的话，多出来的连接已经登记、
+        // 已经起了读线程，至少还能活到下一个周期——连得足够密，它们就一直占着名额。超限的当场关：不登记、不起读线程。
+        // 留的是最早的那几条，与周期护栏保留的对象一致。
+        let handshaking = connections.reduce(0) { $0 + ($1.memberID == nil ? 1 : 0) }
+        guard handshaking < configuration.limits.maxHandshaking else {
+            state.unlock()
+            owner.retireAfterShutdown()
+            emit(.peerClosed(MatchRoomPeerInfo(id: 0, address: peerText, port: peerPort, memberID: nil), .handshakingLimit))
+            return
+        }
         let connection = MatchRoomPeerConnection(id: nextConnectionID, address: peerText, port: peerPort, owner: owner,
                                                  openedAt: clock.now())
         nextConnectionID &+= 1
         connections.append(connection)
         let info = connection.info
-        state.unlock()
-        emit(.peerConnected(info))
+        // 读线程与写线程在解锁前起：登记进去的连接一定带着自己的写线程，之后关闭时才找得到人收尾
         threads.spawn(named: "MatchSticks.RoomPeerReader") { [weak self] in
             self?.readerLoop(connection, generation: generation)
         }
+        threads.spawn(named: "MatchSticks.RoomPeerWriter") { [weak self] in
+            self?.writerLoop(connection)
+        }
+        state.unlock()
+        emit(.peerConnected(info))
     }
 
     private func readerLoop(_ connection: MatchRoomPeerConnection, generation: UInt64) {
@@ -1164,7 +1347,6 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
             retireConnection(connection, reason: .protocolViolation(error.description))
             return false
         }
-        transmit(batch.outbound)
         retire(batch.closing)
         deliver(batch)
         if let observed { onCommand?(observed.command, observed.sender, observed.peer) }
@@ -1180,43 +1362,80 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         case failed(Int32)
     }
 
-    /// 把一批帧发出去。同一条连接上相邻的帧合并成一次写：成对发出的「确认 + 快照」不拆成两段。
-    private func transmit(_ frames: [(connection: MatchRoomPeerConnection, data: Data)]) {
-        var index = 0
-        while index < frames.count {
-            let connection = frames[index].connection
-            var data = Data()
-            while index < frames.count, frames[index].connection === connection {
-                data.append(frames[index].data)
-                index += 1
-            }
-            if case .failed(let code) = write(data, to: connection) {
+    /// 每条连接一个写线程：按入队顺序把帧发出。写失败、发送超时都当场断开这条连接。
+    /// 队列关了、排空的帧发完（或者作废）之后，描述符由这里收尾。
+    private func writerLoop(_ connection: MatchRoomPeerConnection) {
+        while true {
+            let taken = connection.outbox.next(waiting: Self.writerPollInterval)
+            if case .done = taken { break }
+            guard case .frames(let data) = taken else { continue }
+            switch write(data, on: connection) {
+            case .sent:
+                continue
+            case .gone:
+                // 连接已经被别处关掉，描述符有人收尾
+                break
+            case .failed(let code):
                 retireConnection(connection, reason: .writeFailed(code))
             }
+            finishWriting(connection)
+            return
+        }
+        finishWriting(connection)
+    }
+
+    private func finishWriting(_ connection: MatchRoomPeerConnection) {
+        state.lock()
+        draining.removeAll { $0 === connection }
+        state.unlock()
+        connection.owner.retireAfterShutdown()
+    }
+
+    private func write(_ data: Data, on connection: MatchRoomPeerConnection) -> WriteOutcome {
+        // errno 在 send 返回之后立刻取：withSocket 收尾时还可能有别的系统调用改写它
+        switch connection.owner.withSocket({ SocketCompat.sendAllReportingError($0, data) }) {
+        case .some(.none): return .sent
+        case .some(.some(let code)): return .failed(code)
+        case .none: return .gone
         }
     }
 
-    private func write(_ data: Data, to connection: MatchRoomPeerConnection) -> WriteOutcome {
-        connection.writeLock.lock()
-        defer { connection.writeLock.unlock() }
-        guard let sent = connection.owner.withSocket({ SocketCompat.sendAll($0, data) }) else { return .gone }
-        return sent ? .sent : .failed(SocketCompat.lastError)
-    }
-
     private func retire(_ closing: [(connection: MatchRoomPeerConnection, reason: MatchRoomPeerCloseReason)]) {
-        for (connection, reason) in closing { retireConnection(connection, reason: reason) }
+        for (connection, reason) in closing {
+            retireConnection(connection, reason: reason, flush: Self.flushesBeforeClose.contains(reason))
+        }
     }
 
-    /// 关掉一条连接：先从名单里摘掉（关联随之消失），再关描述符。
-    private func retireConnection(_ connection: MatchRoomPeerConnection, reason: MatchRoomPeerCloseReason) {
+    private func abandon(_ connections: [MatchRoomPeerConnection]) {
+        for connection in connections {
+            connection.outbox.drop()
+            connection.owner.retireAfterShutdown()
+        }
+    }
+
+    /// 关掉一条连接：先从名单里摘掉（关联随之消失）。排着的帧默认作废、描述符立刻关闭；
+    /// `flush` 时排着的帧交给写线程按有界排空发完再关——关房、移出成员时刚排上的 roomClosed 之类，对端必须收到。
+    /// 不在名单里的连接别人已经在收尾（比如同一批里先溢出了，或者正在排空）：这里什么都不做，不重复关，也不打断排空。
+    private func retireConnection(_ connection: MatchRoomPeerConnection, reason: MatchRoomPeerCloseReason,
+                                  flush: Bool = false) {
         state.lock()
         let known = connections.contains { $0 === connection }
+        guard known else {
+            state.unlock()
+            return
+        }
         let info = connection.info
         connections.removeAll { $0 === connection }
         connection.memberID = nil
+        if flush { draining.append(connection) }
         state.unlock()
-        connection.owner.retireAfterShutdown()
-        if known { emit(.peerClosed(info, reason)) }
+        if flush {
+            connection.outbox.close(drain: Self.gracefulDrain)
+        } else {
+            connection.outbox.drop()
+            connection.owner.retireAfterShutdown()
+        }
+        emit(.peerClosed(info, reason))
     }
 
     private func deliver(_ batch: Batch) {
@@ -1331,6 +1550,7 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
     private static let queuePollIntervalMs = 20
     private static let receiveTimeoutMicros = 100_000
     private static let readChunkSize = 4096
+    private static let maxReadTimeBudget: TimeInterval = 0.01
 
     public init(random: MatchRoomRandomSource = .system,
                 clock: any MatchRoomClock = MatchRoomSystemClock(),
@@ -1395,7 +1615,12 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
         state.lock()
         runningFlag = false
         lifecycleGeneration &+= 1
-        if link != nil {
+        // 上面的 leave() 是分几步走的，解锁之后才放链路。这中间应用可能又入了一次房
+        //（比如在「已离房」的回调里），这里上锁时就多出一条新链路、成员端也不在入口了：停机后一样都不留。
+        let now = clock.now()
+        if client.stage != .entry { routeLocked(client.leave(), at: now, batch: &batch) }
+        let oldLink = link
+        if oldLink != nil {
             self.link = nil
             linkStateValue = .idle
             batch.events.append(.linkDown(.stopped))
@@ -1403,6 +1628,8 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
         outbox.removeAll()
         state.broadcast()
         state.unlock()
+        // 先 shutdown 再等线程：链路线程若正阻塞在这条链路的读写上，立刻被叫醒
+        oldLink?.owner.retireAfterShutdown()
         if !threads.waitAll(timeout: 3) { batch.events.append(.threadsLingered) }
         finish(batch, [])
         return outputs
@@ -1605,8 +1832,10 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
             let waitMs = max(1, min(Int((tickAt - clock.now()) * 1000), Self.queuePollIntervalMs))
             let readable = link.owner.withSocket { SocketCompat.waitReadable($0, timeoutMs: waitMs) } ?? false
             if readable {
+                // 读到可读事件不能跳过下面的周期推进。入站流足够密时，每一次等待都会立刻以可读返回；
+                // 读完就回头的话 poll(at:) 永远排不上——心跳发不出去，开赛之后时间表也不走，比赛到点不会自己停。
+                // 读完照常走到周期推进，到没到期由它自己判断。
                 _ = readFromLink(link)
-                continue
             }
             var batch = Batch()
             var retired: [MatchRoomLink] = []
@@ -1730,7 +1959,10 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
         }
         _ = owner.withSocket { SocketCompat.setBlocking($0) }
         _ = owner.withSocket { SocketCompat.setReceiveTimeout($0, seconds: 0, microseconds: Self.receiveTimeoutMicros) }
-        _ = owner.withSocket { SocketCompat.setSendTimeout($0, seconds: 0, microseconds: limits.sendTimeoutMs * 1000) }
+        // 秒与微秒拆开给：毫秒数到 1000 以上时，全塞进微秒就不是 timeval 认的值
+        _ = owner.withSocket {
+            SocketCompat.setSendTimeout($0, seconds: limits.sendTimeoutMs / 1000, microseconds: (limits.sendTimeoutMs % 1000) * 1000)
+        }
         _ = owner.withSocket { SocketCompat.setNoDelay($0) }
         return nil
     }
@@ -1747,8 +1979,11 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
     }
 
     /// 读出这条链路上已经到达的字节并分帧。返回 false 表示链路已断。
+    /// 一次读取占用的时长有上限：入站流足够密、或本机处理得比对端发得慢时，每一次 recv 都读得满一整块，
+    /// 不设上限这一次读取就回不到链路循环，周期推进照样排不上——和读到可读事件就回头是同一类饿死，只是藏得深一层。
     private func readFromLink(_ link: MatchRoomLink) -> Bool {
         var buffer = [UInt8](repeating: 0, count: Self.readChunkSize)
+        let deadline = Date().addingTimeInterval(min(Self.maxReadTimeBudget, configuration.tickInterval / 2))
         while true {
             let count = link.owner.withSocket { SocketCompat.receive($0, &buffer, buffer.count) } ?? -1
             if count == 0 {
@@ -1774,6 +2009,8 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
             }
             // 没读满一整块：套接字里大概率已经没有待读的字节，剩下的留给下一次可读事件
             if count < buffer.count { return isCurrent(link) }
+            // 读满了，但这一次读取的时间用完了：剩下的字节还在套接字里，下一次等待立刻以可读返回
+            if Date() >= deadline { return isCurrent(link) }
         }
     }
 
@@ -1873,11 +2110,12 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
         guard !queued.isEmpty else { link.writeLock.unlock(); return }
         var data = Data()
         for frame in queued { data.append(frame) }
+        // errno 在 send 返回之后立刻取：withSocket 收尾时还可能有别的系统调用改写它
         let outcome: WriteOutcome
-        if let sent = link.owner.withSocket({ SocketCompat.sendAll($0, data) }) {
-            outcome = sent ? .sent : .failed(SocketCompat.lastError)
-        } else {
-            outcome = .gone
+        switch link.owner.withSocket({ SocketCompat.sendAllReportingError($0, data) }) {
+        case .some(.none): outcome = .sent
+        case .some(.some(let code)): outcome = .failed(code)
+        case .none: outcome = .gone
         }
         link.writeLock.unlock()
         if case .failed(let code) = outcome { dropLink(.writeFailed(code)) }

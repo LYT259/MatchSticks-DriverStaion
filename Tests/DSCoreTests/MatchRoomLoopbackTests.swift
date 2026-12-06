@@ -1635,6 +1635,40 @@ func matchRoomLoopbackForgedLeadTests() {
     forged.assertConsistent()
 }
 
+func matchRoomLoopbackOverflowingLeadTests() {
+    // 距开赛的余量大到放不进 Int64 的开赛帧（版本号更高、名单里有本机）：同样该被丢弃，什么都不该变。
+    // 修复前它被当成「开赛时刻已经过去」：报 startMissed、把这一局记成已处理并凭原身份重连，
+    // 之后房主真正开这一局时，开赛帧就被「这一局已经处理过」挡在门外，本机永远武装不起来。
+    let forged = roomNet(["a", "b"])
+    forged.hostCall { host, now in host.setReady(true, at: now) }
+    forged.setReady("a")
+    guard let revision = forged.client("a")?.revision, let room = forged.host.roomID, let a = forged.client("a")?.memberID else {
+        check(false, "precondition: the room is open and member a has adopted a snapshot")
+        forged.assertConsistent()
+        return
+    }
+    let sentBefore = forged.commandCount("a")
+    forged.inject("a", raw: roomEventFrame(.matchStarted(
+        header: MatchRoomEventHeader(roomID: room, revision: revision + 60, hostNowMs: 1_900, audience: .broadcast),
+        match: MatchRoomMatch(id: roomMatch(1), startAtMs: UInt64.max, participants: [
+            MatchRoomParticipant(id: .host, name: "DS H", station: .red1),
+            MatchRoomParticipant(id: a, name: "DS A", station: .red2),
+        ]), schedule: roomTestSchedule)))
+    check(roomLocal(forged.notices("a")).isEmpty && forged.client("a")?.isParticipating == false
+          && forged.client("a")?.revision == revision && forged.client("a")?.stage == .inRoom
+          && forged.commandCount("a") == sentBefore,
+          "a start frame whose lead overflows arms nobody and changes nothing: no startMissed, no rejoin")
+
+    forged.startMatch()
+    check(roomArmed(forged.notices("a"), matchID: 1, lead: 2, then: []),
+          "the host's real start of that same match still arms the member 2 seconds ahead")
+    forged.advance(2.2)
+    check(roomLocal(forged.notices("a")) == [.matchStarted(roomMatch(1))] && forged.host.state.match?.id == roomMatch(1)
+          && forged.client("a")?.currentPhase == .auto,
+          "so it starts together with the host")
+    forged.assertConsistent()
+}
+
 func matchRoomLoopbackLinkRestoredTests() {
     // 链路断了又接通，传输层叫一声 linkRestored：失联中的成员立刻凭原身份重连，不等房主的下一帧
     //（新连接在房主那里还没关联到成员，房主不会主动发来任何东西）。

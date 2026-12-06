@@ -45,16 +45,19 @@ private func discoveryExpectFailure(_ data: Data, _ label: String) {
 /// 测试用的原始 UDP 探针：绑在回环的临时端口上，发一条、收一条。
 private final class DiscoveryProbe {
     private let fd: Int32
+    let port: UInt16
 
     init?() {
         let fd = SocketCompat.udpSocket()
         guard fd >= 0 else { return nil }
         var local = SocketCompat.loopbackAddress(port: 0)
-        guard SocketCompat.bindSocket(fd, &local) == 0, SocketCompat.setReceiveTimeout(fd, seconds: 0, microseconds: 300_000) else {
+        guard SocketCompat.bindSocket(fd, &local) == 0, let bound = SocketCompat.localAddress(fd),
+              SocketCompat.setReceiveTimeout(fd, seconds: 0, microseconds: 300_000) else {
             SocketCompat.closeSocket(fd)
             return nil
         }
         self.fd = fd
+        port = SocketCompat.port(of: bound)
     }
 
     deinit { SocketCompat.closeSocket(fd) }
@@ -111,9 +114,22 @@ private final class DiscoveryFakeResponder {
             return
         }
         for packet in replies(nonce, code) {
-            _ = SocketCompat.sendDatagram(fd, packet.encoded, &source)
+            _ = SocketCompat.sendDatagram(fd, try! packet.encode(), &source)
         }
     }
+}
+
+/// 绑在 127.0.0.1 临时端口上、允许广播的 UDP 套接字；调用方负责关闭。
+private func discoveryBoundSocket() -> Int32? {
+    let fd = SocketCompat.udpSocket()
+    guard fd >= 0 else { return nil }
+    var local = SocketCompat.loopbackAddress(port: 0)
+    guard SocketCompat.bindSocket(fd, &local) == 0 else {
+        SocketCompat.closeSocket(fd)
+        return nil
+    }
+    _ = SocketCompat.setBroadcast(fd)
+    return fd
 }
 
 /// 第二次读钟起整体往前跳：让查询端「过半还没找到」的那一轮立刻发生，不靠真实等待。
@@ -137,7 +153,7 @@ private final class DiscoveryJumpClock: MatchRoomClock, @unchecked Sendable {
 func matchRoomDiscoveryPacketTests() {
     let code = MatchRoomCode("004207")!
     let query = MatchRoomDiscoveryPacket.query(nonce: 0x0102_0304_0506_0708, roomCode: code)
-    let queryData = query.encoded
+    let queryData = try! query.encode()
     // 金样本：布局手写，校验和由独立的 CRC-32C 实现算出——线上格式从此钉死
     check(Array(queryData) == [0x4D, 0x53, 0x52, 0x44, 0x01, 0x01, 0x00, 0x0E,
                                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
@@ -147,7 +163,7 @@ func matchRoomDiscoveryPacketTests() {
     check(MatchRoomDiscoveryPacket.decode(queryData) == .success(query), "a query round trips")
 
     let response = MatchRoomDiscoveryPacket.response(nonce: 0, roomCode: code, port: 19_795, hostName: "DS 零")
-    let responseData = response.encoded
+    let responseData = try! response.encode()
     check(Array(responseData) == [0x4D, 0x53, 0x52, 0x44, 0x01, 0x02, 0x00, 0x17,
                                   0, 0, 0, 0, 0, 0, 0, 0,
                                   0x30, 0x30, 0x34, 0x32, 0x30, 0x37,
@@ -162,11 +178,11 @@ func matchRoomDiscoveryPacketTests() {
           "the limits are exact: 8 + 8 + 6 + 2 + 1 + 32 + 4")
     let longest = MatchRoomDiscoveryPacket.response(nonce: .max, roomCode: MatchRoomCode("000000")!,
                                                     port: .max, hostName: String(repeating: "W", count: 32))
-    check(longest.encoded.count == MatchRoomDiscovery.maxDatagramSize, "the longest legal response is exactly the datagram limit")
-    check(MatchRoomDiscoveryPacket.decode(longest.encoded) == .success(longest),
+    check((try! longest.encode()).count == MatchRoomDiscovery.maxDatagramSize, "the longest legal response is exactly the datagram limit")
+    check(MatchRoomDiscoveryPacket.decode((try! longest.encode())) == .success(longest),
           "an all-zero room code and the longest name survive the wire")
     let emoji = MatchRoomDiscoveryPacket.response(nonce: 1, roomCode: code, port: 1, hostName: "🦊🦊🦊🦊🦊🦊🦊🦊")
-    check(MatchRoomDiscoveryPacket.decode(emoji.encoded) == .success(emoji) && emoji.encoded.count == 61,
+    check(MatchRoomDiscoveryPacket.decode((try! emoji.encode())) == .success(emoji) && (try! emoji.encode()).count == 61,
           "the name limit counts bytes: eight four-byte scalars fill it exactly")
 
     // 太短、不是发现报文、版本
@@ -297,6 +313,171 @@ func matchRoomDiscoveryInterfacesTests() {
     check(MatchRoomDiscoveryInterfaces.broadcastTargets(from: [machine[0]]).isEmpty, "loopback is never a broadcast target")
 }
 
+// MARK: - 报文：编码不崩溃，编不出来的内容明确拒绝
+
+/// 编码失败的明确原因；编得出来返回 nil。
+private func discoveryEncodeFailure(_ packet: MatchRoomDiscoveryPacket) -> MatchRoomDiscoveryEncodeError? {
+    do {
+        _ = try packet.encode()
+        return nil
+    } catch let error as MatchRoomDiscoveryEncodeError {
+        return error
+    } catch {
+        check(false, "encoding \(packet) failed with an unexpected error: \(error)")
+        return nil
+    }
+}
+
+private func discoveryRoundTrips(_ packet: MatchRoomDiscoveryPacket) -> Bool {
+    guard let data = try? packet.encode() else { return false }
+    return MatchRoomDiscoveryPacket.decode(data) == .success(packet)
+}
+
+func matchRoomDiscoveryEncodingSafetyTests() {
+    let code = MatchRoomCode("004207")!
+    let query = MatchRoomDiscoveryPacket.query(nonce: 7, roomCode: code)
+    check(query.isWellFormed && discoveryRoundTrips(query), "a query is always well-formed and still encodes as before")
+
+    // 端口为 0：解码器拒收，编码器也不该把它编出来
+    let zeroPort = MatchRoomDiscoveryPacket.response(nonce: 1, roomCode: code, port: 0, hostName: "DS A")
+    check(!zeroPort.isWellFormed && discoveryEncodeFailure(zeroPort) == .zeroPort,
+          "a response with port 0 is refused with zeroPort, instead of a datagram every peer must reject")
+    check(MatchRoomDiscoveryEncodeError.zeroPort.description == "the response port is 0"
+          && MatchRoomDiscoveryEncodeError.invalidHostName.description == "the response host name is not a valid display name",
+          "each refusal says what was wrong")
+    // 名字不合法：空、33 个字节、首尾空白、控制字符与换行
+    let invalidNames = [("empty", ""), ("33 bytes", String(repeating: "W", count: 33)),
+                        ("prefixed with a space", " DS A"), ("suffixed with a space", "DS A "),
+                        ("holding a line break", "DS\nA"), ("holding a control character", "DS\u{01}A")]
+    for (label, name) in invalidNames {
+        let bad = MatchRoomDiscoveryPacket.response(nonce: 1, roomCode: code, port: 19_795, hostName: name)
+        check(!bad.isWellFormed && discoveryEncodeFailure(bad) == .invalidHostName,
+              "a response whose host name is \(label) is refused with invalidHostName")
+    }
+    // 合法边界不变：32 字节仍是最长的合法应答，端口 1 也行
+    let longest = MatchRoomDiscoveryPacket.response(nonce: 1, roomCode: code, port: 1, hostName: String(repeating: "W", count: 32))
+    check(longest.isWellFormed && (try? longest.encode())?.count == MatchRoomDiscovery.maxDatagramSize && discoveryRoundTrips(longest),
+          "a 32-byte name is still the longest legal response and round trips")
+}
+
+func matchRoomDiscoveryOversizedNameTests() {
+    // 300 个字节的名字：长度字段（一个字节）放不下。修复前 UInt8(300) 当场崩溃。
+    // 单独成一条：崩溃会让整个测试进程退出，放在别的断言后面会盖掉它们的结果。
+    let oversized = MatchRoomDiscoveryPacket.response(nonce: 1, roomCode: MatchRoomCode("004207")!, port: 19_795,
+                                                      hostName: String(repeating: "W", count: 300))
+    check(discoveryEncodeFailure(oversized) == .invalidHostName && !oversized.isWellFormed,
+          "a name too long even for the length field is refused, not a crash")
+}
+
+func matchRoomDiscoveryUnencodableRoomTests() {
+    // 应答端拿到的房间信息编不出合法应答（名字 300 个字节、端口为 0）：不崩溃、不回应、记下原因；
+    // 房间信息恢复正常之后照常应答。全部在 127.0.0.1 的临时端口上。
+    let code = MatchRoomCode("009901")!
+    var hosting: MatchRoomDiscoveryRoomInfo? = MatchRoomDiscoveryRoomInfo(code: code, hostName: String(repeating: "W", count: 300),
+                                                                          port: 43_110)
+    let events = RoomLog<MatchRoomDiscoveryEvent>()
+    let responder = MatchRoomDiscoveryResponder(
+        configuration: .init(binding: .loopback, port: 0, perSourceInterval: 0.2, maxAnswersPerSecond: 40), room: { hosting })
+    responder.onEvent = { [events] in events.append($0) }
+    guard let endpoint = try? responder.start(), let probe = DiscoveryProbe() else {
+        check(false, "the responder starts on the loopback and the probe binds")
+        responder.stop()
+        return
+    }
+    defer { responder.stop() }
+    func query(_ nonce: UInt64) -> Data { try! MatchRoomDiscoveryPacket.query(nonce: nonce, roomCode: code).encode() }
+    func recorded(_ expected: MatchRoomDiscoveryEncodeError) -> Bool {
+        events.all.contains {
+            if case .replyUnencodable(let actual) = $0 { return actual == expected }
+            return false
+        }
+    }
+
+    _ = probe.send(query(1), to: endpoint)
+    check(probe.receive() == nil, "a query for a room whose name cannot be encoded gets no reply")
+    check(roomWireWait(3) { recorded(.invalidHostName) } && responder.isRunning,
+          "the responder stays up and records why it kept quiet (\(events.all))")
+    hosting = MatchRoomDiscoveryRoomInfo(code: code, hostName: "DS 零", port: 0)
+    _ = probe.send(query(2), to: endpoint)
+    check(probe.receive() == nil && roomWireWait(3) { recorded(.zeroPort) },
+          "a room advertising port 0 is refused the same way (\(events.all))")
+    hosting = MatchRoomDiscoveryRoomInfo(code: code, hostName: "DS 零", port: 43_110)
+    _ = probe.send(query(3), to: endpoint)
+    let reply = probe.receive().flatMap { MatchRoomDiscoveryPacket.decode($0) }
+    check(reply == .success(MatchRoomDiscoveryPacket.response(nonce: 3, roomCode: code, port: 43_110, hostName: "DS 零")),
+          "once the room is encodable again, the next query is answered as usual (got \(String(describing: reply)))")
+    responder.stop()
+    check(roomWireWaitIdle(responder.resources) && !responder.isRunning, "the responder releases its socket and thread on stop")
+}
+
+// MARK: - 定向广播发完，查询套接字不再钉在最后一块网卡上
+
+/// 从源码里切出 `start` 到 `end` 之间的那一段；两个标记都必须恰好出现一次，而且切出来不能是空的。
+/// 切片与换行的处理见 roomSourceSlice（MatchRoomTransportTests）。
+private func discoverySourceSlice(from start: String, to end: String) -> String? {
+    let url = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()   // Tests/DSCoreTests
+        .deletingLastPathComponent()   // Tests
+        .deletingLastPathComponent()   // 包根
+        .appendingPathComponent("Sources/DSCore/MatchRoomDiscovery.swift")
+    guard let raw = try? String(contentsOf: url, encoding: .utf8),
+          raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: end).count == 2 else { return nil }
+    return roomSourceSlice(raw, from: start, to: end)
+}
+
+func matchRoomDiscoveryBroadcastPinTests() {
+    // 查询端只有一个套接字，收发都用它。逐块网卡发定向广播时把它钉到那块网卡上，发完必须恢复：
+    // 请求没指定网卡就解除绑定，指定的就保持。留在最后一块网卡上的话，别的网卡回来的应答全被内核滤掉，
+    // 发往别处的查询也从那块网卡出去——下面的第二个场景里，回环套接字钉在外网卡上之后连 127.0.0.1 都发不到。
+    // 全部在 127.0.0.1 的临时端口上；伪造的网卡清单让广播地址落在回环网段，一个包都出不了本机。
+    guard SocketCompat.supportsInterfaceBinding else {
+        check(true, "this platform cannot pin a socket to an interface: there is no binding to restore")
+        return
+    }
+    let loopback = SocketCompat.interfaceIndex(named: SocketCompat.loopbackInterfaceName)
+    check(loopback != 0, "the loopback interface has an index")
+    guard loopback != 0, let fd = discoveryBoundSocket(), let peer = DiscoveryProbe() else {
+        check(false, "a broadcast-capable socket binds on 127.0.0.1 and the probe binds")
+        return
+    }
+    let owner = MatchRoomSocketOwner(fd)
+    defer { owner.retireAfterShutdown() }
+    let query = try! MatchRoomDiscoveryPacket.query(nonce: 1, roomCode: MatchRoomCode("004207")!).encode()
+    // 机器上的一块非回环网卡；一块都没有（容器里只有 lo）时退回回环，第二个场景就与第一个相同
+    let elsewhere = DirectInterface.ipv4Candidates().first { !$0.isLoopback && $0.index != 0 }?.index ?? loopback
+    let viaLoopback = MatchRoomDiscoveryBroadcastTarget(interfaceName: "fake0", interfaceIndex: loopback,
+                                                        broadcastAddress: "127.0.0.255")
+    let viaElsewhere = MatchRoomDiscoveryBroadcastTarget(interfaceName: "fake1", interfaceIndex: elsewhere,
+                                                        broadcastAddress: "127.0.0.255")
+    func boundIndex() -> UInt32? { owner.withSocket { SocketCompat.boundInterfaceIndex($0) } ?? nil }
+    func reachesPeer() -> Bool {
+        guard var target = SocketCompat.address("127.0.0.1", port: peer.port) else { return false }
+        guard owner.withSocket({ SocketCompat.sendDatagram($0, query, &target) }) == query.count else { return false }
+        return peer.receive() == query
+    }
+    check(boundIndex() == nil && reachesPeer(), "precondition: a fresh query socket on 127.0.0.1 is unpinned and reaches the loopback")
+
+    // 请求没指定网卡：发完必须解除绑定
+    _ = MatchRoomDiscoverySearch.sendBroadcasts(query, to: [viaLoopback], port: peer.port, on: owner, requestedInterface: 0)
+    check(boundIndex() == nil,
+          "after a round of directed broadcasts the query socket is no longer pinned to the last interface (index \(boundIndex() ?? 0))")
+    // 最后一块网卡不是回环（双网卡机器的常态）：留在它上面，连回环单播都发不出去，下一轮的单播查询就此落空
+    _ = MatchRoomDiscoverySearch.sendBroadcasts(query, to: [viaLoopback, viaElsewhere], port: peer.port, on: owner,
+                                                requestedInterface: 0)
+    check(boundIndex() == nil, "the binding is cleared even when the last interface is not the loopback (index \(boundIndex() ?? 0))")
+    check(reachesPeer(), "the same socket still reaches 127.0.0.1 afterwards: unicast hosts keep answering in later rounds")
+    // 请求指定了网卡：发完仍钉在它上面
+    _ = owner.withSocket { SocketCompat.setBoundInterfaceIndex($0, loopback) }
+    _ = MatchRoomDiscoverySearch.sendBroadcasts(query, to: [viaLoopback, viaElsewhere], port: peer.port, on: owner,
+                                                requestedInterface: loopback)
+    check(boundIndex() == loopback, "a search bound to a specific interface is back on it after the round (index \(boundIndex() ?? 0))")
+
+    // 搜索线程每一轮经 sendQueries 发广播，而钉网卡的代码只许出现在 sendBroadcasts 里：
+    // 那样恢复绑定的这一步才不会被绕过。
+    let queries = discoverySourceSlice(from: "private func sendQueries(", to: "public static func sendBroadcasts(")
+    check(queries?.contains("Self.sendBroadcasts(") == true && queries?.contains("setBoundInterfaceIndex") == false,
+          "sendQueries delegates the broadcasts to sendBroadcasts and never pins the socket itself")
+}
 // MARK: - 应答端与查询端：回环上的真实 UDP
 
 func matchRoomDiscoveryLoopbackTests() {
@@ -365,13 +546,13 @@ func matchRoomDiscoveryLoopbackTests() {
         check(false, "the UDP probe binds")
         return
     }
-    var corrupt = MatchRoomDiscoveryPacket.query(nonce: 0x0A0B_0C0D_0E0F_1011, roomCode: code).encoded
+    var corrupt = try! MatchRoomDiscoveryPacket.query(nonce: 0x0A0B_0C0D_0E0F_1011, roomCode: code).encode()
     corrupt[corrupt.count - 1] ^= 0x01
     // （零长度数据报发不出去：sendDatagram 对空数据直接返回，所以这里只有 7 条）
     let hostile = [Data([0x4D]), Data(repeating: 0xFF, count: 200),
                    discoveryRaw(kind: 1, payload: Array("009900".utf8), version: 9), corrupt,
                    discoveryRaw(kind: 7, payload: Array("009900".utf8)),
-                   MatchRoomDiscoveryPacket.response(nonce: 1, roomCode: code, port: 1, hostName: "DS X").encoded,
+                   try! MatchRoomDiscoveryPacket.response(nonce: 1, roomCode: code, port: 1, hostName: "DS X").encode(),
                    discoveryRaw(kind: 1, payload: [0, 0, 0, 0, 0, 0, 0, 1, 0x30, 0x30, 0x39, 0x39, 0x30, 0x61])]
     let before = responderEvents.all.count
     for datagram in hostile {
@@ -397,17 +578,17 @@ func matchRoomDiscoveryLoopbackTests() {
         check(false, "the spaced responder starts: \(error)")
     }
     if let spacedEndpoint {
-        _ = probe.send(MatchRoomDiscoveryPacket.query(nonce: 0x1111_0000_0000_0001, roomCode: code).encoded, to: spacedEndpoint)
-        _ = probe.send(MatchRoomDiscoveryPacket.query(nonce: 0x1111_0000_0000_0002, roomCode: code).encoded, to: spacedEndpoint)
-        check(probe.receive() == MatchRoomDiscoveryPacket.response(nonce: 0x1111_0000_0000_0001, roomCode: code, port: 43_110,
-                                                                   hostName: "DS 零").encoded,
+        _ = probe.send(try! MatchRoomDiscoveryPacket.query(nonce: 0x1111_0000_0000_0001, roomCode: code).encode(), to: spacedEndpoint)
+        _ = probe.send(try! MatchRoomDiscoveryPacket.query(nonce: 0x1111_0000_0000_0002, roomCode: code).encode(), to: spacedEndpoint)
+        check(probe.receive() == (try! MatchRoomDiscoveryPacket.response(nonce: 0x1111_0000_0000_0001, roomCode: code, port: 43_110,
+                                                                   hostName: "DS 零").encode()),
               "the first of two back-to-back queries is answered")
         check(probe.receive() == nil, "the second query from the same source is not answered inside the interval")
         check(spacedEvents.all.contains { if case .rateLimited = $0 { return true }; return false }, "the limiter is recorded")
         Thread.sleep(forTimeInterval: 1.2)
-        _ = probe.send(MatchRoomDiscoveryPacket.query(nonce: 0x1111_0000_0000_0003, roomCode: code).encoded, to: spacedEndpoint)
-        check(probe.receive() == MatchRoomDiscoveryPacket.response(nonce: 0x1111_0000_0000_0003, roomCode: code, port: 43_110,
-                                                                   hostName: "DS 零").encoded,
+        _ = probe.send(try! MatchRoomDiscoveryPacket.query(nonce: 0x1111_0000_0000_0003, roomCode: code).encode(), to: spacedEndpoint)
+        check(probe.receive() == (try! MatchRoomDiscoveryPacket.response(nonce: 0x1111_0000_0000_0003, roomCode: code, port: 43_110,
+                                                                   hostName: "DS 零").encode()),
               "after the interval the source is answered again")
     }
     spaced.stop()
@@ -424,13 +605,13 @@ func matchRoomDiscoveryLoopbackTests() {
     }
     if let cappedEndpoint {
         for nonce in UInt64(0x2222_0000_0000_0001) ... UInt64(0x2222_0000_0000_0004) {
-            _ = probe.send(MatchRoomDiscoveryPacket.query(nonce: nonce, roomCode: code).encoded, to: cappedEndpoint)
+            _ = probe.send(try! MatchRoomDiscoveryPacket.query(nonce: nonce, roomCode: code).encode(), to: cappedEndpoint)
         }
         check(probe.countReplies(limit: 4) == 2, "a host answers at most its per-second cap")
         Thread.sleep(forTimeInterval: 1.2)
-        _ = probe.send(MatchRoomDiscoveryPacket.query(nonce: 0x2222_0000_0000_0005, roomCode: code).encoded, to: cappedEndpoint)
-        check(probe.receive() == MatchRoomDiscoveryPacket.response(nonce: 0x2222_0000_0000_0005, roomCode: code, port: 43_110,
-                                                                   hostName: "DS 零").encoded,
+        _ = probe.send(try! MatchRoomDiscoveryPacket.query(nonce: 0x2222_0000_0000_0005, roomCode: code).encode(), to: cappedEndpoint)
+        check(probe.receive() == (try! MatchRoomDiscoveryPacket.response(nonce: 0x2222_0000_0000_0005, roomCode: code, port: 43_110,
+                                                                   hostName: "DS 零").encode()),
               "the per-second window opens again")
     }
     capped.stop()
