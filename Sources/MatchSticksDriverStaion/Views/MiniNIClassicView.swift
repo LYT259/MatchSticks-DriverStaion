@@ -254,10 +254,9 @@ struct MiniNIClassicView: View {
         model.setMode(mode)
     }
 
-    /// 现在能不能起练习赛（只用来告诉辅助功能这一行点不点得动）：急停未锁存、没有在跑的练习赛或使能、全局停机键可用。
-    private var canStartPractice: Bool {
-        !model.estopEngaged && !practiceRunning && !model.enabled && model.stopGateAllowsEnable
-    }
+    /// 现在能不能起练习赛（只用来告诉辅助功能这一行点不点得动）：与模型的 Practice 门禁同源，
+    /// 未连接 / 远端急停 / 心跳异常 / Timeout 进行中都算。
+    private var canStartPractice: Bool { model.canStartPractice }
 
     private var modeCard: some View {
         ZStack(alignment: .topLeading) {
@@ -278,7 +277,7 @@ struct MiniNIClassicView: View {
                     .accessibilityRespondsToUserInteraction(
                         row.title == "Practice" ? canStartPractice : !(model.enabled || practiceRunning))
                     .help(row.title == "Practice"
-                          ? (canStartPractice ? tr("开始练习赛") : model.globalStopExplanation)
+                          ? (canStartPractice ? tr("开始练习赛") : model.practiceStartRefusal)
                           : row.title)
                     .accessibilityAddTraits(row.active ? .isSelected : [])
                     .overlay(alignment: .bottom) { Rectangle().fill(NICDS.border).frame(height: 1) }

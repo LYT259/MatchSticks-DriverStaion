@@ -55,9 +55,11 @@ func mrcWatchdogEffectiveControlTests() {
     defer { server.stop() }
 
     let recorder = EffectiveControlRecorder()
+    // 看门狗触发即上闩锁：上层在冻结期间（1.6s，由 watchdogTripped 事件驱动）落下 enabled=false，
+    // 心跳 2.5s 恢复之后到 2.7s 明确重新使能之前，hook 不得再看到使能。
     let sink = runScenarioClient(
         heartbeatStale: { t in t > 1.0 && t < 2.5 },
-        intent: { t in (enabled: t > 0.5, estop: false) },
+        intent: { t in (enabled: (t > 0.5 && t < 1.6) || t > 2.7, estop: false) },
         duration: 4.5,
         onClient: { client in
             client.updateConfig {
@@ -71,13 +73,18 @@ func mrcWatchdogEffectiveControlTests() {
     )
 
     let samples = recorder.samples
-    let frozen = samples.filter { $0.at > 1.2 && $0.at < 2.3 }
+    let frozen = samples.filter { $0.at > 1.2 && $0.at < 1.5 }
     check(!frozen.isEmpty && frozen.allSatisfy { $0.rawEnabled && !$0.effectiveEnabled },
           "MRC 看门狗：原始快照仍使能时 tickHook 收到最终失能控制字")
+    let landed = samples.filter { $0.at > 1.7 && $0.at < 2.3 }
+    check(!landed.isEmpty && landed.allSatisfy { !$0.rawEnabled && !$0.effectiveEnabled },
+          "MRC 看门狗：上层落下失能后保持失能")
     check(samples.contains { $0.at < 1.0 && $0.effectiveEnabled },
           "MRC 看门狗：冻结前 hook 看到正常使能")
+    check(!samples.contains { $0.at > 2.5 && $0.at < 2.7 && $0.effectiveEnabled },
+          "MRC 看门狗：心跳恢复本身不会让使能回来")
     check(samples.contains { $0.at > 2.7 && $0.effectiveEnabled },
-          "MRC 看门狗：恢复后 hook 才再次看到使能")
+          "MRC 看门狗：上层明确重新使能后 hook 才再次看到使能")
     check(sink.watchdogTripped >= 1 && sink.watchdogRecovered >= 1,
           "MRC 看门狗：场景真实触发并恢复")
 }
@@ -179,7 +186,10 @@ func sendDisableNowLatchTests() {
     Thread.sleep(forTimeInterval: 0.15)
     let enabledAfterDisable = responder.enabledCount
     let ticksAfterDisable = events.tickCount
-    Thread.sleep(forTimeInterval: 0.25)
+    // 不靠固定延时：负载高时 0.25s 里可能一个 tick 都没跑完，「持续失能」会因为没有样本而误判
+    // （2026-12-06 beta 门禁在负载下挂过这一条）。等闩锁期间真有 tick 跑过，再多留一小段。
+    _ = bindFailureWait(2.0) { events.tickCount > ticksAfterDisable }
+    Thread.sleep(forTimeInterval: 0.1)
     let latchedTicks = Array(events.tickEnabledHistory.dropFirst(ticksAfterDisable))
     check(responder.enabledCount == enabledAfterDisable,
           "sendDisableNow latch：旧 enabled 快照不会在后续 tick 复活")
@@ -188,7 +198,7 @@ func sendDisableNowLatchTests() {
 
     let ticksBeforeFalse = events.tickCount
     snapshot.enabled = false
-    check(bindFailureWait(1.0) { events.tickCount > ticksBeforeFalse },
+    check(bindFailureWaitUpperDisabledObserved(ticksBeforeFalse) { events.tickCount },
           "sendDisableNow latch：控制环观察到上层失能")
     snapshot.enabled = true
     check(bindFailureWait(2.0) { responder.enabledCount > enabledAfterDisable },

@@ -49,7 +49,7 @@ func safetyAcceptancePolishTests(_ check: @MainActor (@autoclosure () -> Bool, S
     practiceDenied.shortcuts.refresh()
     practiceDenied.startPractice()
     check(!practiceDenied.practiceActive, "polish: Secure Event Input refuses to start Practice")
-    check(practiceDenied.dsEvents.last?.text.hasSuffix(tr("拒绝使能：%@", GlobalStopEvidence.secureInputReason)) == true,
+    check(practiceDenied.dsEvents.last?.text.hasSuffix(tr("拒绝开始练习：%@", GlobalStopEvidence.secureInputReason)) == true,
           "polish: Practice logs the same precise refusal shown in the UI")
     check(practiceDenied.dsEvents.last?.text.contains(SafetyGate.globalEstopUnavailableReason) == false,
           "polish: Practice does not log the generic permission reason")

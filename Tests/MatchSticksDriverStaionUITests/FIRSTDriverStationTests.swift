@@ -194,8 +194,10 @@ func firstDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     // 拒绝发生在模型里并记一条日志——所以既查练习没起来，也查日志多了这条拒绝原因（证明点击真的落到了格子上）。
     stage.close()
     // 上面那个模型装的是可用的测试停机键（门开着，点下去就真的起练习赛），所以另起一个停机键不可用的模型来点。
+    // 通信先置为已连接：未连接是更靠前的拒绝原因，下一步单独验。
     let gated = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.firstds-match").defaults,
                         persistenceEnabled: false, globalStopTap: TestStopTap(enabled: false))
+    gated.commState = .connected(host: "127.0.0.1")
     gated.dsEvents = []
     let matchStage = RenderStage(FIRSTDriverStationView(model: gated, flow: DriverStationWindowFlow(), refresh: RobotRefreshFlow()),
                                  width: 1280, height: 200)
@@ -203,6 +205,13 @@ func firstDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     check(!gated.stopGateAllowsEnable && !gated.practiceActive && gated.dsEvents.count == 1
               && gated.dsEvents.last?.text.hasSuffix(gated.globalStopExplanation) == true,
           "the Match tile refuses to start a practice while the global stop gate is not ready, and logs why")
+    // 未连接：日志写的是连接原因，和 Enable 按钮上的说明同一顺序。
+    gated.commState = .idle
+    gated.dsEvents = []
+    matchStage.click(x: 834, y: 189)
+    check(!gated.practiceActive && gated.dsEvents.count == 1
+              && gated.dsEvents.last?.text.hasSuffix(tr("拒绝开始练习：%@", tr("先在「连接」页配置机器人。"))) == true,
+          "the Match tile refuses to start a practice without a robot and logs the connection reason")
     matchStage.close()
 
     // ===== ⑤ 源码守卫 =====
@@ -221,8 +230,19 @@ func firstDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
               mainSource.contains("openPermissions") &&
               mainSource.contains(".help(model.enableActionExplanation)") &&
               mainSource.contains("guard !(practiceRunning || model.enabled) else { return }") &&
-              mainSource.contains(".help(model.stopGateAllowsEnable ? tr(\"开始练习赛\") : model.globalStopExplanation)"),
+              mainSource.contains(".accessibilityRespondsToUserInteraction(model.canStartPractice)") &&
+              mainSource.contains(".help(model.canStartPractice ? tr(\"开始练习赛\") : model.practiceStartRefusal)"),
           "FIRST Enable and Match expose the real refusal, full-length guidance and permission navigation")
+    // 急停与复位：这一页没有鼠标急停键，大红键在锁存时只是状态。页面里不得出现任何复位调用，
+    // 否则点一下就解除锁存；远端急停与本地锁存同样读 E-Stopped。
+    check(!mainSource.contains("model.resetEstop()"),
+          "the FIRST main page never resets the E-Stop latch from a click")
+    check(mainSource.contains("} else if !estopLatched {") &&
+              mainSource.contains(".disabled(!model.enabled && (!readyToEnable || estopLatched))"),
+          "the FIRST big key stays state-only while an E-Stop is latched")
+    check(mainSource.contains("private var estopLatched: Bool { model.estopEngaged || model.remoteEstopReported }") &&
+              mainSource.contains("remoteEstop: model.remoteEstopReported"),
+          "the FIRST state readout merges a remote E-Stop with the local latch")
     check(miniSource.contains("case .firstModern:") &&
               miniSource.contains("FIRSTDriverStationView(model: model, flow: flow, refresh: refresh)"),
           "the FIRST Driver Station style renders the replica view")

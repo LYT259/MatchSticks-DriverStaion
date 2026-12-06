@@ -44,8 +44,9 @@ struct OperationView: View {
                         DSPanel(title: tr("练习赛")) {
                             VStack(alignment: .leading, spacing: 14) {
                                 PracticeDurationCards(model: model)
+                                // 说明与开始按钮的禁用态同源；运行中 / 练习中不挂横幅。
                                 MiniEnableGateNotice(model: model,
-                                    explanation: model.estopEngaged ? model.enableExplanation : model.globalStopExplanation,
+                                    explanation: model.practiceActive || model.enabled ? "" : model.practiceStartRefusal,
                                     openPermissions: openPermissions)
                                 if model.practicePhase != .idle {
                                     // 进度条与剩余文本随显示帧连续推进（同一时钟外推，不随 0.1s tick 跳格）；
@@ -71,8 +72,8 @@ struct OperationView: View {
                                         .keyboardShortcut(.delete, modifiers: [])
                                 } else {
                                     Button(tr("开始练习赛"), systemImage: "play.circle") { model.startPractice() }
-                                        .disabled(model.estopEngaged || !model.stopGateAllowsEnable)
-                                        .help(model.stopGateAllowsEnable ? tr("开始练习赛") : model.globalStopExplanation)
+                                        .disabled(!model.canStartPractice)
+                                        .help(model.canStartPractice ? tr("开始练习赛") : model.practiceStartRefusal)
                                 }
                             }
                         }

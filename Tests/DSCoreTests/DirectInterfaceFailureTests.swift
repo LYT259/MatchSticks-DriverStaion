@@ -28,6 +28,15 @@ func bindFailureWait(_ timeout: Double, _ condition: () -> Bool) -> Bool {
     return condition()
 }
 
+/// 上层落下 enabled=false 后等闩锁真正解除。翻转那一刻可能有一个 tick 在途，它读的是翻转前的
+/// 快照：计数会 +1，但闩锁没解除，用例随后把快照改回 enabled 就会让闩锁永久卡住。
+/// 等满两个完整 tick：在途的那个完成后，下一个 tick 一定读到翻转后的快照。
+/// 只等「计数变了」在 Windows 上偶发失败（2026-12-05 run 47481586551 / 47515904634，
+/// 2026-12-06 run 47614729448，都挂在「之后正常人工使能可恢复发送」）。
+func bindFailureWaitUpperDisabledObserved(_ ticksBeforeFlip: Int, _ tickCount: () -> Int) -> Bool {
+    bindFailureWait(1.0) { tickCount() >= ticksBeforeFlip + 2 }
+}
+
 final class BindFailureSnapshotBox: @unchecked Sendable {
     private let lock = NSLock()
     private var enabledValue: Bool
@@ -343,7 +352,7 @@ func directInterfaceBindFailureSafetyTests() {
 
     let ticksBeforeUpperDisable = events.tickCount
     snapshot.enabled = false
-    check(bindFailureWait(1.0) { events.tickCount > ticksBeforeUpperDisable },
+    check(bindFailureWaitUpperDisabledObserved(ticksBeforeUpperDisable) { events.tickCount },
           "上层实际落 enabled=false 后 latch 解除")
     check(responder.enabledCount == enabledAtFailure, "latch 解除时仍不补发 enabled")
 
@@ -443,7 +452,7 @@ func directInterfaceSilenceDisableLatchTests() {
 
     let ticksBeforeUpperDisable = events.tickCount
     snapshot.enabled = false
-    check(bindFailureWait(1.0) { events.tickCount > ticksBeforeUpperDisable },
+    check(bindFailureWaitUpperDisabledObserved(ticksBeforeUpperDisable) { events.tickCount },
           "上层实际落 enabled=false 后失联 latch 解除")
     check(responder.enabledCount == enabledAtDisable, "失联 latch 解除时仍不补发 enabled")
 

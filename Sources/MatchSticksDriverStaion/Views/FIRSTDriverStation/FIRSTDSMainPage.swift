@@ -293,7 +293,7 @@ struct FIRSTDSMainPage: View {
                 modeTile("Util", active: model.mode == .test && !practiceRunning) { choose(.test) }
                 Button {
                     // 不用 .disabled（会把格子的底色压暗，就不再是官方的灰）：使能或练习赛进行中不点；
-                    // 急停、全局停机键这些由模型自己拦，并把拒绝原因记进日志。
+                    // 急停、全局停机键、未连接这些由模型自己拦，并把拒绝原因记进日志。
                     guard !(practiceRunning || model.enabled) else { return }
                     model.startPractice()
                 } label: {
@@ -301,9 +301,9 @@ struct FIRSTDSMainPage: View {
                         .background(practiceRunning ? FIRSTDS.tileSelected : FIRSTDS.button)
                 }
                 .buttonStyle(.plain)
-                .accessibilityRespondsToUserInteraction(
-                    !model.estopEngaged && !practiceRunning && !model.enabled && model.stopGateAllowsEnable)
-                .help(model.stopGateAllowsEnable ? tr("开始练习赛") : model.globalStopExplanation)
+                // 点不点得动与提示文字跟模型同一道门（未连接 / 远端急停 / 心跳异常 / Timeout 也算）。
+                .accessibilityRespondsToUserInteraction(model.canStartPractice)
+                .help(model.canStartPractice ? tr("开始练习赛") : model.practiceStartRefusal)
             }
         }
         .accessibilityElement(children: .contain)

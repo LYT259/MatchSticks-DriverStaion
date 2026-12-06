@@ -981,26 +981,30 @@ final class DSModel {
         publishVisibleSlotsIfDue()
     }
 
-    /// 线上手柄数组：0…min(5, 最大槽号) 逐槽填充，空洞用中性 JoystickData / 空描述符占位。
+    /// 线上恒为 6 槽：每槽要么是该槽手柄的数据 + 描述符，要么是中性 JoystickData + 空描述符占位。
     /// NI 0x0C、MRC 手柄 tag 与描述符 tag 都按数组顺序对号入座（WPILib JoystickDataCache/TcpCache
     /// 同样按 count 顺序存数组），不占位会把空洞后面的手柄错位到前面的槽号。
+    /// 长度也不随手柄数缩短：控制包没有手柄计数字节，末位手柄拔出后数组若跟着变短，机器人侧那一槽
+    /// 收不到任何 tag，缓存里的旧值会一直留着——拔线后照样显式下发空槽（2026-12-05 安全审计 P1）。
     private var wireJoysticks: (data: [JoystickData], descriptors: [NICodec.JoystickDescriptor]) {
         var data: [JoystickData] = []
         var descriptors: [NICodec.JoystickDescriptor] = []
-        // controlSlots 恒按 slot.index 升序，末位即最大槽号
-        if let last = controlSlots.last?.index {
-            for seat in 0...min(5, last) {
-                if let slot = controlSlots.first(where: { $0.index == seat }) {
-                    data.append(slot.data)
-                    descriptors.append(slot.descriptor)
-                } else {
-                    data.append(JoystickData())
-                    descriptors.append(JoystickSlot.emptyDescriptor(index: seat))
-                }
+        data.reserveCapacity(Self.wireJoystickSlotCount)
+        descriptors.reserveCapacity(Self.wireJoystickSlotCount)
+        for seat in 0..<Self.wireJoystickSlotCount {
+            if let slot = controlSlots.first(where: { $0.index == seat }) {
+                data.append(slot.data)
+                descriptors.append(slot.descriptor)
+            } else {
+                data.append(JoystickData())
+                descriptors.append(JoystickSlot.emptyDescriptor(index: seat))
             }
         }
         return (data, descriptors)
     }
+
+    /// 控制包里的手柄槽数（NI / MRC 协议上限；槽号 0–5）。
+    static let wireJoystickSlotCount = 6
 
     /// 可见手柄值节流发布（≥100ms 一次；结构变化走 publishVisibleSlotsNow 立即发布）
     private func publishVisibleSlotsIfDue() {
@@ -1468,14 +1472,12 @@ final class DSModel {
         practiceEndgameTime = 30
     }
 
+    /// 开始练习走与使能同一道安全门（Practice 的自动使能必须放得行），任何一条不满足都拒绝并写出
+    /// 真实原因——过去未连接 / 远端急停 / 心跳异常时照常进入时序，到自动使能那一步才被静默挡掉。
     func startPractice() {
-        guard !sequencer.phase.isActive, !timeoutActive, !estopEngaged else { return }
-        guard stopGateAllowsEnable else {
-            log(tr("拒绝使能：%@", globalStopExplanation))
-            return
-        }
-        guard practicePreparationIsValid else {
-            log(tr("准备时间须为 0 秒或至少 %d 秒，才能完整播报", Int(PracticeCountdownPlan.minimumStartDelay)))
+        let refusal = practiceStartRefusal
+        guard refusal.isEmpty else {
+            log(tr("拒绝开始练习：%@", refusal))
             return
         }
         practiceAudio.stop()
@@ -1766,6 +1768,10 @@ final class DSModel {
                 }
             }
             pendingResponse = staged
+            // 机器人回传急停：安全位不等遥测节流，当帧处置
+            if staged.status.estop, !robotStatus.estop || enabled || practiceActive {
+                stopForRemoteEstop()
+            }
             publishTelemetryIfDue()
         case .tcpEvent(let e):
             handleTCP(e)
@@ -1813,6 +1819,26 @@ final class DSModel {
             log(tr("自动失能：%@", reason))
         case .log(let line):
             log(line)
+        }
+    }
+
+    /// 机器人回传急停（远端 E-Stop）。安全位不等 100ms 遥测节流：当帧同步失能并中止 Practice，
+    /// 并把 robotStatus.estop 立即发布——remoteEstopReported 门禁零延迟生效。
+    /// 与本地急停同一处置强度，但不锁存本地急停位、不播音效：急停来自机器人，解除也靠机器人。
+    private func stopForRemoteEstop() {
+        let wasRunning = enabled || practiceActive
+        snapshotBox.publishStop(estop: estopEngaged)
+        cancelPracticeForSafetyStop()
+        robotStatus.estop = true
+        if wasRunning {
+            setEnabled(false, soundSource: .automatic, endContext: (.estop, "robot status"))
+        }
+        pollAndPublishSnapshot()
+        // 本地急停被机器人回显时不再重复记录——「E-STOP 触发」那一行已经说明来龙去脉。
+        if wasRunning {
+            log(tr("机器人回传 E-Stop：已当帧失能并中止练习，机器人解除急停前使能保持锁定。"))
+        } else if !estopEngaged {
+            log(tr("机器人回传 E-Stop：机器人解除急停前使能保持锁定。"))
         }
     }
 
@@ -2240,21 +2266,60 @@ final class DSModel {
         sessionRecorder.noteMark(.wake)
     }
 
-    private func installLifecycleObservers() {
+    /// 锁定 / 切换用户 / 熄屏：与睡眠同一处置——界面可能已不在操作员眼前，输出不能保持使能。
+    func handleSessionResignedActive() { disableForLifecycleBoundary() }
+
+    func handleScreensDidSleep() { disableForLifecycleBoundary() }
+
+    func handleScreenLocked() { disableForLifecycleBoundary() }
+
+    /// 会话边界通知表：收到即失能（红线 3）。installLifecycleObservers 按这张表注册；
+    /// 测试据此核对登记项，并直接驱动各处理函数。
+    struct SessionBoundaryObserver {
+        let name: Notification.Name
+        /// true = loginwindow 发出的分布式通知（跨进程）；false = NSWorkspace 通知中心
+        let distributed: Bool
+        let handle: @MainActor (DSModel) -> Void
+    }
+
+    static let sessionBoundaryObservers: [SessionBoundaryObserver] = [
+        SessionBoundaryObserver(name: NSWorkspace.willSleepNotification, distributed: false) {
+            $0.handleWorkspaceWillSleep()
+        },
+        SessionBoundaryObserver(name: NSWorkspace.sessionDidResignActiveNotification, distributed: false) {
+            $0.handleSessionResignedActive()
+        },
+        SessionBoundaryObserver(name: NSWorkspace.screensDidSleepNotification, distributed: false) {
+            $0.handleScreensDidSleep()
+        },
+        SessionBoundaryObserver(name: Notification.Name("com.apple.screenIsLocked"), distributed: true) {
+            $0.handleScreenLocked()
+        },
+    ]
+
+    /// 内部可见：通知路径的行为回归直接调用它注册观察者（测试从不调用 start()）。
+    func installLifecycleObservers() {
         guard sessionObservers.isEmpty else { return }
         let workspace = NSWorkspace.shared.notificationCenter
-        sessionObservers = [
-            NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
-                                                   object: nil, queue: .main) { [weak self] _ in
+        let distributed = DistributedNotificationCenter.default()
+        var observers = [NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.handleAppWillTerminate() }
-            },
-            workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.handleWorkspaceWillSleep() }
-            },
-            workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.handleWorkspaceDidWake() }
-            },
-        ]
+            }]
+        for boundary in Self.sessionBoundaryObservers {
+            let center: NotificationCenter = boundary.distributed ? distributed : workspace
+            observers.append(center.addObserver(forName: boundary.name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    boundary.handle(self)
+                }
+            })
+        }
+        // 唤醒只记标记，不改变输出（睡眠时已经失能，醒来不会自动恢复）
+        observers.append(workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleWorkspaceDidWake() }
+        })
+        sessionObservers = observers
     }
 
     /// 诊断记录启动：建目录、补上次异常退出的标记、清理过期文件并接控制环探针，

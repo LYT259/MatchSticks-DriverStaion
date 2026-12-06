@@ -944,14 +944,16 @@ func watchdogScenario() {
     Thread.sleep(forTimeInterval: 0.05)
     let sink = runScenarioClient(
         heartbeatStale: { t in t > 1.0 && t < 2.5 }, // 1.0–2.5s 模拟主线程冻结
-        intent: { t in (enabled: t > 0.5, estop: false) }, // 使能意图全程保持
+        // 上层在冻结期间落下失能（真实应用由 watchdogTripped 事件驱动），3.0s 明确重新使能：
+        // 看门狗触发后使能不会随心跳恢复自动回来
+        intent: { t in (enabled: (t > 0.5 && t < 1.6) || t > 3.0, estop: false) },
         duration: 4.5
     )
     server.stop()
     sink.lock.lock(); defer { sink.lock.unlock() }
     check(sink.watchdogTripped >= 1, "watchdog 场景：触发冻结事件")
     check(sink.watchdogRecovered >= 1, "watchdog 场景：恢复事件")
-    check(server.enabledEchoCount > 0, "watchdog 场景：冻结前/后使能正常发送（\(server.enabledEchoCount) 包）")
+    check(server.enabledEchoCount > 0, "watchdog 场景：冻结前 / 明确重新使能后使能正常发送（\(server.enabledEchoCount) 包）")
     check(server.disabledEchoCount > 0, "watchdog 场景：冻结窗口内使能被压制为失能（\(server.disabledEchoCount) 包）")
 }
 

@@ -345,6 +345,24 @@ extension DSModel {
     /// 按钮可用性与 DSModel / SafetyGate 共用此状态，快捷键和 Practice 自动使能同样受门禁约束。
     var remoteEstopReported: Bool { commConnected && robotStatus.estop }
 
+    /// 开始练习的门禁说明：能开始时为空；否则是与 Enable 同一道安全门的真实原因
+    /// （未连接 / 远端急停 / 本地急停 / 心跳异常 / 急停监听未就绪 / 运行中），
+    /// 外加 Practice 进行中、Timeout 进行中、准备时间不合法。
+    var practiceStartRefusal: String {
+        if practiceActive { return tr("Practice 进行中") }
+        if timeoutActive { return tr("Timeout 进行中") }
+        if estopEngaged || remoteEstopReported || !commConnected || !watchdogHealthy || !stopGateAllowsEnable || enabled {
+            return enableExplanation
+        }
+        guard practicePreparationIsValid else {
+            return tr("准备时间须为 0 秒或至少 %d 秒，才能完整播报", Int(PracticeCountdownPlan.minimumStartDelay))
+        }
+        return ""
+    }
+
+    /// 此刻能否开始练习；按钮禁用态、提示文字与 startPractice() 的拒绝日志都读它。
+    var canStartPractice: Bool { practiceStartRefusal.isEmpty }
+
     var uiConnectionEditingLocked: Bool {
         enabled || (commConnected && robotStatus.enabled) || practiceActive
     }

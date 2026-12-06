@@ -19,6 +19,7 @@ func practiceProgressTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     let stalled = DSModel(settingsDefaults: suite, persistenceEnabled: false, globalStopTap: TestStopTap())
     stalled.practiceStartDelay = 5
     stalled.practiceCountdownSpeech = CountdownSpeechSpy()
+    stalled.commState = .connected(host: "127.0.0.1")
     stalled.startPractice()
     check(stalled.practicePhase == .delayBeforeAuto, "练习从开始等待进入")
     Thread.sleep(forTimeInterval: 5.2)   // 模拟主线程被阻塞（拖窗口/菜单期间的同步工作）
@@ -40,6 +41,7 @@ func practiceProgressTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     model.practiceDelayTime = 3
     model.practiceTeleopTime = 135
     model.practiceCountdownSpeech = CountdownSpeechSpy()
+    model.commState = .connected(host: "127.0.0.1")
     model.startPractice()
     check(model.practicePhase == .delayBeforeAuto && model.practiceRemaining == 5, "开始练习：进入开始等待，剩余 5")
     let start = model.practiceDisplay(at: now)
@@ -101,6 +103,7 @@ func practiceProgressTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     hardened.practiceDelayTime = 3
     hardened.practiceTeleopTime = 135
     hardened.practiceCountdownSpeech = CountdownSpeechSpy()
+    hardened.commState = .connected(host: "127.0.0.1")
     hardened.startPractice()
     check(hardened.practicePhase == .autonomous && hardened.practiceRemaining == 15, "0 秒开始等待直接进入 Auto")
     for bad in [Double.nan, .infinity, -.infinity] {
@@ -123,6 +126,7 @@ func practiceProgressTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     badStart.practiceClock = { startClock }
     badStart.practiceStartDelay = 0
     badStart.practiceCountdownSpeech = CountdownSpeechSpy()
+    badStart.commState = .connected(host: "127.0.0.1")
     badStart.startPractice()
     startClock = 2_000
     badStart.practiceTick()
@@ -157,6 +161,7 @@ private func hostedPracticeFrameTests(
     model.soundsEnabled = false
     model.enableDisableSoundsEnabled = false
     model.practiceCountdownSpeech = CountdownSpeechSpy()
+    model.commState = .connected(host: "127.0.0.1")
 
     let width = 1_200
     let height = 360

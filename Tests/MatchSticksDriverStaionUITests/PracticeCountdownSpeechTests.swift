@@ -53,6 +53,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
         let spy = CountdownSpeechSpy()
         model.practiceCountdownSpeech = spy
         model.practiceStartDelay = TimeInterval(invalid)
+        model.commState = .connected(host: "127.0.0.1")
         model.startPractice()
         check(model.practiceStartDelay == PracticeCountdownPlan.minimumStartDelay && spy.cues == [.driversBehindLine],
               "\(invalid) 秒自动归一到 5 秒并完整播报")
@@ -80,6 +81,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
         model.practiceClock = { now }
         model.languageMode = language
         model.practiceStartDelay = 5
+        model.commState = .connected(host: "127.0.0.1")
         model.startPractice()
         check(spy.cues == [.driversBehindLine], "\(language.rawValue): 开始先说英文开头句")
         now += 2.1
@@ -105,6 +107,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
     partialCatchUp.practiceCountdownSpeech = partialCatchUpSpy
     partialCatchUp.practiceClock = { partialCatchUpNow }
     partialCatchUp.practiceStartDelay = 5
+    partialCatchUp.commState = .connected(host: "127.0.0.1")
     partialCatchUp.startPractice()
     partialCatchUpNow = 3.1
     partialCatchUp.practiceTick()
@@ -125,6 +128,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
     seven.practiceCountdownSpeech = sevenSpy
     seven.practiceClock = { sevenNow }
     seven.practiceStartDelay = 7
+    seven.commState = .connected(host: "127.0.0.1")
     seven.startPractice()
     sevenNow = 2.1
     seven.practiceTick()
@@ -141,6 +145,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
     let immediateSpy = CountdownSpeechSpy()
     immediate.practiceCountdownSpeech = immediateSpy
     immediate.practiceStartDelay = 0
+    immediate.commState = .connected(host: "127.0.0.1")
     immediate.startPractice()
     check(immediateSpy.cues == [.go], "0 秒只说 go，不说准备句")
     immediate.aStop()
@@ -150,6 +155,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
     muted.practiceCountdownSpeech = mutedSpy
     muted.soundsEnabled = false
     muted.practiceStartDelay = 5
+    muted.commState = .connected(host: "127.0.0.1")
     muted.startPractice()
     check(mutedSpy.cues.isEmpty, "从开始就静音时不播放倒数")
 
@@ -157,6 +163,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
     let stoppedSpy = CountdownSpeechSpy()
     stopped.practiceCountdownSpeech = stoppedSpy
     stopped.practiceStartDelay = 5
+    stopped.commState = .connected(host: "127.0.0.1")
     stopped.startPractice()
     stopped.aStop()
     check(stoppedSpy.stopCount == 1, "A-Stop 立即停止当前录音")

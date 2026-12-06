@@ -122,8 +122,8 @@ func webuiLanguageTests() {
 
     let (env, dir) = makeWebUITempEnv()
     defer { try? FileManager.default.removeItem(at: dir) }
-    let en = WebUIServer.route(method: "GET", target: "/index.html?lang=en", body: Data(), env: env)
+    let en = WebUIServer.route(method: "GET", target: "/index.html?lang=en", headers: ["Host": "127.0.0.1:6768"], body: Data(), env: env)
     check(String(data: en.body, encoding: .utf8)?.contains("Local debugging and support page") == true, "route ?lang=en 返回英文首页")
-    let zh = WebUIServer.route(method: "GET", target: "/?lang=zh", body: Data(), env: env)
+    let zh = WebUIServer.route(method: "GET", target: "/?lang=zh", headers: ["Host": "127.0.0.1:6768"], body: Data(), env: env)
     check(String(data: zh.body, encoding: .utf8)?.contains("本机调试与支持页") == true, "route ?lang=zh 返回中文首页")
 }
