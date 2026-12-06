@@ -57,7 +57,7 @@ int32_t   ds_core_push_joysticks(ds_core *core, const char *json);
  * disables, aborts Practice and refuses enabling until the heartbeats return. */
 int32_t   ds_core_heartbeat(ds_core *core);
 
-/* --- Shell safety parity (ADR-0020) ------------------------------------------------------------- */
+/* --- Shell safety parity (ADR-0021) ------------------------------------------------------------- */
 
 /* Global stop listener state reported by the shell (values: CoreBridge.GlobalStopState).
  * 0 ready, 1 permissionRequired, 2 listenerUnavailable, 3 secureInput, 4 notSupported, 5 notReported.

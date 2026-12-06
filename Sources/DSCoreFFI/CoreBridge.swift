@@ -5,7 +5,7 @@
 // - 输入：UI 写「控制意图」（使能 / 急停锁存 / 模式 / 联盟）与手柄快照（JSON），DSClient 每个控制周期
 //   通过 snapshotProvider 读取。
 // - 输出：DSClient 的 Event 在桥接层累积成状态对象；Rust 以 50 Hz 轮询 pollJSON 取走 JSON 字符串。
-// - 安全对等（ADR-0020）：本层是 Tauri 壳唯一的使能路径，原生 App 里由 DSModel 承担的门禁与锁在这里
+// - 安全对等（ADR-0021）：本层是 Tauri 壳唯一的使能路径，原生 App 里由 DSModel 承担的门禁与锁在这里
 //   后端强制，不依赖前端按钮的禁用态：
 //   • 使能门禁 = DSCore SafetyGate 的全量状态（未连接 / 急停锁存 / 看门狗异常 / 全局停机未就绪 /
 //     机器人回传急停），与 SafetyGate.evaluateEnable 同真值表、同优先级；
@@ -138,7 +138,7 @@ public final class CoreBridge: @unchecked Sendable {
         public var events: [Event] = []
         public var logs: [String] = []
         public var logSeq: UInt64 = 0
-        // 安全对等状态（ADR-0020）。enableRefusal / canEnable 是门禁的实时判定：
+        // 安全对等状态（ADR-0021）。enableRefusal / canEnable 是门禁的实时判定：
         // 前端的按钮可用性应读它们，而不是在本地按 connected / estop / watchdog 另算一套。
         public var remoteEstopReported = false
         public var watchdogHealthy = true

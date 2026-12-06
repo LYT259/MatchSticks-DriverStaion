@@ -1,4 +1,4 @@
-//! 全局停机键的只读监听（ADR-0020）：应用未聚焦时的 Space / Enter / Backspace。
+//! 全局停机键的只读监听（ADR-0021）：应用未聚焦时的 Space / Enter / Backspace。
 //!
 //! 红线：不注册系统热键——`RegisterHotKey` / `tauri-plugin-global-shortcut` 会全局吞掉空格和回车。
 //! 这里只做只读观察：事件原样放行，空闲时桥接层自己会忽略「别的应用里的停机键」。

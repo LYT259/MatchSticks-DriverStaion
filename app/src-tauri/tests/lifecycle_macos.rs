@@ -1,4 +1,4 @@
-//! macOS 生命周期观察者的端到端用例（ADR-0020），自带 main 而不用 libtest。
+//! macOS 生命周期观察者的端到端用例（ADR-0021），自带 main 而不用 libtest。
 //!
 //! 原因：NSWorkspace / 分布式通知中心的观察者必须注册在主线程、主运行循环必须在转——这正是 Tauri 应用里
 //! `lifecycle::install` 在 setup（主线程）被调用的情形；libtest 把用例放在工作线程上，分布式通知不会投递。

@@ -1,6 +1,6 @@
 //! MatchSticks Driver Station — Tauri shell over the DSCore Swift protocol core (ADR-0010).
 //!
-//! 安全对等（ADR-0020）：壳层把原生 App 的安全基线补齐——主窗口带桥接脚本（UI 线程心跳 + 前台停机键）、
+//! 安全对等（ADR-0021）：壳层把原生 App 的安全基线补齐——主窗口带桥接脚本（UI 线程心跳 + 前台停机键）、
 //! 全局停机键只读监听并如实上报就绪状态、生命周期边界失能、严格 CSP。门禁与锁本身在 Swift 的
 //! CoreBridge 后端强制，壳层只负责把真实状态报上去。
 pub mod core;

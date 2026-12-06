@@ -20,7 +20,7 @@ serde_json = "1"
 gilrs = "0.11"
 libc = "0.2"
 
-# 平台相关的安全对等依赖（ADR-0020 逐项给出许可与取舍）。windows-sys 与 zbus 本来就在 Cargo.lock 里（Tauri 在对应平台上的
+# 平台相关的安全对等依赖（ADR-0021 逐项给出许可与取舍）。windows-sys 与 zbus 本来就在 Cargo.lock 里（Tauri 在对应平台上的
 # 传递依赖），这里只是提升为直接依赖；x11rb 及其 4 个依赖是本次新增的传递代码（许可均为 MIT OR Apache-2.0 / Apache-2.0 / ISC）。
 [target.'cfg(target_os = "windows")'.dependencies]
 # MIT OR Apache-2.0：Windows API 的类型化声明（低级键盘钩子、窗口子类化、会话通知）。

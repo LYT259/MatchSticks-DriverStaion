@@ -1,4 +1,4 @@
-//! Tauri 壳的平台胶水回归（ADR-0020）：FFI 常量与桥接层对齐、键码映射、Windows 消息分类、
+//! Tauri 壳的平台胶水回归（ADR-0021）：FFI 常量与桥接层对齐、键码映射、Windows 消息分类、
 //! Rust ↔ Swift 的新 C ABI 入口往返、macOS 生命周期观察者真的会被系统通知触发。
 //!
 //! 需要 `swift build --product DSCoreFFI` 已在 `<repo>/.build/<debug|release>` 生成动态库

@@ -122,7 +122,7 @@ public func ds_core_free_string(_ s: UnsafeMutablePointer<CChar>?) {
     free(s)
 }
 
-// MARK: 安全对等（ADR-0020）。状态枚举的 rawValue 见 CoreBridge；未知取值返回 -2。
+// MARK: 安全对等（ADR-0021）。状态枚举的 rawValue 见 CoreBridge；未知取值返回 -2。
 
 /// 壳层上报全局停机监听状态（CoreBridge.GlobalStopState）。
 @_cdecl("ds_core_set_global_stop_state")

@@ -1,5 +1,5 @@
 #!/bin/bash
-# scripts/test-tauri-shell.sh — Tauri 壳安全对等（ADR-0020）的回归入口
+# scripts/test-tauri-shell.sh — Tauri 壳安全对等（ADR-0021）的回归入口
 #
 # 三层，由外到内都是「后端强制、壳层不代劳」的断言：
 #   ① Rust：cargo test —— 结构守卫（泵线程不代打心跳、UI 线程的戳默认开启、严格 CSP、冒烟只许回环、
@@ -14,7 +14,7 @@
 #      MDS_SMOKE=robot  本脚本自己起一份 MatchSticksDriverStaionSim：使能真的到达机器人、使能后运行态
 #                       配置锁与维护锁被后端拒绝、看门狗触发后机器人端看到失能、全局空格经 C ABI 锁存
 #                       E-Stop 且重复的急停意图不会把它清掉。
-# 不覆盖：界面本身（全项目 UI 由 Antigravity 负责；状态字段如何展示见 ADR-0020 的交接清单）、
+# 不覆盖：界面本身（全项目 UI 由 Antigravity 负责；状态字段如何展示见 ADR-0021 的交接清单）、
 #        Windows / Linux 上的全局停机监听与生命周期监视（只在对应平台的真实机器上可验）。
 #
 # 用法：scripts/test-tauri-shell.sh [--no-smoke]

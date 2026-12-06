@@ -1,4 +1,4 @@
-// shell_bridge.js — Rust 壳注入 webview 的初始化脚本（ADR-0020）。
+// shell_bridge.js — Rust 壳注入 webview 的初始化脚本（ADR-0021）。
 //
 // 不含任何界面，只做 UI 线程与壳层安全命令之间的桥：
 // 1) 心跳：壳层的状态泵每 20ms 在 UI 线程上调用一次 window.__MDS_UI_BEAT__(state)，它经 Tauri 命令

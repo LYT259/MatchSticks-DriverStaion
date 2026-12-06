@@ -1,4 +1,4 @@
-//! 生命周期边界监视（ADR-0020）：睡眠 / 熄屏 / 锁屏 / 切换用户 → `ds_core_lifecycle_disable`
+//! 生命周期边界监视（ADR-0021）：睡眠 / 熄屏 / 锁屏 / 切换用户 → `ds_core_lifecycle_disable`
 //! （失能、中止 Practice、手柄归零、补发失能帧）。
 //!
 //! 退出（`RunEvent::ExitRequested` / `Exit`）与关窗（`WindowEvent::CloseRequested` / `Destroyed`）在 lib.rs 里接。

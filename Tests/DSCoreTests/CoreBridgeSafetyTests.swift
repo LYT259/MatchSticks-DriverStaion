@@ -1,4 +1,4 @@
-// CoreBridgeSafetyTests — Tauri 壳安全对等（ADR-0020）：CoreBridge 后端强制的门禁、锁与停机路径。
+// CoreBridgeSafetyTests — Tauri 壳安全对等（ADR-0021）：CoreBridge 后端强制的门禁、锁与停机路径。
 //
 // 针对的是「前端按钮 disabled」之外的那一层：前端被绕过、卡死或发来矛盾意图时，CoreBridge 仍须
 // 拒绝使能、当帧失能、中止 Practice 并补发失能帧。纯逻辑用例不起控制环（直接喂 DSClient.Event）；

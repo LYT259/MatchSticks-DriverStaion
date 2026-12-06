@@ -1,7 +1,7 @@
 //! Tauri commands + the 50 Hz pump: gamepads → core (joystick JSON), status JSON → `core://status` event for
 //! the frontend, and the liveness poke on the UI thread.
 //!
-//! 心跳（ADR-0020）：本文件里唯一碰 `Core::heartbeat` 的是 `core_heartbeat` 命令，它只由 webview 的 UI 线程
+//! 心跳（ADR-0021）：本文件里唯一碰 `Core::heartbeat` 的是 `core_heartbeat` 命令，它只由 webview 的 UI 线程
 //! 经 IPC 调用（壳层注入的 shell_bridge.js）。泵线程自己不打心跳，只是每 20ms 让 UI 线程执行一次
 //! `window.__MDS_UI_BEAT__(state)`：UI 线程还活着才会执行、才会打点；卡住则心跳停发，桥接层看门狗
 //! 触发并失能。
@@ -418,7 +418,7 @@ pub fn spawn_smoke(app: AppHandle) {
 ///
 /// 正常运行路径（泵线程戳 UI 线程，没有别人打点），不连机器人（回环探针豁免）。依次把主窗口置于各种状态，
 /// 每种状态采样 3 秒，打印看门狗触发的样本数，以及窗口当时真实的可见 / 关键 / 应用活跃状态。末尾的阳性对照让泵
-/// 停止戳，看门狗必须触发——每份日志都自证这套量具是灵的。结果写进 ADR-0020 的已知边界；任何人都可以在自己的
+/// 停止戳，看门狗必须触发——每份日志都自证这套量具是灵的。结果写进 ADR-0021 的已知边界；任何人都可以在自己的
 /// 机器上重跑。某种状态下 `tripped` 不是 0，就说明那种状态下前端心跳会停、机器人会被失能。
 ///
 /// 「应用不在前台」用的是系统自然产生的状态：从终端直接启动时应用不会被激活（基线打印 `app active=false`）。

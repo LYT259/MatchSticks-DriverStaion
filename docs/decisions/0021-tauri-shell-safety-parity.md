@@ -1,10 +1,10 @@
-# ADR-0020：Tauri 壳安全对等（后端强制、壳层只观察、UI 线程心跳）
+# ADR-0021：Tauri 壳安全对等（后端强制、壳层只观察、UI 线程心跳）
 
 - 状态：已接受（Accepted）
 - 日期：2026-12-06
 - 关系：把 [ADR-0014](0014-global-stop-shortcuts.md)、[ADR-0015](0015-effective-control-safety-contract.md)、[ADR-0016](0016-auto-sim-loopback-and-probe-session.md)、[ADR-0018](0018-explicit-empty-slots-remote-estop-and-practice-gate.md) 在原生 macOS 应用上落地的安全基线扩展到 `Sources/DSCoreFFI` 与 `app/src-tauri`（Tauri 壳，ADR-0010）。不放宽任何门禁。
 - 范围约束：全项目界面只由 Antigravity 修改。本决策不改 `app/web/` 与任何 SwiftUI 视图；界面要做的事列在「对界面的要求」里交接。
-- 编号核查：新建前检查 `docs/decisions/`，`beta` 已有 `0017`、`0018`、`0019`，本条取 `0020`。
+- 编号核查：新建时 `beta` 上是 `0017`–`0019`，最初取 `0020`。合入前同一天的 PR #141（联机房间传输层与局域网发现）先合入并占用了 `0020`，本条随之改为 `0021`，全部分支引用同步更新。
 
 ## 背景
 
