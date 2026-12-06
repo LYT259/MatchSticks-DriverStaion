@@ -1,0 +1,655 @@
+// app/web/tests/safety-parity.test.mjs — Tauri 前端安全对等（ADR-0021 界面交接 7 项）回归测试。
+//
+// 使用 Node 自带 node:test 与 app 已有依赖（esbuild + react + react-dom/server），不新增任何第三方包。
+// 真实编译并渲染 app/web/src 里的 status.ts / reference.ts / SafetyBar / StatusBar / PermissionsPage /
+// OperationPage / SetupPage / JoysticksPage，并通过自定义 JSX 包装直接抓取真实 button 的 onClick 回调，
+// 断言点击后向 Tauri IPC（@tauri-apps/api/core::invoke）发出的命令与参数。
+//
+// 运行：node --test app/web/tests/safety-parity.test.mjs
+import test from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const APP_DIR = path.resolve(__dirname, "..", "..");
+const WEB_SRC = path.join(APP_DIR, "web", "src");
+const NODE_MODULES = path.join(APP_DIR, "node_modules");
+
+// 为 reference.ts / hooks.ts 提供最小非浏览器宿主环境（不进入 reference 模式）
+if (typeof globalThis.window === "undefined") {
+  globalThis.window = {
+    location: { search: "" },
+    setInterval: () => 0,
+    clearInterval: () => {},
+  };
+}
+
+const REQUIRE_RENDER = process.env.MDS_REQUIRE_WEB_RENDER_TESTS === "1";
+const HAS_NODE_MODULES = existsSync(path.join(NODE_MODULES, "esbuild")) && existsSync(path.join(NODE_MODULES, "react-dom", "server.node.js"));
+
+if (REQUIRE_RENDER && !HAS_NODE_MODULES) {
+  throw new Error("MDS_REQUIRE_WEB_RENDER_TESTS=1 但缺少 app/node_modules（请先在 app/ 执行 npm ci）");
+}
+
+/** 构造一份带全量 ADR-0021 字段的 CoreStatus（默认安全、已连接且就绪，按用例覆写）。 */
+function makeStatus(overrides = {}) {
+  return {
+    team: 1234,
+    commState: "connected",
+    host: "10.12.34.2",
+    enabled: false,
+    estopLatched: false,
+    mode: 0,
+    alliance: 0,
+    enableRefused: null,
+    watchdogTripped: false,
+    autoDisabledReason: null,
+    lossPercent: 0,
+    rttMillis: 2,
+    txCount: 50,
+    rxCount: 50,
+    batteryVoltage: 12.4,
+    ramUsedBytes: null,
+    ramTotalBytes: null,
+    diskFreeBytes: null,
+    watchdogFed: true,
+    cpuCores: [],
+    canUtilizationPercent: 0,
+    canBusOffCount: 0,
+    canTxFullCount: 0,
+    robot: { hasRobotCode: true, isRoboRIO: true, teleopMode: true, disabled: true, enabled: false, estop: false },
+    opModes: [],
+    joystickCount: 0,
+    practice: { active: false, phase: "idle", phaseName: "", remaining: 0, progress: 0 },
+    events: [],
+    logs: [],
+    logSeq: 0,
+    // ADR-0021 新增字段
+    remoteEstopReported: false,
+    watchdogHealthy: true,
+    globalStopReady: true,
+    globalStopState: "ready",
+    stopGateExempt: false,
+    probeSession: false,
+    canEnable: true,
+    enableRefusal: null,
+    canStartPractice: true,
+    practiceRefusal: null,
+    configLocked: false,
+    lifecycleMonitor: "active",
+    heartbeatAgeMillis: 15,
+    ...overrides,
+  };
+}
+
+/**
+ * 加载真实前端模块并在内存中打成一个 ESM 测试包：
+ * - 拦下 @tauri-apps/api/core 的 invoke 记录所有命令调用
+ * - 替换 Symbol 与静态资源（CSS / PNG），保留真实组件、状态派生、多语言与 React 渲染
+ * - 通过虚拟 jsx-runtime 收集每次 renderToStaticMarkup 中每个 data-testid 元素的真实 props（含 onClick）
+ */
+async function loadFrontendHarness() {
+  const esbuild = await import(pathToFileURL(path.join(NODE_MODULES, "esbuild", "lib", "main.js")).href);
+  const react = (await import(pathToFileURL(path.join(NODE_MODULES, "react", "index.js")).href)).default;
+  const reactJsxRuntime = (await import(pathToFileURL(path.join(NODE_MODULES, "react", "jsx-runtime.js")).href)).default;
+  const reactDomServer = (await import(pathToFileURL(path.join(NODE_MODULES, "react-dom", "server.node.js")).href)).default;
+
+  const invokeCalls = [];
+  let recordedElements = new Map();
+
+  globalThis.__MDS_TEST_HOST__ = {
+    react,
+    jsxRuntime: {
+      Fragment: reactJsxRuntime.Fragment,
+      jsx(type, props, key) {
+        if (props && typeof props["data-testid"] === "string") {
+          recordedElements.set(props["data-testid"], { type, props });
+        }
+        return reactJsxRuntime.jsx(type, props, key);
+      },
+      jsxs(type, props, key) {
+        if (props && typeof props["data-testid"] === "string") {
+          recordedElements.set(props["data-testid"], { type, props });
+        }
+        return reactJsxRuntime.jsxs(type, props, key);
+      },
+    },
+    invoke(command, args) {
+      invokeCalls.push({ command, args });
+      return Promise.resolve(0);
+    },
+    listen() {
+      return Promise.resolve(() => {});
+    },
+  };
+
+  const entrySource = `
+    export { core } from "./core";
+    export { idleStatus } from "./hooks";
+    export { derive } from "./status";
+    export { forceLanguage, t, hasCJK } from "./i18n";
+    export { referenceStatus } from "./reference";
+    export { SafetyBar } from "./shell/SafetyBar";
+    export { StatusBar } from "./shell/StatusBar";
+    export { PermissionsPage } from "./pages/PermissionsPage";
+    export { OperationPage } from "./pages/OperationPage";
+    export { SetupPage } from "./pages/SetupPage";
+    export { JoysticksPage } from "./pages/JoysticksPage";
+  `;
+
+  const result = await esbuild.build({
+    stdin: { contents: entrySource, resolveDir: WEB_SRC, loader: "tsx" },
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "node",
+    jsx: "automatic",
+    jsxImportSource: "__mds_test_jsx__",
+    plugins: [
+      {
+        name: "mds-test-stubs",
+        setup(build) {
+          build.onResolve({ filter: /^react$/ }, () => ({ path: "react", namespace: "mds-stub" }));
+          build.onResolve({ filter: /^__mds_test_jsx__\/jsx-runtime$/ }, () => ({ path: "jsx-runtime", namespace: "mds-stub" }));
+          build.onResolve({ filter: /^@tauri-apps\/api\/core$/ }, () => ({ path: "tauri-core", namespace: "mds-stub" }));
+          build.onResolve({ filter: /^@tauri-apps\/api\/event$/ }, () => ({ path: "tauri-event", namespace: "mds-stub" }));
+          build.onResolve({ filter: /^@tauri-apps\/api\/window$/ }, () => ({ path: "tauri-window", namespace: "mds-stub" }));
+          build.onResolve({ filter: /\/symbols\/Symbol(\.tsx)?$/ }, () => ({ path: "symbol", namespace: "mds-stub" }));
+          build.onResolve({ filter: /\.(css|png|jpg|svg)$/ }, (args) => ({ path: args.path, namespace: "mds-asset" }));
+
+          build.onLoad({ filter: /.*/, namespace: "mds-stub" }, (args) => {
+            if (args.path === "react") {
+              return {
+                contents: `
+                  const R = globalThis.__MDS_TEST_HOST__.react;
+                  export default R;
+                  export const useState = R.useState;
+                  export const useEffect = R.useEffect;
+                  export const useRef = R.useRef;
+                  export const useCallback = R.useCallback;
+                  export const useMemo = R.useMemo;
+                  export const Fragment = R.Fragment;
+                `,
+                loader: "js",
+              };
+            }
+            if (args.path === "jsx-runtime") {
+              return {
+                contents: `
+                  const J = globalThis.__MDS_TEST_HOST__.jsxRuntime;
+                  export const Fragment = J.Fragment;
+                  export const jsx = J.jsx;
+                  export const jsxs = J.jsxs;
+                `,
+                loader: "js",
+              };
+            }
+            if (args.path === "tauri-core") {
+              return { contents: `export const invoke = (...a) => globalThis.__MDS_TEST_HOST__.invoke(...a);`, loader: "js" };
+            }
+            if (args.path === "tauri-event") {
+              return { contents: `export const listen = (...a) => globalThis.__MDS_TEST_HOST__.listen(...a);`, loader: "js" };
+            }
+            if (args.path === "tauri-window") {
+              return { contents: `export const getCurrentWindow = () => ({ setTheme: () => Promise.resolve() });`, loader: "js" };
+            }
+            if (args.path === "symbol") {
+              return {
+                contents: `
+                  import { jsx } from "__mds_test_jsx__/jsx-runtime";
+                  export function Symbol({ name }) { return jsx("span", { "data-symbol": name }); }
+                `,
+                loader: "js",
+              };
+            }
+            return { contents: "", loader: "js" };
+          });
+          build.onLoad({ filter: /.*/, namespace: "mds-asset" }, () => ({ contents: `export default "";`, loader: "js" }));
+        },
+      },
+    ],
+  });
+
+  const code = result.outputFiles[0].text;
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`);
+
+  function render(Component, props, lang = "zh") {
+    mod.forceLanguage(lang);
+    invokeCalls.length = 0;
+    recordedElements = new Map();
+    const html = reactDomServer.renderToStaticMarkup(react.createElement(Component, props));
+    return {
+      html,
+      byTestId: recordedElements,
+      calls: invokeCalls,
+    };
+  }
+
+  return { mod, render, invokeCalls };
+}
+
+// MARK: 源码与命令契约（不依赖 node_modules 也可运行）
+
+test("契约：core.ts 暴露 core_trigger_disable 与 core_request_listen_access 以及全部 ADR-0021 状态字段", () => {
+  const src = readFileSync(path.join(WEB_SRC, "core.ts"), "utf8");
+  assert.match(src, /core_trigger_disable/, "core.ts 必须暴露调用 core_trigger_disable 的方法");
+  assert.match(src, /core_request_listen_access/, "core.ts 必须暴露调用 core_request_listen_access 的方法");
+  for (const field of [
+    "remoteEstopReported",
+    "watchdogHealthy",
+    "globalStopReady",
+    "globalStopState",
+    "stopGateExempt",
+    "probeSession",
+    "canEnable",
+    "enableRefusal",
+    "canStartPractice",
+    "practiceRefusal",
+    "configLocked",
+    "lifecycleMonitor",
+    "heartbeatAgeMillis",
+  ]) {
+    assert.ok(src.includes(field), `CoreStatus 缺少后端字段 ${field}`);
+  }
+});
+
+test("契约：PermissionsPage 移除过时的「暂无后台全局快捷键」文案，JoysticksPage 不展示未接通的 F1 提示", () => {
+  const permSrc = readFileSync(path.join(WEB_SRC, "pages", "PermissionsPage.tsx"), "utf8");
+  for (const obsolete of [
+    "当前尚未提供后台全局快捷键",
+    "There are no global background shortcuts yet",
+    "暂不使用此权限",
+    "无需为此开启权限",
+    "仅用于将来的后台按键功能",
+  ]) {
+    assert.ok(!permSrc.includes(obsolete), `PermissionsPage 仍残留过时文案：${obsolete}`);
+  }
+  const joySrc = readFileSync(path.join(WEB_SRC, "pages", "JoysticksPage.tsx"), "utf8");
+  assert.ok(!joySrc.includes("F1"), "JoysticksPage 不得展示 Tauri 壳尚未接通的 F1 快捷键提示");
+});
+
+test("契约：SafetyBar 的失能按钮不经 core.setControl 发送缓存模式/站位", () => {
+  const src = readFileSync(path.join(WEB_SRC, "shell", "SafetyBar.tsx"), "utf8");
+  assert.ok(src.includes("triggerDisable"), "SafetyBar 失能按钮必须改调 core.triggerDisable()");
+  assert.ok(!src.includes("core.setControl(false, false"), "SafetyBar 不得再经 core.setControl(false, false, ...) 失能");
+});
+
+if (HAS_NODE_MODULES) {
+  const harnessPromise = loadFrontendHarness();
+
+  // MARK: 项 1 — 后端安全门唯一真源（canEnable / enableRefusal / canStartPractice / practiceRefusal / configLocked）
+
+  test("项 1：derive() 直接信后端 canEnable，不再本地重算（已连接+无急停但 globalStopUnavailable 时必须禁用）", async () => {
+    const { mod } = await harnessPromise;
+    mod.forceLanguage("zh");
+
+    // 即使连接正常、无急停、看门狗正常，只要后端 canEnable = false（如全局停机未就绪），前端必须是 false
+    const blocked = makeStatus({
+      commState: "connected",
+      enabled: false,
+      estopLatched: false,
+      watchdogTripped: false,
+      watchdogHealthy: true,
+      globalStopReady: false,
+      globalStopState: "permissionRequired",
+      canEnable: false,
+      enableRefusal: "globalStopUnavailable",
+      canStartPractice: false,
+      practiceRefusal: "globalStopUnavailable",
+    });
+    const dBlocked = mod.derive(blocked);
+    assert.equal(dBlocked.canEnable, false, "后端拒绝使能时 derived.canEnable 必须为 false");
+    assert.equal(dBlocked.canStartPractice, false, "后端拒绝 Practice 时 derived.canStartPractice 必须为 false");
+    assert.ok(dBlocked.explanation.includes("输入监控") || dBlocked.explanation.includes("全局"), `缺少全局停机未就绪说明：${dBlocked.explanation}`);
+
+    // 反之：回环探针豁免时 globalStopReady = false 但后端 canEnable = true，前端信任后端
+    const exempt = makeStatus({
+      host: "127.0.0.1",
+      globalStopReady: false,
+      globalStopState: "permissionRequired",
+      stopGateExempt: true,
+      probeSession: true,
+      canEnable: true,
+      enableRefusal: null,
+      canStartPractice: true,
+      practiceRefusal: null,
+    });
+    const dExempt = mod.derive(exempt);
+    assert.equal(dExempt.canEnable, true, "回环探针豁免下后端 canEnable = true，前端应一致");
+    assert.equal(dExempt.canStartPractice, true);
+  });
+
+  test("项 1：idleStatus 默认 fail-closed，referenceStatus 五种状态自洽", async () => {
+    const { mod } = await harnessPromise;
+    assert.equal(mod.idleStatus.canEnable, false);
+    assert.equal(mod.idleStatus.canStartPractice, false);
+    assert.equal(mod.idleStatus.globalStopReady, false);
+    assert.equal(mod.idleStatus.globalStopState, "notReported");
+    assert.equal(mod.idleStatus.configLocked, false);
+    assert.equal(mod.idleStatus.lifecycleMonitor, "unknown");
+
+    assert.equal(mod.referenceStatus("disconnected").canEnable, false);
+    assert.equal(mod.referenceStatus("connected").canEnable, true);
+    assert.equal(mod.referenceStatus("connected").canStartPractice, true);
+    assert.equal(mod.referenceStatus("enabled").canEnable, false);
+    assert.equal(mod.referenceStatus("enabled").configLocked, true);
+    assert.equal(mod.referenceStatus("estop").canEnable, false);
+    assert.equal(mod.referenceStatus("practice").canStartPractice, false);
+    assert.equal(mod.referenceStatus("practice").configLocked, true);
+  });
+
+  test("项 1：OperationPage 与 SetupPage 读后端 configLocked / canStartPractice / practiceRefusal", async () => {
+    const { mod, render } = await harnessPromise;
+
+    // Practice 延迟阶段：status.enabled === false，但后端 configLocked === true
+    const practiceDelay = makeStatus({
+      enabled: false,
+      configLocked: true,
+      canEnable: false,
+      canStartPractice: false,
+      practiceRefusal: "practiceActive",
+      practice: { active: true, phase: "delayBeforeAuto", phaseName: "准备自动阶段", remaining: 3.0, progress: 0.4 },
+    });
+    const opLocked = render(mod.OperationPage, { status: practiceDelay, derived: mod.derive(practiceDelay) }, "zh");
+    assert.equal(opLocked.byTestId.get("mode-0")?.props.disabled, true, "configLocked=true 时驾驶模式必须禁用");
+    assert.equal(opLocked.byTestId.get("mode-2")?.props.disabled, true);
+    assert.equal(opLocked.byTestId.get("mode-1")?.props.disabled, true);
+    assert.equal(opLocked.byTestId.get("restart-code")?.props.disabled, true, "configLocked=true 时重启程序必须禁用");
+    assert.equal(opLocked.byTestId.get("reboot-controller")?.props.disabled, true, "configLocked=true 时重启控制器必须禁用");
+
+    // 仅 configLocked=true（例如 configChangeInFlight，未使能、未 Practice）也必须锁住 SetupPage
+    const configInFlight = makeStatus({
+      enabled: false,
+      configLocked: true,
+      canEnable: false,
+      enableRefusal: "configChanging",
+      canStartPractice: false,
+      practiceRefusal: "configChanging",
+    });
+    const setupLocked = render(mod.SetupPage, { status: configInFlight, derived: mod.derive(configInFlight) }, "zh");
+    assert.equal(setupLocked.byTestId.get("setup-target")?.props.disabled, true, "configLocked=true 时目标输入必须禁用");
+    assert.equal(setupLocked.byTestId.get("setup-apply")?.props.disabled, true, "configLocked=true 时应用按钮必须禁用");
+
+    // 未急停但全局停机未就绪：开始练习赛按钮必须按 canStartPractice 禁用并给出原因
+    const noGlobalStop = makeStatus({
+      estopLatched: false,
+      globalStopReady: false,
+      globalStopState: "notSupported",
+      canEnable: false,
+      enableRefusal: "globalStopUnavailable",
+      canStartPractice: false,
+      practiceRefusal: "globalStopUnavailable",
+    });
+    const opNoStop = render(mod.OperationPage, { status: noGlobalStop, derived: mod.derive(noGlobalStop) }, "zh");
+    assert.equal(opNoStop.byTestId.get("start-practice")?.props.disabled, true, "canStartPractice=false 时开始练习赛必须禁用");
+    assert.ok(opNoStop.byTestId.get("practice-refusal"), "不能开始练习赛时应展示拒绝原因");
+    assert.ok(opNoStop.html.includes("Wayland") || opNoStop.html.includes("不支持"), `应解释 notSupported 原因：${opNoStop.html}`);
+  });
+
+  // MARK: 项 2 — enableRefusal / enableRefused / practiceRefusal 全 9 种原因码中英双语映射
+
+  test("项 2：全 9 种 Refusal 原因码在中英双语下均有准确文案且英文不泄漏中文", async () => {
+    const { mod } = await harnessPromise;
+    const codes = [
+      "remoteEstop",
+      "estopLatched",
+      "notConnected",
+      "watchdogUnhealthy",
+      "globalStopUnavailable",
+      "practiceActive",
+      "enabled",
+      "configChanging",
+      "modeChanged",
+    ];
+    for (const code of codes) {
+      const base =
+        code === "modeChanged"
+          ? makeStatus({ enableRefusal: null, enableRefused: "modeChanged", canEnable: true })
+          : code === "practiceActive" || code === "enabled"
+            ? makeStatus({ canStartPractice: false, practiceRefusal: code, enableRefusal: null, enableRefused: code })
+            : makeStatus({
+                commState: code === "notConnected" ? "idle" : "connected",
+                estopLatched: code === "estopLatched",
+                remoteEstopReported: code === "remoteEstop",
+                watchdogHealthy: code !== "watchdogUnhealthy",
+                watchdogTripped: code === "watchdogUnhealthy",
+                globalStopReady: code !== "globalStopUnavailable",
+                globalStopState: code === "globalStopUnavailable" ? "permissionRequired" : "ready",
+                canEnable: false,
+                enableRefusal: code,
+                enableRefused: code,
+                canStartPractice: false,
+                practiceRefusal: code,
+              });
+
+      mod.forceLanguage("zh");
+      const zh = mod.derive(base);
+      const zhText = code === "practiceActive" || code === "enabled" ? zh.practiceExplanation : zh.explanation;
+      assert.ok(zhText.length > 0, `zh 缺少 ${code} 提示文案`);
+      assert.ok(!zhText.includes(code), `zh 不应直接把内部原因码 ${code} 裸露给用户：${zhText}`);
+
+      mod.forceLanguage("en");
+      const en = mod.derive(base);
+      const enText = code === "practiceActive" || code === "enabled" ? en.practiceExplanation : en.explanation;
+      assert.ok(enText.length > 0, `en 缺少 ${code} 提示文案`);
+      assert.ok(!enText.includes(code), `en 不应直接把内部原因码 ${code} 裸露给用户：${enText}`);
+      assert.equal(mod.hasCJK(enText), false, `en 文案不得泄漏中文（${code}）：${enText}`);
+    }
+
+    // 历史 enableRefused 仍在但门禁已恢复（canEnable=true，enableRefusal=null）时不自相矛盾
+    mod.forceLanguage("zh");
+    const recovered = mod.derive(makeStatus({ canEnable: true, enableRefusal: null, enableRefused: "notConnected" }));
+    assert.ok(recovered.explanation.includes("上次使能被拒"), `恢复后应标明是上次拒绝而非当前未连接：${recovered.explanation}`);
+    assert.ok(!recovered.explanation.includes("先在「连接」页配置机器人"), "已连接时不得再提示去配置连接");
+  });
+
+  // MARK: 项 3 — PermissionsPage 实时 globalStopState + core_request_listen_access + 未就绪隐藏快捷键提示
+
+  test("项 3：未就绪时（含 5 种非 ready 状态及回环豁免运行中）SafetyBar 与 PermissionsPage 不得展示快捷键提示", async () => {
+    const { mod, render } = await harnessPromise;
+    const unreadyStates = ["permissionRequired", "listenerUnavailable", "secureInput", "notSupported", "notReported"];
+
+    for (const globalStopState of unreadyStates) {
+      for (const lang of ["zh", "en"]) {
+        const st = makeStatus({
+          globalStopReady: false,
+          globalStopState,
+          canEnable: false,
+          enableRefusal: "globalStopUnavailable",
+          canStartPractice: false,
+          practiceRefusal: "globalStopUnavailable",
+        });
+        const derived = mod.derive(st);
+        assert.equal(derived.showShortcutHints, false, `${globalStopState} 下不得展示快捷键提示`);
+
+        const bar = render(mod.SafetyBar, { status: st, derived }, lang);
+        assert.equal(bar.byTestId.get("enable")?.props.disabled, true, `${globalStopState} 下使能按钮必须禁用`);
+        for (const forbidden of ["Space", "Return", "[ + ] + \\", "空格", "回车", "Esc + I"]) {
+          assert.ok(!bar.html.includes(forbidden), `SafetyBar 在 ${globalStopState}/${lang} 未就绪时泄露快捷键提示「${forbidden}」`);
+        }
+
+        const perm = render(mod.PermissionsPage, { status: st, derived }, lang);
+        for (const forbidden of ["Space", "Return", "[ + ] + \\", "空格", "回车"]) {
+          assert.ok(!perm.html.includes(forbidden), `PermissionsPage 在 ${globalStopState}/${lang} 未就绪时泄露快捷键提示「${forbidden}」`);
+        }
+        if (lang === "en") {
+          assert.equal(mod.hasCJK(perm.html), false, `PermissionsPage(${globalStopState}) 英文界面泄漏中文`);
+        }
+      }
+    }
+
+    // 回环探针豁免下已使能（enabled=true, stopGateExempt=true, globalStopReady=false）仍不得提示按空格/回车
+    const exemptRunning = makeStatus({
+      host: "127.0.0.1",
+      enabled: true,
+      globalStopReady: false,
+      globalStopState: "permissionRequired",
+      stopGateExempt: true,
+      probeSession: true,
+      canEnable: false,
+      enableRefusal: null,
+      configLocked: true,
+    });
+    const dExemptRun = mod.derive(exemptRunning);
+    for (const forbidden of ["Space", "Return", "空格", "回车"]) {
+      assert.ok(!dExemptRun.explanation.includes(forbidden), `回环豁免运行中未就绪时不得提示「${forbidden}」：${dExemptRun.explanation}`);
+    }
+  });
+
+  test("项 3：globalStopReady=true 时恢复快捷键提示；PermissionsPage 按钮调用 core_request_listen_access", async () => {
+    const { mod, render } = await harnessPromise;
+
+    const readyStatus = makeStatus({ globalStopReady: true, globalStopState: "ready", canEnable: true });
+    const barReady = render(mod.SafetyBar, { status: readyStatus, derived: mod.derive(readyStatus) }, "zh");
+    assert.ok(barReady.html.includes("Space"), "就绪时急停按钮应显示 Space");
+    assert.ok(barReady.html.includes("Return"), "就绪时失能按钮应显示 Return");
+    assert.ok(barReady.html.includes("[ + ] + \\"), "就绪时使能按钮应显示和弦提示");
+
+    const permReady = render(mod.PermissionsPage, { status: readyStatus, derived: mod.derive(readyStatus) }, "zh");
+    assert.ok(permReady.html.includes("全局急停监听已就绪"), "就绪时权限页应显示已就绪状态");
+    assert.equal(permReady.byTestId.get("request-listen-access")?.props.disabled, true, "已就绪时请求输入监控按钮应禁用");
+
+    const permMissing = makeStatus({
+      globalStopReady: false,
+      globalStopState: "permissionRequired",
+      canEnable: false,
+      enableRefusal: "globalStopUnavailable",
+    });
+    const permView = render(mod.PermissionsPage, { status: permMissing, derived: mod.derive(permMissing) }, "zh");
+    const reqBtn = permView.byTestId.get("request-listen-access");
+    assert.ok(reqBtn, "权限页必须提供请求输入监控权限按钮");
+    assert.equal(reqBtn.props.disabled, false, "permissionRequired 时请求按钮必须可点");
+    await reqBtn.props.onClick();
+    assert.deepEqual(permView.calls, [{ command: "core_request_listen_access", args: undefined }]);
+
+    const permWayland = makeStatus({
+      globalStopReady: false,
+      globalStopState: "notSupported",
+      canEnable: false,
+      enableRefusal: "globalStopUnavailable",
+    });
+    const waylandView = render(mod.PermissionsPage, { status: permWayland, derived: mod.derive(permWayland) }, "zh");
+    assert.equal(waylandView.byTestId.get("request-listen-access")?.props.disabled, true, "notSupported 时请求输入监控按钮应禁用");
+    assert.ok(waylandView.html.includes("Wayland") || waylandView.html.includes("不支持"));
+  });
+
+  // MARK: 项 4 — 展示 stopGateExempt 与 lifecycleMonitor（unavailable 必须提示「睡眠 / 锁屏不会自动失能」）
+
+  test("项 4：stopGateExempt 与 lifecycleMonitor=unavailable 在 SafetyBar 与 PermissionsPage 清晰可见", async () => {
+    const { mod, render } = await harnessPromise;
+
+    const warned = makeStatus({
+      host: "127.0.0.1",
+      globalStopReady: false,
+      globalStopState: "permissionRequired",
+      stopGateExempt: true,
+      probeSession: true,
+      canEnable: true,
+      enableRefusal: null,
+      lifecycleMonitor: "unavailable",
+    });
+
+    for (const lang of ["zh", "en"]) {
+      const bar = render(mod.SafetyBar, { status: warned, derived: mod.derive(warned) }, lang);
+      assert.ok(bar.byTestId.get("stop-gate-exempt-notice"), `SafetyBar(${lang}) 必须显示 stopGateExempt 提示`);
+      assert.ok(bar.byTestId.get("lifecycle-warning"), `SafetyBar(${lang}) 必须显示 lifecycleMonitor 警告`);
+      if (lang === "zh") {
+        assert.ok(bar.html.includes("睡眠 / 锁屏不会自动失能"), `SafetyBar 缺少明确文案：${bar.html}`);
+      } else {
+        assert.match(bar.html, /sleep|lock/i);
+        assert.equal(mod.hasCJK(bar.html), false, "SafetyBar 英文模式不得泄漏中文");
+      }
+
+      const perm = render(mod.PermissionsPage, { status: warned, derived: mod.derive(warned) }, lang);
+      assert.ok(perm.byTestId.get("perm-stop-gate-exempt"), `PermissionsPage(${lang}) 必须展示回环探针豁免状态`);
+      assert.ok(perm.byTestId.get("lifecycle-panel"), `PermissionsPage(${lang}) 必须展示生命周期监视面板`);
+      if (lang === "zh") {
+        assert.ok(perm.html.includes("睡眠 / 锁屏不会自动失能"), `PermissionsPage 缺少明确文案：${perm.html}`);
+      } else {
+        assert.equal(mod.hasCJK(perm.html), false, "PermissionsPage 英文模式不得泄漏中文");
+      }
+    }
+
+    // 正常 active 且非豁免时不显示告警
+    const normal = makeStatus({ stopGateExempt: false, lifecycleMonitor: "active" });
+    const normalBar = render(mod.SafetyBar, { status: normal, derived: mod.derive(normal) }, "zh");
+    assert.equal(normalBar.byTestId.get("stop-gate-exempt-notice"), undefined);
+    assert.equal(normalBar.byTestId.get("lifecycle-warning"), undefined);
+  });
+
+  // MARK: 项 5 — joystickCount 是真实手柄数，不是 6
+
+  test("项 5：StatusBar 与 JoysticksPage 按真实 joystickCount 显示（0 或 2，不硬编码为 6）", async () => {
+    const { mod, render } = await harnessPromise;
+
+    const zero = makeStatus({ joystickCount: 0 });
+    const bar0 = render(mod.StatusBar, { status: zero, derived: mod.derive(zero), onNavigate: () => {} }, "zh");
+    assert.ok(bar0.html.includes("手柄：未检测到"), "0 个手柄时 StatusBar 必须显示未检测到");
+    const joy0 = render(mod.JoysticksPage, { status: zero, derived: mod.derive(zero) }, "zh");
+    assert.ok(joy0.html.includes("0 个手柄"), "0 个手柄时 JoysticksPage 必须显示 0 个手柄");
+    assert.ok(joy0.html.includes("连接你的手柄"), "0 个手柄时应显示空状态引导");
+
+    const two = makeStatus({ joystickCount: 2 });
+    const bar2 = render(mod.StatusBar, { status: two, derived: mod.derive(two), onNavigate: () => {} }, "zh");
+    assert.ok(bar2.html.includes("手柄：已检测到"), "2 个手柄时 StatusBar 必须显示已检测到");
+    const joy2 = render(mod.JoysticksPage, { status: two, derived: mod.derive(two) }, "zh");
+    assert.ok(joy2.html.includes("2 个手柄"), "2 个手柄时 JoysticksPage 必须显示 2 个手柄而不是 6");
+    assert.ok(!joy2.html.includes("6 个手柄"), "不得把 6 槽协议长度当手柄数量显示");
+  });
+
+  // MARK: 项 6 — 急停不复位；复位只走独立控件 core_clear_estop
+
+  test("项 6：急停锁存时急停按钮禁用且永不调用 clearEstop，只有独立复位按钮调用 core_clear_estop", async () => {
+    const { mod, render } = await harnessPromise;
+
+    const latched = makeStatus({
+      estopLatched: true,
+      remoteEstopReported: true,
+      canEnable: false,
+      enableRefusal: "remoteEstop",
+      canStartPractice: false,
+      practiceRefusal: "remoteEstop",
+    });
+    const bar = render(mod.SafetyBar, { status: latched, derived: mod.derive(latched) }, "zh");
+    const estopBtn = bar.byTestId.get("estop");
+    const resetBtn = bar.byTestId.get("reset-estop");
+    assert.equal(estopBtn?.props.disabled, true, "锁存态下急停按钮必须禁用");
+    assert.ok(resetBtn, "锁存态下必须渲染独立的复位急停按钮");
+
+    // 即使程序化直接调用锁存急停按钮的 onClick，也绝不得复位急停或发控制包
+    await estopBtn.props.onClick?.();
+    assert.deepEqual(bar.calls, [], "锁存态点击急停按钮不得触发任何清急停或控制命令");
+
+    // 只有点击独立复位按钮才调用 core_clear_estop
+    await resetBtn.props.onClick();
+    assert.deepEqual(bar.calls, [{ command: "core_clear_estop", args: undefined }]);
+
+    // 未锁存时不应渲染复位按钮
+    const clear = makeStatus({ estopLatched: false });
+    const barClear = render(mod.SafetyBar, { status: clear, derived: mod.derive(clear) }, "zh");
+    assert.equal(barClear.byTestId.get("reset-estop"), undefined, "未锁存时不应渲染复位急停按钮");
+  });
+
+  // MARK: 项 7 — 失能按钮改调 core_trigger_disable（不带缓存模式/站位）
+
+  test("项 7：SafetyBar 失能按钮直接调用 core_trigger_disable，不经 core_set_control 夹带旧模式或站位", async () => {
+    const { mod, render } = await harnessPromise;
+
+    const running = makeStatus({
+      enabled: true,
+      mode: 2,
+      alliance: 4,
+      canEnable: false,
+      configLocked: true,
+      practice: { active: true, phase: "autonomous", phaseName: "自动阶段", remaining: 8.2, progress: 0.5 },
+    });
+    const bar = render(mod.SafetyBar, { status: running, derived: mod.derive(running) }, "zh");
+    const disableBtn = bar.byTestId.get("disable");
+    assert.ok(disableBtn, "必须存在失能按钮");
+    assert.ok(!disableBtn.props.disabled, "失能按钮应随时可点");
+    await disableBtn.props.onClick();
+    assert.deepEqual(bar.calls, [{ command: "core_trigger_disable", args: undefined }], "失能按钮必须直通 core_trigger_disable");
+  });
+}
