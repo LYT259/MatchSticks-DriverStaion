@@ -14,6 +14,8 @@ func runAllNT4ClientTests() {
     runTest("nt4ClientHandshakeValidation", nt4ClientHandshakeTests)
     runTest("nt4ClientFrameValidation", nt4ClientFrameTests)
     runTest("nt4ClientWireFormat", nt4ClientWireTests)
+    runTest("nt4ClientRequestLine", nt4ClientRequestLineTests)
+    runTest("nt4ClientBinaryBoundary", nt4ClientBinaryBoundaryTests)
     runTest("nt4ClientTargets", nt4ClientTargetTests)
     runTest("nt4ClientNoDescriptorLeak", nt4ClientDescriptorLeakTests)
 }
@@ -351,8 +353,10 @@ private func ntReadHandshake(_ fd: Int32) -> (key: String, request: String)? {
 /// 读完握手并回应。accept 传 nil 表示按客户端的 key 算正确的值。
 private func ntAcceptHandshake(_ fd: Int32, status: String = "101 Switching Protocols", accept: String? = nil,
                                includeAccept: Bool = true,
-                               subprotocol: String? = NT4Server.defaultSubprotocol) -> String? {
+                               subprotocol: String? = NT4Server.defaultSubprotocol,
+                               inspect: ((String) -> Void)? = nil) -> String? {
     guard let handshake = ntReadHandshake(fd) else { return nil }
+    inspect?(handshake.request)
     var text = "HTTP/1.1 \(status)\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
     if includeAccept {
         text += "Sec-WebSocket-Accept: \(accept ?? NT4Server.websocketAcceptKey(for: handshake.key))\r\n"
@@ -598,6 +602,191 @@ private final class NTFrameBox: @unchecked Sendable {
         defer { lock.unlock() }
         return frame
     }
+}
+
+// MARK: 握手请求行
+
+/// 跨线程交接一段文本。
+private final class NTTextBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var text: String?
+    func store(_ value: String) {
+        lock.lock()
+        text = value
+        lock.unlock()
+    }
+    func load() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return text
+    }
+}
+
+func nt4ClientRequestLineTests() {
+    var quick = NT4Client.Options()
+    quick.connectTimeout = 1
+    quick.handshakeTimeout = 1
+
+    /// 用给定的客户端名连一次（nil 取默认），带回握手请求原文与服务端端口。
+    func requestFrom(name: String?) -> (request: String, port: UInt16)? {
+        var options = quick
+        if let name { options.clientName = name }
+        guard let fake = try? NTFakeServer() else {
+            check(false, "a fake server starts for the request line")
+            return nil
+        }
+        let box = NTTextBox()
+        fake.acceptOnce { fd in
+            _ = ntAcceptHandshake(fd, inspect: { box.store($0) })
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        defer { fake.stop() }
+        let client = NT4Client(options: options)
+        do {
+            try client.connect(host: "127.0.0.1", port: fake.port, policy: .headlessReadOnly)
+        } catch {
+            check(false, "the handshake with client name \(name.debugDescription) succeeds (\(error))")
+            return nil
+        }
+        guard let request = box.load() else {
+            check(false, "the handshake request is captured")
+            return nil
+        }
+        client.disconnect()
+        return (request, fake.port)
+    }
+    func firstLine(_ request: String) -> String { request.components(separatedBy: "\r\n").first ?? "" }
+
+    // 默认名：工具名加进程号。NT4 的握手路径是 /nt/<客户端名>，只有 /nt 的话 ntcore 会拒绝
+    if let defaults = requestFrom(name: nil) {
+        let line = firstLine(defaults.request)
+        check(line.range(of: #"^GET /nt/MatchSticks-AI-CLI-[0-9]+ HTTP/1\.1$"#, options: .regularExpression) != nil,
+              "the default request line is GET /nt/MatchSticks-AI-CLI-<pid> HTTP/1.1 (\(line))")
+        check(ntHeaderValue(defaults.request, "Host") == "127.0.0.1:\(defaults.port)",
+              "the Host header still names the address that was dialed (\(ntHeaderValue(defaults.request, "Host") ?? ""))")
+    }
+    if let custom = requestFrom(name: "Pit-AI.tool_1") {
+        check(firstLine(custom.request) == "GET /nt/Pit-AI.tool_1 HTTP/1.1",
+              "a configured client name goes into the request line (\(firstLine(custom.request)))")
+    }
+    let longest = String(repeating: "a", count: 128)
+    if let edge = requestFrom(name: longest) {
+        check(firstLine(edge.request) == "GET /nt/\(longest) HTTP/1.1", "a 128-byte client name is accepted")
+    }
+
+    // 不安全的名字在拨号之前就被拒：@、空白、控制字符（换行能往请求里塞头）、路径里要转义的字符、
+    // 只有点与横线的路径片段、非 ASCII，以及超长的名字
+    let rejected = ["", " ", "a b", "a\tb", "a@host", "Client#12@box", "a/b", "a?b", "a#b", "a%20b", "a+b", "a\\b",
+                    "a\r\nX-Injected: 1", "a\u{0}b", "a\u{7F}", "a\u{1B}[31m", ".", "..", "...", "-", "_", "-._",
+                    "名字", "caf\u{E9}", String(repeating: "a", count: 129)]
+    for name in rejected {
+        var options = quick
+        options.clientName = name
+        let client = NT4Client(options: options)
+        let failure = ntError { try client.connect(host: "127.0.0.1", port: 1, policy: .headlessReadOnly) }
+        check(failure == .invalidArgument("invalid_client_name") && client.state == .disconnected,
+              "\(name.debugDescription) is refused before dialing (got \(String(describing: failure)))")
+    }
+}
+
+// MARK: 二进制帧的边界
+
+func nt4ClientBinaryBoundaryTests() {
+    var quick = NT4Client.Options()
+    quick.connectTimeout = 1
+    quick.handshakeTimeout = 1
+
+    // 对端可能发来的坏负载（#158）。每一条单独成一帧，后面跟一条合法记录：坏的那条被跳过，合法的照常处理
+    let hostile: [(label: String, payload: [UInt8])] = [
+        ("the issue's [0x82, 0x01, 0x90]", [0x82, 0x01, 0x90]),
+        ("an empty fixarray", [0x90]),
+        ("an empty array16", [0xDC, 0x00, 0x00]),
+        ("an empty array32", [0xDD, 0x00, 0x00, 0x00, 0x00]),
+        ("an array holding one empty array", [0x91, 0x90]),
+        ("two empty arrays", [0x92, 0x90, 0x90]),
+        ("an array whose first element is an array and whose inner array has three elements", [0x92, 0x93, 0x01, 0x02, 0x03, 0x01]),
+        ("an array16 header cut short", [0xDC, 0x00]),
+        ("an array16 that declares more elements than it carries", [0xDC, 0x00, 0x05, 0x01]),
+        ("an array32 that declares four billion elements and carries one", [0xDD, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]),
+        ("a str8 that declares 255 bytes and carries one", [0xD9, 0xFF, 0x41]),
+        ("a str32 that declares two gigabytes and carries one", [0xDB, 0x7F, 0xFF, 0xFF, 0xFF, 0x41]),
+        ("a str32 with the largest length", [0xDB, 0xFF, 0xFF, 0xFF, 0xFF]),
+        ("the undefined mark 0xC1", [0xC1]),
+        ("a double cut short", [0xCB, 0x00]),
+        ("twenty levels of nesting", Array(repeating: 0x91, count: 20) + [0x00]),
+        ("a [ts] whose timestamp is a string", [0x91, 0xA1, 0x78]),
+        ("a negative topic id", [0x92, 0x91, 0x05, 0x92, 0xE0, 0x01]),
+        ("a topic id above Int64.max", [0x92, 0x91, 0x06, 0x92, 0xCF] + Array(repeating: 0xFF, count: 8) + [0x01]),
+        ("a topic id that is a string", [0x92, 0x91, 0x06, 0x92, 0xA1, 0x78, 0x01]),
+        ("a value that is an array", [0x92, 0x91, 0x07, 0x92, 0x01, 0x90]),
+        ("a DS-style record whose topic id is a string", [0x93, 0xA1, 0x78, 0x01, 0x02]),
+        ("a DS-style record whose value is an array", [0x94, 0x01, 0x02, 0x01, 0x90]),
+    ]
+    // 合法记录：[ts] 之后跟 [topicId, value]，取值与时间戳都用序号，方便逐条对照
+    func legal(_ index: Int) -> [UInt8] {
+        [UInt8](MsgPack.pack([[Int64(index)], [Int(1), Double(index)]] as [Any]))
+    }
+    guard let fake = try? NTFakeServer() else {
+        check(false, "a fake server starts for the binary boundary cases")
+        return
+    }
+    // 发完之后由用例决定何时关闭：用例先确认连接还开着，再放服务端去关
+    let release = AITestFlag()
+    fake.acceptOnce { fd in
+        _ = ntAcceptHandshake(fd)
+        SocketCompat.sendData(fd, ntTextFrame("[{\"method\":\"announce\",\"params\":{\"name\":\"/Std\",\"id\":1,\"type\":\"double\"}}]"))
+        for (index, item) in hostile.enumerated() {
+            SocketCompat.sendData(fd, ntServerFrame(0x2, item.payload))
+            SocketCompat.sendData(fd, ntServerFrame(0x2, legal(index + 1)))
+        }
+        SocketCompat.sendData(fd, ntServerFrame(0x2, []))
+        // 同一帧里空数组夹在合法记录之间：它只占掉自己那一个字节，同一帧里前后的记录照常处理
+        var withEmpty: [UInt8] = [0x90]
+        withEmpty += legal(hostile.count + 1)
+        withEmpty += [0xDC, 0x00, 0x00]
+        withEmpty += legal(hostile.count + 2)
+        SocketCompat.sendData(fd, ntServerFrame(0x2, withEmpty))
+        // 顶层数组里夹着一个空数组：它后面的记录不受影响
+        SocketCompat.sendData(fd, ntServerFrame(0x2, [0x93, 0x91, 0x01, 0x90, 0x92, 0x01, 0xCB,
+                                                      0x3F, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+        // 0x82 是两个键值对的 map（不是数组）：它被截断了，长度定不下来，这一帧剩下的部分全部忽略。
+        // 这是有意的安全忽略：后面的帧不受影响，见下一条
+        var withTruncated: [UInt8] = legal(hostile.count + 3)
+        withTruncated += [0x82, 0x01, 0x90]
+        withTruncated += legal(hostile.count + 4)
+        SocketCompat.sendData(fd, ntServerFrame(0x2, withTruncated))
+        // 用例最多给 5 秒；之后无论如何都关，不让用例挂死
+        let deadline = Date().addingTimeInterval(5)
+        while !release.isSet, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        SocketCompat.sendData(fd, ntServerFrame(0x8))
+    }
+    defer { fake.stop() }
+    let client = NT4Client(options: quick)
+    let seen = NTSeenSamples()
+    do {
+        try client.connect(host: "127.0.0.1", port: fake.port, policy: .headlessReadOnly)
+    } catch {
+        check(false, "connects to the boundary fake server (\(error))")
+        return
+    }
+    let observer = client.addObserver { seen.append($0) }
+    defer { client.removeObserver(observer) }
+    // 按发送顺序：逐帧的 1…23，同一帧里夹着空数组的 24 与 25，时间戳为 1 的 1.5，截断的 map 之前的 26
+    let expected = (1...(hostile.count + 2)).map { NT4Client.Value.double(Double($0)) } + [.double(1.5)]
+        + [.double(Double(hostile.count + 3))]
+    let arrived = ntWait { seen.count >= expected.count }
+    check(arrived, "every legal record is processed (\(seen.count) of \(expected.count))")
+    check(seen.all().map(\.value) == expected,
+          "the hostile payloads produce no samples, the truncated map only costs its own frame, and the legal ones keep their order (\(seen.all().map(\.value)))")
+    check(seen.all().map(\.timestampMicros) == Array(Int64(1)...Int64(hostile.count + 2)) + [1]
+          + [Int64(hostile.count + 3)],
+          "each legal record carries the timestamp announced before it (\(seen.all().map(\.timestampMicros)))")
+    check(seen.all().allSatisfy { $0.topicName == "/Std" }, "the samples are attributed to the announced topic")
+    check(client.isConnected, "the connection stays open through every hostile payload")
+    release.raise()
+    check(ntWait { if case .disconnected = client.state { return true }; return false },
+          "the client ends with the server's close, not with a failure")
+    check(client.lastFailure == nil, "no hostile payload is recorded as a failure (\(String(describing: client.lastFailure)))")
 }
 
 // MARK: 客户端发出的字节
