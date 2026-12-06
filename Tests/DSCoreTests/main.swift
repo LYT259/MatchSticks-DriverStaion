@@ -506,6 +506,14 @@ runTest("matchRoomTransportEndToEnd", matchRoomTransportEndToEndTests)
 runTest("matchRoomDiscoveryPacket", matchRoomDiscoveryPacketTests)
 runTest("matchRoomDiscoveryInterfaces", matchRoomDiscoveryInterfacesTests)
 runTest("matchRoomDiscoveryLoopback", matchRoomDiscoveryLoopbackTests)
+// AI 专用 CLI Phase 1（ADR-0022）：纯内核安全引擎、机器人侧 NT4 客户端、受保护本机 IPC、只读 CLI 底座。
+// 租约与仲裁用注入的时钟；NT4 与 IPC 都走真实本机回环（隔离端口 / 隔离目录），不碰固定端口。
+runAllAICoreTests()
+runAllNT4ClientTests()
+aiRunLocalTransportTests()
+aiRunIPCHostTests()
+runAILogExportTests()
+runAICLITests()
 // 手柄造型（GamepadProfile：识别/映射/容错；轴序样本锚定 2026-11-18 真机实测）
 runTest("gamepadProfileDetection", gamepadProfileDetectionTests)
 runTest("gamepadFamilySupport", gamepadFamilySupportTests)

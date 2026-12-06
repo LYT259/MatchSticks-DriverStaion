@@ -1,0 +1,1034 @@
+import Foundation
+import DSCore
+
+// MARK: - AI 内核回归（ADR-0022）
+//
+// 策略 / 租约 / 输入仲裁 / 审计与不可信数据 / JSON。租约与仲裁全部用注入的时钟，不靠真实等待。
+
+func runAllAICoreTests() {
+    runTest("aiJSONCodec", aiJSONCodecTests)
+    runTest("aiPolicyLevels", aiPolicyLevelTests)
+    runTest("aiPolicyTargetsAndLimits", aiPolicyTargetTests)
+    runTest("aiPolicyHumanUpdate", aiPolicyHumanUpdateTests)
+    runTest("aiLeaseGuard", aiLeaseGuardTests)
+    runTest("aiInputArbitrator", aiInputArbitratorTests)
+    runTest("aiUntrustedData", aiUntrustedDataTests)
+    runTest("aiAuditLog", aiAuditLogTests)
+}
+
+func aiTempDirectory(_ label: String) -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("matchsticks-driver-staion-ai-\(label)-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+private func aiLoopback(_ host: String = "127.0.0.1") -> AIPolicyTarget {
+    AIPolicyTarget.verify(configuredHost: host, resolvedAddresses: [host == "localhost" ? "127.0.0.1" : host],
+                          peerAddress: "127.0.0.1")
+}
+
+private func aiApplied(_ outcome: AIInputArbitrator.Outcome) -> Bool {
+    if case .applied = outcome { return true }
+    return false
+}
+
+private func aiCaseName(_ error: AIJSONDecodeError) -> String {
+    switch error {
+    case .empty: return "empty"
+    case .invalidUTF8: return "invalidUTF8"
+    case .unexpectedCharacter: return "unexpectedCharacter"
+    case .controlCharacterInString: return "controlCharacterInString"
+    case .invalidEscape: return "invalidEscape"
+    case .invalidNumber: return "invalidNumber"
+    case .numberOutOfRange: return "numberOutOfRange"
+    case .duplicateKey: return "duplicateKey"
+    case .nestingTooDeep: return "nestingTooDeep"
+    case .trailingData: return "trailingData"
+    }
+}
+
+// MARK: JSON
+
+func aiJSONCodecTests() {
+    let value: AIJSON = ["b": true, "i": -5, "d": 1.5, "s": "中文\"\\\n\t", "n": .null,
+                         "a": [1, "x", .bool(false), ["k": 2]]]
+    let text = AIJSON.encodeToString(value)
+    check(text.hasPrefix("{\"a\":[1,\"x\",false,{\"k\":2}],\"b\":true"),
+          "object keys are sorted and output is compact (\(text.prefix(40)))")
+    check((try? AIJSON.decode(text)) == value, "round-trips nested values")
+    check(AIJSON.encodeLine(["a": 1]).last == 0x0A, "encodeLine ends with exactly one newline")
+    check(AIJSON.encodeToString(["x": .double(Double.nan), "y": .double(.infinity)]) == "{\"x\":null,\"y\":null}",
+          "non-finite doubles encode as null")
+    check(AIJSON.encodeToString(["s": "\u{1B}[31m"]) == "{\"s\":\"\\u001B[31m\"}", "control characters are escaped on output")
+
+    // 取值
+    check(value["a"][3]["k"].intValue == 2, "nested key access")
+    check(AIJSON.string("x")["k"].isNull, "key access on a non-object gives null")
+    check(AIJSON.array([1])[5].isNull, "out-of-range index gives null")
+    check(AIJSON.int(3).doubleValue == 3 && AIJSON.double(1.5).intValue == nil, "numeric accessors")
+    check(AIJSON.double(Double.nan).doubleValue == nil, "non-finite double reads back as nil")
+
+    // 严格拒绝：每一类输入都必须报出对应的错误，不能猜
+    func rejects(_ input: String, _ label: String, _ expected: String? = nil) {
+        do {
+            _ = try AIJSON.decode(input)
+            check(false, "JSON rejects \(label)")
+        } catch let error as AIJSONDecodeError {
+            let name = aiCaseName(error)
+            if let expected {
+                check(name == expected, "JSON rejects \(label) as \(expected) (got \(error))")
+            } else {
+                check(true, "JSON rejects \(label) (\(name))")
+            }
+        } catch {
+            check(false, "JSON rejects \(label) with AIJSONDecodeError")
+        }
+    }
+    rejects("", "empty input", "empty")
+    rejects("  \n", "whitespace-only input", "empty")
+    rejects("{\"a\":1,\"a\":2}", "duplicate keys", "duplicateKey")
+    rejects("{\"a\":1} {\"b\":2}", "trailing data", "trailingData")
+    rejects("{\"a\":\"\u{1B}[31m\"}", "a bare control character inside a string", "controlCharacterInString")
+    rejects("{\"a\":\"\n\"}", "a bare newline inside a string", "controlCharacterInString")
+    rejects("{\"a\":\"\\x41\"}", "an unknown escape", "invalidEscape")
+    rejects("{\"a\":01}", "a number with a leading zero")
+    rejects("{\"a\":1.}", "a number without digits after the point")
+    rejects("{\"a\":+1}", "a leading plus sign")
+    rejects("{\"a\":1e999}", "a number beyond double range")
+    check((try? AIJSON.decode("{\"a\":99999999999999999999}"))?["a"].doubleValue == 1e20
+          && (try? AIJSON.decode("{\"a\":99999999999999999999}"))?["a"].intValue == nil,
+          "an integer literal beyond 64 bits reads back as a double, never as an int")
+    rejects("{\"a\":1e999}", "infinity")
+    rejects("{\"a\":-1e999}", "-infinity")
+    rejects("[1,]", "a trailing comma")
+    rejects("{\"a\":tru}", "a truncated literal")
+    rejects("{'a':1}", "single quotes")
+    rejects("{\"a\":\"\\uD800\"}", "a lone surrogate")
+    rejects("nan", "a bare NaN")
+    do {
+        _ = try AIJSON.decode(Data([0xFF, 0xFE, 0x7B]))
+        check(false, "JSON rejects invalid UTF-8")
+    } catch let error as AIJSONDecodeError {
+        check(aiCaseName(error) == "invalidUTF8", "JSON rejects invalid UTF-8 as invalidUTF8 (got \(error))")
+    } catch {
+        check(false, "JSON rejects invalid UTF-8 with AIJSONDecodeError")
+    }
+
+    // 嵌套深度有上限：默认 64 层，超了报错而不是栈溢出
+    let deep = String(repeating: "[", count: 70) + String(repeating: "]", count: 70)
+    rejects(deep, "nesting beyond the default depth", "nestingTooDeep")
+    let wide = String(repeating: "[", count: 90) + String(repeating: "]", count: 90)
+    check((try? AIJSON.decode(wide, maxDepth: 100)) != nil, "a higher depth limit is honoured")
+    let wideEnough = String(repeating: "[", count: 60) + String(repeating: "]", count: 60)
+    check((try? AIJSON.decode(wideEnough)) != nil, "nesting within the default depth is accepted")
+
+    // 乱码喂进去不崩：固定种子的伪随机串
+    var state: UInt64 = 0x9E3779B97F4A7C15
+    var accepted = 0
+    for _ in 0..<3000 {
+        var bytes: [UInt8] = []
+        let length = Int(state % 24)
+        for _ in 0..<length {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            bytes.append(UInt8(truncatingIfNeeded: state >> 33))
+        }
+        if (try? AIJSON.decode(Data(bytes))) != nil { accepted += 1 }
+    }
+    check(true, "3000 random byte strings decoded without a crash (\(accepted) happened to be valid JSON)")
+
+    // 数字字面量与取值
+    let numbers: AIJSON = ["a": 1, "b": -2, "c": 1.25, "d": .int(Int64.max)]
+    check(numbers["a"].intValue == 1 && numbers["b"].intValue == -2 && numbers["c"].doubleValue == 1.25, "integer literals")
+    check(numbers["d"].intValue == Int64.max, "Int64.max survives the round trip")
+    check((try? AIJSON.decode("{\"a\":1.0}"))?["a"].intValue == nil, "1.0 is not an integer")
+}
+
+// MARK: 策略
+
+func aiPolicyLevelTests() {
+    let loop = aiLoopback()
+    check(loop.verifiedLoopback, "127.0.0.1 with a loopback peer verifies as loopback")
+    let off = AIPolicy.default
+    check(off.level == .off, "the default policy is Off")
+
+    // Off：什么都做不了，连连接都不行
+    let everything: [AIAction] = [
+        .attach, .read(.status), .read(.console), .read(.logs), .nt4Read(target: loop),
+        .enable(mode: .teleop, target: loop, duration: 1), .setMode(mode: .teleop, target: loop),
+        .virtualInput(target: loop), .nt4Write(topic: "/X", target: loop),
+        .restartRobotCode(target: loop), .rebootRoboRIO(target: loop), .practice(target: loop),
+    ]
+    for action in everything {
+        guard case .denied(let denial) = off.evaluate(action) else {
+            check(false, "Off denies \(action.name)")
+            continue
+        }
+        check(denial.code == .deniedByPolicy && denial.reason == "ai_interface_off", "Off denies \(action.name) with DENIED_BY_POLICY")
+    }
+    check(off.evaluate(.attach).isAllowed == false, "Off denies attach")
+
+    // Read-Only：能连能读，碰不到任何控制
+    let readOnly = AIPolicy.headlessReadOnly
+    check(readOnly.level == .readOnly, "the headless policy is Read-Only")
+    check(readOnly.evaluate(.attach).isAllowed, "Read-Only allows attach")
+    for kind in AIReadKind.allCases {
+        check(readOnly.evaluate(.read(kind)).isAllowed, "Read-Only allows reading \(kind.rawValue)")
+    }
+    check(readOnly.evaluate(.nt4Read(target: loop)).isAllowed, "Read-Only allows reading NetworkTables on loopback")
+    for action in everything.dropFirst(5) {
+        guard case .denied(let denial) = readOnly.evaluate(action) else {
+            check(false, "Read-Only denies \(action.name)")
+            continue
+        }
+        check(denial.code == .deniedByPolicy && denial.reason == "level_is_read_only", "Read-Only denies \(action.name)")
+    }
+    check(readOnly.guardrails.maxStickMagnitude == 0 && !readOnly.guardrails.allowRealRobot, "the headless policy has no control guardrails")
+    check(AIPolicy.permanentlyAbsentMethods.count >= 12, "the permanently absent method list is populated")
+
+    // 各档位：档位越高能力越多；没有哪一档默认允许控制真机或重启代码
+    var previous: AIPermissionLevel?
+    for level in AIPermissionLevel.allCases {
+        let policy = AIPolicy.preset(level)
+        check(policy.level == level, "preset(\(level.rawValue)) keeps its level")
+        check(!policy.guardrails.allowRealRobot, "\(level.rawValue) does not allow a real robot by default")
+        check(!policy.guardrails.allowRestartRobotCode && !policy.guardrails.allowRebootRoboRIO,
+              "\(level.rawValue) does not allow restart or reboot by default")
+        if let previous {
+            check(previous < level, "levels are ordered (\(previous.rawValue) < \(level.rawValue))")
+        }
+        previous = level
+    }
+    check(AIPermissionLevel.off.idleFallback == .off && AIPermissionLevel.fullAccess.idleFallback == .readOnly,
+          "idle fallback is Off for Off and Read-Only for everything else")
+
+    // Sim-Only：回环上可以控制，真机一律不行
+    let sim = AIPolicy.preset(.simOnly)
+    check(sim.evaluate(.enable(mode: .teleop, target: loop, duration: 10)).isAllowed, "Sim-Only allows a 10 s teleop lease on loopback")
+    check(sim.evaluate(.virtualInput(target: loop)).isAllowed, "Sim-Only allows virtual input on loopback")
+    check(sim.evaluate(.nt4Write(topic: "/Anything/X", target: loop)).isAllowed, "Sim-Only allows NetworkTables writes on loopback")
+    let real = AIPolicyTarget(host: "10.0.0.2")
+    check(!real.verifiedLoopback, "an unverified target is treated as a real robot")
+    guard case .denied(let simReal) = sim.evaluate(.enable(mode: .teleop, target: real, duration: 1)) else {
+        check(false, "Sim-Only denies enabling a real robot")
+        return
+    }
+    check(simReal.reason == "sim_only_forces_loopback" && simReal.missing == "simOnly", "Sim-Only forces loopback")
+
+    // Ask-Before-Act：5 秒上限、只许 Teleop、真机要先审批
+    let ask = AIPolicy.preset(.askBeforeAct)
+    guard case .denied(let tooLong) = ask.evaluate(.enable(mode: .teleop, target: loop, duration: 10)) else {
+        check(false, "Ask-Before-Act rejects a 10 s enable")
+        return
+    }
+    check(tooLong.code == .exceededLimit && tooLong.missing == "maxEnableDurationSeconds", "enable duration is capped")
+    guard case .denied(let mode) = ask.evaluate(.enable(mode: .autonomous, target: loop, duration: 1)) else {
+        check(false, "Ask-Before-Act rejects autonomous")
+        return
+    }
+    check(mode.reason == "mode_not_allowed" && mode.missing == "allowedModes.autonomous", "mode allowlist is enforced")
+    guard case .denied(let badDuration) = ask.evaluate(.enable(mode: .teleop, target: loop, duration: .nan)) else {
+        check(false, "a NaN duration is rejected")
+        return
+    }
+    check(badDuration.code == .invalidArgument, "a NaN duration is INVALID_ARGUMENT")
+
+    var realAllowed = AIPolicy.preset(.askBeforeAct)
+    realAllowed.guardrails.allowRealRobot = true
+    let verifiedReal = AIPolicyTarget.verify(configuredHost: "10.0.0.2", resolvedAddresses: ["10.0.0.2"], peerAddress: "10.0.0.2")
+    check(!verifiedReal.verifiedLoopback && verifiedReal.rejection == nil, "a consistent real target is allowed but not loopback")
+    guard case .requiresApproval(let request) = realAllowed.evaluate(.enable(mode: .teleop, target: verifiedReal, duration: 1)) else {
+        check(false, "Ask-Before-Act asks before enabling a real robot")
+        return
+    }
+    check(request.reason == "per_enable_approval" && request.target == "10.0.0.2" && request.action == "enable",
+          "the enable approval request names the action and target")
+    guard case .requiresApproval(let modeRequest) = realAllowed.evaluate(.setMode(mode: .teleop, target: verifiedReal)) else {
+        check(false, "Ask-Before-Act asks before a mode change on a real robot")
+        return
+    }
+    check(modeRequest.reason == "ask_before_act" && modeRequest.action == "mode.set", "other real-robot actions ask with ask_before_act")
+    realAllowed.guardrails.requirePerEnableApproval = false
+    if case .requiresApproval(let plain) = realAllowed.evaluate(.enable(mode: .teleop, target: verifiedReal, duration: 1)) {
+        check(plain.reason == "ask_before_act", "without per-enable approval the level still asks")
+    } else {
+        check(false, "Ask-Before-Act still asks for a real enable without per-enable approval")
+    }
+    guard case .denied(let noReal) = AIPolicy.preset(.askBeforeAct).evaluate(.enable(mode: .teleop, target: verifiedReal, duration: 1)) else {
+        check(false, "a real robot is denied while allowRealRobot is off")
+        return
+    }
+    check(noReal.reason == "real_robot_not_allowed" && noReal.missing == "allowRealRobot", "real robots need allowRealRobot")
+
+    // Full-Access：档位本身不放行真机；人勾了「允许真机」之后，真机使能默认仍逐次审批
+    var full = AIPolicy.preset(.fullAccess)
+    check(full.evaluate(.practice(target: loop)).isAllowed, "Full-Access allows practice on loopback")
+    guard case .denied(let stillReal) = full.evaluate(.enable(mode: .teleop, target: verifiedReal, duration: 5)) else {
+        check(false, "Full-Access still denies a real robot until a human allows it")
+        return
+    }
+    check(stillReal.reason == "real_robot_not_allowed", "the level alone never allows a real robot")
+    full.guardrails.allowRealRobot = true
+    if case .requiresApproval(let perEnable) = full.evaluate(.enable(mode: .teleop, target: verifiedReal, duration: 5)) {
+        check(perEnable.reason == "per_enable_approval", "real enables need per-enable approval by default")
+    } else {
+        check(false, "Full-Access asks before each real enable by default")
+    }
+    full.guardrails.requirePerEnableApproval = false
+    check(full.evaluate(.enable(mode: .teleop, target: verifiedReal, duration: 5)).isAllowed,
+          "per-enable approval can be turned off by a human for a real target")
+    guard case .denied(let restart) = full.evaluate(.restartRobotCode(target: loop)) else {
+        check(false, "restarting robot code stays denied unless a human allows it")
+        return
+    }
+    check(restart.reason == "restart_robot_code_not_allowed", "restart is a separate, off-by-default guardrail")
+    guard case .denied(let reboot) = full.evaluate(.rebootRoboRIO(target: loop)) else {
+        check(false, "rebooting the roboRIO stays denied unless a human allows it")
+        return
+    }
+    check(reboot.reason == "reboot_roborio_not_allowed", "reboot is a separate, off-by-default guardrail")
+
+    // Bench-Tuning：只能写白名单前缀
+    let bench = AIPolicy.preset(.benchTuning)
+    check(bench.evaluate(.nt4Write(topic: "/SmartDashboard/kP", target: loop)).isAllowed, "Bench-Tuning allows /SmartDashboard/")
+    check(bench.evaluate(.nt4Write(topic: "/Tuning/x", target: loop)).isAllowed, "Bench-Tuning allows /Tuning/")
+    guard case .denied(let prefix) = bench.evaluate(.nt4Write(topic: "/LiveWindow/Swerve/x", target: loop)) else {
+        check(false, "Bench-Tuning denies a topic outside the prefix allowlist")
+        return
+    }
+    check(prefix.reason == "nt4_topic_prefix_not_allowed", "prefix allowlist is enforced")
+    guard case .denied(let invalidTopic) = bench.evaluate(.nt4Write(topic: "no-leading-slash", target: loop)) else {
+        check(false, "an invalid topic name is rejected")
+        return
+    }
+    check(invalidTopic.code == .invalidArgument, "an invalid topic name is INVALID_ARGUMENT")
+
+    // 错误码：互不相同的退出码，避开 shell 另有含义的 1 与 126–165
+    let codes = Set(AIErrorCode.allCases.map { $0.exitCode })
+    var distinct = Set<Int32>()
+    for code in AIErrorCode.allCases where code != .methodNotFound { distinct.insert(code.exitCode) }
+    check(distinct.count == AIErrorCode.allCases.count - 1, "error codes map to distinct exit codes (methodNotFound shares 2 with invalidArgument)")
+    check(codes.allSatisfy { $0 != 0 && $0 != 1 && !(126...165).contains($0) }, "exit codes avoid 0, 1 and 126-165")
+    check(AIErrorCode.methodNotFound.exitCode == AIErrorCode.invalidArgument.exitCode, "METHOD_NOT_FOUND is an argument error")
+    check(AIErrorCode(rawValue: "DENIED_BY_POLICY") == .deniedByPolicy, "error codes round-trip through their wire name")
+    check((try? AIJSON.decode(AIJSON.encodeToString(.array(AIErrorCode.allCases.map { $0.json })))) != nil, "error code JSON is valid")
+
+    // 动作名与策略快照
+    check(AIAction.nt4Write(topic: "/X", target: loop).name == "nt4.write" && AIAction.read(.console).name == "read.console",
+          "actions have stable names for the audit log")
+    let snapshot = readOnly.json
+    check(snapshot["level"].stringValue == "readOnly" && snapshot["allows"]["attach"].boolValue == true
+          && snapshot["allows"]["control"].boolValue == false && snapshot["allows"]["realRobot"].boolValue == false,
+          "the policy snapshot reports level and capabilities")
+}
+
+func aiPolicyTargetTests() {
+    // 回环的判定
+    for host in ["127.0.0.1", "127.5.6.7", "localhost", "LOCALHOST", "::1"] {
+        check(AIPolicy.isLoopbackHost(host), "\(host) is loopback")
+    }
+    for host in ["10.0.0.2", "192.168.1.2", "0.0.0.0", "localhost.evil.example", "127.0.0.1.evil.example", "", "172.17.0.1"] {
+        check(!AIPolicy.isLoopbackHost(host), "\(host) is not loopback")
+    }
+    check(AIPolicy.isLoopbackAddress("127.0.0.1") && !AIPolicy.isLoopbackAddress("128.0.0.1"), "loopback is 127.0.0.0/8")
+
+    // 三重核验：配置目标、解析结果、已连接对端
+    func rejection(_ host: String, _ resolved: [String]?, _ peer: String?) -> AIDenial? {
+        AIPolicyTarget.verify(configuredHost: host, resolvedAddresses: resolved, peerAddress: peer).rejection
+    }
+    check(rejection("localhost", ["127.0.0.1"], "127.0.0.1") == nil, "a consistent loopback target passes")
+    check(rejection("localhost", ["10.0.0.5"], nil)?.reason == "resolved_target_not_loopback",
+          "a loopback name resolving elsewhere is rejected")
+    check(rejection("localhost", ["127.0.0.1", "10.0.0.5"], nil)?.reason == "resolved_target_not_loopback",
+          "one non-loopback address in the answer is enough to reject")
+    check(rejection("localhost", ["127.0.0.1"], "10.0.0.9")?.reason == "peer_not_loopback",
+          "connecting to a non-loopback peer is rejected")
+    check(rejection("localhost", [], nil)?.reason == "target_unresolvable", "an empty answer is rejected")
+    check(rejection("", nil, nil)?.code == .invalidArgument, "an empty host is invalid")
+    check(rejection("local host", nil, nil)?.code == .invalidArgument, "whitespace in a host is invalid")
+    check(rejection("localhost", nil, nil) == nil, "a loopback name before resolution is not a defect")
+    check(rejection("10.0.0.2", ["10.0.0.2"], "10.0.0.2") == nil, "a consistent real target has no defect, it just is not loopback")
+    check(AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: ["127.0.0.1"], peerAddress: "127.0.0.1").verifiedLoopback,
+          "all three loopback make a verified loopback target")
+    check(!AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: nil, peerAddress: nil).verifiedLoopback,
+          "an unresolved loopback name is not yet verified")
+    check(!AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: ["127.0.0.1"], peerAddress: nil).verifiedLoopback,
+          "a loopback target stays unverified until the peer is known")
+    check(!AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: nil, peerAddress: "127.0.0.1").verifiedLoopback,
+          "a loopback target stays unverified until the name is resolved")
+
+    // 目标带拒绝时，动作直接被拒，原样带回原因
+    let tampered = AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: ["127.0.0.1"], peerAddress: "10.0.0.9")
+    guard case .denied(let denial) = AIPolicy.headlessReadOnly.evaluate(.nt4Read(target: tampered)) else {
+        check(false, "a tampered target is denied")
+        return
+    }
+    check(denial.reason == "peer_not_loopback" && denial.code == .deniedByPolicy, "the target's rejection is returned as is")
+
+    // 护栏就地合法化：写进去的值不可能越界
+    var guardrails = AIGuardrails()
+    guardrails.maxStickMagnitude = 7
+    check(guardrails.maxStickMagnitude == 1, "stick magnitude is capped at 1")
+    guardrails.maxStickMagnitude = -0.5
+    check(guardrails.maxStickMagnitude == 0, "a negative stick magnitude becomes 0")
+    guardrails.maxStickMagnitude = .nan
+    check(guardrails.maxStickMagnitude == 0, "a NaN stick magnitude becomes 0")
+    guardrails.maxStickMagnitude = .infinity
+    check(guardrails.maxStickMagnitude == 0, "an infinite stick magnitude becomes 0")
+    guardrails.maxEnableDurationSeconds = 99_999
+    check(guardrails.maxEnableDurationSeconds == AIGuardrails.maximumEnableDurationSeconds, "enable duration has a ceiling")
+    guardrails.maxEnableDurationSeconds = -3
+    check(guardrails.maxEnableDurationSeconds == 0, "a negative enable duration becomes 0")
+    guardrails.leaseIntervalSeconds = 0
+    check(guardrails.leaseIntervalSeconds == AIGuardrails.minimumLeaseIntervalSeconds, "the lease interval has a floor")
+    guardrails.leaseIntervalSeconds = 999
+    check(guardrails.leaseIntervalSeconds == AIGuardrails.maximumLeaseIntervalSeconds, "the lease interval has a ceiling")
+    guardrails.idleRevokeSeconds = 0.001
+    check(guardrails.idleRevokeSeconds == AIGuardrails.minimumIdleRevokeSeconds, "idle revoke has a floor")
+    guardrails.nt4WritePrefixAllowlist = [" /B/", "/A/", "/A/", "", "  "]
+    check(guardrails.nt4WritePrefixAllowlist == ["/A/", "/B/"], "prefix allowlist is trimmed, de-duplicated and sorted")
+
+    // 轴值硬裁剪：NaN 与无穷大归零，-0 归成 0
+    check(AIPolicy.clampAxis(.nan, magnitude: 1) == 0, "NaN axis becomes 0")
+    check(AIPolicy.clampAxis(.infinity, magnitude: 1) == 0, "+inf axis becomes 0")
+    check(AIPolicy.clampAxis(-.infinity, magnitude: 1) == 0, "-inf axis becomes 0")
+    check(AIPolicy.clampAxis(-0.0, magnitude: 1) == 0, "-0 axis becomes 0")
+    check(1 / AIPolicy.clampAxis(-0.0, magnitude: 1) > 0, "the zeroed axis is a positive zero")
+    check(AIPolicy.clampAxis(1.5, magnitude: 1) == 1 && AIPolicy.clampAxis(-1.5, magnitude: 1) == -1, "axes are clipped to the magnitude")
+    check(AIPolicy.clampAxis(0.9, magnitude: 0.25) == 0.25 && AIPolicy.clampAxis(0.1, magnitude: 0.25) == 0.1, "a smaller magnitude clips more")
+    check(AIPolicy.clampAxis(0.9, magnitude: 0) == 0, "magnitude 0 zeroes every axis")
+    check(AIPolicy.clampAxis(0.9, magnitude: .nan) == 0, "a NaN magnitude zeroes every axis")
+    check(AIPolicy.clampMagnitude(-1) == 0 && AIPolicy.clampMagnitude(2) == 1 && AIPolicy.clampMagnitude(.nan) == 0,
+          "clampMagnitude stays in 0...1")
+
+    // 主题名
+    check(AIPolicy.isValidTopicName("/SmartDashboard/X") && !AIPolicy.isValidTopicName("X")
+          && !AIPolicy.isValidTopicName("/a b") && !AIPolicy.isValidTopicName("/a\u{1B}b")
+          && !AIPolicy.isValidTopicName("/" + String(repeating: "x", count: 300)),
+          "topic names must be absolute, printable and bounded")
+}
+
+func aiPolicyHumanUpdateTests() {
+    let authority = AIPolicyAuthority(policy: .preset(.simOnly))
+    check(authority.current.level == .simOnly, "the authority starts with the given policy")
+
+    // 放宽：机器人使能中一律拒绝，原策略不变
+    var widened = AIPolicy.preset(.fullAccess)
+    widened.guardrails.allowRealRobot = false
+    guard case .rejected(let rejection) = authority.humanUpdate(to: widened, controlActive: true) else {
+        check(false, "relaxing while control is active is rejected")
+        return
+    }
+    check(rejection.reason == "policy_relaxation_requires_disabled" && rejection.missing == "robotDisabled",
+          "the rejection says the robot must be disabled")
+    check(authority.current.level == .simOnly, "a rejected update leaves the policy unchanged")
+
+    guard case .applied(let none) = authority.humanUpdate(to: widened, controlActive: false) else {
+        check(false, "relaxing while disabled is applied")
+        return
+    }
+    check(none.isEmpty && authority.current.level == .fullAccess, "a relaxed policy applies with no required action")
+
+    // 收紧：随时生效，使能中带回「立即失能」
+    var narrowed = authority.current
+    narrowed.guardrails.maxStickMagnitude = 0.5
+    narrowed.guardrails.allowNT4Write = false
+    guard case .applied(let whileActive) = authority.humanUpdate(to: narrowed, controlActive: true) else {
+        check(false, "tightening while control is active is applied")
+        return
+    }
+    check(Set(whileActive) == [.disableImmediately, .revokeLeases, .zeroVirtualInputs],
+          "tightening while enabled requires an immediate disable (\(whileActive))")
+    guard case .applied(let whileIdle) = authority.humanUpdate(to: AIPolicy.preset(.readOnly), controlActive: false) else {
+        check(false, "tightening while idle is applied")
+        return
+    }
+    check(Set(whileIdle) == [.revokeLeases, .zeroVirtualInputs], "tightening while idle does not ask for a disable (\(whileIdle))")
+    guard case .applied(let unchanged) = authority.humanUpdate(to: authority.current, controlActive: true) else {
+        check(false, "an identical policy is a no-op")
+        return
+    }
+    check(unchanged.isEmpty, "an identical policy requires no action")
+
+    // 改动清单：字段名与护栏一致，放宽与收紧分开列
+    let change = AIPolicy.compare(from: .preset(.simOnly), to: .preset(.benchTuning))
+    check(change.relaxed.contains("level"), "Bench-Tuning is a higher level than Sim-Only (\(change.relaxed))")
+    check(change.tightened.contains("maxEnableDurationSeconds") && change.tightened.contains("maxStickMagnitude")
+          && change.tightened.contains("allowedModes") && change.tightened.contains("nt4WritePrefixAllowlist"),
+          "Bench-Tuning tightens duration, magnitude, modes and the write allowlist relative to Sim-Only (\(change.tightened))")
+    let unlimited = AIPolicy.compare(from: .preset(.benchTuning), to: .preset(.simOnly))
+    check(unlimited.relaxed.contains("nt4WritePrefixAllowlist") && !unlimited.tightened.contains("nt4WritePrefixAllowlist"),
+          "an empty allowlist means unlimited, so reaching it is a relaxation")
+    let pure = AIPolicy.compare(from: .preset(.benchTuning), to: .preset(.fullAccess))
+    check(pure.isRelaxation && !pure.isTightening, "Full-Access vs Bench-Tuning only relaxes (\(pure.relaxed))")
+    guard case .applied = AIPolicy.validateHumanUpdate(from: .preset(.benchTuning), to: .preset(.fullAccess), controlActive: false) else {
+        check(false, "a pure relaxation is applied while disabled")
+        return
+    }
+    guard case .rejected = AIPolicy.validateHumanUpdate(from: .preset(.benchTuning), to: .preset(.fullAccess), controlActive: true) else {
+        check(false, "a pure relaxation is rejected while enabled")
+        return
+    }
+    var mixedPolicy = AIPolicy.preset(.fullAccess)
+    mixedPolicy.guardrails.allowNT4Write = false
+    let mixed = AIPolicy.compare(from: .preset(.benchTuning), to: mixedPolicy)
+    check(mixed.isRelaxation && mixed.isTightening, "a change can relax and tighten at once (\(mixed))")
+    guard case .rejected = AIPolicy.validateHumanUpdate(from: .preset(.benchTuning), to: mixedPolicy, controlActive: true) else {
+        check(false, "a mixed change counts as a relaxation")
+        return
+    }
+
+    // AI 侧只有判定：权限从 simOnly 降回 off 之后，同一个动作立刻被拒
+    _ = authority.humanUpdate(to: .default, controlActive: false)
+    check(authority.current.level == .off && !authority.evaluate(.attach).isAllowed, "Off denies attach after tightening")
+}
+
+// MARK: 租约
+
+func aiLeaseGuardTests() {
+    let clock = AIManualClock()
+    let healthy = SafetyGate.State(commConnected: true)
+    let loop = aiLoopback()
+
+    // Off / Read-Only：拿不到租约
+    for policy in [AIPolicy.default, .headlessReadOnly] {
+        let guardRail = AILeaseGuard(policy: policy, clock: clock)
+        guard case .failure(let denial) = guardRail.requestLease(session: "s", mode: .teleop, target: loop, duration: 5, safety: healthy) else {
+            check(false, "no lease at \(policy.level.rawValue)")
+            continue
+        }
+        check(denial.code == .deniedByPolicy, "no lease at \(policy.level.rawValue)")
+    }
+
+    // 续约（死人开关）：不续就到期
+    let guardRail = AILeaseGuard(policy: .preset(.simOnly), clock: clock)
+    guard case .success(let lease) = guardRail.requestLease(session: "session-a", mode: .teleop, target: loop, duration: 10, safety: healthy) else {
+        check(false, "Sim-Only grants a 10 s lease on loopback")
+        return
+    }
+    check(lease.renewalDeadline == 1 && lease.hardStopAt == 10 && lease.targetLoopback && lease.session == "session-a",
+          "the lease carries renewal deadline, hard stop and target")
+    check(guardRail.activeLease?.id == lease.id, "the lease is active")
+    clock.advance(by: 0.5)
+    guard case .success(let renewed) = guardRail.renew(leaseID: lease.id, session: "session-a") else {
+        check(false, "renewing before the deadline works")
+        return
+    }
+    check(renewed.renewalDeadline == 1.5, "renewal pushes the deadline forward (\(renewed.renewalDeadline))")
+    guard case .failure = guardRail.renew(leaseID: lease.id, session: "someone-else") else {
+        check(false, "another session cannot renew this lease")
+        return
+    }
+    guard case .failure = guardRail.renew(leaseID: 99, session: "session-a") else {
+        check(false, "an unknown lease cannot be renewed")
+        return
+    }
+    guard case .failure(let second) = guardRail.requestLease(session: "session-b", mode: .teleop, target: loop, duration: 5, safety: healthy) else {
+        check(false, "a second lease is refused while one is active")
+        return
+    }
+    check(second.code == .exceededLimit, "a second lease is EXCEEDED_LIMIT")
+
+    // 续晚了：租约当场结束并返回 TIMEOUT_AUTO_DISABLED，不用等 pollDue
+    clock.advance(by: 1.0)
+    guard case .failure(let overdue) = guardRail.renew(leaseID: lease.id, session: "session-a") else {
+        check(false, "renewing after the deadline fails")
+        return
+    }
+    check(overdue.code == .timeoutAutoDisabled && overdue.reason == "lease_renewal_overdue",
+          "a late renewal reports TIMEOUT_AUTO_DISABLED")
+    check(guardRail.activeLease == nil, "a late renewal ends the lease")
+    let expired = guardRail.drainEvents()
+    check(expired.contains(.leaseExpired(leaseID: lease.id, session: "session-a")), "the expiry is reported (\(expired))")
+    check(guardRail.drainEvents().isEmpty, "events are delivered once")
+    guard case .failure(let gone) = guardRail.renew(leaseID: lease.id, session: "session-a") else {
+        check(false, "renewing an ended lease fails")
+        return
+    }
+    check(gone.code == .invalidArgument && gone.reason == "unknown_lease", "an ended lease is unknown")
+
+    // 宿主定时推进时间（pollDue）也能让没人续的租约到期
+    guard case .success(let polled) = guardRail.requestLease(session: "session-a", mode: .teleop, target: loop, duration: 10, safety: healthy) else {
+        check(false, "a lease can be requested again")
+        return
+    }
+    clock.advance(by: 1.0)
+    guardRail.pollDue()
+    check(guardRail.activeLease == nil, "pollDue expires an unrenewed lease")
+    check(guardRail.drainEvents().contains(.leaseExpired(leaseID: polled.id, session: "session-a")), "pollDue reports the expiry")
+
+    // 时长上限：超限的时长策略直接拒绝；批下来的租约到点就停，续约也续不过上限
+    guard case .failure(let tooLong) = guardRail.requestLease(session: "s", mode: .teleop, target: loop, duration: 301, safety: healthy) else {
+        check(false, "a duration above the configured maximum is refused")
+        return
+    }
+    check(tooLong.code == .exceededLimit, "an over-long request is EXCEEDED_LIMIT")
+    var shortPolicy = AIPolicy.preset(.simOnly)
+    shortPolicy.guardrails.maxEnableDurationSeconds = 3
+    let cappedGuard = AILeaseGuard(policy: shortPolicy, clock: clock)
+    guard case .success(let capped) = cappedGuard.requestLease(session: "s", mode: .teleop, target: loop, duration: 3, safety: healthy) else {
+        check(false, "a lease at the configured maximum is granted")
+        return
+    }
+    check(capped.hardStopAt == capped.startedAt + 3, "the hard stop is the configured maximum")
+    var renewals = 0
+    var stopFailure: AIDenial?
+    for _ in 0..<10 {
+        clock.advance(by: 0.5)
+        switch cappedGuard.renew(leaseID: capped.id, session: "s") {
+        case .success: renewals += 1
+        case .failure(let denial): stopFailure = denial
+        }
+        if stopFailure != nil { break }
+    }
+    check(renewals == 5, "renewal keeps the lease alive only until the hard stop (\(renewals) renewals)")
+    check(stopFailure?.code == .timeoutAutoDisabled && stopFailure?.reason == "enable_duration_limit_reached",
+          "renewing at the hard stop reports TIMEOUT_AUTO_DISABLED (\(String(describing: stopFailure)))")
+    check(cappedGuard.drainEvents().contains(.leaseMaxDurationReached(leaseID: capped.id, session: "s")), "the hard stop is reported")
+
+    // 安全门：没连接就不发
+    guard case .failure(let gate) = guardRail.requestLease(session: "session-c", mode: .teleop, target: loop, duration: 5,
+                                                            safety: SafetyGate.State(commConnected: false)) else {
+        check(false, "the safety gate refuses without a robot connection")
+        return
+    }
+    check(gate.code == .blockedBySafetyGate, "the safety gate reports BLOCKED_BY_SAFETY_GATE")
+    guard case .failure(let estop) = guardRail.requestLease(session: "session-c", mode: .teleop, target: loop, duration: 5,
+                                                             safety: SafetyGate.State(commConnected: true, estopEngaged: true)) else {
+        check(false, "the safety gate refuses while e-stop is engaged")
+        return
+    }
+    check(estop.code == .blockedBySafetyGate, "e-stop reports BLOCKED_BY_SAFETY_GATE")
+
+    // 释放与撤销
+    guard case .success(let released) = guardRail.requestLease(session: "session-c", mode: .teleop, target: loop, duration: 5, safety: healthy) else {
+        check(false, "a lease can be requested after the safety gate refusals")
+        return
+    }
+    check(!guardRail.release(leaseID: released.id, session: "other"), "only the holder can release")
+    check(guardRail.release(leaseID: released.id, session: "session-c"), "the holder releases")
+    check(guardRail.drainEvents().contains(.leaseReleased(leaseID: released.id, session: "session-c")), "the release is reported")
+
+    guard case .success(let revoked) = guardRail.requestLease(session: "session-c", mode: .teleop, target: loop, duration: 5, safety: healthy) else {
+        check(false, "a lease can be requested again after a release")
+        return
+    }
+    guardRail.revokeLease(code: .abortedByHuman)
+    check(guardRail.activeLease == nil, "revoking ends the lease")
+    check(guardRail.drainEvents().contains(.leaseRevoked(leaseID: revoked.id, session: "session-c", code: .abortedByHuman)),
+          "the revocation carries the reason")
+
+    // 空闲撤权：一段时间没有被接受的指令，档位回落到 Read-Only
+    var idlePolicy = AIPolicy.preset(.simOnly)
+    idlePolicy.guardrails.idleRevokeSeconds = 2
+    let idler = AILeaseGuard(policy: idlePolicy, clock: clock)
+    idler.noteActivity()
+    clock.advance(by: 1)
+    idler.pollDue()
+    check(idler.effectiveLevel == .simOnly, "still Sim-Only one second after activity")
+    idler.noteActivity()
+    clock.advance(by: 1)
+    idler.pollDue()
+    check(idler.effectiveLevel == .simOnly, "activity resets the idle timer")
+    clock.advance(by: 1.1)
+    idler.pollDue()
+    check(idler.effectiveLevel == .readOnly, "idle for longer than idleRevokeSeconds falls back to Read-Only")
+    check(idler.drainEvents().contains(.idleRevoked(from: .simOnly, to: .readOnly)), "the downgrade is reported")
+    check(idler.configuredLevel == .simOnly, "the configured level is unchanged by an idle downgrade")
+    guard case .failure = idler.requestLease(session: "s", mode: .teleop, target: loop, duration: 5, safety: healthy) else {
+        check(false, "no lease after the idle downgrade")
+        return
+    }
+    idler.noteActivity()
+    check(idler.effectiveLevel == .readOnly, "activity does not undo an idle downgrade")
+    idler.applyPolicy(idlePolicy)
+    check(idler.effectiveLevel == .simOnly, "a human policy update restores the level")
+
+    // 重试风暴熔断：窗口内被拒太多次，之后一律 RATE_LIMITED，冷却后恢复
+    let breaker = AILeaseGuard(policy: .preset(.simOnly), clock: clock)
+    _ = breaker.drainEvents()
+    for attempt in 1...5 {
+        guard case .failure(let denial) = breaker.requestLease(session: "storm", mode: .teleop, target: realTarget(), duration: 5, safety: healthy) else {
+            check(false, "a real robot is denied under Sim-Only (attempt \(attempt))")
+            return
+        }
+        check(denial.code == .deniedByPolicy, "the denial itself is still DENIED_BY_POLICY on attempt \(attempt)")
+    }
+    check(breaker.summary().breakerRejectionsInWindow == 5, "five rejections are counted")
+    guard case .failure(let tripped) = breaker.requestLease(session: "storm", mode: .teleop, target: realTarget(), duration: 5, safety: healthy) else {
+        check(false, "the sixth rejection trips the breaker")
+        return
+    }
+    check(tripped.code == .deniedByPolicy && breaker.drainEvents().contains { event in
+        if case .breakerTripped = event { return true }
+        return false
+    }, "the sixth rejection trips the breaker and reports it")
+    guard case .failure(let cooling) = breaker.requestLease(session: "storm", mode: .teleop, target: loop, duration: 5, safety: healthy) else {
+        check(false, "a valid request is refused during the cooldown")
+        return
+    }
+    check(cooling.code == .rateLimited && cooling.reason == "circuit_breaker_cooldown", "the cooldown answers RATE_LIMITED")
+    clock.advance(by: 29)
+    breaker.pollDue()
+    guard case .failure = breaker.requestLease(session: "storm", mode: .teleop, target: loop, duration: 5, safety: healthy) else {
+        check(false, "still cooling one second before the cooldown ends")
+        return
+    }
+    clock.advance(by: 1.1)
+    breaker.pollDue()
+    guard case .success = breaker.requestLease(session: "storm", mode: .teleop, target: loop, duration: 5, safety: healthy) else {
+        check(false, "requests are accepted again after the cooldown")
+        return
+    }
+    let recovered = breaker.drainEvents()
+    check(recovered.contains { if case .breakerCooldownEnded = $0 { return true }; return false }, "the end of the cooldown is reported")
+
+    // 复位之后：单次被拒不会熔断
+    _ = breaker.release(leaseID: breaker.activeLease?.id ?? 0, session: "storm")
+    _ = breaker.drainEvents()
+    guard case .failure = breaker.requestLease(session: "storm", mode: .teleop, target: realTarget(), duration: 5, safety: healthy) else {
+        check(false, "a lone rejection after the reset")
+        return
+    }
+    guard case .success = breaker.requestLease(session: "storm", mode: .teleop, target: loop, duration: 5, safety: healthy) else {
+        check(false, "a single rejection after the reset does not trip the breaker")
+        return
+    }
+    check(!breaker.drainEvents().contains { if case .breakerTripped = $0 { return true }; return false },
+          "no breaker event after a single rejection")
+
+    // 半开：熔断、冷却结束后，第一条请求又被拒，立刻重新熔断
+    _ = breaker.release(leaseID: breaker.activeLease?.id ?? 0, session: "storm")
+    _ = breaker.drainEvents()
+    for attempt in 1...6 {
+        guard case .failure = breaker.requestLease(session: "storm", mode: .teleop, target: realTarget(), duration: 5, safety: healthy) else {
+            check(false, "rejection number \(attempt) of the second storm")
+            return
+        }
+    }
+    _ = breaker.drainEvents()
+    clock.advance(by: 30.5)
+    breaker.pollDue()
+    guard case .failure(let halfOpen) = breaker.requestLease(session: "storm", mode: .teleop, target: realTarget(), duration: 5, safety: healthy) else {
+        check(false, "half-open: the first request after the cooldown is denied")
+        return
+    }
+    check(halfOpen.code == .deniedByPolicy, "half-open: the denial itself is still DENIED_BY_POLICY")
+    let retrip = breaker.drainEvents()
+    check(retrip.contains { if case .breakerTripped = $0 { return true }; return false }, "half-open: one rejection trips again (\(retrip))")
+    guard case .failure(let again) = breaker.requestLease(session: "storm", mode: .teleop, target: loop, duration: 5, safety: healthy) else {
+        check(false, "half-open: the breaker is cooling again")
+        return
+    }
+    check(again.code == .rateLimited, "half-open: a valid request gets RATE_LIMITED")
+    clock.advance(by: 30.5)
+    breaker.pollDue()
+    guard case .success(let afterReset) = breaker.requestLease(session: "storm", mode: .teleop, target: loop, duration: 5, safety: healthy) else {
+        check(false, "a valid request succeeds after the second cooldown")
+        return
+    }
+    let reset = breaker.drainEvents()
+    check(reset.contains { if case .breakerReset = $0 { return true }; return false }, "a success after the cooldown resets the breaker (\(reset))")
+    _ = breaker.release(leaseID: afterReset.id, session: "storm")
+
+    // 收紧策略撤销在途租约
+    let tightener = AILeaseGuard(policy: .preset(.simOnly), clock: clock)
+    guard case .success(let live) = tightener.requestLease(session: "s", mode: .teleop, target: loop, duration: 30, safety: healthy) else {
+        check(false, "a lease for the tightening test")
+        return
+    }
+    tightener.applyPolicy(.preset(.readOnly), requiredActions: [.revokeLeases])
+    check(tightener.activeLease == nil, "tightening the policy revokes the lease")
+    check(tightener.drainEvents().contains(.leaseRevoked(leaseID: live.id, session: "s", code: .deniedByPolicy)), "the revocation is reported")
+    check(tightener.configuredLevel == .readOnly && tightener.summary().effectiveLevel == .readOnly, "the guard follows the new policy")
+}
+
+private func realTarget() -> AIPolicyTarget { AIPolicyTarget(host: "10.0.0.2") }
+
+// MARK: 输入仲裁
+
+func aiInputArbitratorTests() {
+    let clock = AIManualClock()
+    var policy = AIPolicy.preset(.simOnly)
+    let loop = aiLoopback()
+    let arbitrator = AIInputArbitrator(policy: { policy }, target: { loop }, clock: clock, inputTTL: 0.5)
+    let denied = AIPolicy.preset(.readOnly)
+    policy = denied
+    guard case .denied(let refusal) = arbitrator.inject(slot: 0, axes: [0.5]) else {
+        check(false, "Read-Only refuses virtual input")
+        return
+    }
+    check(refusal.code == .deniedByPolicy, "virtual input is denied under Read-Only")
+    check(arbitrator.current().isNeutral, "nothing is stored after a refusal")
+    policy = .preset(.simOnly)
+    guard case .denied(let badSlot) = arbitrator.inject(slot: 6, axes: [0.5]) else {
+        check(false, "slot 6 does not exist")
+        return
+    }
+    check(badSlot.code == .invalidArgument, "an out-of-range slot is INVALID_ARGUMENT")
+    check(!aiApplied(arbitrator.inject(slot: -1, axes: [1])), "a negative slot is refused")
+
+    // 注入、限幅、TTL
+    guard case .applied = arbitrator.inject(slot: 0, axes: [0.5, -2, .nan, .infinity, 0.25], buttons: 0b101, povs: [-1, 90, 400]) else {
+        check(false, "Sim-Only accepts input in slot 0")
+        return
+    }
+    let state = arbitrator.current()
+    check(state.slots[0].axes == [0.5, -1, 0, 0, 0.25], "axes are clipped and non-finite values zeroed (\(state.slots[0].axes))")
+    check(state.slots[0].buttons == 0b101, "buttons pass through")
+    check(state.slots[0].povs == [-1, 90, -1], "POV values outside 0...359 become -1 (\(state.slots[0].povs))")
+    check(state.slots[1].isNeutral, "other slots stay neutral")
+    check(!state.isNeutral, "the state is not neutral")
+    policy.guardrails.maxStickMagnitude = 0.25
+    check(arbitrator.current().slots[0].axes == [0.25, -0.25, 0, 0, 0.25], "a tightened magnitude applies on the next read")
+    policy = .preset(.simOnly)
+    clock.advance(by: 0.4)
+    check(!arbitrator.current().isNeutral, "input is still live before the TTL")
+    clock.advance(by: 0.2)
+    check(arbitrator.current().isNeutral, "input expires after the TTL")
+    clock.advance(by: 1)
+    check(arbitrator.current().isNeutral, "input stays neutral")
+
+    // 每次读取都按当下的策略裁剪：策略收紧后读出来就是零
+_ =     arbitrator.inject(slot: 1, axes: [0.9])
+    policy = denied
+    check(arbitrator.current().isNeutral, "a policy that no longer allows input zeroes it on read")
+    policy = .preset(.simOnly)
+    check(arbitrator.current().isNeutral, "the zeroed state stays zero after the policy is restored")
+_ =     arbitrator.inject(slot: 2, axes: [0.3])
+    check(arbitrator.clear(), "clear() reports that values were present")
+    check(!arbitrator.clear() && arbitrator.current().isNeutral, "clear() is idempotent")
+
+    // 人工打断：立即归零，带明确状态
+_ =     arbitrator.inject(slot: 0, axes: [0.7])
+    arbitrator.setHuman(.physicalInput, active: true)
+    check(arbitrator.isInterrupted && arbitrator.interruption?.kind == .physicalInput, "physical input interrupts")
+    check(arbitrator.current().isNeutral, "interruption zeroes everything")
+    guard case .interrupted(let by) = arbitrator.inject(slot: 0, axes: [0.7]) else {
+        check(false, "injection is refused while interrupted")
+        return
+    }
+    check(by == .physicalInput, "the refusal names the interruption")
+    arbitrator.setHuman(.physicalInput, active: false)
+    check(!arbitrator.isInterrupted, "releasing physical input ends the interruption")
+    check(aiApplied(arbitrator.inject(slot: 0, axes: [0.7])), "input is accepted again")
+
+    // 急停与切断是锁存的：信号消失也不解除
+    arbitrator.setHuman(.estop, active: true)
+    arbitrator.setHuman(.estop, active: false)
+    check(arbitrator.isInterrupted && arbitrator.interruption?.kind == .estop, "e-stop stays latched")
+    check(AIInputArbitrator.HumanInterruptionKind.estop.isLatched && !AIInputArbitrator.HumanInterruptionKind.humanPause.isLatched,
+          "only e-stop and cut-off latch")
+    arbitrator.setHuman(.humanPause, active: true)
+    check(arbitrator.interruption?.kind == .estop, "e-stop outranks a pause")
+    arbitrator.clearLatch(.estop)
+    check(arbitrator.interruption?.kind == .humanPause, "clearing the e-stop latch reveals the pause underneath")
+    arbitrator.clearLatch(.humanPause)
+    check(arbitrator.interruption?.kind == .humanPause, "clearLatch ignores non-latching events")
+    arbitrator.setHuman(.humanPause, active: false)
+    check(!arbitrator.isInterrupted, "a pause can be released")
+    arbitrator.setHuman(.cutOff, active: true)
+    check(arbitrator.interruption?.kind == .cutOff, "cut-off interrupts")
+    check(arbitrator.setHuman(.cutOff, active: false).contains(.cutOff), "cut-off ignores an inactive report")
+    arbitrator.clearLatch(.cutOff)
+    check(!arbitrator.isInterrupted, "cut-off clears through clearLatch")
+
+    // 没有连接目标时不能注入
+    let detached = AIInputArbitrator(policy: { .preset(.simOnly) }, target: { AIPolicyTarget(host: "") }, clock: clock)
+    guard case .denied = detached.inject(slot: 0, axes: [1]) else {
+        check(false, "no target means no input")
+        return
+    }
+
+    // 摇杆与整体状态的边界
+    check(AIVirtualJoystick(axes: [1], buttons: 1, povs: [0]).isNeutral == false && AIVirtualJoystick.neutral.isNeutral,
+          "joystick neutrality")
+    check(AIVirtualJoystick.sanitizedPOV(-1) == -1 && AIVirtualJoystick.sanitizedPOV(0) == 0
+          && AIVirtualJoystick.sanitizedPOV(359) == 359 && AIVirtualJoystick.sanitizedPOV(360) == -1
+          && AIVirtualJoystick.sanitizedPOV(Int32.min) == -1, "POV sanitisation")
+_ =     arbitrator.inject(AIVirtualJoystick(axes: Array(repeating: 0.4, count: 40)), into: 0)
+    check(arbitrator.current().slots[0].axes.count == AIVirtualJoystick.maximumAxes, "axes are capped at 12")
+    let json = arbitrator.current().json
+    check(json["neutral"].boolValue == false && json["activeSlots"].arrayValue?.count == 1
+          && json["activeSlots"][0]["axes"].arrayValue?.count == AIVirtualJoystick.maximumAxes,
+          "the state serialises only the active slots (\(AIJSON.encodeToString(json).prefix(60)))")
+    check(AIInputArbitrator.defaultInputTTL == 0.5 && AIInputArbitrator.maximumInputTTL == 2, "TTL defaults")
+    let clampedTTL = AIInputArbitrator(policy: { policy }, target: { loop }, clock: clock, inputTTL: 99)
+_ =     clampedTTL.inject(slot: 0, axes: [1])
+    clock.advance(by: 2.5)
+    check(clampedTTL.current().isNeutral, "the TTL can never exceed 2 s")
+}
+
+// MARK: 不可信数据
+
+func aiUntrustedDataTests() {
+    let escaped = AIUntrustedData("ok\u{1B}[31mred\u{1B}[0m", source: .robotConsoleStdout)
+    check(escaped.text == "ok\\u001B[31mred\\u001B[0m", "terminal escape sequences are made visible (\(escaped.text))")
+    let bidi = AIUntrustedData("a\u{202E}b\u{200B}c\u{FEFF}d\u{2066}e", source: .nt4String)
+    check(bidi.text == "a\\u202Eb\\u200Bc\\uFEFFd\\u2066e", "bidi and zero-width characters are made visible (\(bidi.text))")
+    let newlines = AIUntrustedData("line1\r\nline2\rlone\ttab\n", source: .robotConsoleStderr)
+    check(newlines.text == "line1\nline2\\u000Dlone\ttab\n", "CRLF folds to LF, a lone CR is escaped, tab and LF stay")
+    check(AIUntrustedData("\u{7F}\u{9B}\u{85}", source: .nt4Topic).text == "\\u007F\\u009B\\u0085", "DEL and C1 controls are escaped")
+    check(AIUntrustedData("plain 中文 émoji 🤖", source: .canDiagnostic).text == "plain 中文 émoji 🤖", "ordinary text passes unchanged")
+
+    // 截断：按 UTF-8 字符边界
+    let long = String(repeating: "中", count: 100)
+    let truncated = AIUntrustedData(long, source: .robotConsoleStdout, maximumBytes: 10)
+    check(truncated.truncated && truncated.text == "中中中" && truncated.originalByteCount == 300,
+          "truncation lands on a character boundary (\(truncated.text.utf8.count) bytes)")
+    check(!AIUntrustedData("ok", source: .nt4String, maximumBytes: 4096).truncated, "short text is not truncated")
+    let capped = AIUntrustedData(String(repeating: "x", count: 100_000), source: .nt4String, maximumBytes: 1_000_000)
+    check(capped.text.utf8.count == AIUntrustedData.absoluteMaximumBytes, "the per-field ceiling cannot be raised past 64 KiB")
+    check(AIUntrustedData(long, source: .nt4String, maximumBytes: 0).text.isEmpty, "a zero budget cannot fit a multi-byte character")
+    check(!AIUntrustedData("", source: .nt4String).truncated, "empty text is not truncated")
+    let raw = AIUntrustedData(bytes: [0x61, 0xFF, 0x62], source: .canDiagnostic)
+    check(raw.text.hasPrefix("a") && raw.text.hasSuffix("b") && raw.text.count == 3, "invalid UTF-8 decodes with a replacement character")
+    check(raw.originalByteCount == 3, "byte input counts the raw bytes")
+
+    // 封装形状
+    let wrapped = AIUntrustedData("value\u{1B}", source: .nt4String, maximumBytes: 4)
+    let json = wrapped.json
+    check(json["untrusted"].boolValue == true && json["source"].stringValue == "nt4.string", "untrusted flag and source are present")
+    check(json["truncated"].boolValue == true && json["originalByteCount"].intValue == 6 && json["text"].stringValue == "valu",
+          "the wrapper reports truncation and the original size (\(json))")
+    for source in AIUntrustedData.Source.allCases {
+        let encoded = AIUntrustedData("x", source: source).json
+        check(AIUntrustedData(json: encoded) == AIUntrustedData("x", source: source), "\(source.rawValue) round-trips")
+        check(encoded["source"].stringValue == source.rawValue, "\(source.rawValue) keeps its wire name")
+    }
+    check(AIUntrustedData(json: ["untrusted": false, "source": "nt4.string", "text": "x"]) == nil, "a wrapper without untrusted: true is rejected")
+    check(AIUntrustedData(json: ["untrusted": true, "source": "made.up", "text": "x"]) == nil, "an unknown source is rejected")
+    check(AIUntrustedData(json: ["untrusted": true, "source": "nt4.string", "text": "x"]) != nil, "a minimal wrapper is accepted")
+    let reescaped = AIUntrustedData(json: ["untrusted": true, "source": "nt4.string", "text": "a\u{1B}b"])
+    check(reescaped?.text == "a\\u001Bb", "text is re-escaped when it comes back from a frame")
+
+    // 辅助函数
+    check(AIUntrustedData.sanitizedText("ab\u{1B}cd", maximumBytes: 4) == "ab", "sanitizedText stops before an escape it cannot fit")
+    check(AIUntrustedData.sanitizedText("ab\u{1B}cd", maximumBytes: 40) == "ab\\u001Bcd", "sanitizedText escapes control characters")
+    check(AIUntrustedData.escapeControlCharacters(in: "a\u{0}b\u{9B}c\td") == "a\\u0000b\\u009Bc\td", "escapeControlCharacters keeps tabs")
+    let roundTripped = try? AIJSON.decode(AIJSON.encodeToString(["v": wrapped.json]))
+    check(roundTripped?["v"]["text"].stringValue == "valu", "the wrapper survives the JSON codec")
+}
+
+// MARK: 审计
+
+func aiAuditLogTests() {
+    try? aiAuditLogBody()
+}
+
+private func aiAuditLogBody() throws {
+    let root = aiTempDirectory("audit")
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    // 目录必须存在
+    let missing = root.appendingPathComponent("missing", isDirectory: true)
+    check((try? AIAuditLog(directory: missing)) == nil, "the audit directory must exist")
+
+    var now = Date(timeIntervalSince1970: 1_000)
+    let directory = root.appendingPathComponent("log", isDirectory: true)
+    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    guard let log = try? AIAuditLog(directory: directory, clock: { now }) else {
+        check(false, "the audit log opens on an existing directory")
+        return
+    }
+    for index in 1...6 {
+        now = Date(timeIntervalSince1970: 1_000 + Double(index))
+        let written = log.append(session: index % 2 == 0 ? "even" : "odd", action: index == 3 ? "estop_reset" : "status",
+                                 parameters: ["n": .int(Int64(index))], decision: index == 3 ? .denied : .allowed,
+                                 errorCode: index == 3 ? .methodNotFound : nil, reason: index == 3 ? "unknown_method" : nil)
+        check(written, "record \(index) is written")
+    }
+    log.close()
+
+    let reopened = try AIAuditLog(directory: directory, clock: { now })
+    defer { reopened.close() }
+    let all = try reopened.read(AIAuditLog.Query(newestFirst: false))
+    check(all.count == 6, "six records are on disk (\(all.count))")
+    check(all.map(\.sequence) == Array(1...6).map(Int64.init), "sequence numbers increase (\(all.map(\.sequence)))")
+    let newestFirst = try reopened.read()
+    check(newestFirst.first?.sequence == 6 && newestFirst.last?.sequence == 1, "the default order is newest first")
+    let limited = try reopened.read(AIAuditLog.Query(limit: 2))
+    check(limited.map(\.sequence) == [6, 5], "limit keeps the newest records")
+    let window = try reopened.read(AIAuditLog.Query(since: Date(timeIntervalSince1970: 1_003), until: Date(timeIntervalSince1970: 1_005),
+                                                     newestFirst: false))
+    check(window.map(\.sequence) == [3, 4], "time filters select records 3 and 4 (\(window.map(\.sequence)))")
+    let evens = try reopened.read(AIAuditLog.Query(newestFirst: false, session: "even"))
+    check(evens.map(\.sequence) == [2, 4, 6], "the session filter works")
+    let deniedRecord = all[2]
+    check(deniedRecord.action == "estop_reset" && deniedRecord.decision == .denied && deniedRecord.errorCode == .methodNotFound
+          && deniedRecord.reason == "unknown_method" && deniedRecord.parameters["n"].intValue == 3,
+          "a denied action keeps its error code, reason and parameters")
+
+    // 导出：一行一条合法 JSON，能原样读回
+    let exported = try reopened.exportJSONL(AIAuditLog.Query(newestFirst: false))
+    let lines = exported.split(separator: 0x0A)
+    check(lines.count == 6 && exported.last == 0x0A, "export is one JSON object per line")
+    let decoded = lines.compactMap { try? AIJSON.decode(Data($0)) }
+    check(decoded.count == 6, "every exported line is valid JSON")
+    check(decoded.compactMap { AIAuditRecord.fromJSON($0) }.map(\.sequence) == Array(1...6).map(Int64.init), "exported records round-trip")
+    check(decoded[0]["seq"].intValue == 1 && decoded[0]["session"].stringValue == "odd" && decoded[0]["action"].stringValue == "status"
+          && decoded[0]["decision"].stringValue == "allowed", "the exported shape has seq, time, session, action, decision")
+    let destination = root.appendingPathComponent("export.jsonl")
+    try reopened.export(AIAuditLog.Query(newestFirst: false), to: destination)
+    check(try Data(contentsOf: destination) == exported, "export(to:) writes the same bytes")
+    check((try? reopened.export(to: destination)) == nil, "export refuses to overwrite an existing file")
+    #if !os(Windows)
+    let link = root.appendingPathComponent("export-link.jsonl")
+    try? FileManager.default.createSymbolicLink(at: link, withDestinationURL: destination)
+    check((try? reopened.export(to: link)) == nil, "export refuses a symbolic link as destination")
+    #endif
+
+    // 参数摘要有上限：进日志的自由文本不会无限长
+    reopened.append(session: "s", action: "big", parameters: ["blob": .string(String(repeating: "x", count: 50_000))], decision: .allowed)
+    let big = try reopened.read(AIAuditLog.Query(limit: 1))
+    let parameterBytes = big.first.map { AIJSON.encodeToString($0.parameters).utf8.count } ?? -1
+    check(parameterBytes > 0 && parameterBytes <= AIAuditRecord.defaultMaximumParameterBytes,
+          "parameters are bounded in the log (\(parameterBytes) bytes)")
+
+    // 轮转：到量就换文件，磁盘上最多两份
+    var tinyOptions = AIAuditLog.Options()
+    tinyOptions.maximumFileBytes = 700
+    let rotatingDirectory = root.appendingPathComponent("rotating", isDirectory: true)
+    try? FileManager.default.createDirectory(at: rotatingDirectory, withIntermediateDirectories: true)
+    guard let rotating = try? AIAuditLog(directory: rotatingDirectory, options: tinyOptions, clock: { now }) else {
+        check(false, "a rotating log opens")
+        return
+    }
+    for index in 0..<80 {
+        rotating.append(session: "s\(index)", action: "status", parameters: ["n": .int(Int64(index)), "pad": .string(String(repeating: "p", count: 40))],
+                      decision: .allowed)
+    }
+    rotating.close()
+    check(FileManager.default.fileExists(atPath: rotating.rotatedFileURL.path), "a rotated file exists after enough writes")
+    let kept = try AIAuditLog(directory: rotatingDirectory, options: tinyOptions, clock: { now }).read(AIAuditLog.Query(newestFirst: false))
+    check(!kept.isEmpty && kept.count < 80 && kept.map(\.sequence) == kept.map(\.sequence).sorted(),
+          "reading spans the rotated file and the live file in order (\(kept.count) records)")
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: rotatingDirectory.path))?.sorted() ?? []
+    check(names.allSatisfy { $0.hasPrefix("ai-audit") }, "only audit files live in the directory (\(names))")
+
+    // 符号链接：审计文件不能是链接，否则别处的文件会被接上
+    #if !os(Windows)
+    let outside = root.appendingPathComponent("outside.jsonl")
+    try? Data("keep".utf8).write(to: outside)
+    let trapped = root.appendingPathComponent("trapped", isDirectory: true)
+    try? FileManager.default.createDirectory(at: trapped, withIntermediateDirectories: true)
+    try? FileManager.default.createSymbolicLink(at: trapped.appendingPathComponent(AIAuditLog.fileName), withDestinationURL: outside)
+    let trappedLog = try? AIAuditLog(directory: trapped)
+    check(trappedLog == nil, "an audit file that is a symbolic link is rejected at open")
+    check(try Data(contentsOf: outside) == Data("keep".utf8), "the link target is left untouched")
+    #endif
+
+    // 路径工具
+    let inner = root.appendingPathComponent("a/b/c.txt")
+    check(AISafePath.contained(inner, within: root), "a path below the root is contained")
+    check(!AISafePath.contained(root, within: root), "the root itself is not strictly contained")
+    let sibling = root.deletingLastPathComponent().appendingPathComponent(root.lastPathComponent + "-sibling/x")
+    check(!AISafePath.contained(sibling, within: root), "a sibling with the same prefix is not contained")
+    check(AISafePath.isDirectory(root) && !AISafePath.isRegularFile(root), "directory checks")
+    #if !os(Windows)
+    let alias = root.appendingPathComponent("alias")
+    try? FileManager.default.createSymbolicLink(at: alias, withDestinationURL: directory)
+    check(AISafePath.isSymbolicLink(alias) && AISafePath.isDirectory(alias), "a symbolic link is reported as a link")
+    check(AISafePath.canonicalURL(root.appendingPathComponent("alias/x")).path.hasSuffix("/log/x"), "canonicalURL resolves links")
+    #endif
+}
