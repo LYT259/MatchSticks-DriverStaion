@@ -74,7 +74,7 @@ AI 助手要读 Driver Station 的状态、控制台、日志和 NetworkTables�
 
 ### 6. 本机 IPC
 
-- 传输：macOS 与 Linux 用 Unix 域套接字，目录 0700、套接字 0600。Windows 用命名管道，ACL 只许当前登录用户。不监听网卡，不用 HTTP 端口，浏览器页面与 DNS Rebinding 都够不着。
+- 传输：macOS 与 Linux 用 Unix 域套接字，目录 0700、套接字 0600。Windows 用命名管道，ACL 只许当前登录用户。不监听网卡，不用 HTTP 端口，浏览器页面与 DNS Rebinding 都够不着。Windows 上接走一条连接后立刻建下一个管道实例，管道名上始终有实例在听，两条连接之间不留空档。
 - 端点必须可信。目录得是当前用户自己的 0700 目录，不对就拒绝，不替调用方改权限。路径上是符号链接或别的东西时不清理、不连接。只清理自己留下的、确认已经没人监听的旧套接字。连上之后核对对端用户与对端路径。
 - 端点位置依次取：环境变量 `MATCHSTICKS_DS_AI_IPC_DIR`、`XDG_RUNTIME_DIR/matchsticks-ds/`、`/tmp/matchsticks-ds-ai-ipc-<uid>/`。Windows 是 `\\.\pipe\MatchSticks-DriverStation-AI-CLI`。
 - 帧格式是 NDJSON，一行一个 JSON 对象，单行上限 1 MiB。

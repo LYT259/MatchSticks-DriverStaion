@@ -57,7 +57,7 @@ public enum AILogExport {
         for name in names {
             let logs = base.appendingPathComponent(name, isDirectory: true)
                 .appendingPathComponent("Logs", isDirectory: true)
-            if AISafePath.isDirectory(logs) { return logs }
+            if AISafePath.isDirectory(logs) { return AISafePath.canonicalURL(logs) }
         }
         return nil
     }
