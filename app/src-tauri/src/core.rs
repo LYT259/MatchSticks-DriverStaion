@@ -495,7 +495,9 @@ pub fn spawn_ui_liveness_probe(app: AppHandle) {
 
 /// 探针与冒烟用的原生状态读取，派发到主线程（AppKit 的主线程检查会拦别的线程），macOS 之外为空实现。
 mod probe_native {
+    #[cfg(target_os = "macos")]
     type Object = *mut std::ffi::c_void;
+    #[cfg(target_os = "macos")]
     type Selector = *const std::ffi::c_void;
 
     #[cfg(target_os = "macos")]
