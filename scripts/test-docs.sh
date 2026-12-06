@@ -131,12 +131,18 @@ contains(development, "简体中文 / English")
 contains(release_kit, "简体中文 / English")
 # 可行性研究报告属内部文档：不得被跟踪，也不得被公开文档链接
 contains(development, "内部文档，不入公开库")
-# 可行性研究报告不得被 git 跟踪（2026-11-29 曾因误 add 回索引而漏删）
-_report_tracked = subprocess.run(["git", "-c", "core.quotepath=false", "ls-files", "--", "可行性研究报告.md"],
-                                 check=False, capture_output=True, text=True)
-require(not _report_tracked.stdout.strip(), "可行性研究报告.md 仍被 git 跟踪：必须 git rm --cached 并加入 .gitignore")
+# 可行性研究报告与项目红皮书不得被 git 跟踪（2026-11-29 曾因误 add 回索引而漏删；2026-12-06 补入项目红皮书）
+_gitignore_lines = Path(".gitignore").read_text(encoding="utf-8").splitlines()
+for _private_doc in ["可行性研究报告.md", "项目红皮书.md"]:
+    _tracked = subprocess.run(["git", "-c", "core.quotepath=false", "ls-files", "--", _private_doc],
+                              check=False, capture_output=True, text=True)
+    require(not _tracked.stdout.strip(), f"{_private_doc} 仍被 git 跟踪：必须 git rm --cached 并加入 .gitignore")
+    require(_private_doc in _gitignore_lines, f".gitignore 必须包含 {_private_doc}")
+    _ignored = subprocess.run(["git", "check-ignore", "-q", _private_doc], check=False)
+    require(_ignored.returncode == 0, f"{_private_doc} 必须被 .gitignore 忽略")
 for doc in public_docs:
     absent(doc, "](可行性研究报告.md)")
+    absent(doc, "](项目红皮书.md)")
 for doc in rule_docs:
     absent(doc, "文件随对应功能分支合入")
     absent(doc, "本页暂不预设链接")
