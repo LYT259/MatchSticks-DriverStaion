@@ -1,0 +1,513 @@
+//! 全局停机键的只读监听（ADR-0021）：应用未聚焦时的 Space / Enter / Backspace。
+//!
+//! 红线：不注册系统热键——`RegisterHotKey` / `tauri-plugin-global-shortcut` 会全局吞掉空格和回车。
+//! 这里只做只读观察：事件原样放行，空闲时桥接层自己会忽略「别的应用里的停机键」。
+//! 监听只看三个键码，不记录、不转发任何其他按键。
+//!
+//! 就绪状态如实上报给桥接层（`ds_core_set_global_stop_state`）：未就绪时后端拒绝使能，回环探针会话除外。
+//!   macOS   CGEventTap（session tap，listenOnly）+ 输入监控权限 + 安全输入检测；监听循环另有存活探测
+//!   Windows WH_KEYBOARD_LL 低级钩子（只观察、总是 CallNextHookEx）；钩子靠本线程的消息泵投递，所以存活
+//!           证据 = 钩子句柄有效 + 消息泵在转
+//!   Linux   X11 XInput2 原始按键事件（root 窗口上被动接收，不抓键）；Wayland 没有全局只读观察的手段，
+//!           如实上报 notSupported
+use crate::ffi::{Core, GLOBAL_STOP, StopKey, StopSource};
+use std::sync::{Arc, Mutex};
+
+// MARK: 键码映射（纯函数）
+
+/// macOS 虚拟键码（与原生 Shortcuts.swift 同一套）：49 Space、36 Return、76 小键盘 Enter、51 Backspace。
+pub fn stop_key_from_mac_virtual_key(code: u16) -> Option<i32> {
+    match code {
+        49 => Some(StopKey::SPACE),
+        36 | 76 => Some(StopKey::ENTER),
+        51 => Some(StopKey::BACKSPACE),
+        _ => None,
+    }
+}
+
+/// Windows 虚拟键码：VK_SPACE、VK_RETURN、VK_BACK。
+pub fn stop_key_from_windows_vk(vk: u32) -> Option<i32> {
+    match vk {
+        0x20 => Some(StopKey::SPACE),
+        0x0D => Some(StopKey::ENTER),
+        0x08 => Some(StopKey::BACKSPACE),
+        _ => None,
+    }
+}
+
+/// X11 keysym：XK_space、XK_Return、XK_KP_Enter、XK_BackSpace。带修饰位的 keysym（如 Ctrl+Space）不算。
+pub fn stop_key_from_x11_keysym(keysym: u32) -> Option<i32> {
+    match keysym {
+        0x20 => Some(StopKey::SPACE),
+        0xFF0D | 0xFF8D => Some(StopKey::ENTER),
+        0xFF08 => Some(StopKey::BACKSPACE),
+        _ => None,
+    }
+}
+
+pub const WAYLAND_SESSION: &str = "Wayland sessions cannot observe keys globally";
+pub const NO_DISPLAY_SERVER: &str = "no display server to listen on";
+
+/// Linux 上这份会话能不能做全局只读监听。`Err(原因)` = 没有可监听的全局事件源，必须如实报 `notSupported`，
+/// 绝不能连上什么就报就绪。三个参数取自环境变量 `XDG_SESSION_TYPE` / `WAYLAND_DISPLAY` / `DISPLAY`。
+pub fn linux_session_decision(
+    session_type: Option<&str>,
+    wayland_display: Option<&str>,
+    display: Option<&str>,
+) -> Result<(), &'static str> {
+    // Wayland 下 XWayland 只看得到 X 客户端的按键：不是全局观察。只有会话明示是 X11 才信 X；
+    // 设了 WAYLAND_DISPLAY 而没写会话类型，按 Wayland 处理。
+    let explicit_x11 = session_type == Some("x11");
+    if session_type == Some("wayland") || (!explicit_x11 && wayland_display.is_some()) {
+        return Err(WAYLAND_SESSION);
+    }
+    if display.is_none() {
+        // 没有 X 可连（串口 / 纯 SSH 会话）：无处监听
+        return Err(NO_DISPLAY_SERVER);
+    }
+    Ok(())
+}
+
+// MARK: 就绪状态
+
+/// 就绪状态的唯一出口：去重后报给桥接层。
+#[derive(Clone)]
+pub struct Readiness(Arc<(Mutex<i32>, Core)>);
+
+impl Readiness {
+    fn new(core: Core) -> Self {
+        Self(Arc::new((Mutex::new(GLOBAL_STOP::NOT_REPORTED), core)))
+    }
+
+    /// 上报；状态没变则不打扰桥接层。返回是否发生变化。
+    fn publish(&self, state: i32) -> bool {
+        let mut last = self.0 .0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *last == state {
+            return false;
+        }
+        *last = state;
+        self.0 .1.set_global_stop_state(state);
+        true
+    }
+
+    fn core(&self) -> &Core {
+        &self.0 .1
+    }
+
+    /// 把监听到的停机键交给桥接层裁决。全局来源：输入焦点与修饰键只有前台来源才有意义。
+    fn report(&self, key: i32) -> i32 {
+        self.core().stop_key(key, StopSource::GLOBAL, false, false)
+    }
+}
+
+/// 启动全局停机监听（每个进程一次）。`core` 必须是 UI 驱动的同一个桥接实例。
+pub fn spawn_global_stop_listener(core: Core) {
+    let readiness = Readiness::new(core);
+    std::thread::Builder::new()
+        .name("ds-global-stop".into())
+        .spawn(move || platform::run(readiness))
+        .ok();
+}
+
+/// 请求系统授予「输入监控」（macOS 首次调用会弹系统提示；已授权时立即返回 true）。
+/// 其余平台没有对应权限，恒为 0。返回 1 = 已授权 / 已发起请求。
+pub fn request_listen_access() -> i32 {
+    u8::from(platform::request_listen_access()) as i32
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+mod platform {
+    use super::{Readiness, GLOBAL_STOP};
+
+    pub fn run(readiness: Readiness) {
+        readiness.publish(GLOBAL_STOP::NOT_SUPPORTED);
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    }
+
+    pub fn request_listen_access() -> bool {
+        false
+    }
+}
+
+// MARK: macOS — CGEventTap listenOnly
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::{Readiness, GLOBAL_STOP};
+    use std::ffi::{c_double, c_int, c_long, c_void};
+    use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    type CFRef = *const c_void;
+    type MachPortRef = *mut c_void;
+    type CGEventRef = *mut c_void;
+    type CGEventTapProxy = *mut c_void;
+    type CGEventTapCallBack = extern "C" fn(CGEventTapProxy, c_int, CGEventRef, *mut c_void) -> CGEventRef;
+
+    const K_CG_SESSION_EVENT_TAP: c_int = 1;
+    const K_CG_HEAD_INSERT_EVENT_TAP: c_int = 0;
+    /// 只读：事件原样放行，不需要辅助功能权限，但仍需输入监控权限才收得到事件
+    const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: c_int = 1;
+    const K_CG_EVENT_KEY_DOWN: c_int = 10;
+    // kCGEventTapDisabledByTimeout = 0xFFFFFFFE、kCGEventTapDisabledByUserInput = 0xFFFFFFFF
+    const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: c_int = -2;
+    const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: c_int = -1;
+    const K_CG_KEYBOARD_EVENT_KEYCODE: c_int = 9;
+    // kCFRunLoopRunFinished
+    const K_CF_RUN_LOOP_RUN_FINISHED: c_int = 1;
+    const PROBE_INTERVAL: Duration = Duration::from_millis(250);
+    const STALE_AFTER_MS: u64 = 2_000;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventTapCreate(tap: c_int, place: c_int, options: c_int, events_of_interest: u64,
+                            callback: CGEventTapCallBack, user_info: *mut c_void) -> MachPortRef;
+        fn CGEventTapEnable(tap: MachPortRef, enable: bool);
+        fn CGEventTapIsEnabled(tap: MachPortRef) -> bool;
+        fn CGEventGetIntegerValueField(event: CGEventRef, field: c_int) -> i64;
+        fn CGPreflightListenEventAccess() -> bool;
+        fn CGRequestListenEventAccess() -> bool;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFMachPortCreateRunLoopSource(allocator: CFRef, port: MachPortRef, order: c_long) -> CFRef;
+        fn CFRunLoopGetCurrent() -> CFRef;
+        fn CFRunLoopAddSource(run_loop: CFRef, source: CFRef, mode: CFRef);
+        fn CFRunLoopRunInMode(mode: CFRef, seconds: c_double, return_after_source_handled: u8) -> c_int;
+    }
+
+    // IsSecureEventInputEnabled：安全输入（密码框等）打开时事件流读不到停机键
+    #[link(name = "Carbon", kind = "framework")]
+    extern "C" {
+        fn IsSecureEventInputEnabled() -> bool;
+    }
+
+    static READINESS: OnceLock<Readiness> = OnceLock::new();
+    static TAP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    /// 监听循环最近一次探测的时刻（进程启动后的毫秒数）；0 = 还没转过
+    static LAST_PROBE: AtomicU64 = AtomicU64::new(0);
+    static STARTED: OnceLock<Instant> = OnceLock::new();
+
+    extern "C" fn tap_callback(_proxy: CGEventTapProxy, kind: c_int, event: CGEventRef, _user: *mut c_void) -> CGEventRef {
+        unsafe {
+            match kind {
+                K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT | K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT => {
+                    // 系统因超时 / 用户操作临时停用了 tap：立即恢复（与原生 recoverDisabledTap 同）
+                    let tap = TAP.load(Ordering::Relaxed);
+                    if !tap.is_null() { CGEventTapEnable(tap, true); }
+                }
+                K_CG_EVENT_KEY_DOWN => {
+                    if event.is_null() { return event; }
+                    let code = CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE);
+                    if let Some(key) = super::stop_key_from_mac_virtual_key(u16::try_from(code).unwrap_or(u16::MAX)) {
+                        if let Some(readiness) = READINESS.get() { readiness.report(key); }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // listenOnly：只读观察，事件原样放行
+        event
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFRunLoopDefaultMode: CFRef;
+    }
+
+    pub fn run(readiness: Readiness) {
+        let _ = READINESS.set(readiness.clone());
+        let _ = STARTED.set(Instant::now());
+        std::thread::Builder::new()
+            .name("ds-global-stop-watchdog".into())
+            .spawn({
+                let readiness = readiness.clone();
+                move || watchdog(readiness)
+            })
+            .ok();
+        let mut tap: MachPortRef = std::ptr::null_mut();
+        loop {
+            unsafe {
+                if tap.is_null() {
+                    if !CGPreflightListenEventAccess() {
+                        // 未授权：不建 tap，等用户在「权限与帮助」里发起请求
+                        readiness.publish(GLOBAL_STOP::PERMISSION_REQUIRED);
+                        std::thread::sleep(PROBE_INTERVAL);
+                        continue;
+                    }
+                    tap = CGEventTapCreate(K_CG_SESSION_EVENT_TAP, K_CG_HEAD_INSERT_EVENT_TAP, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                                           1u64 << K_CG_EVENT_KEY_DOWN, tap_callback, std::ptr::null_mut());
+                    if tap.is_null() {
+                        readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+                        std::thread::sleep(PROBE_INTERVAL);
+                        continue;
+                    }
+                    TAP.store(tap, Ordering::Relaxed);
+                    CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0), kCFRunLoopDefaultMode);
+                }
+                let evidence = if !CGPreflightListenEventAccess() {
+                    GLOBAL_STOP::PERMISSION_REQUIRED
+                } else if !CGEventTapIsEnabled(tap) {
+                    // tap 被系统停用：先尝试恢复，仍不可用才报未就绪
+                    CGEventTapEnable(tap, true);
+                    if CGEventTapIsEnabled(tap) { secure_or_ready() } else { GLOBAL_STOP::LISTENER_UNAVAILABLE }
+                } else {
+                    secure_or_ready()
+                };
+                readiness.publish(evidence);
+                LAST_PROBE.store(millis_since_start(), Ordering::Relaxed);
+                if CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0) == K_CF_RUN_LOOP_RUN_FINISHED {
+                    // 运行循环没有源了（tap 被系统回收）：丢掉它，下一轮重建
+                    TAP.store(std::ptr::null_mut(), Ordering::Relaxed);
+                    tap = std::ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    unsafe fn secure_or_ready() -> i32 {
+        if IsSecureEventInputEnabled() { GLOBAL_STOP::SECURE_INPUT } else { GLOBAL_STOP::READY }
+    }
+
+    /// 监听循环的存活探测：循环卡住（回调里阻塞、系统不再调度）超过 2 秒 → 未就绪。
+    fn watchdog(readiness: Readiness) {
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let last = LAST_PROBE.load(Ordering::Relaxed);
+            if last != 0 && millis_since_start().saturating_sub(last) > STALE_AFTER_MS {
+                readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+            }
+        }
+    }
+
+    fn millis_since_start() -> u64 {
+        STARTED.get().map(|started| started.elapsed().as_millis() as u64).unwrap_or(0)
+    }
+
+    pub fn request_listen_access() -> bool {
+        unsafe { CGPreflightListenEventAccess() || CGRequestListenEventAccess() }
+    }
+}
+
+// MARK: Windows — WH_KEYBOARD_LL
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::{Readiness, GLOBAL_STOP};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_SYSKEYDOWN,
+    };
+
+    const PING: u32 = WM_APP + 0x5D53; // "MS"
+    const STALE_AFTER_MS: u64 = 2_000;
+
+    static READINESS: OnceLock<Readiness> = OnceLock::new();
+    static THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    /// 消息泵最近一次转动的时间戳（毫秒）
+    static LAST_PUMP: AtomicU64 = AtomicU64::new(0);
+    static STARTED: OnceLock<Instant> = OnceLock::new();
+
+    unsafe extern "system" fn low_level_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 {
+            LAST_PUMP.store(millis_since_start(), Ordering::Relaxed);
+            let kind = wparam as u32;
+            if (kind == WM_KEYDOWN || kind == WM_SYSKEYDOWN) && lparam != 0 {
+                let info = &*(lparam as *const KBDLLHOOKSTRUCT);
+                if let Some(key) = super::stop_key_from_windows_vk(info.vkCode) {
+                    if let Some(readiness) = READINESS.get() { readiness.report(key); }
+                }
+            }
+        }
+        // 只读观察：原样放行，空闲时也不会吞掉别的应用的空格 / 回车
+        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+    }
+
+    pub fn run(readiness: Readiness) {
+        let _ = READINESS.set(readiness.clone());
+        let _ = STARTED.set(Instant::now());
+        std::thread::Builder::new()
+            .name("ds-global-stop-watchdog".into())
+            .spawn({
+                let readiness = readiness.clone();
+                move || watchdog(readiness)
+            })
+            .ok();
+        unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            let hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard), module, 0);
+            if hook.is_null() {
+                readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+                return;
+            }
+            THREAD_ID.store(GetCurrentThreadId(), Ordering::Relaxed);
+            readiness.publish(GLOBAL_STOP::READY);
+            let mut message: MSG = std::mem::zeroed();
+            while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+                LAST_PUMP.store(millis_since_start(), Ordering::Relaxed);
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            THREAD_ID.store(0, Ordering::Relaxed);
+            let _ = UnhookWindowsHookEx(hook);
+            readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+        }
+    }
+
+    /// 钩子回调靠本线程的消息泵投递；泵不转 = 钩子已失效（系统会在超时后移除它）。
+    /// 每 500ms 给泵投一个空消息，2 秒内没被处理就报未就绪。
+    fn watchdog(readiness: Readiness) {
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let thread = THREAD_ID.load(Ordering::Relaxed);
+            if thread == 0 { continue; }
+            unsafe {
+                let _ = PostThreadMessageW(thread, PING, 0, 0);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let last = LAST_PUMP.load(Ordering::Relaxed);
+            if millis_since_start().saturating_sub(last) > STALE_AFTER_MS {
+                readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+            } else {
+                readiness.publish(GLOBAL_STOP::READY);
+            }
+        }
+    }
+
+    fn millis_since_start() -> u64 {
+        STARTED.get().map(|started| started.elapsed().as_millis() as u64).unwrap_or(0)
+    }
+
+    pub fn request_listen_access() -> bool {
+        true
+    }
+}
+
+// MARK: Linux — X11 XInput2 原始按键事件
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::{Readiness, GLOBAL_STOP};
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xinput;
+    use x11rb::protocol::Event;
+    use x11rb::rust_connection::RustConnection;
+    // x11rb 把扩展请求放在两个同名的 ConnectionExt trait 里，方法名带扩展前缀；不导入就调不到
+    use x11rb::protocol::xinput::ConnectionExt as _; // xinput_xi_query_version / xinput_xi_select_events
+    use x11rb::protocol::xproto::ConnectionExt as _; // get_keyboard_mapping
+
+    /// XIAllMasterDevices 之外的「所有设备」： XIAllMasterDevices = 1 不含从设备，原始事件来自从设备
+    const XI_ALL_DEVICES: xinput::DeviceId = 0;
+
+    pub fn run(readiness: Readiness) {
+        // 会话本身没有可监听的全局事件源（Wayland、没有显示服务器）：如实报不支持。这不是会自己变好的状态，
+        // 不重试、不刷屏。
+        if let Err(reason) = session_decision() {
+            eprintln!("global stop listener: {reason}");
+            readiness.publish(GLOBAL_STOP::NOT_SUPPORTED);
+            return;
+        }
+        loop {
+            match listen(&readiness) {
+                Ok(()) => return,
+                Err(error) => {
+                    // X 连不上 / 扩展不可用：不是安全事件，但不能假装就绪；2 秒后重试
+                    eprintln!("global stop listener: {error}");
+                    readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+                }
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    fn session_decision() -> Result<(), &'static str> {
+        super::linux_session_decision(
+            std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+            std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+            std::env::var("DISPLAY").ok().as_deref(),
+        )
+    }
+
+    fn listen(readiness: &Readiness) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (conn, screen) = x11rb::connect(None)?;
+        let root = conn.setup().roots.get(screen).map(|setup| setup.root).ok_or("no default screen")?;
+        conn.xinput_xi_query_version(2, 0)?.reply()?;
+        // root 窗口上被动接收原始按键：不抓键（XGrabKey 会吞键），不影响任何客户端
+        conn.xinput_xi_select_events(root, &[xinput::EventMask {
+            deviceid: XI_ALL_DEVICES,
+            mask: vec![xinput::XIEventMask::RAW_KEY_PRESS],
+        }])?.check()?;
+        let mut keymap = Keymap::load(&conn)?;
+        readiness.publish(GLOBAL_STOP::READY);
+        loop {
+            match conn.wait_for_event()? {
+                Event::XinputRawKeyPress(key) => {
+                    if let Some(keysym) = keymap.keysym(u8::try_from(key.detail).unwrap_or(u8::MAX)) {
+                        if let Some(stop_key) = super::stop_key_from_x11_keysym(keysym) {
+                            readiness.report(stop_key);
+                        }
+                    } else {
+                        // 键盘映射变了（换键盘 / 改布局）：重新加载再试一次
+                        keymap = Keymap::load(&conn)?;
+                        if let Some(keysym) = keymap.keysym(u8::try_from(key.detail).unwrap_or(u8::MAX)) {
+                            if let Some(stop_key) = super::stop_key_from_x11_keysym(keysym) {
+                                readiness.report(stop_key);
+                            }
+                        }
+                    }
+                }
+                Event::MappingNotify(_) => keymap = Keymap::load(&conn)?,
+                Event::Error(error) => return Err(format!("X11 error event: {error:?}").into()),
+                _ => {}
+            }
+        }
+    }
+
+    /// 主键盘的 keycode → keysym 表（核心协议的 GetKeyboardMapping）。
+    struct Keymap {
+        first: u8,
+        keysyms: Vec<u32>,
+        per_keycode: usize,
+        cache: HashMap<u8, Option<u32>>,
+    }
+
+    impl Keymap {
+        fn load(conn: &RustConnection) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+            let (first, last) = (conn.setup().min_keycode, conn.setup().max_keycode);
+            let reply = conn.get_keyboard_mapping(first, last - first + 1)?.reply()?;
+            let per_keycode = usize::from(reply.keysyms_per_keycode);
+            if per_keycode == 0 {
+                return Err("empty keyboard mapping".into());
+            }
+            Ok(Self { first, keysyms: reply.keysyms, per_keycode, cache: HashMap::new() })
+        }
+
+        /// 该 keycode 的任一层 keysym 是停机键才返回；不是停机键的 keycode 一律 None。
+        fn keysym(&mut self, keycode: u8) -> Option<u32> {
+            if let Some(found) = self.cache.get(&keycode) {
+                return *found;
+            }
+            let index = usize::from(keycode.checked_sub(self.first)?);
+            let layers = self.keysyms.get(index * self.per_keycode..(index + 1) * self.per_keycode)?;
+            let found = layers.iter().copied().find(|keysym| super::stop_key_from_x11_keysym(*keysym).is_some());
+            self.cache.insert(keycode, found);
+            found
+        }
+    }
+
+    pub fn request_listen_access() -> bool {
+        true
+    }
+}

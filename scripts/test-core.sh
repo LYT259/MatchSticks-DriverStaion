@@ -10,7 +10,9 @@
 #   手柄识别与映射、练习时序、设置前缀迁移、数据目录迁移、双语表、WebUI 路由与回环 socket、
 #   联机练习房间（协议编解码、房间码、房主权威状态机、多成员内存回环；局域网传输层与房间发现走真实
 #   TCP/UDP 与线程，全部绑 127.0.0.1 的临时端口，不占固定端口）、
-#   SocketCompat 薄层回环往返（Linux 用 poll，Windows 用 Winsock select）。
+#   SocketCompat 薄层回环往返（Linux 用 poll，Windows 用 Winsock select）、
+#   Tauri 壳安全对等（ADR-0021；CoreBridge 后端门禁 / 运行态锁 / 停机键 / 生命周期失能 / 看门狗与机器人急停回环；
+#   随 DSCoreTests 一起构建 libDSCoreFFI，回环用例只用隔离端口 UDP 12730/12731、TCP 12732）。
 # 不覆盖：macOS App / SwiftUI / Sparkle / 打包版 E2E（由 test-ui.sh、test-update.sh、test-e2e.sh 承担）。
 #
 # 用法：scripts/test-core.sh [--release]
