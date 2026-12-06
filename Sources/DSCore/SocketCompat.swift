@@ -988,8 +988,9 @@ public enum SocketCompat {
             path.withCString { mkdir($0, 0o700) }
         }
 
+        /// 改权限位。mode_t 在 Darwin 上是 16 位、在 Linux 上是 32 位，这里显式转一次。
         public static func setPermissions(_ path: String, bits: UInt16) -> Bool {
-            path.withCString { chmod($0, bits) == 0 }
+            path.withCString { chmod($0, mode_t(bits)) == 0 }
         }
 
         /// unlink。目录删不掉；符号链接删的是链接本身。
