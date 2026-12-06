@@ -44,21 +44,29 @@ private func nt4TestSendFrame(_ sock: Int32, payload: Data) {
     _ = SocketCompat.sendData(sock, frame)
 }
 
+private func nt4TestHandshake(_ sock: Int32, host: String, port: UInt16) -> Bool {
+    let handshake = "GET /nt HTTP/1.1\r\nHost: \(host):\(port)\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let data = Data(handshake.utf8)
+    guard SocketCompat.sendData(sock, data) == data.count else { return false }
+    var header = Data()
+    var byte: UInt8 = 0
+    while header.count < 4096 {
+        guard SocketCompat.receive(sock, &byte, 1) == 1 else { return false }
+        header.append(byte)
+        if header.suffix(4) == Data([0x0D, 0x0A, 0x0D, 0x0A]) {
+            // 必须以状态行开头：握手完成前插入的任何 WebSocket 帧都算失败
+            return String(decoding: header, as: UTF8.self).hasPrefix("HTTP/1.1 101")
+        }
+    }
+    return false
+}
+
 private func nt4TestSubscribeAndRead(_ server: NT4Server, host: String, port: UInt16) -> Data? {
     let sock = nt4TestConnect(host, port: port)
     guard sock >= 0 else { return nil }
     defer { SocketCompat.closeSocket(sock) }
-    let handshake = "GET /nt HTTP/1.1\r\nHost: \(host):\(port)\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-        + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
-    _ = SocketCompat.sendData(sock, Data(handshake.utf8))
-    var header = Data()
-    var byte: UInt8 = 0
-    while header.count < 4096 {
-        guard SocketCompat.receive(sock, &byte, 1) == 1 else { return nil }
-        header.append(byte)
-        if header.suffix(4) == Data([0x0D, 0x0A, 0x0D, 0x0A]) { break }
-    }
-    guard String(decoding: header, as: UTF8.self).contains("101") else { return nil }
+    guard nt4TestHandshake(sock, host: host, port: port) else { return nil }
     nt4TestSendFrame(sock, payload: Data("[{\"method\":\"subscribe\",\"params\":{\"topics\":[\"/Dscomm/Control/\"],\"subuid\":7,\"options\":{\"prefix\":true,\"all\":true}}}]".utf8))
     Thread.sleep(forTimeInterval: 0.05)
     server.set(name: "/Dscomm/Control/ControlData", .raw(Data([1, 2, 3])))
@@ -138,7 +146,8 @@ func nt4LoopbackIsolationTests() {
         check(false, "AUTO_SIM NT4: a local non-loopback IPv4 is available for the negative socket test")
     }
     server.stop()
-    check(!server.isRunning && server.listeningEndpoint == nil, "AUTO_SIM NT4: stopped service has no listening endpoint")
+    server.stop()
+    check(!server.isRunning && server.listeningEndpoint == nil, "AUTO_SIM NT4: stopped service has no listening endpoint; repeated stop is safe")
 
     let blocker = SocketCompat.tcpSocket()
     var loopback = SocketCompat.loopbackAddress(port: 0)
@@ -168,6 +177,7 @@ func nt4LoopbackIsolationTests() {
     if failedOutside >= 0 { SocketCompat.closeSocket(failedOutside) }
     SocketCompat.closeSocket(blocker)
     rejected.stop()
+    rejected.stop()
 
     let manual = NT4Server(port: 0)
     manual.start()
@@ -185,4 +195,166 @@ func nt4LoopbackIsolationTests() {
         check(false, "ordinary NT4 listener actually starts")
     }
     manual.stop()
+    manual.stop()
+
+    for iteration in 0..<20 {
+        let racing = NT4Server(port: 0)
+        racing.start(loopbackOnly: true)
+        guard let endpoint = nt4ListeningEndpoint(racing) else {
+            check(false, "repeated stop fixture \(iteration) actually starts")
+            return
+        }
+        let client = nt4TestConnect("127.0.0.1", port: endpoint.port)
+        check(client >= 0, "repeated stop fixture \(iteration) accepts a real client")
+        racing.stop()
+        racing.stop()
+        if client >= 0 { SocketCompat.closeSocket(client) }
+    }
+}
+
+/// 连上真实服务器、完成 HTTP Upgrade，再返回套接字；返回 -1 表示夹具失败
+private func nt4TestUpgradedClient(_ server: NT4Server, label: String) -> (sock: Int32, port: UInt16)? {
+    guard let endpoint = nt4ListeningEndpoint(server) else {
+        check(false, "\(label): listener actually starts")
+        return nil
+    }
+    let sock = nt4TestConnect("127.0.0.1", port: endpoint.port)
+    guard sock >= 0 else {
+        check(false, "\(label): accepts a client")
+        return nil
+    }
+    SocketCompat.setReceiveTimeout(sock, seconds: 4)
+    guard nt4TestHandshake(sock, host: "127.0.0.1", port: endpoint.port) else {
+        check(false, "\(label): completes the HTTP upgrade")
+        SocketCompat.closeSocket(sock)
+        return nil
+    }
+    return (sock, endpoint.port)
+}
+
+/// 等服务器主动断开，返回 recv 结果（0 = 对端关闭）与耗时；调用方负责关闭套接字
+private func nt4TestAwaitServerClose(_ sock: Int32) -> (received: Int, elapsed: TimeInterval) {
+    var byte: UInt8 = 0
+    let started = Date()
+    let received = SocketCompat.receive(sock, &byte, 1)
+    return (received, Date().timeIntervalSince(started))
+}
+
+private func nt4TestAwaitNoClients(_ server: NT4Server) -> Bool {
+    let deadline = Date().addingTimeInterval(3)
+    while Date() < deadline && server.connectionCount > 0 { Thread.sleep(forTimeInterval: 0.02) }
+    return server.connectionCount == 0
+}
+
+func nt4LifecycleHardeningTests() {
+    for (declaredLength, label) in [(UInt64(NT4Server.maximumFramePayloadBytes) + 1, "above the 1MiB cap"),
+                                    (UInt64(1) << 63, "beyond Int.max")] {
+        let oversizedServer = NT4Server(port: 0)
+        oversizedServer.start(loopbackOnly: true)
+        if let client = nt4TestUpgradedClient(oversizedServer, label: "NT4 \(label) fixture") {
+            // 0x82 = FIN+binary，0x7F = 64 位长度；只发帧头，不带掩码也不带载荷
+            var extendedLength = declaredLength.bigEndian
+            var oversizedFrame = Data([0x82, 0x7F])
+            withUnsafeBytes(of: &extendedLength) { oversizedFrame.append(contentsOf: $0) }
+            _ = SocketCompat.sendData(client.sock, oversizedFrame)
+            let closed = nt4TestAwaitServerClose(client.sock)
+            check(closed.received == 0 && closed.elapsed < 0.9,
+                  "64-bit frame length \(label) is rejected from its header alone (got \(closed.received) after \(closed.elapsed)s)")
+            SocketCompat.closeSocket(client.sock)
+        }
+        oversizedServer.stop()
+    }
+
+    let timeoutServer = NT4Server(port: 0)
+    timeoutServer.start(loopbackOnly: true)
+    guard let timeoutEndpoint = nt4ListeningEndpoint(timeoutServer) else {
+        check(false, "NT4 handshake timeout fixture actually starts")
+        return
+    }
+    let silentClient = nt4TestConnect("127.0.0.1", port: timeoutEndpoint.port)
+    check(silentClient >= 0, "NT4 handshake timeout fixture accepts a silent client")
+    if silentClient >= 0 {
+        SocketCompat.setReceiveTimeout(silentClient, seconds: 4)
+        let closed = nt4TestAwaitServerClose(silentClient)
+        check(closed.received == 0 && closed.elapsed >= 0.5 && closed.elapsed < 3.5,
+              "silent HTTP upgrade is closed within the bounded handshake window (got \(closed.received) after \(closed.elapsed)s)")
+        SocketCompat.closeSocket(silentClient)
+        check(nt4TestAwaitNoClients(timeoutServer), "NT4 client closed during its handshake leaves the client table")
+    }
+    timeoutServer.stop()
+
+    let partialServer = NT4Server(port: 0)
+    partialServer.start(loopbackOnly: true)
+    if let client = nt4TestUpgradedClient(partialServer, label: "NT4 partial-frame timeout fixture") {
+        _ = SocketCompat.sendData(client.sock, Data([0x82, 0x7E, 0x00, 0x10]))
+        let closed = nt4TestAwaitServerClose(client.sock)
+        check(closed.received == 0 && closed.elapsed >= 0.5 && closed.elapsed < 3.5,
+              "partial WebSocket frame is closed after its read timeout (got \(closed.received) after \(closed.elapsed)s)")
+        SocketCompat.closeSocket(client.sock)
+        check(nt4TestAwaitNoClients(partialServer), "NT4 client stuck mid-frame leaves the client table")
+    }
+    partialServer.stop()
+
+    let idleServer = NT4Server(port: 0)
+    idleServer.start(loopbackOnly: true)
+    if let client = nt4TestUpgradedClient(idleServer, label: "NT4 idle client fixture") {
+        Thread.sleep(forTimeInterval: 1.6)
+        check(idleServer.connectionCount == 1, "idle NT4 client survives repeated receive timeouts")
+        SocketCompat.closeSocket(client.sock)
+        check(nt4TestAwaitNoClients(idleServer),
+              "NT4 client that closes after an idle timeout is reaped instead of spinning on EOF")
+    }
+    idleServer.stop()
+
+    let publishServer = NT4Server(port: 0)
+    publishServer.start(loopbackOnly: true)
+    guard let publishEndpoint = nt4ListeningEndpoint(publishServer) else {
+        check(false, "NT4 mid-handshake publish fixture actually starts")
+        return
+    }
+    let pendingClient = nt4TestConnect("127.0.0.1", port: publishEndpoint.port)
+    check(pendingClient >= 0, "NT4 mid-handshake publish fixture accepts a client")
+    if pendingClient >= 0 {
+        let registered = {
+            let deadline = Date().addingTimeInterval(3)
+            while Date() < deadline && publishServer.connectionCount == 0 { Thread.sleep(forTimeInterval: 0.02) }
+            return publishServer.connectionCount == 1
+        }()
+        check(registered, "NT4 mid-handshake publish fixture is registered before its upgrade")
+        publishServer.publish(name: "/Dscomm/Control/ControlData", type: "proto:mrc.proto.ProtobufControlData")
+        SocketCompat.setReceiveTimeout(pendingClient, seconds: 4)
+        let upgraded = nt4TestHandshake(pendingClient, host: "127.0.0.1", port: publishEndpoint.port)
+        check(upgraded, "DS-side publish during a handshake leaves the HTTP upgrade intact")
+        if upgraded {
+            nt4TestSendFrame(pendingClient, payload: Data("[{\"method\":\"subscribe\",\"params\":{\"topics\":[\"/Dscomm/Control/\"],\"subuid\":7,\"options\":{\"prefix\":true,\"all\":true}}}]".utf8))
+            var announced = false
+            for _ in 0..<4 {
+                guard let frame = NT4Server.readTestFrame(pendingClient), frame.opcode == 0x1 else { break }
+                // JSONSerialization 默认把 / 转义成 \/，比较前先还原
+                if let text = String(data: frame.payload, encoding: .utf8)?
+                    .replacingOccurrences(of: "\\/", with: "/"),
+                   text.contains("\"announce\"") && text.contains("/Dscomm/Control/ControlData") {
+                    announced = true
+                    break
+                }
+            }
+            check(announced, "a client that upgrades after the publish still receives the announcement once it subscribes")
+        }
+        SocketCompat.closeSocket(pendingClient)
+    }
+    publishServer.stop()
+
+    let restarted = NT4Server(port: 0)
+    for iteration in 0..<5 {
+        restarted.start(loopbackOnly: true)
+        guard let endpoint = nt4ListeningEndpoint(restarted) else {
+            check(false, "restarted NT4 listener \(iteration) actually starts")
+            return
+        }
+        let client = nt4TestConnect("127.0.0.1", port: endpoint.port)
+        check(client >= 0, "restarted NT4 listener \(iteration) accepts a client")
+        restarted.stop()
+        restarted.stop()
+        if client >= 0 { SocketCompat.closeSocket(client) }
+    }
 }

@@ -1566,4 +1566,5 @@ func runAllPhase2Tests() {
     runTest("protobufLiteTests", protobufLiteTests)
     runTest("nt4ServerTests", nt4ServerTests)
     runTest("nt4LoopbackIsolation", nt4LoopbackIsolationTests)
+    runTest("nt4LifecycleHardening", nt4LifecycleHardeningTests)
 }
