@@ -240,32 +240,9 @@ public enum NICodec {
             appendTag(0x07, tag.data, to: &w)
         }
 
-        // 每个手柄一个 0x0C tag
+        // 每个手柄一个 0x0C tag（NI 与 MRC 共用同一编码，见 joystickTagPayload）
         for js in joysticks {
-            var tag = ByteWriter()
-            let axes = js.axes.map { JoystickData.encodeAxis($0) }
-            tag.u8(UInt8(axes.count))
-            for a in axes { tag.i8(a) }
-
-            // 声明数与字节数必须同源：声明数截到 64，字节数按截断后的声明数算。
-            // 旧实现字节数用未截断 n：n>64 时多写按钮字节，对端按声明数读完 8 字节后
-            // 把第 9 个按钮字节误当 POV 计数（root cause ⑥，n>64 手柄必现）
-            let declaredButtons = min(max(js.buttonCount, 0), 64)
-            tag.u8(UInt8(declaredButtons))
-            let buttonBytes = declaredButtons == 0 ? 0 : (declaredButtons + 7) / 8
-            for byteIndex in 0 ..< buttonBytes {
-                var byte: UInt8 = 0
-                for bit in 0 ..< 8 {
-                    let index = byteIndex * 8 + bit
-                    if index < 64, js.buttons & (1 << UInt64(index)) != 0 { byte |= UInt8(1 << bit) }
-                }
-                tag.u8(byte)
-            }
-
-            let povs = js.povs
-            tag.u8(UInt8(min(povs.count, 255)))
-            for pov in povs.prefix(255) { tag.i16be(pov) }
-            appendTag(0x0C, tag.data, to: &w)
+            appendTag(0x0C, NICodec.joystickTagPayload(js), to: &w)
         }
 
         if let date {
@@ -292,11 +269,58 @@ public enum NICodec {
         return w.data
     }
 
-    /// UDP tag：Size(u8 含 ID) + ID(u8) + Data
+    /// UDP tag 载荷上限：Size 是 u8 且含 ID 字节，载荷最多 254 字节。
+    public static let maxUDPTagPayloadBytes = 254
+
+    /// 手柄 tag 载荷（NI 与 MRC 的 0x0C 共用这一份编码，两边字节必然一致）：
+    /// 轴数 u8 + 轴 i8×A + 按键数 u8 + 按键字节 B + POV 数 u8 + POV i16×P。
+    static func joystickTagPayload(_ js: JoystickData) -> Data {
+        var tag = ByteWriter()
+
+        // 声明数与字节数必须同源：声明数截到 64，字节数按截断后的声明数算。
+        // 旧实现（MRC）字节数用未截断 n：n>64 时多写按钮字节，对端按声明数读完 8 字节后
+        // 把第 9 个按钮字节误当 POV 计数（root cause ⑥，n>64 手柄必现）
+        let declaredButtons = min(max(js.buttonCount, 0), 64)
+        let buttonBytes = declaredButtons == 0 ? 0 : (declaredButtons + 7) / 8
+        let budget = joystickTagBudget(axes: js.axes.count, buttonBytes: buttonBytes, povs: js.povs.count)
+        let axes = js.axes.prefix(budget.axes).map { JoystickData.encodeAxis($0) }
+        tag.u8(UInt8(axes.count))
+        for a in axes { tag.i8(a) }
+
+        tag.u8(UInt8(declaredButtons))
+        for byteIndex in 0 ..< buttonBytes {
+            var byte: UInt8 = 0
+            for bit in 0 ..< 8 {
+                let index = byteIndex * 8 + bit
+                if index < 64, js.buttons & (1 << UInt64(index)) != 0 { byte |= UInt8(1 << bit) }
+            }
+            tag.u8(byte)
+        }
+
+        tag.u8(UInt8(budget.povs))
+        for pov in js.povs.prefix(budget.povs) { tag.i16be(pov) }
+        return tag.data
+    }
+
+    /// 手柄 tag 的结构性预算：轴在前、POV 在后，放不下的部分丢弃，保证整个 tag 落在 u8 长度内。
+    /// 正常 HID 轮询最多 9 轴、几个 POV，永远碰不到上限；这是给畸形快照兜底的——
+    /// 旧实现 UInt8(payload.count + 1) 会在控制环线程上溢出崩溃，等于停发控制包。
+    public static func joystickTagBudget(axes: Int, buttonBytes: Int, povs: Int) -> (axes: Int, povs: Int) {
+        let fixed = 3 + max(0, buttonBytes)
+        let keptAxes = min(min(max(0, axes), 255), max(0, maxUDPTagPayloadBytes - fixed))
+        let roomForPOVs = max(0, maxUDPTagPayloadBytes - fixed - keptAxes)
+        let keptPOVs = min(min(max(0, povs), 255), roomForPOVs / 2)
+        return (keptAxes, keptPOVs)
+    }
+
+    /// UDP tag：Size(u8 含 ID) + ID(u8) + Data。载荷超过 254 字节时截到 254，size 字节与实际
+    /// 写出的字节数保持一致。调用方应自己把载荷结构化地限制在上限内（如 joystickTagBudget），
+    /// 这里的截断只是最后一道不让控制环崩溃的防线。
     public static func appendTag(_ id: UInt8, _ payload: Data, to w: inout ByteWriter) {
-        w.u8(UInt8(payload.count + 1))
+        let kept = payload.prefix(maxUDPTagPayloadBytes)
+        w.u8(UInt8(kept.count + 1))
         w.u8(id)
-        w.bytes(payload)
+        w.bytes(kept)
     }
 
     // MARK: roboRIO → DS 应答包（UDP 1150）
@@ -310,11 +334,13 @@ public enum NICodec {
         public var battery: UInt16 = 0
         public var joystickOutputs: [JoystickOutput] = []
         public var diskFreeBytes: UInt32 = 0
+        public var diskFreeBytesValid = false
         public var cpu = CPUInfo()
         public var ramUsedBytes: UInt32 = 0
         public var ramTotalBytes: UInt32 = 0
         public var can = CANMetrics()
         /// NI 协议无此概念（恒 true）；MRC 应答 bit0（连续 5 包缺失 → DS 显示 Watchdog Not Fed）
+        public var presentTags: Set<UInt8> = []
         public var watchdogFed = true
     }
 
@@ -335,6 +361,7 @@ public enum NICodec {
         while !r.isExhausted {
             guard let size = r.u8(), let id = r.u8(), size >= 1 else { return nil }
             guard let payload = r.bytes(Int(size) - 1) else { return nil }
+            p.presentTags.insert(id)
             var tr = ByteReader(payload)
             switch id {
             case 0x01: // Joystick Output（可多个 7 字节记录拼接）
@@ -345,12 +372,14 @@ public enum NICodec {
                     out.rightRumble = tr.u16be() ?? 0
                     p.joystickOutputs.append(out)
                 }
-            case 0x04: // Disk：剩余空间 u32
-                p.diskFreeBytes = tr.u32be() ?? 0
-            case 0x05: // CPU：首 4 字节 float = 核数，随后每核 4 个 float
-                if let count = tr.f32be() {
-                    let n = Int(count.rounded())
-                    for _ in 0 ..< min(max(n, 0), 16) {
+            case 0x04: // Disk：仅接受已核查的 u32；实物 8 字节布局语义未确认，不伪造数值
+                if payload.count == 4 {
+                    p.diskFreeBytes = tr.u32be() ?? 0
+                    p.diskFreeBytesValid = true
+                }
+            case 0x05: // CPU：u8 核数，随后每核 4 个 big-endian float（roboRIO 1.0 实物样本）
+                if let count = tr.u8() {
+                    for _ in 0 ..< min(Int(count), 16) {
                         let quad = [tr.f32be(), tr.f32be(), tr.f32be(), tr.f32be()]
                         if quad.allSatisfy({ $0 != nil }) {
                             p.cpu.cores.append(quad.map { $0 ?? 0 })
@@ -479,11 +508,16 @@ public enum NICodec {
         return (frames, remainder)
     }
 
+    /// TCP 帧载荷上限：Size 是 u16 且含 ID 字节，载荷最多 65534 字节。
+    public static let maxTCPFramePayloadBytes = 65_534
+
     public static func tcpFrame(id: UInt8, payload: Data) -> Data {
         var w = ByteWriter()
-        w.u16be(UInt16(payload.count + 1))
+        // 超长载荷截到 u16 能表示的范围：size 与实际写出的字节数保持一致，不在 UInt16(count + 1) 处崩溃
+        let kept = payload.prefix(maxTCPFramePayloadBytes)
+        w.u16be(UInt16(kept.count + 1))
         w.u8(id)
-        w.bytes(payload)
+        w.bytes(kept)
         return w.data
     }
 

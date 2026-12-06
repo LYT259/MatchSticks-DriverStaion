@@ -70,6 +70,7 @@ final class JoystickCardInteractionCoordinator: NSObject, NSDraggingSource {
 
     private var mouseDownLocation: NSPoint?
     private var hasDragged = false
+    var dragLocked = false
     var onClick: () -> Void
 
     init(onClick: @escaping () -> Void) {
@@ -82,7 +83,7 @@ final class JoystickCardInteractionCoordinator: NSObject, NSDraggingSource {
     }
 
     func mouseDragged(at point: NSPoint, startingDrag: () -> Bool) -> Bool {
-        guard let mouseDownLocation, !hasDragged else { return false }
+        guard !dragLocked, let mouseDownLocation, !hasDragged else { return false }
         let dx = point.x - mouseDownLocation.x
         let dy = point.y - mouseDownLocation.y
         guard (dx * dx + dy * dy).squareRoot() >= Self.dragThreshold else { return false }
@@ -123,10 +124,13 @@ private extension View {
 private struct JoystickCardInteraction: NSViewRepresentable {
     let index: Int
     let uniqueID: String
+    let dragLocked: Bool
     let onClick: () -> Void
 
     func makeCoordinator() -> JoystickCardInteractionCoordinator {
-        JoystickCardInteractionCoordinator(onClick: onClick)
+        let coordinator = JoystickCardInteractionCoordinator(onClick: onClick)
+        coordinator.dragLocked = dragLocked
+        return coordinator
     }
 
     func makeNSView(context: Context) -> SlotCardEventView {
@@ -139,6 +143,7 @@ private struct JoystickCardInteraction: NSViewRepresentable {
 
     func updateNSView(_ view: SlotCardEventView, context: Context) {
         view.uniqueID = uniqueID
+        context.coordinator.dragLocked = dragLocked
         context.coordinator.onClick = onClick
     }
 }
@@ -198,16 +203,28 @@ final class SlotCardEventView: NSView {
 
 struct JoystickSlotDropDelegate: DropDelegate {
     let operation: DropOperation = .move
+    let locked: Bool
     let onTargeted: (Bool) -> Void
     let dropHandler: ([NSItemProvider]) -> Bool
 
+    init(locked: Bool = false, onTargeted: @escaping (Bool) -> Void,
+         dropHandler: @escaping ([NSItemProvider]) -> Bool) {
+        self.locked = locked
+        self.onTargeted = onTargeted
+        self.dropHandler = dropHandler
+    }
+
+    var effectiveOperation: DropOperation { locked ? .cancel : operation }
+
     func dropEntered(info: DropInfo) -> DropOperation {
+        guard !locked else { onTargeted(false); return .cancel }
         onTargeted(true)
         return operation
     }
     func dropExited(info: DropInfo) { onTargeted(false) }
     func performDrop(info: DropInfo) -> Bool {
         onTargeted(false)
+        guard !locked else { return false }
         let providers = info.itemProviders(for: [JoystickSlotDrag.type])
         return dropHandler(providers)
     }
@@ -216,6 +233,7 @@ struct JoystickSlotDropDelegate: DropDelegate {
 // Input presentation only. Slot order, locking and polling stay in DSModel.
 struct USBDevicesView: View {
     let model: DSModel
+    private var slotOrderLocked: Bool { model.enabled || model.practiceActive }
     /// 拖动悬停中的落点（摘要卡或详情卡），用于高亮。
     @State private var dropTarget: DropArea?
 
@@ -246,9 +264,13 @@ struct USBDevicesView: View {
                         ForEach(0..<6, id: \.self) { index in
                             let slot = model.joystickSlots.first { $0.index == index }
                             let title = slot.map { model.gamepadDisplayName(for: $0) } ?? tr("空闲")
-                            let hint = slot == nil ? tr("拖到空闲卡即占据该槽位") : tr("轻点查看详情；拖动卡面调整顺序")
+                            let hint = slotOrderLocked ? tr("使能或 Practice 期间手柄槽位已锁定") : (slot == nil ? tr("拖到空闲卡即占据该槽位") : tr("轻点查看详情；拖动卡面调整顺序"))
                             slotCard(index: index, slot: slot, title: title, hint: hint, reader: reader)
                         }
+                    }
+                    if slotOrderLocked {
+                        Label(tr("使能或 Practice 期间手柄槽位已锁定"), systemImage: "lock.fill")
+                            .font(.callout).foregroundStyle(DSTheme.textSecondary)
                     }
                     if model.joystickSlots.isEmpty {
                         emptyState
@@ -260,6 +282,7 @@ struct USBDevicesView: View {
                         ForEach(model.joystickSlots, id: \.id) { slot in
                             JoystickCard(model: model, index: slot.index, slot: slot)
                                 .onDrop(of: [JoystickSlotDrag.type], delegate: JoystickSlotDropDelegate(
+                                    locked: slotOrderLocked,
                                     onTargeted: { dropTargeted(.detail(slot.index)).wrappedValue = $0 },
                                     dropHandler: { providers in drop(providers, at: slot.index) }
                                 ))
@@ -294,10 +317,10 @@ struct USBDevicesView: View {
             .disabled(slot == nil)
             .accessibilityLabel(tr("槽位 %d，%@", index, title))
             .accessibilityHint(hint)
-            .when(index > 0) {
+            .when(!slotOrderLocked && index > 0) {
                 $0.accessibilityAction(named: tr("上移一个槽位")) { model.moveSlot(index, up: true) }
             }
-            .when(model.joystickSlots.contains { $0.index > index }) {
+            .when(!slotOrderLocked && model.joystickSlots.contains { $0.index > index }) {
                 $0.accessibilityAction(named: tr("下移一个槽位")) { model.moveSlot(index, up: false) }
             }
             .help(hint)
@@ -307,12 +330,13 @@ struct USBDevicesView: View {
         }
         .overlay {
             if let slot {
-                JoystickCardInteraction(index: index, uniqueID: slot.uniqueID) {
+                JoystickCardInteraction(index: index, uniqueID: slot.uniqueID, dragLocked: slotOrderLocked) {
                     reader.scrollTo(slot.id, anchor: .top)
                 }
             }
         }
         .onDrop(of: [JoystickSlotDrag.type], delegate: JoystickSlotDropDelegate(
+            locked: slotOrderLocked,
             onTargeted: { dropTargeted(.summary(index)).wrappedValue = $0 },
             dropHandler: { providers in drop(providers, at: index) }
         ))

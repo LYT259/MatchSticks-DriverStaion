@@ -26,6 +26,8 @@ final class DriverStationWindowFlow {
         case miniEntryTapped
         /// Mini 内的「返回完整驾驶台」控件被点击。
         case returnToMainTapped
+        /// 任一驾驶界面要求打开主窗口的「权限与帮助」。
+        case permissionsRequested
         /// Mini 窗口被用户关闭（红绿灯 / Cmd-W）。
         case miniWindowClosed
         /// Mini 窗口上屏（onAppear）。主窗模式下（状态恢复误开）归一回主窗；
@@ -42,6 +44,15 @@ final class DriverStationWindowFlow {
     }
 
     private(set) var mode: Mode = .main
+    private(set) var permissionsRequestPending = false
+
+    /// 场景窗口的真实引用，由 WindowIdentity 在内容视图挂上窗口的那一刻登记。
+    ///
+    /// 不能靠 window.identifier 找窗口：SwiftUI 会把场景窗口的标识符写成场景 id（Mini 窗口是 "mini"），
+    /// 覆盖我们写入的标识。按标识找 Mini 永远找不到，收起主窗的那一步就永远不执行
+    /// （2026-11-29 真机诊断日志：切换后主窗和 Mini 同时留在屏幕上）。
+    private(set) weak var attachedMiniWindow: NSWindow?
+    private(set) weak var attachedMainWindow: NSWindow?
 
     /// 窗口效果执行器：生产绑定 DriverStationWindowPresenter，测试注入记录闭包。
     var perform: (Effect) -> Void = { _ in }
@@ -52,7 +63,7 @@ final class DriverStationWindowFlow {
         switch (event, mode) {
         case (.miniEntryTapped, .main):
             return (.mini, .showMiniOnly)
-        case (.returnToMainTapped, .mini), (.miniWindowClosed, .mini):
+        case (.returnToMainTapped, .mini), (.miniWindowClosed, .mini), (.permissionsRequested, .mini):
             return (.main, .showMainOnly)
         case (.miniWindowAppeared, .main):
             return (.main, .showMainOnly)
@@ -60,18 +71,39 @@ final class DriverStationWindowFlow {
             return (.mini, .showMiniOnly)
         case (.miniEntryTapped, .mini),
              (.miniWindowClosed, .main),
-             (.returnToMainTapped, .main):
+             (.returnToMainTapped, .main),
+             (.permissionsRequested, .main):
             return (mode, .none)
         }
     }
 
     func send(_ event: Event) {
+        if case .permissionsRequested = event { permissionsRequestPending = true }
         let decision = Self.decide(event, mode: mode)
         mode = decision.mode
         // 无效果事件不惊动执行器（重复/过时点击不叠加窗口动作）。
         if decision.effect != .none {
             perform(decision.effect)
         }
+    }
+
+    func consumePermissionsRequest() -> Bool {
+        let pending = permissionsRequestPending
+        permissionsRequestPending = false
+        return pending
+    }
+
+    /// 主窗口的内容视图已挂上窗口。
+    func noteMainWindowAttached(_ window: NSWindow) {
+        attachedMainWindow = window
+    }
+
+    /// Mini 窗口已经真实存在——它的内容视图挂上了窗口。记下窗口，并在 Mini 模式下完成切换
+    /// （收起主窗）。切换的收尾以这个回调为准，不依赖 onAppear 与标识符写入之间的先后。
+    func noteMiniWindowAttached(_ window: NSWindow) {
+        attachedMiniWindow = window
+        guard mode == .mini else { return }
+        perform(.showMiniOnly)
     }
 }
 
@@ -82,59 +114,107 @@ enum DriverStationWindowPresenter {
     static let mainWindowIdentifier = NSUserInterfaceItemIdentifier("MatchSticksDriverStaion.main-window")
     static let miniWindowIdentifier = NSUserInterfaceItemIdentifier("MatchSticksDriverStaion.mini-window")
 
-    /// 把窗口效果落到真实 NSWindow 上。openMini/openMain 只在目标窗口尚不存在时
-    /// 兜底调用（SwiftUI openWindow 可注入；隐藏过的窗口始终存在，走 makeKey/orderOut）。
+    /// 主窗收起前的位置。SwiftUI 重新显示场景窗口时会把它放回自己的默认位置，
+    /// 用户拖动或缩放过的主窗从 Mini 返回时就会跳位——恢复时按记下的 frame 原位放回。
+    private static weak var hiddenMain: NSWindow?
+    private static var hiddenMainFrame: NSRect = .zero
+
+    /// 把窗口效果落到真实 NSWindow 上。窗口优先用登记的真实引用（knownMini / knownMain），
+    /// 没有登记时才按标识符找。openMini/openMain 只在目标窗口尚不存在时兜底调用
+    /// （SwiftUI openWindow 可注入；隐藏过的窗口始终存在，走 makeKey/orderOut）。
     static func apply(_ effect: DriverStationWindowFlow.Effect,
                       openMini: () -> Void,
-                      openMain: () -> Void = {}) {
+                      openMain: () -> Void = {},
+                      knownMini: NSWindow? = nil,
+                      knownMain: NSWindow? = nil) {
         switch effect {
         case .none:
             break
         case .showMiniOnly:
-            if let mini = window(miniWindowIdentifier) {
+            if let mini = knownMini ?? window(miniWindowIdentifier) {
                 mini.makeKeyAndOrderFront(nil)
-                window(mainWindowIdentifier)?.orderOut(nil)
+                let main = knownMain ?? window(mainWindowIdentifier)
+                if let main {
+                    hiddenMain = main
+                    hiddenMainFrame = main.frame
+                    main.orderOut(nil)
+                }
+                Diag.write("窗口切换：只显示 Mini（mini \(mini.frame)，主窗\(main == nil ? "未登记、未收起" : "已收起")）")
             } else {
-                // macOS 14+ 不保证已关闭的场景窗口残留在 NSApp.windows：找不到就要求
-                // 真实 openWindow 重建。此刻绝不隐藏主窗——绝不能先隐藏主窗后无窗；
-                // Mini 真正上屏后由 .miniWindowAppeared 完成切换（收起主窗）。
+                // Mini 窗口还不存在：请求 openWindow 重建。此刻绝不隐藏主窗——绝不能先隐藏主窗后无窗；
+                // Mini 窗口挂上之后由 noteMiniWindowAttached 完成切换（收起主窗）。
+                Diag.write("窗口切换：Mini 窗口不存在，请求重建（现有窗口标识：\(windowIdentifiers)）")
                 openMini()
             }
         case .showMainOnly:
-            if let main = window(mainWindowIdentifier) {
+            if let main = knownMain ?? window(mainWindowIdentifier) {
+                let shownAt = main.frame
                 main.makeKeyAndOrderFront(nil)
+                restoreHiddenFrame(of: main)
+                Diag.write("窗口切换：只显示主窗（显示于 \(shownAt)\(hiddenMainFrame == .zero ? "" : "，原位 \(hiddenMainFrame)")）")
             } else {
+                Diag.write("窗口切换：主窗不存在，请求重建（现有窗口标识：\(windowIdentifiers)）")
                 openMain()
             }
-            window(miniWindowIdentifier)?.orderOut(nil)
+            (knownMini ?? window(miniWindowIdentifier))?.orderOut(nil)
         }
     }
 
-    private static func window(_ identifier: NSUserInterfaceItemIdentifier) -> NSWindow? {
+    /// 把主窗放回收起前的 frame。SwiftUI 在重新显示的那一刻才改位置，所以当轮先放一次、下一轮再核对一次。
+    private static func restoreHiddenFrame(of main: NSWindow) {
+        guard hiddenMain === main, hiddenMainFrame != .zero else { return }
+        let target = hiddenMainFrame
+        hiddenMain = nil
+        hiddenMainFrame = .zero
+        guard main.frame != target else { return }
+        main.setFrame(target, display: true)
+        Diag.write("主窗原位恢复：\(main.frame) → \(target)")
+        DispatchQueue.main.async { @MainActor in
+            guard main.frame != target else { return }
+            main.setFrame(target, display: true)
+            Diag.write("主窗原位恢复（第二轮）：\(main.frame) → \(target)")
+        }
+    }
+
+    static func window(_ identifier: NSUserInterfaceItemIdentifier) -> NSWindow? {
         NSApp.windows.first { $0.identifier == identifier }
+    }
+
+    /// 诊断用：当前所有窗口的标识符与可见性。
+    private static var windowIdentifiers: String {
+        NSApp.windows.map { "\($0.identifier?.rawValue ?? "nil")\($0.isVisible ? "" : "(hidden)")" }
+            .joined(separator: ", ")
     }
 }
 
 // MARK: 窗口标识与关闭监听（挂场景内容，0 尺寸、不参与布局）
 
-/// 给宿主 NSWindow 打上稳定标识符（供 Presenter 查找）。
+/// 挂在场景内容上：内容视图挂上窗口时把真实窗口交给 onAttach，并（尽力）写入稳定标识符。
 struct WindowIdentity: NSViewRepresentable {
     let identifier: NSUserInterfaceItemIdentifier
+    /// 内容视图挂上窗口之后调用，带上宿主窗口。推到主队列下一轮执行，不在 SwiftUI 的视图更新里改窗口。
+    var onAttach: (@MainActor (NSWindow) -> Void)? = nil
 
     func makeNSView(context: Context) -> IdentityView {
         let view = IdentityView(frame: .zero)
         view.windowIdentifier = identifier
+        view.onAttach = onAttach
         return view
     }
 
     func updateNSView(_ view: IdentityView, context: Context) {
         view.windowIdentifier = identifier
+        view.onAttach = onAttach
     }
 
     final class IdentityView: NSView {
         var windowIdentifier: NSUserInterfaceItemIdentifier? {
             didSet { applyIfNeeded() }
         }
+        var onAttach: (@MainActor (NSWindow) -> Void)? {
+            didSet { applyIfNeeded() }
+        }
+        private weak var attachedWindow: NSWindow?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -144,6 +224,11 @@ struct WindowIdentity: NSViewRepresentable {
         private func applyIfNeeded() {
             guard let windowIdentifier, let window else { return }
             window.identifier = windowIdentifier
+            // 同一个窗口只回调一次；视图被挪到新窗口（场景窗口被重建）时再回调。
+            guard attachedWindow !== window else { return }
+            attachedWindow = window
+            guard let onAttach else { return }
+            DispatchQueue.main.async { @MainActor in onAttach(window) }
         }
     }
 }

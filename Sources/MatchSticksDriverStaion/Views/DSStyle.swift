@@ -84,13 +84,20 @@ struct DSPanel<Content: View>: View {
     let title: String
     var subtitle: String? = nil
     @ViewBuilder let content: Content
+    /// 标题行右端的操作（如比赛时间线的「应用官方时序」）。为 nil 时标题行布局与原来完全一致。
+    var trailing: AnyView? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if !title.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.system(size: 13, weight: .semibold))
-                    if let subtitle { Text(subtitle).font(.system(size: 12)).foregroundStyle(DSTheme.textSecondary) }
+                if let trailing {
+                    HStack(alignment: .center, spacing: 12) {
+                        titleBlock
+                        Spacer(minLength: 0)
+                        trailing
+                    }
+                } else {
+                    titleBlock
                 }
             }
             content
@@ -99,6 +106,22 @@ struct DSPanel<Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(DSTheme.surface, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DSTheme.line))
+    }
+
+    private var titleBlock: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.system(size: 13, weight: .semibold))
+            if let subtitle { Text(subtitle).font(.system(size: 12)).foregroundStyle(DSTheme.textSecondary) }
+        }
+    }
+}
+
+extension DSPanel {
+    /// 在面板标题行右端放一个操作控件，与标题同一行、贴面板右缘。
+    func trailingAccessory<Accessory: View>(@ViewBuilder _ accessory: () -> Accessory) -> DSPanel {
+        var panel = self
+        panel.trailing = AnyView(accessory())
+        return panel
     }
 }
 
@@ -300,18 +323,45 @@ extension DSModel {
 
     var enableExplanation: String {
         if estopEngaged { return tr("急停已锁定；复位将请求重启机器人程序。") }
-        if remoteEstopReported { return tr("机器人仍报告急停；请在机器人页检查，或在驾驶页重启机器人程序。") }
-        if !watchdogHealthy { return tr("界面心跳异常，使能输出已冻结。") }
+        if remoteEstopReported { return tr("机器人仍报告急停；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。") }
         if !commConnected { return tr("先在「连接」页配置机器人。") }
+        if !watchdogHealthy { return tr("界面心跳异常，使能输出已冻结。") }
+        if !stopGateAllowsEnable { return globalStopExplanation }
         if enabled { return tr("运行中。按 Return 失能，按空格急停。") }
         return ""
     }
 
+    var globalStopExplanation: String {
+        guard !stopGateAllowsEnable else { return "" }
+        return shortcuts.currentEvidence == .secureInput
+            ? GlobalStopEvidence.secureInputReason : SafetyGate.globalEstopUnavailableReason
+    }
+
+    var enableActionExplanation: String {
+        enableExplanation.isEmpty ? tr("使能机器人（需已连接且无急停）") : enableExplanation
+    }
+
     /// 机器人侧回传的急停（区别于本地锁存 estopEngaged）。
-    /// 呈现层用它压住使能按钮：机器人处于急停时使能指令不会产生运动，
-    /// 「急停状态 + 可点击的使能」组合只会误导操作员（2026-09-27 复位竞态 E2E 发现）。
-    /// 仅影响按钮可用性呈现，不改 SafetyGate / 控制包内容。
+    /// 按钮可用性与 DSModel / SafetyGate 共用此状态，快捷键和 Practice 自动使能同样受门禁约束。
     var remoteEstopReported: Bool { commConnected && robotStatus.estop }
+
+    /// 开始练习的门禁说明：能开始时为空；否则是与 Enable 同一道安全门的真实原因
+    /// （未连接 / 远端急停 / 本地急停 / 心跳异常 / 急停监听未就绪 / 运行中），
+    /// 外加 Practice 进行中、Timeout 进行中、准备时间不合法。
+    var practiceStartRefusal: String {
+        if practiceActive { return tr("Practice 进行中") }
+        if timeoutActive { return tr("Timeout 进行中") }
+        if estopEngaged || remoteEstopReported || !commConnected || !watchdogHealthy || !stopGateAllowsEnable || enabled {
+            return enableExplanation
+        }
+        guard practicePreparationIsValid else {
+            return tr("准备时间须为 0 秒或至少 %d 秒，才能完整播报", Int(PracticeCountdownPlan.minimumStartDelay))
+        }
+        return ""
+    }
+
+    /// 此刻能否开始练习；按钮禁用态、提示文字与 startPractice() 的拒绝日志都读它。
+    var canStartPractice: Bool { practiceStartRefusal.isEmpty }
 
     var uiConnectionEditingLocked: Bool {
         enabled || (commConnected && robotStatus.enabled) || practiceActive

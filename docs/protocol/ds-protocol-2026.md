@@ -10,7 +10,7 @@
 |---|---|---|
 | [frcnetworking.readthedocs.io](https://frcnetworking.readthedocs.io/)（ds_to_rio / rio_to_ds） | 已核查（2026-09-15 抓取） | 本档案主依据；实现 `Sources/DSCore/NIPackets.swift` |
 | MatchSticksDriverStaionSim ↔ MatchSticksDriverStaion 本机回环 + 回归测试 | 已实测（本机） | 协议两端均我方实现，互通验证通过（78 checks + 50Hz E2E） |
-| 真机 roboRIO 抓包 | **待实测** | 硬件到位后逐字段核对；差异回写本文件并同步代码 |
+| 真机 roboRIO 抓包 | 已实测（NI，部分字段） | 2026-12-05 roboRIO 1.0 + OM5P-AC 失能态 `.dsrec`；不代表所有字段与协议年份均已覆盖 |
 
 ## 已核查条目（含实现验证）
 
@@ -35,7 +35,7 @@
 **UDP tag 框架**：`Size(u8，含 ID 字节) + ID(u8) + Data`（size = 数据长度 + 1）。
 
 - `0x07` Countdown：float32 BE，秒
-- `0x0C` Joystick（每手柄一个 tag）：轴数 u8 + 轴 i8×n（÷127 归一，饱和 ±127）+ 按键数 u8 + 位包 ⌈n/8⌉B（LSB0）+ POV 数 u8 + POV i16×n（0–360，未按 -1）
+- `0x0C` Joystick（每手柄一个 tag）：轴数 u8 + 轴 i8×n（÷127 归一，饱和 ±127）+ 按键数 u8 + 位包 ⌈n/8⌉B（LSB0）+ POV 数 u8 + POV i16×n（0–360，未按 -1）。DS 恒发 6 个手柄 tag（槽 0–5）；空槽是轴数 / 按键数 / POV 数全 0 的 tag（2026-12-06，ADR-0018）
 - `0x0F` Date（首连一次）：微秒 u32 + 秒/分/时(UTC)/日/月(0=Jan)/年(1900 起) 各 u8
 - `0x10` Timezone（首连一次）：IANA 标识字符串
 
@@ -52,8 +52,8 @@
 | 8+ | Tags | 同上框架 |
 
 - `0x01` Joystick Output（可多条 7B 记录）：outputs u32 + 左/右 rumble u16
-- `0x04` Disk：剩余字节 u32
-- `0x05` CPU：**核数为 float32**（roboRIO 上 2.0）+ 每核 4×float32（time-critical/above/normal/low）
+- `0x04` Disk：已核查 4 字节 payload 为剩余空间 u32；2026-12-05 roboRIO 1.0 实物另有 8 字节 payload，位宽与语义待复核。解码保留标签存在事实，但只有 4 字节布局令 `diskFreeBytesValid=true`；未知布局不发布数值，UI 显示「待复核」，FFI 不返回伪造的容量
+- `0x05` CPU：**核数为 u8** + 每核 4×big-endian float32（time-critical/above/normal/low）；依据 = 2026-12-05 roboRIO 1.0 实物应答 `00290100310c8d012205…`，`DSCoreTests rio1CPUCountAndCoreGolden` 逐位回归
 - `0x06` RAM：used u32 + total u32
 - `0x08` PDP Log / `0x09` 未知：跳过（未解析）
 - `0x0E` CAN：利用率 f32 + BusOff u32 + TxFull u32 + RxErr u8 + TxErr u8
@@ -64,7 +64,7 @@
 
 DS → robot：
 
-- `0x02` 手柄描述符（插拔/排序变化时）：每手柄 = index u8 + isXbox u8 + type i8 + 名称(u8 前缀串) + 轴数 u8 + 轴类型 u8×n（0 X/1 Y/2 Z/3 Twist/4 Throttle）+ 按键数 u8 + POV 数 u8；type 枚举 -1 未知/0-1 XInput/20 HID Joystick/21 HID Gamepad 等
+- `0x02` 手柄描述符（插拔/排序变化时）：每手柄 = index u8 + isXbox u8 + type i8 + 名称(u8 前缀串) + 轴数 u8 + 轴类型 u8×n（0 X/1 Y/2 Z/3 Twist/4 Throttle）+ 按键数 u8 + POV 数 u8；type 枚举 -1 未知/0-1 XInput/20 HID Joystick/21 HID Gamepad 等。DS 恒发 6 条，空槽只带槽号与 type -1
 - `0x07` 比赛信息：赛事名(u8 前缀串) + 类型 u8（0 None/1 Practice/2 Qual/3 Elim）
 - `0x0E` Game Data：u8 前缀串
 
@@ -79,6 +79,8 @@ robot → DS：
 
 - **E-Stop 锁存**：沿 First DS 语义——E-Stop 后由「重启 robot code」解锁（Request bit2），不要求 roboRIO 断电（NI DS 旧体验的升级）；模拟器按此实现
 - 失联判定 >1.25s；UI 心跳看门狗 >200ms 冻结使能（OpenDS 模式，报告 §6 决策 2）
+- **手柄槽数恒为 6**（2026-12-06，ADR-0018）：控制包没有手柄计数字节，数组随手柄数变短时被移除的槽收不到任何 tag，机器人侧留着拔线前的最后一帧。空槽因此显式下发中性数据与 `type = -1` 描述符；超过 6 只时只发槽 0–5
+- **手柄 tag 的长度上限**（2026-12-06）：UDP tag 载荷最多 254 字节（size 是 u8），TCP 帧载荷最多 65534 字节（size 是 u16）。轴在前、POV 在后，放不下的丢弃；声明按键数按 64 截断后再算按钮字节数，NI 与 MRC 两套编码器的手柄 tag 逐字节一致
 - **Request 字节（0x08 重启 roboRIO / 0x04 重启代码）**：2026-09-18 二次核对 frcnetworking 原文（`....x...` = Reboot RoboRIO、`.....x..` = Restart Code），与本档案一致；可行性研究报告 v1.1 §3.1 曾误写「bit4 重启代码」，已在 v1.2 更正（代码实现自始按 0x04 落地，无行为变更）
 - **手柄按钮元素取值约定**：只接受 usage page = Button(0x09) 或 GenericDesktop(0x01) 且编号 1…64 的输入按钮；Consumer 页（0x0C，音量/媒体键）的 usage 是千位级功能码，若当按钮号使用会使 0x0C tag 声明的按键数（按 64 位截断）与实际字节数（按原值 ⌈n/8⌉ 计算）不一致——真机核对该约定对 Logitech Attack3 / Extreme 3D Pro 的实际影响（见下「待实测（手柄）」）
 - **XInput 布局手柄轴序归一**（2026-11-18 真机联调定案）：Xbox 系手柄（名称含 xbox 或厂商 045E）命中「六轴签名」（usage 升序恰为 X,Y,Z,Rx,Ry,Rz；Z/Rz 为 0…255 类非对称扳机量程；其余四轴对称量程）时，按官方 FRC DS 的 XInput 手柄轴序下发——usage 序 `[左X, 左Y, 左扳机, 右X, 右Y, 右扳机]` → XInput 序 `[左X, 左Y, 左扳机, 右扳机, 右X, 右Y]`，且 Y 族翻转符号（实测样本飞智冰原狼 4 USB 模式自报 Xbox 360 签名 045E:028E，Y 族「上=+1」与 FRC 约定「上=-1」相反）。实测教训：按 usage 序原样透传时，机器人侧 WPILib `XboxController` 读 axis4（RightX）得到的是右摇杆 Y——旋转绑到「上下拨」、右摇杆 X 误入右扳机槽位（推过半即触发绑在 RightTrigger 上的动作）。非六轴签名或非 Xbox 自报的设备维持 usage 序透传（官方 DS 对 HID Joystick 类亦如此）。实现 Sources/DSCore/XInputAxisOrder.swift（单测 DSCoreTests xinputAxisOrder*）；蓝牙模式布局未实测，命中不了签名时自动退回透传
@@ -87,7 +89,7 @@ robot → DS：
 
 依据：Compatibility Proxy 逆向文档 DS_MRCCOMM_UDP_PROTOCOL.md（2026-09-16 核查；双端反汇编交叉验证）。实现 Sources/DSCore/MRCPackets.swift + CRC32C.swift。
 
-- 控制包（UDP 1110，6B 头 + tags）：seq u16 BE / **ver 0x02** / ctrl（bit0 Test、bit1 Auto、bit2 Enabled、bit3 FMS、bit7 E-Stop）/ request（**bit0 RequestNormal，清零停机**）/ alliance 0-5；tags：0x0C 手柄（同 NI 框架；轴负数÷128 非负÷127）、0x07 match time f32 BE
+- 控制包（UDP 1110，6B 头 + tags）：seq u16 BE / **ver 0x02** / ctrl（bit0 Test、bit1 Auto、bit2 Enabled、bit3 FMS、bit7 E-Stop）/ request（**bit0 RequestNormal，清零停机**）/ alliance 0-5；tags：0x0C 手柄（同 NI 框架；轴负数÷128 非负÷127；同样恒为 6 槽、按钮字节同样按 64 截断）、0x07 match time f32 BE
 - 应答（回送源端口，24B 头）：seq u16 BE 回显 / ver / ctrl（bit0-1 mode 0 Unknown/1 Auto/2 Teleop/3 Test、bit2 Enabled、bit5 HasCode、bit7 E-Stop）/ status（**bit0 WatchdogFed 每包必须**，连续 >4 缺失 → DS「Watchdog Not Fed」；bit5 HasUserCodeReady + bit6 HasUserCode 同置才清「无代码」）/ batt（整数+分数/256）/ flags / 保留 8B / payload CRC32C LE / **header CRC32C（只算 [0..20)）LE**；CRC32C Castagnoli 0x82F63B78，向量 "123456789"→0xE3069283
 - 0xFF 错误包（8B）：版本不符时 [seq][0xFF][errorCode][0×4]，观察值 101
 - 手柄输出 tag **0x2E**（UDP 或 TCP）：6 槽 × 11B = RGB LED + 左/右/左扳机/右扳机 rumble u16 BE
@@ -109,7 +111,7 @@ robot → DS：
 - [ ] 0x0C 手柄 tag：多手柄时确为「每手柄一 tag」还是单 tag 多条目（两实现兼容性以真机为准）
 - [ ] 0x0F/0x10 首连触发条件：requestDate=1 的确切时机与 DS 重发策略
 - [ ] TCP keepalive 频率与描述符重发时序
-- [ ] CPU tag 核数 float 的实际值；PDP 0x08 布局（当前跳过）
+- [ ] PDP 0x08 布局（当前跳过）；Disk 0x04 在 roboRIO 1.0 实物中的 8 字节 payload 位宽与语义
 - [ ] FMS 1115 路径（季外赛 Cheesy Arena 扩展时核对）
 - [ ] roboRIO 1.0 与 2.0 在同一实现下行为一致性（报告 §3.1：协议层同构）
 

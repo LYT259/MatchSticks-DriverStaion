@@ -20,6 +20,10 @@ fileprivate final class FocusTestProbe: NSObject, NSTextFieldDelegate {
 @main
 struct UIStateTests {
     @MainActor static func main() {
+        guard SoundOutputMute.isMuted() else {
+            print("UIStateTests: 测试必须静音；请设置 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1")
+            exit(2)
+        }
         var checks = 0
         var failures: [String] = []
         func check(_ condition: @autoclosure () -> Bool, _ name: String) {
@@ -27,6 +31,46 @@ struct UIStateTests {
             if !condition() { failures.append(name) }
         }
 
+        if CommandLine.arguments.contains("--safety-shortcuts-only") {
+            globalSafetyShortcutTests(check)
+            print("Global safety shortcuts: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
+        if CommandLine.arguments.contains("--sim-stop-gate-only") {
+            autoSimStopGateTests(check)
+            print("AUTO_SIM stop gate: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
+        if CommandLine.arguments.contains("--safety-acceptance-polish-only") {
+            safetyAcceptancePolishTests(check)
+            print("Safety acceptance polish: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
+        if CommandLine.arguments.contains("--safety-only") {
+            safetyAcceptancePolishTests(check)
+            safetyHardeningTests(check)
+            nativeSafetyGapTests(check)
+            practiceCountdownSpeechTests(check)
+            sessionRecordingTests(check)
+            joystickCardInteractionTests(check)
+            print("MatchSticks Driver Station safety state: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
+        if let index = CommandLine.arguments.firstIndex(of: "--ui-reference"), index + 1 < CommandLine.arguments.count {
+            let directory = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+            let result = UiReferenceSnapshots.render(into: directory)
+            print("UI reference snapshots: \(result.written) written, \(result.failed.count) failed → \(directory.path)")
+            for failure in result.failed { print("FAIL: \(failure)") }
+            exit(result.failed.isEmpty ? 0 : 1)
+        }
         if CommandLine.arguments.contains("--brand-only") {
             driverStationBrandTests(check)
             print("MatchSticks Driver Station brand state: \(checks) checks, \(failures.count) failures")
@@ -57,7 +101,26 @@ struct UIStateTests {
             direwolfArtworkTests(check)
             gamepadRenderingTests(check)
             gamepadTriggerRangeTests(check)
+            gamepadSkinOverrideRefreshTests(check)
+            gamepadSkinPickerCardRefreshTests(check)
+            gamepadKeyFeedbackTests(check)
+            artworkIntegrityTests(check)
             print("MatchSticks Driver Station gamepad state: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
+        // 只跑按键反馈这一组：出图窗口全在屏幕外，合盖外接时也可以用它出前后对照图。
+        if CommandLine.arguments.contains("--key-feedback-only") {
+            gamepadKeyFeedbackTests(check)
+            print("MatchSticks Driver Station key feedback state: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
+        if CommandLine.arguments.contains("--first-ds-only") {
+            firstDriverStationTests(check)
+            print("MatchSticks Driver Station FIRST DS replica state: \(checks) checks, \(failures.count) failures")
             for failure in failures { print("FAIL: \(failure)") }
             exit(failures.isEmpty ? 0 : 1)
         }
@@ -69,7 +132,22 @@ struct UIStateTests {
             exit(failures.isEmpty ? 0 : 1)
         }
 
-        let model = DSModel()
+        if CommandLine.arguments.contains("--mini-only") {
+            miniDriverStationTests(check)
+            print("MatchSticks Driver Station Mini state: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
+        if CommandLine.arguments.contains("--room-only") {
+            practiceRoomTests(check)
+            print("MatchSticks Driver Station practice room state: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
+        globalSafetyShortcutTests(check)
+        let model = DSModel(globalStopTap: TestStopTap())
         check(model.uiStatus == "未连接机器人", "initial status explains missing connection")
         check(!model.canEnable, "offline enable stays unavailable")
         check(DSTheme.allianceRed == DSTheme.danger &&
@@ -139,7 +217,7 @@ struct UIStateTests {
         model.robotStatus.enabled = false
         check(!model.uiConnectionEditingLocked, "live disabled state allows connection editing")
 
-        let practice = DSModel()
+        let practice = DSModel(globalStopTap: TestStopTap())
         practice.practiceCountdownSpeech = CountdownSpeechSpy()
         practice.commState = .connected(host: "127.0.0.1")
         practice.startPractice()
@@ -149,12 +227,14 @@ struct UIStateTests {
         practice.aStop()
         check(!practice.practiceActive && !practice.enabled, "A-Stop ends practice disabled")
 
-        // 2026-09-27 回归：机器人侧急停报告 → 呈现层压住使能（不改 SafetyGate）
-        let remote = DSModel()
+        // 机器人侧急停同时进入模型门禁，快捷键与 Practice 自动使能不能绕过。
+        let remote = DSModel(globalStopTap: TestStopTap())
         remote.commState = .connected(host: "127.0.0.1")
         remote.robotStatus.estop = true
         check(remote.remoteEstopReported, "remote estop is reported while connected")
-        check(remote.canEnable, "model-level gate is unchanged by presentation gating")
+        check(!remote.canEnable, "remote estop blocks the model-level gate")
+        remote.setEnabled(true)
+        check(!remote.enabled, "remote estop rejects direct enable requests")
         remote.commState = .searching
         check(!remote.remoteEstopReported, "stale remote estop is not reported while offline")
 
@@ -192,7 +272,7 @@ struct UIStateTests {
         check(draft.targetText == "2590" && !draft.userEdited, "reload discards edits and clears the flag")
 
         // 更新安全门映射（Phase 4 / Sparkle 重启门）：点击时刻现场求值自 DSModel 三态
-        let upd = DSModel()
+        let upd = DSModel(globalStopTap: TestStopTap())
         let updateBlockReason: (DSModel) -> String? = { m in
             if case .blocked(let r) = UpdateSafetyGate.evaluate(m.updateGateState) { return r }
             return nil
@@ -460,6 +540,9 @@ struct UIStateTests {
         gamepadArtworkTests(check)
         gamepadSkinPickerTests(check)
         gamepadSkinPickerInteractionTests(check)
+        gamepadSkinOverrideRefreshTests(check)
+        gamepadSkinPickerCardRefreshTests(check)
+        gamepadKeyFeedbackTests(check)
         thumbstickMotionTests(check)
         thumbstickSceneTests(check)
         flightStickSceneTests(check)
@@ -475,8 +558,10 @@ struct UIStateTests {
         permissionRuntimeMonitorTests(check)
         firewallVerificationProbeTests(check)
         miniDriverStationTests(check)
+        firstDriverStationTests(check)
         localNetworkDiscoveryTests(check)
         updateChannelTests(check)
+        selectControlToggleTests(check)
         updateSchedulerTests(check)
         updateReachabilityTests(check)
         updateRequestRoutingTests(check)
@@ -484,10 +569,17 @@ struct UIStateTests {
         appLifecycleTests(check)
         practiceProgressTests(check)
         practiceCountdownSpeechTests(check)
+        practiceRoomTests(check)
         macHardwareMonitoringTests(check)
         macHardwareInterfaceTests(check)
+        robotTelemetryTests(check)
         audioOutputMuteTests(check)
         windowScreenPolicyTests(check)
+        sessionRecordingTests(check)
+        diagnosticsSharingTests(check)
+        safetyAcceptancePolishTests(check)
+        safetyHardeningTests(check)
+        nativeSafetyGapTests(check)
 
         // ③ Mac 状态重采样在后台：主线程睡眠（不跑 runloop）期间采样仍推进
         let sampler = MacStatusMonitor.BackgroundSampler()
@@ -751,6 +843,16 @@ struct UIStateTests {
         check(cudyDraft.apply(to: cudyDraftModel) && cudyDraftModel.manualRadioIP == "192.168.10.1",
               "changing the robot target never silently clears the independent Radio address")
 
+        let cudyTutorialModel = DSModel(settingsDefaults: makeSuite(suiteNames[16]), persistenceEnabled: true)
+        cudyTutorialModel.teamNumber = 1023
+        let cudyTutorialDraft = ConnectionDraft()
+        cudyTutorialDraft.load(from: cudyTutorialModel)
+        check(cudyTutorialDraft.targetText == "1023" && cudyTutorialDraft.radioIPText.isEmpty &&
+              cudyTutorialDraft.parsedRadioTarget == .automatic && !cudyTutorialDraft.hasChanges(comparedTo: cudyTutorialModel),
+              "the Cudy tutorial profile keeps robot team input and blank automatic Radio input")
+        check(cudyTutorialModel.currentRadioTarget?.host == "10.10.23.1",
+              "the Cudy tutorial profile uses the team-derived Radio address without manualRadioIP")
+
         // ⑧ Radio 状态日志：仅真实翻转回调记录，重复不刷
         let radioModel = DSModel(settingsDefaults: makeSuite(suiteNames[4]), persistenceEnabled: true)
         func radioLogCount(_ needle: String) -> Int {
@@ -850,7 +952,7 @@ struct UIStateTests {
         player.finishCurrent()
         check(played == ["CHARGE", "3BELLS"], "stopping clears pending audio")
 
-        let rebuiltAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false)
+        let rebuiltAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false, globalStopTap: TestStopTap())
         rebuiltAudio.practiceCountdownSpeech = CountdownSpeechSpy()
         rebuiltAudio.practiceSeasonYear = 2026
         rebuiltAudio.practiceAutoTime = 0.1
@@ -865,6 +967,7 @@ struct UIStateTests {
             rebuiltAudio.practiceAudio.finishCurrent()
         }
         rebuiltAudio.practiceAudio.finishHandler = {}
+        rebuiltAudio.commState = .connected(host: "127.0.0.1")
         rebuiltAudio.startPractice()
         let audioDeadline = Date().addingTimeInterval(1.4)
         while Date() < audioDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
@@ -879,7 +982,7 @@ struct UIStateTests {
             (year: 2025, warning: "Sonar"),
         ]
         for season in legacySeasons {
-            let legacyAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false)
+            let legacyAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false, globalStopTap: TestStopTap())
             legacyAudio.practiceCountdownSpeech = CountdownSpeechSpy()
             legacyAudio.practiceSeasonYear = season.year
             legacyAudio.practiceAutoTime = 0.1
@@ -892,6 +995,7 @@ struct UIStateTests {
                 legacyAudio.practiceAudio.finishCurrent()
             }
             legacyAudio.practiceAudio.finishHandler = {}
+            legacyAudio.commState = .connected(host: "127.0.0.1")
             legacyAudio.startPractice()
             let legacyDeadline = Date().addingTimeInterval(0.8)
             while Date() < legacyDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
@@ -899,7 +1003,7 @@ struct UIStateTests {
                   "\(season.year) practice plays its warning before the match-end Buzzer")
         }
 
-        let stopAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false)
+        let stopAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false, globalStopTap: TestStopTap())
         stopAudio.practiceCountdownSpeech = CountdownSpeechSpy()
         stopAudio.practiceStartDelay = 0
         var stopPlayed: [String] = []
@@ -908,11 +1012,12 @@ struct UIStateTests {
             stopAudio.practiceAudio.finishCurrent()
         }
         stopAudio.practiceAudio.finishHandler = {}
+        stopAudio.commState = .connected(host: "127.0.0.1")
         stopAudio.startPractice()
         stopAudio.aStop()
         check(stopPlayed == ["CHARGE", "FOGHORN"], "A-Stop plays match-stopped Foghorn")
 
-        let interruptedAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false)
+        let interruptedAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false, globalStopTap: TestStopTap())
         interruptedAudio.practiceCountdownSpeech = CountdownSpeechSpy()
         interruptedAudio.practiceSeasonYear = 2026
         interruptedAudio.practiceAutoTime = 0.1
@@ -925,6 +1030,7 @@ struct UIStateTests {
         // 不自动 finishCurrent：模拟音效仍在播放，后续普通音效只能排队
         interruptedAudio.practiceAudio.playHandler = { interruptedPlayed.append($0) }
         interruptedAudio.practiceAudio.finishHandler = {}
+        interruptedAudio.commState = .connected(host: "127.0.0.1")
         interruptedAudio.startPractice()
         let interruptedDeadline = Date().addingTimeInterval(0.45)
         while Date() < interruptedDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
@@ -944,7 +1050,7 @@ struct UIStateTests {
         check(PracticeSoundCatalog.fileName(for: .timeoutWarning, year: 2023) == nil,
               "later seasons do not inherit the 2022 Timeout Fanfare")
 
-        let timeoutAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false)
+        let timeoutAudio = DSModel(settingsDefaults: makeSuite(suiteNames[7]), persistenceEnabled: false, globalStopTap: TestStopTap())
         timeoutAudio.practiceSeasonYear = 2022
         timeoutAudio.timeoutDuration = 0.3
         var timeoutPlayed: [String] = []
@@ -1131,7 +1237,7 @@ struct UIStateTests {
               DSModel.enableDisableSoundFileName(mode: .test, enabled: false, year: 2026) == nil,
               "Test mode has no unspecified Enable/Disable cue")
 
-        let cueModel = DSModel(settingsDefaults: makeSuite(suiteNames[13]), persistenceEnabled: false)
+        let cueModel = DSModel(settingsDefaults: makeSuite(suiteNames[13]), persistenceEnabled: false, globalStopTap: TestStopTap())
         cueModel.commState = .connected(host: "127.0.0.1")
         cueModel.soundsEnabled = false
         var cues: [String] = []
@@ -1174,7 +1280,7 @@ struct UIStateTests {
         check(cueModel.estopEngaged && estopPlayed && cues == cuesBeforeEstop,
               "turning Enable/Disable sounds back on restores the E-Stop horn")
 
-        let readyModel = DSModel(settingsDefaults: makeSuite(suiteNames[13]), persistenceEnabled: false)
+        let readyModel = DSModel(settingsDefaults: makeSuite(suiteNames[13]), persistenceEnabled: false, globalStopTap: TestStopTap())
         readyModel.commState = .connected(host: "127.0.0.1")
         check(readyModel.enableExplanation.isEmpty, "the ready state no longer shows the area-clear reminder")
         readyModel.commState = .searching
@@ -1186,7 +1292,7 @@ struct UIStateTests {
         deniedModel.setEnabled(true)
         check(!deniedModel.enabled && deniedCues.isEmpty, "safety-gate denial does not play an Enable cue")
 
-        let timeoutCueModel = DSModel(settingsDefaults: makeSuite(suiteNames[15]), persistenceEnabled: false)
+        let timeoutCueModel = DSModel(settingsDefaults: makeSuite(suiteNames[15]), persistenceEnabled: false, globalStopTap: TestStopTap())
         timeoutCueModel.practiceSeasonYear = 2022
         timeoutCueModel.commState = .connected(host: "127.0.0.1")
         timeoutCueModel.setMode(.teleoperated)
@@ -1201,7 +1307,7 @@ struct UIStateTests {
         check(timeoutCues == ["3BELLS"], "starting Timeout auto-disables without an extra match-end cue")
         timeoutCueModel.cancelTimeout()
 
-        let connectedPractice = DSModel(settingsDefaults: makeSuite(suiteNames[15]), persistenceEnabled: false)
+        let connectedPractice = DSModel(settingsDefaults: makeSuite(suiteNames[15]), persistenceEnabled: false, globalStopTap: TestStopTap())
         connectedPractice.practiceCountdownSpeech = CountdownSpeechSpy()
         connectedPractice.commState = .connected(host: "127.0.0.1")
         connectedPractice.practiceSeasonYear = 2026
@@ -1474,8 +1580,9 @@ struct UIStateTests {
         focusWindow.orderFront(nil)
         focusWindow.makeFirstResponder(focusField)
 
-        let shortcutManager = ShortcutManager()
-        shortcutManager.install(model: DSModel())
+        let focusModel = DSModel(globalStopTap: TestStopTap())
+        let shortcutManager = focusModel.shortcuts
+        shortcutManager.install()
 
         func click(_ point: NSPoint) {
             let timestamp = ProcessInfo.processInfo.systemUptime
@@ -1530,6 +1637,7 @@ struct UIStateTests {
             check(focusField.currentEditor() == nil, "clicking the second field releases the first editor")
             check(secondField.currentEditor() != nil, "clicking the second field starts editing there")
         }
+        shortcutManager.uninstall()
         focusWindow.orderOut(nil)
         focusWindow.close()
         NSApplication.shared.setActivationPolicy(previousActivationPolicy)
@@ -1556,15 +1664,18 @@ struct UIStateTests {
         check(setupSource.contains("$draft.radioIPText") && setupSource.contains("Cudy TR1200") &&
               setupSource.contains("model.manualRadioIP"),
               "Connection exposes and synchronizes the independent Cudy TR1200 Radio address field")
+        check(setupSource.contains("Cudy TR1200 教程配置") && setupSource.contains("IP/MAC binding") &&
+              !setupSource.contains("192.168.10.1"),
+              "Cudy tutorial guidance uses automatic team-derived Radio and roboRIO addresses")
         check(!settingsSource.contains("PracticeTimingEditor(model: model)"),
               "Settings no longer contains the practice duration editor")
         check(!operationSource.contains("PracticeTimingEditor(model: model)") &&
               operationSource.components(separatedBy: "PracticeMatchTimeline(model: model)").count - 1 == 1,
               "Drive removes Practice Timing and keeps exactly one Match Timeline")
-        check(!settingsSource.contains("applyPracticeTimingPreset") &&
-              !operationSource.contains("applyPracticeTimingPreset()") &&
-              timingSource.components(separatedBy: "applyPracticeTimingPreset()").count - 1 == 1,
-              "the official timing preset stays in the Match Timeline header, exactly once")
+        check(operationSource.components(separatedBy: "applyPracticeTimingPreset()").count - 1 == 1 &&
+              !settingsSource.contains("applyPracticeTimingPreset") &&
+              !timingSource.contains("applyPracticeTimingPreset"),
+              "the official timing preset is applied exactly once, from the Match Timeline panel header on the Drive page")
         check(!operationSource.contains("openSettings") && !appSource.contains("OperationView(model: model, openSettings:"),
               "the obsolete Adjust Practice Durations navigation is removed")
         check(!appSource.contains("tr(\"驾驶控制\")") && !appSource.contains(": model.uiStatus)"),
@@ -1579,7 +1690,8 @@ struct UIStateTests {
               !englishTable.contains("Shortcuts apply only in the foreground"),
               "translations for the removed safety-bar texts are deleted")
 
-        // Task 1 放置守卫：恢复左驾驶、右练习赛与时间线的窄分栏；Practice Timing 移除。
+        // Task 1 放置守卫（2026-11-29 修订）：上排仍是左驾驶、右练习赛两栏；比赛时间线不再进栏，
+        // 恢复成整幅横条（从内容区最左缘到最右缘），「应用官方时序」在面板标题行右端。
         check(!setupSource.contains("1040") && !settingsSource.contains("1040"),
               "Connection and Settings content no longer caps at 1040 points")
         check(setupSource.contains(".frame(maxWidth: .infinity)") &&
@@ -1597,11 +1709,28 @@ struct UIStateTests {
               !englishTable.contains("Start Auto Practice"),
               "Start Practice Match is translated and the Auto wording is retired")
         check(sourceOrder(["DSPanel(title: tr(\"驾驶模式\"))", "DSPanel(title: tr(\"联盟站位\"))", "maintenancePanel",
-                           "DSPanel(title: tr(\"练习赛\"))", "DSPanel(title: tr(\"比赛时间线\"),",
-                           "PracticeMatchTimeline(model: model)", "if model.practiceSeasonYear == 2022"], in: operationSource),
-              "Drive uses the narrow left driving column and the right practice/timeline column")
+                           "DSPanel(title: tr(\"练习赛\"))", "if model.practiceSeasonYear == 2022",
+                           "matchTimelinePanel", "DSPanel(title: tr(\"比赛时间线\"))",
+                           "PracticeMatchTimeline(model: model)"], in: operationSource),
+              "Drive keeps the two top columns (driving | practice) and puts the Match Timeline after them as its own full-width row")
+        check(sourceOrder(["DSPanel(title: tr(\"练习赛\"))", "if model.practiceSeasonYear == 2022", "matchTimelinePanel"],
+                          in: operationSource) &&
+              operationSource.components(separatedBy: "matchTimelinePanel").count - 1 == 2,
+              "the 2022 Timeout panel stays in the practice column and the timeline panel is defined and used exactly once")
         check(!operationSource.contains("practiceTimingPanel"),
               "the old practice timing panel is removed")
+        check(!operationSource.contains("subtitle: tr(\"比赛时间线\")") &&
+              !operationSource.contains("DSPanel(title: tr(\"比赛时间线\"), subtitle:") &&
+              !timingSource.contains("拖动分隔线调整各阶段时长；用于下一次练习。") &&
+              !timingSource.contains("0 秒关闭；开启至少 5 秒，保证完整播报"),
+              "the Match Timeline panel loses its two gray helper lines (panel subtitle and preparation-time hint)")
+        check(!englishTable.contains("拖动分隔线调整各阶段时长；用于下一次练习。") &&
+              !englishTable.contains("0 秒关闭；开启至少 5 秒，保证完整播报"),
+              "translations for the two removed timeline helper lines are deleted")
+        check(operationSource.contains(".trailingAccessory {") &&
+              sourceOrder(["DSPanel(title: tr(\"比赛时间线\")) {", ".trailingAccessory {",
+                           "Button(tr(\"应用官方时序\"))"], in: operationSource),
+              "Apply Official Timing sits at the trailing end of the Match Timeline panel's title row")
 
         check(timingSource.contains("struct PracticeMatchTimeline: View") &&
               timingSource.contains("struct PracticeDurationCards: View") &&
@@ -1630,7 +1759,7 @@ struct UIStateTests {
               "every segment, including the 3-second Transition Shift, receives start/end time labels")
         check(timingSource.contains("if item.segment.duration <= 3 {"),
               "any segment of 3 seconds or less, including Transition Shift or Auto→Teleop, suppresses its title and shows only seconds")
-        for key in ["拖动分隔线调整各阶段时长；用于下一次练习。", "左右拖动，松开后保存", "拖动调整 %@ 与 %@ 的时长"] {
+        for key in ["左右拖动，松开后保存", "拖动调整 %@ 与 %@ 的时长"] {
             check(englishTable.contains("\"\(key)\" = \""), "English translation exists for timeline drag text: \(key)")
         }
 
@@ -1749,7 +1878,8 @@ struct UIStateTests {
             check(false, "duration cards render a bitmap")
         }
 
-        // 整页渲染：左侧 Drive Mode / Alliance Station / 维护，右侧 Practice Match / Match Timeline。
+        // 整页渲染：上排左 Drive Mode / Alliance Station / 维护、右 Practice Match；比赛时间线整幅横条在最下面一行，
+        // 从内容区最左缘铺到最右缘，「应用官方时序」在它标题行的右端。
         // ScrollView 在 ImageRenderer 下不出内容，改走真实离屏窗口 + cacheDisplay。
         for (driveWidth, driveHeight) in [(1200, 1150), (760, 1050)] {
             guard let drive = windowRenderedBitmap(OperationView(model: timelineModel)
@@ -1776,18 +1906,30 @@ struct UIStateTests {
                   "Alliance Selection stays narrow in the left driving column at \(driveWidth) points")
             if let trackStart = segmentPixel(drive, y: fillRow, last: false),
                let trackEnd = segmentPixel(drive, y: fillRow, last: true) {
-                check(trackStart > driveWidth / 2 - 20 && trackStart > alliance.end + 8,
-                      "the match timeline lives in the right practice column at \(driveWidth) points")
+                // 内容区左缘 = 页面内边距 24 + 面板内边距 16 = 40。
+                check(abs(trackStart - 40) <= 4,
+                      "the match timeline starts at the left content edge at \(driveWidth) points (starts at \(trackStart))")
+                check(trackStart < alliance.start + 60,
+                      "the match timeline is a full-width row instead of living in the right column at \(driveWidth) points")
                 check(trackEnd >= driveWidth - 31 - scrollerWidth,
                       "the timeline track reaches the right content edge at \(driveWidth) points")
             } else {
                 check(false, "the timeline track extents can be measured at \(driveWidth) points")
             }
+            check(track.rows.lowerBound > allianceLast + 40,
+                  "the match timeline row sits below the two-column top row at \(driveWidth) points")
             check(maxVerticalRunOutsideRows(drive, hex: 0xF2D14B, rows: track.rows) < 30,
                   "no leftover Transition Shift card renders outside the timeline at \(driveWidth) points")
 
+            // 时间线面板标题行在轨道上方 67–97pt；它的右半边应有按钮文字（「应用官方时序」在标题行右端）。
+            let titleBand = max(0, track.rows.lowerBound - 104)..<(max(1, track.rows.lowerBound - 60))
+            let titleRightHalf = (driveWidth / 2)..<max(driveWidth / 2 + 1, driveWidth - 24)
+            check(!pixelsWhere(drive, hex: 0x232327, xRange: titleRightHalf, yRange: titleBand).isEmpty,
+                  "Apply Official Timing renders in the top-right of the Match Timeline panel at \(driveWidth) points")
+
             // 上排右列 Practice Match：两张时长卡（Auto 深蓝 + Teleop 蓝），无黄色摘要卡。
-            let topRows = 0..<max(1, track.rows.lowerBound - 8)
+            // 只在时间线卡片（轨道上方 113pt 起）以上找，避免把时间线里的深蓝自动段算进来。
+            let topRows = 0..<max(1, track.rows.lowerBound - 125)
             let rightColumns = max(0, driveWidth / 2 - 60)..<driveWidth
             let navyPixels = pixelsWhere(drive, hex: 0x131F25, xRange: rightColumns, yRange: topRows)
             check(!navyPixels.isEmpty,
@@ -1857,7 +1999,7 @@ struct UIStateTests {
             check(panel.contains("HStack(") && !panel.contains("VStack"),
                   "Launch Dashboard shares the Dashboard row's HStack instead of stacking below")
             if let controlStart = panel.range(of: "DSMultiSelectControl(")?.lowerBound,
-               let controlEnd = panel.range(of: ".frame(width: 460)")?.upperBound,
+               let controlEnd = panel.range(of: ".frame(minWidth: 160, maxWidth: 460)")?.upperBound,
                let launchStart = panel.range(of: "Button(tr(\"启动 Dashboard\"))")?.lowerBound {
                 check(controlStart < controlEnd && controlEnd <= launchStart &&
                       panel[controlEnd..<launchStart].allSatisfy(\.isWhitespace),
@@ -1865,12 +2007,64 @@ struct UIStateTests {
             } else {
                 check(false, "Dashboard control and Launch button can be located in the row")
             }
+            check(panel.contains(".lineLimit(1)") && panel.contains(".fixedSize()"),
+                  "Launch Dashboard stays one unwrapped line so a narrow row can never squeeze it into a vertical bar")
             check(panel.components(separatedBy: "DSSelectOption(value:").count - 1 == 1,
                   "Launch Dashboard is a separate button, not a fourth segment")
             check(panel.contains(".disabled(model.dashboardSelection.isEmpty)"),
                   "Launch Dashboard stays disabled for an empty selection")
         } else {
             check(false, "Dashboard panel source can be located")
+        }
+        // 行布局根因守卫：标题不能撑满剩余宽度。HStack 会把「撑满的标题」和可伸缩控件平分空间，
+        // 控件最多拿到行宽的一半——旧布局在主窗口最小宽度下就把启动按钮压成了 198pt 高的竖条。
+        if let rowStart = settingsSource.range(of: "private func settingsRow")?.lowerBound,
+           let rowEnd = settingsSource.range(of: "static let rowTitleFont")?.lowerBound {
+            let row = String(settingsSource[rowStart..<rowEnd])
+            check(row.contains("Spacer(minLength: 0)") && !row.contains(".frame(maxWidth: .infinity"),
+                  "settings rows keep the title at its own width and give the control first claim on the space")
+        } else {
+            check(false, "the settingsRow helper can be isolated")
+        }
+
+        // 设置页整页（真实离屏窗口）：Dashboard 行在宽窗、窄窗、甚至比主窗口最小宽度还窄时都保持一行高。
+        // 回归（旧布局实测）：内容区 843pt（主窗口最小宽度）时卡片高 198pt，启动按钮被压成一字一行。
+        let settingsModel = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.settings-row").defaults,
+                                    persistenceEnabled: false)
+        for settingsWidth in [843, 700, 560] {
+            guard let settings = windowRenderedBitmap(SettingsView(model: settingsModel)
+                .frame(width: CGFloat(settingsWidth), height: 1400)
+                .background(DSTheme.canvas),
+                width: settingsWidth, height: 1400) else {
+                check(false, "Settings renders a bitmap at \(settingsWidth) points wide")
+                continue
+            }
+            // 卡片左内边距处（x = 30）自上而下的白底区段 = 各分组卡片；第 3 块是 Dashboard。
+            guard let dashboardCard = whiteCardRuns(settings, x: 30).dropFirst(2).first else {
+                check(false, "the Dashboard card can be located at \(settingsWidth) points wide")
+                continue
+            }
+            check(dashboardCard.end - dashboardCard.start <= 64,
+                  "the Dashboard row stays one row high at \(settingsWidth) points wide (card is \(dashboardCard.end - dashboardCard.start) pt)")
+            // 主窗口最小宽度下，控件组合还要保持自然宽度（分段控件 460 + 间距 + 按钮），不被挤到右半边。
+            if settingsWidth == 843 {
+                let midY = (dashboardCard.start + dashboardCard.end) / 2
+                let borders = (141..<(settingsWidth - 24)).filter {
+                    colorNear(settings, x: $0, y: midY, hex: 0xDEDEE3, tolerance: 0.03)
+                }
+                if borders.count >= 3 {
+                    let trackLeft = borders.first!
+                    let buttonRight = borders.dropLast().last!
+                    let cardRight = borders.last!
+                    // 自然宽度 = 分段控件 460 + 间距 10 + 启动按钮（约 112）；留 10pt 余量给字体渲染差异。
+                    check(buttonRight - trackLeft >= 570,
+                          "the Dashboard control keeps its natural width at the minimum window width (\(buttonRight - trackLeft) pt)")
+                    check(abs((cardRight - buttonRight) - 16) <= 1,
+                          "Launch Dashboard ends one row inset from the card edge (gap \(cardRight - buttonRight) pt)")
+                } else {
+                    check(false, "the Dashboard track and Launch button borders can be measured at 843 points")
+                }
+            }
         }
         check(!settingsSource.contains("checkmark.square") && !settingsSource.contains("\"square\"") &&
               !controlsSource.contains("checkmark.square") && !controlsSource.contains("\"square\""),
@@ -1922,7 +2116,7 @@ struct UIStateTests {
               operationSource.contains("model.restartRobotCode()") &&
               operationSource.contains("model.rebootRoboRIO()") &&
               operationSource.components(separatedBy: "confirmationDialog").count - 1 == 2 &&
-              operationSource.components(separatedBy: ".disabled(!model.commConnected)").count - 1 == 2,
+              operationSource.components(separatedBy: ".disabled(!model.commConnected || model.enabled || model.practiceActive)").count - 1 == 2,
               "Drive hosts both restart actions behind confirmations and safety disables")
         check(!robotSource.contains("restartRobotCode") && !robotSource.contains("rebootRoboRIO"),
               "Robot no longer offers the restart actions")
@@ -1973,18 +2167,16 @@ struct UIStateTests {
               PermissionTone.neutral.color == DSTheme.textSecondary,
               "permission tones map to the theme's success, warning and neutral colors")
 
-        // 键盘快捷键：前台本地事件监听无需 Input Monitoring，徽章为 success；页面不得发起权限请求
-        check(permissionsSource.contains("DSBadge(text: tr(\"无需额外授权\"), color: DSTheme.success"),
-              "keyboard shortcuts badge uses the semantic success color")
-        check(!permissionsSource.contains("CGRequestListenEventAccess") &&
-              !permissionsSource.contains("CGRequestPostEventAccess"),
-              "permissions page never requests Input Monitoring or Post Event access")
         let shortcutsSource = (try? String(contentsOf: repositoryRoot.appendingPathComponent(
             "Sources/MatchSticksDriverStaion/Shortcuts.swift"), encoding: .utf8)) ?? ""
-        check(shortcutsSource.contains("addLocalMonitorForEvents") &&
-              !shortcutsSource.contains("addGlobalMonitorForEvents") &&
-              !shortcutsSource.contains("CGEvent.tapCreate"),
-              "keyboard shortcuts stay foreground-only local monitors that need no Input Monitoring")
+        check(shortcutsSource.contains("CGEvent.tapCreate(tap: .cgSessionEventTap") &&
+              shortcutsSource.contains(".headInsertEventTap") && shortcutsSource.contains("options: .listenOnly") &&
+              shortcutsSource.contains("addLocalMonitorForEvents") && !shortcutsSource.contains(".defaultTap"),
+              "session tap is passive and AppKit can consume the local copy")
+        check(permissionsSource.contains("Button(tr(\"请求输入监控权限\")) {\n                    _ = CGRequestListenEventAccess()") &&
+              !shortcutsSource.contains("CGRequestListenEventAccess") && !permissionsSource.contains("CGRequestPostEventAccess") &&
+              permissionsSource.contains("Privacy_ListenEvent") && permissionsSource.contains("model.shortcuts.currentEvidence"),
+              "only the explicit request button asks for Input Monitoring and the badge uses runtime evidence")
 
         // 防火墙与本地网络：徽章读取启动级真实证据，不再把未检测写成永久状态
         check(permissionsSource.contains("DSBadge(text: firewallEvidence.badge") &&
@@ -2136,7 +2328,16 @@ private func windowRenderedBitmap<V: View>(_ view: V, width: Int, height: Int) -
     NSGraphicsContext.restoreGraphicsState()
     window.orderOut(nil)
     window.close()
+    dumpBitmapIfRequested(rep, name: "page-\(width)x\(height)")
     return rep
+}
+
+/// 可选：设置 MATCHSTICKS_UI_DUMP_DIR（绝对路径）时把整页渲染结果存成 PNG，供人工目检；不影响任何断言。
+private func dumpBitmapIfRequested(_ bitmap: NSBitmapImageRep, name: String) {
+    guard let dir = ProcessInfo.processInfo.environment["MATCHSTICKS_UI_DUMP_DIR"], dir.hasPrefix("/"),
+          let png = bitmap.representation(using: .png, properties: [:]) else { return }
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
 }
 
 private func segmentFill(_ kind: PracticeTimeline.SegmentKind) -> UInt32 {
@@ -2170,6 +2371,22 @@ private func colorDistance(_ bitmap: NSBitmapImageRep, x: Int, y: Int, hex: UInt
     let dg = Double(c.greenComponent) - expected.1
     let db = Double(c.blueComponent) - expected.2
     return (dr * dr + dg * dg + db * db).squareRoot()
+}
+
+/// 竖直扫描线 x 上自上而下的白底区段（浅色外观下设置页的分组卡片），忽略短于 8pt 的碎段。
+private func whiteCardRuns(_ bitmap: NSBitmapImageRep, x: Int) -> [(start: Int, end: Int)] {
+    var runs: [(start: Int, end: Int)] = []
+    var runStart: Int? = nil
+    func isWhite(_ y: Int) -> Bool {
+        guard let c = bitmap.colorAt(x: x, y: y) else { return false }
+        return c.redComponent > 0.985 && c.greenComponent > 0.985 && c.blueComponent > 0.985
+    }
+    for y in 0..<bitmap.pixelsHigh where y == 0 || isWhite(y - 1) != isWhite(y) {
+        if isWhite(y) { runStart = y }
+        else if let start = runStart, y - start >= 8 { runs.append((start, y - 1)) }
+    }
+    if let start = runStart, bitmap.pixelsHigh - start >= 8 { runs.append((start, bitmap.pixelsHigh - 1)) }
+    return runs
 }
 
 /// 时间线轨道行：同一行里同时出现深蓝 / 红 / 蓝 / 黄四种区段填充色（滑杆行最多只有一种色调）。

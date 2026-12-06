@@ -19,6 +19,35 @@ func refreshConnectionDecisionTests() {
           "未启动 + 已连接（理论态）：刷新仍是空操作")
 }
 
+func refreshConnectionRebindsImmediately() {
+    let client = DSClient()
+    client.updateConfig {
+        $0.manualIP = "127.0.0.1"
+        $0.controlPort = 12610
+        $0.responsePort = 12611
+        $0.tcpPort = 12612
+    }
+    let lock = NSLock()
+    var attempts = 0
+    func attemptCount() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return attempts
+    }
+    client.udpBindProviderForTest = { _, _ in
+        lock.lock(); attempts += 1; lock.unlock()
+        return .bound(name: "en-test", index: 7)
+    }
+    defer { client.stop() }
+    client.start()
+    guard waitUntil(2.0, { attemptCount() == 1 }) else {
+        check(false, "首次控制发包前完成一次网卡选择")
+        return
+    }
+    client.refreshConnection()
+    check(waitUntil(1.0, { attemptCount() >= 2 }),
+          "未连接时刷新立即重选网卡，不沿用旧绑定缓存（实际 \(attemptCount()) 次）")
+}
+
 func refreshConnectionSafetyScenario() {
     // 已连接 + 已使能时连点两次刷新：链路保持、无 autoDisabled、应答持续抵达
     let server = ScenarioServer(controlPort: 12330, responsePort: 12350)

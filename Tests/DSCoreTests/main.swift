@@ -133,7 +133,11 @@ func check(_ cond: Bool, _ label: String, file: StaticString = #file, line: UInt
     if !cond { failures.append("\(file):\(line) — \(label)") }
 }
 
+// 本地定位用：MATCHSTICKS_DRIVER_STAION_TEST_ONLY=<子串> 只跑名字包含该子串的测试；不设 = 全量
+nonisolated(unsafe) let testOnlyFilter = ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_TEST_ONLY"]
+
 func runTest(_ name: String, _ body: () -> Void) {
+    if let testOnlyFilter, !name.localizedCaseInsensitiveContains(testOnlyFilter) { return }
     let before = failures.count
     body()
     print(failures.count == before ? "  PASS  \(name)" : "  FAIL  \(name)")
@@ -250,6 +254,7 @@ func responseDecodeTags() {
     check(p?.ramUsedBytes == 100, "ram used")
     check(p?.ramTotalBytes == 200, "ram total")
     check(p?.diskFreeBytes == 300, "disk free")
+    check(p?.diskFreeBytesValid == true, "合法 4 字节 Disk 布局保留有效值")
     check(abs((p?.can.utilizationPercent ?? 0) - 0.25) < 0.001, "can util")
     check(p?.can.busOffCount == 1, "can busOff")
     check(p?.can.txFullCount == 2, "can txFull")
@@ -258,6 +263,38 @@ func responseDecodeTags() {
     check(p?.joystickOutputs.count == 1, "joy output count")
     check(p?.joystickOutputs.first?.leftRumble == 11, "left rumble")
     check(p?.joystickOutputs.first?.rightRumble == 22, "right rumble")
+}
+
+func rio1UnknownDiskLayoutIsNotInvented() {
+    var w = ByteWriter()
+    w.u16be(41); w.u8(0x01); w.u8(0x00); w.u8(0x31); w.u16be(0x0C8D); w.u8(0x01)
+    NICodec.appendTag(0x04, Data([0x00, 0x00, 0x00, 0x06, 0xC4, 0x2C, 0x70, 0x00]), to: &w)
+    let p = NICodec.decodeResponse(w.data)
+    check(p != nil, "roboRIO 1.0 实物 8 字节 Disk 标签不使整个应答失效")
+    check(p?.presentTags.contains(0x04) == true, "未知 Disk 布局仍保留实物标签事实")
+    check(p?.diskFreeBytes == 0, "未知 Disk 布局不把前四字节 6 伪造成可用空间")
+    check(p?.diskFreeBytesValid == false, "未知 Disk 布局明确无有效值")
+}
+
+func rio1CPUCountAndCoreGolden() {
+    let golden = Data([
+        0x00, 0x29, 0x01, 0x00, 0x31, 0x0C, 0x8D, 0x01,
+        0x22, 0x05,
+        0x02,
+        0x41, 0x86, 0x43, 0x8F, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x98, 0xCE, 0x75,
+        0x41, 0x81, 0x3B, 0xBE, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x40, 0x65, 0xA0, 0x9E,
+    ])
+    let p = NICodec.decodeResponse(golden)
+    let expected: [[Float]] = [
+        [Float(bitPattern: 0x4186438F), 0, 0, Float(bitPattern: 0x4098CE75)],
+        [Float(bitPattern: 0x41813BBE), 0, 0, Float(bitPattern: 0x4065A09E)],
+    ]
+    check(p != nil, "roboRIO 1.0 实物 CPU 包解码")
+    check(p?.seq == 41, "roboRIO 1.0 CPU 包 seq 保持")
+    check(p?.cpu.cores == expected, "0x05 = u8 核数 + 每核四个 big-endian float；实物两核逐位一致（got \(p?.cpu.cores ?? [])）")
+    check(abs((p?.batteryVoltage ?? 0) - 12.55078125) < 0.000001, "实物 CPU 标签不影响电池字段")
 }
 
 func responseRejectsWrongVersionAndShortData() {
@@ -363,6 +400,8 @@ runTest("controlPacketDateAndTimezoneTags", controlPacketDateAndTimezoneTags)
 runTest("controlDecodeRoundTrip", controlDecodeRoundTrip)
 runTest("responseGoldenHeader", responseGoldenHeader)
 runTest("responseDecodeTags", responseDecodeTags)
+runTest("rio1UnknownDiskLayoutIsNotInvented", rio1UnknownDiskLayoutIsNotInvented)
+runTest("rio1CPUCountAndCoreGolden", rio1CPUCountAndCoreGolden)
 runTest("responseRejectsWrongVersionAndShortData", responseRejectsWrongVersionAndShortData)
 runTest("malformedTagBounds", malformedTagBounds)
 runTest("tcpFrameSplitAcrossChunks", tcpFrameSplitAcrossChunks)
@@ -379,8 +418,24 @@ runTest("directInterfaceLoopbackBinding", directInterfaceLoopbackBindingTests)
 runTest("directInterfaceBindFailureSafety", directInterfaceBindFailureSafetyTests)
 runTest("directInterfaceBindFailureRetry", directInterfaceBindFailureRetryTests)
 runTest("directInterfaceSilenceDisableLatch", directInterfaceSilenceDisableLatchTests)
+runTest("mrcWatchdogEffectiveControl", mrcWatchdogEffectiveControlTests)
+runTest("sendDisableNowSynchronous", sendDisableNowSynchronousTests)
+runTest("sendDisableNowLatch", sendDisableNowLatchTests)
+// 传输层 fail-closed 兜底 / 报文防崩 / 本地服务边界（2026-12-06 安全审计 P1/P2 清零）
+runTest("transportFailClosedMatrix", transportFailClosedMatrixTests)
+runTest("transportFailClosedScenarios", transportFailClosedScenarioTests)
+runTest("mrcButtonBytesClampTo64", mrcButtonBytesClampTo64Tests)
+runTest("udpJoystickTagFitsOneByteLength", udpJoystickTagFitsOneByteLengthTests)
+runTest("joystickTagBudget", joystickTagBudgetTests)
+runTest("appendTagNeverOverflows", appendTagNeverOverflowsTests)
+runTest("tcpFrameNeverOverflows", tcpFrameNeverOverflowsTests)
+runTest("brokenPipeDoesNotKillProcess", brokenPipeDoesNotKillProcessTests)
+runTest("webuiBoundarySocket", webuiBoundarySocketTests)
+runTest("webuiAdmission", webuiAdmissionTests)
+runTest("nt4LargeFrameAccepted", nt4LargeFrameAcceptedTests)
 runTest("loopbackIntegration", loopbackIntegrationTest)
 runTest("refreshConnectionDecision", refreshConnectionDecisionTests)
+runTest("refreshConnectionRebindsImmediately", refreshConnectionRebindsImmediately)
 runTest("refreshConnectionSafety", refreshConnectionSafetyScenario)
 runTest("refreshConnectionRescue", refreshConnectionRescueScenario)
 runAllPhase2Tests()
@@ -399,6 +454,36 @@ runTest("socketCompatLoopbackRoundTrip", socketCompatLoopbackRoundTripTests)
 runTest("socketCompatExclusiveBind", socketCompatExclusiveBindTests)
 runTest("socketCompatUDPPortUnreachable", socketCompatUDPPortUnreachableTests)
 runTest("socketCompatBoundary", socketCompatBoundaryTests)
+// 联机练习房间协议与房主权威核心（ADR-0017；纯内存回环，不绑 socket、不启动 App、不接触机器人）
+runTest("matchRoomCodecRoundTrip", matchRoomCodecRoundTripTests)
+runTest("matchRoomCodecMalformedInput", matchRoomCodecMalformedInputTests)
+runTest("matchRoomSnapshotValidation", matchRoomSnapshotValidationTests)
+runTest("matchRoomEventSemantics", matchRoomEventSemanticsTests)
+runTest("matchRoomRequestID", matchRoomRequestIDTests)
+runTest("matchRoomNumericLimits", matchRoomNumericLimitsTests)
+runTest("matchRoomRandomSourceConcurrency", matchRoomRandomSourceConcurrencyTests)
+runTest("matchRoomCodeReproducibility", matchRoomCodeTests)
+runTest("matchRoomSafetyBoundary", matchRoomSafetyBoundaryTests)
+runTest("matchRoomLoopbackLobby", matchRoomLoopbackLobbyTests)
+runTest("matchRoomLoopbackAuthorization", matchRoomLoopbackAuthorizationTests)
+runTest("matchRoomLoopbackStartSnapshot", matchRoomLoopbackStartSnapshotTests)
+runTest("matchRoomLoopbackTimeline", matchRoomLoopbackTimelineTests)
+runTest("matchRoomLoopbackReconnect", matchRoomLoopbackReconnectTests)
+runTest("matchRoomLoopbackOneWayLink", matchRoomLoopbackOneWayLinkTests)
+runTest("matchRoomLoopbackStaleFrames", matchRoomLoopbackStaleFrameTests)
+runTest("matchRoomLoopbackLeakedReplies", matchRoomLoopbackLeakedReplyTests)
+runTest("matchRoomLoopbackHostLost", matchRoomLoopbackHostLostTests)
+runTest("matchRoomLoopbackJoinFailures", matchRoomLoopbackJoinFailureTests)
+runTest("matchRoomLoopbackReservation", matchRoomLoopbackReservationTests)
+runTest("matchRoomLoopbackMissedStart", matchRoomLoopbackMissedStartTests)
+runTest("matchRoomLoopbackLostStartFrame", matchRoomLoopbackLostStartFrameTests)
+runTest("matchRoomLoopbackLostEndFrame", matchRoomLoopbackLostEndFrameTests)
+runTest("matchRoomLoopbackFinishedSnapshot", matchRoomLoopbackFinishedSnapshotTests)
+runTest("matchRoomLoopbackRevision", matchRoomLoopbackRevisionTests)
+runTest("matchRoomLoopbackSkippedMatch", matchRoomLoopbackSkippedMatchTests)
+runTest("matchRoomLoopbackHostToken", matchRoomLoopbackHostTokenTests)
+runTest("matchRoomLoopbackForeignRoomCode", matchRoomLoopbackForeignRoomCodeTests)
+runTest("matchRoomLoopbackClockFilter", matchRoomLoopbackClockFilterTests)
 // 手柄造型（GamepadProfile：识别/映射/容错；轴序样本锚定 2026-11-18 真机实测）
 runTest("gamepadProfileDetection", gamepadProfileDetectionTests)
 runTest("gamepadFamilySupport", gamepadFamilySupportTests)
@@ -426,6 +511,10 @@ runTest("appSupportConcurrentOverwrite", appSupportConcurrentOverwriteTests)
 runTest("appSupportFailureCleanup", appSupportFailureCleanupTests)
 runTest("appSupportOverride", appSupportOverrideTests)
 runTest("legacyReplayMagic", legacyReplayCompatibilityTests)
+// 使能诊断记录（格式 / 记录器状态机 / 目录维护 / 真实控制环只读探针端到端）
+runAllSessionLogTests()
+// 诊断记录上传队列（退避 / 超限 / 拒绝不重试 / 落盘恢复 / 请求体封帧 / 清单拼装）
+runAllDiagnosticsQueueTests()
 // 双语（放最后：enTableTests 会临时切 shared 语言并在 defer 恢复 system）
 runTest("languageResolve", languageResolveTests)
 runTest("languageManager", languageManagerTests)

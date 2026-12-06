@@ -12,6 +12,12 @@ import UniformTypeIdentifiers
 // 按 slot.index 排序（空槽不在数组里）；空洞只在线上输出层用中性占位表达——NI 0x0C / MRC 手柄 tag
 // 与描述符 tag 都按数组顺序对号入座，不占位会把后面的手柄错位到前面的槽号。拖到空闲卡真正留洞，
 // 重扫/插拔按绝对槽号回座，新设备追加在末尾、不填旧洞。
+//
+// 2026-12-05 安全审计后线上恒为 6 槽（2026-12-06）：控制包没有手柄计数字节，数组随手柄数变短时
+// 被移除的槽收不到任何 tag，机器人侧的旧值会留着。断言统一用 six(_:) 把尾部空槽补齐。
+
+/// 线上恒为 6 槽：真实手柄之后是空槽占位（首轴 nil）。断言时把尾部补齐到 6 项。
+private func six(_ axes: [Float?]) -> [Float?] { axes + Array(repeating: nil, count: 6 - axes.count) }
 
 private extension Array {
     /// 越界返回 nil：断言线上第 n 槽时，不占位的实现只会发更少的项，应记为失败而不是让测试崩在索引上。
@@ -66,10 +72,10 @@ func joystickSlotOrderingTests(_ check: (@autoclosure () -> Bool, String) -> Voi
     check(model.joystickSlots.map(\.index) == [0, 1, 2], "目标被占用时顺延：槽位编号连续重排")
     // 控制快照按 50Hz tick 重建：下一次轮询即按新座次发送，与可见槽位一致
     model.pollAndPublishSnapshot()
-    check(model.latestPublishedJoysticks.map { $0.axes.first } == [2, 3, 1],
+    check(model.latestPublishedJoysticks.map { $0.axes.first } == six([2, 3, 1]),
           "控制快照按新座次发送（与可见槽位一致）")
-    check(model.latestPublishedJoystickDescriptors.map(\.index) == [0, 1, 2]
-          && model.latestPublishedJoystickDescriptors.map(\.name) == ["Xbox Wireless Controller", "Cool Pad", "Wireless Controller"],
+    check(model.latestPublishedJoystickDescriptors.map(\.index) == Array(0..<6)
+          && Array(model.latestPublishedJoystickDescriptors.map(\.name).prefix(3)) == ["Xbox Wireless Controller", "Cool Pad", "Wireless Controller"],
           "描述符按新座次发送")
 
     // 反向：末位拖到首位
@@ -82,9 +88,9 @@ func joystickSlotOrderingTests(_ check: (@autoclosure () -> Bool, String) -> Voi
           "拖到空闲卡 3：a 落座 3，原槽 0 留洞，b/c 不动")
     check(model.joystickSlots.first { $0.index == 0 } == nil, "槽 0 是空洞（紧凑数组里没有它）")
     model.pollAndPublishSnapshot()
-    check(model.latestPublishedJoysticks.map { $0.axes.first } == [nil, 2, 3, 1], "控制快照随空洞落点同步：槽 0 为中性占位")
+    check(model.latestPublishedJoysticks.map { $0.axes.first } == six([nil, 2, 3, 1]), "控制快照随空洞落点同步：槽 0 为中性占位")
     check(model.latestPublishedJoysticks[safe: 0] == JoystickData(), "空洞占位是中性 JoystickData")
-    check(model.latestPublishedJoystickDescriptors.map(\.index) == [0, 1, 2, 3]
+    check(model.latestPublishedJoystickDescriptors.map(\.index) == Array(0..<6)
           && model.latestPublishedJoystickDescriptors[safe: 0] == JoystickSlot.emptyDescriptor(index: 0)
           && model.latestPublishedJoystickDescriptors[safe: 3]?.name == "Wireless Controller",
           "描述符同样占位：洞 0 为空描述符、真实项 index 3")
@@ -108,15 +114,19 @@ func joystickSlotOrderingTests(_ check: (@autoclosure () -> Bool, String) -> Voi
 
     // 热插拔：拖放后的座次在拔出/插回后保持（离线设备回原槽，在场设备不压缩）
     feed.third = nil
+    model.pollAndPublishSnapshot()
+    check(model.joystickSlots.map(\.uniqueID) == ["b:2:s", "a:1:s"]
+          && model.latestPublishedJoysticks.map { $0.axes.first } == six([nil, 2, nil, 1]),
+          "拔出后首帧即移除设备并以中性槽占位，不等待 0.5s 防抖")
     settle(model)
     check(model.joystickSlots.map(\.uniqueID) == ["b:2:s", "a:1:s"] && model.joystickSlots.map(\.index) == [1, 3],
           "拔出 c 后在场设备保持原槽（槽 2 留给 c）")
-    check(model.latestPublishedJoysticks.map { $0.axes.first } == [nil, 2, nil, 1], "拔出后控制快照按剩余槽位占位")
+    check(model.latestPublishedJoysticks.map { $0.axes.first } == six([nil, 2, nil, 1]), "拔出后控制快照按剩余槽位占位")
     feed.third = 3
     settle(model)
     check(model.joystickSlots.map(\.uniqueID) == ["b:2:s", "c:3:s", "a:1:s"] && model.joystickSlots.map(\.index) == [1, 2, 3],
           "插回 c 回到原槽 2")
-    check(model.latestPublishedJoysticks.map { $0.axes.first } == [nil, 2, 3, 1], "插回后控制快照与可见槽位一致")
+    check(model.latestPublishedJoysticks.map { $0.axes.first } == six([nil, 2, 3, 1]), "插回后控制快照与可见槽位一致")
 
     // 拖放后再次重扫（过了 0.5s 防抖）不回弹
     model.moveSlot(from: 1, to: 0)
@@ -125,7 +135,7 @@ func joystickSlotOrderingTests(_ check: (@autoclosure () -> Bool, String) -> Voi
     settle(model)
     check(model.joystickSlots.map(\.uniqueID) == ["b:2:s", "c:3:s", "a:1:s"] && model.joystickSlots.map(\.index) == [0, 2, 3],
           "拖放顺序在重扫防抖窗口后不回弹")
-    check(model.latestPublishedJoysticks.map { $0.axes.first } == [2, nil, 3, 1], "重扫后控制快照仍按拖放顺序")
+    check(model.latestPublishedJoysticks.map { $0.axes.first } == six([2, nil, 3, 1]), "重扫后控制快照仍按拖放顺序")
 
     // 相邻步进旧入口仍可用（与拖到相邻槽位等价）
     model.moveSlot(0, up: false)
@@ -220,14 +230,12 @@ func joystickSlotSparseSlotTests(_ check: (@autoclosure () -> Bool, String) -> V
         Thread.sleep(forTimeInterval: 0.55)
         model.pollAndPublishSnapshot()
     }
-    /// 控制快照与可见槽逐槽对齐：0…min(5, 最大槽号) 每槽要么是该槽手柄的数据+描述符，要么是中性占位
+    /// 控制快照与可见槽逐槽对齐：恒为 6 槽，每槽要么是该槽手柄的数据+描述符，要么是中性占位
     func snapshotMatchesVisible(_ model: DSModel) -> Bool {
         let data = model.latestPublishedJoysticks
         let descriptors = model.latestPublishedJoystickDescriptors
-        guard data.count == descriptors.count else { return false }
-        guard let last = model.joystickSlots.map(\.index).max() else { return data.isEmpty }
-        guard data.count == min(5, last) + 1 else { return false }
-        for seat in 0..<data.count {
+        guard data.count == 6, descriptors.count == 6 else { return false }
+        for seat in 0..<6 {
             if let slot = model.joystickSlots.first(where: { $0.index == seat }) {
                 if data[seat] != slot.data || descriptors[seat] != slot.descriptor { return false }
             } else if data[seat] != JoystickData() || descriptors[seat] != JoystickSlot.emptyDescriptor(index: seat) {
@@ -275,19 +283,21 @@ func joystickSlotSparseSlotTests(_ check: (@autoclosure () -> Bool, String) -> V
     let singleFeed = StableStickFeed(["ps4"]) { _, _ in ps4Snapshot() }
     single.hidPoller = { singleFeed.devices }
     single.pollAndPublishSnapshot()
-    check(single.joystickSlots.map(\.index) == [0] && single.latestPublishedJoysticks.map { $0.axes.first } == [1],
-          "单只 PS4 首扫落座 0，控制快照 1 项")
+    check(single.joystickSlots.map(\.index) == [0] && single.latestPublishedJoysticks.map { $0.axes.first } == six([1]),
+          "单只 PS4 首扫落座 0，真实项在槽 0")
     single.moveSlot(from: 0, to: 1)
     check(single.joystickSlots.map(\.uniqueID) == ["ps4"] && single.joystickSlots.map(\.index) == [1],
           "单只 PS4 从槽 0 拖到空槽 1：PS4.index == 1")
     check(single.joystickSlots.first { $0.index == 0 } == nil, "槽 0 为空")
     single.pollAndPublishSnapshot()
-    check(single.latestPublishedJoysticks.count == 2 && single.latestPublishedJoysticks[safe: 0] == JoystickData()
-          && single.latestPublishedJoysticks[safe: 1]?.axes.first == 1,
-          "只有设备在槽 1：数据 2 项、首项中性占位、真实项在 1")
-    check(single.latestPublishedJoystickDescriptors.count == 2
-          && single.latestPublishedJoystickDescriptors[safe: 0] == JoystickSlot.emptyDescriptor(index: 0),
-          "描述符同样 2 项：槽 0 占位 index 0、type -1、isXbox false、名称/轴/按钮/POV 为空")
+    check(single.latestPublishedJoysticks.count == 6 && single.latestPublishedJoysticks[safe: 0] == JoystickData()
+          && single.latestPublishedJoysticks[safe: 1]?.axes.first == 1
+          && single.latestPublishedJoysticks.dropFirst(2).allSatisfy { $0 == JoystickData() },
+          "只有设备在槽 1：数据 6 项、槽 0 中性占位、真实项在 1、其余空槽")
+    check(single.latestPublishedJoystickDescriptors.count == 6
+          && single.latestPublishedJoystickDescriptors[safe: 0] == JoystickSlot.emptyDescriptor(index: 0)
+          && (2..<6).allSatisfy { single.latestPublishedJoystickDescriptors[$0] == JoystickSlot.emptyDescriptor(index: $0) },
+          "描述符同样 6 项：槽 0 占位 index 0、type -1、isXbox false、名称/轴/按钮/POV 为空")
     let real = single.latestPublishedJoystickDescriptors[safe: 1] ?? NICodec.JoystickDescriptor()
     check(real.index == 1 && real.type == 20 && real.isXbox == false && real.name == "Wireless Controller"
           && real.buttonCount == 14 && real.povCount == 1 && real.axisTypes.isEmpty,
@@ -296,42 +306,49 @@ func joystickSlotSparseSlotTests(_ check: (@autoclosure () -> Bool, String) -> V
     // 线上顺序：NI 0x0C / MRC 手柄 tag 与 NI 描述符 tag 都按数组顺序对号入座，编解码后槽序不变
     let ni = NICodec.decodeControl(NICodec.controlPacket(seq: 7, control: ControlWord(), request: RequestWord(),
                                                          alliance: .red1, joysticks: single.latestPublishedJoysticks))
-    check(ni?.joysticks.count == 2 && ni?.joysticks[0] == JoystickData() && ni?.joysticks[1].axes.first == 1,
-          "NI 编解码后：2 项、首项空、真实项在 1")
+    check(ni?.joysticks.count == 6 && ni?.joysticks[0] == JoystickData() && ni?.joysticks[1].axes.first == 1
+          && ni?.joysticks.dropFirst(2).allSatisfy { $0 == JoystickData() } == true,
+          "NI 编解码后：6 项、首项空、真实项在 1")
     let mrc = MRCPackets.decodeControl(MRCPackets.controlPacket(seq: 7, control: MRCControlWord(), alliance: .red1,
                                                                 joysticks: single.latestPublishedJoysticks))
-    check(mrc?.joysticks.count == 2 && mrc?.joysticks[0] == JoystickData() && mrc?.joysticks[1].axes.first == 1,
-          "MRC 编解码后：2 项、首项空、真实项在 1")
+    check(mrc?.joysticks.count == 6 && mrc?.joysticks[0] == JoystickData() && mrc?.joysticks[1].axes.first == 1
+          && mrc?.joysticks.dropFirst(2).allSatisfy { $0 == JoystickData() } == true,
+          "MRC 编解码后：6 项、首项空、真实项在 1")
     let wireDescriptors = decodeDescriptorTag(NICodec.joystickDescriptorTag(single.latestPublishedJoystickDescriptors))
-    check(wireDescriptors.count == 2 && wireDescriptors[safe: 0] == JoystickSlot.emptyDescriptor(index: 0)
+    check(wireDescriptors.count == 6 && wireDescriptors[safe: 0] == JoystickSlot.emptyDescriptor(index: 0)
           && wireDescriptors[safe: 1]?.index == 1 && wireDescriptors[safe: 1]?.name == "Wireless Controller"
-          && wireDescriptors[safe: 1]?.type == 20,
+          && wireDescriptors[safe: 1]?.type == 20
+          && (2..<6).allSatisfy { wireDescriptors[safe: $0] == JoystickSlot.emptyDescriptor(index: $0) },
           "NI 描述符 tag 编码后顺序与占位一致（首项 type -1、次项 PS4 index 1）")
     // 重扫 / 插拔后仍在 1
     settle(single)
-    check(single.joystickSlots.map(\.index) == [1] && single.latestPublishedJoysticks.count == 2,
+    check(single.joystickSlots.map(\.index) == [1] && single.latestPublishedJoysticks.count == 6,
           "重扫防抖窗口后 PS4 仍在槽 1")
     singleFeed.ids = []
     settle(single)
-    check(single.joystickSlots.isEmpty && single.latestPublishedJoysticks.isEmpty
-          && single.latestPublishedJoystickDescriptors.isEmpty,
-          "拔出后无槽位、不发送")
+    // 唯一的手柄拔出：槽 1 不能因为数组变短而「不发」，要显式下发空槽（2026-12-05 安全审计）
+    check(single.joystickSlots.isEmpty && single.latestPublishedJoysticks.count == 6
+          && single.latestPublishedJoysticks.allSatisfy { $0 == JoystickData() }
+          && single.latestPublishedJoystickDescriptors.count == 6
+          && (0..<6).allSatisfy { single.latestPublishedJoystickDescriptors[$0] == JoystickSlot.emptyDescriptor(index: $0) },
+          "拔出后无槽位：6 个空槽显式归零")
     singleFeed.ids = ["ps4"]
     settle(single)
     check(single.joystickSlots.map(\.index) == [1] && single.joystickSlots[0].uniqueID == "ps4", "插回后 PS4 回到槽 1")
-    check(single.latestPublishedJoysticks.count == 2 && single.latestPublishedJoysticks[safe: 0] == JoystickData()
+    check(single.latestPublishedJoysticks.count == 6 && single.latestPublishedJoysticks[safe: 0] == JoystickData()
           && single.latestPublishedJoysticks[safe: 1]?.axes.first == 1,
-          "插回后仍发 2 项（首项占位）")
-    // 拖回槽 0：不保留尾部占位
+          "插回后仍是 6 项（槽 0 占位）")
+    // 拖回槽 0：槽 1 回到空槽占位，槽数不变
     single.moveSlot(from: 1, to: 0)
     check(single.joystickSlots.map(\.index) == [0], "拖回槽 0 立即生效")
     single.pollAndPublishSnapshot()
-    check(single.latestPublishedJoysticks.count == 1 && single.latestPublishedJoysticks[safe: 0]?.axes.first == 1
-          && single.latestPublishedJoystickDescriptors.count == 1
-          && single.latestPublishedJoystickDescriptors[safe: 0]?.index == 0,
-          "拖回槽 0 后不保留尾部占位：数据/描述符各 1 项")
+    check(single.latestPublishedJoysticks.count == 6 && single.latestPublishedJoysticks[safe: 0]?.axes.first == 1
+          && single.latestPublishedJoysticks[safe: 1] == JoystickData()
+          && single.latestPublishedJoystickDescriptors[safe: 0]?.index == 0
+          && single.latestPublishedJoystickDescriptors[safe: 1] == JoystickSlot.emptyDescriptor(index: 1),
+          "拖回槽 0 后：真实项在 0、槽 1 回到空槽占位，仍恒为 6 槽")
     settle(single)
-    check(single.joystickSlots.map(\.index) == [0] && single.latestPublishedJoysticks.count == 1, "重扫后仍在槽 0")
+    check(single.joystickSlots.map(\.index) == [0] && single.latestPublishedJoysticks.count == 6, "重扫后仍在槽 0")
 
     // 多个空洞 + 新设备不填旧洞：拖放留下的空洞只在用户显式拖入时才被占用
     let holes = DSModel()
@@ -346,9 +363,9 @@ func joystickSlotSparseSlotTests(_ check: (@autoclosure () -> Bool, String) -> V
     check(holes.joystickSlots.map(\.uniqueID) == ["c", "b", "a"] && holes.joystickSlots.map(\.index) == [2, 3, 4],
           "拖到空槽 3：b 落座 3、原槽 1 留洞，其余不动")
     holes.pollAndPublishSnapshot()
-    check(holes.latestPublishedJoysticks.map { $0.axes.first } == [nil, nil, 3, 2, 1], "多个空洞：槽 0、1 为中性占位")
-    check(holes.latestPublishedJoystickDescriptors.map(\.index) == [0, 1, 2, 3, 4]
-          && holes.latestPublishedJoystickDescriptors.map(\.type) == [-1, -1, 20, 20, 20],
+    check(holes.latestPublishedJoysticks.map { $0.axes.first } == six([nil, nil, 3, 2, 1]), "多个空洞：槽 0、1 为中性占位")
+    check(holes.latestPublishedJoystickDescriptors.map(\.index) == Array(0..<6)
+          && holes.latestPublishedJoystickDescriptors.map(\.type) == [-1, -1, 20, 20, 20, -1],
           "描述符按槽号占位：洞 type -1")
     check(snapshotMatchesVisible(holes), "控制快照与可见槽逐槽一致（多空洞）")
     holesFeed.ids = ["a", "b", "c", "d"]                 // 新手柄 d：追加到末尾（5），不填洞 0、1

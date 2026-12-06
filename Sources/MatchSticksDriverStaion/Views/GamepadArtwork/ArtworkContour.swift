@@ -71,70 +71,14 @@ enum ArtworkContour {
         let width = image.width, height = image.height
         guard let context = bitmapContext(image), let handleContext = bitmapContext(handle),
               handle.width == width, handle.height == height,
-              let silver = baseSilver(image: image, pivot: pivot) else { return nil }
-        let pixels = context.data!.bindMemory(to: UInt8.self, capacity: width * height * 4)
-        let handlePixels = handleContext.data!.bindMemory(to: UInt8.self, capacity: width * height * 4)
-        var minX = width, minY = height, maxX = 0, maxY = 0
-        for y in 0..<height {
-            for x in 0..<width where handlePixels[(y * width + x) * 4 + 3] > 16 {
-                minX = min(minX, x); minY = min(minY, y)
-                maxX = max(maxX, x); maxY = max(maxY, y)
-            }
-        }
-        guard maxX >= minX, maxY >= minY else { return nil }
-        let margin = 105
-        minX = max(0, minX - margin); minY = max(0, minY - margin)
-        maxX = min(width - 1, maxX + margin); maxY = min(height - 1, maxY + margin)
-        func index(_ x: Int, _ y: Int) -> Int { y * width + x }
-        func dark(_ x: Int, _ y: Int) -> Bool {
-            let offset = index(x, y) * 4
-            guard pixels[offset + 3] > 0 else { return false }
-            let luminance = (Double(pixels[offset]) * 0.2126 + Double(pixels[offset + 1]) * 0.7152 + Double(pixels[offset + 2]) * 0.0722) / 255
-            return luminance < 0.35
-        }
-        var queue = [Int]()
-        for y in minY...maxY {
-            for x in minX...maxX where handlePixels[index(x, y) * 4 + 3] > 16 {
-                queue.append(index(x, y))
-            }
-        }
-        var mask = Set(queue)
-        var head = 0
-        while head < queue.count {
-            let current = queue[head]; head += 1
-            let x = current % width, y = current / width
-            for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
-                guard nx >= minX, nx <= maxX, ny >= minY, ny <= maxY, dark(nx, ny) else { continue }
-                let next = index(nx, ny)
-                if mask.insert(next).inserted { queue.append(next) }
-            }
-        }
-        for position in mask {
-            let offset = position * 4
-            pixels[offset] = silver.0
-            pixels[offset + 1] = silver.1
-            pixels[offset + 2] = silver.2
-            pixels[offset + 3] = 255
-        }
+              let pixels = context.data, let handlePixels = handleContext.data else { return nil }
+        let count = width * height * 4
+        let bytes = UnsafeMutableBufferPointer(start: pixels.bindMemory(to: UInt8.self, capacity: count), count: count)
+        let grip = handlePixels.bindMemory(to: UInt8.self, capacity: count)
+        guard FlightStickHousing.restore(bytes, width: width, height: height, pivotX: pivot.x,
+                                         gripAlpha: { x, y in grip[(y * width + x) * 4 + 3] }) else { return nil }
+        FlightStickHousing.removeEdgeMatte(bytes, width: width, height: height)
         return context.makeImage()
-    }
-
-    private static func baseSilver(image: CGImage, pivot: CGPoint) -> (UInt8, UInt8, UInt8)? {
-        let width = image.width, height = image.height
-        guard let context = bitmapContext(image) else { return nil }
-        let pixels = context.data!.bindMemory(to: UInt8.self, capacity: width * height * 4)
-        var red = 0, green = 0, blue = 0, count = 0
-        let center = Int(pivot.x)
-        for y in Int(Double(height) * 0.82)..<Int(Double(height) * 0.9) {
-            for x in max(0, center - 120)..<min(width, center + 120) {
-                let offset = (y * width + x) * 4
-                let luminance = (Double(pixels[offset]) * 0.2126 + Double(pixels[offset + 1]) * 0.7152 + Double(pixels[offset + 2]) * 0.0722) / 255
-                guard pixels[offset + 3] > 128, luminance > 0.45 else { continue }
-                red += Int(pixels[offset]); green += Int(pixels[offset + 1]); blue += Int(pixels[offset + 2]); count += 1
-            }
-        }
-        guard count > 0 else { return nil }
-        return (UInt8(red / count), UInt8(green / count), UInt8(blue / count))
     }
 
     private static func bitmapContext(_ image: CGImage) -> CGContext? {

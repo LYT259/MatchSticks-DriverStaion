@@ -23,8 +23,20 @@ struct FlightStickScene: NSViewRepresentable {
 final class FlightStickSceneView: SCNView {
     private var configuration = ""
     private var containerSize = CGSize.zero
+    private var gripSurface: FlightGripSurface?
     private(set) var accessibilityControls: [GamepadArtworkRegion: NSView] = [:]
-    private(set) var handleDepth: CGFloat = 0
+    private var tiltJoint: SCNNode?
+    private var twistJoint: SCNNode?
+    private var shadowReceivers: [SCNMaterialProperty] = []
+    private static let framing: CGFloat = 0.88
+    private struct Assets {
+        let key: String
+        let surface: FlightGripSurface
+        let rim: CGImage
+        let body: CGImage
+        let pieces: [FlightGripSurface.Part: SCNGeometry]
+    }
+    private static var cachedAssets: Assets?
     private(set) var errorDescription: String?
 
     override init(frame frameRect: NSRect, options: [String: Any]? = nil) {
@@ -42,6 +54,7 @@ final class FlightStickSceneView: SCNView {
         layer?.isOpaque = false
         backgroundColor = .clear
         allowsCameraControl = false
+        antialiasingMode = .multisampling4X
         autoenablesDefaultLighting = false
         rendersContinuously = false
         isPlaying = false
@@ -64,8 +77,12 @@ final class FlightStickSceneView: SCNView {
             configuration = key
         }
         let pose = spec.flightPose(left: state.leftStick, twist: state.rightStick, in: container)
-        node("pivot")?.eulerAngles = SCNVector3(pose.pitch * .pi / 180, pose.roll * .pi / 180, 0)
-        node("twist")?.eulerAngles = SCNVector3(0, 0, -pose.twist * .pi / 180)
+        SCNTransaction.begin()
+        SCNTransaction.disableActions = true
+        tiltJoint?.rotation = Self.axisAngle(FlightGripSurface.tiltRotation(pitch: pose.pitch, roll: pose.roll))
+        twistJoint?.rotation = Self.axisAngle(FlightGripSurface.twistRotation(degrees: pose.twist))
+        updatePalmShadow(in: spec.referenceSize)
+        SCNTransaction.commit()
         updateHighlights(spec: spec, state: state)
         updateAccessibility(spec: spec, state: state, help: help, layout: layout)
         errorDescription = nil
@@ -74,12 +91,8 @@ final class FlightStickSceneView: SCNView {
     }
 
     private func buildScene(spec: GamepadArtworkSpec, container: CGSize) -> Bool {
-        guard let pivot = spec.flightPivot,
-              let base = image(spec.imageName), let handleName = spec.movingImageName,
-              let handle = image(handleName),
-              let cleaned = ArtworkContour.cleanedBase(image: base, handle: handle, pivot: pivot) else { return false }
-        let gripBounds = ArtworkContour.paths(image: handle).reduce(CGRect.null) { $0.union($1.bounds) }
-        guard !gripBounds.isNull, let gripColor = ThumbstickTexture.sideColor(image: handle, cap: gripBounds) else { return false }
+        guard let pivot = spec.flightPivot, let assets = assets(for: spec, pivot: pivot) else { return false }
+        gripSurface = assets.surface
         let scene = SCNScene()
         scene.background.contents = NSColor.clear
         let camera = SCNCamera()
@@ -100,79 +113,209 @@ final class FlightStickSceneView: SCNView {
         light.light = SCNLight()
         light.light?.type = .directional
         light.light?.intensity = 400
-        light.light?.castsShadow = true
+        light.light?.castsShadow = false
         light.position = SCNVector3(-container.width / 3, container.height / 3, max(container.width, container.height))
         light.look(at: SCNVector3(0, 0, 0))
         scene.rootNode.addChildNode(light)
         let scale = min(container.width / spec.referenceSize.width, container.height / spec.referenceSize.height)
-        let world = SCNNode()
-        world.scale = SCNVector3(scale, scale, scale)
+        let world = SCNNode(), fit = scale * Self.framing
+        world.scale = SCNVector3(fit, fit, fit)
+        world.position.y = -13 * scale
         scene.rootNode.addChildNode(world)
         let width = spec.referenceSize.width, height = spec.referenceSize.height
-        let socketDiameter = 239.0, neckDiameter = 105.0
-        let baseDepth = socketDiameter / 4
-
+        // The base stays at a constant size and position through every input.
         let baseNode = SCNNode()
         baseNode.name = "base"
         world.addChildNode(baseNode)
-        guard let baseShape = solid(image: cleaned, depth: baseDepth, chamfer: baseDepth / 4,
-                                    offset: CGPoint(x: -width / 2, y: height / 2),
-                                    uv: { CGPoint(x: $0.x / width + 0.5, y: 0.5 - $0.y / height) },
-                                    sideColor: gripColor, frontZ: baseDepth) else { return false }
-        baseShape.name = "baseSurface"
-        baseNode.addChildNode(baseShape)
+        let plane = SCNPlane(width: width, height: height)
+        let material = SCNMaterial()
+        material.lightingModel = .constant
+        material.diffuse.contents = assets.body
+        material.blendMode = .alpha
+        shadowReceivers = [material.multiply]
+        material.writesToDepthBuffer = false
+        plane.materials = [material]
+        let base = SCNNode(geometry: plane)
+        base.name = "baseSurface"
+        base.position.z = -80
+        base.renderingOrder = -3
+        baseNode.addChildNode(base)
 
-        let socketMaterial = SCNMaterial()
-        socketMaterial.lightingModel = .lambert
-        socketMaterial.diffuse.contents = gripColor
-        let socket = SCNNode(geometry: SCNCylinder(radius: socketDiameter / 2, height: baseDepth))
-        socket.name = "socket"
-        socket.rotation = SCNVector4(1, 0, 0, CGFloat.pi / 2)
-        socket.position = SCNVector3(pivot.x - width / 2, height / 2 - pivot.y, baseDepth)
-        socket.geometry?.materials = [socketMaterial]
-        world.addChildNode(socket)
-
+        let centre = SCNVector3(pivot.x - width / 2, height / 2 - pivot.y, 0)
         let pivotNode = SCNNode()
         pivotNode.name = "pivot"
-        pivotNode.position = SCNVector3(pivot.x - width / 2, height / 2 - pivot.y,
-                                        baseDepth * 1.5 + neckDiameter / 2)
+        pivotNode.position = centre
         world.addChildNode(pivotNode)
-        let ball = SCNNode(geometry: SCNSphere(radius: neckDiameter / 2))
-        ball.name = "ball"
-        ball.geometry?.materials = [socketMaterial]
-        pivotNode.addChildNode(ball)
-        let shaft = SCNNode(geometry: SCNCylinder(radius: neckDiameter / 4, height: neckDiameter))
-        shaft.name = "shaft"
-        shaft.rotation = SCNVector4(1, 0, 0, CGFloat.pi / 2)
-        shaft.position.z = -neckDiameter / 2
-        shaft.geometry?.materials = [socketMaterial]
-        pivotNode.addChildNode(shaft)
-
         let twist = SCNNode()
         twist.name = "twist"
         pivotNode.addChildNode(twist)
-        guard let handleNode = solid(image: handle, depth: neckDiameter, chamfer: neckDiameter / 8,
-                                     offset: CGPoint(x: -pivot.x, y: pivot.y),
-                                     uv: { CGPoint(x: ($0.x + pivot.x) / width, y: (pivot.y - $0.y) / height) },
-                                     sideColor: gripColor, frontZ: 0) else { return false }
-        handleNode.name = "handle"
-        handleDepth = neckDiameter
-        twist.addChildNode(handleNode)
+        for part in FlightGripSurface.Mount.allCases {
+            let mesh = FlightGripSurface.mount(part)
+            let receiverUV = part == .neck ? nil : mesh.vertices.map {
+                CGPoint(x: (pivot.x + CGFloat($0.position.x)) / width, y: (pivot.y - CGFloat($0.position.y)) / height)
+            }
+            let geometry = Self.geometry(mesh, receiverUV: receiverUV)
+            let mat = SCNMaterial()
+            mat.lightingModel = .blinn
+            if part == .rim {
+                mat.diffuse.contents = assets.rim
+                mat.diffuse.mipFilter = .linear
+            } else {
+                let grey: CGFloat = part == .boot ? 0.135 : 0.16
+                mat.diffuse.contents = NSColor(srgbRed: grey, green: grey, blue: grey * 1.04, alpha: 1)
+            }
+            mat.specular.contents = NSColor(white: part == .neck ? 0.17 : 0.09, alpha: 1)
+            mat.shininess = 0.29
+            geometry.materials = [mat]
+            let node = SCNNode(geometry: geometry)
+            switch part {
+            case .rim: node.name = "socket"
+            case .boot: node.name = "ball"
+            case .neck: node.name = "shaft"
+            }
+            if part == .neck {
+                twist.addChildNode(node)
+            } else {
+                node.position = centre
+                mat.multiply.mappingChannel = 1
+                shadowReceivers.append(mat.multiply)
+                world.addChildNode(node)
+            }
+        }
+        for receiver in shadowReceivers {
+            receiver.contents = Self.palmShadowMap
+            receiver.intensity = 0.66
+            receiver.wrapS = .clamp
+            receiver.wrapT = .clamp
+        }
+        let handle = SCNNode()
+        handle.name = "handle"
+        twist.addChildNode(handle)
+        for part in FlightGripSurface.Part.allCases {
+            let node = SCNNode(geometry: assets.pieces[part])
+            switch part {
+            case .shell: node.name = "gripShell"
+            case .rest: node.name = "palmRest"
+            case .trigger: node.name = "gripTrigger"
+            }
+            handle.addChildNode(node)
+        }
         addHighlights(spec: spec, width: width, height: height, pivot: pivot,
-                      base: baseNode, handle: twist, baseDepth: baseDepth)
+                      base: baseNode, handle: twist, baseDepth: base.position.z)
+        self.tiltJoint = pivotNode
+        self.twistJoint = twist
         self.scene = scene
         self.pointOfView = cameraNode
         return true
+    }
+
+    private static let palmShadowMap: CGImage? = {
+        let size = 96
+        var rgba = [UInt8](repeating: 255, count: size * size * 4)
+        for y in 0..<size {
+            for x in 0..<size {
+                let r = hypot((Double(x) + 0.5) * 2 / Double(size) - 1, (Double(y) + 0.5) * 2 / Double(size) - 1)
+                let t = min(1, max(0, (r - 0.48) / 0.52))
+                let shade = UInt8(((0.46 + 0.54 * t * t * (3 - 2 * t)) * 255).rounded())
+                for k in 0..<3 { rgba[(y * size + x) * 4 + k] = shade }
+            }
+        }
+        return FlightStickSceneView.image(FlightGripSurface.Bitmap(width: size, height: size, rgba: rgba))
+    }()
+
+    private func updatePalmShadow(in size: CGSize) {
+        guard let surface = gripSurface, let twistJoint, let mount = tiltJoint?.parent else { return }
+        let points = surface.palmShadowAxes.map {
+            let local = SCNVector3(CGFloat($0.x), CGFloat($0.y), CGFloat($0.z))
+            let p = twistJoint.convertPosition(local, to: mount)
+            return CGPoint(x: 0.5 + (p.x + 0.35 * p.z) / size.width,
+                           y: 0.5 - (p.y - 0.38 * p.z) / size.height)
+        }
+        let centre = points[0]
+        let a = points[1].x - centre.x, b = points[1].y - centre.y
+        let c = points[2].x - centre.x, d = points[2].y - centre.y
+        let inverse = CGAffineTransform(a: 2 * a, b: 2 * b, c: 2 * c, d: 2 * d,
+                                        tx: centre.x - a - c, ty: centre.y - b - d).inverted()
+        var transform = SCNMatrix4Identity
+        transform.m11 = inverse.a
+        transform.m12 = inverse.b
+        transform.m21 = inverse.c
+        transform.m22 = inverse.d
+        transform.m41 = inverse.tx
+        transform.m42 = inverse.ty
+        for receiver in shadowReceivers { receiver.contentsTransform = transform }
     }
 
     private func image(_ name: String) -> CGImage? {
         GamepadArtworkImageSource.image(named: name)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
     }
 
-    private func solid(image: CGImage, depth: CGFloat, chamfer: CGFloat, offset: CGPoint,
-                       uv: @escaping (SCNVector3) -> CGPoint, sideColor: NSColor, frontZ: CGFloat) -> SCNNode? {
-        RasterMesh.node(image: image, depth: depth, chamfer: min(chamfer, depth / 3),
-                        offset: offset, uv: uv, sideColor: sideColor, frontZ: frontZ)
+    private func assets(for spec: GamepadArtworkSpec, pivot: CGPoint) -> Assets? {
+        let key = "\(spec.imageName):\(spec.movingImageName ?? ""):\(pivot.x),\(pivot.y)"
+        if let cached = Self.cachedAssets, cached.key == key { return cached }
+        guard let base = image(spec.imageName), let gripName = spec.movingImageName, let grip = image(gripName),
+              let side = image("extreme3dpro"), let gripPixels = Self.bitmap(grip), let sidePixels = Self.bitmap(side),
+              let body = ArtworkContour.cleanedBase(image: base, handle: grip, pivot: pivot),
+              let basePixels = Self.bitmap(base), basePixels.width == gripPixels.width, basePixels.height == gripPixels.height,
+              let rim = Self.image(FlightGripSurface.rimTexture(base: basePixels, pivot: pivot)) else { return nil }
+        let topPixels = gripPixels.over(basePixels)
+        let surface = FlightGripSurface(pivot: pivot)
+        var pieces: [FlightGripSurface.Part: SCNGeometry] = [:]
+        for part in FlightGripSurface.Part.allCases {
+            let geometry = Self.geometry(surface.mesh(part))
+            guard let texture = Self.image(surface.texture(part, overhead: topPixels, side: sidePixels)) else { return nil }
+            let mat = SCNMaterial()
+            mat.lightingModel = .blinn
+            mat.diffuse.contents = texture
+            mat.diffuse.wrapS = .repeat
+            mat.diffuse.wrapT = .clamp
+            mat.diffuse.mipFilter = .linear
+            mat.specular.contents = NSColor(white: part == .rest ? 0.07 : 0.105, alpha: 1)
+            mat.shininess = 0.31
+            geometry.materials = [mat]
+            pieces[part] = geometry
+        }
+        let result = Assets(key: key, surface: surface, rim: rim, body: body, pieces: pieces)
+        Self.cachedAssets = result
+        return result
+    }
+
+    private static func bitmap(_ image: CGImage) -> FlightGripSurface.Bitmap? {
+        let width = image.width, height = image.height
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                  space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = ctx.data else { return nil }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return FlightGripSurface.Bitmap(width: width, height: height,
+                                        rgba: Array(UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self),
+                                                                        count: width * height * 4)))
+    }
+
+    private static func image(_ bitmap: FlightGripSurface.Bitmap) -> CGImage? {
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let data = CGDataProvider(data: Data(bitmap.rgba) as CFData) else { return nil }
+        return CGImage(width: bitmap.width, height: bitmap.height, bitsPerComponent: 8, bitsPerPixel: 32,
+                       bytesPerRow: bitmap.width * 4, space: space,
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                       provider: data, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
+
+    private static func geometry(_ mesh: FlightGripSurface.Mesh, receiverUV: [CGPoint]? = nil) -> SCNGeometry {
+        func vector(_ v: SIMD3<Float>) -> SCNVector3 { SCNVector3(CGFloat(v.x), CGFloat(v.y), CGFloat(v.z)) }
+        var sources = [SCNGeometrySource(vertices: mesh.vertices.map { vector($0.position) }),
+                       SCNGeometrySource(normals: mesh.vertices.map { vector($0.normal) }),
+                       SCNGeometrySource(textureCoordinates: mesh.vertices.map(\.uv))]
+        if let receiverUV { sources.append(SCNGeometrySource(textureCoordinates: receiverUV)) }
+        return SCNGeometry(sources: sources, elements: [SCNGeometryElement(indices: mesh.indices, primitiveType: .triangles)])
+    }
+
+    private static func axisAngle(_ v: SIMD4<Float>) -> SCNVector4 {
+        SCNVector4(CGFloat(v.x), CGFloat(v.y), CGFloat(v.z), CGFloat(v.w))
+    }
+
+    private func gripHeight(at rect: CGRect, part: FlightGripSurface.Part = .shell) -> CGFloat {
+        (gripSurface?.frontHeight(at: CGPoint(x: rect.midX, y: rect.midY), part: part) ?? 0) + 1.8
     }
 
     private func addHighlights(spec: GamepadArtworkSpec, width: CGFloat, height: CGFloat,
@@ -187,7 +330,7 @@ final class FlightStickSceneView: SCNView {
             }
             if let rect = spec.regions[region] {
                 addHighlight(name: "face\(face.rawValue)", rect: rect, parent: handle,
-                             point: { CGPoint(x: $0.x - pivot.x, y: pivot.y - $0.y) }, z: 0.5, ellipse: true)
+                             point: { CGPoint(x: $0.x - pivot.x, y: pivot.y - $0.y) }, z: gripHeight(at: rect), ellipse: true, part: .shell)
             }
         }
         if let whole = spec.regions[.dpad] {
@@ -208,7 +351,7 @@ final class FlightStickSceneView: SCNView {
                                   width: whole.width / 2, height: whole.height / 2)
                 }
                 addHighlight(name: "dpad\(direction.rawValue)", rect: rect, parent: handle,
-                             point: { CGPoint(x: $0.x - pivot.x, y: pivot.y - $0.y) }, z: 0.5, ellipse: false)
+                             point: { CGPoint(x: $0.x - pivot.x, y: pivot.y - $0.y) }, z: gripHeight(at: rect), ellipse: false, part: .shell)
             }
         }
         for (region, name) in [(GamepadArtworkRegion.triggerL, "triggerL"), (.triggerR, "triggerR")] {
@@ -217,7 +360,8 @@ final class FlightStickSceneView: SCNView {
                 addHighlight(name: "depth-\(name)", rect: rect, parent: moving ? handle : base,
                              point: moving ? { CGPoint(x: $0.x - pivot.x, y: pivot.y - $0.y) } :
                                 { CGPoint(x: $0.x - width / 2, y: height / 2 - $0.y) },
-                             z: moving ? 0.5 : baseDepth + 0.5, ellipse: false)
+                             z: moving ? gripHeight(at: rect, part: .trigger) : baseDepth + 0.5, ellipse: false,
+                             part: moving ? .trigger : nil)
             }
         }
         for (region, name) in [(GamepadArtworkRegion.shoulderL, "shoulderL"), (.shoulderR, "shoulderR"),
@@ -232,14 +376,22 @@ final class FlightStickSceneView: SCNView {
     }
 
     private func addHighlight(name: String, rect: CGRect, parent: SCNNode,
-                              point: @escaping (CGPoint) -> CGPoint, z: CGFloat, ellipse: Bool) {
+                              point: @escaping (CGPoint) -> CGPoint, z: CGFloat, ellipse: Bool,
+                              part: FlightGripSurface.Part? = nil) {
         let material = SCNMaterial()
         material.lightingModel = .constant
         material.diffuse.contents = highlightImage(ellipse: ellipse)
         material.isDoubleSided = true
-        material.readsFromDepthBuffer = false
+        material.readsFromDepthBuffer = true
         material.writesToDepthBuffer = false
-        let node = SCNNode(geometry: SCNPlane(width: rect.width, height: rect.height))
+        let geometry: SCNGeometry
+        if let part, let surface = gripSurface {
+            geometry = Self.geometry(surface.decal(rect: rect, part: part))
+        } else {
+            geometry = SCNPlane(width: rect.width, height: rect.height)
+        }
+        let node = SCNNode(geometry: geometry)
+        node.renderingOrder = 2
         node.name = "highlight-\(name)"
         let center = point(CGPoint(x: rect.midX, y: rect.midY))
         node.position = SCNVector3(center.x, center.y, z)
@@ -305,7 +457,8 @@ final class FlightStickSceneView: SCNView {
         }
         for (region, name) in regions {
             guard let node = node(name) else { continue }
-            let size = spec.region(region, in: containerSize)
+            let box = spec.region(region, in: containerSize)
+            let size = CGSize(width: box.width * Self.framing, height: box.height * Self.framing)
             let control: AccessibilityRegionView
             if let existing = accessibilityControls[region] as? AccessibilityRegionView {
                 control = existing
@@ -317,7 +470,7 @@ final class FlightStickSceneView: SCNView {
             let center: SCNVector3
             if region == .dpad, let rect = spec.regions[.dpad], let pivot = spec.flightPivot {
                 center = self.node("handle")!.convertPosition(
-                    SCNVector3(rect.midX - pivot.x, pivot.y - rect.midY, 0.5), to: scene!.rootNode)
+                    SCNVector3(rect.midX - pivot.x, pivot.y - rect.midY, gripHeight(at: rect)), to: scene!.rootNode)
             } else {
                 center = node.worldPosition
             }
@@ -355,7 +508,11 @@ final class FlightStickSceneView: SCNView {
         guard let node = node(name) else { return }
         node.isHidden = amount <= 0
         node.scale.y = amount
-        node.position.y = point(CGPoint(x: rect.midX, y: baseY)).y - rect.height * amount / 2
+        node.position.y = point(CGPoint(x: rect.midX, y: baseY)).y + rect.height * amount / 2
+        if name == "highlight-depth-triggerL", let gripSurface {
+            let photo = CGPoint(x: rect.midX, y: baseY - rect.height * amount / 2)
+            node.position.z = gripSurface.frontHeight(at: photo, part: .trigger) + 1.8
+        }
     }
 
     private func highlightImage(ellipse: Bool) -> CGImage? {
@@ -390,104 +547,6 @@ final class FlightStickSceneView: SCNView {
     private func report(_ message: String) {
         errorDescription = message
         NSLog("FlightStickSceneView: %@", message)
-    }
-}
-
-
-private enum RasterMesh {
-    static func node(image: CGImage, depth: CGFloat, chamfer: CGFloat, offset: CGPoint,
-                     uv: @escaping (SCNVector3) -> CGPoint, sideColor: NSColor, frontZ: CGFloat) -> SCNNode? {
-        let width = image.width, height = image.height
-        guard width > 0, height > 0, depth > 0,
-              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                                      bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        let pixels = context.data!.bindMemory(to: UInt8.self, capacity: width * height * 4)
-        func color(_ x: Int, _ y: Int) -> SCNVector4 {
-            let offset = (y * width + x) * 4
-            return SCNVector4(CGFloat(pixels[offset]) / 255, CGFloat(pixels[offset + 1]) / 255,
-                              CGFloat(pixels[offset + 2]) / 255, CGFloat(pixels[offset + 3]) / 255)
-        }
-        func opaque(_ x: Int, _ y: Int) -> Bool {
-            guard x >= 0, y >= 0, x < width, y < height else { return false }
-            return pixels[(y * width + x) * 4 + 3] >= 128
-        }
-        let step = 1
-        var vertices = [SCNVector3](), normals = [SCNVector3](), colors = [SCNVector4]()
-        var coordinates = [CGPoint](), indices = [Int32]()
-        var indicesByPoint = [Int: Int32]()
-        func vertex(_ x: Int, _ y: Int, _ z: CGFloat, _ color: SCNVector4) -> Int32 {
-            let key = y * width + x
-            if let index = indicesByPoint[key] { return index }
-            let point = SCNVector3(offset.x + CGFloat(x), offset.y - CGFloat(y), z)
-            let index = Int32(vertices.count)
-            vertices.append(point)
-            normals.append(SCNVector3(0, 0, 1))
-            colors.append(color)
-            coordinates.append(uv(point))
-            indicesByPoint[key] = index
-            return index
-        }
-        var sideVertices = [SCNVector3](), sideNormals = [SCNVector3](), sideIndices = [Int32]()
-        func sideVertex(_ x: Int, _ y: Int, _ z: CGFloat, _ normal: SCNVector3) -> Int32 {
-            let index = Int32(sideVertices.count)
-            sideVertices.append(SCNVector3(offset.x + CGFloat(x), offset.y - CGFloat(y), z))
-            sideNormals.append(normal)
-            return index
-        }
-        func side(_ a: (Int, Int), _ b: (Int, Int), _ normal: SCNVector3) {
-            let topA = sideVertex(a.0, a.1, frontZ - chamfer, normal)
-            let topB = sideVertex(b.0, b.1, frontZ - chamfer, normal)
-            let bottomA = sideVertex(a.0, a.1, frontZ - depth, normal)
-            let bottomB = sideVertex(b.0, b.1, frontZ - depth, normal)
-            sideIndices.append(contentsOf: [topA, bottomA, topB, topB, bottomA, bottomB])
-        }
-        for y in stride(from: 0, to: height, by: step) {
-            for x in stride(from: 0, to: width, by: step) {
-                let x1 = min(width, x + step), y1 = min(height, y + step)
-                let centerX = min(width - 1, (x + x1) / 2), centerY = min(height - 1, (y + y1) / 2)
-                guard opaque(centerX, centerY) else { continue }
-                let color = color(centerX, centerY)
-                let boundary = !opaque(x - step, centerY) || !opaque(x1, centerY) ||
-                    !opaque(centerX, y - step) || !opaque(centerX, y1)
-                let z = frontZ - (boundary ? chamfer : 0)
-                let a = vertex(x, y, z, color), b = vertex(x1, y, z, color)
-                let c = vertex(x, y1, z, color), d = vertex(x1, y1, z, color)
-                indices.append(contentsOf: [a, c, b, b, c, d])
-                if !opaque(x - step, centerY) { side((x, y1), (x, y), SCNVector3(-1, 0, 0)) }
-                if !opaque(x1, centerY) { side((x1, y), (x1, y1), SCNVector3(1, 0, 0)) }
-                if !opaque(centerX, y - step) { side((x, y), (x1, y), SCNVector3(0, 1, 0)) }
-                if !opaque(centerX, y1) { side((x1, y1), (x, y1), SCNVector3(0, -1, 0)) }
-            }
-        }
-        guard !vertices.isEmpty else { return nil }
-        let top = SCNGeometry(sources: [
-            SCNGeometrySource(vertices: vertices),
-            SCNGeometrySource(normals: normals),
-            SCNGeometrySource(textureCoordinates: coordinates),
-            SCNGeometrySource(data: colors.flatMap { [Float($0.x), Float($0.y), Float($0.z), Float($0.w)] }
-                .withUnsafeBytes { Data($0) }, semantic: .color, vectorCount: colors.count,
-                usesFloatComponents: true, componentsPerVector: 4, bytesPerComponent: MemoryLayout<Float>.size,
-                dataOffset: 0, dataStride: MemoryLayout<Float>.size * 4),
-        ], elements: [SCNGeometryElement(indices: indices, primitiveType: .triangles)])
-        let topMaterial = SCNMaterial()
-        topMaterial.lightingModel = .constant
-        topMaterial.isDoubleSided = true
-        topMaterial.diffuse.contents = NSColor.white
-        top.materials = [topMaterial]
-        let sides = SCNGeometry(sources: [
-            SCNGeometrySource(vertices: sideVertices),
-            SCNGeometrySource(normals: sideNormals),
-        ], elements: [SCNGeometryElement(indices: sideIndices, primitiveType: .triangles)])
-        let sideMaterial = SCNMaterial()
-        sideMaterial.lightingModel = .lambert
-        sideMaterial.diffuse.contents = sideColor
-        sideMaterial.isDoubleSided = true
-        sides.materials = [sideMaterial]
-        let node = SCNNode(geometry: top)
-        node.addChildNode(SCNNode(geometry: sides))
-        return node
     }
 }
 

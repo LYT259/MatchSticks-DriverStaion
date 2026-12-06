@@ -16,8 +16,9 @@ Mac kullanan FRC ekipleri için ücretsiz bir driver station. NI protokolü üze
 - Gerçek kumanda görseli, canlı eksenler ve düğmeler, yuva sıralama ve yuva kilidiyle her HID joystick veya gamepad.
 - Bağlantı kalitesi, CPU, bellek, disk, CAN durumu, güç arızaları ve pil, CPU ile bağlantı kalitesi geçmişi grafiklerini gösteren bir Robot sayfası.
 - Robot konsolu, hata mesajları ve driver station olayları tek bir yerde. Her bağlantı AdvantageScope'ta açılan `.dslog` ve `.wpilog` dosyaları yazar.
-- Bağlantı yokken, E-Stop kilitliyken veya watchdog tetiklenmişken Enable reddedilir. İletişim düşerse veya uygulama donarsa robot kendi kendini devre dışı bırakır.
-- Hep üstte duran bir Mini Driver Station penceresi, `http://127.0.0.1:6768` adresinde yerel bir WebUI ve kısayollar (`Space` E-Stop, `Enter` Disable, `[ + ] + \` Enable).
+- Bağlantı yokken, E-Stop kilitliyken, watchdog tetiklenmişken veya genel durdurma dinleyicisi hazır değilken Enable reddedilir. Enable ve Practice, Input Monitoring gerektirir. İzin veya dinleyici kaybolduğunda ya da Secure Event Input etkinleştiğinde çıkışlar devre dışı kalır ve Practice durur.
+- Hep üstte duran bir Mini Driver Station penceresi, `http://127.0.0.1:6768` adresinde yerel bir WebUI ve `[ + ] + \` Enable kısayolu.
+- Enable veya Practice sırasında Space, E-Stop uygular; Return veya sayısal klavye Enter tuşu, metin alanı düzenlenirken bile her uygulamadan devre dışı bırakır. Yarım kalan metin gönderilmez.
 - Yerleşik bir roboRIO simülatörü; robot olmadan tüm akış çalışır.
 
 ## İndir
@@ -35,6 +36,7 @@ Dosyayı aynı release'teki `SHA256SUMS` ile doğrulayın.
 1. `.dmg` dosyasını açın ve uygulamayı Applications'a sürükleyin.
 2. macOS 15 veya sonrasında, Sistem Ayarları → Gizlilik ve Güvenlik → «Yine de Aç» üzerinden bir kez izin verin. Uygulama ücretsizdir ve notarize edilmemiştir.
 3. Takım numaranızı girin, roboRIO veya SystemCore seçin ve sorulduğunda Yerel Ağ iznini verin. Robot bulunamazsa önce bu izni kontrol edin.
+4. Permissions & Help bölümünü açın, Input Monitoring iznini verin ve Check Again seçeneğine tıklayın. Dinleyici hâlâ hazır değilse uygulamayı kapatıp yeniden açın. Yalnızca otomatik loopback simülatör sondaları muaftır; manuel simülatör bağlantıları da bu izni gerektirir.
 
 ## Güncellemeler
 
@@ -51,7 +53,7 @@ v0.1.0-alpha.7'ye kadar olan sürümler yeni güncelleme imzasını doğrulayama
 
 ## Gizlilik
 
-Her şey Mac'inizde çalışır. Robot bağlantıları, günlükler ve yakalamalar orada kalır. Başka tek ağ trafiği GitHub'a yapılan güncelleme kontrolüdür.
+Her şey Mac'inizde çalışır. Robot bağlantıları, günlükler ve yakalamalar orada kalır. Her etkinleştirmede ayrıca Mac'inizde bir tanı günlüğü kaydedilir ve 14 gün sonra silinir. “Tanı verilerini paylaş” ayarı varsayılan olarak kapalıdır. Açarsanız, bu günlük her etkinleştirme bittiğinde geliştiriciye yüklenir. İçinde takım numaranız ve robotun IP adresi bulunur; oyun kumandası girişi veya robot programı çıktısı bulunmaz. Başka tek ağ trafiği GitHub'a yapılan güncelleme kontrolüdür.
 
 ## Diller
 

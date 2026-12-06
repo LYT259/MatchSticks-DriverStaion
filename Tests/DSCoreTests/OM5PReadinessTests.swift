@@ -302,6 +302,16 @@ func thirdPartyRadioTargetTests() {
           "AUTO_SIM 始终使用本机模拟 Radio，不受持久化手动地址影响")
 }
 
+func cudyTutorialRadioTargetTests() {
+    let radio = RadioProbe.autoTarget(autoSim: false, teamNumber: 1023, manualIP: nil)
+    check(radio?.host == "10.10.23.1" && radio?.port == 80,
+          "Cudy 教程队号 1023 自动探测 Radio 10.10.23.1:80（got \(radio?.host ?? "nil")）")
+    let candidates = DSClient.sendCandidates(manualIP: nil, teamNumber: 1023)
+    check(candidates.contains("10.10.23.2"),
+          "Cudy 教程 IP/MAC binding 的 roboRIO 地址 10.10.23.2 在自动候选内（got \(candidates)）")
+    check(candidates.contains("172.22.11.2"), "USB 候选仍保留")
+}
+
 // MARK: ③ 发送候选：只收数字 IP；.local 仅作 mDNS 解析输入
 
 func sendCandidatesTests() {
@@ -484,6 +494,7 @@ func runAllOM5PReadinessTests() {
     runTest("radioProbeClassification", radioProbeClassificationTests)
     runTest("radioAutoTarget", radioAutoTargetTests)
     runTest("thirdPartyRadioTarget", thirdPartyRadioTargetTests)
+    runTest("cudyTutorialRadioTarget", cudyTutorialRadioTargetTests)
     runTest("sendCandidatesNoHostname", sendCandidatesTests)
     runTest("manualResponseSource", manualResponseSourceTests)
     runTest("sendRotationUnique", sendRotationTests)

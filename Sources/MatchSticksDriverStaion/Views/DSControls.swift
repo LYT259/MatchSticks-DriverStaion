@@ -5,12 +5,14 @@ struct DSSelectOption<Value: Hashable>: Identifiable {
     let value: Value
     let label: String
     let triggerLabel: String?
+    var isEnabled: Bool = true
     var id: Value { value }
 
-    init(value: Value, label: String, triggerLabel: String? = nil) {
+    init(value: Value, label: String, triggerLabel: String? = nil, isEnabled: Bool = true) {
         self.value = value
         self.label = label
         self.triggerLabel = triggerLabel
+        self.isEnabled = isEnabled
     }
 }
 
@@ -22,6 +24,7 @@ struct DSSelectControl<Value: Hashable>: View {
     @State private var isOpen = false
     @State private var active: Value?
     @State private var query = ""
+    @State private var dismissal = SelectTriggerDismissal()
     @FocusState private var triggerFocused: Bool
     @FocusState private var focusedOption: Value?
     @FocusState private var searchFocused: Bool
@@ -30,9 +33,14 @@ struct DSSelectControl<Value: Hashable>: View {
         Self.filter(options: options, query: query, searchText: searchText)
     }
 
+    /// 禁用的选项仍占位显示（灰显、不可选），键盘导航与开房默认焦点都跳过它们。
+    private var enabledOptions: [DSSelectOption<Value>] {
+        filteredOptions.filter(\.isEnabled)
+    }
+
     var body: some View {
         Button {
-            open()
+            toggle()
         } label: {
             HStack(spacing: 12) {
                 Text(selectedLabel)
@@ -50,13 +58,23 @@ struct DSSelectControl<Value: Hashable>: View {
         }
         .buttonStyle(DSSelectTriggerStyle())
         .focused($triggerFocused)
+        .overlay(RoundedRectangle(cornerRadius: 6)
+            .strokeBorder(triggerFocused ? DSTheme.focusRing : .clear, lineWidth: 2))
         .accessibilityLabel(title)
         .accessibilityValue(selectedLabel)
         .onKeyPress(.downArrow) { open(); return .handled }
         .onKeyPress(.upArrow) { open(last: true); return .handled }
-        .background(DSInstantPopover(isPresented: $isOpen, contentSize: popoverSize) {
+        .background(DSInstantPopover(isPresented: $isOpen, dismissal: dismissal, contentSize: popoverSize) {
             optionList
         })
+    }
+
+    /// 触发器是开关：收起状态下点击打开，展开状态下再点一下收起。
+    private func toggle() {
+        switch dismissal.intent(isPresented: isOpen) {
+        case .close: close()
+        case .open: open()
+        }
     }
 
     private var selectedLabel: String {
@@ -118,6 +136,10 @@ struct DSSelectControl<Value: Hashable>: View {
                                 }
                                 .buttonStyle(DSSelectOptionStyle())
                                 .focused($focusedOption, equals: option.value)
+                                .overlay(RoundedRectangle(cornerRadius: 6)
+                                    .strokeBorder(focusedOption == option.value ? DSTheme.focusRing : .clear,
+                                                  lineWidth: 2))
+                                .disabled(!option.isEnabled)
                                 .accessibilityAddTraits(option.value == selection ? .isSelected : [])
                             }
                         }
@@ -142,7 +164,8 @@ struct DSSelectControl<Value: Hashable>: View {
             searchFocused = false
         }
         .onChange(of: query) {
-            active = filteredOptions.contains(where: { $0.value == selection }) ? selection : filteredOptions.first?.value
+            let current = filteredOptions.first(where: { $0.value == selection })
+            active = current?.isEnabled == true ? selection : enabledOptions.first?.value
         }
         .onKeyPress { handleKey($0) }
     }
@@ -161,10 +184,11 @@ struct DSSelectControl<Value: Hashable>: View {
     }
 
     private func open(last: Bool = false) {
-        guard !options.isEmpty else { return }
+        guard !enabledOptions.isEmpty else { return }
         query = ""
-        active = filteredOptions.contains(where: { $0.value == selection }) ? selection :
-            (last ? filteredOptions.last?.value : filteredOptions.first?.value)
+        let current = filteredOptions.first(where: { $0.value == selection })
+        active = current?.isEnabled == true ? selection :
+            (last ? enabledOptions.last?.value : enabledOptions.first?.value)
         isOpen = true
         DispatchQueue.main.async {
             if self.searchText != nil { self.searchFocused = true } else { self.focusedOption = self.active }
@@ -172,15 +196,25 @@ struct DSSelectControl<Value: Hashable>: View {
     }
 
     private func focusCurrent() {
-        active = filteredOptions.contains(where: { $0.value == selection }) ? selection : filteredOptions.first?.value
+        let current = filteredOptions.first(where: { $0.value == selection })
+        active = current?.isEnabled == true ? selection : enabledOptions.first?.value
         focusedOption = active
     }
 
     private func move(_ offset: Int) {
-        guard !filteredOptions.isEmpty else { return }
-        let index = filteredOptions.firstIndex(where: { $0.value == (active ?? selection) }) ?? 0
-        let next = min(max(index + offset, 0), filteredOptions.count - 1)
-        focus(filteredOptions[next].value)
+        guard !enabledOptions.isEmpty else { return }
+        guard var index = filteredOptions.firstIndex(where: { $0.value == (active ?? selection) }) else {
+            focus(offset > 0 ? enabledOptions.first?.value : enabledOptions.last?.value)
+            return
+        }
+        index += offset
+        while filteredOptions.indices.contains(index) {
+            if filteredOptions[index].isEnabled {
+                focus(filteredOptions[index].value)
+                return
+            }
+            index += offset
+        }
     }
 
     private func focus(_ value: Value?) {
@@ -189,6 +223,7 @@ struct DSSelectControl<Value: Hashable>: View {
     }
 
     private func choose(_ value: Value) {
+        guard options.first(where: { $0.value == value })?.isEnabled == true else { return }
         selection = value
         close()
     }
@@ -218,10 +253,10 @@ struct DSSelectControl<Value: Hashable>: View {
         switch command {
         case .down: move(1)
         case .up: move(-1)
-        case .home: focus(filteredOptions.first?.value)
-        case .end: focus(filteredOptions.last?.value)
+        case .home: focus(enabledOptions.first?.value)
+        case .end: focus(enabledOptions.last?.value)
         case .confirm:
-            guard let active, filteredOptions.contains(where: { $0.value == active }) else { return false }
+            guard let active, filteredOptions.first(where: { $0.value == active })?.isEnabled == true else { return false }
             choose(active)
         case .escape: close()
         }
@@ -229,13 +264,46 @@ struct DSSelectControl<Value: Hashable>: View {
     }
 }
 
-private struct DSInstantPopover<Content: View>: NSViewRepresentable {
+/// 选择框触发器「再点一下收起」的判定（纯状态，可单测）。
+///
+/// 弹层是 `.transient` NSPopover：在它外面按下鼠标的瞬间系统就把它关掉，随后的点击动作看到的
+/// `isOpen` 已经是 false。不记这一笔的话，再点触发器会立刻重新打开。所以在鼠标按下时记下
+/// 「弹层开着、且按下点落在触发器内」，接下来的触发器动作就按「收起」处理。
+@MainActor
+final class SelectTriggerDismissal {
+    enum Intent: Equatable {
+        case open, close
+    }
+
+    /// 按下记录的有效期：只对紧随其后的那次点击动作生效，之后（如键盘触发）作废。
+    static let pressLifetime: TimeInterval = 1.0
+
+    private(set) var pressedWhilePresentedAt: Date?
+
+    /// 每次鼠标按下都调用：弹层开着且按下点落在触发器内 → 记下时刻，否则清空。
+    func noteMouseDown(isPresented: Bool, point: NSPoint, in bounds: NSRect, now: Date = Date()) {
+        pressedWhilePresentedAt = isPresented && bounds.contains(point) ? now : nil
+    }
+
+    /// 触发器被激活时该做什么。
+    func intent(isPresented: Bool, now: Date = Date()) -> Intent {
+        if isPresented { return .close }
+        if let pressedAt = pressedWhilePresentedAt, now.timeIntervalSince(pressedAt) <= Self.pressLifetime {
+            return .close
+        }
+        return .open
+    }
+}
+
+/// 即时弹出的选项列表（选择框共用）。FIRST Driver Station 界面的下拉框也用它。
+struct DSInstantPopover<Content: View>: NSViewRepresentable {
     @Binding var isPresented: Bool
+    let dismissal: SelectTriggerDismissal
     let contentSize: CGSize
     @ViewBuilder let content: Content
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(isPresented: $isPresented, content: content)
+        Coordinator(isPresented: $isPresented, dismissal: dismissal, content: content)
     }
 
     func makeNSView(context: Context) -> NSView {
@@ -251,16 +319,21 @@ private struct DSInstantPopover<Content: View>: NSViewRepresentable {
 
     static func dismantleNSView(_ anchor: NSView, coordinator: Coordinator) {
         coordinator.popover.delegate = nil
-        coordinator.popover.close()
+        coordinator.close()
     }
 
+    @MainActor
     final class Coordinator: NSObject, NSPopoverDelegate {
         var isPresented: Binding<Bool>
+        let dismissal: SelectTriggerDismissal
         let hostingController: NSHostingController<Content>
         let popover = NSPopover()
+        private weak var anchor: NSView?
+        private var mouseDownMonitor: Any?
 
-        init(isPresented: Binding<Bool>, content: Content) {
+        init(isPresented: Binding<Bool>, dismissal: SelectTriggerDismissal, content: Content) {
             self.isPresented = isPresented
+            self.dismissal = dismissal
             hostingController = NSHostingController(rootView: content)
             super.init()
             popover.animates = false
@@ -269,16 +342,55 @@ private struct DSInstantPopover<Content: View>: NSViewRepresentable {
             popover.contentViewController = hostingController
         }
 
+        deinit {
+            if let mouseDownMonitor { NSEvent.removeMonitor(mouseDownMonitor) }
+        }
+
         func sync(_ presented: Bool, anchor: NSView) {
+            self.anchor = anchor
             if presented {
                 guard !popover.isShown, anchor.window != nil else { return }
+                installMouseDownMonitor()
                 popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
             } else if popover.isShown {
-                popover.close()
+                close()
             }
         }
 
+        func close() {
+            removeMouseDownMonitor()
+            if popover.isShown { popover.close() }
+        }
+
+        /// 弹层开着时在触发器上按下鼠标：记下来，让随后的触发器动作走「收起」。
+        func noteMouseDown(window: NSWindow?, locationInWindow: NSPoint) {
+            guard popover.isShown, let window, let anchor, anchor.window === window else {
+                dismissal.noteMouseDown(isPresented: false, point: .zero, in: .zero)
+                return
+            }
+            dismissal.noteMouseDown(isPresented: true, point: anchor.convert(locationInWindow, from: nil),
+                                     in: anchor.bounds)
+        }
+
+        private func installMouseDownMonitor() {
+            guard mouseDownMonitor == nil else { return }
+            mouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
+                MainActor.assumeIsolated {
+                    self?.noteMouseDown(window: event.window, locationInWindow: event.locationInWindow)
+                }
+                return event
+            }
+        }
+
+        private func removeMouseDownMonitor() {
+            if let mouseDownMonitor {
+                NSEvent.removeMonitor(mouseDownMonitor)
+            }
+            mouseDownMonitor = nil
+        }
+
         func popoverDidClose(_ notification: Notification) {
+            removeMouseDownMonitor()
             guard isPresented.wrappedValue else { return }
             DispatchQueue.main.async {
                 self.isPresented.wrappedValue = false
@@ -303,13 +415,15 @@ private struct DSSelectTriggerStyle: ButtonStyle {
 }
 
 private struct DSSelectOptionStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .background(hovering || configuration.isPressed ? DSTheme.hover : .clear,
                         in: RoundedRectangle(cornerRadius: 6))
-            .onHover { hovering = $0 }
+            .opacity(isEnabled ? 1 : 0.4)
+            .onHover { hovering = isEnabled && $0 }
     }
 }
 
@@ -367,6 +481,7 @@ struct DSSegmentedControl<Value: Hashable>: View {
                                    selectedColor: selectedColor?(option.value))
                 }
                 .buttonStyle(DSSegmentButtonStyle(isSelected: isSelected))
+                .disabled(!option.isEnabled)
                 .accessibilityLabel("\(title)，\(option.label)")
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
@@ -376,13 +491,15 @@ struct DSSegmentedControl<Value: Hashable>: View {
 
 private struct DSSegmentButtonStyle: ButtonStyle {
     let isSelected: Bool
+    @Environment(\.isEnabled) private var isEnabled
     @State private var hovering = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .background(!isSelected && (hovering || configuration.isPressed) ? DSTheme.hover.opacity(0.65) : .clear,
                         in: RoundedRectangle(cornerRadius: 5))
-            .onHover { hovering = $0 }
+            .opacity(isEnabled ? 1 : 0.4)
+            .onHover { hovering = isEnabled && $0 }
     }
 }
 
@@ -403,6 +520,7 @@ struct DSMultiSelectControl<Value: Hashable>: View {
                     DSSegmentLabel(text: option.label, isSelected: isSelected)
                 }
                 .buttonStyle(DSSegmentButtonStyle(isSelected: isSelected))
+                .disabled(!option.isEnabled)
                 .accessibilityLabel("\(title)，\(option.label)")
                 .accessibilityValue(isSelected ? tr("已选择") : tr("未选择"))
                 .accessibilityAddTraits(isSelected ? .isSelected : [])

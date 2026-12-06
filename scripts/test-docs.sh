@@ -56,8 +56,9 @@ readme = "README.md"
 development = "docs/development.md"
 release_kit = "docs/release-kit.md"
 adr = "docs/decisions/0003-three-platform-validation.md"
+adr19 = "docs/decisions/0019-docs-only-validation-exemption.md"
 rule_docs = [development, release_kit, adr]
-public_docs = readmes + rule_docs
+public_docs = readmes + rule_docs + [adr19]
 
 for doc in public_docs:
     text = Path(doc).read_text(encoding="utf-8")
@@ -93,6 +94,11 @@ for name in readmes:
     absent(name, "scripts/test-*.sh")
     contains(name, "MatchSticks-DriverStaion-<")
     contains(name, "Apache-2.0")
+    contains(name, "Input Monitoring")
+    contains(name, "Secure Event Input")
+    require(len(text.splitlines()) <= 70, f"{name}: README 超过 70 行（{len(text.splitlines())} 行）")
+contains(readme, "automated loopback simulator probes")
+contains("README.zh-CN.md", "输入监控")
 contains(readme, "Not available")
 contains("README.zh-CN.md", "不提供 Windows / Linux 版 App")
 
@@ -101,7 +107,6 @@ for doc in rule_docs:
     contains(doc, "scripts/test-*.sh")
     contains(doc, "同一 SHA")
     contains(doc, "完整 `DSCoreTests`")
-    contains(doc, "所有合入 `beta` 的改动")
     contains(doc, "当前 Latest Release")
     contains(doc, "<sparkle:channel>beta</sparkle:channel>")
     contains(doc, "明确授权")
@@ -122,16 +127,29 @@ contains(development, "[ADR-0005](decisions/0005-portable-dscore-validation.md)"
 contains(adr, "[ADR-0005](0005-portable-dscore-validation.md)")
 contains(development, "[ADR-0009](decisions/0009-release-format-and-doc-languages.md)")
 contains(release_kit, "[ADR-0009](decisions/0009-release-format-and-doc-languages.md)")
+contains(development, "[ADR-0019](decisions/0019-docs-only-validation-exemption.md)")
+contains(release_kit, "[ADR-0019](decisions/0019-docs-only-validation-exemption.md)")
+contains(adr, "[ADR-0019](0019-docs-only-validation-exemption.md)")
+for doc in [development, release_kit, adr19]:
+    contains(doc, "纯文档")
+    contains(doc, "scripts/test-docs.sh")
+    contains(doc, "stable")
 contains(development, "简体中文 / English")
 contains(release_kit, "简体中文 / English")
 # 可行性研究报告属内部文档：不得被跟踪，也不得被公开文档链接
 contains(development, "内部文档，不入公开库")
-# 可行性研究报告不得被 git 跟踪（2026-11-29 曾因误 add 回索引而漏删）
-_report_tracked = subprocess.run(["git", "-c", "core.quotepath=false", "ls-files", "--", "可行性研究报告.md"],
-                                 check=False, capture_output=True, text=True)
-require(not _report_tracked.stdout.strip(), "可行性研究报告.md 仍被 git 跟踪：必须 git rm --cached 并加入 .gitignore")
+# 可行性研究报告与项目红皮书不得被 git 跟踪（2026-11-29 曾因误 add 回索引而漏删；2026-12-06 补入项目红皮书）
+_gitignore_lines = Path(".gitignore").read_text(encoding="utf-8").splitlines()
+for _private_doc in ["可行性研究报告.md", "项目红皮书.md"]:
+    _tracked = subprocess.run(["git", "-c", "core.quotepath=false", "ls-files", "--", _private_doc],
+                              check=False, capture_output=True, text=True)
+    require(not _tracked.stdout.strip(), f"{_private_doc} 仍被 git 跟踪：必须 git rm --cached 并加入 .gitignore")
+    require(_private_doc in _gitignore_lines, f".gitignore 必须包含 {_private_doc}")
+    _ignored = subprocess.run(["git", "check-ignore", "-q", _private_doc], check=False)
+    require(_ignored.returncode == 0, f"{_private_doc} 必须被 .gitignore 忽略")
 for doc in public_docs:
     absent(doc, "](可行性研究报告.md)")
+    absent(doc, "](项目红皮书.md)")
 for doc in rule_docs:
     absent(doc, "文件随对应功能分支合入")
     absent(doc, "本页暂不预设链接")
@@ -197,6 +215,15 @@ for doc in [development, release_kit] + rule_files:
 
 contains(release_kit, "勾选 **Set as a pre-release**")
 contains(release_kit, "Release 正文写改动内容")
+# 并发发布会话不得用旧 appcast 快照覆盖线上新增条目。
+contains(release_kit, "gh release download v0.1.0-alpha.8 -p appcast.xml")
+contains(release_kit, "临上传前")
+contains(release_kit, "旧条目数只增不减")
+contains(release_kit, "逐项断言")
+contains(release_kit, "stable 第一项")
+contains(release_kit, "gh release download")
+contains(release_kit, "公开 URL")
+contains(release_kit, "sparkle:edSignature")
 adr4 = "docs/decisions/0004-update-channels-and-connectivity.md"
 contains(adr4, "2026-11-24 更正")
 
@@ -219,6 +246,8 @@ if rule_files:
         contains(rule_file, "匿名")
         contains(rule_file, "镜像尚未部署")
         contains(rule_file, "生产自动更新可用性前提")
+        contains(rule_file, "ADR-0019")
+        contains(rule_file, "纯文档")
         tracked = subprocess.run(
             ["git", "ls-files", "--", rule_file], check=False, capture_output=True, text=True
         )

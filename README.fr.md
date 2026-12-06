@@ -16,8 +16,9 @@ Une driver station gratuite pour les équipes FRC qui travaillent sur Mac. Elle 
 - Tout joystick ou gamepad HID, avec l'image réelle du contrôleur, les axes et boutons en direct, l'ordre des emplacements et le verrouillage.
 - Une page Robot avec la qualité du lien, le CPU, la mémoire, le disque, l'état du CAN, les défauts d'alimentation et des courbes d'historique de batterie, de CPU et de lien.
 - Console du robot, messages d'erreur et événements de la driver station au même endroit. Chaque connexion écrit des fichiers `.dslog` et `.wpilog` qui s'ouvrent dans AdvantageScope.
-- Enable est refusé sans connexion, E-Stop verrouillé ou watchdog déclenché. Le robot se désactive seul si la communication tombe ou si l'app se fige.
-- Une fenêtre Mini Driver Station toujours visible, une WebUI locale sur `http://127.0.0.1:6768` et des raccourcis (`Space` E-Stop, `Enter` Disable, `[ + ] + \` Enable).
+- Enable est refusé sans connexion, avec E-Stop verrouillé, le watchdog déclenché ou le listener d'arrêt global indisponible. Enable et Practice nécessitent Input Monitoring. La perte de l'autorisation ou du listener, ou l'activation de Secure Event Input, désactive les sorties et arrête Practice.
+- Une fenêtre Mini Driver Station toujours visible, une WebUI locale sur `http://127.0.0.1:6768` et le raccourci `[ + ] + \` pour Enable.
+- Pendant Enable ou Practice, Space déclenche E-Stop et Return ou Entrée du pavé numérique désactive depuis n'importe quelle app, même pendant l'édition d'un champ. Le texte inachevé n'est pas envoyé.
 - Un simulateur roboRIO intégré, pour parcourir tout le flux sans robot.
 
 ## Téléchargement
@@ -35,6 +36,7 @@ Vérifiez le fichier avec le `SHA256SUMS` du même release.
 1. Ouvrez le `.dmg` et glissez l'app dans Applications.
 2. Sous macOS 15 ou plus, autorisez-la une fois dans Réglages Système → Confidentialité et sécurité → « Ouvrir quand même ». L'app est gratuite et non notarisée.
 3. Saisissez le numéro d'équipe, choisissez roboRIO ou SystemCore et autorisez le Réseau local quand demandé. Si le robot n'est pas trouvé, vérifiez d'abord cette autorisation.
+4. Ouvrez Permissions & Help, autorisez Input Monitoring, puis cliquez sur Check Again. Si le listener reste indisponible, quittez puis rouvrez l'app. Seules les sondes automatiques du simulateur loopback en sont exemptées ; les connexions manuelles au simulateur nécessitent aussi cette autorisation.
 
 ## Mises à jour
 
@@ -51,7 +53,7 @@ Les versions jusqu'à la v0.1.0-alpha.7 ne peuvent pas vérifier la nouvelle sig
 
 ## Confidentialité
 
-Tout tourne sur votre Mac. Les connexions au robot, les journaux et les captures restent dessus. Le seul autre trafic réseau est la vérification des mises à jour vers GitHub.
+Tout tourne sur votre Mac. Les connexions au robot, les journaux et les captures restent dessus. À chaque activation, un journal de diagnostic est aussi enregistré sur votre Mac et supprimé au bout de 14 jours. L'option « Partager les données de diagnostic » est désactivée par défaut. Si vous l'activez, ce journal est envoyé au développeur à la fin de chaque activation. Il contient votre numéro d'équipe et l'adresse IP du robot, mais ni les entrées de la manette ni la sortie du programme du robot. Le seul autre trafic réseau est la vérification des mises à jour vers GitHub.
 
 ## Langues
 

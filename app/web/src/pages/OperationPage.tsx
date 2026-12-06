@@ -1,0 +1,259 @@
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { t, registerTranslations } from "../i18n";
+import { core, type PracticePreset } from "../core";
+import { Symbol } from "../symbols/Symbol";
+import { Panel } from "../components/Panel";
+import { Segmented } from "../components/Segmented";
+import type { PageProps } from "./types";
+import {
+  applyPreset, configurationDragging, durationCardValues, editingBoundaries, layout, loadTiming, practiceClock, presetForYear,
+  saveTiming, sequencerConfig, totalDuration,
+  type TimingBoundary, type TimingConfiguration,
+} from "./practiceTimeline";
+import "./Operation.css";
+
+registerTranslations({
+  "驾驶模式": "Drive Mode", "遥控": "Teleop", "自动": "Autonomous", "测试": "Test", "联盟站位": "Alliance Station",
+  "蓝方": "Blue Alliance", "红方": "Red Alliance", "红 1": "Red 1", "红 2": "Red 2", "红 3": "Red 3",
+  "蓝 1": "Blue 1", "蓝 2": "Blue 2", "蓝 3": "Blue 3", "机器人维护": "Robot Maintenance",
+  "重启会中断控制。请先确认机器人已失能。": "Restarting interrupts control. Make sure the robot is disabled first.",
+  "重启机器人程序": "Restart Robot Program", "重启控制器": "Restart Controller", "练习赛": "Practice Match",
+  "开始练习赛": "Start Practice Match", "停止练习（A-Stop）": "Stop Practice (A-Stop)", "自动阶段": "Autonomous",
+  "比赛时间线": "Match Timeline", "应用官方时序": "Apply Official Timing", "确认重启机器人控制器？": "Restart the robot controller?",
+  "机器人将暂时断开连接。请确认当前已失能。": "The robot will disconnect temporarily. Make sure it is disabled first.",
+  "确认重启机器人程序？": "Restart the robot program?", "重启程序": "Restart Program",
+  "重启会中断当前程序。请先确认机器人已失能。": "Restarting interrupts the running program. Make sure the robot is disabled first.",
+  "取消": "Cancel", "准备时间": "Preparation Time", "%d 秒": "%d s", "开始前等待": "Pre-match Wait", "过渡": "Transition",
+  "拖动调整 %@ 与 %@ 的时长": "Drag to adjust the lengths of %@ and %@", "左右拖动，松开后保存": "Drag left or right; released changes are saved",
+});
+
+// NIMode raw values (DSCore): teleoperated = 0, test = 1, autonomous = 2. UI order follows OperationView.
+const MODES = [
+  { mode: 0, title: "遥控", symbol: "gamecontroller" },
+  { mode: 2, title: "自动", symbol: "point.topleft.down.to.point.bottomright.curvepath", slotHeight: 23.5 },
+  { mode: 1, title: "测试", symbol: "wrench.and.screwdriver" },
+];
+
+// AllianceStation raw order: red1..red3 = 0..2, blue1..blue3 = 3..5.
+const RED = ["红 1", "红 2", "红 3"];
+const BLUE = ["蓝 1", "蓝 2", "蓝 3"];
+
+/** OperationView's PracticePhase.displayName. */
+const PHASE_NAMES: Record<string, string> = {
+  idle: "待机", delayBeforeAuto: "准备自动阶段", autonomous: "自动阶段", delayBeforeTeleop: "准备遥控阶段",
+  teleoperated: "遥控阶段", transitionShift: "Transition Shift", allianceShift1: "Alliance Shift 1", allianceShift2: "Alliance Shift 2",
+  allianceShift3: "Alliance Shift 3", allianceShift4: "Alliance Shift 4", endgame: "Endgame", finished: "练习已结束",
+};
+
+function phaseName(phase: string): string {
+  const name = PHASE_NAMES[phase];
+  return name ? t(name) : phase;
+}
+
+const MATCH = {
+  startDelay: { title: "开始前等待", color: "#b9bec4", text: "#131f25" },
+  autonomous: { title: "自动阶段", color: "#131f25", text: "#ffffff" },
+  autoToTeleop: { title: "过渡", color: "#b9becc", text: "#131f25" },
+  transitionShift: { title: "Transition Shift", color: "#f2d14b", text: "#131f25" },
+  allianceShift1: { title: "Shift 1", color: "#007bc0", text: "#ffffff" },
+  allianceShift2: { title: "Shift 2", color: "#c81623", text: "#ffffff" },
+  allianceShift3: { title: "Shift 3", color: "#007bc0", text: "#ffffff" },
+  allianceShift4: { title: "Shift 4", color: "#c81623", text: "#ffffff" },
+  endgame: { title: "Endgame", color: "#f2d14b", text: "#131f25" },
+  teleoperated: { title: "Teleop", color: "#007bc0", text: "#ffffff" },
+};
+
+function percent(fraction: number): string { return `${fraction * 100}%`; }
+
+/** PracticeMatchTimeline: preparation slider, total clock, proportional track with draggable boundaries. */
+function MatchTimeline({ timing, onChange }: { timing: TimingConfiguration; onChange: (next: TimingConfiguration) => void }) {
+  const [drag, setDrag] = useState<{ boundary: TimingBoundary; startX: number; initial: TimingConfiguration; current: TimingConfiguration } | null>(null);
+  const [hovered, setHovered] = useState<string | null>(null);
+  const trackRef = useRef<HTMLDivElement>(null);
+  const shown = drag?.current ?? timing;
+  const trackLayout = layout(shown, 1);
+  const boundaries = editingBoundaries(shown);
+  const total = totalDuration(shown);
+
+  const beginDrag = (boundary: TimingBoundary) => (event: ReactPointerEvent<HTMLDivElement>) => {
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setDrag({ boundary, startX: event.clientX, initial: timing, current: timing });
+  };
+  const moveDrag = (boundary: TimingBoundary) => (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!drag || drag.boundary.left !== boundary.left || drag.boundary.right !== boundary.right) return;
+    const width = trackRef.current?.getBoundingClientRect().width ?? 0;
+    const secondsPerPoint = width > 0 ? totalDuration(drag.initial) / width : 0;
+    const delta = configurationDragging(drag.initial, boundary, (event.clientX - drag.startX) * secondsPerPoint);
+    setDrag({ ...drag, current: delta });
+  };
+  const endDrag = () => {
+    if (drag) onChange(drag.current);
+    setDrag(null);
+    setHovered(null);
+  };
+
+  return (
+    <div className="timeline">
+      <div className="timeline-head">
+        <div className="prep">
+          <div className="prep-row"><span>{t("准备时间")}</span><span className="grow" /><span className="tabular">{t("%d 秒").replace("%d", String(Math.round(timing.startDelay)))}</span></div>
+          <input className="prep-slider" type="range" min={0} max={30} step={1} value={timing.startDelay} aria-label={t("准备时间")}
+            onChange={(e) => onChange({ ...timing, startDelay: Number(e.target.value) })} />
+        </div>
+        <span className="grow" />
+        <span className="fs20 w-semibold tabular timeline-total">{practiceClock(total)}</span>
+      </div>
+      <div className="timeline-body">
+        <div className="timeline-track" ref={trackRef}>
+          {trackLayout.items.map((item) => {
+            const presentation = MATCH[item.segment.kind];
+            const narrow = item.segment.duration <= 3;
+            return (
+              <div key={item.segment.kind} className="timeline-segment" title={`${t(presentation.title)} ${t("%d 秒").replace("%d", String(Math.round(item.segment.duration)))}`}
+                style={{ left: percent(item.x), width: percent(item.width), background: presentation.color, color: presentation.text }}>
+                {narrow ? <span className="timeline-seconds">{Math.round(item.segment.duration)}</span> : (
+                  <span className="timeline-label"><span className="timeline-title">{t(presentation.title)}</span><span className="timeline-seconds">{t("%d 秒").replace("%d", String(Math.round(item.segment.duration)))}</span></span>
+                )}
+              </div>
+            );
+          })}
+          {boundaries.map((boundary) => {
+            const rawX = total > 0 ? boundary.offset / total : 0;
+            const x = Math.min(Math.max(rawX, 0), 1);
+            const handle = 14 / (trackRef.current?.getBoundingClientRect().width || 1);
+            const offset = Math.min(Math.max(x - handle / 2, 0), Math.max(0, 1 - handle));
+            const active = hovered === boundaryKey(boundary) || drag?.boundary.left === boundary.left;
+            return (
+              <div key={boundaryKey(boundary)} className={`timeline-handle${active ? " active" : ""}`} style={{ left: percent(offset), width: percent(handle) }}
+                role="slider" aria-label={t("拖动调整 %@ 与 %@ 的时长").replace("%@", t(MATCH[boundary.left].title)).replace("%@", t(MATCH[boundary.right].title))}
+                onPointerDown={beginDrag(boundary)} onPointerMove={moveDrag(boundary)} onPointerUp={endDrag} onPointerCancel={endDrag}
+                onPointerEnter={() => setHovered(boundaryKey(boundary))} onPointerLeave={() => setHovered(null)}>
+                <span className="timeline-handle-line" style={{ left: `calc(${percent(x - offset - handle / 2)} )` }} />
+                {active ? <span className="timeline-handle-knob" /> : null}
+              </div>
+            );
+          })}
+        </div>
+        <div className="timeline-clocks">
+          {trackLayout.items.map((item) => (
+            <div key={item.segment.kind} className="timeline-clock" style={{ left: percent(item.x), width: percent(item.width) }}>
+              <span>{practiceClock(item.segment.start)}</span>
+              <span>{practiceClock(item.segment.start + item.segment.duration)}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function boundaryKey(boundary: TimingBoundary): string { return `${boundary.left}-${boundary.right}`; }
+
+/** Drive page — port of OperationView. */
+export function OperationPage({ status, derived }: PageProps) {
+  const [confirm, setConfirm] = useState<"restart" | "reboot" | null>(null);
+  const [timing, setTiming] = useState<TimingConfiguration>(loadTiming);
+  const [preset, setPreset] = useState<PracticePreset | undefined>(undefined);
+  useEffect(() => { presetForYear(timing.seasonYear).then(setPreset).catch(() => undefined); }, [timing.seasonYear]);
+  const updateTiming = (next: TimingConfiguration) => { setTiming(next); saveTiming(next); };
+
+  const send = (action: () => Promise<number>) => { action().catch(() => undefined); };
+  const practice = status.practice;
+  const practiceActive = practice.active && practice.phase !== "idle" && practice.phase !== "finished";
+  const cards = durationCardValues(timing);
+
+  return (
+    <div className="scroll-page operation">
+      <div className="op-columns">
+        <div className="op-column">
+          <Panel title={t("驾驶模式")}>
+            <div className={status.enabled ? "mode-rows is-disabled" : "mode-rows"}>
+              {MODES.map((m) => {
+                const selected = status.mode === m.mode;
+                return (
+                  <button key={m.mode} type="button" className="mode-row" aria-pressed={selected} disabled={status.enabled}
+                    onClick={() => send(() => core.setControl(status.enabled, false, m.mode, status.alliance))}>
+                    <span className="mode-symbol" style={m.slotHeight ? { height: m.slotHeight } : undefined}><Symbol name={m.symbol} size={19} /></span>
+                    <span className="mode-title">{t(m.title)}</span>
+                    <span className="mode-check"><Symbol name={selected ? "checkmark.circle.fill" : "circle"} size={13} /></span>
+                  </button>
+                );
+              })}
+            </div>
+          </Panel>
+          <Panel title={t("联盟站位")}>
+            <div className="alliance-groups">
+              <div className="alliance-group blue">
+                <span className="alliance-title fs12 w-semibold">{t("蓝方")}</span>
+                <Segmented label={t("蓝方")} color="var(--alliance-blue)" value={status.alliance} disabled={status.enabled}
+                  options={BLUE.map((label, i) => ({ value: i + 3, label: t(label) }))}
+                  onChange={(alliance) => send(() => core.setControl(status.enabled, false, status.mode, alliance))} />
+              </div>
+              <div className="alliance-group red">
+                <span className="alliance-title fs12 w-semibold">{t("红方")}</span>
+                <Segmented label={t("红方")} color="var(--alliance-red)" value={status.alliance} disabled={status.enabled}
+                  options={RED.map((label, i) => ({ value: i, label: t(label) }))}
+                  onChange={(alliance) => send(() => core.setControl(status.enabled, false, status.mode, alliance))} />
+              </div>
+            </div>
+          </Panel>
+          <Panel title={t("机器人维护")} subtitle={t("重启会中断控制。请先确认机器人已失能。")}>
+            <div className="maintenance-actions">
+              <button type="button" className="btn" disabled={!derived.connected} onClick={() => setConfirm("restart")}>
+                <Symbol name="arrow.clockwise" size={12} weight="medium" />{t("重启机器人程序")}
+              </button>
+              <button type="button" className="btn" disabled={!derived.connected} onClick={() => setConfirm("reboot")}>
+                <Symbol name="power" size={12} weight="medium" />{t("重启控制器")}
+              </button>
+            </div>
+          </Panel>
+        </div>
+        <div className="op-column">
+          <Panel title={t("练习赛")}>
+            <div className="practice-cards">
+              <div className="practice-card navy"><span className="card-title">{t("自动阶段")}</span><span className="card-clock">{practiceClock(cards.auto)}</span></div>
+              <div className="practice-card blue"><span className="card-title">Teleop</span><span className="card-clock">{practiceClock(cards.teleop)}</span></div>
+            </div>
+            {practice.phase !== "idle" ? (
+              <div className="practice-live">
+                <div className="practice-live-row"><span>{phaseName(practice.phase)}</span><span className="grow" /><span className="tabular">{practice.remaining.toFixed(1)} s</span></div>
+                <div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(practice.progress * 100)}>
+                  <div className="progress-track"><div className={practice.progress > 0 ? "progress-fill" : "progress-fill zero"} style={{ width: `${Math.max(0, Math.min(1, practice.progress)) * 100}%` }} /></div>
+                </div>
+              </div>
+            ) : null}
+            {practiceActive ? (
+              <button type="button" className="btn danger-text a-stop" onClick={() => send(() => core.practiceStop())}>
+                <Symbol name="stop.fill" size={12} weight="medium" />{t("停止练习（A-Stop）")}
+              </button>
+            ) : (
+              <button type="button" className="btn start-practice" disabled={status.estopLatched} onClick={() => send(() => core.practiceStart(sequencerConfig(timing, preset)))}>
+                <Symbol name="play.circle" size={12} weight="medium" />{t("开始练习赛")}
+              </button>
+            )}
+          </Panel>
+        </div>
+      </div>
+      <Panel title={t("比赛时间线")} trailing={
+        <button type="button" className="btn" onClick={() => updateTiming(applyPreset(timing, preset))}>{t("应用官方时序")}</button>
+      }>
+        <MatchTimeline timing={timing} onChange={updateTiming} />
+      </Panel>
+      {confirm ? (
+        <div className="confirm-backdrop" role="presentation" onClick={() => setConfirm(null)}>
+          <div className="confirm" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <h2>{confirm === "restart" ? t("确认重启机器人程序？") : t("确认重启机器人控制器？")}</h2>
+            <p>{confirm === "restart" ? t("重启会中断当前程序。请先确认机器人已失能。") : t("机器人将暂时断开连接。请确认当前已失能。")}</p>
+            <div className="actions">
+              <button type="button" className="btn" onClick={() => setConfirm(null)}>{t("取消")}</button>
+              <button type="button" className="btn" onClick={() => { send(() => core.request(confirm === "reboot", confirm === "restart")); setConfirm(null); }}>
+                {confirm === "restart" ? t("重启程序") : t("重启控制器")}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+

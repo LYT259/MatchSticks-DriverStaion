@@ -12,6 +12,13 @@ final class SnapshotBox: @unchecked Sendable {
         lock.lock(); snapshot = s; lock.unlock()
     }
 
+    func publishStop(estop: Bool) {
+        lock.lock()
+        snapshot.control.enabled = false
+        snapshot.control.estop = estop
+        lock.unlock()
+    }
+
     func get() -> DSClient.Snapshot {
         lock.lock(); defer { lock.unlock() }
         return snapshot
@@ -26,7 +33,7 @@ final class HeartbeatBox: @unchecked Sendable {
         var stallMS: Int?
         lock.lock()
         // 主线程停滞探针（Diag 输出开启时生效）：心跳本应 10ms 一跳，
-        // 间隔超过 100ms 说明主 runloop 被阻塞过——记录实际停滞毫秒数。
+        // 间隔超过 100ms 说明主队列/主线程被阻塞过——记录实际停滞毫秒数。
         let gap = Date().timeIntervalSince(lastBeat)
         if gap > 0.1 { stallMS = Int(gap * 1000) }
         lastBeat = Date()
@@ -44,7 +51,7 @@ final class HeartbeatBox: @unchecked Sendable {
     }
 }
 
-// MARK: 诊断输出（log() 在 MainActor、心跳探针在主 runloop、测试线程均可能调用；写器自身线程安全）
+// MARK: 诊断输出（log() 在 MainActor、心跳探针在主队列、测试线程均可能调用；写器自身线程安全）
 enum Diag {
     /// 事件日志镜像到 stderr（性能测量 / E2E 验证用；默认关闭，行为零差异）
     static let toStderr = DSEnvironment.isEnabled("LOG_STDERR")
@@ -122,6 +129,8 @@ final class RadioTargetBox: @unchecked Sendable {
 @Observable
 final class DSModel {
     static let isAutoSim = DSEnvironment.isEnabled("AUTO_SIM")
+    let shortcuts: ShortcutManager
+    var globalEstopReady: Bool { shortcuts.isReady }
     /// log() 时间戳 formatter：创建一次复用（每次新建 DateFormatter 约 1ms，
     /// 消息高峰期会放大主线程负担）
     private static let logTimeFormatter: DateFormatter = {
@@ -150,12 +159,21 @@ final class DSModel {
     init(
         settingsDefaults: UserDefaults? = nil,
         persistenceEnabled: Bool? = nil,
-        configureAppIcon: ((AppIconCenter) -> Void)? = nil
+        globalStopTap: GlobalStopTap? = nil,
+        configureAppIcon: ((AppIconCenter) -> Void)? = nil,
+        transportStartedForTest: Bool = false,
+        nt4Server: NT4Server = NT4Server(port: 6767),
+        nt4ServerStartForTest: (() -> Void)? = nil
     ) {
+        shortcuts = ShortcutManager(tap: globalStopTap ?? SessionStopTap())
         settings = SettingsStore(defaults: settingsDefaults ?? Self.resolvedSettingsDefaults())
         persistenceAllowed = persistenceEnabled ?? !Self.isAutoSim
+        started = transportStartedForTest
+        self.nt4Server = nt4Server
+        self.nt4ServerStartForTest = nt4ServerStartForTest
         configureAppIcon?(appIconCenter)
         restoreIconPreferences()
+        shortcuts.model = self
     }
 
     // MARK: 连接与配置
@@ -169,6 +187,13 @@ final class DSModel {
     }
     var manualIP: String = "" {
         didSet {
+            e2eSessionGeneration &+= 1
+            // A probe's enable must never follow a reconfiguration, even if TCC is granted.
+            if (enabled || practiceActive), oldValue != manualIP,
+               Self.isAutoSimLoopbackDestination(autoSim: Self.isAutoSim, configuredHost: oldValue, link: commState) {
+                setEnabled(false)
+            }
+            protectActiveStopGate()
             // AUTO_SIM / 禁用持久化的会话仍更新内存与 client 配置，仅跳过落盘
             if persistenceEnabled {
                 settings.set("manualIP", manualIP.isEmpty ? nil : manualIP)
@@ -204,8 +229,15 @@ final class DSModel {
 
     static func isLoopbackIPv4(_ address: String) -> Bool {
         var addr = in_addr()
-        guard inet_pton(AF_INET, address, &addr) == 1 else { return false }
+        guard !address.utf8.contains(0), inet_pton(AF_INET, address, &addr) == 1 else { return false }
         return UInt32(bigEndian: addr.s_addr) >> 24 == 127
+    }
+
+    static func e2eQuitProbeDelay(environment: [String: String], autoSim: Bool, host: String) -> TimeInterval? {
+        guard autoSim, isLoopbackIPv4(host),
+              let raw = DSEnvironment.currentString("E2E_QUIT_PROBE", environment: environment),
+              let seconds = Double(raw), seconds.isFinite, seconds > 2, seconds <= 120 else { return nil }
+        return seconds
     }
     var radioReachable = false
     var opModes: [MRCOpModeInfo] = []
@@ -214,13 +246,11 @@ final class DSModel {
         didSet {
             settings.set("protocolKind", protocolKind.rawValue)
             syncClientConfig()
-            if protocolKind == .mrc, started {
-                nt4Server.start()
-                nt4Server.publish(name: "/Dscomm/Control/ControlData", type: "proto:mrc.proto.ProtobufControlData")
-            }
+            if started { configureMRCTransportIfNeeded() }
         }
     }
     private var started = false
+    private var mrcTransportConfigured = false
     private var startInvoked = false   // start() 幂等：多窗口/状态恢复会让 .task 再跑一次
     /// App Nap 抑制令牌（见 start()）：随模型常驻，进程退出即失效，故不调 endActivity
     private var latencyToken: NSObjectProtocol?
@@ -236,7 +266,12 @@ final class DSModel {
     private let networkMonitor = NetworkPathMonitor()
     private let macStatusSampler = MacStatusMonitor.BackgroundSampler()
     private var wpilogWriter: WPILogWriter?
-    var commState: DSClient.CommState = .idle
+    var commState: DSClient.CommState = .idle {
+        didSet {
+            e2eSessionGeneration &+= 1
+            protectActiveStopGate()
+        }
+    }
     var watchdogHealthy = true
 
     /// 遥测显示合并（性能修复 2026-09-27）：应答包 50Hz 到达，逐包写 @Observable 属性
@@ -248,11 +283,16 @@ final class DSModel {
 
     // MARK: 控制状态（操作员意图）
 
-    var mode: NIMode = .teleoperated
-    var alliance: AllianceStation = .red1 {
+    private(set) var mode: NIMode = .teleoperated
+    private(set) var alliance: AllianceStation = .red1 {
         didSet { settings.set("alliance", String(alliance.rawValue)) }
     }
-    private(set) var enabled = false
+    private(set) var enabled = false {
+        didSet {
+            // 使能诊断记录的唯一挂钩点：任何路径翻转使能状态都在这里被看到，不逐处补钩子
+            if oldValue != enabled { enabledChangedForSession(enabled) }
+        }
+    }
     private(set) var estopEngaged = false
     var estopSoundPlayer: (() -> Void)?
     private var estopSound: NSSound?
@@ -268,7 +308,7 @@ final class DSModel {
     var cpuCores: [[Float]] = []
     var ramUsed: UInt32 = 0
     var ramTotal: UInt32 = 0
-    var diskFree: UInt32 = 0
+    var diskFree: UInt32?
     var can = CANMetrics()
     var canHistory: [CANHistorySample] = []
     var joystickOutputs: [JoystickOutput] = []
@@ -291,6 +331,9 @@ final class DSModel {
     /// @Observable 数组会让 USB 页每 20ms 整页失效重建。控制路径不读它（见 controlSlots）。
     var joystickSlots: [JoystickSlot] = []
     var lastHIDScanAt: Date?
+    /// 手柄造型手动覆盖（uniqueID → 造型；缺键 = 自动识别）。@Observable：写入即让读取
+    /// 造型 / 型号标题 / 覆盖值的界面失效重画——下拉改型号后不必等轴/按键变化就换图。
+    private(set) var gamepadSkinOverrides: [String: GamepadSkin] = [:]
     /// 控制槽位（非 UI 发布）：50Hz 每 tick 刷新最新手柄值并进控制快照。结构真值在此，
     /// rebuildSlots/moveSlot 先改它，再按需发布到 joystickSlots。紧凑数组按 slot.index 升序，
     /// 空洞不在其中，只在 wireJoysticks 输出时占位。
@@ -527,13 +570,15 @@ final class DSModel {
     /// NI 服务发现（`_ni._tcp` Bonjour 浏览，start() 启动）：默认真实 NWBrowser，测试注入假浏览器（无套接字）。
     var makeLocalNetworkDiscovery: @MainActor () -> LocalNetworkDiscovery = { LocalNetworkDiscovery() }
     private var localNetworkDiscovery: LocalNetworkDiscovery?
-    private let nt4Server = NT4Server(port: 6767)
+    private let nt4Server: NT4Server
+    private let nt4ServerStartForTest: (() -> Void)?
     private var webUI: WebUIServer?
     private let opModeHashBox = OpModeHashBox()
     private var sequencer = PracticeSequencer()
     let practiceAudio = PracticeAudioPlayer()
     var practiceCountdownSpeech: any PracticeCountdownSpeaking = PracticeCountdownSpeech()
     private var practiceTimer: Timer?
+    var practiceTimerScheduledForTest: Bool { practiceTimer != nil }
     /// 上一次有效 practiceTick 的时钟读数（nil = 尚无有效读数）：显示外推与真实 elapsed 的
     /// 共同基点。只前进不后退，非有限读数不写入。
     private var practiceLastTickAt: TimeInterval?
@@ -553,7 +598,8 @@ final class DSModel {
     }
     private var timeoutSequencer = TimeoutSequencer()
     private var timeoutTimer: Timer?
-    private var pollTimer: Timer?
+    private var pollTimer: DispatchSourceTimer?
+    private var heartbeatTimer: DispatchSourceTimer?
     private var tickers: [Timer] = []
     // 吞吐汇总行状态（打包版 E2E 判活断言用；Diag 镜像，不进 UI 日志）
     private var statsTickCount = 0
@@ -615,6 +661,7 @@ final class DSModel {
         if let b = settings.bool("soundsEnabled") { soundsEnabled = b }
         if let b = settings.bool("enableDisableSoundsEnabled") { enableDisableSoundsEnabled = b }
         if let b = settings.bool("dslogEnabled") { dslogEnabled = b }
+        if let b = settings.bool("diagnosticsSharing") { diagnosticsSharing = b }
         // 比赛信息：空串不落盘（见 didSet），恢复时只在有值时赋值；场次类型只接受 0...3
         if let v = settings.string("competition") { competition = v }
         if let v = settings.string("gameData") { gameData = v }
@@ -644,7 +691,7 @@ final class DSModel {
     }
 
     func start() {
-        // 幂等：installTimers 往 main runloop 加 4 个定时器且从不清理，
+        // 幂等：installTimers 创建多个常驻定时器且从不清理，
         // 重复执行（多窗口 / 状态恢复再跑一次 .task）会叠加定时器与心跳源
         guard !startInvoked else { return }
         startInvoked = true
@@ -662,9 +709,14 @@ final class DSModel {
         // 并开始监听后续系统切换（跟随系统模式随系统重推；固定模式不受影响）
         appIconCenter.update(style: iconStyle, mode: iconAppearance)
         appIconCenter.startObservingSystemAppearance()
+        if Self.e2eSharingHookActive(environment: ProcessInfo.processInfo.environment, autoSim: Self.isAutoSim) {
+            diagnosticsSharing = true
+        }
         installTimers()
         networkMonitor.start()
         macStatusSampler.start()
+        installLifecycleObservers()
+        startSessionRecording()
         GamepadInputManager.shared.onDevicesChanged = { [weak self] in
             Task { @MainActor in self?.rescanJoysticks() }
         }
@@ -705,43 +757,8 @@ final class DSModel {
         nt4Server.onLog = { [weak self] line in
             Task { @MainActor in self?.log(line) }
         }
-        // MRC：NT4 server（6767）随协议启动；ControlData 经 20ms tick 下发
-        if protocolKind == .mrc {
-            nt4Server.start()
-            nt4Server.publish(name: "/Dscomm/Control/ControlData", type: "proto:mrc.proto.ProtobufControlData")
-            var nt4ValueCount = 0
-            nt4Server.onValue = { [weak self] name, value in
-                Task { @MainActor in
-                    guard let self else { return }
-                    nt4ValueCount += 1
-                    if nt4ValueCount == 1 {
-                        self.log(tr("NT4 首个机器人写入：%@", name))
-                    }
-                }
-            }
-            client.tickHook = { [snapshotBox, opModeHashBox, nt4Server] in
-                let snap = snapshotBox.get()
-                var cw: UInt32 = 0
-                if snap.control.enabled { cw |= 1 }
-                if snap.control.mode == .autonomous { cw |= 2 }
-                if snap.control.mode == .test { cw |= 4 }
-                if snap.control.fmsAttached { cw |= 8 }
-                if snap.control.estop { cw |= 128 }
-                let joysticks = snap.joysticks.map {
-                    ProtobufLite.JoystickWire(buttons: $0.buttons, buttonCount: $0.buttonCount,
-                                              axes: $0.axes,
-                                              povsPacked: Self.packPOVs($0.povs))
-                }
-                let data = ProtobufLite.mrcControlData(
-                    controlWord: cw,
-                    matchTimeSec: Int32(snap.matchTime ?? 0),
-                    joysticks: joysticks,
-                    currentOpMode: snap.control.enabled ? opModeHashBox.get() : 0,
-                    gameData: snap.gameData ?? ""
-                )
-                nt4Server.set(name: "/Dscomm/Control/ControlData", .raw(data))
-            }
-        }
+        // MRC：NT4 server（6767）与 ControlData hook 在启动及运行时协议切换中共用同一配置。
+        configureMRCTransportIfNeeded()
 
         startLocalNetworkDiscovery()
         permissionMonitor.startFirewallVerification(autoSim: Self.isAutoSim)
@@ -759,6 +776,41 @@ final class DSModel {
         }
     }
 
+    var mrcTickHookInstalledForTest: Bool { client.tickHook != nil }
+    var mrcNT4IsRunningForTest: Bool { nt4Server.isRunning }
+    var mrcTickHookForTest: ((DSClient.Snapshot, ControlWord) -> Void)? { client.tickHook }
+
+    func configureMRCTransportIfNeeded() {
+        guard protocolKind == .mrc else {
+            mrcTransportConfigured = false
+            client.tickHook = nil
+            return
+        }
+        guard !mrcTransportConfigured else { return }
+        mrcTransportConfigured = true
+        if let nt4ServerStartForTest {
+            nt4ServerStartForTest()
+        } else {
+            nt4Server.start(loopbackOnly: Self.isAutoSim)
+        }
+        nt4Server.publish(name: "/Dscomm/Control/ControlData", type: "proto:mrc.proto.ProtobufControlData")
+        var nt4ValueCount = 0
+        nt4Server.onValue = { [weak self] name, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                nt4ValueCount += 1
+                if nt4ValueCount == 1 {
+                    self.log(tr("NT4 首个机器人写入：%@", name))
+                }
+            }
+        }
+        client.tickHook = { [opModeHashBox, nt4Server] snap, control in
+            let data = Self.makeMRCControlData(snapshot: snap, control: control,
+                                               opModeHash: opModeHashBox.get())
+            nt4Server.set(name: "/Dscomm/Control/ControlData", .raw(data))
+        }
+    }
+
     private func syncClientConfig() {
         client.updateConfig { cfg in
             cfg.teamNumber = self.teamNumber
@@ -769,9 +821,11 @@ final class DSModel {
 
     /// 机器人重搜动作：默认走真实 DSClient.refreshConnection()；测试注入记录闭包。
     var robotConnectionRefresher: (() -> Void)?
+    var requestPulseSenderForTest: ((RequestWord) -> Void)?
+    var synchronousDisableSenderForTest: (() -> Void)?
 
     /// 手动刷新机器人连接（迷你驾驶台刷新按钮）：未连接时执行真重搜
-    /// （清 mDNS 解析节流/缓存、重建发送候选）；已连接时拒绝——不打断活跃控制链路
+    /// （清 mDNS 解析节流/缓存、清 UDP 网卡缓存、重建发送候选）；已连接时拒绝——不打断活跃控制链路
     /// （重建候选会触发 autoDisabled，等于误失能）。返回是否真的执行了重搜。
     @discardableResult
     func refreshRobotConnection() -> Bool {
@@ -851,8 +905,8 @@ final class DSModel {
     }
 
     // MARK: 主线程 50Hz：轮询 HID → 刷新槽位 → 填快照盒子
-    // 定时器都挂在主 runloop 上，回调天然在主线程：直接 MainActor.assumeIsolated 直达，
-    // 不再每 tick 包一层 Task { @MainActor }（50Hz×4 个定时器的无谓堆分配 + 执行器跳转）。
+    // 快照与心跳使用严格主队列定时器，避免窗口隐藏时系统把它们合并到低频。
+    // 回调直接 MainActor.assumeIsolated，不逐 tick 创建 Task；HID 仍只留在主线程。
 
     func installTimers() {
         updateDSLogWriter()
@@ -860,20 +914,25 @@ final class DSModel {
             MainActor.assumeIsolated { self?.appendDSLogEntry() }
         }
         RunLoop.main.add(dslog, forMode: .common)
-        let poll = Timer(timeInterval: 0.02, repeats: true) { [weak self] _ in
+        let poll = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        poll.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .microseconds(200))
+        poll.setEventHandler { [weak self] in
             MainActor.assumeIsolated { self?.pollAndPublishSnapshot() }
         }
-        RunLoop.main.add(poll, forMode: .common)
+        poll.resume()
         pollTimer = poll
 
-        let beat = Timer(timeInterval: 0.01, repeats: true) { [heartbeatBox] _ in
-            heartbeatBox.beat()
-        }
-        RunLoop.main.add(beat, forMode: .common)
+        let beat = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        beat.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .microseconds(200))
+        beat.setEventHandler { [heartbeatBox] in heartbeatBox.beat() }
+        beat.resume()
+        heartbeatTimer = beat
 
         let elapsed = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, let since = self.enabledSince else { return }
+                guard let self else { return }
+                if self.enabled || self.practiceActive { self.shortcuts.checkWhileDriving() }
+                guard let since = self.enabledSince else { return }
                 self.enabledElapsed = Date().timeIntervalSince(since)
             }
         }
@@ -884,13 +943,22 @@ final class DSModel {
     private var lastRescan = Date.distantPast
 
     func pollAndPublishSnapshot() {
-        // 控制路径（50Hz）：每 tick 刷新手柄实时值进 controlSlots（列表重建 0.5s 防抖）
+        if enabled || practiceActive { shortcuts.checkSecureInputWhileDriving() }
+        // 控制路径（50Hz）：掉线槽当帧归零并重建；只有稳定在线时才使用 0.5s 周期防抖。
         let devices = hidPoller()
+        var removedDevice = false
         for (i, slot) in controlSlots.enumerated() {
-            guard let device = devices.first(where: { $0.uniqueID == slot.uniqueID }) else { continue }
+            guard let device = devices.first(where: { $0.uniqueID == slot.uniqueID }) else {
+                controlSlots[i].axes = []
+                controlSlots[i].buttons = 0
+                controlSlots[i].buttonCount = 0
+                controlSlots[i].povs = []
+                removedDevice = true
+                continue
+            }
             controlSlots[i].apply(device)
         }
-        if Date().timeIntervalSince(lastRescan) > 0.5 {
+        if removedDevice || Date().timeIntervalSince(lastRescan) > 0.5 {
             lastRescan = Date()
             rebuildSlots(from: devices)
         }
@@ -913,26 +981,30 @@ final class DSModel {
         publishVisibleSlotsIfDue()
     }
 
-    /// 线上手柄数组：0…min(5, 最大槽号) 逐槽填充，空洞用中性 JoystickData / 空描述符占位。
+    /// 线上恒为 6 槽：每槽要么是该槽手柄的数据 + 描述符，要么是中性 JoystickData + 空描述符占位。
     /// NI 0x0C、MRC 手柄 tag 与描述符 tag 都按数组顺序对号入座（WPILib JoystickDataCache/TcpCache
     /// 同样按 count 顺序存数组），不占位会把空洞后面的手柄错位到前面的槽号。
+    /// 长度也不随手柄数缩短：控制包没有手柄计数字节，末位手柄拔出后数组若跟着变短，机器人侧那一槽
+    /// 收不到任何 tag，缓存里的旧值会一直留着——拔线后照样显式下发空槽（2026-12-05 安全审计 P1）。
     private var wireJoysticks: (data: [JoystickData], descriptors: [NICodec.JoystickDescriptor]) {
         var data: [JoystickData] = []
         var descriptors: [NICodec.JoystickDescriptor] = []
-        // controlSlots 恒按 slot.index 升序，末位即最大槽号
-        if let last = controlSlots.last?.index {
-            for seat in 0...min(5, last) {
-                if let slot = controlSlots.first(where: { $0.index == seat }) {
-                    data.append(slot.data)
-                    descriptors.append(slot.descriptor)
-                } else {
-                    data.append(JoystickData())
-                    descriptors.append(JoystickSlot.emptyDescriptor(index: seat))
-                }
+        data.reserveCapacity(Self.wireJoystickSlotCount)
+        descriptors.reserveCapacity(Self.wireJoystickSlotCount)
+        for seat in 0..<Self.wireJoystickSlotCount {
+            if let slot = controlSlots.first(where: { $0.index == seat }) {
+                data.append(slot.data)
+                descriptors.append(slot.descriptor)
+            } else {
+                data.append(JoystickData())
+                descriptors.append(JoystickSlot.emptyDescriptor(index: seat))
             }
         }
         return (data, descriptors)
     }
+
+    /// 控制包里的手柄槽数（NI / MRC 协议上限；槽号 0–5）。
+    static let wireJoystickSlotCount = 6
 
     /// 可见手柄值节流发布（≥100ms 一次；结构变化走 publishVisibleSlotsNow 立即发布）
     private func publishVisibleSlotsIfDue() {
@@ -1022,6 +1094,13 @@ final class DSModel {
 
     /// 设置覆盖（逐键校验；范围与 loadPersistedSettings 同源）。返回 nil = 应用成功。
     func applyWebSetting(key: String, value: String) -> String? {
+        let runtimeLockedKeys: Set<String> = [
+            "teamNumber", "manualIP", "protocolKind", "alliance",
+            "practiceAutoTime", "practiceTeleopTime", "practiceDelayTime",
+        ]
+        if runtimeLockedKeys.contains(key), uiConnectionEditingLocked {
+            return tr("机器人使能或 Practice 进行中，不能修改运行配置；请先失能并停止 Practice。")
+        }
         switch key {
         case "teamNumber":
             guard let t = Int(value), (0...99999).contains(t) else { return tr("队伍号须为 0–99999 的整数") }
@@ -1102,18 +1181,47 @@ final class DSModel {
         return dict
     }
 
-    var canEnable: Bool {
-        !timeoutActive && SafetyGate.canEnableNow(SafetyGate.State(
-            commConnected: commConnected,
-            watchdogHealthy: watchdogHealthy,
-            estopEngaged: estopEngaged,
-            currentlyEnabled: enabled
-        ))
+    static func isAutoSimLoopbackDestination(autoSim: Bool, configuredHost: String, link: DSClient.CommState) -> Bool {
+        guard autoSim, case .connected(let peer) = link else { return false }
+        // Check both ends of asynchronous reconfiguration. An old loopback reply cannot
+        // authorize a newly selected robot or automatic discovery.
+        return LocalNetworkEvidence.isLoopbackHost(configuredHost) && LocalNetworkEvidence.isLoopbackHost(peer)
     }
+
+    private var autoSimLoopbackDestination: Bool {
+        Self.isAutoSimLoopbackDestination(autoSim: Self.isAutoSim, configuredHost: manualIP, link: commState)
+    }
+
+    var stopGateAllowsEnable: Bool { autoSimLoopbackDestination || globalEstopReady }
+
+    private var enableState: SafetyGate.State {
+        .init(commConnected: commConnected, watchdogHealthy: watchdogHealthy, estopEngaged: estopEngaged,
+              currentlyEnabled: enabled, globalEstopReady: stopGateAllowsEnable,
+              remoteEstopReported: remoteEstopReported)
+    }
+
+    var canEnable: Bool { !timeoutActive && SafetyGate.canEnableNow(enableState) }
+
+    private func protectActiveStopGate() {
+        guard enabled || practiceActive else { return }
+        if !stopGateAllowsEnable { stopForGlobalEstopLoss() }
+    }
+
+    func stopForGlobalEstopLoss() {
+        guard enabled || practiceActive else { return }
+        snapshotBox.publishStop(estop: estopEngaged)
+        cancelPracticeForSafetyStop()
+        setEnabled(false, soundSource: .globalStopLoss)
+        log(tr("全局急停监听失效：已强制失能并中止练习。请在「权限与帮助」重新检测。"))
+    }
+
+    var latestPublishedSnapshotEnabled: Bool { snapshotBox.get().control.enabled }
 
     /// 最近一次发布到控制环快照的 estop 位（UI 状态回归用：
     /// 验证急停触发/复位后快照同步刷新，不再依赖 50Hz 定时器时序）
     var latestPublishedSnapshotEstop: Bool { snapshotBox.get().control.estop }
+
+    var latestPublishedSnapshotMode: NIMode { snapshotBox.get().control.mode }
 
     /// 最近一次发布到控制环快照的手柄数据（控制路径行为回归用）
     var latestPublishedJoysticks: [JoystickData] { snapshotBox.get().joysticks }
@@ -1126,31 +1234,66 @@ final class DSModel {
 
     // MARK: 操作员指令（安全门全部集中在这里）
 
-    private enum EnableSoundSource { case operatorAction, automatic }
+    private enum EnableSoundSource { case operatorAction, automatic, globalStopLoss, lifecycleBoundary }
 
     func setEnabled(_ on: Bool) {
+        if !on && practiceActive {
+            snapshotBox.publishStop(estop: estopEngaged)
+            cancelPracticeForSafetyStop()
+            log(tr("Practice 已由操作员中止"))
+        }
         setEnabled(on, soundSource: .operatorAction)
     }
 
-    private func setEnabled(_ on: Bool, soundSource: EnableSoundSource) {
+    private func setEnabled(_ on: Bool, soundSource: EnableSoundSource,
+                            endContext: (reason: SessionEndReason, detail: String)? = nil) {
         // 幂等：与当前状态相同则不动作——否则重复点 Enable 会把 enabledSince
         // 计时器复位并重复写日志（迷你视图 ENABLE 曾因此可被误点）
-        if on == enabled { return }
+        if on && enabled {
+            shortcuts.checkWhileDriving()
+            protectActiveStopGate()
+            return
+        }
+        let cancelsPracticeForLifecycle = !on && soundSource == .lifecycleBoundary && practiceActive
+        if cancelsPracticeForLifecycle {
+            snapshotBox.publishStop(estop: estopEngaged)
+            cancelPracticeForSafetyStop()
+        }
+        // 重复失能在 Practice 延迟阶段仍须中止计时器；其他重复指令保持幂等。
+        if on == enabled {
+            if !on && soundSource == .operatorAction && practiceActive { aStop() }
+            if cancelsPracticeForLifecycle { pollAndPublishSnapshot() }
+            return
+        }
+        let abortsPractice = !on && soundSource == .operatorAction && practiceActive
         if on {
             guard !timeoutActive else {
                 log(tr("拒绝使能：%@", tr("Timeout 进行中")))
                 return
             }
-            let state = SafetyGate.State(
-                commConnected: commConnected,
-                watchdogHealthy: watchdogHealthy,
-                estopEngaged: estopEngaged,
-                currentlyEnabled: enabled
-            )
-            let decision = SafetyGate.evaluateEnable(state)
+            let decision = SafetyGate.evaluateEnable(enableState)
             guard case .allow = decision else {
-                if case .deny(let reason) = decision { log(tr("拒绝使能：%@", reason)) }
+                if case .deny(let reason) = decision {
+                    let detail = reason == SafetyGate.globalEstopUnavailableReason
+                        && shortcuts.currentEvidence == .secureInput ? GlobalStopEvidence.secureInputReason : reason
+                    log(tr("拒绝使能：%@", detail))
+                }
                 return
+            }
+        }
+        if on {
+            sessionBeginIsPractice = soundSource == .automatic
+        } else {
+            snapshotBox.publishStop(estop: estopEngaged)
+            switch soundSource {
+            case .operatorAction:
+                sessionEndContext = endContext ?? (.operatorDisable, "")
+            case .automatic:
+                sessionEndContext = endContext ?? (.practiceDisable, "practice sequencer")
+            case .globalStopLoss:
+                sessionEndContext = endContext ?? (.autoDisable, "global E-Stop listener unavailable")
+            case .lifecycleBoundary:
+                sessionEndContext = endContext ?? (.operatorDisable, "")
             }
         }
         enabled = on
@@ -1158,20 +1301,41 @@ final class DSModel {
         if !on { enabledElapsed = 0 }
         log(on ? "ENABLED（\(mode.displayName)）" : "Disabled")
         if soundSource == .operatorAction { playEnableDisableSound() }
+        if !on {
+            if abortsPractice { aStop() } else { pollAndPublishSnapshot() }
+        }
     }
 
     func triggerEstop() {
         guard !estopEngaged else { return }
+        let wasPracticing = practiceActive
+        snapshotBox.publishStop(estop: true)
         estopEngaged = true
+        if wasPracticing {
+            cancelPracticeForSafetyStop()
+        } else {
+            practiceCountdownSpeech.stop()
+        }
+        sessionEndContext = (.estop, "Space")
         enabled = false
         enabledSince = nil
-        // 同步刷新控制快照：否则快照盒里还是 ≤20ms 前的 estop=0，急停位上线被拖延
-        pollAndPublishSnapshot()
+        enabledElapsed = 0
         cancelTimeout()
+        pollAndPublishSnapshot()
+        // A-Stop 的音效不能覆盖急停雾号；先清空 Practice 音频再播放急停。
         practiceAudio.stop()
-        practiceCountdownSpeech.stop()
         playEstopSound()
         log(tr("E-STOP 触发（Space）"))
+        // 急停位上线之后的记录动作；记录器把失能瞬间 0.5 秒内的急停标记归到这次使能
+        sessionRecorder.noteMark(.estop)
+    }
+
+    private func sendRequestPulse(_ request: RequestWord) {
+        if let requestPulseSenderForTest {
+            requestPulseSenderForTest(request)
+        } else {
+            client.sendRequestPulse(request)
+        }
     }
 
     /// FDS 语义复位：重启 robot code 解除 E-Stop 锁存
@@ -1183,26 +1347,61 @@ final class DSModel {
         // 先清锁存又被同包 estop 位重新锁上，复位永久失效。控制环与脉冲都排在本
         // MainActor 回合之后，此处同步刷新保证脉冲窗口内的每个包都已是 estop=0。
         pollAndPublishSnapshot()
-        client.sendRequestPulse(RequestWord(rebootRoboRIO: false, restartCode: true))
+        sendRequestPulse(RequestWord(rebootRoboRIO: false, restartCode: true))
         log(tr("E-Stop 复位请求已发送（重启 robot code）"))
     }
 
     func rebootRoboRIO() {
+        guard !enabled && !practiceActive else {
+            log(tr("使能或 Practice 期间拒绝机器人维护操作"))
+            return
+        }
         guard commConnected else { log(tr("Reboot 拒绝：无连接")); return }
-        client.sendRequestPulse(RequestWord(rebootRoboRIO: true, restartCode: false))
+        sendRequestPulse(RequestWord(rebootRoboRIO: true, restartCode: false))
         log(tr("已请求 roboRIO 重启"))
     }
 
     func restartRobotCode() {
+        guard !enabled && !practiceActive else {
+            log(tr("使能或 Practice 期间拒绝机器人维护操作"))
+            return
+        }
         guard commConnected else { log(tr("Restart Code 拒绝：无连接")); return }
-        client.sendRequestPulse(RequestWord(rebootRoboRIO: false, restartCode: true))
+        sendRequestPulse(RequestWord(rebootRoboRIO: false, restartCode: true))
         log(tr("已请求重启 robot code"))
     }
 
-    // MARK: 模式
+    // MARK: 模式与站位
+
+    func setAlliance(_ station: AllianceStation) {
+        guard alliance != station else { return }
+        guard !enabled && !practiceActive else {
+            log(tr("使能或 Practice 期间拒绝切换联盟站位"))
+            return
+        }
+        alliance = station
+        pollAndPublishSnapshot()
+    }
 
     func setMode(_ m: NIMode) {
+        guard mode != m else { return }
+        guard !practiceActive else {
+            log(tr("Practice 进行中，拒绝操作员切换模式"))
+            return
+        }
+        let wasEnabled = enabled
+        if wasEnabled { setEnabled(false) }
         mode = m
+        pollAndPublishSnapshot()
+        log(wasEnabled ? tr("模式切换：已先失能，再切换为 %@", m.displayName)
+                       : tr("模式切换：%@", m.displayName))
+    }
+
+    private func applyPracticeMode(_ m: NIMode) {
+        guard mode != m else { return }
+        if enabled { setEnabled(false, soundSource: .automatic) }
+        mode = m
+        pollAndPublishSnapshot()
     }
 
     static func packPOVs(_ povs: [Int16]) -> UInt32 {
@@ -1212,7 +1411,32 @@ final class DSModel {
         return p0 | (p1 << 16)
     }
 
+    static func makeMRCControlData(snapshot: DSClient.Snapshot, control: ControlWord, opModeHash: UInt64) -> Data {
+        var cw: UInt32 = 0
+        if control.enabled { cw |= 1 }
+        if control.mode == .autonomous { cw |= 2 }
+        if control.mode == .test { cw |= 4 }
+        if control.fmsAttached { cw |= 8 }
+        if control.estop { cw |= 128 }
+        let joysticks = snapshot.joysticks.map {
+            ProtobufLite.JoystickWire(buttons: $0.buttons, buttonCount: $0.buttonCount,
+                                      axes: $0.axes, povsPacked: packPOVs($0.povs))
+        }
+        return ProtobufLite.mrcControlData(
+            controlWord: cw,
+            matchTimeSec: Int32(snapshot.matchTime ?? 0),
+            joysticks: joysticks,
+            currentOpMode: control.enabled ? opModeHash : 0,
+            gameData: snapshot.gameData ?? ""
+        )
+    }
+
     func selectOpMode(_ op: MRCOpModeInfo) {
+        guard selectedOpModeHash != op.hash else { return }
+        guard !enabled && !practiceActive else {
+            log(tr("使能或 Practice 期间拒绝切换 OpMode"))
+            return
+        }
         selectedOpModeHash = op.hash
         opModeHashBox.set(op.hash)
         log(tr("OpMode 选择：%@（hash 0x%@）", op.name, String(op.hash, radix: 16)))
@@ -1248,10 +1472,12 @@ final class DSModel {
         practiceEndgameTime = 30
     }
 
+    /// 开始练习走与使能同一道安全门（Practice 的自动使能必须放得行），任何一条不满足都拒绝并写出
+    /// 真实原因——过去未连接 / 远端急停 / 心跳异常时照常进入时序，到自动使能那一步才被静默挡掉。
     func startPractice() {
-        guard !sequencer.phase.isActive, !timeoutActive else { return }
-        guard practicePreparationIsValid else {
-            log(tr("准备时间须为 0 秒或至少 %d 秒，才能完整播报", Int(PracticeCountdownPlan.minimumStartDelay)))
+        let refusal = practiceStartRefusal
+        guard refusal.isEmpty else {
+            log(tr("拒绝开始练习：%@", refusal))
             return
         }
         practiceAudio.stop()
@@ -1270,16 +1496,40 @@ final class DSModel {
         schedulePracticeTick()
     }
 
-    func aStop() {
+    // E-Stop and Disable must cancel the timer even in a disabled inter-period delay.
+    // Do not emit the sequencer's match-stopped sound over the E-Stop alarm.
+    private func cancelPracticeForSafetyStop() {
+        guard practiceActive else { return }
+        _ = sequencer.abort()
+        practiceTimer?.invalidate()
+        practiceTimer = nil
+        practiceRemaining = 0
+        practicePhase = .finished
+        practiceAudio.stop()
         practiceCountdownSpeech.stop()
+    }
+
+    func aStop() {
+        guard practiceActive else {
+            if enabled && mode == .autonomous { setEnabled(false) }
+            return
+        }
+        snapshotBox.publishStop(estop: estopEngaged)
+        practiceCountdownSpeech.stop()
+        guard practiceActive else {
+            practiceTimer?.invalidate()
+            practiceTimer = nil
+            return
+        }
         applyPracticeEvents(sequencer.abort())
         practiceTimer?.invalidate()
         practiceTimer = nil
+        pollAndPublishSnapshot()
     }
 
     /// 排程下一次 tick：与阶段截止时间对齐（最迟 0.1s），进度条在阶段边界不会停在满格等定时器。
-    /// 与 installTimers 一致用 .common 模式：scheduledTimer 默认 .default 模式，
-    /// 拖窗口/跟踪菜单期间不触发。定时器只负责唤醒，不假定准时。
+    /// Practice 的 NSTimer 使用 .common 模式，避免拖窗口/跟踪菜单期间不触发。
+    /// 定时器只负责唤醒，不假定准时。
     private func schedulePracticeTick() {
         practiceTimer?.invalidate()
         let t = Timer(timeInterval: min(0.1, max(0, sequencer.remaining)), repeats: false) { [weak self] _ in
@@ -1371,9 +1621,9 @@ final class DSModel {
                 practicePhase = mapPhase(phase)
                 practiceRemaining = sequencer.remaining
                 switch phase {
-                case .autonomous: setMode(.autonomous)
+                case .autonomous: applyPracticeMode(.autonomous)
                 case .teleoperated, .transitionShift, .allianceShift1, .allianceShift2,
-                     .allianceShift3, .allianceShift4, .endgame: setMode(.teleoperated)
+                     .allianceShift3, .allianceShift4, .endgame: applyPracticeMode(.teleoperated)
                 default: break
                 }
                 if previousPhase == .autonomous && phase == .teleoperated {
@@ -1390,7 +1640,12 @@ final class DSModel {
                 }
                 if phase.isActive { log("Practice → \(phase.displayName)") }
             case .countdown(let cue): playPracticeCountdownCue(cue)
-            case .enable: setEnabled(true, soundSource: .automatic)
+            case .enable:
+                guard stopGateAllowsEnable else {
+                    stopForGlobalEstopLoss()
+                    return
+                }
+                setEnabled(true, soundSource: .automatic)
             case .disable: setEnabled(false, soundSource: .automatic)
             case .finished:
                 if practicePhase != .finished { playPracticeSound(.matchEnd) }
@@ -1477,11 +1732,17 @@ final class DSModel {
 
     // MARK: 事件处理（client 事件 → 主线程状态）
 
+    /// 测试入口：走与 client.eventHandler 相同的处理路径（干测试不启动控制环，事件由测试直接投递）
+    func handleClientEventForTest(_ event: DSClient.Event) {
+        handle(event)
+    }
+
     private func handle(_ event: DSClient.Event) {
         switch event {
         case .commState(let s):
             commState = s
             permissionMonitor.record(commState: s)
+            recordSessionLink(s)
         case .response(let p):
             // 逐应答执行（不随显示节流）：喂狗核算 + 电池历史采样（5Hz 内部节流）
             if p.watchdogFed {
@@ -1495,7 +1756,22 @@ final class DSModel {
                 }
             }
             appendBattery(p.batteryVoltage)
-            pendingResponse = p
+            var staged = p
+            if let pending = pendingResponse {
+                if !staged.presentTags.contains(0x05), pending.presentTags.contains(0x05) {
+                    staged.cpu = pending.cpu
+                    staged.presentTags.insert(0x05)
+                }
+                if !staged.presentTags.contains(0x0E), pending.presentTags.contains(0x0E) {
+                    staged.can = pending.can
+                    staged.presentTags.insert(0x0E)
+                }
+            }
+            pendingResponse = staged
+            // 机器人回传急停：安全位不等遥测节流，当帧处置
+            if staged.status.estop, !robotStatus.estop || enabled || practiceActive {
+                stopForRemoteEstop()
+            }
             publishTelemetryIfDue()
         case .tcpEvent(let e):
             handleTCP(e)
@@ -1524,20 +1800,45 @@ final class DSModel {
                 cpuHistory.append(CPUPoint(t: Date(), loads: loads))
                 if cpuHistory.count > 300 { cpuHistory.removeFirst(cpuHistory.count - 300) }
             }
-        case .watchdogTripped:
+        case .watchdogTripped(let frozenSeconds):
             watchdogHealthy = false
+            sessionEndContext = (.watchdog, "UI 冻结 >200ms")
             enabled = false
             enabledSince = nil
+            sessionRecorder.noteMark(.uiStall, milliseconds: Int((frozenSeconds * 1000).rounded()))
+            if practiceActive { aStop() } else { pollAndPublishSnapshot() }
             log(tr("看门狗触发：UI 冻结 >200ms，已冻结使能输出"))
         case .watchdogRecovered:
             watchdogHealthy = true
             log(tr("看门狗恢复：控制环心跳正常"))
         case .autoDisabled(let reason):
+            sessionEndContext = (.autoDisable, reason)
             enabled = false
             enabledSince = nil
+            if practiceActive { aStop() } else { pollAndPublishSnapshot() }
             log(tr("自动失能：%@", reason))
         case .log(let line):
             log(line)
+        }
+    }
+
+    /// 机器人回传急停（远端 E-Stop）。安全位不等 100ms 遥测节流：当帧同步失能并中止 Practice，
+    /// 并把 robotStatus.estop 立即发布——remoteEstopReported 门禁零延迟生效。
+    /// 与本地急停同一处置强度，但不锁存本地急停位、不播音效：急停来自机器人，解除也靠机器人。
+    private func stopForRemoteEstop() {
+        let wasRunning = enabled || practiceActive
+        snapshotBox.publishStop(estop: estopEngaged)
+        cancelPracticeForSafetyStop()
+        robotStatus.estop = true
+        if wasRunning {
+            setEnabled(false, soundSource: .automatic, endContext: (.estop, "robot status"))
+        }
+        pollAndPublishSnapshot()
+        // 本地急停被机器人回显时不再重复记录——「E-STOP 触发」那一行已经说明来龙去脉。
+        if wasRunning {
+            log(tr("机器人回传 E-Stop：已当帧失能并中止练习，机器人解除急停前使能保持锁定。"))
+        } else if !estopEngaged {
+            log(tr("机器人回传 E-Stop：机器人解除急停前使能保持锁定。"))
         }
     }
 
@@ -1551,11 +1852,11 @@ final class DSModel {
         robotStatus = p.status
         robotTrace = p.trace
         batteryVolts = p.batteryVoltage
-        cpuCores = p.cpu.cores
+        if p.presentTags.contains(0x05) { cpuCores = p.cpu.cores }
         ramUsed = p.ramUsedBytes
         ramTotal = p.ramTotalBytes
-        diskFree = p.diskFreeBytes
-        can = p.can
+        if p.presentTags.contains(0x04) { diskFree = p.diskFreeBytesValid ? p.diskFreeBytes : nil }
+        if p.presentTags.contains(0x0E) { can = p.can }
         if !p.joystickOutputs.isEmpty { joystickOutputs = p.joystickOutputs }
     }
 
@@ -1642,6 +1943,10 @@ final class DSModel {
     /// 原槽位真正留洞，其余卡片不动。源槽位为空洞、落点越界、原地不动，或末位拖到末尾（结果位置
     /// 不变）一律忽略——不重写座次记忆，离线设备记住的槽位不受无效果操作影响。
     func moveSlot(from source: Int, to destination: Int) {
+        guard !enabled && !practiceActive else {
+            log(tr("使能或 Practice 期间手柄槽位已锁定"))
+            return
+        }
         guard let offset = controlSlots.firstIndex(where: { $0.index == source }) else { return }
         let count = controlSlots.count
         let lastIndex = controlSlots[count - 1].index
@@ -1685,11 +1990,14 @@ final class DSModel {
     }
 
     /// 手动覆盖（nil = 回自动识别）。key 含 uniqueID：同款两只手柄可分别指定。
+    /// 本会话改过的设备以内存表为准；没改过的回落到已持久化的值。
     func gamepadSkinOverride(for slot: JoystickSlot) -> GamepadSkin? {
-        settings.string("gamepadSkin." + slot.uniqueID).flatMap(GamepadSkin.init(rawValue:))
+        if let skin = gamepadSkinOverrides[slot.uniqueID] { return skin }
+        return settings.string("gamepadSkin." + slot.uniqueID).flatMap(GamepadSkin.init(rawValue:))
     }
 
     func setGamepadSkinOverride(_ skin: GamepadSkin?, for slot: JoystickSlot) {
+        gamepadSkinOverrides[slot.uniqueID] = skin
         settings.set("gamepadSkin." + slot.uniqueID, skin?.rawValue)
     }
 
@@ -1797,6 +2105,14 @@ final class DSModel {
         recordCANSample(utilization: can.utilizationPercent, connected: commConnected)
         applyLocalNetworkSummary(networkMonitor.summary)
         appendWPILogSamples()
+        sessionRecorder.noteSample(
+            SessionSample(lossPercent: lossPercent, txCount: txCount, rxCount: rxCount, batteryVolts: batteryVolts,
+                          rioCPUPercent: cpuCores.isEmpty ? nil : cpuCores.map { $0.reduce(0, +) }.max(),
+                          canUtilizationPercent: commConnected ? can.utilizationPercent : nil,
+                          macCPUPercent: macStatus.systemCPUPercent, macMemoryMB: macStatus.processMemoryMB,
+                          robotWatchdogNotFed: watchdogNotFed, brownout: robotStatus.brownout,
+                          radioReachable: radioReachable, hasRobotCode: robotTrace.hasRobotCode),
+            dsEnabled: enabled)
         guard let w = dslogWriter, commConnected else { return }
         var entry = DSLogEntry()
         entry.packetLossPercent = lossPercent
@@ -1848,6 +2164,340 @@ final class DSModel {
         w.finishEntry(ids.radio)
     }
 
+    // MARK: 使能诊断记录（每次使能一份；记录本身不受共享开关控制，ADR-0011）
+    //
+    // 挂钩点只有四处：enabled 的 didSet（开始 / 结束）、commState 转换（链路）、log()（事件）、
+    // appendDSLogEntry（1Hz 采样）；20ms 收发时序由控制环的只读探针直接喂给记录器，不经主线程。
+
+    private let sessionRecorder = SessionRecorder()
+    private var sessionObservers: [NSObjectProtocol] = []
+    private var diagnosticsUploader: DiagnosticsUploader?
+
+    /// 共享诊断数据（ADR-0011）：默认关闭；打开后每次使能结束自动上传一份记录。
+    var diagnosticsSharing = false {
+        didSet {
+            if persistenceEnabled {
+                settings.set("diagnosticsSharing", diagnosticsSharing)
+            }
+            diagnosticsUploader?.setSharing(diagnosticsSharing)
+        }
+    }
+    /// 上传地址配置了这个构建才有开关；没有时开关置灰并说明原因
+    var diagnosticsSharingAvailable: Bool { diagnosticsUploader?.endpoints.isEmpty == false }
+    var diagnosticsPendingCount: Int { diagnosticsUploader?.pendingCount ?? 0 }
+    var diagnosticsUploadedCount: Int { diagnosticsUploader?.uploadedCount ?? 0 }
+    /// 使能 / 失能瞬间的上下文：enabled 的 didSet 拿不到调用方参数，由触发路径在翻转前填写
+    private var sessionBeginIsPractice = false
+    private var sessionEndContext: (reason: SessionEndReason, detail: String)?
+    private var e2eSessionGeneration: UInt64 = 0
+    private var e2eEnableProbeArmed = false
+    var e2eScheduleAfterForTest: ((TimeInterval, @escaping @MainActor () -> Void) -> Void)?
+    var e2eTerminateForTest: (() -> Void)?
+
+    private static let compileArchitecture: String = {
+        #if arch(arm64)
+        return "arm64"
+        #elseif arch(x86_64)
+        return "x86_64"
+        #else
+        return "unknown"
+        #endif
+    }()
+
+    /// 上传地址队列：打包版读 Info.plist 的 MSDiagnosticsEndpoint（build-app.sh 写入）；
+    /// 测试可用 MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT 覆盖；
+    /// 两处都可以给多个地址，用空格或逗号分隔。MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_UPLOAD=0 整体关闭上传。
+    /// 只认最新前缀。返回的顺序就是尝试顺序；不合法或重复的条目直接丢掉。
+    static func diagnosticsEndpoints(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                     bundle: Bundle = .main) -> [URL] {
+        if environment["MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_UPLOAD"] == "0" { return [] }
+        let raw = environment["MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT"]
+            ?? (bundle.object(forInfoDictionaryKey: "MSDiagnosticsEndpoint") as? String)
+        guard let raw else { return [] }
+        var seen: Set<String> = []
+        var urls: [URL] = []
+        for piece in raw.split(whereSeparator: { $0.isWhitespace || $0 == "," }) {
+            guard let url = URL(string: String(piece)),
+                  let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme), url.host != nil,
+                  seen.insert(url.absoluteString).inserted else { continue }
+            urls.append(url)
+        }
+        return urls
+    }
+
+    /// 上传地址队列里的第一个；nil = 这个构建没有可用的上传地址。
+    static func diagnosticsEndpoint(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                    bundle: Bundle = .main) -> URL? {
+        diagnosticsEndpoints(environment: environment, bundle: bundle).first
+    }
+
+    /// E2E 专用（`MATCHSTICKS_DRIVER_STAION_E2E_DIAGNOSTICS_SHARING=1`）：AUTO_SIM 会话按设计不读持久化设置，
+    /// 共享开关靠这个钩子打开。三重闸门：AUTO_SIM 会话、钩子为 1、上传地址来自显式的环境变量——
+    /// 最后一条保证测试数据只会发往测试自己指定的地址，永远到不了正式接收端。
+    static func e2eSharingHookActive(environment: [String: String], autoSim: Bool) -> Bool {
+        guard autoSim,
+              environment["MATCHSTICKS_DRIVER_STAION_E2E_DIAGNOSTICS_SHARING"] == "1",
+              environment["MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT"] != nil else { return false }
+        return diagnosticsEndpoint(environment: environment) != nil
+    }
+
+    private func disableForLifecycleBoundary(endReason: SessionEndReason? = nil) {
+        guard enabled || practiceActive else { return }
+        let context = endReason.map { (reason: $0, detail: "") }
+        setEnabled(false, soundSource: .lifecycleBoundary, endContext: context)
+        if let synchronousDisableSenderForTest {
+            synchronousDisableSenderForTest()
+        } else {
+            client.sendDisableNow()
+        }
+    }
+
+    func handleAppWillTerminate() {
+        disableForLifecycleBoundary(endReason: .appQuit)
+        sessionRecorder.finishForAppQuit()
+    }
+
+    func handleWorkspaceWillSleep() {
+        disableForLifecycleBoundary()
+        sessionRecorder.noteMark(.sleep)
+    }
+
+    func handleWorkspaceDidWake() {
+        sessionRecorder.noteMark(.wake)
+    }
+
+    /// 锁定 / 切换用户 / 熄屏：与睡眠同一处置——界面可能已不在操作员眼前，输出不能保持使能。
+    func handleSessionResignedActive() { disableForLifecycleBoundary() }
+
+    func handleScreensDidSleep() { disableForLifecycleBoundary() }
+
+    func handleScreenLocked() { disableForLifecycleBoundary() }
+
+    /// 会话边界通知表：收到即失能（红线 3）。installLifecycleObservers 按这张表注册；
+    /// 测试据此核对登记项，并直接驱动各处理函数。
+    struct SessionBoundaryObserver {
+        let name: Notification.Name
+        /// true = loginwindow 发出的分布式通知（跨进程）；false = NSWorkspace 通知中心
+        let distributed: Bool
+        let handle: @MainActor (DSModel) -> Void
+    }
+
+    static let sessionBoundaryObservers: [SessionBoundaryObserver] = [
+        SessionBoundaryObserver(name: NSWorkspace.willSleepNotification, distributed: false) {
+            $0.handleWorkspaceWillSleep()
+        },
+        SessionBoundaryObserver(name: NSWorkspace.sessionDidResignActiveNotification, distributed: false) {
+            $0.handleSessionResignedActive()
+        },
+        SessionBoundaryObserver(name: NSWorkspace.screensDidSleepNotification, distributed: false) {
+            $0.handleScreensDidSleep()
+        },
+        SessionBoundaryObserver(name: Notification.Name("com.apple.screenIsLocked"), distributed: true) {
+            $0.handleScreenLocked()
+        },
+    ]
+
+    /// 内部可见：通知路径的行为回归直接调用它注册观察者（测试从不调用 start()）。
+    func installLifecycleObservers() {
+        guard sessionObservers.isEmpty else { return }
+        let workspace = NSWorkspace.shared.notificationCenter
+        let distributed = DistributedNotificationCenter.default()
+        var observers = [NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleAppWillTerminate() }
+            }]
+        for boundary in Self.sessionBoundaryObservers {
+            let center: NotificationCenter = boundary.distributed ? distributed : workspace
+            observers.append(center.addObserver(forName: boundary.name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    boundary.handle(self)
+                }
+            })
+        }
+        // 唤醒只记标记，不改变输出（睡眠时已经失能，醒来不会自动恢复）
+        observers.append(workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleWorkspaceDidWake() }
+        })
+        sessionObservers = observers
+    }
+
+    /// 诊断记录启动：建目录、补上次异常退出的标记、清理过期文件并接控制环探针，
+    /// 并建好上传队列（共享开关打开时才会上传）。不启动控制环，测试可直接调用并指定目录与传输层。
+    func startSessionRecording(directory sessionsDirectory: URL? = nil, outboxDirectory: URL? = nil,
+                               transport: (any DiagnosticsTransport)? = nil, endpoints: [URL]? = nil) {
+        guard !SessionLogFormat.disabledByEnvironment() else { return }
+        sessionRecorder.onDiagnostic = { [weak self] message in
+            Task { @MainActor in
+                guard let self else { return }
+                self.log(self.sessionDiagnosticText(message))
+            }
+        }
+        sessionRecorder.start(directory: sessionsDirectory ?? appSupport().subdirectory("Sessions"))
+        sessionRecorder.onFinish = { [weak self] url, _, _ in
+            // 记录队列上回调；入队的压缩与读盘在上传器里走后台
+            Task { @MainActor in self?.diagnosticsUploader?.enqueue(sessionFile: url) }
+        }
+        client.tickObserver = { [sessionRecorder] trace in sessionRecorder.noteTick(trace) }
+        let uploader = DiagnosticsUploader(endpoints: endpoints ?? Self.diagnosticsEndpoints(),
+                                           outboxDirectory: outboxDirectory ?? appSupport().subdirectory("Outbox"),
+                                           transport: transport ?? URLSessionDiagnosticsTransport())
+        uploader.onEvent = { [weak self] event in
+            guard let self else { return }
+            self.log(self.diagnosticsEventText(event))
+        }
+        // 安全门：使能期间绝不上传
+        uploader.mayUpload = { [weak self] in !(self?.enabled ?? true) }
+        diagnosticsUploader = uploader
+        uploader.setSharing(diagnosticsSharing)
+    }
+
+    private func enabledChangedForSession(_ isOn: Bool) {
+        if isOn {
+            // 先停下在途的上传，再做别的：使能期间控制环与网络都不该被上传打扰
+            diagnosticsUploader?.pause()
+            sessionRecorder.begin(manifest: sessionManifest(practice: sessionBeginIsPractice))
+        } else {
+            let context = sessionEndContext ?? (.operatorDisable, "")
+            sessionEndContext = nil
+            sessionRecorder.end(reason: context.reason, detail: context.detail)
+            if context.reason != .appQuit { diagnosticsUploader?.resume() }
+        }
+        sessionBeginIsPractice = false
+    }
+
+    func recordSessionLink(_ state: DSClient.CommState) {
+        switch state {
+        case .connected(let host):
+            sessionRecorder.noteLink(connected: true, host: host)
+            armE2EEnableProbeIfEligible()
+        case .searching, .idle:
+            sessionRecorder.noteLink(connected: false)
+        }
+    }
+
+    /// 运行环境快照（begin 行）。不含主机名、用户名、文件路径；队伍号与机器人地址按 ADR-0011 保留。
+    func sessionManifest(practice: Bool) -> SessionManifest {
+        var manifest = SessionManifest()
+        let info = Bundle.main.infoDictionary
+        let process = ProcessInfo.processInfo
+        manifest.appVersion = info?["CFBundleShortVersionString"] as? String ?? ""
+        manifest.build = info?["CFBundleVersion"] as? String ?? ""
+        manifest.osVersion = process.operatingSystemVersionString
+        manifest.architecture = Self.compileArchitecture
+        manifest.cpuCores = process.processorCount
+        manifest.memoryGB = Int((Double(process.physicalMemory) / 1_073_741_824).rounded())
+        manifest.language = languageMode.rawValue
+        manifest.protocolKind = protocolKind.rawValue
+        if case .connected(let host) = commState {
+            manifest.connectedHost = host
+            manifest.simulator = Self.isLoopbackIPv4(host)
+        }
+        manifest.teamNumber = teamNumber
+        manifest.manualIP = manualIP.trimmingCharacters(in: .whitespaces)
+        manifest.candidates = DSClient.sendCandidates(
+            manualIP: manifest.manualIP.isEmpty ? nil : manifest.manualIP, teamNumber: teamNumber)
+        manifest.mode = "\(mode)"
+        manifest.alliance = "\(alliance)"
+        manifest.practice = practice
+        let configuration = client.configurationSnapshot
+        manifest.controlPeriodMS = Int((configuration.controlPeriod * 1000).rounded())
+        manifest.silenceLimitMS = Int((configuration.silenceLimit * 1000).rounded())
+        manifest.heartbeatLimitMS = Int((configuration.heartbeatLimit * 1000).rounded())
+        return manifest
+    }
+
+    /// E2E 专用（`MATCHSTICKS_DRIVER_STAION_E2E_ENABLE_PROBE=<秒>`）：连上**本机模拟器** 1 秒后自动使能一次，
+    /// 到点自动失能，用来在打包版里端到端验证使能诊断记录与共享上传。三重闸门——AUTO_SIM 会话、
+    /// 已连接、对端是回环地址——任一不满足即忽略，绝不会对真实机器人生效。
+    private func armE2EEnableProbeIfEligible() {
+        guard case .connected(let host) = commState else { return }
+        guard !e2eEnableProbeArmed, autoSimLoopbackDestination,
+              let raw = DSEnvironment.currentString("E2E_ENABLE_PROBE"),
+              let seconds = Double(raw), seconds > 0, seconds <= 60 else { return }
+        e2eEnableProbeArmed = true
+        let generation = e2eSessionGeneration
+        log(tr("E2E 使能探针：1 秒后自动使能，%.1f 秒后自动失能（仅本机模拟器）", seconds))
+        scheduleE2ECallback(after: 1.0) { [weak self] in
+            self?.applyE2EProbeCommand(true, sessionGeneration: generation)
+        }
+        scheduleE2ECallback(after: 1.0 + seconds) { [weak self] in
+            self?.applyE2EProbeCommand(false, sessionGeneration: generation)
+        }
+        if let quitDelay = Self.e2eQuitProbeDelay(environment: ProcessInfo.processInfo.environment,
+                                                  autoSim: Self.isAutoSim, host: host) {
+            recording = true
+            log(tr("E2E 退出探针：%.1f 秒后使能并正常退出（仅本机模拟器）", quitDelay))
+            scheduleE2ECallback(after: quitDelay) { [weak self] in
+                guard let self, self.e2eSessionGeneration == generation,
+                      self.autoSimLoopbackDestination, !self.estopEngaged else { return }
+                self.setEnabled(true)
+                guard self.enabled else { return }
+                self.scheduleE2ECallback(after: 1.0) { [weak self] in
+                    guard let self, self.e2eSessionGeneration == generation,
+                          self.autoSimLoopbackDestination, self.enabled, !self.estopEngaged else { return }
+                    self.performE2EProbeTermination()
+                }
+            }
+        }
+    }
+
+    func applyE2EProbeCommand(_ enable: Bool, sessionGeneration: UInt64? = nil) {
+        // The operator may have changed the destination since the timer was armed.
+        guard autoSimLoopbackDestination else { return }
+        if let sessionGeneration, sessionGeneration != e2eSessionGeneration { return }
+        setEnabled(enable)
+    }
+
+    private func scheduleE2ECallback(after delay: TimeInterval, operation: @MainActor @escaping () -> Void) {
+        if let e2eScheduleAfterForTest {
+            e2eScheduleAfterForTest(delay, operation)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                MainActor.assumeIsolated { operation() }
+            }
+        }
+    }
+
+    private func performE2EProbeTermination() {
+        if let e2eTerminateForTest { e2eTerminateForTest() } else { NSApp.terminate(nil) }
+    }
+
+    private func sessionDiagnosticText(_ message: SessionRecorder.Diagnostic) -> String {
+        switch message {
+        case .saved(let name): return tr("诊断记录已保存：%@", name)
+        case .startFailed(let name): return tr("诊断记录无法创建（%@），本次使能没有记录", name)
+        case .writeFailed(let name): return tr("诊断记录写入中断（%@），本次使能的记录不完整", name)
+        }
+    }
+
+    private func diagnosticsEventText(_ event: DiagnosticsUploaderEvent) -> String {
+        switch event {
+        case .enqueued(let name): return tr("诊断记录已加入上传队列：%@", name)
+        case .uploaded(let name): return tr("诊断记录已上传：%@", name)
+        case .retryScheduled(let name, let attempts, let error):
+            return tr("诊断记录暂未发出（第 %d 次：%@），稍后重试：%@", attempts, error, name)
+        case .rejected(let name, let status): return tr("接收端拒收了诊断记录（HTTP %d）：%@", status, name)
+        case .prepareFailed(let name): return tr("诊断记录无法打包上传：%@", name)
+        case .dropped(let count): return tr("待发送的诊断记录超过上限，丢弃最旧的 %d 份", count)
+        case .sharingDisabled(let removed): return tr("已关闭共享，删除 %d 份待发送的诊断记录", removed)
+        }
+    }
+
+    /// 测试入口：拿到底层的上传器（注入时钟、模拟网络变化）。
+    var diagnosticsUploaderForTest: DiagnosticsUploader? { diagnosticsUploader }
+
+    /// 测试同步点：等此前提交的记录操作执行完，再推进一拍（取 tick 落盘、检查尾段到期）。
+    func pumpSessionRecording() {
+        sessionRecorder.flush()
+        sessionRecorder.pump()
+    }
+
+    /// 测试同步点：立即收尾正在进行的记录（保留已登记的结束原因），不等待尾段。
+    func finishSessionRecordingNow() {
+        sessionRecorder.finishForAppQuit()
+    }
+
     // MARK: 日志
 
     private func appendBattery(_ v: Float) {
@@ -1866,6 +2516,7 @@ final class DSModel {
         }
         dsEvents.append(LogLine(id: nextRowID(), text: text))
         if dsEvents.count > 1000 { dsEvents.removeFirst(500) }
+        sessionRecorder.noteEvent(line)
     }
 
     /// 列表行身份发号器：滑窗截断（removeFirst）会让 `id: \.offset` 的全部行身份

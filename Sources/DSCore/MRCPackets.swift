@@ -147,33 +147,15 @@ public enum MRCPackets {
             tag.f32be(matchTime)
             appendTag(0x07, tag.data, to: &w)
         }
+        // 手柄 tag 与 NI 共用同一份编码：按钮字节按 64 截断、整 tag 落在 u8 长度内（见 NICodec.joystickTagPayload）
         for js in joysticks {
-            var tag = ByteWriter()
-            let axes = js.axes.map { JoystickData.encodeAxis($0) }
-            tag.u8(UInt8(axes.count))
-            for a in axes { tag.i8(a) }
-            let buttonCount = max(js.buttonCount, 0)
-            tag.u8(UInt8(min(buttonCount, 64)))
-            let buttonBytes = buttonCount == 0 ? 0 : (buttonCount + 7) / 8
-            for byteIndex in 0 ..< buttonBytes {
-                var byte: UInt8 = 0
-                for bit in 0 ..< 8 {
-                    let index = byteIndex * 8 + bit
-                    if index < 64, js.buttons & (1 << UInt64(index)) != 0 { byte |= UInt8(1 << bit) }
-                }
-                tag.u8(byte)
-            }
-            tag.u8(UInt8(min(js.povs.count, 255)))
-            for pov in js.povs.prefix(255) { tag.i16be(pov) }
-            appendTag(0x0C, tag.data, to: &w)
+            appendTag(0x0C, NICodec.joystickTagPayload(js), to: &w)
         }
         return w.data
     }
 
     static func appendTag(_ id: UInt8, _ payload: Data, to w: inout ByteWriter) {
-        w.u8(UInt8(payload.count + 1))
-        w.u8(id)
-        w.bytes(payload)
+        NICodec.appendTag(id, payload, to: &w)
     }
 
     public struct ControlPacket: Sendable, Equatable {
@@ -362,9 +344,13 @@ public enum MRCPackets {
     // MARK: OpMode 列表（TCP 0x13，自定义大端二进制——非 protobuf）
 
     public static func opModesTag(_ opModes: [MRCOpModeInfo]) -> Data {
+        // 条目数上限 255（计数字节是 u8）：超出部分不编码，计数与实际条数一致。
+        // 现有字段上限下 255 条最长条目约 54 KB，整帧不会触及 u16 上限；万一触及，tcpFrame 会按帧截断，
+        // 对端 decodeOpModes 在第一条不完整处停下、只收下完整条目。
+        let kept = opModes.prefix(255)
         var payload = ByteWriter()
-        payload.u8(UInt8(min(opModes.count, 255)))
-        for op in opModes {
+        payload.u8(UInt8(kept.count))
+        for op in kept {
             payload.string8(String(op.name.prefix(64)))
             payload.string8(String(op.group.prefix(64)))
             payload.string8(String(op.description.prefix(64)))
@@ -407,10 +393,6 @@ public enum MRCPackets {
     }
 
     public static func tcpFrame(id: UInt8, payload: Data) -> Data {
-        var w = ByteWriter()
-        w.u16be(UInt16(payload.count + 1))
-        w.u8(id)
-        w.bytes(payload)
-        return w.data
+        NICodec.tcpFrame(id: id, payload: payload)
     }
 }

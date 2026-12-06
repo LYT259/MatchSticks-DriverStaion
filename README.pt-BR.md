@@ -16,8 +16,9 @@ Uma driver station gratuita para equipes FRC que usam Mac. Fala com o roboRIO 1.
 - Qualquer joystick ou gamepad HID, com a arte real do controle, eixos e botões ao vivo, ordem dos slots e bloqueio de slot.
 - Uma página Robot com qualidade do enlace, CPU, memória, disco, estado do CAN, falhas de alimentação e gráficos históricos de bateria, CPU e enlace.
 - Console do robô, mensagens de erro e eventos da driver station em um só lugar. Cada conexão grava arquivos `.dslog` e `.wpilog` que abrem no AdvantageScope.
-- Enable é recusado sem conexão, com o E-Stop travado ou com o watchdog disparado. O robô se desabilita sozinho se a comunicação cair ou o app travar.
-- Uma janela Mini Driver Station sempre visível, uma WebUI local em `http://127.0.0.1:6768` e atalhos (`Space` E-Stop, `Enter` Disable, `[ + ] + \` Enable).
+- Enable é recusado sem conexão, com E-Stop travado, com o watchdog disparado ou sem o listener global de parada pronto. Enable e Practice exigem Input Monitoring. Perder a permissão ou o listener, ou ativar Secure Event Input, desabilita as saídas e interrompe Practice.
+- Uma janela Mini Driver Station sempre visível, uma WebUI local em `http://127.0.0.1:6768` e o atalho `[ + ] + \` para Enable.
+- Durante Enable ou Practice, Space aciona E-Stop e Return ou Enter do teclado numérico desabilita de qualquer app, mesmo ao editar um campo. O texto incompleto não é enviado.
 - Um simulador roboRIO integrado, então todo o fluxo funciona sem robô.
 
 ## Download
@@ -35,6 +36,7 @@ Confira o arquivo com o `SHA256SUMS` do mesmo release.
 1. Abra o `.dmg` e arraste o app para Applications.
 2. No macOS 15 ou posterior, permita uma vez em Ajustes do Sistema → Privacidade e Segurança → «Abrir mesmo assim». O app é gratuito e não notarizado.
 3. Digite o número da equipe, escolha roboRIO ou SystemCore e permita Rede Local quando pedido. Se o robô não for encontrado, verifique essa permissão primeiro.
+4. Abra Permissions & Help, permita Input Monitoring e clique em Check Again. Se o listener continuar indisponível, feche e abra o app novamente. Somente sondas automatizadas do simulador loopback são isentas; conexões manuais ao simulador também exigem essa permissão.
 
 ## Atualizações
 
@@ -51,7 +53,7 @@ Versões até a v0.1.0-alpha.7 não conseguem verificar a nova assinatura de atu
 
 ## Privacidade
 
-Tudo roda no seu Mac. Conexões com o robô, logs e capturas ficam lá. O único outro tráfego de rede é a verificação de atualizações no GitHub.
+Tudo roda no seu Mac. Conexões com o robô, logs e capturas ficam lá. A cada habilitação, um log de diagnóstico também é salvo no seu Mac e apagado depois de 14 dias. A opção “Compartilhar dados de diagnóstico” vem desligada por padrão. Se você ligá-la, esse log é enviado ao desenvolvedor quando cada habilitação termina. Ele contém o número da sua equipe e o endereço IP do robô, mas não contém a entrada do controle nem a saída do programa do robô. O único outro tráfego de rede é a verificação de atualizações no GitHub.
 
 ## Idiomas
 

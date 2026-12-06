@@ -481,6 +481,26 @@ func dslogTests() {
     try? FileManager.default.removeItem(at: url)
 }
 
+func dslogExtremeValues() {
+    let invalid = DSLogEntry(tripTimeMs: .infinity, packetLossPercent: .infinity,
+                             batteryVolts: .infinity, cpuPercent: .infinity,
+                             canPercent: .nan, pdpCurrents: [.infinity])
+    let invalidData = DSLogFormat.encodeEntry(invalid)
+    check(invalidData.count == DSLogFormat.entrySize, "非有限遥测仍编码为完整 34B 条目")
+    check(invalidData[0] == 0 && invalidData[1] == 0 && invalidData[4] == 0 && invalidData[6] == 0,
+          "非有限 trip/loss/CPU/CAN 不触发 Int 转换陷阱")
+    check(Array(invalidData[2..<4]) == [0, 0], "非有限电池编码为 0，不影响 trace 的默认失能位")
+
+    let saturated = DSLogEntry(tripTimeMs: 1000, packetLossPercent: 4000,
+                               batteryVolts: 1000, cpuPercent: 1000,
+                               canPercent: 1000, pdpCurrents: [10000])
+    let data = DSLogFormat.encodeEntry(saturated)
+    check(data.count == DSLogFormat.entrySize, "超范围遥测仍编码为完整条目")
+    check(data[0] == 255 && data[1] == 255 && data[4] == 255 && data[6] == 255,
+          "超范围 trip/loss/CPU/CAN 饱和到 u8 上限而非崩溃")
+    check(Array(data[2..<4]) == [255, 255], "超范围电池饱和到 u16 上限")
+}
+
 
 // MARK: 场景 6：录制 → 回放 → 解析 全链路（真实抓包回归的预演）
 
@@ -612,6 +632,7 @@ func portInUse(_ port: UInt16) -> Bool {
 }
 
 final class MRCResponder {
+    private let controlPort: UInt16
     var rxSock: Int32 = -1
     var txSock: Int32 = -1
     private(set) var packets = 0        // 通过 MRC 解码的包
@@ -621,11 +642,15 @@ final class MRCResponder {
     private var stopFlag = false
     private var seq: UInt16 = 0
 
+    init(controlPort: UInt16 = NICodec.udpControlPort) {
+        self.controlPort = controlPort
+    }
+
     func start() {
         rxSock = SocketCompat.udpSocket()
         txSock = SocketCompat.udpSocket()
         _ = SocketCompat.setNonBlocking(rxSock)
-        guard bindChecked(rxSock, port: NICodec.udpControlPort, what: "MRC 应答器 控制口") else { return }
+        guard bindChecked(rxSock, port: controlPort, what: "MRC 应答器 控制口") else { return }
         // soft 恒不绑 1150（DS 按真机要求占用该口）；应答器从临时源端口回送 DS 1150，语义不变
         _ = bindChecked(txSock, port: NICodec.udpResponsePort, soft: true,
                         what: "MRC 应答器 应答口（未绑上则退回临时源端口，不影响本场景）")
@@ -919,14 +944,16 @@ func watchdogScenario() {
     Thread.sleep(forTimeInterval: 0.05)
     let sink = runScenarioClient(
         heartbeatStale: { t in t > 1.0 && t < 2.5 }, // 1.0–2.5s 模拟主线程冻结
-        intent: { t in (enabled: t > 0.5, estop: false) }, // 使能意图全程保持
+        // 上层在冻结期间落下失能（真实应用由 watchdogTripped 事件驱动），3.0s 明确重新使能：
+        // 看门狗触发后使能不会随心跳恢复自动回来
+        intent: { t in (enabled: (t > 0.5 && t < 1.6) || t > 3.0, estop: false) },
         duration: 4.5
     )
     server.stop()
     sink.lock.lock(); defer { sink.lock.unlock() }
     check(sink.watchdogTripped >= 1, "watchdog 场景：触发冻结事件")
     check(sink.watchdogRecovered >= 1, "watchdog 场景：恢复事件")
-    check(server.enabledEchoCount > 0, "watchdog 场景：冻结前/后使能正常发送（\(server.enabledEchoCount) 包）")
+    check(server.enabledEchoCount > 0, "watchdog 场景：冻结前 / 明确重新使能后使能正常发送（\(server.enabledEchoCount) 包）")
     check(server.disabledEchoCount > 0, "watchdog 场景：冻结窗口内使能被压制为失能（\(server.disabledEchoCount) 包）")
 }
 
@@ -994,8 +1021,29 @@ func safetyGateTests() {
 
     s.watchdogHealthy = true
     s.currentlyEnabled = true
-    s.estopEngaged = true // 即使 E-Stop，已使能状态评估为 allow（幂等路径；真实 E-Stop 由 triggerEstop 落地）
-    check(SafetyGate.canEnable(s), "已使能时重复请求幂等放行")
+    check(SafetyGate.canEnable(s), "安全条件仍满足时重复使能幂等放行")
+    for alreadyEnabled in [false, true] {
+        for estop in [false, true] {
+            for connected in [false, true] {
+                for healthy in [false, true] {
+                    for ready in [false, true] {
+                        let state = SafetyGate.State(commConnected: connected, watchdogHealthy: healthy,
+                            estopEngaged: estop, currentlyEnabled: alreadyEnabled, globalEstopReady: ready)
+                        let expected: SafetyGate.Decision
+                        if estop { expected = .deny(reason: tr("E-Stop 已触发，先复位（Esc+I 或重启代码）")) }
+                        else if !connected { expected = .deny(reason: tr("无机器人连接")) }
+                        else if !healthy { expected = .deny(reason: tr("控制环心跳异常")) }
+                        else if !ready { expected = .deny(reason: SafetyGate.globalEstopUnavailableReason) }
+                        else { expected = .allow }
+                        check(SafetyGate.evaluateEnable(state) == expected, "使能安全门优先级 \(state)")
+                        check(SafetyGate.evaluateEnable(state) == expected, "重复评估幂等 \(state)")
+                        check(SafetyGate.canEnableNow(state) == (!alreadyEnabled && expected == .allow),
+                              "按钮与使能门禁一致 \(state)")
+                    }
+                }
+            }
+        }
+    }
 
     // canEnableNow = UI 可用性（按钮该不该可点）：与 evaluateEnable 的「放行」语义不同
     s.estopEngaged = false
@@ -1007,6 +1055,15 @@ func safetyGateTests() {
     s.estopEngaged = false
     s.commConnected = false
     check(!SafetyGate.canEnableNow(s), "断联 → 不可点")
+
+    check(!SafetyGate.State().remoteEstopReported, "远端急停默认关闭，兼容既有调用方")
+    let remote = SafetyGate.State(commConnected: true, currentlyEnabled: true, remoteEstopReported: true)
+    if case .deny(let reason) = SafetyGate.evaluateEnable(remote) {
+        check(reason.contains("仍报告急停") || reason.contains("still reports E-Stop"),
+              "远端急停即使重复使能也拒绝并说明原因")
+    } else {
+        check(false, "远端急停必须拒绝使能")
+    }
 }
 
 // MARK: hatswitch → POV 角度（三种 macOS 描述器实现）
@@ -1494,6 +1551,7 @@ func runAllPhase2Tests() {
     runTest("replayResponseBatchTCPBoundary", replayResponseBatchTCPBoundaryTest)
     runTest("recordReplayScenario", recordReplayScenario)
     runTest("dslogTests", dslogTests)
+    runTest("dslogExtremeValues", dslogExtremeValues)
     runTest("settingsStoreTests", settingsStoreTests)
     runTest("radioProbeTests", radioProbeTests)
     runTest("tcpBackoffScenario", tcpBackoffScenario)
@@ -1509,4 +1567,7 @@ func runAllPhase2Tests() {
     runTest("msgPackTests", msgPackTests)
     runTest("protobufLiteTests", protobufLiteTests)
     runTest("nt4ServerTests", nt4ServerTests)
+    runTest("nt4LoopbackIsolation", nt4LoopbackIsolationTests)
+    runTest("nt4LifecycleHardening", nt4LifecycleHardeningTests)
+    runTest("nt4DescriptorOwnership", nt4DescriptorOwnershipTests)
 }

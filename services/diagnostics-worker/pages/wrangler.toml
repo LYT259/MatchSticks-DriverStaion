@@ -1,0 +1,18 @@
+# 接收端的第二个部署目标：Cloudflare Pages Functions（ADR-0013）。
+# 与上级目录的 wrangler.toml（Workers）是同一份代码、同一个 D1 库，区别只在对外域名：
+#   Workers → <name>.<account>.workers.dev   国内直连不通（DNS 被污染，TLS 握手也被拦），经代理可通
+#   Pages   → <project>.pages.dev            国内不经代理可通（2026-11-30 从国内家庭宽带绑定物理网卡实测）
+# 应用把两个地址都写进队列，失败后轮换。部署步骤见 ../README.md。
+#
+# 这里的 _worker.js 不入库：`npm run bundle:pages` 从上级目录的同一份源码生成。
+# Pages 命令只认文件名 wrangler.toml、不接受 --config，所以配置放在本目录、部署时切进来。
+# 注意：Pages 的 secret 要在部署之前设好；部署之后才设的话，需要重新部署一次才生效。
+
+name = "matchsticks-diagnostics"
+pages_build_output_dir = "."
+compatibility_date = "2026-11-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "matchsticks-diagnostics"
+database_id = "da109971-5d68-43b9-9e0d-d49fd5c714ab"

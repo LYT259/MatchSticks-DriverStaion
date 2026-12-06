@@ -6,6 +6,9 @@ import Foundation
 // 手写 BSD 套接字（经 SocketCompat 薄层，与 NT4Server 同一路线——NWListener 在 macOS 27 beta EINVAL，见 CLAUDE.md）。
 // 安全边界：仅绑定 127.0.0.1（不暴露局域网）；一连接一请求（Connection: close）；
 // 外部输入不可信（通用 §7）：请求行/头部容错、超长拒绝、文件名白名单 + 目录逃逸双查。
+// 请求准入（2026-12-06）：Host 只认本机地址（防 DNS Rebinding）；跨站 Origin / Sec-Fetch-Site 拒绝；
+// 写操作必须是 application/json（网页发得出的跨站简单请求只有 text/plain、表单、multipart）。
+// 日志下载解析符号链接后再比目录边界（standardizedFileURL 只做词法规范化，挡不住符号链接）。
 
 public final class WebUIServer {
 
@@ -129,21 +132,51 @@ public final class WebUIServer {
         // 每连接 5 秒读超时：半开连接不悬挂线程
         _ = SocketCompat.setReceiveTimeout(fd, seconds: 5)
 
-        guard let (method, target, body) = Self.readRequest(fd) else {
+        guard let request = Self.readRequest(fd) else {
             let _ = Self.send(fd, Self.http(Response(status: 400, reason: "Bad Request",
                 contentType: "text/plain; charset=utf-8", body: Data("bad request".utf8))))
             return
         }
-        let response = Self.route(method: method, target: target, body: body, env: env)
+        let response = Self.route(method: request.method, target: request.target,
+                                  headers: request.headers, body: request.body, env: env)
+        if response.status == 403 || response.status == 415 {
+            noteRefusal(tr("WebUI 已拒绝请求：%@ %@（HTTP %d）", request.method, request.target, response.status))
+        }
         _ = Self.send(fd, Self.http(response))
     }
+
+    /// 准入拒绝留痕（操作员看得到「网页那边发了请求但没生效」的原因）；同类事件 10 秒内只记一条，
+    /// 被刷请求时不淹没事件日志。
+    private func noteRefusal(_ line: String) {
+        refusalLogLock.lock()
+        let quiet = Date().timeIntervalSince(lastRefusalLogAt) < 10
+        if !quiet { lastRefusalLogAt = Date() }
+        refusalLogLock.unlock()
+        guard !quiet else { return }
+        onLog?(line)
+    }
+
+    private let refusalLogLock = NSLock()
+    private var lastRefusalLogAt = Date.distantPast
 
     // MARK: 请求读取与解析（容错：坏输入给明确错误，不崩溃——通用 §7）
 
     static let maxHeaderBytes = 64 * 1024
     static let maxBodyBytes = 16 * 1024
 
-    static func readRequest(_ fd: Int32) -> (method: String, target: String, body: Data)? {
+    /// 解析后的请求：头部名字已转小写（同名重复保留第一个）。
+    public struct HTTPRequest: Equatable, Sendable {
+        public var method: String
+        public var target: String
+        public var headers: [String: String]
+        public var body: Data
+
+        public func header(_ name: String) -> String? {
+            headers.first { $0.key.caseInsensitiveCompare(name) == .orderedSame }?.value
+        }
+    }
+
+    static func readRequest(_ fd: Int32) -> HTTPRequest? {
         var buf = [UInt8]()
         var leftover = Data() // 头终结符之后同包到达的 body 字节（POST 常见，不得丢弃）
         var scratch = [UInt8](repeating: 0, count: 8192)
@@ -160,29 +193,40 @@ public final class WebUIServer {
                 }
             }
         }
-        guard let head = String(bytes: buf, encoding: .utf8) else { return nil }
+        // 头部读满上限仍没有终结符：旧实现会把这截头部当完整请求继续处理，这里直接拒绝
+        guard buf.count < maxHeaderBytes, let head = String(bytes: buf, encoding: .utf8) else { return nil }
         var lines = head.components(separatedBy: "\r\n")
         guard !lines.isEmpty else { return nil }
         let parts = lines.removeFirst().split(separator: " ", omittingEmptySubsequences: true)
         guard parts.count == 3, parts[2].hasPrefix("HTTP/1") else { return nil }
         let method = String(parts[0]).uppercased()
+
+        var headers: [String: String] = [:]
         var contentLength = 0
         for line in lines {
-            let lower = line.lowercased()
-            if lower.hasPrefix("content-length:") {
-                contentLength = Int(lower.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? -1
-            } else if lower.hasPrefix("transfer-encoding:") {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            // Host / Content-Length 重复出现即请求走私歧义：拒绝，不挑其中一个
+            if headers[name] != nil, name == "host" || name == "content-length" { return nil }
+            if headers[name] == nil { headers[name] = value }
+            switch name {
+            case "content-length":
+                guard let length = Int(value), length >= 0 else { return nil }
+                contentLength = length
+            case "transfer-encoding":
                 return nil // 拒绝 chunked（本地 UI 不会用）
+            default: break
             }
         }
-        guard contentLength >= 0, contentLength <= maxBodyBytes else { return nil }
+        guard contentLength <= maxBodyBytes else { return nil }
         var body = leftover
         while body.count < contentLength {
             let n = SocketCompat.receive(fd, &scratch, min(scratch.count, contentLength - body.count))
             guard n > 0 else { return nil }
             body.append(contentsOf: scratch[0..<n])
         }
-        return (method, String(parts[1]), body)
+        return HTTPRequest(method: method, target: String(parts[1]), headers: headers, body: body)
     }
 
     /// 全部发完才返回 true（半包续写；失败即 false）
@@ -200,7 +244,66 @@ public final class WebUIServer {
 
     // MARK: 路由（纯函数，行为测试直接驱动）
 
-    public static func route(method: String, target: String, body: Data, env: Environment) -> Response {
+    /// 唯一路由入口：先过准入检查（admission），再分发。
+    public static func route(method: String, target: String, headers: [String: String], body: Data,
+                             env: Environment) -> Response {
+        if let refusal = admission(method: method, headers: headers) { return refusal }
+        return routeAdmitted(method: method, target: target, body: body, env: env)
+    }
+
+    /// 请求准入（纯函数，可测）。返回 nil = 放行。
+    /// - Host 必须是本机地址（127.0.0.1 / localhost，可带端口）：DNS Rebinding 下浏览器会把攻击者的
+    ///   域名放进 Host，只认本机地址就把它挡在外面；
+    /// - Sec-Fetch-Site 存在时必须是 same-origin / none；
+    /// - Origin 存在时必须与本服务同源（http:// + 请求自己的 Host）；
+    /// - 写操作（非 GET / HEAD）的 Content-Type 必须是 application/json。
+    public static func admission(method: String, headers: [String: String]) -> Response? {
+        // 头部名字不分大小写：套接字路径给的是已转小写的键，直接调用路由的调用方可以写 "Host"
+        func header(_ name: String) -> String? {
+            headers.first { $0.key.caseInsensitiveCompare(name) == .orderedSame }?.value
+        }
+        guard let rawHost = header("Host") else {
+            return .json("{\"error\":\"host not allowed\"}", status: 403)
+        }
+        let host = rawHost.trimmingCharacters(in: .whitespaces)
+        guard isLoopbackHostHeader(host) else {
+            return .json("{\"error\":\"host not allowed\"}", status: 403)
+        }
+        if let site = header("Sec-Fetch-Site")?.lowercased(), site != "same-origin", site != "none" {
+            return .json("{\"error\":\"cross-site request refused\"}", status: 403)
+        }
+        if let origin = header("Origin"), origin.lowercased() != "http://\(host.lowercased())" {
+            return .json("{\"error\":\"cross-origin request refused\"}", status: 403)
+        }
+        let verb = method.uppercased()
+        if verb != "GET", verb != "HEAD", !isJSONContentType(header("Content-Type")) {
+            return .json("{\"error\":\"content-type must be application/json\"}", status: 415)
+        }
+        return nil
+    }
+
+    /// Host 头是否为本机地址：`127.0.0.1` 或 `localhost`，后面可跟一个 `:端口`（1–5 位数字）。
+    /// 子域伪装（`127.0.0.1.evil.example`、`localhost.evil.example`）与其它任何名字都不算。
+    public static func isLoopbackHostHeader(_ header: String) -> Bool {
+        let host = header.trimmingCharacters(in: .whitespaces).lowercased()
+        let parts = host.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count <= 2, parts[0] == "127.0.0.1" || parts[0] == "localhost" else { return false }
+        if parts.count == 2 {
+            let port = parts[1]
+            guard !port.isEmpty, port.count <= 5, port.utf8.allSatisfy({ (48...57).contains($0) }) else { return false }
+        }
+        return true
+    }
+
+    /// 媒体类型（分号前，去空白、不分大小写）是否为 application/json；参数与大小写不影响判定。
+    public static func isJSONContentType(_ value: String?) -> Bool {
+        guard let value else { return false }
+        let mediaType = value.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        return mediaType == "application/json"
+    }
+
+    private static func routeAdmitted(method: String, target: String, body: Data, env: Environment) -> Response {
         // 拆 path 与 query
         var path = target
         var query: [String: String] = [:]
@@ -300,9 +403,12 @@ public final class WebUIServer {
               let dir = env.logsDirectory() else {
             return .json("{\"error\":\"invalid file name\"}", status: 404)
         }
-        let url = dir.appendingPathComponent(raw).standardizedFileURL
-        // 双查：解析后的绝对路径必须仍在日志目录内（防符号链接/逃逸）
-        guard url.path.hasPrefix(dir.standardizedFileURL.path + "/"),
+        // 解符号链接后再比目录边界：日志目录里一个指向外部的符号链接（名字与扩展名都合法）
+        // 就能把任意文件交出去，standardizedFileURL 只做词法规范化看不到它。
+        // 目录与文件都解析，临时目录本身经 /var → /private/var 一类链接时两边才对得上。
+        let directory = dir.resolvingSymlinksInPath().standardizedFileURL.path
+        let url = dir.appendingPathComponent(raw).resolvingSymlinksInPath().standardizedFileURL
+        guard url.path.hasPrefix(directory + "/"),
               let data = FileManager.default.contents(atPath: url.path) else {
             return .json("{\"error\":\"file not found\"}", status: 404)
         }

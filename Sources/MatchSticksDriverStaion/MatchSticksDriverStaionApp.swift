@@ -1,10 +1,13 @@
 import SwiftUI
 import DSCore
 
+// UI 干测试 bundle 有自己的 @main（main.swift）：编译时经 -DMATCHSTICKS_DS_UI_TEST_BUNDLE
+// 去掉这里的入口，RootView 才能被 UiReferenceSnapshots 直接使用。
+#if !MATCHSTICKS_DS_UI_TEST_BUNDLE
 @main
+#endif
 struct MatchSticksDriverStaionApp: App {
     @State private var model = DSModel()
-    @State private var shortcuts = ShortcutManager()
     @State private var updates = UpdateCenter()
     @State private var windowFlow = DriverStationWindowFlow()
     // SwiftUI 在 App.run() 阶段会安装自己的 NSApplication.delegate；在 init() 里直接赋值会被覆盖，
@@ -16,6 +19,8 @@ struct MatchSticksDriverStaionApp: App {
         if !Bundle.main.bundlePath.hasSuffix(".app") {
             NSApplication.shared.setActivationPolicy(.regular)
         }
+        // Mini 的 FIRST Driver Station 界面用随包的 Roboto / Roboto Mono；只对显式引用它们的视图生效。
+        AppFonts.registerBundled()
     }
 
     var body: some Scene {
@@ -23,17 +28,17 @@ struct MatchSticksDriverStaionApp: App {
             RootView(model: model, updates: updates, windowFlow: windowFlow)
                 .frame(minWidth: 1040, minHeight: 740)
                 .task {
-                    shortcuts.install(model: model)
+                    model.shortcuts.install()
                     model.start()
                     updates.attach(model: model)
                     updates.start()
                 }
-                .background(WindowIdentity(identifier: DriverStationWindowPresenter.mainWindowIdentifier))
+                .background(WindowIdentity(identifier: DriverStationWindowPresenter.mainWindowIdentifier,
+                                           onAttach: { windowFlow.noteMainWindowAttached($0) }))
                 .background(WindowScreenConfigurator())
         }
         .defaultSize(width: 1180, height: 820)
         .windowStyle(.hiddenTitleBar)
-        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandGroup(replacing: .newItem) {}
         }
@@ -42,12 +47,17 @@ struct MatchSticksDriverStaionApp: App {
         // 内容不自绘标题栏背景；宽横向驾驶台见 MiniConsoleBar。
         Window("Mini Driver Station", id: "mini") {
             MiniView(model: model, flow: windowFlow)
-                .frame(minWidth: 768, minHeight: 200)
+                .frame(minWidth: 768, minHeight: MiniFloatingWindow.contentHeight)
                 .background(MiniFloatingWindowConfigurator())
-                .background(WindowIdentity(identifier: DriverStationWindowPresenter.miniWindowIdentifier))
+                .background(WindowIdentity(identifier: DriverStationWindowPresenter.miniWindowIdentifier,
+                                           onAttach: { windowFlow.noteMiniWindowAttached($0) }))
+                // 标题栏右端：界面样式切换 + 返回完整驾驶台。不占两套官方界面的内容区。
+                .background(WindowChromeAccessory {
+                    MiniChromeControls(model: model, windowFlow: windowFlow)
+                })
                 .background(MiniWindowCloseObserver { windowFlow.send(.miniWindowClosed) })
         }
-        .defaultSize(width: 1280, height: 200)
+        .defaultSize(width: 1280, height: MiniFloatingWindow.contentHeight)
         .windowResizability(.contentMinSize)
     }
 }
@@ -59,7 +69,18 @@ struct RootView: View {
     let model: DSModel
     let updates: UpdateCenter
     let windowFlow: DriverStationWindowFlow
+
+    @State private var room = PracticeRoomState()
     @State private var selection: Page = .operation
+
+    /// 仅供 UI 基准截图工具（UiReferenceSnapshots）指定要渲染的页面；生产入口用默认值。
+    init(model: DSModel, updates: UpdateCenter, windowFlow: DriverStationWindowFlow, initialPage: Page = .operation) {
+        self.model = model
+        self.updates = updates
+        self.windowFlow = windowFlow
+        _selection = State(initialValue: initialPage)
+    }
+
     @State private var simProcess: Process?
     @State private var connectionDraft = ConnectionDraft()
     @Environment(\.openWindow) private var openWindow
@@ -67,9 +88,10 @@ struct RootView: View {
     @ObservedObject private var language = LanguageManager.shared
 
     enum Page: String, CaseIterable, Hashable {
-        case operation, setup, usb, mac, robot, camera, messages, permissions, settings
+        case operation, room, setup, usb, mac, robot, camera, messages, permissions, settings
         var title: String {
             switch self {
+            case .room: return tr("联机练习赛")
             case .operation: return tr("驾驶")
             case .setup: return tr("连接")
             case .usb: return tr("手柄")
@@ -83,6 +105,7 @@ struct RootView: View {
         }
         var symbol: String {
             switch self {
+            case .room: return "person.3"
             case .operation: return "steeringwheel"
             case .setup: return "network"
             case .usb: return "gamecontroller"
@@ -114,7 +137,7 @@ struct RootView: View {
                 Divider()
                 pageContent.frame(maxWidth: .infinity, maxHeight: .infinity)
                 Divider()
-                SafetyControlBar(model: model)
+                SafetyControlBar(model: model, openPermissions: { windowFlow.send(.permissionsRequested) })
             }
             .background(DSTheme.canvas)
         }
@@ -128,29 +151,32 @@ struct RootView: View {
                 .frame(width: 1, height: 1)
                 .allowsHitTesting(false)
         }
-        .toolbar {
-            // trailing 工具区（macOS 主流 App 右上角位置），不压侧栏与内容间竖线；
-            // 入口点击经窗口流：打开 Mini 并隐藏主窗（Mini 关闭即返回）。
-            ToolbarItem(placement: .confirmationAction) {
-                HStack(spacing: 10) {
-                    Button { windowFlow.send(.miniEntryTapped) } label: {
-                        Label(tr("迷你驾驶台"), systemImage: "pip")
-                            .labelStyle(.titleAndIcon)
-                    }
-                    .buttonStyle(DSActionStyle())
-                    .help(tr("切换到迷你驾驶台；主窗口将隐藏，关闭迷你窗口即可返回。"))
-                    UpdateBadge(flow: updates.flow) { updates.requestRestartAndRelaunch() }
-                    GitHubStarButton()
-                }
-            }
+        // 迷你驾驶台入口 / 更新角标 / Star 固定在窗口标题栏右端（见 WindowChromeAccessory）。
+        // 不用 .toolbar：其 placement 在当前 macOS 的非全屏窗口里会排到左侧、压住侧栏分隔线。
+        .background(WindowChromeAccessory {
+            WindowChromeControls(windowFlow: windowFlow, updates: updates)
+        })
+        .onAppear {
+            bindWindowFlow()
+            presentPermissionsRequest()
         }
-        .onAppear { bindWindowFlow() }
+        .onChange(of: windowFlow.permissionsRequestPending) { _, _ in
+            presentPermissionsRequest()
+        }
     }
 
-    /// 绑定窗口效果执行器：Mini 窗口不存在时经 SwiftUI openWindow 创建。
+    private func presentPermissionsRequest() {
+        if windowFlow.consumePermissionsRequest() { selection = .permissions }
+    }
+
+    /// 绑定窗口效果执行器：优先用 WindowIdentity 登记的真实窗口；Mini / 主窗口不存在时经 SwiftUI openWindow 重建。
     private func bindWindowFlow() {
         windowFlow.perform = { effect in
-            DriverStationWindowPresenter.apply(effect, openMini: { openWindow(id: "mini") })
+            DriverStationWindowPresenter.apply(effect,
+                                               openMini: { openWindow(id: "mini") },
+                                               openMain: { openWindow(id: "main") },
+                                               knownMini: windowFlow.attachedMiniWindow,
+                                               knownMain: windowFlow.attachedMainWindow)
         }
     }
 
@@ -158,7 +184,7 @@ struct RootView: View {
         VStack(alignment: .leading, spacing: 0) {
             DriverStationBrandView(model: model)
                 .padding(.horizontal, 22).padding(.top, 46).padding(.bottom, 32)
-            navGroup(tr("操作"), pages: [.operation, .setup, .usb])
+            navGroup(tr("操作"), pages: [.operation, .room, .setup, .usb])
             navGroup(tr("监测"), pages: [.mac, .robot, .camera, .messages])
                 .padding(.top, 22)
             Spacer(minLength: 24)
@@ -191,7 +217,11 @@ struct RootView: View {
         Button { selection = page } label: {
             HStack(spacing: 10) {
                 Image(systemName: page.symbol).font(.system(size: 14)).frame(width: 20)
-                Text(page.title).font(.system(size: 12, weight: selection == page ? .semibold : .medium))
+                Text(page.title)
+                    .font(.system(size: 12, weight: selection == page ? .semibold : .medium))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
@@ -206,7 +236,8 @@ struct RootView: View {
 
     @ViewBuilder private var pageContent: some View {
         switch selection {
-        case .operation: OperationView(model: model)
+        case .room: PracticeRoomView(room: room)
+        case .operation: OperationView(model: model, openPermissions: { windowFlow.send(.permissionsRequested) })
         case .setup: SetupView(model: model, simProcess: $simProcess, draft: connectionDraft)
         case .settings: SettingsView(model: model)
         case .usb: USBDevicesView(model: model)
@@ -222,6 +253,7 @@ struct RootView: View {
 // Available from every page; all actions call the existing safety-gated model.
 struct SafetyControlBar: View {
     let model: DSModel
+    var openPermissions: () -> Void = {}
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
@@ -240,7 +272,7 @@ struct SafetyControlBar: View {
                 }
                 .buttonStyle(DSActionStyle(color: DSTheme.success, prominent: true))
                 .disabled(!model.canEnable || model.remoteEstopReported)
-                .help(model.remoteEstopReported ? tr("机器人仍报告急停，使能不可用；等待复位生效或到驾驶页重启机器人程序。") : tr("使能机器人（需已连接且无急停）"))
+                .help(model.enableActionExplanation)
                 // Intentionally no keyboardShortcut: only ShortcutManager's three-key chord enables.
                 Button { model.setEnabled(false) } label: {
                     controlLabel(tr("失能"), hint: "Return", symbol: "stop.fill")
@@ -254,11 +286,18 @@ struct SafetyControlBar: View {
                 .disabled(model.estopEngaged)
             }
             if !model.enableExplanation.isEmpty || model.estopEngaged {
-                HStack(alignment: .center, spacing: 10) {
-                    Text(model.enableExplanation).font(.system(size: 12)).foregroundStyle(DSTheme.textSecondary)
+                HStack(alignment: .top, spacing: 10) {
+                    Text(model.enableExplanation)
+                        .font(.system(size: 12))
+                        .foregroundStyle(DSTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if !model.stopGateAllowsEnable {
+                        Button(tr("权限与帮助"), action: openPermissions)
+                    }
                     if model.estopEngaged {
                         Button(tr("复位急停")) { model.resetEstop() }
-                            .help(tr("请求重启机器人程序以解除急停锁存。快捷键：Esc + I。"))
+                            .help(tr("先请求重启机器人程序；若急停锁存未解除，请在 roboRIO 上重启控制器（Reboot）。快捷键：Esc + I。"))
                     }
                     Spacer(minLength: 0)
                 }

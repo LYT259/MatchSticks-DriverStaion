@@ -43,6 +43,7 @@ func enTableTests() {
     check(tr("不存在键＿本地化测试") == "不存在键＿本地化测试", "未命中回退中文键")
     check(tr("正在后台下载新版本 %d%%（低优先级，可忽略，不影响使用）", 50).contains("50%"), "%% 字面百分号展开")
     check(tr("控制环吞吐：%.1f Hz（tx=%d rx=%d loss=%.1f%%）", 49.95, 100, 99, 1.0).hasPrefix("Control loop throughput: 50.0 Hz"), "多参数格式键")
+    check(tr("模式切换：%@", "Test") == "Mode switched to Test", "失能状态切模式的英文日志")
     check(tr("尚未连接机器人") == "Not Connected to Robot", "机器人页未连接空状态使用英文")
     check(tr("机器人输出") == "Robot Output", "动态 tr(rawValue) 来源名称：机器人输出")
     check(tr("错误与警告") == "Errors & Warnings", "动态 tr(rawValue) 来源名称：错误与警告")
@@ -52,6 +53,19 @@ func enTableTests() {
     } else {
         check(false, "无连接时必须拒绝使能")
     }
+    if case .deny(let reason) = SafetyGate.evaluateEnable(.init(commConnected: true, remoteEstopReported: true)) {
+        check(reason == "The robot still reports E-Stop; Enable is unavailable. Restart robot code, or reboot the roboRIO controller (Reboot) to clear the E-Stop latch.",
+              "远端急停拒判说明包含重启程序和 roboRIO Reboot")
+    } else {
+        check(false, "远端急停必须拒绝使能")
+    }
+    let unavailable = SafetyGate.State(commConnected: true, globalEstopReady: false)
+    check(SafetyGate.evaluateEnable(unavailable) == .deny(reason:
+        "Global E-Stop is unavailable. Open Permissions & Help, allow Input Monitoring, and check again."),
+          "未就绪门禁提供英文授权说明")
+    LanguageManager.shared.setMode(.chinese)
+    check(SafetyGate.evaluateEnable(unavailable) == .deny(reason:
+        "全局急停监听未就绪。请在「权限与帮助」开启输入监控并重新检测。"), "未就绪门禁提供中文授权说明")
 }
 
 func localizationSourceCoverageTests() {
@@ -108,8 +122,8 @@ func webuiLanguageTests() {
 
     let (env, dir) = makeWebUITempEnv()
     defer { try? FileManager.default.removeItem(at: dir) }
-    let en = WebUIServer.route(method: "GET", target: "/index.html?lang=en", body: Data(), env: env)
+    let en = WebUIServer.route(method: "GET", target: "/index.html?lang=en", headers: ["Host": "127.0.0.1:6768"], body: Data(), env: env)
     check(String(data: en.body, encoding: .utf8)?.contains("Local debugging and support page") == true, "route ?lang=en 返回英文首页")
-    let zh = WebUIServer.route(method: "GET", target: "/?lang=zh", body: Data(), env: env)
+    let zh = WebUIServer.route(method: "GET", target: "/?lang=zh", headers: ["Host": "127.0.0.1:6768"], body: Data(), env: env)
     check(String(data: zh.body, encoding: .utf8)?.contains("本机调试与支持页") == true, "route ?lang=zh 返回中文首页")
 }

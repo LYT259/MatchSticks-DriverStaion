@@ -28,8 +28,8 @@ scripts/build-app.sh 0.1.0-alpha.1   # 产出 dist/MatchSticks-DriverStaion-0.1.
 ## 仓库结构
 
 ```
-Sources/DSCore/                        协议核心：NI 编解码、20ms 控制环、看门狗、连接管理（平台无关）
-Sources/MatchSticksDriverStaion/      SwiftUI 应用：DSModel 状态源、九页 UI + 迷你驾驶台、DSStyle 设计系统、HID、快捷键
+Sources/DSCore/                        协议核心：NI 编解码、20ms 控制环、看门狗、连接管理、联机练习房间核心（平台无关）
+Sources/MatchSticksDriverStaion/      SwiftUI 应用：DSModel 状态源、十页 UI + 迷你驾驶台、DSStyle 设计系统、HID、快捷键
 Sources/MatchSticksDriverStaionSim/   roboRIO 模拟器（本机端到端验证）
 Tests/DSCoreTests/                     协议回归测试（自带 runner）+ 回环集成测试
 Tests/MatchSticksDriverStaionUITests/ UI 状态干测试（无 socket/HID/定时器；scripts/test-ui.sh 运行）
@@ -39,17 +39,18 @@ packaging/                             Homebrew cask 模板 `matchsticks-driver-
 mirror/                                Cloudflare Pages 镜像 `matchsticks-driver-staion-mirror`（下载页 + appcast 镜像；部署待定）
 docs/                                  协议档案 / 发版操作单（release-kit）/ 真机台架手册（bench-checklist）/ 架构决策记录（decisions/）
 ```
+
+联机练习房间当前是本机 UI 预览，不建立网络连接，也不控制机器人。`DSCore` 里已有房间协议与房主权威核心（[ADR-0017](decisions/0017-multiplayer-room-protocol-and-host-authority.md)），目前只在内存回环里验证，还没接传输层和界面。
+
 ## 分支模型
 
 `feat/*`、`fix/*`、`docs/*` → PR → **beta**（集成分支）→ 累计用户可感知改动达标后提醒用户 → **用户明确同意** → 重新跑三平台全量验证 → **stable**（稳定分支名 = `stable`；**主干与发布基线**，仓库默认分支；Latest Release 从 stable 打 tag）。GitHub Releases 的标题 = 产品名 + 版本号（= tag）：合入 `beta` 且三端全量通过的功能先有对应的 beta Pre-release（不标记为 Latest），`stable` 发布后才标记为 Latest Release——规则见 [发版工具包](release-kit.md) 第六节。
-
-**长期实验分支 `experimental/*`**（2026-11-29 起）：尚不成熟、暂不进 beta / stable 的功能放在这里（当前只有 `experimental/multiplayer`：联机练习房间的本机 UI 预览）。规则：从 `beta` 开出，定期从 `beta` 合入以免漂移；成熟之前**不向 beta / stable 发 PR、不 tag、不发 Release、不进 appcast**；`full-validation.yml` 不在它上面触发，验证靠本机 `scripts/test-*.sh`。做得足够成熟后，再按 `feat/*` 的正常流程发 PR → beta → 三平台全量验证。
 
 ### 三平台全量验证（发版门禁）
 
 - **平台**：macOS（本机）、Linux（优先配置的实体 SSH 主机）、Windows（GitHub Actions）；
 - **Linux 不可达时**：立即停止并询问「是否允许使用 GitHub 提供的 Linux 环境进行验证」，未获明确批准不得自动切云端。只有用户回答「允许」后，才可运行 GitHub `ubuntu-24.04` 的完整 `DSCoreTests`；结果必须标注为云端 fallback，不能冒充实体验证。批准方式：PR head 提交信息包含「允许使用 GitHub Linux 验证」，或在 `workflow_dispatch` 输入 `linux_approval=允许`；
-- **时机**：**所有合入 `beta` 的改动**之后——不论 `feat/`、`fix/`、`docs/` 等分支前缀，也不论代码 / 文档 / 测试 / CI 改动，没有豁免；stable 合并前（用户同意后在待合并的 beta 树上重新跑，不沿用旧结果）；
+- **时机**：**所有非纯文档改动合入 `beta`** 之后（凡涉及代码、非文档测试、构建/打包脚本或 CI 工作流）；**纯文档改动豁免**（[ADR-0019](decisions/0019-docs-only-validation-exemption.md)）：仅修改 `*.md`、`.gitignore` 或 `scripts/test-docs.sh` 的改动合入 `beta` 时不需要跑三平台全量验证，只需本机静音通过 `scripts/test-docs.sh`；`stable` 合并前仍须全量验证（用户同意后在待合并的 beta 树上重新跑，不沿用旧结果）；
 - **通过标准**：三端实际运行并全部通过才算通过；失败 / 未运行 / 跳过一律不算通过，任一端未通过不得继续（不得合 stable、不得发版）；
 - **执行范围**：Mac 自动发现并逐个执行全部 `scripts/test-*.sh`，覆盖完整 `DSCoreTests` 与 macOS App / UI / E2E；Linux / Windows 各自运行完整 `DSCoreTests`（`scripts/test-core.sh` / `.github/workflows/full-validation.yml`，不做抽样或过滤），不构建、不运行 Windows / Linux App。三端全过 ≠ Windows / Linux 上有可用 App；
 - **同一 SHA 预检**：任何平台测试开始前，要求工作树干净、当前分支已推送、本地 `HEAD` 与 `origin/<branch>` 一致；Mac 只在该树运行，Linux 只同步该树，Windows 只接受相同 `headSha` 的 run。不一致即失败，不复用其他 SHA 的结果；
@@ -58,7 +59,7 @@ docs/                                  协议档案 / 发版操作单（release-
 - **统一入口**：`scripts/validate-all.sh`（与三平台核心任务一同交付）；**脚本存在或能跑 ≠ 验证通过**，证据以实际运行输出（记入工程日志）为准；
 - **beta → stable 之后**：重新检查 GitHub 仓库 About（简介、homepage、topics）、README（中英两份）与 Release 正文模板是否仍与现状一致——平台支持范围、语言、更新通道、下载对照表任一变化都要同步。
 
-决策记录见 [ADR-0003](decisions/0003-three-platform-validation.md)；更新通道与连通性决策见 [ADR-0004](decisions/0004-update-channels-and-connectivity.md)；协议核心可移植性 ADR：[ADR-0005](decisions/0005-portable-dscore-validation.md)。
+决策记录见 [ADR-0003](decisions/0003-three-platform-validation.md) 与 [ADR-0019](decisions/0019-docs-only-validation-exemption.md)（纯文档免验修订）；更新通道与连通性决策见 [ADR-0004](decisions/0004-update-channels-and-connectivity.md)；协议核心可移植性 ADR：[ADR-0005](decisions/0005-portable-dscore-validation.md)。
 ## 路线图
 
 | 阶段 | 内容 | 状态 |
@@ -66,7 +67,7 @@ docs/                                  协议档案 / 发版操作单（release-
 | Phase 1 | NI 协议栈 + Apple 风格核心 UI（roboRIO 1/2 可用 MVP） | ✅ 完成 |
 | Phase 2 | NI 全功能：Practice ✅、dslog + WPILog ✅、Charts ✅、Dashboard 启动 ✅、DS 自身监控 ✅（XInput 震动待硬件：GCDeviceHaptics 引擎链路 + 实物手柄） | ✅ 基本完成 |
 | Phase 3 | MRCCOMM V2 协议栈 ✅（金样本验证）+ NT4 server（6767，异构联测通过）+ OpMode 选择 ✅（Alerts/Display 待真机核对） | ✅ 协议层完成 |
-| Phase 4 | 迷你视图 ✅、权限引导页 ✅、应用内更新（Sparkle，含安全门与本地升级链路 E2E）✅、内置 WebUI ✅、摄像头 MOCK 通道 + DS 槽位 ✅（真实协议待真机）、0x2E 手柄输出协议侧 ✅（物理震动待真机）、打包版 E2E ✅、分发配套 ✅；余全局后台快捷键与真机联调项（[台架手册](bench-checklist.md)） | ✅ 无硬件部分完成 |
+| Phase 4 | 迷你视图 ✅、权限引导页 ✅、应用内更新（Sparkle，含安全门与本地升级链路 E2E）✅、内置 WebUI ✅、摄像头 MOCK 通道 + DS 槽位 ✅（真实协议待真机）、0x2E 手柄输出协议侧 ✅（物理震动待真机）、打包版 E2E ✅、分发配套 ✅、全局后台停机键与输入监控门禁 ✅（系统权限与台架验收按实测记录）；余真机联调项（[台架手册](bench-checklist.md)） | ✅ 无硬件部分完成 |
 ## 改名与兼容（2026-11-22 / 2026-11-23 / 2026-11-24）
 
 本仓库自 2026-11-22 起由 **GH Driver Station** 更名为 **MatchSticks DS**，2026-11-23 二级更名为 **MatchSticks Driver Station**，2026-11-24 按用户指定把无空格名称修正为 **`MatchSticks-DriverStaion`**（"Staion" 少一个 o，属用户指定拼写，原样使用；仓库 `LYT259/MatchSticks-DriverStaion`）。带空格显示名仍为 **MatchSticks Driver Station**；2026-11-23 的中间形态 `MatchSticks-Driver-Station` / `MatchSticksDriverStation` / `MATCHSTICKS_DRIVER_STATION_*` 降级为兼容别名。兼容约定：
@@ -92,3 +93,12 @@ GitHub 仓库首页与 Releases 页顶部只突出 Latest，完整列表才会�
 ## beta → stable 之后
 
 合并 `stable` 并发布新的 Latest Release 之后，重新检查 GitHub 仓库 About（简介、homepage、topics）、8 份 README 与 Release 正文模板是否仍与现状一致——平台支持范围、语言、更新通道、下载对照表任一变化都要同步。
+
+## Tauri 移植（ADR-0010）：构建与验证
+
+- **结构**：`Sources/DSCoreFFI`（Swift → C ABI，`swift build --product DSCoreFFI`）、`app/`（npm 根）、`app/web`（React 19 + TS）、`app/src-tauri`（Rust 壳，链接 `libDSCoreFFI`，`DSCORE_FFI_DIR` 指向 SwiftPM 产物目录）。现有 SwiftUI 应用与测试不变。
+- **Mac**：`swift build --product DSCoreFFI` → `cd app && npm install && npx tauri dev`；冒烟 `MDS_SMOKE=robot`（连本机模拟器）/ `MDS_SMOKE=core`（无机器人）。
+- **Linux（实体主机）**：`scripts/setup-linux-host.remote.sh`（一次性：rustup/cargo 镜像、Node LTS、libudev 用户级 shim；均用户级，不需要 sudo）→ `scripts/build-ffi-linux.sh`（`libDSCoreFFI.so`，拷回 `.build/ffi/linux-<arch>/`）→ `scripts/build-app-linux.sh`（xvfb 下 `MDS_SMOKE=core`）。主机的 `swift_static` 已删除，`.so` 动态依赖 17 个 Swift 运行库，打包时须随应用带上。
+- **Windows（GitHub Actions，`tauri-windows.yml`）**：Swift 6.4.2 → `DSCoreFFI.dll`（`-static-stdlib`）→ 从 VS Redist 复制 7 个 VC++ 运行库 DLL → Node / Rust → `tauri build --bundles nsis`。`tauri.windows.conf.json` 把 DLL 与运行库作为资源放进 exe 同目录（Tauri 在 Windows 上就是这样落盘）。
+- **Windows 实测结论（2026-11-30，Parallels + Windows 11 Pro 26H2 ARM64）**：① 全新 Windows 没有 `MSVCP140.dll`，Swift 运行库依赖它且无法静态链入（Swift 6.4 没有 `-static-msvcrt`）→ 安装包必须 app-local 自带 VC++ 运行库 DLL；② x64 产物在 ARM64 Windows 上经系统 x64 模拟正常运行；③ 官方 FRC Driver Station 开机自启并占用 UDP 1120/1121/1135/1145/1150，与本软件冲突（1150 绑定失败 → 无法连接），运行前必须关闭官方 DS，界面须明确提示；④ 资源包 `MatchSticksDriverStaion_DSCore.bundle` 未随 Windows 产物分发时英文表退化为空（不崩溃），正式打包必须带上；⑤ Windows → Mac 模拟器端到端（连接 / 使能 / 急停锁存与复位 / 统计）通过，`MDS_SMOKE_HOST` 指向模拟器主机。
+- **待验证**：Windows 实体手柄映射（需 USB 直通或 ViGEm 虚拟手柄）、`.local` mDNS 解析（需同网段的 mDNS 发布者或真机 roboRIO）、NSIS 安装包的实际安装体验（用户双击）。

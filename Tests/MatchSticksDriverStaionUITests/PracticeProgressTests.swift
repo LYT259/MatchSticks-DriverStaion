@@ -16,9 +16,10 @@ func practiceProgressTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     // ===== A. 主线程停顿跨越阶段边界：恢复后进入正确阶段 =====
     // 定时器已挂在 .common 模式，但 NSTimer 在主线程停顿后只补发一次：固定 tick(0.1)
     // 会让停顿 5.2s 跨过 5s 开始等待后仍停在「准备自动阶段」。
-    let stalled = DSModel(settingsDefaults: suite, persistenceEnabled: false)
+    let stalled = DSModel(settingsDefaults: suite, persistenceEnabled: false, globalStopTap: TestStopTap())
     stalled.practiceStartDelay = 5
     stalled.practiceCountdownSpeech = CountdownSpeechSpy()
+    stalled.commState = .connected(host: "127.0.0.1")
     stalled.startPractice()
     check(stalled.practicePhase == .delayBeforeAuto, "练习从开始等待进入")
     Thread.sleep(forTimeInterval: 5.2)   // 模拟主线程被阻塞（拖窗口/菜单期间的同步工作）
@@ -31,7 +32,7 @@ func practiceProgressTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     check(!stalled.practiceActive && !stalled.enabled, "A-Stop 结束练习且不使能")
 
     // ===== B. 注入时钟：显示外推、真实 elapsed 追赶、A-Stop =====
-    let model = DSModel(settingsDefaults: suite, persistenceEnabled: false)
+    let model = DSModel(settingsDefaults: suite, persistenceEnabled: false, globalStopTap: TestStopTap())
     var now: TimeInterval = 1_000
     model.practiceClock = { now }
     model.practiceSeasonYear = 2025   // 旧赛季：等待 2 → Auto 15 → 过渡 3 → Teleop 135
@@ -40,6 +41,7 @@ func practiceProgressTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     model.practiceDelayTime = 3
     model.practiceTeleopTime = 135
     model.practiceCountdownSpeech = CountdownSpeechSpy()
+    model.commState = .connected(host: "127.0.0.1")
     model.startPractice()
     check(model.practicePhase == .delayBeforeAuto && model.practiceRemaining == 5, "开始练习：进入开始等待，剩余 5")
     let start = model.practiceDisplay(at: now)
@@ -92,7 +94,7 @@ func practiceProgressTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     check(model.practicePhase == .finished && model.practiceRemaining == 0, "结束后 tick 空转")
 
     // ===== C. 时钟加固：非有限读数不推进、不污染基点；之后仍能推进而非冻结 =====
-    let hardened = DSModel(settingsDefaults: suite, persistenceEnabled: false)
+    let hardened = DSModel(settingsDefaults: suite, persistenceEnabled: false, globalStopTap: TestStopTap())
     var clock: TimeInterval = 2_000
     hardened.practiceClock = { clock }
     hardened.practiceSeasonYear = 2025
@@ -101,6 +103,7 @@ func practiceProgressTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     hardened.practiceDelayTime = 3
     hardened.practiceTeleopTime = 135
     hardened.practiceCountdownSpeech = CountdownSpeechSpy()
+    hardened.commState = .connected(host: "127.0.0.1")
     hardened.startPractice()
     check(hardened.practicePhase == .autonomous && hardened.practiceRemaining == 15, "0 秒开始等待直接进入 Auto")
     for bad in [Double.nan, .infinity, -.infinity] {
@@ -118,11 +121,12 @@ func practiceProgressTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     hardened.aStop()
 
     // 开始时读到非有限值：首个有效读数只建立基点，不把开机以来的 uptime 当成经过时间
-    let badStart = DSModel(settingsDefaults: suite, persistenceEnabled: false)
+    let badStart = DSModel(settingsDefaults: suite, persistenceEnabled: false, globalStopTap: TestStopTap())
     var startClock: TimeInterval = .nan
     badStart.practiceClock = { startClock }
     badStart.practiceStartDelay = 0
     badStart.practiceCountdownSpeech = CountdownSpeechSpy()
+    badStart.commState = .connected(host: "127.0.0.1")
     badStart.startPractice()
     startClock = 2_000
     badStart.practiceTick()
@@ -151,12 +155,13 @@ private func hostedPracticeFrameTests(
     let previousPolicy = NSApplication.shared.activationPolicy()
     NSApplication.shared.setActivationPolicy(.regular)
 
-    let model = DSModel(settingsDefaults: settings, persistenceEnabled: false)
+    let model = DSModel(settingsDefaults: settings, persistenceEnabled: false, globalStopTap: TestStopTap())
     model.practiceSeasonYear = 2025
     model.practiceStartDelay = 2
     model.soundsEnabled = false
     model.enableDisableSoundsEnabled = false
     model.practiceCountdownSpeech = CountdownSpeechSpy()
+    model.commState = .connected(host: "127.0.0.1")
 
     let width = 1_200
     let height = 360

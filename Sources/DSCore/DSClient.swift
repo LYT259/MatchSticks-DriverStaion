@@ -15,7 +15,10 @@ import WinSDK
 // 安全设计（报告 §6 决策 2）：
 // - 控制包固定 20ms 周期；UI/主线程心跳停滞 >200ms 时冻结使能（robot 因失包自动 disable）；
 // - 通信中断 >1.25s 判定失联（发 .autoDisabled 事件，由上层落 enabled=false）；
-// - E-Stop 位随每个控制包发送，本类不做任何使能侧「优化」；请求位（重启/重启代码）脉冲 6 周期。
+// - E-Stop 位随每个控制包发送，本类不做任何使能侧「优化」；请求位（重启/重启代码）脉冲 6 周期；
+// - 传输层 fail-closed 兜底（不单靠上层自觉）：未建链或急停位时强制失能；断链（失联 / 绑卡失败 /
+//   候选重建）与看门狗触发都置 awaitingUpperDisabled 闩锁，观察到上层真正落下 enabled=false 之前
+//   不恢复使能输出——上层快照可能来自任何调用方，解冻与事件处理之间也有竞态窗口。
 
 public final class DSClient {
     public struct Snapshot: Sendable {
@@ -43,6 +46,29 @@ public final class DSClient {
         case idle
         case searching
         case connected(host: String)
+    }
+
+    /// 控制环只读探针的数据（tick 末尾、loop queue 上交给 tickObserver）：每个 20ms tick 一份收发快照。
+    /// 只读，不改控制环状态；用途是使能诊断记录（SessionRecorder），与 recordSink / tickHook 互不相干。
+    public struct TickTrace: Equatable, Sendable {
+        /// 本 tick 是否成功发出一个控制包
+        public var sent: Bool
+        /// 本 tick 收到并通过来源校验的应答数
+        public var responses: Int
+        /// 本 tick 结束时是否处于已连接
+        public var connected: Bool
+        /// 本 tick 结束时的发送目标（搜索态轮换中可能为空串）
+        public var target: String
+        /// 本 tick 的时刻：单调秒，与统计窗口同一时钟
+        public var at: Double
+
+        public init(sent: Bool, responses: Int, connected: Bool, target: String, at: Double) {
+            self.sent = sent
+            self.responses = responses
+            self.connected = connected
+            self.target = target
+            self.at = at
+        }
     }
 
     public enum Event: Sendable {
@@ -75,6 +101,8 @@ public final class DSClient {
         /// 控制通道端口：协议默认 1110（FMS 下 1115，档案「待实测」项）；
         /// 做成配置项是为了场景测试可与实机/模拟器隔离（见 DSCoreTests 端口污染事故 2026-09-16）
         public var controlPort: UInt16 = NICodec.udpControlPort
+        /// robot→DS 应答端口：真机固定 1150；仅隔离测试覆盖，避免并行会话争抢同一 UDP 端口。
+        public var responsePort: UInt16 = NICodec.udpResponsePort
         /// 慢速通道端口（协议 1740）
         public var tcpPort: UInt16 = NICodec.tcpPort
 
@@ -88,8 +116,12 @@ public final class DSClient {
     public var heartbeatAge: () -> Double = { 0 }
     /// 抓包录制 sink（报告 §6 决策 3「录制即测试」；loop queue 上调用，须自行保证线程安全）
     public var recordSink: ((RecordedDirection, Data) -> Void)?
-    /// 每 20ms tick 回调（MRC 模式下发 NT4 ControlData 用；loop queue）
-    public var tickHook: (() -> Void)?
+    /// 每 20ms tick 回调（MRC 模式下发 NT4 ControlData 用；loop queue）。
+    /// 参数为原始快照与经过看门狗/失联/闩锁/绑卡失败裁剪的最终控制字，调用方不得重读原始使能位覆盖它。
+    public var tickHook: ((Snapshot, ControlWord) -> Void)?
+    /// 控制环只读探针（tick 末尾、loop queue 上调用，每个 20ms tick 一次）。
+    /// 实现方不得阻塞、不得做 I/O、不得回读本类；默认 nil = 零开销。
+    public var tickObserver: ((TickTrace) -> Void)?
     /// UDP 直连绑定注入（测试用；start 前设置）
     public var udpBindProviderForTest: (Int32, String) -> DirectInterface.BindResult = DirectInterface.bind
     /// 首连日期 tag 的来源
@@ -97,6 +129,11 @@ public final class DSClient {
     public var timeZoneProvider: () -> String = { TimeZone.current.identifier }
 
     public private(set) var config = Configuration()
+
+    /// 当前配置的线程安全快照。config 归 loop queue 所有：updateConfig 之外不要在别的线程直接读它。
+    public var configurationSnapshot: Configuration {
+        queue.sync(execute: { config })
+    }
 
     // MARK: 内部状态（全部归 loop queue 所有）
 
@@ -188,12 +225,13 @@ public final class DSClient {
     }
 
     /// 手动机器人刷新（Mini Driver Station 刷新按钮的真实动作）：
-    /// 清 mDNS 解析缓存与 2s 节流、重建发送候选并宣告搜索态——等价一次全新搜索，
+    /// 清 mDNS 解析缓存与 2s 节流、清 UDP 网卡缓存、重建发送候选并宣告搜索态——等价一次全新搜索，
     /// 不只是视觉反馈。已连接/未启动时为空操作（见 shouldRefreshConnection）。
     public func refreshConnection() {
         queue.async {
             guard Self.shouldRefreshConnection(running: self.running, connected: self.isConnectedLocked) else { return }
             self.lastResolveAt = 0
+            self.resetUDPBindCacheLocked()
             self.rebuildCandidatesLocked()
             guard self.commState != .searching else { return }
             self.commState = .searching
@@ -213,7 +251,8 @@ public final class DSClient {
                 self.commState = .searching
                 self.emit(.commState(.searching))
             }
-            let t = DispatchSource.makeTimerSource(queue: self.queue)
+            // 20ms 控制节拍是安全边界，不接受 UI 隐藏时的系统级定时器合并延迟。
+            let t = DispatchSource.makeTimerSource(flags: .strict, queue: self.queue)
             t.schedule(deadline: .now(), repeating: self.config.controlPeriod, leeway: .microseconds(200))
             t.setEventHandler { [weak self] in self?.tick() }
             t.resume()
@@ -230,6 +269,24 @@ public final class DSClient {
             closeTCPLocked()
             closeUDPLocked()
             commState = .idle
+        }
+    }
+
+    /// 退出/睡眠前在控制队列外同步调用：已连接目标立即发 3 帧失能，并同步发布最终失能给 MRC hook。
+    /// 保留 E-Stop、模式、站位和手柄快照；未连接/已停止时不向搜索候选发送 UDP。
+    public func sendDisableNow() {
+        queue.sync {
+            let snapshot = snapshotProvider()
+            var control = snapshot.control
+            control.enabled = false
+            if snapshot.control.enabled { awaitingUpperDisabled = true }
+            defer { tickHook?(snapshot, control) }
+            guard running, udpSock >= 0, isConnectedLocked, let target = currentTarget,
+                  var addr = sockaddrFor(target, port: config.controlPort) else { return }
+            for _ in 0..<3 {
+                sendEncodedControlPacketLocked(snapshot: snapshot, control: control, request: RequestWord(),
+                                               addr: &addr, date: nil, timeZone: nil)
+            }
         }
     }
 
@@ -259,6 +316,8 @@ public final class DSClient {
         if tcpConnected { closeTCPLocked() }
         if isConnectedLocked {
             commState = .searching
+            // 断链闩锁：与失联 / 绑卡失败同一语义——重连后不因旧快照自动恢复使能
+            awaitingUpperDisabled = true
             emit(.commState(.searching))
             emit(.autoDisabled(reason: "connection target changed"))
         }
@@ -351,9 +410,9 @@ public final class DSClient {
         _ = SocketCompat.setReuseAddress(fd)
         // 2026-11-14 roboRIO 2.0 真机验证：应答固定发往 DS UDP 1150。
         // 旧实现不 bind，内核分配临时端口，真机应答因此全部收不到。
-        var local = SocketCompat.anyAddress(port: NICodec.udpResponsePort)
+        var local = SocketCompat.anyAddress(port: config.responsePort)
         guard SocketCompat.bindSocket(fd, &local) == 0 else {
-            emit(.log("UDP bind 1150 failed: errno \(SocketCompat.lastError)"))
+            emit(.log("UDP bind \(config.responsePort) failed: errno \(SocketCompat.lastError)"))
             SocketCompat.closeSocket(fd)
             return
         }
@@ -495,8 +554,22 @@ public final class DSClient {
         return true
     }
 
-    private func sendControlPacketLocked(now: Double) -> Bool {
-        guard udpSock >= 0, !candidates.isEmpty else { return !awaitingUpperDisabled }
+    /// 传输层兜底裁剪（纯函数，可测）：未建链或急停位时强制失能，其余位原样。
+    /// 上层快照由调用方提供（FFI、外部调用方都可能是它），控制环不能指望上层一定先检查：
+    /// 搜索态的包会发往每个候选地址，急停位与使能位同包发出会让对端状态不确定。
+    public static func failClosedControl(_ raw: ControlWord, connected: Bool) -> ControlWord {
+        var control = raw
+        if !connected || control.estop { control.enabled = false }
+        return control
+    }
+
+    private func sendControlPacketLocked(now: Double) -> (snapshot: Snapshot, control: ControlWord) {
+        let snapshot = snapshotProvider()
+        var control = Self.failClosedControl(snapshot.control, connected: isConnectedLocked)
+        guard udpSock >= 0, !candidates.isEmpty else {
+            control.enabled = false
+            return (snapshot, control)
+        }
 
         // 目标轮换：搜索态每 500ms 换下一个候选
         if !isConnectedLocked {
@@ -508,7 +581,8 @@ public final class DSClient {
         }
         guard let target = currentTarget,
               var addr = sockaddrFor(target, port: config.controlPort) else {
-            return !awaitingUpperDisabled
+            control.enabled = false
+            return (snapshot, control)
         }
 
         let bind = refreshUDPBindLocked(target: target, now: now)
@@ -519,9 +593,6 @@ public final class DSClient {
             bindFailure = nil
             bindFailureNotified = false
         }
-
-        let snapshot = snapshotProvider()
-        var control = snapshot.control
 
         if awaitingUpperDisabled, !snapshot.control.enabled {
             awaitingUpperDisabled = false
@@ -534,6 +605,9 @@ public final class DSClient {
             if !watchdogTripped {
                 watchdogTripped = true
                 watchdogTripStart = now
+                // 闩锁：解冻后心跳恢复与上层处理 watchdogTripped 事件之间有竞态窗口。
+                // 触发即上锁，上层真正落下 enabled=false 之前不恢复使能输出。
+                awaitingUpperDisabled = true
                 emit(.watchdogTripped(frozenSeconds: beatAge))
             }
         } else if watchdogTripped {
@@ -565,7 +639,7 @@ public final class DSClient {
             if bind.attempted {
                 awaitingUpperDisabled = true
                 control.enabled = false
-                return false
+                return (snapshot, control)
             }
             control.enabled = false
         } else if awaitingUpperDisabled {
@@ -587,6 +661,13 @@ public final class DSClient {
             sentDateTag = true
         }
 
+        sendEncodedControlPacketLocked(snapshot: snapshot, control: control, request: request,
+                                       addr: &addr, date: date, timeZone: timeZone)
+        return (snapshot, control)
+    }
+
+    private func sendEncodedControlPacketLocked(snapshot: Snapshot, control: ControlWord, request: RequestWord,
+                                                 addr: inout sockaddr_in, date: Date?, timeZone: String?) {
         let packet: Data
         switch config.protocolKind {
         case .ni:
@@ -614,7 +695,6 @@ public final class DSClient {
             txSeq &+= 1; txCount += 1
             recordSink?(.controlOut, packet)
         }
-        return !awaitingUpperDisabled && bindFailure == nil
     }
 
     private func nextCandidateLocked() -> String {
@@ -849,10 +929,18 @@ public final class DSClient {
     private func tick() {
         guard running else { return }
         let now = monotonicNow()
+        // 只读探针的基准：tx / rx 计数在一个 tick 内只增不减，前后相减即本 tick 的发出数与应答数
+        let txBefore = txCount
+        let rxBefore = rxCount
         drainUDPLocked(now: now)
-        let allowTickHook = sendControlPacketLocked(now: now)
+        let responses = rxCount >= rxBefore ? Int(rxCount - rxBefore) : 0
+        let effective = sendControlPacketLocked(now: now)
         ensureTCPLocked(now: now)
-        if allowTickHook { tickHook?() }
+        tickHook?(effective.snapshot, effective.control)
+        if let tickObserver {
+            tickObserver(TickTrace(sent: txCount != txBefore, responses: responses,
+                                   connected: isConnectedLocked, target: currentTarget ?? "", at: now))
+        }
 
         // 每秒发一次统计；窗口起点未连接（含连接瞬间的半窗）不计，
         // 否则连接初期会出现 100% 丢包伪影

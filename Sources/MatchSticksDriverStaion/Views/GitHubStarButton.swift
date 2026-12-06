@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import DSCore
 
-// MARK: - GitHub Star（主窗口原生统一工具栏 .confirmationAction 区，与「迷你驾驶台」、更新角标同组）
+// MARK: - GitHub Star（主窗口标题栏右端的窗口操作区，与「迷你驾驶台」、更新角标同组；见 WindowChromeControls）
 //
 // 轻量外链：仅用系统默认浏览器打开仓库页。不查询 star 状态、不读登录态、无遥测；
 // 可见文案「Star」为 GitHub 通用术语，可访问名称与帮助文案走 tr() 随界面语言切换。
