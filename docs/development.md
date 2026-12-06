@@ -28,7 +28,7 @@ scripts/build-app.sh 0.1.0-alpha.1   # 产出 dist/MatchSticks-DriverStaion-0.1.
 ## 仓库结构
 
 ```
-Sources/DSCore/                        协议核心：NI 编解码、20ms 控制环、看门狗、连接管理（平台无关）
+Sources/DSCore/                        协议核心：NI 编解码、20ms 控制环、看门狗、连接管理、联机练习房间核心（平台无关）
 Sources/MatchSticksDriverStaion/      SwiftUI 应用：DSModel 状态源、十页 UI + 迷你驾驶台、DSStyle 设计系统、HID、快捷键
 Sources/MatchSticksDriverStaionSim/   roboRIO 模拟器（本机端到端验证）
 Tests/DSCoreTests/                     协议回归测试（自带 runner）+ 回环集成测试
@@ -40,7 +40,7 @@ mirror/                                Cloudflare Pages 镜像 `matchsticks-driv
 docs/                                  协议档案 / 发版操作单（release-kit）/ 真机台架手册（bench-checklist）/ 架构决策记录（decisions/）
 ```
 
-联机练习房间当前是本机 UI 预览，不建立网络连接，也不控制机器人。
+联机练习房间当前是本机 UI 预览，不建立网络连接，也不控制机器人。`DSCore` 里已有房间协议与房主权威核心（[ADR-0017](decisions/0017-multiplayer-room-protocol-and-host-authority.md)），目前只在内存回环里验证，还没接传输层和界面。
 
 ## 分支模型
 
