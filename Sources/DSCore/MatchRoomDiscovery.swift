@@ -791,6 +791,8 @@ public final class MatchRoomDiscoverySearch: @unchecked Sendable {
     /// 向每块目标网卡发一条定向广播：发之前把套接字钉到那块网卡上，定向广播不会拐进别的口。
     /// 发完全部恢复成请求指定的网卡（0 = 解除绑定）。查询端只有这一个套接字，收发都用它：
     /// 留在最后一块网卡上的话，别的网卡回来的应答全被内核滤掉，下一轮发给别处的查询也从那块网卡出去。
+    /// 钉与恢复都走 setEgressInterfaceIndex：Linux 上非特权进程用 SO_BINDTOIFINDEX 钉得住、解不开，
+    /// 上一版就是在这里把查询套接字永远留在了最后一块网卡上。
     /// 返回发出去的数据报个数。公开仅供行为测试；搜索线程每一轮经 sendQueries 调它。
     public static func sendBroadcasts(_ data: Data, to targets: [MatchRoomDiscoveryBroadcastTarget], port: UInt16,
                                       on socket: MatchRoomSocketOwner, requestedInterface: UInt32) -> Int {
@@ -799,12 +801,12 @@ public final class MatchRoomDiscoverySearch: @unchecked Sendable {
         defer {
             // 没钉过，或者钉的正是请求指定的网卡：不用动
             if pinned != 0, pinned != requestedInterface {
-                _ = socket.withSocket { SocketCompat.setBoundInterfaceIndex($0, requestedInterface) }
+                _ = socket.withSocket { SocketCompat.setEgressInterfaceIndex($0, requestedInterface) }
             }
         }
         for target in targets {
             if SocketCompat.supportsInterfaceBinding, pinned != target.interfaceIndex,
-               socket.withSocket({ SocketCompat.setBoundInterfaceIndex($0, target.interfaceIndex) }) == 0 {
+               socket.withSocket({ SocketCompat.setEgressInterfaceIndex($0, target.interfaceIndex) }) == 0 {
                 pinned = target.interfaceIndex
             }
             guard var destination = SocketCompat.address(target.broadcastAddress, port: port) else { continue }

@@ -428,8 +428,11 @@ private func discoverySourceSlice(from start: String, to end: String) -> String?
 func matchRoomDiscoveryBroadcastPinTests() {
     // 查询端只有一个套接字，收发都用它。逐块网卡发定向广播时把它钉到那块网卡上，发完必须恢复：
     // 请求没指定网卡就解除绑定，指定的就保持。留在最后一块网卡上的话，别的网卡回来的应答全被内核滤掉，
-    // 发往别处的查询也从那块网卡出去——下面的第二个场景里，回环套接字钉在外网卡上之后连 127.0.0.1 都发不到。
-    // 全部在 127.0.0.1 的临时端口上；伪造的网卡清单让广播地址落在回环网段，一个包都出不了本机。
+    // 发往别处的查询也从那块网卡出去——回环套接字钉在外网卡上之后，连 127.0.0.1 都发不到。
+    // 钉与恢复走 setEgressInterfaceIndex（见下）。Linux 上非特权进程用 SO_BINDTOIFINDEX 钉得住、解不开（EPERM），
+    // 上一版就是那样把查询套接字永远留在了最后一块网卡上：这一条先在实体 Linux 上红，macOS 上看不出来。
+    // 全部在 127.0.0.1 的临时端口上。伪造的网卡清单里，回环那块给回环网段的广播地址；
+    // 非回环那块不给地址：钉在它上面的时候一个数据报也不发。回环网段的广播要是被强行从别的网卡发出去，就真的上了物理网络。
     guard SocketCompat.supportsInterfaceBinding else {
         check(true, "this platform cannot pin a socket to an interface: there is no binding to restore")
         return
@@ -448,35 +451,48 @@ func matchRoomDiscoveryBroadcastPinTests() {
     let viaLoopback = MatchRoomDiscoveryBroadcastTarget(interfaceName: "fake0", interfaceIndex: loopback,
                                                         broadcastAddress: "127.0.0.255")
     let viaElsewhere = MatchRoomDiscoveryBroadcastTarget(interfaceName: "fake1", interfaceIndex: elsewhere,
-                                                        broadcastAddress: "127.0.0.255")
-    func boundIndex() -> UInt32? { owner.withSocket { SocketCompat.boundInterfaceIndex($0) } ?? nil }
+                                                        broadcastAddress: "not-an-address")
+    /// 发现查询临时钉的那块网卡（setEgressInterfaceIndex）。
+    func egress() -> UInt32? { owner.withSocket { SocketCompat.egressInterfaceIndex($0) } ?? nil }
+    /// 套接字自己的接口绑定（直连绑定用的那一种）：广播这一轮不该碰它。
+    func ownBinding() -> UInt32? { owner.withSocket { SocketCompat.boundInterfaceIndex($0) } ?? nil }
     func reachesPeer() -> Bool {
         guard var target = SocketCompat.address("127.0.0.1", port: peer.port) else { return false }
         guard owner.withSocket({ SocketCompat.sendDatagram($0, query, &target) }) == query.count else { return false }
         return peer.receive() == query
     }
-    check(boundIndex() == nil && reachesPeer(), "precondition: a fresh query socket on 127.0.0.1 is unpinned and reaches the loopback")
+    check(egress() == nil && ownBinding() == nil && reachesPeer(),
+          "precondition: a fresh query socket on 127.0.0.1 is unpinned and reaches the loopback")
 
     // 请求没指定网卡：发完必须解除绑定
     _ = MatchRoomDiscoverySearch.sendBroadcasts(query, to: [viaLoopback], port: peer.port, on: owner, requestedInterface: 0)
-    check(boundIndex() == nil,
-          "after a round of directed broadcasts the query socket is no longer pinned to the last interface (index \(boundIndex() ?? 0))")
+    check(egress() == nil,
+          "after a round of directed broadcasts the query socket is no longer pinned to the last interface (index \(egress() ?? 0))")
     // 最后一块网卡不是回环（双网卡机器的常态）：留在它上面，连回环单播都发不出去，下一轮的单播查询就此落空
     _ = MatchRoomDiscoverySearch.sendBroadcasts(query, to: [viaLoopback, viaElsewhere], port: peer.port, on: owner,
                                                 requestedInterface: 0)
-    check(boundIndex() == nil, "the binding is cleared even when the last interface is not the loopback (index \(boundIndex() ?? 0))")
+    check(egress() == nil && ownBinding() == nil,
+          "the pin is cleared even when the last interface is not the loopback (index \(egress() ?? 0)), and the socket's own binding is left alone")
     check(reachesPeer(), "the same socket still reaches 127.0.0.1 afterwards: unicast hosts keep answering in later rounds")
-    // 请求指定了网卡：发完仍钉在它上面
-    _ = owner.withSocket { SocketCompat.setBoundInterfaceIndex($0, loopback) }
+    // 请求指定了网卡：发完仍钉在它上面，并且从它上面发得出去
+    _ = owner.withSocket { SocketCompat.setEgressInterfaceIndex($0, loopback) }
     _ = MatchRoomDiscoverySearch.sendBroadcasts(query, to: [viaLoopback, viaElsewhere], port: peer.port, on: owner,
                                                 requestedInterface: loopback)
-    check(boundIndex() == loopback, "a search bound to a specific interface is back on it after the round (index \(boundIndex() ?? 0))")
+    check(egress() == loopback, "a search bound to a specific interface is back on it after the round (index \(egress() ?? 0))")
+    check(reachesPeer(), "and it still reaches the loopback from there")
 
     // 搜索线程每一轮经 sendQueries 发广播，而钉网卡的代码只许出现在 sendBroadcasts 里：
     // 那样恢复绑定的这一步才不会被绕过。
     let queries = discoverySourceSlice(from: "private func sendQueries(", to: "public static func sendBroadcasts(")
     check(queries?.contains("Self.sendBroadcasts(") == true && queries?.contains("setBoundInterfaceIndex") == false,
           "sendQueries delegates the broadcasts to sendBroadcasts and never pins the socket itself")
+    // 钉与恢复只许走解得开的那一种：这一轮里出现 setBoundInterfaceIndex 就是在 Linux 上把查询套接字钉死
+    let round = discoverySourceSlice(from: "public static func sendBroadcasts(",
+                                     to: "private func handle(_ bytes: [UInt8], from source: SocketCompat.Address) {")
+    check(round?.contains("SocketCompat.setEgressInterfaceIndex($0, target.interfaceIndex)") == true
+          && round?.contains("SocketCompat.setEgressInterfaceIndex($0, requestedInterface)") == true
+          && round?.contains("setBoundInterfaceIndex") == false,
+          "the broadcast round pins and restores through the egress pin, the one that can be cleared")
 }
 // MARK: - 应答端与查询端：回环上的真实 UDP
 
