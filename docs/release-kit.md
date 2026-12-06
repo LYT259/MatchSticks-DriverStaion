@@ -2,6 +2,7 @@
 
 > Phase 4 分发配套（2026-10-01）；与 CLAUDE.md「分发、安装与自动更新」章配套使用。
 > 2026-11-23：发版前置 = 用户明确同意 + 三平台全量验证三端全过（[ADR-0003](decisions/0003-three-platform-validation.md)）；GitHub Actions 仅用于 Windows 全量验证。所有合入 `beta` 的改动（含文档 / 测试 / CI）都必须验证，没有豁免。
+> 2026-12-06（[ADR-0019](decisions/0019-docs-only-validation-exemption.md)）：仅修改文档（`*.md`）、`.gitignore` 或 `scripts/test-docs.sh` 的纯文档改动合入 `beta` 时免跑三平台全量验证，只需通过 `scripts/test-docs.sh`；`stable` 合并与任何发版前仍须重新跑完整三平台全量验证。
 > 2026-11-23：appcast 改为 stable / beta 双渠道、**同一个 feed**——发布规则与授权边界见「五」（决策 [ADR-0004](decisions/0004-update-channels-and-connectivity.md)）。本文件只是操作单：2026-11-23 的文档修订**未执行任何**一次 beta / stable 发布，也没改过任何 Release 的附件。
 > 2026-11-24：**GitHub Release 标题只写版本号（= tag）**；功能合入 `beta` 且三端全量通过后创建对应 beta Pre-release（不标记为 Latest）。规则与可见性见「六」，决策见 [ADR-0003](decisions/0003-three-platform-validation.md) 第 7 节。**历史 Release 本轮不改写**——本次只是规则修订，没有改过任何历史 Release 的标题、正文、附件或标记。
 > **生产自动更新可用性前提（2026-11-24 回读，部分满足）**：仓库现为 Public，匿名 Latest appcast 返回 200；Cloudflare 镜像尚未部署（2026-11-24 本机未能回读确认）。镜像部署并回读、真实客户端升级实测通过之前，**不得宣称现网应用内更新可用**。

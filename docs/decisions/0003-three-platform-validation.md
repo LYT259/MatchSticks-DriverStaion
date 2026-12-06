@@ -1,6 +1,6 @@
 # ADR-0003：三平台全量验证与发版门禁（macOS 本机 / Linux 实体 SSH 主机 / Windows GitHub Actions）
 
-- 状态：已接受（Accepted）
+- 状态：已接受（Accepted；第 2 节「纯文档改动不设豁免」条款于 2026-12-06 由 [ADR-0019](0019-docs-only-validation-exemption.md) 局部取代）
 - 日期：2026-11-23（2026-11-24 增补第 7 节：GitHub Release 标题 / 正文边界 / Pre-release 规则，并更正仓库可见性现状）
 - 决策：产品所有者（LYT259）
 - 编号核查：新建前检查本地全部分支与 `origin/*` 的 `docs/decisions/`——`0001` 为更名 ADR（已合 beta）；`0002` 已被 `fix/natural-controller-motion` 分支的 `0002-natural-controller-motion.md` 占用。按仓库约定「全分支最大号 +1」，本 ADR 取 `0003`。合并时若撞号，以先合入 beta 者保留，后者重编号并同步文件名、标题与交叉引用。自动更新通道（stable / beta）与连通性的决策记录是 [ADR-0004](0004-update-channels-and-connectivity.md)，不是 `0002`。

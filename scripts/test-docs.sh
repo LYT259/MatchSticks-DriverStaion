@@ -56,8 +56,9 @@ readme = "README.md"
 development = "docs/development.md"
 release_kit = "docs/release-kit.md"
 adr = "docs/decisions/0003-three-platform-validation.md"
+adr19 = "docs/decisions/0019-docs-only-validation-exemption.md"
 rule_docs = [development, release_kit, adr]
-public_docs = readmes + rule_docs
+public_docs = readmes + rule_docs + [adr19]
 
 for doc in public_docs:
     text = Path(doc).read_text(encoding="utf-8")
@@ -106,7 +107,6 @@ for doc in rule_docs:
     contains(doc, "scripts/test-*.sh")
     contains(doc, "同一 SHA")
     contains(doc, "完整 `DSCoreTests`")
-    contains(doc, "所有合入 `beta` 的改动")
     contains(doc, "当前 Latest Release")
     contains(doc, "<sparkle:channel>beta</sparkle:channel>")
     contains(doc, "明确授权")
@@ -127,6 +127,13 @@ contains(development, "[ADR-0005](decisions/0005-portable-dscore-validation.md)"
 contains(adr, "[ADR-0005](0005-portable-dscore-validation.md)")
 contains(development, "[ADR-0009](decisions/0009-release-format-and-doc-languages.md)")
 contains(release_kit, "[ADR-0009](decisions/0009-release-format-and-doc-languages.md)")
+contains(development, "[ADR-0019](decisions/0019-docs-only-validation-exemption.md)")
+contains(release_kit, "[ADR-0019](decisions/0019-docs-only-validation-exemption.md)")
+contains(adr, "[ADR-0019](0019-docs-only-validation-exemption.md)")
+for doc in [development, release_kit, adr19]:
+    contains(doc, "纯文档")
+    contains(doc, "scripts/test-docs.sh")
+    contains(doc, "stable")
 contains(development, "简体中文 / English")
 contains(release_kit, "简体中文 / English")
 # 可行性研究报告属内部文档：不得被跟踪，也不得被公开文档链接
@@ -239,6 +246,8 @@ if rule_files:
         contains(rule_file, "匿名")
         contains(rule_file, "镜像尚未部署")
         contains(rule_file, "生产自动更新可用性前提")
+        contains(rule_file, "ADR-0019")
+        contains(rule_file, "纯文档")
         tracked = subprocess.run(
             ["git", "ls-files", "--", rule_file], check=False, capture_output=True, text=True
         )

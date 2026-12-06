@@ -50,7 +50,7 @@ docs/                                  协议档案 / 发版操作单（release-
 
 - **平台**：macOS（本机）、Linux（优先配置的实体 SSH 主机）、Windows（GitHub Actions）；
 - **Linux 不可达时**：立即停止并询问「是否允许使用 GitHub 提供的 Linux 环境进行验证」，未获明确批准不得自动切云端。只有用户回答「允许」后，才可运行 GitHub `ubuntu-24.04` 的完整 `DSCoreTests`；结果必须标注为云端 fallback，不能冒充实体验证。批准方式：PR head 提交信息包含「允许使用 GitHub Linux 验证」，或在 `workflow_dispatch` 输入 `linux_approval=允许`；
-- **时机**：**所有合入 `beta` 的改动**之后——不论 `feat/`、`fix/`、`docs/` 等分支前缀，也不论代码 / 文档 / 测试 / CI 改动，没有豁免；stable 合并前（用户同意后在待合并的 beta 树上重新跑，不沿用旧结果）；
+- **时机**：**所有非纯文档改动合入 `beta`** 之后（凡涉及代码、非文档测试、构建/打包脚本或 CI 工作流）；**纯文档改动豁免**（[ADR-0019](decisions/0019-docs-only-validation-exemption.md)）：仅修改 `*.md`、`.gitignore` 或 `scripts/test-docs.sh` 的改动合入 `beta` 时不需要跑三平台全量验证，只需本机静音通过 `scripts/test-docs.sh`；`stable` 合并前仍须全量验证（用户同意后在待合并的 beta 树上重新跑，不沿用旧结果）；
 - **通过标准**：三端实际运行并全部通过才算通过；失败 / 未运行 / 跳过一律不算通过，任一端未通过不得继续（不得合 stable、不得发版）；
 - **执行范围**：Mac 自动发现并逐个执行全部 `scripts/test-*.sh`，覆盖完整 `DSCoreTests` 与 macOS App / UI / E2E；Linux / Windows 各自运行完整 `DSCoreTests`（`scripts/test-core.sh` / `.github/workflows/full-validation.yml`，不做抽样或过滤），不构建、不运行 Windows / Linux App。三端全过 ≠ Windows / Linux 上有可用 App；
 - **同一 SHA 预检**：任何平台测试开始前，要求工作树干净、当前分支已推送、本地 `HEAD` 与 `origin/<branch>` 一致；Mac 只在该树运行，Linux 只同步该树，Windows 只接受相同 `headSha` 的 run。不一致即失败，不复用其他 SHA 的结果；
@@ -59,7 +59,7 @@ docs/                                  协议档案 / 发版操作单（release-
 - **统一入口**：`scripts/validate-all.sh`（与三平台核心任务一同交付）；**脚本存在或能跑 ≠ 验证通过**，证据以实际运行输出（记入工程日志）为准；
 - **beta → stable 之后**：重新检查 GitHub 仓库 About（简介、homepage、topics）、README（中英两份）与 Release 正文模板是否仍与现状一致——平台支持范围、语言、更新通道、下载对照表任一变化都要同步。
 
-决策记录见 [ADR-0003](decisions/0003-three-platform-validation.md)；更新通道与连通性决策见 [ADR-0004](decisions/0004-update-channels-and-connectivity.md)；协议核心可移植性 ADR：[ADR-0005](decisions/0005-portable-dscore-validation.md)。
+决策记录见 [ADR-0003](decisions/0003-three-platform-validation.md) 与 [ADR-0019](decisions/0019-docs-only-validation-exemption.md)（纯文档免验修订）；更新通道与连通性决策见 [ADR-0004](decisions/0004-update-channels-and-connectivity.md)；协议核心可移植性 ADR：[ADR-0005](decisions/0005-portable-dscore-validation.md)。
 ## 路线图
 
 | 阶段 | 内容 | 状态 |
