@@ -48,7 +48,12 @@ pub fn stop_key_from_x11_keysym(keysym: u32) -> Option<i32> {
 
 /// XInput2 原始按键事件订阅在哪些设备上（`XISelectEvents` 的 deviceid；x11rb 0.13 没有这两个常量，取值出自 XInput2.h）：
 /// `XIAllDevices = 0` 是主设备 + 从设备，一次物理按键会各发一条；`XIAllMasterDevices = 1` 只有主设备。
-pub const X11_RAW_KEY_DEVICES: u16 = 0;
+///
+/// 只订阅主设备。实测（实体 Linux 主机的 Xvfb，XTEST 假按键，x11rb 与 xdotool 两种注入）：订阅 0 时 12 次按键收到
+/// 24 条（从设备一条、主设备一条，紧挨着到）；订阅 1 时恰好 12 条，keycode 相同。
+/// 已知限制（按 XInput2 的设备层级推断，未实测——Xvfb 上造不出这种事件源）：被客户端从主设备上摘下来的键盘
+/// （浮动从设备）没有主设备，这里收不到它的按键。
+pub const X11_RAW_KEY_DEVICES: u16 = 1;
 
 // MARK: keycode → 停机键（纯逻辑，三平台可测；X11 的事件循环只是它的数据来源与调用方）
 
@@ -57,14 +62,12 @@ pub const X11_RAW_KEY_DEVICES: u16 = 0;
 pub enum KeyLookup {
     /// 该 keycode 的任一层 keysym 是停机键
     StopKey(i32),
-    /// 已查过，不是停机键
+    /// 不是停机键（包括超出表范围的 keycode）
     NotStopKey,
-    /// 让调用方重载键盘映射再查一次
-    Reload,
 }
 
 /// 主键盘的 keycode → 停机键 表。数据来自核心协议的 `GetKeyboardMapping`（一次同步 IPC），
-/// 所以查表必须只查内存。
+/// 所以查表必须只查内存：换表只由 `MappingNotify` 触发。
 pub struct StopKeyTable {
     first: u8,
     per_keycode: usize,
@@ -85,28 +88,29 @@ impl StopKeyTable {
         Ok(Self { first, per_keycode, keysyms, cache: HashMap::new(), reloads: 0 })
     }
 
-    /// 该 keycode 的任一层 keysym 是停机键才返回它。
+    /// 该 keycode 的任一层 keysym 是停机键才返回它。所有结果都进缓存（包括「不是停机键」和「不在表的范围里」），
+    /// 留到下一次换表；keycode 只有一个字节，缓存最多 256 项。
     fn stop_key_in_table(&mut self, keycode: u8) -> Option<i32> {
         if let Some(found) = self.cache.get(&keycode) {
             return *found;
         }
-        let index = usize::from(keycode.checked_sub(self.first)?);
-        let layers = self.keysyms.get(index * self.per_keycode..(index + 1) * self.per_keycode)?;
-        let found = layers.iter().copied().find_map(stop_key_from_x11_keysym);
+        let index = keycode.checked_sub(self.first).map(usize::from);
+        let found = index
+            .and_then(|index| self.keysyms.get(index * self.per_keycode..(index + 1) * self.per_keycode))
+            .and_then(|layers| layers.iter().copied().find_map(stop_key_from_x11_keysym));
         self.cache.insert(keycode, found);
         found
     }
 
-    /// 查一个 keycode。
+    /// 查一个 keycode。只查内存，不触发任何 IPC。
     pub fn lookup(&mut self, keycode: u8) -> KeyLookup {
         match self.stop_key_in_table(keycode) {
             Some(key) => KeyLookup::StopKey(key),
-            // 查不到：让调用方重载键盘映射再试一次
-            None => KeyLookup::Reload,
+            None => KeyLookup::NotStopKey,
         }
     }
 
-    /// 换一张表（重新取 `GetKeyboardMapping` 的结果）。
+    /// 换一张表（重新取 `GetKeyboardMapping` 的结果）。只应在 `MappingNotify` 时调用。
     pub fn reload(&mut self, per_keycode: usize, keysyms: Vec<u32>) -> Result<(), &'static str> {
         let mut fresh = Self::new(self.first, per_keycode, keysyms)?;
         fresh.reloads = self.reloads + 1;
@@ -114,7 +118,7 @@ impl StopKeyTable {
         Ok(())
     }
 
-    /// 重载次数。事件循环里每敲一个普通键它都不该变。
+    /// 重载次数。普通按键敲多少次它都不该变。
     pub fn reloads(&self) -> usize {
         self.reloads
     }
@@ -539,7 +543,8 @@ mod platform {
         let (conn, screen) = x11rb::connect(None)?;
         let root = conn.setup().roots.get(screen).map(|setup| setup.root).ok_or("no default screen")?;
         conn.xinput_xi_query_version(2, 0)?.reply()?;
-        // root 窗口上被动接收原始按键：不抓键（XGrabKey 会吞键），不影响任何客户端
+        // root 窗口上被动接收原始按键：不抓键（XGrabKey 会吞键），不影响任何客户端。只订阅主设备（见
+        // X11_RAW_KEY_DEVICES 的实测记录）：XIAllDevices 会让同一次按键从从设备、主设备各报一次停机键。
         conn.xinput_xi_select_events(root, &[xinput::EventMask {
             deviceid: super::X11_RAW_KEY_DEVICES,
             mask: vec![xinput::XIEventMask::RAW_KEY_PRESS],
@@ -548,21 +553,18 @@ mod platform {
         readiness.publish(GLOBAL_STOP::READY);
         loop {
             match conn.wait_for_event()? {
+                // 查表只查内存。查不到（普通键、不在表里的 keycode）就丢弃：不在事件循环里做任何同步 IPC
                 Event::XinputRawKeyPress(key) => {
                     let keycode = u8::try_from(key.detail).unwrap_or(u8::MAX);
-                    match table.lookup(keycode) {
-                        KeyLookup::StopKey(stop_key) => readiness.report(stop_key),
-                        KeyLookup::Reload => {
-                            // 键盘映射变了（换键盘 / 改布局）：重新加载再试一次
-                            table.reload(keyboard_mapping(&conn)?)?;
-                            if let KeyLookup::StopKey(stop_key) = table.lookup(keycode) {
-                                readiness.report(stop_key);
-                            }
-                        }
-                        KeyLookup::NotStopKey => {}
+                    if let KeyLookup::StopKey(stop_key) = table.lookup(keycode) {
+                        readiness.report(stop_key);
                     }
                 }
-                Event::MappingNotify(_) => table.reload(keyboard_mapping(&conn)?)?,
+                // 键盘映射变了（换键盘 / 改布局）：只有这时才重新取一次 GetKeyboardMapping
+                Event::MappingNotify(_) => {
+                    let (per_keycode, keysyms) = keyboard_mapping(&conn)?;
+                    table.reload(per_keycode, keysyms)?;
+                }
                 Event::Error(error) => return Err(format!("X11 error event: {error:?}").into()),
                 _ => {}
             }
