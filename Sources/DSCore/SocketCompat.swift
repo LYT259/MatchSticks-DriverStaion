@@ -19,7 +19,8 @@ import WinSDK
 // - 非阻塞：POSIX fcntl(O_NONBLOCK)，Windows ioctlsocket(FIONBIO)；
 // - connect 等待：Darwin 用 select 写/异常集合（poll 在 macOS 上对 RST 不可靠，见 DSClient 注释），
 //   Linux 用 poll，Windows 用 WSAPoll（Winsock 的 select 在 windows-2025-vs2026 上对 connect 完成从不置位）；
-// - SIGPIPE：Linux 的 send 带 MSG_NOSIGNAL；Darwin/Windows 无此语义，行为保持不变；
+// - SIGPIPE：Linux 的 send 带 MSG_NOSIGNAL；Darwin 没有这个标志，创建套接字时设 SO_NOSIGPIPE
+//   （否则写到对端已关闭的套接字会以 SIGPIPE 杀死整个进程）；Windows 没有这个信号；
 // - 数字地址解析/格式化用纯 Swift，IPv4 文法与 inet_pton 一致（允许前导零、拒绝 >255）；
 //   主机名解析（DSClient 的 mDNS）经 resolveIPv4Hosts：Darwin / Linux 用 getaddrinfo，
 //   Windows 用宽字符版 GetAddrInfoW / FreeAddrInfoW（getaddrinfoA 是宏别名，WinSDK 模块不导入）；
@@ -175,7 +176,14 @@ public enum SocketCompat {
         let created = socket(AF_INET, type, 0)
         return created == SOCKET.max ? invalidHandle : handle(created)
         #else
-        return socket(AF_INET, type, 0)
+        let fd = socket(AF_INET, type, 0)
+        #if canImport(Darwin)
+        if fd >= 0 {
+            var one: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        }
+        #endif
+        return fd
         #endif
     }
 
@@ -207,6 +215,39 @@ public enum SocketCompat {
         let flags = fcntl(fd, F_GETFL, 0)
         guard flags >= 0 else { return false }
         return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0
+        #endif
+    }
+
+    /// setNonBlocking 的反面：accept 得到的套接字在 Linux / Windows 上会继承监听套接字的非阻塞，逐条恢复成阻塞
+    @discardableResult
+    public static func setBlocking(_ fd: Int32) -> Bool {
+        #if os(Windows)
+        var mode: UInt32 = 0
+        return ioctlsocket(socketHandle(fd), windowsFIONBIO, &mode) == 0
+        #else
+        let flags = fcntl(fd, F_GETFL, 0)
+        guard flags >= 0 else { return false }
+        return fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0
+        #endif
+    }
+
+    /// 等待套接字可读（监听套接字有连接待取，或已连接套接字有数据）。超时、被信号打断、出错都返回 false。
+    /// 监听循环用它做有界等待：不依赖 shutdown 去唤醒阻塞的 accept——macOS 上唤不醒。
+    public static func waitReadable(_ fd: Int32, timeoutMs: Int) -> Bool {
+        let waitMs = max(1, timeoutMs)
+        #if os(Windows)
+        // POLLRDNORM = 0x0100（winsock2.h）；用 WSAPoll 而不是 select 的原因见 waitForConnectOnce
+        var descriptor = WSAPOLLFD(fd: socketHandle(fd), events: Int16(0x0100), revents: 0)
+        return WSAPoll(&descriptor, 1, Int32(waitMs)) > 0
+        #elseif os(Linux)
+        var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        return poll(&descriptor, 1, Int32(waitMs)) > 0
+        #else
+        var readSet = fd_set()
+        bzero(&readSet, MemoryLayout<fd_set>.size)
+        __darwin_fd_set(fd, &readSet)
+        var wait = timeval(tv_sec: .init(waitMs / 1000), tv_usec: .init((waitMs % 1000) * 1000))
+        return select(fd + 1, &readSet, nil, nil, &wait) > 0
         #endif
     }
 

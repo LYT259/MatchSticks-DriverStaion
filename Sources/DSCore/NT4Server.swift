@@ -14,28 +14,54 @@ import Foundation
 //   - 二进制帧：msgpack 数组 [pubuid或topic_id, timestamp_us, type_id, value]（可拼接）
 //   - type_id：0 bool / 1 double / 2 int / 3 float / 4 string / 5 raw(protobuf)
 
+/// 套接字描述符的唯一持有者。对这个描述符的系统调用一律经 withSocket：标记关闭之后不再开始新的调用，
+/// close(2) 只等该描述符上进行中的调用返回才执行。号被系统分给别的套接字后，旧代码碰不到它。
 private final class CloseOnce: @unchecked Sendable {
     let fd: Int32
-    private let lock = NSLock()
+    private let condition = NSCondition()
     private var closed = false
+    private var inFlight = 0
+    private var released = false
+    /// stop() 等进行中调用返回的上限；超过就交给最后一个返回的调用去 close
+    private static let drainTimeout: TimeInterval = 0.5
 
     init(_ fd: Int32) { self.fd = fd }
 
-    func close() {
-        lock.lock()
-        if closed { lock.unlock(); return }
-        closed = true
-        lock.unlock()
-        SocketCompat.closeSocket(fd)
+    @discardableResult
+    func withSocket<T>(_ body: (Int32) -> T) -> T? {
+        condition.lock()
+        if closed || released { condition.unlock(); return nil }
+        inFlight += 1
+        condition.unlock()
+        let result = body(fd)
+        condition.lock()
+        inFlight -= 1
+        let releaseNow = closed && inFlight == 0 && !released
+        if releaseNow { released = true }
+        if closed && inFlight == 0 { condition.broadcast() }
+        condition.unlock()
+        if releaseNow { SocketCompat.closeSocket(fd) }
+        return result
     }
 
-    func shutdownAndClose() {
-        lock.lock()
-        if closed { lock.unlock(); return }
+    func close() { retire(shutdown: false) }
+
+    func shutdownAndClose() { retire(shutdown: true) }
+
+    private func retire(shutdown: Bool) {
+        condition.lock()
+        if closed { condition.unlock(); return }
         closed = true
-        SocketCompat.shutdownReadWrite(fd)
-        lock.unlock()
-        SocketCompat.closeSocket(fd)
+        condition.unlock()
+        // 先 shutdown：阻塞在 accept / recv / send 上的调用才会立刻返回，下面的等待才有界
+        if shutdown { SocketCompat.shutdownReadWrite(fd) }
+        condition.lock()
+        let deadline = Date().addingTimeInterval(Self.drainTimeout)
+        while inFlight > 0 && Date() < deadline { _ = condition.wait(until: deadline) }
+        let releaseNow = inFlight == 0 && !released
+        if releaseNow { released = true }
+        condition.unlock()
+        if releaseNow { SocketCompat.closeSocket(fd) }
     }
 }
 
@@ -50,6 +76,8 @@ public final class NT4Server: @unchecked Sendable {
 
     public static let defaultSubprotocol = "v4.1.networktables.first.wpi.edu"
     private static let wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    private static let acceptRetryDelay: TimeInterval = 0.02
+    private static let acceptPollIntervalMs = 200
 
     private let port: UInt16
     private let lock = NSLock()
@@ -76,7 +104,8 @@ public final class NT4Server: @unchecked Sendable {
 
     public var listeningEndpoint: (host: String, port: UInt16)? {
         lock.lock(); defer { lock.unlock() }
-        guard runningFlag, let listener, var address = SocketCompat.localAddress(listener.fd) else { return nil }
+        guard runningFlag, let listener,
+              var address = listener.withSocket({ SocketCompat.localAddress($0) }) ?? nil else { return nil }
         return (SocketCompat.ipString(of: &address), SocketCompat.port(of: address))
     }
 
@@ -157,14 +186,45 @@ public final class NT4Server: @unchecked Sendable {
         }
         onLog?(tr("NT4 server 监听 %@:%d", actualHost, actualPort))
 
+        // 监听套接字设为非阻塞，等待用 poll：stop() 之后循环最多再等一个周期就退出。
+        // 不能靠 shutdown 唤醒阻塞的 accept——macOS 上唤不醒，线程和监听套接字会一起留下来。
+        guard listener.withSocket({ SocketCompat.setNonBlocking($0) }) == true else {
+            lock.lock(); runningFlag = false; self.listener = nil; lock.unlock()
+            onLog?(tr("NT4 监听失败 :%d（errno %d）", port, Int(SocketCompat.lastError)))
+            listener.close()
+            return
+        }
+
+        var acceptFailures = 0
         while true {
             lock.lock()
             let active = runningFlag && generation == lifecycleGeneration && self.listener === listener
             lock.unlock()
             if !active { listener.close(); return }
-            let client = SocketCompat.acceptSocket(fd)
-            guard client >= 0 else { listener.close(); return }
+            guard listener.withSocket({ SocketCompat.waitReadable($0, timeoutMs: Self.acceptPollIntervalMs) }) == true else { continue }
+            var acceptError: Int32 = 0
+            let accepted = listener.withSocket { fd -> Int32 in
+                let client = SocketCompat.acceptSocket(fd)
+                if client < 0 { acceptError = SocketCompat.lastError }
+                return client
+            }
+            guard let accepted else { listener.close(); return }
+            guard accepted >= 0 else {
+                // accept 出错（描述符耗尽、连接被重置、被信号打断…）不拆监听：退避后继续等。
+                // 监听不会停在「已经关了、却还显示在运行」的状态；一段连续失败只记一条日志。
+                if SocketCompat.wouldBlock(acceptError) { continue }
+                acceptFailures += 1
+                if acceptFailures == 1 {
+                    onLog?(tr("NT4 accept 失败（errno %d），保留监听并重试", Int(acceptError)))
+                }
+                Thread.sleep(forTimeInterval: Self.acceptRetryDelay)
+                continue
+            }
+            acceptFailures = 0
+            let client = accepted
             let clientHandle = CloseOnce(client)
+            _ = clientHandle.withSocket { SocketCompat.setBlocking($0) }
+            _ = clientHandle.withSocket { SocketCompat.setReceiveTimeout($0, seconds: 1) }
             lock.lock()
             let acceptsClient = runningFlag && generation == lifecycleGeneration && self.listener === listener
             if acceptsClient {
@@ -176,7 +236,6 @@ public final class NT4Server: @unchecked Sendable {
                 listener.close()
                 return
             }
-            SocketCompat.setReceiveTimeout(client, seconds: 1)
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 self?.handleConnection(client, handle: clientHandle)
             }
@@ -184,7 +243,9 @@ public final class NT4Server: @unchecked Sendable {
     }
 
     private func handleConnection(_ fd: Int32, handle: CloseOnce) {
-        switch DirectInterface.bindAccepted(fd: fd) {
+        // 每一步都经句柄：stop() 关闭这条连接之后，本线程不会再碰同号的别的套接字
+        guard let bound = handle.withSocket({ DirectInterface.bindAccepted(fd: $0) }) else { return }
+        switch bound {
         case .bound, .noMatch:
             break
         case .failed(let code):
@@ -192,7 +253,7 @@ public final class NT4Server: @unchecked Sendable {
             removeClient(fd, handle: handle)
             return
         }
-        guard let request = Self.readHTTPHeader(fd),
+        guard let request = handle.withSocket({ Self.readHTTPHeader($0) }) ?? nil,
               let key = Self.headerValue(request, "Sec-WebSocket-Key"),
               request.lowercased().contains("upgrade: websocket") else {
             removeClient(fd, handle: handle)
@@ -204,11 +265,11 @@ public final class NT4Server: @unchecked Sendable {
             + "Sec-WebSocket-Accept: \(accept)\r\n"
             + "Sec-WebSocket-Protocol: \(Self.defaultSubprotocol)\r\n\r\n"
         let responseData = Data(response.utf8)
-        guard SocketCompat.sendData(fd, responseData) == responseData.count else {
+        guard let sent = handle.withSocket({ SocketCompat.sendData($0, responseData) }), sent == responseData.count else {
             removeClient(fd, handle: handle)
             return
         }
-        SocketCompat.setReceiveTimeout(fd, seconds: 1)
+        handle.withSocket { SocketCompat.setReceiveTimeout($0, seconds: 1) }
         lock.lock()
         // 101 响应发出之前，这个套接字上只能有 HTTP 字节：DS 侧 publish 不得抢先写 WebSocket 帧
         if let index = clients.firstIndex(where: { $0.sock == fd && $0.handle === handle }) {
@@ -227,7 +288,7 @@ public final class NT4Server: @unchecked Sendable {
             let connected = clients.contains { $0.sock == fd && $0.handle === handle }
             lock.unlock()
             if !active || !connected { removeClient(fd, handle: handle); return }
-            switch NT4Server.readFrame(fd, buffer: &pending) {
+            switch handle.withSocket({ NT4Server.readFrame($0, buffer: &pending) }) ?? .failed {
             case .idle:
                 continue
             case .failed:
@@ -235,14 +296,14 @@ public final class NT4Server: @unchecked Sendable {
                 return
             case .frame(let opcode, let payload):
                 switch opcode {
-                case 0x1: handleText(payload, from: fd)
-                case 0x2: handleBinary(payload, from: fd)
+                case 0x1: handleText(payload, from: fd, handle: handle)
+                case 0x2: handleBinary(payload, from: fd, handle: handle)
                 case 0x8:
-                    _ = Self.writeFrame(fd, opcode: 0x8, payload: Data())
+                    handle.withSocket { _ = Self.writeFrame($0, opcode: 0x8, payload: Data()) }
                     removeClient(fd, handle: handle)
                     return
                 case 0x9:
-                    _ = Self.writeFrame(fd, opcode: 0xA, payload: payload)
+                    handle.withSocket { _ = Self.writeFrame($0, opcode: 0xA, payload: payload) }
                 default:
                     break
                 }
@@ -255,12 +316,13 @@ public final class NT4Server: @unchecked Sendable {
         let matches = clients.contains { $0.sock == fd && $0.handle === handle }
         clients.removeAll { $0.sock == fd && $0.handle === handle }
         lock.unlock()
-        if matches { handle.close() }
+        // shutdown 同时叫停别处正阻塞在这条连接上的 send
+        if matches { handle.shutdownAndClose() }
     }
 
     // MARK: 文本（publish / subscribe）
 
-    private func handleText(_ payload: Data, from fd: Int32) {
+    private func handleText(_ payload: Data, from fd: Int32, handle: CloseOnce) {
         guard let array = (try? JSONSerialization.jsonObject(with: payload)) as? [[String: Any]] else { return }
         for event in array {
             guard let method = event["method"] as? String else { continue }
@@ -271,16 +333,16 @@ public final class NT4Server: @unchecked Sendable {
                 let pubuid = NT4Server.asInt64(params["pubuid"] as Any)   // 缺省 nil → 0（显式 Any，免隐式提升警告）
                 let type = params["type"] as? String ?? "raw"
                 let id = assignTopic(name: name, type: type)
-                registerPublisher(fd: fd, pubuid: pubuid, name: name, type: type, topicID: id)
-                sendAnnounce(name: name, id: id, type: type, pubuid: pubuid, to: [fd])
+                registerPublisher(fd: fd, handle: handle, pubuid: pubuid, name: name, type: type, topicID: id)
+                sendAnnounce(name: name, id: id, type: type, pubuid: pubuid, to: [handle])
             case "subscribe":
                 let prefixes = params["topics"] as? [String] ?? []
-                setSubscriptions(fd: fd, prefixes: prefixes)
+                setSubscriptions(fd: fd, handle: handle, prefixes: prefixes)
                 lock.lock()
                 let existing = topics
                 lock.unlock()
                 for (name, info) in existing where prefixes.contains(where: { name.hasPrefix($0) }) {
-                    sendAnnounce(name: name, id: info.id, type: info.type, pubuid: nil, to: [fd])
+                    sendAnnounce(name: name, id: info.id, type: info.type, pubuid: nil, to: [handle])
                 }
             default:
                 break
@@ -290,7 +352,7 @@ public final class NT4Server: @unchecked Sendable {
 
     // MARK: 二进制（值集）
 
-    private func handleBinary(_ payload: Data, from fd: Int32) {
+    private func handleBinary(_ payload: Data, from fd: Int32, handle: CloseOnce) {
         guard let array = (try? MsgPack.unpackAll(payload)) as? [[Any]] else { return }
         for record in array where record.count == 4 {
             let pubuid = NT4Server.asInt64(record[0])
@@ -298,12 +360,12 @@ public final class NT4Server: @unchecked Sendable {
             let typeID = Int(NT4Server.asInt64(record[2]))
             let value = record[3]
             lock.lock()
-            let topic = clients.first { $0.sock == fd }?.publishers[pubuid]
+            let topic = clients.first { $0.sock == fd && $0.handle === handle }?.publishers[pubuid]
             lock.unlock()
             guard let (name, _, topicID) = topic else { continue }     // 发布方声明的类型串此处不使用
             let ntValue = Self.ntValue(typeID: Int(typeID), raw: value)
             onValue?(name, ntValue)
-            forward(name: name, topicID: topicID, ts: ts, value: value, excluding: fd)
+            forward(name: name, topicID: topicID, ts: ts, value: value, excluding: fd, handle: handle)
         }
     }
 
@@ -313,9 +375,9 @@ public final class NT4Server: @unchecked Sendable {
     public func publish(name: String, type: String) -> UInt32 {
         lock.lock()
         let id = assignTopicLocked(name: name, type: type)
-        let clientSocks = clients.filter(\.ready).map(\.sock)
+        let ready = clients.filter(\.ready).map(\.handle)
         lock.unlock()
-        sendAnnounce(name: name, id: id, type: type, pubuid: nil, to: clientSocks)
+        sendAnnounce(name: name, id: id, type: type, pubuid: nil, to: ready)
         return id
     }
 
@@ -325,12 +387,12 @@ public final class NT4Server: @unchecked Sendable {
         let typeID = Self.typeID(for: value)
         let tsUs = Int64(timestampMs ?? Int64(Date().timeIntervalSince1970 * 1000)) * 1000
         let frame = Self.encodeFrame(opcode: 0x2, payload: MsgPack.pack([Int(id), Int(tsUs), typeID, NT4Server.ntPackable(value)] as [Any]))
-        let targets = clients.compactMap { client -> Int32? in
-            client.subscriptions.contains(where: { name.hasPrefix($0) }) ? client.sock : nil
+        let targets = clients.compactMap { client -> CloseOnce? in
+            client.subscriptions.contains(where: { name.hasPrefix($0) }) ? client.handle : nil
         }
         lock.unlock()
-        for sock in targets {
-            _ = SocketCompat.sendData(sock, frame)
+        for handle in targets {
+            handle.withSocket { _ = SocketCompat.sendData($0, frame) }
         }
     }
 
@@ -349,41 +411,41 @@ public final class NT4Server: @unchecked Sendable {
         return id
     }
 
-    private func registerPublisher(fd: Int32, pubuid: Int64, name: String, type: String, topicID: UInt32) {
+    private func registerPublisher(fd: Int32, handle: CloseOnce, pubuid: Int64, name: String, type: String, topicID: UInt32) {
         lock.lock(); defer { lock.unlock() }
-        if let index = clients.firstIndex(where: { $0.sock == fd }) {
+        if let index = clients.firstIndex(where: { $0.sock == fd && $0.handle === handle }) {
             clients[index].publishers[pubuid] = (name, type, topicID)
         }
     }
 
-    private func setSubscriptions(fd: Int32, prefixes: [String]) {
+    private func setSubscriptions(fd: Int32, handle: CloseOnce, prefixes: [String]) {
         lock.lock(); defer { lock.unlock() }
-        if let index = clients.firstIndex(where: { $0.sock == fd }) {
+        if let index = clients.firstIndex(where: { $0.sock == fd && $0.handle === handle }) {
             clients[index].subscriptions = prefixes
         }
     }
 
-    private func sendAnnounce(name: String, id: UInt32, type: String, pubuid: Int64?, to targets: [Int32]) {
+    private func sendAnnounce(name: String, id: UInt32, type: String, pubuid: Int64?, to targets: [CloseOnce]) {
         var params: [String: Any] = ["name": name, "id": Int(id), "type": type, "properties": [String: Any]()]
         if let pubuid { params["pubuid"] = pubuid }
         let msg: [[String: Any]] = [["method": "announce", "params": params]]
         guard let data = try? JSONSerialization.data(withJSONObject: msg) else { return }
         let frame = Self.encodeFrame(opcode: 0x1, payload: data)
-        for sock in targets {
-            _ = SocketCompat.sendData(sock, frame)
+        for handle in targets {
+            handle.withSocket { _ = SocketCompat.sendData($0, frame) }
         }
     }
 
-    private func forward(name: String, topicID: UInt32, ts: Int64, value: Any, excluding fd: Int32) {
+    private func forward(name: String, topicID: UInt32, ts: Int64, value: Any, excluding fd: Int32, handle: CloseOnce) {
         lock.lock()
-        let targets = clients.compactMap { client -> Int32? in
-            (client.sock != fd && client.subscriptions.contains(where: { name.hasPrefix($0) })) ? client.sock : nil
+        let targets = clients.compactMap { client -> CloseOnce? in
+            (client.sock != fd && client.handle !== handle && client.subscriptions.contains(where: { name.hasPrefix($0) })) ? client.handle : nil
         }
         lock.unlock()
         guard !targets.isEmpty else { return }
         let frame = Self.encodeFrame(opcode: 0x2, payload: MsgPack.pack([Int(topicID), Int(ts), value] as [Any]))
-        for sock in targets {
-            _ = SocketCompat.sendData(sock, frame)
+        for target in targets {
+            target.withSocket { _ = SocketCompat.sendData($0, frame) }
         }
     }
 

@@ -358,3 +358,167 @@ func nt4LifecycleHardeningTests() {
         if client >= 0 { SocketCompat.closeSocket(client) }
     }
 }
+
+#if !os(Windows)
+// glibc 把 RLIMIT_NOFILE 导入成枚举、把参数类型导入成 Int32，两边要显式转一次；Darwin 直接用常量
+private func nt4DescriptorLimit(_ limit: inout rlimit) -> Bool {
+    #if canImport(Glibc)
+    return getrlimit(__rlimit_resource_t(RLIMIT_NOFILE.rawValue), &limit) == 0
+    #else
+    return getrlimit(RLIMIT_NOFILE, &limit) == 0
+    #endif
+}
+
+private func nt4SetDescriptorLimit(_ limit: inout rlimit) -> Bool {
+    #if canImport(Glibc)
+    return setrlimit(__rlimit_resource_t(RLIMIT_NOFILE.rawValue), &limit) == 0
+    #else
+    return setrlimit(RLIMIT_NOFILE, &limit) == 0
+    #endif
+}
+
+/// 本进程当前打开的套接字描述符集合。只认 SO_TYPE 可读的描述符：进程里别的子系统会短暂打开
+/// 非套接字描述符（诊断时见到过），数「全部描述符」会偶发对不上。
+private func nt4OpenSocketDescriptors() -> Set<Int> {
+    var limit = rlimit()
+    _ = nt4DescriptorLimit(&limit)
+    let cap = max(Int(min(limit.rlim_cur, rlim_t(8192))), 256)
+    var sockets = Set<Int>()
+    for fd in 0..<cap {
+        var type: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        if fcntl(Int32(fd), F_GETFD) >= 0 && getsockopt(Int32(fd), SOL_SOCKET, SO_TYPE, &type, &length) == 0 {
+            sockets.insert(fd)
+        }
+    }
+    return sockets
+}
+
+/// 本进程当前打开的描述符个数（fd 从小号分配，扫到软上限或 8192 为止）
+private func nt4OpenDescriptorCount() -> Int {
+    var limit = rlimit()
+    let known = nt4DescriptorLimit(&limit)
+    let cap = known ? max(Int(min(limit.rlim_cur, rlim_t(8192))), 256) : 1024
+    var count = 0
+    for fd in 0..<cap where fcntl(Int32(fd), F_GETFD) >= 0 { count += 1 }
+    return count
+}
+
+/// 把描述符软上限压到「当前已用」：此后任何新描述符都拿不到（accept 报 EMFILE）。
+/// 返回恢复函数；这个环境不允许降上限时返回 nil。
+private func nt4SqueezeDescriptors() -> (() -> Void)? {
+    var limit = rlimit()
+    guard nt4DescriptorLimit(&limit) else { return nil }
+    let original = limit
+    let used = nt4OpenDescriptorCount()
+    guard used > 0, limit.rlim_cur > rlim_t(used) else { return nil }
+    limit.rlim_cur = rlim_t(used)
+    guard nt4SetDescriptorLimit(&limit) else { return nil }
+    return {
+        var restored = original
+        _ = nt4SetDescriptorLimit(&restored)
+    }
+}
+#endif
+
+func nt4DescriptorOwnershipTests() {
+    // 让 accept 因描述符耗尽而失败：监听要活下来、记一条日志，描述符恢复后照常服务
+    #if !os(Windows)
+    let starvedServer = NT4Server(port: 0)
+    var starvedLogs: [String] = []
+    let starvedLogLock = NSLock()
+    starvedServer.onLog = { line in starvedLogLock.lock(); starvedLogs.append(line); starvedLogLock.unlock() }
+    starvedServer.start(loopbackOnly: true)
+    guard let starvedEndpoint = nt4ListeningEndpoint(starvedServer),
+          var starvedTarget = SocketCompat.address("127.0.0.1", port: starvedEndpoint.port) else {
+        check(false, "NT4 accept-failure fixture actually starts")
+        return
+    }
+    let starvedClient = SocketCompat.tcpSocket()
+    check(starvedClient >= 0, "NT4 accept-failure fixture creates its client socket")
+    if let restore = nt4SqueezeDescriptors() {
+        check(SocketCompat.connectSocket(starvedClient, &starvedTarget) == 0,
+              "NT4 accept-failure fixture reaches the listener while no descriptor is free")
+        Thread.sleep(forTimeInterval: 0.5)
+        check(starvedServer.isRunning && starvedServer.listeningEndpoint != nil,
+              "NT4 listener keeps running while accept fails for lack of descriptors")
+        check(starvedLogs.contains { $0.contains("NT4") && $0.contains("errno") },
+              "NT4 listener reports the accept failure instead of tearing itself down")
+        restore()
+        // macOS 在描述符耗尽时会丢弃排队中的那条连接，所以用一条新连接验证恢复
+        SocketCompat.closeSocket(starvedClient)
+        if let client = nt4TestUpgradedClient(starvedServer, label: "NT4 recovered listener fixture") {
+            SocketCompat.closeSocket(client.sock)
+        }
+    } else {
+        check(false, "NT4 accept-failure fixture can lower the descriptor limit")
+        SocketCompat.closeSocket(starvedClient)
+    }
+    starvedServer.stop()
+
+    let stoppedBaseline = nt4OpenSocketDescriptors()
+    #endif
+    let blockedServer = NT4Server(port: 0)
+    blockedServer.start(loopbackOnly: true)
+    if let client = nt4TestUpgradedClient(blockedServer, label: "NT4 in-flight stop fixture") {
+        Thread.sleep(forTimeInterval: 0.3)      // 服务器读线程此刻阻塞在 recv 上
+        let started = Date()
+        blockedServer.stop()
+        let elapsed = Date().timeIntervalSince(started)
+        check(elapsed < 0.8, "NT4 stop() returns promptly while a read is in flight (took \(elapsed)s)")
+        #if !os(Windows)
+        let leftover = nt4OpenSocketDescriptors().subtracting(stoppedBaseline).subtracting([Int(client.sock)])
+        check(leftover.isEmpty, "NT4 stop() released its listener and client sockets (leftover \(leftover.sorted()))")
+        #endif
+        SocketCompat.closeSocket(client.sock)
+    }
+    blockedServer.stop()
+    #if !os(Windows)
+    let stoppedLeftover = nt4OpenSocketDescriptors().subtracting(stoppedBaseline)
+    check(stoppedLeftover.isEmpty, "NT4 stop() leaves no socket behind (leftover \(stoppedLeftover.sorted()))")
+    #endif
+
+    // 发布与关闭并发：发送只经句柄，关闭之后的写入不会落到被复用的描述符上，也不漏描述符
+    let stressServer = NT4Server(port: 0)
+    stressServer.publish(name: "/Dscomm/Control/ControlData", type: "proto:mrc.proto.ProtobufControlData")
+    let stressSubscribed = Data("[{\"method\":\"subscribe\",\"params\":{\"topics\":[\"/Dscomm/Control/\"],\"subuid\":7,\"options\":{\"prefix\":true,\"all\":true}}}]".utf8)
+    var stressFailures = 0
+    for _ in 0..<30 {
+        stressServer.start(loopbackOnly: true)
+        guard let endpoint = nt4ListeningEndpoint(stressServer) else { stressFailures += 1; break }
+        guard let client = nt4TestUpgradedClient(stressServer, label: "NT4 stop-race fixture") else { stressFailures += 1; break }
+        nt4TestSendFrame(client.sock, payload: stressSubscribed)
+        Thread.sleep(forTimeInterval: 0.02)
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            for _ in 0..<3000 {
+                stressServer.set(name: "/Dscomm/Control/ControlData", .raw(Data(repeating: 0x5A, count: 512)))
+                stressServer.publish(name: "/Dscomm/Control/ControlData", type: "proto:mrc.proto.ProtobufControlData")
+            }
+            group.leave()
+        }
+        Thread.sleep(forTimeInterval: 0.02)
+        stressServer.stop()
+        group.wait()
+        SocketCompat.closeSocket(client.sock)
+    }
+    check(stressFailures == 0, "NT4 stop-race fixture completed every round (\(stressFailures) failed)")
+    check(!stressServer.isRunning && stressServer.connectionCount == 0,
+          "NT4 server is fully stopped after publishes raced with stop")
+    #if !os(Windows)
+    let stressLeftover = nt4OpenSocketDescriptors().subtracting(stoppedBaseline)
+    check(stressLeftover.isEmpty,
+          "NT4 publishes racing with stop leave no socket behind (leftover \(stressLeftover.sorted()))")
+    #endif
+    stressServer.start(loopbackOnly: true)
+    if let endpoint = nt4ListeningEndpoint(stressServer) {
+        let client = nt4TestConnect("127.0.0.1", port: endpoint.port)
+        let upgraded = client >= 0 ? nt4TestHandshake(client, host: "127.0.0.1", port: endpoint.port) : false
+        check(upgraded, "NT4 server still serves a client after the stop race")
+        if client >= 0 { SocketCompat.closeSocket(client) }
+    } else {
+        check(false, "NT4 server restarts after the stop race")
+    }
+    stressServer.stop()
+}
