@@ -1,71 +1,107 @@
 import SwiftUI
 import DSCore
 
-/// FIRST Driver Station 主界面各读数的取值与格式（纯函数，便于单测）。
+/// FIRST Driver Station 各读数的取值与格式（纯函数，便于单测）。
+///
+/// 文字一律用官方文案表里的写法：模式名是 TeleOperated / Autonomous / Utility，
+/// 状态卡两行，例如 No Radio + Connection。
 enum FIRSTDSReadout {
-    /// 状态框的两行：第一行模式名，第二行 Enabled / Disabled / E-Stopped（官方写法）。
-    static func stateLines(mode: NIMode, enabled: Bool, estop: Bool) -> (mode: String, state: String) {
-        let name: String
+    // MARK: 状态卡
+
+    /// 状态卡显示的是哪一种局面。先后顺序即优先级：急停最高，其次看门狗、欠压、链路、程序。
+    enum Condition: Equatable {
+        case emergencyStopped, robotEStopped, watchdog, brownedOut
+        case noRadio, noRobot, noCommunication, udpError, noRobotCode, waitingForRobotCode
+        case running(NIMode, enabled: Bool)
+    }
+
+    /// 未连接时：路由器通但机器人不应答是 No Robot，路由器不通是 No Radio。
+    static func condition(estop: Bool, remoteEstop: Bool, watchdogHealthy: Bool, brownout: Bool,
+                          connected: Bool, radioReachable: Bool,
+                          hasCode: Bool, codeStarting: Bool, enabled: Bool, robotEnabled: Bool,
+                          mode: NIMode) -> Condition {
+        if estop { return .emergencyStopped }
+        if remoteEstop { return .robotEStopped }
+        if !watchdogHealthy { return .watchdog }
+        if brownout { return .brownedOut }
+        if !connected { return radioReachable ? .noRobot : .noRadio }
+        if !hasCode { return codeStarting ? .waitingForRobotCode : .noRobotCode }
+        return .running(mode, enabled: enabled && robotEnabled)
+    }
+
+    /// 状态卡的两行。
+    static func stateLines(for condition: Condition) -> (mode: String, state: String) {
+        switch condition {
+        case .emergencyStopped: return ("Emergency", "Stopped")
+        case .robotEStopped: return ("Robot", "E-Stopped")
+        case .watchdog: return ("Watchdog", "Not Fed")
+        case .brownedOut: return ("Browned Out", "")
+        case .noRadio: return ("No Radio", "Connection")
+        case .noRobot: return ("No Robot", "Connection")
+        case .noCommunication: return ("No Robot", "Communication")
+        case .udpError: return ("UDP Error", "")
+        case .noRobotCode: return ("No Robot Code", "")
+        case .waitingForRobotCode: return ("Waiting For", "Robot Code")
+        case .running(let mode, let enabled): return (modeName(mode), enabled ? "Enabled" : "Disabled")
+        }
+    }
+
+    /// 模式名的官方写法：Utility 就是 NI 的 Test 模式。
+    static func modeName(_ mode: NIMode) -> String {
         switch mode {
-        case .teleoperated: name = "Teleoperated"
-        case .autonomous: name = "Autonomous"
-        case .test: name = "Test"
+        case .teleoperated: return "TeleOperated"
+        case .autonomous: return "Autonomous"
+        case .test: return "Utility"
         }
-        let state = estop ? "E-Stopped" : (enabled ? "Enabled" : "Disabled")
-        return (name, state)
     }
 
-    /// 计时器的三位数：练习赛进行中是当前阶段剩余秒数；否则已使能时是已使能秒数；都没有是 000。
-    static func timerDigits(practiceRemaining: TimeInterval?, enabledElapsed: TimeInterval?) -> String {
+    // MARK: 计时器与电压
+
+    /// 计时器：分:秒。练习赛进行中是当前阶段剩余时间；否则已使能时是已使能时间；都没有是 0:00。
+    static func timerText(practiceRemaining: TimeInterval?, enabledElapsed: TimeInterval?) -> String {
+        let seconds: TimeInterval
         if let remaining = practiceRemaining {
-            return String(format: "%03d", Int(remaining.rounded(.up)))
+            seconds = remaining.rounded(.up)
+        } else if let elapsed = enabledElapsed {
+            seconds = elapsed.rounded(.down)
+        } else {
+            seconds = 0
         }
-        if let elapsed = enabledElapsed {
-            return String(format: "%03d", Int(elapsed.rounded(.down)))
-        }
-        return "000"
+        let total = max(0, Int(seconds.isFinite ? seconds : 0))
+        return "\(total / 60):\(String(format: "%02d", total % 60))"
     }
 
-    /// 电压：xx.xxV；未连接显示破折号。
+    /// 电压：两位小数加 V，数字占六格（不足时前面补一个空格，官方未连接时显示「 0.00V」）。
     static func voltage(_ volts: Float?, connected: Bool) -> String {
-        guard connected, let volts, volts.isFinite else { return "— V" }
-        return String(format: "%.2fV", Double(volts))
+        guard connected, let volts, volts.isFinite else { return " 0.00V" }
+        return String(format: "%6.2fV", Double(volts))
     }
 
-    /// 下拉框里一个 OpMode 的文字：「<颜色名>: <名字>」，和官方一致。
-    static func opModeLabel(_ op: MRCOpModeInfo) -> String {
-        "\(colorName(argb: op.textColor)): \(op.name)"
+    /// Reporting 页的 CAN 行：每路总线一位；NI 协议只报一路，其余记「-」。
+    static func canLines(bus0: Float?) -> [String] {
+        let first = bus0.map { String(Int($0.rounded())) } ?? "-"
+        return ["CAN: 0: \(first)   1: -   2: -", "      3: -   4: -"]
     }
 
-    /// 官方用的命名颜色表（名字 → ARGB）。OpMode 自带的文字色归到最近的一个。
-    static let namedColors: [(name: String, argb: UInt32)] = [
-        ("Red", 0xFFFF0000), ("Green", 0xFF00FF00), ("Blue", 0xFF0000FF), ("Cyan", 0xFF00FFFF),
-        ("Lime", 0xFF32CD32), ("Yellow", 0xFFFFFF00), ("Purple", 0xFF800080), ("Orange", 0xFFFFA500),
-        ("Dark Green", 0xFF008000),
-        ("Magenta", 0xFFFF00FF), ("White", 0xFFFFFFFF), ("Black", 0xFF000000), ("Gray", 0xFF808080),
-        ("Pink", 0xFFFFC0CB), ("Brown", 0xFFA52A2A), ("Olive", 0xFF808000), ("Navy", 0xFF000080),
-        ("Teal", 0xFF008080), ("Maroon", 0xFF800000), ("Silver", 0xFFC0C0C0), ("Gold", 0xFFFFD700),
-    ]
-
-    static func colorName(argb: UInt32) -> String {
-        nearestNamedColor(argb: argb).name
+    /// Reporting 页的 DS 两行：本机电池、CPU、内存。
+    static func dsLines(batteryPercent: Int?, cpuPercent: Double?, memoryUsedPercent: Double?) -> [String] {
+        let battery = batteryPercent.map { "\($0)%" } ?? "N/A"
+        let cpu = cpuPercent.map { "\(Int($0.rounded()))%" } ?? "N/A"
+        let memory = memoryUsedPercent.map { "\(Int($0.rounded()))%" } ?? "N/A"
+        return ["DS:  BATT: \(battery) CPU: \(cpu)", "     MEM: \(memory)"]
     }
 
+    /// 本机内存占用百分比。
+    static func memoryUsedPercent(totalBytes: UInt64?, usedBytes: UInt64?) -> Double? {
+        guard let totalBytes, let usedBytes, totalBytes > 0 else { return nil }
+        return Double(usedBytes) / Double(totalBytes) * 100
+    }
+
+    // MARK: 下拉框与坐标轴
+
+    /// OpMode 的文字色：取它自带的颜色。
     static func color(argb: UInt32) -> Color {
-        Color(sRGBHex: nearestNamedColor(argb: argb).argb & 0xFFFFFF)
-    }
-
-    private static func nearestNamedColor(argb: UInt32) -> (name: String, argb: UInt32) {
-        let r = Double((argb >> 16) & 0xFF), g = Double((argb >> 8) & 0xFF), b = Double(argb & 0xFF)
-        return namedColors.min { lhs, rhs in
-            func distance(_ entry: (name: String, argb: UInt32)) -> Double {
-                let dr = Double((entry.argb >> 16) & 0xFF) - r
-                let dg = Double((entry.argb >> 8) & 0xFF) - g
-                let db = Double(entry.argb & 0xFF) - b
-                return dr * dr + dg * dg + db * db
-            }
-            return distance(lhs) < distance(rhs)
-        } ?? ("White", 0xFFFFFFFF)
+        Color(sRGBHex: argb & 0xFFFFFF)
     }
 
     /// 联盟站位的官方写法：Red 1 … Blue 3。

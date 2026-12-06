@@ -6,9 +6,10 @@ import DSCore
 //
 // 覆盖：① 窗口声明守卫（标准标题栏、原生红绿灯位置、宽默认尺寸、可调窗口）；
 // ② 主窗口工具区入口位置（trailing 工具区，不压侧栏分割线）；
-// ③ 宽横向驾驶台真实渲染几何（安全控件同一横带、延伸至右缘）；
-// ④ 窗口切换决策与永不无窗保证（纯状态 + 真实 NSWindow 应用层 + 真实 willClose 事件）；
-// ⑤ 机器人刷新反馈（真模型动作 + 旋转状态可结束/可再次触发/拒绝不空转）。
+// ③ 两套官方界面的真实 @2x 渲染（FRC Driver Station / FIRST Driver Station 按各自截图取色，宽屏与窄屏）；
+// ④ 标题栏急停 / 复位急停（真实按钮、锁存后宽度不变、第二下不解除急停）；
+// ⑤ 窗口切换决策与永不无窗保证（纯状态 + 真实 NSWindow 应用层 + 真实 willClose 事件）；
+// ⑥ 机器人刷新反馈（真模型动作 + 旋转状态可结束/可再次触发/拒绝不空转）。
 
 @MainActor
 func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
@@ -40,8 +41,8 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
     check(miniSource.contains("struct MiniEnableGateNotice") &&
               miniSource.contains(".fixedSize(horizontal: false, vertical: true)") &&
               miniSource.contains("var openPermissions: () -> Void = {}") &&
-              miniSource.contains(".help(model.enableActionExplanation)"),
-          "the shared Mini controls provide full-length gate guidance and a permission-help action")
+              miniSource.contains("Button(tr(\"权限与帮助\"), action: openPermissions)"),
+          "the shared Mini gate notice provides full-length guidance and a permission-help action")
 
     let styleSuiteName = TestSettingsSuite.register("org.ghfrc.driverstation.test.uitests.mini-style")
     let styleDefaults = UserDefaults(suiteName: styleSuiteName)!
@@ -74,19 +75,23 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
           "Settings no longer shows the retired NI Classic / FIRST Modern names")
 
     let niSource = source("Sources/MatchSticksDriverStaion/Views/MiniNIClassicView.swift")
-    check(niSource.components(separatedBy: "MiniEnableGateNotice(model: model").count == 3 &&
-              niSource.contains("MiniSafetyControls(model: model)"),
-          "both the full and compact NI Mini layouts show the gate explanation without one-line truncation")
-    let firstSource = source("Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSMainPage.swift")
-        + source("Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDriverStationView.swift")
-    let niImplementation = niSource + miniSource
-    let firstImplementation = firstSource + miniSource
-    check(["macStatus.batteryPercent", "macStatus.systemCPUPercent", "enabledElapsed",
-           "robotStatus", "joystickSlots", "alliance"].allSatisfy(niImplementation.contains),
-          "the FRC Driver Station reference exposes real Team/status lights/enabled time/PC metrics and Alliance")
+    check(niSource.contains("MiniEnableGateNotice(model: model, openPermissions: openPermissions)"),
+          "the FRC Driver Station messages panel shows the gate explanation without one-line truncation")
+    // 官方界面里没有鼠标急停键：两套界面都不在内容区放，急停在标题栏（见 miniEStopControlTests）。
+    check(!niSource.contains("triggerEstop") && !niSource.contains("resetEstop"),
+          "the FRC Driver Station content area adds no E-Stop control that the official page does not have")
+    var firstImplementation = miniSource
+    for file in ["FIRSTDSMainPage", "FIRSTDriverStationView", "FIRSTDSReportingPage", "FIRSTDSLogPage"] {
+        firstImplementation += source("Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/\(file).swift")
+    }
+    check(["macStatus.batteryPercent", "macStatus.systemCPUPercent", "enabledElapsed", "livePracticeDisplay",
+           "robotStatus", "joystickSlots", "model.alliance", "model.teamNumber", "commConnected",
+           "errorMessages", "dsEvents"].allSatisfy(niSource.contains),
+          "the FRC Driver Station reference exposes real Team/status lights/enabled time/PC metrics, Alliance and messages")
     check(["batteryHistory", "Canvas", "model.mode", "model.alliance", "model.teamNumber",
-           "model.commState", "model.joystickSlots"].allSatisfy(firstImplementation.contains),
-          "the FIRST Driver Station reference exposes real mode, Alliance, Team/IP, link lights and live battery history")
+           "commState", "model.joystickSlots", "errorMessages", "stdoutLines", "can.utilizationPercent",
+           "versionEntries", "macCPUHistory"].allSatisfy(firstImplementation.contains),
+          "the FIRST Driver Station reference exposes real mode, Alliance, Team/IP, link lights, chart and report data")
 
     // ===== ① 窗口声明：标准标题栏（原生 standardWindowButton 位置与行为，无自绘背景）=====
     let miniScene = String(appSource.slice(from: "Window(\"Mini Driver Station\"", to: "struct RootView"))
@@ -131,10 +136,13 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
     check(!miniSource.contains("openMini: {}"),
           "MiniView never overwrites the shared flow binding with an empty mini opener")
 
-    // ===== ④ 真实渲染几何：宽横向布局 =====
+    // ===== ④ 真实渲染：两套官方界面按各自截图取色 =====
     miniDriverStationRenderTests(check)
     miniReferenceStyleRenderTests(check)
     miniNarrowReferenceStyleRenderTests(check)
+
+    // ===== ④b 标题栏的急停 / 复位急停 =====
+    miniEStopControlTests(check)
 
     // ===== ⑤ 窗口切换决策（纯状态，可注入）=====
     miniDriverStationWindowFlowTests(check)
@@ -150,127 +158,113 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
     miniDriverStationRefreshTests(check)
 }
 
-// MARK: - 渲染几何（真实 ImageRenderer 位图采样）
+// MARK: - 渲染（真实离屏窗口 @2x 取图）
 //
-// 直接渲染布局内核 MiniConsoleBar（不含 @ObservedObject 语言壳——那会让
-// ImageRenderer 整块退化为占位图，见 2026-11-23 排查）。
+// 直接渲染布局内核 MiniConsoleBar（不含 @ObservedObject 语言壳——那会让 ImageRenderer
+// 整块退化为占位图）。两套界面里都有 TimelineView，ImageRenderer 渲染不出来，所以用离屏窗口取图。
+
+/// FRC Driver Station 风格不随窗口宽度变化的五个区块：图标栏、模式清单、中间卡、队伍列、右侧标签栏。
+/// `connected`：连上机器人后 Communications 灯转绿，消息面板里不再有没连接时的 44004。
+@MainActor
+private func checkFRCDriverStationFixedAreas(_ p: PixelPage, check: @MainActor (@autoclosure () -> Bool, String) -> Void,
+                                             width: CGFloat, connected: Bool = false) {
+    // 取样点都落在纯色底上：图标栏取 (6,100) 而不是图标所在的 (16,100)，指示条在竖条正中 x 34…37。
+    check(p.near(6, 100, 0x393939) && p.near(35.5, 25, 0x01D3FF),
+          "the FRC Driver Station rail is the official gray with the cyan Operation indicator")
+    // 图标栏：标签从 y 6 到 192，上下各两道边线；行高 36 / 37 / 37 / 36 / 36，行间 1pt 暗边。
+    check(p.near(6, 3, 0x2A2A2A) && p.near(6, 4.5, 0x191919) && p.near(6, 5.5, 0x363636)
+              && p.near(6, 6.5, 0x393939) && p.near(6, 191.5, 0x393939)
+              && p.near(6, 192.5, 0x373737) && p.near(6, 193.5, 0x181818) && p.near(6, 195, 0x2A2A2A),
+          "the rail tiles span y 6…192 between the official two-line edges")
+    check(p.near(6, 42.5, 0x161616) && p.near(6, 80.5, 0x161616)
+              && p.near(6, 118.5, 0x161616) && p.near(6, 155.5, 0x161616),
+          "rail tiles are 36 / 37 / 37 / 36 / 36 high with 1pt separators")
+    check(p.near(32.5, 60, 0x474747) && p.near(35.5, 60, 0x515151) && p.near(35.5, 8, 0x2A2A2A),
+          "the 1pt divider and the tapered strip sit between the tiles and the background")
+    check(p.near(190, 28, 0x2D2D2D) && p.near(190, 51, 0x4B4B4B) && p.near(220, 30, 0x464646),
+          "TeleOperated is the sunken selected row on the raised unselected rows")
+    check(p.near(62, 130, 0x4B4B4B) && p.near(204, 130, 0x2D2D2D),
+          "Enable is raised gray and Disable is sunken")
+    check(p.hasColor(0x003300, in: CGRect(x: 62, y: 138, width: 66, height: 28))
+              && p.hasColor(0xFF0000, in: CGRect(x: 138, y: 138, width: 70, height: 28)),
+          "Enable reads dark green while it cannot enable and Disable reads red")
+    check(p.near(240, 100, 0x464646) && p.near(340, 14, 0x454545) && p.near(400, 55, 0x464646),
+          "the middle card is the official gray with the darker elapsed-time box")
+    check(p.near(338.5, 68.5, 0x282828) && p.near(338.5, 91.5, 0x282828) && p.near(400, 150, 0x4B4B4B),
+          "PC Battery and PC CPU % bars and the Team Station box carry the official 1pt border")
+    if connected {
+        check(p.near(590, 82, 0x2EDC00) && p.near(590, 100, 0xFF1400),
+              "once the link is up Communications turns green while Robot Code stays red without robot code")
+    } else {
+        check(p.near(590, 82, 0xFF1400) && p.near(590, 100, 0xFF1400) && p.near(590, 117, 0xFF1400),
+              "Communications / Robot Code / Joysticks are red without a robot")
+    }
+    check(p.hasColor(0xFFFFFF, in: CGRect(x: 470, y: 144, width: 130, height: 44)),
+          "the status text reads the official No Robot … line in white")
+    // 下沉底色取面板右缘内侧（文字排不到的地方），窄屏下也落在面板里。
+    check(p.near(621, 20, 0x464646) && p.near(width - 53, 150, 0x2D2D2D),
+          "the messages panel has the official frame and sunken message area")
+    if !connected, width >= 1026 {
+        // 使能条件没满足时消息区顶上先排本应用的「权限与帮助」提示，44004 在它下面：搜整个消息区。
+        let content = CGRect(x: 625, y: 33, width: width - 617 - 62, height: 154)
+        check(p.hasColor(0xFFDB44, in: content) && p.hasColor(0x24B1FF, in: content),
+              "the messages panel shows the official 44004 warning in yellow and cyan")
+    }
+    check(p.near(width - 26, 5, 0x5D1111) && p.near(width - 34, 120, 0x515151)
+              && p.near(width - 16, 50, 0x393939) && p.near(width - 33.5, 65, 0x01D3FF),
+          "the close button, tab strip and cyan Messages indicator match the official colors at the right edge")
+    // 右缘：关闭键左侧的描边和偏灰的红、标签栏上下的边线和行间暗边。
+    check(p.near(width - 36.5, 15, 0x1D1D1D) && p.near(width - 35.5, 15, 0x643D3D) && p.near(width - 36, 35, 0x2A2A2A)
+              && p.near(width - 36.5, 100, 0x1D1D1D) && p.near(width - 37.5, 100, 0x2A2A2A),
+          "the close button has the official dark outline and gray-red band beside the tab strip outline")
+    check(p.near(width - 16, 37.5, 0x191919) && p.near(width - 16, 38.5, 0x363636)
+              && p.near(width - 16, 89.5, 0x171717) && p.near(width - 16, 141.5, 0x171717)
+              && p.near(width - 16, 192.5, 0x373737) && p.near(width - 16, 193.5, 0x181818),
+          "the tab column has the official two-line edges and 1pt separators")
+}
+
+/// FIRST Driver Station 风格的安全控件：整页比 1280 窄时等比缩小，取色区域跟着缩。
+@MainActor
+private func checkFIRSTDriverStationSafetyAreas(_ p: PixelPage, scale: CGFloat,
+                                                check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    func area(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {
+        CGRect(x: x * scale, y: y * scale, width: w * scale, height: h * scale)
+    }
+    check(p.hasColor(0xFF0000, in: area(470, 10, 20, 155)),
+          "the FIRST Driver Station status column shows red link lights without a robot")
+    check(p.hasColor(0x1658B0, in: area(733, 122, 51, 34)),
+          "the Tele tile is the official blue")
+    check(p.hasColor(0x8B0000, in: area(575, 121, 149, 72)) && p.hasColor(0xFFFFFF, in: area(600, 148, 100, 22)),
+          "the big Disabled button is dark red with white text")
+    check(p.hasColor(0x1572DC, in: area(0, 2, 40, 47)) && p.hasColor(0x1572DC, in: area(1240, 2, 40, 47)),
+          "both rails carry the official blue indicator")
+}
+
 @MainActor
 private func miniDriverStationRenderTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
-    let width = 768, height = 220
-    let previousAppearance = NSApplication.shared.appearance
-    NSApplication.shared.appearance = NSAppearance(named: .aqua)
-    defer { NSApplication.shared.appearance = previousAppearance }
-    let model = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.mini").defaults,
+    // FRC Driver Station：照官方截图的局面——没连机器人、12363、Red 1，窗口宽 1026。
+    let model = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.mini.frcds").defaults,
                         persistenceEnabled: false)
-    let bar = MiniConsoleBar(model: model, flow: DriverStationWindowFlow(), refresh: RobotRefreshFlow())
-        .frame(width: CGFloat(width), height: CGFloat(height))
-    let renderer = ImageRenderer(content: bar)
-    renderer.scale = 1
-    guard let image = renderer.nsImage,
-          let data = image.tiffRepresentation,
-          let bitmap = NSBitmapImageRep(data: data) else {
-        check(false, "mini console renders into a \(width)×\(height) bitmap")
+    model.teamNumber = 12363
+    model.setAlliance(.red1)
+    model.dsEvents = []
+    guard let bitmap = renderedRetina(MiniConsoleBar(model: model, flow: DriverStationWindowFlow(),
+                                                      refresh: RobotRefreshFlow())
+                                        .frame(width: 1026, height: 200),
+                                      width: 1026, height: 200) else {
+        check(false, "the FRC Driver Station page renders into a 2052×400 bitmap")
         return
     }
-    check(bitmap.pixelsWide == width && bitmap.pixelsHigh == height,
-          "mini console fills the wide landscape frame it is given")
-
-    var greenMinX = width, greenMaxX = 0, greenMinY = height, greenMaxY = 0
-    var redMinX = width, redMaxX = 0, redMinY = height, redMaxY = 0
-    var sawGreen = false, sawRed = false
-    for x in stride(from: 0, to: width, by: 2) {
-        for y in stride(from: 0, to: height, by: 2) {
-            guard let c = bitmap.colorAt(x: x, y: y) else { continue }
-            let r = c.redComponent, g = c.greenComponent, b = c.blueComponent
-            if g > 0.55 && g > r + 0.12 && g > b + 0.12 {
-                sawGreen = true
-                greenMinX = min(greenMinX, x); greenMaxX = max(greenMaxX, x)
-                greenMinY = min(greenMinY, y); greenMaxY = max(greenMaxY, y)
-            } else if r > 0.8 && r > g + 0.15 && r > b + 0.15 {
-                sawRed = true
-                redMinX = min(redMinX, x); redMaxX = max(redMaxX, x)
-                redMinY = min(redMinY, y); redMaxY = max(redMaxY, y)
-            }
-        }
-    }
-    check(sawGreen && sawRed, "mini console renders the Enable (green) and E-Stop (red) safety controls")
-    guard sawGreen, sawRed else { return }
-    let greenCenterY = Double(greenMinY + greenMaxY) / 2
-    let redCenterY = Double(redMinY + redMaxY) / 2
-    check(abs(greenCenterY - redCenterY) <= 10,
-          "safety controls share one horizontal band (FRC-style landscape console), Δy=\(abs(greenCenterY - redCenterY))")
-    let controlsMaxX = max(greenMaxX, redMaxX)
-    check(Double(controlsMaxX) >= Double(width) * 0.8,
-          "safety controls reach into the right region of the wide console (maxX=\(controlsMaxX))")
-    check(redMaxX < width - 16,
-          "E-Stop remains fully inside the console instead of clipped at the right edge (maxX=\(redMaxX))")
-}
-
-/// 真实离屏窗口 1x 渲染 MiniConsoleBar（FIRST Driver Station 页里有 TimelineView，ImageRenderer 渲染不出来）。
-@MainActor
-private func renderedMiniConsole<V: View>(_ view: V, width: Int, height: Int) -> NSBitmapImageRep? {
-    let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: width, height: height),
-                          styleMask: [], backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
-    window.appearance = NSAppearance(named: .aqua)
-    let hosting = NSHostingView(rootView: view)
-    window.contentView = hosting
-    window.orderFront(nil)
-    hosting.layoutSubtreeIfNeeded()
-    window.layoutIfNeeded()
-    guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
-                                     bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-                                     isPlanar: false, colorSpaceName: .deviceRGB,
-                                     bytesPerRow: 0, bitsPerPixel: 0) else {
-        window.orderOut(nil)
-        window.close()
-        return nil
-    }
-    rep.size = NSSize(width: width, height: height)
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-    hosting.cacheDisplay(in: NSRect(x: 0, y: 0, width: width, height: height), to: rep)
-    NSGraphicsContext.current = nil
-    NSGraphicsContext.restoreGraphicsState()
-    window.orderOut(nil)
-    window.close()
-    return rep
-}
-
-private struct MiniConsolePixels {
-    var sawGreen = false
-    var sawRed = false
-    var sawAccent = false      // #AA1111：FIRST 图标栏选中块 / Match 格
-    var sawDisable = false     // #8B0000：FIRST 未使能的 Disable 键
-    var sawRailGray = false    // #555555：FIRST 图标栏未选中块
-    var redMaxX = 0
-    var railGrayMaxX = 0
-
-    @MainActor
-    init(bitmap: NSBitmapImageRep, width: Int, height: Int) {
-        for x in stride(from: 0, to: width, by: 2) {
-            for y in stride(from: 0, to: height, by: 2) {
-                guard let color = bitmap.colorAt(x: x, y: y) else { continue }
-                let r = Double(color.redComponent), g = Double(color.greenComponent), b = Double(color.blueComponent)
-                if g > 0.55 && g > r + 0.12 && g > b + 0.12 { sawGreen = true }
-                if r > 0.8 && r > g + 0.15 && r > b + 0.15 {
-                    sawRed = true
-                    redMaxX = max(redMaxX, x)
-                }
-                if abs(r - 0xAA / 255) < 0.03 && abs(g - 0x11 / 255) < 0.03 && abs(b - 0x11 / 255) < 0.03 { sawAccent = true }
-                if abs(r - 0x8B / 255) < 0.03 && g < 0.03 && b < 0.03 { sawDisable = true }
-                if abs(r - 0x55 / 255) < 0.02 && abs(g - 0x55 / 255) < 0.02 && abs(b - 0x55 / 255) < 0.02 {
-                    sawRailGray = true
-                    railGrayMaxX = max(railGrayMaxX, x)
-                }
-            }
-        }
-    }
+    dumpReplicaBitmap(bitmap, name: "frc-ds-operation-1026x200@2x")
+    check(bitmap.pixelsWide == 2052 && bitmap.pixelsHigh == 400,
+          "the FRC Driver Station page bitmap is 2052×400 pixels (the official 1026×200 content at 2x)")
+    checkFRCDriverStationFixedAreas(PixelPage(bitmap: bitmap), check: check, width: 1026)
 }
 
 @MainActor
 private func miniReferenceStyleRenderTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
-    let width = 1100, height = 200
+    // 宽屏 1280：FRC 版多出来的宽度全给消息面板；FIRST 版正好是官方的整页宽度。
+    let width = 1280, height = 200
     for style in MiniReferenceStyle.allCases {
         let model = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.mini-style-render").defaults,
                             persistenceEnabled: false)
@@ -279,58 +273,108 @@ private func miniReferenceStyleRenderTests(_ check: @MainActor (@autoclosure () 
         model.commState = .connected(host: "10.88.10.2")
         model.batteryVolts = 12.25
         model.batteryHistory = [11.8, 12.1, 12.25]
-        guard let bitmap = renderedMiniConsole(MiniConsoleBar(model: model, flow: DriverStationWindowFlow(),
-                                                               refresh: RobotRefreshFlow())
-                                                .frame(width: CGFloat(width), height: CGFloat(height)),
-                                               width: width, height: height) else {
+        guard let bitmap = renderedRetina(MiniConsoleBar(model: model, flow: DriverStationWindowFlow(),
+                                                          refresh: RobotRefreshFlow())
+                                            .frame(width: CGFloat(width), height: CGFloat(height)),
+                                          width: width, height: height) else {
             check(false, "\(style.rawValue) renders into a \(width)×\(height) bitmap")
             continue
         }
-        let pixels = MiniConsolePixels(bitmap: bitmap, width: width, height: height)
+        dumpReplicaBitmap(bitmap, name: "\(style.rawValue)-\(width)x\(height)@2x")
+        let pixels = PixelPage(bitmap: bitmap)
         switch style {
         case .niClassic:
-            check(pixels.sawGreen && pixels.sawRed,
-                  "the FRC Driver Station style renders the real Enable and E-Stop safety controls")
-            check(pixels.redMaxX < width - 16,
-                  "the FRC Driver Station style keeps E-Stop inside the 200pt bottom-window content (redMaxX=\(pixels.redMaxX), width=\(width))")
+            checkFRCDriverStationFixedAreas(pixels, check: check, width: CGFloat(width), connected: true)
+            // 消息区右缘内侧（文字排不到的地方）仍然是下沉底色：多出来的宽度确实给了消息面板。
+            check(pixels.near(CGFloat(width) - 53, 150, 0x2D2D2D) && pixels.near(980, 20, 0x464646),
+                  "at 1280 the extra width goes to the messages panel, which still ends before the tab strip")
         case .firstModern:
-            // 已连接但未使能：状态条红（手柄未接）、图标栏选中块与 Match 格 #AA1111、Disable 键暗红 #8B0000。
-            check(pixels.sawRed && pixels.sawAccent && pixels.sawDisable && pixels.sawRailGray,
-                  "the FIRST Driver Station style renders status bars, the selected rail tile and the Disable safety control in the official colors")
-            check(pixels.railGrayMaxX > width - 60 && pixels.railGrayMaxX < width,
-                  "the FIRST Driver Station style keeps the right rail inside the window (railGrayMaxX=\(pixels.railGrayMaxX), width=\(width))")
+            checkFIRSTDriverStationSafetyAreas(pixels, scale: 1, check: check)
+            check(pixels.hasColor(0x008000, in: CGRect(x: 471, y: 40, width: 16, height: 16)),
+                  "the DS link light is green once the link is up")
         }
     }
 }
 
 @MainActor
 private func miniNarrowReferenceStyleRenderTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
-    let width = 736, height = 200
+    // 窄屏：FRC 版最窄就是主窗口的下限 768，只收窄消息面板；FIRST 版在 736 整页等比缩小，所有控件都还在。
     for style in MiniReferenceStyle.allCases {
+        let width: CGFloat = style == .niClassic ? 768 : 736, height: CGFloat = 200
         let model = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.mini-narrow").defaults,
                             persistenceEnabled: false)
         model.miniReferenceStyle = style
-        guard let bitmap = renderedMiniConsole(MiniConsoleBar(model: model, flow: DriverStationWindowFlow(),
-                                                               refresh: RobotRefreshFlow())
-                                                .frame(width: CGFloat(width), height: CGFloat(height)),
-                                               width: width, height: height) else {
-            check(false, "\(style.rawValue) renders at the 736pt narrow-screen width")
+        model.teamNumber = 12363
+        model.dsEvents = []
+        guard let bitmap = renderedRetina(MiniConsoleBar(model: model, flow: DriverStationWindowFlow(),
+                                                          refresh: RobotRefreshFlow())
+                                            .frame(width: width, height: height),
+                                          width: Int(width), height: Int(height)) else {
+            check(false, "\(style.rawValue) renders at the \(Int(width))pt narrow-screen width")
             continue
         }
-        let pixels = MiniConsolePixels(bitmap: bitmap, width: width, height: height)
+        dumpReplicaBitmap(bitmap, name: "\(style.rawValue)-\(width)x\(height)@2x")
+        let pixels = PixelPage(bitmap: bitmap)
         switch style {
         case .niClassic:
-            // NI：未连接时 Enable 置灰，红色来自 E-Stop；这里只断言安全控件没有窄到看不见、也没被右缘裁掉。
-            check(pixels.sawRed && pixels.redMaxX < width - 8,
-                  "the FRC Driver Station style keeps its safety controls unclipped at 736pt (redMaxX=\(pixels.redMaxX))")
+            checkFRCDriverStationFixedAreas(pixels, check: check, width: width)
+            check(pixels.near(700, 20, 0x464646) && pixels.near(width - 53, 150, 0x2D2D2D),
+                  "at the 768pt minimum the FRC Driver Station page keeps every block and shrinks only the messages panel")
         case .firstModern:
-            // FIRST 的整页比 736 宽：等比缩到窗口里，右侧图标栏仍完整落在窗口内。
-            check(pixels.sawAccent && pixels.sawRailGray && pixels.sawDisable,
-                  "the FIRST Driver Station style scales the page down at 736pt and keeps its safety control")
-            check(pixels.railGrayMaxX > width - 90 && pixels.railGrayMaxX < width,
-                  "the FIRST Driver Station style keeps the right rail inside a 736pt window (railGrayMaxX=\(pixels.railGrayMaxX))")
+            checkFIRSTDriverStationSafetyAreas(pixels, scale: width / 1280, check: check)
         }
     }
+}
+
+// MARK: - 标题栏的急停 / 复位急停（真实按钮 + 宽度恒定）
+//
+// 两套官方界面都没有鼠标急停键（急停走空格）。Mini 标题栏放一个备用入口：急停锁存后急停键本身
+// 不可点，复位是旁边另一个位置的「复位急停」键，同一个键不会被点第二下就解除急停。
+
+@MainActor
+private func miniEStopControlTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let model = DSModel(settingsDefaults: TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.mini-estop").defaults,
+                        persistenceEnabled: false, globalStopTap: TestStopTap())
+    func fittingWidth() -> CGFloat { NSHostingView(rootView: MiniEStopControl(model: model)).fittingSize.width }
+    let idleWidth = fittingWidth()
+    check(idleWidth > 120 && idleWidth < 260,
+          "the title bar E-Stop control stays narrow (\(idleWidth)pt)")
+    guard let idle = renderedRetina(MiniEStopControl(model: model).frame(width: 300, height: 28, alignment: .leading),
+                                    width: 300, height: 28) else {
+        check(false, "the idle title bar E-Stop control renders")
+        return
+    }
+    dumpReplicaBitmap(idle, name: "mini-estop-idle@2x")
+    let idlePixels = PixelPage(bitmap: idle)
+    check(idlePixels.near(5, 14, 0xFF453A) && (idlePixels.alpha(x: 5, y: 14) ?? 0) > 0.95
+              && !idlePixels.hasColor(0xEDEDF0, in: CGRect(x: 74, y: 4, width: 92, height: 20)),
+          "while idle the E-Stop key is bright red and no reset key is drawn")
+
+    // 急停键在左端，复位键在它右边 8pt 处、宽 100：两处的中心由控件总宽算出来。
+    let eStopWidth = idleWidth - MiniEStopControl.resetGap - MiniEStopControl.resetWidth
+    let eStopCenter = CGPoint(x: eStopWidth / 2, y: 14)
+    let resetCenter = CGPoint(x: eStopWidth + MiniEStopControl.resetGap + MiniEStopControl.resetWidth / 2, y: 14)
+    let stage = RenderStage(MiniEStopControl(model: model).frame(width: 300, height: 28, alignment: .leading),
+                            width: 300, height: 28)
+    defer { stage.close() }
+    stage.click(x: eStopCenter.x, y: eStopCenter.y)
+    check(model.estopEngaged, "the title bar E-Stop is a real button that latches E-Stop")
+    check(abs(fittingWidth() - idleWidth) < 0.5,
+          "the title bar control keeps the same width before and after E-Stop latches (\(idleWidth) → \(fittingWidth())pt)")
+    guard let latched = stage.capture() else {
+        check(false, "the latched title bar control renders")
+        return
+    }
+    dumpReplicaBitmap(latched, name: "mini-estop-latched@2x")
+    let latchedPixels = PixelPage(bitmap: latched)
+    check((latchedPixels.alpha(x: 5, y: 14) ?? 1) < 0.7,
+          "a latched E-Stop key is dimmed instead of staying clickable-looking")
+    check(latchedPixels.hasColor(0xEDEDF0, in: CGRect(x: 74, y: 4, width: 92, height: 20)),
+          "the separate Reset E-Stop key appears beside the latched E-Stop key")
+    stage.click(x: eStopCenter.x, y: eStopCenter.y)
+    check(model.estopEngaged, "pressing the E-Stop key again does nothing: it never unlatches on a second press")
+    stage.click(x: resetCenter.x, y: resetCenter.y)
+    check(!model.estopEngaged, "the separate Reset E-Stop key unlatches E-Stop")
 }
 
 @MainActor
