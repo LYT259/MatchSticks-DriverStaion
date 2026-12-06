@@ -801,3 +801,12 @@
 "在「系统设置 → 隐私与安全性 → 输入监控」开启 MatchSticks Driver Station。安装新的未公证版本后，可能需要重新勾选。若已勾选仍未就绪，请退出并重新打开应用。" = "In System Settings → Privacy & Security → Input Monitoring, turn on MatchSticks Driver Station. You may need to toggle it again after installing an updated ad-hoc build. If it is on but the listener is still unavailable, quit and reopen the app.";
 "请求输入监控权限" = "Request Input Monitoring";
 "macOS 安全输入正在阻止全局停机键。请退出密码输入或关闭终端的安全键盘输入，然后重新检测。" = "macOS Secure Event Input is blocking global stop keys. Leave the password field or turn off Secure Keyboard Entry in Terminal, then check again.";
+"本应用暂不支持这项设置" = "This app does not support this setting yet";
+"急停已锁定；请使用旁边的「复位急停」。" = "E-Stop is latched; use the Reset E-Stop button next to it.";
+"急停。已连接时随时生效。" = "E-Stop. Works at any time while connected.";
+"失能。" = "Disable.";
+"A-Stop：自主阶段失能，练习赛继续。" = "A-Stop: disables during Autonomous; the Practice Match continues.";
+"使能机器人（需已连接、无急停、停机键可用）。" = "Enable the robot (requires a connection, no E-Stop, and the global stop key ready).";
+"复位急停（先请求重启机器人程序）。" = "Reset E-Stop (requests a robot code restart first).";
+"重新枚举手柄。" = "Rescan joysticks.";
+"急停、失能和 A-Stop 在授权「输入监控」后，应用处于后台时同样生效；其余快捷键只在应用位于前台时生效。" = "E-Stop, Disable and A-Stop also work while the app is in the background once Input Monitoring is allowed; the other shortcuts work only while the app is in front.";
