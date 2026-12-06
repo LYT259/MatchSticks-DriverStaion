@@ -9,7 +9,9 @@
 #   E-Stop 锁存 / 安全闩锁、有界 TCP connect 分类、Radio 探测、日志 .dslog/.wpilog 与 .dsrec 录制回放、
 #   手柄识别与映射、练习时序、设置前缀迁移、数据目录迁移、双语表、WebUI 路由与回环 socket、
 #   联机练习房间（协议编解码、房间码、房主权威状态机、多成员内存回环；不绑 socket）、
-#   SocketCompat 薄层回环往返（Linux 用 poll，Windows 用 Winsock select）。
+#   SocketCompat 薄层回环往返（Linux 用 poll，Windows 用 Winsock select）、
+#   Tauri 壳安全对等（ADR-0020；CoreBridge 后端门禁 / 运行态锁 / 停机键 / 生命周期失能 / 看门狗与机器人急停回环；
+#   随 DSCoreTests 一起构建 libDSCoreFFI，回环用例只用隔离端口 UDP 12730/12731、TCP 12732）。
 # 不覆盖：macOS App / SwiftUI / Sparkle / 打包版 E2E（由 test-ui.sh、test-update.sh、test-e2e.sh 承担）。
 #
 # 用法：scripts/test-core.sh [--release]

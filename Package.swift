@@ -47,10 +47,11 @@ let package = Package(
             dependencies: ["DSCore"],
             swiftSettings: swiftV5
         ),
-        // 自带 runner 的回归测试（CLT 工具链无 XCTest/TestingMacros，swift run DSCoreTests 执行）
+        // 自带 runner 的回归测试（CLT 工具链无 XCTest/TestingMacros，swift run DSCoreTests 执行）。
+        // 依赖 DSCoreFFI：Tauri 壳的后端门禁（CoreBridge）与协议核心同一套三平台断言（ADR-0020）。
         .executableTarget(
             name: "DSCoreTests",
-            dependencies: ["DSCore"],
+            dependencies: ["DSCore", "DSCoreFFI"],
             path: "Tests/DSCoreTests",
             swiftSettings: swiftV5
         ),

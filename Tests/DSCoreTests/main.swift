@@ -443,6 +443,8 @@ runTest("timeoutSequencerTests", timeoutSequencerTests)
 runTest("practiceCountdown", practiceCountdownTests)
 runAllPhase4Tests()
 runAllOM5PReadinessTests()
+// Tauri 壳安全对等（ADR-0020）：CoreBridge 后端门禁 / 运行态锁 / 停机键 / 生命周期失能 / 看门狗与机器人急停回环
+runAllCoreBridgeSafetyTests()
 // 三平台移植（Darwin / Linux / Windows 同一套断言：握手 SHA-1、IPv4 纯解析、.strings 解析、设置类型、套接字薄层往返）
 runTest("websocketAcceptKeyVectors", websocketAcceptKeyVectorTests)
 runTest("socketCompatIPv4", socketCompatIPv4Tests)

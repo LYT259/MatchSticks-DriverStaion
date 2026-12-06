@@ -119,3 +119,58 @@ public func ds_core_poll_json(_ ptr: OpaquePointer?) -> UnsafeMutablePointer<CCh
 public func ds_core_free_string(_ s: UnsafeMutablePointer<CChar>?) {
     free(s)
 }
+
+// MARK: 安全对等（ADR-0020）。状态枚举的 rawValue 见 CoreBridge；未知取值返回 -2。
+
+/// 壳层上报全局停机监听状态（CoreBridge.GlobalStopState）。
+@_cdecl("ds_core_set_global_stop_state")
+public func ds_core_set_global_stop_state(_ ptr: OpaquePointer?, state: Int32) -> Int32 {
+    guard let bridge = bridge(ptr) else { return -1 }
+    guard let value = CoreBridge.GlobalStopState(rawValue: state) else { return -2 }
+    bridge.setGlobalStopState(value)
+    return 0
+}
+
+/// 回环探针会话开关（只有冒烟驱动使用；不向前端暴露为命令）。
+@_cdecl("ds_core_set_probe_session")
+public func ds_core_set_probe_session(_ ptr: OpaquePointer?, enabled: UInt8) -> Int32 {
+    guard let bridge = bridge(ptr) else { return -1 }
+    bridge.setProbeSession(enabled != 0)
+    return 0
+}
+
+/// 生命周期边界（CoreBridge.LifecycleReason）：失能、中止 Practice、手柄归零、补发失能帧。
+@_cdecl("ds_core_lifecycle_disable")
+public func ds_core_lifecycle_disable(_ ptr: OpaquePointer?, reason: Int32) -> Int32 {
+    guard let bridge = bridge(ptr) else { return -1 }
+    guard let value = CoreBridge.LifecycleReason(rawValue: reason) else { return -2 }
+    bridge.lifecycleDisable(reason: value)
+    return 0
+}
+
+@_cdecl("ds_core_trigger_estop")
+public func ds_core_trigger_estop(_ ptr: OpaquePointer?) -> Int32 {
+    guard let bridge = bridge(ptr) else { return -1 }
+    bridge.triggerEstop(); return 0
+}
+
+@_cdecl("ds_core_trigger_disable")
+public func ds_core_trigger_disable(_ ptr: OpaquePointer?) -> Int32 {
+    guard let bridge = bridge(ptr) else { return -1 }
+    bridge.triggerDisable(); return 0
+}
+
+@_cdecl("ds_core_trigger_autonomous_stop")
+public func ds_core_trigger_autonomous_stop(_ ptr: OpaquePointer?) -> Int32 {
+    guard let bridge = bridge(ptr) else { return -1 }
+    bridge.triggerAutonomousStop(); return 0
+}
+
+/// 停机键上报：key = CoreBridge.StopKey，source = 0 前台 webview / 1 全局只读监听。
+/// 返回 1 = 已处理，0 = 按当前状态忽略（空闲时的全局按键、输入框内 / 带 ⌘⌃⌥ 的前台空闲按键）。
+@_cdecl("ds_core_stop_key")
+public func ds_core_stop_key(_ ptr: OpaquePointer?, key: Int32, source: Int32, textFocused: UInt8, commandModified: UInt8) -> Int32 {
+    guard let bridge = bridge(ptr) else { return -1 }
+    guard let stopKey = CoreBridge.StopKey(rawValue: key), let origin = CoreBridge.StopKeySource(rawValue: source) else { return -2 }
+    return bridge.handleStopKey(stopKey, source: origin, textFocused: textFocused != 0, commandModified: commandModified != 0) ? 1 : 0
+}

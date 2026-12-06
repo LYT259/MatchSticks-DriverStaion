@@ -68,11 +68,56 @@ public final class CoreBridge: @unchecked Sendable {
         public var events: [Event] = []
         public var logs: [String] = []
         public var logSeq: UInt64 = 0
+        // 安全对等状态（ADR-0020）
+        public var remoteEstopReported = false
+        public var watchdogHealthy = true
+        public var globalStopReady = false
+        public var globalStopState = "notReported"
+        public var stopGateExempt = false
+        public var probeSession = false
+        public var canEnable = false
+        public var enableRefusal: String?
+        public var canStartPractice = false
+        public var practiceRefusal: String?
+        public var configLocked = false
+        public var heartbeatAgeMillis: Int?
+    }
+
+    public static let wireJoystickSlotCount = 6
+
+    public enum GlobalStopState: Int32, Sendable {
+        case ready = 0, permissionRequired = 1, listenerUnavailable = 2, secureInput = 3, notSupported = 4, notReported = 5
+        public var name: String {
+            switch self {
+            case .ready: return "ready"
+            case .permissionRequired: return "permissionRequired"
+            case .listenerUnavailable: return "listenerUnavailable"
+            case .secureInput: return "secureInput"
+            case .notSupported: return "notSupported"
+            case .notReported: return "notReported"
+            }
+        }
+    }
+    public enum LifecycleReason: Int32, Sendable { case appQuit = 0, systemSleep = 1, screenLocked = 2, userSwitch = 3, displaySleep = 4, windowClosed = 5 }
+    public enum StopKey: Int32, Sendable { case space = 1, enter = 2, backspace = 3 }
+    public enum StopKeySource: Int32, Sendable { case foreground = 0, global = 1 }
+    public enum StopKeyAction: String, Sendable { case estop, disable, autonomousStop }
+    public enum Refusal: String, Sendable {
+        case remoteEstop, estopLatched, notConnected, watchdogUnhealthy, globalStopUnavailable, practiceActive, enabled, configChanging
     }
 
     private let lock = NSLock()
-    private let client = DSClient()
+    private let client: DSClient
+    private let now: () -> Date
     private var snapshot = DSClient.Snapshot()
+    private var globalStopState: GlobalStopState = .notReported
+    private var probeSessionRequested = false
+    private var manualIPIsLoopback = false
+    private var disableSenderForTest: ((String) -> Void)?
+
+    public static func monotonicNow() -> Date {
+        Date(timeIntervalSince1970: ProcessInfo.processInfo.systemUptime)
+    }
     private var estopLatched = false
     private var heartbeatAt = Date()
     private var status = Status()
@@ -84,22 +129,83 @@ public final class CoreBridge: @unchecked Sendable {
     private var eventRing: [Status.Event] = []
     private let eventLimit = 50
 
-    public init() {
-        client.snapshotProvider = { [weak self] in self?.currentSnapshot() ?? DSClient.Snapshot() }
+    public init(client: DSClient = DSClient(), now: @escaping () -> Date = CoreBridge.monotonicNow) {
+        self.client = client
+        self.now = now
+        client.snapshotProvider = { [weak self] in self?.currentSnapshot ?? DSClient.Snapshot() }
         client.heartbeatAge = { [weak self] in self?.heartbeatAge() ?? 0 }
-        client.eventHandler = { [weak self] event in self?.handle(event) }
+        client.eventHandler = { [weak self] event in self?.handleClientEvent(event) }
         client.tickHook = { [weak self] _, _ in self?.practiceTick() }
+    }
+
+    // MARK: - 安全对等接缝（ADR-0020）：先立接口，行为由 CoreBridgeSafetyTests 先红后绿
+
+    public func setDisableSenderForTest(_ sender: ((String) -> Void)?) {
+        lock.lock(); disableSenderForTest = sender; lock.unlock()
+    }
+
+    public var currentSnapshot: DSClient.Snapshot {
+        lock.lock(); defer { lock.unlock() }
+        return snapshot
+    }
+
+    public func setGlobalStopState(_ state: GlobalStopState) {
+        lock.lock(); defer { lock.unlock() }
+        globalStopState = state
+    }
+
+    public func setProbeSession(_ enabled: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        probeSessionRequested = enabled
+    }
+
+    public static func enableRefusal(for gate: SafetyGate.State) -> Refusal? {
+        if !gate.commConnected { return .notConnected }
+        if !gate.watchdogHealthy { return .watchdogUnhealthy }
+        if gate.estopEngaged { return .estopLatched }
+        return nil
+    }
+
+    public static func stopAction(key: StopKey, source: StopKeySource, enabled: Bool, practice: Bool,
+                                  autonomous: Bool, textFocused: Bool, commandModified: Bool) -> StopKeyAction? {
+        nil
+    }
+
+    public func lifecycleDisable(reason: LifecycleReason) {
+        lock.lock(); defer { lock.unlock() }
+        snapshot.control.enabled = false
+        status.enabled = false
+    }
+
+    public func triggerEstop() {
+        setControl(enabled: false, estop: true, mode: Int(snapshot.control.mode.rawValue), alliance: Int(snapshot.alliance.rawValue))
+    }
+
+    public func triggerDisable() {
+        setControl(enabled: false, estop: false, mode: Int(snapshot.control.mode.rawValue), alliance: Int(snapshot.alliance.rawValue))
+    }
+
+    public func triggerAutonomousStop() {
+        lock.lock(); let autonomous = snapshot.control.enabled && snapshot.control.mode == .autonomous; lock.unlock()
+        if autonomous { triggerDisable() }
+    }
+
+    @discardableResult
+    public func handleStopKey(_ key: StopKey, source: StopKeySource, textFocused: Bool, commandModified: Bool) -> Bool {
+        false
     }
 
     // MARK: - 输入
 
-    public func configure(team: Int32, manualIP: String?, protocolKind: Int32) {
+    @discardableResult
+    public func configure(team: Int32, manualIP: String?, protocolKind: Int32) -> Bool {
         let kind: DSClient.ProtocolKind = protocolKind == 1 ? .mrc : .ni
         client.updateConfig { config in
             config.teamNumber = Int(team)
             config.manualIP = (manualIP?.isEmpty == false) ? manualIP : nil
             config.protocolKind = kind
         }
+        return true
     }
 
     public func start() { client.start() }
@@ -150,8 +256,10 @@ public final class CoreBridge: @unchecked Sendable {
         lock.lock(); appendLog("E-Stop reset requested (restart code)"); lock.unlock()
     }
 
-    public func request(rebootRoboRIO: Bool, restartCode: Bool) {
+    @discardableResult
+    public func request(rebootRoboRIO: Bool, restartCode: Bool) -> Bool {
         client.sendRequestPulse(RequestWord(rebootRoboRIO: rebootRoboRIO, restartCode: restartCode))
+        return true
     }
 
     /// 手柄快照（JSON 数组，元素为 JoystickInput）。
@@ -298,9 +406,9 @@ public final class CoreBridge: @unchecked Sendable {
         if eventRing.count > eventLimit { eventRing.removeFirst(eventRing.count - eventLimit) }
     }
 
-    /// UI 心跳打点。
+    /// 前端 UI 线程心跳打点（Tauri 命令；后台线程不得代打）。
     public func heartbeat() {
-        lock.lock(); heartbeatAt = Date(); lock.unlock()
+        lock.lock(); heartbeatAt = now(); lock.unlock()
     }
 
     // MARK: - 输出
@@ -329,14 +437,13 @@ public final class CoreBridge: @unchecked Sendable {
 
     // MARK: - DSClient 闭包
 
-    private func currentSnapshot() -> DSClient.Snapshot {
-        lock.lock(); defer { lock.unlock() }
-        return snapshot
-    }
-
     private func heartbeatAge() -> Double {
         lock.lock(); defer { lock.unlock() }
-        return Date().timeIntervalSince(heartbeatAt)
+        return now().timeIntervalSince(heartbeatAt)
+    }
+
+    public func handleClientEvent(_ event: DSClient.Event) {
+        handle(event)
     }
 
     private func handle(_ event: DSClient.Event) {
