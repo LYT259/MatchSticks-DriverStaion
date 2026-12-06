@@ -15,6 +15,8 @@ import WinSDK
 // 真实 socket、真实线程、真实时钟。全部绑 127.0.0.1 加临时端口 0，不占任何固定端口，
 // 所以可以与本机其他测试、其他并行会话同时跑。等待一律用「等到条件成立或超时」，
 // 超时给得很宽：Windows 的定时器粒度约 15 毫秒，CI 虚拟机也慢，不能卡着毫秒断言。
+// 成员端先发布状态，随后才把输出交给 onOutput / onHostEvent：等到某个状态，不代表对应的输出已经送到。
+// 读输出之前要另外等到它，不能跟在等状态的检查后面直接读（#152；Linux 上会偶发红）。
 //
 // 安全断言的主线：只回给当事人的帧绝不外泄；来源映射只在房主确认之后建立、断开即清；
 // 明确断链立刻输出 disableAndAbort(.hostLost)，不等心跳超时；畸形网络流不崩溃、不误判房主存活、不泄漏资源。
@@ -382,10 +384,12 @@ func matchRoomTransportEndToEndTests() {
     guard let aID = a.memberID, let bID = b.memberID, let cID = c.memberID else { return }
     check(Set([aID, bID, cID]).count == 3 && aID != .host && bID != .host && cID != .host,
           "each member gets its own member ID (\(aID) \(bID) \(cID))")
+    // 成员端先发布状态，随后才把输出交出来：读到 memberID 不等于 .joined 已经送到，名册在后面的一帧里。两样都等。
     for member in members {
-        check(member.localEvents.contains(.joined(member.memberID!)), "\(member.name) is told it joined")
-        check(member.transport.snapshot?.roomCode == code && member.transport.snapshot?.members.count == 4,
-              "\(member.name) adopts the authoritative roster with all four stations taken")
+        check(roomWireWait(4) { member.localEvents.contains(.joined(member.memberID!)) },
+              "\(member.name) is told it joined (\(member.localEvents))")
+        check(roomWireWait(4) { member.transport.snapshot?.roomCode == code && member.transport.snapshot?.members.count == 4 },
+              "\(member.name) adopts the authoritative roster with all four stations taken (\(String(describing: member.transport.snapshot)))")
     }
     check(host.peers.count == 3 && host.peers.allSatisfy { $0.memberID != nil },
           "the host has associated all three connections (\(host.peers))")
@@ -439,9 +443,11 @@ func matchRoomTransportEndToEndTests() {
     host.startMatch()
     check(roomWireWait(4) { a.transport.match?.id.rawValue == 1 && b.transport.match?.id.rawValue == 1 },
           "the Ready members are armed for the match")
-    check(a.localEvents.contains { if case .matchArmed(_, let startIn) = $0 { return startIn > 0.3 && startIn <= 1.0 }; return false }
-          && b.localEvents.contains { if case .matchArmed = $0 { return true }; return false },
-          "both are armed for match 1 with the common start instant")
+    // .matchArmed 在状态之后才送到：等它，不在上一条等状态的检查后面直接读
+    check(roomWireWait(4) {
+        a.localEvents.contains { if case .matchArmed(_, let startIn) = $0 { return startIn > 0.3 && startIn <= 1.0 }; return false }
+            && b.localEvents.contains { if case .matchArmed = $0 { return true }; return false }
+    }, "both are armed for match 1 with the common start instant (a: \(a.localEvents), b: \(b.localEvents))")
     check(c.transport.match == nil && !c.localEvents.contains { if case .matchArmed = $0 { return true }; return false },
           "the member that was not Ready is not pulled into the match")
 
@@ -499,7 +505,10 @@ func matchRoomTransportEndToEndTests() {
     for member in members { member.outputs.clear() }
     host.closeRoom()
     check(roomWireWait(4) { members.allSatisfy { $0.transport.stage == .entry } }, "closing the room empties it")
+    // 回到入口的是状态；失能与关房两条输出随后才到，先等它们
     for member in members {
+        check(roomWireWait(4) { member.localEvents.contains(.roomEnded(.closedByHost)) && !member.safetyEvents.isEmpty },
+              "\(member.name) hears the close (safety: \(member.safetyEvents.map(\.reason)), local: \(member.localEvents))")
         check(member.safetyEvents.map(\.reason) == [.roomClosed],
               "\(member.name) is told to disable exactly once, when the room closes (got \(member.safetyEvents.map(\.reason)))")
         check(member.localEvents.contains(.roomEnded(.closedByHost)), "\(member.name) is told the room ended")
@@ -582,6 +591,9 @@ func matchRoomTransportUnicastIsolationTests() {
 
     // 每个成员收到的入房确认只可能是回给它自己的：别人的确认带着别人的重连凭证，绝不能出现在这里。
     for (member, own) in [(a, aID), (b, bID)] {
+        // onHostEvent 在状态之后才调用：先等这份确认送到
+        check(roomWireWait(4) { member.hostEvents.all.contains { if case .joined = $0 { return true }; return false } },
+              "\(member.name) receives its confirmation (host events so far: \(member.hostEventKinds))")
         let confirmations = member.hostEvents.all.filter { if case .joined = $0 { return true }; return false }
         check(confirmations.count == 1, "\(member.name) saw exactly one confirmation (got \(confirmations.count))")
         if case .joined(_, let written, let token, _, _)? = confirmations.first {
@@ -801,6 +813,9 @@ func matchRoomTransportSourceMappingTests() {
     check(roomWireWait(4) { host.peers.allSatisfy { $0.memberID == nil } },
           "the host drops every association when the room closes (left: \(host.peers))")
     for member in [a, b] {
+        // 回到入口的是状态；失能那条输出随后才到，先等它
+        check(roomWireWait(4) { !member.safetyEvents.isEmpty },
+              "\(member.name) hears the close (got \(member.safetyEvents.map(\.reason)))")
         check(member.safetyEvents.map(\.reason) == [.roomClosed],
               "\(member.name) is told to disable once, for the room closing (got \(member.safetyEvents.map(\.reason)))")
     }
@@ -896,7 +911,7 @@ func matchRoomTransportLinkLostTests() {
     // 自动重连：以原身份接回，保持未 Ready，不补入进行中的局次。
     check(roomWireWait(8) { a.transport.stage == .inRoom && a.memberID == aID },
           "the member reconnects on its own and comes back with its original identity")
-    check(a.localEvents.contains(.reattached), "it is told it reattached")
+    check(roomWireWait(4) { a.localEvents.contains(.reattached) }, "it is told it reattached (\(a.localEvents))")
     check(a.safetyEvents.map(\.reason) == [.hostLost], "coming back raises no further safety event")
     check(!a.transport.isReady && a.transport.match == nil && a.transport.currentPhase == nil,
           "after reconnecting it is not Ready and is not folded back into the running match")
