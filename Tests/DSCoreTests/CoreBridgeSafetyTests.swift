@@ -490,7 +490,7 @@ private func coreBridgeRuntimeLockTests() {
     s = status(bridge)
     check(!s.enabled && s.mode == 2, "切模式：先失能再切换")
     check(probe.count > 0, "切模式：补发失能帧（\(probe.all)）")
-    check(s.enableRefusal == "modeChanged", "切模式的同一请求不重新使能（实际 \(s.enableRefusal ?? "nil")）")
+    check(s.enableRefused == "modeChanged", "切模式的同一请求不重新使能（实际 \(s.enableRefused ?? "nil")）")
     enable(bridge, true, mode: 2)
     check(status(bridge).enabled && status(bridge).mode == 2, "新模式下显式使能放行")
 

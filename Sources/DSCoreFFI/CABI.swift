@@ -1,5 +1,7 @@
 // C ABI 导出。所有函数对空指针返回错误码（-1），字符串参数按 UTF-8 读取。
 // 返回的字符串由 ds_core_alloc_string 分配，调用方用 ds_core_free_string 释放。
+// 返回码约定：0 = 成功；-1 = 空指针 / 内部错误；-2 = 参数无法解析（坏 JSON、未知枚举值）或 Practice 无法开始；
+//            -3 = 被后端安全锁拒绝（运行态配置锁 / 维护操作锁：机器人使能或 Practice 进行中）。
 import Foundation
 
 private func bridge(_ ptr: OpaquePointer?) -> CoreBridge? {
@@ -36,8 +38,8 @@ public func ds_core_free(_ ptr: OpaquePointer?) {
 public func ds_core_configure(_ ptr: OpaquePointer?, team: Int32, manualIP: UnsafePointer<CChar>?, protocolKind: Int32) -> Int32 {
     guard let bridge = bridge(ptr) else { return -1 }
     let ip = manualIP.map { String(cString: $0) }
-    bridge.configure(team: team, manualIP: ip, protocolKind: protocolKind)
-    return 0
+    // 0 = 已应用；-3 = 运行态配置锁拒绝（机器人使能或 Practice 进行中）
+    return bridge.configure(team: team, manualIP: ip, protocolKind: protocolKind) ? 0 : -3
 }
 
 @_cdecl("ds_core_start")
@@ -74,8 +76,8 @@ public func ds_core_clear_estop(_ ptr: OpaquePointer?) -> Int32 {
 @_cdecl("ds_core_request")
 public func ds_core_request(_ ptr: OpaquePointer?, rebootRoboRIO: UInt8, restartCode: UInt8) -> Int32 {
     guard let bridge = bridge(ptr) else { return -1 }
-    bridge.request(rebootRoboRIO: rebootRoboRIO != 0, restartCode: restartCode != 0)
-    return 0
+    // 0 = 已发送；-3 = 维护操作锁拒绝（使能 / Practice 进行中，或未连接）
+    return bridge.request(rebootRoboRIO: rebootRoboRIO != 0, restartCode: restartCode != 0) ? 0 : -3
 }
 
 @_cdecl("ds_core_push_joysticks")
@@ -164,6 +166,15 @@ public func ds_core_trigger_disable(_ ptr: OpaquePointer?) -> Int32 {
 public func ds_core_trigger_autonomous_stop(_ ptr: OpaquePointer?) -> Int32 {
     guard let bridge = bridge(ptr) else { return -1 }
     bridge.triggerAutonomousStop(); return 0
+}
+
+/// 壳层的生命周期监视器状态（CoreBridge.LifecycleMonitorState）；只进状态 JSON 供诊断。
+@_cdecl("ds_core_set_lifecycle_monitor")
+public func ds_core_set_lifecycle_monitor(_ ptr: OpaquePointer?, state: Int32) -> Int32 {
+    guard let bridge = bridge(ptr) else { return -1 }
+    guard let value = CoreBridge.LifecycleMonitorState(rawValue: state) else { return -2 }
+    bridge.setLifecycleMonitor(value)
+    return 0
 }
 
 /// 停机键上报：key = CoreBridge.StopKey，source = 0 前台 webview / 1 全局只读监听。

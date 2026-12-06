@@ -3,16 +3,85 @@
 // 设计：
 // - 一个 CoreBridge 持有一个 DSClient；控制环线程由 DSClient 自带，所有跨线程状态经 lock 保护。
 // - 输入：UI 写「控制意图」（使能 / 急停锁存 / 模式 / 联盟）与手柄快照（JSON），DSClient 每个控制周期
-//   通过 snapshotProvider 读取。使能门禁复用 DSCore 的 SafetyGate（未连接 / 急停锁存 / 看门狗异常拒绝使能）。
+//   通过 snapshotProvider 读取。
 // - 输出：DSClient 的 Event 在桥接层累积成状态对象；Rust 以 50 Hz 轮询 pollJSON 取走 JSON 字符串。
-// - 急停：UI 置位 → 锁存（快照 control.estop = 1，直到 clearEstop）；clearEstop = 清锁存 + 发 restartCode 请求脉冲
-//   （与现有 App 的 E-Stop 复位语义一致：先清锁存再脉冲，避免同包重锁）。
-// - 心跳：UI 存活由 heartbeat() 打点；DSClient 的 heartbeatAge 读取打点时间，超时即看门狗冻结使能输出。
+// - 安全对等（ADR-0020）：本层是 Tauri 壳唯一的使能路径，原生 App 里由 DSModel 承担的门禁与锁在这里
+//   后端强制，不依赖前端按钮的禁用态：
+//   • 使能门禁 = DSCore SafetyGate 的全量状态（未连接 / 急停锁存 / 看门狗异常 / 全局停机未就绪 /
+//     机器人回传急停），与 SafetyGate.evaluateEnable 同真值表、同优先级；
+//   • 全局停机未就绪的唯一豁免 = 显式开启的回环探针会话，且手动 IP 与已连接对端都是回环地址；
+//   • 机器人回传急停、看门狗触发、失联、自动失能、全局停机失效、生命周期边界（退出 / 关窗 / 睡眠 /
+//     熄屏 / 锁屏 / 切用户）：处理该事件的同一刻落下失能位、中止 Practice，并向机器人补发失能帧；
+//   • 运行态配置锁与维护操作锁：使能或 Practice 进行中拒绝改配置 / 切站位 / 维护请求；切模式先失能，
+//     且同一请求不得把新模式直接使能；
+//   • 急停只走显式复位（clearEstop）；estop = false 的控制意图不清锁存；
+//   • 心跳只认前端 UI 线程的打点，后台线程不得代打；
+//   • 手柄线上恒为 6 槽，空槽 = 中性数据 + type = -1 描述符。
+// - 锁序：不得在持有 lock 时调用 client 的同步接口（updateConfig / stop / sendDisableNow 走 queue.sync，
+//   而控制环在 snapshotProvider 里要拿 lock）；控制环回调（eventHandler / tickHook）里不得同步
+//   sendDisableNow（同一串行队列会死锁），失能帧一律由调用点在锁外补发。
 import Foundation
 import DSCore
 
 public final class CoreBridge: @unchecked Sendable {
-    public static let version = "0.1.0-ffi.0"
+    public static let version = "0.2.0-ffi.0"
+    /// 控制包里的手柄槽数（NI / MRC 协议上限；槽号 0–5），与原生 App 的 wireJoystickSlotCount 一致。
+    public static let wireJoystickSlotCount = 6
+
+    /// 壳层上报的全局停机监听状态：Space / Enter 在应用未聚焦时能否被只读观察到。
+    public enum GlobalStopState: Int32, Sendable {
+        /// 监听就绪：权限已授予、监听线程存活、无安全输入拦截
+        case ready = 0
+        /// 缺少系统权限（macOS 输入监控）
+        case permissionRequired = 1
+        /// 监听器不可用（创建失败 / 线程退出 / Wayland 等不支持的平台）
+        case listenerUnavailable = 2
+        /// 系统处于安全输入（密码框等）：事件流读不到停机键
+        case secureInput = 3
+        case notSupported = 4
+        /// 壳层尚未上报（默认值；按未就绪处理）
+        case notReported = 5
+
+        public var name: String {
+            switch self {
+            case .ready: return "ready"
+            case .permissionRequired: return "permissionRequired"
+            case .listenerUnavailable: return "listenerUnavailable"
+            case .secureInput: return "secureInput"
+            case .notSupported: return "notSupported"
+            case .notReported: return "notReported"
+            }
+        }
+    }
+
+    /// 生命周期边界的原因（壳层上报）。
+    public enum LifecycleReason: Int32, Sendable {
+        case appQuit = 0, systemSleep = 1, screenLocked = 2, userSwitch = 3, displaySleep = 4, windowClosed = 5
+
+        public var name: String {
+            switch self {
+            case .appQuit: return "appQuit"
+            case .systemSleep: return "systemSleep"
+            case .screenLocked: return "screenLocked"
+            case .userSwitch: return "userSwitch"
+            case .displaySleep: return "displaySleep"
+            case .windowClosed: return "windowClosed"
+            }
+        }
+    }
+
+    /// 壳层的生命周期监视器是否在工作（只进状态 JSON 供诊断）。
+    public enum LifecycleMonitorState: Int32, Sendable { case active = 0, unavailable = 1 }
+
+    public enum StopKey: Int32, Sendable { case space = 1, enter = 2, backspace = 3 }
+    public enum StopKeySource: Int32, Sendable { case foreground = 0, global = 1 }
+    public enum StopKeyAction: String, Sendable { case estop, disable, autonomousStop }
+
+    /// 使能 / Practice 被拒的原因码（稳定标识，文案由前端按语言展示）。
+    public enum Refusal: String, Sendable {
+        case remoteEstop, estopLatched, notConnected, watchdogUnhealthy, globalStopUnavailable
+        case practiceActive, enabled, configChanging, modeChanged
+    }
 
     public struct JoystickInput: Decodable {
         public var axes: [Float]
@@ -33,6 +102,7 @@ public final class CoreBridge: @unchecked Sendable {
         public var estopLatched = false
         public var mode: Int = 0
         public var alliance: Int = 0
+        /// 最近一次被拒绝的使能请求的原因码（事件性；当前门禁看 enableRefusal）。
         public var enableRefused: String?
         public var watchdogTripped = false
         public var autoDisabledReason: String?
@@ -68,11 +138,13 @@ public final class CoreBridge: @unchecked Sendable {
         public var events: [Event] = []
         public var logs: [String] = []
         public var logSeq: UInt64 = 0
-        // 安全对等状态（ADR-0020）
+        // 安全对等状态（ADR-0020）。enableRefusal / canEnable 是门禁的实时判定：
+        // 前端的按钮可用性应读它们，而不是在本地按 connected / estop / watchdog 另算一套。
         public var remoteEstopReported = false
         public var watchdogHealthy = true
         public var globalStopReady = false
-        public var globalStopState = "notReported"
+        public var globalStopState = GlobalStopState.notReported.name
+        /// 回环探针豁免生效中（全局停机未就绪，但目标是回环探针）
         public var stopGateExempt = false
         public var probeSession = false
         public var canEnable = false
@@ -80,46 +152,18 @@ public final class CoreBridge: @unchecked Sendable {
         public var canStartPractice = false
         public var practiceRefusal: String?
         public var configLocked = false
+        public var lifecycleMonitor = "unknown"
         public var heartbeatAgeMillis: Int?
-    }
-
-    public static let wireJoystickSlotCount = 6
-
-    public enum GlobalStopState: Int32, Sendable {
-        case ready = 0, permissionRequired = 1, listenerUnavailable = 2, secureInput = 3, notSupported = 4, notReported = 5
-        public var name: String {
-            switch self {
-            case .ready: return "ready"
-            case .permissionRequired: return "permissionRequired"
-            case .listenerUnavailable: return "listenerUnavailable"
-            case .secureInput: return "secureInput"
-            case .notSupported: return "notSupported"
-            case .notReported: return "notReported"
-            }
-        }
-    }
-    public enum LifecycleReason: Int32, Sendable { case appQuit = 0, systemSleep = 1, screenLocked = 2, userSwitch = 3, displaySleep = 4, windowClosed = 5 }
-    public enum StopKey: Int32, Sendable { case space = 1, enter = 2, backspace = 3 }
-    public enum StopKeySource: Int32, Sendable { case foreground = 0, global = 1 }
-    public enum StopKeyAction: String, Sendable { case estop, disable, autonomousStop }
-    public enum Refusal: String, Sendable {
-        case remoteEstop, estopLatched, notConnected, watchdogUnhealthy, globalStopUnavailable, practiceActive, enabled, configChanging
     }
 
     private let lock = NSLock()
     private let client: DSClient
+    /// 失能帧补发队列：控制环回调里不能同步 sendDisableNow（同一串行队列），一律在这里异步补发。
+    private let safetyQueue = DispatchQueue(label: "matchsticks.driverstaion.bridge-safety", qos: .userInitiated)
     private let now: () -> Date
     private var snapshot = DSClient.Snapshot()
-    private var globalStopState: GlobalStopState = .notReported
-    private var probeSessionRequested = false
-    private var manualIPIsLoopback = false
-    private var disableSenderForTest: ((String) -> Void)?
-
-    public static func monotonicNow() -> Date {
-        Date(timeIntervalSince1970: ProcessInfo.processInfo.systemUptime)
-    }
     private var estopLatched = false
-    private var heartbeatAt = Date()
+    private var heartbeatAt: Date
     private var status = Status()
     private var logRing: [String] = []
     private let logLimit = 200
@@ -128,141 +172,214 @@ public final class CoreBridge: @unchecked Sendable {
     private var eventSeq: UInt64 = 0
     private var eventRing: [Status.Event] = []
     private let eventLimit = 50
+    // 以下状态全部归 lock 保护
+    private var watchdogHealthy = true
+    private var globalStopState: GlobalStopState = .notReported
+    private var probeSessionRequested = false
+    private var manualIPIsLoopback = false
+    /// configure 的 updateConfig 在途：候选重建期间（已连接时即失联）不得放行使能
+    private var configChangeInFlight = false
+    private var connectedJoystickCount = 0
+    /// 锁内登记、锁外补发的失能帧原因；nil = 无待补发
+    private var pendingDisable: String?
+    private var disableSenderForTest: ((String) -> Void)?
+
+    public static func monotonicNow() -> Date {
+        Date(timeIntervalSince1970: ProcessInfo.processInfo.systemUptime)
+    }
 
     public init(client: DSClient = DSClient(), now: @escaping () -> Date = CoreBridge.monotonicNow) {
         self.client = client
         self.now = now
+        heartbeatAt = now()
         client.snapshotProvider = { [weak self] in self?.currentSnapshot ?? DSClient.Snapshot() }
-        client.heartbeatAge = { [weak self] in self?.heartbeatAge() ?? 0 }
+        // 桥接对象已释放时返回「心跳停滞无穷久」：控制环保持冻结（fail-closed）
+        client.heartbeatAge = { [weak self] in self?.heartbeatAge() ?? .infinity }
         client.eventHandler = { [weak self] event in self?.handleClientEvent(event) }
         client.tickHook = { [weak self] _, _ in self?.practiceTick() }
     }
 
-    // MARK: - 安全对等接缝（ADR-0020）：先立接口，行为由 CoreBridgeSafetyTests 先红后绿
-
+    /// 测试钩子：替代 client.sendDisableNow() 的同步观测点（生产路径为 nil）。
     public func setDisableSenderForTest(_ sender: ((String) -> Void)?) {
         lock.lock(); disableSenderForTest = sender; lock.unlock()
     }
 
+    /// 控制环当前读取的快照（只读副本）。
     public var currentSnapshot: DSClient.Snapshot {
         lock.lock(); defer { lock.unlock() }
         return snapshot
     }
 
-    public func setGlobalStopState(_ state: GlobalStopState) {
-        lock.lock(); defer { lock.unlock() }
-        globalStopState = state
-    }
+    // MARK: - 输入：连接
 
-    public func setProbeSession(_ enabled: Bool) {
-        lock.lock(); defer { lock.unlock() }
-        probeSessionRequested = enabled
-    }
-
-    public static func enableRefusal(for gate: SafetyGate.State) -> Refusal? {
-        if !gate.commConnected { return .notConnected }
-        if !gate.watchdogHealthy { return .watchdogUnhealthy }
-        if gate.estopEngaged { return .estopLatched }
-        return nil
-    }
-
-    public static func stopAction(key: StopKey, source: StopKeySource, enabled: Bool, practice: Bool,
-                                  autonomous: Bool, textFocused: Bool, commandModified: Bool) -> StopKeyAction? {
-        nil
-    }
-
-    public func lifecycleDisable(reason: LifecycleReason) {
-        lock.lock(); defer { lock.unlock() }
-        snapshot.control.enabled = false
-        status.enabled = false
-    }
-
-    public func triggerEstop() {
-        setControl(enabled: false, estop: true, mode: Int(snapshot.control.mode.rawValue), alliance: Int(snapshot.alliance.rawValue))
-    }
-
-    public func triggerDisable() {
-        setControl(enabled: false, estop: false, mode: Int(snapshot.control.mode.rawValue), alliance: Int(snapshot.alliance.rawValue))
-    }
-
-    public func triggerAutonomousStop() {
-        lock.lock(); let autonomous = snapshot.control.enabled && snapshot.control.mode == .autonomous; lock.unlock()
-        if autonomous { triggerDisable() }
-    }
-
-    @discardableResult
-    public func handleStopKey(_ key: StopKey, source: StopKeySource, textFocused: Bool, commandModified: Bool) -> Bool {
-        false
-    }
-
-    // MARK: - 输入
-
+    /// 运行态配置锁：机器人使能或 Practice 进行中拒绝（返回 false），不依赖前端禁用按钮。
     @discardableResult
     public func configure(team: Int32, manualIP: String?, protocolKind: Int32) -> Bool {
         let kind: DSClient.ProtocolKind = protocolKind == 1 ? .mrc : .ni
+        let ip = (manualIP?.isEmpty == false) ? manualIP : nil
+        lock.lock()
+        guard !runtimeLockedLocked() else {
+            appendLog("Config change refused: robot enabled or Practice in progress")
+            lock.unlock()
+            return false
+        }
+        configChangeInFlight = true
+        manualIPIsLoopback = ip.map(Self.isLoopbackHost) ?? false
+        lock.unlock()
         client.updateConfig { config in
             config.teamNumber = Int(team)
-            config.manualIP = (manualIP?.isEmpty == false) ? manualIP : nil
+            config.manualIP = ip
             config.protocolKind = kind
         }
+        lock.lock(); configChangeInFlight = false; lock.unlock()
         return true
     }
 
     public func start() { client.start() }
-    public func stop() { client.stop() }
-    public func refreshConnection() { client.refreshConnection() }
 
-    /// 控制意图。estop == true 置位并锁存；false 不清除（清除走 clearEstop）。
-    public func setControl(enabled: Bool, estop: Bool, mode: Int, alliance: Int) {
-        lock.lock(); defer { lock.unlock() }
-        if estop { estopLatched = true }
-        snapshot.control.estop = estopLatched
-        snapshot.control.mode = NIMode(rawValue: UInt8(clamping: mode)) ?? .teleoperated
-        snapshot.alliance = AllianceStation(rawValue: UInt8(clamping: alliance)) ?? .red1
-        let gate = SafetyGate.State(
-            commConnected: status.commState == "connected",
-            watchdogHealthy: !status.watchdogTripped,
-            estopEngaged: estopLatched,
-            currentlyEnabled: snapshot.control.enabled
-        )
-        if enabled {
-            if SafetyGate.canEnableNow(gate) {
-                snapshot.control.enabled = true
-                status.enableRefused = nil
-            } else {
-                snapshot.control.enabled = false
-                let reason = !gate.commConnected ? "not connected" : (gate.estopEngaged ? "E-Stop latched" : "watchdog tripped")
-                status.enableRefused = reason
-                appendLog("Enable refused: \(reason)")
-            }
-        } else {
-            snapshot.control.enabled = false
-        }
-        status.enabled = snapshot.control.enabled
-        status.estopLatched = estopLatched
-        status.mode = Int(snapshot.control.mode.rawValue)
-        status.alliance = Int(snapshot.alliance.rawValue)
+    /// 停止控制环 = 生命周期边界：先失能、中止 Practice、手柄归零并补发失能帧，再停。
+    public func stop() {
+        lifecycleDisable(reason: .appQuit)
+        client.stop()
+        lock.lock()
+        status.commState = "idle"
+        status.host = nil
+        lock.unlock()
     }
 
-    /// E-Stop 复位：清锁存 + 立即刷新快照 + 发 restartCode 请求脉冲（与现有 App 语义一致）。
+    public func refreshConnection() { client.refreshConnection() }
+
+    // MARK: - 输入：控制意图
+
+    /// 控制意图（UI 入口）。estop == true 置位并锁存；false 不清除（清除走 clearEstop）。
+    public func setControl(enabled: Bool, estop: Bool, mode: Int, alliance: Int) {
+        if estop { triggerEstop(); return }
+        lock.lock()
+        let requestedMode = NIMode(rawValue: UInt8(clamping: mode)) ?? .teleoperated
+        let requestedAlliance = AllianceStation(rawValue: UInt8(clamping: alliance)) ?? .red1
+        var lockRefused = false
+        // 运行态配置锁：切站位在使能 / Practice 中拒绝（原生 setAlliance）
+        if requestedAlliance != snapshot.alliance {
+            if runtimeLockedLocked() {
+                appendLog("Alliance change refused: robot enabled or Practice in progress")
+                lockRefused = true
+            } else {
+                snapshot.alliance = requestedAlliance
+            }
+        }
+        // 切模式：Practice 中拒绝（原生 setMode）；已使能则先失能再切（ADR-0015）
+        var modeChanged = false
+        if requestedMode != snapshot.control.mode {
+            if sequencer.phase.isActive {
+                appendLog("Mode change refused: Practice in progress")
+                lockRefused = true
+            } else {
+                if snapshot.control.enabled {
+                    appendLog("Mode change: disabling first")
+                    snapshot.control.enabled = false
+                    pendingDisable = pendingDisable ?? "mode change"
+                }
+                snapshot.control.mode = requestedMode
+                modeChanged = true
+            }
+        }
+        if enabled {
+            if modeChanged {
+                // 先失能再切模式的同一请求不得把新模式直接使能：操作员须在新模式下重新使能
+                status.enableRefused = Refusal.modeChanged.rawValue
+                appendLog("Enable refused: mode changed in the same request")
+            } else if !snapshot.control.enabled {
+                requestEnableLocked()
+            }
+        } else if !lockRefused {
+            // 前端的模式 / 站位按钮会把当前 enabled 状态一起发来；被锁拒绝的请求不算失能指令。
+            requestOperatorDisableLocked()
+        }
+        publishControlLocked()
+        let disable = pendingDisable; pendingDisable = nil
+        lock.unlock()
+        flushDisable(disable)
+    }
+
+    /// 急停（UI 按钮 / 前台 Space / 全局监听 Space）：锁存、失能、中止 Practice、补发失能帧。
+    /// 已锁存时幂等——重复的急停意图不会复位，复位只走 clearEstop。
+    public func triggerEstop() {
+        lock.lock()
+        guard !estopLatched else { lock.unlock(); return }
+        estopLatched = true
+        snapshot.control.estop = true
+        appendLog("E-STOP triggered")
+        stopForSafetyLocked(reason: "e-stop")
+        publishControlLocked()
+        let disable = pendingDisable; pendingDisable = nil
+        lock.unlock()
+        flushDisable(disable)
+    }
+
+    /// 失能（UI 按钮 / 前台或全局 Enter）：已使能则失能；Practice 延迟阶段同样中止计时器。
+    public func triggerDisable() {
+        lock.lock()
+        requestOperatorDisableLocked()
+        publishControlLocked()
+        let disable = pendingDisable; pendingDisable = nil
+        lock.unlock()
+        flushDisable(disable)
+    }
+
+    /// A-Stop 控件 / Autonomous 模式下的 Backspace（原生 aStop）：Practice 进行中则中止并放中止音效；
+    /// 否则仅在已使能的 Autonomous 模式下失能。
+    public func triggerAutonomousStop() {
+        lock.lock()
+        let wasActive = snapshot.control.enabled || sequencer.phase.isActive
+        if sequencer.phase.isActive {
+            snapshot.control.enabled = false
+            abortPracticeLocked(audible: true)
+        } else if snapshot.control.enabled && snapshot.control.mode == .autonomous {
+            snapshot.control.enabled = false
+        }
+        if wasActive { pendingDisable = pendingDisable ?? "a-stop" }
+        publishControlLocked()
+        let disable = pendingDisable; pendingDisable = nil
+        lock.unlock()
+        flushDisable(disable)
+    }
+
+    /// E-Stop 复位（独立控件 / Esc + I）：清锁存 + 立即刷新快照 + 发 restartCode 请求脉冲。
+    /// 先清锁存再脉冲：脉冲窗口内的每个包都已 estop = 0，机器人不会被同包的 estop 位重新锁上。
     public func clearEstop() {
         lock.lock()
         guard estopLatched else { lock.unlock(); return }
         estopLatched = false
         snapshot.control.estop = false
         status.estopLatched = false
+        status.enableRefused = nil
         lock.unlock()
         client.sendRequestPulse(RequestWord(rebootRoboRIO: false, restartCode: true))
         lock.lock(); appendLog("E-Stop reset requested (restart code)"); lock.unlock()
     }
 
+    /// 维护操作（重启 roboRIO / 重启代码）的维护操作锁：使能或 Practice 进行中、或未连接时拒绝（返回 false）。
     @discardableResult
     public func request(rebootRoboRIO: Bool, restartCode: Bool) -> Bool {
+        lock.lock()
+        guard !runtimeLockedLocked() else {
+            appendLog("Maintenance request refused: robot enabled or Practice in progress")
+            lock.unlock()
+            return false
+        }
+        guard status.commState == "connected" else {
+            appendLog("Maintenance request refused: not connected")
+            lock.unlock()
+            return false
+        }
+        lock.unlock()
         client.sendRequestPulse(RequestWord(rebootRoboRIO: rebootRoboRIO, restartCode: restartCode))
         return true
     }
 
-    /// 手柄快照（JSON 数组，元素为 JoystickInput）。
+    /// 手柄快照（JSON 数组，元素为 JoystickInput）。线上恒为 6 槽：多出的手柄按协议上限截断，
+    /// 空槽下发中性 JoystickData + type = -1 的空描述符——不占位会把后面的手柄错位到前面的槽号，
+    /// 数组随手柄数缩短则机器人侧那一槽收不到任何 tag、缓存里的旧值会一直留着。
     @discardableResult
     public func pushJoysticks(json: String) -> Bool {
         guard let data = json.data(using: .utf8),
@@ -270,7 +387,7 @@ public final class CoreBridge: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         var sticks: [JoystickData] = []
         var descriptors: [NICodec.JoystickDescriptor] = []
-        for (index, input) in inputs.enumerated() {
+        for (index, input) in inputs.prefix(Self.wireJoystickSlotCount).enumerated() {
             var stick = JoystickData()
             stick.axes = input.axes
             stick.buttonCount = max(0, input.buttonCount)
@@ -287,9 +404,105 @@ public final class CoreBridge: @unchecked Sendable {
             descriptor.povCount = input.povCount ?? (input.povs?.count ?? 0)
             descriptors.append(descriptor)
         }
+        connectedJoystickCount = sticks.count
+        while sticks.count < Self.wireJoystickSlotCount {
+            descriptors.append(Self.emptyDescriptor(index: descriptors.count))
+            sticks.append(JoystickData())
+        }
         snapshot.joysticks = sticks
         snapshot.joystickDescriptors = descriptors
         return true
+    }
+
+    /// 空槽的线上描述符占位：槽号真实、type = -1（无设备），其余字段为空。
+    private static func emptyDescriptor(index: Int) -> NICodec.JoystickDescriptor {
+        var descriptor = NICodec.JoystickDescriptor()
+        descriptor.index = index
+        descriptor.type = -1
+        return descriptor
+    }
+
+    // MARK: - 输入：壳层上报（全局停机监听 / 生命周期）
+
+    /// 壳层上报全局停机监听状态。驾驶途中失去就绪（且不在回环探针豁免内）：立即失能并中止 Practice。
+    public func setGlobalStopState(_ state: GlobalStopState) {
+        lock.lock()
+        let previous = globalStopState
+        globalStopState = state
+        if previous != state { appendLog("Global stop listener: \(state.name)") }
+        if !stopGateAllowsEnableLocked(), snapshot.control.enabled || sequencer.phase.isActive {
+            appendLog("Global stop listener lost while active: disabling")
+            stopForSafetyLocked(reason: "global stop lost")
+        }
+        publishControlLocked()
+        let disable = pendingDisable; pendingDisable = nil
+        lock.unlock()
+        flushDisable(disable)
+    }
+
+    /// 回环探针会话开关：只有壳层的冒烟驱动使用（目标是本机模拟器、拿不到系统权限的环境），
+    /// 不向前端暴露为命令。豁免仍要求手动 IP 与已连接对端都是回环地址（见 stopGateAllowsEnableLocked）。
+    public func setProbeSession(_ enabled: Bool) {
+        lock.lock()
+        probeSessionRequested = enabled
+        if !stopGateAllowsEnableLocked(), snapshot.control.enabled || sequencer.phase.isActive {
+            appendLog("Loopback probe exemption lost while active: disabling")
+            stopForSafetyLocked(reason: "global stop lost")
+        }
+        publishControlLocked()
+        let disable = pendingDisable; pendingDisable = nil
+        lock.unlock()
+        flushDisable(disable)
+    }
+
+    public func setLifecycleMonitor(_ state: LifecycleMonitorState) {
+        lock.lock()
+        status.lifecycleMonitor = state == .active ? "active" : "unavailable"
+        lock.unlock()
+    }
+
+    /// 生命周期边界（退出 / 关窗 / 睡眠 / 熄屏 / 锁屏 / 切用户）：无条件失能、中止 Practice、手柄归零，
+    /// 并向机器人补发失能帧。不等待前端状态：界面可能已不在操作员眼前。
+    public func lifecycleDisable(reason: LifecycleReason) {
+        lock.lock()
+        snapshot.joysticks = Array(repeating: JoystickData(), count: Self.wireJoystickSlotCount)
+        snapshot.joystickDescriptors = (0..<Self.wireJoystickSlotCount).map { Self.emptyDescriptor(index: $0) }
+        connectedJoystickCount = 0
+        stopForSafetyLocked(reason: "lifecycle: \(reason.name)")
+        publishControlLocked()
+        let disable = pendingDisable; pendingDisable = nil
+        lock.unlock()
+        flushDisable(disable)
+    }
+
+    /// 停机键上报（前台 webview 或全局只读监听）。返回 true = 已处理。语义见 stopAction；
+    /// 处理直接落在桥接层，不经过前端线程。
+    @discardableResult
+    public func handleStopKey(_ key: StopKey, source: StopKeySource, textFocused: Bool, commandModified: Bool) -> Bool {
+        lock.lock()
+        let action = Self.stopAction(key: key, source: source, enabled: snapshot.control.enabled,
+                                     practice: sequencer.phase.isActive, autonomous: snapshot.control.mode == .autonomous,
+                                     textFocused: textFocused, commandModified: commandModified)
+        lock.unlock()
+        switch action {
+        case .estop: triggerEstop()
+        case .disable: triggerDisable()
+        case .autonomousStop: triggerAutonomousStop()
+        case nil: return false
+        }
+        return true
+    }
+
+    /// 停机键判定，与原生 SafetyShortcut.action 同真值表：驾驶中（已使能或 Practice 进行中）修饰键不屏蔽停机；
+    /// 空闲时全局监听看到的是别的应用的按键，前台按键在输入框内或带 ⌘ / ⌃ / ⌥ 时归操作员的应用。
+    public static func stopAction(key: StopKey, source: StopKeySource, enabled: Bool, practice: Bool,
+                                  autonomous: Bool, textFocused: Bool, commandModified: Bool) -> StopKeyAction? {
+        if !enabled && !practice && (source == .global || textFocused || commandModified) { return nil }
+        switch key {
+        case .space: return .estop
+        case .enter: return .disable
+        case .backspace: return enabled && autonomous ? .autonomousStop : nil
+        }
     }
 
     // MARK: - 练习赛（PracticeSequencer 由控制环 tick 推进；事件经状态 JSON 的 events 环交给 UI 放音效 / 显示）
@@ -313,12 +526,18 @@ public final class CoreBridge: @unchecked Sendable {
         return String(data: data, encoding: .utf8) ?? "[]"
     }
 
+    /// 开始 Practice。门禁与使能同源（原生 practiceStartRefusal）：须空闲、未使能，且此刻使能门禁放行。
     @discardableResult
     public func practiceStart(json: String) -> Bool {
         guard let data = json.data(using: .utf8),
               let cfg = try? JSONDecoder().decode(PracticeConfig.self, from: data) else { return false }
         lock.lock()
-        guard !sequencer.phase.isActive else { lock.unlock(); return false }
+        if let refusal = practiceStartRefusalLocked() {
+            status.practiceRefusal = refusal.rawValue
+            appendLog("Practice start refused: \(refusal.rawValue)")
+            lock.unlock()
+            return false
+        }
         let breakdown: PracticeSequencer.TeleopBreakdown? = (cfg.transitionShift != nil && cfg.allianceShift != nil && cfg.endgame != nil)
             ? .init(transitionShift: cfg.transitionShift ?? 0, allianceShift: cfg.allianceShift ?? 0, endgame: cfg.endgame ?? 0)
             : nil
@@ -326,32 +545,45 @@ public final class CoreBridge: @unchecked Sendable {
             autoTime: cfg.autoTime, teleopTime: cfg.teleopTime, delayTime: cfg.delayTime,
             startDelay: cfg.startDelay, teleopBreakdown: breakdown, teleopWarningTime: cfg.warningTime)
         sequencer = PracticeSequencer(config: config)
-        practiceLastTick = Date()
+        practiceLastTick = now()
         status.practice.active = true
-        let events = sequencer.start()
-        applyPracticeEvents(events)
+        status.practiceRefusal = nil
+        applyPracticeEvents(sequencer.start())
+        publishControlLocked()
+        let disable = pendingDisable; pendingDisable = nil
         lock.unlock()
+        flushDisable(disable)
         return true
     }
 
+    /// A-Stop 控件（UI「停止练习」）。
     public func practiceStop() {
         lock.lock()
-        let events = sequencer.abort()
-        applyPracticeEvents(events)
+        let wasEnabled = snapshot.control.enabled
+        snapshot.control.enabled = false
+        abortPracticeLocked(audible: true)
+        if wasEnabled { pendingDisable = pendingDisable ?? "a-stop" }
+        publishControlLocked()
+        let disable = pendingDisable; pendingDisable = nil
         lock.unlock()
+        flushDisable(disable)
     }
 
     private func practiceTick() {
-        lock.lock(); defer { lock.unlock() }
-        guard sequencer.phase.isActive else { practiceLastTick = nil; return }
-        let now = Date()
-        let dt = practiceLastTick.map { max(0, now.timeIntervalSince($0)) } ?? 0
-        practiceLastTick = now
-        let events = sequencer.tick(dt)
-        applyPracticeEvents(events)
+        lock.lock()
+        guard sequencer.phase.isActive else { practiceLastTick = nil; lock.unlock(); return }
+        let current = now()
+        let dt = practiceLastTick.map { max(0, current.timeIntervalSince($0)) } ?? 0
+        practiceLastTick = current
+        applyPracticeEvents(sequencer.tick(dt))
+        publishControlLocked()
+        let disable = pendingDisable; pendingDisable = nil
+        lock.unlock()
+        flushDisable(disable)
     }
 
     /// 与 DSModel.applyPracticeEvents 同语义：切模式、使能 / 失能、音效与倒计时事件、结束 / 中止。
+    /// 锁内调用；可能登记失能帧（.enable 被全局停机门禁拒绝时），调用方负责锁外 flushDisable。
     private func applyPracticeEvents(_ events: [PracticeSequencer.Event]) {
         for event in events {
             switch event {
@@ -378,11 +610,21 @@ public final class CoreBridge: @unchecked Sendable {
             case .countdown(let cue):
                 pushEvent("countdown", cue.rawValue)
             case .enable:
-                let gate = SafetyGate.State(commConnected: status.commState == "connected", watchdogHealthy: !status.watchdogTripped,
-                                            estopEngaged: estopLatched, currentlyEnabled: snapshot.control.enabled)
-                if SafetyGate.canEnableNow(gate) { snapshot.control.enabled = true; status.enableRefused = nil }
-                else { appendLog("Practice enable refused: \(status.enableRefused ?? "gate closed")") }
+                // 与原生一致：练习途中全局停机门禁失效 → 强制失能并中止；其余门禁拒绝只记录、保持失能
+                guard stopGateAllowsEnableLocked() else {
+                    appendLog("Practice aborted: global stop unavailable")
+                    stopForSafetyLocked(reason: "global stop lost")
+                    return
+                }
+                if let refusal = enableRefusalLocked() {
+                    status.enableRefused = refusal.rawValue
+                    appendLog("Practice enable refused: \(refusal.rawValue)")
+                } else {
+                    snapshot.control.enabled = true
+                    status.enableRefused = nil
+                }
             case .disable:
+                // Practice 自身的阶段失能（.automatic）：不中止练习，也不补发失能帧
                 snapshot.control.enabled = false
             case .finished:
                 if status.practice.phase != "finished" { pushEvent("sound", "matchEnd") }
@@ -406,9 +648,133 @@ public final class CoreBridge: @unchecked Sendable {
         if eventRing.count > eventLimit { eventRing.removeFirst(eventRing.count - eventLimit) }
     }
 
-    /// 前端 UI 线程心跳打点（Tauri 命令；后台线程不得代打）。
+    /// 前端 UI 线程心跳打点（Tauri 命令，由 webview 的定时器调用）。后台线程不得代打：
+    /// 看门狗要检测的正是 UI 线程冻结。
     public func heartbeat() {
         lock.lock(); heartbeatAt = now(); lock.unlock()
+    }
+
+    // MARK: - 门禁与锁（全部锁内）
+
+    private func runtimeLockedLocked() -> Bool {
+        snapshot.control.enabled || sequencer.phase.isActive
+    }
+
+    /// 全局停机门禁的唯一豁免：显式开启的回环探针会话 + 手动 IP 与已连接对端都是回环地址。
+    /// 两端都查：旧回环应答不能给新选中的真实机器人或自动发现授权（与原生 isAutoSimLoopbackDestination 同理）。
+    private func stopGateAllowsEnableLocked() -> Bool {
+        if globalStopState == .ready { return true }
+        return probeSessionRequested && manualIPIsLoopback && status.commState == "connected"
+            && (status.host.map(Self.isLoopbackHost) ?? false)
+    }
+
+    private func gateStateLocked() -> SafetyGate.State {
+        SafetyGate.State(
+            commConnected: status.commState == "connected" && !configChangeInFlight,
+            watchdogHealthy: watchdogHealthy,
+            estopEngaged: estopLatched,
+            currentlyEnabled: snapshot.control.enabled,
+            globalEstopReady: stopGateAllowsEnableLocked(),
+            remoteEstopReported: status.robot["estop"] == true
+        )
+    }
+
+    private func enableRefusalLocked() -> Refusal? {
+        if configChangeInFlight { return .configChanging }
+        return Self.enableRefusal(for: gateStateLocked())
+    }
+
+    /// 与 SafetyGate.evaluateEnable 同真值表、同优先级的拒绝原因码（原生原因是本地化文案，无法直接比对，
+    /// CoreBridgeGateParity 用例守着两者一致）。
+    public static func enableRefusal(for gate: SafetyGate.State) -> Refusal? {
+        if gate.remoteEstopReported { return .remoteEstop }
+        if gate.estopEngaged { return .estopLatched }
+        if !gate.commConnected { return .notConnected }
+        if !gate.watchdogHealthy { return .watchdogUnhealthy }
+        if !gate.globalEstopReady { return .globalStopUnavailable }
+        return nil
+    }
+
+    /// 开始 Practice 的门禁（原生 practiceStartRefusal）：Practice 进行中 / 已使能 / 此刻使能门禁不放行。
+    private func practiceStartRefusalLocked() -> Refusal? {
+        if sequencer.phase.isActive { return .practiceActive }
+        if snapshot.control.enabled { return .enabled }
+        return enableRefusalLocked()
+    }
+
+    private func requestEnableLocked() {
+        if let refusal = enableRefusalLocked() {
+            status.enableRefused = refusal.rawValue
+            appendLog("Enable refused: \(refusal.rawValue)")
+            return
+        }
+        snapshot.control.enabled = true
+        status.enableRefused = nil
+    }
+
+    /// 操作员失能（原生 setEnabled(false, .operatorAction)）：已使能则失能并补发失能帧；
+    /// Practice 延迟阶段（未使能）同样中止计时器。空闲时是空操作。
+    private func requestOperatorDisableLocked() {
+        guard snapshot.control.enabled || sequencer.phase.isActive else { return }
+        snapshot.control.enabled = false
+        if abortPracticeLocked(audible: false) { appendLog("Practice aborted by operator") }
+        pendingDisable = pendingDisable ?? "operator"
+    }
+
+    /// 安全停机：落下失能位、静默中止 Practice（原生 cancelPracticeForSafetyStop 不放中止音效）、
+    /// 登记一次失能帧补发。调用方必须在锁外 flushDisable。
+    private func stopForSafetyLocked(reason: String) {
+        snapshot.control.enabled = false
+        if abortPracticeLocked(audible: false) { appendLog("Practice aborted: \(reason)") }
+        pendingDisable = pendingDisable ?? reason
+    }
+
+    /// 中止 Practice（锁内）。audible = 操作员 A-Stop（matchStopped 音效）；安全停机走静默。
+    /// 返回是否确有进行中的 Practice 被中止。
+    @discardableResult
+    private func abortPracticeLocked(audible: Bool) -> Bool {
+        let events = sequencer.abort()
+        guard !events.isEmpty else { return false }
+        if audible {
+            applyPracticeEvents(events)
+        } else {
+            status.practice.phase = "finished"
+            status.practice.phaseName = PracticeSequencer.Phase.finished.displayName
+            status.practice.active = false
+        }
+        return true
+    }
+
+    private func publishControlLocked() {
+        status.enabled = snapshot.control.enabled
+        status.estopLatched = estopLatched
+        status.mode = Int(snapshot.control.mode.rawValue)
+        status.alliance = Int(snapshot.alliance.rawValue)
+        status.joystickCount = connectedJoystickCount
+    }
+
+    /// 回环地址：localhost、::1、127.0.0.0/8（与原生 isLoopbackIPv4 / isLoopbackHost 同范围）。
+    public static func isLoopbackHost(_ host: String) -> Bool {
+        let lowered = host.lowercased()
+        if lowered == "localhost" || lowered == "::1" || lowered == "[::1]" { return true }
+        if lowered.hasPrefix("::ffff:127.") { return true }
+        let parts = lowered.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4, parts[0] == "127" else { return false }
+        return parts.dropFirst().allSatisfy { octet in
+            !octet.isEmpty && octet.count <= 3 && octet.allSatisfy { $0.isASCII && $0.isNumber }
+        }
+    }
+
+    /// 锁外补发失能帧。生产路径经 safetyQueue 异步（控制环回调里同步 queue.sync 会死锁）；
+    /// 测试可注入 disableSenderForTest 同步观测。
+    private func flushDisable(_ reason: String?) {
+        guard let reason else { return }
+        lock.lock()
+        let sender = disableSenderForTest
+        lock.unlock()
+        if let sender { sender(reason); return }
+        let client = self.client
+        safetyQueue.async { client.sendDisableNow() }
     }
 
     // MARK: - 输出
@@ -417,11 +783,23 @@ public final class CoreBridge: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         var current = status
         current.logs = logRing
-        current.enabled = snapshot.control.enabled
-        current.estopLatched = estopLatched
-        current.mode = Int(snapshot.control.mode.rawValue)
-        current.alliance = Int(snapshot.alliance.rawValue)
-        current.joystickCount = snapshot.joysticks.count
+        // 真实手柄数（线上恒为 6 槽，槽数不随手柄数变）
+        current.joystickCount = connectedJoystickCount
+        current.remoteEstopReported = status.robot["estop"] == true
+        current.watchdogHealthy = watchdogHealthy
+        current.globalStopState = globalStopState.name
+        current.globalStopReady = globalStopState == .ready
+        current.stopGateExempt = !current.globalStopReady && stopGateAllowsEnableLocked()
+        current.probeSession = probeSessionRequested
+        current.configLocked = runtimeLockedLocked() || configChangeInFlight
+        let refusal = enableRefusalLocked()
+        current.enableRefusal = refusal?.rawValue
+        // 与 SafetyGate.canEnableNow 同语义：已使能时为 false
+        current.canEnable = refusal == nil && !snapshot.control.enabled
+        let practiceRefusal = practiceStartRefusalLocked()
+        current.canStartPractice = practiceRefusal == nil
+        current.practiceRefusal = practiceRefusal?.rawValue
+        current.heartbeatAgeMillis = Int((now().timeIntervalSince(heartbeatAt) * 1000).rounded())
         current.practice.remaining = max(0, sequencer.remaining)
         // 与 DSModel.practiceDisplay 同口径：进度条表示当前阶段内的进度。
         let phaseDuration = sequencer.phaseDuration
@@ -439,23 +817,28 @@ public final class CoreBridge: @unchecked Sendable {
 
     private func heartbeatAge() -> Double {
         lock.lock(); defer { lock.unlock() }
-        return now().timeIntervalSince(heartbeatAt)
+        return max(0, now().timeIntervalSince(heartbeatAt))
     }
 
+    /// DSClient 事件的唯一入口（生产路径由控制环线程调用；测试直接注入）。需要补发失能帧的事件
+    /// 在这里登记、锁外补发：处理返回时快照里的使能位已经落下，即「当帧失能」。
     public func handleClientEvent(_ event: DSClient.Event) {
-        handle(event)
-    }
-
-    private func handle(_ event: DSClient.Event) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         switch event {
         case .commState(let state):
+            let wasConnected = status.commState == "connected"
             switch state {
             case .idle: status.commState = "idle"; status.host = nil
             case .searching: status.commState = "searching"; status.host = nil
             case .connected(let host): status.commState = "connected"; status.host = host
             }
+            if wasConnected && status.commState != "connected" {
+                // 失联：当刻失能并中止 Practice；重连后不自动恢复使能（awaitingUpperDisabled 闩锁在 DSClient）
+                if snapshot.control.enabled || sequencer.phase.isActive { appendLog("Link lost while active: disabling") }
+                stopForSafetyLocked(reason: "link lost")
+            }
         case .response(let packet):
+            let remoteEstopWasReported = status.robot["estop"] == true
             status.batteryVoltage = packet.batteryVoltage
             status.ramUsedBytes = packet.ramUsedBytes
             status.ramTotalBytes = packet.ramTotalBytes
@@ -472,6 +855,14 @@ public final class CoreBridge: @unchecked Sendable {
                 "testMode": packet.trace.testMode, "autonomousMode": packet.trace.autonomousMode,
                 "teleopMode": packet.trace.teleopMode, "disabled": packet.trace.disabled,
             ]
+            if packet.status.estop {
+                // 机器人回传急停：处理该应答的同一刻失能并中止 Practice。
+                // 机器人清除急停之前，门禁持续拒绝使能（remoteEstop）。
+                if !remoteEstopWasReported { appendLog("Remote E-Stop reported by robot") }
+                if !remoteEstopWasReported || snapshot.control.enabled || sequencer.phase.isActive {
+                    stopForSafetyLocked(reason: "remote E-Stop")
+                }
+            }
         case .tcpEvent:
             break
         case .opModes(let modes):
@@ -482,18 +873,25 @@ public final class CoreBridge: @unchecked Sendable {
             status.txCount = tx
             status.rxCount = rx
         case .watchdogTripped(let frozen):
+            watchdogHealthy = false
             status.watchdogTripped = true
-            appendLog("Watchdog tripped: UI frozen \(String(format: "%.2f", frozen)) s — enable output suppressed")
+            appendLog("Watchdog tripped: UI thread silent \(String(format: "%.2f", frozen)) s — disabling")
+            stopForSafetyLocked(reason: "watchdog")
         case .watchdogRecovered:
+            watchdogHealthy = true
             status.watchdogTripped = false
             appendLog("Watchdog recovered")
         case .autoDisabled(let reason):
             status.autoDisabledReason = reason
-            snapshot.control.enabled = false
             appendLog("Auto disabled: \(reason)")
+            stopForSafetyLocked(reason: "auto-disabled: \(reason)")
         case .log(let line):
             appendLog(line)
         }
+        publishControlLocked()
+        let disable = pendingDisable; pendingDisable = nil
+        lock.unlock()
+        flushDisable(disable)
     }
 
     private func appendLog(_ line: String) {
