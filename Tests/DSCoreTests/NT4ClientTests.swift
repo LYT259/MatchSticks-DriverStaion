@@ -756,7 +756,17 @@ func nt4ClientTargetTests() {
     if probe >= 0 { SocketCompat.closeSocket(probe) }
     check(closedPort != 0, "finds a free loopback port")
     if closedPort != 0 {
-        fails("a closed loopback port", host: "127.0.0.1", port: closedPort, .transport("connection_refused"))
+        // 这里验的是「连接被拒」这一类分类，不是操作系统的时延。Windows 的 TCP 收到 RST 后会先重发 SYN，
+        // 约 2 秒才报拒绝，截止时间得给得比它长，否则 1 秒的截止只能等到超时
+        var patient = quick
+        #if os(Windows)
+        patient.connectTimeout = 5
+        #endif
+        let client = NT4Client(options: patient)
+        let failure = ntError { try client.connect(host: "127.0.0.1", port: closedPort, policy: .headlessReadOnly) }
+        check(failure == .transport("connection_refused"),
+              "a closed loopback port: transport(\"connection_refused\") (got \(String(describing: failure)))")
+        check(!client.isConnected, "a closed loopback port: leaves the client disconnected")
     }
 
     // 连上之后重复 connect 被拒，状态不被破坏

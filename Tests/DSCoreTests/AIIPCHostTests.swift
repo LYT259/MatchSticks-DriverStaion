@@ -566,11 +566,17 @@ func aiIPCHostHandshakeTests() {
             survivor.close()
         }
     }
+    // 同一个相对写法，两边的毛病不同：类 Unix 上它是相对路径，Windows 上它根本不是管道名
+    #if os(Windows)
+    let notAnEndpoint = AILocalEndpoint.Defect.notAPipeName
+    #else
+    let notAnEndpoint = AILocalEndpoint.Defect.relativePath
+    #endif
     if let failure = aiHostFailure({
         _ = try AIIPCHost(endpoint: AILocalEndpoint(address: "relative/path"),
                           policy: AIPolicyAuthority(policy: .headlessReadOnly))
     }) {
-        check(failure == .invalidEndpoint(.relativePath), "a relative endpoint is refused (\(failure))")
+        check(failure == .invalidEndpoint(notAnEndpoint), "a relative endpoint is refused (\(failure))")
     } else {
         check(false, "a relative endpoint is refused")
     }
@@ -972,12 +978,15 @@ func aiIPCHostAbuseTests() {
         check(false, "a second concurrent session is refused")
     }
     check(fixture.host.activeSessionCount == 1, "the refused session is not counted")
+    // 连不上要报出来：用 if let 静默跳过的话，后面只有「审计里有几条回绝」这一条会失败，看不出是拨号没成
     if let raw = try? AIRawClient(fixture.endpoint) {
         let reply = raw.hello(token: fixture.token, id: .int(77))
         check(aiDenied(reply, "RATE_LIMITED", "too_many_sessions") && reply?["id"].intValue == 77,
               "the refusal names the reason and echoes the id")
         check(aiDisconnected(raw.readLine(timeoutMs: aiHostCloseTimeoutMs)), "the host disconnects after the refusal")
         raw.close()
+    } else {
+        check(false, "a raw client reaches a full host")
     }
     if let mute = try? AIRawClient(fixture.endpoint) {
         // 一句话不说的多余连接：等一小会儿之后照样回绝，接受循环不会被它卡死
@@ -988,9 +997,22 @@ func aiIPCHostAbuseTests() {
         check(elapsed >= 0.9 && elapsed < 3, "the refusal does not wait for the full handshake deadline (\(elapsed)s)")
         check(aiDisconnected(mute.readLine(timeoutMs: aiHostCloseTimeoutMs)), "the host disconnects after the refusal")
         mute.close()
+    } else {
+        check(false, "a silent raw client reaches a full host")
     }
-    check(aiWaitFor { fixture.auditRecords().filter { $0.reason == "too_many_sessions" }.count >= 3 },
-          "the refusals are audited")
+    // 失败时把审计里到底有什么写进断言：记录总数、回绝条数、最后几条的动作与原因、读取错误、最近一次写入失败
+    var auditNote = "not read"
+    check(aiWaitFor {
+        do {
+            let records = try fixture.audit?.read() ?? []
+            let refusals = records.filter { $0.reason == "too_many_sessions" }.count
+            auditNote = "records=\(records.count) refusals=\(refusals) last=\(records.suffix(8).reversed().map { "\($0.action):\($0.reason ?? "-")" }.joined(separator: " "))"
+            return refusals >= 3
+        } catch {
+            auditNote = "the audit file cannot be read: \(error)"
+            return false
+        }
+    }, "the refusals are audited (\(auditNote); lastWriteFailure=\(String(describing: fixture.audit?.lastWriteFailure)))")
     check(first.isConnected && aiCall(first, "policy") != nil, "the session that holds the slot keeps working")
     aiEndSession(fixture, first)
     let third = fixture.client()

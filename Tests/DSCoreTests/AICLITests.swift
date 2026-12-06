@@ -196,7 +196,13 @@ func aiCLIContractTests() {
     aiCLIFailure(AICLIRun(["--endpoint", "relative/path", "status"], environment: environment),
                  .invalidArgument, "invalid_endpoint", "a relative endpoint")
     let detail = AICLIRun(["--endpoint", "relative/path", "status"], environment: environment)
-    check(detail.first["error"]["detail"].stringValue == "relative_path", "the endpoint failure carries a machine-readable detail")
+    // 类 Unix 上它是相对路径；Windows 上它不是管道名
+    #if os(Windows)
+    let endpointDetail = "not_a_pipe_name"
+    #else
+    let endpointDetail = "relative_path"
+    #endif
+    check(detail.first["error"]["detail"].stringValue == endpointDetail, "the endpoint failure carries a machine-readable detail")
     aiCLIFailure(AICLIRun(["--", "--help"], environment: environment),
                  .methodNotFound, "unknown_command", "everything after -- is a command word")
     aiCLIFailure(AICLIRun(["schema", "extra"], environment: environment),
@@ -569,7 +575,13 @@ func aiCLIDirectNT4Tests() {
     aiCLIFailure(AICLIRun(["nt", "list", "--host", "127.0.0.1", "--port", "0"]), .invalidArgument, "invalid_port", "port zero")
     aiCLIFailure(AICLIRun(["nt", "list", "--host", "127.0.0.1", "--port", "65536"]), .invalidArgument, "invalid_port", "an out-of-range port")
     aiCLIFailure(AICLIRun(["nt", "list", "--host", "127.0.0.1", "--port", "abc"]), .invalidArgument, "invalid_port", "a non-numeric port")
-    aiCLIFailure(AICLIRun(["nt", "list", "--host", "127.0.0.1", "--port", "1", "--timeout-ms", "400"]),
+    // Windows 的 TCP 收到 RST 后会先重发 SYN，约 2 秒才报拒绝；截止时间要给得比它长，否则只能等到超时
+    #if os(Windows)
+    let closedPortTimeout = "5000"
+    #else
+    let closedPortTimeout = "400"
+    #endif
+    aiCLIFailure(AICLIRun(["nt", "list", "--host", "127.0.0.1", "--port", "1", "--timeout-ms", closedPortTimeout]),
                  .notConnected, "connection_refused", "a closed port")
     aiCLIFailure(AICLIRun(["nt", "set", "/X", "1"] + direct), .methodNotFound, "unknown_command", "no NT4 write command")
     aiCLIFailure(AICLIRun(["nt", "get", "relative"] + direct), .invalidArgument, "invalid_topic", "a malformed topic")

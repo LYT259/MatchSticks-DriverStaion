@@ -195,10 +195,11 @@ func aiLocalEndpointTests() {
     check(aiEndpointDefect("\\\\.\\pipe\\" + String(repeating: "x", count: 300)) == .notAPipeName, "an over-long pipe name is rejected")
     check(aiEndpointDefect("\\\\.\\pipe\\MatchSticks-AI") == nil, "a well-formed pipe name is accepted")
     let endpoint = AILocalEndpoint(address: AILocalEndpoint.defaultPipeName)
-    check(endpoint.tokenFilePath(environment: { $0 == AILocalEndpoint.tokenEnvironment ? "C:\\\\t\\\\token" : nil }) == "C:\\\\t\\\\token",
+    check(endpoint.tokenFilePath(environment: { $0 == AILocalEndpoint.tokenEnvironment ? "C:\\t\\token" : nil }) == "C:\\t\\token",
           "the token file location can be overridden")
-    let local = endpoint.tokenFilePath(environment: { $0 == "LOCALAPPDATA" ? "C:\\\\Users\\\\u\\\\AppData\\\\Local" : nil })
-    check(local == "C:\\\\Users\\\\u\\\\AppData\\\\Local\\\\MatchSticks-DriverStation\\\\ai-cli.token",
+    // %LOCALAPPDATA% 里是普通的单反斜杠路径
+    let local = endpoint.tokenFilePath(environment: { $0 == "LOCALAPPDATA" ? "C:\\Users\\u\\AppData\\Local" : nil })
+    check(local == "C:\\Users\\u\\AppData\\Local\\MatchSticks-DriverStation\\ai-cli.token",
           "the default token file lives under LOCALAPPDATA (\(local))")
     #else
     func environment(_ key: String, _ value: String?) -> (String) -> String? { { $0 == key ? value : nil } }
@@ -334,20 +335,25 @@ func aiLocalTransportLoopbackTests() {
         listener.stop()
         return
     }
+    // 连接刚建立、回显服务端还在等它的第一行：这几帧必须在写出之前就被拦下。
+    // 真写出去了，服务端读到的第一行就不是 ping，下面「服务端读到的就是发出去的那一行」会跟着失败。
+    // 放在对端已经关闭之后再验是不行的：那时写失败也返回 false，实现错了照样通过。
+    let small = AILineFramer(stream: stream, maximumLineBytes: 2048)
+    // 这里要的是真带换行字节的帧：JSON 编码会把字符串里的换行转义成两个字符，编出来的帧里没有 0x0A
+    check(small.writeLine(Data("{\"nl\":\"a\nb\"}".utf8), timeoutMs: 100) == false,
+          "a frame with a newline inside is never written")
+    check(small.writeLine(AIJSON.encodeLine(["already": "a line"]), timeoutMs: 100) == false,
+          "a frame that already ends with a newline is not written twice")
+    check(small.writeLine(Data(repeating: 0x20, count: 4096), timeoutMs: 100) == false, "a frame over the line limit is never written")
+    check(AILineFramer(stream: stream, maximumLineBytes: 16).maximumLineBytes == 1024, "the line limit never drops below 1 KiB")
+
     let framer = AILineFramer(stream: stream)
     check(framer.writeLine(Data(AIJSON.encodeToString(["ping": 1]).utf8), timeoutMs: 2000), "a line is written")
     var pong: AIJSON?
     if case .line(let data) = framer.readLine(timeoutMs: 2000) { pong = try? AIJSON.decode(data) }
     check(pong?["pong"].boolValue == true && (pong?["peer"].stringValue?.isEmpty == false),
           "a line comes back with the peer description (\(String(describing: pong)))")
-    check(received.load()?["ping"].intValue == 1, "the server read the line that was sent")
-    let small = AILineFramer(stream: stream, maximumLineBytes: 2048)
-    check(small.writeLine(Data(AIJSON.encodeToString(["nl": "a\nb"]).utf8), timeoutMs: 100) == false,
-          "a frame with a newline inside is never written")
-    check(small.writeLine(AIJSON.encodeLine(["already": "a line"]), timeoutMs: 100) == false,
-          "a frame that already ends with a newline is not written twice")
-    check(small.writeLine(Data(repeating: 0x20, count: 4096), timeoutMs: 100) == false, "a frame over the line limit is never written")
-    check(AILineFramer(stream: stream, maximumLineBytes: 16).maximumLineBytes == 1024, "the line limit never drops below 1 KiB")
+    check(received.load()?["ping"].intValue == 1, "the server read the line that was sent, and nothing before it")
     check(echoDone.wait(timeout: .now() + 5) == .success, "the echo server finishes")
     check(framer.readLine(timeoutMs: 1_000) == .closed, "a closed peer reads as closed")
     stream.close()
