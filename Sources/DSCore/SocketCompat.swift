@@ -877,9 +877,10 @@ public enum SocketCompat {
         guard count > 0, count <= 1 << 20 else { return nil }
         var bytes = [UInt8](repeating: 0, count: count)
         #if os(Windows)
-        // BCryptGenRandom：系统 CSPRNG（bcrypt.dll）。算法句柄传空表示用系统默认提供程序。
+        // BCryptGenRandom：系统 CSPRNG（bcrypt.dll）。带 BCRYPT_USE_SYSTEM_PREFERRED_RNG（0x2）时算法句柄必须是空的，
+        // 用的是系统首选的随机数生成器；句柄为空却不带这个标志，文档给的句柄要求不满足，拿到的是 STATUS_INVALID_HANDLE。
         let status = bytes.withUnsafeMutableBytes { raw -> Int32 in
-            BCryptGenRandom(nil, raw.bindMemory(to: UInt8.self).baseAddress, ULONG(count), 0)
+            BCryptGenRandom(nil, raw.bindMemory(to: UInt8.self).baseAddress, ULONG(count), ULONG(0x0000_0002))
         }
         return status == 0 ? bytes : nil
         #else
