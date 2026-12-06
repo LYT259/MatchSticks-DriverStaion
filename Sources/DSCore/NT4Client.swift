@@ -365,10 +365,12 @@ public final class NT4Client: @unchecked Sendable {
         }
     }
 
-    /// 只收 IPv4 字面量或 localhost，一律规整成点分十进制。
+    /// 只收 IPv4 字面量或 localhost，一律规整成点分十进制。带前导零的字面量这里照样规整，
+    /// 但策略层不把它当回环（见 AIPolicy.isLoopbackAddress），只读策略下连之前就被拒。
     static func resolvedAddresses(for host: String) throws -> [String] {
         if let numeric = SocketCompat.parseIPv4(host) { return [SocketCompat.ipv4AddressString(numeric)] }
-        if host == "::1" { throw Failure.invalidArgument("ipv6_not_supported") }
+        // 策略层认 ::1 是回环；拨号这一层暂时只有 IPv4，所以它和带方括号的写法都在这里说清楚
+        if host == "::1" || host == "[::1]" { throw Failure.invalidArgument("ipv6_not_supported") }
         guard host.lowercased() == "localhost" else { throw Failure.invalidArgument("hostname_not_supported") }
         let addresses = SocketCompat.resolveIPv4Hosts("localhost").compactMap { text in
             SocketCompat.parseIPv4(text).map(SocketCompat.ipv4AddressString)

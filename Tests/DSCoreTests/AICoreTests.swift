@@ -405,6 +405,45 @@ func aiPolicyTargetTests() {
     }
     check(AIPolicy.isLoopbackAddress("127.0.0.1") && !AIPolicy.isLoopbackAddress("128.0.0.1"), "loopback is 127.0.0.0/8")
 
+    // IPv6 回环（#160）：策略层认 ::1，方括号写法是同一个地址；拨号层另有自己的限制（ipv6_not_supported）
+    check(AIPolicy.isLoopbackAddress("::1") && AIPolicy.isLoopbackAddress("[::1]"),
+          "::1 is a loopback address, bracketed or not")
+    let ipv6 = AIPolicyTarget.verify(configuredHost: "::1", resolvedAddresses: ["::1"], peerAddress: "::1")
+    check(ipv6.verifiedLoopback && ipv6.rejection == nil, "an all-::1 target is a verified loopback target")
+    let dualStack = AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: ["::1", "127.0.0.1"],
+                                          peerAddress: "127.0.0.1")
+    check(dualStack.verifiedLoopback && dualStack.rejection == nil,
+          "a dual-stack localhost answer connected over IPv4 is a verified loopback target")
+    let overV6 = AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: ["::1", "127.0.0.1"], peerAddress: "::1")
+    check(overV6.verifiedLoopback && overV6.rejection == nil,
+          "a dual-stack localhost answer connected over ::1 is a verified loopback target")
+
+    // 只认规范写法：展开的 IPv6、前导零、IPv4 映射地址都不当回环
+    for text in ["0:0:0:0:0:0:0:1", "0000:0000:0000:0000:0000:0000:0000:0001", "0::1", "::01", "::0", "::", "::2",
+                 "0:0:0:0:0:0:0:0", "::ffff:127.0.0.1", "::ffff:7f00:1", "0:0:0:0:0:ffff:7f00:1",
+                 "127.0.0.01", "0127.0.0.1", "127.000.000.001", "127.0.0.0.1", "127.0.0.1 ", "[::1].evil.example",
+                 "[::1]:9000"] {
+        check(!AIPolicy.isLoopbackAddress(text) && !AIPolicy.isLoopbackHost(text),
+              "\(text.debugDescription) is not accepted as loopback")
+    }
+    check(AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: ["::ffff:127.0.0.1"], peerAddress: nil)
+            .rejection?.reason == "resolved_target_not_loopback",
+          "an IPv4-mapped loopback address in the answer is rejected")
+    check(AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: ["::1", "::ffff:127.0.0.1"], peerAddress: nil)
+            .rejection?.reason == "resolved_target_not_loopback",
+          "one IPv4-mapped address next to ::1 is still a rejection")
+    check(AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: ["::1", "127.0.0.1"], peerAddress: "::ffff:127.0.0.1")
+            .rejection?.reason == "peer_not_loopback",
+          "an IPv4-mapped peer is not a loopback peer")
+    let mapped = AIPolicyTarget.verify(configuredHost: "::ffff:127.0.0.1", resolvedAddresses: ["::ffff:127.0.0.1"],
+                                       peerAddress: "::ffff:127.0.0.1")
+    check(!mapped.verifiedLoopback && mapped.rejection == nil, "an IPv4-mapped target is treated as a real target, not as loopback")
+    let padded = AIPolicyTarget.verify(configuredHost: "127.0.0.01", resolvedAddresses: ["127.0.0.1"], peerAddress: "127.0.0.1")
+    check(!padded.verifiedLoopback && padded.rejection == nil, "a zero-padded IPv4 literal is treated as a real target, not as loopback")
+    check(AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: ["127.0.0.01"], peerAddress: nil)
+            .rejection?.reason == "resolved_target_not_loopback",
+          "a zero-padded address in the answer is rejected")
+
     // 三重核验：配置目标、解析结果、已连接对端
     func rejection(_ host: String, _ resolved: [String]?, _ peer: String?) -> AIDenial? {
         AIPolicyTarget.verify(configuredHost: host, resolvedAddresses: resolved, peerAddress: peer).rejection

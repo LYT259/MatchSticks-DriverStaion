@@ -735,6 +735,11 @@ func nt4ClientTargetTests() {
     }
 
     fails("IPv6 loopback", host: "::1", .invalidArgument("ipv6_not_supported"))
+    // 策略层认 ::1 是回环，拨号这一层暂时只拨 IPv4：带方括号的写法也是同一个原因（#160）
+    fails("a bracketed IPv6 loopback", host: "[::1]", .invalidArgument("ipv6_not_supported"))
+    // 带前导零的字面量不算回环：按没核实的目标对待，只读策略下拒掉，不拨
+    fails("a zero-padded loopback literal", host: "127.0.0.01",
+          .denied(AIDenial(code: .deniedByPolicy, reason: "real_robot_not_allowed", missing: "allowRealRobot")))
     fails("a DNS name", host: "example.com", .invalidArgument("hostname_not_supported"))
     fails("a loopback-looking name", host: "localhost.evil.example", .invalidArgument("hostname_not_supported"))
     fails("an empty host", host: "", .invalidArgument("hostname_not_supported"))
