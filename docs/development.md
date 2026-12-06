@@ -2,7 +2,7 @@
 
 > 本文面向贡献者：构建、仓库结构、分支模型、三平台全量验证、发版规则与兼容边界。面向 FIRST 用户的介绍见各语言 README（`README.md`、`README.zh-CN.md` 等 8 份，语言集合与 PathBlender 一致）；应用界面语言为简体中文 / English。权威计划书《可行性研究报告》为内部文档，不入公开库。
 
-> 📦 当前状态：**Phase 1–4（无硬件部分）完成**（2026-10-01：Apple 全量 UI 重做、Sparkle 应用内自动更新、内置 WebUI、摄像头 MOCK 通道、0x2E 手柄输出协议侧、打包版 E2E、分发配套；发布线当前 v0.1.0-alpha.7）。剩余为真机联调项——照单执行见 [docs/bench-checklist.md](bench-checklist.md)。
+> 📦 当前状态：**Phase 1–4（无硬件部分）完成**（2026-10-01：Apple 全量 UI 重做、Sparkle 应用内自动更新、内置 WebUI、摄像头 MOCK 通道、0x2E 手柄输出协议侧、打包版 E2E、分发配套；发布线当前 v0.2.0-alpha.1，2026-12-06）。剩余为真机联调项——照单执行见 [docs/bench-checklist.md](bench-checklist.md)。
 
 ## 从源码构建
 

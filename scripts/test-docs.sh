@@ -77,8 +77,8 @@ for doc in public_docs:
                 require(fragment in heading_slugs(anchor_doc.read_text(encoding="utf-8")),
                         f"{doc}: 链接锚点不存在：{target}")
 
-contains(development, "发布线当前 v0.1.0-alpha.7")
-absent(development, "发布线当前 v0.1.0-alpha.6")
+contains(development, "发布线当前 v0.2.0-alpha.1")
+absent(development, "发布线当前 v0.1.0-alpha.7")
 contains(development, "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer")
 absent(development, "Xcode-beta.app")
 
@@ -216,7 +216,9 @@ for doc in [development, release_kit] + rule_files:
 contains(release_kit, "勾选 **Set as a pre-release**")
 contains(release_kit, "Release 正文写改动内容")
 # 并发发布会话不得用旧 appcast 快照覆盖线上新增条目。
-contains(release_kit, "gh release download v0.1.0-alpha.8 -p appcast.xml")
+contains(release_kit, "gh release download v0.2.0-alpha.1 -p appcast.xml")
+absent(release_kit, "gh release download v0.1.0-alpha.8")
+contains(release_kit, "SUStandardVersionComparator")
 contains(release_kit, "临上传前")
 contains(release_kit, "旧条目数只增不减")
 contains(release_kit, "逐项断言")
