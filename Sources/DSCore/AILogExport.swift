@@ -6,9 +6,9 @@ import Foundation
 // 解析完符号链接之后仍然要在目录内；三种格式各出一个结构化摘要。
 //
 // 文件损坏时回明确的错误码（CORRUPT_FILE），已经读出来的部分附在错误里，任何情况下都不崩溃。
-// 这里的扫描器全部自己写、逐字节核对边界，不复用 DSLogFile / WPILogFile 的读取器：
-// 那两个读取器假定文件是自己写的（WPILogFile 的记录头里时间戳长度字段能到 16 字节，移位时会整数溢出），
-// 喂一个被改坏的文件就会崩。
+// 这里的扫描器全部自己写、逐字节核对边界，不复用 DSLogFile / WPILogFile 的读取器。
+// 那两个读取器是为读回自己写出的文件准备的：WPILogFile 遇到不完整就整份报错，不返回已经读出的部分，
+// 其余的损坏察觉不到；DSLogFile 对损坏内容不报错，末尾不足一条的条目直接丢掉。
 
 public enum AILogExport {
     public struct Outcome: Error {
