@@ -40,7 +40,7 @@ Vérifiez le fichier avec le `SHA256SUMS` du même release.
 
 ## Mises à jour
 
-L'app interroge GitHub au lancement et télécharge les nouvelles versions en arrière-plan. Un bouton rond dans la barre d'outils affiche la progression ; cliquez à nouveau à 100 % pour redémarrer et installer. Choisissez le canal stable ou beta dans les Réglages. Pas de redémarrage pendant que le robot est activé, connecté ou l'E-Stop verrouillé.
+L'app interroge GitHub au lancement et télécharge les nouvelles versions en arrière-plan. Pendant le téléchargement, une petite pastille bleue affiche le pourcentage. Un cercle bleu signifie que la mise à jour est prête ; cliquez une fois pour redémarrer et installer. Un cadenas apparaît quand le robot est activé, connecté ou l'arrêt d'urgence enclenché. Choisissez le canal stable ou beta dans les Réglages. Si une mise à jour est prête quand vous quittez, elle s'installe à la fermeture.
 
 Les versions jusqu'à la v0.1.0-alpha.7 ne peuvent pas vérifier la nouvelle signature de mise à jour. Installez à la main la v0.1.0-beta.20261128.1 ou une version plus récente une fois ; ensuite, les mises à jour intégrées refonctionnent.
 
@@ -49,6 +49,7 @@ Les versions jusqu'à la v0.1.0-alpha.7 ne peuvent pas vérifier la nouvelle sig
 - Pas pour les compétitions officielles.
 - macOS uniquement.
 - La mise en service sur robot réel est en cours ; la vibration des manettes et le flux caméra de SystemCore attendent une vérification sur banc.
+- Les touches d'arrêt et les verrous d'activation n'ont été vérifiés que par des tests automatisés et le simulateur local. L'invite réelle d'Input Monitoring, les touches réelles en arrière-plan et le matériel réel du robot n'ont pas encore été testés.
 - Les mises à jour intégrées contre le vrai flux GitHub n'ont pas encore été vérifiées sur un client réel. Si rien n'apparaît, téléchargez le `.dmg`.
 
 ## Confidentialité

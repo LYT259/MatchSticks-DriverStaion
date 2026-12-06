@@ -40,7 +40,7 @@ Comprueba el archivo con `SHA256SUMS` del mismo release.
 
 ## Actualizaciones
 
-La app consulta GitHub al arrancar y descarga las versiones nuevas en segundo plano. Un botón redondo en la barra de herramientas muestra el progreso; vuelve a pulsarlo al llegar al 100 % para reiniciar e instalar. Elige el canal stable o beta en Ajustes. No se reinicia mientras el robot está habilitado, conectado o con el E-Stop activado.
+La app consulta GitHub al arrancar y descarga las versiones nuevas en segundo plano. Durante la descarga, una píldora azul muestra el porcentaje. Un círculo azul indica que la actualización está lista; haz clic una vez para reiniciar e instalar. Aparece un candado mientras el robot está habilitado, conectado o con el E-Stop activado. Elige el canal stable o beta en Ajustes. Si hay una actualización lista al salir, se instala al salir.
 
 Las versiones hasta la v0.1.0-alpha.7 no pueden verificar la nueva firma de actualizaciones. Instala a mano la v0.1.0-beta.20261128.1 o posterior una vez; después, las actualizaciones integradas vuelven a funcionar.
 
@@ -49,6 +49,7 @@ Las versiones hasta la v0.1.0-alpha.7 no pueden verificar la nueva firma de actu
 - No para competiciones oficiales.
 - Solo macOS.
 - La puesta en marcha con el robot real sigue en curso; la vibración de los mandos y el flujo de cámara de SystemCore esperan verificación en banco.
+- Las teclas de parada y los bloqueos de habilitación solo se verificaron con pruebas automáticas y el simulador local. El aviso real de Input Monitoring, las pulsaciones reales en segundo plano y el hardware real del robot aún no se han probado.
 - Las actualizaciones integradas contra GitHub real aún no se han verificado en un cliente real. Si no aparece nada, descarga el `.dmg`.
 
 ## Privacidad
