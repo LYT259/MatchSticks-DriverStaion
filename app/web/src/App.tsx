@@ -21,9 +21,9 @@ const PAGES: Record<Page, (props: PageProps) => React.JSX.Element> = {
   camera: CameraPage, messages: MessagesPage, permissions: PermissionsPage, settings: SettingsPage,
 };
 
-function renderPage(page: Page, status: CoreStatus, derived: Derived) {
+function renderPage(page: Page, status: CoreStatus, derived: Derived, onNavigate: (next: Page) => void) {
   const Page = PAGES[page];
-  return <Page status={status} derived={derived} />;
+  return <Page status={status} derived={derived} onNavigate={onNavigate} />;
 }
 
 function LiveApp() {

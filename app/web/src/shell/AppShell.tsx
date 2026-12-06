@@ -7,7 +7,7 @@ import { StatusBar } from "./StatusBar";
 import { SafetyBar } from "./SafetyBar";
 
 export function AppShell({ render, reference }: {
-  render: (page: Page, status: CoreStatus, derived: Derived) => ReactNode;
+  render: (page: Page, status: CoreStatus, derived: Derived, onNavigate: (p: Page) => void) => ReactNode;
   reference?: { page: Page; setPage: (p: Page) => void; status: CoreStatus; team: number; systemDark: boolean };
 }) {
   const [statePage, setStatePage] = useState<Page>("operation");
@@ -25,10 +25,10 @@ export function AppShell({ render, reference }: {
         <StatusBar status={status} derived={derived} onNavigate={setPage} />
         <div className="main-divider" />
         <div className="main-content">
-          {render(page, status, derived)}
+          {render(page, status, derived, setPage)}
         </div>
         <div className="main-divider" />
-        <SafetyBar status={status} derived={derived} />
+        <SafetyBar status={status} derived={derived} onNavigate={setPage} />
       </main>
     </div>
   );

@@ -118,6 +118,8 @@ button.status-item:hover { background: var(--hover); }
 .elapsed-value { font-size: 15px; line-height: var(--lh15); font-weight: 600; font-variant-numeric: tabular-nums; }
 .safety-divider { width: 1px; height: 36px; flex: none; background: var(--separator); margin: 0 3px; }
 .safety-explain { display: flex; align-items: center; gap: 10px; font-size: 12px; line-height: var(--lh12); color: var(--text-secondary); }
+.safety-alerts { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; font-size: 11px; line-height: var(--lh11); }
+.safety-alert { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 
 /* ---------- buttons ---------- */
 /* DSActionStyle: label in 12/medium, 11×5 padding, min height 30, 7px radius. */

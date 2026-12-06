@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { core, type CoreStatus } from "./core";
 import { isReferenceMode } from "./reference";
 
-// The Rust pump has not emitted anything yet; this is a neutral, fully-off status.
+// The Rust pump has not emitted anything yet; this is a neutral, fail-closed status.
 export const idleStatus: CoreStatus = {
   team: 0, commState: "idle", host: null, enabled: false, estopLatched: false, mode: 0, alliance: 0,
   enableRefused: null, watchdogTripped: false, autoDisabledReason: null, lossPercent: null,
@@ -10,6 +10,10 @@ export const idleStatus: CoreStatus = {
   ramTotalBytes: null, diskFreeBytes: null, watchdogFed: null, cpuCores: [],
   canUtilizationPercent: null, canBusOffCount: null, canTxFullCount: null, robot: {}, opModes: [],
   joystickCount: 0, practice: { active: false, phase: "idle", phaseName: "", remaining: 0, progress: 0 }, events: [], logs: [], logSeq: 0,
+  remoteEstopReported: false, watchdogHealthy: true, globalStopReady: false, globalStopState: "notReported",
+  stopGateExempt: false, probeSession: false, canEnable: false, enableRefusal: "notConnected",
+  canStartPractice: false, practiceRefusal: "notConnected", configLocked: false, lifecycleMonitor: "unknown",
+  heartbeatAgeMillis: null,
 };
 
 export function useCoreStatus(): CoreStatus {

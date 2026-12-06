@@ -1,7 +1,9 @@
 network 25 light
 keyboard 25 light
+desktopcomputer 26 light
 shield 25 light
 info.circle 11 medium
+checkmark.circle.fill 11 medium
 checkmark.circle 11 medium
 exclamationmark.triangle.fill 11 medium
 info.circle 12 regular

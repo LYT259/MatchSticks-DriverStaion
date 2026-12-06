@@ -6,16 +6,16 @@
 #      主窗口带注入脚本、关窗失能只认主窗口）、FFI 常量与 Swift 源码对齐、键码映射、Windows 消息分类、
 #      Rust ↔ Swift 新 C ABI 往返、macOS 生命周期观察者真的被系统通知触发（tests/lifecycle_macos.rs，
 #      自带 main、主线程）。
-#   ② 注入脚本：node --test tests/shell_bridge.test.mjs —— 前台停机键 / 使能和弦 / Esc+I 的判定表，
-#      心跳只经 core_heartbeat；脚本本身不改任何界面。
+#   ② 注入脚本与前端安全对等：node --test app/src-tauri/tests/shell_bridge.test.mjs 与
+#      app/web/tests/safety-parity.test.mjs —— 前台停机键 / 使能和弦 / Esc+I、后端门禁唯一真源、
+#      原因码双语提示、未就绪隐藏快捷键提示、stopGateExempt / lifecycleMonitor、急停不复位、纯失能通道。
 #   ③ 冒烟（仅 macOS：真 Tauri 应用 + 真 WKWebView，窗口落在内建屏）：
 #      MDS_SMOKE=core   不连机器人：看门狗在前端心跳停止时触发并失能、恢复后不自动重新使能、
 #                       探针会话与回环豁免如实上报、生命周期失能、严格 CSP 生效且页面照常加载。
 #      MDS_SMOKE=robot  本脚本自己起一份 MatchSticksDriverStaionSim：使能真的到达机器人、使能后运行态
 #                       配置锁与维护锁被后端拒绝、看门狗触发后机器人端看到失能、全局空格经 C ABI 锁存
 #                       E-Stop 且重复的急停意图不会把它清掉。
-# 不覆盖：界面本身（全项目 UI 由 Antigravity 负责；状态字段如何展示见 ADR-0021 的交接清单）、
-#        Windows / Linux 上的全局停机监听与生命周期监视（只在对应平台的真实机器上可验）。
+# 不覆盖：Windows / Linux 上的全局停机监听与生命周期监视（只在对应平台的真实机器上可验）。
 #
 # 用法：scripts/test-tauri-shell.sh [--no-smoke]
 # 环境：
@@ -81,8 +81,14 @@ swift build --product DSCoreFFI
 step "① Rust：cargo test"
 (cd app/src-tauri && cargo test)
 
-step "② 注入脚本：node --test"
+step "② 注入脚本与前端安全对等：node --test"
 node --test app/src-tauri/tests/shell_bridge.test.mjs
+if [ "$SMOKE" = 1 ] && [ "$(uname -s)" = "Darwin" ]; then
+    [ -d app/node_modules ] || die "缺 app/node_modules（先：cd app && npm ci）"
+    MDS_REQUIRE_WEB_RENDER_TESTS=1 node --test app/web/tests/safety-parity.test.mjs
+else
+    node --test app/web/tests/safety-parity.test.mjs
+fi
 
 if [ "$SMOKE" != 1 ]; then
     echo
