@@ -184,8 +184,10 @@ public final class CoreBridge: @unchecked Sendable {
     private var pendingDisable: String?
     private var disableSenderForTest: ((String) -> Void)?
 
+    /// 单调时钟，只用来算时间差（心跳年龄）。与 `DSClient` 同源：`DispatchTime` 的运行时间时钟，睡眠期间不走，
+    /// 醒来不会凭空多出一段「界面没心跳」。
     public static func monotonicNow() -> Date {
-        Date(timeIntervalSince1970: ProcessInfo.processInfo.systemUptime)
+        Date(timeIntervalSince1970: Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000)
     }
 
     public init(client: DSClient = DSClient(), now: @escaping () -> Date = CoreBridge.monotonicNow) {
