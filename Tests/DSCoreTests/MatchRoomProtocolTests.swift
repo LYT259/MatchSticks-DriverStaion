@@ -588,7 +588,52 @@ func matchRoomSnapshotValidationTests() {
 // 房间协议只同步时间表与协作状态。这条守卫把 ADR-0017 的安全边界变成三平台都能执行的断言：
 // 房间源码只能 import Foundation，不得出现任何控制字、机器人客户端、Radio 或安全门的符号——
 // 从源头上保证房间代码碰不到使能、急停、模式与 Radio 配置。
+
+/// 源码里不许出现的符号。只看代码，注释里提到不算。
+private let roomForbiddenSymbols = ["ControlWord", "MRCControlWord", "NIMode", "MRCMode", "RequestWord", "MRCRequestWord",
+                                    "JoystickData", "DSClient", "RadioProbe", "PracticeSequencer", "SafetyGate",
+                                    "UpdateSafetyGate", "snapshotProvider", "manualIP", "teamNumber"]
+private let roomForbiddenWords = ["estop", "enabled", "fmsattached"]
+
+/// 把源码按行切开，LF、CRLF、CR 三种换行都认。
+/// Windows 上检出的源码是 CRLF，而 Swift 把「\r\n」当成一个字符：按字符找「\n」找不到，整份文件会算成一行
+/// （2026-12-06 首次 Windows 运行实测）。按字素簇同时认这三种换行，三平台切出来的行才一样。
+private func roomSourceLines(_ text: String) -> [String] {
+    text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" }).map(String.init)
+}
+
+/// 扫描一份源码，返回行数与越界之处。
+private func roomBoundaryScan(_ text: String, file: String) -> (lines: Int, violations: [String]) {
+    var violations: [String] = []
+    let lines = roomSourceLines(text)
+    for (index, line) in lines.enumerated() {
+        let code = line.range(of: "//").map { String(line[..<$0.lowerBound]) } ?? line
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("import"), trimmed != "import Foundation" {
+            violations.append("\(file):\(index + 1): only Foundation may be imported, found \(trimmed)")
+        }
+        for word in roomForbiddenSymbols where code.contains(word) {
+            violations.append("\(file):\(index + 1): references \(word)")
+        }
+        let lower = code.lowercased()
+        for word in roomForbiddenWords where lower.contains(word) {
+            violations.append("\(file):\(index + 1): mentions \(word)")
+        }
+    }
+    return (lines.count, violations)
+}
+
 func matchRoomSafetyBoundaryTests() {
+    // 守卫自检：三种换行下切出来的行一样多，越界的 import 与控制字符号抓得到，注释里提到的不算。
+    let sample = ["import Foundation", "", "// DSClient estop enabled", "import Dispatch", "let gate = SafetyGate()"]
+    let expected = ["Sample.swift:4: only Foundation may be imported, found import Dispatch",
+                    "Sample.swift:5: references SafetyGate"]
+    for (label, newline) in [("LF", "\n"), ("CRLF", "\r\n"), ("CR", "\r")] {
+        let scan = roomBoundaryScan(sample.joined(separator: newline), file: "Sample.swift")
+        check(scan.lines == 5 && scan.violations == expected,
+              "the guard reads source the same way with \(label) line endings and catches what crosses the line")
+    }
+
     let sources = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()   // Tests/DSCoreTests
         .deletingLastPathComponent()   // Tests
@@ -600,9 +645,6 @@ func matchRoomSafetyBoundaryTests() {
     check(files.count == 6, "the room core is exactly six source files (found \(files.map(\.lastPathComponent)))")
     guard !files.isEmpty else { return }
 
-    let forbidden = ["ControlWord", "MRCControlWord", "NIMode", "MRCMode", "RequestWord", "MRCRequestWord",
-                     "JoystickData", "DSClient", "RadioProbe", "PracticeSequencer", "SafetyGate", "UpdateSafetyGate",
-                     "snapshotProvider", "manualIP", "teamNumber"]
     var violations: [String] = []
     var totalLines = 0
     for file in files {
@@ -610,21 +652,9 @@ func matchRoomSafetyBoundaryTests() {
             violations.append("\(file.lastPathComponent): unreadable")
             continue
         }
-        for (index, line) in text.components(separatedBy: "\n").enumerated() {
-            totalLines += 1
-            let code = line.range(of: "//").map { String(line[..<$0.lowerBound]) } ?? line
-            let trimmed = code.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("import"), trimmed != "import Foundation" {
-                violations.append("\(file.lastPathComponent):\(index + 1): only Foundation may be imported, found \(trimmed)")
-            }
-            for word in forbidden where code.contains(word) {
-                violations.append("\(file.lastPathComponent):\(index + 1): references \(word)")
-            }
-            let lower = code.lowercased()
-            for word in ["estop", "enabled", "fmsattached"] where lower.contains(word) {
-                violations.append("\(file.lastPathComponent):\(index + 1): mentions \(word)")
-            }
-        }
+        let scan = roomBoundaryScan(text, file: file.lastPathComponent)
+        totalLines += scan.lines
+        violations += scan.violations
     }
     check(totalLines > 1500, "all six room files were actually scanned (\(totalLines) lines)")
     check(violations.isEmpty,
