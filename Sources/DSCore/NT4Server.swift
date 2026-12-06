@@ -14,6 +14,31 @@ import Foundation
 //   - 二进制帧：msgpack 数组 [pubuid或topic_id, timestamp_us, type_id, value]（可拼接）
 //   - type_id：0 bool / 1 double / 2 int / 3 float / 4 string / 5 raw(protobuf)
 
+private final class CloseOnce: @unchecked Sendable {
+    let fd: Int32
+    private let lock = NSLock()
+    private var closed = false
+
+    init(_ fd: Int32) { self.fd = fd }
+
+    func close() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        lock.unlock()
+        SocketCompat.closeSocket(fd)
+    }
+
+    func shutdownAndClose() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        SocketCompat.shutdownReadWrite(fd)
+        lock.unlock()
+        SocketCompat.closeSocket(fd)
+    }
+}
+
 public final class NT4Server: @unchecked Sendable {
     public enum NT4Value {
         case boolean(Bool)
@@ -28,12 +53,13 @@ public final class NT4Server: @unchecked Sendable {
 
     private let port: UInt16
     private let lock = NSLock()
-    private var listenSock: Int32 = -1
+    private var listener: CloseOnce?
     private var runningFlag = false
+    private var lifecycleGeneration = 0
 
     private var topics: [String: (id: UInt32, type: String)] = [:]
     private var nextTopicID: UInt32 = 1
-    private var clients: [(sock: Int32, subscriptions: [String], publishers: [Int64: (name: String, type: String, topicID: UInt32)])] = []
+    private var clients: [(sock: Int32, subscriptions: [String], publishers: [Int64: (name: String, type: String, topicID: UInt32)], handle: CloseOnce, ready: Bool)] = []
 
     /// 机器人侧写入的值（DS 关心的状态位等）；任意线程回调
     public var onValue: ((String, NT4Value) -> Void)?
@@ -50,41 +76,55 @@ public final class NT4Server: @unchecked Sendable {
 
     public var listeningEndpoint: (host: String, port: UInt16)? {
         lock.lock(); defer { lock.unlock() }
-        guard runningFlag, listenSock >= 0, var address = SocketCompat.localAddress(listenSock) else { return nil }
+        guard runningFlag, let listener, var address = SocketCompat.localAddress(listener.fd) else { return nil }
         return (SocketCompat.ipString(of: &address), SocketCompat.port(of: address))
+    }
+
+    /// 已接入的客户端数（含握手中的连接）
+    public var connectionCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return clients.count
     }
 
     public func start(loopbackOnly: Bool = false) {
         lock.lock()
         guard !runningFlag else { lock.unlock(); return }
+        listener = nil
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
         runningFlag = true
         lock.unlock()
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            self?.listenLoop(loopbackOnly: loopbackOnly)
+            self?.listenLoop(loopbackOnly: loopbackOnly, generation: generation)
         }
     }
 
     public func stop() {
         lock.lock()
         runningFlag = false
-        let sock = listenSock
-        let clientSocks = clients.map(\.sock)
+        let listener = self.listener
+        let clientHandles = clients.map(\.handle)
         clients.removeAll()
         lock.unlock()
-        if sock >= 0 { SocketCompat.closeSocket(sock) }
-        for s in clientSocks { SocketCompat.shutdownReadWrite(s); SocketCompat.closeSocket(s) }
+        listener?.shutdownAndClose()
+        for handle in clientHandles { handle.shutdownAndClose() }
     }
 
     // MARK: 监听与握手
 
-    private func listenLoop(loopbackOnly: Bool) {
+    private func listenLoop(loopbackOnly: Bool, generation: Int) {
         let fd = SocketCompat.tcpSocket()
         guard fd >= 0 else {
             lock.lock(); runningFlag = false; lock.unlock()
             onLog?(tr("NT4 socket 创建失败"))
             return
         }
+        let listener = CloseOnce(fd)
         SocketCompat.setReuseAddress(fd)
+        lock.lock()
+        let currentListener = runningFlag && generation == lifecycleGeneration
+        lock.unlock()
+        guard currentListener else { listener.close(); return }
 
         var addr = loopbackOnly ? SocketCompat.loopbackAddress(port: port) : SocketCompat.anyAddress(port: port)
         let bound = SocketCompat.bindSocket(fd, &addr)
@@ -95,49 +135,67 @@ public final class NT4Server: @unchecked Sendable {
             } else {
                 onLog?(tr("NT4 监听失败 :%d（errno %d）", port, Int(SocketCompat.lastError)))
             }
-            SocketCompat.closeSocket(fd)
+            listener.close()
             return
         }
         guard var actualAddress = SocketCompat.localAddress(fd) else {
             lock.lock(); runningFlag = false; lock.unlock()
             onLog?(tr("NT4 监听失败 :%d（errno %d）", port, Int(SocketCompat.lastError)))
-            SocketCompat.closeSocket(fd)
+            listener.close()
             return
         }
         let actualHost = SocketCompat.ipString(of: &actualAddress)
         let actualPort = SocketCompat.port(of: actualAddress)
         lock.lock()
-        listenSock = fd
-        lock.unlock()
+        if runningFlag && generation == lifecycleGeneration {
+            self.listener = listener
+            lock.unlock()
+        } else {
+            lock.unlock()
+            listener.close()
+            return
+        }
         onLog?(tr("NT4 server 监听 %@:%d", actualHost, actualPort))
 
         while true {
             lock.lock()
-            let active = runningFlag
+            let active = runningFlag && generation == lifecycleGeneration && self.listener === listener
             lock.unlock()
-            if !active { SocketCompat.closeSocket(fd); return }
+            if !active { listener.close(); return }
             let client = SocketCompat.acceptSocket(fd)
-            guard client >= 0 else { break }
+            guard client >= 0 else { listener.close(); return }
+            let clientHandle = CloseOnce(client)
+            lock.lock()
+            let acceptsClient = runningFlag && generation == lifecycleGeneration && self.listener === listener
+            if acceptsClient {
+                clients.append((client, [], [:], clientHandle, ready: false))
+            }
+            lock.unlock()
+            guard acceptsClient else {
+                clientHandle.close()
+                listener.close()
+                return
+            }
+            SocketCompat.setReceiveTimeout(client, seconds: 1)
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                self?.handleConnection(client)
+                self?.handleConnection(client, handle: clientHandle)
             }
         }
-        SocketCompat.closeSocket(fd)
     }
 
-    private func handleConnection(_ fd: Int32) {
+    private func handleConnection(_ fd: Int32, handle: CloseOnce) {
         switch DirectInterface.bindAccepted(fd: fd) {
         case .bound, .noMatch:
             break
         case .failed(let code):
             onLog?(tr("NT4 机器人网卡绑定失败（errno %d），已关闭该连接", Int(code)))
-            SocketCompat.closeSocket(fd)
+            removeClient(fd, handle: handle)
             return
         }
         guard let request = Self.readHTTPHeader(fd),
               let key = Self.headerValue(request, "Sec-WebSocket-Key"),
               request.lowercased().contains("upgrade: websocket") else {
-            SocketCompat.closeSocket(fd)
+            removeClient(fd, handle: handle)
             return
         }
         let accept = Self.websocketAcceptKey(for: key)
@@ -147,46 +205,57 @@ public final class NT4Server: @unchecked Sendable {
             + "Sec-WebSocket-Protocol: \(Self.defaultSubprotocol)\r\n\r\n"
         let responseData = Data(response.utf8)
         guard SocketCompat.sendData(fd, responseData) == responseData.count else {
-            SocketCompat.closeSocket(fd)
+            removeClient(fd, handle: handle)
             return
         }
-        onLog?(tr("NT4 客户端已连接"))
-
+        SocketCompat.setReceiveTimeout(fd, seconds: 1)
         lock.lock()
-        clients.append((fd, [], [:]))
+        // 101 响应发出之前，这个套接字上只能有 HTTP 字节：DS 侧 publish 不得抢先写 WebSocket 帧
+        if let index = clients.firstIndex(where: { $0.sock == fd && $0.handle === handle }) {
+            clients[index].ready = true
+        }
         lock.unlock()
-        frameLoop(fd)
+        onLog?(tr("NT4 客户端已连接"))
+        frameLoop(fd, handle: handle)
     }
 
-    private func frameLoop(_ fd: Int32) {
+    private func frameLoop(_ fd: Int32, handle: CloseOnce) {
         var pending: [UInt8] = []
         while true {
             lock.lock()
             let active = runningFlag
-            let connected = clients.contains { $0.sock == fd }
+            let connected = clients.contains { $0.sock == fd && $0.handle === handle }
             lock.unlock()
-            if !active || !connected { return }
-            guard let (opcode, payload) = NT4Server.readFrame(fd, buffer: &pending) else { removeClient(fd); return }
-            switch opcode {
-            case 0x1: handleText(payload, from: fd)
-            case 0x2: handleBinary(payload, from: fd)
-            case 0x8:
-                _ = Self.writeFrame(fd, opcode: 0x8, payload: Data())
-                removeClient(fd)
+            if !active || !connected { removeClient(fd, handle: handle); return }
+            switch NT4Server.readFrame(fd, buffer: &pending) {
+            case .idle:
+                continue
+            case .failed:
+                removeClient(fd, handle: handle)
                 return
-            case 0x9:
-                _ = Self.writeFrame(fd, opcode: 0xA, payload: payload)
-            default:
-                break
+            case .frame(let opcode, let payload):
+                switch opcode {
+                case 0x1: handleText(payload, from: fd)
+                case 0x2: handleBinary(payload, from: fd)
+                case 0x8:
+                    _ = Self.writeFrame(fd, opcode: 0x8, payload: Data())
+                    removeClient(fd, handle: handle)
+                    return
+                case 0x9:
+                    _ = Self.writeFrame(fd, opcode: 0xA, payload: payload)
+                default:
+                    break
+                }
             }
         }
     }
 
-    private func removeClient(_ fd: Int32) {
+    private func removeClient(_ fd: Int32, handle: CloseOnce) {
         lock.lock()
-        clients.removeAll { $0.sock == fd }
+        let matches = clients.contains { $0.sock == fd && $0.handle === handle }
+        clients.removeAll { $0.sock == fd && $0.handle === handle }
         lock.unlock()
-        SocketCompat.closeSocket(fd)
+        if matches { handle.close() }
     }
 
     // MARK: 文本（publish / subscribe）
@@ -244,7 +313,7 @@ public final class NT4Server: @unchecked Sendable {
     public func publish(name: String, type: String) -> UInt32 {
         lock.lock()
         let id = assignTopicLocked(name: name, type: type)
-        let clientSocks = clients.map(\.sock)
+        let clientSocks = clients.filter(\.ready).map(\.sock)
         lock.unlock()
         sendAnnounce(name: name, id: id, type: type, pubuid: nil, to: clientSocks)
         return id
@@ -339,7 +408,9 @@ public final class NT4Server: @unchecked Sendable {
     static func readHTTPHeader(_ fd: Int32) -> String? {
         var data = Data()
         var byte: UInt8 = 0
+        let deadline = Date().addingTimeInterval(2)
         while data.count < 16384 {
+            guard Date() < deadline else { return nil }
             let n = SocketCompat.receive(fd, &byte, 1)
             guard n == 1 else { return nil }
             data.append(byte)
@@ -356,19 +427,35 @@ public final class NT4Server: @unchecked Sendable {
     }
 
     /// 读一帧（客户端帧带掩码；服务器→客户端帧不掩码）
-    static func readFrame(_ fd: Int32, buffer: inout [UInt8]) -> (opcode: UInt8, payload: Data)? {
+    public static let maximumFramePayloadBytes = 1 << 20
+
+    enum FrameRead {
+        case frame(opcode: UInt8, payload: Data)
+        /// 没有任何待处理字节且本次读取只是超时：连接保持，继续等
+        case idle
+        /// 对端关闭、读错误、超长帧，或一帧读到一半超时：必须断开
+        case failed
+    }
+
+    static func readFrame(_ fd: Int32, buffer: inout [UInt8]) -> FrameRead {
+        var timedOut = false
         func recvExact(_ n: Int) -> [UInt8]? {
             var out: [UInt8] = []
             while out.count < n {
                 var chunk = [UInt8](repeating: 0, count: n - out.count)
                 let got = SocketCompat.receive(fd, &chunk, chunk.count)
-                guard got > 0 else { return nil }
+                guard got > 0 else {
+                    // 只认本次 recv 的 errno；对端正常关闭返回 0，errno 是旧值，不能拿来判断
+                    timedOut = got < 0 && SocketCompat.wouldBlock(SocketCompat.lastError)
+                    return nil
+                }
                 out.append(contentsOf: chunk[0..<got])
             }
             return out
         }
+        func incomplete() -> FrameRead { timedOut && buffer.isEmpty ? .idle : .failed }
         while buffer.count < 2 {
-            guard let c = recvExact(2 - buffer.count) else { return nil }
+            guard let c = recvExact(2 - buffer.count) else { return incomplete() }
             buffer.append(contentsOf: c)
         }
         let b0 = buffer[0], b1 = buffer[1]
@@ -378,29 +465,32 @@ public final class NT4Server: @unchecked Sendable {
         var headerSize = 2
         if length == 126 {
             while buffer.count < 4 {
-                guard let c = recvExact(4 - buffer.count) else { return nil }
+                guard let c = recvExact(4 - buffer.count) else { return incomplete() }
                 buffer.append(contentsOf: c)
             }
             length = Int(buffer[2]) << 8 | Int(buffer[3])
             headerSize = 4
         } else if length == 127 {
             while buffer.count < 10 {
-                guard let c = recvExact(10 - buffer.count) else { return nil }
+                guard let c = recvExact(10 - buffer.count) else { return incomplete() }
                 buffer.append(contentsOf: c)
             }
-            length = 0
-            for i in 0..<8 { length = length << 8 | Int(buffer[2 + i]) }
+            var extendedLength: UInt64 = 0
+            for i in 0..<8 { extendedLength = extendedLength << 8 | UInt64(buffer[2 + i]) }
+            guard extendedLength <= UInt64(maximumFramePayloadBytes) else { return .failed }
+            length = Int(extendedLength)
             headerSize = 10
         }
+        guard length <= maximumFramePayloadBytes else { return .failed }
         if masked {
             while buffer.count < headerSize + 4 {
-                guard let c = recvExact(headerSize + 4 - buffer.count) else { return nil }
+                guard let c = recvExact(headerSize + 4 - buffer.count) else { return incomplete() }
                 buffer.append(contentsOf: c)
             }
             headerSize += 4
         }
         while buffer.count < headerSize + length {
-            guard let c = recvExact(headerSize + length - buffer.count) else { return nil }
+            guard let c = recvExact(headerSize + length - buffer.count) else { return incomplete() }
             buffer.append(contentsOf: c)
         }
         var payload = Array(buffer[headerSize ..< headerSize + length])
@@ -409,7 +499,7 @@ public final class NT4Server: @unchecked Sendable {
             for i in 0..<payload.count { payload[i] ^= mask[i % 4] }
         }
         buffer.removeFirst(headerSize + length)
-        return (opcode, Data(payload))
+        return .frame(opcode: opcode, payload: Data(payload))
     }
 
     static func encodeFrame(opcode: UInt8, payload: Data) -> Data {
@@ -454,8 +544,10 @@ public final class NT4Server: @unchecked Sendable {
         } else if length == 127 {
             guard let more = recvExact(8) else { return nil }
             buffer += more
-            length = 0
-            for i in 0..<8 { length = length << 8 | Int(buffer[2 + i]) }
+            var extendedLength: UInt64 = 0
+            for i in 0..<8 { extendedLength = extendedLength << 8 | UInt64(buffer[2 + i]) }
+            guard extendedLength <= UInt64(maximumFramePayloadBytes) else { return nil }
+            length = Int(extendedLength)
         }
         guard let payload = recvExact(length) else { return nil }
         return (opcode, Data(payload))
