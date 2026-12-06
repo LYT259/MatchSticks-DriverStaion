@@ -453,6 +453,7 @@ if (HAS_NODE_MODULES) {
 
     for (const globalStopState of unreadyStates) {
       for (const lang of ["zh", "en"]) {
+        mod.forceLanguage(lang);
         const st = makeStatus({
           globalStopReady: false,
           globalStopState,
@@ -468,6 +469,9 @@ if (HAS_NODE_MODULES) {
         assert.equal(bar.byTestId.get("enable")?.props.disabled, true, `${globalStopState} 下使能按钮必须禁用`);
         for (const forbidden of ["Space", "Return", "[ + ] + \\", "空格", "回车", "Esc + I"]) {
           assert.ok(!bar.html.includes(forbidden), `SafetyBar 在 ${globalStopState}/${lang} 未就绪时泄露快捷键提示「${forbidden}」`);
+        }
+        if (lang === "en") {
+          assert.equal(mod.hasCJK(bar.html), false, `SafetyBar(${globalStopState}) 英文界面泄漏中文`);
         }
 
         const perm = render(mod.PermissionsPage, { status: st, derived }, lang);
@@ -552,7 +556,9 @@ if (HAS_NODE_MODULES) {
     });
 
     for (const lang of ["zh", "en"]) {
-      const bar = render(mod.SafetyBar, { status: warned, derived: mod.derive(warned) }, lang);
+      mod.forceLanguage(lang);
+      const derived = mod.derive(warned);
+      const bar = render(mod.SafetyBar, { status: warned, derived }, lang);
       assert.ok(bar.byTestId.get("stop-gate-exempt-notice"), `SafetyBar(${lang}) 必须显示 stopGateExempt 提示`);
       assert.ok(bar.byTestId.get("lifecycle-warning"), `SafetyBar(${lang}) 必须显示 lifecycleMonitor 警告`);
       if (lang === "zh") {
@@ -562,7 +568,7 @@ if (HAS_NODE_MODULES) {
         assert.equal(mod.hasCJK(bar.html), false, "SafetyBar 英文模式不得泄漏中文");
       }
 
-      const perm = render(mod.PermissionsPage, { status: warned, derived: mod.derive(warned) }, lang);
+      const perm = render(mod.PermissionsPage, { status: warned, derived }, lang);
       assert.ok(perm.byTestId.get("perm-stop-gate-exempt"), `PermissionsPage(${lang}) 必须展示回环探针豁免状态`);
       assert.ok(perm.byTestId.get("lifecycle-panel"), `PermissionsPage(${lang}) 必须展示生命周期监视面板`);
       if (lang === "zh") {

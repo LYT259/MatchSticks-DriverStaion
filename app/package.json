@@ -8,7 +8,8 @@
     "build": "tsc -p web/tsconfig.json --noEmit && vite build --config web/vite.config.ts",
     "preview": "vite preview --config web/vite.config.ts",
     "tauri": "tauri",
-    "typecheck": "tsc -p web/tsconfig.json --noEmit"
+    "typecheck": "tsc -p web/tsconfig.json --noEmit",
+    "test": "MDS_REQUIRE_WEB_RENDER_TESTS=1 node --test web/tests/safety-parity.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",
