@@ -1,0 +1,1926 @@
+import Foundation
+
+// MARK: - 联机练习房间传输层（ADR-0020）
+//
+// 房间数据走 TCP：房主监听一个端口，每个成员一条连接，ADR-0017 的帧在这条字节流上首尾相接。
+// 选 TCP 是因为「连接断了」是内核明确给出的一个事件——对端关闭、连接被重置、写失败。成员端用不着
+// 等心跳超时，传输层当场调用 MatchRoomClient.linkLost(at:)，失能只提前、不延后。
+//
+// 这一层只做搬运，不做裁决。谁能做什么仍然只由 MatchRoomHost.receive(_:from:at:) 按发送者身份判定；
+// 传输层负责的是三件事：
+//   - 分帧：字节流切成完整的单帧再交给 MatchRoomFrame.decode，缓冲有界，超长帧在读到帧头时就断开；
+//   - 投递：只回给当事人的帧走发出那条命令的连接，绝不改走广播；广播只发给已关联到在册成员的连接；
+//   - 来源：连接 ↔ 成员的映射只在房主发出 joined 确认之后建立，连接关闭、成员离房或身份被移除时立即清除。
+//
+// 安全边界：这里没有任何使能、急停、模式或 Radio 配置。房间传输永远不能让一台 DS 使能机器人。
+// 套接字调用一律经 SocketCompat；描述符由 MatchRoomSocketOwner 独占，关闭只执行一次。
+
+// MARK: - 端点、绑定与默认值
+
+/// 房间入口：IPv4 点分字面量 + 端口。只认数字字面量，不做域名解析。
+public struct MatchRoomTransportEndpoint: Sendable, Hashable, CustomStringConvertible {
+    public let host: String
+    public let port: UInt16
+
+    public init(host: String, port: UInt16) {
+        self.host = host
+        self.port = port
+    }
+
+    public var description: String { "\(host):\(port)" }
+
+    /// 地址是数字 IPv4 字面量才算成立。
+    public var isValid: Bool { SocketCompat.parseIPv4(host) != nil }
+}
+
+/// 房间套接字绑在本机的哪里。
+public enum MatchRoomTransportBinding: Sendable, Hashable, CustomStringConvertible {
+    /// 0.0.0.0：所有接口。
+    case any
+    /// 127.0.0.1：只在本机回环。
+    case loopback
+    /// 指定本机 IPv4 地址。
+    case address(String)
+    /// 指定网卡：取它的 IPv4 地址，并把出站钉在这块网卡上。
+    /// Windows 没有可移植的接口枚举，这一项在那里不成立（改用 .address 绑定地址）。
+    case interface(name: String)
+
+    public var description: String {
+        switch self {
+        case .any: return "0.0.0.0"
+        case .loopback: return "127.0.0.1"
+        case .address(let address): return address
+        case .interface(let name): return "interface \(name)"
+        }
+    }
+}
+
+public enum MatchRoomTransportDefaults {
+    /// 房间数据（TCP）与局域网发现（UDP）的默认端口。
+    ///
+    /// 19795 = 0x4D53 = ASCII "MS"。选它的依据：避开 FRC 与本软件既有端口（1110 / 1150 / 1740 / 5800–5810 /
+    /// 6767 / 6768）；低于三平台的临时端口范围
+    /// （Linux 32768 起，macOS 与 Windows 49152 起），不会与外出连接的源端口撞车；
+    /// 2026-12-06 核对 IANA 注册表，19791–19997 整段未分配。
+    public static let port: UInt16 = 19_795
+}
+
+public enum MatchRoomTransportError: Error, Sendable, Hashable, CustomStringConvertible {
+    case invalidAddress(String)
+    case unknownInterface(String)
+    case interfaceBindingUnsupported
+    /// 驱动周期必须为正，且不长于心跳周期。
+    case invalidTickInterval(TimeInterval)
+    case invalidReconnectInterval(TimeInterval)
+    case invalidLimits
+    case socketCreationFailed(Int32)
+    case bindFailed(host: String, port: UInt16, code: Int32)
+    case listenFailed(code: Int32)
+
+    public var description: String {
+        switch self {
+        case .invalidAddress(let text): return "not an IPv4 address: \(text)"
+        case .unknownInterface(let name): return "unknown interface: \(name)"
+        case .interfaceBindingUnsupported: return "binding to an interface is not supported on this platform"
+        case .invalidTickInterval(let value): return "invalid tick interval \(value)"
+        case .invalidReconnectInterval(let value): return "invalid reconnect interval \(value)"
+        case .invalidLimits: return "invalid transport limits"
+        case .socketCreationFailed(let code): return "socket creation failed (errno \(code))"
+        case .bindFailed(let host, let port, let code): return "cannot bind \(host):\(port) (errno \(code))"
+        case .listenFailed(let code): return "could not start listening (errno \(code))"
+        }
+    }
+}
+
+/// 资源护栏。全部可注入；默认值对应 ADR-0017 的默认时间参数，属于待真实局域网实测的暂定值。
+public struct MatchRoomTransportLimits: Sendable, Hashable {
+    /// 同时保持的连接上限。在册成员最多 6 个，其余名额留给入房途中的连接与旁听端。
+    public var maxConnections: Int = 16
+    /// 还没关联到成员的连接上限：多出来的立刻关闭，不占读写线程。
+    public var maxHandshaking: Int = 8
+    /// 未关联的连接多久没完成入房就关闭——连上来却一直不入房的连接不能长期占着资源。
+    public var handshakeTimeout: TimeInterval = 6
+    /// 一帧读了一半，多久没读完就关闭——慢速连接不能靠一个字节一个字节地拖住一条连接。
+    public var frameCompletionTimeout: TimeInterval = 5
+    /// 单次阻塞发送的上限（毫秒）。写不完视为链路损坏，断开这条连接。
+    public var sendTimeoutMs: Int = 250
+    /// 成员端发起连接的等待上限。
+    public var connectTimeout: TimeInterval = 1
+    /// 监听队列长度。
+    public var acceptBacklog: Int = 8
+
+    public init() {}
+
+    public var isValid: Bool {
+        maxConnections >= MatchRoomProtocol.maxMembers && maxHandshaking > 0 && maxHandshaking <= maxConnections
+            && handshakeTimeout.isFinite && handshakeTimeout > 0
+            && frameCompletionTimeout.isFinite && frameCompletionTimeout > 0
+            && sendTimeoutMs > 0 && connectTimeout.isFinite && connectTimeout > 0 && acceptBacklog > 0
+    }
+}
+
+/// 传输层当前占着的资源。测试用它确认停掉之后套接字与线程都真的放掉了。
+public struct MatchRoomTransportResources: Sendable, Hashable {
+    /// 仍由本传输持有、还没交还给系统的套接字数。
+    public let openSockets: Int
+    /// 还在运行的后台线程数。
+    public let liveThreads: Int
+
+    public init(openSockets: Int, liveThreads: Int) {
+        self.openSockets = openSockets
+        self.liveThreads = liveThreads
+    }
+
+    public var isIdle: Bool { openSockets == 0 && liveThreads == 0 }
+}
+
+// MARK: - 绑定解析
+
+/// 绑定解析结果：要绑的本地地址（主机字节序，0 = 0.0.0.0）与要钉住的接口索引（0 = 不钉）。
+struct MatchRoomResolvedBinding: Equatable, Sendable {
+    var address: UInt32 = 0
+    var interfaceIndex: UInt32 = 0
+
+    var isUnspecified: Bool { address == 0 }
+    var addressString: String { SocketCompat.ipv4AddressString(address) }
+}
+
+enum MatchRoomBindingResolver {
+    static func resolve(_ binding: MatchRoomTransportBinding) -> Result<MatchRoomResolvedBinding, MatchRoomTransportError> {
+        switch binding {
+        case .any:
+            return .success(MatchRoomResolvedBinding())
+        case .loopback:
+            return .success(MatchRoomResolvedBinding(address: 0x7F00_0001))
+        case .address(let text):
+            guard let address = SocketCompat.parseIPv4(text) else { return .failure(.invalidAddress(text)) }
+            // 绑了具体地址就顺带钉住它所在的接口：出站包不会绕进系统默认路由（例如 VPN 的虚拟网卡）。
+            let index = DirectInterface.select(localAddress: address, candidates: DirectInterface.ipv4Candidates())?.index ?? 0
+            return .success(MatchRoomResolvedBinding(address: address, interfaceIndex: index))
+        case .interface(let name):
+            guard SocketCompat.supportsInterfaceBinding else { return .failure(.interfaceBindingUnsupported) }
+            let index = SocketCompat.interfaceIndex(named: name)
+            let candidate = DirectInterface.ipv4Candidates().first { $0.index == index && index != 0 && $0.address != 0 }
+            guard let candidate else { return .failure(.unknownInterface(name)) }
+            return .success(MatchRoomResolvedBinding(address: candidate.address, interfaceIndex: index))
+        }
+    }
+
+    /// 把解析结果套到一个新建的套接字上：钉接口，再绑端口。
+    /// 钉不住不算失败——地址已经绑对，出站按系统路由（旧内核没有 SO_BINDTOIFINDEX），错误码留给调用方上报。
+    /// 绑定失败返回套接字错误码。
+    static func bind(_ resolved: MatchRoomResolvedBinding, port: UInt16, to fd: Int32) -> (bindCode: Int32?, pinCode: Int32?) {
+        var pinCode: Int32?
+        if resolved.interfaceIndex != 0 {
+            let code = SocketCompat.setBoundInterfaceIndex(fd, resolved.interfaceIndex)
+            pinCode = code == 0 ? nil : code
+        }
+        var local = SocketCompat.address(resolved.addressString, port: port) ?? SocketCompat.anyAddress(port: port)
+        return (SocketCompat.bindSocket(fd, &local) == 0 ? nil : SocketCompat.lastError, pinCode)
+    }
+}
+
+// MARK: - 分帧
+
+/// 把一条字节流切成完整的单帧。每一次 feed 返回这一批里切出来的帧，外加至多一个「违规」。
+///
+/// 违规一出现，这条流就不可信了：不是房间帧、版本不对，或者帧头声明的长度超过上限。
+/// 前两种在读到相应字节的那一刻就报出来；超长帧在读到帧头的长度字段时就报出来，负载一个字节都不读。
+/// 缓冲永远不超过一帧（1024 字节），对端发多少都占不到更多内存。
+public struct MatchRoomFrameStream: Sendable {
+    public enum Violation: Sendable, Hashable, CustomStringConvertible {
+        /// 第几个字节就不是房间帧的开头（0 起）。
+        case notARoomFrame(byte: Int)
+        case unsupportedVersion(UInt8)
+        /// 帧头声明的负载长度超过上限。解码不会按它分配内存。
+        case oversized(declaredPayload: Int)
+
+        public var description: String {
+            switch self {
+            case .notARoomFrame(let byte): return "byte \(byte) is not the start of a room frame"
+            case .unsupportedVersion(let version): return "unsupported protocol version \(version)"
+            case .oversized(let declared): return "declared payload of \(declared) bytes is over the limit"
+            }
+        }
+    }
+
+    public enum Step: Sendable, Hashable {
+        /// 一整帧，最长 MatchRoomProtocol.maxFrameSize 字节，交给 MatchRoomFrame.decode。
+        case frame(Data)
+        /// 这条流不再是房间帧流。调用方应当断开这条连接。
+        case violated(Violation)
+    }
+
+    private var buffer: [UInt8] = []
+    /// 违规之后为 true：之后 feed 进来的字节一律不再解读。
+    private var poisoned = false
+
+    /// 已经缓冲、还没凑成一帧的字节数，恒不超过一帧。
+    public var bytesBuffered: Int { buffer.count }
+
+    /// 有一帧读到一半。
+    public var isMidFrame: Bool { !buffer.isEmpty }
+
+    public init() {}
+
+    public mutating func feed(_ bytes: [UInt8]) -> [Step] {
+        var steps: [Step] = []
+        guard !poisoned, !bytes.isEmpty else { return steps }
+        var index = 0
+        while index < bytes.count {
+            let headerNeeded = MatchRoomProtocol.headerSize - buffer.count
+            if headerNeeded > 0 {
+                let take = min(headerNeeded, bytes.count - index)
+                buffer.append(contentsOf: bytes[index ..< index + take])
+                index += take
+                if let violation = Self.headerViolation(buffer) {
+                    poisoned = true
+                    buffer.removeAll()
+                    steps.append(.violated(violation))
+                    break
+                }
+                if buffer.count < MatchRoomProtocol.headerSize { break }
+            }
+            let declared = Int(buffer[8]) << 8 | Int(buffer[9])
+            let total = MatchRoomProtocol.headerSize + declared + MatchRoomProtocol.trailerSize
+            let bodyNeeded = total - buffer.count
+            if bodyNeeded > 0 {
+                let take = min(bodyNeeded, bytes.count - index)
+                buffer.append(contentsOf: bytes[index ..< index + take])
+                index += take
+                if buffer.count < total { break }
+            }
+            steps.append(.frame(Data(buffer)))
+            buffer.removeAll()
+        }
+        return steps
+    }
+
+    /// 只看帧头的前缀：错一个魔数字节就立刻报，不等帧头读满。
+    private static func headerViolation(_ prefix: [UInt8]) -> Violation? {
+        let magic = MatchRoomProtocol.magic
+        for offset in 0 ..< min(prefix.count, magic.count) where prefix[offset] != magic[offset] {
+            return .notARoomFrame(byte: offset)
+        }
+        if prefix.count > magic.count, prefix[magic.count] != MatchRoomProtocol.version {
+            return .unsupportedVersion(prefix[magic.count])
+        }
+        if prefix.count >= MatchRoomProtocol.headerSize {
+            let declared = Int(prefix[8]) << 8 | Int(prefix[9])
+            if declared > MatchRoomProtocol.maxPayloadSize { return .oversized(declaredPayload: declared) }
+        }
+        return nil
+    }
+}
+
+// MARK: - 描述符与线程
+
+/// 套接字描述符的唯一持有者。对这个描述符的系统调用一律经 withSocket：标记关闭之后不再开始新的调用，
+/// close 只等该描述符上进行中的调用返回才执行，而且只执行一次。号被系统分给别的套接字后，旧代码碰不到它。
+/// 与 NT4Server 的 CloseOnce 是同一套做法（PR #135）。
+final class MatchRoomSocketOwner: @unchecked Sendable {
+    let fd: Int32
+    private let condition = NSCondition()
+    private var closed = false
+    private var inFlight = 0
+    private var released = false
+    /// retire 等进行中调用返回的上限；超过就交给最后一个返回的调用去关闭。
+    private static let drainTimeout: TimeInterval = 0.5
+
+    init(_ fd: Int32) { self.fd = fd }
+
+    func withSocket<T>(_ body: (Int32) -> T) -> T? {
+        condition.lock()
+        if closed || released { condition.unlock(); return nil }
+        inFlight += 1
+        condition.unlock()
+        let result = body(fd)
+        condition.lock()
+        inFlight -= 1
+        let releaseNow = closed && inFlight == 0 && !released
+        if releaseNow { released = true }
+        if closed && inFlight == 0 { condition.broadcast() }
+        condition.unlock()
+        if releaseNow { SocketCompat.closeSocket(fd) }
+        return result
+    }
+
+    /// 标记关闭：之后不再开始新的调用；close 等进行中的调用返回后由最后一个返回者执行。
+    func retire() { retireLocked(shutdown: false) }
+
+    /// 先 shutdown 再关闭：阻塞在 recv / send 上的调用立刻返回，下面的等待才有界。
+    func retireAfterShutdown() { retireLocked(shutdown: true) }
+
+    /// 已被标记关闭（描述符可能还在等最后一次调用返回）。
+    var isRetired: Bool {
+        condition.lock(); defer { condition.unlock() }
+        return closed
+    }
+
+    /// 描述符已经交还给系统。
+    var isReleased: Bool {
+        condition.lock(); defer { condition.unlock() }
+        return released
+    }
+
+    private func retireLocked(shutdown: Bool) {
+        condition.lock()
+        if closed { condition.unlock(); return }
+        closed = true
+        condition.unlock()
+        if shutdown { SocketCompat.shutdownReadWrite(fd) }
+        condition.lock()
+        let deadline = Date().addingTimeInterval(Self.drainTimeout)
+        while inFlight > 0 && Date() < deadline { _ = condition.wait(until: deadline) }
+        let releaseNow = inFlight == 0 && !released
+        if releaseNow { released = true }
+        condition.unlock()
+        if releaseNow { SocketCompat.closeSocket(fd) }
+    }
+}
+
+/// 一个传输的全部后台线程。停掉之后可以等它们全部退出，也可以数还剩几个。
+final class MatchRoomThreadGroup: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var running = 0
+
+    var activeCount: Int {
+        condition.lock(); defer { condition.unlock() }
+        return running
+    }
+
+    func spawn(named name: String, _ body: @escaping () -> Void) {
+        condition.lock()
+        running += 1
+        condition.unlock()
+        let thread = Thread { [self] in
+            body()
+            condition.lock()
+            running -= 1
+            condition.broadcast()
+            condition.unlock()
+        }
+        thread.name = name
+        thread.start()
+    }
+
+    /// 等全部线程结束。超时返回 false：还有线程没退出来。
+    @discardableResult
+    func waitAll(timeout: TimeInterval) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        let deadline = Date().addingTimeInterval(timeout)
+        while running > 0 && Date() < deadline { _ = condition.wait(until: deadline) }
+        return running == 0
+    }
+}
+
+// MARK: - 事件
+
+/// 房主端看到的一条连接：地址、端口，以及它关联到的成员（nil = 还没入房）。
+/// id 是连接序号：同一个地址断开再连，是另一个来源，不带任何旧身份。
+public struct MatchRoomPeerInfo: Sendable, Hashable, CustomStringConvertible {
+    public let id: UInt64
+    public let address: String
+    public let port: UInt16
+    public let memberID: MatchRoomMemberID?
+
+    public init(id: UInt64, address: String, port: UInt16, memberID: MatchRoomMemberID?) {
+        self.id = id
+        self.address = address
+        self.port = port
+        self.memberID = memberID
+    }
+
+    public var description: String {
+        "#\(id) \(address):\(port)" + (memberID.map { " as \($0)" } ?? " (unassociated)")
+    }
+}
+
+/// 房主端为什么关掉一条连接。
+public enum MatchRoomPeerCloseReason: Sendable, Hashable, CustomStringConvertible {
+    /// 对端正常关闭。
+    case peerClosed
+    /// 读失败，含连接被重置。
+    case readFailed(Int32)
+    /// 写失败，含发送超时。
+    case writeFailed(Int32)
+    /// 不是房间帧流：坏帧、超长，或者成员方向上不该出现的帧。附一句说明。
+    case protocolViolation(String)
+    /// 连上来太久没入房。
+    case handshakeTimedOut
+    /// 一帧读到一半，迟迟没读完。
+    case frameStalled
+    /// 未关联的连接超出上限。
+    case handshakingLimit
+    /// 连接总数超出上限。
+    case connectionLimit
+    /// 同一个成员从新连接接回，旧连接让位。
+    case superseded
+    /// 成员离房，或身份保留到期被移除。
+    case memberRemoved
+    /// 房间关闭。
+    case roomClosed
+    /// 接口钉绑失败。
+    case interfaceFailed(Int32)
+    /// 房主停止传输。
+    case stopped
+
+    public var description: String {
+        switch self {
+        case .peerClosed: return "peer closed"
+        case .readFailed(let code): return "read failed (errno \(code))"
+        case .writeFailed(let code): return "write failed (errno \(code))"
+        case .protocolViolation(let detail): return "protocol violation: \(detail)"
+        case .handshakeTimedOut: return "joined nothing in time"
+        case .frameStalled: return "a half-read frame never completed"
+        case .handshakingLimit: return "too many handshaking connections"
+        case .connectionLimit: return "too many connections"
+        case .superseded: return "the same member came back on a new connection"
+        case .memberRemoved: return "the member left or its reservation expired"
+        case .roomClosed: return "room closed"
+        case .interfaceFailed(let code): return "interface binding failed (errno \(code))"
+        case .stopped: return "transport stopped"
+        }
+    }
+}
+
+/// 成员端为什么断开链路。每一条都是「明确断链」：不等心跳超时，当场按房主失联处理。
+public enum MatchRoomLinkDropReason: Sendable, Hashable, CustomStringConvertible {
+    /// 调用方明确告知链路已断（接口掉线、睡眠唤醒后换网）。
+    case explicit
+    /// 对端正常关闭。
+    case peerClosed
+    /// 读失败，含连接被重置。
+    case readFailed(Int32)
+    /// 写失败，含发送超时。
+    case writeFailed(Int32)
+    /// 不是房间帧流。
+    case frameStreamViolation(MatchRoomFrameStream.Violation)
+    /// 完整的一帧解不出来（校验和、保留位、字段取值）。
+    case frameRejected(MatchRoomDecodeError)
+    /// 房主方向上出现了命令帧。
+    case commandFromHost
+    /// 链路还在，却超时收不到房主任何一帧。
+    case hostSilent
+    /// 本机已不在房间里，链路不再需要。
+    case notNeeded
+    /// 停止传输。
+    case stopped
+
+    public var description: String {
+        switch self {
+        case .explicit: return "link dropped by the caller"
+        case .peerClosed: return "host closed the connection"
+        case .readFailed(let code): return "read failed (errno \(code))"
+        case .writeFailed(let code): return "write failed (errno \(code))"
+        case .frameStreamViolation(let violation): return "\(violation)"
+        case .frameRejected(let error): return "frame rejected: \(error)"
+        case .commandFromHost: return "the host sent a command"
+        case .hostSilent: return "link up but the host stays silent"
+        case .notNeeded: return "no longer in a room"
+        case .stopped: return "transport stopped"
+        }
+    }
+}
+
+/// 传输层的观测事件，给日志、诊断与测试用。在后台线程上回调，不持锁。
+public enum MatchRoomTransportEvent: Sendable, Hashable, CustomStringConvertible {
+    case listening(MatchRoomTransportEndpoint)
+    case peerConnected(MatchRoomPeerInfo)
+    case peerClosed(MatchRoomPeerInfo, MatchRoomPeerCloseReason)
+    /// 只回给当事人的帧发不出去：发出那条命令的连接已经断了。帧被丢弃，不改走广播。
+    case unicastUndeliverable
+    /// 一整帧解不出来，连接因此被关闭。
+    case frameRejected(MatchRoomPeerInfo, MatchRoomDecodeError)
+    /// 字节流不是房间帧流，连接因此被关闭。
+    case frameStreamViolation(MatchRoomPeerInfo, MatchRoomFrameStream.Violation)
+    /// 房主在成员方向上收到了一帧事件，连接因此被关闭。
+    case eventFromPeer(MatchRoomPeerInfo)
+    /// accept 出错，监听保留并重试。
+    case acceptFailed(Int32)
+    /// 新接入的连接钉不住网卡，已关闭。
+    case acceptedInterfaceFailed(Int32)
+    /// 房间的状态机发出了命令帧——房主不发命令。只可能是程序错误。
+    case commandFromRoomCore
+    /// 成员端的状态机发出了事件帧——成员不发事件。只可能是程序错误。
+    case eventFromMember
+    /// 状态机自己发出的消息编不出来。只可能是程序错误。
+    case encodeFailed
+    /// 接口钉不住，出站按系统路由。
+    case interfacePinFailed(Int32)
+    // 成员端
+    case linkUp(MatchRoomTransportEndpoint)
+    case linkDown(MatchRoomLinkDropReason)
+    case connectFailed(Int32)
+    case bindingFailed(MatchRoomTransportError)
+    /// stop() 等了之后仍有后台线程没退出。
+    case threadsLingered
+
+    public var description: String {
+        switch self {
+        case .listening(let endpoint): return "listening on \(endpoint)"
+        case .peerConnected(let peer): return "peer connected: \(peer)"
+        case .peerClosed(let peer, let reason): return "peer closed: \(peer) — \(reason)"
+        case .unicastUndeliverable: return "a reply addressed to one sender could not be delivered and was dropped"
+        case .frameRejected(let peer, let error): return "\(peer) sent a frame that does not decode: \(error)"
+        case .frameStreamViolation(let peer, let violation): return "\(peer) broke the frame stream: \(violation)"
+        case .eventFromPeer(let peer): return "\(peer) sent an event; only commands travel toward the host"
+        case .acceptFailed(let code): return "accept failed (errno \(code)); keeping the listener and retrying"
+        case .acceptedInterfaceFailed(let code): return "an accepted connection could not be pinned to its interface (errno \(code)) and was closed"
+        case .commandFromRoomCore: return "the room core emitted a command; the host never sends commands"
+        case .eventFromMember: return "the room core emitted an event; a member never sends events"
+        case .encodeFailed: return "the room core refused to encode its own message"
+        case .interfacePinFailed(let code): return "could not pin the interface (errno \(code)); using system routing"
+        case .linkUp(let endpoint): return "link up: \(endpoint)"
+        case .linkDown(let reason): return "link down: \(reason)"
+        case .connectFailed(let code): return "connect failed (errno \(code))"
+        case .bindingFailed(let error): return "\(error)"
+        case .threadsLingered: return "background threads were still running when stop() gave up waiting"
+        }
+    }
+}
+
+// MARK: - 房主端
+
+/// 一条已接入的连接。
+final class MatchRoomPeerConnection: @unchecked Sendable {
+    let id: UInt64
+    let address: String
+    let port: UInt16
+    let owner: MatchRoomSocketOwner
+    let writeLock = NSLock()
+    /// 已关联到的成员。nil = 未关联。由传输的状态锁保护。
+    var memberID: MatchRoomMemberID?
+    /// 接入时刻。
+    let openedAt: TimeInterval
+    /// 一帧读到一半的起始时刻；没有半帧时为 nil。由状态锁保护。
+    var frameStartedAt: TimeInterval?
+
+    init(id: UInt64, address: String, port: UInt16, owner: MatchRoomSocketOwner, openedAt: TimeInterval) {
+        self.id = id
+        self.address = address
+        self.port = port
+        self.owner = owner
+        self.openedAt = openedAt
+    }
+
+    var info: MatchRoomPeerInfo { MatchRoomPeerInfo(id: id, address: address, port: port, memberID: memberID) }
+}
+
+/// 房主端的传输：持有 MatchRoomHost，监听 TCP，为每条连接跑一个读线程，按固定周期驱动 poll(at:)。
+///
+/// 所有回调（onOutput / onEvent / onCommand）都在后台线程上发出、不持锁，必须在 start() 之前设置好。
+public final class MatchRoomHostTransport: @unchecked Sendable {
+
+    public struct Configuration: Sendable {
+        public var binding: MatchRoomTransportBinding = .any
+        public var port: UInt16 = MatchRoomTransportDefaults.port
+        /// 驱动 poll(at:) 的周期。必须为正，且不长于心跳周期。
+        public var tickInterval: TimeInterval
+        public var limits = MatchRoomTransportLimits()
+
+        public init(binding: MatchRoomTransportBinding = .any, port: UInt16 = MatchRoomTransportDefaults.port,
+                    tickInterval: TimeInterval, limits: MatchRoomTransportLimits = MatchRoomTransportLimits()) {
+            self.binding = binding
+            self.port = port
+            self.tickInterval = tickInterval
+            self.limits = limits
+        }
+
+        /// 默认配置。驱动周期取「等待开赛重发周期」与心跳周期的小者再除以四，夹在 20 毫秒与心跳周期之间；
+        /// 护栏跟着时间参数走：未关联连接的入房时限 = 入房超时 + 1 秒，半帧时限 = 入房超时。
+        public static func `default`(timings: MatchRoomTimings,
+                                     binding: MatchRoomTransportBinding = .any,
+                                     port: UInt16 = MatchRoomTransportDefaults.port) -> Configuration {
+            var limits = MatchRoomTransportLimits()
+            limits.handshakeTimeout = timings.joinTimeout + 1
+            limits.frameCompletionTimeout = timings.joinTimeout
+            return Configuration(binding: binding, port: port,
+                                 tickInterval: MatchRoomHostTransport.defaultTickInterval(for: timings), limits: limits)
+        }
+    }
+
+    /// 跟随时间参数的默认驱动周期。
+    static func defaultTickInterval(for timings: MatchRoomTimings) -> TimeInterval {
+        min(max(0.02, min(timings.armingInterval, timings.heartbeatInterval) / 4), timings.heartbeatInterval)
+    }
+
+    public let timings: MatchRoomTimings
+    public let configuration: Configuration
+
+    /// 读线程、ticker 与网络命令产生的本机输出（状态机的 local / disableAndAbort）。后台线程，不持锁。
+    public var onOutput: (([MatchRoomOutput]) -> Void)?
+    public var onEvent: ((MatchRoomTransportEvent) -> Void)?
+    /// 观测：每收到一条命令，在裁决之前。后台线程，不持锁。
+    public var onCommand: ((MatchRoomCommand, MatchRoomSender, MatchRoomPeerInfo) -> Void)?
+
+    private let clock: any MatchRoomClock
+    private let state = NSCondition()
+    private var host: MatchRoomHost
+    private var listener: MatchRoomSocketOwner?
+    private var connections: [MatchRoomPeerConnection] = []
+    private var nextConnectionID: UInt64 = 1
+    private var runningFlag = false
+    private var lifecycleGeneration: UInt64 = 0
+    private var boundEndpointValue: MatchRoomTransportEndpoint?
+    private let threads = MatchRoomThreadGroup()
+
+    /// 一次状态机调用产生的全部待办：要发的帧、交给上层的输出、要关的连接、观测事件。
+    private struct Batch {
+        var outbound: [(connection: MatchRoomPeerConnection, data: Data)] = []
+        var outputs: [MatchRoomOutput] = []
+        var closing: [(connection: MatchRoomPeerConnection, reason: MatchRoomPeerCloseReason)] = []
+        var events: [MatchRoomTransportEvent] = []
+    }
+
+    private static let acceptPollIntervalMs = 100
+    private static let readerPollIntervalMs = 100
+    private static let receiveTimeoutMicros = 100_000
+    private static let readChunkSize = 4096
+
+    public init(random: MatchRoomRandomSource = .system,
+                clock: any MatchRoomClock = MatchRoomSystemClock(),
+                timings: MatchRoomTimings = MatchRoomTimings(),
+                configuration: Configuration? = nil) {
+        let resolved = configuration ?? .default(timings: timings)
+        self.timings = timings
+        self.configuration = resolved
+        self.clock = clock
+        self.host = MatchRoomHost(random: random, clock: clock, timings: timings)
+    }
+
+    // MARK: 生命周期
+
+    /// 开始监听。返回实际的入口（端口填 0 时是内核分配的那个）。
+    @discardableResult
+    public func start() throws -> MatchRoomTransportEndpoint {
+        try validate()
+        state.lock()
+        if runningFlag, let endpoint = boundEndpointValue {
+            state.unlock()
+            return endpoint
+        }
+        // 先占位：并发的第二次 start() 不会同时再开一个监听
+        runningFlag = true
+        boundEndpointValue = nil
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
+        state.unlock()
+
+        let opened: (MatchRoomSocketOwner, MatchRoomTransportEndpoint)
+        do {
+            opened = try openListener()
+        } catch {
+            state.lock()
+            runningFlag = false
+            state.unlock()
+            throw error
+        }
+        state.lock()
+        // 占位之后被 stop() 叫停：监听刚开好也得关掉
+        guard runningFlag, generation == lifecycleGeneration else {
+            state.unlock()
+            opened.0.retireAfterShutdown()
+            throw MatchRoomTransportError.listenFailed(code: SocketCompat.ebadf)
+        }
+        listener = opened.0
+        boundEndpointValue = opened.1
+        state.unlock()
+        emit(.listening(opened.1))
+        threads.spawn(named: "MatchSticks.RoomHostTicker") { [weak self] in self?.tickLoop(generation: generation) }
+        threads.spawn(named: "MatchSticks.RoomHostAcceptor") { [weak self] in self?.acceptLoop(generation: generation) }
+        return opened.1
+    }
+
+    /// 开监听：建套接字、按绑定钉接口并绑端口、listen。任何一步失败都先把套接字关掉再抛错。
+    private func openListener() throws -> (MatchRoomSocketOwner, MatchRoomTransportEndpoint) {
+        let fd = SocketCompat.tcpSocket()
+        guard fd >= 0 else { throw MatchRoomTransportError.socketCreationFailed(SocketCompat.lastError) }
+        let listener = MatchRoomSocketOwner(fd)
+        switch MatchRoomBindingResolver.resolve(configuration.binding) {
+        case .failure(let error):
+            listener.retire()
+            throw error
+        case .success(let resolved):
+            SocketCompat.setReuseAddress(fd)
+            let bound = listener.withSocket { MatchRoomBindingResolver.bind(resolved, port: configuration.port, to: $0) }
+            guard let bound, bound.bindCode == nil else {
+                let code = bound?.bindCode ?? SocketCompat.lastError
+                listener.retire()
+                throw MatchRoomTransportError.bindFailed(host: resolved.addressString, port: configuration.port, code: code)
+            }
+            if let pinCode = bound.pinCode { emit(.interfacePinFailed(pinCode)) }
+        }
+        let listening = listener.withSocket { SocketCompat.listenSocket($0, backlog: Int32(configuration.limits.acceptBacklog)) } ?? -1
+        guard listening == 0 else {
+            let code = SocketCompat.lastError
+            listener.retire()
+            throw MatchRoomTransportError.listenFailed(code: code)
+        }
+        guard var local = listener.withSocket({ SocketCompat.localAddress($0) }) ?? nil,
+              listener.withSocket({ SocketCompat.setNonBlocking($0) }) == true else {
+            let code = SocketCompat.lastError
+            listener.retire()
+            throw MatchRoomTransportError.listenFailed(code: code)
+        }
+        let endpoint = MatchRoomTransportEndpoint(host: SocketCompat.ipString(of: &local), port: SocketCompat.port(of: local))
+        return (listener, endpoint)
+    }
+
+    /// 关房（开着房时成员先收到 roomClosed），然后停监听、关掉全部连接、等后台线程退出。
+    @discardableResult
+    public func stop() -> [MatchRoomOutput] {
+        let outputs = isHosting ? closeRoom() : []
+        state.lock()
+        runningFlag = false
+        lifecycleGeneration &+= 1
+        let listener = self.listener
+        self.listener = nil
+        let open = connections
+        connections.removeAll()
+        for connection in open { connection.memberID = nil }
+        state.unlock()
+        listener?.retireAfterShutdown()
+        for connection in open { connection.owner.retireAfterShutdown() }
+        threads.waitAll(timeout: 3)
+        return outputs
+    }
+
+    private func validate() throws {
+        let tick = configuration.tickInterval
+        guard tick.isFinite, tick > 0, tick <= timings.heartbeatInterval else {
+            throw MatchRoomTransportError.invalidTickInterval(tick)
+        }
+        guard configuration.limits.isValid else { throw MatchRoomTransportError.invalidLimits }
+    }
+
+    // MARK: 只读视图
+
+    public var isRunning: Bool {
+        state.lock()
+        defer { state.unlock() }
+        return runningFlag
+    }
+
+    public var boundEndpoint: MatchRoomTransportEndpoint? {
+        state.lock()
+        defer { state.unlock() }
+        return boundEndpointValue
+    }
+
+    public var isHosting: Bool {
+        state.lock()
+        defer { state.unlock() }
+        return host.isHosting
+    }
+
+    public var roomCode: MatchRoomCode? {
+        state.lock()
+        defer { state.unlock() }
+        return host.roomCode
+    }
+
+    public var roomID: MatchRoomID? {
+        state.lock()
+        defer { state.unlock() }
+        return host.roomID
+    }
+
+    public var snapshot: MatchRoomSnapshot? {
+        state.lock()
+        defer { state.unlock() }
+        return host.snapshot
+    }
+
+    public var canStart: Bool {
+        state.lock()
+        defer { state.unlock() }
+        return host.canStart
+    }
+
+    /// 当前保持的全部连接及其关联到的成员。
+    public var peers: [MatchRoomPeerInfo] {
+        state.lock()
+        defer { state.unlock() }
+        return connections.map(\.info)
+    }
+
+    /// 局域网发现要对外说的三样东西：房间码、房主显示名、房间端口。没开放房间时为 nil。
+    public var advertisedRoom: MatchRoomDiscoveryRoomInfo? {
+        state.lock()
+        defer { state.unlock() }
+        guard host.isHosting, let code = host.roomCode, let port = boundEndpointValue?.port,
+              let name = host.members.first(where: \.isHost)?.name else { return nil }
+        return MatchRoomDiscoveryRoomInfo(code: code, hostName: name, port: port)
+    }
+
+    public var resources: MatchRoomTransportResources {
+        state.lock()
+        let open = connections.filter { !$0.owner.isReleased }.count
+        let listening = (listener?.isReleased == false) ? 1 : 0
+        state.unlock()
+        return MatchRoomTransportResources(openSockets: open + listening, liveThreads: threads.activeCount)
+    }
+
+    // MARK: 房主本地操作
+    // 与 MatchRoomHost 的同名方法一一对应：立即产生的本机输出返回给调用方，要发的帧直接发出。
+
+    @discardableResult
+    public func createRoom(name: String) -> [MatchRoomOutput] {
+        perform { host, now in host.createRoom(name: name, at: now) }
+    }
+
+    @discardableResult
+    public func setReady(_ ready: Bool) -> [MatchRoomOutput] {
+        perform { host, now in host.setReady(ready, at: now) }
+    }
+
+    /// 给成员换站位。目标站位已被占用时拒绝；只有大厅里可以改。
+    @discardableResult
+    public func assign(_ target: MatchRoomMemberID, to station: AllianceStation) -> [MatchRoomOutput] {
+        perform { host, now in host.assign(target, to: station, at: now) }
+    }
+
+    @discardableResult
+    public func setEditGrant(_ allowed: Bool, for target: MatchRoomMemberID, phase: MatchRoomPhase) -> [MatchRoomOutput] {
+        perform { host, now in host.setEditGrant(allowed, for: target, phase: phase, at: now) }
+    }
+
+    @discardableResult
+    public func setDuration(_ seconds: Int, for phase: MatchRoomPhase) -> [MatchRoomOutput] {
+        perform { host, now in host.setDuration(seconds, for: phase, at: now) }
+    }
+
+    @discardableResult
+    public func startMatch() -> [MatchRoomOutput] {
+        perform { host, now in host.startMatch(at: now) }
+    }
+
+    @discardableResult
+    public func abortMatch() -> [MatchRoomOutput] {
+        perform { host, now in host.abortMatch(at: now) }
+    }
+
+    @discardableResult
+    public func returnToLobby() -> [MatchRoomOutput] {
+        perform { host, now in host.returnToLobby(at: now) }
+    }
+
+    @discardableResult
+    public func closeRoom() -> [MatchRoomOutput] {
+        perform { host, now in host.closeRoom(at: now) }
+    }
+
+    /// 跑一次房主的周期推进。正常由内部 ticker 调用；测试与同步驱动可以自己调。
+    @discardableResult
+    public func poll() -> [MatchRoomOutput] {
+        var batch = Batch()
+        state.lock()
+        let now = clock.now()
+        routeLocked(host.poll(at: now), origin: nil, at: now, batch: &batch)
+        retireStaleLocked(at: now, batch: &batch)
+        state.unlock()
+        transmit(batch.outbound)
+        retire(batch.closing)
+        deliver(batch)
+        return batch.outputs
+    }
+
+    @discardableResult
+    private func perform(_ body: (inout MatchRoomHost, TimeInterval) -> [MatchRoomOutput]) -> [MatchRoomOutput] {
+        var batch = Batch()
+        state.lock()
+        let now = clock.now()
+        routeLocked(body(&host, now), origin: nil, at: now, batch: &batch)
+        state.unlock()
+        transmit(batch.outbound)
+        retire(batch.closing)
+        deliver(batch)
+        return batch.outputs
+    }
+
+    // MARK: 内部：状态机之后的分拣
+
+    /// 把状态机的输出分拣：要发的帧、交给上层的输出、要关的连接。裁决本身已经由 MatchRoomHost 做完，
+    /// 这里只决定每一帧往哪条连接写。
+    private func routeLocked(_ outputs: [MatchRoomOutput], origin: MatchRoomPeerConnection?, at now: TimeInterval,
+                             batch: inout Batch) {
+        for output in outputs {
+            switch output {
+            case .transmit(.event(let event)):
+                guard let data = try? MatchRoomFrame.encode(.event(event)) else {
+                    batch.events.append(.encodeFailed)
+                    continue
+                }
+                switch event.header.audience {
+                case .sender:
+                    // 只回给当事人的帧只走发出那条命令的连接。那条连接已经不在了就丢弃——
+                    // 入房确认带着重连凭证，绝不能改走广播。
+                    guard let origin, connections.contains(where: { $0 === origin }) else {
+                        batch.events.append(.unicastUndeliverable)
+                        continue
+                    }
+                    if case .joined(_, let memberID, _, _, _) = event {
+                        associateLocked(origin, with: memberID, batch: &batch)
+                    }
+                    batch.outbound.append((origin, data))
+                case .broadcast:
+                    // 广播只发给已经关联到在册成员的连接：没入房的连接什么也收不到。
+                    for connection in connections where connection.memberID != nil {
+                        batch.outbound.append((connection, data))
+                    }
+                }
+            case .transmit(.command):
+                // 房主不发命令；成员方向上才有命令
+                batch.events.append(.commandFromRoomCore)
+            default:
+                batch.outputs.append(output)
+            }
+        }
+        reconcileLocked(batch: &batch)
+    }
+
+    /// 房主为这条连接确认了入房 / 重连：从现在起，这条连接就是该成员。
+    /// 同一个身份同一时刻只认一条连接——凭同一凭证从新连接接回时，旧连接让位并关闭，
+    /// 否则两条连接都能以这个成员的身份发命令。
+    private func associateLocked(_ connection: MatchRoomPeerConnection, with memberID: MatchRoomMemberID,
+                                 batch: inout Batch) {
+        for other in connections where other !== connection && other.memberID == memberID {
+            other.memberID = nil
+            batch.closing.append((other, .superseded))
+        }
+        connection.memberID = memberID
+    }
+
+    /// 每一次状态机调用之后核对关联表：身份已经不在房主名单里的连接，立刻解除关联。
+    /// 这一条覆盖成员离房、身份保留到期被移除与关房——旧连接不能继续顶着已经离场的身份发命令，
+    /// 也不再收到任何广播。
+    private func reconcileLocked(batch: inout Batch) {
+        guard host.isHosting else {
+            for connection in connections where connection.memberID != nil {
+                connection.memberID = nil
+                batch.closing.append((connection, .roomClosed))
+            }
+            return
+        }
+        let roster = Set(host.members.map(\.id))
+        for connection in connections {
+            if let memberID = connection.memberID, !roster.contains(memberID) {
+                connection.memberID = nil
+                batch.closing.append((connection, .memberRemoved))
+            }
+        }
+    }
+
+    /// 周期性护栏：连上来太久没入房的、一帧读了一半迟迟读不完的、未关联数量超限的连接，关掉。
+    private func retireStaleLocked(at now: TimeInterval, batch: inout Batch) {
+        var handshaking: [MatchRoomPeerConnection] = []
+        for connection in connections {
+            if connection.memberID == nil { handshaking.append(connection) }
+            if let since = connection.frameStartedAt, now - since >= configuration.limits.frameCompletionTimeout {
+                batch.closing.append((connection, .frameStalled))
+            }
+        }
+        for connection in handshaking {
+            if now - connection.openedAt >= configuration.limits.handshakeTimeout {
+                batch.closing.append((connection, .handshakeTimedOut))
+            }
+        }
+        // 未关联的连接只留最早的那几个，多出来的（最新的）关闭
+        if handshaking.count > configuration.limits.maxHandshaking {
+            for connection in handshaking.dropFirst(configuration.limits.maxHandshaking) {
+                batch.closing.append((connection, .handshakingLimit))
+            }
+        }
+    }
+
+    // MARK: 内部：线程
+
+    private func tickLoop(generation: UInt64) {
+        let interval = configuration.tickInterval
+        while true {
+            state.lock()
+            let active = runningFlag && generation == lifecycleGeneration
+            state.unlock()
+            guard active else { return }
+            Thread.sleep(forTimeInterval: interval)
+            var batch = Batch()
+            state.lock()
+            guard runningFlag, generation == lifecycleGeneration else { state.unlock(); return }
+            let now = clock.now()
+            routeLocked(host.poll(at: now), origin: nil, at: now, batch: &batch)
+            retireStaleLocked(at: now, batch: &batch)
+            state.unlock()
+            transmit(batch.outbound)
+            retire(batch.closing)
+            deliver(batch)
+        }
+    }
+
+    private func acceptLoop(generation: UInt64) {
+        var failures = 0
+        while true {
+            state.lock()
+            let active = runningFlag && generation == lifecycleGeneration
+            let listener = self.listener
+            state.unlock()
+            guard active, let listener else { return }
+            // 监听套接字是非阻塞的，等待用有界 poll：stop() 之后这个循环最多再等一个周期就退出。
+            guard let readable = listener.withSocket({ SocketCompat.waitReadable($0, timeoutMs: Self.acceptPollIntervalMs) }) else {
+                return
+            }
+            guard readable else { continue }
+            let accepted = listener.withSocket { SocketCompat.acceptSocket($0) } ?? -1
+            guard accepted >= 0 else {
+                let code = SocketCompat.lastError
+                if SocketCompat.wouldBlock(code) { continue }
+                // accept 出错（描述符耗尽、被信号打断、连接被重置…）不拆监听：退避后继续等。
+                failures += 1
+                if failures == 1 { emit(.acceptFailed(code)) }
+                Thread.sleep(forTimeInterval: 0.02)
+                continue
+            }
+            failures = 0
+            admit(accepted)
+        }
+    }
+
+    /// 一条新连接：套好发送/接收超时，钉在它进来的那块网卡上，然后登记。
+    private func admit(_ fd: Int32) {
+        let owner = MatchRoomSocketOwner(fd)
+        _ = owner.withSocket { SocketCompat.setBlocking($0) }
+        _ = owner.withSocket { SocketCompat.setReceiveTimeout($0, seconds: 0, microseconds: Self.receiveTimeoutMicros) }
+        _ = owner.withSocket { SocketCompat.setSendTimeout($0, seconds: 0, microseconds: configuration.limits.sendTimeoutMs * 1000) }
+        _ = owner.withSocket { SocketCompat.setNoDelay($0) }
+        // 把这条连接钉在它进来的那块网卡上：回包不走系统默认路由
+        if case .failed(let code)? = owner.withSocket({ DirectInterface.bindAccepted(fd: $0) }) {
+            owner.retireAfterShutdown()
+            emit(.acceptedInterfaceFailed(code))
+            return
+        }
+        var peerText = "?"
+        var peerPort: UInt16 = 0
+        if var peer = owner.withSocket({ SocketCompat.peerAddress($0) }) ?? nil {
+            peerText = SocketCompat.ipString(of: &peer)
+            peerPort = SocketCompat.port(of: peer)
+        }
+
+        state.lock()
+        let generation = lifecycleGeneration
+        if !runningFlag {
+            state.unlock()
+            owner.retireAfterShutdown()
+            return
+        }
+        guard connections.count < configuration.limits.maxConnections else {
+            state.unlock()
+            owner.retireAfterShutdown()
+            emit(.peerClosed(MatchRoomPeerInfo(id: 0, address: peerText, port: peerPort, memberID: nil), .connectionLimit))
+            return
+        }
+        let connection = MatchRoomPeerConnection(id: nextConnectionID, address: peerText, port: peerPort, owner: owner,
+                                                 openedAt: clock.now())
+        nextConnectionID &+= 1
+        connections.append(connection)
+        let info = connection.info
+        state.unlock()
+        emit(.peerConnected(info))
+        threads.spawn(named: "MatchSticks.RoomPeerReader") { [weak self] in
+            self?.readerLoop(connection, generation: generation)
+        }
+    }
+
+    private func readerLoop(_ connection: MatchRoomPeerConnection, generation: UInt64) {
+        var stream = MatchRoomFrameStream()
+        var buffer = [UInt8](repeating: 0, count: Self.readChunkSize)
+        while true {
+            state.lock()
+            let active = runningFlag && generation == lifecycleGeneration && connections.contains { $0 === connection }
+            state.unlock()
+            guard active else { return }
+            // 每一步都经句柄：连接被别处关掉之后，本线程不会再碰同号的别的套接字
+            guard let readable = connection.owner.withSocket({
+                SocketCompat.waitReadable($0, timeoutMs: Self.readerPollIntervalMs)
+            }) else { return }
+            guard readable else { continue }
+            let count = connection.owner.withSocket { SocketCompat.receive($0, &buffer, buffer.count) } ?? -1
+            if count == 0 {
+                retireConnection(connection, reason: .peerClosed)
+                return
+            }
+            if count < 0 {
+                let code = SocketCompat.lastError
+                // 只认本次 recv 的错误码：对端正常关闭返回 0，errno 是旧值，不能拿来判断
+                if SocketCompat.wouldBlock(code) || code == SocketCompat.eintr { continue }
+                retireConnection(connection, reason: .readFailed(code))
+                return
+            }
+            let steps = stream.feed(Array(buffer[0 ..< count]))
+            state.lock()
+            connection.frameStartedAt = stream.isMidFrame ? (connection.frameStartedAt ?? clock.now()) : nil
+            state.unlock()
+            for step in steps {
+                switch step {
+                case .frame(let data):
+                    guard handleCommand(data, from: connection) else { return }
+                case .violated(let violation):
+                    emit(.frameStreamViolation(connection.info, violation))
+                    retireConnection(connection, reason: .protocolViolation(violation.description))
+                    return
+                }
+            }
+        }
+    }
+
+    /// 一整帧交给解码与房主权威。返回 false 表示这条连接已被关闭。
+    private func handleCommand(_ data: Data, from connection: MatchRoomPeerConnection) -> Bool {
+        var batch = Batch()
+        var observed: (command: MatchRoomCommand, sender: MatchRoomSender, peer: MatchRoomPeerInfo)?
+        state.lock()
+        guard runningFlag, connections.contains(where: { $0 === connection }) else {
+            state.unlock()
+            return false
+        }
+        switch MatchRoomFrame.decode(data) {
+        case .success(.command(let command)):
+            // 未关联的连接一律以 .unassociated 交给房主；关联了的才带上成员身份
+            let sender = connection.memberID.map { MatchRoomSender.member($0) } ?? .unassociated
+            observed = (command, sender, connection.info)
+            let now = clock.now()
+            routeLocked(host.receive(command, from: sender, at: now), origin: connection, at: now, batch: &batch)
+            state.unlock()
+        case .success(.event):
+            // 成员 → 房主的方向上只有命令。发事件来的不是 v1 成员
+            let info = connection.info
+            state.unlock()
+            emit(.eventFromPeer(info))
+            retireConnection(connection, reason: .protocolViolation("event frame toward the host"))
+            return false
+        case .failure(let error):
+            let info = connection.info
+            state.unlock()
+            emit(.frameRejected(info, error))
+            retireConnection(connection, reason: .protocolViolation(error.description))
+            return false
+        }
+        transmit(batch.outbound)
+        retire(batch.closing)
+        deliver(batch)
+        if let observed { onCommand?(observed.command, observed.sender, observed.peer) }
+        return true
+    }
+
+    // MARK: 内部：写出与关闭
+
+    private enum WriteOutcome {
+        case sent
+        /// 连接已经被别处关掉，这一帧作废。
+        case gone
+        case failed(Int32)
+    }
+
+    /// 把一批帧发出去。同一条连接上相邻的帧合并成一次写：成对发出的「确认 + 快照」不拆成两段。
+    private func transmit(_ frames: [(connection: MatchRoomPeerConnection, data: Data)]) {
+        var index = 0
+        while index < frames.count {
+            let connection = frames[index].connection
+            var data = Data()
+            while index < frames.count, frames[index].connection === connection {
+                data.append(frames[index].data)
+                index += 1
+            }
+            if case .failed(let code) = write(data, to: connection) {
+                retireConnection(connection, reason: .writeFailed(code))
+            }
+        }
+    }
+
+    private func write(_ data: Data, to connection: MatchRoomPeerConnection) -> WriteOutcome {
+        connection.writeLock.lock()
+        defer { connection.writeLock.unlock() }
+        guard let sent = connection.owner.withSocket({ SocketCompat.sendAll($0, data) }) else { return .gone }
+        return sent ? .sent : .failed(SocketCompat.lastError)
+    }
+
+    private func retire(_ closing: [(connection: MatchRoomPeerConnection, reason: MatchRoomPeerCloseReason)]) {
+        for (connection, reason) in closing { retireConnection(connection, reason: reason) }
+    }
+
+    /// 关掉一条连接：先从名单里摘掉（关联随之消失），再关描述符。
+    private func retireConnection(_ connection: MatchRoomPeerConnection, reason: MatchRoomPeerCloseReason) {
+        state.lock()
+        let known = connections.contains { $0 === connection }
+        let info = connection.info
+        connections.removeAll { $0 === connection }
+        connection.memberID = nil
+        state.unlock()
+        connection.owner.retireAfterShutdown()
+        if known { emit(.peerClosed(info, reason)) }
+    }
+
+    private func deliver(_ batch: Batch) {
+        if !batch.outputs.isEmpty { onOutput?(batch.outputs) }
+        for event in batch.events { onEvent?(event) }
+    }
+
+    private func emit(_ event: MatchRoomTransportEvent) {
+        onEvent?(event)
+    }
+}
+
+// MARK: - 成员端
+
+/// 成员端的一条链路：到房主的一条 TCP 连接。
+final class MatchRoomLink: @unchecked Sendable {
+    let endpoint: MatchRoomTransportEndpoint
+    let owner: MatchRoomSocketOwner
+    let writeLock = NSLock()
+    /// 只由链路线程读写。
+    var stream = MatchRoomFrameStream()
+    /// 接通时刻与最近一次收到房主一帧的时刻。由传输的状态锁保护。
+    var establishedAt: TimeInterval = 0
+    var lastFrameAt: TimeInterval = 0
+
+    init(endpoint: MatchRoomTransportEndpoint, owner: MatchRoomSocketOwner) {
+        self.endpoint = endpoint
+        self.owner = owner
+    }
+}
+
+/// 成员端的传输：持有 MatchRoomClient，维持一条到房主的 TCP 连接，按固定周期驱动 poll(at:)。
+///
+/// 链路断开——对端关闭、连接被重置、写失败、收到的字节不是房间帧流、调用方明确告知——都在当场调用
+/// MatchRoomClient.linkLost(at:)，不等心跳超时。之后只要本机还在房间里，就按固定间隔重连；
+/// 接通后立刻凭原身份重新接回（保持未 Ready，不补入进行中的局次）。
+///
+/// 所有回调（onOutput / onEvent / onHostEvent）都在后台线程上发出、不持锁，必须在 start() 之前设置好。
+public final class MatchRoomClientTransport: @unchecked Sendable {
+
+    public struct Configuration: Sendable {
+        public var endpoint: MatchRoomTransportEndpoint
+        public var binding: MatchRoomTransportBinding = .any
+        /// 驱动 poll(at:) 的周期。必须为正，且不长于心跳周期。
+        public var tickInterval: TimeInterval
+        /// 链路断开后重连的间隔。
+        public var reconnectInterval: TimeInterval
+        public var limits = MatchRoomTransportLimits()
+
+        public init(endpoint: MatchRoomTransportEndpoint,
+                    binding: MatchRoomTransportBinding = .any,
+                    tickInterval: TimeInterval,
+                    reconnectInterval: TimeInterval,
+                    limits: MatchRoomTransportLimits = MatchRoomTransportLimits()) {
+            self.endpoint = endpoint
+            self.binding = binding
+            self.tickInterval = tickInterval
+            self.reconnectInterval = reconnectInterval
+            self.limits = limits
+        }
+
+        /// 默认配置：驱动周期同房主端；重连间隔取心跳周期与 1 秒的小者。
+        public static func `default`(endpoint: MatchRoomTransportEndpoint,
+                                     timings: MatchRoomTimings,
+                                     binding: MatchRoomTransportBinding = .any) -> Configuration {
+            Configuration(endpoint: endpoint, binding: binding,
+                          tickInterval: MatchRoomHostTransport.defaultTickInterval(for: timings),
+                          reconnectInterval: min(timings.heartbeatInterval, 1))
+        }
+    }
+
+    /// 链路状态。
+    public enum LinkState: Sendable, Hashable {
+        /// 不在任何房间里，不需要链路。
+        case idle
+        /// 在房间里但链路断了，等下一次重连。
+        case waiting
+        case connecting
+        case connected
+    }
+
+    public let timings: MatchRoomTimings
+    public let configuration: Configuration
+
+    /// 链路线程产生的本机输出（状态机的 local / disableAndAbort）。后台线程，不持锁。
+    public var onOutput: (([MatchRoomOutput]) -> Void)?
+    public var onEvent: ((MatchRoomTransportEvent) -> Void)?
+    /// 观测：每收到房主一帧完整事件，在交给成员端之前。后台线程，不持锁。
+    public var onHostEvent: ((MatchRoomEvent) -> Void)?
+
+    private let clock: any MatchRoomClock
+    private let state = NSCondition()
+    private var client: MatchRoomClient
+    private var link: MatchRoomLink?
+    private var linkStateValue: LinkState = .idle
+    private var nextConnectAt: TimeInterval = 0
+    private var nextTickAt: TimeInterval = 0
+    /// 等着发出去的帧，下一条链路线程循环或调用方线程会把它写出去。
+    private var outbox: [Data] = []
+    private static let outboxLimit = 64
+    /// 入房 / 重连的握手帧。链路通了而本机还在等确认时，原样再发一次。
+    private var handshake: Data?
+    private var runningFlag = false
+    private var lifecycleGeneration: UInt64 = 0
+    private let threads = MatchRoomThreadGroup()
+
+    private struct Batch {
+        var outputs: [MatchRoomOutput] = []
+        var events: [MatchRoomTransportEvent] = []
+    }
+
+    private static let queuePollIntervalMs = 20
+    private static let receiveTimeoutMicros = 100_000
+    private static let readChunkSize = 4096
+
+    public init(random: MatchRoomRandomSource = .system,
+                clock: any MatchRoomClock = MatchRoomSystemClock(),
+                timings: MatchRoomTimings = MatchRoomTimings(),
+                configuration: Configuration) {
+        self.timings = timings
+        self.configuration = configuration
+        self.clock = clock
+        self.client = MatchRoomClient(random: random, clock: clock, timings: timings)
+    }
+
+    /// 便捷入口：只给房主入口（可选本地绑定），其余按默认时间参数配置。
+    public init(random: MatchRoomRandomSource = .system,
+                clock: any MatchRoomClock = MatchRoomSystemClock(),
+                timings: MatchRoomTimings = MatchRoomTimings(),
+                endpoint: MatchRoomTransportEndpoint,
+                binding: MatchRoomTransportBinding = .any) {
+        self.timings = timings
+        self.configuration = .default(endpoint: endpoint, timings: timings, binding: binding)
+        self.clock = clock
+        self.client = MatchRoomClient(random: random, clock: clock, timings: timings)
+    }
+
+    // MARK: 生命周期
+
+    /// 启动链路线程。入房之前链路是闲置的，join(_:name:) 之后才开始连接房主。
+    public func start() throws {
+        state.lock()
+        if runningFlag {
+            state.unlock()
+            return
+        }
+        guard configuration.endpoint.isValid else {
+            state.unlock()
+            throw MatchRoomTransportError.invalidAddress(configuration.endpoint.host)
+        }
+        let tick = configuration.tickInterval
+        guard tick.isFinite, tick > 0, tick <= timings.heartbeatInterval else {
+            state.unlock()
+            throw MatchRoomTransportError.invalidTickInterval(tick)
+        }
+        guard configuration.reconnectInterval.isFinite, configuration.reconnectInterval > 0 else {
+            state.unlock()
+            throw MatchRoomTransportError.invalidReconnectInterval(configuration.reconnectInterval)
+        }
+        guard configuration.limits.isValid else {
+            state.unlock()
+            throw MatchRoomTransportError.invalidLimits
+        }
+        runningFlag = true
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
+        state.unlock()
+        threads.spawn(named: "MatchSticks.RoomClientLink") { [weak self] in self?.linkLoop(generation: generation) }
+    }
+
+    /// 主动离房（在房间里时先发离房命令），然后断链、停线程。
+    @discardableResult
+    public func stop() -> [MatchRoomOutput] {
+        let outputs = leave()
+        var batch = Batch()
+        state.lock()
+        runningFlag = false
+        lifecycleGeneration &+= 1
+        if link != nil {
+            self.link = nil
+            linkStateValue = .idle
+            batch.events.append(.linkDown(.stopped))
+        }
+        outbox.removeAll()
+        state.broadcast()
+        state.unlock()
+        if !threads.waitAll(timeout: 3) { batch.events.append(.threadsLingered) }
+        finish(batch, [])
+        return outputs
+    }
+
+    /// 明确告知链路已经断了（接口掉线、睡眠唤醒后换了网络）。立刻按房主失联处理，随后自动重连。
+    public func dropLink() {
+        dropLink(.explicit)
+    }
+
+    // MARK: 本地操作
+
+    /// 凭六位房间码入房。房间码原样发送，前导零不会被改写。
+    @discardableResult
+    public func join(code: MatchRoomCode, name: String) -> [MatchRoomOutput] {
+        submit { client, now in client.join(code: code, name: name, at: now) }
+    }
+
+    @discardableResult
+    public func setReady(_ ready: Bool) -> [MatchRoomOutput] {
+        submit { client, _ in client.setReady(ready) }
+    }
+
+    @discardableResult
+    public func setDuration(_ seconds: Int, for phase: MatchRoomPhase) -> [MatchRoomOutput] {
+        submit { client, _ in client.setDuration(seconds, for: phase) }
+    }
+
+    /// 主动离房。在任何阶段都可以离；正在参赛时先要求本机失能。
+    @discardableResult
+    public func leave() -> [MatchRoomOutput] {
+        submit { client, _ in client.leave() }
+    }
+
+    /// 跑一次成员端的周期推进。正常由链路线程调用；测试与同步驱动可以自己调。
+    @discardableResult
+    public func poll() -> [MatchRoomOutput] {
+        var batch = Batch()
+        var retired: [MatchRoomLink] = []
+        state.lock()
+        runTickLocked(at: clock.now(), batch: &batch, retired: &retired)
+        state.unlock()
+        finish(batch, retired)
+        return batch.outputs
+    }
+
+    @discardableResult
+    private func submit(_ body: (inout MatchRoomClient, TimeInterval) -> [MatchRoomOutput]) -> [MatchRoomOutput] {
+        var batch = Batch()
+        state.lock()
+        let now = clock.now()
+        routeLocked(body(&client, now), at: now, batch: &batch)
+        let link = self.link
+        let backToEntry = client.stage == .entry
+        state.broadcast()
+        state.unlock()
+        // 调用方线程直接把这条命令写出去：接口调用不等链路线程的下一次循环。
+        // 写锁先于出队：另一个线程正在写的前一批一定先于这一批上线。
+        if let link { flushOutbox(on: link) }
+        if backToEntry, let link { releaseLinkIfCurrent(link, reason: .notNeeded) }
+        finish(batch, [])
+        return batch.outputs
+    }
+
+    // MARK: 只读视图
+
+    public var isRunning: Bool {
+        state.lock()
+        defer { state.unlock() }
+        return runningFlag
+    }
+
+    public var linkState: LinkState {
+        state.lock()
+        defer { state.unlock() }
+        return linkStateValue
+    }
+
+    public var stage: MatchRoomClientStage {
+        state.lock()
+        defer { state.unlock() }
+        return client.stage
+    }
+
+    public var roomID: MatchRoomID? {
+        state.lock()
+        defer { state.unlock() }
+        return client.roomID
+    }
+
+    public var roomCode: MatchRoomCode? {
+        state.lock()
+        defer { state.unlock() }
+        return client.roomCode
+    }
+
+    public var memberID: MatchRoomMemberID? {
+        state.lock()
+        defer { state.unlock() }
+        return client.memberID
+    }
+
+    public var snapshot: MatchRoomSnapshot? {
+        state.lock()
+        defer { state.unlock() }
+        return client.snapshot
+    }
+
+    /// 已采纳的最高权威状态版本号。
+    public var revision: UInt64? {
+        state.lock()
+        defer { state.unlock() }
+        return client.revision
+    }
+
+    /// 本机正在参与的局次（房主权威快照与本机时间线）。
+    public var match: MatchRoomLocalMatch? {
+        state.lock()
+        defer { state.unlock() }
+        return client.match
+    }
+
+    public var isReady: Bool {
+        state.lock()
+        defer { state.unlock() }
+        return client.isReady
+    }
+
+    /// 本机当前所处的阶段；不在局次里为 nil。
+    public var currentPhase: MatchRoomPhase? {
+        state.lock()
+        defer { state.unlock() }
+        return client.currentPhase
+    }
+
+    /// 成员端只能改房主授权过的阶段，而且只在大厅里。
+    public func canEdit(_ phase: MatchRoomPhase) -> Bool {
+        state.lock()
+        defer { state.unlock() }
+        return client.canEdit(phase)
+    }
+
+    public var resources: MatchRoomTransportResources {
+        state.lock()
+        let open = (link?.owner.isReleased == false) ? 1 : 0
+        state.unlock()
+        return MatchRoomTransportResources(openSockets: open, liveThreads: threads.activeCount)
+    }
+
+    // MARK: 内部：链路线程
+
+    private func linkLoop(generation: UInt64) {
+        while true {
+            state.lock()
+            guard runningFlag, generation == lifecycleGeneration else { state.unlock(); return }
+            let now = clock.now()
+            // 已经回到入口：链路不再需要，不用再等下一次重连
+            if linkStateValue == .waiting, link == nil, client.stage == .entry { linkStateValue = .idle }
+            switch linkStateValue {
+            case .idle:
+                // 不在任何房间里：不需要链路，睡到有人入房或停止传输
+                guard client.stage != .entry else { state.wait(); state.unlock(); continue }
+                linkStateValue = .waiting
+                nextConnectAt = now
+                state.broadcast()
+                state.unlock()
+                continue
+            case .waiting:
+                if now >= nextConnectAt {
+                    linkStateValue = .connecting
+                    state.broadcast()
+                    state.unlock()
+                    establishLink(generation: generation)
+                    continue
+                }
+                var batch = Batch()
+                var retired: [MatchRoomLink] = []
+                runTickLocked(at: now, batch: &batch, retired: &retired)
+                state.unlock()
+                finish(batch, retired)
+                state.lock()
+                if runningFlag, generation == lifecycleGeneration, linkStateValue == .waiting {
+                    let remaining = min(nextConnectAt, nextTickAt) - clock.now()
+                    if remaining > 0 { state.wait(until: Date().addingTimeInterval(remaining)) }
+                }
+                state.unlock()
+                continue
+            case .connecting:
+                // 只有本线程发起连接，走到这里说明状态刚被改过；回到循环头重新判断
+                state.unlock()
+                continue
+            case .connected:
+                break
+            }
+            guard let link, linkStateValue == .connected else { state.unlock(); continue }
+            let tickAt = nextTickAt
+            state.unlock()
+
+            flushOutbox(on: link)
+            let waitMs = max(1, min(Int((tickAt - clock.now()) * 1000), Self.queuePollIntervalMs))
+            let readable = link.owner.withSocket { SocketCompat.waitReadable($0, timeoutMs: waitMs) } ?? false
+            if readable {
+                _ = readFromLink(link)
+                continue
+            }
+            var batch = Batch()
+            var retired: [MatchRoomLink] = []
+            state.lock()
+            if runningFlag, generation == lifecycleGeneration { runTickLocked(at: clock.now(), batch: &batch, retired: &retired) }
+            state.unlock()
+            finish(batch, retired)
+        }
+    }
+
+    /// 周期推进。链路上读写的任何东西都要等状态锁，所以安全输出在解锁之后立刻交出。
+    private func runTickLocked(at now: TimeInterval, batch: inout Batch, retired: inout [MatchRoomLink]) {
+        guard now >= nextTickAt else { return }
+        nextTickAt = now + configuration.tickInterval
+        // 链路在，却迟迟收不到房主任何一帧：新连接还没关联到成员，房主不会主动发来任何东西。
+        // 等到心跳超时就重建连接——重连成功时才会再发一次入房 / 重连的握手。
+        if let link, client.stage == .hostLost, now - max(link.establishedAt, link.lastFrameAt) >= timings.hostTimeout {
+            dropLinkLocked(link, reason: .hostSilent, at: now, batch: &batch, retired: &retired)
+        }
+        routeLocked(client.poll(at: now), at: now, batch: &batch)
+        // 已经不在房间里了：链路不再需要
+        if client.stage == .entry {
+            if let link {
+                self.link = nil
+                outbox.removeAll()
+                batch.events.append(.linkDown(.notNeeded))
+                retired.append(link)
+            }
+            linkStateValue = .idle
+        }
+        state.broadcast()
+    }
+
+    private func establishLink(generation: UInt64) {
+        let endpoint = configuration.endpoint
+        let resolved: MatchRoomResolvedBinding
+        switch MatchRoomBindingResolver.resolve(configuration.binding) {
+        case .failure(let error):
+            var batch = Batch()
+            batch.events.append(.bindingFailed(error))
+            connectAttemptFailed(batch: batch)
+            return
+        case .success(let value):
+            resolved = value
+        }
+        let fd = SocketCompat.tcpSocket()
+        guard fd >= 0 else {
+            connectAttemptFailed(code: SocketCompat.lastError)
+            return
+        }
+        let candidate = MatchRoomLink(endpoint: endpoint, owner: MatchRoomSocketOwner(fd))
+        if let code = Self.connect(candidate, resolved: resolved, limits: configuration.limits) {
+            candidate.owner.retireAfterShutdown()
+            connectAttemptFailed(code: code)
+            return
+        }
+
+        state.lock()
+        let now = clock.now()
+        guard runningFlag, generation == lifecycleGeneration, client.stage != .entry else {
+            state.unlock()
+            candidate.owner.retireAfterShutdown()
+            return
+        }
+        candidate.establishedAt = now
+        candidate.lastFrameAt = now
+        link = candidate
+        linkStateValue = .connected
+        nextTickAt = now
+        var batch = Batch()
+        batch.events.append(.linkUp(endpoint))
+        switch client.stage {
+        case .hostLost:
+            // 房主失联期间链路重新接通：立刻凭原身份重连，不等房主的下一帧——
+            // 新连接还没关联到成员，房主不会主动发来任何东西。
+            routeLocked(client.linkRestored(at: now), at: now, batch: &batch)
+        case .joining, .rejoining:
+            // 入房 / 重连途中断过线：同一条握手命令原样再发一次（请求号与凭证都没变）。
+            // 首次接通时它可能还排在队列里没发出去：那就不用再排一遍，否则房主会收到两条入房命令。
+            if let handshake, !outbox.contains(handshake) { outbox.append(handshake) }
+        default:
+            break
+        }
+        state.broadcast()
+        state.unlock()
+        finish(batch, [])
+        flushOutbox(on: candidate)
+    }
+
+    /// 非阻塞 connect 的有界等待。返回 nil 表示连上了；否则是失败原因的套接字错误码。
+    private static func connect(_ link: MatchRoomLink, resolved: MatchRoomResolvedBinding,
+                                limits: MatchRoomTransportLimits) -> Int32? {
+        let owner = link.owner
+        _ = owner.withSocket { SocketCompat.setNonBlocking($0) }
+        if resolved.isUnspecified {
+            // 没指定本地地址：按房主地址选同网段的物理网卡并钉住（排除 VPN 的虚拟网卡；回环目标落到 lo）
+            let pinned = owner.withSocket { DirectInterface.bind(fd: $0, target: link.endpoint.host) }
+            if case .failed(let code)? = pinned { return code }
+            if pinned == nil { return SocketCompat.ebadf }
+        } else {
+            if resolved.interfaceIndex != 0 {
+                _ = owner.withSocket { SocketCompat.setBoundInterfaceIndex($0, resolved.interfaceIndex) }
+            }
+            var local = SocketCompat.address(resolved.addressString, port: 0) ?? SocketCompat.anyAddress(port: 0)
+            if (owner.withSocket { SocketCompat.bindSocket($0, &local) } ?? -1) != 0 { return SocketCompat.lastError }
+        }
+        guard var remote = SocketCompat.address(link.endpoint.host, port: link.endpoint.port) else {
+            return SocketCompat.eafnosupport
+        }
+        let rc = owner.withSocket { SocketCompat.connectSocket($0, &remote) } ?? -1
+        if rc != 0 {
+            guard SocketCompat.connectPending(SocketCompat.lastError) else { return SocketCompat.lastError }
+            switch owner.withSocket({ SocketCompat.waitForConnect($0, timeoutMs: max(1, Int(limits.connectTimeout * 1000))) }) {
+            case .ready:
+                if let code = owner.withSocket({ SocketCompat.getSocketError($0) }), code != 0 { return code }
+            case .failed(let code):
+                return code
+            default:
+                return SocketCompat.etimedout
+            }
+        }
+        _ = owner.withSocket { SocketCompat.setBlocking($0) }
+        _ = owner.withSocket { SocketCompat.setReceiveTimeout($0, seconds: 0, microseconds: Self.receiveTimeoutMicros) }
+        _ = owner.withSocket { SocketCompat.setSendTimeout($0, seconds: 0, microseconds: limits.sendTimeoutMs * 1000) }
+        _ = owner.withSocket { SocketCompat.setNoDelay($0) }
+        return nil
+    }
+
+    private func connectAttemptFailed(code: Int32? = nil, batch pending: Batch? = nil) {
+        var batch = pending ?? Batch()
+        if let code { batch.events.append(.connectFailed(code)) }
+        state.lock()
+        linkStateValue = client.stage == .entry ? .idle : .waiting
+        nextConnectAt = clock.now() + configuration.reconnectInterval
+        state.broadcast()
+        state.unlock()
+        finish(batch, [])
+    }
+
+    /// 读出这条链路上已经到达的字节并分帧。返回 false 表示链路已断。
+    private func readFromLink(_ link: MatchRoomLink) -> Bool {
+        var buffer = [UInt8](repeating: 0, count: Self.readChunkSize)
+        while true {
+            let count = link.owner.withSocket { SocketCompat.receive($0, &buffer, buffer.count) } ?? -1
+            if count == 0 {
+                dropLink(.peerClosed)
+                return false
+            }
+            if count < 0 {
+                let code = SocketCompat.lastError
+                // 只认本次 recv 的错误码：对端正常关闭返回 0，errno 是旧值，不能拿来判断
+                if SocketCompat.wouldBlock(code) || code == SocketCompat.eintr { return true }
+                dropLink(.readFailed(code))
+                return false
+            }
+            let steps = link.stream.feed(Array(buffer[0 ..< count]))
+            for step in steps {
+                switch step {
+                case .frame(let data):
+                    if !handleHostFrame(data, on: link) { return false }
+                case .violated(let violation):
+                    dropLink(.frameStreamViolation(violation))
+                    return false
+                }
+            }
+            // 没读满一整块：套接字里大概率已经没有待读的字节，剩下的留给下一次可读事件
+            if count < buffer.count { return isCurrent(link) }
+        }
+    }
+
+    /// 一整帧交给解码与成员端。返回 false 表示链路已断。
+    private func handleHostFrame(_ data: Data, on link: MatchRoomLink) -> Bool {
+        var batch = Batch()
+        var observed: MatchRoomEvent?
+        state.lock()
+        guard runningFlag, self.link === link else { state.unlock(); return false }
+        let now = clock.now()
+        switch MatchRoomFrame.decode(data) {
+        case .success(.event(let event)):
+            // 任何本房间的合法报文都证明房主还活着；版本号与房间是否相符由成员端裁决
+            link.lastFrameAt = now
+            observed = event
+            routeLocked(client.receive(.event(event), at: now), at: now, batch: &batch)
+            state.unlock()
+        case .success(.command):
+            state.unlock()
+            dropLink(.commandFromHost)
+            return false
+        case .failure(let error):
+            // 坏帧上报后丢弃。它不算房主存活的证据——链路随即断开，按房主失联处理
+            batch.outputs.append(.local(.frameRejected(error)))
+            state.unlock()
+            finish(batch, [])
+            dropLink(.frameRejected(error))
+            return false
+        }
+        flushOutbox(on: link)
+        finish(batch, [])
+        if let observed { onHostEvent?(observed) }
+        return true
+    }
+
+    // MARK: 内部：断链与写出
+
+    private func dropLink(_ reason: MatchRoomLinkDropReason) {
+        var batch = Batch()
+        var retired: [MatchRoomLink] = []
+        state.lock()
+        if let link { dropLinkLocked(link, reason: reason, at: clock.now(), batch: &batch, retired: &retired) }
+        state.unlock()
+        finish(batch, retired)
+    }
+
+    private func dropLinkLocked(_ link: MatchRoomLink, reason: MatchRoomLinkDropReason, at now: TimeInterval,
+                                batch: inout Batch, retired: inout [MatchRoomLink]) {
+        guard self.link === link else { return }
+        self.link = nil
+        linkStateValue = client.stage == .entry ? .idle : .waiting
+        nextConnectAt = now + configuration.reconnectInterval
+        // 这条链路上没发出去的帧作废；握手帧留着，下一条链路重发
+        outbox.removeAll()
+        batch.events.append(.linkDown(reason))
+        // 明确断链：不等心跳超时，当场按房主失联处理。它只会多一次失能，不会多一次使能
+        routeLocked(client.linkLost(at: now), at: now, batch: &batch)
+        retired.append(link)
+        state.broadcast()
+    }
+
+    /// 本机已经回到入口：链路不再需要，关掉它。
+    private func releaseLinkIfCurrent(_ link: MatchRoomLink, reason: MatchRoomLinkDropReason) {
+        var batch = Batch()
+        state.lock()
+        guard self.link === link else { state.unlock(); return }
+        self.link = nil
+        linkStateValue = .idle
+        outbox.removeAll()
+        batch.events.append(.linkDown(reason))
+        state.broadcast()
+        state.unlock()
+        link.owner.retireAfterShutdown()
+        finish(batch, [])
+    }
+
+    private func isCurrent(_ link: MatchRoomLink) -> Bool {
+        state.lock()
+        defer { state.unlock() }
+        return self.link === link
+    }
+
+    private enum WriteOutcome {
+        case sent
+        case gone
+        case failed(Int32)
+    }
+
+    /// 把排队待发的帧写到链路上。写锁先于出队：并发写出的两批一定按入队顺序上线。
+    private func flushOutbox(on link: MatchRoomLink) {
+        link.writeLock.lock()
+        state.lock()
+        guard self.link === link else { state.unlock(); link.writeLock.unlock(); return }
+        let queued = outbox
+        outbox.removeAll()
+        state.unlock()
+        guard !queued.isEmpty else { link.writeLock.unlock(); return }
+        var data = Data()
+        for frame in queued { data.append(frame) }
+        let outcome: WriteOutcome
+        if let sent = link.owner.withSocket({ SocketCompat.sendAll($0, data) }) {
+            outcome = sent ? .sent : .failed(SocketCompat.lastError)
+        } else {
+            outcome = .gone
+        }
+        link.writeLock.unlock()
+        if case .failed(let code) = outcome { dropLink(.writeFailed(code)) }
+    }
+
+    private func routeLocked(_ outputs: [MatchRoomOutput], at now: TimeInterval, batch: inout Batch) {
+        for output in outputs {
+            switch output {
+            case .transmit(.command(let command)):
+                guard let data = try? MatchRoomFrame.encode(.command(command)) else {
+                    batch.events.append(.encodeFailed)
+                    continue
+                }
+                switch command {
+                case .joinRoom, .rejoinRoom:
+                    // 握手帧单独留一份：链路通了而本机还在等确认时原样重发
+                    handshake = data
+                    outbox = outbox.filter { $0 != data }
+                default:
+                    break
+                }
+                // 链路断着的时候只留握手帧；心跳与别的命令没有链路可走，丢了就是丢了
+                guard link != nil || handshake == data else { continue }
+                if outbox.count >= Self.outboxLimit { outbox.removeFirst() }
+                outbox.append(data)
+            case .transmit(.event):
+                // 成员端不发事件
+                batch.events.append(.eventFromMember)
+            default:
+                batch.outputs.append(output)
+            }
+        }
+        switch client.stage {
+        case .joining, .rejoining:
+            break
+        default:
+            handshake = nil
+        }
+    }
+
+    private func finish(_ batch: Batch, _ retired: [MatchRoomLink]) {
+        for link in retired { link.owner.retireAfterShutdown() }
+        if !batch.outputs.isEmpty { onOutput?(batch.outputs) }
+        for event in batch.events { onEvent?(event) }
+    }
+}
