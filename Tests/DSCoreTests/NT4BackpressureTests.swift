@@ -773,7 +773,8 @@ private final class NT4PeakBox: @unchecked Sendable {
 
 func nt4WriterStressTests() {
     let rounds = 6
-    // 不节流：两个生产者几十毫秒内灌满 32 MiB，足以写满回环缓冲，生产者（旧实现）必然卡在暂停的观察者身上
+    // 不节流：两个生产者一口气灌出 32 MiB（2 × 512 帧 × 32 KiB），足以写满回环缓冲，
+    // 生产者（旧实现）必然卡在暂停的观察者身上
     let frameBytes = 32 * 1024
     let framesPerProducer = 512
     // 观察者订阅 /Stress/ 前缀；set 的流量与机器人的转发都在这个前缀下，观察者两条都收得到
@@ -962,20 +963,32 @@ func nt4SendTimeoutWrapperTests() {
     check(SocketCompat.setSendTimeout(writer, seconds: 0, microseconds: 200_000), "发送超时 0.2 秒设置成功")
     check(SocketCompat.sendAll(writer, Data([1, 2, 3])), "设了发送超时之后，缓冲有空间时照常写得出去")
 
-    // 64 MiB 远大于任何平台的回环缓冲：写满之后 send 在 0.2 秒左右到期
+    // 一直写到一个 64 KiB 的块写不出去为止，最多 64 MiB（1024 块）：远大于任何平台的回环缓冲。
+    // blockedFor 只量「最后一次写得动」到「写失败」之间这一段，也就是 send 真正等住的时间
     let chunk = Data(repeating: 0, count: 1 << 16)
-    let began = Date()
     var failure: Int32?
-    while Date() < began.addingTimeInterval(10) {
-        let sent = SocketCompat.sendData(writer, chunk)
-        if sent > 0 { continue }
+    var blockedFor: TimeInterval = 0
+    var lastProgress = Date()
+    for _ in 0..<1024 {
+        if SocketCompat.sendData(writer, chunk) > 0 {
+            lastProgress = Date()
+            continue
+        }
         failure = SocketCompat.lastError
+        blockedFor = Date().timeIntervalSince(lastProgress)
         break
     }
-    let elapsed = Date().timeIntervalSince(began)
     check(failure.map { SocketCompat.wouldBlock($0) } == true,
-          "发送超时到期报的是 EAGAIN/EWOULDBLOCK 一类（Windows 为 WSAETIMEDOUT）：得到 \(failure.map(String.init) ?? "没有失败")，用了 \(String(format: "%.2f", elapsed))s")
-    check(elapsed >= 0.15 && elapsed < 5, "发送超时在 0.2 秒左右到期（\(String(format: "%.2f", elapsed))s）")
-    check(SocketCompat.sendAllReportingError(writer, chunk) == failure,
-          "sendAllReportingError 带回同一个错误码（\(SocketCompat.sendAllReportingError(writer, chunk).map(String.init) ?? "nil")）")
+          "发送超时到期报的是 EAGAIN/EWOULDBLOCK 一类（Windows 为 WSAETIMEDOUT）：得到 \(failure.map(String.init) ?? "64 MiB 全都写得进去，没有失败")")
+    check(failure != nil && blockedFor >= 0.15 && blockedFor < 5,
+          "写不动之后 send 在 0.2 秒左右到期（等了 \(String(format: "%.2f", blockedFor))s）")
+    // 发送缓冲会自调变大：刚超时之后紧接着的那一发可能又写得进去（Linux 上实测如此）。
+    // 多发几次直到它确实写不出，再核对带回来的错误码
+    var reported: Int32?
+    let retryDeadline = Date().addingTimeInterval(8)
+    while reported == nil && Date() < retryDeadline {
+        reported = SocketCompat.sendAllReportingError(writer, chunk)
+    }
+    check(reported == failure,
+          "sendAllReportingError 写不出时带回同一个错误码（得到 \(reported.map(String.init) ?? "8 秒内一直写得出去")）")
 }
