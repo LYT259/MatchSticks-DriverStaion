@@ -15,7 +15,7 @@
 //!
 //! 监视器是否真的在工作，经 `ds_core_set_lifecycle_monitor` 写进状态 JSON（`lifecycleMonitor`）。
 use crate::ffi::{Core, Lifecycle, LifecycleMonitor};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// 边界动作的落点：生产里是 `ds_core_lifecycle_disable`；测试换成记录器。
 pub type Sink = Arc<dyn Fn(i32) + Send + Sync>;
@@ -102,11 +102,20 @@ pub struct WatcherLedger {
 
 struct LedgerShared {
     monitor: MonitorSink,
+    state: Mutex<LedgerState>,
+}
+
+#[derive(Default)]
+struct LedgerState {
+    /// 已退出的订阅线程（按序号置位）
+    exited: u32,
+    /// 不可用已经报过了
+    unavailable_reported: bool,
 }
 
 impl WatcherLedger {
     pub fn new(monitor: MonitorSink) -> Self {
-        Self { shared: Arc::new(LedgerShared { monitor }) }
+        Self { shared: Arc::new(LedgerShared { monitor, state: Mutex::new(LedgerState::default()) }) }
     }
 
     /// 序号为 `index` 的订阅线程的退出守卫。
@@ -114,19 +123,32 @@ impl WatcherLedger {
         WatcherGuard { ledger: Some(self.clone()), index }
     }
 
-    /// 某个订阅线程退出了。返回是否由这次调用上报了不可用。
+    /// 某个订阅线程退出了：立刻上报不可用，第一个退出的线程报，其余不重复。返回是否由这次调用上报。
     fn exit(&self, index: u8) -> bool {
-        let _ = index;
-        false
+        // 上报放在锁里：「可用」只在有线程退出之前才发，两者必须排好序——否则先到的「不可用」会被后到的「可用」盖掉。
+        let mut state = self.shared.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 账本按 32 个线程设计；序号更大的折叠到低位，只影响「是哪一条」，不影响「有线程退出」这个事实
+        state.exited |= 1u32 << (index & 31);
+        if state.unavailable_reported {
+            return false;
+        }
+        state.unavailable_reported = true;
+        (self.shared.monitor)(LifecycleMonitor::UNAVAILABLE);
+        true
     }
 
     /// 是否所有订阅线程都还在。
     pub fn is_intact(&self) -> bool {
-        true
+        self.shared.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).exited == 0
     }
 
-    /// 订阅都起来之后调用：上报可用。返回是否上报了。
+    /// 订阅都起来之后调用：所有线程都还在才上报可用，返回是否上报了。已经有线程退出时不上报——
+    /// 它自己已经报过不可用，这里不能再把监视器说成可用。
     pub fn publish_active(&self) -> bool {
+        let state = self.shared.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.exited != 0 {
+            return false;
+        }
         (self.shared.monitor)(LifecycleMonitor::ACTIVE);
         true
     }
@@ -504,13 +526,16 @@ mod platform {
                     }
                 }
                 // 任一条规则没订阅上，对应的边界就没人报：整体按不可用上报，不假装覆盖完整
-                let active = watchers.len() == 4;
-                monitor(if active { LifecycleMonitor::ACTIVE } else { LifecycleMonitor::UNAVAILABLE });
-                // 旧行为（红灯接缝）：按起线程的顺序逐个 join，只有 0 号线程结束才报不可用
-                for (index, watcher) in watchers.into_iter().enumerate() {
-                    let _ = watcher.join();
-                    if index == 0 {
-                        monitor(LifecycleMonitor::UNAVAILABLE);
+                if watchers.len() < 4 {
+                    monitor(LifecycleMonitor::UNAVAILABLE);
+                } else {
+                    // 已有线程抢先退出时它自己已经报过不可用，这一步就不会再把监视器说成可用
+                    ledger.publish_active();
+                }
+                // 只是陪着线程到进程结束；上报不在这里做——谁先退出谁上报（见 WatcherLedger）
+                for watcher in watchers {
+                    if watcher.join().is_err() {
+                        eprintln!("lifecycle watcher panicked; coverage is incomplete");
                     }
                 }
             })
