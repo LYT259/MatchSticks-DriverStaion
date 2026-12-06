@@ -345,6 +345,88 @@ assert_contains "非 macOS 显示器名称按引用读取" app/src-tauri/src/tes
 assert_absent "非 macOS 不把名称借用误当拥有值" app/src-tauri/src/test_screen.rs \
     'primary.name().unwrap_or_else'
 
+echo "== build-app-linux.remote：构建失败不得去跑缓存目录里的旧可执行文件 =="
+# 2026-12-06 实测的假绿灯：cargo build 编译失败（日志里有 error），脚本不检查它的退出码，接着跑持久缓存目录里
+# 上一次构建留下的可执行文件，冒烟通过，最后打印「构建并通过冒烟」。这里全部用桩在本机离线复现：
+# cargo / npm / pkg-config / ldd / xvfb-run / swift 都是桩，缓存目录里预先放一个会留下痕迹的「旧可执行文件」。
+make_build_app_fixture() { # $1=名称；向 stdout 输出夹具目录
+    local dir="$WORK/$1"
+    local home="$dir/home" bin="$dir/home/.local/bin" cache
+    cache="$home/.cache/matchsticks-driver-staion/cargo-target/debug"
+    mkdir -p "$bin" "$home/.local/node/bin" "$dir/toolchain/bin" "$dir/remote/app/src-tauri" "$cache"
+    cat > "$bin/cargo" <<'EOF'
+#!/bin/bash
+echo "cargo $*" >> "$FIXTURE/log"
+case "$CARGO_MOCK" in
+    fail) echo "error: could not compile matchsticks-driver-station (lib) due to 2 previous errors"; exit 101 ;;
+    ok)
+        app="$CARGO_TARGET_DIR/debug/matchsticks-driver-station"
+        printf '#!/bin/bash\necho "FRESH BINARY RAN" >> "%s/log"\necho "MDS_SMOKE: ALL PASS (mode core)"\n' "$FIXTURE" > "$app"
+        chmod +x "$app" ;;
+esac
+exit 0
+EOF
+    printf '#!/bin/bash\nexit 0\n' > "$bin/npm"
+    printf '#!/bin/bash\nexit 0\n' > "$home/.local/node/bin/node"
+    printf '#!/bin/bash\necho "1.7.12 2.52.6 3.6.6"\n' > "$bin/pkg-config"
+    printf '#!/bin/bash\necho "libDSCoreFFI.so => /lib/libDSCoreFFI.so (0x0000000000000000)"\n' > "$bin/ldd"
+    cat > "$bin/xvfb-run" <<'EOF'
+#!/bin/bash
+echo "xvfb-run $*" >> "$FIXTURE/log"
+while [ "$1" != env ]; do shift; done # 跳过 xvfb-run 自己的选项，执行被它包装的那条命令
+exec "$@"
+EOF
+    cat > "$dir/toolchain/bin/swift" <<'EOF'
+#!/bin/bash
+echo "swift $*" >> "$FIXTURE/log"
+exit 1
+EOF
+    chmod +x "$bin"/* "$home/.local/node/bin/node" "$dir/toolchain/bin/swift"
+    # 缓存目录里的「旧可执行文件」：上一次构建留下的真实应用——一运行就留痕，并且照常打印冒烟通过；
+    # 时间戳拨到很久以前
+    cat > "$cache/matchsticks-driver-station" <<'EOF'
+#!/bin/bash
+echo "STALE BINARY RAN" >> "$FIXTURE/log"
+echo "MDS_SMOKE: ALL PASS (mode core)"
+EOF
+    chmod +x "$cache/matchsticks-driver-station"
+    touch -t 202001010000 "$cache/matchsticks-driver-station"
+    echo "$dir"
+}
+
+run_build_app_remote() { # $1=夹具目录 $2=cargo 桩的行为（fail | ok | ok-no-binary）；退出码写到 stdout
+    local dir="$1" rc=0
+    : > "$dir/log"
+    env -i PATH="/usr/bin:/bin" HOME="$dir/home" FIXTURE="$dir" CARGO_MOCK="$2" \
+        bash "$ROOT/scripts/build-app-linux.remote.sh" "$dir/remote" "$dir/toolchain/bin/swift" \
+        "$dir/remote/.build/out/Products/Release-linux-x86_64/libDSCoreFFI.so" > "$dir/run.log" 2>&1 || rc=$?
+    echo "$rc"
+}
+
+case_dir="$(make_build_app_fixture build-fail)"
+rc="$(run_build_app_remote "$case_dir" fail)"
+if [ "$rc" -ne 0 ]; then ok "cargo build 失败时脚本以非零码退出（rc=${rc}）"
+else bad "cargo build 失败后脚本仍以 0 退出（日志里有 error 却报成功）"; fi
+assert_absent "构建失败后不跑冒烟" "$case_dir/log" 'xvfb-run'
+assert_absent "构建失败后不执行缓存目录里的旧可执行文件" "$case_dir/log" 'STALE BINARY RAN'
+
+case_dir="$(make_build_app_fixture build-stale)"
+rc="$(run_build_app_remote "$case_dir" ok-no-binary)"
+if [ "$rc" -ne 0 ]; then ok "cargo 没有产出新的可执行文件时以非零码退出（rc=${rc}）"
+else bad "cargo 没有产出新的可执行文件，脚本却照常往下走"; fi
+assert_absent "没有新产物时不执行缓存目录里的旧可执行文件" "$case_dir/log" 'STALE BINARY RAN'
+assert_absent "没有新产物时不跑冒烟" "$case_dir/log" 'xvfb-run'
+
+# 阳性对照：桩本身是灵的——构建成功、产出新可执行文件时，脚本照常冒烟并通过
+case_dir="$(make_build_app_fixture build-ok)"
+rc="$(run_build_app_remote "$case_dir" ok)"
+if [ "$rc" -eq 0 ]; then ok "构建成功时脚本照常通过（rc=0）"
+else bad "构建成功时脚本失败（rc=${rc}）：$(tail -5 "$case_dir/run.log" | tr '\n' ' ')"; fi
+assert_contains "冒烟跑的是本次构建产出的可执行文件" "$case_dir/log" 'FRESH BINARY RAN'
+assert_absent "构建成功时不碰缓存里的旧可执行文件" "$case_dir/log" 'STALE BINARY RAN'
+if [ "$(grep -c 'xvfb-run' "$case_dir/log")" -eq 1 ]; then ok "冒烟恰好跑了一次"
+else bad "冒烟应当恰好跑一次：$(grep -c 'xvfb-run' "$case_dir/log")"; fi
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     echo "validation script tests: $PASS passed"
