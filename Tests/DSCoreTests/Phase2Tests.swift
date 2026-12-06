@@ -1570,4 +1570,12 @@ func runAllPhase2Tests() {
     runTest("nt4LoopbackIsolation", nt4LoopbackIsolationTests)
     runTest("nt4LifecycleHardening", nt4LifecycleHardeningTests)
     runTest("nt4DescriptorOwnership", nt4DescriptorOwnershipTests)
+    runTest("nt4SlowClientNeverBlocksCaller", nt4SlowClientNeverBlocksCallerTests)
+    runTest("nt4DefaultClientCap", nt4DefaultClientCapTests)
+    runTest("nt4ConcurrentWritersSerialize", nt4ConcurrentWritersSerializeTests)
+    runTest("nt4ClientCap", nt4ClientCapTests)
+    runTest("nt4SendTimeoutDrop", nt4SendTimeoutDropTests)
+    runTest("nt4QueueOverflowDrop", nt4QueueOverflowDropTests)
+    runTest("nt4WriterStress", nt4WriterStressTests)
+    runTest("nt4SendTimeoutWrapper", nt4SendTimeoutWrapperTests)
 }
