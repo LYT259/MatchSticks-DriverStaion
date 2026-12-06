@@ -20,6 +20,7 @@ private final class CloseOnce: @unchecked Sendable {
     let fd: Int32
     private let condition = NSCondition()
     private var closed = false
+    private var didShutdown = false
     private var inFlight = 0
     private var released = false
     /// stop() 等进行中调用返回的上限；超过就交给最后一个返回的调用去 close
@@ -48,21 +49,196 @@ private final class CloseOnce: @unchecked Sendable {
 
     func shutdownAndClose() { retire(shutdown: true) }
 
-    private func retire(shutdown: Bool) {
+    /// 调用线程不能等的时候用：标记关闭并 shutdown（阻塞中的调用立刻返回），有进行中的调用就把 close
+    /// 交给最后返回的那一个，没有就当场关。任何情况下都立刻返回
+    func shutdownWithoutWaiting() { retire(shutdown: true, drain: false) }
+
+    /// 描述符是否已经真正关掉
+    var isReleased: Bool {
+        condition.lock(); defer { condition.unlock() }
+        return released
+    }
+
+    /// 幂等。带等待的那种会把上一次没等到头的进行中调用继续等到头（或超时）；已经关掉的句柄不再碰描述符
+    private func retire(shutdown: Bool, drain: Bool = true) {
         condition.lock()
-        if closed { condition.unlock(); return }
+        if released { condition.unlock(); return }
         closed = true
-        condition.unlock()
-        // 先 shutdown：阻塞在 accept / recv / send 上的调用才会立刻返回，下面的等待才有界
-        if shutdown { SocketCompat.shutdownReadWrite(fd) }
-        condition.lock()
-        let deadline = Date().addingTimeInterval(Self.drainTimeout)
-        while inFlight > 0 && Date() < deadline { _ = condition.wait(until: deadline) }
+        // 先 shutdown：阻塞在 accept / recv / send 上的调用才会立刻返回，下面的等待才有界。
+        // 持锁执行：released 只会在持锁时置位，所以走到这里的描述符一定还没关
+        if shutdown && !didShutdown {
+            didShutdown = true
+            SocketCompat.shutdownReadWrite(fd)
+        }
+        if drain {
+            let deadline = Date().addingTimeInterval(Self.drainTimeout)
+            while inFlight > 0 && !released && Date() < deadline { _ = condition.wait(until: deadline) }
+        }
         let releaseNow = inFlight == 0 && !released
         if releaseNow { released = true }
         condition.unlock()
         if releaseNow { SocketCompat.closeSocket(fd) }
     }
+}
+
+/// 一条连接的出站队列：有界（字节数与帧数）。写往这个套接字的帧一律经它排队，由这条连接专用的写线程
+/// 逐帧发出——同一连接上的 send 永不并发，调用线程（50Hz 控制环、读线程）只入队。
+/// 公开仅供行为测试直接压这个队列；运行时只由 `NT4Server` 使用。
+public final class OutboundQueue: @unchecked Sendable {
+    public enum Enqueue {
+        case enqueued
+        /// 队列满了：这条连接不再收新帧，由调用方断开它
+        case overflowed
+        /// 连接已经在收了（stop()、对端离开或先前的溢出）
+        case closed
+    }
+
+    public enum Next {
+        case frame(Data)
+        /// 回应客户端的关闭帧：排在已入队的帧之后，发完这条连接就收了
+        case closing(Data)
+        /// 队列关了，没有东西可发
+        case done
+    }
+
+    private let condition = NSCondition()
+    private let byteLimit: Int
+    private let frameLimit: Int
+    /// 还没发出的帧；下标小于 head 的槽位已经弹出，置 nil 放开那一帧的引用
+    private var frames: [Data?] = []
+    private var head = 0
+    private var pendingBytes = 0
+    private var closing: Data?
+    private var closed = false
+
+    /// 已弹出的槽位至少攒到这个数、并且占到数组一半以上，才把它们搬掉一次
+    private static let compactAfterPopped = 64
+
+    public init(byteLimit: Int, frameLimit: Int) {
+        self.byteLimit = byteLimit
+        self.frameLimit = frameLimit
+    }
+
+    /// 永不阻塞：要么排上，要么当场报溢出
+    @discardableResult
+    public func enqueue(_ frame: Data) -> Enqueue {
+        condition.lock(); defer { condition.unlock() }
+        if closed { return .closed }
+        if frames.count - head >= frameLimit || pendingBytes + frame.count > byteLimit {
+            // 溢出即终止：没发的帧作废，这条连接不再收任何东西
+            frames.removeAll(); head = 0; pendingBytes = 0
+            closed = true
+            condition.broadcast()
+            return .overflowed
+        }
+        frames.append(frame)
+        pendingBytes += frame.count
+        condition.signal()
+        return .enqueued
+    }
+
+    /// 关连接之前要发出的最后一帧；队列已经在收了就不再排
+    @discardableResult
+    public func enqueueClosing(_ frame: Data) -> Bool {
+        condition.lock(); defer { condition.unlock() }
+        guard !closed else { return false }
+        closing = frame
+        closed = true
+        condition.broadcast()
+        return true
+    }
+
+    /// 没有可发帧时阻塞等新帧或关闭
+    public func next() -> Next {
+        condition.lock(); defer { condition.unlock() }
+        while true {
+            if head < frames.count {
+                // head 及其之后的槽位一定还有帧；不变量破了就当场崩，别悄悄落进等待
+                let frame = frames[head]!
+                frames[head] = nil
+                head += 1
+                pendingBytes -= frame.count
+                // 队列排空就整个清掉；积压长期不归零时（50Hz 持续发包、客户端慢一两帧）数组前面那截
+                // 会一直往前挪，所以已弹出的槽位攒够了也搬一次，不让底层数组随着运行时间增长
+                if head == frames.count {
+                    frames.removeAll(keepingCapacity: true); head = 0
+                } else if head >= Self.compactAfterPopped && head * 2 >= frames.count {
+                    frames.removeFirst(head); head = 0
+                }
+                return .frame(frame)
+            }
+            if let frame = closing {
+                closing = nil
+                return .closing(frame)
+            }
+            if closed { return .done }
+            condition.wait()
+        }
+    }
+
+    /// 丢弃还没发的帧并叫醒写线程。已经排上的关闭回应照发，写线程发完自己退出
+    public func close() {
+        condition.lock(); defer { condition.unlock() }
+        closed = true
+        frames.removeAll(); head = 0; pendingBytes = 0
+        condition.broadcast()
+    }
+
+    /// 测试用：底层数组当前的槽位数（含已经弹出的槽位）
+    public var storageSlotCountForTest: Int {
+        condition.lock(); defer { condition.unlock() }
+        return frames.count
+    }
+
+    /// 测试用：底层数组里仍被引用着的帧数
+    public var retainedFrameCountForTest: Int {
+        condition.lock(); defer { condition.unlock() }
+        return frames.reduce(0) { $0 + ($1 == nil ? 0 : 1) }
+    }
+}
+
+/// 同类日志限频（与 DSClient 的坏包日志同一做法）：窗口内第一条立刻记，其余只计数，
+/// 过了窗口的下一条带上窗口里压掉了几条。计时用单调时钟：系统时间回拨不会把窗口拉长
+public final class RateLimitedLog: @unchecked Sendable {
+    /// 读一次当前单调时间的函数
+    public typealias Clock = @Sendable () -> TimeInterval
+
+    private let lock = NSLock()
+    private let window: TimeInterval
+    private let clock: Clock
+    private var lastLogged: TimeInterval?
+    private var suppressed = 0
+
+    /// 公开仅供行为测试注入时钟；运行时只由 `NT4Server` 使用
+    public init(window: TimeInterval, clock: @escaping Clock = RateLimitedLog.monotonicClock) {
+        self.window = window
+        self.clock = clock
+    }
+
+    /// 开机以来的秒数：三个平台都有，只增不减，不受改系统时间影响
+    public static let monotonicClock: Clock = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 }
+
+    /// 该记的时候返回要写的整行，否则返回 nil
+    public func line(_ message: () -> String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        let now = clock()
+        if let lastLogged, now - lastLogged < window {
+            suppressed += 1
+            return nil
+        }
+        var text = message()
+        if suppressed > 0 { text += tr("（本窗口另抑制 %d 条同类日志）", suppressed) }
+        suppressed = 0
+        lastLogged = now
+        return text
+    }
+}
+
+/// 一条连接的出站入口：队列加上认领它用的套接字与句柄
+private struct OutboundTarget {
+    let sock: Int32
+    let handle: CloseOnce
+    let outbound: OutboundQueue
 }
 
 public final class NT4Server: @unchecked Sendable {
@@ -75,11 +251,23 @@ public final class NT4Server: @unchecked Sendable {
     }
 
     public static let defaultSubprotocol = "v4.1.networktables.first.wpi.edu"
+    /// 同时接入的客户端上限（含握手中的连接）；满了之后新连接在 accept 处就被关掉
+    public static let defaultMaxClients = 16
+    /// 每条连接的出站队列上限；超过就断开该客户端，不拖累控制环和其他连接
+    public static let defaultOutboundByteLimit = 4 << 20
+    public static let defaultOutboundFrameLimit = 1024
+    /// 单次写阻塞的上限；到期即断开该客户端
+    public static let defaultSendTimeoutSeconds = 1
     private static let wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
     private static let acceptRetryDelay: TimeInterval = 0.02
     private static let acceptPollIntervalMs = 200
+    private static let logWindow: TimeInterval = 10
 
     private let port: UInt16
+    private let maxClients: Int
+    private let outboundByteLimit: Int
+    private let outboundFrameLimit: Int
+    private let sendTimeoutSeconds: Int
     private let lock = NSLock()
     private var listener: CloseOnce?
     private var runningFlag = false
@@ -87,14 +275,30 @@ public final class NT4Server: @unchecked Sendable {
 
     private var topics: [String: (id: UInt32, type: String)] = [:]
     private var nextTopicID: UInt32 = 1
-    private var clients: [(sock: Int32, subscriptions: [String], publishers: [Int64: (name: String, type: String, topicID: UInt32)], handle: CloseOnce, ready: Bool)] = []
+    private var clients: [(sock: Int32, subscriptions: [String], publishers: [Int64: (name: String, type: String, topicID: UInt32)], handle: CloseOnce, ready: Bool, outbound: OutboundQueue)] = []
+    private var activeWriterThreads = 0
+    /// 出站队列溢出后被断开的连接：close 交给了最后返回的套接字调用，stop() 兜底等它们关完
+    private var droppedHandles: [CloseOnce] = []
+    private let dropLog = RateLimitedLog(window: NT4Server.logWindow)
+    private let refuseLog = RateLimitedLog(window: NT4Server.logWindow)
 
     /// 机器人侧写入的值（DS 关心的状态位等）；任意线程回调
     public var onValue: ((String, NT4Value) -> Void)?
     public var onLog: ((String) -> Void)?
 
-    public init(port: UInt16 = 6767) {
+    /// - Parameters:
+    ///   - maxClients: 同时接入的客户端上限
+    ///   - outboundByteLimit / outboundFrameLimit: 每条连接的出站队列上限（字节 / 帧）
+    ///   - sendTimeoutSeconds: 单帧写阻塞的上限
+    public init(port: UInt16 = 6767, maxClients: Int = NT4Server.defaultMaxClients,
+                outboundByteLimit: Int = NT4Server.defaultOutboundByteLimit,
+                outboundFrameLimit: Int = NT4Server.defaultOutboundFrameLimit,
+                sendTimeoutSeconds: Int = NT4Server.defaultSendTimeoutSeconds) {
         self.port = port
+        self.maxClients = max(1, maxClients)
+        self.outboundByteLimit = max(1, outboundByteLimit)
+        self.outboundFrameLimit = max(1, outboundFrameLimit)
+        self.sendTimeoutSeconds = max(1, sendTimeoutSeconds)   // 0 = 永不超时，等于把这次的加固让出去
     }
 
     public var isRunning: Bool {
@@ -115,6 +319,12 @@ public final class NT4Server: @unchecked Sendable {
         return clients.count
     }
 
+    /// 还在跑的写线程数（测试用：stop() 之后应回到 0）
+    public var writerThreadCountForTest: Int {
+        lock.lock(); defer { lock.unlock() }
+        return activeWriterThreads
+    }
+
     public func start(loopbackOnly: Bool = false) {
         lock.lock()
         guard !runningFlag else { lock.unlock(); return }
@@ -132,11 +342,15 @@ public final class NT4Server: @unchecked Sendable {
         lock.lock()
         runningFlag = false
         let listener = self.listener
-        let clientHandles = clients.map(\.handle)
+        let sessions = clients
         clients.removeAll()
+        let dropped = droppedHandles
+        droppedHandles.removeAll()
         lock.unlock()
+        // 先关队列：写线程立刻醒来（没发的帧作废），之后不再碰这个套接字
+        for session in sessions { session.outbound.close() }
         listener?.shutdownAndClose()
-        for handle in clientHandles { handle.shutdownAndClose() }
+        for handle in sessions.map(\.handle) + dropped { handle.shutdownAndClose() }
     }
 
     // MARK: 监听与握手
@@ -225,16 +439,26 @@ public final class NT4Server: @unchecked Sendable {
             let clientHandle = CloseOnce(client)
             _ = clientHandle.withSocket { SocketCompat.setBlocking($0) }
             _ = clientHandle.withSocket { SocketCompat.setReceiveTimeout($0, seconds: 1) }
+            _ = clientHandle.withSocket { SocketCompat.setSendTimeout($0, seconds: sendTimeoutSeconds) }
             lock.lock()
             let acceptsClient = runningFlag && generation == lifecycleGeneration && self.listener === listener
-            if acceptsClient {
-                clients.append((client, [], [:], clientHandle, ready: false))
+            let hasRoom = clients.count < maxClients
+            if acceptsClient && hasRoom {
+                clients.append((client, [], [:], clientHandle, ready: false,
+                                outbound: OutboundQueue(byteLimit: outboundByteLimit, frameLimit: outboundFrameLimit)))
             }
             lock.unlock()
             guard acceptsClient else {
                 clientHandle.close()
                 listener.close()
                 return
+            }
+            guard hasRoom else {
+                // 连接数已满：这条新连接当场关掉——不进连接表、不起处理线程；已有连接照常。
+                // 此时这条套接字上没有进行中的调用，shutdownAndClose 立刻返回
+                clientHandle.shutdownAndClose()
+                if let line = refuseLog.line({ tr("NT4 连接数已达上限 %d，拒绝新连接", maxClients) }) { onLog?(line) }
+                continue
             }
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 self?.handleConnection(client, handle: clientHandle)
@@ -272,10 +496,15 @@ public final class NT4Server: @unchecked Sendable {
         handle.withSocket { SocketCompat.setReceiveTimeout($0, seconds: 1) }
         lock.lock()
         // 101 响应发出之前，这个套接字上只能有 HTTP 字节：DS 侧 publish 不得抢先写 WebSocket 帧
-        if let index = clients.firstIndex(where: { $0.sock == fd && $0.handle === handle }) {
+        let outbound = clients.firstIndex(where: { $0.sock == fd && $0.handle === handle }).map { index -> OutboundQueue in
             clients[index].ready = true
+            return clients[index].outbound
         }
         lock.unlock()
+        // 握手期间被 stop() 收掉了：句柄已经关了，没有东西可写
+        guard let outbound else { return }
+        // 101 响应发完之后，这个套接字只归写线程管：之后的帧（announce、值、pong、关闭回应）全部从队列走
+        startWriter(fd, handle: handle, outbound: outbound)
         onLog?(tr("NT4 客户端已连接"))
         frameLoop(fd, handle: handle)
     }
@@ -299,11 +528,16 @@ public final class NT4Server: @unchecked Sendable {
                 case 0x1: handleText(payload, from: fd, handle: handle)
                 case 0x2: handleBinary(payload, from: fd, handle: handle)
                 case 0x8:
-                    handle.withSocket { _ = Self.writeFrame($0, opcode: 0x8, payload: Data()) }
+                    // 回应关闭帧排在这条连接已入队的帧之后，由写线程发出；发完由它收掉这条连接。
+                    // 读线程自己不写这个套接字
+                    if let target = outboundTarget(fd, handle: handle),
+                       target.outbound.enqueueClosing(Self.encodeFrame(opcode: 0x8, payload: Data())) {
+                        return
+                    }
                     removeClient(fd, handle: handle)
                     return
                 case 0x9:
-                    handle.withSocket { _ = Self.writeFrame($0, opcode: 0xA, payload: payload) }
+                    enqueue(Self.encodeFrame(opcode: 0xA, payload: payload), to: fd, handle: handle)
                 default:
                     break
                 }
@@ -311,13 +545,29 @@ public final class NT4Server: @unchecked Sendable {
         }
     }
 
-    private func removeClient(_ fd: Int32, handle: CloseOnce) {
+    /// 移出连接表并收掉这条连接。队列先关（写线程醒来即退出），再 shutdown 让别处阻塞在这条连接上的 send 返回。
+    /// waitForDrain == false 给不能等的调用线程用（控制环发现队列溢出）：这里不等，句柄记进 droppedHandles，
+    /// 由最后返回的套接字调用去 close、stop() 兜底
+    private func removeClient(_ fd: Int32, handle: CloseOnce, waitForDrain: Bool = true) {
         lock.lock()
-        let matches = clients.contains { $0.sock == fd && $0.handle === handle }
-        clients.removeAll { $0.sock == fd && $0.handle === handle }
+        let index = clients.firstIndex { $0.sock == fd && $0.handle === handle }
+        var outbound: OutboundQueue?
+        if let index {
+            outbound = clients[index].outbound
+            clients.remove(at: index)
+            if !waitForDrain {
+                droppedHandles.removeAll { $0.isReleased }
+                droppedHandles.append(handle)
+            }
+        }
         lock.unlock()
-        // shutdown 同时叫停别处正阻塞在这条连接上的 send
-        if matches { handle.shutdownAndClose() }
+        guard let outbound else { return }
+        outbound.close()
+        if waitForDrain {
+            handle.shutdownAndClose()
+        } else {
+            handle.shutdownWithoutWaiting()
+        }
     }
 
     // MARK: 文本（publish / subscribe）
@@ -334,15 +584,16 @@ public final class NT4Server: @unchecked Sendable {
                 let type = params["type"] as? String ?? "raw"
                 let id = assignTopic(name: name, type: type)
                 registerPublisher(fd: fd, handle: handle, pubuid: pubuid, name: name, type: type, topicID: id)
-                sendAnnounce(name: name, id: id, type: type, pubuid: pubuid, to: [handle])
+                sendAnnounce(name: name, id: id, type: type, pubuid: pubuid, to: outboundTargets(fd: fd, handle: handle))
             case "subscribe":
                 let prefixes = params["topics"] as? [String] ?? []
                 setSubscriptions(fd: fd, handle: handle, prefixes: prefixes)
                 lock.lock()
                 let existing = topics
+                let own = outboundTargetLocked(fd, handle: handle).map { [$0] } ?? []
                 lock.unlock()
                 for (name, info) in existing where prefixes.contains(where: { name.hasPrefix($0) }) {
-                    sendAnnounce(name: name, id: info.id, type: info.type, pubuid: nil, to: [handle])
+                    sendAnnounce(name: name, id: info.id, type: info.type, pubuid: nil, to: own)
                 }
             default:
                 break
@@ -369,13 +620,13 @@ public final class NT4Server: @unchecked Sendable {
         }
     }
 
-    // MARK: DS 侧发布/写值（线程安全）
+    // MARK: DS 侧发布/写值（线程安全；只入队，不在调用线程上写套接字）
 
     @discardableResult
     public func publish(name: String, type: String) -> UInt32 {
         lock.lock()
         let id = assignTopicLocked(name: name, type: type)
-        let ready = clients.filter(\.ready).map(\.handle)
+        let ready = clients.filter(\.ready).map { OutboundTarget(sock: $0.sock, handle: $0.handle, outbound: $0.outbound) }
         lock.unlock()
         sendAnnounce(name: name, id: id, type: type, pubuid: nil, to: ready)
         return id
@@ -387,13 +638,29 @@ public final class NT4Server: @unchecked Sendable {
         let typeID = Self.typeID(for: value)
         let tsUs = Int64(timestampMs ?? Int64(Date().timeIntervalSince1970 * 1000)) * 1000
         let frame = Self.encodeFrame(opcode: 0x2, payload: MsgPack.pack([Int(id), Int(tsUs), typeID, NT4Server.ntPackable(value)] as [Any]))
-        let targets = clients.compactMap { client -> CloseOnce? in
-            client.subscriptions.contains(where: { name.hasPrefix($0) }) ? client.handle : nil
-        }
+        let targets = subscribersLocked(to: name)
         lock.unlock()
-        for handle in targets {
-            handle.withSocket { _ = SocketCompat.sendData($0, frame) }
+        for target in targets { enqueue(frame, to: target) }
+    }
+
+    /// 订阅了这个主题的已握手连接（调用方持锁）。excluding：转发时跳过发来这个值的连接
+    private func subscribersLocked(to name: String, excluding fd: Int32? = nil, handle: CloseOnce? = nil) -> [OutboundTarget] {
+        clients.compactMap { client in
+            guard client.ready, client.sock != fd || client.handle !== handle,
+                  client.subscriptions.contains(where: { name.hasPrefix($0) }) else { return nil }
+            return OutboundTarget(sock: client.sock, handle: client.handle, outbound: client.outbound)
         }
+    }
+
+    /// 某条连接的出站入口；已经不在连接表里就是 nil（调用方持锁）
+    private func outboundTargetLocked(_ fd: Int32, handle: CloseOnce) -> OutboundTarget? {
+        guard let index = clients.firstIndex(where: { $0.sock == fd && $0.handle === handle }) else { return nil }
+        return OutboundTarget(sock: fd, handle: handle, outbound: clients[index].outbound)
+    }
+
+    private func outboundTargets(fd: Int32, handle: CloseOnce) -> [OutboundTarget] {
+        lock.lock(); defer { lock.unlock() }
+        return outboundTargetLocked(fd, handle: handle).map { [$0] } ?? []
     }
 
     // MARK: 注册表
@@ -425,28 +692,100 @@ public final class NT4Server: @unchecked Sendable {
         }
     }
 
-    private func sendAnnounce(name: String, id: UInt32, type: String, pubuid: Int64?, to targets: [CloseOnce]) {
+    // MARK: 出站（入队与写线程）
+    //
+    // 每条已握手的连接一个有界出站队列、一个写线程。set / publish / announce / forward / pong 只入队，
+    // 调用线程上没有任何 send：50Hz 控制环不会被某个不读数据的客户端拖住。
+    // 慢客户端的处置是断开（fail-closed）：队列溢出由入队的线程当场移除该连接并 shutdown，不等 close；
+    // 写超时 / 写失败 / 短写由写线程自己收掉这条连接。两种都记限频日志，其他连接不受影响。
+
+    /// 一帧排进一条连接的出站队列；只认套接字与句柄（pong 回应这类手上只有句柄的场合）
+    private func enqueue(_ frame: Data, to fd: Int32, handle: CloseOnce) {
+        guard let target = outboundTarget(fd, handle: handle) else { return }
+        enqueue(frame, to: target)
+    }
+
+    private func outboundTarget(_ fd: Int32, handle: CloseOnce) -> OutboundTarget? {
+        lock.lock(); defer { lock.unlock() }
+        return outboundTargetLocked(fd, handle: handle)
+    }
+
+    /// 调用线程到这里就返回，send 只发生在写线程上。队列满了这条连接就算了：当场移出连接表并 shutdown，
+    /// close 交给最后返回的套接字调用——控制环在这里一微秒都不等
+    private func enqueue(_ frame: Data, to target: OutboundTarget) {
+        guard target.outbound.enqueue(frame) == .overflowed else { return }
+        if let line = dropLog.line({
+            tr("NT4 客户端出站队列已满（上限 %d 帧 / %d 字节），已断开该慢客户端", outboundFrameLimit, outboundByteLimit)
+        }) {
+            onLog?(line)
+        }
+        removeClient(target.sock, handle: target.handle, waitForDrain: false)
+    }
+
+    /// 每条已握手的连接一个写线程：这条连接上的帧严格按入队顺序、逐帧发出
+    private func startWriter(_ fd: Int32, handle: CloseOnce, outbound: OutboundQueue) {
+        lock.lock(); activeWriterThreads += 1; lock.unlock()
+        let thread = Thread { [self] in
+            defer { lock.lock(); activeWriterThreads -= 1; lock.unlock() }
+            writerLoop(fd, handle: handle, outbound: outbound)
+        }
+        thread.name = "matchsticks.driverstaion.nt4-writer"
+        thread.start()
+    }
+
+    private func writerLoop(_ fd: Int32, handle: CloseOnce, outbound: OutboundQueue) {
+        while true {
+            let closing: Bool
+            let frame: Data
+            switch outbound.next() {
+            case .frame(let next): closing = false; frame = next
+            case .closing(let last): closing = true; frame = last
+            case .done: return
+            }
+            // 写不出去（短写、写失败、写超时），或者关闭回应已经发出：这条连接到此为止
+            let failure = writeFailure(of: frame, to: handle)
+            if let failure { reportWriteFailure(failure, on: fd, handle: handle) }
+            if failure != nil || closing {
+                removeClient(fd, handle: handle)
+                return
+            }
+        }
+    }
+
+    /// 整帧发出去了返回 nil；短写、写失败、写超时返回 errno；句柄已经关了返回 0
+    private func writeFailure(of frame: Data, to handle: CloseOnce) -> Int32? {
+        handle.withSocket { SocketCompat.sendAllReportingError($0, frame) } ?? 0
+    }
+
+    /// 写失败只在这条连接还登记着的时候才算新闻：已经被别的路径（溢出、stop()、读线程）收掉的，
+    /// 这次的写失败只是那次关闭的结果，不再重复记
+    private func reportWriteFailure(_ code: Int32, on fd: Int32, handle: CloseOnce) {
+        guard isClient(fd, handle: handle),
+              let line = dropLog.line({ tr("NT4 客户端写超时或写失败（errno %d），已断开", Int(code)) }) else { return }
+        onLog?(line)
+    }
+
+    private func isClient(_ fd: Int32, handle: CloseOnce) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return clients.contains { $0.sock == fd && $0.handle === handle }
+    }
+
+    private func sendAnnounce(name: String, id: UInt32, type: String, pubuid: Int64?, to targets: [OutboundTarget]) {
         var params: [String: Any] = ["name": name, "id": Int(id), "type": type, "properties": [String: Any]()]
         if let pubuid { params["pubuid"] = pubuid }
         let msg: [[String: Any]] = [["method": "announce", "params": params]]
         guard let data = try? JSONSerialization.data(withJSONObject: msg) else { return }
         let frame = Self.encodeFrame(opcode: 0x1, payload: data)
-        for handle in targets {
-            handle.withSocket { _ = SocketCompat.sendData($0, frame) }
-        }
+        for target in targets { enqueue(frame, to: target) }
     }
 
     private func forward(name: String, topicID: UInt32, ts: Int64, value: Any, excluding fd: Int32, handle: CloseOnce) {
         lock.lock()
-        let targets = clients.compactMap { client -> CloseOnce? in
-            (client.sock != fd && client.handle !== handle && client.subscriptions.contains(where: { name.hasPrefix($0) })) ? client.handle : nil
-        }
+        let targets = subscribersLocked(to: name, excluding: fd, handle: handle)
         lock.unlock()
         guard !targets.isEmpty else { return }
         let frame = Self.encodeFrame(opcode: 0x2, payload: MsgPack.pack([Int(topicID), Int(ts), value] as [Any]))
-        for target in targets {
-            target.withSocket { _ = SocketCompat.sendData($0, frame) }
-        }
+        for target in targets { enqueue(frame, to: target) }
     }
 
     // MARK: HTTP 握手 / WS 帧（静态纯函数）
@@ -481,11 +820,6 @@ public final class NT4Server: @unchecked Sendable {
             }
         }
         return nil
-    }
-
-    static func writeFrame(_ fd: Int32, opcode: UInt8, payload: Data) -> Bool {
-        let frame = encodeFrame(opcode: opcode, payload: payload)
-        return SocketCompat.sendData(fd, frame) == frame.count
     }
 
     /// 读一帧（客户端帧带掩码；服务器→客户端帧不掩码）

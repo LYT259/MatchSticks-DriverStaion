@@ -40,7 +40,7 @@ Dosyayı aynı release'teki `SHA256SUMS` ile doğrulayın.
 
 ## Güncellemeler
 
-Uygulama açılışta GitHub'a bakar ve yeni sürümleri arka planda indirir. Araç çubuğundaki yuvarlak düğme ilerlemeyi gösterir; %100 olunca yeniden başlatıp yüklemek için tekrar tıklayın. Ayarlar'dan stable veya beta kanalını seçin. Robot etkinken, bağlıyken veya E-Stop kilitliyken yeniden başlatılmaz.
+Uygulama açılışta GitHub'a bakar ve yeni sürümleri arka planda indirir. İndirme sırasında küçük mavi bir hap yüzdeyi gösterir. Mavi daire güncellemenin hazır olduğu anlamına gelir; yeniden başlatıp kurmak için bir kez tıklayın. Robot etkinken, bağlıyken veya E-Stop kilitliyken bir kilit görünür. Ayarlar'dan stable veya beta kanalını seçin. Çıkarken bir güncelleme hazırsa çıkışta kurulur.
 
 v0.1.0-alpha.7'ye kadar olan sürümler yeni güncelleme imzasını doğrulayamaz. v0.1.0-beta.20261128.1 veya daha yenisini bir kez elle kurun; sonrasında uygulama içi güncellemeler çalışır.
 
@@ -49,6 +49,7 @@ v0.1.0-alpha.7'ye kadar olan sürümler yeni güncelleme imzasını doğrulayama
 - Resmî yarışmalar için değil.
 - Yalnızca macOS.
 - Gerçek robotla devreye alma sürüyor; kumanda titreşimi ve SystemCore kamera akışı banka doğrulamasını bekliyor.
+- Durdurma tuşları ve etkinleştirme kapıları yalnızca otomatik testler ve yerel simülatörle doğrulandı. Gerçek Input Monitoring istemi, gerçek arka plan tuş basışları ve gerçek robot donanımı henüz test edilmedi.
 - Gerçek GitHub kaynağına karşı uygulama içi güncellemeler henüz gerçek bir istemcide doğrulanmadı. Bir şey görünmezse `.dmg` dosyasını indirin.
 
 ## Gizlilik

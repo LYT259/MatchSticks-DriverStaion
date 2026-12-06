@@ -1,0 +1,1677 @@
+import Foundation
+import DSCore
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
+
+// MARK: 联机练习房间传输层与局域网发现（ADR-0020）
+//
+// 真实 socket、真实线程、真实时钟。全部绑 127.0.0.1 加临时端口 0，不占任何固定端口，
+// 所以可以与本机其他测试、其他并行会话同时跑。等待一律用「等到条件成立或超时」，
+// 超时给得很宽：Windows 的定时器粒度约 15 毫秒，CI 虚拟机也慢，不能卡着毫秒断言。
+//
+// 安全断言的主线：只回给当事人的帧绝不外泄；来源映射只在房主确认之后建立、断开即清；
+// 明确断链立刻输出 disableAndAbort(.hostLost)，不等心跳超时；畸形网络流不崩溃、不误判房主存活、不泄漏资源。
+
+// MARK: - 夹具
+
+/// 真实 socket 场景用的时间参数：周期短、超时短，场景几秒内走完。
+let roomWireTimings = MatchRoomTimings(heartbeatInterval: 0.25, armingInterval: 0.1, memberTimeout: 1.5, hostTimeout: 1.5,
+                                       roomLostTimeout: 6, reservationRetention: 3, startLead: 1, joinTimeout: 1.5)
+
+func roomWireRandom(_ seed: UInt64) -> MatchRoomRandomSource {
+    MatchRoomRandomSource(seeded: MatchRoomSeededGenerator(seed: seed))
+}
+
+func roomWireHost(seed: UInt64 = 0xC0DE, limits: MatchRoomTransportLimits = MatchRoomTransportLimits(),
+                  timings: MatchRoomTimings = roomWireTimings, port: UInt16 = 0) -> MatchRoomHostTransport {
+    let configuration = MatchRoomHostTransport.Configuration(binding: .loopback, port: port, tickInterval: 0.05, limits: limits)
+    return MatchRoomHostTransport(random: roomWireRandom(seed), timings: timings, configuration: configuration)
+}
+
+func roomWireClient(endpoint: MatchRoomTransportEndpoint, seed: UInt64,
+                    timings: MatchRoomTimings = roomWireTimings) -> MatchRoomClientTransport {
+    var configuration = MatchRoomClientTransport.Configuration.default(endpoint: endpoint, timings: timings, binding: .loopback)
+    configuration.tickInterval = 0.05
+    configuration.reconnectInterval = 0.2
+    return MatchRoomClientTransport(random: roomWireRandom(seed), timings: timings, configuration: configuration)
+}
+
+/// 等到条件成立；超时返回 false。
+func roomWireWait(_ timeout: TimeInterval, until condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if condition() { return true }
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    return condition()
+}
+
+/// 本机进程当前打开的描述符个数（独立于传输层自己的记账）。Windows 没有可移植的数法，返回 nil。
+func roomWireOpenDescriptors() -> Int? {
+    #if os(Windows)
+    return nil
+    #elseif os(Linux)
+    return (try? FileManager.default.contentsOfDirectory(atPath: "/proc/self/fd"))?.count
+    #else
+    return (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd"))?.count
+    #endif
+}
+
+/// 等到资源真的放干净：套接字交还系统、后台线程全部退出。
+func roomWireWaitIdle(_ resources: @autoclosure () -> MatchRoomTransportResources, timeout: TimeInterval = 4) -> Bool {
+    roomWireWait(timeout) { resources().isIdle }
+}
+
+/// 线程安全的输出收集箱。传输层的回调在后台线程上发出来。
+final class RoomMailbox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [MatchRoomOutput] = []
+
+    func append(_ outputs: [MatchRoomOutput]) {
+        lock.lock()
+        stored += outputs
+        lock.unlock()
+    }
+
+    var all: [MatchRoomOutput] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    func clear() {
+        lock.lock()
+        stored.removeAll()
+        lock.unlock()
+    }
+
+    var safety: [(reason: MatchRoomSafetyReason, matchID: MatchRoomMatchID?)] {
+        all.compactMap { output in
+            if case .disableAndAbort(let reason, let matchID) = output { return (reason, matchID) }
+            return nil
+        }
+    }
+
+    var local: [MatchRoomLocalEvent] {
+        all.compactMap { output in
+            if case .local(let event) = output { return event }
+            return nil
+        }
+    }
+}
+
+/// 线程安全的观测日志。
+final class RoomLog<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [Value] = []
+
+    func append(_ value: Value) {
+        lock.lock()
+        stored.append(value)
+        lock.unlock()
+    }
+
+    var all: [Value] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    func clear() {
+        lock.lock()
+        stored.removeAll()
+        lock.unlock()
+    }
+}
+
+/// 一个经真实传输层入房的成员，带着它的全部观测。
+final class RoomWireMember {
+    let name: String
+    let transport: MatchRoomClientTransport
+    let outputs = RoomMailbox()
+    /// 这台成员收到的每一条房主事件（在成员端裁决之前）。
+    let hostEvents = RoomLog<MatchRoomEvent>()
+    let linkEvents = RoomLog<MatchRoomTransportEvent>()
+
+    init(_ name: String, endpoint: MatchRoomTransportEndpoint, seed: UInt64,
+         timings: MatchRoomTimings = roomWireTimings) {
+        self.name = name
+        transport = roomWireClient(endpoint: endpoint, seed: seed, timings: timings)
+        transport.onOutput = { [outputs] in outputs.append($0) }
+        transport.onHostEvent = { [hostEvents] in hostEvents.append($0) }
+        transport.onEvent = { [linkEvents] in linkEvents.append($0) }
+    }
+
+    @discardableResult
+    func start() -> Bool { (try? transport.start()) != nil }
+
+    /// 入房并等到房主确认。
+    func join(_ code: MatchRoomCode, timeout: TimeInterval = 6) -> Bool {
+        transport.join(code: code, name: name)
+        return roomWireWait(timeout) { [transport] in transport.memberID != nil }
+    }
+
+    @discardableResult
+    func stop() -> [MatchRoomOutput] { transport.stop() }
+
+    var memberID: MatchRoomMemberID? { transport.memberID }
+
+    var resources: MatchRoomTransportResources { transport.resources }
+
+    var localEvents: [MatchRoomLocalEvent] { outputs.local }
+
+    var safetyEvents: [(reason: MatchRoomSafetyReason, matchID: MatchRoomMatchID?)] { outputs.safety }
+
+    var hostEventKinds: [String] {
+        hostEvents.all.map { event in
+            switch event {
+            case .joined: return "joined"
+            case .snapshot: return "snapshot"
+            case .rejected: return "rejected"
+            case .matchStarted: return "matchStarted"
+            case .matchEnded: return "matchEnded"
+            case .roomClosed: return "roomClosed"
+            }
+        }
+    }
+}
+
+enum RoomRawPeerError: Error {
+    /// 对端关闭了这条连接。
+    case closed
+    /// 等到超时还没有。
+    case timeout
+}
+
+/// 测试用的原始对端：绕过传输层，自己经真实 TCP 收发房间帧，用来冒充、旁听与灌恶意字节。
+final class RoomRawPeer {
+    private let fd: Int32
+    private var closed = false
+    private var stream = MatchRoomFrameStream()
+    private var inbox: [MatchRoomEvent] = []
+    let endpoint: MatchRoomTransportEndpoint
+
+    init?(endpoint: MatchRoomTransportEndpoint) {
+        let fd = SocketCompat.tcpSocket()
+        guard fd >= 0, var address = SocketCompat.address(endpoint.host, port: endpoint.port) else {
+            if fd >= 0 { SocketCompat.closeSocket(fd) }
+            return nil
+        }
+        guard SocketCompat.connectSocket(fd, &address) == 0 else {
+            SocketCompat.closeSocket(fd)
+            return nil
+        }
+        _ = SocketCompat.setReceiveTimeout(fd, seconds: 0, microseconds: 20_000)
+        self.fd = fd
+        self.endpoint = endpoint
+    }
+
+    deinit {
+        if !closed { SocketCompat.closeSocket(fd) }
+    }
+
+    func close() {
+        guard !closed else { return }
+        closed = true
+        SocketCompat.shutdownReadWrite(fd)
+        SocketCompat.closeSocket(fd)
+    }
+
+    /// 发一段原始字节。
+    @discardableResult
+    func send(_ data: Data) -> Bool { SocketCompat.sendAll(fd, data) }
+
+    @discardableResult
+    func send(_ command: MatchRoomCommand) -> Bool {
+        guard let data = try? MatchRoomFrame.encode(.command(command)) else { return false }
+        return send(data)
+    }
+
+    /// 丢掉还没取走的事件与缓冲的字节，从干净的状态开始观测。
+    func discardBuffered() {
+        inbox.removeAll()
+        stream = MatchRoomFrameStream()
+    }
+
+    /// 读到下一条事件帧。对端关闭抛 closed；等到超时还没有抛 timeout。
+    func nextEvent(timeout: TimeInterval) throws -> MatchRoomEvent {
+        let deadline = Date().addingTimeInterval(timeout)
+        if let first = inbox.first {
+            inbox.removeFirst()
+            return first
+        }
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while Date() < deadline {
+            let count = SocketCompat.receive(fd, &buffer, buffer.count)
+            if count == 0 { throw RoomRawPeerError.closed }
+            if count < 0 {
+                let code = SocketCompat.lastError
+                guard SocketCompat.wouldBlock(code) || code == SocketCompat.eintr else { throw RoomRawPeerError.closed }
+                continue
+            }
+            for step in stream.feed(Array(buffer[0 ..< count])) {
+                if case .frame(let data) = step, case .success(.event(let event)) = MatchRoomFrame.decode(data) {
+                    inbox.append(event)
+                }
+            }
+            if let first = inbox.first {
+                inbox.removeFirst()
+                return first
+            }
+        }
+        throw RoomRawPeerError.timeout
+    }
+
+    /// 在限时内把到达的字节全部读走，返回字节数；对端关闭返回 nil。
+    func drain(timeout: TimeInterval) -> Int? {
+        let deadline = Date().addingTimeInterval(timeout)
+        var total = 0
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while Date() < deadline {
+            let count = SocketCompat.receive(fd, &buffer, buffer.count)
+            if count == 0 { return nil }
+            if count < 0 {
+                let code = SocketCompat.lastError
+                guard SocketCompat.wouldBlock(code) || code == SocketCompat.eintr else { return nil }
+                continue
+            }
+            total += count
+        }
+        return total
+    }
+
+    /// 等对端关闭这条连接（先到的字节照常读走）。
+    func waitClosed(timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while Date() < deadline {
+            let count = SocketCompat.receive(fd, &buffer, buffer.count)
+            if count == 0 { return true }
+            if count < 0 {
+                let code = SocketCompat.lastError
+                if !(SocketCompat.wouldBlock(code) || code == SocketCompat.eintr) { return true }
+            }
+        }
+        return false
+    }
+}
+
+/// 找一个种子：房主按它建出来的房间码带前导零。
+/// 房主建房时先抽房间标识、再抽房间码，这里照同样的顺序问同一个随机源。
+func roomWireSeedWithLeadingZeroCode() -> (seed: UInt64, code: MatchRoomCode) {
+    for seed: UInt64 in 1...5000 {
+        let source = roomWireRandom(seed)
+        _ = source.roomID()
+        let code = source.roomCode()
+        if code.rawValue.first == "0" { return (seed, code) }
+    }
+    return (1, MatchRoomCode("000000")!)
+}
+
+// MARK: - 多节点端到端：发现 → 入房 → 站位 → 授权 → Ready → 开赛 → 阶段 → 中止 → 回大厅 → 关房
+
+func matchRoomTransportEndToEndTests() {
+    let timings = roomWireTimings
+    let seeded = roomWireSeedWithLeadingZeroCode()
+    let host = roomWireHost(seed: seeded.seed)
+    var started: MatchRoomTransportEndpoint?
+    do {
+        started = try host.start()
+    } catch {
+        check(false, "the host starts on the loopback with an ephemeral port: \(error)")
+        return
+    }
+    guard let endpoint = started else { return }
+    defer { host.stop() }
+    check(endpoint.host == "127.0.0.1" && endpoint.port != 0, "the host listens on 127.0.0.1 and an ephemeral port (\(endpoint))")
+
+    // 开一间房：时间表压到最短合法值，比赛几秒内走完
+    host.createRoom(name: "DS H")
+    for (phase, seconds) in [(MatchRoomPhase.transition, 1), (.teleop, 2)] {
+        host.setDuration(seconds, for: phase)
+    }
+    guard let code = host.roomCode, host.isHosting else {
+        check(false, "the host opens a room")
+        return
+    }
+    check(code.rawValue == seeded.code.rawValue && code.rawValue.first == "0",
+          "the scenario's room code keeps its leading zero (\(code))")
+
+    // 离线发现：成员不知道房主地址，只凭房间码问出来（这里经回环单播）
+    let responder = MatchRoomDiscoveryResponder(configuration: .init(binding: .loopback, port: 0),
+                                                 room: { host.advertisedRoom })
+    var responderPort: UInt16 = 0
+    do {
+        responderPort = try responder.start().port
+    } catch {
+        check(false, "the discovery responder starts: \(error)")
+        return
+    }
+    defer { responder.stop() }
+    let request = MatchRoomDiscoveryRequest(roomCode: code, port: responderPort, binding: .loopback,
+                                            unicastHosts: ["127.0.0.1"], broadcast: false, timeout: 0.8)
+    let discovery = MatchRoomDiscoverySearch(request, random: roomWireRandom(0xD15C))
+    discovery.onHit = { hit in check(hit.port == endpoint.port, "a hit is reported as soon as it arrives") }
+    do {
+        try discovery.start()
+    } catch {
+        check(false, "the discovery search starts: \(error)")
+        return
+    }
+    let hits = discovery.wait()
+    check(hits == [MatchRoomDiscoveryHit(roomCode: code, hostName: "DS H", address: "127.0.0.1", port: endpoint.port)],
+          "discovery locates the host's room entry by code, leading zero and all (got \(hits))")
+
+    // 三个真实成员入房
+    let a = RoomWireMember("DS A", endpoint: hits.first?.endpoint ?? endpoint, seed: 11, timings: timings)
+    let b = RoomWireMember("DS B", endpoint: hits.first?.endpoint ?? endpoint, seed: 12, timings: timings)
+    let c = RoomWireMember("DS C", endpoint: hits.first?.endpoint ?? endpoint, seed: 13, timings: timings)
+    let members = [a, b, c]
+    for member in members { member.start() }
+    defer { for member in members { member.stop() } }
+    for member in members { member.transport.join(code: code, name: member.name) }
+    check(roomWireWait(8) { members.allSatisfy { $0.transport.memberID != nil } },
+          "three members join the room through real sockets")
+    guard let aID = a.memberID, let bID = b.memberID, let cID = c.memberID else { return }
+    check(Set([aID, bID, cID]).count == 3 && aID != .host && bID != .host && cID != .host,
+          "each member gets its own member ID (\(aID) \(bID) \(cID))")
+    for member in members {
+        check(member.localEvents.contains(.joined(member.memberID!)), "\(member.name) is told it joined")
+        check(member.transport.snapshot?.roomCode == code && member.transport.snapshot?.members.count == 4,
+              "\(member.name) adopts the authoritative roster with all four stations taken")
+    }
+    check(host.peers.count == 3 && host.peers.allSatisfy { $0.memberID != nil },
+          "the host has associated all three connections (\(host.peers))")
+
+    // 站位分配：只有房主能改。挑两个当前没人用的站位，不猜入房时房主分到了哪里。
+    guard let roster = host.snapshot?.members, roster.count == 4 else {
+        check(false, "the roster lists the host and three members")
+        return
+    }
+    let taken = Set(roster.map(\.station))
+    let spare = AllianceStation.allCases.filter { !taken.contains($0) }
+    guard spare.count >= 2 else {
+        check(false, "the scenario leaves two stations free (taken: \(taken))")
+        return
+    }
+    let stationA = spare[0], stationB = spare[1]
+    host.assign(aID, to: stationA)
+    host.assign(bID, to: stationB)
+    check(roomWireWait(4) {
+        members.allSatisfy { member in
+            member.transport.snapshot?.members.first { $0.id == aID }?.station == stationA
+                && member.transport.snapshot?.members.first { $0.id == bID }?.station == stationB
+        }
+    }, "station assignments reach every member")
+
+    // 授权修改时长：只有拿到授权的成员改得了，全房间看到同一份时间表
+    host.setEditGrant(true, for: aID, phase: .auto)
+    check(roomWireWait(4) { a.transport.canEdit(.auto) && !a.transport.canEdit(.teleop) },
+          "the edit grant reaches the member, scoped to the granted phase")
+    a.transport.setDuration(1, for: .auto)
+    check(roomWireWait(4) {
+        host.snapshot?.schedule.autoSeconds == 1
+            && members.allSatisfy { $0.transport.snapshot?.schedule.autoSeconds == 1 }
+    }, "an authorized duration change updates the shared schedule everywhere")
+    b.transport.setDuration(9, for: .teleop)
+    check(roomWireWait(4) { b.localEvents.contains(.rejected(.notEditable)) } && host.snapshot?.schedule.teleopSeconds == 2,
+          "a member without the grant cannot change the schedule")
+
+    // Ready：C 不 Ready
+    host.setReady(true)
+    a.transport.setReady(true)
+    b.transport.setReady(true)
+    check(roomWireWait(4) {
+        (host.snapshot?.members.allSatisfy { member in
+            member.isReady == (member.id == .host || member.id == aID || member.id == bID)
+        } ?? false) && host.canStart
+    }, "Ready flags settle on the host and the start gate opens")
+
+    // 同步开赛：Ready 的成员被武装，没 Ready 的不被拉进比赛
+    for member in members { member.outputs.clear() }
+    host.startMatch()
+    check(roomWireWait(4) { a.transport.match?.id.rawValue == 1 && b.transport.match?.id.rawValue == 1 },
+          "the Ready members are armed for the match")
+    check(a.localEvents.contains { if case .matchArmed(_, let startIn) = $0 { return startIn > 0.3 && startIn <= 1.0 }; return false }
+          && b.localEvents.contains { if case .matchArmed = $0 { return true }; return false },
+          "both are armed for match 1 with the common start instant")
+    check(c.transport.match == nil && !c.localEvents.contains { if case .matchArmed = $0 { return true }; return false },
+          "the member that was not Ready is not pulled into the match")
+
+    // 阶段推进与自然结束：Auto 1 秒 → Transition 1 秒 → Teleop 2 秒
+    check(roomWireWait(10) {
+        b.localEvents.contains(.phaseChanged(roomMatch(1), .transition))
+            && b.localEvents.contains(.phaseChanged(roomMatch(1), .teleop))
+    }, "phases advance on the member's own clock: Auto, Transition, Teleop")
+    check(roomWireWait(6) {
+        a.localEvents.contains(.matchEnded(roomMatch(1), .completed))
+            && b.localEvents.contains(.matchEnded(roomMatch(1), .completed))
+            && a.transport.match == nil && b.transport.match == nil
+    }, "the match ends naturally on schedule for the members")
+    // 成员按自己的时钟收尾，房主按自己的周期推进收尾：两边差着不到一个周期，这里等房主自己收完。
+    var hostEnded = false
+    check(roomWireWait(4) {
+        if case .finished(_, let reason)? = host.snapshot?.state {
+            hostEnded = reason == .completed
+            return hostEnded
+        }
+        return false
+    }, "the host reports the first match as finished on its own schedule: \(String(describing: host.snapshot?.state))")
+
+    // 回大厅、重新 Ready、再开一局，房主中止
+    host.returnToLobby()
+    check(roomWireWait(4) { members.allSatisfy { $0.transport.snapshot?.state.isLobby == true } },
+          "returning to the lobby reaches everyone")
+    host.setReady(true)
+    a.transport.setReady(true)
+    b.transport.setReady(true)
+    // 等三份 Ready 都到了房主再开赛：开赛那一刻冻结 Ready 名单，早开一步就会漏人
+    check(roomWireWait(4) {
+        (host.snapshot?.members.allSatisfy { member in
+            member.isReady == (member.id == .host || member.id == aID || member.id == bID)
+        } ?? false) && host.canStart
+    }, "Ready flags settle again before the second match")
+    for member in members { member.outputs.clear() }
+    host.startMatch()
+    check(roomWireWait(4) { a.transport.match?.id.rawValue == 2 && b.transport.match?.id.rawValue == 2 },
+          "the second match arms")
+    _ = roomWireWait(4) { a.localEvents.contains(.matchStarted(roomMatch(2))) }
+    let abortAt = Date()
+    host.abortMatch()
+    check(roomWireWait(4) {
+        a.localEvents.contains(.matchEnded(roomMatch(2), .abortedByHost))
+            && b.localEvents.contains(.matchEnded(roomMatch(2), .abortedByHost))
+            && a.transport.match == nil
+    }, "the host's abort ends the match for every participant")
+    check(Date().timeIntervalSince(abortAt) < 4, "the abort reaches the members promptly, not on a timeout")
+    check(c.localEvents.isEmpty, "the spectator hears nothing about the aborted match")
+
+    // 回大厅，然后关房：成员立即失能并离开房间
+    host.returnToLobby()
+    _ = roomWireWait(4) { a.transport.snapshot?.state.isLobby == true }
+    for member in members { member.outputs.clear() }
+    host.closeRoom()
+    check(roomWireWait(4) { members.allSatisfy { $0.transport.stage == .entry } }, "closing the room empties it")
+    for member in members {
+        check(member.safetyEvents.map(\.reason) == [.roomClosed],
+              "\(member.name) is told to disable exactly once, when the room closes (got \(member.safetyEvents.map(\.reason)))")
+        check(member.localEvents.contains(.roomEnded(.closedByHost)), "\(member.name) is told the room ended")
+    }
+    check(host.peers.isEmpty && !host.isHosting, "the host keeps no connection after closing the room")
+
+    // 整场跑下来没有一次误报的房主失联
+    check(host.resources.openSockets <= 1, "after the room closes only the listener is left open")
+
+    // 收尾：全部停掉，套接字与线程放干净
+    for member in members { member.stop() }
+    responder.stop()
+    host.stop()
+    check(roomWireWaitIdle(host.resources) && roomWireWaitIdle(responder.resources),
+          "the host and the responder release every socket and thread on stop")
+    check(members.allSatisfy { roomWireWaitIdle($0.transport.resources) }, "every member releases its socket and thread on stop")
+}
+
+extension RoomRawPeer {
+    /// 等到下一条满足条件的事件帧；周期性的快照会插在前面，读的时候跳过它们。
+    func nextEvent(timeout: TimeInterval, where predicate: (MatchRoomEvent) -> Bool) throws -> MatchRoomEvent {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let event = try nextEvent(timeout: deadline.timeIntervalSinceNow)
+            if predicate(event) { return event }
+        }
+        throw RoomRawPeerError.timeout
+    }
+
+    /// 等到下一条拒绝帧。
+    func nextRejection(timeout: TimeInterval) throws -> MatchRoomEvent {
+        try nextEvent(timeout: timeout) { if case .rejected = $0 { return true }; return false }
+    }
+
+    /// 在限时内把到达的事件全部读走（读到超时或对端关闭为止）。
+    func collectEvents(timeout: TimeInterval) -> [MatchRoomEvent] {
+        var events: [MatchRoomEvent] = []
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            guard let event = try? nextEvent(timeout: deadline.timeIntervalSinceNow) else { break }
+            events.append(event)
+        }
+        return events
+    }
+}
+
+/// 断言一条读到的帧是回给某个成员、对应某个请求号、某种原因的拒绝。
+func roomWireExpectRejection(_ result: MatchRoomEvent?, memberID: UInt32, requestID: UInt32,
+                             _ reason: MatchRoomRejectReason, _ label: String) {
+    guard case .rejected(_, let written, let request, let actual)? = result else {
+        check(false, "\(label): expected a rejection, got \(String(describing: result))")
+        return
+    }
+    check(written.rawValue == memberID && request == requestID && actual == reason,
+          "\(label): the rejection names member \(memberID), request \(requestID) and \(reason) (got \(written) \(request) \(actual))")
+}
+
+// MARK: - 只回给当事人的帧：严格单播
+
+func matchRoomTransportUnicastIsolationTests() {
+    let host = roomWireHost()
+    guard let endpoint = try? host.start() else {
+        check(false, "the host starts")
+        return
+    }
+    defer { host.stop() }
+    host.createRoom(name: "DS H")
+    guard let code = host.roomCode else { return }
+    let a = RoomWireMember("DS A", endpoint: endpoint, seed: 21)
+    let b = RoomWireMember("DS B", endpoint: endpoint, seed: 22)
+    defer { a.stop(); b.stop() }
+    a.start()
+    b.start()
+    _ = a.join(code)
+    _ = b.join(code)
+    guard let aID = a.memberID, let bID = b.memberID else {
+        check(false, "both members join")
+        return
+    }
+
+    // 每个成员收到的入房确认只可能是回给它自己的：别人的确认带着别人的重连凭证，绝不能出现在这里。
+    for (member, own) in [(a, aID), (b, bID)] {
+        let confirmations = member.hostEvents.all.filter { if case .joined = $0 { return true }; return false }
+        check(confirmations.count == 1, "\(member.name) saw exactly one confirmation (got \(confirmations.count))")
+        if case .joined(_, let written, let token, _, _)? = confirmations.first {
+            check(written == own && token.rawValue != 0,
+                  "\(member.name)'s confirmation is addressed to itself and carries its own token")
+        }
+    }
+
+    // 旁听端：连上来但从不入房。给它好几个心跳周期：什么也收不到，连广播都没有。
+    guard let bystander = RoomRawPeer(endpoint: endpoint) else {
+        check(false, "the bystander connects")
+        return
+    }
+    defer { bystander.close() }
+    let noise = bystander.drain(timeout: 1.0)
+    check(noise == 0, "a connection that never joined receives nothing at all, not even broadcasts (\(noise ?? -1) bytes)")
+
+    // 两个原始对端先后入房：后入房的那个的确认只能它自己收到，先入房的只看到一份快照。
+    let pToken = MatchRoomResumeToken(rawValue: 0x1111_2222_3333_4444)
+    let qToken = MatchRoomResumeToken(rawValue: 0x5555_6666_7777_8888)
+    guard let p = RoomRawPeer(endpoint: endpoint), let q = RoomRawPeer(endpoint: endpoint) else {
+        check(false, "the raw peers connect")
+        return
+    }
+    defer { p.close(); q.close() }
+    p.send(.joinRoom(requestID: 1, roomCode: code, name: "DS P", resumeToken: pToken))
+    let reply1 = try? p.nextEvent(timeout: 3)
+    guard case .joined(_, let pID, let pEcho, 1, _)? = reply1 else {
+        check(false, "the first raw peer is confirmed")
+        return
+    }
+    check(pEcho == pToken, "the first raw peer's confirmation echoes its own token")
+    p.discardBuffered()
+    q.send(.joinRoom(requestID: 1, roomCode: code, name: "DS Q", resumeToken: qToken))
+    let reply2 = try? q.nextEvent(timeout: 3)
+    guard case .joined(_, let qID, let qEcho, 1, _)? = reply2 else {
+        check(false, "the second raw peer is confirmed")
+        return
+    }
+    check(qEcho == qToken && qID != pID, "the second raw peer's confirmation echoes its own token and names a new member")
+    let seenByP = p.collectEvents(timeout: 1.0)
+    check(!seenByP.isEmpty, "the first raw peer does keep receiving broadcasts")
+    check(seenByP.allSatisfy { if case .snapshot = $0 { return true }; return false },
+          "while another member joins, an already-joined member sees only snapshots — never that member's confirmation (\(seenByP.map { roomEventKind($0) }))")
+    check(seenByP.allSatisfy { event in
+        roomEventFrame(event).range(of: Data(roomU64Bytes(qToken.rawValue))) == nil
+    }, "the other member's resume token never appears on anyone else's connection")
+    for (member, own) in [(a, aID), (b, bID)] {
+        check(member.hostEvents.all.allSatisfy { event in
+            switch event {
+            case .joined(_, let written, _, _, _): return written == own
+            default: return true
+            }
+        }, "\(member.name) never receives the raw peers' confirmations")
+    }
+
+    // 回给在册成员的拒绝只走它自己的连接。
+    a.transport.setDuration(5, for: .auto)
+    check(roomWireWait(4) { a.localEvents.contains(.rejected(.notEditable)) }, "the unauthorized change is rejected")
+    check(a.hostEvents.all.contains { if case .rejected(_, let written, _, .notEditable) = $0 { return written == aID }; return false },
+          "the rejection reaches a addressed to a's member ID")
+    check(!b.hostEvents.all.contains { if case .rejected = $0 { return true }; return false },
+          "b never hears about a's rejection")
+    check(bystander.drain(timeout: 0.5) == 0, "the bystander still receives nothing, rejections included")
+
+    // 入房被拒：码不对的陌生对端只在自己那条连接上收到拒绝。
+    let strangerCode = MatchRoomCode(code.rawValue == "000000" ? "000001" : "000000")!
+    guard let stranger = RoomRawPeer(endpoint: endpoint) else {
+        check(false, "the stranger connects")
+        return
+    }
+    defer { stranger.close() }
+    stranger.send(.joinRoom(requestID: 9, roomCode: strangerCode, name: "DS X", resumeToken: MatchRoomResumeToken(rawValue: 9)))
+    let rejection = try? stranger.nextRejection(timeout: 3)
+    roomWireExpectRejection(rejection, memberID: 0, requestID: 9, .roomNotFound, "a join with the wrong code")
+    check(!b.hostEvents.all.contains { if case .rejected(_, _, 9, _) = $0 { return true }; return false },
+          "the stranger's rejection stays on the stranger's connection")
+    check(bystander.drain(timeout: 0.5) == 0, "the bystander receives nothing through all of it")
+    check(host.snapshot?.members.count == 5 && host.snapshot?.members.contains { $0.name == "DS X" } == false,
+          "the rejected stranger never shows up in the room (roster: \(host.snapshot?.members.map(\.name) ?? []))")
+}
+
+func roomEventKind(_ event: MatchRoomEvent) -> String {
+    switch event {
+    case .joined: return "joined"
+    case .snapshot: return "snapshot"
+    case .rejected: return "rejected"
+    case .matchStarted: return "matchStarted"
+    case .matchEnded: return "matchEnded"
+    case .roomClosed: return "roomClosed"
+    }
+}
+
+func roomU64Bytes(_ value: UInt64) -> [UInt8] {
+    (0..<8).map { UInt8(truncatingIfNeeded: value >> (56 - 8 * $0)) }
+}
+
+// MARK: - 来源 → 成员映射：只在房主确认之后建立，离房 / 关房 / 到期即清
+
+func matchRoomTransportSourceMappingTests() {
+    let host = roomWireHost()
+    guard let endpoint = try? host.start() else {
+        check(false, "the host starts")
+        return
+    }
+    defer { host.stop() }
+    host.createRoom(name: "DS H")
+    guard let code = host.roomCode, let room = host.roomID else { return }
+    let a = RoomWireMember("DS A", endpoint: endpoint, seed: 41)
+    let b = RoomWireMember("DS B", endpoint: endpoint, seed: 42)
+    defer { a.stop(); b.stop() }
+    a.start()
+    b.start()
+    _ = a.join(code)
+    _ = b.join(code)
+    guard let aID = a.memberID, let bID = b.memberID else {
+        check(false, "both members join")
+        return
+    }
+    let lobby = host.snapshot
+
+    // 1. 没关联到成员的连接伪造成员号：房主一律按「不是成员」拒绝，房间状态不变。
+    guard let u = RoomRawPeer(endpoint: endpoint) else {
+        check(false, "the unassociated peer connects")
+        return
+    }
+    defer { u.close() }
+    u.send(.setReady(roomID: room, memberID: aID, requestID: 71, ready: true))
+    roomWireExpectRejection(try? u.nextRejection(timeout: 3), memberID: 0, requestID: 71, .notAMember,
+                            "an unassociated connection claiming a member's ID")
+    u.send(.startMatch(roomID: room, memberID: .host, requestID: 72))
+    roomWireExpectRejection(try? u.nextRejection(timeout: 3), memberID: 0, requestID: 72, .notAMember,
+                            "an unassociated connection claiming to be the host")
+    u.send(.heartbeat(roomID: room, memberID: aID))
+    if let reply = try? u.nextEvent(timeout: 0.6) {
+        check(false, "a forged heartbeat from an unassociated connection gets no reply (got \(reply))")
+    } else {
+        check(true, "a forged heartbeat from an unassociated connection gets no reply")
+    }
+    check(host.snapshot == lobby, "none of the forged commands moved the room")
+    check(host.peers.first { $0.memberID == aID } != nil && host.peers.contains { $0.memberID == nil },
+          "a's association is intact and the forger stays unassociated (\(host.peers))")
+
+    // 2. 在册成员 P 用自己的连接冒充 B 或房主：一律按「不是成员」拒绝。
+    let pToken = MatchRoomResumeToken(rawValue: 0x2222_2222_2222_2222)
+    guard let p = RoomRawPeer(endpoint: endpoint) else {
+        check(false, "the impersonator connects")
+        return
+    }
+    defer { p.close() }
+    p.send(.joinRoom(requestID: 1, roomCode: code, name: "DS P", resumeToken: pToken))
+    let reply3 = try? p.nextEvent(timeout: 3)
+    guard case .joined(_, let pID, _, 1, _)? = reply3 else {
+        check(false, "the impersonator joins first")
+        return
+    }
+    p.discardBuffered()
+    let forgeries: [(MatchRoomCommand, MatchRoomMemberID, MatchRoomRejectReason, String)] = [
+        (.setReady(roomID: room, memberID: bID, requestID: 81, ready: true), pID, .notAMember, "setting b's Ready for b"),
+        (.startMatch(roomID: room, memberID: .host, requestID: 82), pID, .notAMember, "starting the match as the host"),
+        (.assignStation(roomID: room, memberID: .host, requestID: 83, target: pID, station: .red1), pID, .notAMember,
+         "assigning a station as the host"),
+        (.setEditGrant(roomID: room, memberID: bID, requestID: 84, target: pID, phase: .auto, allowed: true), pID, .notAMember,
+         "granting itself edit rights in b's name"),
+        (.closeRoom(roomID: room, memberID: .host, requestID: 85), pID, .notAMember, "closing the room as the host"),
+        (.setDuration(roomID: room, memberID: pID, requestID: 86, phase: .auto, seconds: 5), pID, .notEditable,
+         "changing a duration without a grant"),
+        (.startMatch(roomID: room, memberID: pID, requestID: 87), pID, .forbidden, "starting the match as itself"),
+    ]
+    for (command, written, reason, label) in forgeries {
+        p.send(command)
+        let answer = try? p.nextRejection(timeout: 3)
+        roomWireExpectRejection(answer, memberID: written.rawValue, requestID: command.requestID ?? 0, reason, label)
+    }
+    check(host.isHosting && host.snapshot?.state.isLobby == true && !host.canStart
+          && host.snapshot?.schedule == lobby?.schedule,
+          "the room is exactly as it was before the impersonation attempts")
+    check(a.transport.isReady == false && b.transport.isReady == false, "nobody's Ready was changed behind their back")
+    check(a.safetyEvents.isEmpty && b.safetyEvents.isEmpty, "the impersonation attempts raise no safety event on the members")
+
+    // 3. 同一个身份从新连接接回：旧连接让位并关闭，同一身份同一时刻只认一条连接。
+    guard let p2 = RoomRawPeer(endpoint: endpoint) else {
+        check(false, "the returning peer connects")
+        return
+    }
+    defer { p2.close() }
+    p2.send(.joinRoom(requestID: 2, roomCode: code, name: "DS P", resumeToken: pToken))
+    let reply5 = try? p2.nextEvent(timeout: 3)
+    guard case .joined(_, let again, _, 2, _)? = reply5, again == pID else {
+        check(false, "the same token on a new connection is confirmed with the same identity")
+        return
+    }
+    check(p.waitClosed(timeout: 3), "the old connection of that identity is closed")
+    check(host.peers.filter { $0.memberID == pID }.count == 1, "exactly one connection stands for that member (\(host.peers))")
+
+    // 4. 离房：映射清除。旧身份从新连接再来，既冒充不了，也接不回来。
+    p2.send(.leaveRoom(roomID: room, memberID: pID, requestID: 3))
+    check(p2.waitClosed(timeout: 3), "the host closes the connection of a member that left")
+    check(!host.peers.contains { $0.memberID == pID } && host.snapshot?.members.contains { $0.id == pID } == false,
+          "the departed member is gone from the association table and the roster")
+    guard let ghost = RoomRawPeer(endpoint: endpoint) else {
+        check(false, "the ghost connects")
+        return
+    }
+    defer { ghost.close() }
+    ghost.send(.setReady(roomID: room, memberID: pID, requestID: 91, ready: true))
+    roomWireExpectRejection(try? ghost.nextRejection(timeout: 3), memberID: 0, requestID: 91, .notAMember,
+                            "a departed member's ID on a new connection")
+    ghost.send(.rejoinRoom(requestID: 4, roomCode: code, resumeToken: pToken))
+    roomWireExpectRejection(try? ghost.nextRejection(timeout: 3), memberID: 0, requestID: 4, .unknownResumeToken,
+                            "rejoining after leaving")
+
+    // 5. 关房：全部关联作废，成员立即失能并离开房间。
+    for member in [a, b] { member.outputs.clear() }
+    host.closeRoom()
+    check(roomWireWait(4) { a.transport.stage == .entry && b.transport.stage == .entry }, "closing the room empties it")
+    check(roomWireWait(4) { host.peers.allSatisfy { $0.memberID == nil } },
+          "the host drops every association when the room closes (left: \(host.peers))")
+    for member in [a, b] {
+        check(member.safetyEvents.map(\.reason) == [.roomClosed],
+              "\(member.name) is told to disable once, for the room closing (got \(member.safetyEvents.map(\.reason)))")
+    }
+    ghost.send(.joinRoom(requestID: 5, roomCode: code, name: "DS G", resumeToken: MatchRoomResumeToken(rawValue: 5)))
+    roomWireExpectRejection(try? ghost.nextRejection(timeout: 3), memberID: 0, requestID: 5, .notHosting,
+                            "joining after the room closed")
+
+    // 6. 身份保留到期：一直不心跳的连接先被判失联（它的命令不再算数），到期后连接被关掉。
+    var quick = roomWireTimings
+    quick.heartbeatInterval = 0.2
+    quick.memberTimeout = 0.6
+    quick.hostTimeout = 0.6
+    quick.reservationRetention = 1.0
+    let quickHost = roomWireHost(seed: 0x5171, timings: quick)
+    guard let quickEndpoint = try? quickHost.start() else {
+        check(false, "the second host starts")
+        return
+    }
+    defer { quickHost.stop() }
+    quickHost.createRoom(name: "DS Q")
+    guard let quickCode = quickHost.roomCode, let quickRoom = quickHost.roomID,
+          let s = RoomRawPeer(endpoint: quickEndpoint) else {
+        check(false, "the silent peer connects")
+        return
+    }
+    defer { s.close() }
+    let sToken = MatchRoomResumeToken(rawValue: 0x3333_3333_3333_3333)
+    s.send(.joinRoom(requestID: 1, roomCode: quickCode, name: "DS S", resumeToken: sToken))
+    let reply4 = try? s.nextEvent(timeout: 3)
+    guard case .joined(_, let sID, _, 1, _)? = reply4 else {
+        check(false, "the silent peer joins")
+        return
+    }
+    check(roomWireWait(3) { quickHost.snapshot?.members.first { $0.id == sID }?.isConnected == false },
+          "a member that stops heartbeating is marked disconnected")
+    s.send(.setReady(roomID: quickRoom, memberID: sID, requestID: 2, ready: true))
+    roomWireExpectRejection(try? s.nextRejection(timeout: 3), memberID: sID.rawValue, requestID: 2, .notAMember,
+                            "a disconnected member acting on its old association")
+    check(s.waitClosed(timeout: 5), "when the reservation expires the host closes the stale connection")
+    check(roomWireWait(2) { !quickHost.peers.contains { $0.memberID == sID } },
+          "the expired identity is gone from the association table")
+}
+
+// MARK: - 明确断链：不等心跳超时，立刻失能；恢复后以原身份重连
+
+func matchRoomTransportLinkLostTests() {
+    // 把心跳超时拉长到 5 秒：这样「一秒内就失能」只可能来自传输层的明确断链，不可能是超时。
+    var timings = roomWireTimings
+    timings.hostTimeout = 5
+    timings.roomLostTimeout = 12
+    let host = roomWireHost(timings: timings)
+    guard let endpoint = try? host.start() else {
+        check(false, "the host starts")
+        return
+    }
+    defer { host.stop() }
+    host.createRoom(name: "DS H")
+    host.setDuration(10, for: .teleop)
+    guard let code = host.roomCode else { return }
+    let a = RoomWireMember("DS A", endpoint: endpoint, seed: 51, timings: timings)
+    let b = RoomWireMember("DS B", endpoint: endpoint, seed: 52, timings: timings)
+    defer { a.stop(); b.stop() }
+    a.start()
+    b.start()
+    _ = a.join(code)
+    _ = b.join(code)
+    guard let aID = a.memberID else { return }
+    host.setReady(true)
+    a.transport.setReady(true)
+    check(roomWireWait(4) { host.snapshot?.members.allSatisfy { $0.isReady == ($0.id == .host || $0.id == aID) } ?? false },
+          "the host and a are Ready")
+    host.startMatch()
+    check(roomWireWait(5) { a.localEvents.contains(.matchStarted(roomMatch(1))) && a.transport.match != nil },
+          "a is running the match")
+
+    // 显式断链（接口掉线、睡眠唤醒后换网）：本机此刻正在比赛。
+    a.outputs.clear()
+    b.outputs.clear()
+    let dropped = Date()
+    a.transport.dropLink()
+    // 界取心跳超时的一半：超时路径至少 5 秒才可能走到这里，半个超时之内到了，就只可能是传输层的明确断链。
+    // 慢的 CI 机器上线程调度会拖慢几十到几百毫秒，不影响这个区分。
+    let lost = roomWireWait(timings.hostTimeout / 2) {
+        a.safetyEvents.map(\.reason) == [.hostLost] && a.localEvents.contains(.hostLost)
+    }
+    let lostAt = Date()
+    check(lost, "an explicit link drop immediately disables and aborts")
+    check(lost && lostAt.timeIntervalSince(dropped) < timings.hostTimeout / 2,
+          "that took \(Int((lostAt.timeIntervalSince(dropped)) * 1000)) ms end to end — under half of the \(Int(timings.hostTimeout * 1000)) ms heartbeat timeout")
+    check(a.safetyEvents.first?.matchID == roomMatch(1), "the disable names the match that was running")
+    check(b.safetyEvents.isEmpty, "the other member's link is untouched")
+
+    // 自动重连：以原身份接回，保持未 Ready，不补入进行中的局次。
+    check(roomWireWait(8) { a.transport.stage == .inRoom && a.memberID == aID },
+          "the member reconnects on its own and comes back with its original identity")
+    check(a.localEvents.contains(.reattached), "it is told it reattached")
+    check(a.safetyEvents.map(\.reason) == [.hostLost], "coming back raises no further safety event")
+    check(!a.transport.isReady && a.transport.match == nil && a.transport.currentPhase == nil,
+          "after reconnecting it is not Ready and is not folded back into the running match")
+    check(a.transport.snapshot?.members.first { $0.id == aID }?.isConnected == true,
+          "the host lists it as connected again")
+    check(roomWireWait(4) { host.snapshot?.state.match?.participants.contains { $0.id == aID } == false },
+          "the host takes it out of the running match's participant list")
+    check(host.peers.contains { $0.memberID == aID }, "the new connection is associated with the same member")
+
+    // 房主停机：先关房再停。成员收到的是「房间关闭」而不是「房主失联」，同样当场失能，不等超时。
+    a.outputs.clear()
+    b.outputs.clear()
+    let stopped = Date()
+    host.stop()
+    // 两个成员并行计时：各自必须在心跳超时之前听到关房，谁也不用等谁
+    var roomClosedHeardAt: [String: Date] = [:]
+    let limit = timings.hostTimeout - 1
+    _ = roomWireWait(limit) {
+        for member in [a, b] where roomClosedHeardAt[member.name] == nil {
+            if member.safetyEvents.map(\.reason) == [.roomClosed] && member.transport.stage == .entry {
+                roomClosedHeardAt[member.name] = Date()
+            }
+        }
+        return roomClosedHeardAt.count == 2
+    }
+    for member in [a, b] {
+        let taken = roomClosedHeardAt[member.name].map { Int($0.timeIntervalSince(stopped) * 1000) }
+        check(taken.map { Double($0) / 1000 < limit } ?? false,
+              "\(member.name) is disabled and leaves the room when the host shuts down, well before the heartbeat timeout (took \(taken.map(String.init) ?? "nothing") ms)")
+    }
+    a.stop()
+    b.stop()
+    check(roomWireWaitIdle(a.transport.resources) && roomWireWaitIdle(b.transport.resources) && roomWireWaitIdle(host.resources),
+          "everything is released once both sides stop")
+
+    // 房主「崩溃」：对端直接断掉连接，既不关房也不发任何帧。这正是心跳超时想兜底的那种断链——
+    // 传输层从内核得知连接已断，当场就报，成员用不着等那 5 秒。
+    guard let crashHost = RoomCrashHost(holdOpen: 1.0, seed: 0xC7A5, timings: timings),
+          let crashEndpoint = crashHost.endpoint, let crashCode = crashHost.roomCode else {
+        check(false, "the crashing host starts")
+        return
+    }
+    defer { crashHost.stop() }
+    let c = RoomWireMember("DS C", endpoint: crashEndpoint, seed: 53, timings: timings)
+    defer { c.stop() }
+    c.start()
+    let joinedAt = Date()
+    check(c.join(crashCode), "the member joins the host that is about to crash")
+    check(roomWireWait(5) { crashHost.crashes >= 1 }, "the host closes the connection without closing the room")
+    let heard = roomWireWait(3) { c.safetyEvents.map(\.reason) == [.hostLost] && c.localEvents.contains(.hostLost) }
+    let heardAt = Date()
+    check(heard, "the peer closing the connection disables the member at once")
+    // 房主接通后保持 1 秒才断；断开到失能必须远小于 5 秒的心跳超时
+    check(heard && heardAt.timeIntervalSince(joinedAt) < 1.0 + timings.hostTimeout / 2,
+          "the disable followed the crash within moments (\(Int((heardAt.timeIntervalSince(joinedAt)) * 1000)) ms after joining, crash included)")
+    check(c.safetyEvents.first?.matchID == nil, "the member was not in a match, so the disable carries no match ID")
+
+    // 房主回来（同一个监听）：成员以原身份重新接回，保持未 Ready。
+    check(roomWireWait(8) { c.localEvents.contains(.reattached) && c.transport.stage == .inRoom },
+          "the member reconnects on its own after the crash and reattaches")
+    check(!c.transport.isReady && c.transport.match == nil && c.transport.snapshot?.members.count == 2,
+          "it comes back as its old self, not Ready, not in a match")
+    c.stop()
+    crashHost.stop()
+    check(roomWireWaitIdle(c.transport.resources), "the member releases its socket and thread")
+}
+
+/// 会「崩溃」的房主：拿纯核心状态机当房主，把一条连接保持一阵之后突然断掉——不关房，也不发任何帧。
+final class RoomCrashHost: @unchecked Sendable {
+    private let fd: Int32
+    private let holdOpen: TimeInterval
+    private let condition = NSCondition()
+    private var running = true
+    private var finished = false
+    private var crashCount = 0
+    private var room: MatchRoomHost
+    private(set) var endpoint: MatchRoomTransportEndpoint?
+
+    init?(holdOpen: TimeInterval, seed: UInt64, timings: MatchRoomTimings) {
+        let fd = SocketCompat.tcpSocket()
+        guard fd >= 0 else { return nil }
+        SocketCompat.setReuseAddress(fd)
+        var local = SocketCompat.loopbackAddress(port: 0)
+        guard SocketCompat.bindSocket(fd, &local) == 0, SocketCompat.listenSocket(fd, backlog: 4) == 0 else {
+            SocketCompat.closeSocket(fd)
+            return nil
+        }
+        guard var named = SocketCompat.localAddress(fd) else {
+            SocketCompat.closeSocket(fd)
+            return nil
+        }
+        endpoint = MatchRoomTransportEndpoint(host: SocketCompat.ipString(of: &named), port: SocketCompat.port(of: named))
+        self.fd = fd
+        self.holdOpen = holdOpen
+        var opened = MatchRoomHost(random: roomWireRandom(seed), clock: MatchRoomSystemClock(), timings: timings)
+        opened.createRoom(name: "DS C")
+        room = opened
+        let thread = Thread { [self] in loop() }
+        thread.name = "MatchSticksTests.RoomCrashHost"
+        thread.start()
+    }
+
+    var roomCode: MatchRoomCode? {
+        condition.lock()
+        defer { condition.unlock() }
+        return room.roomCode
+    }
+
+    /// 断过几条连接。
+    var crashes: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return crashCount
+    }
+
+    private func loop() {
+        while true {
+            condition.lock()
+            let active = running
+            condition.unlock()
+            guard active else { break }
+            guard SocketCompat.waitReadable(fd, timeoutMs: 50) else { continue }
+            let client = SocketCompat.acceptSocket(fd)
+            guard client >= 0 else { continue }
+            _ = SocketCompat.setReceiveTimeout(client, seconds: 0, microseconds: 20_000)
+            serve(client)
+            // 「崩溃」：直接断掉这条连接
+            SocketCompat.shutdownReadWrite(client)
+            SocketCompat.closeSocket(client)
+            condition.lock()
+            crashCount += 1
+            condition.unlock()
+        }
+        condition.lock()
+        finished = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// 收命令，把状态机要发的帧原样写回去。来源一律按未关联交给房主。
+    private func serve(_ client: Int32) {
+        let deadline = Date().addingTimeInterval(holdOpen)
+        var stream = MatchRoomFrameStream()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while Date() < deadline {
+            guard SocketCompat.waitReadable(client, timeoutMs: 50) else { continue }
+            let count = SocketCompat.receive(client, &buffer, buffer.count)
+            if count <= 0 { return }
+            for step in stream.feed(Array(buffer[0 ..< count])) {
+                guard case .frame(let data) = step, case .success(.command(let command)) = MatchRoomFrame.decode(data) else { continue }
+                condition.lock()
+                let outputs = room.receive(command, from: .unassociated, at: nil)
+                condition.unlock()
+                for output in outputs {
+                    if case .transmit(.event(let event)) = output, let frame = try? MatchRoomFrame.encode(.event(event)) {
+                        _ = SocketCompat.sendAll(client, frame)
+                    }
+                }
+            }
+        }
+    }
+
+    func stop() {
+        condition.lock()
+        running = false
+        condition.unlock()
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            condition.lock()
+            let done = finished
+            condition.unlock()
+            if done { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        // 等循环线程退出之后才关监听套接字
+        SocketCompat.closeSocket(fd)
+    }
+}
+
+// MARK: - 恶意与畸形网络流：灌向房主
+
+func matchRoomTransportHostileStreamTests() {
+    let before = roomWireOpenDescriptors()
+    var limits = MatchRoomTransportLimits()
+    limits.frameCompletionTimeout = 0.6
+    let host = roomWireHost(limits: limits)
+    let hostEvents = RoomLog<MatchRoomTransportEvent>()
+    host.onEvent = { [hostEvents] in hostEvents.append($0) }
+    guard let endpoint = try? host.start() else {
+        check(false, "the host starts")
+        return
+    }
+    defer { host.stop() }
+    host.createRoom(name: "DS H")
+    guard let code = host.roomCode, let room = host.roomID else { return }
+    let a = RoomWireMember("DS A", endpoint: endpoint, seed: 61)
+    defer { a.stop() }
+    a.start()
+    check(a.join(code), "a legitimate member joins")
+
+    let heartbeat = Data((try? MatchRoomFrame.encode(.command(.heartbeat(roomID: room, memberID: .host)))) ?? Data())
+    check(heartbeat.count == 26, "the probe frame encodes")
+
+    /// 灌一段字节：房主必须关掉这条连接。
+    func attack(_ label: String, _ body: (RoomRawPeer) -> Void) {
+        guard let peer = RoomRawPeer(endpoint: endpoint) else {
+            check(false, "\(label): connects")
+            return
+        }
+        body(peer)
+        let closed = peer.waitClosed(timeout: 5)
+        check(closed, "\(label): the host closes the connection")
+        peer.close()
+    }
+
+    // 超长帧：帧头声明 64 KiB 负载。读到帧头就断开，负载一个字节都不读。
+    attack("an oversized frame") { peer in
+        peer.send(Data([0x4D, 0x53, 0x52, 0x4D, 0x01, 0x00, 0x05, 0x00, 0xFF, 0xFF]))
+    }
+    // 刚好比上限多一个字节
+    attack("a frame one byte over the limit") { peer in
+        peer.send(Data([0x4D, 0x53, 0x52, 0x4D, 0x01, 0x00, 0x05, 0x00, 0x03, 0xF3]))
+    }
+    // 错版本
+    attack("a frame with an unknown version") { peer in
+        var frame = heartbeat
+        frame[4] = 9
+        peer.send(frame)
+    }
+    // 损坏 CRC
+    attack("a frame with a corrupted checksum") { peer in
+        var frame = heartbeat
+        frame[frame.count - 1] ^= 0x80
+        peer.send(frame)
+    }
+    // 垃圾字节
+    attack("4 KiB of junk") { peer in peer.send(Data(repeating: 0xFF, count: 4096)) }
+    // 半帧之后不动了
+    attack("half a frame, then silence") { peer in peer.send(heartbeat.prefix(5)) }
+    // 慢速滴灌：一个字节一个字节地拖，拖不过半帧时限
+    attack("a byte at a time, slower than the frame timeout") { peer in
+        for byte in heartbeat.prefix(9) {
+            peer.send(Data([byte]))
+            Thread.sleep(forTimeInterval: 0.12)
+        }
+    }
+    // 成员 → 房主的方向上出现了事件帧
+    attack("an event frame toward the host") { peer in
+        let header = MatchRoomEventHeader(roomID: room, revision: 1, hostNowMs: 1, audience: .broadcast)
+        if let snapshot = host.snapshot, let frame = try? MatchRoomFrame.encode(.event(.snapshot(header: header, value: snapshot))) {
+            peer.send(frame)
+        }
+    }
+    // 好帧后面跟垃圾：好帧照常处理，然后断开
+    attack("a valid frame followed by junk") { peer in
+        peer.send(.joinRoom(requestID: 1, roomCode: code, name: "DS X", resumeToken: MatchRoomResumeToken(rawValue: 0x4444)))
+        peer.send(Data(repeating: 0xFF, count: 100))
+    }
+    check(roomWireWait(4) { host.snapshot?.members.contains { $0.name == "DS X" } == true },
+          "the valid frame ahead of the junk was still processed")
+
+    // 房主没有被打垮：合法成员照常收帧，房间还在，事件都记下了。
+    let seen = a.hostEvents.all.count
+    check(roomWireWait(4) { a.hostEvents.all.count > seen }, "the legitimate member keeps receiving frames throughout")
+    check(host.isRunning && host.isHosting && a.transport.stage == .inRoom && a.safetyEvents.isEmpty,
+          "the host stays up and the legitimate member never loses the room")
+    let kinds = hostEvents.all
+    let sawViolation = kinds.contains { if case .frameStreamViolation = $0 { return true }; return false }
+    let sawBadFrame = kinds.contains { if case .frameRejected = $0 { return true }; return false }
+    let sawEvent = kinds.contains { if case .eventFromPeer = $0 { return true }; return false }
+    let sawOversized = kinds.contains(where: { event in
+        if case .frameStreamViolation(_, .oversized(let declared)) = event { return declared == 65_535 }
+        return false
+    })
+    let sawEncodeFailure = kinds.contains { if case .encodeFailed = $0 { return true }; return false }
+    check(sawViolation && sawBadFrame && sawEvent,
+          "the host records stream violations, bad frames and the event frame for diagnosis")
+    check(sawOversized, "the oversized frame is reported with the declared length")
+    check(!sawEncodeFailure, "the room core never refused to encode its own message")
+    check(roomWireWait(6) { host.peers.count == 1 && host.peers.first?.memberID == a.memberID },
+          "once the attack connections are gone only the legitimate one is left (\(host.peers))")
+
+    // 连接上限与入房时限：护栏压小的另一台房主。
+    var tight = MatchRoomTransportLimits()
+    tight.maxConnections = 6
+    tight.maxHandshaking = 2
+    tight.handshakeTimeout = 0.6
+    let tightHost = roomWireHost(seed: 0x7167, limits: tight)
+    guard let tightEndpoint = try? tightHost.start() else {
+        check(false, "the tight host starts")
+        return
+    }
+    defer { tightHost.stop() }
+    tightHost.createRoom(name: "DS T")
+    guard let tightCode = tightHost.roomCode else { return }
+    var mob: [RoomRawPeer] = []
+    for _ in 0..<5 {
+        if let peer = RoomRawPeer(endpoint: tightEndpoint) { mob.append(peer) }
+    }
+    check(mob.count == 5, "five raw connections reach the tight host")
+    // 未关联的连接最多留两条：多出来的关掉
+    check(roomWireWait(4) { tightHost.peers.count <= 2 && tightHost.peers.allSatisfy { $0.memberID == nil } },
+          "no more than two unassociated connections are kept (\(tightHost.peers))")
+    // 一直不入房的，到时限就关
+    for peer in mob {
+        check(peer.waitClosed(timeout: 5), "a connection that never joins is closed")
+    }
+    mob.removeAll()
+    check(roomWireWait(4) { tightHost.peers.isEmpty }, "the tight host is left with no connections")
+    // 被这样挤过之后，合法成员照常入房
+    let late = RoomWireMember("DS L", endpoint: tightEndpoint, seed: 62)
+    defer { late.stop() }
+    late.start()
+    check(late.join(tightCode), "a legitimate member still joins after the flood")
+
+    a.stop()
+    late.stop()
+    tightHost.stop()
+    host.stop()
+    check(roomWireWaitIdle(host.resources) && roomWireWaitIdle(tightHost.resources)
+          && roomWireWaitIdle(a.transport.resources) && roomWireWaitIdle(late.transport.resources),
+          "the hosts and members release every socket and thread")
+    // 独立复核：进程打开的描述符数回到起点附近。Windows 没有可移植的数法，只看传输层自己的记账。
+    if let before, let after = roomWireOpenDescriptors() {
+        check(after <= before + 3, "no descriptor leaked through the hostile streams (before \(before), after \(after))")
+    }
+}
+
+// MARK: - 恶意与畸形网络流：假冒房主灌向成员
+
+/// 假房主：在回环上监听，每接到一条连接就按脚本发点什么，然后关掉。
+final class RoomFakeHost: @unchecked Sendable {
+    private let fd: Int32
+    private let script: (Int32, Int) -> Void
+    private let condition = NSCondition()
+    private var running = true
+    private var finished = false
+    private var count = 0
+    private(set) var endpoint: MatchRoomTransportEndpoint?
+
+    init?(script: @escaping (Int32, Int) -> Void) {
+        let fd = SocketCompat.tcpSocket()
+        guard fd >= 0 else { return nil }
+        SocketCompat.setReuseAddress(fd)
+        var local = SocketCompat.loopbackAddress(port: 0)
+        guard SocketCompat.bindSocket(fd, &local) == 0, SocketCompat.listenSocket(fd, backlog: 4) == 0 else {
+            SocketCompat.closeSocket(fd)
+            return nil
+        }
+        guard var named = SocketCompat.localAddress(fd) else {
+            SocketCompat.closeSocket(fd)
+            return nil
+        }
+        endpoint = MatchRoomTransportEndpoint(host: SocketCompat.ipString(of: &named), port: SocketCompat.port(of: named))
+        self.fd = fd
+        self.script = script
+        let thread = Thread { [self] in loop() }
+        thread.name = "MatchSticksTests.RoomFakeHost"
+        thread.start()
+    }
+
+    /// 接到过几条连接。
+    var accepted: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return count
+    }
+
+    private func loop() {
+        while true {
+            condition.lock()
+            let active = running
+            condition.unlock()
+            guard active else { break }
+            guard SocketCompat.waitReadable(fd, timeoutMs: 50) else { continue }
+            let client = SocketCompat.acceptSocket(fd)
+            guard client >= 0 else { continue }
+            _ = SocketCompat.setReceiveTimeout(client, seconds: 0, microseconds: 20_000)
+            condition.lock()
+            count += 1
+            let ordinal = count
+            condition.unlock()
+            script(client, ordinal)
+            // 脚本跑完先把连接攥一小会儿，顺手读走对方发来的字节：带着没读的数据关连接，内核发的是 RST 而不是 FIN。
+            // Windows 上 RST 可能抢在成员读到脚本发出的字节之前，成员看到的就是「连接被重置」，不再是字节本身的问题。
+            // 对端先关了就立刻结束，不会白等。
+            let hold = Date().addingTimeInterval(1.0)
+            var drain = [UInt8](repeating: 0, count: 4096)
+            while Date() < hold {
+                if !SocketCompat.waitReadable(client, timeoutMs: 50) { continue }
+                if SocketCompat.receive(client, &drain, drain.count) <= 0 { break }
+            }
+            SocketCompat.shutdownReadWrite(client)
+            SocketCompat.closeSocket(client)
+        }
+        condition.lock()
+        finished = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func stop() {
+        condition.lock()
+        running = false
+        condition.unlock()
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            condition.lock()
+            let done = finished
+            condition.unlock()
+            if done { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        // 等循环线程自己退出之后才关监听套接字：它不会再碰这个描述符
+        SocketCompat.closeSocket(fd)
+    }
+}
+
+func matchRoomTransportHostileHostTests() {
+    // 拿一间真的房间状态去拼帧，但从不发入房确认：成员不该被「看起来很像」的房主骗进去。
+    let realHost = MatchRoomHost(random: roomWireRandom(0xFA2E), clock: MatchRoomLoopbackClock(), timings: roomWireTimings)
+    var hostState = realHost
+    hostState.createRoom(name: "DS H", at: 0)
+    guard let code = hostState.roomCode else { return }
+    var snapshotFrame = Data()
+    for output in hostState.poll(at: 0.5) {
+        if case .transmit(.event(let event)) = output, let data = try? MatchRoomFrame.encode(.event(event)) {
+            snapshotFrame = data
+        }
+    }
+    check(snapshotFrame.count > 14, "the fake host has a real snapshot frame to send")
+    var corrupted = snapshotFrame
+    corrupted[corrupted.count - 5] ^= 0x01
+    var generator = MatchRoomSeededGenerator(seed: 0xBAD5_1DEA)
+    let junk = Data((0..<300).map { _ in UInt8(truncatingIfNeeded: generator.next()) })
+    let commandFrame = Data((try? MatchRoomFrame.encode(.command(.startMatch(roomID: hostState.roomID ?? MatchRoomID(rawValue: 1),
+                                                                             memberID: .host, requestID: 1)))) ?? Data())
+
+    var timings = roomWireTimings
+    timings.joinTimeout = 1
+    /// 一个场景：假房主按脚本行动，成员最终放弃入房。
+    func scenario(_ label: String, script: @escaping (Int32, Int) -> Void, verify: (RoomWireMember) -> Void = { _ in }) {
+        guard let fake = RoomFakeHost(script: script), let endpoint = fake.endpoint else {
+            check(false, "\(label): the fake host starts")
+            return
+        }
+        defer { fake.stop() }
+        let member = RoomWireMember("DS A", endpoint: endpoint, seed: 71, timings: timings)
+        member.start()
+        member.transport.join(code: code, name: "DS A")
+        check(roomWireWait(10) {
+            member.transport.stage == .entry && member.localEvents.contains(.joinFailed(.noResponse))
+        }, "\(label): the member gives up with no response and returns to the entry")
+        check(member.transport.memberID == nil && member.transport.snapshot == nil && member.transport.roomID == nil,
+              "\(label): the member never adopted an identity or a room")
+        check(member.safetyEvents.isEmpty, "\(label): nothing was adopted, so nothing is disabled")
+        verify(member)
+        member.stop()
+        check(roomWireWaitIdle(member.resources), "\(label): the member releases its socket and thread")
+    }
+
+    scenario("garbage from a fake host", script: { fd, _ in _ = SocketCompat.sendAll(fd, junk) }) { member in
+        check(member.linkEvents.all.contains { if case .linkDown(.frameStreamViolation) = $0 { return true }; return false },
+              "the link is dropped as a frame stream violation")
+    }
+    scenario("a valid snapshot with a corrupted checksum", script: { fd, _ in _ = SocketCompat.sendAll(fd, corrupted) }) { member in
+        check(member.localEvents.contains(.frameRejected(.checksumMismatch)),
+              "the bad frame is reported and does not count as the host being alive")
+    }
+    scenario("a command frame from the host side", script: { fd, _ in _ = SocketCompat.sendAll(fd, commandFrame) }) { member in
+        check(member.linkEvents.all.contains { if case .linkDown(.commandFromHost) = $0 { return true }; return false },
+              "a host that sends commands is not a v1 host; the link is dropped")
+        check(member.localEvents.filter { if case .rejected = $0 { return true }; return false }.isEmpty,
+              "a command from the network is never acted on")
+    }
+    scenario("an oversized frame", script: { fd, _ in
+        _ = SocketCompat.sendAll(fd, Data([0x4D, 0x53, 0x52, 0x4D, 0x01, 0x01, 0x02, 0x00, 0x7F, 0xFF]))
+    }) { member in
+        check(member.linkEvents.all.contains { if case .linkDown(.frameStreamViolation(.oversized(32767))) = $0 { return true }; return false },
+              "the oversized frame is rejected from the header alone")
+    }
+    scenario("snapshots but never a confirmation", script: { fd, ordinal in
+        // 快照分几段发（半包），再原样重发一份（粘包）：都解得出来，但没有入房确认就什么都不算
+        let half = snapshotFrame.prefix(snapshotFrame.count / 2)
+        _ = SocketCompat.sendAll(fd, half)
+        Thread.sleep(forTimeInterval: 0.05)
+        _ = SocketCompat.sendAll(fd, snapshotFrame.dropFirst(half.count) + snapshotFrame)
+        _ = ordinal
+    }) { member in
+        check(!member.hostEvents.all.isEmpty, "the member did decode the snapshots the fake host sent")
+        check(member.transport.revision == nil, "without a confirmation the snapshots are not adopted")
+    }
+}
+
+// MARK: - 启停清理：重复启停后套接字与后台线程全部释放
+
+func matchRoomTransportStartStopTests() {
+    let baseline = roomWireOpenDescriptors()
+    let host = roomWireHost()
+    // 没启动就停：什么都不发生，也不出错
+    host.stop()
+    check(host.resources.isIdle && host.boundEndpoint == nil && !host.isRunning, "stopping a host that never started is harmless")
+
+    guard let first = try? host.start() else {
+        check(false, "the host starts")
+        return
+    }
+    // 重复启动：同一个入口，不多开监听，不多起线程
+    let again = try? host.start()
+    check(again == first && host.resources.openSockets == 1 && host.resources.liveThreads == 2,
+          "starting twice keeps one listener and two threads (\(host.resources))")
+    host.stop()
+    host.stop()
+    check(roomWireWaitIdle(host.resources), "stopping twice is harmless and leaves nothing behind")
+
+    for round in 1...4 {
+        guard let endpoint = try? host.start() else {
+            check(false, "round \(round): the host restarts")
+            return
+        }
+        host.createRoom(name: "DS H")
+        guard let code = host.roomCode else { return }
+        let members = (0..<2).map { RoomWireMember("DS \($0)", endpoint: endpoint, seed: UInt64(100 + $0 + 4 * round)) }
+        for member in members { member.start() }
+        for member in members { member.transport.join(code: code, name: member.name) }
+        check(roomWireWait(8) { members.allSatisfy { $0.transport.memberID != nil } },
+              "round \(round): two members join the restarted host")
+        for member in members { member.stop() }
+        host.stop()
+        check(roomWireWaitIdle(host.resources), "round \(round): the host releases its socket and threads")
+        check(members.allSatisfy { roomWireWaitIdle($0.transport.resources) },
+              "round \(round): the members release their sockets and threads")
+    }
+    // 关房之后再启动、再开房：旧的关联与状态不残留
+    guard let endpoint = try? host.start() else { return }
+    host.createRoom(name: "DS H")
+    if let code = host.roomCode {
+        let member = RoomWireMember("DS Z", endpoint: endpoint, seed: 77)
+        member.start()
+        check(member.join(code), "a member joins the room opened after the restarts")
+        member.stop()
+        check(roomWireWaitIdle(member.resources), "that member releases its socket and thread")
+    } else {
+        check(false, "the host opens a room after the restarts")
+    }
+    host.stop()
+    check(roomWireWaitIdle(host.resources), "the host is clean at the end")
+
+    // 独立复核：进程打开的描述符数回到起点附近（Windows 没有可移植的数法，只看上面的记账）
+    if let baseline, let after = roomWireOpenDescriptors() {
+        check(after <= baseline + 2, "repeated start/stop leaks no descriptor (before \(baseline), after \(after))")
+    }
+}
+
+// MARK: - 分帧器（纯函数）
+
+func matchRoomFrameStreamTests() {
+    let room = MatchRoomID(rawValue: 0x0123_4567_89AB_CDEF)
+    let me = MatchRoomMemberID(rawValue: 2)
+    let header = MatchRoomEventHeader(roomID: room, revision: 1, hostNowMs: 1, audience: .broadcast)
+    let lobby = MatchRoomSnapshot(roomCode: MatchRoomCode("000000")!, state: .lobby, schedule: MatchRoomSchedule(),
+                                  members: [MatchRoomMemberInfo(id: .host, name: "DS H", station: .red1, isHost: true, isReady: false)])
+    let heartbeat = Data((try? MatchRoomFrame.encode(.command(.heartbeat(roomID: room, memberID: me)))) ?? Data())
+    let snapshot = Data((try? MatchRoomFrame.encode(.event(.snapshot(header: header, value: lobby)))) ?? Data())
+    check(heartbeat.count == 26 && snapshot.count > heartbeat.count, "the sample frames encode")
+
+    func frames(_ stream: inout MatchRoomFrameStream, _ bytes: [UInt8]) -> [Data] {
+        stream.feed(bytes).compactMap { if case .frame(let data) = $0 { return data }; return nil }
+    }
+    func violation(_ bytes: [UInt8]) -> MatchRoomFrameStream.Violation? {
+        var stream = MatchRoomFrameStream()
+        for step in stream.feed(bytes) {
+            if case .violated(let found) = step { return found }
+        }
+        return nil
+    }
+
+    // 整帧一次到
+    var stream = MatchRoomFrameStream()
+    check(frames(&stream, Array(heartbeat)) == [heartbeat] && !stream.isMidFrame && stream.bytesBuffered == 0,
+          "a whole frame in one piece")
+    // 半包：一个字节一个字节地到
+    var collected: [Data] = []
+    var peak = 0
+    for byte in heartbeat {
+        collected += frames(&stream, [byte])
+        peak = max(peak, stream.bytesBuffered)
+    }
+    check(collected == [heartbeat] && peak == heartbeat.count - 1, "a frame arriving one byte at a time is reassembled exactly")
+    // 粘包：两帧连着到，外加第三帧的前一半
+    stream = MatchRoomFrameStream()
+    var steps = stream.feed(Array(heartbeat) + Array(snapshot) + Array(heartbeat.prefix(7)))
+    check(steps == [.frame(heartbeat), .frame(snapshot)] && stream.isMidFrame && stream.bytesBuffered == 7,
+          "two glued frames come out whole and the half of the third is kept")
+    steps = stream.feed(Array(heartbeat.dropFirst(7)))
+    check(steps == [.frame(heartbeat)] && stream.bytesBuffered == 0, "the rest of the third frame completes it")
+    // 任意切分点：怎么切都只交出完整的帧
+    let triple = heartbeat + snapshot + heartbeat
+    for cut in 0...triple.count {
+        stream = MatchRoomFrameStream()
+        var got: [Data] = []
+        for chunk in [triple.prefix(cut), triple.dropFirst(cut)] where !chunk.isEmpty {
+            got += frames(&stream, Array(chunk))
+        }
+        check(got == [heartbeat, snapshot, heartbeat], "a split at byte \(cut) yields the three whole frames")
+    }
+    // 最大的合法帧：1024 字节
+    let biggest = Data([0x4D, 0x53, 0x52, 0x4D, 0x01, 0x00, 0x02, 0x00, 0x03, 0xF2]) + Data(repeating: 0, count: 1014)
+    stream = MatchRoomFrameStream()
+    check(biggest.count == MatchRoomProtocol.maxFrameSize && frames(&stream, Array(biggest)) == [biggest],
+          "a frame of exactly the maximum size passes as one frame")
+
+    // 违规：错一个字节就报，报出来就不再解读
+    check(violation([0x00]) == .notARoomFrame(byte: 0), "a stream that does not start with the magic is rejected at once")
+    check(violation([0x4D, 0x53, 0x00]) == .notARoomFrame(byte: 2), "the wrong magic byte is reported by position")
+    check(violation(Array(heartbeat.prefix(5))) == nil, "a valid partial header is still waiting")
+    var otherVersion = heartbeat
+    otherVersion[4] = 7
+    check(violation(Array(otherVersion.prefix(5))) == .unsupportedVersion(7),
+          "the version byte is judged the moment it arrives, before any checksum")
+    check(violation(Array(Data([0x4D, 0x53, 0x52, 0x4D, 0x01, 0x00, 0x05, 0x00, 0xFF, 0xFF]))) == .oversized(declaredPayload: 65_535),
+          "an oversized frame is rejected from its header alone")
+    check(violation(Array(Data([0x4D, 0x53, 0x52, 0x4D, 0x01, 0x00, 0x05, 0x00, 0x03, 0xF3]))) == .oversized(declaredPayload: 1_011),
+          "one byte over the payload limit is already too much")
+    check(violation(Array(Data([0x4D, 0x53, 0x52, 0x4D, 0x01, 0x00, 0x05, 0x00, 0x03]))) == nil,
+          "nine header bytes are not enough to judge the length yet")
+    stream = MatchRoomFrameStream()
+    _ = stream.feed([0x00])
+    check(stream.feed(Array(heartbeat)).isEmpty, "after a violation nothing more is decoded")
+    // 缓冲有界：灌 1 MiB 也只报一次违规，不留任何字节
+    stream = MatchRoomFrameStream()
+    check(stream.feed([UInt8](repeating: 0x4D, count: 1 << 20)) == [.violated(.notARoomFrame(byte: 1))] && stream.bytesBuffered == 0,
+          "a megabyte of junk leaves nothing buffered")
+    // 一个合法帧里塞不下第二份帧头：解码器对「多余字节」的判断仍然有效
+    check(MatchRoomFrame.decode(heartbeat + Data([0])) == .failure(.trailingBytes), "a frame with one extra byte is still trailing bytes")
+}
+
+// MARK: - 绑定、入口与默认端口
+
+func matchRoomTransportBindingTests() {
+    // 默认端口：避开 FRC 与本软件既有端口，也低于三平台的临时端口范围
+    let port = Int(MatchRoomTransportDefaults.port)
+    let reserved = Set([1110, 1150, 1740, 6767, 6768]).union(5800 ... 5810)
+    check(port == 19_795, "the default room port is 19795 (got \(port))")
+    check(!reserved.contains(port) && port < 32_768, "the default port stays clear of every reserved and ephemeral range")
+    check(MatchRoomDiscovery.defaultPort == MatchRoomTransportDefaults.port, "discovery shares the room port number on UDP")
+    check(MatchRoomTransportEndpoint(host: "127.0.0.1", port: 1).isValid && !MatchRoomTransportEndpoint(host: "localhost", port: 1).isValid
+          && !MatchRoomTransportEndpoint(host: "256.1.1.1", port: 1).isValid && !MatchRoomTransportEndpoint(host: "", port: 1).isValid,
+          "an endpoint is only a numeric IPv4 literal")
+
+    func starts(_ binding: MatchRoomTransportBinding, port: UInt16 = 0) -> Result<MatchRoomTransportEndpoint, Error> {
+        let configuration = MatchRoomHostTransport.Configuration(binding: binding, port: port, tickInterval: 0.05)
+        let host = MatchRoomHostTransport(random: roomWireRandom(0xB1D), timings: roomWireTimings, configuration: configuration)
+        do {
+            let endpoint = try host.start()
+            host.stop()
+            return .success(endpoint)
+        } catch {
+            return .failure(error)
+        }
+    }
+    func error(_ binding: MatchRoomTransportBinding) -> MatchRoomTransportError? {
+        if case .failure(let failure) = starts(binding), let transport = failure as? MatchRoomTransportError { return transport }
+        return nil
+    }
+
+    // 回环的两种写法都成立
+    for binding in [MatchRoomTransportBinding.loopback, .address("127.0.0.1")] {
+        if case .success(let endpoint) = starts(binding) {
+            check(endpoint.host == "127.0.0.1" && endpoint.port != 0, "\(binding): the host listens on the loopback")
+        } else {
+            check(false, "\(binding): the host starts")
+        }
+    }
+    // 指定端口就绑那个端口
+    if case .success(let endpoint) = starts(.loopback, port: 0) {
+        var onPort = MatchRoomTransportEndpoint(host: "127.0.0.1", port: 0)
+        let configuration = MatchRoomHostTransport.Configuration(binding: .loopback, port: endpoint.port, tickInterval: 0.05)
+        let host = MatchRoomHostTransport(random: roomWireRandom(0xB1D), timings: roomWireTimings, configuration: configuration)
+        if let bound = try? host.start() {
+            onPort = bound
+            host.stop()
+        }
+        check(onPort.port == endpoint.port, "an explicit port is honoured")
+    }
+    // 地址不合法：不做域名解析，也不猜
+    for text in ["localhost", "999.1.1.1", "127.0.0.1:19795", "", "0.0.0.0.0"] {
+        check(error(.address(text)) == .invalidAddress(text), "\"\(text)\" is rejected as a local address")
+    }
+    // 不存在的网卡
+    let missing = error(.interface(name: "no-such-interface-0"))
+    check(missing == .unknownInterface("no-such-interface-0") || missing == .interfaceBindingUnsupported,
+          "an unknown interface is refused (\(String(describing: missing)))")
+    if SocketCompat.supportsInterfaceBinding {
+        // 指定网卡：取它的 IPv4 地址并钉住出接口（本机回环网卡上验证）
+        if case .success(let endpoint) = starts(.interface(name: SocketCompat.loopbackInterfaceName)) {
+            check(endpoint.host == "127.0.0.1", "binding to an interface uses that interface's address")
+        } else {
+            check(false, "binding to the loopback interface starts")
+        }
+    } else {
+        check(missing == .interfaceBindingUnsupported, "without interface enumeration the interface binding is refused outright")
+    }
+
+    // 驱动周期不得长于心跳周期
+    let slow = MatchRoomHostTransport(random: roomWireRandom(1), timings: roomWireTimings,
+                                      configuration: .init(binding: .loopback, port: 0, tickInterval: roomWireTimings.heartbeatInterval + 0.1))
+    var slowError: MatchRoomTransportError?
+    do {
+        _ = try slow.start()
+        slow.stop()
+    } catch let failure as MatchRoomTransportError {
+        slowError = failure
+    } catch {
+    }
+    check(slowError == .invalidTickInterval(roomWireTimings.heartbeatInterval + 0.1),
+          "a tick interval longer than the heartbeat is refused before any socket is opened")
+    check(slow.resources.isIdle, "a refused start leaves nothing behind")
+    let defaults = MatchRoomHostTransport.Configuration.default(timings: roomWireTimings)
+    check(defaults.tickInterval <= roomWireTimings.heartbeatInterval && defaults.tickInterval > 0,
+          "the default tick interval follows the timings and never exceeds the heartbeat")
+    check(MatchRoomHostTransport.Configuration.default(timings: MatchRoomTimings()).tickInterval == 0.05,
+          "with the default timings the room is driven every 50 ms")
+
+    // 成员端：入口与重连间隔的校验，以及不经发现、直接输入房主地址 + 端口 + 房间码的直连。
+    let badHost = MatchRoomClientTransport(timings: roomWireTimings,
+                                            endpoint: MatchRoomTransportEndpoint(host: "robot", port: 1), binding: .loopback)
+    var badHostError: MatchRoomTransportError?
+    do {
+        try badHost.start()
+        badHost.stop()
+    } catch let failure as MatchRoomTransportError {
+        badHostError = failure
+    } catch {
+    }
+    check(badHostError == .invalidAddress("robot") && badHost.resources.isIdle, "a member refuses a non-literal host")
+    var zeroRetry = MatchRoomClientTransport.Configuration.default(endpoint: MatchRoomTransportEndpoint(host: "127.0.0.1", port: 1),
+                                                                   timings: roomWireTimings, binding: .loopback)
+    zeroRetry.reconnectInterval = 0
+    let badRetry = MatchRoomClientTransport(timings: roomWireTimings, configuration: zeroRetry)
+    var retryError: MatchRoomTransportError?
+    do {
+        try badRetry.start()
+        badRetry.stop()
+    } catch let failure as MatchRoomTransportError {
+        retryError = failure
+    } catch {
+    }
+    check(retryError == .invalidReconnectInterval(0) && badRetry.resources.isIdle, "a zero reconnect interval is refused")
+
+    let host = roomWireHost()
+    guard let endpoint = try? host.start() else {
+        check(false, "the host starts for the direct-join check")
+        return
+    }
+    defer { host.stop() }
+    host.createRoom(name: "DS H")
+    guard let code = host.roomCode else { return }
+    let bindings: [MatchRoomTransportBinding] = SocketCompat.supportsInterfaceBinding
+        ? [.loopback, .address("127.0.0.1"), .interface(name: SocketCompat.loopbackInterfaceName)]
+        : [.loopback, .address("127.0.0.1")]
+    for binding in bindings {
+        var configuration = MatchRoomClientTransport.Configuration.default(endpoint: endpoint, timings: roomWireTimings, binding: binding)
+        configuration.tickInterval = 0.05
+        let direct = MatchRoomClientTransport(random: roomWireRandom(UInt64(binding.description.count)), timings: roomWireTimings,
+                                              configuration: configuration)
+        defer { direct.stop() }
+        do {
+            try direct.start()
+        } catch {
+            check(false, "\(binding): the member starts")
+            continue
+        }
+        direct.join(code: code, name: "DS D")
+        let joined = roomWireWait(6) { direct.memberID != nil }
+        check(joined, "\(binding): a member joins by typing the host address, port and code — no discovery involved")
+        direct.stop()
+        check(roomWireWaitIdle(direct.resources), "\(binding): the member releases its socket and thread")
+    }
+}

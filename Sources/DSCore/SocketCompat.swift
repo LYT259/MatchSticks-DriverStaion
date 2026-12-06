@@ -29,11 +29,13 @@ import WinSDK
 //   Windows 分支不落入 Darwin 分支；
 // - 可变参数的 C 函数（_open 等）Swift 不导入：打开空设备改用定参的 _sopen_s；
 // - 「可重绑但不共享」的绑定语义三平台对齐（见 setReuseAddress）：DS 固定绑定 UDP 1150、被占即失败的不变量
-//   在 Windows 上不能靠 SO_REUSEADDR（它允许任意无特权进程强绑已占用端口），改用 SO_EXCLUSIVEADDRUSE；
+//   在 Windows 上不能靠 SO_REUSEADDR（它允许任意无特权进程强绑已占用端口），改用 SO_EXCLUSIVEADDRUSE。
 // - 本机 IPC（AI CLI，ADR-0022）：Darwin / Linux 用 Unix Domain Socket，Windows 用命名管道，都在这里
 //   （LocalSocket / LocalPipe），不占任何网卡地址与 TCP / UDP 端口。端点文件的系统调用也在这里
 //   （lstat / mkdir / chmod / unlink / 带凭据的 accept）；目录与旧路径是否可信的判断在 AILocalTransport；
-// - WebSocket 与本机 IPC 共用的有界读写（receiveWithin / sendWithin）与安全随机字节（secureRandomBytes）。
+// - WebSocket 与本机 IPC 共用的有界读写（receiveWithin / sendWithin）与安全随机字节（secureRandomBytes）；
+// - 联机练习房间传输层与局域网发现补的薄封装：SO_BROADCAST（发现查询发定向广播）、TCP_NODELAY（成对的小帧不攒包）
+//   与 getpeername（对端地址）；它用的发送超时是既有的 setSendTimeout，写不完即断链、不续写；
 //
 // Windows 常量导入说明：Swift 的 ClangImporter 只保证导入「纯整数字面量/简单表达式」的 C 宏；
 // WinSDK 里 FIONBIO（_IOW(...) 含 sizeof）、SO_EXCLUSIVEADDRUSE（(int)(~SO_REUSEADDR)）、SD_BOTH、
@@ -47,6 +49,9 @@ public enum SocketCompat {
     public static let invalidHandle: Int32 = -1
     /// AF_INET（套接字族常量，供调用方比较 sin_family）
     public static let afINET: Int32 = AF_INET
+    /// IPv4 套接字地址。业务文件一律用这个别名，不直接写 C 类型名：
+    /// 只 import Foundation 的文件在 macOS / Linux 上写得出来，在 Windows 上编不过。
+    public typealias Address = sockaddr_in
 
     #if os(Windows)
     public typealias SocketLength = Int32
@@ -76,6 +81,8 @@ public enum SocketCompat {
     public static let eaddrinuse = WSAEADDRINUSE
     public static let eacces = WSAEACCES
     public static let eafnosupport = WSAEAFNOSUPPORT
+    /// 数据报比接收缓冲区长。Windows 的 recvfrom 这时返回 -1 并报这个码（POSIX 返回截断后的长度）。
+    public static let emsgsize = WSAEMSGSIZE
     #else
     public static let ebadf = EBADF
     public static let enotsock = ENOTSOCK
@@ -95,6 +102,7 @@ public enum SocketCompat {
     public static let eexist = EEXIST
     public static let eafnosupport = EAFNOSUPPORT
     public static let eagain = EAGAIN
+    public static let emsgsize = EMSGSIZE
     #endif
 
     /// 非阻塞 connect 已被内核接受（POSIX EINPROGRESS；Windows 返回 WSAEWOULDBLOCK）
@@ -295,12 +303,67 @@ public enum SocketCompat {
     @discardableResult
     public static func setReceiveTimeout(_ fd: Int32, seconds: Int, microseconds: Int = 0) -> Bool {
         #if os(Windows)
-        var milliseconds: UInt32 = UInt32(seconds * 1000 + microseconds / 1000)
+        var milliseconds = windowsTimeoutMilliseconds(seconds: seconds, microseconds: microseconds)
         return setsockopt(socketHandle(fd), SOL_SOCKET, SO_RCVTIMEO, &milliseconds,
                           Int32(MemoryLayout<UInt32>.size)) == 0
         #else
         var tv = timeval(tv_sec: .init(seconds), tv_usec: .init(microseconds))
         return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size)) == 0
+        #endif
+    }
+
+    /// Windows 的 SO_RCVTIMEO / SO_SNDTIMEO 以毫秒 DWORD 计，这里把 (秒, 微秒) 换算成它。
+    /// 纯函数、三个平台都编得过，行为测试直接压它。规则：
+    /// - 全 0 照 POSIX 的惯例表示不设超时；
+    /// - 总时长为正时不足 1 毫秒按 1 毫秒算——向下取整成 0 等于把超时关掉；
+    /// - 负数分量与正数分量先合起来算，合完不为正同样按 0；
+    /// - 大到 UInt32 装不下就饱和到上限，换算过程不崩
+    public static func windowsTimeoutMilliseconds(seconds: Int, microseconds: Int) -> UInt32 {
+        // 先都换成微秒再相加；秒数那一项乘一百万可能溢出，溢出后真实值的正负跟秒数一致
+        let (secondsMicros, secondsOverflow) = seconds.multipliedReportingOverflow(by: 1_000_000)
+        if secondsOverflow { return seconds > 0 ? .max : 0 }
+        let (totalMicros, sumOverflow) = secondsMicros.addingReportingOverflow(microseconds)
+        if sumOverflow { return totalMicros < 0 ? .max : 0 }
+        if totalMicros <= 0 { return 0 }
+        let millis = totalMicros / 1000
+        return millis > Int(UInt32.max) ? .max : UInt32(max(millis, 1))
+    }
+
+    /// 发送超时：与 setReceiveTimeout 同一形态，阻塞 send 在套接字发送缓冲上等满这么久就返回失败
+    ///（POSIX 报 EAGAIN/EWOULDBLOCK，可能先返回已写的一截；Windows 报 WSAETIMEDOUT）。
+    /// 全 0 照样表示不设超时；非 0 时 Windows 以毫秒 DWORD 计，不足 1 毫秒按 1 毫秒算
+    @discardableResult
+    public static func setSendTimeout(_ fd: Int32, seconds: Int, microseconds: Int = 0) -> Bool {
+        #if os(Windows)
+        var milliseconds = windowsTimeoutMilliseconds(seconds: seconds, microseconds: microseconds)
+        return setsockopt(socketHandle(fd), SOL_SOCKET, SO_SNDTIMEO, &milliseconds,
+                          Int32(MemoryLayout<UInt32>.size)) == 0
+        #else
+        var tv = timeval(tv_sec: .init(seconds), tv_usec: .init(microseconds))
+        return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size)) == 0
+        #endif
+    }
+
+    /// 允许发送广播数据报（SO_BROADCAST）。不设它，向广播地址 sendto 会以 EACCES / WSAEACCES 失败。
+    @discardableResult
+    public static func setBroadcast(_ fd: Int32) -> Bool {
+        var one: Int32 = 1
+        #if os(Windows)
+        return setsockopt(socketHandle(fd), SOL_SOCKET, SO_BROADCAST, &one, Int32(MemoryLayout<Int32>.size)) == 0
+        #else
+        return setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, socklen_t(MemoryLayout<Int32>.size)) == 0
+        #endif
+    }
+
+    /// 关闭 Nagle 算法（TCP_NODELAY）：成对发出的小帧（「确认 + 快照」）不该被攒着等确认而延迟。
+    @discardableResult
+    public static func setNoDelay(_ fd: Int32) -> Bool {
+        var one: Int32 = 1
+        #if os(Windows)
+        // TCP_NODELAY = 0x0001（mstcpip.h），按 SDK 头文件的值写字面量
+        return setsockopt(socketHandle(fd), ipprotoTCP, 0x0001, &one, Int32(MemoryLayout<Int32>.size)) == 0
+        #else
+        return setsockopt(fd, ipprotoTCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size)) == 0
         #endif
     }
 
@@ -503,6 +566,24 @@ public enum SocketCompat {
         return named.address
     }
 
+    /// 对端地址（已连接套接字的 getpeername）；未连接、非 IPv4 或读取失败返回 nil。
+    /// 联机练习房间传输层与 NT4 客户端（握手后核验实际连上的对端）共用。
+    public static func peerAddress(_ fd: Int32) -> sockaddr_in? {
+        var addr = sockaddr_in()
+        var length = SocketLength(MemoryLayout<sockaddr_in>.size)
+        let rc = withUnsafeMutablePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa -> Int32 in
+                #if os(Windows)
+                return getpeername(socketHandle(fd), sa, &length)
+                #else
+                return getpeername(fd, sa, &length)
+                #endif
+            }
+        }
+        guard rc == 0, Int(addr.sin_family) == AF_INET else { return nil }
+        return addr
+    }
+
     public static func receive(_ fd: Int32, _ buffer: UnsafeMutableRawPointer, _ count: Int) -> Int {
         #if os(Windows)
         return Int(recv(socketHandle(fd), buffer.assumingMemoryBound(to: CChar.self), Int32(count), 0))
@@ -538,16 +619,22 @@ public enum SocketCompat {
 
     /// 全部发完才返回 true（半包续写；失败即 false，与旧 WebUIServer.send 一致）
     public static func sendAll(_ fd: Int32, _ data: Data) -> Bool {
-        guard !data.isEmpty else { return true }
-        return data.withUnsafeBytes { raw -> Bool in
-            guard let base = raw.baseAddress else { return false }
+        sendAllReportingError(fd, data) == nil
+    }
+
+    /// 与 sendAll 同一套写法，另外带回失败的 errno：nil = 全部发完，非 nil = 写失败 / 短写后续写不出 /
+    /// 发送超时到期（见 setSendTimeout）。errno 在 send 返回之后立刻取，调用方不必再猜 lastError 是谁留下的
+    public static func sendAllReportingError(_ fd: Int32, _ data: Data) -> Int32? {
+        guard !data.isEmpty else { return nil }
+        return data.withUnsafeBytes { raw -> Int32? in
+            guard let base = raw.baseAddress else { return einval }
             var sent = 0
             while sent < raw.count {
                 let n = sendBytes(fd, base.advanced(by: sent), raw.count - sent)
-                guard n > 0 else { return false }
-                sent += n
+                if n > 0 { sent += n; continue }
+                return lastError
             }
-            return true
+            return nil
         }
     }
 
@@ -776,23 +863,6 @@ public enum SocketCompat {
             }
             return true
         }
-    }
-
-    /// getpeername：已连接对端的 IPv4 地址。未连接或不是 IPv4 套接字返回 nil。
-    public static func peerAddress(_ fd: Int32) -> sockaddr_in? {
-        var addr = sockaddr_in()
-        var length = SocketLength(MemoryLayout<sockaddr_in>.size)
-        let rc = withUnsafeMutablePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa -> Int32 in
-                #if os(Windows)
-                return getpeername(socketHandle(fd), sa, &length)
-                #else
-                return getpeername(fd, sa, &length)
-                #endif
-            }
-        }
-        guard rc == 0, Int(addr.sin_family) == AF_INET else { return nil }
-        return addr
     }
 
     private static func elapsedMilliseconds(since start: UInt64) -> Int {
@@ -1203,6 +1273,10 @@ public enum SocketCompat {
     #endif
 
     // MARK: 内部
+
+    /// IPPROTO_TCP 的固定值 6（POSIX 与 WinSDK 头文件一致）。三端都写字面量：Glibc 把它定义为无名的
+    /// C 枚举常量，Swift 导入后的类型不保证能直接传给 Int32 形参。
+    private static let ipprotoTCP: Int32 = 6
 
     #if os(Windows)
     /// Int32 句柄 → SOCKET。-1 必须映射成完整的 INVALID_SOCKET（UINT_PTR 全 1），否则 0xFFFFFFFF

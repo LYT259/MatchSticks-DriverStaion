@@ -44,14 +44,14 @@
          <sparkle:version>X.Y.Z-beta.N</sparkle:version>
          <sparkle:channel>beta</sparkle:channel>
          <pubDate>RFC2822 时间</pubDate>
-         <enclosure url="https://github.com/LYT259/MatchSticks-DS/releases/download/vX.Y.Z-beta.N/MatchSticks-DS-X.Y.Z-beta.N.dmg" …edSignature 与 length 粘这里… type="application/octet-stream"/>
+         <enclosure url="https://github.com/LYT259/MatchSticks-DriverStaion/releases/download/vX.Y.Z-beta.N/MatchSticks-DriverStaion-X.Y.Z-beta.N.dmg" …edSignature 与 length 粘这里… type="application/octet-stream"/>
          <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
        </item>
      </channel>
    </rss>
    ```
    注意：**先传 dmg → 拿到最终 URL → 再生成 appcast → 上传 appcast**（URL 必须与附件一致）。
-   **通道（stable / beta 双渠道，同一个 feed）**：两种通道的客户端读的都是**同一个** `https://github.com/LYT259/MatchSticks-DS/releases/latest/download/appcast.xml`——GitHub 的 `latest` 只指向标记为 Latest 的正式 Release，所以这个地址解析到**当前 Latest Release 上的 `appcast.xml` 附件**；**没有单独的 beta feed 文件**。可见性由条目决定（Sparkle 原生渠道过滤）：不带 `<sparkle:channel>` 的 `<item>` 属 stable 默认渠道，所有客户端可见；带 `<sparkle:channel>beta</sparkle:channel>` 的 `<item>` 只有 beta 通道客户端可见，**stable 客户端永远看不到 beta 条目**。每次 beta / stable 发布如何改这个附件见「五」，授权边界见「五」与「六」。
+   **通道（stable / beta 双渠道，同一个 feed）**：两种通道的客户端读的都是**同一个** `https://github.com/LYT259/MatchSticks-DriverStaion/releases/latest/download/appcast.xml`——GitHub 的 `latest` 只指向标记为 Latest 的正式 Release，所以这个地址解析到**当前 Latest Release 上的 `appcast.xml` 附件**；**没有单独的 beta feed 文件**。可见性由条目决定（Sparkle 原生渠道过滤）：不带 `<sparkle:channel>` 的 `<item>` 属 stable 默认渠道，所有客户端可见；带 `<sparkle:channel>beta</sparkle:channel>` 的 `<item>` 只有 beta 通道客户端可见，**stable 客户端永远看不到 beta 条目**。每次 beta / stable 发布如何改这个附件见「五」，授权边界见「五」与「六」。
 4. **图文安装教程**（正文粘贴 Releases 描述，内容 = `mirror/public/index.html` 的三步 + xattr 兜底 + 本地网络第一嫌疑）
 5. **安装命令**（正文）：
    ```bash
@@ -104,7 +104,7 @@
 
 ### 机制（为什么必须这样发）
 
-- 两种通道客户端的 `SUFeedURL` 完全相同：`https://github.com/LYT259/MatchSticks-DS/releases/latest/download/appcast.xml`（`scripts/build-app.sh` 默认值）。没有第二个 feed URL，没有 beta 专用文件名。
+- 两种通道客户端的 `SUFeedURL` 完全相同：`https://github.com/LYT259/MatchSticks-DriverStaion/releases/latest/download/appcast.xml`（`scripts/build-app.sh` 默认值）。没有第二个 feed URL，没有 beta 专用文件名。
 - GitHub 的 `latest` 只指向**最新的非 pre-release、非草稿** Release，所以 `releases/latest/download/appcast.xml` 就是**当前 Latest stable Release 上的 `appcast.xml` 附件**。beta 条目要被客户端读到，只能放进这个附件。
 - 条目可见性由 Sparkle 渠道过滤决定：不带 `<sparkle:channel>` = 默认渠道，所有客户端可见；`<sparkle:channel>beta</sparkle:channel>` = 仅 beta 通道客户端可见。stable 通道用户**只**能看到 stable 条目；beta 通道用户能看到 stable + beta 两类条目，由 Sparkle 选最高可用版本。
 
@@ -119,12 +119,12 @@
 
 前提（缺一不发，见「六」）：对应功能已合入 `beta`，并已按「二」步骤 1 的同一标准跑过三平台全量验证、三端全部实际通过——**未全绿不得发布**。
 
-1. 构建与签名：`bash scripts/build-app.sh X.Y.Z-beta.N`（版本号带 `-beta.N`）→ `dist/MatchSticks-DS-X.Y.Z-beta.N.dmg` + `SHA256SUMS`。
-2. 创建 **beta Pre-release**：tag `vX.Y.Z-beta.N`，标题 = `MatchSticks Driver Station vX.Y.Z-beta.N`（**标题 = 产品名 + 版本号（= tag）**，2026-11-29 起；不得在标题写改动内容、功能名、Phase、摘要或破折号）；Release 正文写改动内容——按「六」的正文模板：英文在前 + 7 个 `<details>` 语言折叠块 + 平台下载对照表（安装说明与已知问题也放正文）；勾选 **Set as a pre-release**，**不标记为 Latest**（pre-release 不会被 `latest` 选中，仓库首页与 Releases 页顶部仍只突出 Latest）；上传 dmg 与 SHA256SUMS；发布后拿到附件最终 URL（`https://github.com/LYT259/MatchSticks-DS/releases/download/vX.Y.Z-beta.N/MatchSticks-DS-X.Y.Z-beta.N.dmg`）。
+1. 构建与签名：`bash scripts/build-app.sh X.Y.Z-beta.N`（版本号带 `-beta.N`）→ `dist/MatchSticks-DriverStaion-X.Y.Z-beta.N.dmg` + `SHA256SUMS`。
+2. 创建 **beta Pre-release**：tag `vX.Y.Z-beta.N`，标题 = `MatchSticks Driver Station vX.Y.Z-beta.N`（**标题 = 产品名 + 版本号（= tag）**，2026-11-29 起；不得在标题写改动内容、功能名、Phase、摘要或破折号）；Release 正文写改动内容——按「六」的正文模板：英文在前 + 7 个 `<details>` 语言折叠块 + 平台下载对照表（安装说明与已知问题也放正文）；勾选 **Set as a pre-release**，**不标记为 Latest**（pre-release 不会被 `latest` 选中，仓库首页与 Releases 页顶部仍只突出 Latest）；上传 dmg 与 SHA256SUMS；发布后拿到附件最终 URL（`https://github.com/LYT259/MatchSticks-DriverStaion/releases/download/vX.Y.Z-beta.N/MatchSticks-DriverStaion-X.Y.Z-beta.N.dmg`）。
 3. **更新当前 Latest Release 的 `appcast.xml`**（与第 2 步属于**同一次 beta 发布操作**；改动的是已发布正式 Release 的附件，**stable 默认条目原样不动**）：
-   1. **临上传前现拉最新线上文件**，不得复用旧本地快照。先确认当前 Latest 的 tag，再在一个新建空目录执行（例如当前为 `v0.1.0-alpha.8`）：
+   1. **临上传前现拉最新线上文件**，不得复用旧本地快照。先确认当前 Latest 的 tag，再在一个新建空目录执行（例如当前为 `v0.2.0-alpha.1`）：
       ```bash
-      gh release download v0.1.0-alpha.8 -p appcast.xml --dir <新建空目录> --clobber
+      gh release download v0.2.0-alpha.1 -p appcast.xml --dir <新建空目录> --clobber
       ```
       即使本次发布之前已经下载过，也要在这里重新取回。不要把编辑结果或补回的条目放进用于再次现拉的目录。
    2. **stable 第一项以及线上现存全部 `<item>` 必须逐字保留**，包括其他会话刚追加的 beta 条目。新增或补回条目不得重复已有版本；URL、DMG 字节长度与 `sparkle:edSignature` 必须来自对应 Release 的真实附件和本地发布私钥，不能手抄未经校验的值。
@@ -140,6 +140,7 @@
    - **stable 条目放第一个 `<item>`（置顶）**，不带 `<sparkle:channel>`，`<sparkle:version>` = 本次版本，enclosure url = 本次 Release 附件的最终地址；
    - **移除已被本次正式版覆盖的 beta 条目**（版本不高于本次 stable 的全部 `-beta.N` 条目）；
    - 若仍有版本高于本次 stable 的 beta 条目，可以保留，但必须带 `<sparkle:channel>beta</sparkle:channel>`（stable 客户端看不到）；
+   - **版本号必须高于线上现存每一个条目，按 Sparkle 实际比较器算**：Sparkle 2.10.0 的 `SUStandardVersionComparator` 在第一个 `-` 处截断，只比较前面的数值段。2026-12-06 把这段比较器源码单独编译实测：`0.1.0-alpha.9` 与线上全部 16 个 `0.1.0-beta.*` 判为相等，客户端不会把它当成更新。所以 stable 版本号要抬主干数值（当次从 `0.1.0-*` 直接发 `0.2.0-alpha.1`），发版前用同一段比较器确认「本次版本 > 线上每个版本」；
    - 上传为草稿 Release 的附件。
 3. 发布并**标记为 Latest Release**（标题 = 产品名 + 版本号（= tag）；stable Latest 仍需用户批准 stable 链）：`releases/latest/download/appcast.xml` 自动解析到本 Release 的 `appcast.xml`；旧 Latest Release 的附件不动（不改写历史）。
 4. 核对：回读 `releases/latest/download/appcast.xml`——第一个 item = 本次 stable、版本正确、无 channel；全部 beta 条目都带 channel——**stable 客户端永远看不到 beta**。

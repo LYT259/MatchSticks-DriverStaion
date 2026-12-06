@@ -9,7 +9,8 @@
 #   NI / MRC 编解码金样本与往返、msgpack / protobuf-lite、NT4 WebSocket 握手与帧、控制环 / 看门狗 /
 #   E-Stop 锁存 / 安全闩锁、有界 TCP connect 分类、Radio 探测、日志 .dslog/.wpilog 与 .dsrec 录制回放、
 #   手柄识别与映射、练习时序、设置前缀迁移、数据目录迁移、双语表、WebUI 路由与回环 socket、
-#   联机练习房间（协议编解码、房间码、房主权威状态机、多成员内存回环；不绑 socket）、
+#   联机练习房间（协议编解码、房间码、房主权威状态机、多成员内存回环；局域网传输层与房间发现走真实
+#   TCP/UDP 与线程，全部绑 127.0.0.1 的临时端口，不占固定端口）、
 #   AI 专用 CLI Phase 1（权限策略 / 租约 / 输入仲裁 / 审计 / 不可信数据、机器人侧 NT4 客户端、只读本机 IPC、
 #   日志导出与只读 CLI；本机 IPC 走隔离的 Unix 域套接字 / 命名管道，NT4 用回环临时端口）、
 #   SocketCompat 薄层回环往返（Linux 用 poll，Windows 用 Winsock select）。

@@ -40,7 +40,7 @@ Confira o arquivo com o `SHA256SUMS` do mesmo release.
 
 ## Atualizações
 
-O app consulta o GitHub ao abrir e baixa as novas versões em segundo plano. Um botão redondo na barra de ferramentas mostra o progresso; clique de novo ao chegar a 100 % para reiniciar e instalar. Escolha o canal stable ou beta nos Ajustes. Não reinicia enquanto o robô está habilitado, conectado ou com o E-Stop travado.
+O app consulta o GitHub ao abrir e baixa as novas versões em segundo plano. Durante o download, uma pequena pílula azul mostra a porcentagem. Um círculo azul significa que a atualização está pronta; clique uma vez para reiniciar e instalar. Um cadeado aparece enquanto o robô está habilitado, conectado ou com o E-Stop travado. Escolha o canal stable ou beta nos Ajustes. Se houver uma atualização pronta ao sair, ela é instalada no encerramento.
 
 Versões até a v0.1.0-alpha.7 não conseguem verificar a nova assinatura de atualização. Instale manualmente a v0.1.0-beta.20261128.1 ou posterior uma vez; depois disso, as atualizações integradas voltam a funcionar.
 
@@ -49,6 +49,7 @@ Versões até a v0.1.0-alpha.7 não conseguem verificar a nova assinatura de atu
 - Não para competições oficiais.
 - Somente macOS.
 - A colocação em serviço com o robô real segue em andamento; a vibração do controle e o fluxo de câmera do SystemCore aguardam verificação de bancada.
+- As teclas de parada e os bloqueios de habilitação foram verificados apenas por testes automatizados e pelo simulador local. O aviso real de Input Monitoring, as teclas reais em segundo plano e o hardware real do robô ainda não foram testados.
 - As atualizações integradas contra o GitHub real ainda não foram verificadas em um cliente real. Se nada aparecer, baixe o `.dmg`.
 
 ## Privacidade

@@ -453,6 +453,7 @@ runTest("settingsStoreTypeKind", settingsStoreTypeKindTests)
 runTest("socketCompatLoopbackRoundTrip", socketCompatLoopbackRoundTripTests)
 runTest("socketCompatExclusiveBind", socketCompatExclusiveBindTests)
 runTest("socketCompatUDPPortUnreachable", socketCompatUDPPortUnreachableTests)
+runTest("socketCompatTransportOptions", socketCompatTransportOptionTests)
 runTest("socketCompatBoundary", socketCompatBoundaryTests)
 // 联机练习房间协议与房主权威核心（ADR-0017；纯内存回环，不绑 socket、不启动 App、不接触机器人）
 runTest("matchRoomCodecRoundTrip", matchRoomCodecRoundTripTests)
@@ -484,6 +485,25 @@ runTest("matchRoomLoopbackSkippedMatch", matchRoomLoopbackSkippedMatchTests)
 runTest("matchRoomLoopbackHostToken", matchRoomLoopbackHostTokenTests)
 runTest("matchRoomLoopbackForeignRoomCode", matchRoomLoopbackForeignRoomCodeTests)
 runTest("matchRoomLoopbackClockFilter", matchRoomLoopbackClockFilterTests)
+// 第 1 步评审留下的三处纯核心修正，加上传输层重连要用的 linkRestored（纯内存回环）
+runTest("matchRoomLoopbackRejoinRoomIdentity", matchRoomLoopbackRejoinRoomIdentityTests)
+runTest("matchRoomLoopbackNewerMatchSnapshot", matchRoomLoopbackNewerMatchSnapshotTests)
+runTest("matchRoomLoopbackForgedLead", matchRoomLoopbackForgedLeadTests)
+runTest("matchRoomLoopbackLinkRestored", matchRoomLoopbackLinkRestoredTests)
+// 联机练习房间传输层与局域网发现（ADR-0020；真实 socket、真实线程，全部绑 127.0.0.1 + 临时端口 0）
+runTest("matchRoomFrameStream", matchRoomFrameStreamTests)
+runTest("matchRoomTransportBinding", matchRoomTransportBindingTests)
+runTest("matchRoomTransportUnicastIsolation", matchRoomTransportUnicastIsolationTests)
+runTest("matchRoomTransportSourceMapping", matchRoomTransportSourceMappingTests)
+runTest("matchRoomTransportLinkLost", matchRoomTransportLinkLostTests)
+runTest("matchRoomTransportHostileStream", matchRoomTransportHostileStreamTests)
+runTest("matchRoomTransportHostileHost", matchRoomTransportHostileHostTests)
+runTest("matchRoomTransportStartStop", matchRoomTransportStartStopTests)
+runTest("matchRoomTransportEndToEnd", matchRoomTransportEndToEndTests)
+// 局域网发现：报文与网卡筛选是纯函数，应答端与查询端在 127.0.0.1 的临时端口上经真实 UDP 往返
+runTest("matchRoomDiscoveryPacket", matchRoomDiscoveryPacketTests)
+runTest("matchRoomDiscoveryInterfaces", matchRoomDiscoveryInterfacesTests)
+runTest("matchRoomDiscoveryLoopback", matchRoomDiscoveryLoopbackTests)
 // AI 专用 CLI Phase 1（ADR-0022）：纯内核安全引擎、机器人侧 NT4 客户端、受保护本机 IPC、只读 CLI 底座。
 // 租约与仲裁用注入的时钟；NT4 与 IPC 都走真实本机回环（隔离端口 / 隔离目录），不碰固定端口。
 runAllAICoreTests()

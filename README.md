@@ -40,7 +40,7 @@ Check the file against `SHA256SUMS` from the same release.
 
 ## Updates
 
-The app checks GitHub on launch and downloads new versions in the background. A round button in the toolbar shows the progress; click it again when it reaches 100 % to restart and install. Pick the stable or beta channel in Settings. Restarting is blocked while the robot is enabled, connected or the E-Stop is latched.
+The app checks GitHub on launch and downloads new versions in the background. While downloading, a small blue pill shows the percentage. A blue circle means the update is ready; click it once to restart and install. A lock appears while the robot is enabled, connected or the E-Stop is latched. Pick the stable or beta channel in Settings. If an update is ready when you quit, it installs on quit.
 
 Versions up to v0.1.0-alpha.7 cannot verify the new update signature. Install v0.1.0-beta.20261128.1 or later by hand once; after that, in-app updates work again.
 
@@ -49,6 +49,7 @@ Versions up to v0.1.0-alpha.7 cannot verify the new update signature. Install v0
 - Not for official competitions.
 - macOS only.
 - Real-robot bring-up is still in progress; controller rumble and the SystemCore camera stream await bench verification.
+- The stop keys and enable gates were verified by automated tests and the local simulator only. Real Input Monitoring prompts, real background key presses and real robot hardware have not been tested yet.
 - In-app updates against the live GitHub feed have not been verified on a real client yet. If nothing shows up, download the `.dmg`.
 
 ## Privacy
