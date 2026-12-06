@@ -8,6 +8,7 @@
 #   NI / MRC 编解码金样本与往返、msgpack / protobuf-lite、NT4 WebSocket 握手与帧、控制环 / 看门狗 /
 #   E-Stop 锁存 / 安全闩锁、有界 TCP connect 分类、Radio 探测、日志 .dslog/.wpilog 与 .dsrec 录制回放、
 #   手柄识别与映射、练习时序、设置前缀迁移、数据目录迁移、双语表、WebUI 路由与回环 socket、
+#   联机练习房间（协议编解码、房间码、房主权威状态机、多成员内存回环；不绑 socket）、
 #   SocketCompat 薄层回环往返（Linux 用 poll，Windows 用 Winsock select）。
 # 不覆盖：macOS App / SwiftUI / Sparkle / 打包版 E2E（由 test-ui.sh、test-update.sh、test-e2e.sh 承担）。
 #
@@ -122,5 +123,5 @@ else
 fi
 RC=$?
 set -e
-echo "== test-core.sh [$PLATFORM] 退出码 ${RC}（覆盖：DSCore 协议/控制环/安全/日志/映射/迁移/双语/WebUI/SocketCompat；不含 macOS App/UI/E2E）=="
+echo "== test-core.sh [$PLATFORM] 退出码 ${RC}（覆盖：DSCore 协议/控制环/安全/日志/映射/迁移/双语/WebUI/SocketCompat/联机房间；不含 macOS App/UI/E2E）=="
 exit $RC

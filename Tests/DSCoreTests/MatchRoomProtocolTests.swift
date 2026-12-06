@@ -1,0 +1,663 @@
+import Foundation
+import DSCore
+
+// MARK: 联机练习房间协议 v1（ADR-0017）
+//
+// 编解码正常路径、畸形输入容错、快照语义校验与安全边界守卫。
+// 外部输入一律不可信：任何畸形、越界、错版本的字节串都必须得到明确错误，不能崩溃，也不能被「猜」成别的消息。
+
+// MARK: - 夹具
+
+private let roomFixtureID = MatchRoomID(rawValue: 0x0123_4567_89AB_CDEF)
+private let roomFixtureMember = MatchRoomMemberID(rawValue: 2)
+private let roomFixtureToken = MatchRoomResumeToken(rawValue: 0xDEAD_BEEF_0000_0001)
+private let roomFixtureCode = MatchRoomCode("004207")!
+
+private func roomFixtureSchedule() -> MatchRoomSchedule {
+    MatchRoomSchedule(autoSeconds: 20, transitionSeconds: 3, teleopSeconds: 135)
+}
+
+private func roomFixtureMembers() -> [MatchRoomMemberInfo] {
+    [
+        MatchRoomMemberInfo(id: .host, name: "DS H", station: .red1, isHost: true, isReady: false),
+        MatchRoomMemberInfo(id: MatchRoomMemberID(rawValue: 2), name: "DS A", station: .blue1, isHost: false,
+                            isReady: true, editGrants: [.auto, .transition]),
+        MatchRoomMemberInfo(id: MatchRoomMemberID(rawValue: 3), name: "DS 零", station: .red3, isHost: false,
+                            isReady: false, isConnected: false),
+    ]
+}
+
+private func roomFixtureMatch() -> MatchRoomMatch {
+    MatchRoomMatch(id: MatchRoomMatchID(rawValue: 4), startAtMs: 52_000, participants: [
+        MatchRoomParticipant(id: .host, name: "DS H", station: .red1),
+        MatchRoomParticipant(id: roomFixtureMember, name: "DS A", station: .blue1),
+    ])
+}
+
+private func roomFixtureSnapshot(_ state: MatchRoomRoomState) -> MatchRoomSnapshot {
+    MatchRoomSnapshot(roomCode: roomFixtureCode, state: state, schedule: roomFixtureSchedule(),
+                      members: roomFixtureMembers())
+}
+
+private func roomFixtureHeader(revision: UInt64 = 9, hostNowMs: UInt64 = 50_000,
+                               audience: MatchRoomAudience = .broadcast,
+                               roomID: MatchRoomID = roomFixtureID) -> MatchRoomEventHeader {
+    MatchRoomEventHeader(roomID: roomID, revision: revision, hostNowMs: hostNowMs, audience: audience)
+}
+
+private func roomFrameData(_ message: MatchRoomMessage) -> Data {
+    (try? MatchRoomFrame.encode(message)) ?? Data()
+}
+
+/// 去掉帧头与 CRC，只留负载。
+private func roomPayloadBytes(_ message: MatchRoomMessage) -> [UInt8] {
+    Array(roomFrameData(message).dropFirst(10).dropLast(4))
+}
+
+/// 不经 isWellFormed 门禁，直接拼一帧（CRC 正确），用来构造字段不合法的输入。
+private func roomRawFrame(kind: UInt8, type: UInt8, payload: [UInt8], flags: UInt8 = 0,
+                          version: UInt8 = MatchRoomProtocol.version) -> Data {
+    var data = Data([0x4D, 0x53, 0x52, 0x4D, version, kind, type, flags,
+                     UInt8(payload.count >> 8), UInt8(payload.count & 0xFF)])
+    data.append(contentsOf: payload)
+    var crc = CRC32C.checksum(data)
+    var trailer: [UInt8] = []
+    for _ in 0..<4 {
+        trailer.insert(UInt8(crc & 0xFF), at: 0)
+        crc >>= 8
+    }
+    data.append(contentsOf: trailer)
+    return data
+}
+
+/// 取一条真实消息的负载，改掉若干字节后重新拼帧。
+private func roomPatchedFrame(_ message: MatchRoomMessage, _ patch: (inout [UInt8]) -> Void) -> Data {
+    let full = [UInt8](roomFrameData(message))
+    var payload = Array(full[10 ..< full.count - 4])
+    patch(&payload)
+    return roomRawFrame(kind: full[5], type: full[6], payload: payload)
+}
+
+private func roomExpect(_ data: Data, _ error: MatchRoomDecodeError, _ label: String) {
+    switch MatchRoomFrame.decode(data) {
+    case .failure(let actual):
+        check(actual == error, "\(label) — expected \(error), got \(actual)")
+    case .success(let message):
+        check(false, "\(label) — expected \(error), but decoded as \(message)")
+    }
+}
+
+private func roomExpectSuccess(_ data: Data, _ message: MatchRoomMessage, _ label: String) {
+    check(MatchRoomFrame.decode(data) == .success(message), label)
+}
+
+private func roomExpectFailure(_ data: Data, _ label: String) {
+    if case .success(let message) = MatchRoomFrame.decode(data) {
+        check(false, "\(label) — must not decode, but produced \(message)")
+    } else {
+        check(true, label)
+    }
+}
+
+// MARK: - 正常路径
+
+func matchRoomCodecRoundTripTests() {
+    let room = roomFixtureID
+    let me = roomFixtureMember
+    let token = roomFixtureToken
+    let code = roomFixtureCode
+
+    let commands: [MatchRoomCommand] = [
+        .createRoom(requestID: 1, hostName: "DS H"),
+        .joinRoom(requestID: 1, roomCode: code, name: "DS A", resumeToken: token),
+        .rejoinRoom(requestID: 2, roomCode: code, resumeToken: token),
+        .leaveRoom(roomID: room, memberID: me, requestID: 3),
+        .setReady(roomID: room, memberID: me, requestID: 4, ready: true),
+        .setReady(roomID: room, memberID: me, requestID: 5, ready: false),
+        .assignStation(roomID: room, memberID: .host, requestID: 6, target: me, station: .blue3),
+        .setEditGrant(roomID: room, memberID: .host, requestID: 7, target: me, phase: .teleop, allowed: true),
+        .setEditGrant(roomID: room, memberID: .host, requestID: 8, target: me, phase: .auto, allowed: false),
+        .setDuration(roomID: room, memberID: me, requestID: 9, phase: .auto, seconds: 1),
+        .setDuration(roomID: room, memberID: me, requestID: 10, phase: .transition, seconds: 999),
+        .startMatch(roomID: room, memberID: .host, requestID: 11),
+        .abortMatch(roomID: room, memberID: .host, requestID: 12),
+        .returnToLobby(roomID: room, memberID: .host, requestID: 13),
+        .closeRoom(roomID: room, memberID: .host, requestID: 14),
+        .heartbeat(roomID: room, memberID: me),
+    ]
+    check(Set(commands.map { roomFrameData(.command($0))[6] }).count == 13,
+          "every one of the 13 command types has its own type code")
+
+    var events: [MatchRoomEvent] = [
+        .joined(header: roomFixtureHeader(audience: .sender), memberID: me, resumeToken: token, requestID: 1,
+                snapshot: roomFixtureSnapshot(.lobby)),
+        .snapshot(header: roomFixtureHeader(), value: roomFixtureSnapshot(.lobby)),
+        .snapshot(header: roomFixtureHeader(), value: roomFixtureSnapshot(.armed(roomFixtureMatch()))),
+        .snapshot(header: roomFixtureHeader(), value: roomFixtureSnapshot(.running(roomFixtureMatch()))),
+        .snapshot(header: roomFixtureHeader(), value: roomFixtureSnapshot(.finished(roomFixtureMatch(), endReason: .completed))),
+        .snapshot(header: roomFixtureHeader(), value: roomFixtureSnapshot(.finished(roomFixtureMatch(), endReason: .abortedByHost))),
+        .matchStarted(header: roomFixtureHeader(), match: roomFixtureMatch(), schedule: roomFixtureSchedule()),
+        .matchEnded(header: roomFixtureHeader(), matchID: roomFixtureMatch().id, reason: .completed),
+        .matchEnded(header: roomFixtureHeader(), matchID: roomFixtureMatch().id, reason: .abortedByHost),
+        .roomClosed(header: roomFixtureHeader(), reason: .closedByHost),
+        // 房主没有开放房间时的拒绝：roomID 为 0 是唯一允许的例外；回给入房发送者的拒绝还没有成员身份
+        .rejected(header: roomFixtureHeader(audience: .sender, roomID: MatchRoomID(rawValue: 0)),
+                  memberID: MatchRoomMemberID(rawValue: 0), requestID: 1, reason: .notHosting),
+    ]
+    for (index, reason) in MatchRoomRejectReason.allCases.enumerated() {
+        events.append(.rejected(header: roomFixtureHeader(audience: .sender), memberID: me, requestID: 3, reason: reason))
+        check(reason.rawValue == UInt8(index), "reject reason raw values stay stable in declaration order")
+    }
+    check(Set(events.map { roomFrameData(.event($0))[6] }).count == 6, "every event has its own type code")
+
+    for command in commands {
+        let frame = roomFrameData(.command(command))
+        check(!frame.isEmpty, "command \(frame[6]) encodes")
+        check(MatchRoomFrame.decode(frame) == .success(.command(command)), "command \(frame[6]) round trip")
+        check(MatchRoomFrame.decode(frame + Data([0])) == .failure(.trailingBytes),
+              "command \(frame[6]) rejects one trailing byte")
+    }
+    for event in events {
+        let frame = roomFrameData(.event(event))
+        check(!frame.isEmpty, "event \(frame[6]) encodes")
+        check(MatchRoomFrame.decode(frame) == .success(.event(event)), "event \(frame[6]) round trip")
+        check(frame == roomFrameData(.event(event)), "event \(frame[6]) encodes deterministically")
+    }
+
+    // 帧布局金样本：魔数、版本、方向、类型、保留位、负载长度
+    let heartbeat = [UInt8](roomFrameData(.command(.heartbeat(roomID: room, memberID: me))))
+    check(Array(heartbeat[0..<10]) == [0x4D, 0x53, 0x52, 0x4D, 0x01, 0x00, 0x0D, 0x00, 0x00, 0x0C],
+          "frame header golden bytes (magic, version, kind, type, reserved, length)")
+    check(heartbeat.count == 26, "heartbeat frame is 10 header + 12 payload + 4 CRC")
+
+    // 满员 6 人的进行中快照是最大的合法帧
+    var full = roomFixtureSnapshot(.running(roomFixtureMatch()))
+    full.members = (1...6).map { index in
+        MatchRoomMemberInfo(id: MatchRoomMemberID(rawValue: UInt32(index)), name: "DS \(index)",
+                            station: AllianceStation.allCases[index - 1], isHost: index == 1, isReady: false)
+    }
+    full.state = .running(MatchRoomMatch(id: roomFixtureMatch().id, startAtMs: 52_000,
+                                         participants: full.members.map { MatchRoomParticipant(id: $0.id, name: $0.name, station: $0.station) }))
+    let fullFrame = roomFrameData(.event(.snapshot(header: roomFixtureHeader(), value: full)))
+    check(fullFrame.count < 512 && fullFrame.count <= MatchRoomProtocol.maxFrameSize,
+          "a full six-member running snapshot stays far below the frame limit (\(fullFrame.count) bytes)")
+    check(MatchRoomFrame.decode(fullFrame) == .success(.event(.snapshot(header: roomFixtureHeader(), value: full))),
+          "full six-member running snapshot round trip")
+
+    // 前导零与非 ASCII 名字在线上原样保留
+    let leadingZero = MatchRoomCommand.joinRoom(requestID: 1, roomCode: roomFixtureCode, name: "DS 零",
+                                                resumeToken: token)
+    check(MatchRoomFrame.decode(roomFrameData(.command(leadingZero))) == .success(.command(leadingZero)),
+          "leading-zero room code and non-ASCII name survive the wire")
+
+    // 本机发出的不合法消息在编码处就被挡下，不会上线
+    let malformed: [MatchRoomMessage] = [
+        .command(.joinRoom(requestID: 1, roomCode: roomFixtureCode, name: "", resumeToken: token)),
+        .command(.joinRoom(requestID: 1, roomCode: roomFixtureCode, name: "DS A", resumeToken: MatchRoomResumeToken(rawValue: 0))),
+        .command(.setDuration(roomID: room, memberID: me, requestID: 1, phase: .auto, seconds: 0)),
+        .command(.setDuration(roomID: room, memberID: me, requestID: 1, phase: .auto, seconds: 1000)),
+        .command(.heartbeat(roomID: MatchRoomID(rawValue: 0), memberID: me)),
+        .event(.snapshot(header: roomFixtureHeader(), value: MatchRoomSnapshot(
+            roomCode: roomFixtureCode, state: .lobby, schedule: roomFixtureSchedule(), members: []))),
+        .event(.snapshot(header: roomFixtureHeader(roomID: MatchRoomID(rawValue: 0)), value: roomFixtureSnapshot(.lobby))),
+    ]
+    for message in malformed {
+        do {
+            _ = try MatchRoomFrame.encode(message)
+            check(false, "malformed message must refuse to encode: \(message)")
+        } catch let error as MatchRoomEncodeError {
+            check(error == .malformed, "malformed message reports .malformed")
+        } catch {
+            check(false, "unexpected encode error \(error)")
+        }
+    }
+}
+
+// MARK: - 畸形输入
+
+func matchRoomCodecMalformedInputTests() {
+    let code = roomFixtureCode
+    let token = roomFixtureToken
+    let me = roomFixtureMember
+    let lobby = roomFixtureSnapshot(.lobby)
+    let snapshotFrame = roomFrameData(.event(.snapshot(header: roomFixtureHeader(), value: lobby)))
+
+    // 空串、太短、不是房间帧
+    roomExpect(Data(), .truncated, "empty input")
+    roomExpect(Data([0x00]), .truncated, "one byte")
+    roomExpect(Data(repeating: 0xFF, count: 64), .notARoomFrame, "64 bytes of 0xFF")
+    roomExpect(Data(repeating: 0x00, count: 1024), .notARoomFrame, "1 KiB of zeros")
+    var wrongMagic = snapshotFrame
+    wrongMagic[0] = 0x4E
+    roomExpect(wrongMagic, .notARoomFrame, "wrong magic")
+
+    // 版本在 CRC 之前判定：版本字节不同就报版本不支持，而不是校验和错误
+    var futureVersion = snapshotFrame
+    futureVersion[4] = 2
+    roomExpect(futureVersion, .unsupportedVersion(2), "version 2")
+    futureVersion[4] = 0
+    roomExpect(futureVersion, .unsupportedVersion(0), "version 0")
+    futureVersion[4] = 255
+    roomExpect(futureVersion, .unsupportedVersion(255), "version 255")
+
+    // 负载上限：帧头声明的长度超限时直接拒绝
+    var oversized = snapshotFrame
+    oversized[8] = 0xFF
+    oversized[9] = 0xFF
+    roomExpect(oversized, .tooLarge(declaredPayload: 65_535), "declared 64 KiB payload")
+    oversized[8] = UInt8(MatchRoomProtocol.maxPayloadSize >> 8)
+    oversized[9] = UInt8((MatchRoomProtocol.maxPayloadSize + 1) & 0xFF)
+    roomExpect(oversized, .tooLarge(declaredPayload: MatchRoomProtocol.maxPayloadSize + 1), "declared one byte over limit")
+
+    // 截断、多余字节、损坏
+    roomExpect(snapshotFrame.dropLast(), .truncated, "one byte short")
+    roomExpect(snapshotFrame.prefix(13), .truncated, "header plus three CRC bytes")
+    roomExpect(snapshotFrame + Data([0x00]), .trailingBytes, "one trailing byte")
+    // 远超任何合法帧长度的缓冲区：不必读完整段就能判定
+    roomExpect(snapshotFrame + Data(repeating: 0x00, count: 1 << 20), .trailingBytes, "a valid frame inside a 1 MiB buffer")
+    roomExpect(Data(repeating: 0x5A, count: 1 << 20), .notARoomFrame, "1 MiB of junk")
+    var flipped = snapshotFrame
+    flipped[flipped.count - 5] ^= 0x01
+    roomExpect(flipped, .checksumMismatch, "one flipped payload bit")
+    flipped = snapshotFrame
+    flipped[flipped.count - 1] ^= 0x80
+    roomExpect(flipped, .checksumMismatch, "one flipped CRC bit")
+
+    // 保留位与方向
+    let heartbeat = MatchRoomMessage.command(.heartbeat(roomID: roomFixtureID, memberID: me))
+    roomExpectSuccess(roomPatchedFrame(heartbeat) { _ in }, heartbeat, "rebuilding a frame with a correct CRC still decodes")
+    var reserved = roomFrameData(heartbeat)
+    reserved[7] = 0x01
+    roomExpect(reserved, .checksumMismatch, "reserved bit without re-signing is caught by the CRC first")
+    reserved[7] = 0x80
+    roomResign(&reserved)
+    roomExpect(reserved, .reservedBitsSet, "reserved bits set (CRC valid)")
+
+    let setReady = MatchRoomMessage.command(.setReady(roomID: roomFixtureID, memberID: me, requestID: 4, ready: true))
+    let roomClosed = MatchRoomMessage.event(.roomClosed(header: roomFixtureHeader(), reason: .closedByHost))
+    roomExpect(roomRawFrame(kind: 2, type: 5, payload: roomPayloadBytes(setReady)), .invalidField("kind"), "unknown kind")
+    roomExpect(roomRawFrame(kind: 0, type: 99, payload: roomPayloadBytes(setReady)), .unknownMessageType(kind: 0, type: 99),
+               "unknown command type")
+    roomExpect(roomRawFrame(kind: 1, type: 0, payload: roomPayloadBytes(roomClosed)), .unknownMessageType(kind: 1, type: 0),
+               "event type 0 is never valid")
+    roomExpect(roomRawFrame(kind: 1, type: 7, payload: roomPayloadBytes(roomClosed)), .unknownMessageType(kind: 1, type: 7),
+               "unknown event type")
+
+    // 字段取值。命令信封：roomID 0–7、memberID 8–11、requestID 12–15，其后是各自的字段。
+    roomExpect(roomPatchedFrame(setReady) { $0[16] = 2 }, .invalidField("ready"), "bool encoded as 2")
+    let assign = MatchRoomMessage.command(.assignStation(roomID: roomFixtureID, memberID: .host, requestID: 6, target: me, station: .blue3))
+    roomExpect(roomPatchedFrame(assign) { $0[20] = 6 }, .invalidField("station"), "station raw value 6")
+    roomExpect(roomPatchedFrame(assign) { $0[20] = 255 }, .invalidField("station"), "station raw value 255")
+    let duration = MatchRoomMessage.command(.setDuration(roomID: roomFixtureID, memberID: me, requestID: 9, phase: .auto, seconds: 20))
+    roomExpect(roomPatchedFrame(duration) { $0[16] = 3 }, .invalidField("phase"), "phase raw value 3")
+    roomExpect(roomPatchedFrame(duration) { $0[17] = 0; $0[18] = 0 }, .invalidField("seconds"), "duration 0 seconds")
+    roomExpect(roomPatchedFrame(duration) { $0[17] = 0x03; $0[18] = 0xE8 }, .invalidField("seconds"), "duration 1000 seconds")
+    roomExpect(roomPatchedFrame(duration) { $0[17] = 0xFF; $0[18] = 0xFF }, .invalidField("seconds"), "duration 65535 seconds")
+    roomExpectSuccess(roomPatchedFrame(duration) { $0[17] = 0; $0[18] = 1 },
+                      .command(.setDuration(roomID: roomFixtureID, memberID: me, requestID: 9, phase: .auto, seconds: 1)),
+                      "duration 1 second is accepted")
+    roomExpectSuccess(roomPatchedFrame(duration) { $0[17] = 0x03; $0[18] = 0xE7 },
+                      .command(.setDuration(roomID: roomFixtureID, memberID: me, requestID: 9, phase: .auto, seconds: 999)),
+                      "duration 999 seconds is accepted")
+
+    // joinRoom：requestID 0–3、roomCode 4–9、名字长度 10、"DS A" 11–14、凭证 15–22
+    let join = MatchRoomMessage.command(.joinRoom(requestID: 1, roomCode: code, name: "DS A", resumeToken: token))
+    roomExpect(roomPatchedFrame(join) { $0[10] = 0 }, .invalidField("name"), "empty name")
+    roomExpect(roomPatchedFrame(join) { $0[10] = 33 }, .invalidField("name"), "33-byte name length")
+    roomExpect(roomPatchedFrame(join) { $0[11] = 0xFF }, .invalidField("name"), "invalid UTF-8 in name")
+    roomExpect(roomPatchedFrame(join) { $0[11] = 0xC0; $0[12] = 0x80 }, .invalidField("name"), "overlong UTF-8 encoding in name")
+    roomExpect(roomPatchedFrame(join) { $0[11] = 0x0A }, .invalidField("name"), "newline in name")
+    roomExpect(roomPatchedFrame(join) { $0[11] = 0x20; $0[12] = 0x53; $0[13] = 0x20 }, .invalidField("name"), "leading and trailing whitespace in name")
+    roomExpect(roomPatchedFrame(join) { for i in 15...22 { $0[i] = 0 } }, .invalidField("resumeToken"), "zero resume token")
+    roomExpect(roomPatchedFrame(join) { $0[9] = 0x61 }, .invalidField("roomCode"), "room code with a letter")
+    let fullWidth = Array("１２３４５６".utf8)
+    var fullWidthPayload = roomPayloadBytes(join)
+    for i in 0..<6 { fullWidthPayload[4 + i] = fullWidth[i] }
+    roomExpect(roomRawFrame(kind: 0, type: 2, payload: fullWidthPayload), .invalidField("roomCode"), "full-width digits in room code")
+
+    roomExpect(roomPatchedFrame(heartbeat) { for i in 0..<8 { $0[i] = 0 } }, .invalidField("roomID"), "zero room ID in a command")
+    roomExpect(roomPatchedFrame(heartbeat) { for i in 8..<12 { $0[i] = 0 } }, .invalidField("memberID"), "zero member ID in a command")
+    roomExpect(roomPatchedFrame(setReady) { for i in 12..<16 { $0[i] = 0 } }, .invalidField("requestID"), "zero request ID")
+    let grant = MatchRoomMessage.command(.setEditGrant(roomID: roomFixtureID, memberID: .host, requestID: 7, target: me, phase: .teleop, allowed: true))
+    roomExpect(roomPatchedFrame(grant) { for i in 16..<20 { $0[i] = 0 } }, .invalidField("target"), "zero target member ID")
+    roomExpect(roomPatchedFrame(grant) { $0[20] = 7 }, .invalidField("phase"), "grant for phase raw value 7")
+    roomExpect(roomPatchedFrame(grant) { $0[21] = 5 }, .invalidField("allowed"), "allowed encoded as 5")
+
+    // 事件头：roomID 0–7、revision 8–15、hostNowMs 16–23、audience 24；其后是各自字段
+    let closed = MatchRoomMessage.event(.roomClosed(header: roomFixtureHeader(), reason: .closedByHost))
+    roomExpect(roomPatchedFrame(closed) { $0[24] = 1 }, .invalidField("audience"), "audience raw value 1 is reserved")
+    roomExpect(roomPatchedFrame(closed) { $0[24] = 255 }, .invalidField("audience"), "audience raw value 255")
+    roomExpect(roomPatchedFrame(closed) { $0[25] = 1 }, .invalidField("reason"), "unknown close reason")
+    roomExpect(roomPatchedFrame(closed) { for i in 0..<8 { $0[i] = 0 } }, .invalidField("message"), "roomClosed without a room")
+    let ended = MatchRoomMessage.event(.matchEnded(header: roomFixtureHeader(), matchID: roomFixtureMatch().id, reason: .completed))
+    roomExpect(roomPatchedFrame(ended) { $0[29] = 9 }, .invalidField("reason"), "unknown match end reason")
+    roomExpect(roomPatchedFrame(ended) { for i in 25..<29 { $0[i] = 0 } }, .invalidField("matchID"), "zero match ID")
+    // 拒绝帧：事件头之后是 memberID 25–28（入房 / 重连的发送者为 0）、requestID 29–32、reason 33
+    let rejected = MatchRoomMessage.event(.rejected(header: roomFixtureHeader(audience: .sender), memberID: me,
+                                                    requestID: 3, reason: .roomFull))
+    roomExpect(roomPatchedFrame(rejected) { $0[33] = 0xFF }, .invalidField("reason"), "unknown reject reason")
+    roomExpect(roomPatchedFrame(rejected) { for i in 29..<33 { $0[i] = 0 } }, .invalidField("requestID"), "rejection without a request ID")
+    roomExpectSuccess(roomPatchedFrame(rejected) { for i in 25..<29 { $0[i] = 0 } },
+                      .event(.rejected(header: roomFixtureHeader(audience: .sender), memberID: MatchRoomMemberID(rawValue: 0),
+                                       requestID: 3, reason: .roomFull)),
+                      "a rejection addressed to a sender that has no member identity yet")
+    let joined = MatchRoomMessage.event(.joined(header: roomFixtureHeader(audience: .sender), memberID: me, resumeToken: token,
+                                                requestID: 1, snapshot: lobby))
+    roomExpect(roomPatchedFrame(joined) { for i in 25..<29 { $0[i] = 0 } }, .invalidField("memberID"), "joined with zero member ID")
+    roomExpect(roomPatchedFrame(joined) { for i in 29..<37 { $0[i] = 0 } }, .invalidField("resumeToken"), "joined with zero token")
+    roomExpect(roomPatchedFrame(joined) { for i in 37..<41 { $0[i] = 0 } }, .invalidField("requestID"), "joined with zero request ID")
+
+    // 快照：事件头 25 字节之后是 roomCode 25–30、state 31、时间表 32–37、人数 38、成员从 39 起。
+    // 成员 0 = id(4) + "DS H"(5) + 站位/房主/Ready/授权/在线(5) = 14 字节；成员 1 从 53 起，成员 2 从 67 起。
+    let snapshotMessage = MatchRoomMessage.event(.snapshot(header: roomFixtureHeader(), value: lobby))
+    roomExpect(roomPatchedFrame(snapshotMessage) { $0[31] = 9 }, .invalidField("state"), "unknown room state")
+    roomExpect(roomPatchedFrame(snapshotMessage) { $0[32] = 0; $0[33] = 0 }, .invalidField("schedule"), "snapshot with a 0-second phase")
+    roomExpect(roomPatchedFrame(snapshotMessage) { $0[38] = 7 }, .invalidField("members"), "snapshot claiming seven members")
+    roomExpect(roomPatchedFrame(snapshotMessage) { $0[65] = 0x08 }, .invalidField("members[1].editGrants"),
+               "edit grant bits outside the three phases")
+    roomExpect(roomPatchedFrame(snapshotMessage) { $0[66] = 2 }, .invalidField("members[1].isConnected"),
+               "member connection flag encoded as 2")
+    roomExpect(roomPatchedFrame(snapshotMessage) { $0[63] = 1 }, .invalidField("snapshot"), "two hosts in one snapshot")
+    roomExpect(roomPatchedFrame(snapshotMessage) { $0[62] = 0 }, .invalidField("snapshot"), "two members on Red 1")
+    roomExpect(roomPatchedFrame(snapshotMessage) { $0[80] = 1 }, .invalidField("snapshot"), "disconnected member marked Ready")
+    roomExpect(roomPatchedFrame(snapshotMessage) { for i in 53..<57 { $0[i] = 1 } }, .invalidField("snapshot"), "duplicate member IDs")
+    roomExpect(roomPatchedFrame(snapshotMessage) { $0[57] = 33 }, .invalidField("members[1].name"), "member name length beyond the limit")
+    check(roomPayloadBytes(snapshotMessage).count == 83, "snapshot payload layout matches the offsets this test patches")
+
+    // 开赛帧：局次 25–28、开赛时刻 29–36、人数 37、参赛者从 38 起（id 4 + 名字 5 + 站位 1 = 10 字节一个）
+    let started = MatchRoomMessage.event(.matchStarted(header: roomFixtureHeader(), match: roomFixtureMatch(), schedule: roomFixtureSchedule()))
+    roomExpect(roomPatchedFrame(started) { for i in 38..<42 { $0[i] = 5 } }, .invalidField("match"),
+               "matchStarted whose participant list has no host")
+    roomExpect(roomPatchedFrame(started) { for i in 38..<42 { $0[i] = 0 } }, .invalidField("match.participants[0].id"),
+               "zero participant ID")
+    roomExpect(roomPatchedFrame(started) { $0[37] = 7 }, .invalidField("match.participants"),
+               "seven participants in a matchStarted frame")
+    roomExpect(roomPatchedFrame(started) { $0[43] = 0xFF }, .invalidField("match.participants[0].name"),
+               "invalid UTF-8 in a participant name")
+
+    // 截断与多余字节（CRC 正确，所以全靠逐字段的边界检查）
+    for command in [setReady, assign, grant, duration, join] {
+        let payload = roomPayloadBytes(command)
+        let kind = [UInt8](roomFrameData(command))[5], type = [UInt8](roomFrameData(command))[6]
+        for cut in 1...payload.count {
+            roomExpect(roomRawFrame(kind: kind, type: type, payload: Array(payload.dropLast(cut))), .truncated,
+                       "command type \(type) truncated by \(cut) byte(s)")
+        }
+        roomExpect(roomRawFrame(kind: kind, type: type, payload: payload + [0x00]), .trailingBytes,
+                   "command type \(type) with one extra payload byte")
+    }
+    for message in [MatchRoomMessage.event(.snapshot(header: roomFixtureHeader(), value: lobby)), started, joined] {
+        let payload = roomPayloadBytes(message)
+        let type = [UInt8](roomFrameData(message))[6]
+        for cut in stride(from: 1, through: payload.count, by: 7) {
+            roomExpect(roomRawFrame(kind: 1, type: type, payload: Array(payload.dropLast(cut))), .truncated,
+                       "event type \(type) truncated by \(cut) byte(s)")
+        }
+        roomExpect(roomRawFrame(kind: 1, type: type, payload: payload + [0x00]), .trailingBytes,
+                   "event type \(type) with one extra payload byte")
+    }
+
+    // 任意前缀都不能解出消息；任意单比特翻转都会被 CRC 抓住
+    for length in 0..<snapshotFrame.count {
+        roomExpectFailure(Data(snapshotFrame.prefix(length)), "prefix of length \(length)")
+    }
+    for byte in 0..<snapshotFrame.count {
+        for bit in 0..<8 {
+            var corrupted = snapshotFrame
+            corrupted[byte] ^= UInt8(1 << bit)
+            roomExpectFailure(corrupted, "bit \(bit) of byte \(byte) flipped")
+        }
+    }
+
+    // 种子固定的随机字节串：不崩溃，全部报错
+    var generator = MatchRoomSeededGenerator(seed: 0x5EED_1234)
+    var decodedSomething = false
+    for _ in 0..<3000 {
+        let length = Int(generator.next() % 48)
+        let bytes = (0..<length).map { _ in UInt8(truncatingIfNeeded: generator.next()) }
+        if case .success = MatchRoomFrame.decode(Data(bytes)) { decodedSomething = true }
+    }
+    check(!decodedSomething, "3000 seeded random byte strings never decode into a room message")
+}
+
+private func roomResign(_ data: inout Data) {
+    let crc = CRC32C.checksum(data.prefix(data.count - 4))
+    var trailer: [UInt8] = []
+    var value = crc
+    for _ in 0..<4 {
+        trailer.insert(UInt8(value & 0xFF), at: 0)
+        value >>= 8
+    }
+    data.replaceSubrange((data.count - 4)..<data.count, with: trailer)
+}
+
+// MARK: - 快照与命令的语义校验
+
+func matchRoomSnapshotValidationTests() {
+    let code = roomFixtureCode
+    let me = roomFixtureMember
+    let third = MatchRoomMemberID(rawValue: 3)
+
+    check(roomFixtureSnapshot(.lobby).isValid, "lobby snapshot is consistent")
+    check(roomFixtureSnapshot(.armed(roomFixtureMatch())).isValid, "armed snapshot is consistent")
+    check(roomFixtureSnapshot(.running(roomFixtureMatch())).isValid, "running snapshot is consistent")
+    check(roomFixtureSnapshot(.finished(roomFixtureMatch(), endReason: .completed)).isValid, "finished snapshot is consistent")
+
+    func inconsistent(_ label: String, _ mutate: (inout MatchRoomSnapshot) -> Void) {
+        var snapshot = roomFixtureSnapshot(.running(roomFixtureMatch()))
+        mutate(&snapshot)
+        check(!snapshot.isValid, "inconsistent snapshot is rejected: \(label)")
+    }
+    inconsistent("duplicate stations") { $0.members[1].station = .red1 }
+    inconsistent("two hosts") { $0.members[1].isHost = true }
+    inconsistent("host is not first") { $0.members.swapAt(0, 1) }
+    inconsistent("disconnected member marked Ready") { $0.members[2].isReady = true }
+    inconsistent("member order is not by ID") {
+        $0.members[0] = MatchRoomMemberInfo(id: MatchRoomMemberID(rawValue: 9), name: "DS X", station: .blue2,
+                                            isHost: false, isReady: false)
+        $0.members[1].isHost = true
+    }
+    inconsistent("empty roster") { $0.members = [] }
+    inconsistent("seven members") {
+        $0.members = (1...7).map {
+            MatchRoomMemberInfo(id: MatchRoomMemberID(rawValue: UInt32($0)), name: "DS \($0)", station: .red1,
+                                isHost: $0 == 1, isReady: false)
+        }
+    }
+    inconsistent("blank member name") { $0.members[1].name = " " }
+    inconsistent("member name with a newline") { $0.members[1].name = "DS\nA" }
+    inconsistent("zero-second phase") { $0.schedule.autoSeconds = 0 }
+    inconsistent("1000-second phase") { $0.schedule.teleopSeconds = 1000 }
+    inconsistent("participant missing from the roster") {
+        $0.state = .running(MatchRoomMatch(id: roomFixtureMatch().id, startAtMs: 52_000, participants: [
+            MatchRoomParticipant(id: .host, name: "DS H", station: .red1),
+            MatchRoomParticipant(id: MatchRoomMemberID(rawValue: 9), name: "DS X", station: .blue1),
+        ]))
+    }
+    inconsistent("participant is disconnected") {
+        $0.state = .running(MatchRoomMatch(id: roomFixtureMatch().id, startAtMs: 52_000, participants: [
+            MatchRoomParticipant(id: .host, name: "DS H", station: .red1),
+            MatchRoomParticipant(id: third, name: "DS 零", station: .red3),
+        ]))
+    }
+    inconsistent("participant name differs from the roster") {
+        $0.state = .running(MatchRoomMatch(id: roomFixtureMatch().id, startAtMs: 52_000, participants: [
+            MatchRoomParticipant(id: .host, name: "DS H", station: .red1),
+            MatchRoomParticipant(id: me, name: "DS B", station: .blue1),
+        ]))
+    }
+    inconsistent("participant station differs from the roster") {
+        $0.state = .running(MatchRoomMatch(id: roomFixtureMatch().id, startAtMs: 52_000, participants: [
+            MatchRoomParticipant(id: .host, name: "DS H", station: .red1),
+            MatchRoomParticipant(id: me, name: "DS A", station: .blue3),
+        ]))
+    }
+    inconsistent("match without the host") {
+        $0.state = .running(MatchRoomMatch(id: roomFixtureMatch().id, startAtMs: 52_000, participants: [
+            MatchRoomParticipant(id: me, name: "DS A", station: .blue1),
+        ]))
+    }
+    inconsistent("participants out of order") {
+        $0.state = .running(MatchRoomMatch(id: roomFixtureMatch().id, startAtMs: 52_000, participants: [
+            MatchRoomParticipant(id: me, name: "DS A", station: .blue1),
+            MatchRoomParticipant(id: .host, name: "DS H", station: .red1),
+        ]))
+    }
+    inconsistent("duplicate participants") {
+        $0.state = .running(MatchRoomMatch(id: roomFixtureMatch().id, startAtMs: 52_000, participants: [
+            MatchRoomParticipant(id: .host, name: "DS H", station: .red1),
+            MatchRoomParticipant(id: .host, name: "DS H", station: .red1),
+        ]))
+    }
+
+    // 命令的字段合法性
+    let room = roomFixtureID
+    check(MatchRoomCommand.setDuration(roomID: room, memberID: me, requestID: 1, phase: .auto, seconds: 999).wellFormedIssue == nil,
+          "999-second duration command is well formed")
+    check(MatchRoomCommand.setDuration(roomID: room, memberID: me, requestID: 1, phase: .auto, seconds: 0).wellFormedIssue == .invalidDuration,
+          "0-second duration command reports invalidDuration")
+    check(MatchRoomCommand.setDuration(roomID: room, memberID: me, requestID: 1, phase: .auto, seconds: -5).wellFormedIssue == .invalidDuration,
+          "negative duration command reports invalidDuration")
+    check(MatchRoomCommand.createRoom(requestID: 0, hostName: "DS H").wellFormedIssue == .invalidRequest,
+          "request ID 0 is reserved for heartbeats")
+    check(MatchRoomCommand.createRoom(requestID: 1, hostName: "").wellFormedIssue == .invalidName, "empty host name is invalid")
+    check(MatchRoomCommand.createRoom(requestID: 1, hostName: "DS H").wellFormedIssue == nil, "host name is well formed")
+    check(MatchRoomCommand.joinRoom(requestID: 1, roomCode: code, name: "DS A", resumeToken: MatchRoomResumeToken(rawValue: 0)).wellFormedIssue == .invalidRequest,
+          "zero resume token is invalid")
+    check(MatchRoomCommand.assignStation(roomID: room, memberID: .host, requestID: 1, target: MatchRoomMemberID(rawValue: 0), station: .red1).wellFormedIssue == .invalidRequest,
+          "zero target member is invalid")
+    check(MatchRoomCommand.setReady(roomID: MatchRoomID(rawValue: 0), memberID: me, requestID: 1, ready: true).wellFormedIssue == .invalidRequest,
+          "zero room ID is invalid")
+    check(MatchRoomCommand.heartbeat(roomID: room, memberID: .host).wellFormedIssue == nil, "heartbeat is well formed")
+    // 心跳没有请求号，房主无从回应：字段不合法的心跳必须在构造成命令这一步就不成立
+    check(MatchRoomCommand.heartbeat(roomID: MatchRoomID(rawValue: 0), memberID: me).wellFormedIssue == .invalidRequest,
+          "a heartbeat that names no room is not a well-formed command")
+    check(MatchRoomCommand.heartbeat(roomID: room, memberID: MatchRoomMemberID(rawValue: 0)).wellFormedIssue == .invalidRequest,
+          "a heartbeat that names no member is not a well-formed command")
+    check(MatchRoomCommand.rejoinRoom(requestID: 1, roomCode: MatchRoomCode("100000")!, resumeToken: MatchRoomResumeToken(rawValue: 0)).wellFormedIssue == .invalidRequest,
+          "rejoin without a resume token is invalid")
+    check(MatchRoomCommand.startMatch(roomID: room, memberID: .host, requestID: 1).isHostOnly, "startMatch is host-only")
+    check(MatchRoomCommand.assignStation(roomID: room, memberID: .host, requestID: 1, target: me, station: .red1).isHostOnly, "assignStation is host-only")
+    check(MatchRoomCommand.setEditGrant(roomID: room, memberID: .host, requestID: 1, target: me, phase: .auto, allowed: true).isHostOnly, "setEditGrant is host-only")
+    check(MatchRoomCommand.abortMatch(roomID: room, memberID: .host, requestID: 1).isHostOnly, "abortMatch is host-only")
+    check(MatchRoomCommand.returnToLobby(roomID: room, memberID: .host, requestID: 1).isHostOnly, "returnToLobby is host-only")
+    check(MatchRoomCommand.closeRoom(roomID: room, memberID: .host, requestID: 1).isHostOnly, "closeRoom is host-only")
+    check(MatchRoomCommand.createRoom(requestID: 1, hostName: "DS H").isHostOnly, "createRoom is host-only")
+    check(!MatchRoomCommand.setReady(roomID: room, memberID: me, requestID: 1, ready: true).isHostOnly
+          && !MatchRoomCommand.setDuration(roomID: room, memberID: me, requestID: 1, phase: .auto, seconds: 20).isHostOnly
+          && !MatchRoomCommand.leaveRoom(roomID: room, memberID: me, requestID: 1).isHostOnly
+          && !MatchRoomCommand.joinRoom(requestID: 1, roomCode: code, name: "DS A", resumeToken: roomFixtureToken).isHostOnly
+          && !MatchRoomCommand.rejoinRoom(requestID: 1, roomCode: code, resumeToken: roomFixtureToken).isHostOnly
+          && !MatchRoomCommand.heartbeat(roomID: room, memberID: me).isHostOnly,
+          "join, rejoin, leave, ready, duration and heartbeat are member commands")
+
+    // 时间表
+    let schedule = MatchRoomSchedule(autoSeconds: 2, transitionSeconds: 1, teleopSeconds: 2)
+    check(schedule.phase(at: -1) == nil, "schedule has no phase before the start")
+    check(schedule.phase(at: 0) == .auto && schedule.phase(at: 1.9) == .auto, "schedule stays in Auto until 2 s")
+    check(schedule.phase(at: 2) == .transition && schedule.phase(at: 2.9) == .transition, "schedule is in Transition from 2 s to 3 s")
+    check(schedule.phase(at: 3) == .teleop && schedule.phase(at: 4.9) == .teleop, "schedule is in Teleop from 3 s to 5 s")
+    check(schedule.phase(at: 5) == nil, "schedule ends at 5 s")
+    check(!MatchRoomSchedule(autoSeconds: 0, transitionSeconds: 1, teleopSeconds: 1).isValid, "schedule with a 0-second phase is invalid")
+    check(!MatchRoomSchedule(autoSeconds: 1000, transitionSeconds: 1, teleopSeconds: 1).isValid, "schedule with a 1000-second phase is invalid")
+    check(MatchRoomSchedule().isValid && MatchRoomSchedule().totalSeconds == 153, "default schedule is Auto 15 / Transition 3 / Teleop 135")
+    check(MatchRoomSchedule(autoSeconds: 999, transitionSeconds: 999, teleopSeconds: 999).isValid, "every phase may be 999 seconds")
+
+    // 最大的快照帧：满员 6 人、名字都取上限 32 字节、带三段授权、带着已结束的局次。
+    let longName = String(repeating: "W", count: MatchRoomText.maxNameBytes)
+    let fullRoster = AllianceStation.allCases.enumerated().map { index, station in
+        MatchRoomMemberInfo(id: MatchRoomMemberID(rawValue: UInt32(index + 1)), name: longName, station: station,
+                            isHost: index == 0, isReady: false, editGrants: Set(MatchRoomPhase.allCases), isConnected: true)
+    }
+    let fullMatch = MatchRoomMatch(id: roomFixtureMatch().id, startAtMs: 52_000,
+                                   participants: fullRoster.map { MatchRoomParticipant(id: $0.id, name: $0.name, station: $0.station) })
+    let fullest = MatchRoomSnapshot(roomCode: code, state: .finished(fullMatch, endReason: .abortedByHost),
+                                    schedule: MatchRoomSchedule(), members: fullRoster)
+    check(fullest.isValid, "a full room with the longest allowed names is a valid snapshot")
+    if let frame = try? MatchRoomFrame.encode(.event(.snapshot(header: roomFixtureHeader(), value: fullest))) {
+        check(frame.count == 547, "the largest snapshot frame is \(frame.count) bytes, well under the 1024-byte limit")
+        check(MatchRoomFrame.decode(frame) == .success(.event(.snapshot(header: roomFixtureHeader(), value: fullest))),
+              "the largest snapshot frame still round trips")
+    } else {
+        check(false, "the largest snapshot frame still encodes")
+    }
+}
+
+// MARK: - 安全边界守卫（静态）
+
+// 房间协议只同步时间表与协作状态。这条守卫把 ADR-0017 的安全边界变成三平台都能执行的断言：
+// 房间源码只能 import Foundation，不得出现任何控制字、机器人客户端、Radio 或安全门的符号——
+// 从源头上保证房间代码碰不到使能、急停、模式与 Radio 配置。
+
+/// 源码里不许出现的符号。只看代码，注释里提到不算。
+private let roomForbiddenSymbols = ["ControlWord", "MRCControlWord", "NIMode", "MRCMode", "RequestWord", "MRCRequestWord",
+                                    "JoystickData", "DSClient", "RadioProbe", "PracticeSequencer", "SafetyGate",
+                                    "UpdateSafetyGate", "snapshotProvider", "manualIP", "teamNumber"]
+private let roomForbiddenWords = ["estop", "enabled", "fmsattached"]
+
+/// 把源码按行切开，LF、CRLF、CR 三种换行都认。
+/// Windows 上检出的源码是 CRLF，而 Swift 把「\r\n」当成一个字符：按字符找「\n」找不到，整份文件会算成一行
+/// （2026-12-06 首次 Windows 运行实测）。按字素簇同时认这三种换行，三平台切出来的行才一样。
+private func roomSourceLines(_ text: String) -> [String] {
+    text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" }).map(String.init)
+}
+
+/// 扫描一份源码，返回行数与越界之处。
+private func roomBoundaryScan(_ text: String, file: String) -> (lines: Int, violations: [String]) {
+    var violations: [String] = []
+    let lines = roomSourceLines(text)
+    for (index, line) in lines.enumerated() {
+        let code = line.range(of: "//").map { String(line[..<$0.lowerBound]) } ?? line
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("import"), trimmed != "import Foundation" {
+            violations.append("\(file):\(index + 1): only Foundation may be imported, found \(trimmed)")
+        }
+        for word in roomForbiddenSymbols where code.contains(word) {
+            violations.append("\(file):\(index + 1): references \(word)")
+        }
+        let lower = code.lowercased()
+        for word in roomForbiddenWords where lower.contains(word) {
+            violations.append("\(file):\(index + 1): mentions \(word)")
+        }
+    }
+    return (lines.count, violations)
+}
+
+func matchRoomSafetyBoundaryTests() {
+    // 守卫自检：三种换行下切出来的行一样多，越界的 import 与控制字符号抓得到，注释里提到的不算。
+    let sample = ["import Foundation", "", "// DSClient estop enabled", "import Dispatch", "let gate = SafetyGate()"]
+    let expected = ["Sample.swift:4: only Foundation may be imported, found import Dispatch",
+                    "Sample.swift:5: references SafetyGate"]
+    for (label, newline) in [("LF", "\n"), ("CRLF", "\r\n"), ("CR", "\r")] {
+        let scan = roomBoundaryScan(sample.joined(separator: newline), file: "Sample.swift")
+        check(scan.lines == 5 && scan.violations == expected,
+              "the guard reads source the same way with \(label) line endings and catches what crosses the line")
+    }
+
+    let sources = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()   // Tests/DSCoreTests
+        .deletingLastPathComponent()   // Tests
+        .deletingLastPathComponent()   // 包根
+        .appendingPathComponent("Sources/DSCore")
+    let files = ((try? FileManager.default.contentsOfDirectory(at: sources, includingPropertiesForKeys: nil)) ?? [])
+        .filter { $0.lastPathComponent.hasPrefix("MatchRoom") && $0.pathExtension == "swift" }
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    check(files.count == 6, "the room core is exactly six source files (found \(files.map(\.lastPathComponent)))")
+    guard !files.isEmpty else { return }
+
+    var violations: [String] = []
+    var totalLines = 0
+    for file in files {
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else {
+            violations.append("\(file.lastPathComponent): unreadable")
+            continue
+        }
+        let scan = roomBoundaryScan(text, file: file.lastPathComponent)
+        totalLines += scan.lines
+        violations += scan.violations
+    }
+    check(totalLines > 1500, "all six room files were actually scanned (\(totalLines) lines)")
+    check(violations.isEmpty,
+          violations.isEmpty ? "room sources never touch control words, the robot client, Radio or the safety gate"
+                             : "room sources crossed the safety boundary: \(violations.prefix(6))")
+}
