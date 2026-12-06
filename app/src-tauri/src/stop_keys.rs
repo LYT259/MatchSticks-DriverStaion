@@ -45,15 +45,25 @@ pub fn stop_key_from_x11_keysym(keysym: u32) -> Option<i32> {
     }
 }
 
+pub const WAYLAND_SESSION: &str = "Wayland sessions cannot observe keys globally";
+pub const NO_DISPLAY_SERVER: &str = "no display server to listen on";
+
 /// Linux 上这份会话能不能做全局只读监听。`Err(原因)` = 没有可监听的全局事件源，必须如实报 `notSupported`，
 /// 绝不能连上什么就报就绪。三个参数取自环境变量 `XDG_SESSION_TYPE` / `WAYLAND_DISPLAY` / `DISPLAY`。
 pub fn linux_session_decision(
     session_type: Option<&str>,
-    _wayland_display: Option<&str>,
-    _display: Option<&str>,
+    wayland_display: Option<&str>,
+    display: Option<&str>,
 ) -> Result<(), &'static str> {
-    if session_type == Some("wayland") {
-        return Err("Wayland sessions cannot observe keys globally");
+    // Wayland 下 XWayland 只看得到 X 客户端的按键：不是全局观察。只有会话明示是 X11 才信 X；
+    // 设了 WAYLAND_DISPLAY 而没写会话类型，按 Wayland 处理。
+    let explicit_x11 = session_type == Some("x11");
+    if session_type == Some("wayland") || (!explicit_x11 && wayland_display.is_some()) {
+        return Err(WAYLAND_SESSION);
+    }
+    if display.is_none() {
+        // 没有 X 可连（串口 / 纯 SSH 会话）：无处监听
+        return Err(NO_DISPLAY_SERVER);
     }
     Ok(())
 }
@@ -399,33 +409,35 @@ mod platform {
     const XI_ALL_DEVICES: xinput::DeviceId = 0;
 
     pub fn run(readiness: Readiness) {
+        // 会话本身没有可监听的全局事件源（Wayland、没有显示服务器）：如实报不支持。这不是会自己变好的状态，
+        // 不重试、不刷屏。
+        if let Err(reason) = session_decision() {
+            eprintln!("global stop listener: {reason}");
+            readiness.publish(GLOBAL_STOP::NOT_SUPPORTED);
+            return;
+        }
         loop {
             match listen(&readiness) {
                 Ok(()) => return,
                 Err(error) => {
-                    // 没有 X / 扩展不可用：不是安全事件，但不能假装就绪
+                    // X 连不上 / 扩展不可用：不是安全事件，但不能假装就绪；2 秒后重试
                     eprintln!("global stop listener: {error}");
-                    readiness.publish(if x11_absent() { GLOBAL_STOP::NOT_SUPPORTED } else { GLOBAL_STOP::LISTENER_UNAVAILABLE });
+                    readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
                 }
             }
             std::thread::sleep(Duration::from_secs(2));
         }
     }
 
-    fn x11_absent() -> bool {
-        std::env::var("WAYLAND_DISPLAY").is_ok() && std::env::var("DISPLAY").is_err()
-            || std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "wayland")
-    }
-
-    fn listen(readiness: &Readiness) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if let Err(reason) = super::linux_session_decision(
+    fn session_decision() -> Result<(), &'static str> {
+        super::linux_session_decision(
             std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
             std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
             std::env::var("DISPLAY").ok().as_deref(),
-        ) {
-            readiness.publish(GLOBAL_STOP::NOT_SUPPORTED);
-            return Err(reason.into());
-        }
+        )
+    }
+
+    fn listen(readiness: &Readiness) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let (conn, screen) = x11rb::connect(None)?;
         let root = conn.setup().roots.get(screen).map(|setup| setup.root).ok_or("no default screen")?;
         conn.xi_query_version(2, 0)?.reply()?;

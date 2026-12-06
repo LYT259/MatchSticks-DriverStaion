@@ -2094,6 +2094,7 @@ dependencies = [
 name = "matchsticks-driver-station"
 version = "0.1.0"
 dependencies = [
+ "futures-core",
  "gilrs",
  "libc",
  "serde",

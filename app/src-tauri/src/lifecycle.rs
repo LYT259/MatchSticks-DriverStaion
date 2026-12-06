@@ -335,7 +335,7 @@ mod platform {
     use std::time::Duration;
     use zbus::message::Message;
     use zbus::{Connection, MessageStream};
-    use std::stream::Stream;
+    use futures_core::Stream;
 
     static SINK: OnceLock<Sink> = OnceLock::new();
 
@@ -372,10 +372,13 @@ mod platform {
                 // 任一条规则没订阅上，对应的边界就没人报：整体按不可用上报，不假装覆盖完整
                 let active = watchers.len() == 4;
                 monitor(if active { LifecycleMonitor::ACTIVE } else { LifecycleMonitor::UNAVAILABLE });
-                for watcher in watchers {
+                for (index, watcher) in watchers.into_iter().enumerate() {
                     let _ = watcher.join();
+                    // 任何一个订阅结束，覆盖就已经不完整：立刻按不可用上报，不等其余的也结束
+                    if index == 0 {
+                        monitor(LifecycleMonitor::UNAVAILABLE);
+                    }
                 }
-                monitor(LifecycleMonitor::UNAVAILABLE);
             })
             .ok();
     }

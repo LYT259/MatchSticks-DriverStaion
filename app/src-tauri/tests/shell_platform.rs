@@ -6,7 +6,6 @@
 #![allow(non_snake_case)]
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use matchsticks_driver_station_lib::core::is_loopback_target;
