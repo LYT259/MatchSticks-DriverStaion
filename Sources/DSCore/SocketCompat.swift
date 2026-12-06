@@ -1141,10 +1141,14 @@ public enum SocketCompat {
             guard GetTokenInformation(token, TokenUser, buffer, length, &returned) else { return nil }
             let sid = buffer.load(as: TOKEN_USER.self).User.Sid
             guard let sid else { return nil }
-            let revision = sid.load(as: UInt8.self)
-            let subAuthorities = sid.advanced(by: 1).load(as: UInt8.self)
+            // SID 按字节读：对 UnsafeMutablePointer<SID> 调 advanced(by: 1) 前进的是一整个结构体，不是一个字节
+            let header = UnsafeRawBufferPointer(start: sid, count: 8)
+            let revision = header[0]
+            let subAuthorities = header[1]
             let size = 8 + Int(subAuthorities) * 4
-            guard revision == 1, subAuthorities <= 15, size <= Int(length) else { return nil }
+            // SID 的数据跟在 TOKEN_USER 结构体后面；按它在这块缓冲里的实际偏移核对边界
+            let offset = Int(bitPattern: sid) - Int(bitPattern: buffer)
+            guard revision == 1, subAuthorities <= 15, offset >= 0, size <= Int(length) - offset else { return nil }
             return Array(UnsafeRawBufferPointer(start: sid, count: size))
         }
 

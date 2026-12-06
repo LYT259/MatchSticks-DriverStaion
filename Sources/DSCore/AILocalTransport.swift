@@ -717,11 +717,13 @@ public enum AITokenFile {
     }
 
     #if os(Windows)
+    /// 令牌文件得是普通文件，长度也得对。这里没有逐文件的 ACL 核对，访问权限靠用户配置目录继承来的 ACL。
+    /// 原因标识与 POSIX 分支一致，调用方按同一个字符串判断。
     private static func readDefect(atPath path: String, expectedBytes: Int) -> String? {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
-              attributes[.type] as? FileAttributeType == .typeRegular,
-              let size = (attributes[.size] as? NSNumber)?.int64Value else { return "missing" }
-        guard size == Int64(expectedBytes) else { return "bad_length_\(size)" }
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path) else { return "missing" }
+        guard attributes[.type] as? FileAttributeType == .typeRegular else { return "not_a_regular_file" }
+        guard let size = (attributes[.size] as? NSNumber)?.int64Value else { return "missing" }
+        guard size == Int64(expectedBytes) else { return "bad_length" }
         return nil
     }
     #else
@@ -731,7 +733,8 @@ public enum AITokenFile {
         guard status.kind == .regular else { return status.kind == .symbolicLink ? "symbolic_link" : "not_a_regular_file" }
         guard status.ownerID == SocketCompat.LocalSocket.currentUserID else { return "owned_by_another_user" }
         guard status.permissionBits & 0o077 == 0 else { return "readable_by_others" }
-        guard let size = try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int, size == expectedBytes else {
+        guard let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value,
+              size == Int64(expectedBytes) else {
             return "bad_length"
         }
         return nil
