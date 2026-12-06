@@ -650,14 +650,31 @@ func matchRoomRequestIDTests() {
 // MARK: - 安全边界守卫（静态）
 
 // 房间协议只同步时间表与协作状态。这条守卫把 ADR-0017 的安全边界变成三平台都能执行的断言：
-// 房间源码只能 import Foundation，不得出现任何控制字、机器人客户端、Radio 或安全门的符号——
+// 房间的纯核心只能 import Foundation，不得出现任何控制字、机器人客户端、Radio 或安全门的符号，也不碰套接字与线程；
+// 传输层与局域网发现（ADR-0020）经 SocketCompat 碰套接字，但控制符号同样一个都不许有——
 // 从源头上保证房间代码碰不到使能、急停、模式与 Radio 配置。
+
+/// 纯核心：只在内存里跑，由传输层驱动。
+private let roomCoreFiles = ["MatchRoomClient.swift", "MatchRoomCode.swift", "MatchRoomCodec.swift",
+                             "MatchRoomHost.swift", "MatchRoomProtocol.swift", "MatchRoomSupport.swift"]
+/// 传输层与局域网发现（ADR-0020）：只做搬运，裁决仍全在纯核心。
+private let roomTransportFiles = ["MatchRoomDiscovery.swift", "MatchRoomTransport.swift"]
+/// 传输层与发现文件允许的 import：Foundation 与三平台的 C 模块。Network.framework、AppKit、SwiftUI 一概不许。
+private let roomTransportAllowedImports: Set<String> = ["import Foundation", "import Darwin", "import Glibc",
+                                                        "import Musl", "import WinSDK"]
 
 /// 源码里不许出现的符号。只看代码，注释里提到不算。
 private let roomForbiddenSymbols = ["ControlWord", "MRCControlWord", "NIMode", "MRCMode", "RequestWord", "MRCRequestWord",
                                     "JoystickData", "DSClient", "RadioProbe", "PracticeSequencer", "SafetyGate",
                                     "UpdateSafetyGate", "snapshotProvider", "manualIP", "teamNumber"]
 private let roomForbiddenWords = ["estop", "enabled", "fmsattached"]
+/// 纯核心额外不许出现：套接字、接口、线程与传输层。核心只做状态机，I/O 与并发都留给传输层。
+private let roomCoreForbiddenSymbols = ["SocketCompat", "DirectInterface", "sockaddr", "recv", "sendto", "waitReadable",
+                                        "NSCondition", "DispatchQueue", "Thread", "MatchRoomTransport", "MatchRoomDiscovery"]
+/// 局域网发现额外不许出现：重连凭证，以及任何房间帧、命令、事件与状态机。
+/// 发现只负责定位房间入口，入房仍然走房主的权威流程。
+private let roomDiscoveryForbiddenSymbols = ["ResumeToken", "MatchRoomFrame", "MatchRoomCommand", "MatchRoomEvent",
+                                             "MatchRoomHost", "MatchRoomClient", "MatchRoomSender"]
 
 /// 把源码按行切开，LF、CRLF、CR 三种换行都认。
 /// Windows 上检出的源码是 CRLF，而 Swift 把「\r\n」当成一个字符：按字符找「\n」找不到，整份文件会算成一行
@@ -667,16 +684,18 @@ private func roomSourceLines(_ text: String) -> [String] {
 }
 
 /// 扫描一份源码，返回行数与越界之处。
-private func roomBoundaryScan(_ text: String, file: String) -> (lines: Int, violations: [String]) {
+private func roomBoundaryScan(_ text: String, file: String, allowedImports: Set<String> = ["import Foundation"],
+                              extraSymbols: [String] = []) -> (lines: Int, violations: [String]) {
     var violations: [String] = []
     let lines = roomSourceLines(text)
+    let allowed = allowedImports.sorted().joined(separator: ", ")
     for (index, line) in lines.enumerated() {
         let code = line.range(of: "//").map { String(line[..<$0.lowerBound]) } ?? line
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("import"), trimmed != "import Foundation" {
-            violations.append("\(file):\(index + 1): only Foundation may be imported, found \(trimmed)")
+        if trimmed.hasPrefix("import"), !allowedImports.contains(trimmed) {
+            violations.append("\(file):\(index + 1): only \(allowed) may be imported, found \(trimmed)")
         }
-        for word in roomForbiddenSymbols where code.contains(word) {
+        for word in roomForbiddenSymbols + extraSymbols where code.contains(word) {
             violations.append("\(file):\(index + 1): references \(word)")
         }
         let lower = code.lowercased()
@@ -690,38 +709,72 @@ private func roomBoundaryScan(_ text: String, file: String) -> (lines: Int, viol
 func matchRoomSafetyBoundaryTests() {
     // 守卫自检：三种换行下切出来的行一样多，越界的 import 与控制字符号抓得到，注释里提到的不算。
     let sample = ["import Foundation", "", "// DSClient estop enabled", "import Dispatch", "let gate = SafetyGate()"]
-    let expected = ["Sample.swift:4: only Foundation may be imported, found import Dispatch",
+    let expected = ["Sample.swift:4: only import Foundation may be imported, found import Dispatch",
                     "Sample.swift:5: references SafetyGate"]
     for (label, newline) in [("LF", "\n"), ("CRLF", "\r\n"), ("CR", "\r")] {
         let scan = roomBoundaryScan(sample.joined(separator: newline), file: "Sample.swift")
         check(scan.lines == 5 && scan.violations == expected,
               "the guard reads source the same way with \(label) line endings and catches what crosses the line")
     }
+    // 传输层与发现的 import 白名单：三平台的 C 模块放行，Network.framework、Dispatch 与 Swift 并发库拦下。
+    // 发现层的额外禁词：重连凭证与房间帧都抓得到，注释里提到的不算。
+    let wide = roomBoundaryScan("import Foundation\nimport Darwin\nimport WinSDK\nimport Network\nlet x = 1 // ResumeToken",
+                                file: "Wide.swift", allowedImports: roomTransportAllowedImports,
+                                extraSymbols: roomDiscoveryForbiddenSymbols)
+    check(wide.violations == ["Wide.swift:4: only import Darwin, import Foundation, import Glibc, import Musl, import WinSDK may be imported, found import Network"],
+          "the wider import list for the transport files admits platform C modules and still rejects Network.framework")
+    let discovery = roomBoundaryScan("let token = MatchRoomResumeToken(rawValue: 1)\nlet frame = MatchRoomFrame.decode(Data())\nlet x = 1",
+                                     file: "D.swift", allowedImports: roomTransportAllowedImports,
+                                     extraSymbols: roomDiscoveryForbiddenSymbols)
+    check(discovery.violations == ["D.swift:1: references ResumeToken", "D.swift:2: references MatchRoomFrame"],
+          "the discovery guard catches a resume token and a room frame in code, but not in a comment")
 
     let sources = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()   // Tests/DSCoreTests
         .deletingLastPathComponent()   // Tests
         .deletingLastPathComponent()   // 包根
         .appendingPathComponent("Sources/DSCore")
-    let files = ((try? FileManager.default.contentsOfDirectory(at: sources, includingPropertiesForKeys: nil)) ?? [])
+    let present = ((try? FileManager.default.contentsOfDirectory(at: sources, includingPropertiesForKeys: nil)) ?? [])
         .filter { $0.lastPathComponent.hasPrefix("MatchRoom") && $0.pathExtension == "swift" }
-        .sorted { $0.lastPathComponent < $1.lastPathComponent }
-    check(files.count == 6, "the room core is exactly six source files (found \(files.map(\.lastPathComponent)))")
-    guard !files.isEmpty else { return }
+        .map(\.lastPathComponent)
+        .sorted()
+    let expectedFiles = Set(roomCoreFiles).union(roomTransportFiles).sorted()
+    check(present == expectedFiles,
+          "the room sources are exactly the six core files plus transport and discovery (found \(present))")
 
-    var violations: [String] = []
-    var totalLines = 0
-    for file in files {
-        guard let text = try? String(contentsOf: file, encoding: .utf8) else {
-            violations.append("\(file.lastPathComponent): unreadable")
+    // 纯核心：只 import Foundation，不碰套接字与线程，没有任何控制相关符号。这一条不因传输层的加入而放宽。
+    var coreViolations: [String] = []
+    var coreLines = 0
+    for name in roomCoreFiles {
+        guard let text = try? String(contentsOf: sources.appendingPathComponent(name), encoding: .utf8) else {
+            coreViolations.append("\(name): unreadable")
             continue
         }
-        let scan = roomBoundaryScan(text, file: file.lastPathComponent)
-        totalLines += scan.lines
-        violations += scan.violations
+        let scan = roomBoundaryScan(text, file: name, extraSymbols: roomCoreForbiddenSymbols)
+        coreLines += scan.lines
+        coreViolations += scan.violations
     }
-    check(totalLines > 1500, "all six room files were actually scanned (\(totalLines) lines)")
-    check(violations.isEmpty,
-          violations.isEmpty ? "room sources never touch control words, the robot client, Radio or the safety gate"
-                             : "room sources crossed the safety boundary: \(violations.prefix(6))")
+    check(coreLines > 1500, "all six room core files were actually scanned (\(coreLines) lines)")
+    check(coreViolations.isEmpty,
+          coreViolations.isEmpty ? "the room core imports only Foundation and never touches sockets, threads, control words, the robot client, Radio or the safety gate"
+                                 : "the room core crossed the safety boundary: \(coreViolations.prefix(6))")
+
+    // 传输层与局域网发现：可以用 SocketCompat，但同样不得出现任何控制相关符号；
+    // 发现层除此之外还不得出现重连凭证与房间帧。
+    var transportViolations: [String] = []
+    var transportLines = 0
+    for name in roomTransportFiles {
+        guard let text = try? String(contentsOf: sources.appendingPathComponent(name), encoding: .utf8) else {
+            transportViolations.append("\(name): unreadable")
+            continue
+        }
+        let extra = name == "MatchRoomDiscovery.swift" ? roomDiscoveryForbiddenSymbols : []
+        let scan = roomBoundaryScan(text, file: name, allowedImports: roomTransportAllowedImports, extraSymbols: extra)
+        transportLines += scan.lines
+        transportViolations += scan.violations
+    }
+    check(transportLines > 500, "both transport files were actually scanned (\(transportLines) lines)")
+    check(transportViolations.isEmpty,
+          transportViolations.isEmpty ? "the room transport and discovery never touch control words, the robot client, Radio or the safety gate, and never import Network.framework or any UI framework"
+                                      : "the room transport crossed the safety boundary: \(transportViolations.prefix(6))")
 }

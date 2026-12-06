@@ -30,6 +30,8 @@ import WinSDK
 // - 可变参数的 C 函数（_open 等）Swift 不导入：打开空设备改用定参的 _sopen_s；
 // - 「可重绑但不共享」的绑定语义三平台对齐（见 setReuseAddress）：DS 固定绑定 UDP 1150、被占即失败的不变量
 //   在 Windows 上不能靠 SO_REUSEADDR（它允许任意无特权进程强绑已占用端口），改用 SO_EXCLUSIVEADDRUSE。
+// - 联机练习房间传输层与局域网发现补的薄封装：SO_BROADCAST（发现查询发定向广播）、TCP_NODELAY（成对的小帧不攒包）
+//   与 getpeername（对端地址）；它用的发送超时是既有的 setSendTimeout，写不完即断链、不续写；
 //
 // Windows 常量导入说明：Swift 的 ClangImporter 只保证导入「纯整数字面量/简单表达式」的 C 宏；
 // WinSDK 里 FIONBIO（_IOW(...) 含 sizeof）、SO_EXCLUSIVEADDRUSE（(int)(~SO_REUSEADDR)）、SD_BOTH、
@@ -314,6 +316,29 @@ public enum SocketCompat {
         #endif
     }
 
+    /// 允许发送广播数据报（SO_BROADCAST）。不设它，向广播地址 sendto 会以 EACCES / WSAEACCES 失败。
+    @discardableResult
+    public static func setBroadcast(_ fd: Int32) -> Bool {
+        var one: Int32 = 1
+        #if os(Windows)
+        return setsockopt(socketHandle(fd), SOL_SOCKET, SO_BROADCAST, &one, Int32(MemoryLayout<Int32>.size)) == 0
+        #else
+        return setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, socklen_t(MemoryLayout<Int32>.size)) == 0
+        #endif
+    }
+
+    /// 关闭 Nagle 算法（TCP_NODELAY）：成对发出的小帧（「确认 + 快照」）不该被攒着等确认而延迟。
+    @discardableResult
+    public static func setNoDelay(_ fd: Int32) -> Bool {
+        var one: Int32 = 1
+        #if os(Windows)
+        // TCP_NODELAY = 0x0001（mstcpip.h），按 SDK 头文件的值写字面量
+        return setsockopt(socketHandle(fd), ipprotoTCP, 0x0001, &one, Int32(MemoryLayout<Int32>.size)) == 0
+        #else
+        return setsockopt(fd, ipprotoTCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size)) == 0
+        #endif
+    }
+
     /// SO_ERROR 读回并清除待处理错误；读取失败返回 nil
     public static func getSocketError(_ fd: Int32) -> Int32? {
         var value: Int32 = 0
@@ -511,6 +536,23 @@ public enum SocketCompat {
         let named = localName(fd)
         guard named.error == 0, Int(named.address.sin_family) == AF_INET else { return nil }
         return named.address
+    }
+
+    /// 对端地址（已连接套接字的 getpeername）；未连接、非 IPv4 或读取失败返回 nil
+    public static func peerAddress(_ fd: Int32) -> sockaddr_in? {
+        var addr = sockaddr_in()
+        var length = SocketLength(MemoryLayout<sockaddr_in>.size)
+        let rc = withUnsafeMutablePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa -> Int32 in
+                #if os(Windows)
+                return getpeername(socketHandle(fd), sa, &length)
+                #else
+                return getpeername(fd, sa, &length)
+                #endif
+            }
+        }
+        guard rc == 0, Int(addr.sin_family) == AF_INET else { return nil }
+        return addr
     }
 
     public static func receive(_ fd: Int32, _ buffer: UnsafeMutableRawPointer, _ count: Int) -> Int {
@@ -738,6 +780,10 @@ public enum SocketCompat {
     }
 
     // MARK: 内部
+
+    /// IPPROTO_TCP 的固定值 6（POSIX 与 WinSDK 头文件一致）。三端都写字面量：Glibc 把它定义为无名的
+    /// C 枚举常量，Swift 导入后的类型不保证能直接传给 Int32 形参。
+    private static let ipprotoTCP: Int32 = 6
 
     #if os(Windows)
     /// Int32 句柄 → SOCKET。-1 必须映射成完整的 INVALID_SOCKET（UINT_PTR 全 1），否则 0xFFFFFFFF

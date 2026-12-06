@@ -13,7 +13,7 @@
 ```bash
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer  # 完整 Xcode（本机已无 Xcode-beta；装了多版本时按实际路径调整）
 swift build
-scripts/test-core.sh    # 完整 DSCoreTests（协议金样本/容错 + 安全门禁/时序机/录制回放/迁移/双语/WebUI/SocketCompat；0 failures）
+scripts/test-core.sh    # 完整 DSCoreTests（协议金样本/容错 + 安全门禁/时序机/录制回放/迁移/双语/WebUI/SocketCompat/联机房间；0 failures）
 scripts/test-ui.sh      # UI 状态干测试（状态文案/安全门禁/急停锁存与复位快照/连接草稿/设置隔离与地址警告/状态日志/更新流状态机与安全门联动语义；不起 socket 与 HID；0 failures）
 swift run MatchSticksDriverStaion   # 运行驾驶台
 scripts/test-update.sh  # Sparkle 本地升级链路 E2E + 安全门双阻断 + stable/beta 渠道与离线重试（会启动 App，由主代理串行运行）
@@ -28,7 +28,7 @@ scripts/build-app.sh 0.1.0-alpha.1   # 产出 dist/MatchSticks-DriverStaion-0.1.
 ## 仓库结构
 
 ```
-Sources/DSCore/                        协议核心：NI 编解码、20ms 控制环、看门狗、连接管理、联机练习房间核心（平台无关）
+Sources/DSCore/                        协议核心：NI 编解码、20ms 控制环、看门狗、连接管理、联机练习房间（协议核心、局域网传输层与房间发现；平台无关）
 Sources/MatchSticksDriverStaion/      SwiftUI 应用：DSModel 状态源、十页 UI + 迷你驾驶台、DSStyle 设计系统、HID、快捷键
 Sources/MatchSticksDriverStaionSim/   roboRIO 模拟器（本机端到端验证）
 Tests/DSCoreTests/                     协议回归测试（自带 runner）+ 回环集成测试
@@ -40,7 +40,7 @@ mirror/                                Cloudflare Pages 镜像 `matchsticks-driv
 docs/                                  协议档案 / 发版操作单（release-kit）/ 真机台架手册（bench-checklist）/ 架构决策记录（decisions/）
 ```
 
-联机练习房间当前是本机 UI 预览，不建立网络连接，也不控制机器人。`DSCore` 里已有房间协议与房主权威核心（[ADR-0017](decisions/0017-multiplayer-room-protocol-and-host-authority.md)），目前只在内存回环里验证，还没接传输层和界面。
+联机练习房间的界面仍是本机预览，不建立网络连接，也不控制机器人。`DSCore` 里已有三层，都还没接进界面：房间协议与房主权威核心（[ADR-0017](decisions/0017-multiplayer-room-protocol-and-host-authority.md)），以及其上的局域网传输层与房间发现（[ADR-0020](decisions/0020-multiplayer-room-transport-and-discovery.md)）。传输层与发现只在回环地址的临时端口上验证过，真实局域网还没测。房间传输不接入任何控制路径。
 
 ## 分支模型
 
