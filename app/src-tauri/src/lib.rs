@@ -27,6 +27,7 @@ pub fn run() {
             core::core_stop,
             core::core_refresh,
             core::core_set_control,
+            core::core_trigger_disable,
             core::core_clear_estop,
             core::core_request,
             core::core_heartbeat,

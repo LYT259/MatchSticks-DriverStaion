@@ -130,6 +130,32 @@ fn smoke_target_is_locked_to_loopback() {
 }
 
 #[test]
+fn loopback_guard_matches_the_swift_bridge_truth_table() {
+    // 与 CoreBridgeSafetyTests.coreBridgeLoopbackHostTests 是同一张表（审计 follow-up P2/P3）：桥接层的
+    // isLoopbackHost 已按这里的 is_loopback_target 收紧，两侧必须逐项一致。改任何一侧都要同步另一侧。
+    for host in ["127.0.0.1", "127.12.34.56", "127.0.0.127", "127.1.2.3", "::1", "[::1]", "localhost", "LOCALHOST", "Localhost",
+                 "[localhost]", "127.0.0.\u{30}"] {
+        assert!(is_loopback_target(host), "{host:?} 是回环地址");
+    }
+    for host in [
+        "", "0.0.0.0", "::", "10.0.0.5", "172.22.11.2", "192.168.1.127",
+        // 取值越界与前导零
+        "127.0.0.256", "127.999.0.1", "127.001.0.1", "127.000.000.001", "127.0.0.-1", "127.0.0.+1", "127.0.0.1a",
+        // 段数不对、缩写、空段、端口
+        "127.1", "127.0.0", "127.0.0.1.5", "127..0.1", "127.0.0.", ".127.0.0.1", "127.0.0.1:1110",
+        // 主机名后缀与空白
+        "127.0.0.1.evil.example", "localhost.evil.example", "localhost.", "localhost.evil", " 127.0.0.1", "127.0.0.1 ", "\t127.0.0.1",
+        // IPv4 映射 IPv6 不认，其他 IPv6 更不认
+        "::ffff:127.0.0.1", "::ffff:127.evil", "::ffff:10.0.0.5", "fe80::1", "[::]",
+        "roborio-254-frc.local",
+        // 非 ASCII 数字
+        "127.0.0.\u{0661}",
+    ] {
+        assert!(!is_loopback_target(host), "{host:?} 不是回环地址：探针豁免与冒烟只能指向本机");
+    }
+}
+
+#[test]
 fn smoke_checks_the_host_before_configuring_the_core() {
     let source = read("src/core.rs");
     let body = between(&source, "pub fn spawn_smoke", "pub fn spawn_reference");
@@ -188,6 +214,25 @@ fn pump_pokes_the_ui_thread_with_the_driving_state() {
     for field in ["enabled", "practice", "autonomous", "mode", "alliance"] {
         assert!(body.contains(field), "戳给 UI 线程的状态缺 `{field}`");
     }
+}
+
+// MARK: 纯失能通道：不夹带模式 / 站位
+
+#[test]
+fn disable_command_is_registered_and_reaches_the_bridge() {
+    // 前端「失能」按钮原先发 core_set_control(false, false, status.mode, status.alliance)。那条请求带着前端
+    // 缓存的上一帧模式 / 站位，Practice 刚切阶段时会过期（审计 follow-up P1）。独立验收要求给前端一条
+    // 纯失能通道：不夹带模式 / 站位，直通 ds_core_trigger_disable。界面交接时按钮改走这里。
+    let lib = read("src/lib.rs");
+    let handler = between(&lib, "generate_handler![", "])");
+    assert!(
+        handler.lines().any(|line| line.trim() == "core::core_trigger_disable,"),
+        "core_trigger_disable 必须注册为 Tauri 命令：\n{handler}"
+    );
+    let source = read("src/core.rs");
+    let command = between(&source, "pub fn core_trigger_disable", "#[tauri::command]");
+    assert!(command.contains("c.trigger_disable()"), "core_trigger_disable 必须直通桥接层的 trigger_disable：\n{command}");
+    assert!(!command.contains("set_control"), "纯失能通道不得经过 set_control：\n{command}");
 }
 
 // MARK: 窗口关闭 → 失能只认主窗口

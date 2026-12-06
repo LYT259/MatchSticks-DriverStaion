@@ -254,6 +254,8 @@ public final class CoreBridge: @unchecked Sendable {
     // MARK: - 输入：控制意图
 
     /// 控制意图（UI 入口）。estop == true 置位并锁存；false 不清除（清除走 clearEstop）。
+    /// enabled == false 是失能指令：机器人使能中就一律失能，即使同一请求里的模式 / 站位被运行态配置锁拒绝。
+    /// 前端的「失能」按钮应当走纯失能通道 `triggerDisable`（`ds_core_trigger_disable`），不夹带模式 / 站位。
     public func setControl(enabled: Bool, estop: Bool, mode: Int, alliance: Int) {
         if estop { triggerEstop(); return }
         lock.lock()
@@ -293,8 +295,15 @@ public final class CoreBridge: @unchecked Sendable {
             } else if !snapshot.control.enabled {
                 requestEnableLocked()
             }
+        } else if snapshot.control.enabled {
+            // 失能方向永不被配置锁阻断。前端的「失能」按钮会把缓存里上一帧的 mode / alliance 一起发来：
+            // Practice 刚在控制环里从 autonomous 切到 teleoperated、前端还没收到新状态时，这个请求同时带着
+            // 被锁拒绝的旧模式。只要机器人此刻使能中，就一律失能；被拒的模式 / 站位照旧不改。
+            requestOperatorDisableLocked()
         } else if !lockRefused {
-            // 前端的模式 / 站位按钮会把当前 enabled 状态一起发来；被锁拒绝的请求不算失能指令。
+            // 机器人未使能时的失能指令（模式 / 站位没变，或没被锁拒绝）：Practice 延迟阶段同样中止计时器。
+            // 被锁拒绝的请求不算失能指令——前端的模式 / 站位按钮也会带着 enabled = false 发来，
+            // 那种点击不得顺带中止 Practice。
             requestOperatorDisableLocked()
         }
         publishControlLocked()
@@ -755,16 +764,34 @@ public final class CoreBridge: @unchecked Sendable {
         status.joystickCount = connectedJoystickCount
     }
 
-    /// 回环地址：localhost、::1、127.0.0.0/8（与原生 isLoopbackIPv4 / isLoopbackHost 同范围）。
+    /// 回环地址，与 Rust `core::is_loopback_target` 同真值表（CoreBridgeSafetyTests 与 tests/shell_safety.rs 各钉一份同样的表）：
+    /// localhost、::1、127.0.0.0/8。IPv4 各段 1–3 位 ASCII 数字、取值 0...255、不带前导零；
+    /// 不认主机名后缀、端口、IPv4 缩写、IPv4 映射 IPv6（`::ffff:`）与前后空白；只做 ASCII 小写化。
+    /// 两端必须一致：回环探针豁免的一端由它判定（手动 IP 与已连接对端）。
     public static func isLoopbackHost(_ host: String) -> Bool {
-        let lowered = host.lowercased()
-        if lowered == "localhost" || lowered == "::1" || lowered == "[::1]" { return true }
-        if lowered.hasPrefix("::ffff:127.") { return true }
-        let parts = lowered.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 4, parts[0] == "127" else { return false }
-        return parts.dropFirst().allSatisfy { octet in
-            !octet.isEmpty && octet.count <= 3 && octet.allSatisfy { $0.isASCII && $0.isNumber }
+        // 只做 ASCII 小写化（与 Rust 的 to_ascii_lowercase 一致）：开尔文符号之类不会被折算成 ASCII 字母
+        var lowered = ""
+        lowered.reserveCapacity(host.utf8.count)
+        for scalar in host.unicodeScalars {
+            let value = scalar.value
+            lowered.unicodeScalars.append((0x41...0x5A).contains(value) ? Unicode.Scalar(UInt8(value + 32)) : scalar)
         }
+        var text = Substring(lowered)
+        while text.first == "[" || text.first == "]" { text = text.dropFirst() }
+        while text.last == "[" || text.last == "]" { text = text.dropLast() }
+        if text == "localhost" || text == "::1" { return true }
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4, parts[0] == "127" else { return false }
+        return parts.dropFirst().allSatisfy { Self.isIPv4Octet($0) }
+    }
+
+    /// IPv4 的一段：1–3 位 ASCII 数字、不带前导零（`0` 本身可以）、取值 0...255。
+    private static func isIPv4Octet(_ octet: Substring) -> Bool {
+        guard !octet.isEmpty, octet.count <= 3,
+              octet.allSatisfy({ $0.isASCII && $0.isNumber }),
+              octet.count == 1 || octet.first != "0" else { return false }
+        // 先限定 ASCII 数字再转整数：Int(...) 还认得阿拉伯-印度数字等非 ASCII 数码
+        return (Int(octet) ?? 256) <= 255
     }
 
     /// 锁外补发失能帧。生产路径经 safetyQueue 异步（控制环回调里同步 queue.sync 会死锁）；

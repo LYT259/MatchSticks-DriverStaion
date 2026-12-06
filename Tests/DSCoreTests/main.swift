@@ -512,6 +512,14 @@ runTest("matchRoomDiscoveryOversizedName", matchRoomDiscoveryOversizedNameTests)
 runTest("matchRoomDiscoveryBroadcastPin", matchRoomDiscoveryBroadcastPinTests)
 runTest("matchRoomDiscoveryInterfaces", matchRoomDiscoveryInterfacesTests)
 runTest("matchRoomDiscoveryLoopback", matchRoomDiscoveryLoopbackTests)
+// AI 专用 CLI Phase 1（ADR-0022）：纯内核安全引擎、机器人侧 NT4 客户端、受保护本机 IPC、只读 CLI 底座。
+// 租约与仲裁用注入的时钟；NT4 与 IPC 都走真实本机回环（隔离端口 / 隔离目录），不碰固定端口。
+runAllAICoreTests()
+runAllNT4ClientTests()
+aiRunLocalTransportTests()
+aiRunIPCHostTests()
+runAILogExportTests()
+runAICLITests()
 // PR #141 评审修复：入站流饿不死成员端的周期推进、发现套接字的网卡绑定、描述符归属、房主写路径、边界
 runTest("matchRoomTransportInboundFlood", matchRoomTransportInboundFloodTests)
 runTest("matchRoomSocketOwnerRetire", matchRoomSocketOwnerRetireTests)
