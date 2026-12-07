@@ -1,6 +1,6 @@
-// Derived UI state — port of DSModel.uiStatus / uiStatusColor / enableExplanation (DSStyle.swift).
+// Derived UI state — reads backend CoreBridge safety-gate fields as the single source of truth (ADR-0021).
 import { format, t } from "./i18n";
-import type { CoreStatus } from "./core";
+import type { CoreStatus, GlobalStopState } from "./core";
 
 export type Tone = "danger" | "warning" | "success" | "secondary" | "primary";
 
@@ -15,24 +15,89 @@ export interface Derived {
   batteryText: string;
   batteryTone: Tone;
   canEnable: boolean;
+  canStartPractice: boolean;
+  configLocked: boolean;
+  showShortcutHints: boolean;
   explanation: string;
+  enableActionExplanation: string;
+  practiceExplanation: string;
 }
 
 // Indexed by NIMode raw value: 0 teleoperated, 1 test, 2 autonomous.
 const MODE_NAMES = ["遥控", "测试", "自动"];
 
+/** Localized explanation for why global stop monitoring is not ready. Never includes shortcut hints. */
+export function globalStopUnavailableMessage(state: GlobalStopState): string {
+  switch (state) {
+    case "secureInput":
+      return t("macOS 安全输入正在阻止全局停机键。请退出密码输入或关闭终端的安全键盘输入，然后重新检测。");
+    case "notSupported":
+      return t("当前桌面环境不支持全局停机键监听（例如 Wayland），无法使能真实机器人。");
+    case "listenerUnavailable":
+      return t("全局停机键监听器未运行，无法使能机器人。请到「权限与帮助」查看状态，必要时退出并重新打开应用。");
+    case "permissionRequired":
+      return t("全局急停监听未就绪。请在「权限与帮助」开启输入监控并重新检测。");
+    default:
+      return t("全局急停监听尚未就绪，暂不能使能机器人。请到「权限与帮助」查看状态。");
+  }
+}
+
+/** Localized actionable explanation for a backend CoreBridge.Refusal code. */
+export function refusalExplanation(code: string | null | undefined, globalStopState: GlobalStopState): string {
+  if (!code) return "";
+  switch (code) {
+    case "remoteEstop":
+      return t("机器人仍报告急停；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。");
+    case "estopLatched":
+      return t("急停已锁定；复位将请求重启机器人程序。");
+    case "notConnected":
+      return t("先在「连接」页配置机器人。");
+    case "watchdogUnhealthy":
+      return t("界面心跳异常，使能输出已冻结。");
+    case "globalStopUnavailable":
+      return globalStopUnavailableMessage(globalStopState);
+    case "practiceActive":
+      return t("Practice 进行中");
+    case "enabled":
+      return t("机器人已使能，请先失能后再开始练习赛。");
+    case "configChanging":
+      return t("正在应用连接配置，请稍后再使能。");
+    case "modeChanged":
+      return t("切换模式时已先失能；请确认新模式后再重新使能。");
+    default:
+      return format("拒绝使能：%@", code);
+  }
+}
+
+/** Short label for an earlier `enableRefused` event after the blocking condition has already cleared. */
+function refusalShortLabel(code: string): string {
+  switch (code) {
+    case "remoteEstop": return t("机器人报告急停");
+    case "estopLatched": return t("急停已锁定");
+    case "notConnected": return t("未连接机器人");
+    case "watchdogUnhealthy": return t("界面心跳异常");
+    case "globalStopUnavailable": return t("全局急停监听未就绪");
+    case "practiceActive": return t("Practice 进行中");
+    case "enabled": return t("机器人已使能");
+    case "configChanging": return t("正在应用连接配置");
+    case "modeChanged": return t("切换模式时已先失能");
+    default: return code;
+  }
+}
+
 export function derive(s: CoreStatus): Derived {
   const connected = s.commState === "connected";
   const robotEnabled = s.robot.enabled ?? false;
   const robotEstop = s.robot.estop ?? false;
-  const remoteEstopReported = connected && robotEstop && !s.estopLatched;
+  const remoteEstopReported = Boolean(s.remoteEstopReported);
+  const watchdogUnhealthy = s.watchdogTripped || s.watchdogHealthy === false;
 
   let statusText = t("已失能");
   let statusTone: Tone = "secondary";
   let statusSymbol = "circle.inset.filled";
-  if (s.estopLatched || robotEstop) {
+  if (s.estopLatched || remoteEstopReported || robotEstop) {
     statusText = t("急停已锁定"); statusTone = "danger"; statusSymbol = "exclamationmark.octagon.fill";
-  } else if (s.watchdogTripped) {
+  } else if (watchdogUnhealthy) {
     statusText = t("控制已冻结"); statusTone = "warning"; statusSymbol = "exclamationmark.triangle.fill";
   } else if (!connected) {
     statusText = t("未连接机器人"); statusTone = "secondary"; statusSymbol = "antenna.radiowaves.left.and.right.slash";
@@ -57,14 +122,48 @@ export function derive(s: CoreStatus): Derived {
     else if (s.batteryVoltage < 11) batteryTone = "warning";
   }
 
-  let explanation = "";
-  if (s.estopLatched) explanation = t("急停已锁定；复位将请求重启机器人程序。");
-  else if (remoteEstopReported) explanation = t("机器人仍报告急停；请在机器人页检查，或在驾驶页重启机器人程序。");
-  else if (s.watchdogTripped) explanation = t("界面心跳异常，使能输出已冻结。");
-  else if (!connected) explanation = t("先在「连接」页配置机器人。");
-  else if (s.enabled) explanation = t("运行中。按 Return 失能，按空格急停。");
+  // Single source of truth: directly consume backend CoreBridge gate decisions (never recompute locally).
+  const canEnable = Boolean(s.canEnable);
+  const canStartPractice = Boolean(s.canStartPractice);
+  const configLocked = Boolean(s.configLocked);
+  const showShortcutHints = Boolean(s.globalStopReady);
 
-  // SafetyGate.canEnableNow: no re-enable while already enabled.
-  const canEnable = !s.enabled && connected && !s.estopLatched && !robotEstop && !s.watchdogTripped;
-  return { team: s.team, connected, robotEnabled, remoteEstopReported, statusText, statusTone, statusSymbol, batteryText, batteryTone, canEnable, explanation };
+  let explanation = "";
+  if (s.estopLatched) {
+    explanation = refusalExplanation("estopLatched", s.globalStopState);
+  } else if (s.enableRefusal) {
+    explanation = refusalExplanation(s.enableRefusal, s.globalStopState);
+  } else if (s.enabled) {
+    explanation = showShortcutHints
+      ? t("运行中。按 Return 失能，按空格急停。")
+      : t("运行中。全局停机监听未就绪，请使用界面按钮失能或急停。");
+  } else if (!canEnable) {
+    explanation = s.enableRefused ? refusalExplanation(s.enableRefused, s.globalStopState) : t("当前不满足使能条件。");
+  } else if (s.enableRefused === "modeChanged") {
+    explanation = refusalExplanation("modeChanged", s.globalStopState);
+  } else if (s.enableRefused) {
+    explanation = format("上次使能被拒：%@", refusalShortLabel(s.enableRefused));
+  }
+
+  const enableActionExplanation = explanation || t("使能机器人（需已连接、无急停、停机键可用）。");
+  const practiceExplanation = canStartPractice ? "" : refusalExplanation(s.practiceRefusal, s.globalStopState);
+
+  return {
+    team: s.team,
+    connected,
+    robotEnabled,
+    remoteEstopReported,
+    statusText,
+    statusTone,
+    statusSymbol,
+    batteryText,
+    batteryTone,
+    canEnable,
+    canStartPractice,
+    configLocked,
+    showShortcutHints,
+    explanation,
+    enableActionExplanation,
+    practiceExplanation,
+  };
 }
