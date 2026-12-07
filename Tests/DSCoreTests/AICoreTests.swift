@@ -1113,6 +1113,69 @@ func aiSafePathTests() {
         check(true, "a dangling symbolic link cannot be created on this platform; the dangling-link checks are skipped")
     }
 
+    // 悬空链接经「指向根外的目录链接」够到，它的相对目标里带 ..（#172）。
+    // 输入路径里没有 ..。以前父目录先不解析，链接目录名和 .. 被按写法抵消，根外的位置被算回根内。
+    // 布景照原单：root/escape 指向 outside/sub，outside/sub/dangling_rel 指向 ../nonexistent_secret.txt
+    func samePlace(_ left: URL, _ right: URL) -> Bool {
+        #if os(Windows)
+        return left.path.lowercased() == right.path.lowercased()
+        #else
+        return left.path == right.path
+        #endif
+    }
+    let tree = root.appendingPathComponent("tree", isDirectory: true)
+    let treeRoot = tree.appendingPathComponent("root", isDirectory: true)
+    let treeOutside = tree.appendingPathComponent("outside", isDirectory: true)
+    let outsideSub = treeOutside.appendingPathComponent("sub", isDirectory: true)
+    let innerDirectory = treeRoot.appendingPathComponent("inner", isDirectory: true)
+    var nestedLinks = false
+    do {
+        try manager.createDirectory(at: outsideSub, withIntermediateDirectories: true)
+        try manager.createDirectory(at: innerDirectory, withIntermediateDirectories: true)
+        try manager.createSymbolicLink(at: treeRoot.appendingPathComponent("escape"), withDestinationURL: outsideSub)
+        try manager.createSymbolicLink(atPath: outsideSub.path + "/dangling_rel",
+                                        withDestinationPath: "../nonexistent_secret.txt")
+        // 对照用的两条：相对目标带 ..，但落在根内
+        try manager.createSymbolicLink(atPath: innerDirectory.path + "/dangling_up", withDestinationPath: "../inside.txt")
+        try manager.createSymbolicLink(at: treeRoot.appendingPathComponent("alias"), withDestinationURL: innerDirectory)
+        try manager.createSymbolicLink(atPath: innerDirectory.path + "/dangling_rel", withDestinationPath: "../inside2.txt")
+        nestedLinks = AISafePath.isSymbolicLink(treeRoot.appendingPathComponent("escape"))
+            && AISafePath.isSymbolicLink(outsideSub.appendingPathComponent("dangling_rel"))
+            && AISafePath.isSymbolicLink(innerDirectory.appendingPathComponent("dangling_up"))
+            && AISafePath.isSymbolicLink(treeRoot.appendingPathComponent("alias"))
+            && AISafePath.isSymbolicLink(innerDirectory.appendingPathComponent("dangling_rel"))
+    } catch {
+        nestedLinks = false
+    }
+    if nestedLinks {
+        let input = treeRoot.appendingPathComponent("escape/dangling_rel")
+        let expected = treeOutside.appendingPathComponent("nonexistent_secret.txt")
+        let canonical = AISafePath.canonicalURL(input)
+        check(canonical.lastPathComponent == "nonexistent_secret.txt"
+              && samePlace(canonical.deletingLastPathComponent(), AISafePath.canonicalURL(treeOutside)),
+              "a relative dangling link reached through a link out of the root resolves next to that outside directory (\(canonical.path))")
+        check(samePlace(canonical, AISafePath.canonicalURL(expected)),
+              "its canonical location is outside/nonexistent_secret.txt (\(canonical.path))")
+        check(AISafePath.contained(input, within: treeOutside),
+              "the location is inside the outside directory, not inside the root (\(canonical.path))")
+        check(!AISafePath.contained(input, within: treeRoot),
+              "a dangling link with .. behind a link out of the root is not contained (\(canonical.path) in \(AISafePath.canonicalURL(treeRoot).path))")
+        check(!AISafePath.contained(input.appendingPathComponent("deeper.txt"), within: treeRoot),
+              "a missing path below that dangling link is not contained either")
+
+        // 对照：相对目标带 ..、但留在根内的，判定不变
+        let upward = innerDirectory.appendingPathComponent("dangling_up")
+        check(AISafePath.contained(upward, within: treeRoot)
+              && samePlace(AISafePath.canonicalURL(upward), AISafePath.canonicalURL(treeRoot.appendingPathComponent("inside.txt"))),
+              "a relative dangling link whose .. stays inside the root is still contained (\(AISafePath.canonicalURL(upward).path))")
+        let throughAlias = treeRoot.appendingPathComponent("alias/dangling_rel")
+        check(AISafePath.contained(throughAlias, within: treeRoot)
+              && samePlace(AISafePath.canonicalURL(throughAlias), AISafePath.canonicalURL(treeRoot.appendingPathComponent("inside2.txt"))),
+              "the same through a link to a directory inside the root (\(AISafePath.canonicalURL(throughAlias).path))")
+    } else {
+        check(true, "the links for the relative dangling-link case cannot be created on this platform; those checks are skipped")
+    }
+
     #if os(Windows)
     // Windows 打开路径时去掉组件末尾的点：带点的写法打开的是同一个目录。根目录用带点的写法写，子路径还不存在
     let dotted = URL(fileURLWithPath: root.path + ".", isDirectory: true)

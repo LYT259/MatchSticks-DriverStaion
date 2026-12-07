@@ -632,11 +632,19 @@ public final class AILineFramer {
         let budget = max(1, timeoutMs)
         while true {
             if let index = buffer.firstIndex(of: 0x0A) {
+                // 换行符在上限之后：这一行已经超限。读到换行符要先比上限再返回，
+                // 读块有 65_536 字节，超限的那一行常常是带着换行符一起进来的（#178）
+                guard index <= maximumLineBytes else {
+                    buffer.removeAll(keepingCapacity: false)
+                    return .tooLarge(limit: maximumLineBytes)
+                }
                 let line = Data(buffer[0..<index])
                 buffer.removeSubrange(0...index)
                 return .line(line)
             }
-            guard buffer.count < maximumLineBytes else {
+            // 还没见到换行符：缓冲已经超过上限才拒。正好等于上限的那一行是合法的（writeLine 也放行它），
+            // 只是换行符还没到，再读一块（#180）
+            guard buffer.count <= maximumLineBytes else {
                 buffer.removeAll(keepingCapacity: false)
                 return .tooLarge(limit: maximumLineBytes)
             }
