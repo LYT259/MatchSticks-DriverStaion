@@ -304,6 +304,14 @@ private func aiListenerFailure(_ endpoint: AILocalEndpoint) -> AILocalListener.F
 }
 
 /// 跨线程递一个 JSON（接受线程收到的帧交回测试线程）。
+/// 一个值、一把锁：线程里算出来的结果交给等它的那个线程。线程里不去改外面捕获的变量。
+final class AITestCell<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value?
+    func store(_ value: Value) { lock.lock(); stored = value; lock.unlock() }
+    func load() -> Value? { lock.lock(); defer { lock.unlock() }; return stored }
+}
+
 final class AITestBox: @unchecked Sendable {
     private let lock = NSLock()
     private var value: AIJSON?
@@ -527,16 +535,17 @@ func aiListenerStopTests() {
 
     // 它必须立刻返回、什么都不给。有界地等：万一它卡在那里（修复前的 Windows 实现就是这样，
     // 复活的实例没人连就一直在等），接一条连接把它叫醒并记一笔，不让整套测试挂死
-    var late: AILocalListener.Accepted?
-    var lateFailure: AILocalListener.Failure?
+    // 结果放进带锁的盒子里，不在接收线程里改外面捕获的变量
+    let late = AITestCell<AILocalListener.Accepted>()
+    let lateFailure = AITestCell<AILocalListener.Failure>()
     let returned = DispatchSemaphore(value: 0)
     Thread.detachNewThread {
         do {
-            late = try listener.accept(timeoutMs: 80)
+            late.store(try listener.accept(timeoutMs: 80))
         } catch let failure as AILocalListener.Failure {
-            lateFailure = failure
+            lateFailure.store(failure)
         } catch {
-            lateFailure = .system("unexpected")
+            lateFailure.store(.system("unexpected"))
         }
         returned.signal()
     }
@@ -548,10 +557,11 @@ func aiListenerStopTests() {
     }
     check(!hadToUnblock && outcome == .success,
           "a late accept() after stop() returns promptly (had to be unblocked: \(hadToUnblock))")
-    if case .stream = late {
+    if case .stream = late.load() {
         check(false, "a late accept() after stop() hands out no stream")
     } else {
-        check(lateFailure == nil, "a late accept() after stop() returns nothing and does not fail (\(String(describing: lateFailure)))")
+        check(lateFailure.load() == nil,
+              "a late accept() after stop() returns nothing and does not fail (\(String(describing: lateFailure.load())))")
     }
     check(!listener.isListening, "a late accept() does not resurrect the listener")
     check(aiDialFailure(endpoint) == .hostNotRunning, "after stop() nothing answers on the endpoint")

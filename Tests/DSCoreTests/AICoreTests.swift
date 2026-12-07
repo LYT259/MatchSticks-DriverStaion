@@ -1343,7 +1343,7 @@ private func aiAuditLogBody() throws {
               "a digest that grows when it is escaped is still within the limit (\(escapedBytes) bytes)")
         check(escapedDigest.parameters["truncated"].boolValue == true
               && escapedDigest.parameters["originalBytes"].intValue == Int64(AIJSON.encodeToString(escapingBlob).utf8.count),
-              "a truncated digest says so and keeps the original size (\(escapedDigest.parameters["originalBytes"].intValue))")
+              "a truncated digest says so and keeps the original size (\(String(describing: escapedDigest.parameters["originalBytes"].intValue)))")
     } else {
         check(false, "the escaped digest is read back")
     }
