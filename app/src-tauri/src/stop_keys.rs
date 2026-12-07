@@ -257,13 +257,151 @@ mod platform {
     }
 }
 
+// MARK: macOS 监听循环的判定（纯逻辑，三平台可测；macOS 的循环只是系统事实的来源与动作的执行者）
+
+/// macOS 看门狗：监听循环多久没转算卡死
+pub const MACOS_WATCHDOG_STALE_AFTER_MS: u64 = 2_000;
+
+/// 有 tap 时这一拍该上报什么（纯函数）。权限被撤 → 等权限；tap 被系统停用且重新启用无效 → 监听不可用；
+/// 安全输入打开 → 安全输入；其余 → 就绪。
+pub fn macos_tap_state(listen_access: bool, tap_enabled: bool, secure_input: bool) -> i32 {
+    if !listen_access {
+        GLOBAL_STOP::PERMISSION_REQUIRED
+    } else if !tap_enabled {
+        GLOBAL_STOP::LISTENER_UNAVAILABLE
+    } else if secure_input {
+        GLOBAL_STOP::SECURE_INPUT
+    } else {
+        GLOBAL_STOP::READY
+    }
+}
+
+/// macOS 看门狗一拍该上报什么（纯函数，三平台可测）。`last_probe` = 监听循环最近一次转动的时刻（进程启动后的毫秒数），
+/// None = 此刻没有 tap 在转（没权限、tap 建不出来、tap 被系统回收）。没有 tap 时循环自己在报「等权限 / 不可用」，
+/// 看门狗没有可判的对象，更不得凭上一段 tap 留下的旧探测把「等权限」改写成「监听卡死」（Issue #177 的抖动）。
+pub fn macos_watchdog_evidence(last_probe: Option<u64>, now_millis: u64) -> Option<i32> {
+    let last = last_probe?;
+    (now_millis.saturating_sub(last) > MACOS_WATCHDOG_STALE_AFTER_MS).then_some(GLOBAL_STOP::LISTENER_UNAVAILABLE)
+}
+
+/// 监听循环的存活探测账：循环每转一拍记一次时刻，手里没有 tap 时清空。监听线程与看门狗线程共用这一份。
+#[derive(Clone, Debug, Default)]
+pub struct LivenessProbe(Arc<std::sync::atomic::AtomicU64>);
+
+impl LivenessProbe {
+    /// 循环转了一拍。
+    pub fn tick(&self, now_millis: u64) {
+        // 0 专用作「没有 tap 在转」的记号；进程启动后的头一毫秒记成 1
+        self.0.store(now_millis.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 手里没有 tap 了：之前记下的探测不再算数。
+    pub fn release(&self) {
+        self.0.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 最近一次转动的时刻；None = 没有 tap 在转。
+    pub fn last_tick(&self) -> Option<u64> {
+        match self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            last => Some(last),
+        }
+    }
+}
+
+/// 事件 tap 的标识（生产里是 CFMachPort；这里只用一个整数，判定逻辑不碰指针）。
+pub type TapId = usize;
+
+/// macOS 监听循环用到的系统调用。生产实现包着 CoreGraphics / CoreFoundation；测试换成按剧本回答的假系统。
+pub trait MacListenSystem {
+    /// CGPreflightListenEventAccess：输入监控是否已授权
+    fn listen_access(&self) -> bool;
+    /// CGEventTapCreate：None = 没建出来
+    fn create_tap(&mut self) -> Option<TapId>;
+    /// 把新建的 tap 挂到本线程的运行循环上
+    fn attach_tap(&mut self, tap: TapId);
+    /// CGEventTapIsEnabled
+    fn tap_enabled(&self, tap: TapId) -> bool;
+    /// CGEventTapEnable(true)
+    fn enable_tap(&mut self, tap: TapId);
+    /// IsSecureEventInputEnabled
+    fn secure_input(&self) -> bool;
+    /// 转一小会儿运行循环；true = 返回 kCFRunLoopRunFinished（运行循环里没有源了：tap 被系统回收）
+    fn run_loop(&mut self, tap: TapId) -> bool;
+    /// 丢掉被回收的 tap
+    fn discard_tap(&mut self, tap: TapId);
+    /// 手里没有 tap 可跑时等一个探测间隔
+    fn wait(&mut self);
+    /// 现在的时刻（进程启动后的毫秒数）
+    fn now_millis(&self) -> u64;
+}
+
+/// macOS 全局停机监听的状态机：手里有没有 tap、这一拍上报什么、存活探测记什么。
+pub struct MacListener {
+    tap: Option<TapId>,
+    probe: LivenessProbe,
+    readiness: Readiness,
+}
+
+impl MacListener {
+    pub fn new(readiness: Readiness) -> Self {
+        Self { tap: None, probe: LivenessProbe::default(), readiness }
+    }
+
+    /// 给看门狗线程用的存活探测账。
+    pub fn probe(&self) -> LivenessProbe {
+        self.probe.clone()
+    }
+
+    /// 跑一拍：没有 tap 就先看权限、再建 tap；有 tap 就判这一拍的状态、上报、记探测、转运行循环。
+    pub fn step<S: MacListenSystem>(&mut self, system: &mut S) {
+        let tap = match self.tap {
+            Some(tap) => tap,
+            None => {
+                if !system.listen_access() {
+                    // 未授权：不建 tap，等用户在「权限与帮助」里发起请求
+                    self.readiness.publish(GLOBAL_STOP::PERMISSION_REQUIRED);
+                    system.wait();
+                    return;
+                }
+                let Some(created) = system.create_tap() else {
+                    self.readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+                    system.wait();
+                    return;
+                };
+                self.tap = Some(created);
+                system.attach_tap(created);
+                created
+            }
+        };
+        let listen_access = system.listen_access();
+        let tap_enabled = if !listen_access {
+            false
+        } else if !system.tap_enabled(tap) {
+            // tap 被系统停用：先尝试恢复，仍不可用才报未就绪
+            system.enable_tap(tap);
+            system.tap_enabled(tap)
+        } else {
+            true
+        };
+        let secure_input = listen_access && tap_enabled && system.secure_input();
+        self.readiness.publish(macos_tap_state(listen_access, tap_enabled, secure_input));
+        self.probe.tick(system.now_millis());
+        if system.run_loop(tap) {
+            // 运行循环没有源了（tap 被系统回收）：丢掉它，下一轮重建
+            system.discard_tap(tap);
+            self.tap = None;
+        }
+    }
+}
+
 // MARK: macOS — CGEventTap listenOnly
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{Readiness, GLOBAL_STOP};
+    use super::{LivenessProbe, MacListenSystem, MacListener, Readiness, TapId, macos_watchdog_evidence};
     use std::ffi::{c_double, c_int, c_long, c_void};
-    use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicPtr, Ordering};
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
 
@@ -285,7 +423,6 @@ mod platform {
     // kCFRunLoopRunFinished
     const K_CF_RUN_LOOP_RUN_FINISHED: c_int = 1;
     const PROBE_INTERVAL: Duration = Duration::from_millis(250);
-    const STALE_AFTER_MS: u64 = 2_000;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
@@ -314,8 +451,6 @@ mod platform {
 
     static READINESS: OnceLock<Readiness> = OnceLock::new();
     static TAP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-    /// 监听循环最近一次探测的时刻（进程启动后的毫秒数）；0 = 还没转过
-    static LAST_PROBE: AtomicU64 = AtomicU64::new(0);
     static STARTED: OnceLock<Instant> = OnceLock::new();
 
     extern "C" fn tap_callback(_proxy: CGEventTapProxy, kind: c_int, event: CGEventRef, _user: *mut c_void) -> CGEventRef {
@@ -348,70 +483,88 @@ mod platform {
     pub fn run(readiness: Readiness) {
         let _ = READINESS.set(readiness.clone());
         let _ = STARTED.set(Instant::now());
+        // 判定、上报与存活探测都在 MacListener 里；这里只把 CoreGraphics / CoreFoundation 的事实交给它、执行它的动作
+        let mut listener = MacListener::new(readiness.clone());
         std::thread::Builder::new()
             .name("ds-global-stop-watchdog".into())
             .spawn({
                 let readiness = readiness.clone();
-                move || watchdog(readiness)
+                let probe = listener.probe();
+                move || watchdog(readiness, probe)
             })
             .ok();
-        let mut tap: MachPortRef = std::ptr::null_mut();
+        let mut system = System;
         loop {
-            unsafe {
-                if tap.is_null() {
-                    if !CGPreflightListenEventAccess() {
-                        // 未授权：不建 tap，等用户在「权限与帮助」里发起请求
-                        readiness.publish(GLOBAL_STOP::PERMISSION_REQUIRED);
-                        std::thread::sleep(PROBE_INTERVAL);
-                        continue;
-                    }
-                    tap = CGEventTapCreate(K_CG_SESSION_EVENT_TAP, K_CG_HEAD_INSERT_EVENT_TAP, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
-                                           1u64 << K_CG_EVENT_KEY_DOWN, tap_callback, std::ptr::null_mut());
-                    if tap.is_null() {
-                        readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
-                        std::thread::sleep(PROBE_INTERVAL);
-                        continue;
-                    }
-                    TAP.store(tap, Ordering::Relaxed);
-                    CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0), kCFRunLoopDefaultMode);
-                }
-                let evidence = if !CGPreflightListenEventAccess() {
-                    GLOBAL_STOP::PERMISSION_REQUIRED
-                } else if !CGEventTapIsEnabled(tap) {
-                    // tap 被系统停用：先尝试恢复，仍不可用才报未就绪
-                    CGEventTapEnable(tap, true);
-                    if CGEventTapIsEnabled(tap) { secure_or_ready() } else { GLOBAL_STOP::LISTENER_UNAVAILABLE }
-                } else {
-                    secure_or_ready()
-                };
-                readiness.publish(evidence);
-                LAST_PROBE.store(millis_since_start(), Ordering::Relaxed);
-                if CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0) == K_CF_RUN_LOOP_RUN_FINISHED {
-                    // 运行循环没有源了（tap 被系统回收）：丢掉它，下一轮重建
-                    TAP.store(std::ptr::null_mut(), Ordering::Relaxed);
-                    tap = std::ptr::null_mut();
-                }
-            }
+            listener.step(&mut system);
         }
     }
 
-    unsafe fn secure_or_ready() -> i32 {
-        if IsSecureEventInputEnabled() { GLOBAL_STOP::SECURE_INPUT } else { GLOBAL_STOP::READY }
-    }
-
-    /// 监听循环的存活探测：循环卡住（回调里阻塞、系统不再调度）超过 2 秒 → 未就绪。
-    fn watchdog(readiness: Readiness) {
+    /// 存活探测：循环卡住（回调里阻塞、系统不再调度）超过 2 秒 → 未就绪。判定见 macos_watchdog_evidence。
+    fn watchdog(readiness: Readiness, probe: LivenessProbe) {
         loop {
             std::thread::sleep(Duration::from_millis(500));
-            let last = LAST_PROBE.load(Ordering::Relaxed);
-            if last != 0 && millis_since_start().saturating_sub(last) > STALE_AFTER_MS {
-                readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+            if let Some(state) = macos_watchdog_evidence(probe.last_tick(), millis_since_start()) {
+                readiness.publish(state);
             }
         }
     }
 
     fn millis_since_start() -> u64 {
         STARTED.get().map(|started| started.elapsed().as_millis() as u64).unwrap_or(0)
+    }
+
+    /// 真系统：CoreGraphics / CoreFoundation 调用。只在监听线程上用。
+    struct System;
+
+    impl MacListenSystem for System {
+        fn listen_access(&self) -> bool {
+            unsafe { CGPreflightListenEventAccess() }
+        }
+
+        fn create_tap(&mut self) -> Option<TapId> {
+            // 只读：事件原样放行
+            let tap = unsafe {
+                CGEventTapCreate(K_CG_SESSION_EVENT_TAP, K_CG_HEAD_INSERT_EVENT_TAP, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                                 1u64 << K_CG_EVENT_KEY_DOWN, tap_callback, std::ptr::null_mut())
+            };
+            (!tap.is_null()).then(|| tap as TapId)
+        }
+
+        fn attach_tap(&mut self, tap: TapId) {
+            TAP.store(tap as MachPortRef, Ordering::Relaxed);
+            unsafe {
+                CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(std::ptr::null(), tap as MachPortRef, 0),
+                                   kCFRunLoopDefaultMode);
+            }
+        }
+
+        fn tap_enabled(&self, tap: TapId) -> bool {
+            unsafe { CGEventTapIsEnabled(tap as MachPortRef) }
+        }
+
+        fn enable_tap(&mut self, tap: TapId) {
+            unsafe { CGEventTapEnable(tap as MachPortRef, true) }
+        }
+
+        fn secure_input(&self) -> bool {
+            unsafe { IsSecureEventInputEnabled() }
+        }
+
+        fn run_loop(&mut self, _tap: TapId) -> bool {
+            unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0) == K_CF_RUN_LOOP_RUN_FINISHED }
+        }
+
+        fn discard_tap(&mut self, _tap: TapId) {
+            TAP.store(std::ptr::null_mut(), Ordering::Relaxed);
+        }
+
+        fn wait(&mut self) {
+            std::thread::sleep(PROBE_INTERVAL);
+        }
+
+        fn now_millis(&self) -> u64 {
+            millis_since_start()
+        }
     }
 
     pub fn request_listen_access() -> bool {

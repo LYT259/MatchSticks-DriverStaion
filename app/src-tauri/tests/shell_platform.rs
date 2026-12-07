@@ -640,3 +640,219 @@ fn listen_access_is_not_requestable_on_this_platform() {
     assert_eq!(matchsticks_driver_station_lib::stop_keys::request_listen_access(), 0,
                "非 macOS 平台没有可请求的输入监控权限，core_request_listen_access 必须返回 0");
 }
+
+// MARK: macOS 全局停机监听的状态机（Issue #177）。循环的判定抽成了由注入的「系统」驱动的状态机：这里用按剧本
+// 回答的假系统（时钟由测试拨，不开真的 tap），生产里换成 CoreGraphics / CoreFoundation。
+
+use matchsticks_driver_station_lib::stop_keys::{macos_watchdog_evidence, MacListenSystem, MacListener, Readiness, TapId};
+
+/// 按剧本回答的假系统。
+struct FakeMacSystem {
+    listen_access: bool,
+    tap_create_succeeds: bool,
+    tap_enabled: bool,
+    /// 系统停用 tap 之后，CGEventTapEnable 还能不能救回来
+    enable_works: bool,
+    secure_input: bool,
+    /// run_loop 返回「没有源了」：tap 被系统回收
+    tap_reclaimed: bool,
+    now: u64,
+    taps_created: usize,
+    discards: usize,
+    waits: usize,
+}
+
+impl FakeMacSystem {
+    fn healthy() -> Self {
+        Self {
+            listen_access: true,
+            tap_create_succeeds: true,
+            tap_enabled: true,
+            enable_works: true,
+            secure_input: false,
+            tap_reclaimed: false,
+            now: 0,
+            taps_created: 0,
+            discards: 0,
+            waits: 0,
+        }
+    }
+}
+
+impl MacListenSystem for FakeMacSystem {
+    fn listen_access(&self) -> bool {
+        self.listen_access
+    }
+    fn create_tap(&mut self) -> Option<TapId> {
+        self.taps_created += 1;
+        self.tap_create_succeeds.then_some(self.taps_created)
+    }
+    fn attach_tap(&mut self, _tap: TapId) {}
+    fn tap_enabled(&self, _tap: TapId) -> bool {
+        self.tap_enabled
+    }
+    fn enable_tap(&mut self, _tap: TapId) {
+        self.tap_enabled = self.enable_works;
+    }
+    fn secure_input(&self) -> bool {
+        self.secure_input
+    }
+    fn run_loop(&mut self, _tap: TapId) -> bool {
+        self.now += 250;
+        self.tap_reclaimed
+    }
+    fn discard_tap(&mut self, _tap: TapId) {
+        self.discards += 1;
+    }
+    fn wait(&mut self) {
+        self.now += 250;
+        self.waits += 1;
+    }
+    fn now_millis(&self) -> u64 {
+        self.now
+    }
+}
+
+/// 让监听循环与看门狗一起跑 `millis` 毫秒：每 250ms 循环走一拍，每 500ms 看门狗出一拍（与生产的间隔一致）。
+/// 返回每一拍之后桥接层看到的状态。
+fn run_together(listener: &mut MacListener, system: &mut FakeMacSystem, readiness: &Readiness, core: &Core, millis: u64)
+    -> Vec<String> {
+    let end = system.now + millis;
+    let mut seen = Vec::new();
+    while system.now < end {
+        listener.step(system);
+        if system.now % 500 == 0 {
+            if let Some(state) = macos_watchdog_evidence(listener.probe().last_tick(), system.now) {
+                readiness.publish(state);
+            }
+        }
+        seen.push(core.status().expect("status json")["globalStopState"].as_str().unwrap_or("?").to_string());
+    }
+    seen
+}
+
+#[test]
+fn macos_listener_that_lost_its_tap_stays_on_permission_required() {
+    // Issue #177：tap 曾正常转过（存活探测非 0），之后被系统回收、输入监控权限又被撤。循环每 250ms 报「等权限」；
+    // 看门狗若还拿着上一段 tap 留下的旧探测，2 秒后每 500ms 把状态改写成「监听不可用」，两边来回抖。
+    let core = Core::new().expect("ds_core_new");
+    let readiness = Readiness::new(core.clone_ref());
+    let mut listener = MacListener::new(readiness.clone());
+    let mut system = FakeMacSystem::healthy();
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 1_000), vec!["ready"; 4]);
+    assert_eq!(system.discards, 0, "系统没有回收 tap");
+    // 系统回收了 tap，权限也被撤
+    system.tap_reclaimed = true;
+    system.listen_access = false;
+    let seen = run_together(&mut listener, &mut system, &readiness, &core, 4_000);
+    assert_eq!(system.discards, 1, "tap 被回收的那一拍要丢掉它");
+    assert!(seen.iter().all(|state| state == "permissionRequired"),
+            "tap 被回收、权限被撤之后必须一直是「等权限」：看门狗不得凭上一段 tap 的旧探测把状态改写成「监听不可用」：{seen:?}");
+    assert_eq!(system.taps_created, 1, "没有权限不得再去建 tap");
+    // 重新授权：重建 tap，回到就绪
+    system.listen_access = true;
+    system.tap_reclaimed = false;
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 1_000), vec!["ready"; 4]);
+    assert_eq!(system.taps_created, 2, "重新授权后重建 tap");
+}
+
+#[test]
+fn macos_tap_states_follow_permission_tap_and_secure_input() {
+    use matchsticks_driver_station_lib::stop_keys::macos_tap_state as state;
+    assert_eq!(state(true, true, false), GLOBAL_STOP::READY);
+    assert_eq!(state(true, true, true), GLOBAL_STOP::SECURE_INPUT, "安全输入打开时读不到停机键");
+    assert_eq!(state(true, false, false), GLOBAL_STOP::LISTENER_UNAVAILABLE, "tap 停用且救不回来");
+    // 权限优先：被撤之后 tap 还在不开都不重要，原因只能是「等权限」
+    assert_eq!(state(false, true, false), GLOBAL_STOP::PERMISSION_REQUIRED);
+    assert_eq!(state(false, false, false), GLOBAL_STOP::PERMISSION_REQUIRED);
+    assert_eq!(state(false, true, true), GLOBAL_STOP::PERMISSION_REQUIRED);
+}
+
+#[test]
+fn macos_watchdog_evidence_only_judges_a_loop_that_holds_a_tap() {
+    use matchsticks_driver_station_lib::stop_keys::{macos_watchdog_evidence as evidence, MACOS_WATCHDOG_STALE_AFTER_MS};
+    assert_eq!(MACOS_WATCHDOG_STALE_AFTER_MS, 2_000);
+    // 没有 tap 在转：看门狗没有可判的对象
+    assert_eq!(evidence(None, 0), None);
+    assert_eq!(evidence(None, 10_000), None);
+    // 有 tap 在转：刚转过不算卡死，超过 2 秒没转才算
+    assert_eq!(evidence(Some(1_000), 1_000), None);
+    assert_eq!(evidence(Some(1_000), 3_000), None, "刚好 2 秒不算卡死");
+    assert_eq!(evidence(Some(1_000), 3_001), Some(GLOBAL_STOP::LISTENER_UNAVAILABLE));
+    assert_eq!(evidence(Some(9_000), 1_000), None, "时刻倒退不算卡死");
+}
+
+#[test]
+fn macos_watchdog_still_catches_a_stuck_loop() {
+    // tap 在跑、循环卡住（回调里阻塞、系统不再调度）：探测不再更新，2 秒后看门狗必须报未就绪。
+    // #177 的修法只是让「没有 tap」不再留旧探测，不得削弱这一条。
+    let core = Core::new().expect("ds_core_new");
+    let readiness = Readiness::new(core.clone_ref());
+    let mut listener = MacListener::new(readiness.clone());
+    let mut system = FakeMacSystem::healthy();
+    run_together(&mut listener, &mut system, &readiness, &core, 1_000);
+    // 探测在转运行循环之前记：4 拍之后时钟走到 1000，最近一次探测是 750
+    assert_eq!(listener.probe().last_tick(), Some(750), "每一拍都记探测");
+    // 循环卡在下一拍的运行循环里，时间照走
+    assert_eq!(macos_watchdog_evidence(listener.probe().last_tick(), 2_750), None, "刚好 2 秒不算卡死");
+    assert_eq!(macos_watchdog_evidence(listener.probe().last_tick(), 2_751), Some(GLOBAL_STOP::LISTENER_UNAVAILABLE));
+    assert_eq!(core.status().expect("status json")["globalStopState"], "ready", "看门狗的判定还没上报时，桥接层仍是就绪");
+    assert!(readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE));
+    assert_eq!(core.status().expect("status json")["globalStopState"], "listenerUnavailable");
+}
+
+#[test]
+fn macos_listener_waits_for_permission_without_creating_a_tap() {
+    let core = Core::new().expect("ds_core_new");
+    let readiness = Readiness::new(core.clone_ref());
+    let mut listener = MacListener::new(readiness.clone());
+    let mut system = FakeMacSystem::healthy();
+    system.listen_access = false;
+    let seen = run_together(&mut listener, &mut system, &readiness, &core, 750);
+    assert_eq!(seen, vec!["permissionRequired"; 3]);
+    assert_eq!(system.taps_created, 0, "未授权不建 tap");
+    assert_eq!(system.waits, 3, "每拍等一个探测间隔");
+    assert_eq!(listener.probe().last_tick(), None, "没有 tap 在转，就没有存活探测");
+    // 授权之后：建 tap、上报就绪
+    system.listen_access = true;
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 250), vec!["ready"]);
+    assert_eq!(system.taps_created, 1);
+    assert_eq!(listener.probe().last_tick(), Some(750), "建出 tap 的那一拍就记探测");
+}
+
+#[test]
+fn macos_listener_reports_unavailable_while_the_tap_cannot_be_created() {
+    let core = Core::new().expect("ds_core_new");
+    let readiness = Readiness::new(core.clone_ref());
+    let mut listener = MacListener::new(readiness.clone());
+    let mut system = FakeMacSystem::healthy();
+    system.tap_create_succeeds = false;
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 750), vec!["listenerUnavailable"; 3]);
+    assert_eq!(system.taps_created, 3, "每一拍都重试建 tap");
+    assert_eq!(listener.probe().last_tick(), None, "没有 tap 在转，就没有存活探测");
+    // 系统恢复之后建出来了：上报就绪
+    system.tap_create_succeeds = true;
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 250), vec!["ready"]);
+}
+
+#[test]
+fn macos_listener_reenables_a_disabled_tap_and_reports_secure_input() {
+    let core = Core::new().expect("ds_core_new");
+    let readiness = Readiness::new(core.clone_ref());
+    let mut listener = MacListener::new(readiness.clone());
+    let mut system = FakeMacSystem::healthy();
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 250), vec!["ready"]);
+    // 安全输入（密码框等）打开：读不到停机键，如实上报；循环照常在转
+    system.secure_input = true;
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 500), vec!["secureInput"; 2]);
+    assert_eq!(listener.probe().last_tick(), Some(500), "安全输入期间循环照常在转");
+    // tap 被系统停用、重新启用有效：恢复
+    system.secure_input = false;
+    system.tap_enabled = false;
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 250), vec!["ready"]);
+    // tap 被系统停用、重新启用无效：监听不可用；循环本身还在转，看门狗不插手
+    system.enable_works = false;
+    system.tap_enabled = false;
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 2_500), vec!["listenerUnavailable"; 10]);
+    assert_eq!(system.discards, 0, "tap 停用不等于被回收");
+}
