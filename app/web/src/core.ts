@@ -111,7 +111,8 @@ export const core = {
   practiceStop: () => invoke<number>("core_practice_stop"),
   practicePresets: () => invoke<PracticePreset[]>("core_practice_presets"),
   request: (rebootRoboRIO: boolean, restartCode: boolean) =>
-    invoke<number>("core_request", { rebootRoboRIO, restartCode }),
+    // Tauri 2 命令宏按 camelCase 将 Rust 参数 reboot_roborio 映射为 rebootRoborio
+    invoke<number>("core_request", { rebootRoborio: rebootRoboRIO, restartCode }),
   onStatus: (handler: (status: CoreStatus) => void) =>
     listen<CoreStatus>("core://status", (event) => handler(event.payload)),
 };
