@@ -8,8 +8,8 @@
 //!   macOS   CGEventTap（session tap，listenOnly）+ 输入监控权限 + 安全输入检测；监听循环另有存活探测
 //!   Windows WH_KEYBOARD_LL 低级钩子（只观察、总是 CallNextHookEx）；钩子回调靠本线程的消息泵投递，所以存活
 //!           证据 = 消息泵在转。这只是必要条件：泵在转不等于钩子还挂着（见 Windows 段 watchdog 的说明）
-//!   Linux   X11 XInput2 原始按键事件（root 窗口上被动接收、只订阅主设备，不抓键）；Wayland 没有全局只读观察的
-//!           手段，如实上报 notSupported
+//!   Linux   X11 XInput2 原始按键事件（root 窗口上被动接收、订阅所有设备并按设备层级去重，不抓键）；Wayland 没有
+//!           全局只读观察的手段，如实上报 notSupported
 use crate::ffi::{Core, GLOBAL_STOP, StopKey, StopSource};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -49,11 +49,106 @@ pub fn stop_key_from_x11_keysym(keysym: u32) -> Option<i32> {
 /// XInput2 原始按键事件订阅在哪些设备上（`XISelectEvents` 的 deviceid；x11rb 0.13 没有这两个常量，取值出自 XInput2.h）：
 /// `XIAllDevices = 0` 是主设备 + 从设备，一次物理按键会各发一条；`XIAllMasterDevices = 1` 只有主设备。
 ///
-/// 只订阅主设备。实测（实体 Linux 主机的 Xvfb，XTEST 假按键，x11rb 与 xdotool 两种注入）：订阅 0 时 12 次按键收到
-/// 24 条（从设备一条、主设备一条，紧挨着到）；订阅 1 时恰好 12 条，keycode 相同。
-/// 已知限制（按 XInput2 的设备层级推断，未实测——Xvfb 上造不出这种事件源）：被客户端从主设备上摘下来的键盘
-/// （浮动从设备）没有主设备，这里收不到它的按键。
-pub const X11_RAW_KEY_DEVICES: u16 = 1;
+/// 订阅所有设备。只订阅主设备时，被客户端从主设备上摘下来的键盘（浮动从设备：`xinput float`、部分 KVM 与输入共享
+/// 工具）没有主设备，它的后台停机键就收不到（Issue #148）。多出来的那一份（已挂载从设备的拷贝）由层级过滤丢掉，
+/// 见 [`X11Hierarchy`]。
+/// 实测（实体 Linux 主机的 Xvfb，XTEST 假按键）：订阅 0 时 12 次按键收到 24 条（从设备一条、主设备一条，紧挨着到）；
+/// 订阅 1 时恰好 12 条，keycode 相同。
+pub const X11_RAW_KEY_DEVICES: u16 = 0;
+
+// MARK: X11 设备层级（纯逻辑，三平台可测；Linux 的事件循环只是把 XIQueryDevice 的回复折成设备记录交给它）
+
+/// XIQueryDevice 报告的设备用途（XInput2.h）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X11DeviceUse {
+    /// 没有挂在任何主设备上的从设备
+    FloatingSlave,
+    MasterPointer,
+    MasterKeyboard,
+    SlavePointer,
+    SlaveKeyboard,
+}
+
+impl X11DeviceUse {
+    /// 按线上取值折过来（XInput2.h：XIMasterPointer 1、XIMasterKeyboard 2、XISlavePointer 3、XISlaveKeyboard 4、
+    /// XIFloatingSlave 5）。不认识的值返回 None，那条设备记录不进表。
+    pub fn from_wire(value: u16) -> Option<Self> {
+        match value {
+            1 => Some(Self::MasterPointer),
+            2 => Some(Self::MasterKeyboard),
+            3 => Some(Self::SlavePointer),
+            4 => Some(Self::SlaveKeyboard),
+            5 => Some(Self::FloatingSlave),
+            _ => None,
+        }
+    }
+}
+
+/// 一条设备记录里监听用得着的部分（XIQueryDevice 的 XIDeviceInfo）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct X11Device {
+    pub id: u16,
+    pub usage: X11DeviceUse,
+    /// 从设备挂在哪个主设备上。主设备的 attachment 是与它配对的另一个主设备；浮动从设备的 attachment
+    /// 没有定义（XI2proto.h），所以认浮动设备只看 usage。
+    pub attachment: u16,
+}
+
+impl X11Device {
+    /// 已挂在主键盘上的从键盘：它每发一条原始按键，主键盘那份也跟着来一份。
+    pub fn is_attached_slave_keyboard(self) -> bool {
+        self.usage == X11DeviceUse::SlaveKeyboard && self.attachment != 0
+    }
+}
+
+/// 一条原始按键事件上报还是丢弃。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawKeyVerdict {
+    /// 上报：主键盘那份，或者没有主设备的浮动键盘的唯一一份
+    Report,
+    /// 丢弃：已挂载从键盘那份，主键盘那份跟在后面
+    Drop,
+}
+
+/// 设备层级表：一条原始按键事件上报还是丢弃，只看它。表来自 XIQueryDevice，起来时建一次，之后每收到
+/// XI_HierarchyChanged 就整个换掉。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct X11Hierarchy {
+    devices: HashMap<u16, X11Device>,
+}
+
+impl X11Hierarchy {
+    /// 按服务器报的设备表整个换掉。
+    pub fn rebuild(&mut self, devices: impl IntoIterator<Item = X11Device>) {
+        self.devices.clear();
+        self.devices.extend(devices.into_iter().map(|device| (device.id, device)));
+    }
+
+    pub fn get(&self, id: u16) -> Option<X11Device> {
+        self.devices.get(&id).copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.devices.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.devices.is_empty()
+    }
+
+    /// 一条原始按键事件（按它的 deviceid）上报还是丢弃。
+    ///
+    /// 只丢「已挂在主键盘上的从键盘」那一份：它的主键盘那份跟在后面，两份都报会让一次物理按键报两次停机键。
+    /// 其余一律上报：主键盘那份、没有主设备的浮动键盘那份（Issue #148）、不在表里的设备。宁可多报不可漏报——
+    /// 停机键的动作只有急停、失能、自动阶段中止三种，都是单向的停止（CoreBridge.stopAction），重复上报是把同一个
+    /// 停止动作再做一次；漏报是操作员按了停机键而机器人没停。
+    pub fn raw_key_verdict(&self, deviceid: u16) -> RawKeyVerdict {
+        match self.devices.get(&deviceid) {
+            Some(device) if device.is_attached_slave_keyboard() => RawKeyVerdict::Drop,
+            _ => RawKeyVerdict::Report,
+        }
+    }
+}
 
 // MARK: keycode → 停机键（纯逻辑，三平台可测；X11 的事件循环只是它的数据来源与调用方）
 
@@ -234,6 +329,11 @@ pub fn spawn_global_stop_listener(core: Core) {
         .spawn(move || platform::run(readiness))
         .ok();
 }
+
+/// Linux：X11 停机键监听在一条连接上的状态。测试在真 X 服务器上喂真事件（tests/stop_keys_linux.rs）。
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use platform::X11Listener;
 
 /// 请求系统授予「输入监控」（macOS 首次调用会弹系统提示；已授权时立即返回 true）。
 /// 其余平台没有对应权限，恒为 0。返回 1 = 已授权 / 已发起请求。
@@ -693,10 +793,11 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{KeyLookup, Readiness, StopKeyTable, GLOBAL_STOP};
+    use super::{KeyLookup, RawKeyVerdict, Readiness, StopKeyTable, X11Device, X11DeviceUse, X11Hierarchy, GLOBAL_STOP};
     use std::time::Duration;
     use x11rb::connection::Connection;
     use x11rb::protocol::xinput;
+    use x11rb::protocol::xproto;
     use x11rb::protocol::Event;
     use x11rb::rust_connection::RustConnection;
     // x11rb 把扩展请求放在两个同名的 ConnectionExt trait 里，方法名带扩展前缀；不导入就调不到
@@ -736,31 +837,97 @@ mod platform {
         let (conn, screen) = x11rb::connect(None)?;
         let root = conn.setup().roots.get(screen).map(|setup| setup.root).ok_or("no default screen")?;
         conn.xinput_xi_query_version(2, 0)?.reply()?;
-        // root 窗口上被动接收原始按键：不抓键（XGrabKey 会吞键），不影响任何客户端。只订阅主设备（见
-        // X11_RAW_KEY_DEVICES 的实测记录）：XIAllDevices 会让同一次按键从从设备、主设备各报一次停机键。
-        conn.xinput_xi_select_events(root, &[xinput::EventMask {
-            deviceid: super::X11_RAW_KEY_DEVICES,
-            mask: vec![xinput::XIEventMask::RAW_KEY_PRESS],
-        }])?.check()?;
-        let mut table = load_stop_key_table(&conn)?;
+        let mut listener = X11Listener::attach(&conn, root)?;
         readiness.publish(GLOBAL_STOP::READY);
         loop {
-            match conn.wait_for_event()? {
-                // 查表只查内存。查不到（普通键、不在表里的 keycode）就丢弃：不在事件循环里做任何同步 IPC
-                Event::XinputRawKeyPress(key) => {
-                    let keycode = u8::try_from(key.detail).unwrap_or(u8::MAX);
-                    if let KeyLookup::StopKey(stop_key) = table.lookup(keycode) {
-                        readiness.report(stop_key);
-                    }
-                }
-                // 键盘映射变了（换键盘 / 改布局）：只有这时才重新取一次 GetKeyboardMapping
-                Event::MappingNotify(_) => {
-                    let (per_keycode, keysyms) = keyboard_mapping(&conn)?;
-                    table.reload(per_keycode, keysyms)?;
-                }
-                Event::Error(error) => return Err(format!("X11 error event: {error:?}").into()),
-                _ => {}
+            let event = conn.wait_for_event()?;
+            if let Some(stop_key) = listener.handle(&conn, &event)? {
+                readiness.report(stop_key);
             }
+        }
+    }
+
+    /// X11 停机键监听在一条连接上的全部状态（连接本身除外）。生产里由 listen 驱动；测试在真 X 服务器上喂真事件
+    /// （tests/stop_keys_linux.rs）。
+    pub struct X11Listener {
+        pub hierarchy: X11Hierarchy,
+        pub table: StopKeyTable,
+    }
+
+    impl X11Listener {
+        /// 订阅事件并建好两张表。订阅、XIQueryDevice、GetKeyboardMapping 任一失败都返回 Err。
+        pub fn attach(conn: &RustConnection, root: xproto::Window) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+            // root 窗口上被动接收原始按键：不抓键（XGrabKey 会吞键），不影响任何客户端。
+            // 订阅所有设备（见 X11_RAW_KEY_DEVICES），多出来的那一份由层级过滤丢掉。
+            // 层级事件只能选在 XIAllDevices 上；同一个 deviceid 传两条掩码是后者覆盖前者（Xorg 1.21 实测），
+            // 所以两个事件位放进同一个掩码字。
+            conn.xinput_xi_select_events(root, &[xinput::EventMask {
+                deviceid: super::X11_RAW_KEY_DEVICES,
+                mask: vec![xinput::XIEventMask::RAW_KEY_PRESS | xinput::XIEventMask::HIERARCHY],
+            }])?.check()?;
+            let mut hierarchy = X11Hierarchy::default();
+            query_hierarchy(conn, &mut hierarchy)?;
+            Ok(Self { hierarchy, table: load_stop_key_table(conn)? })
+        }
+
+        /// 处理一条事件。返回 Some(停机键) = 上报它。层级变化与键盘映射变化会在这条连接上各做一次同步请求
+        /// （都很少发生；按键事件本身不触发任何请求）。
+        pub fn handle(&mut self, conn: &RustConnection, event: &Event) -> Result<Option<i32>, String> {
+            match classify(&self.hierarchy, &mut self.table, event)? {
+                X11EventStep::StopKey(stop_key) => Ok(Some(stop_key)),
+                X11EventStep::ReloadHierarchy => query_hierarchy(conn, &mut self.hierarchy).map_err(|error| error.to_string()).map(|_| None),
+                X11EventStep::ReloadKeymap => {
+                    let (per_keycode, keysyms) = keyboard_mapping(conn).map_err(|error| error.to_string())?;
+                    self.table.reload(per_keycode, keysyms)?;
+                    Ok(None)
+                }
+                X11EventStep::Nothing => Ok(None),
+            }
+        }
+    }
+
+    /// XIQueryDevice 的设备范围：所有设备，主设备与从设备都要进表（XInput2.h：XIAllDevices = 0）。
+    /// 与订阅用的 [`super::X11_RAW_KEY_DEVICES`] 取值相同，但含义不同（一个是收谁的事件，一个是查谁的记录），分开写。
+    const XI_ALL_DEVICES: u16 = 0;
+
+    /// 向服务器取设备表（XIQueryDevice，一次同步 IPC）。只在起来时与层级变化后调用。
+    fn query_hierarchy(conn: &RustConnection, hierarchy: &mut X11Hierarchy) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let reply = conn.xinput_xi_query_device(XI_ALL_DEVICES)?.reply()?;
+        hierarchy.rebuild(reply.infos.iter().filter_map(|info| {
+            Some(X11Device { id: info.deviceid, usage: X11DeviceUse::from_wire(u16::from(info.type_))?, attachment: info.attachment })
+        }));
+        Ok(())
+    }
+
+    /// 一条 X 事件该做什么。
+    enum X11EventStep {
+        /// 上报这个停机键
+        StopKey(i32),
+        /// 设备层级变了：重新取设备表
+        ReloadHierarchy,
+        /// 键盘映射变了：重新取 keycode → keysym 表
+        ReloadKeymap,
+        Nothing,
+    }
+
+    /// 一条 X 事件该做什么（除 I/O 之外的逻辑）。
+    fn classify(hierarchy: &X11Hierarchy, table: &mut StopKeyTable, event: &Event) -> Result<X11EventStep, String> {
+        match event {
+            // 查表只查内存。查不到（普通键、不在表里的 keycode）就丢弃：不在这一步里做任何同步 IPC。
+            // 已挂载从键盘的那一份先丢掉（主键盘那份跟在后面），再查它是不是停机键。
+            Event::XinputRawKeyPress(key) => Ok(match hierarchy.raw_key_verdict(key.deviceid) {
+                RawKeyVerdict::Drop => X11EventStep::Nothing,
+                RawKeyVerdict::Report => match table.lookup(u8::try_from(key.detail).unwrap_or(u8::MAX)) {
+                    KeyLookup::StopKey(stop_key) => X11EventStep::StopKey(stop_key),
+                    KeyLookup::NotStopKey => X11EventStep::Nothing,
+                },
+            }),
+            // 设备层级变了（插拔、xinput float / reattach）：重新取设备表
+            Event::XinputHierarchy(_) => Ok(X11EventStep::ReloadHierarchy),
+            // 键盘映射变了（换键盘 / 改布局）：只有这时才重新取一次 GetKeyboardMapping
+            Event::MappingNotify(_) => Ok(X11EventStep::ReloadKeymap),
+            Event::Error(error) => Err(format!("X11 error event: {error:?}")),
+            _ => Ok(X11EventStep::Nothing),
         }
     }
 

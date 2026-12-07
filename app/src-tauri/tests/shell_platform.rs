@@ -318,6 +318,91 @@ fn x11_listener_selects_raw_keys_and_hierarchy_together_and_filters_by_hierarchy
     assert!(linux.contains("raw_key_verdict("), "上报原始按键之前必须先过层级过滤（丢掉已挂载从设备的那一份）：\n{linux}");
 }
 
+#[test]
+fn x11_hierarchy_drops_the_attached_slave_copy_and_keeps_the_master_copy() {
+    use matchsticks_driver_station_lib::stop_keys::{RawKeyVerdict as Verdict, X11Device, X11DeviceUse as Use, X11Hierarchy};
+    let device = |id: u16, usage: Use, attachment: u16| X11Device { id, usage, attachment };
+    // Xvfb 上的真实层级（XIQueryDevice）：2 主指针、3 主键盘、4 XTEST 从指针、5 XTEST 从键盘、6 Xvfb 从指针、
+    // 7 Xvfb 从键盘；从设备的 attachment 是它挂着的主设备，主设备的 attachment 是与它配对的另一个主设备
+    let mut hierarchy = X11Hierarchy::default();
+    hierarchy.rebuild([
+        device(2, Use::MasterPointer, 3),
+        device(3, Use::MasterKeyboard, 2),
+        device(4, Use::SlavePointer, 2),
+        device(5, Use::SlaveKeyboard, 3),
+        device(6, Use::SlavePointer, 2),
+        device(7, Use::SlaveKeyboard, 3),
+    ]);
+    assert_eq!(hierarchy.len(), 6);
+    assert_eq!(hierarchy.get(5), Some(device(5, Use::SlaveKeyboard, 3)));
+    // 一次物理按键来两条：从键盘那条丢掉，主键盘那条上报
+    assert_eq!(hierarchy.raw_key_verdict(5), Verdict::Drop, "已挂载的从键盘：丢掉，主键盘那份跟在后面");
+    assert_eq!(hierarchy.raw_key_verdict(7), Verdict::Drop);
+    assert_eq!(hierarchy.raw_key_verdict(3), Verdict::Report, "主键盘：照常上报");
+    // 不在表里的设备照常上报：漏报停机键比多报一次危险
+    assert_eq!(hierarchy.raw_key_verdict(99), Verdict::Report, "不认识的设备");
+    assert_eq!(hierarchy.raw_key_verdict(0), Verdict::Report, "XIAllDevices 本身不是设备");
+}
+
+#[test]
+fn x11_hierarchy_reports_a_floating_keyboard_and_follows_hierarchy_changes() {
+    use matchsticks_driver_station_lib::stop_keys::{RawKeyVerdict as Verdict, X11Device, X11DeviceUse as Use, X11Hierarchy};
+    let device = |id: u16, usage: Use, attachment: u16| X11Device { id, usage, attachment };
+    let master = device(3, Use::MasterKeyboard, 2);
+    let mut hierarchy = X11Hierarchy::default();
+    // 初始：键盘 7 挂在主键盘 3 上，它那份丢掉
+    hierarchy.rebuild([master, device(7, Use::SlaveKeyboard, 3)]);
+    assert_eq!(hierarchy.raw_key_verdict(7), Verdict::Drop);
+    // xinput float 7：服务器把它报成浮动从设备，没有主设备替它出那份事件，它那份必须上报（Issue #148）
+    hierarchy.rebuild([master, device(7, Use::FloatingSlave, 0)]);
+    assert_eq!(hierarchy.get(7).map(|d| d.usage), Some(Use::FloatingSlave));
+    assert_eq!(hierarchy.raw_key_verdict(7), Verdict::Report, "浮动键盘没有主设备那份，它自己那份必须上报");
+    // 浮动从设备的 attachment 没有定义（XI2proto.h）：带着脏值也只认用途
+    hierarchy.rebuild([master, device(7, Use::FloatingSlave, 3)]);
+    assert_eq!(hierarchy.raw_key_verdict(7), Verdict::Report, "认浮动设备只看用途，不看 attachment");
+    // 主键盘自己那份照常
+    assert_eq!(hierarchy.raw_key_verdict(3), Verdict::Report);
+    // 重新挂回主键盘 3（xinput reattach）：又变回「丢」
+    hierarchy.rebuild([master, device(7, Use::SlaveKeyboard, 3)]);
+    assert_eq!(hierarchy.raw_key_verdict(7), Verdict::Drop, "重新挂载后由主键盘那份上报");
+    // 热拔插：键盘被拔掉，表里没有它了；主键盘不受影响
+    hierarchy.rebuild([master]);
+    assert_eq!(hierarchy.get(7), None);
+    assert_eq!(hierarchy.raw_key_verdict(7), Verdict::Report, "不在表里的设备照常上报");
+    assert_eq!(hierarchy.raw_key_verdict(3), Verdict::Report);
+    // 主键盘被移除重建、从键盘挂到新的主键盘上
+    hierarchy.rebuild([device(11, Use::MasterKeyboard, 2), device(5, Use::SlaveKeyboard, 11)]);
+    assert_eq!(hierarchy.raw_key_verdict(5), Verdict::Drop, "从键盘跟着新的主键盘");
+    assert_eq!(hierarchy.raw_key_verdict(11), Verdict::Report);
+    assert_eq!(hierarchy.raw_key_verdict(3), Verdict::Report, "旧的主键盘不在表里了");
+}
+
+#[test]
+fn x11_device_use_follows_the_wire_values() {
+    use matchsticks_driver_station_lib::stop_keys::X11DeviceUse as Use;
+    // XInput2.h：XIMasterPointer 1、XIMasterKeyboard 2、XISlavePointer 3、XISlaveKeyboard 4、XIFloatingSlave 5
+    assert_eq!(Use::from_wire(1), Some(Use::MasterPointer));
+    assert_eq!(Use::from_wire(2), Some(Use::MasterKeyboard));
+    assert_eq!(Use::from_wire(3), Some(Use::SlavePointer));
+    assert_eq!(Use::from_wire(4), Some(Use::SlaveKeyboard));
+    assert_eq!(Use::from_wire(5), Some(Use::FloatingSlave));
+    // XIAllDevices（0）与不认识的值都不是设备用途
+    assert_eq!(Use::from_wire(0), None);
+    assert_eq!(Use::from_wire(6), None);
+    assert_eq!(Use::from_wire(u16::MAX), None);
+}
+
+#[test]
+fn x11_empty_hierarchy_reports_everything() {
+    use matchsticks_driver_station_lib::stop_keys::{RawKeyVerdict as Verdict, X11Hierarchy};
+    // 服务器一个设备都没报（不该发生）：一律上报，不去猜哪份该丢
+    let hierarchy = X11Hierarchy::default();
+    assert!(hierarchy.is_empty());
+    for deviceid in [0u16, 2, 3, 5, 7, 99] {
+        assert_eq!(hierarchy.raw_key_verdict(deviceid), Verdict::Report, "空表时设备 {deviceid} 的按键照常上报");
+    }
+}
+
 // MARK: 订阅线程的失活必须立刻上报，不能等第 0 个线程（审计 follow-up P2）
 
 #[test]
