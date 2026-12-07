@@ -642,7 +642,9 @@ public final class AILineFramer {
                 buffer.removeSubrange(0...index)
                 return .line(line)
             }
-            guard buffer.count < maximumLineBytes else {
+            // 还没见到换行符：缓冲已经超过上限才拒。正好等于上限的那一行是合法的（writeLine 也放行它），
+            // 只是换行符还没到，再读一块（#180）
+            guard buffer.count <= maximumLineBytes else {
                 buffer.removeAll(keepingCapacity: false)
                 return .tooLarge(limit: maximumLineBytes)
             }
