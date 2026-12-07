@@ -108,9 +108,55 @@ public enum AISafePath {
         return (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) != nil
     }
 
-    /// 解析符号链接之后的规范路径。
+    /// 解析符号链接之后的规范路径，路径还不存在时也一样。
+    ///
+    /// Foundation 的 resolvingSymlinksInPath 只认整条都存在的路径：路径里有还不存在的部分时，它一个链接也不解析，原样返回。
+    /// 根目录存在而子路径还不存在时，两边的写法就对不上（根目录经由符号链接写的，或者 Windows 上用户目录是 8.3 短名）：
+    /// 在根内的路径被判成不在根内。链接指向根目录之外时反过来，不在根内的路径被判成在根内（#167）。
+    /// 所以整条路径不存在时，先找到离它最近的、打得开的那一级祖先，把那一级解析掉，余下的部分原样接回去。
+    /// 余下的部分都还不存在，不会是链接；只有紧接着的那一级可能是悬空链接，按它指向的位置接上去。
     public static func canonicalURL(_ url: URL) -> URL {
-        url.resolvingSymlinksInPath().standardizedFileURL
+        canonicalURL(url, linksFollowed: 0)
+    }
+
+    /// 链接套链接的层数上限，取 POSIX 的 MAXSYMLINKS
+    private static let maximumLinksFollowed = 40
+
+    private static func canonicalURL(_ url: URL, linksFollowed: Int) -> URL {
+        guard url.isFileURL, !url.path.isEmpty else { return url.standardizedFileURL }
+        let manager = FileManager.default
+        let standardized = url.standardizedFileURL
+        var ancestor = standardized
+        var remainder: [String] = []
+        // fileExists 跟着链接走，悬空链接在它眼里不存在，所以链接要另外认
+        while !(manager.fileExists(atPath: ancestor.path) || isSymbolicLink(ancestor)) {
+            let parent = ancestor.deletingLastPathComponent()
+            // 到了文件系统的根还不存在：没有能解析的部分了
+            guard parent.path != ancestor.path else { return standardized }
+            remainder.insert(ancestor.lastPathComponent, at: 0)
+            ancestor = parent
+        }
+        guard !manager.fileExists(atPath: ancestor.path) else {
+            // 这一级打得开：交给 Foundation 解析（符号链接、Windows 的短名和末尾带点的写法都归它管），余下的原样接回去
+            return ancestor.resolvingSymlinksInPath().standardizedFileURL.appending(remainder)
+        }
+        // 悬空链接：目标还不存在，Foundation 不解析它。按读到的目标接上去，再从头解析
+        guard linksFollowed < maximumLinksFollowed, let target = try? manager.destinationOfSymbolicLink(atPath: ancestor.path) else {
+            return standardized
+        }
+        let spliced = isAbsolutePath(target) ? URL(fileURLWithPath: target) : ancestor.deletingLastPathComponent().appendingPathComponent(target)
+        return canonicalURL(spliced.appending(remainder), linksFollowed: linksFollowed + 1)
+    }
+
+    /// 以 / 开头（Windows 上还可以是反斜杠或盘符）的才算绝对路径，其余都是相对于链接所在目录的。规则同 AILogExport。
+    private static func isAbsolutePath(_ path: String) -> Bool {
+        #if os(Windows)
+        guard let first = path.utf8.first else { return false }
+        let second = path.utf8.dropFirst().first
+        return first == UInt8(ascii: "/") || first == UInt8(ascii: "\\") || (second == UInt8(ascii: ":") && first != UInt8(ascii: ":"))
+        #else
+        return path.hasPrefix("/")
+        #endif
     }
 
     public static func isRegularFile(_ url: URL) -> Bool {
@@ -139,6 +185,13 @@ public enum AISafePath {
         guard child.hasPrefix(parent), child.count > parent.count else { return false }
         let separator = child[child.index(child.startIndex, offsetBy: parent.count)]
         return separator == "/" || separator == "\\"
+    }
+}
+
+private extension URL {
+    /// 逐级接上余下的路径组件；没有就原样返回
+    func appending(_ components: [String]) -> URL {
+        components.reduce(self) { $0.appendingPathComponent($1) }.standardizedFileURL
     }
 }
 

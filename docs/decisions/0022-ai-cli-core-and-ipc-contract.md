@@ -138,6 +138,7 @@ AI 助手要读 Driver Station 的状态、控制台、日志和 NetworkTables�
 ## 验证
 
 - `aiJSONCodec`、`aiPolicy*`、`aiLeaseGuard`、`aiInputArbitrator`、`aiUntrustedData`、`aiAuditLog`：内核的判定与边界，全部用注入时钟，没有真实等待。
+- `aiSafePath`：路径是否在根内的判断。子路径还不存在、根目录经由符号链接（Windows 上还有短名、末尾带点）来写的时候，也按解析后的位置算；链接指向根目录之外的不算在内。
 - `nt4Client*`：对着本仓库的 `NT4Server` 跑真实回环，隔离端口。覆盖握手校验、帧校验、线上格式、写入白名单、目标核验、描述符不泄漏。
 - `aiIPCProtocolShape`、`aiLocalEndpoint`、`aiLocalTransportLoopback`、`aiTokenFile`：方法表、帧格式、端点选择、0700 与 0600、符号链接、旧套接字清理、命名管道 ACL 的字节布局。Windows 上另有 `aiWindowsDacl`、`aiListenerStop`、`aiListenerStopRace`：经 Win32 自己的解析器核对命名管道实例与令牌文件上实际生效的 DACL（不止对手工拼的字节），以及 stop() 与接走一条连接撞在一起时的句柄归属。
 - `aiIPCHost*`：真实本机字节流上的握手、10 个方法、限速、会话上限、无换行洪水、不合规矩的帧、NT4 与日志读取、审计、断开前等对方关闭。
