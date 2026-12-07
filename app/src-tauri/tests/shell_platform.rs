@@ -429,3 +429,63 @@ fn linux_global_stop_never_listens_on_wayland() {
     assert!(decide(Some("tty"), None, None).is_err(), "没有 DISPLAY 就没有可监听的事件源");
     assert!(decide(None, None, None).is_err());
 }
+
+// MARK: Linux：login1 会话属性变更的匹配规则（Issue #173）。D-Bus 监视只在 Linux 上编译，Mac / Windows 上靠源码守卫；
+// 真总线上的投递由 tests/lifecycle_linux.rs 在私有 dbus-daemon 上验。
+
+/// `source` 里 `#[cfg(target_os = "linux")]` 的那个 `mod platform { … }`（lifecycle.rs 的 Linux 监视）到文件尾。
+fn linux_platform_block(source: &str) -> &str {
+    let start = source
+        .find("#[cfg(target_os = \"linux\")]\nmod platform {")
+        .expect("lifecycle.rs 缺 Linux 的 platform 模块");
+    &source[start..]
+}
+
+/// 订阅表里与 `handler` 配对的那条匹配规则：写了字面量就是字面量本身，写了常量名就到 `source` 里取常量的值。
+fn subscribed_rule(source: &str, handler: &str) -> String {
+    let linux = linux_platform_block(source);
+    let entry = linux.find(handler).unwrap_or_else(|| panic!("Linux 订阅表缺 {handler}"));
+    let line_start = linux[..entry].rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let line = &linux[line_start..];
+    let line = &line[..line.find('\n').unwrap_or(line.len())];
+    if let Some(literal) = line.split('"').nth(1) {
+        return literal.to_string();
+    }
+    let name = line.split(',').nth(1).expect("规则表达式").trim();
+    let declaration = format!("pub const {name}: &str = \"");
+    let start = source.find(&declaration).unwrap_or_else(|| panic!("lifecycle.rs 缺常量 {name}"));
+    let rest = &source[start + declaration.len()..];
+    rest[..rest.find('"').expect("常量值的结尾引号")].to_string()
+}
+
+#[test]
+fn login1_session_properties_are_subscribed_with_the_standard_rule() {
+    // D-Bus 规范：属性变更信号 PropertiesChanged 发在标准接口 org.freedesktop.DBus.Properties 上，被改的接口名在
+    // 消息体首参（arg0）。写成 interface='org.freedesktop.login1.Session' 语法合法、AddMatch 也成功，但总线上永远
+    // 没有这种信号：锁屏与切换用户一条都收不到，监视器却报「已启用」（Issue #173）。
+    let source = read("src/lifecycle.rs");
+    let rule = subscribed_rule(&source, "handle_session_properties as Handler");
+    let fields: Vec<&str> = rule.split(',').collect();
+    for required in [
+        "type='signal'",
+        "sender='org.freedesktop.login1'",
+        "interface='org.freedesktop.DBus.Properties'",
+        "member='PropertiesChanged'",
+        "arg0='org.freedesktop.login1.Session'",
+    ] {
+        assert!(fields.contains(&required), "login1 会话属性变更的匹配规则缺 {required}：{rule}");
+    }
+    assert!(!rule.contains("interface='org.freedesktop.login1.Session'"),
+            "PropertiesChanged 不在会话接口上发，这条规则永远匹配不到任何信号：{rule}");
+}
+
+#[test]
+fn login1_session_properties_handler_keeps_the_changed_interface_name() {
+    // 处理器原先把消息体首参（被改的接口名）丢成 `_`。匹配规则按 arg0 筛过一遍，处理器自己还得认一次。
+    let source = read("src/lifecycle.rs");
+    let linux = linux_platform_block(&source);
+    let handler = linux.split("fn handle_session_properties").nth(1).expect("handle_session_properties");
+    let body = &handler[..handler.find("\n    }\n").expect("handler end")];
+    assert!(!body.contains("let (_, changed, _)"), "处理器不得丢掉消息体首参（被改的接口名）：{body}");
+    assert!(body.contains("login1_property_reason(&iface"), "处理器必须把接口名交给判定：{body}");
+}

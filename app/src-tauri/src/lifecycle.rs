@@ -180,6 +180,12 @@ pub use platform::{
 #[cfg(target_os = "macos")]
 pub type AckSink = Arc<dyn Fn(u32, i64) + Send + Sync>;
 
+/// Linux：注册 D-Bus 监视。测试直接用它换掉落点，并在测试自己起的私有总线上冒充 logind 发信号
+/// （tests/lifecycle_linux.rs）；`handle_session_properties` 用来单独验处理器自己的接口名过滤。
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use platform::{handle_session_properties, install_with};
+
 // MARK: macOS
 
 #[cfg(target_os = "macos")]
@@ -553,7 +559,7 @@ mod platform {
         }
     }
 
-    fn handle_session_properties(message: &Message) -> Option<i32> {
+    pub fn handle_session_properties(message: &Message) -> Option<i32> {
         // body() 按值返回：先绑定到局部变量，反序列化出的 Value 才有地方借
         let body = message.body();
         let (_, changed, _): (String, HashMap<String, zbus::zvariant::Value>, Vec<String>) =

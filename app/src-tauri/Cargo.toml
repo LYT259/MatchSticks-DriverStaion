@@ -47,6 +47,12 @@ futures-core = { version = "0.3", default-features = false }
 name = "lifecycle_macos"
 harness = false
 
+# Linux 的端到端用例同样自带 main：它在测试自己起的私有 dbus-daemon 上冒充 logind 发信号，
+# 环境变量只在本进程内指过去（见文件头）。
+[[test]]
+name = "lifecycle_linux"
+harness = false
+
 [profile.release]
 codegen-units = 1
 lto = true
