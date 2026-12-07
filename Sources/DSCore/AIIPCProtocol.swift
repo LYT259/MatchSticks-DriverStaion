@@ -799,14 +799,13 @@ public final class AIIPCHost: @unchecked Sendable {
         } catch {
             return
         }
-        record(sessionID: session.id, action: method.name,
-               parameters: ["count": .int(settings.count), "durationMs": .int(settings.durationMs)], decision: .allowed)
 
         var queue: AISampleQueue?
         var observer: UUID?
         var watched: NT4Client?
         if method.name == "nt.watch" {
-            // 没连上机器人侧就立刻说清楚，不让调用方先等一段空流再拿到一个 ok
+            // 没连上机器人侧就立刻说清楚，不让调用方先等一段空流再拿到一个 ok。
+            // 这一步在记放行之前：一开始就被拒的流没有开始过，审计里不能先出现一条 allowed（#171）
             do {
                 let client = try requireNT4().0
                 let created = AISampleQueue()
@@ -814,7 +813,9 @@ public final class AIIPCHost: @unchecked Sendable {
                 watched = client
                 observer = client.addObserver { created.push($0) }
             } catch let denial as AIDenial {
-                failStream(framer, request: request, session: session, denial)
+                // 因策略或熔断而停的流记 denied，没连上机器人侧才是 failed，和流进行中的收尾同一口径
+                failStream(framer, request: request, session: session, denial,
+                           decision: denial.code == .notConnected ? .failed : .denied)
                 return
             } catch {
                 return
@@ -823,6 +824,9 @@ public final class AIIPCHost: @unchecked Sendable {
         defer {
             if let observer { watched?.removeObserver(observer) }
         }
+        // 走到这里流才开始：之前被拒的请求只在上面留一条审计
+        record(sessionID: session.id, action: method.name,
+               parameters: ["count": .int(settings.count), "durationMs": .int(settings.durationMs)], decision: .allowed)
 
         let started = DispatchTime.now().uptimeNanoseconds
         var emitted: Int64 = 0

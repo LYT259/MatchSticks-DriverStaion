@@ -144,7 +144,16 @@ public enum AISafePath {
         guard linksFollowed < maximumLinksFollowed, let target = try? manager.destinationOfSymbolicLink(atPath: ancestor.path) else {
             return standardized
         }
-        let spliced = isAbsolutePath(target) ? URL(fileURLWithPath: target) : ancestor.deletingLastPathComponent().appendingPathComponent(target)
+        let spliced: URL
+        if isAbsolutePath(target) {
+            spliced = URL(fileURLWithPath: target)
+        } else {
+            // 相对目标是相对「链接所在的真实目录」说的：父目录先解析掉再接上去。
+            // 不解析就接，目标里的 .. 会和路径里的链接目录名按写法抵消，把根外的位置算回根内（#172）。
+            // 读得到这条链接，它的父目录就一定打得开，resolvingSymlinksInPath 解析得了它
+            let parent = ancestor.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            spliced = parent.appendingPathComponent(target)
+        }
         return canonicalURL(spliced.appending(remainder), linksFollowed: linksFollowed + 1)
     }
 

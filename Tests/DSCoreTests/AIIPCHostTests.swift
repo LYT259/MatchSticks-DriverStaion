@@ -778,6 +778,10 @@ func aiIPCHostMethodsTests() {
         check(false, "nt.watch without NT4 fails")
     }
     check(Date().timeIntervalSince(watchStarted) < 1, "nt.watch without NT4 fails at once")
+    // 这条流没有开始过：审计里只留一条 failed，不先记 allowed（#171 把这次裁决挪到了放行记录之前）
+    let offlineStreams = fixture.auditRecords().filter { $0.action == "nt.watch" }.reversed()
+    check(offlineStreams.map(\.decision) == [.failed] && offlineStreams.first?.errorCode == .notConnected,
+          "an nt.watch stream that cannot start leaves one failed audit record, with no allowed before it (\(offlineStreams.map { "\($0.decision.rawValue):\($0.reason ?? "-")" }))")
     check(aiHostDenial(client, "logs.list") == AIDenial(code: .unavailable, reason: "log_directory_not_attached"),
           "logs.list without a log directory is UNAVAILABLE")
 
@@ -1349,6 +1353,11 @@ func aiIPCHostPolicyCutTests() {
               "a new watch stream is refused while the level is Off")
         check(aiRefused(aiClientFailure { _ = try client.stream("nt.watch") { _, _ in } }, .deniedByPolicy, "ai_interface_off"),
               "a new nt.watch stream is refused while the level is Off")
+        // 机器人侧没挂上、档位是 Off：拒绝来自策略，不是「没连上」。审计里只有一条 denied，
+        // 不再是先记 allowed 再记 failed（#171）
+        let refusedStart = fixture.auditRecords().filter { $0.action == "nt.watch" }.reversed()
+        check(refusedStart.map(\.decision) == [.denied] && refusedStart.first?.errorCode == .deniedByPolicy,
+              "an nt.watch stream refused by the policy at start-up leaves exactly one denied audit record (\(refusedStart.map { "\($0.decision.rawValue):\($0.reason ?? "-")" }))")
         let report = aiCall(client, "policy")
         check(report?["configuredLevel"].stringValue == "off" && report?["policy"]["allows"]["attach"].boolValue == false,
               "policy still answers and reports Off")
@@ -1412,6 +1421,16 @@ func aiIPCHostPolicyCutTests() {
         let cuts = fixture.auditRecords().filter { $0.action == "nt.watch" && $0.decision == .denied }
         check(cuts.count == 1 && cuts.first?.reason == "ai_interface_off",
               "the cut leaves one denied audit record for the NT4 stream (\(cuts.count))")
+
+        // 机器人侧还连着，档位已经是 Off：新的流在启动阶段被策略拒掉。这条流没有开始过，
+        // 审计里只多一条 denied，不多出 allowed 加 failed 那一对（#171）
+        check(aiRefused(aiClientFailure { _ = try client.stream("nt.watch", params: ["durationMs": 2000]) { _, _ in } },
+                        .deniedByPolicy, "ai_interface_off"),
+              "a new nt.watch stream on a connected NT4 client is refused while the level is Off")
+        let streamRecords = fixture.auditRecords().filter { $0.action == "nt.watch" }.reversed()
+        check(streamRecords.map(\.decision) == [.allowed, .denied, .denied]
+              && streamRecords.last?.errorCode == .deniedByPolicy,
+              "after the cut stream, a stream refused at start-up adds one denied record and nothing else (\(streamRecords.map { "\($0.decision.rawValue):\($0.reason ?? "-")" }))")
     } catch {
         check(false, "the nt.watch cut case runs to the end (\(error))")
     }
@@ -1520,6 +1539,12 @@ func aiIPCHostPolicyCutTests() {
               "streams are rate-limited during the cooldown too")
         check(aiHostDenial(client, "nt.list")?.reason == "circuit_breaker_cooldown",
               "NT4 reads without a connection are rate-limited during the cooldown too")
+        check(aiRefused(aiClientFailure { _ = try client.stream("nt.watch") { _, _ in } }, .rateLimited, "circuit_breaker_cooldown"),
+              "nt.watch is rate-limited during the cooldown too")
+        // 熔断冷却期里被拒的流同样只留一条 denied，不先记 allowed（#171）
+        let coolingStreams = fixture.auditRecords().filter { $0.action == "nt.watch" }.reversed()
+        check(coolingStreams.map(\.decision) == [.denied] && coolingStreams.first?.errorCode == .rateLimited,
+              "an nt.watch stream refused by the breaker at start-up leaves exactly one denied audit record (\(coolingStreams.map { "\($0.decision.rawValue):\($0.reason ?? "-")" }))")
         // 冷却期内的拒绝不顺延冷却：过了冷却时长，回答的又是策略
         clock.advance(by: 31)
         let after = aiHostDenial(client, "status")
