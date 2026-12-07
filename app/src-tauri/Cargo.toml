@@ -42,9 +42,25 @@ zbus = { version = "5", default-features = false, features = ["async-io"] }
 # Cargo.lock 里已有（zbus 的依赖），这里只是提升为直接依赖。
 futures-core = { version = "0.3", default-features = false }
 
+# 只给 tests/stop_keys_linux.rs 用：在私有 Xvfb 上用 XTEST 注入假按键、用 XIChangeHierarchy 摘挂设备。
+# 应用本身不用 XTEST（xinput 已在正式依赖里）；只在构建测试时启用，Cargo.lock 不变。
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = { version = "0.13", features = ["xinput", "xtest", "dl-libxcb"] }
+
 # 自带 main 的端到端用例（见文件头）：观察者必须注册在主线程、主运行循环必须在转。
 [[test]]
 name = "lifecycle_macos"
+harness = false
+
+# Linux 的端到端用例同样自带 main：它在测试自己起的私有 dbus-daemon 上冒充 logind 发信号，
+# 环境变量只在本进程内指过去（见文件头）。
+[[test]]
+name = "lifecycle_linux"
+harness = false
+
+# Linux 的 X11 用例自带 main：只在显式点名的私有 Xvfb 上注入假按键（见文件头）。
+[[test]]
+name = "stop_keys_linux"
 harness = false
 
 [profile.release]

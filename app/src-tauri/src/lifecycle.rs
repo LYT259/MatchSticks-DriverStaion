@@ -91,6 +91,44 @@ pub fn windows_monitor_state(subclassed: bool, session_notification: bool) -> i3
     if subclassed && session_notification { LifecycleMonitor::ACTIVE } else { LifecycleMonitor::UNAVAILABLE }
 }
 
+/// login1（systemd-logind）在系统总线上的知名名。
+pub const LOGIN1_NAME: &str = "org.freedesktop.login1";
+/// login1 的会话对象接口。
+pub const LOGIN1_SESSION_INTERFACE: &str = "org.freedesktop.login1.Session";
+
+/// 订阅 login1 会话属性变化（LockedHint / Active）的 D-Bus 匹配规则。
+///
+/// 按 D-Bus 规范，属性变更信号 `PropertiesChanged` 发在标准接口 `org.freedesktop.DBus.Properties` 上，被改的接口名
+/// 在消息体首参（`arg0`）。写成 `interface='org.freedesktop.login1.Session',member='PropertiesChanged'` 语法合法、
+/// AddMatch 也成功，但总线上永远没有匹配它的信号：锁屏与切换用户一条都收不到，监视器却报「已启用」（Issue #173）。
+/// 发信方限定为 logind：这个信号谁都能发，只认它的那一份。
+pub const LOGIN1_SESSION_PROPERTIES_RULE: &str = "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.freedesktop.login1.Session'";
+
+/// 一条 login1 会话 `PropertiesChanged` 里本模块关心的两个属性；None = 这条信号没带它。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Login1SessionChanges {
+    /// LockedHint：会话是否被锁
+    pub locked_hint: Option<bool>,
+    /// Active：会话是否仍是活动会话
+    pub active: Option<bool>,
+}
+
+/// login1 会话属性变化 → 边界原因（纯函数，三平台可测）。`iface` 是消息体首参，也就是被改的接口名：不是
+/// `org.freedesktop.login1.Session` 的一律不算（匹配规则已按 arg0 筛过，这里是第二道）。
+/// LockedHint 变 true → 锁屏；Active 变 false → 会话不再是活动会话（切换用户）。解锁与回到本会话不触发。
+pub fn login1_property_reason(iface: &str, changes: Login1SessionChanges) -> Option<i32> {
+    if iface != LOGIN1_SESSION_INTERFACE {
+        return None;
+    }
+    if changes.locked_hint == Some(true) {
+        return Some(Lifecycle::SCREEN_LOCKED);
+    }
+    if changes.active == Some(false) {
+        return Some(Lifecycle::USER_SWITCH);
+    }
+    None
+}
+
 /// 一组订阅线程的失活账本（Linux 的 D-Bus 监视用；逻辑本身三平台可测）。
 ///
 /// 每个订阅线程各持一个退出守卫（`guard`）：线程以任何方式结束——正常返回、出错返回、panic 展开——都算失活。
@@ -179,6 +217,12 @@ pub use platform::{
 /// 测试换成记录器，不真的确认任何电源变更。
 #[cfg(target_os = "macos")]
 pub type AckSink = Arc<dyn Fn(u32, i64) + Send + Sync>;
+
+/// Linux：注册 D-Bus 监视。测试直接用它换掉落点，并在测试自己起的私有总线上冒充 logind 发信号
+/// （tests/lifecycle_linux.rs）；`handle_session_properties` 用来单独验处理器自己的接口名过滤。
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use platform::{handle_session_properties, install_with};
 
 // MARK: macOS
 
@@ -483,7 +527,7 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{MonitorSink, Sink, Lifecycle, LifecycleMonitor};
+    use super::{Login1SessionChanges, MonitorSink, Sink, Lifecycle, LifecycleMonitor, LOGIN1_SESSION_PROPERTIES_RULE};
     use std::collections::HashMap;
     use std::future::poll_fn;
     use std::pin::Pin;
@@ -494,17 +538,6 @@ mod platform {
     use futures_core::Stream;
 
     static SINK: OnceLock<Sink> = OnceLock::new();
-
-    /// login1 会话属性变化 → 边界原因。LockedHint = 锁屏；Active 变 false = 会话不再是活动会话（切换用户）。
-    pub fn login1_property_reason(changed: &HashMap<String, zbus::zvariant::Value>) -> Option<i32> {
-        if let Some(true) = changed.get("LockedHint").and_then(|value| bool::try_from(value.clone()).ok()) {
-            return Some(Lifecycle::SCREEN_LOCKED);
-        }
-        if let Some(false) = changed.get("Active").and_then(|value| bool::try_from(value.clone()).ok()) {
-            return Some(Lifecycle::USER_SWITCH);
-        }
-        None
-    }
 
     pub fn install_with(sink: Sink, monitor: MonitorSink) {
         if SINK.set(sink).is_err() {
@@ -517,7 +550,7 @@ mod platform {
                 let mut watchers = Vec::new();
                 for (index, (bus, rule, handler)) in [
                     (Bus::System, "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'", handle_prepare_for_sleep as Handler),
-                    (Bus::System, "type='signal',interface='org.freedesktop.login1.Session',member='PropertiesChanged'", handle_session_properties as Handler),
+                    (Bus::System, LOGIN1_SESSION_PROPERTIES_RULE, handle_session_properties as Handler),
                     (Bus::Session, "type='signal',interface='org.freedesktop.ScreenSaver',member='ActiveChanged'", handle_active_changed as Handler),
                     (Bus::Session, "type='signal',interface='org.gnome.ScreenSaver',member='ActiveChanged'", handle_active_changed as Handler),
                 ].into_iter().enumerate() {
@@ -553,12 +586,18 @@ mod platform {
         }
     }
 
-    fn handle_session_properties(message: &Message) -> Option<i32> {
+    pub fn handle_session_properties(message: &Message) -> Option<i32> {
         // body() 按值返回：先绑定到局部变量，反序列化出的 Value 才有地方借
         let body = message.body();
-        let (_, changed, _): (String, HashMap<String, zbus::zvariant::Value>, Vec<String>) =
+        let (iface, changed, _): (String, HashMap<String, zbus::zvariant::Value>, Vec<String>) =
             body.deserialize().ok()?;
-        login1_property_reason(&changed)
+        super::login1_property_reason(&iface, session_changes(&changed))
+    }
+
+    /// 变化的属性里取本模块关心的两个布尔值；没带、或类型不是 b，都当作没带。
+    fn session_changes(changed: &HashMap<String, zbus::zvariant::Value>) -> Login1SessionChanges {
+        let boolean = |name: &str| changed.get(name).and_then(|value| bool::try_from(value.clone()).ok());
+        Login1SessionChanges { locked_hint: boolean("LockedHint"), active: boolean("Active") }
     }
 
     /// 屏保 / 锁屏界面 ActiveChanged(true)；解除不触发。

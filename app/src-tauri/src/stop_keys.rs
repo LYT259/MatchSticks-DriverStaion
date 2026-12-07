@@ -8,8 +8,8 @@
 //!   macOS   CGEventTap（session tap，listenOnly）+ 输入监控权限 + 安全输入检测；监听循环另有存活探测
 //!   Windows WH_KEYBOARD_LL 低级钩子（只观察、总是 CallNextHookEx）；钩子回调靠本线程的消息泵投递，所以存活
 //!           证据 = 消息泵在转。这只是必要条件：泵在转不等于钩子还挂着（见 Windows 段 watchdog 的说明）
-//!   Linux   X11 XInput2 原始按键事件（root 窗口上被动接收、只订阅主设备，不抓键）；Wayland 没有全局只读观察的
-//!           手段，如实上报 notSupported
+//!   Linux   X11 XInput2 原始按键事件（root 窗口上被动接收、订阅所有设备并按设备层级去重，不抓键）；Wayland 没有
+//!           全局只读观察的手段，如实上报 notSupported
 use crate::ffi::{Core, GLOBAL_STOP, StopKey, StopSource};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -49,11 +49,106 @@ pub fn stop_key_from_x11_keysym(keysym: u32) -> Option<i32> {
 /// XInput2 原始按键事件订阅在哪些设备上（`XISelectEvents` 的 deviceid；x11rb 0.13 没有这两个常量，取值出自 XInput2.h）：
 /// `XIAllDevices = 0` 是主设备 + 从设备，一次物理按键会各发一条；`XIAllMasterDevices = 1` 只有主设备。
 ///
-/// 只订阅主设备。实测（实体 Linux 主机的 Xvfb，XTEST 假按键，x11rb 与 xdotool 两种注入）：订阅 0 时 12 次按键收到
-/// 24 条（从设备一条、主设备一条，紧挨着到）；订阅 1 时恰好 12 条，keycode 相同。
-/// 已知限制（按 XInput2 的设备层级推断，未实测——Xvfb 上造不出这种事件源）：被客户端从主设备上摘下来的键盘
-/// （浮动从设备）没有主设备，这里收不到它的按键。
-pub const X11_RAW_KEY_DEVICES: u16 = 1;
+/// 订阅所有设备。只订阅主设备时，被客户端从主设备上摘下来的键盘（浮动从设备：`xinput float`、部分 KVM 与输入共享
+/// 工具）没有主设备，它的后台停机键就收不到（Issue #148）。多出来的那一份（已挂载从设备的拷贝）由层级过滤丢掉，
+/// 见 [`X11Hierarchy`]。
+/// 实测（实体 Linux 主机的 Xvfb，XTEST 假按键）：订阅 0 时 12 次按键收到 24 条（从设备一条、主设备一条，紧挨着到）；
+/// 订阅 1 时恰好 12 条，keycode 相同。
+pub const X11_RAW_KEY_DEVICES: u16 = 0;
+
+// MARK: X11 设备层级（纯逻辑，三平台可测；Linux 的事件循环只是把 XIQueryDevice 的回复折成设备记录交给它）
+
+/// XIQueryDevice 报告的设备用途（XInput2.h）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum X11DeviceUse {
+    /// 没有挂在任何主设备上的从设备
+    FloatingSlave,
+    MasterPointer,
+    MasterKeyboard,
+    SlavePointer,
+    SlaveKeyboard,
+}
+
+impl X11DeviceUse {
+    /// 按线上取值折过来（XInput2.h：XIMasterPointer 1、XIMasterKeyboard 2、XISlavePointer 3、XISlaveKeyboard 4、
+    /// XIFloatingSlave 5）。不认识的值返回 None，那条设备记录不进表。
+    pub fn from_wire(value: u16) -> Option<Self> {
+        match value {
+            1 => Some(Self::MasterPointer),
+            2 => Some(Self::MasterKeyboard),
+            3 => Some(Self::SlavePointer),
+            4 => Some(Self::SlaveKeyboard),
+            5 => Some(Self::FloatingSlave),
+            _ => None,
+        }
+    }
+}
+
+/// 一条设备记录里监听用得着的部分（XIQueryDevice 的 XIDeviceInfo）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct X11Device {
+    pub id: u16,
+    pub usage: X11DeviceUse,
+    /// 从设备挂在哪个主设备上。主设备的 attachment 是与它配对的另一个主设备；浮动从设备的 attachment
+    /// 没有定义（XI2proto.h），所以认浮动设备只看 usage。
+    pub attachment: u16,
+}
+
+impl X11Device {
+    /// 已挂在主键盘上的从键盘：它每发一条原始按键，主键盘那份也跟着来一份。
+    pub fn is_attached_slave_keyboard(self) -> bool {
+        self.usage == X11DeviceUse::SlaveKeyboard && self.attachment != 0
+    }
+}
+
+/// 一条原始按键事件上报还是丢弃。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawKeyVerdict {
+    /// 上报：主键盘那份，或者没有主设备的浮动键盘的唯一一份
+    Report,
+    /// 丢弃：已挂载从键盘那份，主键盘那份跟在后面
+    Drop,
+}
+
+/// 设备层级表：一条原始按键事件上报还是丢弃，只看它。表来自 XIQueryDevice，起来时建一次，之后每收到
+/// XI_HierarchyChanged 就整个换掉。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct X11Hierarchy {
+    devices: HashMap<u16, X11Device>,
+}
+
+impl X11Hierarchy {
+    /// 按服务器报的设备表整个换掉。
+    pub fn rebuild(&mut self, devices: impl IntoIterator<Item = X11Device>) {
+        self.devices.clear();
+        self.devices.extend(devices.into_iter().map(|device| (device.id, device)));
+    }
+
+    pub fn get(&self, id: u16) -> Option<X11Device> {
+        self.devices.get(&id).copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.devices.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.devices.is_empty()
+    }
+
+    /// 一条原始按键事件（按它的 deviceid）上报还是丢弃。
+    ///
+    /// 只丢「已挂在主键盘上的从键盘」那一份：它的主键盘那份跟在后面，两份都报会让一次物理按键报两次停机键。
+    /// 其余一律上报：主键盘那份、没有主设备的浮动键盘那份（Issue #148）、不在表里的设备。宁可多报不可漏报——
+    /// 停机键的动作只有急停、失能、自动阶段中止三种，都是单向的停止（CoreBridge.stopAction），重复上报是把同一个
+    /// 停止动作再做一次；漏报是操作员按了停机键而机器人没停。
+    pub fn raw_key_verdict(&self, deviceid: u16) -> RawKeyVerdict {
+        match self.devices.get(&deviceid) {
+            Some(device) if device.is_attached_slave_keyboard() => RawKeyVerdict::Drop,
+            _ => RawKeyVerdict::Report,
+        }
+    }
+}
 
 // MARK: keycode → 停机键（纯逻辑，三平台可测；X11 的事件循环只是它的数据来源与调用方）
 
@@ -235,6 +330,11 @@ pub fn spawn_global_stop_listener(core: Core) {
         .ok();
 }
 
+/// Linux：X11 停机键监听在一条连接上的状态。测试在真 X 服务器上喂真事件（tests/stop_keys_linux.rs）。
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use platform::X11Listener;
+
 /// 请求系统授予「输入监控」（macOS 首次调用会弹系统提示；已授权时立即返回 true）。
 /// 其余平台没有对应权限，恒为 0。返回 1 = 已授权 / 已发起请求。
 pub fn request_listen_access() -> i32 {
@@ -257,13 +357,155 @@ mod platform {
     }
 }
 
+// MARK: macOS 监听循环的判定（纯逻辑，三平台可测；macOS 的循环只是系统事实的来源与动作的执行者）
+
+/// macOS 看门狗：监听循环多久没转算卡死
+pub const MACOS_WATCHDOG_STALE_AFTER_MS: u64 = 2_000;
+
+/// 有 tap 时这一拍该上报什么（纯函数）。权限被撤 → 等权限；tap 被系统停用且重新启用无效 → 监听不可用；
+/// 安全输入打开 → 安全输入；其余 → 就绪。
+pub fn macos_tap_state(listen_access: bool, tap_enabled: bool, secure_input: bool) -> i32 {
+    if !listen_access {
+        GLOBAL_STOP::PERMISSION_REQUIRED
+    } else if !tap_enabled {
+        GLOBAL_STOP::LISTENER_UNAVAILABLE
+    } else if secure_input {
+        GLOBAL_STOP::SECURE_INPUT
+    } else {
+        GLOBAL_STOP::READY
+    }
+}
+
+/// macOS 看门狗一拍该上报什么（纯函数，三平台可测）。`last_probe` = 监听循环最近一次转动的时刻（进程启动后的毫秒数），
+/// None = 此刻没有 tap 在转（没权限、tap 建不出来、tap 被系统回收）。没有 tap 时循环自己在报「等权限 / 不可用」，
+/// 看门狗没有可判的对象，更不得凭上一段 tap 留下的旧探测把「等权限」改写成「监听卡死」（Issue #177 的抖动）。
+pub fn macos_watchdog_evidence(last_probe: Option<u64>, now_millis: u64) -> Option<i32> {
+    let last = last_probe?;
+    (now_millis.saturating_sub(last) > MACOS_WATCHDOG_STALE_AFTER_MS).then_some(GLOBAL_STOP::LISTENER_UNAVAILABLE)
+}
+
+/// 监听循环的存活探测账：循环每转一拍记一次时刻，手里没有 tap 时清空。监听线程与看门狗线程共用这一份。
+#[derive(Clone, Debug, Default)]
+pub struct LivenessProbe(Arc<std::sync::atomic::AtomicU64>);
+
+impl LivenessProbe {
+    /// 循环转了一拍。
+    pub fn tick(&self, now_millis: u64) {
+        // 0 专用作「没有 tap 在转」的记号；进程启动后的头一毫秒记成 1
+        self.0.store(now_millis.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 手里没有 tap 了：之前记下的探测不再算数。
+    pub fn release(&self) {
+        self.0.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 最近一次转动的时刻；None = 没有 tap 在转。
+    pub fn last_tick(&self) -> Option<u64> {
+        match self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            last => Some(last),
+        }
+    }
+}
+
+/// 事件 tap 的标识（生产里是 CFMachPort；这里只用一个整数，判定逻辑不碰指针）。
+pub type TapId = usize;
+
+/// macOS 监听循环用到的系统调用。生产实现包着 CoreGraphics / CoreFoundation；测试换成按剧本回答的假系统。
+pub trait MacListenSystem {
+    /// CGPreflightListenEventAccess：输入监控是否已授权
+    fn listen_access(&self) -> bool;
+    /// CGEventTapCreate：None = 没建出来
+    fn create_tap(&mut self) -> Option<TapId>;
+    /// 把新建的 tap 挂到本线程的运行循环上
+    fn attach_tap(&mut self, tap: TapId);
+    /// CGEventTapIsEnabled
+    fn tap_enabled(&self, tap: TapId) -> bool;
+    /// CGEventTapEnable(true)
+    fn enable_tap(&mut self, tap: TapId);
+    /// IsSecureEventInputEnabled
+    fn secure_input(&self) -> bool;
+    /// 转一小会儿运行循环；true = 返回 kCFRunLoopRunFinished（运行循环里没有源了：tap 被系统回收）
+    fn run_loop(&mut self, tap: TapId) -> bool;
+    /// 丢掉被回收的 tap
+    fn discard_tap(&mut self, tap: TapId);
+    /// 手里没有 tap 可跑时等一个探测间隔
+    fn wait(&mut self);
+    /// 现在的时刻（进程启动后的毫秒数）
+    fn now_millis(&self) -> u64;
+}
+
+/// macOS 全局停机监听的状态机：手里有没有 tap、这一拍上报什么、存活探测记什么。
+pub struct MacListener {
+    tap: Option<TapId>,
+    probe: LivenessProbe,
+    readiness: Readiness,
+}
+
+impl MacListener {
+    pub fn new(readiness: Readiness) -> Self {
+        Self { tap: None, probe: LivenessProbe::default(), readiness }
+    }
+
+    /// 给看门狗线程用的存活探测账。
+    pub fn probe(&self) -> LivenessProbe {
+        self.probe.clone()
+    }
+
+    /// 跑一拍：没有 tap 就先看权限、再建 tap；有 tap 就判这一拍的状态、上报、记探测、转运行循环。
+    pub fn step<S: MacListenSystem>(&mut self, system: &mut S) {
+        let tap = match self.tap {
+            Some(tap) => tap,
+            None => {
+                // 手里没有 tap（从没建过，或上一拍被系统回收）：存活探测清空。看门狗只凭它判「循环是不是卡死」；
+                // 没有这一下，上一段 tap 留下的旧探测会在 2 秒后把「等权限」改写成「监听不可用」（Issue #177）。
+                self.probe.release();
+                if !system.listen_access() {
+                    // 未授权：不建 tap，等用户在「权限与帮助」里发起请求
+                    self.readiness.publish(GLOBAL_STOP::PERMISSION_REQUIRED);
+                    system.wait();
+                    return;
+                }
+                let Some(created) = system.create_tap() else {
+                    self.readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+                    system.wait();
+                    return;
+                };
+                self.tap = Some(created);
+                system.attach_tap(created);
+                created
+            }
+        };
+        let listen_access = system.listen_access();
+        let tap_enabled = if !listen_access {
+            false
+        } else if !system.tap_enabled(tap) {
+            // tap 被系统停用：先尝试恢复，仍不可用才报未就绪
+            system.enable_tap(tap);
+            system.tap_enabled(tap)
+        } else {
+            true
+        };
+        let secure_input = listen_access && tap_enabled && system.secure_input();
+        self.readiness.publish(macos_tap_state(listen_access, tap_enabled, secure_input));
+        self.probe.tick(system.now_millis());
+        if system.run_loop(tap) {
+            // 运行循环没有源了（tap 被系统回收）：丢掉它和它的存活证据，下一轮重建
+            system.discard_tap(tap);
+            self.tap = None;
+            self.probe.release();
+        }
+    }
+}
+
 // MARK: macOS — CGEventTap listenOnly
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::{Readiness, GLOBAL_STOP};
+    use super::{LivenessProbe, MacListenSystem, MacListener, Readiness, TapId, macos_watchdog_evidence};
     use std::ffi::{c_double, c_int, c_long, c_void};
-    use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicPtr, Ordering};
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
 
@@ -285,7 +527,6 @@ mod platform {
     // kCFRunLoopRunFinished
     const K_CF_RUN_LOOP_RUN_FINISHED: c_int = 1;
     const PROBE_INTERVAL: Duration = Duration::from_millis(250);
-    const STALE_AFTER_MS: u64 = 2_000;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
@@ -314,8 +555,6 @@ mod platform {
 
     static READINESS: OnceLock<Readiness> = OnceLock::new();
     static TAP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-    /// 监听循环最近一次探测的时刻（进程启动后的毫秒数）；0 = 还没转过
-    static LAST_PROBE: AtomicU64 = AtomicU64::new(0);
     static STARTED: OnceLock<Instant> = OnceLock::new();
 
     extern "C" fn tap_callback(_proxy: CGEventTapProxy, kind: c_int, event: CGEventRef, _user: *mut c_void) -> CGEventRef {
@@ -348,70 +587,88 @@ mod platform {
     pub fn run(readiness: Readiness) {
         let _ = READINESS.set(readiness.clone());
         let _ = STARTED.set(Instant::now());
+        // 判定、上报与存活探测都在 MacListener 里；这里只把 CoreGraphics / CoreFoundation 的事实交给它、执行它的动作
+        let mut listener = MacListener::new(readiness.clone());
         std::thread::Builder::new()
             .name("ds-global-stop-watchdog".into())
             .spawn({
                 let readiness = readiness.clone();
-                move || watchdog(readiness)
+                let probe = listener.probe();
+                move || watchdog(readiness, probe)
             })
             .ok();
-        let mut tap: MachPortRef = std::ptr::null_mut();
+        let mut system = System;
         loop {
-            unsafe {
-                if tap.is_null() {
-                    if !CGPreflightListenEventAccess() {
-                        // 未授权：不建 tap，等用户在「权限与帮助」里发起请求
-                        readiness.publish(GLOBAL_STOP::PERMISSION_REQUIRED);
-                        std::thread::sleep(PROBE_INTERVAL);
-                        continue;
-                    }
-                    tap = CGEventTapCreate(K_CG_SESSION_EVENT_TAP, K_CG_HEAD_INSERT_EVENT_TAP, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
-                                           1u64 << K_CG_EVENT_KEY_DOWN, tap_callback, std::ptr::null_mut());
-                    if tap.is_null() {
-                        readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
-                        std::thread::sleep(PROBE_INTERVAL);
-                        continue;
-                    }
-                    TAP.store(tap, Ordering::Relaxed);
-                    CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0), kCFRunLoopDefaultMode);
-                }
-                let evidence = if !CGPreflightListenEventAccess() {
-                    GLOBAL_STOP::PERMISSION_REQUIRED
-                } else if !CGEventTapIsEnabled(tap) {
-                    // tap 被系统停用：先尝试恢复，仍不可用才报未就绪
-                    CGEventTapEnable(tap, true);
-                    if CGEventTapIsEnabled(tap) { secure_or_ready() } else { GLOBAL_STOP::LISTENER_UNAVAILABLE }
-                } else {
-                    secure_or_ready()
-                };
-                readiness.publish(evidence);
-                LAST_PROBE.store(millis_since_start(), Ordering::Relaxed);
-                if CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0) == K_CF_RUN_LOOP_RUN_FINISHED {
-                    // 运行循环没有源了（tap 被系统回收）：丢掉它，下一轮重建
-                    TAP.store(std::ptr::null_mut(), Ordering::Relaxed);
-                    tap = std::ptr::null_mut();
-                }
-            }
+            listener.step(&mut system);
         }
     }
 
-    unsafe fn secure_or_ready() -> i32 {
-        if IsSecureEventInputEnabled() { GLOBAL_STOP::SECURE_INPUT } else { GLOBAL_STOP::READY }
-    }
-
-    /// 监听循环的存活探测：循环卡住（回调里阻塞、系统不再调度）超过 2 秒 → 未就绪。
-    fn watchdog(readiness: Readiness) {
+    /// 存活探测：循环卡住（回调里阻塞、系统不再调度）超过 2 秒 → 未就绪。判定见 macos_watchdog_evidence。
+    fn watchdog(readiness: Readiness, probe: LivenessProbe) {
         loop {
             std::thread::sleep(Duration::from_millis(500));
-            let last = LAST_PROBE.load(Ordering::Relaxed);
-            if last != 0 && millis_since_start().saturating_sub(last) > STALE_AFTER_MS {
-                readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE);
+            if let Some(state) = macos_watchdog_evidence(probe.last_tick(), millis_since_start()) {
+                readiness.publish(state);
             }
         }
     }
 
     fn millis_since_start() -> u64 {
         STARTED.get().map(|started| started.elapsed().as_millis() as u64).unwrap_or(0)
+    }
+
+    /// 真系统：CoreGraphics / CoreFoundation 调用。只在监听线程上用。
+    struct System;
+
+    impl MacListenSystem for System {
+        fn listen_access(&self) -> bool {
+            unsafe { CGPreflightListenEventAccess() }
+        }
+
+        fn create_tap(&mut self) -> Option<TapId> {
+            // 只读：事件原样放行
+            let tap = unsafe {
+                CGEventTapCreate(K_CG_SESSION_EVENT_TAP, K_CG_HEAD_INSERT_EVENT_TAP, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                                 1u64 << K_CG_EVENT_KEY_DOWN, tap_callback, std::ptr::null_mut())
+            };
+            (!tap.is_null()).then(|| tap as TapId)
+        }
+
+        fn attach_tap(&mut self, tap: TapId) {
+            TAP.store(tap as MachPortRef, Ordering::Relaxed);
+            unsafe {
+                CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(std::ptr::null(), tap as MachPortRef, 0),
+                                   kCFRunLoopDefaultMode);
+            }
+        }
+
+        fn tap_enabled(&self, tap: TapId) -> bool {
+            unsafe { CGEventTapIsEnabled(tap as MachPortRef) }
+        }
+
+        fn enable_tap(&mut self, tap: TapId) {
+            unsafe { CGEventTapEnable(tap as MachPortRef, true) }
+        }
+
+        fn secure_input(&self) -> bool {
+            unsafe { IsSecureEventInputEnabled() }
+        }
+
+        fn run_loop(&mut self, _tap: TapId) -> bool {
+            unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0) == K_CF_RUN_LOOP_RUN_FINISHED }
+        }
+
+        fn discard_tap(&mut self, _tap: TapId) {
+            TAP.store(std::ptr::null_mut(), Ordering::Relaxed);
+        }
+
+        fn wait(&mut self) {
+            std::thread::sleep(PROBE_INTERVAL);
+        }
+
+        fn now_millis(&self) -> u64 {
+            millis_since_start()
+        }
     }
 
     pub fn request_listen_access() -> bool {
@@ -525,8 +782,10 @@ mod platform {
         STARTED.get().map(|started| started.elapsed().as_millis() as u64).unwrap_or(0)
     }
 
+    /// 没有可请求的权限。低级键盘钩子不需要授权，监听不可用是钩子没装上（见 run），不是权限问题。
+    /// 返回 true 会让权限页在监听不可用时提示「输入监控权限已授予」（Issue #176）。
     pub fn request_listen_access() -> bool {
-        true
+        false
     }
 }
 
@@ -534,10 +793,11 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{KeyLookup, Readiness, StopKeyTable, GLOBAL_STOP};
+    use super::{KeyLookup, RawKeyVerdict, Readiness, StopKeyTable, X11Device, X11DeviceUse, X11Hierarchy, GLOBAL_STOP};
     use std::time::Duration;
     use x11rb::connection::Connection;
     use x11rb::protocol::xinput;
+    use x11rb::protocol::xproto;
     use x11rb::protocol::Event;
     use x11rb::rust_connection::RustConnection;
     // x11rb 把扩展请求放在两个同名的 ConnectionExt trait 里，方法名带扩展前缀；不导入就调不到
@@ -577,31 +837,97 @@ mod platform {
         let (conn, screen) = x11rb::connect(None)?;
         let root = conn.setup().roots.get(screen).map(|setup| setup.root).ok_or("no default screen")?;
         conn.xinput_xi_query_version(2, 0)?.reply()?;
-        // root 窗口上被动接收原始按键：不抓键（XGrabKey 会吞键），不影响任何客户端。只订阅主设备（见
-        // X11_RAW_KEY_DEVICES 的实测记录）：XIAllDevices 会让同一次按键从从设备、主设备各报一次停机键。
-        conn.xinput_xi_select_events(root, &[xinput::EventMask {
-            deviceid: super::X11_RAW_KEY_DEVICES,
-            mask: vec![xinput::XIEventMask::RAW_KEY_PRESS],
-        }])?.check()?;
-        let mut table = load_stop_key_table(&conn)?;
+        let mut listener = X11Listener::attach(&conn, root)?;
         readiness.publish(GLOBAL_STOP::READY);
         loop {
-            match conn.wait_for_event()? {
-                // 查表只查内存。查不到（普通键、不在表里的 keycode）就丢弃：不在事件循环里做任何同步 IPC
-                Event::XinputRawKeyPress(key) => {
-                    let keycode = u8::try_from(key.detail).unwrap_or(u8::MAX);
-                    if let KeyLookup::StopKey(stop_key) = table.lookup(keycode) {
-                        readiness.report(stop_key);
-                    }
-                }
-                // 键盘映射变了（换键盘 / 改布局）：只有这时才重新取一次 GetKeyboardMapping
-                Event::MappingNotify(_) => {
-                    let (per_keycode, keysyms) = keyboard_mapping(&conn)?;
-                    table.reload(per_keycode, keysyms)?;
-                }
-                Event::Error(error) => return Err(format!("X11 error event: {error:?}").into()),
-                _ => {}
+            let event = conn.wait_for_event()?;
+            if let Some(stop_key) = listener.handle(&conn, &event)? {
+                readiness.report(stop_key);
             }
+        }
+    }
+
+    /// X11 停机键监听在一条连接上的全部状态（连接本身除外）。生产里由 listen 驱动；测试在真 X 服务器上喂真事件
+    /// （tests/stop_keys_linux.rs）。
+    pub struct X11Listener {
+        pub hierarchy: X11Hierarchy,
+        pub table: StopKeyTable,
+    }
+
+    impl X11Listener {
+        /// 订阅事件并建好两张表。订阅、XIQueryDevice、GetKeyboardMapping 任一失败都返回 Err。
+        pub fn attach(conn: &RustConnection, root: xproto::Window) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+            // root 窗口上被动接收原始按键：不抓键（XGrabKey 会吞键），不影响任何客户端。
+            // 订阅所有设备（见 X11_RAW_KEY_DEVICES），多出来的那一份由层级过滤丢掉。
+            // 层级事件只能选在 XIAllDevices 上；同一个 deviceid 传两条掩码是后者覆盖前者（Xorg 1.21 实测），
+            // 所以两个事件位放进同一个掩码字。
+            conn.xinput_xi_select_events(root, &[xinput::EventMask {
+                deviceid: super::X11_RAW_KEY_DEVICES,
+                mask: vec![xinput::XIEventMask::RAW_KEY_PRESS | xinput::XIEventMask::HIERARCHY],
+            }])?.check()?;
+            let mut hierarchy = X11Hierarchy::default();
+            query_hierarchy(conn, &mut hierarchy)?;
+            Ok(Self { hierarchy, table: load_stop_key_table(conn)? })
+        }
+
+        /// 处理一条事件。返回 Some(停机键) = 上报它。层级变化与键盘映射变化会在这条连接上各做一次同步请求
+        /// （都很少发生；按键事件本身不触发任何请求）。
+        pub fn handle(&mut self, conn: &RustConnection, event: &Event) -> Result<Option<i32>, String> {
+            match classify(&self.hierarchy, &mut self.table, event)? {
+                X11EventStep::StopKey(stop_key) => Ok(Some(stop_key)),
+                X11EventStep::ReloadHierarchy => query_hierarchy(conn, &mut self.hierarchy).map_err(|error| error.to_string()).map(|_| None),
+                X11EventStep::ReloadKeymap => {
+                    let (per_keycode, keysyms) = keyboard_mapping(conn).map_err(|error| error.to_string())?;
+                    self.table.reload(per_keycode, keysyms)?;
+                    Ok(None)
+                }
+                X11EventStep::Nothing => Ok(None),
+            }
+        }
+    }
+
+    /// XIQueryDevice 的设备范围：所有设备，主设备与从设备都要进表（XInput2.h：XIAllDevices = 0）。
+    /// 与订阅用的 [`super::X11_RAW_KEY_DEVICES`] 取值相同，但含义不同（一个是收谁的事件，一个是查谁的记录），分开写。
+    const XI_ALL_DEVICES: u16 = 0;
+
+    /// 向服务器取设备表（XIQueryDevice，一次同步 IPC）。只在起来时与层级变化后调用。
+    fn query_hierarchy(conn: &RustConnection, hierarchy: &mut X11Hierarchy) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let reply = conn.xinput_xi_query_device(XI_ALL_DEVICES)?.reply()?;
+        hierarchy.rebuild(reply.infos.iter().filter_map(|info| {
+            Some(X11Device { id: info.deviceid, usage: X11DeviceUse::from_wire(u16::from(info.type_))?, attachment: info.attachment })
+        }));
+        Ok(())
+    }
+
+    /// 一条 X 事件该做什么。
+    enum X11EventStep {
+        /// 上报这个停机键
+        StopKey(i32),
+        /// 设备层级变了：重新取设备表
+        ReloadHierarchy,
+        /// 键盘映射变了：重新取 keycode → keysym 表
+        ReloadKeymap,
+        Nothing,
+    }
+
+    /// 一条 X 事件该做什么（除 I/O 之外的逻辑）。
+    fn classify(hierarchy: &X11Hierarchy, table: &mut StopKeyTable, event: &Event) -> Result<X11EventStep, String> {
+        match event {
+            // 查表只查内存。查不到（普通键、不在表里的 keycode）就丢弃：不在这一步里做任何同步 IPC。
+            // 已挂载从键盘的那一份先丢掉（主键盘那份跟在后面），再查它是不是停机键。
+            Event::XinputRawKeyPress(key) => Ok(match hierarchy.raw_key_verdict(key.deviceid) {
+                RawKeyVerdict::Drop => X11EventStep::Nothing,
+                RawKeyVerdict::Report => match table.lookup(u8::try_from(key.detail).unwrap_or(u8::MAX)) {
+                    KeyLookup::StopKey(stop_key) => X11EventStep::StopKey(stop_key),
+                    KeyLookup::NotStopKey => X11EventStep::Nothing,
+                },
+            }),
+            // 设备层级变了（插拔、xinput float / reattach）：重新取设备表
+            Event::XinputHierarchy(_) => Ok(X11EventStep::ReloadHierarchy),
+            // 键盘映射变了（换键盘 / 改布局）：只有这时才重新取一次 GetKeyboardMapping
+            Event::MappingNotify(_) => Ok(X11EventStep::ReloadKeymap),
+            Event::Error(error) => Err(format!("X11 error event: {error:?}")),
+            _ => Ok(X11EventStep::Nothing),
         }
     }
 
@@ -618,7 +944,9 @@ mod platform {
         Ok(StopKeyTable::new(first, per_keycode, keysyms)?)
     }
 
+    /// 没有可请求的权限。X11 的原始按键事件不需要授权，监听不可用是 X 连不上或扩展不可用（见 listen），
+    /// 不是权限问题。返回 true 会让权限页在监听不可用时提示「输入监控权限已授予」（Issue #176）。
     pub fn request_listen_access() -> bool {
-        true
+        false
     }
 }

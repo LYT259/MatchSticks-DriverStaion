@@ -5,7 +5,8 @@
 #   ① Rust：cargo test —— 结构守卫（泵线程不代打心跳、UI 线程的戳默认开启、严格 CSP、冒烟只许回环、
 #      主窗口带注入脚本、关窗失能只认主窗口）、FFI 常量与 Swift 源码对齐、键码映射、Windows 消息分类、
 #      Rust ↔ Swift 新 C ABI 往返、macOS 生命周期观察者真的被系统通知触发（tests/lifecycle_macos.rs，
-#      自带 main、主线程）。
+#      自带 main、主线程）、Linux 生命周期监视真的被 D-Bus 信号触发（tests/lifecycle_linux.rs：测试自己起一份
+#      私有 dbus-daemon、冒充 logind 与屏保，环境变量只在本进程内指过去）。
 #   ② 注入脚本与前端安全对等：node --test app/src-tauri/tests/shell_bridge.test.mjs 与
 #      app/web/tests/safety-parity.test.mjs —— 前台停机键 / 使能和弦 / Esc+I、后端门禁唯一真源、
 #      原因码双语提示、未就绪隐藏快捷键提示、stopGateExempt / lifecycleMonitor、急停不复位、纯失能通道。
@@ -15,7 +16,11 @@
 #      MDS_SMOKE=robot  本脚本自己起一份 MatchSticksDriverStaionSim：使能真的到达机器人、使能后运行态
 #                       配置锁与维护锁被后端拒绝、看门狗触发后机器人端看到失能、全局空格经 C ABI 锁存
 #                       E-Stop 且重复的急停意图不会把它清掉。
-# 不覆盖：Windows / Linux 上的全局停机监听与生命周期监视（只在对应平台的真实机器上可验）。
+# 另：Linux 的 X11 停机键监听（tests/stop_keys_linux.rs：订阅 XIAllDevices、按设备层级去重）要在真 X 服务器上注入假按键
+#      才验得了：没点名时它只打印 skipped（本脚本的 cargo test 就是这样跑到它的）；显式点名时在私有 Xvfb 上验
+#      （在 app/src-tauri 下 MDS_TEST_X11_XVFB=1 xvfb-run -a -s "-screen 0 1280x800x24" cargo test --test stop_keys_linux）。
+# 不覆盖：Windows 上的全局停机监听与生命周期监视；Linux 真实桌面上的那几样（系统总线上的真 logind、真键盘、
+#      被 xinput float 摘下来的浮空键盘、Wayland）——Linux 的用例都在私有 dbus-daemon / 私有 Xvfb 上验。
 #
 # 用法：scripts/test-tauri-shell.sh [--no-smoke]
 # 环境：

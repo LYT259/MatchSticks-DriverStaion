@@ -294,11 +294,113 @@ fn x11_ordinary_keys_hit_the_cache_and_never_reload_the_keymap() {
 }
 
 #[test]
-fn x11_raw_key_events_are_subscribed_on_master_devices_only() {
+fn x11_raw_key_events_are_subscribed_on_all_devices_and_deduplicated_by_hierarchy() {
     use matchsticks_driver_station_lib::stop_keys::X11_RAW_KEY_DEVICES;
-    // XInput2.h：XIAllDevices = 0（主设备 + 从设备，一次物理按键各发一条）、XIAllMasterDevices = 1（只有主设备）。
-    // 实测（实体 Linux 主机的 Xvfb，XTEST 假按键）：订阅 0 时每按一次收到从设备、主设备各一条；订阅 1 时恰好一条。
-    assert_eq!(X11_RAW_KEY_DEVICES, 1, "原始按键只订阅主设备：订阅所有设备会让一次按键报两次停机键");
+    // XInput2.h：XIAllDevices = 0（主设备 + 从设备）、XIAllMasterDevices = 1（只有主设备）。
+    // 只订阅主设备时，被客户端从主设备上摘下来的键盘（xinput float、部分 KVM 与输入共享工具）没有主设备，
+    // 它的后台停机键就收不到（Issue #148）。所以订阅所有设备：一次物理按键会从从设备、主设备各来一条，
+    // 从设备那份由层级过滤丢掉（X11Hierarchy，见下）。
+    assert_eq!(X11_RAW_KEY_DEVICES, 0, "原始按键必须订阅所有设备（XIAllDevices）：只订阅主设备会漏掉浮动键盘");
+}
+
+#[test]
+fn x11_listener_selects_raw_keys_and_hierarchy_together_and_filters_by_hierarchy() {
+    // 层级事件只能选在 XIAllDevices 上；同一个 deviceid 传两条掩码是后者覆盖前者（Xorg 1.21 实测：按键一条都收不到）。
+    // 两个事件位必须放进同一个掩码字。
+    let source = read("src/stop_keys.rs");
+    let (_, linux) = platform_blocks(&source)
+        .into_iter()
+        .find(|(attribute, _)| *attribute == "#[cfg(target_os = \"linux\")]")
+        .expect("stop_keys.rs 的 Linux platform 模块");
+    assert!(linux.contains("mask: vec![xinput::XIEventMask::RAW_KEY_PRESS | xinput::XIEventMask::HIERARCHY]"),
+            "原始按键与层级事件必须在同一个掩码字里一起订阅：\n{linux}");
+    assert!(linux.contains("Event::XinputHierarchy("), "必须处理层级变化（XI_HierarchyChanged）：\n{linux}");
+    assert!(linux.contains("raw_key_verdict("), "上报原始按键之前必须先过层级过滤（丢掉已挂载从设备的那一份）：\n{linux}");
+}
+
+#[test]
+fn x11_hierarchy_drops_the_attached_slave_copy_and_keeps_the_master_copy() {
+    use matchsticks_driver_station_lib::stop_keys::{RawKeyVerdict as Verdict, X11Device, X11DeviceUse as Use, X11Hierarchy};
+    let device = |id: u16, usage: Use, attachment: u16| X11Device { id, usage, attachment };
+    // Xvfb 上的真实层级（XIQueryDevice）：2 主指针、3 主键盘、4 XTEST 从指针、5 XTEST 从键盘、6 Xvfb 从指针、
+    // 7 Xvfb 从键盘；从设备的 attachment 是它挂着的主设备，主设备的 attachment 是与它配对的另一个主设备
+    let mut hierarchy = X11Hierarchy::default();
+    hierarchy.rebuild([
+        device(2, Use::MasterPointer, 3),
+        device(3, Use::MasterKeyboard, 2),
+        device(4, Use::SlavePointer, 2),
+        device(5, Use::SlaveKeyboard, 3),
+        device(6, Use::SlavePointer, 2),
+        device(7, Use::SlaveKeyboard, 3),
+    ]);
+    assert_eq!(hierarchy.len(), 6);
+    assert_eq!(hierarchy.get(5), Some(device(5, Use::SlaveKeyboard, 3)));
+    // 一次物理按键来两条：从键盘那条丢掉，主键盘那条上报
+    assert_eq!(hierarchy.raw_key_verdict(5), Verdict::Drop, "已挂载的从键盘：丢掉，主键盘那份跟在后面");
+    assert_eq!(hierarchy.raw_key_verdict(7), Verdict::Drop);
+    assert_eq!(hierarchy.raw_key_verdict(3), Verdict::Report, "主键盘：照常上报");
+    // 不在表里的设备照常上报：漏报停机键比多报一次危险
+    assert_eq!(hierarchy.raw_key_verdict(99), Verdict::Report, "不认识的设备");
+    assert_eq!(hierarchy.raw_key_verdict(0), Verdict::Report, "XIAllDevices 本身不是设备");
+}
+
+#[test]
+fn x11_hierarchy_reports_a_floating_keyboard_and_follows_hierarchy_changes() {
+    use matchsticks_driver_station_lib::stop_keys::{RawKeyVerdict as Verdict, X11Device, X11DeviceUse as Use, X11Hierarchy};
+    let device = |id: u16, usage: Use, attachment: u16| X11Device { id, usage, attachment };
+    let master = device(3, Use::MasterKeyboard, 2);
+    let mut hierarchy = X11Hierarchy::default();
+    // 初始：键盘 7 挂在主键盘 3 上，它那份丢掉
+    hierarchy.rebuild([master, device(7, Use::SlaveKeyboard, 3)]);
+    assert_eq!(hierarchy.raw_key_verdict(7), Verdict::Drop);
+    // xinput float 7：服务器把它报成浮动从设备，没有主设备替它出那份事件，它那份必须上报（Issue #148）
+    hierarchy.rebuild([master, device(7, Use::FloatingSlave, 0)]);
+    assert_eq!(hierarchy.get(7).map(|d| d.usage), Some(Use::FloatingSlave));
+    assert_eq!(hierarchy.raw_key_verdict(7), Verdict::Report, "浮动键盘没有主设备那份，它自己那份必须上报");
+    // 浮动从设备的 attachment 没有定义（XI2proto.h）：带着脏值也只认用途
+    hierarchy.rebuild([master, device(7, Use::FloatingSlave, 3)]);
+    assert_eq!(hierarchy.raw_key_verdict(7), Verdict::Report, "认浮动设备只看用途，不看 attachment");
+    // 主键盘自己那份照常
+    assert_eq!(hierarchy.raw_key_verdict(3), Verdict::Report);
+    // 重新挂回主键盘 3（xinput reattach）：又变回「丢」
+    hierarchy.rebuild([master, device(7, Use::SlaveKeyboard, 3)]);
+    assert_eq!(hierarchy.raw_key_verdict(7), Verdict::Drop, "重新挂载后由主键盘那份上报");
+    // 热拔插：键盘被拔掉，表里没有它了；主键盘不受影响
+    hierarchy.rebuild([master]);
+    assert_eq!(hierarchy.get(7), None);
+    assert_eq!(hierarchy.raw_key_verdict(7), Verdict::Report, "不在表里的设备照常上报");
+    assert_eq!(hierarchy.raw_key_verdict(3), Verdict::Report);
+    // 主键盘被移除重建、从键盘挂到新的主键盘上
+    hierarchy.rebuild([device(11, Use::MasterKeyboard, 2), device(5, Use::SlaveKeyboard, 11)]);
+    assert_eq!(hierarchy.raw_key_verdict(5), Verdict::Drop, "从键盘跟着新的主键盘");
+    assert_eq!(hierarchy.raw_key_verdict(11), Verdict::Report);
+    assert_eq!(hierarchy.raw_key_verdict(3), Verdict::Report, "旧的主键盘不在表里了");
+}
+
+#[test]
+fn x11_device_use_follows_the_wire_values() {
+    use matchsticks_driver_station_lib::stop_keys::X11DeviceUse as Use;
+    // XInput2.h：XIMasterPointer 1、XIMasterKeyboard 2、XISlavePointer 3、XISlaveKeyboard 4、XIFloatingSlave 5
+    assert_eq!(Use::from_wire(1), Some(Use::MasterPointer));
+    assert_eq!(Use::from_wire(2), Some(Use::MasterKeyboard));
+    assert_eq!(Use::from_wire(3), Some(Use::SlavePointer));
+    assert_eq!(Use::from_wire(4), Some(Use::SlaveKeyboard));
+    assert_eq!(Use::from_wire(5), Some(Use::FloatingSlave));
+    // XIAllDevices（0）与不认识的值都不是设备用途
+    assert_eq!(Use::from_wire(0), None);
+    assert_eq!(Use::from_wire(6), None);
+    assert_eq!(Use::from_wire(u16::MAX), None);
+}
+
+#[test]
+fn x11_empty_hierarchy_reports_everything() {
+    use matchsticks_driver_station_lib::stop_keys::{RawKeyVerdict as Verdict, X11Hierarchy};
+    // 服务器一个设备都没报（不该发生）：一律上报，不去猜哪份该丢
+    let hierarchy = X11Hierarchy::default();
+    assert!(hierarchy.is_empty());
+    for deviceid in [0u16, 2, 3, 5, 7, 99] {
+        assert_eq!(hierarchy.raw_key_verdict(deviceid), Verdict::Report, "空表时设备 {deviceid} 的按键照常上报");
+    }
 }
 
 // MARK: 订阅线程的失活必须立刻上报，不能等第 0 个线程（审计 follow-up P2）
@@ -428,4 +530,431 @@ fn linux_global_stop_never_listens_on_wayland() {
     // 没有显示服务器：无处监听
     assert!(decide(Some("tty"), None, None).is_err(), "没有 DISPLAY 就没有可监听的事件源");
     assert!(decide(None, None, None).is_err());
+}
+
+// MARK: Linux：login1 会话属性变更的匹配规则（Issue #173）。D-Bus 监视只在 Linux 上编译，Mac / Windows 上靠源码守卫；
+// 真总线上的投递由 tests/lifecycle_linux.rs 在私有 dbus-daemon 上验。
+
+/// `source` 里 `#[cfg(target_os = "linux")]` 的那个 `mod platform { … }`（lifecycle.rs 的 Linux 监视）到文件尾。
+fn linux_platform_block(source: &str) -> &str {
+    let start = source
+        .find("#[cfg(target_os = \"linux\")]\nmod platform {")
+        .expect("lifecycle.rs 缺 Linux 的 platform 模块");
+    &source[start..]
+}
+
+/// 订阅表里与 `handler` 配对的那条匹配规则：写了字面量就是字面量本身，写了常量名就到 `source` 里取常量的值。
+fn subscribed_rule(source: &str, handler: &str) -> String {
+    let linux = linux_platform_block(source);
+    let entry = linux.find(handler).unwrap_or_else(|| panic!("Linux 订阅表缺 {handler}"));
+    let line_start = linux[..entry].rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let line = &linux[line_start..];
+    let line = &line[..line.find('\n').unwrap_or(line.len())];
+    if let Some(literal) = line.split('"').nth(1) {
+        return literal.to_string();
+    }
+    let name = line.split(',').nth(1).expect("规则表达式").trim();
+    let declaration = format!("pub const {name}: &str = \"");
+    let start = source.find(&declaration).unwrap_or_else(|| panic!("lifecycle.rs 缺常量 {name}"));
+    let rest = &source[start + declaration.len()..];
+    rest[..rest.find('"').expect("常量值的结尾引号")].to_string()
+}
+
+#[test]
+fn login1_session_properties_are_subscribed_with_the_standard_rule() {
+    // D-Bus 规范：属性变更信号 PropertiesChanged 发在标准接口 org.freedesktop.DBus.Properties 上，被改的接口名在
+    // 消息体首参（arg0）。写成 interface='org.freedesktop.login1.Session' 语法合法、AddMatch 也成功，但总线上永远
+    // 没有这种信号：锁屏与切换用户一条都收不到，监视器却报「已启用」（Issue #173）。
+    let source = read("src/lifecycle.rs");
+    let rule = subscribed_rule(&source, "handle_session_properties as Handler");
+    let fields: Vec<&str> = rule.split(',').collect();
+    for required in [
+        "type='signal'",
+        "sender='org.freedesktop.login1'",
+        "interface='org.freedesktop.DBus.Properties'",
+        "member='PropertiesChanged'",
+        "arg0='org.freedesktop.login1.Session'",
+    ] {
+        assert!(fields.contains(&required), "login1 会话属性变更的匹配规则缺 {required}：{rule}");
+    }
+    assert!(!rule.contains("interface='org.freedesktop.login1.Session'"),
+            "PropertiesChanged 不在会话接口上发，这条规则永远匹配不到任何信号：{rule}");
+}
+
+#[test]
+fn login1_session_properties_handler_keeps_the_changed_interface_name() {
+    // 处理器原先把消息体首参（被改的接口名）丢成 `_`。匹配规则按 arg0 筛过一遍，处理器自己还得认一次。
+    let source = read("src/lifecycle.rs");
+    let linux = linux_platform_block(&source);
+    let handler = linux.split("fn handle_session_properties").nth(1).expect("handle_session_properties");
+    let body = &handler[..handler.find("\n    }\n").expect("handler end")];
+    assert!(!body.contains("let (_, changed, _)"), "处理器不得丢掉消息体首参（被改的接口名）：{body}");
+    assert!(body.contains("login1_property_reason(&iface"), "处理器必须把接口名交给判定：{body}");
+}
+
+#[test]
+fn login1_session_properties_rule_is_tied_to_the_logind_session_names() {
+    use matchsticks_driver_station_lib::lifecycle::{
+        LOGIN1_NAME, LOGIN1_SESSION_INTERFACE, LOGIN1_SESSION_PROPERTIES_RULE as rule,
+    };
+    // 规则里的发信方与 arg0 必须和判定用的名字是同一份：改了名字没改规则（或反过来）在这里红
+    assert!(rule.contains(&format!("sender='{LOGIN1_NAME}'")), "{rule}");
+    assert!(rule.contains(&format!("arg0='{LOGIN1_SESSION_INTERFACE}'")), "{rule}");
+    // 订阅表里用的就是这条常量，不是另抄的一份字面量
+    let source = read("src/lifecycle.rs");
+    assert!(linux_platform_block(&source)
+                .contains("(Bus::System, LOGIN1_SESSION_PROPERTIES_RULE, handle_session_properties as Handler)"),
+            "Linux 订阅表必须用 LOGIN1_SESSION_PROPERTIES_RULE");
+}
+
+#[test]
+fn login1_session_property_changes_map_to_boundary_reasons() {
+    use matchsticks_driver_station_lib::lifecycle::{
+        login1_property_reason as reason, Login1SessionChanges, LOGIN1_SESSION_INTERFACE as SESSION,
+    };
+    let changes = |locked_hint: Option<bool>, active: Option<bool>| Login1SessionChanges { locked_hint, active };
+    assert_eq!(reason(SESSION, changes(Some(true), None)), Some(Lifecycle::SCREEN_LOCKED), "LockedHint 变 true：锁屏");
+    assert_eq!(reason(SESSION, changes(None, Some(false))), Some(Lifecycle::USER_SWITCH), "Active 变 false：切换用户");
+    // 解锁、回到本会话、没带关心的属性：都不是边界
+    assert_eq!(reason(SESSION, changes(Some(false), None)), None);
+    assert_eq!(reason(SESSION, changes(None, Some(true))), None);
+    assert_eq!(reason(SESSION, changes(None, None)), None);
+    assert_eq!(reason(SESSION, Login1SessionChanges::default()), None);
+    // 一条信号里两个都变了：按锁屏报（两个方向都是失能）
+    assert_eq!(reason(SESSION, changes(Some(true), Some(false))), Some(Lifecycle::SCREEN_LOCKED));
+    // 反例：接口名不是 org.freedesktop.login1.Session 的，属性再像也不触发
+    for other in ["org.freedesktop.login1.User", "org.freedesktop.login1.Seat", "org.freedesktop.login1.Manager",
+                  "", "org.freedesktop.login1.SessionX", "org.freedesktop.login1.Session "] {
+        assert_eq!(reason(other, changes(Some(true), Some(false))), None, "接口名 {other:?} 不是会话接口");
+    }
+}
+
+// MARK: 练习赛赛季预设：交给前端的必须是 JSON 数组（Issue #175）
+
+#[test]
+fn practice_presets_cross_the_ipc_boundary_as_a_json_array() {
+    use matchsticks_driver_station_lib::core::core_practice_presets;
+    // Tauri 命令的返回值经 serde 序列化后交给前端，前端按 PracticePreset[] 直接用（app/web/src/core.ts）。
+    // 后端原先返回序列化好的字符串：前端拿到的是 '[{"year":…}]' 这个字符串本身，.find 抛出的 TypeError
+    // 被吞掉，「应用官方时序」与 Endgame 提醒时长静默失效。
+    let wire = serde_json::to_value(core_practice_presets()).expect("命令返回值可序列化");
+    assert!(wire.is_array(), "前端收到的必须是 JSON 数组，不是 JSON 字符串：{wire}");
+    let presets = wire.as_array().expect("array");
+    assert!(!presets.is_empty(), "桥接层给出了赛季预设，命令不得把它们弄丢");
+    for preset in presets {
+        for field in ["year", "autoTime", "teleopTime", "teleopDelay"] {
+            assert!(preset[field].is_number(), "预设缺数值字段 {field}：{preset}");
+        }
+        // endgameWarningTime：有 Endgame 提醒的赛季是秒数，没有的赛季是 null
+        assert!(preset["endgameWarningTime"].is_number() || preset["endgameWarningTime"].is_null(),
+                "预设的 endgameWarningTime 必须是秒数或 null：{preset}");
+    }
+    // 内容与桥接层给的逐项一致：命令只负责把文本变成数组
+    let bridge: serde_json::Value = serde_json::from_str(Core::practice_presets_json()).expect("bridge json");
+    assert_eq!(&wire, &bridge, "命令返回的内容必须与桥接层的预设一致");
+}
+
+#[test]
+fn practice_presets_command_returns_a_json_value() {
+    use matchsticks_driver_station_lib::core::core_practice_presets;
+    // 类型层面的契约：命令返回的就是 serde_json::Value（不再是一段 JSON 文本）
+    let serde_json::Value::Array(_) = core_practice_presets() else {
+        panic!("core_practice_presets 必须返回 JSON 数组");
+    };
+}
+
+#[test]
+fn practice_presets_the_bridge_cannot_deliver_become_an_empty_array() {
+    use matchsticks_driver_station_lib::core::practice_presets_from_json as presets;
+    // 桥接层给的文本坏了、或不是数组：给空数组，不 panic、不让 IPC 报错。预设只是「应用官方时序」的便利，
+    // 拿不到就不给预设，练习赛照样能手动填时序（原因写到 stderr）。
+    let empty = serde_json::Value::Array(Vec::new());
+    assert_eq!(presets(""), empty);
+    assert_eq!(presets("[]"), empty);
+    assert_eq!(presets("not json"), empty);
+    assert_eq!(presets("[{\"year\":2026,"), empty, "截断的 JSON");
+    assert_eq!(presets("null"), empty);
+    assert_eq!(presets("{\"year\":2026}"), empty, "单个对象不是数组");
+    assert_eq!(presets("\"[]\""), empty, "JSON 字符串（被再序列化了一层）不是数组");
+    assert_eq!(presets("42"), empty);
+    assert_eq!(presets("true"), empty);
+    // 正常文本原样解析，字段一个不动
+    assert_eq!(
+        presets(r#"[{"year":2026,"autoTime":20,"teleopTime":140,"teleopDelay":3,"endgameWarningTime":null}]"#),
+        serde_json::json!([{ "year": 2026, "autoTime": 20, "teleopTime": 140, "teleopDelay": 3, "endgameWarningTime": null }])
+    );
+}
+
+// MARK: 请求「输入监控」权限：只有 macOS 有这项权限（Issue #176）。平台实现分散在只在各自平台编译的模块里，
+// Mac / Windows 上靠源码守卫；行为用例在非 macOS 平台上直接调公开函数。
+
+/// `source`（stop_keys.rs）里每个 `#[cfg(…)] mod platform { … }` 块：(cfg 条件文本, 块正文)。
+/// 块到下一个顶格的 `#[cfg(` 或文件尾。
+fn platform_blocks(source: &str) -> Vec<(&str, &str)> {
+    let mut blocks = Vec::new();
+    let mut rest = source;
+    let mut consumed = 0usize;
+    while let Some(offset) = rest.find("\nmod platform {") {
+        let attribute_start = rest[..offset].rfind("#[cfg(").expect("cfg attribute before `mod platform`");
+        let attribute = rest[attribute_start..offset].trim();
+        let block = &source[consumed + offset + 1..];
+        let end = block.find("\n#[cfg(").unwrap_or(block.len());
+        blocks.push((attribute, &block[..end]));
+        consumed += offset + 1 + end;
+        rest = &source[consumed..];
+    }
+    blocks
+}
+
+/// `block` 里 `request_listen_access` 的函数体（到第一个 `}`）。
+fn request_listen_access_body(block: &str) -> &str {
+    let start = block.find("fn request_listen_access() -> bool {").expect("request_listen_access");
+    let function = &block[start..];
+    &function[..function.find('}').expect("end of request_listen_access") + 1]
+}
+
+#[test]
+fn listen_access_cannot_be_requested_outside_macos() {
+    // 契约（stop_keys::request_listen_access 与 core_request_listen_access 的注释）：只有 macOS 有「输入监控」这项
+    // 权限可请求，其余平台恒为 0。Windows / Linux 的实现原先返回 true：监听不可用（钩子没装上、X11 连不上）时，
+    // 权限页点「请求输入监控权限」会提示「输入监控权限已授予」，与真实故障状态矛盾（Issue #176）。
+    let source = read("src/stop_keys.rs");
+    let blocks = platform_blocks(&source);
+    assert_eq!(blocks.len(), 4, "stop_keys.rs 应有四个 platform 模块（其他平台 / macOS / Windows / Linux）");
+    let mut checked = Vec::new();
+    for (attribute, block) in &blocks {
+        if *attribute == "#[cfg(target_os = \"macos\")]" {
+            continue;
+        }
+        let body = request_listen_access_body(block);
+        assert!(body.contains("false") && !body.contains("true"),
+                "{attribute} 的 request_listen_access 必须返回 false（没有可请求的权限）：{body}");
+        checked.push(*attribute);
+    }
+    assert_eq!(checked.len(), 3, "除 macOS 外的三个 platform 模块都要查到：{checked:?}");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn listen_access_is_not_requestable_on_this_platform() {
+    // 本平台不是 macOS：没有「输入监控」这项权限，命令恒为 0。
+    // macOS 上不跑这条：那边会真的去问系统、可能弹出授权提示。
+    assert_eq!(matchsticks_driver_station_lib::stop_keys::request_listen_access(), 0,
+               "非 macOS 平台没有可请求的输入监控权限，core_request_listen_access 必须返回 0");
+}
+
+// MARK: macOS 全局停机监听的状态机（Issue #177）。循环的判定抽成了由注入的「系统」驱动的状态机：这里用按剧本
+// 回答的假系统（时钟由测试拨，不开真的 tap），生产里换成 CoreGraphics / CoreFoundation。
+
+use matchsticks_driver_station_lib::stop_keys::{macos_watchdog_evidence, MacListenSystem, MacListener, Readiness, TapId};
+
+/// 按剧本回答的假系统。
+struct FakeMacSystem {
+    listen_access: bool,
+    tap_create_succeeds: bool,
+    tap_enabled: bool,
+    /// 系统停用 tap 之后，CGEventTapEnable 还能不能救回来
+    enable_works: bool,
+    secure_input: bool,
+    /// run_loop 返回「没有源了」：tap 被系统回收
+    tap_reclaimed: bool,
+    now: u64,
+    taps_created: usize,
+    discards: usize,
+    waits: usize,
+}
+
+impl FakeMacSystem {
+    fn healthy() -> Self {
+        Self {
+            listen_access: true,
+            tap_create_succeeds: true,
+            tap_enabled: true,
+            enable_works: true,
+            secure_input: false,
+            tap_reclaimed: false,
+            now: 0,
+            taps_created: 0,
+            discards: 0,
+            waits: 0,
+        }
+    }
+}
+
+impl MacListenSystem for FakeMacSystem {
+    fn listen_access(&self) -> bool {
+        self.listen_access
+    }
+    fn create_tap(&mut self) -> Option<TapId> {
+        self.taps_created += 1;
+        self.tap_create_succeeds.then_some(self.taps_created)
+    }
+    fn attach_tap(&mut self, _tap: TapId) {}
+    fn tap_enabled(&self, _tap: TapId) -> bool {
+        self.tap_enabled
+    }
+    fn enable_tap(&mut self, _tap: TapId) {
+        self.tap_enabled = self.enable_works;
+    }
+    fn secure_input(&self) -> bool {
+        self.secure_input
+    }
+    fn run_loop(&mut self, _tap: TapId) -> bool {
+        self.now += 250;
+        self.tap_reclaimed
+    }
+    fn discard_tap(&mut self, _tap: TapId) {
+        self.discards += 1;
+    }
+    fn wait(&mut self) {
+        self.now += 250;
+        self.waits += 1;
+    }
+    fn now_millis(&self) -> u64 {
+        self.now
+    }
+}
+
+/// 让监听循环与看门狗一起跑 `millis` 毫秒：每 250ms 循环走一拍，每 500ms 看门狗出一拍（与生产的间隔一致）。
+/// 返回每一拍之后桥接层看到的状态。
+fn run_together(listener: &mut MacListener, system: &mut FakeMacSystem, readiness: &Readiness, core: &Core, millis: u64)
+    -> Vec<String> {
+    let end = system.now + millis;
+    let mut seen = Vec::new();
+    while system.now < end {
+        listener.step(system);
+        if system.now % 500 == 0 {
+            if let Some(state) = macos_watchdog_evidence(listener.probe().last_tick(), system.now) {
+                readiness.publish(state);
+            }
+        }
+        seen.push(core.status().expect("status json")["globalStopState"].as_str().unwrap_or("?").to_string());
+    }
+    seen
+}
+
+#[test]
+fn macos_listener_that_lost_its_tap_stays_on_permission_required() {
+    // Issue #177：tap 曾正常转过（存活探测非 0），之后被系统回收、输入监控权限又被撤。循环每 250ms 报「等权限」；
+    // 看门狗若还拿着上一段 tap 留下的旧探测，2 秒后每 500ms 把状态改写成「监听不可用」，两边来回抖。
+    let core = Core::new().expect("ds_core_new");
+    let readiness = Readiness::new(core.clone_ref());
+    let mut listener = MacListener::new(readiness.clone());
+    let mut system = FakeMacSystem::healthy();
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 1_000), vec!["ready"; 4]);
+    assert_eq!(system.discards, 0, "系统没有回收 tap");
+    // 系统回收了 tap，权限也被撤
+    system.tap_reclaimed = true;
+    system.listen_access = false;
+    let seen = run_together(&mut listener, &mut system, &readiness, &core, 4_000);
+    assert_eq!(system.discards, 1, "tap 被回收的那一拍要丢掉它");
+    assert!(seen.iter().all(|state| state == "permissionRequired"),
+            "tap 被回收、权限被撤之后必须一直是「等权限」：看门狗不得凭上一段 tap 的旧探测把状态改写成「监听不可用」：{seen:?}");
+    assert_eq!(system.taps_created, 1, "没有权限不得再去建 tap");
+    // 重新授权：重建 tap，回到就绪
+    system.listen_access = true;
+    system.tap_reclaimed = false;
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 1_000), vec!["ready"; 4]);
+    assert_eq!(system.taps_created, 2, "重新授权后重建 tap");
+}
+
+#[test]
+fn macos_tap_states_follow_permission_tap_and_secure_input() {
+    use matchsticks_driver_station_lib::stop_keys::macos_tap_state as state;
+    assert_eq!(state(true, true, false), GLOBAL_STOP::READY);
+    assert_eq!(state(true, true, true), GLOBAL_STOP::SECURE_INPUT, "安全输入打开时读不到停机键");
+    assert_eq!(state(true, false, false), GLOBAL_STOP::LISTENER_UNAVAILABLE, "tap 停用且救不回来");
+    // 权限优先：被撤之后 tap 还在不开都不重要，原因只能是「等权限」
+    assert_eq!(state(false, true, false), GLOBAL_STOP::PERMISSION_REQUIRED);
+    assert_eq!(state(false, false, false), GLOBAL_STOP::PERMISSION_REQUIRED);
+    assert_eq!(state(false, true, true), GLOBAL_STOP::PERMISSION_REQUIRED);
+}
+
+#[test]
+fn macos_watchdog_evidence_only_judges_a_loop_that_holds_a_tap() {
+    use matchsticks_driver_station_lib::stop_keys::{macos_watchdog_evidence as evidence, MACOS_WATCHDOG_STALE_AFTER_MS};
+    assert_eq!(MACOS_WATCHDOG_STALE_AFTER_MS, 2_000);
+    // 没有 tap 在转：看门狗没有可判的对象
+    assert_eq!(evidence(None, 0), None);
+    assert_eq!(evidence(None, 10_000), None);
+    // 有 tap 在转：刚转过不算卡死，超过 2 秒没转才算
+    assert_eq!(evidence(Some(1_000), 1_000), None);
+    assert_eq!(evidence(Some(1_000), 3_000), None, "刚好 2 秒不算卡死");
+    assert_eq!(evidence(Some(1_000), 3_001), Some(GLOBAL_STOP::LISTENER_UNAVAILABLE));
+    assert_eq!(evidence(Some(9_000), 1_000), None, "时刻倒退不算卡死");
+}
+
+#[test]
+fn macos_watchdog_still_catches_a_stuck_loop() {
+    // tap 在跑、循环卡住（回调里阻塞、系统不再调度）：探测不再更新，2 秒后看门狗必须报未就绪。
+    // #177 的修法只是让「没有 tap」不再留旧探测，不得削弱这一条。
+    let core = Core::new().expect("ds_core_new");
+    let readiness = Readiness::new(core.clone_ref());
+    let mut listener = MacListener::new(readiness.clone());
+    let mut system = FakeMacSystem::healthy();
+    run_together(&mut listener, &mut system, &readiness, &core, 1_000);
+    // 探测在转运行循环之前记：4 拍之后时钟走到 1000，最近一次探测是 750
+    assert_eq!(listener.probe().last_tick(), Some(750), "每一拍都记探测");
+    // 循环卡在下一拍的运行循环里，时间照走
+    assert_eq!(macos_watchdog_evidence(listener.probe().last_tick(), 2_750), None, "刚好 2 秒不算卡死");
+    assert_eq!(macos_watchdog_evidence(listener.probe().last_tick(), 2_751), Some(GLOBAL_STOP::LISTENER_UNAVAILABLE));
+    assert_eq!(core.status().expect("status json")["globalStopState"], "ready", "看门狗的判定还没上报时，桥接层仍是就绪");
+    assert!(readiness.publish(GLOBAL_STOP::LISTENER_UNAVAILABLE));
+    assert_eq!(core.status().expect("status json")["globalStopState"], "listenerUnavailable");
+}
+
+#[test]
+fn macos_listener_waits_for_permission_without_creating_a_tap() {
+    let core = Core::new().expect("ds_core_new");
+    let readiness = Readiness::new(core.clone_ref());
+    let mut listener = MacListener::new(readiness.clone());
+    let mut system = FakeMacSystem::healthy();
+    system.listen_access = false;
+    let seen = run_together(&mut listener, &mut system, &readiness, &core, 750);
+    assert_eq!(seen, vec!["permissionRequired"; 3]);
+    assert_eq!(system.taps_created, 0, "未授权不建 tap");
+    assert_eq!(system.waits, 3, "每拍等一个探测间隔");
+    assert_eq!(listener.probe().last_tick(), None, "没有 tap 在转，就没有存活探测");
+    // 授权之后：建 tap、上报就绪
+    system.listen_access = true;
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 250), vec!["ready"]);
+    assert_eq!(system.taps_created, 1);
+    assert_eq!(listener.probe().last_tick(), Some(750), "建出 tap 的那一拍就记探测");
+}
+
+#[test]
+fn macos_listener_reports_unavailable_while_the_tap_cannot_be_created() {
+    let core = Core::new().expect("ds_core_new");
+    let readiness = Readiness::new(core.clone_ref());
+    let mut listener = MacListener::new(readiness.clone());
+    let mut system = FakeMacSystem::healthy();
+    system.tap_create_succeeds = false;
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 750), vec!["listenerUnavailable"; 3]);
+    assert_eq!(system.taps_created, 3, "每一拍都重试建 tap");
+    assert_eq!(listener.probe().last_tick(), None, "没有 tap 在转，就没有存活探测");
+    // 系统恢复之后建出来了：上报就绪
+    system.tap_create_succeeds = true;
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 250), vec!["ready"]);
+}
+
+#[test]
+fn macos_listener_reenables_a_disabled_tap_and_reports_secure_input() {
+    let core = Core::new().expect("ds_core_new");
+    let readiness = Readiness::new(core.clone_ref());
+    let mut listener = MacListener::new(readiness.clone());
+    let mut system = FakeMacSystem::healthy();
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 250), vec!["ready"]);
+    // 安全输入（密码框等）打开：读不到停机键，如实上报；循环照常在转
+    system.secure_input = true;
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 500), vec!["secureInput"; 2]);
+    assert_eq!(listener.probe().last_tick(), Some(500), "安全输入期间循环照常在转");
+    // tap 被系统停用、重新启用有效：恢复
+    system.secure_input = false;
+    system.tap_enabled = false;
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 250), vec!["ready"]);
+    // tap 被系统停用、重新启用无效：监听不可用；循环本身还在转，看门狗不插手
+    system.enable_works = false;
+    system.tap_enabled = false;
+    assert_eq!(run_together(&mut listener, &mut system, &readiness, &core, 2_500), vec!["listenerUnavailable"; 10]);
+    assert_eq!(system.discards, 0, "tap 停用不等于被回收");
 }

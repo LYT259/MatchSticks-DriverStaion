@@ -155,8 +155,38 @@ pub fn core_practice_start(state: State<'_, AppState>, json: String) -> i32 {
 #[tauri::command]
 pub fn core_practice_stop(state: State<'_, AppState>) -> i32 { with_core(&state, |c| c.practice_stop()).unwrap_or_else(|e| e) }
 
+/// 赛季预设，交给前端的是 JSON 数组（前端按 `PracticePreset[]` 直接用）。原先返回序列化好的字符串，前端拿到的是
+/// 字符串本身（Issue #175）。
 #[tauri::command]
-pub fn core_practice_presets() -> String { Core::practice_presets_json().to_string() }
+pub fn core_practice_presets() -> serde_json::Value {
+    practice_presets_from_json(Core::practice_presets_json())
+}
+
+/// 桥接层的预设文本 → 预设数组（纯函数，三平台可测）。文本解析不出来、或解析出来不是数组时返回空数组：
+/// 预设只是「应用官方时序」的便利，拿不到就不给预设，练习赛照样能手动填时序。不 panic、不让 IPC 报错，
+/// 原因写进 stderr。
+pub fn practice_presets_from_json(text: &str) -> serde_json::Value {
+    let empty = serde_json::Value::Array(Vec::new());
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(value @ serde_json::Value::Array(_)) => value,
+        Ok(other) => {
+            let kind = match other {
+                serde_json::Value::Null => "null",
+                serde_json::Value::Bool(_) => "a bool",
+                serde_json::Value::Number(_) => "a number",
+                serde_json::Value::String(_) => "a string",
+                serde_json::Value::Object(_) => "an object",
+                serde_json::Value::Array(_) => unreachable!("arrays are returned as they are"),
+            };
+            eprintln!("practice presets: the bridge returned {kind} instead of an array; using no presets");
+            empty
+        }
+        Err(error) => {
+            eprintln!("practice presets: cannot parse the bridge's JSON ({error}); using no presets");
+            empty
+        }
+    }
+}
 
 /// One thread: reads gamepads, feeds the core, pokes the UI thread, emits status. The core is idle until the UI
 /// configures and starts it, so the pump simply reports whatever the core has. It never beats the heartbeat.
