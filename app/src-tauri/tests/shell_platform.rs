@@ -526,3 +526,28 @@ fn login1_session_property_changes_map_to_boundary_reasons() {
         assert_eq!(reason(other, changes(Some(true), Some(false))), None, "接口名 {other:?} 不是会话接口");
     }
 }
+
+// MARK: 练习赛赛季预设：交给前端的必须是 JSON 数组（Issue #175）
+
+#[test]
+fn practice_presets_cross_the_ipc_boundary_as_a_json_array() {
+    use matchsticks_driver_station_lib::core::core_practice_presets;
+    // Tauri 命令的返回值经 serde 序列化后交给前端，前端按 PracticePreset[] 直接用（app/web/src/core.ts）。
+    // 后端原先返回序列化好的字符串：前端拿到的是 '[{"year":…}]' 这个字符串本身，.find 抛出的 TypeError
+    // 被吞掉，「应用官方时序」与 Endgame 提醒时长静默失效。
+    let wire = serde_json::to_value(core_practice_presets()).expect("命令返回值可序列化");
+    assert!(wire.is_array(), "前端收到的必须是 JSON 数组，不是 JSON 字符串：{wire}");
+    let presets = wire.as_array().expect("array");
+    assert!(!presets.is_empty(), "桥接层给出了赛季预设，命令不得把它们弄丢");
+    for preset in presets {
+        for field in ["year", "autoTime", "teleopTime", "teleopDelay"] {
+            assert!(preset[field].is_number(), "预设缺数值字段 {field}：{preset}");
+        }
+        // endgameWarningTime：有 Endgame 提醒的赛季是秒数，没有的赛季是 null
+        assert!(preset["endgameWarningTime"].is_number() || preset["endgameWarningTime"].is_null(),
+                "预设的 endgameWarningTime 必须是秒数或 null：{preset}");
+    }
+    // 内容与桥接层给的逐项一致：命令只负责把文本变成数组
+    let bridge: serde_json::Value = serde_json::from_str(Core::practice_presets_json()).expect("bridge json");
+    assert_eq!(&wire, &bridge, "命令返回的内容必须与桥接层的预设一致");
+}
