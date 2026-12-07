@@ -1915,7 +1915,8 @@ func matchRoomTransportInboundFloodTests() {
 
     // 结构守卫（评审第 7 项）：成员端的写路径在 withSocket 里直接取 sendAllReportingError 的 errno。
     // 出了 withSocket 再读 lastError，收尾时关描述符的系统调用可能已经把它改写掉。
-    guard let flush = roomTransportSourceSlice(from: "private func flushOutbox(on link: MatchRoomLink)", to: "\n    }\n") else {
+    guard let flush = roomTransportSourceSlice(from: "private func flushOutbox(on link: MatchRoomLink, waiting: Bool = true)",
+                                                to: "\n    }\n") else {
         check(false, "the member's flushOutbox is found exactly once")
         return
     }
@@ -2231,7 +2232,7 @@ func matchRoomTransportHandshakingLimitAtAdmissionTests() {
 // MARK: - 慢客户端拖不住房主：每条连接一个有界出站队列与写线程
 
 /// 把套接字的接收缓冲区压到最小：停读的对端不用多少帧就能把两头的内核缓冲填满。
-private func roomWireShrinkReceiveBuffer(_ fd: Int32) -> Int32 {
+func roomWireShrinkReceiveBuffer(_ fd: Int32) -> Int32 {
     var size: Int32 = 1024
     #if os(Windows)
     return setsockopt(SOCKET(UInt(UInt32(bitPattern: fd))), SOL_SOCKET, SO_RCVBUF, &size, Int32(MemoryLayout<Int32>.size))
@@ -2248,6 +2249,8 @@ final class RoomStalledPeer {
     private var closed = false
     private var roomID: MatchRoomID?
     private var memberID: MatchRoomMemberID?
+    /// 帧流解码器：入房时读到哪一帧，破例再读就从哪一帧接着解。
+    private var stream = MatchRoomFrameStream()
     let name: String
     /// 本机端口：房主那头用它认出这条连接。
     private(set) var localPort: UInt16 = 0
@@ -2290,7 +2293,6 @@ final class RoomStalledPeer {
         guard let data = try? MatchRoomFrame.encode(.command(.joinRoom(requestID: 1, roomCode: code, name: name,
                                                                         resumeToken: token))) else { return false }
         guard SocketCompat.sendAll(fd, data) else { return false }
-        var stream = MatchRoomFrameStream()
         var buffer = [UInt8](repeating: 0, count: 4096)
         let deadline = Date().addingTimeInterval(4)
         while Date() < deadline {
@@ -2302,16 +2304,45 @@ final class RoomStalledPeer {
                 guard SocketCompat.wouldBlock(code) || code == SocketCompat.eintr else { break }
                 continue
             }
+            // 这一整块都喂给解码器再回头：同一块里确认帧后面还跟着的帧不会丢，解码器和套接字始终对得上
+            var joined = false
             for step in stream.feed(Array(buffer[0 ..< count])) {
                 if case .frame(let frame) = step, case .success(.event(.joined(let header, let member, _, _, _))) = MatchRoomFrame.decode(frame) {
                     roomID = header.roomID
                     memberID = member
-                    Thread.detachNewThread { [weak self] in self?.keepAlive() }
-                    return true
+                    joined = true
                 }
+            }
+            if joined {
+                Thread.detachNewThread { [weak self] in self?.keepAlive() }
+                return true
             }
         }
         return false
+    }
+
+    /// 破例再读，直到又读到 `frames` 整帧（至多等 `timeout` 秒），返回读到了几帧。
+    /// 按帧数而不是按字节数读：要的是「房主那头只剩最后多少帧没发」，帧数才说得准。
+    func readFrames(_ frames: Int, timeout: TimeInterval = 8) -> Int {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !closed else { return 0 }
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        var seen = 0
+        let deadline = Date().addingTimeInterval(timeout)
+        while seen < frames, Date() < deadline {
+            let count = SocketCompat.receive(fd, &buffer, buffer.count)
+            if count <= 0 {
+                // 读超时：还没读够，接着等到期限
+                let code = SocketCompat.lastError
+                guard count < 0, SocketCompat.wouldBlock(code) || code == SocketCompat.eintr else { break }
+                continue
+            }
+            for step in stream.feed(Array(buffer[0 ..< count])) {
+                if case .frame = step { seen += 1 }
+            }
+        }
+        return seen
     }
 
     /// 每 0.5 秒发一条心跳，直到连接被关。只写不读。
@@ -2332,13 +2363,21 @@ final class RoomStalledPeer {
 /// 「一个房主 + 一个停读的成员（+ 一个健康的成员）」的共同布景。返回 nil 表示布景没搭起来（已经记了失败）。
 /// 发送超时默认给到五秒：这几条测试要看的都是比它先到的规则；只看发送超时的那条自己给别的值。
 /// 健康的成员是真实的成员端：出帧一大它自己也会读不过来，只在本意就是看「健康成员不被拖累」的场景里带上。
-private func roomWireSlowPeerScene(seed: UInt64, limits limitsIn: MatchRoomTransportLimits, healthyMember: Bool = false,
-                                   sendTimeoutMs: Int = 5000)
+/// `clock` 与 `timings` 给了就原样注入房主端：要让它按一个手动时钟走的场景用（两个要配套，时钟一跳不能把成员超时也带过去）。
+func roomWireSlowPeerScene(seed: UInt64, limits limitsIn: MatchRoomTransportLimits, healthyMember: Bool = false,
+                           sendTimeoutMs: Int = 5000, clock: (any MatchRoomClock)? = nil,
+                           timings: MatchRoomTimings = roomWireTimings)
     -> (host: MatchRoomHostTransport, healthy: RoomWireMember?, stalled: RoomStalledPeer,
         events: RoomLog<MatchRoomTransportEvent>)? {
     var limits = limitsIn
     limits.sendTimeoutMs = sendTimeoutMs
-    let host = roomWireHost(seed: seed, limits: limits)
+    let host: MatchRoomHostTransport
+    if let clock {
+        let configuration = MatchRoomHostTransport.Configuration(binding: .loopback, port: 0, tickInterval: 0.05, limits: limits)
+        host = MatchRoomHostTransport(random: roomWireRandom(seed), clock: clock, timings: timings, configuration: configuration)
+    } else {
+        host = roomWireHost(seed: seed, limits: limits)
+    }
     guard let endpoint = try? host.start() else {
         check(false, "the host starts")
         return nil
@@ -2374,7 +2413,7 @@ private func roomWireSlowPeerScene(seed: UInt64, limits limitsIn: MatchRoomTrans
 }
 
 /// 房主因为什么关掉了这条停读的连接，按先后顺序。
-private func roomWireCloses(_ events: RoomLog<MatchRoomTransportEvent>, of peer: RoomStalledPeer) -> [MatchRoomPeerCloseReason] {
+func roomWireCloses(_ events: RoomLog<MatchRoomTransportEvent>, of peer: RoomStalledPeer) -> [MatchRoomPeerCloseReason] {
     events.all.compactMap { event in
         if case .peerClosed(let info, let reason) = event, info.port == peer.localPort { return reason }
         return nil
@@ -2384,7 +2423,7 @@ private func roomWireCloses(_ events: RoomLog<MatchRoomTransportEvent>, of peer:
 /// 来回拨房主的 Ready 出帧。带着健康的成员时传 `pace`：每拨一次先等它把这一帧消化掉再拨下一次——
 /// 出得太猛它自己也读不过来，而真实房主最快也是每 100 毫秒一份快照。`pace` 返回 false 或 `until` 成立就提前停。
 /// 返回拨了几次、最慢一次花了多久。
-private func roomWireToggleReady(_ host: MatchRoomHostTransport, count: Int, pace: (() -> Bool)? = nil,
+func roomWireToggleReady(_ host: MatchRoomHostTransport, count: Int, pace: (() -> Bool)? = nil,
                                  until stop: () -> Bool = { false }) -> (toggles: Int, slowest: TimeInterval) {
     var ready = false
     var slowest: TimeInterval = 0

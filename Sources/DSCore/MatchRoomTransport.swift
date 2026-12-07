@@ -316,8 +316,9 @@ public final class MatchRoomSocketOwner: @unchecked Sendable {
     /// 标记关闭：之后不再开始新的调用；close 等进行中的调用返回后由最后一个返回者执行。
     public func retire() { retireLocked(shutdown: false) }
 
-    /// 先 shutdown 再关闭，等排空。阻塞在 recv / send 上的调用在 macOS / Linux 上被 shutdown 叫醒，随即返回；
-    /// Windows 上 shutdown 不打断它们（2026-12-06 三平台实测），调用要到自己的超时才返回。
+    /// 先 shutdown 再关闭，等排空。阻塞在 recv / send 上的调用在 macOS / Linux 上被 shutdown 叫醒，随即返回。
+    /// Windows 上看版本：Windows Server 2025 上同样立刻返回（2026-12-07 实测，连接被中止，10053 / 10054）；
+    /// Windows 11 build 26300 上 shutdown 不打断它们（2026-12-06 实测），调用要到自己的超时才返回。
     /// 传输层的套接字都设了收发超时，所以这里的等待在任何一端都有界。
     public func retireAfterShutdown() { retireLocked(shutdown: true) }
 
@@ -343,8 +344,8 @@ public final class MatchRoomSocketOwner: @unchecked Sendable {
     ///   放到解锁之后做，进行中的调用可能恰好自己返回并关掉描述符，这个号已被系统分给别的套接字——shutdown 就打到了别人身上。
     /// - 重复 retire 不重复 shutdown；但只要描述符还没 released（上一次等满了排空上限，或者别的线程还在等），
     ///   照常接着等排空，不能一看「已经标记关闭」就走人。
-    /// - 不等的那种（`drain` 为 false）只标记、shutdown，能当场关就关：Windows 上 shutdown 叫不醒卡着的调用，
-    ///   等它等于白等；描述符由那个调用返回时自己收尾，不会泄漏，也不会被关两次。
+    /// - 不等的那种（`drain` 为 false）只标记、shutdown，能当场关就关：在 shutdown 叫不醒卡着的调用的那些
+    ///   Windows 版本上等它等于白等；描述符由那个调用返回时自己收尾，不会泄漏，也不会被关两次。
     private func retireLocked(shutdown: Bool, drain: Bool = true) {
         condition.lock()
         if released { condition.unlock(); return }
@@ -594,13 +595,19 @@ final class MatchRoomOutbox: @unchecked Sendable {
     }
 
     private let condition = NSCondition()
+    /// 时限都按它算：传输层注入的单调时钟。不看墙上时间——校时、睡眠唤醒都不该让排队时限或排空时限凭空到期或凭空作废。
+    private let clock: any MatchRoomClock
     private var frames: [Data] = []
     private var pendingBytes = 0
     /// 最早一帧排进来的时刻；队列空着时为 nil。
-    private var oldestQueuedAt: Date?
+    private var oldestQueuedAt: TimeInterval?
     private var closed = false
     /// 关连接之后还允许把排着的帧发到什么时候；nil = 不等。
-    private var drainDeadline: Date?
+    private var drainDeadline: TimeInterval?
+
+    init(clock: any MatchRoomClock) {
+        self.clock = clock
+    }
 
     /// 永不阻塞：要么排上，要么当场报溢出。
     func enqueue(_ frame: Data, frameLimit: Int, byteLimit: Int) -> Enqueue {
@@ -611,7 +618,7 @@ final class MatchRoomOutbox: @unchecked Sendable {
             abandonLocked()
             return .overflowed
         }
-        if frames.isEmpty { oldestQueuedAt = Date() }
+        if frames.isEmpty { oldestQueuedAt = clock.now() }
         frames.append(frame)
         pendingBytes += frame.count
         condition.broadcast()
@@ -624,7 +631,7 @@ final class MatchRoomOutbox: @unchecked Sendable {
         condition.lock(); defer { condition.unlock() }
         closed = true
         if drain > 0 {
-            drainDeadline = Date().addingTimeInterval(drain)
+            drainDeadline = clock.now() + drain
         } else {
             abandonLocked()
         }
@@ -649,6 +656,7 @@ final class MatchRoomOutbox: @unchecked Sendable {
     /// 取当前排着的全部帧；没有就等着，最多等 `waiting` 秒。
     func next(waiting: TimeInterval) -> Next {
         condition.lock(); defer { condition.unlock() }
+        // 等帧来的这段时间按真实时间等：只是给写线程定一个醒来的时刻，不是协议上的时限
         let wakeAt = Date().addingTimeInterval(waiting)
         while frames.isEmpty {
             guard !closed else { return .done }
@@ -656,7 +664,7 @@ final class MatchRoomOutbox: @unchecked Sendable {
             _ = condition.wait(until: wakeAt)
         }
         // 关连接之后的排空时限到了：剩下的帧作废
-        if closed, let deadline = drainDeadline, Date() >= deadline {
+        if closed, let deadline = drainDeadline, clock.now() >= deadline {
             abandonLocked()
             return .done
         }
@@ -672,14 +680,14 @@ final class MatchRoomOutbox: @unchecked Sendable {
     func oldestWait() -> TimeInterval? {
         condition.lock(); defer { condition.unlock() }
         guard let since = oldestQueuedAt else { return nil }
-        return Date().timeIntervalSince(since)
+        return clock.now() - since
     }
 
-    /// 关连接之后的排空时限到了、却还有帧没发出去。
+    /// 关连接之后的排空时限到了。不看队列里还剩不剩帧：写线程可能已经把最后一批整个抽走、正卡在它的发送上。
     func drainExpired() -> Bool {
         condition.lock(); defer { condition.unlock() }
-        guard let deadline = drainDeadline, !frames.isEmpty else { return false }
-        return Date() >= deadline
+        guard let deadline = drainDeadline else { return false }
+        return clock.now() >= deadline
     }
 }
 
@@ -690,7 +698,7 @@ final class MatchRoomPeerConnection: @unchecked Sendable {
     let port: UInt16
     let owner: MatchRoomSocketOwner
     /// 要发给对端的帧都在这里排队，由这条连接的写线程发出。
-    let outbox = MatchRoomOutbox()
+    let outbox: MatchRoomOutbox
     /// 接入时刻。
     let openedAt: TimeInterval
     /// 已关联到的成员。nil = 未关联。由传输的状态锁保护。
@@ -698,12 +706,13 @@ final class MatchRoomPeerConnection: @unchecked Sendable {
     /// 一帧读到一半的起始时刻；没有半帧时为 nil。由状态锁保护。
     var frameStartedAt: TimeInterval?
 
-    init(id: UInt64, address: String, port: UInt16, owner: MatchRoomSocketOwner, openedAt: TimeInterval) {
+    init(id: UInt64, address: String, port: UInt16, owner: MatchRoomSocketOwner, openedAt: TimeInterval, clock: any MatchRoomClock) {
         self.id = id
         self.address = address
         self.port = port
         self.owner = owner
         self.openedAt = openedAt
+        self.outbox = MatchRoomOutbox(clock: clock)
     }
 
     var info: MatchRoomPeerInfo { MatchRoomPeerInfo(id: id, address: address, port: port, memberID: memberID) }
@@ -886,16 +895,36 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         lifecycleGeneration &+= 1
         let listener = self.listener
         self.listener = nil
-        let open = connections
+        // 开着的与排空中的都接过来：上面的 closeRoom() 刚把它们挪进了 draining，只看 connections 一条也看不到。
+        // 运行标志已经放倒，周期线程随即退出，再没有人去切断排空中的连接——这里不管，就没人管了。
+        var remaining = connections
+        remaining += draining
         connections.removeAll()
-        for connection in open { connection.memberID = nil }
+        draining.removeAll()
+        for connection in remaining { connection.memberID = nil }
         state.unlock()
         listener?.retireAfterShutdown()
         // 各连接的写线程把排着的帧（比如刚排上的 roomClosed）按有界排空发完，自己关描述符、退出。
-        // 等不到的（卡在一次发送上）：现在就 shutdown。macOS / Linux 上它随即被叫醒；Windows 上它到发送超时才返回。两条路它都自己收尾。
-        for connection in open { connection.outbox.close(drain: Self.gracefulDrain) }
-        threads.waitAll(timeout: 3)
-        for connection in open { connection.owner.retireAfterShutdown() }
+        // 最多等一个排空上限（按真实时间等：这是等线程，不是协议上的时限）。还没收尾的多半正卡在一次发送上：
+        // 现在就 shutdown，不等。macOS / Linux 上它随即被叫醒；Windows 上看版本，有的随即被叫醒，有的要到发送超时才返回。
+        // 两条路它都自己收尾。
+        for connection in remaining { connection.outbox.close(drain: Self.gracefulDrain) }
+        var stuck = remaining
+        let drainUntil = Date().addingTimeInterval(Self.gracefulDrain)
+        while Date() < drainUntil {
+            stuck = stuck.filter { !$0.owner.isReleased }
+            if stuck.isEmpty { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        stuck = stuck.filter { !$0.owner.isReleased }
+        for connection in stuck {
+            connection.outbox.drop()
+            connection.owner.retireWithoutWaiting()
+        }
+        // 等线程也要有界：等不到就如实上报，与成员端的 stop() 一样。
+        var tail = Batch()
+        if !threads.waitAll(timeout: 3) { tail.events.append(.threadsLingered) }
+        deliver(tail)
         return outputs
     }
 
@@ -1165,8 +1194,10 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
                 batch.closing.append((connection, .sendStalled))
             }
         }
-        // 关连接之后的排空到点了还有帧没发完：不再等，现在就关。
-        // 写线程若正卡在一次发送上，macOS / Linux 上被 shutdown 叫醒；Windows 上 shutdown 不打断它，它到发送超时才返回，随后自己收尾。
+        // 关连接之后的排空到点了：不再等，现在就关。不看队列里还剩不剩帧——写线程可能已经把最后一批（含 roomClosed）
+        // 整个抽走、正卡在它上面；连接还在排空名单里，就说明它还没收尾。
+        // 写线程若正卡在一次发送上，macOS / Linux 与 Windows Server 2025 上被 shutdown 叫醒；Windows 11 build 26300 上
+        // shutdown 不打断它，它到发送超时才返回。两条路随后都自己收尾。
         batch.abandoning += draining.filter { $0.outbox.drainExpired() }
     }
 
@@ -1269,7 +1300,7 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
             return
         }
         let connection = MatchRoomPeerConnection(id: nextConnectionID, address: peerText, port: peerPort, owner: owner,
-                                                 openedAt: clock.now())
+                                                 openedAt: clock.now(), clock: clock)
         nextConnectionID &+= 1
         connections.append(connection)
         let info = connection.info
@@ -1427,8 +1458,8 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
     /// 关掉一条连接：先从名单里摘掉（关联随之消失）。排着的帧默认作废、描述符立刻标记关闭；
     /// `flush` 时排着的帧交给写线程按有界排空发完再关——关房、移出成员时刚排上的 roomClosed 之类，对端必须收到。
     /// 不在名单里的连接别人已经在收尾（比如同一批里先溢出了，或者正在排空）：这里什么都不做，不重复关，也不打断排空。
-    /// 这里不等写线程：断开一条慢连接的可能正是周期线程、别人的读线程或本地操作，Windows 上等它等于白等
-    ///（shutdown 叫不醒卡在发送上的调用）。写线程的发送一返回，描述符由它自己收尾。
+    /// 这里不等写线程：断开一条慢连接的可能正是周期线程、别人的读线程或本地操作，等到发送超时等于白等
+    ///（有的 Windows 版本上 shutdown 叫不醒卡在发送上的调用）。写线程的发送一返回，描述符由它自己收尾。
     private func retireConnection(_ connection: MatchRoomPeerConnection, reason: MatchRoomPeerCloseReason,
                                   flush: Bool = false) {
         state.lock()
@@ -1641,10 +1672,13 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
         outbox.removeAll()
         state.broadcast()
         state.unlock()
+        // 输出先交出去：下面等描述符收尾、等线程退出，都可能要等一次堵着的 send 回来，安全输出不能排在它们后面
+        finish(batch, [])
         // 先 shutdown 再等线程：链路线程若正阻塞在这条链路的读写上，立刻被叫醒
         oldLink?.owner.retireAfterShutdown()
-        if !threads.waitAll(timeout: 3) { batch.events.append(.threadsLingered) }
-        finish(batch, [])
+        var tail = Batch()
+        if !threads.waitAll(timeout: 3) { tail.events.append(.threadsLingered) }
+        finish(tail, [])
         return outputs
     }
 
@@ -1699,11 +1733,13 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
         let backToEntry = client.stage == .entry
         state.broadcast()
         state.unlock()
+        // 先把输出交出去，再写套接字（#153）。send 可能一直堵到发送超时（对端不读、两头的缓冲都满），
+        // 失能之类的安全输出不能排在它后面。onOutput 照旧在锁外调用。
+        finish(batch, [])
         // 调用方线程直接把这条命令写出去：接口调用不等链路线程的下一次循环。
         // 写锁先于出队：另一个线程正在写的前一批一定先于这一批上线。
         if let link { flushOutbox(on: link) }
         if backToEntry, let link { releaseLinkIfCurrent(link, reason: .notNeeded) }
-        finish(batch, [])
         return batch.outputs
     }
 
@@ -1841,7 +1877,7 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
             let tickAt = nextTickAt
             state.unlock()
 
-            flushOutbox(on: link)
+            flushOutbox(on: link, waiting: false)
             let waitMs = max(1, min(Int((tickAt - clock.now()) * 1000), Self.queuePollIntervalMs))
             let readable = link.owner.withSocket { SocketCompat.waitReadable($0, timeoutMs: waitMs) } ?? false
             if readable {
@@ -1996,7 +2032,8 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
     /// 不设上限这一次读取就回不到链路循环，周期推进照样排不上——和读到可读事件就回头是同一类饿死，只是藏得深一层。
     private func readFromLink(_ link: MatchRoomLink) -> Bool {
         var buffer = [UInt8](repeating: 0, count: Self.readChunkSize)
-        let deadline = Date().addingTimeInterval(min(Self.maxReadTimeBudget, configuration.tickInterval / 2))
+        // 按注入的单调时钟算时长：墙上时间在校时、睡眠唤醒时会跳，不该决定这一次读取读多久
+        let deadline = clock.now() + min(Self.maxReadTimeBudget, configuration.tickInterval / 2)
         while true {
             let count = link.owner.withSocket { SocketCompat.receive($0, &buffer, buffer.count) } ?? -1
             if count == 0 {
@@ -2023,7 +2060,7 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
             // 没读满一整块：套接字里大概率已经没有待读的字节，剩下的留给下一次可读事件
             if count < buffer.count { return isCurrent(link) }
             // 读满了，但这一次读取的时间用完了：剩下的字节还在套接字里，下一次等待立刻以可读返回
-            if Date() >= deadline { return isCurrent(link) }
+            if clock.now() >= deadline { return isCurrent(link) }
         }
     }
 
@@ -2053,8 +2090,11 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
             dropLink(.frameRejected(error))
             return false
         }
-        flushOutbox(on: link)
+        // 先把输出交出去，再写套接字（#153）：send 可能一直堵到发送超时，房主关房之类的安全输出不能排在它后面。
+        // 与 runTickLocked 一样，输出在上锁结束之后立刻交出。
+        // 写也不等：这里是链路线程，别人正卡在发送上时排着的帧留给下一轮。
         finish(batch, [])
+        flushOutbox(on: link, waiting: false)
         if let observed { onHostEvent?(observed) }
         return true
     }
@@ -2086,10 +2126,11 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
     }
 
     /// 本机已经回到入口：链路不再需要，关掉它。
+    /// 到这一步时再核一次阶段：上面的输出是先交出去的，上层的回调里可能已经又入了一次房，那条链路就还用得上。
     private func releaseLinkIfCurrent(_ link: MatchRoomLink, reason: MatchRoomLinkDropReason) {
         var batch = Batch()
         state.lock()
-        guard self.link === link else { state.unlock(); return }
+        guard self.link === link, client.stage == .entry else { state.unlock(); return }
         self.link = nil
         linkStateValue = .idle
         outbox.removeAll()
@@ -2113,8 +2154,20 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
     }
 
     /// 把排队待发的帧写到链路上。写锁先于出队：并发写出的两批一定按入队顺序上线。
-    private func flushOutbox(on link: MatchRoomLink) {
-        link.writeLock.lock()
+    /// `waiting` 为 false 时拿不到写锁就不等：链路线程用这一种。它还负责收房主的帧、跑周期推进，
+    /// 不能被另一个线程堵着的发送拖住——否则房主的关房帧它读不到，失能输出整段送不出去。
+    /// 排着的帧留给下一轮再发；先拿到锁的那一批先上线，顺序不变。
+    private func flushOutbox(on link: MatchRoomLink, waiting: Bool = true) {
+        // 没东西可发就别去抢写锁：别的线程可能正卡在一次发送上（对端不读、缓冲已满）。
+        state.lock()
+        let nothingToSend = self.link !== link || outbox.isEmpty
+        state.unlock()
+        if nothingToSend { return }
+        if waiting {
+            link.writeLock.lock()
+        } else if !link.writeLock.try() {
+            return
+        }
         state.lock()
         guard self.link === link else { state.unlock(); link.writeLock.unlock(); return }
         let queued = outbox
@@ -2170,8 +2223,10 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
     }
 
     private func finish(_ batch: Batch, _ retired: [MatchRoomLink]) {
-        for link in retired { link.owner.retireAfterShutdown() }
+        // 先交付、再收尾描述符：收尾要等还卡在这条链路上的读写回来，在 shutdown 叫不醒阻塞 send 的那些 Windows 版本上
+        // 会一直等到半秒的上限；失能之类的安全输出不能排在它后面。链路在上锁时就已摘掉，这之后不会再有帧从它发出去。
         if !batch.outputs.isEmpty { onOutput?(batch.outputs) }
         for event in batch.events { onEvent?(event) }
+        for link in retired { link.owner.retireAfterShutdown() }
     }
 }
