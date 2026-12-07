@@ -489,3 +489,40 @@ fn login1_session_properties_handler_keeps_the_changed_interface_name() {
     assert!(!body.contains("let (_, changed, _)"), "处理器不得丢掉消息体首参（被改的接口名）：{body}");
     assert!(body.contains("login1_property_reason(&iface"), "处理器必须把接口名交给判定：{body}");
 }
+
+#[test]
+fn login1_session_properties_rule_is_tied_to_the_logind_session_names() {
+    use matchsticks_driver_station_lib::lifecycle::{
+        LOGIN1_NAME, LOGIN1_SESSION_INTERFACE, LOGIN1_SESSION_PROPERTIES_RULE as rule,
+    };
+    // 规则里的发信方与 arg0 必须和判定用的名字是同一份：改了名字没改规则（或反过来）在这里红
+    assert!(rule.contains(&format!("sender='{LOGIN1_NAME}'")), "{rule}");
+    assert!(rule.contains(&format!("arg0='{LOGIN1_SESSION_INTERFACE}'")), "{rule}");
+    // 订阅表里用的就是这条常量，不是另抄的一份字面量
+    let source = read("src/lifecycle.rs");
+    assert!(linux_platform_block(&source)
+                .contains("(Bus::System, LOGIN1_SESSION_PROPERTIES_RULE, handle_session_properties as Handler)"),
+            "Linux 订阅表必须用 LOGIN1_SESSION_PROPERTIES_RULE");
+}
+
+#[test]
+fn login1_session_property_changes_map_to_boundary_reasons() {
+    use matchsticks_driver_station_lib::lifecycle::{
+        login1_property_reason as reason, Login1SessionChanges, LOGIN1_SESSION_INTERFACE as SESSION,
+    };
+    let changes = |locked_hint: Option<bool>, active: Option<bool>| Login1SessionChanges { locked_hint, active };
+    assert_eq!(reason(SESSION, changes(Some(true), None)), Some(Lifecycle::SCREEN_LOCKED), "LockedHint 变 true：锁屏");
+    assert_eq!(reason(SESSION, changes(None, Some(false))), Some(Lifecycle::USER_SWITCH), "Active 变 false：切换用户");
+    // 解锁、回到本会话、没带关心的属性：都不是边界
+    assert_eq!(reason(SESSION, changes(Some(false), None)), None);
+    assert_eq!(reason(SESSION, changes(None, Some(true))), None);
+    assert_eq!(reason(SESSION, changes(None, None)), None);
+    assert_eq!(reason(SESSION, Login1SessionChanges::default()), None);
+    // 一条信号里两个都变了：按锁屏报（两个方向都是失能）
+    assert_eq!(reason(SESSION, changes(Some(true), Some(false))), Some(Lifecycle::SCREEN_LOCKED));
+    // 反例：接口名不是 org.freedesktop.login1.Session 的，属性再像也不触发
+    for other in ["org.freedesktop.login1.User", "org.freedesktop.login1.Seat", "org.freedesktop.login1.Manager",
+                  "", "org.freedesktop.login1.SessionX", "org.freedesktop.login1.Session "] {
+        assert_eq!(reason(other, changes(Some(true), Some(false))), None, "接口名 {other:?} 不是会话接口");
+    }
+}
