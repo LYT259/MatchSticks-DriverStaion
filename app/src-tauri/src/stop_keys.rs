@@ -358,6 +358,9 @@ impl MacListener {
         let tap = match self.tap {
             Some(tap) => tap,
             None => {
+                // 手里没有 tap（从没建过，或上一拍被系统回收）：存活探测清空。看门狗只凭它判「循环是不是卡死」；
+                // 没有这一下，上一段 tap 留下的旧探测会在 2 秒后把「等权限」改写成「监听不可用」（Issue #177）。
+                self.probe.release();
                 if !system.listen_access() {
                     // 未授权：不建 tap，等用户在「权限与帮助」里发起请求
                     self.readiness.publish(GLOBAL_STOP::PERMISSION_REQUIRED);
@@ -388,9 +391,10 @@ impl MacListener {
         self.readiness.publish(macos_tap_state(listen_access, tap_enabled, secure_input));
         self.probe.tick(system.now_millis());
         if system.run_loop(tap) {
-            // 运行循环没有源了（tap 被系统回收）：丢掉它，下一轮重建
+            // 运行循环没有源了（tap 被系统回收）：丢掉它和它的存活证据，下一轮重建
             system.discard_tap(tap);
             self.tap = None;
+            self.probe.release();
         }
     }
 }
