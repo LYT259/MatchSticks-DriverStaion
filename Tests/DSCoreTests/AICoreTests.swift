@@ -1238,6 +1238,49 @@ func aiSafePathTests() {
         } else {
             check(true, "a link chain cannot be created on this platform; the checks through a chain of links are skipped")
         }
+
+        // 悬空链接的目标串自己带 ..，.. 前面那一级是链接（#189）。输入路径里没有 ..。
+        // macOS 与 Linux：目标串里的 .. 同样从链接指向的位置往上退。以前接上目标串之后先按写法抵消，
+        // outside/newdir/x.txt 被算成 root/newdir/x.txt，判成在根内。
+        // Windows：先按写法消掉 ..，再处理链接，目标串 escape\..\newdir 落在 root\newdir（实测），现有行为是对的。
+        try? manager.createSymbolicLink(atPath: treeRoot.appendingPathComponent("hop").path, withDestinationPath: "escape/../newdir")
+        if AISafePath.isSymbolicLink(treeRoot.appendingPathComponent("hop")) {
+            #if os(Windows)
+            lands("hop/x.txt", at: "root/newdir/x.txt", insideRoot: true,
+                  ".. inside the target of a dangling link is folded before the link in it is followed")
+            #else
+            lands("hop/x.txt", at: "outside/newdir/x.txt", insideRoot: false,
+                  ".. inside the target of a dangling link goes up from where the link in it points")
+            #endif
+            // 绝对目标串里带 ..，走的是同一段里的另一条分支
+            try? manager.createSymbolicLink(atPath: treeRoot.appendingPathComponent("hop-absolute").path,
+                                            withDestinationPath: treeRoot.path + "/escape/../newdir")
+            if AISafePath.isSymbolicLink(treeRoot.appendingPathComponent("hop-absolute")) {
+                #if os(Windows)
+                lands("hop-absolute/x.txt", at: "root/newdir/x.txt", insideRoot: true,
+                      "the same when the target is absolute")
+                #else
+                lands("hop-absolute/x.txt", at: "outside/newdir/x.txt", insideRoot: false,
+                      "the same when the target is absolute")
+                #endif
+            } else {
+                check(true, "a link with an absolute target cannot be created on this platform; that check is skipped")
+            }
+            #if !os(Windows)
+            // 目标存在时整条路径存在，交给 Foundation 解析，本来就对，别改坏
+            try? manager.createDirectory(at: treeOutside.appendingPathComponent("existing"), withIntermediateDirectories: true)
+            try? manager.createSymbolicLink(atPath: treeRoot.appendingPathComponent("hop-existing").path,
+                                            withDestinationPath: "escape/../existing")
+            if AISafePath.isSymbolicLink(treeRoot.appendingPathComponent("hop-existing")) {
+                lands("hop-existing/x.txt", at: "outside/existing/x.txt", insideRoot: false,
+                      ".. inside the target of a link resolves the same when that target exists")
+            } else {
+                check(true, "a link to an existing target cannot be created on this platform; that check is skipped")
+            }
+            #endif
+        } else {
+            check(true, "a dangling link cannot be created on this platform; the checks through it are skipped")
+        }
     } else {
         check(true, "the links for the relative dangling-link case cannot be created on this platform; those checks are skipped")
     }
