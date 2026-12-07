@@ -200,7 +200,9 @@ public enum AISafePath {
             let parent = ancestor.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
             spliced = parent.appendingPathComponent(target)
         }
-        return canonicalURL(spliced.appending(remainder), linksFollowed: linksFollowed + 1)
+        // 目标串里的 .. 留给下一轮：macOS 与 Linux 上由逐级解析从链接指向的位置往上退（#189），
+        // 先做标准化会把它按写法抵消。Windows 上下一轮进来先按写法抵消，和系统打开路径时的走法一致。
+        return canonicalURL(remainder.reduce(spliced) { $0.appendingPathComponent($1) }, linksFollowed: linksFollowed + 1)
     }
 
     /// 以 / 开头（Windows 上还可以是反斜杠或盘符）的才算绝对路径，其余都是相对于链接所在目录的。规则同 AILogExport。
