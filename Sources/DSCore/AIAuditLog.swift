@@ -115,6 +115,9 @@ public enum AISafePath {
     /// 在根内的路径被判成不在根内。链接指向根目录之外时反过来，不在根内的路径被判成在根内（#167）。
     /// 所以整条路径不存在时，先找到离它最近的、打得开的那一级祖先，把那一级解析掉，余下的部分原样接回去。
     /// 余下的部分都还不存在，不会是链接；只有紧接着的那一级可能是悬空链接，按它指向的位置接上去。
+    ///
+    /// 输入路径自己带 .. 时照系统打开这条路径的走法（#181）。macOS 与 Linux 先解析链接，再从链接指向的位置退一级。
+    /// Windows 反过来，先按写法消掉 ..，再处理链接，开头那一步按写法抵消就是它的真实落点。
     public static func canonicalURL(_ url: URL) -> URL {
         canonicalURL(url, linksFollowed: 0)
     }
@@ -124,6 +127,49 @@ public enum AISafePath {
 
     private static func canonicalURL(_ url: URL, linksFollowed: Int) -> URL {
         guard url.isFileURL, !url.path.isEmpty else { return url.standardizedFileURL }
+        #if os(Windows)
+        return resolvingLinks(in: url, linksFollowed: linksFollowed)
+        #else
+        return foldingParentReferences(in: url, linksFollowed: linksFollowed)
+            ?? resolvingLinks(in: url, linksFollowed: linksFollowed)
+        #endif
+    }
+
+    #if !os(Windows)
+    /// 输入路径自己带 ..：逐级走一遍，走到 .. 之前先把到上一级为止的部分解析掉，再退一级。路径里没有 .. 就返回 nil。
+    ///
+    /// 不能先按写法把 .. 抵消：抵消之后链接已经不在路径里，解析不到它指向的位置。链接指向根目录之外、.. 后面的叶子
+    /// 还不存在时，根外的位置会被算回根内（#181）。叶子存在时 Foundation 会先解析链接，所以只有这一半是错的。
+    /// 「到上一级为止」直接取原路径写法的前一段，它本身就是一条能打开的路径。
+    private static func foldingParentReferences(in url: URL, linksFollowed: Int) -> URL? {
+        let path = url.path
+        // 遇到第一个 .. 之后，走到这里的位置放在这里，后面的每一级都接在它上面
+        var location: URL?
+        var index = path.startIndex
+        while index < path.endIndex {
+            // 分隔符归在上一级的写法里
+            while index < path.endIndex, path[index] == "/" { index = path.index(after: index) }
+            guard index < path.endIndex else { break }
+            let start = index
+            while index < path.endIndex, path[index] != "/" { index = path.index(after: index) }
+            let name = path[start..<index]
+            if name == "." || (name != ".." && location == nil) { continue }
+            // 第一个 .. 之前，原路径的写法里没有 ..
+            let base = location ?? URL(fileURLWithPath: String(path[..<start]), isDirectory: true)
+            if name == ".." {
+                location = resolvingLinks(in: base, linksFollowed: linksFollowed).deletingLastPathComponent()
+            } else {
+                location = base.appendingPathComponent(String(name))
+            }
+        }
+        return location.map { resolvingLinks(in: $0, linksFollowed: linksFollowed) }
+    }
+    #endif
+
+    /// 整条路径存在就交给 Foundation；不存在就找到离它最近的、打得开的那一级祖先，把那一级解析掉，余下的部分原样接回去。
+    /// macOS 与 Linux 上进来时路径里已经没有 ..；Windows 上 .. 在第一行按写法抵消，那正是系统打开路径时的走法
+    /// （实测 Windows 11：root\escape\..\x 打开的是 root\x，escape 是指向别处的目录链接）。
+    private static func resolvingLinks(in url: URL, linksFollowed: Int) -> URL {
         let manager = FileManager.default
         let standardized = url.standardizedFileURL
         var ancestor = standardized
