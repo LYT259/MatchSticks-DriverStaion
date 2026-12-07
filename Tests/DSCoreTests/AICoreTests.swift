@@ -15,6 +15,7 @@ func runAllAICoreTests() {
     runTest("aiUntrustedData", aiUntrustedDataTests)
     runTest("aiAuditLog", aiAuditLogTests)
     runTest("aiAuditLogReopen", aiAuditLogReopenTests)
+    runTest("aiSafePath", aiSafePathTests)
 }
 
 func aiTempDirectory(_ label: String) -> URL {
@@ -1045,6 +1046,88 @@ private func aiIsSymlinkRejection(_ error: Error?) -> Bool {
     return false
 }
 
+/// contained 按解析符号链接之后的位置判断，子路径还不存在时也一样（#167）。
+/// 根目录和子路径的写法可以不同：一边经由指向根目录的链接来写，另一边按真实位置写。
+/// Foundation 的 resolvingSymlinksInPath 只认整条都存在的路径，不存在的子路径以前一个链接也不解析：
+/// 于是「在根内」的路径被判成「不在根内」；链接指向根目录之外时反过来，不存在的路径被判成「在根内」。
+func aiSafePathTests() {
+    let manager = FileManager.default
+    let root = aiTempDirectory("safe-path")
+    let outside = root.deletingLastPathComponent().appendingPathComponent(root.lastPathComponent + "-outside", isDirectory: true)
+    defer {
+        try? manager.removeItem(at: root)
+        try? manager.removeItem(at: outside)
+    }
+    func spellings(_ child: URL, _ root: URL) -> String {
+        "\(AISafePath.canonicalURL(child).path) in \(AISafePath.canonicalURL(root).path)"
+    }
+    let real = root.appendingPathComponent("real", isDirectory: true)
+    aiMakeDirectory(real)
+    let alias = root.appendingPathComponent("alias", isDirectory: true)
+    try? manager.createSymbolicLink(at: alias, withDestinationURL: real)
+    guard AISafePath.isSymbolicLink(alias) else {
+        check(true, "a symbolic link to a directory cannot be created on this platform; the containment checks through links are skipped")
+        return
+    }
+    let missing = "a/b/c.txt"
+
+    // 子路径还不存在：根目录经由链接写、子路径按真实位置写，或者反过来
+    check(AISafePath.contained(real.appendingPathComponent(missing), within: real),
+          "a missing path below the root itself is contained (\(spellings(real.appendingPathComponent(missing), real)))")
+    check(AISafePath.contained(alias.appendingPathComponent(missing), within: real),
+          "a missing path spelled through a link to the root is contained in the root (\(spellings(alias.appendingPathComponent(missing), real)))")
+    check(AISafePath.contained(real.appendingPathComponent(missing), within: alias),
+          "a missing path below the root is contained when the root is spelled through a link (\(spellings(real.appendingPathComponent(missing), alias)))")
+    check(AISafePath.contained(alias.appendingPathComponent(missing), within: alias),
+          "a missing path is contained when both sides are spelled through a link (\(spellings(alias.appendingPathComponent(missing), alias)))")
+
+    // 文件存在时本来就对，别改坏
+    let existing = real.appendingPathComponent("exists.txt")
+    try? Data("x".utf8).write(to: existing)
+    check(AISafePath.contained(alias.appendingPathComponent("exists.txt"), within: real)
+          && AISafePath.contained(existing, within: alias),
+          "an existing file is contained whichever way the two sides are spelled")
+
+    // 链接指向根目录之外：经它往下的路径还不存在，也不算在根内
+    aiMakeDirectory(outside)
+    let escaping = real.appendingPathComponent("escape", isDirectory: true)
+    try? manager.createSymbolicLink(at: escaping, withDestinationURL: outside)
+    if AISafePath.isSymbolicLink(escaping) {
+        check(!AISafePath.contained(escaping.appendingPathComponent(missing), within: real),
+              "a missing path under a link that leads outside the root is not contained (\(spellings(escaping.appendingPathComponent(missing), real)))")
+        try? Data("x".utf8).write(to: outside.appendingPathComponent("exists.txt"))
+        check(!AISafePath.contained(escaping.appendingPathComponent("exists.txt"), within: real),
+              "an existing file under a link that leads outside the root is not contained")
+    } else {
+        check(true, "a second symbolic link cannot be created on this platform; the checks through a link out of the root are skipped")
+    }
+
+    // 悬空链接：目标还不存在，链接本身在根目录里。经它往下的路径按链接指向的位置算，不按链接所在的位置算
+    let dangling = real.appendingPathComponent("dangling", isDirectory: true)
+    if aiMakeDanglingLink(dangling, to: outside.appendingPathComponent("not-yet")) {
+        check(!AISafePath.contained(dangling.appendingPathComponent(missing), within: real),
+              "a missing path under a dangling link inside the root is not contained (\(spellings(dangling.appendingPathComponent(missing), real)))")
+        check(!AISafePath.contained(dangling, within: real),
+              "a dangling link inside the root is judged by where it points (\(spellings(dangling, real)))")
+    } else {
+        check(true, "a dangling symbolic link cannot be created on this platform; the dangling-link checks are skipped")
+    }
+
+    #if os(Windows)
+    // Windows 打开路径时去掉组件末尾的点：带点的写法打开的是同一个目录。根目录用带点的写法写，子路径还不存在
+    let dotted = URL(fileURLWithPath: root.path + ".", isDirectory: true)
+    if manager.fileExists(atPath: dotted.path) {
+        let dottedChild = URL(fileURLWithPath: dotted.path + "/" + missing)
+        check(AISafePath.contained(dottedChild, within: root),
+              "a missing path under a dotted spelling of the root is contained in the root (\(spellings(dottedChild, root)))")
+        check(AISafePath.contained(real.appendingPathComponent(missing), within: dotted),
+              "a missing path below the root is contained when the root is spelled with a trailing dot (\(spellings(real.appendingPathComponent(missing), dotted)))")
+    } else {
+        check(true, "a trailing dot is not folded into the name on this platform; the dotted-root checks are skipped")
+    }
+    #endif
+}
+
 func aiAuditLogReopenTests() {
     do {
         try aiAuditLogReopenBody()
@@ -1300,7 +1383,8 @@ private func aiAuditLogBody() throws {
 
     // 路径工具
     let inner = root.appendingPathComponent("a/b/c.txt")
-    check(AISafePath.contained(inner, within: root), "a path below the root is contained")
+    check(AISafePath.contained(inner, within: root),
+          "a path below the root is contained (\(AISafePath.canonicalURL(inner).path) in \(AISafePath.canonicalURL(root).path))")
     check(!AISafePath.contained(root, within: root), "the root itself is not strictly contained")
     let sibling = root.deletingLastPathComponent().appendingPathComponent(root.lastPathComponent + "-sibling/x")
     check(!AISafePath.contained(sibling, within: root), "a sibling with the same prefix is not contained")
