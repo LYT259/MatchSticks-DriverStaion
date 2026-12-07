@@ -551,3 +551,34 @@ fn practice_presets_cross_the_ipc_boundary_as_a_json_array() {
     let bridge: serde_json::Value = serde_json::from_str(Core::practice_presets_json()).expect("bridge json");
     assert_eq!(&wire, &bridge, "命令返回的内容必须与桥接层的预设一致");
 }
+
+#[test]
+fn practice_presets_command_returns_a_json_value() {
+    use matchsticks_driver_station_lib::core::core_practice_presets;
+    // 类型层面的契约：命令返回的就是 serde_json::Value（不再是一段 JSON 文本）
+    let serde_json::Value::Array(_) = core_practice_presets() else {
+        panic!("core_practice_presets 必须返回 JSON 数组");
+    };
+}
+
+#[test]
+fn practice_presets_the_bridge_cannot_deliver_become_an_empty_array() {
+    use matchsticks_driver_station_lib::core::practice_presets_from_json as presets;
+    // 桥接层给的文本坏了、或不是数组：给空数组，不 panic、不让 IPC 报错。预设只是「应用官方时序」的便利，
+    // 拿不到就不给预设，练习赛照样能手动填时序（原因写到 stderr）。
+    let empty = serde_json::Value::Array(Vec::new());
+    assert_eq!(presets(""), empty);
+    assert_eq!(presets("[]"), empty);
+    assert_eq!(presets("not json"), empty);
+    assert_eq!(presets("[{\"year\":2026,"), empty, "截断的 JSON");
+    assert_eq!(presets("null"), empty);
+    assert_eq!(presets("{\"year\":2026}"), empty, "单个对象不是数组");
+    assert_eq!(presets("\"[]\""), empty, "JSON 字符串（被再序列化了一层）不是数组");
+    assert_eq!(presets("42"), empty);
+    assert_eq!(presets("true"), empty);
+    // 正常文本原样解析，字段一个不动
+    assert_eq!(
+        presets(r#"[{"year":2026,"autoTime":20,"teleopTime":140,"teleopDelay":3,"endgameWarningTime":null}]"#),
+        serde_json::json!([{ "year": 2026, "autoTime": 20, "teleopTime": 140, "teleopDelay": 3, "endgameWarningTime": null }])
+    );
+}
