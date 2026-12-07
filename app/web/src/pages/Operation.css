@@ -55,6 +55,7 @@
 
 .btn.danger-text { color: var(--danger); }
 .start-practice, .a-stop { align-self: flex-start; }
+.practice-notice { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 
 /* Match timeline */
 .panel-title-row > :last-child { margin-left: auto; }

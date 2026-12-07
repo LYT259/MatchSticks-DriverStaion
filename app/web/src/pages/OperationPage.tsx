@@ -150,7 +150,7 @@ function MatchTimeline({ timing, onChange }: { timing: TimingConfiguration; onCh
 function boundaryKey(boundary: TimingBoundary): string { return `${boundary.left}-${boundary.right}`; }
 
 /** Drive page — port of OperationView. */
-export function OperationPage({ status, derived }: PageProps) {
+export function OperationPage({ status, derived, onNavigate }: PageProps) {
   const [confirm, setConfirm] = useState<"restart" | "reboot" | null>(null);
   const [timing, setTiming] = useState<TimingConfiguration>(loadTiming);
   const [preset, setPreset] = useState<PracticePreset | undefined>(undefined);
@@ -160,6 +160,7 @@ export function OperationPage({ status, derived }: PageProps) {
   const send = (action: () => Promise<number>) => { action().catch(() => undefined); };
   const practice = status.practice;
   const practiceActive = practice.active && practice.phase !== "idle" && practice.phase !== "finished";
+  const maintenanceDisabled = !derived.connected || derived.configLocked;
   const cards = durationCardValues(timing);
 
   return (
@@ -167,12 +168,12 @@ export function OperationPage({ status, derived }: PageProps) {
       <div className="op-columns">
         <div className="op-column">
           <Panel title={t("驾驶模式")}>
-            <div className={status.enabled ? "mode-rows is-disabled" : "mode-rows"}>
+            <div className={derived.configLocked ? "mode-rows is-disabled" : "mode-rows"}>
               {MODES.map((m) => {
                 const selected = status.mode === m.mode;
                 return (
-                  <button key={m.mode} type="button" className="mode-row" aria-pressed={selected} disabled={status.enabled}
-                    onClick={() => send(() => core.setControl(status.enabled, false, m.mode, status.alliance))}>
+                  <button key={m.mode} type="button" className="mode-row" data-testid={`mode-${m.mode}`} aria-pressed={selected} disabled={derived.configLocked}
+                    onClick={() => send(() => core.setControl(false, false, m.mode, status.alliance))}>
                     <span className="mode-symbol" style={m.slotHeight ? { height: m.slotHeight } : undefined}><Symbol name={m.symbol} size={19} /></span>
                     <span className="mode-title">{t(m.title)}</span>
                     <span className="mode-check"><Symbol name={selected ? "checkmark.circle.fill" : "circle"} size={13} /></span>
@@ -185,24 +186,24 @@ export function OperationPage({ status, derived }: PageProps) {
             <div className="alliance-groups">
               <div className="alliance-group blue">
                 <span className="alliance-title fs12 w-semibold">{t("蓝方")}</span>
-                <Segmented label={t("蓝方")} color="var(--alliance-blue)" value={status.alliance} disabled={status.enabled}
+                <Segmented label={t("蓝方")} color="var(--alliance-blue)" value={status.alliance} disabled={derived.configLocked}
                   options={BLUE.map((label, i) => ({ value: i + 3, label: t(label) }))}
-                  onChange={(alliance) => send(() => core.setControl(status.enabled, false, status.mode, alliance))} />
+                  onChange={(alliance) => send(() => core.setControl(false, false, status.mode, alliance))} />
               </div>
               <div className="alliance-group red">
                 <span className="alliance-title fs12 w-semibold">{t("红方")}</span>
-                <Segmented label={t("红方")} color="var(--alliance-red)" value={status.alliance} disabled={status.enabled}
+                <Segmented label={t("红方")} color="var(--alliance-red)" value={status.alliance} disabled={derived.configLocked}
                   options={RED.map((label, i) => ({ value: i, label: t(label) }))}
-                  onChange={(alliance) => send(() => core.setControl(status.enabled, false, status.mode, alliance))} />
+                  onChange={(alliance) => send(() => core.setControl(false, false, status.mode, alliance))} />
               </div>
             </div>
           </Panel>
           <Panel title={t("机器人维护")} subtitle={t("重启会中断控制。请先确认机器人已失能。")}>
             <div className="maintenance-actions">
-              <button type="button" className="btn" disabled={!derived.connected} onClick={() => setConfirm("restart")}>
+              <button type="button" className="btn" data-testid="restart-code" disabled={maintenanceDisabled} onClick={() => setConfirm("restart")}>
                 <Symbol name="arrow.clockwise" size={12} weight="medium" />{t("重启机器人程序")}
               </button>
-              <button type="button" className="btn" disabled={!derived.connected} onClick={() => setConfirm("reboot")}>
+              <button type="button" className="btn" data-testid="reboot-controller" disabled={maintenanceDisabled} onClick={() => setConfirm("reboot")}>
                 <Symbol name="power" size={12} weight="medium" />{t("重启控制器")}
               </button>
             </div>
@@ -214,6 +215,14 @@ export function OperationPage({ status, derived }: PageProps) {
               <div className="practice-card navy"><span className="card-title">{t("自动阶段")}</span><span className="card-clock">{practiceClock(cards.auto)}</span></div>
               <div className="practice-card blue"><span className="card-title">Teleop</span><span className="card-clock">{practiceClock(cards.teleop)}</span></div>
             </div>
+            {!practiceActive && !status.enabled && !derived.canStartPractice && derived.practiceExplanation ? (
+              <div className="practice-notice callout secondary" data-testid="practice-refusal">
+                <span>{derived.practiceExplanation}</span>
+                {status.practiceRefusal === "globalStopUnavailable" && onNavigate ? (
+                  <button type="button" className="btn" onClick={() => onNavigate("permissions")}>{t("权限与帮助")}</button>
+                ) : null}
+              </div>
+            ) : null}
             {practice.phase !== "idle" ? (
               <div className="practice-live">
                 <div className="practice-live-row"><span>{phaseName(practice.phase)}</span><span className="grow" /><span className="tabular">{practice.remaining.toFixed(1)} s</span></div>
@@ -227,7 +236,9 @@ export function OperationPage({ status, derived }: PageProps) {
                 <Symbol name="stop.fill" size={12} weight="medium" />{t("停止练习（A-Stop）")}
               </button>
             ) : (
-              <button type="button" className="btn start-practice" disabled={status.estopLatched} onClick={() => send(() => core.practiceStart(sequencerConfig(timing, preset)))}>
+              <button type="button" className="btn start-practice" data-testid="start-practice" disabled={!derived.canStartPractice}
+                title={derived.canStartPractice ? t("开始练习赛") : derived.practiceExplanation}
+                onClick={() => send(() => core.practiceStart(sequencerConfig(timing, preset)))}>
                 <Symbol name="play.circle" size={12} weight="medium" />{t("开始练习赛")}
               </button>
             )}
@@ -246,7 +257,7 @@ export function OperationPage({ status, derived }: PageProps) {
             <p>{confirm === "restart" ? t("重启会中断当前程序。请先确认机器人已失能。") : t("机器人将暂时断开连接。请确认当前已失能。")}</p>
             <div className="actions">
               <button type="button" className="btn" onClick={() => setConfirm(null)}>{t("取消")}</button>
-              <button type="button" className="btn" onClick={() => { send(() => core.request(confirm === "reboot", confirm === "restart")); setConfirm(null); }}>
+              <button type="button" className="btn" disabled={maintenanceDisabled} onClick={() => { if (!maintenanceDisabled) send(() => core.request(confirm === "reboot", confirm === "restart")); setConfirm(null); }}>
                 {confirm === "restart" ? t("重启程序") : t("重启控制器")}
               </button>
             </div>

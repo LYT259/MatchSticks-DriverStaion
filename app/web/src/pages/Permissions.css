@@ -2,6 +2,7 @@
 .perm-row { display: flex; align-items: flex-start; gap: 14px; }
 .perm-icon { width: 36px; flex: none; display: flex; justify-content: center; color: var(--text-secondary); line-height: 0; }
 .perm-text { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; min-width: 0; flex: 1 1 0; }
+.perm-badges { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .perm-steps { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
 .perm-step { display: flex; align-items: flex-start; gap: 10px; }
 .step-number {

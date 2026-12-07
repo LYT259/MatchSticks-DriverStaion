@@ -4,6 +4,27 @@ import { listen } from "@tauri-apps/api/event";
 
 export type CommState = "idle" | "searching" | "connected";
 
+export type GlobalStopState =
+  | "ready"
+  | "permissionRequired"
+  | "listenerUnavailable"
+  | "secureInput"
+  | "notSupported"
+  | "notReported";
+
+export type LifecycleMonitorState = "active" | "unavailable" | "unknown";
+
+export type RefusalCode =
+  | "remoteEstop"
+  | "estopLatched"
+  | "notConnected"
+  | "watchdogUnhealthy"
+  | "globalStopUnavailable"
+  | "practiceActive"
+  | "enabled"
+  | "configChanging"
+  | "modeChanged";
+
 export interface RobotFlags {
   estop?: boolean;
   brownout?: boolean;
@@ -49,6 +70,20 @@ export interface CoreStatus {
   events: { seq: number; kind: string; value: string }[];
   logs: string[];
   logSeq: number;
+  // ADR-0021 backend safety-parity fields (single source of truth from CoreBridge).
+  remoteEstopReported: boolean;
+  watchdogHealthy: boolean;
+  globalStopReady: boolean;
+  globalStopState: GlobalStopState;
+  stopGateExempt: boolean;
+  probeSession: boolean;
+  canEnable: boolean;
+  enableRefusal: string | null;
+  canStartPractice: boolean;
+  practiceRefusal: string | null;
+  configLocked: boolean;
+  lifecycleMonitor: LifecycleMonitorState;
+  heartbeatAgeMillis: number | null;
 }
 
 export interface PracticeConfig {
@@ -68,7 +103,9 @@ export const core = {
   refresh: () => invoke<number>("core_refresh"),
   setControl: (enabled: boolean, estop: boolean, mode: number, alliance: number) =>
     invoke<number>("core_set_control", { enabled, estop, mode, alliance }),
+  triggerDisable: () => invoke<number>("core_trigger_disable"),
   clearEstop: () => invoke<number>("core_clear_estop"),
+  requestListenAccess: () => invoke<number>("core_request_listen_access"),
   /** Starts the practice sequencer; `config` matches CoreBridge.PracticeConfig (seconds). */
   practiceStart: (config: PracticeConfig) => invoke<number>("core_practice_start", { json: JSON.stringify(config) }),
   practiceStop: () => invoke<number>("core_practice_stop"),

@@ -51,7 +51,7 @@ export function SetupPage({ status, derived }: PageProps) {
   const [simRunning, setSimRunning] = useState(false);
 
   const connected = status.commState === "connected";
-  const locked = status.enabled || (connected && derived.robotEnabled) || (status.practice.active && status.practice.phase !== "finished");
+  const locked = derived.configLocked || (connected && derived.robotEnabled);
   const parsed = parseTarget(draft.targetText);
   const radioTrimmed = radioIP.trim();
   const radioValid = radioTrimmed === "" || parseTarget(radioTrimmed)?.kind === "manual";
@@ -107,7 +107,7 @@ export function SetupPage({ status, derived }: PageProps) {
         </label>
         <label className="setup-field">
           <span className="callout w-medium">{t("队伍号或 IP 地址")}</span>
-          <input className="text-field mono" value={draft.targetText} disabled={locked} placeholder={t("例如 1234 或 10.12.34.2")}
+          <input className="text-field mono" data-testid="setup-target" value={draft.targetText} disabled={locked} placeholder={t("例如 1234 或 10.12.34.2")}
             aria-label={t("队伍号或 IP 地址")} onChange={(e) => edit({ ...draft, targetText: e.target.value })} />
         </label>
         <div className="setup-field radio">
@@ -125,7 +125,7 @@ export function SetupPage({ status, derived }: PageProps) {
             : hasChanges ? <span className="callout secondary">{t("尚未应用；修改会保留到应用或还原")}</span> : null}
           <span className="grow" />
           {hasChanges ? <button type="button" className="btn" onClick={reset}>{t("还原")}</button> : null}
-          <button type="button" className="btn tinted" disabled={!hasChanges || validation !== null || locked} onClick={apply}>{t("应用连接设置")}</button>
+          <button type="button" className="btn tinted" data-testid="setup-apply" disabled={!hasChanges || validation !== null || locked} onClick={apply}>{t("应用连接设置")}</button>
         </div>
         {message ? <div className="caption secondary">{message}</div> : null}
       </Panel>
