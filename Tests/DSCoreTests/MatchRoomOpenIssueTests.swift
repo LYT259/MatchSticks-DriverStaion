@@ -610,9 +610,10 @@ func matchRoomTransportSafetyBeforeSendRoomClosedTests() {
 }
 
 func matchRoomTransportSafetyBeforeSendLinkLostTests() {
-    // 房主把连接掐了。链路线程读到 EOF，按房主失联处理：失能要先交出去，再去给这条链路的描述符收尾——
-    // 收尾要等还卡在它上面的那一次 send 回来，Windows 上那是一直等到发送超时（上限半秒）。
-    // macOS / Linux 上 shutdown 叫得醒卡着的 send，两种次序在这里看不出快慢：这一条修前修后都绿，红只在 Windows 上有。
+    // 房主把连接掐了。链路线程读到 EOF，按房主失联处理：失能要先交出去，再去给这条链路的描述符收尾。
+    // 收尾要等还卡在它上面的那一次 send 回来，最多等半秒。macOS / Linux 和 CI 的 Windows Server 2025 上 shutdown
+    // 叫得醒卡着的 send，两种次序在这些平台上看不出快慢：这一条修前修后都绿。
+    // 只有 shutdown 叫不醒的版本（Windows 11 build 26300）上修前才会晚到半个上限，那一端没有自动化在跑。
     let delivered = RoomTimedOutputs()
     guard let scene = roomIssueBlockedSendScene(seed: 0x1E7A_0003, output: delivered) else { return }
     let host = scene.host
@@ -660,9 +661,17 @@ func matchRoomTransportStopCutsStuckWriterTests() {
     let taken = Date().timeIntervalSince(started)
     let lingered = events.all.contains(where: roomIssueIsLingering)
     #if os(Windows)
-    // Windows 上 shutdown 叫不醒卡在发送上的写线程（2026-12-06 实测）：stop() 等不到它，照实上报；写线程到发送超时才自己收尾。
-    check(lingered, "stop() reports that the writer it cannot wake is still there (got \(events.all))")
-    check(roomWireWaitIdle(host.resources, timeout: 1 + 10), "the stuck writer does finish on its own (\(host.resources))")
+    // Windows 上 shutdown 叫不叫得醒卡在发送上的写线程，看版本。CI 用的 Windows Server 2025 上，卡着的 send 在 shutdown
+    // 的同一毫秒以 10053 返回（2026-12-07 在 runner 上实测）；Windows 11 build 26300 上叫不醒，写线程要到发送超时才回
+    //（2026-12-06 在虚拟机里实测）。两种结果都对，下面都认：叫醒了，stop() 在排空上限附近返回、资源放净；
+    // 没叫醒，等满线程上限后如实上报，写线程随后自己收尾。
+    check(taken < 4.5, "either way stop() returns well before the 10000 ms send timeout (took \(taken)s)")
+    check(lingered || host.resources.isIdle,
+          "when it reports no lingering thread, the writer and its socket are gone by the time stop() returns "
+          + "(lingered \(lingered), \(host.resources))")
+    check(lingered || taken < 1.5,
+          "and then stop() returned at the drain bound, not after its three-second thread timeout (took \(taken)s)")
+    check(roomWireWaitIdle(host.resources, timeout: 1 + 10), "the stuck writer is gone in the end (\(host.resources))")
     #else
     check(taken < 1.5,
           "stop() cuts the stuck writer at the drain bound and returns long before its three-second wait is over (took \(taken)s)")
@@ -735,7 +744,7 @@ func matchRoomTransportDrainBoundWithEmptyQueueTests() {
               "precondition: the connection is still draining, not cut yet")
     }
     // 队列已经空了，但连接还在排空名单里、写线程还没收尾：排空到点一样要断。
-    // Windows 上 shutdown 不打断阻塞的 send，写线程要到发送超时才返回；那一端只断言有界。
+    // Windows 上 shutdown 叫不叫得醒阻塞的 send 看版本（见 matchRoomTransportStopCutsStuckWriter）；那一端只断言有界。
     let gaveUp = roomWireWait(1 + 10, until: { [host = scene.host] in host.resources.liveThreads <= 2 })
     let took = Date().timeIntervalSince(started)
     check(gaveUp, "the stalled member's writer thread gives up although its queue is empty (\(scene.host.resources))")
@@ -796,11 +805,16 @@ func matchRoomTransportDrainDeadlineFollowsClockTests() {
     Thread.sleep(forTimeInterval: 0.3)
     check(scene.host.resources.liveThreads > 2,
           "nor does it arrive while the clock is still short of the bound (\(scene.host.resources))")
-    // 过了期限：下一拍就断。
+    // 过了期限：下一拍周期线程就接管这条连接——从排空名单里摘掉、作废剩下的帧、shutdown 并标记关闭。
+    // 摘掉之后它的套接字就不再计入 resources.openSockets，这一步三端一样。
+    // 写线程什么时候退场，取决于 shutdown 叫不叫得醒它卡着的那次发送（Windows 上看版本，见 matchRoomTransportStopCutsStuckWriter）。
+    let held = scene.host.resources.openSockets
     clock.set(1000.6)
+    let takenOver = roomWireWait(1, until: { [host = scene.host] in host.resources.openSockets < held })
+    check(takenOver, "once the injected clock passes the drain bound the connection is taken over at the next tick (\(scene.host.resources))")
     #if !os(Windows)
-    let cut = roomWireWait(1, until: { [host = scene.host] in host.resources.liveThreads <= 2 })
-    check(cut, "once the injected clock passes the drain bound the connection is cut at the next tick (\(scene.host.resources))")
+    check(roomWireWait(1, until: { [host = scene.host] in host.resources.liveThreads <= 2 }),
+          "and on this platform the stuck writer leaves at once (\(scene.host.resources))")
     #endif
 }
 

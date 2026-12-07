@@ -316,8 +316,9 @@ public final class MatchRoomSocketOwner: @unchecked Sendable {
     /// 标记关闭：之后不再开始新的调用；close 等进行中的调用返回后由最后一个返回者执行。
     public func retire() { retireLocked(shutdown: false) }
 
-    /// 先 shutdown 再关闭，等排空。阻塞在 recv / send 上的调用在 macOS / Linux 上被 shutdown 叫醒，随即返回；
-    /// Windows 上 shutdown 不打断它们（2026-12-06 三平台实测），调用要到自己的超时才返回。
+    /// 先 shutdown 再关闭，等排空。阻塞在 recv / send 上的调用在 macOS / Linux 上被 shutdown 叫醒，随即返回。
+    /// Windows 上看版本：Windows Server 2025 上同样立刻返回（2026-12-07 实测，连接被中止，10053 / 10054）；
+    /// Windows 11 build 26300 上 shutdown 不打断它们（2026-12-06 实测），调用要到自己的超时才返回。
     /// 传输层的套接字都设了收发超时，所以这里的等待在任何一端都有界。
     public func retireAfterShutdown() { retireLocked(shutdown: true) }
 
@@ -343,8 +344,8 @@ public final class MatchRoomSocketOwner: @unchecked Sendable {
     ///   放到解锁之后做，进行中的调用可能恰好自己返回并关掉描述符，这个号已被系统分给别的套接字——shutdown 就打到了别人身上。
     /// - 重复 retire 不重复 shutdown；但只要描述符还没 released（上一次等满了排空上限，或者别的线程还在等），
     ///   照常接着等排空，不能一看「已经标记关闭」就走人。
-    /// - 不等的那种（`drain` 为 false）只标记、shutdown，能当场关就关：Windows 上 shutdown 叫不醒卡着的调用，
-    ///   等它等于白等；描述符由那个调用返回时自己收尾，不会泄漏，也不会被关两次。
+    /// - 不等的那种（`drain` 为 false）只标记、shutdown，能当场关就关：在 shutdown 叫不醒卡着的调用的那些
+    ///   Windows 版本上等它等于白等；描述符由那个调用返回时自己收尾，不会泄漏，也不会被关两次。
     private func retireLocked(shutdown: Bool, drain: Bool = true) {
         condition.lock()
         if released { condition.unlock(); return }
@@ -905,7 +906,8 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         listener?.retireAfterShutdown()
         // 各连接的写线程把排着的帧（比如刚排上的 roomClosed）按有界排空发完，自己关描述符、退出。
         // 最多等一个排空上限（按真实时间等：这是等线程，不是协议上的时限）。还没收尾的多半正卡在一次发送上：
-        // 现在就 shutdown，不等。macOS / Linux 上它随即被叫醒；Windows 上它到发送超时才返回。两条路它都自己收尾。
+        // 现在就 shutdown，不等。macOS / Linux 上它随即被叫醒；Windows 上看版本，有的随即被叫醒，有的要到发送超时才返回。
+        // 两条路它都自己收尾。
         for connection in remaining { connection.outbox.close(drain: Self.gracefulDrain) }
         var stuck = remaining
         let drainUntil = Date().addingTimeInterval(Self.gracefulDrain)
@@ -1194,7 +1196,8 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         }
         // 关连接之后的排空到点了：不再等，现在就关。不看队列里还剩不剩帧——写线程可能已经把最后一批（含 roomClosed）
         // 整个抽走、正卡在它上面；连接还在排空名单里，就说明它还没收尾。
-        // 写线程若正卡在一次发送上，macOS / Linux 上被 shutdown 叫醒；Windows 上 shutdown 不打断它，它到发送超时才返回，随后自己收尾。
+        // 写线程若正卡在一次发送上，macOS / Linux 与 Windows Server 2025 上被 shutdown 叫醒；Windows 11 build 26300 上
+        // shutdown 不打断它，它到发送超时才返回。两条路随后都自己收尾。
         batch.abandoning += draining.filter { $0.outbox.drainExpired() }
     }
 
@@ -1455,8 +1458,8 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
     /// 关掉一条连接：先从名单里摘掉（关联随之消失）。排着的帧默认作废、描述符立刻标记关闭；
     /// `flush` 时排着的帧交给写线程按有界排空发完再关——关房、移出成员时刚排上的 roomClosed 之类，对端必须收到。
     /// 不在名单里的连接别人已经在收尾（比如同一批里先溢出了，或者正在排空）：这里什么都不做，不重复关，也不打断排空。
-    /// 这里不等写线程：断开一条慢连接的可能正是周期线程、别人的读线程或本地操作，Windows 上等它等于白等
-    ///（shutdown 叫不醒卡在发送上的调用）。写线程的发送一返回，描述符由它自己收尾。
+    /// 这里不等写线程：断开一条慢连接的可能正是周期线程、别人的读线程或本地操作，等到发送超时等于白等
+    ///（有的 Windows 版本上 shutdown 叫不醒卡在发送上的调用）。写线程的发送一返回，描述符由它自己收尾。
     private func retireConnection(_ connection: MatchRoomPeerConnection, reason: MatchRoomPeerCloseReason,
                                   flush: Bool = false) {
         state.lock()
@@ -2220,8 +2223,8 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
     }
 
     private func finish(_ batch: Batch, _ retired: [MatchRoomLink]) {
-        // 先交付、再收尾描述符：收尾要等还卡在这条链路上的读写回来（Windows 上是一次阻塞的 send，要等到发送超时，
-        // 上限半秒），失能之类的安全输出不能排在它后面。链路在上锁时就已摘掉，这之后不会再有帧从它发出去。
+        // 先交付、再收尾描述符：收尾要等还卡在这条链路上的读写回来，在 shutdown 叫不醒阻塞 send 的那些 Windows 版本上
+        // 会一直等到半秒的上限；失能之类的安全输出不能排在它后面。链路在上锁时就已摘掉，这之后不会再有帧从它发出去。
         if !batch.outputs.isEmpty { onOutput?(batch.outputs) }
         for event in batch.events { onEvent?(event) }
         for link in retired { link.owner.retireAfterShutdown() }
