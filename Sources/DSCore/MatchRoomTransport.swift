@@ -127,7 +127,8 @@ public struct MatchRoomTransportLimits: Sendable, Hashable {
 
 /// 传输层当前占着的资源。测试用它确认停掉之后套接字与线程都真的放掉了。
 public struct MatchRoomTransportResources: Sendable, Hashable {
-    /// 仍由本传输持有、还没交还给系统的套接字数。
+    /// 仍由本传输持有、还没交还给系统的套接字数。连接收尾一律先摘牌、后关描述符：已经从名单里摘掉、
+    /// 描述符还在等最后一次调用返回的那些也算在内，等它们真的交还了才不计（#169）。
     public let openSockets: Int
     /// 还在运行的后台线程数。
     public let liveThreads: Int
@@ -292,6 +293,8 @@ public final class MatchRoomSocketOwner: @unchecked Sendable {
     private var inFlight = 0
     private var released = false
     private var didShutdown = false
+    /// 描述符交还系统之后要告诉的人：只登记一个、只通知一次，通知在锁外发出。
+    private var releaseNotifier: (@Sendable () -> Void)?
     /// retire 等进行中调用返回的上限；超过就交给最后一个返回的调用去关闭。
     private static let drainTimeout: TimeInterval = 0.5
 
@@ -309,7 +312,7 @@ public final class MatchRoomSocketOwner: @unchecked Sendable {
         if releaseNow { released = true }
         if closed && inFlight == 0 { condition.broadcast() }
         condition.unlock()
-        if releaseNow { SocketCompat.closeSocket(fd) }
+        if releaseNow { handBack() }
         return result
     }
 
@@ -339,6 +342,16 @@ public final class MatchRoomSocketOwner: @unchecked Sendable {
         return released
     }
 
+    /// 登记描述符交还之后的通知，返回登记上了没有。描述符已经交还的返回 false：没什么可等的了。
+    /// 传输层把摘了牌的句柄记进待释放名单之前先来登记；交还之后的通知把句柄从名单里摘掉（#169）。
+    func notifyOnRelease(_ notifier: @escaping @Sendable () -> Void) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        if released { return false }
+        releaseNotifier = notifier
+        return true
+    }
+
     /// 标记关闭，shutdown，等排空，关闭。与 NT4Server 的 CloseOnce.retire（PR #140）是同一套做法：
     /// - shutdown 在锁内做：close 也要拿锁（withSocket 的收尾与下面的排空都在锁内），所以 shutdown 一定先于 close。
     ///   放到解锁之后做，进行中的调用可能恰好自己返回并关掉描述符，这个号已被系统分给别的套接字——shutdown 就打到了别人身上。
@@ -359,7 +372,18 @@ public final class MatchRoomSocketOwner: @unchecked Sendable {
         let releaseNow = inFlight == 0 && !released
         if releaseNow { released = true }
         condition.unlock()
-        if releaseNow { SocketCompat.closeSocket(fd) }
+        if releaseNow { handBack() }
+    }
+
+    /// 描述符交还系统：先 close，再告诉登记过的人。两步都在锁外——被通知的人要拿传输层的状态锁，
+    /// 而读句柄状态（isReleased）是先拿状态锁、再拿这里的锁；通知要是攥着这把锁发出去，两边就死锁了。
+    private func handBack() {
+        SocketCompat.closeSocket(fd)
+        condition.lock()
+        let notifier = releaseNotifier
+        releaseNotifier = nil
+        condition.unlock()
+        notifier?()
     }
 }
 
@@ -527,6 +551,10 @@ public enum MatchRoomTransportEvent: Sendable, Hashable, CustomStringConvertible
     case frameStreamViolation(MatchRoomPeerInfo, MatchRoomFrameStream.Violation)
     /// 房主在成员方向上收到了一帧事件，连接因此被关闭。
     case eventFromPeer(MatchRoomPeerInfo)
+    /// 关连接之后给写线程留的排空时限到了，周期线程不再等这条连接：剩下的帧作废，套接字 shutdown 并标记关闭。
+    /// 描述符由还卡在它上面的那次发送返回时收尾，那之前它照样计入 resources.openSockets。
+    /// 接管本身与那次发送什么时候回来无关，所以「接管了没有」看这个事件，不看 openSockets 降没降（#170）。
+    case peerAbandoned(MatchRoomPeerInfo)
     /// accept 出错，监听保留并重试。
     case acceptFailed(Int32)
     /// 新接入的连接钉不住网卡，已关闭。
@@ -556,6 +584,7 @@ public enum MatchRoomTransportEvent: Sendable, Hashable, CustomStringConvertible
         case .frameRejected(let peer, let error): return "\(peer) sent a frame that does not decode: \(error)"
         case .frameStreamViolation(let peer, let violation): return "\(peer) broke the frame stream: \(violation)"
         case .eventFromPeer(let peer): return "\(peer) sent an event; only commands travel toward the host"
+        case .peerAbandoned(let peer): return "gave up waiting for \(peer) to drain; its socket is marked closed"
         case .acceptFailed(let code): return "accept failed (errno \(code)); keeping the listener and retrying"
         case .acceptedInterfaceFailed(let code): return "an accepted connection could not be pinned to its interface (errno \(code)) and was closed"
         case .commandFromRoomCore: return "the room core emitted a command; the host never sends commands"
@@ -772,6 +801,10 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
     private var connections: [MatchRoomPeerConnection] = []
     /// 已经关了、但写线程还在把排着的帧发完的连接。
     private var draining: [MatchRoomPeerConnection] = []
+    /// 已经从名单里摘掉、描述符还没交还的句柄。连接收尾一律先摘牌、后关描述符：写线程（或接入门线程）还卡在
+    /// 它最后的一次调用上时，描述符要等那次调用返回才关，这期间它照样算在本传输手里（#169）。
+    /// 句柄一交还，MatchRoomSocketOwner 的通知把它从这儿摘掉。由状态锁保护。
+    private var retiring: [MatchRoomSocketOwner] = []
     private var nextConnectionID: UInt64 = 1
     private var runningFlag = false
     private var lifecycleGeneration: UInt64 = 0
@@ -902,6 +935,9 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         connections.removeAll()
         draining.removeAll()
         for connection in remaining { connection.memberID = nil }
+        // 摘牌不等于放掉：下面最多再等一个排空上限，写线程或接入门线程还卡在这些句柄上的，交还之前继续计入 openSockets
+        if let listener { holdUntilReleasedLocked(listener) }
+        for connection in remaining { holdUntilReleasedLocked(connection.owner) }
         state.unlock()
         listener?.retireAfterShutdown()
         // 各连接的写线程把排着的帧（比如刚排上的 roomClosed）按有界排空发完，自己关描述符、退出。
@@ -998,7 +1034,9 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
 
     public var resources: MatchRoomTransportResources {
         state.lock()
+        // 交还与「把它从待释放名单里摘掉」不是同一步，名单里的也要再看一眼
         let open = (connections + draining).filter { !$0.owner.isReleased }.count
+            + retiring.filter { !$0.isReleased }.count
         let listening = (listener?.isReleased == false) ? 1 : 0
         state.unlock()
         return MatchRoomTransportResources(openSockets: open + listening, liveThreads: threads.activeCount)
@@ -1428,6 +1466,7 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
     private func finishWriting(_ connection: MatchRoomPeerConnection) {
         state.lock()
         draining.removeAll { $0 === connection }
+        holdUntilReleasedLocked(connection.owner)
         state.unlock()
         connection.owner.retireAfterShutdown()
     }
@@ -1452,7 +1491,24 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
             connection.outbox.drop()
             // 不等：这是周期线程，它自己不能被卡在一次发送上的写线程拖住
             connection.owner.retireWithoutWaiting()
+            // 接管是在这一步做实的：帧已作废，描述符已标记关闭并 shutdown。写线程什么时候回来是另一回事
+            emit(.peerAbandoned(connection.info))
         }
+    }
+
+    /// 调用方持状态锁。句柄随连接一起摘牌：还没交还的先记进待释放名单，交还之后由通知摘掉。
+    /// 同一个句柄可能被收尾两次（写线程退出时，这条连接早被别处摘过牌了），已经在名单里的不重复记。
+    private func holdUntilReleasedLocked(_ owner: MatchRoomSocketOwner) {
+        guard !retiring.contains(where: { $0 === owner }),
+              owner.notifyOnRelease({ [weak self] in self?.forgetReleased() }) else { return }
+        retiring.append(owner)
+    }
+
+    /// 有句柄交还了：把它从待释放名单里摘掉。在交还它的那个线程上调用（写线程、读线程或调用方），不持任何锁。
+    private func forgetReleased() {
+        state.lock()
+        retiring.removeAll { $0.isReleased }
+        state.unlock()
     }
 
     /// 关掉一条连接：先从名单里摘掉（关联随之消失）。排着的帧默认作废、描述符立刻标记关闭；
@@ -1471,7 +1527,12 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         let info = connection.info
         connections.removeAll { $0 === connection }
         connection.memberID = nil
-        if flush { draining.append(connection) }
+        if flush {
+            draining.append(connection)
+        } else {
+            // 摘牌了，描述符要等写线程卡着的那次发送回来才关：交还之前继续计入 openSockets
+            holdUntilReleasedLocked(connection.owner)
+        }
         state.unlock()
         if flush {
             connection.outbox.close(drain: Self.gracefulDrain)
@@ -1574,6 +1635,9 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
     private let state = NSCondition()
     private var client: MatchRoomClient
     private var link: MatchRoomLink?
+    /// 已经摘掉、描述符还没交还的链路句柄。断链一律先摘链路、把输出与事件交给上层，之后才给描述符收尾（#153），
+    /// 这期间它照样算在本传输手里（#169）。句柄一交还，MatchRoomSocketOwner 的通知把它从这儿摘掉。由状态锁保护。
+    private var retiring: [MatchRoomSocketOwner] = []
     private var linkStateValue: LinkState = .idle
     private var nextConnectAt: TimeInterval = 0
     private var nextTickAt: TimeInterval = 0
@@ -1664,10 +1728,12 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
         let now = clock.now()
         if client.stage != .entry { routeLocked(client.leave(), at: now, batch: &batch) }
         let oldLink = link
-        if oldLink != nil {
+        if let current = oldLink {
             self.link = nil
             linkStateValue = .idle
             batch.events.append(.linkDown(.stopped))
+            // 摘掉了；下面交完输出与事件才给描述符收尾，交还之前继续计入 openSockets
+            holdUntilReleasedLocked(current.owner)
         }
         outbox.removeAll()
         state.broadcast()
@@ -1823,7 +1889,10 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
 
     public var resources: MatchRoomTransportResources {
         state.lock()
-        let open = (link?.owner.isReleased == false) ? 1 : 0
+        // 交还与「把它从待释放名单里摘掉」不是同一步，名单里的也要再看一眼
+        var held = retiring
+        if let link { held.append(link.owner) }
+        let open = held.filter { !$0.isReleased }.count
         state.unlock()
         return MatchRoomTransportResources(openSockets: open, liveThreads: threads.activeCount)
     }
@@ -1912,6 +1981,7 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
                 outbox.removeAll()
                 batch.events.append(.linkDown(.notNeeded))
                 retired.append(link)
+                holdUntilReleasedLocked(link.owner)
             }
             linkStateValue = .idle
         }
@@ -2122,6 +2192,7 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
         // 明确断链：不等心跳超时，当场按房主失联处理。它只会多一次失能，不会多一次使能
         routeLocked(client.linkLost(at: now), at: now, batch: &batch)
         retired.append(link)
+        holdUntilReleasedLocked(link.owner)
         state.broadcast()
     }
 
@@ -2135,10 +2206,25 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
         linkStateValue = .idle
         outbox.removeAll()
         batch.events.append(.linkDown(reason))
+        holdUntilReleasedLocked(link.owner)
         state.broadcast()
         state.unlock()
         link.owner.retireAfterShutdown()
         finish(batch, [])
+    }
+
+    /// 调用方持状态锁。句柄随链路一起摘掉：还没交还的先记进待释放名单，交还之后由通知摘掉。
+    private func holdUntilReleasedLocked(_ owner: MatchRoomSocketOwner) {
+        guard !retiring.contains(where: { $0 === owner }),
+              owner.notifyOnRelease({ [weak self] in self?.forgetReleased() }) else { return }
+        retiring.append(owner)
+    }
+
+    /// 有句柄交还了：把它从待释放名单里摘掉。在交还它的那个线程上调用（链路线程或调用方），不持任何锁。
+    private func forgetReleased() {
+        state.lock()
+        retiring.removeAll { $0.isReleased }
+        state.unlock()
     }
 
     private func isCurrent(_ link: MatchRoomLink) -> Bool {
