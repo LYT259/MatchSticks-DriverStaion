@@ -582,3 +582,61 @@ fn practice_presets_the_bridge_cannot_deliver_become_an_empty_array() {
         serde_json::json!([{ "year": 2026, "autoTime": 20, "teleopTime": 140, "teleopDelay": 3, "endgameWarningTime": null }])
     );
 }
+
+// MARK: 请求「输入监控」权限：只有 macOS 有这项权限（Issue #176）。平台实现分散在只在各自平台编译的模块里，
+// Mac / Windows 上靠源码守卫；行为用例在非 macOS 平台上直接调公开函数。
+
+/// `source`（stop_keys.rs）里每个 `#[cfg(…)] mod platform { … }` 块：(cfg 条件文本, 块正文)。
+/// 块到下一个顶格的 `#[cfg(` 或文件尾。
+fn platform_blocks(source: &str) -> Vec<(&str, &str)> {
+    let mut blocks = Vec::new();
+    let mut rest = source;
+    let mut consumed = 0usize;
+    while let Some(offset) = rest.find("\nmod platform {") {
+        let attribute_start = rest[..offset].rfind("#[cfg(").expect("cfg attribute before `mod platform`");
+        let attribute = rest[attribute_start..offset].trim();
+        let block = &source[consumed + offset + 1..];
+        let end = block.find("\n#[cfg(").unwrap_or(block.len());
+        blocks.push((attribute, &block[..end]));
+        consumed += offset + 1 + end;
+        rest = &source[consumed..];
+    }
+    blocks
+}
+
+/// `block` 里 `request_listen_access` 的函数体（到第一个 `}`）。
+fn request_listen_access_body(block: &str) -> &str {
+    let start = block.find("fn request_listen_access() -> bool {").expect("request_listen_access");
+    let function = &block[start..];
+    &function[..function.find('}').expect("end of request_listen_access") + 1]
+}
+
+#[test]
+fn listen_access_cannot_be_requested_outside_macos() {
+    // 契约（stop_keys::request_listen_access 与 core_request_listen_access 的注释）：只有 macOS 有「输入监控」这项
+    // 权限可请求，其余平台恒为 0。Windows / Linux 的实现原先返回 true：监听不可用（钩子没装上、X11 连不上）时，
+    // 权限页点「请求输入监控权限」会提示「输入监控权限已授予」，与真实故障状态矛盾（Issue #176）。
+    let source = read("src/stop_keys.rs");
+    let blocks = platform_blocks(&source);
+    assert_eq!(blocks.len(), 4, "stop_keys.rs 应有四个 platform 模块（其他平台 / macOS / Windows / Linux）");
+    let mut checked = Vec::new();
+    for (attribute, block) in &blocks {
+        if *attribute == "#[cfg(target_os = \"macos\")]" {
+            continue;
+        }
+        let body = request_listen_access_body(block);
+        assert!(body.contains("false") && !body.contains("true"),
+                "{attribute} 的 request_listen_access 必须返回 false（没有可请求的权限）：{body}");
+        checked.push(*attribute);
+    }
+    assert_eq!(checked.len(), 3, "除 macOS 外的三个 platform 模块都要查到：{checked:?}");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn listen_access_is_not_requestable_on_this_platform() {
+    // 本平台不是 macOS：没有「输入监控」这项权限，命令恒为 0。
+    // macOS 上不跑这条：那边会真的去问系统、可能弹出授权提示。
+    assert_eq!(matchsticks_driver_station_lib::stop_keys::request_listen_access(), 0,
+               "非 macOS 平台没有可请求的输入监控权限，core_request_listen_access 必须返回 0");
+}
