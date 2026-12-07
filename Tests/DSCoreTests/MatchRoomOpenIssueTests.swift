@@ -19,6 +19,7 @@ import WinSDK
 // #155 房主 stop() 漏掉排空中的连接；排空到期只看队列里还剩不剩帧。
 // #156 出站队列的时限与成员端的读取时长按墙上时间算，换成注入的单调时钟。
 // #151 时钟滤波每收一帧都要把整个窗口扫一遍找最小值，换成单调双端队列。
+// #169 resources.openSockets 漏数「已摘牌、描述符还没关」的套接字：收尾一律先摘牌、后关描述符，交还之前都要算着。
 
 // MARK: 夹具
 
@@ -484,7 +485,9 @@ enum RoomTraceEntry: Equatable {
 /// #153 的布景：成员端在一局运行中的比赛里，房主已经停止读取，成员端这条链路的发送缓冲已经被顶满——
 /// 拨 Ready 的后台线程卡在一次 send 里（要等发送超时才回来），握着这条链路的写锁。
 /// 发送超时给到 1500 毫秒：下面几条断言要看的都是远早于它的事。
-private func roomIssueBlockedSendScene(seed: UInt64, output: RoomTimedOutputs)
+/// `onLinkEvent`：链路事件到了，外加这份成员端传输——要在回调里读它的 resources 时用（#169）。回调在链路线程上发出来。
+private func roomIssueBlockedSendScene(seed: UInt64, output: RoomTimedOutputs,
+                                       onLinkEvent: ((MatchRoomClientTransport, MatchRoomTransportEvent) -> Void)? = nil)
     -> (host: RoomScriptHost, member: MatchRoomClientTransport, pump: RoomReadyPump)? {
     let timings = MatchRoomTimings(heartbeatInterval: 5, armingInterval: 0.5, memberTimeout: 8, hostTimeout: 9,
                                    roomLostTimeout: 20, reservationRetention: 15, startLead: 1, joinTimeout: 6)
@@ -500,7 +503,10 @@ private func roomIssueBlockedSendScene(seed: UInt64, output: RoomTimedOutputs)
     let member = MatchRoomClientTransport(random: roomWireRandom(seed ^ 0x0B10C_5EED), timings: timings, configuration: configuration)
     let linkEvents = RoomTimedLog<MatchRoomTransportEvent>()
     member.onOutput = { [output] in output.append($0) }
-    member.onEvent = { [linkEvents] in linkEvents.append($0) }
+    member.onEvent = { [linkEvents, onLinkEvent, weak member] event in
+        linkEvents.append(event)
+        if let onLinkEvent, let member { onLinkEvent(member, event) }
+    }
     func dismantle() {
         host.stop()
         member.stop()
@@ -615,7 +621,11 @@ func matchRoomTransportSafetyBeforeSendLinkLostTests() {
     // 叫得醒卡着的 send，两种次序在这些平台上看不出快慢：这一条修前修后都绿。
     // 只有 shutdown 叫不醒的版本（Windows 11 build 26300）上修前才会晚到半个上限，那一端没有自动化在跑。
     let delivered = RoomTimedOutputs()
-    guard let scene = roomIssueBlockedSendScene(seed: 0x1E7A_0003, output: delivered) else { return }
+    // #169：上层被告知「链路断了」的那一刻，这条链路的套接字还算不算在本传输手里。
+    let readings = RoomLog<MatchRoomTransportResources>()
+    guard let scene = roomIssueBlockedSendScene(seed: 0x1E7A_0003, output: delivered, onLinkEvent: { member, event in
+        if case .linkDown = event { readings.append(member.resources) }
+    }) else { return }
     let host = scene.host
     let member = scene.member
     let pump = scene.pump
@@ -636,6 +646,102 @@ func matchRoomTransportSafetyBeforeSendLinkLostTests() {
     check(latency.map { $0 < 0.2 } == true,
           "the peer hanging up hands disableAndAbort(.hostLost) to the upper layer at once, before the link's socket is drained "
           + "(delivered after \(roomIssueSeconds(latency)))")
+    // #169：链路是在锁内先摘掉的，解锁之后才交付输出与事件，最后才给描述符收尾。所以上层在 linkDown 回调里读 resources 时，
+    // 这条链路的套接字还开着，连 shutdown 都没做，openSockets 必须还算着它。三端都成立，与 shutdown 叫不叫得醒卡着的发送无关。
+    check(!readings.all.isEmpty && readings.all.first?.openSockets == 1,
+          "#169: when the upper layer is told the link is down, the link's socket is still counted (read "
+          + "\(readings.all.map { "\($0.openSockets)" }.joined(separator: ", ")) after the link went down)")
+    host.stop()
+    member.stop()
+    check(member.resources.isIdle,
+          "#169: once the transport is stopped and the link's socket has been handed back, nothing is counted (\(member.resources))")
+    roomIssueDroppedLinkStaysCountedTests()
+}
+
+/// 成员端的链路观测：一个脚本房主加一个成员端，记下每次 linkDown 回调里读到的 resources。
+/// 回调在链路线程上发出来，不持锁。`onOutput` 在 start() 之前装好。返回 nil 表示布景没搭起来（已经记了失败）。
+private func roomIssueLinkDownReadings(seed: UInt64,
+                                       onOutput: ((MatchRoomClientTransport, MatchRoomCode, [MatchRoomOutput]) -> Void)? = nil)
+    -> (host: RoomScriptHost, member: MatchRoomClientTransport, readings: RoomLog<MatchRoomTransportResources>)? {
+    let timings = MatchRoomTimings(heartbeatInterval: 5, armingInterval: 0.5, memberTimeout: 8, hostTimeout: 9,
+                                   roomLostTimeout: 20, reservationRetention: 15, startLead: 1, joinTimeout: 6)
+    guard let host = RoomScriptHost(seed: seed, timings: timings, clock: MatchRoomSystemClock()),
+          let endpoint = host.endpoint, let code = host.roomCode else {
+        check(false, "the scripted host starts")
+        return nil
+    }
+    let member = MatchRoomClientTransport(random: roomWireRandom(seed ^ 0x11ED_D205), timings: timings,
+                                          endpoint: endpoint, binding: .loopback)
+    let readings = RoomLog<MatchRoomTransportResources>()
+    member.onEvent = { [readings, weak member] event in
+        guard case .linkDown = event, let member else { return }
+        readings.append(member.resources)
+    }
+    member.onOutput = { [weak member, onOutput] outputs in
+        guard let onOutput, let member else { return }
+        onOutput(member, code, outputs)
+    }
+    _ = try? member.start()
+    member.join(code: code, name: "DS D")
+    guard roomWireWait(4, until: { member.memberID != nil }) else {
+        check(false, "precondition: the member joins the scripted host (stage \(member.stage), link \(member.linkState))")
+        member.stop()
+        host.stop()
+        return nil
+    }
+    return (host, member, readings)
+}
+
+/// #169 成员端：另外两条摘链路的路径。链路一律在锁内先摘掉，解锁之后才交付输出与事件，最后才给描述符收尾（#153）。
+/// 所以上层在 linkDown 回调里读 resources 时，这条链路的套接字还开着，连 shutdown 都没做，openSockets 必须是 1。
+/// 两条都三端成立，与 shutdown 叫不叫得醒卡着的调用无关。
+private func roomIssueDroppedLinkStaysCountedTests() {
+    let readingsText = { (readings: RoomLog<MatchRoomTransportResources>) in
+        readings.all.map { "\($0.openSockets)" }.joined(separator: ", ")
+    }
+    // ① 房主关房：成员端读到 roomClosed 回到入口，下一次周期推进发现链路不再需要。
+    if let scene = roomIssueLinkDownReadings(seed: 0x1E7A_0011) {
+        let host = scene.host
+        let member = scene.member
+        let readings = scene.readings
+        defer { member.stop(); host.stop() }
+        host.hostCall { room, now in room.closeRoom(at: now) }
+        let dropped = roomWireWait(4, until: { readings.all.first != nil })
+        check(dropped, "precondition: closing the room makes the member drop its link (stage \(member.stage), link \(member.linkState))")
+        check(readings.all.count == 1 && readings.all.first?.openSockets == 1,
+              "#169: when the room closes, the link the member drops is still counted at the moment the upper layer is told "
+              + "(read \(readingsText(readings)))")
+        member.stop()
+        check(member.resources.isIdle,
+              "#169: once the transport is stopped and the socket has been handed back, nothing is counted (\(member.resources))")
+    }
+    // ② stop() 自己看到的链路。正常顺序下 stop() 里的 leave() 已经把链路放掉了——那是 releaseLinkIfCurrent，
+    // 先收尾、后交付。但「已离房」的输出是在调用 stop() 的线程上发出来的，应用可能在那个回调里又入一次房，
+    // stop() 再上锁时链路就还在，得由 stop() 自己摘。做法同 matchRoomTransportStopReleasesLateLinkTests。
+    let rejoined = RoomLog<Int>()
+    let late = roomIssueLinkDownReadings(seed: 0x1E7A_0012, onOutput: { member, code, outputs in
+        let left = outputs.contains { output -> Bool in
+            if case .local(.roomEnded(.left)) = output { return true }
+            return false
+        }
+        guard left, rejoined.all.isEmpty else { return }
+        rejoined.append(1)
+        member.join(code: code, name: "DS A")
+    })
+    if let scene = late {
+        let host = scene.host
+        let member = scene.member
+        let readings = scene.readings
+        defer { host.stop() }
+        member.stop()
+        check(rejoined.all.count == 1,
+              "precondition: the member goes back into the room while stop() is handing over its outputs (stage \(member.stage))")
+        check(readings.all.count == 1 && readings.all.first?.openSockets == 1,
+              "#169: when stop() itself takes the link down, the link's socket is still counted at the moment the upper layer is told "
+              + "(read \(readingsText(readings)))")
+        check(!member.isRunning && member.resources.isIdle,
+              "#169: once stop() has taken the link down and the socket has been handed back, nothing is counted (\(member.resources))")
+    }
 }
 
 // MARK: - #155 房主 stop() 接管排空中的连接；排空到期不看队列
@@ -659,10 +765,40 @@ func matchRoomTransportStopCutsStuckWriterTests() {
     // 原先出的 4 万帧是 5.5 MB，正好卡在边上，有过一次全被吞下、写线程没卡住的事。发送超时给到 60 秒，这里只看 stop()。
     _ = roomWireToggleReady(host, count: 200_000)
     check(host.resources.liveThreads > 2, "precondition: the stalled member still has its own writer thread (\(host.resources))")
-    let started = Date()
-    host.stop()
-    let taken = Date().timeIntervalSince(started)
+    let held = host.resources
+    check(held.openSockets == 2, "precondition: the listener and the stalled member's connection are both held (\(held))")
+    // #169：stop() 是先摘牌、再排空（上限半秒，按真实时间等）、最后才关描述符的。摘牌到描述符交还之间，这条连接的套接字
+    // 还开着、写线程还卡在它上面，resources.openSockets 必须照样算着它。没修的代码一摘牌就不数了。所以 stop() 放在
+    // 别的线程上跑，等它把运行标志放倒（那是在同一把锁里跟摘牌一起做的）就读一次。这一步三端都成立：卡着的写线程
+    // 要等排空上限过完才会被 shutdown，叫不叫得醒是之后的事。
+    let stopCall = RoomCallTimes()
+    let stopping = Thread {
+        stopCall.begin()
+        host.stop()
+        stopCall.end()
+    }
+    stopping.start()
+    let takenDown = roomWireWait(4, until: { !host.isRunning })
+    var atHandover: MatchRoomTransportResources?
+    var kernelBefore: Int?
+    var kernelAfter: Int?
+    if takenDown {
+        // 描述符数前后各取一次：读 resources 的那一瞬之间可能正好有一个交还了
+        kernelBefore = roomWireOpenDescriptors()
+        atHandover = host.resources
+        kernelAfter = roomWireOpenDescriptors()
+    }
+    let stillStopping = stopCall.finished == nil
+    let taken = stopCall.duration(timeout: 8) ?? 999
     let lingered = events.all.contains(where: roomIssueIsLingering)
+    // 读数要在窗口里面取的才算数：stop() 当时还没返回，而且它确实为卡住的写线程等满了排空上限（半秒）
+    check(takenDown && stillStopping && taken >= 0.4,
+          "precondition: the reading was taken while stop() was still waiting out its drain bound for the stalled writer "
+          + "(stop() took \(taken)s, read \(atHandover.map { "\($0)" } ?? "nothing"))")
+    check(atHandover.map { $0.openSockets >= 1 } == true,
+          "#169: right after stop() has taken the room down, the stalled member's socket is still counted while its writer "
+          + "is stuck in send (read \(atHandover.map { "\($0)" } ?? "nothing"); before stop() \(held))")
+    let kernelIdle = host.resources.isIdle ? roomWireOpenDescriptors() : nil
     #if os(Windows)
     // Windows 上 shutdown 叫不叫得醒卡在发送上的写线程，看版本。CI 用的 Windows Server 2025 上，卡着的 send 在 shutdown
     // 的同一毫秒以 10053 返回（2026-12-07 在 runner 上实测）；Windows 11 build 26300 上叫不醒，写线程要到发送超时才回
@@ -683,6 +819,16 @@ func matchRoomTransportStopCutsStuckWriterTests() {
     check(host.resources.isIdle, "by the time stop() returns the writer is gone and its socket is retired (\(host.resources))")
     check(!lingered, "nothing lingers on this platform, so stop() reports none (got \(events.all))")
     #endif
+    // 再与进程自己的描述符数对一遍：数出来的既不能少（还开着的没数进去），也不能多（交还了还记着）
+    if let seen = atHandover, let low = kernelAfter, let high = kernelBefore, let idle = kernelIdle {
+        check(low - idle <= seen.openSockets && seen.openSockets <= high - idle,
+              "#169: that reading matches the descriptors the process still had open "
+              + "(\(seen.openSockets) counted, \(low) to \(high) still open besides \(idle))")
+    }
+    // 卡着的写线程回来、套接字交还之后，这条连接才不再计入
+    scene.stalled.close()
+    check(roomWireWaitIdle(host.resources, timeout: 6),
+          "once the stuck send returns and the socket is handed back, nothing is counted (\(host.resources))")
     if let before, let after = roomWireOpenDescriptors() {
         check(after <= before, "no descriptor is left behind (before \(before), after \(after))")
     }
@@ -764,6 +910,26 @@ func matchRoomTransportDrainBoundWithEmptyQueueTests() {
 private let roomIssueJumpTimings = MatchRoomTimings(heartbeatInterval: 30, armingInterval: 0.5, memberTimeout: 400, hostTimeout: 500,
                                                     roomLostTimeout: 1000, reservationRetention: 10_000, startLead: 1, joinTimeout: 40)
 
+/// #169：一条已经关掉的连接，它的写线程还卡在最后的一次发送上时，这条连接的套接字照样计入 openSockets；
+/// 写线程一回来，套接字随即交还、不再计入。`held` 是连接关掉之前 openSockets 的读数（监听加上这条连接）。
+///
+/// shutdown 叫不叫得醒卡着的写线程看平台（见 matchRoomTransportStopCutsStuckWriter）。叫醒了它随即退场，没什么可看的；
+/// 没叫醒它一直卡到对端关闭或发送超时，这期间套接字还开着，openSockets 必须原封不动。
+private func roomIssueClosedSocketAccounting(host: MatchRoomHostTransport, stalled: RoomStalledPeer, held: Int, what: String) {
+    let writerLeft = roomWireWait(1, until: { host.resources.liveThreads <= 2 })
+    if !writerLeft {
+        let stuck = host.resources
+        check(stuck.openSockets == held,
+              "\(what): while the closed connection's writer is still stuck in its send, its socket stays counted (\(stuck))")
+    }
+    // 对端一关，卡着的写线程在哪个平台都立刻回来
+    stalled.close()
+    let gone = roomWireWait(6, until: { host.resources.liveThreads <= 2 })
+    let after = host.resources
+    check(gone && after.openSockets == held - 1,
+          "\(what): once the stuck send returns the connection's socket is handed back and no longer counted (\(after))")
+}
+
 func matchRoomTransportStallTimeoutFollowsClockTests() {
     // 房主端注入一个停着不走的手动时钟。排队时限必须跟着它走，不看墙上时间。
     let clock = RoomSteppingClock(1000)
@@ -777,6 +943,8 @@ func matchRoomTransportStallTimeoutFollowsClockTests() {
     // 出到 20 万帧（约 27 MB），写线程才一定卡在发送上、队列里才留得下帧：原先的 4 万帧卡在 Windows 回环缓冲的边上
     //（见 matchRoomTransportStopCutsStuckWriter）。发送超时给到 60 秒，这里只看排队时限。
     _ = roomWireToggleReady(scene.host, count: 200_000)
+    let held = scene.host.resources.openSockets
+    check(held == 2, "precondition: the listener and the stalled member's connection are both held (\(scene.host.resources))")
     // 时钟没走：最早的那帧在队列里才等了 0 秒。墙上时间过去半秒也不该断。
     Thread.sleep(forTimeInterval: 0.5)
     check(roomWireCloses(scene.events, of: scene.stalled).isEmpty,
@@ -787,6 +955,8 @@ func matchRoomTransportStallTimeoutFollowsClockTests() {
     check(stalled, "once the injected clock passes the stall timeout the connection is dropped at the next tick")
     check(roomWireCloses(scene.events, of: scene.stalled).first == .sendStalled,
           "and it is closed for the stall timeout (got \(roomWireCloses(scene.events, of: scene.stalled)))")
+    // #169：这条连接已经从名单里摘掉了，写线程还卡在它最后的一次发送上
+    roomIssueClosedSocketAccounting(host: scene.host, stalled: scene.stalled, held: held, what: "the stall timeout")
 }
 
 func matchRoomTransportDrainDeadlineFollowsClockTests() {
@@ -824,6 +994,8 @@ func matchRoomTransportDrainDeadlineFollowsClockTests() {
     check(roomWireWait(1, until: { [host = scene.host] in host.resources.liveThreads <= 2 }),
           "and on this platform the stuck writer leaves at once (\(scene.host.resources))")
     #endif
+    // #169：接管只是 shutdown 并标记关闭；描述符要等写线程卡着的那次发送回来才交还
+    roomIssueClosedSocketAccounting(host: scene.host, stalled: scene.stalled, held: held, what: "the drain bound")
 }
 
 func matchRoomTransportReadBudgetFollowsClockTests() {
