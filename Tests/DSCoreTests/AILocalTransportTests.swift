@@ -589,18 +589,24 @@ func aiWindowsDaclTests() {
     check(broken.valid && broken.present && broken.isNull,
           "a descriptor whose Dacl offset is zero is syntactically valid and reads as a NULL DACL (\(broken))")
     check(!broken.grants(only: sid), "the audit refuses a NULL DACL")
-    // 修复前的 40 字节头写法（偏移按 64 位绝对布局写在 32）：Win32 眼里同样是 NULL DACL
-    var legacy = [UInt8](repeating: 0, count: 72)
+    // 修复前的 40 字节头写法（偏移按 64 位绝对布局写在 32）：Win32 眼里同样是 NULL DACL。
+    // 长度跟着当前 SID 走，不能写死：写死过一次，SID 比预想长的机器上测试自己越界崩掉，后面什么都验不成
+    let aceSize = 8 + sid.count
+    let aclSize = 8 + aceSize
+    var legacy = [UInt8](repeating: 0, count: 40 + aclSize)
     legacy[0] = 1
     legacy[2] = 0x04
     legacy[3] = 0x80
-    legacy[35] = 40
+    legacy[32] = 40
     legacy[40] = 2
-    legacy[42] = 32
+    legacy[42] = UInt8(aclSize & 0xFF)
+    legacy[43] = UInt8(aclSize >> 8)
     legacy[44] = 1
-    legacy[50] = 24
+    legacy[50] = UInt8(aceSize & 0xFF)
+    legacy[51] = UInt8(aceSize >> 8)
     legacy[55] = 0x10
     for (index, byte) in sid.enumerated() { legacy[56 + index] = byte }
+    check(legacy.count == 56 + sid.count, "the pre-fix form is rebuilt to the length the pre-fix writer produced (\(legacy.count) bytes)")
     let preFix = SocketCompat.LocalPipe.audit(descriptor: legacy)
     check(preFix.valid && preFix.present && preFix.isNull && !preFix.grants(only: sid),
           "the pre-fix 40-byte header form is a NULL DACL in Win32's eyes (\(preFix))")
