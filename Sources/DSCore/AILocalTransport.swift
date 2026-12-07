@@ -632,6 +632,12 @@ public final class AILineFramer {
         let budget = max(1, timeoutMs)
         while true {
             if let index = buffer.firstIndex(of: 0x0A) {
+                // 换行符在上限之后：这一行已经超限。读到换行符要先比上限再返回，
+                // 读块有 65_536 字节，超限的那一行常常是带着换行符一起进来的（#178）
+                guard index <= maximumLineBytes else {
+                    buffer.removeAll(keepingCapacity: false)
+                    return .tooLarge(limit: maximumLineBytes)
+                }
                 let line = Data(buffer[0..<index])
                 buffer.removeSubrange(0...index)
                 return .line(line)
