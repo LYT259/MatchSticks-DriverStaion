@@ -97,6 +97,7 @@ async function loadFrontendHarness() {
   const reactDomServer = (await import(pathToFileURL(path.join(NODE_MODULES, "react-dom", "server.node.js")).href)).default;
 
   const invokeCalls = [];
+  let invokeHandler = () => Promise.resolve(0);
   let recordedElements = new Map();
 
   globalThis.__MDS_TEST_HOST__ = {
@@ -118,7 +119,7 @@ async function loadFrontendHarness() {
     },
     invoke(command, args) {
       invokeCalls.push({ command, args });
-      return Promise.resolve(0);
+      return invokeHandler(command, args);
     },
     listen() {
       return Promise.resolve(() => {});
@@ -134,6 +135,7 @@ async function loadFrontendHarness() {
     export { SafetyBar } from "./shell/SafetyBar";
     export { StatusBar } from "./shell/StatusBar";
     export { PermissionsPage } from "./pages/PermissionsPage";
+    export * as OperationModule from "./pages/OperationPage";
     export { OperationPage } from "./pages/OperationPage";
     export { SetupPage } from "./pages/SetupPage";
     export { JoysticksPage } from "./pages/JoysticksPage";
@@ -227,7 +229,80 @@ async function loadFrontendHarness() {
     };
   }
 
-  return { mod, render, invokeCalls };
+  function setInvokeHandler(fn) {
+    invokeHandler = fn ?? (() => Promise.resolve(0));
+  }
+
+  return { mod, render, invokeCalls, setInvokeHandler };
+}
+
+/** 按 Tauri 2 tauri-macros（heck::ToLowerCamelCase）规则将 Rust snake_case 参数转为 JSON 键名。 */
+function rustSnakeToTauriCamel(name) {
+  const parts = name.split("_").filter(Boolean);
+  if (parts.length === 0) return name;
+  return parts
+    .map((part, index) => {
+      const lower = part.toLowerCase();
+      return index === 0 ? lower : lower[0].toUpperCase() + lower.slice(1);
+    })
+    .join("");
+}
+
+/** 提取 app/src-tauri/src/core.rs 中每个 #[tauri::command] 的参数键清单（排除 State）。 */
+function parseRustTauriCommands(src) {
+  const commands = new Map();
+  const re = /#\[tauri::command\]\s*pub\s+fn\s+(\w+)\s*\(([^)]*)\)/g;
+  for (const match of src.matchAll(re)) {
+    const [, name, rawParams] = match;
+    const keys = [];
+    for (const segment of rawParams.split(",")) {
+      const trimmed = segment.trim();
+      if (!trimmed) continue;
+      const colon = trimmed.indexOf(":");
+      if (colon < 0) continue;
+      const paramName = trimmed.slice(0, colon).trim().replace(/^mut\s+/, "");
+      const paramType = trimmed.slice(colon + 1).trim();
+      if (paramType.startsWith("State<")) continue;
+      keys.push(rustSnakeToTauriCamel(paramName));
+    }
+    commands.set(name, keys);
+  }
+  return commands;
+}
+
+/** 提取 JS/TS 源码里所有 invoke("core_...", { ... }) 调用的命令名与顶层参数键。 */
+function parseInvokeCalls(src) {
+  const calls = [];
+  const re = /\binvoke(?:<[^>]*>)?\s*\(\s*"(core_\w+)"\s*(?:,\s*\{([\s\S]*?)\})?\s*\)/g;
+  for (const match of src.matchAll(re)) {
+    const [, command, objBody] = match;
+    const keys = [];
+    if (objBody !== undefined) {
+      let depth = 0;
+      let token = "";
+      const parts = [];
+      for (const ch of objBody) {
+        if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+        else if (ch === ")" || ch === "]" || ch === "}") depth -= 1;
+        if (ch === "," && depth === 0) {
+          parts.push(token);
+          token = "";
+        } else {
+          token += ch;
+        }
+      }
+      if (token.trim()) parts.push(token);
+      for (const part of parts) {
+        const cleaned = part.trim();
+        if (!cleaned) continue;
+        const colon = cleaned.indexOf(":");
+        const key = (colon >= 0 ? cleaned.slice(0, colon) : cleaned).trim().replace(/^["']|["']$/g, "");
+        if (key) keys.push(key);
+      }
+    }
+    calls.push({ command, keys });
+  }
+  return calls;
 }
 
 // MARK: 源码与命令契约（不依赖 node_modules 也可运行）
@@ -274,6 +349,25 @@ test("契约：SafetyBar 的失能按钮不经 core.setControl 发送缓存模�
   const src = readFileSync(path.join(WEB_SRC, "shell", "SafetyBar.tsx"), "utf8");
   assert.ok(src.includes("triggerDisable"), "SafetyBar 失能按钮必须改调 core.triggerDisable()");
   assert.ok(!src.includes("core.setControl(false, false"), "SafetyBar 不得再经 core.setControl(false, false, ...) 失能");
+});
+
+test("契约（#174）：core.ts 与 shell_bridge.js 的全部 Tauri 命令参数键与 Rust #[tauri::command] 严格对齐", () => {
+  const rustSrc = readFileSync(path.join(APP_DIR, "src-tauri", "src", "core.rs"), "utf8");
+  const rustCommands = parseRustTauriCommands(rustSrc);
+  assert.ok(rustCommands.has("core_request"), "应解析到 Rust 端 core_request 命令");
+  assert.deepEqual(rustCommands.get("core_request"), ["rebootRoborio", "restartCode"]);
+
+  for (const rel of [path.join("web", "src", "core.ts"), path.join("src-tauri", "src", "shell_bridge.js")]) {
+    const src = readFileSync(path.join(APP_DIR, rel), "utf8");
+    const calls = parseInvokeCalls(src);
+    assert.ok(calls.length > 0, `${rel} 应包含 core_* 的 invoke 调用`);
+    for (const { command, keys } of calls) {
+      assert.ok(rustCommands.has(command), `${rel} 调用了未在 core.rs 定义的命令：${command}`);
+      const expected = [...rustCommands.get(command)].sort();
+      const actual = [...keys].sort();
+      assert.deepEqual(actual, expected, `${rel} 调用 ${command} 的参数键与 Rust 端不匹配`);
+    }
+  }
 });
 
 if (HAS_NODE_MODULES) {
@@ -657,5 +751,95 @@ if (HAS_NODE_MODULES) {
     assert.ok(!disableBtn.props.disabled, "失能按钮应随时可点");
     await disableBtn.props.onClick();
     assert.deepEqual(bar.calls, [{ command: "core_trigger_disable", args: undefined }], "失能按钮必须直通 core_trigger_disable");
+  });
+
+  // MARK: 缺陷回归（#174 / #176 前端）
+
+  test("缺陷回归（#174）：core.request 传 rebootRoborio 键，且维护命令拒绝或 IPC 失败返回明确双语错误而非静默吞错", async () => {
+    const { mod, invokeCalls, setInvokeHandler } = await harnessPromise;
+    try {
+      invokeCalls.length = 0;
+      setInvokeHandler(() => Promise.resolve(0));
+      await mod.core.request(true, false);
+      await mod.core.request(false, true);
+      assert.deepEqual(invokeCalls, [
+        { command: "core_request", args: { rebootRoborio: true, restartCode: false } },
+        { command: "core_request", args: { rebootRoborio: false, restartCode: true } },
+      ]);
+      assert.equal("rebootRoboRIO" in invokeCalls[0].args, false, "不得再发送错误的 rebootRoboRIO 参数键");
+
+      const exec = mod.OperationModule.executeMaintenanceRequest;
+      assert.equal(typeof exec, "function", "OperationPage 必须导出维护请求执行器以显式处理返回码与异常");
+
+      // 成功返回 0：无错误文案
+      mod.forceLanguage("zh");
+      setInvokeHandler(() => Promise.resolve(0));
+      assert.equal(await exec("restart"), null);
+
+      // 后端维护锁拒绝 (-3)：中英文均返回明确文案且英文无中文泄漏
+      setInvokeHandler(() => Promise.resolve(-3));
+      mod.forceLanguage("zh");
+      const refusedZh = await exec("reboot");
+      assert.ok(typeof refusedZh === "string" && refusedZh.length > 0, "返回 -3 时必须给出拒绝提示");
+      mod.forceLanguage("en");
+      const refusedEn = await exec("reboot");
+      assert.ok(typeof refusedEn === "string" && refusedEn.length > 0, "en 返回 -3 时必须给出拒绝提示");
+      assert.equal(mod.hasCJK(refusedEn), false, `en 维护拒绝文案不得泄漏中文：${refusedEn}`);
+
+      // IPC 异常拒绝：中英文均返回明确失败文案，不得静默吞掉
+      setInvokeHandler(() => Promise.reject(new Error("invalid args")));
+      mod.forceLanguage("zh");
+      const errZh = await exec("reboot");
+      assert.ok(typeof errZh === "string" && errZh.length > 0, "IPC 拒绝时必须给出失败提示");
+      mod.forceLanguage("en");
+      const errEn = await exec("restart");
+      assert.ok(typeof errEn === "string" && errEn.length > 0, "en IPC 拒绝时必须给出失败提示");
+      assert.equal(mod.hasCJK(errEn), false, `en 维护失败文案不得泄漏中文：${errEn}`);
+    } finally {
+      setInvokeHandler(null);
+    }
+  });
+
+  test("缺陷回归（#176）：仅 permissionRequired 时启用「请求输入监控权限」按钮，listenerUnavailable 等状态禁用且不调 IPC", async () => {
+    const { mod, render, setInvokeHandler } = await harnessPromise;
+    try {
+      // 模拟非 macOS 后端即便返回 1，前端在非 permissionRequired 状态下也不得发起请求或误报已授予
+      setInvokeHandler(() => Promise.resolve(1));
+      const nonPermissionStates = ["listenerUnavailable", "secureInput", "notReported", "notSupported", "ready"];
+      for (const globalStopState of nonPermissionStates) {
+        const st = makeStatus({
+          globalStopReady: globalStopState === "ready",
+          globalStopState,
+          canEnable: globalStopState === "ready",
+          enableRefusal: globalStopState === "ready" ? null : "globalStopUnavailable",
+        });
+        for (const lang of ["zh", "en"]) {
+          const view = render(mod.PermissionsPage, { status: st, derived: mod.derive(st) }, lang);
+          const reqBtn = view.byTestId.get("request-listen-access");
+          assert.ok(reqBtn, `${globalStopState} 下应渲染请求输入监控权限按钮`);
+          assert.equal(reqBtn.props.disabled, true, `${globalStopState}/${lang} 下非缺权限态必须禁用请求按钮`);
+          await reqBtn.props.onClick?.();
+          assert.deepEqual(view.calls, [], `${globalStopState}/${lang} 下即使触发点击也不得调用 core_request_listen_access`);
+          if (lang === "en") {
+            assert.equal(mod.hasCJK(view.html), false, `PermissionsPage(${globalStopState}) 英文不得泄漏中文`);
+          }
+        }
+      }
+
+      // 仅 permissionRequired 允许点击并调用 core_request_listen_access
+      const missing = makeStatus({
+        globalStopReady: false,
+        globalStopState: "permissionRequired",
+        canEnable: false,
+        enableRefusal: "globalStopUnavailable",
+      });
+      const viewMissing = render(mod.PermissionsPage, { status: missing, derived: mod.derive(missing) }, "zh");
+      const reqBtn = viewMissing.byTestId.get("request-listen-access");
+      assert.equal(reqBtn?.props.disabled, false, "permissionRequired 时请求按钮必须保持可用");
+      await reqBtn.props.onClick();
+      assert.deepEqual(viewMissing.calls, [{ command: "core_request_listen_access", args: undefined }]);
+    } finally {
+      setInvokeHandler(null);
+    }
   });
 }
