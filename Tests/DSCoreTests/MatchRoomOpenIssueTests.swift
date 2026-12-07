@@ -644,17 +644,20 @@ func matchRoomTransportStopCutsStuckWriterTests() {
     // 一条连接的写线程正卡在一次发送里（成员停读、缓冲已满），不关对端，直接 stop()。
     // stop() 一开始就把运行标志放倒了，周期线程随即退出，再没有人去切断这条排空中的连接。
     // 旧写法只看 connections：这条连接刚被 closeRoom() 挪进了 draining，谁也没接管。stop() 白等满三秒才返回，
-    // 写线程与描述符都还留着，要到十秒的发送超时才自己收尾。
+    // 写线程与描述符都还留着，要到发送超时才自己收尾。
     var limits = MatchRoomTransportLimits()
     limits.sendQueueFrames = 400_000
     limits.sendQueueBytes = 268_435_456
     limits.sendStallTimeout = 60        // 这里只看 stop()
-    guard let scene = roomWireSlowPeerScene(seed: 0x5700_5700, limits: limits, sendTimeoutMs: 10_000) else { return }
+    guard let scene = roomWireSlowPeerScene(seed: 0x5700_5700, limits: limits, sendTimeoutMs: 60_000) else { return }
     let host = scene.host
     let events = scene.events
     let before = roomWireOpenDescriptors()
     defer { scene.stalled.close(); host.stop() }
-    _ = roomWireToggleReady(host, count: 40_000)
+    // 出到 20 万帧：每帧 137 字节，一共约 27 MB。写线程卡不卡在发送上，取决于内核缓冲能吞多少，而 Windows 的回环缓冲
+    // 会变：CI 的 runner 上同一个布景连做四轮，写线程分别累计发出 4.0、4.9、4.3、5.6 MB 才卡住（2026-12-07 实测）。
+    // 原先出的 4 万帧是 5.5 MB，正好卡在边上，有过一次全被吞下、写线程没卡住的事。发送超时给到 60 秒，这里只看 stop()。
+    _ = roomWireToggleReady(host, count: 200_000)
     check(host.resources.liveThreads > 2, "precondition: the stalled member still has its own writer thread (\(host.resources))")
     let started = Date()
     host.stop()
@@ -665,13 +668,15 @@ func matchRoomTransportStopCutsStuckWriterTests() {
     // 的同一毫秒以 10053 返回（2026-12-07 在 runner 上实测）；Windows 11 build 26300 上叫不醒，写线程要到发送超时才回
     //（2026-12-06 在虚拟机里实测）。两种结果都对，下面都认：叫醒了，stop() 在排空上限附近返回、资源放净；
     // 没叫醒，等满线程上限后如实上报，写线程随后自己收尾。
-    check(taken < 4.5, "either way stop() returns well before the 10000 ms send timeout (took \(taken)s)")
+    check(taken < 4.5, "either way stop() returns well before the 60000 ms send timeout (took \(taken)s)")
     check(lingered || host.resources.isIdle,
           "when it reports no lingering thread, the writer and its socket are gone by the time stop() returns "
           + "(lingered \(lingered), \(host.resources))")
     check(lingered || taken < 1.5,
           "and then stop() returned at the drain bound, not after its three-second thread timeout (took \(taken)s)")
-    check(roomWireWaitIdle(host.resources, timeout: 1 + 10), "the stuck writer is gone in the end (\(host.resources))")
+    // 对端一关，卡着的写线程在哪个 Windows 版本上都立刻返回
+    scene.stalled.close()
+    check(roomWireWaitIdle(host.resources, timeout: 6), "the stuck writer is gone in the end (\(host.resources))")
     #else
     check(taken < 1.5,
           "stop() cuts the stuck writer at the drain bound and returns long before its three-second wait is over (took \(taken)s)")
@@ -766,10 +771,12 @@ func matchRoomTransportStallTimeoutFollowsClockTests() {
     limits.sendQueueFrames = 400_000
     limits.sendQueueBytes = 268_435_456
     limits.sendStallTimeout = 30
-    guard let scene = roomWireSlowPeerScene(seed: 0xC10C_5A11, limits: limits, sendTimeoutMs: 5000, clock: clock,
+    guard let scene = roomWireSlowPeerScene(seed: 0xC10C_5A11, limits: limits, sendTimeoutMs: 60_000, clock: clock,
                                             timings: roomIssueJumpTimings) else { return }
     defer { scene.stalled.close(); scene.host.stop() }
-    _ = roomWireToggleReady(scene.host, count: 40_000)
+    // 出到 20 万帧（约 27 MB），写线程才一定卡在发送上、队列里才留得下帧：原先的 4 万帧卡在 Windows 回环缓冲的边上
+    //（见 matchRoomTransportStopCutsStuckWriter）。发送超时给到 60 秒，这里只看排队时限。
+    _ = roomWireToggleReady(scene.host, count: 200_000)
     // 时钟没走：最早的那帧在队列里才等了 0 秒。墙上时间过去半秒也不该断。
     Thread.sleep(forTimeInterval: 0.5)
     check(roomWireCloses(scene.events, of: scene.stalled).isEmpty,
@@ -789,10 +796,11 @@ func matchRoomTransportDrainDeadlineFollowsClockTests() {
     limits.sendQueueFrames = 400_000
     limits.sendQueueBytes = 268_435_456
     limits.sendStallTimeout = 60
-    guard let scene = roomWireSlowPeerScene(seed: 0xD2A1_C10C, limits: limits, sendTimeoutMs: 10_000, clock: clock,
+    guard let scene = roomWireSlowPeerScene(seed: 0xD2A1_C10C, limits: limits, sendTimeoutMs: 60_000, clock: clock,
                                             timings: roomIssueJumpTimings) else { return }
     defer { scene.stalled.close(); scene.host.stop() }
-    _ = roomWireToggleReady(scene.host, count: 40_000)
+    // 出到 20 万帧，写线程才一定卡在发送上（原因见 matchRoomTransportStopCutsStuckWriter）；发送超时给到 60 秒。
+    _ = roomWireToggleReady(scene.host, count: 200_000)
     scene.host.closeRoom()
     check(roomWireCloses(scene.events, of: scene.stalled) == [.roomClosed],
           "a stalled member is closed as part of the room closure (got \(roomWireCloses(scene.events, of: scene.stalled)))")
