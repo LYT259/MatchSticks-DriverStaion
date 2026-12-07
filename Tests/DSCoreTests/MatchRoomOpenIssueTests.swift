@@ -1,0 +1,1139 @@
+import Foundation
+import DSCore
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif canImport(WinSDK)
+import WinSDK
+#endif
+
+// MARK: - 联机练习房间传输层：四个公开 Issue 的回归（#153 / #155 / #156 / #151）
+//
+// 真实回环套接字加真实线程，端口 0，可以与本机其他测试同时跑。要「卡住」的场景一律用停读的对端把两头的内核缓冲顶满，
+// 这一点在断言里单独核对。四条都是先在没修的代码上红过、再修到绿的；红日志留在 verification-artifacts 里。
+//
+// #153 成员端先 send 再交付安全输出：send 可能堵到发送超时，失能之类的输出不能排在它后面。
+// #155 房主 stop() 漏掉排空中的连接；排空到期只看队列里还剩不剩帧。
+// #156 出站队列的时限与成员端的读取时长按墙上时间算，换成注入的单调时钟。
+// #151 时钟滤波每收一帧都要把整个窗口扫一遍找最小值，换成单调双端队列。
+
+// MARK: 夹具
+
+/// 带时间戳的输出记录：量「调用到送达」用了多久。传输层的回调在后台线程上发出来。
+final class RoomTimedOutputs: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [(at: Date, outputs: [MatchRoomOutput])] = []
+
+    func append(_ outputs: [MatchRoomOutput]) {
+        lock.lock()
+        stored.append((Date(), outputs))
+        lock.unlock()
+    }
+
+    var all: [(at: Date, outputs: [MatchRoomOutput])] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+
+    /// 第一次交付这类安全输出的时刻；还没送到为 nil。
+    func firstDelivery(of reason: MatchRoomSafetyReason) -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        for entry in stored {
+            for output in entry.outputs {
+                if case .disableAndAbort(let found, _) = output, found == reason { return entry.at }
+            }
+        }
+        return nil
+    }
+}
+
+/// 带时间戳的观测日志：事件之间的先后要看得出间隔的时候用。
+final class RoomTimedLog<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private let origin = Date()
+    private var stored: [(at: TimeInterval, value: Value)] = []
+
+    func append(_ value: Value) {
+        lock.lock()
+        stored.append((Date().timeIntervalSince(origin), value))
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock()
+        stored.removeAll()
+        lock.unlock()
+    }
+
+    /// 每条 events 依次离日志建立多久（毫秒）。
+    var all: [(ms: Int, value: Value)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored.map { (Int($0.at * 1000), $0.value) }
+    }
+}
+
+/// 一次后台调用的起止时刻。
+final class RoomCallTimes: @unchecked Sendable {
+    private let lock = NSLock()
+    private var startedAt: Date?
+    private var finishedAt: Date?
+
+    var started: Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return startedAt
+    }
+
+    var finished: Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return finishedAt
+    }
+
+    func begin() {
+        lock.lock()
+        startedAt = Date()
+        lock.unlock()
+    }
+
+    func end() {
+        lock.lock()
+        finishedAt = Date()
+        lock.unlock()
+    }
+
+    /// 等这次调用结束，返回它一共花了多久；超时为 nil。
+    func duration(timeout: TimeInterval) -> TimeInterval? {
+        let done = roomWireWait(timeout) { [self] in finished != nil }
+        guard done, let from = startedAt, let to = finishedAt else { return nil }
+        return to.timeIntervalSince(from)
+    }
+}
+
+private func roomIssueSeconds(_ value: TimeInterval?) -> String {
+    value.map { String(format: "%.3fs", $0) } ?? "never"
+}
+
+private func roomIssueMilliseconds(_ value: TimeInterval) -> String {
+    String(format: "%.2f", value * 1000)
+}
+
+private func roomIssueIsLingering(_ event: MatchRoomTransportEvent) -> Bool {
+    if case .threadsLingered = event { return true }
+    return false
+}
+
+/// 手动时钟：平时停在一个值上；开了跳步之后每读一次走 `step` 秒。线程安全，可以交给带后台线程的传输层。
+final class RoomSteppingClock: MatchRoomClock, @unchecked Sendable {
+    private let lock = NSLock()
+    private var base: TimeInterval
+    private var step: TimeInterval = 0
+
+    init(_ base: TimeInterval) {
+        self.base = base
+    }
+
+    func now() -> TimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        base += step
+        return base
+    }
+
+    func set(_ time: TimeInterval, step: TimeInterval = 0) {
+        lock.lock()
+        base = time
+        self.step = step
+        lock.unlock()
+    }
+}
+
+/// 脚本房主：拿纯核心状态机当房主，正常应答成员的命令，此外不出帧。时钟由调用方给。
+/// 可以叫停读取：之后成员发来的字节全堵在两头的内核缓冲里（收下的连接接收缓冲压到了最小）。
+/// 也可以往这条连接上不停地灌最近的一份快照。
+final class RoomScriptHost: @unchecked Sendable {
+    private let fd: Int32
+    private let condition = NSCondition()
+    private let writeLock = NSLock()
+    private let clock: any MatchRoomClock
+    private var running = true
+    private var finished = false
+    private var closed = false
+    private var reading = true
+    private var flooding = false
+    private var room: MatchRoomHost
+    private var member: MatchRoomMemberID?
+    private var snapshotFrame = Data()
+    private var client: Int32?
+    private(set) var endpoint: MatchRoomTransportEndpoint?
+
+    init?(seed: UInt64, timings: MatchRoomTimings, clock: any MatchRoomClock) {
+        let fd = SocketCompat.tcpSocket()
+        guard fd >= 0 else { return nil }
+        SocketCompat.setReuseAddress(fd)
+        // 接收缓冲在监听套接字上就压到最小：连接收下之后再改不起作用（接收窗口在建连时已经定下），
+        // 而这里要的正是「叫停读取之后，成员发来的帧很快把两头的内核缓冲顶满」。
+        _ = roomWireShrinkReceiveBuffer(fd)
+        var local = SocketCompat.loopbackAddress(port: 0)
+        guard SocketCompat.bindSocket(fd, &local) == 0, SocketCompat.listenSocket(fd, backlog: 4) == 0 else {
+            SocketCompat.closeSocket(fd)
+            return nil
+        }
+        guard var named = SocketCompat.localAddress(fd) else {
+            SocketCompat.closeSocket(fd)
+            return nil
+        }
+        endpoint = MatchRoomTransportEndpoint(host: SocketCompat.ipString(of: &named), port: SocketCompat.port(of: named))
+        self.fd = fd
+        self.clock = clock
+        var opened = MatchRoomHost(random: roomWireRandom(seed), clock: clock, timings: timings)
+        opened.createRoom(name: "DS S")
+        // 自动、过渡、手动各 1 秒：整局 = 1 秒提前量 + 3 秒
+        opened.setDuration(1, for: .auto, at: 0)
+        opened.setDuration(1, for: .transition, at: 0)
+        opened.setDuration(1, for: .teleop, at: 0)
+        room = opened
+        let thread = Thread { [self] in loop() }
+        thread.name = "MatchSticksTests.RoomScriptHost"
+        thread.start()
+    }
+
+    var roomCode: MatchRoomCode? {
+        condition.lock()
+        defer { condition.unlock() }
+        return room.roomCode
+    }
+
+    /// 在房主状态机上做一次本地操作，把它要发的帧写出去。
+    func hostCall(_ body: (inout MatchRoomHost, TimeInterval) -> [MatchRoomOutput]) {
+        condition.lock()
+        let frames = absorb(body(&room, clock.now()))
+        condition.unlock()
+        write(frames)
+    }
+
+    /// 从现在起不再读成员发来的字节。
+    func pauseReading() {
+        condition.lock()
+        reading = false
+        condition.unlock()
+    }
+
+    /// 房主这头把成员的连接掐掉（只 shutdown；描述符照旧由循环线程收尾）。
+    func closeClient() {
+        condition.lock()
+        reading = false
+        let peer = client
+        condition.unlock()
+        guard let peer else { return }
+        writeLock.lock()
+        SocketCompat.shutdownReadWrite(peer)
+        writeLock.unlock()
+    }
+
+    /// 不停地往这条连接上灌最近的一份快照，一块 64 KiB 地写，直到 stopFlooding()。
+    /// 写得比成员读得快，成员那头的接收缓冲始终是满的。
+    func startFlooding() {
+        condition.lock()
+        let frame = snapshotFrame
+        let joined = member != nil
+        flooding = true
+        condition.unlock()
+        guard joined, !frame.isEmpty else { return }
+        let thread = Thread { [self, frame] in flood(frame) }
+        thread.name = "MatchSticksTests.RoomScriptHostFlood"
+        thread.start()
+    }
+
+    func stopFlooding() {
+        condition.lock()
+        flooding = false
+        condition.unlock()
+    }
+
+    func stop() {
+        condition.lock()
+        running = false
+        flooding = false
+        condition.unlock()
+        // 灌帧的那次写最多卡满发送超时（五秒），循环线程要等它回来才关连接
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline {
+            condition.lock()
+            let done = finished
+            condition.unlock()
+            if done { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        condition.lock()
+        let closeNow = !closed && finished
+        closed = true
+        condition.unlock()
+        if closeNow { SocketCompat.closeSocket(fd) }
+    }
+
+    private func flood(_ frame: Data) {
+        var block = Data(capacity: 65_536)
+        while block.count + frame.count <= 65_536 { block.append(frame) }
+        while true {
+            condition.lock()
+            let live = running && flooding
+            condition.unlock()
+            guard live else { return }
+            writeData(block)
+        }
+    }
+
+    /// 调用方持 condition。把状态机要发的帧编出来，记住最近一份快照，并在成员入房时记下它的身份。
+    private func absorb(_ outputs: [MatchRoomOutput]) -> [Data] {
+        var frames: [Data] = []
+        for output in outputs {
+            guard case .transmit(.event(let event)) = output, let frame = try? MatchRoomFrame.encode(.event(event)) else { continue }
+            if case .joined(_, let memberID, _, _, _) = event { member = memberID }
+            if case .snapshot = event { snapshotFrame = frame }
+            frames.append(frame)
+        }
+        return frames
+    }
+
+    private func write(_ frames: [Data]) {
+        guard !frames.isEmpty else { return }
+        var data = Data()
+        for frame in frames { data.append(frame) }
+        writeData(data)
+    }
+
+    /// 写是阻塞的（带发送超时）：回环上写得比成员读得快时内核会顶住，帧不会丢。
+    private func writeData(_ data: Data) {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        condition.lock()
+        let peer = client
+        condition.unlock()
+        guard let peer else { return }
+        _ = SocketCompat.sendAll(peer, data)
+    }
+
+    private func loop() {
+        while true {
+            condition.lock()
+            let active = running
+            condition.unlock()
+            guard active else { break }
+            guard SocketCompat.waitReadable(fd, timeoutMs: 50) else { continue }
+            let accepted = SocketCompat.acceptSocket(fd)
+            guard accepted >= 0 else { continue }
+            serve(accepted)
+            // 可能还有人在这条连接上写着（灌帧的线程）：等它回来了再关，这个描述符号不会被别人接手
+            writeLock.lock()
+            SocketCompat.shutdownReadWrite(accepted)
+            SocketCompat.closeSocket(accepted)
+            writeLock.unlock()
+        }
+        condition.lock()
+        finished = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// 一条连接：读到命令就交给状态机应答；叫停读取之后一个字节也不读。
+    private func serve(_ peer: Int32) {
+        _ = SocketCompat.setBlocking(peer)
+        _ = SocketCompat.setReceiveTimeout(peer, seconds: 0, microseconds: 20_000)
+        _ = SocketCompat.setSendTimeout(peer, seconds: 5, microseconds: 0)
+        _ = roomWireShrinkReceiveBuffer(peer)
+        condition.lock()
+        client = peer
+        condition.unlock()
+        var stream = MatchRoomFrameStream()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            condition.lock()
+            let active = running
+            let reading = self.reading
+            condition.unlock()
+            guard active else { return }
+            guard reading else {
+                Thread.sleep(forTimeInterval: 0.002)
+                continue
+            }
+            let count = SocketCompat.receive(peer, &buffer, buffer.count)
+            if count == 0 { return }
+            if count < 0 {
+                let code = SocketCompat.lastError
+                guard SocketCompat.wouldBlock(code) || code == SocketCompat.eintr else { return }
+                continue
+            }
+            for step in stream.feed(Array(buffer[0 ..< count])) {
+                guard case .frame(let data) = step, case .success(.command(let command)) = MatchRoomFrame.decode(data) else { continue }
+                condition.lock()
+                let sender = member.map { MatchRoomSender.member($0) } ?? .unassociated
+                let frames = absorb(room.receive(command, from: sender, at: nil))
+                condition.unlock()
+                write(frames)
+            }
+        }
+    }
+}
+
+/// 在后台线程上不停拨成员端的 Ready，直到叫停。成员端每一次都真的往房主写一帧；
+/// 发送一旦堵住，这个线程就卡在那一次调用里，这条链路的写锁也在它手里。
+final class RoomReadyPump: @unchecked Sendable {
+    private let lock = NSLock()
+    private var running = true
+    private var count = 0
+    private var callStarted: Date?
+    private var finished = false
+
+    func start(on transport: MatchRoomClientTransport) {
+        let thread = Thread { [self, transport] in
+            Thread.current.name = "MatchSticksTests.RoomReadyPump"
+            var ready = true
+            while step(on: transport, ready: ready) { ready.toggle() }
+            lock.lock()
+            finished = true
+            lock.unlock()
+        }
+        thread.name = "MatchSticksTests.RoomReadyPumpThread"
+        thread.start()
+    }
+
+    /// 拨一次。返回 false 表示该停了。
+    private func step(on transport: MatchRoomClientTransport, ready: Bool) -> Bool {
+        lock.lock()
+        let live = running
+        lock.unlock()
+        guard live else { return false }
+        let began = Date()
+        lock.lock()
+        callStarted = began
+        lock.unlock()
+        transport.setReady(ready)
+        lock.lock()
+        count += 1
+        callStarted = nil
+        lock.unlock()
+        return true
+    }
+
+    /// 当前这一次调用已经进行了多久；不在调用中为 0。
+    var currentCall: TimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        return callStarted.map { Date().timeIntervalSince($0) } ?? 0
+    }
+
+    /// 线程已经退出。自己记一个标志，不用 Thread.isFinished：Windows 上的运行器没跑过它。
+    var isFinished: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished
+    }
+
+    var toggles: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
+    func stop() {
+        lock.lock()
+        running = false
+        lock.unlock()
+    }
+
+    /// 等线程退出。要先调 stop()。
+    func waitFinished(timeout: TimeInterval) -> Bool {
+        roomWireWait(timeout) { [self] in isFinished }
+    }
+
+    /// 等到计数在原地停满 `quiet` 秒：发送已经堵住了。超时返回 false。
+    func waitStalled(quiet: TimeInterval, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        var last = toggles
+        var stillSince = Date()
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+            let seen = toggles
+            if seen != last {
+                last = seen
+                stillSince = Date()
+                continue
+            }
+            if Date().timeIntervalSince(stillSince) >= quiet { return true }
+        }
+        return false
+    }
+}
+
+/// 成员端链路线程上先后发生的事：收到的快照帧、测试打的标记、一次周期推进交出的输出。
+enum RoomTraceEntry: Equatable {
+    case snapshotFrame
+    case marker
+    case tickOutput
+}
+
+// MARK: - #153 安全输出先于发送
+
+/// #153 的布景：成员端在一局运行中的比赛里，房主已经停止读取，成员端这条链路的发送缓冲已经被顶满——
+/// 拨 Ready 的后台线程卡在一次 send 里（要等发送超时才回来），握着这条链路的写锁。
+/// 发送超时给到 1500 毫秒：下面几条断言要看的都是远早于它的事。
+private func roomIssueBlockedSendScene(seed: UInt64, output: RoomTimedOutputs)
+    -> (host: RoomScriptHost, member: MatchRoomClientTransport, pump: RoomReadyPump)? {
+    let timings = MatchRoomTimings(heartbeatInterval: 5, armingInterval: 0.5, memberTimeout: 8, hostTimeout: 9,
+                                   roomLostTimeout: 20, reservationRetention: 15, startLead: 1, joinTimeout: 6)
+    guard let host = RoomScriptHost(seed: seed, timings: timings, clock: MatchRoomSystemClock()),
+          let endpoint = host.endpoint, let code = host.roomCode else {
+        check(false, "the scripted host starts")
+        return nil
+    }
+    var configuration = MatchRoomClientTransport.Configuration.default(endpoint: endpoint, timings: timings, binding: .loopback)
+    configuration.tickInterval = 0.05
+    configuration.reconnectInterval = 0.2
+    configuration.limits.sendTimeoutMs = 1500
+    let member = MatchRoomClientTransport(random: roomWireRandom(seed ^ 0x0B10C_5EED), timings: timings, configuration: configuration)
+    let linkEvents = RoomTimedLog<MatchRoomTransportEvent>()
+    member.onOutput = { [output] in output.append($0) }
+    member.onEvent = { [linkEvents] in linkEvents.append($0) }
+    func dismantle() {
+        host.stop()
+        member.stop()
+    }
+    _ = try? member.start()
+    member.join(code: code, name: "DS B")
+    let joined = roomWireWait(4) { member.memberID != nil }
+    member.setReady(true)
+    host.hostCall { room, now in room.setReady(true, at: now) }
+    let ready = joined && roomWireWait(4) { member.snapshot?.members.allSatisfy(\.isReady) == true }
+    host.hostCall { room, now in room.startMatch(at: now) }
+    let running = ready && roomWireWait(2 + timings.startLead) { member.currentPhase != nil }
+    guard running else {
+        check(false, "precondition: the member joins, gets both sides Ready and enters the running match")
+        dismantle()
+        return nil
+    }
+    host.pauseReading()
+    let pump = RoomReadyPump()
+    pump.start(on: member)
+    let stuck = pump.waitStalled(quiet: 0.2, timeout: 20)
+    let inside = pump.currentCall
+    guard stuck, inside >= 0.2, !pump.isFinished else {
+        check(false, "precondition: with its host no longer reading, a member that keeps sending ends up blocked inside one send "
+              + "(\(pump.toggles) toggles, inside one call for \(roomIssueSeconds(inside)); stage \(member.stage), link \(member.linkState), "
+              + "events \(linkEvents.all.map { "\($0.ms)ms: \($0.value)" }))")
+        pump.stop()
+        dismantle()
+        return nil
+    }
+    return (host, member, pump)
+}
+
+func matchRoomTransportSafetyBeforeSendLeaveTests() {
+    // 比赛进行中主动离房：失能并中止这一局要先交出去，离房命令才写套接字。
+    // 旧写法先 flush 再交付：这一写要等别人那一次堵着的 send 超时才拿得到写锁，失能输出跟着晚一个发送超时。
+    let delivered = RoomTimedOutputs()
+    guard let scene = roomIssueBlockedSendScene(seed: 0x1E7A_0001, output: delivered) else { return }
+    let host = scene.host
+    let member = scene.member
+    let pump = scene.pump
+    defer { pump.stop(); host.stop(); member.stop() }
+    let call = RoomCallTimes()
+    let thread = Thread {
+        call.begin()
+        member.leave()
+        call.end()
+    }
+    thread.start()
+    var latency: TimeInterval?
+    let deadline = Date().addingTimeInterval(4)
+    while Date() < deadline, latency == nil {
+        if let at = delivered.firstDelivery(of: .leftRoom), let began = call.started {
+            latency = at.timeIntervalSince(began)
+        } else {
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+    }
+    // 调用本身可以慢：离房命令那一写要等写锁。输出先送到才是这里要验的。
+    pump.stop()
+    let waited = call.duration(timeout: 6)
+    check(waited != nil, "leave() does return (after \(roomIssueSeconds(waited)))")
+    check(latency.map { $0 < 0.2 } == true,
+          "leave() hands disableAndAbort(.leftRoom) to the upper layer at once, long before the 1500 ms send timeout "
+          + "(delivered after \(roomIssueSeconds(latency)); leave() itself returned after \(roomIssueSeconds(waited)))")
+    // 那一局是以失能收的尾，房间里不再有本机
+    check(roomWireWait(4) { member.stage == .entry }, "the member ends up back at the entry (stage \(member.stage))")
+}
+
+func matchRoomTransportSafetyBeforeSendRoomClosedTests() {
+    // 房主关房。链路线程读到 roomClosed 就该把失能交出去；它自己的 flush 同样排在后面，而且拿不到写锁就不等。
+    // 布景再垫一个线程：它在拨 Ready 的线程之后又排上一帧，随即也卡在那把写锁上——此后成员端的出站队列不空，
+    // 链路线程只要去等那把锁就再也读不到关房帧。未修的代码上关房的失能输出因此整段送不出去，成员端最后等来的是「房主失联」。
+    let delivered = RoomTimedOutputs()
+    guard let scene = roomIssueBlockedSendScene(seed: 0x1E7A_0002, output: delivered) else { return }
+    let host = scene.host
+    let member = scene.member
+    let pump = scene.pump
+    defer { pump.stop(); host.stop(); member.stop() }
+    let queued = RoomCallTimes()
+    let third = Thread {
+        queued.begin()
+        member.setReady(false)
+        queued.end()
+    }
+    third.start()
+    let began = roomWireWait(4) { queued.started != nil }
+    Thread.sleep(forTimeInterval: 0.05)
+    let closedAt = Date()
+    host.hostCall { room, now in room.closeRoom(at: now) }
+    var latency: TimeInterval?
+    let deadline = Date().addingTimeInterval(4)
+    while Date() < deadline, latency == nil {
+        if let at = delivered.firstDelivery(of: .roomClosed) {
+            latency = at.timeIntervalSince(closedAt)
+        } else {
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+    }
+    pump.stop()
+    let thirdWaited = queued.duration(timeout: 6)
+    let pumpDone = pump.waitFinished(timeout: 6)
+    check(began && thirdWaited != nil && pumpDone, "the third caller's setReady and the stuck toggle both do return")
+    check(latency.map { $0 < 0.2 } == true,
+          "a roomClosed frame hands disableAndAbort(.roomClosed) to the upper layer at once, long before the 1500 ms send timeout "
+          + "(delivered after \(roomIssueSeconds(latency)))")
+}
+
+func matchRoomTransportSafetyBeforeSendLinkLostTests() {
+    // 房主把连接掐了。链路线程读到 EOF，按房主失联处理：失能要先交出去，再去给这条链路的描述符收尾——
+    // 收尾要等还卡在它上面的那一次 send 回来，Windows 上那是一直等到发送超时（上限半秒）。
+    // macOS / Linux 上 shutdown 叫得醒卡着的 send，两种次序在这里看不出快慢：这一条修前修后都绿，红只在 Windows 上有。
+    let delivered = RoomTimedOutputs()
+    guard let scene = roomIssueBlockedSendScene(seed: 0x1E7A_0003, output: delivered) else { return }
+    let host = scene.host
+    let member = scene.member
+    let pump = scene.pump
+    defer { pump.stop(); host.stop(); member.stop() }
+    let closedAt = Date()
+    host.closeClient()
+    var latency: TimeInterval?
+    let deadline = Date().addingTimeInterval(4)
+    while Date() < deadline, latency == nil {
+        if let at = delivered.firstDelivery(of: .hostLost) {
+            latency = at.timeIntervalSince(closedAt)
+        } else {
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+    }
+    pump.stop()
+    check(pump.waitFinished(timeout: 6), "the stuck toggle does return once the host has hung up")
+    check(latency.map { $0 < 0.2 } == true,
+          "the peer hanging up hands disableAndAbort(.hostLost) to the upper layer at once, before the link's socket is drained "
+          + "(delivered after \(roomIssueSeconds(latency)))")
+}
+
+// MARK: - #155 房主 stop() 接管排空中的连接；排空到期不看队列
+
+func matchRoomTransportStopCutsStuckWriterTests() {
+    // 一条连接的写线程正卡在一次发送里（成员停读、缓冲已满），不关对端，直接 stop()。
+    // stop() 一开始就把运行标志放倒了，周期线程随即退出，再没有人去切断这条排空中的连接。
+    // 旧写法只看 connections：这条连接刚被 closeRoom() 挪进了 draining，谁也没接管。stop() 白等满三秒才返回，
+    // 写线程与描述符都还留着，要到十秒的发送超时才自己收尾。
+    var limits = MatchRoomTransportLimits()
+    limits.sendQueueFrames = 400_000
+    limits.sendQueueBytes = 268_435_456
+    limits.sendStallTimeout = 60        // 这里只看 stop()
+    guard let scene = roomWireSlowPeerScene(seed: 0x5700_5700, limits: limits, sendTimeoutMs: 10_000) else { return }
+    let host = scene.host
+    let events = scene.events
+    let before = roomWireOpenDescriptors()
+    defer { scene.stalled.close(); host.stop() }
+    _ = roomWireToggleReady(host, count: 40_000)
+    check(host.resources.liveThreads > 2, "precondition: the stalled member still has its own writer thread (\(host.resources))")
+    let started = Date()
+    host.stop()
+    let taken = Date().timeIntervalSince(started)
+    let lingered = events.all.contains(where: roomIssueIsLingering)
+    #if os(Windows)
+    // Windows 上 shutdown 叫不醒卡在发送上的写线程（2026-12-06 实测）：stop() 等不到它，照实上报；写线程到发送超时才自己收尾。
+    check(lingered, "stop() reports that the writer it cannot wake is still there (got \(events.all))")
+    check(roomWireWaitIdle(host.resources, timeout: 1 + 10), "the stuck writer does finish on its own (\(host.resources))")
+    #else
+    check(taken < 1.5,
+          "stop() cuts the stuck writer at the drain bound and returns long before its three-second wait is over (took \(taken)s)")
+    check(host.resources.isIdle, "by the time stop() returns the writer is gone and its socket is retired (\(host.resources))")
+    check(!lingered, "nothing lingers on this platform, so stop() reports none (got \(events.all))")
+    #endif
+    if let before, let after = roomWireOpenDescriptors() {
+        check(after <= before, "no descriptor is left behind (before \(before), after \(after))")
+    }
+}
+
+func matchRoomTransportStopReportsLingeringThreadTests() {
+    // 周期线程一次睡五秒。stop() 把运行标志放倒之后叫不醒它，等三秒等不到：这时要如实上报，
+    // 而不是把 waitAll 的返回值扔掉。三端都稳定：它睡多久与平台无关。
+    let timings = MatchRoomTimings(heartbeatInterval: 6, armingInterval: 0.5, memberTimeout: 10, hostTimeout: 9,
+                                   roomLostTimeout: 20, reservationRetention: 15, startLead: 1, joinTimeout: 7)
+    let configuration = MatchRoomHostTransport.Configuration(binding: .loopback, port: 0, tickInterval: 5,
+                                                             limits: MatchRoomTransportLimits())
+    let host = MatchRoomHostTransport(random: roomWireRandom(0x11E6_EDED), clock: MatchRoomSystemClock(), timings: timings,
+                                      configuration: configuration)
+    let events = RoomLog<MatchRoomTransportEvent>()
+    host.onEvent = { [events] in events.append($0) }
+    guard (try? host.start()) != nil else {
+        check(false, "the slow host starts")
+        return
+    }
+    // 等周期线程真的睡进它那五秒里再停：紧跟着 start() 就停的话，它第一眼看到的运行标志已经倒了，直接退出，什么也验不到
+    check(roomWireWait(4) { host.resources.liveThreads == 2 }, "both background threads are up (\(host.resources))")
+    Thread.sleep(forTimeInterval: 0.3)
+    let started = Date()
+    host.stop()
+    let taken = Date().timeIntervalSince(started)
+    check(taken >= 2.5, "stop() waits the full thread timeout before it gives up on the sleeper (took \(taken)s)")
+    check(events.all.contains(where: roomIssueIsLingering), "and it reports that the thread is still there (got \(events.all))")
+    check(roomWireWaitIdle(host.resources, timeout: 8), "the sleeper wakes up and leaves on its own (\(host.resources))")
+}
+
+func matchRoomTransportDrainBoundWithEmptyQueueTests() {
+    // 排空到点时，写线程可能已经把队列抽空：它手里那一批（含 roomClosed）正卡在发送上。
+    // 旧写法只看「队列里还有没有帧」：队列空着就永远不判到期，这条连接要等到十秒的发送超时才断。
+    var limits = MatchRoomTransportLimits()
+    limits.sendQueueFrames = 400_000
+    limits.sendQueueBytes = 268_435_456
+    limits.sendStallTimeout = 60        // 这里只看关房时的排空上限
+    guard let scene = roomWireSlowPeerScene(seed: 0xD2A1_B00C, limits: limits, sendTimeoutMs: 10_000) else { return }
+    defer { scene.stalled.close(); scene.host.stop() }
+    // 怎么把「队列已空、写线程卡在最后一批」做实：出帧分两轮各两万帧（快照帧 137 字节，一轮约 2.7 MB），
+    // 关房，然后让对端按帧数读到「只剩最后一万五千帧」。
+    // 第一轮远多于两头内核缓冲能吞下的量（这台 Mac 上实测约 0.65 MB，合五千帧上下），出完写线程一定卡住了，
+    // 它手里那一批至多到第一轮的末尾。关房之后所有帧都在队列里排定了；对端读到两万五千帧时，那一批早已发完，
+    // 写线程随后抽走的一定是全部剩余。此后队列是空的，而它手里还有一万五千帧（约 2 MB，是缓冲上限的三倍多），必然还卡着。
+    let firstRound = 20_000
+    let secondRound = 20_000
+    let leftBehind = 15_000
+    _ = roomWireToggleReady(scene.host, count: firstRound)
+    _ = roomWireToggleReady(scene.host, count: secondRound)
+    let started = Date()
+    scene.host.closeRoom()
+    check(roomWireCloses(scene.events, of: scene.stalled) == [.roomClosed],
+          "a stalled member is closed as part of the room closure (got \(roomWireCloses(scene.events, of: scene.stalled)))")
+    let consumed = scene.stalled.readFrames(firstRound + secondRound - leftBehind)
+    let readTook = Date().timeIntervalSince(started)
+    let alive = scene.host.resources.liveThreads > 2
+    // 读得够快（排空到点之前读完了）才谈得上下面那条规则；慢机器上读不完，写线程已经被周期线程按「队列不空」切断，这条就只验有界。
+    // 读到的帧数比目标只多不少：出帧之前流里本来就排着一些快照，解码器也是整块整块地数
+    if alive {
+        check(consumed >= firstRound + secondRound - leftBehind && consumed <= firstRound + secondRound - leftBehind + 2000,
+              "precondition: the peer reads up to about the last \(leftBehind) frames before the drain bound (\(consumed) frames in \(readTook)s)")
+        check(roomWireCloses(scene.events, of: scene.stalled) == [.roomClosed],
+              "precondition: the connection is still draining, not cut yet")
+    }
+    // 队列已经空了，但连接还在排空名单里、写线程还没收尾：排空到点一样要断。
+    // Windows 上 shutdown 不打断阻塞的 send，写线程要到发送超时才返回；那一端只断言有界。
+    let gaveUp = roomWireWait(1 + 10, until: { [host = scene.host] in host.resources.liveThreads <= 2 })
+    let took = Date().timeIntervalSince(started)
+    check(gaveUp, "the stalled member's writer thread gives up although its queue is empty (\(scene.host.resources))")
+    #if !os(Windows)
+    check(took < 2, "it gives up at the drain bound, long before the 10000 ms send timeout (took \(took)s)")
+    #endif
+}
+
+// MARK: - #156 出站队列与读取时长按单调时钟
+
+/// 时钟一会儿要往前跳三十多秒：成员超时得长于它，不然「成员超时」抢在要验的那条规则前面。
+private let roomIssueJumpTimings = MatchRoomTimings(heartbeatInterval: 30, armingInterval: 0.5, memberTimeout: 400, hostTimeout: 500,
+                                                    roomLostTimeout: 1000, reservationRetention: 10_000, startLead: 1, joinTimeout: 40)
+
+func matchRoomTransportStallTimeoutFollowsClockTests() {
+    // 房主端注入一个停着不走的手动时钟。排队时限必须跟着它走，不看墙上时间。
+    let clock = RoomSteppingClock(1000)
+    var limits = MatchRoomTransportLimits()
+    limits.sendQueueFrames = 400_000
+    limits.sendQueueBytes = 268_435_456
+    limits.sendStallTimeout = 30
+    guard let scene = roomWireSlowPeerScene(seed: 0xC10C_5A11, limits: limits, sendTimeoutMs: 5000, clock: clock,
+                                            timings: roomIssueJumpTimings) else { return }
+    defer { scene.stalled.close(); scene.host.stop() }
+    _ = roomWireToggleReady(scene.host, count: 40_000)
+    // 时钟没走：最早的那帧在队列里才等了 0 秒。墙上时间过去半秒也不该断。
+    Thread.sleep(forTimeInterval: 0.5)
+    check(roomWireCloses(scene.events, of: scene.stalled).isEmpty,
+          "while the injected clock stands still nothing counts as stale, however much wall time passes")
+    // 时钟一跳过排队时限：下一拍就按「排队超时」断开，不用再等三十秒的真实时间。
+    clock.set(1031)
+    let stalled = roomWireWait(1, until: { roomWireCloses(scene.events, of: scene.stalled).first != nil })
+    check(stalled, "once the injected clock passes the stall timeout the connection is dropped at the next tick")
+    check(roomWireCloses(scene.events, of: scene.stalled).first == .sendStalled,
+          "and it is closed for the stall timeout (got \(roomWireCloses(scene.events, of: scene.stalled)))")
+}
+
+func matchRoomTransportDrainDeadlineFollowsClockTests() {
+    // 同一个停着的手动时钟，关房之后的排空时限。
+    let clock = RoomSteppingClock(1000)
+    var limits = MatchRoomTransportLimits()
+    limits.sendQueueFrames = 400_000
+    limits.sendQueueBytes = 268_435_456
+    limits.sendStallTimeout = 60
+    guard let scene = roomWireSlowPeerScene(seed: 0xD2A1_C10C, limits: limits, sendTimeoutMs: 10_000, clock: clock,
+                                            timings: roomIssueJumpTimings) else { return }
+    defer { scene.stalled.close(); scene.host.stop() }
+    _ = roomWireToggleReady(scene.host, count: 40_000)
+    scene.host.closeRoom()
+    check(roomWireCloses(scene.events, of: scene.stalled) == [.roomClosed],
+          "a stalled member is closed as part of the room closure (got \(roomWireCloses(scene.events, of: scene.stalled)))")
+    // 时钟不走，排空时限就没到：墙上时间过了 0.9 秒（远超 0.5 秒的排空上限），这条连接也不该被切断。
+    Thread.sleep(forTimeInterval: 0.9)
+    check(scene.host.resources.liveThreads > 2,
+          "while the injected clock stands still the drain bound never arrives, however much wall time passes (\(scene.host.resources))")
+    // 走到离期限还差 0.1 秒：还不该断。
+    clock.set(1000.4)
+    Thread.sleep(forTimeInterval: 0.3)
+    check(scene.host.resources.liveThreads > 2,
+          "nor does it arrive while the clock is still short of the bound (\(scene.host.resources))")
+    // 过了期限：下一拍就断。
+    clock.set(1000.6)
+    #if !os(Windows)
+    let cut = roomWireWait(1, until: { [host = scene.host] in host.resources.liveThreads <= 2 })
+    check(cut, "once the injected clock passes the drain bound the connection is cut at the next tick (\(scene.host.resources))")
+    #endif
+}
+
+func matchRoomTransportReadBudgetFollowsClockTests() {
+    // 成员端一次读取占用的时长有上限（10 毫秒与半个周期里小的那个）。旧写法按墙上时间算：
+    // 注入的时钟不走，读多久都算「没超」，周期推进就一直排不上。现在按注入的单调时钟算。
+    // 布景：房主与成员端共用一个手动时钟。时间参数给得很宽（房主超时 9 秒）：时钟一下跳过几秒，不会被当成房主失联。
+    // 开赛之后把时钟停在离结束还差 0.06 秒的地方，然后让时钟每读一次走 2 毫秒（一块读 4096 字节约 43 帧，一读就走 80 多毫秒）。
+    // 修好之后，读满一块就该回头做周期推进，「比赛到点」那一拍紧跟着头几十帧；按墙上时间算的话，
+    // 它要把灌进来的上千帧读完才轮得到。
+    let timings = MatchRoomTimings(heartbeatInterval: 5, armingInterval: 0.5, memberTimeout: 8, hostTimeout: 9,
+                                   roomLostTimeout: 20, reservationRetention: 15, startLead: 1, joinTimeout: 6)
+    let clock = RoomSteppingClock(1000)
+    guard let host = RoomScriptHost(seed: 0x4EA5_B00B, timings: timings, clock: clock),
+          let endpoint = host.endpoint, let code = host.roomCode else {
+        check(false, "the scripted host starts")
+        return
+    }
+    var configuration = MatchRoomClientTransport.Configuration.default(endpoint: endpoint, timings: timings, binding: .loopback)
+    configuration.tickInterval = 0.05
+    configuration.reconnectInterval = 0.2
+    let member = MatchRoomClientTransport(random: roomWireRandom(0xB00B_4EA5), clock: clock, timings: timings, configuration: configuration)
+    let trace = RoomLog<RoomTraceEntry>()
+    member.onHostEvent = { [trace] event in
+        if case .snapshot = event { trace.append(.snapshotFrame) }
+    }
+    member.onOutput = { [trace] outputs in
+        let local = outputs.contains { output -> Bool in
+            if case .local = output { return true }
+            return false
+        }
+        if local { trace.append(.tickOutput) }
+    }
+    defer { host.stopFlooding(); member.stop(); host.stop() }
+    _ = try? member.start()
+    member.join(code: code, name: "DS C")
+    let joined = roomWireWait(4) { member.memberID != nil }
+    member.setReady(true)
+    host.hostCall { room, now in room.setReady(true, at: now) }
+    let ready = joined && roomWireWait(4) { member.snapshot?.members.allSatisfy(\.isReady) == true }
+    host.hostCall { room, now in room.startMatch(at: now) }
+    let armed = ready && roomWireWait(4) { member.match?.id == roomMatch(1) }
+    guard armed else {
+        check(false, "precondition: the member joins, gets both sides Ready and is armed for the match")
+        return
+    }
+    clock.set(1001.2)
+    let started = roomWireWait(4, until: { member.currentPhase == .auto })
+    guard started, let endAt = member.match?.endAt else {
+        check(false, "precondition: the member starts once the clock reaches the start (phase "
+              + "\(member.currentPhase.map { "\($0)" } ?? "none"))")
+        return
+    }
+    // 时钟走到离结束还差 0.06 秒：这一拍把阶段推到手动（输出已经交出）。时钟再停住，就不会再有周期推进。
+    let nearEnd = endAt - 0.06
+    clock.set(nearEnd)
+    let teleop = roomWireWait(4, until: { member.currentPhase == .teleop })
+    guard teleop else {
+        check(false, "precondition: the timeline reaches Teleop before the end (phase "
+              + "\(member.currentPhase.map { "\($0)" } ?? "none"))")
+        return
+    }
+    Thread.sleep(forTimeInterval: 0.05)
+    trace.clear()
+    // 房主开始灌帧。时钟还停着，成员端照单全收，接收缓冲始终是满的。
+    host.startFlooding()
+    Thread.sleep(forTimeInterval: 0.1)
+    trace.append(.marker)
+    clock.set(nearEnd, step: 0.002)
+    let ended = roomWireWait(4) { trace.all.contains(.tickOutput) }
+    let all = trace.all
+    let marker = all.firstIndex(of: .marker) ?? 0
+    let firstTick = all.indices.first { $0 > marker && all[$0] == .tickOutput }
+    let frames = firstTick.map { all[(marker + 1) ..< $0].filter { $0 == .snapshotFrame }.count }
+    check(ended, "the timeline tick does run while frames keep pouring in")
+    check(frames.map { $0 <= 120 } == true,
+          "one read gives up after its budget on the injected clock, so the tick that ends the match follows the first chunk "
+          + "(it came after \(frames.map { "\($0)" } ?? "no") frames)")
+}
+
+// MARK: - #151 时钟滤波的滑动窗口
+
+/// 参考实现，按定义直接算：先清掉 5 秒窗口之外的样本，再过跳变门限与「同一样本不记两次」，最后在剩下的里面取最小值。
+private struct RoomClockReference {
+    var samples: [(at: TimeInterval, offset: TimeInterval)] = []
+    private var last: (at: TimeInterval, offset: TimeInterval)?
+
+    mutating func note(_ hostNowMs: UInt64, at now: TimeInterval) {
+        samples.removeAll { now - $0.at > 5 }
+        let offset = now - TimeInterval(hostNowMs) / 1000
+        if let best = samples.map(\.offset).min(), abs(offset - best) > 2 { return }
+        if let last, last.at == now, last.offset == offset { return }
+        samples.append((now, offset))
+        last = (now, offset)
+    }
+
+    var best: TimeInterval? { samples.map(\.offset).min() }
+}
+
+/// 成员端与参考实现吃同一条报文流，隔一阵用一条开赛通知把成员端当时的估计反推出来比一次
+/// （startIn = 换算到本机的开赛时刻 − now，估计 = startIn + now − 帧里的开赛时刻）。
+/// 流里有：正常的快照、过期版本号的（整帧丢弃，不许喂滤波）、同一时刻的重复帧、带着离谱时钟的帧、
+/// 跨过窗口边缘的时间跳步，中途离房再入一次房（窗口清空）。
+/// 返回 nil 表示每一步都一致；否则是第一处不一致的说明。
+private func roomIssueClockWindowWalk(seed: UInt64, steps: Int, probeEvery: Int) -> String? {
+    let clock = RoomSteppingClock(5000)
+    var client = MatchRoomClient(random: roomWireRandom(seed), clock: clock, timings: roomWireTimings)
+    var host = MatchRoomHost(random: roomWireRandom(seed ^ 0xF00D), clock: clock, timings: roomWireTimings)
+    var reference = RoomClockReference()
+    var rng = MatchRoomSeededGenerator(seed: seed ^ 0x51DE_5EED)
+    host.createRoom(name: "DS H")
+    guard let code = host.roomCode, let room = host.roomID else { return "the host opens a room" }
+    var now: TimeInterval = 5000
+    var revision: UInt64 = 0
+    var matchNumber: UInt32 = 0
+    var probes = 0
+    var mismatch: String?
+    // 真实的时钟偏移：房主时钟落后本机一百秒上下，另带一点慢漂移
+    var baseline = 100.25
+    var drift = 0.0
+    var previous: (now: TimeInterval, hostNow: UInt64)?
+    var lobby = MatchRoomSnapshot(roomCode: code, state: .lobby, schedule: MatchRoomSchedule(), members: [])
+
+    /// 入房：只有房主的确认那一帧被采纳、进滤波。
+    func enter() -> Bool {
+        for output in client.join(code: code, name: "DS A", at: now) {
+            guard case .transmit(.command(let command)) = output else { continue }
+            for reply in host.receive(command, from: .unassociated, at: now) {
+                guard case .transmit(.event(let event)) = reply, case .joined = event else { continue }
+                _ = client.receive(.event(event), at: now)
+                reference.note(event.header.hostNowMs, at: now)
+            }
+        }
+        revision = client.revision ?? 0
+        guard client.stage == .inRoom, let snapshot = host.snapshot else { return false }
+        lobby = snapshot
+        return true
+    }
+
+    /// 一条开赛通知：成员端照它武装，startIn 里就带着它此刻的估计。随后一帧结束，把这一局收掉。
+    func probe() {
+        guard mismatch == nil else { return }
+        probes += 1
+        guard client.stage == .inRoom, client.match == nil, let memberID = client.memberID,
+              lobby.members.contains(where: { $0.id == memberID }) else {
+            mismatch = "probe \(probes) at t=\(now): the member is not idle in the lobby (stage \(client.stage))"
+            return
+        }
+        let participants = lobby.members.filter { !$0.isHost }.map {
+            MatchRoomParticipant(id: $0.id, name: $0.name, station: $0.station)
+        }
+        matchNumber += 1
+        revision += 1
+        let known = reference.best ?? baseline
+        let hostNow = UInt64(max(0, (now - known) * 1000))
+        let header = MatchRoomEventHeader(roomID: room, revision: revision, hostNowMs: hostNow, audience: .broadcast)
+        let started = MatchRoomMatch(id: MatchRoomMatchID(rawValue: matchNumber), startAtMs: hostNow + 1000, participants: participants)
+        // 走到 arm 里的这一帧已被采纳。先记它的样本再看估计，与成员端的顺序一致
+        reference.note(hostNow, at: now)
+        let outputs = client.receive(.event(.matchStarted(header: header, match: started, schedule: lobby.schedule)), at: now)
+        var estimate: TimeInterval?
+        for output in outputs {
+            if case .local(.matchArmed(_, let startIn)) = output { estimate = startIn + now - TimeInterval(started.startAtMs) / 1000 }
+        }
+        guard let estimate, let expected = reference.best else {
+            mismatch = "probe \(probes) at t=\(now): the start frame did not arm the member (outputs \(outputs))"
+            return
+        }
+        if abs(estimate - expected) > 1e-6 {
+            mismatch = "probe \(probes) at t=\(now): the member's estimate is \(estimate), the reference says \(expected)"
+            return
+        }
+        revision += 1
+        let end = MatchRoomEventHeader(roomID: room, revision: revision, hostNowMs: hostNow, audience: .broadcast)
+        _ = client.receive(.event(.matchEnded(header: end, matchID: started.id, reason: .completed)), at: now)
+        reference.note(hostNow, at: now)
+    }
+
+    if !enter() { return "the member could not join (stage \(client.stage))" }
+    let gaps: [TimeInterval] = [0, 0.001, 0.03, 0.25, 0.9, 4.95, 5.05, 8]
+    for step in 0..<steps {
+        if step == steps / 2 {
+            // 离房再入：窗口随之清空。离房命令按本机原来的身份交给房主
+            let leaving = client.memberID
+            for output in client.leave() {
+                if case .transmit(.command(let command)) = output, let leaving {
+                    _ = host.receive(command, from: .member(leaving), at: now)
+                }
+            }
+            reference = RoomClockReference()
+            previous = nil
+            if !enter() { return "the member could not get back in (stage \(client.stage))" }
+        }
+        let roll = Int(rng.next() % 100)
+        if roll < 6, revision >= 1 {
+            // 过期版本号的帧：整帧丢弃，不喂滤波
+            let stale = MatchRoomEventHeader(roomID: room, revision: revision - 1,
+                                             hostNowMs: UInt64(max(0, (now - 900) * 1000)), audience: .broadcast)
+            _ = client.receive(.event(.snapshot(header: stale, value: lobby)), at: now)
+            continue
+        }
+        let hostNow: UInt64
+        if roll < 16, let last = previous {
+            // 同一时刻、同一份帧头的重复：只记一次
+            now = last.now
+            hostNow = last.hostNow
+        } else {
+            now += gaps[Int(rng.next() % UInt64(gaps.count))]
+            if rng.next() % 100 < 30 {
+                let cents = Int64(rng.next() % 401) - 200
+                drift += TimeInterval(cents) / 1000
+            }
+            // 一成的帧带着离谱的时钟：离真实偏移 2.5 到 6.5 秒
+            var jump: TimeInterval = 0
+            if roll >= 88 && roll < 96 {
+                let direction: UInt64 = rng.next() & 1
+                let away: TimeInterval = direction == 0 ? 2.5 : -2.5
+                let extra = TimeInterval(rng.next() % 400) / 100
+                jump = away + extra
+            }
+            hostNow = UInt64(max(0, (now - baseline - drift - jump) * 1000))
+        }
+        revision += 1
+        let header = MatchRoomEventHeader(roomID: room, revision: revision, hostNowMs: hostNow, audience: .broadcast)
+        _ = client.receive(.event(.snapshot(header: header, value: lobby)), at: now)
+        reference.note(hostNow, at: now)
+        previous = (now, hostNow)
+        if step % probeEvery == probeEvery - 1 { probe() }
+        if mismatch != nil { return mismatch }
+    }
+    if probes == 0 { return "the walk never probed the estimate" }
+    return nil
+}
+
+func matchRoomClientClockWindowMatchesReferenceTests() {
+    // 滑动窗口的最小值换成单调双端队列之后，估计必须与按定义直接算的参考实现逐步一致。
+    // 这条在旧实现上本来就是绿的（旧实现结果对，只是慢）：它守住的是换了算法之后协议语义一字不变。
+    for seed: UInt64 in [0x1C10C_0001, 0x1C10C_0002, 0x1C10C_0003, 0x1C10C_0004, 0x1C10C_0005] {
+        let mismatch = roomIssueClockWindowWalk(seed: seed, steps: 900, probeEvery: 29)
+        check(mismatch == nil, "seed \(seed): the member's clock estimate equals the reference's at every probe (\(mismatch ?? "900 steps agree"))")
+    }
+    // 每一帧后面都探一次估计
+    for seed: UInt64 in [0x1C10C_0011, 0x1C10C_0012] {
+        let mismatch = roomIssueClockWindowWalk(seed: seed, steps: 400, probeEvery: 1)
+        check(mismatch == nil, "seed \(seed): probed after every single frame, the estimate still matches (\(mismatch ?? "400 steps agree"))")
+    }
+}
+
+func matchRoomClientClockWindowHighRateTests() {
+    // 每秒 2000 帧，连灌 15 秒：5 秒窗口里稳住一万个样本。旧写法每收一帧都要把整个窗口扫一遍找最小值（跳变门限要用它），
+    // 再把数组头上过期的样本一个个挪掉，单帧耗时随窗口线性涨。
+    // 窗口刚起步时取最快的一批，满员之后（最后一万帧）取最快的一批：取最快是为了把调度器的抖动筛掉。
+    let clock = RoomSteppingClock(9000)
+    var client = MatchRoomClient(random: roomWireRandom(11), clock: clock, timings: roomWireTimings)
+    var host = MatchRoomHost(random: roomWireRandom(12), clock: clock, timings: roomWireTimings)
+    host.createRoom(name: "DS H")
+    guard let code = host.roomCode, let room = host.roomID else {
+        check(false, "the host opens a room")
+        return
+    }
+    var now = clock.now()
+    // 参照：样本原样存着（只追加），最后按定义算一次最小值。这里不做逐样本的过滤，免得测试自己也是二次方的
+    var adopted: [(at: TimeInterval, offset: TimeInterval)] = []
+    func note(_ hostNowMs: UInt64, at time: TimeInterval) {
+        adopted.append((time, time - TimeInterval(hostNowMs) / 1000))
+    }
+    for output in client.join(code: code, name: "DS A", at: now) {
+        guard case .transmit(.command(let command)) = output else { continue }
+        for reply in host.receive(command, from: .unassociated, at: now) {
+            guard case .transmit(.event(let event)) = reply, case .joined = event else { continue }
+            client.receive(.event(event), at: now)
+            note(event.header.hostNowMs, at: now)
+        }
+    }
+    // 入房之后的快照：名单里有本机，这一帧才会被采纳
+    guard client.stage == .inRoom, let lobby = host.snapshot else {
+        check(false, "the member joins (stage \(client.stage))")
+        return
+    }
+    var revision = client.revision ?? 0
+    let total = 30_000
+    let batch = 1000
+    var batches: [TimeInterval] = []
+    var current: TimeInterval = 0
+    var slowest: TimeInterval = 0
+    var slowestAt = 0
+    let began = ProcessInfo.processInfo.systemUptime
+    for index in 0..<total {
+        clock.set(9000 + Double(index) / 2000)
+        now = clock.now()
+        revision += 1
+        let hostNow = UInt64(now * 1000)
+        let header = MatchRoomEventHeader(roomID: room, revision: revision, hostNowMs: hostNow, audience: .broadcast)
+        let frameBegan = ProcessInfo.processInfo.systemUptime
+        client.receive(.event(.snapshot(header: header, value: lobby)), at: now)
+        let spent = ProcessInfo.processInfo.systemUptime - frameBegan
+        current += spent
+        if spent > slowest {
+            slowest = spent
+            slowestAt = index
+        }
+        if (index + 1) % batch == 0 {
+            batches.append(current)
+            current = 0
+        }
+        note(hostNow, at: now)
+    }
+    let elapsed = ProcessInfo.processInfo.systemUptime - began
+    let early = batches.prefix(3).min() ?? 0
+    let late = batches.suffix(10).min() ?? 0
+    check(client.stage == .inRoom && client.revision == revision,
+          "precondition: all \(total) frames were adopted, so the window really filled up (stage \(client.stage), revision \(client.revision ?? 0) of \(revision))")
+    check(late < early * 5 + 0.01,
+          "a frame costs about the same with a full window as when the window is just starting "
+          + "(fastest batch of \(batch) frames: \(roomIssueMilliseconds(early)) ms early, \(roomIssueMilliseconds(late)) ms late; "
+          + "slowest single frame \(roomIssueMilliseconds(slowest)) ms at #\(slowestAt))")
+    check(late < 0.2, "a batch of \(batch) frames with a full window stays far below a fifth of a second (took \(roomIssueMilliseconds(late)) ms)")
+    // 灌完之后估计仍然对得上按定义算出来的值
+    let expected = adopted.filter { now - $0.at <= 5 }.map(\.offset).min()
+    revision += 1
+    let known = expected ?? 0
+    let hostNow = UInt64(max(0, (now - known) * 1000))
+    let header = MatchRoomEventHeader(roomID: room, revision: revision, hostNowMs: hostNow, audience: .broadcast)
+    let participants = lobby.members.filter { !$0.isHost }.map { MatchRoomParticipant(id: $0.id, name: $0.name, station: $0.station) }
+    let started = MatchRoomMatch(id: roomMatch(1), startAtMs: hostNow + 1000, participants: participants)
+    note(hostNow, at: now)
+    let outputs = client.receive(.event(.matchStarted(header: header, match: started, schedule: lobby.schedule)), at: now)
+    var estimate: TimeInterval?
+    for output in outputs {
+        if case .local(.matchArmed(_, let startIn)) = output { estimate = startIn + now - TimeInterval(started.startAtMs) / 1000 }
+    }
+    let wanted = adopted.filter { now - $0.at <= 5 }.map(\.offset).min()
+    check(estimate.map { abs($0 - (wanted ?? 1)) < 1e-6 } == true,
+          "after \(total) frames in \(roomIssueMilliseconds(elapsed)) ms the estimate still matches the definition "
+          + "(member \(estimate.map { "\($0)" } ?? "not armed"), reference \(wanted.map { "\($0)" } ?? "none"))")
+}

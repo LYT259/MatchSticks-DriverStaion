@@ -529,6 +529,18 @@ runTest("matchRoomTransportSlowPeerIsolation", matchRoomTransportSlowPeerIsolati
 runTest("matchRoomTransportStalledQueueTimesOut", matchRoomTransportStalledQueueTimesOutTests)
 runTest("matchRoomTransportCloseRoomBoundedDrain", matchRoomTransportCloseRoomBoundedDrainTests)
 runTest("matchRoomTransportSendTimeoutCarries", matchRoomTransportSendTimeoutCarriesTests)
+// 联机练习房间传输层：四个公开 Issue 的回归（#153 / #155 / #156 / #151）
+runTest("matchRoomTransportSafetyBeforeSendLeave", matchRoomTransportSafetyBeforeSendLeaveTests)
+runTest("matchRoomTransportSafetyBeforeSendRoomClosed", matchRoomTransportSafetyBeforeSendRoomClosedTests)
+runTest("matchRoomTransportSafetyBeforeSendLinkLost", matchRoomTransportSafetyBeforeSendLinkLostTests)
+runTest("matchRoomTransportStopCutsStuckWriter", matchRoomTransportStopCutsStuckWriterTests)
+runTest("matchRoomTransportStopReportsLingeringThread", matchRoomTransportStopReportsLingeringThreadTests)
+runTest("matchRoomTransportDrainBoundWithEmptyQueue", matchRoomTransportDrainBoundWithEmptyQueueTests)
+runTest("matchRoomTransportStallTimeoutFollowsClock", matchRoomTransportStallTimeoutFollowsClockTests)
+runTest("matchRoomTransportDrainDeadlineFollowsClock", matchRoomTransportDrainDeadlineFollowsClockTests)
+runTest("matchRoomTransportReadBudgetFollowsClock", matchRoomTransportReadBudgetFollowsClockTests)
+runTest("matchRoomClientClockWindowMatchesReference", matchRoomClientClockWindowMatchesReferenceTests)
+runTest("matchRoomClientClockWindowHighRate", matchRoomClientClockWindowHighRateTests)
 // 手柄造型（GamepadProfile：识别/映射/容错；轴序样本锚定 2026-11-18 真机实测）
 runTest("gamepadProfileDetection", gamepadProfileDetectionTests)
 runTest("gamepadFamilySupport", gamepadFamilySupportTests)
