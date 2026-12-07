@@ -1915,7 +1915,7 @@ func matchRoomTransportInboundFloodTests() {
 
     // 结构守卫（评审第 7 项）：成员端的写路径在 withSocket 里直接取 sendAllReportingError 的 errno。
     // 出了 withSocket 再读 lastError，收尾时关描述符的系统调用可能已经把它改写掉。
-    guard let flush = roomTransportSourceSlice(from: "private func flushOutbox(on link: MatchRoomLink)",
+    guard let flush = roomTransportSourceSlice(from: "private func flushOutbox(on link: MatchRoomLink, waiting: Bool = true)",
                                                 to: "\n    }\n") else {
         check(false, "the member's flushOutbox is found exactly once")
         return

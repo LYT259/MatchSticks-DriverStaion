@@ -96,7 +96,8 @@ public struct MatchRoomClient: Sendable {
     private var lastHeartbeatAt: TimeInterval?
     /// 处理过的最高局次号：采纳过的、作废过的都算。只认权威快照与已采纳的开赛帧。
     private var latestMatchID: MatchRoomMatchID?
-    private var clockSamples: [(at: TimeInterval, offset: TimeInterval)] = []
+    /// 房主时钟偏移样本的滑动窗口；当前的估计是它给出的最小值。
+    private var clockWindow = MatchRoomClockWindow()
     private let random: MatchRoomRandomSource
     private let clock: any MatchRoomClock
     public let timings: MatchRoomTimings
@@ -539,22 +540,15 @@ public struct MatchRoomClient: Sendable {
     /// 已有估计时，离估计太远的样本不采：两个单调钟之间的偏移只会缓慢漂移，跳变只可能来自不可信的报文——
     /// 不设这道门，一帧伪造的报文就能把估计带偏，让之后真正的开赛被误判成迟到。
     private mutating func noteHostClock(_ hostNowMs: UInt64, at now: TimeInterval) {
-        // 先清掉观察窗口之外的旧样本，再判跳变。顺序反过来的话，一个迟迟不走的坏样本
-        // （比如第一帧迟到留下的）会一直把正常样本挡在门外，也就没有任何东西再去触发清理：估计永远卡死。
-        while let first = clockSamples.first, now - first.at > Self.clockFilterWindow {
-            clockSamples.removeFirst()
-        }
-        let offset = now - TimeInterval(hostNowMs) / 1000
-        if let best = bestClockOffset, abs(offset - best) > Self.maxClockOffsetJump { return }
-        // 快照与紧跟其后的开赛帧常带着同一份帧头：同一样本不记两次。
-        if let last = clockSamples.last, last.at == now, last.offset == offset { return }
-        clockSamples.append((at: now, offset: offset))
+        clockWindow.note(now - TimeInterval(hostNowMs) / 1000, at: now,
+                         window: Self.clockFilterWindow, maxJump: Self.maxClockOffsetJump)
     }
 
     /// 时钟偏移估计允许的最大跳变（秒）。
     private static let maxClockOffsetJump: TimeInterval = 2
 
-    private var bestClockOffset: TimeInterval? { clockSamples.map(\.offset).min() }
+    /// 当前估计：观察窗口里最小的那个偏移。
+    private var bestClockOffset: TimeInterval? { clockWindow.best }
 
     private mutating func noteLatest(_ matchID: MatchRoomMatchID) {
         if let latest = latestMatchID, latest > matchID { return }
@@ -586,7 +580,73 @@ public struct MatchRoomClient: Sendable {
         hostLostSince = 0
         lastHeartbeatAt = nil
         latestMatchID = nil
-        clockSamples.removeAll()
+        clockWindow.removeAll()
         stage = .entry
+    }
+}
+
+/// 房主时钟偏移样本的滑动窗口：最近 `window` 秒内样本的最小值，每记一个样本只花均摊常数时间。
+///
+/// 最小值用单调双端队列维护，底下是一个环形缓冲：过期的从队头出，新样本把队尾所有不小于它的样本顶出去，
+/// 两头都不搬移元素。窗口里稳住上万个样本时，单帧耗时也不随样本数变（#151）——
+/// 旧写法每收一帧都要把整个窗口扫一遍找最小值，再把数组头上过期的样本一个个往前挪。
+/// 结果与「全部样本存下来再取最小值」逐步相同：留下的永远是窗口内、且在它之后入队的样本都不比它小的那些。
+private struct MatchRoomClockWindow {
+    private struct Sample {
+        var at: TimeInterval
+        var offset: TimeInterval
+    }
+
+    private var ring: [Sample] = []
+    /// 队头在 ring 里的下标；逻辑上的第 i 个样本在 (head + i) % ring.count。
+    private var head = 0
+    private var count = 0
+    /// 最近一个记下的样本，哪怕它已经被顶出队列：「同一样本不记两次」要拿它比。
+    private var lastNoted: Sample?
+
+    /// 窗口内的最小偏移；窗口空着时为 nil。
+    var best: TimeInterval? {
+        count > 0 ? ring[head].offset : nil
+    }
+
+    mutating func removeAll() {
+        ring.removeAll(keepingCapacity: true)
+        head = 0
+        count = 0
+        lastNoted = nil
+    }
+
+    /// 记一个样本：先清掉观察窗口之外的旧样本，再过跳变门限与「同一样本不记两次」。
+    mutating func note(_ offset: TimeInterval, at now: TimeInterval, window: TimeInterval, maxJump: TimeInterval) {
+        // 先清再判跳变，顺序不能反：一个迟迟不走的坏样本（比如第一帧迟到留下的）会一直把正常样本挡在门外，
+        // 也就没有任何东西再去触发清理，估计永远卡死。
+        while count > 0, now - front.at > window { popFront() }
+        if let best = best, abs(offset - best) > maxJump { return }
+        // 快照与紧跟其后的开赛帧常带着同一份帧头：同一样本不记两次。
+        if let last = lastNoted, last.at == now, last.offset == offset { return }
+        // 队尾不小于新样本的，以后都不可能再成为最小值
+        while count > 0, back.offset >= offset { count -= 1 }
+        pushBack(Sample(at: now, offset: offset))
+        lastNoted = Sample(at: now, offset: offset)
+    }
+
+    private var front: Sample { ring[head] }
+
+    private var back: Sample { ring[(head + count - 1) % ring.count] }
+
+    private mutating func popFront() {
+        head = (head + 1) % ring.count
+        count -= 1
+    }
+
+    private mutating func pushBack(_ sample: Sample) {
+        if count == ring.count {
+            var grown = [Sample](repeating: Sample(at: 0, offset: 0), count: max(16, ring.count * 2))
+            for index in 0..<count { grown[index] = ring[(head + index) % ring.count] }
+            ring = grown
+            head = 0
+        }
+        ring[(head + count) % ring.count] = sample
+        count += 1
     }
 }
