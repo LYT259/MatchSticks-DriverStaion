@@ -82,6 +82,27 @@ func aiShortTempDirectory(_ label: String) -> URL? {
 
 // MARK: 协议形状
 
+/// 内存里的字节流：按写进来的先后交出去，每次 read 最多交一个读块（65_536 字节，与真实传输同量级）。
+/// 没有数据时返回 -1（到时间）。只给按行分帧的用例用，读块怎么切由用例喂的字节决定。
+final class AIInMemoryStream: AILocalStream {
+    private var pending: [UInt8] = []
+
+    func feed(_ bytes: [UInt8]) { pending.append(contentsOf: bytes) }
+
+    func read(into buffer: UnsafeMutableRawPointer, count: Int, timeoutMs: Int) -> Int {
+        let got = min(count, 65_536, pending.count)
+        guard got > 0 else { return -1 }
+        let target = buffer.assumingMemoryBound(to: UInt8.self)
+        for index in 0..<got { target[index] = pending[index] }
+        pending.removeFirst(got)
+        return got
+    }
+
+    func write(_ data: Data, timeoutMs: Int) -> Bool { true }
+    var peerDescription: String { "in-memory test stream" }
+    func close() {}
+}
+
 func aiIPCProtocolShapeTests() {
     check(AIConstantTime.equal([1, 2, 3], [1, 2, 3]), "equal byte strings compare equal")
     check(!AIConstantTime.equal([1, 2, 3], [1, 2, 4]), "a difference in the last byte is found")
@@ -209,6 +230,28 @@ func aiIPCProtocolShapeTests() {
     } else {
         check(false, "a protected descriptor is built for a valid SID")
     }
+
+    // 按行分帧的上限（#178）。读块有 65_536 字节，超限的那一行常常是带着换行符一起进来的：
+    // 找到换行符就返回的话，上限管不住它
+    func filler(_ count: Int) -> [UInt8] { [UInt8](repeating: 0x61, count: count) }
+    var wire = AIInMemoryStream()
+    wire.feed(filler(1024) + [0x0A])
+    check(AILineFramer(stream: wire, maximumLineBytes: 1024).readLine(timeoutMs: 1_000) == .line(Data(filler(1024))),
+          "a line exactly at the limit is returned when its newline arrives with it")
+    wire = AIInMemoryStream()
+    wire.feed(filler(1025) + [0x0A])
+    check(AILineFramer(stream: wire, maximumLineBytes: 1024).readLine(timeoutMs: 1_000) == .tooLarge(limit: 1024),
+          "one byte over the limit is refused even when the newline arrives with it")
+    wire = AIInMemoryStream()
+    wire.feed(filler(600))
+    let crossing = AILineFramer(stream: wire, maximumLineBytes: 1024)
+    check(crossing.readLine(timeoutMs: 5) == .timedOut, "an unterminated partial line under the limit waits")
+    wire.feed(filler(500) + [0x0A])
+    check(crossing.readLine(timeoutMs: 1_000) == .tooLarge(limit: 1024),
+          "a line that crosses the limit in a later read is refused")
+    wire.feed([UInt8]("ok".utf8) + [0x0A])
+    check(crossing.readLine(timeoutMs: 1_000) == .line(Data("ok".utf8)),
+          "a refused line leaves nothing behind in the buffer")
 }
 
 // MARK: 端点
