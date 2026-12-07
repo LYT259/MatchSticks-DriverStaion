@@ -238,6 +238,8 @@ public final class AILocalListener: @unchecked Sendable {
     private var listener: AICloseOnce<Int32>?
     #else
     private var pending: AICloseOnce<SocketCompat.LocalPipe.PipeHandle>?
+    /// stop() 之后为 false。接收循环可能还没看到 stop() 就又调了一次 accept，靠它挡住「再建一个实例」
+    private var accepting = true
     #endif
 
     /// 绑定端点。端点被占、目录不可信时抛错，不会改动路径上已有的东西。
@@ -267,7 +269,7 @@ public final class AILocalListener: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         #if os(Windows)
-        return pending != nil
+        return accepting
         #else
         return listener != nil
         #endif
@@ -282,12 +284,17 @@ public final class AILocalListener: @unchecked Sendable {
         }
         switch outcome {
         case .connected:
+            // 句柄归谁，在锁内一次定下：监听器还在听、这个实例还是「待连接」的那一个，所有权就转给这条连接；
+            // 否则是 stop() 先一步把它收走了（接下来会关掉它），这条连接随实例作废，句柄不再碰
             lock.lock()
-            if pending === instance { pending = nil }
+            let claimed = accepting && pending === instance
+            if claimed { pending = nil }
             lock.unlock()
+            guard claimed else { return .none }
             let stream = AINamedPipeStream(pipe: instance.handle, peer: endpoint.address)
             // 接走一条连接之后，名字上要立刻有下一个实例在听。留到下一轮再建的话，两条连接之间这个管道名上
             // 没有任何实例，别的进程可以在这个空档里抢占它，第二个监听器也能建得起来。
+            // stop() 恰好插在中间时不建：pendingInstance 看得到监听器已停，不会把它复活
             do {
                 _ = try pendingInstance()
             } catch {
@@ -332,6 +339,7 @@ public final class AILocalListener: @unchecked Sendable {
     public func stop() {
         #if os(Windows)
         lock.lock()
+        accepting = false
         let current = pending
         pending = nil
         lock.unlock()
@@ -351,10 +359,11 @@ public final class AILocalListener: @unchecked Sendable {
     }
 
     #if os(Windows)
-    /// 取当前待连接的管道实例；上一条已被接走的话这里新建一个。建不出来就抛错，不让调用循环空转。
+    /// 取当前待连接的管道实例；上一条已被接走的话这里新建一个。监听器已停返回 nil；建不出来就抛错，不让调用循环空转。
     private func pendingInstance() throws -> AICloseOnce<SocketCompat.LocalPipe.PipeHandle>? {
         lock.lock()
         defer { lock.unlock() }
+        guard accepting else { return nil }
         if pending != nil { return pending }
         let (handle, error) = SocketCompat.LocalPipe.createInstance(name: endpoint.address, firstInstance: false)
         guard let handle, error == 0 else { throw Failure.system("create_pipe_\(error)") }
@@ -680,7 +689,7 @@ public enum AITokenFile {
     public static func write(_ token: [UInt8], toPath path: String) throws {
         guard !token.isEmpty, token.count <= 4096 else { throw Failure.untrusted("bad_token_length") }
         #if os(Windows)
-        // 令牌放在用户自己的 %LOCALAPPDATA% 下，访问权限靠用户配置目录继承来的 ACL；目录不在就建一个
+        // 令牌放在用户自己的 %LOCALAPPDATA% 下；目录不在就建一个。访问权限不靠目录继承，见下面的 createPrivateFile
         let directory = (path as NSString).deletingLastPathComponent
         if !FileManager.default.fileExists(atPath: directory) {
             let created = (try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)) != nil
@@ -709,11 +718,19 @@ public enum AITokenFile {
             guard SocketCompat.LocalSocket.remove(path) else { throw Failure.cannotWrite("unlink_\(SocketCompat.lastError)") }
         }
         #endif
+        #if os(Windows)
+        // 建文件时就带上只许当前登录用户的 ACL，并且不继承目录；读的时候逐文件核对（见 readDefect）
+        let failure = SocketCompat.LocalPipe.createPrivateFile(atPath: path, contents: Data(token))
+        guard failure == 0 else { throw Failure.cannotWrite("create_file_\(failure)") }
+        #else
         let written = FileManager.default.createFile(atPath: path, contents: Data(token),
                                                      attributes: [.posixPermissions: 0o600])
         guard written else { throw Failure.cannotWrite("create_failed") }
+        #endif
         if let defect = readDefect(atPath: path, expectedBytes: token.count) {
-            #if !os(Windows)
+            #if os(Windows)
+            try? FileManager.default.removeItem(atPath: path)
+            #else
             _ = SocketCompat.LocalSocket.remove(path)
             #endif
             throw Failure.untrusted(defect)
@@ -730,13 +747,17 @@ public enum AITokenFile {
     }
 
     #if os(Windows)
-    /// 令牌文件得是普通文件，长度也得对。这里没有逐文件的 ACL 核对，访问权限靠用户配置目录继承来的 ACL。
-    /// 原因标识与 POSIX 分支一致，调用方按同一个字符串判断。
+    /// 令牌文件得是普通文件，长度也得对，ACL 还得是建它时写上去的那一把：只许当前登录用户、不继承目录。
+    /// 别的样子的文件（包括只靠目录继承权限的）都不认。原因标识与 POSIX 分支一致，调用方按同一个字符串判断。
     private static func readDefect(atPath path: String, expectedBytes: Int) -> String? {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: path) else { return "missing" }
         guard attributes[.type] as? FileAttributeType == .typeRegular else { return "not_a_regular_file" }
         guard let size = (attributes[.size] as? NSNumber)?.int64Value else { return "missing" }
         guard size == Int64(expectedBytes) else { return "bad_length" }
+        // 读不出来（打不开文件）也按不合格算：读不到 ACL 就不能说它可信
+        guard let sid = SocketCompat.LocalPipe.currentUserSID(),
+              let audit = SocketCompat.LocalPipe.auditDacl(ofFileAt: path),
+              audit.isProtected, audit.grants(only: sid) else { return "acl_not_private" }
         return nil
     }
     #else

@@ -451,16 +451,27 @@ public enum AIPolicyDecision: Sendable, Equatable {
 public extension AIPolicy {
     /// 回环主机名：`localhost`（不分大小写）、127.0.0.0/8 的 IPv4 字面量、`::1`。
     /// 子域伪装（`localhost.evil.example`）与其他名字都不算。
+    /// 这一层只回答「是不是回环」；能不能拨过去是另一回事（NT4Client 目前只拨 IPv4，`::1` 报 ipv6_not_supported）。
     static func isLoopbackHost(_ host: String) -> Bool {
         let lowered = host.lowercased()
         if lowered == "localhost" || lowered == "::1" { return true }
         return isLoopbackAddress(host)
     }
 
-    /// 回环地址：127.0.0.0/8 的 IPv4 字面量。解析走 SocketCompat 的纯 Swift 实现，文法同 inet_pton。
+    /// 回环地址：127.0.0.0/8 的 IPv4 字面量，以及 IPv6 回环 `::1`（带方括号的 `[::1]` 是同一个地址，一样认）。
+    /// 只认规范写法：IPv4 各段不带前导零，IPv6 不认 `0:0:0:0:0:0:0:1` 这类展开写法，
+    /// 也不认 `::ffff:127.0.0.1` 这种 IPv4 映射地址。前导零在系统解析器里可能按八进制读，
+    /// 展开写法与映射地址这里没有解析器可对照，所以一律不算回环：当作没核实的目标，按真机对待。
+    /// 解析走 SocketCompat 的纯 Swift 实现。
     static func isLoopbackAddress(_ address: String) -> Bool {
-        guard let numeric = SocketCompat.parseIPv4(address) else { return false }
+        if address == "::1" || address == "[::1]" { return true }
+        guard let numeric = SocketCompat.parseIPv4(address), !hasLeadingZero(address) else { return false }
         return numeric >> 24 == 127
+    }
+
+    /// IPv4 字面量里有没有某一段以 0 开头而又不止一位（`01`）。
+    private static func hasLeadingZero(_ address: String) -> Bool {
+        address.split(separator: ".", omittingEmptySubsequences: false).contains { $0.count > 1 && $0.first == "0" }
     }
 
     /// 合法的 NT4 主题名：以 `/` 开头，不含控制字符与空白，长度有上限。

@@ -1084,31 +1084,40 @@ public enum SocketCompat {
     }
     #endif
 
-    // MARK: 命名管道（本机 IPC，Windows）
+    // MARK: 命名管道与私有文件（本机 IPC，Windows）
 
-    /// 命名管道安全描述符的字节布局。纯 Swift、三平台都编得出，测试可以直接解析生成的字节。
+    /// 命名管道与私有文件的安全描述符的字节布局。纯 Swift、三平台都编得出，测试可以直接解析生成的字节。
     ///
-    /// 生成的是自相对（self-relative）SECURITY_DESCRIPTOR，修订 1，64 位布局：
-    ///   偏移 0  UCHAR Revision = 1；1 Sbz1 = 0；2 USHORT Control = SE_DACL_PRESENT | SE_SELF_RELATIVE (0x8004)
-    ///   偏移 8/16/24  Owner / Group / Sacl 的偏移，全 0（所有者取自创建者令牌的默认所有者）
-    ///   偏移 32 Dacl 的偏移 = 40
-    ///   偏移 40 ACL 头：AclRevision 2、AclSize、AceCount 1
-    ///   偏移 48 一条 ACCESS_ALLOWED_ACE：AceType 0、AceFlags 0、AceSize、Mask = GENERIC_ALL，后面紧跟 SID
-    /// 只有当前登录用户的 SID 被授权；SYSTEM、Administrators、其他用户都不在其中。
+    /// 生成的是自相对（self-relative）的 SECURITY_DESCRIPTOR_RELATIVE，修订 1。这个头在 32 位与 64 位 Windows 上
+    /// 都是定长的 20 字节，四个字段都是 32 位偏移而不是指针（winnt.h）：
+    ///   偏移 0   UCHAR Revision = 1；1 Sbz1 = 0；2 USHORT Control = SE_DACL_PRESENT | SE_SELF_RELATIVE (0x8004)
+    ///   偏移 4/8/12/16  Owner / Group / Sacl / Dacl 各自的偏移。前三项是 0（所有者取自创建者令牌的默认所有者），Dacl = 20
+    ///   偏移 20  ACL 头（8 字节，DWORD 对齐）：AclRevision 2、AclSize、AceCount 1
+    ///   偏移 28  一条 ACCESS_ALLOWED_ACE（DWORD 对齐）：AceType 0、AceFlags 0、AceSize、Mask = GENERIC_ALL，偏移 36 起是 SID
+    /// 只有给定的 SID（当前登录用户）被授权；SYSTEM、Administrators、其他用户都不在其中。
+    ///
+    /// 这里写错过一次，值得记下：绝对形式的 SECURITY_DESCRIPTOR 在 64 位上是 40 字节的头（指针字段在 8/16/24/32）。
+    /// 带上 SE_SELF_RELATIVE 之后字段是偏移，头只有 20 字节，Dacl 写在偏移 16。照 64 位绝对布局把偏移写到 32，
+    /// 偏移 16 上留的就是 0；配上 SE_DACL_PRESENT，这是 NULL DACL——不是「谁都不能访问」，而是「所有人完全访问」，
+    /// CreateNamedPipeW 照样接受。所以手工拼的布局要经 Win32 自己的解析器核验（LocalPipe 的 audit 与 auditDacl），
+    /// 不能只对手工解析的字节。
     public enum LocalPipeSecurity {
-        static let daclOffset = 40
+        static let daclOffset = 20
 
         /// 给一个 SID 生成「只许它访问」的描述符。SID 不合法返回 nil。
-        public static func descriptor(allowingOnly sid: [UInt8]) -> [UInt8]? {
+        ///
+        /// protectFromInheritance 带上 SE_DACL_PROTECTED：用在文件上时，父目录里可继承的条目不会并进来，
+        /// 放在哪个目录里都只有这个 SID 读得到。命名管道不继承，不需要。
+        public static func descriptor(allowingOnly sid: [UInt8], protectFromInheritance: Bool = false) -> [UInt8]? {
             guard sid.count >= 8, sid.count <= 68, sid[0] == 1,          // Revision 1，子权限数最多 15
                   8 + Int(sid[1]) * 4 == sid.count else { return nil }
             let aceSize = 8 + sid.count
             let aclSize = 8 + aceSize
             var out = [UInt8](repeating: 0, count: daclOffset + aclSize)
             out[0] = 1
-            out[2] = 0x04
-            out[3] = 0x80
-            store32(&out, 32, UInt32(daclOffset))
+            // SE_DACL_PRESENT | SE_SELF_RELATIVE，按 16 位整体写：SE_DACL_PROTECTED 是 0x1000，在高位字节上
+            store16(&out, 2, UInt16(0x8000 | 0x0004 | (protectFromInheritance ? 0x1000 : 0)))
+            store32(&out, 16, UInt32(daclOffset))
             out[daclOffset] = 2
             store16(&out, daclOffset + 2, UInt16(aclSize))
             store16(&out, daclOffset + 4, 1)
@@ -1373,6 +1382,178 @@ public enum SocketCompat {
         /// 关闭句柄。调用方保证此后不再使用；重复关闭由 AICloseOnce 挡住。
         public static func release(_ pipe: PipeHandle) {
             if !isInvalid(pipe) { CloseHandle(pipe) }
+        }
+
+        // MARK: 安全描述符与 DACL 的真核验
+        //
+        // 手工拼出来的描述符对不对，由 Win32 自己的解析器说了算。下面几样只读不写，给测试和读令牌文件时核对用。
+        // DACL 是 NULL 的含义最容易弄反：空的 DACL 才是「谁都不能访问」，NULL DACL 是「所有人完全访问」。
+
+        /// 一份 DACL 经 Win32 自己的解析器读出来的样子。
+        public struct DaclAudit: Equatable, Sendable {
+            public struct Ace: Equatable, Sendable {
+                /// ACE_HEADER.AceType：0 是允许访问（ACCESS_ALLOWED_ACE_TYPE），1 是拒绝访问
+                public let type: UInt8
+                public let flags: UInt8
+                public let mask: UInt32
+                /// 授权对象的 SID，原始字节；读不出来是空的
+                public let sid: [UInt8]
+            }
+
+            /// IsValidSecurityDescriptor 的结论
+            public let valid: Bool
+            /// SECURITY_DESCRIPTOR_CONTROL
+            public let control: UInt16
+            /// 带 DACL（SE_DACL_PRESENT）
+            public let present: Bool
+            /// DACL 是 NULL：所有人完全访问
+            public let isNull: Bool
+            public let aces: [Ace]
+            /// 没过掉的第一处调用；都过了是 nil。error 是它留下的 GetLastError()
+            public let failedCall: String?
+            public let error: UInt32
+
+            /// SE_DACL_PROTECTED：没有并进父对象可继承的条目
+            public var isProtected: Bool { control & 0x1000 != 0 }
+
+            /// Win32 眼里的「只许这一个 SID」：带 DACL、不是 NULL、恰好一条允许访问的 ACE、授权对象就是它。
+            public func grants(only sid: [UInt8]) -> Bool {
+                valid && present && !isNull && aces.count == 1 && aces[0].type == 0x00 && aces[0].sid == sid
+            }
+        }
+
+        /// 核对一份自相对描述符：IsValidSecurityDescriptor → GetSecurityDescriptorControl → GetSecurityDescriptorDacl
+        /// → IsValidAcl → GetAclInformation → GetAce。
+        public static func audit(descriptor bytes: [UInt8]) -> DaclAudit {
+            bytes.withUnsafeBufferPointer { raw in
+                // 只读；Win32 的形参是不带 const 的可空指针
+                audit(securityDescriptor: UnsafeMutableRawPointer(mutating: raw.baseAddress))
+            }
+        }
+
+        /// 对象上实际生效的 DACL，经 GetSecurityInfo 读出来。命名管道实例传 pipe: true（SE_KERNEL_OBJECT），
+        /// 文件句柄传 false（SE_FILE_OBJECT）。句柄要有 READ_CONTROL。
+        public static func auditDacl(of handle: PipeHandle, pipe: Bool) -> DaclAudit {
+            var dacl: PACL? = nil
+            var descriptor: PSECURITY_DESCRIPTOR? = nil
+            let status = GetSecurityInfo(handle, pipe ? SE_KERNEL_OBJECT : SE_FILE_OBJECT,
+                                         DWORD(0x0000_0004) /* DACL_SECURITY_INFORMATION */, nil, nil, &dacl, nil, &descriptor)
+            guard status == 0, let descriptor else {
+                return DaclAudit(valid: false, control: 0, present: false, isNull: false, aces: [],
+                                 failedCall: "GetSecurityInfo", error: status)
+            }
+            defer { _ = LocalFree(descriptor) }
+            return audit(securityDescriptor: descriptor)
+        }
+
+        /// 以 READ_CONTROL 打开一个文件再查它的 DACL。打不开返回 nil。
+        public static func auditDacl(ofFileAt path: String) -> DaclAudit? {
+            let opened: PipeHandle = path.withCString(encodedAs: UTF16.self) { wide in
+                CreateFileW(wide, readControl, fileShareRead | fileShareWrite | fileShareDelete, nil, openExisting,
+                            fileAttributeNormal, nil)
+            }
+            guard !isInvalid(opened) else { return nil }
+            defer { release(opened) }
+            return auditDacl(of: opened, pipe: false)
+        }
+
+        /// 一份描述符的 DACL，逐条 ACE 读出来。任何一步没过就在那里停，记下是哪一步。
+        private static func audit(securityDescriptor descriptor: UnsafeMutableRawPointer?) -> DaclAudit {
+            func stopped(_ call: String) -> DaclAudit {
+                DaclAudit(valid: false, control: 0, present: false, isNull: false, aces: [], failedCall: call,
+                          error: GetLastError())
+            }
+            guard IsValidSecurityDescriptor(descriptor) else { return stopped("IsValidSecurityDescriptor") }
+            var control: SECURITY_DESCRIPTOR_CONTROL = 0
+            var revision: DWORD = 0
+            guard GetSecurityDescriptorControl(descriptor, &control, &revision) else {
+                return stopped("GetSecurityDescriptorControl")
+            }
+            // LPBOOL 指向的是 WinSDK 的 WindowsBool（4 字节），不是 Swift 的 Bool
+            var present = WindowsBool(false)
+            var defaulted = WindowsBool(false)
+            var dacl: PACL? = nil
+            guard GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted) else {
+                return stopped("GetSecurityDescriptorDacl")
+            }
+            guard present.boolValue else {
+                return DaclAudit(valid: true, control: control, present: false, isNull: false, aces: [], failedCall: nil, error: 0)
+            }
+            guard let dacl else {
+                return DaclAudit(valid: true, control: control, present: true, isNull: true, aces: [], failedCall: nil, error: 0)
+            }
+            guard IsValidAcl(dacl) else { return stopped("IsValidAcl") }
+            var information = ACL_SIZE_INFORMATION()
+            let counted = withUnsafeMutablePointer(to: &information) {
+                GetAclInformation(dacl, UnsafeMutableRawPointer($0), DWORD(MemoryLayout<ACL_SIZE_INFORMATION>.size),
+                                  AclSizeInformation)
+            }
+            guard counted else { return stopped("GetAclInformation") }
+            var aces: [DaclAudit.Ace] = []
+            for index in 0..<Int(information.AceCount) {
+                var opaque: LPVOID? = nil
+                guard GetAce(dacl, DWORD(index), &opaque), let opaque else { return stopped("GetAce") }
+                // ACE 头 4 字节（类型、标志、长度），接着 4 字节访问掩码，偏移 8 起是 SID。按字节读，不依赖结构体能否导入
+                let header = UnsafeRawPointer(opaque)
+                let size = Int(header.load(fromByteOffset: 2, as: UInt16.self))
+                let sidAddress = UnsafeMutableRawPointer(mutating: header.advanced(by: 8))
+                var sid: [UInt8] = []
+                let length = min(Int(GetLengthSid(sidAddress)), max(0, size - 8), 68)
+                if IsValidSid(sidAddress), length >= 8 {
+                    sid = Array(UnsafeRawBufferPointer(start: sidAddress, count: length))
+                }
+                aces.append(DaclAudit.Ace(type: header.load(fromByteOffset: 0, as: UInt8.self),
+                                          flags: header.load(fromByteOffset: 1, as: UInt8.self),
+                                          mask: header.load(fromByteOffset: 4, as: UInt32.self), sid: sid))
+            }
+            return DaclAudit(valid: true, control: control, present: true, isNull: false, aces: aces, failedCall: nil, error: 0)
+        }
+
+        // MARK: 私有文件
+
+        // CreateFileW 的固定值（fileapi.h / winnt.h / winbase.h），理由同文件开头
+        private static let createNew: DWORD = 1
+        private static let fileAttributeNormal: DWORD = 0x0000_0080
+        /// 打开重解析点本身，不跟到它指向的地方
+        private static let fileFlagOpenReparsePoint: DWORD = 0x0020_0000
+        /// READ_CONTROL：读安全描述符要的权限
+        private static let readControl: DWORD = 0x0002_0000
+        private static let fileShareRead: DWORD = 0x0000_0001
+        private static let fileShareWrite: DWORD = 0x0000_0002
+        private static let fileShareDelete: DWORD = 0x0000_0004
+        /// ERROR_WRITE_FAULT
+        private static let errorWriteFault: DWORD = 29
+
+        /// 新建一个只有当前登录用户能访问的文件并写入内容（会话令牌用）。
+        /// ACL 是显式写上去的，并且不继承目录：放在哪个目录里都只有当前用户读得到。
+        /// 已有同名文件、写不进去都返回 Win32 错误码，成功返回 0。失败时把建了一半的文件删掉，不留残片。
+        public static func createPrivateFile(atPath path: String, contents: Data) -> DWORD {
+            guard let sid = currentUserSID(),
+                  var descriptor = LocalPipeSecurity.descriptor(allowingOnly: sid, protectFromInheritance: true) else {
+                return errorAccessDenied
+            }
+            var attributes = SECURITY_ATTRIBUTES()
+            attributes.nLength = DWORD(MemoryLayout<SECURITY_ATTRIBUTES>.size)
+            let created: PipeHandle = descriptor.withUnsafeMutableBufferPointer { raw in
+                // bInheritHandle 保持零值：子进程继承不到这个句柄
+                attributes.lpSecurityDescriptor = UnsafeMutableRawPointer(mutating: raw.baseAddress)
+                return path.withCString(encodedAs: UTF16.self) { wide in
+                    CreateFileW(wide, genericWrite, 0, &attributes, createNew, fileAttributeNormal | fileFlagOpenReparsePoint, nil)
+                }
+            }
+            guard !isInvalid(created) else { return GetLastError() }
+            var written: DWORD = 0
+            let complete = contents.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return true }
+                return WriteFile(created, base, DWORD(raw.count), &written, nil)
+            }
+            release(created)
+            guard complete, Int(written) == contents.count else {
+                let failure = GetLastError()
+                _ = path.withCString(encodedAs: UTF16.self) { DeleteFileW($0) }
+                return failure == 0 ? errorWriteFault : failure
+            }
+            return 0
         }
     }
     #endif

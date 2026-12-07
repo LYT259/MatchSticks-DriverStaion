@@ -178,6 +178,9 @@ public final class NT4Client: @unchecked Sendable {
         public var maskingKey: () -> [UInt8]? = { SocketCompat.secureRandomBytes(4) }
         /// 握手完成后立刻订阅的主题前缀。NT4 服务端只公告订阅范围内的主题，想列出主题就得先订阅。
         public var subscribeOnConnect: [String] = []
+        /// 握手请求行里的客户端名（NT4 的连接路径是 /nt/<客户端名>）。只收 ASCII 字母、数字、`-`、`_`、`.`，
+        /// 至少一个字母或数字，最多 128 字节；连接之前校验，不合法报 invalid_client_name。
+        public var clientName = NT4Client.defaultClientName
         public init() {}
     }
 
@@ -223,8 +226,28 @@ public final class NT4Client: @unchecked Sendable {
     private var pendingSamples: [Sample] = []
     private var observers: [UUID: (Sample) -> Void] = [:]
 
+    public static let maximumClientNameBytes = 128
+    /// 握手请求行里默认的客户端名：工具名加进程号，同机并发的几次调用也分得开。
+    public static let defaultClientName = "MatchSticks-AI-CLI-\(ProcessInfo.processInfo.processIdentifier)"
+
     public init(options: Options = Options()) {
         self.options = options
+    }
+
+    /// 客户端名能不能放进握手请求行：1 到 128 个字节的 ASCII 字母、数字、`-`、`_`、`.`，且至少有一个字母或数字。
+    /// 名字直接拼进请求行，所以 @、空白、控制字符（换行能往请求里塞头）和路径里要转义的字符一律不收；
+    /// 只由点与横线组成的是路径片段，也不是名字。
+    static func isValidClientName(_ name: String) -> Bool {
+        guard (1...maximumClientNameBytes).contains(name.utf8.count) else { return false }
+        var hasAlphanumeric = false
+        for scalar in name.unicodeScalars {
+            switch scalar {
+            case "A"..."Z", "a"..."z", "0"..."9": hasAlphanumeric = true
+            case "-", "_", ".": break
+            default: return false
+            }
+        }
+        return hasAlphanumeric
     }
 
     deinit {
@@ -265,6 +288,7 @@ public final class NT4Client: @unchecked Sendable {
     public func connect(host: String = NT4Client.defaultHost, port: UInt16 = NT4Client.defaultPort,
                         policy: AIPolicy) throws {
         guard port != 0 else { throw Failure.invalidArgument("invalid_port") }
+        guard NT4Client.isValidClientName(options.clientName) else { throw Failure.invalidArgument("invalid_client_name") }
         let resolved = try NT4Client.resolvedAddresses(for: host)
         guard let destination = resolved.first else { throw Failure.invalidArgument("target_unresolvable") }
         // 连之前按「将要拨的那个地址」判一次；连上之后按实际连上的对端再判一次（见 establish）
@@ -365,10 +389,12 @@ public final class NT4Client: @unchecked Sendable {
         }
     }
 
-    /// 只收 IPv4 字面量或 localhost，一律规整成点分十进制。
+    /// 只收 IPv4 字面量或 localhost，一律规整成点分十进制。带前导零的字面量这里照样规整，
+    /// 但策略层不把它当回环（见 AIPolicy.isLoopbackAddress），只读策略下连之前就被拒。
     static func resolvedAddresses(for host: String) throws -> [String] {
         if let numeric = SocketCompat.parseIPv4(host) { return [SocketCompat.ipv4AddressString(numeric)] }
-        if host == "::1" { throw Failure.invalidArgument("ipv6_not_supported") }
+        // 策略层认 ::1 是回环；拨号这一层暂时只有 IPv4，所以它和带方括号的写法都在这里说清楚
+        if host == "::1" || host == "[::1]" { throw Failure.invalidArgument("ipv6_not_supported") }
         guard host.lowercased() == "localhost" else { throw Failure.invalidArgument("hostname_not_supported") }
         let addresses = SocketCompat.resolveIPv4Hosts("localhost").compactMap { text in
             SocketCompat.parseIPv4(text).map(SocketCompat.ipv4AddressString)
@@ -380,7 +406,8 @@ public final class NT4Client: @unchecked Sendable {
     private func performHandshake(_ fd: Int32, host: String, port: UInt16) throws -> [UInt8] {
         guard let keyBytes = SocketCompat.secureRandomBytes(16) else { throw Failure.systemRandomUnavailable }
         let key = Data(keyBytes).base64EncodedString()
-        var request = "GET /nt HTTP/1.1\r\n"
+        // NT4 的连接路径是 /nt/<客户端名>：ntcore 一类服务端只认这个形式，不带名字的 /nt 会被拒
+        var request = "GET /nt/\(options.clientName) HTTP/1.1\r\n"
         request += "Host: \(host):\(port)\r\n"
         request += "Upgrade: websocket\r\n"
         request += "Connection: Upgrade\r\n"
@@ -866,12 +893,14 @@ public final class NT4Client: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// 处理一条顶层 msgpack 数组，返回更新后的服务端时间戳。不是数组或结构不对就跳过。
+    /// 处理一条顶层 msgpack 数组，返回更新后的服务端时间戳。不是数组、是空数组或结构不对就跳过。
     private func applyBinaryArray(_ bytes: [UInt8], at offset: Int, length: Int, serverTime: Int64) -> Int64 {
         var timestamp = serverTime
-        guard let elements = NT4Client.msgpackArrayElements(bytes, at: offset, length: length) else { return timestamp }
-        let first = elements[0]
-        if NT4Client.msgpackArrayElements(bytes, at: first.offset, length: first.length) != nil {
+        // 空数组（0x90、0xDC 0x00 0x00、0xDD 0x00 0x00 0x00 0x00）也是合法的 msgpack，只是没有第一个元素：
+        // 按结构不对处理，跳过。对端发一个字节就能让进程崩的事在这里堵住
+        guard let elements = NT4Client.msgpackArrayElements(bytes, at: offset, length: length),
+              let head = elements.first else { return timestamp }
+        if NT4Client.msgpackArrayElements(bytes, at: head.offset, length: head.length) != nil {
             // 标准写法：[ts] 设置时间戳，[topicId, value] 用当前时间戳
             for element in elements {
                 guard let inner = NT4Client.msgpackArrayElements(bytes, at: element.offset, length: element.length) else { continue }

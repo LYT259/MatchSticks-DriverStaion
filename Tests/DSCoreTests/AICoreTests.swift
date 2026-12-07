@@ -14,6 +14,8 @@ func runAllAICoreTests() {
     runTest("aiInputArbitrator", aiInputArbitratorTests)
     runTest("aiUntrustedData", aiUntrustedDataTests)
     runTest("aiAuditLog", aiAuditLogTests)
+    runTest("aiAuditLogReopen", aiAuditLogReopenTests)
+    runTest("aiSafePath", aiSafePathTests)
 }
 
 func aiTempDirectory(_ label: String) -> URL {
@@ -114,6 +116,78 @@ func aiJSONCodecTests() {
     } catch {
         check(false, "JSON rejects invalid UTF-8 with AIJSONDecodeError")
     }
+
+    // 指数标记大小写等价（#161）：大写 E 曾被写成 'n' 的字节，合法的数字因此报 trailing data
+    check((try? AIJSON.decode("1E5"))?.doubleValue == 100_000, "1E5 parses")
+    check((try? AIJSON.decode("1.5E-3"))?.doubleValue == 0.0015, "1.5E-3 parses")
+    check((try? AIJSON.decode("-2E+4"))?.doubleValue == -20_000, "-2E+4 parses")
+    check((try? AIJSON.decode("[1e5,1E5,1E+2,2.5E2]"))?.arrayValue?.compactMap { $0.doubleValue }
+          == [100_000, 100_000, 100, 250], "e and E mean the same thing")
+    check((try? AIJSON.decode("{\"v\":6.02E23}"))?["v"].doubleValue == 6.02e23, "an uppercase E inside an object")
+    rejects("1n5", "'n' where an exponent marker belongs", "trailingData")
+    rejects("{\"a\":1E}", "an uppercase exponent marker without digits", "invalidNumber")
+
+    // UTF-8 按字节严格校验（#161）：非法序列会被换成 3 字节的 U+FFFD，长度不变的那一类以前漏过
+    func rejectsBytes(_ bytes: [UInt8], _ label: String) {
+        do {
+            _ = try AIJSON.decode(Data(bytes))
+            check(false, "JSON rejects \(label)")
+        } catch let error as AIJSONDecodeError {
+            check(aiCaseName(error) == "invalidUTF8", "JSON rejects \(label) as invalidUTF8 (got \(error))")
+        } catch {
+            check(false, "JSON rejects \(label) with AIJSONDecodeError")
+        }
+    }
+    func quoted(_ bytes: [UInt8]) -> [UInt8] { [0x22] + bytes + [0x22] }
+    rejectsBytes(quoted([0xF0, 0x90, 0x80]), "a 4-byte sequence cut to 3 bytes")
+    rejectsBytes(quoted([0xE0, 0x80, 0x80]), "an overlong 3-byte encoding of NUL")
+    rejectsBytes(quoted([0xE0, 0x9F, 0xBF]), "an overlong 3-byte encoding of U+07FF")
+    rejectsBytes(quoted([0xED, 0xA0, 0x80]), "a UTF-8 encoded high surrogate")
+    rejectsBytes(quoted([0xED, 0xBF, 0xBF]), "a UTF-8 encoded low surrogate")
+    rejectsBytes([0x5B, 0x22, 0xEF, 0xBF, 0xBD, 0xF0, 0x90, 0x80, 0x22, 0x5D], "an invalid sequence after a real U+FFFD")
+    rejectsBytes([0x5B, 0x22, 0xF0, 0x9F, 0x98, 0x80, 0x22, 0x2C, 0x22, 0xE0, 0x80, 0x80, 0x22, 0x5D],
+                 "an invalid sequence after a valid 4-byte character")
+    rejectsBytes(quoted([0xC0, 0xAF]), "an overlong 2-byte encoding")
+    rejectsBytes(quoted([0xF0, 0x8F, 0xBF, 0xBF]), "an overlong 4-byte encoding")
+    rejectsBytes(quoted([0xF4, 0x90, 0x80, 0x80]), "a code point above U+10FFFF")
+    rejectsBytes(quoted([0xF8, 0x88, 0x80, 0x80, 0x80]), "a 5-byte sequence")
+    rejectsBytes(quoted([0xFF]), "0xFF")
+    rejectsBytes(quoted([0x80]), "a stray continuation byte")
+    rejectsBytes(quoted([0xBF, 0x41]), "a continuation byte followed by ASCII")
+    rejectsBytes(quoted([0xC2]), "a 2-byte lead at the end of input")
+    rejectsBytes(quoted([0xE4, 0xB8]), "a 3-byte sequence cut to 2 bytes")
+    rejectsBytes(quoted([0xF0, 0x9F, 0x98]), "a 4-byte sequence cut to 3 bytes before the closing quote")
+    rejectsBytes(quoted([0xF0, 0x9F, 0x98, 0x80, 0xC2]), "a lead byte at the end after a valid character")
+    rejectsBytes(quoted([0xC2, 0x41]), "a lead byte followed by ASCII")
+    rejectsBytes(quoted([0xE4, 0xB8, 0x41]), "a 3-byte lead followed by ASCII")
+    rejectsBytes(quoted([0xF0, 0x90, 0x41, 0x80]), "a 4-byte sequence with ASCII in the middle")
+    rejectsBytes(Data("[]".utf8) + [0xC2], "an invalid sequence after valid JSON")
+    check((try? AIJSON.decode(Data(quoted([0xE4, 0xB8, 0xAD, 0xF0, 0x9F, 0x98, 0x80, 0xEF, 0xBF, 0xBD]))))?.stringValue
+          == "中😀\u{FFFD}", "valid UTF-8 of every length passes unchanged, including a real U+FFFD")
+    check((try? AIJSON.decode(Data(quoted([0xEF, 0xBF, 0xBD]))))?.stringValue == "\u{FFFD}", "U+FFFD written by a client is kept as data")
+    // 与标准库的修复式解码器逐项对照：解码再编回 UTF-8，当且仅当输入合法时与原字节逐一相同
+    // （任何坏序列都会被换成 U+FFFD 而改变字节）。覆盖每一类首字节，配上全部第二字节和边界附近的后续字节。
+    var compared = 0
+    var mismatches = 0
+    func compareWithStandardLibrary(_ bytes: [UInt8]) {
+        compared += 1
+        let roundTrips = Array(String(decoding: bytes, as: UTF8.self).utf8) == bytes
+        if AIJSON.isValidUTF8(bytes) != roundTrips { mismatches += 1 }
+    }
+    for lead in [0x00, 0x7F, 0x80, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF4, 0xF5, 0xFF] {
+        compareWithStandardLibrary([UInt8(lead)])
+        for second in 0...255 {
+            compareWithStandardLibrary([UInt8(lead), UInt8(second)])
+            for third in [0x00, 0x7F, 0x80, 0x9F, 0xA0, 0xBF, 0xC0, 0xFF] {
+                compareWithStandardLibrary([UInt8(lead), UInt8(second), UInt8(third)])
+                for fourth in [0x7F, 0x80, 0xBF, 0xC0] {
+                    compareWithStandardLibrary([UInt8(lead), UInt8(second), UInt8(third), UInt8(fourth)])
+                }
+            }
+        }
+    }
+    check(compared > 100_000 && mismatches == 0,
+          "byte-level UTF-8 validation agrees with the standard library's strict decoder on \(compared) sequences (\(mismatches) mismatches)")
 
     // 嵌套深度有上限：默认 64 层，超了报错而不是栈溢出
     let deep = String(repeating: "[", count: 70) + String(repeating: "]", count: 70)
@@ -331,6 +405,45 @@ func aiPolicyTargetTests() {
         check(!AIPolicy.isLoopbackHost(host), "\(host) is not loopback")
     }
     check(AIPolicy.isLoopbackAddress("127.0.0.1") && !AIPolicy.isLoopbackAddress("128.0.0.1"), "loopback is 127.0.0.0/8")
+
+    // IPv6 回环（#160）：策略层认 ::1，方括号写法是同一个地址；拨号层另有自己的限制（ipv6_not_supported）
+    check(AIPolicy.isLoopbackAddress("::1") && AIPolicy.isLoopbackAddress("[::1]"),
+          "::1 is a loopback address, bracketed or not")
+    let ipv6 = AIPolicyTarget.verify(configuredHost: "::1", resolvedAddresses: ["::1"], peerAddress: "::1")
+    check(ipv6.verifiedLoopback && ipv6.rejection == nil, "an all-::1 target is a verified loopback target")
+    let dualStack = AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: ["::1", "127.0.0.1"],
+                                          peerAddress: "127.0.0.1")
+    check(dualStack.verifiedLoopback && dualStack.rejection == nil,
+          "a dual-stack localhost answer connected over IPv4 is a verified loopback target")
+    let overV6 = AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: ["::1", "127.0.0.1"], peerAddress: "::1")
+    check(overV6.verifiedLoopback && overV6.rejection == nil,
+          "a dual-stack localhost answer connected over ::1 is a verified loopback target")
+
+    // 只认规范写法：展开的 IPv6、前导零、IPv4 映射地址都不当回环
+    for text in ["0:0:0:0:0:0:0:1", "0000:0000:0000:0000:0000:0000:0000:0001", "0::1", "::01", "::0", "::", "::2",
+                 "0:0:0:0:0:0:0:0", "::ffff:127.0.0.1", "::ffff:7f00:1", "0:0:0:0:0:ffff:7f00:1",
+                 "127.0.0.01", "0127.0.0.1", "127.000.000.001", "127.0.0.0.1", "127.0.0.1 ", "[::1].evil.example",
+                 "[::1]:9000"] {
+        check(!AIPolicy.isLoopbackAddress(text) && !AIPolicy.isLoopbackHost(text),
+              "\(text.debugDescription) is not accepted as loopback")
+    }
+    check(AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: ["::ffff:127.0.0.1"], peerAddress: nil)
+            .rejection?.reason == "resolved_target_not_loopback",
+          "an IPv4-mapped loopback address in the answer is rejected")
+    check(AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: ["::1", "::ffff:127.0.0.1"], peerAddress: nil)
+            .rejection?.reason == "resolved_target_not_loopback",
+          "one IPv4-mapped address next to ::1 is still a rejection")
+    check(AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: ["::1", "127.0.0.1"], peerAddress: "::ffff:127.0.0.1")
+            .rejection?.reason == "peer_not_loopback",
+          "an IPv4-mapped peer is not a loopback peer")
+    let mapped = AIPolicyTarget.verify(configuredHost: "::ffff:127.0.0.1", resolvedAddresses: ["::ffff:127.0.0.1"],
+                                       peerAddress: "::ffff:127.0.0.1")
+    check(!mapped.verifiedLoopback && mapped.rejection == nil, "an IPv4-mapped target is treated as a real target, not as loopback")
+    let padded = AIPolicyTarget.verify(configuredHost: "127.0.0.01", resolvedAddresses: ["127.0.0.1"], peerAddress: "127.0.0.1")
+    check(!padded.verifiedLoopback && padded.rejection == nil, "a zero-padded IPv4 literal is treated as a real target, not as loopback")
+    check(AIPolicyTarget.verify(configuredHost: "localhost", resolvedAddresses: ["127.0.0.01"], peerAddress: nil)
+            .rejection?.reason == "resolved_target_not_loopback",
+          "a zero-padded address in the answer is rejected")
 
     // 三重核验：配置目标、解析结果、已连接对端
     func rejection(_ host: String, _ resolved: [String]?, _ peer: String?) -> AIDenial? {
@@ -913,7 +1026,244 @@ func aiUntrustedDataTests() {
 // MARK: 审计
 
 func aiAuditLogTests() {
-    try? aiAuditLogBody()
+    do {
+        try aiAuditLogBody()
+    } catch {
+        // 测试体中途抛错也算失败。以前这里用 try? 吞掉：重开非空日志一失败，后面一整段断言被静默跳过，
+        // 套件照样报通过（#159 就是这样漏过去的）。
+        check(false, "the audit log test body ran to the end (\(error))")
+    }
+}
+
+/// 建一条悬空符号链接（目标不存在）。建不出来（平台不给权限）时返回 false，调用方据此跳过对应断言。
+private func aiMakeDanglingLink(_ link: URL, to target: URL) -> Bool {
+    try? FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+    return AISafePath.isSymbolicLink(link) && !FileManager.default.fileExists(atPath: target.path)
+}
+
+private func aiIsSymlinkRejection(_ error: Error?) -> Bool {
+    if case .symbolicLinkRejected? = error as? AIAuditLog.Failure { return true }
+    return false
+}
+
+/// contained 按解析符号链接之后的位置判断，子路径还不存在时也一样（#167）。
+/// 根目录和子路径的写法可以不同：一边经由指向根目录的链接来写，另一边按真实位置写。
+/// Foundation 的 resolvingSymlinksInPath 只认整条都存在的路径，不存在的子路径以前一个链接也不解析：
+/// 于是「在根内」的路径被判成「不在根内」；链接指向根目录之外时反过来，不存在的路径被判成「在根内」。
+func aiSafePathTests() {
+    let manager = FileManager.default
+    let root = aiTempDirectory("safe-path")
+    let outside = root.deletingLastPathComponent().appendingPathComponent(root.lastPathComponent + "-outside", isDirectory: true)
+    defer {
+        try? manager.removeItem(at: root)
+        try? manager.removeItem(at: outside)
+    }
+    func spellings(_ child: URL, _ root: URL) -> String {
+        "\(AISafePath.canonicalURL(child).path) in \(AISafePath.canonicalURL(root).path)"
+    }
+    let real = root.appendingPathComponent("real", isDirectory: true)
+    aiMakeDirectory(real)
+    let alias = root.appendingPathComponent("alias", isDirectory: true)
+    try? manager.createSymbolicLink(at: alias, withDestinationURL: real)
+    guard AISafePath.isSymbolicLink(alias) else {
+        check(true, "a symbolic link to a directory cannot be created on this platform; the containment checks through links are skipped")
+        return
+    }
+    let missing = "a/b/c.txt"
+
+    // 子路径还不存在：根目录经由链接写、子路径按真实位置写，或者反过来
+    check(AISafePath.contained(real.appendingPathComponent(missing), within: real),
+          "a missing path below the root itself is contained (\(spellings(real.appendingPathComponent(missing), real)))")
+    check(AISafePath.contained(alias.appendingPathComponent(missing), within: real),
+          "a missing path spelled through a link to the root is contained in the root (\(spellings(alias.appendingPathComponent(missing), real)))")
+    check(AISafePath.contained(real.appendingPathComponent(missing), within: alias),
+          "a missing path below the root is contained when the root is spelled through a link (\(spellings(real.appendingPathComponent(missing), alias)))")
+    check(AISafePath.contained(alias.appendingPathComponent(missing), within: alias),
+          "a missing path is contained when both sides are spelled through a link (\(spellings(alias.appendingPathComponent(missing), alias)))")
+
+    // 文件存在时本来就对，别改坏
+    let existing = real.appendingPathComponent("exists.txt")
+    try? Data("x".utf8).write(to: existing)
+    check(AISafePath.contained(alias.appendingPathComponent("exists.txt"), within: real)
+          && AISafePath.contained(existing, within: alias),
+          "an existing file is contained whichever way the two sides are spelled")
+
+    // 链接指向根目录之外：经它往下的路径还不存在，也不算在根内
+    aiMakeDirectory(outside)
+    let escaping = real.appendingPathComponent("escape", isDirectory: true)
+    try? manager.createSymbolicLink(at: escaping, withDestinationURL: outside)
+    if AISafePath.isSymbolicLink(escaping) {
+        check(!AISafePath.contained(escaping.appendingPathComponent(missing), within: real),
+              "a missing path under a link that leads outside the root is not contained (\(spellings(escaping.appendingPathComponent(missing), real)))")
+        try? Data("x".utf8).write(to: outside.appendingPathComponent("exists.txt"))
+        check(!AISafePath.contained(escaping.appendingPathComponent("exists.txt"), within: real),
+              "an existing file under a link that leads outside the root is not contained")
+    } else {
+        check(true, "a second symbolic link cannot be created on this platform; the checks through a link out of the root are skipped")
+    }
+
+    // 悬空链接：目标还不存在，链接本身在根目录里。经它往下的路径按链接指向的位置算，不按链接所在的位置算
+    let dangling = real.appendingPathComponent("dangling", isDirectory: true)
+    if aiMakeDanglingLink(dangling, to: outside.appendingPathComponent("not-yet")) {
+        check(!AISafePath.contained(dangling.appendingPathComponent(missing), within: real),
+              "a missing path under a dangling link inside the root is not contained (\(spellings(dangling.appendingPathComponent(missing), real)))")
+        check(!AISafePath.contained(dangling, within: real),
+              "a dangling link inside the root is judged by where it points (\(spellings(dangling, real)))")
+    } else {
+        check(true, "a dangling symbolic link cannot be created on this platform; the dangling-link checks are skipped")
+    }
+
+    #if os(Windows)
+    // Windows 打开路径时去掉组件末尾的点：带点的写法打开的是同一个目录。根目录用带点的写法写，子路径还不存在
+    let dotted = URL(fileURLWithPath: root.path + ".", isDirectory: true)
+    if manager.fileExists(atPath: dotted.path) {
+        let dottedChild = URL(fileURLWithPath: dotted.path + "/" + missing)
+        check(AISafePath.contained(dottedChild, within: root),
+              "a missing path under a dotted spelling of the root is contained in the root (\(spellings(dottedChild, root)))")
+        check(AISafePath.contained(real.appendingPathComponent(missing), within: dotted),
+              "a missing path below the root is contained when the root is spelled with a trailing dot (\(spellings(real.appendingPathComponent(missing), dotted)))")
+    } else {
+        check(true, "a trailing dot is not folded into the name on this platform; the dotted-root checks are skipped")
+    }
+    #endif
+}
+
+func aiAuditLogReopenTests() {
+    do {
+        try aiAuditLogReopenBody()
+    } catch {
+        check(false, "the audit log reopen test body ran to the end (\(error))")
+    }
+}
+
+/// #159：非空日志关闭后要能重开并接着编号；指向不存在目标的符号链接在三处写入路径上都要被拒绝。
+private func aiAuditLogReopenBody() throws {
+    let root = aiTempDirectory("audit-reopen")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let manager = FileManager.default
+
+    // 重开一个非空的日志并接着写。只写打开的句柄读不了尾部，以前每次重启都报 cannot open。
+    let continuing = root.appendingPathComponent("continuing", isDirectory: true)
+    try manager.createDirectory(at: continuing, withIntermediateDirectories: true)
+    var tick = Date(timeIntervalSince1970: 2_000)
+    guard let first = try? AIAuditLog(directory: continuing, clock: { tick }) else {
+        check(false, "a fresh audit log opens")
+        return
+    }
+    first.append(session: "a", action: "one", decision: .allowed)
+    tick = tick.addingTimeInterval(1)
+    first.append(session: "a", action: "two", decision: .allowed)
+    first.close()
+    do {
+        let second = try AIAuditLog(directory: continuing, clock: { tick })
+        defer { second.close() }
+        tick = tick.addingTimeInterval(1)
+        check(second.append(session: "b", action: "three", decision: .allowed), "a reopened non-empty log accepts the next record")
+        let continued = try second.read(AIAuditLog.Query(newestFirst: false))
+        check(continued.map(\.sequence) == [1, 2, 3], "sequence numbers continue after a reopen (\(continued.map(\.sequence)))")
+        check(continued.map(\.action) == ["one", "two", "three"] && continued.map(\.sessionID) == ["a", "a", "b"],
+              "the records written before the reopen are intact")
+        let onDisk = try Data(contentsOf: second.fileURL)
+        check(try second.exportJSONL(AIAuditLog.Query(newestFirst: false)) == onDisk,
+              "the file on disk holds exactly the exported records, with nothing lost or doubled at the seam")
+    } catch {
+        check(false, "a non-empty audit log reopens (\(error))")
+    }
+    // 第三次重开：序号继续递增，不会从头再来
+    do {
+        let third = try AIAuditLog(directory: continuing, clock: { tick })
+        defer { third.close() }
+        check(third.append(session: "c", action: "four", decision: .allowed), "a second reopen accepts the next record")
+        let records = try third.read(AIAuditLog.Query(newestFirst: false))
+        check(records.map(\.sequence) == [1, 2, 3, 4] && records.map(\.action) == ["one", "two", "three", "four"],
+              "two reopens keep every record and keep the sequence strictly increasing (\(records.map(\.sequence)))")
+    } catch {
+        check(false, "the audit log reopens a second time (\(error))")
+    }
+    // 重开之前最后一条写了一半：续写的序号不与任何一条完整记录重复
+    let torn = root.appendingPathComponent("torn", isDirectory: true)
+    try manager.createDirectory(at: torn, withIntermediateDirectories: true)
+    try Data("{\"seq\":7,\"time\":1,\"session\":\"a\",\"action\":\"x\",\"params\":null,\"decision\":\"allowed\"}\n{\"seq\":8,\"ti".utf8)
+        .write(to: torn.appendingPathComponent(AIAuditLog.fileName))
+    do {
+        let healed = try AIAuditLog(directory: torn)
+        defer { healed.close() }
+        check(healed.append(session: "b", action: "next", decision: .allowed), "a log whose last line is torn still reopens")
+        let healedRecords = try healed.read(AIAuditLog.Query(newestFirst: false))
+        check(healedRecords.last?.sequence == 8 && healedRecords.count == 2,
+              "the record after a torn line takes the sequence the torn line claimed (\(healedRecords.map(\.sequence)))")
+    } catch {
+        check(false, "a log with a torn last line reopens (\(error))")
+    }
+
+    // 悬空的符号链接：FileManager 眼里它「不存在」，先查存在性会把它当成还没有文件，跟着链接去目录外建目标
+    let linkAtLog = root.appendingPathComponent("dangling").appendingPathComponent(AIAuditLog.fileName)
+    let dangling = root.appendingPathComponent("dangling", isDirectory: true)
+    try manager.createDirectory(at: dangling, withIntermediateDirectories: true)
+    let target1 = root.appendingPathComponent("outside-target-1.jsonl")
+    if aiMakeDanglingLink(linkAtLog, to: target1) {
+        do {
+            _ = try AIAuditLog(directory: dangling)
+            check(false, "a dangling symbolic link at the audit file is rejected at open")
+        } catch {
+            check(aiIsSymlinkRejection(error), "a dangling symbolic link at the audit file is rejected as a symbolic link (\(error))")
+        }
+        check(!manager.fileExists(atPath: target1.path), "opening does not follow the dangling link to create its target")
+        check(AISafePath.isSymbolicLink(linkAtLog), "the dangling link itself is left in place")
+    } else {
+        check(true, "a dangling symbolic link cannot be created on this platform; the dangling-link check at the audit file is skipped")
+    }
+
+    // 轮转备份的位置上是一条悬空链接：不轮转，记录照写，链接不被替换，目标不被建出来
+    let rotating = root.appendingPathComponent("rotating-link", isDirectory: true)
+    try manager.createDirectory(at: rotating, withIntermediateDirectories: true)
+    let linkAtRotated = rotating.appendingPathComponent(AIAuditLog.rotatedFileName)
+    let target2 = root.appendingPathComponent("outside-target-2.jsonl")
+    if aiMakeDanglingLink(linkAtRotated, to: target2) {
+        var small = AIAuditLog.Options()
+        small.maximumFileBytes = 600
+        guard let blocked = try? AIAuditLog(directory: rotating, options: small) else {
+            check(false, "an audit log opens next to a dangling link in the rotated slot")
+            return
+        }
+        defer { blocked.close() }
+        var written = 0
+        for index in 0..<40 where blocked.append(session: "s", action: "status", parameters: ["n": .int(Int64(index))], decision: .allowed) {
+            written += 1
+        }
+        check(written == 40, "records keep being written when the rotated slot is a dangling link (\(written) of 40)")
+        check(AISafePath.isSymbolicLink(linkAtRotated), "rotation does not replace a dangling link")
+        check(!manager.fileExists(atPath: target2.path), "rotation does not follow the dangling link")
+        check((try? blocked.read(AIAuditLog.Query(newestFirst: false)))?.count == 40, "no record is lost when rotation is blocked")
+        check(aiIsSymlinkRejection(blocked.lastWriteFailure),
+              "the blocked rotation is reported as a rejected symbolic link (\(String(describing: blocked.lastWriteFailure)))")
+    } else {
+        check(true, "a dangling symbolic link cannot be created on this platform; the dangling-link check at the rotated slot is skipped")
+    }
+
+    // 导出目标是一条悬空链接
+    let source = root.appendingPathComponent("source", isDirectory: true)
+    try manager.createDirectory(at: source, withIntermediateDirectories: true)
+    guard let exported = try? AIAuditLog(directory: source) else {
+        check(false, "an audit log opens for the export check")
+        return
+    }
+    defer { exported.close() }
+    exported.append(session: "s", action: "status", decision: .allowed)
+    let linkAtExport = root.appendingPathComponent("export-dangling.jsonl")
+    let target3 = root.appendingPathComponent("outside-target-3.jsonl")
+    if aiMakeDanglingLink(linkAtExport, to: target3) {
+        do {
+            try exported.export(to: linkAtExport)
+            check(false, "export(to:) refuses a dangling symbolic link as destination")
+        } catch {
+            check(aiIsSymlinkRejection(error), "export(to:) refuses a dangling symbolic link as a symbolic link (\(error))")
+        }
+        check(!manager.fileExists(atPath: target3.path), "export does not follow the dangling link to create its target")
+        check(AISafePath.isSymbolicLink(linkAtExport), "the dangling destination link is left in place")
+    } else {
+        check(true, "a dangling symbolic link cannot be created on this platform; the dangling-link check at the export destination is skipped")
+    }
 }
 
 private func aiAuditLogBody() throws {
@@ -984,6 +1334,19 @@ private func aiAuditLogBody() throws {
     let parameterBytes = big.first.map { AIJSON.encodeToString($0.parameters).utf8.count } ?? -1
     check(parameterBytes > 0 && parameterBytes <= AIAuditRecord.defaultMaximumParameterBytes,
           "parameters are bounded in the log (\(parameterBytes) bytes)")
+    // 上限管的是换完之后的整个值：包装的键，以及转义之后还会变长的内容，都算在里面（#164）
+    let escapingBlob: AIJSON = ["blob": .string(String(repeating: "\"\\\u{1B}", count: 20_000))]
+    reopened.append(session: "s", action: "big-escaped", parameters: escapingBlob, decision: .allowed)
+    if let escapedDigest = try reopened.read(AIAuditLog.Query(limit: 1)).first {
+        let escapedBytes = AIJSON.encodeToString(escapedDigest.parameters).utf8.count
+        check(escapedBytes <= AIAuditRecord.defaultMaximumParameterBytes,
+              "a digest that grows when it is escaped is still within the limit (\(escapedBytes) bytes)")
+        check(escapedDigest.parameters["truncated"].boolValue == true
+              && escapedDigest.parameters["originalBytes"].intValue == Int64(AIJSON.encodeToString(escapingBlob).utf8.count),
+              "a truncated digest says so and keeps the original size (\(String(describing: escapedDigest.parameters["originalBytes"].intValue)))")
+    } else {
+        check(false, "the escaped digest is read back")
+    }
 
     // 轮转：到量就换文件，磁盘上最多两份
     var tinyOptions = AIAuditLog.Options()
@@ -1020,7 +1383,8 @@ private func aiAuditLogBody() throws {
 
     // 路径工具
     let inner = root.appendingPathComponent("a/b/c.txt")
-    check(AISafePath.contained(inner, within: root), "a path below the root is contained")
+    check(AISafePath.contained(inner, within: root),
+          "a path below the root is contained (\(AISafePath.canonicalURL(inner).path) in \(AISafePath.canonicalURL(root).path))")
     check(!AISafePath.contained(root, within: root), "the root itself is not strictly contained")
     let sibling = root.deletingLastPathComponent().appendingPathComponent(root.lastPathComponent + "-sibling/x")
     check(!AISafePath.contained(sibling, within: root), "a sibling with the same prefix is not contained")
@@ -1028,7 +1392,12 @@ private func aiAuditLogBody() throws {
     #if !os(Windows)
     let alias = root.appendingPathComponent("alias")
     try? FileManager.default.createSymbolicLink(at: alias, withDestinationURL: directory)
-    check(AISafePath.isSymbolicLink(alias) && AISafePath.isDirectory(alias), "a symbolic link is reported as a link")
-    check(AISafePath.canonicalURL(root.appendingPathComponent("alias/x")).path.hasSuffix("/log/x"), "canonicalURL resolves links")
+    check(AISafePath.isSymbolicLink(alias), "a symbolic link is reported as a link")
+    // isDirectory 只认路径本身，不跟随链接：指向目录的链接不算目录。这两条断言以前写成相反的期望，
+    // 而且因为测试体在重开处就断了，从来没有执行到（#159）
+    check(!AISafePath.isDirectory(alias), "a symbolic link to a directory is not reported as a directory")
+    try? Data("x".utf8).write(to: directory.appendingPathComponent("x"))
+    check(AISafePath.canonicalURL(root.appendingPathComponent("alias/x")).path.hasSuffix("/log/x"),
+          "canonicalURL resolves links in front of an existing file")
     #endif
 }

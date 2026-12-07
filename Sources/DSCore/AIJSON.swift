@@ -71,9 +71,9 @@ public extension AIJSON {
     static func decode(_ data: Data, maxDepth: Int = AIJSON.defaultMaximumDepth) throws -> AIJSON {
         let bytes = [UInt8](data)
         guard !bytes.isEmpty else { throw AIJSONDecodeError.empty }
-        // 先整体校验 UTF-8：非法序列会被 String(decoding:) 换成 3 字节的 U+FFFD，长度必然改变
-        let repaired = String(decoding: bytes, as: UTF8.self)
-        guard repaired.utf8.count == bytes.count else { throw AIJSONDecodeError.invalidUTF8 }
+        // 先整体按字节校验 UTF-8。不能拿 String(decoding:) 修复后的长度来判断：它把一段非法序列换成 3 字节的 U+FFFD，
+        // 截断的 4 字节序列（剩 3 字节）、过长编码、UTF-8 形式的代理项本来就是 3 字节，换完长度不变，会漏过去。
+        guard AIJSON.isValidUTF8(bytes) else { throw AIJSONDecodeError.invalidUTF8 }
         var parser = AIJSONParser(bytes: bytes, maxDepth: max(1, maxDepth))
         parser.skipWhitespace()
         // 只有空白的输入与空输入是一回事
@@ -86,6 +86,41 @@ public extension AIJSON {
 
     static func decode(_ text: String, maxDepth: Int = AIJSON.defaultMaximumDepth) throws -> AIJSON {
         try decode(Data(text.utf8), maxDepth: maxDepth)
+    }
+}
+
+public extension AIJSON {
+    /// 严格按字节校验 UTF-8（RFC 3629）：拒绝孤立的续字节、过长编码、UTF-8 形式的 UTF-16 代理项、
+    /// 超出 U+10FFFF 的码点、被截断的序列，以及 5 字节以上的旧写法。不依赖平台上的解码器怎么修复坏输入。
+    static func isValidUTF8(_ bytes: [UInt8]) -> Bool {
+        var index = 0
+        while index < bytes.count {
+            let lead = bytes[index]
+            if lead < 0x80 { index += 1; continue }
+            // 首字节之后还有几个续字节，以及首字节携带的低几位
+            let rest: Int
+            var code: UInt32
+            switch lead {
+            case 0xC2...0xDF: rest = 1; code = UInt32(lead & 0x1F)
+            case 0xE0...0xEF: rest = 2; code = UInt32(lead & 0x0F)
+            case 0xF0...0xF4: rest = 3; code = UInt32(lead & 0x07)
+            default: return false   // 0x80...0xBF 孤立的续字节；0xC0、0xC1 只能表示过长编码；0xF5 以上超出 U+10FFFF
+            }
+            guard index + rest < bytes.count else { return false }
+            for offset in 1...rest {
+                let byte = bytes[index + offset]
+                guard byte & 0xC0 == 0x80 else { return false }
+                code = code << 6 | UInt32(byte & 0x3F)
+            }
+            // rest 是续字节数：2 表示 3 字节序列，3 表示 4 字节序列
+            switch rest {
+            case 2 where code < 0x800 || (code >= 0xD800 && code <= 0xDFFF): return false
+            case 3 where code < 0x10000 || code > 0x10FFFF: return false
+            default: break
+            }
+            index += rest + 1
+        }
+        return true
     }
 }
 
@@ -238,7 +273,7 @@ private struct AIJSONParser {
             while index < bytes.count, Self.isDigit(bytes[index]) { index += 1 }
             if index == fractionStart { throw AIJSONDecodeError.invalidNumber(index) }
         }
-        if index < bytes.count, bytes[index] == 0x65 || bytes[index] == 0x6E {
+        if index < bytes.count, bytes[index] == 0x65 || bytes[index] == 0x45 {   // e 或 E
             integral = false
             index += 1
             if index < bytes.count, bytes[index] == 0x2B || bytes[index] == 0x2D { index += 1 }

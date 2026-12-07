@@ -12,6 +12,7 @@ func aiRunIPCHostTests() {
     runTest("aiIPCHostAbuse", aiIPCHostAbuseTests)
     runTest("aiIPCHostCloseGrace", aiIPCHostCloseGraceTests)
     runTest("aiIPCHostNT4AndLogs", aiIPCHostNT4AndLogsTests)
+    runTest("aiIPCHostPolicyCut", aiIPCHostPolicyCutTests)
 }
 
 /// 轮询等待一个条件成立（宿主的会话线程是异步的）。
@@ -80,6 +81,8 @@ final class AITestHost {
     let audit: AIAuditLog?
     let source: AITestSource?
     let host: AIIPCHost
+    /// 宿主判策略用的那一份，测试可以像桌面端一样人工改它
+    let authority: AIPolicyAuthority
     /// 宿主被指定写令牌文件的位置
     let tokenFile: String
     private let directories: [URL]
@@ -121,8 +124,10 @@ final class AITestHost {
             self.audit = nil
         }
         self.source = source
-        host = try AIIPCHost(endpoint: chosen, policy: AIPolicyAuthority(policy: policy), leaseGuard: leaseGuard,
-                         auditLog: self.audit, source: source, options: options)
+        let authority = AIPolicyAuthority(policy: policy)
+        self.authority = authority
+        host = try AIIPCHost(endpoint: chosen, policy: authority, leaseGuard: leaseGuard,
+                             auditLog: self.audit, source: source, options: options)
     }
 
     func cleanup() {
@@ -1287,4 +1292,274 @@ func aiIPCHostNT4AndLogsTests() {
     }
     let midElapsed = Date().timeIntervalSince(midStarted)
     check(midElapsed >= 0.25 && midElapsed < 2.5, "the stream does not wait out its duration (\(midElapsed)s)")
+}
+
+// MARK: 策略中途收紧与租约守卫
+
+/// 客户端拿到的失败，是不是宿主给的这一条拒绝。失败帧里带不回 missing，所以只比错误码与原因。
+private func aiRefused(_ failure: AIIPCClient.Failure?, _ code: AIErrorCode, _ reason: String) -> Bool {
+    guard case .host(let denial)? = failure else { return false }
+    return denial.code == code && denial.reason == reason
+}
+
+/// 人工把宿主的档位切到 Off。收紧总是被接受的。
+private func aiCutToOff(_ fixture: AITestHost, file: StaticString = #file, line: UInt = #line) {
+    guard case .applied = fixture.authority.humanUpdate(to: .preset(.off), controlActive: false) else {
+        check(false, "switching the level to Off is accepted", file: file, line: line)
+        return
+    }
+}
+
+func aiIPCHostPolicyCutTests() {
+    // 1. watch 流做到一半人工切到 Off：当场收尾，剩下的帧不再送
+    do {
+        let fixture = try AITestHost(label: "ipc-cut-watch", audit: true)
+        defer { fixture.cleanup() }
+        guard aiStart(fixture) else { return }
+        let client = fixture.client()
+        guard aiConnect(client) else { return }
+        defer { client.close() }
+        var frames: [(AIJSON, Bool)] = []
+        var ended: AIIPCClient.Failure?
+        do {
+            _ = try client.stream("watch", params: ["count": 5, "intervalMs": 200]) { frame, final in
+                frames.append((frame, final))
+                if frames.count == 1 { aiCutToOff(fixture) }
+            }
+        } catch let failure as AIIPCClient.Failure {
+            ended = failure
+        } catch {
+            check(false, "the cut stream ends with a client failure (\(error))")
+        }
+        check(frames.count > 0 && frames.count < 5 && frames.allSatisfy { !$0.1 },
+              "a watch stream stops when the level is cut to Off (\(frames.count) frames arrived, none marked final)")
+        check(aiRefused(ended, .deniedByPolicy, "ai_interface_off"),
+              "the cut stream ends with DENIED_BY_POLICY ai_interface_off (\(String(describing: ended)))")
+        let cuts = fixture.auditRecords().filter { $0.action == "watch" && $0.decision == .denied }
+        check(cuts.count == 1 && cuts.first?.errorCode == .deniedByPolicy && cuts.first?.reason == "ai_interface_off",
+              "the cut leaves one denied audit record for the stream (\(cuts.count))")
+
+        // 会话还在：切到 Off 之后读请求一律当场被拒，policy 与 schema 照常回答
+        for method in ["status", "console.tail", "logs.list", "logs.export", "nt.list", "nt.get"] {
+            let params: AIJSON = method == "nt.get" ? ["topic": "/X"] : (method == "logs.export" ? ["path": "x"] : [:])
+            check(aiHostDenial(client, method, params)?.reason == "ai_interface_off",
+                  "\(method) is refused at once while the level is Off")
+        }
+        check(aiRefused(aiClientFailure { _ = try client.stream("watch") { _, _ in } }, .deniedByPolicy, "ai_interface_off"),
+              "a new watch stream is refused while the level is Off")
+        check(aiRefused(aiClientFailure { _ = try client.stream("nt.watch") { _, _ in } }, .deniedByPolicy, "ai_interface_off"),
+              "a new nt.watch stream is refused while the level is Off")
+        let report = aiCall(client, "policy")
+        check(report?["configuredLevel"].stringValue == "off" && report?["policy"]["allows"]["attach"].boolValue == false,
+              "policy still answers and reports Off")
+        check(aiCall(client, "schema")?["protocol"].intValue == 1, "schema still answers while the level is Off")
+
+        // 新连接：握手就回绝，原因里带当前档位
+        guard let probe = try? AIRawClient(fixture.endpoint) else {
+            check(false, "a raw client connects to the listener")
+            return
+        }
+        let reply = probe.hello(token: fixture.token)
+        check(aiDenied(reply, "DENIED_BY_POLICY", "ai_interface_off"), "a new handshake is refused while the level is Off")
+        check(reply?["error"]["level"].stringValue == "off", "the refusal names the effective level")
+        probe.close()
+        // 主会话还开着，所以回绝的那一条放手之后应当只剩它
+        check(aiWaitFor { fixture.host.activeSessionCount == 1 }, "the refused handshake does not hold a session slot")
+    } catch {
+        check(false, "the watch cut case runs to the end (\(error))")
+    }
+
+    // 2. nt.watch 流：之后不再有数据时人工切到 Off，也当场收尾，不拖到时限
+    do {
+        let fixture = try AITestHost(label: "ipc-cut-nt", audit: true)
+        defer { fixture.cleanup() }
+        guard let started = aiStartNT4Server() else {
+            check(false, "an NT4 server starts on a loopback port")
+            return
+        }
+        defer { started.server.stop() }
+        var options = NT4Client.Options()
+        options.subscribeOnConnect = [""]
+        let nt4 = NT4Client(options: options)
+        do {
+            try nt4.connect(host: started.host, port: started.port, policy: AIPolicy.headlessReadOnly)
+        } catch {
+            check(false, "the NT4 client connects to the test server (\(error))")
+            return
+        }
+        defer { nt4.disconnect() }
+        fixture.host.attachNT4(nt4)
+        started.server.publish(name: "/SmartDashboard/X", type: "double")
+        guard aiStart(fixture) else { return }
+        let client = fixture.client()
+        guard aiConnect(client) else { return }
+        defer { client.close() }
+        check(aiSetUntilSeen(started.server, name: "/SmartDashboard/X", value: .double(3.25), client: nt4),
+              "the client sees the published value")
+
+        let cutter = Thread {
+            Thread.sleep(forTimeInterval: 0.3)
+            aiCutToOff(fixture)
+        }
+        cutter.start()
+        let streamStarted = Date()
+        let silent = aiClientFailure { _ = try client.stream("nt.watch", params: ["durationMs": 3000]) { _, _ in } }
+        let silentElapsed = Date().timeIntervalSince(streamStarted)
+        check(aiRefused(silent, .deniedByPolicy, "ai_interface_off"),
+              "a silent nt.watch stream ends with DENIED_BY_POLICY when the level is cut to Off (\(String(describing: silent)))")
+        check(silentElapsed >= 0.25 && silentElapsed < 1.5,
+              "the cut does not wait out the duration (\(silentElapsed)s)")
+        let cuts = fixture.auditRecords().filter { $0.action == "nt.watch" && $0.decision == .denied }
+        check(cuts.count == 1 && cuts.first?.reason == "ai_interface_off",
+              "the cut leaves one denied audit record for the NT4 stream (\(cuts.count))")
+    } catch {
+        check(false, "the nt.watch cut case runs to the end (\(error))")
+    }
+
+    // 3. 租约守卫空闲撤权到 Off：请求当场被拒，事件落进审计，policy 报生效档位
+    do {
+        let clock = AIManualClock()
+        var policy = AIPolicy(level: .readOnly)
+        policy.guardrails.idleRevokeSeconds = 1
+        var timing = AILeaseGuard.Timing()
+        timing.idleRevokeTarget = .off
+        let fixture = try AITestHost(label: "ipc-idle-off", policy: policy, audit: true,
+                                     leaseGuard: AILeaseGuard(policy: policy, clock: clock, timing: timing))
+        defer { fixture.cleanup() }
+        guard aiStart(fixture) else { return }
+        let client = fixture.client()
+        guard aiConnect(client) else { return }
+        defer { client.close() }
+        check(aiCall(client, "status") != nil, "status works before the idle timeout")
+        // 放行的请求算活动：离上一次活动 0.6 秒再请求仍然放行，并且空闲计时从这次重新起算
+        clock.advance(by: 0.6)
+        check(aiCall(client, "status") != nil, "a request 0.6 s after the last activity is allowed")
+        clock.advance(by: 0.6)
+        check(aiCall(client, "status") != nil,
+              "the allowed request restarted the idle timer (1.2 s after the handshake, timeout 1 s)")
+        clock.advance(by: 2)
+        let refused = aiHostDenial(client, "status")
+        check(refused?.code == .deniedByPolicy && refused?.reason == "ai_interface_off",
+              "status is refused once the guard has idle-revoked to Off (\(String(describing: refused)))")
+        let idle = fixture.auditRecords().filter { $0.action == "lease.event" && $0.reason == "idleRevoked" }
+        check(idle.count == 1 && idle.first?.errorCode == .deniedByPolicy
+              && idle.first?.parameters["from"].stringValue == "readOnly" && idle.first?.parameters["to"].stringValue == "off",
+              "the idle revocation is in the audit log (\(idle.count))")
+        let report = aiCall(client, "policy")
+        check(report?["configuredLevel"].stringValue == "readOnly" && report?["effectiveLevel"].stringValue == "off"
+              && report?["lease"]["idleDowngraded"].boolValue == true,
+              "policy reports the configured level, the effective level and the downgrade (\(String(describing: report)))")
+        check(aiRefused(aiClientFailure { _ = try client.stream("watch") { _, _ in } }, .deniedByPolicy, "ai_interface_off"),
+              "watch is refused while idle-downgraded to Off")
+    } catch {
+        check(false, "the idle revocation case runs to the end (\(error))")
+    }
+
+    // 4. 流进行中空闲撤权：下一拍就停
+    do {
+        let clock = AIManualClock()
+        var policy = AIPolicy(level: .readOnly)
+        policy.guardrails.idleRevokeSeconds = 1
+        var timing = AILeaseGuard.Timing()
+        timing.idleRevokeTarget = .off
+        let fixture = try AITestHost(label: "ipc-idle-stream", audit: true,
+                                     leaseGuard: AILeaseGuard(policy: policy, clock: clock, timing: timing))
+        defer { fixture.cleanup() }
+        guard aiStart(fixture) else { return }
+        let client = fixture.client()
+        guard aiConnect(client) else { return }
+        defer { client.close() }
+        var frames: [(AIJSON, Bool)] = []
+        var ended: AIIPCClient.Failure?
+        do {
+            _ = try client.stream("watch", params: ["count": 5, "intervalMs": 200]) { frame, final in
+                frames.append((frame, final))
+                // 流自己每一拍都算活动，所以要多拨一段才真的超过空闲时限
+                if frames.count == 1 { clock.advance(by: 2) }
+            }
+        } catch let failure as AIIPCClient.Failure {
+            ended = failure
+        } catch {
+            check(false, "the idle-cut stream ends with a client failure (\(error))")
+        }
+        check(frames.count < 5 && frames.allSatisfy { !$0.1 },
+              "a watch stream stops when the guard idle-revokes to Off (\(frames.count) frames arrived, none marked final)")
+        check(aiRefused(ended, .deniedByPolicy, "ai_interface_off"),
+              "the idle-cut stream ends with DENIED_BY_POLICY ai_interface_off (\(String(describing: ended)))")
+        check(fixture.auditRecords().contains { $0.action == "lease.event" && $0.reason == "idleRevoked" },
+              "the idle revocation that cut the stream is in the audit log")
+    } catch {
+        check(false, "the idle stream case runs to the end (\(error))")
+    }
+
+    // 5. 熔断：策略拒绝喂给租约守卫，窗口内超过阈值就熔断，冷却期内一律 RATE_LIMITED
+    do {
+        let clock = AIManualClock()
+        var timing = AILeaseGuard.Timing()
+        timing.breakerThreshold = 5
+        timing.breakerCooldown = 30
+        let fixture = try AITestHost(label: "ipc-breaker", audit: true,
+                                     leaseGuard: AILeaseGuard(policy: AIPolicy(level: .readOnly), clock: clock, timing: timing))
+        defer { fixture.cleanup() }
+        guard aiStart(fixture) else { return }
+        let client = fixture.client()
+        guard aiConnect(client) else { return }
+        defer { client.close() }
+        aiCutToOff(fixture)
+        var refused: [AIDenial?] = []
+        for _ in 0..<6 { refused.append(aiHostDenial(client, "status")) }
+        check(refused.allSatisfy { $0?.code == .deniedByPolicy && $0?.reason == "ai_interface_off" },
+              "the first six requests are refused by the policy")
+        let trips = fixture.auditRecords().filter { $0.action == "lease.event" && $0.reason == "breakerTripped" }
+        check(trips.count == 1 && trips.first?.errorCode == .rateLimited,
+              "the sixth refusal trips the breaker and lands in the audit log (\(trips.count))")
+        let cooling = aiHostDenial(client, "status")
+        check(cooling?.code == .rateLimited && cooling?.reason == "circuit_breaker_cooldown",
+              "during the cooldown every request is RATE_LIMITED (\(String(describing: cooling)))")
+        check(aiRefused(aiClientFailure { _ = try client.stream("watch") { _, _ in } }, .rateLimited, "circuit_breaker_cooldown"),
+              "streams are rate-limited during the cooldown too")
+        check(aiHostDenial(client, "nt.list")?.reason == "circuit_breaker_cooldown",
+              "NT4 reads without a connection are rate-limited during the cooldown too")
+        // 冷却期内的拒绝不顺延冷却：过了冷却时长，回答的又是策略
+        clock.advance(by: 31)
+        let after = aiHostDenial(client, "status")
+        check(after?.code == .deniedByPolicy && after?.reason == "ai_interface_off",
+              "after the cooldown the policy answers again (\(String(describing: after)))")
+        check(fixture.auditRecords().contains { $0.action == "lease.event" && $0.reason == "breakerCooldownEnded" },
+              "the end of the cooldown is in the audit log")
+        // 半开：冷却后的第一条又被策略拒绝，立刻重新熔断
+        let again = aiHostDenial(client, "status")
+        check(again?.code == .rateLimited && again?.reason == "circuit_breaker_cooldown",
+              "a refusal right after the cooldown trips the breaker again (\(String(describing: again)))")
+    } catch {
+        check(false, "the breaker case runs to the end (\(error))")
+    }
+
+    // 6. 被回绝的握手同样计入熔断
+    do {
+        var timing = AILeaseGuard.Timing()
+        timing.breakerThreshold = 5
+        let fixture = try AITestHost(label: "ipc-breaker-hello", audit: true,
+                                     leaseGuard: AILeaseGuard(policy: AIPolicy(level: .readOnly), clock: AIManualClock(),
+                                                              timing: timing))
+        defer { fixture.cleanup() }
+        guard aiStart(fixture) else { return }
+        aiCutToOff(fixture)
+        var replies: [AIJSON?] = []
+        for _ in 0..<7 {
+            guard let probe = try? AIRawClient(fixture.endpoint) else {
+                check(false, "a raw client connects to the listener")
+                return
+            }
+            replies.append(probe.hello(token: fixture.token))
+            aiEndSession(fixture, probe)
+        }
+        check(replies.prefix(6).allSatisfy { aiDenied($0, "DENIED_BY_POLICY", "ai_interface_off") },
+              "the first six handshakes are refused by the policy")
+        check(aiDenied(replies[6], "RATE_LIMITED", "circuit_breaker_cooldown"), "the seventh handshake hits the breaker")
+        check(fixture.auditRecords().contains { $0.action == "lease.event" && $0.reason == "breakerTripped" },
+              "the trip caused by handshakes is in the audit log")
+    } catch {
+        check(false, "the handshake breaker case runs to the end (\(error))")
+    }
 }
