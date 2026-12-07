@@ -294,11 +294,28 @@ fn x11_ordinary_keys_hit_the_cache_and_never_reload_the_keymap() {
 }
 
 #[test]
-fn x11_raw_key_events_are_subscribed_on_master_devices_only() {
+fn x11_raw_key_events_are_subscribed_on_all_devices_and_deduplicated_by_hierarchy() {
     use matchsticks_driver_station_lib::stop_keys::X11_RAW_KEY_DEVICES;
-    // XInput2.h：XIAllDevices = 0（主设备 + 从设备，一次物理按键各发一条）、XIAllMasterDevices = 1（只有主设备）。
-    // 实测（实体 Linux 主机的 Xvfb，XTEST 假按键）：订阅 0 时每按一次收到从设备、主设备各一条；订阅 1 时恰好一条。
-    assert_eq!(X11_RAW_KEY_DEVICES, 1, "原始按键只订阅主设备：订阅所有设备会让一次按键报两次停机键");
+    // XInput2.h：XIAllDevices = 0（主设备 + 从设备）、XIAllMasterDevices = 1（只有主设备）。
+    // 只订阅主设备时，被客户端从主设备上摘下来的键盘（xinput float、部分 KVM 与输入共享工具）没有主设备，
+    // 它的后台停机键就收不到（Issue #148）。所以订阅所有设备：一次物理按键会从从设备、主设备各来一条，
+    // 从设备那份由层级过滤丢掉（X11Hierarchy，见下）。
+    assert_eq!(X11_RAW_KEY_DEVICES, 0, "原始按键必须订阅所有设备（XIAllDevices）：只订阅主设备会漏掉浮动键盘");
+}
+
+#[test]
+fn x11_listener_selects_raw_keys_and_hierarchy_together_and_filters_by_hierarchy() {
+    // 层级事件只能选在 XIAllDevices 上；同一个 deviceid 传两条掩码是后者覆盖前者（Xorg 1.21 实测：按键一条都收不到）。
+    // 两个事件位必须放进同一个掩码字。
+    let source = read("src/stop_keys.rs");
+    let (_, linux) = platform_blocks(&source)
+        .into_iter()
+        .find(|(attribute, _)| *attribute == "#[cfg(target_os = \"linux\")]")
+        .expect("stop_keys.rs 的 Linux platform 模块");
+    assert!(linux.contains("mask: vec![xinput::XIEventMask::RAW_KEY_PRESS | xinput::XIEventMask::HIERARCHY]"),
+            "原始按键与层级事件必须在同一个掩码字里一起订阅：\n{linux}");
+    assert!(linux.contains("Event::XinputHierarchy("), "必须处理层级变化（XI_HierarchyChanged）：\n{linux}");
+    assert!(linux.contains("raw_key_verdict("), "上报原始按键之前必须先过层级过滤（丢掉已挂载从设备的那一份）：\n{linux}");
 }
 
 // MARK: 订阅线程的失活必须立刻上报，不能等第 0 个线程（审计 follow-up P2）
