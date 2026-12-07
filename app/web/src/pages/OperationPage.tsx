@@ -25,6 +25,8 @@ registerTranslations({
   "重启会中断当前程序。请先确认机器人已失能。": "Restarting interrupts the running program. Make sure the robot is disabled first.",
   "取消": "Cancel", "准备时间": "Preparation Time", "%d 秒": "%d s", "开始前等待": "Pre-match Wait", "过渡": "Transition",
   "拖动调整 %@ 与 %@ 的时长": "Drag to adjust the lengths of %@ and %@", "左右拖动，松开后保存": "Drag left or right; released changes are saved",
+  "操作被拒绝：请确认机器人已连接且处于失能状态。": "Request refused: make sure the robot is connected and disabled.",
+  "维护命令发送失败，请重试。": "Failed to send maintenance request. Try again.",
 });
 
 // NIMode raw values (DSCore): teleoperated = 0, test = 1, autonomous = 2. UI order follows OperationView.
@@ -149,9 +151,25 @@ function MatchTimeline({ timing, onChange }: { timing: TimingConfiguration; onCh
 
 function boundaryKey(boundary: TimingBoundary): string { return `${boundary.left}-${boundary.right}`; }
 
+/** 执行维护请求并返回用户可见错误文案；成功返回 null，不静默吞错。 */
+export async function executeMaintenanceRequest(kind: "restart" | "reboot"): Promise<string | null> {
+  try {
+    const rc = await core.request(kind === "reboot", kind === "restart");
+    if (rc === 0) return null;
+    if (rc === -3) return t("操作被拒绝：请确认机器人已连接且处于失能状态。");
+    console.error(`core_request(${kind}) failed with code ${rc}`);
+    return t("维护命令发送失败，请重试。");
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error(`core_request(${kind}) rejected: ${detail}`);
+    return t("维护命令发送失败，请重试。");
+  }
+}
+
 /** Drive page — port of OperationView. */
 export function OperationPage({ status, derived, onNavigate }: PageProps) {
   const [confirm, setConfirm] = useState<"restart" | "reboot" | null>(null);
+  const [maintenanceError, setMaintenanceError] = useState<string | null>(null);
   const [timing, setTiming] = useState<TimingConfiguration>(loadTiming);
   const [preset, setPreset] = useState<PracticePreset | undefined>(undefined);
   useEffect(() => { presetForYear(timing.seasonYear).then(setPreset).catch(() => undefined); }, [timing.seasonYear]);
@@ -200,13 +218,18 @@ export function OperationPage({ status, derived, onNavigate }: PageProps) {
           </Panel>
           <Panel title={t("机器人维护")} subtitle={t("重启会中断控制。请先确认机器人已失能。")}>
             <div className="maintenance-actions">
-              <button type="button" className="btn" data-testid="restart-code" disabled={maintenanceDisabled} onClick={() => setConfirm("restart")}>
+              <button type="button" className="btn" data-testid="restart-code" disabled={maintenanceDisabled} onClick={() => { setMaintenanceError(null); setConfirm("restart"); }}>
                 <Symbol name="arrow.clockwise" size={12} weight="medium" />{t("重启机器人程序")}
               </button>
-              <button type="button" className="btn" data-testid="reboot-controller" disabled={maintenanceDisabled} onClick={() => setConfirm("reboot")}>
+              <button type="button" className="btn" data-testid="reboot-controller" disabled={maintenanceDisabled} onClick={() => { setMaintenanceError(null); setConfirm("reboot"); }}>
                 <Symbol name="power" size={12} weight="medium" />{t("重启控制器")}
               </button>
             </div>
+            {maintenanceError ? (
+              <div className="maintenance-error callout" role="alert" data-testid="maintenance-error">
+                {maintenanceError}
+              </div>
+            ) : null}
           </Panel>
         </div>
         <div className="op-column">
@@ -257,7 +280,13 @@ export function OperationPage({ status, derived, onNavigate }: PageProps) {
             <p>{confirm === "restart" ? t("重启会中断当前程序。请先确认机器人已失能。") : t("机器人将暂时断开连接。请确认当前已失能。")}</p>
             <div className="actions">
               <button type="button" className="btn" onClick={() => setConfirm(null)}>{t("取消")}</button>
-              <button type="button" className="btn" disabled={maintenanceDisabled} onClick={() => { if (!maintenanceDisabled) send(() => core.request(confirm === "reboot", confirm === "restart")); setConfirm(null); }}>
+              <button type="button" className="btn" data-testid="confirm-maintenance" disabled={maintenanceDisabled} onClick={() => {
+                const action = confirm;
+                setConfirm(null);
+                if (!maintenanceDisabled && action) {
+                  executeMaintenanceRequest(action).then(setMaintenanceError);
+                }
+              }}>
                 {confirm === "restart" ? t("重启程序") : t("重启控制器")}
               </button>
             </div>
