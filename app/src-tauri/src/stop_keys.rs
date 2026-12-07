@@ -525,8 +525,10 @@ mod platform {
         STARTED.get().map(|started| started.elapsed().as_millis() as u64).unwrap_or(0)
     }
 
+    /// 没有可请求的权限。低级键盘钩子不需要授权，监听不可用是钩子没装上（见 run），不是权限问题。
+    /// 返回 true 会让权限页在监听不可用时提示「输入监控权限已授予」（Issue #176）。
     pub fn request_listen_access() -> bool {
-        true
+        false
     }
 }
 
@@ -618,7 +620,9 @@ mod platform {
         Ok(StopKeyTable::new(first, per_keycode, keysyms)?)
     }
 
+    /// 没有可请求的权限。X11 的原始按键事件不需要授权，监听不可用是 X 连不上或扩展不可用（见 listen），
+    /// 不是权限问题。返回 true 会让权限页在监听不可用时提示「输入监控权限已授予」（Issue #176）。
     pub fn request_listen_access() -> bool {
-        true
+        false
     }
 }
