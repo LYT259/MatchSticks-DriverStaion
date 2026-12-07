@@ -525,15 +525,29 @@ func aiListenerStopTests() {
     listener.stop()
     check(!listener.isListening, "stop() stops the listener")
 
+    // 它必须立刻返回、什么都不给。有界地等：万一它卡在那里（修复前的 Windows 实现就是这样，
+    // 复活的实例没人连就一直在等），接一条连接把它叫醒并记一笔，不让整套测试挂死
     var late: AILocalListener.Accepted?
     var lateFailure: AILocalListener.Failure?
-    do {
-        late = try listener.accept(timeoutMs: 80)
-    } catch let failure as AILocalListener.Failure {
-        lateFailure = failure
-    } catch {
-        lateFailure = .system("unexpected")
+    let returned = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+        do {
+            late = try listener.accept(timeoutMs: 80)
+        } catch let failure as AILocalListener.Failure {
+            lateFailure = failure
+        } catch {
+            lateFailure = .system("unexpected")
+        }
+        returned.signal()
     }
+    var outcome = returned.wait(timeout: .now() + 3)
+    let hadToUnblock = outcome == .timedOut
+    if hadToUnblock {
+        if let unblocker = try? AILocalDialer.connect(to: endpoint, timeoutMs: 500) { unblocker.close() }
+        outcome = returned.wait(timeout: .now() + 3)
+    }
+    check(!hadToUnblock && outcome == .success,
+          "a late accept() after stop() returns promptly (had to be unblocked: \(hadToUnblock))")
     if case .stream = late {
         check(false, "a late accept() after stop() hands out no stream")
     } else {
@@ -610,7 +624,8 @@ func aiWindowsDaclTests() {
 /// 修复之后每一轮都必须满足不变量；修复之前撞进窗口的轮次会让接走的连接写不进去，或者让端点上重新有人监听。
 func aiListenerStopRaceTests() {
     let rounds = 1200
-    var refused = 0, unusable = 0, resurrected = 0
+    var refused = 0, unusable = 0, resurrected = 0, woken = 0
+    var hung = false
     var sink: UInt64 = 0
     for round in 0..<rounds {
         let endpoint = AILocalEndpoint(address: "\\\\.\\pipe\\MatchSticks-AI-Race-\(UUID().uuidString)")
@@ -639,12 +654,25 @@ func aiListenerStopRaceTests() {
             for tick in 0..<40 { sink &+= UInt64(tick) &* 0x9E37_79B9_7F4A_7C15 }
         }
         listener.stop()
-        done.wait()
+        // accept() 在 stop() 之后应当立刻返回。没返回就去接一条连接：接得上，说明端点后面还有东西在听
+        // （修复之后不会发生），这一下顺便把它叫醒；接不上就再等一会儿。不管哪种都不让整套测试挂死
+        var waited = done.wait(timeout: .now() + 0.05)
+        if waited == .timedOut {
+            if let unblocker = try? AILocalDialer.connect(to: endpoint, timeoutMs: 100) {
+                unblocker.close()
+                woken += 1
+            }
+            waited = done.wait(timeout: .now() + 3)
+            if waited == .timedOut {
+                hung = true
+                break
+            }
+        }
         client.close()
         if let result = taken.load(), result["usable"].boolValue != true { unusable += 1 }
         if listener.isListening { resurrected += 1 }
-        // 停了之后不该再有东西在听：还能连上，就是有实例被复活了
-        let (stray, _) = SocketCompat.LocalPipe.openClient(name: endpoint.address, timeoutMs: 20)
+        // 停了之后不该再有东西在听：还能连上，就是有实例被复活了。超时给 0，打不开就立刻返回，不重试
+        let (stray, _) = SocketCompat.LocalPipe.openClient(name: endpoint.address, timeoutMs: 0)
         if let stray {
             resurrected += 1
             SocketCompat.LocalPipe.release(stray)
@@ -655,6 +683,8 @@ func aiListenerStopRaceTests() {
     check(unusable == 0,
           "every connection handed out by accept() stays usable when stop() lands at the same moment (\(unusable) of \(rounds))")
     check(resurrected == 0, "nothing listens on the endpoint once stop() has run (\(resurrected) of \(rounds))")
+    check(!hung, "accept() always returns after stop()")
+    check(woken == 0, "nothing is still listening while a stopped listener has not returned yet (\(woken) of \(rounds))")
 }
 #endif
 
