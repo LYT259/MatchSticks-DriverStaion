@@ -628,9 +628,9 @@ public final class AIIPCHost: @unchecked Sendable {
             record(sessionID: "-", action: "attach", decision: .denied, code: .unauthorized, reason: "token_rejected")
             return nil
         }
-        if let denial = policy.evaluate(.attach).denial {
+        if let denial = adjudicate(.attach) {
             _ = write(framer, AIIPC.failure(id: hello.id, code: denial.code, reason: denial.reason,
-                                            data: ["level": .string(policy.current.level.rawValue)], version: true))
+                                            data: ["level": .string(effectiveLevel.rawValue)], version: true))
             record(sessionID: "-", action: "attach", decision: .denied, code: denial.code, reason: denial.reason)
             return nil
         }
@@ -709,7 +709,7 @@ public final class AIIPCHost: @unchecked Sendable {
             ]))
             return
         }
-        if let kind = method.readKind, let denial = policy.evaluate(.read(kind)).denial {
+        if let kind = method.readKind, let denial = adjudicate(.read(kind)) {
             record(sessionID: session.id, action: method.name, parameters: request.params, decision: .denied,
                    code: denial.code, reason: denial.reason)
             _ = write(framer, AIIPC.failure(id: request.id, code: denial.code, reason: denial.reason))
@@ -833,6 +833,18 @@ public final class AIIPCHost: @unchecked Sendable {
                            AIDenial(code: .notConnected, reason: "nt4_not_connected"))
                 return
             }
+            // 每一拍都重新裁决，等到时间醒来之后也先裁决再取数：流进行中人工收紧策略、空闲撤权、熔断，
+            // 下一拍就停。进循环前查的那一次只说明开始的时候允许，管不到之后
+            switch streamPermission(method: method.name, watched: watched) {
+            case .none:
+                break
+            case .some(let denial) where denial.code == .notConnected:
+                failStream(framer, request: request, session: session, denial)
+                return
+            case .some(let denial):
+                failStream(framer, request: request, session: session, denial, decision: .denied)
+                return
+            }
             let elapsedMs = Int64((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
             let expired = settings.durationMs > 0
                 ? elapsedMs >= settings.durationMs
@@ -864,8 +876,10 @@ public final class AIIPCHost: @unchecked Sendable {
     }
 
     /// 流做不下去（一开始就没数据源，或者做到一半断了）：留一条审计，回一个带原因的收尾帧。
-    private func failStream(_ framer: AILineFramer, request: AIIPCRequest, session: Session, _ denial: AIDenial) {
-        record(sessionID: session.id, action: request.method, parameters: request.params, decision: .failed,
+    /// 因策略而停的流记 denied，其余记 failed。
+    private func failStream(_ framer: AILineFramer, request: AIIPCRequest, session: Session, _ denial: AIDenial,
+                            decision: AIAuditDecision = .failed) {
+        record(sessionID: session.id, action: request.method, parameters: request.params, decision: decision,
                code: denial.code, reason: denial.reason)
         _ = write(framer, AIIPC.failure(id: request.id, code: denial.code, reason: denial.reason, data: denial.data))
     }
@@ -924,12 +938,23 @@ public final class AIIPCHost: @unchecked Sendable {
         return number
     }
 
+    /// 读机器人侧之前的一次裁决。没有可读的连接时也先看档位：Off 的拒绝原因是档位，和别的读请求一致。
     private func requireNT4() throws -> (NT4Client, AIPolicyTarget) {
         guard let client = currentNT4(), client.isConnected, let target = client.currentTarget else {
+            if let denial = targetlessDenial() { throw denial }
             throw AIDenial(code: .notConnected, reason: "nt4_not_connected")
         }
-        if let denial = policy.evaluate(.nt4Read(target: target)).denial { throw denial }
+        if let denial = adjudicate(.nt4Read(target: target)) { throw denial }
         return (client, target)
+    }
+
+    /// 流的每一拍要过的裁决：watch 读状态，nt.watch 读机器人侧的那个连接。拿不到目标就按没连上处理。
+    private func streamPermission(method name: String, watched: NT4Client?) -> AIDenial? {
+        guard name == "nt.watch" else { return adjudicate(.read(.status)) }
+        guard let target = watched?.currentTarget else {
+            return AIDenial(code: .notConnected, reason: "nt4_not_connected")
+        }
+        return adjudicate(.nt4Read(target: target))
     }
 
     private func currentNT4() -> NT4Client? {
@@ -957,12 +982,64 @@ public final class AIIPCHost: @unchecked Sendable {
             "policy": current.json,
             "methods": .array(AIIPC.methodNames.map(AIJSON.string)),
         ]
-        if let leaseGuard {
-            let summary = leaseGuard.summary()
-            report["effectiveLevel"] = .string(summary.effectiveLevel.rawValue)
+        if leaseGuard != nil {
+            report["effectiveLevel"] = .string(effectiveLevel.rawValue)
             report["lease"] = leaseReport()
         }
         return .object(report)
+    }
+
+    // MARK: 策略裁决
+
+    /// 此刻真正生效的档位。宿主判策略只认这里，不直接读配置档位：
+    /// 挂了租约守卫时先把时间推进到此刻，再取配置档位与守卫生效档位中较低的那个。
+    /// 守卫握着自己的一份策略，桌面端改档位未必同步到它，所以两边都看，取严。
+    private var effectiveLevel: AIPermissionLevel {
+        guard let leaseGuard else { return policy.current.level }
+        leaseGuard.pollDue()
+        return min(policy.current.level, leaseGuard.effectiveLevel)
+    }
+
+    /// 按生效档位的一份策略快照。
+    private var effectivePolicy: AIPolicy {
+        var effective = policy.current
+        effective.level = effectiveLevel
+        return effective
+    }
+
+    /// 熔断冷却期的拒绝；不在冷却期、或者没挂守卫，返回 nil。顺带把守卫的时间推进到此刻。
+    private func cooldownDenial() -> AIDenial? {
+        guard let leaseGuard else { return nil }
+        leaseGuard.pollDue()
+        guard leaseGuard.summary().breakerCoolingSecondsRemaining != nil else { return nil }
+        return AIDenial(code: .rateLimited, reason: "circuit_breaker_cooldown")
+    }
+
+    /// 所有判策略的地方都走这里：握手、每个读请求、NT4 读、流的每一拍。
+    ///
+    /// 没挂租约守卫时就是一次普通的策略判定。挂了的时候：
+    /// - 先把守卫的时间推进到此刻（租约到期、空闲撤权、熔断冷却结束）；
+    /// - 熔断冷却期内一律 RATE_LIMITED，不进策略判定，也不重复计入；
+    /// - 按生效档位判；拒绝交给守卫计一次（熔断器靠它数重试风暴）；
+    /// - 放行告诉守卫一次活动（空闲计时从头算，半开的熔断器复位）。
+    /// 守卫攒下的状态事件（撤权、熔断）随下一条审计落盘，见 record。
+    private func adjudicate(_ action: AIAction) -> AIDenial? {
+        if let denial = cooldownDenial() { return denial }
+        if let denial = effectivePolicy.evaluate(action).denial {
+            leaseGuard?.noteRejection(denial)
+            return denial
+        }
+        leaseGuard?.noteActivity()
+        return nil
+    }
+
+    /// 机器人侧没连上时拿不到目标，NT4 读请求只看熔断与档位：Off 的拒绝原因是档位，和别的读请求一致。
+    /// 请求终究没成，所以放行不记活动。
+    private func targetlessDenial() -> AIDenial? {
+        if let denial = cooldownDenial() { return denial }
+        guard let denial = effectivePolicy.evaluate(.read(.status)).denial else { return nil }
+        leaseGuard?.noteRejection(denial)
+        return denial
     }
 
     private func leaseReport() -> AIJSON {

@@ -12,6 +12,11 @@ func aiRunLocalTransportTests() {
     runTest("aiLocalPipeOpenError", aiLocalPipeOpenErrorTests)
     runTest("aiLocalTransportLoopback", aiLocalTransportLoopbackTests)
     runTest("aiTokenFile", aiTokenFileTests)
+    runTest("aiListenerStop", aiListenerStopTests)
+    #if os(Windows)
+    runTest("aiWindowsDacl", aiWindowsDaclTests)
+    runTest("aiListenerStopRace", aiListenerStopRaceTests)
+    #endif
 }
 
 // MARK: 打开命名管道的错误码
@@ -162,7 +167,8 @@ func aiIPCProtocolShapeTests() {
     check(AIIPC.Hello(json: ["v": 1, "id": 0, "method": "hello", "params": .object(["token": .string(String(repeating: "A", count: 200))])])?.token == nil,
           "an over-long token string reads as nil without decoding it")
 
-    // Windows 命名管道 ACL 的字节布局（纯 Swift 生成，三平台都能解析）
+    // 命名管道与私有文件的 ACL 的字节布局（纯 Swift 生成，三平台都能解析）。
+    // 自相对描述符的头是定长的 20 字节，四个字段都是 32 位偏移；Dacl 在偏移 16（winnt.h 的 SECURITY_DESCRIPTOR_RELATIVE）
     let sid: [UInt8] = [1, 2, 0, 0, 0, 0, 0, 5, 0x15, 0, 0, 0, 1, 0, 0, 0]
     guard let descriptor = SocketCompat.LocalPipeSecurity.descriptor(allowingOnly: sid) else {
         check(false, "a descriptor is built for a valid SID")
@@ -170,15 +176,16 @@ func aiIPCProtocolShapeTests() {
     }
     func le16(_ bytes: [UInt8], _ at: Int) -> Int { Int(bytes[at]) | Int(bytes[at + 1]) << 8 }
     func le32(_ bytes: [UInt8], _ at: Int) -> Int { le16(bytes, at) | le16(bytes, at + 2) << 16 }
-    check(descriptor.count == 72 && descriptor[0] == 1 && descriptor[1] == 0, "self-relative descriptor, revision 1 (\(descriptor.count) bytes)")
+    check(descriptor.count == 52 && descriptor[0] == 1 && descriptor[1] == 0, "self-relative descriptor, revision 1 (\(descriptor.count) bytes)")
     check(le16(descriptor, 2) == 0x8004, "control = SE_DACL_PRESENT | SE_SELF_RELATIVE")
-    check(le32(descriptor, 8) == 0 && le32(descriptor, 16) == 0 && le32(descriptor, 24) == 0 && le32(descriptor, 36) == 0,
-          "no owner, group or SACL offsets, no spare bytes")
-    check(le32(descriptor, 32) == 40, "the DACL starts at offset 40")
-    check(descriptor[40] == 2 && descriptor[41] == 0 && le16(descriptor, 42) == 32 && le16(descriptor, 44) == 1, "ACL revision 2, one ACE, size 32")
-    check(descriptor[48] == 0 && descriptor[49] == 0 && le16(descriptor, 50) == 24, "one ACCESS_ALLOWED_ACE of size 24 with no flags")
-    check(le32(descriptor, 52) == 0x1000_0000, "the ACE grants GENERIC_ALL")
-    check(Array(descriptor[56...]) == sid, "the ACE names exactly the given SID and nothing else")
+    check(le32(descriptor, 4) == 0 && le32(descriptor, 8) == 0 && le32(descriptor, 12) == 0,
+          "no owner, group or SACL offsets")
+    check(le32(descriptor, 16) == 20, "the Dacl offset field sits at 16 and points at 20: the header is 20 bytes, not 40")
+    check(descriptor[20] == 2 && descriptor[21] == 0 && le16(descriptor, 22) == 32 && le16(descriptor, 24) == 1
+          && le16(descriptor, 26) == 0, "ACL revision 2, size 32, one ACE")
+    check(descriptor[28] == 0 && descriptor[29] == 0 && le16(descriptor, 30) == 24, "one ACCESS_ALLOWED_ACE of size 24 with no flags")
+    check(le32(descriptor, 32) == 0x1000_0000, "the ACE grants GENERIC_ALL")
+    check(Array(descriptor[36...]) == sid, "the ACE names exactly the given SID and nothing else")
     check(SocketCompat.LocalPipeSecurity.descriptor(allowingOnly: []) == nil, "an empty SID is rejected")
     check(SocketCompat.LocalPipeSecurity.descriptor(allowingOnly: [2, 2, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0]) == nil, "only revision 1 SIDs are accepted")
     check(SocketCompat.LocalPipeSecurity.descriptor(allowingOnly: [1, 2, 0, 0, 0, 0, 0, 5]) == nil, "a truncated SID is rejected")
@@ -187,13 +194,21 @@ func aiIPCProtocolShapeTests() {
     // 子权限多一个：ACE 与 ACL 跟着变长，其余布局不变
     let wider: [UInt8] = [1, 3, 0, 0, 0, 0, 0, 5, 0x15, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
     if let longer = SocketCompat.LocalPipeSecurity.descriptor(allowingOnly: wider) {
-        check(longer.count == 76 && le16(longer, 50) == 28 && le16(longer, 42) == 36 && Array(longer.suffix(20)) == wider,
+        check(longer.count == 56 && le32(longer, 16) == 20 && le16(longer, 22) == 36 && le16(longer, 30) == 28
+              && Array(longer.suffix(20)) == wider,
               "the ACE and ACL sizes follow the SID length (\(longer.count) bytes)")
     } else {
         check(false, "a three-sub-authority SID is accepted")
     }
     check(SocketCompat.LocalPipeSecurity.descriptor(allowingOnly: sid + [0, 0, 0, 0]) == nil,
           "bytes beyond the declared sub-authority count are rejected")
+    // 不继承：只多一个控制位 SE_DACL_PROTECTED，布局不变
+    if let guarded = SocketCompat.LocalPipeSecurity.descriptor(allowingOnly: sid, protectFromInheritance: true) {
+        check(le16(guarded, 2) == 0x9004 && Array(guarded.dropFirst(4)) == Array(descriptor.dropFirst(4)),
+              "protectFromInheritance only adds SE_DACL_PROTECTED")
+    } else {
+        check(false, "a protected descriptor is built for a valid SID")
+    }
 }
 
 // MARK: 端点
@@ -289,6 +304,14 @@ private func aiListenerFailure(_ endpoint: AILocalEndpoint) -> AILocalListener.F
 }
 
 /// 跨线程递一个 JSON（接受线程收到的帧交回测试线程）。
+/// 一个值、一把锁：线程里算出来的结果交给等它的那个线程。线程里不去改外面捕获的变量。
+final class AITestCell<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value?
+    func store(_ value: Value) { lock.lock(); stored = value; lock.unlock() }
+    func load() -> Value? { lock.lock(); defer { lock.unlock() }; return stored }
+}
+
 final class AITestBox: @unchecked Sendable {
     private let lock = NSLock()
     private var value: AIJSON?
@@ -488,6 +511,199 @@ func aiLocalTransportLoopbackTests() {
     #endif
 }
 
+// MARK: stop() 之后的 accept()
+
+/// stop() 之后，还没看到它的接收循环又调了一次 accept：监听器不能被复活，也不许再有连接被接走。
+func aiListenerStopTests() {
+    #if os(Windows)
+    let endpoint = AILocalEndpoint(address: "\\\\.\\pipe\\MatchSticks-AI-Stop-\(UUID().uuidString)")
+    #else
+    guard let root = aiShortTempDirectory("ipc-stop") else {
+        check(false, "a short-lived directory for the stop test is created")
+        return
+    }
+    defer { try? FileManager.default.removeItem(at: root) }
+    let endpoint = AILocalEndpoint(address: root.path + "/ai-cli.sock")
+    #endif
+    guard let listener = try? AILocalListener(endpoint: endpoint) else {
+        check(false, "a listener binds a fresh endpoint")
+        return
+    }
+    check(listener.isListening, "the listener starts out listening")
+    listener.stop()
+    check(!listener.isListening, "stop() stops the listener")
+
+    // 它必须立刻返回、什么都不给。有界地等：万一它卡在那里（修复前的 Windows 实现就是这样，
+    // 复活的实例没人连就一直在等），接一条连接把它叫醒并记一笔，不让整套测试挂死
+    // 结果放进带锁的盒子里，不在接收线程里改外面捕获的变量
+    let late = AITestCell<AILocalListener.Accepted>()
+    let lateFailure = AITestCell<AILocalListener.Failure>()
+    let returned = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+        do {
+            late.store(try listener.accept(timeoutMs: 80))
+        } catch let failure as AILocalListener.Failure {
+            lateFailure.store(failure)
+        } catch {
+            lateFailure.store(.system("unexpected"))
+        }
+        returned.signal()
+    }
+    var outcome = returned.wait(timeout: .now() + 3)
+    let hadToUnblock = outcome == .timedOut
+    if hadToUnblock {
+        if let unblocker = try? AILocalDialer.connect(to: endpoint, timeoutMs: 500) { unblocker.close() }
+        outcome = returned.wait(timeout: .now() + 3)
+    }
+    check(!hadToUnblock && outcome == .success,
+          "a late accept() after stop() returns promptly (had to be unblocked: \(hadToUnblock))")
+    if case .stream = late.load() {
+        check(false, "a late accept() after stop() hands out no stream")
+    } else {
+        check(lateFailure.load() == nil,
+              "a late accept() after stop() returns nothing and does not fail (\(String(describing: lateFailure.load())))")
+    }
+    check(!listener.isListening, "a late accept() does not resurrect the listener")
+    check(aiDialFailure(endpoint) == .hostNotRunning, "after stop() nothing answers on the endpoint")
+}
+
+#if os(Windows)
+// MARK: Windows：安全描述符、命名管道实例与令牌文件的 ACL（Win32 真核验）
+
+func aiWindowsDaclTests() {
+    guard let sid = SocketCompat.LocalPipe.currentUserSID() else {
+        check(false, "the current user's SID is readable")
+        return
+    }
+    guard let bytes = SocketCompat.LocalPipeSecurity.descriptor(allowingOnly: sid) else {
+        check(false, "a descriptor is built for the current user's SID")
+        return
+    }
+
+    // 1. 手工拼出来的描述符交给 Win32 自己的解析器
+    let audit = SocketCompat.LocalPipe.audit(descriptor: bytes)
+    check(audit.failedCall == nil && audit.valid, "IsValidSecurityDescriptor accepts the generated descriptor (\(audit))")
+    check(audit.present && !audit.isNull, "GetSecurityDescriptorDacl: a DACL is present and it is not NULL (\(audit))")
+    check(audit.aces.count == 1 && audit.aces[0].type == 0x00 && audit.aces[0].mask == 0x1000_0000
+          && audit.aces[0].sid == sid,
+          "GetAclInformation / GetAce: exactly one ACCESS_ALLOWED_ACE with GENERIC_ALL for the current user (\(audit))")
+    check(audit.grants(only: sid), "Win32 agrees that only the current user is granted access")
+    check(!audit.grants(only: [1, 1, 0, 0, 0, 0, 0, 0]), "any other SID is not granted access")
+    check(!audit.isProtected, "the pipe descriptor does not ask for protection from inheritance")
+
+    // 2. 反例：Dacl 偏移是 0 而 SE_DACL_PRESENT 仍在。这正是修复前发出去的字节——Win32 把它读成 NULL DACL，
+    //    也就是所有人完全访问。核验必须认得出来，否则它什么也证明不了
+    var nullDacl = bytes
+    for index in 16..<20 { nullDacl[index] = 0 }
+    let broken = SocketCompat.LocalPipe.audit(descriptor: nullDacl)
+    check(broken.valid && broken.present && broken.isNull,
+          "a descriptor whose Dacl offset is zero is syntactically valid and reads as a NULL DACL (\(broken))")
+    check(!broken.grants(only: sid), "the audit refuses a NULL DACL")
+    // 修复前的 40 字节头写法（偏移按 64 位绝对布局写在 32）：Win32 眼里同样是 NULL DACL。
+    // 长度跟着当前 SID 走，不能写死：写死过一次，SID 比预想长的机器上测试自己越界崩掉，后面什么都验不成
+    let aceSize = 8 + sid.count
+    let aclSize = 8 + aceSize
+    var legacy = [UInt8](repeating: 0, count: 40 + aclSize)
+    legacy[0] = 1
+    legacy[2] = 0x04
+    legacy[3] = 0x80
+    legacy[32] = 40
+    legacy[40] = 2
+    legacy[42] = UInt8(aclSize & 0xFF)
+    legacy[43] = UInt8(aclSize >> 8)
+    legacy[44] = 1
+    legacy[50] = UInt8(aceSize & 0xFF)
+    legacy[51] = UInt8(aceSize >> 8)
+    legacy[55] = 0x10
+    for (index, byte) in sid.enumerated() { legacy[56 + index] = byte }
+    check(legacy.count == 56 + sid.count, "the pre-fix form is rebuilt to the length the pre-fix writer produced (\(legacy.count) bytes)")
+    let preFix = SocketCompat.LocalPipe.audit(descriptor: legacy)
+    check(preFix.valid && preFix.present && preFix.isNull && !preFix.grants(only: sid),
+          "the pre-fix 40-byte header form is a NULL DACL in Win32's eyes (\(preFix))")
+
+    // 3. 实际建出来的管道实例：CreateNamedPipeW 真的用上了这份描述符
+    let name = "\\\\.\\pipe\\MatchSticks-AI-Audit-\(UUID().uuidString)"
+    let (handle, error) = SocketCompat.LocalPipe.createInstance(name: name, firstInstance: true)
+    check(error == 0 && handle != nil, "a pipe instance is created (error \(error))")
+    if let handle {
+        let live = SocketCompat.LocalPipe.auditDacl(of: handle, pipe: true)
+        check(live.failedCall == nil, "GetSecurityInfo reads the live instance's descriptor (\(live))")
+        check(live.present && !live.isNull && live.aces.count == 1 && live.aces.first?.sid == sid,
+              "the live pipe instance carries exactly one ACE, for the current user (\(live))")
+        check(live.grants(only: sid), "the live pipe instance admits the current user only")
+        SocketCompat.LocalPipe.release(handle)
+    }
+}
+
+/// 接走一条连接的那一瞬间 stop() 插进来（#157）。这一拍的管道句柄要么归接走的连接、要么归 stop()，不能两边都当自己的；
+/// 之后也不该再建出新实例。窗口只有几百纳秒：多跑几轮，每轮把 stop() 的落点在接受线程醒来前后来回扫。
+/// 修复之后每一轮都必须满足不变量；修复之前撞进窗口的轮次会让接走的连接写不进去，或者让端点上重新有人监听。
+func aiListenerStopRaceTests() {
+    let rounds = 1200
+    var refused = 0, unusable = 0, resurrected = 0, woken = 0
+    var hung = false
+    var sink: UInt64 = 0
+    for round in 0..<rounds {
+        let endpoint = AILocalEndpoint(address: "\\\\.\\pipe\\MatchSticks-AI-Race-\(UUID().uuidString)")
+        guard let listener = try? AILocalListener(endpoint: endpoint) else {
+            refused += 1
+            continue
+        }
+        let taken = AITestBox()
+        let done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            if case .stream(let stream) = (try? listener.accept(timeoutMs: 2000)) ?? .none {
+                let usable = stream.write(Data([0x5A]), timeoutMs: 500)
+                stream.close()
+                taken.store(["usable": .bool(usable)])
+            }
+            done.signal()
+        }
+        guard let client = try? AILocalDialer.connect(to: endpoint, timeoutMs: 2000) else {
+            listener.stop()
+            done.wait()
+            refused += 1
+            continue
+        }
+        // 忙等一段（0 到十几微秒，随轮次变），把 stop() 的落点错开
+        for _ in 0..<(round % 200) {
+            for tick in 0..<40 { sink &+= UInt64(tick) &* 0x9E37_79B9_7F4A_7C15 }
+        }
+        listener.stop()
+        // accept() 在 stop() 之后应当立刻返回。没返回就去接一条连接：接得上，说明端点后面还有东西在听
+        // （修复之后不会发生），这一下顺便把它叫醒；接不上就再等一会儿。不管哪种都不让整套测试挂死
+        var waited = done.wait(timeout: .now() + 0.05)
+        if waited == .timedOut {
+            if let unblocker = try? AILocalDialer.connect(to: endpoint, timeoutMs: 100) {
+                unblocker.close()
+                woken += 1
+            }
+            waited = done.wait(timeout: .now() + 3)
+            if waited == .timedOut {
+                hung = true
+                break
+            }
+        }
+        client.close()
+        if let result = taken.load(), result["usable"].boolValue != true { unusable += 1 }
+        if listener.isListening { resurrected += 1 }
+        // 停了之后不该再有东西在听：还能连上，就是有实例被复活了。超时给 0，打不开就立刻返回，不重试
+        let (stray, _) = SocketCompat.LocalPipe.openClient(name: endpoint.address, timeoutMs: 0)
+        if let stray {
+            resurrected += 1
+            SocketCompat.LocalPipe.release(stray)
+        }
+    }
+    if sink == UInt64.max { return }
+    check(refused == 0, "every round builds a listener and takes a client (\(refused) of \(rounds) did not)")
+    check(unusable == 0,
+          "every connection handed out by accept() stays usable when stop() lands at the same moment (\(unusable) of \(rounds))")
+    check(resurrected == 0, "nothing listens on the endpoint once stop() has run (\(resurrected) of \(rounds))")
+    check(!hung, "accept() always returns after stop()")
+    check(woken == 0, "nothing is still listening while a stopped listener has not returned yet (\(woken) of \(rounds))")
+}
+#endif
+
 // MARK: 令牌文件
 
 private func aiTokenFailure(_ path: String) -> AITokenFile.Failure? {
@@ -530,6 +746,23 @@ func aiTokenFileTests() {
     check(aiTokenWriteFailure(path) == nil, "a token can be rewritten in place")
     check((try? AITokenFile.read(atPath: path, expectedBytes: 32)) == Array(repeating: 9, count: 32), "the rewrite took effect")
     check(aiTokenFailure(path + ".missing") == .untrusted("missing"), "a missing token file is reported as missing")
+    #if os(Windows)
+    // 令牌文件上真的是「只许当前用户」：建的时候显式写上去、不继承目录；读的时候逐文件核对（#157）
+    if let sid = SocketCompat.LocalPipe.currentUserSID(), let audit = SocketCompat.LocalPipe.auditDacl(ofFileAt: path) {
+        check(audit.failedCall == nil && audit.present && !audit.isNull && audit.aces.count == 1
+              && audit.aces.first?.sid == sid,
+              "the token file's DACL is exactly one ACE for the current user (\(audit))")
+        check(audit.isProtected, "the token file's DACL does not inherit from its directory")
+        check(audit.grants(only: sid), "Win32 agrees that only the current user can reach the token file")
+    } else {
+        check(false, "the token file's DACL is readable")
+    }
+    // 靠目录继承权限的文件不被当成令牌，哪怕长度是对的
+    let inherited = privateDirectory.path + "/inherited.token"
+    check(FileManager.default.createFile(atPath: inherited, contents: Data(repeating: 9, count: 32)),
+          "an ordinary file can be planted for the test")
+    check(aiTokenFailure(inherited) == .untrusted("acl_not_private"), "a token-length file with an inherited ACL is refused")
+    #endif
     #if !os(Windows)
     check(aiPosixPermissions(URL(fileURLWithPath: path)) == 0o600, "the token file is 0600")
     check(aiPosixPermissions(privateDirectory) == 0o700, "the token directory is 0700")

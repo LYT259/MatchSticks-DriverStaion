@@ -39,7 +39,8 @@ private final class AICLIRun {
     private let out: AICLISink
     private let err: AICLISink
 
-    init(_ arguments: [String], environment: [String: String] = [:]) {
+    /// noDataLimitMs 把直连 nt watch「等第一条数据」的上限缩短，用例不必真等 5 秒。
+    init(_ arguments: [String], environment: [String: String] = [:], noDataLimitMs: Int64 = AICLI.noDataLimitMs) {
         self.arguments = arguments
         let out = AICLISink()
         let err = AICLISink()
@@ -50,7 +51,7 @@ private final class AICLIRun {
             environment: { environment[$0] },
             stdout: { out.append($0) },
             stderr: { err.append($0) }
-        ))
+        ), noDataLimitMs: noDataLimitMs)
     }
 
     var outLines: [String] { out.all }
@@ -155,6 +156,9 @@ func aiCLIContractTests() {
           == ["schema", "policy", "status", "watch", "nt list", "nt get <topic>", "nt watch [prefix]", "console tail", "logs export <path>"],
           "usage lists the nine read-only commands")
     check(usage["notAvailable"].stringValue?.contains("no command to enable") == true, "usage states what does not exist")
+    let statusPurpose = usage["commands"].arrayValue?.compactMap { ($0["command"].stringValue == "status") ? $0["purpose"].stringValue : nil }.first ?? ""
+    check(["--count", "--duration-ms", "--interval-ms"].allSatisfy { statusPurpose.contains($0) },
+          "usage names every streaming flag that status honours (\(statusPurpose))")
     check(usage["globalOptions"].arrayValue?.allSatisfy { ($0["name"].stringValue ?? "").hasPrefix("--") } == true,
           "usage lists the global options")
     let helped = AICLIRun(["status", "--help"], environment: environment)
@@ -453,6 +457,23 @@ func aiCLIWithHostTests() {
     check(bounded.exitCode == 0 && bounded.json.count >= 2 && bounded.json.last?["final"].boolValue == true,
           "--duration-ms bounds the stream (\(bounded.json.count) frames)")
 
+    // 带了流式参数的 status 走流（#162）：按指定的帧数与时长输出，不再静默只给一帧
+    let statusFrames = onHost(["status", "--count", "3", "--interval-ms", "100"])
+    aiCLIContract(statusFrames, "status --count 3 --interval-ms 100", stdoutLines: 3)
+    check(statusFrames.exitCode == 0 && statusFrames.json.map { $0["final"].boolValue == true } == [false, false, true]
+          && statusFrames.json.map { $0["result"]["seq"].intValue } == [1, 2, 3]
+          && statusFrames.json.allSatisfy { $0["result"]["snapshot"]["robot"]["enabled"].boolValue == false },
+          "status --count 3 --interval-ms 100 prints three frames, only the last is final")
+    let statusBounded = onHost(["status", "--duration-ms", "300"])
+    check(statusBounded.exitCode == 0 && statusBounded.json.count >= 2 && statusBounded.json.last?["final"].boolValue == true
+          && statusBounded.json.dropLast().allSatisfy { $0["final"].boolValue == false },
+          "status --duration-ms bounds the stream (\(statusBounded.json.count) frames)")
+    let statusSpaced = onHost(["status", "--interval-ms", "100"])
+    aiCLIContract(statusSpaced, "status --interval-ms 100", stdoutLines: 1)
+    check(statusSpaced.exitCode == 0 && statusSpaced.first["final"].boolValue == true,
+          "an interval alone still prints the one default frame")
+
+
     let tail = onHost(["console", "tail", "--lines", "5"])
     check(tail.exitCode == 0 && (tail.first["result"]["lines"].arrayValue ?? []).count == 5
           && tail.first["result"]["untrusted"].boolValue == true, "console tail passes the lines through as untrusted data")
@@ -590,6 +611,67 @@ func aiCLIDirectNT4Tests() {
     // 直连时宿主在不在都无所谓
     check(AICLIRun(["nt", "list"] + direct + ["--endpoint", "relative/path"]).exitCode == 0,
           "--host bypasses the desktop host")
+
+    // 不限时长时「等第一条数据」有上限，与宿主一致（#162）。上限在这里缩短成 400 毫秒。
+    check(AICLI.noDataLimitMs == 5000 && AICLI.noDataLimitMs == AIIPCHost.Options().noDataLimitMs,
+          "the CLI's no-data limit is 5 seconds, the same as the host's")
+    // 跑一条不限时长的流。lifeline 是兜底：用例卡住时到时间停掉服务端，让流以失败收场，不把整套测试拖死。
+    func unbounded(_ server: NT4Server, host: String, port: UInt16, count: Int64?, lifeline seconds: TimeInterval)
+        -> (run: AICLIRun, elapsed: TimeInterval) {
+        let released = AITestFlag()
+        let lifeline = Thread {
+            Thread.sleep(forTimeInterval: seconds)
+            if !released.isSet { server.stop() }
+        }
+        lifeline.start()
+        var arguments = ["nt", "watch", "--host", host, "--port", String(port), "--duration-ms", "0"]
+        if let count { arguments += ["--count", String(count)] }
+        let startedAt = Date()
+        let run = AICLIRun(arguments, noDataLimitMs: 400)
+        released.raise()
+        return (run, Date().timeIntervalSince(startedAt))
+    }
+
+    // 静默的服务端：到上限就收尾退出，不是一直挂着
+    if let quietServer = aiStartNT4Server() {
+        defer { quietServer.server.stop() }
+        let silent = unbounded(quietServer.server, host: quietServer.host, port: quietServer.port, count: nil, lifeline: 3)
+        aiCLIContract(silent.run, "direct nt watch without a duration on a silent server", stdoutLines: 1)
+        check(silent.run.exitCode == 0 && silent.run.first["result"]["empty"].boolValue == true
+              && silent.run.first["final"].boolValue == true,
+              "a silent server ends an unbounded stream with one empty final frame (exit \(silent.run.exitCode))")
+        check(silent.elapsed >= 0.35 && silent.elapsed < 2,
+              "the stream gives up after the no-data limit, not later (\(silent.elapsed)s)")
+    } else {
+        check(false, "a second NT4 server starts for the unbounded-stream cases")
+    }
+
+    // 数据一直在到：流活得比上限长，一直数够帧数为止，不在上限处被截断
+    if let busyServer = aiStartNT4Server() {
+        defer { busyServer.server.stop() }
+        busyServer.server.publish(name: "/SmartDashboard/F", type: "double")
+        let stop = AITestFlag()
+        let feeder = Thread {
+            var value = 1.0
+            while !stop.isSet {
+                busyServer.server.set(name: "/SmartDashboard/F", .double(value))
+                value += 1
+                Thread.sleep(forTimeInterval: 0.025)
+            }
+        }
+        feeder.start()
+        defer { stop.raise() }
+        let flowing = unbounded(busyServer.server, host: busyServer.host, port: busyServer.port, count: 40, lifeline: 10)
+        aiCLIContract(flowing.run, "direct nt watch without a duration while data keeps arriving", stdoutLines: 40)
+        check(flowing.run.exitCode == 0 && flowing.run.json.last?["final"].boolValue == true
+              && flowing.run.json.dropLast().allSatisfy { $0["final"].boolValue == false },
+              "a stream that keeps receiving data runs to its frame count (exit \(flowing.run.exitCode))")
+        check(flowing.elapsed > 0.4, "the stream outlived the no-data limit (\(flowing.elapsed)s)")
+        check(flowing.run.json.allSatisfy { ($0["result"]["samples"].arrayValue ?? []).isEmpty == false },
+              "every frame carries samples")
+    } else {
+        check(false, "a third NT4 server starts for the unbounded-stream cases")
+    }
 }
 
 // MARK: 真进程

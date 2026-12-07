@@ -79,7 +79,7 @@ AI 助手要读 Driver Station 的状态、控制台、日志和 NetworkTables�
 - 端点位置依次取：环境变量 `MATCHSTICKS_DS_AI_IPC_DIR`、`XDG_RUNTIME_DIR/matchsticks-ds/`、`/tmp/matchsticks-ds-ai-ipc-<uid>/`。Windows 是 `\\.\pipe\MatchSticks-DriverStation-AI-CLI`。
 - 帧格式是 NDJSON，一行一个 JSON 对象，单行上限 1 MiB。
 - 握手：首帧必须是 `hello`，带协议主版本与 256 位会话令牌。版本不对回 `PROTOCOL_MISMATCH`，令牌不对回 `UNAUTHORIZED`，然后断开。令牌比较是常量时间的，长度不对的令牌不进比较。
-- 令牌由宿主用系统安全随机源生成，写在端点旁的 0600 文件里，Windows 写在 `%LOCALAPPDATA%` 下。
+- 令牌由宿主用系统安全随机源生成，写在端点旁的 0600 文件里，Windows 写在 `%LOCALAPPDATA%` 下。Windows 上建文件时显式写上只许当前登录用户、不继承目录的 ACL，读的时候逐文件核对。
 - 宿主对每个请求过 `AIPolicy` 并写审计。帧不合规矩时回一个错误就断开。
 - 断开之前，宿主先等对方关掉它那一端，期间对方发来的东西读走丢弃，到时间才自己断开。Windows 上服务端一断开，对方还没读走的数据就被丢弃，回绝之后立刻断开，对方可能只看到连接断了、拿不到原因。别的平台内核会替对方留着这些字节，所以只有 Windows 默认等。宿主停下时不等。
 
@@ -134,13 +134,13 @@ AI 助手要读 Driver Station 的状态、控制台、日志和 NetworkTables�
 - 各档位护栏的数值、IPC 的各项限额都是暂定值，要等桌面端接入后按实际使用调。
 - 宿主还没有接进桌面应用，也没有进程会启动它。无头默认端点、宿主是否默认订阅全部 NetworkTables 主题、是否支持 IPv6，都留到接入时定。
 - 宿主启动时「已绑定但还没开始监听」与「崩溃留下的旧套接字」从外部无法区分，后者会被清理。这个窗口只有微秒级；需要严格的单实例时再加锁文件。
-- Windows 上令牌文件的访问权限靠用户配置目录继承来的 ACL，没有逐文件核对。
 
 ## 验证
 
 - `aiJSONCodec`、`aiPolicy*`、`aiLeaseGuard`、`aiInputArbitrator`、`aiUntrustedData`、`aiAuditLog`：内核的判定与边界，全部用注入时钟，没有真实等待。
+- `aiSafePath`：路径是否在根内的判断。子路径还不存在、根目录经由符号链接（Windows 上还有短名、末尾带点）来写的时候，也按解析后的位置算；链接指向根目录之外的不算在内。
 - `nt4Client*`：对着本仓库的 `NT4Server` 跑真实回环，隔离端口。覆盖握手校验、帧校验、线上格式、写入白名单、目标核验、描述符不泄漏。
-- `aiIPCProtocolShape`、`aiLocalEndpoint`、`aiLocalTransportLoopback`、`aiTokenFile`：方法表、帧格式、端点选择、0700 与 0600、符号链接、旧套接字清理、命名管道 ACL 的字节布局。
+- `aiIPCProtocolShape`、`aiLocalEndpoint`、`aiLocalTransportLoopback`、`aiTokenFile`：方法表、帧格式、端点选择、0700 与 0600、符号链接、旧套接字清理、命名管道 ACL 的字节布局。Windows 上另有 `aiWindowsDacl`、`aiListenerStop`、`aiListenerStopRace`：经 Win32 自己的解析器核对命名管道实例与令牌文件上实际生效的 DACL（不止对手工拼的字节），以及 stop() 与接走一条连接撞在一起时的句柄归属。
 - `aiIPCHost*`：真实本机字节流上的握手、10 个方法、限速、会话上限、无换行洪水、不合规矩的帧、NT4 与日志读取、审计、断开前等对方关闭。
 - `aiLogExport*`：三种格式的摘要；每一处截短、逐字节翻改、声明长度超过文件，都只返回带错误码的结果。
 - `aiCLI*`：进程内与真进程各跑一遍，逐行断言 stdout 是合法 JSON、没有转义序列；34 种控制类命令的写法都是 `METHOD_NOT_FOUND`。

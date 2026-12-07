@@ -13,6 +13,8 @@ import Foundation
 public enum AICLI {
     public static let name = "msds-ai-cli"
     public static let version = "0.1.0"
+    /// 直连 nt watch 不限时长时，等第一条数据最多等这么久。与宿主的 noDataLimitMs 是同一个数。
+    public static let noDataLimitMs: Int64 = 5_000
 
     /// 一次调用的输入输出。environment 取环境变量；stdout / stderr 各收一行已经带换行的文本。
     public struct Context {
@@ -30,8 +32,9 @@ public enum AICLI {
         }
     }
 
-    /// 跑一次命令，返回进程退出码。
-    public static func run(_ context: Context) -> Int32 {
+    /// 跑一次命令，返回进程退出码。noDataLimitMs 让测试把「等第一条数据」的上限缩短；进程入口不传。
+    public static func run(_ context: Context, noDataLimitMs limitMs: Int64 = AICLI.noDataLimitMs) -> Int32 {
+        let noDataLimitMs = min(max(1, limitMs), 60_000)
         let out = Emitter(stdout: context.stdout, stderr: context.stderr)
         let invocation: Invocation
         switch parse(context.arguments) {
@@ -55,19 +58,22 @@ public enum AICLI {
         case "policy":
             return words.count == 1 ? commandPolicy(invocation, context, out) : unknown()
         case "status":
-            return words.count == 1 ? commandStream(invocation, context, out, method: "status") : unknown()
+            return words.count == 1 ? commandStatus(invocation, context, out) : unknown()
         case "watch":
             return words.count == 1 ? commandStream(invocation, context, out, method: "watch") : unknown()
         case "nt":
             guard words.count >= 2 else { return unknown() }
             switch words[1] {
             case "list":
-                return words.count == 2 ? commandNT(invocation, context, out, verb: "list", argument: "") : unknown()
+                return words.count == 2 ? commandNT(invocation, context, out, verb: "list", argument: "",
+                                                    noDataLimitMs: noDataLimitMs) : unknown()
             case "get":
-                return words.count == 3 ? commandNT(invocation, context, out, verb: "get", argument: words[2]) : unknown()
+                return words.count == 3 ? commandNT(invocation, context, out, verb: "get", argument: words[2],
+                                                    noDataLimitMs: noDataLimitMs) : unknown()
             case "watch":
                 return words.count <= 3 ? commandNT(invocation, context, out, verb: "watch",
-                                                     argument: words.count == 3 ? words[2] : "") : unknown()
+                                                    argument: words.count == 3 ? words[2] : "",
+                                                    noDataLimitMs: noDataLimitMs) : unknown()
             default:
                 return unknown()
             }
@@ -118,12 +124,25 @@ public enum AICLI {
         }
     }
 
-    /// status 与 watch 都走宿主的 watch 方法，只是默认帧数不同。
+    /// status 不带流式参数时只取一帧快照（非流式的 status 方法）；带了 --count / --duration-ms / --interval-ms
+    /// 就是一段有界的流，走宿主的 watch 方法，和 watch 命令同一条路。
+    private static func commandStatus(_ invocation: Invocation, _ context: Context, _ out: Emitter) -> Int32 {
+        let streaming = invocation.values["count"] != nil || invocation.values["duration-ms"] != nil
+            || invocation.values["interval-ms"] != nil
+        guard streaming else { return commandStream(invocation, context, out, method: "status") }
+        // 只说了时长、没说帧数：帧数取上限，让时长来收尾。其余情况默认一帧
+        let duration = invocation.values["duration-ms"].flatMap { Int64($0) } ?? 0
+        let boundedByDuration = invocation.values["count"] == nil && duration > 0
+        return commandStream(invocation, context, out, method: "watch", defaultCount: boundedByDuration ? 1000 : 1)
+    }
+
+    /// 一段流：每帧输出一行。status 默认一帧，watch 默认 10 帧；status 走流时由 commandStatus 给出默认帧数。
     private static func commandStream(_ invocation: Invocation, _ context: Context, _ out: Emitter,
-                                      method: String) -> Int32 {
+                                      method: String, defaultCount: Int64? = nil) -> Int32 {
         let params: AIJSON
         do {
-            params = try streamParameters(invocation, defaultCount: method == "status" ? 1 : 10, maximumCount: 1000)
+            params = try streamParameters(invocation, defaultCount: defaultCount ?? (method == "status" ? 1 : 10),
+                                          maximumCount: 1000)
         } catch let failure as Failure {
             return out.fail(failure)
         } catch {
@@ -148,7 +167,7 @@ public enum AICLI {
     }
 
     private static func commandNT(_ invocation: Invocation, _ context: Context, _ out: Emitter,
-                                  verb: String, argument: String) -> Int32 {
+                                  verb: String, argument: String, noDataLimitMs: Int64) -> Int32 {
         let host = invocation.values["host"]
         let topic = argument
         if verb == "get", !AIPolicy.isValidTopicName(topic) {
@@ -158,7 +177,7 @@ public enum AICLI {
             return out.fail(Failure(code: .invalidArgument, message: "invalid_prefix"), data: usage)
         }
         if let host {
-            return directNT(invocation, context, out, host: host, topic: topic, verb: verb)
+            return directNT(invocation, context, out, host: host, topic: topic, verb: verb, noDataLimitMs: noDataLimitMs)
         }
         let client: AIIPCClient
         switch openHost(invocation, context) {
@@ -289,7 +308,7 @@ public enum AICLI {
 
     /// 不经宿主，直接连机器人或仿真器上的 NT4 服务端。只认回环目标，策略是无宿主的固定只读策略。
     private static func directNT(_ invocation: Invocation, _ context: Context, _ out: Emitter,
-                                 host: String, topic: String, verb: String) -> Int32 {
+                                 host: String, topic: String, verb: String, noDataLimitMs: Int64) -> Int32 {
         let port: UInt16
         let timeoutMs: Int64
         let count: Int64
@@ -343,18 +362,20 @@ public enum AICLI {
             }
             return out.succeed(["mode": "direct", "sample": sample.json])
         default:
-            return directWatch(client, topic: topic, count: count, durationMs: durationMs, out: out)
+            return directWatch(client, topic: topic, count: count, durationMs: durationMs, noDataLimitMs: noDataLimitMs,
+                               out: out)
         }
     }
 
     private static func directWatch(_ client: NT4Client, topic: String, count: Int64, durationMs: Int64,
-                                    out: Emitter) -> Int32 {
+                                    noDataLimitMs: Int64, out: Emitter) -> Int32 {
         let started = DispatchTime.now().uptimeNanoseconds
         var emitted: Int64 = 0
         while client.isConnected {
             let elapsedMs = Int64((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
-            // 不限时长时等到有数据后再等 5 秒
-            let expired = durationMs == 0 ? (emitted > 0 && elapsedMs >= 5000) : elapsedMs >= durationMs
+            // 不限时长时这个上限只管「等第一条数据」，与宿主一致：到了上限还没有数据就收尾退出；
+            // 有了数据就一直数到帧数为止，不会在上限处被截断
+            let expired = durationMs == 0 ? (emitted == 0 && elapsedMs >= noDataLimitMs) : elapsedMs >= durationMs
             let batch = client.drainSamples().filter { sample in
                 guard let name = sample.topicName else { return false }
                 return topic.isEmpty || name.hasPrefix(topic)
@@ -539,7 +560,7 @@ public enum AICLI {
             "commands": [
                 ["command": "schema", "purpose": "Protocol self-description. Works without a desktop host."],
                 ["command": "policy", "purpose": "The host's AI permission level, or this CLI's fixed read-only policy without a host."],
-                ["command": "status", "purpose": "One status snapshot, or a bounded stream with --count / --duration-ms."],
+                ["command": "status", "purpose": "One status snapshot, or a bounded stream of status snapshots with --count / --duration-ms / --interval-ms."],
                 ["command": "watch", "purpose": "A bounded stream of status snapshots."],
                 ["command": "nt list", "purpose": "NetworkTables topics, through the host or straight to a server with --host."],
                 ["command": "nt get <topic>", "purpose": "Latest value of one topic."],

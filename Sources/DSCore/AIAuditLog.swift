@@ -78,15 +78,24 @@ public struct AIAuditRecord: Sendable, Equatable {
         )
     }
 
-    /// 参数摘要的字节上限。超了就换成「已截断 + 原始字节数 + 开头一段」。
+    /// 参数摘要的字节上限。超了就换成「已截断 + 原始字节数 + 开头一段」。上限管的是换完之后的整个值，
+    /// 包装用的键也算在里面（#164）：包装本身先占掉几十字节，预览里的转义序列上 JSON 时还会再变长。
     static func boundedParameters(_ value: AIJSON, maximumBytes: Int) -> AIJSON {
         let encoded = AIJSON.encodeToString(value)
         guard encoded.utf8.count > maximumBytes else { return value }
-        return [
-            "truncated": true,
-            "originalBytes": .int(Int64(encoded.utf8.count)),
-            "preview": .string(AIUntrustedData.sanitizedText(encoded, maximumBytes: maximumBytes)),
-        ]
+        let originalBytes = Int64(encoded.utf8.count)
+        func wrapped(_ preview: String) -> AIJSON {
+            ["truncated": true, "originalBytes": .int(originalBytes), "preview": .string(preview)]
+        }
+        var budget = maximumBytes - AIJSON.encodeToString(wrapped("")).utf8.count
+        var preview = budget > 0 ? AIUntrustedData.sanitizedText(encoded, maximumBytes: budget) : ""
+        while budget > 0 {
+            let size = AIJSON.encodeToString(wrapped(preview)).utf8.count
+            if size <= maximumBytes { break }
+            budget -= size - maximumBytes
+            preview = budget > 0 ? AIUntrustedData.sanitizedText(encoded, maximumBytes: budget) : ""
+        }
+        return wrapped(preview)
     }
 }
 
@@ -99,9 +108,55 @@ public enum AISafePath {
         return (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) != nil
     }
 
-    /// 解析符号链接之后的规范路径。
+    /// 解析符号链接之后的规范路径，路径还不存在时也一样。
+    ///
+    /// Foundation 的 resolvingSymlinksInPath 只认整条都存在的路径：路径里有还不存在的部分时，它一个链接也不解析，原样返回。
+    /// 根目录存在而子路径还不存在时，两边的写法就对不上（根目录经由符号链接写的，或者 Windows 上用户目录是 8.3 短名）：
+    /// 在根内的路径被判成不在根内。链接指向根目录之外时反过来，不在根内的路径被判成在根内（#167）。
+    /// 所以整条路径不存在时，先找到离它最近的、打得开的那一级祖先，把那一级解析掉，余下的部分原样接回去。
+    /// 余下的部分都还不存在，不会是链接；只有紧接着的那一级可能是悬空链接，按它指向的位置接上去。
     public static func canonicalURL(_ url: URL) -> URL {
-        url.resolvingSymlinksInPath().standardizedFileURL
+        canonicalURL(url, linksFollowed: 0)
+    }
+
+    /// 链接套链接的层数上限，取 POSIX 的 MAXSYMLINKS
+    private static let maximumLinksFollowed = 40
+
+    private static func canonicalURL(_ url: URL, linksFollowed: Int) -> URL {
+        guard url.isFileURL, !url.path.isEmpty else { return url.standardizedFileURL }
+        let manager = FileManager.default
+        let standardized = url.standardizedFileURL
+        var ancestor = standardized
+        var remainder: [String] = []
+        // fileExists 跟着链接走，悬空链接在它眼里不存在，所以链接要另外认
+        while !(manager.fileExists(atPath: ancestor.path) || isSymbolicLink(ancestor)) {
+            let parent = ancestor.deletingLastPathComponent()
+            // 到了文件系统的根还不存在：没有能解析的部分了
+            guard parent.path != ancestor.path else { return standardized }
+            remainder.insert(ancestor.lastPathComponent, at: 0)
+            ancestor = parent
+        }
+        guard !manager.fileExists(atPath: ancestor.path) else {
+            // 这一级打得开：交给 Foundation 解析（符号链接、Windows 的短名和末尾带点的写法都归它管），余下的原样接回去
+            return ancestor.resolvingSymlinksInPath().standardizedFileURL.appending(remainder)
+        }
+        // 悬空链接：目标还不存在，Foundation 不解析它。按读到的目标接上去，再从头解析
+        guard linksFollowed < maximumLinksFollowed, let target = try? manager.destinationOfSymbolicLink(atPath: ancestor.path) else {
+            return standardized
+        }
+        let spliced = isAbsolutePath(target) ? URL(fileURLWithPath: target) : ancestor.deletingLastPathComponent().appendingPathComponent(target)
+        return canonicalURL(spliced.appending(remainder), linksFollowed: linksFollowed + 1)
+    }
+
+    /// 以 / 开头（Windows 上还可以是反斜杠或盘符）的才算绝对路径，其余都是相对于链接所在目录的。规则同 AILogExport。
+    private static func isAbsolutePath(_ path: String) -> Bool {
+        #if os(Windows)
+        guard let first = path.utf8.first else { return false }
+        let second = path.utf8.dropFirst().first
+        return first == UInt8(ascii: "/") || first == UInt8(ascii: "\\") || (second == UInt8(ascii: ":") && first != UInt8(ascii: ":"))
+        #else
+        return path.hasPrefix("/")
+        #endif
     }
 
     public static func isRegularFile(_ url: URL) -> Bool {
@@ -130,6 +185,13 @@ public enum AISafePath {
         guard child.hasPrefix(parent), child.count > parent.count else { return false }
         let separator = child[child.index(child.startIndex, offsetBy: parent.count)]
         return separator == "/" || separator == "\\"
+    }
+}
+
+private extension URL {
+    /// 逐级接上余下的路径组件；没有就原样返回
+    func appending(_ components: [String]) -> URL {
+        components.reduce(self) { $0.appendingPathComponent($1) }.standardizedFileURL
     }
 }
 
@@ -267,11 +329,12 @@ public final class AIAuditLog: @unchecked Sendable {
         return data
     }
 
-    /// 导出到文件。目标已存在、是符号链接或不是落在已存在的目录里，都拒绝。
+    /// 导出到文件。目标已存在、是符号链接（含指向不存在目标的悬空链接）或不是落在已存在的目录里，都拒绝。
     public func export(_ query: Query = Query(), to destination: URL) throws {
         let data = try exportJSONL(query)
+        // 先按路径本身查链接，再查存在不存在：悬空链接在 FileManager 眼里「不存在」，直接建文件会跟到链接的目标
+        guard !AISafePath.isSymbolicLink(destination) else { throw Failure.symbolicLinkRejected(destination.path) }
         if FileManager.default.fileExists(atPath: destination.path) {
-            if AISafePath.isSymbolicLink(destination) { throw Failure.symbolicLinkRejected(destination.path) }
             throw Failure.cannotWrite("destination_exists: \(destination.path)")
         }
         let parent = destination.deletingLastPathComponent()
@@ -294,6 +357,9 @@ public final class AIAuditLog: @unchecked Sendable {
     private func openCurrentFile() throws {
         let manager = FileManager.default
         let url = fileURL
+        // 先按路径本身查链接，再查存在不存在：悬空链接在 FileManager 眼里「不存在」，会被当成还没有文件去创建，
+        // 结果顺着链接在目录外建出目标
+        guard !AISafePath.isSymbolicLink(url) else { throw Failure.symbolicLinkRejected(url.path) }
         if manager.fileExists(atPath: url.path) {
             try validateExistingFile(url)
         } else {
@@ -301,7 +367,8 @@ public final class AIAuditLog: @unchecked Sendable {
                 throw Failure.cannotOpen(url.path)
             }
         }
-        guard let opened = try? FileHandle(forWritingTo: url) else { throw Failure.cannotOpen(url.path) }
+        // 可读可写地打开：接着上一次的序号往下编要先读文件尾部，只写打开的句柄读不了，非空文件每次重开都会失败
+        guard let opened = try? FileHandle(forUpdating: url) else { throw Failure.cannotOpen(url.path) }
         do {
             let size = try opened.seekToEnd()
             var tail = Data()
@@ -313,6 +380,12 @@ public final class AIAuditLog: @unchecked Sendable {
             handle = opened
             currentBytes = Int64(size)
             nextSequence = AIAuditLog.lastSequence(in: tail) + 1
+            // 最后一行没写完（进程在写到一半时退出）：先补一个换行把它收掉。不补的话下一条记录会紧接在残行后面，
+            // 两段拼成一条坏行，重启后写的第一条记录就读不回来了（#163）
+            if let last = tail.last, last != 0x0A {
+                try opened.write(contentsOf: Data([0x0A]))
+                currentBytes += 1
+            }
         } catch {
             try? opened.close()
             handle = nil
@@ -321,9 +394,15 @@ public final class AIAuditLog: @unchecked Sendable {
     }
 
     private func writeLocked(_ line: Data) -> Bool {
-        if currentBytes > 0, currentBytes + Int64(line.count) > options.maximumFileBytes, !rotateLocked() {
-            // 轮转没成功就继续写当前文件：宁可超出上限，不丢审计
-            lastWriteFailure = .cannotWrite("rotation_failed")
+        if currentBytes > 0, currentBytes + Int64(line.count) > options.maximumFileBytes {
+            do {
+                try rotateLocked()
+            } catch let failure as Failure {
+                // 轮转没成功就继续写当前文件：宁可超出上限，不丢审计
+                lastWriteFailure = failure
+            } catch {
+                lastWriteFailure = .cannotWrite("rotation_failed")
+            }
         }
         guard let handle else {
             lastWriteFailure = .cannotOpen(fileURL.path)
@@ -339,14 +418,17 @@ public final class AIAuditLog: @unchecked Sendable {
         }
     }
 
-    /// 当前文件改名为备份，再开一个新文件。任何一步失败都退回继续写原文件。
-    private func rotateLocked() -> Bool {
-        guard let current = handle else { return false }
+    /// 当前文件改名为备份，再开一个新文件。备份的位置上是符号链接（含悬空链接）时拒绝轮转；
+    /// 其他任何一步失败都退回继续写原文件。失败原因经抛出交给调用方记进 lastWriteFailure。
+    private func rotateLocked() throws {
+        guard let current = handle else { throw Failure.cannotOpen(fileURL.path) }
         let rotated = rotatedFileURL
         let manager = FileManager.default
+        // 先按路径本身查链接：悬空链接 fileExists 查不到，改名会把它盖掉，看不出来有人动过这里
+        guard !AISafePath.isSymbolicLink(rotated) else { throw Failure.symbolicLinkRejected(rotated.path) }
         if manager.fileExists(atPath: rotated.path) {
-            guard !AISafePath.isSymbolicLink(rotated), AISafePath.isRegularFile(rotated) else { return false }
-            do { try manager.removeItem(at: rotated) } catch { return false }
+            guard AISafePath.isRegularFile(rotated) else { throw Failure.notRegularFile(rotated.path) }
+            do { try manager.removeItem(at: rotated) } catch { throw Failure.cannotWrite(rotated.path) }
         }
         try? current.close()
         handle = nil
@@ -354,14 +436,9 @@ public final class AIAuditLog: @unchecked Sendable {
             try manager.moveItem(at: fileURL, to: rotated)
         } catch {
             try? openCurrentFile()
-            return false
+            throw Failure.cannotWrite(rotated.path)
         }
-        do {
-            try openCurrentFile()
-            return true
-        } catch {
-            return false
-        }
+        try openCurrentFile()
     }
 
     /// 末尾最后一条合法记录的序号；读不出来就数行数。序号只增不减，续写时接着往下编。
