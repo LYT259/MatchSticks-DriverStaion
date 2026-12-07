@@ -89,6 +89,10 @@ final class AIInMemoryStream: AILocalStream {
 
     func feed(_ bytes: [UInt8]) { pending.append(contentsOf: bytes) }
 
+    /// 丢掉还没交出去的字节。被拒的行之后调用方本该断开；这里用它把「缓冲清空了吗」和
+    /// 「流里还剩多少」分开验
+    func discardPending() { pending.removeAll() }
+
     func read(into buffer: UnsafeMutableRawPointer, count: Int, timeoutMs: Int) -> Int {
         let got = min(count, 65_536, pending.count)
         guard got > 0 else { return -1 }
@@ -252,6 +256,44 @@ func aiIPCProtocolShapeTests() {
     wire.feed([UInt8]("ok".utf8) + [0x0A])
     check(crossing.readLine(timeoutMs: 1_000) == .line(Data("ok".utf8)),
           "a refused line leaves nothing behind in the buffer")
+
+    // 正好等于上限的一行，换行符晚到一个读块（#180）。写入侧放行它，读侧不能因为换行符分两次到就拒
+    wire = AIInMemoryStream()
+    wire.feed(filler(1024))
+    let waiting = AILineFramer(stream: wire, maximumLineBytes: 1024)
+    check(waiting.readLine(timeoutMs: 5) == .timedOut,
+          "a partial line exactly at the limit keeps waiting for its newline")
+    wire.feed([0x0A])
+    check(waiting.readLine(timeoutMs: 1_000) == .line(Data(filler(1024))),
+          "the newline arriving in a later read completes the line")
+    // 默认上限正好是整数个读块：一次写入也会撞上换行符晚到这一步
+    let limit = AIIPC.defaultMaximumLineBytes
+    wire = AIInMemoryStream()
+    wire.feed(filler(limit) + [0x0A])
+    check(AILineFramer(stream: wire).readLine(timeoutMs: 5_000) == .line(Data(filler(limit))),
+          "at the default limit a line exactly at the limit is returned with its newline")
+    wire = AIInMemoryStream()
+    wire.feed(filler(limit + 1) + [0x0A])
+    check(AILineFramer(stream: wire).readLine(timeoutMs: 5_000) == .tooLarge(limit: limit),
+          "one byte past the default limit is refused, newline or not")
+    // 没有换行符的洪水：过了上限照旧拒，缓冲清空
+    wire = AIInMemoryStream()
+    wire.feed(filler(limit + 1))
+    let flooded = AILineFramer(stream: wire)
+    check(flooded.readLine(timeoutMs: 5_000) == .tooLarge(limit: limit),
+          "an unterminated flood past the default limit is refused")
+    wire.discardPending()
+    wire.feed([UInt8]("ok".utf8) + [0x0A])
+    check(flooded.readLine(timeoutMs: 1_000) == .line(Data("ok".utf8)),
+          "the refused flood leaves nothing behind in the buffer")
+    // 上限上再来的不是换行符：拒
+    wire = AIInMemoryStream()
+    wire.feed(filler(1024))
+    let edge = AILineFramer(stream: wire, maximumLineBytes: 1024)
+    check(edge.readLine(timeoutMs: 5) == .timedOut, "a partial line at the limit waits")
+    wire.feed([0x62, 0x0A])
+    check(edge.readLine(timeoutMs: 1_000) == .tooLarge(limit: 1024),
+          "one more byte after a partial line at the limit is refused")
 }
 
 // MARK: 端点
