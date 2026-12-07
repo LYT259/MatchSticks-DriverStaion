@@ -551,6 +551,10 @@ public enum MatchRoomTransportEvent: Sendable, Hashable, CustomStringConvertible
     case frameStreamViolation(MatchRoomPeerInfo, MatchRoomFrameStream.Violation)
     /// 房主在成员方向上收到了一帧事件，连接因此被关闭。
     case eventFromPeer(MatchRoomPeerInfo)
+    /// 关连接之后给写线程留的排空时限到了，周期线程不再等这条连接：剩下的帧作废，套接字 shutdown 并标记关闭。
+    /// 描述符由还卡在它上面的那次发送返回时收尾，那之前它照样计入 resources.openSockets。
+    /// 接管本身与那次发送什么时候回来无关，所以「接管了没有」看这个事件，不看 openSockets 降没降（#170）。
+    case peerAbandoned(MatchRoomPeerInfo)
     /// accept 出错，监听保留并重试。
     case acceptFailed(Int32)
     /// 新接入的连接钉不住网卡，已关闭。
@@ -580,6 +584,7 @@ public enum MatchRoomTransportEvent: Sendable, Hashable, CustomStringConvertible
         case .frameRejected(let peer, let error): return "\(peer) sent a frame that does not decode: \(error)"
         case .frameStreamViolation(let peer, let violation): return "\(peer) broke the frame stream: \(violation)"
         case .eventFromPeer(let peer): return "\(peer) sent an event; only commands travel toward the host"
+        case .peerAbandoned(let peer): return "gave up waiting for \(peer) to drain; its socket is marked closed"
         case .acceptFailed(let code): return "accept failed (errno \(code)); keeping the listener and retrying"
         case .acceptedInterfaceFailed(let code): return "an accepted connection could not be pinned to its interface (errno \(code)) and was closed"
         case .commandFromRoomCore: return "the room core emitted a command; the host never sends commands"
@@ -1486,6 +1491,8 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
             connection.outbox.drop()
             // 不等：这是周期线程，它自己不能被卡在一次发送上的写线程拖住
             connection.owner.retireWithoutWaiting()
+            // 接管是在这一步做实的：帧已作废，描述符已标记关闭并 shutdown。写线程什么时候回来是另一回事
+            emit(.peerAbandoned(connection.info))
         }
     }
 

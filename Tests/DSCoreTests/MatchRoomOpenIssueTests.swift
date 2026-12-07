@@ -20,6 +20,8 @@ import WinSDK
 // #156 出站队列的时限与成员端的读取时长按墙上时间算，换成注入的单调时钟。
 // #151 时钟滤波每收一帧都要把整个窗口扫一遍找最小值，换成单调双端队列。
 // #169 resources.openSockets 漏数「已摘牌、描述符还没关」的套接字：收尾一律先摘牌、后关描述符，交还之前都要算着。
+// #170 排空到期那条时钟用例拿 openSockets 下降当「周期线程已接管」的判据，在 shutdown 叫不醒阻塞发送的平台上不成立；
+//      改看周期线程自己报的 peerAbandoned 事件。
 
 // MARK: 夹具
 
@@ -930,6 +932,15 @@ private func roomIssueClosedSocketAccounting(host: MatchRoomHostTransport, stall
           "\(what): once the stuck send returns the connection's socket is handed back and no longer counted (\(after))")
 }
 
+/// 周期线程接管（放弃）这条停读的连接几次了：数 peerAbandoned 事件。
+/// 接管在周期线程上当场做实，与写线程卡着的那次发送什么时候回来无关（#170）。
+private func roomIssueAbandons(_ events: RoomLog<MatchRoomTransportEvent>, of peer: RoomStalledPeer) -> Int {
+    events.all.filter { event in
+        if case .peerAbandoned(let info) = event { return info.port == peer.localPort }
+        return false
+    }.count
+}
+
 func matchRoomTransportStallTimeoutFollowsClockTests() {
     // 房主端注入一个停着不走的手动时钟。排队时限必须跟着它走，不看墙上时间。
     let clock = RoomSteppingClock(1000)
@@ -978,24 +989,33 @@ func matchRoomTransportDrainDeadlineFollowsClockTests() {
     Thread.sleep(forTimeInterval: 0.9)
     check(scene.host.resources.liveThreads > 2,
           "while the injected clock stands still the drain bound never arrives, however much wall time passes (\(scene.host.resources))")
-    // 走到离期限还差 0.1 秒：还不该断。
+    // 走到离期限还差 0.1 秒：还不该断，也还不该被接管。
     clock.set(1000.4)
     Thread.sleep(forTimeInterval: 0.3)
     check(scene.host.resources.liveThreads > 2,
           "nor does it arrive while the clock is still short of the bound (\(scene.host.resources))")
-    // 过了期限：下一拍周期线程就接管这条连接——从排空名单里摘掉、作废剩下的帧、shutdown 并标记关闭。
-    // 摘掉之后它的套接字就不再计入 resources.openSockets，这一步三端一样。
-    // 写线程什么时候退场，取决于 shutdown 叫不叫得醒它卡着的那次发送（Windows 上看版本，见 matchRoomTransportStopCutsStuckWriter）。
+    check(roomIssueAbandons(scene.events, of: scene.stalled) == 0,
+          "and while the clock is still short of the bound the ticker has not taken the connection over")
+    // 过了期限：下一拍周期线程就接管这条连接——作废剩下的帧、shutdown 并标记关闭。
+    // 「接管了没有」看周期线程自己报的 peerAbandoned，不看 resources.openSockets（#170）。接管只是标记关闭，描述符要等
+    // 写线程卡着的那次发送回来才交还：shutdown 叫得醒的平台（macOS / Linux、CI 的 Windows Server 2025）上 openSockets
+    // 紧跟着就降；叫不醒的平台（Windows 11 build 26300）上写线程一直卡到发送超时，openSockets 一直是原数。
+    // 旧断言拿「openSockets 降了」当判据，在后一种平台上必然超时。事件紧跟在接管的那一拍之后，与叫不叫得醒无关。
     let held = scene.host.resources.openSockets
+    check(held == 2, "precondition: before the takeover the listener and the connection are both held (\(scene.host.resources))")
+    let pushed = Date()
     clock.set(1000.6)
-    let takenOver = roomWireWait(1, until: { [host = scene.host] in host.resources.openSockets < held })
-    check(takenOver, "once the injected clock passes the drain bound the connection is taken over at the next tick (\(scene.host.resources))")
+    let takenOver = roomWireWait(1, until: { roomIssueAbandons(scene.events, of: scene.stalled) == 1 })
+    check(takenOver, "once the injected clock passes the drain bound the ticker takes the connection over at the next tick "
+          + "(after \(roomIssueMilliseconds(Date().timeIntervalSince(pushed))) ms, \(scene.host.resources))")
     #if !os(Windows)
     check(roomWireWait(1, until: { [host = scene.host] in host.resources.liveThreads <= 2 }),
           "and on this platform the stuck writer leaves at once (\(scene.host.resources))")
     #endif
     // #169：接管只是 shutdown 并标记关闭；描述符要等写线程卡着的那次发送回来才交还
     roomIssueClosedSocketAccounting(host: scene.host, stalled: scene.stalled, held: held, what: "the drain bound")
+    check(roomIssueAbandons(scene.events, of: scene.stalled) == 1,
+          "and the ticker reports the takeover exactly once (\(roomIssueAbandons(scene.events, of: scene.stalled)))")
 }
 
 func matchRoomTransportReadBudgetFollowsClockTests() {
