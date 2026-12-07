@@ -28,6 +28,7 @@
 .alliance-group.red .alliance-title { color: var(--alliance-red); }
 
 .maintenance-actions { display: flex; align-items: center; gap: 12px; }
+.maintenance-error { color: var(--danger); }
 
 /* Practice match: duration cards, live progress, start / A-Stop */
 .practice-body { display: flex; flex-direction: column; align-items: stretch; gap: 14px; }

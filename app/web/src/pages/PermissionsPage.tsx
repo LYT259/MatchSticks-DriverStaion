@@ -51,6 +51,7 @@ registerTranslations({
   "已请求「输入监控」权限；如系统已弹出提示，请按指引授权并重启应用。":
     "Requested Input Monitoring permission; if a system prompt appeared, grant access and reopen the app if needed.",
   "当前平台不支持此授权请求，或请求未成功。": "This platform does not support the permission request, or the request did not succeed.",
+  "当前状态不需要请求「输入监控」权限。": "Input Monitoring permission is not requested in the current state.",
   "回环探针会话豁免中：仅针对本机回环模拟器放行使能，全局停机监听本身仍未就绪。":
     "Loopback probe exemption active: enabling is allowed only for a local loopback simulator while global stop monitoring remains unready.",
   "监听状态：": "Listener state: ",
@@ -219,7 +220,12 @@ export function PermissionsPage({ status }: PageProps) {
   const lifecycleInfo = lifecyclePresentation(status.lifecycleMonitor);
   const [settingsMessage, setSettingsMessage] = useState("");
   const openSettings = () => setSettingsMessage(t("无法直接打开对应页面，请从「系统设置」按上方路径进入。"));
+  const requestDisabled = status.globalStopState !== "permissionRequired";
   const requestListenAccess = async () => {
+    if (status.globalStopState !== "permissionRequired") {
+      setSettingsMessage(t("当前状态不需要请求「输入监控」权限。"));
+      return;
+    }
     try {
       const granted = await core.requestListenAccess();
       setSettingsMessage(granted > 0
@@ -229,7 +235,6 @@ export function PermissionsPage({ status }: PageProps) {
       setSettingsMessage(t("当前平台不支持此授权请求，或请求未成功。"));
     }
   };
-  const requestDisabled = status.globalStopReady || status.globalStopState === "notSupported";
 
   return (
     <div className="scroll-page permissions">
