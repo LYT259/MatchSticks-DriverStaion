@@ -1084,21 +1084,30 @@ public enum SocketCompat {
     }
     #endif
 
-    // MARK: 命名管道（本机 IPC，Windows）
+    // MARK: 命名管道与私有文件（本机 IPC，Windows）
 
-    /// 命名管道安全描述符的字节布局。纯 Swift、三平台都编得出，测试可以直接解析生成的字节。
+    /// 命名管道与私有文件的安全描述符的字节布局。纯 Swift、三平台都编得出，测试可以直接解析生成的字节。
     ///
-    /// 生成的是自相对（self-relative）SECURITY_DESCRIPTOR，修订 1，64 位布局：
-    ///   偏移 0  UCHAR Revision = 1；1 Sbz1 = 0；2 USHORT Control = SE_DACL_PRESENT | SE_SELF_RELATIVE (0x8004)
-    ///   偏移 8/16/24  Owner / Group / Sacl 的偏移，全 0（所有者取自创建者令牌的默认所有者）
-    ///   偏移 32 Dacl 的偏移 = 40
-    ///   偏移 40 ACL 头：AclRevision 2、AclSize、AceCount 1
-    ///   偏移 48 一条 ACCESS_ALLOWED_ACE：AceType 0、AceFlags 0、AceSize、Mask = GENERIC_ALL，后面紧跟 SID
-    /// 只有当前登录用户的 SID 被授权；SYSTEM、Administrators、其他用户都不在其中。
+    /// 生成的是自相对（self-relative）的 SECURITY_DESCRIPTOR_RELATIVE，修订 1。这个头在 32 位与 64 位 Windows 上
+    /// 都是定长的 20 字节，四个字段都是 32 位偏移而不是指针（winnt.h）：
+    ///   偏移 0   UCHAR Revision = 1；1 Sbz1 = 0；2 USHORT Control = SE_DACL_PRESENT | SE_SELF_RELATIVE (0x8004)
+    ///   偏移 4/8/12/16  Owner / Group / Sacl / Dacl 各自的偏移。前三项是 0（所有者取自创建者令牌的默认所有者），Dacl = 20
+    ///   偏移 20  ACL 头（8 字节，DWORD 对齐）：AclRevision 2、AclSize、AceCount 1
+    ///   偏移 28  一条 ACCESS_ALLOWED_ACE（DWORD 对齐）：AceType 0、AceFlags 0、AceSize、Mask = GENERIC_ALL，偏移 36 起是 SID
+    /// 只有给定的 SID（当前登录用户）被授权；SYSTEM、Administrators、其他用户都不在其中。
+    ///
+    /// 这里写错过一次，值得记下：绝对形式的 SECURITY_DESCRIPTOR 在 64 位上是 40 字节的头（指针字段在 8/16/24/32）。
+    /// 带上 SE_SELF_RELATIVE 之后字段是偏移，头只有 20 字节，Dacl 写在偏移 16。照 64 位绝对布局把偏移写到 32，
+    /// 偏移 16 上留的就是 0；配上 SE_DACL_PRESENT，这是 NULL DACL——不是「谁都不能访问」，而是「所有人完全访问」，
+    /// CreateNamedPipeW 照样接受。所以手工拼的布局要经 Win32 自己的解析器核验（LocalPipe 的 audit 与 auditDacl），
+    /// 不能只对手工解析的字节。
     public enum LocalPipeSecurity {
-        static let daclOffset = 40
+        static let daclOffset = 20
 
         /// 给一个 SID 生成「只许它访问」的描述符。SID 不合法返回 nil。
+        ///
+        /// protectFromInheritance 带上 SE_DACL_PROTECTED：用在文件上时，父目录里可继承的条目不会并进来，
+        /// 放在哪个目录里都只有这个 SID 读得到。命名管道不继承，不需要。
         public static func descriptor(allowingOnly sid: [UInt8], protectFromInheritance: Bool = false) -> [UInt8]? {
             guard sid.count >= 8, sid.count <= 68, sid[0] == 1,          // Revision 1，子权限数最多 15
                   8 + Int(sid[1]) * 4 == sid.count else { return nil }
@@ -1106,9 +1115,9 @@ public enum SocketCompat {
             let aclSize = 8 + aceSize
             var out = [UInt8](repeating: 0, count: daclOffset + aclSize)
             out[0] = 1
-            out[2] = 0x04 | (protectFromInheritance ? 0x10 : 0)          // SE_DACL_PROTECTED
-            out[3] = 0x80
-            store32(&out, 32, UInt32(daclOffset))
+            // SE_DACL_PRESENT | SE_SELF_RELATIVE，按 16 位整体写：SE_DACL_PROTECTED 是 0x1000，在高位字节上
+            store16(&out, 2, UInt16(0x8000 | 0x0004 | (protectFromInheritance ? 0x1000 : 0)))
+            store32(&out, 16, UInt32(daclOffset))
             out[daclOffset] = 2
             store16(&out, daclOffset + 2, UInt16(aclSize))
             store16(&out, daclOffset + 4, 1)
