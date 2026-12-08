@@ -15,7 +15,7 @@ func runAICLITests() {
     runTest("aiCLIProcess", aiCLIProcessTests)
 }
 
-private final class AICLISink: @unchecked Sendable {
+final class AICLISink: @unchecked Sendable {
     private let lock = NSLock()
     private var lines: [String] = []
 
@@ -33,7 +33,7 @@ private final class AICLISink: @unchecked Sendable {
 }
 
 /// 一次 CLI 调用：参数、环境变量、两个输出流与退出码。
-private final class AICLIRun {
+final class AICLIRun {
     let arguments: [String]
     let exitCode: Int32
     private let out: AICLISink
@@ -61,7 +61,7 @@ private final class AICLIRun {
 }
 
 /// 没有桌面宿主时的环境：端点指向一个空目录（Windows 上是一个不存在的管道名）。
-private func aiCLIEmptyEnvironment() -> [String: String] {
+func aiCLIEmptyEnvironment() -> [String: String] {
     #if os(Windows)
     return [AILocalEndpoint.pipeEnvironment: "\\\\.\\pipe\\MatchSticks-AI-None-\(UUID().uuidString)"]
     #else
@@ -73,7 +73,7 @@ private func aiCLIEmptyEnvironment() -> [String: String] {
     #endif
 }
 
-private func aiCLIDiscard(_ environment: [String: String]) {
+func aiCLIDiscard(_ environment: [String: String]) {
     #if !os(Windows)
     if let directory = environment[AILocalEndpoint.directoryEnvironment] {
         try? FileManager.default.removeItem(atPath: directory)
@@ -81,12 +81,12 @@ private func aiCLIDiscard(_ environment: [String: String]) {
     #endif
 }
 
-private func aiCLIHasEscape(_ text: String) -> Bool {
+func aiCLIHasEscape(_ text: String) -> Bool {
     text.unicodeScalars.contains { $0.value == 0x1B }
 }
 
 /// 每一次运行都要满足的输出契约。
-private func aiCLIContract(_ run: AICLIRun, _ label: String, stdoutLines: Int? = nil) {
+func aiCLIContract(_ run: AICLIRun, _ label: String, stdoutLines: Int? = nil) {
     let shown = run.arguments.joined(separator: " ")
     if let stdoutLines {
         check(run.outLines.count == stdoutLines, "\(label) [\(shown)]: stdout has \(stdoutLines) line(s) (\(run.outLines.count))")
@@ -108,7 +108,7 @@ private func aiCLIContract(_ run: AICLIRun, _ label: String, stdoutLines: Int? =
           "\(label) [\(shown)]: stderr is diagnostic text only (\(run.errLines))")
 }
 
-private func aiCLIError(_ run: AICLIRun) -> (code: String, message: String, exitCode: Int64)? {
+func aiCLIError(_ run: AICLIRun) -> (code: String, message: String, exitCode: Int64)? {
     guard run.first["ok"].boolValue == false,
           let code = run.first["error"]["code"].stringValue,
           let message = run.first["error"]["message"].stringValue else { return nil }
@@ -116,7 +116,7 @@ private func aiCLIError(_ run: AICLIRun) -> (code: String, message: String, exit
 }
 
 /// 断言一次调用以给定的错误码失败，并且输出满足契约。
-private func aiCLIFailure(_ run: AICLIRun, _ code: AIErrorCode, _ message: String, _ label: String,
+func aiCLIFailure(_ run: AICLIRun, _ code: AIErrorCode, _ message: String, _ label: String,
                           file: StaticString = #file, line: UInt = #line) {
     aiCLIContract(run, label, stdoutLines: 1)
     let shown = run.arguments.joined(separator: " ")
