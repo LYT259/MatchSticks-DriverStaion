@@ -223,16 +223,25 @@ pub fn spawn_pump(app: AppHandle) {
 /// UI 线程还活着才会执行并经 `core_heartbeat` 打点；卡住则 eval 排队不执行，心跳停发。
 fn poke_ui_thread(app: &AppHandle, status: &Value) {
     let Some(window) = app.get_webview_window("main") else { return };
-    let flag = |value: &Value| if value.as_bool().unwrap_or(false) { "true" } else { "false" };
-    let number = |value: &Value| value.as_i64().unwrap_or(0).to_string();
-    let enabled = status["enabled"].as_bool().unwrap_or(false);
-    let autonomous = enabled && status["mode"].as_i64() == Some(2);
+    let beat = ui_beat_driving(status);
     let poke = format!(
         "window.__MDS_UI_BEAT__&&window.__MDS_UI_BEAT__({{enabled:{},practice:{},autonomous:{},mode:{},alliance:{}}})",
-        flag(&status["enabled"]), flag(&status["practice"]["active"]), if autonomous { "true" } else { "false" },
-        number(&status["mode"]), number(&status["alliance"])
+        beat.0, beat.1, beat.2, beat.3, beat.4
     );
     let _ = window.eval(&poke);
+}
+
+/// 心跳载荷里「驾驶中」的判定（poke_ui_thread 与测试共用）：已使能、单机 Practice 进行中，或联机房间的
+/// 本机局次武装 / 进行中（`room.run.state` = armed / running）。联机武装倒数与过渡段里 `enabled` 与
+/// `practice.active` 都是 false，漏掉它 shell_bridge.js 会按空闲处理，把输入框内 / 带修饰键的前台
+/// Space / Return 放走（#200）。autonomous 只对已使能的 Autonomous 模式为真（与 stopAction 同真值表）。
+/// 返回 (enabled, practice, autonomous, mode, alliance)。
+pub fn ui_beat_driving(status: &Value) -> (bool, bool, bool, i64, i64) {
+    let enabled = status["enabled"].as_bool().unwrap_or(false);
+    let room_driving = matches!(status["room"]["run"]["state"].as_str(), Some("armed") | Some("running"));
+    let practice = status["practice"]["active"].as_bool().unwrap_or(false) || room_driving;
+    let autonomous = enabled && status["mode"].as_i64() == Some(2);
+    (enabled, practice, autonomous, status["mode"].as_i64().unwrap_or(0), status["alliance"].as_i64().unwrap_or(0))
 }
 
 #[cfg(target_os = "macos")]
