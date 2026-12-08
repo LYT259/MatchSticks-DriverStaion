@@ -11,6 +11,7 @@ import DSCore
 func runAllNT4ClientTests() {
     runTest("nt4ClientLoopback", nt4ClientLoopbackTests)
     runTest("nt4ClientSetPolicy", nt4ClientSetPolicyTests)
+    runTest("nt4ClientTypedWrites", nt4ClientTypedWriteTests)
     runTest("nt4ClientHandshakeValidation", nt4ClientHandshakeTests)
     runTest("nt4ClientFrameValidation", nt4ClientFrameTests)
     runTest("nt4ClientWireFormat", nt4ClientWireTests)
@@ -257,6 +258,152 @@ func nt4ClientSetPolicyTests() {
           == .denied(AIDenial(code: .deniedByPolicy, reason: "ai_interface_off", missing: "level")),
           "subscribing is refused when the policy is Off")
     check(ntError { try client.unsubscribe(prefixes: ["/SmartDashboard/"]) } == nil, "unsubscribe is accepted")
+}
+
+// MARK: 带类型的标量与数组写入（AI CLI Phase 2，ADR-0023）
+
+/// nt.set 与 run-step 的预置写入都走「类型必须明写、取值必须严格对得上」这一条路。
+func nt4ClientTypedWriteTests() {
+    let policy = AIPolicy.preset(.simOnly)
+
+    // 解析：每种类型一个合格样例
+    let accepted: [(AIJSON, String)] = [
+        (["type": "boolean", "value": true], "boolean"),
+        (["type": "double", "value": .double(1.5)], "double"),
+        (["type": "int", "value": .int(7)], "int"),
+        (["type": "float", "value": .double(0.25)], "float"),
+        (["type": "string", "value": "kP"], "string"),
+        (["type": "raw", "value": ["base64": "AQID"]], "raw"),
+        (["type": "boolean[]", "value": [true, false, true]], "boolean[]"),
+        (["type": "double[]", "value": [.double(1), .double(2.5), .double(-3)]], "double[]"),
+        (["type": "int[]", "value": [.int(1), .int(-2), .int(3)]], "int[]"),
+        (["type": "float[]", "value": [.double(0.5), .double(1)]], "float[]"),
+        (["type": "string[]", "value": ["a", "b"]], "string[]"),
+        (["type": "double[]", "value": []], "double[]"),
+    ]
+    for (json, name) in accepted {
+        guard let value = NT4Client.Value(typed: json) else {
+            check(false, "a well-formed \(name) value parses (\(json))")
+            continue
+        }
+        check(value.typeName == name, "the parsed value carries its announced type (\(name))")
+    }
+    if case .doubleArray(let items)? = NT4Client.Value(typed: ["type": "double[]", "value": [.int(1), .double(2.5)]]) {
+        check(items == [1, 2.5], "a double[] takes whole numbers written without a decimal point (\(items))")
+    } else {
+        check(false, "a double[] with an integer-looking element parses")
+    }
+    // 换行与控制字符原样保留：它们是数据，封装成不可信数据时再转义
+    if case .string(let text)? = NT4Client.Value(typed: ["type": "string", "value": "line\nbreak\t\"quoted\""]) {
+        check(text == "line\nbreak\t\"quoted\"", "a string keeps its newline, tab and quotes")
+    } else {
+        check(false, "a string with a newline is still a string")
+    }
+
+    // 解析：类型对不上的一律不收，不猜也不转换
+    let tooLong = Array(repeating: AIJSON.double(1), count: Int(NT4Client.Value.maximumArrayElements) + 1)
+    let rejected: [(AIJSON, String)] = [
+        (["type": "int", "value": .double(1.5)], "int does not take 1.5"),
+        (["type": "int", "value": "1"], "int does not take a string"),
+        (["type": "boolean", "value": .int(1)], "boolean does not take a number"),
+        (["type": "double", "value": "x"], "double does not take a string"),
+        (["type": "float", "value": .double(1e300)], "float does not take what it cannot hold"),
+        (["type": "string", "value": .int(1)], "string does not take a number"),
+        (["type": "raw", "value": "AQID"], "raw wants {base64}"),
+        (["type": "raw", "value": ["base64": "not*base64"]], "raw wants real base64"),
+        (["type": "int[]", "value": [.int(1), .double(2.5)]], "int[] does not take 2.5"),
+        (["type": "int[]", "value": ["1"]], "int[] does not take strings"),
+        (["type": "double[]", "value": [.double(1), "x"]], "double[] does not take a string"),
+        (["type": "boolean[]", "value": [.int(1)]], "boolean[] does not take numbers"),
+        (["type": "double[]", "value": .double(1)], "an array type does not take a scalar"),
+        (["type": "double[]", "value": [.double(1), .null]], "an array has no null elements"),
+        (["type": "double[]", "value": .array(tooLong)], "an array has an element limit"),
+        (["type": "string", "value": .string(String(repeating: "a", count: Int(NT4Client.Value.maximumWriteStringBytes) + 1))],
+         "a string has a byte limit"),
+        (["type": "number", "value": .double(1)], "an unknown type name is refused"),
+        (["value": .double(1)], "the type must be written out"),
+        (["type": "string[]", "value": [AIJSON.string("a"), .int(1)]], "string[] does not take numbers"),
+        (["type": "string[]", "value": .array(Array(repeating: "x", count: 1025).map(AIJSON.string))],
+         "string[] has its own element limit"),
+    ]
+    for (json, label) in rejected {
+        check(NT4Client.Value(typed: json) == nil, "\(label) (\(json))")
+    }
+
+    // 线上字节：先 publish（类型串写全），再 [pubuid, ts, typeId, 数组]
+    guard let fake = try? NTFakeServer() else {
+        check(false, "the array-write fake server starts")
+        return
+    }
+    let frames = NTFrameList()
+    fake.acceptOnce { fd in
+        _ = ntAcceptHandshake(fd)
+        frames.append(ntReadClientFrame(fd))
+        frames.append(ntReadClientFrame(fd))
+    }
+    var quick = NT4Client.Options()
+    quick.connectTimeout = 1
+    quick.handshakeTimeout = 1
+    let writer = NT4Client(options: quick)
+    guard let array = NT4Client.Value(typed: ["type": "int[]", "value": [.int(1), .int(-2), .int(3)]]) else {
+        check(false, "the int[] sample parses")
+        fake.stop()
+        return
+    }
+    do {
+        try writer.connect(host: "127.0.0.1", port: fake.port, policy: .headlessReadOnly)
+        try writer.set(topic: "/Tuning/Gains", value: array, policy: policy)
+    } catch {
+        check(false, "an array write over a real connection (\(error))")
+    }
+    check(ntWait { frames.count >= 2 }, "an array write sends a publish frame and a value frame (\(frames.count))")
+    let sent = frames.all()
+    check(sent.count == 2 && sent[0]?.opcode == 0x1 && sent[1]?.opcode == 0x2,
+          "publish is a text frame, the array is a binary frame")
+    if sent.count == 2, let text = sent[0]?.payload, let json = try? AIJSON.decode(text) {
+        check(json[0]["method"].stringValue == "publish" && json[0]["params"]["type"].stringValue == "int[]"
+              && json[0]["params"]["name"].stringValue == "/Tuning/Gains",
+              "the publish frame announces int[] (\(json))")
+        if let binary = sent[1]?.payload, let record = try? MsgPack.unpackFirst(binary) as? [Any] {
+            check(record.count == 4 && (record[2] as? Int64) == 18 && (record[3] as? [Any]).map { $0.count } == 3,
+                  "the value frame is [pubuid, timestamp, typeId 18, [1, -2, 3]] (\(record))")
+        } else {
+            check(false, "the array value frame decodes as a msgpack array")
+        }
+    } else {
+        check(false, "the publish frame is readable")
+    }
+    writer.disconnect()
+    fake.stop()
+
+    // 真实回环：每种数组都写得到服务器；同一主题换类型在客户端就被拦下
+    guard let (server, host, port) = ntStartServer() else {
+        check(false, "NT4Server starts for the array writes")
+        return
+    }
+    defer { server.stop() }
+    let probe = NTValueProbe()
+    server.onValue = { probe.record($0, $1) }
+    let client = NT4Client()
+    do {
+        try client.connect(host: host, port: port, policy: .headlessReadOnly)
+    } catch {
+        check(false, "NT4Client connects for the array writes (\(error))")
+        return
+    }
+    defer { client.disconnect() }
+    let arrayTypes = accepted.filter { $0.1.hasSuffix("[]") }
+    for (json, name) in arrayTypes {
+        guard let value = NT4Client.Value(typed: json) else { continue }
+        let topic = "/Tuning/Array/\(name)"
+        let failure = ntError { try client.set(topic: topic, value: value, policy: policy) }
+        check(failure == nil, "Sim-Only writes a \(name) on loopback (got \(String(describing: failure)))")
+        let mismatch: NT4Client.Value = name == "boolean[]" ? .doubleArray([1]) : .booleanArray([true])
+        check(ntError { try client.set(topic: topic, value: mismatch, policy: policy) } == .invalidArgument("type_mismatch"),
+              "a \(name) topic cannot change type within a connection")
+    }
+    check(ntWait { probe.names.count == arrayTypes.count } && probe.names.count == arrayTypes.count,
+          "the server receives each array write once; the type mismatches never reach it (\(probe.names))")
 }
 
 private extension NTValueProbe {

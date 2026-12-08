@@ -113,28 +113,27 @@ func aiIPCProtocolShapeTests() {
     check(!AIConstantTime.equal([1, 2, 3], [1, 2]), "different lengths never compare equal")
     check(AIConstantTime.equal([], []), "two empty strings compare equal")
 
-    // 方法集：只有只读方法；永久不存在的方法各种写法都取不到
+    // 方法集：前十个是只读方法，其后是控制类方法（ADR-0023）；永久不存在的方法各种写法都取不到
     let names = AIIPC.methodNames
-    check(names == ["schema", "policy", "status", "watch", "nt.list", "nt.get", "nt.watch", "console.tail", "logs.list", "logs.export"],
-          "the method table holds exactly the ten read-only methods (\(names))")
+    check(Array(names.prefix(10)) == ["schema", "policy", "status", "watch", "nt.list", "nt.get", "nt.watch", "console.tail", "logs.list", "logs.export"],
+          "the method table starts with the ten read-only methods (\(names))")
     check(AIIPC.protocolVersion == 1 && AIIPC.tokenByteCount == 32, "protocol version 1 with a 256-bit token")
     check(AIIPC.permanentlyAbsentMethodsStayAbsent, "no permanently absent method resolves")
     for absent in AIPolicy.permanentlyAbsentMethods {
         check(AIIPC.method(named: absent) == nil, "\(absent) is not a method")
     }
-    check(!names.contains { $0.contains("enable") || $0.contains("reset") || $0.contains("set") || $0.contains("reboot")
-                           || $0.contains("restart") || $0.contains("mode") || $0.contains("input") },
-          "no method name hints at control")
-    check(AIIPC.methods.filter { $0.streaming }.map(\.name) == ["watch", "nt.watch"], "only the two watch methods stream")
+    check(!names.contains { $0.contains("reset") || $0.contains("reboot") || $0.contains("restart") || $0.contains("approval") },
+          "no method name hints at an e-stop reset, a maintenance action or an approval")
+    check(AIIPC.methods.filter { $0.streaming }.map(\.name) == ["watch", "nt.watch", "run.step"], "the two watch methods and run.step stream")
     check(AIIPC.methods.filter { $0.readKind != nil }.map(\.name) == ["status", "watch", "console.tail", "logs.list", "logs.export"],
           "the data reads are the ones that name a permission kind")
 
     // schema 自描述
     let schema = AIIPC.schemaJSON(limits: ["maximumLineBytes": .int(1024)])
-    check(schema["protocol"].intValue == 1 && schema["ceiling"].stringValue == "read-only", "schema reports the protocol and its ceiling")
+    check(schema["protocol"].intValue == 1 && schema["ceiling"].stringValue == "sim-only", "schema reports the protocol and its ceiling")
     check(schema["absent"]["methods"].arrayValue?.count == AIPolicy.permanentlyAbsentMethods.count, "schema lists the absent methods")
-    check(schema["absent"]["statement"].stringValue?.contains("no method to enable the robot") == true,
-          "schema states in words that control methods do not exist")
+    check(schema["absent"]["statement"].stringValue?.contains("no method to reset the e-stop") == true,
+          "schema states in words that the e-stop reset does not exist")
     check(schema["errorCodes"].arrayValue?.count == AIErrorCode.allCases.count, "schema lists every error code with its exit code")
     check(schema["untrustedData"]["shape"]["untrusted"].boolValue == true, "schema shows the untrusted-data wrapper")
     check((try? AIJSON.decode(AIJSON.encodeToString(schema))) == schema, "schema round-trips through the JSON codec")

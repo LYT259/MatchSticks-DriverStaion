@@ -52,6 +52,11 @@ public struct AILocalEndpoint: Sendable, Equatable, CustomStringConvertible {
 
     public static let socketFileName = "ai-cli.sock"
     public static let tokenFileName = "ai-cli.token"
+    /// 无头宿主（AI CLI Phase 2，ADR-0023）用的是另一个端点，不占桌面宿主的
+    public static let headlessSocketFileName = "ai-cli-headless.sock"
+    public static let headlessTokenFileName = "ai-cli-headless.token"
+    public static let headlessTokenEnvironment = "MATCHSTICKS_DS_AI_IPC_HEADLESS_TOKEN"
+    public static let headlessPipeSuffix = "-Headless"
     public static let directoryEnvironment = "MATCHSTICKS_DS_AI_IPC_DIR"
     public static let pipeEnvironment = "MATCHSTICKS_DS_AI_IPC_PIPE"
     public static let tokenEnvironment = "MATCHSTICKS_DS_AI_IPC_TOKEN"
@@ -98,6 +103,25 @@ public struct AILocalEndpoint: Sendable, Equatable, CustomStringConvertible {
         if base.isEmpty { return Self.tokenFileName }
         return base + "\\MatchSticks-DriverStation\\" + Self.tokenFileName
     }
+
+    /// 无头宿主的端点：管道名加 -Headless。
+    public static func headless(
+        environment: (String) -> String? = { ProcessInfo.processInfo.environment[$0] }
+    ) -> AILocalEndpoint {
+        AILocalEndpoint(address: `default`(environment: environment).address + headlessPipeSuffix)
+    }
+
+    /// 无头宿主的令牌文件：与桌面令牌同一个目录下的 ai-cli-headless.token。
+    /// 环境变量 MATCHSTICKS_DS_AI_IPC_HEADLESS_TOKEN 可换成别的路径。
+    public func headlessTokenFilePath(
+        environment: (String) -> String? = { ProcessInfo.processInfo.environment[$0] }
+    ) -> String {
+        if let path = environment(Self.headlessTokenEnvironment), !path.isEmpty { return path }
+        let desktop = tokenFilePath(environment: environment)
+        // 与桌面令牌同一个目录；拿不到用户目录时和桌面令牌一样只给文件名
+        let base = (desktop as NSString).deletingLastPathComponent
+        return base.isEmpty ? Self.headlessTokenFileName : base + "\\" + Self.headlessTokenFileName
+    }
     #else
     /// 默认端点。顺序：
     /// 1. 环境变量 MATCHSTICKS_DS_AI_IPC_DIR 指定的目录（测试隔离、自定义）；
@@ -114,6 +138,23 @@ public struct AILocalEndpoint: Sendable, Equatable, CustomStringConvertible {
             return AILocalEndpoint(address: normalizedPath(runtime) + "/matchsticks-ds/" + socketFileName)
         }
         return AILocalEndpoint(address: "/tmp/matchsticks-ds-ai-ipc-\(userID)/" + socketFileName)
+    }
+
+    /// 无头宿主的端点：与桌面端点同一个目录下的另一个套接字。
+    public static func headless(
+        environment: (String) -> String? = { ProcessInfo.processInfo.environment[$0] },
+        userID: UInt32 = SocketCompat.LocalSocket.currentUserID
+    ) -> AILocalEndpoint {
+        let desktop = `default`(environment: environment, userID: userID)
+        return AILocalEndpoint(address: desktop.directory + "/" + headlessSocketFileName)
+    }
+
+    /// 无头宿主的令牌文件：套接字旁边的 ai-cli-headless.token。环境变量 MATCHSTICKS_DS_AI_IPC_HEADLESS_TOKEN 可换成别的路径。
+    public func headlessTokenFilePath(
+        environment: (String) -> String? = { ProcessInfo.processInfo.environment[$0] }
+    ) -> String {
+        if let path = environment(Self.headlessTokenEnvironment), !path.isEmpty { return path }
+        return directory + "/" + Self.headlessTokenFileName
     }
 
     /// 套接字路径所在目录。

@@ -522,6 +522,8 @@ runAILogExportTests()
 runAICLITests()
 // AI 专用 CLI Phase 2（ADR-0023）：只用 Phase 1 公开接口的协议契约（方法表 / 命令行语法 / schema 文字），先红后绿
 runAIPhase2ContractTests()
+// Phase 2 的内核（ADR-0023）：无头天花板与策略文件、两个被控对象、run-step 的指标与请求校验、回环硬锁的判定
+runAIPhase2KernelTests()
 // PR #141 评审修复：入站流饿不死成员端的周期推进、发现套接字的网卡绑定、描述符归属、房主写路径、边界
 runTest("matchRoomTransportInboundFlood", matchRoomTransportInboundFloodTests)
 runTest("matchRoomSocketOwnerRetire", matchRoomSocketOwnerRetireTests)

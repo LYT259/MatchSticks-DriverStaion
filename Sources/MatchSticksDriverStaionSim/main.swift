@@ -26,6 +26,11 @@ struct Args {
     var cameraPort: UInt16 = 6769     // --camera-port <n|0>：MOCK 摄像头通道端口（0 = 关闭；非 SystemCore 真实协议，见协议档案待实测）
     var statsFile: String? = nil       // --stats-file <path>：每秒追加真实收包数与单调时钟
     var mrc = false                   // --mrc：扮演 SystemCore（MrcComm V2 协议）
+    // AI CLI Phase 2（ADR-0023）：给了 --nt-port 才开调参端点，端点只绑回环；同时把标准输入当生命线。
+    // 不给这三个参数时行为与以前逐字节一致
+    var ntPort: UInt16 = 0            // --nt-port <n>：机器人侧 NT4 调参端点（0 = 不开）
+    var plant = "pid"                 // --plant <pid|vision>：调参被控对象
+    var seed: UInt64 = 1              // --seed <n>：被控对象的随机种子
 }
 
 let args: Args = {
@@ -44,6 +49,9 @@ let args: Args = {
         case "--stats-file": a.statsFile = value()
         case "--mrc": a.mrc = true
         case "--quiet": a.quiet = true
+        case "--nt-port": if let v = value(), let p = UInt16(v), p > 0 { a.ntPort = p }
+        case "--plant": if let v = value(), AISimPlantKind(rawValue: v) != nil { a.plant = v }
+        case "--seed": if let v = value(), let s = UInt64(v) { a.seed = s }
         default: break
         }
     }
@@ -64,6 +72,7 @@ final class SimRobot: @unchecked Sendable {
     // DS 侧输入
     private var dsControl = ControlWord()
     private var dsAlliance = AllianceStation.red1
+    private var dsJoysticks: [JoystickData] = []
     private var joystickCount = 0
     private var lastRequestAt: Double = 0
 
@@ -92,6 +101,7 @@ final class SimRobot: @unchecked Sendable {
         lastSeqReceived = p.seq
         dsControl = p.control
         dsAlliance = p.alliance
+        dsJoysticks = p.joysticks
         joystickCount = p.joysticks.count
 
         let t = now()
@@ -120,6 +130,14 @@ final class SimRobot: @unchecked Sendable {
         // 而重启期间 response() 永不被调用 → 一旦请求重启 roboRIO，模拟器将永久不应答
         // （TCP 侧同因 isRebooting 永久断开）。2026-09-18 自查修复。
         return !advanceRebootTimelineLocked(t)
+    }
+
+    /// 调参被控对象每一步要的控制状态。使能位按应答里的生效值算：急停锁存、重启窗口、代码没起来时都不使能。
+    func tuningState() -> (enabled: Bool, teleop: Bool, axis0: Double) {
+        lock.lock(); defer { lock.unlock() }
+        let running = !estopLatched && rebootStart == 0 && codeRestartStart == 0
+        let enabled = dsControl.enabled && running
+        return (enabled, dsControl.mode == .teleoperated, Double(dsJoysticks.first?.axes.first ?? 0))
     }
 
     /// 重启时间线推进（持锁调用）：3s 全静默 → 之后代码重启 1.5s。
@@ -601,6 +619,25 @@ fflush(stdout)
 runUDP(args)
 runTCP(args)
 
+// 调参端点（AI CLI Phase 2，ADR-0023）：被控对象的数学在 DSCore（AISimTuningModel），这里只把它接到线上。
+// 同时把标准输入当生命线：读到 EOF 就退出——拉起它的无头宿主一死，这条管道的写端随之关闭，不会留下没人管的仿真器。
+var tuningEndpoint: TuningEndpoint?
+if args.ntPort > 0 {
+    if let endpoint = TuningEndpoint(port: args.ntPort, plant: args.plant, seed: args.seed) {
+        endpoint.start()
+        tuningEndpoint = endpoint
+    } else {
+        simLog("tuning endpoint not started: unknown plant \(args.plant)")
+    }
+    Thread.detachNewThread {
+        var buffer = [UInt8](repeating: 0, count: 256)
+        while true {
+            let count = read(STDIN_FILENO, &buffer, buffer.count)
+            if count <= 0 { exit(0) }
+        }
+    }
+}
+
 // Radio 可达性模拟：监听端口，接受连接后立即关闭（reachability only）
 if args.radioPort > 0 {
     DispatchQueue.global(qos: .utility).async {
@@ -679,4 +716,49 @@ func generateMockCameraFrame() -> Data {
     CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.75] as CFDictionary)
     guard CGImageDestinationFinalize(dest) else { return Data() }
     return out as Data
+}
+
+// MARK: - 调参端点（AI CLI Phase 2，ADR-0023）
+
+/// 机器人侧的 NT4 调参端点 + 被控对象。参数从 NT4 收进来，信号每 20ms 整表发出去。
+final class TuningEndpoint: @unchecked Sendable {
+    private let server: NT4Server
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "matchsticks.sim.tuning", qos: .userInitiated)
+    private var model: AISimTuningModel
+    private var timer: DispatchSourceTimer?
+
+    init?(port: UInt16, plant: String, seed: UInt64) {
+        guard let kind = AISimPlantKind(rawValue: plant) else { return nil }
+        model = AISimTuningModel(kind: kind, seed: seed)
+        server = NT4Server(port: port)
+    }
+
+    func start() {
+        server.onValue = { [weak self] name, value in self?.write(name, value) }
+        server.start(loopbackOnly: true)
+        for (topic, type) in AISimTuningModel.topicTypes(kind: model.kind) {
+            server.publish(name: topic, type: type)
+        }
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20), leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self] in self?.step() }
+        timer.resume()
+        self.timer = timer
+    }
+
+    private func step() {
+        let state = robot.tuningState()
+        lock.lock()
+        model.step(enabled: state.enabled, teleop: state.teleop, axis0: state.axis0)
+        let values = model.values()
+        lock.unlock()
+        for (topic, value) in values { server.set(name: topic, value) }
+    }
+
+    private func write(_ topic: String, _ value: NT4Server.NT4Value) {
+        lock.lock()
+        _ = model.write(topic: topic, value)
+        lock.unlock()
+    }
 }

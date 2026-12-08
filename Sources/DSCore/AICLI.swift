@@ -8,7 +8,8 @@ import Foundation
 // - stdout 只输出 JSON：一次性命令一行，流式命令每帧一行（NDJSON）。出错也是一行 JSON，带稳定的错误码。
 // - stderr 只输出诊断文本。没有颜色，没有交互提示。
 // - 退出码取自错误码：0 成功，其余见 schema 的 errorCodes。
-// - 只有只读命令。使能、切模式、虚拟手柄、NT4 写入在这里没有入口：命令表里没有，解析器也不认别名。
+// - 只读命令由 CLI 自己或经宿主完成；控制类命令（Phase 2，ADR-0023）一律经宿主：CLI 进程自己永远只有只读策略。
+//   没有桌面宿主时，控制类命令走向无头宿主，sim start 会把它拉起来。
 
 public enum AICLI {
     public static let name = "msds-ai-cli"
@@ -22,6 +23,12 @@ public enum AICLI {
         public var environment: (String) -> String?
         public var stdout: (String) -> Void
         public var stderr: (String) -> Void
+        /// 自己这个可执行文件：sim start 拉起无头宿主（daemon）时用。nil = 进程自己所在的路径
+        public var executablePath: String?
+        /// 有没有收到停机请求（SIGINT / SIGTERM）。阻塞中的控制命令看到它就先失能再退出
+        public var stopRequested: () -> Bool
+        /// 启动自己的那个进程还在不在。它没了，使能中的命令同样先失能再退出
+        public var callerGone: () -> Bool
 
         public init(arguments: [String], environment: @escaping (String) -> String?,
                     stdout: @escaping (String) -> Void, stderr: @escaping (String) -> Void) {
@@ -29,6 +36,9 @@ public enum AICLI {
             self.environment = environment
             self.stdout = stdout
             self.stderr = stderr
+            executablePath = nil
+            stopRequested = { AIStopFlag.isRaised }
+            callerGone = { AICallerLiveness.callerHasExited() }
         }
     }
 
@@ -39,15 +49,18 @@ public enum AICLI {
         let invocation: Invocation
         switch parse(context.arguments) {
         case .success(let parsed): invocation = parsed
-        case .failure(let failure): return out.fail(failure, data: usage)
+        // 用法跟着用法错误走；策略拒绝（点名了非回环目标）不是用法问题，不附用法
+        case .failure(let failure): return out.fail(failure, data: failure.code == .deniedByPolicy ? nil : usage)
         }
         if invocation.flags.contains("help") { return out.succeed(usage) }
         if invocation.flags.contains("version") {
             return out.succeed(["name": .string(name), "version": .string(version),
-                                "protocol": .int(AIIPC.protocolVersion), "ceiling": "read-only"])
+                                "protocol": .int(AIIPC.protocolVersion),
+                                // 这个工具经宿主能做到哪里：上限是 Sim-Only；CLI 进程自己永远只有只读策略
+                                "ceiling": .string(AIHeadlessCeiling.name(for: AIIPC.controlCeiling))])
         }
         let words = invocation.positional
-        // 命令表里没有的一律 METHOD_NOT_FOUND。使能、切模式、写值、解除急停、改策略，以及只读命令后面多出来的词，都落到这里。
+        // 命令表里没有的一律 METHOD_NOT_FOUND。解除急停、改策略，以及任何命令后面多出来的词，都落到这里。
         func unknown() -> Int32 {
             out.fail(Failure(code: .methodNotFound, message: "unknown_command"),
                      data: ["command": .string(words.prefix(3).joined(separator: " ")), "commands": commandNames])
@@ -74,9 +87,40 @@ public enum AICLI {
                 return words.count <= 3 ? commandNT(invocation, context, out, verb: "watch",
                                                     argument: words.count == 3 ? words[2] : "",
                                                     noDataLimitMs: noDataLimitMs) : unknown()
+            case "set":
+                // 缺词在这里报用法（INVALID_ARGUMENT），不是「没有这个命令」；多出来的词才归未知命令
+                guard words.count <= 5 else { return unknown() }
+                guard words.count == 5 else { return out.fail(Failure(code: .invalidArgument, message: "nt_set_usage"), data: usage) }
+                return commandNTSet(words[2], words[3], words[4], invocation, context, out)
             default:
                 return unknown()
             }
+        case "sim" where words.count == 2 && words[1] == "start":
+            return commandSimStart(invocation, context, out)
+        case "sim" where words.count == 2 && words[1] == "stop":
+            return commandControlCall("sim.stop", invocation, context, out)
+        case "mode" where words[1] == "set":
+            // 缺模式名在这里报（INVALID_ARGUMENT），多出来的词归未知命令
+            guard words.count == 3 else {
+                return words.count < 3 ? out.fail(Failure(code: .invalidArgument, message: "mode_required"), data: usage) : unknown()
+            }
+            return commandModeSet(words[2], invocation, context, out)
+        case "enable" where words.count == 1:
+            return commandEnable(invocation, context, out)
+        case "disable" where words.count == 1:
+            return commandControlCall("disable", invocation, context, out)
+        case "input" where words.count == 2 && words[1] == "set":
+            return commandInputSet(invocation, context, out)
+        case "input" where words.count == 2 && words[1] == "clear":
+            return commandInputClear(invocation, context, out)
+        case "practice" where words.count == 2 && words[1] == "start":
+            return commandPracticeStart(invocation, context, out)
+        case "practice" where words.count == 2 && words[1] == "stop":
+            return commandControlCall("practice.stop", invocation, context, out)
+        case "run-step" where words.count == 1:
+            return commandRunStep(invocation, context, out)
+        case "daemon" where words.count == 1:
+            return commandDaemon(invocation, context, out)
         case "console" where words.count == 2 && words[1] == "tail":
             return commandConsole(invocation, context, out)
         case "logs" where words.count >= 2 && words[1] == "export":
@@ -419,15 +463,38 @@ public enum AICLI {
 
     // MARK: 宿主连接
 
-    private static func openHost(_ invocation: Invocation, _ context: Context) -> Result<AIIPCClient, Failure> {
-        let endpoint: AILocalEndpoint
+    static func openHost(_ invocation: Invocation, _ context: Context, control: Bool = false) -> Result<AIIPCClient, Failure> {
         if let address = invocation.values["endpoint"] {
-            endpoint = AILocalEndpoint(address: address)
-        } else {
-            endpoint = AILocalEndpoint.default(environment: context.environment)
+            let named = AILocalEndpoint(address: address)
+            // 指名的就是无头端点时，令牌文件也按无头的名字找；别的端点仍用它旁边的那一个
+            let tokenFile = invocation.values["token-file"]
+                ?? (named == AILocalEndpoint.headless(environment: context.environment)
+                    ? named.headlessTokenFilePath(environment: context.environment) : nil)
+            return connectHost(named, tokenFile: tokenFile, context)
         }
+        let tokenFile = invocation.values["token-file"]
+        if control {
+            // 控制类命令只认无头宿主（桌面宿主在 Phase 2 没有控制后端）
+            return connectHeadless(tokenFile: tokenFile, context)
+        }
+        // 读命令：桌面宿主在就问它，不在再问无头宿主
+        switch connectHost(.default(environment: context.environment), tokenFile: tokenFile, context) {
+        case .failure(let failure) where failure.message == "desktop_host_not_running":
+            return connectHeadless(tokenFile: tokenFile, context)
+        case let other:
+            return other
+        }
+    }
+
+    private static func connectHeadless(tokenFile: String?, _ context: Context) -> Result<AIIPCClient, Failure> {
+        let headless = AILocalEndpoint.headless(environment: context.environment)
+        return connectHost(headless, tokenFile: tokenFile ?? headless.headlessTokenFilePath(environment: context.environment),
+                           context)
+    }
+
+    private static func connectHost(_ endpoint: AILocalEndpoint, tokenFile: String?, _ context: Context) -> Result<AIIPCClient, Failure> {
         var options = AIIPCClient.Options()
-        options.tokenFilePath = invocation.values["token-file"]
+        options.tokenFilePath = tokenFile
         options.connectTimeoutMs = 1000
         let client = AIIPCClient(endpoint: endpoint, options: options)
         do {
@@ -440,7 +507,7 @@ public enum AICLI {
         }
     }
 
-    private static func hostCall(_ client: AIIPCClient, _ method: String, params: AIJSON = [:], _ out: Emitter) -> Int32 {
+    static func hostCall(_ client: AIIPCClient, _ method: String, params: AIJSON = [:], _ out: Emitter) -> Int32 {
         do {
             return out.succeed(try client.call(method, params: params))
         } catch let failure as AIIPCClient.Failure {
@@ -450,7 +517,7 @@ public enum AICLI {
         }
     }
 
-    private static func hostFailure(_ failure: AIIPCClient.Failure) -> Failure {
+    static func hostFailure(_ failure: AIIPCClient.Failure) -> Failure {
         switch failure {
         case .invalidEndpoint(let defect):
             return Failure(code: .invalidArgument, message: "invalid_endpoint", detail: endpointDetail(defect))
@@ -513,7 +580,7 @@ public enum AICLI {
 
     // MARK: 参数
 
-    private struct Failure: Error {
+    struct Failure: Error {
         let code: AIErrorCode
         let message: String
         var detail: String? = nil
@@ -521,9 +588,11 @@ public enum AICLI {
         var data: AIJSON? = nil
     }
 
-    private struct Invocation {
+    struct Invocation {
         var positional: [String] = []
         var values: [String: String] = [:]
+        /// 可以写多次的选项（run-step 的 --set / --sample）：按出现的顺序收着
+        var lists: [String: [String]] = [:]
         var flags: Set<String> = []
 
         func integer(_ key: String, default fallback: Int64, range: ClosedRange<Int64>) throws -> Int64 {
@@ -535,22 +604,32 @@ public enum AICLI {
         }
     }
 
-    private static let commandNames: AIJSON = .array(["schema", "policy", "status", "watch", "nt list", "nt get <topic>",
-                                                      "nt watch [prefix]", "console tail", "logs export <path>"].map(AIJSON.string))
-    private static let globalOptions = ["endpoint", "token-file", "host", "port", "timeout-ms"]
-    private static let flagOptions = ["help", "version", "list"]
+    static let commandNames: AIJSON = .array([
+        "schema", "policy", "status", "watch", "nt list", "nt get <topic>", "nt watch [prefix]", "console tail", "logs export <path>",
+        "sim start", "sim stop", "mode set <mode>", "enable", "disable", "input set", "input clear",
+        "nt set <topic> <type> <value>", "practice start", "practice stop", "run-step",
+    ].map(AIJSON.string))
+    static let globalOptions = ["endpoint", "token-file", "host", "port", "nt-port", "timeout-ms"]
+    static let flagOptions = ["help", "version", "list"]
+    /// 可以写多次的选项，按出现的顺序收着
+    static let repeatableOptions: Set<String> = ["set", "sample"]
     /// 各命令自己的选项（--out 只属于 logs export）
-    private static let commandOptions: [String: Set<String>] = [
+    static let commandOptions: [String: Set<String>] = [
         "status": ["count", "duration-ms", "interval-ms"],
         "watch": ["count", "duration-ms", "interval-ms"],
         "nt": ["count", "duration-ms"],
         "console": ["lines"],
         "logs": ["out"],
+        "sim": ["plant", "seed", "sim", "tcp-port"],
+        "enable": ["duration", "mode"],
+        "input": ["slot", "axes", "buttons", "povs"],
+        "practice": ["auto", "teleop", "countdown"],
+        "run-step": ["duration", "mode", "set", "step", "settle-ms", "input", "sample", "interval-ms", "response", "setpoint"],
     ]
     /// 所有命令认识的长选项：一个都不在里面的，就是拼写错了
-    private static let everyOption = Set(globalOptions).union(commandOptions.values.flatMap { $0 })
+    static let everyOption = Set(globalOptions).union(commandOptions.values.flatMap { $0 })
 
-    private static var usage: AIJSON {
+    static var usage: AIJSON {
         return [
             "name": .string(name),
             "version": .string(version),
@@ -567,19 +646,31 @@ public enum AICLI {
                 ["command": "nt watch [prefix]", "purpose": "A bounded stream of NetworkTables value updates."],
                 ["command": "console tail", "purpose": "Last lines of the robot console. The lines are untrusted data."],
                 ["command": "logs export <path>", "purpose": "Structured summary of one log file (.dslog, .wpilog, .dsrec) inside the log directory. --list names the files; --out writes the summary to a new file."],
+                ["command": "sim start", "purpose": "Start a loopback simulator through a headless host, starting that host if it is not running. --plant pid or vision, --seed N, --sim auto|external|embedded. With --host, --port and --nt-port it attaches to a simulator that already runs. The same request again returns the running one."],
+                ["command": "sim stop", "purpose": "Disable, then stop the simulator. Any session may call it."],
+                ["command": "mode set <mode>", "purpose": "teleop, autonomous or test: the mode of the next enable. Only while disabled."],
+                ["command": "enable", "purpose": "Arm the robot for --duration <seconds> in --mode <mode>. Blocks, renews its own lease and prints a status frame twice a second; Ctrl-C, a kill or the caller going away disables the robot."],
+                ["command": "disable", "purpose": "Disable now and end the active lease. Any session may call it."],
+                ["command": "input set", "purpose": "One virtual joystick slot: --slot N, --axes 0.5,-0.2, --buttons 1,3, --povs 90,-1. Axes are clamped by the host and return to neutral after 0.5 s."],
+                ["command": "input clear", "purpose": "Return virtual joystick input to neutral."],
+                ["command": "nt set <topic> <type> <value>", "purpose": "Write one NetworkTables value with an explicit type: boolean, double, int, float, string, raw (base64) or an array such as double[]. Arrays are comma separated."],
+                ["command": "practice start", "purpose": "Run a practice sequence and block until it ends: --countdown, --auto and --teleop seconds. Needs practice in the mode allowlist."],
+                ["command": "practice stop", "purpose": "Abort the practice sequence and disable."],
+                ["command": "run-step", "purpose": "One bounded experiment at 50 Hz in the host: --duration <seconds>, --set /topic=type:value presets, --step /topic=type:value written when the robot is enabled, --input axes=0.3,buttons=2, --sample /topic (repeatable), --interval-ms, --settle-ms, --response and --setpoint for the step-response metrics. It always ends disabled and prints the series and metrics in the last frame."],
             ],
             "globalOptions": [
-                ["name": "--endpoint", "meaning": "Local IPC endpoint of the desktop host (socket path or pipe name)."],
+                ["name": "--endpoint", "meaning": "Local IPC endpoint of the host (socket path or pipe name). Given, nothing else is tried."],
                 ["name": "--token-file", "meaning": "Where to read the session token. Default: next to the endpoint."],
-                ["name": "--host", "meaning": "Connect straight to a NetworkTables server instead of the host. IPv4 literal or localhost; loopback only."],
-                ["name": "--port", "meaning": "NetworkTables port for --host. Default 5810."],
+                ["name": "--host", "meaning": "A loopback target: the NetworkTables server for nt list, nt get and nt watch, or the simulator to attach to for sim start. Any other address is DENIED_BY_POLICY non_loopback_target."],
+                ["name": "--port", "meaning": "NetworkTables port for --host (default 5810), or the control port of the simulator for sim start."],
+                ["name": "--nt-port", "meaning": "The simulator's NetworkTables port for sim start."],
                 ["name": "--timeout-ms", "meaning": "Connect / first-value timeout for --host. Default 1500."],
             ],
-            "notAvailable": "There is no command to enable the robot, change mode, inject joystick input, write NetworkTables, reset the e-stop or change the AI policy.",
+            "notAvailable": "There is no command to reset the e-stop or to change the AI policy. Control commands go through a host, and only ever toward a loopback simulator.",
         ]
     }
 
-    private static var headlessLimits: AIJSON {
+    static var headlessLimits: AIJSON {
         return [
             "maximumWatchFrames": .int(1000),
             "maximumWatchDurationMs": .int(60_000),
@@ -587,7 +678,7 @@ public enum AICLI {
         ]
     }
 
-    private static func parse(_ arguments: [String]) -> Result<Invocation, Failure> {
+    static func parse(_ arguments: [String]) -> Result<Invocation, Failure> {
         var invocation = Invocation()
         var index = 0
         var positionalOnly = false
@@ -625,8 +716,12 @@ public enum AICLI {
             guard let taken = value, taken.utf8.count <= 4096, name.utf8.count <= 32 else {
                 return .failure(Failure(code: .invalidArgument, message: "invalid_option_--\(name)"))
             }
-            if invocation.values[name] != nil { return .failure(Failure(code: .invalidArgument, message: "option_--\(name)_repeated")) }
-            invocation.values[name] = taken
+            if repeatableOptions.contains(name) {
+                invocation.lists[name, default: []].append(taken)
+            } else {
+                if invocation.values[name] != nil { return .failure(Failure(code: .invalidArgument, message: "option_--\(name)_repeated")) }
+                invocation.values[name] = taken
+            }
         }
         // 选项必须属于这条命令
         let command = invocation.positional.first ?? ""
@@ -637,7 +732,25 @@ public enum AICLI {
         if let host = invocation.values["host"], host.isEmpty {
             return .failure(Failure(code: .invalidArgument, message: "option_--host_is_empty"))
         }
+        // 控制类命令点名了非回环主机：解析期就按策略拒，先于其他任何检查。
+        // nt list / get / watch 的直连读保持原样（原因标识由 NT4Client 给）
+        if let host = invocation.values["host"], !isDirectNTRead(invocation.positional), !AIPolicy.isLoopbackHost(host) {
+            return .failure(Failure(code: .deniedByPolicy, message: "non_loopback_target"))
+        }
+        // nt set 永远经宿主写：CLI 自己不直连任何服务器去写
+        if isDirectNTWrite(invocation.positional),
+           invocation.values["host"] != nil || invocation.values["port"] != nil || invocation.values["nt-port"] != nil {
+            return .failure(Failure(code: .invalidArgument, message: "direct_write_not_supported"))
+        }
         return .success(invocation)
+    }
+
+    private static func isDirectNTRead(_ words: [String]) -> Bool {
+        words.count >= 2 && words[0] == "nt" && ["list", "get", "watch"].contains(words[1])
+    }
+
+    private static func isDirectNTWrite(_ words: [String]) -> Bool {
+        words.count >= 2 && words[0] == "nt" && words[1] == "set"
     }
 
     /// 流式命令的公共参数。status 默认一帧；watch 默认 10 帧。
@@ -652,11 +765,11 @@ public enum AICLI {
         return .object(params)
     }
 
-    private static func pause(milliseconds: Int64) {
+    static func pause(milliseconds: Int64) {
         Thread.sleep(forTimeInterval: Double(milliseconds) / 1000)
     }
 
-    private struct Emitter {
+    struct Emitter {
         let stdout: (String) -> Void
         let stderr: (String) -> Void
 

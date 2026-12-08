@@ -11,6 +11,8 @@ import Foundation
 // - 「允许控制真机」没勾时，配置目标、解析结果、已连接对端三者必须都是本机回环；
 // - 虚拟手柄轴值在这里硬裁剪，NaN 与无穷大一律归零；
 // - 没有解除急停、没有提升权限：AIAction 里没有这两种动作，协议与 CLI 也不提供。
+//
+// Phase 1 只开放只读动作；Phase 2（ADR-0023）起控制类动作经无头宿主对回环仿真器开放，判定规则没有变。
 
 /// 结构化错误码。IPC 与 CLI 用同一套，随 `schema` 命令对外自描述。
 public enum AIErrorCode: String, Sendable, CaseIterable {
@@ -19,6 +21,7 @@ public enum AIErrorCode: String, Sendable, CaseIterable {
     case blockedBySafetyGate = "BLOCKED_BY_SAFETY_GATE"
     case exceededLimit = "EXCEEDED_LIMIT"
     case abortedByHuman = "ABORTED_BY_HUMAN"
+    case abortedByStopRequest = "ABORTED_BY_STOP_REQUEST"
     case timeoutAutoDisabled = "TIMEOUT_AUTO_DISABLED"
     case rateLimited = "RATE_LIMITED"
     case invalidArgument = "INVALID_ARGUMENT"
@@ -43,6 +46,7 @@ public enum AIErrorCode: String, Sendable, CaseIterable {
         case .rateLimited: return 6
         case .exceededLimit: return 7
         case .abortedByHuman: return 8
+        case .abortedByStopRequest: return 18
         case .timeoutAutoDisabled: return 9
         case .protocolMismatch: return 10
         case .unauthorized: return 11
@@ -64,6 +68,7 @@ public enum AIErrorCode: String, Sendable, CaseIterable {
         case .blockedBySafetyGate: return "The Driver Station safety gate refused the enable."
         case .exceededLimit: return "A configured limit was exceeded, such as enable duration or message size."
         case .abortedByHuman: return "A human stopped or cut off the AI."
+        case .abortedByStopRequest: return "Another session sent disable and ended this operation; the robot was disabled."
         case .timeoutAutoDisabled: return "A lease expired or reached its maximum duration; the robot was disabled."
         case .rateLimited: return "Too many rejections in a short window; the circuit breaker is cooling down."
         case .invalidArgument: return "An argument, name or request is malformed or out of range."
@@ -71,11 +76,11 @@ public enum AIErrorCode: String, Sendable, CaseIterable {
         case .unauthorized: return "The session token was rejected."
         case .notConnected: return "There is no connection to read from."
         case .notFound: return "The requested object does not exist."
-        case .unavailable: return "The desktop host is not running or cannot be reached."
+        case .unavailable: return "The host is not running or cannot be reached, or what was asked needs a part it does not have."
         case .timeout: return "The operation did not finish in time."
         case .corruptFile: return "The file is damaged or is not the format implied by its extension."
         case .ioError: return "Reading or writing a file failed."
-        case .methodNotFound: return "The protocol has no such method. It never includes enable, mode change, virtual input, NT4 write, e-stop reset or policy change."
+        case .methodNotFound: return "The protocol has no such method. It never includes an e-stop reset or a policy change."
         case .internalError: return "An unexpected internal error occurred."
         }
     }
@@ -109,6 +114,15 @@ public struct AIDenial: Error, Sendable, Equatable, CustomStringConvertible {
 
     public var description: String {
         "\(code.rawValue): \(reason)"
+    }
+
+    /// 带上「缺的是哪一项」的副本。IPC 的失败帧只把 data 并进错误对象，missing 不并进去就到不了调用方；
+    /// 控制类方法的拒绝在宿主里都先过这一道，AI 才看得出该等哪项权限。
+    public var withMissingInData: AIDenial {
+        guard let missing else { return self }
+        var fields = data?.objectValue ?? [:]
+        if fields["missing"] == nil { fields["missing"] = .string(missing) }
+        return AIDenial(code: code, reason: reason, missing: missing, data: .object(fields))
     }
 }
 

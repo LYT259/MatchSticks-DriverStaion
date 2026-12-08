@@ -13,8 +13,9 @@ import Foundation
 //       {"id": 1, "ok": false, "error": {"code": "NOT_CONNECTED", "message": "nt4_not_connected"}, "final": true}
 // 流式方法（watch / nt.watch）同一个 id 回多帧，最后一帧 final 为 true。
 //
-// 方法集只有只读方法。解除急停与修改策略不在这个协议里，以后也不加：要让 AI 拿到控制权，得另立协议、
-// 另做评审。宿主对每个请求都过 AIPolicy 并写审计。
+// 方法集分两段：前十个是只读方法（Phase 1）；后面是控制类方法（Phase 2，ADR-0023，按向后兼容的方式追加进协议第 1 版）。
+// 控制类方法只有挂了控制后端的宿主才处理，没挂的一律 UNAVAILABLE control_backend_not_attached。
+// 解除急停与修改策略不在这个协议里，以后也不加。宿主对每个请求都过 AIPolicy 并写审计。
 
 // MARK: 协议常量与帧
 
@@ -44,6 +45,8 @@ public enum AIIPC {
         public let streaming: Bool
         /// 这个方法要哪一类读权限；nil 表示连上就能调
         public let readKind: AIReadKind?
+        /// 控制类方法：只有挂了控制后端的宿主才处理
+        public var isControl = false
     }
 
     /// 本协议认识的全部方法。表里没有的名字一律 METHOD_NOT_FOUND。
@@ -95,7 +98,82 @@ public enum AIIPC {
                parameters: ["path": "string, a file name or a path inside the log directory"],
                result: ["format": "string", "file": "object", "summary": "object"],
                streaming: false, readKind: .logs),
+        // 控制类方法（ADR-0023）。顺序即 schema 里的顺序，测试逐个断言。
+        Method(name: "sim.start",
+               summary: "Start a loopback simulator, or attach to one that is already running, and make it the control target. The same request again returns the running one.",
+               parameters: ["plant": "string, pid or vision, default pid", "seed": "int, default 1",
+                            "simulator": "string, auto, external or embedded, default auto",
+                            "host": "string, optional loopback literal of a running simulator: attach instead of starting one",
+                            "controlPort": "int, 1..65535, required with host", "ntPort": "int, 1..65535, required with host",
+                            "tcpPort": "int, 0..65535, default 0"],
+               result: ["simulator": "object: mode, plant, seed, endpoint, note", "alreadyRunning": "boolean",
+                        "connected": "boolean: the control link is up", "status": "object"],
+               streaming: false, readKind: nil, isControl: true),
+        Method(name: "sim.stop",
+               summary: "Disable, zero virtual input, then stop the simulator and detach. Any session may call it.",
+               parameters: [:], result: ["stopped": "boolean"],
+               streaming: false, readKind: nil, isControl: true),
+        Method(name: "mode.set",
+               summary: "Select the robot mode for the next enable. Only while disabled.",
+               parameters: ["mode": "string, teleop, autonomous or test"],
+               result: ["status": "object"], streaming: false, readKind: nil, isControl: true),
+        Method(name: "enable",
+               summary: "Arm the robot under a lease owned by this session. The session keeps renewing the lease; when it stops, the session ends or the duration is reached, the robot is disabled.",
+               parameters: ["mode": "string, default teleop", "duration": "number, seconds, > 0 and at most maxEnableDurationSeconds"],
+               result: ["status": "object; lease.id is the lease to renew"],
+               streaming: false, readKind: nil, isControl: true),
+        Method(name: "lease.renew",
+               summary: "Dead-man switch: renew the lease this session holds. Ends with an error naming how the lease ended.",
+               parameters: ["leaseId": "int"],
+               result: ["status": "object"], streaming: false, readKind: nil, isControl: true),
+        Method(name: "disable",
+               summary: "Disable now and end the active lease. Any session may call it; from another session it aborts the holder.",
+               parameters: ["reason": "string, optional, only for the holder: a short lower-case identifier recorded as why it stopped"],
+               result: ["disabled": "boolean", "byOwner": "boolean", "leaseId": "int, when a lease was active",
+                        "lastEnd": "object: how the last enable ended"],
+               streaming: false, readKind: nil, isControl: true),
+        Method(name: "input.set",
+               summary: "Inject one virtual joystick slot. Axes are clamped on every control tick and values return to neutral when the TTL expires.",
+               parameters: ["slot": "int, 0..5, default 0", "axes": "array of number in -1..1, at most 12",
+                            "buttons": "int bit mask, bit n is button n+1", "povs": "array of int, -1 or 0..359, at most 12"],
+               result: ["status": "object"], streaming: false, readKind: nil, isControl: true),
+        Method(name: "input.clear",
+               summary: "Return virtual joystick input to neutral: one slot with slot, otherwise every slot.",
+               parameters: ["slot": "int, optional"],
+               result: ["status": "object"], streaming: false, readKind: nil, isControl: true),
+        Method(name: "nt.set",
+               summary: "Write one NetworkTables value with an explicit type. The topic must pass the write prefix allowlist.",
+               parameters: ["topic": "string, absolute topic name", "type": "string, an NT4 type name such as double or int[]",
+                            "value": "must match the type"],
+               result: ["topic": "string", "type": "string", "value": "the value written"],
+               streaming: false, readKind: nil, isControl: true),
+        Method(name: "practice.start",
+               summary: "Run a practice sequence under one lease: countdown, autonomous, transition, teleop. The mode allowlist must include practice.",
+               parameters: ["countdown": "number, seconds, 0..30, default 3", "auto": "number, seconds, 0..60, default 15",
+                            "teleop": "number, seconds, 1..600, default 135"],
+               result: ["status": "object"], streaming: false, readKind: nil, isControl: true),
+        Method(name: "practice.stop",
+               summary: "Abort the practice sequence and disable. Any session may call it.",
+               parameters: [:], result: ["stopped": "boolean"],
+               streaming: false, readKind: nil, isControl: true),
+        Method(name: "run.step",
+               summary: "One bounded experiment run locally at 50 Hz: write presets, settle, enable and write the step at t=0, sample, then always disable and zero input. Streams progress frames; the last frame carries the whole series and the metrics.",
+               parameters: ["mode": "string, default teleop", "duration": "number, seconds, > 0 and at most maxEnableDurationSeconds",
+                            "params": "array of {topic, type, value} written before enabling, at most 32 with step",
+                            "step": "object {topic, type, value} written at t=0",
+                            "settleTicks": "int, 0..100, default 50: time for presets to take effect and for leftover motion to stop",
+                            "input": "object {slot, axes, buttons, povs} held for the whole run, same shape as input.set",
+                            "topics": "array of absolute topic names to sample, at most 32",
+                            "sampleIntervalTicks": "int, 1..50, default 1",
+                            "response": "string, topic of the controlled quantity for the step-response metrics",
+                            "setpoint": "number, target of the step for those metrics"],
+               result: ["progress frames": "seq, progress {elapsedS, durationS, samples}",
+                        "last frame": "status completed or aborted, reason, code, presets, series, metrics"],
+               streaming: true, readKind: nil, isControl: true),
     ]
+
+    /// 控制类方法，按方法表里的顺序。
+    public static let controlMethodNames = methods.filter { $0.isControl }.map { $0.name }
 
     public static var methodNames: [String] { methods.map { $0.name } }
 
@@ -108,7 +186,43 @@ public enum AIIPC {
         !AIPolicy.permanentlyAbsentMethods.contains(where: { method(named: $0) != nil })
     }
 
-    public static func schemaJSON(limits: AIJSON) -> AIJSON {
+    /// 协议自描述里控制那一段的天花板：控制类方法只对回环仿真器开放。
+    public static let controlCeiling: AIPermissionLevel = .simOnly
+
+    /// 控制的边界与限额。数字与 AIRunStep、AIInputArbitrator、AIControlPlane 里的常量同源。
+    public static let controlSchema: AIJSON = [
+        "ceiling": .string(AIHeadlessCeiling.name(for: controlCeiling)),
+        "loopbackOnly": true,
+        "target": "Control only ever reaches a loopback simulator on 127.0.0.1. Any other target is refused with DENIED_BY_POLICY non_loopback_target before anything else.",
+        "host": "Control methods need a host with a control backend. Without a desktop host, run sim start: it starts a headless host whose permission is capped at sim-only.",
+        "lease": [
+            "owner": "one session",
+            "renewal": "The session that armed the robot renews with lease.renew. A lease ends with its session, leaseIntervalSeconds after its last renewal, or at the requested duration; the robot is disabled each time.",
+            "slackSeconds": .double(AIControlPlane.leaseSlackSeconds),
+        ],
+        "input": [
+            "slots": .int(Int64(AIVirtualInputState.slotCount)),
+            "axesPerSlot": .int(Int64(AIVirtualJoystick.maximumAxes)),
+            "ttlSeconds": .double(AIInputArbitrator.defaultInputTTL),
+            "maximumTTLSeconds": .double(AIInputArbitrator.maximumInputTTL),
+            "clamp": "Axes are clamped to maxStickMagnitude on every control tick. Values return to neutral when the TTL expires.",
+        ],
+        "runStep": [
+            "tickHz": .int(Int64((1 / AIRunStep.tickSeconds).rounded())),
+            "maximumTopics": .int(Int64(AIRunStep.maximumTopics)),
+            "maximumSeriesValues": .int(Int64(AIRunStep.maximumSeriesValues)),
+            "maximumPresetWrites": .int(Int64(AIRunStep.maximumPresetWrites)),
+            "sampleIntervalTicks": "1..50",
+            "settleTicks": "0..100",
+            "alwaysEndsDisabled": true,
+        ],
+        "disableOrder": "Drop the upper enable bit, zero virtual input, revoke the lease, then send three disable packets synchronously.",
+    ]
+
+    /// - Parameters:
+    ///   - ceiling: 这个宿主的控制天花板。没挂控制后端的宿主是 read-only。
+    ///   - control: 控制的边界与限额；没挂控制后端的宿主为 nil，schema 里写 null。
+    public static func schemaJSON(limits: AIJSON, ceiling: AIPermissionLevel = controlCeiling, control: AIJSON? = controlSchema) -> AIJSON {
         let methodList: [AIJSON] = methods.map { method in
             .object([
                 "name": .string(method.name),
@@ -117,11 +231,13 @@ public enum AIIPC {
                 "result": method.result,
                 "streaming": .bool(method.streaming),
                 "readKind": method.readKind.map { .string($0.rawValue) } ?? .null,
+                "control": .bool(method.isControl),
             ])
         }
         return [
             "protocol": .int(protocolVersion),
-            "ceiling": "read-only",
+            "ceiling": .string(AIHeadlessCeiling.name(for: ceiling)),
+            "control": control ?? .null,
             "framing": "NDJSON over a local-only byte stream: one JSON object per line, UTF-8, no embedded newlines.",
             "handshake": [
                 "firstFrame": "hello with the protocol major version and the session bearer token",
@@ -137,7 +253,7 @@ public enum AIIPC {
             "methods": .array(methodList),
             "absent": .object([
                 "methods": .array(AIPolicy.permanentlyAbsentMethods.map(AIJSON.string)),
-                "statement": "This protocol has no method to enable the robot, change mode, inject joystick input, write NetworkTables, reset the e-stop or change the AI policy.",
+                "statement": "This protocol has no method to reset the e-stop or to change the AI policy. Those two never get added. Control methods exist, but only through a host with a control backend and only ever toward a loopback simulator.",
             ]),
             "errorCodes": .array(AIErrorCode.allCases.map { $0.json }),
             "limits": limits,
@@ -328,6 +444,46 @@ public protocol AIIPCDataSource: AnyObject {
     var logRoot: URL? { get }
 }
 
+// MARK: 控制后端
+
+/// 流式控制方法的一帧。failure 为 nil 是数据帧；非 nil 是收尾的错误帧（试验中途中止），result 里是已经采到的部分。
+public struct AIIPCControlFrame: Sendable, Equatable {
+    public let result: AIJSON
+    public let final: Bool
+    public let failure: AIDenial?
+
+    public init(result: AIJSON, final: Bool, failure: AIDenial? = nil) {
+        self.result = result
+        self.final = final
+        self.failure = failure
+    }
+}
+
+/// 一个进行中的流式控制（run.step）。
+public protocol AIIPCControlStream: AnyObject {
+    /// 取下一帧，最多等 timeoutMs。返回 nil 表示流已经结束、最后一帧已经交出。
+    func nextFrame(timeoutMs: Int) -> AIIPCControlFrame?
+    /// 对端没了：立即中止。返回之前必须已经失能归零。幂等。
+    func abort()
+}
+
+/// 宿主的控制后端（AI CLI Phase 2，ADR-0023）。无头宿主（AIHeadlessHost）是第一个实现；
+/// 桌面宿主接入控制时实现同一个协议。没挂后端的宿主对控制类方法一律 UNAVAILABLE control_backend_not_attached。
+///
+/// 实现方约定：拒绝时抛 AIDenial，抛之前不得留下任何使能状态；每条终止路径都要走到「失能归零」。
+public protocol AIIPCControlBackend: AnyObject {
+    /// 这个宿主的控制天花板，进 schema 与 policy 的自描述
+    var controlCeiling: AIPermissionLevel { get }
+    /// 控制的边界与限额（schema.control）
+    var controlSchema: AIJSON { get }
+    /// 非流式控制方法
+    func handleControl(_ method: String, params: AIJSON, session: String) throws -> AIJSON
+    /// 流式控制方法：开始一个试验并马上返回；帧由宿主的会话线程取走
+    func startControlStream(_ method: String, params: AIJSON, session: String) throws -> AIIPCControlStream
+    /// 会话结束（对端关掉、断线、进程被杀）：持有租约的会话立即失能归零，进行中的试验立即中止
+    func sessionEnded(_ session: String)
+}
+
 // MARK: 宿主
 
 public final class AIIPCHost: @unchecked Sendable {
@@ -378,6 +534,9 @@ public final class AIIPCHost: @unchecked Sendable {
     private let leaseGuard: AILeaseGuard?
     private let audit: AIAuditLog?
     private let source: AIIPCDataSource?
+    private let control: AIIPCControlBackend?
+    /// 判策略的固定次序（与控制面共用同一套）
+    private let gate: AIPolicyGate
     private let lock = NSLock()
     private let sessionCondition = NSCondition()
     private var listener: AILocalListener?
@@ -393,7 +552,7 @@ public final class AIIPCHost: @unchecked Sendable {
     public init(endpoint: AILocalEndpoint = .default(),
                 policy: AIPolicyAuthority = AIPolicyAuthority(policy: .default),
                 leaseGuard: AILeaseGuard? = nil, auditLog: AIAuditLog? = nil,
-                source: AIIPCDataSource? = nil, options: Options = Options()) throws {
+                source: AIIPCDataSource? = nil, control: AIIPCControlBackend? = nil, options: Options = Options()) throws {
         do {
             try endpoint.validated()
         } catch let defect as AILocalEndpoint.Defect {
@@ -408,6 +567,8 @@ public final class AIIPCHost: @unchecked Sendable {
         self.leaseGuard = leaseGuard
         self.audit = auditLog
         self.source = source
+        self.control = control
+        gate = AIPolicyGate(policy: policy, leaseGuard: leaseGuard)
     }
 
     deinit {
@@ -567,6 +728,8 @@ public final class AIIPCHost: @unchecked Sendable {
         let framer = AILineFramer(stream: stream, maximumLineBytes: options.maximumLineBytes)
         guard let session = handshake(framer, peer: stream.peerDescription) else { return }
         requestLoop(framer, session: session)
+        // 会话到这里就结束了：它持有的租约、它正在跑的试验都要在这里收尾
+        control?.sessionEnded(session.id)
         record(sessionID: session.id, action: "session.end", decision: .event)
     }
 
@@ -660,20 +823,30 @@ public final class AIIPCHost: @unchecked Sendable {
     private func requestLoop(_ framer: AILineFramer, session: Session) {
         var windowStart = DispatchTime.now().uptimeNanoseconds
         var requestsInWindow = 0
+        // 流进行中对端插进来的请求：流结束后按先来后到处理，与「一次只处理一条」的语义一致
+        var parked: [Data] = []
         while isRunning {
-            switch framer.readLine(timeoutMs: 500) {
-            case .timedOut:
-                continue
-            case .closed, .failed:
-                return
-            case .tooLarge(let limit):
-                _ = write(framer, AIIPC.failure(id: .null, code: .exceededLimit, reason: "line_too_large",
-                                                data: ["limit": .int(Int64(limit))]))
-                record(sessionID: session.id, action: "ipc.frame", decision: .denied, code: .exceededLimit,
-                       reason: "line_too_large")
-                return
-            case .line(let data):
-                let now = DispatchTime.now().uptimeNanoseconds
+            let data: Data
+            if !parked.isEmpty {
+                data = parked.removeFirst()
+            } else {
+                switch framer.readLine(timeoutMs: 500) {
+                case .timedOut:
+                    continue
+                case .closed, .failed:
+                    return
+                case .tooLarge(let limit):
+                    _ = write(framer, AIIPC.failure(id: .null, code: .exceededLimit, reason: "line_too_large",
+                                                    data: ["limit": .int(Int64(limit))]))
+                    record(sessionID: session.id, action: "ipc.frame", decision: .denied, code: .exceededLimit,
+                           reason: "line_too_large")
+                    return
+                case .line(let incoming):
+                    data = incoming
+                }
+            }
+            let now = DispatchTime.now().uptimeNanoseconds
+            do {
                 if now - windowStart >= 1_000_000_000 {
                     windowStart = now
                     requestsInWindow = 0
@@ -695,17 +868,17 @@ public final class AIIPCHost: @unchecked Sendable {
                            reason: "malformed_request")
                     return
                 }
-                handle(request, framer: framer, session: session)
+                handle(request, framer: framer, session: session, parked: &parked)
             }
         }
     }
 
-    private func handle(_ request: AIIPCRequest, framer: AILineFramer, session: Session) {
+    private func handle(_ request: AIIPCRequest, framer: AILineFramer, session: Session, parked: inout [Data]) {
         guard let method = AIIPC.method(named: request.method) else {
             record(sessionID: session.id, action: request.method, parameters: request.params, decision: .denied,
                    code: .methodNotFound, reason: "unknown_method")
             _ = write(framer, AIIPC.failure(id: request.id, code: .methodNotFound, reason: "unknown_method", data: [
-                "statement": "No control method exists in this protocol. See schema.absent.",
+                "statement": "The protocol has no such method. See schema.absent for what is permanently absent.",
             ]))
             return
         }
@@ -713,6 +886,10 @@ public final class AIIPCHost: @unchecked Sendable {
             record(sessionID: session.id, action: method.name, parameters: request.params, decision: .denied,
                    code: denial.code, reason: denial.reason)
             _ = write(framer, AIIPC.failure(id: request.id, code: denial.code, reason: denial.reason))
+            return
+        }
+        if method.isControl {
+            handleControl(method, request: request, framer: framer, session: session, parked: &parked)
             return
         }
         if method.streaming {
@@ -734,13 +911,100 @@ public final class AIIPCHost: @unchecked Sendable {
         }
     }
 
+    // MARK: 控制类方法
+
+    /// 非流式控制方法交给控制后端；没挂后端的宿主说清楚是「没有这一部分」，不是「没有这个方法」。
+    private func handleControl(_ method: AIIPC.Method, request: AIIPCRequest, framer: AILineFramer, session: Session,
+                               parked: inout [Data]) {
+        guard let control else {
+            record(sessionID: session.id, action: method.name, parameters: request.params, decision: .denied,
+                   code: .unavailable, reason: "control_backend_not_attached")
+            _ = write(framer, AIIPC.failure(id: request.id, code: .unavailable, reason: "control_backend_not_attached"))
+            return
+        }
+        if method.streaming {
+            controlStream(method, request: request, framer: framer, session: session, parked: &parked, backend: control)
+            return
+        }
+        do {
+            let result = try control.handleControl(method.name, params: request.params, session: session.id)
+            record(sessionID: session.id, action: method.name, parameters: request.params, decision: .allowed)
+            _ = write(framer, AIIPC.response(id: request.id, result: result, final: true))
+        } catch let denial as AIDenial {
+            record(sessionID: session.id, action: method.name, parameters: request.params, decision: .denied,
+                   code: denial.code, reason: denial.reason)
+            _ = write(framer, AIIPC.failure(id: request.id, code: denial.code, reason: denial.reason, data: denial.data))
+        } catch {
+            record(sessionID: session.id, action: method.name, parameters: request.params, decision: .failed,
+                   code: .internalError, reason: "internal_error")
+            _ = write(framer, AIIPC.failure(id: request.id, code: .internalError, reason: "internal_error"))
+        }
+    }
+
+    /// 流式控制方法（run.step）：后端起一个试验，会话线程在这里把帧转走，同时盯着对端。
+    /// 对端一断（进程被杀、IPC 断开）就立刻中止：失能归零，不等试验自己到点。
+    private func controlStream(_ method: AIIPC.Method, request: AIIPCRequest, framer: AILineFramer, session: Session,
+                               parked: inout [Data], backend: AIIPCControlBackend) {
+        let stream: AIIPCControlStream
+        do {
+            stream = try backend.startControlStream(method.name, params: request.params, session: session.id)
+        } catch let denial as AIDenial {
+            // 一开始就被拒的流没有开始过：只留一条审计，不先出现一条 allowed（#171）
+            record(sessionID: session.id, action: method.name, parameters: request.params, decision: .denied,
+                   code: denial.code, reason: denial.reason)
+            _ = write(framer, AIIPC.failure(id: request.id, code: denial.code, reason: denial.reason, data: denial.data))
+            return
+        } catch {
+            record(sessionID: session.id, action: method.name, parameters: request.params, decision: .failed,
+                   code: .internalError, reason: "internal_error")
+            _ = write(framer, AIIPC.failure(id: request.id, code: .internalError, reason: "internal_error"))
+            return
+        }
+        record(sessionID: session.id, action: method.name, parameters: request.params, decision: .allowed)
+        // 没有把最后一帧写出去就走到这里（宿主停了、对端断了、写失败）：确保试验已经收尾
+        defer { stream.abort() }
+        var frames = 0
+        while isRunning {
+            if let frame = stream.nextFrame(timeoutMs: 20) {
+                frames += 1
+                if let failure = frame.failure {
+                    // 因策略或安全门而停记 denied，链路断了之类的记 failed，与只读流的收尾同一口径
+                    let decision: AIAuditDecision = failure.code.isCountedByBreaker ? .denied : .failed
+                    record(sessionID: session.id, action: method.name,
+                           parameters: ["reason": .string(failure.reason), "frames": .int(Int64(frames))],
+                           decision: decision, code: failure.code, reason: failure.reason)
+                    _ = write(framer, AIIPC.failure(id: request.id, code: failure.code, reason: failure.reason,
+                                                    data: ["result": frame.result]))
+                    return
+                }
+                guard write(framer, AIIPC.response(id: request.id, result: frame.result, final: frame.final)) else { return }
+                if frame.final {
+                    record(sessionID: session.id, action: method.name,
+                           parameters: ["frames": .int(Int64(frames))], decision: .allowed)
+                    return
+                }
+                continue
+            }
+            // 没有帧可转：看一眼对端。它插进来的请求先存着，流结束后按序处理
+            switch framer.readLine(timeoutMs: 1) {
+            case .closed, .failed, .tooLarge:
+                return
+            case .line(let data):
+                parked.append(data)
+            case .timedOut:
+                break
+            }
+        }
+    }
+
     // MARK: 各方法
 
     /// 每个方法算一次结果。拒绝时抛 AIDenial。
     private func produce(_ method: String, _ params: AIJSON) throws -> AIJSON {
         switch method {
         case "schema":
-            return AIIPC.schemaJSON(limits: limitsJSON)
+            return AIIPC.schemaJSON(limits: limitsJSON, ceiling: control?.controlCeiling ?? .readOnly,
+                                    control: control?.controlSchema)
         case "policy":
             return policyReport()
         case "status":
@@ -982,7 +1246,7 @@ public final class AIIPCHost: @unchecked Sendable {
         let current = policy.current
         var report: [String: AIJSON] = [
             "configuredLevel": .string(current.level.rawValue),
-            "ceiling": "read-only",
+            "ceiling": .string(AIHeadlessCeiling.name(for: control?.controlCeiling ?? .readOnly)),
             "policy": current.json,
             "methods": .array(AIIPC.methodNames.map(AIJSON.string)),
         ]
@@ -995,56 +1259,20 @@ public final class AIIPCHost: @unchecked Sendable {
 
     // MARK: 策略裁决
 
-    /// 此刻真正生效的档位。宿主判策略只认这里，不直接读配置档位：
-    /// 挂了租约守卫时先把时间推进到此刻，再取配置档位与守卫生效档位中较低的那个。
-    /// 守卫握着自己的一份策略，桌面端改档位未必同步到它，所以两边都看，取严。
-    private var effectiveLevel: AIPermissionLevel {
-        guard let leaseGuard else { return policy.current.level }
-        leaseGuard.pollDue()
-        return min(policy.current.level, leaseGuard.effectiveLevel)
-    }
+    // 判策略的次序在 AIPolicyGate（与控制面共用）：熔断冷却期内一律 RATE_LIMITED；按生效档位判；
+    // 拒绝交给守卫计一次（熔断器靠它数重试风暴）；放行告诉守卫一次活动。
+    // 守卫攒下的状态事件（撤权、熔断）随下一条审计落盘，见 record。
 
-    /// 按生效档位的一份策略快照。
-    private var effectivePolicy: AIPolicy {
-        var effective = policy.current
-        effective.level = effectiveLevel
-        return effective
-    }
+    private var effectiveLevel: AIPermissionLevel { gate.effectiveLevel }
 
-    /// 熔断冷却期的拒绝；不在冷却期、或者没挂守卫，返回 nil。顺带把守卫的时间推进到此刻。
-    private func cooldownDenial() -> AIDenial? {
-        guard let leaseGuard else { return nil }
-        leaseGuard.pollDue()
-        guard leaseGuard.summary().breakerCoolingSecondsRemaining != nil else { return nil }
-        return AIDenial(code: .rateLimited, reason: "circuit_breaker_cooldown")
-    }
+    private var effectivePolicy: AIPolicy { gate.effectivePolicy }
 
-    /// 所有判策略的地方都走这里：握手、每个读请求、NT4 读、流的每一拍。
-    ///
-    /// 没挂租约守卫时就是一次普通的策略判定。挂了的时候：
-    /// - 先把守卫的时间推进到此刻（租约到期、空闲撤权、熔断冷却结束）；
-    /// - 熔断冷却期内一律 RATE_LIMITED，不进策略判定，也不重复计入；
-    /// - 按生效档位判；拒绝交给守卫计一次（熔断器靠它数重试风暴）；
-    /// - 放行告诉守卫一次活动（空闲计时从头算，半开的熔断器复位）。
-    /// 守卫攒下的状态事件（撤权、熔断）随下一条审计落盘，见 record。
-    private func adjudicate(_ action: AIAction) -> AIDenial? {
-        if let denial = cooldownDenial() { return denial }
-        if let denial = effectivePolicy.evaluate(action).denial {
-            leaseGuard?.noteRejection(denial)
-            return denial
-        }
-        leaseGuard?.noteActivity()
-        return nil
-    }
+    private func cooldownDenial() -> AIDenial? { gate.cooldownDenial() }
 
-    /// 机器人侧没连上时拿不到目标，NT4 读请求只看熔断与档位：Off 的拒绝原因是档位，和别的读请求一致。
-    /// 请求终究没成，所以放行不记活动。
-    private func targetlessDenial() -> AIDenial? {
-        if let denial = cooldownDenial() { return denial }
-        guard let denial = effectivePolicy.evaluate(.read(.status)).denial else { return nil }
-        leaseGuard?.noteRejection(denial)
-        return denial
-    }
+    private func adjudicate(_ action: AIAction) -> AIDenial? { gate.adjudicate(action) }
+
+    /// 机器人侧没连上时拿不到目标，NT4 读请求只看熔断与档位。
+    private func targetlessDenial() -> AIDenial? { gate.targetlessDenial() }
 
     private func leaseReport() -> AIJSON {
         guard let leaseGuard else { return .null }
