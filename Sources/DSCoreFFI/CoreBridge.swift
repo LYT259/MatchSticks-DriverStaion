@@ -81,6 +81,8 @@ public final class CoreBridge: @unchecked Sendable {
     public enum Refusal: String, Sendable {
         case remoteEstop, estopLatched, notConnected, watchdogUnhealthy, globalStopUnavailable
         case practiceActive, enabled, configChanging, modeChanged
+        // 联机房间（ADR-0024）：Ready 之后控制权交给联机时间表；房间里的比赛武装或进行中时同理。
+        case roomReady, roomMatchActive
     }
 
     public struct JoystickInput: Decodable {
@@ -154,10 +156,22 @@ public final class CoreBridge: @unchecked Sendable {
         public var configLocked = false
         public var lifecycleMonitor = "unknown"
         public var heartbeatAgeMillis: Int?
+        /// 联机房间的完整状态（ADR-0024 第 4 节）。不在任何房间里时也带着：role = none。
+        public var room: RoomStatus?
     }
 
-    private let lock = NSLock()
+    let lock = NSLock()
     private let client: DSClient
+    /// 联机房间（ADR-0024）：网络与会话层。使能与否的裁决不在它那里，在本类的 room*Locked 方法里。
+    let room: MatchRoomBridge
+    // 本机联机局次的控制状态（ADR-0024 第 3 节），全部归 lock 保护。
+    var roomRun = RoomRunState()
+    /// 操作员的 Ready 意图仍在。联机开赛只在这份同意存续期间才会让本机使能。
+    var roomConsent = false
+    /// 本机在这间房里处理过的最高局次号：局次号不比它新的开赛一律不理。
+    var roomLastMatchID: UInt32 = 0
+    var roomGateOverrideForTest: Refusal?
+    var roomCommandObserverForTest: ((MatchRoomCommand, MatchRoomSender) -> Void)?
     /// 失能帧补发队列：控制环回调里不能同步 sendDisableNow（同一串行队列），一律在这里异步补发。
     private let safetyQueue = DispatchQueue(label: "matchsticks.driverstaion.bridge-safety", qos: .userInitiated)
     private let now: () -> Date
@@ -190,15 +204,50 @@ public final class CoreBridge: @unchecked Sendable {
         Date(timeIntervalSince1970: Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000)
     }
 
-    public init(client: DSClient = DSClient(), now: @escaping () -> Date = CoreBridge.monotonicNow) {
+    public init(client: DSClient = DSClient(), now: @escaping () -> Date = CoreBridge.monotonicNow,
+                room roomConfiguration: MatchRoomConfiguration = .production) {
         self.client = client
         self.now = now
         heartbeatAt = now()
+        room = MatchRoomBridge(configuration: roomConfiguration)
         client.snapshotProvider = { [weak self] in self?.currentSnapshot ?? DSClient.Snapshot() }
         // 桥接对象已释放时返回「心跳停滞无穷久」：控制环保持冻结（fail-closed）
         client.heartbeatAge = { [weak self] in self?.heartbeatAge() ?? .infinity }
         client.eventHandler = { [weak self] event in self?.handleClientEvent(event) }
         client.tickHook = { [weak self] _, _ in self?.practiceTick() }
+        room.attach(to: self)
+    }
+
+    deinit {
+        // 没有经过 stop() 就被释放（例如宿主直接丢弃桥接对象）：房间的监听与线程照样要收掉。
+        room.shutdown()
+    }
+
+    // MARK: - 联机房间（ADR-0024）
+
+    /// 房间命令的统一入口（C ABI ds_core_room_call）。返回本次结果的 JSON：{ok, code, detail, room, …}。
+    public func roomCall(_ operation: String, jsonArguments: String) -> String {
+        room.perform(operation, jsonArguments: jsonArguments)
+    }
+
+    /// 房间的完整状态 JSON（与 poll JSON 里的 room 字段同一份）。
+    public func roomStatusJSON() -> String {
+        roomCall(MatchRoomBridge.Operation.status, jsonArguments: "{}")
+    }
+
+    /// 测试钩子：把一段房间输出直接交给桥接层，等价于传输层 onOutput 交来的那一段。
+    public func handleRoomOutputsForTest(_ outputs: [MatchRoomOutput]) {
+        // 实现见 MatchRoomBridge.swift
+    }
+
+    /// 测试钩子：替代本地安全门的判定（nil = 用真实门禁）。用来模拟「Ready 之后、起跑之前」门禁失效的竞态。
+    public func setRoomGateOverrideForTest(_ refusal: Refusal?) {
+        lock.lock(); roomGateOverrideForTest = refusal; lock.unlock()
+    }
+
+    /// 测试钩子：观测房主收到的每一条房间命令（在裁决之后，后台线程）。
+    public func setRoomCommandObserverForTest(_ observer: ((MatchRoomCommand, MatchRoomSender) -> Void)?) {
+        lock.lock(); roomCommandObserverForTest = observer; lock.unlock()
     }
 
     /// 测试钩子：替代 client.sendDisableNow() 的同步观测点（生产路径为 nil）。
