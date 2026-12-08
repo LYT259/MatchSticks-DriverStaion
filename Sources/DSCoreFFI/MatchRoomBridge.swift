@@ -421,6 +421,8 @@ public final class MatchRoomBridge: @unchecked Sendable {
     private var closePending = false
     private var unreadyPending = false
     private var retirePending = false
+    /// 房主已经在快照里把本机标成 Ready（见 reconcileConsentLocked）。
+    private var readyAcknowledged = false
 
     func attach(to core: CoreBridge) {
         self.core = core
@@ -762,6 +764,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
             if !ready { return (isInRoomLocked() ? nil : .notInRoom, core.roomConsentGeneration) }
             if let refusal = core.roomReadyRefusalLocked() { return (refusal, core.roomConsentGeneration) }
             core.roomConsent = true
+            readyAcknowledged = false
             return (nil, core.roomConsentGeneration)
         }
         if let refusal = gate.refusal { return rejected(core, operation, refusal.rawValue) }
@@ -777,6 +780,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
         core.withRoomLock {
             if !ready || reason != nil {
                 core.roomConsent = false
+                readyAcknowledged = false
             } else if core.roomConsentGeneration != gate.generation {
                 // 这次 Ready 发出去的路上停过机：同意已经收回，这一份不算，改撤回
                 unreadyPending = true
@@ -987,6 +991,49 @@ public final class MatchRoomBridge: @unchecked Sendable {
     /// 测试钩子的落点（锁内）：同意成立、尚未被房主确认。
     func raiseConsentForTestLocked(_ core: CoreBridge) {
         core.roomConsent = true
+        readyAcknowledged = false
+    }
+
+    /// 成员端的 Ready 同意是否还站得住（锁内，每次出状态时对一遍房主的权威快照）。
+    ///
+    /// 同意是「操作员按了 Ready」的本机记录；房主认不认另说。房主没认的那一份必须自己收回，否则回到大厅后
+    /// 本机一直以为控制权交出去了（手动使能、单机 Practice 被拒 roomReady），而房主并不把本机算作 Ready。
+    /// - 还没确认过的同意：房间已经离开大厅而本机不在那一局的参赛名单里——开赛之后才到的那条 Ready，
+    ///   房主不会接受了（被明确拒绝的那一种在 `.rejected` 里当场收回）。
+    /// - 已确认过的同意不动：确认过就说明房主把它算进了参赛名单，本机随后的武装归 CoreBridge 裁决。
+    ///
+    /// 只收回本机记录，不向房主发撤回：这两种情况下房主那一边本来就没有本机的 Ready。
+    /// 武装或进行中的本机局次不在这里碰。
+    private func reconcileConsentLocked(_ core: CoreBridge) {
+        guard core.roomConsent, !core.roomRun.isActive, let client, case .inRoom = client.stage,
+              let snapshot = client.snapshot, let memberID = client.memberID,
+              let me = snapshot.members.first(where: { $0.id == memberID }) else { return }
+        if me.isReady {
+            readyAcknowledged = true
+            return
+        }
+        switch snapshot.state {
+        case .lobby:
+            break
+        case .armed(let match), .running(let match), .finished(let match, _):
+            if !match.participants.contains(where: { $0.id == memberID }) { lowerConsentLocked(core, why: "notListed") }
+        }
+    }
+
+    /// 收回本机记录的 Ready 同意（锁内），记一条 readyWithdrawn 事件。
+    private func lowerConsentLocked(_ core: CoreBridge, why reason: String) {
+        core.roomConsent = false
+        readyAcknowledged = false
+        pushEventLocked("readyWithdrawn", value: reason)
+        core.appendLog("Room Ready consent withdrawn: \(reason)")
+    }
+
+    /// 房主的哪些拒绝可能是在回本机的 Ready。时长、站位那些请求被拒与 Ready 无关，不动同意。
+    private static func reasonCanAnswerReady(_ reason: MatchRoomRejectReason) -> Bool {
+        switch reason {
+        case .notInLobby, .notAMember, .forbidden, .invalidRequest, .startNotAllowed: return true
+        default: return false
+        }
     }
 
     /// 本机联机局次作废（由 CoreBridge.roomAbortLocked 调用）：记事件、写日志、放中止音效。
@@ -1036,6 +1083,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
 
     /// 交给前端的完整房间状态（CoreBridge 的锁内）。只读传输层的视图：那些视图只拿传输层自己的状态锁。
     func renderLocked(_ core: CoreBridge) -> RoomStatus {
+        reconcileConsentLocked(core)
         var status = RoomStatus()
         status.lastError = lastError
         status.events = events
@@ -1181,6 +1229,11 @@ public final class MatchRoomBridge: @unchecked Sendable {
         case .rejected(let reason):
             // 异步的房间裁决（例如成员改时长被房主拒）：命令当时已经返回，原因码经事件环交给前端
             pushEventLocked("rejected", value: reason.code)
+            // 房主拒绝了本机还没被它确认的 Ready——典型是开赛之后才到的那一条：同意当场收回（见 reconcileConsentLocked）。
+            // 已在快照里确认过的 Ready 不受别的请求被拒的影响。
+            if core.roomConsent, !readyAcknowledged, Self.reasonCanAnswerReady(reason) {
+                lowerConsentLocked(core, why: "rejected")
+            }
         case .joined(let memberID):
             pushEventLocked("joined", value: String(memberID.rawValue))
         case .reattached:

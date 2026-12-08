@@ -22,7 +22,7 @@
 | 房间桥接层 | `Sources/DSCoreFFI/MatchRoomBridge.swift` | 持有房间传输与发现、执行房间命令、把房间输出交给 `CoreBridge`、渲染房间状态 |
 | 本机裁决 | `Sources/DSCoreFFI/CoreBridge.swift` 的 `room*Locked` 方法 | Ready 过不过门禁、到点起不起跑、什么时候失能、运行态锁何时生效 |
 
-C ABI 只新增一个入口：`char *ds_core_room_call(ds_core *core, const char *operation, const char *arguments_json)`。它是追加，不是破坏性变更：`ds_core_version` 仍是 `0.2.0-ffi.0`。`core` 为空时返回 `NULL`，其余情况一律返回 JSON。
+C ABI 只新增一个入口：`char *ds_core_room_call(ds_core *core, const char *operation, const char *arguments_json)`。它是追加，不是破坏性变更：`ds_core_version` 仍是 `0.2.0-ffi.0`。`core` 为空时返回 `NULL`，其余情况一律返回 JSON。`arguments_json` 必须是 JSON 对象——数组、`null`、标量一律回 `invalidArgument`，无参命令也一样。
 
 ### 2. 安全门硬绑定：房间只能「请求」，使能永远由本机裁决
 
@@ -40,6 +40,7 @@ C ABI 只新增一个入口：`char *ds_core_room_call(ds_core *core, const char
 - 统一开赛时刻（`matchStarted`）再过一遍门禁；不过就不起跑，本局作废，`run.reason = "startRefused"`、`run.refusal = <原因码>`。
 - Teleop 再使能之前同样再过一遍；不过就不使能，`run.reason = "teleopRefused"`。
 - 任何一次本机停机（下表）都收回同意，并向房主撤回 Ready。
+- **房主没接受的同意自己作废**。同意是本机「操作员按了 Ready」的记录，房主认不认另说。开赛之后才到房主的 Ready 会被房主拒绝（`notInLobby`），桥接层当场收回同意并发事件 `readyWithdrawn`（`value = "rejected"`）；房间已经开赛而本机不在那一局的参赛名单里时同样收回（`value = "notListed"`）。不收回的话，回到大厅后本机会一直以为控制权交出去了（手动使能、单机 Practice 被拒 `roomReady`），而房主并不把本机算作 Ready。已在快照里被房主确认过的 Ready 不受别的请求被拒的影响。
 - 局次号不比本机处理过的新（重放、迟到、重连后补发）的开赛帧一律不采纳；没有同意的开赛帧一律不采纳。重连之后保持失能、未 Ready，不补入进行中的局次。
 
 **房主没有远程强制使能权**。`room_start_match` 只让房主下发共同时间表与开赛时刻；协议里没有任何能让成员使能的消息，桥接层的 15 个命令里也没有使能、急停、模式、站位同步这类参数。没 Ready 的成员整局零使能，照常收到房间的权威状态。
@@ -96,7 +97,7 @@ C ABI 只新增一个入口：`char *ds_core_room_call(ds_core *core, const char
 | `core_practice_start` | 拒绝，原因码 `roomMatchActive` |
 | 手动使能 | 拒绝，原因码 `roomMatchActive` |
 
-Ready 之后（还在大厅）手动使能与单机 Practice 被拒，原因码 `roomReady`。本局结束、或取消 Ready 之后恢复。
+Ready 之后（还在大厅）手动使能与单机 Practice 被拒，原因码 `roomReady`。本局结束、取消 Ready，或房主没接受 / 不再把本机算作 Ready（事件 `readyWithdrawn`）之后恢复。
 
 ### 6. 锁与线程
 
@@ -143,6 +144,8 @@ Ready 之后（还在大厅）手动使能与单机 Practice 被拒，原因码 
 - `interface`：取 `room_interfaces` 给出的 `name`。Windows 没有可移植的网卡枚举，清单为空，省略这个参数即可（按系统路由）。不绑指定网卡时，发现广播发往各物理网卡的定向广播地址（与 Wi-Fi 连 Radio、网线连比赛交换机的双网卡布局兼容）。
 
 房间数据的 TCP 端口与局域网发现的 UDP 端口都是 19795（ADR-0020），前端不需要也不能改。
+
+**成员端命令的 `ok: true` 只表示本机的检查通过、请求已经发给房主**（`room_set_ready`、`room_set_duration`）。房主接受与否以随后的 `room.snapshot` 为准（例如 `local.isReady`、时间表变了）；房主拒绝时收到一条 `rejected` 事件（`value` 是房主的原因码，没有 `detail`）。本机状态类的拒绝（`notInRoom`、`alreadyInRoom`、`notInLobby`、门禁原因码等）是当场回复的。房主端的命令都当场裁决。
 
 ### 8. 房间状态（`room`）
 
@@ -248,6 +251,7 @@ Ready 之后（还在大厅）手动使能与单机 Practice 被拒，原因码 
       "type": "object",
       "required": ["name", "station", "isHost", "isReady", "editGrants", "isConnected"],
       "properties": {
+        "id": { "type": "integer", "minimum": 1 },
         "name": { "type": "string" }, "station": { "type": "integer", "minimum": 0, "maximum": 5 },
         "isHost": { "type": "boolean" }, "isReady": { "type": "boolean" },
         "editGrants": { "type": "array", "items": { "enum": ["auto", "transition", "teleop"] } },
@@ -263,9 +267,10 @@ Ready 之后（还在大厅）手动使能与单机 Practice 被拒，原因码 
 - `role` / `stage`：`none` + `idle` = 不在任何房间里；`joining` / `rejoining` = 已发出入房 / 重连，等房主确认；`hostLost` = 房主失联，仍留在房间里等；`hosting` = 本机是房主。
 - `link`：成员到房主的链路。`waiting` 是断了等重连，`connecting` 是正在连。
 - `snapshot`：房主权威的房间状态（房主端就是它自己的权威）。`state.kind` 是 `lobby` / `armed`（已下发同步开赛，等统一时刻）/ `running` / `finished`。
+- `snapshot.members[]`：每条带 `id`（就是命令里的 `memberId`：房主是 `1`，成员从 `2` 起）。`local` 是本机那一条，不带 `id`；成员端的本机编号在顶层 `memberID`，房主端不输出这个字段（房主的 `id` 固定是 `1`）。
 - `run`：**本机**的联机局次，与 `snapshot.state` 不是一回事——没 Ready 的成员整局 `run.state = "idle"`，本机按了 Return 之后是 `aborted` 而 `snapshot.state` 仍是 `running`。`startIn` / `remaining` / `phaseRemaining` 的单位是秒。
 - `run.reason`：本机作废这一局的原因码（见第 10 节）；`run.refusal`：起跑或 Teleop 再使能被本地安全门拒绝的原因码。
-- `ready.consent`：操作员的 Ready 意图此刻是否仍在；`ready.canReady` / `ready.refusal`：现在能不能按 Ready、不能是因为什么。
+- `ready.consent`：操作员的 Ready 意图此刻是否仍在（按下之后、到起跑那一刻止，中间没有停机、取消，房主也没有拒收）；`ready.canReady` / `ready.refusal`：现在能不能按 Ready、不能是因为什么。
 - `start`：只房主有。`canStart` / `refusal`（`hostNotReady` 或 `notInLobby`）、`canAbort`、`canReturnToLobby`。
 - `edit`：本机此刻能改哪几段的时长（房主三段都是 `true`）。
 - `discovery`：开始过发现才有。`hits` 按到达顺序，每条是一次命中的房主入口。
@@ -285,7 +290,7 @@ Ready 之后（还在大厅）手动使能与单机 Practice 被拒，原因码 
 }
 ```
 
-`roomCode` / `roomPort` 只在 `room_host_create` 成功时带，`interfaces` 只在 `room_interfaces` 带。`detail` 是给日志看的英文诊断文本，**不要直接展示给操作员**：界面按 `code` 出本地化文案。壳层拿不到桥接对象或桥接层答的不是 JSON 时，返回 `{ok: false, code, detail}`、不带 `room`。
+`roomCode` / `roomPort` 只在 `room_host_create` 成功时带，`interfaces` 只在 `room_interfaces` 带。参数体必须是 JSON 对象（无参命令也一样的约定；不是对象回 `invalidArgument`）。`detail`（回复顶层与 `lastError` 里）是给日志看的诊断文本，只作 `code` 之外的补充，**不要直接展示给操作员**：界面按 `code` 出本地化文案。壳层拿不到桥接对象或桥接层答的不是 JSON 时，返回 `{ok: false, code, detail}`、不带 `room`。
 
 ### 9. 错误码（`code`）
 
@@ -358,7 +363,7 @@ Ready 之后（还在大厅）手动使能与单机 Practice 被拒，原因码 
 | `roomDroppedByHost` / `roomInconsistentHostState` / `roomLeftRoom` | 被房主移出本局 / 房主快照自相矛盾 / 比赛中途离房 | Dropped by host / inconsistent host state / left the room |
 | `safetyStop` | 其它未归类的安全停机 | Safety stop |
 
-`room.events[].kind`：`stage`（`hosting` / `idle`）、`joined`（`value` = 本机成员号）、`reattached`、`joinFailed`（`value` = `noResponse` / 房主的拒绝原因码 / `inconsistentHost`）、`rejected`（`value` = 原因码；命令当场被拒时 `detail` 是那条命令的桥接层命令名，异步到达的房间拒绝没有 `detail`）、`matchArmed`、`matchStarted`、`phaseChanged`（`value` = `transition` / `teleop`）、`startMissed`、`matchEnded`（`value` = `completed` / `abortedByHost`）、`localAbort`（`value` = `run.reason`）、`safetyAbort`（`value` = `run.reason`）、`hostLost`、`roomEnded`（`value` = `closedByHost` / `hostLost` / `left` / `reservationLost` / `inconsistentHostState`）、`discovery`（`value` = `started` / `hit`）。
+`room.events[].kind`：`stage`（`hosting` / `idle`）、`joined`（`value` = 本机成员号）、`reattached`、`joinFailed`（`value` = `noResponse` / 房主的拒绝原因码 / `inconsistentHost`）、`rejected`（`value` = 原因码；命令当场被拒时 `detail` 是那条命令的桥接层命令名，异步到达的房间拒绝没有 `detail`）、`matchArmed`、`matchStarted`、`phaseChanged`（`value` = `transition` / `teleop`）、`startMissed`、`matchEnded`（`value` = `completed` / `abortedByHost`）、`localAbort`（`value` = `run.reason`）、`safetyAbort`（`value` = `run.reason`）、`hostLost`、`roomEnded`（`value` = `closedByHost` / `hostLost` / `left` / `reservationLost` / `inconsistentHostState`）、`discovery`（`value` = `started` / `hit`）、`readyWithdrawn`（`value` = `rejected` 房主拒收了本机的 Ready / `notListed` 房间已开赛而本机不在参赛名单里：同意已收回，界面要提示操作员重新 Ready）。
 
 音效走 50 Hz 状态里原有的事件环（`kind = "sound"`），取值与单机 Practice 相同：`matchStart`、`autoEnd`、`teleopStart`、`matchEnd`、`matchStopped`（本机作废联机局次时）。
 
@@ -367,16 +372,17 @@ Ready 之后（还在大厅）手动使能与单机 Practice 被拒，原因码 
 - **门禁原因码必须展示**，不要自己另算一套：Ready 按钮读 `room.ready.canReady` / `room.ready.refusal`；使能按钮读 `canEnable` / `enableRefusal`；Practice 读 `canStartPractice` / `practiceRefusal`。起跑或 Teleop 被本地安全门拒绝时，把 `run.refusal` 连同「本局已作废」一起给操作员看。
 - **`controlsLocked` 为真时**按第 5 节禁用对应的控件，并在控件旁给出原因（联机赛进行中）。后端一样会拒绝，禁用只是让操作员看得懂。
 - **倒计时与阶段**读 `room.run`（`startIn` / `phase` / `phaseRemaining` / `remaining`），不要在界面里另起计时器推算开赛时刻。
-- **成员列表**读 `room.snapshot.members`：`isConnected` 为假的是失联成员，身份保留一段时间等重连，站位不释放。`isReady` 只在大厅里有意义。
+- **成员列表**读 `room.snapshot.members`：`isConnected` 为假的是失联成员，身份保留一段时间等重连，站位不释放。`isReady` 只在大厅里有意义；本机是不是 Ready 以 `local.isReady` 为准，不要用 `ready.consent` 画对勾。
+- **`readyWithdrawn` 事件要提示**：本机的 Ready 被房主拒收，或房间已经开赛而没有本机。同意已经收回，提示操作员重新 Ready；**不要自动重发**。
 - **发现**：`room_discovery_start` 立刻返回，命中异步到 `room.discovery.hits`；`discovery.running` 变假即搜索结束（默认 1.5 秒）。给操作员「手填房主 IP」的入口，`hostIp` 只接受 IPv4 点分字面量。
 - **「踢人」没有命令**，不要画这个按钮（见第 12 节）。
 - 房间码全程当字符串处理，输入框不要自动转整数、不要去掉前导零。
 
 ## 验证
 
-先红后绿：接口桩提交上 15 组 Swift 用例全红（265 条检查 56 条失败），Rust 两条回环用例红；实现之后全绿。
+先红后绿：接口桩提交上 15 组 Swift 用例全红（265 条检查 56 条失败），Rust 两条回环用例红；实现之后全绿。实现转绿之后，又经 C ABI 在真实回环上取了一批状态 JSON 样本逐项对照本契约，查出两处（非对象参数体被无参命令收下、开赛之后才到的 Ready 同意不自收），各按先红后绿补了用例与修复（第 ⑮ 组补严、第 ⑯ 组新增）。
 
-- `Tests/DSCoreTests/MatchRoomBridgeTests.swift`，15 组 867 条检查：Ready 与同步开赛的门禁（逐项原因码）；时间线 Auto → Transition → Teleop → 自动失能；起跑 / Teleop 那一刻门禁不过零使能；房主关房 / 退出 / 失联与本机 Return / 停机键 / 急停 / A-Stop 当帧失能（调用返回时快照已清使能，入口 0.2 秒内返回）；机器人掉线 / 远端急停 / 看门狗 / 全局停机失效 / 回环豁免失效；四个未 Ready 或门禁不过的成员整局零使能（两局）；重连后过期与进行中局次的开赛帧拒绝；联机运行态与单机 Practice 互斥及配置锁、维护操作锁；六种生命周期边界；房主无远程使能权；重连凭证不泄露（状态与日志里没有，旁听成员的链路上也没有别人的入房确认）；参数校验、网卡清单与端口冲突；真实回环两节点端到端三局（隔离端口 UDP 12810 / 12820）；C ABI 入口与源码守卫。
+- `Tests/DSCoreTests/MatchRoomBridgeTests.swift`，16 组 904 条检查：Ready 与同步开赛的门禁（逐项原因码）；时间线 Auto → Transition → Teleop → 自动失能；起跑 / Teleop 那一刻门禁不过零使能；房主关房 / 退出 / 失联与本机 Return / 停机键 / 急停 / A-Stop 当帧失能（调用返回时快照已清使能，入口 0.2 秒内返回）；机器人掉线 / 远端急停 / 看门狗 / 全局停机失效 / 回环豁免失效；四个未 Ready 或门禁不过的成员整局零使能（两局）；重连后过期与进行中局次的开赛帧拒绝；联机运行态与单机 Practice 互斥及配置锁、维护操作锁；六种生命周期边界；房主无远程使能权；重连凭证不泄露（状态与日志里没有，旁听成员的链路上也没有别人的入房确认）；参数校验（含 `[]`、`null`、标量这些非对象参数体）、网卡清单与端口冲突；真实回环两节点端到端三局（隔离端口 UDP 12810 / 12820）；C ABI 入口与源码守卫；晚到的 Ready 被房主拒收后同意自己收回。
 - `app/src-tauri/tests/room_bridge.rs`，10 条：命令名与 JS 键名对照 Tauri 生成的元数据、`generate_handler!` 注册清单、参数只用小写单词、房间命令不碰机器人控制、文档里的载荷原样到达桥接层、拼错的字段被拒而不是被吞、两座 `Core` 经真实回环走完建房 → 发现 → 入房 → 站位 / 授权 / 时长 → 离房 → 关房、错误调用的结构化返回。
 - 既有 `CoreBridgeSafetyTests` 15 组 324 条检查不变。
 
@@ -386,6 +392,7 @@ Ready 之后（还在大厅）手动使能与单机 Practice 被拒，原因码 
 - **回环与端口参数只给测试和 C ABI 用**，不在 JS 契约里：桥接层命令接受 `loopback`（只绑 127.0.0.1、发现走单播）、`port`、`timeout`。生产路径一律绑默认端口 19795、按系统路由或指定网卡。回环上发现应答不做同源限速（所有成员同一个地址），真实网络上同一来源两次应答至少间隔 0.2 秒。
 - 房间时间参数仍是 ADR-0017 的默认值（开赛提前量 5 秒、心跳 1 秒、失联判定 5 秒、身份保留 120 秒），未经真实局域网实测。
 - 本机中止之后、房间里那一局结束之前运行态锁继续生效（第 5 节）。这是一条从紧的取舍：本机仍在那一局里，只是不再使能。
+- 「房主拒收了本机的 Ready」是按拒绝原因码推断的（拒绝帧不带请求号）。极窄的竞态下会误判：本机的 Ready 与另一条请求（改时长）同时在途，房主恰好在两条之间开赛，那条改时长被拒 `notInLobby`，本机把自己其实已被接受的 Ready 收回——于是不武装、整局零使能，`ready.consent` 为假、事件 `readyWithdrawn / rejected`。往失能方向走，操作员重新 Ready 即可。
 - 单播重连凭证不防窃听（同一网段上的恶意设备不在 v1 的防护范围内，见 ADR-0017）；本条保证的是它不出现在任何状态 JSON 里、也不落到别的成员链路上。
 - **没有验证的**：真实双网卡与真实局域网（并发发现、广播可达性、丢包下的开赛同步）、真实机器人、Windows 与 Linux 桌面上的真实运行（这两个平台只有类型层面的交叉检查与本机单元用例）、第 4 步界面。
 
