@@ -29,6 +29,7 @@ pub mod operation {
     pub const DISCOVERY_CANCEL: &str = "discovery_cancel";
     pub const JOIN: &str = "join";
     pub const LEAVE: &str = "leave";
+    pub const KICK_MEMBER: &str = "kick_member";
     pub const SET_READY: &str = "set_ready";
     pub const ASSIGN_STATION: &str = "assign_station";
     pub const SET_EDIT_GRANT: &str = "set_edit_grant";
@@ -94,6 +95,10 @@ pub fn join_arguments(room_code: &str, name: &str, host_ip: Option<&str>, interf
     arguments
 }
 
+pub fn kick_member_arguments(member_id: i64) -> Value {
+    json!({ "memberID": member_id })
+}
+
 pub fn set_ready_arguments(ready: bool) -> Value {
     json!({ "ready": ready })
 }
@@ -154,6 +159,11 @@ pub fn room_join(
 #[tauri::command(async)]
 pub fn room_leave(state: State<'_, AppState>) -> Value {
     command(&state, operation::LEAVE, json!({}))
+}
+
+#[tauri::command(async)]
+pub fn room_kick_member(state: State<'_, AppState>, member_id: i64) -> Value {
+    command(&state, operation::KICK_MEMBER, kick_member_arguments(member_id))
 }
 
 #[tauri::command(async)]

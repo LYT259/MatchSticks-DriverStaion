@@ -145,6 +145,20 @@ public struct MatchRoomHost: Sendable {
         submit(.closeRoom(roomID: currentRoomID, memberID: .host, requestID: nextRequestID()), at: now)
     }
 
+    /// 房主把指定成员移出房间：同时移出当前局次、作废其重连凭证、释放站位并广播新快照。不能移出房主自己。
+    @discardableResult
+    public mutating func removeMember(_ target: MatchRoomMemberID, at now: TimeInterval? = nil) -> [MatchRoomOutput] {
+        let now = resolve(now)
+        guard isHosting else { return [.local(.rejected(.notHosting))] }
+        guard target != .host else { return [.local(.rejected(.forbidden))] }
+        guard let index = roster.firstIndex(where: { $0.id == target }) else {
+            return [.local(.rejected(.unknownMember))]
+        }
+        _ = dropFromCurrentMatch(target, onlyWhileActive: false)
+        roster.remove(at: index)
+        return changed(at: now)
+    }
+
     // MARK: 权威入口
 
     /// 处理一条命令。本地操作与网络命令都走这里，裁决只看发送者身份。

@@ -1105,6 +1105,12 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         perform { host, now in host.closeRoom(at: now) }
     }
 
+    /// 房主把指定成员移出房间：移出名单与当前局次、作废重连凭证、广播新快照，并排空后关闭该成员连接。
+    @discardableResult
+    public func removeMember(_ target: MatchRoomMemberID) -> [MatchRoomOutput] {
+        perform { host, now in host.removeMember(target, at: now) }
+    }
+
     /// 跑一次房主的周期推进。正常由内部 ticker 调用；测试与同步驱动可以自己调。
     @discardableResult
     public func poll() -> [MatchRoomOutput] {
