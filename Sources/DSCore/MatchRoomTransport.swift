@@ -387,6 +387,17 @@ public final class MatchRoomSocketOwner: @unchecked Sendable {
     }
 }
 
+extension MatchRoomSocketOwner {
+    /// 传输层还占着的套接字个数：名单里的（在册与排空中的连接，成员端是当前链路）、待释放名单里的、监听的一起数。
+    /// 交还与「把它从待释放名单里摘掉」不是同一步，名单里的也要再看一眼（#169）。调用方持传输层的状态锁。
+    static func openSocketCount(listed: [MatchRoomSocketOwner], retiring: [MatchRoomSocketOwner],
+                                listening: MatchRoomSocketOwner?) -> Int {
+        listed.filter { !$0.isReleased }.count
+            + retiring.filter { !$0.isReleased }.count
+            + ((listening?.isReleased == false) ? 1 : 0)
+    }
+}
+
 /// 一个传输的全部后台线程。停掉之后可以等它们全部退出，也可以数还剩几个。
 final class MatchRoomThreadGroup: @unchecked Sendable {
     private let condition = NSCondition()
@@ -1034,12 +1045,10 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
 
     public var resources: MatchRoomTransportResources {
         state.lock()
-        // 交还与「把它从待释放名单里摘掉」不是同一步，名单里的也要再看一眼
-        let open = (connections + draining).filter { !$0.owner.isReleased }.count
-            + retiring.filter { !$0.isReleased }.count
-        let listening = (listener?.isReleased == false) ? 1 : 0
+        let open = MatchRoomSocketOwner.openSocketCount(listed: (connections + draining).map(\.owner), retiring: retiring,
+                                                        listening: listener)
         state.unlock()
-        return MatchRoomTransportResources(openSockets: open + listening, liveThreads: threads.activeCount)
+        return MatchRoomTransportResources(openSockets: open, liveThreads: threads.activeCount)
     }
 
     // MARK: 房主本地操作
@@ -1889,10 +1898,7 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
 
     public var resources: MatchRoomTransportResources {
         state.lock()
-        // 交还与「把它从待释放名单里摘掉」不是同一步，名单里的也要再看一眼
-        var held = retiring
-        if let link { held.append(link.owner) }
-        let open = held.filter { !$0.isReleased }.count
+        let open = MatchRoomSocketOwner.openSocketCount(listed: link.map { [$0.owner] } ?? [], retiring: retiring, listening: nil)
         state.unlock()
         return MatchRoomTransportResources(openSockets: open, liveThreads: threads.activeCount)
     }
