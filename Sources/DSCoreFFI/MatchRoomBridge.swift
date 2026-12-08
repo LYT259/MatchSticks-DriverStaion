@@ -984,6 +984,11 @@ public final class MatchRoomBridge: @unchecked Sendable {
         unreadyPending = true
     }
 
+    /// 测试钩子的落点（锁内）：同意成立、尚未被房主确认。
+    func raiseConsentForTestLocked(_ core: CoreBridge) {
+        core.roomConsent = true
+    }
+
     /// 本机联机局次作废（由 CoreBridge.roomAbortLocked 调用）：记事件、写日志、放中止音效。
     func noteStopLocked(reason code: String) {
         pushEventLocked(code.hasPrefix("room") ? "safetyAbort" : "localAbort", value: code)

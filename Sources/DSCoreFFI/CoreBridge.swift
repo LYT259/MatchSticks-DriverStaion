@@ -254,6 +254,12 @@ public final class CoreBridge: @unchecked Sendable {
         lock.lock(); roomCommandObserverForTest = observer; lock.unlock()
     }
 
+    /// 测试钩子：立起操作员的 Ready 同意（尚未被房主确认），等价于「本机对照着还是大厅的快照发出了 Ready」。
+    /// 用来复现开赛之后才到房主的那条 Ready。它不经过安全门，也不让任何东西使能——使能仍然只发生在起跑与 Teleop 那两处。
+    public func raiseRoomConsentForTest() {
+        withRoomLock { room.raiseConsentForTestLocked(self) }
+    }
+
     // MARK: - 联机房间：本机局次的裁决（ADR-0024 第 3 节，全部锁内）
     //
     // 房间协议里没有使能。房间输出到了这里只是「请求」：每到一个会让本机使能的推进点（统一开赛、Teleop 再使能），

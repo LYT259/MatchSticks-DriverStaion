@@ -119,6 +119,12 @@ private func memberRecord(_ bridge: CoreBridge, _ memberID: Int) -> [String: Any
     (path(roomView(bridge), "snapshot.members") as? [[String: Any]])?.first { ($0["id"] as? Int) == memberID }
 }
 
+/// 房间事件环里某种事件的 value，按先后。
+private func roomEventValues(_ bridge: CoreBridge, _ kind: String) -> [String] {
+    ((roomView(bridge)["events"] as? [[String: Any]]) ?? []).filter { ($0["kind"] as? String) == kind }
+        .compactMap { $0["value"] as? String }
+}
+
 private struct RoomBridgeStatus: Decodable {
     var enabled: Bool
     var estopLatched: Bool
@@ -1461,6 +1467,73 @@ private func roomBridgeEndToEndTests() {
     check(roomBridgeWait(3) { role(memberBridge) == "none" && role(hostBridge) == "none" }, "关房后两台都不在房间里")
 }
 
+// MARK: ⑯ 晚到的 Ready：房主没接受时同意自己收回
+
+/// 开赛之后才到房主的那条 Ready：本机对照着还是大厅的快照把它发了出去（本地检查通过、同意成立），房主回的是拒绝。
+/// 同意必须自己收回——否则回到大厅后本机一直以为控制权交出去了（手动使能、单机 Practice 都被拒 roomReady），
+/// 而房主并不把本机算作 Ready。零使能本来就有保证（没被列进参赛名单就不会武装），这里验的是状态不自相矛盾。
+/// 同意立起来那一步用测试钩子模拟：真实传输层一入房就跟着房主的快照走，复现不了「本机还看着大厅、房主已开赛」的那几十毫秒。
+private func roomBridgeLateReadyTests() {
+    guard let pair = makeRoomPair() else { return }
+    defer { pair.stopAll() }
+    let member = pair.members[0]
+    let hostBridge = pair.host.bridge
+    makeRobotReady(member.bridge)
+    member.probe.reset()
+
+    // A. 房主拒绝（房间已不在大厅）：同意当场收回，手动使能与单机 Practice 重新可用
+    member.bridge.raiseRoomConsentForTest()
+    check(roomConsent(member.bridge), "晚到的 Ready：同意成立（房主还没确认）")
+    check(memberRecord(hostBridge, 2)?["isReady"] as? Bool == false, "前置：房主并没有把本机算作 Ready")
+    let held = bridgeStatus(member.bridge)
+    check(!held.canEnable && held.enableRefusal == "roomReady" && !held.canStartPractice,
+          "同意成立期间控制权交给联机时间表（实际 \(held.enableRefusal ?? "nil")）")
+    feed(member.bridge, [.local(.rejected(.notInLobby))])
+    check(!roomConsent(member.bridge), "房主拒绝：同意收回")
+    check(roomEventValues(member.bridge, "readyWithdrawn") == ["rejected"], "事件 readyWithdrawn / rejected")
+    let released = bridgeStatus(member.bridge)
+    check(released.canEnable && released.canStartPractice,
+          "收回之后手动使能与单机 Practice 重新可用（实际 \(released.enableRefusal ?? "nil") / \(released.practiceRefusal ?? "nil")）")
+    check(!control(member.bridge).enabled && member.probe.count == 0, "整个过程零使能")
+
+    // B. 与 Ready 无关的拒绝（改时长没有编辑权）不动尚未确认的同意
+    member.bridge.raiseRoomConsentForTest()
+    feed(member.bridge, [.local(.rejected(.notEditable))])
+    check(roomConsent(member.bridge), "别的请求被拒：同意不受影响")
+    check(roomEventValues(member.bridge, "readyWithdrawn") == ["rejected"], "没有多出 readyWithdrawn 事件")
+    check(roomCall(member.bridge, "set_ready", ["ready": false]).ok && !roomConsent(member.bridge), "取消 Ready：同意收回")
+
+    // C. 房间开赛而本机不在参赛名单里：晚到的那条 Ready 房主不会接受，同意作废，整局零使能
+    member.bridge.raiseRoomConsentForTest()
+    makeRobotReady(hostBridge)
+    check(roomCall(hostBridge, "set_duration", ["phase": 0, "seconds": 1]).ok, "Auto 1 秒")
+    check(roomCall(hostBridge, "set_duration", ["phase": 1, "seconds": 1]).ok, "Transition 1 秒")
+    check(roomCall(hostBridge, "set_duration", ["phase": 2, "seconds": 1]).ok, "Teleop 1 秒")
+    check(roomCall(hostBridge, "set_ready", ["ready": true]).ok, "房主 Ready")
+    let started = roomCall(hostBridge, "start_match")
+    check(started.ok, "房主独自开赛（\(started.code ?? "ok")）")
+    check(roomBridgeWait(2) { text(roomView(member.bridge), "snapshot.state.kind") == "armed" }, "成员收到房间的武装状态")
+    check(!roomConsent(member.bridge), "房间已开赛、本机不在参赛名单里：同意作废")
+    check(roomEventValues(member.bridge, "readyWithdrawn").last == "notListed", "事件 readyWithdrawn / notListed")
+    check(roomBridgeWait(8) { runState(hostBridge) == "finished" && !control(hostBridge).enabled }, "房主走完整局")
+    check(!control(member.bridge).enabled && runState(member.bridge) == "idle" && member.probe.count == 0,
+          "成员整局零使能、本机局次仍是 idle")
+    check(roomCall(hostBridge, "return_to_lobby").ok, "房主回大厅")
+    check(roomBridgeWait(2) { text(roomView(member.bridge), "snapshot.state.kind") == "lobby" }, "成员看到房间回到大厅")
+    check(!roomConsent(member.bridge), "回到大厅后没有残留的同意")
+    let after = bridgeStatus(member.bridge)
+    check(after.canEnable && after.canStartPractice,
+          "回大厅后手动使能与单机 Practice 可用（实际 \(after.enableRefusal ?? "nil") / \(after.practiceRefusal ?? "nil")）")
+
+    // D. 已经被房主确认过的 Ready 不因别的请求被拒而收回（例如紧挨着开赛发出的改时长被拒 notInLobby）
+    check(roomCall(member.bridge, "set_ready", ["ready": true]).ok, "成员 Ready")
+    check(roomBridgeWait(3) { memberRecord(member.bridge, 2)?["isReady"] as? Bool == true }, "本机采纳的快照里自己已是 Ready")
+    check(roomConsent(member.bridge), "确认过的同意成立")
+    feed(member.bridge, [.local(.rejected(.notInLobby))])
+    check(roomConsent(member.bridge), "已确认的 Ready 不因别的请求被拒而收回")
+    check(roomCall(member.bridge, "set_ready", ["ready": false]).ok, "取消 Ready")
+}
+
 // MARK: ⑮ C ABI 与源码守卫
 
 private func roomBridgeCABITests() {
@@ -1618,4 +1691,5 @@ func runAllMatchRoomBridgeTests() {
         roomBridgeCABITests()
         roomBridgeGuardTests()
     }
+    runTest("MatchRoomBridge.⑯ 晚到的 Ready：房主没接受时同意自己收回") { roomBridgeLateReadyTests() }
 }
