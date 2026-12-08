@@ -11,6 +11,8 @@
 //!      必须到达；消息体首参不是 `org.freedesktop.login1.Session` 的、发信方不是 `org.freedesktop.login1` 的不得到达。
 //!   ② 处理器层：直接喂消息。首参（被改的接口名）不是 `org.freedesktop.login1.Session` 就不算边界——匹配规则
 //!      筛过一遍，这里是第二道。
+//!   ③ 系统总线上没有 logind（Issue #185）：四条规则照样订阅得上，监视器却必须报不可用。落点是进程级的，一个进程
+//!      只能装一次监视器，所以这一幕由本测试再起一份自己、带 `--without-logind` 来跑。
 //!
 //! 运行：cargo test --test lifecycle_linux。非 Linux、或缺 dbus-daemon 时打印 skipped 并以 0 退出。
 
@@ -21,7 +23,12 @@ fn main() -> std::process::ExitCode {
     }
     #[cfg(target_os = "linux")]
     {
-        linux::run()
+        // 「系统总线上没有 logind」那一幕在子进程里跑，见文件头的 ③
+        if std::env::args().nth(1).as_deref() == Some("--without-logind") {
+            linux::run_without_logind()
+        } else {
+            linux::run()
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -161,6 +168,60 @@ mod linux {
         fired.lock().expect("fired").len() == baseline
     }
 
+    /// 起私有总线。起不来时按文件头的约定直接给出退出码：没装 dbus-daemon 算跳过，其余算失败。
+    fn private_bus_or_exit(scene: &str) -> Result<(PrivateBus, String), ExitCode> {
+        match PrivateBus::start() {
+            BusStart::Running(bus, address) => Ok((bus, address)),
+            BusStart::NotInstalled(error) => {
+                println!("lifecycle_linux{scene}: skipped (dbus-daemon is not installed: {error})");
+                Err(ExitCode::SUCCESS)
+            }
+            BusStart::Failed(error) => {
+                println!("lifecycle_linux{scene}: FAILED (私有 dbus-daemon 起不来：{error})");
+                Err(ExitCode::from(1))
+            }
+        }
+    }
+
+    /// 系统总线上没有 logind 的主人：监视器必须报不可用，之后也不能翻成可用（#185）。
+    /// 四条规则照样订阅得上——AddMatch 不要求规则里的知名名有主人——但睡眠 / 锁屏 / 切换用户没有任何信号源。
+    /// 以前只看四条订阅成不成功，这时照样上报「可用」。
+    pub fn run_without_logind() -> ExitCode {
+        let (bus, address) = match private_bus_or_exit(" (--without-logind)") {
+            Ok(pair) => pair,
+            Err(code) => return code,
+        };
+        // 只在本进程内；这条总线上谁也不占 org.freedesktop.login1
+        std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", &address);
+        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &address);
+        let fired: Fired = Arc::new(Mutex::new(Vec::new()));
+        let sink = {
+            let fired = fired.clone();
+            Arc::new(move |reason: i32| fired.lock().expect("fired").push(reason))
+        };
+        let monitor_states: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
+        let monitor = {
+            let states = monitor_states.clone();
+            Arc::new(move |state: i32| states.lock().expect("monitor states").push(state))
+        };
+        lifecycle::install_with(sink, monitor);
+        // 四条订阅各在自己的线程上连总线，都起来之后监视器才报第一个状态；报过之后留一小段时间，看它会不会再翻成「可用」
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while monitor_states.lock().expect("monitor states").is_empty() {
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(SILENCE);
+        let states = monitor_states.lock().expect("monitor states").clone();
+        let ok = states == vec![LifecycleMonitor::UNAVAILABLE];
+        println!("  {} 系统总线上没有 org.freedesktop.login1 的主人：监视器上报不可用，之后也不翻成可用（实际上报序列 {states:?}，0 = 可用、1 = 不可用）",
+                 if ok { "PASS" } else { "FAIL" });
+        drop(bus);
+        if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+    }
+
     pub fn run() -> ExitCode {
         let mut checks = 0usize;
         let mut failures = 0usize;
@@ -172,16 +233,9 @@ mod linux {
             }
         };
 
-        let (bus, address) = match PrivateBus::start() {
-            BusStart::Running(bus, address) => (bus, address),
-            BusStart::NotInstalled(error) => {
-                println!("lifecycle_linux: skipped (dbus-daemon is not installed: {error})");
-                return ExitCode::SUCCESS;
-            }
-            BusStart::Failed(error) => {
-                println!("lifecycle_linux: FAILED (私有 dbus-daemon 起不来：{error})");
-                return ExitCode::from(1);
-            }
+        let (bus, address) = match private_bus_or_exit("") {
+            Ok(pair) => pair,
+            Err(code) => return code,
         };
         // 只在本进程内：之后 zbus 的「系统总线」「会话总线」都是这条私有总线
         std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", &address);
@@ -282,6 +336,18 @@ mod linux {
             check(answer.is_none(),
                   format!("处理器：接口名是 {other_interface:?} 的属性变化不触发（实际 {}）", shown(answer)));
         }
+
+        // ③ 系统总线上没有 logind：在子进程里跑（落点是进程级的，本进程已经装过监视器）。子进程自己打印 PASS / FAIL / skipped
+        let child = Command::new(std::env::current_exe().expect("path of this test executable"))
+            .arg("--without-logind")
+            .stderr(Stdio::inherit())
+            .output()
+            .expect("spawn the without-logind scenario");
+        for line in String::from_utf8_lossy(&child.stdout).lines() {
+            println!("{line}");
+        }
+        check(child.status.success(),
+              format!("系统总线上没有 org.freedesktop.login1 的主人：监视器上报不可用（子进程退出码 {:?}）", child.status.code()));
 
         drop(bus);
         println!("lifecycle_linux: {} ({checks} checks, {failures} failures)",

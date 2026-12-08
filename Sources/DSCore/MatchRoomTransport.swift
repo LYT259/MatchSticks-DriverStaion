@@ -387,6 +387,22 @@ public final class MatchRoomSocketOwner: @unchecked Sendable {
     }
 }
 
+extension MatchRoomSocketOwner {
+    /// 传输层还占着的套接字个数：名单里的（在册与排空中的连接，成员端是当前链路）、待释放名单里的、监听的一起数。
+    /// 交还与「把它从待释放名单里摘掉」不是同一步，名单里的也要再看一眼（#169）。
+    /// 同一个句柄可能同时挂在两处：出站队列溢出时写线程先收尾，把它记进待释放名单，调用方这时还没把连接从名单里
+    /// 摘掉（#187）。按对象身份去重，只数一次。调用方持传输层的状态锁。
+    static func openSocketCount(listed: [MatchRoomSocketOwner], retiring: [MatchRoomSocketOwner],
+                                listening: MatchRoomSocketOwner?) -> Int {
+        var seen = Set<ObjectIdentifier>()
+        var open = 0
+        for owner in listed + retiring + [listening].compactMap({ $0 }) where !owner.isReleased {
+            if seen.insert(ObjectIdentifier(owner)).inserted { open += 1 }
+        }
+        return open
+    }
+}
+
 /// 一个传输的全部后台线程。停掉之后可以等它们全部退出，也可以数还剩几个。
 final class MatchRoomThreadGroup: @unchecked Sendable {
     private let condition = NSCondition()
@@ -1034,12 +1050,10 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
 
     public var resources: MatchRoomTransportResources {
         state.lock()
-        // 交还与「把它从待释放名单里摘掉」不是同一步，名单里的也要再看一眼
-        let open = (connections + draining).filter { !$0.owner.isReleased }.count
-            + retiring.filter { !$0.isReleased }.count
-        let listening = (listener?.isReleased == false) ? 1 : 0
+        let open = MatchRoomSocketOwner.openSocketCount(listed: (connections + draining).map(\.owner), retiring: retiring,
+                                                        listening: listener)
         state.unlock()
-        return MatchRoomTransportResources(openSockets: open + listening, liveThreads: threads.activeCount)
+        return MatchRoomTransportResources(openSockets: open, liveThreads: threads.activeCount)
     }
 
     // MARK: 房主本地操作
@@ -1889,10 +1903,7 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
 
     public var resources: MatchRoomTransportResources {
         state.lock()
-        // 交还与「把它从待释放名单里摘掉」不是同一步，名单里的也要再看一眼
-        var held = retiring
-        if let link { held.append(link.owner) }
-        let open = held.filter { !$0.isReleased }.count
+        let open = MatchRoomSocketOwner.openSocketCount(listed: link.map { [$0.owner] } ?? [], retiring: retiring, listening: nil)
         state.unlock()
         return MatchRoomTransportResources(openSockets: open, liveThreads: threads.activeCount)
     }
