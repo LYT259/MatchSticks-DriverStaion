@@ -10,8 +10,8 @@
 //!           断开。Windows 没有系统级的「熄屏」广播，这一项不覆盖。
 //!   Linux   D-Bus：logind PrepareForSleep（系统总线）、login1 Session 的 LockedHint / Active（系统总线）、
 //!           org.freedesktop.ScreenSaver 与 org.gnome.ScreenSaver 的 ActiveChanged（会话总线）。
-//!           任一条总线连不上就如实上报 lifecycleMonitor = unavailable。login1 的会话信号不区分是不是本会话：
-//!           多席位机器上别的会话加锁也会触发失能（方向是从紧的）。
+//!           系统总线上没有 logind 的主人、或任一条总线连不上，都如实上报 lifecycleMonitor = unavailable。
+//!           login1 的会话信号不区分是不是本会话：多席位机器上别的会话加锁也会触发失能（方向是从紧的）。
 //!
 //! 监视器是否真的在工作，经 `ds_core_set_lifecycle_monitor` 写进状态 JSON（`lifecycleMonitor`）。
 use crate::ffi::{Core, Lifecycle, LifecycleMonitor};
@@ -559,8 +559,10 @@ mod platform {
                         Err(error) => eprintln!("lifecycle watcher {rule}: {error}"),
                     }
                 }
-                // 任一条规则没订阅上，对应的边界就没人报：整体按不可用上报，不假装覆盖完整
-                if watchers.len() < 4 {
+                // 任一条规则没订阅上，对应的边界就没人报；系统总线上没有 logind 的主人，睡眠 / 锁屏 / 切换用户同样没有
+                // 信号源。两种都按不可用上报，不假装覆盖完整
+                let logind_on_bus = zbus::block_on(login1_is_on_the_bus());
+                if watchers.len() < 4 || !logind_on_bus {
                     monitor(LifecycleMonitor::UNAVAILABLE);
                 } else {
                     // 已有线程抢先退出时它自己已经报过不可用，这一步就不会再把监视器说成可用
@@ -577,6 +579,29 @@ mod platform {
     }
 
     type Handler = fn(&Message) -> Option<i32>;
+
+    /// 系统总线上现在有没有 logind 的主人。AddMatch 不要求规则里的知名名有主人：没装 systemd-logind 的发行版、容器里，
+    /// 四条规则照样订阅得上，睡眠 / 锁屏 / 切换用户却没有任何信号源，监视器不能报「可用」（#185）。
+    /// 问不出来（系统总线连不上、调用出错）也当没有：确认不了信号源在，就不能说它在看。
+    /// 只在启动时问这一次，logind 在应用启动之后才拉起来的不动态追踪。只问 logind：屏保的两个知名名没有主人时不算，
+    /// 没有屏保的桌面本来就没有锁屏这条边界，睡眠与切换用户仍由 logind 覆盖。
+    async fn login1_is_on_the_bus() -> bool {
+        // 总线调用的出错和知名名解析的出错都能并进 zbus::Error，末尾也要带 ?，不然这一段的出错类型会被定成前者
+        let answer: zbus::Result<bool> = async {
+            let connection = Connection::system().await?;
+            let name = zbus::names::WellKnownName::try_from(super::LOGIN1_NAME)?;
+            Ok(zbus::fdo::DBusProxy::new(&connection).await?.name_has_owner(name.into()).await?)
+        }
+        .await;
+        match answer {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(error) => {
+                eprintln!("lifecycle watcher: cannot tell whether {} is on the system bus: {error}", super::LOGIN1_NAME);
+                false
+            }
+        }
+    }
 
     /// PrepareForSleep(true) = 即将睡眠；false = 已唤醒，不触发。
     fn handle_prepare_for_sleep(message: &Message) -> Option<i32> {
