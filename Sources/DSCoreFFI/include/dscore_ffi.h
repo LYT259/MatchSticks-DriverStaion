@@ -86,6 +86,17 @@ int32_t   ds_core_trigger_disable(ds_core *core);
 int32_t   ds_core_trigger_autonomous_stop(ds_core *core);
 int32_t   ds_core_stop_key(ds_core *core, int32_t key, int32_t source, uint8_t text_focused, uint8_t command_modified);
 
+/* --- Multi-player practice room (ADR-0024) ------------------------------------------------------ */
+
+/* One entry point for every room command (hosting, discovery, joining, stations, edit grants, durations,
+ * Ready, start / abort / return / close, status). `operation` is one of MatchRoomBridge.Operation;
+ * `arguments_json` is a UTF-8 JSON object. The result is a UTF-8 JSON object {ok, code, detail, room, ...}
+ * that the caller frees with ds_core_free_string; it is NULL only when `core` is NULL.
+ * A missing operation or a body that is not a JSON object yields {ok:false, code:...}, never NULL.
+ * Room commands never enable a robot: enabling happens only in CoreBridge when the local SafetyGate allows it
+ * at the unified start instant, and only while the operator's Ready consent stands. */
+char     *ds_core_room_call(ds_core *core, const char *operation, const char *arguments_json);
+
 /* Practice sequencer. Starting is refused (-2, reason in "practiceRefusal") unless idle, not enabled and
  * the enable gate currently allows enabling. */
 int32_t   ds_core_practice_start(ds_core *core, const char *json);   /* -2 bad json / refused */

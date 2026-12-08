@@ -7,6 +7,7 @@ pub mod core;
 pub mod ffi;
 mod input;
 pub mod lifecycle;
+pub mod room;
 pub mod shell;
 pub mod stop_keys;
 mod test_screen;
@@ -38,6 +39,22 @@ pub fn run() {
             core::core_practice_start,
             core::core_practice_stop,
             core::core_practice_presets,
+            // 联机练习房间（ADR-0024）。全部命令只经 room::command 进桥接层，这里不另开任何使能相关入口。
+            room::room_status,
+            room::room_interfaces,
+            room::room_host_create,
+            room::room_discovery_start,
+            room::room_discovery_cancel,
+            room::room_join,
+            room::room_leave,
+            room::room_set_ready,
+            room::room_assign_station,
+            room::room_set_edit_grant,
+            room::room_set_duration,
+            room::room_start_match,
+            room::room_abort_match,
+            room::room_return_to_lobby,
+            room::room_close_room,
         ])
         .on_window_event(|window, event| {
             // 只认主窗口：别的窗口（诊断遮挡窗等）开关不代表驾驶界面没了。

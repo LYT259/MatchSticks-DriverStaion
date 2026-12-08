@@ -185,3 +185,16 @@ public func ds_core_stop_key(_ ptr: OpaquePointer?, key: Int32, source: Int32, t
     guard let stopKey = CoreBridge.StopKey(rawValue: key), let origin = CoreBridge.StopKeySource(rawValue: source) else { return -2 }
     return bridge.handleStopKey(stopKey, source: origin, textFocused: textFocused != 0, commandModified: commandModified != 0) ? 1 : 0
 }
+
+// MARK: 联机练习房间（ADR-0024）
+
+/// 房间命令的统一入口。operation 与 arguments_json（JSON 对象，UTF-8）见 MatchRoomBridge.Operation；
+/// 返回本次结果的 JSON（UTF-8，调用方用 ds_core_free_string 释放）：{ok, code, detail, room, …}。
+/// core 为空返回 NULL；operation 或 arguments_json 为空、不是合法 JSON 对象时返回 ok = false 的结果而不是 NULL。
+@_cdecl("ds_core_room_call")
+public func ds_core_room_call(_ ptr: OpaquePointer?, operation: UnsafePointer<CChar>?, argumentsJSON: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    guard let bridge = bridge(ptr) else { return nil }
+    let name = operation.map { String(cString: $0) } ?? ""
+    let arguments = argumentsJSON.map { String(cString: $0) } ?? ""
+    return allocString(bridge.roomCall(name, jsonArguments: arguments))
+}
