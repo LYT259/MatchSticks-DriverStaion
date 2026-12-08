@@ -181,12 +181,19 @@ public final class AIHeadlessHost: AIIPCControlBackend, AIIPCDataSource, @unchec
             auditDirectory = URL(fileURLWithPath: (tokenFilePath as NSString).deletingLastPathComponent, isDirectory: true)
                 .appendingPathComponent(Self.auditDirectoryName, isDirectory: true)
         }
-        // 审计落不了盘不阻止宿主起来（还能读），但控制一律拒绝，见 requireAudit
+        // 审计落不了盘不阻止宿主起来（还能读），但控制一律拒绝，见 requireAudit。
+        // Windows 上不传权限属性，与建令牌目录时同一个写法：那边不靠目录的权限位
+        let auditDirectoryCreated: Bool
+        #if os(Windows)
+        auditDirectoryCreated = (try? FileManager.default.createDirectory(at: auditDirectory,
+                                                                          withIntermediateDirectories: true)) != nil
+        #else
+        auditDirectoryCreated = (try? FileManager.default.createDirectory(at: auditDirectory,
+                                                                           withIntermediateDirectories: true,
+                                                                           attributes: [.posixPermissions: 0o700])) != nil
+        #endif
         var opened: AIAuditLog?
-        if (try? FileManager.default.createDirectory(at: auditDirectory, withIntermediateDirectories: true,
-                                                      attributes: [.posixPermissions: 0o700])) != nil {
-            opened = try? AIAuditLog(directory: auditDirectory)
-        }
+        if auditDirectoryCreated { opened = try? AIAuditLog(directory: auditDirectory) }
         audit = opened
         var planeOptions = AIControlPlane.Options()
         planeOptions.startClock = options.startClock
