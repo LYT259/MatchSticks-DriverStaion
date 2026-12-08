@@ -389,12 +389,17 @@ public final class MatchRoomSocketOwner: @unchecked Sendable {
 
 extension MatchRoomSocketOwner {
     /// 传输层还占着的套接字个数：名单里的（在册与排空中的连接，成员端是当前链路）、待释放名单里的、监听的一起数。
-    /// 交还与「把它从待释放名单里摘掉」不是同一步，名单里的也要再看一眼（#169）。调用方持传输层的状态锁。
+    /// 交还与「把它从待释放名单里摘掉」不是同一步，名单里的也要再看一眼（#169）。
+    /// 同一个句柄可能同时挂在两处：出站队列溢出时写线程先收尾，把它记进待释放名单，调用方这时还没把连接从名单里
+    /// 摘掉（#187）。按对象身份去重，只数一次。调用方持传输层的状态锁。
     static func openSocketCount(listed: [MatchRoomSocketOwner], retiring: [MatchRoomSocketOwner],
                                 listening: MatchRoomSocketOwner?) -> Int {
-        listed.filter { !$0.isReleased }.count
-            + retiring.filter { !$0.isReleased }.count
-            + ((listening?.isReleased == false) ? 1 : 0)
+        var seen = Set<ObjectIdentifier>()
+        var open = 0
+        for owner in listed + retiring + [listening].compactMap({ $0 }) where !owner.isReleased {
+            if seen.insert(ObjectIdentifier(owner)).inserted { open += 1 }
+        }
+        return open
     }
 }
 
