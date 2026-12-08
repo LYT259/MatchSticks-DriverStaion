@@ -436,7 +436,16 @@ func nt4DescriptorOwnershipTests() {
     }
     let starvedClient = SocketCompat.tcpSocket()
     check(starvedClient >= 0, "NT4 accept-failure fixture creates its client socket")
+    let descriptorsBeforeSqueeze = nt4OpenDescriptorCount()
     if let restore = nt4SqueezeDescriptors() {
+        // 挤压之后确实一个描述符也拿不到了，后面才谈得上让 accept 报 EMFILE。
+        // 上限限的是新分配出去的编号，不是个数：进程继承了不连续的低位描述符时（比如开着 0、1、2、7），
+        // 只按已用个数压上限，中间的空号还分得出去，accept 就不会失败（#188）
+        let probe = SocketCompat.tcpSocket()
+        let probeErrno = probe < 0 ? errno : 0
+        if probe >= 0 { SocketCompat.closeSocket(probe) }
+        check(probe < 0 && probeErrno == EMFILE,
+              "NT4 accept-failure fixture leaves no descriptor free (a fresh socket returned \(probe), errno \(probeErrno))")
         check(SocketCompat.connectSocket(starvedClient, &starvedTarget) == 0,
               "NT4 accept-failure fixture reaches the listener while no descriptor is free")
         Thread.sleep(forTimeInterval: 0.5)
@@ -445,6 +454,8 @@ func nt4DescriptorOwnershipTests() {
         check(starvedLogs.contains { $0.contains("NT4") && $0.contains("errno") },
               "NT4 listener reports the accept failure instead of tearing itself down")
         restore()
+        check(nt4OpenDescriptorCount() == descriptorsBeforeSqueeze,
+              "NT4 accept-failure fixture gives back every descriptor it took (\(nt4OpenDescriptorCount()) open, were \(descriptorsBeforeSqueeze))")
         // macOS 在描述符耗尽时会丢弃排队中的那条连接，所以用一条新连接验证恢复
         SocketCompat.closeSocket(starvedClient)
         if let client = nt4TestUpgradedClient(starvedServer, label: "NT4 recovered listener fixture") {
