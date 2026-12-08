@@ -27,6 +27,7 @@ const CONTRACT: &[(&str, &[&str])] = &[
     ("room_discovery_cancel", &[]),
     ("room_join", &["roomCode", "name", "hostIp", "interface"]),
     ("room_leave", &[]),
+    ("room_kick_member", &["memberId"]),
     ("room_set_ready", &["ready"]),
     ("room_assign_station", &["memberId", "station"]),
     ("room_set_edit_grant", &["memberId", "phase", "allowed"]),
@@ -64,6 +65,7 @@ fn room_metadata() -> Vec<(&'static str, tauri::ipc::CommandMetadata)> {
         matchsticks_driver_station_lib::room::room_discovery_cancel,
         matchsticks_driver_station_lib::room::room_join,
         matchsticks_driver_station_lib::room::room_leave,
+        matchsticks_driver_station_lib::room::room_kick_member,
         matchsticks_driver_station_lib::room::room_set_ready,
         matchsticks_driver_station_lib::room::room_assign_station,
         matchsticks_driver_station_lib::room::room_set_edit_grant,
@@ -283,6 +285,11 @@ struct Join {
 }
 #[derive(Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct KickMember {
+    member_id: i64,
+}
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SetReady {
     ready: bool,
 }
@@ -336,6 +343,10 @@ fn documented_payloads_deserialize_and_reach_the_bridge_unchanged() {
     assert_eq!(room::join_arguments(&found.room_code, &found.name, None, None),
         payload(r#"{"roomCode":"004200","name":"Blue 1"}"#));
 
+    let kick: KickMember = serde_json::from_value(payload(r#"{"memberId":2}"#)).unwrap();
+    assert_eq!(kick.member_id, 2);
+    assert_eq!(room::kick_member_arguments(kick.member_id), payload(r#"{"memberID":2}"#));
+
     let ready: SetReady = serde_json::from_value(payload(r#"{"ready":true}"#)).unwrap();
     assert!(ready.ready);
     assert_eq!(room::set_ready_arguments(ready.ready), payload(r#"{"ready":true}"#));
@@ -362,6 +373,7 @@ fn a_misspelled_field_is_rejected_instead_of_silently_dropped() {
         "hostIP 不是契约里的写法（应为 hostIp）");
     assert!(serde_json::from_value::<HostCreate>(payload(r#"{"hostname":"Red 1"}"#)).is_err());
     assert!(serde_json::from_value::<HostCreate>(payload(r#"{"interface":"en0"}"#)).is_err(), "hostName 必填");
+    assert!(serde_json::from_value::<KickMember>(payload(r#"{"memberID":2}"#)).is_err(), "memberID 应为 memberId");
     assert!(serde_json::from_value::<AssignStation>(payload(r#"{"memberID":2,"station":4}"#)).is_err(), "memberID 应为 memberId");
     assert!(serde_json::from_value::<SetDuration>(payload(r#"{"phase":"teleop","seconds":135}"#)).is_err(), "phase 是数字");
     assert!(serde_json::from_value::<SetDuration>(payload(r#"{"phase":2,"seconds":135.5}"#)).is_err(), "seconds 是整数");
@@ -466,11 +478,16 @@ fn two_cores_share_one_room_over_the_loopback() {
     assert_eq!(polled["room"]["roomCode"].as_str(), Some(code.as_str()));
     assert_eq!(polled["room"], room(&host));
 
-    let left = call(&member, room::operation::LEAVE, serde_json::json!({}));
-    assert_eq!(left["ok"], true, "{left}");
-    wait_until(Duration::from_secs(5), "the host to see the member leave", || {
+    // 房主不能踢自己、成员不能踢人；房主踢出 2 号成员后凭证作废、退回入口。
+    assert_eq!(call(&member, room::operation::KICK_MEMBER, serde_json::json!({ "memberID": 1 }))["code"], "notHosting");
+    assert_eq!(call(&host, room::operation::KICK_MEMBER, serde_json::json!({ "memberID": 1 }))["code"], "forbidden");
+    assert_eq!(call(&host, room::operation::KICK_MEMBER, serde_json::json!({ "memberID": 99 }))["code"], "unknownMember");
+    let kicked = call(&host, room::operation::KICK_MEMBER, serde_json::json!({ "memberID": 2 }));
+    assert_eq!(kicked["ok"], true, "{kicked}");
+    wait_until(Duration::from_secs(5), "the kicked member to leave the room", || {
         room(&member)["role"] == "none" && room(&host)["snapshot"]["members"].as_array().is_some_and(|members| members.len() == 1)
     });
+    assert_eq!(call(&member, room::operation::LEAVE, serde_json::json!({}))["ok"], true);
     let closed = call(&host, room::operation::CLOSE_ROOM, serde_json::json!({}));
     assert_eq!(closed["ok"], true, "{closed}");
     wait_until(Duration::from_secs(5), "the host to stop hosting", || room(&host)["role"] == "none");

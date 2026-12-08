@@ -1612,7 +1612,7 @@ private func roomBridgeGuardTests() {
     }
     // 房间模块会阻塞的调用：往房主连接上写、开关监听、等后台线程。它们只能出现在不持桥接锁的地方。
     let blocking = [".setReady(", ".join(", ".leave(", ".createRoom(", ".startMatch(", ".abortMatch(", ".returnToLobby(",
-                    ".closeRoom(", ".setDuration(", ".assign(", ".setEditGrant(", ".stop(", ".start()", "opLock.lock"]
+                    ".closeRoom(", ".setDuration(", ".assign(", ".setEditGrant(", ".removeMember(", ".stop(", ".start()", "opLock.lock"]
 
     // ① CoreBridge 的停机入口与锁内的安全停机函数：不碰房间传输，不同步做任何房间网络操作
     let core = read("CoreBridge.swift")
@@ -1673,6 +1673,87 @@ private func roomBridgeGuardTests() {
     }
 }
 
+// MARK: ⑰ 房主踢人：大厅与运行中即时失能、凭证作废、站位释放与越权拒绝（Issue #197）
+
+private func roomBridgeKickMemberTests() {
+    // A. 未建房与越权 / 参数校验
+    let lone = makeRoomNode(seed: 0xF101)
+    check(roomCall(lone.bridge, "kick_member", ["memberID": 2]).code == "notHosting", "未建房踢人：notHosting")
+    lone.bridge.stop()
+
+    guard let pair = makeRoomPair(memberCount: 2) else { return }
+    defer { pair.stopAll() }
+    let hostBridge = pair.host.bridge
+    let kicked = pair.members[0]
+    let bystander = pair.members[1]
+    makeRobotReady(hostBridge)
+    makeRobotReady(kicked.bridge)
+    makeRobotReady(bystander.bridge)
+
+    check(roomCall(kicked.bridge, "kick_member", ["memberID": 3]).code == "notHosting", "成员不能踢人：notHosting")
+    check(roomCall(hostBridge, "kick_member", ["memberID": 0]).code == "invalidMember", "成员号 0：invalidMember")
+    check(roomCall(hostBridge, "kick_member", ["memberID": -1]).code == "invalidMember", "负成员号：invalidMember")
+    check(roomCall(hostBridge, "kick_member", ["memberID": "2"]).code == "invalidMember", "成员号不是整数：invalidMember")
+    check(roomCall(hostBridge, "kick_member", ["memberID": 1]).code == "forbidden", "房主不能踢自己：forbidden")
+    check(roomCall(hostBridge, "kick_member", ["memberID": 99]).code == "unknownMember", "踢不存在的成员：unknownMember")
+
+    // B. 大厅踢掉已 Ready 的成员：站位立刻释放，凭证作废退回入口，旁观成员不受影响
+    check(roomCall(kicked.bridge, "set_ready", ["ready": true]).ok, "大厅里被踢成员先 Ready")
+    check(roomBridgeWait(3) { memberRecord(hostBridge, 2)?["isReady"] as? Bool == true }, "房主看到 2 号成员已 Ready")
+    kicked.probe.reset()
+    let kickLobby = roomCall(hostBridge, "kick_member", ["memberID": 2])
+    check(kickLobby.ok, "大厅里房主踢出 2 号成员（\(kickLobby.code ?? "ok")）")
+    check(memberRecord(hostBridge, 2) == nil, "房主权威快照立即移除 2 号成员")
+    check(memberRecord(hostBridge, 3) != nil, "旁观 3 号成员仍在房间里")
+    check(roomCall(hostBridge, "assign_station", ["memberID": 3, "station": 1]).ok, "被踢成员的站位（red2）立即释放并可分给他人")
+    check(roomBridgeWait(4) { role(kicked.bridge) == "none" && stage(kicked.bridge) == "idle" },
+          "被踢成员凭旧凭证重连被拒后退回入口（实际 role=\(role(kicked.bridge)) stage=\(stage(kicked.bridge))）")
+    check(!roomConsent(kicked.bridge), "被踢成员的 Ready 同意已清零")
+    check(!control(kicked.bridge).enabled && kicked.probe.count == 0, "大厅被踢全程零使能")
+    check(roomEventValues(kicked.bridge, "roomEnded").contains("reservationLost"),
+          "被踢成员收到 roomEnded / reservationLost（实际 \(roomEventValues(kicked.bridge, "roomEnded"))）")
+    check(role(bystander.bridge) == "member" && stage(bystander.bridge) == "inRoom", "旁观成员保持在线")
+
+    // C. 比赛运行中踢人：被踢成员当帧失能并中止、退回入口，房主与其他成员照常跑完
+    guard let matchPair = makeRoomPair(memberCount: 2) else { return }
+    defer { matchPair.stopAll() }
+    let matchHost = matchPair.host.bridge
+    let activeKicked = matchPair.members[0]
+    let activeKeeper = matchPair.members[1]
+    makeRobotReady(matchHost)
+    makeRobotReady(activeKicked.bridge)
+    makeRobotReady(activeKeeper.bridge)
+    check(roomCall(matchHost, "set_duration", ["phase": 0, "seconds": 2]).ok, "Auto 2 秒")
+    check(roomCall(matchHost, "set_duration", ["phase": 1, "seconds": 1]).ok, "Transition 1 秒")
+    check(roomCall(matchHost, "set_duration", ["phase": 2, "seconds": 2]).ok, "Teleop 2 秒")
+    check(roomCall(matchHost, "set_ready", ["ready": true]).ok, "房主 Ready")
+    check(roomCall(activeKicked.bridge, "set_ready", ["ready": true]).ok, "2 号成员 Ready")
+    check(roomCall(activeKeeper.bridge, "set_ready", ["ready": true]).ok, "3 号成员 Ready")
+    check(roomBridgeWait(3) {
+        memberRecord(matchHost, 2)?["isReady"] as? Bool == true && memberRecord(matchHost, 3)?["isReady"] as? Bool == true
+    }, "房主收到两名成员 Ready")
+    check(roomCall(matchHost, "start_match").ok, "房主发起同步开赛")
+    check(roomBridgeWait(4) {
+        control(matchHost).enabled && control(activeKicked.bridge).enabled && control(activeKeeper.bridge).enabled
+    }, "三台都在统一时刻起跑使能")
+    activeKicked.probe.reset()
+    let kickRunning = roomCall(matchHost, "kick_member", ["memberID": 2])
+    check(kickRunning.ok, "运行中房主踢出 2 号成员（\(kickRunning.code ?? "ok")）")
+    check(memberRecord(matchHost, 2) == nil, "运行中踢人后房主快照移除 2 号成员")
+    check(roomBridgeWait(3) { !control(activeKicked.bridge).enabled && runState(activeKicked.bridge) == "aborted" },
+          "运行中被踢成员立即失能并中止本局（实际 enabled=\(control(activeKicked.bridge).enabled) run=\(runState(activeKicked.bridge))）")
+    check(["roomDroppedByHost", "roomHostLost"].contains(runReason(activeKicked.bridge) ?? ""),
+          "运行中被踢原因码为 roomDroppedByHost 或 roomHostLost（实际 \(runReason(activeKicked.bridge) ?? "nil")）")
+    check(activeKicked.probe.count > 0, "运行中被踢补发失能帧（\(activeKicked.probe.all)）")
+    check(roomBridgeWait(4) { role(activeKicked.bridge) == "none" }, "运行中被踢成员凭证作废后离开房间")
+    check(!control(activeKicked.bridge).enabled && !roomConsent(activeKicked.bridge), "被踢成员退房后保持失能、无同意")
+    check(roomBridgeWait(8) {
+        runState(matchHost) == "finished" && runState(activeKeeper.bridge) == "finished"
+            && !control(matchHost).enabled && !control(activeKeeper.bridge).enabled
+    }, "房主与未踢的 3 号成员照常跑完整局并自动失能")
+    check(!control(activeKicked.bridge).enabled, "整局结束期间被踢成员零再次使能")
+}
+
 // MARK: - 入口
 
 func runAllMatchRoomBridgeTests() {
@@ -1695,4 +1776,5 @@ func runAllMatchRoomBridgeTests() {
         roomBridgeGuardTests()
     }
     runTest("MatchRoomBridge.⑯ 晚到的 Ready：房主没接受时同意自己收回") { roomBridgeLateReadyTests() }
+    runTest("MatchRoomBridge.⑰ 房主踢人：大厅与运行中即时失能、凭证作废、站位释放与越权拒绝") { roomBridgeKickMemberTests() }
 }

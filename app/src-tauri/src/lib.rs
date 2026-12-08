@@ -47,6 +47,7 @@ pub fn run() {
             room::room_discovery_cancel,
             room::room_join,
             room::room_leave,
+            room::room_kick_member,
             room::room_set_ready,
             room::room_assign_station,
             room::room_set_edit_grant,

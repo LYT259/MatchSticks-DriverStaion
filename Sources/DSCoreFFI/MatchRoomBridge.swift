@@ -310,6 +310,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
         public static let discoveryCancel = "discovery_cancel"
         public static let join = "join"
         public static let leave = "leave"
+        public static let kickMember = "kick_member"
         public static let setReady = "set_ready"
         public static let assignStation = "assign_station"
         public static let setEditGrant = "set_edit_grant"
@@ -319,8 +320,8 @@ public final class MatchRoomBridge: @unchecked Sendable {
         public static let returnToLobby = "return_to_lobby"
         public static let closeRoom = "close_room"
         public static let all: [String] = [status, interfaces, hostCreate, discoveryStart, discoveryCancel, join, leave,
-                                           setReady, assignStation, setEditGrant, setDuration, startMatch, abortMatch,
-                                           returnToLobby, closeRoom]
+                                           kickMember, setReady, assignStation, setEditGrant, setDuration, startMatch,
+                                           abortMatch, returnToLobby, closeRoom]
     }
 
     /// 桥接层自己的错误码（ADR-0024 第 5 节）。安全门的原因码沿用 CoreBridge.Refusal 的原名，
@@ -484,6 +485,8 @@ public final class MatchRoomBridge: @unchecked Sendable {
             return withArguments(core, operation, jsonArguments) { self.join(core, $0) }
         case Operation.leave:
             return withArguments(core, operation, jsonArguments) { (_: NoArguments) in self.leave(core) }
+        case Operation.kickMember:
+            return withArguments(core, operation, jsonArguments) { self.kickMember(core, $0) }
         case Operation.setReady:
             return withArguments(core, operation, jsonArguments) { self.setReady(core, $0) }
         case Operation.assignStation:
@@ -539,6 +542,10 @@ public final class MatchRoomBridge: @unchecked Sendable {
 
     private struct ReadyArguments: Decodable {
         var ready: Bool
+    }
+
+    private struct KickArguments: Decodable {
+        var memberID: Int
     }
 
     private struct AssignArguments: Decodable {
@@ -749,6 +756,15 @@ public final class MatchRoomBridge: @unchecked Sendable {
     /// 离房。不在房间里是空操作（成功）。
     private func leave(_ core: CoreBridge) -> Outcome {
         retireClient(core)
+        return Outcome()
+    }
+
+    /// 房主把指定成员移出房间（同时移出当前局次、作废重连凭证并释放站位）。不能移出房主自己。
+    private func kickMember(_ core: CoreBridge, _ arguments: KickArguments) -> Outcome {
+        let operation = Operation.kickMember
+        guard let host = core.withRoomLock({ host }) else { return rejected(core, operation, Code.notHosting) }
+        guard let memberID = Self.memberID(arguments.memberID) else { return rejected(core, operation, Code.invalidMember) }
+        if let reason = Self.rejection(in: host.removeMember(memberID)) { return rejected(core, operation, reason.code) }
         return Outcome()
     }
 
