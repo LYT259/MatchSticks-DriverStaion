@@ -6,6 +6,8 @@ import Darwin
 import Glibc
 #elseif canImport(Musl)
 import Musl
+#elseif canImport(WinSDK)
+import WinSDK
 #endif
 
 // MARK: - 无头宿主与 CLI 的进程边界（AI CLI Phase 2，ADR-0023）
@@ -82,6 +84,9 @@ public enum AIHeadlessProcess {
 
         /// - Returns: 没有拉起来时的原因；nil 表示起来了。
         public func launch(executable: String, arguments: [String], environment: [String: String]) -> String? {
+            #if os(Windows)
+            AIHeadlessProcess.makeStandardHandlesNonInheritable()
+            #endif
             guard FileManager.default.isExecutableFile(atPath: executable) else { return "executable_not_found" }
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = arguments
@@ -125,6 +130,20 @@ public enum AIHeadlessProcess {
             _ = try? lifeline.fileHandleForWriting.close()
         }
     }
+
+    #if os(Windows)
+    /// 拉起子进程之前调一次：把本进程三个标准句柄上的「可继承」标记去掉。
+    ///
+    /// Foundation 的 Process 在 Windows 上创建子进程时继承全部可继承句柄，子进程会把本进程的标准输出、
+    /// 标准错误一并拿走。调用方若用管道接住本进程的输出（`sim start | jq`、测试夹具），管道的写端就被子进程占着，
+    /// 要等它退出才读得到文件结束。只影响之后创建的子进程，本进程自己照常使用这些句柄。
+    public static func makeStandardHandlesNonInheritable() {
+        for kind in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            guard let handle = GetStdHandle(kind), !SocketCompat.LocalPipe.isInvalid(handle) else { continue }
+            _ = SetHandleInformation(handle, DWORD(HANDLE_FLAG_INHERIT), 0)
+        }
+    }
+    #endif
 
     /// 与当前可执行文件同目录的外部仿真器（MatchSticksDriverStaionSim）。没有就返回 nil。
     public static func siblingSimulatorPath() -> String? {

@@ -109,13 +109,17 @@ private func aiP2Wait(timeout: TimeInterval = 4, _ condition: () -> Bool) -> Boo
     return condition()
 }
 
-/// 阻塞直到条件不再成立，返回它用了多少秒；超时返回 nil。
+/// 阻塞直到条件不再成立，返回从开始到第一次看到它不成立用了多少秒；超时返回 nil。
+/// 条件本身可能很慢（起一个进程去查）：返回的是第一次看到它不成立的时刻，不再为了确认多查一次。
 private func aiP2WaitForEnd(timeout: TimeInterval, _ condition: () -> Bool) -> TimeInterval? {
     let start = aiP2Now()
-    while condition(), aiP2Now() - start < timeout {
+    while true {
+        let holds = condition()
+        let elapsed = aiP2Now() - start
+        if !holds { return elapsed }
+        if elapsed >= timeout { return nil }
         Thread.sleep(forTimeInterval: 0.005)
     }
-    return condition() ? nil : aiP2Now() - start
 }
 
 private func aiP2Params(_ fields: [String: AIJSON]) -> AIJSON { .object(fields) }
@@ -1500,19 +1504,30 @@ private final class AIP2ProcessHandle: @unchecked Sendable {
 
     var pid: Int32 { process.processIdentifier }
     var isRunning: Bool { process.isRunning }
+    /// 上一次 collect 为什么拿不到结果（拿得到时为 nil）。断言文字里带上它，免得只剩一句「没有应答」。
+    private(set) var problem: String?
 
     /// 等它退出，最多 timeout 秒；到点还没退就强杀。之后最多再等几秒把进程回收、输出收完。
     /// 返回时进程一定已被回收：还在跑的 Process 被释放会让整个进程崩掉。
     func collect(timeout: TimeInterval) -> AIP2ProcessRun? {
+        problem = nil
         var deadline = Date().addingTimeInterval(timeout)
         while process.isRunning, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        let overstayed = process.isRunning
         hardKill()
         deadline = Date().addingTimeInterval(3)
         while process.isRunning, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
-        guard !process.isRunning else { return nil }
+        guard !process.isRunning else {
+            problem = "进程 \(timeout) 秒后仍在跑，强杀之后 3 秒内也没回收"
+            return nil
+        }
+        if overstayed { problem = "进程 \(timeout) 秒后仍在跑，已强杀" }
         deadline = Date().addingTimeInterval(2)
-        while box.value == nil, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
-        guard let text = box.value else { return nil }
+        while box.value == nil, Date() < deadline { Thread.sleep(forTimeInterval: 0.005) }
+        guard let text = box.value else {
+            problem = "进程已退出，但 2 秒内读不到它输出的文件结束（多半有子进程还占着这条管道）"
+            return nil
+        }
         return AIP2ProcessRun(code: process.terminationStatus, out: text.out, err: text.err)
     }
 
@@ -1537,12 +1552,23 @@ private final class AIP2ProcessHandle: @unchecked Sendable {
 private func aiP2RunProcess(_ executable: URL, _ arguments: [String], _ environment: [String: String],
                             timeout: TimeInterval = 25) -> AIP2ProcessRun? {
     let handle = AIP2ProcessHandle(executable: executable, arguments: arguments, environment: environment)
+    aiP2ProcessProblems.set(out: "", err: "")
     do {
         try handle.start()
     } catch {
+        aiP2ProcessProblems.set(out: "进程起不来（\(error)）", err: "")
         return nil
     }
-    return handle.collect(timeout: timeout)
+    let run = handle.collect(timeout: timeout)
+    if run == nil { aiP2ProcessProblems.set(out: handle.problem ?? "原因不明", err: "") }
+    return run
+}
+
+/// 上一次 aiP2RunProcess 为什么拿不到结果。放在带锁的盒子里，不设全局可变变量。
+private let aiP2ProcessProblems = AIP2ProcessBox()
+
+private func aiP2ProcessProblem() -> String {
+    aiP2ProcessProblems.value?.out ?? "no answer"
 }
 
 /// 按进程号收掉一个不是自己子进程的 CLI（自启的守护进程）。
@@ -1578,7 +1604,7 @@ func aiP2ProcessDaemonTests() {
     // 没有无头宿主：sim start 自己拉起一个，结果里带上它的进程号
     let firstRun = cli(["sim", "start", "--sim", "embedded"])
     guard let first = firstRun, first.code == 0 else {
-        check(false, "sim start succeeds with no host running (\(firstRun?.err ?? "no answer"))")
+        check(false, "sim start succeeds with no host running (\(firstRun?.err ?? aiP2ProcessProblem()))")
         return
     }
     let daemon = first.first["result"]["daemon"]
@@ -1658,11 +1684,17 @@ func aiP2ProcessKillTests() {
     func cli(_ arguments: [String], timeout: TimeInterval = 20) -> AIP2ProcessRun? {
         aiP2RunProcess(executable, arguments, rig.environment, timeout: timeout)
     }
-    func snapshot() -> AIJSON { cli(["status"], timeout: 10)?.snapshot ?? [:] }
+    check(aiP2Wait(timeout: 8) { cli(["status"], timeout: 10)?.code == 0 }, "the daemon answers")
+    // 之后轮询状态直接连守护进程。量「多久失能」时不能把起一个 CLI 进程的时间算进去：
+    // Windows runner 上起一个进程要一秒上下，那样量出来的多半是测量自己的开销
+    let probe = rig.client()
+    defer { probe.close() }
+    check(probe.isConnected && aiP2Wait(timeout: 8) { aiP2Snapshot(probe)["control"].objectValue != nil },
+          "the test program talks to the daemon directly")
+    func snapshot() -> AIJSON { aiP2Snapshot(probe) }
     func waitEnabled() -> Bool {
         aiP2Wait(timeout: 8) { snapshot()["control"]["enabled"].boolValue == true }
     }
-    check(aiP2Wait(timeout: 8) { cli(["status"], timeout: 10)?.code == 0 }, "the daemon answers")
     check(cli(["sim", "start", "--sim", "embedded"])?.code == 0, "a simulator is attached in the daemon")
     check(snapshot()["robot"]["connected"].boolValue == true, "its link is up")
 
@@ -1684,12 +1716,20 @@ func aiP2ProcessKillTests() {
             continue
         }
         victim.hardKill()
+        check(aiP2Wait(timeout: 3) { !victim.isRunning }, "the killed process is gone")
         let disabled = aiP2WaitForEnd(timeout: 3) { snapshot()["control"]["enabled"].boolValue == true }
+        // 机器人要等失能包到了才回报已失能（一个控制周期内）：先量失能延迟，再等它回报，然后才读这一份
+        let reported = aiP2WaitForEnd(timeout: 2) { snapshot()["robot"]["enabledReported"].boolValue == true }
         let after = snapshot()
-        check(disabled.map { $0 < 1.5 } == true && after["control"]["runStepActive"].boolValue == false
+        check(disabled.map { $0 < 1.5 } == true && reported != nil
+              && after["control"]["runStepActive"].boolValue == false
               && after["control"]["virtualInput"]["neutral"].boolValue == true
               && after["robot"]["enabledReported"].boolValue == false,
-              "kill -9 during a run: the robot is disabled and the input zeroed (\(disabled.map { "\($0)s" } ?? "still enabled"))")
+              "kill -9 during a run: the robot is disabled and the input zeroed "
+              + "(disabled after \(disabled.map { "\($0)s" } ?? "never"), "
+              + "reported after \(reported.map { "\($0)s" } ?? "never"); "
+              + "runStepActive \(after["control"]["runStepActive"]), neutral \(after["control"]["virtualInput"]["neutral"]), "
+              + "enabledReported \(after["robot"]["enabledReported"]))")
         check(after["lastEnd"]["code"].stringValue == "TIMEOUT_AUTO_DISABLED" && after["lastEnd"]["reason"].stringValue == "session_ended",
               "recorded as session_ended (\(after["lastEnd"]))")
         _ = victim.collect(timeout: 3)

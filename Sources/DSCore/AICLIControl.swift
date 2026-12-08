@@ -381,6 +381,10 @@ extension AICLI {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = logHandle ?? FileHandle.nullDevice
+        #if os(Windows)
+        // 守护进程不许带走这个 CLI 的标准句柄：否则接住本进程输出的调用方要等守护进程退出才读得完
+        AIHeadlessProcess.makeStandardHandlesNonInheritable()
+        #endif
         do {
             try process.run()
         } catch {
