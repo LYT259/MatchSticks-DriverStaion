@@ -228,12 +228,11 @@ final class AIP2Keeper: @unchecked Sendable {
         let halted = self.halted
         let log = self.log
         thread = Thread {
-            var waited: TimeInterval = 0
+            var nextRenewal = aiP2Now() + interval
             while !halted.isRaised {
                 Thread.sleep(forTimeInterval: 0.02)
-                waited += 0.02
-                guard waited >= interval else { continue }
-                waited = 0
+                guard aiP2Now() >= nextRenewal else { continue }
+                nextRenewal = aiP2Now() + interval
                 do {
                     _ = try client.call("lease.renew", params: ["leaseId": .int(leaseID)])
                     log.noteRenewal()
@@ -712,8 +711,13 @@ func aiP2PolicyTests() {
     _ = aiP2Call(reader, "sim.start", [:])
     check(closed.host.plane.isAttached, "a simulator can still be attached for reading")
     // 读的断言放在控制拒绝之前：每一次策略拒绝都记进熔断器的窗口，攒够六次连读也会被冷却期挡住
-    check((aiP2Call(reader, "nt.get", aiP2Params(["topic": "/Tuning/kP"]))["sample"])["value"]["value"].doubleValue == 1,
-          "reading NetworkTables still works")
+    // sim.start 返回时 NT4 初始公告可能还在路上，等它落地再断言
+    var readKP: AIJSON = [:]
+    let readOK = aiP2Wait {
+        readKP = aiP2Call(reader, "nt.get", aiP2Params(["topic": "/Tuning/kP"]))["sample"]
+        return readKP["value"]["value"].doubleValue == 1
+    }
+    check(readOK, "reading NetworkTables still works (\(readKP))")
     // 每条拒绝只求一次：断言消息里再求一次就多记一次熔断
     let readOnlyRefusals: [(String, AIDenial?)] = [
         ("enable", aiP2Refusal(reader, "enable", aiP2Params(["duration": .double(1)]))),
@@ -780,7 +784,7 @@ func aiP2PolicyTests() {
     check(aiP2Is(aiP2Refusal(runner, "practice.start", aiP2Params(["teleop": .double(300)])), .exceededLimit,
                  "enable_duration_exceeds_limit"), "a sequence longer than the enable limit is refused up front")
     let started = aiP2Call(runner, "practice.start", aiP2Params(["countdown": .double(0), "auto": .double(1), "teleop": .double(1)]))["status"]
-    let practiceKeeper = AIP2Keeper(client: runner, leaseID: started["lease"]["id"].intValue ?? 0)
+    let practiceKeeper = AIP2Keeper(client: runner, leaseID: started["lease"]["id"].intValue ?? 0, every: 0.15)
     check(started["control"]["practiceActive"].boolValue == true && started["practice"]["phase"].stringValue?.isEmpty == false,
           "practice.start begins the sequence under one lease (\(started["practice"]))")
     let sawAutonomous = aiP2Wait { aiP2Snapshot(watcher)["control"]["mode"].stringValue == "autonomous" && practiceRobot.isEnabledNow }

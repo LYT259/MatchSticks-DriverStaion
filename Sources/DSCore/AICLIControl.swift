@@ -360,9 +360,15 @@ extension AICLI {
               daemonExecutableNames.contains(URL(fileURLWithPath: executable).lastPathComponent) else {
             return .failure(Failure(code: .unavailable, message: "daemon_executable_unknown"))
         }
+        #if os(Windows)
+        let spawned = AIHeadlessProcess.spawnDetachedDaemon(executable: executable)
+        guard spawned.error == 0 else {
+            return .failure(Failure(code: .unavailable, message: "daemon_spawn_failed", detail: "win32_error_\(spawned.error)"))
+        }
+        return .success((spawned.pid, nil))
+        #else
         var logPath: String?
         var logHandle: FileHandle?
-        #if !os(Windows)
         let logURL = URL(fileURLWithPath: AILocalEndpoint.headless(environment: context.environment).directory)
             .appendingPathComponent("ai-cli-headless.log")
         if FileManager.default.fileExists(atPath: logURL.path)
@@ -373,7 +379,6 @@ extension AICLI {
                 logPath = logURL.path
             }
         }
-        #endif
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = ["daemon"]
@@ -381,10 +386,6 @@ extension AICLI {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = logHandle ?? FileHandle.nullDevice
-        #if os(Windows)
-        // 守护进程不许带走这个 CLI 的标准句柄：否则接住本进程输出的调用方要等守护进程退出才读得完
-        AIHeadlessProcess.makeStandardHandlesNonInheritable()
-        #endif
         do {
             try process.run()
         } catch {
@@ -393,6 +394,7 @@ extension AICLI {
         // 父进程这一份写端用完就关：日志句柄归 daemon 自己
         try? logHandle?.close()
         return .success((process.processIdentifier, logPath))
+        #endif
     }
 
     /// 等无头宿主把端点绑好。

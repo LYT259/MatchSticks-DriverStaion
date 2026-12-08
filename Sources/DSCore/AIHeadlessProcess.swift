@@ -143,6 +143,30 @@ public enum AIHeadlessProcess {
             _ = SetHandleInformation(handle, DWORD(HANDLE_FLAG_INHERIT), 0)
         }
     }
+
+    /// Windows 上拉起脱离终端的守护进程。
+    ///
+    /// 不经 Foundation.Process：swift-corelibs-foundation 在 Windows 上总是以 bInheritHandles=TRUE 调 CreateProcessW，
+    /// 会把调用方用来监控本进程退出的内部 taskSocketPair 句柄一并交给守护进程；结果本进程退出（甚至被 TerminateProcess）后，
+    /// 调用方的 Process.isRunning 仍一直为真直到守护进程退出。直接调 CreateProcessW 且 bInheritHandles=false，
+    /// 守护进程不继承任何句柄，只沿用当前环境变量块。
+    public static func spawnDetachedDaemon(executable: String) -> (pid: Int32, error: UInt32) {
+        var startup = STARTUPINFOW()
+        startup.cb = DWORD(MemoryLayout<STARTUPINFOW>.size)
+        var info = PROCESS_INFORMATION()
+        // DETACHED_PROCESS (0x00000008) | CREATE_NEW_PROCESS_GROUP (0x00000200)，值按 WinBase.h
+        let creationFlags: DWORD = 0x0000_0008 | 0x0000_0200
+        var commandLine: [WCHAR] = Array("\"\(executable)\" daemon".utf16) + [0]
+        let created = executable.withCString(encodedAs: UTF16.self) { app in
+            commandLine.withUnsafeMutableBufferPointer { cmd in
+                CreateProcessW(app, cmd.baseAddress, nil, nil, false, creationFlags, nil, nil, &startup, &info)
+            }
+        }
+        guard created else { return (0, GetLastError()) }
+        if let thread = info.hThread { _ = CloseHandle(thread) }
+        if let process = info.hProcess { _ = CloseHandle(process) }
+        return (Int32(bitPattern: info.dwProcessId), 0)
+    }
     #endif
 
     /// 与当前可执行文件同目录的外部仿真器（MatchSticksDriverStaionSim）。没有就返回 nil。
