@@ -404,20 +404,56 @@ private func nt4OpenDescriptorCount() -> Int {
     return count
 }
 
-/// 把描述符软上限压到「当前已用」：此后任何新描述符都拿不到（accept 报 EMFILE）。
-/// 返回恢复函数；这个环境不允许降上限时返回 nil。
+/// 当前打开着的描述符里最大的编号；一个也没有时返回 nil
+private func nt4HighestOpenDescriptor() -> Int? {
+    var limit = rlimit()
+    let known = nt4DescriptorLimit(&limit)
+    let cap = known ? max(Int(min(limit.rlim_cur, rlim_t(8192))), 256) : 1024
+    return (0..<cap).reversed().first { fcntl(Int32($0), F_GETFD) >= 0 }
+}
+
+/// 等到条件成立；超时返回 false。
+private func nt4Wait(_ timeout: TimeInterval, until condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if condition() { return true }
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    return condition()
+}
+
+/// 把描述符软上限压到「最大的已用编号 + 1」，再把这之下空着的号一个个占住，直到新描述符拿不到（accept 报 EMFILE）。
+/// 上限限的是新分配出去的编号，不是个数：进程继承了不连续的低位描述符时（比如开着 0、1、2、7），只按已用个数压，
+/// 中间的空号还分得出去，accept 照常成功（#188）。占住的号由恢复函数逐个关掉，再放回原来的上限。
+/// 这个环境不允许降上限，或者占号时出了别的错时返回 nil。
 private func nt4SqueezeDescriptors() -> (() -> Void)? {
     var limit = rlimit()
     guard nt4DescriptorLimit(&limit) else { return nil }
     let original = limit
-    let used = nt4OpenDescriptorCount()
-    guard used > 0, limit.rlim_cur > rlim_t(used) else { return nil }
-    limit.rlim_cur = rlim_t(used)
+    guard let highest = nt4HighestOpenDescriptor(), limit.rlim_cur > rlim_t(highest + 1) else { return nil }
+    limit.rlim_cur = rlim_t(highest + 1)
     guard nt4SetDescriptorLimit(&limit) else { return nil }
-    return {
+    let giveBack = { (fillers: [Int32]) in
+        for fd in fillers.reversed() { SocketCompat.closeSocket(fd) }
         var restored = original
         _ = nt4SetDescriptorLimit(&restored)
     }
+    // 0 到 highest 之间最多也就空着 highest + 1 个号，再多一次拿不到的：那一次必须是因为 EMFILE，别的原因说明布景不成立
+    var fillers: [Int32] = []
+    for _ in 0...highest + 1 {
+        let fd = SocketCompat.tcpSocket()
+        if fd >= 0 {
+            fillers.append(fd)
+            continue
+        }
+        guard errno == EMFILE else {
+            giveBack(fillers)
+            return nil
+        }
+        return { giveBack(fillers) }
+    }
+    giveBack(fillers)
+    return nil
 }
 #endif
 
@@ -436,6 +472,10 @@ func nt4DescriptorOwnershipTests() {
     }
     let starvedClient = SocketCompat.tcpSocket()
     check(starvedClient >= 0, "NT4 accept-failure fixture creates its client socket")
+    func starvedLogLines() -> [String] {
+        starvedLogLock.lock(); defer { starvedLogLock.unlock() }
+        return starvedLogs
+    }
     let descriptorsBeforeSqueeze = nt4OpenDescriptorCount()
     if let restore = nt4SqueezeDescriptors() {
         // 挤压之后确实一个描述符也拿不到了，后面才谈得上让 accept 报 EMFILE。
@@ -448,11 +488,13 @@ func nt4DescriptorOwnershipTests() {
               "NT4 accept-failure fixture leaves no descriptor free (a fresh socket returned \(probe), errno \(probeErrno))")
         check(SocketCompat.connectSocket(starvedClient, &starvedTarget) == 0,
               "NT4 accept-failure fixture reaches the listener while no descriptor is free")
-        Thread.sleep(forTimeInterval: 0.5)
+        // 监听线程记这条日志与这里的读取是并发的：读也上锁，并且有界地等它出现，不靠固定的睡眠
+        let failureReported = nt4Wait(3) {
+            starvedLogLines().contains { $0.contains("NT4") && $0.contains("errno") }
+        }
+        check(failureReported, "NT4 listener reports the accept failure instead of tearing itself down (logs: \(starvedLogLines()))")
         check(starvedServer.isRunning && starvedServer.listeningEndpoint != nil,
               "NT4 listener keeps running while accept fails for lack of descriptors")
-        check(starvedLogs.contains { $0.contains("NT4") && $0.contains("errno") },
-              "NT4 listener reports the accept failure instead of tearing itself down")
         restore()
         check(nt4OpenDescriptorCount() == descriptorsBeforeSqueeze,
               "NT4 accept-failure fixture gives back every descriptor it took (\(nt4OpenDescriptorCount()) open, were \(descriptorsBeforeSqueeze))")
