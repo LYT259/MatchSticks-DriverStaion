@@ -1092,8 +1092,11 @@ private func roomBridgeCommandTests() {
     check(!reply.ok && reply.code == "invalidName", "超过 32 字节的显示名：invalidName（实际 \(reply.code ?? "nil")）")
     reply = roomCall(bridge, "host_create", ["hostName": 5])
     check(!reply.ok && reply.code == "invalidName", "显示名不是字符串：invalidName（实际 \(reply.code ?? "nil")）")
+    // 支持按名字绑网卡的平台：不存在的名字是 unknownInterface；不支持的平台（Windows）上任何名字都是 interfaceUnsupported
+    let missingInterface = SocketCompat.supportsInterfaceBinding ? "unknownInterface" : "interfaceUnsupported"
     reply = roomCall(bridge, "host_create", ["hostName": "Red 1", "interface": "no-such-interface-xyz"])
-    check(!reply.ok && reply.code == "unknownInterface", "不存在的网卡：unknownInterface（实际 \(reply.code ?? "nil")）")
+    check(!reply.ok && reply.code == missingInterface,
+          "不存在的网卡：\(missingInterface)（实际 \(reply.code ?? "nil")）")
     check(role(bridge) == "none", "建房失败后不在任何房间里")
 
     reply = roomCall(bridge, "discovery_start", ["roomCode": "4200"])
