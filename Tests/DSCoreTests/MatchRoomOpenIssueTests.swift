@@ -1,5 +1,12 @@
 import Foundation
+// #187 的用例要直接调传输层的计数函数（internal）：那一拍的窗口很短，黑盒抓不住。其余用例照旧只用公开接口。
+// 只在调试构建里用 @testable：release 构建里 DSCore 不带 -enable-testing，@testable 会让 scripts/build-app.sh 的
+// universal release 构建（连 DSCoreTests 一起编）编不过。所有测试入口都是调试构建。
+#if DEBUG
+@testable import DSCore
+#else
 import DSCore
+#endif
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -744,6 +751,35 @@ private func roomIssueDroppedLinkStaysCountedTests() {
         check(!member.isRunning && member.resources.isIdle,
               "#169: once stop() has taken the link down and the socket has been handed back, nothing is counted (\(member.resources))")
     }
+
+    // ③ #187 同一个句柄同时挂在名单与待释放名单上，只数一次。
+    // 出站队列溢出时写线程先进 finishWriting，把句柄记进待释放名单；调用方解锁之后才走 retireConnection，把连接从名单里
+    // 摘掉。这一拍里 resources 把它数了两遍。真实的窗口在 macOS / Linux 上只有几十微秒，测试又拿不到连接的句柄对象，
+    // 黑盒抓不住，所以直接对着计数函数摆出这个状态。
+    #if DEBUG
+    func freshSocket() -> MatchRoomSocketOwner {
+        let owner = MatchRoomSocketOwner(SocketCompat.tcpSocket())
+        check(owner.isReleased == false && owner.isRetired == false, "precondition: a fresh socket is open")
+        return owner
+    }
+    let shared = freshSocket()
+    check(MatchRoomSocketOwner.openSocketCount(listed: [shared], retiring: [shared], listening: nil) == 1,
+          "#187: a handle that is both a listed connection and retiring is counted once")
+    check(MatchRoomSocketOwner.openSocketCount(listed: [shared], retiring: [shared], listening: shared) == 1,
+          "#187: the same when it is also the listener")
+    let other = freshSocket()
+    check(MatchRoomSocketOwner.openSocketCount(listed: [shared], retiring: [other], listening: nil) == 2,
+          "two different handles are counted twice")
+    let handedBack = freshSocket()
+    handedBack.retire()
+    check(MatchRoomSocketOwner.openSocketCount(listed: [handedBack], retiring: [handedBack, shared], listening: nil) == 1,
+          "#187: a handle already handed back is not counted")
+    shared.retire()
+    other.retire()
+    #else
+    // release 构建里拿不到 internal 接口（文件头的说明）；这一节只在调试构建里编
+    check(true, "#187: the white-box counting checks are compiled in debug builds only")
+    #endif
 }
 
 // MARK: - #155 房主 stop() 接管排空中的连接；排空到期不看队列

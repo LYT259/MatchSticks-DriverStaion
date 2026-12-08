@@ -81,6 +81,9 @@ public final class CoreBridge: @unchecked Sendable {
     public enum Refusal: String, Sendable {
         case remoteEstop, estopLatched, notConnected, watchdogUnhealthy, globalStopUnavailable
         case practiceActive, enabled, configChanging, modeChanged
+        // 联机房间（ADR-0024）：Ready 之后控制权交给联机时间表；房间里的比赛武装或进行中时同理。
+        // 后三个只用在 Ready 的前置状态上（不在房间里 / 房主失联 / 房间不在大厅）。
+        case roomReady, roomMatchActive, notInRoom, hostLost, notInLobby
     }
 
     public struct JoystickInput: Decodable {
@@ -154,10 +157,24 @@ public final class CoreBridge: @unchecked Sendable {
         public var configLocked = false
         public var lifecycleMonitor = "unknown"
         public var heartbeatAgeMillis: Int?
+        /// 联机房间的完整状态（ADR-0024 第 4 节）。不在任何房间里时也带着：role = none。
+        public var room: RoomStatus?
     }
 
-    private let lock = NSLock()
+    let lock = NSLock()
     private let client: DSClient
+    /// 联机房间（ADR-0024）：网络与会话层。使能与否的裁决不在它那里，在本类的 room*Locked 方法里。
+    let room: MatchRoomBridge
+    // 本机联机局次的控制状态（ADR-0024 第 3 节），全部归 lock 保护。
+    var roomRun = RoomRunState()
+    /// 操作员的 Ready 意图仍在。联机开赛只在这份同意存续期间才会让本机使能。
+    var roomConsent = false
+    /// 每收回一次同意加一。Ready 命令发出去的路上若发生过停机（这个数变了），那份 Ready 不算成立。
+    var roomConsentGeneration: UInt64 = 0
+    /// 本机在这间房里处理过的最高局次号：局次号不比它新的开赛一律不理。
+    var roomLastMatchID: UInt32 = 0
+    var roomGateOverrideForTest: Refusal?
+    var roomCommandObserverForTest: ((MatchRoomCommand, MatchRoomSender) -> Void)?
     /// 失能帧补发队列：控制环回调里不能同步 sendDisableNow（同一串行队列），一律在这里异步补发。
     private let safetyQueue = DispatchQueue(label: "matchsticks.driverstaion.bridge-safety", qos: .userInitiated)
     private let now: () -> Date
@@ -190,15 +207,259 @@ public final class CoreBridge: @unchecked Sendable {
         Date(timeIntervalSince1970: Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000)
     }
 
-    public init(client: DSClient = DSClient(), now: @escaping () -> Date = CoreBridge.monotonicNow) {
+    public init(client: DSClient = DSClient(), now: @escaping () -> Date = CoreBridge.monotonicNow,
+                room roomConfiguration: MatchRoomConfiguration = .production) {
         self.client = client
         self.now = now
         heartbeatAt = now()
+        room = MatchRoomBridge(configuration: roomConfiguration)
         client.snapshotProvider = { [weak self] in self?.currentSnapshot ?? DSClient.Snapshot() }
         // 桥接对象已释放时返回「心跳停滞无穷久」：控制环保持冻结（fail-closed）
         client.heartbeatAge = { [weak self] in self?.heartbeatAge() ?? .infinity }
         client.eventHandler = { [weak self] event in self?.handleClientEvent(event) }
         client.tickHook = { [weak self] _, _ in self?.practiceTick() }
+        room.attach(to: self)
+    }
+
+    deinit {
+        // 没有经过 stop() 就被释放（例如宿主直接丢弃桥接对象）：房间的监听与线程照样要收掉。
+        // 桥接对象被收尾任务接住，活到收尾做完为止。
+        room.requestShutdown()
+    }
+
+    // MARK: - 联机房间（ADR-0024）
+
+    /// 房间命令的统一入口（C ABI ds_core_room_call）。返回本次结果的 JSON：{ok, code, detail, room, …}。
+    public func roomCall(_ operation: String, jsonArguments: String) -> String {
+        room.perform(operation, jsonArguments: jsonArguments)
+    }
+
+    /// 房间的完整状态 JSON（与 poll JSON 里的 room 字段同一份）。
+    public func roomStatusJSON() -> String {
+        roomCall(MatchRoomBridge.Operation.status, jsonArguments: "{}")
+    }
+
+    /// 测试钩子：把一段房间输出直接交给桥接层，等价于传输层 onOutput 交来的那一段。
+    public func handleRoomOutputsForTest(_ outputs: [MatchRoomOutput]) {
+        room.handle(outputs, from: nil)
+    }
+
+    /// 测试钩子：替代本地安全门的判定（nil = 用真实门禁）。用来模拟「Ready 之后、起跑之前」门禁失效的竞态。
+    public func setRoomGateOverrideForTest(_ refusal: Refusal?) {
+        lock.lock(); roomGateOverrideForTest = refusal; lock.unlock()
+    }
+
+    /// 测试钩子：观测房主收到的每一条房间命令（在裁决之后，后台线程）。
+    public func setRoomCommandObserverForTest(_ observer: ((MatchRoomCommand, MatchRoomSender) -> Void)?) {
+        lock.lock(); roomCommandObserverForTest = observer; lock.unlock()
+    }
+
+    /// 测试钩子：立起操作员的 Ready 同意（尚未被房主确认），等价于「本机对照着还是大厅的快照发出了 Ready」。
+    /// 用来复现开赛之后才到房主的那条 Ready。它不经过安全门，也不让任何东西使能——使能仍然只发生在起跑与 Teleop 那两处。
+    public func raiseRoomConsentForTest() {
+        withRoomLock { room.raiseConsentForTestLocked(self) }
+    }
+
+    // MARK: - 联机房间：本机局次的裁决（ADR-0024 第 3 节，全部锁内）
+    //
+    // 房间协议里没有使能。房间输出到了这里只是「请求」：每到一个会让本机使能的推进点（统一开赛、Teleop 再使能），
+    // 都重新过本地 SafetyGate；操作员的 Ready 同意只在按下之后、到起跑那一刻为止有效。
+    // 这里没有任何房间网络操作——传输层的方法会阻塞，一律由 MatchRoomBridge 在锁外调用。
+
+    /// 取桥接锁执行一段房间代码（MatchRoomBridge 读写会话与状态用）。
+    func withRoomLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    /// 房间输出的唯一入口（传输层回调线程与测试钩子共用）：锁内逐条裁决，之后照常发布控制状态、锁外补发失能帧。
+    func withRoomControl(_ body: (CoreBridge) -> Void) {
+        lock.lock()
+        body(self)
+        publishControlLocked()
+        let disable = pendingDisable; pendingDisable = nil
+        lock.unlock()
+        flushDisable(disable)
+    }
+
+    /// 新进入一间房（建房 / 入房）：局次记录从头数，不带上一间房的任何东西。
+    func roomResetLocked() {
+        roomRun.reset()
+        roomLastMatchID = 0
+        roomConsent = false
+    }
+
+    /// 房间里的比赛武装或进行中（房主权威快照说了算）。本机参不参赛都一样：这一局期间本机运行态被联机赛占着。
+    func roomMatchActiveLocked() -> Bool {
+        room.roomMatchActiveLocked()
+    }
+
+    /// Ready 的门禁（锁内）。先看房间本身的状态，再过与手动使能同一张真值表的本地安全门。
+    func roomReadyRefusalLocked() -> Refusal? {
+        if let blocked = room.readyBlockedLocked() { return blocked }
+        // 已经同意时再按一次 Ready 是空操作，不算被自己的同意挡住；比起新的一局，房间里的比赛优先
+        if roomRun.locksControl || roomMatchActiveLocked() { return .roomMatchActive }
+        if snapshot.control.enabled { return .enabled }
+        if sequencer.phase.isActive { return .practiceActive }
+        if let override = roomGateOverrideForTest { return override }
+        return enableRefusalLocked()
+    }
+
+    /// 联机起跑与 Teleop 再使能的本地安全门（锁内）：已使能、单机 Practice 进行中，或 SafetyGate 的任何一项不放行。
+    func roomGateLocked() -> Refusal? {
+        if snapshot.control.enabled { return .enabled }
+        if sequencer.phase.isActive { return .practiceActive }
+        if let override = roomGateOverrideForTest { return override }
+        return enableRefusalLocked()
+    }
+
+    /// 采纳同步开赛（锁内）。只在操作员的 Ready 同意存续、局次号比本机处理过的都新、且本机不在别的局次里时成立。
+    /// 武装不使能：门禁留到统一开赛那一刻再过。
+    func roomNoteMatchArmedLocked(id: MatchRoomMatchID, startAt: TimeInterval, schedule: MatchRoomSchedule,
+                                  station: AllianceStation) {
+        guard roomConsent else {
+            appendLog("Room arming ignored: no Ready consent")
+            return
+        }
+        guard id.rawValue > roomLastMatchID else {
+            appendLog("Room arming ignored: stale match \(id.rawValue)")
+            return
+        }
+        let free = roomRun.step == .idle || roomRun.step == .finished || (roomRun.step == .aborted && roomRun.roomMatchOver)
+        guard free else {
+            appendLog("Room arming ignored: match \(roomRun.matchID ?? 0) still in progress")
+            return
+        }
+        roomLastMatchID = id.rawValue
+        roomRun = RoomRunState()
+        roomRun.step = .armed
+        roomRun.matchID = id.rawValue
+        roomRun.startAt = startAt
+        roomRun.schedule = schedule
+        roomRun.station = station
+        roomRun.roomMatchOver = false
+        appendLog("Room match \(id.rawValue) armed: \(schedule.autoSeconds)/\(schedule.transitionSeconds)/\(schedule.teleopSeconds) s")
+    }
+
+    /// 统一开赛时刻（锁内）：过门禁，以房间分配的站位、Autonomous 起跑。
+    func roomStartLocked(id: MatchRoomMatchID) {
+        guard roomRun.step == .armed, roomRun.matchID == id.rawValue else { return }
+        if let refusal = roomGateLocked() {
+            status.enableRefused = refusal.rawValue
+            roomRun.refusal = refusal.rawValue
+            appendLog("Room start refused: \(refusal.rawValue)")
+            roomStoppedLocked(reason: MatchRoomBridge.Abort.startRefused)
+            return
+        }
+        roomConsent = false
+        snapshot.alliance = roomRun.station
+        snapshot.control.mode = .autonomous
+        snapshot.control.enabled = true
+        status.enableRefused = nil
+        roomRun.step = .running
+        roomRun.roomPhase = .auto
+        appendLog("Room match \(id.rawValue) started as \(roomRun.station)")
+        pushEvent("sound", "matchStart")
+    }
+
+    /// 阶段推进（锁内）。过渡段只失能不中止；Teleop 再使能前重新过门禁；不经起跑直接来的 Auto 不认。
+    func roomNotePhaseChangedLocked(id: MatchRoomMatchID, phase: MatchRoomPhase) {
+        guard roomRun.step == .running, roomRun.matchID == id.rawValue, roomRun.roomPhase != phase else { return }
+        switch phase {
+        case .auto:
+            break
+        case .transition:
+            roomRun.roomPhase = .transition
+            if snapshot.control.enabled {
+                snapshot.control.enabled = false
+                pendingDisable = pendingDisable ?? "room: transition"
+            }
+            appendLog("Room match \(id.rawValue) → transition")
+            pushEvent("sound", "autoEnd")
+        case .teleop:
+            roomEnterTeleopLocked(id: id)
+        }
+    }
+
+    func roomEnterTeleopLocked(id: MatchRoomMatchID) {
+        if let refusal = roomGateLocked() {
+            status.enableRefused = refusal.rawValue
+            roomRun.refusal = refusal.rawValue
+            appendLog("Room teleop refused: \(refusal.rawValue)")
+            roomStoppedLocked(reason: MatchRoomBridge.Abort.teleopRefused)
+            return
+        }
+        roomRun.roomPhase = .teleop
+        snapshot.control.mode = .teleoperated
+        snapshot.control.enabled = true
+        status.enableRefused = nil
+        appendLog("Room match \(id.rawValue) → teleop")
+        pushEvent("sound", "teleopStart")
+    }
+
+    /// 本机错过了统一开赛时刻（房间引擎的判定）：这一局不参加，不补入。
+    func roomNoteStartMissedLocked(id: MatchRoomMatchID) {
+        guard roomRun.step == .armed, roomRun.matchID == id.rawValue else { return }
+        roomStoppedLocked(reason: MatchRoomBridge.Abort.startMissed)
+    }
+
+    /// 本局结束（锁内）：当帧失能、补发失能帧、释放运行态锁。本机已中止的那一局等到这里才放开运行态。
+    func roomNoteMatchEndedLocked(id: MatchRoomMatchID) {
+        guard roomRun.matchID == id.rawValue else { return }
+        switch roomRun.step {
+        case .armed, .running:
+            if snapshot.control.enabled {
+                snapshot.control.enabled = false
+                pendingDisable = pendingDisable ?? "room: match ended"
+            }
+            roomRun.step = .finished
+            roomRun.reason = nil
+            roomRun.refusal = nil
+            roomRun.roomMatchOver = true
+            roomConsent = false
+            appendLog("Room match \(id.rawValue) ended")
+            pushEvent("sound", "matchEnd")
+        case .aborted:
+            roomRun.roomMatchOver = true
+        case .idle, .finished:
+            break
+        }
+    }
+
+    /// 安全停机对联机房间的落点（锁内）：进行中的联机局次作废，Ready 同意收回并向房主撤回。
+    /// 任何停机入口都经过这里——本机停机绝对优先于房间。
+    func roomStoppedLocked(reason code: String) {
+        roomConsentGeneration &+= 1
+        roomAbortLocked(reason: code)
+        if roomConsent {
+            roomConsent = false
+            room.clearConsentLocked()
+        }
+    }
+
+    /// 房间自己要求的安全停机（房主失联、关房、被移出、快照自相矛盾、比赛中途离房）：当帧失能并补发失能帧。
+    func roomSafetyStopLocked(_ code: String) {
+        stopForSafetyLocked(reason: "room: \(code)")
+    }
+
+    /// 本机联机局次作废（锁内）：此后它不再产生任何使能请求。房间里那一局还没结束的，运行态锁留到它结束。
+    func roomAbortLocked(reason code: String) {
+        guard roomRun.isActive else { return }
+        roomRun.step = .aborted
+        roomRun.reason = code
+        roomRun.roomMatchOver = false
+        room.noteStopLocked(reason: code)
+    }
+
+    /// 房主失联 / 房间结束：房间状态无从确认，同意作废，本机局次按已结束处理。恢复后不补入进行中的局次。
+    func roomNoteHostLostLocked() {
+        roomConsent = false
+        roomRun.roomMatchOver = true
+    }
+
+    func roomNoteRoomEndedLocked() {
+        roomNoteHostLostLocked()
     }
 
     /// 测试钩子：替代 client.sendDisableNow() 的同步观测点（生产路径为 nil）。
@@ -271,11 +532,11 @@ public final class CoreBridge: @unchecked Sendable {
                 snapshot.alliance = requestedAlliance
             }
         }
-        // 切模式：Practice 中拒绝（原生 setMode）；已使能则先失能再切（ADR-0015）
+        // 切模式：Practice 或联机赛进行中拒绝（原生 setMode）；已使能则先失能再切（ADR-0015）
         var modeChanged = false
         if requestedMode != snapshot.control.mode {
-            if sequencer.phase.isActive {
-                appendLog("Mode change refused: Practice in progress")
+            if sequencer.phase.isActive || roomRun.locksControl || roomMatchActiveLocked() {
+                appendLog("Mode change refused: Practice or room match in progress")
                 lockRefused = true
             } else {
                 if snapshot.control.enabled {
@@ -342,12 +603,16 @@ public final class CoreBridge: @unchecked Sendable {
     public func triggerAutonomousStop() {
         lock.lock()
         let wasActive = snapshot.control.enabled || sequencer.phase.isActive
+        var inAutonomous = false
         if sequencer.phase.isActive {
             snapshot.control.enabled = false
             abortPracticeLocked(audible: true)
         } else if snapshot.control.enabled && snapshot.control.mode == .autonomous {
             snapshot.control.enabled = false
+            // 联机赛的 Auto 段同样是「已使能的 Autonomous」：本机联机局次随之作废，之后的 Teleop 不再使能
+            inAutonomous = roomRun.step == .running
         }
+        if inAutonomous { roomStoppedLocked(reason: MatchRoomBridge.Abort.autonomousStop) }
         if wasActive { pendingDisable = pendingDisable ?? "a-stop" }
         publishControlLocked()
         let disable = pendingDisable; pendingDisable = nil
@@ -480,6 +745,9 @@ public final class CoreBridge: @unchecked Sendable {
         snapshot.joystickDescriptors = (0..<Self.wireJoystickSlotCount).map { Self.emptyDescriptor(index: $0) }
         connectedJoystickCount = 0
         stopForSafetyLocked(reason: "lifecycle: \(reason.name)")
+        // 退出 / 关窗：房间的监听与连接随后收掉（排在后台，不在这个调用栈上等后台线程）。
+        // 睡眠 / 锁屏 / 切用户 / 熄屏只收回 Ready、作废本机局次，人还在房间里。
+        if reason == .appQuit || reason == .windowClosed { room.noteCloseLocked() }
         publishControlLocked()
         let disable = pendingDisable; pendingDisable = nil
         lock.unlock()
@@ -653,7 +921,7 @@ public final class CoreBridge: @unchecked Sendable {
         }
     }
 
-    private func pushEvent(_ kind: String, _ value: String) {
+    func pushEvent(_ kind: String, _ value: String) {
         eventSeq &+= 1
         eventRing.append(Status.Event(seq: eventSeq, kind: kind, value: value))
         if eventRing.count > eventLimit { eventRing.removeFirst(eventRing.count - eventLimit) }
@@ -667,8 +935,10 @@ public final class CoreBridge: @unchecked Sendable {
 
     // MARK: - 门禁与锁（全部锁内）
 
+    /// 运行态配置锁：机器人使能、Practice 进行中，或联机赛占着本机运行态（ADR-0024）时拒绝（返回 false），
+    /// 不依赖前端禁用按钮。
     private func runtimeLockedLocked() -> Bool {
-        snapshot.control.enabled || sequencer.phase.isActive
+        snapshot.control.enabled || sequencer.phase.isActive || roomRun.locksControl || roomMatchActiveLocked()
     }
 
     /// 全局停机门禁的唯一豁免：显式开启的回环探针会话 + 手动 IP 与已连接对端都是回环地址。
@@ -706,15 +976,29 @@ public final class CoreBridge: @unchecked Sendable {
         return nil
     }
 
-    /// 开始 Practice 的门禁（原生 practiceStartRefusal）：Practice 进行中 / 已使能 / 此刻使能门禁不放行。
+    /// 开始 Practice 的门禁（原生 practiceStartRefusal）：Practice 进行中 / 已使能 / 联机赛占着本机 / 此刻使能门禁不放行。
     private func practiceStartRefusalLocked() -> Refusal? {
         if sequencer.phase.isActive { return .practiceActive }
         if snapshot.control.enabled { return .enabled }
+        if let occupied = roomOccupiesControlLocked() { return occupied }
         return enableRefusalLocked()
     }
 
+    /// 手动使能的门禁（锁内）。联机房间优先：Ready 之后控制权交给联机时间表；房间里的比赛武装或进行中
+    /// （本机参不参赛都一样）手动使能一律不放行。其余与 SafetyGate.evaluateEnable 同真值表。
+    private func manualEnableRefusalLocked() -> Refusal? {
+        if let occupied = roomOccupiesControlLocked() { return occupied }
+        return enableRefusalLocked()
+    }
+
+    private func roomOccupiesControlLocked() -> Refusal? {
+        if roomRun.locksControl || roomMatchActiveLocked() { return .roomMatchActive }
+        if roomConsent { return .roomReady }
+        return nil
+    }
+
     private func requestEnableLocked() {
-        if let refusal = enableRefusalLocked() {
+        if let refusal = manualEnableRefusalLocked() {
             status.enableRefused = refusal.rawValue
             appendLog("Enable refused: \(refusal.rawValue)")
             return
@@ -724,19 +1008,24 @@ public final class CoreBridge: @unchecked Sendable {
     }
 
     /// 操作员失能（原生 setEnabled(false, .operatorAction)）：已使能则失能并补发失能帧；
-    /// Practice 延迟阶段（未使能）同样中止计时器。空闲时是空操作。
+    /// Practice 延迟阶段（未使能）同样中止计时器。联机赛武装之后（还没使能）同样作废本机局次。
+    /// 空闲时是空操作。
     private func requestOperatorDisableLocked() {
-        guard snapshot.control.enabled || sequencer.phase.isActive else { return }
+        let inRoomMatch = roomRun.isActive
+        guard snapshot.control.enabled || sequencer.phase.isActive || inRoomMatch else { return }
         snapshot.control.enabled = false
         if abortPracticeLocked(audible: false) { appendLog("Practice aborted by operator") }
+        // 本机停机绝对优先：联机局次当场作废，此后的阶段事件不再使能；房间网络不在这条路上
+        if inRoomMatch { roomStoppedLocked(reason: MatchRoomBridge.Abort.localDisable) }
         pendingDisable = pendingDisable ?? "operator"
     }
 
     /// 安全停机：落下失能位、静默中止 Practice（原生 cancelPracticeForSafetyStop 不放中止音效）、
-    /// 登记一次失能帧补发。调用方必须在锁外 flushDisable。
+    /// 作废本机联机局次并收回 Ready、登记一次失能帧补发。调用方必须在锁外 flushDisable。
     private func stopForSafetyLocked(reason: String) {
         snapshot.control.enabled = false
         if abortPracticeLocked(audible: false) { appendLog("Practice aborted: \(reason)") }
+        roomStoppedLocked(reason: MatchRoomBridge.Abort.forStop(reason))
         pendingDisable = pendingDisable ?? reason
     }
 
@@ -797,6 +1086,8 @@ public final class CoreBridge: @unchecked Sendable {
     /// 锁外补发失能帧。生产路径经 safetyQueue 异步（控制环回调里同步 queue.sync 会死锁）；
     /// 测试可注入 disableSenderForTest 同步观测。
     private func flushDisable(_ reason: String?) {
+        // 房间侧的挂起事项（收尾、撤回 Ready、回收空闲链路）与失能帧一样排到锁外、后台去做
+        room.drainPending()
         guard let reason else { return }
         lock.lock()
         let sender = disableSenderForTest
@@ -821,7 +1112,7 @@ public final class CoreBridge: @unchecked Sendable {
         current.stopGateExempt = !current.globalStopReady && stopGateAllowsEnableLocked()
         current.probeSession = probeSessionRequested
         current.configLocked = runtimeLockedLocked() || configChangeInFlight
-        let refusal = enableRefusalLocked()
+        let refusal = manualEnableRefusalLocked()
         current.enableRefusal = refusal?.rawValue
         // 与 SafetyGate.canEnableNow 同语义：已使能时为 false
         current.canEnable = refusal == nil && !snapshot.control.enabled
@@ -835,6 +1126,8 @@ public final class CoreBridge: @unchecked Sendable {
         current.practice.progress = sequencer.phase.isActive && phaseDuration > 0
             ? min(1, max(0, 1 - sequencer.remaining / phaseDuration)) : 0
         current.events = eventRing
+        // 联机房间的完整状态（ADR-0024 第 4 节）：不在任何房间里时也带着（role = none）
+        current.room = room.renderLocked(self)
         let encoder = JSONEncoder()
         guard let data = try? encoder.encode(current), let text = String(data: data, encoding: .utf8) else {
             return "{}"
@@ -917,13 +1210,18 @@ public final class CoreBridge: @unchecked Sendable {
         case .log(let line):
             appendLog(line)
         }
+        // 回环探针豁免失效（对端换成非回环）而本机仍使能或 Practice / 联机赛进行中：处理该事件的同一刻失能并中止
+        if !stopGateAllowsEnableLocked(), snapshot.control.enabled || sequencer.phase.isActive || roomRun.isActive {
+            appendLog("Loopback probe exemption lost while active: disabling")
+            stopForSafetyLocked(reason: "global stop lost")
+        }
         publishControlLocked()
         let disable = pendingDisable; pendingDisable = nil
         lock.unlock()
         flushDisable(disable)
     }
 
-    private func appendLog(_ line: String) {
+    func appendLog(_ line: String) {
         logRing.append(line)
         if logRing.count > logLimit { logRing.removeFirst(logRing.count - logLimit) }
         status.logSeq &+= 1

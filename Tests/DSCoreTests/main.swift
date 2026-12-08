@@ -445,6 +445,8 @@ runAllPhase4Tests()
 runAllOM5PReadinessTests()
 // Tauri 壳安全对等（ADR-0021）：CoreBridge 后端门禁 / 运行态锁 / 停机键 / 生命周期失能 / 看门狗与机器人急停回环
 runAllCoreBridgeSafetyTests()
+// 联机练习房间接入控制宿主（ADR-0024）：Ready 与同步开赛的本地安全门、房间时间线、最坏工况同步失能
+runAllMatchRoomBridgeTests()
 // 三平台移植（Darwin / Linux / Windows 同一套断言：握手 SHA-1、IPv4 纯解析、.strings 解析、设置类型、套接字薄层往返）
 runTest("websocketAcceptKeyVectors", websocketAcceptKeyVectorTests)
 runTest("socketCompatIPv4", socketCompatIPv4Tests)
