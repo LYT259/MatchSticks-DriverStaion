@@ -1253,11 +1253,24 @@ public final class MatchRoomBridge: @unchecked Sendable {
                                                      _ body: (Arguments) -> Outcome) -> Outcome {
         guard let data = jsonArguments.data(using: .utf8) else { return rejected(core, operation, Code.invalidArgument) }
         do {
-            return body(try JSONDecoder().decode(Arguments.self, from: data))
+            return body(try JSONDecoder().decode(ArgumentBody<Arguments>.self, from: data).arguments)
         } catch let error as DecodingError {
             return rejected(core, operation, Self.code(for: error), "\(error)")
         } catch {
             return rejected(core, operation, Code.invalidArgument)
+        }
+    }
+
+    /// 参数体必须先是 JSON 对象，再看字段。空结构体 `NoArguments` 解数组、null、标量都不报错，
+    /// 无参命令光靠它是挡不住非对象参数体的；这里的 keyed container 遇到非对象一律抛错（codingPath 为空，
+    /// 原因码落回 invalidArgument），字段层面的错误仍带着自己的 key。
+    private struct ArgumentBody<Arguments: Decodable>: Decodable {
+        let arguments: Arguments
+        private enum CodingKeys: String, CodingKey { case unused }
+
+        init(from decoder: Decoder) throws {
+            _ = try decoder.container(keyedBy: CodingKeys.self)
+            arguments = try Arguments(from: decoder)
         }
     }
 
