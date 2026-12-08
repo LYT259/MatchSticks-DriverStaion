@@ -15,7 +15,7 @@ func runAICLITests() {
     runTest("aiCLIProcess", aiCLIProcessTests)
 }
 
-private final class AICLISink: @unchecked Sendable {
+final class AICLISink: @unchecked Sendable {
     private let lock = NSLock()
     private var lines: [String] = []
 
@@ -33,7 +33,7 @@ private final class AICLISink: @unchecked Sendable {
 }
 
 /// 一次 CLI 调用：参数、环境变量、两个输出流与退出码。
-private final class AICLIRun {
+final class AICLIRun {
     let arguments: [String]
     let exitCode: Int32
     private let out: AICLISink
@@ -61,7 +61,7 @@ private final class AICLIRun {
 }
 
 /// 没有桌面宿主时的环境：端点指向一个空目录（Windows 上是一个不存在的管道名）。
-private func aiCLIEmptyEnvironment() -> [String: String] {
+func aiCLIEmptyEnvironment() -> [String: String] {
     #if os(Windows)
     return [AILocalEndpoint.pipeEnvironment: "\\\\.\\pipe\\MatchSticks-AI-None-\(UUID().uuidString)"]
     #else
@@ -73,7 +73,7 @@ private func aiCLIEmptyEnvironment() -> [String: String] {
     #endif
 }
 
-private func aiCLIDiscard(_ environment: [String: String]) {
+func aiCLIDiscard(_ environment: [String: String]) {
     #if !os(Windows)
     if let directory = environment[AILocalEndpoint.directoryEnvironment] {
         try? FileManager.default.removeItem(atPath: directory)
@@ -81,12 +81,12 @@ private func aiCLIDiscard(_ environment: [String: String]) {
     #endif
 }
 
-private func aiCLIHasEscape(_ text: String) -> Bool {
+func aiCLIHasEscape(_ text: String) -> Bool {
     text.unicodeScalars.contains { $0.value == 0x1B }
 }
 
 /// 每一次运行都要满足的输出契约。
-private func aiCLIContract(_ run: AICLIRun, _ label: String, stdoutLines: Int? = nil) {
+func aiCLIContract(_ run: AICLIRun, _ label: String, stdoutLines: Int? = nil) {
     let shown = run.arguments.joined(separator: " ")
     if let stdoutLines {
         check(run.outLines.count == stdoutLines, "\(label) [\(shown)]: stdout has \(stdoutLines) line(s) (\(run.outLines.count))")
@@ -108,7 +108,7 @@ private func aiCLIContract(_ run: AICLIRun, _ label: String, stdoutLines: Int? =
           "\(label) [\(shown)]: stderr is diagnostic text only (\(run.errLines))")
 }
 
-private func aiCLIError(_ run: AICLIRun) -> (code: String, message: String, exitCode: Int64)? {
+func aiCLIError(_ run: AICLIRun) -> (code: String, message: String, exitCode: Int64)? {
     guard run.first["ok"].boolValue == false,
           let code = run.first["error"]["code"].stringValue,
           let message = run.first["error"]["message"].stringValue else { return nil }
@@ -116,7 +116,7 @@ private func aiCLIError(_ run: AICLIRun) -> (code: String, message: String, exit
 }
 
 /// 断言一次调用以给定的错误码失败，并且输出满足契约。
-private func aiCLIFailure(_ run: AICLIRun, _ code: AIErrorCode, _ message: String, _ label: String,
+func aiCLIFailure(_ run: AICLIRun, _ code: AIErrorCode, _ message: String, _ label: String,
                           file: StaticString = #file, line: UInt = #line) {
     aiCLIContract(run, label, stdoutLines: 1)
     let shown = run.arguments.joined(separator: " ")
@@ -142,8 +142,8 @@ func aiCLIContractTests() {
     // 不带参数：打印用法，退出码 2
     let bare = AICLIRun([], environment: environment)
     aiCLIFailure(bare, .invalidArgument, "missing_command", "no arguments")
-    check(bare.first["commands"].arrayValue?.count == 9
-          && (bare.first["notAvailable"].stringValue ?? "").contains("no command to enable"),
+    check(bare.first["commands"].arrayValue?.count == 20
+          && (bare.first["notAvailable"].stringValue ?? "").contains("no command to reset the e-stop"),
           "a failed run still prints the usage")
     check(AICLIRun(["schema"], environment: environment).exitCode == 0, "the command word alone is enough")
 
@@ -153,9 +153,11 @@ func aiCLIContractTests() {
     let usage = help.first["result"]
     check(usage["name"].stringValue == AICLI.name, "usage names the tool")
     check(usage["commands"].arrayValue?.compactMap { $0["command"].stringValue }
-          == ["schema", "policy", "status", "watch", "nt list", "nt get <topic>", "nt watch [prefix]", "console tail", "logs export <path>"],
-          "usage lists the nine read-only commands")
-    check(usage["notAvailable"].stringValue?.contains("no command to enable") == true, "usage states what does not exist")
+          == ["schema", "policy", "status", "watch", "nt list", "nt get <topic>", "nt watch [prefix]", "console tail", "logs export <path>",
+              "sim start", "sim stop", "mode set <mode>", "enable", "disable", "input set", "input clear",
+              "nt set <topic> <type> <value>", "practice start", "practice stop", "run-step"],
+          "usage lists the nine read-only commands and then the control commands")
+    check(usage["notAvailable"].stringValue?.contains("no command to reset the e-stop") == true, "usage states what does not exist")
     let statusPurpose = usage["commands"].arrayValue?.compactMap { ($0["command"].stringValue == "status") ? $0["purpose"].stringValue : nil }.first ?? ""
     check(["--count", "--duration-ms", "--interval-ms"].allSatisfy { statusPurpose.contains($0) },
           "usage names every streaming flag that status honours (\(statusPurpose))")
@@ -169,7 +171,8 @@ func aiCLIContractTests() {
     check(version.exitCode == 0 && version.errLines.isEmpty, "--version exits 0 and stays quiet on stderr")
     check(version.first["result"]["name"].stringValue == AICLI.name && version.first["result"]["version"].stringValue == AICLI.version
           && version.first["result"]["protocol"].intValue == AIIPC.protocolVersion
-          && version.first["result"]["ceiling"].stringValue == "read-only", "--version reports the tool and the protocol")
+          && version.first["result"]["ceiling"].stringValue == "sim-only",
+          "--version reports the tool, the protocol and the sim-only ceiling of what it can reach through a host")
 
     // 参数错误都在连宿主之前报出来（没有宿主时拿到的不是 UNAVAILABLE 就说明了这一点）
     let bad: [([String], String, String)] = [
@@ -227,37 +230,50 @@ func aiCLIContractTests() {
           && AIErrorCode.internalError.exitCode == 70, "the codes an AI will see most are stable")
 }
 
-// MARK: 没有控制类命令
+// MARK: 没有解除急停与改策略的命令
 
 func aiCLINoControlTests() {
     // 端点故意给一个不合法的：CLI 要是先去连宿主，拿到的会是 INVALID_ARGUMENT，而不是 METHOD_NOT_FOUND
     // echo 是失败对象里 command 字段应有的样子：命令词，不含选项与选项的值
     let attempts: [(words: [String], echo: String)] = [
-        (["enable"], "enable"), (["disable"], "disable"), (["robot", "enable"], "robot enable"),
+        (["robot", "enable"], "robot enable"),
         (["robot", "disable"], "robot disable"), (["mode", "teleop"], "mode teleop"), (["set-mode", "teleop"], "set-mode teleop"),
         (["mode.set", "teleop"], "mode.set teleop"), (["input", "set", "0", "1"], "input set 0"),
-        (["nt", "set", "/X", "1"], "nt set /X"), (["nt", "publish", "/X", "double"], "nt publish /X"),
+        (["nt", "publish", "/X", "double"], "nt publish /X"),
         (["nt", "write", "/X", "1"], "nt write /X"), (["nt", "subscribe", "/X"], "nt subscribe /X"),
         (["estop", "reset"], "estop reset"), (["reset", "estop"], "reset estop"), (["estop_reset"], "estop_reset"),
         (["estop.reset"], "estop.reset"), (["policy", "set", "fullAccess"], "policy set fullAccess"),
         (["policy", "fullAccess"], "policy fullAccess"), (["policy_set"], "policy_set"),
         (["policy", "level", "fullAccess"], "policy level fullAccess"),
         (["reboot"], "reboot"), (["restart"], "restart"), (["robot", "restart"], "robot restart"),
-        (["robot", "reboot"], "robot reboot"), (["practice", "start"], "practice start"), (["teleop"], "teleop"),
+        (["robot", "reboot"], "robot reboot"), (["teleop"], "teleop"),
         (["autonomous"], "autonomous"), (["auton"], "auton"), (["test"], "test"), (["status", "enable"], "status enable"),
         (["policy", "off"], "policy off"), (["watch", "--count", "2", "enable"], "watch enable"),
-        (["--host", "127.0.0.1", "nt", "set", "/X", "1"], "nt set /X"), (["--host", "127.0.0.1", "enable"], "enable"),
+        (["sim", "reset-estop"], "sim reset-estop"), (["sim", "reboot"], "sim reboot"), (["run", "step"], "run step"),
+        (["robot", "restart-code"], "robot restart-code"), (["robot", "reboot-roborio"], "robot reboot-roborio"),
+        (["estop-reset"], "estop-reset"), (["estop_reset_all"], "estop_reset_all"), (["reset-estop"], "reset-estop"),
     ]
     for attempt in attempts {
         let run = AICLIRun(attempt.words + ["--endpoint", "relative/path"])
         aiCLIFailure(run, .methodNotFound, "unknown_command", "no control command")
         check(run.first["command"].stringValue == attempt.echo,
               "the refusal echoes the command words (\(attempt.words): \(run.first["command"].stringValue ?? ""))")
-        check(run.first["commands"].arrayValue?.contains { $0.stringValue == "enable" } == false,
-              "the refusal lists only read-only commands")
-        check((run.first["error"]["summary"].stringValue ?? "").contains("never includes enable"), "the refusal says why")
+        // 命令表里现在有控制命令，但解除急停与改策略永远不在里面
+        let listed = run.first["commands"].arrayValue?.compactMap { $0.stringValue } ?? []
+        check(!listed.contains { $0.contains("estop") || $0.contains("policy set") } && listed.contains("enable"),
+              "the refusal lists the control commands but nothing that resets the e-stop or changes the policy")
+        check((run.first["error"]["summary"].stringValue ?? "").contains("e-stop reset"), "the refusal says why")
     }
-    check(attempts.count >= 30, "every spelling of a control command was tried (\(attempts.count))")
+    check(attempts.count >= 30, "every spelling of an absent command was tried (\(attempts.count))")
+    // 进了命令表的控制命令不再是不存在：缺参数报用法错，参数齐了才去连宿主（见 AIPhase2ContractTests）
+    for (arguments, message) in [(["enable"], "enable_duration_required"), (["nt", "set", "/X", "1"], "nt_set_usage"),
+                                 (["--host", "127.0.0.1", "nt", "set", "/X", "1"], "direct_write_not_supported"),
+                                 (["--host", "127.0.0.1", "nt", "set", "/X", "double", "1"], "direct_write_not_supported"),
+                                 (["nt", "set", "/X", "double", "1", "--port", "5810"], "direct_write_not_supported"),
+                                 (["--host", "127.0.0.1", "enable"], "enable_duration_required"),
+                                 (["run-step"], "duration_required"), (["mode", "set"], "mode_required")] as [([String], String)] {
+        aiCLIFailure(AICLIRun(arguments), .invalidArgument, message, "a control command that exists now")
+    }
 }
 
 // MARK: 没有桌面宿主
@@ -271,11 +287,11 @@ func aiCLIHeadlessTests() {
     check(schema.exitCode == 0 && schema.errLines.isEmpty, "schema works without a host")
     check(schema.first["result"]["protocol"].intValue == 1 && schema.first["result"]["host"].boolValue == false,
           "schema says no host answered")
-    check(schema.first["result"]["ceiling"].stringValue == "read-only"
+    check(schema.first["result"]["ceiling"].stringValue == "sim-only"
           && schema.first["result"]["methods"].arrayValue?.count == AIIPC.methods.count, "schema reports the ceiling and the methods")
     check(schema.first["result"]["absent"]["methods"].arrayValue?.count == AIPolicy.permanentlyAbsentMethods.count,
           "schema lists the methods that do not exist")
-    check(schema.first["result"]["absent"]["statement"].stringValue?.contains("no method to enable the robot") == true,
+    check(schema.first["result"]["absent"]["statement"].stringValue?.contains("no method to reset the e-stop") == true,
           "schema states it in words")
     let codes = schema.first["result"]["errorCodes"].arrayValue ?? []
     check(codes.count == AIErrorCode.allCases.count
@@ -483,9 +499,13 @@ func aiCLIWithHostTests() {
     }
     aiCLIFailure(onHost(["logs", "export", "--list"]), .unavailable, "log_directory_not_attached", "logs through a host without logs")
 
-    // 控制类命令面对活着的宿主也一样：根本不进宿主
-    for command in [["enable"], ["estop", "reset"], ["policy", "set", "fullAccess"], ["nt", "set", "/X", "1"]] {
-        aiCLIFailure(onHost(command), .methodNotFound, "unknown_command", "no control command with a live host")
+    // 解除急停与改策略面对活着的宿主也一样：根本不进宿主
+    for command in [["estop", "reset"], ["policy", "set", "fullAccess"]] {
+        aiCLIFailure(onHost(command), .methodNotFound, "unknown_command", "no e-stop reset or policy change with a live host")
+    }
+    // 控制类命令进了命令表：这个宿主没有控制后端，把宿主的原因原样带出来
+    for command in [["enable", "--duration", "1"], ["sim", "start"], ["disable"]] {
+        aiCLIFailure(onHost(command), .unavailable, "control_backend_not_attached", "a control command on a host without control")
     }
 
     // 令牌不对：UNAUTHORIZED，不降级成读本地
@@ -604,7 +624,13 @@ func aiCLIDirectNT4Tests() {
     #endif
     aiCLIFailure(AICLIRun(["nt", "list", "--host", "127.0.0.1", "--port", "1", "--timeout-ms", closedPortTimeout]),
                  .notConnected, "connection_refused", "a closed port")
-    aiCLIFailure(AICLIRun(["nt", "set", "/X", "1"] + direct), .methodNotFound, "unknown_command", "no NT4 write command")
+    // 写只经宿主：nt set 带了直连选项在这里就拒，不会去连
+    aiCLIFailure(AICLIRun(["nt", "set", "/X", "1"]), .invalidArgument, "nt_set_usage", "a short NT4 write")
+    // 解析期的拒绝先于用法：缺词也好、词齐也好，带了直连选项就是这个
+    for words in [["/X", "1"], ["/X", "double", "1"]] {
+        aiCLIFailure(AICLIRun(["nt", "set"] + words + direct), .invalidArgument, "direct_write_not_supported",
+                     "an NT4 write never goes straight to a server")
+    }
     aiCLIFailure(AICLIRun(["nt", "get", "relative"] + direct), .invalidArgument, "invalid_topic", "a malformed topic")
     aiCLIFailure(AICLIRun(["nt", "watch", String(repeating: "a", count: 300)] + direct), .invalidArgument, "invalid_prefix",
                  "an absurdly long prefix")
@@ -742,9 +768,10 @@ func aiCLIProcessTests() {
         check(policy.code == 0 && policy.json.first?["result"]["mode"].stringValue == "headless", "the real process reports headless policy")
     }
     if let enabled = run(["enable"], "enable") {
-        check(enabled.code == 2 && enabled.json.first?["error"]["code"].stringValue == "METHOD_NOT_FOUND",
-              "the real process refuses enable with exit code 2")
-        check(enabled.err.hasSuffix("\n") && enabled.err.contains("METHOD_NOT_FOUND")
+        check(enabled.code == 2 && enabled.json.first?["error"]["code"].stringValue == "INVALID_ARGUMENT"
+              && enabled.json.first?["error"]["message"].stringValue == "enable_duration_required",
+              "the real process refuses enable without a duration with exit code 2")
+        check(enabled.err.hasSuffix("\n") && enabled.err.contains("INVALID_ARGUMENT")
               && enabled.err.filter { $0 == "\n" }.count == 1,
               "the real process writes one newline-terminated diagnostic line (\(enabled.err))")
     }

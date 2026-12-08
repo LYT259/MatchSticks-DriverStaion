@@ -466,7 +466,7 @@ func aiIPCHostHandshakeTests() {
             wellFormed += 1
             check(aiDenied(reply, "METHOD_NOT_FOUND", "unknown_method") && reply?["id"].intValue == identifier,
                   "\(name) is METHOD_NOT_FOUND")
-            check(reply?["error"]["statement"].stringValue?.contains("No control method") == true,
+            check(reply?["error"]["statement"].stringValue?.contains("no such method") == true,
                   "\(name): the refusal says why")
             check(probe.request("policy", id: .int(identifier + 1_000))?["ok"].boolValue == true,
                   "\(name): the session survives the refused request")
@@ -481,15 +481,21 @@ func aiIPCHostHandshakeTests() {
         $0.action == "estop_reset" && $0.decision == .denied && $0.errorCode == .methodNotFound && $0.reason == "unknown_method"
     }, "the refused estop_reset is audited")
 
-    // 控制类的名字：全是 METHOD_NOT_FOUND，会话不受影响
-    let controlNames = ["enable", "disable", "robot.enable", "robot.disable", "setMode", "mode.set", "mode.set.teleop",
-                        "input.set", "input.stick", "nt.set", "nt.publish", "robot.restart", "robot.reboot", "practice.start",
-                        "estop", "emergency.stop", "estop.reset", "policy.set", "policy.set.level"]
+    // 不在方法表里的控制类名字：全是 METHOD_NOT_FOUND，会话不受影响
+    let controlNames = ["robot.enable", "robot.disable", "setMode", "mode.set.teleop", "input.stick", "nt.publish",
+                        "robot.restart", "robot.reboot", "estop", "emergency.stop", "estop.reset", "policy.set", "policy.set.level"]
+    // 进了方法表的控制类方法（ADR-0023）：这个宿主没有控制后端，说清楚是「没有这一部分」
+    let inTable = ["enable", "disable", "mode.set", "input.set", "nt.set", "practice.start"]
     if let sweep = try? AIRawClient(fixture.endpoint), sweep.shakeHands(token: fixture.token) {
         for (index, name) in controlNames.enumerated() {
             let reply = sweep.request(name, id: .int(Int64(index)), params: .object(["mode": "teleop", "value": 1]))
             check(aiDenied(reply, "METHOD_NOT_FOUND", "unknown_method") && reply?["id"].intValue == Int64(index),
                   "\(name) is METHOD_NOT_FOUND (\(String(describing: reply)))")
+        }
+        for (index, name) in inTable.enumerated() {
+            let reply = sweep.request(name, id: .int(Int64(100 + index)), params: .object([:]))
+            check(aiDenied(reply, "UNAVAILABLE", "control_backend_not_attached") && reply?["id"].intValue == Int64(100 + index),
+                  "\(name) needs a control backend (\(String(describing: reply)))")
         }
         check(sweep.request("status")?["ok"].boolValue == true, "the session is still usable afterwards")
         sweep.close()
@@ -759,7 +765,7 @@ func aiIPCHostMethodsTests() {
     // 命令表里没有的方法
     let absent = aiHostDenial(client, "estop_reset")
     check(absent?.code == .methodNotFound && absent?.reason == "unknown_method", "estop_reset is METHOD_NOT_FOUND")
-    check(aiData(absent, "statement").stringValue?.contains("No control method") == true, "the refusal carries the statement")
+    check(aiData(absent, "statement").stringValue?.contains("no such method") == true, "the refusal carries the statement")
     check(aiHostDenial(client, "robot.disable") == absent, "robot.disable is METHOD_NOT_FOUND in the same way")
     check(aiClientFailure { _ = try client.call("Not A Method") } == .protocolError("bad_method_name"),
           "a malformed method name is refused client-side")

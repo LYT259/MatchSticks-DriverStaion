@@ -44,6 +44,12 @@ public final class NT4Client: @unchecked Sendable {
         case float(Float)
         case string(String)
         case raw(Data)
+        // 数组的类型编号 = 元素类型编号 + 16（官方协议文档的 Supported Data Types 表）
+        case booleanArray([Bool])
+        case doubleArray([Double])
+        case intArray([Int64])
+        case floatArray([Float])
+        case stringArray([String])
 
         /// 线协议的类型编号
         public var typeID: Int {
@@ -54,6 +60,11 @@ public final class NT4Client: @unchecked Sendable {
             case .float: return 3
             case .string: return 4
             case .raw: return 5
+            case .booleanArray: return 16
+            case .doubleArray: return 17
+            case .intArray: return 18
+            case .floatArray: return 19
+            case .stringArray: return 20
             }
         }
 
@@ -65,8 +76,18 @@ public final class NT4Client: @unchecked Sendable {
             case .float: return "float"
             case .string: return "string"
             case .raw: return "raw"
+            case .booleanArray: return "boolean[]"
+            case .doubleArray: return "double[]"
+            case .intArray: return "int[]"
+            case .floatArray: return "float[]"
+            case .stringArray: return "string[]"
             }
         }
+
+        /// 数组里元素个数的上限。单个帧本来就有 1 MiB 上限，这里再拦一道，解码时不必担心被一个超长数组拖住。
+        public static let maximumArrayElements = 4096
+        public static let maximumWriteStringBytes = 4096
+        public static let maximumWriteRawBytes = 4096
 
         /// 给 CLI 与 IPC 用的带类型对象。字符串是不可信外部文本，按 AIUntrustedData 封装。
         public var json: AIJSON {
@@ -89,6 +110,119 @@ public final class NT4Client: @unchecked Sendable {
                     "truncated": .bool(data.count > kept.count),
                     "base64": .string(Data(kept).base64EncodedString()),
                 ]
+            case .booleanArray(let items):
+                return ["type": .string(typeName), "value": .array(items.map(AIJSON.bool))]
+            case .doubleArray(let items):
+                return ["type": .string(typeName), "value": .array(items.map { NT4Client.numericJSON(type: "double", $0)["value"] })]
+            case .intArray(let items):
+                return ["type": .string(typeName), "value": .array(items.map(AIJSON.int))]
+            case .floatArray(let items):
+                return ["type": .string(typeName), "value": .array(items.map { NT4Client.numericJSON(type: "float", Double($0))["value"] })]
+            case .stringArray(let items):
+                // 每个元素都是不可信外部文本，各自封装
+                return ["type": .string(typeName),
+                        "value": .array(items.map { AIUntrustedData($0, source: .nt4String, maximumBytes: 1024).json })]
+            }
+        }
+
+        /// 按显式类型解析一个要写出去的值：`{"type": "double", "value": 1.5}`。
+        ///
+        /// 类型必须明写，取值必须与类型严格对得上：int 不收 1.5，boolean 不收 0，数组元素必须同一种类型。
+        /// 对不上返回 nil，不猜、不转换。字符串与 raw 有字节上限，数组有元素个数上限。
+        public init?(typed json: AIJSON) {
+            guard let type = json["type"].stringValue else { return nil }
+            let value = json["value"]
+            switch type {
+            case "boolean":
+                guard let flag = value.boolValue else { return nil }
+                self = .boolean(flag)
+            case "double":
+                guard let number = Self.finiteNumber(value) else { return nil }
+                self = .double(number)
+            case "int":
+                // 只认整数；写成 1.0 的字面量在 JSON 里是带小数点的数，不算整数
+                guard case .int(let number) = value else { return nil }
+                self = .int(number)
+            case "float":
+                guard let number = Self.finiteNumber(value), Float(number).isFinite else { return nil }
+                self = .float(Float(number))
+            case "string":
+                guard let text = value.stringValue, text.utf8.count <= Self.maximumWriteStringBytes else { return nil }
+                self = .string(text)
+            case "raw":
+                guard case .object(let fields) = value, fields.count == 1, let encoded = fields["base64"]?.stringValue,
+                      encoded.utf8.count <= ((Self.maximumWriteRawBytes + 2) / 3) * 4,
+                      let data = Data(base64Encoded: encoded), data.count <= Self.maximumWriteRawBytes else { return nil }
+                self = .raw(data)
+            case "boolean[]":
+                guard let items = value.arrayValue, items.count <= Self.maximumArrayElements else { return nil }
+                var parsed: [Bool] = []
+                for item in items {
+                    guard let flag = item.boolValue else { return nil }
+                    parsed.append(flag)
+                }
+                self = .booleanArray(parsed)
+            case "double[]":
+                guard let items = value.arrayValue, items.count <= Self.maximumArrayElements else { return nil }
+                var parsed: [Double] = []
+                for item in items {
+                    guard let number = Self.finiteNumber(item) else { return nil }
+                    parsed.append(number)
+                }
+                self = .doubleArray(parsed)
+            case "int[]":
+                guard let items = value.arrayValue, items.count <= Self.maximumArrayElements else { return nil }
+                var parsed: [Int64] = []
+                for item in items {
+                    guard case .int(let number) = item else { return nil }
+                    parsed.append(number)
+                }
+                self = .intArray(parsed)
+            case "float[]":
+                guard let items = value.arrayValue, items.count <= Self.maximumArrayElements else { return nil }
+                var parsed: [Float] = []
+                for item in items {
+                    guard let number = Self.finiteNumber(item), Float(number).isFinite else { return nil }
+                    parsed.append(Float(number))
+                }
+                self = .floatArray(parsed)
+            case "string[]":
+                guard let items = value.arrayValue, items.count <= 1024 else { return nil }
+                var parsed: [String] = []
+                var bytes = 0
+                for item in items {
+                    guard let text = item.stringValue else { return nil }
+                    bytes += text.utf8.count
+                    guard bytes <= Self.maximumWriteStringBytes * 16 else { return nil }
+                    parsed.append(text)
+                }
+                self = .stringArray(parsed)
+            default:
+                return nil
+            }
+        }
+
+        /// 数值列（.int 与 .double 都算），非有限值不算。
+        private static func finiteNumber(_ value: AIJSON) -> Double? {
+            guard let number = value.doubleValue else { return nil }
+            return number.isFinite ? number : nil
+        }
+
+        /// 进时间序列与指标的朴素取值：数值就是数值、布尔就是布尔；字符串按不可信数据封装，
+        /// raw 只记字节数，数组只记类型与元素个数。带类型包装的 json 留给 nt.get 一类的地方用。
+        public var plainJSON: AIJSON {
+            switch self {
+            case .boolean(let value): return .bool(value)
+            case .double(let value): return .double(value.isFinite ? value : 0)
+            case .int(let value): return .int(value)
+            case .float(let value): return .double(Double(value.isFinite ? value : 0))
+            case .string(let value): return AIUntrustedData(value, source: .nt4String).json
+            case .raw(let value): return ["rawBytes": .int(Int64(value.count))]
+            case .booleanArray(let items): return ["type": .string(typeName), "count": .int(Int64(items.count))]
+            case .doubleArray(let items): return ["type": .string(typeName), "count": .int(Int64(items.count))]
+            case .intArray(let items): return ["type": .string(typeName), "count": .int(Int64(items.count))]
+            case .floatArray(let items): return ["type": .string(typeName), "count": .int(Int64(items.count))]
+            case .stringArray(let items): return ["type": .string(typeName), "count": .int(Int64(items.count))]
             }
         }
 
@@ -101,6 +235,11 @@ public final class NT4Client: @unchecked Sendable {
             case .float(let value): return value
             case .string(let value): return value
             case .raw(let value): return value
+            case .booleanArray(let value): return value
+            case .doubleArray(let value): return value
+            case .intArray(let value): return value
+            case .floatArray(let value): return value
+            case .stringArray(let value): return value
             }
         }
     }
@@ -516,6 +655,10 @@ public final class NT4Client: @unchecked Sendable {
     public func set(topic name: String, value: Value, policy: AIPolicy) throws {
         guard AIPolicy.isValidTopicName(name) else { throw Failure.invalidArgument("invalid_topic") }
         let current = try requireConnected(policy)
+        // 对端已经公告过这个主题、类型却与要写的值对不上：对端按协议会丢掉这条值，这里提前说清楚
+        if let announced = announcedType(of: name), announced != value.typeName {
+            throw Failure.invalidArgument("type_mismatch")
+        }
         switch policy.evaluate(.nt4Write(topic: name, target: current)) {
         case .allowed:
             break
@@ -564,6 +707,13 @@ public final class NT4Client: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return topicsByID.values.sorted { $0.name < $1.name }
+    }
+
+    /// 对端给这个主题公告的类型（`double`、`int[]` 等）；没公告过返回 nil。
+    public func announcedType(of name: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return topicsByID.values.first { $0.name == name }?.type
     }
 
     /// 某个主题最近一次的值；没公告过或没收到过值返回 nil。
@@ -907,7 +1057,7 @@ public final class NT4Client: @unchecked Sendable {
                 if inner.count == 1, let announced = NT4Client.decodeInt(bytes, inner[0]) {
                     timestamp = announced
                 } else if inner.count == 2, let identifier = NT4Client.decodeInt(bytes, inner[0]),
-                          let value = NT4Client.decodeValue(bytes, inner[1]) {
+                          let value = NT4Client.decodeValue(bytes, inner[1], declaredType: declaredTopicType(identifier)) {
                     deliverValue(topicID: identifier, timestampMicros: timestamp, value: value)
                 }
             }
@@ -915,11 +1065,20 @@ public final class NT4Client: @unchecked Sendable {
             // DS 侧 NT4Server 转发的写法：[topicId, ts, value] 与 [topicId, ts, typeId, value]
             guard let identifier = NT4Client.decodeInt(bytes, elements[0]),
                   let stamp = NT4Client.decodeInt(bytes, elements[1]),
-                  let value = NT4Client.decodeValue(bytes, elements[elements.count - 1]) else { return timestamp }
+                  let value = NT4Client.decodeValue(bytes, elements[elements.count - 1],
+                                                   declaredType: declaredTopicType(identifier)) else { return timestamp }
             timestamp = stamp
             deliverValue(topicID: identifier, timestampMicros: stamp, value: value)
         }
         return timestamp
+    }
+
+    /// 某个主题公告的类型（解空数组时要知道元素类型）。
+    private func declaredTopicType(_ identifier: Int64) -> String? {
+        guard identifier >= 0, identifier <= Int64(UInt32.max) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return topicsByID[UInt32(identifier)]?.type
     }
 
     private func deliverValue(topicID: Int64, timestampMicros: Int64, value: Value) {
@@ -1090,7 +1249,8 @@ public final class NT4Client: @unchecked Sendable {
     }
 
     /// 解一个叶子值。float32 在这里按 Float 解：既有解包器会把它提升成 Double，类型就丢了。
-    static func decodeValue(_ bytes: [UInt8], _ element: (offset: Int, length: Int)) -> Value? {
+    static func decodeValue(_ bytes: [UInt8], _ element: (offset: Int, length: Int),
+                            declaredType: String? = nil) -> Value? {
         guard element.length > 0, element.offset >= 0, element.offset + element.length <= bytes.count else { return nil }
         let mark = bytes[element.offset]
         let slice = Data(bytes[element.offset..<(element.offset + element.length)])
@@ -1111,9 +1271,60 @@ public final class NT4Client: @unchecked Sendable {
             return ((try? MsgPack.unpackFirst(slice)) as? String).map(Value.string)
         case 0xC4, 0xC5, 0xC6:
             return ((try? MsgPack.unpackFirst(slice)) as? Data).map(Value.raw)
+        case 0x90...0x9F, 0xDC, 0xDD:
+            return NT4Client.decodeArray(bytes, element: element, declaredType: declaredType)
         default:
             return nil
         }
+    }
+
+    /// 解一个数组值。元素必须全是同一种类型，混了、超长或有解不出的元素都返回 nil（这一条消息按协议忽略）。
+    /// double[] 里出现整数按 double 收（数值不丢）；float[] 里出现 float64 按 float32 收。
+    /// 空数组看不出元素类型，按这个主题公告的类型还原；公告的类型不是数组时返回 nil。
+    static func decodeArray(_ bytes: [UInt8], element: (offset: Int, length: Int), declaredType: String?) -> Value? {
+        guard let items = msgpackArrayElements(bytes, at: element.offset, length: element.length),
+              items.count <= Value.maximumArrayElements else { return nil }
+        if items.isEmpty {
+            switch declaredType {
+            case "boolean[]": return .booleanArray([])
+            case "double[]": return .doubleArray([])
+            case "int[]": return .intArray([])
+            case "float[]": return .floatArray([])
+            case "string[]": return .stringArray([])
+            default: return nil
+            }
+        }
+        var booleans: [Bool] = []
+        var doubles: [Double] = []
+        var ints: [Int64] = []
+        var floats: [Float] = []
+        var strings: [String] = []
+        for item in items {
+            switch bytes[item.offset] {
+            case 0xC2, 0xC3:
+                booleans.append(bytes[item.offset] == 0xC3)
+            case 0xCB:
+                guard let value = decodeValue(bytes, item), case .double(let number) = value else { return nil }
+                doubles.append(number); floats.append(Float(number))
+            case 0xCA:
+                guard let value = decodeValue(bytes, item), case .float(let number) = value else { return nil }
+                doubles.append(Double(number)); floats.append(number)
+            case 0x00...0x7F, 0xCC...0xCF, 0xD0...0xD3, 0xE0...0xFF:
+                guard let number = decodeInt(bytes, item) else { return nil }
+                doubles.append(Double(number)); ints.append(number); floats.append(Float(number))
+            case 0xA0...0xBF, 0xD9, 0xDA, 0xDB:
+                guard let value = decodeValue(bytes, item), case .string(let text) = value else { return nil }
+                strings.append(text)
+            default:
+                return nil
+            }
+        }
+        if booleans.count == items.count { return .booleanArray(booleans) }
+        if ints.count == items.count { return .intArray(ints) }
+        if doubles.count == items.count { return .doubleArray(doubles) }
+        if floats.count == items.count { return .floatArray(floats) }
+        if strings.count == items.count { return .stringArray(strings) }
+        return nil
     }
 
     private static func numericJSON(type: String, _ value: Double) -> AIJSON {

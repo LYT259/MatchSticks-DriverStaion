@@ -1,0 +1,542 @@
+import Foundation
+
+// MARK: - run-step：一次原子试验（AI CLI Phase 2，ADR-0023）
+//
+// 一次调用 = 一份有界的试验：预置参数 → 等它们生效 → 使能并在 t=0 写阶跃 → 按 50Hz 在宿主本地推进 →
+// 到点或异常立刻收尾（失能、虚拟输入归零）→ 交出时间序列与指标。
+//
+// 全程不依赖调用方中途往返：续约由引擎每一拍自己完成。IPC 会话线程只负责把帧转走，以及在对端消失时调 abort。
+// 试验跑在自己的线程上，绝不在 I/O 上阻塞：帧先排队，由会话线程取。
+//
+// 收尾只有一条路 finish：先让控制面失能归零（同步，含补发失能帧），再把最后一帧交出去。
+// 所有终止路径都经过它，所以不会出现「已经失能却没交出结果」或者反过来的状态。
+
+/// 一份校验过的 run-step 请求。
+public struct AIRunStepRequest: Sendable, Equatable {
+    /// 一次带类型的 NT4 写入。
+    public struct Write: Sendable, Equatable {
+        public let topic: String
+        public let type: String
+        public let value: AIJSON
+
+        public init(topic: String, type: String, value: AIJSON) {
+            self.topic = topic
+            self.type = type
+            self.value = value
+        }
+
+        /// 与 IPC 的 nt.set 同一个参数对象。
+        public var params: AIJSON {
+            ["topic": .string(topic), "type": .string(type), "value": value]
+        }
+    }
+
+    public var mode: AIRobotMode = .teleop
+    /// 从使能算起的运行时长，秒
+    public var duration: TimeInterval
+    /// 使能之前写下去的参数
+    public var presets: [Write] = []
+    /// t=0（使能的那一拍）写下去的阶跃
+    public var step: Write?
+    /// 预置写完之后、使能之前留的等待，拍：给参数生效的时间，也给上一次留下的运动停下的时间
+    public var settleTicks = AIRunStep.defaultSettleTicks
+    /// 试验期间一直保持的虚拟输入
+    public var input: AIControlInput?
+    /// 采样的主题
+    public var topics: [String] = []
+    public var sampleIntervalTicks = 1
+    /// 算阶跃响应指标的那一路被控量
+    public var response: String?
+    /// 阶跃的目标值
+    public var setpoint: Double?
+
+    public init(duration: TimeInterval) {
+        self.duration = duration
+    }
+
+    public var json: AIJSON {
+        var object: [String: AIJSON] = [
+            "mode": .string(mode.rawValue),
+            "duration": .double(duration),
+            "presets": .array(presets.map { $0.params }),
+            "settleTicks": .int(Int64(settleTicks)),
+            "topics": .array(topics.map(AIJSON.string)),
+            "sampleIntervalTicks": .int(Int64(sampleIntervalTicks)),
+        ]
+        object["step"] = step.map { $0.params } ?? .null
+        object["input"] = input.map { $0.json } ?? .null
+        object["response"] = response.map(AIJSON.string) ?? .null
+        object["setpoint"] = setpoint.map { .double($0) } ?? .null
+        return .object(object)
+    }
+
+    /// 从 IPC 参数解析并校验。maximumDuration 是护栏里的单次使能时长上限。
+    public static func parse(_ params: AIJSON, maximumDuration: TimeInterval) throws -> AIRunStepRequest {
+        var request = AIRunStepRequest(duration: 0)
+        let modeValue = params["mode"]
+        if case .null = modeValue {
+            request.mode = .teleop
+        } else if let text = modeValue.stringValue, let mode = AIRobotMode(rawValue: text), mode != .practice {
+            request.mode = mode
+        } else {
+            throw AIDenial(code: .invalidArgument, reason: "invalid_mode")
+        }
+        guard let duration = number(params["duration"]), duration.isFinite, duration > 0 else {
+            throw AIDenial(code: .invalidArgument, reason: "invalid_duration")
+        }
+        guard duration <= maximumDuration else {
+            throw AIDenial(code: .exceededLimit, reason: "enable_duration_exceeds_limit", missing: "maxEnableDurationSeconds")
+        }
+        request.duration = duration
+        if case .null = params["params"] {
+        } else if let list = params["params"].arrayValue {
+            guard list.count <= AIRunStep.maximumPresetWrites else {
+                throw AIDenial(code: .exceededLimit, reason: "too_many_writes", data: ["limit": .int(Int64(AIRunStep.maximumPresetWrites))])
+            }
+            request.presets = try list.map(write)
+        } else {
+            throw AIDenial(code: .invalidArgument, reason: "invalid_params")
+        }
+        if case .null = params["step"] {
+        } else {
+            request.step = try write(params["step"])
+        }
+        guard request.presets.count + (request.step == nil ? 0 : 1) <= AIRunStep.maximumPresetWrites else {
+            throw AIDenial(code: .exceededLimit, reason: "too_many_writes", data: ["limit": .int(Int64(AIRunStep.maximumPresetWrites))])
+        }
+        let settle = try integer(params, "settleTicks", default: Int64(AIRunStep.defaultSettleTicks))
+        guard let settle = Int(exactly: settle), AIRunStep.settleTicksRange.contains(settle) else {
+            throw AIDenial(code: .invalidArgument, reason: "invalid_settle_ticks")
+        }
+        request.settleTicks = settle
+        if case .null = params["input"] {
+        } else {
+            request.input = try AIControlInput.parse(params["input"])
+        }
+        if case .null = params["topics"] {
+            throw AIDenial(code: .invalidArgument, reason: "topics_required")
+        }
+        guard let topics = params["topics"].arrayValue else { throw AIDenial(code: .invalidArgument, reason: "invalid_topic") }
+        guard topics.count <= AIRunStep.maximumTopics else {
+            throw AIDenial(code: .exceededLimit, reason: "too_many_topics", data: ["limit": .int(Int64(AIRunStep.maximumTopics))])
+        }
+        var seen = Set<String>()
+        for item in topics {
+            guard let topic = item.stringValue, AIPolicy.isValidTopicName(topic), seen.insert(topic).inserted else {
+                throw AIDenial(code: .invalidArgument, reason: "invalid_topic")
+            }
+            request.topics.append(topic)
+        }
+        let interval = try integer(params, "sampleIntervalTicks", default: 1)
+        guard let interval = Int(exactly: interval), AIRunStep.sampleIntervalRange.contains(interval) else {
+            throw AIDenial(code: .invalidArgument, reason: "invalid_sample_interval_ticks")
+        }
+        request.sampleIntervalTicks = interval
+        if case .null = params["response"] {
+        } else if let response = params["response"].stringValue, AIPolicy.isValidTopicName(response) {
+            request.response = response
+        } else {
+            throw AIDenial(code: .invalidArgument, reason: "invalid_topic")
+        }
+        if case .null = params["setpoint"] {
+        } else if let setpoint = number(params["setpoint"]), setpoint.isFinite {
+            request.setpoint = setpoint
+        } else {
+            throw AIDenial(code: .invalidArgument, reason: "invalid_setpoint")
+        }
+        // 阶跃响应指标要一路数值列与一个目标值。没指明被控量时取 PID 被控对象的被控量（采了它才用），
+        // 目标值取阶跃写入的数值：这是 PID 阶跃试验最常见的样子，别的试验请显式给 --response 与 --setpoint
+        if request.response == nil, request.topics.contains(AISimTopics.measurement), request.step != nil {
+            request.response = AISimTopics.measurement
+        }
+        if request.setpoint == nil, let step = request.step, case .double(let value) = step.value, value.isFinite {
+            request.setpoint = value
+        } else if request.setpoint == nil, let step = request.step, case .int(let value) = step.value {
+            request.setpoint = Double(value)
+        }
+        // 最后一帧要装下整条序列，而单行有字节上限：先在这里把预算算清楚
+        let budget = AIRunStep.seriesValueCount(duration: request.duration, sampleIntervalTicks: interval, topicCount: request.topics.count)
+        guard budget <= AIRunStep.maximumSeriesValues else {
+            throw AIDenial(code: .exceededLimit, reason: "series_budget_exceeded",
+                           data: ["needed": .int(Int64(budget)), "limit": .int(Int64(AIRunStep.maximumSeriesValues))])
+        }
+        return request
+    }
+
+    private static func write(_ json: AIJSON) throws -> Write {
+        _ = try typedValue(json)
+        return Write(topic: json["topic"].stringValue ?? "", type: json["type"].stringValue ?? "", value: json["value"])
+    }
+
+    /// 参数对象 → 带类型的值。主题、类型、取值任一不合格都给出对应的原因标识。
+    static func typedValue(_ json: AIJSON) throws -> NT4Client.Value {
+        guard let topic = json["topic"].stringValue, AIPolicy.isValidTopicName(topic) else {
+            throw AIDenial(code: .invalidArgument, reason: "invalid_topic")
+        }
+        guard let type = json["type"].stringValue, NT4Client.Value.writableTypeNames.contains(type) else {
+            throw AIDenial(code: .invalidArgument, reason: "invalid_type")
+        }
+        guard let value = NT4Client.Value(typed: ["type": json["type"], "value": json["value"]]) else {
+            throw AIDenial(code: .invalidArgument, reason: "invalid_value")
+        }
+        return value
+    }
+
+    private static func integer(_ params: AIJSON, _ key: String, default fallback: Int64) throws -> Int64 {
+        let value = params[key]
+        if case .null = value { return fallback }
+        guard let number = value.intValue else {
+            throw AIDenial(code: .invalidArgument, reason: "invalid_\(AIControlPlane.identifier(key))")
+        }
+        return number
+    }
+
+    private static func number(_ value: AIJSON) -> Double? {
+        value.doubleValue ?? value.intValue.map { Double($0) }
+    }
+}
+
+/// 一次试验的结果：时间序列、指标、预置写入的落地情况，以及它是怎么结束的。
+public enum AIRunStepReport {
+    public struct Outcome: Sendable {
+        public var request: AIRunStepRequest
+        public var series: AISampleSeries
+        /// 每一条预置写入：参数 + 是否真的写下去了
+        public var applied: [AIJSON]
+        public var stepWritten: Bool
+        public var ticks: Int
+        public var elapsed: TimeInterval
+        /// nil 表示正常到点
+        public var failure: AIDenial?
+        /// 续约晚了几次（正常恒为 0；记下来是为了排查节拍被拖垮的运行）
+        public var lateRenewals: Int
+
+        public init(request: AIRunStepRequest, series: AISampleSeries, applied: [AIJSON], stepWritten: Bool,
+                    ticks: Int, elapsed: TimeInterval, failure: AIDenial?, lateRenewals: Int = 0) {
+            self.request = request
+            self.series = series
+            self.applied = applied
+            self.stepWritten = stepWritten
+            self.ticks = ticks
+            self.elapsed = elapsed
+            self.failure = failure
+            self.lateRenewals = lateRenewals
+        }
+    }
+
+    /// 指标。每一列数值列都有统计；阶跃响应只在指明了被控量与目标值时给；视觉与电压的常用项另成一个摘要。
+    public static func metrics(for series: AISampleSeries, response: String?, setpoint: Double?) -> AIJSON {
+        var columns: [String: AIJSON] = [:]
+        for name in series.columnNames.dropFirst() {
+            columns[name] = AIRunStepMetrics.statistics(times: series.times, values: series.numbers(column: name))
+        }
+        var metrics: [String: AIJSON] = ["columns": .object(columns)]
+        if let response, let setpoint {
+            metrics["stepResponse"] = AIRunStepMetrics.stepResponse(times: series.times, values: series.numbers(column: response),
+                                                                    setpoint: setpoint)
+        } else {
+            metrics["stepResponse"] = .null
+        }
+        var summary: [String: AIJSON] = [:]
+        let battery = series.numbers(column: "batteryVolts").compactMap { $0 }
+        summary["minimumBatteryVolts"] = battery.min().map { .double(AIRunStep.rounded($0)) } ?? .null
+        let enabled = series.values(column: "robotEnabled").filter { $0.boolValue == true }.count
+        summary["enabledSamples"] = .int(Int64(enabled))
+        var vision: [String: AIJSON] = [:]
+        if series.topics.contains(AISimTopics.latencyMs) {
+            let latency = series.numbers(column: AISimTopics.latencyMs).compactMap { $0 }
+            vision["latencyMsMean"] = latency.isEmpty ? .null : .double(AIRunStep.rounded(latency.reduce(0, +) / Double(latency.count)))
+            vision["latencyMsMax"] = latency.max().map { .double(AIRunStep.rounded($0)) } ?? .null
+        }
+        if series.topics.contains(AISimTopics.droppedFrames) {
+            // 丢帧数是计数，给整数
+            vision["droppedFramesDelta"] = .int(Int64((columns[AISimTopics.droppedFrames]?["delta"].doubleValue ?? 0).rounded()))
+        }
+        if series.topics.contains(AISimTopics.estimateError) {
+            vision["estimateErrorMean"] = columns[AISimTopics.estimateError]?["mean"] ?? .null
+        }
+        if series.topics.contains(AISimTopics.trackingError) {
+            vision["trackingErrorMean"] = columns[AISimTopics.trackingError]?["mean"] ?? .null
+        }
+        summary["vision"] = vision.isEmpty ? .null : .object(vision)
+        metrics["summary"] = .object(summary)
+        return .object(metrics)
+    }
+
+    public static func build(_ outcome: Outcome) -> AIJSON {
+        var object: [String: AIJSON] = [
+            "status": outcome.failure == nil ? "completed" : "aborted",
+            "reason": .string(outcome.failure?.reason ?? "duration_elapsed"),
+            "mode": .string(outcome.request.mode.rawValue),
+            "durationS": .double(outcome.request.duration),
+            "elapsedS": .double(AIRunStep.rounded(outcome.elapsed)),
+            "tickHz": .int(Int64((1 / AIRunStep.tickSeconds).rounded())),
+            "ticks": .int(Int64(outcome.ticks)),
+            "sampleIntervalTicks": .int(Int64(outcome.request.sampleIntervalTicks)),
+            "settleTicks": .int(Int64(outcome.request.settleTicks)),
+            "presets": .array(outcome.applied),
+            "stepWritten": .bool(outcome.stepWritten),
+            "series": outcome.series.json(),
+            "metrics": metrics(for: outcome.series, response: outcome.request.response, setpoint: outcome.request.setpoint),
+        ]
+        object["code"] = outcome.failure.map { .string($0.code.rawValue) } ?? .null
+        object["step"] = outcome.request.step.map { $0.params } ?? .null
+        object["input"] = outcome.request.input.map { $0.json } ?? .null
+        object["lateRenewals"] = .int(Int64(outcome.lateRenewals))
+        return .object(object)
+    }
+}
+
+/// 一个进行中的 run-step。宿主的会话线程逐帧取，对端消失时调 abort。
+public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
+    private enum Phase: Equatable { case preset, settle, arm, running }
+
+    private let plane: AIControlPlane
+    private let session: String
+    public let request: AIRunStepRequest
+    private let condition = NSCondition()
+    private var frames: [AIIPCControlFrame] = []
+    /// 最后一帧已经入队
+    private var closed = false
+    private var abortRequest: AIDenial?
+    private var sequence: Int64 = 0
+
+    // 以下只在引擎线程上用
+    private var phase = Phase.preset
+    private var series: AISampleSeries
+    private var applied: [AIJSON] = []
+    private var stepWritten = false
+    private var leaseID: Int64?
+    private var ticks = 0
+    private var settled = 0
+    private var enabledNanos: UInt64 = 0
+    private var nextProgressNanos: UInt64 = 0
+    private var lateRenewals = 0
+
+    private static let progressIntervalNanos: UInt64 = 500_000_000
+    private static let tickNanos = UInt64(AIRunStep.tickSeconds * 1_000_000_000)
+
+    /// 只解析校验，不占试验位也不碰控制面。校验不过在这里就抛出去，试验算没有开始过。
+    public init(plane: AIControlPlane, session: String, request: AIRunStepRequest) {
+        self.plane = plane
+        self.session = session
+        self.request = request
+        series = AISampleSeries(topics: request.topics, sampleIntervalTicks: request.sampleIntervalTicks)
+    }
+
+    public var isClosed: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return closed
+    }
+
+    /// 占住试验位并起线程。占不到位（另一个试验进行中、目标没挂上、链路不通）时抛 AIDenial。
+    public func launch() throws {
+        try plane.reserveRunStep(session: session)
+        condition.lock()
+        let alreadyClosed = closed || abortRequest != nil
+        condition.unlock()
+        if alreadyClosed { throw AIDenial(code: .abortedByStopRequest, reason: "session_ended") }
+        Thread.detachNewThread { [self] in run() }
+    }
+
+    // MARK: AIIPCControlStream
+
+    private static func appliedEntry(_ write: AIRunStepRequest.Write, applied: Bool) -> AIJSON {
+        var entry = write.params.objectValue ?? [:]
+        entry["applied"] = .bool(applied)
+        return .object(entry)
+    }
+
+    /// 取下一帧，最多等 timeoutMs。返回 nil 表示流已经结束（最后一帧已经交出）。
+    public func nextFrame(timeoutMs: Int) -> AIIPCControlFrame? {
+        condition.lock()
+        defer { condition.unlock() }
+        let deadline = Date(timeIntervalSinceNow: Double(max(0, timeoutMs)) / 1000)
+        while frames.isEmpty, !closed {
+            if !condition.wait(until: deadline) { break }
+        }
+        return frames.isEmpty ? nil : frames.removeFirst()
+    }
+
+    /// 对端没了（会话结束）：立刻让控制面失能归零，不等引擎的下一拍。幂等。
+    public func abort() {
+        abort(AIDenial(code: .timeoutAutoDisabled, reason: "session_ended"))
+    }
+
+    func abort(_ denial: AIDenial) {
+        condition.lock()
+        let active = !closed
+        if abortRequest == nil { abortRequest = denial }
+        condition.unlock()
+        guard active else { return }
+        plane.finishRunStep(session: session, code: denial.code, reason: denial.reason)
+        condition.lock()
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    // MARK: 引擎线程
+
+    private static var nowNanos: UInt64 { DispatchTime.now().uptimeNanoseconds }
+
+    private func run() {
+        // 50Hz 的节拍是这条线程的本职：按用户交互的优先级排，别被系统的定时器合并拖成三四十毫秒一拍
+        Thread.current.qualityOfService = .userInteractive
+        let startNanos = Self.nowNanos
+        var index: UInt64 = 0
+        while !step() {
+            index += 1
+            // 对齐到 20ms 网格；已经晚了就不等，下一拍立刻追
+            let due = startNanos + index * Self.tickNanos
+            let now = Self.nowNanos
+            if due > now { Thread.sleep(forTimeInterval: Double(due - now) / 1_000_000_000) }
+        }
+    }
+
+    private func pendingAbort() -> AIDenial? {
+        condition.lock()
+        defer { condition.unlock() }
+        return abortRequest
+    }
+
+    private func emit(_ result: AIJSON, final: Bool, failure: AIDenial? = nil) {
+        condition.lock()
+        sequence += 1
+        var frame = result.objectValue ?? [:]
+        frame["seq"] = .int(sequence)
+        frames.append(AIIPCControlFrame(result: .object(frame), final: final, failure: failure))
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// 走一拍。返回 true 表示试验已经收尾、最后一帧已经交出。等待阶段每拍都看一眼中止请求。
+    private func step() -> Bool {
+        if let denial = pendingAbort() { return finish(denial) }
+        switch phase {
+        case .preset:
+            for write in request.presets {
+                do {
+                    _ = try plane.writeNT(write.params, session: session, duringRunStep: true)
+                    applied.append(Self.appliedEntry(write, applied: true))
+                } catch let denial as AIDenial {
+                    applied.append(Self.appliedEntry(write, applied: false))
+                    return finish(denial)
+                } catch {
+                    applied.append(Self.appliedEntry(write, applied: false))
+                    return finish(AIDenial(code: .internalError, reason: "internal_error"))
+                }
+            }
+            // t=0 要写的阶跃先过一遍门：策略不许就别使能
+            if let step = request.step {
+                do { try plane.checkNTWrite(topic: step.topic) } catch let denial as AIDenial { return finish(denial) } catch {
+                    return finish(AIDenial(code: .internalError, reason: "internal_error"))
+                }
+            }
+            phase = .settle
+            return false
+        case .settle:
+            settled += 1
+            ticks += 1
+            if settled > request.settleTicks { phase = .arm }
+            // 等待也可能很长（2 秒）：这期间对端没了就别再使能
+            return pendingAbort().map { finish($0) } ?? false
+        case .arm:
+            let lease: AILeaseGuard.Lease
+            do {
+                lease = try plane.armForRunStep(session: session, mode: request.mode, duration: request.duration)
+            } catch let denial as AIDenial {
+                return finish(denial)
+            } catch {
+                return finish(AIDenial(code: .internalError, reason: "internal_error"))
+            }
+            leaseID = lease.id
+            // 中止请求可能恰好插在使能之前：使能之后立刻再看一眼，不留一段没人管的使能
+            if let denial = pendingAbort() { return finish(denial) }
+            if let step = request.step {
+                do {
+                    _ = try plane.writeNT(step.params, session: session, duringRunStep: true)
+                    stepWritten = true
+                } catch let denial as AIDenial {
+                    return finish(denial)
+                } catch {
+                    return finish(AIDenial(code: .internalError, reason: "internal_error"))
+                }
+            }
+            enabledNanos = Self.nowNanos
+            ticks = 0
+            nextProgressNanos = enabledNanos + Self.progressIntervalNanos
+            phase = .running
+            sample(elapsed: 0)
+            return false
+        case .running:
+            if let denial = liveness() { return finish(denial) }
+            if let input = request.input {
+                do { try plane.applyRunStepInput(input) } catch let denial as AIDenial { return finish(denial) } catch {
+                    return finish(AIDenial(code: .internalError, reason: "internal_error"))
+                }
+            }
+            ticks += 1
+            let now = Self.nowNanos
+            let elapsed = Double(now - enabledNanos) / 1_000_000_000
+            // 按拍采样而不是按墙钟：节拍有抖动时采到的个数不受影响，t 记实际经过的时间
+            if ticks % request.sampleIntervalTicks == 0 { sample(elapsed: elapsed) }
+            if now >= nextProgressNanos {
+                nextProgressNanos += Self.progressIntervalNanos
+                emit(["progress": ["elapsedS": .double(AIRunStep.rounded(elapsed)),
+                                   "durationS": .double(request.duration),
+                                   "samples": .int(Int64(series.sampleCount))]], final: false)
+            }
+            if elapsed >= request.duration { return finish(nil) }
+            return false
+        }
+    }
+
+    /// 每一拍的存活检查：租约还在不在、链路通不通、机器人有没有报急停、续约有没有被拒。
+    private func liveness() -> AIDenial? {
+        let leaseID = leaseID ?? -1
+        let probe = plane.probe(leaseID: leaseID)
+        if let renewal = plane.renewForRunStep(leaseID: leaseID, session: session) {
+            lateRenewals += 1
+            return renewal
+        }
+        if !probe.leaseAlive {
+            // 租约是被控制面收走的：说清楚它怎么结束的
+            if let ending = probe.ending, ending.leaseID == leaseID, let code = ending.code {
+                return AIDenial(code: code, reason: ending.reason)
+            }
+            return AIDenial(code: .timeoutAutoDisabled, reason: "lease_lost")
+        }
+        if probe.remoteEstop { return AIDenial(code: .blockedBySafetyGate, reason: "robot_reports_estop") }
+        if !probe.connected { return AIDenial(code: .notConnected, reason: "robot_connection_lost") }
+        return nil
+    }
+
+    private func sample(elapsed: TimeInterval) {
+        let values = plane.latestNTValues(request.topics)
+        let probe = plane.probe(leaseID: leaseID ?? -1)
+        let axis0 = request.input.flatMap { plane.appliedAxis(slot: $0.slot) }
+        series.append(time: elapsed, values: values, batteryVolts: probe.batteryVolts,
+                      robotEnabled: probe.robotEnabled, axis0: axis0)
+    }
+
+    /// 收尾。只允许一个线程走到这里；返回之前控制面已经失能归零，最后一帧已经入队。
+    private func finish(_ failure: AIDenial?) -> Bool {
+        condition.lock()
+        if closed {
+            condition.unlock()
+            return true
+        }
+        closed = true
+        condition.unlock()
+        let elapsed = enabledNanos == 0 ? 0 : Double(Self.nowNanos - enabledNanos) / 1_000_000_000
+        // 先失能归零，再组报告：报告里记的是收尾那一刻的样子
+        plane.finishRunStep(session: session, code: failure?.code, reason: failure?.reason ?? "duration_elapsed")
+        let outcome = AIRunStepReport.Outcome(request: request, series: series, applied: applied, stepWritten: stepWritten,
+                                              ticks: ticks, elapsed: min(elapsed, request.duration), failure: failure,
+                                              lateRenewals: lateRenewals)
+        let report = AIRunStepReport.build(outcome)
+        emit(report, final: true, failure: failure?.withMissingInData)
+        return true
+    }
+}
