@@ -516,7 +516,8 @@ func matchRoomTransportEndToEndTests() {
     check(host.peers.isEmpty && !host.isHosting, "the host keeps no connection after closing the room")
 
     // 整场跑下来没有一次误报的房主失联
-    check(host.resources.openSockets <= 1, "after the room closes only the listener is left open")
+    // 关房帧由各条连接的写线程发完才收尾。成员听到关房的那一刻，写线程可能还没把句柄摘牌：等一等再数，上限不变
+    check(roomWireWait(4) { host.resources.openSockets <= 1 }, "after the room closes only the listener is left open")
 
     // 收尾：全部停掉，套接字与线程放干净
     for member in members { member.stop() }

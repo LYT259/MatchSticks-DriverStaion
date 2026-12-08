@@ -1147,6 +1147,13 @@ func aiSafePathTests() {
     } catch {
         nestedLinks = false
     }
+    // 输入路径自己带 ..、不涉及链接：.. 退到写法上的上一级
+    let plainRoot = tree.appendingPathComponent("plain", isDirectory: true)
+    try? manager.createDirectory(at: plainRoot.appendingPathComponent("inner"), withIntermediateDirectories: true)
+    let plain = plainRoot.appendingPathComponent("inner/../plain.txt")
+    check(samePlace(AISafePath.canonicalURL(plain), AISafePath.canonicalURL(plainRoot.appendingPathComponent("plain.txt")))
+          && AISafePath.contained(plain, within: plainRoot),
+          ".. in a path without links goes up one level (\(AISafePath.canonicalURL(plain).path))")
     if nestedLinks {
         let input = treeRoot.appendingPathComponent("escape/dangling_rel")
         let expected = treeOutside.appendingPathComponent("nonexistent_secret.txt")
@@ -1172,6 +1179,109 @@ func aiSafePathTests() {
         check(AISafePath.contained(throughAlias, within: treeRoot)
               && samePlace(AISafePath.canonicalURL(throughAlias), AISafePath.canonicalURL(treeRoot.appendingPathComponent("inside2.txt"))),
               "the same through a link to a directory inside the root (\(AISafePath.canonicalURL(throughAlias).path))")
+
+        // 输入路径自己带 ..，.. 紧跟在链接后面（#181）。
+        // macOS 与 Linux 先解析链接、再从链接指向的位置退级。以前 .. 先按写法抵消，叶子还不存在时根外的位置被算回根内。
+        // Windows 相反：打开路径时先按写法消掉 ..，再处理链接（实测 Windows 11：root\escape\..\x 打开的是 root\x）。
+        // 按写法抵消就是那边的真实落点。两边各按各自系统的落点断言。
+        func lands(_ spelling: String, at expected: String, insideRoot: Bool, _ label: String,
+                   file: StaticString = #file, line: UInt = #line) {
+            let input = treeRoot.appendingPathComponent(spelling)
+            let canonical = AISafePath.canonicalURL(input)
+            check(samePlace(canonical, AISafePath.canonicalURL(tree.appendingPathComponent(expected)))
+                  && AISafePath.contained(input, within: treeRoot) == insideRoot,
+                  "\(label) (\(canonical.path))", file: file, line: line)
+        }
+        #if os(Windows)
+        lands("escape/../new.txt", at: "root/new.txt", insideRoot: true,
+              ".. after a link is folded before the link is followed")
+        // 两个链接各跟一个 .. 也一样：都按写法抵消，哪个链接都不跟随（实测 Windows 11：alias\..\escape\..\x 打开的是 root\x）
+        lands("alias/../escape/../new.txt", at: "root/new.txt", insideRoot: true,
+              "every .. is folded against the spelling; neither link is followed")
+        #else
+        lands("escape/../new.txt", at: "outside/new.txt", insideRoot: false,
+              ".. behind a link out of the root goes up from where the link points")
+        check(AISafePath.contained(treeRoot.appendingPathComponent("escape/../new.txt"), within: treeOutside),
+              "the same path is inside the outside directory")
+        // 中间隔一级根内的链接目录：第一个 .. 退到 root，经 escape 出去，第二个 .. 退到 outside
+        lands("alias/../escape/../new.txt", at: "outside/new.txt", insideRoot: false,
+              "every .. goes up from the location reached so far, not from the spelling")
+        // 叶子已经存在时本来就对，别改坏
+        try? Data("x".utf8).write(to: treeOutside.appendingPathComponent("exists-outside.txt"))
+        lands("escape/../exists-outside.txt", at: "outside/exists-outside.txt", insideRoot: false,
+              ".. behind a link out of the root resolves the same when the leaf exists")
+        // 只有 ..：解析到链接指向的目录的上一级
+        let onlyUp = treeRoot.appendingPathComponent("escape/..")
+        check(samePlace(AISafePath.canonicalURL(onlyUp), AISafePath.canonicalURL(treeOutside)),
+              "a path ending in .. behind a link out of the root is the parent of where the link points (\(AISafePath.canonicalURL(onlyUp).path))")
+        check(AISafePath.contained(outsideSub.appendingPathComponent("new.txt"), within: onlyUp),
+              "a path below the outside directory is inside a root spelled with .. behind a link")
+        check(!AISafePath.contained(treeRoot.appendingPathComponent("leaf.txt"), within: onlyUp),
+              "a path inside the tree root is not inside that root")
+        #endif
+
+        // 链接套链接再跟 ..：outside/sub/back → root/alias → root/inner。
+        // macOS 与 Linux 上 .. 从 root/inner 退到 root，叶子落回根内；再多一个 .. 才出到 tree。
+        // 以前按写法抵消成 escape/leaf.txt：前者被判成根外，后者被判成根内。
+        try? manager.createSymbolicLink(at: outsideSub.appendingPathComponent("back"), withDestinationURL: treeRoot.appendingPathComponent("alias"))
+        if AISafePath.isSymbolicLink(outsideSub.appendingPathComponent("back")) {
+            #if os(Windows)
+            lands("escape/back/../leaf.txt", at: "outside/sub/leaf.txt", insideRoot: false,
+                  "the same behind a chain of links")
+            lands("escape/back/../../new.txt", at: "root/new.txt", insideRoot: true,
+                  "two .. behind a chain of links leave the root itself")
+            #else
+            lands("escape/back/../leaf.txt", at: "root/leaf.txt", insideRoot: true,
+                  ".. behind a chain of links goes up from where the chain ends, back inside the root")
+            lands("escape/back/../../new.txt", at: "new.txt", insideRoot: false,
+                  "a second .. behind that chain leaves the root one level above it")
+            #endif
+        } else {
+            check(true, "a link chain cannot be created on this platform; the checks through a chain of links are skipped")
+        }
+
+        // 悬空链接的目标串自己带 ..，.. 前面那一级是链接（#189）。输入路径里没有 ..。
+        // macOS 与 Linux：目标串里的 .. 同样从链接指向的位置往上退。以前接上目标串之后先按写法抵消，
+        // outside/newdir/x.txt 被算成 root/newdir/x.txt，判成在根内。
+        // Windows：先按写法消掉 ..，再处理链接，目标串 escape\..\newdir 落在 root\newdir（实测），现有行为是对的。
+        try? manager.createSymbolicLink(atPath: treeRoot.appendingPathComponent("hop").path, withDestinationPath: "escape/../newdir")
+        if AISafePath.isSymbolicLink(treeRoot.appendingPathComponent("hop")) {
+            #if os(Windows)
+            lands("hop/x.txt", at: "root/newdir/x.txt", insideRoot: true,
+                  ".. inside the target of a dangling link is folded before the link in it is followed")
+            #else
+            lands("hop/x.txt", at: "outside/newdir/x.txt", insideRoot: false,
+                  ".. inside the target of a dangling link goes up from where the link in it points")
+            #endif
+            // 绝对目标串里带 ..，走的是同一段里的另一条分支
+            try? manager.createSymbolicLink(atPath: treeRoot.appendingPathComponent("hop-absolute").path,
+                                            withDestinationPath: treeRoot.path + "/escape/../newdir")
+            if AISafePath.isSymbolicLink(treeRoot.appendingPathComponent("hop-absolute")) {
+                #if os(Windows)
+                lands("hop-absolute/x.txt", at: "root/newdir/x.txt", insideRoot: true,
+                      "the same when the target is absolute")
+                #else
+                lands("hop-absolute/x.txt", at: "outside/newdir/x.txt", insideRoot: false,
+                      "the same when the target is absolute")
+                #endif
+            } else {
+                check(true, "a link with an absolute target cannot be created on this platform; that check is skipped")
+            }
+            #if !os(Windows)
+            // 目标存在时整条路径存在，交给 Foundation 解析，本来就对，别改坏
+            try? manager.createDirectory(at: treeOutside.appendingPathComponent("existing"), withIntermediateDirectories: true)
+            try? manager.createSymbolicLink(atPath: treeRoot.appendingPathComponent("hop-existing").path,
+                                            withDestinationPath: "escape/../existing")
+            if AISafePath.isSymbolicLink(treeRoot.appendingPathComponent("hop-existing")) {
+                lands("hop-existing/x.txt", at: "outside/existing/x.txt", insideRoot: false,
+                      ".. inside the target of a link resolves the same when that target exists")
+            } else {
+                check(true, "a link to an existing target cannot be created on this platform; that check is skipped")
+            }
+            #endif
+        } else {
+            check(true, "a dangling link cannot be created on this platform; the checks through it are skipped")
+        }
     } else {
         check(true, "the links for the relative dangling-link case cannot be created on this platform; those checks are skipped")
     }
