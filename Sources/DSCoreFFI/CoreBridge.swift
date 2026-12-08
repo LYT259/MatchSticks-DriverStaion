@@ -345,6 +345,13 @@ public final class CoreBridge: @unchecked Sendable {
     /// 统一开赛时刻（锁内）：过门禁，以房间分配的站位、Autonomous 起跑。
     func roomStartLocked(id: MatchRoomMatchID) {
         guard roomRun.step == .armed, roomRun.matchID == id.rawValue else { return }
+        // #202：武装倒数期间取消 Ready 之后，到点前必须复核同意仍在——不在就不起跑，本局作废。
+        // 同意是「到起跑那一刻为止」的：取消 Ready 的同时桥接层已中止本机局次，这里是第二道防线。
+        guard roomConsent else {
+            appendLog("Room start refused: Ready consent withdrawn")
+            roomStoppedLocked(reason: MatchRoomBridge.Abort.startRefused)
+            return
+        }
         if let refusal = roomGateLocked() {
             status.enableRefused = refusal.rawValue
             roomRun.refusal = refusal.rawValue
@@ -399,9 +406,25 @@ public final class CoreBridge: @unchecked Sendable {
     }
 
     /// 本机错过了统一开赛时刻（房间引擎的判定）：这一局不参加，不补入。
+    /// #203：成员端错过开赛时开赛帧直接短路成 startMissed（本机从未武装过），这里也要把这一局记成已中止——
+    /// 运行态锁随权威快照对账（MatchRoomBridge.reconcileMatchOverLocked）放到房主那一局结束为止，
+    /// 不再只靠 .local(.matchEnded) 放锁。
     func roomNoteStartMissedLocked(id: MatchRoomMatchID) {
-        guard roomRun.step == .armed, roomRun.matchID == id.rawValue else { return }
-        roomStoppedLocked(reason: MatchRoomBridge.Abort.startMissed)
+        if roomRun.step == .armed, roomRun.matchID == id.rawValue {
+            roomStoppedLocked(reason: MatchRoomBridge.Abort.startMissed)
+            return
+        }
+        guard roomRun.step == .idle || roomRun.step == .finished || (roomRun.step == .aborted && roomRun.roomMatchOver) else {
+            return
+        }
+        roomLastMatchID = max(roomLastMatchID, id.rawValue)
+        roomRun = RoomRunState()
+        roomRun.step = .aborted
+        roomRun.matchID = id.rawValue
+        roomRun.reason = MatchRoomBridge.Abort.startMissed
+        roomRun.roomMatchOver = false
+        room.noteStopLocked(reason: MatchRoomBridge.Abort.startMissed)
+        appendLog("Room match \(id.rawValue) missed: not participating")
     }
 
     /// 本局结束（锁内）：当帧失能、补发失能帧、释放运行态锁。本机已中止的那一局等到这里才放开运行态。
@@ -421,6 +444,12 @@ public final class CoreBridge: @unchecked Sendable {
             appendLog("Room match \(id.rawValue) ended")
             pushEvent("sound", "matchEnd")
         case .aborted:
+            // #199：中止路径的失能兜底——Auto 跳过过渡段直接进 Teleop 被拒时机器人仍可能保持使能，
+            // 本局结束时（matchEnded）必须当帧落下使能位并补发失能帧，绝不带着使能越过赛终。
+            if snapshot.control.enabled {
+                snapshot.control.enabled = false
+                pendingDisable = pendingDisable ?? "room: match ended"
+            }
             roomRun.roomMatchOver = true
         case .idle, .finished:
             break
@@ -431,6 +460,12 @@ public final class CoreBridge: @unchecked Sendable {
     /// 任何停机入口都经过这里——本机停机绝对优先于房间。
     func roomStoppedLocked(reason code: String) {
         roomConsentGeneration &+= 1
+        // #199：拒绝 / 停机路径的失能兜底——起跑或 Teleop 被本地安全门拒绝的那一刻，机器人仍可能保持使能
+        //（Auto 跳过过渡段直接进 Teleop 时就是这样），作废本机局次的同时必须同步落下使能位并补发失能帧。
+        if snapshot.control.enabled {
+            snapshot.control.enabled = false
+            pendingDisable = pendingDisable ?? "room: \(code)"
+        }
         roomAbortLocked(reason: code)
         if roomConsent {
             roomConsent = false
@@ -706,9 +741,16 @@ public final class CoreBridge: @unchecked Sendable {
         let previous = globalStopState
         globalStopState = state
         if previous != state { appendLog("Global stop listener: \(state.name)") }
-        if !stopGateAllowsEnableLocked(), snapshot.control.enabled || sequencer.phase.isActive {
-            appendLog("Global stop listener lost while active: disabling")
-            stopForSafetyLocked(reason: "global stop lost")
+        // #200：联机武装倒数 / 过渡段 / 大厅 Ready 也受全局停机门禁管辖——失去放行条件时，
+        // 活跃局次立即中止并失能，仅大厅 Ready（没有局次）时收回同意并向房主撤回 Ready。
+        if !stopGateAllowsEnableLocked() {
+            if snapshot.control.enabled || sequencer.phase.isActive || roomRun.isActive {
+                appendLog("Global stop listener lost while active: disabling")
+                stopForSafetyLocked(reason: "global stop lost")
+            } else if roomConsent {
+                appendLog("Global stop listener lost while Ready: withdrawing consent")
+                roomStoppedLocked(reason: MatchRoomBridge.Abort.globalStopLost)
+            }
         }
         publishControlLocked()
         let disable = pendingDisable; pendingDisable = nil
@@ -721,9 +763,15 @@ public final class CoreBridge: @unchecked Sendable {
     public func setProbeSession(_ enabled: Bool) {
         lock.lock()
         probeSessionRequested = enabled
-        if !stopGateAllowsEnableLocked(), snapshot.control.enabled || sequencer.phase.isActive {
-            appendLog("Loopback probe exemption lost while active: disabling")
-            stopForSafetyLocked(reason: "global stop lost")
+        // #200：与 setGlobalStopState 同一张门禁真值表——探针豁免失效落在联机武装 / 过渡 / 大厅 Ready 上同样要收口。
+        if !stopGateAllowsEnableLocked() {
+            if snapshot.control.enabled || sequencer.phase.isActive || roomRun.isActive {
+                appendLog("Loopback probe exemption lost while active: disabling")
+                stopForSafetyLocked(reason: "global stop lost")
+            } else if roomConsent {
+                appendLog("Loopback probe exemption lost while Ready: withdrawing consent")
+                roomStoppedLocked(reason: MatchRoomBridge.Abort.globalStopLost)
+            }
         }
         publishControlLocked()
         let disable = pendingDisable; pendingDisable = nil
@@ -759,8 +807,11 @@ public final class CoreBridge: @unchecked Sendable {
     @discardableResult
     public func handleStopKey(_ key: StopKey, source: StopKeySource, textFocused: Bool, commandModified: Bool) -> Bool {
         lock.lock()
+        // #200：联机局次武装 / 进行中同样算「驾驶中」——武装倒数与过渡段 snapshot.enabled 为假、
+        // 单机 sequencer 空闲，漏掉 roomRun.isActive 会把全局 Space / Return 当空闲按键静默丢掉。
         let action = Self.stopAction(key: key, source: source, enabled: snapshot.control.enabled,
-                                     practice: sequencer.phase.isActive, autonomous: snapshot.control.mode == .autonomous,
+                                     practice: sequencer.phase.isActive || roomRun.isActive,
+                                     autonomous: snapshot.control.mode == .autonomous,
                                      textFocused: textFocused, commandModified: commandModified)
         lock.unlock()
         switch action {
@@ -841,6 +892,9 @@ public final class CoreBridge: @unchecked Sendable {
         let wasEnabled = snapshot.control.enabled
         snapshot.control.enabled = false
         abortPracticeLocked(audible: true)
+        // #199：「停止练习」遇活跃联机局次一并 fail-closed 中止——联机赛占着本机运行态时，
+        // 操作员的停止意图不得只停单机 Practice 而放任联机时间表继续推进。
+        if roomRun.isActive { roomStoppedLocked(reason: MatchRoomBridge.Abort.localDisable) }
         if wasEnabled { pendingDisable = pendingDisable ?? "a-stop" }
         publishControlLocked()
         let disable = pendingDisable; pendingDisable = nil
@@ -1210,10 +1264,16 @@ public final class CoreBridge: @unchecked Sendable {
         case .log(let line):
             appendLog(line)
         }
-        // 回环探针豁免失效（对端换成非回环）而本机仍使能或 Practice / 联机赛进行中：处理该事件的同一刻失能并中止
-        if !stopGateAllowsEnableLocked(), snapshot.control.enabled || sequencer.phase.isActive || roomRun.isActive {
-            appendLog("Loopback probe exemption lost while active: disabling")
-            stopForSafetyLocked(reason: "global stop lost")
+        // 回环探针豁免失效（对端换成非回环）而本机仍使能或 Practice / 联机赛进行中：处理该事件的同一刻失能并中止；
+        // #200：大厅 Ready（同意存续、尚无局次）同样要收回同意并撤回房主侧 Ready。
+        if !stopGateAllowsEnableLocked() {
+            if snapshot.control.enabled || sequencer.phase.isActive || roomRun.isActive {
+                appendLog("Loopback probe exemption lost while active: disabling")
+                stopForSafetyLocked(reason: "global stop lost")
+            } else if roomConsent {
+                appendLog("Loopback probe exemption lost while Ready: withdrawing consent")
+                roomStoppedLocked(reason: MatchRoomBridge.Abort.globalStopLost)
+            }
         }
         publishControlLocked()
         let disable = pendingDisable; pendingDisable = nil

@@ -193,6 +193,9 @@ struct RoomRunState: Equatable {
     /// 本机中止之后，房间里那一局是否已经结束。没结束的这段时间运行态锁继续生效：本机仍在那一局里，
     /// 只是不再使能；到 matchEnded（或离房、房主失联）为止。
     var roomMatchOver = true
+    /// #203：权威快照是否出现过 ≥ 本局局次号的局次状态（armed / running / finished）。
+    /// 错过开赛的成员从未武装过，手里的 lobby 快照可能是开赛前的旧帧——lobby 放锁需要这份证据。
+    var sawRoomMatch = false
 
     /// 武装或进行中。
     var isActive: Bool { step == .armed || step == .running }
@@ -359,6 +362,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
         static let startRefused = "startRefused"
         static let teleopRefused = "teleopRefused"
         static let startMissed = "startMissed"
+        static let globalStopLost = "globalStopLost"
         static let safetyStop = "safetyStop"
         /// CoreBridge 的停机原因 → 房间侧的原因码。不认识的停机一律按 safetyStop 作废联机局次：往失能方向走。
         static func forStop(_ reason: String) -> String {
@@ -404,8 +408,14 @@ public final class MatchRoomBridge: @unchecked Sendable {
     private let operationLock = NSLock()
     /// 异步的房间收尾与 Ready 撤回排在这条串行队列上，不占生命周期回调的调用线程。
     private let queue = DispatchQueue(label: "matchsticks.driverstaion.room-bridge", qos: .userInitiated)
+    /// 会话与状态的自有锁（#203）：桥接层持有房间传输 / 发现对象的生命周期。宿主（CoreBridge）进入 deinit 前
+    /// `weak var core` 已被清零，收尾路径必须不再依赖它——传输与发现的引用归本锁，shutdown 脱离 core 独立完成。
+    /// 锁序：operationLock → core.lock → stateLock → transport.state；stateLock 从不跨着传输层调用持有
+    /// （stop() / start() / 写连接都在锁外）。用递归锁：renderLocked 之类在 core.lock 内逐段取它，
+    /// 嵌套的落点函数（对账、事件环）不必先解锁，锁序仍是 core.lock → stateLock，绝不会反过来拿 core.lock。
+    private let stateLock = NSRecursiveLock()
 
-    // 以下状态全部归 CoreBridge.lock 保护。
+    // 以下状态全部归 stateLock 保护（#203 之前归 CoreBridge.lock；CoreBridge 经 withRoomLock 进来自会再拿 stateLock）。
     private var host: MatchRoomHostTransport?
     private var responder: MatchRoomDiscoveryResponder?
     private var client: MatchRoomClientTransport?
@@ -427,6 +437,13 @@ public final class MatchRoomBridge: @unchecked Sendable {
 
     func attach(to core: CoreBridge) {
         self.core = core
+    }
+
+    /// 拿会话状态锁执行一段代码（只在需要读/写 host / client / search / 事件环等时用）。
+    private func withStateLock<T>(_ body: () -> T) -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return body()
     }
 
     /// 一次命令的结果；code 为 nil 即成功。room 在最后统一渲染。
@@ -459,9 +476,12 @@ public final class MatchRoomBridge: @unchecked Sendable {
         }
         operationLock.lock()
         defer { operationLock.unlock() }
-        // 停机时挂起的房间收尾：命令线程先到就在这里兑现，之后新开的房间不会被随后的收尾关掉。
-        if operation != Operation.status, operation != Operation.interfaces, takeCloseRequest(core) {
-            tearDown(core)
+        if operation != Operation.status, operation != Operation.interfaces {
+            // 停机时挂起的房间收尾：命令线程先到就在这里兑现，之后新开的房间不会被随后的收尾关掉。
+            if takeCloseRequest() { tearDown() }
+            // #201：先把停机时挂起的 Ready 撤回发出去，再执行命令——房主安全停机瞬间调用 room_start_match
+            // 时，startMatch 还会在 core.lock 内复核 roomConsent，绝不带着过期同意广播开赛。
+            if takeUnreadyRequest() { withdrawReady() }
         }
         let outcome = dispatch(core, operation, jsonArguments)
         let room = core.withRoomLock { renderLocked(core) }
@@ -580,9 +600,11 @@ public final class MatchRoomBridge: @unchecked Sendable {
             return rejected(core, operation, Code.invalidArgument, "port must be an integer in 0...65535")
         }
         let occupied = core.withRoomLock { () -> Outcome? in
-            if host != nil { return Outcome(code: Code.alreadyHosting, detail: "already hosting a room") }
-            if let client, client.stage != .entry { return Outcome(code: Code.alreadyInRoom, detail: "already in a room") }
-            return nil
+            withStateLock {
+                if host != nil { return Outcome(code: Code.alreadyHosting, detail: "already hosting a room") }
+                if let client, client.stage != .entry { return Outcome(code: Code.alreadyInRoom, detail: "already in a room") }
+                return nil
+            }
         }
         if let occupied { return rejected(core, operation, occupied) }
 
@@ -617,10 +639,12 @@ public final class MatchRoomBridge: @unchecked Sendable {
             core.withRoomLock { core.appendLog("Room discovery responder failed: \(error)") }
         }
         core.withRoomLock {
-            host = transport
-            self.responder = responder
-            self.binding = binding.status
-            hostName = arguments.hostName
+            withStateLock {
+                host = transport
+                self.responder = responder
+                self.binding = binding.status
+                hostName = arguments.hostName
+            }
             core.roomResetLocked()
             pushEventLocked("stage", value: "hosting")
             core.appendLog("Room \(transport.roomCode?.rawValue ?? "------") hosted on \(endpoint)")
@@ -649,12 +673,14 @@ public final class MatchRoomBridge: @unchecked Sendable {
         // 绑在回环上就只向 127.0.0.1 单播（回环上的广播没有谁收得到）；绑在别处就发各网卡的定向广播
         let loopback = binding.transport == .loopback
         let occupied = core.withRoomLock { () -> Outcome? in
-            if host != nil { return Outcome(code: Code.alreadyHosting, detail: "the host does not search for rooms") }
-            if let client, client.stage != .entry { return Outcome(code: Code.alreadyInRoom, detail: "already in a room") }
-            return nil
+            withStateLock {
+                if host != nil { return Outcome(code: Code.alreadyHosting, detail: "the host does not search for rooms") }
+                if let client, client.stage != .entry { return Outcome(code: Code.alreadyInRoom, detail: "already in a room") }
+                return nil
+            }
         }
         if let occupied { return rejected(core, operation, occupied) }
-        core.withRoomLock { search }?.cancel()
+        withStateLock { search }?.cancel()
 
         let request = MatchRoomDiscoveryRequest(roomCode: code, port: UInt16(port), binding: binding.transport,
                                                 unicastHosts: loopback ? ["127.0.0.1"] : [], broadcast: !loopback,
@@ -670,17 +696,19 @@ public final class MatchRoomBridge: @unchecked Sendable {
             return rejected(core, operation, Code.discoveryFailed, "\(error)")
         }
         core.withRoomLock {
-            search = started
-            discoveryStarted = true
-            discoveryHits = []
-            self.binding = binding.status
+            withStateLock {
+                search = started
+                discoveryStarted = true
+                discoveryHits = []
+                self.binding = binding.status
+            }
             pushEventLocked("discovery", value: "started")
         }
         return Outcome()
     }
 
     private func discoveryCancel(_ core: CoreBridge) -> Outcome {
-        core.withRoomLock { search }?.cancel()
+        withStateLock { search }?.cancel()
         return Outcome()
     }
 
@@ -707,9 +735,11 @@ public final class MatchRoomBridge: @unchecked Sendable {
         case .refused(let outcome): return rejected(core, operation, outcome)
         }
         let occupied = core.withRoomLock { () -> Outcome? in
-            if host != nil { return Outcome(code: Code.alreadyHosting, detail: "a host joins no other room") }
-            if let client, client.stage != .entry { return Outcome(code: Code.alreadyInRoom, detail: "already in a room") }
-            return nil
+            withStateLock {
+                if host != nil { return Outcome(code: Code.alreadyHosting, detail: "a host joins no other room") }
+                if let client, client.stage != .entry { return Outcome(code: Code.alreadyInRoom, detail: "already in a room") }
+                return nil
+            }
         }
         if let occupied { return rejected(core, operation, occupied) }
         // 入口：给了房主地址就用它；没给就凭房间码取发现结果。两样都没有，不猜。
@@ -722,13 +752,13 @@ public final class MatchRoomBridge: @unchecked Sendable {
             endpoint = MatchRoomTransportEndpoint(host: address, port: UInt16(port))
             hit = nil
         } else {
-            let found = core.withRoomLock { discoveryHits.first { $0.roomCode == arguments.roomCode } }
+            let found = core.withRoomLock { withStateLock { discoveryHits.first { $0.roomCode == arguments.roomCode } } }
             guard let found else { return rejected(core, operation, Code.hostNotFound) }
             endpoint = MatchRoomTransportEndpoint(host: found.address, port: UInt16(found.port))
             hit = found
         }
         // 上一间房已经结束、链路线程还停在空闲上：先收掉
-        retireClient(core)
+        retireClient()
 
         let transport = MatchRoomClientTransport(
             random: configuration.random, clock: configuration.clock, timings: configuration.timings,
@@ -743,9 +773,11 @@ public final class MatchRoomBridge: @unchecked Sendable {
             return rejected(core, operation, Code.socketFailed, "\(error)")
         }
         core.withRoomLock {
-            client = transport
-            self.binding = binding.status
-            hostName = hit?.hostName ?? address
+            withStateLock {
+                client = transport
+                self.binding = binding.status
+                hostName = hit?.hostName ?? address
+            }
             core.roomResetLocked()
         }
         let outputs = transport.join(code: code, name: arguments.name)
@@ -755,14 +787,14 @@ public final class MatchRoomBridge: @unchecked Sendable {
 
     /// 离房。不在房间里是空操作（成功）。
     private func leave(_ core: CoreBridge) -> Outcome {
-        retireClient(core)
+        retireClient()
         return Outcome()
     }
 
     /// 房主把指定成员移出房间（同时移出当前局次、作废重连凭证并释放站位）。不能移出房主自己。
     private func kickMember(_ core: CoreBridge, _ arguments: KickArguments) -> Outcome {
         let operation = Operation.kickMember
-        guard let host = core.withRoomLock({ host }) else { return rejected(core, operation, Code.notHosting) }
+        guard let host = core.withRoomLock({ withStateLock { host } }) else { return rejected(core, operation, Code.notHosting) }
         guard let memberID = Self.memberID(arguments.memberID) else { return rejected(core, operation, Code.invalidMember) }
         if let reason = Self.rejection(in: host.removeMember(memberID)) { return rejected(core, operation, reason.code) }
         return Outcome()
@@ -777,15 +809,21 @@ public final class MatchRoomBridge: @unchecked Sendable {
         // 门禁与前置状态在锁内一次看清。同意先于命令成立：房主收到 Ready 可能紧接着就开赛，
         // 开赛帧回来时本机必须已经带着这份同意，否则那一局会被当成「没有同意」放掉。
         let gate = core.withRoomLock { () -> (refusal: CoreBridge.Refusal?, generation: UInt64) in
-            if !ready { return (isInRoomLocked() ? nil : .notInRoom, core.roomConsentGeneration) }
+            if !ready {
+                guard isInRoomLocked() else { return (.notInRoom, core.roomConsentGeneration) }
+                // #202：武装倒数期间取消 Ready：同意收回的同时同步中止本机局次（成员端与房主端一致），
+                // 到开赛时刻不会再使能；roomStartLocked 的同意复核是第二道防线。
+                core.roomStoppedLocked(reason: MatchRoomBridge.Abort.localDisable)
+                return (nil, core.roomConsentGeneration)
+            }
             if let refusal = core.roomReadyRefusalLocked() { return (refusal, core.roomConsentGeneration) }
             core.roomConsent = true
-            readyAcknowledged = false
+            withStateLock { readyAcknowledged = false }
             return (nil, core.roomConsentGeneration)
         }
         if let refusal = gate.refusal { return rejected(core, operation, refusal.rawValue) }
 
-        let current = core.withRoomLock { (host: host, client: client) }
+        let current = core.withRoomLock { withStateLock { (host: host, client: client) } }
         var outputs: [MatchRoomOutput] = []
         if let host = current.host {
             outputs = host.setReady(ready)
@@ -794,14 +832,16 @@ public final class MatchRoomBridge: @unchecked Sendable {
         }
         let reason = Self.rejection(in: outputs)
         core.withRoomLock {
-            if !ready || reason != nil {
-                core.roomConsent = false
-                readyAcknowledged = false
-            } else if core.roomConsentGeneration != gate.generation {
-                // 这次 Ready 发出去的路上停过机：同意已经收回，这一份不算，改撤回
-                unreadyPending = true
-            } else {
-                unreadyPending = false
+            withStateLock {
+                if !ready || reason != nil {
+                    core.roomConsent = false
+                    readyAcknowledged = false
+                } else if core.roomConsentGeneration != gate.generation {
+                    // 这次 Ready 发出去的路上停过机：同意已经收回，这一份不算，改撤回
+                    unreadyPending = true
+                } else {
+                    unreadyPending = false
+                }
             }
         }
         if let reason { return rejected(core, operation, reason.code) }
@@ -811,7 +851,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
     /// 房主给成员换站位。station 0–5：red1…red3、blue1…blue3。
     private func assignStation(_ core: CoreBridge, _ arguments: AssignArguments) -> Outcome {
         let operation = Operation.assignStation
-        guard let host = core.withRoomLock({ host }) else { return rejected(core, operation, Code.notHosting) }
+        guard let host = core.withRoomLock({ withStateLock { host } }) else { return rejected(core, operation, Code.notHosting) }
         guard let memberID = Self.memberID(arguments.memberID) else { return rejected(core, operation, Code.invalidMember) }
         guard let station = Self.station(arguments.station) else { return rejected(core, operation, Code.invalidStation) }
         if let reason = Self.rejection(in: host.assign(memberID, to: station)) { return rejected(core, operation, reason.code) }
@@ -821,7 +861,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
     /// 房主授予 / 撤销某个成员对某个阶段的时长编辑授权。
     private func setEditGrant(_ core: CoreBridge, _ arguments: EditGrantArguments) -> Outcome {
         let operation = Operation.setEditGrant
-        guard let host = core.withRoomLock({ host }) else { return rejected(core, operation, Code.notHosting) }
+        guard let host = core.withRoomLock({ withStateLock { host } }) else { return rejected(core, operation, Code.notHosting) }
         guard let memberID = Self.memberID(arguments.memberID) else { return rejected(core, operation, Code.invalidMember) }
         guard let phase = Self.phase(arguments.phase) else { return rejected(core, operation, Code.invalidPhase) }
         if let reason = Self.rejection(in: host.setEditGrant(arguments.allowed, for: memberID, phase: phase)) {
@@ -838,12 +878,15 @@ public final class MatchRoomBridge: @unchecked Sendable {
             return rejected(core, operation, Code.invalidDuration)
         }
         let seconds = arguments.seconds
-        let current = core.withRoomLock { (host: host, client: client) }
+        let current = core.withRoomLock { withStateLock { (host: host, client: client) } }
         if let host = current.host {
             if let reason = Self.rejection(in: host.setDuration(seconds, for: phase)) { return rejected(core, operation, reason.code) }
             return Outcome()
         }
-        guard let client = current.client, client.stage == .inRoom else { return rejected(core, operation, Code.notInRoom) }
+        guard let client = current.client else { return rejected(core, operation, Code.notInRoom) }
+        // #202：房主失联时改时长要报 hostLost（与 setReady / ADR-0024 §9 一致），不是 notInRoom
+        if client.stage == .hostLost { return rejected(core, operation, CoreBridge.Refusal.hostLost.rawValue) }
+        guard client.stage == .inRoom else { return rejected(core, operation, Code.notInRoom) }
         // 有没有授权由房主裁决；这里先按已采纳的权威快照挡一道，让命令当场给出原因码
         guard client.snapshot?.state.isLobby == true else { return rejected(core, operation, Code.notInLobby) }
         guard client.canEdit(phase) else { return rejected(core, operation, MatchRoomRejectReason.notEditable.code) }
@@ -854,18 +897,29 @@ public final class MatchRoomBridge: @unchecked Sendable {
     /// 房主发起同步开赛：只下发共同时间表与开赛时刻，不碰任何成员的使能。房主自己也按同一张时间表走。
     private func startMatch(_ core: CoreBridge) -> Outcome {
         let operation = Operation.startMatch
-        guard let host = core.withRoomLock({ host }) else { return rejected(core, operation, Code.notHosting) }
+        guard let host = core.withRoomLock({ withStateLock { host } }) else { return rejected(core, operation, Code.notHosting) }
         guard let before = host.snapshot else { return rejected(core, operation, Code.notHosting) }
         if let refusal = Self.startRefusal(before, canStart: host.canStart) {
             return rejected(core, operation, refusal)
         }
+        // #201：同意只在 core.lock 内复核——本机安全停机（急停 / 失能 / 锁屏）会当场收回同意并登记撤回，
+        // 房主安全停机瞬间调用 room_start_match 必须被拒，绝不带着过期同意广播全员开赛。
+        guard core.withRoomLock({ withStateLock { core.roomConsent && !unreadyPending } }) else {
+            return rejected(core, operation, Code.hostNotReady)
+        }
         let outputs = host.startMatch()
         if let reason = Self.rejection(in: outputs) { return rejected(core, operation, reason.code) }
-        // 房主权威不发自己的 matchArmed：从权威快照里读这一局，本机同样只在 Ready 同意下武装
+        // 房主权威不发自己的 matchArmed：从权威快照里读这一局，本机同样只在 Ready 同意下武装。
+        // 锁外读、锁内写：roomNoteMatchArmedLocked 必须持 core.lock（并发读写 logRing / roomRun / roomLastMatchID）。
         if let snapshot = host.snapshot, case .armed(let match) = snapshot.state,
            let me = snapshot.members.first(where: { $0.isHost }) {
-            core.roomNoteMatchArmedLocked(id: match.id, startAt: TimeInterval(match.startAtMs) / 1000,
-                                          schedule: snapshot.schedule, station: me.station)
+            let matchID = match.id
+            let startAt = TimeInterval(match.startAtMs) / 1000
+            let schedule = snapshot.schedule
+            let station = me.station
+            core.withRoomLock {
+                core.roomNoteMatchArmedLocked(id: matchID, startAt: startAt, schedule: schedule, station: station)
+            }
         }
         return Outcome()
     }
@@ -873,7 +927,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
     /// 房主中止本局：只有失能方向——所有参赛成员的本机练习输出随之结束。
     private func abortMatch(_ core: CoreBridge) -> Outcome {
         let operation = Operation.abortMatch
-        guard let host = core.withRoomLock({ host }) else { return rejected(core, operation, Code.notHosting) }
+        guard let host = core.withRoomLock({ withStateLock { host } }) else { return rejected(core, operation, Code.notHosting) }
         if let refusal = Self.noActiveMatch(host.snapshot) { return rejected(core, operation, refusal) }
         if let reason = Self.rejection(in: host.abortMatch()) { return rejected(core, operation, reason.code) }
         return Outcome()
@@ -882,7 +936,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
     /// 上一局结束后回大厅，准备下一轮。
     private func returnToLobby(_ core: CoreBridge) -> Outcome {
         let operation = Operation.returnToLobby
-        guard let host = core.withRoomLock({ host }) else { return rejected(core, operation, Code.notHosting) }
+        guard let host = core.withRoomLock({ withStateLock { host } }) else { return rejected(core, operation, Code.notHosting) }
         if let snapshot = host.snapshot, case .finished = snapshot.state {} else {
             return rejected(core, operation, MatchRoomRejectReason.noActiveMatch.code)
         }
@@ -893,8 +947,8 @@ public final class MatchRoomBridge: @unchecked Sendable {
     /// 关房：成员先收到 roomClosed（当帧失能并中止），随后停监听、收掉全部连接。
     private func closeRoom(_ core: CoreBridge) -> Outcome {
         let operation = Operation.closeRoom
-        guard core.withRoomLock({ host }) != nil else { return rejected(core, operation, Code.notHosting) }
-        closeHost(core)
+        guard core.withRoomLock({ withStateLock { host } }) != nil else { return rejected(core, operation, Code.notHosting) }
+        closeHost()
         return Outcome()
     }
 
@@ -902,12 +956,14 @@ public final class MatchRoomBridge: @unchecked Sendable {
 
     /// 收掉房间的全部监听、连接与线程：开着房先关房（成员收到 roomClosed），在房间里先离房。
     /// 停传输要等后台线程退出，最长数秒——只许在 queue 或命令线程上调用。
+    /// #203：不依赖 core——宿主进入 deinit 前 weak core 已被清零，收尾必须脱离它独立完成；
+    /// 传输 / 发现引用归 stateLock，停的时候都在锁外，后台线程的回调此刻只会因 core == nil 而提前返回。
+    /// 无条件收尾（取走挂起的登记只是防止命令线程重复关房）：deinit 路径上没有 stop() 打前站，登记未必在。
     func shutdown() {
-        guard let core else { return }
         operationLock.lock()
         defer { operationLock.unlock() }
-        _ = takeCloseRequest(core)
-        tearDown(core)
+        _ = takeCloseRequest()
+        tearDown()
     }
 
     /// 把收尾排到后台：桥接对象释放时用。桥接对象比 CoreBridge 活得久到收尾做完为止。
@@ -917,54 +973,64 @@ public final class MatchRoomBridge: @unchecked Sendable {
 
     /// 锁外调用：有挂起的房间收尾 / Ready 撤回 / 空闲链路回收，就排到 queue 上。
     func drainPending() {
-        let pending = core?.withRoomLock { closePending || unreadyPending || retirePending } ?? false
+        let pending = withStateLock { closePending || unreadyPending || retirePending }
         guard pending else { return }
         queue.async { self.runPending() }
     }
 
     private func runPending() {
-        guard let core else { return }
         operationLock.lock()
         defer { operationLock.unlock() }
-        if takeCloseRequest(core) {
-            tearDown(core)
+        if takeCloseRequest() {
+            tearDown()
             return
         }
-        let unready = core.withRoomLock {
-            let due = unreadyPending
-            unreadyPending = false
-            return due
+        if takeUnreadyRequest() { withdrawReady() }
+        if takeRetireRequest() {
+            let client = withStateLock { self.client }
+            if let client, client.stage == .entry { retireClient() }
         }
-        if unready { withdrawReady(core) }
-        let retire = core.withRoomLock {
-            let due = retirePending
-            retirePending = false
-            return due
-        }
-        if retire, let client = core.withRoomLock({ client }), client.stage == .entry { retireClient(core) }
     }
 
     /// 停机时挂起的收尾：取走登记（只兑现一次）。调用方持有 operationLock。
-    private func takeCloseRequest(_ core: CoreBridge) -> Bool {
-        core.withRoomLock {
+    private func takeCloseRequest() -> Bool {
+        withStateLock {
             let due = closePending
             closePending = false
             return due
         }
     }
 
-    private func tearDown(_ core: CoreBridge) {
-        closeHost(core)
-        retireClient(core)
-        core.withRoomLock { search }?.cancel()
+    /// 停机时挂起的 Ready 撤回：取走登记（只兑现一次）。调用方持有 operationLock。
+    private func takeUnreadyRequest() -> Bool {
+        withStateLock {
+            let due = unreadyPending
+            unreadyPending = false
+            return due
+        }
     }
 
-    private func closeHost(_ core: CoreBridge) {
-        let host = core.withRoomLock { host }
+    /// 房间结束后的空闲链路回收：取走登记（只兑现一次）。调用方持有 operationLock。
+    private func takeRetireRequest() -> Bool {
+        withStateLock {
+            let due = retirePending
+            retirePending = false
+            return due
+        }
+    }
+
+    private func tearDown() {
+        closeHost()
+        retireClient()
+        withStateLock { search }?.cancel()
+    }
+
+    private func closeHost() {
+        let host = withStateLock { host }
         guard let host else { return }
         // 开着房时先关房：roomClosed 与 disableAndAbort 经 handle 交回 CoreBridge；之后停发现应答与监听、等后台线程退出
         host.stop()
-        core.withRoomLock {
+        withStateLock {
             let responder = self.responder
             self.responder = nil
             if self.host === host { self.host = nil }
@@ -974,11 +1040,12 @@ public final class MatchRoomBridge: @unchecked Sendable {
     }
 
     /// 成员离房并停掉链路线程。在房间里时先发离房命令：disableAndAbort(.leftRoom) 与 roomEnded 经 handle 交回。
-    private func retireClient(_ core: CoreBridge) {
-        guard let client = core.withRoomLock({ client }) else { return }
+    private func retireClient() {
+        let client = withStateLock { client }
+        guard let client else { return }
         let wasInRoom = client.stage != .entry
         client.stop()
-        core.withRoomLock {
+        withStateLock {
             if self.client === client { self.client = nil }
             retirePending = false
             if wasInRoom { pushEventLocked("stage", value: "idle") }
@@ -986,8 +1053,8 @@ public final class MatchRoomBridge: @unchecked Sendable {
     }
 
     /// 向房主撤回 Ready：停机之后，或 Ready 发出去的路上停过机。
-    private func withdrawReady(_ core: CoreBridge) {
-        let current = core.withRoomLock { (host: host, client: client) }
+    private func withdrawReady() {
+        let current = withStateLock { (host: host, client: client) }
         if let host = current.host { _ = host.setReady(false) }
         if let client = current.client { _ = client.setReady(false) }
     }
@@ -996,18 +1063,18 @@ public final class MatchRoomBridge: @unchecked Sendable {
 
     /// 退出 / 关窗：房间的监听与连接随后收掉。不在这个调用栈上做——停传输要等后台线程，而这里是生命周期回调。
     func noteCloseLocked() {
-        closePending = true
+        withStateLock { closePending = true }
     }
 
     /// 同意收回之后向房主撤回 Ready。调用栈可能是控制环回调或停机入口，不能在那里发：登记后由 drainPending 排出去。
     func clearConsentLocked() {
-        unreadyPending = true
+        withStateLock { unreadyPending = true }
     }
 
     /// 测试钩子的落点（锁内）：同意成立、尚未被房主确认。
     func raiseConsentForTestLocked(_ core: CoreBridge) {
         core.roomConsent = true
-        readyAcknowledged = false
+        withStateLock { readyAcknowledged = false }
     }
 
     /// 成员端的 Ready 同意是否还站得住（锁内，每次出状态时对一遍房主的权威快照）。
@@ -1017,29 +1084,64 @@ public final class MatchRoomBridge: @unchecked Sendable {
     /// - 还没确认过的同意：房间已经离开大厅而本机不在那一局的参赛名单里——开赛之后才到的那条 Ready，
     ///   房主不会接受了（被明确拒绝的那一种在 `.rejected` 里当场收回）。
     /// - 已确认过的同意不动：确认过就说明房主把它算进了参赛名单，本机随后的武装归 CoreBridge 裁决。
+    /// - #202：不在房间里（入房失败、被移出后重连中等）时，本机记录的同意没有落点，立即对账清零——
+    ///   大厅里被踢出的 Ready 成员会先进入 rejoining，快照还是旧的，不清理会瞬态残留 ready.consent = true。
     ///
-    /// 只收回本机记录，不向房主发撤回：这两种情况下房主那一边本来就没有本机的 Ready。
+    /// 只收回本机记录，不向房主发撤回：这几种情况下房主那一边本来就没有本机的 Ready。
     /// 武装或进行中的本机局次不在这里碰。
     private func reconcileConsentLocked(_ core: CoreBridge) {
-        guard core.roomConsent, !core.roomRun.isActive, let client, case .inRoom = client.stage,
-              let snapshot = client.snapshot, let memberID = client.memberID,
-              let me = snapshot.members.first(where: { $0.id == memberID }) else { return }
-        if me.isReady {
-            readyAcknowledged = true
-            return
+        withStateLock {
+            if let client, client.stage != .inRoom, client.stage != .hostLost, core.roomConsent {
+                lowerConsentLocked(core, why: "notInRoom")
+                return
+            }
+            guard core.roomConsent, !core.roomRun.isActive, let client, case .inRoom = client.stage,
+                  let snapshot = client.snapshot, let memberID = client.memberID,
+                  let me = snapshot.members.first(where: { $0.id == memberID }) else { return }
+            if me.isReady {
+                readyAcknowledged = true
+                return
+            }
+            switch snapshot.state {
+            case .lobby:
+                break
+            case .armed(let match), .running(let match), .finished(let match, _):
+                if !match.participants.contains(where: { $0.id == memberID }) { lowerConsentLocked(core, why: "notListed") }
+            }
         }
-        switch snapshot.state {
-        case .lobby:
-            break
-        case .armed(let match), .running(let match), .finished(let match, _):
-            if !match.participants.contains(where: { $0.id == memberID }) { lowerConsentLocked(core, why: "notListed") }
+    }
+
+    /// 本机已中止的局次是否已被权威快照越过（#203）：快照已结束、房主已经换到更新的局次，或（快照回到大厅且
+    /// 本局确曾在权威快照里出现过）时，放开运行态锁。不再只等 .local(.matchEnded)——错过开赛 / 被房主移出后
+    /// 客户端已经把 match = nil，再也不发 matchEnded；房主局终回大厅时成员若还锁着，就会永久卡死在 roomMatchActive。
+    private func reconcileMatchOverLocked(_ core: CoreBridge) {
+        withStateLock {
+            guard core.roomRun.step == .aborted, !core.roomRun.roomMatchOver else { return }
+            guard let snapshot = snapshotStateLocked() else { return }
+            let over: Bool
+            switch snapshot {
+            case .finished:
+                over = true
+            case .armed(let match), .running(let match):
+                guard match.id.rawValue >= (core.roomRun.matchID ?? 0) else { return }
+                core.roomRun.sawRoomMatch = true
+                // 房主已经换到更新的局次：被中止的那一局必然已收尾（从紧：同号仍锁着）
+                over = match.id.rawValue > (core.roomRun.matchID ?? 0)
+            case .lobby:
+                // 大厅快照只在「本局确曾出现过」之后才算数：错过开赛的成员手里可能还是开赛前的旧大厅帧
+                over = core.roomRun.sawRoomMatch
+            }
+            if over {
+                core.roomRun.roomMatchOver = true
+                core.appendLog("Room match \(core.roomRun.matchID ?? 0) over (authoritative snapshot): controls unlocked")
+            }
         }
     }
 
     /// 收回本机记录的 Ready 同意（锁内），记一条 readyWithdrawn 事件。
     private func lowerConsentLocked(_ core: CoreBridge, why reason: String) {
         core.roomConsent = false
-        readyAcknowledged = false
+        withStateLock { readyAcknowledged = false }
         pushEventLocked("readyWithdrawn", value: reason)
         core.appendLog("Room Ready consent withdrawn: \(reason)")
     }
@@ -1060,30 +1162,36 @@ public final class MatchRoomBridge: @unchecked Sendable {
     }
 
     private func pushEventLocked(_ kind: String, value: String? = nil, detail: String? = nil) {
-        eventSeq &+= 1
-        events.append(RoomStatus.Event(seq: eventSeq, kind: kind, value: value, detail: detail))
-        if events.count > eventLimit { events.removeFirst(events.count - eventLimit) }
+        withStateLock {
+            eventSeq &+= 1
+            events.append(RoomStatus.Event(seq: eventSeq, kind: kind, value: value, detail: detail))
+            if events.count > eventLimit { events.removeFirst(events.count - eventLimit) }
+        }
     }
 
     /// 本机此刻在不在一间房里：房主开着房，或成员已入房 / 失联等待中。
     func isInRoomLocked() -> Bool {
-        if host != nil { return true }
-        guard let client else { return false }
-        return client.stage == .inRoom || client.stage == .hostLost
+        withStateLock {
+            if host != nil { return true }
+            guard let client else { return false }
+            return client.stage == .inRoom || client.stage == .hostLost
+        }
     }
 
     /// Ready 的前置状态（安全门之前）：不在房间里、链路失联、房间不在大厅。
     func readyBlockedLocked() -> CoreBridge.Refusal? {
-        if let host { return host.snapshot?.state.isLobby == true ? nil : .notInLobby }
-        guard let client else { return .notInRoom }
-        switch client.stage {
-        case .entry, .joining, .rejoining: return .notInRoom
-        case .hostLost: return .hostLost
-        case .inRoom: return client.snapshot?.state.isLobby == true ? nil : .notInLobby
+        withStateLock {
+            if let host { return host.snapshot?.state.isLobby == true ? nil : .notInLobby }
+            guard let client else { return .notInRoom }
+            switch client.stage {
+            case .entry, .joining, .rejoining: return .notInRoom
+            case .hostLost: return .hostLost
+            case .inRoom: return client.snapshot?.state.isLobby == true ? nil : .notInLobby
+            }
         }
     }
 
-    /// 房主权威快照里的房间状态；不在房间里为 nil。
+    /// 房主权威快照里的房间状态；不在房间里为 nil。调用方须已持有 stateLock（或经 withStateLock 进来）。
     func snapshotStateLocked() -> MatchRoomRoomState? {
         if let host { return host.snapshot?.state }
         return client?.snapshot?.state
@@ -1091,73 +1199,79 @@ public final class MatchRoomBridge: @unchecked Sendable {
 
     /// 房间里的比赛武装或进行中（房主权威快照说了算）。本机参不参赛都一样。
     func roomMatchActiveLocked() -> Bool {
-        switch snapshotStateLocked() {
-        case .armed, .running: return true
-        case .lobby, .finished, nil: return false
+        withStateLock {
+            switch snapshotStateLocked() {
+            case .armed, .running: return true
+            case .lobby, .finished, nil: return false
+            }
         }
     }
 
     /// 交给前端的完整房间状态（CoreBridge 的锁内）。只读传输层的视图：那些视图只拿传输层自己的状态锁。
     func renderLocked(_ core: CoreBridge) -> RoomStatus {
+        // #203：每次出状态都对账一次权威快照，本机中止的局次一经越过就放开运行态锁
+        reconcileMatchOverLocked(core)
         reconcileConsentLocked(core)
         var status = RoomStatus()
-        status.lastError = lastError
-        status.events = events
-        status.binding = binding
-        if let host {
-            status.role = "host"
-            status.stage = host.isHosting ? "hosting" : "idle"
-            status.roomCode = host.roomCode?.rawValue
-            status.port = host.boundEndpoint.map { Int($0.port) }
-            if let snapshot = host.snapshot {
-                status.snapshot = Self.json(snapshot)
-                if let me = snapshot.members.first(where: { $0.isHost }) { status.local = Self.localJSON(me) }
-                status.edit = RoomStatus.Edit(auto: true, transition: true, teleop: true)
-                var canReturnToLobby = false
-                if case .finished = snapshot.state { canReturnToLobby = true }
-                status.start = RoomStatus.Start(canStart: host.canStart,
-                                                refusal: Self.startRefusal(snapshot, canStart: host.canStart),
-                                                canAbort: Self.noActiveMatch(snapshot) == nil,
-                                                canReturnToLobby: canReturnToLobby)
-            }
-        } else if let client {
-            switch client.stage {
-            case .entry: break
-            case .joining: status.stage = "joining"
-            case .rejoining: status.stage = "rejoining"
-            case .inRoom: status.stage = "inRoom"
-            case .hostLost: status.stage = "hostLost"
-            }
-            status.role = status.stage == "idle" ? "none" : "member"
-            // 已经回到入口（房间结束、入房失败）就不再报房主入口：那是上一间房的
-            if client.stage != .entry {
-                switch client.linkState {
-                case .idle: break
-                case .waiting: status.link = "waiting"
-                case .connecting: status.link = "connecting"
-                case .connected: status.link = "connected"
-                }
-                status.roomCode = client.roomCode?.rawValue
-                status.port = Int(client.configuration.endpoint.port)
-                status.hostAddress = client.configuration.endpoint.host
-                status.hostName = hostName
-                status.memberID = client.memberID.map { Int($0.rawValue) }
-                if let snapshot = client.snapshot, let memberID = client.memberID,
-                   let me = snapshot.members.first(where: { $0.id == memberID }) {
+        withStateLock {
+            status.lastError = lastError
+            status.events = events
+            status.binding = binding
+            if let host {
+                status.role = "host"
+                status.stage = host.isHosting ? "hosting" : "idle"
+                status.roomCode = host.roomCode?.rawValue
+                status.port = host.boundEndpoint.map { Int($0.port) }
+                if let snapshot = host.snapshot {
                     status.snapshot = Self.json(snapshot)
-                    status.local = Self.localJSON(me)
+                    if let me = snapshot.members.first(where: { $0.isHost }) { status.local = Self.localJSON(me) }
+                    status.edit = RoomStatus.Edit(auto: true, transition: true, teleop: true)
+                    var canReturnToLobby = false
+                    if case .finished = snapshot.state { canReturnToLobby = true }
+                    status.start = RoomStatus.Start(canStart: host.canStart,
+                                                    refusal: Self.startRefusal(snapshot, canStart: host.canStart),
+                                                    canAbort: Self.noActiveMatch(snapshot) == nil,
+                                                    canReturnToLobby: canReturnToLobby)
                 }
-                status.edit = RoomStatus.Edit(auto: client.canEdit(.auto), transition: client.canEdit(.transition),
-                                              teleop: client.canEdit(.teleop))
+            } else if let client {
+                switch client.stage {
+                case .entry: break
+                case .joining: status.stage = "joining"
+                case .rejoining: status.stage = "rejoining"
+                case .inRoom: status.stage = "inRoom"
+                case .hostLost: status.stage = "hostLost"
+                }
+                status.role = status.stage == "idle" ? "none" : "member"
+                // 已经回到入口（房间结束、入房失败）就不再报房主入口：那是上一间房的
+                if client.stage != .entry {
+                    switch client.linkState {
+                    case .idle: break
+                    case .waiting: status.link = "waiting"
+                    case .connecting: status.link = "connecting"
+                    case .connected: status.link = "connected"
+                    }
+                    status.roomCode = client.roomCode?.rawValue
+                    status.port = Int(client.configuration.endpoint.port)
+                    status.hostAddress = client.configuration.endpoint.host
+                    status.hostName = hostName
+                    status.memberID = client.memberID.map { Int($0.rawValue) }
+                    if let snapshot = client.snapshot, let memberID = client.memberID,
+                       let me = snapshot.members.first(where: { $0.id == memberID }) {
+                        status.snapshot = Self.json(snapshot)
+                        status.local = Self.localJSON(me)
+                    }
+                    status.edit = RoomStatus.Edit(auto: client.canEdit(.auto), transition: client.canEdit(.transition),
+                                                  teleop: client.canEdit(.teleop))
+                }
+            }
+            if discoveryStarted {
+                status.discovery = RoomStatus.Discovery(running: search?.isRunning ?? false, hits: discoveryHits)
             }
         }
         status.run = runLocked(core)
         let refusal = core.roomReadyRefusalLocked()
         status.ready = RoomStatus.Ready(consent: core.roomConsent, canReady: refusal == nil, refusal: refusal?.rawValue)
         status.controlsLocked = core.roomRun.locksControl || roomMatchActiveLocked()
-        if discoveryStarted {
-            status.discovery = RoomStatus.Discovery(running: search?.isRunning ?? false, hits: discoveryHits)
-        }
         return status
     }
 
@@ -1199,7 +1313,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
         guard let core, !outputs.isEmpty else { return }
         core.withRoomControl { core in
             // 已经换掉的传输对象迟到的输出不认
-            if let source, source !== host, source !== client { return }
+            if let source, !withStateLock({ source === host || source === client }) { return }
             for output in outputs { consume(output, core: core) }
         }
     }
@@ -1222,12 +1336,18 @@ public final class MatchRoomBridge: @unchecked Sendable {
         case .matchArmed(let id, let startIn):
             // 成员端：开赛时刻、时间表与站位都是房主权威的。已采纳的本机时间线在，就用它的开赛时刻与时间表；
             // 否则按事件里的余量从现在算起、时间表取已采纳的权威快照。站位一律取权威快照里本机那一条。
-            if let client, let snapshot = client.snapshot, let memberID = client.memberID,
-               let me = snapshot.members.first(where: { $0.id == memberID }) {
+            // 本函数由 handle 的 core.withRoomControl 持 core.lock 调用：下面的 roomNoteMatchArmedLocked 已持锁
+            //（源码守卫 ⑮④ 把 consume(_ event: 列为唯一白名单）。
+            let arm = withStateLock { () -> (startAt: TimeInterval, schedule: MatchRoomSchedule, station: AllianceStation)? in
+                guard let client, let snapshot = client.snapshot, let memberID = client.memberID,
+                      let me = snapshot.members.first(where: { $0.id == memberID }) else { return nil }
                 let timeline = client.match.flatMap { $0.id == id ? $0 : nil }
                 let startAt = timeline?.startAt ?? (configuration.clock.now() + startIn)
                 let schedule = timeline?.schedule ?? snapshot.schedule
-                core.roomNoteMatchArmedLocked(id: id, startAt: startAt, schedule: schedule, station: me.station)
+                return (startAt, schedule, me.station)
+            }
+            if let arm {
+                core.roomNoteMatchArmedLocked(id: id, startAt: arm.startAt, schedule: arm.schedule, station: arm.station)
             }
             pushEventLocked("matchArmed", value: String(id.rawValue))
         case .matchStarted(let id):
@@ -1254,6 +1374,8 @@ public final class MatchRoomBridge: @unchecked Sendable {
             pushEventLocked("joined", value: String(memberID.rawValue))
         case .reattached:
             core.roomConsent = false
+            // #203：接回的那一刻就拿权威快照对账一次——被中止的局次若已结束 / 回大厅，当场放开运行态锁
+            reconcileMatchOverLocked(core)
             pushEventLocked("reattached")
         case .joinFailed(let failure):
             lastError = RoomStatus.Failure(operation: Operation.join, code: Self.code(failure), detail: nil)
@@ -1293,8 +1415,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
     }
 
     private func noteHit(_ hit: MatchRoomDiscoveryHit) {
-        guard let core else { return }
-        core.withRoomLock {
+        withStateLock {
             let entry = RoomStatus.Hit(roomCode: hit.roomCode.rawValue, hostName: hit.hostName,
                                        address: hit.address, port: Int(hit.port))
             if !discoveryHits.contains(entry) { discoveryHits.append(entry) }
@@ -1315,7 +1436,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
 
     /// 命令被拒：原因码当场回给调用方，也记进 lastError 与事件环（命令返回后前端还能查到）。
     private func rejected(_ core: CoreBridge, _ operation: String, _ code: String, _ detail: String? = nil) -> Outcome {
-        core.withRoomLock {
+        withStateLock {
             lastError = RoomStatus.Failure(operation: operation, code: code, detail: detail)
             pushEventLocked("rejected", value: code, detail: operation)
         }

@@ -519,3 +519,54 @@ fn bad_calls_come_back_as_structured_errors() {
     assert_eq!(call(&core, room::operation::LEAVE, serde_json::json!({}))["ok"], true, "不在房间里时离房是空操作");
     let _ = core.stop();
 }
+
+// MARK: ④ 心跳载荷的驾驶态：联机武装 / 进行中也算驾驶中（Issue #200）
+
+fn beat(status: Value) -> (bool, bool, bool, i64, i64) {
+    matchsticks_driver_station_lib::core::ui_beat_driving(&status)
+}
+
+#[test]
+fn room_armed_and_running_count_as_driving_in_the_ui_beat() {
+    // 空闲：什么都不算驾驶中
+    let idle = serde_json::json!({
+        "enabled": false, "mode": 0, "alliance": 0,
+        "practice": { "active": false }, "room": { "run": { "state": "idle" } }
+    });
+    let (enabled, practice, autonomous, mode, alliance) = beat(idle);
+    assert!(!enabled && !practice && !autonomous && mode == 0 && alliance == 0, "空闲时心跳载荷不报驾驶中");
+
+    // 联机武装倒数：enabled 与 practice.active 都是 false，room.run.state = armed 必须补进驾驶态
+    for state in ["armed", "running"] {
+        let room = serde_json::json!({
+            "enabled": false, "mode": 0, "alliance": 0,
+            "practice": { "active": false }, "room": { "run": { "state": state } }
+        });
+        let (enabled, practice, autonomous, _, _) = beat(room);
+        assert!(!enabled && practice && !autonomous,
+            "room.run.state = {state}：practice 必须为 true（shell_bridge.js 凭它拦输入框内 / 带修饰键的前台停机键）");
+    }
+
+    // 房主端同样的真值表：房主自己的 run.state 也会是 armed / running
+    let host_running = serde_json::json!({
+        "enabled": true, "mode": 2, "alliance": 0,
+        "practice": { "active": false }, "room": { "run": { "state": "running" } }
+    });
+    let (enabled, practice, autonomous, mode, alliance) = beat(host_running);
+    assert!(enabled && practice && autonomous && mode == 2 && alliance == 0,
+        "已使能的 Autonomous 局次：enabled / practice / autonomous 都为真");
+
+    // 单机 Practice 的旧判定原样保留
+    let solo = serde_json::json!({
+        "enabled": false, "mode": 0, "alliance": 0,
+        "practice": { "active": true }, "room": { "run": { "state": "idle" } }
+    });
+    assert!(beat(solo).1, "单机 Practice 进行中：practice 为 true");
+
+    // 大厅里的 Ready（armed / running 之外的联机态）不算驾驶中：没起跑的 Ready 不拦输入框按键
+    let lobby_ready = serde_json::json!({
+        "enabled": false, "mode": 0, "alliance": 0,
+        "practice": { "active": false }, "room": { "run": { "state": "idle" }, "ready": { "consent": true } }
+    });
+    assert!(!beat(lobby_ready).1, "大厅 Ready（没有局次）：practice 仍为 false");
+}
