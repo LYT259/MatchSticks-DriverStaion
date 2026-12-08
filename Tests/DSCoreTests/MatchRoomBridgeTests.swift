@@ -1472,15 +1472,28 @@ private func roomBridgeCABITests() {
         defer { ds_core_free_string(pointer) }
         return String(cString: pointer)
     }
-    check(call(nil, nil).contains("unknownOperation"), "operation 为空：unknownOperation")
-    check(call("", "{}").contains("unknownOperation"), "未知命令：unknownOperation")
-    check(call("status", nil).contains("invalidArgument"), "arguments 为空：invalidArgument")
-    check(call("status", "[]").contains("invalidArgument"), "arguments 不是对象：invalidArgument")
-    check(call("status", "{bad").contains("invalidArgument"), "arguments 不是 JSON：invalidArgument")
+    // 只看回复顶层的 ok / code。room 里带着 lastError 与事件环，上一次被拒的原因码会留在里面，
+    // 拿整份回复做子串匹配会被它糊弄过去。
+    func reply(_ operation: String?, _ arguments: String?) -> (ok: Bool, code: String?) {
+        guard let data = call(operation, arguments).data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return (false, "<不是 JSON 对象>") }
+        return (object["ok"] as? Bool ?? false, object["code"] as? String)
+    }
+    check(reply(nil, nil).code == "unknownOperation", "operation 为空：unknownOperation")
+    check(reply("", "{}").code == "unknownOperation", "未知命令：unknownOperation")
+    check(reply("status", nil).code == "invalidArgument", "arguments 为空：invalidArgument")
+    check(reply("status", "{bad").code == "invalidArgument", "arguments 不是 JSON：invalidArgument")
+    // 参数体不是 JSON 对象：无参命令也不许收下（空结构体解任何值都不报错，必须挡在解码之前）
+    for bad in ["[]", "null", "123", "\"x\"", "true"] {
+        let result = reply("status", bad)
+        check(!result.ok && result.code == "invalidArgument",
+              "参数不是 JSON 对象（\(bad)）：invalidArgument（实际 ok=\(result.ok) code=\(result.code ?? "nil")）")
+    }
+    let result = reply("status", "{}")
+    check(result.ok && result.code == nil, "status 成功：ok 且没有 code（实际 ok=\(result.ok) code=\(result.code ?? "nil")）")
     let status = call("status", "{}")
-    check(status.contains("\"role\":\"none\"") && status.contains("\"room\":") && status.contains("\"ok\":true"),
-          "status 返回完整房间状态（\(status.prefix(120))）")
-    check(call("nope", "{}").contains("unknownOperation"), "不存在的命令：unknownOperation")
+    check(status.contains("\"role\":\"none\"") && status.contains("\"room\":"), "status 返回完整房间状态（\(status.prefix(120))）")
+    check(reply("nope", "{}").code == "unknownOperation", "不存在的命令：unknownOperation")
     check(String(cString: ds_core_version()) == "0.2.0-ffi.0", "版本串不变：新增入口是追加，不是 ABI 的破坏性变更")
 }
 
