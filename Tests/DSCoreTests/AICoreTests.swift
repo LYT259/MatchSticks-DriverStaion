@@ -1195,8 +1195,9 @@ func aiSafePathTests() {
         #if os(Windows)
         lands("escape/../new.txt", at: "root/new.txt", insideRoot: true,
               ".. after a link is folded before the link is followed")
-        lands("alias/../escape/../new.txt", at: "outside/sub/new.txt", insideRoot: false,
-              "a link that no .. consumes stays in the path and is followed")
+        // 两个链接各跟一个 .. 也一样：都按写法抵消，哪个链接都不跟随（实测 Windows 11：alias\..\escape\..\x 打开的是 root\x）
+        lands("alias/../escape/../new.txt", at: "root/new.txt", insideRoot: true,
+              "every .. is folded against the spelling; neither link is followed")
         #else
         lands("escape/../new.txt", at: "outside/new.txt", insideRoot: false,
               ".. behind a link out of the root goes up from where the link points")
