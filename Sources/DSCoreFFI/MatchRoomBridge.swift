@@ -808,18 +808,27 @@ public final class MatchRoomBridge: @unchecked Sendable {
         let ready = arguments.ready
         // 门禁与前置状态在锁内一次看清。同意先于命令成立：房主收到 Ready 可能紧接着就开赛，
         // 开赛帧回来时本机必须已经带着这份同意，否则那一局会被当成「没有同意」放掉。
-        let gate = core.withRoomLock { () -> (refusal: CoreBridge.Refusal?, generation: UInt64) in
-            if !ready {
-                guard isInRoomLocked() else { return (.notInRoom, core.roomConsentGeneration) }
+        var gate: (refusal: CoreBridge.Refusal?, generation: UInt64) = (nil, 0)
+        if !ready {
+            // #212：取消路径走 withRoomControl——中止联机局次若落下了使能位，当帧发布状态并锁外补发失能帧；
+            // 撤回不登记挂起（withdrawReady: false）：紧随其后的同步 setReady(false) 就是那次撤回。
+            core.withRoomControl { core in
+                guard isInRoomLocked() else {
+                    gate = (.notInRoom, core.roomConsentGeneration)
+                    return
+                }
                 // #202：武装倒数期间取消 Ready：同意收回的同时同步中止本机局次（成员端与房主端一致），
                 // 到开赛时刻不会再使能；roomStartLocked 的同意复核是第二道防线。
-                core.roomStoppedLocked(reason: MatchRoomBridge.Abort.localDisable)
+                core.roomStoppedLocked(reason: MatchRoomBridge.Abort.localDisable, withdrawReady: false)
+                gate = (nil, core.roomConsentGeneration)
+            }
+        } else {
+            gate = core.withRoomLock { () -> (refusal: CoreBridge.Refusal?, generation: UInt64) in
+                if let refusal = core.roomReadyRefusalLocked() { return (refusal, core.roomConsentGeneration) }
+                core.roomConsent = true
+                withStateLock { readyAcknowledged = false }
                 return (nil, core.roomConsentGeneration)
             }
-            if let refusal = core.roomReadyRefusalLocked() { return (refusal, core.roomConsentGeneration) }
-            core.roomConsent = true
-            withStateLock { readyAcknowledged = false }
-            return (nil, core.roomConsentGeneration)
         }
         if let refusal = gate.refusal { return rejected(core, operation, refusal.rawValue) }
 
@@ -836,6 +845,9 @@ public final class MatchRoomBridge: @unchecked Sendable {
                 if !ready || reason != nil {
                     core.roomConsent = false
                     readyAcknowledged = false
+                    // #212：取消 Ready 的撤回本机已经直接发给房主了；期间没有新的停机（generation 未再变），
+                    // 就不再排一次冗余的撤回（新停机留下的挂起不动）。
+                    if !ready, core.roomConsentGeneration == gate.generation { unreadyPending = false }
                 } else if core.roomConsentGeneration != gate.generation {
                     // 这次 Ready 发出去的路上停过机：同意已经收回，这一份不算，改撤回
                     unreadyPending = true
@@ -1358,6 +1370,9 @@ public final class MatchRoomBridge: @unchecked Sendable {
             pushEventLocked("phaseChanged", value: phase.jsonName)
         case .startMissed(let id):
             core.roomNoteStartMissedLocked(id: id)
+            // #212：错过开赛的成员从未武装过，sawRoomMatch 要随当前权威快照对账——
+            // 快照已到这一局（armed / running）就立即记下，lobby 放锁才有证据。
+            reconcileMatchOverLocked(core)
             pushEventLocked("startMissed", value: String(id.rawValue))
         case .matchEnded(let id, let reason):
             core.roomNoteMatchEndedLocked(id: id)
@@ -1367,7 +1382,8 @@ public final class MatchRoomBridge: @unchecked Sendable {
             pushEventLocked("rejected", value: reason.code)
             // 房主拒绝了本机还没被它确认的 Ready——典型是开赛之后才到的那一条：同意当场收回（见 reconcileConsentLocked）。
             // 已在快照里确认过的 Ready 不受别的请求被拒的影响。
-            if core.roomConsent, !readyAcknowledged, Self.reasonCanAnswerReady(reason) {
+            // #212：readyAcknowledged 归 stateLock，读它必须持锁（锁序 core.lock → stateLock）。
+            if core.roomConsent, withStateLock { !readyAcknowledged }, Self.reasonCanAnswerReady(reason) {
                 lowerConsentLocked(core, why: "rejected")
             }
         case .joined(let memberID):
@@ -1378,16 +1394,19 @@ public final class MatchRoomBridge: @unchecked Sendable {
             reconcileMatchOverLocked(core)
             pushEventLocked("reattached")
         case .joinFailed(let failure):
-            lastError = RoomStatus.Failure(operation: Operation.join, code: Self.code(failure), detail: nil)
+            // #212：lastError 与 retirePending 归 stateLock（rejected / drainPending 只持 stateLock 读写它们）
+            withStateLock {
+                lastError = RoomStatus.Failure(operation: Operation.join, code: Self.code(failure), detail: nil)
+                retirePending = true
+            }
             pushEventLocked("joinFailed", value: Self.code(failure))
-            retirePending = true
         case .hostLost:
             core.roomNoteHostLostLocked()
             pushEventLocked("hostLost")
         case .roomEnded(let reason):
             core.roomNoteRoomEndedLocked()
             pushEventLocked("roomEnded", value: Self.name(reason))
-            retirePending = true
+            withStateLock { retirePending = true }
         case .frameRejected:
             break
         }

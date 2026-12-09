@@ -339,6 +339,9 @@ public final class CoreBridge: @unchecked Sendable {
         roomRun.schedule = schedule
         roomRun.station = station
         roomRun.roomMatchOver = false
+        // #212：武装本身就证明权威快照已离开大厅进入这一局——sawRoomMatch 立即置位。
+        // 之后本机中止 / 掉队而期间从未出过状态（未渲染）时，房主局终回大厅的 lobby 快照仍能据此放锁。
+        roomRun.sawRoomMatch = true
         appendLog("Room match \(id.rawValue) armed: \(schedule.autoSeconds)/\(schedule.transitionSeconds)/\(schedule.teleopSeconds) s")
     }
 
@@ -458,7 +461,9 @@ public final class CoreBridge: @unchecked Sendable {
 
     /// 安全停机对联机房间的落点（锁内）：进行中的联机局次作废，Ready 同意收回并向房主撤回。
     /// 任何停机入口都经过这里——本机停机绝对优先于房间。
-    func roomStoppedLocked(reason code: String) {
+    /// #212：`withdrawReady` 为 false 时只收回本机同意、不登记挂起的撤回——调用方（setReady 的取消路径）
+    /// 会紧接着同步发出 setReady(false)，登记会多排一次冗余撤回。
+    func roomStoppedLocked(reason code: String, withdrawReady: Bool = true) {
         roomConsentGeneration &+= 1
         // #199：拒绝 / 停机路径的失能兜底——起跑或 Teleop 被本地安全门拒绝的那一刻，机器人仍可能保持使能
         //（Auto 跳过过渡段直接进 Teleop 时就是这样），作废本机局次的同时必须同步落下使能位并补发失能帧。
@@ -469,7 +474,7 @@ public final class CoreBridge: @unchecked Sendable {
         roomAbortLocked(reason: code)
         if roomConsent {
             roomConsent = false
-            room.clearConsentLocked()
+            if withdrawReady { room.clearConsentLocked() }
         }
     }
 
