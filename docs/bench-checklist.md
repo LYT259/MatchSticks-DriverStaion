@@ -374,6 +374,16 @@
 - [ ] **Linux 桌面（X11）**：全局停机键；锁屏与睡眠失能。**Wayland**：状态 `notSupported`，使能被拒（回环探针会话除外）。
 - [ ] **真机：看门狗触发**。使能后让界面线程卡住（方法待定），机器人端在 0.2 秒量级内收到失能。
 
+## 2O. 2026-12-09 roboRIO 2.0 + OM5P 失能实测与独立验收
+
+> 起初使用 `0.1.0-beta.20261206.native-safety-gaps`，18:33:55 正常退出触发「退出即安装」升级至 `0.2.0-alpha.1`（`UpdateCenter.applicationWillTerminate`，非更新安全门旁路；顺带完成一次真实 GitHub Releases appcast 后台下载与退出安装，未测 Cloudflare 镜像与重开 Gatekeeper 弹窗）。全程失能、未获架空确认、未让电机运动；证据目录 `verification-artifacts/rio2-om5p-bench-20261209/20261209-180602-preflight/`。地址一律用 `10.T.E.x` 脱敏。
+
+- [x] **1A 建链、直连绑定与更新安全门：通过**。清除残留回环手动 IP 后，`commState=connected(10.T.E.2)`、`enabled=false`、`estopEngaged=false`、`updateGateAllowed=false`（通信活跃）；Clash TUN 开启下机器人 UDP 直连仍绑定物理网卡（非 `utun`）；OM5P `:80` 持续回 RST，应用正确判为已响应；TCP 1740 建链成功。
+- [x] **1B 10 分钟稳定与后台 50Hz 复测（roboRIO 2.0）：通过**。主测 600 秒（`native-safety-gaps`）pcap 独立实算 10 个完整分钟控制包为 2,999–3,001 包/分钟（全程 50.0Hz），300/300 WebUI 采样零断链，窗口内 1 条 138ms UI stall、0 次看门狗；后台补测 600 秒（`0.2.0-alpha.1`）由 `CGWindowList` 探针确认窗口隐藏 207 秒（3.45 分钟），隐藏期 `tx1110` 与 `rx1150` 均为 2,998–3,000 包/分钟（1:1 双向 50.0Hz、0% 丢包），290/290 采样零断链，隐藏期 0 条 UI stall、0 次看门狗。对比 2026-12-05 roboRIO 2.0 基线（最低 10.1Hz、3,843 条 stall、2 次看门狗），12-05 后台调度修复已在 roboRIO 2.0 真机确认（roboRIO 1.0 复测仍待执行）。
+- [x] **1C NI 协议两代比对与逐字节核查：完成比对，检出 3 项协议/遥测缺陷（#222 / #223 / #224）**。合并两段 pcap 共 351,605 包（`tx1110 = 188,779`、`rx1150 = 122,572`，剔除物理链路 bit-3 翻转导致的 3 个坏 IP、4 个坏 UDP、124 个坏 TCP 后，有效应答 122,566 包），对照 2026-12-05 roboRIO 1.0 `.dsrec`（51,895 应答）核实：两代 roboRIO 的遥测布局与轮转节奏一致——`0x04` Disk 为 8 字节、`0x05` CPU 为 `u8` 核数（2）+ 每核 4 个 0–100 百分比刻度 BE float（33 字节）、`0x06` RAM 为 8 字节（前 4 字节恒 0 + 后 4 字节可用内存）、`0x0E` CAN 为 14 字节，其中 `0x04`/`0x05`/`0x06` 约每 50 包（~1Hz）轮转、`0x0E` 约每 10 包（~5Hz）轮转，其余约 80% 为 8 字节裸头；`0x08` PDP Log 全程 0 次；Brownout 窗口（1,028 包）有效最低电压 4.895V（`.wpilog` 4.926V），首包哨兵 37.375V；干净重组 TCP 1740 RIO→DS 仅含 `0x0C` stdout 与 `0x0B` error，未观察到 `0x0A` 版本信息或 `0x04` Disable Faults；DS→RIO 恒发 6 槽 `0x0C` 与 6 条 `0x02` 描述符，离槽后空槽编码符合 ADR-0018。已就实机核实的三项代码缺陷建单：`#222`（`sentDateTag` 复用致 `0x0F`/`0x10` 永不发送）、`#223`（`0x06` RAM 语义误读、`0x05` CPU 百分比重复乘 100、裸头包清零遥测缓存）、`#224`（TCP `0x02` 描述符 `axisTypes` 未填充致轴数恒 0）。
+- [x] **1D 前半（Mac↔Radio 有线拔插）：机器人通信断复通过，Clash TUN 下 Radio 指示不通过（#221）**。首次拔线后 +0.30s 发现消失、+0.69s 自动失能，插回后 DHCP 恢复并约 10s 自动重连，无自动重新使能；但两轮拔线在 Clash TUN 开启下均于 1–2ms 内从无响应翻回假绿灯 `responding`（第二次在无物理网卡的 1 小时内持续为真），系 `RadioProbe` 经 `boundedTCPConnect` 在 `.noMatch` 时回退系统路由命中 `utun` 所致，已建单 `#221`。第二次拔线后搜索期与空闲期记录到若干 UI stall 与看门狗触发（fail-closed 正常，同期含并行构建负载与后期系统休眠，不作单因素归因）。
+- [ ] **未执行项（仍待真机）**：阶段 2 全部使能与安全链项（2B-8 输入监控停机键、`restartCode` vs `rebootRoboRIO` 急停解锁、使能拔线 / `kill -9` / 锁屏 / 远端急停）、1D 后半（Radio↔roboRIO 拔线）、3A 实体手柄使能拔末槽与按键/POV 矩阵、3B Clash 完整开关矩阵、本地网络权限徽章目视复核、roboRIO 1.0 后台 50Hz 复测。
+
 ## 3. 手柄 HID → DS 报文
 
 - [x] **PS4 DualShock 4（054C:05C4）基础实物验收：通过**。2026-11-21 使用 PS4，默认显示清晰、无底座的 PS5 DualSense 实机外观，自动识别菜单只勾自动项。用户确认面键位置正确；实际页面确认六轴顺序 X/Y/Z/Rz/Rx/Ry，L2/R2 静止均显示 0.00。
