@@ -235,11 +235,68 @@ private struct RoomPair {
 
 private let roomMemberNames = ["Blue 1", "Blue 2", "Blue 3", "Red 2", "Red 3", "Red 4"]
 
+/// 为回环房主选一个 TCP 与 UDP 同号都可绑定的端口（#215）：
+/// Windows Server 2025 的 WinNAT/Hyper-V 会保留独立的 UDP 排除端口段，直接以 port=0 先绑 TCP 可能落进
+/// UDP 保留段，导致同号 UDP 发现应答端绑定失败。先经 UDP port=0 向内核申请端口（自动绕开 UDP 保留段），
+/// 再验证同号 TCP 在 127.0.0.1 也可绑定后一并释放；极窄窗口撞端口由调用方重试。
+private func pickLoopbackTCPUDPPort() -> Int? {
+    for _ in 0..<32 {
+        let udp = SocketCompat.udpSocket()
+        guard udp >= 0 else { return nil }
+        var udpAddr = SocketCompat.loopbackAddress(port: 0)
+        guard SocketCompat.bindSocket(udp, &udpAddr) == 0,
+              let bound = SocketCompat.localAddress(udp) else {
+            SocketCompat.closeSocket(udp)
+            continue
+        }
+        let port = SocketCompat.port(of: bound)
+        let tcp = SocketCompat.tcpSocket()
+        if tcp >= 0 {
+            _ = SocketCompat.setReuseAddress(tcp)
+            var tcpAddr = SocketCompat.loopbackAddress(port: port)
+            let tcpOK = SocketCompat.bindSocket(tcp, &tcpAddr) == 0
+            SocketCompat.closeSocket(tcp)
+            SocketCompat.closeSocket(udp)
+            if tcpOK && port > 0 { return Int(port) }
+        } else {
+            SocketCompat.closeSocket(udp)
+        }
+    }
+    return nil
+}
+
+private func polledLogs(_ bridge: CoreBridge) -> [String] {
+    guard let data = bridge.pollJSON().data(using: .utf8),
+          let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let logs = json["logs"] as? [String] else { return [] }
+    return logs
+}
+
+/// 在回环上以同号 TCP+UDP 均可用端口建房（#215）；极窄窗口端口抢占或发现应答端绑定失败时换端口重试。
+private func hostCreateWithDiscovery(_ bridge: CoreBridge, hostName: String = "Red 1") -> RoomReplyResult {
+    var last = RoomReplyResult(ok: false, code: "bindFailed", json: [:])
+    for _ in 0..<8 {
+        var args: [String: Any] = ["hostName": hostName]
+        if let port = pickLoopbackTCPUDPPort() { args["port"] = port }
+        let beforeFailures = polledLogs(bridge).filter { $0.contains("Room discovery responder failed:") }.count
+        let reply = roomCall(bridge, "host_create", args)
+        last = reply
+        if reply.ok {
+            let afterFailures = polledLogs(bridge).filter { $0.contains("Room discovery responder failed:") }.count
+            if afterFailures == beforeFailures { return reply }
+            _ = roomCall(bridge, "close_room")
+            continue
+        }
+        if reply.code != "bindFailed" { return reply }
+    }
+    return last
+}
+
 /// 建一间回环上的房：房主一座桥，再让若干座成员桥各经真实 UDP 发现、TCP 入房。建不起来当场判失败并返回 nil。
 private func makeRoomPair(memberCount: Int = 1, host: RoomNode? = nil,
                           member: (Int) -> RoomNode = { makeRoomNode(seed: UInt64(0xB0D2 + $0)) }) -> RoomPair? {
     let hostNode = host ?? makeRoomNode(seed: 0xB0D1)
-    let created = roomCall(hostNode.bridge, "host_create", ["hostName": "Red 1"])
+    let created = hostCreateWithDiscovery(hostNode.bridge, hostName: "Red 1")
     guard created.ok, let code = created.json["roomCode"] as? String, let port = created.json["roomPort"] as? Int else {
         check(false, "建房失败：\(created.code ?? "没有原因码")")
         hostNode.bridge.stop()
@@ -270,13 +327,14 @@ private func makeRoomPair(memberCount: Int = 1, host: RoomNode? = nil,
     }
     check(discovered, "成员经 UDP 发现房主（房间码 \(code)，端口 \(port)）")
     guard discovered else { return abandon() }
+    // #215：逐名等待入房确认，避免多成员并发 TCP accept 竞态打乱 memberID 与 members[index] 的对应关系。
     for (index, node) in members.enumerated() {
         let joined = roomCall(node.bridge, "join", ["roomCode": code, "name": roomMemberNames[index]])
         check(joined.ok, "成员 \(index + 1) 发出入房：\(joined.code ?? "已发出")")
+        let admittedOne = roomBridgeWait(4) { stage(node.bridge) == "inRoom" }
+        check(admittedOne, "成员 \(index + 1) 入房")
+        guard admittedOne else { return abandon() }
     }
-    let admitted = roomBridgeWait(4) { members.allSatisfy { stage($0.bridge) == "inRoom" } }
-    check(admitted, "全部成员入房")
-    guard admitted else { return abandon() }
     return RoomPair(host: hostNode, members: members, code: code, port: port)
 }
 
@@ -2210,7 +2268,7 @@ private func roomBridgeMissedStartAndShutdownTests() {
     var freedCode = ""
     do {
         let node = makeRoomNode(seed: 0xB0D5)
-        let created = roomCall(node.bridge, "host_create", ["hostName": "Red 1"])
+        let created = hostCreateWithDiscovery(node.bridge, hostName: "Red 1")
         guard created.ok, let code = created.json["roomCode"] as? String, let port = created.json["roomPort"] as? Int else {
             check(false, "建房失败：\(created.code ?? "没有原因码")")
             node.bridge.stop()
@@ -2252,7 +2310,7 @@ private func roomBridgeMissedStartAndShutdownTests() {
     do {
         let node = makeRoomNode(seed: 0xB0D9)
         let unmanaged = Unmanaged.passRetained(node.bridge)
-        let created = roomCall(node.bridge, "host_create", ["hostName": "Red 1"])
+        let created = hostCreateWithDiscovery(node.bridge, hostName: "Red 1")
         guard created.ok, let code = created.json["roomCode"] as? String, let port = created.json["roomPort"] as? Int else {
             check(false, "建房失败：\(created.code ?? "没有原因码")")
             unmanaged.release()
