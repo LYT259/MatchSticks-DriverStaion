@@ -339,9 +339,9 @@ public final class CoreBridge: @unchecked Sendable {
         roomRun.schedule = schedule
         roomRun.station = station
         roomRun.roomMatchOver = false
-        // #212：武装本身就证明权威快照已离开大厅进入这一局——sawRoomMatch 立即置位。
-        // 之后本机中止 / 掉队而期间从未出过状态（未渲染）时，房主局终回大厅的 lobby 快照仍能据此放锁。
-        roomRun.sawRoomMatch = true
+        // #217：这里不置 sawRoomMatch——开赛帧与武装快照之间本机快照仍是开赛前的 .lobby，
+        // 提前置位会让「两帧间隙中止」被 lobby 快照误解锁。证据只在权威快照真实处于
+        // >= 本局局次号的 armed / running（或 .reattached 携带的新快照）时才置位。
         appendLog("Room match \(id.rawValue) armed: \(schedule.autoSeconds)/\(schedule.transitionSeconds)/\(schedule.teleopSeconds) s")
     }
 
