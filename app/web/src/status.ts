@@ -17,6 +17,7 @@ export interface Derived {
   canEnable: boolean;
   canStartPractice: boolean;
   configLocked: boolean;
+  roomControlsLocked: boolean;
   showShortcutHints: boolean;
   explanation: string;
   enableActionExplanation: string;
@@ -64,6 +65,16 @@ export function refusalExplanation(code: string | null | undefined, globalStopSt
       return t("正在应用连接配置，请稍后再使能。");
     case "modeChanged":
       return t("切换模式时已先失能；请确认新模式后再重新使能。");
+    case "roomReady":
+      return t("已准备联机练习赛，控制权已交由联机时间表；取消准备后可手动控制。");
+    case "roomMatchActive":
+      return t("联机赛进行中（或武装倒数中），相关控制已锁定。");
+    case "notInRoom":
+      return t("当前不在任何房间内。");
+    case "hostLost":
+      return t("房主失联，暂时无法发送房间命令。");
+    case "notInLobby":
+      return t("当前房间不在大厅，无法执行此操作。");
     default:
       return format("拒绝使能：%@", code);
   }
@@ -81,6 +92,11 @@ function refusalShortLabel(code: string): string {
     case "enabled": return t("机器人已使能");
     case "configChanging": return t("正在应用连接配置");
     case "modeChanged": return t("切换模式时已先失能");
+    case "roomReady": return t("已准备联机练习赛");
+    case "roomMatchActive": return t("联机赛进行中");
+    case "notInRoom": return t("不在房间内");
+    case "hostLost": return t("房主失联");
+    case "notInLobby": return t("房间不在大厅");
     default: return code;
   }
 }
@@ -125,7 +141,8 @@ export function derive(s: CoreStatus): Derived {
   // Single source of truth: directly consume backend CoreBridge gate decisions (never recompute locally).
   const canEnable = Boolean(s.canEnable);
   const canStartPractice = Boolean(s.canStartPractice);
-  const configLocked = Boolean(s.configLocked);
+  const roomControlsLocked = Boolean(s.room?.controlsLocked);
+  const configLocked = Boolean(s.configLocked) || roomControlsLocked;
   const showShortcutHints = Boolean(s.globalStopReady);
 
   let explanation = "";
@@ -161,6 +178,7 @@ export function derive(s: CoreStatus): Derived {
     canEnable,
     canStartPractice,
     configLocked,
+    roomControlsLocked,
     showShortcutHints,
     explanation,
     enableActionExplanation,

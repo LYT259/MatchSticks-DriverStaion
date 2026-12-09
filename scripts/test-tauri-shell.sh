@@ -7,9 +7,10 @@
 #      Rust ↔ Swift 新 C ABI 往返、macOS 生命周期观察者真的被系统通知触发（tests/lifecycle_macos.rs，
 #      自带 main、主线程）、Linux 生命周期监视真的被 D-Bus 信号触发（tests/lifecycle_linux.rs：测试自己起一份
 #      私有 dbus-daemon、冒充 logind 与屏保，环境变量只在本进程内指过去）。
-#   ② 注入脚本与前端安全对等：node --test app/src-tauri/tests/shell_bridge.test.mjs 与
-#      app/web/tests/safety-parity.test.mjs —— 前台停机键 / 使能和弦 / Esc+I、后端门禁唯一真源、
-#      原因码双语提示、未就绪隐藏快捷键提示、stopGateExempt / lifecycleMonitor、急停不复位、纯失能通道。
+#   ② 注入脚本与前端安全对等 / 联机界面：node --test app/src-tauri/tests/shell_bridge.test.mjs、
+#      app/web/tests/safety-parity.test.mjs 与 app/web/tests/practice-room.test.mjs —— 前台停机键 / 使能和弦 /
+#      Esc+I、后端门禁唯一真源、原因码双语提示、未就绪隐藏快捷键提示、stopGateExempt / lifecycleMonitor、
+#      急停不复位、纯失能通道、以及 ADR-0024 联机练习房间全状态与安全门前端契约。
 #   ③ 冒烟（仅 macOS：真 Tauri 应用 + 真 WKWebView，窗口落在内建屏）：
 #      MDS_SMOKE=core   不连机器人：看门狗在前端心跳停止时触发并失能、恢复后不自动重新使能、
 #                       探针会话与回环豁免如实上报、生命周期失能、严格 CSP 生效且页面照常加载。
@@ -86,13 +87,13 @@ swift build --product DSCoreFFI
 step "① Rust：cargo test"
 (cd app/src-tauri && cargo test)
 
-step "② 注入脚本与前端安全对等：node --test"
+step "② 注入脚本与前端安全对等 / 联机界面：node --test"
 node --test app/src-tauri/tests/shell_bridge.test.mjs
 if [ "$SMOKE" = 1 ] && [ "$(uname -s)" = "Darwin" ]; then
     [ -d app/node_modules ] || die "缺 app/node_modules（先：cd app && npm ci）"
-    MDS_REQUIRE_WEB_RENDER_TESTS=1 node --test app/web/tests/safety-parity.test.mjs
+    MDS_REQUIRE_WEB_RENDER_TESTS=1 node --test app/web/tests/safety-parity.test.mjs app/web/tests/practice-room.test.mjs
 else
-    node --test app/web/tests/safety-parity.test.mjs
+    node --test app/web/tests/safety-parity.test.mjs app/web/tests/practice-room.test.mjs
 fi
 
 if [ "$SMOKE" != 1 ]; then

@@ -1,6 +1,7 @@
 // Thin wrapper over the Tauri commands exposed by the Rust shell (src-tauri/src/core.rs).
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import type { RoomStatus } from "./room";
 
 export type CommState = "idle" | "searching" | "connected";
 
@@ -23,7 +24,12 @@ export type RefusalCode =
   | "practiceActive"
   | "enabled"
   | "configChanging"
-  | "modeChanged";
+  | "modeChanged"
+  | "roomReady"
+  | "roomMatchActive"
+  | "notInRoom"
+  | "hostLost"
+  | "notInLobby";
 
 export interface RobotFlags {
   estop?: boolean;
@@ -84,6 +90,8 @@ export interface CoreStatus {
   configLocked: boolean;
   lifecycleMonitor: LifecycleMonitorState;
   heartbeatAgeMillis: number | null;
+  // ADR-0024 multiplayer practice room state (always emitted by CoreBridge; optional here for legacy fixtures).
+  room?: RoomStatus;
 }
 
 export interface PracticeConfig {

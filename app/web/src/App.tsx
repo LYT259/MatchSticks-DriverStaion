@@ -2,6 +2,7 @@ import { useState } from "react";
 import { AppShell } from "./shell/AppShell";
 import type { Page } from "./shell/Sidebar";
 import { OperationPage } from "./pages/OperationPage";
+import { PracticeRoomPage } from "./pages/PracticeRoomPage";
 import { SetupPage } from "./pages/SetupPage";
 import { JoysticksPage } from "./pages/JoysticksPage";
 import { MacPage } from "./pages/MacPage";
@@ -14,10 +15,10 @@ import type { CoreStatus } from "./core";
 import type { Derived } from "./status";
 import type { PageProps } from "./pages/types";
 import { applyDocumentLanguage, forceLanguage } from "./i18n";
-import { isReferenceMode, referenceLanguage, referenceStatus, REFERENCE_TEAM, referenceSystemDark, type ReferenceState } from "./reference";
+import { isReferenceMode, referenceLanguage, referenceRoomState, referenceRoomStatus, referenceStatus, REFERENCE_TEAM, referenceSystemDark, type ReferenceState } from "./reference";
 
 const PAGES: Record<Page, (props: PageProps) => React.JSX.Element> = {
-  operation: OperationPage, setup: SetupPage, joysticks: JoysticksPage, mac: MacPage, robot: RobotPage,
+  operation: OperationPage, room: PracticeRoomPage, setup: SetupPage, joysticks: JoysticksPage, mac: MacPage, robot: RobotPage,
   camera: CameraPage, messages: MessagesPage, permissions: PermissionsPage, settings: SettingsPage,
 };
 
@@ -39,7 +40,8 @@ function ReferenceApp() {
   (window as unknown as { __msdsReference?: unknown }).__msdsReference = {
     render(nextPage: Page, nextState: ReferenceState) { setPage(nextPage); setState(nextState); },
   };
-  return <AppShell render={renderPage} reference={{ page, setPage, status: referenceStatus(state), team: REFERENCE_TEAM[state], systemDark: referenceSystemDark() }} />;
+  const status = referenceRoomStatus(referenceRoomState(), referenceStatus(state));
+  return <AppShell render={renderPage} reference={{ page, setPage, status, team: REFERENCE_TEAM[state], systemDark: referenceSystemDark() }} />;
 }
 
 export default function App() {

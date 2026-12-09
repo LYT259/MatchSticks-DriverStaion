@@ -179,18 +179,34 @@ export function OperationPage({ status, derived, onNavigate }: PageProps) {
   const practice = status.practice;
   const practiceActive = practice.active && practice.phase !== "idle" && practice.phase !== "finished";
   const maintenanceDisabled = !derived.connected || derived.configLocked;
+  const roomLockTitle = derived.roomControlsLocked ? t("联机赛进行中（或武装倒数中），相关控制已锁定。") : undefined;
   const cards = durationCardValues(timing);
 
   return (
     <div className="scroll-page operation">
+      {derived.roomControlsLocked ? (
+        <div className="room-lock-banner hairline" role="status" data-testid="operation-room-lock">
+          <span className="with-symbol callout w-medium">
+            <Symbol name="lock.fill" size={12} />
+            <span>{t("联机赛进行中，模式、站位与维护操作已锁定。")}</span>
+          </span>
+          <span className="grow" />
+          {onNavigate ? (
+            <button type="button" className="btn" data-testid="operation-open-room" onClick={() => onNavigate("room")}>
+              {t("前往联机练习赛")}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       <div className="op-columns">
         <div className="op-column">
           <Panel title={t("驾驶模式")}>
-            <div className={derived.configLocked ? "mode-rows is-disabled" : "mode-rows"}>
+            <div className={derived.configLocked ? "mode-rows is-disabled" : "mode-rows"} title={roomLockTitle}>
               {MODES.map((m) => {
                 const selected = status.mode === m.mode;
                 return (
                   <button key={m.mode} type="button" className="mode-row" data-testid={`mode-${m.mode}`} aria-pressed={selected} disabled={derived.configLocked}
+                    title={roomLockTitle}
                     onClick={() => send(() => core.setControl(false, false, m.mode, status.alliance))}>
                     <span className="mode-symbol" style={m.slotHeight ? { height: m.slotHeight } : undefined}><Symbol name={m.symbol} size={19} /></span>
                     <span className="mode-title">{t(m.title)}</span>
@@ -218,10 +234,10 @@ export function OperationPage({ status, derived, onNavigate }: PageProps) {
           </Panel>
           <Panel title={t("机器人维护")} subtitle={t("重启会中断控制。请先确认机器人已失能。")}>
             <div className="maintenance-actions">
-              <button type="button" className="btn" data-testid="restart-code" disabled={maintenanceDisabled} onClick={() => { setMaintenanceError(null); setConfirm("restart"); }}>
+              <button type="button" className="btn" data-testid="restart-code" disabled={maintenanceDisabled} title={roomLockTitle} onClick={() => { setMaintenanceError(null); setConfirm("restart"); }}>
                 <Symbol name="arrow.clockwise" size={12} weight="medium" />{t("重启机器人程序")}
               </button>
-              <button type="button" className="btn" data-testid="reboot-controller" disabled={maintenanceDisabled} onClick={() => { setMaintenanceError(null); setConfirm("reboot"); }}>
+              <button type="button" className="btn" data-testid="reboot-controller" disabled={maintenanceDisabled} title={roomLockTitle} onClick={() => { setMaintenanceError(null); setConfirm("reboot"); }}>
                 <Symbol name="power" size={12} weight="medium" />{t("重启控制器")}
               </button>
             </div>
@@ -243,6 +259,9 @@ export function OperationPage({ status, derived, onNavigate }: PageProps) {
                 <span>{derived.practiceExplanation}</span>
                 {status.practiceRefusal === "globalStopUnavailable" && onNavigate ? (
                   <button type="button" className="btn" onClick={() => onNavigate("permissions")}>{t("权限与帮助")}</button>
+                ) : null}
+                {(status.practiceRefusal === "roomReady" || status.practiceRefusal === "roomMatchActive") && onNavigate ? (
+                  <button type="button" className="btn" data-testid="practice-open-room" onClick={() => onNavigate("room")}>{t("前往联机练习赛")}</button>
                 ) : null}
               </div>
             ) : null}

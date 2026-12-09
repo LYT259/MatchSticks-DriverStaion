@@ -38,7 +38,7 @@ const RADIO_KEY = "matchsticks.driverStaion.radioIP";
 function loadRadioIP(): string { try { return localStorage.getItem(RADIO_KEY) ?? ""; } catch { return ""; } }
 
 /** Connection page — port of SetupView. */
-export function SetupPage({ status, derived }: PageProps) {
+export function SetupPage({ status, derived, onNavigate }: PageProps) {
   const connection = useConnection();
   const reference = isReferenceMode();
   // In reference captures the draft mirrors the model (team number), like `draft.load(from:)`.
@@ -121,8 +121,15 @@ export function SetupPage({ status, derived }: PageProps) {
         ) : null}
         <div className="panel-divider" />
         <div className="setup-actions">
-          {locked ? <span className="callout secondary with-symbol"><Symbol name="lock.fill" size={12} />{t("先失能并结束练习，再更改连接目标。")}</span>
-            : hasChanges ? <span className="callout secondary">{t("尚未应用；修改会保留到应用或还原")}</span> : null}
+          {locked ? (
+            <span className="callout secondary with-symbol" data-testid={derived.roomControlsLocked ? "setup-room-lock" : "setup-lock"}>
+              <Symbol name="lock.fill" size={12} />
+              {derived.roomControlsLocked ? t("联机赛进行中，无法更改连接目标。") : t("先失能并结束练习，再更改连接目标。")}
+            </span>
+          ) : hasChanges ? <span className="callout secondary">{t("尚未应用；修改会保留到应用或还原")}</span> : null}
+          {derived.roomControlsLocked && onNavigate ? (
+            <button type="button" className="btn" data-testid="setup-open-room" onClick={() => onNavigate("room")}>{t("前往联机练习赛")}</button>
+          ) : null}
           <span className="grow" />
           {hasChanges ? <button type="button" className="btn" onClick={reset}>{t("还原")}</button> : null}
           <button type="button" className="btn tinted" data-testid="setup-apply" disabled={!hasChanges || validation !== null || locked} onClick={apply}>{t("应用连接设置")}</button>

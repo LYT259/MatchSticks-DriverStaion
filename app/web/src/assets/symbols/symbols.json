@@ -15,6 +15,14 @@
     "h" : 15,
     "w" : 13
   },
+  "arrow.right.to.line@12-medium" : {
+    "h" : 12,
+    "w" : 16
+  },
+  "arrow.uturn.backward@12-medium" : {
+    "h" : 14,
+    "w" : 15
+  },
   "battery.75percent@12-regular" : {
     "h" : 10,
     "w" : 21
@@ -43,6 +51,10 @@
     "h" : 14,
     "w" : 14
   },
+  "checkmark.circle@12-medium" : {
+    "h" : 15,
+    "w" : 15
+  },
   "checkmark.circle@30-light" : {
     "h" : 35,
     "w" : 35
@@ -55,9 +67,17 @@
     "h" : 7,
     "w" : 10
   },
+  "chevron.right@10-semibold" : {
+    "h" : 11,
+    "w" : 8
+  },
   "circle.inset.filled@14-semibold" : {
     "h" : 17,
     "w" : 17
+  },
+  "circle@11-medium" : {
+    "h" : 14,
+    "w" : 14
   },
   "circle@13-regular" : {
     "h" : 15,
@@ -71,6 +91,10 @@
     "h" : 34,
     "w" : 36
   },
+  "crown.fill@11-medium" : {
+    "h" : 13,
+    "w" : 18
+  },
   "desktopcomputer@14-regular" : {
     "h" : 16,
     "w" : 20
@@ -78,6 +102,10 @@
   "desktopcomputer@26-light" : {
     "h" : 30,
     "w" : 36
+  },
+  "doc.on.doc@12-medium" : {
+    "h" : 17,
+    "w" : 16
   },
   "exclamationmark.circle@12-regular" : {
     "h" : 14,
@@ -106,6 +134,14 @@
   "flag.2.crossed@10-regular" : {
     "h" : 14,
     "w" : 20
+  },
+  "flag.checkered@12-medium" : {
+    "h" : 14,
+    "w" : 14
+  },
+  "flag.fill@11-medium" : {
+    "h" : 13,
+    "w" : 13
   },
   "gamecontroller@14-regular" : {
     "h" : 15,
@@ -143,6 +179,10 @@
     "h" : 14,
     "w" : 11
   },
+  "magnifyingglass@12-medium" : {
+    "h" : 14,
+    "w" : 15
+  },
   "magnifyingglass@12-regular" : {
     "h" : 14,
     "w" : 15
@@ -167,6 +207,22 @@
     "h" : 13,
     "w" : 9
   },
+  "person.3@12-regular" : {
+    "h" : 14,
+    "w" : 26
+  },
+  "person.3@14-regular" : {
+    "h" : 16,
+    "w" : 30
+  },
+  "person.badge.minus@12-medium" : {
+    "h" : 16,
+    "w" : 16
+  },
+  "person.fill@11-medium" : {
+    "h" : 12,
+    "w" : 13
+  },
   "play.circle@12-medium" : {
     "h" : 15,
     "w" : 15
@@ -174,6 +230,10 @@
   "play.fill@17-semibold" : {
     "h" : 18,
     "w" : 16
+  },
+  "plus@12-medium" : {
+    "h" : 12,
+    "w" : 13
   },
   "point.topleft.down.to.point.bottomright.curvepath@19-regular" : {
     "h" : 24,
@@ -186,6 +246,10 @@
   "questionmark.circle@14-regular" : {
     "h" : 16,
     "w" : 16
+  },
+  "rectangle.portrait.and.arrow.right@12-medium" : {
+    "h" : 15,
+    "w" : 17
   },
   "shield@25-light" : {
     "h" : 29,
@@ -219,9 +283,21 @@
     "h" : 38,
     "w" : 23
   },
+  "timer@14-regular" : {
+    "h" : 16,
+    "w" : 16
+  },
   "trash@12-medium" : {
     "h" : 16,
     "w" : 14
+  },
+  "video.slash@30-light" : {
+    "h" : 40,
+    "w" : 43
+  },
+  "video@11-medium" : {
+    "h" : 11,
+    "w" : 16
   },
   "video@14-regular" : {
     "h" : 14,
@@ -230,6 +306,14 @@
   "waveform.path@12-regular" : {
     "h" : 16,
     "w" : 17
+  },
+  "wifi.exclamationmark@11-medium" : {
+    "h" : 14,
+    "w" : 15
+  },
+  "wifi.exclamationmark@12-medium" : {
+    "h" : 15,
+    "w" : 16
   },
   "wifi@17-regular" : {
     "h" : 17,
@@ -242,6 +326,10 @@
   "xmark.circle.fill@12-regular" : {
     "h" : 14,
     "w" : 14
+  },
+  "xmark.circle@12-medium" : {
+    "h" : 15,
+    "w" : 15
   },
   "xmark.octagon.fill@18-regular" : {
     "h" : 21,

@@ -1,17 +1,19 @@
 import { Symbol } from "../symbols/Symbol";
 import { t } from "../i18n";
+import type { RoomStatus } from "../room";
 import iconDay from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-day.png";
 import iconNight from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-night.png";
 import iconMonoDay from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-mono-day.png";
 import iconMonoNight from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-mono-night.png";
 
-export type Page = "operation" | "setup" | "joysticks" | "mac" | "robot" | "camera" | "messages" | "permissions" | "settings";
+export type Page = "operation" | "room" | "setup" | "joysticks" | "mac" | "robot" | "camera" | "messages" | "permissions" | "settings";
 export type IconStyle = "color" | "monochrome";
 
 // RootView.Page: title and SF Symbol per page. Titles are resolved at render time so a language
 // switch (or the reference mode pin) applies everywhere.
 const PAGES: { id: Page; title: () => string; symbol: string }[] = [
   { id: "operation", title: () => t("驾驶"), symbol: "steeringwheel" },
+  { id: "room", title: () => t("联机练习赛"), symbol: "person.3" },
   { id: "setup", title: () => t("连接"), symbol: "network" },
   { id: "joysticks", title: () => t("手柄"), symbol: "gamecontroller" },
   { id: "mac", title: () => t("Mac"), symbol: "desktopcomputer" },
@@ -37,18 +39,28 @@ export function Brand({ iconStyle = "color", systemDark = false }: { iconStyle?:
   );
 }
 
-function NavRow({ page, current, onSelect }: { page: (typeof PAGES)[number]; current: Page; onSelect: (p: Page) => void }) {
+function NavRow({ page, current, onSelect, indicator }: {
+  page: (typeof PAGES)[number]; current: Page; onSelect: (p: Page) => void; indicator?: "active" | "warning" | "live";
+}) {
   const selected = current === page.id;
   return (
-    <button type="button" className="nav-row" aria-current={selected ? "page" : undefined} onClick={() => onSelect(page.id)}>
+    <button type="button" className="nav-row" data-testid={`nav-${page.id}`} aria-current={selected ? "page" : undefined} onClick={() => onSelect(page.id)}>
       <span className="nav-icon"><Symbol name={page.symbol} size={14} /></span>
-      <span>{page.title()}</span>
+      <span className="nav-label">{page.title()}</span>
+      {indicator ? <span className={`nav-dot ${indicator}`} aria-hidden="true" /> : null}
     </button>
   );
 }
 
-export function Sidebar({ current, onSelect, team, iconStyle, systemDark }: {
-  current: Page; onSelect: (p: Page) => void; team: number; iconStyle?: IconStyle; systemDark?: boolean;
+function roomNavIndicator(room?: RoomStatus): "active" | "warning" | "live" | undefined {
+  if (!room || room.role === "none") return undefined;
+  if (room.stage === "hostLost" || room.run.state === "aborted") return "warning";
+  if (room.controlsLocked || room.run.state === "armed" || room.run.state === "running") return "live";
+  return "active";
+}
+
+export function Sidebar({ current, onSelect, team, iconStyle, systemDark, room }: {
+  current: Page; onSelect: (p: Page) => void; team: number; iconStyle?: IconStyle; systemDark?: boolean; room?: RoomStatus;
 }) {
   const by = (id: Page) => PAGES.find((p) => p.id === id)!;
   return (
@@ -57,6 +69,7 @@ export function Sidebar({ current, onSelect, team, iconStyle, systemDark }: {
       <div className="nav-group">
         <h2 className="nav-group-title">{t("操作")}</h2>
         <NavRow page={by("operation")} current={current} onSelect={onSelect} />
+        <NavRow page={by("room")} current={current} onSelect={onSelect} indicator={roomNavIndicator(room)} />
         <NavRow page={by("setup")} current={current} onSelect={onSelect} />
         <NavRow page={by("joysticks")} current={current} onSelect={onSelect} />
       </div>
