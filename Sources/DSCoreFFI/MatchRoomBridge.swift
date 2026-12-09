@@ -1132,7 +1132,9 @@ public final class MatchRoomBridge: @unchecked Sendable {
             guard let snapshot = snapshotStateLocked() else { return }
             let over: Bool
             switch snapshot {
-            case .finished:
+            case .finished(let match, _):
+                // #217：只认「不早于被中止局次」的已结束快照——更旧的 finished 是过期帧，从紧仍锁着
+                guard match.id.rawValue >= (core.roomRun.matchID ?? 0) else { return }
                 over = true
             case .armed(let match), .running(let match):
                 guard match.id.rawValue >= (core.roomRun.matchID ?? 0) else { return }
@@ -1390,6 +1392,11 @@ public final class MatchRoomBridge: @unchecked Sendable {
             pushEventLocked("joined", value: String(memberID.rawValue))
         case .reattached:
             core.roomConsent = false
+            // #217：接回必然带着本局开始之后的权威新快照——同局仍 armed / running 会继续锁着（局次号未越过），
+            // 已结束或已回大厅则立即放锁；错过开赛后重连直返大厅不再因 sawRoomMatch 缺证据而永久卡死。
+            if core.roomRun.step == .aborted, !core.roomRun.roomMatchOver {
+                core.roomRun.sawRoomMatch = true
+            }
             // #203：接回的那一刻就拿权威快照对账一次——被中止的局次若已结束 / 回大厅，当场放开运行态锁
             reconcileMatchOverLocked(core)
             pushEventLocked("reattached")
