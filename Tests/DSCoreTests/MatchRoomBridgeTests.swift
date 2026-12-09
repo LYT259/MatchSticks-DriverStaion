@@ -455,10 +455,11 @@ private func roomBridgeStartRefusalTests() {
     check(node.probe.count == 0, "从未使能，没有失能帧可补（\(node.probe.all)）")
     feed(member, [.local(.phaseChanged(bridgeMatch(1), .teleop))])
     check(!control(member).enabled, "起跑被拒的局次：Teleop 也不使能")
-    // 本机作废了这一局，但房间里那一局还在进行：运行态锁留到它结束（#203 的权威快照对账见 ㉒）
-    check(controlsLocked(member) && !bridgeStatus(member).canStartPractice, "起跑被拒之后房间里那一局还在进行：运行态锁继续生效")
+    // #212：武装本身就记下 sawRoomMatch 证据——权威快照回到大厅时运行态锁立即放开（夹具里的房主快照一直是 lobby）。
+    // 真实比赛进行中「锁到局终」的路径由 ㉒ / ㉓ 的真实回环用例覆盖。
+    check(!controlsLocked(member) && bridgeStatus(member).canStartPractice, "起跑被拒、权威快照在大厅：运行态锁已放开（#212 sawRoomMatch）")
     feed(member, [.local(.matchEnded(bridgeMatch(1), .completed))])
-    check(!controlsLocked(member) && bridgeStatus(member).canEnable, "房间里那一局结束：运行态锁释放")
+    check(!controlsLocked(member) && bridgeStatus(member).canEnable, "房间里那一局结束：运行态锁保持放开")
 
     // 下一局：必须重新 Ready
     member.setRoomGateOverrideForTest(nil)
@@ -875,14 +876,15 @@ private func roomBridgeExclusionTests() {
     check(!control(member).enabled && control(member).mode == 2 && control(member).alliance == 1, "运行中：失能照常，模式与站位不被改")
     check(runState(member) == "aborted", "运行中的停机请求：本局作废")
 
-    // 房间里的比赛仍在进行（本机已中止）：单机 Practice 与手动使能照旧不放行（#203 的权威快照对账见 ㉒）
+    // #212：武装已记下 sawRoomMatch 证据、权威快照在大厅（这组夹具里这一局从未真的开始）：运行态锁由快照对账放开。
+    // 真实比赛进行中「锁到局终」的路径由 ㉒ / ㉓ 的真实回环用例覆盖。
     feed(member, [.local(.phaseChanged(bridgeMatch(2), .transition)), .local(.phaseChanged(bridgeMatch(2), .teleop))])
+    check(!control(member).enabled, "本局之后的 Teleop 不再使能")
     status = bridgeStatus(member)
-    check(!status.canStartPractice && status.practiceRefusal == "roomMatchActive", "比赛仍在进行：Practice 仍被拒 roomMatchActive")
-    check(!status.canEnable && status.enableRefusal == "roomMatchActive", "比赛仍在进行：手动使能仍被拒 roomMatchActive")
+    check(status.canStartPractice && status.canEnable, "本机中止、权威快照在大厅：Practice 与手动使能已重新可用（#212 sawRoomMatch）")
     feed(member, [.local(.matchEnded(bridgeMatch(2), .completed))])
     status = bridgeStatus(member)
-    check(status.canStartPractice && status.canEnable, "本局结束：Practice 与手动使能重新可用")
+    check(status.canStartPractice && status.canEnable, "本局结束：Practice 与手动使能保持可用")
 }
 
 // MARK: ⑩ 退出、睡眠、锁屏、切换用户、熄屏、关窗：当帧同步失能并中止房间对局
@@ -1756,6 +1758,17 @@ private func roomBridgeGuardTests() {
                                                     exemptSignatures: ["func consume(_ event: MatchRoomLocalEvent, core: CoreBridge)"])
         check(violations.isEmpty, "\(needle) 不得在 core.withRoomLock 之外调用（#201 锁纪律，违规偏移 \(violations)）")
     }
+
+    // ⑤ #212：consume(_ event:) 内对 stateLock 管辖字段（readyAcknowledged / lastError / retirePending）的
+    // 每次读写都必须位于 withStateLock { ... } 内（锁序 core.lock → stateLock）。先自检，再查真实源码。
+    let consumeBody = roomBridgeFunctionBody(bridge, "func consume(_ event: MatchRoomLocalEvent, core: CoreBridge)") ?? ""
+    check(consumeBody.contains("readyAcknowledged") && consumeBody.contains("lastError") && consumeBody.contains("retirePending"),
+          "consume(_ event:) 函数体查到（含三个 stateLock 字段）")
+    let consumeCode = roomBridgeCodeLines(consumeBody)  // 注释里的字段名不算访问
+    for needle in ["readyAcknowledged", "lastError", "retirePending"] {
+        let violations = roomBridgeCallsOutsideLock(consumeCode, needle, markers: ["withStateLock {"])
+        check(violations.isEmpty, "consume(_ event:) 内 `\(needle)` 必须位于 withStateLock { ... } 内（#212 锁纪律，违规偏移 \(violations)）")
+    }
 }
 
 // MARK: ⑰ 房主踢人：大厅与运行中即时失能、凭证作废、站位释放与越权拒绝（Issue #197）
@@ -2102,16 +2115,19 @@ private func roomBridgeCancelReadyDuringArmedTests() {
     let silentMember = silent.members[0]
     makeRobotReady(silentMember.bridge)
     check(roomBridgeWait(5) { stage(silentMember.bridge) == "hostLost" }, "静默房主：成员进入 hostLost")
-    var sawHostLost = false
+    // #212（P3）：拆开独立断言——set_duration 本身在 hostLost 下必须回 hostLost，不靠 set_ready 替它过关
+    var sawDurationHostLost = false
+    var sawReadyHostLost = false
     let lostDeadline = Date().addingTimeInterval(8)
-    while !sawHostLost && Date() < lostDeadline {
+    while !(sawDurationHostLost && sawReadyHostLost) && Date() < lostDeadline {
         // 成员会在 hostLost 与短暂重连之间振荡：反复调用，hostLost 阶段的应答必须是 hostLost
         let reply = roomCall(silentMember.bridge, "set_duration", ["phase": 0, "seconds": 5])
-        if !reply.ok && reply.code == "hostLost" { sawHostLost = true }
+        if !reply.ok && reply.code == "hostLost" { sawDurationHostLost = true }
         let readyReply = roomCall(silentMember.bridge, "set_ready", ["ready": true])
-        if !readyReply.ok && readyReply.code == "hostLost" { sawHostLost = true }
+        if !readyReply.ok && readyReply.code == "hostLost" { sawReadyHostLost = true }
     }
-    check(sawHostLost, "hostLost 下改时长 / Ready：报 hostLost（不是 notInRoom）")
+    check(sawDurationHostLost, "hostLost 下 set_duration 本身返回 hostLost（不是 notInRoom）")
+    check(sawReadyHostLost, "hostLost 下 set_ready 同样返回 hostLost")
 
     // D. 大厅踢出已 Ready 的成员：rejoining 的瞬态窗口里 consent 立即对账清零
     guard let kickPair = makeRoomPair(memberCount: 2) else { return }
@@ -2269,6 +2285,85 @@ private func roomBridgeMissedStartAndShutdownTests() {
     memberD.bridge.stop()
 }
 
+// MARK: ㉓ PR #211 复审后续（Issue #212）：consume 锁纪律、sawRoomMatch 边界、取消 Ready 当帧冲刷与撤回去冗余
+
+private func roomBridge212FollowUpTests() {
+    // A. sawRoomMatch 边界：成员武装并进入比赛后掉队被房主移出，期间从未出过状态（未渲染）；
+    //    房主局终回大厅后成员经 .reattached 直接收到 lobby 快照——第一次渲染就必须解锁
+    guard let pair = makeRoomPair() else { return }
+    defer { pair.stopAll() }
+    let node = pair.members[0]
+    let member = node.bridge
+    makeRobotReady(member)
+    check(roomCall(member, "set_ready", ["ready": true]).ok, "Ready")
+    // 比赛开始、掉队与接回全部经事件注入（零渲染）：期间不得调用 roomView / pollJSON / status
+    feed(member, [.local(.matchArmed(bridgeMatch(1), startIn: 2)), .local(.matchStarted(bridgeMatch(1)))])
+    feed(member, [.disableAndAbort(.droppedByHost, matchID: bridgeMatch(1))])
+    feed(member, [.local(.reattached)])
+    check(runState(member) == "aborted" && runReason(member) == "roomDroppedByHost", "掉队被房主移出本局")
+    check(!controlsLocked(member) && !bridgeStatus(member).configLocked,
+          "接回即收到 lobby 快照：第一次渲染即解锁（sawRoomMatch 在武装时已置位，#212）")
+    check(bridgeStatus(member).canEnable, "手动使能重新可用")
+
+    // B. 使能运行中取消 Ready：调用返回瞬间已失能且失能帧已同步补发（#212 当帧冲刷）
+    check(roomCall(member, "set_ready", ["ready": true]).ok, "再次 Ready")
+    feed(member, [.local(.matchArmed(bridgeMatch(2), startIn: 2)), .local(.matchStarted(bridgeMatch(2)))])
+    check(control(member).enabled, "第二局起跑（前置）")
+    node.probe.reset()
+    let cancelled = roomCall(member, "set_ready", ["ready": false])
+    check(cancelled.ok, "取消 Ready 被接受")
+    check(!control(member).enabled && node.probe.count > 0,
+          "取消 Ready 返回瞬间：已失能且失能帧已同步补发（\(node.probe.all)）")
+    check(runState(member) == "aborted" && runReason(member) == "localDisable", "取消 Ready：本局同步中止")
+    feed(member, [.local(.matchEnded(bridgeMatch(2), .completed))])
+
+    // C. 大厅取消 Ready：撤回只发一次（不再排冗余的第二次 setReady(false)，#212）
+    final class UnreadyBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func bump() { lock.lock(); count += 1; lock.unlock() }
+        var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+    }
+    let unready = UnreadyBox()
+    pair.host.bridge.setRoomCommandObserverForTest { command, _ in
+        if case .setReady(_, _, _, let ready) = command, !ready { unready.bump() }
+    }
+    check(roomCall(member, "set_ready", ["ready": true]).ok, "大厅里再次 Ready")
+    check(roomBridgeWait(3) { memberRecord(pair.host.bridge, 2)?["isReady"] as? Bool == true }, "房主看到本机 Ready")
+    check(roomCall(member, "set_ready", ["ready": false]).ok, "大厅里取消 Ready")
+    check(roomBridgeWait(3) { memberRecord(pair.host.bridge, 2)?["isReady"] as? Bool == false }, "房主侧已不是 Ready")
+    member.triggerDisable()  // 触发一次挂起冲刷：修复后这里没有冗余撤回可排
+    check(roomBridgeWait(2) { unready.value >= 1 }, "观测到取消 Ready 的撤回")
+    Thread.sleep(forTimeInterval: 0.5)
+    check(unready.value == 1, "撤回只发一次（实际 \(unready.value) 次）")
+    pair.host.bridge.setRoomCommandObserverForTest(nil)
+
+    // D. consume（joinFailed / roomEnded）与 rejected / drainPending / pollJSON 并发压测：零漏锁、零竞争
+    let group = DispatchGroup()
+    for _ in 0..<150 {
+        group.enter()
+        DispatchQueue.global().async {
+            member.handleRoomOutputsForTest([.local(.joinFailed(.noResponse)), .local(.roomEnded(.hostLost))])
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global().async {
+            _ = roomCall(member, "set_ready", ["ready": true])
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global().async {
+            if let data = member.pollJSON().data(using: .utf8),
+               (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] == nil {
+                check(false, "并发压测：pollJSON 返回的不是 JSON 对象")
+            }
+            group.leave()
+        }
+    }
+    check(group.wait(timeout: .now() + 60) == .success, "并发压测按时完成（未死锁 / 未崩溃）")
+    _ = roomCall(member, "status")
+}
+
 // MARK: - 入口
 
 func runAllMatchRoomBridgeTests() {
@@ -2297,4 +2392,5 @@ func runAllMatchRoomBridgeTests() {
     runTest("MatchRoomBridge.⑳ 开赛命令持锁与停机瞬间回归、并发压测（#201）") { roomBridgeStartMatchLockingTests() }
     runTest("MatchRoomBridge.㉑ 武装期取消 Ready 到点零使能与 hostLost / 踢出对账（#202）") { roomBridgeCancelReadyDuringArmedTests() }
     runTest("MatchRoomBridge.㉒ 错过开赛 / 被移出后解锁与宿主释放收尾（#203）") { roomBridgeMissedStartAndShutdownTests() }
+    runTest("MatchRoomBridge.㉓ PR #211 复审后续：consume 锁纪律、sawRoomMatch 边界、取消 Ready 冲刷（#212）") { roomBridge212FollowUpTests() }
 }
