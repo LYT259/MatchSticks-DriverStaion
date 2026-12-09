@@ -29,6 +29,8 @@ const en: Record<string, string> = {
   "等待机器人使能": "Waiting for Robot to Enable",
   "等待机器人失能": "Waiting for Robot to Disable",
   "已失能": "Disabled",
+  "已使能 · %@": "Enabled · %@",
+  "%@：%@": "%@: %@",
   "已使能 · 遥控": "Enabled · Teleop",
   "已使能 · 自动": "Enabled · Autonomous",
   "已使能 · 测试": "Enabled · Test",

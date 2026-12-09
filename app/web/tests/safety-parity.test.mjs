@@ -842,4 +842,28 @@ if (HAS_NODE_MODULES) {
       setInvokeHandler(null);
     }
   });
+
+  test("缺陷回归（#220）：英文模式下顶部 StatusBar 在三种使能模式均输出 Enabled · <Mode> 且零中文字符泄漏", async () => {
+    const { mod, render } = await harnessPromise;
+    const cases = [
+      [0, "Enabled · Teleop"],
+      [1, "Enabled · Test"],
+      [2, "Enabled · Autonomous"],
+    ];
+    for (const [mode, expected] of cases) {
+      const st = makeStatus({
+        enabled: true,
+        mode,
+        canEnable: false,
+        configLocked: true,
+        robot: { hasRobotCode: true, isRoboRIO: true, teleopMode: mode === 0, disabled: false, enabled: true, estop: false },
+      });
+      mod.forceLanguage("en");
+      const derived = mod.derive(st);
+      assert.equal(derived.statusText, expected, `mode=${mode} 英文使能状态文案应为 ${expected}`);
+      const bar = render(mod.StatusBar, { status: st, derived, onNavigate: () => {} }, "en");
+      assert.ok(bar.html.includes(expected), `StatusBar 渲染应包含 ${expected}`);
+      assert.equal(mod.hasCJK(bar.html), false, `StatusBar (mode=${mode}) 英文模式泄漏中文：${bar.html.match(/[\u2e80-\u9fff\uff00-\uffef]+/g)}`);
+    }
+  });
 }

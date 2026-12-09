@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Panel } from "../components/Panel";
-import { format, registerTranslations, t } from "../i18n";
+import { format, isChinese, registerTranslations, t } from "../i18n";
 import {
   ROOM_PHASES,
   ROOM_STATIONS,
@@ -45,6 +45,7 @@ registerTranslations({
   "比赛网卡": "Match Network Interface",
   "刷新网卡": "Refresh Interfaces",
   "当前系统未枚举独立网卡，将自动按系统路由收发。": "No separate physical interfaces enumerated on this platform; automatic system routing will be used.",
+  "读取网卡列表失败，将暂用自动路由；可点击「刷新网卡」重试。": "Failed to load network interfaces; automatic routing will be used. Click Refresh Interfaces to retry.",
   "创建房间": "Create a Room",
   "由本机担任房主；房主同样可以驾驶本队机器人。": "Host from this computer; the host can still drive its own robot.",
   "将生成 6 位数字房间码（保留前导零），其他 DS 可在局域网凭码发现或填本机 IP 加入。": "Generates a 6-digit room code (keeping leading zeros) for LAN discovery or direct IP join.",
@@ -75,6 +76,9 @@ registerTranslations({
   "房主已失联": "Host Unreachable",
   "本机已当场失能并清空准备状态，正留在房间等待房主恢复；重连后将保持失能与未准备状态。":
     "Robot disabled immediately and ready state cleared. Staying in the room to wait for the host; after reconnecting you will remain disabled and not ready.",
+  "正在重新连接房间": "Reconnecting to Room",
+  "与房主连接已中断，正在凭原身份尝试重连；期间本机保持失能与未准备状态，房间内容为断线前快照。":
+    "Connection to the host was interrupted; attempting to reattach with your previous identity. Your robot stays disabled and not ready; displayed room data is a pre-disconnect snapshot.",
   "准备同意已收回": "Ready Consent Withdrawn",
   "知道了": "Dismiss",
   "本机局次已作废": "Local Match Run Aborted",
@@ -93,6 +97,7 @@ registerTranslations({
   "参赛队员": "Participant",
   "本机": "This DS",
   "主持中": "Hosting",
+  "重连中": "Reconnecting",
   "等待重连": "Reconnecting",
   "连接中": "Connecting",
   "链路空闲": "Idle",
@@ -134,9 +139,6 @@ registerTranslations({
   "仅房主可按成员与阶段授予或撤销时长编辑权。": "Only the host can grant or revoke duration edit permissions per member and phase.",
   "房间中还没有其他成员。": "No other members in the room yet.",
   "成员": "Member",
-  "自动": "Auto",
-  "过渡": "Trans.",
-  "遥控": "Teleop",
   "允许 %@ 修改%@": "Allow %@ to edit %@",
 
   // Match armed / running / finished
@@ -149,6 +151,8 @@ registerTranslations({
   "本机未参与本轮（全程零使能）": "Not participating this round (stays disabled)",
   "等待本轮比赛结束并返回大厅后，可参与下一轮。": "Wait for this round to finish and return to the lobby for the next round.",
   "本机已中止本轮（保持失能），正等待房间内其他成员结束本局。": "Local run aborted (robot stays disabled); waiting for the rest of the room to finish this match.",
+  "本机比赛计时已结束（已失能），正在等待房主同步结算…": "Local match timer finished (disabled); waiting for host finalization…",
+  "正在同步房间阶段状态…": "Synchronizing room match state…",
   "当前阶段": "Current Phase",
   "本阶段剩余": "Phase Remaining",
   "本局剩余": "Match Remaining",
@@ -212,6 +216,7 @@ function findLatestEvent(events: RoomEvent[], kind: string): RoomEvent | undefin
 
 function linkStatusText(room: RoomStatus): string {
   if (room.stage === "hostLost") return t("房主失联");
+  if (room.stage === "rejoining") return t("重连中");
   if (room.role === "host") return t("主持中");
   switch (room.link) {
     case "connected": return t("已连接");
@@ -224,11 +229,22 @@ function linkStatusText(room: RoomStatus): string {
 }
 
 function linkTone(room: RoomStatus): "tone-success" | "tone-warning" | "tone-accent" | "secondary" {
-  if (room.stage === "hostLost") return "tone-warning";
+  if (room.stage === "hostLost" || room.stage === "rejoining") return "tone-warning";
   if (room.role === "host") return "tone-accent";
   if (room.link === "connected") return "tone-success";
   if (room.link === "connecting" || room.link === "waiting") return "tone-warning";
   return "secondary";
+}
+
+function grantPhaseHeader(phase: RoomPhaseName): string {
+  if (isChinese()) {
+    if (phase === "auto") return "自动";
+    if (phase === "transition") return "过渡";
+    return "遥控";
+  }
+  if (phase === "auto") return "Auto";
+  if (phase === "transition") return "Trans.";
+  return "Teleop";
 }
 
 function isLocalMember(member: RoomMember, room: RoomStatus): boolean {
@@ -249,49 +265,185 @@ type ConfirmState =
   | { kind: "leaveActive" }
   | { kind: "kick"; member: { id: number; name: string } };
 
+interface DismissedLastError {
+  operation: string;
+  code: string;
+  seq: number;
+}
+
+interface RoomUiSession {
+  dismissedWithdrawnSeq: number;
+  dismissedEndedSeq: number;
+  dismissedJoinFailSeq: number;
+  dismissedRejectedSeq: number;
+  dismissedLastError: DismissedLastError | null;
+  lastSearchedCode: string | null;
+}
+
+function createEmptyRoomUiSession(): RoomUiSession {
+  return {
+    dismissedWithdrawnSeq: 0,
+    dismissedEndedSeq: 0,
+    dismissedJoinFailSeq: 0,
+    dismissedRejectedSeq: 0,
+    dismissedLastError: null,
+    lastSearchedCode: null,
+  };
+}
+
+// Persists banner dismissal watermarks and last searched room code across tab switches (unmount/remount).
+let roomUiSession: RoomUiSession = createEmptyRoomUiSession();
+
+/** Test-only helper to clear module-level PracticeRoom UI session state between isolated tests. */
+export function resetRoomUiSessionForTests(): void {
+  roomUiSession = createEmptyRoomUiSession();
+}
+
+function computeLastErrorSeq(room: RoomStatus): number {
+  if (!room.lastError) return 0;
+  const { operation, code } = room.lastError;
+  for (let i = room.events.length - 1; i >= 0; i -= 1) {
+    const ev = room.events[i];
+    if (
+      (ev.kind === "rejected" && ev.value === code && (!ev.detail || ev.detail === operation)) ||
+      (ev.kind === "joinFailed" && operation === "join" && ev.value === code)
+    ) {
+      return ev.seq;
+    }
+  }
+  return 0;
+}
+
+function resolveActiveConfirm(confirm: ConfirmState | null, room: RoomStatus): ConfirmState | null {
+  if (!confirm) return null;
+  if (confirm.kind === "close") {
+    return room.role === "host" ? confirm : null;
+  }
+  if (confirm.kind === "leaveActive") {
+    const activeMatch = room.run.state === "armed" || room.run.state === "running";
+    const inActiveStage = room.stage === "inRoom";
+    return room.role === "member" && inActiveStage && activeMatch ? confirm : null;
+  }
+  if (room.role !== "host") return null;
+  const members = room.snapshot?.members ?? [];
+  return members.some((m) => m.id === confirm.member.id) ? confirm : null;
+}
+
 /** Real Multiplayer Practice Room page wired to ADR-0024 Tauri commands and CoreStatus.room. */
 export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
   const room = status.room ?? idleRoomStatus;
-  const savedName = loadSavedName();
-  const [displayName, setDisplayName] = useState<string>(() => savedName || defaultDisplayName(status.team));
-  const [nameEdited, setNameEdited] = useState<boolean>(() => savedName.length > 0);
+  const [nameState, setNameState] = useState<{ value: string; edited: boolean }>(() => {
+    const saved = loadSavedName();
+    return { value: saved || defaultDisplayName(status.team), edited: saved.length > 0 };
+  });
+  const displayName = nameState.value;
   const [roomCodeInput, setRoomCodeInput] = useState<string>("");
-  const [lastSearchedCode, setLastSearchedCode] = useState<string | null>(null);
   const [hostIpInput, setHostIpInput] = useState<string>("");
   const [selectedInterface, setSelectedInterface] = useState<string>("");
   const [interfaces, setInterfaces] = useState<RoomMatchInterface[]>([]);
-  const [interfacesLoaded, setInterfacesLoaded] = useState<boolean>(false);
-  const [busy, setBusy] = useState<boolean>(false);
+  const [interfacesStatus, setInterfacesStatus] = useState<"loading" | "loaded" | "error">("loading");
+  const [normalPendingCount, setNormalPendingCount] = useState<number>(0);
+  const normalBusy = normalPendingCount > 0;
   const [copiedCode, setCopiedCode] = useState<boolean>(false);
   const [eventsOpen, setEventsOpen] = useState<boolean>(false);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [durationDrafts, setDurationDrafts] = useState<Partial<Record<RoomPhaseName, string>>>({});
   const [durationError, setDurationError] = useState<string | null>(null);
+  const [commandError, setCommandError] = useState<{ code: string; text: string } | null>(null);
+  const [, setSessionTick] = useState<number>(0);
+  const copyTimerRef = useRef<number | null>(null);
 
-  // Local error & dismissed event watermarks (seq numbers) so new events always resurface.
-  const [commandError, setCommandError] = useState<string | null>(null);
-  const [dismissedWithdrawnSeq, setDismissedWithdrawnSeq] = useState<number>(0);
-  const [dismissedEndedSeq, setDismissedEndedSeq] = useState<number>(0);
-  const [dismissedJoinFailSeq, setDismissedJoinFailSeq] = useState<number>(0);
-  const [dismissedRejectedSeq, setDismissedRejectedSeq] = useState<number>(0);
-  const [dismissedLastErrorKey, setDismissedLastErrorKey] = useState<string>("");
+  const inActiveRoomStage = room.stage === "hosting" || room.stage === "inRoom";
+  const roomSessionKey = `${room.role}|${room.snapshot?.roomCode ?? room.roomCode ?? ""}`;
+  const snapshotStateKey = room.snapshot?.state.kind ?? "none";
+  const editAuto = inActiveRoomStage && Boolean(room.edit.auto);
+  const editTransition = inActiveRoomStage && Boolean(room.edit.transition);
+  const editTeleop = inActiveRoomStage && Boolean(room.edit.teleop);
+  const activeConfirm = resolveActiveConfirm(confirm, room);
+
+  const mutateSession = (fn: (session: RoomUiSession) => void) => {
+    fn(roomUiSession);
+    setSessionTick((n) => n + 1);
+  };
+
+  const clearCopyTimer = () => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => () => clearCopyTimer(), []);
 
   // Follow team number automatically until the operator edits their display name manually.
   useEffect(() => {
-    if (!nameEdited && status.team > 0) {
-      setDisplayName(defaultDisplayName(status.team));
+    if (!nameState.edited && status.team > 0) {
+      setNameState((prev) => (prev.edited ? prev : { value: defaultDisplayName(status.team), edited: false }));
     }
-  }, [nameEdited, status.team]);
+  }, [nameState.edited, status.team]);
+
+  // Reset transient local UI state when changing rooms or exiting a room.
+  const prevSessionKeyRef = useRef<string>(roomSessionKey);
+  useEffect(() => {
+    if (prevSessionKeyRef.current !== roomSessionKey) {
+      prevSessionKeyRef.current = roomSessionKey;
+      setConfirm(null);
+      setDurationDrafts({});
+      setDurationError(null);
+      setCommandError(null);
+      clearCopyTimer();
+      setCopiedCode(false);
+    }
+  }, [roomSessionKey]);
+
+  // Reset schedule drafts/errors when room snapshot transitions between lobby / armed / running / finished.
+  const prevSnapshotKindRef = useRef<string>(snapshotStateKey);
+  useEffect(() => {
+    if (prevSnapshotKindRef.current !== snapshotStateKey) {
+      prevSnapshotKindRef.current = snapshotStateKey;
+      setDurationDrafts({});
+      setDurationError(null);
+      setConfirm((prev) => (prev?.kind === "leaveActive" ? null : prev));
+    }
+  }, [snapshotStateKey]);
+
+  // Clear stale confirmation state when the target member departs or role/match state no longer permits it.
+  useEffect(() => {
+    if (confirm && !activeConfirm) {
+      setConfirm(null);
+    }
+  }, [confirm, activeConfirm]);
+
+  // Prune duration drafts immediately when phase edit permission is revoked or room leaves active stage.
+  useEffect(() => {
+    setDurationDrafts((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      if (!editAuto && "auto" in next) { delete next.auto; changed = true; }
+      if (!editTransition && "transition" in next) { delete next.transition; changed = true; }
+      if (!editTeleop && "teleop" in next) { delete next.teleop; changed = true; }
+      return changed ? next : prev;
+    });
+    if (!editAuto && !editTransition && !editTeleop) {
+      setDurationError(null);
+    }
+  }, [editAuto, editTransition, editTeleop]);
 
   // Fetch available match interfaces when mounting the page.
   const refreshInterfaces = async () => {
-    const reply = await roomApi.interfaces();
-    setInterfacesLoaded(true);
-    if (reply.ok && Array.isArray(reply.interfaces)) {
-      setInterfaces(reply.interfaces);
-      if (selectedInterface && !reply.interfaces.some((item) => item.name === selectedInterface)) {
-        setSelectedInterface("");
+    try {
+      const reply = await roomApi.interfaces();
+      if (reply.ok && Array.isArray(reply.interfaces)) {
+        setInterfaces(reply.interfaces);
+        setInterfacesStatus("loaded");
+        if (selectedInterface && !reply.interfaces.some((item) => item.name === selectedInterface)) {
+          setSelectedInterface("");
+        }
+      } else {
+        setInterfacesStatus("error");
       }
+    } catch {
+      setInterfacesStatus("error");
     }
   };
 
@@ -300,23 +452,35 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const runAction = async (fn: () => Promise<RoomReply>): Promise<RoomReply> => {
-    setBusy(true);
+  // Reference-counted runner for normal room mutations (never blocks escape/safety actions).
+  const runNormalAction = async (fn: () => Promise<RoomReply>): Promise<RoomReply> => {
+    setNormalPendingCount((c) => c + 1);
     setCommandError(null);
     try {
       const reply = await fn();
       if (!reply.ok) {
-        setCommandError(roomErrorMessage(reply.code ?? "bridgeError", status.globalStopState));
+        const code = reply.code ?? "bridgeError";
+        setCommandError({ code, text: roomErrorMessage(code, status.globalStopState) });
       }
       return reply;
     } finally {
-      setBusy(false);
+      setNormalPendingCount((c) => Math.max(0, c - 1));
     }
   };
 
+  // Dedicated non-blocking channel for safety/escape actions (cancel ready, leave, close, abort, stop search).
+  const runEscapeAction = async (fn: () => Promise<RoomReply>): Promise<RoomReply> => {
+    setCommandError(null);
+    const reply = await fn();
+    if (!reply.ok) {
+      const code = reply.code ?? "bridgeError";
+      setCommandError({ code, text: roomErrorMessage(code, status.globalStopState) });
+    }
+    return reply;
+  };
+
   const handleNameChange = (value: string) => {
-    setDisplayName(value);
-    setNameEdited(true);
+    setNameState({ value, edited: true });
     if (isValidDisplayName(value)) saveName(value);
   };
 
@@ -333,22 +497,24 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
     discovery &&
     !discovery.running &&
     matchingHits.length === 0 &&
-    ((lastSearchedCode !== null && lastSearchedCode === roomCodeInput) || (lastSearchedCode === null && discoveryHits.length === 0)),
+    (roomUiSession.lastSearchedCode !== null
+      ? roomUiSession.lastSearchedCode === roomCodeInput
+      : roomCodeInput.length === 0 && discoveryHits.length === 0),
   );
   const canJoinWithCurrentInput = codeValid && nameValid && hostIpValid && (hostIpTrimmed !== "" || matchingHits.length > 0);
 
   // Derived event banners (never display raw `detail` to operator).
   const latestWithdrawn = findLatestEvent(room.events, "readyWithdrawn");
-  const showWithdrawnBanner = Boolean(latestWithdrawn && latestWithdrawn.seq > dismissedWithdrawnSeq);
+  const showWithdrawnBanner = Boolean(latestWithdrawn && latestWithdrawn.seq > roomUiSession.dismissedWithdrawnSeq);
 
   const latestEnded = findLatestEvent(room.events, "roomEnded");
   const showEndedBanner = Boolean(
-    room.role === "none" && latestEnded && latestEnded.value !== "left" && latestEnded.seq > dismissedEndedSeq,
+    room.role === "none" && latestEnded && latestEnded.value !== "left" && latestEnded.seq > roomUiSession.dismissedEndedSeq,
   );
 
   const latestJoinFailed = findLatestEvent(room.events, "joinFailed");
   const showJoinFailedBanner = Boolean(
-    room.role === "none" && latestJoinFailed && latestJoinFailed.seq > dismissedJoinFailSeq,
+    room.role === "none" && latestJoinFailed && latestJoinFailed.seq > roomUiSession.dismissedJoinFailSeq,
   );
 
   const latestAsyncRejected = (() => {
@@ -358,36 +524,75 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
     }
     return undefined;
   })();
-  const showAsyncRejectedBanner = Boolean(latestAsyncRejected && latestAsyncRejected.seq > dismissedRejectedSeq);
+  const showAsyncRejectedBanner = Boolean(latestAsyncRejected && latestAsyncRejected.seq > roomUiSession.dismissedRejectedSeq);
 
-  const lastErrorKey = room.lastError ? `${room.lastError.operation}:${room.lastError.code}` : "";
+  const lastErrorSeq = computeLastErrorSeq(room);
+  const lastErrorDismissed = Boolean(
+    room.lastError &&
+    roomUiSession.dismissedLastError &&
+    roomUiSession.dismissedLastError.operation === room.lastError.operation &&
+    roomUiSession.dismissedLastError.code === room.lastError.code &&
+    lastErrorSeq <= roomUiSession.dismissedLastError.seq,
+  );
   const showLastErrorBanner = Boolean(
     !commandError &&
     !showJoinFailedBanner &&
     !showAsyncRejectedBanner &&
     room.lastError &&
-    lastErrorKey !== dismissedLastErrorKey,
+    !lastErrorDismissed,
   );
 
+  const dismissCurrentLastError = (s: RoomUiSession) => {
+    if (!room.lastError) return;
+    s.dismissedLastError = {
+      operation: room.lastError.operation,
+      code: room.lastError.code,
+      seq: lastErrorSeq,
+    };
+  };
+
   const effectiveErrorBanner = commandError
-    ? { text: commandError, onDismiss: () => setCommandError(null) }
+    ? {
+      text: commandError.text,
+      onDismiss: () => {
+        const dismissedCode = commandError.code;
+        setCommandError(null);
+        if (room.lastError && room.lastError.code === dismissedCode) {
+          mutateSession(dismissCurrentLastError);
+        }
+      },
+    }
     : showAsyncRejectedBanner && latestAsyncRejected
       ? {
         text: roomErrorMessage(latestAsyncRejected.value, status.globalStopState),
-        onDismiss: () => setDismissedRejectedSeq(latestAsyncRejected.seq),
+        onDismiss: () => {
+          mutateSession((s) => {
+            s.dismissedRejectedSeq = latestAsyncRejected.seq;
+            if (room.lastError && room.lastError.code === latestAsyncRejected.value) {
+              dismissCurrentLastError(s);
+            }
+          });
+        },
       }
       : showLastErrorBanner && room.lastError
         ? {
           text: roomErrorMessage(room.lastError.code, status.globalStopState),
-          onDismiss: () => setDismissedLastErrorKey(lastErrorKey),
+          onDismiss: () => {
+            mutateSession(dismissCurrentLastError);
+          },
         }
         : null;
 
   const copyRoomCode = (code: string) => {
+    if (!isValidRoomCode(code)) return;
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
       navigator.clipboard.writeText(code).then(() => {
+        clearCopyTimer();
         setCopiedCode(true);
-        window.setTimeout(() => setCopiedCode(false), 1800);
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopiedCode(false);
+        }, 1800);
       }).catch(() => undefined);
     }
   };
@@ -404,7 +609,7 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
       return next;
     });
     if (rawSeconds === scheduleSeconds(room, key)) return;
-    await runAction(() => roomApi.setDuration(phase, rawSeconds));
+    await runNormalAction(() => roomApi.setDuration(phase, rawSeconds));
   };
 
   const renderEventsDrawer = () => {
@@ -440,8 +645,8 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
   };
 
   const renderConfirmDialog = () => {
-    if (!confirm) return null;
-    if (confirm.kind === "close") {
+    if (!activeConfirm) return null;
+    if (activeConfirm.kind === "close") {
       return (
         <div className="room-confirm-backdrop" role="presentation" onClick={() => setConfirm(null)}>
           <div className="room-confirm" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
@@ -453,10 +658,9 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                 type="button"
                 className="btn prominent-danger"
                 data-testid="room-confirm-close"
-                disabled={busy}
                 onClick={() => {
                   setConfirm(null);
-                  runAction(() => roomApi.closeRoom());
+                  runEscapeAction(() => roomApi.closeRoom());
                 }}
               >
                 {t("关闭房间")}
@@ -466,7 +670,7 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
         </div>
       );
     }
-    if (confirm.kind === "leaveActive") {
+    if (activeConfirm.kind === "leaveActive") {
       return (
         <div className="room-confirm-backdrop" role="presentation" onClick={() => setConfirm(null)}>
           <div className="room-confirm" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
@@ -478,10 +682,9 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                 type="button"
                 className="btn prominent-danger"
                 data-testid="room-confirm-leave"
-                disabled={busy}
                 onClick={() => {
                   setConfirm(null);
-                  runAction(() => roomApi.leave());
+                  runEscapeAction(() => roomApi.leave());
                 }}
               >
                 {t("确认离开")}
@@ -491,7 +694,7 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
         </div>
       );
     }
-    const target = confirm.member;
+    const target = activeConfirm.member;
     return (
       <div className="room-confirm-backdrop" role="presentation" onClick={() => setConfirm(null)}>
         <div className="room-confirm" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
@@ -503,10 +706,10 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
               type="button"
               className="btn prominent-danger"
               data-testid="room-confirm-kick"
-              disabled={busy}
+              disabled={normalBusy || !inActiveRoomStage}
               onClick={() => {
                 setConfirm(null);
-                runAction(() => roomApi.kickMember(target.id));
+                runNormalAction(() => roomApi.kickMember(target.id));
               }}
             >
               {t("确认移出")}
@@ -527,14 +730,29 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
             <div className="room-banner-text">{t("本机已当场失能并清空准备状态，正留在房间等待房主恢复；重连后将保持失能与未准备状态。")}</div>
           </div>
           <div className="room-banner-actions">
-            <button type="button" className="btn" data-testid="room-host-lost-leave" disabled={busy} onClick={() => runAction(() => roomApi.leave())}>
+            <button type="button" className="btn" data-testid="room-host-lost-leave" disabled={false} onClick={() => runEscapeAction(() => roomApi.leave())}>
               {t("离开房间")}
             </button>
           </div>
         </div>
       ) : null}
 
-      {room.run.state === "aborted" ? (
+      {room.stage === "rejoining" && room.snapshot ? (
+        <div className="room-banner tone-warning" role="alert" data-testid="room-rejoining-banner">
+          <span className="room-banner-icon"><Symbol name="wifi.exclamationmark" size={12} weight="medium" /></span>
+          <div className="room-banner-body">
+            <div className="room-banner-title">{t("正在重新连接房间")}</div>
+            <div className="room-banner-text">{t("与房主连接已中断，正在凭原身份尝试重连；期间本机保持失能与未准备状态，房间内容为断线前快照。")}</div>
+          </div>
+          <div className="room-banner-actions">
+            <button type="button" className="btn" data-testid="room-rejoining-leave" disabled={false} onClick={() => runEscapeAction(() => roomApi.leave())}>
+              {t("离开房间")}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {room.role !== "none" && room.run.state === "aborted" ? (
         <div className="room-banner tone-danger" role="alert" data-testid="room-abort-banner">
           <span className="room-banner-icon"><Symbol name="exclamationmark.octagon.fill" size={14} weight="semibold" /></span>
           <div className="room-banner-body">
@@ -559,7 +777,12 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
             <div className="room-banner-text">{readyWithdrawnMessage(latestWithdrawn.value)}</div>
           </div>
           <div className="room-banner-actions">
-            <button type="button" className="btn compact" onClick={() => setDismissedWithdrawnSeq(latestWithdrawn.seq)}>
+            <button
+              type="button"
+              className="btn compact"
+              data-testid="room-ready-withdrawn-dismiss"
+              onClick={() => mutateSession((s) => { s.dismissedWithdrawnSeq = latestWithdrawn.seq; })}
+            >
               {t("知道了")}
             </button>
           </div>
@@ -574,7 +797,7 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
             <div className="room-banner-text">{effectiveErrorBanner.text}</div>
           </div>
           <div className="room-banner-actions">
-            <button type="button" className="btn compact" onClick={effectiveErrorBanner.onDismiss}>{t("知道了")}</button>
+            <button type="button" className="btn compact" data-testid="room-error-dismiss" onClick={effectiveErrorBanner.onDismiss}>{t("知道了")}</button>
           </div>
         </div>
       ) : null}
@@ -596,7 +819,7 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
             <span className={`badge ${linkTone(room)}`}>{linkStatusText(room)}</span>
           </div>
           <div className="room-action-bar">
-            <button type="button" className="btn" data-testid="room-cancel-join" disabled={busy} onClick={() => runAction(() => roomApi.leave())}>
+            <button type="button" className="btn" data-testid="room-cancel-join" disabled={false} onClick={() => runEscapeAction(() => roomApi.leave())}>
               <Symbol name="rectangle.portrait.and.arrow.right" size={12} weight="medium" />
               {t("取消并离开")}
             </button>
@@ -619,7 +842,14 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
               <div className="room-banner-text">{roomEndedMessage(latestEnded.value)}</div>
             </div>
             <div className="room-banner-actions">
-              <button type="button" className="btn compact" onClick={() => setDismissedEndedSeq(latestEnded.seq)}>{t("知道了")}</button>
+              <button
+                type="button"
+                className="btn compact"
+                data-testid="room-ended-dismiss"
+                onClick={() => mutateSession((s) => { s.dismissedEndedSeq = latestEnded.seq; })}
+              >
+                {t("知道了")}
+              </button>
             </div>
           </div>
         ) : null}
@@ -632,7 +862,24 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
               <div className="room-banner-text">{roomErrorMessage(latestJoinFailed.value, status.globalStopState)}</div>
             </div>
             <div className="room-banner-actions">
-              <button type="button" className="btn compact" onClick={() => setDismissedJoinFailSeq(latestJoinFailed.seq)}>{t("知道了")}</button>
+              <button
+                type="button"
+                className="btn compact"
+                data-testid="room-join-failed-dismiss"
+                onClick={() => {
+                  mutateSession((s) => {
+                    s.dismissedJoinFailSeq = latestJoinFailed.seq;
+                    if (
+                      room.lastError &&
+                      (room.lastError.operation === "join" || room.lastError.code === latestJoinFailed.value)
+                    ) {
+                      dismissCurrentLastError(s);
+                    }
+                  });
+                }}
+              >
+                {t("知道了")}
+              </button>
             </div>
           </div>
         ) : null}
@@ -694,8 +941,14 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                   </option>
                 ))}
               </select>
-              {interfacesLoaded && interfaces.length === 0 ? (
-                <span className="footnote secondary">{t("当前系统未枚举独立网卡，将自动按系统路由收发。")}</span>
+              {interfacesStatus === "loaded" && interfaces.length === 0 ? (
+                <span className="footnote secondary" data-testid="room-interfaces-empty">{t("当前系统未枚举独立网卡，将自动按系统路由收发。")}</span>
+              ) : null}
+              {interfacesStatus === "error" ? (
+                <div className="room-field-error" data-testid="room-interfaces-error">
+                  <Symbol name="exclamationmark.circle" size={12} />
+                  <span>{t("读取网卡列表失败，将暂用自动路由；可点击「刷新网卡」重试。")}</span>
+                </div>
               ) : null}
             </div>
           </div>
@@ -711,8 +964,8 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                 type="button"
                 className="btn prominent-accent"
                 data-testid="room-create-btn"
-                disabled={busy || !nameValid}
-                onClick={() => runAction(() => roomApi.hostCreate(displayName, selectedInterface || null))}
+                disabled={normalBusy || !nameValid}
+                onClick={() => runNormalAction(() => roomApi.hostCreate(displayName, selectedInterface || null))}
               >
                 <Symbol name="plus" size={12} weight="medium" />
                 {t("创建练习房间")}
@@ -739,12 +992,12 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                 placeholder={t("例如 001234")}
                 onChange={(e) => setRoomCodeInput(sanitizeRoomCodeInput(e.target.value))}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !busy && codeValid) {
+                  if (e.key === "Enter" && !normalBusy && codeValid) {
                     if (canJoinWithCurrentInput) {
-                      runAction(() => roomApi.join(roomCodeInput, displayName, hostIpTrimmed || null, selectedInterface || null));
+                      runNormalAction(() => roomApi.join(roomCodeInput, displayName, hostIpTrimmed || null, selectedInterface || null));
                     } else {
-                      setLastSearchedCode(roomCodeInput);
-                      runAction(() => roomApi.discoveryStart(roomCodeInput));
+                      mutateSession((s) => { s.lastSearchedCode = roomCodeInput; });
+                      runNormalAction(() => roomApi.discoveryStart(roomCodeInput));
                     }
                   }
                 }}
@@ -756,10 +1009,10 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                 type="button"
                 className="btn"
                 data-testid="room-discover-btn"
-                disabled={busy || !codeValid}
+                disabled={normalBusy || !codeValid}
                 onClick={() => {
-                  setLastSearchedCode(roomCodeInput);
-                  runAction(() => roomApi.discoveryStart(roomCodeInput));
+                  mutateSession((s) => { s.lastSearchedCode = roomCodeInput; });
+                  runNormalAction(() => roomApi.discoveryStart(roomCodeInput));
                 }}
               >
                 <Symbol name="magnifyingglass" size={12} weight="medium" />
@@ -771,8 +1024,8 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                     type="button"
                     className="btn"
                     data-testid="room-discover-cancel-btn"
-                    disabled={busy}
-                    onClick={() => runAction(() => roomApi.discoveryCancel())}
+                    disabled={false}
+                    onClick={() => runEscapeAction(() => roomApi.discoveryCancel())}
                   >
                     <Symbol name="xmark.circle" size={12} weight="medium" />
                     {t("停止搜索")}
@@ -797,11 +1050,11 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                       type="button"
                       className="btn compact prominent-accent"
                       data-testid={`room-join-hit-${idx}`}
-                      disabled={busy || !nameValid}
+                      disabled={normalBusy || !nameValid}
                       onClick={() => {
                         const sameCodeHits = discoveryHits.filter((h) => h.roomCode === hit.roomCode);
                         const explicitIp = sameCodeHits.length > 1 ? hit.address : null;
-                        runAction(() => roomApi.join(hit.roomCode, displayName, explicitIp, selectedInterface || null));
+                        runNormalAction(() => roomApi.join(hit.roomCode, displayName, explicitIp, selectedInterface || null));
                       }}
                     >
                       {t("加入此房间")}
@@ -847,9 +1100,9 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                 type="button"
                 className="btn prominent-accent"
                 data-testid="room-join-btn"
-                disabled={busy || !canJoinWithCurrentInput}
+                disabled={normalBusy || !canJoinWithCurrentInput}
                 onClick={() =>
-                  runAction(() => roomApi.join(roomCodeInput, displayName, hostIpTrimmed || null, selectedInterface || null))
+                  runNormalAction(() => roomApi.join(roomCodeInput, displayName, hostIpTrimmed || null, selectedInterface || null))
                 }
               >
                 <Symbol name="arrow.right.to.line" size={12} weight="medium" />
@@ -871,6 +1124,7 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
   const snapshot = room.snapshot;
   const isHost = room.role === "host";
   const roomCode = snapshot?.roomCode ?? room.roomCode ?? "------";
+  const canCopyCode = isValidRoomCode(roomCode);
 
   const renderRoomHeader = () => (
     <Panel title={t("练习房间")}>
@@ -886,7 +1140,7 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
             {isHost ? t("房主") : t("参赛队员")}
           </span>
           <span className={`badge ${linkTone(room)}`} data-testid="room-link-badge">
-            <Symbol name={room.stage === "hostLost" ? "wifi.exclamationmark" : "network"} size={11} weight="medium" />
+            <Symbol name={room.stage === "hostLost" || room.stage === "rejoining" ? "wifi.exclamationmark" : "network"} size={11} weight="medium" />
             {linkStatusText(room)}
           </span>
           <span className="badge secondary mono" data-testid="room-binding-badge">
@@ -895,7 +1149,13 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
         </div>
 
         <div className="room-header-actions">
-          <button type="button" className="btn" data-testid="room-copy-code" onClick={() => copyRoomCode(roomCode)}>
+          <button
+            type="button"
+            className="btn"
+            data-testid="room-copy-code"
+            disabled={!canCopyCode}
+            onClick={() => copyRoomCode(roomCode)}
+          >
             <Symbol name="doc.on.doc" size={12} weight="medium" />
             {copiedCode ? t("已复制") : t("复制房间码")}
           </button>
@@ -904,7 +1164,7 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
               type="button"
               className="btn danger-text"
               data-testid="room-close-btn"
-              disabled={busy}
+              disabled={false}
               onClick={() => setConfirm({ kind: "close" })}
             >
               <Symbol name="rectangle.portrait.and.arrow.right" size={12} weight="medium" />
@@ -915,12 +1175,12 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
               type="button"
               className="btn"
               data-testid="room-leave-btn"
-              disabled={busy}
+              disabled={false}
               onClick={() => {
-                if (room.run.state === "armed" || room.run.state === "running") {
+                if (inActiveRoomStage && (room.run.state === "armed" || room.run.state === "running")) {
                   setConfirm({ kind: "leaveActive" });
                 } else {
-                  runAction(() => roomApi.leave());
+                  runEscapeAction(() => roomApi.leave());
                 }
               }}
             >
@@ -951,9 +1211,9 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
 
   // ---- View 3: Lobby ----
   if (snapshotKind === "lobby") {
-    const localConfirmedReady = Boolean(room.local?.isReady);
-    const readyPendingAck = !localConfirmedReady && room.ready.consent;
-    const readyMembers = snapshot.members.filter((m) => m.isReady);
+    const localConfirmedReady = Boolean(room.local?.isReady) && room.ready.consent && inActiveRoomStage;
+    const readyPendingAck = !localConfirmedReady && room.ready.consent && inActiveRoomStage;
+    const readyMembers = snapshot.members.filter((m) => (isLocalMember(m, room) ? localConfirmedReady : m.isReady));
     const nonHostMembers = snapshot.members.filter((m) => !m.isHost && m.id !== 1);
     const totalScheduleSeconds =
       snapshot.schedule.autoSeconds + snapshot.schedule.transitionSeconds + snapshot.schedule.teleopSeconds;
@@ -995,8 +1255,8 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                   type="button"
                   className="btn"
                   data-testid="room-ready-btn"
-                  disabled={busy}
-                  onClick={() => runAction(() => roomApi.setReady(false))}
+                  disabled={false}
+                  onClick={() => runEscapeAction(() => roomApi.setReady(false))}
                 >
                   <Symbol name="xmark.circle" size={12} weight="medium" />
                   {t("取消准备")}
@@ -1006,9 +1266,13 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                   type="button"
                   className="btn prominent-success"
                   data-testid="room-ready-btn"
-                  disabled={busy || !room.ready.canReady}
-                  title={room.ready.canReady ? t("准备就绪") : roomErrorMessage(room.ready.refusal, status.globalStopState)}
-                  onClick={() => runAction(() => roomApi.setReady(true))}
+                  disabled={normalBusy || !inActiveRoomStage || !room.ready.canReady}
+                  title={
+                    inActiveRoomStage && room.ready.canReady
+                      ? t("准备就绪")
+                      : roomErrorMessage(room.ready.refusal ?? "hostLost", status.globalStopState)
+                  }
+                  onClick={() => runNormalAction(() => roomApi.setReady(true))}
                 >
                   <Symbol name="checkmark.circle" size={12} weight="medium" />
                   {t("准备就绪")}
@@ -1020,13 +1284,13 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                   type="button"
                   className="btn prominent-accent"
                   data-testid="room-start-btn"
-                  disabled={busy || !room.start?.canStart}
+                  disabled={normalBusy || !inActiveRoomStage || !room.start?.canStart}
                   title={
-                    room.start?.canStart
+                    inActiveRoomStage && room.start?.canStart
                       ? t("开始比赛")
                       : roomErrorMessage(room.start?.refusal, status.globalStopState)
                   }
-                  onClick={() => runAction(() => roomApi.startMatch())}
+                  onClick={() => runNormalAction(() => roomApi.startMatch())}
                 >
                   <Symbol name="flag.checkered" size={12} weight="medium" />
                   {t("开始比赛")}
@@ -1036,7 +1300,7 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
               ) : null}
             </div>
 
-            {!localConfirmedReady && !room.ready.canReady && room.ready.refusal ? (
+            {!room.ready.consent && !room.ready.canReady && room.ready.refusal ? (
               <div className="room-refusal-row" data-testid="room-ready-refusal">
                 <Symbol name="exclamationmark.triangle.fill" size={11} weight="medium" />
                 <span>{roomErrorMessage(room.ready.refusal, status.globalStopState)}</span>
@@ -1076,6 +1340,7 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
           <div className="room-member-list" data-testid="room-member-list">
             {snapshot.members.map((member) => {
               const local = isLocalMember(member, room);
+              const memberReady = local ? localConfirmedReady : member.isReady;
               const alliance = stationAlliance(member.station);
               return (
                 <div key={member.id} className="room-member-row" data-testid={`room-member-${member.id}`}>
@@ -1105,8 +1370,8 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                           aria-label={format("%@ 联盟站位", member.name)}
                           data-testid={`station-select-${member.id}`}
                           value={member.station}
-                          disabled={busy}
-                          onChange={(e) => runAction(() => roomApi.assignStation(member.id, Number(e.target.value)))}
+                          disabled={normalBusy || !inActiveRoomStage}
+                          onChange={(e) => runNormalAction(() => roomApi.assignStation(member.id, Number(e.target.value)))}
                         >
                           {ROOM_STATIONS.map((station) => {
                             const owner = snapshot.members.find((other) => other.id !== member.id && other.station === station);
@@ -1128,11 +1393,11 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                     )}
 
                     <span
-                      className={`badge ${member.isReady ? "tone-success" : "secondary"}`}
+                      className={`badge ${memberReady ? "tone-success" : "secondary"}`}
                       data-testid={`member-ready-${member.id}`}
                     >
-                      <Symbol name={member.isReady ? "checkmark.circle.fill" : "circle"} size={11} weight="medium" />
-                      {member.isReady ? t("已准备") : t("未准备")}
+                      <Symbol name={memberReady ? "checkmark.circle.fill" : "circle"} size={11} weight="medium" />
+                      {memberReady ? t("已准备") : t("未准备")}
                     </span>
 
                     {isHost && !member.isHost && member.id !== 1 ? (
@@ -1141,7 +1406,7 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                         className="btn compact danger-text"
                         data-testid={`kick-member-${member.id}`}
                         aria-label={format("移出成员 %@", member.name)}
-                        disabled={busy}
+                        disabled={normalBusy || !inActiveRoomStage}
                         onClick={() => setConfirm({ kind: "kick", member: { id: member.id, name: member.name } })}
                       >
                         <Symbol name="person.badge.minus" size={12} weight="medium" />
@@ -1163,7 +1428,7 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
           >
             <div className="room-schedule-list">
               {ROOM_PHASES.map((phase) => {
-                const editable = Boolean(room.edit[phase.key]);
+                const editable = inActiveRoomStage && Boolean(room.edit[phase.key]);
                 const authoritative = scheduleSeconds(room, phase.key);
                 const draft = durationDrafts[phase.key];
                 const shown = draft ?? String(authoritative);
@@ -1177,7 +1442,7 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                           className="btn room-stepper-btn"
                           data-testid={`duration-dec-${phase.key}`}
                           aria-label={format("减少%@时长", t(phase.label))}
-                          disabled={busy || authoritative <= 1}
+                          disabled={normalBusy || authoritative <= 1}
                           onClick={() => commitDuration(phase.id, phase.key, Math.max(1, authoritative - 1))}
                         >
                           −
@@ -1189,7 +1454,7 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                           data-testid={`duration-input-${phase.key}`}
                           aria-label={format("%@时长（秒）", t(phase.label))}
                           value={shown}
-                          disabled={busy}
+                          disabled={normalBusy}
                           onChange={(e) => {
                             const digits = e.target.value.replace(/[^0-9]/g, "").slice(0, 3);
                             setDurationDrafts((prev) => ({ ...prev, [phase.key]: digits }));
@@ -1227,7 +1492,7 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                           className="btn room-stepper-btn"
                           data-testid={`duration-inc-${phase.key}`}
                           aria-label={format("增加%@时长", t(phase.label))}
-                          disabled={busy || authoritative >= 999}
+                          disabled={normalBusy || authoritative >= 999}
                           onClick={() => commitDuration(phase.id, phase.key, Math.min(999, authoritative + 1))}
                         >
                           +
@@ -1265,9 +1530,15 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                 <div className="room-grant-table" data-testid="room-grants-table">
                   <div className="room-grant-header">
                     <span>{t("成员")}</span>
-                    <span className="room-grant-cell">{t("自动")}</span>
-                    <span className="room-grant-cell">{t("过渡")}</span>
-                    <span className="room-grant-cell">{t("遥控")}</span>
+                    {ROOM_PHASES.map((phase) => (
+                      <span
+                        key={phase.key}
+                        className="room-grant-cell"
+                        data-testid={`room-grant-header-${phase.key}`}
+                      >
+                        {grantPhaseHeader(phase.key)}
+                      </span>
+                    ))}
                   </div>
                   {nonHostMembers.map((member) => (
                     <div key={member.id} className="room-grant-row">
@@ -1282,8 +1553,8 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                               data-testid={`grant-${member.id}-${phase.key}`}
                               aria-label={format("允许 %@ 修改%@", member.name, t(phase.label))}
                               checked={checked}
-                              disabled={busy}
-                              onChange={(e) => runAction(() => roomApi.setEditGrant(member.id, phase.id, e.target.checked))}
+                              disabled={normalBusy || !inActiveRoomStage}
+                              onChange={(e) => runNormalAction(() => roomApi.setEditGrant(member.id, phase.id, e.target.checked))}
                             />
                           </div>
                         );
@@ -1322,6 +1593,115 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
 
   const matchBadgeText = snapshot.state.matchID ? format("第 #%d 局", snapshot.state.matchID) : "";
 
+  const renderArmedHero = () => (
+    <div className="room-armed-hero">
+      <div>
+        <div className="callout w-semibold">{t("距离统一开赛")}</div>
+        <div className="footnote secondary">{t("本机已武装，到达开赛时刻前将再次检查本机安全门。")}</div>
+      </div>
+      <div className="room-armed-clock" data-testid="room-armed-countdown">
+        {formatTenths(room.run.startIn)}
+      </div>
+    </div>
+  );
+
+  const renderRunningMetrics = () => (
+    <>
+      <div className="room-metrics">
+        <div className="room-metric-card">
+          <span className="room-metric-label">
+            <Symbol name="flag.fill" size={11} weight="medium" />
+            {t("当前阶段")}
+          </span>
+          <span className="room-metric-value accent" data-testid="room-run-phase">
+            {phaseLabel(room.run.phase)}
+          </span>
+        </div>
+        <div className="room-metric-card">
+          <span className="room-metric-label">
+            <Symbol name="timer" size={14} />
+            {t("本阶段剩余")}
+          </span>
+          <span className="room-metric-value" data-testid="room-phase-remaining">
+            {formatTenths(room.run.phaseRemaining)}
+          </span>
+        </div>
+        <div className="room-metric-card">
+          <span className="room-metric-label">
+            <Symbol name="person.3" size={12} />
+            {t("本局剩余")}
+          </span>
+          <span className="room-metric-value" data-testid="room-total-remaining">
+            {formatRoomClock(room.run.remaining)}
+          </span>
+        </div>
+      </div>
+
+      <div className="room-phase-track" aria-hidden="true">
+        <div
+          className={`room-phase-seg auto${room.run.phase === "auto" ? "" : " inactive"}`}
+          style={{ flexGrow: snapshot.schedule.autoSeconds }}
+        />
+        <div
+          className={`room-phase-seg transition${room.run.phase === "transition" ? "" : " inactive"}`}
+          style={{ flexGrow: snapshot.schedule.transitionSeconds }}
+        />
+        <div
+          className={`room-phase-seg teleop${room.run.phase === "teleop" ? "" : " inactive"}`}
+          style={{ flexGrow: snapshot.schedule.teleopSeconds }}
+        />
+      </div>
+      <div
+        className="room-progress-bar"
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(progressFraction * 100)}
+      >
+        <div className="room-progress-fill" style={{ width: `${progressFraction * 100}%` }} />
+      </div>
+    </>
+  );
+
+  const renderLocalStopHint = () => (
+    <div className="footnote secondary" data-testid="room-local-stop-hint">
+      {derived.showShortcutHints
+        ? t("本机停机随时优先：按 Return 失能，按 Space 急停，自动阶段按 Backspace 停机。")
+        : t("本机停机随时优先：全局停机监听未就绪，请使用底部按钮失能或急停。")}
+    </div>
+  );
+
+  const renderActiveMatchBody = () => {
+    if (room.run.state === "running") return renderRunningMetrics();
+    if (room.run.state === "armed") return renderArmedHero();
+    if (room.run.state === "idle") {
+      return (
+        <div className="room-refusal-row" data-testid="room-spectator-notice">
+          <Symbol name="info.circle" size={11} weight="medium" />
+          <span>{t("本机未参与本轮（全程零使能）")} — {t("等待本轮比赛结束并返回大厅后，可参与下一轮。")}</span>
+        </div>
+      );
+    }
+    if (room.run.state === "aborted") {
+      return (
+        <div className="room-refusal-row" data-testid="room-aborted-waiting-notice">
+          <Symbol name="info.circle" size={11} weight="medium" />
+          <span>{t("本机已中止本轮（保持失能），正等待房间内其他成员结束本局。")}</span>
+        </div>
+      );
+    }
+    return (
+      <div className="room-refusal-row" data-testid="room-state-syncing">
+        <Symbol name="info.circle" size={11} weight="medium" />
+        <span>
+          {snapshotKind === "running"
+            ? t("本机比赛计时已结束（已失能），正在等待房主同步结算…")
+            : t("正在同步房间阶段状态…")}
+        </span>
+      </div>
+    );
+  };
+
   return (
     <div className="room-page" data-testid={`room-match-${snapshotKind}-view`}>
       {renderSharedAlerts()}
@@ -1331,100 +1711,10 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
         title={stageTitle}
         trailing={matchBadgeText ? <span className="badge tone-accent tabular">{matchBadgeText}</span> : undefined}
       >
-        {snapshotKind === "armed" ? (
-          room.run.state === "armed" ? (
-            <div className="room-armed-hero">
-              <div>
-                <div className="callout w-semibold">{t("距离统一开赛")}</div>
-                <div className="footnote secondary">{t("本机已武装，到达开赛时刻前将再次检查本机安全门。")}</div>
-              </div>
-              <div className="room-armed-clock" data-testid="room-armed-countdown">
-                {formatTenths(room.run.startIn)}
-              </div>
-            </div>
-          ) : room.run.state === "idle" ? (
-            <div className="room-refusal-row" data-testid="room-spectator-notice">
-              <Symbol name="info.circle" size={11} weight="medium" />
-              <span>{t("本机未参与本轮（全程零使能）")} — {t("等待本轮比赛结束并返回大厅后，可参与下一轮。")}</span>
-            </div>
-          ) : null
-        ) : null}
-
-        {snapshotKind === "running" ? (
+        {snapshotKind === "armed" || snapshotKind === "running" ? (
           <>
-            {room.run.state === "running" ? (
-              <>
-                <div className="room-metrics">
-                  <div className="room-metric-card">
-                    <span className="room-metric-label">
-                      <Symbol name="flag.fill" size={11} weight="medium" />
-                      {t("当前阶段")}
-                    </span>
-                    <span className="room-metric-value accent" data-testid="room-run-phase">
-                      {phaseLabel(room.run.phase)}
-                    </span>
-                  </div>
-                  <div className="room-metric-card">
-                    <span className="room-metric-label">
-                      <Symbol name="timer" size={14} />
-                      {t("本阶段剩余")}
-                    </span>
-                    <span className="room-metric-value" data-testid="room-phase-remaining">
-                      {formatTenths(room.run.phaseRemaining)}
-                    </span>
-                  </div>
-                  <div className="room-metric-card">
-                    <span className="room-metric-label">
-                      <Symbol name="person.3" size={12} />
-                      {t("本局剩余")}
-                    </span>
-                    <span className="room-metric-value" data-testid="room-total-remaining">
-                      {formatRoomClock(room.run.remaining)}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="room-phase-track" aria-hidden="true">
-                  <div
-                    className={`room-phase-seg auto${room.run.phase === "auto" ? "" : " inactive"}`}
-                    style={{ flexGrow: snapshot.schedule.autoSeconds }}
-                  />
-                  <div
-                    className={`room-phase-seg transition${room.run.phase === "transition" ? "" : " inactive"}`}
-                    style={{ flexGrow: snapshot.schedule.transitionSeconds }}
-                  />
-                  <div
-                    className={`room-phase-seg teleop${room.run.phase === "teleop" ? "" : " inactive"}`}
-                    style={{ flexGrow: snapshot.schedule.teleopSeconds }}
-                  />
-                </div>
-                <div
-                  className="room-progress-bar"
-                  role="progressbar"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={Math.round(progressFraction * 100)}
-                >
-                  <div className="room-progress-fill" style={{ width: `${progressFraction * 100}%` }} />
-                </div>
-              </>
-            ) : room.run.state === "idle" ? (
-              <div className="room-refusal-row" data-testid="room-spectator-notice">
-                <Symbol name="info.circle" size={11} weight="medium" />
-                <span>{t("本机未参与本轮（全程零使能）")} — {t("等待本轮比赛结束并返回大厅后，可参与下一轮。")}</span>
-              </div>
-            ) : room.run.state === "aborted" ? (
-              <div className="room-refusal-row" data-testid="room-aborted-waiting-notice">
-                <Symbol name="info.circle" size={11} weight="medium" />
-                <span>{t("本机已中止本轮（保持失能），正等待房间内其他成员结束本局。")}</span>
-              </div>
-            ) : null}
-
-            <div className="footnote secondary" data-testid="room-local-stop-hint">
-              {derived.showShortcutHints
-                ? t("本机停机随时优先：按 Return 失能，按 Space 急停，自动阶段按 Backspace 停机。")
-                : t("本机停机随时优先：全局停机监听未就绪，请使用底部按钮失能或急停。")}
-            </div>
+            {renderActiveMatchBody()}
+            {renderLocalStopHint()}
           </>
         ) : null}
 
@@ -1447,8 +1737,8 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
               type="button"
               className="btn prominent-danger"
               data-testid="room-abort-btn"
-              disabled={busy}
-              onClick={() => runAction(() => roomApi.abortMatch())}
+              disabled={false}
+              onClick={() => runEscapeAction(() => roomApi.abortMatch())}
             >
               <Symbol name="stop.fill" size={12} weight="medium" />
               {t("中止本局")}
@@ -1460,8 +1750,8 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
               type="button"
               className="btn prominent-accent"
               data-testid="room-return-lobby-btn"
-              disabled={busy}
-              onClick={() => runAction(() => roomApi.returnToLobby())}
+              disabled={normalBusy || !inActiveRoomStage}
+              onClick={() => runNormalAction(() => roomApi.returnToLobby())}
             >
               <Symbol name="arrow.uturn.backward" size={12} weight="medium" />
               {t("返回大厅")}
@@ -1512,7 +1802,7 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
                         className="btn compact danger-text"
                         data-testid={`kick-member-${p.id}`}
                         aria-label={format("移出成员 %@", p.name)}
-                        disabled={busy}
+                        disabled={normalBusy || !inActiveRoomStage}
                         onClick={() => setConfirm({ kind: "kick", member: { id: p.id, name: p.name } })}
                       >
                         <Symbol name="person.badge.minus" size={12} weight="medium" />

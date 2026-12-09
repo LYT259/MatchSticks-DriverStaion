@@ -5,7 +5,7 @@ import { idleStatus } from "./hooks";
 import type { RoomStatus } from "./room";
 
 export type ReferenceState = "disconnected" | "connected" | "enabled" | "estop" | "practice";
-export type ReferenceRoomState = "entry" | "lobby" | "armed" | "running" | "aborted" | "finished" | "hostLost";
+export type ReferenceRoomState = "entry" | "lobby" | "armed" | "running" | "aborted" | "finished" | "hostLost" | "rejoining";
 
 export const REFERENCE_TEAM: Record<ReferenceState, number> = {
   disconnected: 0, connected: 1234, enabled: 1234, estop: 1234, practice: 1234,
@@ -149,7 +149,23 @@ export function referenceRoomStatus(roomState: ReferenceRoomState | null, base: 
         room: {
           ...baseRoom,
           role: "member", stage: "hostLost", link: "waiting", memberID: 2,
-          local: { name: "Team 254", station: 3, isHost: false, isReady: false, editGrants: [], isConnected: true },
+          // Matches MatchRoomClient.enterHostLost: stale snapshot keeps pre-disconnect local.isReady=true
+          // while ready.consent=false and ready.canReady=false (refusal=hostLost).
+          local: { name: "Team 254", station: 3, isHost: false, isReady: true, editGrants: ["teleop"], isConnected: true },
+          ready: { consent: false, canReady: false, refusal: "hostLost" },
+          start: undefined,
+          edit: { auto: false, transition: false, teleop: false },
+          controlsLocked: false,
+        },
+      };
+    case "rejoining":
+      return {
+        ...base,
+        room: {
+          ...baseRoom,
+          role: "member", stage: "rejoining", link: "connecting", memberID: 2,
+          // Matches MatchRoomClient.beginRejoin: stale lobby snapshot retained while reattaching.
+          local: { name: "Team 254", station: 3, isHost: false, isReady: true, editGrants: ["teleop"], isConnected: true },
           ready: { consent: false, canReady: false, refusal: "hostLost" },
           start: undefined,
           edit: { auto: false, transition: false, teleop: false },
@@ -162,7 +178,16 @@ export function referenceRoomStatus(roomState: ReferenceRoomState | null, base: 
 export function referenceRoomState(): ReferenceRoomState | null {
   if (typeof window === "undefined") return null;
   const raw = new URLSearchParams(window.location.search).get("roomState");
-  if (raw === "entry" || raw === "lobby" || raw === "armed" || raw === "running" || raw === "aborted" || raw === "finished" || raw === "hostLost") {
+  if (
+    raw === "entry" ||
+    raw === "lobby" ||
+    raw === "armed" ||
+    raw === "running" ||
+    raw === "aborted" ||
+    raw === "finished" ||
+    raw === "hostLost" ||
+    raw === "rejoining"
+  ) {
     return raw;
   }
   return null;

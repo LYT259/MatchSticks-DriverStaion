@@ -316,7 +316,7 @@
 .room-grant-header,
 .room-grant-row {
   display: grid;
-  grid-template-columns: minmax(100px, 1fr) repeat(3, 64px);
+  grid-template-columns: minmax(100px, 1fr) repeat(3, 68px);
   align-items: center;
   gap: 8px;
   padding: 6px 0;
@@ -327,6 +327,7 @@
   color: var(--text-secondary);
   border-bottom: 1px solid var(--separator);
 }
+.room-grant-header .room-grant-cell { white-space: nowrap; }
 .room-grant-row + .room-grant-row { border-top: 1px solid var(--separator); }
 .room-grant-cell {
   display: flex;

@@ -142,9 +142,54 @@ async function loadRoomHarness() {
   const invokeCalls = [];
   let invokeHandler = () => Promise.resolve({ ok: true, room: makeRoom(), interfaces: [] });
   let recordedElements = new Map();
+  let activeHookState = null;
+
+  const hooks = {
+    useState(initial) {
+      if (!activeHookState) return react.useState(initial);
+      const st = activeHookState;
+      const idx = st.cursor++;
+      if (!(idx in st.hooks)) {
+        st.hooks[idx] = typeof initial === "function" ? initial() : initial;
+      }
+      const setState = (next) => {
+        const prev = st.hooks[idx];
+        const value = typeof next === "function" ? next(prev) : next;
+        if (!Object.is(prev, value)) {
+          st.hooks[idx] = value;
+          st.dirty = true;
+        }
+      };
+      return [st.hooks[idx], setState];
+    },
+    useRef(initial) {
+      if (!activeHookState) return react.useRef(initial);
+      const st = activeHookState;
+      const idx = st.cursor++;
+      if (!(idx in st.hooks)) {
+        st.hooks[idx] = { current: initial };
+      }
+      return st.hooks[idx];
+    },
+    useEffect(fn, deps) {
+      if (!activeHookState) return react.useEffect(fn, deps);
+      const st = activeHookState;
+      const idx = st.effectCursor++;
+      st.pendingEffects.push({ idx, fn, deps });
+    },
+    useCallback(fn, deps) {
+      if (!activeHookState) return react.useCallback(fn, deps);
+      return fn;
+    },
+    useMemo(fn, deps) {
+      if (!activeHookState) return react.useMemo(fn, deps);
+      return fn();
+    },
+  };
 
   globalThis.__MDS_ROOM_TEST_HOST__ = {
     react,
+    hooks,
     jsxRuntime: {
       Fragment: reactJsxRuntime.Fragment,
       jsx(type, props, key) {
@@ -177,6 +222,7 @@ async function loadRoomHarness() {
     export { SafetyBar } from "./shell/SafetyBar";
     export { OperationPage } from "./pages/OperationPage";
     export { SetupPage } from "./pages/SetupPage";
+    export * as PracticeRoomModule from "./pages/PracticeRoomPage";
     export { PracticeRoomPage } from "./pages/PracticeRoomPage";
   `;
 
@@ -204,13 +250,14 @@ async function loadRoomHarness() {
             if (args.path === "react") {
               return {
                 contents: `
-                  const R = globalThis.__MDS_ROOM_TEST_HOST__.react;
+                  const H = globalThis.__MDS_ROOM_TEST_HOST__;
+                  const R = H.react;
                   export default R;
-                  export const useState = R.useState;
-                  export const useEffect = R.useEffect;
-                  export const useRef = R.useRef;
-                  export const useCallback = R.useCallback;
-                  export const useMemo = R.useMemo;
+                  export const useState = (...a) => H.hooks.useState(...a);
+                  export const useEffect = (...a) => H.hooks.useEffect(...a);
+                  export const useRef = (...a) => H.hooks.useRef(...a);
+                  export const useCallback = (...a) => H.hooks.useCallback(...a);
+                  export const useMemo = (...a) => H.hooks.useMemo(...a);
                   export const Fragment = R.Fragment;
                 `,
                 loader: "js",
@@ -264,11 +311,94 @@ async function loadRoomHarness() {
     return { html, byTestId: recordedElements, calls: invokeCalls };
   }
 
+  function mount(Component, initialProps, lang = "zh") {
+    const inst = {
+      hooks: [],
+      effects: [],
+      cursor: 0,
+      effectCursor: 0,
+      pendingEffects: [],
+      dirty: false,
+      props: initialProps,
+      lang,
+      lastRender: null,
+    };
+
+    const runRender = () => {
+      for (let pass = 0; pass < 12; pass += 1) {
+        mod.forceLanguage(inst.lang);
+        recordedElements = new Map();
+        inst.cursor = 0;
+        inst.effectCursor = 0;
+        inst.pendingEffects = [];
+        inst.dirty = false;
+        let tree;
+        activeHookState = inst;
+        try {
+          tree = Component(inst.props);
+        } finally {
+          activeHookState = null;
+        }
+        const byTestId = recordedElements;
+        const html = reactDomServer.renderToStaticMarkup(tree);
+        inst.lastRender = { html, byTestId };
+
+        const pending = inst.pendingEffects;
+        inst.pendingEffects = [];
+        for (const eff of pending) {
+          const prev = inst.effects[eff.idx];
+          const changed =
+            !prev ||
+            !eff.deps ||
+            !prev.deps ||
+            eff.deps.length !== prev.deps.length ||
+            eff.deps.some((d, i) => !Object.is(d, prev.deps[i]));
+          if (changed) {
+            prev?.cleanup?.();
+            const cleanup = eff.fn();
+            inst.effects[eff.idx] = {
+              deps: eff.deps ? [...eff.deps] : undefined,
+              cleanup: typeof cleanup === "function" ? cleanup : null,
+            };
+          }
+        }
+        if (!inst.dirty) break;
+      }
+      return inst.lastRender;
+    };
+
+    runRender();
+
+    return {
+      current() {
+        return inst.dirty ? runRender() : inst.lastRender;
+      },
+      rerender(nextProps, nextLang = inst.lang) {
+        inst.props = nextProps;
+        inst.lang = nextLang;
+        return runRender();
+      },
+      async flush() {
+        for (let i = 0; i < 6; i += 1) {
+          await new Promise((resolve) => setImmediate(resolve));
+          if (inst.dirty) runRender();
+        }
+        return inst.lastRender;
+      },
+      unmount() {
+        for (const eff of inst.effects) {
+          eff?.cleanup?.();
+        }
+        inst.effects = [];
+      },
+    };
+  }
+
   function setInvokeHandler(fn) {
     invokeHandler = fn ?? (() => Promise.resolve({ ok: true, room: makeRoom(), interfaces: [] }));
   }
 
-  return { mod, render, invokeCalls, setInvokeHandler };
+  return { mod, render, mount, invokeCalls, setInvokeHandler };
 }
 
 // ============================================================================
@@ -322,7 +452,7 @@ test("静态守卫：room.ts 覆盖 room.rs 的全部 16 条命令名", () => {
 // ============================================================================
 
 test("联机第 4 步：真实前端契约、安全门与全状态渲染测试", { skip: !HAS_NODE_MODULES && "缺少 app/node_modules" }, async (t) => {
-  const { mod, render, invokeCalls, setInvokeHandler } = await loadRoomHarness();
+  const { mod, render, mount, invokeCalls, setInvokeHandler } = await loadRoomHarness();
   const rustCommands = parseAsyncRoomCommands(readFileSync(path.join(APP_DIR, "src-tauri", "src", "room.rs"), "utf8"));
 
   await t.test("1. 全部 16 条 room_* IPC 命令入参键名与 Rust Tauri 元数据逐字一致，前导零严格保留", async () => {
@@ -795,14 +925,29 @@ test("联机第 4 步：真实前端契约、安全门与全状态渲染测试",
       ["hostLost", makeStatus({
         room: makeRoom({
           role: "member", stage: "hostLost", memberID: 2, roomCode: "001234", link: "waiting",
-          local: members[1],
-          snapshot: { roomCode: "001234", schedule, state: { kind: "lobby" }, members },
+          local: { ...members[1], isReady: true },
+          snapshot: {
+            roomCode: "001234", schedule, state: { kind: "lobby" },
+            members: [members[0], { ...members[1], isReady: true }],
+          },
+          ready: { consent: false, canReady: false, refusal: "hostLost" },
+        }),
+      })],
+      ["rejoining", makeStatus({
+        room: makeRoom({
+          role: "member", stage: "rejoining", memberID: 2, roomCode: "001234", link: "connecting",
+          local: { ...members[1], isReady: true },
+          snapshot: {
+            roomCode: "001234", schedule, state: { kind: "lobby" },
+            members: [members[0], { ...members[1], isReady: true }],
+          },
           ready: { consent: false, canReady: false, refusal: "hostLost" },
         }),
       })],
     ];
 
     for (const [label, status] of scenarios) {
+      mod.PracticeRoomModule.resetRoomUiSessionForTests?.();
       const derived = mod.derive(status);
       const out = render(mod.PracticeRoomPage, { status, derived, onNavigate: () => {} }, "en");
       assert.equal(mod.hasCJK(out.html), false, `英文模式 PracticeRoomPage (${label}) 泄漏中文：${out.html.match(/[\u2e80-\u9fff]+/g)}`);
@@ -819,5 +964,518 @@ test("联机第 4 步：真实前端契约、安全门与全状态渲染测试",
       const out = render(Component, { status: locked, derived, onNavigate: () => {} }, "en");
       assert.equal(mod.hasCJK(out.html), false, `英文模式 ${label} 联机锁定视图泄漏中文`);
     }
+  });
+
+  await t.test("10. 缺陷回归（#218）：hostLost / rejoining / 停机收回窗口期保留旧快照时绝不把过期 local.isReady 误判为已准备", () => {
+    mod.PracticeRoomModule.resetRoomUiSessionForTests?.();
+    const schedule = { autoSeconds: 15, transitionSeconds: 3, teleopSeconds: 135 };
+    const staleMembers = [
+      { id: 1, name: "Host", station: 0, isHost: true, isReady: true, editGrants: ["auto", "transition", "teleop"], isConnected: true },
+      { id: 2, name: "Team 254", station: 3, isHost: false, isReady: true, editGrants: ["teleop"], isConnected: true },
+    ];
+
+    // A. hostLost 保留旧快照（local.isReady 仍为 true，但 ready.consent=false, ready.canReady=false, refusal=hostLost）
+    const hostLostStale = makeStatus({
+      room: makeRoom({
+        role: "member",
+        stage: "hostLost",
+        roomCode: "004218",
+        link: "waiting",
+        memberID: 2,
+        local: { name: "Team 254", station: 3, isHost: false, isReady: true, editGrants: ["teleop"], isConnected: true },
+        snapshot: { roomCode: "004218", schedule, state: { kind: "lobby" }, members: staleMembers },
+        ready: { consent: false, canReady: false, refusal: "hostLost" },
+        edit: { auto: false, transition: false, teleop: true },
+      }),
+    });
+    const outHostLost = render(mod.PracticeRoomPage, { status: hostLostStale, derived: mod.derive(hostLostStale), onNavigate: () => {} }, "zh");
+    assert.ok(outHostLost.byTestId.has("room-host-lost-banner"), "hostLost 应显示房主失联横幅");
+    assert.match(outHostLost.html, /data-testid="room-local-ready-badge"[^>]*>.*?未准备/, "hostLost 过期快照下本机准备徽章必须为「未准备」");
+    assert.match(outHostLost.html, /data-testid="member-ready-2"[^>]*>.*?未准备/, "hostLost 过期快照下成员行本机状态必须为「未准备」");
+    assert.ok(!outHostLost.byTestId.has("room-waiting-host-start"), "hostLost 不得显示「等待房主发起同步开赛」");
+    assert.ok(outHostLost.byTestId.has("room-ready-refusal"), "hostLost 必须展示 ready.refusal 原因");
+    assert.equal(outHostLost.byTestId.get("room-ready-btn").props.disabled, true, "hostLost 下准备按钮必须禁用");
+    assert.ok(!outHostLost.byTestId.has("duration-input-teleop"), "hostLost 下不得允许修改时长");
+    assert.equal(outHostLost.byTestId.get("room-host-lost-leave").props.disabled, false, "hostLost 下离开房间必须可用");
+
+    // B. inRoom 停机收回窗口期（local.isReady 仍是旧 true，ready.consent=false + refusal=estopLatched）
+    const withdrawWindow = makeStatus({
+      estopLatched: true,
+      canEnable: false,
+      enableRefusal: "estopLatched",
+      room: makeRoom({
+        role: "member",
+        stage: "inRoom",
+        roomCode: "004218",
+        link: "connected",
+        memberID: 2,
+        local: { name: "Team 254", station: 3, isHost: false, isReady: true, editGrants: [], isConnected: true },
+        snapshot: { roomCode: "004218", schedule, state: { kind: "lobby" }, members: staleMembers },
+        ready: { consent: false, canReady: false, refusal: "estopLatched" },
+      }),
+    });
+    const outWithdraw = render(mod.PracticeRoomPage, { status: withdrawWindow, derived: mod.derive(withdrawWindow), onNavigate: () => {} }, "zh");
+    assert.match(outWithdraw.html, /data-testid="room-local-ready-badge"[^>]*>.*?未准备/, "停机收回窗口期内本机准备徽章必须立即回落为「未准备」");
+    assert.match(outWithdraw.html, /data-testid="member-ready-2"[^>]*>.*?未准备/, "停机收回窗口期内成员行本机状态不得继续显示已准备");
+    assert.ok(!outWithdraw.byTestId.has("room-waiting-host-start"), "停机收回窗口期内不得显示等待开赛");
+    assert.ok(outWithdraw.byTestId.has("room-ready-refusal"), "停机收回窗口期必须显示 estopLatched 拒绝原因");
+    assert.equal(outWithdraw.byTestId.get("room-ready-btn").props.disabled, true, "停机收回窗口期准备按钮必须禁用");
+
+    // C. rejoining 带旧快照：显示明确重连横幅、重连状态徽章、禁用修改并保持离开畅通
+    const rejoiningStale = makeStatus({
+      room: makeRoom({
+        role: "member",
+        stage: "rejoining",
+        roomCode: "004218",
+        link: "connecting",
+        memberID: 2,
+        local: { name: "Team 254", station: 3, isHost: false, isReady: true, editGrants: ["teleop"], isConnected: true },
+        snapshot: { roomCode: "004218", schedule, state: { kind: "lobby" }, members: staleMembers },
+        ready: { consent: false, canReady: false, refusal: "hostLost" },
+        edit: { auto: false, transition: false, teleop: true },
+      }),
+    });
+    const outRejoinZh = render(mod.PracticeRoomPage, { status: rejoiningStale, derived: mod.derive(rejoiningStale), onNavigate: () => {} }, "zh");
+    assert.ok(outRejoinZh.byTestId.has("room-rejoining-banner"), "rejoining 带旧快照必须渲染重连提示横幅");
+    assert.equal(outRejoinZh.byTestId.get("room-rejoining-leave").props.disabled, false, "rejoining 横幅的离开房间按钮必须可用");
+    assert.match(outRejoinZh.html, /data-testid="room-link-badge"[^>]*>.*?重连中/, "rejoining 顶部链路徽章应显示「重连中」");
+    assert.match(outRejoinZh.html, /data-testid="room-local-ready-badge"[^>]*>.*?未准备/, "rejoining 过期快照下本机准备徽章必须为「未准备」");
+    assert.ok(outRejoinZh.byTestId.has("room-ready-refusal"), "rejoining 必须展示 ready.refusal 原因");
+    assert.equal(outRejoinZh.byTestId.get("room-ready-btn").props.disabled, true, "rejoining 下准备按钮必须禁用");
+    assert.ok(!outRejoinZh.byTestId.has("duration-input-teleop"), "rejoining 下不得允许编辑时长");
+
+    const outRejoinEn = render(mod.PracticeRoomPage, { status: rejoiningStale, derived: mod.derive(rejoiningStale), onNavigate: () => {} }, "en");
+    assert.match(outRejoinEn.html, /data-testid="room-link-badge"[^>]*>.*?Reconnecting/);
+    assert.equal(mod.hasCJK(outRejoinEn.html), false, "rejoining 英文模式不得泄漏中文");
+  });
+
+  await t.test("11. 缺陷回归（#219 横幅生命周期）：入口页不渲染作废横幅；报错一次点掉且切页重挂不复活，新错仍会重新浮出", async () => {
+    mod.PracticeRoomModule.resetRoomUiSessionForTests?.();
+    setInvokeHandler(() => Promise.resolve({ ok: true, interfaces: [] }));
+
+    // A. 入口页（role === "none"）即便带有旧 run.state === "aborted" 也不得渲染 room-abort-banner
+    const entryWithStaleAbort = makeStatus({
+      room: makeRoom({
+        role: "none",
+        stage: "idle",
+        run: { state: "aborted", matchID: 2, reason: "roomClosed" },
+        events: [{ seq: 3, kind: "roomEnded", value: "closedByHost" }],
+      }),
+    });
+    const outEntryAbort = render(mod.PracticeRoomPage, { status: entryWithStaleAbort, derived: mod.derive(entryWithStaleAbort), onNavigate: () => {} }, "zh");
+    assert.ok(outEntryAbort.byTestId.has("room-ended-banner"), "入口页应保留 roomEnded 提示");
+    assert.ok(!outEntryAbort.byTestId.has("room-abort-banner"), "入口页绝不能再叠加渲染旧局次的 room-abort-banner");
+
+    // B. joinFailed + lastError：点一次「知道了」同时消掉两个来源，切页卸载重挂后不复活，新 seq 同错重新浮出
+    const joinFailStatus1 = makeStatus({
+      room: makeRoom({
+        role: "none",
+        stage: "idle",
+        lastError: { operation: "join", code: "roomNotFound" },
+        events: [{ seq: 10, kind: "joinFailed", value: "roomNotFound" }],
+      }),
+    });
+    const m1 = mount(mod.PracticeRoomPage, { status: joinFailStatus1, derived: mod.derive(joinFailStatus1), onNavigate: () => {} }, "zh");
+    await m1.flush();
+    assert.ok(m1.current().byTestId.has("room-join-failed-banner"), "首次入房失败应显示 joinFailed 横幅");
+    const dismissJoinBtn = m1.current().byTestId.get("room-join-failed-dismiss");
+    assert.ok(dismissJoinBtn, "joinFailed 横幅应有可定位的关闭按钮");
+    dismissJoinBtn.props.onClick();
+    await m1.flush();
+    assert.ok(!m1.current().byTestId.has("room-join-failed-banner"), "点击一次后 joinFailed 横幅应消失");
+    assert.ok(!m1.current().byTestId.has("room-error-banner"), "点击一次后不得回退弹出同一 lastError 的二次横幅");
+    m1.unmount();
+
+    // 切页后重新挂载：同一 seq 绝不复活
+    const m2 = mount(mod.PracticeRoomPage, { status: joinFailStatus1, derived: mod.derive(joinFailStatus1), onNavigate: () => {} }, "zh");
+    await m2.flush();
+    assert.ok(!m2.current().byTestId.has("room-join-failed-banner"), "卸载重挂后已关闭的 joinFailed 不得复活");
+    assert.ok(!m2.current().byTestId.has("room-error-banner"), "卸载重挂后已关闭的 lastError 不得复活");
+
+    // 同一错误以新 seq 再次发生：必须重新浮出
+    const joinFailStatus2 = makeStatus({
+      room: makeRoom({
+        role: "none",
+        stage: "idle",
+        lastError: { operation: "join", code: "roomNotFound" },
+        events: [
+          { seq: 10, kind: "joinFailed", value: "roomNotFound" },
+          { seq: 15, kind: "joinFailed", value: "roomNotFound" },
+        ],
+      }),
+    });
+    m2.rerender({ status: joinFailStatus2, derived: mod.derive(joinFailStatus2), onNavigate: () => {} });
+    assert.ok(m2.current().byTestId.has("room-join-failed-banner"), "新的同类型入房失败必须重新浮出");
+    m2.unmount();
+
+    // C. 同步命令失败（commandError + lastError）：一次点掉不二次弹出，新 seq 同错可重新浮出
+    mod.PracticeRoomModule.resetRoomUiSessionForTests?.();
+    const schedule = { autoSeconds: 15, transitionSeconds: 3, teleopSeconds: 135 };
+    const hostMembers = [
+      { id: 1, name: "Host", station: 0, isHost: true, isReady: false, editGrants: ["auto", "transition", "teleop"], isConnected: true },
+    ];
+    const hostBase = (roomOverrides = {}) => makeStatus({
+      room: makeRoom({
+        role: "host", stage: "hosting", roomCode: "009988", link: "connected",
+        local: hostMembers[0],
+        snapshot: { roomCode: "009988", schedule, state: { kind: "lobby" }, members: hostMembers },
+        ready: { consent: false, canReady: true },
+        edit: { auto: true, transition: true, teleop: true },
+        ...roomOverrides,
+      }),
+    });
+    setInvokeHandler((cmd) => {
+      if (cmd === "room_set_duration") return Promise.resolve({ ok: false, code: "notEditable" });
+      return Promise.resolve({ ok: true, interfaces: [] });
+    });
+    const m3 = mount(mod.PracticeRoomPage, { status: hostBase(), derived: mod.derive(hostBase()), onNavigate: () => {} }, "zh");
+    await m3.flush();
+    await m3.current().byTestId.get("duration-inc-auto").props.onClick();
+    const stWithLastErr1 = hostBase({
+      lastError: { operation: "setDuration", code: "notEditable" },
+      events: [{ seq: 20, kind: "rejected", value: "notEditable", detail: "setDuration" }],
+    });
+    m3.rerender({ status: stWithLastErr1, derived: mod.derive(stWithLastErr1), onNavigate: () => {} });
+    assert.ok(m3.current().byTestId.has("room-error-banner"), "命令失败应展示错误横幅");
+    m3.current().byTestId.get("room-error-dismiss").props.onClick();
+    await m3.flush();
+    assert.ok(!m3.current().byTestId.has("room-error-banner"), "一次点击「知道了」必须同时关闭 commandError 与匹配 lastError");
+    m3.unmount();
+
+    // 切页重挂同一错误不复活，即使旧事件滑出事件环也不复活，新 seq 同错（seq=25）重新浮出
+    const m4 = mount(mod.PracticeRoomPage, { status: stWithLastErr1, derived: mod.derive(stWithLastErr1), onNavigate: () => {} }, "zh");
+    await m4.flush();
+    assert.ok(!m4.current().byTestId.has("room-error-banner"), "切页重挂后已关掉的 lastError 不得复活");
+    const stEvictedRing = hostBase({
+      lastError: { operation: "setDuration", code: "notEditable" },
+      events: [{ seq: 24, kind: "stage", value: "hosting" }],
+    });
+    m4.rerender({ status: stEvictedRing, derived: mod.derive(stEvictedRing), onNavigate: () => {} });
+    assert.ok(!m4.current().byTestId.has("room-error-banner"), "旧报错事件滑出事件环后也不得复活已关闭的 lastError");
+    const stWithLastErr2 = hostBase({
+      lastError: { operation: "setDuration", code: "notEditable" },
+      events: [
+        { seq: 20, kind: "rejected", value: "notEditable", detail: "setDuration" },
+        { seq: 25, kind: "rejected", value: "notEditable", detail: "setDuration" },
+      ],
+    });
+    m4.rerender({ status: stWithLastErr2, derived: mod.derive(stWithLastErr2), onNavigate: () => {} });
+    assert.ok(m4.current().byTestId.has("room-error-banner"), "新 seq 的同类 lastError 必须重新浮出");
+    m4.unmount();
+
+    // D. readyWithdrawn 关闭后切页不复活
+    mod.PracticeRoomModule.resetRoomUiSessionForTests?.();
+    const stWithdrawn = hostBase({ events: [{ seq: 30, kind: "readyWithdrawn", value: "rejected" }] });
+    const m5 = mount(mod.PracticeRoomPage, { status: stWithdrawn, derived: mod.derive(stWithdrawn), onNavigate: () => {} }, "zh");
+    await m5.flush();
+    assert.ok(m5.current().byTestId.has("room-ready-withdrawn-banner"));
+    m5.current().byTestId.get("room-ready-withdrawn-dismiss").props.onClick();
+    await m5.flush();
+    assert.ok(!m5.current().byTestId.has("room-ready-withdrawn-banner"));
+    m5.unmount();
+    const m6 = mount(mod.PracticeRoomPage, { status: stWithdrawn, derived: mod.derive(stWithdrawn), onNavigate: () => {} }, "zh");
+    await m6.flush();
+    assert.ok(!m6.current().byTestId.has("room-ready-withdrawn-banner"), "切页重挂后已关掉的 readyWithdrawn 不得复活");
+    m6.unmount();
+  });
+
+  await t.test("12. 缺陷回归（#219 状态清理）：跨房/切态/成员离场/撤权自动清理确认框、时长草稿与报错", async () => {
+    mod.PracticeRoomModule.resetRoomUiSessionForTests?.();
+    setInvokeHandler(() => Promise.resolve({ ok: true, interfaces: [] }));
+    const schedule = { autoSeconds: 15, transitionSeconds: 3, teleopSeconds: 135 };
+    const mHost = { id: 1, name: "Host", station: 0, isHost: true, isReady: false, editGrants: ["auto", "transition", "teleop"], isConnected: true };
+    const mBlue = { id: 2, name: "BlueBot", station: 3, isHost: false, isReady: false, editGrants: ["teleop"], isConnected: true };
+
+    const hostStatus = (roomCode, members, stateKind = "lobby") => makeStatus({
+      room: makeRoom({
+        role: "host", stage: "hosting", roomCode, link: "connected",
+        local: mHost,
+        snapshot: { roomCode, schedule, state: { kind: stateKind }, members },
+        ready: { consent: false, canReady: true },
+        edit: { auto: true, transition: true, teleop: true },
+      }),
+    });
+
+    // A. 踢人弹窗打开期间成员已离开 → 自动关闭确认框
+    const m1 = mount(mod.PracticeRoomPage, { status: hostStatus("001111", [mHost, mBlue]), derived: mod.derive(hostStatus("001111", [mHost, mBlue])), onNavigate: () => {} }, "zh");
+    await m1.flush();
+    m1.current().byTestId.get("kick-member-2").props.onClick();
+    assert.ok(m1.current().byTestId.has("room-confirm-kick"), "点击移出应弹出确认框");
+    m1.rerender({ status: hostStatus("001111", [mHost]), derived: mod.derive(hostStatus("001111", [mHost])), onNavigate: () => {} });
+    assert.ok(!m1.current().byTestId.has("room-confirm-kick"), "目标成员已离开房间时踢人确认框必须自动关闭");
+
+    // B. 跨房（roomCode 变更）清理关闭弹窗与时长草稿
+    m1.current().byTestId.get("room-close-btn").props.onClick();
+    m1.current().byTestId.get("duration-input-auto").props.onChange({ target: { value: "88" } });
+    assert.ok(m1.current().byTestId.has("room-confirm-close"));
+    assert.equal(m1.current().byTestId.get("duration-input-auto").props.value, "88");
+    const stRoom2 = hostStatus("002222", [mHost]);
+    m1.rerender({ status: stRoom2, derived: mod.derive(stRoom2), onNavigate: () => {} });
+    assert.ok(!m1.current().byTestId.has("room-confirm-close"), "跨房后不得遗留上一个房间的关闭确认框");
+    assert.equal(m1.current().byTestId.get("duration-input-auto").props.value, "15", "跨房后时长草稿必须重置为新房权威值");
+
+    // C. 状态切换（lobby -> armed -> lobby）清理时长草稿
+    m1.current().byTestId.get("duration-input-auto").props.onChange({ target: { value: "77" } });
+    assert.equal(m1.current().byTestId.get("duration-input-auto").props.value, "77");
+    const stArmed = hostStatus("002222", [mHost], "armed");
+    m1.rerender({ status: stArmed, derived: mod.derive(stArmed), onNavigate: () => {} });
+    m1.rerender({ status: stRoom2, derived: mod.derive(stRoom2), onNavigate: () => {} });
+    assert.equal(m1.current().byTestId.get("duration-input-auto").props.value, "15", "离开大厅再返回后不得遗留旧草稿");
+    m1.unmount();
+
+    // D. 成员某阶段编辑权被撤销后再恢复 → 旧草稿必须已清空
+    const memberStatus = (canEditTeleop) => makeStatus({
+      room: makeRoom({
+        role: "member", stage: "inRoom", roomCode: "002222", link: "connected", memberID: 2,
+        local: mBlue,
+        snapshot: { roomCode: "002222", schedule, state: { kind: "lobby" }, members: [mHost, mBlue] },
+        ready: { consent: false, canReady: true },
+        edit: { auto: false, transition: false, teleop: canEditTeleop },
+      }),
+    });
+    const m2 = mount(mod.PracticeRoomPage, { status: memberStatus(true), derived: mod.derive(memberStatus(true)), onNavigate: () => {} }, "zh");
+    await m2.flush();
+    m2.current().byTestId.get("duration-input-teleop").props.onChange({ target: { value: "99" } });
+    assert.equal(m2.current().byTestId.get("duration-input-teleop").props.value, "99");
+    m2.rerender({ status: memberStatus(false), derived: mod.derive(memberStatus(false)), onNavigate: () => {} });
+    assert.ok(m2.current().byTestId.has("duration-readonly-teleop"));
+    m2.rerender({ status: memberStatus(true), derived: mod.derive(memberStatus(true)), onNavigate: () => {} });
+    assert.equal(m2.current().byTestId.get("duration-input-teleop").props.value, "135", "撤权后再次获权不得复活过期草稿");
+    m2.unmount();
+  });
+
+  await t.test("13. 缺陷回归（#219 引用计数与逃生通道）：并发普通请求期间取消准备/离开/关房/中止/停止搜索绝不被禁用", async () => {
+    mod.PracticeRoomModule.resetRoomUiSessionForTests?.();
+    const deferreds = {};
+    const makeDeferred = (key) => new Promise((resolve) => { deferreds[key] = resolve; });
+
+    setInvokeHandler((cmd) => {
+      if (cmd === "room_assign_station") return makeDeferred("assign");
+      if (cmd === "room_set_edit_grant") return makeDeferred("grant");
+      return Promise.resolve({ ok: true, interfaces: [] });
+    });
+
+    const schedule = { autoSeconds: 15, transitionSeconds: 3, teleopSeconds: 135 };
+    const members = [
+      { id: 1, name: "Host", station: 0, isHost: true, isReady: true, editGrants: ["auto", "transition", "teleop"], isConnected: true },
+      { id: 2, name: "BlueBot", station: 3, isHost: false, isReady: true, editGrants: [], isConnected: true },
+    ];
+    const hostLobby = makeStatus({
+      room: makeRoom({
+        role: "host", stage: "hosting", roomCode: "004218", link: "connected",
+        local: members[0],
+        snapshot: { roomCode: "004218", schedule, state: { kind: "lobby" }, members },
+        ready: { consent: true, canReady: true },
+        start: { canStart: true, canAbort: false, canReturnToLobby: false },
+        edit: { auto: true, transition: true, teleop: true },
+      }),
+    });
+
+    const m = mount(mod.PracticeRoomPage, { status: hostLobby, derived: mod.derive(hostLobby), onNavigate: () => {} }, "zh");
+    await m.flush();
+    invokeCalls.length = 0;
+
+    // 并发触发两个普通命令（station + grant），引用计数应为 2
+    const p1 = m.current().byTestId.get("station-select-2").props.onChange({ target: { value: "4" } });
+    const p2 = m.current().byTestId.get("grant-2-auto").props.onChange({ target: { checked: true } });
+    assert.equal(m.current().byTestId.get("room-start-btn").props.disabled, true, "普通命令在途时普通开赛按钮禁用");
+    assert.equal(m.current().byTestId.get("duration-inc-auto").props.disabled, true, "普通命令在途时时长步进禁用");
+
+    // 关键安全/逃生通道：取消准备 & 关闭房间必须保持可点击！
+    assert.equal(m.current().byTestId.get("room-ready-btn").props.disabled, false, "普通命令在途时「取消准备」绝不能被禁用");
+    assert.equal(m.current().byTestId.get("room-close-btn").props.disabled, false, "普通命令在途时「关闭房间」绝不能被禁用");
+
+    // 在途期间点击取消准备立即发出 room_set_ready(false)
+    await m.current().byTestId.get("room-ready-btn").props.onClick();
+    assert.ok(invokeCalls.some((c) => c.command === "room_set_ready" && c.args.ready === false), "在途期间必须能立即取消准备");
+
+    // 第一个普通命令返回后，第二个仍在途 → 普通控件必须保持禁用（引用计数=1）
+    deferreds.assign({ ok: true });
+    await p1;
+    await m.flush();
+    assert.equal(m.current().byTestId.get("room-start-btn").props.disabled, true, "仅首个并发请求完成时不得提前解除 pending");
+
+    // 切到比赛运行态但仍有普通命令在途：中止本局必须保持可用
+    const hostRunning = makeStatus({
+      room: {
+        ...hostLobby.room,
+        snapshot: { roomCode: "004218", schedule, state: { kind: "running", matchID: 1, participants: [{ id: 1, name: "Host", station: 0 }] }, members },
+        run: { state: "running", matchID: 1, phase: "auto", phaseRemaining: 10, remaining: 148 },
+        start: { canStart: false, refusal: "notInLobby", canAbort: true, canReturnToLobby: false },
+      },
+    });
+    m.rerender({ status: hostRunning, derived: mod.derive(hostRunning), onNavigate: () => {} });
+    assert.equal(m.current().byTestId.get("room-abort-btn").props.disabled, false, "普通命令在途时「中止本局」绝不能被禁用");
+
+    // 第二个普通命令完成后才恢复空闲（引用计数=0）
+    deferreds.grant({ ok: true });
+    await p2;
+    await m.flush();
+    m.rerender({ status: hostLobby, derived: mod.derive(hostLobby), onNavigate: () => {} });
+    assert.equal(m.current().byTestId.get("room-start-btn").props.disabled, false, "全部并发普通命令完成后恢复可用");
+    m.unmount();
+  });
+
+  await t.test("14. 缺陷回归（#219 P3 细节）：懒读 localStorage、armed/running 过渡非空白、网卡报错不误报无网卡、0 命中切页不误报、复制码防占位与清定时器", async () => {
+    mod.PracticeRoomModule.resetRoomUiSessionForTests?.();
+
+    // P3-1: localStorage.getItem 仅在首次挂载读取一次，50Hz 重渲染不得重复同步读盘
+    let getItemCount = 0;
+    const prevStorage = globalThis.localStorage;
+    globalThis.localStorage = {
+      getItem() { getItemCount += 1; return "Team 9999"; },
+      setItem() {},
+    };
+    try {
+      setInvokeHandler(() => Promise.resolve({ ok: true, interfaces: [] }));
+      const st = makeStatus();
+      const m = mount(mod.PracticeRoomPage, { status: st, derived: mod.derive(st), onNavigate: () => {} }, "zh");
+      await m.flush();
+      for (let i = 0; i < 5; i += 1) {
+        m.rerender({ status: makeStatus({ heartbeatAgeMillis: 10 + i }), derived: mod.derive(st), onNavigate: () => {} });
+      }
+      assert.equal(getItemCount, 1, `localStorage.getItem 仅应在首次挂载读取一次，实际读取 ${getItemCount} 次`);
+      m.unmount();
+    } finally {
+      globalThis.localStorage = prevStorage;
+    }
+
+    // P3-2: armed 下包含本地停机提示、armed+aborted 非空白、armed/running 短暂脱节非空白
+    const schedule = { autoSeconds: 15, transitionSeconds: 3, teleopSeconds: 135 };
+    const members = [{ id: 1, name: "Host", station: 0, isHost: true, isReady: true, editGrants: ["auto", "transition", "teleop"], isConnected: true }];
+    const participants = [{ id: 1, name: "Host", station: 0 }];
+    const makeMatch = (snapshotKind, run) => makeStatus({
+      room: makeRoom({
+        role: "host", stage: "hosting", roomCode: "004218", link: "connected",
+        local: members[0],
+        snapshot: { roomCode: "004218", schedule, state: { kind: snapshotKind, matchID: 1, participants }, members },
+        run,
+        start: { canStart: false, refusal: "notInLobby", canAbort: true, canReturnToLobby: false },
+        controlsLocked: true,
+      }),
+    });
+
+    const outArmedNormal = render(mod.PracticeRoomPage, { status: makeMatch("armed", { state: "armed", matchID: 1, startIn: 2.3 }), derived: mod.derive(makeStatus()), onNavigate: () => {} }, "zh");
+    assert.ok(outArmedNormal.byTestId.has("room-armed-countdown"));
+    assert.ok(outArmedNormal.byTestId.has("room-local-stop-hint"), "armed 阶段必须展示本机停机提示");
+
+    const outArmedAborted = render(mod.PracticeRoomPage, { status: makeMatch("armed", { state: "aborted", matchID: 1, reason: "localDisable" }), derived: mod.derive(makeStatus()), onNavigate: () => {} }, "zh");
+    assert.ok(outArmedAborted.byTestId.has("room-aborted-waiting-notice"), "armed + run.aborted 不得空白，应显示作废等待提示");
+    assert.ok(outArmedAborted.byTestId.has("room-local-stop-hint"));
+
+    const outRunWithArmed = render(mod.PracticeRoomPage, { status: makeMatch("running", { state: "armed", matchID: 1, startIn: 0.1 }), derived: mod.derive(makeStatus()), onNavigate: () => {} }, "zh");
+    assert.ok(outRunWithArmed.byTestId.has("room-armed-countdown"), "running 快照叠加 run.armed 短暂脱节不得空白");
+
+    const outRunWithFinished = render(mod.PracticeRoomPage, { status: makeMatch("running", { state: "finished", matchID: 1 }), derived: mod.derive(makeStatus()), onNavigate: () => {} }, "zh");
+    assert.ok(outRunWithFinished.byTestId.has("room-state-syncing"), "running 快照叠加 run.finished 短暂脱节不得空白");
+
+    const outArmedWithRunning = render(mod.PracticeRoomPage, { status: makeMatch("armed", { state: "running", matchID: 1, phase: "auto", phaseRemaining: 14.9, remaining: 152.9 }), derived: mod.derive(makeStatus()), onNavigate: () => {} }, "zh");
+    assert.ok(outArmedWithRunning.byTestId.has("room-run-phase"), "armed 快照叠加 run.running 短暂脱节不得空白");
+
+    // P3-3a: room_interfaces 返回 ok:false 不得误报「当前系统未枚举独立网卡」
+    setInvokeHandler((cmd) => {
+      if (cmd === "room_interfaces") return Promise.resolve({ ok: false, code: "coreUnavailable" });
+      return Promise.resolve({ ok: true });
+    });
+    const mIfErr = mount(mod.PracticeRoomPage, { status: makeStatus(), derived: mod.derive(makeStatus()), onNavigate: () => {} }, "zh");
+    await mIfErr.flush();
+    assert.ok(mIfErr.current().byTestId.has("room-interfaces-error"), "网卡接口报错时应提示读取失败而非无网卡");
+    assert.ok(!mIfErr.current().html.includes("当前系统未枚举独立网卡"), "网卡接口报错时绝不能误报「当前系统未枚举独立网卡」");
+    mIfErr.unmount();
+
+    // P3-3b: 0 命中搜房后切页重挂再输入新 6 位码，不得在未点击搜索前误报新码「未找到」
+    mod.PracticeRoomModule.resetRoomUiSessionForTests?.();
+    setInvokeHandler(() => Promise.resolve({ ok: true, interfaces: [] }));
+    const stZeroHit = makeStatus({ room: makeRoom({ discovery: { running: false, hits: [] } }) });
+    const mDisc1 = mount(mod.PracticeRoomPage, { status: stZeroHit, derived: mod.derive(stZeroHit), onNavigate: () => {} }, "zh");
+    await mDisc1.flush();
+    mDisc1.current().byTestId.get("room-code-input").props.onChange({ target: { value: "111111" } });
+    await mDisc1.current().byTestId.get("room-discover-btn").props.onClick();
+    await mDisc1.flush();
+    assert.ok(mDisc1.current().byTestId.has("room-discovery-empty"), "搜索 111111 返回 0 命中应提示未找到");
+    mDisc1.unmount();
+
+    const mDisc2 = mount(mod.PracticeRoomPage, { status: stZeroHit, derived: mod.derive(stZeroHit), onNavigate: () => {} }, "zh");
+    await mDisc2.flush();
+    mDisc2.current().byTestId.get("room-code-input").props.onChange({ target: { value: "222222" } });
+    assert.ok(!mDisc2.current().byTestId.has("room-discovery-empty"), "切页重挂后输入新房间码 222222 未点击搜索前不得误报未找到");
+    mDisc2.unmount();
+
+    // P3-4: 占位码 ------ 禁用复制且不写剪贴板；连点与卸载清理定时器
+    const copiedTexts = [];
+    const clearedTimers = [];
+    let nextTimerId = 100;
+    const prevNav = globalThis.navigator;
+    const prevSetTimeout = globalThis.window.setTimeout;
+    const prevClearTimeout = globalThis.window.clearTimeout;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { clipboard: { writeText: (txt) => { copiedTexts.push(txt); return Promise.resolve(); } } },
+    });
+    globalThis.window.setTimeout = () => ++nextTimerId;
+    globalThis.window.clearTimeout = (id) => { clearedTimers.push(id); };
+    try {
+      const waitSnapStatus = makeStatus({
+        room: makeRoom({ role: "host", stage: "hosting", link: "connected", snapshot: undefined, roomCode: undefined }),
+      });
+      const outNoCode = render(mod.PracticeRoomPage, { status: waitSnapStatus, derived: mod.derive(waitSnapStatus), onNavigate: () => {} }, "zh");
+      assert.equal(outNoCode.byTestId.get("room-copy-code").props.disabled, true, "无有效 6 位房间码时复制按钮必须禁用");
+      outNoCode.byTestId.get("room-copy-code").props.onClick();
+      assert.equal(copiedTexts.length, 0, "无效占位码 ------ 不得写入剪贴板");
+
+      const validRoomStatus = makeStatus({
+        room: makeRoom({
+          role: "host", stage: "hosting", roomCode: "004218", link: "connected",
+          local: members[0],
+          snapshot: { roomCode: "004218", schedule, state: { kind: "lobby" }, members },
+          ready: { consent: false, canReady: true },
+        }),
+      });
+      const mCopy = mount(mod.PracticeRoomPage, { status: validRoomStatus, derived: mod.derive(validRoomStatus), onNavigate: () => {} }, "zh");
+      await mCopy.flush();
+      mCopy.current().byTestId.get("room-copy-code").props.onClick();
+      await mCopy.flush();
+      const firstId = nextTimerId;
+      mCopy.current().byTestId.get("room-copy-code").props.onClick();
+      await mCopy.flush();
+      const secondId = nextTimerId;
+      assert.ok(clearedTimers.includes(firstId), "重复点击复制房间码必须先清理前一个定时器");
+      mCopy.unmount();
+      assert.ok(clearedTimers.includes(secondId), "组件卸载必须清理尚未到期的复制提示定时器");
+    } finally {
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: prevNav });
+      globalThis.window.setTimeout = prevSetTimeout;
+      globalThis.window.clearTimeout = prevClearTimeout;
+    }
+  });
+
+  await t.test("15. 缺陷回归（#220 授权表头双语短标签）：英文模式渲染 Auto / Trans. / Teleop 而非冲突长词", () => {
+    mod.PracticeRoomModule.resetRoomUiSessionForTests?.();
+    const schedule = { autoSeconds: 15, transitionSeconds: 3, teleopSeconds: 135 };
+    const members = [
+      { id: 1, name: "Team 1234", station: 0, isHost: true, isReady: true, editGrants: ["auto", "transition", "teleop"], isConnected: true },
+      { id: 2, name: "Team 254", station: 3, isHost: false, isReady: false, editGrants: ["teleop"], isConnected: true },
+    ];
+    const hostLobby = makeStatus({
+      room: makeRoom({
+        role: "host", stage: "hosting", roomCode: "004218", link: "connected",
+        local: members[0],
+        snapshot: { roomCode: "004218", schedule, state: { kind: "lobby" }, members },
+        ready: { consent: true, canReady: true },
+        start: { canStart: true, canAbort: false, canReturnToLobby: false },
+        edit: { auto: true, transition: true, teleop: true },
+      }),
+    });
+
+    const outEn = render(mod.PracticeRoomPage, { status: hostLobby, derived: mod.derive(hostLobby), onNavigate: () => {} }, "en");
+    assert.match(outEn.html, /data-testid="room-grant-header-auto"[^>]*>Auto</, "英文授权表头自动列应为短标签 Auto");
+    assert.match(outEn.html, /data-testid="room-grant-header-transition"[^>]*>Trans\.</, "英文授权表头过渡列应为短标签 Trans.");
+    assert.match(outEn.html, /data-testid="room-grant-header-teleop"[^>]*>Teleop</, "英文授权表头遥控列应为短标签 Teleop");
+    assert.equal(mod.hasCJK(outEn.html), false);
+
+    const outZh = render(mod.PracticeRoomPage, { status: hostLobby, derived: mod.derive(hostLobby), onNavigate: () => {} }, "zh");
+    assert.match(outZh.html, /data-testid="room-grant-header-auto"[^>]*>自动</);
+    assert.match(outZh.html, /data-testid="room-grant-header-transition"[^>]*>过渡</);
+    assert.match(outZh.html, /data-testid="room-grant-header-teleop"[^>]*>遥控</);
   });
 });
