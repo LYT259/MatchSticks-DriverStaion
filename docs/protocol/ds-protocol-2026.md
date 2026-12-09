@@ -10,7 +10,7 @@
 |---|---|---|
 | [frcnetworking.readthedocs.io](https://frcnetworking.readthedocs.io/)（ds_to_rio / rio_to_ds） | 已核查（2026-09-15 抓取） | 本档案主依据；实现 `Sources/DSCore/NIPackets.swift` |
 | MatchSticksDriverStaionSim ↔ MatchSticksDriverStaion 本机回环 + 回归测试 | 已实测（本机） | 协议两端均我方实现，互通验证通过（78 checks + 50Hz E2E） |
-| 真机 roboRIO 抓包 | 已实测（NI，部分字段） | 2026-12-05 roboRIO 1.0 + OM5P-AC 失能态 `.dsrec`；不代表所有字段与协议年份均已覆盖 |
+| 真机 roboRIO 抓包 | 已实测（NI，部分字段） | 2026-12-05 roboRIO 1.0 + OM5P-AC 失能态 `.dsrec`（51,895 应答）与 2026-12-09 roboRIO 2.0 + OM5P 失能态 pcap/`.dsrec`（122,566 有效应答）；不代表所有字段与协议年份均已覆盖 |
 
 ## 已核查条目（含实现验证）
 
@@ -52,11 +52,12 @@
 | 8+ | Tags | 同上框架 |
 
 - `0x01` Joystick Output（可多条 7B 记录）：outputs u32 + 左/右 rumble u16
-- `0x04` Disk：已核查 4 字节 payload 为剩余空间 u32；2026-12-05 roboRIO 1.0 实物另有 8 字节 payload，位宽与语义待复核。解码保留标签存在事实，但只有 4 字节布局令 `diskFreeBytesValid=true`；未知布局不发布数值，UI 显示「待复核」，FFI 不返回伪造的容量
-- `0x05` CPU：**核数为 u8** + 每核 4×big-endian float32（time-critical/above/normal/low）；依据 = 2026-12-05 roboRIO 1.0 实物应答 `00290100310c8d012205…`，`DSCoreTests rio1CPUCountAndCoreGolden` 逐位回归
-- `0x06` RAM：used u32 + total u32
-- `0x08` PDP Log / `0x09` 未知：跳过（未解析）
-- `0x0E` CAN：利用率 f32 + BusOff u32 + TxFull u32 + RxErr u8 + TxErr u8
+- `0x04` Disk：已核查 4 字节 payload 为剩余空间 u32；2026-12-05 roboRIO 1.0 与 2026-12-09 roboRIO 2.0 实物均下发 8 字节 payload（roboRIO 2.0 实测以 `0x1000` 步长递减，数值量级符合 SD 卡可用字节的 u64 BE，但最终语义仍待二次核实）。解码保留标签存在事实，当前只有 4 字节布局令 `diskFreeBytesValid=true`；未知布局不发布数值，UI 显示「待复核」，FFI 不返回伪造的容量
+- `0x05` CPU：**核数为 u8** + 每核 4×big-endian float32（time-critical/above/normal/low，**实机数值为 0–100 百分比刻度**）；依据 = 2026-12-05 roboRIO 1.0（`DSCoreTests rio1CPUCountAndCoreGolden`）与 2026-12-09 roboRIO 2.0（`cores=2`，单核和 ~75–96）双代实物抓包；UI/模拟器当前按 0–1 小数重复乘 100 的缺陷跟踪于 Issue #223
+- `0x06` RAM：**Block u32（两代实机均恒为 `0x00000000`）+ Free Space u32（可用内存字节数）**；依据 = `frcnetworking` 规格与 2026-12-05 roboRIO 1.0（1,038 包）及 2026-12-09 roboRIO 2.0（2,452 包）双代实物抓包；当前解码误按 `used u32 + total u32` 且裸头包未按 `presentTags` 保留缓存的缺陷跟踪于 Issue #223
+- `0x08` PDP Log / `0x09` 未知：跳过（未解析；2026-12-09 roboRIO 2.0 全程未观察到 `0x08`）
+- `0x0E` CAN：利用率 f32（0–1 刻度）+ BusOff u32 + TxFull u32 + RxErr u8 + TxErr u8（2026-12-05 roboRIO 1.0 与 2026-12-09 roboRIO 2.0 均核实为 14 字节）
+- **遥测 tag 轮转节奏（2026-12-05 / 2026-12-09 两代实测一致）**：约 80% 应答为 8 字节裸头，`0x0E` CAN 约每 10 包（~5Hz）下发，`0x04`/`0x05`/`0x06` 各约每 50 包（~1Hz）轮转下发，偶见双 tag 组合；消费端必须按 `presentTags` 增量更新而非用裸头包覆写清零（#223）
 
 ### TCP 1740
 
@@ -109,11 +110,11 @@ robot → DS：
 
 - [ ] 控制包/应答包逐字节抓包比对（协议年份 2025/2026 变体是否存在字段漂移）
 - [ ] 0x0C 手柄 tag：多手柄时确为「每手柄一 tag」还是单 tag 多条目（两实现兼容性以真机为准）
-- [ ] 0x0F/0x10 首连触发条件：requestDate=1 的确切时机与 DS 重发策略
-- [ ] TCP keepalive 频率与描述符重发时序
-- [ ] PDP 0x08 布局（当前跳过）；Disk 0x04 在 roboRIO 1.0 实物中的 8 字节 payload 位宽与语义
+- [ ] 0x0F/0x10 首连触发条件：requestDate=1 的确切时机与 DS 重发策略（两代实机因 #222 导致 DS 从未发出 `0x0F`/`0x10`，全部应答均置 `requestDate=1`，待 #222 修复后实测机器人清零行为）
+- [ ] TCP keepalive 频率与描述符重发时序（2026-12-09 roboRIO 2.0 实测 DS 侧 keepalive 约 3.6/s、干净重组 RIO→DS 仅见 `0x0B`/`0x0C` 未见 `0x0A` 版本帧；TCP `0x02` 描述符未填 `axisTypes` 跟踪于 #224）
+- [ ] PDP 0x08 布局（当前跳过）；Disk 0x04 在 roboRIO 1.0/2.0 实物中的 8 字节 payload 最终语义确认
 - [ ] FMS 1115 路径（季外赛 Cheesy Arena 扩展时核对）
-- [ ] roboRIO 1.0 与 2.0 在同一实现下行为一致性（报告 §3.1：协议层同构）
+- [ ] roboRIO 1.0 与 2.0 在同一实现下行为一致性（2026-12-09 已核实两代失能态 UDP 遥测格式与轮转节奏一致；使能/急停/版本帧及 roboRIO 1.0 后台 50Hz 复测仍待完成）
 
 ## 待实测（手柄 HID → DS 报文）
 
