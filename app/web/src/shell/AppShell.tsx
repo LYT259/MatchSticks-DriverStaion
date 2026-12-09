@@ -19,7 +19,7 @@ export function AppShell({ render, reference }: {
   const team = reference?.team ?? derived.team;
   return (
     <div className="shell">
-      <Sidebar current={page} onSelect={setPage} team={team} systemDark={reference?.systemDark ?? false} />
+      <Sidebar current={page} onSelect={setPage} team={team} systemDark={reference?.systemDark ?? false} room={status.room} />
       <main className="main">
         <header className="page-head"><h1 className={hasCJK(pageTitle(page)) ? "cjk-tight" : undefined}>{pageTitle(page)}</h1></header>
         <StatusBar status={status} derived={derived} onNavigate={setPage} />
@@ -28,7 +28,7 @@ export function AppShell({ render, reference }: {
           {render(page, status, derived, setPage)}
         </div>
         <div className="main-divider" />
-        <SafetyBar status={status} derived={derived} onNavigate={setPage} />
+        <SafetyBar status={status} derived={derived} onNavigate={setPage} currentPage={page} />
       </main>
     </div>
   );

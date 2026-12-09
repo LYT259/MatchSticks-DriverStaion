@@ -24,12 +24,13 @@ function Control({ tone, symbol, title, hint, tooltip, disabled, onClick, testId
 }
 
 /** SafetyControlBar — enable / disable / emergency stop, on every page. */
-export function SafetyBar({ status, derived, onNavigate }: {
-  status: CoreStatus; derived: Derived; onNavigate?: (page: Page) => void;
+export function SafetyBar({ status, derived, onNavigate, currentPage }: {
+  status: CoreStatus; derived: Derived; onNavigate?: (page: Page) => void; currentPage?: Page;
 }) {
   const elapsed = useElapsed(status.enabled);
   const send = (action: () => Promise<number>) => { action().catch(() => undefined); };
-  const showPermissionsAction = Boolean(onNavigate) && status.enableRefusal === "globalStopUnavailable";
+  const showPermissionsAction = Boolean(onNavigate) && currentPage !== "permissions" && status.enableRefusal === "globalStopUnavailable";
+  const showRoomAction = Boolean(onNavigate) && currentPage !== "room" && (status.enableRefusal === "roomReady" || status.enableRefusal === "roomMatchActive");
   const resetTooltip = derived.showShortcutHints
     ? t("先请求重启机器人程序；若急停锁存未解除，请在 roboRIO 上重启控制器（Reboot）。快捷键：Esc + I。")
     : t("先请求重启机器人程序；若急停锁存未解除，请在 roboRIO 上重启控制器（Reboot）。");
@@ -62,12 +63,17 @@ export function SafetyBar({ status, derived, onNavigate }: {
           disabled={status.estopLatched}
           onClick={() => { if (!status.estopLatched) send(() => core.setControl(false, true, status.mode, status.alliance)); }} />
       </div>
-      {derived.explanation || status.estopLatched || showPermissionsAction ? (
+      {derived.explanation || status.estopLatched || showPermissionsAction || showRoomAction ? (
         <div className="safety-explain">
           <span>{derived.explanation}</span>
           {showPermissionsAction && onNavigate ? (
             <button type="button" className="btn" data-testid="open-permissions" onClick={() => onNavigate("permissions")}>
               {t("权限与帮助")}
+            </button>
+          ) : null}
+          {showRoomAction && onNavigate ? (
+            <button type="button" className="btn" data-testid="open-room" onClick={() => onNavigate("room")}>
+              {t("前往联机练习赛")}
             </button>
           ) : null}
           {status.estopLatched ? (

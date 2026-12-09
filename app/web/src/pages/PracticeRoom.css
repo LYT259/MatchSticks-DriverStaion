@@ -1,0 +1,547 @@
+/* Multiplayer Practice Room page — aligned with DSTheme / ui.css design tokens. */
+.room-page {
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 16px;
+  max-width: 1088px;
+}
+
+/* ---------- alerts & banners ---------- */
+.room-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.room-banner.tone-danger {
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 35%, transparent);
+}
+.room-banner.tone-warning {
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 35%, transparent);
+}
+.room-banner.tone-info {
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.room-banner-icon { flex: none; margin-top: 2px; line-height: 0; }
+.room-banner.tone-danger .room-banner-icon { color: var(--danger); }
+.room-banner.tone-warning .room-banner-icon { color: var(--warning); }
+.room-banner.tone-info .room-banner-icon { color: var(--accent); }
+.room-banner-body { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.room-banner-title { font-size: 13px; line-height: var(--lh13); font-weight: 600; color: var(--text-primary); }
+.room-banner-text { font-size: 12px; line-height: 16px; color: var(--text-secondary); }
+.room-banner-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+
+/* ---------- two-column responsive layout ---------- */
+.room-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 780px) {
+  .room-columns { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* ---------- form controls ---------- */
+.room-identity-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 760px) {
+  .room-identity-row { grid-template-columns: minmax(0, 1fr); }
+}
+.room-field {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+.room-field-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.room-field-head .grow { flex: 1 1 0; }
+.room-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.room-code-input {
+  height: 40px;
+  font-size: 20px;
+  line-height: 24px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  font-variant-numeric: tabular-nums;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.room-text-input {
+  -webkit-user-select: text;
+  user-select: text;
+}
+.room-select {
+  height: 32px;
+  width: 100%;
+  flex: none;
+  padding: 0 26px 0 10px;
+  border-radius: 6px;
+  background-color: var(--button);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: var(--lh12);
+  box-shadow: inset 0 0 0 1px var(--line);
+  min-width: 0;
+  background-image: linear-gradient(45deg, transparent 50%, var(--text-secondary) 50%),
+    linear-gradient(135deg, var(--text-secondary) 50%, transparent 50%);
+  background-position: calc(100% - 13px) 13px, calc(100% - 8px) 13px;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
+.room-select:focus { box-shadow: inset 0 0 0 1px var(--focus-ring); }
+.room-select:disabled { opacity: 0.5; }
+.room-field-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  line-height: var(--lh11);
+  color: var(--danger);
+}
+
+/* ---------- discovery hits ---------- */
+.room-discovery-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.room-hit-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0;
+}
+.room-hit-row + .room-hit-row { border-top: 1px solid var(--separator); }
+.room-hit-info { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.room-hit-name { font-size: 13px; font-weight: 600; color: var(--text-primary); }
+.room-hit-addr { font-size: 11px; color: var(--text-secondary); }
+
+/* ---------- room header card ---------- */
+.room-header-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+.room-code-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.room-code-digits {
+  font-family: var(--font-mono);
+  font-size: 32px;
+  line-height: 36px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  -webkit-user-select: text;
+  user-select: text;
+}
+.room-meta-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.room-header-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* ---------- badges with accent / alliance semantic colors ---------- */
+.badge.tone-accent {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.badge.alliance-red {
+  color: var(--alliance-red);
+  background: color-mix(in srgb, var(--alliance-red) 12%, transparent);
+}
+.badge.alliance-blue {
+  color: var(--alliance-blue);
+  background: color-mix(in srgb, var(--alliance-blue) 12%, transparent);
+}
+.station-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: none;
+}
+.station-dot.red { background: var(--alliance-red); }
+.station-dot.blue { background: var(--alliance-blue); }
+
+/* ---------- lobby ready & launch bar ---------- */
+.room-local-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.room-local-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.room-local-name { font-size: 16px; line-height: var(--lh16); font-weight: 600; color: var(--text-primary); }
+.room-action-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.room-refusal-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-secondary);
+}
+.room-refusal-row .sym { color: var(--warning); }
+
+/* ---------- members list ---------- */
+.room-member-list {
+  display: flex;
+  flex-direction: column;
+}
+.room-member-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 0;
+}
+.room-member-row + .room-member-row { border-top: 1px solid var(--separator); }
+.room-member-identity {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.room-member-name { font-size: 13px; font-weight: 600; color: var(--text-primary); }
+.room-member-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.room-station-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 175px;
+}
+.room-station-picker .room-select { width: auto; flex: 1 1 0; height: 28px; padding-right: 22px; background-position: calc(100% - 11px) 11px, calc(100% - 6px) 11px; }
+
+/* ---------- schedule & grants ---------- */
+.room-schedule-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.room-schedule-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.room-schedule-phase {
+  flex: 1 1 110px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.room-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.room-stepper-btn {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0 8px;
+}
+.room-seconds-input {
+  width: 68px;
+  height: 28px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.room-grant-table {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.room-grant-header,
+.room-grant-row {
+  display: grid;
+  grid-template-columns: minmax(100px, 1fr) repeat(3, 64px);
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+}
+.room-grant-header {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--separator);
+}
+.room-grant-row + .room-grant-row { border-top: 1px solid var(--separator); }
+.room-grant-cell {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+.room-checkbox {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  background: var(--button);
+  box-shadow: inset 0 0 0 1px var(--line);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+.room-checkbox:checked {
+  background: var(--accent);
+  box-shadow: none;
+}
+.room-checkbox:checked::after {
+  content: "";
+  width: 4px;
+  height: 8px;
+  border: solid #fff;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+  margin-top: -2px;
+}
+.room-checkbox:focus-visible { box-shadow: inset 0 0 0 1.5px var(--focus-ring); }
+.room-checkbox:disabled { opacity: 0.4; }
+
+/* ---------- match running / armed / finished ---------- */
+.room-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 640px) {
+  .room-metrics { grid-template-columns: minmax(0, 1fr); }
+}
+.room-metric-card {
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.room-metric-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  line-height: var(--lh11);
+  color: var(--text-secondary);
+}
+.room-metric-value {
+  font-size: 22px;
+  line-height: 26px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+.room-metric-value.accent { color: var(--accent); }
+.room-metric-value.success { color: var(--success); }
+.room-metric-value.warning { color: var(--warning); }
+
+.room-armed-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--card));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.room-armed-clock {
+  font-size: 32px;
+  line-height: 36px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+}
+
+.room-phase-track {
+  display: flex;
+  height: 10px;
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--segment-track);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.room-phase-seg {
+  height: 100%;
+  position: relative;
+  transition: opacity 120ms linear;
+}
+.room-phase-seg.auto { background: #131f25; }
+.room-phase-seg.transition { background: var(--warning); }
+.room-phase-seg.teleop { background: var(--accent); }
+.room-phase-seg.inactive { opacity: 0.3; }
+@media (prefers-color-scheme: dark) {
+  .room-phase-seg.auto { background: #6366f1; }
+}
+
+.room-progress-bar {
+  position: relative;
+  height: 8px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--progress-track);
+  box-shadow: inset 0 0 0 0.5px var(--progress-line);
+}
+.room-progress-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background: var(--accent);
+  border-radius: 4px;
+}
+
+/* ---------- events drawer ---------- */
+.room-events-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 2px 0;
+}
+.room-events-toggle .chevron { transition: transform 120ms ease; }
+.room-events-toggle[aria-expanded="true"] .chevron { transform: rotate(90deg); }
+.room-events-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 200px;
+  overflow-y: auto;
+  padding-top: 6px;
+}
+.room-event-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 16px;
+}
+.room-event-seq {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+/* ---------- buttons additions ---------- */
+.btn.prominent-accent {
+  background: var(--accent);
+  color: #fff;
+  box-shadow: none;
+}
+.btn.prominent-accent:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, #000);
+}
+.btn.prominent-success {
+  background: var(--success);
+  color: #fff;
+  box-shadow: none;
+}
+.btn.prominent-success:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--success) 88%, #000);
+}
+.btn.prominent-danger {
+  background: var(--danger);
+  color: #fff;
+  box-shadow: none;
+}
+.btn.prominent-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 88%, #000);
+}
+.btn.compact {
+  min-height: 26px;
+  padding: 2px 9px;
+  font-size: 11px;
+}
+
+/* ---------- confirmation dialog (same visual grammar as OperationPage) ---------- */
+.room-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.28);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 40;
+}
+.room-confirm {
+  width: 340px;
+  max-width: calc(100vw - 32px);
+  padding: 18px 20px;
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--line), 0 16px 36px rgba(0, 0, 0, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.room-confirm h2 { margin: 0; font-size: 14px; font-weight: 600; color: var(--text-primary); }
+.room-confirm p { margin: 0; font-size: 12px; line-height: 17px; color: var(--text-secondary); }
+.room-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }

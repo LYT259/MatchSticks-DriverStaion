@@ -2,8 +2,10 @@
 // Tests/MatchSticksDriverStaionUITests/UiReferenceSnapshots.swift, expressed as CoreStatus.
 import type { CoreStatus } from "./core";
 import { idleStatus } from "./hooks";
+import type { RoomStatus } from "./room";
 
 export type ReferenceState = "disconnected" | "connected" | "enabled" | "estop" | "practice";
+export type ReferenceRoomState = "entry" | "lobby" | "armed" | "running" | "aborted" | "finished" | "hostLost";
 
 export const REFERENCE_TEAM: Record<ReferenceState, number> = {
   disconnected: 0, connected: 1234, enabled: 1234, estop: 1234, practice: 1234,
@@ -45,6 +47,125 @@ export function referenceStatus(state: ReferenceState): CoreStatus {
       practice: { active: true, phase: "teleoperated", phaseName: "遥控阶段", remaining: 63.4, progress: 0 },
     };
   }
+}
+
+/** Optional `?roomState=` fixture used solely by `?reference=1` visual verification captures of PracticeRoomPage. */
+export function referenceRoomStatus(roomState: ReferenceRoomState | null, base: CoreStatus): CoreStatus {
+  if (!roomState || roomState === "entry") return base;
+  const members = [
+    { id: 1, name: "Team 1234", station: 0, isHost: true, isReady: true, editGrants: ["auto", "transition", "teleop"] as ("auto" | "transition" | "teleop")[], isConnected: true },
+    { id: 2, name: "Team 254", station: 3, isHost: false, isReady: true, editGrants: ["teleop"] as ("auto" | "transition" | "teleop")[], isConnected: true },
+    { id: 3, name: "Team 1678", station: 1, isHost: false, isReady: false, editGrants: [] as ("auto" | "transition" | "teleop")[], isConnected: false },
+  ];
+  const participants = [
+    { id: 1, name: "Team 1234", station: 0 },
+    { id: 2, name: "Team 254", station: 3 },
+  ];
+  const schedule = { autoSeconds: 15, transitionSeconds: 3, teleopSeconds: 135 };
+  const baseRoom: RoomStatus = {
+    role: "host",
+    stage: "hosting",
+    roomCode: "004218",
+    port: 19795,
+    link: "connected",
+    binding: { kind: "interface", name: "en0", address: "192.168.1.24" },
+    local: { name: "Team 1234", station: 0, isHost: true, isReady: true, editGrants: ["auto", "transition", "teleop"], isConnected: true },
+    snapshot: { roomCode: "004218", schedule, state: { kind: "lobby" }, members },
+    run: { state: "idle" },
+    ready: { consent: true, canReady: true },
+    start: { canStart: true, canAbort: false, canReturnToLobby: false },
+    edit: { auto: true, transition: true, teleop: true },
+    controlsLocked: false,
+    events: [
+      { seq: 1, kind: "stage", value: "hosting" },
+      { seq: 2, kind: "joined", value: "2" },
+    ],
+  };
+  switch (roomState) {
+    case "lobby":
+      return { ...base, canEnable: false, enableRefusal: "roomReady", canStartPractice: false, practiceRefusal: "roomReady", room: baseRoom };
+    case "armed":
+      return {
+        ...base,
+        canEnable: false, enableRefusal: "roomMatchActive", canStartPractice: false, practiceRefusal: "roomMatchActive", configLocked: true,
+        room: {
+          ...baseRoom,
+          snapshot: { ...baseRoom.snapshot!, state: { kind: "armed", matchID: 1, participants } },
+          run: { state: "armed", matchID: 1, phase: "auto", startIn: 3.4 },
+          start: { canStart: false, refusal: "notInLobby", canAbort: true, canReturnToLobby: false },
+          controlsLocked: true,
+        },
+      };
+    case "running":
+      return {
+        ...base,
+        enabled: true, canEnable: false, enableRefusal: null, canStartPractice: false, practiceRefusal: "roomMatchActive", configLocked: true,
+        robot: { ...base.robot, enabled: true, disabled: false },
+        room: {
+          ...baseRoom,
+          snapshot: { ...baseRoom.snapshot!, state: { kind: "running", matchID: 1, participants } },
+          run: { state: "running", matchID: 1, phase: "teleop", phaseRemaining: 98.5, remaining: 98.5 },
+          start: { canStart: false, refusal: "notInLobby", canAbort: true, canReturnToLobby: false },
+          controlsLocked: true,
+        },
+      };
+    case "aborted":
+      return {
+        ...base,
+        canEnable: false, enableRefusal: "roomMatchActive", canStartPractice: false, practiceRefusal: "roomMatchActive", configLocked: true,
+        room: {
+          ...baseRoom,
+          role: "member", stage: "inRoom", memberID: 2,
+          local: { name: "Team 254", station: 3, isHost: false, isReady: false, editGrants: ["teleop"], isConnected: true },
+          snapshot: { ...baseRoom.snapshot!, state: { kind: "running", matchID: 1, participants } },
+          run: { state: "aborted", matchID: 1, reason: "teleopRefused", refusal: "globalStopUnavailable" },
+          ready: { consent: false, canReady: false, refusal: "roomMatchActive" },
+          start: undefined,
+          edit: { auto: false, transition: false, teleop: false },
+          controlsLocked: true,
+          events: [{ seq: 3, kind: "localAbort", value: "teleopRefused" }, { seq: 4, kind: "readyWithdrawn", value: "rejected" }],
+        },
+      };
+    case "finished":
+      return {
+        ...base,
+        room: {
+          ...baseRoom,
+          local: { ...baseRoom.local!, isReady: false },
+          snapshot: {
+            ...baseRoom.snapshot!,
+            state: { kind: "finished", matchID: 1, endReason: "completed", participants },
+            members: members.map((m) => ({ ...m, isReady: false })),
+          },
+          run: { state: "finished", matchID: 1 },
+          ready: { consent: false, canReady: false, refusal: "notInLobby" },
+          start: { canStart: false, refusal: "notInLobby", canAbort: false, canReturnToLobby: true },
+          controlsLocked: false,
+        },
+      };
+    case "hostLost":
+      return {
+        ...base,
+        room: {
+          ...baseRoom,
+          role: "member", stage: "hostLost", link: "waiting", memberID: 2,
+          local: { name: "Team 254", station: 3, isHost: false, isReady: false, editGrants: [], isConnected: true },
+          ready: { consent: false, canReady: false, refusal: "hostLost" },
+          start: undefined,
+          edit: { auto: false, transition: false, teleop: false },
+          controlsLocked: false,
+        },
+      };
+  }
+}
+
+export function referenceRoomState(): ReferenceRoomState | null {
+  if (typeof window === "undefined") return null;
+  const raw = new URLSearchParams(window.location.search).get("roomState");
+  if (raw === "entry" || raw === "lobby" || raw === "armed" || raw === "running" || raw === "aborted" || raw === "finished" || raw === "hostLost") {
+    return raw;
+  }
+  return null;
 }
 
 export function isReferenceMode(): boolean {

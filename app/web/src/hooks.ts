@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { core, type CoreStatus } from "./core";
+import { idleRoomStatus } from "./room";
 import { isReferenceMode } from "./reference";
 
 // The Rust pump has not emitted anything yet; this is a neutral, fail-closed status.
@@ -14,6 +15,7 @@ export const idleStatus: CoreStatus = {
   stopGateExempt: false, probeSession: false, canEnable: false, enableRefusal: "notConnected",
   canStartPractice: false, practiceRefusal: "notConnected", configLocked: false, lifecycleMonitor: "unknown",
   heartbeatAgeMillis: null,
+  room: idleRoomStatus,
 };
 
 export function useCoreStatus(): CoreStatus {

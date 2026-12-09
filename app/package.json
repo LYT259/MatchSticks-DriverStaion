@@ -9,7 +9,7 @@
     "preview": "vite preview --config web/vite.config.ts",
     "tauri": "tauri",
     "typecheck": "tsc -p web/tsconfig.json --noEmit",
-    "test": "MDS_REQUIRE_WEB_RENDER_TESTS=1 node --test web/tests/safety-parity.test.mjs"
+    "test": "MDS_REQUIRE_WEB_RENDER_TESTS=1 node --test web/tests/safety-parity.test.mjs web/tests/practice-room.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",
