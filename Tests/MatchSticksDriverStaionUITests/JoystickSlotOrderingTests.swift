@@ -163,6 +163,8 @@ func joystickSlotOrderingTests(_ check: (@autoclosure () -> Bool, String) -> Voi
     let unknown = model.joystickSlots[1]
     check(unknown.uniqueID == "c:3:s" && nameModel.gamepadDisplayName(for: unknown) == "Cool Pad",
           "未识别型号保留真实设备名")
+
+    joystickDescriptorAxisTypeTests(check)
 }
 
 /// 按 id 稳定的手柄流：名称/VID/PID/首轴值由该 id 在初始序列中的序号决定，插拔不改变身份值。
@@ -195,6 +197,39 @@ private func ps4Snapshot() -> HIDDeviceSnapshot {
                       isXbox: false, mode: .directInput,
                       polarity: GamepadStickPolarity(xRightIsNegative: false, yUpIsNegative: false),
                       usbLocationID: nil)
+}
+
+@MainActor
+func joystickDescriptorAxisTypeTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
+    let device = HIDDeviceSnapshot(
+        uniqueID: "six-axis", name: "Six Axis Pad", vendorID: 0x1234, productID: 0x5678,
+        axes: [0, 0, 0, 0, 0, 0], axisUsages: [0x30, 0x31, 0x32, 0x35, 0x33, 0x34],
+        buttons: 0, buttonCount: 12, povs: [-1], isXbox: true, mode: .xinput,
+        polarity: GamepadStickPolarity(xRightIsNegative: false, yUpIsNegative: true),
+        usbLocationID: nil)
+    let model = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
+    model.hidPoller = { [device] }
+    model.pollAndPublishSnapshot()
+
+    let udp = NICodec.decodeControl(NICodec.controlPacket(
+        seq: 1, control: ControlWord(), request: RequestWord(), alliance: .red1,
+        joysticks: model.latestPublishedJoysticks))
+    let tcp = decodeDescriptorTag(NICodec.joystickDescriptorTag(model.latestPublishedJoystickDescriptors))
+    check(udp?.joysticks.first?.axes.count == 6, "UDP 0x0C 实际编码 6 根轴")
+    check(tcp.first?.axisTypes.count == 6, "TCP 0x02 描述符实际编码 6 个轴类型")
+    check(tcp.first?.axisTypes.count == udp?.joysticks.first?.axes.count,
+          "同一模型快照的 TCP 0x02 轴数与 UDP 0x0C 轴数一致")
+
+    let flightDevice = HIDDeviceSnapshot(
+        uniqueID: "flight", name: "Flight Stick", vendorID: 0x1234, productID: 0x5679,
+        axes: [0, 0, 0, 0], axisUsages: [0x30, 0x31, 0x35, 0x36],
+        buttons: 0, buttonCount: 8, povs: [-1], isXbox: false, mode: .directInput,
+        polarity: GamepadStickPolarity(xRightIsNegative: false, yUpIsNegative: false),
+        usbLocationID: nil)
+    check(JoystickSlot(index: 0, device: flightDevice).descriptor.axisTypes == [0, 1, 3, 4],
+          "X/Y/Rz/Slider 映射为 X/Y/Twist/Throttle")
+    check(JoystickSlot.emptyDescriptor(index: 5).axisTypes.isEmpty,
+          "空槽描述符保持空轴类型")
 }
 
 /// 按 DS → robot 描述符 tag 帧（0x02）的线上顺序还原每只手柄的描述符。
@@ -300,7 +335,7 @@ func joystickSlotSparseSlotTests(_ check: (@autoclosure () -> Bool, String) -> V
           "描述符同样 6 项：槽 0 占位 index 0、type -1、isXbox false、名称/轴/按钮/POV 为空")
     let real = single.latestPublishedJoystickDescriptors[safe: 1] ?? NICodec.JoystickDescriptor()
     check(real.index == 1 && real.type == 20 && real.isXbox == false && real.name == "Wireless Controller"
-          && real.buttonCount == 14 && real.povCount == 1 && real.axisTypes.isEmpty,
+          && real.buttonCount == 14 && real.povCount == 1 && real.axisTypes == [0],
           "槽 1 保留 PS4 真实描述符")
     check(snapshotMatchesVisible(single), "控制快照与可见槽逐槽一致")
     // 线上顺序：NI 0x0C / MRC 手柄 tag 与 NI 描述符 tag 都按数组顺序对号入座，编解码后槽序不变

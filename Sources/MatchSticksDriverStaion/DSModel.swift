@@ -306,6 +306,8 @@ final class DSModel {
     var batteryVolts: Float = 0
     var batteryHistory: [Float] = []
     var cpuCores: [[Float]] = []
+    var ramBlock: UInt32 = 0
+    var ramFreeBytes: UInt32 = 0
     var ramUsed: UInt32 = 0
     var ramTotal: UInt32 = 0
     var diskFree: UInt32?
@@ -1730,6 +1732,17 @@ final class DSModel {
         practiceAudio.enqueue(filename)
     }
 
+    private func clearRotatingTelemetry() {
+        pendingResponse = nil
+        cpuCores = []
+        ramBlock = 0
+        ramFreeBytes = 0
+        ramUsed = 0
+        ramTotal = 0
+        diskFree = nil
+        can = CANMetrics()
+    }
+
     // MARK: 事件处理（client 事件 → 主线程状态）
 
     /// 测试入口：走与 client.eventHandler 相同的处理路径（干测试不启动控制环，事件由测试直接投递）
@@ -1740,7 +1753,12 @@ final class DSModel {
     private func handle(_ event: DSClient.Event) {
         switch event {
         case .commState(let s):
+            let previousHost: String? = { if case .connected(let host) = commState { return host }; return nil }()
+            let nextHost: String? = { if case .connected(let host) = s { return host }; return nil }()
             commState = s
+            if nextHost == nil || previousHost != nextHost {
+                clearRotatingTelemetry()
+            }
             permissionMonitor.record(commState: s)
             recordSessionLink(s)
         case .response(let p):
@@ -1758,6 +1776,16 @@ final class DSModel {
             appendBattery(p.batteryVoltage)
             var staged = p
             if let pending = pendingResponse {
+                if !staged.presentTags.contains(0x06), pending.presentTags.contains(0x06) {
+                    staged.ramBlock = pending.ramBlock
+                    staged.ramFreeBytes = pending.ramFreeBytes
+                    staged.presentTags.insert(0x06)
+                }
+                if !staged.presentTags.contains(0x04), pending.presentTags.contains(0x04) {
+                    staged.diskFreeBytes = pending.diskFreeBytes
+                    staged.diskFreeBytesValid = pending.diskFreeBytesValid
+                    staged.presentTags.insert(0x04)
+                }
                 if !staged.presentTags.contains(0x05), pending.presentTags.contains(0x05) {
                     staged.cpu = pending.cpu
                     staged.presentTags.insert(0x05)
@@ -1853,8 +1881,12 @@ final class DSModel {
         robotTrace = p.trace
         batteryVolts = p.batteryVoltage
         if p.presentTags.contains(0x05) { cpuCores = p.cpu.cores }
-        ramUsed = p.ramUsedBytes
-        ramTotal = p.ramTotalBytes
+        if p.presentTags.contains(0x06) {
+            ramBlock = p.ramBlock
+            ramFreeBytes = p.ramFreeBytes
+            ramUsed = p.ramBlock
+            ramTotal = p.ramFreeBytes
+        }
         if p.presentTags.contains(0x04) { diskFree = p.diskFreeBytesValid ? p.diskFreeBytes : nil }
         if p.presentTags.contains(0x0E) { can = p.can }
         if !p.joystickOutputs.isEmpty { joystickOutputs = p.joystickOutputs }
@@ -2571,6 +2603,17 @@ struct JoystickSlot: Identifiable {
         d.isXbox = isXbox
         d.type = isXbox ? 1 : 20 // XInput Gamepad / HID Joystick
         d.name = String(name.prefix(60))
+        d.axisTypes = axes.indices.map { index in
+            let usage = index < axisUsages.count ? axisUsages[index] : 0
+            switch usage {
+            case 0x30, 0x33: return 0 // X / Rx
+            case 0x31, 0x34: return 1 // Y / Ry
+            case 0x32: return 2       // Z
+            case 0x35: return 3       // Rz / Twist
+            case 0x36, 0x37: return 4 // Slider / Dial / Throttle
+            default: return 0
+            }
+        }
         d.buttonCount = buttonCount
         d.povCount = povs.count
         return d

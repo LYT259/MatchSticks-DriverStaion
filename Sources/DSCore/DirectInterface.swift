@@ -57,6 +57,13 @@ public enum DirectInterface {
         return prefixes
     }()
 
+    /// 严格接口绑定模式使用的回环判定；TCP 当前仅支持 IPv4，IPv6 回环只参与策略豁免。
+    public static func isLoopbackTarget(_ target: String) -> Bool {
+        if target == "::1" || target == "[::1]" { return true }
+        guard let ip = parseIPv4(target) else { return false }
+        return ip & 0xFF00_0000 == 0x7F00_0000
+    }
+
     /// 纯函数选择：target 必须是数字 IPv4 字面量（不做域名解析）。
     ///
     /// - 回环目标（127.0.0.0/8）优先选 lo0，其次其他回环候选；无回环候选时返回 nil。
