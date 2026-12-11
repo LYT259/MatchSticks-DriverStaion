@@ -94,6 +94,18 @@ struct UIStateTests {
             exit(failures.isEmpty ? 0 : 1)
         }
 
+        if CommandLine.arguments.contains("--gamepad-geometry-only") {
+            gamepadArtworkTests(check)
+            thumbstickMotionTests(check)
+            thumbstickSceneTests(check, renderFrames: false)
+            flightStickSceneTests(check, renderFrames: false)
+            gamepadTriggerRangeTests(check)
+            gamepadKeyFeedbackTests(check)
+            print("MatchSticks Driver Station controller geometry and controls: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
         if CommandLine.arguments.contains("--gamepad-only") {
             gamepadArtworkTests(check)
             thumbstickMotionTests(check)
@@ -110,7 +122,7 @@ struct UIStateTests {
             exit(failures.isEmpty ? 0 : 1)
         }
 
-        // 只跑按键反馈这一组：出图窗口全在屏幕外，合盖外接时也可以用它出前后对照图。
+        // 用原生 SwiftUI 渲染器核对按键，可在无显示器的 Mac 上运行。
         if CommandLine.arguments.contains("--key-feedback-only") {
             gamepadKeyFeedbackTests(check)
             print("MatchSticks Driver Station key feedback state: \(checks) checks, \(failures.count) failures")
@@ -121,6 +133,14 @@ struct UIStateTests {
         if CommandLine.arguments.contains("--first-ds-only") {
             firstDriverStationTests(check)
             print("MatchSticks Driver Station FIRST DS replica state: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
+        if CommandLine.arguments.contains("--joystick-identity-only") {
+            joystickDeviceIdentityTests(check)
+            f310XInputLifecycleTests(check)
+            print("MatchSticks Driver Station joystick identity: \(checks) checks, \(failures.count) failures")
             for failure in failures { print("FAIL: \(failure)") }
             exit(failures.isEmpty ? 0 : 1)
         }
@@ -552,6 +572,7 @@ struct UIStateTests {
         gamepadTriggerRangeTests(check)
         joystickSlotOrderingTests(check)
         joystickSlotDragBoundaryTests(check)
+        joystickDeviceIdentityTests(check)
         joystickCardInteractionTests(check)
         appIconAppearanceTests(check)
         driverStationBrandTests(check)

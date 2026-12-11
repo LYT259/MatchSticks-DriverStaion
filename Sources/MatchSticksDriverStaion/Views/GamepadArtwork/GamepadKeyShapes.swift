@@ -111,16 +111,6 @@ enum GamepadKeyShape {
         })
     }
 
-    /// 绕一点旋转（弧度，顺时针为正）。
-    static func rotated(_ shape: GamepadKeyShape, about centre: CGPoint, by angle: Double) -> GamepadKeyShape {
-        guard case .polygon(let points) = shape else { return shape }
-        return .polygon(points.map { point in
-            let dx = point.x - centre.x, dy = point.y - centre.y
-            return CGPoint(x: centre.x + dx * CGFloat(cos(angle)) - dy * CGFloat(sin(angle)),
-                           y: centre.y + dx * CGFloat(sin(angle)) + dy * CGFloat(cos(angle)))
-        })
-    }
-
     /// 落到容器坐标后的路径。
     func path(spec: GamepadArtworkSpec, in size: CGSize) -> Path {
         var path = Path()
@@ -137,31 +127,12 @@ enum GamepadKeyShape {
 
 enum GamepadKeyShapes {
 
-    /// 扳机在正面视图里看得见的那一部分。
-    enum Trigger {
-        /// 露出肩键的一道弧面：`seam` 是它与下方肩键的交界线（从左到右），上沿是手柄轮廓，
-        /// 由素材的透明通道裁切，反馈不会浮到手柄外面。
-        case band(seam: [CGPoint])
-        /// 一整块看得见的实体（黑色扳机件、肩键），直接描边。
-        case face([CGPoint])
-    }
-
     // MARK: 方向键
 
     static func dpad(_ direction: GamepadDirection, for skin: GamepadSkin) -> GamepadKeyShape? {
         switch skin {
-        case .direwolf4, .dualshock4, .f310, .generic:
+        case .direwolf4, .dualsense, .dualshock4, .f310, .generic:
             return dpadArts[skin == .generic ? .f310 : skin]?[direction].map(GamepadKeyShape.polygon)
-        case .dualsense:
-            // 四颗键同形：上面那颗描出来，其余三颗绕方向键中心顺时针转 90° 的整数倍得到。
-            let quarterTurns: Double
-            switch direction {
-            case .up: quarterTurns = 0
-            case .right: quarterTurns = 1
-            case .down: quarterTurns = 2
-            case .left: quarterTurns = 3
-            }
-            return .rotated(.polygon(dualsenseUpperButton), about: CGPoint(x: 234, y: 225), by: quarterTurns * .pi / 2)
         case .xboxSeries:
             return xboxPetal(direction)
         case .extreme3DPro:
@@ -178,6 +149,12 @@ enum GamepadKeyShapes {
             // 右臂：靠 hub 的一侧有一条斜向的亮棱，键面以 hub 的右上角为界补齐。
             .right: pts("202,153 221.9,153.8 227.7,162.3 227.5,171.5 218.9,183.9 202.7,183.6"),
         ],
+        .dualsense: [
+            .up: pts("245.7,138.4 255.9,140.1 262.7,143.3 270.7,154.3 272,162 268.9,193.9 265.2,201.2 243.2,223.2 237.9,225.9 233.1,225.9 227.8,223.2 204,199 201.1,188.9 199.1,159.1 203.8,147.8 214.3,140.3"),
+            .right: pts("313.7,201.4 318.7,202.3 326.2,206.8 329.7,210.3 333.9,220.1 335,247 331.6,261.6 324.2,270.2 315.9,273.9 282.1,271.9 273.3,268.7 249.3,244.7 247,238 249.3,230.3 275.4,205.4 285.1,203.1"),
+            .down: pts("237.7,249.4 247.8,256.2 264.2,272.8 268.7,280.3 272,314 270.9,319.9 267.7,326.7 262.8,331.8 253.9,335.9 236,338 217.1,335.9 208.8,332.2 203.3,326.7 200.3,320.7 199,311 201.1,285.1 205.8,273.8 226.2,253.2 230.4,250.4"),
+            .left: pts("159.7,201.6 183.9,203.1 194.7,205.3 201.8,210.2 221.7,231.3 223,240 220.7,245.7 197.7,268.7 188.9,271.9 155.1,273.9 146.8,270.2 139.4,261.6 136,247 137.3,219.3 141.3,210.3 145.8,205.8 152.3,202.3"),
+        ],
         // 四颗独立按键：圆角方形，朝中心的一侧收成尖。
         .dualshock4: [
             .up: pts("201.1,131 199.4,149.4 185.3,163.5 176.6,164.5 166.2,156.6 160,147.1 156.5,116.9 157.7,113.1 163.6,108.4 170.8,106.4 184.3,106 194.4,107.7 200,112"),
@@ -193,9 +170,6 @@ enum GamepadKeyShapes {
             .right: pts("202,225 228,225 232,228 232,247 228,250 202,250"),
         ],
     ]
-
-    /// DualSense 上面那颗方向键（射线找边）：外端宽、朝中心收窄、两侧略凹。
-    private static let dualsenseUpperButton = pts("263.8,172 260.1,187.1 254.2,198.3 243.8,208.7 234,212.3 224.4,207.7 209.3,191 206.9,183.2 205.6,160.2 208.6,152.5 211.4,149.4 218.9,145.9 234,144.4 249.3,145.5 257.3,148.7")
 
     /// Xbox Series 的方向键：圆盘（暗缝定圆）里一个十字形抬起面。竖条 x 358.5…409.5、
     /// 横条 y 350…400 是沿亮度台阶量的。按哪个方向就亮哪一段：外端沿盘缘的圆弧，内端是
@@ -240,6 +214,8 @@ enum GamepadKeyShapes {
 
     private static let keys: [GamepadSkin: [GamepadArtworkRegion: GamepadKeyShape]] = [
         .direwolf4: [
+            .shoulderL: .polygon(pts("88,36 96,30 111,22 130,16 151,12 160,11 167,15 174,21 179,24 169,24 160,23 151,24 130,28 111,34 96,41 88,45")),
+            .shoulderR: .polygon(pts("312,24 317,20 325,13 331,11 341,12 361,17 380,23 395,31 401,36 402,46 395,42 380,35 361,29 341,24 331,23 323,23")),
             // 两颗斜向小键：胶囊，倾斜约 43°。
             .back: .capsule(centre: CGPoint(x: 207.9, y: 83.8), angleDegrees: 42.8, length: 33.3, thickness: 13.0),
             .start: .capsule(centre: CGPoint(x: 281.7, y: 83.8), angleDegrees: -43.2, length: 33.3, thickness: 12.7),
@@ -247,6 +223,8 @@ enum GamepadKeyShapes {
             .guide: .polygon(pts("226.7,38.7 245,45 262.3,38.4 263.7,38.4 265.6,40.3 264.7,43.7 252.3,61.3 246.6,74.6 238.5,73.5 234.6,62.4 224.3,45.7 224.1,41.1")),
         ],
         .xboxSeries: [
+            .shoulderL: .polygon(pts("185,99 200,89 215,81 240,71 270,62 300,57 325,54 340,53 355,53 355,60 340,61 325,62 300,65 270,70 240,78 215,87 200,94 185,103")),
+            .shoulderR: .polygon(pts("668,53 683,53 698,54 723,57 753,62 783,71 808,81 823,89 838,99 838,103 823,94 808,87 783,78 753,70 723,65 698,62 683,61 668,60")),
             // 中央键：白色圆形键帽（暗缝定圆）。
             .guide: .ellipse(CGRect(x: 511.1 - 37.7, y: 117.6 - 37.7, width: 37.7 * 2, height: 37.7 * 2)),
             // View / Menu 是圆形键帽，Share 是胶囊，都坐在一圈暗缝里。
@@ -255,49 +233,30 @@ enum GamepadKeyShapes {
             .share: .polygon(pts("534.9,266 532.1,271.9 526.3,275.4 518.6,277.2 510,276.5 503.2,277.8 492.1,276.3 487.7,272 486.3,266 488,260.1 494.6,254.2 499.9,252.9 520.3,252.6 526.3,253.5 531.9,256.9")),
         ],
         .dualshock4: [
+            .shoulderL: .polygon(pts("128,25 137,17 153,11 167,6 192,3 207,4 227,7 239,11 244,14 245,23 227,23 213,22 193,23 167,23 153,24 137,26 128,29")),
+            .shoulderR: .polygon(pts("723,23 723,14 731,10 744,6 760,4 775,3 800,6 814,11 830,17 838,25 838,29 830,26 814,24 800,23 775,23 754,22 740,23")),
             .back: .capsule(centre: CGPoint(x: 284.7, y: 84.1), angleDegrees: 89.2, length: 50.1, thickness: 25.1),
             .start: .capsule(centre: CGPoint(x: 683.0, y: 84.4), angleDegrees: 88.9, length: 50.1, thickness: 27.3),
             // PS 键是圆键帽，沿用标定框的圆。
             .guide: .ellipse(CGRect(x: 458.59, y: 291.73, width: 50.14, height: 52.13)),
         ],
         .dualsense: [
+            .shoulderL: .polygon(pts("273.7,17.4 308.7,22.3 310.9,25.1 312.5,43.5 304.6,43.6 302.9,27.1 296.1,26.1 297.9,44.9 227.1,56.1 158.5,70.5 161.8,50.8 187.3,35.3 213.3,25.3 234.1,20.1")),
+            .shoulderR: .polygon(pts("932.7,17.4 970.9,23.1 990.7,29.3 1014.7,40.3 1030.6,51.4 1033.5,70.5 1021.6,67.7 1020.4,49.4 1012.8,47.5 1009.5,47.8 1011.1,62.9 1013.4,65.3 1012,66 953.9,54.1 879.1,42.9 881.1,25.1 885.3,21.3 906,18")),
             .back: .capsule(centre: CGPoint(x: 325.7, y: 111.0), angleDegrees: 78.7, length: 48.6, thickness: 25.1),
             .start: .capsule(centre: CGPoint(x: 866.5, y: 111.5), angleDegrees: -78.0, length: 51.3, thickness: 26.0),
-            // PS 键是 Logo 下方的长条键，不是 Logo 本身。
-            .guide: .polygon(pts("617.7,452.4 621.6,454.4 623,459 621.2,462.2 616.9,463.9 575,464 571.3,462.7 569.1,459.9 570,455 573.1,453.1")),
+            .guide: .polygon(pts("589.7,355.5 606.7,360.3 612.7,363.3 616.2,366.8 619.9,375.1 620.5,388.5 632.7,393.3 635.7,397.3 635,402 631.2,406.2 598.1,417.9 579.9,412.1 567.3,410.7 561.4,408.6 556.8,404.2 556.1,400.1 559.3,395.3 582.6,385.6 583.1,360.1 584.8,356.8")),
+            .microphone: .polygon(pts("617.7,452.4 621.6,454.4 623,459 621.2,462.2 616.9,463.9 575,464 571.3,462.7 569.1,459.9 570,455 573.1,453.1")),
             .touchpad: .polygon(pts("657.7,26.3 769,32 826.9,40.1 826.9,46.9 824.5,48.8 827,57 825.9,77.9 812.1,135.1 795.9,220.9 790.5,239.5 773.2,261.2 755.6,271.6 737,275 450,275 433.1,271.9 412.8,257.2 398.1,232.9 390.9,189.1 366.1,75.9 365,58 368.4,47.4 377.8,38.8 383.1,37.1 436,31 506,27")),
         ],
         .f310: [
+            .shoulderL: .polygon(pts("142,97 150,90 165,85 179,83 200,82 209,84 215,92 215,99 195,99 179,100 165,102 150,105 140,107")),
+            .shoulderR: .polygon(pts("548,99 549,92 555,87 563,84 579,85 594,87 607,90 615,95 617,107 607,107 594,105 578,103 558,100")),
             .back: .roundedRect(CGRect(x: 288.8, y: 178.5, width: 42, height: 24), radius: 12),
             .start: .roundedRect(CGRect(x: 430.1, y: 178.5, width: 42, height: 24), radius: 12),
             .mode: .roundedRect(CGRect(x: 304.9, y: 244.2, width: 32, height: 14), radius: 7),
             // 罗技键：圆角面。
             .guide: .roundedRect(CGRect(x: 341, y: 191, width: 76.5, height: 53), radius: 20),
-        ],
-    ]
-
-    // MARK: 扳机
-
-    static func trigger(_ region: GamepadArtworkRegion, for skin: GamepadSkin) -> Trigger? {
-        triggers[skin == .generic ? .f310 : skin]?[region]
-    }
-
-    private static let triggers: [GamepadSkin: [GamepadArtworkRegion: Trigger]] = [
-        // 正面只看得见扳机露出肩键的那一道弧面：下沿是与肩键之间的暗缝（沿缝描线）。
-        .xboxSeries: [
-            // 靠握把的一端是斜线，往外趋平。
-            .triggerL: .band(seam: pts("213.5,80.5 243.5,67.5 270.5,59.5 301.5,54.5 333.5,52.5")),
-            .triggerR: .band(seam: pts("690.5,52.5 714.5,53.5 750.5,59.5 781.5,68.5 810.5,81.5")),
-        ],
-        // DualSense 的 L2 / R2 是顶角那块黑色件，与白色肩键对比清楚，直接描边。
-        .dualsense: [
-            .triggerL: .face(pts("273.7,17.4 308.7,22.3 310.9,25.1 312.5,43.5 304.6,43.6 302.9,27.1 296.1,26.1 297.9,44.9 227.1,56.1 158.5,70.5 161.8,50.8 187.3,35.3 213.3,25.3 234.1,20.1")),
-            .triggerR: .face(pts("932.7,17.4 970.9,23.1 990.7,29.3 1014.7,40.3 1030.6,51.4 1033.5,70.5 1021.6,67.7 1020.4,49.4 1012.8,47.5 1009.5,47.8 1011.1,62.9 1013.4,65.3 1012,66 953.9,54.1 879.1,42.9 881.1,25.1 885.3,21.3 906,18")),
-        ],
-        // F310 的扳机在背面，正面看不到；沿用原来落在顶部肩键件上的位置，但收进那块实体里。
-        .f310: [
-            .triggerL: .face(pts("170,77 214,81 236,90 240,95 236,99 150,99 143,96 146,90 160,82")),
-            .triggerR: .face(pts("585,77 541,81 519,90 515,95 519,99 605,99 612,96 609,90 595,82")),
         ],
     ]
 }

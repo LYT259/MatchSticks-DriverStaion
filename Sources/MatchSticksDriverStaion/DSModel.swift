@@ -1896,6 +1896,9 @@ final class DSModel {
     }
 
     private func rebuildSlots(from snapshots: [HIDDeviceSnapshot]) {
+        // 多接口共享 uniqueID；先去重，避免同一键在座次算法中被重复分配新槽。
+        var seen = Set<String>()
+        let snapshots = snapshots.filter { seen.insert($0.uniqueID).inserted }
         let seats = resolvedSeatPositions(for: snapshots)
         seatPositions = seats
         // 紧凑数组按物理槽号排序；空洞不在数组里，只在输出层占位

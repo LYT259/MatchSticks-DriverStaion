@@ -53,14 +53,14 @@ final class ThumbstickSceneView: SCNView {
                 state: GamepadStickState, container: CGSize, sourceImage: NSImage) -> Bool {
         let capRegion = region == .leftStick ? GamepadArtworkRegion.leftStickCap : .rightStickCap
         guard container.width > 0, container.height > 0,
-              spec.regions[capRegion] != nil, spec.regions[region] != nil,
-              let image = sourceImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+              spec.regions[capRegion] != nil, spec.regions[region] != nil else {
             report("无法创建三维摇杆：图片或标定缺失")
             return false
         }
         let key = "\(spec.imageName):\(region.rawValue):\(container.width)x\(container.height):\(ObjectIdentifier(sourceImage))"
         if configuration != key {
-            guard buildScene(spec: spec, region: region, container: container, image: image) else {
+            guard let image = sourceImage.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                  buildScene(spec: spec, region: region, container: container, image: image) else {
                 report("无法创建三维摇杆几何")
                 return false
             }
@@ -81,6 +81,7 @@ final class ThumbstickSceneView: SCNView {
         scene.background.contents = NSColor.clear
         let camera = SCNCamera()
         camera.usesOrthographicProjection = true
+        camera.projectionDirection = .vertical
         camera.orthographicScale = container.height / 2
         camera.zNear = 0.01
         camera.zFar = max(container.width, container.height) * 10
@@ -91,28 +92,17 @@ final class ThumbstickSceneView: SCNView {
         let ambient = SCNNode()
         ambient.light = SCNLight()
         ambient.light?.type = .ambient
-        ambient.light?.intensity = 700
+        ambient.light?.intensity = 680
         scene.rootNode.addChildNode(ambient)
         let keyLight = SCNNode()
         keyLight.light = SCNLight()
         keyLight.light?.type = .directional
-        keyLight.light?.intensity = 350
+        keyLight.light?.intensity = 700
         keyLight.light?.castsShadow = true
         keyLight.light?.shadowColor = NSColor.black.withAlphaComponent(0.45)
-        keyLight.position = SCNVector3(-container.width / 3, container.height / 3, max(container.width, container.height))
+        keyLight.position = SCNVector3(-container.width * 0.6, container.height * 0.85, container.width * 0.7)
         keyLight.look(at: SCNVector3(0, 0, 0))
         scene.rootNode.addChildNode(keyLight)
-        let holes = [GamepadArtworkRegion.leftStick, .rightStick].compactMap { spec.regions[$0] }
-        guard let maskedBody = GamepadArtworkImageSource.imageMaskingStickCaps(image, capRegions: holes) else { return false }
-        let bodyMaterial = SCNMaterial()
-        bodyMaterial.lightingModel = .constant
-        bodyMaterial.diffuse.contents = maskedBody
-        bodyMaterial.isDoubleSided = true
-        let body = SCNNode(geometry: SCNPlane(width: container.width, height: container.height))
-        body.name = "body"
-        body.geometry?.materials = [bodyMaterial]
-        scene.rootNode.addChildNode(body)
-
         let capRegion = region == .leftStick ? GamepadArtworkRegion.leftStickCap : .rightStickCap
         guard let cap = spec.regions[capRegion], let sourceWell = spec.regions[region],
               let maskedWell = GamepadArtworkImageSource.imageMaskingStickCaps(image, capRegions: [cap]),
@@ -134,6 +124,28 @@ final class ThumbstickSceneView: SCNView {
                                 height: cap.width * depthRatio * cos(pitch))) else { return false }
         let wellRadius = wellFrame.width / 2
         let depth = max(1, radius * (1 - radius / wellRadius))
+
+        // 壳体在摇杆前面，只通过挖空的井口看到运动件。右图层只需补回井口旁边的一圈面板。
+        let imageBounds = CGRect(origin: .zero, size: spec.referenceSize)
+        let surrounds = sourceWell.insetBy(dx: -cap.width / 2, dy: -cap.height / 2).integral.intersection(imageBounds)
+        let panelRect = region == .leftStick ? imageBounds : surrounds
+        let wells = [GamepadArtworkRegion.leftStick, .rightStick].compactMap { spec.regions[$0] }
+        guard let shell = GamepadArtworkImageSource.imageMaskingStickCaps(image, capRegions: wells),
+              let panelTexture = GamepadArtworkImageSource.crop(shell, rect: panelRect) else { return false }
+        let scale = spec.displayFrame(in: container).width / spec.referenceSize.width
+        let centre = spec.displayPoint(CGPoint(x: panelRect.midX, y: panelRect.midY), in: container)
+        let panel = SCNNode(geometry: SCNPlane(width: panelRect.width * scale, height: panelRect.height * scale))
+        let material = SCNMaterial()
+        material.lightingModel = .constant
+        material.diffuse.contents = panelTexture
+        material.readsFromDepthBuffer = false
+        material.writesToDepthBuffer = false
+        panel.geometry?.materials = [material]
+        panel.name = region == .leftStick ? "body" : "socketRim"
+        panel.castsShadow = false
+        panel.renderingOrder = 10
+        panel.position = SCNVector3(centre.x - container.width / 2, container.height / 2 - centre.y, 4 * radius)
+        scene.rootNode.addChildNode(panel)
 
         let wellNode = SCNNode()
         wellNode.name = "well"
@@ -169,6 +181,21 @@ final class ThumbstickSceneView: SCNView {
         cameraPitch = pitch
         scene.rootNode.addChildNode(pivot)
 
+        // 球关节始终留在原位，拨开帽顶时才露出靠近轴根的部分。
+        let wellRatio = wellFrame.height / wellFrame.width
+        let pivotOffset = hypot(geometry.pivot.x - wellFrame.midX, (geometry.pivot.y - wellFrame.midY) / wellRatio)
+        let jointRadius = max(radius - thickness, wellRadius - pivotOffset)
+        let ball = SCNSphere(radius: jointRadius * 0.93)
+        ball.firstMaterial?.lightingModel = .blinn
+        ball.firstMaterial?.diffuse.contents = wellColor
+        ball.firstMaterial?.specular.contents = NSColor(white: 0.30, alpha: 1)
+        ball.firstMaterial?.shininess = 0.22
+        let joint = SCNNode(geometry: ball)
+        joint.scale = SCNVector3(1, wellRatio, (radius - thickness) / ball.radius)
+        joint.name = "ballJoint"
+        joint.position = pivot.position
+        scene.rootNode.addChildNode(joint)
+
         let shaft = SCNNode()
         shaft.name = "shaft"
         let shaftGeometry = SCNCylinder(radius: radius * 0.28, height: height - thickness + radius * 0.15)
@@ -185,15 +212,17 @@ final class ThumbstickSceneView: SCNView {
         pivot.addChildNode(capNode)
         let topMaterial = SCNMaterial()
         topMaterial.name = "capTop"
-        topMaterial.lightingModel = .constant
+        topMaterial.lightingModel = .lambert
         topMaterial.diffuse.contents = topTexture
-        let top = SCNNode(geometry: Self.disk(radius: radius, ratio: depthRatio, material: topMaterial))
+        let top = SCNNode(geometry: Self.rubberCap(geometry, material: topMaterial))
         top.name = "capTop"
         top.position.z = height + 0.004
         capNode.addChildNode(top)
         let sideMaterial = SCNMaterial()
         sideMaterial.name = "capSide"
-        sideMaterial.lightingModel = .lambert
+        sideMaterial.lightingModel = .blinn
+        sideMaterial.specular.contents = NSColor(white: 0.16, alpha: 1)
+        sideMaterial.shininess = 0.20
         sideMaterial.diffuse.contents = sideColor
         let side = SCNNode()
         side.name = "capSide"
@@ -223,6 +252,47 @@ final class ThumbstickSceneView: SCNView {
         self.scene = scene
         self.pointOfView = cameraNode
         return true
+    }
+
+    /// 把中立时的曲面投回原图取纹理。随轴转动的是有凹面的橡胶帽和它的法线。
+    private static func rubberCap(_ stick: ThumbstickGeometry, material: SCNMaterial) -> SCNGeometry {
+        let segments = 72, rings = 12
+        let radius = stick.capRadius, depth = stick.capDepth
+        let recess = stick.capThickness / 2
+        let pitch = stick.cameraPitch
+        var vertices = [SCNVector3(0, 0, -recess)]
+        var normals = [SCNVector3(0, 0, 1)]
+        var uv = [CGPoint(x: 0.5, y: 0.5 + recess * tan(pitch) / (2 * depth))]
+        var indices = [Int32]()
+        for ring in 1...rings {
+            let r = CGFloat(ring) / CGFloat(rings)
+            let z = -recess * (1 - r * r) * (1 - r * r)
+            let slope = 4 * recess * r * (1 - r * r)
+            for segment in 0..<segments {
+                let angle = 2 * .pi * CGFloat(segment) / CGFloat(segments)
+                let dx = cos(angle), dy = sin(angle)
+                let x = radius * r * dx, y = depth * r * dy
+                let nx = -slope * dx / radius, ny = -slope * dy / depth
+                let length = sqrt(1 + nx * nx + ny * ny)
+                vertices.append(SCNVector3(x, y, z))
+                normals.append(SCNVector3(nx / length, ny / length, 1 / length))
+                uv.append(CGPoint(x: 0.5 + x / (2 * radius), y: 0.5 - (y + z * tan(pitch)) / (2 * depth)))
+                let first = 1 + (ring - 1) * segments
+                let a = Int32(first + segment), b = Int32(first + (segment + 1) % segments)
+                if ring == 1 {
+                    indices.append(contentsOf: [0, a, b])
+                } else {
+                    let innerA = a - Int32(segments), innerB = b - Int32(segments)
+                    indices.append(contentsOf: [innerA, a, b, innerA, b, innerB])
+                }
+            }
+        }
+        let geometry = SCNGeometry(sources: [
+            SCNGeometrySource(vertices: vertices), SCNGeometrySource(normals: normals),
+            SCNGeometrySource(textureCoordinates: uv),
+        ], elements: [SCNGeometryElement(indices: indices, primitiveType: .triangles)])
+        geometry.materials = [material]
+        return geometry
     }
 
     private static func disk(radius: CGFloat, ratio: CGFloat, material: SCNMaterial) -> SCNGeometry {
