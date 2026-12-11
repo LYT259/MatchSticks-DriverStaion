@@ -176,7 +176,8 @@ public final class DSClient {
     private var pendingRequest = RequestWord()
     private var requestPulseTicks = 0
 
-    private var sentDateTag = false
+    private var dateTagPending = false
+    private var dateTagSent = false
     private var lastDescriptorHash = 0
     private var lastGameData: String?
     private var lastMatchInfo: MatchInfo?
@@ -268,6 +269,7 @@ public final class DSClient {
             timer?.cancel(); timer = nil
             closeTCPLocked()
             closeUDPLocked()
+            resetDateTagsLocked()
             commState = .idle
         }
     }
@@ -308,7 +310,13 @@ public final class DSClient {
         Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
     }
 
+    private func resetDateTagsLocked() {
+        dateTagPending = false
+        dateTagSent = false
+    }
+
     private func rebuildCandidatesLocked() {
+        resetDateTagsLocked()
         candidates = Self.sendCandidates(manualIP: config.manualIP, teamNumber: config.teamNumber)
         resolvedMDNS = []
         currentTarget = nil
@@ -529,6 +537,8 @@ public final class DSClient {
             rxCount += 1
             let previousHost: String? = { if case .connected(let h) = commState { return h }; return nil }()
             if previousHost != srcIP {
+                resetDateTagsLocked()
+                dateTagPending = true
                 commState = .connected(host: srcIP)
                 currentTarget = srcIP
                 emit(.commState(commState))
@@ -538,8 +548,8 @@ public final class DSClient {
 
             recordSink?(.responseIn, Data(buffer[0 ..< n]))
 
-            if packet.requestDate, !sentDateTag {
-                sentDateTag = true // 下一个 tick 构造 date/timezone tag
+            if packet.requestDate, !dateTagSent {
+                dateTagPending = true
             }
             emit(.response(packet))
         }
@@ -621,7 +631,7 @@ public final class DSClient {
             closeTCPLocked()
             emit(.commState(.searching))
             emit(.autoDisabled(reason: "communication lost (> \(Int(config.silenceLimit * 1000))ms silence)"))
-            sentDateTag = false
+            resetDateTagsLocked()
             awaitingUpperDisabled = true
         }
 
@@ -634,7 +644,7 @@ public final class DSClient {
                     emit(.autoDisabled(reason: "direct interface bind failed for \(target) (errno \(code))"))
                     bindFailureNotified = true
                 }
-                sentDateTag = false
+                resetDateTagsLocked()
             }
             if bind.attempted {
                 awaitingUpperDisabled = true
@@ -654,20 +664,23 @@ public final class DSClient {
 
         var date: Date?
         var timeZone: String?
-        if !sentDateTag, isConnectedLocked {
-            // 首连后发送一次日期/时区（robot 置 requestDate=1 时会再触发一轮，此处幂等）
+        if dateTagPending, isConnectedLocked, config.protocolKind == .ni {
             date = dateProvider()
             timeZone = timeZoneProvider()
-            sentDateTag = true
         }
 
-        sendEncodedControlPacketLocked(snapshot: snapshot, control: control, request: request,
-                                       addr: &addr, date: date, timeZone: timeZone)
+        let didSend = sendEncodedControlPacketLocked(snapshot: snapshot, control: control, request: request,
+                                                      addr: &addr, date: date, timeZone: timeZone)
+        if didSend, date != nil {
+            dateTagPending = false
+            dateTagSent = true
+        }
         return (snapshot, control)
     }
 
+    @discardableResult
     private func sendEncodedControlPacketLocked(snapshot: Snapshot, control: ControlWord, request: RequestWord,
-                                                 addr: inout sockaddr_in, date: Date?, timeZone: String?) {
+                                                 addr: inout sockaddr_in, date: Date?, timeZone: String?) -> Bool {
         let packet: Data
         switch config.protocolKind {
         case .ni:
@@ -691,10 +704,10 @@ public final class DSClient {
         }
 
         let sent = SocketCompat.sendDatagram(udpSock, packet, &addr)
-        if sent >= 0 {
-            txSeq &+= 1; txCount += 1
-            recordSink?(.controlOut, packet)
-        }
+        guard sent >= 0 else { return false }
+        txSeq &+= 1; txCount += 1
+        recordSink?(.controlOut, packet)
+        return true
     }
 
     private func nextCandidateLocked() -> String {
