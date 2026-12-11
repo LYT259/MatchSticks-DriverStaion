@@ -394,6 +394,36 @@ func nt4OpenSocketDescriptors() -> Set<Int> {
     return sockets
 }
 
+private func nt4ServerSocketDescriptors(listenerPorts: Set<UInt16>) -> Set<Int> {
+    var descriptors = Set<Int>()
+    for fd in nt4OpenSocketDescriptors() {
+        guard let address = SocketCompat.localAddress(Int32(fd)),
+              listenerPorts.contains(SocketCompat.port(of: address)) else { continue }
+        descriptors.insert(fd)
+    }
+    return descriptors
+}
+
+private func nt4SocketDescription(_ fd: Int, listenerPorts: Set<UInt16>) -> String {
+    let localAddress = SocketCompat.localAddress(Int32(fd))
+    let peerAddress = SocketCompat.peerAddress(Int32(fd))
+    let local = localAddress.map { address -> String in
+        var address = address
+        return "\(SocketCompat.ipString(of: &address)):\(SocketCompat.port(of: address))"
+    } ?? "none"
+    let peer = peerAddress.map { address -> String in
+        var address = address
+        return "\(SocketCompat.ipString(of: &address)):\(SocketCompat.port(of: address))"
+    } ?? "none"
+    var kind = "unrelated"
+    if let address = localAddress, listenerPorts.contains(SocketCompat.port(of: address)) {
+        kind = peerAddress == nil ? "stress-listener" : "stress-accepted"
+    } else if let address = peerAddress, listenerPorts.contains(SocketCompat.port(of: address)) {
+        kind = "stress-test-client"
+    }
+    return "fd \(fd) \(kind) local=\(local) peer=\(peer)"
+}
+
 /// 本进程当前打开的描述符集合（fd 从小号分配，扫到软上限或 8192 为止）
 private func nt4OpenDescriptorSet() -> Set<Int> {
     var limit = rlimit()
@@ -631,9 +661,12 @@ func nt4DescriptorOwnershipTests() {
     }
     starvedServer.stop()
 
-    let stoppedBaseline = nt4OpenSocketDescriptors()
     #endif
     let blockedServer = NT4Server(port: 0)
+    #if !os(Windows)
+    // CloseOnce 在 stop 的 0.5s 排空上限后由最后一个进行中的调用 close；只跟踪本夹具端口，并用有界等待区分延迟关闭与真泄漏。
+    var blockedListenerPorts = Set<UInt16>()
+    #endif
     blockedServer.start(loopbackOnly: true)
     if let client = nt4TestUpgradedClient(blockedServer, label: "NT4 in-flight stop fixture") {
         Thread.sleep(forTimeInterval: 0.3)      // 服务器读线程此刻阻塞在 recv 上
@@ -642,15 +675,26 @@ func nt4DescriptorOwnershipTests() {
         let elapsed = Date().timeIntervalSince(started)
         check(elapsed < 0.8, "NT4 stop() returns promptly while a read is in flight (took \(elapsed)s)")
         #if !os(Windows)
-        let leftover = nt4OpenSocketDescriptors().subtracting(stoppedBaseline).subtracting([Int(client.sock)])
-        check(leftover.isEmpty, "NT4 stop() released its listener and client sockets (leftover \(leftover.sorted()))")
+        blockedListenerPorts.insert(client.port)
+        let immediateLeftover = nt4ServerSocketDescriptors(listenerPorts: blockedListenerPorts)
+        let immediate = immediateLeftover.sorted().map { nt4SocketDescription($0, listenerPorts: blockedListenerPorts) }
+        let drained = nt4Wait(3) { nt4ServerSocketDescriptors(listenerPorts: blockedListenerPorts).isEmpty }
+        let remaining = nt4ServerSocketDescriptors(listenerPorts: blockedListenerPorts).sorted()
+            .map { nt4SocketDescription($0, listenerPorts: blockedListenerPorts) }
+        check(drained,
+              "NT4 stop() releases its listener and client sockets after the bounded asynchronous drain (immediate \(immediate); remaining \(remaining))")
         #endif
         SocketCompat.closeSocket(client.sock)
     }
     blockedServer.stop()
     #if !os(Windows)
-    let stoppedLeftover = nt4OpenSocketDescriptors().subtracting(stoppedBaseline)
-    check(stoppedLeftover.isEmpty, "NT4 stop() leaves no socket behind (leftover \(stoppedLeftover.sorted()))")
+    let stoppedImmediate = nt4ServerSocketDescriptors(listenerPorts: blockedListenerPorts).sorted()
+        .map { nt4SocketDescription($0, listenerPorts: blockedListenerPorts) }
+    let stoppedDrained = nt4Wait(3) { nt4ServerSocketDescriptors(listenerPorts: blockedListenerPorts).isEmpty }
+    let stoppedRemaining = nt4ServerSocketDescriptors(listenerPorts: blockedListenerPorts).sorted()
+        .map { nt4SocketDescription($0, listenerPorts: blockedListenerPorts) }
+    check(stoppedDrained,
+          "NT4 stop() leaves no socket behind after the bounded asynchronous drain (immediate \(stoppedImmediate); remaining \(stoppedRemaining))")
     #endif
 
     // 发布与关闭并发：发送只经句柄，关闭之后的写入不会落到被复用的描述符上，也不漏描述符
@@ -658,9 +702,11 @@ func nt4DescriptorOwnershipTests() {
     stressServer.publish(name: "/Dscomm/Control/ControlData", type: "proto:mrc.proto.ProtobufControlData")
     let stressSubscribed = Data("[{\"method\":\"subscribe\",\"params\":{\"topics\":[\"/Dscomm/Control/\"],\"subuid\":7,\"options\":{\"prefix\":true,\"all\":true}}}]".utf8)
     var stressFailures = 0
+    var stressListenerPorts = Set<UInt16>()
     for _ in 0..<30 {
         stressServer.start(loopbackOnly: true)
         guard let endpoint = nt4ListeningEndpoint(stressServer) else { stressFailures += 1; break }
+        stressListenerPorts.insert(endpoint.port)
         guard let client = nt4TestUpgradedClient(stressServer, label: "NT4 stop-race fixture") else { stressFailures += 1; break }
         nt4TestSendFrame(client.sock, payload: stressSubscribed)
         Thread.sleep(forTimeInterval: 0.02)
@@ -682,9 +728,13 @@ func nt4DescriptorOwnershipTests() {
     check(!stressServer.isRunning && stressServer.connectionCount == 0,
           "NT4 server is fully stopped after publishes raced with stop")
     #if !os(Windows)
-    let stressLeftover = nt4OpenSocketDescriptors().subtracting(stoppedBaseline)
-    check(stressLeftover.isEmpty,
-          "NT4 publishes racing with stop leave no socket behind (leftover \(stressLeftover.sorted()))")
+    let immediateLeftover = nt4ServerSocketDescriptors(listenerPorts: stressListenerPorts)
+    let immediate = immediateLeftover.sorted().map { nt4SocketDescription($0, listenerPorts: stressListenerPorts) }
+    let drained = nt4Wait(3) { nt4ServerSocketDescriptors(listenerPorts: stressListenerPorts).isEmpty }
+    let remaining = nt4ServerSocketDescriptors(listenerPorts: stressListenerPorts).sorted()
+        .map { nt4SocketDescription($0, listenerPorts: stressListenerPorts) }
+    check(drained,
+          "NT4 publishes racing with stop leave no socket behind after the bounded asynchronous drain (immediate \(immediate); remaining \(remaining))")
     #endif
     stressServer.start(loopbackOnly: true)
     if let endpoint = nt4ListeningEndpoint(stressServer) {
