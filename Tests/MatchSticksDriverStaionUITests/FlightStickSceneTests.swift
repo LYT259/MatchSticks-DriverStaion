@@ -3,7 +3,7 @@ import SceneKit
 import DSCore
 
 @MainActor
-func flightStickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
+func flightStickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void, renderFrames: Bool = true) {
     flightGripSurfaceTests(check)
     let spec = GamepadArtworkCatalog.spec(for: .extreme3DPro)
     let root = URL(fileURLWithPath: #filePath)
@@ -83,7 +83,10 @@ func flightStickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
     let basePosition = base.worldPosition
     let socketPosition = socket.worldPosition
     let pivotPosition = pivot.worldPosition
-    let neutral = view.snapshot()
+    func saveFrame(_ name: String) {
+        if renderFrames { saveFlightReview(view.snapshot(), name: name) }
+    }
+    let neutral = renderFrames ? view.snapshot() : nil
     var state = GamepadElementState.neutral
     state.leftStick = GamepadStickState(x: 1, yUp: 0, pressed: false)
     state.face[.north] = true
@@ -118,7 +121,7 @@ func flightStickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
           view.accessibilityControls[.back]?.toolTip?.isEmpty == false &&
           view.accessibilityControls[.faceNorth]?.isAccessibilityElement() == true,
           "Extreme 三维按钮保留可访问性标签和悬停提示")
-    saveFlightReview(view.snapshot(), name: "right")
+    saveFrame("right")
     state.leftStick = GamepadStickState(x: 0, yUp: 1, pressed: false)
     check(view.update(spec: spec, state: state, container: spec.referenceSize),
           "Extreme 前倾可更新")
@@ -127,15 +130,15 @@ func flightStickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
     check(view.accessibilityControls[.faceNorth]?.frame != movingAccessibilityFrame &&
           view.accessibilityControls[.back]?.frame == fixedAccessibilityFrame,
           "Extreme 可访问性区域跟随真实手柄运动而固定底座不移动")
-    saveFlightReview(view.snapshot(), name: "forward")
+    saveFrame("forward")
     state.leftStick = .init(x: -1, yUp: 0, pressed: false)
     check(view.update(spec: spec, state: state, container: spec.referenceSize) && head.worldPosition.x < restingHead.x - 70,
           "Extreme 左倾方向与右倾相反")
-    saveFlightReview(view.snapshot(), name: "left")
+    saveFrame("left")
     state.leftStick = .init(x: 0, yUp: -1, pressed: false)
     check(view.update(spec: spec, state: state, container: spec.referenceSize) && head.worldPosition.y < restingHead.y - 70,
           "Extreme 后倾方向与前倾相反")
-    saveFlightReview(view.snapshot(), name: "back")
+    saveFrame("back")
     state.leftStick = .init(x: 0, yUp: 0, pressed: false)
     state.rightStick = .init(x: 1, yUp: 0, pressed: false)
     check(view.update(spec: spec, state: state, container: spec.referenceSize),
@@ -148,15 +151,17 @@ func flightStickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
           "扭转时底部杆轴留在原位，倾斜的杆头绕轴画弧")
     check(handle.childNode(withName: "gripShell", recursively: false)?.geometry === shell,
           "连续输入复用握把网格")
-    check(neutral.cgImage(forProposedRect: nil, context: nil, hints: nil)?.dataProvider?.data !=
-          view.snapshot().cgImage(forProposedRect: nil, context: nil, hints: nil)?.dataProvider?.data,
-          "Extreme 三维扭转产生真实像素变化")
-    saveFlightReview(view.snapshot(), name: "twist")
+    if let neutral {
+        check(neutral.cgImage(forProposedRect: nil, context: nil, hints: nil)?.dataProvider?.data !=
+              view.snapshot().cgImage(forProposedRect: nil, context: nil, hints: nil)?.dataProvider?.data,
+              "Extreme 三维扭转产生真实像素变化")
+    }
+    saveFrame("twist")
     check(view.update(spec: spec, state: .neutral, container: spec.referenceSize),
           "Extreme 回中可更新")
     check(pivot.eulerAngles.x == 0 && pivot.eulerAngles.y == 0 && twist.eulerAngles.z == 0,
           "Extreme 中立姿态真实回中")
-    saveFlightReview(view.snapshot(), name: "neutral")
+    saveFrame("neutral")
 }
 
 @MainActor

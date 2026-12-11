@@ -5,7 +5,7 @@ enum GamepadArtworkRegion: String {
     case leftStick, leftStickCap, rightStick, rightStickCap
     case dpad, faceNorth, faceEast, faceSouth, faceWest
     case shoulderL, shoulderR, triggerL, triggerR
-    case back, start, guide, share, touchpad, backL, backR, mode, modeLED
+    case back, start, guide, microphone, share, touchpad, backL, backR, mode, modeLED
 }
 
 struct FlightStickPose: Equatable {
@@ -83,21 +83,20 @@ enum GamepadArtworkCatalog {
         imageName: "dualsense", referenceSize: CGSize(width: 1192, height: 848),
         regions: [
             .leftStick: CGRect(x: 317.6, y: 311.4, width: 177.6, height: 177.6),
-            .leftStickCap: CGRect(x: 351.2, y: 345, width: 110.4, height: 110.4),
+            .leftStickCap: CGRect(x: 342, y: 327, width: 139, height: 139),
             .rightStick: CGRect(x: 696.8, y: 306.6, width: 177.6, height: 177.6),
-            .rightStickCap: CGRect(x: 730.4, y: 345, width: 110.4, height: 110.4),
-            .dpad: CGRect(x: 125.6, y: 129, width: 225.6, height: 225.6),
+            .rightStickCap: CGRect(x: 711, y: 327, width: 139, height: 139),
+            .dpad: CGRect(x: 136, y: 138, width: 199, height: 200),
             .faceNorth: CGRect(x: 918, y: 114, width: 76, height: 76),
             .faceEast: CGRect(x: 1003, y: 199, width: 76, height: 76),
             .faceSouth: CGRect(x: 918, y: 284, width: 76, height: 76),
             .faceWest: CGRect(x: 833, y: 199, width: 76, height: 76),
             .shoulderL: CGRect(x: 158, y: 16.2, width: 156, height: 55.2),
             .shoulderR: CGRect(x: 878, y: 16.2, width: 156, height: 55.2),
-            .triggerL: CGRect(x: 158, y: 16.2, width: 156, height: 55.2),
-            .triggerR: CGRect(x: 878, y: 16.2, width: 156, height: 55.2),
             .back: CGRect(x: 284, y: 57, width: 72, height: 91.2),
             .start: CGRect(x: 821.6, y: 52.2, width: 72, height: 100.8),
-            .guide: CGRect(x: 533.6, y: 340.2, width: 110.4, height: 110.4),
+            .guide: CGRect(x: 556, y: 355, width: 80, height: 63),
+            .microphone: CGRect(x: 569, y: 452, width: 54, height: 12),
             .touchpad: CGRect(x: 360.8, y: 28.2, width: 456, height: 254.4),
         ])
 
@@ -115,8 +114,6 @@ enum GamepadArtworkCatalog {
             .faceWest: CGRect(x: 658.8, y: 180.3, width: 71, height: 71),
             .shoulderL: CGRect(x: 190, y: 45, width: 135, height: 60),
             .shoulderR: CGRect(x: 700, y: 45, width: 135, height: 60),
-            .triggerL: CGRect(x: 205, y: 30, width: 115, height: 55),
-            .triggerR: CGRect(x: 700, y: 30, width: 115, height: 55),
             .back: CGRect(x: 418.8, y: 191.3, width: 45, height: 46.5),
             .start: CGRect(x: 560.0, y: 192.0, width: 44.5, height: 46),
             .guide: CGRect(x: 465, y: 75, width: 90, height: 90),
@@ -137,8 +134,6 @@ enum GamepadArtworkCatalog {
             .faceWest: CGRect(x: 501.5, y: 222.7, width: 45, height: 45),
             .shoulderL: CGRect(x: 120, y: 65, width: 120, height: 55),
             .shoulderR: CGRect(x: 515, y: 65, width: 120, height: 55),
-            .triggerL: CGRect(x: 130, y: 55, width: 105, height: 50),
-            .triggerR: CGRect(x: 520, y: 55, width: 105, height: 50),
             .back: CGRect(x: 290.6, y: 176.5, width: 38.4, height: 28),
             .start: CGRect(x: 431.9, y: 176.5, width: 38.5, height: 28),
             .guide: CGRect(x: 340, y: 185, width: 80, height: 65),

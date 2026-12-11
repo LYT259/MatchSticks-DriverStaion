@@ -68,6 +68,7 @@ public enum GamepadDirection: String, CaseIterable, Sendable, Hashable {
 /// 造型附加键（不属于面键/肩键/扳机/摇杆/中央三键的额外实体）。
 public enum GamepadExtra: String, CaseIterable, Sendable, Hashable {
     case touchpad   // DualSense 触控板
+    case microphone // DualSense 麦克风静音键
     case share      // Xbox Series 分享键
     case backL      // 背键左（冰原狼 M1）
     case backR      // 背键右（冰原狼 M2）
@@ -349,7 +350,7 @@ public struct GamepadLayout: Sendable {
                 triggerUsage: (lt: 0x32, rt: 0x35), rightStickDeadzone: 0.03)
         case .dualsense, .dualshock4:
             // PS HID 惯例序：□1 ✕2 ○3 △4、L1 5 R1 6、L2 7 R2 8、Create 9 Options 10、L3/R3 11/12、
-            // PS 13、触控板 14。轴：左摇杆 X/Y，右摇杆 Z/Rz，扳机 Rx/Ry（macOS 暴露形态待实测，
+            // PS 13、触控板 14、DualSense 麦克风静音 15。轴：左摇杆 X/Y，右摇杆 Z/Rz，扳机 Rx/Ry（macOS 暴露形态待实测，
             // 触发路径：模拟优先、数字兜底）。方向键 POV 0 待实测（若实为按键将落入未映射自揭示）。
             return GamepadLayout(
                 face: [.west: 1, .south: 2, .east: 3, .north: 4],
@@ -357,7 +358,7 @@ public struct GamepadLayout: Sendable {
                 triggerButton: (l: 7, r: 8),
                 stickPress: (l: 11, r: 12),
                 back: 9, start: 10, guide: 13,
-                extras: [.touchpad: 14],
+                extras: skin == .dualsense ? [.touchpad: 14, .microphone: 15] : [.touchpad: 14],
                 dpadPOV: 0, dpadButtons: nil,
                 stickUsage: (lx: 0x30, ly: 0x31, rx: 0x32, ry: 0x35),
                 triggerUsage: (lt: 0x33, rt: 0x34))

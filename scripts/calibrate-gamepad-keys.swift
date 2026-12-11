@@ -526,42 +526,6 @@ func rays(_ bitmap: Bitmap, _ name: String, centre: CGPoint, count: Int = 48, ma
     return simplified(points + [points[0]], epsilon: epsilon).dropLast().map { $0 }
 }
 
-/// The seam under a trigger seen from the front: per column, the darkest pixel within four rows
-/// of a prior polyline that was read off the artwork (the seam is where the trigger's dark face
-/// meets the lighter shoulder below it; further down lies the shoulder's own shadow).
-func seam(_ bitmap: Bitmap, _ name: String, prior: [CGPoint], x0: Int, x1: Int, epsilon: Double) -> [CGPoint] {
-    func expected(_ x: Double) -> Double {
-        for (a, b) in zip(prior, prior.dropFirst()) where x >= a.x && x <= b.x {
-            return a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x)
-        }
-        return x < prior[0].x ? prior[0].y : prior[prior.count - 1].y
-    }
-    var points = [CGPoint]()
-    for x in x0...x1 {
-        let middle = Int(expected(Double(x)).rounded())
-        var bestY = middle, bestValue = Double.greatestFiniteMagnitude
-        for y in (middle - 4)...(middle + 4) {
-            let value = (bitmap.luminance(x: Double(x), y: Double(y - 1)) + bitmap.luminance(x: Double(x), y: Double(y)) * 2 + bitmap.luminance(x: Double(x), y: Double(y + 1))) / 4
-            if value < bestValue { bestValue = value; bestY = y }
-        }
-        points.append(CGPoint(x: Double(x) + 0.5, y: Double(bestY) + 0.5))
-    }
-    var result = [CGPoint]()
-    if let lowest = points.indices.max(by: { points[$0].y < points[$1].y }) {
-        func halve(_ slice: ArraySlice<CGPoint>) -> [CGPoint] {
-            var closed = Array(slice)
-            closed += [CGPoint(x: closed.last!.x, y: -1_000), CGPoint(x: closed.first!.x, y: -1_000)]
-            return simplified(closed, epsilon: epsilon).filter { $0.y >= 0 }
-        }
-        result = halve(points[...lowest]) + Array(halve(points[lowest...]).dropFirst())
-    }
-    let values = points.map { bitmap.luminance(x: $0.x, y: $0.y) }
-    print(String(format: "%@: %d columns, %d points, seam luminance %.2f…%.2f", name, points.count, result.count, values.min() ?? 0, values.max() ?? 0))
-    for point in result { print(String(format: "   (%.1f, %.1f)", point.x, point.y)) }
-    return result
-}
-
-/// A rounded rectangle outline, sampled as a polygon (three samples per corner).
 func roundRect(_ rect: CGRect, radius: CGFloat) -> [CGPoint] {
     let radius = min(radius, rect.width / 2, rect.height / 2)
     let corners: [(CGPoint, CGFloat)] = [(CGPoint(x: rect.maxX - radius, y: rect.minY + radius), -.pi / 2),
@@ -574,37 +538,6 @@ func roundRect(_ rect: CGRect, radius: CGFloat) -> [CGPoint] {
             return CGPoint(x: centre.x + radius * cos(t), y: centre.y + radius * sin(t))
         }
     }
-}
-
-/// One of the four identical buttons of the DualSense D-pad: a rounded trapezoid that is wide at
-/// its outer end, narrows towards the centre of the D-pad and has slightly concave sides. `outer`
-/// and `inner` are the distances from the D-pad centre to the outer edge and to the inner tip.
-func petal(centre: CGPoint, direction: Double, outer: Double, inner: Double, halfOuter: CGFloat, halfInner: CGFloat,
-           roundOuter: CGFloat, roundInner: CGFloat, concave: CGFloat) -> [CGPoint] {
-    // Built pointing up (towards smaller y), then turned around the D-pad centre.
-    func place(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-        let dx = x, dy = -(outer - y)
-        return CGPoint(x: centre.x + dx * CGFloat(cos(direction)) - dy * CGFloat(sin(direction)),
-                       y: centre.y + dx * CGFloat(sin(direction)) + dy * CGFloat(cos(direction)))
-    }
-    let top: CGFloat = 0, bottom = outer - inner, mid = (top + bottom) / 2
-    let path = CGMutablePath()
-    path.move(to: place(-halfOuter + roundOuter, top))
-    path.addLine(to: place(halfOuter - roundOuter, top))
-    path.addQuadCurve(to: place(halfOuter, top + roundOuter), control: place(halfOuter, top))
-    path.addQuadCurve(to: place(halfInner, bottom - roundInner), control: place((halfOuter + halfInner) / 2 - concave, mid))
-    path.addQuadCurve(to: place(halfInner - roundInner, bottom), control: place(halfInner, bottom))
-    path.addLine(to: place(-halfInner + roundInner, bottom))
-    path.addQuadCurve(to: place(-halfInner, bottom - roundInner), control: place(-halfInner, bottom))
-    path.addQuadCurve(to: place(-halfOuter, top + roundOuter), control: place(-(halfOuter + halfInner) / 2 + concave, mid))
-    path.addQuadCurve(to: place(-halfOuter + roundOuter, top), control: place(-halfOuter, top))
-    path.closeSubpath()
-    // Flatten the curves so the result is a plain polygon.
-    var points = [CGPoint]()
-    path.copy(dashingWithPhase: 0, lengths: [0.01]).applyWithBlock { element in
-        if element.pointee.type == .moveToPoint || element.pointee.type == .addLineToPoint { points.append(element.pointee.points[0]) }
-    }
-    return simplified(points + [points[0]], epsilon: 0.35).dropLast().map { $0 }
 }
 
 func literal(_ points: [CGPoint]) -> String {
@@ -734,6 +667,19 @@ if only == nil || only == "direwolf4" {
             let closed = fringe.map { window.fillingHoles($0, b) }
             all.append(polygon("direwolf4 guide (emblem)", closed, b, epsilon: 0.6))
         }
+        // 顶部肩键两条边界上的原图采样点。
+        let shoulderL: [(Int, Int)] = [
+            (88, 36), (96, 30), (111, 22), (130, 16), (151, 12), (160, 11),
+            (167, 15), (174, 21), (179, 24), (169, 24), (160, 23), (151, 24),
+            (130, 28), (111, 34), (96, 41), (88, 45)
+        ]
+        all.append(shoulderL.map { CGPoint(x: $0.0, y: $0.1) })
+        let shoulderR: [(Int, Int)] = [
+            (312, 24), (317, 20), (325, 13), (331, 11), (341, 12), (361, 17),
+            (380, 23), (395, 31), (401, 36), (402, 46), (395, 42), (380, 35),
+            (361, 29), (341, 24), (331, 23), (323, 23)
+        ]
+        all.append(shoulderR.map { CGPoint(x: $0.0, y: $0.1) })
         shapes["direwolf4"] = all
         if let directory = reviewDirectory { review(b, shapes: all, to: URL(fileURLWithPath: directory).appendingPathComponent("direwolf4-keys.png")) }
     }
@@ -759,12 +705,19 @@ if only == nil || only == "xbox" {
         for x in [340, 384, 425] {
             profile(b, "dpad column \(x) (y 292→450, per pixel, hex)", from: CGPoint(x: Double(x), y: 292), to: CGPoint(x: Double(x), y: 450))
         }
-        // 靠握把的一段是斜线（从 (214,80) 斜向上到 (262,62)），之后趋平。
-        let leftSeam = [(213.0, 80.5), (222.0, 78.5), (230.0, 73.5), (238.0, 69.5), (246.0, 66.0), (254.0, 63.5), (262.0, 62.0),
-                        (270.5, 59.5), (293.5, 55.5), (334.0, 52.3)].map { CGPoint(x: $0.0, y: $0.1) }
-        all.append(seam(b, "xbox trigger L seam", prior: leftSeam, x0: 213, x1: 333, epsilon: 1.0))
-        let rightSeam = leftSeam.map { CGPoint(x: 1023 - $0.x, y: $0.y) }.sorted { $0.x < $1.x }
-        all.append(seam(b, "xbox trigger R seam", prior: rightSeam, x0: 690, x1: 810, epsilon: 1.0))
+        // 顶部肩键两条边界上的原图采样点。
+        let shoulderL: [(Int, Int)] = [
+            (185, 99), (200, 89), (215, 81), (240, 71), (270, 62), (300, 57),
+            (325, 54), (340, 53), (355, 53), (355, 60), (340, 61), (325, 62),
+            (300, 65), (270, 70), (240, 78), (215, 87), (200, 94), (185, 103)
+        ]
+        all.append(shoulderL.map { CGPoint(x: $0.0, y: $0.1) })
+        let shoulderR: [(Int, Int)] = [
+            (668, 53), (683, 53), (698, 54), (723, 57), (753, 62), (783, 71),
+            (808, 81), (823, 89), (838, 99), (838, 103), (823, 94), (808, 87),
+            (783, 78), (753, 70), (723, 65), (698, 62), (683, 61), (668, 60)
+        ]
+        all.append(shoulderR.map { CGPoint(x: $0.0, y: $0.1) })
         shapes["xbox-series"] = all
         if let directory = reviewDirectory { review(b, shapes: all, to: URL(fileURLWithPath: directory).appendingPathComponent("xbox-series-keys.png")) }
     }
@@ -775,23 +728,24 @@ if only == nil || only == "dualsense" {
     print("== dualsense.png")
     if let b = load("dualsense.png") {
         var all = [[CGPoint]]()
-        // The four buttons are the same light grey as the shell inside a thin dark outline, so the
-        // upper button is measured with rays and the other three are the same shape turned 90°.
-        let upper = rays(b, "dualsense dpad up", centre: CGPoint(x: 234, y: 172), maxRadius: 44, inside: { $0 > 0.84 }, epsilon: 1.0)
-        let centre = CGPoint(x: 234, y: 225)
-        for (name, angle) in [("up", 0.0), ("right", .pi / 2), ("down", .pi), ("left", -(.pi / 2))] {
-            all.append(upper.map { point in
-                let dx = point.x - centre.x, dy = point.y - centre.y
-                return CGPoint(x: centre.x + dx * cos(angle) - dy * sin(angle), y: centre.y + dx * sin(angle) + dy * cos(angle))
-            })
+        let directions = [
+            ("up", CGPoint(x: 234, y: 139), CGRect(x: 195, y: 133, width: 82, height: 96)),
+            ("right", CGPoint(x: 333, y: 238), CGRect(x: 244, y: 197, width: 96, height: 82)),
+            ("down", CGPoint(x: 235, y: 335), CGRect(x: 195, y: 246, width: 82, height: 96)),
+            ("left", CGPoint(x: 137, y: 238), CGRect(x: 131, y: 197, width: 96, height: 82)),
+        ]
+        for (name, seed, window) in directions {
+            let rim = traced(b, seed: seed, window: window, isKey: opaque(b) { $0 < 180.0 / 255 })
+            all.append(polygon("dualsense dpad \(name)", rim, b, epsilon: 1))
         }
         for (name, seed) in [("back (Create)", CGPoint(x: 322, y: 110)), ("start (Options)", CGPoint(x: 866, y: 110))] {
             if let fit = pill("dualsense \(name)", grown(b, seed: seed, window: CGRect(x: seed.x - 18, y: seed.y - 34, width: 36, height: 68), tolerance: 0.035, line: 1), b) {
                 all.append(capsule(fit))
             }
         }
-        all.append(rays(b, "dualsense guide (PS button)", centre: CGPoint(x: 596, y: 458), maxRadius: 34, inside: { $0 > 0.15 }, epsilon: 0.8))
-        all.append(polygon("dualsense guide (PS button)", traced(b, seed: CGPoint(x: 595, y: 458), window: CGRect(x: 560, y: 444, width: 70, height: 26),
+        all.append(polygon("dualsense PS", traced(b, seed: CGPoint(x: 587, y: 357),
+            window: CGRect(x: 550, y: 346, width: 94, height: 80), isKey: opaque(b) { $0 < 20.0 / 255 }), b, epsilon: 0.8))
+        all.append(polygon("dualsense microphone", traced(b, seed: CGPoint(x: 595, y: 458), window: CGRect(x: 560, y: 444, width: 70, height: 26),
                                                                  isKey: opaque(b) { $0 > 0.15 }), b, epsilon: 0.8))
         if let pad = grown(b, seed: CGPoint(x: 590, y: 150), window: CGRect(x: 356, y: 24, width: 470, height: 262), tolerance: 0.030, line: 1) {
             // The dark edge between the touchpad and the light bar beside it only starts at (368, 47), so
@@ -799,9 +753,9 @@ if only == nil || only == "dualsense" {
             let edge = pad.filter { Double($0 % b.width) + 1.04 * (Double($0 / b.width) - 47) >= 368 }
             all.append(polygon("dualsense touchpad", edge, b, epsilon: 1.5))
         }
-        all.append(polygon("dualsense trigger L", traced(b, seed: CGPoint(x: 235, y: 38), window: CGRect(x: 156, y: 12, width: 162, height: 62),
+        all.append(polygon("dualsense shoulder L", traced(b, seed: CGPoint(x: 235, y: 38), window: CGRect(x: 156, y: 12, width: 162, height: 62),
                                                           isKey: opaque(b) { $0 < 0.3 }), b, epsilon: 1.2))
-        all.append(polygon("dualsense trigger R", traced(b, seed: CGPoint(x: 958, y: 38), window: CGRect(x: 874, y: 12, width: 162, height: 62),
+        all.append(polygon("dualsense shoulder R", traced(b, seed: CGPoint(x: 958, y: 38), window: CGRect(x: 874, y: 12, width: 162, height: 62),
                                                           isKey: opaque(b) { $0 < 0.3 }), b, epsilon: 1.2))
         shapes["dualsense"] = all
         if let directory = reviewDirectory { review(b, shapes: all, to: URL(fileURLWithPath: directory).appendingPathComponent("dualsense-keys.png")) }
@@ -824,6 +778,19 @@ if only == nil || only == "dualshock4" {
         }
         all.append(rays(b, "dualshock4 guide (PS button)", centre: CGPoint(x: 484, y: 322), maxRadius: 32, inside: { $0 > 0.30 }, epsilon: 0.8))
         all.append(rays(b, "dualshock4 touchpad", centre: CGPoint(x: 484, y: 136), maxRadius: 190, inside: { $0 > 0.055 }, epsilon: 1.5))
+        // 顶部肩键两条边界上的原图采样点。
+        let shoulderL: [(Int, Int)] = [
+            (128, 25), (137, 17), (153, 11), (167, 6), (192, 3), (207, 4),
+            (227, 7), (239, 11), (244, 14), (245, 23), (227, 23), (213, 22),
+            (193, 23), (167, 23), (153, 24), (137, 26), (128, 29)
+        ]
+        all.append(shoulderL.map { CGPoint(x: $0.0, y: $0.1) })
+        let shoulderR: [(Int, Int)] = [
+            (723, 23), (723, 14), (731, 10), (744, 6), (760, 4), (775, 3),
+            (800, 6), (814, 11), (830, 17), (838, 25), (838, 29), (830, 26),
+            (814, 24), (800, 23), (775, 23), (754, 22), (740, 23)
+        ]
+        all.append(shoulderR.map { CGPoint(x: $0.0, y: $0.1) })
         shapes["dualshock4"] = all
         if let directory = reviewDirectory { review(b, shapes: all, to: URL(fileURLWithPath: directory).appendingPathComponent("dualshock4-keys.png")) }
     }
@@ -851,12 +818,19 @@ if only == nil || only == "f310" {
             print("\(name): rounded rectangle \(size.width)x\(size.height) at \(centre)")
         }
         all.append(rays(b, "f310 guide (Logitech button)", centre: CGPoint(x: 379, y: 218), maxRadius: 52, inside: { $0 > 0.62 }, epsilon: 1.0))
-        for (name, mirror) in [("L", false), ("R", true)] {
-            let piece = [(170.0, 77.0), (214.0, 81.0), (236.0, 90.0), (240.0, 95.0), (236.0, 99.0), (150.0, 99.0), (143.0, 96.0), (146.0, 90.0), (160.0, 82.0)]
-                .map { CGPoint(x: mirror ? 755 - $0.0 : $0.0, y: $0.1) }
-            all.append(piece)
-            print("f310 trigger \(name) (top piece): polygon with \(piece.count) corners")
-        }
+        // 顶部肩键两条边界上的原图采样点。
+        let shoulderL: [(Int, Int)] = [
+            (142, 97), (150, 90), (165, 85), (179, 83), (200, 82), (209, 84),
+            (215, 92), (215, 99), (195, 99), (179, 100), (165, 102), (150, 105),
+            (140, 107)
+        ]
+        all.append(shoulderL.map { CGPoint(x: $0.0, y: $0.1) })
+        let shoulderR: [(Int, Int)] = [
+            (548, 99), (549, 92), (555, 87), (563, 84), (579, 85), (594, 87),
+            (607, 90), (615, 95), (617, 107), (607, 107), (594, 105), (578, 103),
+            (558, 100)
+        ]
+        all.append(shoulderR.map { CGPoint(x: $0.0, y: $0.1) })
         shapes["f310"] = all
         if let directory = reviewDirectory { review(b, shapes: all, to: URL(fileURLWithPath: directory).appendingPathComponent("f310-keys.png")) }
     }
