@@ -336,8 +336,16 @@ public enum NICodec {
         public var diskFreeBytes: UInt32 = 0
         public var diskFreeBytesValid = false
         public var cpu = CPUInfo()
-        public var ramUsedBytes: UInt32 = 0
-        public var ramTotalBytes: UInt32 = 0
+        public var ramBlock: UInt32 = 0
+        public var ramFreeBytes: UInt32 = 0
+        public var ramUsedBytes: UInt32 {
+            get { ramBlock }
+            set { ramBlock = newValue }
+        }
+        public var ramTotalBytes: UInt32 {
+            get { ramFreeBytes }
+            set { ramFreeBytes = newValue }
+        }
         public var can = CANMetrics()
         /// NI 协议无此概念（恒 true）；MRC 应答 bit0（连续 5 包缺失 → DS 显示 Watchdog Not Fed）
         public var presentTags: Set<UInt8> = []
@@ -386,9 +394,9 @@ public enum NICodec {
                         } else { break }
                     }
                 }
-            case 0x06: // RAM
-                p.ramUsedBytes = tr.u32be() ?? 0
-                p.ramTotalBytes = tr.u32be() ?? 0
+            case 0x06: // RAM：Block u32 + Free Space u32（roboRIO 1.0/2.0 实物布局）
+                p.ramBlock = tr.u32be() ?? 0
+                p.ramFreeBytes = tr.u32be() ?? 0
             case 0x0E: // CAN 指标
                 p.can.utilizationPercent = tr.f32be() ?? 0
                 p.can.busOffCount = tr.u32be() ?? 0

@@ -114,6 +114,8 @@ public final class CoreBridge: @unchecked Sendable {
         public var txCount: UInt64?
         public var rxCount: UInt64?
         public var batteryVoltage: Float?
+        public var ramBlock: UInt32?
+        public var ramFreeBytes: UInt32?
         public var ramUsedBytes: UInt32?
         public var ramTotalBytes: UInt32?
         public var diskFreeBytes: UInt32?
@@ -547,6 +549,7 @@ public final class CoreBridge: @unchecked Sendable {
         lock.lock()
         status.commState = "idle"
         status.host = nil
+        clearRotatingTelemetryLocked()
         lock.unlock()
     }
 
@@ -1201,6 +1204,18 @@ public final class CoreBridge: @unchecked Sendable {
         return max(0, now().timeIntervalSince(heartbeatAt))
     }
 
+    private func clearRotatingTelemetryLocked() {
+        status.ramBlock = nil
+        status.ramFreeBytes = nil
+        status.ramUsedBytes = nil
+        status.ramTotalBytes = nil
+        status.diskFreeBytes = nil
+        status.cpuCores = []
+        status.canUtilizationPercent = nil
+        status.canBusOffCount = nil
+        status.canTxFullCount = nil
+    }
+
     /// DSClient 事件的唯一入口（生产路径由控制环线程调用；测试直接注入）。需要补发失能帧的事件
     /// 在这里登记、锁外补发：处理返回时快照里的使能位已经落下，即「当帧失能」。
     public func handleClientEvent(_ event: DSClient.Event) {
@@ -1208,10 +1223,14 @@ public final class CoreBridge: @unchecked Sendable {
         switch event {
         case .commState(let state):
             let wasConnected = status.commState == "connected"
+            let previousHost = status.host
             switch state {
             case .idle: status.commState = "idle"; status.host = nil
             case .searching: status.commState = "searching"; status.host = nil
             case .connected(let host): status.commState = "connected"; status.host = host
+            }
+            if status.host == nil || previousHost != status.host {
+                clearRotatingTelemetryLocked()
             }
             if wasConnected && status.commState != "connected" {
                 // 失联：当刻失能并中止 Practice；重连后不自动恢复使能（awaitingUpperDisabled 闩锁在 DSClient）
@@ -1221,14 +1240,24 @@ public final class CoreBridge: @unchecked Sendable {
         case .response(let packet):
             let remoteEstopWasReported = status.robot["estop"] == true
             status.batteryVoltage = packet.batteryVoltage
-            status.ramUsedBytes = packet.ramUsedBytes
-            status.ramTotalBytes = packet.ramTotalBytes
-            status.diskFreeBytes = packet.diskFreeBytesValid ? packet.diskFreeBytes : nil
+            if packet.presentTags.contains(0x06) {
+                status.ramBlock = packet.ramBlock
+                status.ramFreeBytes = packet.ramFreeBytes
+                status.ramUsedBytes = packet.ramBlock
+                status.ramTotalBytes = packet.ramFreeBytes
+            }
+            if packet.presentTags.contains(0x04) {
+                status.diskFreeBytes = packet.diskFreeBytesValid ? packet.diskFreeBytes : nil
+            }
             status.watchdogFed = packet.watchdogFed
-            status.cpuCores = packet.cpu.cores
-            status.canUtilizationPercent = packet.can.utilizationPercent
-            status.canBusOffCount = packet.can.busOffCount
-            status.canTxFullCount = packet.can.txFullCount
+            if packet.presentTags.contains(0x05) {
+                status.cpuCores = packet.cpu.cores
+            }
+            if packet.presentTags.contains(0x0E) {
+                status.canUtilizationPercent = packet.can.utilizationPercent
+                status.canBusOffCount = packet.can.busOffCount
+                status.canTxFullCount = packet.can.txFullCount
+            }
             status.robot = [
                 "estop": packet.status.estop, "brownout": packet.status.brownout,
                 "codeStarting": packet.status.codeStarting, "enabled": packet.status.enabled,
