@@ -34,6 +34,7 @@ private func aiIssue207NegativeEncodingChecks() {
         return
     }
     let output = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        .replacingOccurrences(of: "\r\n", with: "\n")
     let diagnostic = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
     process.waitUntilExit()
     check(process.terminationStatus == 0, "negative MsgPack values do not crash (status \(process.terminationStatus))")

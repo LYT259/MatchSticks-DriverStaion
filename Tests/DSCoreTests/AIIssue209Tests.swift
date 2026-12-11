@@ -1,4 +1,5 @@
 import Foundation
+#if DEBUG
 @testable import DSCore
 
 func runAIIssue209Tests() {
@@ -177,3 +178,5 @@ private func aiIssue209SimulatorConcurrencyTests() {
     check(Date().timeIntervalSince(started) < 3,
           "a terminal .exceededLimit race cannot spin through the three-second attach budget")
 }
+
+#endif
