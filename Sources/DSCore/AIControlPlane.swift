@@ -51,15 +51,15 @@ final class AIPolicyGate: @unchecked Sendable {
         return AIDenial(code: .rateLimited, reason: "circuit_breaker_cooldown")
     }
 
-    /// 判一次：熔断冷却期内一律 RATE_LIMITED；拒绝交给守卫计一次（熔断器靠它数重试风暴）；
-    /// 放行告诉守卫一次活动（空闲计时从头算，半开的熔断器复位）。
-    func adjudicate(_ action: AIAction) -> AIDenial? {
+    /// 判一次：熔断冷却期内一律 RATE_LIMITED；拒绝交给守卫计一次（熔断器靠它数重试风暴）。
+    /// recordsActivity=false 用于后面还有 SafetyGate / 租约步骤的控制请求，成功后由 requestLease 统一记活动。
+    func adjudicate(_ action: AIAction, recordsActivity: Bool = true) -> AIDenial? {
         if let denial = cooldownDenial() { return denial }
         if let denial = effectivePolicy.evaluate(action).denial {
             leaseGuard?.noteRejection(denial)
             return denial
         }
-        leaseGuard?.noteActivity()
+        if recordsActivity { leaseGuard?.noteActivity() }
         return nil
     }
 
@@ -168,8 +168,9 @@ public struct AIControlInput: Equatable, Sendable {
             throw AIDenial(code: .invalidArgument, reason: "invalid_axes")
         }
         if case .null = json["buttons"] {
-        } else if let buttons = json["buttons"].intValue, buttons >= 0 {
-            input.buttons = UInt64(buttons)
+        } else if let buttons = json["buttons"].intValue {
+            // JSON 整数带符号；第 64 号键及其组合用 Int64 的位模式承载 UInt64 最高位。
+            input.buttons = UInt64(bitPattern: buttons)
         } else {
             throw AIDenial(code: .invalidArgument, reason: "invalid_buttons")
         }
@@ -239,7 +240,8 @@ public final class AIControlPlane: @unchecked Sendable {
     private var practice: PracticeSequencer?
     private var practiceStartedAt: TimeInterval = 0
     private var practiceElapsed: TimeInterval = 0
-    private var runStepOwner: String?
+    private var runStepOwner: (session: String, generation: UInt64)?
+    private var nextRunStepGeneration: UInt64 = 0
     private var commConnected = false
     private var commHost: String?
     private var watchdogTripped = false
@@ -418,6 +420,15 @@ public final class AIControlPlane: @unchecked Sendable {
             }
             appendEvent(event)
         }
+        stateLock.lock()
+        let orphanedControl = leaseGuard.activeLease == nil && (armed || practice != nil)
+        stateLock.unlock()
+        if orphanedControl { endControlOnQueue(.timeoutAutoDisabled, "lease_not_active", now: now) }
+    }
+
+    /// 只读请求也推进到期的租约；事件仍只由控制面这条队列消费。
+    func poll() {
+        queue.sync { tick() }
     }
 
     /// 走一拍（控制面自己的队列上）：推进租约守卫、处理租约事件、推进练习赛。
@@ -550,7 +561,7 @@ public final class AIControlPlane: @unchecked Sendable {
                 commHost = nil
                 remoteEstop = false
                 robotEnabledReported = false
-                if armed { ending = (.notConnected, "robot_connection_lost") }
+                if armed || practice != nil || leaseGuard.activeLease != nil { ending = (.notConnected, "robot_connection_lost") }
             }
             refreshControlTargetLocked()
         case .response(let packet):
@@ -560,15 +571,17 @@ public final class AIControlPlane: @unchecked Sendable {
             brownoutReported = packet.status.brownout
             batteryVolts = Double(packet.batteryVoltage)
             // 机器人报急停：门禁立即关上，使能中的马上失能
-            if packet.status.estop, armed { ending = (.blockedBySafetyGate, "robot_reports_estop") }
+            if packet.status.estop, armed || practice != nil || leaseGuard.activeLease != nil {
+                ending = (.blockedBySafetyGate, "robot_reports_estop")
+            }
         case .watchdogTripped:
             watchdogTripped = true
-            if armed { ending = (.blockedBySafetyGate, "control_loop_heartbeat") }
+            if armed || practice != nil || leaseGuard.activeLease != nil { ending = (.blockedBySafetyGate, "control_loop_heartbeat") }
         case .watchdogRecovered:
             watchdogTripped = false
         case .autoDisabled:
             // 控制环自己的兜底（失联、绑卡失败、看门狗）：上层必须跟着落下使能位
-            if armed { ending = (.timeoutAutoDisabled, "auto_disabled") }
+            if armed || practice != nil || leaseGuard.activeLease != nil { ending = (.timeoutAutoDisabled, "auto_disabled") }
         case .tcpEvent(.stdout(let message)):
             appendConsoleLocked(message.message, error: false)
         case .tcpEvent(.error(let message)):
@@ -646,8 +659,15 @@ public final class AIControlPlane: @unchecked Sendable {
     private func runStepDenial(session: String?) -> AIDenial? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        if let owner = runStepOwner, owner != session { return AIDenial(code: .exceededLimit, reason: "run_step_in_progress") }
+        if let owner = runStepOwner, owner.session != session {
+            return AIDenial(code: .exceededLimit, reason: "run_step_in_progress")
+        }
         return nil
+    }
+
+    private func runStepInactiveDenialLocked(session: String, generation: UInt64) -> AIDenial? {
+        runStepOwner?.session == session && runStepOwner?.generation == generation
+            ? nil : AIDenial(code: .abortedByStopRequest, reason: "run_step_not_active")
     }
 
     private func safetyStateLocked() -> SafetyGate.State {
@@ -698,13 +718,14 @@ public final class AIControlPlane: @unchecked Sendable {
     }
 
     /// 策略 → 安全门 → 租约 → 上层使能位。enable、练习赛与 run-step 共用这一条路。
-    private func arm(session: String, mode: AIRobotMode, duration: TimeInterval) throws -> AILeaseGuard.Lease {
+    private func arm(session: String, mode: AIRobotMode, duration: TimeInterval,
+                     enableImmediately: Bool = true) throws -> AILeaseGuard.Lease {
         stateLock.lock()
         let target = verifiedDSTargetLocked()
         let safety = safetyStateLocked()
         stateLock.unlock()
         // 先判策略、再判时长：档位本身不让控制时，拒绝说的是档位而不是时长
-        if let denial = gate.adjudicate(.enable(mode: mode, target: target, duration: duration)) { throw denial }
+        if let denial = gate.adjudicate(.enable(mode: mode, target: target, duration: duration), recordsActivity: false) { throw denial }
         let guardrails = gate.effectivePolicy.guardrails
         guard duration <= guardrails.maxEnableDurationSeconds else {
             throw AIDenial(code: .exceededLimit, reason: "enable_duration_exceeds_limit", missing: "maxEnableDurationSeconds")
@@ -717,8 +738,8 @@ public final class AIControlPlane: @unchecked Sendable {
         case .failure(let denial): throw denial
         }
         stateLock.lock()
-        armed = true
-        armedLeaseID = lease.id
+        armed = enableImmediately
+        armedLeaseID = enableImmediately ? lease.id : nil
         self.mode = mode
         stateLock.unlock()
         return lease
@@ -758,8 +779,16 @@ public final class AIControlPlane: @unchecked Sendable {
             return ["disabled": true, "byOwner": .bool(byOwner), "leaseId": .int(lease.id), "lastEnd": ending?.json ?? .null]
         }
         stateLock.lock()
+        let residual = armed || practice != nil
         let ending = lastEnding
         stateLock.unlock()
+        if residual {
+            endControlOnQueue(.abortedByStopRequest, "disabled_by_stop_request")
+            stateLock.lock()
+            let settled = lastEnding
+            stateLock.unlock()
+            return ["disabled": true, "byOwner": false, "lastEnd": settled?.json ?? .null]
+        }
         return ["disabled": false, "lastEnd": ending?.json ?? .null]
     }
 
@@ -793,13 +822,26 @@ public final class AIControlPlane: @unchecked Sendable {
         if case .null = params["slot"] {
             arbitrator.clear()
         } else {
-            // 往这个槽位放一份中立值：别的槽位不受影响
-            try applyInput(AIControlInput(slot: try AIControlInput.parse(params).slot))
+            // 清理不是注入：只读或人工打断状态下也必须能归零这个槽位。
+            arbitrator.clear(slot: try AIControlInput.parse(params).slot)
         }
         return statusJSON
     }
 
-    func writeNT(_ params: AIJSON, session: String, duringRunStep: Bool = false) throws -> AIJSON {
+    func writeNT(_ params: AIJSON, session: String, duringRunStep: Bool = false, generation: UInt64? = nil) throws -> AIJSON {
+        if duringRunStep {
+            return try queue.sync {
+                stateLock.lock()
+                let denial = runStepInactiveDenialLocked(session: session, generation: generation ?? 0)
+                stateLock.unlock()
+                if let denial { throw denial }
+                return try writeNTOnQueue(params, session: session, duringRunStep: true)
+            }
+        }
+        return try writeNTOnQueue(params, session: session, duringRunStep: false)
+    }
+
+    private func writeNTOnQueue(_ params: AIJSON, session: String, duringRunStep: Bool) throws -> AIJSON {
         guard let topic = params["topic"].stringValue, AIPolicy.isValidTopicName(topic) else {
             throw AIDenial(code: .invalidArgument, reason: "invalid_topic")
         }
@@ -846,13 +888,13 @@ public final class AIControlPlane: @unchecked Sendable {
         let target = verifiedDSTargetLocked()
         stateLock.unlock()
         // 一份租约覆盖全程：自动与手控两个模式都要在白名单里。先判策略、再判时长
-        if let denial = gate.adjudicate(.practice(target: target)) { throw denial }
-        if let denial = gate.adjudicate(.setMode(mode: .autonomous, target: target)) { throw denial }
-        if let denial = gate.adjudicate(.setMode(mode: .teleop, target: target)) { throw denial }
+        if let denial = gate.adjudicate(.practice(target: target), recordsActivity: false) { throw denial }
+        if let denial = gate.adjudicate(.setMode(mode: .autonomous, target: target), recordsActivity: false) { throw denial }
+        if let denial = gate.adjudicate(.setMode(mode: .teleop, target: target), recordsActivity: false) { throw denial }
         guard total <= gate.effectivePolicy.guardrails.maxEnableDurationSeconds else {
             throw AIDenial(code: .exceededLimit, reason: "enable_duration_exceeds_limit", missing: "maxEnableDurationSeconds")
         }
-        _ = try arm(session: session, mode: .autonomous, duration: total)
+        _ = try arm(session: session, mode: .autonomous, duration: total, enableImmediately: false)
         var sequencer = PracticeSequencer(config: PracticeSequencer.Config(
             autoTime: autonomous, teleopTime: teleop, delayTime: Self.practiceDelaySeconds, startDelay: countdown))
         let started = sequencer.start()
@@ -892,13 +934,17 @@ public final class AIControlPlane: @unchecked Sendable {
     // MARK: run-step 引擎用的入口
 
     /// 占住试验位。同一时刻只有一个试验；它进行期间别的会话不能使能、改模式、注入输入、写 NT4。
-    func reserveRunStep(session: String) throws {
+    @discardableResult
+    func reserveRunStep(session: String) throws -> UInt64 {
         try queue.sync {
             if let denial = linkDenial() { throw denial }
             stateLock.lock()
             defer { stateLock.unlock() }
             guard runStepOwner == nil else { throw AIDenial(code: .exceededLimit, reason: "run_step_in_progress") }
-            runStepOwner = session
+            nextRunStepGeneration &+= 1
+            let generation = nextRunStepGeneration
+            runStepOwner = (session, generation)
+            return generation
         }
     }
 
@@ -912,29 +958,45 @@ public final class AIControlPlane: @unchecked Sendable {
             stateLock.lock()
             let target = verifiedDSTargetLocked()
             stateLock.unlock()
-            if let denial = gate.adjudicate(.enable(mode: mode, target: target, duration: duration)) { throw denial }
+            if let denial = gate.adjudicate(.enable(mode: mode, target: target, duration: duration), recordsActivity: false) { throw denial }
         }
     }
 
-    /// 试验结束：属于这个会话的使能立即收尾，试验位放开。幂等，返回之前已经失能归零。
-    func finishRunStep(session: String, code: AIErrorCode?, reason: String) {
+    /// 试验结束：属于这个会话与代际的使能立即收尾，自有输入无条件归零，试验位放开。幂等。
+    func finishRunStep(session: String, generation: UInt64, code: AIErrorCode?, reason: String) {
         queue.sync {
-            let lease = leaseGuard.activeLease
-            if lease?.session == session { endControlOnQueue(code, reason) }
             stateLock.lock()
-            if runStepOwner == session { runStepOwner = nil }
+            let ownsRun = runStepOwner?.session == session && runStepOwner?.generation == generation
+            let residual = armed || practice != nil
+            stateLock.unlock()
+            guard ownsRun else { return }
+            let lease = leaseGuard.activeLease
+            if lease?.session == session || (lease == nil && residual) { endControlOnQueue(code, reason) }
+            arbitrator.clear()
+            stateLock.lock()
+            runStepOwner = nil
             stateLock.unlock()
         }
     }
 
-    func armForRunStep(session: String, mode: AIRobotMode, duration: TimeInterval) throws -> AILeaseGuard.Lease {
-        try queue.sync { try arm(session: session, mode: mode, duration: duration) }
+    func armForRunStep(session: String, generation: UInt64, mode: AIRobotMode, duration: TimeInterval) throws -> AILeaseGuard.Lease {
+        try queue.sync {
+            stateLock.lock()
+            let denial = runStepInactiveDenialLocked(session: session, generation: generation)
+            stateLock.unlock()
+            if let denial { throw denial }
+            return try arm(session: session, mode: mode, duration: duration)
+        }
     }
 
     /// 死人开关：续约晚了或租约已经不在，返回它怎么结束的。
-    func renewForRunStep(leaseID: Int64, session: String) -> AIDenial? {
+    func renewForRunStep(leaseID: Int64, session: String, generation: UInt64) -> AIDenial? {
         queue.sync {
             settleLeaseEvents()
+            stateLock.lock()
+            let inactive = runStepInactiveDenialLocked(session: session, generation: generation)
+            stateLock.unlock()
+            if let inactive { return inactive }
             switch leaseGuard.renew(leaseID: leaseID, session: session) {
             case .success:
                 return nil
@@ -949,8 +1011,14 @@ public final class AIControlPlane: @unchecked Sendable {
         }
     }
 
-    func applyRunStepInput(_ input: AIControlInput) throws {
-        try queue.sync { try applyInput(input) }
+    func applyRunStepInput(_ input: AIControlInput, session: String, generation: UInt64) throws {
+        try queue.sync {
+            stateLock.lock()
+            let denial = runStepInactiveDenialLocked(session: session, generation: generation)
+            stateLock.unlock()
+            if let denial { throw denial }
+            try applyInput(input)
+        }
     }
 
     /// 只判不写：策略此刻允不允许往这个主题写。run-step 在使能之前用它把 t=0 要写的阶跃先过一遍门。
@@ -1179,15 +1247,21 @@ public final class AIControlPlane: @unchecked Sendable {
         }
     }
 
+    func auditWriteFailed() {
+        endForSafety(.unavailable, "audit_log_write_failed")
+    }
+
     private func appendAudit(session: String, action: String, parameters: AIJSON = .null, decision: AIAuditDecision,
                              errorCode: AIErrorCode? = nil, reason: String? = nil) {
-        audit?.append(session: session, action: action, parameters: parameters, decision: decision,
-                      errorCode: errorCode, reason: reason)
+        if audit?.append(session: session, action: action, parameters: parameters, decision: decision,
+                         errorCode: errorCode, reason: reason) == false {
+            auditWriteFailed()
+        }
     }
 
     private func appendEvent(_ event: AILeaseGuard.Event) {
-        audit?.append(session: "-", action: "lease.event", parameters: AIIPC.eventJSON(event), decision: .event,
-                      errorCode: AIIPC.eventCode(event), reason: AIIPC.eventName(event))
+        appendAudit(session: "-", action: "lease.event", parameters: AIIPC.eventJSON(event), decision: .event,
+                    errorCode: AIIPC.eventCode(event), reason: AIIPC.eventName(event))
     }
 }
 

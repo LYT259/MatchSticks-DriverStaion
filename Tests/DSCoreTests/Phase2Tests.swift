@@ -3,7 +3,48 @@
 
 import Foundation
 
+/// #207：负数编码在独立子进程里跑，修复前的 Swift 溢出不会带走整个测试进程。
+func aiIssue207MsgPackChildRequested() -> Bool {
+    guard ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_TEST_MSGPACK_NEGATIVE"] == "1" else { return false }
+    let values: [Int64] = [-33, -128, -129, -32_768, -32_769, -2_147_483_648, Int64.min]
+    var lines = values.map { value in
+        [UInt8](MsgPack.pack(value)).map { String(format: "%02x", $0) }.joined()
+    }
+    let array: [Any] = [Int64(-33), Int64(-32_768), Int64(-2_147_483_648)]
+    lines.append([UInt8](MsgPack.pack(array)).map { String(format: "%02x", $0) }.joined())
+    print(lines.joined(separator: "\n"))
+    return true
+}
+
+private func aiIssue207NegativeEncodingChecks() {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    var environment = ProcessInfo.processInfo.environment
+    environment["MATCHSTICKS_DRIVER_STAION_TEST_MSGPACK_NEGATIVE"] = "1"
+    process.environment = environment
+    process.standardInput = FileHandle.nullDevice
+    let out = Pipe()
+    let err = Pipe()
+    process.standardOutput = out
+    process.standardError = err
+    do {
+        try process.run()
+    } catch {
+        check(false, "the negative MsgPack child starts (\(error))")
+        return
+    }
+    let output = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    let diagnostic = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    process.waitUntilExit()
+    check(process.terminationStatus == 0, "negative MsgPack values do not crash (status \(process.terminationStatus))")
+    let expected = ["d0df", "d080", "d1ff7f", "d18000", "d2ffff7fff", "d280000000", "d38000000000000000",
+                    "93d0dfd18000d280000000"]
+    check(output.split(separator: "\n").map(String.init) == expected,
+          "int8/int16/int32 and int[] use the exact MsgPack big-endian bit patterns (\(output)); \(diagnostic)")
+}
+
 func msgPackTests() {
+    aiIssue207NegativeEncodingChecks()
     // 正负整数 / bool / double / string / bin / 数组 的 pack→unpack 往返
     let packed = MsgPack.pack([Int64(1), Int64(300), Int64(-5), true, 12.5, "hello", Data([0xAB, 0xCD])] as [Any])
     let unpacked: [Any]

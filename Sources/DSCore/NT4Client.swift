@@ -1308,7 +1308,7 @@ public final class NT4Client: @unchecked Sendable {
                 doubles.append(number); floats.append(Float(number))
             case 0xCA:
                 guard let value = decodeValue(bytes, item), case .float(let number) = value else { return nil }
-                doubles.append(Double(number)); floats.append(number)
+                floats.append(number)
             case 0x00...0x7F, 0xCC...0xCF, 0xD0...0xD3, 0xE0...0xFF:
                 guard let number = decodeInt(bytes, item) else { return nil }
                 doubles.append(Double(number)); ints.append(number); floats.append(Float(number))

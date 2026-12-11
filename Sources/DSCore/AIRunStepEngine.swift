@@ -1,5 +1,22 @@
 import Foundation
 
+struct AIRunStepCadence {
+    private static let tickNanos = UInt64(AIRunStep.tickSeconds * 1_000_000_000)
+    private var startNanos: UInt64
+    private var index: UInt64 = 0
+
+    init(startNanos: UInt64) { self.startNanos = startNanos }
+
+    mutating func nextDue(reset: Bool, now: UInt64) -> UInt64 {
+        if reset {
+            startNanos = now
+            index = 0
+        }
+        index += 1
+        return startNanos + index * Self.tickNanos
+    }
+}
+
 // MARK: - run-step：一次原子试验（AI CLI Phase 2，ADR-0023）
 //
 // 一次调用 = 一份有界的试验：预置参数 → 等它们生效 → 使能并在 t=0 写阶跃 → 按 50Hz 在宿主本地推进 →
@@ -154,7 +171,7 @@ public struct AIRunStepRequest: Sendable, Equatable {
         } else if request.setpoint == nil, let step = request.step, case .int(let value) = step.value {
             request.setpoint = Double(value)
         }
-        // 最后一帧要装下整条序列，而单行有字节上限：先在这里把预算算清楚
+        // 先按数值个数拒绝必然超限的请求；实际取值继续受运行期编码字节预算约束。
         let budget = AIRunStep.seriesValueCount(duration: request.duration, sampleIntervalTicks: interval, topicCount: request.topics.count)
         guard budget <= AIRunStep.maximumSeriesValues else {
             throw AIDenial(code: .exceededLimit, reason: "series_budget_exceeded",
@@ -250,7 +267,7 @@ public enum AIRunStepReport {
         }
         if series.topics.contains(AISimTopics.droppedFrames) {
             // 丢帧数是计数，给整数
-            vision["droppedFramesDelta"] = .int(Int64((columns[AISimTopics.droppedFrames]?["delta"].doubleValue ?? 0).rounded()))
+            vision["droppedFramesDelta"] = .int(clampedInt64(columns[AISimTopics.droppedFrames]?["delta"].doubleValue ?? 0))
         }
         if series.topics.contains(AISimTopics.estimateError) {
             vision["estimateErrorMean"] = columns[AISimTopics.estimateError]?["mean"] ?? .null
@@ -261,6 +278,13 @@ public enum AIRunStepReport {
         summary["vision"] = vision.isEmpty ? .null : .object(vision)
         metrics["summary"] = .object(summary)
         return .object(metrics)
+    }
+
+    private static func clampedInt64(_ value: Double) -> Int64 {
+        if value.isNaN { return 0 }
+        if value >= Double(Int64.max) { return Int64.max }
+        if value <= Double(Int64.min) { return Int64.min }
+        return Int64(value.rounded())
     }
 
     public static func build(_ outcome: Outcome) -> AIJSON {
@@ -283,7 +307,34 @@ public enum AIRunStepReport {
         object["step"] = outcome.request.step.map { $0.params } ?? .null
         object["input"] = outcome.request.input.map { $0.json } ?? .null
         object["lateRenewals"] = .int(Int64(outcome.lateRenewals))
-        return .object(object)
+        let full = AIJSON.object(object)
+        let fullBytes = AIJSON.encodeToString(AIIPC.response(id: .int(Int64.max), result: full, final: true)).utf8.count
+        guard fullBytes > AIRunStep.maximumEncodedSeriesBytes else { return full }
+
+        let failure = outcome.failure ?? AIDenial(code: .exceededLimit, reason: "series_budget_exceeded")
+        let compact: [String: AIJSON] = [
+            "status": "aborted",
+            "reason": .string(String(failure.reason.prefix(128))),
+            "code": .string(failure.code.rawValue),
+            "mode": .string(outcome.request.mode.rawValue),
+            "durationS": .double(outcome.request.duration),
+            "elapsedS": .double(AIRunStep.rounded(outcome.elapsed)),
+            "tickHz": .int(Int64((1 / AIRunStep.tickSeconds).rounded())),
+            "ticks": .int(Int64(outcome.ticks)),
+            "sampleIntervalTicks": .int(Int64(outcome.request.sampleIntervalTicks)),
+            "settleTicks": .int(Int64(outcome.request.settleTicks)),
+            "stepWritten": .bool(outcome.stepWritten),
+            "lateRenewals": .int(Int64(outcome.lateRenewals)),
+            "seriesOmitted": true,
+            "seriesSamples": .int(Int64(outcome.series.sampleCount)),
+            "seriesBytes": .int(Int64(fullBytes)),
+            "series": ["omitted": true, "samples": .int(Int64(outcome.series.sampleCount))],
+            "metrics": .null,
+            "presets": .array([]),
+            "step": .null,
+            "input": .null,
+        ]
+        return .object(compact)
     }
 }
 
@@ -307,6 +358,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
     private var applied: [AIJSON] = []
     private var stepWritten = false
     private var leaseID: Int64?
+    private var generation: UInt64?
     private var ticks = 0
     private var settled = 0
     private var enabledNanos: UInt64 = 0
@@ -332,11 +384,15 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
 
     /// 占住试验位并起线程。占不到位（另一个试验进行中、目标没挂上、链路不通）时抛 AIDenial。
     public func launch() throws {
-        try plane.reserveRunStep(session: session)
+        let reserved = try plane.reserveRunStep(session: session)
+        generation = reserved
         condition.lock()
         let alreadyClosed = closed || abortRequest != nil
         condition.unlock()
-        if alreadyClosed { throw AIDenial(code: .abortedByStopRequest, reason: "session_ended") }
+        if alreadyClosed {
+            plane.finishRunStep(session: session, generation: reserved, code: .abortedByStopRequest, reason: "session_ended")
+            throw AIDenial(code: .abortedByStopRequest, reason: "session_ended")
+        }
         Thread.detachNewThread { [self] in run() }
     }
 
@@ -370,7 +426,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
         if abortRequest == nil { abortRequest = denial }
         condition.unlock()
         guard active else { return }
-        plane.finishRunStep(session: session, code: denial.code, reason: denial.reason)
+        plane.finishRunStep(session: session, generation: generation ?? 0, code: denial.code, reason: denial.reason)
         condition.lock()
         condition.broadcast()
         condition.unlock()
@@ -383,12 +439,13 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
     private func run() {
         // 50Hz 的节拍是这条线程的本职：按用户交互的优先级排，别被系统的定时器合并拖成三四十毫秒一拍
         Thread.current.qualityOfService = .userInteractive
-        let startNanos = Self.nowNanos
-        var index: UInt64 = 0
+        var cadence = AIRunStepCadence(startNanos: Self.nowNanos)
+        var wasRunning = false
         while !step() {
-            index += 1
+            let running = phase == .running
+            let due = cadence.nextDue(reset: running && !wasRunning, now: Self.nowNanos)
+            wasRunning = running
             // 对齐到 20ms 网格；已经晚了就不等，下一拍立刻追
-            let due = startNanos + index * Self.tickNanos
             let now = Self.nowNanos
             if due > now { Thread.sleep(forTimeInterval: Double(due - now) / 1_000_000_000) }
         }
@@ -417,7 +474,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
         case .preset:
             for write in request.presets {
                 do {
-                    _ = try plane.writeNT(write.params, session: session, duringRunStep: true)
+                    _ = try plane.writeNT(write.params, session: session, duringRunStep: true, generation: generation ?? 0)
                     applied.append(Self.appliedEntry(write, applied: true))
                 } catch let denial as AIDenial {
                     applied.append(Self.appliedEntry(write, applied: false))
@@ -444,7 +501,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
         case .arm:
             let lease: AILeaseGuard.Lease
             do {
-                lease = try plane.armForRunStep(session: session, mode: request.mode, duration: request.duration)
+                lease = try plane.armForRunStep(session: session, generation: generation ?? 0, mode: request.mode, duration: request.duration)
             } catch let denial as AIDenial {
                 return finish(denial)
             } catch {
@@ -455,7 +512,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
             if let denial = pendingAbort() { return finish(denial) }
             if let step = request.step {
                 do {
-                    _ = try plane.writeNT(step.params, session: session, duringRunStep: true)
+                    _ = try plane.writeNT(step.params, session: session, duringRunStep: true, generation: generation ?? 0)
                     stepWritten = true
                 } catch let denial as AIDenial {
                     return finish(denial)
@@ -467,12 +524,12 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
             ticks = 0
             nextProgressNanos = enabledNanos + Self.progressIntervalNanos
             phase = .running
-            sample(elapsed: 0)
+            if let denial = sample(elapsed: 0) { return finish(denial) }
             return false
         case .running:
             if let denial = liveness() { return finish(denial) }
             if let input = request.input {
-                do { try plane.applyRunStepInput(input) } catch let denial as AIDenial { return finish(denial) } catch {
+                do { try plane.applyRunStepInput(input, session: session, generation: generation ?? 0) } catch let denial as AIDenial { return finish(denial) } catch {
                     return finish(AIDenial(code: .internalError, reason: "internal_error"))
                 }
             }
@@ -480,7 +537,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
             let now = Self.nowNanos
             let elapsed = Double(now - enabledNanos) / 1_000_000_000
             // 按拍采样而不是按墙钟：节拍有抖动时采到的个数不受影响，t 记实际经过的时间
-            if ticks % request.sampleIntervalTicks == 0 { sample(elapsed: elapsed) }
+            if ticks % request.sampleIntervalTicks == 0, let denial = sample(elapsed: elapsed) { return finish(denial) }
             if now >= nextProgressNanos {
                 nextProgressNanos += Self.progressIntervalNanos
                 emit(["progress": ["elapsedS": .double(AIRunStep.rounded(elapsed)),
@@ -496,7 +553,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
     private func liveness() -> AIDenial? {
         let leaseID = leaseID ?? -1
         let probe = plane.probe(leaseID: leaseID)
-        if let renewal = plane.renewForRunStep(leaseID: leaseID, session: session) {
+        if let renewal = plane.renewForRunStep(leaseID: leaseID, session: session, generation: generation ?? 0) {
             lateRenewals += 1
             return renewal
         }
@@ -512,12 +569,16 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
         return nil
     }
 
-    private func sample(elapsed: TimeInterval) {
+    private func sample(elapsed: TimeInterval) -> AIDenial? {
         let values = plane.latestNTValues(request.topics)
         let probe = plane.probe(leaseID: leaseID ?? -1)
         let axis0 = request.input.flatMap { plane.appliedAxis(slot: $0.slot) }
         series.append(time: elapsed, values: values, batteryVolts: probe.batteryVolts,
                       robotEnabled: probe.robotEnabled, axis0: axis0)
+        guard series.encodedBytesUpperBound <= AIRunStep.maximumEncodedSeriesBytes else {
+            return AIDenial(code: .exceededLimit, reason: "series_budget_exceeded")
+        }
+        return nil
     }
 
     /// 收尾。只允许一个线程走到这里；返回之前控制面已经失能归零，最后一帧已经入队。
@@ -531,7 +592,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
         condition.unlock()
         let elapsed = enabledNanos == 0 ? 0 : Double(Self.nowNanos - enabledNanos) / 1_000_000_000
         // 先失能归零，再组报告：报告里记的是收尾那一刻的样子
-        plane.finishRunStep(session: session, code: failure?.code, reason: failure?.reason ?? "duration_elapsed")
+        plane.finishRunStep(session: session, generation: generation ?? 0, code: failure?.code, reason: failure?.reason ?? "duration_elapsed")
         let outcome = AIRunStepReport.Outcome(request: request, series: series, applied: applied, stepWritten: stepWritten,
                                               ticks: ticks, elapsed: min(elapsed, request.duration), failure: failure,
                                               lateRenewals: lateRenewals)

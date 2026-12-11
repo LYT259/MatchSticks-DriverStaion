@@ -15,6 +15,7 @@ func runAllNT4ClientTests() {
     runTest("nt4ClientHandshakeValidation", nt4ClientHandshakeTests)
     runTest("nt4ClientFrameValidation", nt4ClientFrameTests)
     runTest("nt4ClientWireFormat", nt4ClientWireTests)
+    runTest("nt4ClientFloatArray", nt4ClientFloatArrayTests)
     runTest("nt4ClientRequestLine", nt4ClientRequestLineTests)
     runTest("nt4ClientBinaryBoundary", nt4ClientBinaryBoundaryTests)
     runTest("nt4ClientTargets", nt4ClientTargetTests)
@@ -542,11 +543,11 @@ private func ntServerFrame(_ opcode: UInt8, _ payload: [UInt8] = [], fin: Bool =
     if payload.count < 126 {
         out.append(UInt8(payload.count))
     } else if payload.count <= 0xFFFF {
-        out.append(0x80 | 126)
+        out.append(126)
         out.append(UInt8(payload.count >> 8))
         out.append(UInt8(payload.count & 0xFF))
     } else {
-        out.append(0x80 | 127)
+        out.append(127)
         for shift in stride(from: 56, through: 0, by: -8) {
             out.append(UInt8((UInt64(payload.count) >> UInt64(shift)) & 0xFF))
         }
@@ -934,6 +935,51 @@ func nt4ClientBinaryBoundaryTests() {
     check(ntWait { if case .disconnected = client.state { return true }; return false },
           "the client ends with the server's close, not with a failure")
     check(client.lastFailure == nil, "no hostile payload is recorded as a failure (\(String(describing: client.lastFailure)))")
+}
+
+// MARK: #207：0xCA 是纯 float[]，不能先被 double[] 分支接走
+
+func nt4ClientFloatArrayTests() {
+    let extended16 = [UInt8](ntTextFrame(String(repeating: "x", count: 200)))
+    let extended64 = [UInt8](ntServerFrame(0x2, Array(repeating: 0, count: 70_000)))
+    check(extended16[1] == 126 && extended64[1] == 127,
+          "#231: extended server frames carry their length without setting the MASK bit")
+    guard let fake = try? NTFakeServer() else {
+        check(false, "the float-array fake server starts")
+        return
+    }
+    let release = AITestFlag()
+    fake.acceptOnce { fd in
+        _ = ntAcceptHandshake(fd)
+        let announcements = "[{\"method\":\"announce\",\"params\":{\"name\":\"/Floats\",\"id\":7,\"type\":\"float[]\"}},"
+            + "{\"method\":\"announce\",\"params\":{\"name\":\"/Doubles\",\"id\":8,\"type\":\"double[]\"}}]"
+        SocketCompat.sendData(fd, ntTextFrame(announcements))
+        let floats = MsgPack.pack([Int(7), Int(1), Int(19), [Float(1.25), Float(-2.5)]] as [Any])
+        let doubles = MsgPack.pack([Int(8), Int(2), Int(17), [Double(3.5), Double(-4)]] as [Any])
+        SocketCompat.sendData(fd, ntServerFrame(0x2, [UInt8](floats)))
+        SocketCompat.sendData(fd, ntServerFrame(0x2, [UInt8](doubles)))
+        while !release.isSet { Thread.sleep(forTimeInterval: 0.01) }
+    }
+    var options = NT4Client.Options()
+    options.subscribeOnConnect = [""]
+    let client = NT4Client(options: options)
+    do {
+        try client.connect(host: "127.0.0.1", port: fake.port, policy: .headlessReadOnly)
+    } catch {
+        check(false, "the float-array client connects (\(error))")
+        fake.stop()
+        release.raise()
+        return
+    }
+    check(ntWait { client.get(topic: "/Floats") != nil && client.get(topic: "/Doubles") != nil },
+          "the float32 and float64 arrays arrive")
+    check(client.get(topic: "/Floats")?.value == .floatArray([1.25, -2.5]),
+          "pure 0xCA elements decode as float[] (\(String(describing: client.get(topic: "/Floats")?.value)))")
+    check(client.get(topic: "/Doubles")?.value == .doubleArray([3.5, -4]),
+          "0xCB elements remain a distinct double[]")
+    client.disconnect()
+    release.raise()
+    fake.stop()
 }
 
 // MARK: 客户端发出的字节

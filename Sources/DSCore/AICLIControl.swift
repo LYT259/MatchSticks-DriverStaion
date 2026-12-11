@@ -13,6 +13,59 @@ import Foundation
 // - 自己被杀：会话一断，宿主那边立刻失能归零；
 // - 启动自己的进程没了：同第一条。
 
+private final class AICLIStreamStopMonitor: @unchecked Sendable {
+    private final class State: @unchecked Sendable {
+        let condition = NSCondition()
+        var finished = false
+        var exited = false
+        var reason: String?
+    }
+
+    private let state = State()
+    private let thread: Thread
+
+    init(context: AICLI.Context, client: AIIPCClient) {
+        let state = self.state
+        thread = Thread {
+            defer {
+                state.condition.lock()
+                state.exited = true
+                state.condition.broadcast()
+                state.condition.unlock()
+            }
+            while true {
+                if let reason = AICLI.stopReason(context) {
+                    state.condition.lock()
+                    state.reason = reason
+                    state.condition.unlock()
+                    client.close()
+                    return
+                }
+                state.condition.lock()
+                if !state.finished { _ = state.condition.wait(until: Date(timeIntervalSinceNow: 0.01)) }
+                let done = state.finished
+                state.condition.unlock()
+                if done { return }
+            }
+        }
+        thread.qualityOfService = .userInitiated
+    }
+
+    func start() { thread.start() }
+
+    @discardableResult
+    func finish() -> String? {
+        state.condition.lock()
+        state.finished = true
+        state.condition.broadcast()
+        let deadline = Date(timeIntervalSinceNow: 0.2)
+        while !state.exited, state.condition.wait(until: deadline) {}
+        let stored = state.reason
+        state.condition.unlock()
+        return stored
+    }
+}
+
 extension AICLI {
     // MARK: 参数（解析期就报出来的错）
 
@@ -79,6 +132,31 @@ extension AICLI {
         return values
     }
 
+    private static func stringArrayValues(_ text: String) throws -> [String] {
+        var values: [String] = []
+        var current = ""
+        var escaped = false
+        for character in text {
+            if escaped {
+                guard character == "," || character == "\\" else {
+                    throw Failure(code: .invalidArgument, message: "invalid_value")
+                }
+                current.append(character)
+                escaped = false
+            } else if character == "\\" {
+                escaped = true
+            } else if character == "," {
+                values.append(current)
+                current = ""
+            } else {
+                current.append(character)
+            }
+        }
+        guard !escaped else { throw Failure(code: .invalidArgument, message: "invalid_value") }
+        values.append(current)
+        return values
+    }
+
     /// 命令行文本 → 带类型的 NT4 值。类型不认识是 invalid_type，认识而值对不上是 invalid_value。
     /// 数组用逗号分隔；空串是空数组。字符串数组里没法原样放逗号与反斜杠，用 \, 与 \\ 转义。
     static func ntValue(type: String, text: String) throws -> AIJSON {
@@ -109,6 +187,7 @@ extension AICLI {
         if type.hasSuffix("[]") {
             let element = String(type.dropLast(2))
             if text.isEmpty { return [] }
+            if element == "string" { return .array(try stringArrayValues(text).map(AIJSON.string)) }
             return .array(try text.split(separator: ",", omittingEmptySubsequences: false).map { try scalar(element, String($0)) })
         }
         return try scalar(type, text)
@@ -262,7 +341,14 @@ extension AICLI {
     }
 
     static func commandInputClear(_ invocation: Invocation, _ context: Context, _ out: Emitter) -> Int32 {
-        controlCall("input.clear", invocation, context, out)
+        var params: [String: AIJSON] = [:]
+        if let text = invocation.values["slot"] {
+            guard let slot = Int(text), (0..<AIVirtualInputState.slotCount).contains(slot) else {
+                return out.fail(Failure(code: .invalidArgument, message: "invalid_slot"))
+            }
+            params["slot"] = .int(Int64(slot))
+        }
+        return controlCall("input.clear", params: .object(params), invocation, context, out)
     }
 
     static func commandControlCall(_ method: String, _ invocation: Invocation, _ context: Context, _ out: Emitter) -> Int32 {
@@ -601,22 +687,26 @@ extension AICLI {
         case .success(let opened): client = opened
         case .failure(let failure): return out.fail(failure)
         }
-        defer { client.close() }
-        var stop: String?
+        let monitor = AICLIStreamStopMonitor(context: context, client: client)
+        monitor.start()
+        defer { monitor.finish(); client.close() }
         do {
             try client.stream("run.step", params: params) { result, final in
-                if let reason = stopReason(context) {
-                    stop = reason
-                    client.close()
-                    return
-                }
                 out.emit(["ok": true, "final": .bool(final), "result": result])
+            }
+            if let reason = monitor.finish() ?? stopReason(context) {
+                return out.fail(Failure(code: .abortedByHuman, message: reason))
             }
             return 0
         } catch let failure as AIIPCClient.Failure {
-            if let stop { return out.fail(Failure(code: .abortedByHuman, message: stop)) }
+            if let reason = monitor.finish() ?? stopReason(context) {
+                return out.fail(Failure(code: .abortedByHuman, message: reason))
+            }
             return out.fail(hostFailure(failure))
         } catch {
+            if let reason = monitor.finish() ?? stopReason(context) {
+                return out.fail(Failure(code: .abortedByHuman, message: reason))
+            }
             return out.fail(Failure(code: .internalError, message: "internal_error"))
         }
     }

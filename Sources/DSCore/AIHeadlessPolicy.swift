@@ -262,7 +262,7 @@ public enum AIPolicyFile {
             var parsed: [String] = []
             for item in items {
                 // 空串在白名单里等于「不限主题」，是放宽；明写一个空串多半是笔误，按写错处理
-                guard let text = item.stringValue, !text.trimmingCharacters(in: .whitespaces).isEmpty else {
+                guard let text = item.stringValue, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw Defect.invalid(key)
                 }
                 parsed.append(text)
