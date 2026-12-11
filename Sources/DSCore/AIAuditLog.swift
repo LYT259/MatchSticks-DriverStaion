@@ -119,19 +119,24 @@ public enum AISafePath {
     /// 输入路径自己带 .. 时照系统打开这条路径的走法（#181）。macOS 与 Linux 先解析链接，再从链接指向的位置退一级。
     /// Windows 反过来，先按写法消掉 ..，再处理链接，开头那一步按写法抵消就是它的真实落点。
     public static func canonicalURL(_ url: URL) -> URL {
-        canonicalURL(url, linksFollowed: 0)
+        resolvedCanonicalURL(url) ?? url.standardizedFileURL
     }
 
-    /// 链接套链接的层数上限，取 POSIX 的 MAXSYMLINKS
-    private static let maximumLinksFollowed = 40
+    /// 覆盖 Windows NTFS 的 64 层；同一次解析的所有分支共用这一份预算。
+    private static let maximumLinksFollowed = 64
 
-    private static func canonicalURL(_ url: URL, linksFollowed: Int) -> URL {
+    private static func resolvedCanonicalURL(_ url: URL) -> URL? {
+        var linksFollowed = 0
+        return canonicalURL(url, linksFollowed: &linksFollowed)
+    }
+
+    private static func canonicalURL(_ url: URL, linksFollowed: inout Int) -> URL? {
         guard url.isFileURL, !url.path.isEmpty else { return url.standardizedFileURL }
         #if os(Windows)
-        return resolvingLinks(in: url, linksFollowed: linksFollowed)
+        return resolvingLinks(in: url, linksFollowed: &linksFollowed)
         #else
-        return foldingParentReferences(in: url, linksFollowed: linksFollowed)
-            ?? resolvingLinks(in: url, linksFollowed: linksFollowed)
+        return foldingParentReferences(in: url, linksFollowed: &linksFollowed)
+            ?? resolvingLinks(in: url, linksFollowed: &linksFollowed)
         #endif
     }
 
@@ -141,7 +146,7 @@ public enum AISafePath {
     /// 不能先按写法把 .. 抵消：抵消之后链接已经不在路径里，解析不到它指向的位置。链接指向根目录之外、.. 后面的叶子
     /// 还不存在时，根外的位置会被算回根内（#181）。叶子存在时 Foundation 会先解析链接，所以只有这一半是错的。
     /// 「到上一级为止」直接取原路径写法的前一段，它本身就是一条能打开的路径。
-    private static func foldingParentReferences(in url: URL, linksFollowed: Int) -> URL? {
+    private static func foldingParentReferences(in url: URL, linksFollowed: inout Int) -> URL? {
         let path = url.path
         // 遇到第一个 .. 之后，走到这里的位置放在这里，后面的每一级都接在它上面
         var location: URL?
@@ -157,19 +162,21 @@ public enum AISafePath {
             // 第一个 .. 之前，原路径的写法里没有 ..
             let base = location ?? URL(fileURLWithPath: String(path[..<start]), isDirectory: true)
             if name == ".." {
-                location = resolvingLinks(in: base, linksFollowed: linksFollowed).deletingLastPathComponent()
+                guard let resolved = resolvingLinks(in: base, linksFollowed: &linksFollowed) else { return nil }
+                location = resolved.deletingLastPathComponent()
             } else {
                 location = base.appendingPathComponent(String(name))
             }
         }
-        return location.map { resolvingLinks(in: $0, linksFollowed: linksFollowed) }
+        guard let location else { return nil }
+        return resolvingLinks(in: location, linksFollowed: &linksFollowed)
     }
     #endif
 
     /// 整条路径存在就交给 Foundation；不存在就找到离它最近的、打得开的那一级祖先，把那一级解析掉，余下的部分原样接回去。
     /// macOS 与 Linux 上进来时路径里已经没有 ..；Windows 上 .. 在第一行按写法抵消，那正是系统打开路径时的走法
     /// （实测 Windows 11：root\escape\..\x 打开的是 root\x，escape 是指向别处的目录链接）。
-    private static func resolvingLinks(in url: URL, linksFollowed: Int) -> URL {
+    private static func resolvingLinks(in url: URL, linksFollowed: inout Int) -> URL? {
         let manager = FileManager.default
         let standardized = url.standardizedFileURL
         var ancestor = standardized
@@ -186,10 +193,11 @@ public enum AISafePath {
             // 这一级打得开：交给 Foundation 解析（符号链接、Windows 的短名和末尾带点的写法都归它管），余下的原样接回去
             return ancestor.resolvingSymlinksInPath().standardizedFileURL.appending(remainder)
         }
-        // 悬空链接：目标还不存在，Foundation 不解析它。按读到的目标接上去，再从头解析
+        // 悬空链接读不出目标，或者整条解析已经用完共享预算，都不能按原路径放行。
         guard linksFollowed < maximumLinksFollowed, let target = try? manager.destinationOfSymbolicLink(atPath: ancestor.path) else {
-            return standardized
+            return nil
         }
+        linksFollowed += 1
         let spliced: URL
         if isAbsolutePath(target) {
             spliced = URL(fileURLWithPath: target)
@@ -202,7 +210,7 @@ public enum AISafePath {
         }
         // 目标串里的 .. 留给下一轮：macOS 与 Linux 上由逐级解析从链接指向的位置往上退（#189），
         // 先做标准化会把它按写法抵消。Windows 上下一轮进来先按写法抵消，和系统打开路径时的走法一致。
-        return canonicalURL(remainder.reduce(spliced) { $0.appendingPathComponent($1) }, linksFollowed: linksFollowed + 1)
+        return canonicalURL(remainder.reduce(spliced) { $0.appendingPathComponent($1) }, linksFollowed: &linksFollowed)
     }
 
     /// 以 / 开头（Windows 上还可以是反斜杠或盘符）的才算绝对路径，其余都是相对于链接所在目录的。规则同 AILogExport。
@@ -231,8 +239,9 @@ public enum AISafePath {
 
     /// 解析符号链接之后，url 必须严格位于 root 之内（相等不算）。Windows 上不分大小写。
     public static func contained(_ url: URL, within root: URL) -> Bool {
-        var child = canonicalURL(url).path
-        var parent = canonicalURL(root).path
+        guard let resolvedChild = resolvedCanonicalURL(url), let resolvedRoot = resolvedCanonicalURL(root) else { return false }
+        var child = resolvedChild.path
+        var parent = resolvedRoot.path
         while parent.count > 1, parent.hasSuffix("/") || parent.hasSuffix("\\") { parent.removeLast() }
         while child.count > 1, child.hasSuffix("/") || child.hasSuffix("\\") { child.removeLast() }
         #if os(Windows)
@@ -252,7 +261,7 @@ private extension URL {
     }
 }
 
-/// JSONL 审计日志。线程安全；写入失败不抛出，记在 lastWriteFailure 里，不打断调用方的控制流。
+/// JSONL 审计日志。线程安全；写入失败不抛出，记在 lastWriteFailure 里，由控制宿主据此立即 fail-closed。
 public final class AIAuditLog: @unchecked Sendable {
     public static let fileName = "ai-audit.jsonl"
     public static let rotatedFileName = "ai-audit.1.jsonl"
@@ -303,8 +312,19 @@ public final class AIAuditLog: @unchecked Sendable {
 
     /// 规范化之后的目录。
     public let directory: URL
-    /// 最近一次写入失败的原因。
-    public private(set) var lastWriteFailure: Failure?
+    private var writeFailure: Failure?
+    /// 最近一次写入失败的原因；读取与写入共用同一把锁。
+    public var lastWriteFailure: Failure? {
+        lock.lock()
+        defer { lock.unlock() }
+        return writeFailure
+    }
+    /// 当前句柄可写且从未留下未处理的写盘 / 轮转失败。
+    public var isWriteHealthy: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return handle != nil && writeFailure == nil
+    }
 
     private let options: Options
     private let clock: () -> Date
@@ -456,13 +476,13 @@ public final class AIAuditLog: @unchecked Sendable {
                 try rotateLocked()
             } catch let failure as Failure {
                 // 轮转没成功就继续写当前文件：宁可超出上限，不丢审计
-                lastWriteFailure = failure
+                writeFailure = failure
             } catch {
-                lastWriteFailure = .cannotWrite("rotation_failed")
+                writeFailure = .cannotWrite("rotation_failed")
             }
         }
         guard let handle else {
-            lastWriteFailure = .cannotOpen(fileURL.path)
+            writeFailure = .cannotOpen(fileURL.path)
             return false
         }
         do {
@@ -470,7 +490,7 @@ public final class AIAuditLog: @unchecked Sendable {
             currentBytes += Int64(line.count)
             return true
         } catch {
-            lastWriteFailure = .cannotWrite(fileURL.path)
+            writeFailure = .cannotWrite(fileURL.path)
             return false
         }
     }

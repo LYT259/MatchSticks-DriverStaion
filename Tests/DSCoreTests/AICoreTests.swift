@@ -1046,6 +1046,26 @@ private func aiIsSymlinkRejection(_ error: Error?) -> Bool {
     return false
 }
 
+private final class AIPathProbeBox: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var stored: (contained: Bool, elapsed: TimeInterval)?
+
+    func finish(contained: Bool, elapsed: TimeInterval) {
+        condition.lock()
+        stored = (contained, elapsed)
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func wait(timeout: TimeInterval) -> (contained: Bool, elapsed: TimeInterval)? {
+        condition.lock()
+        defer { condition.unlock() }
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        while stored == nil, condition.wait(until: deadline) {}
+        return stored
+    }
+}
+
 /// contained 按解析符号链接之后的位置判断，子路径还不存在时也一样（#167）。
 /// 根目录和子路径的写法可以不同：一边经由指向根目录的链接来写，另一边按真实位置写。
 /// Foundation 的 resolvingSymlinksInPath 只认整条都存在的路径，不存在的子路径以前一个链接也不解析：
@@ -1284,6 +1304,50 @@ func aiSafePathTests() {
         }
     } else {
         check(true, "the links for the relative dangling-link case cannot be created on this platform; those checks are skipped")
+    }
+
+    // #204：目标里的 .. 让同一层解析分出两条递归。结果必须在有界时间内返回，而且不能按未解析的原路径放行。
+    let bomb = real.appendingPathComponent("bomb")
+    try? manager.createSymbolicLink(atPath: bomb.path, withDestinationPath: "bomb/../bomb")
+    if AISafePath.isSymbolicLink(bomb) {
+        let probe = AIPathProbeBox()
+        Thread.detachNewThread {
+            let started = DispatchTime.now().uptimeNanoseconds
+            let contained = AISafePath.contained(bomb, within: real)
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000_000
+            probe.finish(contained: contained, elapsed: elapsed)
+        }
+        if let outcome = probe.wait(timeout: 0.5) {
+            check(!outcome.contained && outcome.elapsed < 0.5,
+                  "a self-referential dangling link fails closed in milliseconds (\(outcome.elapsed)s, contained=\(outcome.contained))")
+        } else {
+            check(false, "a self-referential dangling link returns within 500 ms")
+        }
+    } else {
+        check(true, "a self-referential symbolic link cannot be created on this platform; its bounded-return check is skipped")
+    }
+
+    // 64 层仍按真实目标判断；第 65 层严格拒绝，不能落到原路径后误判为根内。
+    let chain = real.appendingPathComponent("chain", isDirectory: true)
+    aiMakeDirectory(chain)
+    var chainMade = true
+    for index in 0...64 {
+        let target = index == 64 ? "missing.txt" : String(format: "link%02d", index + 1)
+        let link = chain.appendingPathComponent(String(format: "link%02d", index))
+        do {
+            try manager.createSymbolicLink(atPath: link.path, withDestinationPath: target)
+        } catch {
+            chainMade = false
+            break
+        }
+    }
+    if chainMade {
+        check(AISafePath.contained(chain.appendingPathComponent("link01"), within: chain),
+              "a 64-link chain to a missing file inside the root remains contained")
+        check(!AISafePath.contained(chain.appendingPathComponent("link00"), within: chain),
+              "a 65-link chain fails closed instead of escaping or hanging")
+    } else {
+        check(true, "a 65-link chain cannot be created on this platform; its depth checks are skipped")
     }
 
     #if os(Windows)

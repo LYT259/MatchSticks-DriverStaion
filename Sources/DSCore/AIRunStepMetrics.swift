@@ -15,6 +15,8 @@ public enum AIRunStep {
     public static let maximumPresetWrites = 32
     /// 一条序列里数值个数的上限：最后一帧要装下整条序列，而单行有 1 MiB 上限。
     public static let maximumSeriesValues = 30_000
+    /// 给 IPC 信封、序号与错误字段留出余量；采样序列始终严格低于 1 MiB 行上限。
+    public static let maximumEncodedSeriesBytes = AIIPC.defaultMaximumLineBytes - 4_096
     /// 采样间隔：1 到 50 拍（20ms 到 1s），必须是整拍。
     public static let sampleIntervalRange = 1...50
     /// 预置写入之后、使能之前留给参数生效、留给上一次的运动停下的等待：0 到 100 拍（2s），缺省 50 拍。
@@ -48,11 +50,14 @@ public struct AISampleSeries: Sendable {
     public private(set) var batteryVolts: [AIJSON] = []
     public private(set) var robotEnabled: [AIJSON] = []
     public private(set) var axis0: [AIJSON] = []
+    /// 当前序列 JSON 的保守字节上界，采样时不用反复编码整条历史。
+    public private(set) var encodedBytesUpperBound = 0
 
     public init(topics: [String], sampleIntervalTicks: Int) {
         self.topics = topics
         self.sampleIntervalTicks = sampleIntervalTicks
         topicValues = Array(repeating: [], count: topics.count)
+        encodedBytesUpperBound = AIJSON.encodeToString(json()).utf8.count
     }
 
     public var sampleCount: Int { times.count }
@@ -62,6 +67,7 @@ public struct AISampleSeries: Sendable {
     /// 追加一行。values 与 topics 一一对应，取不到的给 .null。
     public mutating func append(time: Double, values: [AIJSON], batteryVolts voltage: Double?,
                                 robotEnabled enabled: Bool, axis0 axis: Double?) {
+        let rowIndex = times.count
         times.append(AIRunStep.rounded(time))
         for index in topics.indices {
             topicValues[index].append(index < values.count ? values[index] : .null)
@@ -69,6 +75,9 @@ public struct AISampleSeries: Sendable {
         batteryVolts.append(voltage.map { .double(AIRunStep.rounded($0)) } ?? .null)
         robotEnabled.append(.bool(enabled))
         axis0.append(axis.map { .double(AIRunStep.rounded($0)) } ?? .null)
+        var row: [AIJSON] = [.double(times[rowIndex]), batteryVolts[rowIndex], robotEnabled[rowIndex], axis0[rowIndex]]
+        for index in topics.indices { row.append(topicValues[index][rowIndex]) }
+        encodedBytesUpperBound += row.reduce(0) { $0 + AIJSON.encodeToString($1).utf8.count + 1 }
     }
 
     /// 某一列的数值视图：.double 与 .int 算数，其余（含 .null）是 nil。

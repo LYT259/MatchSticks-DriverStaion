@@ -205,6 +205,18 @@ public final class AIInputArbitrator: @unchecked Sendable {
         return hadValues
     }
 
+    /// 清零一个槽位。安全清理不经过输入注入的策略与人工打断判定。
+    @discardableResult
+    public func clear(slot: Int) -> Bool {
+        guard (0..<AIVirtualInputState.slotCount).contains(slot) else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        let hadValue = stored[slot] != nil
+        stored[slot] = nil
+        expiresAt[slot] = nil
+        return hadValue
+    }
+
     /// 宿主报告一个人工事件。
     ///
     /// - active 为真：记下这个事件，并立即归零全部 AI 虚拟输入。

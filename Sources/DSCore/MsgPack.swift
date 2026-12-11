@@ -75,9 +75,9 @@ public enum MsgPack {
     static func packInt(_ out: inout [UInt8], _ v: Int64) {
         if v >= 0 { packUint(&out, UInt64(v)) }
         else if v >= -32 { out.append(UInt8(0xE0 | UInt64(v & 0x1F))) }
-        else if v >= -128 { out.append(0xD0); out.append(UInt8(UInt64(v) & 0xFF)) }
-        else if v >= -32768 { out.append(0xD1); appendBE16(&out, UInt16(UInt64(v) & 0xFFFF)) }
-        else if v >= -2_147_483_648 { out.append(0xD2); appendBE32(&out, UInt32(UInt64(v) & 0xFFFFFFFF)) }
+        else if v >= -128 { out.append(0xD0); out.append(UInt8(UInt64(bitPattern: v) & 0xFF)) }
+        else if v >= -32768 { out.append(0xD1); appendBE16(&out, UInt16(UInt64(bitPattern: v) & 0xFFFF)) }
+        else if v >= -2_147_483_648 { out.append(0xD2); appendBE32(&out, UInt32(UInt64(bitPattern: v) & 0xFFFFFFFF)) }
         else { out.append(0xD3); appendBE64(&out, UInt64(bitPattern: v)) }
     }
 

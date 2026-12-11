@@ -140,6 +140,8 @@ func aiPhase2CLIParsingTests() {
     }
     // 不认识的选项不猜
     for (arguments, message) in [(["enable", "--duration", "1", "--for", "5"], "unknown_option_--for"),
+                                 (["status", "--set", "/X=double:1"], "unknown_option_--set"),
+                                 (["disable", "--sample", "/X"], "unknown_option_--sample"),
                                  (["run-step", "--duration", "1", "--duration", "2"], "option_--duration_repeated"),
                                  (["sim", "start", "--seed", "1", "--seed", "2"], "option_--seed_repeated")] as [([String], String)] {
         let run = AICLIRun(arguments, environment: empty)
