@@ -167,6 +167,16 @@ impl WatcherLedger {
         let mut state = self.shared.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // 账本按 32 个线程设计；序号更大的折叠到低位，只影响「是哪一条」，不影响「有线程退出」这个事实
         state.exited |= 1u32 << (index & 31);
+        self.publish_unavailable_locked(&mut state)
+    }
+
+    /// 启动期已经知道覆盖不完整时也走同一标志，避免之后 watcher 退出再报一次。
+    pub fn publish_unavailable(&self) -> bool {
+        let mut state = self.shared.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.publish_unavailable_locked(&mut state)
+    }
+
+    fn publish_unavailable_locked(&self, state: &mut LedgerState) -> bool {
         if state.unavailable_reported {
             return false;
         }
@@ -527,7 +537,7 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{Login1SessionChanges, MonitorSink, Sink, Lifecycle, LifecycleMonitor, LOGIN1_SESSION_PROPERTIES_RULE};
+    use super::{Login1SessionChanges, MonitorSink, Sink, Lifecycle, LOGIN1_SESSION_PROPERTIES_RULE};
     use std::collections::HashMap;
     use std::future::poll_fn;
     use std::pin::Pin;
@@ -547,6 +557,11 @@ mod platform {
             .name("ds-lifecycle".into())
             .spawn(move || {
                 let ledger = super::WatcherLedger::new(monitor.clone());
+                // 先确认 logind 信号源存在；缺失时不创建四条 watcher，也不让协调线程陪它们永久等待。
+                if !zbus::block_on(login1_is_on_the_bus()) {
+                    ledger.publish_unavailable();
+                    return;
+                }
                 let mut watchers = Vec::new();
                 for (index, (bus, rule, handler)) in [
                     (Bus::System, "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'", handle_prepare_for_sleep as Handler),
@@ -559,11 +574,9 @@ mod platform {
                         Err(error) => eprintln!("lifecycle watcher {rule}: {error}"),
                     }
                 }
-                // 任一条规则没订阅上，对应的边界就没人报；系统总线上没有 logind 的主人，睡眠 / 锁屏 / 切换用户同样没有
-                // 信号源。两种都按不可用上报，不假装覆盖完整
-                let logind_on_bus = zbus::block_on(login1_is_on_the_bus());
-                if watchers.len() < 4 || !logind_on_bus {
-                    monitor(LifecycleMonitor::UNAVAILABLE);
+                // 任一条规则没订阅上，对应的边界就没人报；不可用统一经账本去重。
+                if watchers.len() < 4 {
+                    ledger.publish_unavailable();
                 } else {
                     // 已有线程抢先退出时它自己已经报过不可用，这一步就不会再把监视器说成可用
                     ledger.publish_active();

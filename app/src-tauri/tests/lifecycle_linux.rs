@@ -183,9 +183,34 @@ mod linux {
         }
     }
 
-    /// 系统总线上没有 logind 的主人：监视器必须报不可用，之后也不能翻成可用（#185）。
+    fn lifecycle_threads() -> Vec<String> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir("/proc/self/task").expect("read /proc/self/task") {
+            let entry = entry.expect("read lifecycle thread entry");
+            if let Ok(name) = std::fs::read_to_string(entry.path().join("comm")) {
+                let name = name.trim().to_string();
+                if name.starts_with("ds-lifecycle") {
+                    names.push(name);
+                }
+            }
+        }
+        names.sort();
+        names
+    }
+
+    fn wait_for_lifecycle_threads_exit() -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut names = lifecycle_threads();
+        while !names.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            names = lifecycle_threads();
+        }
+        names
+    }
+
+    /// 系统总线上没有 logind 的主人：只报一次不可用，而且协调线程在返回前不留下 watcher（#185 / #210）。
     /// 四条规则照样订阅得上——AddMatch 不要求规则里的知名名有主人——但睡眠 / 锁屏 / 切换用户没有任何信号源。
-    /// 以前只看四条订阅成不成功，这时照样上报「可用」。
+    /// 旧实现先留下四条 watcher，再绕过账本直报不可用；关闭总线时 watcher 退出会再报一次。
     pub fn run_without_logind() -> ExitCode {
         let (bus, address) = match private_bus_or_exit(" (--without-logind)") {
             Ok(pair) => pair,
@@ -205,7 +230,6 @@ mod linux {
             Arc::new(move |state: i32| states.lock().expect("monitor states").push(state))
         };
         lifecycle::install_with(sink, monitor);
-        // 四条订阅各在自己的线程上连总线，都起来之后监视器才报第一个状态；报过之后留一小段时间，看它会不会再翻成「可用」
         let deadline = Instant::now() + Duration::from_secs(12);
         while monitor_states.lock().expect("monitor states").is_empty() {
             if Instant::now() >= deadline {
@@ -214,11 +238,18 @@ mod linux {
             std::thread::sleep(Duration::from_millis(20));
         }
         std::thread::sleep(SILENCE);
-        let states = monitor_states.lock().expect("monitor states").clone();
-        let ok = states == vec![LifecycleMonitor::UNAVAILABLE];
-        println!("  {} 系统总线上没有 org.freedesktop.login1 的主人：监视器上报不可用，之后也不翻成可用（实际上报序列 {states:?}，0 = 可用、1 = 不可用）",
-                 if ok { "PASS" } else { "FAIL" });
+        let states_before = monitor_states.lock().expect("monitor states").clone();
+        let threads_before = wait_for_lifecycle_threads_exit();
         drop(bus);
+        let threads_after = wait_for_lifecycle_threads_exit();
+        std::thread::sleep(SILENCE);
+        let states_after = monitor_states.lock().expect("monitor states").clone();
+        let ok = states_before == vec![LifecycleMonitor::UNAVAILABLE]
+            && states_after == vec![LifecycleMonitor::UNAVAILABLE]
+            && threads_before.is_empty()
+            && threads_after.is_empty();
+        println!("  {} 无 logind：一次性 UNAVAILABLE，协调线程与 watcher 均退出（总线关闭前状态 {states_before:?}、线程 {threads_before:?}；关闭后状态 {states_after:?}、线程 {threads_after:?}）",
+                 if ok { "PASS" } else { "FAIL" });
         if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
     }
 

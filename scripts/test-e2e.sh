@@ -31,8 +31,10 @@
 #
 # 用法：bash scripts/test-e2e.sh
 # 可调：MATCHSTICKS_DRIVER_STAION_E2E_HZ_FLOOR（默认 40——本机控制环 50Hz；慢机器场景用 8）
+#      MATCHSTICKS_DS_TEST_PORT_WAIT（共享测试锁冲突时的等待秒数，默认 0；锁覆盖预检到清理结束）
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/port-lock.sh
 # 本机完整 Xcode：未设时按 test-update.sh / build-app.sh 同一顺序探测（有 Xcode-beta 用 beta，否则 /Applications/Xcode.app），
 # 都没有就明确失败。之前写死 Xcode-beta 路径，本机无该目录时 xcrun 直接报错退出。
 if [ -z "${DEVELOPER_DIR:-}" ]; then
@@ -120,6 +122,7 @@ cleanup() {
             "$TMP_BASE"/matchsticks-driver-staion-packaged-e2e.*) rm -rf -- "$WORK" ;;
         esac
     fi
+    matchsticks_test_port_lock_release
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -140,6 +143,7 @@ require_no_existing_processes() {
         fail "检测到已在运行的 MatchSticksDriverStaion/MatchSticksDriverStation/MatchSticksDS/GHDS/模拟器进程：${report}。本测试不会强杀，请先退出后再跑。"
     fi
 }
+matchsticks_test_port_lock_acquire "test-e2e.sh"
 require_no_existing_processes
 
 # 屏幕规则（AGENTS.md「工作流」）：会弹窗的测试默认只在本机内建屏上做；MacBook 合盖、

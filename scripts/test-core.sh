@@ -24,11 +24,12 @@
 # 环境：
 #   DEVELOPER_DIR                  macOS 上完整 Xcode 的路径（未设时默认 /Applications/Xcode.app）
 #   MATCHSTICKS_DS_TEST_PORT_WAIT  DSClient 固定绑定 UDP 1150（协议要求），控制口默认 1110、TCP 1740；
-#                                  被其他实例占用时最多等待的秒数（默认 0 = 占用即失败并提示占用者）。
-#                                  本机并行跑多份 DSCoreTests 必须串行；不得抢占他人端口。
+#                                  机器级锁或端口被其他实例占用时最多等待的秒数（默认 0 = 冲突即失败并提示）。
+#                                  锁覆盖预检、构建、运行到退出；不得抢占他人端口。
 #   端口预检：macOS 用 lsof，Linux 用 ss，Windows（Git Bash 无 lsof/ss）用 netstat -ano。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/port-lock.sh
 
 # Windows `netstat -ano` 过滤：UDP 行没有 State 列，只看本地端口 1150/1110；TCP 只认 1740 的 LISTENING
 netstat_filter() {
@@ -67,6 +68,11 @@ PLATFORM="$(platform_name)"
 if [ -z "${DEVELOPER_DIR:-}" ] && [ "$PLATFORM" = "macOS" ] && [ -d /Applications/Xcode.app ]; then
   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
+
+# 从预检到构建、测试结束全程串行；信号与异常退出由 EXIT trap 释放。
+trap matchsticks_test_port_lock_release EXIT
+trap 'exit 130' INT TERM
+matchsticks_test_port_lock_acquire "test-core.sh"
 
 # 固定端口预检：DSClient 的 UDP 应答口 1150 是协议要求（roboRIO 2.0 固定回 1150），无法隔离；
 # 同机另一份 DSCoreTests 或残留的 MatchSticksDS 进程会让应答被抢走，表现为大面积「0 应答」假失败。

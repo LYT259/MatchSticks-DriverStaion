@@ -32,9 +32,12 @@
 # SUDefaultsDomain（Sparkle 偏好也落测试 suite），随后重新 ad-hoc 签名；beta 渠道 leg 使用
 # 第二个独立 suite（预写 updateChannel=beta）；正式域 org.ghfrc.driverstation 做全量 UserDefaults
 # 键级前后比较（不只 4 个键；仅 AppKit 的 NSWindow Frame main/mini 允许变化并单独报告）。
+# 固定端口测试共享机器级锁：进程/端口预检前获取，全部 leg 与清理结束后释放；
+# MATCHSTICKS_DS_TEST_PORT_WAIT 控制等待秒数。
 # 构建三个版本（9.9.8 / 9.9.9 / 9.9.10）比旧版多一次 build-app.sh。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/port-lock.sh
 # 本机完整 Xcode（CLAUDE.md 工具链钉死；Xcode-beta 已不存在时回退 /Applications/Xcode.app，与 test-ui.sh 一致）
 if [ -z "${DEVELOPER_DIR:-}" ]; then
   if [ -d /Applications/Xcode-beta.app ]; then
@@ -178,6 +181,7 @@ cleanup() {
             "$TMP_BASE"/matchsticks-driver-staion-update-e2e.*) rm -rf -- "$WORK" ;;
         esac
     fi
+    matchsticks_test_port_lock_release
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -195,6 +199,7 @@ require_no_existing_processes() {
         fail "检测到已在运行的 GHDS/MatchSticksDriverStaion/模拟器进程：${report}。本测试不会强杀，请先退出后再跑。"
     fi
 }
+matchsticks_test_port_lock_acquire "test-update.sh"
 require_no_existing_processes
 
 WORK="$(mktemp -d "$TMP_BASE/matchsticks-driver-staion-update-e2e.XXXXXX")"
