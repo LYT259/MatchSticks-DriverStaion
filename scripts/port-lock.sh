@@ -42,13 +42,23 @@ matchsticks_test_port_lock_reap() { # $1=锁目录 $2=观察到的 PID $3=观察
 
 matchsticks_test_port_lock_acquire() { # $1=调用方名；$2=测试用锁目录（生产调用省略）
     local caller="${1:-test}" lock_dir="${2:-/tmp/matchsticks-driver-staion-fixed-ports.lock}"
-    local wait_seconds="${MATCHSTICKS_DS_TEST_PORT_WAIT:-0}" started empty_since=-1
+    local wait_seconds="${MATCHSTICKS_DS_TEST_PORT_WAIT:-0}" started empty_since=-1 reaping_since=-1
     local token="$$.$RANDOM.$RANDOM" observed_pid observed_token
     case "$wait_seconds" in
         ''|*[!0-9]*) echo "固定端口锁：MATCHSTICKS_DS_TEST_PORT_WAIT 必须是非负整数秒数" >&2; return 3 ;;
     esac
     started=$SECONDS
     while true; do
+        # 回收者也必须可失败：reaping 只应是瞬时目录，遗留超过两秒就允许其他等待者协助清掉。
+        if [ -d "$lock_dir/reaping" ]; then
+            [ "$reaping_since" -ge 0 ] || reaping_since=$SECONDS
+            if [ $((SECONDS - reaping_since)) -ge 2 ]; then
+                rmdir "$lock_dir/reaping" 2>/dev/null || true
+                reaping_since=$SECONDS
+            fi
+        else
+            reaping_since=-1
+        fi
         if mkdir "$lock_dir" 2>/dev/null; then
             if printf '%s %s\n' "$$" "$token" > "$lock_dir/owner"; then
                 MATCHSTICKS_TEST_PORT_LOCK_HELD_DIR="$lock_dir"

@@ -118,6 +118,18 @@ touch "$WORK/F.release"
 wait_until 5 test ! -d "$LOCK_A" || fail "F 退出后锁未释放"
 pass "TERM 自动释放，KILL 留下的 stale 锁可回收"
 
+echo "== 回收者异常退出留下的 reaping 目录 =="
+LOCK_REAPING="$WORK/reaping.lock"
+mkdir -p "$LOCK_REAPING/reaping"
+printf '99999999 abandoned\n' > "$LOCK_REAPING/owner"
+LOG_REAPING="$WORK/reaping.log"
+: > "$LOG_REAPING"
+start_fixture RECOVER "$LOCK_REAPING" "$LOG_REAPING" 5
+wait_until 10 has_line_count "$LOG_REAPING" 1 || fail "stale reaping 目录导致锁无法接管"
+touch "$WORK/RECOVER.release"
+wait_until 5 test ! -d "$LOCK_REAPING" || fail "RECOVER 退出后锁未释放"
+pass "回收者异常退出留下的 reaping 目录不会卡住后续实例"
+
 echo "== 初始化残留与超时 =="
 LOCK_EMPTY="$WORK/empty.lock"
 mkdir "$LOCK_EMPTY"
