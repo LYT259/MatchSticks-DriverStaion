@@ -2600,6 +2600,17 @@ struct JoystickSlot: Identifiable {
         d.isXbox = isXbox
         d.type = isXbox ? 1 : 20 // XInput Gamepad / HID Joystick
         d.name = String(name.prefix(60))
+        d.axisTypes = axes.indices.map { index in
+            let usage = index < axisUsages.count ? axisUsages[index] : 0
+            switch usage {
+            case 0x30, 0x33: return 0 // X / Rx
+            case 0x31, 0x34: return 1 // Y / Ry
+            case 0x32: return 2       // Z
+            case 0x35: return 3       // Rz / Twist
+            case 0x36, 0x37: return 4 // Slider / Dial / Throttle
+            default: return 0
+            }
+        }
         d.buttonCount = buttonCount
         d.povCount = povs.count
         return d

@@ -111,7 +111,7 @@ robot → DS：
 - [ ] 控制包/应答包逐字节抓包比对（协议年份 2025/2026 变体是否存在字段漂移）
 - [ ] 0x0C 手柄 tag：多手柄时确为「每手柄一 tag」还是单 tag 多条目（两实现兼容性以真机为准）
 - [ ] 0x0F/0x10 首连触发条件：requestDate=1 的确切时机与 DS 重发策略（软件已拆分 pending/sent，实际 UDP 发出后才记已发送，首连、断线重连与切目标均有回归；机器人收到后是否清除 requestDate 及真实重发策略仍待 #222 真机复验）
-- [ ] TCP keepalive 频率与描述符重发时序（2026-12-09 roboRIO 2.0 实测 DS 侧 keepalive 约 3.6/s、干净重组 RIO→DS 仅见 `0x0B`/`0x0C` 未见 `0x0A` 版本帧；TCP `0x02` 描述符未填 `axisTypes` 跟踪于 #224）
+- [ ] TCP keepalive 频率与描述符重发时序（2026-12-09 roboRIO 2.0 实测 DS 侧 keepalive 约 3.6/s、干净重组 RIO→DS 仅见 `0x0B`/`0x0C` 未见 `0x0A` 版本帧；`0x02` 描述符已由 `DSModel` 填充 `axisTypes`，六轴 TCP/UDP 数量一致性有回归，实体手柄与真实重发时序仍待 #224 复验）
 - [ ] PDP 0x08 布局（当前跳过）；Disk 0x04 在 roboRIO 1.0/2.0 实物中的 8 字节 payload 最终语义确认
 - [ ] FMS 1115 路径（季外赛 Cheesy Arena 扩展时核对）
 - [ ] roboRIO 1.0 与 2.0 在同一实现下行为一致性（2026-12-09 已核实两代失能态 UDP 遥测格式与轮转节奏一致；使能/急停/版本帧及 roboRIO 1.0 后台 50Hz 复测仍待完成）
