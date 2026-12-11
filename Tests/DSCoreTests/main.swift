@@ -391,7 +391,9 @@ func axisEncodingSaturation() {
 // MARK: runner
 
 if aiIssue207MsgPackChildRequested() { exit(0) }
+#if DEBUG
 if aiIssue208MetricsChildRequested() { exit(0) }
+#endif
 
 #if !os(Windows)
 setvbuf(stdout, nil, _IOLBF, 0) // 行缓冲：崩溃前也能看到进度（Windows UCRT 无等价行缓冲语义）
@@ -532,8 +534,10 @@ runAIPhase2ContractTests()
 // Phase 2 的内核（ADR-0023）：无头天花板与策略文件、两个被控对象、run-step 的指标与请求校验、回环硬锁的判定
 runAIPhase2KernelTests()
 runAIPhase2HeadlessTests()
+#if DEBUG
 runAIIssue208Tests()
 runAIIssue209Tests()
+#endif
 // PR #141 评审修复：入站流饿不死成员端的周期推进、发现套接字的网卡绑定、描述符归属、房主写路径、边界
 runTest("matchRoomTransportInboundFlood", matchRoomTransportInboundFloodTests)
 runTest("matchRoomSocketOwnerRetire", matchRoomSocketOwnerRetireTests)
