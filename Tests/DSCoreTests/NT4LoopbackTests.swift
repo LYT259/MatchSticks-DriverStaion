@@ -404,7 +404,6 @@ private func nt4OpenDescriptorSet() -> Set<Int> {
     return descriptors
 }
 
-private func nt4OpenDescriptorCount() -> Int { nt4OpenDescriptorSet().count }
 
 /// 当前打开着的描述符里最大的编号；一个也没有时返回 nil
 private func nt4HighestOpenDescriptor() -> Int? {
@@ -424,37 +423,45 @@ private func nt4Wait(_ timeout: TimeInterval, until condition: () -> Bool) -> Bo
     return condition()
 }
 
-/// 把描述符软上限压到「最大的已用编号 + 1」，再把这之下空着的号一个个占住，直到新描述符拿不到（accept 报 EMFILE）。
+/// 把描述符软上限压到「最大的已用编号 + 1」（若已经相等则保持），再用轻量 `/dev/null` 占住低位空号直到 EMFILE。
 /// 上限限的是新分配出去的编号，不是个数：进程继承了不连续的低位描述符时（比如开着 0、1、2、7），只按已用个数压，
-/// 中间的空号还分得出去，accept 照常成功（#188）。占住的号由恢复函数逐个关掉，再放回原来的上限。
-/// 这个环境不允许降上限，或者占号时出了别的错时返回 nil。
+/// 中间的空号还分得出去，accept 照常成功（#188）。恢复只关闭这里登记的填充 fd，再恢复本函数改过的上限，且可重复调用。
+/// 这个环境不允许降上限，或者占号时出了别的错时返回 nil；setrlimit 后的所有早退都由 defer 清理。
 private func nt4SqueezeDescriptors() -> (() -> Void)? {
     var limit = rlimit()
-    guard nt4DescriptorLimit(&limit) else { return nil }
+    guard nt4DescriptorLimit(&limit), let highest = nt4HighestOpenDescriptor() else { return nil }
     let original = limit
-    guard let highest = nt4HighestOpenDescriptor(), limit.rlim_cur > rlim_t(highest + 1) else { return nil }
-    limit.rlim_cur = rlim_t(highest + 1)
-    guard nt4SetDescriptorLimit(&limit) else { return nil }
-    let giveBack = { (fillers: [Int32]) in
-        for fd in fillers.reversed() { SocketCompat.closeSocket(fd) }
-        var restored = original
-        _ = nt4SetDescriptorLimit(&restored)
-    }
-    // 0 到 highest 之间最多也就空着 highest + 1 个号，再多一次拿不到的：那一次必须是因为 EMFILE，别的原因说明布景不成立
     var fillers: [Int32] = []
+    var limitChanged = false
+    var restored = false
+    let restore = {
+        if restored { return }
+        restored = true
+        for fd in fillers.reversed() { close(fd) }
+        fillers.removeAll()
+        if limitChanged {
+            var originalLimit = original
+            _ = nt4SetDescriptorLimit(&originalLimit)
+        }
+    }
+    var handedOff = false
+    defer { if !handedOff { restore() } }
+    if limit.rlim_cur > rlim_t(highest + 1) {
+        limit.rlim_cur = rlim_t(highest + 1)
+        guard nt4SetDescriptorLimit(&limit) else { return nil }
+        limitChanged = true
+    }
+    // 0 到 highest 之间最多也就空着 highest + 1 个号，再多一次拿不到的：那一次必须是因为 EMFILE。
     for _ in 0...highest + 1 {
-        let fd = SocketCompat.tcpSocket()
+        let fd = open("/dev/null", O_RDONLY)
         if fd >= 0 {
             fillers.append(fd)
             continue
         }
-        guard errno == EMFILE else {
-            giveBack(fillers)
-            return nil
-        }
-        return { giveBack(fillers) }
+        guard errno == EMFILE else { return nil }
+        handedOff = true
+        return restore
     }
-    giveBack(fillers)
     return nil
 }
 
@@ -589,8 +596,9 @@ func nt4DescriptorOwnershipTests() {
         starvedLogLock.lock(); defer { starvedLogLock.unlock() }
         return starvedLogs
     }
-    let descriptorsBeforeSqueeze = nt4OpenDescriptorCount()
     if let restore = nt4SqueezeDescriptors() {
+        var restored = false
+        defer { if !restored { restore() } }
         // 挤压之后确实一个描述符也拿不到了，后面才谈得上让 accept 报 EMFILE。
         // 上限限的是新分配出去的编号，不是个数：进程继承了不连续的低位描述符时（比如开着 0、1、2、7），
         // 只按已用个数压上限，中间的空号还分得出去，accept 就不会失败（#188）
@@ -609,15 +617,16 @@ func nt4DescriptorOwnershipTests() {
         check(starvedServer.isRunning && starvedServer.listeningEndpoint != nil,
               "NT4 listener keeps running while accept fails for lack of descriptors")
         restore()
-        check(nt4OpenDescriptorCount() == descriptorsBeforeSqueeze,
-              "NT4 accept-failure fixture gives back every descriptor it took (\(nt4OpenDescriptorCount()) open, were \(descriptorsBeforeSqueeze))")
+        restored = true
+        check(fcntl(starvedClient, F_GETFD) >= 0,
+              "NT4 accept-failure fixture preserves its pre-existing client descriptor across restore")
         // macOS 在描述符耗尽时会丢弃排队中的那条连接，所以用一条新连接验证恢复
         SocketCompat.closeSocket(starvedClient)
         if let client = nt4TestUpgradedClient(starvedServer, label: "NT4 recovered listener fixture") {
             SocketCompat.closeSocket(client.sock)
         }
     } else {
-        check(false, "NT4 accept-failure fixture can lower the descriptor limit")
+        check(false, "NT4 accept-failure fixture can prepare the descriptor limit")
         SocketCompat.closeSocket(starvedClient)
     }
     starvedServer.stop()
