@@ -394,15 +394,17 @@ func nt4OpenSocketDescriptors() -> Set<Int> {
     return sockets
 }
 
-/// 本进程当前打开的描述符个数（fd 从小号分配，扫到软上限或 8192 为止）
-private func nt4OpenDescriptorCount() -> Int {
+/// 本进程当前打开的描述符集合（fd 从小号分配，扫到软上限或 8192 为止）
+private func nt4OpenDescriptorSet() -> Set<Int> {
     var limit = rlimit()
     let known = nt4DescriptorLimit(&limit)
     let cap = known ? max(Int(min(limit.rlim_cur, rlim_t(8192))), 256) : 1024
-    var count = 0
-    for fd in 0..<cap where fcntl(Int32(fd), F_GETFD) >= 0 { count += 1 }
-    return count
+    var descriptors = Set<Int>()
+    for fd in 0..<cap where fcntl(Int32(fd), F_GETFD) >= 0 { descriptors.insert(fd) }
+    return descriptors
 }
+
+private func nt4OpenDescriptorCount() -> Int { nt4OpenDescriptorSet().count }
 
 /// 当前打开着的描述符里最大的编号；一个也没有时返回 nil
 private func nt4HighestOpenDescriptor() -> Int? {
@@ -455,9 +457,120 @@ private func nt4SqueezeDescriptors() -> (() -> Void)? {
     giveBack(fillers)
     return nil
 }
+
+private let nt4DescriptorFixtureEnvironment = "MATCHSTICKS_DRIVER_STAION_NT4_DESCRIPTOR_FIXTURE"
+
+private func nt4DescriptorLimitFixture(_ scenario: String) {
+    let requested: (limit: Int, inherited: Int)?
+    switch scenario {
+    case "boundary-256": requested = (256, 255)
+    case "high-512": requested = (1024, 511)
+    default: requested = nil
+    }
+    guard let requested else {
+        check(false, "NT4 descriptor fixture has a known scenario")
+        return
+    }
+    var original = rlimit()
+    guard nt4DescriptorLimit(&original) else {
+        check(false, "NT4 descriptor fixture reads its original limit")
+        return
+    }
+    defer {
+        var restored = original
+        _ = nt4SetDescriptorLimit(&restored)
+    }
+    var lowered = original
+    lowered.rlim_cur = rlim_t(requested.limit)
+    guard nt4SetDescriptorLimit(&lowered) else {
+        check(false, "NT4 descriptor fixture sets its isolated soft limit")
+        return
+    }
+    let source = open("/dev/null", O_RDONLY)
+    guard source >= 0 else {
+        check(false, "NT4 descriptor fixture opens /dev/null")
+        return
+    }
+    if source == Int32(requested.inherited) {
+        // 已经落在目标号上，保留这一份即可。
+    } else {
+        guard dup2(source, Int32(requested.inherited)) == Int32(requested.inherited) else {
+            close(source)
+            check(false, "NT4 descriptor fixture installs its inherited descriptor")
+            return
+        }
+        close(source)
+    }
+    let inherited = Int32(requested.inherited)
+    check(fcntl(inherited, F_GETFD) >= 0,
+          "NT4 descriptor fixture occupies rlim_cur - 1 at fd \(requested.inherited)")
+    let socketsBefore = nt4OpenSocketDescriptors()
+    let descriptorsBefore = nt4OpenDescriptorSet()
+    guard let restore = nt4SqueezeDescriptors() else {
+        check(false, "NT4 descriptor fixture squeezes with fd \(requested.inherited) already occupied")
+        return
+    }
+    var restored = false
+    defer { if !restored { restore() } }
+    let probe = open("/dev/null", O_RDONLY)
+    let probeErrno = probe < 0 ? errno : 0
+    if probe >= 0 { close(probe) }
+    check(probe < 0 && probeErrno == EMFILE,
+          "NT4 descriptor fixture fills every free descriptor below its limit")
+    check(fcntl(inherited, F_GETFD) >= 0, "NT4 descriptor squeeze preserves the inherited descriptor")
+    let fillerSockets = nt4OpenSocketDescriptors().subtracting(socketsBefore)
+    check(fillerSockets.isEmpty,
+          "NT4 descriptor squeeze uses lightweight non-socket fillers (socket filler count \(fillerSockets.count))")
+    restore()
+    restored = true
+    let after = open("/dev/null", O_RDONLY)
+    check(after >= 0, "NT4 descriptor fixture can allocate again after restore")
+    if after >= 0 { close(after) }
+    restore()
+    let descriptorsAfter = nt4OpenDescriptorSet()
+    check(descriptorsAfter == descriptorsBefore,
+          "NT4 descriptor squeeze restores exactly its isolated fixture descriptors (before \(descriptorsBefore.sorted()), after \(descriptorsAfter.sorted()))")
+}
+
+private func nt4RunDescriptorLimitFixtures() {
+    var limit = rlimit()
+    guard nt4DescriptorLimit(&limit) else {
+        check(false, "NT4 descriptor fixtures read the hard descriptor limit")
+        return
+    }
+    let scenarios = [("boundary-256", 256), ("high-512", 1024)].filter { rlim_t($0.1) <= limit.rlim_max }
+    for (scenario, _) in scenarios {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        var environment = ProcessInfo.processInfo.environment
+        environment["MATCHSTICKS_DRIVER_STAION_TEST_ONLY"] = "nt4DescriptorOwnership"
+        environment[nt4DescriptorFixtureEnvironment] = scenario
+        process.environment = environment
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            check(false, "NT4 descriptor fixture \(scenario) launches: \(error)")
+            continue
+        }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        let text = String(decoding: data, as: UTF8.self)
+        check(process.terminationStatus == 0, "NT4 descriptor fixture \(scenario) passes\n\(text)")
+    }
+}
 #endif
 
 func nt4DescriptorOwnershipTests() {
+    #if !os(Windows)
+    if let scenario = ProcessInfo.processInfo.environment[nt4DescriptorFixtureEnvironment] {
+        nt4DescriptorLimitFixture(scenario)
+        return
+    }
+    nt4RunDescriptorLimitFixtures()
+    #endif
     // 让 accept 因描述符耗尽而失败：监听要活下来、记一条日志，描述符恢复后照常服务
     #if !os(Windows)
     let starvedServer = NT4Server(port: 0)
