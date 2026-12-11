@@ -417,9 +417,9 @@ private func nt4SocketDescription(_ fd: Int, listenerPorts: Set<UInt16>) -> Stri
     } ?? "none"
     var kind = "unrelated"
     if let address = localAddress, listenerPorts.contains(SocketCompat.port(of: address)) {
-        kind = peerAddress == nil ? "stress-listener" : "stress-accepted"
+        kind = peerAddress == nil ? "fixture-listener" : "fixture-accepted"
     } else if let address = peerAddress, listenerPorts.contains(SocketCompat.port(of: address)) {
-        kind = "stress-test-client"
+        kind = "fixture-test-client"
     }
     return "fd \(fd) \(kind) local=\(local) peer=\(peer)"
 }
@@ -528,9 +528,7 @@ private func nt4DescriptorLimitFixture(_ scenario: String) {
         check(false, "NT4 descriptor fixture opens /dev/null")
         return
     }
-    if source == Int32(requested.inherited) {
-        // 已经落在目标号上，保留这一份即可。
-    } else {
+    if source != Int32(requested.inherited) {
         guard dup2(source, Int32(requested.inherited)) == Int32(requested.inherited) else {
             close(source)
             check(false, "NT4 descriptor fixture installs its inherited descriptor")
@@ -540,7 +538,7 @@ private func nt4DescriptorLimitFixture(_ scenario: String) {
     }
     let inherited = Int32(requested.inherited)
     check(fcntl(inherited, F_GETFD) >= 0,
-          "NT4 descriptor fixture occupies rlim_cur - 1 at fd \(requested.inherited)")
+          "NT4 descriptor fixture installs inherited fd \(requested.inherited) before squeezing")
     let socketsBefore = nt4OpenSocketDescriptors()
     let descriptorsBefore = nt4OpenDescriptorSet()
     guard let restore = nt4SqueezeDescriptors() else {
