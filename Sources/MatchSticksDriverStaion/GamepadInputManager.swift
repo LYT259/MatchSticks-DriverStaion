@@ -7,7 +7,25 @@ enum GamepadDeviceCatalog {
             guard let location = device.usbLocationID else { return true }
             return !xinputLocations.contains(location)
         }
-        return filteredHID + xinput
+        var result: [HIDDeviceSnapshot] = []
+        var indices: [String: Int] = [:]
+        for var device in filteredHID + xinput {
+            let legacyAnonymousID = String(format: "%04x:%04x", device.vendorID, device.productID) + ":\(device.name)"
+            // 同款无序列号设备按 USB 位置分槽；同一物理位置的重复接口仍共享身份。
+            if device.uniqueID == legacyAnonymousID, let location = device.usbLocationID {
+                device.uniqueID += String(format: ":usb:%08x", location)
+            }
+            if let index = indices[device.uniqueID] {
+                let current = result[index]
+                let richness = (device.buttonCount, device.axes.count, device.povs.count)
+                let currentRichness = (current.buttonCount, current.axes.count, current.povs.count)
+                if richness > currentRichness { result[index] = device }
+            } else {
+                indices[device.uniqueID] = result.count
+                result.append(device)
+            }
+        }
+        return result
     }
 }
 

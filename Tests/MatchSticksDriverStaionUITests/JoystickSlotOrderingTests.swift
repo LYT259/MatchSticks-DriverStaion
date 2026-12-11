@@ -198,7 +198,7 @@ private func ps4Snapshot() -> HIDDeviceSnapshot {
 }
 
 /// 按 DS → robot 描述符 tag 帧（0x02）的线上顺序还原每只手柄的描述符。
-private func decodeDescriptorTag(_ frame: Data) -> [NICodec.JoystickDescriptor] {
+func decodeDescriptorTag(_ frame: Data) -> [NICodec.JoystickDescriptor] {
     var r = ByteReader(frame)
     guard let length = r.u16be(), r.u8() == 0x02, r.remaining == Int(length) - 1 else { return [] }
     var result: [NICodec.JoystickDescriptor] = []

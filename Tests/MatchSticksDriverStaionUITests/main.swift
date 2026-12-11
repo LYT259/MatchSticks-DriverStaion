@@ -137,6 +137,14 @@ struct UIStateTests {
             exit(failures.isEmpty ? 0 : 1)
         }
 
+        if CommandLine.arguments.contains("--joystick-identity-only") {
+            joystickDeviceIdentityTests(check)
+            f310XInputLifecycleTests(check)
+            print("MatchSticks Driver Station joystick identity: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
         if CommandLine.arguments.contains("--practice-only") {
             practiceProgressTests(check)
             print("MatchSticks Driver Station practice state: \(checks) checks, \(failures.count) failures")
@@ -564,6 +572,7 @@ struct UIStateTests {
         gamepadTriggerRangeTests(check)
         joystickSlotOrderingTests(check)
         joystickSlotDragBoundaryTests(check)
+        joystickDeviceIdentityTests(check)
         joystickCardInteractionTests(check)
         appIconAppearanceTests(check)
         driverStationBrandTests(check)
