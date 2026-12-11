@@ -211,6 +211,68 @@ func waitUntil(_ timeout: Double, _ condition: () -> Bool) -> Bool {
     return condition()
 }
 
+private func radioWildcardListener() -> (fd: Int32, port: UInt16)? {
+    let fd = SocketCompat.tcpSocket()
+    guard fd >= 0 else { return nil }
+    SocketCompat.setReuseAddress(fd)
+    var address = SocketCompat.anyAddress(port: 0)
+    guard SocketCompat.bindSocket(fd, &address) == 0,
+          SocketCompat.listenSocket(fd, backlog: 2) == 0,
+          let local = SocketCompat.localAddress(fd) else {
+        SocketCompat.closeSocket(fd)
+        return nil
+    }
+    return (fd, SocketCompat.port(of: local))
+}
+
+func radioStrictInterfaceBindingTests() {
+    for target in ["127.0.0.1", "127.255.255.254", "::1", "[::1]"] {
+        check(DirectInterface.isLoopbackTarget(target), "严格绑定回环豁免：\(target)")
+    }
+    check(!DirectInterface.isLoopbackTarget("192.0.2.1"), "非回环地址不享受严格绑定豁免")
+
+    let noMatch: (Int32, String) -> DirectInterface.BindResult = { _, _ in .noMatch }
+    let loopback = loopbackListen(backlog: 2)
+    defer { SocketCompat.closeSocket(loopback.fd) }
+    let loopbackOutcome = DSClient.boundedTCPConnect(
+        to: "127.0.0.1", port: loopback.port, timeout: 1.0,
+        strictInterfaceBinding: true, bindProvider: noMatch)
+    if case .connected(let fd) = loopbackOutcome {
+        SocketCompat.closeSocket(fd)
+    }
+    check(outcomeTag(loopbackOutcome) == "connected",
+          "严格模式不阻断回环探测（got \(outcomeTag(loopbackOutcome))）")
+
+    #if !os(Windows)
+    guard let candidate = DirectInterface.ipv4Candidates().first(where: {
+        $0.isUp && !$0.isLoopback && $0.address != 0
+    }), let listener = radioWildcardListener() else {
+        check(false, "严格绑定回归需要本机非回环 IPv4 与临时监听口")
+        return
+    }
+    defer { SocketCompat.closeSocket(listener.fd) }
+    let target = SocketCompat.ipv4AddressString(candidate.address)
+
+    let fallback = DSClient.boundedTCPConnect(
+        to: target, port: listener.port, timeout: 1.0,
+        strictInterfaceBinding: false, bindProvider: noMatch)
+    if case .connected(let fd) = fallback {
+        SocketCompat.closeSocket(fd)
+    }
+    check(outcomeTag(fallback) == "connected",
+          "默认 TCP 建链保留系统路由回退（got \(outcomeTag(fallback))）")
+
+    let strict = DSClient.boundedTCPConnect(
+        to: target, port: listener.port, timeout: 1.0,
+        strictInterfaceBinding: true, bindProvider: noMatch)
+    if case .connected(let fd) = strict {
+        SocketCompat.closeSocket(fd)
+    }
+    check(strict == .unreachable,
+          "Radio 严格模式遇 .noMatch 直接不可达，不连接系统路由监听（got \(outcomeTag(strict))）")
+    #endif
+}
+
 // MARK: ① RadioProbe 语义：connected 或 refused = radio 在线；其余 = 离线
 
 func radioProbeClassificationTests() {
@@ -491,6 +553,7 @@ func joystickButtonClampTests() {
 
 func runAllOM5PReadinessTests() {
     runTest("boundedConnectClassification", boundedConnectClassificationTests)
+    runTest("radioStrictInterfaceBinding", radioStrictInterfaceBindingTests)
     runTest("radioProbeClassification", radioProbeClassificationTests)
     runTest("radioAutoTarget", radioAutoTargetTests)
     runTest("thirdPartyRadioTarget", thirdPartyRadioTargetTests)
