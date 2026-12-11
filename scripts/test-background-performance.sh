@@ -1,7 +1,9 @@
 #!/bin/bash
 # Hidden-window control cadence regression. Only a loopback simulator is used; never enable.
+# Uses the shared fixed-port test lock from before the preflight until cleanup completes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/port-lock.sh
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
@@ -41,9 +43,11 @@ cleanup() {
     case "$WORK" in
         "$TMP_BASE"/matchsticks-driver-staion-background-performance.*) rm -rf -- "$WORK" ;;
     esac
+    matchsticks_test_port_lock_release
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+matchsticks_test_port_lock_acquire "test-background-performance.sh"
 
 for name in MatchSticksDriverStaion MatchSticksDriverStaionSim MatchSticksDriverStation MatchSticksDriverStationSim MatchSticksDS MatchSticksDSSim GHDS GHDSSim; do
     if pgrep -x "$name" >/dev/null 2>&1; then fail "已有 $name 进程；本测试不抢占其他实例"; fi

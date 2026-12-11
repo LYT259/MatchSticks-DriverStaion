@@ -26,13 +26,14 @@
 # 用法：scripts/test-tauri-shell.sh [--no-smoke]
 # 环境：
 #   DEVELOPER_DIR                  macOS 上完整 Xcode 的路径（未设时默认 /Applications/Xcode.app）
-#   MATCHSTICKS_DS_TEST_PORT_WAIT  冒烟占用 UDP 1150/1110、TCP 1740（DSClient 协议固定端口）；被其他实例
-#                                  占用时最多等待的秒数（默认 0 = 占用即失败并提示占用者）。不得强杀他人进程。
+#   MATCHSTICKS_DS_TEST_PORT_WAIT  冒烟占用 UDP 1150/1110、TCP 1740（DSClient 协议固定端口）；共享锁或
+#                                  端口被其他实例占用时最多等待的秒数（默认 0 = 冲突即失败）。不得强杀他人进程。
 #   MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN / _MUTE_AUDIO  由调用方（validate-all.sh）统一设置；
 #                                  未设时按 AGENTS.md 默认：内建屏 + 静音。
 # 依赖：Rust（cargo）、Node.js（>= 20）、app/node_modules（cd app && npm ci）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/port-lock.sh
 
 SMOKE=1
 for arg in "$@"; do
@@ -65,6 +66,7 @@ cleanup() {
         wait "$SIM_PID" 2>/dev/null || true
         SIM_PID=""
     fi
+    matchsticks_test_port_lock_release
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -107,6 +109,7 @@ if [ "$(uname -s)" != "Darwin" ]; then
     exit 0
 fi
 
+matchsticks_test_port_lock_acquire "test-tauri-shell.sh"
 busy="$(ports_busy)"
 if [ -n "$busy" ]; then
     if [ "$PORT_WAIT" -gt 0 ]; then

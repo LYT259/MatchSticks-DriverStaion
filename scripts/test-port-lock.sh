@@ -12,7 +12,11 @@ PIDS=()
 cleanup() {
     local pid
     for pid in ${PIDS[@]+"${PIDS[@]}"}; do
-        if kill -0 "$pid" 2>/dev/null; then kill -TERM "$pid" 2>/dev/null || true; fi
+        local command
+        command="$(ps -p "$pid" -ww -o command= 2>/dev/null || true)"
+        case "$command" in
+            *"$WORK/fixture.sh"*) kill -TERM "$pid" 2>/dev/null || true ;;
+        esac
         wait "$pid" 2>/dev/null || true
     done
     rm -rf -- "$WORK"
