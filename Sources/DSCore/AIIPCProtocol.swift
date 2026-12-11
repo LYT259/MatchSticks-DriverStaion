@@ -482,6 +482,8 @@ public protocol AIIPCControlBackend: AnyObject {
     func startControlStream(_ method: String, params: AIJSON, session: String) throws -> AIIPCControlStream
     /// 会话结束（对端关掉、断线、进程被杀）：持有租约的会话立即失能归零，进行中的试验立即中止
     func sessionEnded(_ session: String)
+    /// 审计写盘失败：立即失能并清理当前控制态
+    func auditWriteFailed()
 }
 
 // MARK: 宿主
@@ -1260,8 +1262,8 @@ public final class AIIPCHost: @unchecked Sendable {
     // MARK: 策略裁决
 
     // 判策略的次序在 AIPolicyGate（与控制面共用）：熔断冷却期内一律 RATE_LIMITED；按生效档位判；
-    // 拒绝交给守卫计一次（熔断器靠它数重试风暴）；放行告诉守卫一次活动。
-    // 守卫攒下的状态事件（撤权、熔断）随下一条审计落盘，见 record。
+    // 拒绝交给守卫计一次（熔断器靠它数重试风暴）；完整请求放行后才记活动。
+    // 无控制面的只读宿主在这里消费守卫事件；接了控制面后由控制面独占消费并写审计。
 
     private var effectiveLevel: AIPermissionLevel { gate.effectiveLevel }
 
@@ -1295,12 +1297,15 @@ public final class AIIPCHost: @unchecked Sendable {
     private func record(sessionID: String, action: String, parameters: AIJSON = .null, decision: AIAuditDecision,
                         code: AIErrorCode? = nil, reason: String? = nil) {
         flushLeaseEvents()
-        audit?.append(session: sessionID, action: action, parameters: parameters, decision: decision,
-                      errorCode: code, reason: reason)
+        if audit?.append(session: sessionID, action: action, parameters: parameters, decision: decision,
+                         errorCode: code, reason: reason) == false {
+            control?.auditWriteFailed()
+        }
     }
 
     private func flushLeaseEvents() {
-        guard let leaseGuard else { return }
+        // 接了控制面的宿主由控制面独占 drainEvents；这里再抽走会让到期事件永远到不了失能收尾。
+        guard let leaseGuard, control == nil else { return }
         for event in leaseGuard.drainEvents() {
             audit?.append(session: "-", action: "lease.event", parameters: AIIPC.eventJSON(event),
                           decision: .event, errorCode: AIIPC.eventCode(event), reason: AIIPC.eventName(event))

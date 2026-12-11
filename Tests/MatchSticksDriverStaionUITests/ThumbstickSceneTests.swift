@@ -3,7 +3,7 @@ import SceneKit
 import DSCore
 
 @MainActor
-func thumbstickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
+func thumbstickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void, renderFrames: Bool = true) {
     let resourceRoot = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         .appendingPathComponent("Sources/MatchSticksDriverStaion/Resources/Gamepads")
@@ -119,6 +119,34 @@ func thumbstickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
                   "\(skin.rawValue) 满量程 (\(x), \(y)) 帽顶位移不超过一个帽顶半径")
         }
         let originalPosition = pivot.worldPosition
+        check(capTop.boundingBox.max.z - capTop.boundingBox.min.z > 1 &&
+              (capTop.geometry?.sources(for: .normal).first?.vectorCount ?? 0) > 100 &&
+              capTop.geometry?.firstMaterial?.lightingModel == .lambert,
+              "\(skin.rawValue) 橡胶帽从凹面中心连续过渡到帽缘，并按表面法线受光")
+        let rightView = ThumbstickSceneView(frame: CGRect(origin: .zero, size: container))
+        let diagonal = GamepadStickState(x: 0.7, yUp: 0.7, pressed: true)
+        guard rightView.update(spec: spec, region: .rightStick, state: diagonal, container: container, sourceImage: source),
+              let rightRoot = rightView.scene?.rootNode,
+              let rightPivot = rightRoot.childNode(withName: "pivot", recursively: false),
+              let ball = rightRoot.childNode(withName: "ballJoint", recursively: false),
+              let rim = rightRoot.childNode(withName: "socketRim", recursively: false) else {
+            check(false, "\(skin) 右摇杆有独立转轴、球关节和面板孔")
+            continue
+        }
+        check(rightRoot.childNode(withName: "body", recursively: false) == nil &&
+              rim.geometry?.firstMaterial?.diffuse.contents != nil &&
+              rim.renderingOrder > rightPivot.renderingOrder && body.renderingOrder > pivot.renderingOrder,
+              "\(skin) 整张手柄只绘制一次，面板遮住井口外的摇杆侧壁")
+        check(rightPivot.eulerAngles.y > 0 && rightPivot.eulerAngles.x < -view.cameraPitch && pivot.eulerAngles.y == 0,
+              "\(skin) 单拨右摇杆时左摇杆保持中立")
+        let rightPosition = rightPivot.worldPosition
+        rightView.update(spec: spec, region: .rightStick, state: .init(x: -1, yUp: 0, pressed: false),
+                         container: container, sourceImage: source)
+        check(rightPivot.eulerAngles.y < 0 && ball.worldPosition.x == rightPosition.x &&
+              ball.worldPosition.y == rightPosition.y && ball.worldPosition.z == rightPosition.z &&
+              rightPivot.worldPosition.x == rightPosition.x && rightPivot.worldPosition.y == rightPosition.y,
+              "\(skin) 反向拨动时右摇杆与球关节的轴心固定")
+        if !renderFrames { continue }
         let neutralImage = view.snapshot()
         let neutral = renderedBytes(neutralImage)
         check(!neutral.isEmpty && neutral.contains { $0 != 0 }, "\(skin.rawValue) 实际渲染不是空白图")
@@ -190,7 +218,7 @@ func thumbstickSceneTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
               "\(skin.rawValue) 左右摇杆使用各自标定轴心")
         saveReview(view.snapshot(), skin: skin, state: "right-stick-left")
     }
-    stripedCapTests(check)
+    if renderFrames { stripedCapTests(check) }
 }
 
 @MainActor

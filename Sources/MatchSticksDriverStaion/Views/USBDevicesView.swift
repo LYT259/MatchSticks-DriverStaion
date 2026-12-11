@@ -275,7 +275,7 @@ struct USBDevicesView: View {
                     if model.joystickSlots.isEmpty {
                         emptyState
                     } else {
-                        if model.joystickSlots.count > 6 {
+                        if model.joystickSlots.contains(where: { $0.index >= 6 }) {
                             Label(tr("只有槽位 0–5 会发送到机器人。将要使用的手柄移到这些槽位。"), systemImage: "info.circle")
                                 .font(.callout).foregroundStyle(DSTheme.textSecondary)
                         }
@@ -479,7 +479,7 @@ struct JoystickCard: View {
     private var effectiveSkin: GamepadSkin { model.gamepadSkin(for: slot) }
 
     private var skinState: GamepadElementState {
-        GamepadLayout.layout(for: effectiveSkin).state(for: GamepadSample(slot: slot))
+        GamepadLayout.layout(for: effectiveSkin, mode: slot.mode).state(for: GamepadSample(slot: slot))
     }
 
     @ViewBuilder private var skinSection: some View {
@@ -493,7 +493,7 @@ struct JoystickCard: View {
                 Spacer()
                 skinPicker
             }
-            GamepadSkinScaled(skin: effectiveSkin, state: skinState)
+            GamepadSkinScaled(skin: effectiveSkin, mode: slot.mode, state: skinState)
                 .frame(maxWidth: .infinity)
             if !skinState.unmapped.isEmpty {
                 HStack(spacing: 6) {

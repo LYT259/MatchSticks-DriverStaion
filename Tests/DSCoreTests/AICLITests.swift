@@ -784,4 +784,9 @@ func aiCLIProcessTests() {
         check(damaged.code == 2 && damaged.json.first?["error"]["code"].stringValue == "INVALID_ARGUMENT",
               "the real process reports a missing option value")
     }
+    if let mode = run(["mode"], "bare mode") {
+        check(mode.code == 2 && mode.json.first?["error"]["code"].stringValue == "METHOD_NOT_FOUND"
+              && mode.json.first?["error"]["message"].stringValue == "unknown_command",
+              "a bare mode command returns a structured error instead of indexing past the word list")
+    }
 }

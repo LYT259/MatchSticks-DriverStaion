@@ -21,6 +21,17 @@ struct GamepadArtworkOverlay: View {
     }
 
     var body: some View {
+        artwork { container in
+            stick(.leftStick, state: state.leftStick,
+                  usage: (layout.stickUsage.lx, layout.stickUsage.ly),
+                  press: layout.stickPress.l, in: container)
+            stick(.rightStick, state: state.rightStick,
+                  usage: (layout.stickUsage.rx, layout.stickUsage.ry),
+                  press: layout.stickPress.r, in: container)
+        }
+    }
+
+    func artwork<Sticks: View>(@ViewBuilder sticks: @escaping (CGSize) -> Sticks) -> some View {
         VStack(spacing: 8) {
             GeometryReader { geometry in
                 let container = geometry.size
@@ -28,15 +39,8 @@ struct GamepadArtworkOverlay: View {
                     if spec.movingImageName != nil {
                         flightAssembly(in: container)
                     } else {
-                        stick(.leftStick, state: state.leftStick,
-                              usage: (layout.stickUsage.lx, layout.stickUsage.ly),
-                              press: layout.stickPress.l, in: container)
-                        stick(.rightStick, state: state.rightStick,
-                              usage: (layout.stickUsage.rx, layout.stickUsage.ry),
-                              press: layout.stickPress.r, in: container)
+                        sticks(container)
                         movingControls(in: container)
-                        trigger(.triggerL, state: state.triggerL,
-                                help: help.trigger(layout.triggerUsage.lt, layout.triggerButton.l), in: container)
                         fixedControls(in: container)
                     }
                 }
@@ -92,13 +96,13 @@ struct GamepadArtworkOverlay: View {
     }
 
     @ViewBuilder private func fixedControls(in container: CGSize) -> some View {
-        if spec.movingImageName == nil {
-            trigger(.triggerR, state: state.triggerR,
-                    help: help.trigger(layout.triggerUsage.rt, layout.triggerButton.r), in: container)
-        }
+        keyHighlight(.shoulderL, pressed: state.shoulderL, help: help.button(layout.shoulder.l), shape: .rounded, in: container)
+        keyHighlight(.shoulderR, pressed: state.shoulderR, help: help.button(layout.shoulder.r), shape: .rounded, in: container)
         keyHighlight(.back, pressed: state.back, help: help.button(layout.back), shape: .rounded, in: container)
         keyHighlight(.start, pressed: state.start, help: help.button(layout.start), shape: .rounded, in: container)
         keyHighlight(.guide, pressed: state.guide, help: help.button(layout.guide), shape: .ellipse, in: container)
+        keyHighlight(.microphone, pressed: state.extras[.microphone] == true,
+                     help: help.button(layout.extras[.microphone]), shape: .rounded, in: container)
         keyHighlight(.share, pressed: state.extras[.share] ?? false,
                      help: help.button(layout.extras[.share]), shape: .rounded, in: container)
         keyHighlight(.touchpad, pressed: state.extras[.touchpad] ?? false,
@@ -115,6 +119,7 @@ struct GamepadArtworkOverlay: View {
                                     usage: (x: UInt32, y: UInt32?), press: Int?, in container: CGSize) -> some View {
         if let sourceImage {
             ThumbstickScene(spec: spec, region: region, state: state, container: container, sourceImage: sourceImage)
+                .frame(width: container.width, height: container.height)
                 .help(help.stick(usage.x, usage.y, press))
                 .accessibilityElement()
                 .accessibilityLabel(region == .leftStick ? tr("左摇杆") : tr("右摇杆"))
@@ -179,35 +184,6 @@ struct GamepadArtworkOverlay: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
         .accessibilityValue(state.depth.map { String(format: "%.2f", $0) } ?? (state.pressed ? tr("已按下") : tr("已松开")))
-    }
-
-    @ViewBuilder private func trigger(_ region: GamepadArtworkRegion,
-                                      state: GamepadTriggerState, help text: String?, in container: CGSize) -> some View {
-        let depth = state.depth ?? (state.pressed ? 1 : 0)
-        // 量得了扳机可见段的，只亮那一段、亮度跟随行程；否则退回标定框里的方框。
-        if let shape = GamepadKeyShapes.trigger(region, for: skin), let sourceImage {
-            GamepadTriggerHighlight(trigger: shape, spec: spec, container: container,
-                                    artwork: sourceImage, depth: depth, help: text)
-        } else {
-            let rect = spec.region(region, in: container)
-            if !rect.isEmpty {
-                ZStack(alignment: .bottom) {
-                    RoundedRectangle(cornerRadius: 7)
-                        .stroke(state.pressed ? Color.accentColor : Color.clear, lineWidth: 3)
-                    if state.depth != nil {
-                        RoundedRectangle(cornerRadius: 7)
-                            .fill(Color.accentColor.opacity(0.28))
-                            .frame(height: rect.height * CGFloat(depth))
-                    } else if state.pressed {
-                        RoundedRectangle(cornerRadius: 7)
-                            .fill(Color.accentColor.opacity(0.28))
-                    }
-                }
-                .frame(width: rect.width, height: rect.height)
-                .position(x: rect.midX, y: rect.midY)
-                .modifier(ArtworkHelpAttachment(text: text))
-            }
-        }
     }
 
     @ViewBuilder private func region(_ region: GamepadArtworkRegion, pressed: Bool,

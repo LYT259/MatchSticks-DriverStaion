@@ -14,10 +14,13 @@ func runAIPhase2HeadlessTests() {
     runTest("aiPhase2HeadlessRunStepPID", aiP2RunStepPIDTests)
     runTest("aiPhase2HeadlessRunStepVision", aiP2RunStepVisionTests)
     runTest("aiPhase2HeadlessAbort", aiP2AbortTests)
+    runTest("aiIssue205LeaseEventOwnership", aiIssue205LeaseEventOwnershipTests)
+    runTest("aiIssue206PracticeSafety", aiIssue206PracticeSafetyTests)
     runTest("aiPhase2HeadlessCLI", aiP2CLITests)
     runTest("aiPhase2HeadlessDaemon", aiP2DaemonTests)
     runTest("aiPhase2ProcessDaemon", aiP2ProcessDaemonTests)
     runTest("aiPhase2ProcessKill", aiP2ProcessKillTests)
+    runTest("aiPhase2ProcessRunStepSignal", aiP2ProcessRunStepSignalTests)
 }
 
 // MARK: 夹具
@@ -36,7 +39,7 @@ final class AIPhase2Rig {
     private var owned: [URL] = []
 
     init(label: String, policy: String? = nil, auditBlocked: Bool = false, idleExitSeconds: TimeInterval = 60,
-         externalSimulator: String? = "") throws {
+         externalSimulator: String? = "", startClock: Bool = true, clock: (any AIMonotonicClock)? = nil) throws {
         let files = aiTempDirectory("p2-" + label)
         self.files = files
         owned.append(files)
@@ -63,6 +66,8 @@ final class AIPhase2Rig {
         options.policyFilePath = policyFile
         options.externalSimulatorPath = externalSimulator
         options.idleExitSeconds = idleExitSeconds
+        options.startClock = startClock
+        if let clock { options.clock = clock }
         if auditBlocked {
             // 审计目录的位置上先放一个普通文件：目录建不出来，审计落不了盘
             let blocker = files.appendingPathComponent("audit-blocker")
@@ -595,7 +600,8 @@ func aiP2ControlTests() {
           "0.5 s without a refresh the input is neutral while the robot stays enabled")
     check(aiP2Is(aiP2Refusal(alice, "input.set", aiP2Params(["slot": .int(6)])), .invalidArgument, "invalid_slot"), "slot 6 does not exist")
     check(aiP2Is(aiP2Refusal(alice, "input.set", aiP2Params(["axes": ["x"]])), .invalidArgument, "invalid_axes"), "an axis must be a number")
-    check(aiP2Is(aiP2Refusal(alice, "input.set", aiP2Params(["buttons": .int(-1)])), .invalidArgument, "invalid_buttons"), "buttons are a bit mask")
+    check(aiP2Is(aiP2Refusal(alice, "input.set", aiP2Params(["buttons": .double(1.5)])), .invalidArgument, "invalid_buttons"),
+          "buttons are a 64-bit mask, not a fractional number")
     check(aiP2Is(aiP2Refusal(alice, "input.set", aiP2Params(["povs": [.int(400)]])), .invalidArgument, "invalid_povs"), "a POV angle is -1 or 0..359")
     _ = aiP2Call(alice, "input.set", aiP2Params(["slot": .int(1), "axes": [.double(0.25)], "buttons": .int(0b101), "povs": [.int(90)]]))
     check(aiP2AppliedAxis(bob, 1) == 0.25, "another slot takes its own axes")
@@ -635,6 +641,28 @@ func aiP2ControlTests() {
           "a written string comes back as untrusted data, never as bare text (\(text["value"]))")
     alice.close()
     bob.close()
+
+    // #207：单槽清理不是一次输入注入；策略收紧到只读之后仍须可以执行。
+    let authority = AIPolicyAuthority(policy: .preset(.simOnly))
+    let directPlane = AIControlPlane(policy: authority, leaseGuard: AILeaseGuard(policy: .preset(.simOnly)))
+    let directRobot = AISimRobot()
+    do {
+        try directRobot.start()
+        guard let endpoint = directRobot.endpoint else {
+            throw AIDenial(code: .notConnected, reason: "simulator_endpoint_missing")
+        }
+        try directPlane.attach(to: AIControlEndpoint(host: endpoint.host, controlPort: endpoint.controlPort, ntPort: endpoint.ntPort),
+                               simulator: directRobot, mode: "embedded")
+        check(aiP2Wait { directPlane.statusJSON["robot"]["connected"].boolValue == true }, "the direct input-clear link connects")
+        _ = try directPlane.handle("input.set", params: ["slot": .int(1), "axes": [.double(0.5)]], session: "writer")
+        _ = authority.humanUpdate(to: .headlessReadOnly, controlActive: false)
+        _ = try directPlane.handle("input.clear", params: ["slot": .int(1)], session: "reader")
+        check(true, "a single slot can be cleared after the policy becomes read-only")
+    } catch {
+        check(false, "single-slot input.clear remains available under read-only policy (\(error))")
+    }
+    directPlane.detach()
+    directRobot.stop()
 }
 
 // MARK: 人工策略文件与审计
@@ -1183,6 +1211,151 @@ func aiP2AbortTests() {
           "every control step left an audit entry on disk (\(actions.sorted()))")
 }
 
+// MARK: #206：Practice 延迟段始终失能，安全事件立即中止
+
+func aiIssue206PracticeSafetyTests() {
+    let practicePolicy = #"{"level":"simOnly","guardrails":{"allowedModes":["teleop","autonomous","test","practice"]}}"#
+    guard let countdown = try? AIPhase2Rig(label: "issue-206-countdown", policy: practicePolicy) else {
+        check(false, "the Practice countdown rig is built")
+        return
+    }
+    defer { countdown.cleanup() }
+    try? countdown.host.start()
+    let runner = countdown.client()
+    defer { runner.close() }
+    _ = aiP2Call(runner, "sim.start")
+    guard let countdownRobot = countdown.host.plane.embeddedSimulator else {
+        check(false, "the simulator is up for the Practice countdown")
+        return
+    }
+    let started = aiP2Call(runner, "practice.start", aiP2Params([
+        "countdown": .double(2), "auto": .double(0.1), "teleop": .double(1),
+    ]))["status"]
+    check(started["control"]["practiceActive"].boolValue == true
+          && started["control"]["enabled"].boolValue == false
+          && started["control"]["requested"].boolValue == false,
+          "practice.start with a countdown does not arm the robot (\(started["control"]))")
+    Thread.sleep(forTimeInterval: 0.25)
+    check(countdownRobot.enabledPacketCount == 0
+          && aiP2Snapshot(runner)["control"]["practiceActive"].boolValue == true,
+          "the whole countdown sends zero enabled packets (\(countdownRobot.enabledPacketCount))")
+    _ = aiP2Call(runner, "practice.stop")
+
+    for phase in ["delayBeforeAuto", "delayBeforeTeleop"] {
+        for event in ["remoteEstop", "disconnect"] {
+            guard let rig = try? AIPhase2Rig(label: "issue-206-\(phase)-\(event)", policy: practicePolicy) else {
+                check(false, "the \(phase) / \(event) rig is built")
+                continue
+            }
+            defer { rig.cleanup() }
+            try? rig.host.start()
+            let owner = rig.client()
+            let watcher = rig.client()
+            defer { owner.close(); watcher.close() }
+            _ = aiP2Call(owner, "sim.start")
+            guard let robot = rig.host.plane.embeddedSimulator else {
+                check(false, "the simulator is up for \(phase) / \(event)")
+                continue
+            }
+            let params: AIJSON = phase == "delayBeforeAuto"
+                ? aiP2Params(["countdown": .double(2), "auto": .double(0.1), "teleop": .double(1)])
+                : aiP2Params(["countdown": .double(0), "auto": .double(0.1), "teleop": .double(1)])
+            let active = aiP2Call(owner, "practice.start", params)["status"]
+            let keeper = AIP2Keeper(client: owner, leaseID: active["lease"]["id"].intValue ?? 0, every: 0.15)
+            defer { keeper.stop() }
+            if phase == "delayBeforeTeleop" {
+                check(aiP2Wait {
+                    let status = aiP2Snapshot(watcher)
+                    return status["control"]["practiceActive"].boolValue == true
+                        && status["control"]["requested"].boolValue == false
+                        && status["control"]["mode"].stringValue == "autonomous"
+                }, "the sequence reaches the disabled delay before Teleop")
+            }
+            let enabledBefore = robot.enabledPacketCount
+            let triggeredAt = aiP2Now()
+            if event == "remoteEstop" { robot.latchRemoteEstop() } else { robot.stop() }
+            let aborted = aiP2Wait(timeout: 4) {
+                let status = aiP2Snapshot(watcher)
+                return status["control"]["practiceActive"].boolValue == false
+                    && status["control"]["requested"].boolValue == false
+            }
+            let abortElapsed = aiP2Now() - triggeredAt
+            let after = aiP2Snapshot(watcher)
+            let reason = after["lastEnd"]["reason"].stringValue
+            let expectedReason = event == "remoteEstop" ? reason == "robot_reports_estop"
+                : ["robot_connection_lost", "auto_disabled"].contains(reason ?? "")
+            let latencyLimit: TimeInterval = event == "remoteEstop" ? 0.6 : 2.5
+            check(aborted && expectedReason && abortElapsed < latencyLimit && after["control"]["enabled"].boolValue == false,
+                  "\(event) during \(phase) aborts Practice immediately and stays disabled (\(abortElapsed)s, \(reason ?? "nil"))")
+            if event == "remoteEstop" {
+                robot.clearRemoteEstop()
+                let wait: TimeInterval = phase == "delayBeforeTeleop" ? 2.3 : 0.8
+                let reenabled = aiP2Wait(timeout: wait) { robot.isEnabledNow }
+                check(!reenabled && robot.enabledPacketCount == enabledBefore,
+                      "Practice never rearms after \(event) during \(phase)")
+            }
+        }
+    }
+}
+
+// MARK: #205：租约事件只由控制面收尾
+
+func aiIssue205LeaseEventOwnershipTests() {
+    guard let rig = try? AIPhase2Rig(label: "issue-205", startClock: false) else {
+        check(false, "the lease-event rig is built")
+        return
+    }
+    defer { rig.cleanup() }
+    try? rig.host.start()
+    let owner = rig.client()
+    let observer = rig.client()
+    defer { owner.close(); observer.close() }
+    _ = aiP2Call(owner, "sim.start")
+    guard let robot = rig.host.plane.embeddedSimulator else {
+        check(false, "the simulator is up for lease expiry")
+        return
+    }
+    let enabled = aiP2Call(owner, "enable", aiP2Params(["duration": .double(30)]))["status"]
+    check(enabled["control"]["enabled"].boolValue == true && aiP2Wait { robot.isEnabledNow },
+          "the ordinary lease starts enabled")
+    Thread.sleep(forTimeInterval: 1.2)
+    let expired = aiP2Snapshot(observer)
+    check(expired["lease"] == .null && expired["control"]["requested"].boolValue == false
+          && expired["control"]["practiceActive"].boolValue == false
+          && expired["lastEnd"]["reason"].stringValue == "lease_renewal_overdue",
+          "status after expiry settles the control plane instead of stealing its event (\(expired["lastEnd"]))")
+    let disabled = aiP2Call(owner, "disable")
+    let mode = aiP2Call(observer, "mode.set", aiP2Params(["mode": .string("test")]))["status"]
+    check(disabled["lastEnd"]["reason"].stringValue == "lease_renewal_overdue"
+          && mode["control"]["mode"].stringValue == "test" && !robot.isEnabledNow,
+          "disable and mode.set do not stick after the IPC-side poll")
+
+    guard let practice = try? AIPhase2Rig(
+        label: "issue-205-practice",
+        policy: #"{"level":"simOnly","guardrails":{"allowedModes":["teleop","autonomous","test","practice"]}}"#,
+        startClock: false
+    ) else {
+        check(false, "the Practice lease-event rig is built")
+        return
+    }
+    defer { practice.cleanup() }
+    try? practice.host.start()
+    let runner = practice.client()
+    defer { runner.close() }
+    _ = aiP2Call(runner, "sim.start")
+    _ = aiP2Call(runner, "practice.start", aiP2Params(["countdown": .double(5), "auto": .double(1), "teleop": .double(1)]))
+    check(aiP2Snapshot(runner)["control"]["practiceActive"].boolValue == true, "the Practice lease is active before expiry")
+    Thread.sleep(forTimeInterval: 1.2)
+    let practiceExpired = aiP2Snapshot(runner)
+    check(practiceExpired["control"]["practiceActive"].boolValue == false
+          && practiceExpired["control"]["requested"].boolValue == false
+          && practiceExpired["lastEnd"]["reason"].stringValue == "lease_renewal_overdue",
+          "a Practice lease expiry also clears the sequencer and armed state (\(practiceExpired["lastEnd"]))")
+    _ = aiP2Call(runner, "disable")
+    check(aiP2Refusal(runner, "mode.set", aiP2Params(["mode": .string("teleop")])) == nil,
+          "Practice expiry does not leave mode.set permanently refused")
+}
+
 // MARK: 进程内的 CLI 对着进程内的无头宿主
 
 func aiP2CLITests() {
@@ -1233,6 +1406,14 @@ func aiP2CLITests() {
     aiCLIFailure(run(["nt", "set", "/Tuning/kP", "double", "4", "--host", "127.0.0.1"]), .invalidArgument,
                  "direct_write_not_supported", "nt set never dials a server itself")
     aiCLIFailure(run(["nt", "set", "/X", "double", "1", "extra"]), .methodNotFound, "unknown_command", "extra words on nt set")
+    let escaped = run(["nt", "set", "/Tuning/Escaped", "string[]", #"a\,b,c\\d"#])
+    let escapedItems = escaped.first["result"]["value"]["value"].arrayValue ?? []
+    check(escaped.exitCode == 0 && escapedItems.compactMap { $0["text"].stringValue } == ["a,b", "c\\d"],
+          "string[] honors escaped commas and backslashes (\(escaped.first["result"]["value"]))")
+    aiCLIFailure(run(["nt", "set", "/X", "string[]", "bad\\"]), .invalidArgument, "invalid_value",
+                 "a trailing string[] escape")
+    aiCLIFailure(run(["nt", "set", "/X", "string[]", "bad\\q"]), .invalidArgument, "invalid_value",
+                 "an unknown string[] escape")
 
     // input set / clear
     let injected = run(["input", "set", "--axes", "0.5,-0.25", "--buttons", "1,3", "--povs", "90"])
@@ -1245,6 +1426,38 @@ func aiP2CLITests() {
     let cleared = run(["input", "clear"])
     check(cleared.exitCode == 0 && cleared.first["result"]["status"]["control"]["virtualInput"]["neutral"].boolValue == true,
           "input clear returns to neutral")
+    _ = run(["input", "set", "--slot", "0", "--axes", "0.2"])
+    _ = run(["input", "set", "--slot", "1", "--axes", "0.4"])
+    let oneSlot = run(["input", "clear", "--slot", "1"])
+    let remaining = oneSlot.first["result"]["status"]["control"]["virtualInput"]["activeSlots"].arrayValue ?? []
+    check(oneSlot.exitCode == 0 && remaining.count == 1 && remaining.first?["slot"].intValue == 0
+          && remaining.first?["axes"].arrayValue?.first?.doubleValue == 0.2,
+          "input clear --slot clears only that slot (\(remaining))")
+    aiCLIFailure(run(["input", "clear", "--slot", "6"]), .invalidArgument, "invalid_slot",
+                 "input clear validates its slot")
+
+    guard let inputRobot = rig.host.plane.embeddedSimulator else {
+        check(false, "the simulator is up for button 64")
+        return
+    }
+    let inputOwner = rig.client()
+    let inputLease = aiP2Call(inputOwner, "enable", aiP2Params(["duration": .double(10)]))["status"]
+    let inputKeeper = AIP2Keeper(client: inputOwner, leaseID: inputLease["lease"]["id"].intValue ?? 0)
+    let sixtyFourth = run(["input", "set", "--buttons", "64"])
+    let sixtyFourthSlot = sixtyFourth.first["result"]["status"]["control"]["virtualInput"]["activeSlots"].arrayValue?.first ?? [:]
+    check(sixtyFourth.exitCode == 0 && sixtyFourthSlot["buttons"].stringValue == "8000000000000000",
+          "button 64 crosses JSON as the UInt64 high bit (\(sixtyFourth.first["result"]))"
+    )
+    check(aiP2Wait {
+        inputRobot.joysticks.first.map { $0.buttons == (UInt64(1) << 63) && $0.buttonCount == 64 } == true
+    }, "button 64 reaches the simulated robot without signed overflow")
+    let compatible = run(["input", "set", "--buttons", "1,63,64"])
+    check(compatible.exitCode == 0 && aiP2Wait {
+        inputRobot.joysticks.first.map { $0.buttons == ((UInt64(1) << 63) | (UInt64(1) << 62) | 1) } == true
+    }, "buttons 1...63 keep their existing bit positions when combined with button 64")
+    inputKeeper.stop()
+    _ = aiP2Call(inputOwner, "disable")
+    inputOwner.close()
 
     // enable：参数
     aiCLIFailure(run(["enable"]), .invalidArgument, "enable_duration_required", "enable without --duration")
@@ -1799,5 +2012,59 @@ func aiP2ProcessKillTests() {
     check(!FileManager.default.fileExists(atPath: rig.tokenFile), "and takes the token file with it")
     #else
     check(daemonResult != nil, "the daemon is gone")
+    #endif
+}
+
+
+// MARK: #208：真实 CLI 在 settle 无帧期收到停机信号
+
+func aiP2ProcessRunStepSignalTests() {
+    #if os(Windows)
+    check(true, "Windows uses session teardown rather than POSIX signals")
+    #else
+    guard let executable = aiP2CLIExecutable() else {
+        print("  SKIP  aiPhase2ProcessRunStepSignal: the CLI is not built next to the test program")
+        return
+    }
+    guard let rig = try? AIPhase2Rig(label: "proc-run-step-signal") else {
+        check(false, "the quiet run-step rig is built")
+        return
+    }
+    defer { rig.cleanup() }
+    try? rig.host.start()
+    let probe = rig.client()
+    defer { probe.close() }
+    _ = aiP2Call(probe, "sim.start", ["simulator": "embedded"])
+    guard let robot = rig.host.plane.embeddedSimulator else {
+        check(false, "the quiet run-step simulator is directly observable")
+        return
+    }
+    let enabledBefore = robot.enabledPacketCount
+    let settlingRun = AIP2ProcessHandle(
+        executable: executable,
+        arguments: ["run-step", "--duration", "20", "--settle-ms", "2000", "--input", "axes=0.5",
+                    "--sample", "/Tuning/measurement"],
+        environment: rig.environment
+    )
+    do {
+        try settlingRun.start()
+    } catch {
+        check(false, "the settling run-step process starts")
+        return
+    }
+    check(aiP2Wait(timeout: 8) {
+        let status = aiP2Snapshot(probe)
+        return status["control"]["runStepActive"].boolValue == true && status["control"]["enabled"].boolValue == false
+    }, "the run-step signal fixture is in its frameless settle phase")
+    let started = aiP2Now()
+    settlingRun.requestStop()
+    let result = settlingRun.collect(timeout: 5)
+    let elapsed = aiP2Now() - started
+    check(result?.code == AIErrorCode.abortedByHuman.exitCode && elapsed < 1,
+          "SIGTERM closes a quiet run-step stream within one second (\(elapsed)s)")
+    let released = aiP2Wait { aiP2Snapshot(probe)["control"]["runStepActive"].boolValue == false }
+    let after = aiP2Snapshot(probe)
+    check(robot.enabledPacketCount == enabledBefore && after["control"]["enabled"].boolValue == false && released,
+          "the quiet-phase signal never enables the robot and releases the run (packets \(enabledBefore) → \(robot.enabledPacketCount))")
     #endif
 }

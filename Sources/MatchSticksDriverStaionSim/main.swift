@@ -213,7 +213,7 @@ final class SimRobot: @unchecked Sendable {
         w.u16be(batteryRaw)
         w.u8(0x00) // requestDate：首包由 UDP 层改写
 
-        // CPU tag：首字节 u8 = 核数，随后每核 4 档 big-endian float（roboRIO 1.0 实物布局）
+        // CPU tag：首字节 u8 = 核数，随后每核 4 档 big-endian float（0...100 百分比刻度）
         for i in 0 ..< cpuLoads.count {
             let target: Float = (enabled ? 0.55 : 0.12) + Float(sin(t * Double(1.3 + Float(i)))) * 0.1
             cpuLoads[i] = cpuLoads[i] * 0.95 + target * 0.05
@@ -222,16 +222,16 @@ final class SimRobot: @unchecked Sendable {
         cpuTag.u8(UInt8(clamping: cpuLoads.count))
         for load in cpuLoads {
             let clamped = max(0, min(1, load))
-            cpuTag.f32be(clamped * 0.6)
-            cpuTag.f32be(clamped * 0.3)
-            cpuTag.f32be(0.05)
-            cpuTag.f32be(0.05)
+            cpuTag.f32be(clamped * 60)
+            cpuTag.f32be(clamped * 30)
+            cpuTag.f32be(5)
+            cpuTag.f32be(5)
         }
         NICodec.appendTag(0x05, cpuTag.data, to: &w)
 
-        // RAM / Disk
+        // RAM（Block=0 + Free Space）/ Disk
         var ramTag = ByteWriter()
-        ramTag.u32be(190_000_000 + UInt32(abs(Int(sin(t) * 8_000_000))))
+        ramTag.u32be(0)
         ramTag.u32be(2_048 * 1_000_000)
         NICodec.appendTag(0x06, ramTag.data, to: &w)
 

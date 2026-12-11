@@ -229,6 +229,8 @@ func aiPhase2PolicyFileTests() {
         ("modes.json", #"{"level":"simOnly","guardrails":{"allowedModes":["teleop","demo"]}}"#, "policy_file_invalid_allowedModes"),
         ("prefix.json", #"{"level":"simOnly","guardrails":{"nt4WritePrefixAllowlist":["/Tuning/",""]}}"#,
          "policy_file_invalid_nt4WritePrefixAllowlist"),
+        ("newline-prefix.json", #"{"level":"simOnly","guardrails":{"nt4WritePrefixAllowlist":["\n"]}}"#,
+         "policy_file_invalid_nt4WritePrefixAllowlist"),
     ]
     for (name, text, defect) in broken {
         let loaded = AIPolicyFile.load(path: write(name, text))

@@ -39,67 +39,6 @@ struct GamepadKeyHighlight: View {
     }
 }
 
-/// 扳机高亮：只画正面看得见的那一段，亮度跟随行程。
-struct GamepadTriggerHighlight: View {
-    let trigger: GamepadKeyShapes.Trigger
-    let spec: GamepadArtworkSpec
-    let container: CGSize
-    /// 手柄原图，透明通道用来裁掉露出手柄轮廓之外的部分。
-    let artwork: NSImage
-    /// 0…1 的行程；数字扳机按下为 1、松开为 0。
-    let depth: Float
-    var help: String? = nil
-
-    /// 亮度 = 起始不透明度 + 满行程增量 × 行程：半按约 0.55，全按 0.80，静止不画。
-    static let restingOpacity: Double = 0.30
-    static let fullPullOpacity: Double = 0.50
-
-    private var opacity: Double {
-        Self.restingOpacity + Self.fullPullOpacity * Double(min(1, max(0, depth)))
-    }
-
-    var body: some View {
-        Group {
-            switch trigger {
-            case .face(let points):
-                let path = GamepadKeyShape.polygon(points).path(spec: spec, in: container)
-                path.fill(Color.accentColor.opacity(depth > 0.01 ? opacity : 0))
-                    .overlay(path.stroke(Color.accentColor.opacity(depth > 0.01 ? 1 : 0),
-                                         style: StrokeStyle(lineWidth: 3, lineJoin: .round)))
-                    .contentShape(path)
-            case .band(let seam):
-                let band = band(seam)
-                band.fill(Color.accentColor.opacity(depth > 0.01 ? opacity : 0))
-                    .mask(alignment: .topLeading) { silhouette }
-                    .contentShape(band)
-            }
-        }
-        .frame(width: container.width, height: container.height, alignment: .topLeading)
-        .modifier(KeyTooltip(text: help))
-    }
-
-    /// 缝线以上的一大片（远高于手柄）；真正的上沿由手柄轮廓裁出来。
-    private func band(_ seam: [CGPoint]) -> Path {
-        var path = Path()
-        let points = seam.map { spec.displayPoint($0, in: container) }
-        guard let first = points.first, let last = points.last else { return path }
-        path.move(to: CGPoint(x: first.x, y: -container.height))
-        for point in points { path.addLine(to: point) }
-        path.addLine(to: CGPoint(x: last.x, y: -container.height))
-        path.closeSubpath()
-        return path
-    }
-
-    private var silhouette: some View {
-        let frame = spec.displayFrame(in: container)
-        return Image(nsImage: artwork)
-            .resizable()
-            .interpolation(.high)
-            .frame(width: frame.width, height: frame.height)
-            .offset(x: frame.minX, y: frame.minY)
-    }
-}
-
 private struct KeyTooltip: ViewModifier {
     let text: String?
     func body(content: Content) -> some View {

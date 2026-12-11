@@ -56,7 +56,7 @@ final class LoopbackResponder {
             w.u16be(0x0C40) // 12.25V
             w.u8(requestDateSent ? 0x00 : 0x01)
             requestDateSent = true
-            var ram = ByteWriter(); ram.u32be(1); ram.u32be(2)
+            var ram = ByteWriter(); ram.u32be(0); ram.u32be(2)
             NICodec.appendTag(0x06, ram.data, to: &w)
             var disk = ByteWriter(); disk.u32be(3)
             NICodec.appendTag(0x04, disk.data, to: &w)
@@ -237,7 +237,7 @@ func responseDecodeTags() {
     w.u8(trace.raw)
     w.u16be(0x0C80)
     w.u8(0x00) // requestDate
-    var ram = ByteWriter(); ram.u32be(100); ram.u32be(200)
+    var ram = ByteWriter(); ram.u32be(0); ram.u32be(200)
     NICodec.appendTag(0x06, ram.data, to: &w)
     var disk = ByteWriter(); disk.u32be(300)
     NICodec.appendTag(0x04, disk.data, to: &w)
@@ -251,8 +251,8 @@ func responseDecodeTags() {
     check(p?.status.estop == true, "estop bit")
     check(p?.status.brownout == true, "brownout bit")
     check(p?.trace.isRoboRIO == true, "isRoboRIO bit")
-    check(p?.ramUsedBytes == 100, "ram used")
-    check(p?.ramTotalBytes == 200, "ram total")
+    check(p?.ramBlock == 0 && p?.ramFreeBytes == 200, "ram block / free")
+    check(p?.ramUsedBytes == 0 && p?.ramTotalBytes == 200, "ram legacy aliases")
     check(p?.diskFreeBytes == 300, "disk free")
     check(p?.diskFreeBytesValid == true, "合法 4 字节 Disk 布局保留有效值")
     check(abs((p?.can.utilizationPercent ?? 0) - 0.25) < 0.001, "can util")
@@ -390,6 +390,9 @@ func axisEncodingSaturation() {
 
 // MARK: runner
 
+if aiIssue207MsgPackChildRequested() { exit(0) }
+if aiIssue208MetricsChildRequested() { exit(0) }
+
 #if !os(Windows)
 setvbuf(stdout, nil, _IOLBF, 0) // 行缓冲：崩溃前也能看到进度（Windows UCRT 无等价行缓冲语义）
 #endif
@@ -434,6 +437,8 @@ runTest("webuiBoundarySocket", webuiBoundarySocketTests)
 runTest("webuiAdmission", webuiAdmissionTests)
 runTest("nt4LargeFrameAccepted", nt4LargeFrameAcceptedTests)
 runTest("loopbackIntegration", loopbackIntegrationTest)
+runTest("dateTagLifecycle", dateTagLifecycleTests)
+runTest("niTelemetryRotation", niTelemetryRotationTests)
 runTest("refreshConnectionDecision", refreshConnectionDecisionTests)
 runTest("refreshConnectionRebindsImmediately", refreshConnectionRebindsImmediately)
 runTest("refreshConnectionSafety", refreshConnectionSafetyScenario)
@@ -527,6 +532,8 @@ runAIPhase2ContractTests()
 // Phase 2 的内核（ADR-0023）：无头天花板与策略文件、两个被控对象、run-step 的指标与请求校验、回环硬锁的判定
 runAIPhase2KernelTests()
 runAIPhase2HeadlessTests()
+runAIIssue208Tests()
+runAIIssue209Tests()
 // PR #141 评审修复：入站流饿不死成员端的周期推进、发现套接字的网卡绑定、描述符归属、房主写路径、边界
 runTest("matchRoomTransportInboundFlood", matchRoomTransportInboundFloodTests)
 runTest("matchRoomSocketOwnerRetire", matchRoomSocketOwnerRetireTests)

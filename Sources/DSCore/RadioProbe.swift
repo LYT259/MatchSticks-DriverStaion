@@ -251,7 +251,8 @@ public final class RadioProbe {
         // connected / refused（RST）= radio 主机在线；timedOut / unreachable / error = 离线。
         // connect 由 boundedTCPConnect 用 poll 截止时间限时，黑洞链路不再卡探测队列
         // （2026-10-31 断线漏报 ~75s 的直接原因）。
-        switch DSClient.boundedTCPConnect(to: target.host, port: target.port, timeout: configuration.timeout) {
+        switch DSClient.boundedTCPConnect(to: target.host, port: target.port, timeout: configuration.timeout,
+                                          strictInterfaceBinding: true) {
         case .connected(let fd):
             SocketCompat.closeSocket(fd)
             setResult(true)

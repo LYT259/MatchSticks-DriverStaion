@@ -99,7 +99,7 @@ public enum AICLI {
             return commandSimStart(invocation, context, out)
         case "sim" where words.count == 2 && words[1] == "stop":
             return commandControlCall("sim.stop", invocation, context, out)
-        case "mode" where words[1] == "set":
+        case "mode" where words.count >= 2 && words[1] == "set":
             // 缺模式名在这里报（INVALID_ARGUMENT），多出来的词归未知命令
             guard words.count == 3 else {
                 return words.count < 3 ? out.fail(Failure(code: .invalidArgument, message: "mode_required"), data: usage) : unknown()
@@ -652,7 +652,7 @@ public enum AICLI {
                 ["command": "enable", "purpose": "Arm the robot for --duration <seconds> in --mode <mode>. Blocks, renews its own lease and prints a status frame twice a second; Ctrl-C, a kill or the caller going away disables the robot."],
                 ["command": "disable", "purpose": "Disable now and end the active lease. Any session may call it."],
                 ["command": "input set", "purpose": "One virtual joystick slot: --slot N, --axes 0.5,-0.2, --buttons 1,3, --povs 90,-1. Axes are clamped by the host and return to neutral after 0.5 s."],
-                ["command": "input clear", "purpose": "Return virtual joystick input to neutral."],
+                ["command": "input clear", "purpose": "Return virtual joystick input to neutral. --slot N clears only one slot."],
                 ["command": "nt set <topic> <type> <value>", "purpose": "Write one NetworkTables value with an explicit type: boolean, double, int, float, string, raw (base64) or an array such as double[]. Arrays are comma separated."],
                 ["command": "practice start", "purpose": "Run a practice sequence and block until it ends: --countdown, --auto and --teleop seconds. Needs practice in the mode allowlist."],
                 ["command": "practice stop", "purpose": "Abort the practice sequence and disable."],
@@ -726,7 +726,8 @@ public enum AICLI {
         // 选项必须属于这条命令
         let command = invocation.positional.first ?? ""
         let allowed = Set(globalOptions).union(commandOptions[command] ?? [])
-        for name in invocation.values.keys where !allowed.contains(name) {
+        let supplied = Set(invocation.values.keys).union(invocation.lists.keys)
+        for name in supplied.sorted() where !allowed.contains(name) {
             return .failure(Failure(code: .invalidArgument, message: "unknown_option_--\(name)"))
         }
         if let host = invocation.values["host"], host.isEmpty {

@@ -56,6 +56,7 @@ final class HIDInputManager {
     struct DeviceRecord {
         let device: IOHIDDevice
         let uniqueID: String
+        let interfaceID: UInt64
         let name: String
         let vendorID: Int
         let productID: Int
@@ -116,7 +117,10 @@ final class HIDInputManager {
             guard let record = buildRecord(device) else { continue }
             records.append(record)
         }
-        records.sort { $0.uniqueID < $1.uniqueID }
+        records.sort {
+            ($0.uniqueID, $0.usbLocationID ?? 0, $0.interfaceID)
+                < ($1.uniqueID, $1.usbLocationID ?? 0, $1.interfaceID)
+        }
         deviceRecords = records
     }
 
@@ -127,7 +131,23 @@ final class HIDInputManager {
         let productID = (prop(kIOHIDProductIDKey) as? Int) ?? 0
         let usbLocationID = (prop(kIOHIDLocationIDKey) as? Int).flatMap { $0 >= 0 ? UInt32($0) : nil }
         let serial = (prop(kIOHIDSerialNumberKey) as? String) ?? ""
-        let uniqueID = String(format: "%04x:%04x", vendorID, productID) + (serial.isEmpty ? ":\(name)" : ":\(serial)")
+        let physicalID = (prop(kIOHIDPhysicalDeviceUniqueIDKey) as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var interfaceID: UInt64 = 0
+        _ = IORegistryEntryGetRegistryEntryID(IOHIDDeviceGetService(device), &interfaceID)
+        let modelID = String(format: "%04x:%04x", vendorID, productID)
+        let uniqueID: String
+        if !serial.isEmpty {
+            uniqueID = modelID + ":\(serial)"
+        } else if !physicalID.isEmpty {
+            uniqueID = modelID + ":physical:\(physicalID)"
+        } else if usbLocationID == nil && interfaceID != 0 {
+            // 无稳定物理标识时只保证本次连接不串台，不伪造成可跨拔插复用的 ID。
+            uniqueID = modelID + ":registry:\(String(interfaceID, radix: 16))"
+        } else {
+            // USB 匿名设备的实例身份由 GamepadDeviceCatalog 按 location 补齐。
+            uniqueID = modelID + ":\(name)"
+        }
 
         guard let elements = IOHIDDeviceCopyMatchingElements(device, nil, IOOptionBits(kIOHIDOptionsTypeNone)) as? [IOHIDElement] else {
             return nil
@@ -177,7 +197,7 @@ final class HIDInputManager {
             isXbox: isXbox
         )
         return DeviceRecord(
-            device: device, uniqueID: uniqueID, name: name,
+            device: device, uniqueID: uniqueID, interfaceID: interfaceID, name: name,
             vendorID: vendorID, productID: productID,
             axisElements: axisElements, buttonElements: buttonElements, hatElements: hatElements,
             isXbox: isXbox, xinputMap: xinputMap,

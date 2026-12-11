@@ -2,8 +2,7 @@ import AppKit
 import SwiftUI
 import DSCore
 
-/// 按键反馈按真实键形点亮。几何断言对照素材像素；渲染断言把真实的 GamepadSkinView 托管到
-/// 离屏窗口、用脚本输入点亮按键、按屏幕层级合成后取样（模拟输入，不接实体手柄）。
+/// 从原图坐标核对键形，再对真实的 SwiftUI 高亮和行程条做像素取样。
 @MainActor
 func gamepadKeyFeedbackTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
     keyShapeGeometryTests(check)
@@ -154,33 +153,30 @@ private func keyShapeGeometryTests(_ check: (@autoclosure () -> Bool, String) ->
         check(box.width < old.width - 8, "Xbox 中央键键形收进键帽，比旧的 90 像素框小")
     } else { check(false, "Xbox 中央键有键形") }
 
-    // Xbox 扳机：缝线落在触发器暗面与肩键亮面的交界上，弧面不伸到肩键上。
-    if let pixels = artworkPixels("xbox-series") {
-        for (region, x0, x1) in [(GamepadArtworkRegion.triggerL, 215.0, 332.0), (.triggerR, 692.0, 809.0)] {
-            guard case .band(let seam)? = GamepadKeyShapes.trigger(region, for: .xboxSeries) else {
-                check(false, "\(region.rawValue) 是沿缝裁出的弧面")
-                continue
-            }
-            func expected(_ x: Double) -> Double {
-                for (a, b) in zip(seam, seam.dropFirst()) where x >= a.x && x <= b.x { return a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x) }
-                return x < seam[0].x ? seam[0].y : seam[seam.count - 1].y
-            }
-            var columns = 0, onSeam = 0
-            var missed = [Int]()
-            var x = x0
-            while x <= x1 {
-                let y = expected(x)
-                let column = Int(x)
-                let above = (1...4).map { pixels.luminance[Int(y - Double($0)) * pixels.width + column] }.reduce(0, +) / 4
-                let below = (1...4).map { pixels.luminance[Int(y + Double($0)) * pixels.width + column] }.reduce(0, +) / 4
-                columns += 1
-                if below - above > 0.04 { onSeam += 1 } else { missed.append(Int(x)) }
-                x += 1
-            }
-            check(Double(onSeam) / Double(columns) > 0.9, "\(region.rawValue) 缝线上暗下亮，落在触发器与肩键的交界（\(onSeam)/\(columns) 列，未命中的 x：\(missed.map(String.init).joined(separator: " "))）")
-            check(seam.allSatisfy { $0.x >= x0 - 10 && $0.x <= x1 + 10 }, "\(region.rawValue) 弧面只在扳机露出的那一段")
+    let dualSenseBounds: [(GamepadDirection, CGRect)] = [
+        (.up, CGRect(x: 199, y: 138, width: 73, height: 88)),
+        (.down, CGRect(x: 199, y: 249, width: 73, height: 89)),
+        (.left, CGRect(x: 136, y: 201, width: 87, height: 73)),
+        (.right, CGRect(x: 247, y: 201, width: 88, height: 73))
+    ]
+    for (direction, expected) in dualSenseBounds {
+        let box = GamepadKeyShapes.dpad(direction, for: .dualsense)!.bounds
+        check(abs(box.minX - expected.minX) < 3 && abs(box.maxX - expected.maxX) < 3 &&
+              abs(box.minY - expected.minY) < 3 && abs(box.maxY - expected.maxY) < 3,
+              "DualSense \(direction.rawValue) 的四条边对齐原图键缝")
+    }
+    let sony = GamepadLayout.layout(for: .dualsense)
+    for button in 13...16 {
+        let sample = GamepadSample(axes: [], axisUsages: [], buttons: UInt64(1) << (button - 1))
+        let state = sony.state(for: sample)
+        check(state.guide == (button == 13) && (state.extras[.touchpad] == true) == (button == 14) &&
+              (state.extras[.microphone] == true) == (button == 15) && state.unmapped == (button == 16 ? [16] : []),
+              "DualSense 原始键 \(button) 分别传给 PS 标志、触控板、静音和未绑定列表")
+        if button == 15 {
+            let ps4 = GamepadLayout.layout(for: .dualshock4).state(for: sample)
+            check(ps4.extras[.microphone] == nil && ps4.unmapped == [15], "DualShock 4 保留自己的按键映射")
         }
-    } else { check(false, "xbox-series 素材可读取") }
+    }
 }
 
 // MARK: - 渲染：真实的手柄图层，离屏合成后取样
@@ -209,9 +205,18 @@ private struct Capture {
         return Int(blue[i]) - Int(red[i])
     }
 
-    func luminance(x: Double, y: Double) -> Int {
-        guard let i = index(x: x, y: y) else { return 0 }
-        return (Int(red[i]) * 299 + Int(green[i]) * 587 + Int(blue[i]) * 114) / 1000
+    func changedLowerPixels(from idle: Capture, left: Bool) -> Int {
+        guard width == idle.width, height == idle.height, container == idle.container else { return 0 }
+        let columns = left ? 0..<(width / 2) : (width / 2)..<width
+        var count = 0
+        for y in Int(ceil(container.maxY * scale))..<height {
+            for x in columns {
+                let i = y * width + x
+                if abs(Int(red[i]) - Int(idle.red[i])) + abs(Int(green[i]) - Int(idle.green[i])) +
+                    abs(Int(blue[i]) - Int(idle.blue[i])) > 30 { count += 1 }
+            }
+        }
+        return count
     }
 }
 
@@ -223,53 +228,37 @@ private enum KeyFeedbackReview {
     static let points = CGSize(width: 520, height: 332)
     static let scale: CGFloat = 2
 
-    /// USB 页用的同一个 GamepadArtworkOverlay（手柄图 + 下方肩键标签），离屏合成，与屏幕上的
-    /// 层级一致：底色 → 三维摇杆场景（SceneKit 各自离屏渲染）→ SwiftUI 层（按键高亮）。
-    /// 不开可见窗口，按 2 倍分辨率出图。
+    // 静止的摇杆使用原图，SwiftUI 的按键、标签与行程条仍走 USB 页面实际的布局和绘制。
+    private final class ArtworkFrame { var rect = CGRect.zero }
+
     @MainActor
     static func capture(skin: GamepadSkin, state: GamepadElementState, background: NSColor, name: String) -> Capture? {
         let spec = GamepadArtworkCatalog.spec(for: skin)
         let help = GamepadArtworkHelp(button: { _ in nil }, trigger: { _, _ in nil }, stick: { _, _, _ in "" }, dpad: "")
         let overlay = GamepadArtworkOverlay(spec: spec, layout: GamepadLayout.layout(for: skin), state: state, help: help, skin: skin)
-        let host = NSHostingView(rootView: overlay.frame(width: points.width, height: points.height))
-        let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: points.width, height: points.height),
-                              styleMask: [.borderless], backing: .buffered, defer: false)
-        window.contentView = host
-        window.isReleasedWhenClosed = false
-        window.orderFront(nil)
-        defer { window.orderOut(nil); window.close() }
-        host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
-        host.layoutSubtreeIfNeeded()
-
-        // 两个三维摇杆场景视图都铺满手柄图容器，所以它们在宿主视图里的位置就是容器本身。
-        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
-        let scenes = descendants(host).compactMap { $0 as? ThumbstickSceneView }
-        let container = scenes.first.map { $0.convert($0.bounds, to: host) } ?? CGRect(origin: .zero, size: points)
-
-        let width = Int(points.width * scale), height = Int(points.height * scale)
-        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        // 之后都按点作图（左下角为原点），由上下文放大到 2 倍。
-        context.scaleBy(x: scale, y: scale)
-        context.setFillColor(background.cgColor)
-        context.fill(CGRect(origin: .zero, size: points))
-        // 宿主视图原点在左上角、上下文原点在左下角：纵坐标翻过来。
-        for scene in scenes {
-            let snapshot = scene.snapshot()
-            guard let image = snapshot.cgImage(forProposedRect: nil, context: nil, hints: nil),
-                  image.width > 0, image.height > 0 else { continue }
-            let frame = scene.convert(scene.bounds, to: host)
-            context.draw(image, in: CGRect(x: frame.minX, y: points.height - frame.maxY, width: frame.width, height: frame.height))
+        guard let photo = GamepadArtworkImageSource.image(named: spec.imageName) else { return nil }
+        let artworkFrame = ArtworkFrame()
+        let content = overlay.artwork { _ in
+            GeometryReader { geometry in
+                let _ = artworkFrame.rect = geometry.frame(in: .named("key-feedback"))
+                Image(nsImage: photo).resizable().aspectRatio(spec.referenceSize, contentMode: .fit)
+            }
         }
-        // SwiftUI 层叠在最上面。
-        let layer = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8, samplesPerPixel: 4,
-                                     hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: width * 4, bitsPerPixel: 32)!
-        layer.size = points
-        host.cacheDisplay(in: host.bounds, to: layer)
-        if let image = layer.cgImage { context.draw(image, in: CGRect(origin: .zero, size: points)) }
+        .frame(width: points.width, height: points.height)
+        .coordinateSpace(name: "key-feedback")
+        .background(Color(nsColor: background))
+        .environment(\.colorScheme, .dark)
+        .accentColor(.blue)
 
-        guard let image = context.makeImage(), let data = context.data else { return nil }
+        let renderer = ImageRenderer(content: content)
+        renderer.scale = scale
+        guard let image = renderer.cgImage, !artworkFrame.rect.isEmpty else { return nil }
+        let container = artworkFrame.rect
+        let width = image.width, height = image.height
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = context.data else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         if let directory, let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try? png.write(to: directory.appendingPathComponent("\(skin.rawValue)-\(name).png"))
@@ -329,11 +318,6 @@ private func clearOfGlow(_ capture: Capture?) -> CGFloat { 16 / (capture?.points
 
 @MainActor
 private func keyFeedbackRenderTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
-    NSApplication.shared.finishLaunching()
-    let previousPolicy = NSApplication.shared.activationPolicy()
-    NSApplication.shared.setActivationPolicy(.accessory)
-    defer { NSApplication.shared.setActivationPolicy(previousPolicy) }
-
     // 界面深灰底与浅色底：外轮廓的白边在这两种底色上都要看。
     let dark = NSColor(srgbRed: 0.11, green: 0.11, blue: 0.12, alpha: 1)
     let light = NSColor(srgbRed: 0.95, green: 0.95, blue: 0.95, alpha: 1)
@@ -341,10 +325,12 @@ private func keyFeedbackRenderTests(_ check: (@autoclosure () -> Bool, String) -
         KeyFeedbackReview.capture(skin: skin, state: state, background: background ?? dark, name: name)
     }
     func pressed(dpad: Set<GamepadDirection> = [], back: Bool = false, start: Bool = false, guide: Bool = false,
-                 extras: [GamepadExtra: Bool] = [:], triggerL: Float? = nil, triggerR: Float? = nil) -> GamepadElementState {
+                 shoulderL: Bool = false, shoulderR: Bool = false, extras: [GamepadExtra: Bool] = [:], triggerL: Float? = nil, triggerR: Float? = nil) -> GamepadElementState {
         var state = GamepadElementState.neutral
         state.dpad = dpad
         state.back = back; state.start = start; state.guide = guide
+        state.shoulderL = shoulderL
+        state.shoulderR = shoulderR
         state.extras = extras
         if let triggerL { state.triggerL = GamepadTriggerState(pressed: true, depth: triggerL) }
         if let triggerR { state.triggerR = GamepadTriggerState(pressed: true, depth: triggerR) }
@@ -365,32 +351,29 @@ private func keyFeedbackRenderTests(_ check: (@autoclosure () -> Bool, String) -
     }
 
     // 方向键：按哪个方向，只有那一段键面亮，其余三段不亮；键面外不亮。
-    for (skin, direction, name) in [
-        (GamepadSkin.direwolf4, GamepadDirection.up, "dpad-up"), (.direwolf4, .right, "dpad-right"),
-        (.direwolf4, .down, "dpad-down"), (.direwolf4, .left, "dpad-left"),
-        (.xboxSeries, .up, "dpad-up"), (.xboxSeries, .right, "dpad-right"), (.xboxSeries, .down, "dpad-down"), (.xboxSeries, .left, "dpad-left"),
-        (.dualshock4, .up, "dpad-up"), (.dualshock4, .left, "dpad-left"),
-        (.dualsense, .up, "dpad-up"), (.dualsense, .right, "dpad-right"),
-        (.f310, .up, "dpad-up"), (.f310, .down, "dpad-down")] as [(GamepadSkin, GamepadDirection, String)] {
-        guard let shape = GamepadKeyShapes.dpad(direction, for: skin) else { check(false, "\(skin.rawValue) \(direction.rawValue) 有键形"); continue }
+    let controllers = GamepadSkin.allCases.filter { $0 != .extreme3DPro }
+    for skin in controllers {
         let idle = capture(skin, .neutral, "idle")
-        let shot = capture(skin, pressed(dpad: [direction]), name)
-        let on = allLit(shot, idle, shape)
-        // 其余三段取各自的质心（离分界线远，不吃到相邻段描边的辉光）。
-        let others = [GamepadDirection.up, .right, .down, .left].filter { $0 != direction }
-            .compactMap { GamepadKeyShapes.dpad($0, for: skin).map { centroid($0.points) } }
-        let othersMax = allDark(shot, idle, others)
-        let outer = outerPoints(shape, beyond: clearOfGlow(idle))
-        let outerMax = allDark(shot, idle, outer)
-        check(on > 40, "\(skin.rawValue) 按 \(direction.rawValue)：这一段键面亮起（最弱处 Δ蓝红 \(on)）")
-        check(othersMax < 12, "\(skin.rawValue) 按 \(direction.rawValue)：其余三段不亮（Δ蓝红 \(othersMax)）")
-        check(outerMax < 12, "\(skin.rawValue) 按 \(direction.rawValue)：键外不亮（Δ蓝红 \(outerMax)）")
-        if skin == .direwolf4, direction == .up {
-            check(allDark(idle, idle, innerPoints(shape)) < 12, "冰原狼 4 松开时不亮")
+        for direction in GamepadDirection.allCases {
+            guard let shape = GamepadKeyShapes.dpad(direction, for: skin) else { check(false, "\(skin.rawValue) \(direction.rawValue) 有键形"); continue }
+            let shot = capture(skin, pressed(dpad: [direction]), "dpad-\(direction.rawValue)")
+            let on = allLit(shot, idle, shape)
+            // 其余三段取各自的质心（离分界线远，不吃到相邻段描边的辉光）。
+            let others = [GamepadDirection.up, .right, .down, .left].filter { $0 != direction }
+                .compactMap { GamepadKeyShapes.dpad($0, for: skin).map { centroid($0.points) } }
+            let othersMax = allDark(shot, idle, others)
+            let outer = outerPoints(shape, beyond: clearOfGlow(idle))
+            let outerMax = allDark(shot, idle, outer)
+            check(on > 40, "\(skin.rawValue) 按 \(direction.rawValue)：这一段键面亮起（最弱处 Δ蓝红 \(on)）")
+            check(othersMax < 12, "\(skin.rawValue) 按 \(direction.rawValue)：其余三段不亮（Δ蓝红 \(othersMax)）")
+            check(outerMax < 12, "\(skin.rawValue) 按 \(direction.rawValue)：键外不亮（Δ蓝红 \(outerMax)）")
+            if skin == .direwolf4, direction == .up {
+                check(allDark(idle, idle, innerPoints(shape)) < 12, "冰原狼 4 松开时不亮")
+            }
         }
     }
     // 斜按：相邻两段都亮，另外两段不亮。
-    for skin in [GamepadSkin.direwolf4, .xboxSeries] {
+    for skin in controllers {
         let idle = capture(skin, .neutral, "idle")
         let shot = capture(skin, pressed(dpad: [.up, .right]), "dpad-up-right")
         let up = GamepadKeyShapes.dpad(.up, for: skin)!, right = GamepadKeyShapes.dpad(.right, for: skin)!
@@ -412,7 +395,7 @@ private func keyFeedbackRenderTests(_ check: (@autoclosure () -> Bool, String) -
         check(allDark(shot, direwolfIdle, outerPoints(shape, beyond: clearOfGlow(direwolfIdle))) < 12, "冰原狼 4 \(name) 小键：键外不亮")
     }
 
-    // Xbox：中央键贴着圆形键帽；Share 只亮胶囊；扳机只亮露出的弧面，亮度随行程。
+    // Xbox：中央键贴着圆形键帽；Share 只亮胶囊。
     let xboxIdle = capture(.xboxSeries, .neutral, "idle-dark")
     _ = capture(.xboxSeries, .neutral, "idle-light", background: light)
     let xboxGuide = GamepadKeyShapes.key(.guide, for: .xboxSeries)!
@@ -428,15 +411,53 @@ private func keyFeedbackRenderTests(_ check: (@autoclosure () -> Bool, String) -
         check(allLit(shot, xboxIdle, shape) > 40 && allDark(shot, xboxIdle, outerPoints(shape, beyond: clearOfGlow(xboxIdle))) < 12,
               "Xbox \(region == .back ? "View" : "Menu")：亮到圆形键帽的边，键外不亮")
     }
-    let half = capture(.xboxSeries, pressed(triggerL: 0.5), "trigger-l-half")
-    let full = capture(.xboxSeries, pressed(triggerL: 1.0), "trigger-l-full")
-    let right = capture(.xboxSeries, pressed(triggerR: 1.0), "trigger-r-full")
-    let halfTint = lit(half, xboxIdle, 262, 44), fullTint = lit(full, xboxIdle, 262, 44)
-    check(halfTint > 40 && fullTint > halfTint + halfTint / 5, "Xbox 扳机：亮度跟随行程（半按 Δ\(halfTint)，全按 Δ\(fullTint)）")
-    check(lit(full, xboxIdle, 322, 40) > 40 && lit(full, xboxIdle, 240, 58) > 25, "Xbox 左扳机：弧面从左到右都亮")
-    check(lit(full, xboxIdle, 262, 72) < 12 && lit(full, xboxIdle, 300, 66) < 12, "Xbox 左扳机：肩键上不亮")
-    check(lit(full, xboxIdle, 215, 36) < 12 && lit(full, xboxIdle, 250, 22) < 12, "Xbox 左扳机：手柄外不亮")
-    check(lit(right, xboxIdle, 760, 44) > 40 && lit(right, xboxIdle, 262, 44) < 12, "Xbox 右扳机全按：只亮右侧弧面")
+    // 素材像素锚点独立于生产键形。上方两处只跟随各自的肩键，扳机只改变下方自己的行程条。
+    let shoulderPixels: [(GamepadSkin, CGPoint, CGPoint)] = [
+        (.dualsense, CGPoint(x: 235, y: 38), CGPoint(x: 958, y: 38)),
+        (.dualshock4, CGPoint(x: 185, y: 15), CGPoint(x: 780, y: 15)),
+        (.xboxSeries, CGPoint(x: 270, y: 65), CGPoint(x: 753, y: 65)),
+        (.direwolf4, CGPoint(x: 141, y: 20), CGPoint(x: 350, y: 20)),
+        (.f310, CGPoint(x: 185, y: 92), CGPoint(x: 575, y: 92)),
+        (.generic, CGPoint(x: 185, y: 92), CGPoint(x: 575, y: 92))
+    ]
+    for (skin, left, right) in shoulderPixels {
+        // 固定两个模拟轴为零，保证中立和拉动扳机时行程条一直可见，且使用相同布局。
+        func state(_ l: Float = 0, _ r: Float = 0, lb: Bool = false, rb: Bool = false) -> GamepadElementState {
+            var value = pressed(shoulderL: lb, shoulderR: rb)
+            value.triggerL = GamepadTriggerState(pressed: l > 0, depth: l)
+            value.triggerR = GamepadTriggerState(pressed: r > 0, depth: r)
+            return value
+        }
+        guard let idle = capture(skin, state(), "triggers-idle") else { check(false, "\(skin) 肩键截图可读取"); continue }
+        for isLeft in [true, false] {
+            let side = isLeft ? "l" : "r"
+            let shoulder = capture(skin, state(lb: isLeft, rb: !isLeft), "shoulder-\(side)")
+            check(lit(shoulder, idle, isLeft ? left : right) > 40 && lit(shoulder, idle, isLeft ? right : left) < 12,
+                  "\(skin) \(side) 肩键只亮上方对应键面")
+            let half = capture(skin, state(isLeft ? 0.5 : 0, isLeft ? 0 : 0.5), "trigger-\(side)-half")
+            let full = capture(skin, state(isLeft ? 1 : 0, isLeft ? 0 : 1), "trigger-\(side)-full")
+            check(allDark(full, idle, [left, right]) < 12 && allDark(half, idle, [left, right]) < 12,
+                  "\(skin) \(side) 扳机不点亮上方两肩键")
+            let halfPixels = half?.changedLowerPixels(from: idle, left: isLeft) ?? 0
+            let fullPixels = full?.changedLowerPixels(from: idle, left: isLeft) ?? 0
+            check(halfPixels > 25 && fullPixels > halfPixels + 50 && full?.changedLowerPixels(from: idle, left: !isLeft) == 0,
+                  "\(skin) \(side) 扳机下方行程从一半到全满（\(halfPixels) → \(fullPixels)）")
+        }
+    }
+
+    let f310Direct = GamepadLayout.layout(for: .f310, mode: .directInput)
+    func directInput(_ mask: UInt64) -> GamepadElementState {
+        f310Direct.state(for: GamepadSample(axes: [], axisUsages: [], buttons: mask, mode: .directInput))
+    }
+    if let idle = capture(.f310, directInput(0), "direct-input-idle") {
+        for (button, isLeft) in [(7, true), (8, false)] {
+            let shot = capture(.f310, directInput(1 << (button - 1)), "direct-trigger-\(button)")
+            check(lit(shot, idle, 185, 92) < 12 && lit(shot, idle, 575, 92) < 12 &&
+                  (shot?.changedLowerPixels(from: idle, left: isLeft) ?? 0) > 20 &&
+                  shot?.changedLowerPixels(from: idle, left: !isLeft) == 0,
+                  "F310 D 档数字扳机 \(button) 只点亮下方对应指示灯")
+        }
+    } else { check(false, "F310 D 档数字扳机可渲染") }
 
     // PS4：Share / Options 是竖着的胶囊。
     let ps4Idle = capture(.dualshock4, .neutral, "idle")
@@ -445,13 +466,11 @@ private func keyFeedbackRenderTests(_ check: (@autoclosure () -> Bool, String) -
         let shot = capture(.dualshock4, pressed(back: region == .back, start: region == .start), name)
         check(allLit(shot, ps4Idle, shape) > 40 && allDark(shot, ps4Idle, outerPoints(shape, beyond: clearOfGlow(ps4Idle))) < 12, "PS4 \(name) 键：胶囊上下端都亮，键外不亮")
     }
-    // PS5：PS 键亮的是 Logo 下方的长条键；扳机只亮顶角的黑色扳机件。
     let ps5Idle = capture(.dualsense, .neutral, "idle")
-    let psButton = GamepadKeyShapes.key(.guide, for: .dualsense)!
     let ps5Guide = capture(.dualsense, pressed(guide: true), "guide")
-    check(allLit(ps5Guide, ps5Idle, psButton) > 40 && lit(ps5Guide, ps5Idle, 595, 395) < 12, "PS5 PS 键：亮 Logo 下方的长条键，不亮 Logo")
-    let ps5Trigger = capture(.dualsense, pressed(triggerR: 0.5), "trigger-r-half")
-    check(lit(ps5Trigger, ps5Idle, 958, 38) > 40 && lit(ps5Trigger, ps5Idle, 958, 95) < 12, "PS5 右扳机：只亮顶角的黑色扳机件")
+    let ps5Mic = capture(.dualsense, pressed(extras: [.microphone: true]), "microphone")
+    check(lit(ps5Guide, ps5Idle, 592, 391) > 40 && lit(ps5Guide, ps5Idle, 596, 458) < 12, "PS5 PS 键只亮 PS 标志")
+    check(lit(ps5Mic, ps5Idle, 596, 458) > 40 && lit(ps5Mic, ps5Idle, 592, 391) < 12, "PS5 静音键只亮麦克风键")
     let touchpad = GamepadKeyShapes.key(.touchpad, for: .dualsense)!
     let ps5Touch = capture(.dualsense, pressed(extras: [.touchpad: true]), "touchpad")
     check(allLit(ps5Touch, ps5Idle, touchpad, minimum: 30) > 25 && lit(ps5Touch, ps5Idle, 300, 150) < 12, "PS5 触控板：亮到触控板边缘，板外不亮")

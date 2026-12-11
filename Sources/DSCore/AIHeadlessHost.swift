@@ -6,7 +6,7 @@ import Foundation
 // - 权限在内核里钳到 Sim-Only（AIHeadlessCeiling），永不对真机开放；
 // - 独立端点（套接字 ai-cli-headless.sock / 管道名加 -Headless），不占桌面宿主的端点；
 // - 被控对象是本机回环仿真器：进程内的 AISimRobot，或拉起来的 MatchSticksDriverStaionSim；
-// - 每条请求都写审计；审计落不了盘时拒绝一切控制（能看，不能动）；
+// - 每条请求都写审计；审计故障时拒绝新控制，但 disable / practice.stop / input.clear / sim.stop 始终可执行；
 // - 空闲到点自己退出：没有会话，并且仿真器已经停了、或者权限已经空闲撤权。
 
 /// 一次 sim.start 的请求，解析并校验过。
@@ -152,6 +152,7 @@ public final class AIHeadlessHost: AIIPCControlBackend, AIIPCDataSource, @unchec
     private let leaseGuard: AILeaseGuard
     private let gate: AIPolicyGate
     private let lock = NSLock()
+    private let simulatorTransitionLock = NSLock()
     private var host: AIIPCHost?
     private var external: AIHeadlessProcess.Child?
     private var simulatorMode = ""
@@ -264,6 +265,8 @@ public final class AIHeadlessHost: AIIPCControlBackend, AIIPCDataSource, @unchec
 
     /// 先失能归零、收掉仿真器，再摘端点。
     public func stop() {
+        simulatorTransitionLock.lock()
+        defer { simulatorTransitionLock.unlock() }
         lock.lock()
         let wasRunning = running
         running = false
@@ -324,6 +327,8 @@ public final class AIHeadlessHost: AIIPCControlBackend, AIIPCDataSource, @unchec
 
     /// 外部仿真器自己退了（崩溃、被人关掉）：链路已经断在那边，这边把目标摘干净。
     private func reapFallenSimulator() {
+        simulatorTransitionLock.lock()
+        defer { simulatorTransitionLock.unlock() }
         lock.lock()
         let fallen = external.map { !$0.isRunning } ?? false
         if fallen {
@@ -349,15 +354,14 @@ public final class AIHeadlessHost: AIIPCControlBackend, AIIPCDataSource, @unchec
     }
 
     private func adjudicateControl(_ method: String, params: AIJSON, session: String) throws -> AIJSON {
+        let auditExempt = ["disable", "practice.stop", "input.clear", "sim.stop"]
+        if !auditExempt.contains(method) { try requireAudit() }
         switch method {
         case "sim.start":
-            try requireAudit()
             return try startSimulator(params)
         case "sim.stop":
-            // 停永远是允许的：安全的方向，审计不在也照办
             return stopSimulator()
         default:
-            try requireAudit()
             guard plane.isAttached else {
                 throw AIDenial(code: .notConnected, reason: "target_not_attached", data: ["hint": .string("run sim start first")])
             }
@@ -401,9 +405,15 @@ public final class AIHeadlessHost: AIIPCControlBackend, AIIPCDataSource, @unchec
         plane.sessionEnded(session)
     }
 
-    /// 审计落不了盘时拒绝一切控制：没有人能事后查到的控制不算数。
+    /// 审计写盘失败时立即失能；停机与清理命令由调用方继续放行。
+    public func auditWriteFailed() {
+        plane.auditWriteFailed()
+    }
+
+    /// 新控制要求审计对象存在且运行期写盘健康；失败时先失能再拒绝。
     private func requireAudit() throws {
-        guard audit != nil else {
+        guard let audit, audit.isWriteHealthy else {
+            plane.auditWriteFailed()
             throw AIDenial(code: .unavailable, reason: "audit_log_unavailable",
                            data: ["directory": .string(auditDirectory.path)])
         }
@@ -427,6 +437,8 @@ public final class AIHeadlessHost: AIIPCControlBackend, AIIPCDataSource, @unchec
     }
 
     private func startSimulator(_ params: AIJSON) throws -> AIJSON {
+        simulatorTransitionLock.lock()
+        defer { simulatorTransitionLock.unlock() }
         // 档位是 Off 时连读都不给，起仿真器也没有意义
         if let denial = gate.adjudicate(.read(.status)) { throw denial }
         let request = try AISimulatorRequest.parse(params)
@@ -505,7 +517,7 @@ public final class AIHeadlessHost: AIIPCControlBackend, AIIPCDataSource, @unchec
                 break
             } catch let denial as AIDenial {
                 failure = denial
-                if denial.code == .deniedByPolicy { break }
+                if [.deniedByPolicy, .exceededLimit, .invalidArgument].contains(denial.code) { break }
             } catch {
                 failure = error
             }
@@ -541,6 +553,8 @@ public final class AIHeadlessHost: AIIPCControlBackend, AIIPCDataSource, @unchec
     }
 
     private func stopSimulator() -> AIJSON {
+        simulatorTransitionLock.lock()
+        defer { simulatorTransitionLock.unlock() }
         lock.lock()
         let attached = plane.isAttached
         let child = external
@@ -559,6 +573,7 @@ public final class AIHeadlessHost: AIIPCControlBackend, AIIPCDataSource, @unchec
     // MARK: AIIPCDataSource
 
     public func statusSnapshot() -> AIJSON {
+        plane.poll()
         var snapshot = plane.statusJSON.objectValue ?? [:]
         snapshot["host"] = "headless"
         snapshot["ceiling"] = .string(AIHeadlessCeiling.name(for: controlCeiling))
