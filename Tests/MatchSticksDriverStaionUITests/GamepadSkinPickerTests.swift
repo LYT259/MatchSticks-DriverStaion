@@ -59,13 +59,59 @@ private func gamepadTestSceneViews(in view: NSView) -> [ThumbstickSceneView] {
     gamepadTestDescendants(view).compactMap { $0 as? ThumbstickSceneView }
 }
 
-/// 三维摇杆场景的机身贴图宽度 = 该造型原图宽度（PS4 967、Xbox 1023）。
 @MainActor
-private func gamepadTestBodyImageWidth(_ scene: SCNScene?) -> Int? {
-    guard let contents = scene?.rootNode.childNode(withName: "body", recursively: false)?
+private func gamepadTestImageSize(named name: String, in scene: SCNScene?) -> CGSize? {
+    guard let contents = scene?.rootNode.childNode(withName: name, recursively: false)?
         .geometry?.materials.first?.diffuse.contents,
         CFGetTypeID(contents as CFTypeRef) == CGImage.typeID else { return nil }
-    return (contents as! CGImage).width
+    let image = contents as! CGImage
+    return CGSize(width: image.width, height: image.height)
+}
+
+/// 左侧使用整张机身图，右侧只使用井口周围的面板；右侧不得再挂整张机身图。
+@MainActor
+private func gamepadTestPanelImageSizes(in view: NSView) -> (body: CGSize, rim: CGSize)? {
+    let scenes = gamepadTestSceneViews(in: view)
+    guard scenes.count == 2 else { return nil }
+    var body: CGSize?
+    var rim: CGSize?
+    for scene in scenes {
+        let bodyImage = gamepadTestImageSize(named: "body", in: scene.scene)
+        let rimImage = gamepadTestImageSize(named: "socketRim", in: scene.scene)
+        if let bodyImage, rimImage == nil {
+            guard body == nil else { return nil }
+            body = bodyImage
+        } else if let rimImage, bodyImage == nil {
+            guard rim == nil else { return nil }
+            rim = rimImage
+        } else {
+            return nil
+        }
+    }
+    guard let body, let rim else { return nil }
+    return (body, rim)
+}
+
+private func gamepadTestExpectedPanelImageSizes(for spec: GamepadArtworkSpec) -> (body: CGSize, rim: CGSize)? {
+    guard let sourceWell = spec.regions[.rightStick], let cap = spec.regions[.rightStickCap] else { return nil }
+    let imageBounds = CGRect(origin: .zero, size: spec.referenceSize)
+    let surrounds = sourceWell.insetBy(dx: -cap.width / 2, dy: -cap.height / 2).integral.intersection(imageBounds)
+    return (spec.referenceSize, surrounds.size)
+}
+
+@MainActor
+private func gamepadTestPanelImagesMatch(in view: NSView, spec: GamepadArtworkSpec) -> Bool {
+    guard let actual = gamepadTestPanelImageSizes(in: view),
+          let expected = gamepadTestExpectedPanelImageSizes(for: spec) else { return false }
+    return actual.body == expected.body && actual.rim == expected.rim
+}
+
+@MainActor
+private func gamepadTestShowOnTargetScreen(_ window: NSWindow) -> Bool {
+    WindowScreenPolicy.place(window)
+    window.orderFront(nil)
+    guard let target = WindowScreenPolicy.targetScreen(), window.screen === target else { return false }
+    return target.visibleFrame.contains(window.frame)
 }
 
 @MainActor
@@ -131,33 +177,31 @@ func gamepadSkinOverrideRefreshTests(_ check: (@autoclosure () -> Bool, String) 
                           styleMask: [.borderless], backing: .buffered, defer: false)
     window.contentView = host
     window.isReleasedWhenClosed = false
-    window.orderFront(nil)
+    check(gamepadTestShowOnTargetScreen(window), "即时刷新测试窗口落在目标屏可见区")
     defer { window.orderOut(nil); window.close() }
     host.layoutSubtreeIfNeeded()
     host.display()
     gamepadTestSettle()
-    let ps4Width = Int(GamepadArtworkCatalog.spec(for: .dualshock4).referenceSize.width)
-    let xboxWidth = Int(GamepadArtworkCatalog.spec(for: .xboxSeries).referenceSize.width)
-    func sceneWidths() -> [Int] {
-        gamepadTestSceneViews(in: host).compactMap { gamepadTestBodyImageWidth($0.scene) }
+    func panelImagesMatch(_ skin: GamepadSkin) -> Bool {
+        gamepadTestPanelImagesMatch(in: host, spec: GamepadArtworkCatalog.spec(for: skin))
     }
-    check(probe.skin == .dualshock4 && sceneWidths() == [ps4Width, ps4Width],
-          "托管的手柄造型首帧画出 PS4 图片")
+    check(probe.skin == .dualshock4 && panelImagesMatch(.dualshock4),
+          "托管的手柄造型首帧左右场景分别画出 PS4 机身与井口面板")
 
     // 改型号：不重新发布槽位，也没有任何轴/按键输入。
     let evaluationsBefore = probe.evaluations
     model.setGamepadSkinOverride(.xboxSeries, for: slot)
     gamepadTestSettle()
     check(probe.evaluations > evaluationsBefore, "改型号后读取造型的视图立即重画，不等待轴/按键变化")
-    check(probe.skin == .xboxSeries && sceneWidths() == [xboxWidth, xboxWidth],
-          "重画后的三维摇杆场景换成 Xbox 图片")
+    check(probe.skin == .xboxSeries && panelImagesMatch(.xboxSeries),
+          "重画后左右三维摇杆场景当场换成 Xbox 机身与井口面板")
 
     let evaluationsXbox = probe.evaluations
     model.setGamepadSkinOverride(nil, for: slot)
     gamepadTestSettle()
     check(probe.evaluations > evaluationsXbox && probe.skin == .dualshock4 &&
-          sceneWidths() == [ps4Width, ps4Width],
-          "改回自动识别后立即恢复 PS4 图片")
+          panelImagesMatch(.dualshock4),
+          "改回自动识别后左右场景立即恢复 PS4 机身与井口面板")
 }
 
 /// 真实界面路径（用户的复现步骤）：托管 USB 设备页 → 在辅助功能树里找到槽位卡的
@@ -277,7 +321,9 @@ func gamepadSkinPickerCardRefreshTests(_ check: (@autoclosure () -> Bool, String
         }
         click(trigger, in: window)
         gamepadTestSettle()
-        guard let popover = visiblePopover(excluding: window) else { return false }
+        guard let popover = visiblePopover(excluding: window),
+              let target = WindowScreenPolicy.targetScreen(),
+              popover.screen === target, target.visibleFrame.contains(popover.frame) else { return false }
         setQuery(query, in: popover)
         key(36, "\r", in: popover)
         return true
@@ -306,23 +352,21 @@ func gamepadSkinPickerCardRefreshTests(_ check: (@autoclosure () -> Bool, String
                           styleMask: [.titled], backing: .buffered, defer: false)
     window.contentView = host
     window.isReleasedWhenClosed = false
-    window.orderFront(nil)
+    check(gamepadTestShowOnTargetScreen(window), "USB 页测试窗口落在目标屏可见区")
     window.layoutIfNeeded()
     host.layoutSubtreeIfNeeded()
     gamepadTestSettle(0.4)
     defer { visiblePopover(excluding: window)?.close(); window.close() }
 
-    let ps4Width = Int(GamepadArtworkCatalog.spec(for: .dualshock4).referenceSize.width)
-    let xboxWidth = Int(GamepadArtworkCatalog.spec(for: .xboxSeries).referenceSize.width)
-    func sceneWidths() -> [Int] {
-        gamepadTestSceneViews(in: host).compactMap { gamepadTestBodyImageWidth($0.scene) }
+    func panelImagesMatch(_ skin: GamepadSkin) -> Bool {
+        gamepadTestPanelImagesMatch(in: host, spec: GamepadArtworkCatalog.spec(for: skin))
     }
     func artworkLabel() -> String? {
         axNode(role: nil, labelPrefix: tr("手柄造型 · "), in: host)
             .flatMap { axAttribute($0, "accessibilityLabel") as? String }
     }
-    check(sceneWidths() == [ps4Width, ps4Width] && artworkLabel() == tr("手柄造型 · %@", GamepadSkin.dualshock4.displayName),
-          "USB 设备页首帧：槽位卡画出自动识别的 PS4 图片")
+    check(panelImagesMatch(.dualshock4) && artworkLabel() == tr("手柄造型 · %@", GamepadSkin.dualshock4.displayName),
+          "USB 设备页首帧：左右场景分别画出自动识别的 PS4 机身与井口面板")
 
     let pickedXbox = pick("Xbox", triggerLabel: tr("手柄造型"), in: window, host: host)
     check(pickedXbox, "点开槽位卡的「手柄造型」下拉并回车选中 Xbox")
@@ -330,8 +374,8 @@ func gamepadSkinPickerCardRefreshTests(_ check: (@autoclosure () -> Bool, String
     check(visiblePopover(excluding: window) == nil && model.gamepadSkinOverride(for: slot) == .xboxSeries,
           "回车后下拉关闭，手动覆盖写入模型")
     // 没有重新发布槽位，也没有任何轴/按键输入。
-    check(sceneWidths() == [xboxWidth, xboxWidth] && artworkLabel() == tr("手柄造型 · %@", GamepadSkin.xboxSeries.displayName),
-          "改型号后卡片的手柄图片当场换成 Xbox，不用动摇杆或按键")
+    check(panelImagesMatch(.xboxSeries) && artworkLabel() == tr("手柄造型 · %@", GamepadSkin.xboxSeries.displayName),
+          "改型号后左右场景当场换成 Xbox 机身与井口面板，不用动摇杆或按键")
     check(axNode(role: NSAccessibility.Role.button.rawValue, label: tr("手柄造型"), in: host)
             .flatMap { axAttribute($0, "accessibilityValue") as? String } == GamepadSkin.xboxSeries.displayName,
           "下拉自己的显示文字同步变成 Xbox")
@@ -339,7 +383,7 @@ func gamepadSkinPickerCardRefreshTests(_ check: (@autoclosure () -> Bool, String
     let pickedAuto = pick("自动检测", triggerLabel: tr("手柄造型"), in: window, host: host)
     check(pickedAuto, "再次点开下拉并回车选回自动识别")
     guard pickedAuto else { return }
-    check(model.gamepadSkinOverride(for: slot) == nil && sceneWidths() == [ps4Width, ps4Width] &&
+    check(model.gamepadSkinOverride(for: slot) == nil && panelImagesMatch(.dualshock4) &&
           artworkLabel() == tr("手柄造型 · %@", GamepadSkin.dualshock4.displayName),
-          "改回自动识别后卡片当场恢复 PS4 图片")
+          "改回自动识别后左右场景当场恢复 PS4 机身与井口面板")
 }
