@@ -44,7 +44,7 @@ ss_udp_filter() {
 CONFIG=()
 for arg in "$@"; do
     case "$arg" in
-        --release) CONFIG+=(--release) ;;
+        --release) CONFIG+=(-c release) ;;
         --filter-netstat) netstat_filter; exit $? ;;
         --filter-ss) ss_udp_filter; exit $? ;;
         -h|--help) sed -n '2,/^set -euo pipefail/{/^set -euo pipefail/!p;}' "$0"; exit 0 ;;
