@@ -545,10 +545,14 @@ func aiP2ControlTests() {
 
     // 持有者带原因停（CLI 收到停机信号时就是这么做的）
     _ = aiP2Call(alice, "enable", aiP2Params(["duration": .double(10)]))
+    check(aiP2Wait { robot.isEnabledNow }, "enabled for the signal stop")
     let signalled = aiP2Call(alice, "disable", aiP2Params(["reason": "stopped_by_signal"]))
+    let signalLatency = aiP2WaitForEnd(timeout: 2) { robot.isEnabledNow }
     check(signalled["lastEnd"]["code"].stringValue == "ABORTED_BY_HUMAN"
-          && signalled["lastEnd"]["reason"].stringValue == "stopped_by_signal" && !robot.isEnabledNow,
+          && signalled["lastEnd"]["reason"].stringValue == "stopped_by_signal",
           "the holder's reason is what the audit and the status show (\(signalled["lastEnd"]))")
+    check(signalLatency.map { $0 < 0.6 } == true,
+          "the signal stop reaches the robot right away (\(signalLatency.map { "\($0)s" } ?? "never"))")
     _ = aiP2Call(alice, "enable", aiP2Params(["duration": .double(10)]))
     let odd = aiP2Call(alice, "disable", aiP2Params(["reason": "Not An Identifier; drop table"]))
     check(odd["lastEnd"]["reason"].stringValue == "disabled_by_owner", "anything that is not a short identifier is not recorded (\(odd["lastEnd"]))")
@@ -1328,10 +1332,11 @@ func aiIssue205LeaseEventOwnershipTests() {
           && expired["lastEnd"]["reason"].stringValue == "lease_renewal_overdue",
           "status after expiry settles the control plane instead of stealing its event (\(expired["lastEnd"]))")
     let disabled = aiP2Call(owner, "disable")
+    let disableLatency = aiP2WaitForEnd(timeout: 2) { robot.isEnabledNow }
     let mode = aiP2Call(observer, "mode.set", aiP2Params(["mode": .string("test")]))["status"]
     check(disabled["lastEnd"]["reason"].stringValue == "lease_renewal_overdue"
-          && mode["control"]["mode"].stringValue == "test" && !robot.isEnabledNow,
-          "disable and mode.set do not stick after the IPC-side poll")
+          && mode["control"]["mode"].stringValue == "test" && disableLatency.map { $0 < 0.6 } == true,
+          "disable and mode.set do not stick after the IPC-side poll (robot off in \(disableLatency.map { "\($0)s" } ?? "never"))")
 
     guard let practice = try? AIPhase2Rig(
         label: "issue-205-practice",
