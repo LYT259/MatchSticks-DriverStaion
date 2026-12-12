@@ -2270,6 +2270,12 @@ private func roomBridgeMissedStartAndShutdownTests() {
         check(roomCall(hostBridge, "set_duration", ["phase": phase, "seconds": 1]).ok, "第 \(phase) 段 1 秒")
     }
     check(roomCall(member, "set_ready", ["ready": true]).ok, "成员 Ready")
+    let readyBeforeStart = roomBridgeWait(3) {
+        memberRecord(hostBridge, 2)?["isReady"] as? Bool == true &&
+        memberRecord(hostBridge, 2)?["isConnected"] as? Bool == true
+    }
+    check(readyBeforeStart, "开赛前房主确认成员 Ready 且在线（成员=\(memberRecord(hostBridge, 2) ?? [:])；stage=\(stage(member))；state=\(text(roomView(member), "snapshot.state.kind") ?? "nil")；run=\(runState(member))；consent=\(roomConsent(member))）")
+    guard readyBeforeStart else { return }
     check(roomCall(hostBridge, "set_ready", ["ready": true]).ok, "房主 Ready")
     // 开赛前成员时钟前跳：时钟估计还停在跳变前（跳变被 2 秒跳变门限挡在窗口外），开赛时刻落到本机「过去」
     jumpClock.jumpAhead(1.2)
@@ -2301,6 +2307,12 @@ private func roomBridgeMissedStartAndShutdownTests() {
         check(roomCall(hostBridge2, "set_duration", ["phase": phase, "seconds": 1]).ok, "第 \(phase) 段 1 秒")
     }
     check(roomCall(memberB, "set_ready", ["ready": true]).ok, "成员 Ready")
+    let readyBeforeDrop = roomBridgeWait(3) {
+        memberRecord(hostBridge2, 2)?["isReady"] as? Bool == true &&
+        memberRecord(hostBridge2, 2)?["isConnected"] as? Bool == true
+    }
+    check(readyBeforeDrop, "被移出前房主确认成员 Ready 且在线（成员=\(memberRecord(hostBridge2, 2) ?? [:])；stage=\(stage(memberB))；state=\(text(roomView(memberB), "snapshot.state.kind") ?? "nil")；run=\(runState(memberB))；consent=\(roomConsent(memberB))）")
+    guard readyBeforeDrop else { return }
     check(roomCall(hostBridge2, "set_ready", ["ready": true]).ok, "房主 Ready")
     check(roomCall(hostBridge2, "start_match").ok, "房主开赛")
     check(roomBridgeWait(4) { control(hostBridge2).enabled }, "房主起跑")
