@@ -13,3 +13,6 @@
 .conn-footer { display: flex; align-items: flex-start; gap: 12px; }
 .empty-telemetry { flex: 1 1 0; min-height: 80px; display: flex; align-items: center; justify-content: center; }
 .robot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; align-items: start; }
+.robot-core { display: flex; flex-direction: column; gap: 6px; }
+.robot-core .progress-fill { min-width: 0; }
+.robot-core .progress-fill.high { background: var(--danger); }

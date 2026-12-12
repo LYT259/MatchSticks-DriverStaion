@@ -53,8 +53,8 @@
 
 - `0x01` Joystick Output（可多条 7B 记录）：outputs u32 + 左/右 rumble u16
 - `0x04` Disk：已核查 4 字节 payload 为剩余空间 u32；2026-12-05 roboRIO 1.0 与 2026-12-09 roboRIO 2.0 实物均下发 8 字节 payload（roboRIO 2.0 实测以 `0x1000` 步长递减，数值量级符合 SD 卡可用字节的 u64 BE，但最终语义仍待二次核实）。解码保留标签存在事实，当前只有 4 字节布局令 `diskFreeBytesValid=true`；未知布局不发布数值，UI 显示「待复核」，FFI 不返回伪造的容量
-- `0x05` CPU：**核数为 u8** + 每核 4×big-endian float32（time-critical/above/normal/low，**实机数值为 0–100 百分比刻度**）；依据 = 2026-12-05 roboRIO 1.0（`DSCoreTests rio1CPUCountAndCoreGolden`）与 2026-12-09 roboRIO 2.0（`cores=2`，单核和 ~75–96）双代实物抓包；后端解码与模拟器均保持 0–100 刻度，视图展示迁移留待 Antigravity（#223）
-- `0x06` RAM：**Block u32（两代实机均恒为 `0x00000000`）+ Free Space u32（可用内存字节数）**；依据 = `frcnetworking` 规格与 2026-12-05 roboRIO 1.0（1,038 包）及 2026-12-09 roboRIO 2.0（2,452 包）双代实物抓包；`DSCore` 暴露 `ramBlock` / `ramFreeBytes`，旧 `ramUsedBytes` / `ramTotalBytes` 保留原始双字段兼容映射，视图展示迁移留待 Antigravity（#223）
+- `0x05` CPU：**核数为 u8** + 每核 4×big-endian float32（time-critical/above/normal/low，**实机数值为 0–100 百分比刻度**）；依据 = 2026-12-05 roboRIO 1.0（`DSCoreTests rio1CPUCountAndCoreGolden`）与 2026-12-09 roboRIO 2.0（`cores=2`，单核和 ~75–96）双代实物抓包；解码、模拟器和界面均使用 0–100 刻度。界面逐核合计四档，历史图纵轴为 0–100%（#223）
+- `0x06` RAM：**Block u32（两代实机均恒为 `0x00000000`）+ Free Space u32（可用内存字节数）**；依据 = `frcnetworking` 规格与 2026-12-05 roboRIO 1.0（1,038 包）及 2026-12-09 roboRIO 2.0（2,452 包）双代实物抓包；`DSCore` 暴露 `ramBlock` / `ramFreeBytes`，旧 `ramUsedBytes` / `ramTotalBytes` 仅保留原始双字段兼容映射。界面显示空闲内存，不据此推算已用或总容量（#223）
 - `0x08` PDP Log / `0x09` 未知：跳过（未解析；2026-12-09 roboRIO 2.0 全程未观察到 `0x08`）
 - `0x0E` CAN：利用率 f32（0–1 刻度）+ BusOff u32 + TxFull u32 + RxErr u8 + TxErr u8（2026-12-05 roboRIO 1.0 与 2026-12-09 roboRIO 2.0 均核实为 14 字节）
 - **遥测 tag 轮转节奏（2026-12-05 / 2026-12-09 两代实测一致）**：约 80% 应答为 8 字节裸头，`0x0E` CAN 约每 10 包（~5Hz）下发，`0x04`/`0x05`/`0x06` 各约每 50 包（~1Hz）轮转下发，偶见双 tag 组合；`DSModel` 与 `CoreBridge` 按 `presentTags` 增量保留，裸头不清缓存，断链与切目标统一清空（#223）
