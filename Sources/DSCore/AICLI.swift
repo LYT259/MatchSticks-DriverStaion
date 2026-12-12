@@ -199,7 +199,7 @@ public enum AICLI {
         }
         defer { client.close() }
         do {
-            try client.stream(method, params: params) { result, final in
+            try client.stream(method, params: method == "status" ? [:] : params) { result, final in
                 out.emit(["ok": true, "final": .bool(final), "result": result])
             }
             return 0
