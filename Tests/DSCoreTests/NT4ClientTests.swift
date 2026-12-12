@@ -713,8 +713,10 @@ func nt4ClientFrameTests() {
     check(latest == .raw(Data([9, 8])) && seen.all().last(where: { $0.topicName == "/Std" })?.value == latest,
           "the latest value per topic is kept while connected (\(String(describing: latest)))")
     check(ntWait { if case .disconnected = client.state { return true }; return false }, "the client disconnects when the server closes")
+    check(ntWait { pongBox.load() != nil }, "the fake server receives the pong")
     let pong = pongBox.load()
     check(pong?.opcode == 0xA && pong?.payload == Data("hi".utf8), "a ping is answered with a masked pong carrying the same payload (\(String(describing: pong?.opcode)))")
+    check(ntWait { closeBox.load() != nil }, "the fake server receives the close reply")
     let closeReply = closeBox.load()
     check(closeReply?.opcode == 0x8, "the client answers a close frame with a close frame (\(String(describing: closeReply?.opcode)))")
 
