@@ -330,7 +330,13 @@ private func makeRoomPair(memberCount: Int = 1, host: RoomNode? = nil,
             return hits.contains { ($0["roomCode"] as? String) == code && ($0["port"] as? Int) == port }
         }
     }
-    check(discovered, "成员经 UDP 发现房主（房间码 \(code)，端口 \(port)）")
+    let discoveryDiagnostics = discovered ? "" : ([hostNode] + members).map { node in
+        let view = roomView(node.bridge)
+        let hits = path(view, "discovery.hits") as? [[String: Any]] ?? []
+        let logs = polledLogs(node.bridge).filter { $0.contains("Room discovery") }
+        return "stage=\(stage(node.bridge))，hits=\(hits)，发现日志=\(logs)"
+    }.joined(separator: "；")
+    check(discovered, "成员经 UDP 发现房主（房间码 \(code)，端口 \(port)）\(discoveryDiagnostics)")
     guard discovered else { return abandon() }
     // #215：逐名等待入房确认，避免多成员并发 TCP accept 竞态打乱 memberID 与 members[index] 的对应关系。
     for (index, node) in members.enumerated() {
@@ -1454,14 +1460,27 @@ private func roomBridgeEndToEndTests() {
     func startMatch(label: String) -> (host: RobotChange, member: RobotChange)? {
         for bridge in [hostBridge, memberBridge] {
             let ready = roomCall(bridge, "set_ready", ["ready": true])
-            check(ready.ok, "\(label)：Ready（\(ready.code ?? "ok")）")
+            check(ready.ok, "\(label)：Ready（\(ready.code ?? "ok")；stage=\(stage(bridge))；state=\(text(roomView(bridge), "snapshot.state.kind") ?? "nil")）")
+            guard ready.ok else { return nil }
         }
+        let readyPair = roomBridgeWait(3) {
+            [1, 2].allSatisfy { id in
+                memberRecord(hostBridge, id)?["isReady"] as? Bool == true &&
+                memberRecord(hostBridge, id)?["isConnected"] as? Bool == true
+            }
+        }
+        check(readyPair, "\(label)：房主快照确认两台均 Ready 且已连接（\(memberRecord(hostBridge, 1) ?? [:])；\(memberRecord(hostBridge, 2) ?? [:])）")
+        guard readyPair else { return nil }
         check(flag(roomView(hostBridge), "start.canStart"), "\(label)：房主可以开赛")
+        guard flag(roomView(hostBridge), "start.canStart") else { return nil }
         let hostMark = hostRobot.changes.count
         let memberMark = memberRobot.changes.count
         let sent = roomCall(hostBridge, "start_match")
         check(sent.ok, "\(label)：房主发起同步开赛（\(sent.code ?? "ok")）")
-        check(roomBridgeWait(2) { runState(hostBridge) == "armed" && runState(memberBridge) == "armed" }, "\(label)：两台都武装")
+        guard sent.ok else { return nil }
+        let armed = roomBridgeWait(2) { runState(hostBridge) == "armed" && runState(memberBridge) == "armed" }
+        check(armed, "\(label)：两台都武装（host=\(runState(hostBridge))；member=\(runState(memberBridge))）")
+        guard armed else { return nil }
         check(!control(hostBridge).enabled && !control(memberBridge).enabled, "\(label)：武装期间不使能")
         guard let hostStart = robotChange(hostRobot, since: hostMark, timeout: 3, where: { $0.enabled && $0.mode == 2 }),
               let memberStart = robotChange(memberRobot, since: memberMark, timeout: 3, where: { $0.enabled && $0.mode == 2 }) else {
@@ -1470,9 +1489,22 @@ private func roomBridgeEndToEndTests() {
         }
         return (hostStart, memberStart)
     }
-    func backToLobby(label: String) {
+    func backToLobby(label: String) -> Bool {
         let returned = roomCall(hostBridge, "return_to_lobby")
         check(returned.ok, "\(label)：回大厅（\(returned.code ?? "ok")）")
+        guard returned.ok else { return false }
+        let synchronized = roomBridgeWait(3) {
+            stage(hostBridge) == "hosting" && stage(memberBridge) == "inRoom" &&
+            [hostBridge, memberBridge].allSatisfy { bridge in
+                text(roomView(bridge), "snapshot.state.kind") == "lobby" &&
+                ["finished", "aborted"].contains(runState(bridge))
+            } && [1, 2].allSatisfy { memberRecord(hostBridge, $0)?["isConnected"] as? Bool == true }
+        }
+        let actual = [hostBridge, memberBridge].map {
+            "stage=\(stage($0))，state=\(text(roomView($0), "snapshot.state.kind") ?? "nil")，run=\(runState($0))"
+        }.joined(separator: "；")
+        check(synchronized, "\(label)：两端均已回到大厅、上一局已结束且仍连接（\(actual)；房主成员=\(memberRecord(hostBridge, 1) ?? [:]) / \(memberRecord(hostBridge, 2) ?? [:])）")
+        return synchronized
     }
 
     // 第一局：整局走完；成员在 Auto 中途按 Return
@@ -1507,7 +1539,7 @@ private func roomBridgeEndToEndTests() {
     let memberEnabled = memberRobot.changes.dropFirst(memberMark).filter(\.enabled)
     check(memberEnabled.isEmpty, "成员：Return 之后整局再没有使能过（\(memberEnabled.count) 次）")
     check(runState(memberBridge) == "aborted", "成员：本局仍是「已中止」")
-    backToLobby(label: "第一局")
+    guard backToLobby(label: "第一局") else { return }
 
     // 第二局：成员的机器人回传远端急停 → 立即同步失能并中止；房主中止本局 → 房主本车立即失能
     memberRobot.remoteEstop = false
@@ -1529,7 +1561,7 @@ private func roomBridgeEndToEndTests() {
     check(roomBridgeWait(2) { runState(hostBridge) == "finished" }, "房主：本局结束")
     check(roomBridgeWait(2) { text(roomView(memberBridge), "snapshot.state.kind") == "finished" }, "成员：看到房间那一局已结束")
     memberRobot.remoteEstop = false
-    backToLobby(label: "第二局")
+    guard backToLobby(label: "第二局") else { return }
 
     // 第三局：两台都完整走完 Auto（2 秒）→ Transition（1 秒）→ Teleop（3 秒）→ 自动失能
     memberRobot.remoteEstop = false
@@ -1554,7 +1586,7 @@ private func roomBridgeEndToEndTests() {
     check(!control(memberBridge).enabled && !control(hostBridge).enabled, "第三局结束：两台都自动失能")
     check(memberRobot.changes.last?.enabled == false && hostRobot.changes.last?.enabled == false, "两台机器人最后收到的都是失能")
     check(bridgeStatus(memberBridge).canEnable && bridgeStatus(hostBridge).canStartPractice, "第三局结束：两台的手动使能与单机 Practice 重新可用")
-    backToLobby(label: "第三局")
+    guard backToLobby(label: "第三局") else { return }
 
     // 关房：成员当刻失能并不再留在房间里
     check(roomCall(hostBridge, "close_room").ok, "关房")
