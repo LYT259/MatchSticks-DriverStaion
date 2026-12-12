@@ -61,8 +61,9 @@ export interface CoreStatus {
   txCount: number | null;
   rxCount: number | null;
   batteryVoltage: number | null;
-  ramUsedBytes: number | null;
-  ramTotalBytes: number | null;
+  // 0x06 是 Block 和空闲字节数。桥接未收到该标签时会省略这两个字段。
+  ramBlock?: number | null;
+  ramFreeBytes?: number | null;
   diskFreeBytes: number | null;
   watchdogFed: boolean | null;
   cpuCores: number[][];

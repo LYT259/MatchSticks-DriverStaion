@@ -42,12 +42,11 @@ private struct BatteryHistoryPanel: View {
 private struct LiveCPULabel: View {
     let model: DSModel
     var body: some View {
-            if model.commConnected && !model.cpuCores.isEmpty {
-                Text(model.cpuCores.enumerated().map { core, loads in
-                    String(format: "CPU %d  %.0f%%", core, loads.reduce(0, +) * 100)
-                }.joined(separator: "   ·   "))
+        let resources = RobotResources(model)
+        if !resources.cores.isEmpty {
+            Text(resources.cpuSummary)
                 .font(.callout.monospacedDigit()).foregroundStyle(DSTheme.textSecondary)
-            }
+        }
     }
 }
 
@@ -58,13 +57,13 @@ private struct CPUHistoryPanel: View {
             LiveCPULabel(model: model)
             if model.cpuHistory.contains(where: { !$0.loads.isEmpty }) {
                 cpuHistoryChart
-                    .chartYScale(domain: 0...1)
+                    .chartYScale(domain: RobotCPULoad.domain)
                     .chartYAxis {
-                        AxisMarks(position: .leading, values: [0.0, 0.25, 0.5, 0.75, 1.0]) { value in
+                        AxisMarks(position: .leading, values: RobotCPULoad.ticks) { value in
                             AxisGridLine()
                             AxisValueLabel {
                                 if let number = value.as(Double.self) {
-                                    Text("\(Int(number * 100))%")
+                                    Text("\(Int(number))%")
                                 }
                             }
                         }
@@ -86,15 +85,18 @@ private struct CPUHistoryPanel: View {
         let coreCount = model.cpuHistory.map(\.loads.count).max() ?? 0
         return Chart {
             ForEach(0..<coreCount, id: \.self) { core in
-                let points = model.cpuHistory.filter { core < $0.loads.count }
+                let points = model.cpuHistory.compactMap { point -> (t: Date, percent: Double)? in
+                    guard core < point.loads.count, let load = RobotCPULoad(point.loads[core]) else { return nil }
+                    return (point.t, load.percent)
+                }
                 ForEach(Array(points.enumerated()), id: \.offset) { _, point in
-                    LineMark(x: .value(tr("时间"), point.t), y: .value(tr("占用率"), point.loads[core]),
+                    LineMark(x: .value(tr("时间"), point.t), y: .value(tr("占用率"), point.percent),
                              series: .value(tr("核心"), core))
                         .foregroundStyle(by: .value(tr("核心"), "CPU \(core)"))
                         .lineStyle(StrokeStyle(lineWidth: 1.8))
                 }
                 ForEach(Array(points.prefix(points.count == 1 ? 1 : 0).enumerated()), id: \.offset) { _, point in
-                    PointMark(x: .value(tr("时间"), point.t), y: .value(tr("占用率"), point.loads[core]))
+                    PointMark(x: .value(tr("时间"), point.t), y: .value(tr("占用率"), point.percent))
                         .foregroundStyle(by: .value(tr("核心"), "CPU \(core)"))
                 }
             }

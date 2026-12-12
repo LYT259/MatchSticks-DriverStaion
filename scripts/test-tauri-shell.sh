@@ -8,7 +8,7 @@
 #      自带 main、主线程）、Linux 生命周期监视真的被 D-Bus 信号触发（tests/lifecycle_linux.rs：测试自己起一份
 #      私有 dbus-daemon、冒充 logind 与屏保，环境变量只在本进程内指过去）。
 #   ② 注入脚本与前端安全对等 / 联机界面：node --test app/src-tauri/tests/shell_bridge.test.mjs、
-#      app/web/tests/safety-parity.test.mjs 与 app/web/tests/practice-room.test.mjs —— 前台停机键 / 使能和弦 /
+#      app/web/tests/ 下的安全、练习房间与机器人遥测测试 —— 前台停机键 / 使能和弦 /
 #      Esc+I、后端门禁唯一真源、原因码双语提示、未就绪隐藏快捷键提示、stopGateExempt / lifecycleMonitor、
 #      急停不复位、纯失能通道、以及 ADR-0024 联机练习房间全状态与安全门前端契约。
 #   ③ 冒烟（仅 macOS：真 Tauri 应用 + 真 WKWebView，窗口落在内建屏）：
@@ -93,9 +93,9 @@ step "② 注入脚本与前端安全对等 / 联机界面：node --test"
 node --test app/src-tauri/tests/shell_bridge.test.mjs
 if [ "$SMOKE" = 1 ] && [ "$(uname -s)" = "Darwin" ]; then
     [ -d app/node_modules ] || die "缺 app/node_modules（先：cd app && npm ci）"
-    MDS_REQUIRE_WEB_RENDER_TESTS=1 node --test app/web/tests/safety-parity.test.mjs app/web/tests/practice-room.test.mjs
+    MDS_REQUIRE_WEB_RENDER_TESTS=1 node --test app/web/tests/safety-parity.test.mjs app/web/tests/practice-room.test.mjs app/web/tests/robot-telemetry.test.mjs
 else
-    node --test app/web/tests/safety-parity.test.mjs app/web/tests/practice-room.test.mjs
+    node --test app/web/tests/safety-parity.test.mjs app/web/tests/practice-room.test.mjs app/web/tests/robot-telemetry.test.mjs
 fi
 
 if [ "$SMOKE" != 1 ]; then

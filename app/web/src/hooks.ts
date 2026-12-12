@@ -7,8 +7,8 @@ import { isReferenceMode } from "./reference";
 export const idleStatus: CoreStatus = {
   team: 0, commState: "idle", host: null, enabled: false, estopLatched: false, mode: 0, alliance: 0,
   enableRefused: null, watchdogTripped: false, autoDisabledReason: null, lossPercent: null,
-  rttMillis: null, txCount: null, rxCount: null, batteryVoltage: null, ramUsedBytes: null,
-  ramTotalBytes: null, diskFreeBytes: null, watchdogFed: null, cpuCores: [],
+  rttMillis: null, txCount: null, rxCount: null, batteryVoltage: null, ramBlock: null,
+  ramFreeBytes: null, diskFreeBytes: null, watchdogFed: null, cpuCores: [],
   canUtilizationPercent: null, canBusOffCount: null, canTxFullCount: null, robot: {}, opModes: [],
   joystickCount: 0, practice: { active: false, phase: "idle", phaseName: "", remaining: 0, progress: 0 }, events: [], logs: [], logSeq: 0,
   remoteEstopReported: false, watchdogHealthy: true, globalStopReady: false, globalStopState: "notReported",

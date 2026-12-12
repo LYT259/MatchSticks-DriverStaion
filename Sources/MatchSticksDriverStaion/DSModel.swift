@@ -308,6 +308,8 @@ final class DSModel {
     var cpuCores: [[Float]] = []
     var ramBlock: UInt32 = 0
     var ramFreeBytes: UInt32 = 0
+    // 首个 0x06 到达之前，默认值 0 不能作为空闲内存读数。
+    private(set) var hasRAMSample = false
     var ramUsed: UInt32 = 0
     var ramTotal: UInt32 = 0
     var diskFree: UInt32?
@@ -1737,6 +1739,7 @@ final class DSModel {
         cpuCores = []
         ramBlock = 0
         ramFreeBytes = 0
+        hasRAMSample = false
         ramUsed = 0
         ramTotal = 0
         diskFree = nil
@@ -1884,6 +1887,7 @@ final class DSModel {
         if p.presentTags.contains(0x06) {
             ramBlock = p.ramBlock
             ramFreeBytes = p.ramFreeBytes
+            hasRAMSample = true
             ramUsed = p.ramBlock
             ramTotal = p.ramFreeBytes
         }

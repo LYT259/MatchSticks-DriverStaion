@@ -52,25 +52,23 @@ struct RobotView: View {
     }
 
     private var resourcesPanel: some View {
-        DSPanel(title: tr("机器人资源")) {
-            if model.commConnected && !model.cpuCores.isEmpty {
-                ForEach(model.cpuCores.indices, id: \.self) { core in
-                    let load = coreLoad(model.cpuCores[core])
+        let resources = RobotResources(model)
+        return DSPanel(title: tr("机器人资源")) {
+            if resources.hasData {
+                ForEach(resources.cores.indices, id: \.self) { core in
+                    let load = resources.cores[core]
                     VStack(spacing: 6) {
-                        metricRow("CPU \(core)", value: String(format: "%.0f%%", load * 100))
-                        ProgressView(value: Double(min(max(load, 0), 1)))
-                            .tint(load > 0.8 ? DSTheme.danger : DSTheme.accent)
-                            .controlSize(.small)
+                        metricRow("CPU \(core)", value: load?.text ?? "—")
+                        if let load {
+                            ProgressView(value: load.percent, total: RobotCPULoad.domain.upperBound)
+                                .accessibilityLabel("CPU \(core)")
+                                .tint(load.high ? DSTheme.danger : DSTheme.accent)
+                                .controlSize(.small)
+                        }
                     }
                 }
-                Divider()
-                metricRow(tr("内存"), value: model.ramTotal > 0
-                          ? String(format: "%.0f / %.0f MB", Double(model.ramUsed) / 1e6, Double(model.ramTotal) / 1e6) : "—")
-                if model.ramTotal > 0 {
-                    ProgressView(value: min(Double(model.ramUsed) / Double(model.ramTotal), 1))
-                        .tint(DSTheme.accent)
-                        .controlSize(.small)
-                }
+                if !resources.cores.isEmpty { Divider() }
+                metricRow(tr("空闲内存"), value: resources.memoryText ?? "—")
                 metricRow(tr("可用磁盘"), value: model.diskFree.map {
                     String(format: "%.1f GB", Double($0) / 1e9)
                 } ?? tr("待复核"))
@@ -144,5 +142,43 @@ struct RobotView: View {
     }
 
     private func telemetry(_ value: String) -> String { model.commConnected ? value : "—" }
-    private func coreLoad(_ quad: [Float]) -> Float { quad.reduce(0, +) }
+}
+
+/// 0x05 的各档已经是百分数。实时行和历史图只对显示范围做限制。
+struct RobotCPULoad {
+    static let domain = 0.0...100.0
+    static let ticks = [0.0, 25, 50, 75, 100]
+    let percent: Double
+    var text: String { "\(Int(percent.rounded()))%" }
+    var high: Bool { percent > 80 }
+
+    init?(_ load: Float) {
+        guard load.isFinite else { return nil }
+        percent = min(Self.domain.upperBound, max(Self.domain.lowerBound, Double(load)))
+    }
+}
+
+struct RobotResources {
+    let cores: [RobotCPULoad?]
+    let memoryText: String?
+    let hasData: Bool
+
+    var cpuSummary: String {
+        cores.enumerated().map { index, load in
+            "CPU \(index)  \(load?.text ?? "—")"
+        }.joined(separator: "   ·   ")
+    }
+
+    @MainActor init(_ model: DSModel) {
+        cores = model.commConnected ? model.cpuCores.map { loads in
+            loads.count == 4 ? RobotCPULoad(loads.reduce(0, +)) : nil
+        } : []
+        if model.commConnected && model.hasRAMSample {
+            let bytes = model.ramFreeBytes
+            memoryText = (1..<1_000_000).contains(bytes) ? "<1 MB" : "\(Int((Double(bytes) / 1e6).rounded())) MB"
+        } else {
+            memoryText = nil
+        }
+        hasData = model.commConnected && (!cores.isEmpty || memoryText != nil || model.diskFree != nil)
+    }
 }

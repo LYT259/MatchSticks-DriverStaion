@@ -31,6 +31,13 @@ struct UIStateTests {
             if !condition() { failures.append(name) }
         }
 
+        if CommandLine.arguments.contains("--robot-telemetry-only") {
+            robotTelemetryTests(check)
+            print("机器人遥测：\(checks) 项，\(failures.count) 项失败")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
         if CommandLine.arguments.contains("--safety-shortcuts-only") {
             globalSafetyShortcutTests(check)
             print("Global safety shortcuts: \(checks) checks, \(failures.count) failures")

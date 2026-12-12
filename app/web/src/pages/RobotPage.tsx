@@ -10,7 +10,7 @@ registerTranslations({
   "累计发送 %d · 接收 %d": "Sent %d · Received %d", "已配置 USB 直连地址": "USB direct address configured",
   "USB 直连地址未手动指定": "USB direct address not set manually", "FMS：不提供连接": "FMS: not provided",
   "机器人资源": "Robot Resources", "等待控制器回传资源数据": "Waiting for the controller to report resource data",
-  "尚未连接机器人": "No robot connected", "内存": "Memory", "可用磁盘": "Free Disk",
+  "尚未连接机器人": "No robot connected", "空闲内存": "Free Memory", "可用磁盘": "Disk Free", "待复核": "Pending review",
   "CAN 总线": "CAN Bus", "总线利用率": "Bus Utilization", "总线离线次数": "Bus-off Count", "发送缓冲区已满": "TX Buffer Full",
   "接收错误": "RX Errors", "发送错误": "TX Errors", "电源与故障计数": "Power & Fault Counts", "电池电压": "Battery Voltage",
   "通信失能故障": "Comms Disable Faults", "12 V 失能故障": "12 V Disable Faults", "6 V 电源故障": "6 V Rail Faults",
@@ -27,6 +27,49 @@ function ConnectionRow({ title, detail, symbol, active }: { title: string; detai
       <span className="conn-text"><span className="callout w-medium">{title}</span><span className="caption secondary">{detail}</span></span>
     </div>
   );
+}
+
+function freeMemory(bytes: number): string {
+  return bytes > 0 && bytes < 1_000_000 ? "<1 MB" : Math.round(bytes / 1_000_000) + " MB";
+}
+
+function ResourceRow({ label, value }: { label: string; value: string }) {
+  return <div className="metric-row"><span className="secondary">{label}</span><span className="grow" /><span className="tabular">{value}</span></div>;
+}
+
+function RobotResources({ status }: Pick<PageProps, "status">) {
+  const { cpuCores, ramFreeBytes, diskFreeBytes } = status;
+  const connected = status.commState === "connected";
+  if (!connected || (!cpuCores.length && ramFreeBytes == null && diskFreeBytes == null)) {
+    return (
+      <div className="empty-telemetry callout secondary with-symbol">
+        <Symbol name="waveform.path" size={12} />{connected ? t("等待控制器回传资源数据") : t("尚未连接机器人")}
+      </div>
+    );
+  }
+  return <>
+    {cpuCores.map((loads, index) => {
+      // 0x05 的四档负载已经是百分数，逐核相加即可。
+      const sum = loads.reduce((total, value) => total + value, 0);
+      const percent = loads.length === 4 && Number.isFinite(sum) ? Math.min(100, Math.max(0, sum)) : null;
+      const label = `CPU ${index}`;
+      return (
+        <div className="robot-core" key={index}>
+          <ResourceRow label={label} value={percent == null ? "—" : Math.round(percent) + "%"} />
+          {percent != null && (
+            <div className="progress" role="progressbar" aria-label={label} aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
+              <div className="progress-track">
+                <div className={percent > 80 ? "progress-fill high" : "progress-fill"} style={{ width: percent + "%" }} />
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    })}
+    {cpuCores.length > 0 && <div className="panel-divider" />}
+    <ResourceRow label={t("空闲内存")} value={ramFreeBytes == null ? "—" : freeMemory(ramFreeBytes)} />
+    <ResourceRow label={t("可用磁盘")} value={diskFreeBytes == null ? t("待复核") : (diskFreeBytes / 1e9).toFixed(1) + " GB"} />
+  </>;
 }
 
 /** Robot page — port of RobotView. Fault counters, CAN error counts and device versions are not reported
@@ -61,9 +104,7 @@ export function RobotPage({ status }: PageProps) {
       </Panel>
       <div className="robot-grid">
         <Panel title={t("机器人资源")}>
-          <div className="empty-telemetry callout secondary with-symbol">
-            <Symbol name="waveform.path" size={12} />{connected ? t("等待控制器回传资源数据") : t("尚未连接机器人")}
-          </div>
+          <RobotResources status={status} />
         </Panel>
         <Panel title={t("CAN 总线")}>
           <div className="metric-row"><span className="secondary">{t("总线利用率")}</span><span className="grow" /><span className="tabular">{telemetry(`${(status.canUtilizationPercent ?? 0).toFixed(1)}%`)}</span></div>

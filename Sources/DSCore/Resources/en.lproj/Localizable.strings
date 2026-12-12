@@ -195,6 +195,7 @@
 "机器人资源" = "Robot Resources";
 "尚未连接机器人" = "Not Connected to Robot";
 "内存" = "Memory";
+"空闲内存" = "Free Memory";
 "可用磁盘" = "Disk Free";
 "待复核" = "Pending review";
 "CAN 总线" = "CAN Bus";
