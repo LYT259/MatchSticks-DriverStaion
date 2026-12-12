@@ -292,7 +292,11 @@ public enum AIIPC {
         public let clientVersion: String
 
         public init?(json: AIJSON) {
-            guard json["method"].stringValue == AIIPC.helloMethod, json["params"].objectValue != nil else { return nil }
+            let allowedFields: Set<String> = ["v", "id", "method", "params"]
+            let allowedParameters: Set<String> = ["token", "client", "clientVersion"]
+            guard let object = json.objectValue, object.keys.allSatisfy(allowedFields.contains),
+                  let parameters = json["params"].objectValue, parameters.keys.allSatisfy(allowedParameters.contains),
+                  json["method"].stringValue == AIIPC.helloMethod else { return nil }
             let params = json["params"]
             let identifier = json["id"]
             switch identifier {
@@ -349,7 +353,9 @@ public struct AIIPCRequest: Equatable {
 
     /// 顶层的 id 必须是整数或不长于 128 字节的字符串，method 是合法的方法名，params 是对象（可缺省）。
     public init?(json: AIJSON) {
-        guard let name = json["method"].stringValue, AIIPC.isValidMethodName(name) else { return nil }
+        let allowedFields: Set<String> = ["id", "method", "params"]
+        guard let object = json.objectValue, object.keys.allSatisfy(allowedFields.contains),
+              let name = json["method"].stringValue, AIIPC.isValidMethodName(name) else { return nil }
         let identifier = json["id"]
         switch identifier {
         case .int: break
@@ -881,6 +887,15 @@ public final class AIIPCHost: @unchecked Sendable {
                    code: .methodNotFound, reason: "unknown_method")
             _ = write(framer, AIIPC.failure(id: request.id, code: .methodNotFound, reason: "unknown_method", data: [
                 "statement": "The protocol has no such method. See schema.absent for what is permanently absent.",
+            ]))
+            return
+        }
+        let allowedParameters = method.parameters.objectValue ?? [:]
+        if let unknown = request.params.objectValue?.keys.sorted().first(where: { allowedParameters[$0] == nil }) {
+            record(sessionID: session.id, action: method.name, parameters: request.params, decision: .denied,
+                   code: .invalidArgument, reason: "unknown_parameter")
+            _ = write(framer, AIIPC.failure(id: request.id, code: .invalidArgument, reason: "unknown_parameter", data: [
+                "parameter": .string(AIUntrustedData.sanitizedText(unknown, maximumBytes: 128)),
             ]))
             return
         }

@@ -534,6 +534,7 @@ runAIPhase2ContractTests()
 // Phase 2 的内核（ADR-0023）：无头天花板与策略文件、两个被控对象、run-step 的指标与请求校验、回环硬锁的判定
 runAIPhase2KernelTests()
 runAIPhase2HeadlessTests()
+runAllAIAdversarialSecurityTests()
 #if DEBUG
 runAIIssue208Tests()
 runAIIssue209Tests()

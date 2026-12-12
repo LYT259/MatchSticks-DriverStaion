@@ -287,6 +287,9 @@ public final class AISimRobot: @unchecked Sendable {
         stateLock.lock()
         let wasRunning = running
         running = false
+        reportedEnabled = false
+        dsControl = ControlWord()
+        lastJoysticks = []
         let holder = socketHolder
         let timer = clock
         clock = nil
