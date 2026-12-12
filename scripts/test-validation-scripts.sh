@@ -255,6 +255,58 @@ else
     bad "test-port-lock 在无 .build 的隔离目录中失败：$(cat "$port_lock_case/run.log")"
 fi
 
+echo "== test-core：--release 转换为 SwiftPM 的 -c release =="
+core_dir="$WORK/test-core-release"
+mkdir -p "$core_dir/scripts" "$core_dir/bin"
+cp scripts/test-core.sh "$core_dir/scripts/"
+cat > "$core_dir/scripts/port-lock.sh" <<'EOF'
+matchsticks_test_port_lock_acquire() { :; }
+matchsticks_test_port_lock_release() { :; }
+EOF
+cat > "$core_dir/bin/swift" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+printf 'swift' >> "$VALIDATION_TEST_CORE_LOG"
+printf '|%s' "$@" >> "$VALIDATION_TEST_CORE_LOG"
+printf '\n' >> "$VALIDATION_TEST_CORE_LOG"
+for arg in "$@"; do
+    if [ "$arg" = "--release" ]; then
+        echo "error: Unknown option '--release'" >&2
+        exit 64
+    fi
+done
+if [ "${1:-}" = "--version" ]; then
+    echo "Swift version 6.0 (fixture)"
+elif [ "${1:-}" = "build" ] && [ "${2:-}" = "--show-bin-path" ]; then
+    printf '%s\n' "$VALIDATION_TEST_CORE_BIN"
+fi
+EOF
+printf '%s\n' '#!/bin/sh' 'exit 0' > "$core_dir/bin/lsof"
+chmod +x "$core_dir/bin/"*
+core_status=0
+(
+    cd "$core_dir"
+    PATH="$core_dir/bin:$PATH" \
+    VALIDATION_TEST_CORE_LOG="$core_dir/swift.log" \
+    VALIDATION_TEST_CORE_BIN="$core_dir/no-binary" \
+    MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
+        bash scripts/test-core.sh --release >"$core_dir/stdout" 2>&1
+) || core_status=$?
+if [ "$core_status" -eq 0 ]; then
+    ok "Release 参数经桩运行成功"
+else
+    bad "Release 参数经桩运行失败（退出码 ${core_status}）：$(cat "$core_dir/stdout")"
+fi
+assert_contains "CLI 构建收到 -c release" "$core_dir/swift.log" \
+    'swift|build|--product|MatchSticksDriverStaionCLI|-c|release'
+assert_contains "DSCoreTests 构建收到 -c release" "$core_dir/swift.log" \
+    'swift|build|--product|DSCoreTests|-c|release'
+assert_contains "show-bin-path 收到 -c release" "$core_dir/swift.log" \
+    'swift|build|--show-bin-path|-c|release'
+assert_contains "swift run DSCoreTests 收到 -c release" "$core_dir/swift.log" \
+    'swift|run|DSCoreTests|-c|release'
+assert_absent "SwiftPM 不再收到原始 --release" "$core_dir/swift.log" '|--release'
+
 echo "== validate-all：固定 SHA、磁盘预检、缓存隔离、PATH 与自动发现 =="
 case_dir="$(make_fixture full)"
 if run_validation "$case_dir"; then
