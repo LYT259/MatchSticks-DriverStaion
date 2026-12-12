@@ -240,6 +240,21 @@ else
 fi
 assert_contains "ports_busy 复用 ss UDP 过滤器" scripts/test-core.sh 'ss -Hlun 2>/dev/null || true; } | ss_udp_filter'
 
+echo "== test-port-lock：无 .build 的隔离目录可独立运行 =="
+port_lock_case="$WORK/port-lock-clean-tree"
+mkdir -p "$port_lock_case/scripts"
+cp scripts/port-lock.sh scripts/test-port-lock.sh \
+    scripts/test-core.sh scripts/test-e2e.sh scripts/test-update.sh \
+    scripts/test-tauri-shell.sh scripts/test-background-performance.sh \
+    "$port_lock_case/scripts/"
+if [ -e "$port_lock_case/.build" ]; then
+    bad "port-lock 隔离夹具不应预先包含 .build"
+elif (cd "$port_lock_case" && bash scripts/test-port-lock.sh >run.log 2>&1); then
+    ok "test-port-lock 在无 .build 的隔离目录中通过"
+else
+    bad "test-port-lock 在无 .build 的隔离目录中失败：$(cat "$port_lock_case/run.log")"
+fi
+
 echo "== validate-all：固定 SHA、磁盘预检、缓存隔离、PATH 与自动发现 =="
 case_dir="$(make_fixture full)"
 if run_validation "$case_dir"; then

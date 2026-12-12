@@ -7,6 +7,7 @@ export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN="${MATCHSTICKS_DRIVER_STAION_WIND
 
 source scripts/port-lock.sh
 
+mkdir -p "$PWD/.build"
 WORK="$(mktemp -d "$PWD/.build/port-lock-tests.XXXXXX")"
 PIDS=()
 cleanup() {
