@@ -2307,6 +2307,12 @@ private func roomBridgeMissedStartAndShutdownTests() {
         check(roomCall(hostBridge2, "set_duration", ["phase": phase, "seconds": 1]).ok, "第 \(phase) 段 1 秒")
     }
     check(roomCall(memberB, "set_ready", ["ready": true]).ok, "成员 Ready")
+    let readyBeforeDrop = roomBridgeWait(3) {
+        memberRecord(hostBridge2, 2)?["isReady"] as? Bool == true &&
+        memberRecord(hostBridge2, 2)?["isConnected"] as? Bool == true
+    }
+    check(readyBeforeDrop, "被移出前房主确认成员 Ready 且在线（成员=\(memberRecord(hostBridge2, 2) ?? [:])；stage=\(stage(memberB))；state=\(text(roomView(memberB), "snapshot.state.kind") ?? "nil")；run=\(runState(memberB))；consent=\(roomConsent(memberB))）")
+    guard readyBeforeDrop else { return }
     check(roomCall(hostBridge2, "set_ready", ["ready": true]).ok, "房主 Ready")
     check(roomCall(hostBridge2, "start_match").ok, "房主开赛")
     check(roomBridgeWait(4) { control(hostBridge2).enabled }, "房主起跑")
