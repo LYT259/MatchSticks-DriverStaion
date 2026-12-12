@@ -89,8 +89,10 @@ private func aiIssue209AuditFailClosedTests() {
         guard let endpoint = robot.endpoint else { throw AIDenial(code: .notConnected, reason: "missing_endpoint") }
         try stopped.host.plane.attach(to: AIControlEndpoint(host: endpoint.host, controlPort: endpoint.controlPort, ntPort: endpoint.ntPort),
                                       simulator: robot, mode: "embedded")
-        check(ai209Wait { stopped.host.plane.statusJSON["robot"]["connected"].boolValue == true },
-              "the audit-exemption target connects")
+        check(ai209Wait {
+            let robot = stopped.host.plane.statusJSON["robot"]
+            return robot["connected"].boolValue == true && robot["robotCode"].boolValue == true
+        }, "the audit-exemption target connects")
         check(ai209Denial(cleaner, "disable") == nil, "disable is exempt from the audit gate")
         check(ai209Denial(cleaner, "practice.stop") == nil, "practice.stop is exempt from the audit gate")
         check(ai209Denial(cleaner, "input.clear", ["slot": .int(0)]) == nil,

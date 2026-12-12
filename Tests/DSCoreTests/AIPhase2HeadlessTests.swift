@@ -653,7 +653,10 @@ func aiP2ControlTests() {
         }
         try directPlane.attach(to: AIControlEndpoint(host: endpoint.host, controlPort: endpoint.controlPort, ntPort: endpoint.ntPort),
                                simulator: directRobot, mode: "embedded")
-        check(aiP2Wait { directPlane.statusJSON["robot"]["connected"].boolValue == true }, "the direct input-clear link connects")
+        check(aiP2Wait {
+            let robot = directPlane.statusJSON["robot"]
+            return robot["connected"].boolValue == true && robot["robotCode"].boolValue == true
+        }, "the direct input-clear link connects")
         _ = try directPlane.handle("input.set", params: ["slot": .int(1), "axes": [.double(0.5)]], session: "writer")
         _ = authority.humanUpdate(to: .headlessReadOnly, controlActive: false)
         _ = try directPlane.handle("input.clear", params: ["slot": .int(1)], session: "reader")
@@ -1913,7 +1916,10 @@ func aiP2ProcessKillTests() {
         aiP2Wait(timeout: 8) { snapshot()["control"]["enabled"].boolValue == true }
     }
     check(cli(["sim", "start", "--sim", "embedded"])?.code == 0, "a simulator is attached in the daemon")
-    check(snapshot()["robot"]["connected"].boolValue == true, "its link is up")
+    check(aiP2Wait {
+        let robot = snapshot()["robot"]
+        return robot["connected"].boolValue == true && robot["robotCode"].boolValue == true
+    }, "its link and robot code are up")
 
     // 1. 使能中的 CLI 被 kill -9：宿主看到会话结束，立刻失能、输入归零
     for attempt in 1...3 {
