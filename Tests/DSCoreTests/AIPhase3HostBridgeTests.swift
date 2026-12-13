@@ -215,17 +215,25 @@ private func phase3Path() {
     check((try? fake.perform(.install)) == nil, "不能指定任意程序")
     #if !os(Windows)
     let fm = FileManager.default
-    let home = aiTempDirectory("install").resolvingSymlinksInPath()
-    defer { try? fm.removeItem(at: home) }
+    // #273 在私有临时目录内模拟主目录，避免继承宿主的 umask 或暴露组可写的测试路径。
+    let fixture = root.resolvingSymlinksInPath().appendingPathComponent("ai-install-\(UUID().uuidString)")
+    let home = fixture.appendingPathComponent("home")
     let cli = home.appendingPathComponent("MatchSticksDriverStaionCLI")
     let bin = home.appendingPathComponent(".local/bin")
     let entry = bin.appendingPathComponent("msds-ai-cli")
-    let outside = home.appendingPathComponent("other")
+    let outside = fixture.appendingPathComponent("other")
     do {
+        try fm.createDirectory(at: fixture, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: fixture) }
+        try fm.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         try Data("test".utf8).write(to: cli)
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
         try fm.createDirectory(at: outside, withIntermediateDirectories: true)
         let installer = AICLIPath(home: home, executable: cli, searchPath: bin.path)
+        try fm.setAttributes([.posixPermissions: 0o770], ofItemAtPath: home.path)
+        check((try? installer.perform(.install)) == nil && !fm.fileExists(atPath: home.appendingPathComponent(".local").path),
+              "组可写的主目录必须在创建安装目录前拒绝")
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: home.path)
         check(try installer.perform(.install)["installed"] == true, "安装受控链接")
         check(try installer.perform(.health)["onPath"] == true, "健康检查")
         check(try installer.perform(.uninstall)["installed"] == false, "卸载自己的链接")
