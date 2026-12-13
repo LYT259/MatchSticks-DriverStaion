@@ -122,6 +122,9 @@ public final class AISimRobot: @unchecked Sendable {
     private var clock: DispatchSourceTimer?
     private let clockQueue = DispatchQueue(label: "matchsticks.driverstaion.ai-sim-clock", qos: .userInitiated)
     private var running = false
+    #if DEBUG
+    private var beforeAdmitHook: (@Sendable () -> Void)?
+    #endif
 
     private static let maximumEdges = 256
 
@@ -189,6 +192,24 @@ public final class AISimRobot: @unchecked Sendable {
         defer { stateLock.unlock() }
         return model.values().first { $0.topic == topic }?.value
     }
+
+    #if DEBUG
+    /// 测试钩子：收包线程解码完一个控制包、进 admit 之前被调用，调用时不持 stateLock。
+    /// #263 的停机竞态就卡在这一拍上，窗口只有几微秒，黑盒抓不住；测试用它把收包线程停在这里再调 stop()。
+    /// 只在调试构建里有。
+    public var hookBeforeAdmitForTest: (@Sendable () -> Void)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return beforeAdmitHook
+        }
+        set {
+            stateLock.lock()
+            beforeAdmitHook = newValue
+            stateLock.unlock()
+        }
+    }
+    #endif
 
     // MARK: 故障注入
 
@@ -374,6 +395,9 @@ public final class AISimRobot: @unchecked Sendable {
             }
             let datagram = Data(buffer[0..<count])
             guard let packet = NICodec.decodeControl(datagram) else { continue }
+            #if DEBUG
+            if let hook = hookBeforeAdmitForTest { hook() }
+            #endif
             let reply = admit(packet, from: source)
             guard !reply.isEmpty else { continue }
             _ = holder.withHandle { SocketCompat.sendDatagram($0, reply, &source) }

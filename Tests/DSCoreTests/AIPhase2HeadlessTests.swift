@@ -329,6 +329,34 @@ private func aiP2Run(_ client: AIIPCClient, _ params: AIJSON) -> Result<AIJSON, 
 private let aiP2PIDTopics = AISimTopics.all(for: .pid)
 private let aiP2VisionTopics = AISimTopics.all(for: .vision)
 
+/// 只往回环某个端口发数据报的 UDP 套接字。#263 的停机竞态要往仿真机器人灌使能控制包，
+/// 不经控制面、不占固定端口。地址用类型推断，不写 C 类型名：这个文件只 import Foundation，Windows 上写不出来。
+private final class AIP2DatagramProbe {
+    private let fd: Int32
+
+    /// 非阻塞：接收方缓冲满了发不出去就返回，不让灌包的线程卡在 sendto 上
+    init?() {
+        let opened = SocketCompat.udpSocket()
+        guard opened >= 0 else { return nil }
+        var local = SocketCompat.loopbackAddress(port: 0)
+        guard SocketCompat.setNonBlocking(opened), SocketCompat.bindSocket(opened, &local) == 0 else {
+            SocketCompat.closeSocket(opened)
+            return nil
+        }
+        fd = opened
+    }
+
+    deinit {
+        SocketCompat.closeSocket(fd)
+    }
+
+    /// 发出去的字节数；没发出去时 ≤ 0。
+    func send(_ datagram: Data, port: UInt16) -> Int {
+        var target = SocketCompat.loopbackAddress(port: port)
+        return SocketCompat.sendDatagram(fd, datagram, &target)
+    }
+}
+
 // MARK: 仿真器的起停与挂接
 
 func aiP2SimulatorTests() {
@@ -458,6 +486,172 @@ func aiP2SimulatorTests() {
     let closed = aiP2Refusal(client, "sim.start", aiP2Params(["host": "127.0.0.1", "controlPort": .int(Int64(bound.controlPort)),
                                                                "ntPort": .int(Int64(bound.ntPort))]))
     check(closed?.code == .notConnected && !rig.host.plane.isAttached, "attaching to a closed port is NOT_CONNECTED (\(String(describing: closed)))")
+
+    // #263：停机与收包的先后。下面三段直接对着 AISimRobot，不经宿主。
+    // 一包使能的控制包，带一根顶满的轴：停机之后它不该留下任何痕迹
+    var issue263Control = ControlWord()
+    issue263Control.enabled = true
+    issue263Control.mode = .teleoperated
+    let issue263Packet = NICodec.controlPacket(seq: 7, control: issue263Control, request: RequestWord(), alliance: .red1,
+                                               joysticks: [JoystickData(axes: [1], buttonCount: 12, buttons: 0x801, povs: [-1])])
+
+    // 节拍：没在跑的时候 stepOnce() 不推进被控对象。停机之后定时器可能还有一拍排在队列里，
+    // 手动推进的用例也会在停机后再调它；这一拍要是照常走，被控对象就接着停机那一刻的状态往下动。
+    // 视觉被控对象的目标角每走一步都变，使能与否都一样，拿它看步子走没走
+    func issue263Yaw(_ robot: AISimRobot) -> Double {
+        aiP2Number(robot.value(of: AISimTopics.targetYaw)) ?? .nan
+    }
+    func issue263SteppingChecks() {
+        var visionOptions = AISimRobot.Options()
+        visionOptions.plant = .vision
+        visionOptions.startClock = false
+        let ticking = AISimRobot(options: visionOptions)
+        defer { ticking.stop() }
+        let yawAtRest = issue263Yaw(ticking)
+        ticking.stepOnce()
+        check(issue263Yaw(ticking) == yawAtRest,
+              "#263: stepOnce() on a simulator that never started leaves the plant alone (yaw \(issue263Yaw(ticking)))")
+        do {
+            try ticking.start()
+        } catch {
+            check(false, "#263: the vision simulator starts for the stepping checks (\(error))")
+        }
+        // 在跑的时候照常推进：前后那两条「没动」不是因为步子本来就不动
+        ticking.stepOnce()
+        check(issue263Yaw(ticking) != yawAtRest,
+              "#263: stepOnce() advances the plant while the simulator runs (yaw \(issue263Yaw(ticking)))")
+        ticking.stop()
+        let yawStopped = issue263Yaw(ticking)
+        // 停机之后的那一拍：不推进，也不卡住。放到别的线程上调，卡住了这里是超时，不是整轮挂死
+        let lateTick = DispatchGroup()
+        lateTick.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            ticking.stepOnce()
+            lateTick.leave()
+        }
+        let returned = lateTick.wait(timeout: .now() + .seconds(5)) == .success
+        check(returned && issue263Yaw(ticking) == yawStopped,
+              "#263: stepOnce() after stop() neither advances the plant nor blocks (returned \(returned), yaw \(issue263Yaw(ticking)))")
+    }
+
+    #if DEBUG
+    // 确定性复现：把收包线程停在「解码完、还没进 admit」那一拍上，这时调 stop()。
+    // 这个位置只有调试构建里的钩子摆得出来；下面那段压测在两种构建里都跑
+    func issue263ParkedPacketChecks() {
+        var parkedOptions = AISimRobot.Options()
+        parkedOptions.startClock = false
+        let parked = AISimRobot(options: parkedOptions)
+        defer { parked.stop() }
+        let atAdmit = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        // 不管从哪条路退出，都先放行停在钩子里的收包线程，再由上面那个 defer 停机
+        defer { resume.signal() }
+        parked.hookBeforeAdmitForTest = {
+            atAdmit.signal()
+            _ = resume.wait(timeout: .now() + .seconds(10))
+        }
+        do {
+            try parked.start()
+        } catch {
+            check(false, "#263: the parked-packet simulator starts (\(error))")
+            return
+        }
+        guard let port = parked.endpoint?.controlPort, let probe = AIP2DatagramProbe() else {
+            check(false, "#263: the parked-packet simulator reports its port and the datagram probe opens")
+            return
+        }
+        _ = probe.send(issue263Packet, port: port)
+        guard atAdmit.wait(timeout: .now() + .seconds(5)) == .success else {
+            check(false, "#263 setup: the receive thread reaches the gap between decode and admit")
+            return
+        }
+        check(parked.isRunning && !parked.isEnabledNow && parked.joysticks.isEmpty,
+              "#263 setup: the parked packet is decoded but not admitted yet (running \(parked.isRunning), enabled \(parked.isEnabledNow))")
+        // 另一个线程调 stop()：它先把状态归零，再等收包线程退出
+        let stopFinished = DispatchGroup()
+        stopFinished.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            parked.stop()
+            stopFinished.leave()
+        }
+        let began = aiP2Now()
+        let zeroed = aiP2Wait { !parked.isRunning }
+        // 收包线程停在钩子里的时候状态照样读得出来：这一拍不占着 stateLock
+        let reading = aiP2Now() - began
+        let stillWaiting = stopFinished.wait(timeout: .now() + .milliseconds(200)) == .timedOut
+        check(zeroed && reading < 2 && stillWaiting,
+              "#263 setup: stop() zeroes the state without blocking readers, then waits for the parked receive thread (zeroed \(zeroed), reading \(reading)s)")
+        let edgesBeforeStop = parked.enableEdges.count
+        resume.signal()
+        guard stopFinished.wait(timeout: .now() + .seconds(5)) == .success else {
+            check(false, "#263 setup: stop() returns once the receive thread leaves")
+            return
+        }
+        check(!parked.isEnabledNow && parked.joysticks.isEmpty && parked.enableEdges.count == edgesBeforeStop,
+              "#263: a packet decoded before stop() does not re-enable the stopped simulator (enabled \(parked.isEnabledNow), joysticks \(parked.joysticks.count), edges \(parked.enableEdges.count - edgesBeforeStop))")
+    }
+    #endif
+
+    // 高频灌使能包的同时反复停机、重启。窗口只有几微秒，靠包的密度去撞：
+    // 修前停机回来带着使能态，修后一轮都不能有
+    func issue263FloodChecks() {
+        var floodOptions = AISimRobot.Options()
+        floodOptions.startClock = false
+        let flooded = AISimRobot(options: floodOptions)
+        defer { flooded.stop() }
+        let rounds = 40
+        var failedRounds = 0
+        var unarmedRounds = 0
+        var enabledAfterStop = 0
+        var joysticksAfterStop = 0
+        var edgeAfterStop = 0
+        for _ in 0..<rounds {
+            do {
+                try flooded.start()
+            } catch {
+                failedRounds += 1
+                continue
+            }
+            guard let port = flooded.endpoint?.controlPort, let probe = AIP2DatagramProbe() else {
+                failedRounds += 1
+                continue
+            }
+            let halt = AIP2Flag()
+            let senderDone = DispatchGroup()
+            senderDone.enter()
+            Thread.detachNewThread {
+                while !halt.isRaised {
+                    if probe.send(issue263Packet, port: port) <= 0 { Thread.sleep(forTimeInterval: 0.0005) }
+                }
+                senderDone.leave()
+            }
+            // 等灌进来的使能包真的入账再停：停的时候收包线程正忙
+            let armed = aiP2Wait(timeout: 10) { flooded.isEnabledNow }
+            let edgeBeforeStop = flooded.enableEdges.last
+            flooded.stop()
+            halt.raise()
+            _ = senderDone.wait(timeout: .now() + .seconds(5))
+            // 使能包没到就到此为止：那一轮的收包线程停机时不一定在忙，不计，也不再一轮轮白等
+            guard armed else {
+                unarmedRounds += 1
+                break
+            }
+            if flooded.isEnabledNow { enabledAfterStop += 1 }
+            if !flooded.joysticks.isEmpty { joysticksAfterStop += 1 }
+            if flooded.enableEdges.last != edgeBeforeStop { edgeAfterStop += 1 }
+        }
+        check(failedRounds == 0, "#263: every stop/start round brings the simulator back (\(failedRounds) of \(rounds) rounds failed)")
+        check(unarmedRounds == 0,
+              "#263: the enabled packets reach the simulator before each stop (\(unarmedRounds) rounds gave up waiting; the loop stops at the first one)")
+        check(enabledAfterStop == 0 && joysticksAfterStop == 0 && edgeAfterStop == 0,
+              "#263: stopping while enabled packets flood in never leaves the simulator enabled, holding joysticks or with a new enable edge (\(enabledAfterStop) / \(joysticksAfterStop) / \(edgeAfterStop) of \(rounds) rounds)")
+    }
+
+    issue263SteppingChecks()
+    #if DEBUG
+    issue263ParkedPacketChecks()
+    #endif
+    issue263FloodChecks()
     client.close()
 }
 
