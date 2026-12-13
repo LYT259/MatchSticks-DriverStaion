@@ -133,6 +133,9 @@ private final class AIControlTargetBox: @unchecked Sendable {
 
 /// 一次虚拟输入请求：命令行与 run-step 共用同一套校验。
 public struct AIControlInput: Equatable, Sendable {
+    /// 认识的键，与 IPC 方法表里 input.set 的参数、run.step 的 input 是同一份。
+    private static let allowedKeys: Set<String> = ["slot", "axes", "buttons", "povs"]
+
     public var slot = 0
     public var axes: [Double] = []
     public var buttons: UInt64 = 0
@@ -151,7 +154,12 @@ public struct AIControlInput: Equatable, Sendable {
     }
 
     /// 从参数对象读：slot（默认 0）、axes、buttons（位掩码，第 n 位是按钮 n+1）、povs（-1 表示未按）。
+    /// 只收对象，键必须都认识：夹带的伪造审批/提权字段不静默忽略，与请求顶层同一个口径（#262）。
     static func parse(_ json: AIJSON) throws -> AIControlInput {
+        guard let object = json.objectValue else {
+            throw AIDenial(code: .invalidArgument, reason: "invalid_input")
+        }
+        if let denial = AIControlPlane.unknownParameter(object, allowed: allowedKeys) { throw denial }
         var input = AIControlInput()
         if case .null = json["slot"] {
         } else if let slot = json["slot"].intValue, (0..<Int64(AIVirtualInputState.slotCount)).contains(slot) {
@@ -1218,6 +1226,15 @@ public final class AIControlPlane: @unchecked Sendable {
             result.append(contentsOf: character.lowercased())
         }
         return result
+    }
+
+    /// 嵌套参数对象里第一个不在白名单上的键造成的拒绝；键都认识时为 nil。
+    /// 与 IPC 请求顶层（AIIPCProtocol.handle）同一口径：INVALID_ARGUMENT / unknown_parameter，报出的键名转义并截到 128 字节。
+    /// 键名排序后取第一个，同一个对象夹带几个键时每次报的都是同一个。
+    static func unknownParameter(_ object: [String: AIJSON], allowed: Set<String>) -> AIDenial? {
+        guard let unknown = object.keys.sorted().first(where: { !allowed.contains($0) }) else { return nil }
+        return AIDenial(code: .invalidArgument, reason: "unknown_parameter",
+                        data: ["parameter": .string(AIUntrustedData.sanitizedText(unknown, maximumBytes: 128))])
     }
 
     static func modeName(_ mode: NIMode) -> String {
