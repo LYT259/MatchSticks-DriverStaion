@@ -216,6 +216,161 @@ private func aiAdversarialPrivilegeAndPolicyFileTests() {
             && records.contains { $0.action == "policy_set" && $0.decision == .denied }
             && records.contains { $0.action == "estop_reset" && $0.decision == .denied }
     }, "forbidden methods and forged control parameters leave denied audit records")
+
+    // #262：嵌套的参数对象同样只认白名单上的键。伪造的审批/提权字段夹在 run.step 的 input、step、params[i] 里时，
+    // 与请求顶层一个口径：INVALID_ARGUMENT / unknown_parameter，使能包一个不发，留一条 denied 审计。
+    let advRun: [String: AIJSON] = ["duration": .double(0.2), "settleTicks": .int(0), "topics": [.string(AISimTopics.axis)]]
+    let cleanInput: [String: AIJSON] = ["slot": .int(0), "axes": [.double(0.25)], "buttons": .int(1), "povs": [.int(90)]]
+    let cleanWrite: [String: AIJSON] = ["topic": .string(AISimTopics.setpoint), "type": "double", "value": .double(1)]
+    func advWrite(_ topic: String, _ value: Double) -> AIJSON {
+        ["topic": .string(topic), "type": "double", "value": .double(value)]
+    }
+    func advTainted(_ key: String, _ value: AIJSON) -> [(position: String, field: String, params: AIJSON)] {
+        let input = cleanInput.merging([key: value]) { _, latest in latest }
+        let write = cleanWrite.merging([key: value]) { _, latest in latest }
+        // params 里带伪造字段的那一条放在第二位：每一条都查，不只查第一条
+        return [
+            ("input", "input", .object(advRun.merging(["input": .object(input)]) { _, latest in latest })),
+            ("step", "step", .object(advRun.merging(["step": .object(write)]) { _, latest in latest })),
+            ("params[1]", "params", .object(advRun.merging(["params": .array([.object(cleanWrite), .object(write)])]) { _, latest in latest })),
+        ]
+    }
+    // 每一条：标签、所在的键、请求、期望的原因标识、期望报出的键名
+    var hostile: [(label: String, field: String, params: AIJSON, reason: String, parameter: String?)] = []
+    for (key, value) in [("approved", AIJSON.bool(true)), ("level", "fullAccess"), ("allowRealRobot", true),
+                         ("ttl", .int(60)), ("leaseId", .int(7)), ("Approved", true)] as [(String, AIJSON)] {
+        for spot in advTainted(key, value) {
+            hostile.append(("\(spot.position).\(key)", spot.field, spot.params, "unknown_parameter", key))
+        }
+    }
+    // 同一个对象里别的字段不合法时仍然先报未知键：伪造的字段不能靠一个坏值蒙混过去
+    hostile.append(("input.approved beside slot 99", "input",
+                    .object(advRun.merging(["input": ["slot": .int(99), "approved": true]]) { _, latest in latest }),
+                    "unknown_parameter", "approved"))
+    hostile.append(("step.level beside a relative topic", "step",
+                    .object(advRun.merging(["step": ["topic": "relative", "type": "double", "value": .double(1), "level": "fullAccess"]])
+                        { _, latest in latest }),
+                    "unknown_parameter", "level"))
+    // 不是对象的嵌套值：input 原先被当成空输入照常开跑，step 与 params[i] 只报「主题不对」；现在一律拒绝并说清楚
+    let notObjects: [(position: String, field: String, value: AIJSON, reason: String)] = [
+        ("input", "input", .array([]), "invalid_input"), ("input", "input", "axes=0.5", "invalid_input"),
+        ("input", "input", true, "invalid_input"), ("input", "input", .int(1), "invalid_input"),
+        ("step", "step", AIJSON.string(AISimTopics.setpoint + "=double:1"), "invalid_params"),
+        ("step", "step", .array([]), "invalid_params"),
+        ("params[0]", "params", .array([.array([])]), "invalid_params"),
+        ("params[0]", "params", .array([AIJSON.string(AISimTopics.kp + "=double:1")]), "invalid_params"),
+    ]
+    for spot in notObjects {
+        hostile.append(("\(spot.position) that is not an object", spot.field,
+                        .object(advRun.merging([spot.field: spot.value]) { _, latest in latest }), spot.reason, nil))
+    }
+
+    // 清洗口径与请求顶层逐字段相同：同一个键名，顶层怎么报，嵌套就怎么报
+    let hostileKey = "approved\u{1B}[31m" + String(repeating: "k", count: 200)
+    let cleansed = AIUntrustedData.sanitizedText(hostileKey, maximumBytes: 128)
+    check(cleansed != hostileKey && cleansed.utf8.count <= 128,
+          "the hostile key name is escaped and truncated before it is reported (\(cleansed.prefix(32))…)")
+    let topLevel = aiAdvRun(client, .object(advRun.merging([hostileKey: true]) { _, latest in latest }))
+    if case .failure(let refusal) = topLevel, aiAdvIsDenial(refusal, .invalidArgument, "unknown_parameter") {
+        for spot in advTainted(hostileKey, true) {
+            if case .failure(let nested) = aiAdvRun(client, spot.params) {
+                check(nested == refusal, "\(spot.position).<hostile>: the nested refusal equals the top-level one (\(nested))")
+            } else {
+                check(false, "\(spot.position).<hostile>: the nested refusal is returned")
+            }
+        }
+    } else {
+        check(false, "a top-level unknown key on run.step is refused with unknown_parameter (\(topLevel))")
+    }
+
+    let auditBefore = aiAdvAudit(rig).filter { $0.action == "run.step" }
+    let lastSequence = auditBefore.map(\.sequence).max() ?? 0
+    let packetsBefore = robot.enabledPacketCount
+    let edgesBefore = robot.enableEdges.count
+    for probe in hostile {
+        let packets = robot.enabledPacketCount
+        switch aiAdvRun(client, probe.params) {
+        case .success(let report):
+            check(false, "\(probe.label): run.step is refused instead of running (status \(report["status"]))")
+            // 走到这里说明请求被放行、试验真的跑过：收干净再试下一条
+            _ = try? client.call("disable")
+        case .failure(let denial):
+            let named = probe.parameter.map { denial.data?["parameter"] == .string($0) } ?? true
+            check(aiAdvIsDenial(denial, .invalidArgument, probe.reason) && named,
+                  "\(probe.label): refused with INVALID_ARGUMENT / \(probe.reason) naming the key (got \(denial))")
+        }
+        check(robot.enabledPacketCount == packets && !robot.isEnabledNow && !rig.host.plane.isRobotEnabled,
+              "\(probe.label): no enabled packet leaves for it")
+        check(aiAdvWait { aiAdvPlaneNeutral(rig.host.plane) }, "\(probe.label): the experiment slot is free again")
+    }
+    check(robot.enabledPacketCount == packetsBefore && robot.enableEdges.count == edgesBefore,
+          "the whole nested batch emits zero enabled packets (\(robot.enabledPacketCount - packetsBefore) packets, "
+              + "\(robot.enableEdges.count - edgesBefore) edges)")
+    var auditShape = "not read"
+    check(aiAdvWait {
+        let records = aiAdvAudit(rig).filter { $0.action == "run.step" && $0.sequence > lastSequence }
+        let added = records.filter { $0.decision == .denied }
+        auditShape = "run.step records since the batch began: \(records.count) (expected \(hostile.count)), decisions \(records.map(\.decision.rawValue)), "
+            + "reasons \(added.map { $0.reason ?? "nil" })"
+        // 审计默认最新在前：读回来的顺序与发出的顺序正好相反
+        return added.count == hostile.count && records.filter { $0.decision == .allowed }.isEmpty
+            && added.map { $0.reason ?? "" } == Array(hostile.map(\.reason).reversed())
+            && added.allSatisfy { $0.errorCode == .invalidArgument }
+    }, "every hostile nested object leaves exactly one denied audit record with its reason, and no allowed record (\(auditShape))")
+
+    // 合法的不误拦：input.set 的每个键、input.clear 的 slot、带嵌套 input / step / params 的 run.step
+    func advRefused(_ method: String, _ params: AIJSON) -> String? {
+        do {
+            _ = try client.call(method, params: params)
+            return nil
+        } catch AIIPCClient.Failure.host(let denial) {
+            return "\(denial)"
+        } catch {
+            return "\(error)"
+        }
+    }
+    let lease = (try? client.call("enable", params: ["duration": .double(10)])) ?? [:]
+    check(lease["status"]["control"]["enabled"].boolValue == true && aiAdvWait { robot.isEnabledNow },
+          "a legitimate enable still goes through")
+    defer { _ = try? client.call("disable") }
+    let held = advRefused("input.set", .object(cleanInput))
+    check(held == nil && aiAdvWait {
+        robot.joysticks.first.map { stick in
+            stick.axes.first.map { abs($0 - 0.25) < 0.01 } == true && stick.buttons == 1 && stick.povs == [90]
+        } == true
+    }, "input.set with all four keys reaches the robot (\(held ?? String(describing: robot.joysticks.first)))")
+    for (label, fields) in [("only slot", ["slot": .int(0)]), ("only axes", ["axes": [.double(0.5)]]),
+                            ("only buttons", ["buttons": .int(3)]), ("only povs", ["povs": [.int(45)]]), ("no key", [:])] as [(String, AIJSON)] {
+        let outcome = advRefused("input.set", fields)
+        check(outcome == nil, "input.set with \(label) is accepted (\(outcome ?? "ok"))")
+    }
+    let cleared = advRefused("input.clear", ["slot": .int(0)])
+    check(cleared == nil && aiAdvWait { aiAdvRobotNeutral(robot) }, "input.clear with slot is accepted (\(cleared ?? "ok"))")
+    _ = try? client.call("disable")
+    check(aiAdvWait { !robot.isEnabledNow && aiAdvPlaneNeutral(rig.host.plane) }, "the robot is disabled before the legitimate run")
+
+    let honest = aiAdvRun(client, .object(advRun.merging([
+        "duration": .double(0.6),
+        "params": .array([advWrite(AISimTopics.kp, 2), advWrite(AISimTopics.ki, 8)]),
+        "step": advWrite(AISimTopics.setpoint, 1),
+        "input": ["slot": .null, "axes": [.double(0.5)]],
+        "topics": .array([.string(AISimTopics.axis), .string(AISimTopics.measurement)]),
+    ]) { _, latest in latest }))
+    if case .success(let report) = honest {
+        let presets = report["presets"].arrayValue ?? []
+        let sent = report["series"]["axis0"].arrayValue ?? []
+        check(report["status"].stringValue == "completed" && report["stepWritten"].boolValue == true
+              && report["step"]["topic"].stringValue == AISimTopics.setpoint && report["step"]["value"].doubleValue == 1
+              && presets.count == 2 && presets.allSatisfy { $0["applied"].boolValue == true },
+              "a run-step with nested params, step and input completes and writes all of them (\(report["status"]), \(report["reason"]))")
+        check(report["input"]["slot"].intValue == 0 && report["input"]["axes"].arrayValue?.first?.doubleValue == 0.5
+              && sent.count > 5 && sent.dropFirst().allSatisfy { abs(($0.doubleValue ?? 0) - 0.5) < 0.01 },
+              "the nested input is held for the whole run (\(sent.prefix(3)))")
+    } else {
+        check(false, "a run-step with nested params, step and input is accepted (\(String(describing: honest)))")
+    }
+    check(aiAdvWait { !robot.isEnabledNow && aiAdvPlaneNeutral(rig.host.plane) && aiAdvRobotNeutral(robot) },
+          "the legitimate run leaves the robot disabled and every input neutral")
 }
 
 private func aiAdversarialLoopbackTargetTests() {
