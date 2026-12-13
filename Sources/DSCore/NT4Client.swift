@@ -653,6 +653,10 @@ public final class NT4Client: @unchecked Sendable {
     /// 写一个主题的值。内核接口：只有策略允许 NT4 写、主题名在白名单前缀内、目标是核验过的才放行。
     /// Phase 1 没有任何 CLI 命令能走到这里。
     public func set(topic name: String, value: Value, policy: AIPolicy) throws {
+        try set(topic: name, value: value, policy: policy, authorize: nil)
+    }
+
+    func set(topic name: String, value: Value, policy: AIPolicy, authorize: (() -> Bool)?) throws {
         guard AIPolicy.isValidTopicName(name) else { throw Failure.invalidArgument("invalid_topic") }
         let current = try requireConnected(policy)
         // 对端已经公告过这个主题、类型却与要写的值对不上：对端按协议会丢掉这条值，这里提前说清楚
@@ -692,14 +696,14 @@ public final class NT4Client: @unchecked Sendable {
                     "type": .string(value.typeName),
                     "properties": .object([:]),
                 ]),
-            ])])
+            ])], authorize: authorize)
             lock.lock()
             published.insert(name)
             lock.unlock()
         }
         let timestamp = Int64(Date().timeIntervalSince1970 * 1_000_000)
         let payload = MsgPack.pack([publisher.pubuid, timestamp, value.typeID, value.packable] as [Any])
-        try sendFrame(opcode: 0x2, payload: payload)
+        try sendFrame(opcode: 0x2, payload: payload, authorize: authorize)
     }
 
     /// 当前已公告的主题，按名字排序。
@@ -807,12 +811,13 @@ public final class NT4Client: @unchecked Sendable {
     }
 
     /// 同一条连接上的发送串行化：读取循环回 pong 与调用方发订阅可能同时发生。
-    private func sendBytes(_ data: Data) -> SendOutcome {
+    private func sendBytes(_ data: Data, authorize: (() -> Bool)? = nil) -> SendOutcome {
         lock.lock()
         let active = link
         lock.unlock()
         guard let active else { return .closed }
         return sendLock.withLock {
+            guard authorize?() != false else { return .closed }
             guard active.withHandle({ SocketCompat.sendWithin($0, data, timeoutMs: NT4Client.sendTimeoutMs) }) == true else {
                 return active.isClosed ? .closed : .failed
             }
@@ -820,9 +825,9 @@ public final class NT4Client: @unchecked Sendable {
         }
     }
 
-    private func sendFrame(opcode: UInt8, payload: Data) throws {
+    private func sendFrame(opcode: UInt8, payload: Data, authorize: (() -> Bool)? = nil) throws {
         let frame = try buildMaskedFrame(opcode: opcode, payload: payload)
-        switch sendBytes(frame) {
+        switch sendBytes(frame, authorize: authorize) {
         case .sent:
             return
         case .closed:
@@ -832,8 +837,8 @@ public final class NT4Client: @unchecked Sendable {
         }
     }
 
-    private func sendText(_ messages: [AIJSON]) throws {
-        try sendFrame(opcode: 0x1, payload: AIJSON.encode(.array(messages)))
+    private func sendText(_ messages: [AIJSON], authorize: (() -> Bool)? = nil) throws {
+        try sendFrame(opcode: 0x1, payload: AIJSON.encode(.array(messages)), authorize: authorize)
     }
 
     /// 读取循环里回控制帧。返回是否发出。

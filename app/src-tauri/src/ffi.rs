@@ -146,6 +146,19 @@ impl Core {
     pub fn status(&self) -> Option<serde_json::Value> {
         serde_json::from_str(&self.poll_json()?).ok()
     }
+    /// ADR-0025。只在受信的宿主命令层调用，不暴露通用分派给 webview。
+    pub fn ai_call(&self, operation: &str, arguments: &str) -> Option<String> {
+        let operation = CString::new(operation).ok()?;
+        let arguments = CString::new(arguments).ok()?;
+        let ptr = self.with(|c| unsafe { ds_core_ai_call(c, operation.as_ptr(), arguments.as_ptr()) });
+        if ptr.is_null() { return None; }
+        unsafe {
+            let text = CStr::from_ptr(ptr).to_str().ok().map(str::to_owned);
+            ds_core_free_string(ptr);
+            text
+        }
+    }
+
     /// 联机房间命令的统一入口（ADR-0024）。`operation` 见 `room::operation`，`arguments` 是 JSON 对象的文本；
     /// 返回桥接层给的本次结果 JSON 的文本。None = 桥接对象不存在，或参数里带 NUL。
     pub fn room_call(&self, operation: &str, arguments: &str) -> Option<String> {
@@ -190,6 +203,7 @@ extern "C" {
     fn ds_core_practice_stop(core: *mut c_void) -> i32;
     fn ds_core_practice_presets_json() -> *const c_char;
     fn ds_core_poll_json(core: *mut c_void) -> *mut c_char;
+    fn ds_core_ai_call(core: *mut c_void, operation: *const c_char, arguments_json: *const c_char) -> *mut c_char;
     fn ds_core_room_call(core: *mut c_void, operation: *const c_char, arguments_json: *const c_char) -> *mut c_char;
     fn ds_core_free_string(s: *mut c_char);
 }

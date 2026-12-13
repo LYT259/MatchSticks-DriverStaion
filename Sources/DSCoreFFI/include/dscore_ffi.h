@@ -97,6 +97,10 @@ int32_t   ds_core_stop_key(ds_core *core, int32_t key, int32_t source, uint8_t t
  * at the unified start instant, and only while the operator's Ready consent stands. */
 char     *ds_core_room_call(ds_core *core, const char *operation, const char *arguments_json);
 
+/* Trusted desktop operator only (ADR-0025). Never forward requests from the CLI.
+ * Returns owned UTF-8 JSON {ok,data|error}, NULL for a null handle. */
+char     *ds_core_ai_call(ds_core *core, const char *operation, const char *arguments_json);
+
 /* Practice sequencer. Starting is refused (-2, reason in "practiceRefusal") unless idle, not enabled and
  * the enable gate currently allows enabling. */
 int32_t   ds_core_practice_start(ds_core *core, const char *json);   /* -2 bad json / refused */

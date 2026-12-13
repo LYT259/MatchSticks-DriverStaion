@@ -551,6 +551,19 @@ public final class AIIPCHost: @unchecked Sendable {
     private var nt4: NT4Client?
     private var running = false
     private var activeSessions = 0
+    private var desktopStreams: [ObjectIdentifier: AILocalStream] = [:]
+
+    /// 先禁止新会话，再唤醒所有读写和握手。不等待当前会话线程退出（可能正是它报告审计失败）。
+    func interruptDesktop() {
+        lock.lock()
+        running = false
+        let current = listener
+        listener = nil
+        let streams = Array(desktopStreams.values)
+        lock.unlock()
+        for stream in streams { stream.close() }
+        current?.stop()
+    }
 
     private struct Session {
         let id: String
@@ -595,7 +608,7 @@ public final class AIIPCHost: @unchecked Sendable {
         return activeSessions
     }
 
-    /// 写令牌文件、绑定端点、开始接受连接。
+    /// #261 先占有端点再发布令牌。失败的竞争者不能覆盖在用凭据。
     public func start() throws {
         lock.lock()
         if running {
@@ -604,23 +617,26 @@ public final class AIIPCHost: @unchecked Sendable {
         }
         running = true
         lock.unlock()
-        if options.publishTokenFile {
-            do {
-                try AITokenFile.write(token, toPath: options.tokenFilePath ?? endpoint.tokenFilePath())
-            } catch {
-                markStopped()
-                throw Failure.tokenFile("\(error)")
-            }
-        }
+        let created: AILocalListener
         do {
-            let created = try AILocalListener(endpoint: endpoint)
-            lock.lock()
-            listener = created
-            lock.unlock()
+            created = try AILocalListener(endpoint: endpoint)
         } catch {
             markStopped()
             throw Failure.listener((error as? AILocalListener.Failure) ?? .system("\(error)"))
         }
+        if options.publishTokenFile {
+            do {
+                try AITokenFile.write(token, toPath: options.tokenFilePath ?? endpoint.tokenFilePath())
+            } catch {
+                created.stop()
+                markStopped()
+                throw Failure.tokenFile("\(error)")
+            }
+        }
+        lock.lock()
+        guard running else { lock.unlock(); created.stop(); throw Failure.tokenUnavailable }
+        listener = created
+        lock.unlock()
         Thread.detachNewThread { [weak self] in self?.acceptLoop() }
     }
 
@@ -671,6 +687,7 @@ public final class AIIPCHost: @unchecked Sendable {
                 // 监听器自己坏了：记下来并停下，不让循环空转
                 record(sessionID: "-", action: "ipc.listener", decision: .failed, code: .internalError,
                        reason: "accept_failed")
+                (control as? AIDesktopBackend)?.listenerFailed()
                 stop()
                 return
             }
@@ -691,6 +708,12 @@ public final class AIIPCHost: @unchecked Sendable {
         if full {
             refuseSession(stream)
             return
+        }
+        if control is AIDesktopBackend {
+            lock.lock()
+            guard running else { lock.unlock(); stream.close(); endSession(); return }
+            desktopStreams[ObjectIdentifier(stream)] = stream
+            lock.unlock()
         }
         Thread.detachNewThread { [weak self] in self?.serve(stream) }
     }
@@ -731,6 +754,9 @@ public final class AIIPCHost: @unchecked Sendable {
             // 停宿主时不等：该断就断
             if isRunning { awaitPeerClose(stream) }
             stream.close()
+            lock.lock()
+            desktopStreams[ObjectIdentifier(stream)] = nil
+            lock.unlock()
             endSession()
         }
         let framer = AILineFramer(stream: stream, maximumLineBytes: options.maximumLineBytes)
@@ -812,9 +838,13 @@ public final class AIIPCHost: @unchecked Sendable {
             "methods": .array(AIIPC.methodNames.map(AIJSON.string)),
             "policy": policyReport(),
         ], final: true, version: true)
-        guard write(framer, ack) else { return nil }
+        if let desktop = control as? AIDesktopBackend, !desktop.attach(session.id, client: hello.client) { return nil }
+        guard write(framer, ack) else {
+            (control as? AIDesktopBackend)?.sessionEnded(session.id)
+            return nil
+        }
         record(sessionID: session.id, action: "attach", parameters: [
-            "peer": .string(AIUntrustedData.sanitizedText(peer, maximumBytes: 512)),
+            "peer": control is AIDesktopBackend ? "local" : .string(AIUntrustedData.sanitizedText(peer, maximumBytes: 512)),
             "client": .string(AIUntrustedData.sanitizedText(hello.client, maximumBytes: 64)),
             "clientVersion": .string(AIUntrustedData.sanitizedText(hello.clientVersion, maximumBytes: 32)),
         ], decision: .allowed)
@@ -944,7 +974,16 @@ public final class AIIPCHost: @unchecked Sendable {
             return
         }
         do {
-            let result = try control.handleControl(method.name, params: request.params, session: session.id)
+            let result: AIJSON
+            if let desktop = control as? AIDesktopBackend {
+                result = try desktop.perform(method.name, params: request.params, session: session.id) {
+                    // 审批只等当前请求。断开、损坏或插队立即撤销，不把新请求当成批准。
+                    guard isRunning, case .timedOut = framer.readLine(timeoutMs: 20) else { return false }
+                    return isRunning
+                }
+            } else {
+                result = try control.handleControl(method.name, params: request.params, session: session.id)
+            }
             record(sessionID: session.id, action: method.name, parameters: request.params, decision: .allowed)
             _ = write(framer, AIIPC.response(id: request.id, result: result, final: true))
         } catch let denial as AIDenial {
@@ -1267,6 +1306,7 @@ public final class AIIPCHost: @unchecked Sendable {
             "policy": current.json,
             "methods": .array(AIIPC.methodNames.map(AIJSON.string)),
         ]
+        if control is AIDesktopBackend { report["desktop"] = true }
         if leaseGuard != nil {
             report["effectiveLevel"] = .string(effectiveLevel.rawValue)
             report["lease"] = leaseReport()
@@ -1561,7 +1601,9 @@ public final class AIIPCClient: @unchecked Sendable {
     /// 调一个非流式方法，返回 result。
     public func call(_ method: String, params: AIJSON = [:], timeoutMs: Int? = nil) throws -> AIJSON {
         let id = try sendRequest(method, params: params)
-        let reply = try receive(id: id, timeoutMs: timeoutMs ?? options.requestTimeoutMs, label: method)
+        let waits = handshake?["policy"]["desktop"].boolValue == true && ["enable","mode.set","input.set","nt.set"].contains(method)
+        let budget = waits ? max(options.requestTimeoutMs, Int(AIApprovalQueue.pendingTTL * 1000) + 5_000) : options.requestTimeoutMs
+        let reply = try receive(id: id, timeoutMs: timeoutMs ?? budget, label: method)
         guard reply.ok else { throw Failure.host(reply.denial ?? AIDenial(code: .internalError, reason: "unknown_error")) }
         return reply.result
     }

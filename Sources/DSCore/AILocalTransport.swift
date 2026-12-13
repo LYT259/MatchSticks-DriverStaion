@@ -390,8 +390,10 @@ public final class AILocalListener: @unchecked Sendable {
         let current = listener
         listener = nil
         lock.unlock()
-        current?.retireInterrupting()
-        // 监听摘掉之后清掉自己的套接字文件，否则客户端会连到一个没人监听的端点
+        // #261 只由仍持有监听器的第一次 stop 摘除路径，析构不得再次删除后继宿主的端点。
+        guard let current else { return }
+        defer { current.retireInterrupting() }
+        // 先摘路径再关闭句柄，避免关闭后、摘除前被另一个宿主当作失效端点重建。
         if let status = SocketCompat.LocalSocket.status(of: endpoint.address), status.kind == .socket,
            status.ownerID == SocketCompat.LocalSocket.currentUserID {
             _ = SocketCompat.LocalSocket.remove(endpoint.address)
