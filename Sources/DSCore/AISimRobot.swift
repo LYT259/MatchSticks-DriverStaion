@@ -54,7 +54,7 @@ public final class AISimRobot: @unchecked Sendable {
         public var controlPort: UInt16 = 0
         /// 机器人侧 NT4 端口；0 = 系统分配（默认）
         public var ntPort: UInt16 = 0
-        /// false = 不起节拍线程，由调用方逐步调 stepOnce()
+        /// false = 不起节拍线程，由调用方逐步调 stepOnce()（只在 start() 之后、stop() 之前推进）
         public var startClock = true
         public init() {}
     }
@@ -326,6 +326,12 @@ public final class AISimRobot: @unchecked Sendable {
             waitedMs += 50
         }
         receiveFinished.unlock()
+        // 收包线程是在上面归零之后才退出的，手里那包不该留下痕迹；admit 已经拦了一道，这里收尾时再确认一遍
+        stateLock.lock()
+        reportedEnabled = false
+        dsControl = ControlWord()
+        lastJoysticks = []
+        stateLock.unlock()
         holder?.retireInterrupting()
         nt4.stop()
     }
@@ -350,8 +356,10 @@ public final class AISimRobot: @unchecked Sendable {
     }
 
     /// 走一步：被控对象按当前的控制状态前进一步，算电池，把全部主题值发出去。
+    /// 没在跑的时候不走：定时器排在队列里的那一拍会在 stop() 之后才到，被控对象不接着停机那一刻的状态往下动。
     public func stepOnce() {
         stateLock.lock()
+        guard running else { stateLock.unlock(); return }
         let enabled = reportedEnabled
         let teleop = dsControl.mode == .teleoperated
         let axis0 = Double(lastJoysticks.first?.axes.first ?? 0)
@@ -408,6 +416,8 @@ public final class AISimRobot: @unchecked Sendable {
     private func admit(_ packet: NICodec.ControlPacket, from source: sockaddr_in) -> Data {
         let now = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
         stateLock.lock()
+        // 已经停了：这是收包线程停机前攥在手里的那一包。不入账也不应答，否则会把归零后的使能态和摇杆写回去
+        guard running else { stateLock.unlock(); return Data() }
         packetsReceived += 1
         lastPacketAt = now
         dsControl = packet.control
