@@ -13,6 +13,7 @@ func runAIPhase3HostBridgeTests() {
     runTest("aiPhase3Path", phase3Path)
     runTest("aiPhase3ApprovalIPC", phase3ApprovalIPC)
     runTest("aiPhase3Loopback", phase3Loopback)
+    runTest("aiPhase3HaltOrdering", phase3HaltOrdering)
     runTest("aiPhase3SynchronousDisable") {
         // #259 不用替代发送钩子，真实 DSClient 在补帧后才调用 tickHook。
         let client = DSClient()
@@ -24,6 +25,60 @@ func runAIPhase3HostBridgeTests() {
             check(tick.wait(timeout: .now()) == .success, "生命周期调用返回前已有最终失能帧")
         }
     }
+}
+
+// #267 让上一份租约的审计占住控制队列。人工停机返回后，宿主可以立即应用新策略。
+private func phase3HaltOrdering() {
+    let dir = aiTempDirectory("phase3-halt")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let entered = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    do {
+        var first = true  // 仅由审计锁内的时钟访问
+        let audit = try AIAuditLog(directory: dir) {
+            if first {
+                first = false
+                entered.signal()
+                _ = release.wait(timeout: .now() + 5)
+            }
+            return Date()
+        }
+        defer { audit.close() }
+        let policy = AIPolicy.preset(.simOnly)
+        let leases = AILeaseGuard(policy: policy, clock: AIManualClock())
+        let plane = AIControlPlane(policy: AIPolicyAuthority(policy: policy), leaseGuard: leases, audit: audit)
+        let target = AIPolicyTarget.verify(configuredHost: p3Host, resolvedAddresses: [p3Host], peerAddress: p3Host)
+        func acquire() throws -> AILeaseGuard.Lease {
+            try leases.requestLease(session: "host", mode: .teleop, target: target, duration: 3,
+                                    approved: true, safety: .init(commConnected: true)).get()
+        }
+        let previous = try acquire()
+        check(leases.release(leaseID: previous.id, session: "host"), "准备上一份租约的结束事件")
+        _ = try acquire()
+        DispatchQueue.global().async {
+            _ = try? plane.handle("input.clear", session: "host")
+        }
+        guard entered.wait(timeout: .now() + 3) == .success else {
+            release.signal()
+            plane.detach()
+            check(false, "控制队列未进入前一事件的审计")
+            return
+        }
+        let applied = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            // 旧实现提前返回，收紧策略会抢先摘掉租约。同步实现会等队列恢复。
+            _ = applied.wait(timeout: .now() + 0.15)
+            release.signal()
+        }
+        plane.halt(reason: "policy_tightened")
+        let revokedAtReturn = leases.activeLease == nil
+        leases.applyPolicy(.headlessReadOnly, requiredActions: [.revokeLeases])
+        applied.signal()
+        plane.detach()
+        check(revokedAtReturn, "人工停机返回时已撤销租约")
+        let stops = try audit.read().filter { $0.action == "control.disable" }
+        check(stops.count == 1 && stops.first?.reason == "policy_tightened", "策略更新不能抢走人工停机审计原因")
+    } catch { check(false, "人工停机顺序 \(error)") }
 }
 
 private func phase3Approval() {
