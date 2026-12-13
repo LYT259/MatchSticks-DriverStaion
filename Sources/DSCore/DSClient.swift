@@ -25,6 +25,9 @@ public final class DSClient {
         public var control = ControlWord()
         public var alliance = AllianceStation.red1
         public var joysticks: [JoystickData] = []
+        /// 桌面 AI 值不能随旧快照进入失能帧、候选轮询或非仿真目标。
+        public var desktopVirtual = false
+        public var desktopInputIDs: [Int: Int64] = [:]
         public var matchTime: Float?
         public var joystickDescriptors: [NICodec.JoystickDescriptor] = []
         public var gameData: String?
@@ -118,6 +121,7 @@ public final class DSClient {
     public var recordSink: ((RecordedDirection, Data) -> Void)?
     /// 每 20ms tick 回调（MRC 模式下发 NT4 ControlData 用；loop queue）。
     /// 参数为原始快照与经过看门狗/失联/闩锁/绑卡失败裁剪的最终控制字，调用方不得重读原始使能位覆盖它。
+    public var desktopFrameSent: (([Int: Int64], [JoystickData]) -> Void)?
     public var tickHook: ((Snapshot, ControlWord) -> Void)?
     /// 控制环只读探针（tick 末尾、loop queue 上调用，每个 20ms tick 一次）。
     /// 实现方不得阻塞、不得做 I/O、不得回读本类；默认 nil = 零开销。
@@ -200,7 +204,12 @@ public final class DSClient {
     private var resolvedMDNS: [String] = []
     private var lastResolveAt: Double = 0
 
-    public init() {}
+    private let loopKey = DispatchSpecificKey<Bool>()
+    private var sendingDisable = false
+
+    public init() {
+        queue.setSpecific(key: loopKey, value: true)
+    }
 
     // MARK: 对外控制（线程安全）
 
@@ -274,21 +283,32 @@ public final class DSClient {
         }
     }
 
-    /// 退出/睡眠前在控制队列外同步调用：已连接目标立即发 3 帧失能，并同步发布最终失能给 MRC hook。
-    /// 保留 E-Stop、模式、站位和手柄快照；未连接/已停止时不向搜索候选发送 UDP。
+    /// 调用者先解开上层锁。控制环事件在本队列直接补帧，其余线程等补帧完成后才返回。
     public func sendDisableNow() {
-        queue.sync {
-            let snapshot = snapshotProvider()
-            var control = snapshot.control
-            control.enabled = false
-            if snapshot.control.enabled { awaitingUpperDisabled = true }
-            defer { tickHook?(snapshot, control) }
-            guard running, udpSock >= 0, isConnectedLocked, let target = currentTarget,
-                  var addr = sockaddrFor(target, port: config.controlPort) else { return }
-            for _ in 0..<3 {
-                sendEncodedControlPacketLocked(snapshot: snapshot, control: control, request: RequestWord(),
-                                               addr: &addr, date: nil, timeZone: nil)
-            }
+        if DispatchQueue.getSpecific(key: loopKey) == true {
+            sendDisableLocked()
+        } else {
+            queue.sync { sendDisableLocked() }
+        }
+    }
+
+    private func sendDisableLocked() {
+        guard !sendingDisable else { return }
+        sendingDisable = true
+        defer { sendingDisable = false }
+        var snapshot = snapshotProvider()
+        if snapshot.desktopVirtual {
+            snapshot.joysticks = Array(repeating: JoystickData(), count: AIVirtualInputState.slotCount)
+        }
+        var control = snapshot.control
+        control.enabled = false
+        if snapshot.control.enabled { awaitingUpperDisabled = true }
+        defer { tickHook?(snapshot, control) }
+        guard running, udpSock >= 0, isConnectedLocked, let target = currentTarget,
+              var addr = sockaddrFor(target, port: config.controlPort) else { return }
+        for _ in 0..<3 {
+            sendEncodedControlPacketLocked(snapshot: snapshot, control: control, request: RequestWord(),
+                                           addr: &addr, date: nil, timeZone: nil)
         }
     }
 
@@ -574,7 +594,7 @@ public final class DSClient {
     }
 
     private func sendControlPacketLocked(now: Double) -> (snapshot: Snapshot, control: ControlWord) {
-        let snapshot = snapshotProvider()
+        var snapshot = snapshotProvider()
         var control = Self.failClosedControl(snapshot.control, connected: isConnectedLocked)
         guard udpSock >= 0, !candidates.isEmpty else {
             control.enabled = false
@@ -669,6 +689,11 @@ public final class DSClient {
             timeZone = timeZoneProvider()
         }
 
+        if snapshot.desktopVirtual && (!control.enabled || config.protocolKind != .ni ||
+            config.manualIP != AIControlPlane.loopbackHost || target != AIControlPlane.loopbackHost) {
+            control.enabled = false
+            snapshot.joysticks = Array(repeating: JoystickData(), count: AIVirtualInputState.slotCount)
+        }
         let didSend = sendEncodedControlPacketLocked(snapshot: snapshot, control: control, request: request,
                                                       addr: &addr, date: date, timeZone: timeZone)
         if didSend, date != nil {
@@ -706,6 +731,10 @@ public final class DSClient {
         let sent = SocketCompat.sendDatagram(udpSock, packet, &addr)
         guard sent >= 0 else { return false }
         txSeq &+= 1; txCount += 1
+        if control.enabled, snapshot.desktopVirtual, !snapshot.desktopInputIDs.isEmpty,
+           let actual = NICodec.decodeControl(packet) {
+            desktopFrameSent?(snapshot.desktopInputIDs, actual.joysticks)
+        }
         recordSink?(.controlOut, packet)
         return true
     }

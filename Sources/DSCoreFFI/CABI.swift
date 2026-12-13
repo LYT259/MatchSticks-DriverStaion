@@ -31,6 +31,7 @@ public func ds_core_new() -> OpaquePointer? {
 @_cdecl("ds_core_free")
 public func ds_core_free(_ ptr: OpaquePointer?) {
     guard let ptr else { return }
+    bridge(ptr)?.lifecycleDisable(reason: .appQuit)
     Unmanaged<CoreBridge>.fromOpaque(UnsafeRawPointer(ptr)).release()
 }
 
@@ -197,4 +198,13 @@ public func ds_core_room_call(_ ptr: OpaquePointer?, operation: UnsafePointer<CC
     let name = operation.map { String(cString: $0) } ?? ""
     let arguments = argumentsJSON.map { String(cString: $0) } ?? ""
     return allocString(bridge.roomCall(name, jsonArguments: arguments))
+}
+
+@_cdecl("ds_core_ai_call")
+public func ds_core_ai_call(_ ptr: OpaquePointer?, operation: UnsafePointer<CChar>?,
+                            argumentsJSON: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    guard let bridge = bridge(ptr) else { return nil }
+    let name = operation.flatMap { String(validatingCString: $0) } ?? ""
+    let arguments = argumentsJSON.flatMap { String(validatingCString: $0) } ?? ""
+    return allocString(bridge.aiCall(name, jsonArguments: arguments))
 }

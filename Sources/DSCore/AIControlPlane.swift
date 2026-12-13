@@ -393,9 +393,11 @@ public final class AIControlPlane: @unchecked Sendable {
         }
     }
 
-    /// 人工停止：只失能归零，链路保持。
+    /// 人工停止由宿主在控制环与控制面队列之外调用，调用时不得持有状态锁。
+    /// 返回后宿主可以立即应用新策略，故须先完成失能、撤租和审计，保留原始停机原因（#267）。
+    /// 控制环的回调仍走 endForSafety，避免与同步补帧互相等待。
     public func halt(reason: String) {
-        queue.async { [weak self] in self?.endControlOnQueue(.abortedByHuman, reason) }
+        queue.sync { endControlOnQueue(.abortedByHuman, reason) }
     }
 
     private func startTimer() {

@@ -535,6 +535,7 @@ runAIPhase2ContractTests()
 runAIPhase2KernelTests()
 runAIPhase2HeadlessTests()
 runAllAIAdversarialSecurityTests()
+runAIPhase3HostBridgeTests()
 #if DEBUG
 runAIIssue208Tests()
 runAIIssue209Tests()

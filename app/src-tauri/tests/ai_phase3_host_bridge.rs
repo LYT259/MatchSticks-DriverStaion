@@ -1,0 +1,99 @@
+use matchsticks_driver_station_lib::{ai, ffi::{Core, GLOBAL_STOP, LifecycleMonitor, Lifecycle}};
+use serde_json::{json, Value};
+
+fn invoke(core: &Core, op: &str, args: Value) -> Value {
+    serde_json::from_str(&core.ai_call(op, &args.to_string()).unwrap()).unwrap()
+}
+
+#[test]
+fn registered_host_contract() {
+    macro_rules! commands {
+        ($($id:ident => [$($key:literal),*]),* $(,)?) => {{
+            let mut expected = Vec::new();
+            $(
+                let md = tauri::command_metadata!(matchsticks_driver_station_lib::ai::$id);
+                assert_eq!(md.name, stringify!($id));
+                assert_eq!(md.arguments, &["state", "window", $($key),*]);
+                expected.push(stringify!($id));
+            )*
+            let registered: Vec<_> = include_str!("../src/lib.rs").lines()
+                .filter_map(|line| line.trim().strip_prefix("ai::"))
+                .map(|s| s.trim_end_matches(',')).collect();
+            assert_eq!(registered, expected);
+        }}
+    }
+    commands! {
+        ai_snapshot => [], ai_policy_update => ["policy"], ai_listen => [],
+        ai_decide => ["requestId", "approve"], ai_pause => [], ai_resume => [], ai_cutoff => [],
+        ai_audit_page => ["before","limit"], ai_audit_export => ["before","limit"],
+        ai_cli_health => [], ai_cli_install => [], ai_cli_uninstall => [],
+    }
+    assert!(serde_json::from_value::<ai::Policy>(json!({"level":"simOnly","approved":true})).is_err());
+    assert!(serde_json::from_value::<ai::Policy>(json!({"level":"simOnly","guardrails":{"allowRealRobot":"yes"}})).is_err());
+}
+
+#[test]
+fn bridge_denies_privilege_and_never_resets_estop() {
+    let core = Core::new().unwrap();
+    let sim = json!({"level":"simOnly"});
+    assert_eq!(invoke(&core,"snapshot",json!({}))["data"]["policy"]["level"], "off");
+    core.set_probe_session(true);
+    assert_eq!(invoke(&core,"policy_update",sim.clone())["ok"], false);
+    core.set_global_stop_state(GLOBAL_STOP::READY);
+    core.set_lifecycle_monitor(LifecycleMonitor::ACTIVE);
+    assert_eq!(core.push_joysticks(r#"[{"axes":[1],"buttons":0,"buttonCount":0}]"#), 0);
+    assert_eq!(invoke(&core,"policy_update",sim.clone())["ok"], false);
+    assert_eq!(core.push_joysticks("[]"), 0);
+    assert_eq!(invoke(&core,"policy_update",sim)["ok"], true);
+    assert_eq!(invoke(&core,"policy_update",json!({"level":"fullAccess"}))["ok"], false);
+    for op in ["enable","approve","estop_reset","policy_set","nt.set"] {
+        assert_eq!(invoke(&core,op,json!({}))["ok"], false);
+    }
+    assert!(core.ai_call("pause\0","{}").is_none());
+    assert!(core.ai_call("snapshot","{").unwrap().contains("\"ok\":false"));
+    core.lifecycle_disable(Lifecycle::SCREEN_LOCKED);
+    assert_eq!(invoke(&core,"snapshot",json!({}))["data"]["paused"], true);
+    core.trigger_estop();
+    assert_eq!(invoke(&core,"resume",json!({}))["ok"], false);
+    assert_eq!(invoke(&core,"policy_update",json!({"level":"readOnly"}))["ok"], true);
+    for op in ["pause","cutoff"] {
+        assert_eq!(invoke(&core,op,json!({}))["ok"], true);
+        assert_eq!(core.status().unwrap()["enabled"], false);
+        assert_eq!(core.status().unwrap()["estopLatched"], true);
+    }
+    assert_eq!(invoke(&core,"snapshot",json!({}))["data"]["policy"]["level"], "off");
+}
+
+#[test]
+fn policy_guardrails_round_trip_without_resetting_limits() {
+    let settings = json!({"level":"askBeforeAct","guardrails":{
+        "allowRealRobot":false,"maxEnableDurationSeconds":5.0,"leaseIntervalSeconds":0.5,
+        "maxStickMagnitude":0.25,"allowedModes":["teleop"],"allowVirtualInput":true,
+        "allowNT4Write":true,"nt4WritePrefixAllowlist":["/Tuning/"],"requirePerEnableApproval":true,
+        "allowRestartRobotCode":false,"allowRebootRoboRIO":false,"idleRevokeSeconds":60.0
+    }});
+    let policy: ai::Policy = serde_json::from_value(settings.clone()).unwrap();
+    assert_eq!(serde_json::to_value(policy).unwrap(), settings);
+    for bad in [
+        json!({"level":"askBeforeAct","guardrails":null}),
+        json!({"level":"simOnly","guardrails":{"maxStickMagnitude":null}}),
+        json!({"level":"readOnly","guardrails":{"allowNt4Write":true}}),
+    ] {
+        assert!(serde_json::from_value::<ai::Policy>(bad).is_err());
+    }
+    let core = Core::new().unwrap();
+    core.set_global_stop_state(GLOBAL_STOP::READY);
+    core.set_lifecycle_monitor(LifecycleMonitor::ACTIVE);
+    let updated = invoke(&core, "policy_update", settings.clone());
+    assert_eq!(updated["data"]["policy"]["guardrails"], settings["guardrails"]);
+    core.push_joysticks(r#"[{"axes":[1],"buttons":0,"buttonCount":0}]"#);
+    let mut raised = settings.clone();
+    raised["guardrails"]["maxStickMagnitude"] = json!(0.5);
+    assert_eq!(invoke(&core, "policy_update", raised)["ok"], false);
+    let mut lowered = settings;
+    lowered["guardrails"]["maxStickMagnitude"] = json!(0.1);
+    let result = invoke(&core, "policy_update", lowered);
+    assert_eq!(result["data"]["safety"]["enabled"], false);
+    assert_eq!(result["data"]["lastStop"], "policy_tightened");
+    assert_eq!(invoke(&core, "cutoff", json!({}))["data"]["policy"]["level"], "off");
+}

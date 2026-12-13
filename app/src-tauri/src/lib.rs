@@ -3,6 +3,7 @@
 //! 安全对等（ADR-0021）：壳层把原生 App 的安全基线补齐——主窗口带桥接脚本（UI 线程心跳 + 前台停机键）、
 //! 全局停机键只读监听并如实上报就绪状态、生命周期边界失能、严格 CSP。门禁与锁本身在 Swift 的
 //! CoreBridge 后端强制，壳层只负责把真实状态报上去。
+pub mod ai;
 pub mod core;
 pub mod ffi;
 mod input;
@@ -39,6 +40,19 @@ pub fn run() {
             core::core_practice_start,
             core::core_practice_stop,
             core::core_practice_presets,
+            // 桌面人工通道（ADR-0025）
+            ai::ai_snapshot,
+            ai::ai_policy_update,
+            ai::ai_listen,
+            ai::ai_decide,
+            ai::ai_pause,
+            ai::ai_resume,
+            ai::ai_cutoff,
+            ai::ai_audit_page,
+            ai::ai_audit_export,
+            ai::ai_cli_health,
+            ai::ai_cli_install,
+            ai::ai_cli_uninstall,
             // 联机练习房间（ADR-0024）。全部命令只经 room::command 进桥接层，这里不另开任何使能相关入口。
             room::room_status,
             room::room_interfaces,

@@ -18,8 +18,7 @@
 //   • 心跳只认前端 UI 线程的打点，后台线程不得代打；
 //   • 手柄线上恒为 6 槽，空槽 = 中性数据 + type = -1 描述符。
 // - 锁序：不得在持有 lock 时调用 client 的同步接口（updateConfig / stop / sendDisableNow 走 queue.sync，
-//   而控制环在 snapshotProvider 里要拿 lock）；控制环回调（eventHandler / tickHook）里不得同步
-//   sendDisableNow（同一串行队列会死锁），失能帧一律由调用点在锁外补发。
+//   而控制环在 snapshotProvider 里要拿 lock）。失能帧在锁外同步补发，由 DSClient 识别自己的队列。
 import Foundation
 import DSCore
 
@@ -165,6 +164,16 @@ public final class CoreBridge: @unchecked Sendable {
 
     let lock = NSLock()
     private let client: DSClient
+    let aiConfiguration: AIDesktopConfiguration
+    let ai: AIDesktopControl
+    var aiServer: AIDesktopServer?
+    let aiAuditOpen = NSLock()
+    private let aiEvents = DispatchQueue(label: "DSCoreFFI.AI.audit")
+    var aiAudit: AIAuditLog?
+    var aiStarting = false
+    var aiEpoch: UInt64 = 0
+    private var aiConfiguredHost: String?
+    private var disablesInFlight = 0
     /// 联机房间（ADR-0024）：网络与会话层。使能与否的裁决不在它那里，在本类的 room*Locked 方法里。
     let room: MatchRoomBridge
     // 本机联机局次的控制状态（ADR-0024 第 3 节），全部归 lock 保护。
@@ -177,8 +186,6 @@ public final class CoreBridge: @unchecked Sendable {
     var roomLastMatchID: UInt32 = 0
     var roomGateOverrideForTest: Refusal?
     var roomCommandObserverForTest: ((MatchRoomCommand, MatchRoomSender) -> Void)?
-    /// 失能帧补发队列：控制环回调里不能同步 sendDisableNow（同一串行队列），一律在这里异步补发。
-    private let safetyQueue = DispatchQueue(label: "matchsticks.driverstaion.bridge-safety", qos: .userInitiated)
     private let now: () -> Date
     private var snapshot = DSClient.Snapshot()
     private var estopLatched = false
@@ -210,7 +217,10 @@ public final class CoreBridge: @unchecked Sendable {
     }
 
     public init(client: DSClient = DSClient(), now: @escaping () -> Date = CoreBridge.monotonicNow,
-                room roomConfiguration: MatchRoomConfiguration = .production) {
+                room roomConfiguration: MatchRoomConfiguration = .production,
+                ai configuration: AIDesktopConfiguration = AIDesktopConfiguration()) {
+        aiConfiguration = configuration
+        ai = AIDesktopControl(clock: configuration.clock)
         self.client = client
         self.now = now
         heartbeatAt = now()
@@ -220,10 +230,17 @@ public final class CoreBridge: @unchecked Sendable {
         client.heartbeatAge = { [weak self] in self?.heartbeatAge() ?? .infinity }
         client.eventHandler = { [weak self] event in self?.handleClientEvent(event) }
         client.tickHook = { [weak self] _, _ in self?.practiceTick() }
+        client.desktopFrameSent = { [weak self] ids, sticks in
+            guard let self else { return }
+            self.lock.lock()
+            self.ai.transmitted(ids, joysticks: sticks)
+            self.lock.unlock()
+        }
         room.attach(to: self)
     }
 
     deinit {
+        aiServer?.interrupt()
         // 没有经过 stop() 就被释放（例如宿主直接丢弃桥接对象）：房间的监听与线程照样要收掉。
         // 桥接对象被收尾任务接住，活到收尾做完为止。
         room.requestShutdown()
@@ -280,7 +297,7 @@ public final class CoreBridge: @unchecked Sendable {
         lock.lock()
         body(self)
         publishControlLocked()
-        let disable = pendingDisable; pendingDisable = nil
+        let disable = takeDisableLocked()
         lock.unlock()
         flushDisable(disable)
     }
@@ -299,6 +316,7 @@ public final class CoreBridge: @unchecked Sendable {
 
     /// Ready 的门禁（锁内）。先看房间本身的状态，再过与手动使能同一张真值表的本地安全门。
     func roomReadyRefusalLocked() -> Refusal? {
+        if ai.engaged || disablesInFlight > 0 { return .enabled }
         if let blocked = room.readyBlockedLocked() { return blocked }
         // 已经同意时再按一次 Ready 是空操作，不算被自己的同意挡住；比起新的一局，房间里的比赛优先
         if roomRun.locksControl || roomMatchActiveLocked() { return .roomMatchActive }
@@ -511,8 +529,19 @@ public final class CoreBridge: @unchecked Sendable {
 
     /// 控制环当前读取的快照（只读副本）。
     public var currentSnapshot: DSClient.Snapshot {
-        lock.lock(); defer { lock.unlock() }
-        return snapshot
+        withAIControl(recheck: false) {
+            var result = snapshot
+            if ai.owner != nil && result.control.enabled {
+                result.desktopVirtual = true
+                result.desktopInputIDs = ai.awaitingFrame
+                result.joysticks = ai.virtualInput.slots.map { stick in
+                    JoystickData(axes: stick.axes.map(Float.init),
+                                 buttonCount: 64 - stick.buttons.leadingZeroBitCount,
+                                 buttons: stick.buttons, povs: stick.povs.map { Int16(clamping: $0) })
+                }
+            }
+            return result
+        }
     }
 
     // MARK: - 输入：连接
@@ -528,7 +557,9 @@ public final class CoreBridge: @unchecked Sendable {
             lock.unlock()
             return false
         }
+        guard !configChangeInFlight else { lock.unlock(); return false }
         configChangeInFlight = true
+        aiConfiguredHost = kind == .ni ? ip : nil
         manualIPIsLoopback = ip.map(Self.isLoopbackHost) ?? false
         lock.unlock()
         client.updateConfig { config in
@@ -563,6 +594,14 @@ public final class CoreBridge: @unchecked Sendable {
     public func setControl(enabled: Bool, estop: Bool, mode: Int, alliance: Int) {
         if estop { triggerEstop(); return }
         lock.lock()
+        if ai.engaged {
+            stopForSafetyLocked(reason: "operator")
+            publishControlLocked()
+            let disable = takeDisableLocked()
+            lock.unlock()
+            flushDisable(disable)
+            return
+        }
         let requestedMode = NIMode(rawValue: UInt8(clamping: mode)) ?? .teleoperated
         let requestedAlliance = AllianceStation(rawValue: UInt8(clamping: alliance)) ?? .red1
         var lockRefused = false
@@ -611,7 +650,7 @@ public final class CoreBridge: @unchecked Sendable {
             requestOperatorDisableLocked()
         }
         publishControlLocked()
-        let disable = pendingDisable; pendingDisable = nil
+        let disable = takeDisableLocked()
         lock.unlock()
         flushDisable(disable)
     }
@@ -626,7 +665,7 @@ public final class CoreBridge: @unchecked Sendable {
         appendLog("E-STOP triggered")
         stopForSafetyLocked(reason: "e-stop")
         publishControlLocked()
-        let disable = pendingDisable; pendingDisable = nil
+        let disable = takeDisableLocked()
         lock.unlock()
         flushDisable(disable)
     }
@@ -636,7 +675,7 @@ public final class CoreBridge: @unchecked Sendable {
         lock.lock()
         requestOperatorDisableLocked()
         publishControlLocked()
-        let disable = pendingDisable; pendingDisable = nil
+        let disable = takeDisableLocked()
         lock.unlock()
         flushDisable(disable)
     }
@@ -646,6 +685,9 @@ public final class CoreBridge: @unchecked Sendable {
     public func triggerAutonomousStop() {
         lock.lock()
         let wasActive = snapshot.control.enabled || sequencer.phase.isActive
+        if ai.engaged && snapshot.control.mode == .autonomous {
+            stopForSafetyLocked(reason: "a-stop")
+        }
         var inAutonomous = false
         if sequencer.phase.isActive {
             snapshot.control.enabled = false
@@ -658,7 +700,7 @@ public final class CoreBridge: @unchecked Sendable {
         if inAutonomous { roomStoppedLocked(reason: MatchRoomBridge.Abort.autonomousStop) }
         if wasActive { pendingDisable = pendingDisable ?? "a-stop" }
         publishControlLocked()
-        let disable = pendingDisable; pendingDisable = nil
+        let disable = takeDisableLocked()
         lock.unlock()
         flushDisable(disable)
     }
@@ -703,7 +745,7 @@ public final class CoreBridge: @unchecked Sendable {
     public func pushJoysticks(json: String) -> Bool {
         guard let data = json.data(using: .utf8),
               let inputs = try? JSONDecoder().decode([JoystickInput].self, from: data) else { return false }
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         var sticks: [JoystickData] = []
         var descriptors: [NICodec.JoystickDescriptor] = []
         for (index, input) in inputs.prefix(Self.wireJoystickSlotCount).enumerated() {
@@ -730,6 +772,11 @@ public final class CoreBridge: @unchecked Sendable {
         }
         snapshot.joysticks = sticks
         snapshot.joystickDescriptors = descriptors
+        if ai.observePhysical(sticks) { stopForSafetyLocked(reason: "physical input") }
+        publishControlLocked()
+        let disable = takeDisableLocked()
+        lock.unlock()
+        flushDisable(disable)
         return true
     }
 
@@ -748,6 +795,7 @@ public final class CoreBridge: @unchecked Sendable {
         lock.lock()
         let previous = globalStopState
         globalStopState = state
+        if state != .ready && ai.engaged { stopForSafetyLocked(reason: "global stop lost") }
         if previous != state { appendLog("Global stop listener: \(state.name)") }
         // #200：联机武装倒数 / 过渡段 / 大厅 Ready 也受全局停机门禁管辖——失去放行条件时，
         // 活跃局次立即中止并失能，仅大厅 Ready（没有局次）时收回同意并向房主撤回 Ready。
@@ -761,7 +809,7 @@ public final class CoreBridge: @unchecked Sendable {
             }
         }
         publishControlLocked()
-        let disable = pendingDisable; pendingDisable = nil
+        let disable = takeDisableLocked()
         lock.unlock()
         flushDisable(disable)
     }
@@ -782,7 +830,7 @@ public final class CoreBridge: @unchecked Sendable {
             }
         }
         publishControlLocked()
-        let disable = pendingDisable; pendingDisable = nil
+        let disable = takeDisableLocked()
         lock.unlock()
         flushDisable(disable)
     }
@@ -790,7 +838,11 @@ public final class CoreBridge: @unchecked Sendable {
     public func setLifecycleMonitor(_ state: LifecycleMonitorState) {
         lock.lock()
         status.lifecycleMonitor = state == .active ? "active" : "unavailable"
+        if state != .active && ai.engaged { stopForSafetyLocked(reason: "monitor lost") }
+        publishControlLocked()
+        let disable = takeDisableLocked()
         lock.unlock()
+        flushDisable(disable)
     }
 
     /// 生命周期边界（退出 / 关窗 / 睡眠 / 熄屏 / 锁屏 / 切用户）：无条件失能、中止 Practice、手柄归零，
@@ -803,11 +855,16 @@ public final class CoreBridge: @unchecked Sendable {
         stopForSafetyLocked(reason: "lifecycle: \(reason.name)")
         // 退出 / 关窗：房间的监听与连接随后收掉（排在后台，不在这个调用栈上等后台线程）。
         // 睡眠 / 锁屏 / 切用户 / 熄屏只收回 Ready、作废本机局次，人还在房间里。
-        if reason == .appQuit || reason == .windowClosed { room.noteCloseLocked() }
+        var closing: AIDesktopServer?
+        if reason == .appQuit || reason == .windowClosed {
+            room.noteCloseLocked()
+            closing = aiCloseLocked()
+        }
         publishControlLocked()
-        let disable = pendingDisable; pendingDisable = nil
+        let disable = takeDisableLocked()
         lock.unlock()
         flushDisable(disable)
+        closing?.interrupt()
     }
 
     /// 停机键上报（前台 webview 或全局只读监听）。返回 true = 已处理。语义见 stopAction；
@@ -818,7 +875,7 @@ public final class CoreBridge: @unchecked Sendable {
         // #200：联机局次武装 / 进行中同样算「驾驶中」——武装倒数与过渡段 snapshot.enabled 为假、
         // 单机 sequencer 空闲，漏掉 roomRun.isActive 会把全局 Space / Return 当空闲按键静默丢掉。
         let action = Self.stopAction(key: key, source: source, enabled: snapshot.control.enabled,
-                                     practice: sequencer.phase.isActive || roomRun.isActive,
+                                     practice: sequencer.phase.isActive || roomRun.isActive || ai.engaged,
                                      autonomous: snapshot.control.mode == .autonomous,
                                      textFocused: textFocused, commandModified: commandModified)
         lock.unlock()
@@ -888,7 +945,7 @@ public final class CoreBridge: @unchecked Sendable {
         status.practiceRefusal = nil
         applyPracticeEvents(sequencer.start())
         publishControlLocked()
-        let disable = pendingDisable; pendingDisable = nil
+        let disable = takeDisableLocked()
         lock.unlock()
         flushDisable(disable)
         return true
@@ -898,6 +955,7 @@ public final class CoreBridge: @unchecked Sendable {
     public func practiceStop() {
         lock.lock()
         let wasEnabled = snapshot.control.enabled
+        if ai.engaged { stopForSafetyLocked(reason: "a-stop") }
         snapshot.control.enabled = false
         abortPracticeLocked(audible: true)
         // #199：「停止练习」遇活跃联机局次一并 fail-closed 中止——联机赛占着本机运行态时，
@@ -905,7 +963,7 @@ public final class CoreBridge: @unchecked Sendable {
         if roomRun.isActive { roomStoppedLocked(reason: MatchRoomBridge.Abort.localDisable) }
         if wasEnabled { pendingDisable = pendingDisable ?? "a-stop" }
         publishControlLocked()
-        let disable = pendingDisable; pendingDisable = nil
+        let disable = takeDisableLocked()
         lock.unlock()
         flushDisable(disable)
     }
@@ -918,7 +976,7 @@ public final class CoreBridge: @unchecked Sendable {
         practiceLastTick = current
         applyPracticeEvents(sequencer.tick(dt))
         publishControlLocked()
-        let disable = pendingDisable; pendingDisable = nil
+        let disable = takeDisableLocked()
         lock.unlock()
         flushDisable(disable)
     }
@@ -1001,6 +1059,7 @@ public final class CoreBridge: @unchecked Sendable {
     /// 不依赖前端禁用按钮。
     private func runtimeLockedLocked() -> Bool {
         snapshot.control.enabled || sequencer.phase.isActive || roomRun.locksControl || roomMatchActiveLocked()
+            || ai.engaged || disablesInFlight > 0
     }
 
     /// 全局停机门禁的唯一豁免：显式开启的回环探针会话 + 手动 IP 与已连接对端都是回环地址。
@@ -1023,7 +1082,7 @@ public final class CoreBridge: @unchecked Sendable {
     }
 
     private func enableRefusalLocked() -> Refusal? {
-        if configChangeInFlight { return .configChanging }
+        if configChangeInFlight || disablesInFlight > 0 || ai.engaged { return .configChanging }
         return Self.enableRefusal(for: gateStateLocked())
     }
 
@@ -1059,8 +1118,14 @@ public final class CoreBridge: @unchecked Sendable {
         return nil
     }
 
-    private func requestEnableLocked() {
-        if let refusal = manualEnableRefusalLocked() {
+    private func requestEnableLocked(desktopLease: Bool = false) {
+        if desktopLease {
+            // 与人工入口共享最终置位点。AI 须已有本次租约且满足更严格的门禁（无探针豁免）。
+            guard ai.owner != nil, aiContextLocked().blocked == nil else {
+                stopForSafetyLocked(reason: "ai_enable_refused")
+                return
+            }
+        } else if let refusal = manualEnableRefusalLocked() {
             status.enableRefused = refusal.rawValue
             appendLog("Enable refused: \(refusal.rawValue)")
             return
@@ -1073,6 +1138,7 @@ public final class CoreBridge: @unchecked Sendable {
     /// Practice 延迟阶段（未使能）同样中止计时器。联机赛武装之后（还没使能）同样作废本机局次。
     /// 空闲时是空操作。
     private func requestOperatorDisableLocked() {
+        if ai.engaged { stopForSafetyLocked(reason: "operator"); return }
         let inRoomMatch = roomRun.isActive
         guard snapshot.control.enabled || sequencer.phase.isActive || inRoomMatch else { return }
         snapshot.control.enabled = false
@@ -1084,7 +1150,11 @@ public final class CoreBridge: @unchecked Sendable {
 
     /// 安全停机：落下失能位、静默中止 Practice（原生 cancelPracticeForSafetyStop 不放中止音效）、
     /// 作废本机联机局次并收回 Ready、登记一次失能帧补发。调用方必须在锁外 flushDisable。
-    private func stopForSafetyLocked(reason: String) {
+    func stopForSafetyLocked(reason: String, pauseAI: Bool = true) {
+        if ai.level != .off {
+            if ai.engaged { recordAILocked("desktop.stop", ["reason": .string(reason)]) }
+            ai.invalidateControl(reason, pause: pauseAI)
+        }
         snapshot.control.enabled = false
         if abortPracticeLocked(audible: false) { appendLog("Practice aborted: \(reason)") }
         roomStoppedLocked(reason: MatchRoomBridge.Abort.forStop(reason))
@@ -1145,8 +1215,7 @@ public final class CoreBridge: @unchecked Sendable {
         return (Int(octet) ?? 256) <= 255
     }
 
-    /// 锁外补发失能帧。生产路径经 safetyQueue 异步（控制环回调里同步 queue.sync 会死锁）；
-    /// 测试可注入 disableSenderForTest 同步观测。
+    /// 先完成补帧，退出路径才可关闭连接。调用点一律已经解锁。
     private func flushDisable(_ reason: String?) {
         // 房间侧的挂起事项（收尾、撤回 Ready、回收空闲链路）与失能帧一样排到锁外、后台去做
         room.drainPending()
@@ -1154,9 +1223,84 @@ public final class CoreBridge: @unchecked Sendable {
         lock.lock()
         let sender = disableSenderForTest
         lock.unlock()
-        if let sender { sender(reason); return }
-        let client = self.client
-        safetyQueue.async { client.sendDisableNow() }
+        if let sender { sender(reason) } else { client.sendDisableNow() }
+        lock.lock()
+        disablesInFlight -= 1
+        lock.unlock()
+    }
+
+    // MARK: - 桌面 AI（与操作者、联机赛和控制环共用同一个状态锁）
+
+    private func takeDisableLocked() -> String? {
+        guard let reason = pendingDisable else { return nil }
+        disablesInFlight += 1
+        pendingDisable = nil
+        return reason
+    }
+
+    func aiContextLocked() -> AIDesktopContext {
+        var gate = gateStateLocked()
+        // 探针的例外永远不给 AI。配置在途、补帧在途和 Ready 也占用控制权。
+        gate.globalEstopReady = globalStopState == .ready
+        return AIDesktopContext(safety: gate, configuredHost: aiConfiguredHost, peer: status.host,
+            occupied: configChangeInFlight || disablesInFlight > 0 || sequencer.phase.isActive || roomOccupiesControlLocked() != nil,
+            monitored: status.lifecycleMonitor == "active", robotCode: status.robot["hasRobotCode"] == true,
+            robotEnabled: status.robot["enabled"] == true, mode: snapshot.control.mode)
+    }
+
+    private func pollAILocked() {
+        guard ai.level != .off, let reason = ai.stopReason(aiContextLocked(), record: {
+            self.recordAILocked("lease.event", $0)
+        }) else { return }
+        stopForSafetyLocked(reason: reason)
+    }
+
+    /// 单向投递。控制环不等审计文件锁；后台写入失败只切断原来的监听实例。
+    private func recordAILocked(_ action: String, _ parameters: AIJSON) {
+        guard let server = aiServer else { return }
+        aiEvents.async { [weak self] in
+            if !server.audit.append(session: "-", action: action, parameters: parameters, decision: .event) {
+                self?.aiFailed(server)
+            }
+        }
+    }
+
+    /// 外部 I/O 一律在返回锁外后做。失能补帧完成之前阻止另一个线程重新使能。
+    func withAIControl<T>(recheck: Bool = true, _ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        pollAILocked()
+        defer {
+            if recheck { pollAILocked() }
+            publishControlLocked()
+            let disable = takeDisableLocked()
+            lock.unlock()
+            if disable != nil { flushDisable(disable) }
+        }
+        return try body()
+    }
+
+    func aiApplyLocked(_ effect: AIDesktopEffect) -> AIDesktopReply {
+        switch effect {
+        case .wait(let id): return .wait(id)
+        case .write(let write): return .write(write)
+        case .mode(let mode): snapshot.control.mode = mode
+        case .enable(let mode):
+            // 虚拟输入只在出帧副本中叠加。撤销后即使尚未收到实体手柄报告也有六个中性槽。
+            if snapshot.joysticks.isEmpty {
+                snapshot.joysticks = Array(repeating: JoystickData(), count: Self.wireJoystickSlotCount)
+                snapshot.joystickDescriptors = (0..<Self.wireJoystickSlotCount).map { Self.emptyDescriptor(index: $0) }
+            }
+            snapshot.control.mode = mode
+            requestEnableLocked(desktopLease: true)
+        case .disable(let result):
+            if ai.engaged {
+                stopForSafetyLocked(reason: result["lastEnd"]["reason"].stringValue ?? "ai_disable", pauseAI: false)
+            }
+            return .result(result)
+        case .updated: break
+        }
+        pollAILocked()
+        return .result(["status": ai.status(aiContextLocked())])
     }
 
     // MARK: - 输出
@@ -1298,6 +1442,7 @@ public final class CoreBridge: @unchecked Sendable {
         case .log(let line):
             appendLog(line)
         }
+        pollAILocked()
         // 回环探针豁免失效（对端换成非回环）而本机仍使能或 Practice / 联机赛进行中：处理该事件的同一刻失能并中止；
         // #200：大厅 Ready（同意存续、尚无局次）同样要收回同意并撤回房主侧 Ready。
         if !stopGateAllowsEnableLocked() {
@@ -1310,7 +1455,7 @@ public final class CoreBridge: @unchecked Sendable {
             }
         }
         publishControlLocked()
-        let disable = pendingDisable; pendingDisable = nil
+        let disable = takeDisableLocked()
         lock.unlock()
         flushDisable(disable)
     }
