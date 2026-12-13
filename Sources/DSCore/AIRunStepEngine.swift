@@ -2,18 +2,26 @@ import Foundation
 
 struct AIRunStepCadence {
     private static let tickNanos = UInt64(AIRunStep.tickSeconds * 1_000_000_000)
+    /// 相邻两拍之间至少留出半个拍
+    private static let minimumGapNanos = Self.tickNanos / 2
     private var startNanos: UInt64
     private var index: UInt64 = 0
 
     init(startNanos: UInt64) { self.startNanos = startNanos }
 
+    /// 下一拍该开始的时刻。
+    ///
+    /// 正常是网格上的下一点：抖动不累积，平均仍是 50Hz，晚一点的拍之后缩短一点间隔就并回网格。
+    /// 这一拍被系统抢占、晚过半个拍时不补拍：后面每一拍顺延到距上一拍干完至少半个拍，再自己并回网格。
+    /// 返回值恒在 now 之后，run() 每两拍之间都睡得下来，不会无休眠地连发。
+    /// 网格不重排，晚掉的拍只是挪后、不会被跳过：ADR-0023 要求样本个数不随抖动变。
     mutating func nextDue(reset: Bool, now: UInt64) -> UInt64 {
         if reset {
             startNanos = now
             index = 0
         }
         index += 1
-        return startNanos + index * Self.tickNanos
+        return max(startNanos + index * Self.tickNanos, now + Self.minimumGapNanos)
     }
 }
 
@@ -342,9 +350,19 @@ public enum AIRunStepReport {
 public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
     private enum Phase: Equatable { case preset, settle, arm, running }
 
+    /// 引擎线程用的时钟与休眠。生产用系统的单调时钟；测试注入受控时钟，把「线程被系统抢占」确定性地摆到某一拍上。
+    struct Clock: Sendable {
+        var now: @Sendable () -> UInt64
+        var sleep: @Sendable (TimeInterval) -> Void
+
+        static let system = Clock(now: { DispatchTime.now().uptimeNanoseconds },
+                                  sleep: { Thread.sleep(forTimeInterval: $0) })
+    }
+
     private let plane: AIControlPlane
     private let session: String
     public let request: AIRunStepRequest
+    private let clock: Clock
     private let condition = NSCondition()
     private var frames: [AIIPCControlFrame] = []
     /// 最后一帧已经入队
@@ -369,10 +387,16 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
     private static let tickNanos = UInt64(AIRunStep.tickSeconds * 1_000_000_000)
 
     /// 只解析校验，不占试验位也不碰控制面。校验不过在这里就抛出去，试验算没有开始过。
-    public init(plane: AIControlPlane, session: String, request: AIRunStepRequest) {
+    public convenience init(plane: AIControlPlane, session: String, request: AIRunStepRequest) {
+        self.init(plane: plane, session: session, request: request, clock: .system)
+    }
+
+    /// clock 只为测试注入；宿主一律走上面那个公开的构造器，用系统时钟。
+    init(plane: AIControlPlane, session: String, request: AIRunStepRequest, clock: Clock) {
         self.plane = plane
         self.session = session
         self.request = request
+        self.clock = clock
         series = AISampleSeries(topics: request.topics, sampleIntervalTicks: request.sampleIntervalTicks)
     }
 
@@ -434,20 +458,18 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
 
     // MARK: 引擎线程
 
-    private static var nowNanos: UInt64 { DispatchTime.now().uptimeNanoseconds }
-
     private func run() {
         // 50Hz 的节拍是这条线程的本职：按用户交互的优先级排，别被系统的定时器合并拖成三四十毫秒一拍
         Thread.current.qualityOfService = .userInteractive
-        var cadence = AIRunStepCadence(startNanos: Self.nowNanos)
+        var cadence = AIRunStepCadence(startNanos: clock.now())
         var wasRunning = false
         while !step() {
             let running = phase == .running
-            let due = cadence.nextDue(reset: running && !wasRunning, now: Self.nowNanos)
+            let due = cadence.nextDue(reset: running && !wasRunning, now: clock.now())
             wasRunning = running
-            // 对齐到 20ms 网格；已经晚了就不等，下一拍立刻追
-            let now = Self.nowNanos
-            if due > now { Thread.sleep(forTimeInterval: Double(due - now) / 1_000_000_000) }
+            // 睡到下一拍的 due。这一拍晚了的话下一拍已经顺延到半个拍之后（见 AIRunStepCadence），不会无休眠地连发
+            let now = clock.now()
+            if due > now { clock.sleep(Double(due - now) / 1_000_000_000) }
         }
     }
 
@@ -520,7 +542,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
                     return finish(AIDenial(code: .internalError, reason: "internal_error"))
                 }
             }
-            enabledNanos = Self.nowNanos
+            enabledNanos = clock.now()
             ticks = 0
             nextProgressNanos = enabledNanos + Self.progressIntervalNanos
             phase = .running
@@ -534,7 +556,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
                 }
             }
             ticks += 1
-            let now = Self.nowNanos
+            let now = clock.now()
             let elapsed = Double(now - enabledNanos) / 1_000_000_000
             // 按拍采样而不是按墙钟：节拍有抖动时采到的个数不受影响，t 记实际经过的时间
             if ticks % request.sampleIntervalTicks == 0, let denial = sample(elapsed: elapsed) { return finish(denial) }
@@ -590,7 +612,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
         }
         closed = true
         condition.unlock()
-        let elapsed = enabledNanos == 0 ? 0 : Double(Self.nowNanos - enabledNanos) / 1_000_000_000
+        let elapsed = enabledNanos == 0 ? 0 : Double(clock.now() - enabledNanos) / 1_000_000_000
         // 先失能归零，再组报告：报告里记的是收尾那一刻的样子
         plane.finishRunStep(session: session, generation: generation ?? 0, code: failure?.code, reason: failure?.reason ?? "duration_elapsed")
         let outcome = AIRunStepReport.Outcome(request: request, series: series, applied: applied, stepWritten: stepWritten,
