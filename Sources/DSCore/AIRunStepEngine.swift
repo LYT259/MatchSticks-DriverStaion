@@ -193,8 +193,16 @@ public struct AIRunStepRequest: Sendable, Equatable {
         return Write(topic: json["topic"].stringValue ?? "", type: json["type"].stringValue ?? "", value: json["value"])
     }
 
+    /// 一次写入的参数对象认识的键：step 与 params 的每个元素、IPC 的 nt.set 都是这三个。
+    private static let allowedWriteKeys: Set<String> = ["topic", "type", "value"]
+
     /// 参数对象 → 带类型的值。主题、类型、取值任一不合格都给出对应的原因标识。
+    /// 只收对象，键必须都认识：夹带的伪造审批/提权字段不静默忽略，与请求顶层同一个口径（#262）。
     static func typedValue(_ json: AIJSON) throws -> NT4Client.Value {
+        guard let object = json.objectValue else {
+            throw AIDenial(code: .invalidArgument, reason: "invalid_params")
+        }
+        if let denial = AIControlPlane.unknownParameter(object, allowed: allowedWriteKeys) { throw denial }
         guard let topic = json["topic"].stringValue, AIPolicy.isValidTopicName(topic) else {
             throw AIDenial(code: .invalidArgument, reason: "invalid_topic")
         }
