@@ -2,18 +2,26 @@ import Foundation
 
 struct AIRunStepCadence {
     private static let tickNanos = UInt64(AIRunStep.tickSeconds * 1_000_000_000)
+    /// 相邻两拍之间至少留出半个拍
+    private static let minimumGapNanos = Self.tickNanos / 2
     private var startNanos: UInt64
     private var index: UInt64 = 0
 
     init(startNanos: UInt64) { self.startNanos = startNanos }
 
+    /// 下一拍该开始的时刻。
+    ///
+    /// 正常是网格上的下一点：抖动不累积，平均仍是 50Hz，晚一点的拍之后缩短一点间隔就并回网格。
+    /// 这一拍被系统抢占、晚过半个拍时不补拍：后面每一拍顺延到距上一拍干完至少半个拍，再自己并回网格。
+    /// 返回值恒在 now 之后，run() 每两拍之间都睡得下来，不会无休眠地连发。
+    /// 网格不重排，晚掉的拍只是挪后、不会被跳过：ADR-0023 要求样本个数不随抖动变。
     mutating func nextDue(reset: Bool, now: UInt64) -> UInt64 {
         if reset {
             startNanos = now
             index = 0
         }
         index += 1
-        return startNanos + index * Self.tickNanos
+        return max(startNanos + index * Self.tickNanos, now + Self.minimumGapNanos)
     }
 }
 
@@ -459,7 +467,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
             let running = phase == .running
             let due = cadence.nextDue(reset: running && !wasRunning, now: clock.now())
             wasRunning = running
-            // 对齐到 20ms 网格；已经晚了就不等，下一拍立刻追
+            // 睡到下一拍的 due。这一拍晚了的话下一拍已经顺延到半个拍之后（见 AIRunStepCadence），不会无休眠地连发
             let now = clock.now()
             if due > now { clock.sleep(Double(due - now) / 1_000_000_000) }
         }
