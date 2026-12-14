@@ -119,6 +119,7 @@ public final class CoreBridge: @unchecked Sendable {
         public var ramTotalBytes: UInt32?
         public var diskFreeBytes: UInt32?
         public var watchdogFed: Bool?
+        /// 机器人 0x05 遥测：每项为一颗机器人核心的四档负载（0–100 刻度），不是本机 CPU 数据。
         public var cpuCores: [[Float]] = []
         public var canUtilizationPercent: Float?
         public var canBusOffCount: UInt32?

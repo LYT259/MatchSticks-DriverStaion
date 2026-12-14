@@ -66,6 +66,7 @@ export interface CoreStatus {
   ramFreeBytes?: number | null;
   diskFreeBytes: number | null;
   watchdogFed: boolean | null;
+  // 机器人 0x05 遥测：每项为一颗机器人核心的四档负载（0–100 刻度），不是本机 CPU 数据。
   cpuCores: number[][];
   canUtilizationPercent: number | null;
   canBusOffCount: number | null;

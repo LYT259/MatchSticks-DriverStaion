@@ -2505,6 +2505,57 @@ private func roomBridge212FollowUpTests() {
     _ = roomCall(member, "status")
 }
 
+// MARK: ㉔ 房主在武装期提交的命令被引擎拒绝：不动自己的 Ready 同意，到点照常起跑（Issue #284）
+
+/// 房主的 assign / setEditGrant 在大厅之外被房间引擎拒绝，引擎输出一条 `.local(.rejected(.notInLobby))`。
+/// 这条拒绝回答的是房主自己刚提交的那条命令，不是在回谁的 Ready。此前 consume(.rejected) 对它照样收回房主的
+/// Ready 同意（房主端的 readyAcknowledged 从未置真），到点「Ready consent withdrawn」，房主自己的车整局不起跑，
+/// 成员照常起跑。界面在 hosting 阶段一直可以改站位、改授权，开完赛再动一下就会踩到。
+private func roomBridgeHostOwnRejectionTests() {
+    guard let pair = makeRoomPair() else { return }
+    defer { pair.stopAll() }
+    let hostBridge = pair.host.bridge
+    let member = pair.members[0].bridge
+    makeRobotReady(hostBridge)
+    makeRobotReady(member)
+    pair.host.probe.reset()
+    pair.members[0].probe.reset()
+    for phase in 0...2 {
+        check(roomCall(hostBridge, "set_duration", ["phase": phase, "seconds": 1]).ok, "第 \(phase) 段 1 秒")
+    }
+    check(roomCall(member, "set_ready", ["ready": true]).ok, "成员 Ready")
+    check(roomBridgeWait(3) { memberRecord(hostBridge, 2)?["isReady"] as? Bool == true }, "房主看到成员 Ready")
+    check(roomCall(hostBridge, "set_ready", ["ready": true]).ok, "房主 Ready")
+    let started = roomCall(hostBridge, "start_match")
+    check(started.ok, "房主开赛（\(started.code ?? "ok")）")
+    check(runState(hostBridge) == "armed" && roomConsent(hostBridge), "房主武装、同意成立（前置）")
+
+    // 武装期改站位、改授权：大厅之外，引擎拒绝的就是这两条命令本身
+    let moved = roomCall(hostBridge, "assign_station", ["memberID": 2, "station": 5])
+    check(!moved.ok && moved.code == "notInLobby", "武装期改站位被拒 notInLobby（实际 \(moved.code ?? "nil")）")
+    check(roomConsent(hostBridge) && runState(hostBridge) == "armed",
+          "改站位被拒之后房主的 Ready 同意仍在、局次仍是武装（实际 consent=\(roomConsent(hostBridge)) run=\(runState(hostBridge))）")
+    check(roomEventValues(hostBridge, "readyWithdrawn").isEmpty,
+          "没有 readyWithdrawn 事件（实际 \(roomEventValues(hostBridge, "readyWithdrawn"))）")
+    let granted = roomCall(hostBridge, "set_edit_grant", ["memberID": 2, "phase": 0, "allowed": true])
+    check(!granted.ok && granted.code == "notInLobby", "武装期改授权被拒 notInLobby（实际 \(granted.code ?? "nil")）")
+    check(roomConsent(hostBridge) && runState(hostBridge) == "armed",
+          "改授权被拒之后同意仍在、局次仍是武装（实际 consent=\(roomConsent(hostBridge)) run=\(runState(hostBridge))）")
+
+    // 到点：房主与成员都照常以 Auto 起跑
+    func bothInAuto() -> Bool {
+        let host = control(hostBridge)
+        let guest = control(member)
+        return host.enabled && host.mode == 2 && guest.enabled && guest.mode == 2
+    }
+    check(roomBridgeWait(6, bothInAuto), "到点房主与成员都以 Auto 起跑（实际房主 enabled=\(control(hostBridge).enabled) run=\(runState(hostBridge)) \(runReason(hostBridge) ?? "")，成员 enabled=\(control(member).enabled)）")
+    check(roomEventValues(hostBridge, "readyWithdrawn").isEmpty, "起跑之后房主也没有 readyWithdrawn 事件")
+    check(!polledLogs(hostBridge).contains { $0.contains("Ready consent withdrawn") }, "房主日志里没有「Ready consent withdrawn」")
+    check(roomBridgeWait(8) { text(roomView(hostBridge), "snapshot.state.kind") == "finished" }, "整局按时间表走完")
+    check(!control(hostBridge).enabled && !control(member).enabled, "结束当帧两台都失能")
+    check(runState(hostBridge) == "finished", "房主本机局次 finished、没有中止原因（实际 \(runState(hostBridge)) \(runReason(hostBridge) ?? "")）")
+}
+
 // MARK: - 入口
 
 func runAllMatchRoomBridgeTests() {
@@ -2534,4 +2585,5 @@ func runAllMatchRoomBridgeTests() {
     runTest("MatchRoomBridge.㉑ 武装期取消 Ready 到点零使能与 hostLost / 踢出对账（#202）") { roomBridgeCancelReadyDuringArmedTests() }
     runTest("MatchRoomBridge.㉒ 错过开赛 / 被移出后解锁与宿主释放收尾（#203）") { roomBridgeMissedStartAndShutdownTests() }
     runTest("MatchRoomBridge.㉓ 复审后续与提前放锁回归：consume 锁纪律、sawRoomMatch 边界、取消 Ready 冲刷（#212 / #217）") { roomBridge212FollowUpTests() }
+    runTest("MatchRoomBridge.㉔ 房主武装期自己的命令被引擎拒绝：不动 Ready 同意，到点照常起跑（#284）") { roomBridgeHostOwnRejectionTests() }
 }

@@ -563,6 +563,7 @@ runTest("matchRoomTransportDrainDeadlineFollowsClock", matchRoomTransportDrainDe
 runTest("matchRoomTransportReadBudgetFollowsClock", matchRoomTransportReadBudgetFollowsClockTests)
 runTest("matchRoomClientClockWindowMatchesReference", matchRoomClientClockWindowMatchesReferenceTests)
 runTest("matchRoomClientClockWindowHighRate", matchRoomClientClockWindowHighRateTests)
+runTest("matchRoomClientRejoinPendingAtRoomLost", matchRoomClientRejoinPendingAtRoomLostTests)
 // 手柄造型（GamepadProfile：识别/映射/容错；轴序样本锚定 2026-11-18 真机实测）
 runTest("gamepadProfileDetection", gamepadProfileDetectionTests)
 runTest("gamepadFamilySupport", gamepadFamilySupportTests)

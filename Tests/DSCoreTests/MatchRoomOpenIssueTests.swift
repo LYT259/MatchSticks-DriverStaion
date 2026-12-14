@@ -1387,3 +1387,67 @@ func matchRoomClientClockWindowHighRateTests() {
           "after \(total) frames in \(roomIssueMilliseconds(elapsed)) ms the estimate still matches the definition "
           + "(member \(estimate.map { "\($0)" } ?? "not armed"), reference \(wanted.map { "\($0)" } ?? "none"))")
 }
+
+// MARK: - #285 重连请求挂着的时候撞上房间丢失上限
+
+/// 成员失联后一直接不回来。重连请求等着回音时房间丢失上限（roomLostTimeout）到了，joinTimeout 一到，
+/// 旧的 poll 先把 pending 置空再交给 abandonPending，后者读不到 isRejoin，把重连当成首次入房，
+/// 记成 joinFailed / noResponse。应当与另一条路（失联等待里直接到点）一样记 roomEnded / hostLost。
+/// 全程注入时钟，每一步的时刻写死。
+func matchRoomClientRejoinPendingAtRoomLostTests() {
+    /// 在回环里入一间房：房主确认那一帧被成员采纳。
+    func joinedClient() -> MatchRoomClient? {
+        let clock = RoomSteppingClock(5000)
+        var client = MatchRoomClient(random: roomWireRandom(0x2850_0001), clock: clock, timings: roomWireTimings)
+        var host = MatchRoomHost(random: roomWireRandom(0x2850_0002), clock: clock, timings: roomWireTimings)
+        _ = host.createRoom(name: "DS H")
+        guard let code = host.roomCode else { return nil }
+        for output in client.join(code: code, name: "DS A", at: 5000) {
+            guard case .transmit(.command(let command)) = output else { continue }
+            for reply in host.receive(command, from: .unassociated, at: 5000) {
+                guard case .transmit(.event(let event)) = reply, case .joined = event else { continue }
+                _ = client.receive(.event(event), at: 5000)
+            }
+        }
+        return client.stage == .inRoom ? client : nil
+    }
+    /// 输出里的第一条房间结束或入房失败事件，写成「事件 / 原因」。
+    func outcome(_ outputs: [MatchRoomOutput]) -> String {
+        for output in outputs {
+            switch output {
+            case .local(.roomEnded(let reason)): return "roomEnded/\(reason)"
+            case .local(.joinFailed(let failure)): return "joinFailed/\(failure)"
+            default: break
+            }
+        }
+        return "没有"
+    }
+    check(roomWireTimings.roomLostTimeout > roomWireTimings.joinTimeout, "前置：房间丢失上限长于入房超时")
+
+    // 对照：上限还没到，重连请求超时只是回到失联等待
+    guard var client = joinedClient() else { check(false, "成员入房（前置）"); return }
+    let lost = client.linkLost(at: 5001)
+    var sawHostLost = false
+    for output in lost { if case .local(.hostLost) = output { sawHostLost = true } }
+    check(client.stage == .hostLost && sawHostLost, "连接断开：成员进入 hostLost（实际 \(client.stage)，事件 hostLost \(sawHostLost)）")
+    _ = client.linkRestored(at: 5001.5)
+    check(client.stage == .rejoining, "重连请求已发出（实际 \(client.stage)）")
+    let early = client.poll(at: 5003)
+    check(client.stage == .hostLost && outcome(early) == "没有",
+          "上限未到：重连超时只是回到失联等待（实际 \(client.stage)，\(outcome(early))）")
+
+    // 要测的：重连请求等着回音时上限到点
+    // 失联后 5.5 秒发出重连（上限 6 秒还没到），请求的入房超时 1.5 秒在上限之后才到期
+    _ = client.linkRestored(at: 5006.5)
+    check(client.stage == .rejoining, "上限将到时再次发出重连请求（前置，实际 \(client.stage)）")
+    let late = client.poll(at: 5008)
+    check(outcome(late) == "roomEnded/hostLost", "重连请求挂着时房间丢失上限到点：记 roomEnded / hostLost（实际 \(outcome(late))）")
+    check(client.stage == .entry && client.roomCode == nil && client.memberID == nil,
+          "成员退回入口，不留房间状态（实际 \(client.stage)，房间码 \(client.roomCode.map { "\($0)" } ?? "nil")）")
+
+    // 对照：失联等待里直接到点
+    guard var other = joinedClient() else { check(false, "第二名成员入房（前置）"); return }
+    _ = other.linkLost(at: 5001)
+    let direct = other.poll(at: 5100 + roomWireTimings.roomLostTimeout)
+    check(outcome(direct) == "roomEnded/hostLost", "失联等待里上限到点：roomEnded / hostLost（实际 \(outcome(direct))）")
+}
