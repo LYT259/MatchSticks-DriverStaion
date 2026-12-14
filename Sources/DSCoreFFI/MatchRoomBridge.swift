@@ -432,7 +432,8 @@ public final class MatchRoomBridge: @unchecked Sendable {
     private var closePending = false
     private var unreadyPending = false
     private var retirePending = false
-    /// 房主已经在快照里把本机标成 Ready（见 reconcileConsentLocked）。
+    /// 成员端：房主已经在快照里把本机标成 Ready（见 reconcileConsentLocked）。房主端不置真，也不靠它
+    ///（#284：房主自己的命令被引擎拒绝时不收回同意）。
     private var readyAcknowledged = false
 
     func attach(to core: CoreBridge) {
@@ -1382,10 +1383,15 @@ public final class MatchRoomBridge: @unchecked Sendable {
         case .rejected(let reason):
             // 异步的房间裁决（例如成员改时长被房主拒）：命令当时已经返回，原因码经事件环交给前端
             pushEventLocked("rejected", value: reason.code)
-            // 房主拒绝了本机还没被它确认的 Ready——典型是开赛之后才到的那一条：同意当场收回（见 reconcileConsentLocked）。
+            // 成员端：房主拒绝了本机还没被它确认的 Ready——典型是开赛之后才到的那一条：同意当场收回（见 reconcileConsentLocked）。
             // 已在快照里确认过的 Ready 不受别的请求被拒的影响。
-            // #212：readyAcknowledged 归 stateLock，读它必须持锁（锁序 core.lock → stateLock）。
-            if core.roomConsent, withStateLock { !readyAcknowledged }, Self.reasonCanAnswerReady(reason) {
+            // #284：房主端不在这里收回同意。房主收到的 .rejected 回答的是房主自己刚提交的那条命令（大厅之外改站位、
+            // 改授权、移出房主自己），原因码已经同步回给调用方。房主没有「发出去等别人确认」的 Ready，自己的 Ready
+            // 被引擎拒绝是在 setReady 里同步处理的；房主端的 readyAcknowledged 也不会置真（reconcileConsentLocked
+            // 只认成员端的快照），从前在武装期动一下站位，同意就被收回，到点本机局次 startRefused、成员照常起跑。
+            // #212：readyAcknowledged 与传输引用归 stateLock，读它必须持锁（锁序 core.lock → stateLock）。
+            let memberUnconfirmed = withStateLock { host == nil && client != nil && !readyAcknowledged }
+            if core.roomConsent, memberUnconfirmed, Self.reasonCanAnswerReady(reason) {
                 lowerConsentLocked(core, why: "rejected")
             }
         case .joined(let memberID):
