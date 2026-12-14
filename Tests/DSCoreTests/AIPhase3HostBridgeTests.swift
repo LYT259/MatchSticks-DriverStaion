@@ -11,6 +11,7 @@ func runAIPhase3HostBridgeTests() {
     runTest("aiPhase3Boundaries", phase3Boundaries)
     runTest("aiPhase3DisableBarrier", phase3DisableBarrier)
     runTest("aiPhase3Path", phase3Path)
+    runTest("aiPhase3CLIHealthDiagnostics", phase3CLIHealthDiagnostics)
     runTest("aiPhase3ApprovalIPC", phase3ApprovalIPC)
     runTest("aiPhase3Loopback", phase3Loopback)
     runTest("aiPhase3HaltOrdering", phase3HaltOrdering)
@@ -191,6 +192,367 @@ private struct Phase3Files: AICLIFileSystem {
     func available(_ executable: URL) -> Bool { binary }
     func occupied(_ url: URL) -> Bool { shadowed }
     func update(home: URL, executable: URL, action: AICLIPath.Action) throws -> Bool { action != .uninstall }
+}
+
+private struct Phase3ThrowingFiles: AICLIFileSystem {
+    let binary: Bool
+    let shadowed: Bool
+    let reason: String
+    func available(_ executable: URL) -> Bool { binary }
+    func occupied(_ url: URL) -> Bool { shadowed }
+    func update(home: URL, executable: URL, action: AICLIPath.Action) throws -> Bool {
+        throw AIDenial(code: .deniedByPolicy, reason: reason)
+    }
+}
+
+private func phase3CLIHealthDiagnostics() {
+    #if os(Windows)
+    let product = "MatchSticksDriverStaionCLI.exe"
+    let linkName = "msds-ai-cli.exe"
+    let separator = ";"
+    #else
+    let product = "MatchSticksDriverStaionCLI"
+    let linkName = "msds-ai-cli"
+    let separator = ":"
+    #endif
+    let fm = FileManager.default
+
+    func withLiveBridge(cli: AICLIPath, body: (CoreBridge, AIIPCClient, URL) throws -> Void) {
+        #if os(Windows)
+        let dir = aiTempDirectory("phase3-health")
+        let socket = AILocalEndpoint(address: "\\\\.\\pipe\\MatchSticks-AI-Health-\(UUID().uuidString)")
+        #else
+        guard let dir = aiShortTempDirectory("p3hlth") else { check(false, "没有临时目录"); return }
+        let socket = AILocalEndpoint(address: dir.path + "/ai-cli.sock")
+        #endif
+        defer { try? fm.removeItem(at: dir) }
+        let robot = AISimRobot()
+        do {
+            try robot.start()
+            defer { robot.stop() }
+            guard let endpoint = robot.endpoint else { check(false, "无仿真端点"); return }
+            let client = DSClient()
+            client.updateConfig { c in
+                c.controlPort = endpoint.controlPort
+                c.responsePort = 0
+                c.tcpPort = 0
+            }
+            let token = dir.appendingPathComponent("ai-cli.token").path
+            let config = AIDesktopConfiguration(endpoint: socket, tokenFile: token, auditDirectory: dir,
+                                                ntPort: endpoint.ntPort, cli: cli)
+            let bridge = CoreBridge(client: client, ai: config)
+            p3Ready(bridge)
+            _ = bridge.configure(team: 0, manualIP: p3Host, protocolKind: 0)
+            bridge.start()
+            defer { bridge.stop() }
+            guard p3Wait(bridge, { (try? AIJSON.decode(bridge.pollJSON()))?["robot"]["hasRobotCode"] == true }) else {
+                check(false, "本机仿真未就绪"); return
+            }
+            check(callAI(bridge, "policy_update", ["level": "readOnly"])["ok"] == true, "开启只读策略")
+            check(callAI(bridge, "listen")["ok"] == true, "启动本机监听")
+            var ipcConfig = AIIPCClient.Options()
+            ipcConfig.tokenFilePath = token
+            let ipc = AIIPCClient(endpoint: socket, options: ipcConfig)
+            try ipc.connect()
+            defer { ipc.close() }
+            check(p3Wait(bridge) { callAI(bridge, "snapshot")["data"]["sessions"].arrayValue?.count == 1 }, "测试会话已认证")
+            try body(bridge, ipc, dir)
+        } catch {
+            check(false, "CLI 健康夹具 \(error)")
+        }
+    }
+
+    // 1. 自定义抛错文件系统与非法 CLI 配置：cli_health 必须降级返回结构化诊断且保留监听/凭据/会话字段，install/uninstall 仍严格拒绝。
+    do {
+        let root = fm.temporaryDirectory
+        let binary = root.appendingPathComponent(product)
+        let bin = root.appendingPathComponent(".local/bin")
+        let throwingCLI = AICLIPath(home: root, executable: binary, searchPath: bin.path,
+                                    fileSystem: Phase3ThrowingFiles(binary: true, shadowed: false, reason: "unsafe_cli_path"))
+        withLiveBridge(cli: throwingCLI) { bridge, _, _ in
+            let res = callAI(bridge, "cli_health")
+            check(res["ok"] == true, "抛错文件系统下 cli_health 不整包报错")
+            let data = res["data"]
+            check(data["installed"] == false && data["healthy"] == false
+                  && data["binaryAvailable"] == true && data["onPath"] == true && data["shadowed"] == false
+                  && data["pathIssue"] == "unsafe_cli_path"
+                  && data["listening"] == true && data["tokenReady"] == true && data["authenticatedSessions"] == 1,
+                  "抛错文件系统下 cli_health 保留独立监听、凭据、会话与路径诊断")
+            let ins = callAI(bridge, "cli_install")
+            check(ins["ok"] == false && ins["error"]["code"] == "DENIED_BY_POLICY" && ins["error"]["reason"] == "unsafe_cli_path",
+                  "抛错文件系统下 cli_install 仍严格拒绝")
+            let unins = callAI(bridge, "cli_uninstall")
+            check(unins["ok"] == false && unins["error"]["code"] == "DENIED_BY_POLICY" && unins["error"]["reason"] == "unsafe_cli_path",
+                  "抛错文件系统下 cli_uninstall 仍严格拒绝")
+        }
+
+        let badExecCLI = AICLIPath(home: root, executable: root.appendingPathComponent("unexpected"), searchPath: bin.path)
+        withLiveBridge(cli: badExecCLI) { bridge, _, _ in
+            let res = callAI(bridge, "cli_health")
+            check(res["ok"] == true, "非法程序名配置下 cli_health 不整包报错")
+            let data = res["data"]
+            check(data["installed"] == false && data["binaryAvailable"] == false && data["healthy"] == false
+                  && data["pathIssue"] == "unsafe_cli_path"
+                  && data["listening"] == true && data["tokenReady"] == true && data["authenticatedSessions"] == 1,
+                  "非法程序名配置下 cli_health 仍返回监听、凭据与认证会话数")
+            let ins = callAI(bridge, "cli_install")
+            check(ins["ok"] == false && ins["error"]["reason"] == "unsafe_cli_path", "非法程序名下 cli_install 仍拒绝")
+            let unins = callAI(bridge, "cli_uninstall")
+            check(unins["ok"] == false && unins["error"]["reason"] == "unsafe_cli_path", "非法程序名下 cli_uninstall 仍拒绝")
+        }
+    }
+
+    // 2. 真实隔离文件系统：普通文件占用、过期/外来符号链接、不安全目录权限（0775/0777）、目录链接、正常安装/卸载与并发健康检查。
+    let fixture = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("ai-health-\(UUID().uuidString)")
+    let home = fixture.appendingPathComponent("home")
+    let appDir = fixture.appendingPathComponent("app")
+    let cliExec = appDir.appendingPathComponent(product)
+    let localDir = home.appendingPathComponent(".local")
+    let binDir = localDir.appendingPathComponent("bin")
+    let entry = binDir.appendingPathComponent(linkName)
+    let shadowDir = fixture.appendingPathComponent("shadow")
+    let outside = fixture.appendingPathComponent("outside")
+    do {
+        #if os(Windows)
+        try fm.createDirectory(at: fixture, withIntermediateDirectories: false)
+        try fm.createDirectory(at: home, withIntermediateDirectories: false)
+        try fm.createDirectory(at: appDir, withIntermediateDirectories: false)
+        try fm.createDirectory(at: shadowDir, withIntermediateDirectories: false)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: false)
+        try Data("cli".utf8).write(to: cliExec)
+        #else
+        try fm.createDirectory(at: fixture, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(at: appDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(at: shadowDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(at: outside, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try Data("cli".utf8).write(to: cliExec)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cliExec.path)
+        #endif
+        defer { try? fm.removeItem(at: fixture) }
+
+        let cli = AICLIPath(home: home, executable: cliExec, searchPath: binDir.path)
+        withLiveBridge(cli: cli) { bridge, _, runDir in
+            // 2a. 干净未安装状态
+            let clean = callAI(bridge, "cli_health")
+            check(clean["ok"] == true && clean["data"]["installed"] == false && clean["data"]["binaryAvailable"] == true
+                  && clean["data"]["onPath"] == true && clean["data"]["shadowed"] == false
+                  && clean["data"]["healthy"] == false && clean["data"]["pathIssue"].isNull
+                  && clean["data"]["listening"] == true && clean["data"]["tokenReady"] == true
+                  && clean["data"]["authenticatedSessions"] == 1,
+                  "干净未安装态 cli_health 返回完整结构化字段且无路径异常")
+
+            // 2b. 同名普通文件占用：health 不抛错且保留监听/凭据/会话，install/uninstall 拒绝且不改动用户文件
+            #if os(Windows)
+            try fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+            #else
+            try fm.createDirectory(at: localDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            try fm.createDirectory(at: binDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            #endif
+            let userContent = Data("user-owned-cli-binary".utf8)
+            try userContent.write(to: entry)
+            let regHealth = callAI(bridge, "cli_health")
+            check(regHealth["ok"] == true, "同名普通文件下 cli_health 不整包报错")
+            check(regHealth["data"]["installed"] == false && regHealth["data"]["healthy"] == false
+                  && regHealth["data"]["binaryAvailable"] == true && regHealth["data"]["onPath"] == true
+                  && regHealth["data"]["shadowed"] == false && regHealth["data"]["pathIssue"] == "occupied_by_file"
+                  && regHealth["data"]["listening"] == true && regHealth["data"]["tokenReady"] == true
+                  && regHealth["data"]["authenticatedSessions"] == 1,
+                  "同名普通文件下 cli_health 返回 occupied_by_file 与完整监听诊断")
+            let regInstall = callAI(bridge, "cli_install")
+            let regUninstall = callAI(bridge, "cli_uninstall")
+            check(regInstall["ok"] == false && regInstall["error"]["code"] == "DENIED_BY_POLICY"
+                  && regInstall["error"]["reason"] == "unsafe_cli_path",
+                  "同名普通文件下 cli_install 严格拒绝")
+            check(regUninstall["ok"] == false && regUninstall["error"]["code"] == "DENIED_BY_POLICY"
+                  && regUninstall["error"]["reason"] == "unsafe_cli_path",
+                  "同名普通文件下 cli_uninstall 严格拒绝")
+            check((try? Data(contentsOf: entry)) == userContent && !AISafePath.isSymbolicLink(entry),
+                  "同名普通文件内容与类型保持原状未被覆写或删除")
+            try fm.removeItem(at: entry)
+
+            // 2c. 指向旧应用路径的过期/悬空符号链接与指向外部文件的符号链接
+            let staleTarget = fixture.appendingPathComponent("old-app/\(product)").path
+            let symlinkAllowed = (try? fm.createSymbolicLink(atPath: entry.path, withDestinationPath: staleTarget)) != nil
+            if symlinkAllowed {
+                let staleHealth = callAI(bridge, "cli_health")
+                check(staleHealth["ok"] == true, "过期悬空符号链接下 cli_health 不整包报错")
+                check(staleHealth["data"]["installed"] == false && staleHealth["data"]["healthy"] == false
+                      && staleHealth["data"]["binaryAvailable"] == true && staleHealth["data"]["onPath"] == true
+                      && staleHealth["data"]["shadowed"] == false && staleHealth["data"]["pathIssue"] == "stale_or_foreign_symlink"
+                      && staleHealth["data"]["listening"] == true && staleHealth["data"]["tokenReady"] == true
+                      && staleHealth["data"]["authenticatedSessions"] == 1,
+                      "过期悬空符号链接下 cli_health 返回 stale_or_foreign_symlink 与完整监听诊断")
+                let staleInstall = callAI(bridge, "cli_install")
+                let staleUninstall = callAI(bridge, "cli_uninstall")
+                check(staleInstall["ok"] == false && staleInstall["error"]["reason"] == "unsafe_cli_path",
+                      "过期符号链接下 cli_install 严格拒绝")
+                check(staleUninstall["ok"] == false && staleUninstall["error"]["reason"] == "unsafe_cli_path",
+                      "过期符号链接下 cli_uninstall 严格拒绝")
+                check((try? fm.destinationOfSymbolicLink(atPath: entry.path)) == staleTarget,
+                      "过期符号链接原样保留")
+                try fm.removeItem(at: entry)
+
+                let foreignTarget = outside.appendingPathComponent("other-tool")
+                try Data("other".utf8).write(to: foreignTarget)
+                try fm.createSymbolicLink(atPath: entry.path, withDestinationPath: foreignTarget.path)
+                let foreignHealth = callAI(bridge, "cli_health")
+                check(foreignHealth["ok"] == true && foreignHealth["data"]["installed"] == false
+                      && foreignHealth["data"]["healthy"] == false
+                      && foreignHealth["data"]["pathIssue"] == "stale_or_foreign_symlink"
+                      && foreignHealth["data"]["listening"] == true && foreignHealth["data"]["tokenReady"] == true
+                      && foreignHealth["data"]["authenticatedSessions"] == 1,
+                      "外来有效符号链接下 cli_health 降级返回诊断且不报错")
+                check(callAI(bridge, "cli_install")["ok"] == false && callAI(bridge, "cli_uninstall")["ok"] == false,
+                      "外来符号链接下安装与卸载均严格拒绝")
+                check((try? fm.destinationOfSymbolicLink(atPath: entry.path)) == foreignTarget.path,
+                      "外来符号链接原样保留")
+                try fm.removeItem(at: entry)
+            }
+
+            #if !os(Windows)
+            // 2d. 权限不安全的目录：0775（umask 0002 默认）与 0777，覆盖 .local/bin、.local 与 home 三级目录
+            // 即使目录内存在指向正确目标的链接，目录不安全时仍不得报告 installed/healthy。
+            try fm.createSymbolicLink(atPath: entry.path, withDestinationPath: cliExec.path)
+            for (label, targetDir, mode) in [
+                ("0775 .local/bin", binDir, 0o775),
+                ("0777 .local/bin", binDir, 0o777),
+                ("0775 .local", localDir, 0o775),
+                ("0775 home", home, 0o775),
+            ] {
+                try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: targetDir.path)
+                let permHealth = callAI(bridge, "cli_health")
+                check(permHealth["ok"] == true, "\(label) 下 cli_health 不整包报错")
+                check(permHealth["data"]["installed"] == false && permHealth["data"]["healthy"] == false
+                      && permHealth["data"]["binaryAvailable"] == true && permHealth["data"]["onPath"] == true
+                      && permHealth["data"]["shadowed"] == false
+                      && permHealth["data"]["pathIssue"] == "insecure_directory_permissions"
+                      && permHealth["data"]["listening"] == true && permHealth["data"]["tokenReady"] == true
+                      && permHealth["data"]["authenticatedSessions"] == 1,
+                      "\(label) 下 cli_health 返回 insecure_directory_permissions 与完整监听诊断")
+                check(callAI(bridge, "cli_install")["ok"] == false && callAI(bridge, "cli_uninstall")["ok"] == false,
+                      "\(label) 下安装与卸载仍严格拒绝")
+                check((try? fm.destinationOfSymbolicLink(atPath: entry.path)) == cliExec.path,
+                      "\(label) 下拒绝操作不破坏原链接")
+                try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: targetDir.path)
+            }
+            try fm.removeItem(at: entry)
+
+            // 2e. 符号链接目录（.local/bin 与 .local）与遮蔽检测独立性
+            try fm.removeItem(at: binDir)
+            try fm.createSymbolicLink(at: binDir, withDestinationURL: outside)
+            let symBinHealth = callAI(bridge, "cli_health")
+            check(symBinHealth["ok"] == true && symBinHealth["data"]["installed"] == false
+                  && symBinHealth["data"]["healthy"] == false
+                  && symBinHealth["data"]["pathIssue"] == "unsafe_directory"
+                  && symBinHealth["data"]["listening"] == true && symBinHealth["data"]["tokenReady"] == true
+                  && symBinHealth["data"]["authenticatedSessions"] == 1,
+                  "符号链接 .local/bin 下 cli_health 返回 unsafe_directory 与完整监听诊断")
+            check(callAI(bridge, "cli_install")["ok"] == false && callAI(bridge, "cli_uninstall")["ok"] == false,
+                  "符号链接 .local/bin 下安装与卸载严格拒绝")
+            try fm.removeItem(at: binDir)
+
+            try fm.removeItem(at: localDir)
+            try fm.createSymbolicLink(at: localDir, withDestinationURL: outside)
+            let symLocalHealth = callAI(bridge, "cli_health")
+            check(symLocalHealth["ok"] == true && symLocalHealth["data"]["installed"] == false
+                  && symLocalHealth["data"]["healthy"] == false
+                  && symLocalHealth["data"]["pathIssue"] == "unsafe_directory"
+                  && symLocalHealth["data"]["listening"] == true && symLocalHealth["data"]["tokenReady"] == true
+                  && symLocalHealth["data"]["authenticatedSessions"] == 1,
+                  "符号链接 .local 下 cli_health 返回 unsafe_directory 与完整监听诊断")
+            check(callAI(bridge, "cli_install")["ok"] == false && !fm.fileExists(atPath: outside.appendingPathComponent("bin").path),
+                  "符号链接 .local 下安装拒绝且不穿透创建目录")
+            try fm.removeItem(at: localDir)
+
+            // 验证 shadow 与 onPath 独立计算：即使 .local 权限不安全，前序 PATH 遮蔽仍准确上报 shadowed: true
+            try fm.createDirectory(at: localDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o775])
+            try Data("shadow".utf8).write(to: shadowDir.appendingPathComponent(linkName))
+            let shadowedPath = AICLIPath(home: home, executable: cliExec, searchPath: shadowDir.path + separator + binDir.path)
+            let shadowedReport = try shadowedPath.perform(.health)
+            check(shadowedReport["installed"] == false && shadowedReport["binaryAvailable"] == true
+                  && shadowedReport["onPath"] == true && shadowedReport["shadowed"] == true
+                  && shadowedReport["healthy"] == false
+                  && shadowedReport["pathIssue"] == "insecure_directory_permissions",
+                  "不安全目录下 binaryAvailable、onPath、shadowed 仍各自独立准确返回")
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: localDir.path)
+
+            // 2f. 正常安装、健康、凭据损坏独立性、并发只读检查、正常卸载与停机后诊断
+            let installed = callAI(bridge, "cli_install")
+            check(installed["ok"] == true && installed["data"]["installed"] == true
+                  && installed["data"]["binaryAvailable"] == true && installed["data"]["onPath"] == true
+                  && installed["data"]["shadowed"] == false && installed["data"]["healthy"] == true
+                  && installed["data"]["pathIssue"].isNull && installed["data"]["listening"] == true
+                  && installed["data"]["tokenReady"] == true && installed["data"]["authenticatedSessions"] == 1,
+                  "正常安装返回完全健康且 pathIssue 为 null")
+
+            // 并发调用 cli_health：无数据竞争、全部 ok 且字段一致
+            let group = DispatchGroup()
+            let failuresLock = NSLock()
+            var concurrentFailures = 0
+            for _ in 0..<8 {
+                group.enter()
+                DispatchQueue.global().async {
+                    for _ in 0..<8 {
+                        let r = callAI(bridge, "cli_health")
+                        if r["ok"] != true || r["data"]["installed"] != true || r["data"]["healthy"] != true
+                            || r["data"]["listening"] != true || r["data"]["authenticatedSessions"] != 1 {
+                            failuresLock.lock()
+                            concurrentFailures += 1
+                            failuresLock.unlock()
+                        }
+                    }
+                    group.leave()
+                }
+            }
+            check(group.wait(timeout: .now() + 5) == .success && concurrentFailures == 0,
+                  "并发 64 次 cli_health 全部返回一致健康诊断")
+
+            // 篡改凭据文件时 tokenReady 独立变 false，但 CLI PATH 健康字段不受影响
+            let tokenURL = runDir.appendingPathComponent("ai-cli.token")
+            let originalToken = try Data(contentsOf: tokenURL)
+            try Data(repeating: 0x00, count: originalToken.count).write(to: tokenURL)
+            let badTokenHealth = callAI(bridge, "cli_health")
+            check(badTokenHealth["ok"] == true && badTokenHealth["data"]["healthy"] == true
+                  && badTokenHealth["data"]["listening"] == true && badTokenHealth["data"]["tokenReady"] == false
+                  && badTokenHealth["data"]["authenticatedSessions"] == 1,
+                  "凭据文件不一致时 tokenReady 独立上报 false 而路径诊断仍准确")
+            try originalToken.write(to: tokenURL)
+
+            let uninstalled = callAI(bridge, "cli_uninstall")
+            check(uninstalled["ok"] == true && uninstalled["data"]["installed"] == false
+                  && uninstalled["data"]["healthy"] == false && uninstalled["data"]["pathIssue"].isNull,
+                  "正常卸载后返回未安装且无路径异常")
+
+            // 切断监听后，过期链接场景依然独立返回 listening=false、tokenReady=false、authenticatedSessions=0
+            try fm.createSymbolicLink(atPath: entry.path, withDestinationPath: staleTarget)
+            check(callAI(bridge, "cutoff")["ok"] == true, "切断监听")
+            let offlineStale = callAI(bridge, "cli_health")
+            check(offlineStale["ok"] == true && offlineStale["data"]["installed"] == false
+                  && offlineStale["data"]["healthy"] == false
+                  && offlineStale["data"]["pathIssue"] == "stale_or_foreign_symlink"
+                  && offlineStale["data"]["listening"] == false && offlineStale["data"]["tokenReady"] == false
+                  && offlineStale["data"]["authenticatedSessions"] == 0,
+                  "未监听且存在过期链接时两组诊断依然各自准确")
+            #else
+            // Windows 上同样验证非目录 .local 占用时 cli_health 不抛错且安装卸载拒绝
+            try fm.removeItem(at: binDir)
+            try fm.removeItem(at: localDir)
+            try Data("file".utf8).write(to: localDir)
+            let fileLocalHealth = callAI(bridge, "cli_health")
+            check(fileLocalHealth["ok"] == true && fileLocalHealth["data"]["installed"] == false
+                  && fileLocalHealth["data"]["healthy"] == false
+                  && fileLocalHealth["data"]["pathIssue"] == "unsafe_directory"
+                  && fileLocalHealth["data"]["listening"] == true && fileLocalHealth["data"]["tokenReady"] == true
+                  && fileLocalHealth["data"]["authenticatedSessions"] == 1,
+                  "非目录 .local 占用时 cli_health 返回 unsafe_directory 与完整监听诊断")
+            check(callAI(bridge, "cli_install")["ok"] == false && callAI(bridge, "cli_uninstall")["ok"] == false,
+                  "非目录 .local 占用时安装与卸载严格拒绝")
+            #endif
+        }
+    } catch {
+        check(false, "CLI 健康诊断夹具异常 \(error)")
+    }
 }
 
 private func phase3Path() {
