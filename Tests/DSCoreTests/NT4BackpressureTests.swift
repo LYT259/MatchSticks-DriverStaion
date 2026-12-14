@@ -1,4 +1,11 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 import DSCore
 
 // MARK: NT4 写方向背压与连接数上限
@@ -771,8 +778,39 @@ private final class NT4PeakBox: @unchecked Sendable {
     }
 }
 
+// MARK: 反向验证的注入开关
+//
+// 「零残留套接字」的判定嵌在压测循环里。压测自己通过，说明不了它还认得出真泄漏，也说明不了它不会把
+// 别人的套接字当成泄漏。nt4WriterLeakDetectionTests 在子进程里设这个环境变量，带着注入重跑一轮压测；
+// 正常全量不设，压测照常跑 6 轮、什么都不注入。
+
+nonisolated(unsafe) let nt4WriterStressFaultEnvironment = "MATCHSTICKS_DRIVER_STAION_NT4_WRITER_STRESS_FAULT"
+
+enum NT4WriterStressFault: String {
+    /// 基线里混进一个别人的套接字，压测期间它正常关掉：不是泄漏（#277 的误判现场）
+    case foreignClose = "foreign-close"
+    /// 服务器接入观察者的那条套接字泄漏：测试 dup 一份拿着，服务器关掉自己那份之后它还在。
+    /// dup 顶着基线里那个套接字的编号，按编号比对的判定看不出多出来
+    case leakedAccepted = "leaked-accepted"
+}
+
+#if !os(Windows)
+/// 服务器接入某条测试客户端连接的那个描述符：本地端口是监听端口，对端是这条客户端
+private func nt4AcceptedDescriptor(listenerPort: UInt16, forClient client: Int32) -> Int32? {
+    guard let local = SocketCompat.localAddress(client) else { return nil }
+    let clientPort = SocketCompat.port(of: local)
+    for fd in nt4OpenSocketDescriptors() {
+        guard let address = SocketCompat.localAddress(Int32(fd)), SocketCompat.port(of: address) == listenerPort,
+              let peer = SocketCompat.peerAddress(Int32(fd)), SocketCompat.port(of: peer) == clientPort else { continue }
+        return Int32(fd)
+    }
+    return nil
+}
+#endif
+
 func nt4WriterStressTests() {
-    let rounds = 6
+    let fault = ProcessInfo.processInfo.environment[nt4WriterStressFaultEnvironment].flatMap(NT4WriterStressFault.init(rawValue:))
+    let rounds = fault == nil ? 6 : 1     // 注入只落在第 1 轮：反向验证的子进程跑 1 轮就够
     // 不节流：两个生产者一口气灌出 32 MiB（2 × 512 帧 × 32 KiB），足以写满回环缓冲，
     // 生产者（旧实现）必然卡在暂停的观察者身上
     let frameBytes = 32 * 1024
@@ -782,6 +820,9 @@ func nt4WriterStressTests() {
     let stressSubscribe = Data("[{\"method\":\"subscribe\",\"params\":{\"topics\":[\"/Stress/\"],\"subuid\":9,\"options\":{\"prefix\":true,\"all\":true}}}]".utf8)
     let robotPublish = Data("[{\"method\":\"publish\",\"params\":{\"name\":\"/Stress/Robot\",\"pubuid\":42,\"type\":\"raw\",\"properties\":{}}}]".utf8)
     #if !os(Windows)
+    // 反向验证先种下一个「别人的」套接字，让它进基线；planted / leaked 都是测试自己拿着的描述符
+    var planted: Int32 = fault == nil ? -1 : SocketCompat.tcpSocket()
+    var leaked: Int32 = -1
     let baseline = nt4OpenSocketDescriptors()
     #endif
     var corruption = 0
@@ -817,6 +858,14 @@ func nt4WriterStressTests() {
         let robot = nt4TestUpgradedClient(server, label: "\(roundLabel)：机器人")
         if let robot { nt4TestSendFrame(robot.sock, payload: robotPublish) }
         let robotSock: Int32 = robot?.sock ?? -1
+        #if !os(Windows)
+        if fault == .leakedAccepted, round == 0, let first = viewers.first,
+           let accepted = nt4AcceptedDescriptor(listenerPort: nt4ListeningEndpoint(server)?.port ?? 0, forClient: first.sock) {
+            SocketCompat.closeSocket(planted)     // 种下的那个让出编号：dup 出来的泄漏就顶着基线里的这个号
+            planted = -1
+            leaked = dup(accepted)
+        }
+        #endif
         Thread.sleep(forTimeInterval: 0.05)   // 订阅与发布都落地之后才开始灌
 
         let group = DispatchGroup()
@@ -869,6 +918,12 @@ func nt4WriterStressTests() {
         let stopBegan = Date()
         server.stop()
         slowestStop = max(slowestStop, Date().timeIntervalSince(stopBegan))
+        #if !os(Windows)
+        if fault == .foreignClose, round == 0 {     // 「别人的」套接字这时才收尾，像前一个用例的异步关闭
+            SocketCompat.closeSocket(planted)
+            planted = -1
+        }
+        #endif
 
         // 生产者此刻多半还在发：stop() 之后 set / publish 必须照常立刻返回
         if group.wait(timeout: .now() + 20) != .success {
@@ -899,6 +954,12 @@ func nt4WriterStressTests() {
         let leftover = nt4LeftoverSockets(baseline, limit: 5)
         if !leftover.extra.isEmpty || leftover.countDelta != 0 {
             problems.append("多出描述符 \(leftover.extra.sorted())，个数差 \(leftover.countDelta)")
+        }
+        #endif
+        #if !os(Windows)
+        if leaked >= 0 {     // 判定记完就清掉，不给后面的轮次和后面的用例留东西
+            SocketCompat.closeSocket(leaked)
+            leaked = -1
         }
         #endif
         if !problems.isEmpty { uncleanRounds.append("第 \(round + 1) 轮：" + problems.joined(separator: "；")) }
@@ -935,6 +996,49 @@ func nt4WriterStressTests() {
         check(false, "NT4 写压测：压测之后新起的服务器接受客户端")
     }
     survivor.stop()
+    #if !os(Windows)
+    if fault != nil {
+        check(fcntl(planted, F_GETFD) < 0 && fcntl(leaked, F_GETFD) < 0,
+              "NT4 写压测（反向验证）：注入用的套接字都关掉了")
+    }
+    #endif
+}
+
+// MARK: 反向验证：写压测的「零残留套接字」判定不误报，也不漏报
+
+/// 带注入开关在子进程里跑压测，返回 (退出码, 失败清单)
+private func nt4RunWriterStressWithFault(_ fault: NT4WriterStressFault) -> (status: Int32, failures: [String]) {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    var environment = ProcessInfo.processInfo.environment
+    environment["MATCHSTICKS_DRIVER_STAION_TEST_ONLY"] = "nt4WriterStress"
+    environment[nt4WriterStressFaultEnvironment] = fault.rawValue
+    process.environment = environment
+    let output = Pipe()
+    process.standardOutput = output
+    process.standardError = output
+    do {
+        try process.run()
+        process.waitUntilExit()
+    } catch {
+        return (-1, ["子进程启动失败：\(error)"])
+    }
+    let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    let failures = text.split(separator: "\n").filter { $0.hasPrefix("  ✗ ") }.map(String.init)
+    return (process.terminationStatus, failures)
+}
+
+func nt4WriterLeakDetectionTests() {
+    #if !os(Windows)
+    // 基线里别人的套接字在压测期间正常关掉：不是泄漏，压测照常通过
+    let foreign = nt4RunWriterStressWithFault(.foreignClose)
+    check(foreign.status == 0 && foreign.failures.isEmpty,
+          "NT4 写压测判定：基线里别人的套接字在压测期间关掉，不算泄漏（退出码 \(foreign.status)\(foreign.failures.isEmpty ? "" : "：" + foreign.failures.joined(separator: " | "))）")
+    // 服务器接入的套接字真泄漏，编号还顶着基线里的号：必须报出来，而且只报这一处
+    let leaked = nt4RunWriterStressWithFault(.leakedAccepted)
+    check(leaked.status == 1 && leaked.failures.count == 1 && leaked.failures[0].contains("零残留套接字"),
+          "NT4 写压测判定：服务器接入的套接字泄漏、编号顶着基线里的号，照样报出来（退出码 \(leaked.status)：\(leaked.failures.joined(separator: " | "))）")
+    #endif
 }
 
 // MARK: SocketCompat.setSendTimeout
