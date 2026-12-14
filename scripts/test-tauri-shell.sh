@@ -93,9 +93,9 @@ step "② 注入脚本与前端安全对等 / 联机界面：node --test"
 node --test app/src-tauri/tests/shell_bridge.test.mjs
 if [ "$SMOKE" = 1 ] && [ "$(uname -s)" = "Darwin" ]; then
     [ -d app/node_modules ] || die "缺 app/node_modules（先：cd app && npm ci）"
-    MDS_REQUIRE_WEB_RENDER_TESTS=1 node --test app/web/tests/safety-parity.test.mjs app/web/tests/practice-room.test.mjs app/web/tests/robot-telemetry.test.mjs
+    MDS_REQUIRE_WEB_RENDER_TESTS=1 node --test app/web/tests/safety-parity.test.mjs app/web/tests/practice-room.test.mjs app/web/tests/robot-telemetry.test.mjs app/web/tests/mac-cpu.test.mjs
 else
-    node --test app/web/tests/safety-parity.test.mjs app/web/tests/practice-room.test.mjs app/web/tests/robot-telemetry.test.mjs
+    node --test app/web/tests/safety-parity.test.mjs app/web/tests/practice-room.test.mjs app/web/tests/robot-telemetry.test.mjs app/web/tests/mac-cpu.test.mjs
 fi
 
 if [ "$SMOKE" != 1 ]; then
