@@ -79,17 +79,23 @@ private func nt4LeftoverSockets(_ baseline: Set<Int>, limit: TimeInterval) -> (e
 /// 逐个 fd 号比对、再比总个数，别人的套接字一关就成了「少了 1 个」。所以有没有泄漏分两笔记：
 /// - 夹具自己的：本地或对端落在本夹具回环端口上的套接字，监听、服务器接入的、测试手里的客户端都算。
 ///   按端口认，不按 fd 号，编号被复用也藏不住；
-/// - 认不出归属的：取基线之后才出现的 fd 号。没绑地址的套接字只能靠这一笔发现。
+/// - 认不出归属的：取基线之后才出现的 fd 号，并且是 IPv4 流式套接字。没绑地址的套接字只能靠这一笔
+///   发现。夹具只造得出这一种（服务器和测试都经 SocketCompat.tcpSocket()），别的种类不会是夹具的
+///   泄漏，不算：Linux 上 libdispatch 每起一个工作线程、给它设优先级失败时（非特权用户上就是）记一条
+///   日志，经 glibc 的 syslog 连 /dev/log，在进程里留下一个 AF_UNIX 数据报套接字；新起的进程里它
+///   正好开在夹具运行期间。
 ///
 /// 基线逐轮取。基线里有、这期间关掉的 fd 号是别人的套接字在收尾，记下来只为诊断，不算问题：
 /// 关掉的描述符不可能是泄漏，个数变少也就不是泄漏的证据。还会误报的只剩一种：别的子系统在
-/// 夹具运行期间新开了一个套接字，并且一直开到判定的时候。
+/// 夹具运行期间新开了一个 IPv4 流式套接字，并且一直开到判定的时候。
 struct NT4FixtureSocketLedger {
     struct Verdict {
         /// 还挂在本夹具端口上的套接字
         let fixture: [String]
-        /// 基线里没有的 fd 号，又不在夹具端口上
+        /// 基线里没有的 fd 号，又不在夹具端口上，并且是 IPv4 流式套接字
         let unattributed: [String]
+        /// 基线里没有、又不是 IPv4 流式套接字的 fd 号：夹具造不出这种，记下来只为诊断
+        let foreignNew: [String]
         /// 基线里有、这期间关掉的 fd 号，带着取基线时的样子
         let released: [String]
 
@@ -101,6 +107,7 @@ struct NT4FixtureSocketLedger {
             var parts: [String] = []
             if !fixture.isEmpty { parts.append("夹具端口上还挂着 \(fixture.count) 个套接字（\(fixture.joined(separator: "、"))）") }
             if !unattributed.isEmpty { parts.append("多出 \(unattributed.count) 个认不出归属的描述符（\(unattributed.joined(separator: "、"))）") }
+            if !foreignNew.isEmpty { parts.append("这期间别人新开了 \(foreignNew.count) 个不是 IPv4 流式的套接字（\(foreignNew.joined(separator: "、"))）") }
             if !released.isEmpty { parts.append("基线里另有 \(released.count) 个别人的套接字在这期间关掉（\(released.joined(separator: "、"))）") }
             return parts.joined(separator: "；")
         }
@@ -125,9 +132,12 @@ struct NT4FixtureSocketLedger {
         func measure() -> Verdict {
             let open = nt4OpenSocketDescriptors()
             let mine = open.filter { nt4IsOnFixturePort(Int32($0), ports) }
+            let fresh = open.subtracting(baseline).subtracting(mine).sorted()
+            func label(_ fd: Int) -> String { "fd \(fd)（\(nt4DescriptorLabel(Int32(fd)))）" }
             return Verdict(
-                fixture: mine.sorted().map { "fd \($0)（\(nt4DescriptorLabel(Int32($0)))）" },
-                unattributed: open.subtracting(baseline).subtracting(mine).sorted().map { "fd \($0)（\(nt4DescriptorLabel(Int32($0)))）" },
+                fixture: mine.sorted().map(label),
+                unattributed: fresh.filter { nt4IsIPv4StreamSocket(Int32($0)) }.map(label),
+                foreignNew: fresh.filter { !nt4IsIPv4StreamSocket(Int32($0)) }.map(label),
                 released: baseline.subtracting(open).sorted().map { "fd \($0)（\(appearance[$0] ?? "样子没记到")）" })
         }
         var verdict = measure()
@@ -138,6 +148,23 @@ struct NT4FixtureSocketLedger {
         }
         return verdict
     }
+}
+
+#if os(Linux)
+// Glibc 把 SOCK_* 导入成枚举 __socket_type；socket(2) 的类型参数和 getsockopt(SO_TYPE) 读出来的都是 Int32
+private let nt4StreamSocketType = Int32(SOCK_STREAM.rawValue)
+private let nt4DatagramSocketType = Int32(SOCK_DGRAM.rawValue)
+#else
+private let nt4StreamSocketType = SOCK_STREAM
+private let nt4DatagramSocketType = SOCK_DGRAM
+#endif
+
+/// IPv4 流式套接字，没绑地址的也算：夹具只造这一种，认不出归属的新 fd 号里只数它
+private func nt4IsIPv4StreamSocket(_ fd: Int32) -> Bool {
+    var type: Int32 = 0
+    var length = socklen_t(MemoryLayout<Int32>.size)
+    return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) == 0 && type == nt4StreamSocketType
+        && SocketCompat.localAddress(fd) != nil
 }
 
 /// 本地或对端是 127.0.0.1 上这些端口之一的套接字
@@ -282,6 +309,26 @@ func nt4FixtureSocketLedgerTests() {
         let verdict = fixture.settle()
         check(verdict.isClean,
               "NT4 套接字账本：套接字在期限内晚些放干净，等到它放干净为止，不误报（\(verdict.problem ?? "干净")）")
+    }
+
+    // 6. 别的子系统在取基线之后新开一个不是 IPv4 流式的套接字，并且一直开着到判定的时候：夹具造不出
+    //    这种，不算泄漏。Linux 上新起的进程里 libdispatch 起工作线程时经 syslog 连 /dev/log 留下的
+    //    AF_UNIX 数据报套接字就是这一种
+    do {
+        guard let fixture = NT4LedgerFixture("NT4 套接字账本夹具（别人新开的非 IPv4 流式套接字）") else { return }
+        adopt(fixture)
+        let syslogLike = socket(AF_UNIX, nt4DatagramSocketType, 0)     // 取基线之后才开，一直开着
+        let datagram = socket(AF_INET, nt4DatagramSocketType, 0)
+        check(syslogLike >= 0 && datagram >= 0, "NT4 套接字账本夹具：开得出 AF_UNIX 数据报和 IPv4 数据报套接字（\(syslogLike)、\(datagram)）")
+        let verdict = fixture.settle(limit: 1)
+        check(verdict.isClean,
+              "NT4 套接字账本：取基线之后别人新开的非 IPv4 流式套接字还开着，不算泄漏（\(verdict.problem ?? "干净")）")
+        check(verdict.unattributed.isEmpty
+              && verdict.foreignNew.contains { $0.hasPrefix("fd \(syslogLike)（") }
+              && verdict.foreignNew.contains { $0.hasPrefix("fd \(datagram)（") },
+              "NT4 套接字账本：那两个记成别人的新套接字，只为诊断（\(verdict.foreignNew)）")
+        if syslogLike >= 0 { injectionsClosed = close(syslogLike) == 0 && injectionsClosed }
+        if datagram >= 0 { injectionsClosed = close(datagram) == 0 && injectionsClosed }
     }
 
     // 收尾：这份回归自己不留套接字
