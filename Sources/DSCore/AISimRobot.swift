@@ -49,7 +49,8 @@ private final class AISimStopFlag: @unchecked Sendable {
 /// 回环仿真机器人的运行时：UDP 应答、机器人侧 NT4 端点与定步长节拍。
 ///
 /// 线程约定：观测属性随时可读。start() 与 stop() 可以从任意线程调，两者串行：同时调用时先到的做完，后到的才开始。
-/// 所以 start() 回来时要么整个起来了，要么抛了错且什么都没留；stop() 回来时节拍、NT4、UDP 套接字与收包线程都已收掉。
+/// 所以 start() 回来时要么整个起来了，要么抛了错且什么都没留；stop() 回来时节拍已停、UDP 套接字已关、收包线程已退出，
+/// NT4 也已经停下。只有 NT4 的监听描述符例外：它由 NT4Server 在另一条线程上关，stop() 刚返回的一瞬间可能还没关完（不到 1 毫秒，#288）。
 public final class AISimRobot: @unchecked Sendable {
     public struct Options: Sendable {
         public var plant: AISimPlantKind = .pid
