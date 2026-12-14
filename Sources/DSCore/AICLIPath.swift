@@ -194,7 +194,7 @@ public struct AILocalCLIFileSystem: AICLIFileSystem {
             let isReparsePoint = attributes != DWORD.max && (attributes & 0x400) != 0
             guard isReparsePoint else { return try reject("occupied_by_file") }
             guard let target = try? fm.destinationOfSymbolicLink(atPath: item.path),
-                  target.utf8.elementsEqual(executable.path.utf8) else { return try reject("stale_or_foreign_symlink") }
+                  sameWindowsTarget(target, as: executable) else { return try reject("stale_or_foreign_symlink") }
             if action == .uninstall {
                 let deleted: Bool = item.path.withCString(encodedAs: UTF16.self) { DeleteFileW($0) }
                 guard deleted else { throw refused }
@@ -261,6 +261,25 @@ public struct AILocalCLIFileSystem: AICLIFileSystem {
     private func ordinary(_ url: URL, directory: Bool) -> Bool {
         let attributes = url.path.withCString(encodedAs: UTF16.self) { GetFileAttributesW($0) }
         return attributes != DWORD.max && attributes & 0x400 == 0 && (attributes & 0x10 != 0) == directory
+    }
+
+    /// Windows 上 createSymbolicLink 写入反斜杠路径，destinationOfSymbolicLink 可能带 \\?\ 或 \??\ 前缀；
+    /// 仅统一前缀与分隔符，不折叠 .. 也不接受相对路径。
+    private func sameWindowsTarget(_ target: String, as executable: URL) -> Bool {
+        func normalize(_ raw: String) -> String {
+            var value = raw
+            if value.hasPrefix("\\\\?\\") || value.hasPrefix("\\??\\") {
+                value.removeFirst(4)
+            }
+            value = value.replacingOccurrences(of: "\\", with: "/")
+            if value.count >= 3, value.first == "/",
+               value[value.index(after: value.startIndex)].isLetter,
+               value[value.index(value.startIndex, offsetBy: 2)] == ":" {
+                value.removeFirst()
+            }
+            return value
+        }
+        return normalize(target).utf8.elementsEqual(normalize(executable.path).utf8)
     }
     #endif
 }

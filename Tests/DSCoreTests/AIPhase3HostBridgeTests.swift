@@ -375,6 +375,7 @@ private func phase3CLIHealthDiagnostics() {
             let staleTarget = fixture.appendingPathComponent("old-app/\(product)").path
             let symlinkAllowed = (try? fm.createSymbolicLink(atPath: entry.path, withDestinationPath: staleTarget)) != nil
             if symlinkAllowed {
+                let staleRecordedTarget = try? fm.destinationOfSymbolicLink(atPath: entry.path)
                 let staleHealth = callAI(bridge, "cli_health")
                 check(staleHealth["ok"] == true, "过期悬空符号链接下 cli_health 不整包报错")
                 check(staleHealth["data"]["installed"] == false && staleHealth["data"]["healthy"] == false
@@ -389,13 +390,14 @@ private func phase3CLIHealthDiagnostics() {
                       "过期符号链接下 cli_install 严格拒绝")
                 check(staleUninstall["ok"] == false && staleUninstall["error"]["reason"] == "unsafe_cli_path",
                       "过期符号链接下 cli_uninstall 严格拒绝")
-                check((try? fm.destinationOfSymbolicLink(atPath: entry.path)) == staleTarget,
+                check(staleRecordedTarget != nil && (try? fm.destinationOfSymbolicLink(atPath: entry.path)) == staleRecordedTarget,
                       "过期符号链接原样保留")
                 try fm.removeItem(at: entry)
 
                 let foreignTarget = outside.appendingPathComponent("other-tool")
                 try Data("other".utf8).write(to: foreignTarget)
                 try fm.createSymbolicLink(atPath: entry.path, withDestinationPath: foreignTarget.path)
+                let foreignRecordedTarget = try? fm.destinationOfSymbolicLink(atPath: entry.path)
                 let foreignHealth = callAI(bridge, "cli_health")
                 check(foreignHealth["ok"] == true && foreignHealth["data"]["installed"] == false
                       && foreignHealth["data"]["healthy"] == false
@@ -405,7 +407,7 @@ private func phase3CLIHealthDiagnostics() {
                       "外来有效符号链接下 cli_health 降级返回诊断且不报错")
                 check(callAI(bridge, "cli_install")["ok"] == false && callAI(bridge, "cli_uninstall")["ok"] == false,
                       "外来符号链接下安装与卸载均严格拒绝")
-                check((try? fm.destinationOfSymbolicLink(atPath: entry.path)) == foreignTarget.path,
+                check(foreignRecordedTarget != nil && (try? fm.destinationOfSymbolicLink(atPath: entry.path)) == foreignRecordedTarget,
                       "外来符号链接原样保留")
                 try fm.removeItem(at: entry)
             }
@@ -535,6 +537,23 @@ private func phase3CLIHealthDiagnostics() {
                   && offlineStale["data"]["authenticatedSessions"] == 0,
                   "未监听且存在过期链接时两组诊断依然各自准确")
             #else
+            // Windows 上若允许符号链接，验证正常安装 → 健康 → 卸载完整闭环（含 Windows 反斜杠目标归一化）
+            if symlinkAllowed {
+                let winInstalled = callAI(bridge, "cli_install")
+                check(winInstalled["ok"] == true && winInstalled["data"]["installed"] == true
+                      && winInstalled["data"]["healthy"] == true && winInstalled["data"]["pathIssue"].isNull
+                      && winInstalled["data"]["listening"] == true && winInstalled["data"]["tokenReady"] == true
+                      && winInstalled["data"]["authenticatedSessions"] == 1,
+                      "Windows 正常安装返回健康且 pathIssue 为 null")
+                let winHealth = callAI(bridge, "cli_health")
+                check(winHealth["ok"] == true && winHealth["data"]["installed"] == true
+                      && winHealth["data"]["healthy"] == true && winHealth["data"]["pathIssue"].isNull,
+                      "Windows 安装后 cli_health 识别自有符号链接并报告健康")
+                let winUninstalled = callAI(bridge, "cli_uninstall")
+                check(winUninstalled["ok"] == true && winUninstalled["data"]["installed"] == false
+                      && winUninstalled["data"]["healthy"] == false && winUninstalled["data"]["pathIssue"].isNull,
+                      "Windows 正常卸载自有符号链接")
+            }
             // Windows 上同样验证非目录 .local 占用时 cli_health 不抛错且安装卸载拒绝
             try fm.removeItem(at: binDir)
             try fm.removeItem(at: localDir)
