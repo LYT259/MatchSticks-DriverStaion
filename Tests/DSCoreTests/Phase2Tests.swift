@@ -1618,6 +1618,7 @@ func runAllPhase2Tests() {
     runTest("nt4ClientCap", nt4ClientCapTests)
     runTest("nt4SendTimeoutDrop", nt4SendTimeoutDropTests)
     runTest("nt4QueueOverflowDrop", nt4QueueOverflowDropTests)
+    runTest("nt4FixtureSocketLedger", nt4FixtureSocketLedgerTests)
     runTest("nt4WriterStress", nt4WriterStressTests)
     runTest("nt4WriterLeakDetection", nt4WriterLeakDetectionTests)
     runTest("nt4SendTimeoutWrapper", nt4SendTimeoutWrapperTests)
