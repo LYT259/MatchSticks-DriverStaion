@@ -1,12 +1,13 @@
 import { Symbol } from "../symbols/Symbol";
 import { t } from "../i18n";
 import type { RoomStatus } from "../room";
+import { deriveAINavIndicator, type AIHostStateView } from "../ai";
 import iconDay from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-day.png";
 import iconNight from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-night.png";
 import iconMonoDay from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-mono-day.png";
 import iconMonoNight from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-mono-night.png";
 
-export type Page = "operation" | "room" | "setup" | "joysticks" | "mac" | "robot" | "camera" | "messages" | "permissions" | "settings";
+export type Page = "operation" | "room" | "ai" | "setup" | "joysticks" | "mac" | "robot" | "camera" | "messages" | "permissions" | "settings";
 export type IconStyle = "color" | "monochrome";
 
 // RootView.Page: title and SF Symbol per page. Titles are resolved at render time so a language
@@ -14,6 +15,7 @@ export type IconStyle = "color" | "monochrome";
 const PAGES: { id: Page; title: () => string; symbol: string }[] = [
   { id: "operation", title: () => t("驾驶"), symbol: "steeringwheel" },
   { id: "room", title: () => t("联机练习赛"), symbol: "person.3" },
+  { id: "ai", title: () => t("AI 控制与权限"), symbol: "cpu" },
   { id: "setup", title: () => t("连接"), symbol: "network" },
   { id: "joysticks", title: () => t("手柄"), symbol: "gamecontroller" },
   { id: "mac", title: () => t("Mac"), symbol: "desktopcomputer" },
@@ -40,7 +42,7 @@ export function Brand({ iconStyle = "color", systemDark = false }: { iconStyle?:
 }
 
 function NavRow({ page, current, onSelect, indicator }: {
-  page: (typeof PAGES)[number]; current: Page; onSelect: (p: Page) => void; indicator?: "active" | "warning" | "live";
+  page: (typeof PAGES)[number]; current: Page; onSelect: (p: Page) => void; indicator?: "active" | "warning" | "live" | "danger";
 }) {
   const selected = current === page.id;
   return (
@@ -59,8 +61,9 @@ function roomNavIndicator(room?: RoomStatus): "active" | "warning" | "live" | un
   return "active";
 }
 
-export function Sidebar({ current, onSelect, team, iconStyle, systemDark, room }: {
+export function Sidebar({ current, onSelect, team, iconStyle, systemDark, room, ai }: {
   current: Page; onSelect: (p: Page) => void; team: number; iconStyle?: IconStyle; systemDark?: boolean; room?: RoomStatus;
+  ai?: Pick<AIHostStateView, "snapshot" | "stale" | "loadError">;
 }) {
   const by = (id: Page) => PAGES.find((p) => p.id === id)!;
   return (
@@ -70,6 +73,7 @@ export function Sidebar({ current, onSelect, team, iconStyle, systemDark, room }
         <h2 className="nav-group-title">{t("操作")}</h2>
         <NavRow page={by("operation")} current={current} onSelect={onSelect} />
         <NavRow page={by("room")} current={current} onSelect={onSelect} indicator={roomNavIndicator(room)} />
+        <NavRow page={by("ai")} current={current} onSelect={onSelect} indicator={deriveAINavIndicator(ai)} />
         <NavRow page={by("setup")} current={current} onSelect={onSelect} />
         <NavRow page={by("joysticks")} current={current} onSelect={onSelect} />
       </div>

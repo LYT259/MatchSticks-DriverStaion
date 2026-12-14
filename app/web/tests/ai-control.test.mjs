@@ -1,0 +1,1120 @@
+// app/web/tests/ai-control.test.mjs — AI CLI Phase 3 跨平台 Tauri 前端「AI 控制与权限」回归测试（ADR-0025）。
+//
+// 使用 Node 自带 node:test 与 app 已有依赖（esbuild + react + react-dom/server），不新增第三方包。
+// 覆盖：12 条固定 ai_* 命令契约与参数键、策略不传只读摘要与 null、Phase 3 真机硬锁、人工显式提交、
+// 权限放宽/收紧分类、实时会话与租约倒计时、人工审批队列与过期/安全门拦截、虚拟输入原始/限幅/实发对照、
+// 实体输入仲裁、NT4 写入历史、不可信文本转义与防注入、审计分页与 JSONL 导出、CLI 健康检查与安装卸载、
+// 跨页常驻徽章与导航入口、异常状态（加载失败/过期快照/断联/拒绝/CLI 缺失）及英文模式零中文泄漏。
+//
+// 运行：node --test app/web/tests/ai-control.test.mjs
+import test from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const APP_DIR = path.resolve(__dirname, "..", "..");
+const WEB_SRC = path.join(APP_DIR, "web", "src");
+const RUST_SRC = path.join(APP_DIR, "src-tauri", "src");
+const NODE_MODULES = path.join(APP_DIR, "node_modules");
+
+if (typeof globalThis.window === "undefined") {
+  globalThis.window = {
+    location: { search: "" },
+    setInterval: () => 0,
+    clearInterval: () => {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  };
+}
+
+const REQUIRE_RENDER = process.env.MDS_REQUIRE_WEB_RENDER_TESTS === "1";
+const HAS_NODE_MODULES =
+  existsSync(path.join(NODE_MODULES, "esbuild")) &&
+  existsSync(path.join(NODE_MODULES, "react-dom", "server.node.js"));
+
+if (REQUIRE_RENDER && !HAS_NODE_MODULES) {
+  throw new Error("MDS_REQUIRE_WEB_RENDER_TESTS=1 但缺少 app/node_modules（请先在 app/ 执行 npm ci）");
+}
+
+function rustSnakeToTauriCamel(name) {
+  const parts = name.split("_").filter(Boolean);
+  if (parts.length === 0) return name;
+  return parts
+    .map((part, idx) => {
+      const lower = part.toLowerCase();
+      return idx === 0 ? lower : lower[0].toUpperCase() + lower.slice(1);
+    })
+    .join("");
+}
+
+function parseAsyncAICommands(src) {
+  const commands = new Map();
+  const re = /#\[tauri::command\(async\)\]\s*pub\s+fn\s+(ai_\w+)\s*\(([^)]*)\)/g;
+  for (const match of src.matchAll(re)) {
+    const [, name, rawParams] = match;
+    const keys = [];
+    for (const segment of rawParams.split(",")) {
+      const trimmed = segment.trim();
+      if (!trimmed) continue;
+      const colon = trimmed.indexOf(":");
+      if (colon === -1) continue;
+      const paramName = trimmed.slice(0, colon).trim();
+      const paramType = trimmed.slice(colon + 1).trim();
+      if (paramType.includes("State<") || paramType.includes("WebviewWindow")) continue;
+      keys.push(rustSnakeToTauriCamel(paramName));
+    }
+    commands.set(name, keys);
+  }
+  return commands;
+}
+
+function makeStatus(overrides = {}) {
+  return {
+    team: 1234,
+    commState: "connected",
+    host: "127.0.0.1",
+    enabled: false,
+    estopLatched: false,
+    mode: 0,
+    alliance: 0,
+    enableRefused: null,
+    watchdogTripped: false,
+    autoDisabledReason: null,
+    lossPercent: 0,
+    rttMillis: 1,
+    txCount: 50,
+    rxCount: 50,
+    batteryVoltage: 12.4,
+    ramBlock: null,
+    ramFreeBytes: null,
+    diskFreeBytes: null,
+    watchdogFed: true,
+    cpuCores: [],
+    canUtilizationPercent: 0,
+    canBusOffCount: 0,
+    canTxFullCount: 0,
+    robot: { hasRobotCode: true, isRoboRIO: true, teleopMode: true, disabled: true, enabled: false, estop: false },
+    opModes: [],
+    joystickCount: 0,
+    practice: { active: false, phase: "idle", phaseName: "", remaining: 0, progress: 0 },
+    events: [],
+    logs: [],
+    logSeq: 0,
+    remoteEstopReported: false,
+    watchdogHealthy: true,
+    globalStopReady: true,
+    globalStopState: "ready",
+    stopGateExempt: false,
+    probeSession: false,
+    canEnable: true,
+    enableRefusal: null,
+    canStartPractice: true,
+    practiceRefusal: null,
+    configLocked: false,
+    lifecycleMonitor: "active",
+    heartbeatAgeMillis: 15,
+    ...overrides,
+  };
+}
+
+function makeGuardrails(overrides = {}) {
+  return {
+    allowRealRobot: false,
+    maxEnableDurationSeconds: 300,
+    leaseIntervalSeconds: 1,
+    maxStickMagnitude: 0.5,
+    allowedModes: ["teleop", "autonomous", "test"],
+    allowVirtualInput: true,
+    allowNT4Write: true,
+    nt4WritePrefixAllowlist: ["/Tuning/"],
+    requirePerEnableApproval: true,
+    allowRestartRobotCode: false,
+    allowRebootRoboRIO: false,
+    idleRevokeSeconds: 600,
+    ...overrides,
+  };
+}
+
+function makeSnapshot(overrides = {}) {
+  const level = overrides.policy?.level ?? "simOnly";
+  const guardrails = makeGuardrails(overrides.policy?.guardrails);
+  const { policy: policyOverride, lease: leaseOverride, safety: safetyOverride, ...rest } = overrides;
+  return {
+    paused: false,
+    sessions: [],
+    listening: true,
+    owner: null,
+    lastCommand: null,
+    lastStop: null,
+    pending: [],
+    target: "127.0.0.1",
+    virtualInput: { neutral: true, activeSlots: [] },
+    inputHistory: [],
+    ntWrites: [],
+    arbitration: "neutral",
+    ...rest,
+    policy: {
+      level,
+      levelSummary: "Simulation only",
+      guardrails,
+      allows: { attach: level !== "off", read: level !== "off", control: level === "simOnly" || level === "askBeforeAct", realRobot: false },
+      ...(policyOverride ?? {}),
+    },
+    lease: {
+      configuredLevel: level,
+      effectiveLevel: level,
+      idleDowngraded: false,
+      breakerRejectionsInWindow: 0,
+      ...(leaseOverride ?? {}),
+    },
+    safety: {
+      enabled: false,
+      connected: true,
+      mode: 0,
+      lease: null,
+      lastEnd: null,
+      virtualInput: { neutral: true, activeSlots: [] },
+      globalStopReady: true,
+      estop: false,
+      remoteEstop: false,
+      watchdogHealthy: true,
+      monitored: true,
+      loopback: true,
+      paused: false,
+      ...(safetyOverride ?? {}),
+    },
+  };
+}
+
+function makeCLIHealth(overrides = {}) {
+  return {
+    installed: true,
+    binaryAvailable: true,
+    onPath: true,
+    shadowed: false,
+    healthy: true,
+    listening: true,
+    tokenReady: true,
+    authenticatedSessions: 1,
+    ...overrides,
+  };
+}
+
+async function loadAIHarness() {
+  const esbuild = await import(pathToFileURL(path.join(NODE_MODULES, "esbuild", "lib", "main.js")).href);
+  const react = (await import(pathToFileURL(path.join(NODE_MODULES, "react", "index.js")).href)).default;
+  const reactJsxRuntime = (await import(pathToFileURL(path.join(NODE_MODULES, "react", "jsx-runtime.js")).href)).default;
+  const reactDomServer = (await import(pathToFileURL(path.join(NODE_MODULES, "react-dom", "server.node.js")).href)).default;
+
+  const invokeCalls = [];
+  let invokeHandler = () => Promise.resolve({ ok: true, data: makeSnapshot() });
+  let recordedElements = new Map();
+  let activeHookState = null;
+
+  const hooks = {
+    createContext: react.createContext,
+    useContext(ctx) {
+      if (!activeHookState) return react.useContext(ctx);
+      return ctx && typeof ctx === "object" && "_currentValue" in ctx ? ctx._currentValue : undefined;
+    },
+    useState(initial) {
+      if (!activeHookState) return react.useState(initial);
+      const st = activeHookState;
+      const idx = st.cursor++;
+      if (!(idx in st.hooks)) {
+        st.hooks[idx] = typeof initial === "function" ? initial() : initial;
+      }
+      const setState = (next) => {
+        const prev = st.hooks[idx];
+        const value = typeof next === "function" ? next(prev) : next;
+        if (!Object.is(prev, value)) {
+          st.hooks[idx] = value;
+          st.dirty = true;
+        }
+      };
+      return [st.hooks[idx], setState];
+    },
+    useRef(initial) {
+      if (!activeHookState) return react.useRef(initial);
+      const st = activeHookState;
+      const idx = st.cursor++;
+      if (!(idx in st.hooks)) st.hooks[idx] = { current: initial };
+      return st.hooks[idx];
+    },
+    useMemo(factory, deps) {
+      if (!activeHookState) return react.useMemo(factory, deps);
+      const st = activeHookState;
+      const idx = st.cursor++;
+      const prev = st.hooks[idx];
+      if (!prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, i) => !Object.is(d, prev.deps[i]))) {
+        const value = factory();
+        st.hooks[idx] = { value, deps };
+        return value;
+      }
+      return prev.value;
+    },
+    useCallback(fn, deps) {
+      return hooks.useMemo(() => fn, deps);
+    },
+    useEffect(effect, deps) {
+      if (!activeHookState) return react.useEffect(effect, deps);
+      const st = activeHookState;
+      const idx = st.cursor++;
+      const prev = st.hooks[idx];
+      const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, i) => !Object.is(d, prev.deps[i]));
+      if (changed) {
+        st.pendingEffects.push(() => {
+          if (prev?.cleanup) prev.cleanup();
+          const cleanup = effect();
+          st.hooks[idx] = { deps, cleanup: typeof cleanup === "function" ? cleanup : null };
+        });
+      }
+    },
+  };
+
+  function recordNode(type, props) {
+    if (props && typeof props["data-testid"] === "string") {
+      recordedElements.set(props["data-testid"], { type, props });
+    }
+  }
+
+  globalThis.__MDS_AI_TEST_HOST__ = {
+    react,
+    hooks,
+    jsxRuntime: {
+      Fragment: reactJsxRuntime.Fragment,
+      jsx(type, props, key) {
+        recordNode(type, props);
+        return reactJsxRuntime.jsx(type, props, key);
+      },
+      jsxs(type, props, key) {
+        recordNode(type, props);
+        return reactJsxRuntime.jsxs(type, props, key);
+      },
+    },
+    invoke(command, args) {
+      invokeCalls.push({ command, args });
+      return invokeHandler(command, args);
+    },
+    listen() {
+      return Promise.resolve(() => {});
+    },
+  };
+
+  const entrySource = `
+    export * from "./ai";
+    export * from "./aiHost";
+    export { derive } from "./status";
+    export { forceLanguage, t, hasCJK } from "./i18n";
+    export { referenceAIFixture, referenceStatus } from "./reference";
+    export { Sidebar } from "./shell/Sidebar";
+    export { StatusBar } from "./shell/StatusBar";
+    export { AIControlPage } from "./pages/AIControlPage";
+  `;
+
+  const result = await esbuild.build({
+    stdin: { contents: entrySource, resolveDir: WEB_SRC, loader: "tsx" },
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "node",
+    jsx: "automatic",
+    plugins: [
+      {
+        name: "mds-ai-test-stubs",
+        setup(build) {
+          build.onResolve({ filter: /^react$/ }, () => ({ path: "react", namespace: "mds-stub" }));
+          build.onResolve({ filter: /^react\/jsx-runtime$/ }, () => ({ path: "jsx-runtime", namespace: "mds-stub" }));
+          build.onResolve({ filter: /^@tauri-apps\/api\/core$/ }, () => ({ path: "tauri-core", namespace: "mds-stub" }));
+          build.onResolve({ filter: /^@tauri-apps\/api\/event$/ }, () => ({ path: "tauri-event", namespace: "mds-stub" }));
+          build.onResolve({ filter: /\.css$/ }, (args) => ({ path: args.path, namespace: "mds-empty" }));
+          build.onResolve({ filter: /\.(png|svg|jpg|webp)$/ }, (args) => ({ path: args.path, namespace: "mds-asset" }));
+          build.onResolve({ filter: /\/symbols\/Symbol(\.tsx)?$/ }, () => ({ path: "symbol", namespace: "mds-stub" }));
+
+          build.onLoad({ filter: /.*/, namespace: "mds-empty" }, () => ({ contents: "", loader: "js" }));
+          build.onLoad({ filter: /.*/, namespace: "mds-asset" }, () => ({ contents: 'export default "";', loader: "js" }));
+          build.onLoad({ filter: /^react$/, namespace: "mds-stub" }, () => ({
+            contents: `
+              const H = globalThis.__MDS_AI_TEST_HOST__.hooks;
+              export default globalThis.__MDS_AI_TEST_HOST__.react;
+              export const createContext = H.createContext;
+              export const useContext = H.useContext;
+              export const useState = H.useState;
+              export const useEffect = H.useEffect;
+              export const useRef = H.useRef;
+              export const useMemo = H.useMemo;
+              export const useCallback = H.useCallback;
+            `,
+            loader: "js",
+          }));
+          build.onLoad({ filter: /^jsx-runtime$/, namespace: "mds-stub" }, () => ({
+            contents: `
+              export const Fragment = globalThis.__MDS_AI_TEST_HOST__.jsxRuntime.Fragment;
+              export const jsx = globalThis.__MDS_AI_TEST_HOST__.jsxRuntime.jsx;
+              export const jsxs = globalThis.__MDS_AI_TEST_HOST__.jsxRuntime.jsxs;
+            `,
+            loader: "js",
+          }));
+          build.onLoad({ filter: /^tauri-core$/, namespace: "mds-stub" }, () => ({
+            contents: `export const invoke = (...a) => globalThis.__MDS_AI_TEST_HOST__.invoke(...a);`,
+            loader: "js",
+          }));
+          build.onLoad({ filter: /^tauri-event$/, namespace: "mds-stub" }, () => ({
+            contents: `export const listen = (...a) => globalThis.__MDS_AI_TEST_HOST__.listen(...a);`,
+            loader: "js",
+          }));
+          build.onLoad({ filter: /^symbol$/, namespace: "mds-stub" }, () => ({
+            contents: `
+              import { jsx } from "react/jsx-runtime";
+              export function Symbol({ name }) { return jsx("span", { "data-symbol": name }); }
+            `,
+            loader: "js",
+          }));
+        },
+      },
+    ],
+  });
+
+  const code = result.outputFiles[0].text;
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`);
+
+  function render(Component, props, lang = "zh") {
+    mod.forceLanguage(lang);
+    recordedElements = new Map();
+    const html = reactDomServer.renderToStaticMarkup(react.createElement(Component, props));
+    return { html, byTestId: recordedElements };
+  }
+
+  function mount(Component, initialProps, lang = "zh") {
+    const state = { hooks: [], cursor: 0, dirty: false, pendingEffects: [] };
+    let currentProps = initialProps;
+    let lastHtml = "";
+    let lastByTestId = new Map();
+
+    function flush() {
+      mod.forceLanguage(lang);
+      for (let pass = 0; pass < 8; pass += 1) {
+        state.cursor = 0;
+        state.dirty = false;
+        state.pendingEffects = [];
+        recordedElements = new Map();
+        activeHookState = state;
+        let tree;
+        try {
+          tree = Component(currentProps);
+        } finally {
+          activeHookState = null;
+        }
+        lastHtml = reactDomServer.renderToStaticMarkup(tree);
+        lastByTestId = recordedElements;
+        const effects = state.pendingEffects;
+        state.pendingEffects = [];
+        for (const fn of effects) fn();
+        if (!state.dirty) break;
+      }
+      return { html: lastHtml, byTestId: lastByTestId };
+    }
+
+    flush();
+
+    return {
+      get html() { return lastHtml; },
+      get byTestId() { return lastByTestId; },
+      rerender(nextProps = currentProps) {
+        currentProps = nextProps;
+        return flush();
+      },
+      async act(fn) {
+        await fn();
+        for (let round = 0; round < 3; round += 1) {
+          await Promise.resolve();
+          await Promise.resolve();
+          flush();
+        }
+        return { html: lastHtml, byTestId: lastByTestId };
+      },
+      unmount() {
+        for (const h of state.hooks) {
+          if (h && typeof h.cleanup === "function") h.cleanup();
+        }
+      },
+    };
+  }
+
+  function setInvokeHandler(fn) {
+    invokeHandler = fn;
+  }
+
+  return { mod, render, mount, invokeCalls, setInvokeHandler };
+}
+
+// ============================================================================
+// ① 静态结构与安全边界守卫（无 node_modules 也可运行）
+// ============================================================================
+
+test("静态守卫：ai.ts 与 ai.rs 的全部 12 条固定命令及参数键逐字一致，无通用透传或危险 HTML/eval", () => {
+  const aiRs = readFileSync(path.join(RUST_SRC, "ai.rs"), "utf8");
+  const libRs = readFileSync(path.join(RUST_SRC, "lib.rs"), "utf8");
+  const aiTs = readFileSync(path.join(WEB_SRC, "ai.ts"), "utf8");
+  const aiHostTsx = readFileSync(path.join(WEB_SRC, "aiHost.tsx"), "utf8");
+  const pageTsx = readFileSync(path.join(WEB_SRC, "pages", "AIControlPage.tsx"), "utf8");
+  const statusBarTsx = readFileSync(path.join(WEB_SRC, "shell", "StatusBar.tsx"), "utf8");
+  const sidebarTsx = readFileSync(path.join(WEB_SRC, "shell", "Sidebar.tsx"), "utf8");
+
+  const rustCommands = parseAsyncAICommands(aiRs);
+  assert.equal(rustCommands.size, 12, "app/src-tauri/src/ai.rs 必须恰好导出 12 条固定命令");
+
+  for (const [cmd, expectedKeys] of rustCommands.entries()) {
+    assert.ok(libRs.includes(`ai::${cmd}`), `lib.rs 未注册 ai::${cmd}`);
+    assert.ok(aiTs.includes(`"${cmd}"`), `ai.ts 缺少固定命令 ${cmd}`);
+    for (const key of expectedKeys) {
+      assert.ok(aiTs.includes(key), `ai.ts 缺少命令 ${cmd} 的参数键 ${key}`);
+    }
+  }
+
+  // 禁止危险渲染、代码执行与越权方法
+  for (const [name, src] of [
+    ["ai.ts", aiTs],
+    ["aiHost.tsx", aiHostTsx],
+    ["AIControlPage.tsx", pageTsx],
+    ["StatusBar.tsx", statusBarTsx],
+  ]) {
+    assert.doesNotMatch(src, /dangerouslySetInnerHTML|innerHTML|\beval\s*\(|new Function/, `${name} 不得使用危险 HTML/eval`);
+    assert.doesNotMatch(src, /ds_core_ai_call|estop_reset|policy_set/, `${name} 不得包含通用透传或禁止方法`);
+  }
+
+  // 校验 AIControlPage / StatusBar / Sidebar 中所有 Symbol 均在 symbols.json 清单内
+  const manifest = JSON.parse(readFileSync(path.join(WEB_SRC, "assets", "symbols", "symbols.json"), "utf8"));
+  for (const [label, src] of [
+    ["AIControlPage.tsx", pageTsx],
+    ["StatusBar.tsx", statusBarTsx],
+    ["Sidebar.tsx", sidebarTsx],
+  ]) {
+    for (const m of src.matchAll(/<Symbol\s+([^>]+)\/>/g)) {
+      const attrs = m[1];
+      const nameMatch = attrs.match(/name="([^"]+)"/);
+      const ternaryMatch = attrs.match(/name=\{[^?]+\?\s*"([^"]+)"\s*:\s*"([^"]+)"\}/);
+      const names = nameMatch ? [nameMatch[1]] : ternaryMatch ? [ternaryMatch[1], ternaryMatch[2]] : [];
+      const sizeMatch = attrs.match(/size=\{(\d+)\}/);
+      const weightMatch = attrs.match(/weight="([^"]+)"/);
+      const size = sizeMatch ? sizeMatch[1] : null;
+      const weight = weightMatch ? weightMatch[1] : "regular";
+      for (const n of names) {
+        const key = `${n}@${size}-${weight}`;
+        assert.ok(manifest[key], `${label} 使用的符号 ${key} 缺失于 symbols.json`);
+      }
+    }
+  }
+  // 校验 StatusBadge 与 deriveAIBadge 使用的 11pt medium 符号
+  for (const name of ["cpu", "pause", "timer", "lock.shield", "xmark.circle", "checkmark.circle.fill", "info.circle", "exclamationmark.triangle.fill", "network"]) {
+    assert.ok(manifest[`${name}@11-medium`], `11pt 徽章符号 ${name}@11-medium 缺失于 symbols.json`);
+  }
+  assert.ok(manifest["cpu@14-regular"], "侧栏导航符号 cpu@14-regular 缺失于 symbols.json");
+});
+
+// ============================================================================
+// ② 完整前端行为与渲染测试（esbuild + React SSR）
+// ============================================================================
+
+if (HAS_NODE_MODULES) {
+  test("AI Phase 3 前端完整行为、安全门、异常态与双语测试", async (t) => {
+    const { mod, render, mount, invokeCalls, setInvokeHandler } = await loadAIHarness();
+
+    await t.test("1. 全部 12 条 aiClient 命令入参与 Rust 契约逐字对齐，且畸形/空响应 fail-closed", async () => {
+      invokeCalls.length = 0;
+      setInvokeHandler(async (cmd) => {
+        if (cmd === "ai_audit_page") return { ok: true, data: { records: [], nextBefore: null } };
+        if (cmd === "ai_audit_export") return { ok: true, data: { jsonl: "", nextBefore: null } };
+        if (cmd.startsWith("ai_cli_")) return { ok: true, data: makeCLIHealth() };
+        return { ok: true, data: makeSnapshot() };
+      });
+
+      assert.equal((await mod.aiClient.snapshot()).ok, true);
+      assert.equal((await mod.aiClient.policyUpdate({ level: "simOnly" })).ok, true);
+      assert.equal((await mod.aiClient.listen()).ok, true);
+      assert.equal((await mod.aiClient.decide("req-1", true)).ok, true);
+      assert.equal((await mod.aiClient.pause()).ok, true);
+      assert.equal((await mod.aiClient.resume()).ok, true);
+      assert.equal((await mod.aiClient.cutoff()).ok, true);
+      assert.equal((await mod.aiClient.auditPage(101, 50)).ok, true);
+      assert.equal((await mod.aiClient.auditExport(101, 20)).ok, true);
+      assert.equal((await mod.aiClient.cliHealth()).ok, true);
+      assert.equal((await mod.aiClient.cliInstall()).ok, true);
+      assert.equal((await mod.aiClient.cliUninstall()).ok, true);
+
+      assert.deepEqual(
+        invokeCalls.map((c) => c.command),
+        [
+          "ai_snapshot", "ai_policy_update", "ai_listen", "ai_decide",
+          "ai_pause", "ai_resume", "ai_cutoff",
+          "ai_audit_page", "ai_audit_export",
+          "ai_cli_health", "ai_cli_install", "ai_cli_uninstall",
+        ],
+      );
+      assert.deepEqual(invokeCalls[1].args, { policy: { level: "simOnly" } });
+      assert.deepEqual(invokeCalls[3].args, { requestId: "req-1", approve: true });
+      assert.deepEqual(invokeCalls[7].args, { before: 101, limit: 50 });
+      assert.deepEqual(invokeCalls[8].args, { before: 101, limit: 20 });
+
+      // 畸形/空结果/异常抛出必须 fail-closed
+      for (const bad of [null, undefined, {}, { ok: true, data: null }, { ok: true, data: { policy: "bad" } }]) {
+        setInvokeHandler(async () => bad);
+        const res = await mod.aiClient.snapshot();
+        assert.equal(res.ok, false);
+        assert.equal(res.error.code, "INVALID_RESPONSE");
+      }
+      setInvokeHandler(async () => { throw new Error("bridge offline"); });
+      const errRes = await mod.aiClient.snapshot();
+      assert.equal(errRes.ok, false);
+      assert.equal(errRes.error.code, "IPC_ERROR");
+    });
+
+    await t.test("2. buildPolicyInput 与 classifyPolicyChange：不传只读摘要或 null，真机与高危维护永为 false", () => {
+      const offPayload = mod.buildPolicyInput({ level: "off", guardrails: makeGuardrails() });
+      assert.deepEqual(offPayload, { level: "off" });
+
+      const stdReadOnly = mod.buildPolicyInput({ level: "readOnly", guardrails: mod.presetGuardrails("readOnly") });
+      assert.deepEqual(stdReadOnly, { level: "readOnly" });
+
+      const customPayload = mod.buildPolicyInput({
+        level: "simOnly",
+        guardrails: makeGuardrails({
+          allowRealRobot: true,
+          allowRestartRobotCode: true,
+          allowRebootRoboRIO: true,
+          allowedModes: ["teleop", "practice"],
+          nt4WritePrefixAllowlist: [" /Tuning/ ", "/SmartDashboard/", "/Tuning/"],
+        }),
+      });
+      assert.equal("levelSummary" in customPayload, false);
+      assert.equal("allows" in customPayload, false);
+      assert.equal(customPayload.guardrails.allowRealRobot, false);
+      assert.equal(customPayload.guardrails.allowRestartRobotCode, false);
+      assert.equal(customPayload.guardrails.allowRebootRoboRIO, false);
+      assert.deepEqual(customPayload.guardrails.allowedModes, ["teleop"]);
+      assert.deepEqual(customPayload.guardrails.nt4WritePrefixAllowlist, ["/SmartDashboard/", "/Tuning/"]);
+
+      // 放宽/收紧分类
+      const simSnap = makeSnapshot({ policy: { level: "simOnly", guardrails: makeGuardrails({ maxStickMagnitude: 0.5, nt4WritePrefixAllowlist: ["/Tuning/"] }) } });
+      const tightenMag = mod.classifyPolicyChange(simSnap.policy, { level: "simOnly", guardrails: makeGuardrails({ maxStickMagnitude: 0.25, nt4WritePrefixAllowlist: ["/Tuning/"] }) });
+      assert.equal(tightenMag.isTightening, true);
+      assert.equal(tightenMag.isRelaxation, false);
+
+      const relaxClearPrefix = mod.classifyPolicyChange(simSnap.policy, { level: "simOnly", guardrails: makeGuardrails({ maxStickMagnitude: 0.5, nt4WritePrefixAllowlist: [] }) });
+      assert.equal(relaxClearPrefix.isRelaxation, true);
+
+      const standardRevoke = mod.classifyPolicyChange(simSnap.policy, { level: "readOnly", guardrails: mod.presetGuardrails("readOnly") });
+      assert.equal(standardRevoke.isStandardRevoke, true);
+      assert.equal(standardRevoke.isRelaxation, false);
+
+      const idleRestore = mod.classifyPolicyChange(simSnap.policy, { level: "simOnly", guardrails: simSnap.policy.guardrails }, "readOnly");
+      assert.equal(idleRestore.changed, true);
+      assert.equal(idleRestore.isRelaxation, true);
+    });
+
+    await t.test("3. 权限配置与显式提交：真机档位/勾选框硬禁用，本地编辑不自动下发，点击应用才发 ai_policy_update", async () => {
+      invokeCalls.length = 0;
+      const initial = makeSnapshot({ policy: { level: "off", guardrails: mod.presetGuardrails("off") }, listening: false });
+      const updated = makeSnapshot({ policy: { level: "simOnly", guardrails: mod.presetGuardrails("simOnly") }, listening: false });
+      const listeningSnap = makeSnapshot({ policy: { level: "simOnly", guardrails: mod.presetGuardrails("simOnly") }, listening: true });
+
+      setInvokeHandler(async (cmd) => {
+        if (cmd === "ai_policy_update") return { ok: true, data: updated };
+        if (cmd === "ai_listen") return { ok: true, data: listeningSnap };
+        if (cmd === "ai_audit_page") return { ok: true, data: { records: [], nextBefore: null } };
+        if (cmd === "ai_cli_health") return { ok: true, data: makeCLIHealth({ listening: false, tokenReady: false }) };
+        return { ok: true, data: initial };
+      });
+
+      let currentSnap = initial;
+      const makeHost = () => ({
+        snapshot: currentSnap,
+        loading: false,
+        stale: false,
+        staleSeconds: 0,
+        lastUpdatedAt: Date.now(),
+        loadError: null,
+        actionError: null,
+        busy: false,
+        refresh: async () => undefined,
+        applySnapshotResult: () => true,
+        runSnapshotAction: async (action) => {
+          const res = await action();
+          if (res.ok) currentSnap = res.data;
+          return res;
+        },
+        clearActionError: () => undefined,
+      });
+
+      const status = makeStatus();
+      const page = mount(mod.AIControlPage, { status, derived: mod.derive(status), hostOverride: makeHost() }, "zh");
+
+      // 真机档位与高危勾选必须禁用
+      assert.equal(page.byTestId.get("ai-level-benchTuning")?.props.disabled, true);
+      assert.equal(page.byTestId.get("ai-level-fullAccess")?.props.disabled, true);
+      assert.equal(page.byTestId.get("ai-guard-allow-real-robot")?.props.disabled, true);
+      assert.equal(page.byTestId.get("ai-guard-restart-code")?.props.disabled, true);
+      assert.equal(page.byTestId.get("ai-guard-reboot-rio")?.props.disabled, true);
+      assert.equal(page.byTestId.get("ai-guard-mode-practice")?.props.disabled, true);
+      // Off 态不能启动监听
+      assert.equal(page.byTestId.get("ai-listen")?.props.disabled, true);
+
+      // 仅点击档位卡片只修改草稿，绝不自动发 ai_policy_update
+      await page.act(() => {
+        page.byTestId.get("ai-level-simOnly").props.onClick();
+      });
+      assert.equal(invokeCalls.filter((c) => c.command === "ai_policy_update").length, 0, "点击档位不得静默自动提交策略");
+
+      // 显式点击「应用权限策略」才触发 ai_policy_update
+      await page.act(async () => {
+        await page.byTestId.get("ai-apply-policy").props.onClick();
+      });
+      const policyCall = invokeCalls.find((c) => c.command === "ai_policy_update");
+      assert.ok(policyCall, "点击应用策略后应调用 ai_policy_update");
+      assert.equal(policyCall.args.policy.level, "simOnly");
+      assert.equal(policyCall.args.policy.guardrails.allowRealRobot, false);
+
+      // 切到已应用但未监听快照后，显式点击「启动本机监听」
+      page.rerender({ status, derived: mod.derive(status), hostOverride: makeHost() });
+      assert.equal(page.byTestId.get("ai-listen")?.props.disabled, false);
+      await page.act(async () => {
+        await page.byTestId.get("ai-listen").props.onClick();
+      });
+      assert.ok(invokeCalls.some((c) => c.command === "ai_listen"));
+      page.unmount();
+    });
+
+    await t.test("4. 审批队列：展示不可信文本、单次批准/拒绝/切断，且过期或快照过期/暂停/安全门异常时禁用批准", async () => {
+      invokeCalls.length = 0;
+      setInvokeHandler(async (cmd) => ({ ok: true, data: makeSnapshot() }));
+      const maliciousSession = "cli-<img src=x onerror=alert(1)>\u202Eevil";
+      const snap = makeSnapshot({
+        policy: { level: "askBeforeAct", guardrails: mod.presetGuardrails("askBeforeAct") },
+        pending: [
+          {
+            id: "req-live-1",
+            request: {
+              session: maliciousSession,
+              method: "enable",
+              target: "127.0.0.1",
+              params: { mode: "teleop", duration: 5, note: "<script>alert(1)</script>\u001B[31m" },
+              leaseId: null,
+            },
+            secondsRemaining: 18.5,
+            untrusted: true,
+          },
+          {
+            id: "req-expired-2",
+            request: { session: "s-2", method: "nt.set", target: "127.0.0.1", params: { topic: "/Tuning/kP" }, leaseId: 4 },
+            secondsRemaining: 0,
+            untrusted: true,
+          },
+        ],
+      });
+
+      const runCalls = [];
+      const baseHost = {
+        snapshot: snap,
+        loading: false,
+        stale: false,
+        staleSeconds: 0,
+        lastUpdatedAt: Date.now(),
+        loadError: null,
+        actionError: null,
+        busy: false,
+        refresh: async () => undefined,
+        applySnapshotResult: () => true,
+        runSnapshotAction: async (action) => {
+          const res = await action();
+          runCalls.push(res);
+          return res;
+        },
+        clearActionError: () => undefined,
+      };
+      const status = makeStatus();
+      const view = render(mod.AIControlPage, {
+        status, derived: mod.derive(status), hostOverride: baseHost, fixtures: { auditPage: { records: [], nextBefore: null }, cliHealth: makeCLIHealth() },
+      }, "zh");
+
+      // 不可信文本已转义，绝不出现未转义 script/img 标签或原始 BiDi/ESC 控制字符
+      assert.equal(view.html.includes("<script>"), false);
+      assert.equal(view.html.includes("<img src=x"), false);
+      assert.equal(view.html.includes("\u202E"), false);
+      assert.equal(view.html.includes("\u001B"), false);
+      assert.ok(view.html.includes("\\u202E"));
+      assert.match(view.html, /\\u001[bB]/);
+
+      // 第一条有效审批可批准，第二条已过期必须禁用批准但允许拒绝/切断
+      assert.equal(view.byTestId.get("ai-approve-0")?.props.disabled, false);
+      assert.equal(view.byTestId.get("ai-approve-1")?.props.disabled, true);
+      assert.equal(view.byTestId.get("ai-reject-1")?.props.disabled, false);
+
+      await view.byTestId.get("ai-approve-0").props.onClick();
+      await view.byTestId.get("ai-reject-0").props.onClick();
+      await view.byTestId.get("ai-approval-cutoff-0").props.onClick();
+      assert.deepEqual(
+        invokeCalls.map((c) => [c.command, c.args]),
+        [
+          ["ai_decide", { requestId: "req-live-1", approve: true }],
+          ["ai_decide", { requestId: "req-live-1", approve: false }],
+          ["ai_cutoff", undefined],
+        ],
+      );
+
+      // 快照过期、暂停、实体接管或安全门不就绪时，第一条审批也必须禁用批准，紧急切断保持可用
+      for (const badPatch of [
+        { stale: true, staleSeconds: 9 },
+        { snapshot: { ...snap, paused: true } },
+        { snapshot: { ...snap, arbitration: "physical" } },
+        { snapshot: { ...snap, safety: { ...snap.safety, globalStopReady: false } } },
+        { snapshot: { ...snap, safety: { ...snap.safety, loopback: false } } },
+      ]) {
+        const blocked = render(mod.AIControlPage, {
+          status,
+          derived: mod.derive(status),
+          hostOverride: { ...baseHost, ...badPatch },
+          fixtures: { auditPage: { records: [], nextBefore: null }, cliHealth: makeCLIHealth() },
+        }, "zh");
+        assert.equal(blocked.byTestId.get("ai-approve-0")?.props.disabled, true);
+        assert.equal(blocked.byTestId.get("ai-cutoff")?.props.disabled, false);
+      }
+    });
+
+    await t.test("5. 虚拟输入原始/限幅/实发对照、实体输入仲裁、NT4 写入历史与暂停/恢复/切断", async () => {
+      invokeCalls.length = 0;
+      setInvokeHandler(async () => ({ ok: true, data: makeSnapshot() }));
+      const snap = makeSnapshot({
+        paused: true,
+        owner: "s-1",
+        lastStop: "human_intervention",
+        arbitration: "physical",
+        lease: {
+          configuredLevel: "simOnly",
+          effectiveLevel: "simOnly",
+          idleDowngraded: false,
+          breakerRejectionsInWindow: 6,
+          breakerCoolingSecondsRemaining: 14.2,
+          activeLease: { id: 9, mode: "teleop", target: "127.0.0.1", startedAt: 10, renewalDeadline: 11, hardStopAt: 15, requestedDuration: 5 },
+          leaseSecondsRemaining: 0.6,
+          hardStopSecondsRemaining: 3.1,
+        },
+        sessions: [
+          { id: "s-1", client: { untrusted: true, source: "log.metadata", truncated: true, originalByteCount: 200, text: "agent\u202E" } },
+        ],
+        inputHistory: [
+          {
+            id: 1, slot: 0, session: "s-1",
+            requested: { axes: [0.95], buttons: "5", povs: [90] },
+            applied: { axes: [0.5], buttons: "5", povs: [90] },
+            sent: { axes: [0.496], buttons: "5", povs: [90] },
+          },
+          {
+            id: 2, slot: 1, session: "s-1",
+            requested: { axes: [0.2], buttons: "0", povs: [-1] },
+            applied: { axes: [0.2], buttons: "0", povs: [-1] },
+            sent: null,
+          },
+        ],
+        ntWrites: [
+          {
+            topic: { untrusted: true, source: "nt4.topic", truncated: false, originalByteCount: 10, text: "/Tuning/kP" },
+            session: "s-1",
+            untrusted: true,
+            before: null,
+            after: { type: "double", value: 0.42 },
+          },
+          {
+            topic: { untrusted: true, source: "nt4.topic", truncated: false, originalByteCount: 12, text: "/Tuning/note" },
+            session: "s-1",
+            untrusted: true,
+            before: { type: "string", value: { untrusted: true, source: "nt4.string", truncated: false, originalByteCount: 3, text: "old" } },
+            after: { type: "string", value: { untrusted: true, source: "nt4.string", truncated: false, originalByteCount: 9, text: "<b>new</b>" } },
+          },
+        ],
+      });
+      const host = {
+        snapshot: snap, loading: false, stale: false, staleSeconds: 0, lastUpdatedAt: Date.now(),
+        loadError: null, actionError: null, busy: false,
+        refresh: async () => undefined, applySnapshotResult: () => true,
+        runSnapshotAction: async (action) => action(), clearActionError: () => undefined,
+      };
+      const status = makeStatus();
+      const view = render(mod.AIControlPage, {
+        status, derived: mod.derive(status), hostOverride: host, fixtures: { auditPage: { records: [], nextBefore: null }, cliHealth: makeCLIHealth() },
+      }, "zh");
+
+      assert.ok(view.html.includes("实体手柄接管中（人工优先）"));
+      assert.ok(view.html.includes("已限幅"));
+      assert.ok(view.html.includes("未观测到发送"));
+      assert.ok(view.html.includes("A0:0.95"));
+      assert.ok(view.html.includes("A0:0.50"));
+      assert.ok(view.html.includes("A0:0.50") && view.html.includes("#1,#3"));
+      assert.ok(view.html.includes("/Tuning/kP") && view.html.includes("未知") && view.html.includes("double: 0.42"));
+      assert.equal(view.html.includes("<b>new</b>"), false);
+      assert.ok(view.html.includes("重试风暴熔断冷却中"));
+      // 实体接管中禁止恢复，但暂停与紧急切断可用
+      assert.equal(view.byTestId.get("ai-resume")?.props.disabled, true);
+      await view.byTestId.get("ai-pause").props.onClick();
+      await view.byTestId.get("ai-cutoff").props.onClick();
+      assert.deepEqual(invokeCalls.map((c) => c.command), ["ai_pause", "ai_cutoff"]);
+
+      // 解除实体接管且无阻塞时允许显式恢复
+      invokeCalls.length = 0;
+      const resumable = render(mod.AIControlPage, {
+        status, derived: mod.derive(status),
+        hostOverride: { ...host, snapshot: { ...snap, arbitration: "neutral" } },
+        fixtures: { auditPage: { records: [], nextBefore: null }, cliHealth: makeCLIHealth() },
+      }, "zh");
+      assert.equal(resumable.byTestId.get("ai-resume")?.props.disabled, false);
+      await resumable.byTestId.get("ai-resume").props.onClick();
+      assert.deepEqual(invokeCalls.map((c) => c.command), ["ai_resume"]);
+    });
+
+    await t.test("6. 审计分页、JSONL 导出与 CLI 健康检查 / 安装 / 卸载及异常状态回退", async () => {
+      invokeCalls.length = 0;
+      setInvokeHandler(async (cmd, args) => {
+        if (cmd === "ai_audit_page") {
+          if (args?.before === 100) {
+            return {
+              ok: true,
+              data: {
+                nextBefore: null,
+                records: [{ seq: 99, time: 1797240000, session: "s-1", action: "mode.set", params: { mode: "teleop" }, decision: "allowed" }],
+              },
+            };
+          }
+          return {
+            ok: true,
+            data: {
+              nextBefore: 100,
+              records: [{ seq: 100, time: 1797240001, session: "s-1", action: "enable", params: { duration: 5 }, decision: "denied", errorCode: "DENIED_BY_POLICY", reason: "simulation_only" }],
+            },
+          };
+        }
+        if (cmd === "ai_audit_export") {
+          return { ok: true, data: { jsonl: '{"seq":100,"action":"enable"}\n', nextBefore: 100 } };
+        }
+        if (cmd === "ai_cli_health") {
+          return { ok: true, data: makeCLIHealth({ installed: false, onPath: false, shadowed: true, healthy: false }) };
+        }
+        if (cmd === "ai_cli_install") {
+          return { ok: true, data: makeCLIHealth({ installed: true, onPath: false, shadowed: false, healthy: false }) };
+        }
+        if (cmd === "ai_cli_uninstall") {
+          return { ok: true, data: makeCLIHealth({ installed: false, onPath: true, shadowed: false, healthy: false }) };
+        }
+        return { ok: true, data: makeSnapshot() };
+      });
+
+      const host = {
+        snapshot: makeSnapshot(), loading: false, stale: false, staleSeconds: 0, lastUpdatedAt: Date.now(),
+        loadError: null, actionError: null, busy: false,
+        refresh: async () => undefined, applySnapshotResult: () => true,
+        runSnapshotAction: async (action) => action(), clearActionError: () => undefined,
+      };
+      const status = makeStatus();
+      const page = mount(mod.AIControlPage, { status, derived: mod.derive(status), hostOverride: host }, "zh");
+      // 等待首屏 mount effect 完成
+      await page.act(async () => undefined);
+      assert.ok(page.html.includes("#100"));
+      assert.ok(page.byTestId.has("ai-cli-path-hint"));
+      assert.ok(page.byTestId.has("ai-cli-shadowed-hint"));
+      assert.equal(page.byTestId.get("ai-cli-install")?.props.disabled, false);
+      assert.equal(page.byTestId.get("ai-cli-uninstall")?.props.disabled, true);
+
+      // 导出当前页 JSONL
+      await page.act(async () => {
+        await page.byTestId.get("ai-audit-export").props.onClick();
+      });
+      assert.ok(page.byTestId.has("ai-audit-export-result"));
+      assert.ok(invokeCalls.some((c) => c.command === "ai_audit_export"));
+
+      // 翻到下一页（before: 100）
+      await page.act(async () => {
+        page.byTestId.get("ai-audit-next").props.onClick();
+      });
+      assert.ok(invokeCalls.some((c) => c.command === "ai_audit_page" && c.args?.before === 100));
+      assert.ok(page.html.includes("#99"));
+      assert.equal(page.byTestId.get("ai-audit-next")?.props.disabled, true);
+      assert.equal(page.byTestId.get("ai-audit-prev")?.props.disabled, false);
+
+      // CLI 安装与卸载
+      await page.act(async () => {
+        await page.byTestId.get("ai-cli-install").props.onClick();
+      });
+      assert.equal(page.byTestId.get("ai-cli-uninstall")?.props.disabled, false);
+      await page.act(async () => {
+        await page.byTestId.get("ai-cli-uninstall").props.onClick();
+      });
+      assert.ok(invokeCalls.some((c) => c.command === "ai_cli_install"));
+      assert.ok(invokeCalls.some((c) => c.command === "ai_cli_uninstall"));
+      page.unmount();
+
+      // CLI 二进制缺失与 unsafe_cli_path 异常回退展示（#276 兼容）
+      const missingCli = render(mod.AIControlPage, {
+        status, derived: mod.derive(status), hostOverride: host,
+        fixtures: { auditPage: { records: [], nextBefore: null }, cliHealth: makeCLIHealth({ binaryAvailable: false, installed: false, healthy: false }) },
+      }, "zh");
+      assert.equal(missingCli.byTestId.get("ai-cli-install")?.props.disabled, true);
+      assert.ok(missingCli.byTestId.has("ai-cli-missing-hint"));
+
+      const unsafeCli = render(mod.AIControlPage, {
+        status, derived: mod.derive(status), hostOverride: host,
+        fixtures: { auditPage: { records: [], nextBefore: null }, cliError: { code: "DENIED_BY_POLICY", reason: "unsafe_cli_path" } },
+      }, "zh");
+      assert.ok(unsafeCli.byTestId.has("ai-cli-error"));
+      assert.ok(unsafeCli.byTestId.has("ai-cli-fallback-diagnostics"));
+    });
+
+    await t.test("7. 跨页常驻 AI 状态徽章、Sidebar 导航与中英双语零中文泄漏", () => {
+      const status = makeStatus();
+      const derived = mod.derive(status);
+      const navigated = [];
+
+      const cases = [
+        { name: "loadError", host: { snapshot: null, loading: false, stale: false, loadError: { code: "DENIED_BY_POLICY", reason: "desktop_window_required" } }, zh: "AI 异常", en: "AI Error" },
+        { name: "stale", host: { snapshot: makeSnapshot(), loading: false, stale: true, loadError: null }, zh: "AI 快照过期", en: "AI Stale" },
+        { name: "approval", host: { snapshot: makeSnapshot({ pending: [{ id: "p1", request: { session: "s1", method: "enable", target: "127.0.0.1", params: {}, leaseId: null }, secondsRemaining: 10, untrusted: true }] }), loading: false, stale: false, loadError: null }, zh: "AI 待审批 · 1", en: "AI Approval · 1" },
+        { name: "controlling", host: { snapshot: makeSnapshot({ owner: "s1", safety: { ...makeSnapshot().safety, enabled: true }, lease: { ...makeSnapshot().lease, hardStopSecondsRemaining: 4.2 } }), loading: false, stale: false, loadError: null }, zh: "AI 控车中 · 4.2s", en: "AI Controlling · 4.2s" },
+        { name: "paused", host: { snapshot: makeSnapshot({ paused: true }), loading: false, stale: false, loadError: null }, zh: "AI 已暂停", en: "AI Paused" },
+        { name: "connected", host: { snapshot: makeSnapshot({ sessions: [{ id: "s1", client: { untrusted: true, source: "log.metadata", truncated: false, originalByteCount: 3, text: "cli" } }] }), loading: false, stale: false, loadError: null }, zh: "AI 已接入 · 1", en: "AI Connected · 1" },
+        { name: "off", host: { snapshot: makeSnapshot({ policy: { level: "off", guardrails: mod.presetGuardrails("off") }, listening: false }), loading: false, stale: false, loadError: null }, zh: "AI 已关闭", en: "AI Off" },
+      ];
+
+      for (const item of cases) {
+        mod.forceLanguage("zh");
+        const barZh = render(mod.StatusBar, { status, derived: mod.derive(status), onNavigate: (p) => navigated.push(p), ai: item.host }, "zh");
+        assert.ok(barZh.html.includes(item.zh), `中文状态栏应显示 ${item.zh}`);
+        barZh.byTestId.get("status-ai-badge").props.onClick();
+
+        mod.forceLanguage("en");
+        const barEn = render(mod.StatusBar, { status, derived: mod.derive(status), onNavigate: () => {}, ai: item.host }, "en");
+        assert.ok(barEn.html.includes(item.en), `英文状态栏应显示 ${item.en}`);
+        assert.equal(mod.hasCJK(barEn.html), false, `StatusBar (${item.name}) 英文模式泄漏中文：${barEn.html.match(/[\u2e80-\u9fff\uff00-\uffef]+/g)}`);
+
+        const sideEn = render(mod.Sidebar, { current: "operation", onSelect: () => {}, team: 1234, ai: item.host }, "en");
+        assert.ok(sideEn.byTestId.has("nav-ai"));
+        assert.equal(mod.hasCJK(sideEn.html), false, `Sidebar (${item.name}) 英文模式泄漏中文：${sideEn.html.match(/[\u2e80-\u9fff\uff00-\uffef]+/g)}`);
+      }
+      assert.ok(navigated.length === cases.length && navigated.every((p) => p === "ai"), "点击常驻 AI 徽章应直达 ai 页面");
+
+      // 全量参考夹具状态在英文模式下零中文泄漏
+      mod.forceLanguage("en");
+      const enDerived = mod.derive(status);
+      for (const aiState of ["off", "listening", "controlling", "approval", "physical", "stale", "error"]) {
+        const ref = mod.referenceAIFixture(aiState);
+        const enPage = render(mod.AIControlPage, {
+          status,
+          derived: enDerived,
+          onNavigate: () => {},
+          hostOverride: {
+            snapshot: ref.hostFixture.snapshot,
+            loading: false,
+            stale: Boolean(ref.hostFixture.stale),
+            staleSeconds: ref.hostFixture.stale ? 12 : 0,
+            lastUpdatedAt: Date.now(),
+            loadError: ref.hostFixture.loadError ?? null,
+            actionError: aiState === "error" ? { code: "DENIED_BY_POLICY", reason: "policy_relaxation_requires_disabled" } : null,
+            busy: false,
+            refresh: async () => undefined,
+            applySnapshotResult: () => false,
+            runSnapshotAction: async () => ({ ok: false, error: { code: "UNAVAILABLE", reason: "desktop_unavailable" } }),
+            clearActionError: () => undefined,
+          },
+          fixtures: ref.pageFixtures,
+        }, "en");
+        const leaked = enPage.html.match(/[\u2e80-\u9fff\uff00-\uffef]+/g);
+        assert.equal(mod.hasCJK(enPage.html), false, `AIControlPage (${aiState}) 英文模式泄漏中文：${JSON.stringify(leaked)}`);
+      }
+    });
+
+    await t.test("8. 护栏数值校验、NT4 前缀白名单增删、还原/重置预设与过期快照/加载失败状态", async () => {
+      invokeCalls.length = 0;
+      const snap = makeSnapshot({
+        policy: {
+          level: "simOnly",
+          guardrails: makeGuardrails({ maxEnableDurationSeconds: 15, maxStickMagnitude: 0.25, nt4WritePrefixAllowlist: ["/Tuning/"] }),
+        },
+      });
+      const host = {
+        snapshot: snap, loading: false, stale: false, staleSeconds: 0, lastUpdatedAt: Date.now(),
+        loadError: null, actionError: null, busy: false,
+        refresh: async () => undefined, applySnapshotResult: () => true,
+        runSnapshotAction: async (action) => action(), clearActionError: () => undefined,
+      };
+      const status = makeStatus();
+      const page = mount(mod.AIControlPage, {
+        status, derived: mod.derive(status), hostOverride: host,
+        fixtures: { auditPage: { records: [], nextBefore: null }, cliHealth: makeCLIHealth() },
+      }, "zh");
+
+      // 无修改时「应用权限策略」禁用
+      assert.equal(page.byTestId.get("ai-apply-policy")?.props.disabled, true);
+
+      // 输入越界数值（>3600）阻止提交并给出校验错误
+      await page.act(() => {
+        page.byTestId.get("ai-guard-max-duration").props.onChange({ target: { value: "9999" } });
+      });
+      assert.ok(page.byTestId.has("ai-policy-validation-errors"));
+      assert.equal(page.byTestId.get("ai-apply-policy")?.props.disabled, true);
+
+      // 恢复合法值后可应用，并可增删 NT4 前缀
+      await page.act(() => {
+        page.byTestId.get("ai-guard-max-duration").props.onChange({ target: { value: "30" } });
+      });
+      assert.equal(page.byTestId.has("ai-policy-validation-errors"), false);
+      assert.equal(page.byTestId.get("ai-apply-policy")?.props.disabled, false);
+
+      await page.act(() => {
+        page.byTestId.get("ai-guard-prefix-input").props.onChange({ target: { value: "/SmartDashboard/" } });
+      });
+      await page.act(() => {
+        page.byTestId.get("ai-guard-prefix-add").props.onClick();
+      });
+      assert.ok(page.html.includes("/SmartDashboard/"));
+
+      // 点击还原恢复到生效策略
+      await page.act(() => {
+        page.byTestId.get("ai-revert-policy").props.onClick();
+      });
+      assert.equal(page.html.includes("/SmartDashboard/"), false);
+      assert.equal(page.byTestId.get("ai-apply-policy")?.props.disabled, true);
+
+      // 过期快照下：普通放宽策略禁用应用，但切到标准只读/关闭撤权仍允许提交，且紧急切断常通
+      page.rerender({
+        status,
+        derived: mod.derive(status),
+        hostOverride: { ...host, stale: true, staleSeconds: 10 },
+        fixtures: { auditPage: { records: [], nextBefore: null }, cliHealth: makeCLIHealth() },
+      });
+      assert.ok(page.byTestId.has("ai-stale-banner"));
+      await page.act(() => {
+        page.byTestId.get("ai-guard-max-duration").props.onChange({ target: { value: "60" } });
+      });
+      assert.equal(page.byTestId.get("ai-apply-policy")?.props.disabled, true, "过期快照下禁止放宽策略");
+      await page.act(() => {
+        page.byTestId.get("ai-level-readOnly").props.onClick();
+      });
+      assert.equal(page.byTestId.get("ai-apply-policy")?.props.disabled, false, "过期快照下仍允许向只读撤权");
+      assert.equal(page.byTestId.get("ai-cutoff")?.props.disabled, false, "过期快照下仍允许紧急切断");
+      page.unmount();
+
+      // 加载失败（desktop_window_required）清晰提示且紧急切断仍可用
+      const loadFail = render(mod.AIControlPage, {
+        status,
+        derived: mod.derive(status),
+        hostOverride: {
+          ...host,
+          snapshot: null,
+          loadError: { code: "DENIED_BY_POLICY", reason: "desktop_window_required" },
+        },
+        fixtures: { auditPage: null, cliHealth: null },
+      }, "zh");
+      assert.ok(loadFail.byTestId.has("ai-load-error"));
+      assert.ok(loadFail.html.includes("本地打包主窗口"));
+      assert.equal(loadFail.byTestId.get("ai-cutoff")?.props.disabled, false);
+    });
+  });
+}

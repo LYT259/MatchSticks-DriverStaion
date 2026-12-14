@@ -3,9 +3,11 @@
 import type { CoreStatus } from "./core";
 import { idleStatus } from "./hooks";
 import type { RoomStatus } from "./room";
+import { presetGuardrails, type AIAuditPage, type AICLIHealthReport, type AIHostError, type AISnapshot } from "./ai";
 
 export type ReferenceState = "disconnected" | "connected" | "enabled" | "estop" | "practice";
 export type ReferenceRoomState = "entry" | "lobby" | "armed" | "running" | "aborted" | "finished" | "hostLost" | "rejoining";
+export type ReferenceAIState = "off" | "listening" | "controlling" | "approval" | "physical" | "stale" | "error";
 
 export const REFERENCE_TEAM: Record<ReferenceState, number> = {
   disconnected: 0, connected: 1234, enabled: 1234, estop: 1234, practice: 1234,
@@ -191,6 +193,137 @@ export function referenceRoomState(): ReferenceRoomState | null {
     return raw;
   }
   return null;
+}
+
+export function referenceAIState(): ReferenceAIState | null {
+  if (typeof window === "undefined") return null;
+  const raw = new URLSearchParams(window.location.search).get("aiState");
+  if (raw === "off" || raw === "listening" || raw === "controlling" || raw === "approval" || raw === "physical" || raw === "stale" || raw === "error") {
+    return raw;
+  }
+  return null;
+}
+
+/** Visual-verification fixtures for AIControlPage (used strictly under `?reference=1`). */
+export function referenceAIFixture(aiState: ReferenceAIState): {
+  hostFixture: { snapshot: AISnapshot | null; stale?: boolean; loadError?: AIHostError | null };
+  pageFixtures: { auditPage?: AIAuditPage | null; auditError?: AIHostError | null; cliHealth?: AICLIHealthReport | null; cliError?: AIHostError | null };
+} {
+  const baseAudit: AIAuditPage = {
+    nextBefore: 42,
+    records: [
+      { seq: 44, time: 1797240002.125, session: "s-1", action: "input.set", params: { slot: 0, axes: [0.85, 0] }, decision: "allowed" },
+      { seq: 43, time: 1797240001.41, session: "s-1", action: "nt.set", params: { topic: "/Tuning/kP", type: "double", value: 0.42 }, decision: "allowed" },
+      { seq: 42, time: 1797240000.05, session: "-", action: "desktop.listen", params: { level: "askBeforeAct" }, decision: "event" },
+    ],
+  };
+  const baseCLI: AICLIHealthReport = {
+    installed: true,
+    binaryAvailable: true,
+    onPath: true,
+    shadowed: false,
+    healthy: true,
+    listening: aiState !== "off",
+    tokenReady: aiState !== "off",
+    authenticatedSessions: aiState === "off" || aiState === "listening" ? 0 : 1,
+  };
+  if (aiState === "error") {
+    return {
+      hostFixture: { snapshot: null, loadError: { code: "UNAVAILABLE", reason: "desktop_unavailable" } },
+      pageFixtures: {
+        auditError: { code: "UNAVAILABLE", reason: "desktop_unavailable" },
+        cliError: { code: "DENIED_BY_POLICY", reason: "unsafe_cli_path" },
+      },
+    };
+  }
+  const guardrails = presetGuardrails(aiState === "off" ? "off" : aiState === "approval" ? "askBeforeAct" : "simOnly");
+  if (aiState === "controlling" || aiState === "approval" || aiState === "physical") {
+    guardrails.maxStickMagnitude = 0.5;
+    guardrails.allowVirtualInput = true;
+    guardrails.allowNT4Write = true;
+    guardrails.nt4WritePrefixAllowlist = ["/Tuning/", "/SmartDashboard/"];
+  }
+  const activeLease = aiState === "controlling"
+    ? { id: 7, mode: "teleop" as const, target: "127.0.0.1", startedAt: 100, renewalDeadline: 101, hardStopAt: 105, requestedDuration: 5 }
+    : undefined;
+  const virtualInput = aiState === "controlling"
+    ? { neutral: false, activeSlots: [{ slot: 0, axes: [0.5, -0.2], buttons: "3", povs: [90] }] }
+    : { neutral: true, activeSlots: [] };
+  const snapshot: AISnapshot = {
+    policy: {
+      level: aiState === "off" ? "off" : aiState === "approval" ? "askBeforeAct" : "simOnly",
+      levelSummary: "",
+      guardrails,
+      allows: { attach: aiState !== "off", read: aiState !== "off", control: aiState !== "off", realRobot: false },
+    },
+    lease: {
+      configuredLevel: aiState === "off" ? "off" : aiState === "approval" ? "askBeforeAct" : "simOnly",
+      effectiveLevel: aiState === "off" ? "off" : aiState === "approval" ? "askBeforeAct" : "simOnly",
+      idleDowngraded: false,
+      breakerRejectionsInWindow: 0,
+      activeLease,
+      leaseSecondsRemaining: aiState === "controlling" ? 0.7 : undefined,
+      hardStopSecondsRemaining: aiState === "controlling" ? 3.8 : undefined,
+      idleSecondsRemaining: aiState === "listening" ? 542 : undefined,
+    },
+    paused: false,
+    sessions: aiState === "off" || aiState === "listening"
+      ? []
+      : [{ id: "s-1", client: { untrusted: true, source: "log.metadata", truncated: false, originalByteCount: 15, text: "codex-tuning-v1" } }],
+    listening: aiState !== "off",
+    owner: aiState === "controlling" ? "s-1" : null,
+    lastCommand: aiState === "controlling" ? "input.set" : aiState === "approval" ? "enable" : null,
+    lastStop: aiState === "physical" ? "human_intervention" : null,
+    pending: aiState === "approval"
+      ? [{
+          id: "req-demo-1",
+          request: { session: "s-1", method: "enable", target: "127.0.0.1", params: { mode: "teleop", duration: 5 }, leaseId: null },
+          secondsRemaining: 22.4,
+          untrusted: true,
+        }]
+      : [],
+    target: aiState === "off" ? null : "127.0.0.1",
+    safety: {
+      enabled: aiState === "controlling",
+      connected: aiState !== "off",
+      mode: 0,
+      lease: activeLease ?? null,
+      lastEnd: null,
+      virtualInput,
+      globalStopReady: true,
+      estop: false,
+      remoteEstop: false,
+      watchdogHealthy: true,
+      monitored: true,
+      loopback: aiState !== "off",
+      paused: false,
+    },
+    virtualInput,
+    inputHistory: aiState === "controlling" || aiState === "physical"
+      ? [{
+          id: 12,
+          slot: 0,
+          session: "s-1",
+          requested: { axes: [0.85, -0.2], buttons: "3", povs: [90] },
+          applied: { axes: [0.5, -0.2], buttons: "3", povs: [90] },
+          sent: { axes: [0.496, -0.203], buttons: "3", povs: [90] },
+        }]
+      : [],
+    ntWrites: aiState === "controlling" || aiState === "approval"
+      ? [{
+          topic: { untrusted: true, source: "nt4.topic", truncated: false, originalByteCount: 10, text: "/Tuning/kP" },
+          session: "s-1",
+          untrusted: true,
+          before: { type: "double", value: 0.3 },
+          after: { type: "double", value: 0.42 },
+        }]
+      : [],
+    arbitration: aiState === "physical" ? "physical" : aiState === "controlling" ? "virtual" : "neutral",
+  };
+  return {
+    hostFixture: { snapshot, stale: aiState === "stale" },
+    pageFixtures: { auditPage: baseAudit, cliHealth: baseCLI },
+  };
 }
 
 export function isReferenceMode(): boolean {
