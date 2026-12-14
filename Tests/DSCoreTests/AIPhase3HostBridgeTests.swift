@@ -12,6 +12,7 @@ func runAIPhase3HostBridgeTests() {
     runTest("aiPhase3DisableBarrier", phase3DisableBarrier)
     runTest("aiPhase3Path", phase3Path)
     runTest("aiPhase3ApprovalIPC", phase3ApprovalIPC)
+    runTest("aiPhase3ApprovalSessionLifecycle", phase3ApprovalSessionLifecycle)
     runTest("aiPhase3Loopback", phase3Loopback)
     runTest("aiPhase3HaltOrdering", phase3HaltOrdering)
     runTest("aiPhase3SynchronousDisable") {
@@ -266,7 +267,7 @@ private func p3Wait(_ bridge: CoreBridge, _ condition: () -> Bool) -> Bool {
     return false
 }
 
-private func p3Fixture(_ policy: AIJSON, body: (CoreBridge, AIIPCClient, AISimRobot) throws -> Void) {
+private func p3HostFixture(_ policy: AIJSON, body: (CoreBridge, AILocalEndpoint, String, AISimRobot) throws -> Void) {
     #if os(Windows)
     let dir = aiTempDirectory("phase3")
     let socket = AILocalEndpoint(address: "\\\\.\\pipe\\MatchSticks-AI-Test-\(UUID().uuidString)")
@@ -304,16 +305,407 @@ private func p3Fixture(_ policy: AIJSON, body: (CoreBridge, AIIPCClient, AISimRo
         guard p3Wait(b, { (try? AIJSON.decode(b.pollJSON()))?["robot"]["hasRobotCode"] == true }) else {
             check(false, "本机仿真未就绪"); return
         }
-        check(callAI(b,"policy_update",policy)["ok"] == true, "开启仿真策略")
-        let listen = callAI(b,"listen")
+        check(callAI(b, "policy_update", policy)["ok"] == true, "开启仿真策略")
+        let listen = callAI(b, "listen")
         guard listen["ok"] == true else { check(false, "IPC 启动失败 \(listen)"); return }
+        try body(b, socket, token, robot)
+    } catch { check(false, "IPC 夹具 \(error)") }
+}
+
+private func p3Fixture(_ policy: AIJSON, body: (CoreBridge, AIIPCClient, AISimRobot) throws -> Void) {
+    p3HostFixture(policy) { b, socket, token, robot in
         var config = AIIPCClient.Options()
         config.tokenFilePath = token
         let ipc = AIIPCClient(endpoint: socket, options: config)
         try ipc.connect()
         defer { ipc.close() }
         try body(b, ipc, robot)
-    } catch { check(false, "IPC 夹具 \(error)") }
+    }
+}
+
+private final class P3RawSession {
+    let stream: AILocalStream
+    let framer: AILineFramer
+    let sessionID: String
+
+    init(endpoint: AILocalEndpoint, tokenPath: String, client: String = "raw-test") throws {
+        let token = try AITokenFile.read(atPath: tokenPath, expectedBytes: AIIPC.tokenByteCount)
+        let stream = try AILocalDialer.connect(to: endpoint, timeoutMs: 2_000)
+        let framer = AILineFramer(stream: stream, maximumLineBytes: AIIPC.defaultMaximumLineBytes)
+        let hello = AIIPC.Hello.frame(token: token, id: .int(0), client: client, clientVersion: "0.1.0")
+        guard framer.writeLine(Data(AIJSON.encodeToString(hello).utf8), timeoutMs: 2_000),
+              case .line(let line) = framer.readLine(timeoutMs: 2_000),
+              let reply = (try? AIJSON.decode(line, maxDepth: 32)).flatMap({ AIIPCResponse(json: $0) }),
+              reply.ok, let sid = reply.result["session"].stringValue else {
+            stream.close()
+            throw AIIPCClient.Failure.protocolError("raw_handshake_failed")
+        }
+        self.stream = stream
+        self.framer = framer
+        self.sessionID = sid
+    }
+
+    deinit {
+        stream.close()
+    }
+
+    @discardableResult
+    func sendRequest(id: Int64, method: String, params: AIJSON = [:]) -> Bool {
+        let request = AIIPCRequest(id: .int(id), method: method, params: params)
+        return framer.writeLine(Data(AIJSON.encodeToString(request.json).utf8), timeoutMs: 2_000)
+    }
+
+    @discardableResult
+    func sendRaw(_ data: Data, timeoutMs: Int = 500) -> Bool {
+        stream.write(data, timeoutMs: timeoutMs)
+    }
+
+    func readResponse(bridge: CoreBridge, timeoutMs: Int = 2_500) -> AIIPCResponse? {
+        let deadline = DispatchTime.now() + .milliseconds(timeoutMs)
+        while DispatchTime.now() < deadline {
+            bridge.heartbeat()
+            switch framer.readLine(timeoutMs: 50) {
+            case .timedOut:
+                continue
+            case .line(let line):
+                guard let json = try? AIJSON.decode(line, maxDepth: 64) else { return nil }
+                return AIIPCResponse(json: json)
+            case .closed, .failed, .tooLarge:
+                return nil
+            }
+        }
+        return nil
+    }
+
+    func assertClosedAfterSendingReadOnly(bridge: CoreBridge, id: Int64) -> Bool {
+        bridge.heartbeat()
+        let request = AIIPCRequest(id: .int(id), method: "status", params: [:])
+        _ = framer.writeLine(Data(AIJSON.encodeToString(request.json).utf8), timeoutMs: 250)
+        let deadline = DispatchTime.now() + .milliseconds(2_500)
+        while DispatchTime.now() < deadline {
+            bridge.heartbeat()
+            switch framer.readLine(timeoutMs: 50) {
+            case .timedOut:
+                continue
+            case .closed, .failed:
+                return true
+            case .line, .tooLarge:
+                return false
+            }
+        }
+        return false
+    }
+
+    func close() {
+        stream.close()
+    }
+}
+
+private func phase3ApprovalSessionLifecycle() {
+    // #275 场景 1：审批等待期对端插队发送只读请求，服务端应回错误帧、立即断开并释放会话名额，不再提供只读服务。
+    p3HostFixture(p3Ask) { b, socket, token, _ in
+        let raw = try P3RawSession(endpoint: socket, tokenPath: token, client: "pipeliner")
+        defer { raw.close() }
+        check(p3Wait(b) {
+            callAI(b, "snapshot")["data"]["sessions"].arrayValue?.count == 1
+                && callAI(b, "cli_health")["data"]["authenticatedSessions"] == 1
+        }, "插队前监控列表与认证会话数一致")
+        check(raw.sendRequest(id: 1, method: "enable", params: ["duration": 3]), "发出待审批使能请求")
+        check(p3Wait(b) {
+            callAI(b, "snapshot")["data"]["pending"].arrayValue?.count == 1
+        }, "使能请求进入待审批队列")
+        check(raw.sendRequest(id: 2, method: "status"), "审批等待期插队发送只读请求")
+        let reply = raw.readResponse(bridge: b, timeoutMs: 2_500)
+        check(reply?.id == .int(1) && reply?.ok == false && reply?.errorCode == .abortedByHuman
+              && reply?.denial?.reason == "approval_connection_closed",
+              "插队后原审批请求收到 approval_connection_closed")
+        check(raw.assertClosedAfterSendingReadOnly(bridge: b, id: 3),
+              "插队后底层连接已由宿主终止，不再响应后续只读请求")
+        check(!b.currentSnapshot.control.enabled, "插队后保持失能")
+        check(p3Wait(b) {
+            let snap = callAI(b, "snapshot")["data"]
+            let health = callAI(b, "cli_health")["data"]
+            return snap["sessions"].arrayValue?.isEmpty == true
+                && snap["pending"].arrayValue?.isEmpty == true
+                && health["authenticatedSessions"] == 0
+        }, "插队后监控列表、待审批队列与认证会话数同步清空")
+        check(p3Wait(b) {
+            let exported = callAI(b, "audit_export")["data"]["jsonl"].stringValue ?? ""
+            return exported.contains("approval_connection_closed") && exported.contains("session.end")
+        }, "审计记录包含审批中止与会话结束")
+    }
+
+    // #275 场景 2：已持有效使能租约的会话，在等待 input.set 审批期间插队，必须同步失能、撤租、清审批并断链。
+    p3HostFixture(p3Ask) { b, socket, token, robot in
+        let raw = try P3RawSession(endpoint: socket, tokenPath: token, client: "leased-pipeliner")
+        defer { raw.close() }
+        check(raw.sendRequest(id: 10, method: "enable", params: ["duration": 5]), "发起使能审批")
+        var enableID: AIJSON = .null
+        check(p3Wait(b) {
+            enableID = callAI(b, "snapshot")["data"]["pending"].arrayValue?.first?["id"] ?? .null
+            return !enableID.isNull
+        }, "使能进入待审批")
+        check(callAI(b, "decide", ["requestId": enableID, "approve": true])["ok"] == true, "人工批准使能")
+        let enableReply = raw.readResponse(bridge: b, timeoutMs: 2_500)
+        check(enableReply?.id == .int(10) && enableReply?.ok == true, "使能获批")
+        check(b.currentSnapshot.control.enabled && p3Wait(b) { robot.isEnabledNow }, "仿真机器人已使能")
+
+        check(raw.sendRequest(id: 11, method: "input.set", params: ["axes": [0.5], "buttons": 1]),
+              "持租约期间发起输入审批")
+        check(p3Wait(b) {
+            callAI(b, "snapshot")["data"]["pending"].arrayValue?.count == 1
+        }, "输入请求进入待审批")
+        check(raw.sendRequest(id: 12, method: "policy"), "持租约等待输入审批时插队")
+        let inputReply = raw.readResponse(bridge: b, timeoutMs: 2_500)
+        check(inputReply?.id == .int(11) && inputReply?.ok == false
+              && inputReply?.denial?.reason == "approval_connection_closed",
+              "持租约插队返回 approval_connection_closed")
+        check(raw.assertClosedAfterSendingReadOnly(bridge: b, id: 13), "持租约插队后连接终止")
+        p3AssertStopped(b)
+        check(p3Wait(b) {
+            !robot.isEnabledNow
+                && callAI(b, "snapshot")["data"]["sessions"].arrayValue?.isEmpty == true
+                && callAI(b, "snapshot")["data"]["owner"].isNull
+                && callAI(b, "cli_health")["data"]["authenticatedSessions"] == 0
+        }, "持租约插队后仿真失能、租约持有人与监控列表清空")
+    }
+
+    // #275 场景 3：审批等待期的畸形帧、超限帧与对端直接断开，均应清理审批、终止连接并释放名额。
+    p3HostFixture(p3Ask) { b, socket, token, _ in
+        let malformed = try P3RawSession(endpoint: socket, tokenPath: token, client: "malformed")
+        defer { malformed.close() }
+        check(malformed.sendRequest(id: 1, method: "enable", params: ["duration": 3]), "畸形帧用例发起审批")
+        check(p3Wait(b) { callAI(b, "snapshot")["data"]["pending"].arrayValue?.count == 1 }, "畸形帧用例入队")
+        check(malformed.sendRaw(Data("not-json\n".utf8)), "发送畸形行")
+        let malformedReply = malformed.readResponse(bridge: b, timeoutMs: 2_500)
+        check(malformedReply?.ok == false && malformedReply?.denial?.reason == "approval_connection_closed",
+              "畸形行触发 approval_connection_closed")
+        check(malformed.assertClosedAfterSendingReadOnly(bridge: b, id: 2), "畸形行后连接终止")
+        check(p3Wait(b) {
+            callAI(b, "snapshot")["data"]["sessions"].arrayValue?.isEmpty == true
+                && callAI(b, "snapshot")["data"]["pending"].arrayValue?.isEmpty == true
+        }, "畸形行后会话与审批清空")
+
+        let prePipelined = try P3RawSession(endpoint: socket, tokenPath: token, client: "pre-pipelined")
+        defer { prePipelined.close() }
+        let firstLine = AIJSON.encodeToString(AIIPCRequest(id: .int(1), method: "enable", params: ["duration": 3]).json)
+        let secondLine = AIJSON.encodeToString(AIIPCRequest(id: .int(2), method: "mode.set", params: ["mode": "teleop"]).json)
+        check(prePipelined.sendRaw(Data((firstLine + "\n" + secondLine + "\n").utf8), timeoutMs: 2_000),
+              "同包预插队发送两条控制请求")
+        let preReply = prePipelined.readResponse(bridge: b, timeoutMs: 2_500)
+        check(preReply?.id == .int(1) && preReply?.ok == false && preReply?.denial?.reason == "approval_connection_closed",
+              "同包预插队触发 approval_connection_closed")
+        check(prePipelined.assertClosedAfterSendingReadOnly(bridge: b, id: 3), "同包预插队后连接终止")
+        check(p3Wait(b) {
+            callAI(b, "snapshot")["data"]["sessions"].arrayValue?.isEmpty == true
+                && callAI(b, "snapshot")["data"]["pending"].arrayValue?.isEmpty == true
+        }, "同包预插队后会话与审批清空")
+
+        let dropper = try P3RawSession(endpoint: socket, tokenPath: token, client: "dropper")
+        check(dropper.sendRequest(id: 1, method: "enable", params: ["duration": 3]), "直接断开用例发起审批")
+        check(p3Wait(b) { callAI(b, "snapshot")["data"]["pending"].arrayValue?.count == 1 }, "直接断开用例入队")
+        dropper.close()
+        check(p3Wait(b) {
+            callAI(b, "snapshot")["data"]["sessions"].arrayValue?.isEmpty == true
+                && callAI(b, "snapshot")["data"]["pending"].arrayValue?.isEmpty == true
+                && callAI(b, "cli_health")["data"]["authenticatedSessions"] == 0
+        }, "对端直接断开后审批与会话清空")
+    }
+
+    // #275 场景 4：4 个满编会话全部插队且客户端不主动关闭句柄，服务端仍应释放全部 4 个名额供第 5 个正常会话接入。
+    p3HostFixture(p3Ask) { b, socket, token, _ in
+        var stubborn: [P3RawSession] = []
+        defer { for item in stubborn { item.close() } }
+        for index in 0..<4 {
+            stubborn.append(try P3RawSession(endpoint: socket, tokenPath: token, client: "slot-\(index)"))
+        }
+        check(p3Wait(b) {
+            callAI(b, "snapshot")["data"]["sessions"].arrayValue?.count == 4
+                && callAI(b, "cli_health")["data"]["authenticatedSessions"] == 4
+        }, "4 个会话占满并发上限")
+
+        var overflowConfig = AIIPCClient.Options()
+        overflowConfig.tokenFilePath = token
+        let overflow = AIIPCClient(endpoint: socket, options: overflowConfig)
+        do {
+            try overflow.connect()
+            overflow.close()
+            check(false, "满编 4 会话时第 5 条连接应被拒绝")
+        } catch AIIPCClient.Failure.denied(let denial) {
+            check(denial.code == .rateLimited && denial.reason == "too_many_sessions",
+                  "满编 4 会话时第 5 条连接收到 too_many_sessions")
+        } catch {
+            check(false, "满编拒绝返回了非预期错误 \(error)")
+        }
+
+        for (index, item) in stubborn.enumerated() {
+            check(item.sendRequest(id: Int64(index + 1), method: "enable", params: ["duration": 3]),
+                  "槽位 \(index) 发起审批")
+        }
+        check(p3Wait(b) {
+            callAI(b, "snapshot")["data"]["pending"].arrayValue?.count == 4
+        }, "4 条待审批请求全部入队")
+        for (index, item) in stubborn.enumerated() {
+            check(item.sendRequest(id: Int64(100 + index), method: "status"), "槽位 \(index) 插队")
+        }
+        // 先在各槽位读完错误帧，再逐个探测连接关闭，避免 Windows closeGraceMs 在串行等待中提前丢弃后续槽位的未读错误帧。
+        for (index, item) in stubborn.enumerated() {
+            let reply = item.readResponse(bridge: b, timeoutMs: 2_500)
+            check(reply?.ok == false && reply?.denial?.reason == "approval_connection_closed",
+                  "槽位 \(index) 收到 approval_connection_closed")
+        }
+        for (index, item) in stubborn.enumerated() {
+            check(item.assertClosedAfterSendingReadOnly(bridge: b, id: Int64(200 + index)),
+                  "槽位 \(index) 连接已被宿主关闭")
+        }
+        check(p3Wait(b) {
+            callAI(b, "snapshot")["data"]["sessions"].arrayValue?.isEmpty == true
+                && callAI(b, "snapshot")["data"]["pending"].arrayValue?.isEmpty == true
+                && callAI(b, "cli_health")["data"]["authenticatedSessions"] == 0
+        }, "4 条插队连接全部从监控与审批中清空")
+
+        // 不关闭 stubborn[0..<4] 客户端句柄，验证宿主侧 activeSessions 名额已真实释放。
+        var freshConfig = AIIPCClient.Options()
+        freshConfig.tokenFilePath = token
+        var freshClient: AIIPCClient?
+        let connectedFifth = p3Wait(b) {
+            let candidate = AIIPCClient(endpoint: socket, options: freshConfig)
+            if (try? candidate.connect()) != nil {
+                freshClient = candidate
+                return true
+            }
+            return false
+        }
+        defer { freshClient?.close() }
+        check(connectedFifth, "旧句柄未关时第 5 个正常会话仍可成功接入")
+        if let fresh = freshClient {
+            let status = try fresh.call("status")
+            check(status["snapshot"]["connected"] == true, "第 5 个正常会话只读正常")
+            check(p3Wait(b) {
+                callAI(b, "snapshot")["data"]["sessions"].arrayValue?.count == 1
+                    && callAI(b, "cli_health")["data"]["authenticatedSessions"] == 1
+            }, "第 5 个正常会话在监控与健康检查中准确计数为 1")
+        }
+    }
+
+    // #275 场景 5：并发隔离与竞态——异常会话插队不得影响正常并行会话，且与人工批准并发时不出现幽灵使能。
+    p3HostFixture(p3Ask) { b, socket, token, _ in
+        var goodConfig = AIIPCClient.Options()
+        goodConfig.tokenFilePath = token
+        let healthy = AIIPCClient(endpoint: socket, options: goodConfig)
+        try healthy.connect()
+        defer { healthy.close() }
+        let bad = try P3RawSession(endpoint: socket, tokenPath: token, client: "bad-peer")
+        defer { bad.close() }
+        check(p3Wait(b) {
+            callAI(b, "snapshot")["data"]["sessions"].arrayValue?.count == 2
+                && callAI(b, "cli_health")["data"]["authenticatedSessions"] == 2
+        }, "并发双会话均上线")
+
+        let goodDone = DispatchSemaphore(value: 0)
+        var goodSucceeded = false
+        DispatchQueue.global().async {
+            if (try? healthy.call("mode.set", params: ["mode": "teleop"])) != nil {
+                goodSucceeded = true
+            }
+            goodDone.signal()
+        }
+        check(bad.sendRequest(id: 1, method: "enable", params: ["duration": 3]), "异常会话发起使能审批")
+        check(p3Wait(b) {
+            callAI(b, "snapshot")["data"]["pending"].arrayValue?.count == 2
+        }, "双会话各有一条待审批项")
+
+        check(bad.sendRequest(id: 2, method: "status"), "异常会话插队")
+        let badReply = bad.readResponse(bridge: b, timeoutMs: 2_500)
+        check(badReply?.ok == false && badReply?.denial?.reason == "approval_connection_closed",
+              "仅异常会话收到 approval_connection_closed")
+        check(bad.assertClosedAfterSendingReadOnly(bridge: b, id: 3), "异常会话连接终止")
+
+        var remainingID: AIJSON = .null
+        check(p3Wait(b) {
+            let snap = callAI(b, "snapshot")["data"]
+            let pending = snap["pending"].arrayValue ?? []
+            let sessions = snap["sessions"].arrayValue ?? []
+            if pending.count == 1, sessions.count == 1, pending[0]["request"]["method"] == "mode.set" {
+                remainingID = pending[0]["id"]
+                return true
+            }
+            return false
+        }, "仅清理异常会话与待审批，保留正常会话及其待审批项")
+        check(callAI(b, "decide", ["requestId": remainingID, "approve": true])["ok"] == true,
+              "批准保留的正常会话请求")
+        check(goodDone.wait(timeout: .now() + 2) == .success && goodSucceeded,
+              "正常会话审批正常完成")
+        check((try? healthy.call("status")["snapshot"]["connected"]) == true,
+              "正常会话后续只读继续工作")
+        check((try? healthy.call("policy")["configuredLevel"]) == "askBeforeAct",
+              "正常会话 policy 只读继续工作")
+
+        // 并发竞态：人工批准与对端插队同时触发时，绝不可出现已摘除会话但机器人使能的幽灵状态。
+        for round in 0..<6 {
+            let racer = try P3RawSession(endpoint: socket, tokenPath: token, client: "racer-\(round)")
+            defer { racer.close() }
+            check(racer.sendRequest(id: 1, method: "enable", params: ["duration": 3]), "竞态第 \(round) 轮发起使能")
+            var raceID: AIJSON = .null
+            check(p3Wait(b) {
+                let pending = callAI(b, "snapshot")["data"]["pending"].arrayValue ?? []
+                if let item = pending.first(where: { $0["request"]["session"].stringValue == racer.sessionID }) {
+                    raceID = item["id"]
+                    return true
+                }
+                return false
+            }, "竞态第 \(round) 轮入队")
+            let gate = DispatchSemaphore(value: 0)
+            let decideDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                _ = gate.wait(timeout: .now() + 2)
+                _ = callAI(b, "decide", ["requestId": raceID, "approve": true])
+                decideDone.signal()
+            }
+            gate.signal()
+            _ = racer.sendRequest(id: 2, method: "status")
+            let raceReply = racer.readResponse(bridge: b, timeoutMs: 2_500)
+            _ = decideDone.wait(timeout: .now() + 2)
+            if raceReply?.ok == true {
+                // 若批准抢先完成，随后插队的 status 应正常收到，然后主动失能并关连接恢复下一轮
+                let follow = racer.readResponse(bridge: b, timeoutMs: 2_500)
+                check(follow?.id == .int(2) && follow?.ok == true, "竞态批准胜出时后续只读正常")
+                check(racer.sendRequest(id: 3, method: "disable"), "竞态批准胜出后失能")
+                _ = racer.readResponse(bridge: b, timeoutMs: 2_500)
+                racer.close()
+            } else {
+                check(raceReply?.denial?.reason == "approval_connection_closed",
+                      "竞态插队胜出返回 approval_connection_closed")
+                check(racer.assertClosedAfterSendingReadOnly(bridge: b, id: 3), "竞态插队胜出后连接关闭")
+                check(!b.currentSnapshot.control.enabled, "竞态插队胜出绝不残留使能")
+            }
+            check(p3Wait(b) {
+                let snap = callAI(b, "snapshot")["data"]
+                let robotEnabled = (try? AIJSON.decode(b.pollJSON()))?["robot"]["enabled"] == true
+                return snap["sessions"].arrayValue?.count == 1
+                    && snap["pending"].arrayValue?.isEmpty == true
+                    && !b.currentSnapshot.control.enabled
+                    && !robotEnabled
+            }, "竞态第 \(round) 轮结束状态干净且仅保留 healthy")
+        }
+    }
+
+    // #275 场景 6：正常只读流程（含只读模式下的流水线请求）不受影响。
+    p3HostFixture(["level": "readOnly"]) { b, socket, token, _ in
+        let raw = try P3RawSession(endpoint: socket, tokenPath: token, client: "readonly-ok")
+        defer { raw.close() }
+        check(raw.sendRequest(id: 1, method: "status") && raw.sendRequest(id: 2, method: "policy"),
+              "只读模式连续发送两条只读请求")
+        let first = raw.readResponse(bridge: b, timeoutMs: 2_500)
+        let second = raw.readResponse(bridge: b, timeoutMs: 2_500)
+        check(first?.id == .int(1) && first?.ok == true && first?.result["snapshot"]["connected"] == true,
+              "只读模式第一条 status 正常返回")
+        check(second?.id == .int(2) && second?.ok == true && second?.result["configuredLevel"] == "readOnly",
+              "只读模式第二条 policy 正常返回")
+        check(callAI(b, "snapshot")["data"]["sessions"].arrayValue?.count == 1
+              && callAI(b, "cli_health")["data"]["authenticatedSessions"] == 1,
+              "只读连接在监控与健康检查中保持一致")
+    }
 }
 
 private func phase3ApprovalIPC() {
