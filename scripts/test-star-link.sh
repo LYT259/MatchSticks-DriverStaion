@@ -31,6 +31,8 @@ app_sources=(
   Sources/MatchSticksDriverStaion/PermissionRuntimeMonitor.swift
   Sources/MatchSticksDriverStaion/FirewallVerificationProbe.swift
   Sources/MatchSticksDriverStaion/Views/PermissionsView.swift
+  Sources/MatchSticksDriverStaion/Views/RobotHistoryView.swift
+  Sources/MatchSticksDriverStaion/Views/RobotView.swift
   Sources/MatchSticksDriverStaion/Views/DSStyle.swift
   Sources/MatchSticksDriverStaion/Views/DSControls.swift
   Sources/MatchSticksDriverStaion/PracticeAudioPlayer.swift
