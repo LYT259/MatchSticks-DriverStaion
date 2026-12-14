@@ -1,0 +1,1103 @@
+// DSCoreRoomBench — 编排器：规划端口、拉起模拟器与 DS 实例、标定时钟，收尾后读证据出结论。
+//
+// 场景步骤在 Scenarios.swift。所有子进程都是本进程拉起的；收尾只结束它们，并在结束时复核每个规划端口都已释放。
+import Foundation
+import DSCore
+import DSCoreFFI
+
+func benchRunMain(_ arguments: [String]) -> Never {
+    // 实例被 kill -9 之后，编排器往它已经没人读的标准输入写命令会触发 SIGPIPE。默认处置是直接结束进程，
+    // 编排器会不留一句话地退出。忽略它：write 回 EPIPE，命令通道那头读到 EOF，按「实例已关闭」处理。
+    signal(SIGPIPE, SIG_IGN)
+    var options = BenchRun.Options()
+    var iterator = arguments.makeIterator()
+    while let flag = iterator.next() {
+        switch flag {
+        case "--out": options.out = iterator.next() ?? ""
+        case "--sim": options.sim = iterator.next() ?? ""
+        case "--sha": options.sha = iterator.next() ?? ""
+        case "--port-base": options.portBase = UInt16(iterator.next() ?? "") ?? options.portBase
+        case "--clean-rounds": options.cleanRounds = max(1, Int(iterator.next() ?? "") ?? options.cleanRounds)
+        default: break
+        }
+    }
+    guard !options.out.isEmpty, !options.sim.isEmpty else {
+        FileHandle.standardError.write(Data("run: 需要 --out <证据目录> 与 --sim <MatchSticksDriverStaionSim 路径>（可选 --sha、--port-base、--clean-rounds）\n".utf8))
+        exit(2)
+    }
+    guard FileManager.default.isExecutableFile(atPath: options.sim) else {
+        FileHandle.standardError.write(Data("run: 模拟器不可执行：\(options.sim)\n".utf8))
+        exit(2)
+    }
+    options.selfPath = CommandLine.arguments[0]
+    // 入口脚本会先往证据目录写环境文件；这里的判据是本驱动自己的检查记录——有就不覆盖旧证据。
+    if FileManager.default.fileExists(atPath: options.out + "/checks.jsonl") {
+        FileHandle.standardError.write(Data("run: 证据目录里已有 checks.jsonl：不覆盖旧证据，换一个目录\n".utf8))
+        exit(2)
+    }
+    BenchRun(options: options).run()
+}
+
+/// 一个 DS 实例（编排器这一侧的句柄）：往它的标准输入写命令，从它的标准输出收回复。
+final class InstanceHandle: @unchecked Sendable {
+    let identifier: String
+    let name: String
+    /// 这一次进程的证据目录。同一个实例重启后换目录（H → H-2），上一次进程留下的记录不被覆盖。
+    private(set) var directory: String
+    let controlPort: UInt16
+    let responsePort: UInt16
+    let tcpPort: UInt16
+    let gate: String
+    let roomSeed: UInt64?
+    private(set) var process: Process?
+    /// 这个实例历次启动的进程（按启动先后）。收尾时逐个记退出状态，被场景 kill -9 的那一次也留在里面。
+    private(set) var launched: [Process] = []
+    private(set) var startedAt: UInt64 = 0
+    private var stdin: FileHandle?
+    private let condition = NSCondition()
+    private var replies: [Int: [String: Any]] = [:]
+    private var nextID = 0
+    private let callLock = NSLock()
+    private var closed = false
+    private var outLog: JSONLWriter?
+
+    init(identifier: String, name: String, directory: String, ports: (control: UInt16, response: UInt16, tcp: UInt16),
+         gate: String, roomSeed: UInt64?) {
+        self.identifier = identifier
+        self.name = name
+        self.directory = directory
+        controlPort = ports.control
+        responsePort = ports.response
+        tcpPort = ports.tcp
+        self.gate = gate
+        self.roomSeed = roomSeed
+    }
+
+    var pid: Int32 { process?.processIdentifier ?? 0 }
+    var isRunning: Bool { process?.isRunning ?? false }
+
+    /// 重启前换证据目录（之后的配置、回复记录和实例自己写的文件都落在新目录里）。
+    func relocate(to directory: String) {
+        self.directory = directory
+    }
+
+    func attach(process: Process, launch: Int, stdin: FileHandle, stdout: FileHandle) {
+        self.process = process
+        launched.append(process)
+        self.stdin = stdin
+        startedAt = benchNowNS()
+        condition.lock()
+        closed = false
+        replies.removeAll()
+        condition.unlock()
+        outLog = JSONLWriter(path: directory + "/replies-" + String(launch) + ".jsonl")
+        Thread.detachNewThread { [weak self] in
+            guard let self else { return }
+            self.readerLoop(stdout)
+        }
+    }
+
+    // 直接读管道描述符：本机 Foundation 的 readData(ofLength:) 在管道上会一直等满指定字节数才返回（实测），
+    // 一行几十字节的回复要等到别的回复凑满 64 KiB 才交得出来。
+    private func readerLoop(_ handle: FileHandle) {
+        var buffer = [UInt8]()
+        var chunk = [UInt8](repeating: 0, count: 65536)
+        while true {
+            #if os(Windows)
+            let data = handle.availableData
+            if data.isEmpty { break }
+            buffer.append(contentsOf: data)
+            #else
+            let count = read(handle.fileDescriptor, &chunk, chunk.count)
+            if count <= 0 {
+                if count < 0 && errno == EINTR { continue }
+                break
+            }
+            buffer.append(contentsOf: chunk[0..<count])
+            #endif
+            while let index = buffer.firstIndex(of: 0x0A) {
+                let line = Data(buffer[0..<index])
+                buffer.removeFirst(index + 1)
+                guard let text = String(data: line, encoding: .utf8), let json = benchParse(text),
+                      let identifier = (json["id"] as? NSNumber)?.intValue else { continue }
+                condition.lock()
+                replies[identifier] = json
+                condition.broadcast()
+                condition.unlock()
+            }
+        }
+        condition.lock()
+        closed = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// 发一条命令并等它的回复。同一条实例上的命令串行；超时或实例已关闭返回 nil。
+    func call(_ command: [String: Any], timeout: TimeInterval = 10) -> [String: Any]? {
+        callLock.lock(); defer { callLock.unlock() }
+        condition.lock()
+        nextID += 1
+        let identifier = nextID
+        condition.unlock()
+        var request = command
+        request["id"] = identifier
+        guard let stdin, isRunning else { return nil }
+        let issued = benchNowNS()
+        // 直接写描述符：实例被 kill -9 之后管道没人读，FileHandle.write 会抛 NSFileHandleOperationException
+        // 把编排器带走；write(2) 只回 -1 / EPIPE，命令通道那头读到 EOF，按「实例已关闭」处理。
+        let bytes = Array((benchJSON(request) + "\n").utf8)
+        #if os(Windows)
+        stdin.write(Data(bytes))
+        #else
+        var offset = 0
+        while offset < bytes.count {
+            let written = bytes.withUnsafeBytes { buffer in
+                Darwin.write(stdin.fileDescriptor, buffer.baseAddress!.advanced(by: offset), bytes.count - offset)
+            }
+            if written <= 0 {
+                if written < 0 && errno == EINTR { continue }
+                break
+            }
+            offset += written
+        }
+        #endif
+        condition.lock()
+        let deadline = benchNowNS() &+ UInt64(timeout * 1_000_000_000)
+        while replies[identifier] == nil, !closed, benchNowNS() < deadline {
+            condition.wait(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        var reply = replies.removeValue(forKey: identifier)
+        let gone = closed
+        condition.unlock()
+        reply?["tIssued"] = NSNumber(value: issued)
+        if let reply, (command["cmd"] as? String) != "status", (command["cmd"] as? String) != "ping" { outLog?.write(reply) }
+        if reply == nil, gone { FileHandle.standardError.write(Data("实例 \(self.identifier) 的命令通道已关闭\n".utf8)) }
+        return reply
+    }
+
+    /// 房间命令：返回桥接层的回复 JSON（ok、code、room、roomCode、roomPort…）。
+    func room(_ operation: String, _ arguments: [String: Any] = [:]) -> [String: Any] {
+        var command: [String: Any] = ["cmd": "room", "op": operation]
+        if !arguments.isEmpty { command["args"] = arguments }
+        guard let reply = call(command), let result = reply["result"] as? [String: Any] else {
+            return ["ok": false, "code": "noReply", "detail": "实例没有回答 \(operation)"]
+        }
+        return result
+    }
+
+    /// 50 Hz 状态（与壳层 ds_core_poll_json 拿到的是同一份）。
+    func status() -> [String: Any] {
+        guard let reply = call(["cmd": "status"], timeout: 5), let result = reply["result"] as? [String: Any] else { return [:] }
+        return result
+    }
+
+    /// 等状态满足条件。
+    func wait(timeout: TimeInterval, _ condition: ([String: Any]) -> Bool) -> Bool {
+        benchWait(timeout: timeout) { condition(self.status()) }
+    }
+
+    /// 往实例的证据里打一个带时间戳的标记。
+    func mark(_ label: String) {
+        _ = call(["cmd": "mark", "label": label])
+    }
+}
+
+/// 一个模拟器进程（本实例专属，隔离端口）。
+final class SimHandle: @unchecked Sendable {
+    let identifier: String
+    let directory: String
+    let controlPort: UInt16
+    let tcpPort: UInt16
+    private(set) var process: Process?
+    private(set) var launches = 0
+
+    init(identifier: String, directory: String, controlPort: UInt16, tcpPort: UInt16) {
+        self.identifier = identifier
+        self.directory = directory
+        self.controlPort = controlPort
+        self.tcpPort = tcpPort
+    }
+
+    var pid: Int32 { process?.processIdentifier ?? 0 }
+    var isRunning: Bool { process?.isRunning ?? false }
+
+    /// 拉起模拟器：关掉摄像头与 Radio 通道（它们各自的固定端口不隔离），记录每秒收包数。
+    func start(simPath: String) throws {
+        let stats = directory + "/sim-" + String(launches + 1) + ".stats"
+        let log = directory + "/sim-" + String(launches + 1) + ".log"
+        let process = try benchSpawn(executable: simPath,
+                                     arguments: ["--udp-port", String(controlPort), "--tcp-port", String(tcpPort),
+                                                 "--camera-port", "0", "--radio-port", "0",
+                                                 "--stdout-interval", "0", "--quiet", "--stats-file", stats],
+                                     environment: [:], stdoutPath: log, stderrPath: log)
+        launches += 1
+        self.process = process
+        // 模拟器起来就绑端口，绑不上它自己 exit(1)。等到 TCP 端口能连上才算就绪。
+        var connected = false
+        _ = benchWait(timeout: 10) {
+            connected = SimHandle.canConnect(port: self.tcpPort)
+            return connected || !process.isRunning
+        }
+        guard connected, process.isRunning else {
+            let tail = (try? String(contentsOfFile: log, encoding: .utf8)) ?? ""
+            benchTerminate(process)
+            throw BenchProcessError.failed("模拟器 \(identifier) 没有在 UDP \(controlPort) / TCP \(tcpPort) 上就绪：\(tail.suffix(300))")
+        }
+    }
+
+    func stop() {
+        benchTerminate(process)
+    }
+
+    private static func canConnect(port: UInt16) -> Bool {
+        let fd = SocketCompat.tcpSocket()
+        guard fd >= 0 else { return false }
+        var address = SocketCompat.loopbackAddress(port: port)
+        let connected = SocketCompat.connectSocket(fd, &address) == 0
+        SocketCompat.closeSocket(fd)
+        return connected
+    }
+}
+
+final class BenchRun: @unchecked Sendable {
+    struct Options {
+        var out = ""
+        var sim = ""
+        var sha = ""
+        var selfPath = ""
+        var portBase: UInt16 = 21_400
+        var cleanRounds = 3
+    }
+
+    /// 一局的记录：谁参赛、什么时候开的赛、时间表、预期怎么收场。
+    struct Round {
+        var label: String
+        var item: String
+        var participants: [String]
+        var schedule: (auto: Int, transition: Int, teleop: Int)?
+        var startedAt: UInt64
+        /// 统一开赛时刻（房主权威时间线，同一个单调钟的读数）。
+        var startAt: UInt64 = 0
+        var endedAt: UInt64 = 0
+        /// 全员按时间表跑完、权威结束原因是 completed 的局；同步偏差只统计这些局。
+        var completesNaturally = false
+    }
+
+    struct Tally {
+        var passed = 0
+        var failed = 0
+        var unverified = 0
+        var failedNames: [String] = []
+    }
+
+    let options: Options
+    let startedAt = benchNowNS()
+    var tallies: [String: Tally] = [:]
+    var failures = 0
+    var checkCount = 0
+    var unverifiedCount = 0
+    var instances: [String: InstanceHandle] = [:]
+    var launches: [String: Int] = [:]
+    /// 每个实例历次进程的证据目录，按先后。读证据时全部按时间窗口过滤着读。
+    var launchDirectories: [String: [String]] = [:]
+    var order: [String] = []
+    var sims: [String: SimHandle] = [:]
+    var relay: LinkRelay?
+    var relayLog: JSONLWriter?
+    var portPlan: [String: Any] = [:]
+    var roomCode = ""
+    var rounds: [Round] = []
+    /// 要量「事件 → 首个失能控制包」的时刻：实例内处理完成的时刻、编排器发出命令的时刻，以及合格上限（nil = 只记录不判定）。
+    struct LatencyMoment {
+        var name: String
+        var instance: String
+        var at: UInt64
+        var issued: UInt64
+        var limitMilliseconds: Double?
+    }
+
+    var latencyMoments: [LatencyMoment] = []
+    var pings: [String: [[String: UInt64]]] = [:]
+    var udpProbe: [(sent: UInt64, received: UInt64, echoed: UInt64)] = []
+    var calibration: [String: Any] = [:]
+    var deviations: [String: Any] = [:]
+    var cleanup: [String: Any] = [:]
+    var latencies: [String: Any] = [:]
+    let checks: JSONLWriter?
+    let scenario: JSONLWriter?
+    let roundLog: JSONLWriter?
+    private var productionSnapshot: [String: Double] = [:]
+
+    init(options: Options) {
+        self.options = options
+        checks = JSONLWriter(path: options.out + "/checks.jsonl")
+        scenario = JSONLWriter(path: options.out + "/scenario.jsonl")
+        roundLog = JSONLWriter(path: options.out + "/rounds.jsonl")
+    }
+
+    // MARK: 记录
+
+    func check(_ item: String, _ name: String, _ condition: Bool, _ detail: @autoclosure () -> String) {
+        checkCount += 1
+        let failure = condition ? "" : detail()
+        checks?.write(["t": NSNumber(value: benchNowNS()), "item": item, "name": name, "pass": condition, "detail": failure])
+        let shown = failure.count > 900 ? String(failure.prefix(900)) + "…（完整明细见 checks.jsonl）" : failure
+        print((condition ? "PASS " : "FAIL ") + "[\(item)] \(name)" + (condition ? "" : "  —— " + shown))
+        fflush(stdout)
+        var tally = tallies[item] ?? Tally()
+        if condition { tally.passed += 1 } else {
+            tally.failed += 1
+            tally.failedNames.append(name)
+            failures += 1
+        }
+        tallies[item] = tally
+    }
+
+    func unverified(_ item: String, _ name: String, _ reason: String) {
+        unverifiedCount += 1
+        checks?.write(["t": NSNumber(value: benchNowNS()), "item": item, "name": name, "pass": NSNull(), "detail": reason])
+        print("UNVERIFIED [\(item)] \(name)  —— \(reason)")
+        fflush(stdout)
+        var tally = tallies[item] ?? Tally()
+        tally.unverified += 1
+        tallies[item] = tally
+    }
+
+    func note(_ text: String) {
+        scenario?.write(["t": NSNumber(value: benchNowNS()), "note": text])
+        print("-- " + text)
+        fflush(stdout)
+    }
+
+    func begin(_ item: String, _ name: String) {
+        scenario?.write(["t": NSNumber(value: benchNowNS()), "item": item, "begin": name])
+        print("\n== [\(item)] \(name)")
+        fflush(stdout)
+    }
+
+    // MARK: 流程
+
+    func run() -> Never {
+        do {
+            try FileManager.default.createDirectory(atPath: options.out, withIntermediateDirectories: true)
+            try planPorts()
+            productionSnapshot = BenchRun.snapshotProductionDirectory()
+            try startSimulators()
+            try startInstances()
+            try verifyIsolation()
+            try calibrateClock()
+            try scenarios()
+        } catch {
+            check("运行", "联测中途失败", false, "\(error)")
+        }
+        teardown()
+        analyze()
+        writeSummary()
+        exit(failures == 0 ? 0 : 1)
+    }
+
+    func writeJSON(_ object: [String: Any], to path: String) {
+        FileManager.default.createFile(atPath: path, contents: Data((benchJSON(object) + "\n").utf8))
+    }
+
+    /// 端口表：房主一个房间端口（TCP 与 UDP 同号），每个实例三个机器人链路端口，中继一个。全部取自一段专用范围，
+    /// 避开系统的临时端口段（macOS 49152 起）与其他用例的固定端口。任何一个不空闲就停，不换着试。
+    private func planPorts() throws {
+        var next = options.portBase
+        func take() throws -> UInt16 {
+            guard let port = benchPickPort(first: next) else { throw BenchProcessError.failed("端口段 \(next)… 里找不到空闲端口") }
+            next = port == UInt16.max ? UInt16.max : port + 1
+            return port
+        }
+        let room = try take()
+        let relayPort = try take()
+        var perInstance: [String: [String: UInt16]] = [:]
+        for identifier in ["H", "A", "B", "C"] {
+            perInstance[identifier] = ["control": try take(), "response": try take(), "tcp": try take()]
+        }
+        var all: [UInt16] = [room, relayPort]
+        for (_, ports) in perInstance { all += [ports["control"]!, ports["response"]!, ports["tcp"]!] }
+        portPlan = ["room": NSNumber(value: room), "relay": NSNumber(value: relayPort),
+                    "instances": perInstance.mapValues { value in value.mapValues { NSNumber(value: $0) } },
+                    "note": "房间端口 TCP 与 UDP 同号；机器人控制口 = 模拟器监听、应答口 = 本实例 DSClient 监听、TCP = 模拟器慢速通道；DS 只往 127.0.0.1 发"]
+        let unique = Set(all)
+        let free = all.allSatisfy { benchPortIsFree($0) && benchPortIsFree($0) }
+        check("2P-1.1", "端口表：\(all.count) 个端口互不重复且启动前全部空闲", unique.count == all.count && free, "重复或被占用：\(all.sorted())")
+        writeJSON(portPlan, to: options.out + "/ports.json")
+        note("端口表：房间 \(room)，中继 \(relayPort)；" + orderDescription(perInstance))
+    }
+
+    private func orderDescription(_ perInstance: [String: [String: UInt16]]) -> String {
+        perInstance.keys.sorted().map { identifier in
+            let ports = perInstance[identifier]!
+            return "\(identifier)=控制 \(ports["control"]!)/应答 \(ports["response"]!)/TCP \(ports["tcp"]!)"
+        }.joined(separator: "；")
+    }
+
+    var roomPort: UInt16 { UInt16((portPlan["room"] as? NSNumber)?.uintValue ?? 0) }
+    var relayPort: UInt16 { UInt16((portPlan["relay"] as? NSNumber)?.uintValue ?? 0) }
+
+    func ports(for identifier: String) -> (control: UInt16, response: UInt16, tcp: UInt16) {
+        let entry = ((portPlan["instances"] as? [String: Any])?[identifier] as? [String: Any]) ?? [:]
+        return (UInt16((entry["control"] as? NSNumber)?.uintValue ?? 0), UInt16((entry["response"] as? NSNumber)?.uintValue ?? 0),
+                UInt16((entry["tcp"] as? NSNumber)?.uintValue ?? 0))
+    }
+
+    /// 某个实例历次进程的证据目录（按启动先后）。
+    func evidenceDirectories(for identifier: String) -> [String] {
+        launchDirectories[identifier] ?? (instances[identifier].map { [$0.directory] } ?? [])
+    }
+
+    func instance(_ identifier: String) -> InstanceHandle {
+        guard let handle = instances[identifier] else { fatalError("没有实例 \(identifier)") }
+        return handle
+    }
+
+    /// 取一个让房间码带前导零的种子：照桥接层建房的抽取顺序预览（先房间标识，再房间码）。
+    static func leadingZeroSeed(startingFrom first: UInt64 = 1) -> (seed: UInt64, code: String)? {
+        var seed = first
+        while seed < first + 200_000 {
+            let source = MatchRoomRandomSource(seeded: MatchRoomSeededGenerator(seed: seed))
+            _ = source.roomID()
+            let code = source.roomCode().rawValue
+            if code.hasPrefix("0") { return (seed, code) }
+            seed += 1
+        }
+        return nil
+    }
+
+    private func startSimulators() throws {
+        begin("2P-1.1", "拉起模拟器")
+        for identifier in ["H", "A", "B", "C"] {
+            let ports = ports(for: identifier)
+            let directory = options.out + "/" + identifier
+            try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+            let sim = SimHandle(identifier: identifier, directory: directory, controlPort: ports.control, tcpPort: ports.tcp)
+            sims[identifier] = sim
+            try sim.start(simPath: options.sim)
+            note("模拟器 \(identifier)：pid \(sim.pid)，UDP \(ports.control) / TCP \(ports.tcp)")
+        }
+        recordPIDs()
+    }
+
+    func startSimulator(_ identifier: String) throws {
+        guard let sim = sims[identifier] else { throw BenchProcessError.failed("没有模拟器 \(identifier)") }
+        try sim.start(simPath: options.sim)
+        recordPIDs()
+    }
+
+    func stopSimulator(_ identifier: String) {
+        sims[identifier]?.stop()
+    }
+
+    private func startInstances() throws {
+        begin("2P-1.1", "拉起 DS 实例")
+        guard let picked = BenchRun.leadingZeroSeed() else { throw BenchProcessError.failed("找不到带前导零房间码的种子") }
+        try startInstance("H", name: "Red 1", gate: "listener", seed: picked.seed)
+        try startInstance("A", name: "Blue 1", gate: "listener")
+        try startInstance("B", name: "Blue 2", gate: "listener")
+        try startInstance("C", name: "Blue 3", gate: "probe")
+        let connected = benchWait(timeout: 15) {
+            self.order.allSatisfy { benchText(self.instance($0).status(), "commState") == "connected" }
+        }
+        for identifier in order {
+            let status = instance(identifier).status()
+            check("2P-1.2", "\(identifier) 只连本机自己的模拟器：\(benchText(status, "commState") ?? "?") @ \(benchText(status, "host") ?? "?")",
+                  connected && benchText(status, "commState") == "connected" && benchText(status, "host") == "127.0.0.1",
+                  "commState=\(benchText(status, "commState") ?? "nil") host=\(benchText(status, "host") ?? "nil")")
+        }
+    }
+
+    /// 启动或重启一个 DS 实例。设置域与数据目录各给一份互不相干的覆盖值，虽然桥接层这两样都不碰。
+    /// 实例只经 Swift 模块的公开入口拿到隔离端口；之后的所有操作都走壳层同一个入口。
+    func startInstance(_ identifier: String, name: String, gate: String, seed: UInt64? = nil) throws {
+        let ports = ports(for: identifier)
+        let launch = (launches[identifier] ?? 0) + 1
+        launches[identifier] = launch
+        // 重启的实例另起一个证据目录（H → H-2）：上一个进程的记录是证据，不能被新进程覆盖。
+        let directory = options.out + "/" + identifier + (launch > 1 ? "-" + String(launch) : "")
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        let handle = instances[identifier]
+            ?? InstanceHandle(identifier: identifier, name: name, directory: directory, ports: ports, gate: gate, roomSeed: seed)
+        if instances[identifier] == nil {
+            instances[identifier] = handle
+            if !order.contains(identifier) { order.append(identifier) }
+        }
+        handle.relocate(to: directory)
+        launchDirectories[identifier, default: []].append(directory)
+        var config: [String: Any] = ["id": identifier, "name": name, "dir": directory, "gate": gate,
+                                     "robot": ["control": NSNumber(value: ports.control), "response": NSNumber(value: ports.response),
+                                               "tcp": NSNumber(value: ports.tcp)]]
+        if let seed { config["roomSeed"] = NSNumber(value: seed) }
+        let configPath = directory + "/instance-config-" + String(launch) + ".json"
+        writeJSON(config, to: configPath)
+
+        let input = Pipe()
+        let output = Pipe()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: options.selfPath)
+        process.arguments = ["instance", "--config", configPath]
+        var environment = ProcessInfo.processInfo.environment
+        environment["MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE"] = "roombench.\(startedAt).\(identifier.lowercased())"
+        environment["MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT"] = directory + "/app-support"
+        process.environment = environment
+        process.standardInput = input
+        process.standardOutput = output
+        let errorPath = directory + "/stderr-" + String(launch) + ".txt"
+        guard FileManager.default.createFile(atPath: errorPath, contents: nil),
+              let errorHandle = FileHandle(forWritingAtPath: errorPath) else {
+            throw BenchProcessError.failed("无法创建 \(errorPath)")
+        }
+        _ = try? errorHandle.seekToEnd()
+        process.standardError = errorHandle
+        try process.run()
+        handle.attach(process: process, launch: launch, stdin: input.fileHandleForWriting, stdout: output.fileHandleForReading)
+        recordPIDs()
+        note("实例 \(identifier)（\(name)，\(gate == "probe" ? "显式回环探针会话" : "生产全局停机门禁")）：pid \(process.processIdentifier)")
+    }
+
+    private func recordPIDs() {
+        var pids: [String: Any] = [:]
+        for (identifier, handle) in instances { pids["instance-" + identifier] = NSNumber(value: handle.pid) }
+        for (identifier, sim) in sims { pids["sim-" + identifier] = NSNumber(value: sim.pid) }
+        pids["orchestrator"] = NSNumber(value: ProcessInfo.processInfo.processIdentifier)
+        writeJSON(pids, to: options.out + "/pids.json")
+    }
+
+    /// 启动后的隔离核验：门禁模式如实上报、全部处于失能、各进程实际绑定的套接字、以及「停掉一台模拟器只有它对应的 DS 掉线」。
+    func verifyIsolation() throws {
+        begin("2P-1.2", "隔离核验")
+        for identifier in order {
+            let status = instance(identifier).status()
+            let probe = instance(identifier).gate == "probe"
+            check("2P-1.2", "\(identifier) 的门禁模式：\(probe ? "回环探针豁免生效中，全局停机监听未就绪" : "全局停机监听就绪、不走豁免")",
+                  benchFlag(status, probe ? "stopGateExempt" : "globalStopReady") && benchFlag(status, "probeSession") == probe
+                      && benchFlag(status, "canEnable") && benchText(status, "commState") == "connected",
+                  "stopGateExempt=\(benchFlag(status, "stopGateExempt")) globalStopReady=\(benchFlag(status, "globalStopReady")) probeSession=\(benchFlag(status, "probeSession")) canEnable=\(benchFlag(status, "canEnable"))")
+            check("2P-1.2", "\(identifier) 启动后处于失能", !benchFlag(status, "enabled") && !benchFlag(status, "estopLatched"), "")
+        }
+        verifyPlannedPortsBound(order.flatMap { identifier -> [UInt16] in
+            let ports = ports(for: identifier)
+            return [ports.control, ports.response, ports.tcp]
+        }, what: "实例与模拟器的 12 个机器人链路端口", evidence: "sockets.txt", alsoCheckProductionPorts: true)
+        // 反证：停住 A 的模拟器（SIGSTOP），只有 A 掉线，其余三台照常连着且还在收包。
+        // 收包计数每秒才更新一次，采样窗口留到 2.2 秒以上，保证至少跨过两个统计周期。
+        let sim = sims["A"]!
+        kill(sim.pid, SIGSTOP)
+        let before = order.filter { $0 != "A" }.map { ($0, benchNumber(instance($0).status(), "rxCount") ?? 0) }
+        let dropped = instance("A").wait(timeout: 4) { benchText($0, "commState") != "connected" }
+        Thread.sleep(forTimeInterval: 2.2)
+        let others = order.filter { $0 != "A" }.map { identifier -> (String, Bool, Int) in
+            let status = instance(identifier).status()
+            let previous = before.first { $0.0 == identifier }?.1 ?? 0
+            return (identifier, benchText(status, "commState") == "connected", (benchNumber(status, "rxCount") ?? 0) - previous)
+        }
+        kill(sim.pid, SIGCONT)
+        let othersFine = others.allSatisfy { $0.1 && $0.2 > 20 }
+        check("2P-1.1", "停住 A 的模拟器后只有 A 掉线，H / B / C 仍连着且继续收包（\(others.map { "\($0.0)：\($0.2) 包" }.joined(separator: "，"))）",
+              dropped && othersFine, "A 掉线=\(dropped)；其余=\(others.map { "\($0.0) 连接=\($0.1) 收包=\($0.2)" })")
+        let back = instance("A").wait(timeout: 6) { benchText($0, "commState") == "connected" }
+        check("2P-1.1", "恢复 A 的模拟器后 A 重新连上自己的模拟器", back && benchText(instance("A").status(), "host") == "127.0.0.1", "")
+    }
+
+    /// 用 lsof 读回本驱动各进程此刻实际绑定的套接字，核对给定的一组规划端口：都已绑上，且每个只属于一个进程。
+    /// `alsoCheckProductionPorts` 时顺带确认正式端口 1110 / 1150 / 1740 / 19795 一个都没被占。只读；没有 lsof 就记未验证。
+    func verifyPlannedPortsBound(_ planned: [UInt16], what: String, evidence: String, alsoCheckProductionPorts: Bool = false) {
+        var text = ""
+        #if !os(Windows)
+        let pids = order.flatMap { [String(instance($0).pid), String(sims[$0]?.pid ?? 0)] }.filter { $0 != "0" }
+            // 链路中继跑在编排器进程里：编排器自己一并列入
+            + [String(ProcessInfo.processInfo.processIdentifier)]
+        if let output = BenchRun.capture(executable: "/usr/sbin/lsof", arguments: ["-nP", "-a", "-i", "-p", pids.joined(separator: ",")]) {
+            text = output
+        }
+        #endif
+        if text.isEmpty {
+            unverified("2P-1.1", "用 lsof 读回各进程实际绑定的套接字（\(what)）", "本机没有 lsof 或它没有输出")
+            return
+        }
+        FileManager.default.createFile(atPath: options.out + "/" + evidence, contents: Data(text.utf8))
+        // 每个规划端口恰好出现在一个进程名下
+        var owners: [UInt16: Set<String>] = [:]
+        var sawProductionPort = false
+        for line in text.split(separator: "\n") {
+            let columns = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+            guard columns.count >= 9, let local = columns[8].split(separator: "->").first, let portText = local.split(separator: ":").last,
+                  let port = UInt16(portText) else { continue }
+            if [UInt16(1110), 1150, 1740, 19795].contains(port) { sawProductionPort = true }
+            owners[port, default: []].insert(columns[1])
+        }
+        let missing = planned.filter { owners[$0] == nil }
+        let shared = planned.filter { (owners[$0]?.count ?? 0) > 1 }
+        check("2P-1.1", "lsof：\(what)（共 \(planned.count) 个端口）都已绑上，且每个只属于一个进程", missing.isEmpty && shared.isEmpty,
+              "没绑上：\(missing)；被多个进程绑定：\(shared.map { "\($0)×\(owners[$0]!.count)" })")
+        if alsoCheckProductionPorts {
+            check("2P-1.1", "lsof：没有进程占用正式端口 1110 / 1150 / 1740 / 19795", !sawProductionPort, "")
+        }
+    }
+
+    func allPorts() -> [UInt16] {
+        var all = [roomPort, relayPort]
+        for identifier in order {
+            let ports = ports(for: identifier)
+            all += [ports.control, ports.response, ports.tcp]
+        }
+        return all
+    }
+
+    /// 跑一个只读命令并取它的标准输出；命令不存在返回 nil。
+    static func capture(executable: String, arguments: [String]) -> String? {
+        guard FileManager.default.isExecutableFile(atPath: executable) else { return nil }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return String(data: data, encoding: .utf8)
+    }
+
+    // MARK: 收尾
+
+    /// 结束本驱动拉起的全部子进程并复核：实例走正常退出，模拟器 terminate；之后每个规划端口都必须能重新绑上。
+    func teardown() {
+        print("\n== 收尾")
+        fflush(stdout)
+        relay?.stop()
+        let began = benchNowNS()
+        var exits: [String: Any] = [:]
+        // 成员先退、房主后退。
+        for identifier in order.reversed() {
+            // 场景里已经退出的（被 kill -9 的房主、正常退出的房主）同样记下退出状态
+            for (index, process) in (instances[identifier]?.launched ?? []).enumerated() where !process.isRunning {
+                exits[identifier + "#" + String(index + 1)] = ["pid": NSNumber(value: process.processIdentifier), "forcedKill": false,
+                                                              "status": NSNumber(value: process.terminationStatus),
+                                                              "reason": NSNumber(value: process.terminationReason.rawValue),
+                                                              "exitedDuringScenario": true]
+            }
+            guard let process = instances[identifier]?.process, process.isRunning else { continue }
+            let key = identifier + "#" + String(launches[identifier] ?? 1)
+            _ = instances[identifier]?.call(["cmd": "quit"], timeout: 5)
+            let deadline = benchNowNS() &+ 5_000_000_000
+            while process.isRunning, benchNowNS() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+            let forced = process.isRunning
+            benchTerminate(process)
+            exits[key] = ["pid": NSNumber(value: process.processIdentifier), "forcedKill": forced,
+                          "status": NSNumber(value: process.terminationStatus), "reason": NSNumber(value: process.terminationReason.rawValue)]
+        }
+        for (_, sim) in sims { sim.stop() }
+        Thread.sleep(forTimeInterval: 0.3)
+        // 端口复核两路证据：逐个重绑（TCP 一路容得下没有主的 TIME_WAIT 连接），以及 lsof 里没有任何带进程名的套接字。
+        let all = allPorts()
+        let busy = all.filter { !benchPortIsFree($0, tolerateTimeWait: true) }
+        var held: [UInt16] = []
+        var listingText = ""
+        for port in all {
+            // lsof 的表头以 COMMAND 开头、没有主的 TIME_WAIT 连接行首是空格：带进程名的行才算有人占着
+            guard let listing = BenchRun.capture(executable: "/usr/sbin/lsof", arguments: ["-nP", "-iTCP:\(port)", "-iUDP:\(port)"]),
+                  !listing.isEmpty else { continue }
+            listingText += "--- 端口 \(port)\n" + listing + "\n"
+            let owned = listing.split(separator: "\n").contains { line in
+                let text = String(line)
+                return !text.isEmpty && text.first != " " && !text.hasPrefix("COMMAND")
+            }
+            if owned { held.append(port) }
+        }
+        FileManager.default.createFile(atPath: options.out + "/cleanup-sockets.txt", contents: Data(listingText.utf8))
+        check("收尾", "全部规划端口已释放（\(all.count) 个逐个重绑；lsof 里没有任何一个还带进程名）", busy.isEmpty && held.isEmpty,
+              "重绑失败：\(busy)；lsof 仍列出进程：\(held)")
+        let forced = exits.filter { (($0.value as? [String: Any])?["forcedKill"] as? Bool) == true }.keys.sorted()
+        check("收尾", "全部实例经正常退出路径结束（没有被强杀的）", forced.isEmpty, "被强杀：\(forced)")
+        var leftover: [String] = []
+        for (identifier, handle) in instances where handle.isRunning { leftover.append("instance-\(identifier):\(handle.pid)") }
+        for (identifier, sim) in sims where sim.isRunning { leftover.append("sim-\(identifier):\(sim.pid)") }
+        check("收尾", "本驱动拉起的进程全部退出", leftover.isEmpty, "仍在运行：\(leftover)")
+        var touched: [String] = []
+        for identifier in order {
+            for directory in evidenceDirectories(for: identifier) {
+                let path = directory + "/app-support"
+                if let names = try? FileManager.default.contentsOfDirectory(atPath: path), !names.isEmpty { touched.append(identifier) }
+            }
+        }
+        check("2P-1.1", "数据目录隔离：没有实例往自己的数据目录覆盖值里写东西", touched.isEmpty, "写入了：\(touched)")
+        let after = BenchRun.snapshotProductionDirectory()
+        let changed = after.filter { productionSnapshot[$0.key] != $0.value }.keys.sorted()
+        let removed = productionSnapshot.keys.filter { after[$0] == nil }.sorted()
+        if productionSnapshot.isEmpty {
+            unverified("2P-1.1", "正式数据目录在联测期间没有新增或改动的文件", "联测在取快照之前就失败了")
+        } else {
+            check("2P-1.1", "正式数据目录在联测期间没有新增或改动的文件（\(productionSnapshot.count) 项）", changed.isEmpty && removed.isEmpty,
+                  "变化 \(changed.count) 项：\(changed.prefix(8))；消失 \(removed.count) 项：\(removed.prefix(8))")
+        }
+        var suites: [String] = []
+        for identifier in order {
+            let suite = "roombench.\(startedAt).\(identifier.lowercased())"
+            if let domains = BenchRun.capture(executable: "/usr/bin/defaults", arguments: ["domains"]), domains.contains(suite) { suites.append(suite) }
+        }
+        if suites.isEmpty, !order.isEmpty, BenchRun.capture(executable: "/usr/bin/defaults", arguments: ["domains"]) != nil {
+            check("2P-1.1", "设置域隔离：逐实例的隔离设置域一个都没有被写出来", true, "")
+        } else if suites.isEmpty {
+            unverified("2P-1.1", "设置域隔离：逐实例的隔离设置域一个都没有被写出来", "本机没有 defaults 命令")
+        } else {
+            check("2P-1.1", "设置域隔离：逐实例的隔离设置域一个都没有被写出来", false, "出现了：\(suites)")
+        }
+        cleanup = ["beganAt": NSNumber(value: began), "endedAt": NSNumber(value: benchNowNS()), "exits": exits,
+                   "busyPorts": busy.map { NSNumber(value: $0) }, "portsStillListedWithAProcess": held.map { NSNumber(value: $0) },
+                   "relayPairsLeft": NSNumber(value: relay?.pairCount ?? 0),
+                   "launchDirectories": launchDirectories, "leftoverProcesses": leftover,
+                   "productionDirectoryChanged": changed, "productionDirectoryRemoved": removed]
+        writeJSON(cleanup, to: options.out + "/cleanup.json")
+    }
+
+    /// 正式数据目录里每个文件的修改时间：用来证明联测没有碰它。
+    static func snapshotProductionDirectory() -> [String: Double] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let root = home + "/Library/Application Support/MatchSticksDriverStaion"
+        guard let enumerator = FileManager.default.enumerator(atPath: root) else { return [:] }
+        var snapshot: [String: Double] = [:]
+        while let name = enumerator.nextObject() as? String {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: root + "/" + name) else { continue }
+            snapshot[name] = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        }
+        return snapshot
+    }
+
+    // MARK: 时钟标定
+
+    /// 两项标定：① 逐实例 ping——实例回的时钟读数必须落在编排器「发出之后、收到之前」，两个进程读的才是同一个钟；
+    /// ② 回环 UDP 单程时延——控制环的采样点在发送系统调用之后，机器人那边晚多久收到，用同一类套接字量出来。
+    func calibrateClock() throws {
+        begin("2P-1.9", "时钟标定")
+        var report: [String: Any] = [:]
+        for identifier in order {
+            var samples: [[String: UInt64]] = []
+            for _ in 0..<300 {
+                let issued = benchNowNS()
+                guard let reply = instance(identifier).call(["cmd": "ping"], timeout: 5),
+                      let result = reply["result"] as? [String: Any],
+                      let theirs = (result["t"] as? NSNumber)?.uint64Value else { continue }
+                samples.append(["issued": issued, "theirs": theirs, "answered": benchNowNS()])
+            }
+            pings[identifier] = samples
+            let outside = samples.filter { $0["theirs"]! < $0["issued"]! || $0["theirs"]! > $0["answered"]! }
+            let roundTrips = samples.map { Double($0["answered"]! &- $0["issued"]!) / 1000 }.sorted()
+            report[identifier] = ["samples": NSNumber(value: samples.count), "outside": NSNumber(value: outside.count),
+                                  "roundTripMicroseconds": BenchRun.stats(roundTrips)]
+            check("2P-1.9", "时钟标定 \(identifier)：\(samples.count) 次 ping，实例读数全部落在编排器的发出与收到之间（往返中位 \(Int(roundTrips.isEmpty ? 0 : roundTrips[roundTrips.count / 2])) µs）",
+                  !samples.isEmpty && outside.isEmpty, "有 \(outside.count) 次落在区间之外：两个进程读的不是同一个钟")
+        }
+        // 回环 UDP 单程时延：独立进程里起一个接收端，收到带时间戳的数据报就把自己的读数回传。
+        guard let port = benchPickPort(first: options.portBase + 900), port != 0 else {
+            calibration = report
+            unverified("2P-1.9", "回环 UDP 单程时延", "找不到探测端口")
+            return
+        }
+        let receiver = try? benchSpawn(executable: options.selfPath, arguments: ["clockrecv", "--port", String(port)],
+                                       environment: [:], stdoutPath: nil, stderrPath: options.out + "/clockrecv-stderr.txt")
+        defer { benchTerminate(receiver) }
+        let socket = SocketCompat.udpSocket()
+        guard socket >= 0, SocketCompat.setReceiveTimeout(socket, seconds: 1) else {
+            calibration = report
+            unverified("2P-1.9", "回环 UDP 单程时延", "建探测套接字失败")
+            return
+        }
+        var peer = SocketCompat.loopbackAddress(port: port)
+        Thread.sleep(forTimeInterval: 0.2)
+        func exchange() -> (sent: UInt64, received: UInt64, echoed: UInt64)? {
+            let sent = benchNowNS()
+            let datagram = Data(benchEncode64(sent))
+            guard SocketCompat.sendDatagram(socket, datagram, &peer) >= 0 else { return nil }
+            var source = SocketCompat.emptyAddress()
+            var buffer = [UInt8](repeating: 0, count: 64)
+            let count = SocketCompat.receiveFrom(socket, &buffer, buffer.count, &source)
+            guard count == 16 else { return nil }
+            let echoed = benchNowNS()
+            return (sent, benchDecode64(Array(buffer[0..<8])), echoed)
+        }
+        guard exchange() != nil else {
+            SocketCompat.closeSocket(socket)
+            calibration = report
+            unverified("2P-1.9", "回环 UDP 单程时延", "探测接收端没有应答")
+            return
+        }
+        udpProbe = []
+        for _ in 0..<2000 { if let sample = exchange() { udpProbe.append(sample) } }
+        for _ in 0..<250 {
+            Thread.sleep(forTimeInterval: 0.02)
+            if let sample = exchange() { udpProbe.append(sample) }
+        }
+        let stop = Data()
+        _ = SocketCompat.sendDatagram(socket, stop, &peer)
+        SocketCompat.closeSocket(socket)
+        let oneWay = BenchRun.stats(udpProbe.map { Double($0.received &- $0.sent) / 1000 }.sorted())
+        let backToBack = BenchRun.stats(udpProbe.prefix(2000).map { Double($0.received &- $0.sent) / 1000 }.sorted())
+        let paced = BenchRun.stats(udpProbe.dropFirst(2000).map { Double($0.received &- $0.sent) / 1000 }.sorted())
+        report["loopbackUDP"] = ["samples": NSNumber(value: udpProbe.count), "oneWayMicroseconds": oneWay,
+                                 "backToBack": backToBack, "paced20ms": paced]
+        note(String(format: "回环 UDP 单程时延（发送后立刻取钟 → 对方 recvfrom 返回后立刻取钟）：%d 个样本，中位 %.0f µs，p99 %.0f µs，最大 %.0f µs",
+                    udpProbe.count, oneWay["median"]?.doubleValue ?? 0, oneWay["p99"]?.doubleValue ?? 0, oneWay["max"]?.doubleValue ?? 0))
+        calibration = report
+        writeJSON(report, to: options.out + "/clock-calibration.json")
+    }
+
+    static func stats(_ sorted: [Double]) -> [String: NSNumber] {
+        guard !sorted.isEmpty else { return [:] }
+        func percentile(_ fraction: Double) -> NSNumber { NSNumber(value: sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * fraction))]) }
+        return ["count": NSNumber(value: sorted.count), "min": percentile(0), "median": percentile(0.5),
+                "p99": percentile(0.99), "max": percentile(1)]
+    }
+
+    // MARK: 事后分析（读各实例落盘的控制包）
+
+    struct ControlEdges {
+        var autoEnable: UInt64?
+        var transitionDisable: UInt64?
+        var teleopEnable: UInt64?
+        var endDisable: UInt64?
+        var enabledPackets = 0
+        var packets = 0
+        /// 各给定时刻之后的首个使能包 / 失能包。
+        var enabledAfter: [UInt64: UInt64] = [:]
+        var disabledAfter: [UInt64: UInt64] = [:]
+        /// 各给定时刻之后还出现过使能包（本机停机之后不该再有）。
+        var enabledAfterMoment: [UInt64: Int] = [:]
+        /// 各关键时刻的首个失能包之后，又出现的使能包个数。
+        var enabledAfterDisable: [UInt64: Int] = [:]
+    }
+
+    /// 某个实例历次进程的房间事件记录（kind / value / detail / seq，以及实例状态泵观察到它的时间 t），按时间排好。
+    func roomEventRecords(_ identifier: String) -> [[String: Any]] {
+        var records: [[String: Any]] = []
+        for directory in evidenceDirectories(for: identifier) {
+            guard let text = try? String(contentsOfFile: directory + "/room-events.jsonl", encoding: .utf8) else { continue }
+            for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+                if let record = benchParse(String(line)) { records.append(record) }
+            }
+        }
+        return records.sorted { (($0["t"] as? NSNumber)?.uint64Value ?? 0) < (($1["t"] as? NSNumber)?.uint64Value ?? 0) }
+    }
+
+    /// 某个实例在一次事件之后第一次被武装到下一局的时间（实例状态泵观察到 matchArmed 的时刻）；没有就是 nil。
+    func nextArming(_ identifier: String, after moment: UInt64) -> UInt64? {
+        roomEventRecords(identifier).first {
+            ($0["kind"] as? String) == "matchArmed" && (($0["t"] as? NSNumber)?.uint64Value ?? 0) > moment
+        }.flatMap { ($0["t"] as? NSNumber)?.uint64Value }
+    }
+
+    /// 读一个实例的控制包记录（历次进程一起读，按时间窗口取）：窗口内四个切点的首个控制包、使能包总数，
+    /// 以及各关键时刻之后的首个使能 / 失能包。`moments` 里每个时刻另数「首个失能包之后又出现的使能包」。
+    func controlEdges(_ identifier: String, from: UInt64, to: UInt64, moments: [UInt64] = []) -> ControlEdges {
+        var edges = ControlEdges()
+        for directory in evidenceDirectories(for: identifier) {
+            edges = controlEdges(edges, file: directory + "/control.jsonl", from: from, to: to, moments: moments)
+        }
+        return edges
+    }
+
+    private func controlEdges(_ edges: ControlEdges, file path: String, from: UInt64, to: UInt64, moments: [UInt64]) -> ControlEdges {
+        var edges = edges
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return edges }
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard line.contains("\"dir\":\"controlOut\""), let packet = benchParse(String(line)),
+                  let at = (packet["t"] as? NSNumber)?.uint64Value, at >= from else { continue }
+            if at > to { continue }
+            edges.packets += 1
+            guard let enabled = packet["enabled"] as? Bool, let mode = benchNumber(packet, "mode") else { continue }
+            if edges.autoEnable == nil, enabled, mode == 2 { edges.autoEnable = at }
+            if let auto = edges.autoEnable, edges.transitionDisable == nil, at > auto, !enabled { edges.transitionDisable = at }
+            if let transition = edges.transitionDisable, edges.teleopEnable == nil, at > transition, enabled, mode == 0 { edges.teleopEnable = at }
+            if let teleop = edges.teleopEnable, edges.endDisable == nil, at > teleop, !enabled { edges.endDisable = at }
+            if enabled { edges.enabledPackets += 1 }
+            for moment in moments where at >= moment {
+                if enabled {
+                    if edges.enabledAfter[moment] == nil { edges.enabledAfter[moment] = at }
+                    // 「处理完之后不该再有使能包」数的是首个失能包之后又冒出来的那些；事件那一瞬还在使能的最后一个常规包不算
+                    if let first = edges.disabledAfter[moment], at > first { edges.enabledAfterDisable[moment, default: 0] += 1 }
+                } else if edges.disabledAfter[moment] == nil {
+                    edges.disabledAfter[moment] = at
+                }
+            }
+        }
+        return edges
+    }
+
+    static let events = [("start", "autoEnable"), ("transition", "transitionDisable"), ("teleop", "teleopEnable"), ("end", "endDisable")]
+
+    func analyze() {
+        begin("2P-1.9", "同步偏差与停机时延（读控制包记录）")
+        var perRound: [[String: Any]] = []
+        var cleanSpreads: [String: [Double]] = [:]
+        var pairSpreads: [String: [Double]] = [:]
+        var lateness: [String: [Double]] = [:]
+        for round in rounds {
+            let to = round.endedAt &+ 1_000_000_000
+            var edges: [String: ControlEdges] = [:]
+            var entry: [String: Any] = ["label": round.label, "item": round.item, "participants": round.participants,
+                                        "tStartCommand": NSNumber(value: round.startedAt), "tEnd": NSNumber(value: round.endedAt),
+                                        "completesNaturally": round.completesNaturally]
+            for identifier in order {
+                edges[identifier] = controlEdges(identifier, from: round.startedAt, to: to)
+                entry[identifier + ".enabledPackets"] = NSNumber(value: edges[identifier]!.enabledPackets)
+                var times: [String: NSNumber] = [:]
+                for (_, key) in BenchRun.events { times[key] = NSNumber(value: edges[identifier]!.value(forKey: key)) }
+                entry[identifier + ".edges"] = times
+            }
+            // 未参赛的成员：整局零使能包
+            for identifier in order where !round.participants.contains(identifier) {
+                check("2P-1.7", "\(round.label)：未 Ready 的 \(identifier) 整局零使能包（收到 \(edges[identifier]!.packets) 个控制包）",
+                      edges[identifier]!.enabledPackets == 0, "出现了 \(edges[identifier]!.enabledPackets) 个使能包")
+            }
+            var spreads: [String: Any] = [:]
+            for (event, key) in BenchRun.events {
+                let valid = round.participants.filter { edges[$0]!.value(forKey: key) != 0 }
+                guard valid.count >= 2 else { continue }
+                let values = valid.map { edges[$0]!.value(forKey: key) }
+                let spread = Double(values.max()! &- values.min()!) / 1_000_000
+                spreads[event] = NSNumber(value: spread)
+                if round.completesNaturally, valid.count == round.participants.count {
+                    cleanSpreads[event, default: []].append(spread)
+                    for i in 0..<valid.count {
+                        for j in (i + 1)..<valid.count {
+                            let pair = [valid[i], valid[j]].sorted().joined(separator: "↔")
+                            pairSpreads["\(pair)|\(event)", default: []].append(Double(values[i] &- values[j] < 0 ? values[j] &- values[i] : values[i] &- values[j]) / 1_000_000)
+                        }
+                    }
+                    if let schedule = round.schedule, let hostStart = edges["H"]?.autoEnable, hostStart > 0 {
+                        let offsets: [String: Double] = ["start": 0, "transition": Double(schedule.auto),
+                                                         "teleop": Double(schedule.auto + schedule.transition),
+                                                         "end": Double(schedule.auto + schedule.transition + schedule.teleop)]
+                        for identifier in valid {
+                            lateness["\(identifier)|\(event)", default: []].append(Double(edges[identifier]!.value(forKey: key) &- hostStart) / 1_000_000 - offsets[event]!)
+                        }
+                    }
+                }
+            }
+            entry["spreadMilliseconds"] = spreads
+            perRound.append(entry)
+        }
+        deviations = ["perRound": perRound,
+                      "cleanRoundsSpreadMilliseconds": cleanSpreads.mapValues { BenchRun.stats($0.sorted()) },
+                      "pairSpreadMilliseconds": pairSpreads.mapValues { BenchRun.stats($0.sorted()) },
+                      "latenessAgainstHostScheduleMilliseconds": lateness.mapValues { BenchRun.stats($0.sorted()) },
+                      "measurement": "每个切点取该实例控制环发出的首个对应控制包（Auto 使能、Transition 失能、Teleop 使能、结束失能）；时间戳在 sendto 返回后立刻取自系统单调时钟；同一台机器各进程读同一个钟（见 clock-calibration.json）；本机没有 BPF 权限，取不到单点 pcap"]
+        for (event, values) in cleanSpreads.sorted(by: { $0.key < $1.key }) {
+            let stats = BenchRun.stats(values.sorted())
+            note(String(format: "干净局 %@ 切点的全员极差（最大值 − 最小值）：%d 局，最大 %.1f ms，中位 %.1f ms",
+                        event, values.count, stats["max"]?.doubleValue ?? 0, stats["median"]?.doubleValue ?? 0))
+        }
+        // 0.35 秒是 ADR-0024 给出的待核定目标：按实测极差报告每一项是否落在目标内，不替用户下采纳结论。
+        for (event, values) in cleanSpreads.sorted(by: { $0.key < $1.key }) where !values.isEmpty {
+            let worst = values.max() ?? 0
+            let inside = values.filter { $0 <= 350 }.count
+            note(String(format: "%@ 切点：%d / %d 个干净局的极差不超过 350 ms，最差 %.1f ms", event, inside, values.count, worst))
+        }
+        // 停机时延：事件之后该实例控制环发出的首个失能包
+        var latencies: [[String: Any]] = []
+        for moment in latencyMoments {
+            // 窗口止于这个实例下一次被武装（之后的使能属于下一局）；没有下一局就往后看 30 秒。
+            let until = min(moment.at &+ 30_000_000_000, nextArming(moment.instance, after: moment.at).map { $0 &- 50_000_000 } ?? UInt64.max)
+            let edges = controlEdges(moment.instance, from: moment.at &- 50_000_000, to: until, moments: [moment.at])
+            var entry: [String: Any] = ["name": moment.name, "instance": moment.instance, "tEvent": NSNumber(value: moment.at),
+                                        "windowEnd": NSNumber(value: until)]
+            if let first = edges.disabledAfter[moment.at] {
+                let sinceDone = Double(first &- moment.at) / 1_000_000
+                let sinceIssued = moment.issued > 0 ? Double(first &- moment.issued) / 1_000_000 : sinceDone
+                let afterwards = edges.enabledAfterDisable[moment.at] ?? 0
+                entry["firstDisabledPacket"] = NSNumber(value: first)
+                entry["millisecondsAfterHandled"] = NSNumber(value: sinceDone)
+                entry["millisecondsAfterIssued"] = NSNumber(value: sinceIssued)
+                // 处理完之后、这个实例下一次被武装之前，不该再有使能包
+                entry["enabledPacketsAfterFirstDisable"] = NSNumber(value: afterwards)
+                if let limit = moment.limitMilliseconds {
+                    check("2P-1.12", "\(moment.name)：\(moment.instance) 在 \(String(format: "%.2f", sinceDone)) ms 内发出首个失能控制包（上限 \(Int(limit)) ms），之后到下一次武装前使能包 \(afterwards) 个",
+                          sinceDone <= limit && afterwards == 0, "首个失能包在 \(sinceDone) ms；之后仍有 \(afterwards) 个使能包")
+                }
+            } else {
+                entry["firstDisabledPacket"] = NSNull()
+                if let limit = moment.limitMilliseconds {
+                    check("2P-1.12", "\(moment.name)：\(moment.instance) 在 \(Int(limit)) ms 内发出首个失能控制包", false, "30 秒内没有看到失能控制包")
+                }
+            }
+            latencies.append(entry)
+        }
+        writeJSON(deviations, to: options.out + "/sync-deviation.json")
+        self.latencies = ["moments": latencies]
+        writeJSON(self.latencies, to: options.out + "/latencies.json")
+    }
+
+    // MARK: 结论
+
+    func writeSummary() {
+        var items: [String: Any] = [:]
+        for (item, tally) in tallies {
+            items[item] = ["status": tally.failed > 0 ? "失败" : (tally.passed > 0 ? "通过" : "未验证"),
+                           "passed": NSNumber(value: tally.passed), "failed": NSNumber(value: tally.failed),
+                           "unverified": NSNumber(value: tally.unverified), "failedNames": tally.failedNames]
+        }
+        let summary: [String: Any] = [
+            "baselineSHA": options.sha,
+            "startedAt": NSNumber(value: startedAt),
+            "startedWallClock": ISO8601DateFormatter().string(from: Date()),
+            "endedAt": NSNumber(value: benchNowNS()),
+            "durationSeconds": NSNumber(value: benchSeconds(benchNowNS() &- startedAt)),
+            "portPlan": portPlan,
+            "roomCode": roomCode,
+            "checks": NSNumber(value: checkCount), "failures": NSNumber(value: failures), "unverified": NSNumber(value: unverifiedCount),
+            "items": items,
+            "calibration": calibration,
+            "cleanup": cleanup,
+        ]
+        writeJSON(summary, to: options.out + "/summary.json")
+        print("\n== 汇总：\(checkCount) 项检查，\(failures) 项失败，\(unverifiedCount) 项未验证；证据目录 \(options.out)")
+        for item in items.keys.sorted() {
+            let entry = items[item] as! [String: Any]
+            print("   \(item)：\(entry["status"]!)（通过 \(entry["passed"]!)，失败 \(entry["failed"]!)，未验证 \(entry["unverified"]!)）")
+        }
+        fflush(stdout)
+    }
+}
+
+extension BenchRun.ControlEdges {
+    func value(forKey key: String) -> UInt64 {
+        switch key {
+        case "autoEnable": return autoEnable ?? 0
+        case "transitionDisable": return transitionDisable ?? 0
+        case "teleopEnable": return teleopEnable ?? 0
+        default: return endDisable ?? 0
+        }
+    }
+}
+
+func benchEncode64(_ value: UInt64) -> [UInt8] { (0..<8).map { UInt8(truncatingIfNeeded: value >> (8 * UInt64($0))) } }
+func benchDecode64(_ bytes: [UInt8]) -> UInt64 {
+    bytes.enumerated().reduce(UInt64(0)) { $0 | (UInt64($1.element) << (8 * UInt64($1.offset))) }
+}
+
+// MARK: 时钟标定的回环 UDP 接收端（独立进程）
+
+/// 收到带时间戳的数据报就把自己的读数放在最前面原路回给对方；收到空数据报即退出。
+func benchClockReceiverMain(_ arguments: [String]) -> Never {
+    var port: UInt16 = 0
+    var iterator = arguments.makeIterator()
+    while let flag = iterator.next() {
+        if flag == "--port" { port = UInt16(iterator.next() ?? "") ?? 0 }
+    }
+    let fd = SocketCompat.udpSocket()
+    guard fd >= 0, port > 0 else { exit(2) }
+    _ = SocketCompat.setReuseAddress(fd)
+    var address = SocketCompat.loopbackAddress(port: port)
+    guard SocketCompat.bindSocket(fd, &address) == 0 else { exit(3) }
+    while true {
+        var source = SocketCompat.emptyAddress()
+        var buffer = [UInt8](repeating: 0, count: 64)
+        let count = SocketCompat.receiveFrom(fd, &buffer, buffer.count, &source)
+        guard count > 0 else { break }
+        var reply = Data(benchEncode64(benchNowNS()))
+        reply.append(contentsOf: buffer[0..<count])
+        _ = SocketCompat.sendDatagram(fd, reply, &source)
+    }
+    exit(0)
+}

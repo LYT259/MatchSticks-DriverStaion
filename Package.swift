@@ -67,5 +67,13 @@ let package = Package(
             path: "Tests/DSCoreTests",
             swiftSettings: swiftV5
         ),
+        // 联机练习房间 5A 的本机多实例联测驱动（docs/bench-checklist.md 2P-1；scripts/room-bench.sh 按需运行）。
+        // 只用 DSCore / DSCoreFFI 的公开入口，不进全量清单，不随应用打包；built with --product DSCoreRoomBench
+        .executableTarget(
+            name: "DSCoreRoomBench",
+            dependencies: ["DSCore", "DSCoreFFI"],
+            path: "Tests/DSCoreRoomBench",
+            swiftSettings: swiftV5
+        ),
     ]
 )
