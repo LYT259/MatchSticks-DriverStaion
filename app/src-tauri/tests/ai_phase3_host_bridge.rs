@@ -97,3 +97,30 @@ fn policy_guardrails_round_trip_without_resetting_limits() {
     assert_eq!(result["data"]["lastStop"], "policy_tightened");
     assert_eq!(invoke(&core, "cutoff", json!({}))["data"]["policy"]["level"], "off");
 }
+
+#[test]
+fn cli_health_always_returns_structured_diagnostics() {
+    let core = Core::new().unwrap();
+    let res = invoke(&core, "cli_health", json!({}));
+    assert_eq!(res["ok"], true, "cli_health must not fail the whole envelope: {res}");
+    let data = &res["data"];
+    for key in [
+        "installed",
+        "binaryAvailable",
+        "onPath",
+        "shadowed",
+        "healthy",
+        "listening",
+        "tokenReady",
+    ] {
+        assert!(data[key].is_boolean(), "missing boolean field {key}: {data}");
+    }
+    assert!(data["authenticatedSessions"].is_i64(), "missing integer authenticatedSessions: {data}");
+    assert!(
+        data.get("pathIssue").is_some_and(|v| v.is_null() || v.is_string()),
+        "missing nullable string pathIssue: {data}"
+    );
+    assert_eq!(data["listening"], false);
+    assert_eq!(data["tokenReady"], false);
+    assert_eq!(data["authenticatedSessions"], 0);
+}

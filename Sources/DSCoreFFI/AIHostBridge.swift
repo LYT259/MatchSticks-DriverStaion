@@ -32,7 +32,20 @@ extension CoreBridge: AIDesktopDelegate {
         default: guard keys.isEmpty else { throw invalid }
         }
         if let action = AICLIPath.Action(rawValue: String(operation.dropFirst(4))), operation.hasPrefix("cli_") {
-            var report = try aiConfiguration.cliReport(action).objectValue ?? [:]
+            var report: [String: AIJSON]
+            if action == .health {
+                do {
+                    report = try aiConfiguration.cliReport(.health).objectValue ?? [:]
+                } catch let denial as AIDenial {
+                    report = AICLIPath.healthReport(installed: false, available: false, onPath: false,
+                                                    shadowed: false, pathIssue: denial.reason).objectValue ?? [:]
+                } catch {
+                    report = AICLIPath.healthReport(installed: false, available: false, onPath: false,
+                                                    shadowed: false, pathIssue: "unsafe_cli_path").objectValue ?? [:]
+                }
+            } else {
+                report = try aiConfiguration.cliReport(action).objectValue ?? [:]
+            }
             let current = withAIControl { aiServer }
             let valid = current?.tokenReady == true
             withAIControl {

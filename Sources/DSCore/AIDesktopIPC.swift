@@ -21,7 +21,18 @@ public struct AIDesktopConfiguration: Sendable {
     }
 
     public func cliReport(_ action: AICLIPath.Action) throws -> AIJSON {
-        try (cli ?? AICLIPath.bundled()).perform(action)
+        if action == .health {
+            do {
+                return try (cli ?? AICLIPath.bundled()).perform(.health)
+            } catch let denial as AIDenial {
+                return AICLIPath.healthReport(installed: false, available: false, onPath: false,
+                                              shadowed: false, pathIssue: denial.reason)
+            } catch {
+                return AICLIPath.healthReport(installed: false, available: false, onPath: false,
+                                              shadowed: false, pathIssue: "unsafe_cli_path")
+            }
+        }
+        return try (cli ?? AICLIPath.bundled()).perform(action)
     }
 
     public func audit(create: Bool) throws -> AIAuditLog {
