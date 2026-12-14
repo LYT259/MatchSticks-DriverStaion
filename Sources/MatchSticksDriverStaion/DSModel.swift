@@ -2,26 +2,19 @@ import SwiftUI
 import DSCore
 import Darwin
 
-// MARK: - 线程安全盒子：主线程写、控制环队列读（避免跨 actor 访问）
+// MARK: - 线程安全盒子：测试失能回调（主线程写、控制环/IPC 线程读，避免跨 actor 访问）
 
-final class SnapshotBox: @unchecked Sendable {
+final class DisableSenderBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var snapshot = DSClient.Snapshot()
+    private var sender: (() -> Void)?
 
-    func set(_ s: DSClient.Snapshot) {
-        lock.lock(); snapshot = s; lock.unlock()
+    func set(_ value: (() -> Void)?) {
+        lock.lock(); sender = value; lock.unlock()
     }
 
-    func publishStop(estop: Bool) {
-        lock.lock()
-        snapshot.control.enabled = false
-        snapshot.control.estop = estop
-        lock.unlock()
-    }
-
-    func get() -> DSClient.Snapshot {
+    func get() -> (() -> Void)? {
         lock.lock(); defer { lock.unlock() }
-        return snapshot
+        return sender
     }
 }
 
@@ -163,8 +156,12 @@ final class DSModel {
         configureAppIcon: ((AppIconCenter) -> Void)? = nil,
         transportStartedForTest: Bool = false,
         nt4Server: NT4Server = NT4Server(port: 6767),
-        nt4ServerStartForTest: (() -> Void)? = nil
+        nt4ServerStartForTest: (() -> Void)? = nil,
+        client: DSClient = DSClient(),
+        aiConfiguration: AIDesktopConfiguration? = nil
     ) {
+        self.client = client
+        self.aiHost = AIDesktopHost(configuration: aiConfiguration ?? AIDesktopConfiguration())
         shortcuts = ShortcutManager(tap: globalStopTap ?? SessionStopTap())
         settings = SettingsStore(defaults: settingsDefaults ?? Self.resolvedSettingsDefaults())
         persistenceAllowed = persistenceEnabled ?? !Self.isAutoSim
@@ -174,6 +171,37 @@ final class DSModel {
         configureAppIcon?(appIconCenter)
         restoreIconPreferences()
         shortcuts.model = self
+        wireAIHostAndClient()
+    }
+
+    private func wireAIHostAndClient() {
+        let clientRef = client
+        let senderBox = disableSenderBox
+        aiHost.disableFlusher = {
+            if let sender = senderBox.get() {
+                sender()
+            } else {
+                clientRef.sendDisableNow()
+            }
+        }
+        aiHost.onStateChange = { [weak self] in
+            Task { @MainActor in
+                self?.syncStateFromAIHost()
+            }
+        }
+        client.snapshotProvider = { [aiHost] in aiHost.currentControlSnapshot() }
+        client.desktopFrameSent = { [aiHost] ids, sticks in aiHost.recordTransmittedFrame(ids, joysticks: sticks) }
+        client.heartbeatAge = { [heartbeatBox] in heartbeatBox.ageSeconds() }
+        client.eventHandler = { [weak self, aiHost] event in
+            aiHost.handleClientEventSynchronously(event, expectMainActorAck: self != nil)
+            guard let self else { return }
+            Task { @MainActor in
+                self.handle(event)
+                aiHost.acknowledgeClientEventFromMainActor()
+            }
+        }
+        aiHost.updateContextFromMainActor(aiMirrorState)
+        aiState = aiHost.currentUISnapshot()
     }
 
     // MARK: 连接与配置
@@ -270,9 +298,12 @@ final class DSModel {
         didSet {
             e2eSessionGeneration &+= 1
             protectActiveStopGate()
+            syncAIContextMirror()
         }
     }
-    var watchdogHealthy = true
+    var watchdogHealthy = true {
+        didSet { syncAIContextMirror() }
+    }
 
     /// 遥测显示合并（性能修复 2026-09-27）：应答包 50Hz 到达，逐包写 @Observable 属性
     /// 会让状态栏/安全栏/驾驶页每 20ms 失效重建一次。这里只暂存最新载荷，至少间隔
@@ -301,8 +332,12 @@ final class DSModel {
 
     // MARK: 机器人回传
 
-    var robotStatus = RobotStatus()
-    var robotTrace = RobotTrace()
+    var robotStatus = RobotStatus() {
+        didSet { syncAIContextMirror() }
+    }
+    var robotTrace = RobotTrace() {
+        didSet { syncAIContextMirror() }
+    }
     var batteryVolts: Float = 0
     var batteryHistory: [Float] = []
     var cpuCores: [[Float]] = []
@@ -396,7 +431,9 @@ final class DSModel {
         case transitionShift, allianceShift1, allianceShift2, allianceShift3, allianceShift4, endgame
         case finished
     }
-    var practicePhase: PracticePhase = .idle
+    var practicePhase: PracticePhase = .idle {
+        didSet { syncAIContextMirror() }
+    }
     /// 上次 tick 时的阶段剩余（随 tick 更新）；界面显示用 practiceDisplay(at:) 按时钟逐帧外推。
     var practiceRemaining: TimeInterval = 0
     var practiceAutoTime: TimeInterval = 15 {
@@ -560,10 +597,54 @@ final class DSModel {
     var cpuHistory: [CPUPoint] = []
     var lossHistory: [LossPoint] = []
 
+    // MARK: AI 桌面控制与权限（ADR-0025：与控制环共用同一互斥快照，重启不恢复旧授权）
+
+    private(set) var aiState: AIControlSnapshot = .initial
+    private(set) var aiAuditPage: AIAuditPageResult = AIAuditPageResult()
+    private(set) var aiCLIHealth: AICLIHealthReport? = nil
+    private(set) var aiLastError: String? = nil
+    var aiLifecycleMonitorOverrideForTest: Bool? = nil {
+        didSet { syncAIContextMirror() }
+    }
+
+    var aiEngaged: Bool { aiHost.isEngaged }
+    var aiControlLocked: Bool { aiHost.hasActiveControlOrDisable }
+    var aiBadge: AIBadgePresentation { AIBadgePresentation.resolve(from: aiState) }
+    var aiLifecycleMonitored: Bool { aiLifecycleMonitorOverrideForTest ?? !sessionObservers.isEmpty }
+
+    private var aiConfiguredHost: String? {
+        guard protocolKind == .ni, !manualIP.isEmpty else { return nil }
+        return manualIP
+    }
+
+    private var aiMirrorState: AIDesktopHost.MirrorState {
+        let peer: String? = {
+            if case .connected(let host) = commState { return host }
+            return nil
+        }()
+        return AIDesktopHost.MirrorState(
+            commConnected: commConnected,
+            peerHost: peer,
+            configuredHost: aiConfiguredHost,
+            watchdogHealthy: watchdogHealthy,
+            estopEngaged: estopEngaged,
+            remoteEstopReported: remoteEstopReported,
+            globalStopReady: globalEstopReady,
+            monitored: aiLifecycleMonitored,
+            robotCode: commConnected && robotTrace.hasRobotCode,
+            robotEnabled: commConnected && robotStatus.enabled,
+            practiceActive: practiceActive,
+            timeoutActive: timeoutActive,
+            mode: mode,
+            enabled: enabled
+        )
+    }
+
     // MARK: 内部
 
-    private let client = DSClient()
-    private let snapshotBox = SnapshotBox()
+    private let client: DSClient
+    private let aiHost: AIDesktopHost
+    private let disableSenderBox = DisableSenderBox()
     private let heartbeatBox = HeartbeatBox()
     private let radioTargetBox = RadioTargetBox()
     private let settings: SettingsStore
@@ -730,7 +811,8 @@ final class DSModel {
         GamepadInputManager.shared.start()
         rescanJoysticks()
 
-        client.snapshotProvider = { [snapshotBox] in snapshotBox.get() }
+        client.snapshotProvider = { [aiHost] in aiHost.currentControlSnapshot() }
+        client.desktopFrameSent = { [aiHost] ids, sticks in aiHost.recordTransmittedFrame(ids, joysticks: sticks) }
         syncClientConfig()
         client.heartbeatAge = { [heartbeatBox] in heartbeatBox.ageSeconds() }
         // 冷启动伪触发修复：HeartbeatBox 的 lastBeat 在模型创建时初始化，而 beat 定时器
@@ -739,9 +821,13 @@ final class DSModel {
         // 这里在控制环启动前同步喂一次，把年龄归零；定时器随即接管（真冻结仍会触发）。
         heartbeatBox.beat()
         client.recordSink = { [recorderBox] dir, data in recorderBox.record(dir, data) }
-        client.eventHandler = { [weak self] event in
+        client.eventHandler = { [weak self, aiHost] event in
+            aiHost.handleClientEventSynchronously(event, expectMainActorAck: self != nil)
             guard let self else { return }
-            Task { @MainActor in self.handle(event) }
+            Task { @MainActor in
+                self.handle(event)
+                aiHost.acknowledgeClientEventFromMainActor()
+            }
         }
         // radio 选址（root cause ②，2026-10-31 真机确认）：
         // - 普通自动 = 队号派生 10.T.E.1:80；manualRadioIP 可独立指定 Cudy 等第三方 radio，
@@ -816,17 +902,23 @@ final class DSModel {
     }
 
     private func syncClientConfig() {
+        let host = aiConfiguredHost
+        aiHost.beginConfigChange(configuredHost: host)
         client.updateConfig { cfg in
             cfg.teamNumber = self.teamNumber
             cfg.manualIP = self.manualIP.isEmpty ? nil : self.manualIP
             cfg.protocolKind = self.protocolKind
         }
+        aiHost.endConfigChange(configuredHost: host)
+        syncStateFromAIHost()
     }
 
     /// 机器人重搜动作：默认走真实 DSClient.refreshConnection()；测试注入记录闭包。
     var robotConnectionRefresher: (() -> Void)?
     var requestPulseSenderForTest: ((RequestWord) -> Void)?
-    var synchronousDisableSenderForTest: (() -> Void)?
+    var synchronousDisableSenderForTest: (() -> Void)? {
+        didSet { disableSenderBox.set(synchronousDisableSenderForTest) }
+    }
 
     /// 手动刷新机器人连接（迷你驾驶台刷新按钮）：未连接时执行真重搜
     /// （清 mDNS 解析节流/缓存、清 UDP 网卡缓存、重建发送候选）；已连接时拒绝——不打断活跃控制链路
@@ -935,7 +1027,10 @@ final class DSModel {
         let elapsed = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if self.enabled || self.practiceActive { self.shortcuts.checkWhileDriving() }
+                if self.enabled || self.practiceActive || self.aiEngaged { self.shortcuts.checkWhileDriving() }
+                if self.aiState.hasActiveCountdown || self.aiHost.isEngaged || self.aiHost.currentLevel != .off {
+                    self.syncStateFromAIHost()
+                }
                 guard let since = self.enabledSince else { return }
                 self.enabledElapsed = Date().timeIntervalSince(since)
             }
@@ -947,7 +1042,7 @@ final class DSModel {
     private var lastRescan = Date.distantPast
 
     func pollAndPublishSnapshot() {
-        if enabled || practiceActive { shortcuts.checkSecureInputWhileDriving() }
+        if enabled || practiceActive || aiEngaged { shortcuts.checkSecureInputWhileDriving() }
         // 控制路径（50Hz）：掉线槽当帧归零并重建；只有稳定在线时才使用 0.5s 周期防抖。
         let devices = hidPoller()
         var removedDevice = false
@@ -967,20 +1062,19 @@ final class DSModel {
             rebuildSlots(from: devices)
         }
 
-        var snap = DSClient.Snapshot()
-        snap.control.mode = mode
-        snap.control.enabled = enabled && watchdogHealthy && commConnected
-        snap.control.estop = estopEngaged
-        snap.alliance = alliance
         let wire = wireJoysticks
-        snap.joysticks = wire.data
-        snap.joystickDescriptors = wire.descriptors
-        snap.matchTime = practiceTimeTag
-        if !gameData.isEmpty { snap.gameData = gameData }
-        if !competition.isEmpty || matchType != 0 {
-            snap.matchInfo = .init(competition: competition, type: matchType)
-        }
-        snapshotBox.set(snap)
+        let matchInfo: DSClient.MatchInfo? = (!competition.isEmpty || matchType != 0)
+            ? .init(competition: competition, type: matchType) : nil
+        let syncResult = aiHost.syncMainActorTick(
+            mirror: aiMirrorState,
+            alliance: alliance,
+            physicalJoysticks: wire.data,
+            descriptors: wire.descriptors,
+            matchTime: practiceTimeTag,
+            gameData: gameData.isEmpty ? nil : gameData,
+            matchInfo: matchInfo
+        )
+        applyAIHostControlSync(enabled: syncResult.enabled, mode: syncResult.mode, stopReason: syncResult.stopReason)
         // UI 路径：可见手柄值 ~10Hz 节流发布（控制快照在上面已每 tick 发布）
         publishVisibleSlotsIfDue()
     }
@@ -1204,37 +1298,41 @@ final class DSModel {
               remoteEstopReported: remoteEstopReported)
     }
 
-    var canEnable: Bool { !timeoutActive && SafetyGate.canEnableNow(enableState) }
+    var canEnable: Bool { !timeoutActive && !aiControlLocked && SafetyGate.canEnableNow(enableState) }
 
     private func protectActiveStopGate() {
-        guard enabled || practiceActive else { return }
-        if !stopGateAllowsEnable { stopForGlobalEstopLoss() }
+        guard enabled || practiceActive || aiEngaged else { return }
+        if !stopGateAllowsEnable || (aiEngaged && !globalEstopReady) { stopForGlobalEstopLoss() }
     }
 
     func stopForGlobalEstopLoss() {
-        guard enabled || practiceActive else { return }
-        snapshotBox.publishStop(estop: estopEngaged)
+        guard enabled || practiceActive || aiEngaged else { return }
+        let stoppedAI = aiHost.stopFromMainActor(reason: "global stop lost", estop: estopEngaged, pauseAI: true, flushNow: aiEngaged)
         cancelPracticeForSafetyStop()
-        setEnabled(false, soundSource: .globalStopLoss)
+        if enabled {
+            setEnabled(false, soundSource: .globalStopLoss)
+        } else if stoppedAI {
+            refreshAIState()
+        }
         log(tr("全局急停监听失效：已强制失能并中止练习。请在「权限与帮助」重新检测。"))
     }
 
-    var latestPublishedSnapshotEnabled: Bool { snapshotBox.get().control.enabled }
+    var latestPublishedSnapshotEnabled: Bool { aiHost.latestPublishedSnapshot().control.enabled }
 
     /// 最近一次发布到控制环快照的 estop 位（UI 状态回归用：
     /// 验证急停触发/复位后快照同步刷新，不再依赖 50Hz 定时器时序）
-    var latestPublishedSnapshotEstop: Bool { snapshotBox.get().control.estop }
+    var latestPublishedSnapshotEstop: Bool { aiHost.latestPublishedSnapshot().control.estop }
 
-    var latestPublishedSnapshotMode: NIMode { snapshotBox.get().control.mode }
+    var latestPublishedSnapshotMode: NIMode { aiHost.latestPublishedSnapshot().control.mode }
 
     /// 最近一次发布到控制环快照的手柄数据（控制路径行为回归用）
-    var latestPublishedJoysticks: [JoystickData] { snapshotBox.get().joysticks }
+    var latestPublishedJoysticks: [JoystickData] { aiHost.latestPublishedSnapshot().joysticks }
 
     /// 最近一次发布到控制环快照的手柄描述符（与数据同序、同占位；回归用）
-    var latestPublishedJoystickDescriptors: [NICodec.JoystickDescriptor] { snapshotBox.get().joystickDescriptors }
+    var latestPublishedJoystickDescriptors: [NICodec.JoystickDescriptor] { aiHost.latestPublishedSnapshot().joystickDescriptors }
 
     /// 最近一次发布到控制环快照的 matchTime（Practice 剩余秒，与界面显示同一时间源）
-    var latestPublishedMatchTime: Float? { snapshotBox.get().matchTime }
+    var latestPublishedMatchTime: Float? { aiHost.latestPublishedSnapshot().matchTime }
 
     // MARK: 操作员指令（安全门全部集中在这里）
 
@@ -1242,7 +1340,7 @@ final class DSModel {
 
     func setEnabled(_ on: Bool) {
         if !on && practiceActive {
-            snapshotBox.publishStop(estop: estopEngaged)
+            aiHost.stopFromMainActor(reason: "operator", estop: estopEngaged, pauseAI: true)
             cancelPracticeForSafetyStop()
             log(tr("Practice 已由操作员中止"))
         }
@@ -1258,9 +1356,16 @@ final class DSModel {
             protectActiveStopGate()
             return
         }
+        if !on && soundSource == .operatorAction && aiEngaged {
+            aiHost.stopFromMainActor(reason: "operator", estop: estopEngaged, pauseAI: true, flushNow: true)
+            if !enabled {
+                log(tr("操作员停机：已中止 AI 控制并清空待审批请求"))
+                refreshAIState()
+                return
+            }
+        }
         let cancelsPracticeForLifecycle = !on && soundSource == .lifecycleBoundary && practiceActive
         if cancelsPracticeForLifecycle {
-            snapshotBox.publishStop(estop: estopEngaged)
             cancelPracticeForSafetyStop()
         }
         // 重复失能在 Practice 延迟阶段仍须中止计时器；其他重复指令保持幂等。
@@ -1271,6 +1376,14 @@ final class DSModel {
         }
         let abortsPractice = !on && soundSource == .operatorAction && practiceActive
         if on {
+            if aiControlLocked {
+                if aiEngaged {
+                    aiHost.stopFromMainActor(reason: "operator", estop: estopEngaged, pauseAI: true, flushNow: true)
+                    refreshAIState()
+                }
+                log(tr("拒绝使能：%@", tr("AI 控制或待审批进行中，请先暂停或切断 AI 后再手动使能。")))
+                return
+            }
             guard !timeoutActive else {
                 log(tr("拒绝使能：%@", tr("Timeout 进行中")))
                 return
@@ -1288,7 +1401,13 @@ final class DSModel {
         if on {
             sessionBeginIsPractice = soundSource == .automatic
         } else {
-            snapshotBox.publishStop(estop: estopEngaged)
+            if soundSource != .lifecycleBoundary {
+                aiHost.stopFromMainActor(
+                    reason: soundSource == .globalStopLoss ? "global stop lost" : "operator",
+                    estop: estopEngaged,
+                    pauseAI: soundSource != .automatic
+                )
+            }
             switch soundSource {
             case .operatorAction:
                 sessionEndContext = endContext ?? (.operatorDisable, "")
@@ -1303,17 +1422,20 @@ final class DSModel {
         enabled = on
         enabledSince = on ? Date() : nil
         if !on { enabledElapsed = 0 }
+        if on { aiHost.updateContextFromMainActor(aiMirrorState) }
         log(on ? "ENABLED（\(mode.displayName)）" : "Disabled")
         if soundSource == .operatorAction { playEnableDisableSound() }
         if !on {
             if abortsPractice { aStop() } else { pollAndPublishSnapshot() }
         }
+        if aiHost.currentLevel != .off { refreshAIState() }
     }
 
     func triggerEstop() {
         guard !estopEngaged else { return }
         let wasPracticing = practiceActive
-        snapshotBox.publishStop(estop: true)
+        let wasAIEngaged = aiEngaged
+        aiHost.stopFromMainActor(reason: "e-stop", estop: true, pauseAI: true, flushNow: wasAIEngaged)
         estopEngaged = true
         if wasPracticing {
             cancelPracticeForSafetyStop()
@@ -1332,6 +1454,7 @@ final class DSModel {
         log(tr("E-STOP 触发（Space）"))
         // 急停位上线之后的记录动作；记录器把失能瞬间 0.5 秒内的急停标记归到这次使能
         sessionRecorder.noteMark(.estop)
+        if aiHost.currentLevel != .off { refreshAIState() }
     }
 
     private func sendRequestPulse(_ request: RequestWord) {
@@ -1346,6 +1469,7 @@ final class DSModel {
     func resetEstop() {
         guard estopEngaged else { return }
         estopEngaged = false
+        aiHost.resetEstopFromMainActor()
         // 竞态修复（2026-09-27 E2E 发现）：请求脉冲持续 ~120ms，期间若快照盒仍是旧值
         // （estop=1），发出的包会同时带 restartCode 请求与 estop 位——模拟器/机器人
         // 先清锁存又被同包 estop 位重新锁上，复位永久失效。控制环与脉冲都排在本
@@ -1353,10 +1477,11 @@ final class DSModel {
         pollAndPublishSnapshot()
         sendRequestPulse(RequestWord(rebootRoboRIO: false, restartCode: true))
         log(tr("E-Stop 复位请求已发送（重启 robot code）"))
+        if aiHost.currentLevel != .off { refreshAIState() }
     }
 
     func rebootRoboRIO() {
-        guard !enabled && !practiceActive else {
+        guard !enabled && !practiceActive && !aiControlLocked else {
             log(tr("使能或 Practice 期间拒绝机器人维护操作"))
             return
         }
@@ -1366,7 +1491,7 @@ final class DSModel {
     }
 
     func restartRobotCode() {
-        guard !enabled && !practiceActive else {
+        guard !enabled && !practiceActive && !aiControlLocked else {
             log(tr("使能或 Practice 期间拒绝机器人维护操作"))
             return
         }
@@ -1379,7 +1504,7 @@ final class DSModel {
 
     func setAlliance(_ station: AllianceStation) {
         guard alliance != station else { return }
-        guard !enabled && !practiceActive else {
+        guard !enabled && !practiceActive && !aiControlLocked else {
             log(tr("使能或 Practice 期间拒绝切换联盟站位"))
             return
         }
@@ -1389,7 +1514,7 @@ final class DSModel {
 
     func setMode(_ m: NIMode) {
         guard mode != m else { return }
-        guard !practiceActive else {
+        guard !practiceActive && !aiControlLocked else {
             log(tr("Practice 进行中，拒绝操作员切换模式"))
             return
         }
@@ -1437,7 +1562,7 @@ final class DSModel {
 
     func selectOpMode(_ op: MRCOpModeInfo) {
         guard selectedOpModeHash != op.hash else { return }
-        guard !enabled && !practiceActive else {
+        guard !enabled && !practiceActive && !aiControlLocked else {
             log(tr("使能或 Practice 期间拒绝切换 OpMode"))
             return
         }
@@ -1514,11 +1639,17 @@ final class DSModel {
     }
 
     func aStop() {
+        if aiEngaged && mode == .autonomous {
+            aiHost.stopFromMainActor(reason: "a-stop", estop: estopEngaged, pauseAI: true, flushNow: true)
+            if enabled { setEnabled(false) }
+            refreshAIState()
+            return
+        }
         guard practiceActive else {
             if enabled && mode == .autonomous { setEnabled(false) }
             return
         }
-        snapshotBox.publishStop(estop: estopEngaged)
+        aiHost.stopFromMainActor(reason: "a-stop", estop: estopEngaged, pauseAI: true)
         practiceCountdownSpeech.stop()
         guard practiceActive else {
             practiceTimer?.invalidate()
@@ -1544,7 +1675,7 @@ final class DSModel {
     }
 
     func startTimeout() {
-        guard practiceSeasonYear == 2022, !timeoutActive, !practiceActive, !estopEngaged else { return }
+        guard practiceSeasonYear == 2022, !timeoutActive, !practiceActive, !estopEngaged, !aiControlLocked else { return }
         setEnabled(false, soundSource: .automatic)
         practiceAudio.stop()
         timeoutSequencer = TimeoutSequencer(duration: timeoutDuration)
@@ -1750,7 +1881,9 @@ final class DSModel {
 
     /// 测试入口：走与 client.eventHandler 相同的处理路径（干测试不启动控制环，事件由测试直接投递）
     func handleClientEventForTest(_ event: DSClient.Event) {
+        aiHost.handleClientEventSynchronously(event, expectMainActorAck: true)
         handle(event)
+        aiHost.acknowledgeClientEventFromMainActor()
     }
 
     private func handle(_ event: DSClient.Event) {
@@ -1759,6 +1892,12 @@ final class DSModel {
             let previousHost: String? = { if case .connected(let host) = commState { return host }; return nil }()
             let nextHost: String? = { if case .connected(let host) = s { return host }; return nil }()
             commState = s
+            if nextHost == nil, aiHost.currentLevel != .off {
+                let hostState = aiHost.currentSnapshotEnabledAndMode
+                if !hostState.enabled && enabled {
+                    applyAIHostControlSync(enabled: false, mode: hostState.mode, stopReason: hostState.lastStop)
+                }
+            }
             if nextHost == nil || previousHost != nextHost {
                 clearRotatingTelemetry()
             }
@@ -1858,7 +1997,8 @@ final class DSModel {
     /// 与本地急停同一处置强度，但不锁存本地急停位、不播音效：急停来自机器人，解除也靠机器人。
     private func stopForRemoteEstop() {
         let wasRunning = enabled || practiceActive
-        snapshotBox.publishStop(estop: estopEngaged)
+        let wasAIEngaged = aiEngaged
+        aiHost.stopFromMainActor(reason: "remote E-Stop", estop: estopEngaged, pauseAI: true, flushNow: wasAIEngaged)
         cancelPracticeForSafetyStop()
         robotStatus.estop = true
         if wasRunning {
@@ -1871,6 +2011,7 @@ final class DSModel {
         } else if !estopEngaged {
             log(tr("机器人回传 E-Stop：机器人解除急停前使能保持锁定。"))
         }
+        if aiHost.currentLevel != .off { refreshAIState() }
     }
 
     /// 发布暂存的遥测到可观察属性（≥100ms 一次；见 pendingResponse 注释）
@@ -1982,7 +2123,7 @@ final class DSModel {
     /// 原槽位真正留洞，其余卡片不动。源槽位为空洞、落点越界、原地不动，或末位拖到末尾（结果位置
     /// 不变）一律忽略——不重写座次记忆，离线设备记住的槽位不受无效果操作影响。
     func moveSlot(from source: Int, to destination: Int) {
-        guard !enabled && !practiceActive else {
+        guard !enabled && !practiceActive && !aiControlLocked else {
             log(tr("使能或 Practice 期间手柄槽位已锁定"))
             return
         }
@@ -2280,24 +2421,40 @@ final class DSModel {
         return diagnosticsEndpoint(environment: environment) != nil
     }
 
-    private func disableForLifecycleBoundary(endReason: SessionEndReason? = nil) {
-        guard enabled || practiceActive else { return }
-        let context = endReason.map { (reason: $0, detail: "") }
-        setEnabled(false, soundSource: .lifecycleBoundary, endContext: context)
-        if let synchronousDisableSenderForTest {
-            synchronousDisableSenderForTest()
-        } else {
-            client.sendDisableNow()
+    private func disableForLifecycleBoundary(endReason: SessionEndReason? = nil,
+                                             reason: String = "lifecycle",
+                                             cutOffAI: Bool = false) {
+        let wasActive = enabled || practiceActive
+        let wasAI = aiEngaged || aiHost.currentLevel != .off || aiHost.isListening
+        if wasActive {
+            let context = endReason.map { (reason: $0, detail: "") }
+            if practiceActive { cancelPracticeForSafetyStop() }
+            if enabled {
+                sessionEndContext = context ?? (.operatorDisable, "")
+                enabled = false
+                enabledSince = nil
+                enabledElapsed = 0
+                log("Disabled")
+            }
+        }
+        if wasActive || wasAI {
+            aiHost.lifecycleBoundary(reason: reason, cutOff: cutOffAI, forceDisableFlush: wasActive)
+            refreshAIState()
         }
     }
 
     func handleAppWillTerminate() {
-        disableForLifecycleBoundary(endReason: .appQuit)
+        disableForLifecycleBoundary(endReason: .appQuit, reason: "lifecycle: appQuit", cutOffAI: true)
         sessionRecorder.finishForAppQuit()
     }
 
+    /// 主窗口关闭（不含切换 Mini 时的隐藏 orderOut）：按 ADR-0025 切断 AI 监听并归零为 Off。
+    func handleMainWindowWillClose() {
+        disableForLifecycleBoundary(endReason: .appQuit, reason: "lifecycle: windowClosed", cutOffAI: true)
+    }
+
     func handleWorkspaceWillSleep() {
-        disableForLifecycleBoundary()
+        disableForLifecycleBoundary(reason: "lifecycle: systemSleep", cutOffAI: false)
         sessionRecorder.noteMark(.sleep)
     }
 
@@ -2306,11 +2463,11 @@ final class DSModel {
     }
 
     /// 锁定 / 切换用户 / 熄屏：与睡眠同一处置——界面可能已不在操作员眼前，输出不能保持使能。
-    func handleSessionResignedActive() { disableForLifecycleBoundary() }
+    func handleSessionResignedActive() { disableForLifecycleBoundary(reason: "lifecycle: userSwitch", cutOffAI: false) }
 
-    func handleScreensDidSleep() { disableForLifecycleBoundary() }
+    func handleScreensDidSleep() { disableForLifecycleBoundary(reason: "lifecycle: displaySleep", cutOffAI: false) }
 
-    func handleScreenLocked() { disableForLifecycleBoundary() }
+    func handleScreenLocked() { disableForLifecycleBoundary(reason: "lifecycle: screenLocked", cutOffAI: false) }
 
     /// 会话边界通知表：收到即失能（红线 3）。installLifecycleObservers 按这张表注册；
     /// 测试据此核对登记项，并直接驱动各处理函数。
@@ -2359,6 +2516,260 @@ final class DSModel {
             MainActor.assumeIsolated { self?.handleWorkspaceDidWake() }
         })
         sessionObservers = observers
+        syncAIContextMirror()
+    }
+
+    // MARK: AI 桌面控制与权限（人工入口 + 宿主状态同步，ADR-0025）
+
+    private func syncAIContextMirror() {
+        aiHost.updateContextFromMainActor(aiMirrorState)
+        if aiHost.currentLevel != .off || aiState.configuredLevel != .off || aiState.listening {
+            refreshAIState()
+        }
+    }
+
+    private func applyAIHostControlSync(enabled hostEnabled: Bool, mode hostMode: NIMode, stopReason: String?) {
+        if mode != hostMode {
+            mode = hostMode
+        }
+        if hostEnabled && !enabled {
+            sessionBeginIsPractice = false
+            enabled = true
+            enabledSince = Date()
+            log(tr("AI 已使能（%@）", hostMode.displayName))
+        } else if !hostEnabled && enabled {
+            if practiceActive { cancelPracticeForSafetyStop() }
+            if sessionEndContext == nil {
+                sessionEndContext = (.autoDisable, stopReason ?? "AI")
+            }
+            enabled = false
+            enabledSince = nil
+            enabledElapsed = 0
+            if let stopReason {
+                log(tr("AI 控制已停止：%@", AIControlStrings.stopReasonText(stopReason)))
+            }
+        }
+        if stopReason != nil {
+            refreshAIState()
+        }
+    }
+
+    func syncStateFromAIHost() {
+        let state = aiHost.currentSnapshotEnabledAndMode
+        applyAIHostControlSync(enabled: state.enabled, mode: state.mode, stopReason: state.enabled ? nil : state.lastStop)
+        refreshAIState()
+    }
+
+    func refreshAIState() {
+        if aiHost.currentLevel != .off {
+            let preState = aiHost.currentSnapshotEnabledAndMode
+            if !preState.enabled && enabled {
+                applyAIHostControlSync(enabled: false, mode: preState.mode, stopReason: preState.lastStop)
+            }
+        }
+        aiHost.updateContextFromMainActor(aiMirrorState)
+        let latest = aiHost.currentUISnapshot()
+        if latest != aiState {
+            aiState = latest
+        }
+    }
+
+    func clearAILastError() {
+        aiLastError = nil
+    }
+
+    @discardableResult
+    func applyAIPolicy(_ proposed: AIPolicy) -> Bool {
+        aiHost.updateContextFromMainActor(aiMirrorState)
+        do {
+            let latest = try aiHost.updatePolicy(proposed)
+            aiLastError = nil
+            let hostState = aiHost.currentSnapshotEnabledAndMode
+            applyAIHostControlSync(enabled: hostState.enabled, mode: hostState.mode,
+                                   stopReason: hostState.enabled ? nil : hostState.lastStop)
+            aiState = latest
+            log(tr("AI 权限策略已更新为 %@", AIControlStrings.shortLevelName(latest.configuredLevel)))
+            return true
+        } catch let denial as AIDenial {
+            aiLastError = AIControlStrings.denialText(denial)
+            refreshAIState()
+            return false
+        } catch {
+            aiLastError = error.localizedDescription
+            refreshAIState()
+            return false
+        }
+    }
+
+    @discardableResult
+    func startAIListening() -> Bool {
+        aiHost.updateContextFromMainActor(aiMirrorState)
+        do {
+            let latest = try aiHost.startListening()
+            aiLastError = nil
+            aiState = latest
+            log(tr("AI 本机 IPC 监听已启动"))
+            return true
+        } catch let denial as AIDenial {
+            aiLastError = AIControlStrings.denialText(denial)
+            refreshAIState()
+            return false
+        } catch {
+            aiLastError = error.localizedDescription
+            refreshAIState()
+            return false
+        }
+    }
+
+    @discardableResult
+    func pauseAI() -> Bool {
+        aiHost.updateContextFromMainActor(aiMirrorState)
+        do {
+            let latest = try aiHost.pauseAI()
+            aiLastError = nil
+            if practiceActive { cancelPracticeForSafetyStop() }
+            if enabled {
+                sessionEndContext = (.operatorDisable, "AI pause")
+                enabled = false
+                enabledSince = nil
+                enabledElapsed = 0
+            }
+            aiState = latest
+            log(tr("已暂停 AI 控制"))
+            return true
+        } catch let denial as AIDenial {
+            aiLastError = AIControlStrings.denialText(denial)
+            refreshAIState()
+            return false
+        } catch {
+            aiLastError = error.localizedDescription
+            refreshAIState()
+            return false
+        }
+    }
+
+    @discardableResult
+    func resumeAI() -> Bool {
+        aiHost.updateContextFromMainActor(aiMirrorState)
+        do {
+            let latest = try aiHost.resumeAI()
+            aiLastError = nil
+            aiState = latest
+            log(tr("已恢复 AI 权限（不会重放旧指令）"))
+            return true
+        } catch let denial as AIDenial {
+            aiLastError = AIControlStrings.denialText(denial)
+            refreshAIState()
+            return false
+        } catch {
+            aiLastError = error.localizedDescription
+            refreshAIState()
+            return false
+        }
+    }
+
+    @discardableResult
+    func cutOffAI() -> Bool {
+        aiHost.updateContextFromMainActor(aiMirrorState)
+        do {
+            let latest = try aiHost.cutOffAI()
+            aiLastError = nil
+            if practiceActive { cancelPracticeForSafetyStop() }
+            if enabled {
+                sessionEndContext = (.operatorDisable, "AI cutoff")
+                enabled = false
+                enabledSince = nil
+                enabledElapsed = 0
+            }
+            aiState = latest
+            log(tr("已紧急切断 AI：连接已关闭，权限已归零为 Off"))
+            return true
+        } catch let denial as AIDenial {
+            aiLastError = AIControlStrings.denialText(denial)
+            refreshAIState()
+            return false
+        } catch {
+            aiLastError = error.localizedDescription
+            refreshAIState()
+            return false
+        }
+    }
+
+    @discardableResult
+    func decideAIApproval(id: String, approve: Bool) -> Bool {
+        aiHost.updateContextFromMainActor(aiMirrorState)
+        do {
+            let latest = try aiHost.decideApproval(id: id, approve: approve)
+            aiLastError = nil
+            aiState = latest
+            log(approve ? tr("已批准 AI 审批请求") : tr("已拒绝 AI 审批请求"))
+            return true
+        } catch let denial as AIDenial {
+            aiLastError = AIControlStrings.denialText(denial)
+            refreshAIState()
+            return false
+        } catch {
+            aiLastError = error.localizedDescription
+            refreshAIState()
+            return false
+        }
+    }
+
+    func loadAIAuditPage(before: Int64? = nil, limit: Int = 50) {
+        aiAuditPage = aiHost.loadAuditPage(before: before, limit: limit)
+    }
+
+    func exportAIAuditPageJSONL(before: Int64? = nil, limit: Int = 50) -> Result<(jsonl: String, nextBefore: Int64?), AIUserMessageError> {
+        do {
+            let result = try aiHost.exportAuditPageJSONL(before: before, limit: limit)
+            return .success(result)
+        } catch let denial as AIDenial {
+            return .failure(.init(message: AIControlStrings.denialText(denial)))
+        } catch AIAuditLog.Failure.notDirectory {
+            return .failure(.init(message: tr("尚未生成审计日志，暂无可导出内容。")))
+        } catch {
+            return .failure(.init(message: tr("导出审计日志失败：%@", error.localizedDescription)))
+        }
+    }
+
+    @discardableResult
+    func runAICLIAction(_ action: AICLIPath.Action) -> Bool {
+        do {
+            let report = try aiHost.runCLIAction(action)
+            aiCLIHealth = report
+            aiLastError = nil
+            if action == .install { log(tr("已安装 CLI 链接（~/.local/bin/msds-ai-cli）")) }
+            if action == .uninstall { log(tr("已卸载 CLI 链接（~/.local/bin/msds-ai-cli）")) }
+            return true
+        } catch let denial as AIDenial {
+            aiLastError = AIControlStrings.denialText(denial)
+            if action != .health {
+                aiCLIHealth = try? aiHost.runCLIAction(.health)
+            }
+            return false
+        } catch {
+            aiLastError = error.localizedDescription
+            if action != .health {
+                aiCLIHealth = try? aiHost.runCLIAction(.health)
+            }
+            return false
+        }
+    }
+
+    /// 供回环集成测试直接启动/停止 `DSClient`（不拉起 WebUI/RadioProbe/IOKit，端口完全隔离）。
+    func startClientForAITest() {
+        heartbeatBox.beat()
+        syncClientConfig()
+        client.start()
+    }
+
+    func stopClientForAITest() {
+        handleAppWillTerminate()
+        client.stop()
+    }
+
+    nonisolated func beatHeartbeatForAITest() {
+        heartbeatBox.beat()
     }
 
     /// 诊断记录启动：建目录、补上次异常退出的标记、清理过期文件并接控制环探针，

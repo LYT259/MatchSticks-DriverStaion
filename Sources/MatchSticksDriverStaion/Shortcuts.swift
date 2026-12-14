@@ -137,7 +137,10 @@ final class ShortcutManager: NSObject {
 
     private func publishEvidence() {
         let current = liveEvidence
-        if evidence != current { evidence = current }
+        if evidence != current {
+            evidence = current
+            model?.refreshAIState()
+        }
     }
 
     // The callback retries the existing port first. Losing either piece of evidence trips
@@ -244,7 +247,7 @@ final class ShortcutManager: NSObject {
         guard let model else { return false }
         if timestamp == 0 || lastHandled[code] != timestamp {
             guard let action = SafetyShortcut.action(code: code, source: source, enabled: model.enabled,
-                practice: model.practiceActive, autonomous: model.mode == .autonomous,
+                practice: model.practiceActive || model.aiEngaged, autonomous: model.mode == .autonomous,
                 textFocused: textFocused, commandModified: commandModified) else { return false }
             lastHandled[code] = timestamp
             switch action {

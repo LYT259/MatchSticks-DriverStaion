@@ -56,7 +56,7 @@ enum UiReferenceSnapshots {
     ]
 
     static let pages: [(id: String, page: RootView.Page)] = [
-        ("operation", .operation), ("setup", .setup), ("joysticks", .usb), ("mac", .mac),
+        ("operation", .operation), ("ai", .ai), ("setup", .setup), ("joysticks", .usb), ("mac", .mac),
         ("robot", .robot), ("camera", .camera), ("messages", .messages), ("permissions", .permissions), ("settings", .settings),
     ]
 

@@ -5,16 +5,21 @@ struct DSStatusBar: View {
     let model: DSModel
     var openConnection: () -> Void = {}
     var openJoysticks: () -> Void = {}
+    var openAI: () -> Void = {}
 
     var body: some View {
-        HStack(spacing: 18) {
+        HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 6) {
                 Text(tr("机器人状态")).font(.system(size: 11)).foregroundStyle(DSTheme.textSecondary)
                 Label(model.uiStatus, systemImage: statusSymbol)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(model.uiStatusColor)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
-            .frame(minWidth: 170, alignment: .leading)
+            .frame(minWidth: 145, alignment: .leading)
+            AIStatusBadge(presentation: model.aiBadge, action: openAI)
+                .fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: 0)
             HStack(spacing: 2) {
                 StatusItem(label: tr("通信"), active: model.commConnected,

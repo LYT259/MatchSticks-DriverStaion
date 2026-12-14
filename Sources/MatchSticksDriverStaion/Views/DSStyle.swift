@@ -328,6 +328,7 @@ extension DSModel {
         if !watchdogHealthy { return tr("界面心跳异常，使能输出已冻结。") }
         if !stopGateAllowsEnable { return globalStopExplanation }
         if enabled { return tr("运行中。按 Return 失能，按空格急停。") }
+        if aiControlLocked { return tr("AI 控制或待审批进行中，请先暂停或切断 AI 后再手动使能。") }
         return ""
     }
 
@@ -351,6 +352,7 @@ extension DSModel {
     var practiceStartRefusal: String {
         if practiceActive { return tr("Practice 进行中") }
         if timeoutActive { return tr("Timeout 进行中") }
+        if aiControlLocked { return tr("AI 控制或待审批进行中，请先暂停或切断 AI。") }
         if estopEngaged || remoteEstopReported || !commConnected || !watchdogHealthy || !stopGateAllowsEnable || enabled {
             return enableExplanation
         }
@@ -364,7 +366,7 @@ extension DSModel {
     var canStartPractice: Bool { practiceStartRefusal.isEmpty }
 
     var uiConnectionEditingLocked: Bool {
-        enabled || (commConnected && robotStatus.enabled) || practiceActive
+        enabled || (commConnected && robotStatus.enabled) || practiceActive || aiControlLocked
     }
 
     var practiceActive: Bool { practicePhase != .idle && practicePhase != .finished }

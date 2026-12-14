@@ -30,6 +30,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BUILD_DIR/MatchSticksDriverStaion" "$APP/Contents/MacOS/"
 cp "$BUILD_DIR/MatchSticksDriverStaionSim" "$APP/Contents/MacOS/"
+cp "$BUILD_DIR/MatchSticksDriverStaionCLI" "$APP/Contents/MacOS/"
+chmod 755 "$APP/Contents/MacOS/MatchSticksDriverStaion" "$APP/Contents/MacOS/MatchSticksDriverStaionSim" "$APP/Contents/MacOS/MatchSticksDriverStaionCLI"
 
 # Sparkle 框架入 bundle + rpath（应用内更新，报告 §5.5）
 if [ ! -d "$BUILD_DIR/Sparkle.framework" ]; then
@@ -328,7 +330,7 @@ STRINGS
 codesign --force --deep -s - "$APP"
 # --deep --strict：连同嵌套可执行文件（MatchSticksDriverStaionSim）一起做资源密封校验；
 # 打包红线「签名损坏=只剩 xattr 终端路的死胡同」依赖这道门禁真正兜住嵌套代码
-codesign --verify --deep --strict --verbose=2 "$APP" >/dev/null && echo "  ✓ 签名校验通过（deep+strict，含嵌套 MatchSticksDriverStaionSim）"
+codesign --verify --deep --strict --verbose=2 "$APP" >/dev/null && echo "  ✓ 签名校验通过（deep+strict，含嵌套 MatchSticksDriverStaionSim / MatchSticksDriverStaionCLI）"
 
 echo "▶ 打 DMG"
 rm -rf "$OUT_DIR/stage"
