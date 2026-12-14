@@ -121,6 +121,7 @@ public final class CoreBridge: @unchecked Sendable {
         public var watchdogFed: Bool?
         /// 机器人 0x05 遥测：每项为一颗机器人核心的四档负载（0–100 刻度），不是本机 CPU 数据。
         public var cpuCores: [[Float]] = []
+        /// 机器人 0x0E 遥测：总线利用率原始比例（0–1 刻度，与 CANMetrics.utilizationPercent 同口径）；非有限值置 nil。
         public var canUtilizationPercent: Float?
         public var canBusOffCount: UInt32?
         public var canTxFullCount: UInt32?
@@ -1399,7 +1400,7 @@ public final class CoreBridge: @unchecked Sendable {
                 status.cpuCores = packet.cpu.cores
             }
             if packet.presentTags.contains(0x0E) {
-                status.canUtilizationPercent = packet.can.utilizationPercent
+                status.canUtilizationPercent = packet.can.utilizationPercent.isFinite ? packet.can.utilizationPercent : nil
                 status.canBusOffCount = packet.can.busOffCount
                 status.canTxFullCount = packet.can.txFullCount
             }

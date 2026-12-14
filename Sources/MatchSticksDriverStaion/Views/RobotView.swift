@@ -79,13 +79,14 @@ struct RobotView: View {
     }
 
     private var canPanel: some View {
-        DSPanel(title: tr("CAN 总线")) {
-            metricRow(tr("总线利用率"), value: telemetry(String(format: "%.1f%%", model.can.utilizationPercent * 100)))
+        let can = RobotCANTelemetry(model)
+        return DSPanel(title: tr("CAN 总线")) {
+            metricRow(tr("总线利用率"), value: can.utilizationText)
             Divider()
-            metricRow(tr("总线离线次数"), value: telemetry("\(model.can.busOffCount)"))
-            metricRow(tr("发送缓冲区已满"), value: telemetry("\(model.can.txFullCount)"))
-            metricRow(tr("接收错误"), value: telemetry("\(model.can.rxErrorCount)"))
-            metricRow(tr("发送错误"), value: telemetry("\(model.can.txErrorCount)"))
+            metricRow(tr("总线离线次数"), value: can.busOffText)
+            metricRow(tr("发送缓冲区已满"), value: can.txFullText)
+            metricRow(tr("接收错误"), value: can.rxErrorText)
+            metricRow(tr("发送错误"), value: can.txErrorText)
         }
     }
 
@@ -180,5 +181,50 @@ struct RobotResources {
             memoryText = nil
         }
         hasData = model.commConnected && (!cores.isEmpty || memoryText != nil || model.diskFree != nil)
+    }
+}
+
+/// 0x0E 的总线利用率是 0–1 原始比例，与 0x05 CPU 的 0–100 刻度分开换算。
+struct RobotCANUtilization: Equatable {
+    static let domain = 0.0...100.0
+    static let ticks = [0.0, 25, 50, 75, 100]
+    let percent: Double
+    var text: String { String(format: "%.1f%%", percent) }
+
+    /// 接受协议 0–1 原始比例，换算为 0–100 百分数并限制在显示范围内。
+    init?(ratio: Float) {
+        guard ratio.isFinite else { return nil }
+        let scaled = min(Self.domain.upperBound, max(Self.domain.lowerBound, Double(ratio) * 100))
+        percent = scaled == 0 ? 0 : scaled
+    }
+
+    /// 接受已换算的 0–100 历史曲线点，只做有限值校验与纵轴范围限制，不重复乘 100。
+    init?(percent value: Double) {
+        guard value.isFinite else { return nil }
+        let clamped = min(Self.domain.upperBound, max(Self.domain.lowerBound, value))
+        percent = clamped == 0 ? 0 : clamped
+    }
+}
+
+struct RobotCANTelemetry: Equatable {
+    let utilization: RobotCANUtilization?
+    let busOffText: String
+    let txFullText: String
+    let rxErrorText: String
+    let txErrorText: String
+
+    var utilizationText: String { utilization?.text ?? "—" }
+
+    var historySummary: String {
+        tr("当前 %@ · 仅在机器人连接期间记录，不用离线零值填充曲线。", utilizationText)
+    }
+
+    @MainActor init(_ model: DSModel) {
+        let hasSample = model.commConnected && model.hasCANSample
+        utilization = hasSample ? RobotCANUtilization(ratio: model.can.utilizationPercent) : nil
+        busOffText = hasSample ? "\(model.can.busOffCount)" : "—"
+        txFullText = hasSample ? "\(model.can.txFullCount)" : "—"
+        rxErrorText = hasSample ? "\(model.can.rxErrorCount)" : "—"
+        txErrorText = hasSample ? "\(model.can.txErrorCount)" : "—"
     }
 }

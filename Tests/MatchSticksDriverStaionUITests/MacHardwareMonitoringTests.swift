@@ -125,10 +125,15 @@ func macHardwareMonitoringTests(_ check: @MainActor (@autoclosure () -> Bool, St
                                                           sampledAt: now.addingTimeInterval(601)))
     check(historyModel.macCPUHistory.map(\.timestamp) == [now.addingTimeInterval(1), now.addingTimeInterval(601)],
           "Mac history drops expired samples and retains the 600-second boundary (actual \(historyModel.macCPUHistory.map(\.timestamp)))")
-    historyModel.recordCANSample(utilization: 50, connected: false, at: now)
+    historyModel.recordCANSample(utilization: 0.5, connected: false, at: now)
     check(historyModel.canHistory.isEmpty, "Disconnected CAN readings do not create a misleading zero history")
-    historyModel.recordCANSample(utilization: 20, connected: true, at: now.addingTimeInterval(-3_601))
-    historyModel.recordCANSample(utilization: 30, connected: true, at: now.addingTimeInterval(-3_600))
-    historyModel.recordCANSample(utilization: 40, connected: true, at: now)
-    check(historyModel.canHistory.map(\.utilization) == [30, 40], "CAN history is continuous and keeps the last hour")
+    historyModel.recordCANSample(utilization: nil, connected: true, at: now)
+    check(historyModel.canHistory.isEmpty, "Missing CAN readings do not create a misleading zero history")
+    historyModel.recordCANSample(utilization: 0.2, connected: true, at: now.addingTimeInterval(-3_601))
+    historyModel.recordCANSample(utilization: 0.3, connected: true, at: now.addingTimeInterval(-3_600))
+    historyModel.recordCANSample(utilization: 0.4, connected: true, at: now)
+    check(historyModel.canHistory.count == 2
+          && abs(historyModel.canHistory[0].utilization - 30) < 0.001
+          && abs(historyModel.canHistory[1].utilization - 40) < 0.001,
+          "CAN history converts 0–1 ratios to 0–100 percentages and keeps the last hour")
 }

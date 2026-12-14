@@ -68,6 +68,7 @@ export interface CoreStatus {
   watchdogFed: boolean | null;
   // 机器人 0x05 遥测：每项为一颗机器人核心的四档负载（0–100 刻度），不是本机 CPU 数据。
   cpuCores: number[][];
+  // 机器人 0x0E 遥测：总线利用率原始比例（0–1 刻度），展示时换算为 0–100%。
   canUtilizationPercent: number | null;
   canBusOffCount: number | null;
   canTxFullCount: number | null;

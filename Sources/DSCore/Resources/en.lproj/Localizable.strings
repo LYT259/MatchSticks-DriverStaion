@@ -269,7 +269,7 @@
 "最大" = "Maximum";
 "CAN 总线历史" = "CAN Bus History";
 "连接期间每秒记录 · 最近 1 小时" = "Recorded once per second while connected · last hour";
-"当前 %.1f%% · 仅在机器人连接期间记录，不用离线零值填充曲线。" = "Current: %.1f%% · Recorded only while the robot is connected; no offline zero-value filler.";
+"当前 %@ · 仅在机器人连接期间记录，不用离线零值填充曲线。" = "Current: %@ · Recorded only while the robot is connected; no offline zero-value filler.";
 "等待 CAN 采样" = "Waiting for CAN Samples";
 "连接机器人后持续记录 CAN 总线占用率，便于回看异常。" = "CAN bus utilization is recorded continuously after connecting, making earlier anomalies visible.";
 "自动识别" = "Auto-Detect";
