@@ -936,8 +936,14 @@ final class BenchRun: @unchecked Sendable {
             let to = round.endedAt &+ 1_000_000_000
             var edges: [String: ControlEdges] = [:]
             var entry: [String: Any] = ["label": round.label, "item": round.item, "participants": round.participants,
-                                        "tStartCommand": NSNumber(value: round.startedAt), "tEnd": NSNumber(value: round.endedAt),
-                                        "completesNaturally": round.completesNaturally]
+                                        "tStartCommand": NSNumber(value: round.startedAt), "tStartAt": NSNumber(value: round.startAt),
+                                        "tEnd": NSNumber(value: round.endedAt), "completesNaturally": round.completesNaturally,
+                                        "clean": round.label.hasPrefix("clean-")]
+            if let schedule = round.schedule {
+                entry["autoSeconds"] = NSNumber(value: schedule.auto)
+                entry["transitionSeconds"] = NSNumber(value: schedule.transition)
+                entry["teleopSeconds"] = NSNumber(value: schedule.teleop)
+            }
             for identifier in order {
                 edges[identifier] = controlEdges(identifier, from: round.startedAt, to: to)
                 entry[identifier + ".enabledPackets"] = NSNumber(value: edges[identifier]!.enabledPackets)
@@ -951,27 +957,33 @@ final class BenchRun: @unchecked Sendable {
                       edges[identifier]!.enabledPackets == 0, "出现了 \(edges[identifier]!.enabledPackets) 个使能包")
             }
             var spreads: [String: Any] = [:]
+            // 「干净局」只认标签以 clean- 开头、全员跑完的那几局。带故障的局即便权威结束原因是 completed，
+            // 切点也被本机停机改写过了（例如 Auto 段被回车停下的实例，它的首个失能包不是过渡段），不能混进同步统计。
+            let clean = round.label.hasPrefix("clean-") && round.completesNaturally
             for (event, key) in BenchRun.events {
                 let valid = round.participants.filter { edges[$0]!.value(forKey: key) != 0 }
                 guard valid.count >= 2 else { continue }
-                let values = valid.map { edges[$0]!.value(forKey: key) }
-                let spread = Double(values.max()! &- values.min()!) / 1_000_000
+                // 差值一律在有符号整数里算：各实例谁先谁后不固定，无符号相减会回绕成天文数字
+                let values = valid.map { Int64(edges[$0]!.value(forKey: key)) }
+                let highest = values.max() ?? 0
+                let lowest = values.min() ?? 0
+                let spread = Double(highest - lowest) / 1_000_000
                 spreads[event] = NSNumber(value: spread)
-                if round.completesNaturally, valid.count == round.participants.count {
-                    cleanSpreads[event, default: []].append(spread)
-                    for i in 0..<valid.count {
-                        for j in (i + 1)..<valid.count {
-                            let pair = [valid[i], valid[j]].sorted().joined(separator: "↔")
-                            pairSpreads["\(pair)|\(event)", default: []].append(Double(values[i] &- values[j] < 0 ? values[j] &- values[i] : values[i] &- values[j]) / 1_000_000)
-                        }
+                guard clean, valid.count == round.participants.count else { continue }
+                cleanSpreads[event, default: []].append(spread)
+                for i in 0..<valid.count {
+                    for j in (i + 1)..<valid.count {
+                        let pair = [valid[i], valid[j]].sorted().joined(separator: "↔")
+                        pairSpreads["\(pair)|\(event)", default: []].append(Double(abs(values[i] - values[j])) / 1_000_000)
                     }
-                    if let schedule = round.schedule, let hostStart = edges["H"]?.autoEnable, hostStart > 0 {
-                        let offsets: [String: Double] = ["start": 0, "transition": Double(schedule.auto),
-                                                         "teleop": Double(schedule.auto + schedule.transition),
-                                                         "end": Double(schedule.auto + schedule.transition + schedule.teleop)]
-                        for identifier in valid {
-                            lateness["\(identifier)|\(event)", default: []].append(Double(edges[identifier]!.value(forKey: key) &- hostStart) / 1_000_000 - offsets[event]!)
-                        }
+                }
+                // 相对房主权威时间表的迟到量：该切点的首个控制包 −（开赛时刻 + 切点的标称偏移）
+                if let schedule = round.schedule, round.startAt > 0 {
+                    let offsets: [String: Double] = ["start": 0, "transition": Double(schedule.auto),
+                                                     "teleop": Double(schedule.auto + schedule.transition),
+                                                     "end": Double(schedule.auto + schedule.transition + schedule.teleop)]
+                    for (index, identifier) in valid.enumerated() {
+                        lateness["\(identifier)|\(event)", default: []].append(Double(values[index] - Int64(round.startAt)) / 1_000_000 - offsets[event]!)
                     }
                 }
             }
@@ -981,7 +993,9 @@ final class BenchRun: @unchecked Sendable {
         deviations = ["perRound": perRound,
                       "cleanRoundsSpreadMilliseconds": cleanSpreads.mapValues { BenchRun.stats($0.sorted()) },
                       "pairSpreadMilliseconds": pairSpreads.mapValues { BenchRun.stats($0.sorted()) },
-                      "latenessAgainstHostScheduleMilliseconds": lateness.mapValues { BenchRun.stats($0.sorted()) },
+                      "pairSpreadNote": "键是「实例对|切点」，值是干净局里两台各自的首个对应控制包相差多少毫秒（取绝对值）",
+                      "latenessAgainstAuthoritativeTimelineMilliseconds": lateness.mapValues { BenchRun.stats($0.sorted()) },
+                      "latenessNote": "键是「实例|切点」，值是干净局里该实例的首个对应控制包比「开赛时刻 + 切点标称偏移」晚多少毫秒（负数是早）",
                       "measurement": "每个切点取该实例控制环发出的首个对应控制包（Auto 使能、Transition 失能、Teleop 使能、结束失能）；时间戳在 sendto 返回后立刻取自系统单调时钟；同一台机器各进程读同一个钟（见 clock-calibration.json）；本机没有 BPF 权限，取不到单点 pcap"]
         for (event, values) in cleanSpreads.sorted(by: { $0.key < $1.key }) {
             let stats = BenchRun.stats(values.sorted())
