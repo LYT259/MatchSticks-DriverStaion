@@ -540,6 +540,8 @@ runAIPhase3HostBridgeTests()
 runAIIssue208Tests()
 runAIIssue209Tests()
 #endif
+// #268：仿真机器人起停的生命周期（顺序、并发、停在启动途中）
+runAIIssue268Tests()
 // PR #141 评审修复：入站流饿不死成员端的周期推进、发现套接字的网卡绑定、描述符归属、房主写路径、边界
 runTest("matchRoomTransportInboundFlood", matchRoomTransportInboundFloodTests)
 runTest("matchRoomSocketOwnerRetire", matchRoomSocketOwnerRetireTests)

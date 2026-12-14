@@ -124,6 +124,7 @@ public final class AISimRobot: @unchecked Sendable {
     private var running = false
     #if DEBUG
     private var beforeAdmitHook: (@Sendable () -> Void)?
+    private var insideStartHook: (@Sendable () -> Void)?
     #endif
 
     private static let maximumEdges = 256
@@ -209,6 +210,29 @@ public final class AISimRobot: @unchecked Sendable {
             stateLock.unlock()
         }
     }
+
+    /// 测试钩子：start() 走到一半，NT4 端点已经就绪、UDP 套接字还没绑的时候被调用，调用时不持 stateLock。
+    /// #268 的起停竞态就落在这一带，黑盒抓不住；测试用它把 start() 停在这里，再从另一个线程调 stop()。
+    /// 只在调试构建里有。
+    public var hookInsideStartForTest: (@Sendable () -> Void)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return insideStartHook
+        }
+        set {
+            stateLock.lock()
+            insideStartHook = newValue
+            stateLock.unlock()
+        }
+    }
+
+    /// 此刻有没有收包线程还没退出（测试用：stop() 回来之后应是 false）。
+    public var isReceivingForTest: Bool {
+        receiveFinished.lock()
+        defer { receiveFinished.unlock() }
+        return receiving
+    }
     #endif
 
     // MARK: 故障注入
@@ -248,6 +272,9 @@ public final class AISimRobot: @unchecked Sendable {
         stateLock.unlock()
         do {
             try startNT4()
+            #if DEBUG
+            if let hook = hookInsideStartForTest { hook() }
+            #endif
             try startUDP()
         } catch {
             stop()
