@@ -22,7 +22,7 @@ export function referenceStatus(state: ReferenceState): CoreStatus {
   const base: CoreStatus = {
     ...readyIdle,
     team: 1234, commState: "connected", host: "10.12.34.2", batteryVoltage: 12.42,
-    lossPercent: 0, txCount: 0, rxCount: 0, canUtilizationPercent: 0, canBusOffCount: 0, canTxFullCount: 0,
+    lossPercent: 0, txCount: 0, rxCount: 0, canUtilizationPercent: null, canBusOffCount: null, canTxFullCount: null,
     robot: { hasRobotCode: true, isRoboRIO: true, teleopMode: true, disabled: true },
     canEnable: true, enableRefusal: null, canStartPractice: true, practiceRefusal: null, configLocked: false,
   };

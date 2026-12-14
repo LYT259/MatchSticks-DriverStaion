@@ -48,6 +48,14 @@ async function resources(values, lang = "zh") {
   return { card, text: card.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() };
 }
 
+async function canBus(values, lang = "zh") {
+  const { render } = await (frontend ??= loadRobotPage());
+  const html = render(values, lang);
+  const card = html.match(/<section[^>]*>\s*<div[^>]*><h2[^>]*>(?:CAN 总线|CAN Bus)<\/h2>[\s\S]*?<\/section>/)?.[0];
+  assert.ok(card, "CAN 总线卡应存在");
+  return { card, text: card.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() };
+}
+
 const samples = [
   ["roboRIO 1.0", "02417e6dd4000000000000000040974a6e417500200000000000000000407893b3", 0x0f972000, 21, 19, 262],
   ["roboRIO 2.0", "0242afd6b7000000000000000040f864de42872909000000000000000040e889c5", 0x02758000, 96, 75, 41],
@@ -94,4 +102,48 @@ renderTest("仅有 CPU 时保持原百分比刻度，越界受限，缺失值不
   assert.match(card, /aria-valuenow="0.75"/);
   assert.match(card, /aria-valuenow="100"/);
   assert.doesNotMatch(card, /NaN|Infinity/);
+});
+
+renderTest("CAN 利用率把 0、0.5、1 与真实 0x0E 比例换算为 0.0%、50.0%、100.0%、29.8%，且不影响 CPU 0–100 刻度", async () => {
+  const rio2CanRatio = Buffer.from("3e98af70", "hex").readFloatBE(0);
+  for (const [ratio, expected] of [[0, "0.0%"], [0.5, "50.0%"], [1, "100.0%"], [rio2CanRatio, "29.8%"]]) {
+    for (const [lang, label] of [["zh", "总线利用率 "], ["en", "Bus Utilization "]]) {
+      const { text } = await canBus({
+        canUtilizationPercent: ratio, canBusOffCount: 2, canTxFullCount: 3,
+      }, lang);
+      assert.ok(text.includes(label + expected), text);
+      if (ratio === 0.5) assert.doesNotMatch(text, /\b0\.5%/);
+      if (ratio === 1) assert.doesNotMatch(text, /\b1\.0%/);
+      assert.ok(text.includes("2") && text.includes("3"), text);
+    }
+  }
+  // 同帧携带 0x05 CPU（0–100）与 0x0E CAN（0–1）时各自独立换算，CPU 不重复乘 100。
+  const joint = { cpuCores: [[95.68168, 0, 0, 0], [75, 0, 0, 0]], canUtilizationPercent: 0.5, canBusOffCount: 0, canTxFullCount: 0 };
+  const cpu = await resources(joint, "zh");
+  const can = await canBus(joint, "zh");
+  assert.ok(cpu.text.includes("CPU 0 96%") && cpu.text.includes("CPU 1 75%"), cpu.text);
+  assert.ok(can.text.includes("总线利用率 50.0%"), can.text);
+});
+
+renderTest("CAN 覆盖缺失样本、断联与越界/非有限异常值", async () => {
+  const { idleStatus } = await (frontend ??= loadRobotPage());
+  assert.equal(idleStatus.canUtilizationPercent, null);
+  const missing = await canBus({ canUtilizationPercent: null, canBusOffCount: null, canTxFullCount: null }, "zh");
+  assert.match(missing.text, /总线利用率 —.*总线离线次数 —.*发送缓冲区已满 —/);
+  assert.doesNotMatch(missing.text, /0\.0%/);
+
+  const offline = await canBus({ commState: "searching", canUtilizationPercent: 0.5, canBusOffCount: 4, canTxFullCount: 5 }, "en");
+  assert.match(offline.text, /Bus Utilization —.*Bus-off Count —.*TX Buffer Full —/);
+  assert.doesNotMatch(offline.text, /50\.0%|0\.5%/);
+
+  assert.match((await canBus({ canUtilizationPercent: -0.25 }, "zh")).text, /总线利用率 0\.0%/);
+  assert.match((await canBus({ canUtilizationPercent: -0 }, "zh")).text, /总线利用率 0\.0%/);
+  assert.doesNotMatch((await canBus({ canUtilizationPercent: -0 }, "zh")).text, /-0\.0%/);
+  assert.match((await canBus({ canUtilizationPercent: 1.5 }, "zh")).text, /总线利用率 100\.0%/);
+
+  for (const invalid of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const res = await canBus({ canUtilizationPercent: invalid, canBusOffCount: 6, canTxFullCount: 7 }, "zh");
+    assert.match(res.text, /总线利用率 —.*总线离线次数 6.*发送缓冲区已满 7/);
+    assert.doesNotMatch(res.card, /NaN|Infinity/);
+  }
 });

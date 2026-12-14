@@ -33,6 +33,17 @@ function freeMemory(bytes: number): string {
   return bytes > 0 && bytes < 1_000_000 ? "<1 MB" : Math.round(bytes / 1_000_000) + " MB";
 }
 
+/** 0x0E 的总线利用率是 0–1 原始比例；与 0x05 CPU 的 0–100 刻度分开换算。 */
+function formatCANUtilization(ratio: number | null | undefined): string {
+  if (typeof ratio !== "number" || !Number.isFinite(ratio)) return "—";
+  const scaled = Math.min(100, Math.max(0, ratio * 100));
+  return (scaled === 0 ? 0 : scaled).toFixed(1) + "%";
+}
+
+function formatCANCount(count: number | null | undefined): string {
+  return typeof count === "number" && Number.isFinite(count) ? String(count) : "—";
+}
+
 function ResourceRow({ label, value }: { label: string; value: string }) {
   return <div className="metric-row"><span className="secondary">{label}</span><span className="grow" /><span className="tabular">{value}</span></div>;
 }
@@ -76,7 +87,6 @@ function RobotResources({ status }: Pick<PageProps, "status">) {
  *  by the core FFI yet; those cells show "—" instead of inventing numbers. */
 export function RobotPage({ status }: PageProps) {
   const connected = status.commState === "connected";
-  const telemetry = (value: string) => connected ? value : "—";
   const unreported = "—";
   return (
     <div className="scroll-page robot">
@@ -107,10 +117,10 @@ export function RobotPage({ status }: PageProps) {
           <RobotResources status={status} />
         </Panel>
         <Panel title={t("CAN 总线")}>
-          <div className="metric-row"><span className="secondary">{t("总线利用率")}</span><span className="grow" /><span className="tabular">{telemetry(`${(status.canUtilizationPercent ?? 0).toFixed(1)}%`)}</span></div>
+          <div className="metric-row"><span className="secondary">{t("总线利用率")}</span><span className="grow" /><span className="tabular">{connected ? formatCANUtilization(status.canUtilizationPercent) : "—"}</span></div>
           <div className="panel-divider" />
-          <div className="metric-row"><span className="secondary">{t("总线离线次数")}</span><span className="grow" /><span className="tabular">{telemetry(String(status.canBusOffCount ?? 0))}</span></div>
-          <div className="metric-row"><span className="secondary">{t("发送缓冲区已满")}</span><span className="grow" /><span className="tabular">{telemetry(String(status.canTxFullCount ?? 0))}</span></div>
+          <div className="metric-row"><span className="secondary">{t("总线离线次数")}</span><span className="grow" /><span className="tabular">{connected ? formatCANCount(status.canBusOffCount) : "—"}</span></div>
+          <div className="metric-row"><span className="secondary">{t("发送缓冲区已满")}</span><span className="grow" /><span className="tabular">{connected ? formatCANCount(status.canTxFullCount) : "—"}</span></div>
           <div className="metric-row"><span className="secondary">{t("接收错误")}</span><span className="grow" /><span className="tabular">{unreported}</span></div>
           <div className="metric-row"><span className="secondary">{t("发送错误")}</span><span className="grow" /><span className="tabular">{unreported}</span></div>
         </Panel>
