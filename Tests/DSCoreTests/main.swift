@@ -539,6 +539,7 @@ runAIPhase3HostBridgeTests()
 #if DEBUG
 runAIIssue208Tests()
 runAIIssue209Tests()
+runAIIssue271Tests()
 #endif
 // #268：仿真机器人起停的生命周期（顺序、并发、停在启动途中）
 runAIIssue268Tests()
