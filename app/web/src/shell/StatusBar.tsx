@@ -2,6 +2,7 @@ import { Symbol } from "../symbols/Symbol";
 import { t, format } from "../i18n";
 import type { Derived } from "../status";
 import type { CoreStatus } from "../core";
+import { deriveAIBadge, type AIHostStateView } from "../ai";
 import type { Page } from "./Sidebar";
 
 function StatusItem({ label, active, onClick, hint }: { label: string; active: boolean; onClick?: () => void; hint?: string }) {
@@ -18,8 +19,12 @@ function StatusItem({ label, active, onClick, hint }: { label: string; active: b
   return <div className="status-item" aria-label={aria}>{body}</div>;
 }
 
-/** DSStatusBar: robot status, link/program/joystick indicators, battery. */
-export function StatusBar({ status, derived, onNavigate }: { status: CoreStatus; derived: Derived; onNavigate: (p: Page) => void }) {
+/** DSStatusBar: robot status, link/program/joystick indicators, persistent AI badge, battery. */
+export function StatusBar({ status, derived, onNavigate, ai }: {
+  status: CoreStatus; derived: Derived; onNavigate: (p: Page) => void;
+  ai?: Pick<AIHostStateView, "snapshot" | "loading" | "stale" | "loadError">;
+}) {
+  const aiBadge = ai ? deriveAIBadge(ai) : null;
   return (
     <section className="status-bar hairline">
       <div className="robot-status">
@@ -34,6 +39,19 @@ export function StatusBar({ status, derived, onNavigate }: { status: CoreStatus;
         <StatusItem label={t("程序")} active={derived.connected && (status.robot.hasRobotCode ?? false)} />
         <StatusItem label={t("手柄")} active={status.joystickCount > 0} onClick={() => onNavigate("joysticks")} hint={t("手柄")} />
       </div>
+      {aiBadge ? (
+        <button
+          type="button"
+          className={`status-ai-badge tone-${aiBadge.tone}`}
+          data-testid="status-ai-badge"
+          title={aiBadge.tooltip}
+          aria-label={format("AI 状态：%@", aiBadge.label)}
+          onClick={() => onNavigate("ai")}
+        >
+          <Symbol name={aiBadge.symbol} size={11} weight="medium" />
+          <span>{aiBadge.label}</span>
+        </button>
+      ) : null}
       <div className="status-divider" />
       <div className="battery">
         <span className="fs11 secondary">{t("机器人电池")}</span>

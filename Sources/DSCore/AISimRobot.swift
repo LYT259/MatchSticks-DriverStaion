@@ -46,6 +46,11 @@ private final class AISimStopFlag: @unchecked Sendable {
     }
 }
 
+/// 回环仿真机器人的运行时：UDP 应答、机器人侧 NT4 端点与定步长节拍。
+///
+/// 线程约定：观测属性随时可读。start() 与 stop() 可以从任意线程调，两者串行：同时调用时先到的做完，后到的才开始。
+/// 所以 start() 回来时要么整个起来了，要么抛了错且什么都没留；stop() 回来时节拍已停、UDP 套接字已关、收包线程已退出，
+/// NT4 也已经停下。只有 NT4 的监听描述符例外：它由 NT4Server 在另一条线程上关，stop() 刚返回的一瞬间可能还没关完（不到 1 毫秒，#288）。
 public final class AISimRobot: @unchecked Sendable {
     public struct Options: Sendable {
         public var plant: AISimPlantKind = .pid
@@ -97,6 +102,8 @@ public final class AISimRobot: @unchecked Sendable {
     public let options: Options
     private let nt4: NT4Server
     private let stateLock = NSLock()
+    /// 让 start() 与 stop() 串行，整段起停期间都持有。它只管「起停有没有人在做」，实例里的各个状态仍归 stateLock
+    private let lifecycleLock = NSLock()
     private var model: AISimTuningModel
     private var batteryVolts: Double = 12.6
     private var dsControl = ControlWord()
@@ -124,6 +131,7 @@ public final class AISimRobot: @unchecked Sendable {
     private var running = false
     #if DEBUG
     private var beforeAdmitHook: (@Sendable () -> Void)?
+    private var insideStartHook: (@Sendable () -> Void)?
     #endif
 
     private static let maximumEdges = 256
@@ -209,6 +217,30 @@ public final class AISimRobot: @unchecked Sendable {
             stateLock.unlock()
         }
     }
+
+    /// 测试钩子：start() 走到一半，NT4 端点已经就绪、UDP 套接字还没绑的时候被调用，调用时不持 stateLock。
+    /// #268 的起停竞态就落在这一带，黑盒抓不住；测试用它把 start() 停在这里，再从另一个线程调 stop()。
+    /// 调用时持着 lifecycleLock：别的线程调 stop() 会等到钩子返回，所以别在钩子自己的线程上调 start() 或 stop()。
+    /// 只在调试构建里有。
+    public var hookInsideStartForTest: (@Sendable () -> Void)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return insideStartHook
+        }
+        set {
+            stateLock.lock()
+            insideStartHook = newValue
+            stateLock.unlock()
+        }
+    }
+
+    /// 此刻有没有收包线程还没退出（测试用：stop() 回来之后应是 false）。
+    public var isReceivingForTest: Bool {
+        receiveFinished.lock()
+        defer { receiveFinished.unlock() }
+        return receiving
+    }
     #endif
 
     // MARK: 故障注入
@@ -238,7 +270,10 @@ public final class AISimRobot: @unchecked Sendable {
     // MARK: 生命周期
 
     /// 绑回环端口、起 NT4 端点与节拍。之后 endpoint 可读。
+    /// 已经在跑时抛 alreadyRunning；起不来时先收干净再抛，不留端口和线程。
     public func start() throws {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
         stateLock.lock()
         if running {
             stateLock.unlock()
@@ -248,12 +283,15 @@ public final class AISimRobot: @unchecked Sendable {
         stateLock.unlock()
         do {
             try startNT4()
+            #if DEBUG
+            if let hook = hookInsideStartForTest { hook() }
+            #endif
             try startUDP()
+            if options.startClock { startClockTimer() }
         } catch {
-            stop()
+            stopLocked()
             throw error
         }
-        if options.startClock { startClockTimer() }
     }
 
     private func startNT4() throws {
@@ -303,8 +341,16 @@ public final class AISimRobot: @unchecked Sendable {
         Thread.detachNewThread { [weak self] in self?.receiveLoop(holder) }
     }
 
-    /// 停节拍、停 NT4、收套接字。之后可以重新 start()。
+    /// 停节拍、停 NT4、收套接字。之后可以重新 start()。没在跑时什么都不做。
+    /// 有一个 start() 正在进行时，先等它做完，再把它起好的东西收掉。
     public func stop() {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        stopLocked()
+    }
+
+    /// stop() 的本体。调用方持着 lifecycleLock，start() 失败后的收尾也从这里走。
+    private func stopLocked() {
         stateLock.lock()
         let wasRunning = running
         running = false
@@ -348,11 +394,12 @@ public final class AISimRobot: @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(flags: .strict, queue: clockQueue)
         timer.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20), leeway: .milliseconds(2))
         timer.setEventHandler { [weak self] in self?.stepOnce() }
+        // 先激活，再公布。dispatch source 建出来是挂起的，从没 resume 过就被释放时 libdispatch 会让进程当场终止。
+        // 这里调用方持着 lifecycleLock，stop() 进不来：公布出去的定时器一定已经激活，stop() 拿到它时只管 cancel
+        timer.resume()
         stateLock.lock()
         clock = timer
-        let active = running
         stateLock.unlock()
-        if active { timer.resume() } else { timer.cancel() }
     }
 
     /// 走一步：被控对象按当前的控制状态前进一步，算电池，把全部主题值发出去。

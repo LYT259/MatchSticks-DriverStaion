@@ -1,0 +1,9 @@
+cpu 14 regular
+cpu 11 medium
+lock.shield 11 medium
+lock.shield 12 medium
+pause 11 medium
+timer 11 medium
+xmark.circle 11 medium
+terminal 12 medium
+play.fill 12 medium

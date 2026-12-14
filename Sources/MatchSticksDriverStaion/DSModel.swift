@@ -349,6 +349,8 @@ final class DSModel {
     var ramTotal: UInt32 = 0
     var diskFree: UInt32?
     var can = CANMetrics()
+    // 首个 0x0E 到达之前，默认值 0 不能作为总线利用率或计数器读数。
+    private(set) var hasCANSample = false
     var canHistory: [CANHistorySample] = []
     var joystickOutputs: [JoystickOutput] = []
     var lossPercent: Double = 0
@@ -1875,6 +1877,7 @@ final class DSModel {
         ramTotal = 0
         diskFree = nil
         can = CANMetrics()
+        hasCANSample = false
     }
 
     // MARK: 事件处理（client 事件 → 主线程状态）
@@ -2033,7 +2036,10 @@ final class DSModel {
             ramTotal = p.ramFreeBytes
         }
         if p.presentTags.contains(0x04) { diskFree = p.diskFreeBytesValid ? p.diskFreeBytes : nil }
-        if p.presentTags.contains(0x0E) { can = p.can }
+        if p.presentTags.contains(0x0E) {
+            can = p.can
+            hasCANSample = true
+        }
         if !p.joystickOutputs.isEmpty { joystickOutputs = p.joystickOutputs }
     }
 
@@ -2269,11 +2275,12 @@ final class DSModel {
         }
     }
 
-    func recordCANSample(utilization: Float, connected: Bool, at now: Date = Date()) {
+    /// 记录 0x0E CAN 总线利用率的 0–1 原始比例，统一换算为 0–100 百分数写入历史。
+    func recordCANSample(utilization: Float?, connected: Bool, at now: Date = Date()) {
         canHistory = MacHardwareMath.trimmed(canHistory, at: now, window: 3_600, timestamp: \.timestamp)
-        guard connected, utilization.isFinite else { return }
-        canHistory.append(CANHistorySample(timestamp: now,
-                                          utilization: Double(min(100, max(0, utilization)))))
+        guard connected, let ratio = utilization,
+              let reading = RobotCANUtilization(ratio: ratio) else { return }
+        canHistory.append(CANHistorySample(timestamp: now, utilization: reading.percent))
     }
 
     private func appendDSLogEntry() {
@@ -2282,7 +2289,7 @@ final class DSModel {
             macStatus = sampled
             recordMacStatusSample(sampled)
         }
-        recordCANSample(utilization: can.utilizationPercent, connected: commConnected)
+        recordCANSample(utilization: hasCANSample ? can.utilizationPercent : nil, connected: commConnected)
         applyLocalNetworkSummary(networkMonitor.summary)
         appendWPILogSamples()
         sessionRecorder.noteSample(

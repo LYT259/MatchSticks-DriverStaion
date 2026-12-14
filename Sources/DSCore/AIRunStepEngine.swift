@@ -425,7 +425,11 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
             plane.finishRunStep(session: session, generation: reserved, code: .abortedByStopRequest, reason: "session_ended")
             throw AIDenial(code: .abortedByStopRequest, reason: "session_ended")
         }
-        Thread.detachNewThread { [self] in run() }
+        // 50Hz 的节拍是这条线程的本职：按用户交互的优先级排，别被系统的定时器合并拖成三四十毫秒一拍。
+        // 优先级要在启动前设，线程跑起来之后再改内核不认（#271）
+        let thread = Thread { [self] in run() }
+        thread.qualityOfService = .userInteractive
+        thread.start()
     }
 
     // MARK: AIIPCControlStream
@@ -467,8 +471,6 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
     // MARK: 引擎线程
 
     private func run() {
-        // 50Hz 的节拍是这条线程的本职：按用户交互的优先级排，别被系统的定时器合并拖成三四十毫秒一拍
-        Thread.current.qualityOfService = .userInteractive
         var cadence = AIRunStepCadence(startNanos: clock.now())
         var wasRunning = false
         while !step() {

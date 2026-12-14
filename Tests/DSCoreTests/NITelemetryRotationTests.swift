@@ -147,6 +147,26 @@ private func niCoreBridgeRotationTests() {
     bridge.handleClientEvent(.response(full))
     bridge.handleClientEvent(.commState(.connected(host: "192.0.2.3")))
     niCheckBridgePopulated(niBridgeStatus(bridge), "同 host 重复 connected")
+
+    // 0x0E 利用率桥接保持 0–1 原始比例；非有限值转 nil，不破坏 pollJSON 编码，也不丢计数器。
+    for ratio in [Float(0), 0.5, 1.0] {
+        var payload = ByteWriter()
+        payload.f32be(ratio); payload.u32be(7); payload.u32be(9); payload.u8(1); payload.u8(2)
+        bridge.handleClientEvent(.response(niTelemetryPacket(seq: 10, tags: [(0x0E, payload.data)])))
+        let s = niBridgeStatus(bridge)
+        check(s.canUtilizationPercent.map { abs($0 - ratio) < 0.000001 } == true
+              && s.canBusOffCount == 7 && s.canTxFullCount == 9,
+              "CoreBridge 0x0E 原始比例透传：\(ratio)")
+    }
+    for invalid in [Float.nan, .infinity, -.infinity] {
+        var payload = ByteWriter()
+        payload.f32be(invalid); payload.u32be(4); payload.u32be(5); payload.u8(0); payload.u8(0)
+        bridge.handleClientEvent(.response(niTelemetryPacket(seq: 11, tags: [(0x0E, payload.data)])))
+        let s = niBridgeStatus(bridge)
+        check(s.canUtilizationPercent == nil && s.canBusOffCount == 4 && s.canTxFullCount == 5,
+              "CoreBridge 0x0E 非有限利用率置 nil 且 JSON 编码不崩溃：\(invalid)")
+    }
+
     bridge.stop()
     niCheckBridgeCleared(niBridgeStatus(bridge), "stop 生命周期")
 }
