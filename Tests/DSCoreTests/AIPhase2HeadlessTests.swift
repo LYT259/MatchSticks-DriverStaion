@@ -2006,6 +2006,227 @@ private func aiP2ProcessExists(_ pid: Int32) -> Bool {
     #endif
 }
 
+// MARK: 机器人与守护进程之间的闸门（#270）
+
+/// 守护进程的控制包和机器人的应答都从这里过。测试自己持有仿真机器人，让守护进程挂在这道闸门上。
+/// 平时原样转发；测试可以按内容扣住「使能」，把四个时刻摆成想要的先后，不靠负载碰运气：
+/// 控制面已使能、机器人已回报使能、控制面已失能、机器人已回报失能。只转发与扣留，不改任何字节。
+private final class AIP2RobotGate: @unchecked Sendable {
+    enum Failure: Error { case socket, bind(Int32), address }
+
+    /// 守护进程的控制环该发往的端口
+    let port: UInt16
+    /// 守护进程发到这里，应答也从这里发回给它
+    private let front: Int32
+    /// 从这里发给机器人，机器人的应答回到这里
+    private let back: Int32
+    private let robotPort: UInt16
+    private let lock = NSLock()
+    private let done = NSCondition()
+    /// 守护进程最近一次发包的来源：应答发回给它
+    private var peer: SocketCompat.Address?
+    private var stopped = false
+    private var exited = false
+
+    // 控制包方向：扣住使能包。扣下的不放行，机器人永远收不到
+    private var holdingRequests = false
+    private var heldRequests = 0
+
+    // 应答方向：pass 原样放行；fromEnabled 放到第一条使能应答为止；holding 之后的全部扣下
+    private enum ResponseGate { case pass, fromEnabled, holding }
+    private var responseGate = ResponseGate.pass
+    private var held: [Data] = []
+    private var forwardedResponses = 0
+
+    init(robotPort: UInt16) throws {
+        self.robotPort = robotPort
+        let openedFront = SocketCompat.udpSocket()
+        let openedBack = SocketCompat.udpSocket()
+        func discard() {
+            if openedFront >= 0 { SocketCompat.closeSocket(openedFront) }
+            if openedBack >= 0 { SocketCompat.closeSocket(openedBack) }
+        }
+        guard openedFront >= 0, openedBack >= 0, SocketCompat.setNonBlocking(openedFront),
+              SocketCompat.setNonBlocking(openedBack) else {
+            discard()
+            throw Failure.socket
+        }
+        var frontAddress = SocketCompat.loopbackAddress(port: 0)
+        var backAddress = SocketCompat.loopbackAddress(port: 0)
+        let frontBound = SocketCompat.bindSocket(openedFront, &frontAddress)
+        let backBound = frontBound == 0 ? SocketCompat.bindSocket(openedBack, &backAddress) : -1
+        guard frontBound == 0, backBound == 0 else {
+            let code = SocketCompat.lastError
+            discard()
+            throw Failure.bind(code)
+        }
+        guard let address = SocketCompat.localAddress(openedFront) else {
+            discard()
+            throw Failure.address
+        }
+        front = openedFront
+        back = openedBack
+        port = SocketCompat.port(of: address)
+        Thread.detachNewThread { [weak self] in self?.loop() }
+    }
+
+    deinit {
+        stop()
+    }
+
+    // MARK: 测试这一侧
+
+    /// 从现在起扣住控制包里的使能位：机器人收不到任何使能包。
+    func holdEnabledRequests() {
+        lock.lock()
+        holdingRequests = true
+        lock.unlock()
+    }
+
+    /// 扣下的使能包个数：守护进程发出过使能，机器人没有收到。
+    var heldEnabledRequestCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return heldRequests
+    }
+
+    /// 从现在起原样放行，直到第一条使能应答：从它开始（含它）全部扣下。
+    func holdFromEnabledResponse() {
+        lock.lock()
+        responseGate = .fromEnabled
+        lock.unlock()
+    }
+
+    /// 扣着的第一条就是使能应答，还没放行。
+    var isHoldingEnabledResponse: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard responseGate == .holding, let first = held.first else { return false }
+        return NICodec.decodeResponse(first)?.status.enabled == true
+    }
+
+    /// 已经放行给守护进程的应答个数。
+    var forwardedResponseCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return forwardedResponses
+    }
+
+    /// 只放行扣着的第一条（使能应答），其余照旧扣着。返回放出去的是不是使能应答。
+    @discardableResult
+    func releaseHeldResponse() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard responseGate == .holding, !held.isEmpty else { return false }
+        let first = held.removeFirst()
+        respondLocked(first)
+        return NICodec.decodeResponse(first)?.status.enabled == true
+    }
+
+    /// 放行扣着的全部，之后原样转发。
+    func releaseAllResponses() {
+        lock.lock()
+        defer { lock.unlock() }
+        for datagram in held { respondLocked(datagram) }
+        held.removeAll()
+        responseGate = .pass
+    }
+
+    func stop() {
+        lock.lock()
+        let wasStopped = stopped
+        stopped = true
+        lock.unlock()
+        guard !wasStopped else { return }
+        done.lock()
+        var waitedMs = 0
+        while !exited, waitedMs < 2_000 {
+            _ = done.wait(until: Date(timeIntervalSinceNow: 0.05))
+            waitedMs += 50
+        }
+        let finished = exited
+        done.unlock()
+        // 收发线程退出之后才收套接字：它还攥着描述符的时候关掉，编号可能已经被别的线程用上
+        guard finished else { return }
+        for fd in [front, back] where fd >= 0 {
+            SocketCompat.shutdownReadWrite(fd)
+            SocketCompat.closeSocket(fd)
+        }
+    }
+
+    // MARK: 转发线程
+
+    private var isStopped: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
+
+    private func loop() {
+        defer {
+            done.lock()
+            exited = true
+            done.broadcast()
+            done.unlock()
+        }
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while !isStopped {
+            var traffic = false
+            while true {
+                var source = SocketCompat.emptyAddress()
+                let count = SocketCompat.receiveFrom(front, &buffer, buffer.count, &source)
+                guard count > 0 else { break }
+                traffic = true
+                carryRequest(Data(buffer[0..<count]), from: source)
+            }
+            while true {
+                var source = SocketCompat.emptyAddress()
+                let count = SocketCompat.receiveFrom(back, &buffer, buffer.count, &source)
+                guard count > 0 else { break }
+                traffic = true
+                carryResponse(Data(buffer[0..<count]))
+            }
+            if !traffic { _ = SocketCompat.waitReadable(front, timeoutMs: 1) }
+        }
+    }
+
+    private func carryRequest(_ datagram: Data, from source: SocketCompat.Address) {
+        lock.lock()
+        defer { lock.unlock() }
+        peer = source
+        if holdingRequests, let packet = NICodec.decodeControl(datagram), packet.control.enabled {
+            heldRequests += 1
+            return
+        }
+        var robot = SocketCompat.loopbackAddress(port: robotPort)
+        _ = SocketCompat.sendDatagram(back, datagram, &robot)
+    }
+
+    private func carryResponse(_ datagram: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        let enabled = NICodec.decodeResponse(datagram)?.status.enabled == true
+        switch responseGate {
+        case .pass:
+            break
+        case .fromEnabled where !enabled:
+            break
+        default:
+            responseGate = .holding
+            held.append(datagram)
+            return
+        }
+        respondLocked(datagram)
+    }
+
+    /// 持锁。应答发回守护进程最近一次发包的来源。
+    private func respondLocked(_ datagram: Data) {
+        guard var target = peer else { return }
+        _ = SocketCompat.sendDatagram(front, datagram, &target)
+        forwardedResponses += 1
+    }
+}
+
 func aiP2ProcessDaemonTests() {
     guard let executable = aiP2CLIExecutable() else {
         print("  SKIP  aiPhase2ProcessDaemon: the CLI is not built next to the test program")
@@ -2202,6 +2423,71 @@ func aiP2ProcessKillTests() {
           && holderResult?.err.contains("ABORTED_BY_STOP_REQUEST: disabled_by_stop_request") == true
           && snapshot()["control"]["enabled"].boolValue == false,
           "another CLI's disable ends it with exit 18 (\(holderResult?.err ?? ""))")
+
+    // 4. #270 的交错：机器人已经应答了使能，这条应答还没被守护进程排空，CLI 就被 kill -9。
+    //    换成一个测试自己持有的仿真机器人，守护进程经闸门挂上来，使能应答扣到控制面失能之后才放行
+    let robot = AISimRobot()
+    do {
+        try robot.start()
+    } catch {
+        check(false, "the gated simulator starts (\(error))")
+        return
+    }
+    defer { robot.stop() }
+    guard let bound = robot.endpoint, let gate = try? AIP2RobotGate(robotPort: bound.controlPort) else {
+        check(false, "the gated simulator reports its endpoint and the gate opens")
+        return
+    }
+    defer { gate.stop() }
+    check(cli(["sim", "stop"])?.code == 0, "the embedded simulator is stopped")
+    let attached = cli(["sim", "start", "--host", "127.0.0.1", "--port", "\(gate.port)", "--nt-port", "\(bound.ntPort)"])
+    check(attached?.code == 0 && attached?.first["result"]["simulator"]["mode"].stringValue == "attached",
+          "the daemon attaches to the gated simulator (\(attached?.err ?? aiP2ProcessProblem()))")
+    check(aiP2Wait {
+        let status = snapshot()["robot"]
+        return status["connected"].boolValue == true && status["robotCode"].boolValue == true
+    }, "its link and robot code are up through the gate")
+
+    gate.holdFromEnabledResponse()
+    let inFlight = AIP2ProcessHandle(executable: executable,
+                                     arguments: ["run-step", "--duration", "20", "--input", "axes=0.5", "--sample", "/Tuning/measurement"],
+                                     environment: rig.environment)
+    do {
+        try inFlight.start()
+    } catch {
+        check(false, "the in-flight run-step process starts")
+        return
+    }
+    let parked = aiP2Wait(timeout: 8) {
+        snapshot()["control"]["enabled"].boolValue == true && gate.isHoldingEnabledResponse
+    }
+    guard parked else {
+        inFlight.hardKill()
+        _ = inFlight.collect(timeout: 3)
+        check(false, "the control plane is enabled while the robot's enable answer is still held")
+        return
+    }
+    inFlight.hardKill()
+    check(aiP2Wait(timeout: 3) { !inFlight.isRunning }, "the killed process is gone")
+    let inFlightDisabled = aiP2WaitForEnd(timeout: 3) { snapshot()["control"]["enabled"].boolValue == true }
+    // 机器人要等失能包到了才回报已失能（一个控制周期内）：先量失能延迟，再等它回报，然后才读这一份
+    let inFlightReported = aiP2WaitForEnd(timeout: 2) { snapshot()["robot"]["enabledReported"].boolValue == true }
+    // 使能应答这时才被守护进程排空：自然时序里它自己就落在上面那次等待和下面这次读取之间
+    gate.releaseHeldResponse()
+    _ = aiP2Wait(timeout: 2) { snapshot()["robot"]["enabledReported"].boolValue == true }
+    let inFlightAfter = snapshot()
+    check(inFlightDisabled.map { $0 < 1.5 } == true && inFlightReported != nil
+          && inFlightAfter["control"]["runStepActive"].boolValue == false
+          && inFlightAfter["control"]["virtualInput"]["neutral"].boolValue == true
+          && inFlightAfter["robot"]["enabledReported"].boolValue == false,
+          "kill -9 with the enable answer still in flight: the robot is disabled and the input zeroed "
+          + "(disabled after \(inFlightDisabled.map { "\($0)s" } ?? "never"), "
+          + "reported after \(inFlightReported.map { "\($0)s" } ?? "never"); "
+          + "runStepActive \(inFlightAfter["control"]["runStepActive"]), neutral \(inFlightAfter["control"]["virtualInput"]["neutral"]), "
+          + "enabledReported \(inFlightAfter["robot"]["enabledReported"]))")
+    check(inFlightAfter["lastEnd"]["code"].stringValue == "TIMEOUT_AUTO_DISABLED" && inFlightAfter["lastEnd"]["reason"].stringValue == "session_ended",
+          "recorded as session_ended (\(inFlightAfter["lastEnd"]))")
+    _ = inFlight.collect(timeout: 3)
 
     // 收尾
     check(cli(["sim", "stop"])?.code == 0, "the simulator is stopped")
