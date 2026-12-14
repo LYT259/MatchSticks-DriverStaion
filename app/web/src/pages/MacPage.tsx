@@ -7,6 +7,7 @@ import "./Mac.css";
 
 registerTranslations({
   "CPU": "CPU", "%d 个核心": "%d cores", "总占用": "Total", "最近 10 分钟": "Last 10 minutes",
+  "本机 CPU 数据不可用": "Host CPU data unavailable", "当前没有可用的本机 CPU 采样接口。": "No local host CPU sampling source is available.",
   "正在采集逐核心 CPU 数据": "Collecting per-core CPU data", "至少获得两次采样后显示各核心占用。": "Per-core usage appears after two samples.",
   "正在积累历史数据": "Building up history", "至少获得两次采样后显示曲线。": "The curve appears after two samples.",
   "GPU": "GPU", "GPU 数据不可用": "GPU data unavailable", "当前系统没有提供可读取的 GPU 性能统计。": "This system does not expose readable GPU performance statistics.",
@@ -23,7 +24,27 @@ registerTranslations({
   "可用内存": "Available Memory", "SoC 最高温": "SoC max", "电池温度": "Battery", "电量": "Charge",
 });
 
-const macPercent = (value: number | null | undefined) => value == null ? "—" : `${Math.round(value)}%`;
+/** 真实本机 CPU 采样（0–100 百分比）；与机器人 0x05 的 CoreStatus.cpuCores 严格分离。 */
+export interface HostCPUSample {
+  systemPercent: number | null;
+  corePercentages: number[];
+}
+
+export interface MacPageProps extends PageProps {
+  /** 仅接受真实本机采样接口的数据；当前壳层未接入本机采样时保持缺省（显示不可用）。 */
+  hostCpu?: HostCPUSample | null;
+}
+
+function clampHostPercent(value: number | null | undefined): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  const clamped = Math.max(0, Math.min(100, value));
+  return clamped === 0 ? 0 : clamped;
+}
+
+const macPercent = (value: number | null | undefined) => {
+  const clamped = clampHostPercent(value);
+  return clamped == null ? "—" : `${Math.round(clamped)}%`;
+};
 
 function Metric({ title, value, symbol }: { title: string; value: string; symbol?: string }) {
   return (
@@ -38,34 +59,49 @@ function MetricRow({ title, value }: { title: string; value: string }) {
   return <div className="metric-row"><span className="secondary">{title}</span><span className="grow" /><span className="tabular">{value}</span></div>;
 }
 
-/** Mac page — port of MacStatusView. Only per-core CPU data could come from the core today; the Mac-specific
- *  monitors (GPU, memory, temperatures, battery, network summary) have no FFI yet, so those panels show
- *  the same "unavailable / collecting" states the SwiftUI app shows without data. */
-export function MacPage({ status }: PageProps) {
-  const cores = status.cpuCores;
-  const coreLoads = cores.length ? cores[cores.length - 1] : [];
-  const system = coreLoads.length ? coreLoads.reduce((a, b) => a + b, 0) / coreLoads.length : 0;
+/** Mac page — port of MacStatusView. CoreStatus.cpuCores is robot 0x05 telemetry and must never
+ *  feed this page. Until a real local host monitor is bridged into the Tauri shell, CPU and the
+ *  other host hardware panels explicitly report unavailable rather than substituting robot data or zeros. */
+export function MacPage({ status, hostCpu = null }: MacPageProps) {
+  const hostCores = hostCpu ? hostCpu.corePercentages.map(clampHostPercent) : null;
+  const systemPercent = hostCpu ? clampHostPercent(hostCpu.systemPercent) : null;
+  const cpuSubtitle = hostCores == null
+    ? t("不可用")
+    : hostCores.length > 0
+      ? t("%d 个核心").replace("%d", String(hostCores.length))
+      : undefined;
   return (
     <div className="scroll-page mac">
-      <Panel title="CPU" subtitle={t("%d 个核心").replace("%d", String(coreLoads.length))}>
+      <Panel title="CPU" subtitle={cpuSubtitle}>
         <div className="metric-row-flex">
-          <Metric title={t("总占用")} value={coreLoads.length ? macPercent(system) : "0%"} symbol="cpu" />
+          <Metric title={t("总占用")} value={macPercent(systemPercent)} symbol="cpu" />
           <span className="grow" />
           <span className="caption secondary">{t("最近 10 分钟")}</span>
         </div>
-        {coreLoads.length === 0 ? (
-          <EmptyState symbol="cpu" title={t("正在采集逐核心 CPU 数据")} detail={t("至少获得两次采样后显示各核心占用。")} minHeight={100} />
+        {hostCores == null ? (
+          <EmptyState symbol="cpu" title={t("本机 CPU 数据不可用")} detail={t("当前没有可用的本机 CPU 采样接口。")} minHeight={100} />
+        ) : hostCores.length === 0 ? (
+          <>
+            <EmptyState symbol="cpu" title={t("正在采集逐核心 CPU 数据")} detail={t("至少获得两次采样后显示各核心占用。")} minHeight={100} />
+            <EmptyState symbol="chart.xyaxis.line" title={t("正在积累历史数据")} detail={t("至少获得两次采样后显示曲线。")} minHeight={100} />
+          </>
         ) : (
-          <div className="core-grid">
-            {coreLoads.map((load, index) => (
-              <div key={index} className="core-cell">
-                <div className="core-head"><span className="caption secondary">CPU {index}</span><span className="caption tabular">{macPercent(load)}</span></div>
-                <div className="progress"><div className="progress-track"><div className="progress-fill" style={{ width: `${Math.max(0, Math.min(100, load))}%` }} /></div></div>
-              </div>
-            ))}
-          </div>
+          <>
+            <div className="core-grid">
+              {hostCores.map((load, index) => (
+                <div key={index} className="core-cell">
+                  <div className="core-head"><span className="caption secondary">CPU {index}</span><span className="caption tabular">{macPercent(load)}</span></div>
+                  {load != null && (
+                    <div className="progress" role="progressbar" aria-label={`CPU ${index}`} aria-valuenow={load} aria-valuemin={0} aria-valuemax={100}>
+                      <div className="progress-track"><div className="progress-fill" style={{ width: `${load}%` }} /></div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+            <EmptyState symbol="chart.xyaxis.line" title={t("正在积累历史数据")} detail={t("至少获得两次采样后显示曲线。")} minHeight={100} />
+          </>
         )}
-        <EmptyState symbol="chart.xyaxis.line" title={t("正在积累历史数据")} detail={t("至少获得两次采样后显示曲线。")} minHeight={100} />
       </Panel>
       <Panel title="GPU">
         <EmptyState symbol="gpu" title={t("GPU 数据不可用")} detail={t("当前系统没有提供可读取的 GPU 性能统计。")} minHeight={90} />

@@ -8,3 +8,4 @@
 .core-cell { display: flex; flex-direction: column; gap: 5px; padding: 9px; background: var(--card); border-radius: 7px; }
 .core-head { display: flex; align-items: center; }
 .core-head > :last-child { margin-left: auto; }
+.core-cell .progress-fill { min-width: 0; }
