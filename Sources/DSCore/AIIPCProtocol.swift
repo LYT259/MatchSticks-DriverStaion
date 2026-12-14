@@ -749,6 +749,11 @@ public final class AIIPCHost: @unchecked Sendable {
         sessionCondition.unlock()
     }
 
+    private enum RequestDisposition {
+        case `continue`
+        case close(sessionAlreadyEnded: Bool)
+    }
+
     private func serve(_ stream: AILocalStream) {
         defer {
             // 停宿主时不等：该断就断
@@ -761,9 +766,9 @@ public final class AIIPCHost: @unchecked Sendable {
         }
         let framer = AILineFramer(stream: stream, maximumLineBytes: options.maximumLineBytes)
         guard let session = handshake(framer, peer: stream.peerDescription) else { return }
-        requestLoop(framer, session: session)
+        let sessionAlreadyEnded = requestLoop(framer, session: session)
         // 会话到这里就结束了：它持有的租约、它正在跑的试验都要在这里收尾
-        control?.sessionEnded(session.id)
+        if !sessionAlreadyEnded { control?.sessionEnded(session.id) }
         record(sessionID: session.id, action: "session.end", decision: .event)
     }
 
@@ -858,7 +863,7 @@ public final class AIIPCHost: @unchecked Sendable {
 
     // MARK: 请求循环
 
-    private func requestLoop(_ framer: AILineFramer, session: Session) {
+    private func requestLoop(_ framer: AILineFramer, session: Session) -> Bool {
         var windowStart = DispatchTime.now().uptimeNanoseconds
         var requestsInWindow = 0
         // 流进行中对端插进来的请求：流结束后按先来后到处理，与「一次只处理一条」的语义一致
@@ -872,13 +877,13 @@ public final class AIIPCHost: @unchecked Sendable {
                 case .timedOut:
                     continue
                 case .closed, .failed:
-                    return
+                    return false
                 case .tooLarge(let limit):
                     _ = write(framer, AIIPC.failure(id: .null, code: .exceededLimit, reason: "line_too_large",
                                                     data: ["limit": .int(Int64(limit))]))
                     record(sessionID: session.id, action: "ipc.frame", decision: .denied, code: .exceededLimit,
                            reason: "line_too_large")
-                    return
+                    return false
                 case .line(let incoming):
                     data = incoming
                 }
@@ -904,21 +909,28 @@ public final class AIIPCHost: @unchecked Sendable {
                     _ = write(framer, AIIPC.failure(id: .null, code: .invalidArgument, reason: "malformed_request"))
                     record(sessionID: session.id, action: "ipc.frame", decision: .denied, code: .invalidArgument,
                            reason: "malformed_request")
-                    return
+                    return false
                 }
-                handle(request, framer: framer, session: session, parked: &parked)
+                switch handle(request, framer: framer, session: session, parked: &parked) {
+                case .continue:
+                    continue
+                case .close(let sessionAlreadyEnded):
+                    return sessionAlreadyEnded
+                }
             }
         }
+        return false
     }
 
-    private func handle(_ request: AIIPCRequest, framer: AILineFramer, session: Session, parked: inout [Data]) {
+    private func handle(_ request: AIIPCRequest, framer: AILineFramer, session: Session,
+                        parked: inout [Data]) -> RequestDisposition {
         guard let method = AIIPC.method(named: request.method) else {
             record(sessionID: session.id, action: request.method, parameters: request.params, decision: .denied,
                    code: .methodNotFound, reason: "unknown_method")
             _ = write(framer, AIIPC.failure(id: request.id, code: .methodNotFound, reason: "unknown_method", data: [
                 "statement": "The protocol has no such method. See schema.absent for what is permanently absent.",
             ]))
-            return
+            return .continue
         }
         let allowedParameters = method.parameters.objectValue ?? [:]
         if let unknown = request.params.objectValue?.keys.sorted().first(where: { allowedParameters[$0] == nil }) {
@@ -927,21 +939,20 @@ public final class AIIPCHost: @unchecked Sendable {
             _ = write(framer, AIIPC.failure(id: request.id, code: .invalidArgument, reason: "unknown_parameter", data: [
                 "parameter": .string(AIUntrustedData.sanitizedText(unknown, maximumBytes: 128)),
             ]))
-            return
+            return .continue
         }
         if let kind = method.readKind, let denial = adjudicate(.read(kind)) {
             record(sessionID: session.id, action: method.name, parameters: request.params, decision: .denied,
                    code: denial.code, reason: denial.reason)
             _ = write(framer, AIIPC.failure(id: request.id, code: denial.code, reason: denial.reason))
-            return
+            return .continue
         }
         if method.isControl {
-            handleControl(method, request: request, framer: framer, session: session, parked: &parked)
-            return
+            return handleControl(method, request: request, framer: framer, session: session, parked: &parked)
         }
         if method.streaming {
             stream(method, request: request, framer: framer, session: session)
-            return
+            return .continue
         }
         do {
             let result = try produce(method.name, request.params)
@@ -956,30 +967,37 @@ public final class AIIPCHost: @unchecked Sendable {
                    code: .internalError, reason: "internal_error")
             _ = write(framer, AIIPC.failure(id: request.id, code: .internalError, reason: "internal_error"))
         }
+        return .continue
     }
 
     // MARK: 控制类方法
 
     /// 非流式控制方法交给控制后端；没挂后端的宿主说清楚是「没有这一部分」，不是「没有这个方法」。
     private func handleControl(_ method: AIIPC.Method, request: AIIPCRequest, framer: AILineFramer, session: Session,
-                               parked: inout [Data]) {
+                               parked: inout [Data]) -> RequestDisposition {
         guard let control else {
             record(sessionID: session.id, action: method.name, parameters: request.params, decision: .denied,
                    code: .unavailable, reason: "control_backend_not_attached")
             _ = write(framer, AIIPC.failure(id: request.id, code: .unavailable, reason: "control_backend_not_attached"))
-            return
+            return .continue
         }
         if method.streaming {
             controlStream(method, request: request, framer: framer, session: session, parked: &parked, backend: control)
-            return
+            return .continue
         }
+        var closeSession = false
+        var sessionAlreadyEnded = false
         do {
             let result: AIJSON
             if let desktop = control as? AIDesktopBackend {
                 result = try desktop.perform(method.name, params: request.params, session: session.id) {
                     // 审批只等当前请求。断开、损坏或插队立即撤销，不把新请求当成批准。
-                    guard isRunning, case .timedOut = framer.readLine(timeoutMs: 20) else { return false }
-                    return isRunning
+                    guard isRunning, parked.isEmpty, case .timedOut = framer.readLine(timeoutMs: 20), isRunning else {
+                        closeSession = true
+                        sessionAlreadyEnded = true
+                        return false
+                    }
+                    return true
                 }
             } else {
                 result = try control.handleControl(method.name, params: request.params, session: session.id)
@@ -987,6 +1005,9 @@ public final class AIIPCHost: @unchecked Sendable {
             record(sessionID: session.id, action: method.name, parameters: request.params, decision: .allowed)
             _ = write(framer, AIIPC.response(id: request.id, result: result, final: true))
         } catch let denial as AIDenial {
+            if control is AIDesktopBackend && denial.code == .unauthorized && denial.reason == "session_closed" {
+                closeSession = true
+            }
             record(sessionID: session.id, action: method.name, parameters: request.params, decision: .denied,
                    code: denial.code, reason: denial.reason)
             _ = write(framer, AIIPC.failure(id: request.id, code: denial.code, reason: denial.reason, data: denial.data))
@@ -995,6 +1016,7 @@ public final class AIIPCHost: @unchecked Sendable {
                    code: .internalError, reason: "internal_error")
             _ = write(framer, AIIPC.failure(id: request.id, code: .internalError, reason: "internal_error"))
         }
+        return closeSession ? .close(sessionAlreadyEnded: sessionAlreadyEnded) : .continue
     }
 
     /// 流式控制方法（run.step）：后端起一个试验，会话线程在这里把帧转走，同时盯着对端。

@@ -548,10 +548,13 @@ private func phase3ApprovalSessionLifecycle() {
         for (index, item) in stubborn.enumerated() {
             check(item.sendRequest(id: Int64(100 + index), method: "status"), "槽位 \(index) 插队")
         }
+        // 先在各槽位读完错误帧，再逐个探测连接关闭，避免 Windows closeGraceMs 在串行等待中提前丢弃后续槽位的未读错误帧。
         for (index, item) in stubborn.enumerated() {
             let reply = item.readResponse(bridge: b, timeoutMs: 2_500)
             check(reply?.ok == false && reply?.denial?.reason == "approval_connection_closed",
                   "槽位 \(index) 收到 approval_connection_closed")
+        }
+        for (index, item) in stubborn.enumerated() {
             check(item.assertClosedAfterSendingReadOnly(bridge: b, id: Int64(200 + index)),
                   "槽位 \(index) 连接已被宿主关闭")
         }
