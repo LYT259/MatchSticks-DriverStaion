@@ -414,13 +414,15 @@ public struct MatchRoomClient: Sendable {
             return []
         case .joining, .rejoining:
             guard let pending, now - pending.sentAt >= timings.joinTimeout else { return [] }
-            self.pending = nil
             if pending.isRejoin, now - hostLostSince < timings.roomLostTimeout {
                 // 房主又没回应了：回到失联等待，下一次收到它的报文再重连。
+                self.pending = nil
                 stage = .hostLost
                 lastHeartbeatAt = nil
                 return heartbeatIfDue(at: now)
             }
+            // #285：这里不先清 pending——abandonPending 靠它分辨重连与首次入房，里面的 reset() 会清。
+            // 先清的话重连请求撞上房间丢失上限会被记成 joinFailed(.noResponse)，而不是 roomEnded(.hostLost)。
             return abandonPending(.noResponse)
         case .inRoom:
             var outputs: [MatchRoomOutput] = []
