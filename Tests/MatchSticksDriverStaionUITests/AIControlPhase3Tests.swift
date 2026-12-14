@@ -994,14 +994,41 @@ private func aiCLIInstallAndHealthTests(_ check: @MainActor (@autoclosure () -> 
         check(model.runAICLIAction(.uninstall) && model.aiCLIHealth?.installed == false,
               "卸载仅移除受控软链接")
 
-        // 5) 非受控普通文件占位：不覆盖，且健康检查保留独立 IPC 状态（#276 兼容）
+        // 5) 非受控普通文件 / 外来符号链接 / 宽权限目录：不覆盖，且 #276 健康检查保留全部诊断与独立 IPC 状态
         try Data("occupied".utf8).write(to: link)
         check(!model.runAICLIAction(.install) && fm.fileExists(atPath: link.path),
               "不覆盖用户普通文件")
-        check(model.runAICLIAction(.health), "异常路径下只读健康检查仍返回诊断对象")
-        check(model.aiCLIHealth?.listening == true && model.aiCLIHealth?.tokenReady == true
+        check(model.runAICLIAction(.health), "普通文件占位下只读健康检查仍返回诊断对象")
+        check(model.aiCLIHealth?.pathIssueReason == "occupied_by_file"
+              && model.aiCLIHealth?.binaryAvailable == true
+              && model.aiCLIHealth?.onPath == true
+              && model.aiCLIHealth?.listening == true
+              && model.aiCLIHealth?.tokenReady == true
               && model.aiCLIHealth?.healthy == false,
-              "异常 PATH 下仍独立保留本机 IPC 监听与凭据状态")
+              "#276 联调：普通文件占位汇报 occupied_by_file 并保留随包 CLI、PATH 与本机 IPC 诊断")
+        try fm.removeItem(at: link)
+
+        let foreignTarget = fixture.appendingPathComponent("foreign-bin")
+        try Data("other".utf8).write(to: foreignTarget)
+        try fm.createSymbolicLink(at: link, withDestinationURL: foreignTarget)
+        check(!model.runAICLIAction(.uninstall) && fm.fileExists(atPath: link.path),
+              "卸载不移除外来符号链接")
+        check(model.runAICLIAction(.health)
+              && model.aiCLIHealth?.pathIssueReason == "stale_or_foreign_symlink"
+              && model.aiCLIHealth?.listening == true && model.aiCLIHealth?.tokenReady == true,
+              "#276 联调：外来链接汇报 stale_or_foreign_symlink 并保留 IPC 诊断")
+        try fm.removeItem(at: link)
+
+        try fm.setAttributes([.posixPermissions: 0o775], ofItemAtPath: binDir.path)
+        check(model.runAICLIAction(.health)
+              && model.aiCLIHealth?.pathIssueReason == "insecure_directory_permissions"
+              && model.aiCLIHealth?.listening == true && model.aiCLIHealth?.tokenReady == true,
+              "#276 联调：组可写目录汇报 insecure_directory_permissions 并保留 IPC 诊断")
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binDir.path)
+        check(!AIControlStrings.cliPathIssueText("occupied_by_file").isEmpty
+              && !AIControlStrings.cliPathIssueText("stale_or_foreign_symlink").isEmpty
+              && !AIControlStrings.cliPathIssueText("insecure_directory_permissions").isEmpty,
+              "#276 联调：全部路径异常码具备可读双语文案")
 
         // 尚未创建审计目录时首次打开无报错（平滑空状态）
         let freshAuditDir = fixture.appendingPathComponent("no-audit-yet", isDirectory: true)
