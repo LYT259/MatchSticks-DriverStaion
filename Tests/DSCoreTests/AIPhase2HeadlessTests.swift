@@ -2341,42 +2341,66 @@ func aiP2ProcessKillTests() {
         return robot["connected"].boolValue == true && robot["robotCode"].boolValue == true
     }, "its link and robot code are up")
 
-    // 1. 使能中的 CLI 被 kill -9：宿主看到会话结束，立刻失能、输入归零
-    for attempt in 1...3 {
-        let victim = AIP2ProcessHandle(executable: executable,
-                                       arguments: ["run-step", "--duration", "20", "--input", "axes=0.5", "--sample", "/Tuning/measurement"],
-                                       environment: rig.environment)
+    // 1. 使能中的 CLI 被 kill -9：宿主看到会话结束，立刻失能、输入归零。
+    //
+    // 四个时刻分开看：控制面已使能（control.enabled）、机器人已回报使能（robot.enabledReported 为 true）、
+    // 控制面已失能、机器人已回报失能。enabledReported 的初始值就是 false，没先见过它为 true，
+    // 「等到 false」什么也证明不了（#270）。所以这里等机器人回报使能之后再杀；杀完先量控制面多久失能，
+    // 再等它回报失能。
+    let victimArguments = ["run-step", "--duration", "20", "--input", "axes=0.5", "--sample", "/Tuning/measurement"]
+
+    /// 起一个 run-step，等到 park 成立。没等到时进程已经收掉，返回 nil。
+    func runStepAt(_ moment: String, until park: () -> Bool) -> AIP2ProcessHandle? {
+        let victim = AIP2ProcessHandle(executable: executable, arguments: victimArguments, environment: rig.environment)
         do {
             try victim.start()
         } catch {
-            check(false, "the run-step process starts")
-            return
+            check(false, "the run-step process starts (\(moment))")
+            return nil
         }
-        guard waitEnabled() else {
+        guard aiP2Wait(timeout: 8, park) else {
             victim.hardKill()
             _ = victim.collect(timeout: 3)
-            check(false, "the run-step process enables the robot (attempt \(attempt))")
-            continue
+            check(false, "the run reaches the moment of the kill (\(moment))")
+            return nil
         }
+        return victim
+    }
+
+    /// kill -9，然后核对控制面已失能（量它离杀过去多久）、输入归零、试验位放开、租约撤销、记为 session_ended。
+    /// 机器人那一侧什么时候回报失能，由调用方接着核对。
+    func killAndSettle(_ victim: AIP2ProcessHandle, _ moment: String) {
         victim.hardKill()
-        check(aiP2Wait(timeout: 3) { !victim.isRunning }, "the killed process is gone")
+        check(aiP2Wait(timeout: 3) { !victim.isRunning }, "the killed process is gone (\(moment))")
         let disabled = aiP2WaitForEnd(timeout: 3) { snapshot()["control"]["enabled"].boolValue == true }
-        // 机器人要等失能包到了才回报已失能（一个控制周期内）：先量失能延迟，再等它回报，然后才读这一份
-        let reported = aiP2WaitForEnd(timeout: 2) { snapshot()["robot"]["enabledReported"].boolValue == true }
         let after = snapshot()
-        check(disabled.map { $0 < 1.5 } == true && reported != nil
+        check(disabled.map { $0 < 1.5 } == true,
+              "\(moment): the control plane is disabled right after the kill (\(disabled.map { "\($0)s" } ?? "never"))")
+        check(after["control"]["enabled"].boolValue == false
               && after["control"]["runStepActive"].boolValue == false
               && after["control"]["virtualInput"]["neutral"].boolValue == true
-              && after["robot"]["enabledReported"].boolValue == false,
-              "kill -9 during a run: the robot is disabled and the input zeroed "
-              + "(disabled after \(disabled.map { "\($0)s" } ?? "never"), "
-              + "reported after \(reported.map { "\($0)s" } ?? "never"); "
-              + "runStepActive \(after["control"]["runStepActive"]), neutral \(after["control"]["virtualInput"]["neutral"]), "
-              + "enabledReported \(after["robot"]["enabledReported"]))")
+              && after["lease"] == .null,
+              "\(moment): the input is zeroed, the run is released and the lease is revoked "
+              + "(enabled \(after["control"]["enabled"]), runStepActive \(after["control"]["runStepActive"]), "
+              + "neutral \(after["control"]["virtualInput"]["neutral"]), lease \(after["lease"]))")
         check(after["lastEnd"]["code"].stringValue == "TIMEOUT_AUTO_DISABLED" && after["lastEnd"]["reason"].stringValue == "session_ended",
-              "recorded as session_ended (\(after["lastEnd"]))")
+              "\(moment): recorded as session_ended (\(after["lastEnd"]))")
+    }
+
+    if let victim = runStepAt("enable confirmed", until: {
+        let status = snapshot()
+        return status["control"]["enabled"].boolValue == true && status["robot"]["enabledReported"].boolValue == true
+    }) {
+        killAndSettle(victim, "enable confirmed")
+        // 机器人已回报失能：杀之前见过它回报使能，这里的 false 是它落回之后的值，不是初始值
+        let reported = aiP2WaitForEnd(timeout: 2) { snapshot()["robot"]["enabledReported"].boolValue == true }
+        let after = snapshot()
+        check(reported != nil && after["robot"]["enabledReported"].boolValue == false
+              && after["control"]["enabled"].boolValue == false,
+              "kill -9 during a run: the robot reports itself disabled again "
+              + "(reported after \(reported.map { "\($0)s" } ?? "never"); "
+              + "enabled \(after["control"]["enabled"]), enabledReported \(after["robot"]["enabledReported"]))")
         _ = victim.collect(timeout: 3)
-        if disabled != nil { break }
     }
 
     // 2. 停机信号：CLI 自己先失能再退出（Windows 没有信号，那里只靠会话结束那一条路）
@@ -2424,8 +2448,9 @@ func aiP2ProcessKillTests() {
           && snapshot()["control"]["enabled"].boolValue == false,
           "another CLI's disable ends it with exit 18 (\(holderResult?.err ?? ""))")
 
-    // 4. #270 的交错：机器人已经应答了使能，这条应答还没被守护进程排空，CLI 就被 kill -9。
-    //    换成一个测试自己持有的仿真机器人，守护进程经闸门挂上来，使能应答扣到控制面失能之后才放行
+    // 4. 首次使能还没得到机器人确认，CLI 就被 kill -9（#270）。这一节机器人换成一个测试自己持有的仿真器，
+    //    守护进程经闸门挂上来：使能包、使能应答都能按内容扣住，杀在哪个时刻是摆出来的，不靠负载碰运气。
+    //    机器人的状态直接从仿真机器人对象上读，不靠守护进程自述。
     let robot = AISimRobot()
     do {
         try robot.start()
@@ -2448,46 +2473,75 @@ func aiP2ProcessKillTests() {
         return status["connected"].boolValue == true && status["robotCode"].boolValue == true
     }, "its link and robot code are up through the gate")
 
+    /// 失能之后机器人再没被使能：接着再收 5 个控制包，使能位的跳变一条不多，机器人和守护进程两边都还是失能。
+    func staysDisabled(_ moment: String, edges settled: [AISimRobot.Edge]) {
+        let seen = robot.packetsSeen
+        let more = aiP2Wait(timeout: 3) { robot.packetsSeen >= seen + 5 }
+        let after = snapshot()
+        check(more && !robot.isEnabledNow && robot.enableEdges == settled
+              && after["control"]["enabled"].boolValue == false && after["robot"]["enabledReported"].boolValue == false,
+              "\(moment): nothing enables the robot again over the next five control packets "
+              + "(robot \(robot.isEnabledNow), \(robot.enableEdges.count - settled.count) more edges, "
+              + "enabled \(after["control"]["enabled"]), enabledReported \(after["robot"]["enabledReported"]))")
+    }
+
+    // 4a. 机器人已经使能、也应答了，这条应答还被扣在闸门里：控制面已使能，守护进程还没见到机器人的回报
     gate.holdFromEnabledResponse()
-    let inFlight = AIP2ProcessHandle(executable: executable,
-                                     arguments: ["run-step", "--duration", "20", "--input", "axes=0.5", "--sample", "/Tuning/measurement"],
-                                     environment: rig.environment)
-    do {
-        try inFlight.start()
-    } catch {
-        check(false, "the in-flight run-step process starts")
-        return
-    }
-    let parked = aiP2Wait(timeout: 8) {
+    let edgesBeforeInFlight = robot.enableEdges.count
+    if let inFlight = runStepAt("enable answer in flight", until: {
         snapshot()["control"]["enabled"].boolValue == true && gate.isHoldingEnabledResponse
-    }
-    guard parked else {
-        inFlight.hardKill()
+    }) {
+        let atKill = snapshot()
+        check(atKill["control"]["enabled"].boolValue == true && robot.isEnabledNow
+              && atKill["robot"]["enabledReported"].boolValue == false,
+              "enable answer in flight: at the kill the control plane is enabled and the robot has answered, "
+              + "but the daemon has not seen the answer "
+              + "(enabled \(atKill["control"]["enabled"]), robot \(robot.isEnabledNow), enabledReported \(atKill["robot"]["enabledReported"]))")
+        killAndSettle(inFlight, "enable answer in flight")
+        // 失能帧已经到了机器人：机器人自己失能了，使能应答还没被守护进程见到
+        let robotOff = aiP2WaitForEnd(timeout: 2) { robot.isEnabledNow }
+        check(robotOff != nil, "enable answer in flight: the disable frames reach the robot (\(robotOff.map { "\($0)s" } ?? "never"))")
+        // 现在才放行使能应答。控制面早已失能，守护进程的视图却显示使能：#270 那次读到的就是它
+        let released = gate.releaseHeldResponse()
+        let lateAnswer = aiP2Wait(timeout: 2) { snapshot()["robot"]["enabledReported"].boolValue == true }
+        gate.releaseAllResponses()
+        // 机器人已回报失能：先见过它回报使能，再等它落回
+        let reported = aiP2WaitForEnd(timeout: 2) { snapshot()["robot"]["enabledReported"].boolValue == true }
+        let after = snapshot()
+        check(released && lateAnswer && reported != nil
+              && after["control"]["enabled"].boolValue == false && after["robot"]["enabledReported"].boolValue == false,
+              "enable answer in flight: the late answer shows up as enabled, then the robot reports itself disabled again "
+              + "(late answer \(lateAnswer), reported after \(reported.map { "\($0)s" } ?? "never"); "
+              + "enabled \(after["control"]["enabled"]), enabledReported \(after["robot"]["enabledReported"]))")
+        // 机器人这一侧：使能过一次，随后失能，再没有第二次
+        let inFlightEdges = Array(robot.enableEdges[edgesBeforeInFlight...])
+        check(inFlightEdges.map(\.enabled) == [true, false],
+              "enable answer in flight: the robot was enabled once and disabled once (\(inFlightEdges.map(\.enabled)))")
+        staysDisabled("enable answer in flight", edges: robot.enableEdges)
         _ = inFlight.collect(timeout: 3)
-        check(false, "the control plane is enabled while the robot's enable answer is still held")
-        return
     }
-    inFlight.hardKill()
-    check(aiP2Wait(timeout: 3) { !inFlight.isRunning }, "the killed process is gone")
-    let inFlightDisabled = aiP2WaitForEnd(timeout: 3) { snapshot()["control"]["enabled"].boolValue == true }
-    // 机器人要等失能包到了才回报已失能（一个控制周期内）：先量失能延迟，再等它回报，然后才读这一份
-    let inFlightReported = aiP2WaitForEnd(timeout: 2) { snapshot()["robot"]["enabledReported"].boolValue == true }
-    // 使能应答这时才被守护进程排空：自然时序里它自己就落在上面那次等待和下面这次读取之间
-    gate.releaseHeldResponse()
-    _ = aiP2Wait(timeout: 2) { snapshot()["robot"]["enabledReported"].boolValue == true }
-    let inFlightAfter = snapshot()
-    check(inFlightDisabled.map { $0 < 1.5 } == true && inFlightReported != nil
-          && inFlightAfter["control"]["runStepActive"].boolValue == false
-          && inFlightAfter["control"]["virtualInput"]["neutral"].boolValue == true
-          && inFlightAfter["robot"]["enabledReported"].boolValue == false,
-          "kill -9 with the enable answer still in flight: the robot is disabled and the input zeroed "
-          + "(disabled after \(inFlightDisabled.map { "\($0)s" } ?? "never"), "
-          + "reported after \(inFlightReported.map { "\($0)s" } ?? "never"); "
-          + "runStepActive \(inFlightAfter["control"]["runStepActive"]), neutral \(inFlightAfter["control"]["virtualInput"]["neutral"]), "
-          + "enabledReported \(inFlightAfter["robot"]["enabledReported"]))")
-    check(inFlightAfter["lastEnd"]["code"].stringValue == "TIMEOUT_AUTO_DISABLED" && inFlightAfter["lastEnd"]["reason"].stringValue == "session_ended",
-          "recorded as session_ended (\(inFlightAfter["lastEnd"]))")
-    _ = inFlight.collect(timeout: 3)
+
+    // 4b. 使能包还没到机器人（扣在闸门里），控制面已经使能：机器人从来没有使能过，更没有回报过使能。
+    //     上一段要是没走到放行那一步，闸门还扣着应答：先放空，这一段的失败才只归这一段
+    gate.releaseAllResponses()
+    gate.holdEnabledRequests()
+    let edgesBeforeUndelivered = robot.enableEdges.count
+    if let undelivered = runStepAt("enable not delivered", until: {
+        snapshot()["control"]["enabled"].boolValue == true && gate.heldEnabledRequestCount >= 1
+    }) {
+        let atKill = snapshot()
+        check(atKill["control"]["enabled"].boolValue == true && !robot.isEnabledNow
+              && atKill["robot"]["enabledReported"].boolValue == false,
+              "enable not delivered: at the kill the control plane is enabled and the enable was sent, but it never reached the robot "
+              + "(enabled \(atKill["control"]["enabled"]), held \(gate.heldEnabledRequestCount), robot \(robot.isEnabledNow), "
+              + "enabledReported \(atKill["robot"]["enabledReported"]))")
+        killAndSettle(undelivered, "enable not delivered")
+        // 使能包从没到过机器人，它能给出的应答全是已失能：守护进程读到的 false 都是机器人的回报，不是初始值
+        check(robot.enableEdges.count == edgesBeforeUndelivered && !robot.isEnabledNow,
+              "enable not delivered: the robot was never enabled (edges \(robot.enableEdges.count - edgesBeforeUndelivered) more)")
+        staysDisabled("enable not delivered", edges: robot.enableEdges)
+        _ = undelivered.collect(timeout: 3)
+    }
 
     // 收尾
     check(cli(["sim", "stop"])?.code == 0, "the simulator is stopped")
