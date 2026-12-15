@@ -199,6 +199,7 @@ export interface AICLIHealthReport {
   onPath: boolean;
   shadowed: boolean;
   healthy: boolean;
+  pathIssue: string | null;
   listening: boolean;
   tokenReady: boolean;
   authenticatedSessions: number;
@@ -581,6 +582,17 @@ registerTranslations({
   "受管符号链接": "Managed Symlink",
   "已安装": "Installed",
   "未安装": "Not Installed",
+  "路径异常": "Path Issue",
+  "受管路径诊断": "Managed Path Issue",
+  "~/.local/bin/msds-ai-cli 已被普通文件占用，宿主不会覆盖非托管文件；请先手动核查并移走该文件，再安装 CLI 链接。":
+    "~/.local/bin/msds-ai-cli is occupied by a regular file. The host refuses to overwrite unmanaged files; inspect and move or remove it manually before installing.",
+  "~/.local/bin/msds-ai-cli 指向其他程序或旧版路径，宿主不会覆盖或卸载外部符号链接；请手动移除后再重新安装。":
+    "~/.local/bin/msds-ai-cli points to another target or stale path. The host refuses to overwrite or delete foreign symlinks; remove it manually before reinstalling.",
+  "~/.local 或 ~/.local/bin 目录权限不安全或属主不匹配（须由当前用户拥有且不含组/其他用户写权限）；请修正目录权限后重试。":
+    "~/.local or ~/.local/bin has unsafe permissions or owner mismatch (must be owned by the current user without group/other write bits); fix directory permissions and retry.",
+  "用户主目录或 ~/.local/bin 路径包含符号链接重定向或无法安全访问，宿主已拒绝管理该路径。":
+    "Home directory or ~/.local/bin contains symlink redirection or cannot be safely opened; the host refuses to manage this path.",
+  "受管 CLI 路径异常（%@），宿主已拒绝安装或卸载。": "Managed CLI path issue (%@); the host refuses install/uninstall.",
   "位于 PATH 中": "On PATH",
   "是": "Yes",
   "否": "No",
@@ -1211,6 +1223,23 @@ export function stopReasonLabel(reason: string | null | undefined, fallbackRaw =
   }
 }
 
+export function cliPathIssueMessage(issue: string): string {
+  switch (issue) {
+    case "occupied_by_file":
+      return t("~/.local/bin/msds-ai-cli 已被普通文件占用，宿主不会覆盖非托管文件；请先手动核查并移走该文件，再安装 CLI 链接。");
+    case "stale_or_foreign_symlink":
+      return t("~/.local/bin/msds-ai-cli 指向其他程序或旧版路径，宿主不会覆盖或卸载外部符号链接；请手动移除后再重新安装。");
+    case "insecure_directory_permissions":
+      return t("~/.local 或 ~/.local/bin 目录权限不安全或属主不匹配（须由当前用户拥有且不含组/其他用户写权限）；请修正目录权限后重试。");
+    case "unsafe_directory":
+      return t("用户主目录或 ~/.local/bin 路径包含符号链接重定向或无法安全访问，宿主已拒绝管理该路径。");
+    case "unsafe_cli_path":
+      return t("受保护 CLI 路径检查未通过：~/.local/bin 目录权限不安全、存在同名普通文件或指向其他位置的旧符号链接；宿主不会覆盖原文件。");
+    default:
+      return format("受管 CLI 路径异常（%@），宿主已拒绝安装或卸载。", escapeUntrustedText(issue, 96).text);
+  }
+}
+
 export function auditDecisionLabel(decision: AIAuditDecision): string {
   switch (decision) {
     case "allowed": return t("放行");
@@ -1564,6 +1593,12 @@ export function parseCLIHealth(raw: unknown): AICLIHealthReport | null {
   const listening = asBool(raw.listening);
   const tokenReady = asBool(raw.tokenReady);
   const authenticatedSessions = asNumber(raw.authenticatedSessions);
+  let pathIssue: string | null = null;
+  if (raw.pathIssue !== undefined && raw.pathIssue !== null) {
+    const parsedIssue = asString(raw.pathIssue);
+    if (parsedIssue === null) return null;
+    pathIssue = parsedIssue;
+  }
   if (
     installed === null || binaryAvailable === null || onPath === null || shadowed === null ||
     healthy === null || listening === null || tokenReady === null || authenticatedSessions === null
@@ -1576,6 +1611,7 @@ export function parseCLIHealth(raw: unknown): AICLIHealthReport | null {
     onPath,
     shadowed,
     healthy,
+    pathIssue,
     listening,
     tokenReady,
     authenticatedSessions: Math.max(0, Math.trunc(authenticatedSessions)),

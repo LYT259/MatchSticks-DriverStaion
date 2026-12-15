@@ -9,6 +9,7 @@ import {
   auditDecisionLabel,
   buildPolicyInput,
   classifyPolicyChange,
+  cliPathIssueMessage,
   decodeButtonsHex,
   errorCodeLabel,
   errorReasonMessage,
@@ -1989,8 +1990,8 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
               </div>
               <div className="ai-health-item">
                 <span className="ai-kv-label">{t("受管符号链接")}</span>
-                <StatusBadge tone={cliHealth.installed ? "success" : "neutral"}>
-                  {cliHealth.installed ? t("已安装") : t("未安装")}
+                <StatusBadge tone={cliHealth.pathIssue ? "danger" : cliHealth.installed ? "success" : "neutral"}>
+                  {cliHealth.pathIssue ? t("路径异常") : cliHealth.installed ? t("已安装") : t("未安装")}
                 </StatusBadge>
               </div>
               <div className="ai-health-item">
@@ -2023,6 +2024,17 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
               </div>
             </div>
 
+            {cliHealth.pathIssue ? (
+              <div className="ai-banner tone-warning" data-testid="ai-cli-path-issue-hint">
+                <span className="ai-banner-icon"><Symbol name="exclamationmark.triangle.fill" size={14} weight="semibold" /></span>
+                <div className="ai-banner-body">
+                  <span className="ai-banner-title">
+                    {t("受管路径诊断")} · <span className="mono">{escapeUntrustedText(cliHealth.pathIssue, 64).text}</span>
+                  </span>
+                  <span className="ai-banner-text">{cliPathIssueMessage(cliHealth.pathIssue)}</span>
+                </div>
+              </div>
+            ) : null}
             {!cliHealth.binaryAvailable ? (
               <div className="callout warning-text" data-testid="ai-cli-missing-hint">
                 {t("当前构建未找到可信的随包 CLI 二进制，无法安装符号链接。")}
