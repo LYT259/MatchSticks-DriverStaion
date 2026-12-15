@@ -223,6 +223,7 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
     onPath: true,
     shadowed: false,
     healthy: true,
+    pathIssue: null,
     listening: aiState !== "off",
     tokenReady: aiState !== "off",
     authenticatedSessions: aiState === "off" || aiState === "listening" ? 0 : 1,

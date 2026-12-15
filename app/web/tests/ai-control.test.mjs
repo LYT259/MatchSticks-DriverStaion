@@ -195,6 +195,7 @@ function makeCLIHealth(overrides = {}) {
     onPath: true,
     shadowed: false,
     healthy: true,
+    pathIssue: null,
     listening: true,
     tokenReady: true,
     authenticatedSessions: 1,
@@ -966,6 +967,69 @@ if (HAS_NODE_MODULES) {
       }, "zh");
       assert.ok(unsafeCli.byTestId.has("ai-cli-error"));
       assert.ok(unsafeCli.byTestId.has("ai-cli-fallback-diagnostics"));
+
+      // PR #299 (#276) / #304：cli_health 返回结构化 pathIssue 诊断，前端完整解码、展示并保持中英双语与转义安全
+      assert.equal(mod.parseCLIHealth(makeCLIHealth({ pathIssue: null }))?.pathIssue, null);
+      assert.equal(mod.parseCLIHealth(makeCLIHealth({ pathIssue: "occupied_by_file", healthy: false, installed: false }))?.pathIssue, "occupied_by_file");
+      assert.equal(mod.parseCLIHealth({ ...makeCLIHealth(), pathIssue: 123 }), null, "非法类型 pathIssue 必须 fail-closed");
+
+      for (const issue of [
+        "occupied_by_file",
+        "stale_or_foreign_symlink",
+        "insecure_directory_permissions",
+        "unsafe_directory",
+        "unsafe_cli_path",
+      ]) {
+        const degradedHealth = makeCLIHealth({
+          installed: false,
+          binaryAvailable: true,
+          onPath: true,
+          shadowed: false,
+          healthy: false,
+          pathIssue: issue,
+          listening: true,
+          tokenReady: true,
+          authenticatedSessions: 2,
+        });
+        mod.forceLanguage("zh");
+        const zhIssueView = render(mod.AIControlPage, {
+          status,
+          derived: mod.derive(status),
+          hostOverride: host,
+          fixtures: { auditPage: { records: [], nextBefore: null }, cliHealth: degradedHealth },
+        }, "zh");
+        assert.ok(zhIssueView.byTestId.has("ai-cli-path-issue-hint"), `中文视图应展示 ${issue} 诊断提示`);
+        assert.ok(zhIssueView.html.includes("路径异常"), `受管符号链接在 ${issue} 下应标为路径异常`);
+        assert.ok(zhIssueView.html.includes("凭据一致"), `${issue} 下仍应保留令牌与监听诊断`);
+
+        mod.forceLanguage("en");
+        const enIssueView = render(mod.AIControlPage, {
+          status,
+          derived: mod.derive(status),
+          hostOverride: host,
+          fixtures: { auditPage: { records: [], nextBefore: null }, cliHealth: degradedHealth },
+        }, "en");
+        assert.ok(enIssueView.byTestId.has("ai-cli-path-issue-hint"), `英文视图应展示 ${issue} 诊断提示`);
+        assert.equal(
+          mod.hasCJK(enIssueView.html),
+          false,
+          `pathIssue=${issue} 英文模式泄漏中文：${JSON.stringify(enIssueView.html.match(/[\u2e80-\u9fff\uff00-\uffef]+/g))}`,
+        );
+      }
+      mod.forceLanguage("zh");
+      const unknownIssueView = render(mod.AIControlPage, {
+        status,
+        derived: mod.derive(status),
+        hostOverride: host,
+        fixtures: {
+          auditPage: { records: [], nextBefore: null },
+          cliHealth: makeCLIHealth({ installed: false, healthy: false, pathIssue: "<script>x</script>\u202E" }),
+        },
+      }, "zh");
+      assert.ok(unknownIssueView.byTestId.has("ai-cli-path-issue-hint"));
+      assert.equal(unknownIssueView.html.includes("<script>"), false);
+      assert.equal(unknownIssueView.html.includes("\u202E"), false);
+      assert.ok(unknownIssueView.html.includes("\\u202E"));
     });
 
     await t.test("7. 跨页常驻 AI 状态徽章、Sidebar 导航与中英双语零中文泄漏", () => {
