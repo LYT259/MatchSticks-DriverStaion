@@ -193,11 +193,12 @@ final class DSModel {
         client.desktopFrameSent = { [aiHost] ids, sticks in aiHost.recordTransmittedFrame(ids, joysticks: sticks) }
         client.heartbeatAge = { [heartbeatBox] in heartbeatBox.ageSeconds() }
         client.eventHandler = { [weak self, aiHost] event in
-            aiHost.handleClientEventSynchronously(event, expectMainActorAck: self != nil)
-            guard let self else { return }
+            let model = self
+            let ack = aiHost.handleClientEventSynchronously(event, expectMainActorAck: model != nil)
+            guard let model else { return }
             Task { @MainActor in
-                self.handle(event)
-                aiHost.acknowledgeClientEventFromMainActor()
+                model.handle(event)
+                aiHost.acknowledgeClientEventFromMainActor(ack)
             }
         }
         aiHost.updateContextFromMainActor(aiMirrorState)
@@ -824,11 +825,12 @@ final class DSModel {
         heartbeatBox.beat()
         client.recordSink = { [recorderBox] dir, data in recorderBox.record(dir, data) }
         client.eventHandler = { [weak self, aiHost] event in
-            aiHost.handleClientEventSynchronously(event, expectMainActorAck: self != nil)
-            guard let self else { return }
+            let model = self
+            let ack = aiHost.handleClientEventSynchronously(event, expectMainActorAck: model != nil)
+            guard let model else { return }
             Task { @MainActor in
-                self.handle(event)
-                aiHost.acknowledgeClientEventFromMainActor()
+                model.handle(event)
+                aiHost.acknowledgeClientEventFromMainActor(ack)
             }
         }
         // radio 选址（root cause ②，2026-10-31 真机确认）：
@@ -1884,9 +1886,9 @@ final class DSModel {
 
     /// 测试入口：走与 client.eventHandler 相同的处理路径（干测试不启动控制环，事件由测试直接投递）
     func handleClientEventForTest(_ event: DSClient.Event) {
-        aiHost.handleClientEventSynchronously(event, expectMainActorAck: true)
+        let ack = aiHost.handleClientEventSynchronously(event, expectMainActorAck: true)
         handle(event)
-        aiHost.acknowledgeClientEventFromMainActor()
+        aiHost.acknowledgeClientEventFromMainActor(ack)
     }
 
     private func handle(_ event: DSClient.Event) {

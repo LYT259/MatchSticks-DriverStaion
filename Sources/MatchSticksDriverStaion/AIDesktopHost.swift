@@ -16,6 +16,11 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         var stopReason: String?
     }
 
+    struct ClientEventAck: Sendable {
+        fileprivate let tracksClientMirror: Bool
+        fileprivate let tracksSafetyStop: Bool
+    }
+
     struct MirrorState {
         var commConnected: Bool
         var peerHost: String?
@@ -64,6 +69,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     private var timeoutActive = false
     private var configChangeInFlight = false
     private var pendingClientEvents = 0
+    private var pendingSafetyStopEvents = 0
     private var pendingNotify = false
 
     /// 锁外同步补发失能帧（默认接 `DSClient.sendDisableNow()`，测试可注入观察点）。
@@ -162,10 +168,16 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     }
 
     /// 控制环事件同步安全落点：先在锁内更新安全位并触发当帧失能，再由 `DSModel` 在 MainActor 更新 UI。
-    func handleClientEventSynchronously(_ event: DSClient.Event, expectMainActorAck: Bool = false) {
+    @discardableResult
+    func handleClientEventSynchronously(_ event: DSClient.Event, expectMainActorAck: Bool = false) -> ClientEventAck {
+        let ack = ClientEventAck(
+            tracksClientMirror: expectMainActorAck && Self.updatesClientMirror(event),
+            tracksSafetyStop: expectMainActorAck && Self.isSafetyStopClientEvent(event)
+        )
         var shouldNotify = false
         lock.lock()
-        if expectMainActorAck { pendingClientEvents += 1 }
+        if ack.tracksClientMirror { pendingClientEvents += 1 }
+        if ack.tracksSafetyStop { pendingSafetyStopEvents += 1 }
         switch event {
         case .commState(let state):
             let wasConnected = commConnected
@@ -222,13 +234,38 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         lock.unlock()
         flushDisable(disable)
         if shouldNotify { scheduleStateChange() }
+        return ack
     }
 
     /// MainActor 完成对应 `DSModel.handle(event)` 后确认，释放对控制环安全位的保护计数。
-    func acknowledgeClientEventFromMainActor() {
+    func acknowledgeClientEventFromMainActor(_ ack: ClientEventAck) {
         lock.lock()
-        if pendingClientEvents > 0 { pendingClientEvents -= 1 }
+        if ack.tracksClientMirror && pendingClientEvents > 0 { pendingClientEvents -= 1 }
+        if ack.tracksSafetyStop && pendingSafetyStopEvents > 0 { pendingSafetyStopEvents -= 1 }
         lock.unlock()
+    }
+
+    private static func updatesClientMirror(_ event: DSClient.Event) -> Bool {
+        switch event {
+        case .commState, .response, .watchdogTripped, .watchdogRecovered, .autoDisabled:
+            return true
+        case .tcpEvent, .opModes, .stats, .log:
+            return false
+        }
+    }
+
+    private static func isSafetyStopClientEvent(_ event: DSClient.Event) -> Bool {
+        switch event {
+        case .commState(let state):
+            if case .connected = state { return false }
+            return true
+        case .response(let packet):
+            return packet.status.estop
+        case .watchdogTripped, .autoDisabled:
+            return true
+        case .watchdogRecovered, .tcpEvent, .opModes, .stats, .log:
+            return false
+        }
     }
 
     // MARK: - MainActor 同步入口（由 DSModel 调用）
@@ -256,8 +293,8 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         snapshot.control.estop = mirror.estopEngaged
         if !wasOwnedByAI && ai.owner == nil {
             snapshot.control.mode = mirror.mode
-            let desiredEnabled = mirror.enabled && watchdogHealthy && commConnected && !estopEngaged
-            if trustClientMirror && !configChangeInFlight {
+            let desiredEnabled = mirror.enabled && watchdogHealthy && commConnected && !estopEngaged && !remoteEstopReported
+            if pendingSafetyStopEvents == 0 && disablesInFlight == 0 && !configChangeInFlight {
                 snapshot.control.enabled = desiredEnabled
             } else if !desiredEnabled {
                 snapshot.control.enabled = false
@@ -338,8 +375,8 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
 
         if !wasOwnedByAI && ai.owner == nil && stopReason == nil {
             snapshot.control.mode = mirror.mode
-            let desiredEnabled = mirror.enabled && watchdogHealthy && commConnected && !estopEngaged
-            if trustClientMirror && !configChangeInFlight {
+            let desiredEnabled = mirror.enabled && watchdogHealthy && commConnected && !estopEngaged && !remoteEstopReported
+            if pendingSafetyStopEvents == 0 && disablesInFlight == 0 && !configChangeInFlight {
                 snapshot.control.enabled = desiredEnabled
             } else if !desiredEnabled {
                 snapshot.control.enabled = false

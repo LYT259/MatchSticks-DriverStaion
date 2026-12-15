@@ -249,6 +249,7 @@ func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     aiPhysicalPriorityAndStopPathsTests(check)
     aiLeaseTimersAndCircuitBreakerTests(check)
     aiDisableInFlightBarrierTests(check)
+    aiIssue306InFlightClientEventsTests(check)
     aiCLIInstallAndHealthTests(check)
     aiBilingualAndOffscreenViewTests(check)
 }
@@ -935,6 +936,104 @@ private func aiDisableInFlightBarrierTests(_ check: @MainActor (@autoclosure () 
     release.signal()
     check(returned.wait(timeout: .now() + 2) == .success, "补帧释放后无死锁正常完成")
     barModel.synchronousDisableSenderForTest = nil
+}
+
+// MARK: 8b. #306 常规 50Hz 事件在途不得误杀人工使能，安全停机事件在途保持 fail-closed
+
+@MainActor
+private func aiIssue306InFlightClientEventsTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let dir = makeShortTempDir("msai-306") else { check(false, "#306 夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // 1) 常规非停机事件在途（AI 为 Off）：人工使能与 50Hz poll 不得被误判为 autoDisable
+    let benignEvents: [(String, DSClient.Event)] = {
+        var list: [(String, DSClient.Event)] = [
+            ("connected", .commState(.connected(host: "127.0.0.1"))),
+            ("stats", .stats(lossPercent: 0, rttMillis: 1.0, txCount: 10, rxCount: 10)),
+            ("log", .log("routine heartbeat")),
+            ("watchdogRecovered", .watchdogRecovered),
+        ]
+        if let normalPkt = makeAIResponsePacket(estop: false, enabled: false, hasRobotCode: true) {
+            list.insert(("response", .response(normalPkt)), at: 0)
+        }
+        return list
+    }()
+
+    for (label, event) in benignEvents {
+        let sessionDir = dir.appendingPathComponent("benign-\(label)", isDirectory: true)
+        let client = DSClient()
+        let model = makeTestAIModel(dir: dir, client: client)
+        model.startSessionRecording(directory: sessionDir)
+        model.commState = .connected(host: "127.0.0.1")
+        model.robotTrace.hasRobotCode = true
+
+        // 同步注入事件但不让出 MainActor：模拟控制环线程已进 handleClientEventSynchronously、
+        // MainActor 的 Task 尚未确认的真实在途窗口。
+        client.eventHandler(event)
+        model.setEnabled(true)
+        check(model.enabled && model.latestPublishedSnapshotEnabled,
+              "#306(\(label)): 常规事件在途时 setEnabled(true) 立即置位控制快照")
+        model.pollAndPublishSnapshot()
+        check(model.enabled && model.latestPublishedSnapshotEnabled,
+              "#306(\(label)): 常规事件在途时 50Hz pollAndPublishSnapshot 不得误杀人工使能")
+        model.setEnabled(false)
+        model.finishSessionRecordingNow()
+
+        let sessionFiles = ((try? FileManager.default.contentsOfDirectory(at: sessionDir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == SessionLogFormat.fileExtension }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let rows = sessionFiles.first.map { SessionLogReader.lines(in: (try? Data(contentsOf: $0)) ?? Data()) } ?? []
+        let endReason = rows.last?["reason"] as? String
+        check(endReason == "operatorDisable",
+              "#306(\(label)): 人工失能会话结束原因应为 operatorDisable（实际 \(endReason ?? "nil")）")
+
+        // 排空排队中的 MainActor 确认任务，保证计数器归零
+        _ = pumpMainRunLoop(model, timeout: 0.2, until: { false })
+    }
+
+    // 2) 真实安全停机事件在途（哪怕紧随恢复事件、MainActor 尚未处理停机事件）：
+    //    绝不允许过期 mirror.enabled == true 复活控制快照使能位
+    let safetyStopRaces: [(String, [DSClient.Event])] = {
+        var list: [(String, [DSClient.Event])] = [
+            ("linkLostThenReconnected", [.commState(.searching), .commState(.connected(host: "127.0.0.1"))]),
+            ("watchdogTrippedThenRecovered", [.watchdogTripped(frozenSeconds: 0.35), .watchdogRecovered]),
+            ("autoDisabled", [.autoDisabled(reason: "connection target changed")]),
+        ]
+        if let estopPkt = makeAIResponsePacket(estop: true, enabled: false, hasRobotCode: true),
+           let clearPkt = makeAIResponsePacket(estop: false, enabled: false, hasRobotCode: true) {
+            list.append(("remoteEstopThenCleared", [.response(estopPkt), .response(clearPkt)]))
+        }
+        return list
+    }()
+
+    for (label, events) in safetyStopRaces {
+        let client = DSClient()
+        let model = makeTestAIModel(dir: dir, client: client)
+        model.commState = .connected(host: "127.0.0.1")
+        model.robotTrace.hasRobotCode = true
+        model.setEnabled(true)
+        model.pollAndPublishSnapshot()
+        check(model.enabled && model.latestPublishedSnapshotEnabled,
+              "#306(\(label)): 前置人工已使能")
+
+        var syncFlushes = 0
+        model.synchronousDisableSenderForTest = { syncFlushes += 1 }
+        for event in events {
+            client.eventHandler(event)
+        }
+        check(syncFlushes >= 1, "#306(\(label)): 安全停机事件在途当帧同步补发失能")
+        check(!model.latestPublishedSnapshotEnabled,
+              "#306(\(label)): 安全停机事件未确认前控制快照保持失能")
+        // MainActor 此时尚未运行 self.handle(event)，model.enabled 仍为过期 true；
+        // 紧接着的 50Hz poll 绝不得把过期 true 写回控制快照，并须把 model.enabled 拉回 false。
+        model.pollAndPublishSnapshot()
+        check(!model.latestPublishedSnapshotEnabled && !model.enabled,
+              "#306(\(label)): 安全停机事件在途期间 50Hz poll 保持 fail-closed 不复活使能")
+        _ = pumpMainRunLoop(model, timeout: 0.2, until: { false })
+        check(!model.latestPublishedSnapshotEnabled && !model.enabled,
+              "#306(\(label)): MainActor 排空事件后仍保持失能不自启")
+        model.synchronousDisableSenderForTest = nil
+    }
 }
 
 // MARK: 9. CLI 安装、卸载、健康检查与 PATH 异常隔离（含 #276 降级语义）
