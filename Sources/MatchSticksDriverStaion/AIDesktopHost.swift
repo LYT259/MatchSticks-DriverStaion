@@ -70,6 +70,9 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     private var configChangeInFlight = false
     private var pendingClientEvents = 0
     private var pendingSafetyStopEvents = 0
+    /// 记录由 AI 发起但尚未被 MainActor 消费的模式变更，防止 50Hz `pollAndPublishSnapshot` / `refreshAIState`
+    /// 携带尚未更新的旧 `mirror.mode` 把 `mode.set` 覆盖回旧值（#307）。
+    private var pendingAIModeSync: NIMode?
     private var pendingNotify = false
 
     /// 锁外同步补发失能帧（默认接 `DSClient.sendDisableNow()`，测试可注入观察点）。
@@ -292,7 +295,13 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         timeoutActive = mirror.timeoutActive
         snapshot.control.estop = mirror.estopEngaged
         if !wasOwnedByAI && ai.owner == nil {
-            snapshot.control.mode = mirror.mode
+            if let pendingMode = pendingAIModeSync {
+                if mirror.mode == pendingMode {
+                    pendingAIModeSync = nil
+                }
+            } else {
+                snapshot.control.mode = mirror.mode
+            }
             let desiredEnabled = mirror.enabled && watchdogHealthy && commConnected && !estopEngaged && !remoteEstopReported
             if pendingSafetyStopEvents == 0 && disablesInFlight == 0 && !configChangeInFlight {
                 snapshot.control.enabled = desiredEnabled
@@ -328,6 +337,19 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         configuredHost = host
         configChangeInFlight = false
         lock.unlock()
+    }
+
+    /// 人工（或 Practice 序列器）在 MainActor 显式切模式：立即覆盖任何尚未被主线程消费的 AI `mode.set`（#307）。
+    /// 返回 true 表示本次操作清除了不同值的待同步 AI 模式。
+    @discardableResult
+    func setModeFromMainActor(_ mode: NIMode) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard ai.owner == nil else { return false }
+        let replacedPending = pendingAIModeSync != nil && pendingAIModeSync != mode
+        pendingAIModeSync = nil
+        snapshot.control.mode = mode
+        return replacedPending
     }
 
     /// 50Hz 主线程控制快照发布：同步实体手柄、执行实体手柄优先仲裁，并在 AI 拥有控制时保持单源一致。
@@ -374,7 +396,13 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         }
 
         if !wasOwnedByAI && ai.owner == nil && stopReason == nil {
-            snapshot.control.mode = mirror.mode
+            if let pendingMode = pendingAIModeSync {
+                if mirror.mode == pendingMode {
+                    pendingAIModeSync = nil
+                }
+            } else {
+                snapshot.control.mode = mirror.mode
+            }
             let desiredEnabled = mirror.enabled && watchdogHealthy && commConnected && !estopEngaged && !remoteEstopReported
             if pendingSafetyStopEvents == 0 && disablesInFlight == 0 && !configChangeInFlight {
                 snapshot.control.enabled = desiredEnabled
@@ -442,6 +470,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         }
         snapshot.matchTime = nil
         snapshot.control.enabled = false
+        pendingAIModeSync = nil
         if ai.level != .off {
             if wasEngaged { recordAILocked("desktop.stop", ["reason": .string(reason)]) }
             ai.invalidateControl(reason, pause: !cutOff)
@@ -731,6 +760,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     private func closeServerLocked() -> AIDesktopServer? {
         epoch &+= 1
         ai.cutOff()
+        pendingAIModeSync = nil
         let old = server
         server = nil
         return old
@@ -744,6 +774,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             return .write(write)
         case .mode(let mode):
             snapshot.control.mode = mode
+            pendingAIModeSync = mode
         case .enable(let mode):
             if snapshot.joysticks.isEmpty {
                 snapshot.joysticks = Array(repeating: JoystickData(), count: AIVirtualInputState.slotCount)
@@ -758,6 +789,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
                 return .result(["status": ai.status(aiContextLocked())])
             }
             snapshot.control.enabled = true
+            pendingAIModeSync = mode
         case .disable(let result):
             if ai.engaged {
                 stopForSafetyLocked(reason: result["lastEnd"]["reason"].stringValue ?? "ai_disable", pauseAI: false)
