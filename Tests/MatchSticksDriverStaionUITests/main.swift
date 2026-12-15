@@ -59,6 +59,21 @@ struct UIStateTests {
             exit(failures.isEmpty ? 0 : 1)
         }
 
+        if let index = CommandLine.arguments.firstIndex(of: "--ai-snapshots"), index + 1 < CommandLine.arguments.count {
+            let directory = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+            let result = renderAIPhase3VisualSnapshots(into: directory)
+            print("AI Phase 3 snapshots: \(result.written) written, \(result.failed.count) failed → \(directory.path)")
+            for failure in result.failed { print("FAIL: \(failure)") }
+            exit(result.failed.isEmpty ? 0 : 1)
+        }
+
+        if CommandLine.arguments.contains("--ai-only") {
+            aiControlPhase3Tests(check)
+            print("AI Phase 3 desktop control: \(checks) checks, \(failures.count) failures")
+            for failure in failures { print("FAIL: \(failure)") }
+            exit(failures.isEmpty ? 0 : 1)
+        }
+
         if CommandLine.arguments.contains("--safety-only") {
             safetyAcceptancePolishTests(check)
             safetyHardeningTests(check)
@@ -608,6 +623,7 @@ struct UIStateTests {
         safetyAcceptancePolishTests(check)
         safetyHardeningTests(check)
         nativeSafetyGapTests(check)
+        aiControlPhase3Tests(check)
 
         // ③ Mac 状态重采样在后台：主线程睡眠（不跑 runloop）期间采样仍推进
         let sampler = MacStatusMonitor.BackgroundSampler()
@@ -2144,7 +2160,7 @@ struct UIStateTests {
               operationSource.contains("model.restartRobotCode()") &&
               operationSource.contains("model.rebootRoboRIO()") &&
               operationSource.components(separatedBy: "confirmationDialog").count - 1 == 2 &&
-              operationSource.components(separatedBy: ".disabled(!model.commConnected || model.enabled || model.practiceActive)").count - 1 == 2,
+              operationSource.components(separatedBy: ".disabled(!model.commConnected || model.enabled || model.practiceActive || model.aiControlLocked)").count - 1 == 2,
               "Drive hosts both restart actions behind confirmations and safety disables")
         check(!robotSource.contains("restartRobotCode") && !robotSource.contains("rebootRoboRIO"),
               "Robot no longer offers the restart actions")

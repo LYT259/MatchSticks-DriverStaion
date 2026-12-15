@@ -62,6 +62,9 @@ swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
   -I .build/uitest -L .build/uitest -lDSCore \
   -F "$(dirname "$SPARKLE_FW")" -framework Sparkle -Xlinker -rpath -Xlinker "$(dirname "$SPARKLE_FW")" \
   Sources/MatchSticksDriverStaion/MatchSticksDriverStaionApp.swift Sources/MatchSticksDriverStaion/DSModel.swift Sources/MatchSticksDriverStaion/MiniReferenceStyle.swift \
+  Sources/MatchSticksDriverStaion/AIControlState.swift \
+  Sources/MatchSticksDriverStaion/AIDesktopHost.swift \
+  Sources/MatchSticksDriverStaion/Views/AIControlView.swift \
   Sources/MatchSticksDriverStaion/LocalNetworkDiscovery.swift \
   Sources/MatchSticksDriverStaion/PermissionRuntimeMonitor.swift \
   Sources/MatchSticksDriverStaion/FirewallVerificationProbe.swift \
@@ -172,6 +175,7 @@ swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
   Tests/MatchSticksDriverStaionUITests/SafetyHardeningTests.swift \
   Tests/MatchSticksDriverStaionUITests/SafetyAcceptancePolishTests.swift \
   Tests/MatchSticksDriverStaionUITests/NativeSafetyGapTests.swift \
+  Tests/MatchSticksDriverStaionUITests/AIControlPhase3Tests.swift \
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuite.swift \
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuiteTests.swift \
   -o .build/MatchSticksDriverStaionUIStateTests

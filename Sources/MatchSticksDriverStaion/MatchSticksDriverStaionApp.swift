@@ -35,6 +35,7 @@ struct MatchSticksDriverStaionApp: App {
                 }
                 .background(WindowIdentity(identifier: DriverStationWindowPresenter.mainWindowIdentifier,
                                            onAttach: { windowFlow.noteMainWindowAttached($0) }))
+                .background(MiniWindowCloseObserver { model.handleMainWindowWillClose() })
                 .background(WindowScreenConfigurator())
         }
         .defaultSize(width: 1180, height: 820)
@@ -88,10 +89,11 @@ struct RootView: View {
     @ObservedObject private var language = LanguageManager.shared
 
     enum Page: String, CaseIterable, Hashable {
-        case operation, room, setup, usb, mac, robot, camera, messages, permissions, settings
+        case operation, room, ai, setup, usb, mac, robot, camera, messages, permissions, settings
         var title: String {
             switch self {
             case .room: return tr("联机练习赛")
+            case .ai: return tr("AI 控制与权限")
             case .operation: return tr("驾驶")
             case .setup: return tr("连接")
             case .usb: return tr("手柄")
@@ -106,6 +108,7 @@ struct RootView: View {
         var symbol: String {
             switch self {
             case .room: return "person.3"
+            case .ai: return "cpu"
             case .operation: return "steeringwheel"
             case .setup: return "network"
             case .usb: return "gamecontroller"
@@ -132,7 +135,8 @@ struct RootView: View {
                 .padding(.horizontal, 24).padding(.top, 20).padding(.bottom, 16)
                 DSStatusBar(model: model,
                             openConnection: { selection = .setup },
-                            openJoysticks: { selection = .usb })
+                            openJoysticks: { selection = .usb },
+                            openAI: { selection = .ai })
                     .padding(.horizontal, 24).padding(.bottom, 16)
                 Divider()
                 pageContent.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -184,7 +188,7 @@ struct RootView: View {
         VStack(alignment: .leading, spacing: 0) {
             DriverStationBrandView(model: model)
                 .padding(.horizontal, 22).padding(.top, 46).padding(.bottom, 32)
-            navGroup(tr("操作"), pages: [.operation, .room, .setup, .usb])
+            navGroup(tr("操作"), pages: [.operation, .room, .ai, .setup, .usb])
             navGroup(tr("监测"), pages: [.mac, .robot, .camera, .messages])
                 .padding(.top, 22)
             Spacer(minLength: 24)
@@ -223,6 +227,21 @@ struct RootView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
+                if page == .ai {
+                    let badge = model.aiBadge
+                    if badge.pendingCount > 0 {
+                        Text("\(badge.pendingCount)")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(DSTheme.warning, in: Capsule())
+                    } else if model.aiState.configuredLevel != .off || model.aiState.listening {
+                        Circle()
+                            .fill(badge.tone.color)
+                            .frame(width: 7, height: 7)
+                    }
+                }
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
             .foregroundStyle(selection == page ? DSTheme.accentText : DSTheme.textPrimary)
@@ -237,6 +256,7 @@ struct RootView: View {
     @ViewBuilder private var pageContent: some View {
         switch selection {
         case .room: PracticeRoomView(room: room)
+        case .ai: AIControlView(model: model, openPermissions: { windowFlow.send(.permissionsRequested) })
         case .operation: OperationView(model: model, openPermissions: { windowFlow.send(.permissionsRequested) })
         case .setup: SetupView(model: model, simProcess: $simProcess, draft: connectionDraft)
         case .settings: SettingsView(model: model)

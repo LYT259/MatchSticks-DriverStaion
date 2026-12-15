@@ -19,7 +19,7 @@ struct OperationView: View {
                                 modeRow(.autonomous, title: tr("自动"), detail: tr("运行机器人预设的自动程序"), symbol: "point.topleft.down.to.point.bottomright.curvepath")
                                 modeRow(.test, title: tr("测试"), detail: tr("调试机器人程序中的测试功能"), symbol: "wrench.and.screwdriver")
                             }
-                            .disabled(model.enabled || model.practiceActive)
+                            .disabled(model.enabled || model.practiceActive || model.aiControlLocked)
                             if model.protocolKind == .mrc {
                                 Divider()
                                 opModePicker
@@ -122,7 +122,7 @@ struct OperationView: View {
                     .buttonStyle(DSActionStyle(color: DSTheme.danger))
             } else {
                 Button(tr("开始 Timeout"), systemImage: "pause.circle") { model.startTimeout() }
-                    .disabled(model.enabled || model.practiceActive || model.estopEngaged)
+                    .disabled(model.enabled || model.practiceActive || model.estopEngaged || model.aiControlLocked)
             }
         }
     }
@@ -132,10 +132,10 @@ struct OperationView: View {
             HStack(spacing: 12) {
                 Button(tr("重启机器人程序"), systemImage: "arrow.clockwise") { confirmRestart = true }
                     .buttonStyle(DSActionStyle())
-                    .disabled(!model.commConnected || model.enabled || model.practiceActive)
+                    .disabled(!model.commConnected || model.enabled || model.practiceActive || model.aiControlLocked)
                 Button(tr("重启控制器"), systemImage: "power") { confirmReboot = true }
                     .buttonStyle(DSActionStyle())
-                    .disabled(!model.commConnected || model.enabled || model.practiceActive)
+                    .disabled(!model.commConnected || model.enabled || model.practiceActive || model.aiControlLocked)
                 Spacer(minLength: 0)
             }
         }
@@ -160,7 +160,7 @@ struct OperationView: View {
                 options: stations.map { DSSelectOption(value: $0, label: stationLabel($0)) },
                 selectedColor: { _ in color }
             )
-            .disabled(model.enabled || model.practiceActive)
+            .disabled(model.enabled || model.practiceActive || model.aiControlLocked)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -209,7 +209,7 @@ struct OperationView: View {
                     DSSelectOption(value: $0.hash, label: "\($0.group) · \($0.name)")
                 })
                 .frame(maxWidth: 420)
-                .disabled(model.enabled || model.practiceActive)
+                .disabled(model.enabled || model.practiceActive || model.aiControlLocked)
                 Text(tr("所选程序将在使能时发送给机器人。")).font(.caption).foregroundStyle(DSTheme.textSecondary)
             }
         }

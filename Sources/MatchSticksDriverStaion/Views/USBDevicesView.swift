@@ -233,7 +233,7 @@ struct JoystickSlotDropDelegate: DropDelegate {
 // Input presentation only. Slot order, locking and polling stay in DSModel.
 struct USBDevicesView: View {
     let model: DSModel
-    private var slotOrderLocked: Bool { model.enabled || model.practiceActive }
+    private var slotOrderLocked: Bool { model.enabled || model.practiceActive || model.aiControlLocked }
     /// 拖动悬停中的落点（摘要卡或详情卡），用于高亮。
     @State private var dropTarget: DropArea?
 

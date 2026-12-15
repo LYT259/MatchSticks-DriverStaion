@@ -1,0 +1,1321 @@
+import AppKit
+import SwiftUI
+import DSCore
+
+// MARK: - AI CLI Phase 3 原生 macOS 宿主与界面完整回归（ADR-0025）
+
+private struct AITestCLIFS: AICLIFileSystem {
+    let binary: Bool
+    let shadowed: Bool
+    func available(_ executable: URL) -> Bool { binary }
+    func occupied(_ url: URL) -> Bool { shadowed }
+    func update(home: URL, executable: URL, action: AICLIPath.Action) throws -> Bool {
+        action != .uninstall
+    }
+}
+
+private final class AIPhysicalStickFeed {
+    var axis: Float = 0
+    var buttons: UInt64 = 0
+    var present = false
+
+    var devices: [HIDDeviceSnapshot] {
+        guard present else { return [] }
+        return [
+            HIDDeviceSnapshot(
+                uniqueID: "ai-phys:1:s",
+                name: "AI Priority Stick",
+                vendorID: 0x045E,
+                productID: 0x028E,
+                axes: [axis],
+                axisUsages: [0x30],
+                buttons: buttons,
+                buttonCount: 4,
+                povs: [-1],
+                isXbox: true,
+                mode: .directInput,
+                polarity: GamepadStickPolarity(xRightIsNegative: false, yUpIsNegative: false),
+                usbLocationID: nil
+            )
+        ]
+    }
+}
+
+private func makeShortTempDir(_ prefix: String) -> URL? {
+    let root = URL(fileURLWithPath: "/tmp", isDirectory: true)
+    let dir = root.appendingPathComponent("\(prefix)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+    do {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        return dir
+    } catch {
+        return nil
+    }
+}
+
+@MainActor
+private func callIPC(
+    _ ipc: AIIPCClient,
+    model: DSModel,
+    method: String,
+    params: AIJSON = [:],
+    timeout: TimeInterval = 5.0
+) throws -> AIJSON {
+    final class ResultBox: @unchecked Sendable {
+        let lock = NSLock()
+        var result: Result<AIJSON, Error>?
+        func set(_ r: Result<AIJSON, Error>) { lock.lock(); result = r; lock.unlock() }
+        func get() -> Result<AIJSON, Error>? { lock.lock(); defer { lock.unlock() }; return result }
+    }
+    let box = ResultBox()
+    let semaphore = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        do {
+            let reply = try ipc.call(method, params: params)
+            box.set(.success(reply))
+        } catch {
+            box.set(.failure(error))
+        }
+        semaphore.signal()
+    }
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        model.beatHeartbeatForAITest()
+        model.pollAndPublishSnapshot()
+        if semaphore.wait(timeout: .now()) == .success { break }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    model.beatHeartbeatForAITest()
+    model.refreshAIState()
+    if let resolved = box.get() {
+        return try resolved.get()
+    }
+    throw AIDenial(code: .timeout, reason: "test_ipc_timeout")
+}
+
+@MainActor
+private func pumpMainRunLoop(_ model: DSModel, timeout: TimeInterval = 3.0, until condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        model.beatHeartbeatForAITest()
+        model.pollAndPublishSnapshot()
+        model.refreshAIState()
+        if condition() { return true }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.015))
+    }
+    model.beatHeartbeatForAITest()
+    model.pollAndPublishSnapshot()
+    model.refreshAIState()
+    return condition()
+}
+
+@MainActor
+private func makeTestAIModel(
+    dir: URL,
+    client: DSClient = DSClient(),
+    clock: any AIMonotonicClock = AISystemMonotonicClock(),
+    ntPort: UInt16 = 5810,
+    cli: AICLIPath? = nil,
+    tap: TestStopTap? = nil,
+    defaults: UserDefaults? = nil,
+    persistenceEnabled: Bool = false
+) -> DSModel {
+    let resolvedTap = tap ?? TestStopTap()
+    let socket = AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path)
+    let token = dir.appendingPathComponent("ai-cli.token").path
+    let cliPath = cli ?? AICLIPath(
+        home: dir,
+        executable: dir.appendingPathComponent("MatchSticksDriverStaionCLI"),
+        searchPath: "",
+        fileSystem: AITestCLIFS(binary: false, shadowed: false)
+    )
+    let config = AIDesktopConfiguration(
+        endpoint: socket,
+        tokenFile: token,
+        auditDirectory: dir,
+        ntPort: ntPort,
+        clock: clock,
+        cli: cliPath
+    )
+    let suite = defaults ?? {
+        let name = TestSettingsSuite.register("org.ghfrc.driverstation.test.ai")
+        return UserDefaults(suiteName: name)!
+    }()
+    let model = DSModel(
+        settingsDefaults: suite,
+        persistenceEnabled: persistenceEnabled,
+        globalStopTap: resolvedTap,
+        client: client,
+        aiConfiguration: config
+    )
+    model.enableDisableSoundsEnabled = false
+    model.soundsEnabled = false
+    model.dslogEnabled = false
+    model.practiceCountdownSpeech = CountdownSpeechSpy()
+    model.practiceAudio.playHandler = { _ in }
+    model.practiceAudio.finishHandler = {}
+    model.estopSoundPlayer = {}
+    model.hidPoller = { [] }
+    return model
+}
+
+private func makeAIResponsePacket(estop: Bool = false, enabled: Bool = false, hasRobotCode: Bool = true) -> NICodec.ResponsePacket? {
+    var status = RobotStatus()
+    status.estop = estop
+    status.enabled = enabled
+    var trace = RobotTrace()
+    trace.hasRobotCode = hasRobotCode
+    var w = ByteWriter()
+    w.u16be(1)
+    w.u8(NICodec.commVersion)
+    w.u8(status.raw)
+    w.u8(trace.raw)
+    w.u16be(UInt16(12 * 256))
+    w.u8(0)
+    return NICodec.decodeResponse(w.data)
+}
+
+@MainActor
+private func withLoopbackAISession(
+    policy: AIPolicy,
+    _ check: @MainActor (@autoclosure () -> Bool, String) -> Void,
+    label: String,
+    body: @MainActor (DSModel, AIIPCClient, AISimRobot, TestStopTap, URL) throws -> Void
+) {
+    guard let dir = makeShortTempDir("msai") else {
+        check(false, "AI \(label): 创建私有临时目录")
+        return
+    }
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let robot = AISimRobot()
+    do {
+        try robot.start()
+        defer { robot.stop() }
+        guard let endpoint = robot.endpoint else {
+            check(false, "AI \(label): 仿真端点不可用")
+            return
+        }
+        let client = DSClient()
+        client.updateConfig { c in
+            c.controlPort = endpoint.controlPort
+            c.responsePort = 0
+            c.tcpPort = 0
+        }
+        let tap = TestStopTap()
+        let model = makeTestAIModel(dir: dir, client: client, ntPort: endpoint.ntPort, tap: tap)
+        model.aiLifecycleMonitorOverrideForTest = true
+        model.manualIP = "127.0.0.1"
+        model.protocolKind = .ni
+        model.startClientForAITest()
+        defer { model.stopClientForAITest() }
+
+        guard pumpMainRunLoop(model, timeout: 3.0, until: {
+            model.commConnected && model.robotTrace.hasRobotCode
+        }) else {
+            check(false, "AI \(label): 本机仿真机器人建链并回报 robotCode")
+            return
+        }
+        guard model.applyAIPolicy(policy) else {
+            check(false, "AI \(label): 应用策略失败（\(model.aiLastError ?? "unknown")）")
+            return
+        }
+        guard model.startAIListening() else {
+            check(false, "AI \(label): 启动 IPC 监听失败（\(model.aiLastError ?? "unknown")）")
+            return
+        }
+        var ipcOptions = AIIPCClient.Options()
+        ipcOptions.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+        let ipc = AIIPCClient(
+            endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path),
+            options: ipcOptions
+        )
+        try ipc.connect()
+        defer { ipc.close() }
+        _ = pumpMainRunLoop(model, timeout: 1.5, until: { model.aiState.sessions.count == 1 })
+        try body(model, ipc, robot, tap, dir)
+    } catch {
+        check(false, "AI \(label): 回环夹具异常 \(error)")
+    }
+}
+
+@MainActor
+func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    aiStartupAndPersistenceTests(check)
+    aiPolicyCeilingAndDraftTests(check)
+    aiSafetyGateAndTargetTests(check)
+    aiLoopbackSimOnlyTests(check)
+    aiLoopbackApprovalQueueTests(check)
+    aiPhysicalPriorityAndStopPathsTests(check)
+    aiLeaseTimersAndCircuitBreakerTests(check)
+    aiDisableInFlightBarrierTests(check)
+    aiCLIInstallAndHealthTests(check)
+    aiBilingualAndOffscreenViewTests(check)
+}
+
+// MARK: 1. 默认状态与重启不恢复旧授权
+
+@MainActor
+private func aiStartupAndPersistenceTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let dir = makeShortTempDir("msai-init") else { check(false, "AI 启动夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let suiteName = TestSettingsSuite.register("org.ghfrc.driverstation.test.ai.persist")
+    let suite = UserDefaults(suiteName: suiteName)!
+    let first = makeTestAIModel(dir: dir, defaults: suite, persistenceEnabled: true)
+    first.aiLifecycleMonitorOverrideForTest = true
+    first.manualIP = "127.0.0.1"
+    first.commState = .connected(host: "127.0.0.1")
+    first.robotTrace.hasRobotCode = true
+
+    check(first.aiState.configuredLevel == .off && first.aiState.effectiveLevel == .off,
+          "AI 启动默认 Off")
+    check(!first.aiState.listening && !first.aiState.paused && !first.aiEngaged && !first.aiControlLocked,
+          "AI 启动默认不监听、不暂停、无活跃锁")
+    check(first.aiBadge.tone == .neutral && first.aiBadge.pendingCount == 0,
+          "AI 全局徽章默认中性且无待审批")
+
+    var simPolicy = AIPolicy.preset(.simOnly)
+    simPolicy.guardrails.requirePerEnableApproval = false
+    check(first.applyAIPolicy(simPolicy) && first.startAIListening(),
+          "AI 开启 Sim-Only 并监听成功")
+    check(first.aiState.configuredLevel == .simOnly && first.aiState.listening,
+          "AI 已进入 Sim-Only 监听态")
+
+    // 模拟重启：同一 UserDefaults 域重新实例化并加载持久化设置，绝不恢复旧授权
+    let second = makeTestAIModel(dir: dir, defaults: suite, persistenceEnabled: true)
+    second.loadPersistedSettings()
+    check(second.aiState.configuredLevel == .off && second.aiState.effectiveLevel == .off,
+          "AI 程序重启后不恢复旧授权（仍为 Off）")
+    check(!second.aiState.listening && second.aiState.sessions.isEmpty,
+          "AI 程序重启后不自动启动 IPC 监听")
+    _ = first.cutOffAI()
+}
+
+// MARK: 2. ADR-0025 权限上限与草稿校验
+
+@MainActor
+private func aiPolicyCeilingAndDraftTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    check(AIPolicyDraft.desktopAllowedLevels == [.off, .readOnly, .simOnly, .askBeforeAct],
+          "ADR-0025 仅允许选择 Off / Read-Only / Sim-Only / Ask-Before-Act")
+    check(!AIPolicyDraft.desktopAllowedLevels.contains(.benchTuning)
+          && !AIPolicyDraft.desktopAllowedLevels.contains(.fullAccess),
+          "ADR-0025 锁定 Bench-Tuning 与 Full-Access 未来档位")
+    check(!AIPolicyDraft.desktopAllowedModes.contains(.practice),
+          "ADR-0025 锁定 Practice 模式不可选")
+
+    var lockedDraft = AIPolicyDraft(policy: .default)
+    lockedDraft.level = .benchTuning
+    if case .failure = lockedDraft.buildPolicy() { check(true, "草稿拒绝构建 Bench-Tuning") }
+    else { check(false, "草稿拒绝构建 Bench-Tuning") }
+    lockedDraft.level = .fullAccess
+    if case .failure = lockedDraft.buildPolicy() { check(true, "草稿拒绝构建 Full-Access") }
+    else { check(false, "草稿拒绝构建 Full-Access") }
+    lockedDraft.selectLevel(.fullAccess)
+    check(lockedDraft.level == .fullAccess, "selectLevel 忽略不可选未来档位不改写草稿")
+
+    var badStick = AIPolicyDraft(policy: .preset(.simOnly))
+    badStick.maxStickPercent = 125
+    if case .failure = badStick.buildPolicy() { check(true, "草稿拒绝超范围摇杆限幅") }
+    else { check(false, "草稿拒绝超范围摇杆限幅") }
+
+    var badLease = AIPolicyDraft(policy: .preset(.simOnly))
+    badLease.leaseIntervalText = "120"
+    if case .failure = badLease.buildPolicy() { check(true, "草稿拒绝超范围续租间隔") }
+    else { check(false, "草稿拒绝超范围续租间隔") }
+
+    var badEnable = AIPolicyDraft(policy: .preset(.simOnly))
+    badEnable.maxEnableDurationText = "9999"
+    if case .failure = badEnable.buildPolicy() { check(true, "草稿拒绝超范围单次使能上限") }
+    else { check(false, "草稿拒绝超范围单次使能上限") }
+
+    var badPrefix = AIPolicyDraft(policy: .preset(.simOnly))
+    badPrefix.allowNT4Write = true
+    badPrefix.nt4PrefixesText = "Tuning/"
+    if case .failure = badPrefix.buildPolicy() { check(true, "草稿拒绝不以 / 开头的 NT4 前缀") }
+    else { check(false, "草稿拒绝不以 / 开头的 NT4 前缀") }
+
+    var baseSim = AIPolicy.preset(.simOnly)
+    baseSim.guardrails.maxStickMagnitude = 0.25
+    var relaxed = AIPolicyDraft(policy: baseSim)
+    relaxed.maxStickPercent = 80
+    check(relaxed.changeSummary(against: baseSim, effectiveLevel: .simOnly)?.requiresIdle == true,
+          "草稿识别限幅放宽须在空闲态提交")
+    var tightened = AIPolicyDraft(policy: baseSim)
+    tightened.maxStickPercent = 10
+    let tightSummary = tightened.changeSummary(against: baseSim, effectiveLevel: .simOnly)
+    check(tightSummary?.requiresIdle == false && tightSummary?.isTightening == true,
+          "草稿识别限幅收紧可即时生效")
+    var addApproval = AIPolicyDraft(policy: baseSim)
+    addApproval.selectLevel(.askBeforeAct)
+    let askSummary = addApproval.changeSummary(against: baseSim, effectiveLevel: .simOnly)
+    check(askSummary?.hasChanges == true && askSummary?.isTightening == true,
+          "Sim-Only 切到 Ask-Before-Act 标记收紧停机")
+
+    guard let dir = makeShortTempDir("msai-ceil") else { check(false, "AI 上限夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let model = makeTestAIModel(dir: dir)
+    model.aiLifecycleMonitorOverrideForTest = true
+    model.manualIP = "127.0.0.1"
+    model.commState = .connected(host: "127.0.0.1")
+    model.robotTrace.hasRobotCode = true
+
+    for forbidden in [
+        AIPolicy.preset(.benchTuning),
+        AIPolicy.preset(.fullAccess),
+        { var p = AIPolicy.preset(.simOnly); p.guardrails.allowRealRobot = true; return p }(),
+        { var p = AIPolicy.preset(.simOnly); p.guardrails.allowRestartRobotCode = true; return p }(),
+        { var p = AIPolicy.preset(.simOnly); p.guardrails.allowRebootRoboRIO = true; return p }(),
+    ] {
+        check(!model.applyAIPolicy(forbidden), "宿主拒绝越权策略 \(forbidden.level.rawValue)")
+    }
+    check(model.aiState.configuredLevel == .off, "越权策略被拒后仍保持 Off")
+
+    // Practice 模式永不可构建进策略
+    var practiceDraft = AIPolicyDraft(policy: .preset(.simOnly))
+    practiceDraft.allowedModes.insert(.practice)
+    if case .success(let built) = practiceDraft.buildPolicy() {
+        check(!built.guardrails.allowedModes.contains(.practice), "策略草稿构建时始终过滤掉 Practice 模式")
+    } else {
+        check(false, "合法 Sim-Only 草稿应可构建")
+    }
+}
+
+// MARK: 3. 安全门、禁用 AUTO_SIM 豁免与严格回环目标门禁
+
+@MainActor
+private func aiSafetyGateAndTargetTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let dir = makeShortTempDir("msai-gate") else { check(false, "AI 安全门夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // 全局急停监听不可用：即使连着 127.0.0.1 也绝不放权（无 AUTO_SIM 豁免）
+    let brokenTap = TestStopTap(enabled: false)
+    brokenTap.canEnable = false
+    let noGlobal = makeTestAIModel(dir: dir, tap: brokenTap)
+    noGlobal.aiLifecycleMonitorOverrideForTest = true
+    noGlobal.manualIP = "127.0.0.1"
+    noGlobal.commState = .connected(host: "127.0.0.1")
+    noGlobal.robotTrace.hasRobotCode = true
+    check(!noGlobal.applyAIPolicy(.preset(.simOnly)), "全局急停不可用时拒绝放宽到 Sim-Only")
+    check(noGlobal.aiLastError != nil && !noGlobal.aiState.safety.globalStopReady, "全局急停缺失给出可读原因")
+
+    // Secure Event Input 阻断全局急停监听：同样拒绝
+    let secureTap = TestStopTap()
+    secureTap.secureInputActive = true
+    let secureModel = makeTestAIModel(dir: dir, tap: secureTap)
+    secureModel.shortcuts.refresh()
+    secureModel.aiLifecycleMonitorOverrideForTest = true
+    secureModel.manualIP = "127.0.0.1"
+    secureModel.commState = .connected(host: "127.0.0.1")
+    secureModel.robotTrace.hasRobotCode = true
+    check(!secureModel.applyAIPolicy(.preset(.simOnly)), "Secure Input 激活时拒绝放宽 AI 权限")
+
+    // 生命周期监听未激活：拒绝放宽
+    let unmonitored = makeTestAIModel(dir: dir)
+    unmonitored.aiLifecycleMonitorOverrideForTest = false
+    unmonitored.manualIP = "127.0.0.1"
+    unmonitored.commState = .connected(host: "127.0.0.1")
+    unmonitored.robotTrace.hasRobotCode = true
+    check(!unmonitored.applyAIPolicy(.preset(.simOnly)), "生命周期监听未就绪时拒绝放宽")
+
+    // 看门狗异常 / 本地急停 / 远端急停：拒绝放宽
+    let gated = makeTestAIModel(dir: dir)
+    gated.aiLifecycleMonitorOverrideForTest = true
+    gated.manualIP = "127.0.0.1"
+    gated.commState = .connected(host: "127.0.0.1")
+    gated.robotTrace.hasRobotCode = true
+    gated.watchdogHealthy = false
+    check(!gated.applyAIPolicy(.preset(.simOnly)), "看门狗异常时拒绝放宽")
+    gated.watchdogHealthy = true
+    gated.triggerEstop()
+    check(!gated.applyAIPolicy(.preset(.simOnly)), "本地急停锁存时拒绝放宽")
+    gated.resetEstop()
+    gated.robotStatus.estop = true
+    check(!gated.applyAIPolicy(.preset(.simOnly)), "远端急停未解除时拒绝放宽")
+    gated.robotStatus.estop = false
+
+    // 严格回环与 NI 协议检查
+    check(gated.applyAIPolicy(.preset(.simOnly)), "安全前置全部满足时允许进入 Sim-Only")
+    check(gated.aiState.safety.loopback && gated.aiState.target == "127.0.0.1",
+          "NI + 127.0.0.1 识别为合法本机回环仿真目标")
+
+    gated.manualIP = "10.12.34.2"
+    gated.commState = .connected(host: "10.12.34.2")
+    check(!gated.aiState.safety.loopback, "真机网段 IP 被严格阻塞")
+
+    gated.manualIP = "localhost"
+    gated.commState = .connected(host: "127.0.0.1")
+    check(!gated.aiState.safety.loopback, "主机名 localhost 不通过显式回环 IP 校验")
+
+    gated.manualIP = ""
+    gated.commState = .connected(host: "127.0.0.1")
+    check(!gated.aiState.safety.loopback, "未显式配置回环地址时拒绝 AI 控制")
+
+    gated.manualIP = "127.0.0.1"
+    gated.protocolKind = .mrc
+    check(!gated.aiState.safety.loopback, "MRC 协议下阻断 AI 控制")
+    gated.protocolKind = .ni
+    check(gated.aiState.safety.loopback && gated.aiState.target == "127.0.0.1", "恢复 NI + 127.0.0.1 后回环验证通过")
+}
+
+// MARK: 4. 真实回环 Sim-Only 全链路（租约、限幅/线上量化对照、NT4 前后值、运行态锁、收紧停机、审计分页导出）
+
+@MainActor
+private func aiLoopbackSimOnlyTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    var policy = AIPolicy.preset(.simOnly)
+    policy.guardrails.maxStickMagnitude = 0.25
+    policy.guardrails.requirePerEnableApproval = false
+    policy.guardrails.allowVirtualInput = true
+    policy.guardrails.allowNT4Write = true
+
+    withLoopbackAISession(policy: policy, check, label: "Sim-Only") { model, ipc, robot, _, _ in
+        // IPC 无策略、急停复位、审批旁路
+        for forbidden in ["policy_set", "estop_reset", "approval.approve", "ai_pause", "ai_cutoff"] {
+            check((try? callIPC(ipc, model: model, method: forbidden)) == nil, "IPC 不存在越权接口 \(forbidden)")
+        }
+        check((try? callIPC(ipc, model: model, method: "enable", params: ["duration": 2, "approved": true])) == nil,
+              "IPC 伪造 approved 字段被拒绝")
+
+        // 真实 NT4 前后值记录
+        _ = try callIPC(ipc, model: model, method: "nt.set", params: ["topic": "/Tuning/kP", "type": "double", "value": 1])
+        _ = try callIPC(ipc, model: model, method: "nt.set", params: ["topic": "/Tuning/kP", "type": "double", "value": 2])
+        check(pumpMainRunLoop(model, timeout: 1.5, until: { model.aiState.ntWrites.count == 2 }),
+              "桌面快照收到 2 条 NT4 写入记录")
+        let lastWrite = model.aiState.ntWrites.last
+        check(lastWrite?.topic == "/Tuning/kP"
+              && lastWrite?.beforeText?.contains("1") == true
+              && lastWrite?.afterText.contains("2") == true,
+              "NT4 写入记录完整展示前后值 1 → 2")
+
+        // 模式切换与使能租约 + 续租
+        _ = try callIPC(ipc, model: model, method: "mode.set", params: ["mode": "autonomous"])
+        check(pumpMainRunLoop(model, timeout: 1.0, until: { model.mode == .autonomous }),
+              "mode.set 同步切到 Autonomous")
+        let armed = try callIPC(ipc, model: model, method: "enable", params: ["mode": "autonomous", "duration": 3])
+        guard let leaseID = armed["status"]["lease"]["id"].intValue else {
+            check(false, "AI 使能返回有效 leaseId")
+            return
+        }
+        let renewed = try callIPC(ipc, model: model, method: "lease.renew", params: ["leaseId": .int(leaseID)])
+        check(renewed["status"]["lease"]["id"].intValue == leaseID, "lease.renew 保留同一租约 ID")
+
+        check(pumpMainRunLoop(model, timeout: 2.0, until: {
+            model.enabled && model.mode == .autonomous && robot.isEnabledNow
+        }), "AI 使能复用主控制环并驱动仿真机器人进入 Autonomous 使能")
+
+        // 运行态互斥锁：手动使能、Practice、改站位/模式、维护脉冲、WebUI 配置均被锁定
+        check(model.aiEngaged && model.aiControlLocked, "AI 持有租约期间运行态锁生效")
+        check(!model.canEnable && !model.canStartPractice && model.uiConnectionEditingLocked,
+              "AI 活跃期间手动使能、Practice 与连接编辑全部锁定")
+        var maintenancePulses: [RequestWord] = []
+        model.requestPulseSenderForTest = { maintenancePulses.append($0) }
+        let oldAlliance = model.alliance
+        model.setAlliance(.blue1)
+        model.setMode(.teleoperated)
+        model.rebootRoboRIO()
+        model.restartRobotCode()
+        check(model.alliance == oldAlliance && model.mode == .autonomous && maintenancePulses.isEmpty,
+              "AI 活跃期间禁止切换站位/模式及发送维护请求")
+        check(model.applyWebSetting(key: "teamNumber", value: "2590") != nil,
+              "AI 活跃期间 WebUI 配置修改被锁拒绝")
+
+        // 活跃期间拒绝放宽限幅
+        var wider = policy
+        wider.guardrails.maxStickMagnitude = 0.8
+        check(!model.applyAIPolicy(wider) && model.enabled, "AI 控制期间拒绝放宽限幅且不中断当前状态")
+
+        // 虚拟输入三列对照：请求 0.9 → 限幅 0.25 → 实际 NI 线上量化值
+        _ = try callIPC(ipc, model: model, method: "input.set", params: ["axes": [0.9, -0.8], "buttons": 3, "povs": [90]])
+        check(pumpMainRunLoop(model, timeout: 2.0, until: {
+            robot.joysticks.first?.axes.first.map { $0 > 0 && $0 <= 0.26 } == true
+                && model.aiState.inputHistory.last?.sent != nil
+        }), "仿真端收到限幅虚拟输入且桌面端回填真实线上发送值")
+
+        let entry = model.aiState.inputHistory.last
+        let wireAxis = robot.joysticks.first?.axes.first.map(Double.init)
+        check(entry?.requested.axes.first == 0.9 && entry?.applied.axes.first == 0.25,
+              "虚拟输入历史保留请求值 0.9 与限幅值 0.25")
+        check(entry?.sent?.axes.first == wireAxis && wireAxis != nil,
+              "实际发送值与仿真端收到的 NI 量化值逐位一致")
+        check(model.aiState.leaseSecondsRemaining != nil
+              && model.aiState.hardStopSecondsRemaining != nil,
+              "运行期实时展示租约与硬停倒计时")
+        check(model.aiBadge.tone == .warning && model.aiBadge.prominent,
+              "AI 控车中全局状态徽章为醒目警示态")
+
+        // 运行期收紧到 Read-Only：立即同步停机并归零虚拟输入
+        check(model.applyAIPolicy(.headlessReadOnly), "运行期允许收紧至 Read-Only")
+        check(!model.enabled && !model.aiEngaged && model.aiState.virtualInputNeutral,
+              "收紧策略同步失能、撤租并归零虚拟输入")
+        check(pumpMainRunLoop(model, timeout: 2.0, until: {
+            !robot.isEnabledNow && robot.joysticks.allSatisfy { $0.buttons == 0 && $0.axes.allSatisfy { $0 == 0 } }
+        }), "仿真机器人确认失能且虚拟输入全部归零")
+
+        // 审计倒序分页与 JSONL 导出（不含凭据或本机套接字路径）
+        model.loadAIAuditPage(before: nil, limit: 3)
+        check(model.aiAuditPage.hasAuditLog && model.aiAuditPage.records.count == 3,
+              "审计分页读取最新 3 条记录")
+        let seqs = model.aiAuditPage.records.map(\.seq)
+        check(seqs == seqs.sorted(by: >), "审计分页按 seq 严格倒序")
+        if let nextBefore = model.aiAuditPage.nextBefore {
+            switch model.exportAIAuditPageJSONL(before: nextBefore, limit: 3) {
+            case .success(let exported):
+                let lines = exported.jsonl.split(separator: "\n")
+                check(!lines.isEmpty && !exported.jsonl.contains("ai-cli.token") && !exported.jsonl.contains("ai-cli.sock"),
+                      "JSONL 导出有效且不泄露凭据或本机端点")
+            case .failure(let err):
+                check(false, "JSONL 导出不应失败：\(err.message)")
+            }
+        } else {
+            check(false, "审计记录数超过 3 条时应提供下一页游标")
+        }
+    }
+}
+
+// MARK: 5. Ask-Before-Act 人工审批队列（拒绝、批准单次消费、暂停作废、切断作废、超时）
+
+@MainActor
+private func aiLoopbackApprovalQueueTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    var policy = AIPolicy.preset(.askBeforeAct)
+    policy.guardrails.allowVirtualInput = true
+    policy.guardrails.allowNT4Write = true
+
+    withLoopbackAISession(policy: policy, check, label: "Ask-Before-Act") { model, ipc, robot, _, _ in
+        for action in ["reject", "approve", "pause", "cutoff"] {
+            let finished = DispatchSemaphore(value: 0)
+            let succeeded = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                if (try? ipc.call("enable", params: ["duration": 3])) != nil {
+                    succeeded.signal()
+                }
+                finished.signal()
+            }
+            var requestID = ""
+            check(pumpMainRunLoop(model, timeout: 2.0, until: {
+                if let first = model.aiState.pendingApprovals.first {
+                    requestID = first.id
+                    return true
+                }
+                return false
+            }), "Ask-Before-Act \(action): enable 请求进入待审批队列")
+            check(!model.enabled && !robot.isEnabledNow && model.aiBadge.pendingCount == 1,
+                  "Ask-Before-Act \(action): 批准前保持失能且全局徽章提示待审批数")
+
+            switch action {
+            case "reject":
+                check(model.decideAIApproval(id: requestID, approve: false), "人工拒绝审批成功")
+                check(!model.decideAIApproval(id: requestID, approve: true), "已拒绝卡片不可二次批准")
+            case "approve":
+                check(model.decideAIApproval(id: requestID, approve: true), "人工批准审批成功")
+                check(!model.decideAIApproval(id: requestID, approve: true), "已批准卡片不可重放签发")
+            case "pause":
+                check(model.pauseAI(), "暂停 AI 立即作废待审批队列")
+            default:
+                check(model.cutOffAI(), "紧急切断 AI 立即作废待审批队列")
+            }
+
+            check(finished.wait(timeout: .now() + 2.5) == .success, "Ask-Before-Act \(action): 等待中的 IPC 立即结束")
+            let didSucceed = (succeeded.wait(timeout: .now()) == .success)
+            check(didSucceed == (action == "approve"), "Ask-Before-Act \(action): 仅批准分支放行一次")
+
+            if action == "approve" {
+                check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && robot.isEnabledNow }),
+                      "Ask-Before-Act 批准后落到主控制环并使能")
+                let disableReply = try callIPC(ipc, model: model, method: "disable")
+                check(disableReply["disabled"] == true, "IPC disable 正常释放批准后的租约")
+                check(pumpMainRunLoop(model, timeout: 2.0, until: { !model.enabled && !robot.isEnabledNow && !model.robotStatus.enabled }),
+                      "IPC disable 后机器人确认失能")
+            }
+            _ = pumpMainRunLoop(model, timeout: 1.0, until: { model.aiState.pendingApprovals.isEmpty })
+            check(model.aiState.pendingApprovals.isEmpty, "Ask-Before-Act \(action): 决策或停机后无残留审批卡")
+            if action == "pause" {
+                check(model.resumeAI(), "暂停后安全门就绪允许恢复")
+            }
+        }
+    }
+
+    // 审批超时与手工时钟验证
+    let clock = AIManualClock()
+    let control = AIDesktopControl(clock: clock)
+    let gate = SafetyGate.State(commConnected: true)
+    let ctx = AIDesktopContext(
+        safety: gate, configuredHost: "127.0.0.1", peer: "127.0.0.1",
+        occupied: false, monitored: true, robotCode: true, robotEnabled: false, mode: .teleoperated
+    )
+    do {
+        _ = try control.update(policy, context: ctx)
+        _ = control.attach("timeout-s", client: "fixture")
+        if case .wait(let id) = try control.authorize("enable", params: ["duration": 2], session: "timeout-s", waiting: nil, context: ctx) {
+            check(control.pending, "审批超时测试：请求已入队")
+            clock.advance(by: AIApprovalQueue.pendingTTL + 0.1)
+            check((try? control.decide(id: id, approve: true, context: ctx)) == nil,
+                  "审批卡片超时后自动失效且拒绝批准")
+            check(!control.pending, "超时后待审批队列为空")
+        } else {
+            check(false, "Ask-Before-Act 应返回 wait")
+        }
+    } catch {
+        check(false, "审批超时测试异常：\(error)")
+    }
+}
+
+// MARK: 6. 实体手柄优先仲裁、快捷键与全路径安全停机
+
+@MainActor
+private func aiPhysicalPriorityAndStopPathsTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    var simPolicy = AIPolicy.preset(.simOnly)
+    simPolicy.guardrails.requirePerEnableApproval = false
+    simPolicy.guardrails.allowVirtualInput = true
+
+    // 6a. 实体手柄优先仲裁 + 暂停/恢复 + 切断不复位急停
+    withLoopbackAISession(policy: simPolicy, check, label: "PhysicalPriority") { model, ipc, robot, _, _ in
+        let physFeed = AIPhysicalStickFeed()
+        physFeed.present = true
+        physFeed.axis = 0
+        model.hidPoller = { physFeed.devices }
+        model.rescanJoysticks()
+        model.pollAndPublishSnapshot()
+
+        _ = try callIPC(ipc, model: model, method: "enable", params: ["duration": 3])
+        _ = try callIPC(ipc, model: model, method: "input.set", params: ["axes": [0.4], "buttons": 1])
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && robot.isEnabledNow }),
+              "实体仲裁前置：AI 已使能并输出虚拟输入")
+
+        var flushCount = 0
+        model.synchronousDisableSenderForTest = { flushCount += 1 }
+        physFeed.axis = 0.65
+        model.pollAndPublishSnapshot()
+        model.refreshAIState()
+
+        check(!model.enabled && !model.aiEngaged && flushCount >= 1,
+              "实体手柄介入立即停机并同步补发失能帧")
+        check(model.aiState.arbitration == .physical && model.aiState.paused && model.aiState.virtualInputNeutral,
+              "实体手柄介入切换仲裁为实体优先、暂停 AI 并归零虚拟输入")
+        check(!model.resumeAI(), "实体手柄仍非中性时禁止恢复 AI")
+
+        physFeed.axis = 0
+        model.pollAndPublishSnapshot()
+        model.refreshAIState()
+        model.synchronousDisableSenderForTest = nil
+        _ = pumpMainRunLoop(model, timeout: 1.5, until: { !robot.isEnabledNow && !model.robotStatus.enabled })
+        check(model.resumeAI() && !model.aiState.paused, "实体手柄回中后可恢复 AI（且不重放旧指令）")
+        check(!model.enabled, "恢复 AI 绝不自动重新使能")
+
+        // 本地急停 + 切断永不复位急停
+        _ = try callIPC(ipc, model: model, method: "enable", params: ["duration": 3])
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled }), "急停前置：AI 再次使能")
+        model.triggerEstop()
+        check(!model.enabled && model.estopEngaged && !model.aiEngaged, "急停立即中止 AI 并锁存急停")
+        check(model.cutOffAI() && model.estopEngaged && model.aiState.configuredLevel == .off && !model.aiState.listening,
+              "紧急切断回到 Off 且绝不解除本地急停")
+        model.resetEstop()
+        check(!model.enabled && model.aiState.configuredLevel == .off, "急停复位绝不恢复 AI 或重新使能")
+    }
+
+    // 6b. 全局快捷键、操作员停机、远端急停、断联、看门狗、全局监听丢失、生命周期边界
+    let scenarios: [(String, Bool, @MainActor (DSModel, TestStopTap) -> Void)] = [
+        ("globalSpace", false, { model, _ in
+            _ = model.shortcuts.handleSafetyKey(code: 49, timestamp: 101, source: .session,
+                                                textFocused: true, commandModified: true)
+        }),
+        ("globalReturn", false, { model, _ in
+            _ = model.shortcuts.handleSafetyKey(code: 36, timestamp: 102, source: .session,
+                                                textFocused: true, commandModified: true)
+        }),
+        ("operatorDisable", false, { model, _ in
+            model.setEnabled(false)
+        }),
+        ("remoteEstop", false, { model, _ in
+            if let pkt = makeAIResponsePacket(estop: true, enabled: false, hasRobotCode: true) {
+                model.handleClientEventForTest(.response(pkt))
+            }
+        }),
+        ("linkLost", false, { model, _ in
+            model.handleClientEventForTest(.commState(.searching))
+        }),
+        ("watchdog", false, { model, _ in
+            model.handleClientEventForTest(.watchdogTripped(frozenSeconds: 0.35))
+        }),
+        ("globalStopLost", false, { model, tap in
+            tap.canEnable = false
+            tap.isEnabled = false
+            model.shortcuts.refresh()
+            model.pollAndPublishSnapshot()
+        }),
+        ("systemSleep", false, { model, _ in
+            model.handleWorkspaceWillSleep()
+        }),
+        ("screenLocked", false, { model, _ in
+            model.handleScreenLocked()
+        }),
+        ("userSwitch", false, { model, _ in
+            model.handleSessionResignedActive()
+        }),
+        ("displaySleep", false, { model, _ in
+            model.handleScreensDidSleep()
+        }),
+        ("windowClosed", true, { model, _ in
+            model.handleMainWindowWillClose()
+        }),
+        ("appQuit", true, { model, _ in
+            model.handleAppWillTerminate()
+        }),
+    ]
+
+    for (name, expectsCutOff, trigger) in scenarios {
+        withLoopbackAISession(policy: simPolicy, check, label: "Stop-\(name)") { model, ipc, _, tap, _ in
+            _ = try callIPC(ipc, model: model, method: "enable", params: ["duration": 3])
+            _ = try callIPC(ipc, model: model, method: "input.set", params: ["axes": [0.5], "buttons": 1])
+            check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && model.aiEngaged }),
+                  "停机场景 \(name): 前置已使能")
+
+            var syncFlushes = 0
+            model.synchronousDisableSenderForTest = { syncFlushes += 1 }
+            trigger(model, tap)
+            model.refreshAIState()
+
+            check(!model.enabled && !model.latestPublishedSnapshotEnabled && !model.aiEngaged,
+                  "停机场景 \(name): 同步失能并清 AI 控制态")
+            check(model.aiState.virtualInputNeutral && model.aiState.pendingApprovals.isEmpty,
+                  "停机场景 \(name): 虚拟输入归零且审批队列为空")
+            if name == "systemSleep" || name == "screenLocked" || name == "userSwitch"
+                || name == "displaySleep" || name == "windowClosed" || name == "appQuit" {
+                check(syncFlushes == 1, "停机场景 \(name): 生命周期边界恰好同步补发一次失能帧（实际 \(syncFlushes)）")
+            } else {
+                check(syncFlushes >= 1, "停机场景 \(name): 同步触发失能补帧")
+            }
+            if expectsCutOff {
+                check(model.aiState.configuredLevel == .off && !model.aiState.listening,
+                      "停机场景 \(name): 退出/关窗切断监听并归零为 Off")
+            } else {
+                check(model.aiState.paused, "停机场景 \(name): 暂停 AI 待人工检查恢复")
+            }
+            model.synchronousDisableSenderForTest = nil
+        }
+    }
+
+    // 6c. 仅存在待审批卡（尚未使能）时，全局 Return 快捷键与手动点 Enable 同样能拦住/清空审批
+    var askPolicy = AIPolicy.preset(.askBeforeAct)
+    askPolicy.guardrails.allowVirtualInput = true
+    withLoopbackAISession(policy: askPolicy, check, label: "PendingGlobalStop") { model, ipc, _, _, _ in
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = try? ipc.call("enable", params: ["duration": 2])
+            done.signal()
+        }
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { !model.aiState.pendingApprovals.isEmpty }),
+              "待审批阶段全局停机前置：审批卡已入队")
+        check(model.aiEngaged && !model.canEnable, "待审批阶段 AI 持有运行态锁且手动 Enable 不可用")
+        // 手动误调用 setEnabled(true) 被拒绝并立即作废待审批
+        model.setEnabled(true)
+        check(!model.enabled && !model.aiEngaged && model.aiState.pendingApprovals.isEmpty,
+              "待审批阶段手动使能被拒绝并清掉待审批队列")
+        check(done.wait(timeout: .now() + 2.0) == .success, "待审批 IPC 随之返回")
+    }
+}
+
+// MARK: 7. 租约到期、闲置自动降级与熔断冷却（手动时钟）
+
+@MainActor
+private func aiLeaseTimersAndCircuitBreakerTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let dir = makeShortTempDir("msai-clk") else { check(false, "AI 时钟夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let clock = AIManualClock()
+    let robot = AISimRobot()
+    do {
+        try robot.start()
+        defer { robot.stop() }
+        guard let endpoint = robot.endpoint else { check(false, "AI 时钟测试仿真端点"); return }
+        let client = DSClient()
+        client.updateConfig { c in
+            c.controlPort = endpoint.controlPort
+            c.responsePort = 0
+            c.tcpPort = 0
+        }
+        let model = makeTestAIModel(dir: dir, client: client, clock: clock, ntPort: endpoint.ntPort)
+        model.aiLifecycleMonitorOverrideForTest = true
+        model.manualIP = "127.0.0.1"
+        model.startClientForAITest()
+        defer { model.stopClientForAITest() }
+        guard pumpMainRunLoop(model, timeout: 3.0, until: { model.commConnected && model.robotTrace.hasRobotCode }) else {
+            check(false, "AI 时钟测试本机仿真就绪")
+            return
+        }
+        var policy = AIPolicy.preset(.simOnly)
+        policy.guardrails.requirePerEnableApproval = false
+        policy.guardrails.leaseIntervalSeconds = 1.0
+        policy.guardrails.idleRevokeSeconds = 10.0
+        policy.guardrails.nt4WritePrefixAllowlist = ["/Tuning/"]
+        check(model.applyAIPolicy(policy) && model.startAIListening(), "AI 时钟测试启动监听")
+
+        var ipcOptions = AIIPCClient.Options()
+        ipcOptions.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+        let ipc = AIIPCClient(
+            endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path),
+            options: ipcOptions
+        )
+        try ipc.connect()
+        defer { ipc.close() }
+
+        // 租约到期自动停机
+        _ = try callIPC(ipc, model: model, method: "enable", params: ["duration": 3])
+        check(pumpMainRunLoop(model, timeout: 1.5, until: { model.enabled && model.aiEngaged }), "租约到期前置已使能")
+        clock.advance(by: 1.1)
+        model.pollAndPublishSnapshot()
+        model.refreshAIState()
+        check(!model.enabled && !model.aiEngaged, "租约超时后控制快照立即失能")
+        _ = pumpMainRunLoop(model, timeout: 1.5, until: { !robot.isEnabledNow && !model.robotStatus.enabled })
+        check(model.resumeAI(), "租约超时暂停后可人工恢复")
+
+        // 连续拒绝触发熔断冷却（超过默认阈值 5 次拒绝后进入 30s 冷却）
+        for _ in 0..<6 {
+            _ = try? callIPC(ipc, model: model, method: "nt.set", params: ["topic": "/Forbidden/x", "type": "double", "value": 1])
+        }
+        model.refreshAIState()
+        check((model.aiState.breakerCoolingSecondsRemaining ?? 0) > 0, "连续拒绝触发熔断冷却倒计时")
+        clock.advance(by: 31.0)
+        model.refreshAIState()
+        check(model.aiState.breakerCoolingSecondsRemaining == nil, "冷却期满后熔断解除")
+
+        // 闲置自动降级到 Read-Only
+        clock.advance(by: 11.0)
+        model.pollAndPublishSnapshot()
+        model.refreshAIState()
+        check(model.aiState.configuredLevel == .simOnly && model.aiState.effectiveLevel == .readOnly
+              && model.aiState.idleDowngraded,
+              "超过闲置时限后自动降级为 Read-Only")
+    } catch {
+        check(false, "AI 时钟测试异常：\(error)")
+    }
+}
+
+// MARK: 8. 补帧在途互斥屏障（无锁环、在途不可放权或再使能）
+
+@MainActor
+private func aiDisableInFlightBarrierTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let dir = makeShortTempDir("msai-bar") else { check(false, "AI 屏障夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    var simPolicy = AIPolicy.preset(.simOnly)
+    simPolicy.guardrails.requirePerEnableApproval = false
+
+    let entered = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let returned = DispatchSemaphore(value: 0)
+
+    let client = DSClient()
+    let barModel = makeTestAIModel(dir: dir, client: client)
+    barModel.aiLifecycleMonitorOverrideForTest = true
+    barModel.manualIP = "127.0.0.1"
+    barModel.commState = .connected(host: "127.0.0.1")
+    barModel.robotTrace.hasRobotCode = true
+    check(barModel.applyAIPolicy(simPolicy), "并发屏障模型进入 Sim-Only")
+    barModel.setEnabled(true)
+    barModel.synchronousDisableSenderForTest = {
+        entered.signal()
+        _ = release.wait(timeout: .now() + 3)
+    }
+    let eventHandler = client.eventHandler
+    DispatchQueue.global().async {
+        eventHandler(.watchdogTripped(frozenSeconds: 0.4))
+        returned.signal()
+    }
+    check(entered.wait(timeout: .now() + 2) == .success, "并发补帧进入发送屏障")
+    check(returned.wait(timeout: .now()) == .timedOut, "补帧完成前同步停机不提前返回")
+    check(barModel.aiControlLocked, "补帧在途期间 aiControlLocked 保持锁定")
+    var widerPolicy = simPolicy
+    widerPolicy.guardrails.maxStickMagnitude = 1.0
+    if simPolicy.guardrails.maxStickMagnitude >= 1.0 {
+        widerPolicy.guardrails.maxEnableDurationSeconds = simPolicy.guardrails.maxEnableDurationSeconds + 10
+    }
+    check(!barModel.applyAIPolicy(widerPolicy), "补帧在途禁止放宽策略")
+    barModel.setEnabled(true)
+    check(!barModel.latestPublishedSnapshotEnabled, "补帧在途禁止再次置位使能")
+    release.signal()
+    check(returned.wait(timeout: .now() + 2) == .success, "补帧释放后无死锁正常完成")
+    barModel.synchronousDisableSenderForTest = nil
+}
+
+// MARK: 9. CLI 安装、卸载、健康检查与 PATH 异常隔离（含 #276 降级语义）
+
+@MainActor
+private func aiCLIInstallAndHealthTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let fixture = makeShortTempDir("msai-cli") else { check(false, "AI CLI 夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: fixture) }
+
+    let fm = FileManager.default
+    let home = fixture.appendingPathComponent("home", isDirectory: true)
+    let cliBinary = home.appendingPathComponent("MatchSticksDriverStaionCLI")
+    let binDir = home.appendingPathComponent(".local/bin", isDirectory: true)
+    let link = binDir.appendingPathComponent("msds-ai-cli")
+    let shadowDir = fixture.appendingPathComponent("shadow", isDirectory: true)
+    let shadowBin = shadowDir.appendingPathComponent("msds-ai-cli")
+
+    do {
+        try fm.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        // 1) 缺随包 CLI 二进制
+        let missingCLI = AICLIPath(home: home, executable: cliBinary, searchPath: binDir.path)
+        let missingModel = makeTestAIModel(dir: fixture, cli: missingCLI)
+        check(!missingModel.runAICLIAction(.install), "缺少随包 CLI 时拒绝安装")
+        check(missingModel.runAICLIAction(.health), "缺少随包 CLI 时健康检查仍可返回诊断")
+        check(missingModel.aiCLIHealth?.healthy == false && missingModel.aiCLIHealth?.installed == false,
+              "缺少随包 CLI 时健康状态为未就绪")
+
+        // 2) 正常随包 CLI：安装 → 健康 → 卸载
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: cliBinary)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cliBinary.path)
+
+        let cliPath = AICLIPath(home: home, executable: cliBinary, searchPath: binDir.path)
+        let model = makeTestAIModel(dir: fixture, cli: cliPath)
+        model.aiLifecycleMonitorOverrideForTest = true
+        model.manualIP = "127.0.0.1"
+        model.commState = .connected(host: "127.0.0.1")
+        model.robotTrace.hasRobotCode = true
+        check(model.applyAIPolicy(.headlessReadOnly) && model.startAIListening(), "CLI 测试开启只读监听")
+
+        check(model.runAICLIAction(.install), "安装受控 CLI 软链接成功")
+        check(model.aiCLIHealth?.installed == true && model.aiCLIHealth?.onPath == true
+              && model.aiCLIHealth?.healthy == true && model.aiCLIHealth?.listening == true
+              && model.aiCLIHealth?.tokenReady == true,
+              "安装后健康检查同时汇报 CLI 就绪与 IPC 监听/凭据就绪")
+
+        // 3) 同名遮蔽检测
+        try fm.createDirectory(at: shadowDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: shadowBin)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: shadowBin.path)
+        let shadowedCLI = AICLIPath(home: home, executable: cliBinary, searchPath: shadowDir.path + ":" + binDir.path)
+        let shadowedModel = makeTestAIModel(dir: fixture, cli: shadowedCLI)
+        check(shadowedModel.runAICLIAction(.health), "遮蔽路径健康检查成功")
+        check(shadowedModel.aiCLIHealth?.shadowed == true && shadowedModel.aiCLIHealth?.healthy == false,
+              "健康检查识别优先 PATH 同名遮蔽")
+
+        // 4) 卸载自己的链接
+        check(model.runAICLIAction(.uninstall) && model.aiCLIHealth?.installed == false,
+              "卸载仅移除受控软链接")
+
+        // 5) 非受控普通文件 / 外来符号链接 / 宽权限目录：不覆盖，且 #276 健康检查保留全部诊断与独立 IPC 状态
+        try Data("occupied".utf8).write(to: link)
+        check(!model.runAICLIAction(.install) && fm.fileExists(atPath: link.path),
+              "不覆盖用户普通文件")
+        check(model.runAICLIAction(.health), "普通文件占位下只读健康检查仍返回诊断对象")
+        check(model.aiCLIHealth?.pathIssueReason == "occupied_by_file"
+              && model.aiCLIHealth?.binaryAvailable == true
+              && model.aiCLIHealth?.onPath == true
+              && model.aiCLIHealth?.listening == true
+              && model.aiCLIHealth?.tokenReady == true
+              && model.aiCLIHealth?.healthy == false,
+              "#276 联调：普通文件占位汇报 occupied_by_file 并保留随包 CLI、PATH 与本机 IPC 诊断")
+        try fm.removeItem(at: link)
+
+        let foreignTarget = fixture.appendingPathComponent("foreign-bin")
+        try Data("other".utf8).write(to: foreignTarget)
+        try fm.createSymbolicLink(at: link, withDestinationURL: foreignTarget)
+        check(!model.runAICLIAction(.uninstall) && fm.fileExists(atPath: link.path),
+              "卸载不移除外来符号链接")
+        check(model.runAICLIAction(.health)
+              && model.aiCLIHealth?.pathIssueReason == "stale_or_foreign_symlink"
+              && model.aiCLIHealth?.listening == true && model.aiCLIHealth?.tokenReady == true,
+              "#276 联调：外来链接汇报 stale_or_foreign_symlink 并保留 IPC 诊断")
+        try fm.removeItem(at: link)
+
+        try fm.setAttributes([.posixPermissions: 0o775], ofItemAtPath: binDir.path)
+        check(model.runAICLIAction(.health)
+              && model.aiCLIHealth?.pathIssueReason == "insecure_directory_permissions"
+              && model.aiCLIHealth?.listening == true && model.aiCLIHealth?.tokenReady == true,
+              "#276 联调：组可写目录汇报 insecure_directory_permissions 并保留 IPC 诊断")
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binDir.path)
+        check(!AIControlStrings.cliPathIssueText("occupied_by_file").isEmpty
+              && !AIControlStrings.cliPathIssueText("stale_or_foreign_symlink").isEmpty
+              && !AIControlStrings.cliPathIssueText("insecure_directory_permissions").isEmpty,
+              "#276 联调：全部路径异常码具备可读双语文案")
+
+        // 尚未创建审计目录时首次打开无报错（平滑空状态）
+        let freshAuditDir = fixture.appendingPathComponent("no-audit-yet", isDirectory: true)
+        let emptyModel = makeTestAIModel(dir: freshAuditDir)
+        emptyModel.loadAIAuditPage(before: nil, limit: 20)
+        check(!emptyModel.aiAuditPage.hasAuditLog && emptyModel.aiAuditPage.records.isEmpty
+              && emptyModel.aiAuditPage.errorMessage == nil,
+              "未生成审计日志时展示平滑空状态而非错误")
+
+        _ = model.cutOffAI()
+    } catch {
+        check(false, "AI CLI 路径测试异常：\(error)")
+    }
+}
+
+// MARK: 10. 中英双语与浅色/深色/小窗口离屏渲染验证
+
+@MainActor
+private func aiBilingualAndOffscreenViewTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let dir = makeShortTempDir("msai-ui") else { check(false, "AI 界面夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let previousMode = LanguageManager.shared.mode
+    defer { LanguageManager.shared.setMode(previousMode) }
+
+    let model = makeTestAIModel(dir: dir)
+    model.aiLifecycleMonitorOverrideForTest = true
+    model.manualIP = "127.0.0.1"
+    model.commState = .connected(host: "127.0.0.1")
+    model.robotTrace.hasRobotCode = true
+    _ = model.applyAIPolicy(.preset(.askBeforeAct))
+
+    LanguageManager.shared.setMode(.chinese)
+    check(AIControlStrings.levelTitle(.askBeforeAct).contains("Ask-Before-Act"), "中文档位名完整")
+    check(model.aiBadge.detail == "Ask-Before-Act", "中文全局状态徽章显示档位")
+
+    LanguageManager.shared.setMode(.english)
+    check(!AIControlStrings.stopReasonText("physical input").isEmpty, "英文停机原因可读")
+    check(!AIControlStrings.denialText(AIDenial(code: .blockedBySafetyGate, reason: "non_loopback_target")).isEmpty,
+          "英文拒绝原因可读")
+
+    // 真实 SwiftUI 离屏渲染：浅色 1100×720、深色 1100×720、小窗口 1040×740
+    _ = NSApplication.shared
+    let previousSkipChrome = ProcessInfo.processInfo.environment["MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY"]
+    setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", "1", 1)
+    defer {
+        if let previousSkipChrome {
+            setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", previousSkipChrome, 1)
+        } else {
+            unsetenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY")
+        }
+    }
+    let renders: [(String, CGSize, ColorScheme, LanguageMode)] = [
+        ("light-standard-zh", CGSize(width: 1100, height: 720), .light, .chinese),
+        ("dark-standard-zh", CGSize(width: 1100, height: 720), .dark, .chinese),
+        ("light-small-en", CGSize(width: 1040, height: 740), .light, .english),
+    ]
+    for (label, size, scheme, lang) in renders {
+        LanguageManager.shared.setMode(lang)
+        let view = RootView(model: model, updates: UpdateCenter(), windowFlow: DriverStationWindowFlow(), initialPage: .ai)
+            .environment(\.colorScheme, scheme)
+        let hosting = NSHostingView(rootView: view)
+        hosting.frame = NSRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: hosting.frame, styleMask: [.titled, .closable, .resizable],
+                              backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        window.contentView = hosting
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        hosting.layoutSubtreeIfNeeded()
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(size.width * 2),
+            pixelsHigh: Int(size.height * 2),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        )
+        if let rep, let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = ctx
+            ctx.cgContext.scaleBy(x: 2, y: 2)
+            hosting.displayIgnoringOpacity(hosting.bounds, in: ctx)
+            NSGraphicsContext.restoreGraphicsState()
+            let png = rep.representation(using: .png, properties: [:])
+            check((png?.count ?? 0) > 4_000, "AI 页面离屏渲染 \(label) 生成有效图像")
+        } else {
+            check(false, "AI 页面离屏渲染 \(label) 位图初始化")
+        }
+        window.contentView = nil
+        window.close()
+    }
+}
+
+/// 真实 2x 离屏渲染 AI 页面关键状态截图（供界面视觉验收核对浅色/深色/小窗口/英文/审批/监控卡片）。
+@MainActor
+func renderAIPhase3VisualSnapshots(into directory: URL) -> (written: Int, failed: [String]) {
+    _ = NSApplication.shared
+    setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", "1", 1)
+    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    var written = 0
+    var failed: [String] = []
+    let previousLang = LanguageManager.shared.mode
+    defer { LanguageManager.shared.setMode(previousLang) }
+
+    func capture(_ name: String, model: DSModel, size: CGSize, scheme: ColorScheme, lang: LanguageMode,
+                 page: RootView.Page = .ai, directAIContent: Bool = false) {
+        model.beatHeartbeatForAITest()
+        LanguageManager.shared.setMode(lang)
+        let rootContent: AnyView = directAIContent
+            ? AnyView(
+                AIControlView(model: model, openPermissions: {})
+                    .background(DSTheme.canvas)
+                    .environment(\.colorScheme, scheme)
+            )
+            : AnyView(
+                RootView(model: model, updates: UpdateCenter(), windowFlow: DriverStationWindowFlow(), initialPage: page)
+                    .environment(\.colorScheme, scheme)
+            )
+        let hosting = NSHostingView(rootView: rootContent)
+        hosting.frame = NSRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: hosting.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        window.contentView = hosting
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        model.beatHeartbeatForAITest()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        hosting.layoutSubtreeIfNeeded()
+        model.beatHeartbeatForAITest()
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(size.width * 2),
+            pixelsHigh: Int(size.height * 2),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ), let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
+            failed.append("\(name): bitmap failed")
+            window.close()
+            return
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        ctx.cgContext.scaleBy(x: 2, y: 2)
+        hosting.displayIgnoringOpacity(hosting.bounds, in: ctx)
+        NSGraphicsContext.restoreGraphicsState()
+        model.beatHeartbeatForAITest()
+        if let png = rep.representation(using: .png, properties: [:]) {
+            do {
+                try png.write(to: directory.appendingPathComponent("\(name)@2x.png"))
+                written += 1
+            } catch {
+                failed.append("\(name): \(error.localizedDescription)")
+            }
+        } else {
+            failed.append("\(name): png failed")
+        }
+        model.beatHeartbeatForAITest()
+        window.contentView = nil
+        window.close()
+    }
+
+    guard let dir = makeShortTempDir("msai-snap") else {
+        return (0, ["temp dir creation failed"])
+    }
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // 1) 默认 Off 态（浅色 + 深色）
+    let offModel = makeTestAIModel(dir: dir)
+    offModel.aiLifecycleMonitorOverrideForTest = true
+    offModel.manualIP = "127.0.0.1"
+    offModel.commState = .connected(host: "127.0.0.1")
+    offModel.robotTrace.hasRobotCode = true
+    offModel.refreshAIState()
+    capture("ai-off-light-zh", model: offModel, size: CGSize(width: 1120, height: 820), scheme: .light, lang: .chinese)
+    capture("ai-off-dark-zh", model: offModel, size: CGSize(width: 1120, height: 820), scheme: .dark, lang: .chinese)
+
+    // 2) 真实回环活跃控制态（带虚拟输入三列对照、NT4 前后值、审计日志与 CLI 诊断）+ 驾驶页全局徽章
+    let robot = AISimRobot()
+    if (try? robot.start()) != nil, let endpoint = robot.endpoint {
+        defer { robot.stop() }
+        let client = DSClient()
+        client.updateConfig { c in
+            c.controlPort = endpoint.controlPort
+            c.responsePort = 0
+            c.tcpPort = 0
+        }
+        let home = dir.appendingPathComponent("home", isDirectory: true)
+        let cliBin = home.appendingPathComponent("MatchSticksDriverStaionCLI")
+        let binDir = home.appendingPathComponent(".local/bin", isDirectory: true)
+        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        try? Data("#!/bin/sh\nexit 0\n".utf8).write(to: cliBin)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cliBin.path)
+        let cli = AICLIPath(home: home, executable: cliBin, searchPath: binDir.path)
+
+        let activeModel = makeTestAIModel(dir: dir, client: client, ntPort: endpoint.ntPort, cli: cli)
+        activeModel.aiLifecycleMonitorOverrideForTest = true
+        activeModel.manualIP = "127.0.0.1"
+        activeModel.protocolKind = .ni
+        activeModel.startClientForAITest()
+        defer { activeModel.stopClientForAITest() }
+        if pumpMainRunLoop(activeModel, timeout: 3.0, until: { activeModel.commConnected && activeModel.robotTrace.hasRobotCode }) {
+            var policy = AIPolicy.preset(.simOnly)
+            policy.guardrails.maxStickMagnitude = 0.25
+            policy.guardrails.leaseIntervalSeconds = 5.0
+            policy.guardrails.requirePerEnableApproval = false
+            policy.guardrails.allowVirtualInput = true
+            policy.guardrails.allowNT4Write = true
+            if activeModel.applyAIPolicy(policy), activeModel.startAIListening() {
+                _ = activeModel.runAICLIAction(.install)
+                var opts = AIIPCClient.Options()
+                opts.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+                let ipc = AIIPCClient(
+                    endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path),
+                    options: opts
+                )
+                if (try? ipc.connect()) != nil {
+                    defer { ipc.close() }
+                    _ = try? callIPC(ipc, model: activeModel, method: "nt.set", params: ["topic": "/Tuning/kP", "type": "double", "value": 1])
+                    _ = try? callIPC(ipc, model: activeModel, method: "nt.set", params: ["topic": "/Tuning/kP", "type": "double", "value": 2.5])
+                    _ = try? callIPC(ipc, model: activeModel, method: "enable", params: ["duration": 15])
+                    _ = try? callIPC(ipc, model: activeModel, method: "input.set", params: ["axes": [0.9, -0.8], "buttons": 5, "povs": [90]])
+                    _ = pumpMainRunLoop(activeModel, timeout: 2.0, until: {
+                        activeModel.enabled && activeModel.aiState.inputHistory.last?.sent != nil
+                    })
+                    activeModel.loadAIAuditPage(before: nil, limit: 20)
+                    _ = activeModel.runAICLIAction(.health)
+                    // 后台保活心跳，防止离屏 PNG 编码耗时触发看门狗影响正常活跃态截图
+                    let beatTimer = DispatchSource.makeTimerSource(queue: .global(qos: .userInteractive))
+                    beatTimer.schedule(deadline: .now(), repeating: .milliseconds(40))
+                    beatTimer.setEventHandler { activeModel.beatHeartbeatForAITest() }
+                    beatTimer.resume()
+                    defer { beatTimer.cancel() }
+
+                    capture("ai-active-full-light-zh", model: activeModel, size: CGSize(width: 920, height: 3350), scheme: .light, lang: .chinese, directAIContent: true)
+                    capture("ai-active-full-dark-zh", model: activeModel, size: CGSize(width: 920, height: 3350), scheme: .dark, lang: .chinese, directAIContent: true)
+                    capture("ai-active-small-en", model: activeModel, size: CGSize(width: 1040, height: 740), scheme: .light, lang: .english)
+                    capture("drive-badge-active-light-zh", model: activeModel, size: CGSize(width: 1100, height: 720), scheme: .light, lang: .chinese, page: .operation)
+                    _ = try? callIPC(ipc, model: activeModel, method: "disable")
+                    _ = pumpMainRunLoop(activeModel, timeout: 1.5, until: { !activeModel.enabled && !robot.isEnabledNow && !activeModel.robotStatus.enabled })
+                }
+            }
+            // 3) Ask-Before-Act 待审批卡片实拍
+            var askPolicy = AIPolicy.preset(.askBeforeAct)
+            askPolicy.guardrails.allowVirtualInput = true
+            askPolicy.guardrails.allowNT4Write = true
+            askPolicy.guardrails.maxEnableDurationSeconds = 30
+            if activeModel.applyAIPolicy(askPolicy) {
+                var opts = AIIPCClient.Options()
+                opts.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+                let ipc = AIIPCClient(
+                    endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path),
+                    options: opts
+                )
+                if (try? ipc.connect()) != nil {
+                    defer { ipc.close() }
+                    let beatTimer = DispatchSource.makeTimerSource(queue: .global(qos: .userInteractive))
+                    beatTimer.schedule(deadline: .now(), repeating: .milliseconds(40))
+                    beatTimer.setEventHandler { activeModel.beatHeartbeatForAITest() }
+                    beatTimer.resume()
+                    defer { beatTimer.cancel() }
+
+                    let done = DispatchSemaphore(value: 0)
+                    DispatchQueue.global().async {
+                        _ = try? ipc.call("enable", params: ["duration": 5])
+                        done.signal()
+                    }
+                    if pumpMainRunLoop(activeModel, timeout: 2.0, until: { !activeModel.aiState.pendingApprovals.isEmpty }) {
+                        capture("ai-approval-light-zh", model: activeModel, size: CGSize(width: 1120, height: 960), scheme: .light, lang: .chinese)
+                        capture("ai-approval-dark-en", model: activeModel, size: CGSize(width: 1040, height: 740), scheme: .dark, lang: .english)
+                    }
+                    _ = activeModel.cutOffAI()
+                    _ = done.wait(timeout: .now() + 2.0)
+                }
+            }
+        }
+    }
+    return (written, failed)
+}
