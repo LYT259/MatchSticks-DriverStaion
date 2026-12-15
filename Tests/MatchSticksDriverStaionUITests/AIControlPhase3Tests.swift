@@ -250,6 +250,7 @@ func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     aiLeaseTimersAndCircuitBreakerTests(check)
     aiDisableInFlightBarrierTests(check)
     aiIssue306InFlightClientEventsTests(check)
+    aiIssue307ModeSetRaceTests(check)
     aiCLIInstallAndHealthTests(check)
     aiBilingualAndOffscreenViewTests(check)
 }
@@ -1034,6 +1035,106 @@ private func aiIssue306InFlightClientEventsTests(_ check: @MainActor (@autoclosu
               "#306(\(label)): MainActor 排空事件后仍保持失能不自启")
         model.synchronousDisableSenderForTest = nil
     }
+}
+
+// MARK: 8c. #307 回归：AI 未持有租约时 mode.set 不得被 MainActor 50Hz 旧 mirror.mode 覆盖
+
+@MainActor
+private func aiIssue307ModeSetRaceTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let dir = makeShortTempDir("msai-307") else { check(false, "#307 夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    var simPolicy = AIPolicy.preset(.simOnly)
+    simPolicy.guardrails.requirePerEnableApproval = false
+
+    let model = makeTestAIModel(dir: dir)
+    model.aiLifecycleMonitorOverrideForTest = true
+    model.manualIP = "127.0.0.1"
+    model.protocolKind = .ni
+    model.commState = .connected(host: "127.0.0.1")
+    model.robotTrace.hasRobotCode = true
+    model.setMode(.teleoperated)
+    guard model.applyAIPolicy(simPolicy), model.startAIListening() else {
+        check(false, "#307 启动本机监听")
+        return
+    }
+    defer { _ = model.cutOffAI() }
+
+    var opts = AIIPCClient.Options()
+    opts.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+    let ipc = AIIPCClient(
+        endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path),
+        options: opts
+    )
+    do {
+        try ipc.connect()
+    } catch {
+        check(false, "#307 IPC 连接失败：\(error)")
+        return
+    }
+    defer { ipc.close() }
+
+    func callWithoutDrainingMainActor(_ method: String, params: AIJSON) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        final class FlagBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var ok = false
+            func set(_ v: Bool) { lock.lock(); ok = v; lock.unlock() }
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return ok }
+        }
+        let flag = FlagBox()
+        DispatchQueue.global().async {
+            if (try? ipc.call(method, params: params)) != nil {
+                flag.set(true)
+            }
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + 3.0) == .success else { return false }
+        return flag.get()
+    }
+
+    // 路径 1：mode.set(autonomous) 后尚未排空 MainActor 异步通知前立即执行 50Hz pollAndPublishSnapshot()
+    check(callWithoutDrainingMainActor("mode.set", params: ["mode": "autonomous"]),
+          "#307(poll): IPC mode.set(autonomous) 返回成功")
+    model.pollAndPublishSnapshot()
+    check(model.mode == .autonomous, "#307(poll): pollAndPublishSnapshot 立即同步到 Autonomous（实际 \(model.mode)）")
+    check(model.latestPublishedSnapshotMode == .autonomous,
+          "#307(poll): 控制快照保持 Autonomous 未被旧 mirror.mode 覆盖")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    check(model.mode == .autonomous && model.latestPublishedSnapshotMode == .autonomous,
+          "#307(poll): 异步通知排空后仍保持 Autonomous")
+
+    // 路径 2：mode.set(test) 后尚未排空 MainActor 异步通知前立即执行 refreshAIState()
+    check(callWithoutDrainingMainActor("mode.set", params: ["mode": "test"]),
+          "#307(refresh): IPC mode.set(test) 返回成功")
+    model.refreshAIState()
+    check(model.mode == .test, "#307(refresh): refreshAIState 立即同步到 Test（实际 \(model.mode)）")
+    check(model.latestPublishedSnapshotMode == .test,
+          "#307(refresh): 控制快照保持 Test 未被旧 mirror.mode 覆盖")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    check(model.mode == .test && model.latestPublishedSnapshotMode == .test,
+          "#307(refresh): 异步通知排空后仍保持 Test")
+
+    // 路径 3：AI 刚写入 mode.set(autonomous) 尚未排空前，操作员显式 setMode(.teleoperated) 立即胜出
+    check(callWithoutDrainingMainActor("mode.set", params: ["mode": "autonomous"]),
+          "#307(human-diff): IPC mode.set(autonomous) 返回成功")
+    model.setMode(.teleoperated)
+    check(model.mode == .teleoperated && model.latestPublishedSnapshotMode == .teleoperated,
+          "#307(human-diff): 人工显式 setMode(.teleoperated) 立即覆盖未消费的 AI 模式")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    check(model.mode == .teleoperated && model.latestPublishedSnapshotMode == .teleoperated,
+          "#307(human-diff): 异步通知到达后不再翻回 Autonomous")
+
+    // 路径 4：model.mode 已是 .teleoperated，AI 刚写入 mode.set(autonomous) 尚未排空前，
+    // 操作员再次显式 setMode(.teleoperated) 也必须清掉待同步 AI 模式
+    check(callWithoutDrainingMainActor("mode.set", params: ["mode": "autonomous"]),
+          "#307(human-same): IPC mode.set(autonomous) 返回成功")
+    model.setMode(.teleoperated)
+    check(model.mode == .teleoperated && model.latestPublishedSnapshotMode == .teleoperated,
+          "#307(human-same): 人工显式重选当前模式同样覆盖未消费的 AI 模式")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    check(model.mode == .teleoperated && model.latestPublishedSnapshotMode == .teleoperated,
+          "#307(human-same): 异步通知到达后保持 Teleoperated")
 }
 
 // MARK: 9. CLI 安装、卸载、健康检查与 PATH 异常隔离（含 #276 降级语义）

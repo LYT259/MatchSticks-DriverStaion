@@ -1517,11 +1517,14 @@ final class DSModel {
     }
 
     func setMode(_ m: NIMode) {
-        guard mode != m else { return }
         guard !practiceActive && !aiControlLocked else {
-            log(tr("Practice 进行中，拒绝操作员切换模式"))
+            if mode != m {
+                log(tr("Practice 进行中，拒绝操作员切换模式"))
+            }
             return
         }
+        let hadPendingAIMode = aiHost.setModeFromMainActor(m)
+        guard mode != m || hadPendingAIMode else { return }
         let wasEnabled = enabled
         if wasEnabled { setEnabled(false) }
         mode = m
@@ -1531,7 +1534,8 @@ final class DSModel {
     }
 
     private func applyPracticeMode(_ m: NIMode) {
-        guard mode != m else { return }
+        let hadPendingAIMode = aiHost.setModeFromMainActor(m)
+        guard mode != m || hadPendingAIMode else { return }
         if enabled { setEnabled(false, soundSource: .automatic) }
         mode = m
         pollAndPublishSnapshot()
@@ -2572,6 +2576,9 @@ final class DSModel {
     func refreshAIState() {
         if aiHost.currentLevel != .off {
             let preState = aiHost.currentSnapshotEnabledAndMode
+            if preState.mode != mode {
+                mode = preState.mode
+            }
             if !preState.enabled && enabled {
                 applyAIHostControlSync(enabled: false, mode: preState.mode, stopReason: preState.lastStop)
             }
