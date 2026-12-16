@@ -3,6 +3,7 @@
 // 同步偏差与迟到量是两个量，不能混：
 //   • 同步偏差只在各实例的首个对应控制包之间相减，与时间表无关。时间表整体往后挪，它不变。
 //   • 迟到量是某个实例的首个对应控制包比「统一开赛时刻 + 切点的标称偏移」晚多少，与别的实例无关。全体一起晚，同步偏差是 0。
+// 两者都以毫秒报出，但相减的时候一律是纳秒：时间表按秒给，只在 nominalOffset 里乘一次 1e9。
 import Foundation
 
 /// 一局的四个切点。标称偏移从统一开赛时刻算起。
@@ -19,14 +20,16 @@ public enum ScheduleEdge: String, CaseIterable, Sendable {
         }
     }
 
-    /// 时间表上这个切点离统一开赛时刻多少秒。
-    public func nominalOffsetSeconds(auto: Int, transition: Int, teleop: Int) -> Int {
+    /// 时间表上这个切点离统一开赛时刻多少纳秒。时长按秒给，秒换成纳秒只在这里做。
+    public func nominalOffset(auto: Int, transition: Int, teleop: Int) -> Int64 {
+        let seconds: Int
         switch self {
-        case .start: return 0
-        case .transition: return auto
-        case .teleop: return auto + transition
-        case .end: return auto + transition + teleop
+        case .start: seconds = 0
+        case .transition: seconds = auto
+        case .teleop: seconds = auto + transition
+        case .end: seconds = auto + transition + teleop
         }
+        return Int64(seconds) * 1_000_000_000
     }
 }
 
@@ -43,8 +46,11 @@ public enum SyncStatistics {
         Double(abs(Int64(bitPattern: a) - Int64(bitPattern: b))) / 1_000_000
     }
 
-    /// 首个对应控制包比「统一开赛时刻 + 标称偏移」晚多少毫秒，负数是早。
-    public static func latenessMilliseconds(packetAt: UInt64, startAt: UInt64, nominalOffsetSeconds: Int) -> Double {
-        Double(Int64(bitPattern: packetAt) - Int64(bitPattern: startAt)) / 1_000_000 - Double(nominalOffsetSeconds)
+    /// 首个对应控制包比「统一开赛时刻 + 该切点的标称偏移」晚多少毫秒，负数是早。
+    /// 时间表按秒给，秒换成纳秒只在这一步里做；三个时间先在整数里减完，最后一步才换成毫秒。
+    public static func latenessMilliseconds(packetAt: UInt64, startAt: UInt64, edge: ScheduleEdge,
+                                            auto: Int, transition: Int, teleop: Int) -> Double {
+        let offset = edge.nominalOffset(auto: auto, transition: transition, teleop: teleop)
+        return Double(Int64(bitPattern: packetAt) - Int64(bitPattern: startAt) - offset) / 1_000_000
     }
 }

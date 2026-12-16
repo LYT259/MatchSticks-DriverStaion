@@ -1076,6 +1076,7 @@ final class BenchRun: @unchecked Sendable {
                       edges[identifier]!.enabledPackets == 0, "出现了 \(edges[identifier]!.enabledPackets) 个使能包")
             }
             var spreads: [String: Any] = [:]
+            var roundLateness: [String: NSNumber] = [:]
             // 「干净局」只认标签以 clean- 开头、全员跑完的那几局。带故障的局即便权威结束原因是 completed，
             // 切点也被本机停机改写过了（例如 Auto 段被回车停下的实例，它的首个失能包不是过渡段），不能混进同步统计。
             let clean = round.label.hasPrefix("clean-") && round.completesNaturally
@@ -1093,25 +1094,30 @@ final class BenchRun: @unchecked Sendable {
                         pairSpreads["\(pair)|\(edge.rawValue)", default: []].append(SyncStatistics.differenceMilliseconds(values[i], values[j]))
                     }
                 }
-                // 相对房主权威时间表的迟到量：该切点的首个控制包 −（开赛时刻 + 切点的标称偏移）
+                // 相对房主权威时间表的迟到量：该切点的首个控制包 −（开赛时刻 + 切点的标称偏移）。
+                // 时间表按秒给，换成纳秒只在 SyncStatistics 里做一次，相减全程是纳秒。
                 if let schedule = round.schedule, round.startAt > 0 {
                     for identifier in valid {
-                        lateness["\(identifier)|\(edge.rawValue)", default: []].append(
-                            SyncStatistics.latenessMilliseconds(packetAt: edges[identifier]!.timestamp(for: edge)!, startAt: round.startAt,
-                                                                nominalOffsetSeconds: edge.nominalOffsetSeconds(auto: schedule.auto, transition: schedule.transition,
-                                                                                                                 teleop: schedule.teleop)))
+                        let late = SyncStatistics.latenessMilliseconds(packetAt: edges[identifier]!.timestamp(for: edge)!, startAt: round.startAt,
+                                                                       edge: edge, auto: schedule.auto, transition: schedule.transition, teleop: schedule.teleop)
+                        lateness["\(identifier)|\(edge.rawValue)", default: []].append(late)
+                        roundLateness["\(identifier)|\(edge.rawValue)"] = NSNumber(value: late)
                     }
                 }
             }
             entry["spreadMilliseconds"] = spreads
+            if !roundLateness.isEmpty { entry["latenessMilliseconds"] = roundLateness }
             perRound.append(entry)
         }
+        // 两类数字分开报：cleanRoundsSpreadMilliseconds / pairSpreadMilliseconds 是实例之间的同步偏差，
+        // latenessAgainstAuthoritativeTimelineMilliseconds 是各实例相对房主权威时间表的迟到量。两个量不能互相代替。
         deviations = ["perRound": perRound,
                       "cleanRoundsSpreadMilliseconds": cleanSpreads.mapValues { BenchRun.stats($0.sorted()) },
+                      "spreadNote": "实例之间的同步偏差：干净局里同一切点上各实例首个对应控制包的最大值 − 最小值，单位毫秒。只在各实例之间相减，与时间表无关",
                       "pairSpreadMilliseconds": pairSpreads.mapValues { BenchRun.stats($0.sorted()) },
-                      "pairSpreadNote": "键是「实例对|切点」，值是干净局里两台各自的首个对应控制包相差多少毫秒（取绝对值）",
+                      "pairSpreadNote": "同样是实例之间的同步偏差。键是「实例对|切点」，值是干净局里两台各自的首个对应控制包相差多少毫秒（取绝对值）",
                       "latenessAgainstAuthoritativeTimelineMilliseconds": lateness.mapValues { BenchRun.stats($0.sorted()) },
-                      "latenessNote": "键是「实例|切点」，值是干净局里该实例的首个对应控制包比「开赛时刻 + 切点标称偏移」晚多少毫秒（负数是早）",
+                      "latenessNote": "相对时间表的迟到量，与上面两项同步偏差不是一回事。键是「实例|切点」，值是干净局里该实例的首个对应控制包比「开赛时刻 + 切点标称偏移」晚多少毫秒（负数是早）；标称偏移按秒给、折成毫秒后再相减。各实例一起晚时迟到量增大而同步偏差不变",
                       "measurement": "每个切点取该实例控制环发出的首个对应控制包（Auto 使能、Transition 失能、Teleop 使能、结束失能）；时间戳在 sendto 返回后立刻取自系统单调时钟；同一台机器各进程读同一个钟（见 clock-calibration.json）；本机没有 BPF 权限，取不到单点 pcap"]
         for (event, values) in cleanSpreads.sorted(by: { $0.key < $1.key }) {
             let stats = BenchRun.stats(values.sorted())
@@ -1123,6 +1129,13 @@ final class BenchRun: @unchecked Sendable {
             let worst = values.max() ?? 0
             let inside = values.filter { $0 <= 350 }.count
             note(String(format: "%@ 切点：%d / %d 个干净局的极差不超过 350 ms，最差 %.1f ms", event, inside, values.count, worst))
+        }
+        // 迟到量对着房主的权威时间表，和上面的实例间极差是两个量：全体一起晚，极差不变而迟到量增大
+        note("以下迟到量相对房主权威时间表（开赛时刻 + 切点标称偏移），与上面的实例间极差是两个量，不能互相代替")
+        for (key, values) in lateness.sorted(by: { $0.key < $1.key }) {
+            let stats = BenchRun.stats(values.sorted())
+            note(String(format: "干净局 %@ 相对权威时间表的迟到量：%d 局，中位 %.1f ms，最大 %.1f ms",
+                        key, values.count, stats["median"]?.doubleValue ?? 0, stats["max"]?.doubleValue ?? 0))
         }
         // 停机时延：事件之后该实例控制环发出的首个失能包
         var latencies: [[String: Any]] = []

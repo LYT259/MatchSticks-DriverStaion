@@ -133,10 +133,10 @@ func roomBenchEvidenceControlRecordTests() {
 func roomBenchEvidenceSyncStatisticsTests() {
     // 时间表的标称偏移：从统一开赛时刻算起，四个切点各一段
     let edges = ScheduleEdge.allCases
-    check(edges.map { $0.nominalOffsetSeconds(auto: 4, transition: 2, teleop: 4) } == [0, 4, 6, 10],
-          "4 / 2 / 4 的时间表：四个切点的标称偏移是 0 / 4 / 6 / 10 秒")
-    check(edges.map { $0.nominalOffsetSeconds(auto: 999, transition: 999, teleop: 999) } == [0, 999, 1998, 2997],
-          "时长的上限 999 秒：标称偏移 0 / 999 / 1998 / 2997 秒")
+    check(edges.map { $0.nominalOffset(auto: 4, transition: 2, teleop: 4) } == [0, 4_000_000_000, 6_000_000_000, 10_000_000_000],
+          "4 / 2 / 4 的时间表：四个切点的标称偏移是 0 / 4 / 6 / 10 秒（换成纳秒）")
+    check(edges.map { $0.nominalOffset(auto: 999, transition: 999, teleop: 999) } == [0, 999_000_000_000, 1_998_000_000_000, 2_997_000_000_000],
+          "时长的上限 999 秒：标称偏移 0 / 999 / 1998 / 2997 秒（换成纳秒）")
 
     // 极差：最大值减最小值，毫秒；与给出顺序无关；相减不回绕
     let a = roomBenchStart
@@ -164,16 +164,16 @@ func roomBenchEvidenceSyncStatisticsTests() {
     for (index, edge) in ScheduleEdge.allCases.enumerated() {
         for identifier in ["H", "A", "B"] {
             let actual = SyncStatistics.latenessMilliseconds(packetAt: cuts[identifier]![index], startAt: start,
-                                                             nominalOffsetSeconds: edge.nominalOffsetSeconds(auto: 4, transition: 2, teleop: 4))
+                                                             edge: edge, auto: 4, transition: 2, teleop: 4)
             check(near(actual, late[identifier]![index]),
                   "\(identifier) 的 \(edge.rawValue) 切点相对权威时间表迟到 \(late[identifier]![index]) ms（得到 \(actual)）")
         }
     }
-    check(near(SyncStatistics.latenessMilliseconds(packetAt: start + 4_023_412_749, startAt: start, nominalOffsetSeconds: 4), 23.412749),
+    check(near(SyncStatistics.latenessMilliseconds(packetAt: start + 4_023_412_749, startAt: start, edge: .transition, auto: 4, transition: 2, teleop: 4), 23.412749),
           "过渡首包距开赛 4023.412749 ms 时，相对时间表的迟到量是 23.412749 ms（Issue #310 的例子）")
-    check(near(SyncStatistics.latenessMilliseconds(packetAt: start + 3_990_000_000, startAt: start, nominalOffsetSeconds: 4), -10),
+    check(near(SyncStatistics.latenessMilliseconds(packetAt: start + 3_990_000_000, startAt: start, edge: .transition, auto: 4, transition: 2, teleop: 4), -10),
           "比标称时刻早到的包，迟到量是负数")
-    check(near(SyncStatistics.latenessMilliseconds(packetAt: start, startAt: start, nominalOffsetSeconds: 0), 0), "开赛那一刻发出的 Auto 使能包迟到 0 ms")
+    check(near(SyncStatistics.latenessMilliseconds(packetAt: start, startAt: start, edge: .start, auto: 4, transition: 2, teleop: 4), 0), "开赛那一刻发出的 Auto 使能包迟到 0 ms")
 
     // 同步偏差：只在各实例之间相减，与时间表无关。两两差值按切点列出（H–A、A–B、B–H）
     let pairs: [[Double]] = [[20.178917, 7.788541, 19.668250, 0.039958], [21.112208, 39.421625, 1.398416, 0.107],
@@ -195,7 +195,7 @@ func roomBenchEvidenceSyncStatisticsTests() {
     let shifted = ["H", "A", "B"].map { cuts[$0]![1] + 2 * roomBenchSecond }
     check(near(SyncStatistics.spreadMilliseconds(shifted), 39.421625), "三台一起晚 2 秒：极差仍是 39.421625 ms")
     for identifier in ["H", "A", "B"] {
-        let actual = SyncStatistics.latenessMilliseconds(packetAt: cuts[identifier]![1] + 2 * roomBenchSecond, startAt: start, nominalOffsetSeconds: 4)
+        let actual = SyncStatistics.latenessMilliseconds(packetAt: cuts[identifier]![1] + 2 * roomBenchSecond, startAt: start, edge: .transition, auto: 4, transition: 2, teleop: 4)
         check(near(actual, late[identifier]![1] + 2000), "三台一起晚 2 秒：\(identifier) 的过渡迟到量多出 2000 ms（得到 \(actual)）")
     }
     // 换一份时间表、同一批包：迟到量跟着标称偏移变，同步偏差一个数都不动
@@ -203,7 +203,7 @@ func roomBenchEvidenceSyncStatisticsTests() {
         let values = ["H", "A", "B"].map { cuts[$0]![index] }
         check(near(SyncStatistics.spreadMilliseconds(values), spread[index]), "时间表改成 9 / 3 / 7 不影响 \(edge.rawValue) 切点的极差")
     }
-    check(near(SyncStatistics.latenessMilliseconds(packetAt: cuts["H"]![1], startAt: start, nominalOffsetSeconds: ScheduleEdge.transition.nominalOffsetSeconds(auto: 9, transition: 3, teleop: 7)), -4962.100874),
+    check(near(SyncStatistics.latenessMilliseconds(packetAt: cuts["H"]![1], startAt: start, edge: .transition, auto: 9, transition: 3, teleop: 7), -4962.100874),
           "时间表改成 9 / 3 / 7：房主的过渡首包比标称时刻早 4962.100874 ms")
 }
 
