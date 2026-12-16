@@ -14,8 +14,14 @@ import Musl
 //
 // CloseOnce 原先在锁内置 released 并 broadcast，close(2) 在解锁之后才由另一条线程执行。stop() 的调用方被叫醒就返回，
 // 所以 stop() 返回（以及 isReleased 变真）都可能早于 close 的系统调用：固定端口上停了立刻重启，偶尔 EADDRINUSE。
-// 这里用真服务器反复「起、停、立刻往同一个监听地址上绑」，核对调用方看得到的那一面；三个阶段本身由下面的
+// 这里用真服务器反复「起、停、立刻探、在同一个口上再起」，核对调用方看得到的那一面；三个阶段本身由下面的
 // nt4CloseOnceReleaseTests 钉住。只用系统分配的回环端口，不碰任何固定端口。
+//
+// 什么算失败，按归属来。权威的一项是描述符：stop() 一返回，本服务器这轮用过的监听描述符和接入的连接都得已经关掉
+// （fcntl 跟住编号，只认本进程的套接字，进程外的事影响不到它）。往同一个口上重绑、在同一个口上重启也试，这是调用方
+// 实际会做的事；但端口号是系统分的，同一台机器上别的进程的套接字可能恰好拿到同一个号。绑不上、起不来的时候先查
+// 本进程在这个口上还挂没挂套接字：挂了才是没放干净；一个都没有就是别人的，只记一笔，不算失败。
+// Windows 上没有 fcntl，也没有描述符表可查：描述符那一项不量，重绑照原样判（那边的 runner 上没有别的进程在抢号）。
 
 /// 往这个回环地址上绑一个新套接字，绑上就关掉。reuse 决定设不设地址复用。返回 nil 表示绑上了，否则是 errno
 private func nt4BindProbe(port: UInt16, reuse: Bool) -> Int32? {
@@ -41,19 +47,64 @@ private func nt4StartAndWait(_ server: NT4Server) -> UInt16? {
     return nil
 }
 
+/// 在这个口上再起一台：起不来隔 10 毫秒再试一次，最多两次。刚让出来的号可能被别的进程拿去用一下
+private func nt4StartWithRetry(_ server: NT4Server) -> UInt16? {
+    if let port = nt4StartAndWait(server) { return port }
+    Thread.sleep(forTimeInterval: 0.01)
+    return nt4StartAndWait(server)
+}
+
+#if !os(Windows)
+/// 本服务器的一个描述符关之前的样子。关掉之后编号随时会分给别人，所以之后只按样子认，不按编号认
+private struct NT4OwnedDescriptor {
+    let fd: Int32
+    let localPort: UInt16
+    let peerPort: UInt16?
+
+    /// 只收本地地址落在监听口上的：监听，和服务器接入的连接
+    init?(_ fd: Int32, listenerPort: UInt16) {
+        guard let local = SocketCompat.localAddress(fd), SocketCompat.port(of: local) == listenerPort else { return nil }
+        self.fd = fd
+        localPort = listenerPort
+        peerPort = SocketCompat.peerAddress(fd).map { SocketCompat.port(of: $0) }
+    }
+
+    /// 这个编号上挂的还是它
+    var isStillOpen: Bool {
+        guard fcntl(fd, F_GETFD) >= 0, let local = SocketCompat.localAddress(fd),
+              SocketCompat.port(of: local) == localPort else { return false }
+        return SocketCompat.peerAddress(fd).map { SocketCompat.port(of: $0) } == peerPort
+    }
+}
+
+/// 本进程里占着这个口的套接字：本地地址落在这个口上的，也就是监听和服务器接入的连接。
+/// 测试手里的客户端对端才是这个口，不算
+private func nt4SocketsHolding(port: UInt16) -> [Int] {
+    nt4OpenSocketDescriptors().filter { descriptor in
+        SocketCompat.localAddress(Int32(descriptor)).map { SocketCompat.port(of: $0) == port } ?? false
+    }.sorted()
+}
+#endif
+
 /// 一轮里量到的数
 private struct NT4StopReleaseSample {
     /// 这一轮开头在同一个口上起的监听有没有起来。从第 2 轮起，它就是「上一轮 stop() 之后立刻重启」的结果
     var started = false
     var stopSeconds: TimeInterval = 0
-    /// stop() 返回那一刻监听描述符还开着。Windows 上没有 fcntl，量不到，恒为 false
-    var listenerOpenAtReturn = false
-    /// stop() 一返回就往同一个地址上绑的结果；nil 表示当场绑上。没连过客户端的不带地址复用，连过的带（见下）
-    var immediateBindError: Int32?
-    /// 监听描述符没当场关掉时，从 stop() 返回到真正关掉等了多久
+    /// stop() 返回那一刻，本轮的监听描述符和服务器接入的连接还开着几个。Windows 上量不到，恒为 0
+    var openAtReturn = 0
+    /// 没当场关掉的那些，从 stop() 返回到真正关掉等了多久
     var releaseDelay: TimeInterval = 0
-    /// 停了之后在同一个口上立刻再起一台，新监听者起没起来、收不收连接
-    var restarted = false
+    /// stop() 一返回就往同一个地址上绑的结果；nil 表示当场绑上
+    var immediateBindError: Int32?
+    /// 绑不上的时候，本进程自己的监听或接入套接字还挂在这个口上
+    var blockedByOwnSocket = false
+    /// 停了之后在同一个口上立刻再起一台：起来并收连接了吗。nil 是这一轮算不了数，见 foreignHeldOut
+    var restarted: Bool?
+    /// 重绑或重启撞上了别的进程恰好拿到同一个号。只记一笔
+    var foreignHolder = false
+    /// 口此刻在别的进程手里，这一轮起不到、判不了：不计入任何一项
+    var foreignHeldOut = false
 }
 
 /// 一轮：起监听（port 为 0 时由系统分配，之后就用这个口）、停、立刻探、在同一个口上再起。
@@ -61,8 +112,12 @@ private struct NT4StopReleaseSample {
 private func nt4StopReleaseRound(port: UInt16, withClient: Bool) -> (sample: NT4StopReleaseSample, port: UInt16) {
     var sample = NT4StopReleaseSample()
     let server = NT4Server(port: port)
-    guard let port = nt4StartAndWait(server) else {
+    guard let port = nt4StartWithRetry(server) else {
         server.stop()
+        #if !os(Windows)
+        // 起不来：本进程里有套接字占着这个口才是没放干净，否则是别的进程拿着这个号。系统分口的那一轮不存在这回事
+        if port != 0 { sample.foreignHeldOut = nt4SocketsHolding(port: port).isEmpty }
+        #endif
         return (sample, port)
     }
     sample.started = true
@@ -71,61 +126,73 @@ private func nt4StopReleaseRound(port: UInt16, withClient: Bool) -> (sample: NT4
     defer { if client >= 0 { SocketCompat.closeSocket(client) } }
 
     #if !os(Windows)
-    // 监听描述符的编号：本地端口是监听口、没有对端的那个。趁服务器还在跑先找好，stop() 之后一次系统调用都不多花
-    let listener = nt4OpenSocketDescriptors().first { descriptor in
-        guard let local = SocketCompat.localAddress(Int32(descriptor)) else { return false }
-        return SocketCompat.port(of: local) == port && SocketCompat.peerAddress(Int32(descriptor)) == nil
-    }
-    /// 这个编号上挂的还是本口的监听者。描述符关掉之后编号随时会分给别人，所以不按编号认，按样子认
-    func stillListening() -> Bool {
-        guard let listener, fcntl(Int32(listener), F_GETFD) >= 0,
-              let local = SocketCompat.localAddress(Int32(listener)) else { return false }
-        return SocketCompat.port(of: local) == port && SocketCompat.peerAddress(Int32(listener)) == nil
-    }
+    // 本服务器这轮的描述符：监听，和接入那条客户端连接的。趁服务器还在跑先认好，stop() 之后每一次探测都只是一次系统调用
+    let owned = nt4OpenSocketDescriptors().compactMap { NT4OwnedDescriptor(Int32($0), listenerPort: port) }
     #endif
 
     let stopBegan = Date()
     server.stop()
     sample.stopSeconds = Date().timeIntervalSince(stopBegan)
 
-    // 紧跟着 stop() 的两个探测：先看描述符（一次系统调用，最紧），再试绑。
-    // 连过客户端的口上，上一条连接在系统里还留着记录，不带地址复用本来就绑不上；服务器自己重启是带复用的
-    #if !os(Windows)
-    sample.listenerOpenAtReturn = stillListening()
+    // 先看描述符（每次探测只是一次系统调用，最紧），再试绑。
+    // 没连过客户端的不带地址复用；连过客户端的口上，上一条连接在系统里还留着记录，不带复用本来就绑不上，
+    // 服务器自己重启是带复用的
+    #if os(Windows)
+    sample.immediateBindError = withClient ? nil : nt4BindProbe(port: port, reuse: false)
+    #else
+    var left = owned.filter(\.isStillOpen)
+    sample.openAtReturn = left.count
+    let ownAtReturn = !left.isEmpty
     sample.immediateBindError = nt4BindProbe(port: port, reuse: withClient)
-    // 没当场放开的轮：量它到底多久才放开，窗口有多宽。最多等 2 秒
-    if sample.listenerOpenAtReturn || sample.immediateBindError == SocketCompat.eaddrinuse {
+    // 自己的描述符没当场放开的：量它到底多久才放开，窗口有多宽。最多等 2 秒
+    if ownAtReturn {
         let waitBegan = Date()
         while Date() < waitBegan.addingTimeInterval(2) {
-            if !stillListening() && nt4BindProbe(port: port, reuse: withClient) == nil { break }
+            left = owned.filter(\.isStillOpen)
+            if left.isEmpty { break }
             usleep(200)
         }
         sample.releaseDelay = Date().timeIntervalSince(waitBegan)
     }
-    #else
-    sample.immediateBindError = withClient ? nil : nt4BindProbe(port: port, reuse: false)
+    // 绑不上是谁挡的：返回那一刻本服务器的描述符还开着，或者此刻本进程在这个口上还挂着监听或接入的连接，就是自己没放干净；
+    // 两者都没有，就是别的进程的套接字恰好拿到了同一个号
+    if sample.immediateBindError == SocketCompat.eaddrinuse {
+        sample.blockedByOwnSocket = ownAtReturn || !nt4SocketsHolding(port: port).isEmpty
+        sample.foreignHolder = !sample.blockedByOwnSocket
+    }
     #endif
 
     // 在同一个口上立刻再起一台：新监听者要起来，也要收连接
     let restarted = NT4Server(port: port)
-    sample.restarted = nt4StartAndWait(restarted) == port
-    if sample.restarted {
+    var up = nt4StartWithRetry(restarted) == port
+    if up {
         let newcomer = nt4TestConnect("127.0.0.1", port: port)
-        sample.restarted = newcomer >= 0
+        up = newcomer >= 0
         if newcomer >= 0 { SocketCompat.closeSocket(newcomer) }
     }
     restarted.stop()
+    sample.restarted = up
+    #if !os(Windows)
+    if !up {
+        // 两次都没起来：本进程里有套接字占着这个口才是失败，否则是别的进程拿着这个号，这一轮不算数
+        if nt4SocketsHolding(port: port).isEmpty {
+            sample.restarted = nil
+            sample.foreignHolder = true
+            sample.foreignHeldOut = true
+        }
+    }
+    #endif
     return (sample, port)
 }
 
-/// 一条线程：先让系统分一个口，之后每轮都停在同一个口上、立刻探、再起
+/// 一条线程：先让系统分一个口，之后每轮都停在同一个口上、立刻探、再起。口被别的进程拿走了就换一个
 private func nt4StopReleaseRounds(count: Int, withClient: Bool) -> [NT4StopReleaseSample] {
     var samples: [NT4StopReleaseSample] = []
     var port: UInt16 = 0
     for _ in 0..<count {
         let round = nt4StopReleaseRound(port: port, withClient: withClient)
         samples.append(round.sample)
-        if round.sample.started { port = round.port }
+        port = round.sample.started ? round.port : 0
     }
     return samples
 }
@@ -152,58 +219,86 @@ private func nt4RunStopReleaseRounds(threads: Int, roundsPerThread: Int, withCli
     return collector.all
 }
 
+/// 把一组轮次的数归一下：算得了的有几轮，哪几种现象各出现在几轮，窗口最长多宽。顺带打印一行，工程日志要引用
+private func nt4StopReleaseReport(_ samples: [NT4StopReleaseSample], label: String) -> NT4StopReleaseReport {
+    let judged = samples.filter { !$0.foreignHeldOut }
+    let report = NT4StopReleaseReport(
+        judged: judged.count,
+        restartFailures: judged.filter { !$0.started || $0.restarted != true }.count,
+        openAtReturn: judged.filter { $0.openAtReturn > 0 }.count,
+        descriptorsLeftOpen: judged.reduce(0) { $0 + $1.openAtReturn },
+        longestRelease: judged.map(\.releaseDelay).max() ?? 0,
+        slowestStop: samples.map(\.stopSeconds).max() ?? 0,
+        bindRefused: judged.filter { $0.immediateBindError == SocketCompat.eaddrinuse }.count,
+        blockedByOwnSocket: judged.filter(\.blockedByOwnSocket).count,
+        bindFailed: judged.compactMap { sample -> Int32? in
+            guard let error = sample.immediateBindError, error != SocketCompat.eaddrinuse else { return nil }
+            return error
+        },
+        foreignHolder: samples.filter(\.foreignHolder).count,
+        foreignHeldOut: samples.filter(\.foreignHeldOut).count)
+    print("  #288 端口释放：\(label)\(samples.count) 轮（判不了 \(report.foreignHeldOut) 轮），停了之后同一个口上没再起来 \(report.restartFailures) 轮，"
+        + "返回时本服务器的描述符还开着 \(report.openAtReturn) 轮（共 \(report.descriptorsLeftOpen) 个，最长又等了 \(String(format: "%.2f", report.longestRelease * 1000)) ms），"
+        + "当场重绑 EADDRINUSE \(report.bindRefused) 轮（本进程的套接字挡的 \(report.blockedByOwnSocket) 轮），"
+        + "撞上别的进程拿到同一个号 \(report.foreignHolder) 轮，stop() 最慢 \(String(format: "%.0f", report.slowestStop * 1000)) ms")
+    return report
+}
+
+private struct NT4StopReleaseReport {
+    /// 判得了的轮数：口被别的进程拿着的轮不算
+    let judged: Int
+    /// 每一轮开头那台（上一轮停了之后立刻再起的）没起来，或者停了之后立刻再起的那台没起来、不收连接
+    let restartFailures: Int
+    let openAtReturn: Int
+    let descriptorsLeftOpen: Int
+    let longestRelease: TimeInterval
+    let slowestStop: TimeInterval
+    let bindRefused: Int
+    let blockedByOwnSocket: Int
+    let bindFailed: [Int32]
+    let foreignHolder: Int
+    let foreignHeldOut: Int
+}
+
 func nt4StopReleasesListenerTests() {
     // 8 条线程各守一个口。每轮有两次 stop()（本轮的，和停了之后立刻再起的那台），macOS 上各要等监听线程
-    // 200 毫秒的读等待超时，顺序跑一轮约 0.4 秒；并行跑这一组 3 秒出头。
-    // Windows 上量不到的两项不列：描述符还在不在（没有 fcntl），带地址复用能不能绑上（Windows 的地址复用盖得过别人的监听者）
+    // 200 毫秒的读等待超时，顺序跑一轮约 0.4 秒；并行跑这一组 3 秒出头
     let threads = 8
     let roundsPerThread = 4
     let clientRounds = 3
 
-    // 没连过客户端的监听口：stop() 一返回，描述符已关，同一个地址不带地址复用当场能再绑上，同一个口上立刻能再起
+    // 没连过客户端的监听口
     let bare = nt4RunStopReleaseRounds(threads: threads, roundsPerThread: roundsPerThread, withClient: false)
     let report = nt4StopReleaseReport(bare, label: "没连过客户端的")
     check(bare.count == threads * roundsPerThread,
           "NT4 stop() 端口释放：没连过客户端的 \(threads * roundsPerThread) 轮全部跑完（跑了 \(bare.count) 轮）")
-    check(report.restartFailures.isEmpty,
-          "NT4 stop() 端口释放：没连过客户端的口，每停一次同一个口上立刻都能再起（\(bare.count) 轮里 \(report.restartFailures.count) 轮没起来）")
+    check(report.judged > 0, "NT4 stop() 端口释放：没连过客户端的口至少有一轮判得了（\(report.judged) 轮）")
+    check(report.restartFailures == 0,
+          "NT4 stop() 端口释放：没连过客户端的口，每停一次同一个口上立刻都能再起、新监听者都收连接（\(report.judged) 轮里 \(report.restartFailures) 轮没有）")
     #if !os(Windows)
-    check(report.openAtReturn.isEmpty,
-          "NT4 stop() 端口释放：没连过客户端的每一轮，stop() 返回那一刻监听描述符都已经关掉（\(bare.count) 轮里 \(report.openAtReturn.count) 轮还开着，最长又等了 \(report.longestRelease) ms）")
+    check(report.openAtReturn == 0,
+          "NT4 stop() 端口释放：没连过客户端的每一轮，stop() 返回那一刻监听描述符都已经关掉（\(report.judged) 轮里 \(report.openAtReturn) 轮还开着，最长又等了 \(String(format: "%.2f", report.longestRelease * 1000)) ms）")
+    check(report.blockedByOwnSocket == 0 && report.bindFailed.isEmpty,
+          "NT4 stop() 端口释放：没连过客户端的每一轮，stop() 一返回同一个监听地址不带地址复用当场能再绑上（\(report.judged) 轮里被本进程的套接字挡住 \(report.blockedByOwnSocket) 轮\(report.bindFailed.isEmpty ? "" : "，\(report.bindFailed.count) 轮别的错误 \(report.bindFailed)")）")
+    #else
+    check(report.bindRefused == 0 && report.bindFailed.isEmpty,
+          "NT4 stop() 端口释放：没连过客户端的每一轮，stop() 一返回同一个监听地址不带地址复用当场能再绑上（\(report.judged) 轮里 \(report.bindRefused) 轮 EADDRINUSE\(report.bindFailed.isEmpty ? "" : "，\(report.bindFailed.count) 轮别的错误 \(report.bindFailed)")）")
     #endif
-    check(report.bindRefused.isEmpty && report.bindFailed.isEmpty,
-          "NT4 stop() 端口释放：没连过客户端的每一轮，stop() 一返回同一个监听地址不带地址复用当场能再绑上（\(bare.count) 轮里 \(report.bindRefused.count) 轮 EADDRINUSE\(report.bindFailed.isEmpty ? "" : "，\(report.bindFailed.count) 轮别的错误 \(report.bindFailed)")）")
 
     // 连过客户端的口：停了之后在同一个口上再起一台，这是固定端口的调用方真实的写法
     let connected = nt4RunStopReleaseRounds(threads: threads, roundsPerThread: clientRounds, withClient: true)
     let again = nt4StopReleaseReport(connected, label: "连过客户端的")
     check(connected.count == threads * clientRounds,
           "NT4 stop() 端口释放：连过客户端的 \(threads * clientRounds) 轮全部跑完（跑了 \(connected.count) 轮）")
-    check(again.restartFailures.isEmpty,
-          "NT4 stop() 端口释放：连过客户端的口，每停一次同一个口上立刻都能再起、新监听者都收连接（\(connected.count) 轮里 \(again.restartFailures.count) 轮没有）")
+    check(again.judged > 0, "NT4 stop() 端口释放：连过客户端的口至少有一轮判得了（\(again.judged) 轮）")
+    check(again.restartFailures == 0,
+          "NT4 stop() 端口释放：连过客户端的口，每停一次同一个口上立刻都能再起、新监听者都收连接（\(again.judged) 轮里 \(again.restartFailures) 轮没有）")
     #if !os(Windows)
-    check(again.openAtReturn.isEmpty,
-          "NT4 stop() 端口释放：连过客户端的每一轮，stop() 返回那一刻监听描述符也已经关掉（\(connected.count) 轮里 \(again.openAtReturn.count) 轮还开着）")
-    check(again.bindRefused.isEmpty && again.bindFailed.isEmpty,
-          "NT4 stop() 端口释放：连过客户端的每一轮，stop() 一返回同一个监听地址带地址复用当场能再绑上（\(connected.count) 轮里 \(again.bindRefused.count) 轮 EADDRINUSE\(again.bindFailed.isEmpty ? "" : "，\(again.bindFailed.count) 轮别的错误 \(again.bindFailed)")）")
+    check(again.openAtReturn == 0,
+          "NT4 stop() 端口释放：连过客户端的每一轮，stop() 返回那一刻监听描述符和服务器接入的连接都已经关掉（\(again.judged) 轮里 \(again.openAtReturn) 轮还开着，共 \(again.descriptorsLeftOpen) 个）")
+    check(again.blockedByOwnSocket == 0 && again.bindFailed.isEmpty,
+          "NT4 stop() 端口释放：连过客户端的每一轮，stop() 一返回同一个监听地址带地址复用当场能再绑上（\(again.judged) 轮里被本进程的套接字挡住 \(again.blockedByOwnSocket) 轮\(again.bindFailed.isEmpty ? "" : "，\(again.bindFailed.count) 轮别的错误 \(again.bindFailed)")）")
     #endif
-}
-
-/// 把一组轮次的数归一下：哪几种现象各出现了几轮，窗口最长多宽。顺带打印一行，工程日志要引用
-private func nt4StopReleaseReport(_ samples: [NT4StopReleaseSample], label: String) -> (
-        restartFailures: [Int], openAtReturn: [Int], bindRefused: [Int], bindFailed: [Int32], longestRelease: String) {
-    // 每一轮开头那台是「上一轮停了之后立刻再起」的那台（各线程的第 1 轮由系统分口，起不来另有原因，一样算失败）
-    let restartFailures = samples.indices.filter { !samples[$0].started || !samples[$0].restarted }
-    let openAtReturn = samples.indices.filter { samples[$0].listenerOpenAtReturn }
-    let bindRefused = samples.indices.filter { samples[$0].immediateBindError == SocketCompat.eaddrinuse }
-    let bindFailed: [Int32] = samples.compactMap { sample in
-        guard let error = sample.immediateBindError, error != SocketCompat.eaddrinuse else { return nil }
-        return error
-    }
-    let longestRelease = (openAtReturn.map { samples[$0].releaseDelay }.max() ?? 0) * 1000
-    let slowestStop = (samples.map(\.stopSeconds).max() ?? 0) * 1000
-    print("  #288 端口释放：\(label)\(samples.count) 轮，停了之后同一个口上没再起来 \(restartFailures.count) 轮，返回时描述符还开着 \(openAtReturn.count) 轮，当场重绑 EADDRINUSE \(bindRefused.count) 轮，最长放开等待 \(String(format: "%.2f", longestRelease)) ms，stop() 最慢 \(String(format: "%.0f", slowestStop)) ms")
-    return (restartFailures, openAtReturn, bindRefused, bindFailed, String(format: "%.2f", longestRelease))
 }
 
 // MARK: CloseOnce：开始关闭、认领 close、实际交还
