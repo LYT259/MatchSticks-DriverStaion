@@ -540,6 +540,8 @@ runAIPhase3HostBridgeTests()
 runAIIssue208Tests()
 runAIIssue209Tests()
 runAIIssue271Tests()
+// #282：上一轮控制环的迟到事件不改写停止之后或新一轮的状态（冒充回调，只有调试构建里有这道测试缝）
+runAIIssue282Tests()
 #endif
 // #268：仿真机器人起停的生命周期（顺序、并发、停在启动途中）
 runAIIssue268Tests()

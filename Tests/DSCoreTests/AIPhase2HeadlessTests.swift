@@ -1452,7 +1452,6 @@ func aiP2SimStopStatusTests() {
     }
     let armed = aiP2Call(alice, "enable", aiP2Params(["duration": .double(10)]))["status"]
     let keeper = AIP2Keeper(client: alice, leaseID: armed["lease"]["id"].intValue ?? 0)
-    defer { keeper.stop() }
     let live = aiP2Wait {
         let robot = aiP2Snapshot(bob)["robot"]
         return robot["connected"].boolValue == true && robot["enabledReported"].boolValue == true
@@ -1479,6 +1478,10 @@ func aiP2SimStopStatusTests() {
               + "lease \(rightAfter["lease"]), lastEnd \(rightAfter["lastEnd"]))")
     check(aiP2Wait { keeper.lastRefusal != nil } && keeper.lastRefusal?.code == .notConnected,
           "#282: the enabling session's next renewal is refused (\(String(describing: keeper.lastRefusal)))")
+    // 续约线程到这里就没用了，而且不能再占着这个会话：同一个会话上不做并发请求，
+    // 被拒的续约攒够了还会把熔断器打开，后面的用例就被自己人拒了
+    keeper.stop()
+    Thread.sleep(forTimeInterval: 0.1)
 
     // 半秒之后：status 与 watch 读到的都还是「没有机器人」
     Thread.sleep(forTimeInterval: 0.5)
@@ -1546,8 +1549,9 @@ func aiP2SimStopStatusTests() {
                                                   "ntPort": .int(Int64(bound.ntPort))]))
     let attachedArmed = aiP2Call(alice, "enable", aiP2Params(["duration": .double(10)]))["status"]
     let attachedKeeper = AIP2Keeper(client: alice, leaseID: attachedArmed["lease"]["id"].intValue ?? 0)
-    defer { attachedKeeper.stop() }
     let attachedLive = aiP2Wait { aiP2Snapshot(bob)["robot"]["enabledReported"].boolValue == true }
+    attachedKeeper.stop()
+    Thread.sleep(forTimeInterval: 0.1)
     _ = aiP2Call(bob, "sim.stop")
     let afterAttached = aiP2Snapshot(bob)
     check(attachedLive && afterAttached["robot"] == aiP2NoRobot && standalone.isRunning,
