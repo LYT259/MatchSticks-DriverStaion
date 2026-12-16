@@ -540,6 +540,8 @@ runAIPhase3HostBridgeTests()
 runAIIssue208Tests()
 runAIIssue209Tests()
 runAIIssue271Tests()
+// #287：run-step 收尾前被抢占的拍要补做（注入时钟，只在调试构建里能注入）
+runAIIssue287Tests()
 #endif
 // #268：仿真机器人起停的生命周期（顺序、并发、停在启动途中）
 runAIIssue268Tests()
