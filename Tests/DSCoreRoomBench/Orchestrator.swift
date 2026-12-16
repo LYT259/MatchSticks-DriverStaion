@@ -531,11 +531,16 @@ final class BenchRun: @unchecked Sendable {
             rounds.append(round)
         }
         guard !rounds.isEmpty else { throw BenchProcessError.failed("rounds.jsonl 里没有可用的局次：\(evidence)") }
-        // 各实例历次进程的证据目录：cleanup.json 里记着；更早的证据没有这一项时按命名规则（A、A-2、A-3…）找。
+        // 各实例历次进程的证据目录：cleanup.json 里记着，但那是当时的绝对路径。证据目录会被搬走或复制，
+        // 所以只取目录名、相对这份证据的根来找（找不到的目录不列）；更早的证据没有这一项时按命名规则（A、A-2、A-3…）找。
         var recorded: [String: [String]] = [:]
         if let cleanupText = try? String(contentsOfFile: evidence + "/cleanup.json", encoding: .utf8),
            let cleanup = benchParse(cleanupText), let directories = cleanup["launchDirectories"] as? [String: [String]] {
-            recorded = directories
+            for (identifier, paths) in directories {
+                recorded[identifier] = paths.map { ($0 as NSString).lastPathComponent }.filter {
+                    FileManager.default.fileExists(atPath: evidence + "/" + $0 + "/control.jsonl")
+                }.map { evidence + "/" + $0 }
+            }
         }
         for identifier in ["H", "A", "B", "C"] {
             var directories = recorded[identifier] ?? []
