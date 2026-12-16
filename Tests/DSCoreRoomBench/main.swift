@@ -6,7 +6,8 @@
 //   clockrecv  时钟标定用的回环 UDP 接收端（由 run 拉起）
 //
 // 入口脚本是 scripts/room-bench.sh。本目标不进 scripts/test-*.sh 的全量清单，不随应用打包，
-// 也不向前端或 C ABI 暴露任何入口。
+// 也不向前端或 C ABI 暴露任何入口。事后读证据、下判定的那段代码在 DSCoreRoomBenchEvidence 里，
+// 回归测试 DSCoreTests 用的是同一份。
 import Foundation
 
 var arguments = Array(CommandLine.arguments.dropFirst())
@@ -28,11 +29,16 @@ case "", "help", "-h", "--help":
 
     用法：
       DSCoreRoomBench run --out <证据目录> --sim <MatchSticksDriverStaionSim> [--sha <待验 SHA>] [--port-base <端口>] [--clean-rounds <局数>]
+                          [--negative-control <故障名>]
       DSCoreRoomBench reanalyze --evidence <已有证据目录> --out <结果目录>
       DSCoreRoomBench instance --config <实例配置 JSON>
       DSCoreRoomBench clockrecv --port <UDP 端口>
 
     reanalyze 不起任何进程，只读已有证据目录里的控制包记录重算同步统计与停机时延，结果写进另一个目录。
+
+    --negative-control 往指定实例的证据记录里故意做手脚（可用：forged-enable、corrupt-line、missing-timestamp、
+    undecodable、stop-recording、forged-enable-spectator、undecodable-spectator、stop-recording-after-stop），
+    用来证明零使能断言读的是这份记录、而且能被弄失败。那一轮的结论不能当联测结果用。
 
     通常经 scripts/room-bench.sh 调用。
     """)

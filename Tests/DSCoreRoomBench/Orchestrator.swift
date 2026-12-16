@@ -19,15 +19,20 @@ func benchRunMain(_ arguments: [String]) -> Never {
         case "--sha": options.sha = iterator.next() ?? ""
         case "--port-base": options.portBase = UInt16(iterator.next() ?? "") ?? options.portBase
         case "--clean-rounds": options.cleanRounds = max(1, Int(iterator.next() ?? "") ?? options.cleanRounds)
+        case "--negative-control": options.negativeControl = iterator.next() ?? ""
         default: break
         }
     }
     guard !options.out.isEmpty, !options.sim.isEmpty else {
-        FileHandle.standardError.write(Data("run: 需要 --out <证据目录> 与 --sim <MatchSticksDriverStaionSim 路径>（可选 --sha、--port-base、--clean-rounds）\n".utf8))
+        FileHandle.standardError.write(Data("run: 需要 --out <证据目录> 与 --sim <MatchSticksDriverStaionSim 路径>（可选 --sha、--port-base、--clean-rounds、--negative-control）\n".utf8))
         exit(2)
     }
     guard FileManager.default.isExecutableFile(atPath: options.sim) else {
         FileHandle.standardError.write(Data("run: 模拟器不可执行：\(options.sim)\n".utf8))
+        exit(2)
+    }
+    if !options.negativeControl.isEmpty, BenchRun.negativeControls[options.negativeControl] == nil {
+        FileHandle.standardError.write(Data("run: 不认识的负对照「\(options.negativeControl)」，可用：\(BenchRun.negativeControls.keys.sorted().joined(separator: "、"))\n".utf8))
         exit(2)
     }
     options.selfPath = CommandLine.arguments[0]
@@ -319,6 +324,8 @@ final class BenchRun: @unchecked Sendable {
         var cleanRounds = 3
         /// reanalyze：被重算的证据目录。正常联测是空的。
         var reanalysisOf = ""
+        /// 负对照：往指定实例的证据记录里做手脚的故障名（见 BenchRun.negativeControls）。正常联测是空的。
+        var negativeControl = ""
     }
 
     /// 一局的记录：谁参赛、什么时候开的赛、时间表、预期怎么收场。
@@ -369,6 +376,8 @@ final class BenchRun: @unchecked Sendable {
     }
 
     var latencyMoments: [LatencyMoment] = []
+    /// 这一轮做过的负对照（故障名@局/实例）；正常联测是空的。
+    var negativeControlsApplied: [String] = []
     var pings: [String: [[String: UInt64]]] = [:]
     var udpProbe: [(sent: UInt64, received: UInt64, echoed: UInt64)] = []
     var calibration: [String: Any] = [:]
@@ -503,6 +512,44 @@ final class BenchRun: @unchecked Sendable {
     func instance(_ identifier: String) -> InstanceHandle {
         guard let handle = instances[identifier] else { fatalError("没有实例 \(identifier)") }
         return handle
+    }
+
+    // MARK: 负对照
+
+    /// 负对照能往证据记录里做手脚的几种故障，以及各在哪一局、哪个实例上做。只在 run 带 --negative-control 时生效。
+    /// 它证明的是断言本身：读的确实是这份记录，而且能被弄失败。一轮只做一种，做过的记进汇总。
+    /// 三条断言路径各有「加料」（追加一个使能包）与「抽走证据」（坏行、缺时间戳、判读不了、记录中断）两类手脚。
+    static let negativeControls: [String: (label: String, instance: String, what: String)] = [
+        "forged-enable": (label: "race-teleop", instance: "A", what: "追加一个带使能位的控制包记录"),
+        "corrupt-line": (label: "race-teleop", instance: "A", what: "追加一行被截断的记录"),
+        "missing-timestamp": (label: "race-teleop", instance: "A", what: "之后的控制包记录不写时间戳"),
+        "undecodable": (label: "race-teleop", instance: "A", what: "之后的控制包记录不带使能位与模式"),
+        "stop-recording": (label: "race-teleop", instance: "A", what: "之后不再写控制包记录"),
+        "forged-enable-spectator": (label: "clean-1", instance: "C", what: "给没参赛的实例追加一个带使能位的控制包记录"),
+        "undecodable-spectator": (label: "clean-1", instance: "C", what: "没参赛的实例之后的控制包记录不带使能位与模式"),
+        "stop-recording-after-stop": (label: "local-stop", instance: "A", what: "被回车停下的实例之后不再写控制包记录"),
+    ]
+
+    /// 是不是持续型的故障（之后每个控制包记录都受影响，要到下一局开局才撤）。
+    static func negativeControlPersists(_ fault: String) -> Bool {
+        ["missing-timestamp", "undecodable", "stop-recording"].contains { fault.hasPrefix($0) }
+    }
+
+    /// 到了目标局的目标实例，就往它的证据记录里做手脚。别的局、别的实例上一声不响地什么也不做。
+    func negativeControl(_ label: String, _ identifier: String) {
+        let fault = options.negativeControl
+        guard !fault.isEmpty, let target = BenchRun.negativeControls[fault], target.label == label, target.instance == identifier else { return }
+        let reply = instance(identifier).call(["cmd": "evidenceFault", "fault": fault])
+        negativeControlsApplied.append("\(fault)@\(label)/\(identifier)")
+        note("负对照：往 \(identifier) 的控制包记录里做了手脚（\(fault)：\(target.what)）。预期针对它的零使能断言失败；"
+             + "这一轮的结论不能当联测结果用")
+        check("负对照", "实例 \(identifier) 接受了证据故障注入命令", (reply?["ok"] as? Bool) == true, "\(reply?["result"] ?? "没有回复")")
+    }
+
+    /// 撤掉持续型的负对照故障。每局开局前调一次：故障只作用在目标局里，后面的局照常。
+    func clearNegativeControls() {
+        guard !options.negativeControl.isEmpty, BenchRun.negativeControlPersists(options.negativeControl) else { return }
+        for identifier in order { _ = instance(identifier).call(["cmd": "evidenceFault", "fault": "clear"]) }
     }
 
     /// 读一份 run 留下的证据目录，把事后分析要用的现场还原出来：局次清单、各实例历次进程的证据目录、关键时刻。
@@ -1189,6 +1236,8 @@ final class BenchRun: @unchecked Sendable {
         let summary: [String: Any] = [
             "baselineSHA": options.sha,
             "reanalysisOf": options.reanalysisOf,
+            "negativeControl": options.negativeControl,
+            "negativeControlsApplied": negativeControlsApplied,
             "startedAt": NSNumber(value: startedAt),
             "startedWallClock": ISO8601DateFormatter().string(from: Date()),
             "endedAt": NSNumber(value: benchNowNS()),
@@ -1202,6 +1251,10 @@ final class BenchRun: @unchecked Sendable {
         ]
         writeJSON(summary, to: options.out + "/summary.json")
         print("\n== 汇总：\(checkCount) 项检查，\(failures) 项失败，\(unverifiedCount) 项未验证；证据目录 \(options.out)")
+        if !options.negativeControl.isEmpty {
+            print("!! 这是负对照（\(options.negativeControl)），证据记录被故意做过手脚，预期失败；不能当联测结果用")
+            fflush(stdout)
+        }
         for item in items.keys.sorted() {
             let entry = items[item] as! [String: Any]
             print("   \(item)：\(entry["status"]!)（通过 \(entry["passed"]!)，失败 \(entry["failed"]!)，未验证 \(entry["unverified"]!)）")

@@ -45,6 +45,8 @@ extension BenchRun {
               runState(memberA) == "aborted" && (aView["reason"] as? String) == "teleopRefused"
                   && (aView["refusal"] as? String) == "watchdogUnhealthy",
               "run=\(aView)")
+        // 负对照：在下一条断言之前往 A 的控制包记录里做手脚（正常联测里什么也不做）
+        negativeControl("race-teleop", "A")
         assertNeverEnabled("race-teleop", "A", item: "2P-1.8", what: "Teleop 被拒的 A 自过渡段失能之后", after: .transitionDisable)
         _ = memberA.call(["cmd": "gateOverride"])
 
