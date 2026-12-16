@@ -521,6 +521,8 @@ runTest("matchRoomDiscoveryOversizedName", matchRoomDiscoveryOversizedNameTests)
 runTest("matchRoomDiscoveryBroadcastPin", matchRoomDiscoveryBroadcastPinTests)
 runTest("matchRoomDiscoveryInterfaces", matchRoomDiscoveryInterfacesTests)
 runTest("matchRoomDiscoveryLoopback", matchRoomDiscoveryLoopbackTests)
+// 联机练习房间 5A 联测驱动的证据分析（Tests/DSCoreRoomBenchEvidence）：切点、同步偏差与迟到量都拿已知时间戳核对，不占端口
+runRoomBenchEvidenceTests()
 // AI 专用 CLI Phase 1（ADR-0022）：纯内核安全引擎、机器人侧 NT4 客户端、受保护本机 IPC、只读 CLI 底座。
 // 租约与仲裁用注入的时钟；NT4 与 IPC 都走真实本机回环（隔离端口 / 隔离目录），不碰固定端口。
 runAllAICoreTests()
