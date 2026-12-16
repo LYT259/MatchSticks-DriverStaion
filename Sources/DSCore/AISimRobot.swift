@@ -132,6 +132,9 @@ public final class AISimRobot: @unchecked Sendable {
     #if DEBUG
     private var beforeAdmitHook: (@Sendable () -> Void)?
     private var insideStartHook: (@Sendable () -> Void)?
+    private var beforeStepHook: (@Sendable () -> Void)?
+    private var beforeParameterWriteHook: (@Sendable () -> Void)?
+    private var liveReceiveThreads = 0
     #endif
 
     private static let maximumEdges = 256
@@ -241,6 +244,51 @@ public final class AISimRobot: @unchecked Sendable {
         defer { receiveFinished.unlock() }
         return receiving
     }
+
+    /// 测试钩子：每一步节拍的开头、还没拿 stateLock 的时候被调用。定时器排在队列里的那一拍停在 stop() 之后才到时，
+    /// 黑盒抓不住；测试用它把某一拍停在这里，再 stop()、start()，最后放行。
+    /// 只在调试构建里有。
+    public var hookBeforeStepForTest: (@Sendable () -> Void)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return beforeStepHook
+        }
+        set {
+            stateLock.lock()
+            beforeStepHook = newValue
+            stateLock.unlock()
+        }
+    }
+
+    /// 测试钩子：NT4 回调带着一个写进来的参数、还没写进模型的时候被调用，调用时不持 stateLock。
+    /// 只在调试构建里有。
+    public var hookBeforeParameterWriteForTest: (@Sendable () -> Void)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return beforeParameterWriteHook
+        }
+        set {
+            stateLock.lock()
+            beforeParameterWriteHook = newValue
+            stateLock.unlock()
+        }
+    }
+
+    /// 已经起出来、还没退出的收包线程数，各轮都算（测试用：全部停完之后应是 0）。
+    public var liveReceiveThreadCountForTest: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return liveReceiveThreads
+    }
+
+    /// 最近入账的那个控制字（测试用：没入过账时是默认值）。
+    public var admittedControlForTest: ControlWord {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return dsControl
+    }
     #endif
 
     // MARK: 故障注入
@@ -336,6 +384,9 @@ public final class AISimRobot: @unchecked Sendable {
             endpoint = Endpoint(host: existing.host, controlPort: port, ntPort: existing.ntPort)
         }
         receiving = true
+        #if DEBUG
+        liveReceiveThreads += 1
+        #endif
         stateLock.unlock()
         stopped.reset()
         Thread.detachNewThread { [weak self] in self?.receiveLoop(holder) }
@@ -405,6 +456,9 @@ public final class AISimRobot: @unchecked Sendable {
     /// 走一步：被控对象按当前的控制状态前进一步，算电池，把全部主题值发出去。
     /// 没在跑的时候不走：定时器排在队列里的那一拍会在 stop() 之后才到，被控对象不接着停机那一刻的状态往下动。
     public func stepOnce() {
+        #if DEBUG
+        if let hook = hookBeforeStepForTest { hook() }
+        #endif
         stateLock.lock()
         guard running else { stateLock.unlock(); return }
         let enabled = reportedEnabled
@@ -426,6 +480,9 @@ public final class AISimRobot: @unchecked Sendable {
     // MARK: 收包
 
     private func parameterWritten(_ topic: String, _ value: NT4Server.NT4Value) {
+        #if DEBUG
+        if let hook = hookBeforeParameterWriteForTest { hook() }
+        #endif
         stateLock.lock()
         _ = model.write(topic: topic, value)
         stateLock.unlock()
@@ -437,6 +494,11 @@ public final class AISimRobot: @unchecked Sendable {
             receiving = false
             receiveFinished.broadcast()
             receiveFinished.unlock()
+            #if DEBUG
+            stateLock.lock()
+            liveReceiveThreads -= 1
+            stateLock.unlock()
+            #endif
         }
         var buffer = [UInt8](repeating: 0, count: 4096)
         while !stopped.isSet {
