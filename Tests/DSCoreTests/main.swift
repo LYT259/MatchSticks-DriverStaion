@@ -503,6 +503,7 @@ runTest("matchRoomLoopbackNewerMatchSnapshot", matchRoomLoopbackNewerMatchSnapsh
 runTest("matchRoomLoopbackForgedLead", matchRoomLoopbackForgedLeadTests)
 runTest("matchRoomLoopbackOverflowingLead", matchRoomLoopbackOverflowingLeadTests)
 runTest("matchRoomLoopbackLinkRestored", matchRoomLoopbackLinkRestoredTests)
+runTest("matchRoomLoopbackRoomLostDeadline", matchRoomLoopbackRoomLostDeadlineTests)
 // 联机练习房间传输层与局域网发现（ADR-0020；真实 socket、真实线程，全部绑 127.0.0.1 + 临时端口 0）
 runTest("matchRoomFrameStream", matchRoomFrameStreamTests)
 runTest("matchRoomTransportBinding", matchRoomTransportBindingTests)
@@ -565,6 +566,7 @@ runTest("matchRoomTransportReadBudgetFollowsClock", matchRoomTransportReadBudget
 runTest("matchRoomClientClockWindowMatchesReference", matchRoomClientClockWindowMatchesReferenceTests)
 runTest("matchRoomClientClockWindowHighRate", matchRoomClientClockWindowHighRateTests)
 runTest("matchRoomClientRejoinPendingAtRoomLost", matchRoomClientRejoinPendingAtRoomLostTests)
+runTest("matchRoomClientRoomLostDeadline", matchRoomClientRoomLostDeadlineTests)
 // 手柄造型（GamepadProfile：识别/映射/容错；轴序样本锚定 2026-11-18 真机实测）
 runTest("gamepadProfileDetection", gamepadProfileDetectionTests)
 runTest("gamepadFamilySupport", gamepadFamilySupportTests)
