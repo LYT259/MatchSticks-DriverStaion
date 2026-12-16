@@ -55,24 +55,6 @@ private func nt4Wait(until done: () -> Bool, limit: TimeInterval) -> Bool {
 }
 
 #if !os(Windows)
-/// 等本进程打开的套接字回到基线。返回 (多出来的描述符, 个数差)：fd 号被复用会把残留藏起来，个数要另算。
-/// 只剩 nt4ClientCapTests 在用；它和 #277 修掉的是同一类判定，见 #283
-private func nt4LeftoverSockets(_ baseline: Set<Int>, limit: TimeInterval) -> (extra: Set<Int>, countDelta: Int) {
-    func measure() -> (Set<Int>, Int) {
-        let open = nt4OpenSocketDescriptors()
-        return (open.subtracting(baseline), open.count - baseline.count)
-    }
-    var (extra, countDelta) = measure()
-    let deadline = Date().addingTimeInterval(limit)
-    while (!extra.isEmpty || countDelta != 0) && Date() < deadline {
-        Thread.sleep(forTimeInterval: 0.02)
-        (extra, countDelta) = measure()
-    }
-    return (extra, countDelta)
-}
-#endif
-
-#if !os(Windows)
 /// 一轮夹具的套接字账本（#277）。
 ///
 /// 全进程的套接字快照里会有别人的套接字：前一个用例还在收尾，或者别的子系统临时开的。拿整张快照
@@ -88,6 +70,8 @@ private func nt4LeftoverSockets(_ baseline: Set<Int>, limit: TimeInterval) -> (e
 /// 基线逐轮取。基线里有、这期间关掉的 fd 号是别人的套接字在收尾，记下来只为诊断，不算问题：
 /// 关掉的描述符不可能是泄漏，个数变少也就不是泄漏的证据。还会误报的只剩一种：别的子系统在
 /// 夹具运行期间新开了一个 IPv4 流式套接字，并且一直开到判定的时候。
+///
+/// 用例中途要核对「夹具端口上还是原来那些套接字」时用 onFixturePort()：只看夹具端口上的，按地址样子比，不看编号。
 struct NT4FixtureSocketLedger {
     struct Verdict {
         /// 还挂在本夹具端口上的套接字
@@ -127,6 +111,23 @@ struct NT4FixtureSocketLedger {
     /// 夹具的监听端口起来了之后登记
     mutating func track(port: UInt16) { ports.insert(port) }
 
+    /// 夹具端口上此刻挂着的套接字，按角色分开、按地址样子排好，不带编号。
+    /// 别人的套接字不在这个口上，进不来；编号被复用也换不掉地址。拿两个时刻的返回值比相等，就是「夹具端口上一模一样」
+    func onFixturePort() -> [NT4FixtureSocket] {
+        var found: [NT4FixtureSocket] = []
+        for descriptor in nt4OpenSocketDescriptors() {
+            let fd = Int32(descriptor)
+            guard nt4IsOnFixturePort(fd, ports) else { continue }
+            let local = SocketCompat.localAddress(fd).map { SocketCompat.port(of: $0) }
+            let peer = SocketCompat.peerAddress(fd).map { SocketCompat.port(of: $0) }
+            let role: NT4FixtureSocket.Role
+            if let local, ports.contains(local) { role = peer == nil ? .listening : .accepted }
+            else { role = .client }
+            found.append(NT4FixtureSocket(role: role, address: nt4DescriptorLabel(fd)))
+        }
+        return found.sorted { $0.address < $1.address }
+    }
+
     /// 等夹具的套接字放干净、也没有新 fd 号留下来；到期还剩什么就如实返回什么
     func settle(limit: TimeInterval) -> Verdict {
         func measure() -> Verdict {
@@ -158,6 +159,22 @@ private let nt4DatagramSocketType = Int32(SOCK_DGRAM.rawValue)
 private let nt4StreamSocketType = SOCK_STREAM
 private let nt4DatagramSocketType = SOCK_DGRAM
 #endif
+
+/// 夹具端口上的一个套接字：什么角色，本地与对端的地址。不带编号
+struct NT4FixtureSocket: Equatable, CustomStringConvertible {
+    enum Role: String {
+        /// 本地是夹具端口，没有对端
+        case listening = "监听"
+        /// 本地是夹具端口：服务器接入的连接，被拒而当场关掉的那种关了就不再在
+        case accepted = "服务器接入的连接"
+        /// 对端是夹具端口：测试手里的客户端
+        case client = "测试手里的客户端"
+    }
+    let role: Role
+    let address: String
+
+    var description: String { "\(role.rawValue)（\(address)）" }
+}
 
 /// IPv4 流式套接字，没绑地址的也算：夹具只造这一种，认不出归属的新 fd 号里只数它
 private func nt4IsIPv4StreamSocket(_ fd: Int32) -> Bool {
@@ -823,14 +840,16 @@ func nt4ClientCapTests() {
     let logs = NT4BackpressureLogBox()
     server.onLog = logs.append
     #if !os(Windows)
+    // 有没有泄漏按归属记账（#277 的账本）：夹具自己的套接字按端口认，不看编号；基线里有、这期间关掉的是别人的收尾。
     // 反向验证的注入（只有子进程里设了环境变量才发生）：取基线之前先种下一个「别人的」套接字，让它进基线。
     // planted / leaked / stray 都是测试自己拿着的描述符，无论从哪条路退出都收掉
     var planted: Int32 = fault == .foreignClose || fault == .leakedReused ? SocketCompat.tcpSocket() : -1
+    let plantedNumber = planted
     var leaked: Int32 = -1
     var stray: Int32 = -1
     var injectionsClosed = true
     defer { for fd in [planted, leaked, stray] where fd >= 0 { close(fd) } }
-    let baseline = nt4OpenSocketDescriptors()
+    var ledger = NT4FixtureSocketLedger()
     #endif
     server.start(loopbackOnly: true)
     server.publish(name: nt4BackpressureTopic, type: nt4BackpressureType)
@@ -839,6 +858,9 @@ func nt4ClientCapTests() {
         server.stop()
         return
     }
+    #if !os(Windows)
+    ledger.track(port: endpoint.port)
+    #endif
     var keepers: [Int32] = []
     defer { for sock in keepers { SocketCompat.closeSocket(sock) } }
     for index in 0..<2 {
@@ -851,13 +873,13 @@ func nt4ClientCapTests() {
     }
     check(server.connectionCount == 2, "NT4 连接上限：两个客户端都登记在册（\(server.connectionCount)）")
     #if !os(Windows)
-    if fault == .leakedReused, let accepted = nt4AcceptedDescriptor(listenerPort: endpoint.port, forClient: keepers[0]) {
-        injectionsClosed = close(planted) == 0 && injectionsClosed   // 种下的那个让出编号
-        leaked = dup2(accepted, planted)                             // 服务器接入的这条套接字，测试 dup 一份顶在这个号上
-        planted = -1
-    }
-    // 监听套接字、在册的两条连接、测试手里的两个套接字此刻都已经打开；被拒的连接不该再留下任何描述符
-    let beforeRefusals = nt4OpenSocketDescriptors()
+    // 监听 1 个、服务器接入的 2 条、测试手里的 2 个，此刻都开着。记下夹具端口上的样子：被拒的连接当场关掉之后，
+    // 要回到一模一样。只看夹具端口，别的子系统在这期间开开关关的套接字不进来
+    let beforeRefusals = ledger.onFixturePort()
+    func count(_ role: NT4FixtureSocket.Role, _ sockets: [NT4FixtureSocket]) -> Int { sockets.filter { $0.role == role }.count }
+    check(beforeRefusals.count == 5 && count(.listening, beforeRefusals) == 1 && count(.accepted, beforeRefusals) == 2
+          && count(.client, beforeRefusals) == 2,
+          "NT4 连接上限：夹具端口上认得出监听 1 个、服务器接入的 2 条、测试手里的 2 个（\(beforeRefusals)）")
     if fault == .foreignOpen { stray = SocketCompat.tcpSocket() }    // 别的子系统在这之后新开一个，一直开到比对那一刻
     #endif
 
@@ -883,10 +905,12 @@ func nt4ClientCapTests() {
           "NT4 连接上限：第 3、4 条连接被服务器立即关闭（\(closedByServer)/2，最慢一次 \(String(format: "%.3f", slowestRefusal))s）")
     check(server.connectionCount == 2, "NT4 连接上限：被拒的连接不占名额（连接表 \(server.connectionCount)）")
     #if !os(Windows)
-    let released = nt4Wait(until: { nt4OpenSocketDescriptors() == beforeRefusals }, limit: 3)
-    let afterRefusals = nt4OpenSocketDescriptors()
-    check(released,
-          "NT4 连接上限：被拒连接的描述符全部释放（多出 \(afterRefusals.subtracting(beforeRefusals).sorted())，少了 \(beforeRefusals.subtracting(afterRefusals).sorted())）")
+    // 被拒的连接当场关掉之后，夹具端口上回到拒绝之前的样子。按地址样子比，不看编号：多出来的那一个换什么编号都藏不住。
+    // 注入时等的是一件不会发生的事，0.5 秒就够
+    let settled = nt4Wait(until: { ledger.onFixturePort() == beforeRefusals }, limit: fault == nil ? 3 : 0.5)
+    let afterRefusals = ledger.onFixturePort()
+    check(settled,
+          "NT4 连接上限：被拒连接的描述符全部释放，夹具端口上回到拒绝之前的样子（多出 \(afterRefusals.filter { !beforeRefusals.contains($0) })，少了 \(beforeRefusals.filter { !afterRefusals.contains($0) })）")
     if stray >= 0 { injectionsClosed = close(stray) == 0 && injectionsClosed; stray = -1 }
     if fault == .leakedRefused, leaked >= 0 {                         // 中段那一条记完就清掉，收尾那一条才只看服务器自己的
         injectionsClosed = close(leaked) == 0 && injectionsClosed
@@ -894,6 +918,11 @@ func nt4ClientCapTests() {
     }
     if fault == .foreignClose {                                      // 「别人的」套接字这时才收尾，像前一个用例的异步关闭
         injectionsClosed = close(planted) == 0 && injectionsClosed
+        planted = -1
+    }
+    if fault == .leakedReused, let accepted = nt4AcceptedDescriptor(listenerPort: endpoint.port, forClient: keepers[1]) {
+        injectionsClosed = close(planted) == 0 && injectionsClosed   // 种下的那个让出编号
+        leaked = dup2(accepted, planted)                             // 服务器接入的这条套接字，测试 dup 一份顶在这个号上
         planted = -1
     }
     #endif
@@ -932,9 +961,13 @@ func nt4ClientCapTests() {
     check(nt4Wait(until: { server.writerThreadCountForTest == 0 }, limit: 3),
           "NT4 连接上限：stop() 之后写线程全部退出（剩 \(server.writerThreadCountForTest)）")
     #if !os(Windows)
-    let leftover = nt4LeftoverSockets(baseline, limit: 3)
-    check(leftover.extra.isEmpty && leftover.countDelta == 0,
-          "NT4 连接上限：收尾后套接字回到基线（多出 \(leftover.extra.sorted())，个数差 \(leftover.countDelta)）")
+    // 收尾：夹具端口上一个不剩，取基线之后也没有新 fd 号留下来。别人的套接字在这期间关掉，只进诊断文字
+    let verdict = ledger.settle(limit: fault == nil ? 3 : 0.5)
+    check(verdict.isClean, "NT4 连接上限：收尾后夹具的套接字全部放掉（\(verdict.problem ?? "干净")）")
+    if fault == .foreignClose {
+        check(verdict.released.contains { $0.hasPrefix("fd \(plantedNumber)（") },
+              "NT4 连接上限（反向验证）：基线里那个别人的套接字记成别人的收尾，不算泄漏（\(verdict.released)）")
+    }
     if leaked >= 0 { injectionsClosed = close(leaked) == 0 && injectionsClosed; leaked = -1 }   // 判定记完就清掉，不给后面的用例留东西
     if fault != nil {
         // 按 close() 当时的返回值记，不按 fd 号事后回查：号早就分给别的套接字了
