@@ -663,6 +663,9 @@ public final class AILineFramer {
     private let stream: AILocalStream
     public let maximumLineBytes: Int
     private var buffer: [UInt8] = []
+    /// buffer 开头这么多个字节找过了，里面没有换行符。下一回只从这儿往后找（#279）。
+    /// 缓冲一变它就跟着变：交出一行之后剩下的字节都在换行符后面、还没找过，回到 0；整块丢弃时也回到 0
+    private var searched = 0
     #if DEBUG
     /// 每找完一段就调一次，参数是这一段找过的字节数。只给测试用：数扫描量、模拟慢机器上扫描要花的时间。
     var hookAfterSearchForTest: ((Int) -> Void)?
@@ -678,23 +681,22 @@ public final class AILineFramer {
         let started = DispatchTime.now().uptimeNanoseconds
         let budget = max(1, timeoutMs)
         while true {
-            if let index = buffer.firstIndex(of: 0x0A) {
-                noteSearched(index + 1)
+            if let index = searchForNewline() {
                 // 换行符在上限之后：这一行已经超限。读到换行符要先比上限再返回，
                 // 读块有 65_536 字节，超限的那一行常常是带着换行符一起进来的（#178）
                 guard index <= maximumLineBytes else {
-                    buffer.removeAll(keepingCapacity: false)
+                    discardBuffer()
                     return .tooLarge(limit: maximumLineBytes)
                 }
                 let line = Data(buffer[0..<index])
                 buffer.removeSubrange(0...index)
+                searched = 0
                 return .line(line)
             }
-            noteSearched(buffer.count)
             // 还没见到换行符：缓冲已经超过上限才拒。正好等于上限的那一行是合法的（writeLine 也放行它），
             // 只是换行符还没到，再读一块（#180）
             guard buffer.count <= maximumLineBytes else {
-                buffer.removeAll(keepingCapacity: false)
+                discardBuffer()
                 return .tooLarge(limit: maximumLineBytes)
             }
             let spent = Int((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
@@ -710,6 +712,27 @@ public final class AILineFramer {
                 return .failed
             }
         }
+    }
+
+    /// 只在还没找过的那一段里找换行符，找到返回它在 buffer 里的下标。
+    ///
+    /// 找过的开头不会再找：审批等待期每 20 毫秒调一回 readLine，缓冲里压着接近上限的半行时，
+    /// 从头重找会把这一回的时间花光，到不了读流那一步，新字节读不进来，超限和对端关闭都发现不了（#279）。
+    /// 每个字节只找一次，单段不超过一个读块
+    private func searchForNewline() -> Int? {
+        if let index = buffer[searched...].firstIndex(of: 0x0A) {
+            noteSearched(index + 1 - searched)
+            return index
+        }
+        noteSearched(buffer.count - searched)
+        searched = buffer.count
+        return nil
+    }
+
+    /// 超限的行整块丢掉：缓冲清空，扫描位置跟着归零
+    private func discardBuffer() {
+        buffer.removeAll(keepingCapacity: false)
+        searched = 0
     }
 
     /// 记一笔「这一段找过了」。只在调试构建里通知测试钩子。
