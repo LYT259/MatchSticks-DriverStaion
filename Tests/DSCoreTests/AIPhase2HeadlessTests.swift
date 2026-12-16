@@ -1121,9 +1121,10 @@ func aiP2RunStepPIDTests() {
               "presets and the step were written (\(report["presets"]))")
         let ticks = report["ticks"].intValue ?? 0
         let samples = report["series"]["samples"].intValue ?? 0
-        check(ticks >= 100 && ticks <= 103 && samples >= ticks && samples <= ticks + 3 && report["tickHz"].intValue == 50
+        // 到点的试验拍数是定数（时长 / 20ms），样本是每拍一个再加使能那一拍；调度抖动只挪后、不少采（#287）
+        check(ticks == 100 && samples == 101 && report["tickHz"].intValue == 50
               && report["lateRenewals"].intValue == 0,
-              "50 Hz for two seconds: about 100 ticks and a sample each (\(ticks) ticks, \(samples) samples)")
+              "50 Hz for two seconds: exactly 100 ticks and a sample each plus the enable tick (\(ticks) ticks, \(samples) samples)")
         check(step["available"].boolValue == true && step["riseTimeS"] != .null && step["setpoint"].doubleValue == 1,
               "the step response is measured against the setpoint that was written (\(step["riseTimeS"]))")
         let times = report["series"]["t"].arrayValue?.compactMap { $0.doubleValue } ?? []
@@ -1182,7 +1183,8 @@ func aiP2RunStepPIDTests() {
     check(box.frames.count >= 4 && sequences == Array(1...Int64(sequences.count))
           && box.frames.dropLast().allSatisfy { $0["progress"]["durationS"].doubleValue == 2.5 }
           && box.frames.last?["status"].stringValue == "completed"
-          && (box.frames.last?["series"]["samples"].intValue ?? 0) >= 125,
+          && (box.frames.last?["ticks"].intValue ?? 0) == 125
+          && (box.frames.last?["series"]["samples"].intValue ?? 0) == 126,
           "progress frames, then the final report, numbered in order (\(box.frames.count) frames: seq \(sequences), "
               + "progress \(box.frames.dropLast().map { $0["progress"]["elapsedS"].doubleValue ?? -1 }), "
               + "status \(box.frames.last?["status"] ?? .null), samples \(box.frames.last?["series"]["samples"] ?? .null))")
@@ -1711,7 +1713,7 @@ func aiP2CLITests() {
           "run-step ends with a final report (\(report["result"]["status"]))")
     let steady = report["result"]["metrics"]["stepResponse"]["steadyStateError"].doubleValue ?? 1
     check(abs(steady + 0.2) < 0.03 && report["result"]["series"]["sampleIntervalTicks"].intValue == 2
-          && (report["result"]["series"]["samples"].intValue ?? 0) >= 24,
+          && (report["result"]["series"]["samples"].intValue ?? 0) == 26 && (report["result"]["ticks"].intValue ?? 0) == 50,
           "kP = 4 leaves a fifth of the step as error, sampled every other tick (\(steady), \(report["result"]["series"]["samples"]))")
     check(stepped.json.dropLast().allSatisfy { $0["final"].boolValue == false && $0["result"]["progress"]["durationS"].doubleValue == 1 },
           "progress frames come before the report (\(stepped.json.count) frames: \(stepped.json.map { $0["result"]["progress"]["elapsedS"].doubleValue ?? -1 }))")
