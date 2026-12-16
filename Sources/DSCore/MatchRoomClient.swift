@@ -8,6 +8,7 @@ import Foundation
 // 失联一律往失能方向走：房主失联、房间关闭、被房主移出，都向外输出
 // MatchRoomOutput.disableAndAbort（要求本机立即失能并中止本轮联机练习），不等待房主确认。
 // 恢复之后保持未 Ready，不补入进行中的局次，也不会发出任何使能信号——房间协议根本没有这种输出。
+// 房主失联后留在房间里的等待有总期限（roomLostTimeout）：到点认定房间结束，不再重连，也不采纳之后才到的房主报文。
 
 public enum MatchRoomClientStage: Sendable, Hashable {
     /// 不在任何房间里。
@@ -18,7 +19,7 @@ public enum MatchRoomClientStage: Sendable, Hashable {
     case rejoining
     /// 在房间里，房主可达（大厅 / 等待开赛 / 参赛中 / 观战 / 上一局已结束）。
     case inRoom
-    /// 房主失联：已经要求本机失能并中止，仍留在房间里等房主回来。
+    /// 房主失联：已经要求本机失能并中止，仍留在房间里等房主回来，最多等到房间丢失总期限。
     case hostLost
 }
 
@@ -199,9 +200,17 @@ public struct MatchRoomClient: Sendable {
         switch stage {
         case .entry:
             return []
-        case .joining, .rejoining:
+        case .joining:
             return handleWhilePending(event, at: now)
-        case .inRoom, .hostLost:
+        case .rejoining:
+            // #317：总期限优先于一切房主报文。重连的回复逾期才到，房间在到点那一刻就已经结束了，不能凭它接回去。
+            guard !roomLostDeadlinePassed(at: now) else { return endRoomForLostHost() }
+            return handleWhilePending(event, at: now)
+        case .inRoom:
+            return handleInRoom(event, at: now)
+        case .hostLost:
+            // #317：到点之后才到的房主报文（快照、关房、拒绝）同样不理：不凭它重连，也不改写结束的原因。
+            guard !roomLostDeadlinePassed(at: now) else { return endRoomForLostHost() }
             return handleInRoom(event, at: now)
         }
     }
@@ -399,10 +408,14 @@ public struct MatchRoomClient: Sendable {
     /// 传输层重新接通了房主（断链后重连成功）时调用。房主失联状态下立刻凭原身份重连，不等房主的下一帧：
     /// 新连接在房主那里还没有关联到成员，房主不会主动发来任何东西，等是等不到的。
     /// 只会发出一条重连命令，不会产生任何使能信号；其余阶段什么都不做。
+    /// 房间丢失总期限已到时不重连，改为当场结束房间（#317）。
     @discardableResult
     public mutating func linkRestored(at now: TimeInterval? = nil) -> [MatchRoomOutput] {
         guard stage == .hostLost else { return [] }
-        return beginRejoin(at: resolve(now))
+        let now = resolve(now)
+        // #317：周期推进还没轮到它时链路先接通了，过期的房间也在这里当场结束，不发重连。
+        if roomLostDeadlinePassed(at: now) { return endRoomForLostHost() }
+        return beginRejoin(at: now)
     }
 
     /// 入房超时、房主失联、房间结束倒计时、心跳与本机时间线。由传输层定期调用；
@@ -413,16 +426,17 @@ public struct MatchRoomClient: Sendable {
         case .entry:
             return []
         case .joining, .rejoining:
+            // #317：房间丢失总期限优先于单次重连请求的超时。临近上限才发出的重连，不能把成员留到
+            // 「发出时刻 + 请求超时」。只对重连判：首次入房没有失联起点，只受请求超时约束。
+            if stage == .rejoining, roomLostDeadlinePassed(at: now) { return endRoomForLostHost() }
             guard let pending, now - pending.sentAt >= timings.joinTimeout else { return [] }
-            if pending.isRejoin, now - hostLostSince < timings.roomLostTimeout {
-                // 房主又没回应了：回到失联等待，下一次收到它的报文再重连。
+            if pending.isRejoin {
+                // 房主又没回应了：回到失联等待，下一次收到它的报文再重连（总期限还没到，上面已经判过）。
                 self.pending = nil
                 stage = .hostLost
                 lastHeartbeatAt = nil
                 return heartbeatIfDue(at: now)
             }
-            // #285：这里不先清 pending——abandonPending 靠它分辨重连与首次入房，里面的 reset() 会清。
-            // 先清的话重连请求撞上房间丢失上限会被记成 joinFailed(.noResponse)，而不是 roomEnded(.hostLost)。
             return abandonPending(.noResponse)
         case .inRoom:
             var outputs: [MatchRoomOutput] = []
@@ -433,10 +447,7 @@ public struct MatchRoomClient: Sendable {
             outputs += advanceTimeline(at: now)
             return outputs
         case .hostLost:
-            if now - hostLostSince >= timings.roomLostTimeout {
-                reset()
-                return [.local(.roomEnded(.hostLost))]
-            }
+            if roomLostDeadlinePassed(at: now) { return endRoomForLostHost() }
             return heartbeatIfDue(at: now)
         }
     }
@@ -509,6 +520,20 @@ public struct MatchRoomClient: Sendable {
         let outputs: [MatchRoomOutput] = [.disableAndAbort(safety, matchID: match?.id)]
         reset()
         return outputs + [.local(.roomEnded(reason))]
+    }
+
+    /// 房间丢失总期限是否已到：从房主失联那一刻起，留在房间里等待的上限（ADR-0017 §4）。
+    /// 到点即认定房间结束。它优先于单次重连请求的超时，也优先于任何逾期到达的房主报文（#317）。
+    private func roomLostDeadlinePassed(at now: TimeInterval) -> Bool {
+        now - hostLostSince >= timings.roomLostTimeout
+    }
+
+    /// 总期限已到：认定房间结束，退回入口，不留任何房间状态。
+    /// 失能在失联那一刻已经要求过，这里只报结束，不再重复。
+    /// 不走 abandonPending：它靠还挂着的请求分辨重连与首次入房（#285），而到点这条路与请求是否还挂着无关。
+    private mutating func endRoomForLostHost() -> [MatchRoomOutput] {
+        reset()
+        return [.local(.roomEnded(.hostLost))]
     }
 
     /// 入房 / 重连失败：回到入口，不留任何房间状态。
