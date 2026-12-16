@@ -16,9 +16,14 @@ import Foundation
 
 /// 套接字描述符的唯一持有者。对这个描述符的系统调用一律经 withSocket：标记关闭之后不再开始新的调用，
 /// close(2) 只等该描述符上进行中的调用返回才执行。号被系统分给别的套接字后，旧代码碰不到它。
-private final class CloseOnce: @unchecked Sendable {
+/// 公开仅供行为测试（NT4CloseOnceTests 用注入的 shutdown / close 把并发钉在确定的次序上）；运行时只由 `NT4Server` 使用。
+public final class CloseOnce: @unchecked Sendable {
     let fd: Int32
     private let condition = NSCondition()
+    /// 让阻塞在描述符上的调用立刻返回（shutdown），不动描述符本身
+    private let interrupt: (Int32) -> Void
+    /// 真正的关闭（close / closesocket）
+    private let release: (Int32) -> Void
     private var closed = false
     private var didShutdown = false
     private var inFlight = 0
@@ -26,10 +31,16 @@ private final class CloseOnce: @unchecked Sendable {
     /// stop() 等进行中调用返回的上限；超过就交给最后一个返回的调用去 close
     private static let drainTimeout: TimeInterval = 0.5
 
-    init(_ fd: Int32) { self.fd = fd }
+    public init(_ fd: Int32,
+                interrupt: @escaping (Int32) -> Void = SocketCompat.shutdownReadWrite,
+                release: @escaping (Int32) -> Void = SocketCompat.closeSocket) {
+        self.fd = fd
+        self.interrupt = interrupt
+        self.release = release
+    }
 
     @discardableResult
-    func withSocket<T>(_ body: (Int32) -> T) -> T? {
+    public func withSocket<T>(_ body: (Int32) -> T) -> T? {
         condition.lock()
         if closed || released { condition.unlock(); return nil }
         inFlight += 1
@@ -41,20 +52,26 @@ private final class CloseOnce: @unchecked Sendable {
         if releaseNow { released = true }
         if closed && inFlight == 0 { condition.broadcast() }
         condition.unlock()
-        if releaseNow { SocketCompat.closeSocket(fd) }
+        if releaseNow { release(fd) }
         return result
     }
 
-    func close() { retire(shutdown: false) }
+    public func close() { retire(shutdown: false) }
 
-    func shutdownAndClose() { retire(shutdown: true) }
+    public func shutdownAndClose() { retire(shutdown: true) }
 
     /// 调用线程不能等的时候用：标记关闭并 shutdown（阻塞中的调用立刻返回），有进行中的调用就把 close
     /// 交给最后返回的那一个，没有就当场关。任何情况下都立刻返回
-    func shutdownWithoutWaiting() { retire(shutdown: true, drain: false) }
+    public func shutdownWithoutWaiting() { retire(shutdown: true, drain: false) }
+
+    /// 已经开始关闭：之后不再开始新的调用。描述符可能还开着，进行中的调用可能还在跑
+    public var isClosed: Bool {
+        condition.lock(); defer { condition.unlock() }
+        return closed
+    }
 
     /// 描述符是否已经真正关掉
-    var isReleased: Bool {
+    public var isReleased: Bool {
         condition.lock(); defer { condition.unlock() }
         return released
     }
@@ -68,7 +85,7 @@ private final class CloseOnce: @unchecked Sendable {
         // 持锁执行：released 只会在持锁时置位，所以走到这里的描述符一定还没关
         if shutdown && !didShutdown {
             didShutdown = true
-            SocketCompat.shutdownReadWrite(fd)
+            interrupt(fd)
         }
         if drain {
             let deadline = Date().addingTimeInterval(Self.drainTimeout)
@@ -77,7 +94,7 @@ private final class CloseOnce: @unchecked Sendable {
         let releaseNow = inFlight == 0 && !released
         if releaseNow { released = true }
         condition.unlock()
-        if releaseNow { SocketCompat.closeSocket(fd) }
+        if releaseNow { release(fd) }
     }
 }
 
