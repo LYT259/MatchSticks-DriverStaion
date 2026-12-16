@@ -663,6 +663,10 @@ public final class AILineFramer {
     private let stream: AILocalStream
     public let maximumLineBytes: Int
     private var buffer: [UInt8] = []
+    #if DEBUG
+    /// 每找完一段就调一次，参数是这一段找过的字节数。只给测试用：数扫描量、模拟慢机器上扫描要花的时间。
+    var hookAfterSearchForTest: ((Int) -> Void)?
+    #endif
 
     public init(stream: AILocalStream, maximumLineBytes: Int = 1 << 20) {
         self.stream = stream
@@ -675,6 +679,7 @@ public final class AILineFramer {
         let budget = max(1, timeoutMs)
         while true {
             if let index = buffer.firstIndex(of: 0x0A) {
+                noteSearched(index + 1)
                 // 换行符在上限之后：这一行已经超限。读到换行符要先比上限再返回，
                 // 读块有 65_536 字节，超限的那一行常常是带着换行符一起进来的（#178）
                 guard index <= maximumLineBytes else {
@@ -685,6 +690,7 @@ public final class AILineFramer {
                 buffer.removeSubrange(0...index)
                 return .line(line)
             }
+            noteSearched(buffer.count)
             // 还没见到换行符：缓冲已经超过上限才拒。正好等于上限的那一行是合法的（writeLine 也放行它），
             // 只是换行符还没到，再读一块（#180）
             guard buffer.count <= maximumLineBytes else {
@@ -704,6 +710,13 @@ public final class AILineFramer {
                 return .failed
             }
         }
+    }
+
+    /// 记一笔「这一段找过了」。只在调试构建里通知测试钩子。
+    private func noteSearched(_ count: Int) {
+        #if DEBUG
+        if count > 0 { hookAfterSearchForTest?(count) }
+        #endif
     }
 
     /// 写一行：末尾补换行。帧里不许带换行，也不许超过上限。
