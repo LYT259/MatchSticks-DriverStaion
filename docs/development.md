@@ -14,7 +14,7 @@
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer  # 完整 Xcode（本机已无 Xcode-beta；装了多版本时按实际路径调整）
 swift build
 scripts/test-core.sh    # 完整 DSCoreTests（协议金样本/容错 + 安全门禁/时序机/录制回放/迁移/双语/WebUI/SocketCompat/联机房间；0 failures）
-scripts/test-ui.sh      # UI 状态干测试（状态文案/安全门禁/急停锁存与复位快照/连接草稿/设置隔离与地址警告/状态日志/更新流状态机与安全门联动语义；不起 socket 与 HID；0 failures）
+scripts/test-ui.sh      # UI 状态干测试（状态文案/安全门禁/急停锁存与复位快照/连接草稿/设置隔离与地址警告/状态日志/更新流状态机与安全门联动语义；不起 socket 与 HID；含遥测双语专项；0 failures）
 swift run MatchSticksDriverStaion   # 运行驾驶台
 scripts/test-update.sh  # Sparkle 本地升级链路 E2E + 安全门双阻断 + stable/beta 渠道与离线重试（会启动 App，由主代理串行运行）
 scripts/test-e2e.sh     # 打包版 E2E（会启动 App 与模拟器，由主代理串行运行）

@@ -26,10 +26,15 @@ func driverStationBrandTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
         rect.fill()
         return true
     }
-    let model = DSModel(persistenceEnabled: false)
+    // 用自己的隔离设置域（#337）：本用例后半段会把图标样式改成单色，留在全进程共享的域里，
+    // 同一个域里再跑一轮时本用例会恢复成单色、把蓝色图稿当成选中的图标。前提条件也写明：从彩色开始。
+    let iconSuite = TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.brand")
+    defer { iconSuite.delete() }
+    let model = DSModel(settingsDefaults: iconSuite.defaults, persistenceEnabled: false)
     var dockImage: NSImage?
     model.appIconCenter.artworkLoader = { $0 == "app-icon-day" ? light : dark }
     model.appIconCenter.applier = { dockImage = $0 }
+    model.iconStyle = .color
     model.iconAppearance = .light
     model.appearanceMode = .light
 
