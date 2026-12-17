@@ -546,7 +546,8 @@ final class BenchRun: @unchecked Sendable {
 
     /// 负对照能往证据记录里做手脚的几种故障，以及各在哪一局、哪个实例上做。只在 run 带 --negative-control 时生效。
     /// 它证明的是断言本身：读的确实是这份记录，而且能被弄失败。一轮只做一种，做过的记进汇总。
-    /// 三条断言路径各有「加料」（追加一个使能包）与「抽走证据」（坏行、缺时间戳、判读不了、记录中断）两类手脚。
+    /// 零使能断言的三条路径各有「加料」（追加一个使能包）与「抽走证据」（坏行、缺时间戳、判读不了、记录中断）两类手脚；
+    /// 另外一种针对同步统计（干净局缺切点）。
     static let negativeControls: [String: (label: String, instance: String, what: String)] = [
         "forged-enable": (label: "race-teleop", instance: "A", what: "追加一个带使能位的控制包记录"),
         "corrupt-line": (label: "race-teleop", instance: "A", what: "追加一行被截断的记录"),
@@ -556,6 +557,7 @@ final class BenchRun: @unchecked Sendable {
         "forged-enable-spectator": (label: "clean-1", instance: "C", what: "给没参赛的实例追加一个带使能位的控制包记录"),
         "undecodable-spectator": (label: "clean-1", instance: "C", what: "没参赛的实例之后的控制包记录不带使能位与模式"),
         "stop-recording-after-stop": (label: "local-stop", instance: "A", what: "被回车停下的实例之后不再写控制包记录"),
+        "stop-recording-clean-round": (label: "clean-1", instance: "B", what: "干净局里参赛的 B 在 Teleop 段之后不再写控制包记录（结束失能的切点就没了）"),
     ]
 
     /// 是不是持续型的故障（之后每个控制包记录都受影响，要到下一局开局才撤）。
@@ -1224,6 +1226,15 @@ final class BenchRun: @unchecked Sendable {
             // 「干净局」只认标签以 clean- 开头、全员跑完的那几局。带故障的局即便权威结束原因是 completed，
             // 切点也被本机停机改写过了（例如 Auto 段被回车停下的实例，它的首个失能包不是过渡段），不能混进同步统计。
             let clean = round.label.hasPrefix("clean-") && round.completesNaturally
+            // 干净局里每个参赛实例四个切点都得有。少一个就不能悄悄把它从统计里剔掉：全员跑完的一局里缺切点，
+            // 正是记录出了问题的样子（#326）
+            if clean {
+                for identifier in round.participants {
+                    let missing = ScheduleEdge.allCases.filter { edges[identifier]!.timestamp(for: $0) == nil }
+                    check("2P-1.9", "干净局 \(round.label)：\(identifier) 的四个切点在控制包记录里都找到了", missing.isEmpty,
+                          "这一局它读到 \(edges[identifier]!.packets) 个控制包，但找不到 \(missing.map { $0.rawValue }.joined(separator: "、")) 的首个对应控制包")
+                }
+            }
             for edge in ScheduleEdge.allCases {
                 let valid = round.participants.filter { edges[$0]!.timestamp(for: edge) != nil }
                 guard valid.count >= 2 else { continue }
@@ -1253,6 +1264,11 @@ final class BenchRun: @unchecked Sendable {
             if !roundLateness.isEmpty { entry["latenessMilliseconds"] = roundLateness }
             perRound.append(entry)
         }
+        // 有同步统计的干净局必须等于跑过的干净局：哪一局、哪台少了切点上面已经逐局报过，这里再对一次总数（#326）
+        let cleanRounds = rounds.filter { $0.label.hasPrefix("clean-") && $0.completesNaturally }.count
+        check("2P-1.9", "跑过的 \(cleanRounds) 局干净局都进了同步统计（四个切点各 \(cleanRounds) 局）",
+              cleanRounds > 0 && ScheduleEdge.allCases.allSatisfy { cleanSpreads[$0.rawValue]?.count == cleanRounds },
+              ScheduleEdge.allCases.map { "\($0.rawValue)=\(cleanSpreads[$0.rawValue]?.count ?? 0) 局" }.joined(separator: "，"))
         // 两类数字分开报：cleanRoundsSpreadMilliseconds / pairSpreadMilliseconds 是实例之间的同步偏差，
         // latenessAgainstAuthoritativeTimelineMilliseconds 是各实例相对房主权威时间表的迟到量。两个量不能互相代替。
         deviations = ["perRound": perRound,

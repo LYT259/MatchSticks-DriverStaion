@@ -617,10 +617,13 @@ extension BenchRun {
 
     func scenarioMatches() throws {
         // 干净局：全员按时间表跑完，用来量同步偏差。
-        // duringTeleop 只给负对照用（往没参赛的 C 的记录里做手脚）；正常联测里它什么也不做。
+        // duringTeleop 只给负对照用（往没参赛的 C、或参赛的 B 的记录里做手脚）；正常联测里它什么也不做。
         for index in 1...options.cleanRounds {
             playMatch("clean-\(index)", item: "2P-1.9", participants: ["H", "A", "B"], auto: 4, transition: 2, teleop: 4,
-                      hooks: Hooks(duringTeleop: { self.negativeControl("clean-\(index)", "C") }))
+                      hooks: Hooks(duringTeleop: {
+                          self.negativeControl("clean-\(index)", "C")
+                          self.negativeControl("clean-\(index)", "B")
+                      }))
         }
         verifyNoVisibleWindows("2P-1.3", "对局进行中")
 
