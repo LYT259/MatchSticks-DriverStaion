@@ -1,6 +1,6 @@
 # ADR-0023：AI 专用 CLI 第二阶段——无头宿主上的仿真控制与 `run-step` 原子试验
 
-- 状态：已接受（Accepted）
+- 状态：已接受（Accepted；第 6 节「运行 → 收尾」的到点判据于 2026-12-17 由 [ADR-0026](0026-run-step-finishes-on-tick-count.md) 细化，其余不变）
 - 日期：2026-12-08
 - 关系：在 [ADR-0022](0022-ai-cli-core-and-ipc-contract.md) 的内核安全引擎、机器人侧 NT4 客户端与本机 IPC 之上开放对回环仿真器的控制；回环目标的核验与 [ADR-0016](0016-auto-sim-loopback-and-probe-session.md) 对齐。租约守卫、输入仲裁、`AIPolicy` 的判定规则不变。桌面宿主不接控制后端，真机权限不开放
 - 编号核查：新建前检查全分支与并行工作树 `docs/decisions/`，最大号为 `0022`，本条取 `0023`；若合并撞号按先合入者保留
