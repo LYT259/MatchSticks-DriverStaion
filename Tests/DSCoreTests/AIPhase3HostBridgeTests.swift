@@ -1087,6 +1087,45 @@ private func phase3ApprovalSessionLifecycle() {
               && callAI(b, "cli_health")["data"]["authenticatedSessions"] == 1,
               "只读连接在监控与健康检查中保持一致")
     }
+
+    // #279：审批等待期对端压过来越过单行上限的无换行字节。宿主每 20 毫秒看一眼对端，这一眼必须读得进新字节。
+    // 修复前缓冲一压到接近上限，这一眼就花在把缓冲从头重找一遍上，到不了读流：超限报不出来、对端关闭也看不见，
+    // 要等 30 秒审批到期才断。
+    p3HostFixture(p3Ask) { b, socket, token, _ in
+        let flooder = try P3RawSession(endpoint: socket, tokenPath: token, client: "flooder")
+        defer { flooder.close() }
+        check(flooder.sendRequest(id: 1, method: "enable", params: ["duration": 3]), "超限帧用例发起审批")
+        check(p3Wait(b) { callAI(b, "snapshot")["data"]["pending"].arrayValue?.count == 1 }, "超限帧用例入队")
+        // 对端持续写 17 个 64 KiB 的块（1 MiB + 64 KiB，都没有换行符）。放在别的线程上写：
+        // 宿主读得慢的时候写会阻塞在内核缓冲上，不能挡着测试线程收应答
+        let written = AITestCell<Int>()
+        let writerDone = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            var blocks = 0
+            let block = Data(repeating: 0x61, count: 64 * 1024)
+            while blocks < 17, flooder.sendRaw(block, timeoutMs: 5_000) { blocks += 1 }
+            written.store(blocks)
+            writerDone.signal()
+        }
+        let floodReply = flooder.readResponse(bridge: b, timeoutMs: 2_500)
+        check(floodReply?.id == .int(1) && floodReply?.ok == false
+              && floodReply?.denial?.reason == "approval_connection_closed",
+              "审批等待期收到超限帧，原审批请求随即收到 approval_connection_closed（实际 \(String(describing: floodReply?.denial?.reason))）")
+        check(flooder.assertClosedAfterSendingReadOnly(bridge: b, id: 2), "超限帧后连接终止")
+        check(!b.currentSnapshot.control.enabled, "超限帧后保持失能")
+        check(p3Wait(b) {
+            let snap = callAI(b, "snapshot")["data"]
+            let health = callAI(b, "cli_health")["data"]
+            return snap["sessions"].arrayValue?.isEmpty == true
+                && snap["pending"].arrayValue?.isEmpty == true
+                && health["authenticatedSessions"] == 0
+        }, "超限帧后监控列表、待审批队列与认证会话数同步清空")
+        check(p3Wait(b) {
+            let exported = callAI(b, "audit_export")["data"]["jsonl"].stringValue ?? ""
+            return exported.contains("approval_connection_closed") && exported.contains("session.end")
+        }, "审计记录包含审批中止与会话结束")
+        _ = writerDone.wait(timeout: .now() + 6)
+    }
 }
 
 private func phase3ApprovalIPC() {
