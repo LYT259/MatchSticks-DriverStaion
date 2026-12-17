@@ -340,16 +340,22 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     }
 
     /// 人工（或 Practice 序列器）在 MainActor 显式切模式：立即覆盖任何尚未被主线程消费的 AI `mode.set`（#307）。
-    /// 返回 true 表示本次操作清除了不同值的待同步 AI 模式。
+    /// 若快照模式确实发生变化，在同一把 `lock` 内原子清零 `snapshot.control.enabled = false` 再写入新模式，
+    /// 保证控制环永远不会读取到继承旧模式使能位的新模式（#316）；同模式调用保持幂等、不中断当前使能。
+    /// 返回 true 表示本次操作改变了宿主快照模式或清除了不同值的待同步 AI 模式。
     @discardableResult
     func setModeFromMainActor(_ mode: NIMode) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard ai.owner == nil else { return false }
+        let modeChanged = snapshot.control.mode != mode
         let replacedPending = pendingAIModeSync != nil && pendingAIModeSync != mode
         pendingAIModeSync = nil
-        snapshot.control.mode = mode
-        return replacedPending
+        if modeChanged {
+            snapshot.control.enabled = false
+            snapshot.control.mode = mode
+        }
+        return replacedPending || modeChanged
     }
 
     /// 50Hz 主线程控制快照发布：同步实体手柄、执行实体手柄优先仲裁，并在 AI 拥有控制时保持单源一致。
@@ -773,6 +779,9 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         case .write(let write):
             return .write(write)
         case .mode(let mode):
+            if snapshot.control.mode != mode {
+                snapshot.control.enabled = false
+            }
             snapshot.control.mode = mode
             pendingAIModeSync = mode
         case .enable(let mode):

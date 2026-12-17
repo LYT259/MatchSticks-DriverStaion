@@ -251,6 +251,7 @@ func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     aiDisableInFlightBarrierTests(check)
     aiIssue306InFlightClientEventsTests(check)
     aiIssue307ModeSetRaceTests(check)
+    aiIssue316ModeSwitchAtomicityTests(check)
     aiCLIInstallAndHealthTests(check)
     aiBilingualAndOffscreenViewTests(check)
 }
@@ -1135,6 +1136,344 @@ private func aiIssue307ModeSetRaceTests(_ check: @MainActor (@autoclosure () -> 
     RunLoop.main.run(until: Date().addingTimeInterval(0.05))
     check(model.mode == .teleoperated && model.latestPublishedSnapshotMode == .teleoperated,
           "#307(human-same): 异步通知到达后保持 Teleoperated")
+}
+
+// MARK: 8d. #316 回归：人工/Practice 模式切换原子性（绝不允许控制环读到继承旧使能位的新模式）
+
+@MainActor
+private func aiIssue316ModeSwitchAtomicityTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let dir = makeShortTempDir("msai-316") else { check(false, "#316 夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    final class ConcurrentSnapshotMonitor: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stopFlag = false
+        private var totalReads = 0
+        private var targetEnabledReads = 0
+        private var sourceEnabledReads = 0
+        private let done = DispatchSemaphore(value: 0)
+
+        func start(provider: @escaping @Sendable () -> DSClient.Snapshot, source: NIMode, target: NIMode) {
+            DispatchQueue.global(qos: .userInteractive).async {
+                while true {
+                    self.lock.lock()
+                    let stopped = self.stopFlag
+                    self.lock.unlock()
+                    if stopped { break }
+                    let snap = provider()
+                    self.lock.lock()
+                    self.totalReads += 1
+                    if snap.control.enabled {
+                        if snap.control.mode == target {
+                            self.targetEnabledReads += 1
+                        } else if snap.control.mode == source {
+                            self.sourceEnabledReads += 1
+                        }
+                    }
+                    self.lock.unlock()
+                }
+                self.done.signal()
+            }
+        }
+
+        func stop() -> (total: Int, sourceEnabled: Int, targetEnabled: Int) {
+            lock.lock()
+            stopFlag = true
+            lock.unlock()
+            _ = done.wait(timeout: .now() + 3.0)
+            lock.lock()
+            defer { lock.unlock() }
+            return (totalReads, sourceEnabledReads, targetEnabledReads)
+        }
+    }
+
+    // 1) 宿主级原子不变量：AIDesktopHost.setModeFromMainActor 在快照已使能时切换模式，
+    //    必须在同一锁临界区内先清零 snapshot.control.enabled，再写入新模式。
+    let directHost = AIDesktopHost(configuration: AIDesktopConfiguration(
+        endpoint: AILocalEndpoint(address: dir.appendingPathComponent("host316.sock").path),
+        tokenFile: dir.appendingPathComponent("host316.token").path,
+        auditDirectory: dir
+    ))
+    let enabledMirror = AIDesktopHost.MirrorState(
+        commConnected: true, peerHost: "127.0.0.1", configuredHost: "127.0.0.1",
+        watchdogHealthy: true, estopEngaged: false, remoteEstopReported: false,
+        globalStopReady: true, monitored: true, robotCode: true, robotEnabled: true,
+        practiceActive: false, timeoutActive: false, mode: .teleoperated, enabled: true
+    )
+    directHost.updateContextFromMainActor(enabledMirror)
+    let beforeSnap = directHost.currentControlSnapshot()
+    check(beforeSnap.control.mode == .teleoperated && beforeSnap.control.enabled,
+          "#316(host): 前置快照处于 Teleoperated + enabled=true")
+    _ = directHost.setModeFromMainActor(.autonomous)
+    let afterSnap = directHost.currentControlSnapshot()
+    check(afterSnap.control.mode == .autonomous && !afterSnap.control.enabled,
+          "#316(host): setModeFromMainActor 切换模式后快照必须原子失能（mode=\(afterSnap.control.mode), enabled=\(afterSnap.control.enabled)）")
+    // 同模式幂等：不误杀当前使能
+    var autoEnabledMirror = enabledMirror
+    autoEnabledMirror.mode = .autonomous
+    directHost.updateContextFromMainActor(autoEnabledMirror)
+    let sameModeChanged = directHost.setModeFromMainActor(.autonomous)
+    let sameModeSnap = directHost.currentControlSnapshot()
+    check(!sameModeChanged && sameModeSnap.control.mode == .autonomous && sameModeSnap.control.enabled,
+          "#316(host): 同模式幂等调用不误杀当前使能")
+
+    // 2) 三种模式全部 6 组双向切换（已使能 + 未使能 + 同模式幂等），并发高频率读取控制快照
+    let allPairs: [(NIMode, NIMode)] = [
+        (.teleoperated, .autonomous), (.autonomous, .teleoperated),
+        (.autonomous, .test), (.test, .autonomous),
+        (.test, .teleoperated), (.teleoperated, .test),
+    ]
+    let stressClient = DSClient()
+    let stressModel = makeTestAIModel(dir: dir, client: stressClient)
+    stressModel.manualIP = "127.0.0.1"
+    stressModel.commState = .connected(host: "127.0.0.1")
+    stressModel.robotTrace.hasRobotCode = true
+
+    var totalRaceReads = 0
+    var totalRaceSourceEnabled = 0
+    var totalRaceTargetEnabled = 0
+    for (from, to) in allPairs {
+        // 2a) 未使能状态双向切换
+        stressModel.setMode(from)
+        check(!stressModel.enabled && stressModel.mode == from && stressModel.latestPublishedSnapshotMode == from,
+              "#316(disabled \(from)->\(to)): 前置处于未使能 \(from)")
+        stressModel.setMode(to)
+        check(!stressModel.enabled && !stressModel.latestPublishedSnapshotEnabled
+              && stressModel.mode == to && stressModel.latestPublishedSnapshotMode == to,
+              "#316(disabled \(from)->\(to)): 未使能切换后模式为 \(to) 且保持失能")
+
+        // 2b) 已使能状态下重选同一模式必须保持幂等（不误失能）
+        stressModel.setMode(from)
+        stressModel.setEnabled(true)
+        stressModel.setMode(from)
+        check(stressModel.enabled && stressModel.latestPublishedSnapshotEnabled && stressModel.mode == from,
+              "#316(idempotent \(from)): 已使能状态下点击当前模式保持使能不误杀")
+        stressModel.setEnabled(false)
+
+        // 2c) 已使能状态高频并发切换压力测试：复现 mode-race 竞态窗口
+        let monitor = ConcurrentSnapshotMonitor()
+        let provider = stressClient.snapshotProvider
+        monitor.start(provider: provider, source: from, target: to)
+        for _ in 0..<200 {
+            stressModel.setMode(from)
+            stressModel.setEnabled(true)
+            stressModel.setMode(to)
+        }
+        let counts = monitor.stop()
+        totalRaceReads += counts.total
+        totalRaceSourceEnabled += counts.sourceEnabled
+        totalRaceTargetEnabled += counts.targetEnabled
+        check(counts.total > 0 && counts.targetEnabled == 0,
+              "#316(race \(from)->\(to)): 200 次切换期间并发读取 \(counts.total) 次（源模式使能 \(counts.sourceEnabled) 次），目标模式使能必须为 0（实际 \(counts.targetEnabled)）")
+        check(!stressModel.enabled && !stressModel.latestPublishedSnapshotEnabled
+              && stressModel.mode == to && stressModel.latestPublishedSnapshotMode == to,
+              "#316(race \(from)->\(to)): 切换完成后保持 \(to) 且失能")
+    }
+    print("[#316-diag] manual-6-pairs reads=\(totalRaceReads) sourceEnabled=\(totalRaceSourceEnabled) targetEnabled=\(totalRaceTargetEnabled)")
+
+    // 3) Practice 模式自动阶段转换（applyPracticeMode，含 delayTime == 0 无间隔 Auto → Teleop）
+    //    通过 playHandler 在 .entered(.teleoperated) 之后、.enable 之前关闭全局急停使能门，
+    //    使 .enable 无法合法置位 Teleop；因此并发读线程若观察到 (teleoperated, enabled=true) 必为 applyPracticeMode 竞态。
+    let practiceClient = DSClient()
+    let practiceTap = TestStopTap()
+    let practiceModel = makeTestAIModel(dir: dir, client: practiceClient, tap: practiceTap)
+    practiceModel.manualIP = "127.0.0.1"
+    practiceModel.commState = .connected(host: "127.0.0.1")
+    practiceModel.robotTrace.hasRobotCode = true
+    practiceModel.practiceSeasonYear = 2022
+    practiceModel.practiceStartDelay = 0
+    practiceModel.practiceAutoTime = 1
+    practiceModel.practiceDelayTime = 0
+    practiceModel.practiceTeleopTime = 15
+    practiceModel.soundsEnabled = true
+
+    let practiceMonitor = ConcurrentSnapshotMonitor()
+    practiceMonitor.start(provider: practiceClient.snapshotProvider, source: .autonomous, target: .teleoperated)
+    var practiceClockNow: TimeInterval = 100.0
+    practiceModel.practiceClock = { practiceClockNow }
+    var sawDisabledBetweenModeAndEnable = true
+    for _ in 0..<120 {
+        practiceTap.isEnabled = true
+        practiceTap.canEnable = true
+        practiceModel.shortcuts.refresh()
+        practiceModel.practiceAudio.playHandler = { _ in }
+        practiceModel.startPractice()
+        guard practiceModel.enabled && practiceModel.mode == .autonomous else {
+            sawDisabledBetweenModeAndEnable = false
+            break
+        }
+        practiceModel.practiceAudio.stop()
+        practiceModel.practiceAudio.playHandler = { _ in
+            // 此回调位于 applyPracticeMode(.teleoperated) 之后、.enable 之前
+            if practiceModel.latestPublishedSnapshotMode == .teleoperated && practiceModel.latestPublishedSnapshotEnabled {
+                sawDisabledBetweenModeAndEnable = false
+            }
+            practiceTap.canEnable = false
+            practiceTap.isEnabled = false
+            practiceModel.shortcuts.refresh()
+        }
+        practiceClockNow += 1.1
+        practiceModel.practiceTick()
+        if practiceModel.practiceActive { practiceModel.aStop() }
+    }
+    let practiceCounts = practiceMonitor.stop()
+    print("[#316-diag] practice-delay0 reads=\(practiceCounts.total) sourceEnabled=\(practiceCounts.sourceEnabled) targetEnabled=\(practiceCounts.targetEnabled)")
+    check(sawDisabledBetweenModeAndEnable && practiceCounts.total > 0 && practiceCounts.targetEnabled == 0,
+          "#316(practice delay=0): 120 次 Auto->Teleop 阶段转换并发读取 \(practiceCounts.total) 次，applyPracticeMode 中间态不得出现 Teleop+enabled=true（实际 \(practiceCounts.targetEnabled)）")
+    // 正常 delay=0 Practice 仍能顺利从 Auto 过渡到 Teleop 使能
+    practiceTap.isEnabled = true
+    practiceTap.canEnable = true
+    practiceModel.shortcuts.refresh()
+    practiceModel.practiceAudio.playHandler = { _ in }
+    practiceModel.startPractice()
+    practiceClockNow += 1.1
+    practiceModel.practiceTick()
+    check(practiceModel.practiceActive && practiceModel.mode == .teleoperated && practiceModel.enabled,
+          "#316(practice delay=0 normal): 正常 Practice 无间隔过渡仍可进入 Teleop 并使能")
+    practiceModel.aStop()
+
+    // 4) AI 状态覆盖：待同步 AI 模式 (#307 联动) 与 AI 活跃持有租约锁定
+    var simPolicy = AIPolicy.preset(.simOnly)
+    simPolicy.guardrails.requirePerEnableApproval = false
+    withLoopbackAISession(policy: simPolicy, check, label: "Issue316-AI") { model, ipc, _, _, _ in
+        // 4a) 存在待同步 AI 模式（未持有租约）：人工切模式同时覆盖待同步 AI 模式且绝不泄漏新模式使能态
+        model.setMode(.teleoperated)
+        _ = try callIPC(ipc, model: model, method: "mode.set", params: ["mode": "autonomous"])
+        model.setMode(.test)
+        check(!model.enabled && !model.latestPublishedSnapshotEnabled
+              && model.mode == .test && model.latestPublishedSnapshotMode == .test,
+              "#316(ai-pending): 存在待同步 AI 模式时人工切到 Test 生效且保持失能")
+
+        // 4b) AI 活跃持有租约时：人工 setMode 被 aiControlLocked 拒绝，不影响 AI 控制态
+        _ = try callIPC(ipc, model: model, method: "enable", params: ["mode": "teleop", "duration": 3])
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && model.aiEngaged }),
+              "#316(ai-active): 前置 AI 已在 Teleop 使能")
+        model.setMode(.autonomous)
+        check(model.aiEngaged && model.enabled && model.mode == .teleoperated
+              && model.latestPublishedSnapshotMode == .teleoperated,
+              "#316(ai-active): AI 活跃期间人工切模式被锁定拒绝，不改变模式")
+        _ = try callIPC(ipc, model: model, method: "disable")
+        _ = pumpMainRunLoop(model, timeout: 1.5, until: { !model.enabled && !model.aiEngaged })
+    }
+
+    // 5) 断联、看门狗、远端急停、本地急停事件与人工切模式并发交错
+    let interleaveClient = DSClient()
+    let interleaveModel = makeTestAIModel(dir: dir, client: interleaveClient)
+    interleaveModel.manualIP = "127.0.0.1"
+    let interleaveMonitor = ConcurrentSnapshotMonitor()
+    interleaveMonitor.start(provider: interleaveClient.snapshotProvider, source: .teleoperated, target: .autonomous)
+    let safetyStopDone = DispatchSemaphore(value: 0)
+    let eventHandler = interleaveClient.eventHandler
+    DispatchQueue.global(qos: .userInitiated).async {
+        for i in 0..<80 {
+            switch i % 3 {
+            case 0: eventHandler(.commState(.searching))
+            case 1: eventHandler(.watchdogTripped(frozenSeconds: 0.35))
+            default:
+                if let pkt = makeAIResponsePacket(estop: true, enabled: false, hasRobotCode: true) {
+                    eventHandler(.response(pkt))
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+        safetyStopDone.signal()
+    }
+    for i in 0..<80 {
+        interleaveModel.commState = .connected(host: "127.0.0.1")
+        interleaveModel.watchdogHealthy = true
+        interleaveModel.robotStatus.estop = false
+        interleaveModel.robotTrace.hasRobotCode = true
+        if interleaveModel.estopEngaged { interleaveModel.resetEstop() }
+        interleaveModel.setMode(.teleoperated)
+        interleaveModel.setEnabled(true)
+        if i % 7 == 0 { interleaveModel.triggerEstop() }
+        interleaveModel.setMode(.autonomous)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.001))
+    }
+    check(safetyStopDone.wait(timeout: .now() + 5.0) == .success,
+          "#316(interleave): 断联/看门狗/急停与切模式并发交错无死锁完成")
+    let interleaveCounts = interleaveMonitor.stop()
+    print("[#316-diag] interleave reads=\(interleaveCounts.total) sourceEnabled=\(interleaveCounts.sourceEnabled) targetEnabled=\(interleaveCounts.targetEnabled)")
+    check(interleaveCounts.total > 0 && interleaveCounts.targetEnabled == 0,
+          "#316(interleave): 并发安全事件交错期间读取 \(interleaveCounts.total) 次，Autonomous+enabled=true 必须为 0（实际 \(interleaveCounts.targetEnabled)）")
+    if interleaveModel.estopEngaged { interleaveModel.resetEstop() }
+    interleaveModel.handleClientEventForTest(.commState(.searching))
+    check(!interleaveModel.enabled && !interleaveModel.latestPublishedSnapshotEnabled,
+          "#316(interleave): 断联后保持 fail-closed 失能")
+
+    // 6) 本机回环模拟器实际 UDP 控制包验证：逐包解码 .controlOut，确认线上永不发出继承旧使能位的新模式包
+    let simRobot = AISimRobot()
+    do {
+        try simRobot.start()
+        defer { simRobot.stop() }
+        guard let endpoint = simRobot.endpoint else {
+            check(false, "#316(udp): 仿真端点不可用")
+            return
+        }
+        let udpClient = DSClient()
+        udpClient.updateConfig { c in
+            c.controlPort = endpoint.controlPort
+            c.responsePort = 0
+            c.tcpPort = 0
+        }
+        final class PacketAuditBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var forbiddenMode: NIMode? = nil
+            private var totalControlPackets = 0
+            private var enabledSourcePackets = 0
+            private var forbiddenEnabledPackets = 0
+            func setForbidden(_ mode: NIMode?) {
+                lock.lock(); forbiddenMode = mode; lock.unlock()
+            }
+            func record(_ dir: RecordedDirection, _ data: Data) {
+                guard dir == .controlOut, let pkt = NICodec.decodeControl(data) else { return }
+                lock.lock()
+                totalControlPackets += 1
+                if pkt.control.enabled {
+                    if pkt.control.mode == forbiddenMode {
+                        forbiddenEnabledPackets += 1
+                    } else {
+                        enabledSourcePackets += 1
+                    }
+                }
+                lock.unlock()
+            }
+            func stats() -> (total: Int, enabledSource: Int, forbiddenEnabled: Int) {
+                lock.lock(); defer { lock.unlock() }
+                return (totalControlPackets, enabledSourcePackets, forbiddenEnabledPackets)
+            }
+        }
+        let packetAudit = PacketAuditBox()
+        udpClient.recordSink = { dir, data in packetAudit.record(dir, data) }
+        let udpModel = makeTestAIModel(dir: dir, client: udpClient, ntPort: endpoint.ntPort)
+        udpModel.manualIP = "127.0.0.1"
+        udpModel.protocolKind = .ni
+        udpModel.startClientForAITest()
+        defer { udpModel.stopClientForAITest() }
+
+        guard pumpMainRunLoop(udpModel, timeout: 3.0, until: {
+            udpModel.commConnected && udpModel.robotTrace.hasRobotCode
+        }) else {
+            check(false, "#316(udp): 本机仿真机器人建链")
+            return
+        }
+
+        // 只在 Teleop 使能，然后反复切到 Autonomous，绝不请求 Autonomous 使能
+        packetAudit.setForbidden(.autonomous)
+        for _ in 0..<25 {
+            udpModel.setMode(.teleoperated)
+            udpModel.setEnabled(true)
+            _ = pumpMainRunLoop(udpModel, timeout: 0.08, until: { simRobot.isEnabledNow })
+            udpModel.setMode(.autonomous)
+            _ = pumpMainRunLoop(udpModel, timeout: 0.06, until: { !simRobot.isEnabledNow })
+        }
+        let udpStats = packetAudit.stats()
+        print("[#316-diag] udp-loopback total=\(udpStats.total) enabledSource=\(udpStats.enabledSource) forbiddenEnabled=\(udpStats.forbiddenEnabled)")
+        check(udpStats.total > 20 && udpStats.enabledSource > 0 && udpStats.forbiddenEnabled == 0,
+              "#316(udp): 本机回环实测控制包 \(udpStats.total) 帧（源模式使能 \(udpStats.enabledSource) 帧），Autonomous+enabled=true 必须为 0（实际 \(udpStats.forbiddenEnabled)）")
+    } catch {
+        check(false, "#316(udp): 回环模拟器异常 \(error)")
+    }
 }
 
 // MARK: 9. CLI 安装、卸载、健康检查与 PATH 异常隔离（含 #276 降级语义）

@@ -1523,10 +1523,17 @@ final class DSModel {
             }
             return
         }
-        let hadPendingAIMode = aiHost.setModeFromMainActor(m)
-        guard mode != m || hadPendingAIMode else { return }
         let wasEnabled = enabled
-        if wasEnabled { setEnabled(false) }
+        // 先于宿主模式切换完成失能，避免控制环在中间窗口读到新模式继承旧使能位（#316）；
+        // 同模式点击保持幂等，不中断当前使能。
+        if wasEnabled && mode != m {
+            setEnabled(false)
+        }
+        let hostChanged = aiHost.setModeFromMainActor(m)
+        guard mode != m || hostChanged else { return }
+        if enabled {
+            setEnabled(false)
+        }
         mode = m
         pollAndPublishSnapshot()
         log(wasEnabled ? tr("模式切换：已先失能，再切换为 %@", m.displayName)
@@ -1534,9 +1541,14 @@ final class DSModel {
     }
 
     private func applyPracticeMode(_ m: NIMode) {
-        let hadPendingAIMode = aiHost.setModeFromMainActor(m)
-        guard mode != m || hadPendingAIMode else { return }
-        if enabled { setEnabled(false, soundSource: .automatic) }
+        if enabled && mode != m {
+            setEnabled(false, soundSource: .automatic)
+        }
+        let hostChanged = aiHost.setModeFromMainActor(m)
+        guard mode != m || hostChanged else { return }
+        if enabled {
+            setEnabled(false, soundSource: .automatic)
+        }
         mode = m
         pollAndPublishSnapshot()
     }
