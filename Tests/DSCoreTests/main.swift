@@ -503,6 +503,7 @@ runTest("matchRoomLoopbackNewerMatchSnapshot", matchRoomLoopbackNewerMatchSnapsh
 runTest("matchRoomLoopbackForgedLead", matchRoomLoopbackForgedLeadTests)
 runTest("matchRoomLoopbackOverflowingLead", matchRoomLoopbackOverflowingLeadTests)
 runTest("matchRoomLoopbackLinkRestored", matchRoomLoopbackLinkRestoredTests)
+runTest("matchRoomLoopbackRoomLostDeadline", matchRoomLoopbackRoomLostDeadlineTests)
 // 联机练习房间传输层与局域网发现（ADR-0020；真实 socket、真实线程，全部绑 127.0.0.1 + 临时端口 0）
 runTest("matchRoomFrameStream", matchRoomFrameStreamTests)
 runTest("matchRoomTransportBinding", matchRoomTransportBindingTests)
@@ -521,6 +522,8 @@ runTest("matchRoomDiscoveryOversizedName", matchRoomDiscoveryOversizedNameTests)
 runTest("matchRoomDiscoveryBroadcastPin", matchRoomDiscoveryBroadcastPinTests)
 runTest("matchRoomDiscoveryInterfaces", matchRoomDiscoveryInterfacesTests)
 runTest("matchRoomDiscoveryLoopback", matchRoomDiscoveryLoopbackTests)
+// 联机练习房间 5A 联测驱动的证据分析（Tests/DSCoreRoomBenchEvidence）：切点、同步偏差与迟到量都拿已知时间戳核对，不占端口
+runRoomBenchEvidenceTests()
 // AI 专用 CLI Phase 1（ADR-0022）：纯内核安全引擎、机器人侧 NT4 客户端、受保护本机 IPC、只读 CLI 底座。
 // 租约与仲裁用注入的时钟；NT4 与 IPC 都走真实本机回环（隔离端口 / 隔离目录），不碰固定端口。
 runAllAICoreTests()
@@ -540,6 +543,8 @@ runAIPhase3HostBridgeTests()
 runAIIssue208Tests()
 runAIIssue209Tests()
 runAIIssue271Tests()
+// #282：上一轮控制环的迟到事件不改写停止之后或新一轮的状态（冒充回调，只有调试构建里有这道测试缝）
+runAIIssue282Tests()
 #endif
 // #268：仿真机器人起停的生命周期（顺序、并发、停在启动途中）
 runAIIssue268Tests()
@@ -565,6 +570,7 @@ runTest("matchRoomTransportReadBudgetFollowsClock", matchRoomTransportReadBudget
 runTest("matchRoomClientClockWindowMatchesReference", matchRoomClientClockWindowMatchesReferenceTests)
 runTest("matchRoomClientClockWindowHighRate", matchRoomClientClockWindowHighRateTests)
 runTest("matchRoomClientRejoinPendingAtRoomLost", matchRoomClientRejoinPendingAtRoomLostTests)
+runTest("matchRoomClientRoomLostDeadline", matchRoomClientRoomLostDeadlineTests)
 // 手柄造型（GamepadProfile：识别/映射/容错；轴序样本锚定 2026-11-18 真机实测）
 runTest("gamepadProfileDetection", gamepadProfileDetectionTests)
 runTest("gamepadFamilySupport", gamepadFamilySupportTests)

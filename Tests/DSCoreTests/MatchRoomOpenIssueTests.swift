@@ -1451,3 +1451,379 @@ func matchRoomClientRejoinPendingAtRoomLostTests() {
     let direct = other.poll(at: 5100 + roomWireTimings.roomLostTimeout)
     check(outcome(direct) == "roomEnded/hostLost", "失联等待里上限到点：roomEnded / hostLost（实际 \(outcome(direct))）")
 }
+
+// MARK: - #317 房间丢失总期限优先于单次重连请求的超时
+
+private func roomDeadlineEvents(_ outputs: [MatchRoomOutput]) -> [MatchRoomEvent] {
+    outputs.compactMap { output in
+        if case .transmit(.event(let event)) = output { return event }
+        return nil
+    }
+}
+
+private func roomDeadlineCommands(_ outputs: [MatchRoomOutput]) -> [MatchRoomCommand] {
+    outputs.compactMap { output in
+        if case .transmit(.command(let command)) = output { return command }
+        return nil
+    }
+}
+
+private func roomDeadlineLocal(_ outputs: [MatchRoomOutput]) -> [MatchRoomLocalEvent] {
+    outputs.compactMap { output in
+        if case .local(let event) = output { return event }
+        return nil
+    }
+}
+
+private func roomDeadlineSafety(_ outputs: [MatchRoomOutput]) -> [MatchRoomSafetyReason] {
+    outputs.compactMap { output in
+        if case .disableAndAbort(let reason, _) = output { return reason }
+        return nil
+    }
+}
+
+/// 一批输出里重连命令的请求号；没有重连命令为 nil。
+private func roomDeadlineRejoinRequestID(_ outputs: [MatchRoomOutput]) -> UInt32? {
+    for command in roomDeadlineCommands(outputs) {
+        if case .rejoinRoom(let requestID, _, _) = command { return requestID }
+    }
+    return nil
+}
+
+/// 输出写成「事件 / 原因」的简短文字，断言失败时好读。
+private func roomDeadlineText(_ outputs: [MatchRoomOutput]) -> String {
+    guard !outputs.isEmpty else { return "没有" }
+    return outputs.map { output in
+        switch output {
+        case .local(.roomEnded(let reason)): return "roomEnded/\(reason)"
+        case .local(.reattached): return "reattached"
+        case .local(.joinFailed(let failure)): return "joinFailed/\(failure)"
+        case .local(let event): return "\(event)"
+        case .disableAndAbort(let reason, _): return "disableAndAbort/\(reason)"
+        case .transmit(.command(let command)): return "\(command)"
+        case .transmit(.event): return "event"
+        }
+    }.joined(separator: ", ")
+}
+
+/// 总期限到点之后成员端必须回到的样子：入口，不留任何房间状态。
+private func checkRoomDeadlineCleared(_ client: MatchRoomClient, _ label: String) {
+    check(client.stage == .entry && !client.isInRoom, "\(label)：退回入口（实际 \(client.stage)）")
+    check(client.roomID == nil && client.roomCode == nil && client.memberID == nil,
+          "\(label)：不留房间标识、房间码与成员身份")
+    check(client.revision == nil && client.snapshot == nil && client.roomState == nil && client.localMember == nil,
+          "\(label)：不留版本号与权威快照")
+    check(client.match == nil && !client.isParticipating && client.currentPhase == nil, "\(label)：不留局次")
+    check(!client.isReady, "\(label)：就绪状态清零")
+}
+
+/// #317 的夹具：一间房、一个在 5000 入房并 Ready 的成员，以及会应答它的房主状态机。
+/// 成员端每一步的时刻都由用例给；房主只在被问到时出手，不会顺带给成员端任何一帧。
+private final class RoomDeadlineFixture {
+    let timings: MatchRoomTimings
+    var client: MatchRoomClient
+    private var host: MatchRoomHost
+    /// 失联前成员置 Ready 的那条请求号。
+    private(set) var readyRequestID: UInt32 = 0
+
+    init(_ timings: MatchRoomTimings) {
+        let clock = RoomSteppingClock(5000)
+        self.timings = timings
+        client = MatchRoomClient(random: roomWireRandom(0x3170_0001), clock: clock, timings: timings)
+        host = MatchRoomHost(random: roomWireRandom(0x3170_0002), clock: clock, timings: timings)
+    }
+
+    var roomCode: MatchRoomCode? { host.roomCode }
+
+    /// 成员在 5000 入房，与房主先后置 Ready。`inMatch` 时再开一局，并让成员走进 Auto。
+    @discardableResult
+    func enterRoom(inMatch: Bool = false) -> Bool {
+        _ = host.createRoom(name: "DS H", at: 5000)
+        guard let code = host.roomCode else { return false }
+        exchange(client.join(code: code, name: "DS A", at: 5000), at: 5000)
+        guard client.stage == .inRoom else { return false }
+        adopt(host.setReady(true, at: 5000), at: 5000)
+        let ready = client.setReady(true)
+        for output in ready {
+            if case .transmit(.command(.setReady(_, _, let requestID, _))) = output { readyRequestID = requestID }
+        }
+        exchange(ready, at: 5000)
+        guard client.isReady, readyRequestID != 0 else { return false }
+        guard inMatch else { return true }
+        adopt(host.startMatch(at: 5000), at: 5000)
+        guard client.isParticipating else { return false }
+        pump(until: 5000 + timings.startLead + 0.5)
+        return client.currentPhase == .auto
+    }
+
+    /// 从 5000 起每四分之一秒一步推进到 `until`：房主与成员各轮询一次，两边的帧照常互相送达。
+    func pump(until end: TimeInterval, step: TimeInterval = 0.25) {
+        var now: TimeInterval = 5000
+        while now < end {
+            now += step
+            adopt(host.poll(at: now), at: now)
+            exchange(client.poll(at: now), at: now)
+        }
+    }
+
+    /// 把成员要发的命令交给房主，返回房主因此发出的事件。
+    func hostAnswers(_ outputs: [MatchRoomOutput], at now: TimeInterval) -> [MatchRoomEvent] {
+        var events: [MatchRoomEvent] = []
+        for command in roomDeadlineCommands(outputs) {
+            // 传输层视角的发送者：在册成员的命令（含心跳）带着成员号；入房与重连还没有关联成员
+            let sender: MatchRoomSender
+            switch command {
+            case .heartbeat(_, let memberID): sender = .member(memberID)
+            default: sender = command.envelope.map { MatchRoomSender.member($0.memberID) } ?? .unassociated
+            }
+            for output in host.receive(command, from: sender, at: now) {
+                if case .transmit(.event(let event)) = output { events.append(event) }
+            }
+        }
+        return events
+    }
+
+    /// 成员发出重连之后，房主回给它的确认。只生成、不送达，由用例决定何时交给成员。
+    func heldReply(to outputs: [MatchRoomOutput], at now: TimeInterval) -> MatchRoomEvent? {
+        hostAnswers(outputs, at: now).first { $0.header.audience == .sender }
+    }
+
+    /// 房主此刻的权威快照，做成一帧广播事件。
+    func hostSnapshot(at now: TimeInterval) -> MatchRoomEvent? {
+        guard let roomID = host.roomID, let value = host.snapshot else { return nil }
+        let header = MatchRoomEventHeader(roomID: roomID, revision: host.revision, hostNowMs: UInt64(now * 1000), audience: .broadcast)
+        return .snapshot(header: header, value: value)
+    }
+
+    /// 房间结束之后，成员重新凭房间码入房。
+    @discardableResult
+    func joinAgain(at now: TimeInterval) -> Bool {
+        guard let code = host.roomCode else { return false }
+        exchange(client.join(code: code, name: "DS A", at: now), at: now)
+        return client.stage == .inRoom
+    }
+
+    /// 成员发出一批命令：交给房主，再把房主的回帧按顺序交给成员。
+    func exchange(_ outputs: [MatchRoomOutput], at now: TimeInterval) {
+        for event in hostAnswers(outputs, at: now) { _ = client.receive(.event(event), at: now) }
+    }
+
+    /// 把房主的一批输出（快照广播、开赛帧）交给成员。
+    private func adopt(_ outputs: [MatchRoomOutput], at now: TimeInterval) {
+        for event in roomDeadlineEvents(outputs) { _ = client.receive(.event(event), at: now) }
+    }
+}
+
+/// 成员失联后留在房间里的等待有总期限：从失联那一刻起满 roomLostTimeout 就认定房间结束（ADR-0017 §4）。
+/// 旧的 poll 在重连请求挂着时只看本次请求的超时：临近上限才发出的重连会把成员留到「发出时刻 + joinTimeout」，
+/// 逾期到达的确认还照常把成员接回房间。总期限要在四个入口上都优先——周期推进、链路恢复、失联中收到房主快照的自动重连、
+/// 重连的回复。全程注入时钟，每一步的时刻写死；默认参数（30 秒 / 5 秒）与 #285 用例的参数（6 秒 / 1.5 秒）各走一遍。
+func matchRoomClientRoomLostDeadlineTests() {
+    let defaults = MatchRoomTimings()
+    /// 失联时刻，各场景都从它起算。
+    let lostAt: TimeInterval = 5001
+
+    /// 成员入房（可在比赛中）后与房主失联，还没有发出任何重连。
+    func lostHost(_ timings: MatchRoomTimings, at loss: TimeInterval = lostAt, inMatch: Bool = false)
+        -> (fixture: RoomDeadlineFixture, lost: [MatchRoomOutput])? {
+        let fixture = RoomDeadlineFixture(timings)
+        guard fixture.enterRoom(inMatch: inMatch) else { return nil }
+        let lost = fixture.client.linkLost(at: loss)
+        guard fixture.client.stage == .hostLost else { return nil }
+        return (fixture, lost)
+    }
+
+    /// 链路在离到点半秒时恢复：成员发出重连，房主的确认已经生成、扣住不交。
+    func rejoiningNearDeadline(_ timings: MatchRoomTimings, at loss: TimeInterval = lostAt, inMatch: Bool = false)
+        -> (fixture: RoomDeadlineFixture, reply: MatchRoomEvent?, lost: [MatchRoomOutput],
+            roomID: MatchRoomID?, rejoinRequestID: UInt32?)? {
+        guard let state = lostHost(timings, at: loss, inMatch: inMatch) else { return nil }
+        let sent = loss + timings.roomLostTimeout - 0.5
+        let outputs = state.fixture.client.linkRestored(at: sent)
+        guard state.fixture.client.stage == .rejoining else { return nil }
+        let fixture = state.fixture
+        return (fixture, fixture.heldReply(to: outputs, at: sent), state.lost,
+                fixture.client.roomID, roomDeadlineRejoinRequestID(outputs))
+    }
+
+    /// 一组参数下把四个入口各走一遍。
+    func entryPoints(_ timings: MatchRoomTimings, _ label: String) {
+        let deadline = lostAt + timings.roomLostTimeout
+        /// 临近上限才发出重连：离到点只剩半秒。
+        let sent = deadline - 0.5
+        check(timings.joinTimeout > 0.7, "\(label)：前置——到点之后，请求超时还没到")
+
+        // 周期推进：到期之前照常等着，恰好到点当场结束
+        guard let polling = rejoiningNearDeadline(timings), polling.reply != nil else {
+            check(false, "\(label)：成员入房、失联并在临近上限时发出重连，房主给出确认（前置）"); return
+        }
+        check(roomDeadlineSafety(polling.lost) == [.hostLost] && roomDeadlineLocal(polling.lost) == [.hostLost],
+              "\(label)：失联那一刻要求本机失能并中止（实际 \(roomDeadlineText(polling.lost))）")
+        let waiting = polling.fixture.client.poll(at: deadline - 0.1)
+        check(polling.fixture.client.stage == .rejoining && waiting.isEmpty,
+              "\(label)：到期之前：重连请求照常等着，不提前结束（实际 \(polling.fixture.client.stage)，\(roomDeadlineText(waiting))）")
+        let ended = polling.fixture.client.poll(at: deadline)
+        check(roomDeadlineLocal(ended) == [.roomEnded(.hostLost)] && roomDeadlineSafety(ended).isEmpty,
+              "\(label)：恰好到点：周期推进当场结束房间，只报一次 roomEnded / hostLost，不再要求失能（实际 \(roomDeadlineText(ended))）")
+        checkRoomDeadlineCleared(polling.fixture.client, "\(label)：恰好到点")
+        let settled = polling.fixture.client.poll(at: sent + timings.joinTimeout)
+        check(settled.isEmpty && polling.fixture.client.stage == .entry,
+              "\(label)：结束之后的周期推进不再产生任何输出（实际 \(roomDeadlineText(settled))）")
+
+        // 重连的回复：恰好到点才送达，中间没有轮询
+        guard let late = rejoiningNearDeadline(timings), let reply = late.reply, let roomID = late.roomID,
+              let rejoinRequestID = late.rejoinRequestID else {
+            check(false, "\(label)：第二名成员入房、失联并发出重连（前置）"); return
+        }
+        let delivered = late.fixture.client.receive(.event(reply), at: deadline)
+        check(roomDeadlineLocal(delivered) == [.roomEnded(.hostLost)] && roomDeadlineSafety(delivered).isEmpty,
+              "\(label)：恰好到点才送达的确认：不接受，按 hostLost 结束，不再要求失能（实际 \(roomDeadlineText(delivered))）")
+        checkRoomDeadlineCleared(late.fixture.client, "\(label)：到点送达的确认")
+        // 同一帧确认再来一次，房主对这条重连的拒绝也到了：房间已经结束，什么都不再发生
+        let again = late.fixture.client.receive(.event(reply), at: deadline + 0.3)
+        let rejection = MatchRoomEvent.rejected(
+            header: MatchRoomEventHeader(roomID: roomID, revision: 0, hostNowMs: 0, audience: .sender),
+            memberID: MatchRoomMemberID(rawValue: 0), requestID: rejoinRequestID, reason: .unknownResumeToken)
+        let refused = late.fixture.client.receive(.event(rejection), at: deadline + 0.4)
+        check(again.isEmpty && refused.isEmpty && late.fixture.client.stage == .entry,
+              "\(label)：重复的逾期确认与迟到的拒绝：不再产生任何输出（实际 \(roomDeadlineText(again)) / \(roomDeadlineText(refused))）")
+
+        // 重连没有得到回应：到点就结束，不留到「发出时刻 + 请求超时」
+        guard let silent = rejoiningNearDeadline(timings) else {
+            check(false, "\(label)：第三名成员入房、失联并发出重连（前置）"); return
+        }
+        let overdue = silent.fixture.client.poll(at: deadline + 0.2)
+        check(roomDeadlineLocal(overdue) == [.roomEnded(.hostLost)],
+              "\(label)：重连挂着没有回应：到点就结束（实际 \(roomDeadlineText(overdue))）")
+        checkRoomDeadlineCleared(silent.fixture.client, "\(label)：没有回应的重连")
+
+        // 对照：到期之前确认送达——照常以原身份接回，未 Ready，不补入局次，也没有新的安全事件
+        guard let inTime = rejoiningNearDeadline(timings), let inTimeReply = inTime.reply,
+              let memberID = inTime.fixture.client.memberID else {
+            check(false, "\(label)：第四名成员入房、失联并发出重连（前置）"); return
+        }
+        let back = inTime.fixture.client.receive(.event(inTimeReply), at: deadline - 0.1)
+        check(roomDeadlineLocal(back) == [.reattached] && roomDeadlineSafety(back).isEmpty,
+              "\(label)：到期之前的确认：报一次 reattached，没有安全事件（实际 \(roomDeadlineText(back))）")
+        let reattached = inTime.fixture.client
+        check(reattached.stage == .inRoom && reattached.memberID == memberID && !reattached.isReady
+              && reattached.match == nil && !reattached.isParticipating,
+              "\(label)：接回后还是原来的成员号，未 Ready，不补入局次（实际 \(reattached.stage)）")
+        // 同一帧确认在到期之后又到一次：成员已经在房间里，它只是房主还活着的证据
+        let duplicate = inTime.fixture.client.receive(.event(inTimeReply), at: deadline + 0.2)
+        check(duplicate.isEmpty && inTime.fixture.client.stage == .inRoom && !inTime.fixture.client.isReady,
+              "\(label)：接回之后重复到达的确认：不产生任何输出（实际 \(roomDeadlineText(duplicate))）")
+
+        // 链路恢复：周期推进还没轮到它，恰好到点——不发重连，当场结束
+        guard let lateLink = lostHost(timings) else { check(false, "\(label)：第五名成员入房并失联（前置）"); return }
+        let restored = lateLink.fixture.client.linkRestored(at: deadline)
+        check(roomDeadlineLocal(restored) == [.roomEnded(.hostLost)] && roomDeadlineCommands(restored).isEmpty,
+              "\(label)：恰好到点的链路恢复：不重连过期的房间，当场结束（实际 \(roomDeadlineText(restored))）")
+        checkRoomDeadlineCleared(lateLink.fixture.client, "\(label)：到点之后的链路恢复")
+
+        // 失联中收到房主的快照：自动重连的入口。到期之前照常重连，到点之后不重连
+        guard let heard = lostHost(timings), let frame = heard.fixture.hostSnapshot(at: deadline - 0.1) else {
+            check(false, "\(label)：第六名成员入房并失联（前置）"); return
+        }
+        let automatic = heard.fixture.client.receive(.event(frame), at: deadline - 0.1)
+        check(heard.fixture.client.stage == .rejoining && roomDeadlineRejoinRequestID(automatic) != nil
+              && roomDeadlineLocal(automatic).isEmpty,
+              "\(label)：到期之前的房主快照：照常自动重连（实际 \(heard.fixture.client.stage)，\(roomDeadlineText(automatic))）")
+        guard let deaf = lostHost(timings), let overdueFrame = deaf.fixture.hostSnapshot(at: deadline + 0.2) else {
+            check(false, "\(label)：第七名成员入房并失联（前置）"); return
+        }
+        let ignored = deaf.fixture.client.receive(.event(overdueFrame), at: deadline + 0.2)
+        check(roomDeadlineLocal(ignored) == [.roomEnded(.hostLost)] && roomDeadlineCommands(ignored).isEmpty,
+              "\(label)：到点之后的房主快照：不凭它重连过期的房间（实际 \(roomDeadlineText(ignored))）")
+        checkRoomDeadlineCleared(deaf.fixture.client, "\(label)：到点之后的房主快照")
+    }
+
+    entryPoints(defaults, "默认 30 / 5 秒")
+    entryPoints(roomWireTimings, "原测试 6 / 1.5 秒")
+
+    // 比赛中失联：先要求本机失能并中止这一局；到点之后的确认同样不接，结束时不重复要求失能
+    let playLostAt: TimeInterval = 5006
+    let playDeadline = playLostAt + defaults.roomLostTimeout
+    guard let playing = rejoiningNearDeadline(defaults, at: playLostAt, inMatch: true), let playReply = playing.reply else {
+        check(false, "比赛中失联：成员入房、开赛并在临近上限时发出重连（前置）"); return
+    }
+    check(playing.lost.contains(.disableAndAbort(.hostLost, matchID: roomMatch(1))) && roomDeadlineLocal(playing.lost) == [.hostLost],
+          "比赛中失联：要求本机失能并中止这一局（实际 \(roomDeadlineText(playing.lost))）")
+    let playBack = playing.fixture.client.receive(.event(playReply), at: playDeadline - 0.1)
+    check(roomDeadlineLocal(playBack) == [.reattached] && roomDeadlineSafety(playBack).isEmpty
+          && playing.fixture.client.stage == .inRoom && !playing.fixture.client.isParticipating && !playing.fixture.client.isReady,
+          "比赛中失联后期限内接回：不补入局次，未 Ready，没有新的安全事件（实际 \(roomDeadlineText(playBack))）")
+    guard let playLate = rejoiningNearDeadline(defaults, at: playLostAt, inMatch: true), let playLateReply = playLate.reply else {
+        check(false, "比赛中失联：第二名成员入房、开赛并发出重连（前置）"); return
+    }
+    let playEnded = playLate.fixture.client.receive(.event(playLateReply), at: playDeadline + 0.2)
+    check(roomDeadlineLocal(playEnded) == [.roomEnded(.hostLost)] && roomDeadlineSafety(playEnded).isEmpty,
+          "比赛中失联后逾期的确认：不接受，按 hostLost 结束，不再要求失能（实际 \(roomDeadlineText(playEnded))）")
+    checkRoomDeadlineCleared(playLate.fixture.client, "比赛中失联后逾期确认")
+
+    // 多次断线：每次失联各自起算。接回之后隔了很久再失联，上限从新的失联时刻算
+    let cycling = RoomDeadlineFixture(defaults)
+    guard cycling.enterRoom(), let originalMember = cycling.client.memberID else {
+        check(false, "多次断线：成员入房并 Ready（前置）"); return
+    }
+    _ = cycling.client.linkLost(at: 5001)
+    guard let first = cycling.heldReply(to: cycling.client.linkRestored(at: 5002), at: 5002) else {
+        check(false, "多次断线：第一次重连得到房主确认（前置）"); return
+    }
+    let firstBack = cycling.client.receive(.event(first), at: 5002.2)
+    check(roomDeadlineLocal(firstBack) == [.reattached] && cycling.client.memberID == originalMember,
+          "第一次断线：失联 1 秒后接回，成员号不变（实际 \(roomDeadlineText(firstBack))）")
+    // 第二次：5010 失联，29.5 秒后才恢复。离第一次失联已经 38 秒多，上限要从第二次失联起算
+    _ = cycling.client.linkLost(at: 5010)
+    guard let second = cycling.heldReply(to: cycling.client.linkRestored(at: 5039.5), at: 5039.5) else {
+        check(false, "多次断线：第二次重连得到房主确认（前置）"); return
+    }
+    let secondBack = cycling.client.receive(.event(second), at: 5039.9)
+    check(roomDeadlineLocal(secondBack) == [.reattached] && cycling.client.stage == .inRoom
+          && cycling.client.memberID == originalMember,
+          "第二次断线：上限从这一次失联起算，期限内照常接回（实际 \(roomDeadlineText(secondBack))）")
+    // 第三次：5045 失联，29.5 秒后才恢复，确认在到点之后才到
+    _ = cycling.client.linkLost(at: 5045)
+    guard let third = cycling.heldReply(to: cycling.client.linkRestored(at: 5074.5), at: 5074.5) else {
+        check(false, "多次断线：第三次重连得到房主确认（前置）"); return
+    }
+    let thirdBack = cycling.client.receive(.event(third), at: 5075.2)
+    check(roomDeadlineLocal(thirdBack) == [.roomEnded(.hostLost)], "第三次断线：确认在到点之后到达，不接回（实际 \(roomDeadlineText(thirdBack))）")
+    checkRoomDeadlineCleared(cycling.client, "多次断线")
+    // 之后重新凭房间码入房：拿得到新的身份，未 Ready
+    check(cycling.joinAgain(at: 5076) && cycling.client.memberID.map { $0 != originalMember } == true && !cycling.client.isReady,
+          "房间结束后可以重新入房：新的成员号，未 Ready")
+
+    // 同一次失联里反复重连：总期限从失联那一刻起算，不随每一次重连顺延
+    guard let retrying = lostHost(defaults) else { check(false, "反复重连：成员入房并失联（前置）"); return }
+    var retrySafety = roomDeadlineSafety(retrying.lost)
+    _ = retrying.fixture.client.linkRestored(at: 5002)
+    let unanswered = retrying.fixture.client.poll(at: 5002 + defaults.joinTimeout)
+    check(retrying.fixture.client.stage == .hostLost && roomDeadlineLocal(unanswered).isEmpty,
+          "第一次重连没有回应：总期限未到，回到失联等待（实际 \(retrying.fixture.client.stage)，\(roomDeadlineText(unanswered))）")
+    guard let retryFrame = retrying.fixture.hostSnapshot(at: 5010) else { check(false, "反复重连：房主给出权威快照（前置）"); return }
+    let automatic = retrying.fixture.client.receive(.event(retryFrame), at: 5010)
+    check(retrying.fixture.client.stage == .rejoining && roomDeadlineRejoinRequestID(automatic) != nil,
+          "失联中收到房主快照：自动重连（实际 \(retrying.fixture.client.stage)）")
+    let stillUnanswered = retrying.fixture.client.poll(at: 5010 + defaults.joinTimeout)
+    check(retrying.fixture.client.stage == .hostLost && roomDeadlineLocal(stillUnanswered).isEmpty,
+          "第二次重连没有回应：仍在失联等待（实际 \(retrying.fixture.client.stage)，\(roomDeadlineText(stillUnanswered))）")
+    _ = retrying.fixture.client.linkRestored(at: lostAt + defaults.roomLostTimeout - 0.5)
+    check(retrying.fixture.client.stage == .rejoining, "第三次重连在临近上限时发出（前置，实际 \(retrying.fixture.client.stage)）")
+    let retryEnded = retrying.fixture.client.poll(at: lostAt + defaults.roomLostTimeout)
+    retrySafety += roomDeadlineSafety(retryEnded)
+    check(roomDeadlineLocal(retryEnded) == [.roomEnded(.hostLost)],
+          "反复重连：在失联满 30 秒的那一刻结束，不是「最后一次重连 + 5 秒」（实际 \(roomDeadlineText(retryEnded))）")
+    check(retrySafety == [.hostLost], "整段失联只要求过一次失能（实际 \(retrySafety)）")
+    checkRoomDeadlineCleared(retrying.fixture.client, "反复重连")
+
+    // 首次入房没有失联起点：只受请求超时约束，等不到回应记 joinFailed / noResponse（#285 的区分不变）
+    let hosting = RoomDeadlineFixture(defaults)
+    guard hosting.enterRoom(), let code = hosting.roomCode else { check(false, "首次入房：房主开着房（前置）"); return }
+    var newcomer = MatchRoomClient(random: roomWireRandom(0x3170_0003), clock: RoomSteppingClock(5000), timings: defaults)
+    _ = newcomer.join(code: code, name: "DS B", at: 5000)
+    let newcomerSilent = newcomer.poll(at: 5000 + defaults.joinTimeout)
+    check(roomDeadlineLocal(newcomerSilent) == [.joinFailed(.noResponse)] && roomDeadlineSafety(newcomerSilent).isEmpty,
+          "首次入房等不到回应：记 joinFailed / noResponse，不记房间结束，不要求失能（实际 \(roomDeadlineText(newcomerSilent))）")
+    checkRoomDeadlineCleared(newcomer, "首次入房超时")
+}
