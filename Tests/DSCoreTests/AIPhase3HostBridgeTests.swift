@@ -133,6 +133,35 @@ private func phase3Approval() {
         let signed = try queue.approve(last)
         queue.invalidateAll()
         check(!queue.consume(signed, for: request), "停机作废已签令牌")
+
+        // #314：pending 必须透传精确的 rawRequestJson 与 rawParamsJson，无损保留 64 位大整数与超长字符串，并与 consume 绑定逐字节一致
+        let longPayload = String(repeating: "x", count: 1800) + "-TAIL-314"
+        let exactReq = AIApprovalQueue.Request(
+            session: "big",
+            method: "nt.set",
+            target: "127.0.0.1",
+            params: [
+                "bigUnsafe": .int(9_007_199_254_740_993),
+                "bigMax": .int(Int64.max),
+                "bigMin": .int(Int64.min),
+                "payload": .string(longPayload),
+            ],
+            leaseID: nil
+        )
+        let exactID = try queue.enqueue(exactReq)
+        guard let item = queue.pending.first(where: { $0["id"].stringValue == exactID }) else {
+            check(false, "#314 pending 缺少刚入队的精确审批项")
+            return
+        }
+        let rawParams = item["rawParamsJson"].stringValue ?? ""
+        let rawRequest = item["rawRequestJson"].stringValue ?? ""
+        check(rawParams.contains("9007199254740993"), "#314 rawParamsJson 必须精确保留 2^53+1")
+        check(rawParams.contains("9223372036854775807") && rawParams.contains("-9223372036854775808"),
+              "#314 rawParamsJson 必须精确保留 Int64 极值")
+        check(rawParams.contains("-TAIL-314"), "#314 rawParamsJson 不得截断 1800+ 字符尾部")
+        check(rawParams == AIJSON.encodeToString(exactReq.params) && rawRequest == AIJSON.encodeToString(item["request"]), "#314 rawRequestJson/rawParamsJson 必须与后端绑定完全一致")
+        let exactToken = try queue.approve(exactID)
+        check(queue.consume(exactToken, for: exactReq), "#314 精确请求单次消费通过")
     } catch { check(false, "审批异常 \(error)") }
 }
 
