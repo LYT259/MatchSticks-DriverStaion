@@ -429,6 +429,8 @@ extension BenchRun {
     @discardableResult
     func armMatch(_ label: String, item: String, participants: [String], auto: Int, transition: Int, teleop: Int,
                   hooks: Hooks = Hooks()) -> Round? {
+        // 负对照的持续型故障只作用在它目标的那一局里；每局开局前撤掉，后面的局照常
+        clearNegativeControls()
         note("开局 \(label)：参赛 \(participants.map { instance($0).name }.joined(separator: "、"))，时间表 \(auto) / \(transition) / \(teleop) 秒")
         for (phase, seconds) in [(0, auto), (1, transition), (2, teleop)] {
             let reply = host.room("set_duration", ["phase": phase, "seconds": seconds])
@@ -614,9 +616,11 @@ extension BenchRun {
     // MARK: 2P-1.9 ~ 2P-1.11 基础对局
 
     func scenarioMatches() throws {
-        // 干净局：全员按时间表跑完，用来量同步偏差
+        // 干净局：全员按时间表跑完，用来量同步偏差。
+        // duringTeleop 只给负对照用（往没参赛的 C 的记录里做手脚）；正常联测里它什么也不做。
         for index in 1...options.cleanRounds {
-            playMatch("clean-\(index)", item: "2P-1.9", participants: ["H", "A", "B"], auto: 4, transition: 2, teleop: 4)
+            playMatch("clean-\(index)", item: "2P-1.9", participants: ["H", "A", "B"], auto: 4, transition: 2, teleop: 4,
+                      hooks: Hooks(duringTeleop: { self.negativeControl("clean-\(index)", "C") }))
         }
         verifyNoVisibleWindows("2P-1.3", "对局进行中")
 
@@ -659,6 +663,8 @@ extension BenchRun {
                                  self.isEnabled(self.host) && self.runState(self.host) == "running", "")
                       self.check("2P-1.11", "按回车的实例仍留在房间里（链路连通、房间没散）",
                                  ["A", "B"].allSatisfy { benchText(self.instance($0).status(), "room.link") == "connected" }, "")
+                      // 负对照：让被停下的 A 从此不再写控制包记录，看事后「停机之后零使能包」的断言会不会被空记录蒙过去
+                      self.negativeControl("local-stop", "A")
                   }))
 
         // Space 急停：停本车并锁存；其他车不受影响；复位后不自动使能

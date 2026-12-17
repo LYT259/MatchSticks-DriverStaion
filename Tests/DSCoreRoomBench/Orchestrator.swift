@@ -19,15 +19,20 @@ func benchRunMain(_ arguments: [String]) -> Never {
         case "--sha": options.sha = iterator.next() ?? ""
         case "--port-base": options.portBase = UInt16(iterator.next() ?? "") ?? options.portBase
         case "--clean-rounds": options.cleanRounds = max(1, Int(iterator.next() ?? "") ?? options.cleanRounds)
+        case "--negative-control": options.negativeControl = iterator.next() ?? ""
         default: break
         }
     }
     guard !options.out.isEmpty, !options.sim.isEmpty else {
-        FileHandle.standardError.write(Data("run: 需要 --out <证据目录> 与 --sim <MatchSticksDriverStaionSim 路径>（可选 --sha、--port-base、--clean-rounds）\n".utf8))
+        FileHandle.standardError.write(Data("run: 需要 --out <证据目录> 与 --sim <MatchSticksDriverStaionSim 路径>（可选 --sha、--port-base、--clean-rounds、--negative-control）\n".utf8))
         exit(2)
     }
     guard FileManager.default.isExecutableFile(atPath: options.sim) else {
         FileHandle.standardError.write(Data("run: 模拟器不可执行：\(options.sim)\n".utf8))
+        exit(2)
+    }
+    if !options.negativeControl.isEmpty, BenchRun.negativeControls[options.negativeControl] == nil {
+        FileHandle.standardError.write(Data("run: 不认识的负对照「\(options.negativeControl)」，可用：\(BenchRun.negativeControls.keys.sorted().joined(separator: "、"))\n".utf8))
         exit(2)
     }
     options.selfPath = CommandLine.arguments[0]
@@ -319,6 +324,8 @@ final class BenchRun: @unchecked Sendable {
         var cleanRounds = 3
         /// reanalyze：被重算的证据目录。正常联测是空的。
         var reanalysisOf = ""
+        /// 负对照：往指定实例的证据记录里做手脚的故障名（见 BenchRun.negativeControls）。正常联测是空的。
+        var negativeControl = ""
     }
 
     /// 一局的记录：谁参赛、什么时候开的赛、时间表、预期怎么收场。
@@ -352,6 +359,9 @@ final class BenchRun: @unchecked Sendable {
     var launches: [String: Int] = [:]
     /// 每个实例历次进程的证据目录，按先后。读证据时全部按时间窗口过滤着读。
     var launchDirectories: [String: [String]] = [:]
+    /// 每个实例历次进程的结束时刻，与 launchDirectories 一一对应：编排器发出退出命令或 kill 的那一刻，之后那个进程不再发包。
+    /// 还没结束（或旧证据里没记）的为 nil。证据窗口的终点不能越过它，否则一段已经没人写的记录会被当成「记录断了」。
+    var launchEnds: [String: [UInt64?]] = [:]
     var order: [String] = []
     var sims: [String: SimHandle] = [:]
     var relay: LinkRelay?
@@ -369,6 +379,20 @@ final class BenchRun: @unchecked Sendable {
     }
 
     var latencyMoments: [LatencyMoment] = []
+    /// 场景里登记的「这段时间里不该有使能包」断言（expectNeverEnabled）。收尾之后在 analyze() 里逐条判，那时记录不再变动。
+    struct ZeroEnableWindow {
+        var label: String
+        var item: String
+        var what: String
+        var instance: String
+        var after: After
+    }
+
+    var zeroEnableWindows: [ZeroEnableWindow] = []
+    /// 读过的整份控制包记录，按实例记着；文件大小没变就不重读。
+    var recordCache: [String: (sizes: [Int64], read: ControlRecordRead)] = [:]
+    /// 这一轮做过的负对照（故障名@局/实例）；正常联测是空的。
+    var negativeControlsApplied: [String] = []
     var pings: [String: [[String: UInt64]]] = [:]
     var udpProbe: [(sent: UInt64, received: UInt64, echoed: UInt64)] = []
     var calibration: [String: Any] = [:]
@@ -505,7 +529,46 @@ final class BenchRun: @unchecked Sendable {
         return handle
     }
 
-    /// 读一份 run 留下的证据目录，把事后分析要用的现场还原出来：局次清单、各实例历次进程的证据目录、关键时刻。
+    // MARK: 负对照
+
+    /// 负对照能往证据记录里做手脚的几种故障，以及各在哪一局、哪个实例上做。只在 run 带 --negative-control 时生效。
+    /// 它证明的是断言本身：读的确实是这份记录，而且能被弄失败。一轮只做一种，做过的记进汇总。
+    /// 三条断言路径各有「加料」（追加一个使能包）与「抽走证据」（坏行、缺时间戳、判读不了、记录中断）两类手脚。
+    static let negativeControls: [String: (label: String, instance: String, what: String)] = [
+        "forged-enable": (label: "race-teleop", instance: "A", what: "追加一个带使能位的控制包记录"),
+        "corrupt-line": (label: "race-teleop", instance: "A", what: "追加一行被截断的记录"),
+        "missing-timestamp": (label: "race-teleop", instance: "A", what: "之后的控制包记录不写时间戳"),
+        "undecodable": (label: "race-teleop", instance: "A", what: "之后的控制包记录不带使能位与模式"),
+        "stop-recording": (label: "race-teleop", instance: "A", what: "之后不再写控制包记录"),
+        "forged-enable-spectator": (label: "clean-1", instance: "C", what: "给没参赛的实例追加一个带使能位的控制包记录"),
+        "undecodable-spectator": (label: "clean-1", instance: "C", what: "没参赛的实例之后的控制包记录不带使能位与模式"),
+        "stop-recording-after-stop": (label: "local-stop", instance: "A", what: "被回车停下的实例之后不再写控制包记录"),
+    ]
+
+    /// 是不是持续型的故障（之后每个控制包记录都受影响，要到下一局开局才撤）。
+    static func negativeControlPersists(_ fault: String) -> Bool {
+        ["missing-timestamp", "undecodable", "stop-recording"].contains { fault.hasPrefix($0) }
+    }
+
+    /// 到了目标局的目标实例，就往它的证据记录里做手脚。别的局、别的实例上一声不响地什么也不做。
+    func negativeControl(_ label: String, _ identifier: String) {
+        let fault = options.negativeControl
+        guard !fault.isEmpty, let target = BenchRun.negativeControls[fault], target.label == label, target.instance == identifier else { return }
+        let reply = instance(identifier).call(["cmd": "evidenceFault", "fault": fault])
+        negativeControlsApplied.append("\(fault)@\(label)/\(identifier)")
+        note("负对照：往 \(identifier) 的控制包记录里做了手脚（\(fault)：\(target.what)）。预期针对它的零使能断言失败；"
+             + "这一轮的结论不能当联测结果用")
+        check("负对照", "实例 \(identifier) 接受了证据故障注入命令", (reply?["ok"] as? Bool) == true, "\(reply?["result"] ?? "没有回复")")
+    }
+
+    /// 撤掉持续型的负对照故障。每局开局前调一次：故障只作用在目标局里，后面的局照常。
+    func clearNegativeControls() {
+        guard !options.negativeControl.isEmpty, BenchRun.negativeControlPersists(options.negativeControl) else { return }
+        for identifier in order { _ = instance(identifier).call(["cmd": "evidenceFault", "fault": "clear"]) }
+    }
+
+    /// 读一份 run 留下的证据目录，把事后分析要用的现场还原出来：局次清单、各实例历次进程的证据目录与结束时刻、
+    /// 登记过的零使能断言、关键时刻。
     /// 不启动任何进程（实例句柄都没有进程，读数里它们一律算已退出）。四个实例无论有没有目录都列进来，
     /// 缺目录的实例读出来是空记录，由分析里的判据去报，不在这里悄悄跳过。
     func loadEvidence(from evidence: String) throws {
@@ -555,6 +618,35 @@ final class BenchRun: @unchecked Sendable {
                                                    ports: (0, 0, 0), gate: "", roomSeed: nil)
             if !directories.isEmpty { launchDirectories[identifier] = directories }
             order.append(identifier)
+        }
+        // 各次进程的结束时刻：cleanup.json 里有就照读。更早的证据没有这一项——收尾时还活着的进程以收尾开始那一刻为界；
+        // 场景里就退出的（被 kill -9 或正常退出的房主）当时没记下时刻，留空，由窗口的兜底时刻去兜。
+        if let cleanupText = try? String(contentsOfFile: evidence + "/cleanup.json", encoding: .utf8), let cleanup = benchParse(cleanupText) {
+            let recorded = cleanup["launchEnds"] as? [String: [Any]] ?? [:]
+            let began = (cleanup["beganAt"] as? NSNumber)?.uint64Value
+            var exitedInScenario = Set<String>()
+            for (key, value) in cleanup["exits"] as? [String: Any] ?? [:]
+            where ((value as? [String: Any])?["exitedDuringScenario"] as? Bool) == true {
+                exitedInScenario.insert(key)
+            }
+            for identifier in ["H", "A", "B", "C"] {
+                let count = launchDirectories[identifier]?.count ?? 0
+                guard count > 0 else { continue }
+                launchEnds[identifier] = (1...count).map { index in
+                    if let value = recorded[identifier]?[index - 1] { return (value as? NSNumber)?.uint64Value }
+                    return exitedInScenario.contains("\(identifier)#\(index)") ? nil : began
+                }
+            }
+        }
+        // 登记过的零使能断言（有 zero-enable-windows.json 的证据才有）
+        if let text = try? String(contentsOfFile: evidence + "/zero-enable-windows.json", encoding: .utf8), let object = benchParse(text),
+           let windows = object["windows"] as? [[String: Any]] {
+            for entry in windows {
+                guard let label = entry["label"] as? String, let identifier = entry["instance"] as? String,
+                      let after = After(rawValue: entry["after"] as? String ?? "") else { continue }
+                zeroEnableWindows.append(ZeroEnableWindow(label: label, item: entry["item"] as? String ?? "", what: entry["what"] as? String ?? "",
+                                                          instance: identifier, after: after))
+            }
         }
         if let text = try? String(contentsOfFile: evidence + "/latencies.json", encoding: .utf8), let object = benchParse(text),
            let moments = object["moments"] as? [[String: Any]] {
@@ -640,6 +732,7 @@ final class BenchRun: @unchecked Sendable {
         }
         handle.relocate(to: directory)
         launchDirectories[identifier, default: []].append(directory)
+        launchEnds[identifier, default: []].append(nil)
         var config: [String: Any] = ["id": identifier, "name": name, "dir": directory, "gate": gate,
                                      "robot": ["control": NSNumber(value: ports.control), "response": NSNumber(value: ports.response),
                                                "tcp": NSNumber(value: ports.tcp)]]
@@ -795,6 +888,7 @@ final class BenchRun: @unchecked Sendable {
             }
             guard let process = instances[identifier]?.process, process.isRunning else { continue }
             let key = identifier + "#" + String(launches[identifier] ?? 1)
+            noteLaunchEnd(identifier, at: benchNowNS())
             _ = instances[identifier]?.call(["cmd": "quit"], timeout: 5)
             let deadline = benchNowNS() &+ 5_000_000_000
             while process.isRunning, benchNowNS() < deadline { Thread.sleep(forTimeInterval: 0.02) }
@@ -863,6 +957,8 @@ final class BenchRun: @unchecked Sendable {
                    "busyPorts": busy.map { NSNumber(value: $0) }, "portsStillListedWithAProcess": held.map { NSNumber(value: $0) },
                    "relayPairsLeft": NSNumber(value: relay?.pairCount ?? 0),
                    "launchDirectories": launchDirectories, "leftoverProcesses": leftover,
+                   // 各次进程的结束时刻（与 launchDirectories 一一对应，没记下的是 null）：离线重算时窗口以此为界
+                   "launchEnds": launchEnds.mapValues { $0.map { $0.map { NSNumber(value: $0) } ?? NSNull() } },
                    "productionDirectoryChanged": changed, "productionDirectoryRemoved": removed]
         writeJSON(cleanup, to: options.out + "/cleanup.json")
     }
@@ -967,23 +1063,6 @@ final class BenchRun: @unchecked Sendable {
 
     // MARK: 事后分析（读各实例落盘的控制包）
 
-    /// 旧版读数，只剩 assertNeverEnabled 在用（#311 修复时换成模块里的判定）。
-    struct LegacyControlEdges {
-        var autoEnable: UInt64?
-        var transitionDisable: UInt64?
-        var teleopEnable: UInt64?
-        var endDisable: UInt64?
-        var enabledPackets = 0
-        var packets = 0
-        /// 各给定时刻之后的首个使能包 / 失能包。
-        var enabledAfter: [UInt64: UInt64] = [:]
-        var disabledAfter: [UInt64: UInt64] = [:]
-        /// 各给定时刻之后还出现过使能包（本机停机之后不该再有）。
-        var enabledAfterMoment: [UInt64: Int] = [:]
-        /// 各关键时刻的首个失能包之后，又出现的使能包个数。
-        var enabledAfterDisable: [UInt64: Int] = [:]
-    }
-
     /// 某个实例历次进程的房间事件记录（kind / value / detail / seq，以及实例状态泵观察到它的时间 t），按时间排好。
     func roomEventRecords(_ identifier: String) -> [[String: Any]] {
         var records: [[String: Any]] = []
@@ -1008,50 +1087,95 @@ final class BenchRun: @unchecked Sendable {
         evidenceDirectories(for: identifier).map { $0 + "/control.jsonl" }
     }
 
-    /// 一个实例的控制包记录在一段时间窗口 [from, to] 里的读数，历次进程一起读。
-    func controlRecord(_ identifier: String, from: UInt64, to: UInt64) -> ControlRecordRead {
-        ControlRecord.read(files: controlRecordFiles(identifier), from: from, to: to)
-    }
-
-    /// 旧版读数（只剩 assertNeverEnabled 在用）：读一个实例的控制包记录，按时间窗口取四个切点、使能包总数，
-    /// 以及各关键时刻之后的首个使能 / 失能包。
-    func controlEdges(_ identifier: String, from: UInt64, to: UInt64, moments: [UInt64] = []) -> LegacyControlEdges {
-        var edges = LegacyControlEdges()
-        for directory in evidenceDirectories(for: identifier) {
-            edges = controlEdges(edges, file: directory + "/control.jsonl", from: from, to: to, moments: moments)
+    /// 一个实例整份控制包记录的读数（不限窗口，历次进程一起读）。文件大小没变就用上一次读的：
+    /// 事后分析对同一个实例要按十几个窗口各取一次，没必要每次都把几万行重新解析一遍。
+    func fullControlRecord(_ identifier: String) -> ControlRecordRead {
+        let files = controlRecordFiles(identifier)
+        let sizes = files.map { path in
+            Int64((try? URL(fileURLWithPath: path).resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? -1)
         }
-        return edges
+        if let cached = recordCache[identifier], cached.sizes == sizes { return cached.read }
+        let read = ControlRecord.read(files: files, from: 0, to: UInt64.max)
+        recordCache[identifier] = (sizes, read)
+        return read
     }
 
-    private func controlEdges(_ edges: LegacyControlEdges, file path: String, from: UInt64, to: UInt64, moments: [UInt64]) -> LegacyControlEdges {
-        var edges = edges
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return edges }
-        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-            guard line.contains("\"dir\":\"controlOut\""), let packet = benchParse(String(line)),
-                  let at = (packet["t"] as? NSNumber)?.uint64Value, at >= from else { continue }
-            if at > to { continue }
-            edges.packets += 1
-            guard let enabled = packet["enabled"] as? Bool, let mode = benchNumber(packet, "mode") else { continue }
-            if edges.autoEnable == nil, enabled, mode == 2 { edges.autoEnable = at }
-            if let auto = edges.autoEnable, edges.transitionDisable == nil, at > auto, !enabled { edges.transitionDisable = at }
-            if let transition = edges.transitionDisable, edges.teleopEnable == nil, at > transition, enabled, mode == 0 { edges.teleopEnable = at }
-            if let teleop = edges.teleopEnable, edges.endDisable == nil, at > teleop, !enabled { edges.endDisable = at }
-            if enabled { edges.enabledPackets += 1 }
-            for moment in moments where at >= moment {
-                if enabled {
-                    if edges.enabledAfter[moment] == nil { edges.enabledAfter[moment] = at }
-                    // 「处理完之后不该再有使能包」数的是首个失能包之后又冒出来的那些；事件那一瞬还在使能的最后一个常规包不算
-                    if let first = edges.disabledAfter[moment], at > first { edges.enabledAfterDisable[moment, default: 0] += 1 }
-                } else if edges.disabledAfter[moment] == nil {
-                    edges.disabledAfter[moment] = at
+    /// 一个实例的控制包记录在一段时间窗口 [from, to] 里的读数。
+    func controlRecord(_ identifier: String, from: UInt64, to: UInt64) -> ControlRecordRead {
+        fullControlRecord(identifier).narrowed(from: from, to: to)
+    }
+
+    /// 记下某个实例当前这个进程的结束时刻（见 launchEnds）。只往早了改。
+    func noteLaunchEnd(_ identifier: String, at moment: UInt64) {
+        guard var ends = launchEnds[identifier], let current = ends.last else { return }
+        ends[ends.count - 1] = current.map { min($0, moment) } ?? moment
+        launchEnds[identifier] = ends
+    }
+
+    /// 某个实例在某个时刻之后才结束的那个进程的结束时刻；没有（还在跑，或旧证据里没记）就是 nil。
+    func launchEnd(_ identifier: String, after moment: UInt64) -> UInt64? {
+        (launchEnds[identifier] ?? []).compactMap { $0 }.first { $0 > moment }
+    }
+
+    /// 某个实例在某个时刻之后下一次被武装的时刻：后面第一个把它列为参赛者的局的开赛命令时刻（武装紧随其后）。没有就是 nil。
+    /// 按编排器自己的局次记录算，不读实例的房间事件。
+    func nextArmedRound(_ identifier: String, after moment: UInt64) -> UInt64? {
+        rounds.first { $0.startedAt > moment && $0.participants.contains(identifier) }?.startedAt
+    }
+
+    /// 一段证据窗口在某个实例上的终点（规则见 EvidenceWindowEnd.resolve）。兜底时刻通常是「现在」或这一局结束之后。
+    func evidenceWindowEnd(_ identifier: String, after moment: UInt64, fallback: UInt64) -> (at: UInt64, bound: EvidenceWindowEnd.Bound) {
+        EvidenceWindowEnd.resolve(after: moment, fallback: fallback, nextArming: nextArmedRound(identifier, after: moment),
+                                  launchEnds: launchEnds[identifier] ?? [])
+    }
+
+    /// 逐条判「这段时间里不该有使能包」。每条窗口的起止、终点的依据、读数与判定写进 zero-enable-windows.json。
+    /// after = firstDisable 的窗口以这个实例这一局的第一个失能包为锚点，找不到锚点就直接判不通过。
+    func evaluateZeroEnableWindows() {
+        var entries: [[String: Any]] = []
+        for window in zeroEnableWindows {
+            guard let round = rounds.last(where: { $0.label == window.label }) else {
+                check(window.item, "\(window.label)：找不到这一局的记录", false, "")
+                continue
+            }
+            let end = evidenceWindowEnd(window.instance, after: round.startedAt, fallback: benchNowNS())
+            let record = controlRecord(window.instance, from: round.startedAt, to: end.at)
+            var from = round.startedAt
+            var verdict: NoEnableCheck.Verdict
+            switch window.after {
+            case .start:
+                verdict = NoEnableCheck.verdict(record, from: from, to: end.at)
+            case .firstDisable:
+                if let anchor = ControlEdges.compute(record.packets).transitionDisable {
+                    from = anchor
+                    verdict = NoEnableCheck.verdict(record.narrowed(from: anchor, to: end.at), from: anchor, to: end.at)
+                } else {
+                    verdict = NoEnableCheck.rejected(["这一局里没找到它的第一个失能包（首个 Auto 使能包之后）"])
                 }
             }
+            check(window.item, "\(window.label)：\(window.what)零使能包（窗口里 \(verdict.packets) 个控制包）", verdict.passed,
+                  verdict.problems.joined(separator: "；"))
+            entries.append(["label": window.label, "item": window.item, "instance": window.instance, "what": window.what,
+                            "after": window.after.rawValue, "tRoundStart": NSNumber(value: round.startedAt),
+                            "tFrom": NSNumber(value: from), "tTo": NSNumber(value: end.at), "endBound": end.bound.name,
+                            "packets": NSNumber(value: verdict.packets), "enabledPackets": NSNumber(value: verdict.enabledPackets),
+                            "firstEnabledPacket": verdict.firstEnabledPacket.map { NSNumber(value: $0) } ?? NSNull(),
+                            "passed": verdict.passed, "problems": verdict.problems])
         }
-        return edges
+        writeJSON(["note": "「这段时间里不该有使能包」的逐条判定。窗口从这个实例这一局的第一个失能包（after = firstDisable）或开赛命令（after = start）起，"
+                           + "到它下一次被武装之前（endBound = nextArming）或它的进程结束（endBound = launchEnd）为止，两道截止都没有就到兜底时刻（fallback）。"
+                           + "先看记录站不站得住、全不全，再数使能包；problems 为空才是通过",
+                   "allowedGapNanoseconds": NSNumber(value: NoEnableCheck.allowedGap),
+                   "windows": entries], to: options.out + "/zero-enable-windows.json")
     }
 
     func analyze() {
-        begin("2P-1.9", "同步偏差与停机时延（读控制包记录）")
+        begin("2P-1.9", "同步偏差、零使能断言与停机时延（读控制包记录）")
+        // 场景里登记的零使能断言在这里判：收尾之后，各实例的记录不再变动
+        evaluateZeroEnableWindows()
+        if !options.reanalysisOf.isEmpty, zeroEnableWindows.isEmpty, !rounds.isEmpty {
+            note("这份证据没有登记零使能断言的窗口（更早的驱动把它们写在场景里、当场判，结果在它自己的 checks.jsonl 里），那几条在这里不重算")
+        }
         var perRound: [[String: Any]] = []
         var cleanSpreads: [String: [Double]] = [:]
         var pairSpreads: [String: [Double]] = [:]
@@ -1075,10 +1199,12 @@ final class BenchRun: @unchecked Sendable {
                 for edge in ScheduleEdge.allCases { times[edge.edgeKey] = NSNumber(value: edges[identifier]!.timestamp(for: edge) ?? 0) }
                 entry[identifier + ".edges"] = times
             }
-            // 未参赛的成员：整局零使能包
+            // 未参赛的成员：整局零使能包。和别的零使能断言同一个判据——记录站得住、盖得住，数出来的 0 个才算数
             for identifier in order where !round.participants.contains(identifier) {
-                check("2P-1.7", "\(round.label)：未 Ready 的 \(identifier) 整局零使能包（收到 \(edges[identifier]!.packets) 个控制包）",
-                      edges[identifier]!.enabledPackets == 0, "出现了 \(edges[identifier]!.enabledPackets) 个使能包")
+                let end = evidenceWindowEnd(identifier, after: round.startedAt, fallback: to)
+                let verdict = NoEnableCheck.verdict(controlRecord(identifier, from: round.startedAt, to: end.at), from: round.startedAt, to: end.at)
+                check("2P-1.7", "\(round.label)：未 Ready 的 \(identifier) 整局零使能包（收到 \(verdict.packets) 个控制包）",
+                      verdict.passed, verdict.problems.joined(separator: "；"))
             }
             var spreads: [String: Any] = [:]
             var roundLateness: [String: NSNumber] = [:]
@@ -1146,28 +1272,41 @@ final class BenchRun: @unchecked Sendable {
         var latencies: [[String: Any]] = []
         for moment in latencyMoments {
             // 窗口止于这个实例下一次被武装（之后的使能属于下一局）；没有下一局就往后看 30 秒。
-            let until = min(moment.at &+ 30_000_000_000, nextArming(moment.instance, after: moment.at).map { $0 &- 50_000_000 } ?? UInt64.max)
-            let after = AfterMoment.compute(moment.at, in: controlRecord(moment.instance, from: moment.at &- 50_000_000, to: until).packets)
+            // 再以这个实例的进程结束为界：最后一局的窗口原本会伸到收尾之后，那时记录早就不再增长。
+            let until = min(moment.at &+ 30_000_000_000, nextArming(moment.instance, after: moment.at).map { $0 &- 50_000_000 } ?? UInt64.max,
+                            launchEnd(moment.instance, after: moment.at) ?? UInt64.max)
+            let record = controlRecord(moment.instance, from: moment.at, to: until)
+            let after = AfterMoment.compute(moment.at, in: record.packets)
             var entry: [String: Any] = ["name": moment.name, "instance": moment.instance, "tEvent": NSNumber(value: moment.at),
                                         "tIssued": NSNumber(value: moment.issued), "windowEnd": NSNumber(value: until),
                                         "limitMilliseconds": moment.limitMilliseconds.map { NSNumber(value: $0) } ?? NSNull()]
             if let first = after.firstDisabled {
                 let sinceDone = Double(first &- moment.at) / 1_000_000
                 let sinceIssued = moment.issued > 0 ? Double(first &- moment.issued) / 1_000_000 : sinceDone
-                let afterwards = after.enabledAfterFirstDisable
+                // 处理完之后、到窗口结束之前不该再有使能包。数使能包之前先看这段记录站不站得住、全不全：
+                // 只数读得出来的使能包，记录是空的或者中途断了也会得到 0 个（#311）
+                let verdict = NoEnableCheck.verdict(record, from: moment.at, to: until, countFrom: first)
+                let afterwards = verdict.enabledPackets
                 entry["firstDisabledPacket"] = NSNumber(value: first)
                 entry["millisecondsAfterHandled"] = NSNumber(value: sinceDone)
                 entry["millisecondsAfterIssued"] = NSNumber(value: sinceIssued)
-                // 处理完之后、这个实例下一次被武装之前，不该再有使能包
                 entry["enabledPacketsAfterFirstDisable"] = NSNumber(value: afterwards)
+                entry["packetsInWindow"] = NSNumber(value: verdict.packets)
+                entry["evidenceProblems"] = verdict.problems
                 if let limit = moment.limitMilliseconds {
+                    // 失败明细只写真正没满足的那几条：慢了、之后又使能了、证据站不住或盖不住
+                    var why: [String] = []
+                    if sinceDone > limit { why.append("首个失能包在 \(sinceDone) ms，超过上限") }
+                    if afterwards > 0 { why.append("之后仍有 \(afterwards) 个使能包") }
+                    why += verdict.problems
                     check("2P-1.12", "\(moment.name)：\(moment.instance) 在 \(String(format: "%.2f", sinceDone)) ms 内发出首个失能控制包（上限 \(Int(limit)) ms），之后到下一次武装前使能包 \(afterwards) 个",
-                          sinceDone <= limit && afterwards == 0, "首个失能包在 \(sinceDone) ms；之后仍有 \(afterwards) 个使能包")
+                          sinceDone <= limit && verdict.passed, why.joined(separator: "；"))
                 }
             } else {
                 entry["firstDisabledPacket"] = NSNull()
                 if let limit = moment.limitMilliseconds {
-                    check("2P-1.12", "\(moment.name)：\(moment.instance) 在 \(Int(limit)) ms 内发出首个失能控制包", false, "30 秒内没有看到失能控制包")
+                    check("2P-1.12", "\(moment.name)：\(moment.instance) 在 \(Int(limit)) ms 内发出首个失能控制包", false,
+                          "到窗口结束（\(String(format: "%.2f", Double(until &- moment.at) / 1_000_000_000)) 秒后）都没有看到失能控制包")
                 }
             }
             latencies.append(entry)
@@ -1189,6 +1328,9 @@ final class BenchRun: @unchecked Sendable {
         let summary: [String: Any] = [
             "baselineSHA": options.sha,
             "reanalysisOf": options.reanalysisOf,
+            "negativeControl": options.negativeControl,
+            "negativeControlsApplied": negativeControlsApplied,
+            "zeroEnableWindows": NSNumber(value: zeroEnableWindows.count),
             "startedAt": NSNumber(value: startedAt),
             "startedWallClock": ISO8601DateFormatter().string(from: Date()),
             "endedAt": NSNumber(value: benchNowNS()),
@@ -1202,6 +1344,10 @@ final class BenchRun: @unchecked Sendable {
         ]
         writeJSON(summary, to: options.out + "/summary.json")
         print("\n== 汇总：\(checkCount) 项检查，\(failures) 项失败，\(unverifiedCount) 项未验证；证据目录 \(options.out)")
+        if !options.negativeControl.isEmpty {
+            print("!! 这是负对照（\(options.negativeControl)），证据记录被故意做过手脚，预期失败；不能当联测结果用")
+            fflush(stdout)
+        }
         for item in items.keys.sorted() {
             let entry = items[item] as! [String: Any]
             print("   \(item)：\(entry["status"]!)（通过 \(entry["passed"]!)，失败 \(entry["failed"]!)，未验证 \(entry["unverified"]!)）")

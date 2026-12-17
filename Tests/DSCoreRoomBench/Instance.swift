@@ -55,6 +55,8 @@ final class BenchInstance: @unchecked Sendable {
     private var seenRoomEventSeq: UInt64 = 0
     private var lastKey = ""
     private var lastTickKind = ""
+    /// 负对照时往控制包记录里做手脚的方式（missing-timestamp / undecodable / stop-recording）；平时是 nil。受 stateLock 保护。
+    private var evidenceFault: String?
 
     private struct Invalid: Error, CustomStringConvertible {
         let description: String
@@ -326,15 +328,28 @@ final class BenchInstance: @unchecked Sendable {
         switch direction {
         case .controlOut:
             let hex = benchHex(data)
+            stateLock.lock()
+            let fault = evidenceFault
+            stateLock.unlock()
+            // 负对照：按编排器的要求把这份记录弄坏（见 Orchestrator 的 negativeControl）。只改写下来的行，不碰控制环；
+            // 动过手脚的行都带 forged 标记，一眼看得出不是控制环发的。
+            if fault == "stop-recording" { return }
             guard let packet = NICodec.decodeControl(data) else {
                 packets.write(["t": NSNumber(value: at), "dir": "controlOut", "decoded": false, "bytes": NSNumber(value: data.count), "hex": hex])
                 return
             }
-            packets.write(["t": NSNumber(value: at), "dir": "controlOut", "seq": NSNumber(value: packet.seq),
-                           "enabled": packet.control.enabled, "estop": packet.control.estop,
-                           "mode": NSNumber(value: packet.control.mode.rawValue), "alliance": NSNumber(value: packet.alliance.rawValue),
-                           "restartCode": packet.request.restartCode, "rebootRoboRIO": packet.request.rebootRoboRIO,
-                           "bytes": NSNumber(value: data.count), "hex": hex])
+            var line: [String: Any] = ["t": NSNumber(value: at), "dir": "controlOut", "seq": NSNumber(value: packet.seq),
+                                       "enabled": packet.control.enabled, "estop": packet.control.estop,
+                                       "mode": NSNumber(value: packet.control.mode.rawValue), "alliance": NSNumber(value: packet.alliance.rawValue),
+                                       "restartCode": packet.request.restartCode, "rebootRoboRIO": packet.request.rebootRoboRIO,
+                                       "bytes": NSNumber(value: data.count), "hex": hex]
+            if fault == "undecodable" {
+                for key in ["seq", "enabled", "estop", "mode", "alliance", "restartCode", "rebootRoboRIO"] { line.removeValue(forKey: key) }
+                line["decoded"] = false
+            }
+            if fault == "missing-timestamp" { line.removeValue(forKey: "t") }
+            if let fault { line["forged"] = "negativeControl:" + fault }
+            packets.write(line)
         case .responseIn:
             let hex = benchHex(data)
             guard let packet = NICodec.decodeResponse(data) else {
@@ -435,11 +450,47 @@ final class BenchInstance: @unchecked Sendable {
             let at = benchNowNS()
             markers.write(["t": NSNumber(value: at), "label": request["label"] as? String ?? ""])
             return (true, ["t": NSNumber(value: at)])
+        case "evidenceFault":
+            return evidenceFault(request["fault"] as? String ?? "")
         case "quit":
             return (true, "quitting")
         default:
             return (false, "未知的命令：\(request["cmd"] ?? "")")
         }
+    }
+
+    // MARK: 证据故障（负对照）
+
+    /// 往本实例的证据记录里做手脚，证明编排器的断言读的确实是这份记录、而且能被弄失败。
+    /// 只动 control.jsonl：不改控制环、不改桥接层，机器人链路上发的包一个都不变。
+    /// 动过手脚的行都带 `forged` 字段；三种持续型的（之后每个控制包都受影响）由 `clear` 恢复。
+    private func evidenceFault(_ fault: String) -> (Bool, Any) {
+        switch fault {
+        case "forged-enable", "forged-enable-spectator":
+            // 追加一行像模像样的使能控制包：字节是真的按协议编出来的，时刻取现在
+            var control = ControlWord()
+            control.enabled = true
+            control.mode = .teleoperated
+            let wire = NICodec.controlPacket(seq: 0, control: control, request: RequestWord(), alliance: .red1, joysticks: [])
+            packets.write(["t": NSNumber(value: benchNowNS()), "dir": "controlOut", "seq": NSNumber(value: 0),
+                           "enabled": true, "estop": false, "mode": NSNumber(value: 0), "alliance": NSNumber(value: 0),
+                           "restartCode": false, "rebootRoboRIO": false, "bytes": NSNumber(value: wire.count),
+                           "hex": benchHex(wire), "forged": "negativeControl:" + fault])
+        case "corrupt-line":
+            packets.write(line: "{\"alliance\":0,\"bytes\":1024,\"dir\":\"controlOut\",\"enab")
+        case "clear":
+            stateLock.lock()
+            evidenceFault = nil
+            stateLock.unlock()
+        case let name where ["missing-timestamp", "undecodable", "stop-recording"].contains(where: { name.hasPrefix($0) }):
+            // 持续型：记下是哪一种，之后每个控制包记录都照它改写（见 record）
+            stateLock.lock()
+            evidenceFault = ["missing-timestamp", "undecodable", "stop-recording"].first { name.hasPrefix($0) }
+            stateLock.unlock()
+        default:
+            return (false, "未知的证据故障：\(fault)")
+        }
+        return (true, fault)
     }
 
     private static func responsePacket(estop: Bool) -> NICodec.ResponsePacket {
