@@ -41,7 +41,7 @@ extension BenchRun {
                       _ = self.memberA.call(["cmd": "gateOverride", "refusal": "watchdogUnhealthy"])
                       // 负对照：往 A 的控制包记录里做手脚（正常联测里什么也不做）。做在局内、锚点（过渡段失能）之后：
                       // 零使能断言要到收尾才判，「之后不再写记录」这类手脚离窗口终点足够远，才看得出记录断了
-                      self.negativeControl("race-teleop", "A")
+                      self.negativeControl("race-teleop", "A", at: .beforeTeleop)
                   }), completesNaturally: false)
         let aView = benchPath(memberA.status(), "room.run") as? [String: Any] ?? [:]
         check("2P-1.8", "Teleop 再使能前撤去放行条件：过渡段之后不再使能，本局作废 teleopRefused、refusal = watchdogUnhealthy",
@@ -124,7 +124,7 @@ extension BenchRun {
                                  "stage=\(benchText(b.status(), "room.stage") ?? "nil") run=\(self.runState(b)) locked=\(benchFlag(b.status(), "room.controlsLocked")) matchArmed \(armedBefore) → \(armedCount())")
                       // 负对照：往 B 的记录里追加一个带使能位的包（正常联测里什么也不做）。等 B 确实失能之后再做：
                       // 事件那一瞬还在使能的常规包不算，追加得太早会落在首个失能包之前
-                      self.negativeControl("kick", "B")
+                      self.negativeControl("kick", "B", at: .kick)
                   }), completesNaturally: false, backToIdle: ["B"])
     }
 

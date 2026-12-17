@@ -617,12 +617,14 @@ extension BenchRun {
 
     func scenarioMatches() throws {
         // 干净局：全员按时间表跑完，用来量同步偏差。
-        // duringTeleop 只给负对照用（往没参赛的 C、或参赛的 B 的记录里做手脚）；正常联测里它什么也不做。
+        // beforeTeleop / duringTeleop 只给负对照用（往没参赛的 C、或参赛的 B 的记录里做手脚）；正常联测里它们什么也不做。
         for index in 1...options.cleanRounds {
             playMatch("clean-\(index)", item: "2P-1.9", participants: ["H", "A", "B"], auto: 4, transition: 2, teleop: 4,
-                      hooks: Hooks(duringTeleop: {
-                          self.negativeControl("clean-\(index)", "C")
-                          self.negativeControl("clean-\(index)", "B")
+                      hooks: Hooks(beforeTeleop: {
+                          self.negativeControl("clean-\(index)", "B", at: .beforeTeleop)
+                      }, duringTeleop: {
+                          self.negativeControl("clean-\(index)", "C", at: .duringTeleop)
+                          self.negativeControl("clean-\(index)", "B", at: .duringTeleop)
                       }))
         }
         verifyNoVisibleWindows("2P-1.3", "对局进行中")
@@ -649,7 +651,7 @@ extension BenchRun {
                           self.noteLatency("房主中止本局", self.instance(identifier), abortTiming)
                       }
                       // 负对照：往房主的记录里追加一个带使能位的包（正常联测里什么也不做）
-                      self.negativeControl("abort", "H")
+                      self.negativeControl("abort", "H", at: .abort)
                   }), expectEndReason: "abortedByHost", completesNaturally: false)
 
         // 本机回车（前台 / 全局）：只停本车
@@ -673,7 +675,7 @@ extension BenchRun {
                       self.check("2P-1.11", "按回车的实例仍留在房间里（链路连通、房间没散）",
                                  ["A", "B"].allSatisfy { benchText(self.instance($0).status(), "room.link") == "connected" }, "")
                       // 负对照：让被停下的 A 从此不再写控制包记录，看事后「停机之后零使能包」的断言会不会被空记录蒙过去
-                      self.negativeControl("local-stop", "A")
+                      self.negativeControl("local-stop", "A", at: .localStop)
                   }))
 
         // Space 急停：停本车并锁存；其他车不受影响；复位后不自动使能

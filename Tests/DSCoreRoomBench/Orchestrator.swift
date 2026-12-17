@@ -553,22 +553,40 @@ final class BenchRun: @unchecked Sendable {
 
     // MARK: 负对照
 
-    /// 负对照能往证据记录里做手脚的几种故障，以及各在哪一局、哪个实例上做。只在 run 带 --negative-control 时生效。
+    /// 负对照在目标局的哪个时刻下手。同一种「停录」做在不同时刻，弄坏的东西不一样：Teleop 再使能之前停，
+    /// Teleop 使能与结束失能两个切点都找不到（#326）；再使能之后停，四个切点都在、结束失能被挪到下一局开局之后（#354）。
+    enum Moment: String {
+        /// Teleop 边界前约 1 秒（过渡段里）
+        case beforeTeleop
+        /// Teleop 边界后约 0.7 秒
+        case duringTeleop
+        /// 房主处理完中止本局之后
+        case abort
+        /// 房主处理完移出成员、被移出的实例确实失能之后
+        case kick
+        /// 被回车停下的实例失能之后
+        case localStop
+    }
+
+    /// 负对照能往证据记录里做手脚的几种故障，以及各在哪一局、哪个实例、哪个时刻做。只在 run 带 --negative-control 时生效。
     /// 它证明的是断言本身：读的确实是这份记录，而且能被弄失败。一轮只做一种，做过的记进汇总。
     /// 零使能断言的三条路径各有「加料」（追加一个使能包）与「抽走证据」（坏行、缺时间戳、判读不了、记录中断）两类手脚；
-    /// 另外三种针对同步统计（干净局缺切点）与停机时延（中止、移出之后的窗口）。
-    static let negativeControls: [String: (label: String, instance: String, what: String)] = [
-        "forged-enable": (label: "race-teleop", instance: "A", what: "追加一个带使能位的控制包记录"),
-        "corrupt-line": (label: "race-teleop", instance: "A", what: "追加一行被截断的记录"),
-        "missing-timestamp": (label: "race-teleop", instance: "A", what: "之后的控制包记录不写时间戳"),
-        "undecodable": (label: "race-teleop", instance: "A", what: "之后的控制包记录不带使能位与模式"),
-        "stop-recording": (label: "race-teleop", instance: "A", what: "之后不再写控制包记录"),
-        "forged-enable-spectator": (label: "clean-1", instance: "C", what: "给没参赛的实例追加一个带使能位的控制包记录"),
-        "undecodable-spectator": (label: "clean-1", instance: "C", what: "没参赛的实例之后的控制包记录不带使能位与模式"),
-        "stop-recording-after-stop": (label: "local-stop", instance: "A", what: "被回车停下的实例之后不再写控制包记录"),
-        "stop-recording-clean-round": (label: "clean-1", instance: "B", what: "干净局里参赛的 B 在 Teleop 段之后不再写控制包记录（结束失能的切点就没了）"),
-        "forged-enable-after-abort": (label: "abort", instance: "H", what: "给房主的记录追加一个带使能位的控制包（中止本局之后）"),
-        "forged-enable-after-kick": (label: "kick", instance: "B", what: "给被移出的 B 的记录追加一个带使能位的控制包"),
+    /// 另外四种针对同步统计（干净局缺切点、干净局的记录中途断开）与停机时延（中止、移出之后的窗口）。
+    static let negativeControls: [String: (label: String, instance: String, moment: Moment, what: String)] = [
+        "forged-enable": (label: "race-teleop", instance: "A", moment: .beforeTeleop, what: "追加一个带使能位的控制包记录"),
+        "corrupt-line": (label: "race-teleop", instance: "A", moment: .beforeTeleop, what: "追加一行被截断的记录"),
+        "missing-timestamp": (label: "race-teleop", instance: "A", moment: .beforeTeleop, what: "之后的控制包记录不写时间戳"),
+        "undecodable": (label: "race-teleop", instance: "A", moment: .beforeTeleop, what: "之后的控制包记录不带使能位与模式"),
+        "stop-recording": (label: "race-teleop", instance: "A", moment: .beforeTeleop, what: "之后不再写控制包记录"),
+        "forged-enable-spectator": (label: "clean-1", instance: "C", moment: .duringTeleop, what: "给没参赛的实例追加一个带使能位的控制包记录"),
+        "undecodable-spectator": (label: "clean-1", instance: "C", moment: .duringTeleop, what: "没参赛的实例之后的控制包记录不带使能位与模式"),
+        "stop-recording-after-stop": (label: "local-stop", instance: "A", moment: .localStop, what: "被回车停下的实例之后不再写控制包记录"),
+        "stop-recording-before-teleop": (label: "clean-1", instance: "B", moment: .beforeTeleop,
+                                         what: "干净局里参赛的 B 从 Teleop 再使能之前起不再写控制包记录（Teleop 使能与结束失能两个切点就找不到了）"),
+        "stop-recording-clean-round": (label: "clean-1", instance: "B", moment: .duringTeleop,
+                                       what: "干净局里参赛的 B 从 Teleop 再使能之后起不再写控制包记录，到下一局开局才恢复（整局的记录中途断开）"),
+        "forged-enable-after-abort": (label: "abort", instance: "H", moment: .abort, what: "给房主的记录追加一个带使能位的控制包（中止本局之后）"),
+        "forged-enable-after-kick": (label: "kick", instance: "B", moment: .kick, what: "给被移出的 B 的记录追加一个带使能位的控制包"),
     ]
 
     /// 是不是持续型的故障（之后每个控制包记录都受影响，要到下一局开局才撤）。
@@ -576,13 +594,14 @@ final class BenchRun: @unchecked Sendable {
         ["missing-timestamp", "undecodable", "stop-recording"].contains { fault.hasPrefix($0) }
     }
 
-    /// 到了目标局的目标实例，就往它的证据记录里做手脚。别的局、别的实例上一声不响地什么也不做。
-    func negativeControl(_ label: String, _ identifier: String) {
+    /// 到了目标局的目标实例、指定的时刻，就往它的证据记录里做手脚。别的局、别的实例、别的时刻上一声不响地什么也不做。
+    func negativeControl(_ label: String, _ identifier: String, at moment: Moment) {
         let fault = options.negativeControl
-        guard !fault.isEmpty, let target = BenchRun.negativeControls[fault], target.label == label, target.instance == identifier else { return }
+        guard !fault.isEmpty, let target = BenchRun.negativeControls[fault], target.label == label, target.instance == identifier,
+              target.moment == moment else { return }
         let reply = instance(identifier).call(["cmd": "evidenceFault", "fault": fault])
-        negativeControlsApplied.append("\(fault)@\(label)/\(identifier)")
-        note("负对照：往 \(identifier) 的控制包记录里做了手脚（\(fault)：\(target.what)）。预期针对它的零使能断言失败；"
+        negativeControlsApplied.append("\(fault)@\(label)/\(identifier)/\(moment.rawValue)")
+        note("负对照：往 \(identifier) 的控制包记录里做了手脚（\(fault)：\(target.what)）。预期针对它的断言失败；"
              + "这一轮的结论不能当联测结果用")
         check("负对照", "实例 \(identifier) 接受了证据故障注入命令", (reply?["ok"] as? Bool) == true, "\(reply?["result"] ?? "没有回复")")
     }
@@ -1194,8 +1213,10 @@ final class BenchRun: @unchecked Sendable {
                 entry["transitionSeconds"] = NSNumber(value: schedule.transition)
                 entry["teleopSeconds"] = NSNumber(value: schedule.teleop)
             }
+            var reads: [String: ControlRecordRead] = [:]
             for identifier in order {
-                edges[identifier] = ControlEdges.compute(controlRecord(identifier, from: round.startedAt, to: to).packets)
+                reads[identifier] = controlRecord(identifier, from: round.startedAt, to: to)
+                edges[identifier] = ControlEdges.compute(reads[identifier]!.packets)
                 entry[identifier + ".enabledPackets"] = NSNumber(value: edges[identifier]!.enabledPackets)
                 var times: [String: NSNumber] = [:]
                 for edge in ScheduleEdge.allCases { times[edge.edgeKey] = NSNumber(value: edges[identifier]!.timestamp(for: edge) ?? 0) }
@@ -1220,6 +1241,11 @@ final class BenchRun: @unchecked Sendable {
                     let missing = ScheduleEdge.allCases.filter { edges[identifier]!.timestamp(for: $0) == nil }
                     check("2P-1.9", "干净局 \(round.label)：\(identifier) 的四个切点在控制包记录里都找到了", missing.isEmpty,
                           "这一局它读到 \(edges[identifier]!.packets) 个控制包，但找不到 \(missing.map { $0.rawValue }.joined(separator: "、")) 的首个对应控制包")
+                    // 记录还得盖住整局（开赛命令到收场后 1 秒）。中途断过再接上的话，四个切点都在、只是落到恢复之后的那一包，
+                    // 极差和迟到量会被悄悄带偏。容差与零使能窗口同一个：1 秒（#354）
+                    let gaps = NoEnableCheck.coverage(reads[identifier] ?? ControlRecordRead(), from: round.startedAt, to: to)
+                    check("2P-1.9", "干净局 \(round.label)：\(identifier) 的控制包记录盖住了整局（开头、相邻两包之间、结尾都没有超过 1 秒的空档）",
+                          gaps.isEmpty, gaps.joined(separator: "；"))
                 }
             }
             for edge in ScheduleEdge.allCases {
