@@ -1521,7 +1521,14 @@ func aiP2SimStopStatusTests() {
           && fresh["control"]["enabled"].boolValue == false && fresh["control"]["requested"].boolValue == false
           && fresh["lease"] == .null && fresh["lastEnd"] == .null,
           "#282: sim start right after the stop connects to the new robot and reports it disabled, carrying nothing over "
-              + "(connected \(restarted["connected"]), robot \(fresh["robot"]), lastEnd \(fresh["lastEnd"]))")
+              + "(connected \(restarted["connected"]), alreadyRunning \(restarted["alreadyRunning"]), "
+              + "new simulator running \(freshRobot?.isRunning ?? false) and not the old one \(freshRobot !== robot); "
+              + "answered robot \(restarted["status"]["robot"]), answered simulator \(restarted["status"]["simulator"]["mode"]), "
+              + "answered control \(restarted["status"]["control"]["enabled"])/\(restarted["status"]["control"]["requested"]), "
+              + "answered lease \(restarted["status"]["lease"]), answered lastEnd \(restarted["status"]["lastEnd"]); "
+              + "read back simulator \(fresh["simulator"]["mode"]), robot \(fresh["robot"]), "
+              + "control \(fresh["control"]["enabled"])/\(fresh["control"]["requested"]), "
+              + "lease \(fresh["lease"]), lastEnd \(fresh["lastEnd"]))")
 
     // run-step 进行中 sim stop：试验收尾、试验位放开，robot 清空
     let (_, box) = aiP2StartRun(alice, aiP2Params(["duration": .double(6), "topics": [.string(AISimTopics.measurement)]]))
@@ -2860,7 +2867,11 @@ func aiP2ProcessSimStopStatusTests() {
           && fresh["simulator"]["mode"].stringValue == "embedded" && fresh["robot"]["connected"].boolValue == true
           && fresh["robot"]["enabledReported"].boolValue == false && fresh["robot"]["estopReported"].boolValue == false
           && fresh["control"]["enabled"].boolValue == false,
-          "sim start right after the stop connects to the new robot and reports it disabled (\(fresh["robot"]))")
+          "sim start right after the stop connects to the new robot and reports it disabled "
+              + "(answered connected \(restarted?.first["result"]["connected"] ?? .null), "
+              + "answered robot \(restarted?.first["result"]["status"]["robot"] ?? .null); "
+              + "read back simulator \(fresh["simulator"]["mode"]), robot \(fresh["robot"]), "
+              + "control \(fresh["control"]["enabled"]))")
     _ = cli(["sim", "stop"])
 }
 
