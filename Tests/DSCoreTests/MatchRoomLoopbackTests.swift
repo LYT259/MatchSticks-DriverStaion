@@ -1737,3 +1737,66 @@ func matchRoomLoopbackLinkRestoredTests() {
           "a notification while a first join is still pending changes nothing")
     abrupt.assertConsistent()
 }
+
+// MARK: - #317 临近房间丢失上限的重连：总期限优先于单次请求的超时
+
+/// 成员失联后留在房间里的等待有总期限（roomLostTimeout）。重连请求挂着的时候到点就要结束房间，
+/// 不留到「发出时刻 + joinTimeout」；逾期到达的回帧一律不采纳。每一帧都经线上字节。
+func matchRoomLoopbackRoomLostDeadlineTests() {
+    var timings = MatchRoomLoopback.timings
+    // 身份保留拉长：临近上限的重连换到的仍是房主的确认，不是拒绝
+    timings.reservationRetention = 60
+    /// 断链后推进 4 秒：失联判定 3 秒，成员一定已在失联等待里。
+    let lostBy: TimeInterval = 4
+    /// 离到点半秒才恢复链路、发出重连。
+    let sent: TimeInterval = 22.4
+    /// 到点之后、请求超时之前。失联判定在断链后 3 秒处成立，按 0.1 秒步进最晚在 3.1 秒，
+    /// 上限 20 秒，到点最晚在 23.1 秒；请求超时 2 秒，最早在 24.4 秒。
+    let overdue: TimeInterval = 23.5
+    check(timings.hostTimeout + 0.1 + timings.roomLostTimeout < overdue && overdue < sent + timings.joinTimeout,
+          "precondition: the probe falls after the room-lost limit and before the request timeout")
+
+    // 周期推进：重连还挂着，到点就结束
+    let polled = roomNet(["a"], timings: timings)
+    polled.cut("a", toHost: false, toClient: false)
+    polled.advance(lostBy)
+    check(polled.client("a")?.stage == .hostLost, "precondition: the member is waiting for the host")
+    _ = polled.notices("a")
+    polled.advance(sent - lostBy)
+    polled.cut("a", toHost: true, toClient: false)
+    polled.nodeCall("a") { client, now in client.linkRestored(at: now) }
+    check(polled.client("a")?.stage == .rejoining, "precondition: the rejoin is sent half a second before the limit")
+    polled.advance(overdue - sent)
+    check(roomLocal(polled.notices("a")) == [.roomEnded(.hostLost)] && polled.client("a")?.stage == .entry,
+          "the room-lost limit ends the room while the rejoin request is still pending")
+    check(polled.client("a")?.memberID == nil && polled.client("a")?.snapshot == nil && polled.client("a")?.roomID == nil
+          && polled.client("a")?.isReady == false,
+          "no identity, room state or Ready flag survives the limit")
+    polled.advance(timings.joinTimeout + 1)
+    check(roomLocal(polled.notices("a")).isEmpty && polled.client("a")?.stage == .entry,
+          "the request timeout never produces a second room-ended event")
+    polled.assertConsistent()
+
+    // 房主的回帧扣到到点之后才送达，中间成员没有轮询：逾期回帧不采纳
+    let held = roomNet(["a"], timings: timings)
+    held.cut("a", toHost: false, toClient: false)
+    held.advance(lostBy)
+    check(held.client("a")?.stage == .hostLost, "precondition: the member is waiting for the host")
+    _ = held.notices("a")
+    held.advance(sent - lostBy)
+    held.hold("a", true)
+    held.cut("a", toHost: true, toClient: true)
+    held.nodeCall("a") { client, now in client.linkRestored(at: now) }
+    check(held.client("a")?.stage == .rejoining, "precondition: the rejoin is sent half a second before the limit")
+    held.pause("a", true)
+    held.advance(overdue - sent)
+    held.releaseHeld("a")
+    check(roomLocal(held.notices("a")) == [.roomEnded(.hostLost)] && held.client("a")?.stage == .entry,
+          "a host reply that arrives after the limit is not adopted")
+    check(held.client("a")?.memberID == nil && held.client("a")?.snapshot == nil && held.client("a")?.isReady == false,
+          "the late reply restores no identity, room state or Ready flag")
+    held.pause("a", false)
+    held.advance(timings.joinTimeout + 1)
+    check(roomLocal(held.notices("a")).isEmpty && held.client("a")?.stage == .entry, "nothing re-attaches afterwards")
+    held.assertConsistent()
+}

@@ -384,6 +384,50 @@ assert_contains "test-ui 独立运行也默认静音" scripts/test-ui.sh \
 assert_contains "UI 测试二进制拒绝有声运行" Tests/MatchSticksDriverStaionUITests/main.swift \
     'guard SoundOutputMute.isMuted() else'
 
+echo "== 遥测双语专项：不依赖系统语言与英文表是否加载 =="
+assert_contains "test-ui 为双语专项组装 DSCore 资源包" scripts/test-ui.sh \
+    'DSCORE_BUNDLE="$PWD/.build/uitest/DSCoreResources/MatchSticksDriverStaion_DSCore.bundle"'
+assert_contains "test-ui 双语专项经 DSCORE_RESOURCE_BUNDLE 加载真实英文表" scripts/test-ui.sh \
+    'DSCORE_RESOURCE_BUNDLE="$DSCORE_BUNDLE"'
+assert_contains "test-ui 双语专项跑遥测用例" scripts/test-ui.sh \
+    '.build/MatchSticksDriverStaionUIStateTests --robot-telemetry-only'
+assert_contains "CAN 历史摘要断言 en.lproj 的真实译文" Tests/MatchSticksDriverStaionUITests/RobotTelemetryTests.swift \
+    'Current: %@ · Recorded only while the robot is connected; no offline zero-value filler.'
+assert_absent "CAN 历史摘要不再按中文「当前」前缀匹配" Tests/MatchSticksDriverStaionUITests/RobotTelemetryTests.swift \
+    'contains("当前'
+assert_contains "遥测用例显式设定中文与 English 各验一遍" Tests/MatchSticksDriverStaionUITests/RobotTelemetryTests.swift \
+    'for language in [AppLanguage.chinese, .english]'
+assert_contains "遥测用例结束恢复原语言模式" Tests/MatchSticksDriverStaionUITests/RobotTelemetryTests.swift \
+    'defer { LanguageManager.shared.setMode(previousMode) }'
+assert_contains "指定了英文资源包却没加载到即失败" Tests/MatchSticksDriverStaionUITests/RobotTelemetryTests.swift \
+    'DSCORE_RESOURCE_BUNDLE"] == nil || englishTableLoaded'
+
+echo "== Practice 帧观测：直接记录进度条写入，窗口离屏 =="
+assert_contains "hosted Practice 窗口离屏不上屏" Tests/MatchSticksDriverStaionUITests/PracticeProgressTests.swift \
+    'NSRect(x: -20_000, y: -20_000, width: width, height: height)'
+assert_absent "hosted Practice 不再激活应用" Tests/MatchSticksDriverStaionUITests/PracticeProgressTests.swift \
+    'activate(ignoringOtherApps'
+assert_absent "hosted Practice 不再成为 key 窗口" Tests/MatchSticksDriverStaionUITests/PracticeProgressTests.swift \
+    'makeKeyAndOrderFront'
+assert_contains "进度条写入用 KVO 直接观测" Tests/MatchSticksDriverStaionUITests/PracticeProgressTests.swift \
+    'observe(\.doubleValue'
+assert_absent "Practice 帧观测不再靠 8ms 定时器采样" Tests/MatchSticksDriverStaionUITests/PracticeProgressTests.swift \
+    'Timer(timeInterval: 0.008'
+assert_contains "每次运行打印帧时间记录" Tests/MatchSticksDriverStaionUITests/PracticeProgressTests.swift \
+    '[practice-frames]'
+assert_contains "只跟 tick 走的对照进度条必须被判成非逐帧" Tests/MatchSticksDriverStaionUITests/PracticeProgressTests.swift \
+    '!control.isFrameDriven'
+assert_contains "原生指示器等不到就明确失败，不悄悄换采样路径" Tests/MatchSticksDriverStaionUITests/PracticeProgressTests.swift \
+    'each for the bar and the control'
+assert_contains "FIRST 急停可用性窗口按策略落屏" Tests/MatchSticksDriverStaionUITests/NativeSafetyGapTests.swift \
+    'WindowScreenPolicy.place(window)'
+
+echo "== 品牌用例：自己的隔离设置域，不污染共享域（#337）=="
+assert_contains "DriverStationBrandTests 用自己的隔离设置域" Tests/MatchSticksDriverStaionUITests/DriverStationBrandTests.swift \
+    'TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.brand")'
+assert_absent "DriverStationBrandTests 不再用全进程共享的设置域建模型" Tests/MatchSticksDriverStaionUITests/DriverStationBrandTests.swift \
+    'DSModel(persistenceEnabled: false)'
+
 echo "== Tauri 截图：统一内建屏与静音 =="
 assert_contains "单页截图继承内建屏约束" scripts/ui-page-check.sh \
     'export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin'

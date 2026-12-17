@@ -32,6 +32,14 @@ public enum AIRunStep {
         return scaled == 0 ? 0 : scaled
     }
 
+    /// 一次试验该走的拍数：从使能算起，按时长向上取整到整拍。时长不是整拍时，多出不满一拍的那一拍也算。
+    /// 试验走到这么多拍就到点，不看墙钟（#287）。走整数纳秒，不踩 0.3 / 0.02 这类除法的浮点毛刺。
+    public static func nominalTicks(forDuration duration: TimeInterval) -> Int {
+        let tickNanos = (tickSeconds * 1_000_000_000).rounded()
+        let durationNanos = (max(0, duration.isFinite ? duration : 0) * 1_000_000_000).rounded()
+        return Int((UInt64(durationNanos) + UInt64(tickNanos) - 1) / UInt64(tickNanos))
+    }
+
     /// 一条请求要占多少个数值位：样本数 × 列数。多算一拍，容纳使能后到结束之间多出的那一行。
     public static func seriesValueCount(duration: TimeInterval, sampleIntervalTicks: Int, topicCount: Int) -> Int {
         let ticksPerSecond = Int((1 / tickSeconds).rounded())

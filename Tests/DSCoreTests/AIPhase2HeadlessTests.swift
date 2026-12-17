@@ -9,6 +9,7 @@ import DSCore
 
 func runAIPhase2HeadlessTests() {
     runTest("aiPhase2HeadlessSimulator", aiP2SimulatorTests)
+    runTest("aiPhase2SimStopStatus", aiP2SimStopStatusTests)
     runTest("aiPhase2HeadlessControl", aiP2ControlTests)
     runTest("aiPhase2HeadlessPolicy", aiP2PolicyTests)
     runTest("aiPhase2HeadlessRunStepPID", aiP2RunStepPIDTests)
@@ -20,6 +21,7 @@ func runAIPhase2HeadlessTests() {
     runTest("aiPhase2HeadlessDaemon", aiP2DaemonTests)
     runTest("aiPhase2ProcessDaemon", aiP2ProcessDaemonTests)
     runTest("aiPhase2ProcessKill", aiP2ProcessKillTests)
+    runTest("aiPhase2ProcessSimStopStatus", aiP2ProcessSimStopStatusTests)
     runTest("aiPhase2ProcessRunStepSignal", aiP2ProcessRunStepSignalTests)
 }
 
@@ -1121,9 +1123,10 @@ func aiP2RunStepPIDTests() {
               "presets and the step were written (\(report["presets"]))")
         let ticks = report["ticks"].intValue ?? 0
         let samples = report["series"]["samples"].intValue ?? 0
-        check(ticks >= 100 && ticks <= 103 && samples >= ticks && samples <= ticks + 3 && report["tickHz"].intValue == 50
+        // 到点的试验拍数是定数（时长 / 20ms），样本是每拍一个再加使能那一拍；调度抖动只挪后、不少采（#287）
+        check(ticks == 100 && samples == 101 && report["tickHz"].intValue == 50
               && report["lateRenewals"].intValue == 0,
-              "50 Hz for two seconds: about 100 ticks and a sample each (\(ticks) ticks, \(samples) samples)")
+              "50 Hz for two seconds: exactly 100 ticks and a sample each plus the enable tick (\(ticks) ticks, \(samples) samples)")
         check(step["available"].boolValue == true && step["riseTimeS"] != .null && step["setpoint"].doubleValue == 1,
               "the step response is measured against the setpoint that was written (\(step["riseTimeS"]))")
         let times = report["series"]["t"].arrayValue?.compactMap { $0.doubleValue } ?? []
@@ -1182,7 +1185,8 @@ func aiP2RunStepPIDTests() {
     check(box.frames.count >= 4 && sequences == Array(1...Int64(sequences.count))
           && box.frames.dropLast().allSatisfy { $0["progress"]["durationS"].doubleValue == 2.5 }
           && box.frames.last?["status"].stringValue == "completed"
-          && (box.frames.last?["series"]["samples"].intValue ?? 0) >= 125,
+          && (box.frames.last?["ticks"].intValue ?? 0) == 125
+          && (box.frames.last?["series"]["samples"].intValue ?? 0) == 126,
           "progress frames, then the final report, numbered in order (\(box.frames.count) frames: seq \(sequences), "
               + "progress \(box.frames.dropLast().map { $0["progress"]["elapsedS"].doubleValue ?? -1 }), "
               + "status \(box.frames.last?["status"] ?? .null), samples \(box.frames.last?["series"]["samples"] ?? .null))")
@@ -1410,6 +1414,196 @@ func aiP2AbortTests() {
     check(["sim.start", "sim.stop", "mode.set", "enable", "lease.renew", "disable", "nt.set", "run.step", "control.disable"]
         .allSatisfy { actions.contains($0) } && !files.isEmpty,
           "every control step left an audit entry on disk (\(actions.sorted()))")
+}
+
+// MARK: #282：sim stop 之后 status 与 watch 不再报上一台机器人
+
+/// 没挂目标时 robot 该有的样子：没有连接、没有地址，上一台机器人报过的一切都不算数。
+private let aiP2NoRobot: AIJSON = [
+    "connected": .bool(false), "host": .null, "batteryVolts": .null, "estopReported": .bool(false),
+    "brownoutReported": .bool(false), "enabledReported": .bool(false), "robotCode": .bool(false),
+]
+
+func aiP2SimStopStatusTests() {
+    guard let rig = try? AIPhase2Rig(label: "sim-stop-status") else {
+        check(false, "the sim-stop-status rig is built")
+        return
+    }
+    defer { rig.cleanup() }
+    try? rig.host.start()
+    let alice = rig.client()
+    let bob = rig.client()
+    defer { alice.close(); bob.close() }
+
+    // 没起过仿真器：robot 全是空值。后面每一步都拿它比整个对象
+    let idle = aiP2Snapshot(bob)
+    check(idle["simulator"] == .null && idle["robot"] == aiP2NoRobot,
+          "#282: a host that never had a simulator reports no robot (\(idle["robot"]))")
+
+    // 未启动时停止：stopped false，什么都不变
+    let idleStop = aiP2Call(bob, "sim.stop")
+    let afterIdleStop = aiP2Snapshot(bob)
+    check(idleStop["stopped"].boolValue == false && afterIdleStop["simulator"] == .null && afterIdleStop["robot"] == aiP2NoRobot,
+          "#282: sim stop with nothing running changes nothing (stopped \(idleStop["stopped"]), robot \(afterIdleStop["robot"]))")
+
+    // 使能中，另一个会话发 sim stop：与 #282 的复现同一种跑法
+    _ = aiP2Call(alice, "sim.start")
+    guard let robot = rig.host.plane.embeddedSimulator else {
+        check(false, "the simulator is up for the sim-stop-status case")
+        return
+    }
+    let armed = aiP2Call(alice, "enable", aiP2Params(["duration": .double(10)]))["status"]
+    let keeper = AIP2Keeper(client: alice, leaseID: armed["lease"]["id"].intValue ?? 0)
+    let live = aiP2Wait {
+        let robot = aiP2Snapshot(bob)["robot"]
+        return robot["connected"].boolValue == true && robot["enabledReported"].boolValue == true
+            && robot["robotCode"].boolValue == true && robot["host"].stringValue == "127.0.0.1"
+            && robot["batteryVolts"].doubleValue != nil
+    }
+    let reported = aiP2Snapshot(bob)["robot"]
+    check(live && reported != aiP2NoRobot, "#282 setup: enabled under a lease, and the status says so (\(reported))")
+    guard live else { return }
+
+    let stopBegan = aiP2Now()
+    let stop = aiP2Call(bob, "sim.stop")
+    let rightAfter = aiP2Snapshot(bob)
+    check(stop["stopped"].boolValue == true && aiP2Now() - stopBegan < 2 && !robot.isRunning && !rig.host.plane.isAttached,
+          "#282: sim stop from another session tears the simulator down (\(stop))")
+    check(rightAfter["simulator"] == .null && rightAfter["robot"] == aiP2NoRobot,
+          "#282: status right after sim stop reports no robot: not connected, no host, not enabled, no robot code (\(rightAfter["robot"]))")
+    check(rightAfter["control"]["enabled"].boolValue == false && rightAfter["control"]["requested"].boolValue == false
+          && rightAfter["control"]["virtualInput"]["neutral"].boolValue == true && rightAfter["lease"] == .null
+          && rightAfter["lastEnd"]["code"].stringValue == "ABORTED_BY_HUMAN"
+          && rightAfter["lastEnd"]["reason"].stringValue == "simulator_stopping",
+          "#282: the enable has ended and is on record as simulator_stopping "
+              + "(enabled \(rightAfter["control"]["enabled"]), requested \(rightAfter["control"]["requested"]), "
+              + "lease \(rightAfter["lease"]), lastEnd \(rightAfter["lastEnd"]))")
+    check(aiP2Wait { keeper.lastRefusal != nil } && keeper.lastRefusal?.code == .notConnected,
+          "#282: the enabling session's next renewal is refused (\(String(describing: keeper.lastRefusal)))")
+    // 续约线程到这里就没用了，而且不能再占着这个会话：同一个会话上不做并发请求，
+    // 被拒的续约攒够了还会把熔断器打开，后面的用例就被自己人拒了
+    keeper.stop()
+    Thread.sleep(forTimeInterval: 0.1)
+
+    // 半秒之后：status 与 watch 读到的都还是「没有机器人」
+    Thread.sleep(forTimeInterval: 0.5)
+    var watched: [AIJSON] = []
+    do {
+        try bob.stream("watch", params: ["count": .int(3), "intervalMs": .int(100)]) { frame, _ in watched.append(frame) }
+    } catch {
+        check(false, "#282: watch answers after sim stop (\(error))")
+    }
+    let later = aiP2Snapshot(bob)
+    check(later["simulator"] == .null && later["robot"] == aiP2NoRobot && later["control"]["enabled"].boolValue == false,
+          "#282: half a second later the status still reports no robot (\(later["robot"]))")
+    check(watched.count == 3 && watched.allSatisfy { $0["snapshot"]["simulator"] == .null && $0["snapshot"]["robot"] == aiP2NoRobot },
+          "#282: the watch frames after sim stop report no robot either (\(watched.count) frames, last \(watched.last?["snapshot"]["robot"] ?? .null))")
+
+    // 重复停止：stopped false，状态不动
+    let again = aiP2Call(bob, "sim.stop")
+    let afterAgain = aiP2Snapshot(bob)
+    check(again["stopped"].boolValue == false && afterAgain["simulator"] == .null && afterAgain["robot"] == aiP2NoRobot,
+          "#282: a repeated sim stop says stopped: false and leaves the status alone (robot \(afterAgain["robot"]))")
+
+    // 停止后立即重启：连的是新的机器人，报的是失能，上一轮的一样都不带
+    let restarted = aiP2Call(bob, "sim.start")
+    let fresh = aiP2Snapshot(bob)
+    let freshRobot = rig.host.plane.embeddedSimulator
+    check(restarted["connected"].boolValue == true && restarted["alreadyRunning"].boolValue == false
+          && freshRobot != nil && freshRobot !== robot && freshRobot?.isRunning == true
+          && restarted["status"]["robot"]["connected"].boolValue == true
+          && restarted["status"]["robot"]["enabledReported"].boolValue == false
+          && restarted["status"]["robot"]["robotCode"].boolValue == true
+          && fresh["simulator"]["mode"].stringValue == "embedded"
+          && fresh["robot"]["connected"].boolValue == true && fresh["robot"]["host"].stringValue == "127.0.0.1"
+          && fresh["robot"]["enabledReported"].boolValue == false && fresh["robot"]["estopReported"].boolValue == false
+          && fresh["robot"]["brownoutReported"].boolValue == false && fresh["robot"]["robotCode"].boolValue == true
+          && fresh["control"]["enabled"].boolValue == false && fresh["control"]["requested"].boolValue == false
+          && fresh["lease"] == .null && fresh["lastEnd"] == .null,
+          "#282: sim start right after the stop connects to the new robot and reports it disabled, carrying nothing over "
+              + "(connected \(restarted["connected"]), robot \(fresh["robot"]), lastEnd \(fresh["lastEnd"]))")
+
+    // run-step 进行中 sim stop：试验收尾、试验位放开，robot 清空
+    let (_, box) = aiP2StartRun(alice, aiP2Params(["duration": .double(6), "topics": [.string(AISimTopics.measurement)]]))
+    check(aiP2Wait { rig.host.plane.isRobotEnabled }, "#282 setup: a run-step is under way")
+    _ = aiP2Call(bob, "sim.stop")
+    let released = aiP2Wait { box.isDone && aiP2Snapshot(bob)["control"]["runStepActive"].boolValue == false }
+    let afterRun = aiP2Snapshot(bob)
+    check(released && afterRun["simulator"] == .null && afterRun["robot"] == aiP2NoRobot
+          && afterRun["control"]["enabled"].boolValue == false,
+          "#282: sim stop during a run-step ends the run and leaves no robot in the status "
+              + "(runStepActive \(afterRun["control"]["runStepActive"]), robot \(afterRun["robot"]))")
+
+    // 挂接到一台已经在跑的仿真器上：sim stop 之后同样清空，仿真器本身留着
+    let standalone = AISimRobot()
+    do {
+        try standalone.start()
+    } catch {
+        check(false, "the standalone simulator starts (\(error))")
+        return
+    }
+    defer { standalone.stop() }
+    guard let bound = standalone.endpoint else {
+        check(false, "the standalone simulator reports its endpoint")
+        return
+    }
+    _ = aiP2Call(alice, "sim.start", aiP2Params(["host": "127.0.0.1", "controlPort": .int(Int64(bound.controlPort)),
+                                                  "ntPort": .int(Int64(bound.ntPort))]))
+    let attachedArmed = aiP2Call(alice, "enable", aiP2Params(["duration": .double(10)]))["status"]
+    let attachedKeeper = AIP2Keeper(client: alice, leaseID: attachedArmed["lease"]["id"].intValue ?? 0)
+    let attachedLive = aiP2Wait { aiP2Snapshot(bob)["robot"]["enabledReported"].boolValue == true }
+    attachedKeeper.stop()
+    Thread.sleep(forTimeInterval: 0.1)
+    _ = aiP2Call(bob, "sim.stop")
+    let afterAttached = aiP2Snapshot(bob)
+    check(attachedLive && afterAttached["robot"] == aiP2NoRobot && standalone.isRunning,
+          "#282: the same after stopping an attached simulator: no robot in the status, the simulator itself keeps running "
+              + "(robot \(afterAttached["robot"]))")
+    alice.close()
+    bob.close()
+
+    // 直接对控制面：detach() 之后不留任何机器人状态；重新挂接之后、新机器人的第一条应答到之前，读到的不是上一轮的最后一份回报
+    let authority = AIPolicyAuthority(policy: .preset(.simOnly))
+    let direct = AIControlPlane(policy: authority, leaseGuard: AILeaseGuard(policy: .preset(.simOnly)))
+    let directRobot = AISimRobot()
+    do {
+        try directRobot.start()
+        guard let endpoint = directRobot.endpoint else {
+            throw AIDenial(code: .notConnected, reason: "simulator_endpoint_missing")
+        }
+        try direct.attach(to: AIControlEndpoint(host: endpoint.host, controlPort: endpoint.controlPort, ntPort: endpoint.ntPort),
+                          simulator: directRobot, mode: "embedded")
+        check(aiP2Wait {
+            let robot = direct.statusJSON["robot"]
+            return robot["connected"].boolValue == true && robot["robotCode"].boolValue == true
+        }, "#282 setup: the direct link connects")
+        _ = try direct.handle("enable", params: ["duration": .double(10)], session: "owner")
+        check(aiP2Wait { direct.statusJSON["robot"]["enabledReported"].boolValue == true }
+              && direct.statusJSON["robot"] != aiP2NoRobot,
+              "#282 setup: the direct link is enabled and the robot says so (\(direct.statusJSON["robot"]))")
+        direct.detach()
+        let detached = direct.statusJSON
+        check(detached["simulator"] == .null && detached["robot"] == aiP2NoRobot,
+              "#282: detach() leaves no robot in the status (\(detached["robot"]))")
+
+        // 进程内仿真器随 detach 一起停了：重新挂接要先把它再起来，端口由系统重新分配
+        try directRobot.start()
+        guard let again = directRobot.endpoint else {
+            throw AIDenial(code: .notConnected, reason: "simulator_endpoint_missing")
+        }
+        try direct.attach(to: AIControlEndpoint(host: again.host, controlPort: again.controlPort, ntPort: again.ntPort),
+                          simulator: directRobot, mode: "embedded")
+        // 控制环才刚起步，新机器人的第一条应答至少要一个拍之后才到。读到已连接也只可能是新机器人自己的回报：失能的
+        let reattached = direct.statusJSON["robot"]
+        check(reattached["enabledReported"].boolValue == false && reattached["estopReported"].boolValue == false
+              && reattached["brownoutReported"].boolValue == false
+              && (reattached == aiP2NoRobot || reattached["connected"].boolValue == true),
+              "#282: right after re-attaching, the status carries nothing from the previous round (\(reattached))")
+    } catch {
+        check(false, "#282: the direct control plane detaches and re-attaches (\(error))")
+    }
+    direct.detach()
+    directRobot.stop()
 }
 
 // MARK: #206：Practice 延迟段始终失能，安全事件立即中止
@@ -1711,7 +1905,7 @@ func aiP2CLITests() {
           "run-step ends with a final report (\(report["result"]["status"]))")
     let steady = report["result"]["metrics"]["stepResponse"]["steadyStateError"].doubleValue ?? 1
     check(abs(steady + 0.2) < 0.03 && report["result"]["series"]["sampleIntervalTicks"].intValue == 2
-          && (report["result"]["series"]["samples"].intValue ?? 0) >= 24,
+          && (report["result"]["series"]["samples"].intValue ?? 0) == 26 && (report["result"]["ticks"].intValue ?? 0) == 50,
           "kP = 4 leaves a fifth of the step as error, sampled every other tick (\(steady), \(report["result"]["series"]["samples"]))")
     check(stepped.json.dropLast().allSatisfy { $0["final"].boolValue == false && $0["result"]["progress"]["durationS"].doubleValue == 1 },
           "progress frames come before the report (\(stepped.json.count) frames: \(stepped.json.map { $0["result"]["progress"]["elapsedS"].doubleValue ?? -1 }))")
@@ -2560,6 +2754,115 @@ func aiP2ProcessKillTests() {
     #endif
 }
 
+
+// MARK: 真进程：使能中的 CLI 还在跑，另一个会话 sim stop（#282）
+
+func aiP2ProcessSimStopStatusTests() {
+    guard let executable = aiP2CLIExecutable() else {
+        print("  SKIP  aiPhase2ProcessSimStopStatus: the CLI is not built next to the test program")
+        return
+    }
+    guard let rig = try? AIPhase2Rig(label: "proc-sim-stop") else {
+        check(false, "the process sim-stop rig is built")
+        return
+    }
+    defer { rig.cleanup() }
+    // 守护进程由测试程序自己拉起：结束时好收
+    let daemon = AIP2ProcessHandle(executable: executable, arguments: ["daemon"], environment: rig.environment)
+    do {
+        try daemon.start()
+    } catch {
+        check(false, "the daemon process starts")
+        return
+    }
+    defer {
+        #if os(Windows)
+        daemon.hardKill()
+        #else
+        daemon.requestStop()
+        #endif
+        if daemon.collect(timeout: 5) == nil { daemon.hardKill() }
+    }
+    check(aiP2Wait(timeout: 8) { FileManager.default.fileExists(atPath: rig.tokenFile) }, "the daemon writes its token file")
+    func cli(_ arguments: [String], timeout: TimeInterval = 20) -> AIP2ProcessRun? {
+        aiP2RunProcess(executable, arguments, rig.environment, timeout: timeout)
+    }
+    check(aiP2Wait(timeout: 8) { cli(["status"], timeout: 10)?.code == 0 }, "the daemon answers")
+    // 量状态直接连守护进程，不把起一个 CLI 进程的时间算进去
+    let probe = rig.client()
+    defer { probe.close() }
+    check(probe.isConnected, "the test program talks to the daemon directly")
+    func snapshot() -> AIJSON { aiP2Snapshot(probe) }
+
+    // 未启动时停止
+    let idleStop = cli(["sim", "stop"])
+    check(idleStop?.code == 0 && idleStop?.first["result"]["stopped"].boolValue == false,
+          "sim stop with nothing running: stopped false through a real CLI (\(idleStop?.err ?? aiP2ProcessProblem()))")
+    check(cli(["sim", "start", "--sim", "embedded"])?.code == 0, "a simulator is attached in the daemon")
+    check(aiP2Wait {
+        let robot = snapshot()["robot"]
+        return robot["connected"].boolValue == true && robot["robotCode"].boolValue == true
+    }, "its link and robot code are up")
+
+    // 使能中的 CLI 是一个真进程；发 sim stop 的是另一个 CLI。与 #282 的第二种复现同一种跑法
+    let holder = AIP2ProcessHandle(executable: executable, arguments: ["enable", "--duration", "20"], environment: rig.environment)
+    do {
+        try holder.start()
+    } catch {
+        check(false, "the enabling process starts")
+        return
+    }
+    let enabled = aiP2Wait(timeout: 8) {
+        let status = snapshot()
+        let robot = status["robot"]
+        return status["control"]["enabled"].boolValue == true && robot["enabledReported"].boolValue == true
+            && robot["robotCode"].boolValue == true && robot["host"].stringValue == "127.0.0.1"
+            && robot["batteryVolts"].doubleValue != nil
+    }
+    check(enabled, "the real enable has the robot enabled, and the daemon's status says so (\(snapshot()["robot"]))")
+    guard enabled else {
+        holder.hardKill()
+        _ = holder.collect(timeout: 3)
+        return
+    }
+
+    let stop = cli(["sim", "stop"])
+    let rightAfter = snapshot()
+    check(stop?.code == 0 && stop?.first["result"]["stopped"].boolValue == true, "another CLI's sim stop reaches the daemon (\(stop?.err ?? aiP2ProcessProblem()))")
+    check(rightAfter["simulator"] == .null && rightAfter["robot"] == aiP2NoRobot,
+          "right after the real sim stop the daemon reports no robot (\(rightAfter["robot"]))")
+    let statusRun = cli(["status"])
+    check(statusRun?.code == 0 && statusRun?.snapshot["simulator"] == .null && statusRun?.snapshot["robot"] == aiP2NoRobot,
+          "msds-ai-cli status reports no robot (\(statusRun?.snapshot["robot"] ?? .null))")
+    let watch = cli(["watch", "--count", "3", "--interval-ms", "100"])
+    let frames = watch?.lines ?? []
+    check(watch?.code == 0 && frames.count == 3 && frames.allSatisfy { $0["result"]["snapshot"]["robot"] == aiP2NoRobot && $0["result"]["snapshot"]["simulator"] == .null },
+          "msds-ai-cli watch reports no robot in every frame (\(frames.count) frames: \(frames.last?["result"]["snapshot"]["robot"] ?? .null))")
+
+    // 使能中的那个 CLI：下一次续约被告知目标已经不在，以 NOT_CONNECTED 退出
+    let holderResult = holder.collect(timeout: 5)
+    check(holderResult?.code == AIErrorCode.notConnected.exitCode && holderResult?.err.contains("target_not_attached") == true,
+          "the enabling CLI ends with NOT_CONNECTED target_not_attached (code \(holderResult?.code ?? -1), \(holderResult?.err ?? ""))")
+    let settled = snapshot()
+    check(settled["robot"] == aiP2NoRobot && settled["control"]["enabled"].boolValue == false && settled["lease"] == .null
+          && settled["lastEnd"]["reason"].stringValue == "simulator_stopping",
+          "after the enabling CLI is gone the daemon still reports no robot (\(settled["robot"]), lastEnd \(settled["lastEnd"]))")
+
+    // 重复停止；停止后立即重启
+    let again = cli(["sim", "stop"])
+    check(again?.code == 0 && again?.first["result"]["stopped"].boolValue == false && snapshot()["robot"] == aiP2NoRobot,
+          "a repeated sim stop says stopped false and changes nothing")
+    let restarted = cli(["sim", "start", "--sim", "embedded"])
+    let fresh = snapshot()
+    check(restarted?.code == 0 && restarted?.first["result"]["connected"].boolValue == true
+          && restarted?.first["result"]["status"]["robot"]["enabledReported"].boolValue == false
+          && restarted?.first["result"]["status"]["robot"]["robotCode"].boolValue == true
+          && fresh["simulator"]["mode"].stringValue == "embedded" && fresh["robot"]["connected"].boolValue == true
+          && fresh["robot"]["enabledReported"].boolValue == false && fresh["robot"]["estopReported"].boolValue == false
+          && fresh["control"]["enabled"].boolValue == false,
+          "sim start right after the stop connects to the new robot and reports it disabled (\(fresh["robot"]))")
+    _ = cli(["sim", "stop"])
+}
 
 // MARK: #208：真实 CLI 在 settle 无帧期收到停机信号
 
