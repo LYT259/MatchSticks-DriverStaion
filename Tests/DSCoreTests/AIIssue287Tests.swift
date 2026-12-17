@@ -87,8 +87,9 @@ private final class AI287ControlledClock: @unchecked Sendable {
     }
 }
 
-/// 真时钟：读系统单调钟、真睡。第 stallOnSleep 次休眠先记下时刻，再真睡 stallSeconds。租约守卫用的也是真时间，
-/// 「停顿超过续约间隔」在这里是真的超过，不只是在引擎眼里超过。
+/// 真时钟：读系统单调钟、真睡。第 stallOnSleep 次（只数两拍之间那次 5 毫秒以上的休眠，引擎补睡的 1 毫秒不算）
+/// 休眠先记下时刻，再真睡 stallSeconds。租约守卫用的也是真时间，「停顿超过续约间隔」在这里是真的超过，
+/// 不只是在引擎眼里超过。
 private final class AI287RealStallClock: @unchecked Sendable {
     private let lock = NSLock()
     private var sleeps = 0
@@ -110,13 +111,49 @@ private final class AI287RealStallClock: @unchecked Sendable {
     var clock: AIRunStepEngine.Clock {
         .init(now: { DispatchTime.now().uptimeNanoseconds }, sleep: { [self] seconds in
             lock.lock()
-            sleeps += 1
-            let stalled = sleeps == stallOnSleep
+            let counts = seconds >= 0.005
+            if counts { sleeps += 1 }
+            let stalled = counts && sleeps == stallOnSleep
             if stalled { stallBeganValue = ai287Now() }
             lock.unlock()
             if stalled { Thread.sleep(forTimeInterval: stallSeconds) }
             Thread.sleep(forTimeInterval: seconds)
         })
+    }
+}
+
+/// 休眠按整毫秒截断的时钟（Windows 上 Thread.sleep 的样子）：要睡 9.9 毫秒只走 9 毫秒。每读一次钟走 0.1 毫秒，
+/// 相当于一拍里采样前后那一点活。停顿记在第 stallOnSleep 次（只数 5 毫秒以上的）休眠上。
+private final class AI287TruncatingClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var nanos: UInt64 = 1_000_000_000
+    private var sleeps = 0
+    private let stallOnSleep: Int
+    private let stallNanos: UInt64
+
+    init(stallOnSleep: Int = 0, stallMs: UInt64 = 0) {
+        self.stallOnSleep = stallOnSleep
+        stallNanos = stallMs * 1_000_000
+    }
+
+    var clock: AIRunStepEngine.Clock {
+        .init(now: { self.read() }, sleep: { self.advance($0) })
+    }
+
+    private func read() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        nanos += 100_000
+        return nanos
+    }
+
+    private func advance(_ seconds: TimeInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        nanos += UInt64(seconds * 1_000) * 1_000_000
+        guard seconds >= 0.005 else { return }
+        sleeps += 1
+        if sleeps == stallOnSleep { nanos += stallNanos }
     }
 }
 
@@ -305,5 +342,16 @@ private func aiIssue287RunStepTailStallTests() {
     check(realTimes.count == ticks + 1 && realDeltas.allSatisfy { $0 >= 0.0099 }
           && realTimes.last.map { $0 > duration && $0 < duration + 0.5 } == true,
           "真睡 212ms：顺延的拍每个不小于半拍，使能比请求时长多出的量与抢占同量级（\(ai287Spacing(realTimes))）")
+
+    // I. 休眠按整毫秒截断的时钟（Windows 上 Thread.sleep 就是这样）：要睡 9.9 毫秒只走 9 毫秒。
+    //    顺延的那一拍会早于到期点不到 1 毫秒，与上一拍的间隔就不到半拍；拍数与样本数不受影响
+    let truncated = ai287Run(rig, AI287TruncatingClock(stallOnSleep: 121, stallMs: 212).clock, duration: duration, label: "整毫秒截断")
+    let truncatedTimes = ai287Times(truncated)
+    let truncatedDeltas = zip(truncatedTimes, truncatedTimes.dropFirst()).map { $1 - $0 }
+    check(truncated["status"].stringValue == "completed" && truncated["ticks"].intValue == Int64(ticks)
+          && truncatedTimes.count == ticks + 1,
+          "整毫秒截断：到点收尾，\(ticks) 拍 \(ticks + 1) 个样本（实际 \(truncated["status"])，\(truncated["ticks"].intValue ?? -1) 拍，\(ai287Spacing(truncatedTimes))）")
+    check(truncatedDeltas.allSatisfy { $0 >= 0.0099 },
+          "整毫秒截断：没有一拍早于到期点，相邻两拍仍每个不小于半拍（最小间隔 \(truncatedDeltas.min().map { "\($0)s" } ?? "无")）")
 }
 #endif
