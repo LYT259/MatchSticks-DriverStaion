@@ -544,6 +544,53 @@ func roomBenchZeroEnableCoverageTests() {
           "窗口开始 1.08 秒之后才有第一个控制包：不通过（\(lateStart.problems)）")
 }
 
+/// 干净局里参赛实例的整份记录只要求「盖住整局」：不看使能包，看开头、相邻两包之间、结尾有没有超过 1 秒的空档（#354）。
+func roomBenchRecordCoverageTests() {
+    let start = roomBenchStart
+    let tick: UInt64 = 20_000_000
+    let end = start + 10 * roomBenchSecond      // 4 / 2 / 4 的局：开赛到时间表走完
+    func coverage(_ packets: [ControlPacket]) -> [String] {
+        var read = ControlRecordRead()
+        read.packets = packets
+        return NoEnableCheck.coverage(read, from: start, to: end)
+    }
+    func mentions(_ problems: [String], _ fragment: String) -> Bool { problems.contains { $0.contains(fragment) } }
+    func dropping(_ packets: [ControlPacket], _ from: UInt64, _ to: UInt64) -> [ControlPacket] {
+        packets.filter { !($0.at > from && $0.at < to) }
+    }
+    // 一局齐全的记录：Auto 使能 → 过渡段失能 → Teleop 使能 → 结束失能，每 20 ms 一个包，时间表走完之后再记 1.2 秒
+    var round = roomBenchRun(first: start, count: 200, enabled: true, mode: 2)
+    round += roomBenchRun(first: start + 200 * tick, count: 100, enabled: false, mode: 0)
+    round += roomBenchRun(first: start + 300 * tick, count: 200, enabled: true, mode: 0)
+    round += roomBenchRun(first: start + 500 * tick, count: 60, enabled: false, mode: 0)
+    check(coverage(round).isEmpty, "一局齐全的记录（有使能包也有失能包）：盖住了整局，没有问题（\(coverage(round))）")
+
+    // Teleop 段中间断了 1.5 秒再接上：两个相邻的切点包都还在，只是这一段没被观测到
+    let resumed = dropping(round, start + 320 * tick, start + 395 * tick)
+    let gap = coverage(resumed)
+    check(gap.count == 1 && mentions(gap, "窗口开始 6.40 秒之后断了 1500 ms，这一段没有控制包"),
+          "Teleop 段中间断了 1.5 秒再接上：报一处空档，写明从几秒起断了多久（\(gap)）")
+    let short = dropping(round, start + 320 * tick, start + 365 * tick)
+    check(coverage(short).isEmpty, "中间少了 900 ms 的包：还在容差之内，没有问题（\(coverage(short))）")
+
+    // 结尾与开头
+    let cutShort = round.filter { $0.at <= end - 75 * tick }
+    check(coverage(cutShort).count == 1 && mentions(coverage(cutShort), "最后一个控制包离窗口结束还有 1500 ms，记录断了"),
+          "记录比时间表走完早断 1.5 秒：报「记录断了」（\(coverage(cutShort))）")
+    let lateStart = round.filter { $0.at >= start + 75 * tick }
+    check(coverage(lateStart).count == 1 && mentions(coverage(lateStart), "窗口开始 1500 ms 后才有第一个控制包"),
+          "开赛命令之后 1.5 秒才有第一个包：报开头这一段没被观测到（\(coverage(lateStart))）")
+    check(coverage([]).count == 1 && mentions(coverage([]), "窗口里没有能判读的控制包"),
+          "一个包都没有：报窗口里没有能判读的控制包（\(coverage([]))）")
+
+    // verdict 先列盖不住的原因，再列使能包：同一段记录两条都在
+    var read = ControlRecordRead()
+    read.packets = resumed
+    let verdict = NoEnableCheck.verdict(read, from: start, to: end)
+    check(verdict.problems == gap + ["出现了 326 个使能包"],
+          "同一段断过的记录交给 verdict：原因里带着盖不住的那一条，后面才是使能包个数（\(verdict.problems)）")
+}
+
 func roomBenchZeroEnableCountFromTests() {
     // 停机时延那种窗口：证据要盖住 [事件, 终点]，使能包只数首个失能包之后的——事件那一瞬还在使能的最后一个常规包不算
     let firstDisabled = roomBenchStart + 3 * roomBenchZeroTick
@@ -609,5 +656,6 @@ func runRoomBenchEvidenceTests() {
     runTest("roomBenchZeroEnableEvidence", roomBenchZeroEnableEvidenceTests)
     runTest("roomBenchZeroEnableCoverage", roomBenchZeroEnableCoverageTests)
     runTest("roomBenchZeroEnableCountFrom", roomBenchZeroEnableCountFromTests)
+    runTest("roomBenchRecordCoverage", roomBenchRecordCoverageTests)
     runTest("roomBenchEvidenceWindowEnd", roomBenchEvidenceWindowEndTests)
 }

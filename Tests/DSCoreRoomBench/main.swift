@@ -38,8 +38,9 @@ case "", "help", "-h", "--help":
     「某时刻之后不该有使能包」的断言都在收尾之后统一判，逐条结果在证据目录的 zero-enable-windows.json 里。
 
     --negative-control 往指定实例的证据记录里故意做手脚（可用：forged-enable、corrupt-line、missing-timestamp、
-    undecodable、stop-recording、forged-enable-spectator、undecodable-spectator、stop-recording-after-stop），
-    用来证明零使能断言读的是这份记录、而且能被弄失败。那一轮的结论不能当联测结果用。
+    undecodable、stop-recording、forged-enable-spectator、undecodable-spectator、stop-recording-after-stop、
+    stop-recording-before-teleop、stop-recording-clean-round、forged-enable-after-abort、forged-enable-after-kick），
+    用来证明零使能断言读的是这份记录、而且能被弄失败，同步统计与停机时延也认得出被动过的记录。那一轮的结论不能当联测结果用。
 
     通常经 scripts/room-bench.sh 调用。
     """)
