@@ -703,12 +703,20 @@ if (HAS_NODE_MODULES) {
               params: { mode: "teleop", duration: 5, note: "<script>alert(1)</script>\u001B[31m" },
               leaseId: null,
             },
+            rawParamsJson: JSON.stringify({ duration: 5, mode: "teleop", note: "<script>alert(1)</script>\u001B[31m" }),
+            rawRequestJson: JSON.stringify({
+              method: "enable",
+              params: { duration: 5, mode: "teleop", note: "<script>alert(1)</script>\u001B[31m" },
+              session: maliciousSession,
+              target: "127.0.0.1",
+            }),
             secondsRemaining: 18.5,
             untrusted: true,
           },
           {
             id: "req-expired-2",
             request: { session: "s-2", method: "nt.set", target: "127.0.0.1", params: { topic: "/Tuning/kP" }, leaseId: 4 },
+            rawParamsJson: JSON.stringify({ topic: "/Tuning/kP" }),
             secondsRemaining: 0,
             untrusted: true,
           },
@@ -1180,5 +1188,579 @@ if (HAS_NODE_MODULES) {
       assert.ok(loadFail.html.includes("本地打包主窗口"));
       assert.equal(loadFail.byTestId.get("ai-cutoff")?.props.disabled, false);
     });
+
+    await t.test("9. #315 停机最高优先级与异步顺序：普通请求在途可暂停/切断、旧响应不覆盖停机、轮询不吞失败、连点与卸载安全", async () => {
+      function createDeferred() {
+        let resolve;
+        let reject;
+        const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+        return { promise, resolve, reject };
+      }
+
+      const approvalSnap = makeSnapshot({
+        policy: { level: "askBeforeAct", guardrails: mod.presetGuardrails("askBeforeAct") },
+        listening: true,
+        pending: [
+          {
+            id: "req-inflight-1",
+            request: { session: "s-1", method: "enable", target: "127.0.0.1", params: { mode: "teleop", duration: 5 }, leaseId: null },
+            rawParamsJson: JSON.stringify({ duration: 5, mode: "teleop" }),
+            rawRequestJson: JSON.stringify({ method: "enable", params: { duration: 5, mode: "teleop" }, session: "s-1", target: "127.0.0.1" }),
+            secondsRemaining: 25,
+            untrusted: true,
+          },
+        ],
+      });
+      const pausedSnap = makeSnapshot({
+        policy: { level: "askBeforeAct", guardrails: mod.presetGuardrails("askBeforeAct") },
+        listening: true,
+        paused: true,
+        lastStop: "pause",
+      });
+      const cutoffSnap = makeSnapshot({
+        policy: { level: "off", guardrails: mod.presetGuardrails("off") },
+        listening: false,
+        paused: false,
+        pending: [],
+        lastStop: "cutoff",
+      });
+
+      let decideDeferred = null;
+      let pauseDeferred = null;
+      let cutoffDeferred = null;
+      let snapshotDeferred = null;
+      let nextSnapshot = approvalSnap;
+
+      invokeCalls.length = 0;
+      setInvokeHandler((cmd) => {
+        if (cmd === "ai_snapshot") {
+          if (snapshotDeferred) {
+            const d = snapshotDeferred;
+            snapshotDeferred = null;
+            return d.promise;
+          }
+          return Promise.resolve({ ok: true, data: nextSnapshot });
+        }
+        if (cmd === "ai_decide" && decideDeferred) {
+          const d = decideDeferred;
+          decideDeferred = null;
+          return d.promise;
+        }
+        if (cmd === "ai_pause" && pauseDeferred) {
+          const d = pauseDeferred;
+          pauseDeferred = null;
+          return d.promise;
+        }
+        if (cmd === "ai_cutoff" && cutoffDeferred) {
+          const d = cutoffDeferred;
+          cutoffDeferred = null;
+          return d.promise;
+        }
+        if (cmd === "ai_audit_page") return Promise.resolve({ ok: true, data: { records: [], nextBefore: null } });
+        if (cmd === "ai_cli_health") return Promise.resolve({ ok: true, data: makeCLIHealth() });
+        return Promise.resolve({ ok: true, data: nextSnapshot });
+      });
+
+      const status = makeStatus();
+      const derived = mod.derive(status);
+      let latestHost = null;
+
+      function LiveAIControlWrapper() {
+        const host = mod.useAIHostController({ activePage: true });
+        latestHost = host;
+        return mod.AIControlPage({
+          status,
+          derived,
+          hostOverride: host,
+          fixtures: { auditPage: { records: [], nextBefore: null }, cliHealth: makeCLIHealth() },
+        });
+      }
+
+      const mounted = mount(LiveAIControlWrapper, {}, "zh");
+      await mounted.act(async () => undefined);
+      assert.equal(mounted.byTestId.get("ai-current-level")?.props.children, "逐次审批");
+
+      // 场景 A：普通请求 ai_decide 挂起期间，暂停与紧急切断保持可点击；后台 refresh 不得吞掉失败原因
+      decideDeferred = createDeferred();
+      const pendingDecide = decideDeferred;
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-approve-0").props.onClick();
+      });
+      assert.equal(latestHost.busy, true, "ai_decide 在途时 busy 应为 true");
+      assert.equal(mounted.byTestId.get("ai-approve-0")?.props.disabled, true, "普通批准按钮应防重入禁用");
+      assert.equal(mounted.byTestId.get("ai-pause")?.props.disabled, false, "普通请求等待期间暂停按钮必须可用");
+      assert.equal(mounted.byTestId.get("ai-cutoff")?.props.disabled, false, "普通请求等待期间顶部紧急切断必须可用");
+      assert.equal(mounted.byTestId.get("ai-approval-cutoff-0")?.props.disabled, false, "普通请求等待期间审批卡紧急切断必须可用");
+
+      // 后台轮询在 ai_decide 挂起期间成功返回
+      await mounted.act(async () => {
+        await latestHost.refresh();
+      });
+      // 随后 ai_decide 返回失败
+      await mounted.act(() => {
+        pendingDecide.resolve({ ok: false, error: { code: "REJECTED_BY_APPROVAL", reason: "approval_invalid_or_expired" } });
+      });
+      assert.equal(latestHost.busy, false);
+      assert.ok(mounted.byTestId.has("ai-action-error"), "后台轮询不得吞掉用户操作失败提示");
+      assert.equal(latestHost.actionError?.reason, "approval_invalid_or_expired");
+
+      // 场景 B：普通请求在途时点击紧急切断，切断先返回，旧普通请求后返回不得覆盖已切断状态
+      decideDeferred = createDeferred();
+      cutoffDeferred = createDeferred();
+      const staleDecide = decideDeferred;
+      const urgentCutoff = cutoffDeferred;
+
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-approve-0").props.onClick();
+      });
+      assert.equal(latestHost.busy, true);
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      assert.ok(invokeCalls.some((c) => c.command === "ai_cutoff"), "紧急切断命令应立即发往宿主");
+
+      nextSnapshot = cutoffSnap;
+      await mounted.act(() => {
+        urgentCutoff.resolve({ ok: true, data: cutoffSnap });
+      });
+      assert.equal(latestHost.snapshot?.policy.level, "off");
+      assert.equal(latestHost.snapshot?.listening, false);
+
+      // 旧 ai_decide 迟到返回（无论是成功还是失败），均不得覆盖 cutoff 后的状态
+      await mounted.act(() => {
+        staleDecide.resolve({ ok: true, data: approvalSnap });
+      });
+      assert.equal(latestHost.snapshot?.policy.level, "off", "迟到的旧请求不得把 off 覆盖回 askBeforeAct");
+      assert.equal(latestHost.snapshot?.listening, false, "迟到的旧请求不得把监听状态覆盖回 listening=true");
+      assert.equal(latestHost.actionError, null, "被新停机取代的旧请求不得污染错误提示");
+
+      // 场景 C：连续点击 pause -> cutoff，cutoff 先返回、pause 后返回，pause 不得覆盖 cutoff
+      nextSnapshot = approvalSnap;
+      await mounted.act(async () => {
+        await latestHost.refresh();
+      });
+      pauseDeferred = createDeferred();
+      cutoffDeferred = createDeferred();
+      const slowPause = pauseDeferred;
+      const fastCutoff = cutoffDeferred;
+
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-pause").props.onClick();
+      });
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      await mounted.act(() => {
+        fastCutoff.resolve({ ok: true, data: cutoffSnap });
+      });
+      await mounted.act(() => {
+        slowPause.resolve({ ok: true, data: pausedSnap });
+      });
+      assert.equal(latestHost.snapshot?.policy.level, "off", "后返回的 pause 不得覆盖更新的 cutoff 状态");
+
+      // 场景 D：停机命令自身掉线/抛异常应报告错误，恢复后可正常刷新，卸载后迟到响应不抛异常
+      cutoffDeferred = createDeferred();
+      const failingCutoff = cutoffDeferred;
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      await mounted.act(() => {
+        failingCutoff.reject(new Error("transport disconnected"));
+      });
+      assert.equal(latestHost.actionError?.code, "IPC_ERROR");
+
+      // 卸载期间有在途请求，resolve 后不报错
+      snapshotDeferred = createDeferred();
+      const unmountSnap = snapshotDeferred;
+      const refreshPromise = latestHost.refresh();
+      mounted.unmount();
+      unmountSnap.resolve({ ok: true, data: approvalSnap });
+      await refreshPromise;
+    });
+
+    await t.test("10. #314 审批参数完整核对、64位大整数无损保留与不可核对 fail-closed 拦截", async () => {
+      const longPrefix = "x".repeat(1700);
+      const longTailA = `${longPrefix}-TAIL-ALPHA-999`;
+      const longTailB = `${longPrefix}-TAIL-BETA-999`;
+      const rawParamsA = `{"bigMax":9223372036854775807,"bigMin":-9223372036854775808,"bigUnsafe":9007199254740993,"i18n":"中文🚀العربية","items":[1,2,3,"<script>xss</script>\u202E\\u001b"],"payload":"${longTailA}"}`;
+      const rawRequestA = `{"method":"nt.set","params":${rawParamsA},"session":"s-bigint","target":"127.0.0.1"}`;
+      const rawParamsB = `{"bigUnsafe":9007199254740992,"payload":"${longTailB}"}`;
+
+      const validSnap = makeSnapshot({
+        policy: { level: "askBeforeAct", guardrails: mod.presetGuardrails("askBeforeAct") },
+        pending: [
+          {
+            id: "req-exact-1",
+            request: {
+              session: "s-bigint",
+              method: "nt.set",
+              target: "127.0.0.1",
+              // Intentionally pass JS-rounded numbers in parsed params to prove UI uses lossless rawParamsJson
+              params: { bigUnsafe: 9007199254740992, payload: longTailA },
+              leaseId: null,
+            },
+            rawParamsJson: rawParamsA,
+            rawRequestJson: rawRequestA,
+            secondsRemaining: 22,
+            untrusted: true,
+          },
+          {
+            id: "req-exact-2",
+            request: { session: "s-bigint", method: "nt.set", target: "127.0.0.1", params: { bigUnsafe: 9007199254740992, payload: longTailB }, leaseId: null },
+            rawParamsJson: rawParamsB,
+            secondsRemaining: 22,
+            untrusted: true,
+          },
+        ],
+      });
+
+      const host = {
+        snapshot: validSnap, loading: false, stale: false, staleSeconds: 0, lastUpdatedAt: Date.now(),
+        loadError: null, actionError: null, busy: false,
+        refresh: async () => undefined, applySnapshotResult: () => true,
+        runSnapshotAction: async (action) => action(), clearActionError: () => undefined,
+      };
+      const status = makeStatus();
+      const page = mount(mod.AIControlPage, {
+        status, derived: mod.derive(status), hostOverride: host,
+        fixtures: { auditPage: { records: [], nextBefore: null }, cliHealth: makeCLIHealth() },
+      }, "zh");
+
+      // 无截断：1700+ 字符尾部差异完整可见；64 位大整数逐字保留，不舍入为 9007199254740992
+      assert.ok(page.html.includes("TAIL-ALPHA-999"), "超长文本尾部 A 必须完整展示，不得在 1500 字符处截断");
+      assert.ok(page.html.includes("TAIL-BETA-999"), "超长文本尾部 B 必须完整展示");
+      assert.ok(page.html.includes("9007199254740993"), "2^53+1 必须精确保留，不得被 JS Number 舍入");
+      assert.ok(page.html.includes("9223372036854775807"), "Int64.max 必须精确保留");
+      assert.ok(page.html.includes("-9223372036854775808"), "Int64.min 必须精确保留");
+      assert.ok(page.byTestId.has("ai-approval-bigint-0"), "存在超大整数时应显示大整数保留标识");
+      assert.equal(page.html.includes("<script>xss</script>"), false, "不可信 HTML 必须转义");
+      assert.equal(page.html.includes("\u202E"), false, "原始 BiDi 控制字符不得裸露");
+      assert.ok(page.html.includes("\\u202E"), "BiDi 控制字符应显式转义");
+      assert.equal(page.byTestId.get("ai-approve-0")?.props.disabled, false);
+
+      // 切换「完整绑定请求」与「展开全部」
+      assert.ok(page.byTestId.has("ai-approval-expand-0"));
+      assert.ok(page.byTestId.has("ai-approval-toggle-binding-0"));
+      await page.act(() => {
+        page.byTestId.get("ai-approval-toggle-binding-0").props.onClick();
+        page.byTestId.get("ai-approval-expand-0").props.onClick();
+      });
+      assert.ok(String(page.byTestId.get("ai-approval-params-0")?.props.children ?? "").includes('"method": "nt.set"'), "切换完整绑定请求后应展示 method/session/target/params");
+      assert.ok(page.byTestId.get("ai-approval-params-0")?.props.className.includes("is-expanded"));
+      page.unmount();
+
+      // fail-closed：缺少 rawParamsJson、JSON 损坏、超大载荷 (>64KiB)、绑定不一致时必须禁止批准，但保留拒绝与切断
+      const badCases = [
+        {
+          name: "missing_raw_binding",
+          item: { id: "bad-1", request: { session: "s", method: "enable", target: "127.0.0.1", params: { duration: 5 }, leaseId: null }, rawParamsJson: null, secondsRemaining: 20, untrusted: true },
+        },
+        {
+          name: "invalid_raw_json",
+          item: { id: "bad-2", request: { session: "s", method: "enable", target: "127.0.0.1", params: {}, leaseId: null }, rawParamsJson: '{"a":1,"a":2}', secondsRemaining: 20, untrusted: true },
+        },
+        {
+          name: "payload_too_large",
+          item: { id: "bad-3", request: { session: "s", method: "nt.set", target: "127.0.0.1", params: {}, leaseId: null }, rawParamsJson: `{"blob":"${"A".repeat(70000)}"}`, secondsRemaining: 20, untrusted: true },
+        },
+        {
+          name: "binding_mismatch",
+          item: {
+            id: "bad-4",
+            request: { session: "s", method: "enable", target: "127.0.0.1", params: { duration: 5 }, leaseId: null },
+            rawParamsJson: '{"duration":5}',
+            rawRequestJson: '{"method":"enable","params":{"duration":300},"session":"s","target":"127.0.0.1"}',
+            secondsRemaining: 20,
+            untrusted: true,
+          },
+        },
+      ];
+
+      for (const tc of badCases) {
+        const badSnap = makeSnapshot({
+          policy: { level: "askBeforeAct", guardrails: mod.presetGuardrails("askBeforeAct") },
+          pending: [tc.item],
+        });
+        const zhView = render(mod.AIControlPage, {
+          status, derived: mod.derive(status), hostOverride: { ...host, snapshot: badSnap },
+          fixtures: { auditPage: { records: [], nextBefore: null }, cliHealth: makeCLIHealth() },
+        }, "zh");
+        assert.ok(zhView.byTestId.has("ai-approval-unverifiable-0"), `${tc.name} 必须显示不可核对阻断横幅`);
+        assert.equal(zhView.byTestId.get("ai-approve-0")?.props.disabled, true, `${tc.name} 必须禁用批准`);
+        assert.equal(zhView.byTestId.get("ai-reject-0")?.props.disabled, false, `${tc.name} 必须保留拒绝`);
+        assert.equal(zhView.byTestId.get("ai-approval-cutoff-0")?.props.disabled, false, `${tc.name} 必须保留紧急切断`);
+
+        const enView = render(mod.AIControlPage, {
+          status, derived: mod.derive(status), hostOverride: { ...host, snapshot: badSnap },
+          fixtures: { auditPage: { records: [], nextBefore: null }, cliHealth: makeCLIHealth() },
+        }, "en");
+        assert.equal(mod.hasCJK(enView.html), false, `#314 ${tc.name} 英文模式不得泄漏中文`);
+      }
+    });
+
+    await t.test("11. #318 审计日志导出与屏幕一致、第2页启动监听游标同步、异步乱序与导出失配拦截", async () => {
+      function createDeferred() {
+        let resolve;
+        const promise = new Promise((res) => { resolve = res; });
+        return { promise, resolve };
+      }
+
+      const rec = (seq, action = "status") => ({ seq, time: 1797240000 + seq, session: "s-1", action, params: {}, decision: "allowed" });
+      let allRecords = [rec(100, "enable"), rec(99, "mode.set"), rec(98, "nt.set"), rec(97, "status")];
+      let pageQueue = [];
+      let forceExportMismatch = false;
+      let failNextExport = false;
+
+      invokeCalls.length = 0;
+      setInvokeHandler((cmd, args) => {
+        if (cmd === "ai_audit_page") {
+          if (pageQueue.length > 0) {
+            return pageQueue.shift().promise;
+          }
+          const before = args?.before;
+          const limit = args?.limit ?? 50;
+          const filtered = before ? allRecords.filter((r) => r.seq < before) : allRecords;
+          const slice = filtered.slice(0, limit);
+          const hasMore = filtered.length > limit;
+          return Promise.resolve({ ok: true, data: { records: slice, nextBefore: hasMore ? slice[slice.length - 1].seq : null } });
+        }
+        if (cmd === "ai_audit_export") {
+          if (failNextExport) {
+            failNextExport = false;
+            return Promise.resolve({ ok: false, error: { code: "IO_ERROR", reason: "audit_read_failed" } });
+          }
+          if (forceExportMismatch) {
+            forceExportMismatch = false;
+            return Promise.resolve({ ok: true, data: { jsonl: '{"seq":999,"action":"rotated"}\n', nextBefore: null } });
+          }
+          const before = args?.before;
+          const limit = args?.limit ?? 50;
+          const filtered = before ? allRecords.filter((r) => r.seq < before) : allRecords;
+          const slice = filtered.slice(0, limit);
+          const jsonl = slice.map((r) => JSON.stringify(r)).join("\n") + (slice.length ? "\n" : "");
+          return Promise.resolve({ ok: true, data: { jsonl, nextBefore: null } });
+        }
+        if (cmd === "ai_listen") {
+          allRecords = [rec(102, "listen"), rec(101, "policy"), ...allRecords];
+          return Promise.resolve({ ok: true, data: makeSnapshot({ listening: true }) });
+        }
+        if (cmd === "ai_cutoff") {
+          allRecords = [rec(103, "cutoff"), ...allRecords];
+          return Promise.resolve({ ok: true, data: makeSnapshot({ policy: { level: "off", guardrails: mod.presetGuardrails("off") }, listening: false }) });
+        }
+        if (cmd === "ai_cli_health") {
+          return Promise.resolve({ ok: true, data: makeCLIHealth() });
+        }
+        return Promise.resolve({ ok: true, data: makeSnapshot({ listening: false }) });
+      });
+
+      const host = {
+        snapshot: makeSnapshot({ listening: false }), loading: false, stale: false, staleSeconds: 0, lastUpdatedAt: Date.now(),
+        loadError: null, actionError: null, busy: false,
+        refresh: async () => undefined, applySnapshotResult: () => true,
+        runSnapshotAction: async (action) => action(), clearActionError: () => undefined,
+      };
+      const status = makeStatus();
+      const page = mount(mod.AIControlPage, { status, derived: mod.derive(status), hostOverride: host }, "zh");
+      await page.act(async () => undefined);
+
+      // 场景 A：第 1 页加载 [100, 99, 98, 97] 后新增 101，点击导出必须锚定 before=101, limit=4，导出精确 4 条（不含 101）
+      assert.ok(page.html.includes("#100") && page.html.includes("#97"));
+      allRecords = [rec(101, "new_after_load"), ...allRecords];
+      await page.act(async () => {
+        await page.byTestId.get("ai-audit-export").props.onClick();
+      });
+      const exportCall1 = invokeCalls.filter((c) => c.command === "ai_audit_export").at(-1);
+      assert.deepEqual(exportCall1.args, { before: 101, limit: 4 }, "第 1 页导出必须以当前首条 seq+1 与条数锚定，不受新记录影响");
+      assert.ok(page.byTestId.has("ai-audit-export-result"));
+      assert.ok(page.html.includes("已导出 4 行 JSONL"));
+
+      // 场景 B：调整页大小模拟翻到第 2 页后点击「启动本机监听」，必须重置页码/游标到第 1 页且导出与新第 1 页一致
+      // 用自定义 2 条/页模拟多页
+      allRecords = [rec(100), rec(99), rec(98), rec(97)];
+      const p1Def = createDeferred();
+      pageQueue.push(p1Def);
+      await page.act(() => {
+        page.byTestId.get("ai-audit-refresh").props.onClick();
+      });
+      await page.act(() => {
+        p1Def.resolve({ ok: true, data: { records: [rec(100), rec(99)], nextBefore: 99 } });
+      });
+      assert.ok(page.html.includes("第 1 页 · 本页 2 条"));
+
+      await page.act(() => {
+        page.byTestId.get("ai-audit-next").props.onClick();
+      });
+      assert.ok(page.html.includes("第 2 页 · 本页 2 条"));
+      assert.ok(page.html.includes("#98") && page.html.includes("#97"));
+
+      // 在第 2 页启动监听
+      await page.act(async () => {
+        await page.byTestId.get("ai-listen").props.onClick();
+      });
+      assert.ok(page.html.includes("第 1 页"), "在第 2 页启动监听后页码必须重置为第 1 页");
+      assert.ok(page.html.includes("#102"), "启动监听后应展示包含新记录 #102 的第 1 页");
+      assert.equal(page.byTestId.get("ai-audit-prev")?.props.disabled, true, "回到第 1 页后上一页应禁用");
+
+      await page.act(async () => {
+        await page.byTestId.get("ai-audit-export").props.onClick();
+      });
+      const exportAfterListen = invokeCalls.filter((c) => c.command === "ai_audit_export").at(-1);
+      assert.equal(exportAfterListen.args.before, 103, "启动监听后导出应锚定新第 1 页首条 102+1");
+
+      // 场景 C：异步乱序返回（慢请求 A 后返回不得覆盖快请求 B）
+      const slowRefresh = createDeferred();
+      const fastLimitChange = createDeferred();
+      pageQueue.push(slowRefresh, fastLimitChange);
+      await page.act(() => {
+        page.byTestId.get("ai-audit-refresh").props.onClick();
+      });
+      await page.act(() => {
+        page.byTestId.get("ai-audit-limit").props.onChange({ target: { value: "20" } });
+      });
+      await page.act(() => {
+        fastLimitChange.resolve({ ok: true, data: { records: [rec(200, "fresh")], nextBefore: null } });
+      });
+      assert.ok(page.html.includes("#200"));
+      await page.act(() => {
+        slowRefresh.resolve({ ok: true, data: { records: [rec(50, "stale")], nextBefore: null } });
+      });
+      assert.ok(page.html.includes("#200"), "迟到的旧分页响应不得覆盖更新的分页结果");
+      assert.equal(page.html.includes("#50"), false);
+
+      // 场景 D：导出失败与序号失配均给出明确错误，绝不静默导出错误页
+      failNextExport = true;
+      await page.act(async () => {
+        await page.byTestId.get("ai-audit-export").props.onClick();
+      });
+      assert.ok(page.byTestId.has("ai-audit-export-error"));
+
+      forceExportMismatch = true;
+      await page.act(async () => {
+        await page.byTestId.get("ai-audit-export").props.onClick();
+      });
+      assert.ok(page.byTestId.has("ai-audit-export-error"), "日志轮转导致序号失配时必须报错拦截");
+      assert.equal(page.byTestId.has("ai-audit-export-result"), false);
+      page.unmount();
+    });
+
+    await t.test("12. #319 CLI 健康状态与关闭策略一致、操作后及时刷新、失败明确标过期且保留路径诊断", async () => {
+      function createDeferred() {
+        let resolve;
+        const promise = new Promise((res) => { resolve = res; });
+        return { promise, resolve };
+      }
+
+      let currentSnap = makeSnapshot({ policy: { level: "simOnly", guardrails: mod.presetGuardrails("simOnly") }, listening: true });
+      let nextCliHealth = makeCLIHealth({ listening: true, tokenReady: true, healthy: true, authenticatedSessions: 1 });
+      let cliDeferredQueue = [];
+
+      invokeCalls.length = 0;
+      setInvokeHandler((cmd) => {
+        if (cmd === "ai_policy_update") {
+          currentSnap = makeSnapshot({ policy: { level: "off", guardrails: mod.presetGuardrails("off") }, listening: false });
+          nextCliHealth = makeCLIHealth({ listening: false, tokenReady: false, healthy: false, authenticatedSessions: 0 });
+          return Promise.resolve({ ok: true, data: currentSnap });
+        }
+        if (cmd === "ai_pause") {
+          currentSnap = { ...currentSnap, paused: true };
+          return Promise.resolve({ ok: true, data: currentSnap });
+        }
+        if (cmd === "ai_cli_health") {
+          if (cliDeferredQueue.length > 0) return cliDeferredQueue.shift().promise;
+          return Promise.resolve({ ok: true, data: nextCliHealth });
+        }
+        if (cmd === "ai_audit_page") {
+          return Promise.resolve({ ok: true, data: { records: [], nextBefore: null } });
+        }
+        return Promise.resolve({ ok: true, data: currentSnap });
+      });
+
+      const makeHost = () => ({
+        snapshot: currentSnap, loading: false, stale: false, staleSeconds: 0, lastUpdatedAt: Date.now(),
+        loadError: null, actionError: null, busy: false,
+        refresh: async () => undefined, applySnapshotResult: () => true,
+        runSnapshotAction: async (action) => {
+          const res = await action();
+          if (res.ok) currentSnap = res.data;
+          return res;
+        },
+        clearActionError: () => undefined,
+      });
+
+      const status = makeStatus();
+      const page = mount(mod.AIControlPage, { status, derived: mod.derive(status), hostOverride: makeHost() }, "zh");
+      await page.act(async () => undefined);
+      assert.ok(page.html.includes("CLI 状态健康"));
+
+      // 场景 A：应用 off 策略后，顶部监听状态与 CLI 健康卡同步刷新为「未监听」，不再残留「CLI 状态健康」
+      const healthCallsBeforeOff = invokeCalls.filter((c) => c.command === "ai_cli_health").length;
+      await page.act(() => {
+        page.byTestId.get("ai-level-off").props.onClick();
+      });
+      await page.act(async () => {
+        await page.byTestId.get("ai-apply-policy").props.onClick();
+      });
+      page.rerender({ status, derived: mod.derive(status), hostOverride: makeHost() });
+      const healthCallsAfterOff = invokeCalls.filter((c) => c.command === "ai_cli_health").length;
+      assert.ok(healthCallsAfterOff > healthCallsBeforeOff, "应用 off 策略后必须主动刷新 CLI 健康检查");
+      assert.equal(page.html.includes("CLI 状态健康"), false, "关闭策略后 CLI 卡片不得继续显示健康");
+      assert.ok(page.html.includes("CLI 需要处理"));
+
+      // 场景 B：刷新失败时明确标为过期旧数据，绝不把后端异常伪装成健康，并保留 #276/#304 pathIssue 诊断
+      nextCliHealth = makeCLIHealth({ installed: false, healthy: false, pathIssue: "occupied_by_file", listening: false, tokenReady: false });
+      await page.act(async () => {
+        await page.byTestId.get("ai-cli-health").props.onClick();
+      });
+      assert.ok(page.byTestId.has("ai-cli-path-issue-hint"), "应保留 pathIssue 路径诊断");
+
+      const failDef = createDeferred();
+      cliDeferredQueue.push(failDef);
+      await page.act(() => {
+        page.byTestId.get("ai-cli-health").props.onClick();
+      });
+      await page.act(() => {
+        failDef.resolve({ ok: false, error: { code: "UNAVAILABLE", reason: "desktop_unavailable" } });
+      });
+      assert.ok(page.byTestId.has("ai-cli-error"), "CLI 刷新失败应展示错误横幅");
+      assert.ok(page.byTestId.has("ai-cli-stale-banner"), "CLI 刷新失败应明确标识旧数据已过期");
+      assert.ok(page.byTestId.has("ai-cli-stale-badge"));
+      assert.ok(page.html.includes("CLI 状态已过期"));
+      assert.equal(page.html.includes("CLI 状态健康"), false, "刷新失败时绝不得伪装成健康");
+      assert.ok(page.byTestId.has("ai-cli-path-issue-hint"), "过期旧数据下仍保留已有路径异常诊断");
+
+      // 场景 C：异步乱序（旧健康响应迟到不得覆盖新未监听响应）
+      const slowHealthy = createDeferred();
+      const fastUnhealthy = createDeferred();
+      cliDeferredQueue.push(slowHealthy, fastUnhealthy);
+      await page.act(() => {
+        page.byTestId.get("ai-cli-health").props.onClick();
+      });
+      await page.act(() => {
+        page.byTestId.get("ai-cli-health").props.onClick();
+      });
+      await page.act(() => {
+        fastUnhealthy.resolve({ ok: true, data: makeCLIHealth({ listening: false, tokenReady: false, healthy: false }) });
+      });
+      await page.act(() => {
+        slowHealthy.resolve({ ok: true, data: makeCLIHealth({ listening: true, tokenReady: true, healthy: true }) });
+      });
+      assert.equal(page.html.includes("CLI 状态健康"), false, "迟到的旧健康响应不得覆盖更新的未监听状态");
+      page.unmount();
+
+      // 场景 D：英文模式零中文泄漏（过期旧数据态）
+      const enStale = render(mod.AIControlPage, {
+        status, derived: mod.derive(status), hostOverride: makeHost(),
+        fixtures: {
+          auditPage: { records: [], nextBefore: null },
+          cliHealth: makeCLIHealth({ healthy: true, listening: true, pathIssue: "occupied_by_file" }),
+          cliError: { code: "UNAVAILABLE", reason: "desktop_unavailable" },
+          cliStale: true,
+        },
+      }, "en");
+      assert.ok(enStale.byTestId.has("ai-cli-stale-banner"));
+      assert.equal(mod.hasCJK(enStale.html), false, "#319 CLI 过期态英文模式不得泄漏中文");
+    });
+
   });
 }

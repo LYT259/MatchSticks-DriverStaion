@@ -577,6 +577,7 @@ private final class AIAdvKeeperState: @unchecked Sendable {
 private final class AIAdvKeeper: @unchecked Sendable {
     private let state = AIAdvKeeperState()
 
+    /// 续约线程独占传进来的会话：它还醒着的时候调用方不能拿这个会话发请求，`stop()` 回来之后才能（#334）。
     init(client: AIIPCClient, leaseID: Int64) {
         let state = self.state
         Thread {
@@ -595,9 +596,10 @@ private final class AIAdvKeeper: @unchecked Sendable {
 
     var renewals: Int { state.renewals }
 
+    /// 叫停并等线程离开会话。等待上限比夹具里的请求超时（20 秒）长：线程真卡在调用里时到点照常返回。
     func stop() {
         state.halt()
-        _ = aiAdvWait(timeout: 1) { state.isDone }
+        _ = aiAdvWait(timeout: 25) { state.isDone }
     }
 }
 
@@ -840,11 +842,6 @@ private func aiAdversarialInputBoundsAndTTLTests() {
     let enabled = (try? client.call("enable", params: ["duration": .double(10)])) ?? [:]
     let leaseID = enabled["status"]["lease"]["id"].intValue ?? 0
     check(leaseID > 0, "the input owner obtains a lease")
-    let keeper = AIAdvKeeper(client: client, leaseID: leaseID)
-    defer {
-        keeper.stop()
-        _ = try? client.call("disable")
-    }
     check(aiAdvWait { robot.isEnabledNow }, "the input robot is enabled")
     let applied = (try? client.call("input.set", params: [
         "axes": [.double(5), .double(-7), .double(0.125)], "buttons": .int(5), "povs": [.int(90)],
@@ -853,6 +850,13 @@ private func aiAdversarialInputBoundsAndTTLTests() {
     check(slot["axes"].arrayValue?.compactMap { $0.doubleValue } == [0.25, -0.25, 0.125]
           && slot["buttons"].stringValue == "5" && slot["povs"][0].intValue == 90,
           "finite out-of-range axes are hard-clamped to the configured 25 percent")
+    // 续约线程起来之后这个会话就是它的：主线程不再拿它发请求（#334），下面只读机器人与控制面的状态。
+    // 租约刚发下来不到一秒，这一步 input.set 先发完再起线程。
+    let keeper = AIAdvKeeper(client: client, leaseID: leaseID)
+    defer {
+        keeper.stop()
+        _ = try? client.call("disable")
+    }
     check(aiAdvWait {
         guard let joystick = robot.joysticks.first else { return false }
         return joystick.axes.count >= 3 && abs(joystick.axes[0] - 0.25) < 0.01
