@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AI_APPROVAL_TTL_SECONDS,
   AI_GUARDRAIL_LIMITS,
@@ -6,6 +6,7 @@ import {
   AI_MODES,
   AI_PHASE3_ENABLED_LEVELS,
   aiClient,
+  approvalIntegrityMessage,
   auditDecisionLabel,
   buildPolicyInput,
   classifyPolicyChange,
@@ -18,6 +19,7 @@ import {
   formatNT4Value,
   formatUntrustedEnvelope,
   formatUntrustedJSON,
+  inspectApprovalParams,
   levelDescription,
   levelLabel,
   modeLabel,
@@ -50,6 +52,7 @@ export interface AIControlPageFixtures {
   auditError?: AIHostError | null;
   cliHealth?: AICLIHealthReport | null;
   cliError?: AIHostError | null;
+  cliStale?: boolean;
 }
 
 export interface AIControlPageProps extends PageProps {
@@ -167,6 +170,21 @@ export async function saveJSONLFile(jsonl: string, filename: string): Promise<"p
   return "preview";
 }
 
+function extractExportedAuditSeqs(jsonl: string): number[] | null {
+  const lines = jsonl.split("\n").filter((line) => line.length > 0);
+  const seqs: number[] = [];
+  for (const line of lines) {
+    try {
+      const parsed = JSON.parse(line) as { seq?: unknown };
+      if (typeof parsed?.seq !== "number" || !Number.isInteger(parsed.seq)) return null;
+      seqs.push(parsed.seq);
+    } catch {
+      return null;
+    }
+  }
+  return seqs;
+}
+
 function defaultExportFilename(): string {
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -204,6 +222,9 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
   const [externalPolicyChanged, setExternalPolicyChanged] = useState(false);
   const [prefixInput, setPrefixInput] = useState("");
   const [prefixError, setPrefixError] = useState("");
+  const [expandedApprovals, setExpandedApprovals] = useState<Record<string, boolean>>({});
+  const [fullBindingApprovals, setFullBindingApprovals] = useState<Record<string, boolean>>({});
+  const [copiedApprovalId, setCopiedApprovalId] = useState<string | null>(null);
 
   // Sync draft when live policy updates and user has no unsaved local edits.
   const liveKey = draftKey(snap);
@@ -238,9 +259,22 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
   const elapsedSinceSnapshotSec =
     !reference && host.lastUpdatedAt !== null ? Math.max(0, (clockNow - host.lastUpdatedAt) / 1000) : 0;
 
-  // Audit log pagination & JSONL export state
-  const [auditLimit, setAuditLimit] = useState<number>(50);
-  const [auditCursorStack, setAuditCursorStack] = useState<(number | undefined)[]>([undefined]);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Audit log pagination & JSONL export state (atomic query state + sequence guard to prevent desync)
+  const [auditQuery, setAuditQuery] = useState<{
+    stack: (number | undefined)[];
+    limit: number;
+    nonce: number;
+  }>({ stack: [undefined], limit: 50, nonce: 0 });
+  const auditReqSeqRef = useRef(0);
+  const exportReqSeqRef = useRef(0);
   const [auditPage, setAuditPage] = useState<AIAuditPage | null>(fixtures?.auditPage ?? null);
   const [auditLoading, setAuditLoading] = useState<boolean>(false);
   const [auditError, setAuditError] = useState<AIHostError | null>(fixtures?.auditError ?? null);
@@ -255,65 +289,92 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
   } | null>(null);
   const [exportError, setExportError] = useState<AIHostError | null>(null);
 
+  const auditLimit = auditQuery.limit;
+  const auditCursorStack = auditQuery.stack;
   const currentAuditBefore = auditCursorStack[auditCursorStack.length - 1];
 
-  const loadAuditPage = useCallback(async (before: number | undefined, limit: number) => {
-    if (reference) return;
-    setAuditLoading(true);
-    const res = await aiClient.auditPage(before, limit);
-    setAuditLoading(false);
-    if (res.ok) {
-      setAuditPage(res.data);
-      setAuditError(null);
-    } else {
-      setAuditError(res.error);
-    }
-  }, [reference]);
+  const resetAuditToFirstPage = useCallback(() => {
+    setAuditQuery((prev) => ({ stack: [undefined], limit: prev.limit, nonce: prev.nonce + 1 }));
+  }, []);
 
   useEffect(() => {
     if (reference) return;
-    void loadAuditPage(currentAuditBefore, auditLimit);
-  }, [auditLimit, currentAuditBefore, loadAuditPage, reference]);
+    const reqId = ++auditReqSeqRef.current;
+    exportReqSeqRef.current += 1;
+    setExporting(false);
+    setExportState(null);
+    setExportError(null);
+    setAuditLoading(true);
+    void (async () => {
+      const res = await aiClient.auditPage(currentAuditBefore, auditLimit);
+      if (!mountedRef.current || reqId !== auditReqSeqRef.current) return;
+      setAuditLoading(false);
+      if (res.ok) {
+        setAuditPage(res.data);
+        setAuditError(null);
+      } else {
+        setAuditError(res.error);
+      }
+    })();
+  }, [auditLimit, auditQuery.nonce, currentAuditBefore, reference]);
 
   const handleAuditRefresh = () => {
-    setAuditCursorStack([undefined]);
-    void loadAuditPage(undefined, auditLimit);
+    resetAuditToFirstPage();
   };
 
   const handleAuditNext = () => {
     if (!auditPage || auditPage.nextBefore === null) return;
     const nextCursor = auditPage.nextBefore;
-    setAuditCursorStack((prev) => [...prev, nextCursor]);
+    setAuditQuery((prev) => ({ ...prev, stack: [...prev.stack, nextCursor], nonce: prev.nonce + 1 }));
   };
 
   const handleAuditPrev = () => {
-    if (auditCursorStack.length <= 1) return;
-    setAuditCursorStack((prev) => prev.slice(0, -1));
+    setAuditQuery((prev) =>
+      prev.stack.length <= 1 ? prev : { ...prev, stack: prev.stack.slice(0, -1), nonce: prev.nonce + 1 },
+    );
   };
 
   const handleAuditLimitChange = (nextLimit: number) => {
-    setAuditLimit(nextLimit);
-    setAuditCursorStack([undefined]);
+    setAuditQuery((prev) => ({ stack: [undefined], limit: nextLimit, nonce: prev.nonce + 1 }));
   };
 
   const handleAuditExport = async () => {
-    if (reference) return;
-    setExporting(true);
-    setExportError(null);
-    const res = await aiClient.auditExport(currentAuditBefore, auditLimit);
-    setExporting(false);
-    if (!res.ok) {
-      setExportError(res.error);
-      return;
-    }
-    const jsonl = res.data.jsonl;
-    const lines = jsonl ? jsonl.split("\n").filter((line) => line.length > 0).length : 0;
-    const bytes = utf8ByteLength(jsonl);
-    if (lines === 0) {
+    if (reference || !auditPage || auditError !== null) return;
+    const displayedRecords = auditPage.records;
+    if (displayedRecords.length === 0) {
+      setExportError(null);
       setExportState({ jsonl: "", lines: 0, bytes: 0, delivery: "preview", showPreview: false, copied: false });
       return;
     }
+    const expectedSeqs = displayedRecords.map((rec) => rec.seq);
+    const anchorBefore = expectedSeqs[0] + 1;
+    const anchorLimit = expectedSeqs.length;
+    const exportId = ++exportReqSeqRef.current;
+    setExporting(true);
+    setExportError(null);
+    const res = await aiClient.auditExport(anchorBefore, anchorLimit);
+    if (!mountedRef.current || exportId !== exportReqSeqRef.current) return;
+    setExporting(false);
+    if (!res.ok) {
+      setExportError(res.error);
+      setExportState(null);
+      return;
+    }
+    const jsonl = res.data.jsonl;
+    const exportedSeqs = extractExportedAuditSeqs(jsonl);
+    if (
+      !exportedSeqs ||
+      exportedSeqs.length !== expectedSeqs.length ||
+      exportedSeqs.some((seq, idx) => seq !== expectedSeqs[idx])
+    ) {
+      setExportError({ code: "CONFLICT", reason: "audit_export_page_mismatch" });
+      setExportState(null);
+      return;
+    }
+    const lines = exportedSeqs.length;
+    const bytes = utf8ByteLength(jsonl);
     const delivery = await saveJSONLFile(jsonl, defaultExportFilename());
+    if (!mountedRef.current || exportId !== exportReqSeqRef.current) return;
     setExportState({ jsonl, lines, bytes, delivery, showPreview: delivery === "preview", copied: false });
   };
 
@@ -327,25 +388,35 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
     }
   };
 
-  // CLI install & health check state
+  // CLI install & health check state (with out-of-order guard & explicit stale tracking)
   const [cliHealth, setCliHealth] = useState<AICLIHealthReport | null>(fixtures?.cliHealth ?? null);
   const [cliLoading, setCliLoading] = useState<boolean>(false);
   const [cliError, setCliError] = useState<AIHostError | null>(fixtures?.cliError ?? null);
+  const [cliStale, setCliStale] = useState<boolean>(Boolean(fixtures?.cliStale));
+  const cliReqSeqRef = useRef(0);
+  const cliHealthRef = useRef<AICLIHealthReport | null>(fixtures?.cliHealth ?? null);
 
   const runCLIAction = useCallback(async (action: "health" | "install" | "uninstall") => {
     if (reference) return;
+    const reqId = ++cliReqSeqRef.current;
     setCliLoading(true);
     const res = action === "health"
       ? await aiClient.cliHealth()
       : action === "install"
         ? await aiClient.cliInstall()
         : await aiClient.cliUninstall();
+    if (!mountedRef.current || reqId !== cliReqSeqRef.current) return;
     setCliLoading(false);
     if (res.ok) {
+      cliHealthRef.current = res.data;
       setCliHealth(res.data);
       setCliError(null);
+      setCliStale(false);
     } else {
       setCliError(res.error);
+      if (cliHealthRef.current !== null) {
+        setCliStale(true);
+      }
     }
   }, [reference]);
 
@@ -353,6 +424,21 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
     if (reference) return;
     void runCLIAction("health");
   }, [reference, runCLIAction]);
+
+  // Keep CLI health card synchronized when live snapshot transitions listener/session/policy state.
+  const cliSyncKey = snap ? `${snap.listening ? 1 : 0}:${snap.sessions.length}:${snap.policy.level}` : null;
+  const prevCliSyncKeyRef = useRef<string | null>(cliSyncKey);
+  useEffect(() => {
+    if (reference || cliSyncKey === null) return;
+    if (prevCliSyncKeyRef.current === null) {
+      prevCliSyncKeyRef.current = cliSyncKey;
+      return;
+    }
+    if (prevCliSyncKeyRef.current !== cliSyncKey) {
+      prevCliSyncKeyRef.current = cliSyncKey;
+      void runCLIAction("health");
+    }
+  }, [cliSyncKey, reference, runCLIAction]);
 
   // Policy draft editing helpers (explicit local edits only)
   const selectLevel = (level: AIPermissionLevel) => {
@@ -440,6 +526,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
       setDirty(false);
       setLastSyncedKey(draftKey(res.data));
       setExternalPolicyChanged(false);
+      void runCLIAction("health");
     }
   };
 
@@ -447,26 +534,33 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
     const res = await host.runSnapshotAction(() => aiClient.listen());
     if (res.ok) {
       void runCLIAction("health");
-      void loadAuditPage(undefined, auditLimit);
+      resetAuditToFirstPage();
     }
   };
 
   const handlePause = async () => {
-    await host.runSnapshotAction(() => aiClient.pause());
+    const res = await host.runSnapshotAction(() => aiClient.pause(), { priority: "stop" });
+    if (res.ok) {
+      void runCLIAction("health");
+    }
   };
 
   const handleResume = async () => {
-    await host.runSnapshotAction(() => aiClient.resume());
+    const res = await host.runSnapshotAction(() => aiClient.resume());
+    if (res.ok) {
+      void runCLIAction("health");
+    }
   };
 
   const handleCutoff = async () => {
-    const res = await host.runSnapshotAction(() => aiClient.cutoff());
+    const res = await host.runSnapshotAction(() => aiClient.cutoff(), { priority: "stop" });
     if (res.ok) {
       setDraft(toDraft(res.data));
       setDirty(false);
       setLastSyncedKey(draftKey(res.data));
       setExternalPolicyChanged(false);
       void runCLIAction("health");
+      resetAuditToFirstPage();
     }
   };
 
@@ -748,7 +842,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
               type="button"
               className="btn warning-outline"
               data-testid="ai-pause"
-              disabled={host.busy}
+              disabled={false}
               title={t("立即失能并冻结后续 AI 控制，保留当前策略与只读会话。")}
               onClick={() => { void handlePause(); }}
             >
@@ -760,7 +854,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
               type="button"
               className="btn tinted danger"
               data-testid="ai-cutoff"
-              disabled={host.busy}
+              disabled={false}
               title={t("立即失能、清零虚拟输入、断开全部 CLI 会话、关闭监听并重置为「关闭」。不会复位急停锁存。")}
               onClick={() => { void handleCutoff(); }}
             >
@@ -881,13 +975,26 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
             {snap.pending.map((item, index) => {
               const remaining = Math.max(0, item.secondsRemaining - elapsedSinceSnapshotSec);
               const expired = remaining <= 0;
-              const approveDisabled = expired || !canApproveGlobally;
-              const paramsDisplay = formatUntrustedJSON(item.request.params, 1500);
-              const approveTooltip = expired || host.stale
-                ? t("该审批已过期或快照已过期，无法批准。")
-                : !canApproveGlobally
-                  ? t("当前处于暂停、实体手柄接管或安全门未就绪状态，无法批准。")
-                  : undefined;
+              const paramsView = inspectApprovalParams(item);
+              const unverifiableMsg = paramsView.unverifiableReason
+                ? approvalIntegrityMessage(paramsView.unverifiableReason)
+                : undefined;
+              const approveDisabled = expired || !canApproveGlobally || !paramsView.verifiable;
+              const approveTooltip = !paramsView.verifiable
+                ? unverifiableMsg
+                : expired || host.stale
+                  ? t("该审批已过期或快照已过期，无法批准。")
+                  : !canApproveGlobally
+                    ? t("当前处于暂停、实体手柄接管或安全门未就绪状态，无法批准。")
+                    : undefined;
+              const isExpanded = Boolean(expandedApprovals[item.id]);
+              const showFullBinding = Boolean(fullBindingApprovals[item.id] && paramsView.formattedRequest);
+              const activeText = showFullBinding && paramsView.formattedRequest
+                ? paramsView.formattedRequest
+                : paramsView.formattedParams;
+              const copySource = showFullBinding && paramsView.rawRequestText
+                ? paramsView.rawRequestText
+                : paramsView.rawParamsText;
 
               return (
                 <article
@@ -901,6 +1008,11 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                     <StatusBadge tone="warning" symbol="exclamationmark.triangle.fill">
                       {t("不可信请求参数")}
                     </StatusBadge>
+                    {paramsView.hasLargeInt ? (
+                      <StatusBadge tone="accent" symbol="info.circle" testId={`ai-approval-bigint-${index}`}>
+                        {t("大整数精确保留")}
+                      </StatusBadge>
+                    ) : null}
                     {expired ? (
                       <StatusBadge tone="danger" symbol="xmark.circle">{t("审批已过期")}</StatusBadge>
                     ) : (
@@ -924,11 +1036,65 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                     <span>{t("租约")}: <span className="mono">{item.request.leaseId != null ? `#${item.request.leaseId}` : t("无")}</span></span>
                   </div>
 
+                  {!paramsView.verifiable && unverifiableMsg ? (
+                    <div className="ai-banner tone-danger" data-testid={`ai-approval-unverifiable-${index}`}>
+                      <span className="ai-banner-icon"><Symbol name="exclamationmark.octagon.fill" size={14} weight="semibold" /></span>
+                      <div className="ai-banner-body">
+                        <span className="ai-banner-title">{t("无法核对完整参数，已禁止批准")}</span>
+                        <span className="ai-banner-text">{unverifiableMsg}</span>
+                      </div>
+                    </div>
+                  ) : null}
+
                   <div>
-                    <div className="caption secondary">{t("参数详情（不可信原始文本）")}</div>
-                    <pre className="ai-pre" data-testid={`ai-approval-params-${index}`}>
-                      {paramsDisplay.text}
-                      {paramsDisplay.truncated ? "\n…" : ""}
+                    <div className="ai-approval-params-head">
+                      <span className="caption secondary">
+                        {showFullBinding ? t("完整绑定请求") : t("原始参数（精确无损）")}
+                      </span>
+                      <span className="caption secondary mono tabular" data-testid={`ai-approval-size-${index}`}>
+                        {format("%d 字节 · %d 字符", paramsView.byteLength, paramsView.charLength)}
+                      </span>
+                      <span className="ai-grow" />
+                      {paramsView.formattedRequest ? (
+                        <button
+                          type="button"
+                          className="btn"
+                          data-testid={`ai-approval-toggle-binding-${index}`}
+                          onClick={() => setFullBindingApprovals((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
+                        >
+                          {showFullBinding ? t("仅看参数") : t("完整绑定请求")}
+                        </button>
+                      ) : null}
+                      {paramsView.isLong ? (
+                        <button
+                          type="button"
+                          className="btn"
+                          data-testid={`ai-approval-expand-${index}`}
+                          onClick={() => setExpandedApprovals((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
+                        >
+                          {isExpanded ? t("收起高度") : t("展开全部")}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="btn"
+                        data-testid={`ai-approval-copy-${index}`}
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(copySource).then(
+                            () => setCopiedApprovalId(item.id),
+                            () => undefined,
+                          );
+                        }}
+                      >
+                        <Symbol name="doc.on.doc" size={12} weight="medium" />
+                        {copiedApprovalId === item.id ? t("已复制") : t("复制原文")}
+                      </button>
+                    </div>
+                    <pre
+                      className={`ai-pre ai-pre-approval${isExpanded ? " is-expanded" : ""}`}
+                      data-testid={`ai-approval-params-${index}`}
+                    >
+                      {activeText}
                     </pre>
                   </div>
 
@@ -959,7 +1125,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                       type="button"
                       className="btn tinted danger"
                       data-testid={`ai-approval-cutoff-${index}`}
-                      disabled={host.busy}
+                      disabled={false}
                       onClick={() => { void handleCutoff(); }}
                     >
                       <Symbol name="power" size={12} weight="medium" />
@@ -1762,7 +1928,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
               type="button"
               className="btn tinted"
               data-testid="ai-audit-export"
-              disabled={exporting || auditLoading}
+              disabled={exporting || auditLoading || auditError !== null || !auditPage}
               onClick={() => { void handleAuditExport(); }}
             >
               <Symbol name="arrow.down.to.line" size={12} weight="medium" />
@@ -1972,14 +2138,34 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
 
         {cliHealth ? (
           <>
+            {cliStale || cliError ? (
+              <div className="ai-banner tone-warning" data-testid="ai-cli-stale-banner">
+                <span className="ai-banner-icon"><Symbol name="exclamationmark.triangle.fill" size={14} weight="semibold" /></span>
+                <div className="ai-banner-body">
+                  <span className="ai-banner-title">{t("CLI 状态已过期")}</span>
+                  <span className="ai-banner-text">
+                    {t("最近一次 CLI 健康检查失败，下方展示的是此前缓存的旧数据，可能与当前监听状态不一致；请点击「重新检查」刷新。")}
+                  </span>
+                </div>
+              </div>
+            ) : null}
             <div className="ai-floor-meta">
               <StatusBadge
-                tone={cliHealth.healthy ? "success" : "warning"}
-                symbol={cliHealth.healthy ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"}
+                tone={cliStale || cliError ? "warning" : cliHealth.healthy ? "success" : "warning"}
+                symbol={cliStale || cliError ? "exclamationmark.triangle.fill" : cliHealth.healthy ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"}
                 testId="ai-cli-overall-badge"
               >
-                {cliHealth.healthy ? t("CLI 状态健康") : t("CLI 需要处理")}
+                {cliStale || cliError
+                  ? t("CLI 状态已过期")
+                  : cliHealth.healthy
+                    ? t("CLI 状态健康")
+                    : t("CLI 需要处理")}
               </StatusBadge>
+              {cliStale || cliError ? (
+                <StatusBadge tone="warning" symbol="exclamationmark.triangle.fill" testId="ai-cli-stale-badge">
+                  {t("旧数据（刷新失败）")}
+                </StatusBadge>
+              ) : null}
             </div>
             <div className="ai-health-grid" data-testid="ai-cli-health-grid">
               <div className="ai-health-item">

@@ -67,8 +67,16 @@ public final class AIApprovalQueue {
         let now = prune()
         return entries.compactMap { entry in
             guard entry.token == nil else { return nil }
-            return ["id": .string(entry.id), "request": entry.request.json,
-                    "secondsRemaining": .double(entry.deadline - now), "untrusted": true]
+            let rawRequestJson: AIJSON = String(data: entry.binding, encoding: .utf8).map(AIJSON.string) ?? .null
+            let rawParamsJson: AIJSON = .string(AIJSON.encodeToString(entry.request.params))
+            return [
+                "id": .string(entry.id),
+                "request": entry.request.json,
+                "rawRequestJson": rawRequestJson,
+                "rawParamsJson": rawParamsJson,
+                "secondsRemaining": .double(entry.deadline - now),
+                "untrusted": true,
+            ]
         }
     }
 

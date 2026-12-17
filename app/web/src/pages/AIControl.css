@@ -226,10 +226,23 @@
   color: var(--text-primary);
   white-space: pre-wrap;
   word-break: break-all;
-  max-height: 150px;
+  max-height: 180px;
   overflow: auto;
   -webkit-user-select: text;
   user-select: text;
+}
+.ai-pre.ai-pre-approval {
+  max-height: 220px;
+}
+.ai-pre.ai-pre-approval.is-expanded {
+  max-height: 520px;
+}
+.ai-approval-params-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin-bottom: 6px;
 }
 .ai-approval-actions {
   display: flex;
