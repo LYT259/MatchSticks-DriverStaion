@@ -481,7 +481,12 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
             wasRunning = running
             // 睡到下一拍的 due。这一拍晚了的话下一拍已经顺延到半个拍之后（见 AIRunStepCadence），不会无休眠地连发
             let now = clock.now()
-            if due > now { clock.sleep(Double(due - now) / 1_000_000_000) }
+            if due > now {
+                clock.sleep(Double(due - now) / 1_000_000_000)
+                // Windows 的休眠按整毫秒截断，会早醒不到 1 毫秒。补睡整一毫秒，宁可晚一点：这一拍不早于到期点，
+                // 「相邻两拍至少隔半拍」在各个平台上都成立（#287）
+                if due > clock.now() { clock.sleep(0.001) }
+            }
         }
     }
 
