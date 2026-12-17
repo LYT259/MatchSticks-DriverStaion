@@ -1505,28 +1505,41 @@ func aiP2SimStopStatusTests() {
     check(again["stopped"].boolValue == false && afterAgain["simulator"] == .null && afterAgain["robot"] == aiP2NoRobot,
           "#282: a repeated sim stop says stopped: false and leaves the status alone (robot \(afterAgain["robot"]))")
 
-    // 停止后立即重启：连的是新的机器人，报的是失能，上一轮的一样都不带
+    // 停止后立即重启：连的是新的机器人，上一轮的一样都不带。
+    // sim.start 在控制环连上的那一刻应答；机器人代码、电压是首包应答带回来的，那是同一条线程上的下一个事件，
+    // 应答之后才处置。应答里只断言「没有上一轮的东西」（#343），新机器人自己的回报等它到了再读。
     let restarted = aiP2Call(bob, "sim.start")
-    let fresh = aiP2Snapshot(bob)
     let freshRobot = rig.host.plane.embeddedSimulator
     check(restarted["connected"].boolValue == true && restarted["alreadyRunning"].boolValue == false
           && freshRobot != nil && freshRobot !== robot && freshRobot?.isRunning == true
           && restarted["status"]["robot"]["connected"].boolValue == true
           && restarted["status"]["robot"]["enabledReported"].boolValue == false
-          && restarted["status"]["robot"]["robotCode"].boolValue == true
+          && restarted["status"]["robot"]["estopReported"].boolValue == false
+          && restarted["status"]["robot"]["brownoutReported"].boolValue == false
+          && restarted["status"]["simulator"]["mode"].stringValue == "embedded"
+          && restarted["status"]["control"]["enabled"].boolValue == false
+          && restarted["status"]["control"]["requested"].boolValue == false
+          && restarted["status"]["lease"] == .null && restarted["status"]["lastEnd"] == .null,
+          "#282: sim start right after the stop attaches a new simulator and answers with nothing carried over "
+              + "(connected \(restarted["connected"]), alreadyRunning \(restarted["alreadyRunning"]), "
+              + "new simulator running \(freshRobot?.isRunning ?? false) and not the old one \(freshRobot !== robot); "
+              + "answered robot \(restarted["status"]["robot"]), answered simulator \(restarted["status"]["simulator"]["mode"]), "
+              + "answered control \(restarted["status"]["control"]["enabled"])/\(restarted["status"]["control"]["requested"]), "
+              + "answered lease \(restarted["status"]["lease"]), answered lastEnd \(restarted["status"]["lastEnd"]))")
+    let reportedBack = aiP2Wait {
+        let robot = aiP2Snapshot(bob)["robot"]
+        return robot["robotCode"].boolValue == true && robot["batteryVolts"].doubleValue != nil
+    }
+    let fresh = aiP2Snapshot(bob)
+    check(reportedBack
           && fresh["simulator"]["mode"].stringValue == "embedded"
           && fresh["robot"]["connected"].boolValue == true && fresh["robot"]["host"].stringValue == "127.0.0.1"
           && fresh["robot"]["enabledReported"].boolValue == false && fresh["robot"]["estopReported"].boolValue == false
           && fresh["robot"]["brownoutReported"].boolValue == false && fresh["robot"]["robotCode"].boolValue == true
           && fresh["control"]["enabled"].boolValue == false && fresh["control"]["requested"].boolValue == false
           && fresh["lease"] == .null && fresh["lastEnd"] == .null,
-          "#282: sim start right after the stop connects to the new robot and reports it disabled, carrying nothing over "
-              + "(connected \(restarted["connected"]), alreadyRunning \(restarted["alreadyRunning"]), "
-              + "new simulator running \(freshRobot?.isRunning ?? false) and not the old one \(freshRobot !== robot); "
-              + "answered robot \(restarted["status"]["robot"]), answered simulator \(restarted["status"]["simulator"]["mode"]), "
-              + "answered control \(restarted["status"]["control"]["enabled"])/\(restarted["status"]["control"]["requested"]), "
-              + "answered lease \(restarted["status"]["lease"]), answered lastEnd \(restarted["status"]["lastEnd"]); "
-              + "read back simulator \(fresh["simulator"]["mode"]), robot \(fresh["robot"]), "
+          "#282: once the new robot has reported, the status is its own and disabled, carrying nothing over "
+              + "(reported \(reportedBack), simulator \(fresh["simulator"]["mode"]), robot \(fresh["robot"]), "
               + "control \(fresh["control"]["enabled"])/\(fresh["control"]["requested"]), "
               + "lease \(fresh["lease"]), lastEnd \(fresh["lastEnd"]))")
 
@@ -2859,18 +2872,29 @@ func aiP2ProcessSimStopStatusTests() {
     let again = cli(["sim", "stop"])
     check(again?.code == 0 && again?.first["result"]["stopped"].boolValue == false && snapshot()["robot"] == aiP2NoRobot,
           "a repeated sim stop says stopped false and changes nothing")
+    // 与进程内那一条同理（#343）：应答里只断言没有上一轮的东西，机器人代码等新机器人的回报到了再读
     let restarted = cli(["sim", "start", "--sim", "embedded"])
-    let fresh = snapshot()
     check(restarted?.code == 0 && restarted?.first["result"]["connected"].boolValue == true
+          && restarted?.first["result"]["status"]["robot"]["connected"].boolValue == true
           && restarted?.first["result"]["status"]["robot"]["enabledReported"].boolValue == false
-          && restarted?.first["result"]["status"]["robot"]["robotCode"].boolValue == true
-          && fresh["simulator"]["mode"].stringValue == "embedded" && fresh["robot"]["connected"].boolValue == true
-          && fresh["robot"]["enabledReported"].boolValue == false && fresh["robot"]["estopReported"].boolValue == false
-          && fresh["control"]["enabled"].boolValue == false,
-          "sim start right after the stop connects to the new robot and reports it disabled "
+          && restarted?.first["result"]["status"]["robot"]["estopReported"].boolValue == false
+          && restarted?.first["result"]["status"]["robot"]["brownoutReported"].boolValue == false
+          && restarted?.first["result"]["status"]["control"]["enabled"].boolValue == false,
+          "sim start right after the stop attaches a new simulator and answers with nothing carried over "
               + "(answered connected \(restarted?.first["result"]["connected"] ?? .null), "
-              + "answered robot \(restarted?.first["result"]["status"]["robot"] ?? .null); "
-              + "read back simulator \(fresh["simulator"]["mode"]), robot \(fresh["robot"]), "
+              + "answered robot \(restarted?.first["result"]["status"]["robot"] ?? .null), "
+              + "answered control \(restarted?.first["result"]["status"]["control"]["enabled"] ?? .null))")
+    let reportedBack = aiP2Wait {
+        let robot = snapshot()["robot"]
+        return robot["robotCode"].boolValue == true && robot["batteryVolts"].doubleValue != nil
+    }
+    let fresh = snapshot()
+    check(reportedBack && fresh["simulator"]["mode"].stringValue == "embedded" && fresh["robot"]["connected"].boolValue == true
+          && fresh["robot"]["enabledReported"].boolValue == false && fresh["robot"]["estopReported"].boolValue == false
+          && fresh["robot"]["robotCode"].boolValue == true
+          && fresh["control"]["enabled"].boolValue == false,
+          "once the new robot has reported, the status is its own and disabled "
+              + "(reported \(reportedBack), simulator \(fresh["simulator"]["mode"]), robot \(fresh["robot"]), "
               + "control \(fresh["control"]["enabled"]))")
     _ = cli(["sim", "stop"])
 }
