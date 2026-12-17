@@ -225,7 +225,8 @@ private final class AIP2KeeperLog: @unchecked Sendable {
     }
 }
 
-/// 模拟 CLI 的续约循环：独占一个会话，按节奏续约到被叫停为止。同一个会话上不做并发请求。
+/// 模拟 CLI 的续约循环：独占一个会话，按节奏续约到被叫停为止。同一个会话上不做并发请求——
+/// 线程还在的时候调用方不能用这个会话；`stop()` 回来之后它才归调用方（#334、#339）。
 /// 线程只抓值和三个小盒子，不抓它自己：构造到一半就能起线程。
 final class AIP2Keeper: @unchecked Sendable {
     private let halted = AIP2Flag()
@@ -260,8 +261,12 @@ final class AIP2Keeper: @unchecked Sendable {
     /// 续约线程已经退出：从这一刻起，传进来的那个会话不再被它碰。
     var hasLeft: Bool { left.isRaised }
 
+    /// 叫停，等线程把手头这次续约做完、离开会话再回来。只升旗就回来是不够的：调用方往往紧接着就在同一个会话上
+    /// 发请求，两条线程同时收发，客户端读到对方的应答就把连接关掉，后面这个会话上的调用全都落空。
+    /// 等待有上限（比夹具里最长的请求超时 20 秒还长）：线程真卡在调用里时到点照常返回，`hasLeft` 如实是 false。
     func stop() {
         halted.raise()
+        _ = aiP2Wait(timeout: 25) { left.isRaised }
     }
 }
 
@@ -804,6 +809,9 @@ func aiP2ControlTests() {
     check(aiP2AppliedAxis(bob, 0) == nil && aiP2Snapshot(bob)["control"]["virtualInput"]["neutral"].boolValue == true
           && robot.joysticks.isEmpty && rig.host.plane.isRobotEnabled,
           "0.5 s without a refresh the input is neutral while the robot stays enabled")
+    // 续约线程还醒着的时候不能拿 alice 发请求：同一个会话同一时刻只能有一条线程在用（#334）。
+    // 它刚续过约，租约还有将近一秒，够下面这几步用完再由持有者自己收掉。
+    inputKeeper.stop()
     check(aiP2Is(aiP2Refusal(alice, "input.set", aiP2Params(["slot": .int(6)])), .invalidArgument, "invalid_slot"), "slot 6 does not exist")
     check(aiP2Is(aiP2Refusal(alice, "input.set", aiP2Params(["axes": ["x"]])), .invalidArgument, "invalid_axes"), "an axis must be a number")
     check(aiP2Is(aiP2Refusal(alice, "input.set", aiP2Params(["buttons": .double(1.5)])), .invalidArgument, "invalid_buttons"),
@@ -814,7 +822,6 @@ func aiP2ControlTests() {
     let cleared = aiP2Call(alice, "input.clear")["status"]
     check(cleared["control"]["virtualInput"]["neutral"].boolValue == true && aiP2AppliedAxis(bob, 1) == nil,
           "input clear returns every slot to neutral")
-    inputKeeper.stop()
     _ = try? alice.call("disable")
 
     // NT4 写入：类型要对，主题要合格，写到机器人代码读的那张表里
