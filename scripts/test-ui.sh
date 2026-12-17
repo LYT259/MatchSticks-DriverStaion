@@ -40,7 +40,8 @@ echo "767354f7dead260f2bf5d1b65cac710ceec0c035fff6e5c7dfab86a7e02cc761  Sources/
 swift build   # 先确认主工程可构建（常规门禁）
 mkdir -p .build/uitest
 # 手工编译无 SPM 资源代码生成：Bundle.module 指向按 SwiftPM 扁平结构组装的测试资源包。
-# 手柄与倒数音频按 SwiftPM .process 的真实平铺布局组装；DSCore 英文表不加载，既有中文测试路径保持不变。
+# 手柄与倒数音频按 SwiftPM .process 的真实平铺布局组装。DSCore 英文表不在 libDSCore.dylib 旁边，
+# 默认全量路径照旧不加载它（English 模式回退中文键）；真实英文表只在文件末尾的遥测双语专项里显式加载。
 cat > .build/uitest/BundleModuleShim.swift <<'EOF'
 import Foundation
 extension Bundle {
@@ -53,6 +54,13 @@ ditto Sources/MatchSticksDriverStaion/Resources/ .build/uitest/TestResources.bun
 ditto Sources/MatchSticksDriverStaion/Resources/Gamepads/ .build/uitest/TestResources.bundle/Contents/Resources/
 ditto Sources/MatchSticksDriverStaion/Resources/Countdown/ .build/uitest/TestResources.bundle/Contents/Resources/
 rm -rf .build/uitest/TestResources.bundle/Contents/Resources/Countdown
+# 遥测双语专项用的 DSCore 资源包（#322）：英文表取自与被测 DSCore 同一棵源码树，按 SwiftPM 资源包布局组装。
+# 它不放在 libDSCore.dylib 旁边，所以只有文件末尾的双语专项经 DSCORE_RESOURCE_BUNDLE 加载它。
+DSCORE_BUNDLE="$PWD/.build/uitest/DSCoreResources/MatchSticksDriverStaion_DSCore.bundle"
+rm -rf "$PWD/.build/uitest/DSCoreResources"
+mkdir -p "$DSCORE_BUNDLE/Contents/Resources"
+ditto Sources/DSCore/Resources "$DSCORE_BUNDLE/Contents/Resources"
+test -f "$DSCORE_BUNDLE/Contents/Resources/en.lproj/Localizable.strings"
 swiftc -swift-version 5 -emit-library -emit-module -module-name DSCore \
   -emit-module-path .build/uitest/DSCore.swiftmodule \
   Sources/DSCore/*.swift .build/uitest/BundleModuleShim.swift -o .build/uitest/libDSCore.dylib
@@ -182,4 +190,8 @@ swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
 .build/MatchSticksDriverStaionUIStateTests "$@"
 if [[ $# -eq 0 || "$1" == "--safety-shortcuts-only" ]]; then
   MATCHSTICKS_DRIVER_STAION_AUTO_SIM=1 .build/MatchSticksDriverStaionUIStateTests --sim-stop-gate-only
+  # 遥测双语专项（#322）：显式加载真实英文表，CAN 历史摘要在简体中文、English 下各验一遍。
+  # RobotTelemetryTests 断言「指定了资源包就必须真的加载到英文表」，包坏了或路径错了这里直接失败。
+  DSCORE_RESOURCE_BUNDLE="$DSCORE_BUNDLE" \
+    .build/MatchSticksDriverStaionUIStateTests --robot-telemetry-only
 fi

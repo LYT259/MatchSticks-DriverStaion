@@ -97,6 +97,8 @@ export interface AIPendingApprovalRequest {
 export interface AIPendingApproval {
   id: string;
   request: AIPendingApprovalRequest;
+  rawParamsJson?: string | null;
+  rawRequestJson?: string | null;
   secondsRemaining: number;
   untrusted: boolean;
 }
@@ -265,6 +267,7 @@ export const AI_GUARDRAIL_LIMITS = {
 export const AI_STALE_ACTIVE_MS = 4000;
 export const AI_STALE_IDLE_MS = 7000;
 export const AI_APPROVAL_TTL_SECONDS = 30;
+export const AI_APPROVAL_MAX_RAW_BYTES = 65536;
 
 // Bilingual UI table (Chinese source -> English). Loaded alongside ai.ts so StatusBar,
 // Sidebar, and AIControlPage stay zero-CJK in English mode.
@@ -409,6 +412,23 @@ registerTranslations({
   "租约": "Lease",
   "动作": "Action",
   "参数详情（不可信原始文本）": "Request Parameters (Untrusted Plain Text)",
+  "原始参数（精确无损）": "Exact Raw Parameters",
+  "完整绑定请求": "Full Bound Request",
+  "仅看参数": "Params Only",
+  "展开全部": "Expand All",
+  "收起高度": "Collapse Height",
+  "复制原文": "Copy Raw",
+  "大整数精确保留": "Exact 64-bit Int Preserved",
+  "无法核对完整参数，已禁止批准": "Cannot Verify Exact Parameters — Approval Blocked",
+  "宿主未提供原始绑定参数（rawParamsJson），无法排除截断或大整数精度丢失风险；请拒绝或紧急切断。":
+    "Host did not provide raw bound parameters (rawParamsJson), so truncation or large-integer precision loss cannot be ruled out; reject or cut off instead.",
+  "原始绑定参数 JSON 格式无效或嵌套过深，无法安全核对；已禁止批准，请拒绝或紧急切断。":
+    "Raw bound parameter JSON is malformed or exceeds nesting limits and cannot be safely inspected; approval is blocked.",
+  "原始参数超出前端安全核对上限（%d B），为防卡顿与截断已禁止批准；请拒绝或紧急切断。":
+    "Raw parameters exceed the safe inspection limit (%d B); approval is blocked to prevent truncation or lag.",
+  "展示字段与后端原始绑定请求不一致，已禁止批准；请拒绝或紧急切断。":
+    "Displayed fields do not match the backend bound request; approval is blocked.",
+  "%d 字节 · %d 字符": "%d B · %d chars",
   "批准一次": "Approve Once",
   "拒绝": "Reject",
   "紧急切断": "Cutoff",
@@ -575,6 +595,10 @@ registerTranslations({
   "CLI 状态健康": "CLI Healthy",
   "CLI 需要处理": "CLI Needs Attention",
   "CLI 检查失败": "CLI Check Failed",
+  "CLI 状态已过期": "CLI Status Stale",
+  "旧数据（刷新失败）": "Stale (Refresh Failed)",
+  "最近一次 CLI 健康检查失败，下方展示的是此前缓存的旧数据，可能与当前监听状态不一致；请点击「重新检查」刷新。":
+    "The latest CLI health check failed. Values shown below are stale cached data and may not reflect the current listener state; click Re-check to refresh.",
   "尚未检查": "Not Checked",
   "随包 CLI 二进制": "Bundled CLI Binary",
   "可用": "Available",
@@ -635,6 +659,7 @@ registerTranslations({
   "内部错误": "Internal Error",
   "通信异常": "IPC Error",
   "响应格式异常": "Invalid Host Response",
+  "状态冲突": "State Conflict",
 
   // Specific error & stop reasons
   "仅受信任的本地打包主窗口可执行 AI 管理操作（开发服务器或外部页面已被后端安全拦截）。":
@@ -662,6 +687,8 @@ registerTranslations({
   "系统生命周期监视不可用。": "System lifecycle monitoring is unavailable.",
   "未收到合法的宿主响应数据，已按安全失败处理。": "Host returned malformed or empty data; treated as fail-closed.",
   "与桌面后端的 IPC 调用失败。": "IPC call to the desktop backend failed.",
+  "导出的审计日志序号与当前屏幕展示的记录不一致（日志可能已轮转或发生变化），已取消导出；请先刷新日志后重试。":
+    "Exported audit sequence numbers do not match the records currently shown on screen (the log may have rotated or changed); export aborted. Refresh the log and try again.",
 
   // Stop reasons
   "人工暂停": "Paused by human",
@@ -1013,6 +1040,405 @@ export function formatUntrustedJSON(value: unknown, maxChars = 1500): { text: st
   return escapeUntrustedText(raw, maxChars);
 }
 
+/** Escapes invisible/BiDi/control code points without truncating any content. */
+export function escapeUntrustedTextFull(raw: string): string {
+  const normalized = raw.replace(/\r\n/g, "\n");
+  let out = "";
+  for (const ch of normalized) {
+    const cp = ch.codePointAt(0) ?? 0;
+    out += cp === 0x0d ? "\\u000D" : needsControlEscape(cp) ? escapeCodePoint(cp) : ch;
+  }
+  return out;
+}
+
+const MAX_SAFE_INT_BIGINT = 9007199254740991n;
+
+export type RawJSONPrettyResult =
+  | {
+      ok: true;
+      text: string;
+      hasLargeInt: boolean;
+      rootType: "object" | "array" | "primitive";
+      topObjectFields?: Record<string, { raw: string; stringValue?: string }>;
+    }
+  | { ok: false; reason: string };
+
+/**
+ * Lossless lexical JSON validator and pretty-printer that NEVER converts numeric tokens
+ * through JS Number, preserving 64-bit integers (> 2^53 - 1) and arbitrary decimal literals verbatim.
+ */
+export function prettyPrintRawJSON(raw: string, maxDepth = 64): RawJSONPrettyResult {
+  let pos = 0;
+  const len = raw.length;
+  let hasLargeInt = false;
+
+  const skipWs = () => {
+    while (pos < len) {
+      const c = raw.charCodeAt(pos);
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) pos += 1;
+      else break;
+    }
+  };
+
+  const parseStringToken = (): { rawToken: string; decoded: string } | null => {
+    if (pos >= len || raw.charCodeAt(pos) !== 0x22) return null;
+    const start = pos;
+    pos += 1;
+    let decoded = "";
+    while (pos < len) {
+      const c = raw.charCodeAt(pos);
+      if (c === 0x22) {
+        pos += 1;
+        return { rawToken: raw.slice(start, pos), decoded };
+      }
+      if (c < 0x20) return null;
+      if (c === 0x5c) {
+        pos += 1;
+        if (pos >= len) return null;
+        const esc = raw[pos];
+        if (esc === '"' || esc === "\\" || esc === "/") {
+          decoded += esc;
+          pos += 1;
+        } else if (esc === "b") {
+          decoded += "\b";
+          pos += 1;
+        } else if (esc === "f") {
+          decoded += "\f";
+          pos += 1;
+        } else if (esc === "n") {
+          decoded += "\n";
+          pos += 1;
+        } else if (esc === "r") {
+          decoded += "\r";
+          pos += 1;
+        } else if (esc === "t") {
+          decoded += "\t";
+          pos += 1;
+        } else if (esc === "u") {
+          const hex = raw.slice(pos + 1, pos + 5);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+          decoded += String.fromCharCode(parseInt(hex, 16));
+          pos += 5;
+        } else {
+          return null;
+        }
+      } else {
+        decoded += raw[pos];
+        pos += 1;
+      }
+    }
+    return null;
+  };
+
+  const parseNumberToken = (): string | null => {
+    const start = pos;
+    if (pos < len && raw[pos] === "-") pos += 1;
+    if (pos >= len) return null;
+    if (raw[pos] === "0") {
+      pos += 1;
+    } else if (raw[pos] >= "1" && raw[pos] <= "9") {
+      while (pos < len && raw[pos] >= "0" && raw[pos] <= "9") pos += 1;
+    } else {
+      return null;
+    }
+    let isInt = true;
+    if (pos < len && raw[pos] === ".") {
+      isInt = false;
+      pos += 1;
+      const fracStart = pos;
+      while (pos < len && raw[pos] >= "0" && raw[pos] <= "9") pos += 1;
+      if (pos === fracStart) return null;
+    }
+    if (pos < len && (raw[pos] === "e" || raw[pos] === "E")) {
+      isInt = false;
+      pos += 1;
+      if (pos < len && (raw[pos] === "+" || raw[pos] === "-")) pos += 1;
+      const expStart = pos;
+      while (pos < len && raw[pos] >= "0" && raw[pos] <= "9") pos += 1;
+      if (pos === expStart) return null;
+    }
+    const token = raw.slice(start, pos);
+    if (token.length > 80) return null;
+    if (isInt) {
+      try {
+        const bi = BigInt(token);
+        if (bi > MAX_SAFE_INT_BIGINT || bi < -MAX_SAFE_INT_BIGINT) {
+          hasLargeInt = true;
+        }
+      } catch {
+        return null;
+      }
+    }
+    return token;
+  };
+
+  const formatValue = (depth: number, collectTopObject: boolean): { text: string; kind: "object" | "array" | "primitive"; topFields?: Record<string, { raw: string; stringValue?: string }> } | null => {
+    if (depth > maxDepth) return null;
+    skipWs();
+    if (pos >= len) return null;
+    const ch = raw[pos];
+    const indent = "  ".repeat(depth);
+    const parentIndent = "  ".repeat(depth - 1);
+
+    if (ch === "{") {
+      pos += 1;
+      skipWs();
+      const topFields: Record<string, { raw: string; stringValue?: string }> | undefined = collectTopObject ? {} : undefined;
+      if (pos < len && raw[pos] === "}") {
+        pos += 1;
+        return { text: "{}", kind: "object", topFields };
+      }
+      const parts: string[] = [];
+      const seenKeys = new Set<string>();
+      while (true) {
+        skipWs();
+        const keyTok = parseStringToken();
+        if (!keyTok || seenKeys.has(keyTok.decoded)) return null;
+        seenKeys.add(keyTok.decoded);
+        skipWs();
+        if (pos >= len || raw[pos] !== ":") return null;
+        pos += 1;
+        skipWs();
+        const valStart = pos;
+        let valStringDecoded: string | undefined;
+        if (collectTopObject && pos < len && raw[pos] === '"') {
+          const saved = pos;
+          const strProbe = parseStringToken();
+          pos = saved;
+          if (strProbe) valStringDecoded = strProbe.decoded;
+        }
+        const valRes = formatValue(depth + 1, false);
+        if (!valRes) return null;
+        const valRaw = raw.slice(valStart, pos).trim();
+        if (topFields) {
+          topFields[keyTok.decoded] = { raw: valRaw, stringValue: valStringDecoded };
+        }
+        parts.push(`${indent}${escapeUntrustedTextFull(keyTok.rawToken)}: ${valRes.text}`);
+        skipWs();
+        if (pos >= len) return null;
+        if (raw[pos] === ",") {
+          pos += 1;
+          continue;
+        }
+        if (raw[pos] === "}") {
+          pos += 1;
+          return { text: `{\n${parts.join(",\n")}\n${parentIndent}}`, kind: "object", topFields };
+        }
+        return null;
+      }
+    }
+
+    if (ch === "[") {
+      pos += 1;
+      skipWs();
+      if (pos < len && raw[pos] === "]") {
+        pos += 1;
+        return { text: "[]", kind: "array" };
+      }
+      const parts: string[] = [];
+      while (true) {
+        skipWs();
+        const valRes = formatValue(depth + 1, false);
+        if (!valRes) return null;
+        parts.push(`${indent}${valRes.text}`);
+        skipWs();
+        if (pos >= len) return null;
+        if (raw[pos] === ",") {
+          pos += 1;
+          continue;
+        }
+        if (raw[pos] === "]") {
+          pos += 1;
+          return { text: `[\n${parts.join(",\n")}\n${parentIndent}]`, kind: "array" };
+        }
+        return null;
+      }
+    }
+
+    if (ch === '"') {
+      const tok = parseStringToken();
+      if (!tok) return null;
+      return { text: escapeUntrustedTextFull(tok.rawToken), kind: "primitive" };
+    }
+
+    if (ch === "-" || (ch >= "0" && ch <= "9")) {
+      const num = parseNumberToken();
+      if (!num) return null;
+      return { text: num, kind: "primitive" };
+    }
+
+    if (raw.startsWith("true", pos)) {
+      pos += 4;
+      return { text: "true", kind: "primitive" };
+    }
+    if (raw.startsWith("false", pos)) {
+      pos += 5;
+      return { text: "false", kind: "primitive" };
+    }
+    if (raw.startsWith("null", pos)) {
+      pos += 4;
+      return { text: "null", kind: "primitive" };
+    }
+    return null;
+  };
+
+  const res = formatValue(1, true);
+  if (!res) return { ok: false, reason: "invalid_raw_json" };
+  skipWs();
+  if (pos !== len) return { ok: false, reason: "invalid_raw_json" };
+  return {
+    ok: true,
+    text: res.text,
+    hasLargeInt,
+    rootType: res.kind,
+    topObjectFields: res.topFields,
+  };
+}
+
+export type AIApprovalIntegrityReason =
+  | "missing_raw_binding"
+  | "invalid_raw_json"
+  | "payload_too_large"
+  | "binding_mismatch";
+
+export interface AIApprovalParamsView {
+  verifiable: boolean;
+  unverifiableReason?: AIApprovalIntegrityReason;
+  formattedParams: string;
+  formattedRequest: string | null;
+  rawParamsText: string;
+  rawRequestText: string | null;
+  byteLength: number;
+  charLength: number;
+  hasLargeInt: boolean;
+  isLong: boolean;
+}
+
+export function approvalIntegrityMessage(reason: AIApprovalIntegrityReason): string {
+  switch (reason) {
+    case "missing_raw_binding":
+      return t("宿主未提供原始绑定参数（rawParamsJson），无法排除截断或大整数精度丢失风险；请拒绝或紧急切断。");
+    case "invalid_raw_json":
+      return t("原始绑定参数 JSON 格式无效或嵌套过深，无法安全核对；已禁止批准，请拒绝或紧急切断。");
+    case "payload_too_large":
+      return format("原始参数超出前端安全核对上限（%d B），为防卡顿与截断已禁止批准；请拒绝或紧急切断。", AI_APPROVAL_MAX_RAW_BYTES);
+    case "binding_mismatch":
+      return t("展示字段与后端原始绑定请求不一致，已禁止批准；请拒绝或紧急切断。");
+  }
+}
+
+export function inspectApprovalParams(item: AIPendingApproval): AIApprovalParamsView {
+  const rawParams = typeof item.rawParamsJson === "string" && item.rawParamsJson.length > 0 ? item.rawParamsJson : null;
+  const rawRequest = typeof item.rawRequestJson === "string" && item.rawRequestJson.length > 0 ? item.rawRequestJson : null;
+
+  if (!rawParams) {
+    const fallback = formatUntrustedJSON(item.request.params, 1500);
+    return {
+      verifiable: false,
+      unverifiableReason: "missing_raw_binding",
+      formattedParams: fallback.text + (fallback.truncated ? "\n…" : ""),
+      formattedRequest: null,
+      rawParamsText: fallback.text,
+      rawRequestText: null,
+      byteLength: utf8ByteLength(fallback.text),
+      charLength: fallback.text.length,
+      hasLargeInt: false,
+      isLong: false,
+    };
+  }
+
+  const byteLength = utf8ByteLength(rawParams);
+  if (byteLength > AI_APPROVAL_MAX_RAW_BYTES || (rawRequest && utf8ByteLength(rawRequest) > AI_APPROVAL_MAX_RAW_BYTES)) {
+    const preview = escapeUntrustedText(rawParams, 512).text;
+    return {
+      verifiable: false,
+      unverifiableReason: "payload_too_large",
+      formattedParams: `${preview}\n…`,
+      formattedRequest: null,
+      rawParamsText: rawParams,
+      rawRequestText: rawRequest,
+      byteLength,
+      charLength: rawParams.length,
+      hasLargeInt: false,
+      isLong: true,
+    };
+  }
+
+  const parsedParams = prettyPrintRawJSON(rawParams);
+  if (!parsedParams.ok || parsedParams.rootType !== "object") {
+    return {
+      verifiable: false,
+      unverifiableReason: "invalid_raw_json",
+      formattedParams: escapeUntrustedText(rawParams, 512).text,
+      formattedRequest: null,
+      rawParamsText: rawParams,
+      rawRequestText: rawRequest,
+      byteLength,
+      charLength: rawParams.length,
+      hasLargeInt: false,
+      isLong: false,
+    };
+  }
+
+  let formattedRequest: string | null = null;
+  let hasLargeInt = parsedParams.hasLargeInt;
+
+  if (rawRequest) {
+    const parsedReq = prettyPrintRawJSON(rawRequest);
+    if (!parsedReq.ok || parsedReq.rootType !== "object" || !parsedReq.topObjectFields) {
+      return {
+        verifiable: false,
+        unverifiableReason: "invalid_raw_json",
+        formattedParams: parsedParams.text,
+        formattedRequest: null,
+        rawParamsText: rawParams,
+        rawRequestText: rawRequest,
+        byteLength,
+        charLength: rawParams.length,
+        hasLargeInt,
+        isLong: false,
+      };
+    }
+    const fields = parsedReq.topObjectFields;
+    const methodOk = fields.method?.stringValue === item.request.method;
+    const sessionOk = fields.session?.stringValue === item.request.session;
+    const targetOk = fields.target?.stringValue === item.request.target;
+    const paramsFieldRaw = fields.params?.raw;
+    const paramsFieldPretty = paramsFieldRaw ? prettyPrintRawJSON(paramsFieldRaw) : null;
+    const paramsMatch = Boolean(paramsFieldPretty?.ok && paramsFieldPretty.text === parsedParams.text);
+
+    if (!methodOk || !sessionOk || !targetOk || !paramsMatch) {
+      return {
+        verifiable: false,
+        unverifiableReason: "binding_mismatch",
+        formattedParams: parsedParams.text,
+        formattedRequest: parsedReq.text,
+        rawParamsText: rawParams,
+        rawRequestText: rawRequest,
+        byteLength,
+        charLength: rawParams.length,
+        hasLargeInt: hasLargeInt || parsedReq.hasLargeInt,
+        isLong: parsedParams.text.length > 600,
+      };
+    }
+    formattedRequest = parsedReq.text;
+    hasLargeInt = hasLargeInt || parsedReq.hasLargeInt;
+  }
+
+  const lineCount = parsedParams.text.split("\n").length;
+  return {
+    verifiable: true,
+    formattedParams: parsedParams.text,
+    formattedRequest,
+    rawParamsText: rawParams,
+    rawRequestText: rawRequest,
+    byteLength,
+    charLength: rawParams.length,
+    hasLargeInt,
+    isLong: parsedParams.text.length > 600 || lineCount > 14,
+  };
+}
+
 /** Formats NT4 before/after JSON (scalar, array, raw, untrusted string, bounded preview, or null). */
 export function formatNT4Value(value: unknown): { text: string; untrusted: boolean; truncated: boolean } {
   if (value === null || value === undefined) {
@@ -1129,6 +1555,7 @@ export function errorCodeLabel(code: string): string {
     case "INTERNAL_ERROR": return t("内部错误");
     case "IPC_ERROR": return t("通信异常");
     case "INVALID_RESPONSE": return t("响应格式异常");
+    case "CONFLICT": return t("状态冲突");
     default: return code;
   }
 }
@@ -1174,6 +1601,8 @@ export function errorReasonMessage(reason: string | undefined, code?: string): s
       return t("未收到合法的宿主响应数据，已按安全失败处理。");
     case "invoke_rejected":
       return t("与桌面后端的 IPC 调用失败。");
+    case "audit_export_page_mismatch":
+      return t("导出的审计日志序号与当前屏幕展示的记录不一致（日志可能已轮转或发生变化），已取消导出；请先刷新日志后重试。");
     default:
       if (reason) {
         const stopLabel = stopReasonLabel(reason, false);
@@ -1494,6 +1923,8 @@ export function parseAISnapshot(raw: unknown): AISnapshot | null {
         params: req.params,
         leaseId: asNumber(req.leaseId),
       },
+      rawParamsJson: typeof item.rawParamsJson === "string" ? item.rawParamsJson : null,
+      rawRequestJson: typeof item.rawRequestJson === "string" ? item.rawRequestJson : null,
       secondsRemaining,
       untrusted: item.untrusted !== false,
     });
@@ -1678,6 +2109,10 @@ export const aiClient = {
 
 export type AIBadgeTone = "neutral" | "accent" | "success" | "warning" | "danger";
 
+export interface AIActionOptions {
+  priority?: "normal" | "stop";
+}
+
 export interface AIHostStateView {
   snapshot: AISnapshot | null;
   loading: boolean;
@@ -1687,9 +2122,13 @@ export interface AIHostStateView {
   loadError: AIHostError | null;
   actionError: AIHostError | null;
   busy: boolean;
+  stopping?: boolean;
   refresh: () => Promise<void>;
   applySnapshotResult: (result: AIResult<AISnapshot>) => boolean;
-  runSnapshotAction: (action: () => Promise<AIResult<AISnapshot>>) => Promise<AIResult<AISnapshot>>;
+  runSnapshotAction: (
+    action: () => Promise<AIResult<AISnapshot>>,
+    options?: AIActionOptions,
+  ) => Promise<AIResult<AISnapshot>>;
   clearActionError: () => void;
 }
 

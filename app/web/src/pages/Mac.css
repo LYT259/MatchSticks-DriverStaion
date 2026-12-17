@@ -9,3 +9,28 @@
 .core-head { display: flex; align-items: center; }
 .core-head > :last-child { margin-left: auto; }
 .core-cell .progress-fill { min-width: 0; }
+
+/* Local host network interfaces: responsive wrapping for long interface names, IPv4, IPv6, and multiple NICs. */
+.net-list { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.net-card {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; min-width: 0;
+  background: var(--card); border-radius: 7px; box-shadow: inset 0 0 0 1px var(--line);
+}
+.net-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.net-name {
+  flex: 1 1 auto; min-width: 0; font-size: 12px; line-height: var(--lh12); font-weight: 600;
+  color: var(--text-primary); overflow-wrap: anywhere; word-break: break-word;
+  -webkit-user-select: text; user-select: text;
+}
+.net-addr-row { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
+.net-proto { flex: 0 0 34px; text-transform: uppercase; letter-spacing: 0.02em; }
+.net-addr-list { display: flex; flex-direction: column; gap: 3px; flex: 1 1 0; min-width: 0; }
+.net-addr {
+  font-size: 12px; line-height: var(--lh12); color: var(--text-primary);
+  overflow-wrap: anywhere; word-break: break-word;
+  -webkit-user-select: text; user-select: text;
+}
+.net-empty {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+  min-height: 96px; padding: 14px 16px; border-radius: 7px; background: var(--card);
+}

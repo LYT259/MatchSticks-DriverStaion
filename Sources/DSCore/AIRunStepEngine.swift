@@ -386,6 +386,8 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
     private var leaseID: Int64?
     private var generation: UInt64?
     private var ticks = 0
+    /// 到点要走的拍数；试验走满它才收尾，不看墙钟（#287）
+    private var ticksWanted = 0
     private var settled = 0
     private var enabledNanos: UInt64 = 0
     private var nextProgressNanos: UInt64 = 0
@@ -554,6 +556,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
             }
             enabledNanos = clock.now()
             ticks = 0
+            ticksWanted = AIRunStep.nominalTicks(forDuration: request.duration)
             nextProgressNanos = enabledNanos + Self.progressIntervalNanos
             phase = .running
             if let denial = sample(elapsed: 0) { return finish(denial) }
@@ -576,7 +579,11 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
                                    "durationS": .double(request.duration),
                                    "samples": .int(Int64(series.sampleCount))]], final: false)
             }
-            if elapsed >= request.duration { return finish(nil) }
+            // 到点 = 名义拍数走完，不看墙钟。按墙钟收尾的话，被抢占而顺延到时长之后的拍（见 AIRunStepCadence）
+            // 一拍都执行不到，样本数就随抖动变（#287）。顺延的拍照样执行、照样采样，t 记实际时刻；
+            // 使能因此比请求时长多出顺延量，上界是租约的硬停点（时长加 1 秒）：拖过它，租约被收走，
+            // 上面 liveness() 就让试验按租约到点失败收尾，不会再有下一拍
+            if ticks >= ticksWanted { return finish(nil) }
             return false
         }
     }
@@ -625,8 +632,9 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
         let elapsed = enabledNanos == 0 ? 0 : Double(clock.now() - enabledNanos) / 1_000_000_000
         // 先失能归零，再组报告：报告里记的是收尾那一刻的样子
         plane.finishRunStep(session: session, generation: generation ?? 0, code: failure?.code, reason: failure?.reason ?? "duration_elapsed")
+        // elapsedS 记实际经过的时间：顺延过的试验会比 durationS 长一点，如实报
         let outcome = AIRunStepReport.Outcome(request: request, series: series, applied: applied, stepWritten: stepWritten,
-                                              ticks: ticks, elapsed: min(elapsed, request.duration), failure: failure,
+                                              ticks: ticks, elapsed: elapsed, failure: failure,
                                               lateRenewals: lateRenewals)
         let report = AIRunStepReport.build(outcome)
         emit(report, final: true, failure: failure?.withMissingInData)

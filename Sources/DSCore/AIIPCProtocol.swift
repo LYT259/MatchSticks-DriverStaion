@@ -1489,6 +1489,11 @@ private final class AISampleQueue: @unchecked Sendable {
 
 // MARK: 客户端
 
+/// 线程约定：同一个实例同一时刻只能有一条线程在用（`connect`、`call`、`stream`、`close` 都算）。
+/// 实例可以在线程之间交接，但要等前一条线程的调用做完——例如续约线程退出之后，主线程才接着用这个会话。
+/// 锁只护着连接和请求号的读写，一次调用的「写请求、读应答」在锁外进行：两条线程同时收发会读到对方的应答，
+/// 那时按应答 id 对不上处理——关掉连接、抛 `protocolError("response_id_mismatch")`，之后这个实例上的调用都抛 `notConnected`。
+/// 要并行就各开各的实例（那是另一条连接、另一个会话，租约不共享）。
 public final class AIIPCClient: @unchecked Sendable {
     public enum Failure: Error, Sendable, Equatable, CustomStringConvertible {
         case invalidEndpoint(AILocalEndpoint.Defect)

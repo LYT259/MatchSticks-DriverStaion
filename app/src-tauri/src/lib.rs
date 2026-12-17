@@ -6,6 +6,7 @@
 pub mod ai;
 pub mod core;
 pub mod ffi;
+pub mod host_monitor;
 mod input;
 pub mod lifecycle;
 pub mod room;
@@ -40,6 +41,7 @@ pub fn run() {
             core::core_practice_start,
             core::core_practice_stop,
             core::core_practice_presets,
+            host_monitor::host_monitor_snapshot,
             // 桌面人工通道（ADR-0025）
             ai::ai_snapshot,
             ai::ai_policy_update,

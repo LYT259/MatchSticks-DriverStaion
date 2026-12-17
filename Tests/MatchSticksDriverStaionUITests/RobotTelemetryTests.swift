@@ -72,8 +72,18 @@ private func robotTelemetryPacket(seq: UInt16, includeTags: Bool) -> NICodec.Res
 
 @MainActor
 func robotTelemetryTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    // 本组用例自己设定语言、结束时恢复原模式：结果不随系统语言变，也不受前面用例留下的语言模式影响。
+    let previousMode = LanguageManager.shared.mode
+    defer { LanguageManager.shared.setMode(previousMode) }
+    LanguageManager.shared.setMode(.chinese)
+    // 如实写出本进程验证的是哪一种：真实英文，还是「英文表未加载、English 模式回退中文键」。
+    let englishTableLoaded = robotEnglishTableLoaded()
+    print("机器人遥测：英文表\(englishTableLoaded ? "已加载，English 断言真实译文" : "未加载，English 按设计回退中文键")；"
+          + "进入本组时的语言模式=\(previousMode.rawValue)")
+    check(ProcessInfo.processInfo.environment["DSCORE_RESOURCE_BUNDLE"] == nil || englishTableLoaded,
+          "指定 DSCORE_RESOURCE_BUNDLE 后英文表必须真的加载到")
     robotResourceReadoutTests(check)
-    robotCANReadoutTests(check)
+    robotCANReadoutTests(check, englishTableLoaded: englishTableLoaded)
     var wire = ByteWriter()
     wire.u16be(41); wire.u8(0x01); wire.u8(0x00); wire.u8(0x31); wire.u16be(0x0C8D); wire.u8(0x01)
     NICodec.appendTag(0x04, Data([0x00, 0x00, 0x00, 0x06, 0xC4, 0x2C, 0x70, 0x00]), to: &wire)
@@ -198,8 +208,52 @@ private func robotResourceReadoutTests(_ check: @MainActor (@autoclosure () -> B
     }
 }
 
+/// CAN 历史摘要的查找键是中文原文：chinese 模式直接返回它，english 模式查 en.lproj。
+private let robotCANHistorySummaryKey = "当前 %@ · 仅在机器人连接期间记录，不用离线零值填充曲线。"
+/// en.lproj 里的真实译文，与查找键成对写在这里，两边都必须被实际断言到。
+private let robotCANHistorySummaryEnglish = "Current: %@ · Recorded only while the robot is connected; no offline zero-value filler."
+
+/// 真实英文表是否已加载：english 模式下查得到键才算。英文表是进程内一次加载的静态表，查不到时
+/// 产品按设计回退中文键（找不到资源包不崩溃、未命中回退），所以这里如实报告的是「本进程的资源状态」。
 @MainActor
-private func robotCANReadoutTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+private func robotEnglishTableLoaded() -> Bool {
+    let previousMode = LanguageManager.shared.mode
+    LanguageManager.shared.setMode(.english)
+    defer { LanguageManager.shared.setMode(previousMode) }
+    return tr(robotCANHistorySummaryKey, "—") == String(format: robotCANHistorySummaryEnglish, "—")
+}
+
+@MainActor
+private func robotCANReadoutTests(
+    _ check: @MainActor (@autoclosure () -> Bool, String) -> Void,
+    englishTableLoaded: Bool
+) {
+    // 同一组 CAN 读数在显式的简体中文、English 下各验一遍：历史摘要经 tr() 输出，其余读数与语言无关，
+    // 但一律两种语言都跑，保证这一组里没有任何断言依赖语言或英文表是否加载。
+    for language in [AppLanguage.chinese, .english] {
+        let previousMode = LanguageManager.shared.mode
+        defer { LanguageManager.shared.setMode(previousMode) }
+        LanguageManager.shared.setMode(language == .chinese ? .chinese : .english)
+        robotCANReadoutChecks(check, language: language, englishTableLoaded: englishTableLoaded)
+    }
+}
+
+@MainActor
+private func robotCANReadoutChecks(
+    _ check: @MainActor (@autoclosure () -> Bool, String) -> Void,
+    language: AppLanguage,
+    englishTableLoaded: Bool
+) {
+    let tag = language == .chinese ? "中文" : (englishTableLoaded ? "English" : "English（英文表未加载，回退中文键）")
+    func verify(_ condition: @autoclosure () -> Bool, _ name: String) {
+        let passed = condition()
+        check(passed, "[\(tag)] \(name)")
+    }
+    /// 历史底部摘要的完整预期文案：English 只有在真实英文表已加载时才是译文，否则是产品设计的中文键回退。
+    func expectedHistorySummary(_ value: String) -> String {
+        let format = language == .english && englishTableLoaded ? robotCANHistorySummaryEnglish : robotCANHistorySummaryKey
+        return String(format: format, value)
+    }
     func connectedModel() -> DSModel {
         let model = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
         model.handleClientEventForTest(.commState(.connected(host: "192.0.2.2")))
@@ -224,11 +278,11 @@ private func robotCANReadoutTests(_ check: @MainActor (@autoclosure () -> Bool, 
 
     let model = connectedModel()
     let initial = RobotCANTelemetry(model)
-    check(!model.hasCANSample && initial.utilization == nil && initial.utilizationText == "—"
+    verify(!model.hasCANSample && initial.utilization == nil && initial.utilizationText == "—"
           && initial.busOffText == "—" && initial.txFullText == "—"
           && initial.rxErrorText == "—" && initial.txErrorText == "—",
           "连接但尚未收到 0x0E 时显示占位符，不用假零值")
-    check(initial.historySummary.contains("当前 —"), "缺失 CAN 样本时历史底部摘要显示 —")
+    verify(initial.historySummary == expectedHistorySummary("—"), "缺失 CAN 样本时历史底部摘要显示 —")
 
     // 原始输入 0、0.5、1 与真实 roboRIO 2.0 样本（0x3E98AF70 ≈ 0.2982）分别换算为 0.0%、50.0%、100.0%、29.8%
     let baseTime = Date(timeIntervalSince1970: 20_000)
@@ -242,29 +296,29 @@ private func robotCANReadoutTests(_ check: @MainActor (@autoclosure () -> Bool, 
         let m = connectedModel()
         m.handleClientEventForTest(.response(canPacket(seq: UInt16(index + 1), ratio: ratio, includeCPU: index == 1)))
         let telemetry = RobotCANTelemetry(m)
-        check(m.hasCANSample && telemetry.utilizationText == expectedText
+        verify(m.hasCANSample && telemetry.utilizationText == expectedText
               && telemetry.utilization.map { abs($0.percent - expectedPercent) < 0.001 } == true,
               "0x0E 原始比例 \(ratio) 实时换算为 \(expectedText)")
-        check(telemetry.historySummary.contains("当前 \(expectedText)"),
+        verify(telemetry.historySummary == expectedHistorySummary(expectedText),
               "0x0E 原始比例 \(ratio) 历史底部摘要显示 \(expectedText)")
-        check(telemetry.busOffText == "2" && telemetry.txFullText == "3"
+        verify(telemetry.busOffText == "2" && telemetry.txFullText == "3"
               && telemetry.rxErrorText == "4" && telemetry.txErrorText == "5",
               "0x0E 有效样本同步发布四项 CAN 计数")
         if index == 1 {
             // 同包携带 0x05 CPU 时，CPU 保持 0–100 刻度，不得因 CAN 转换重复乘 100。
-            check(RobotResources(m).cpuSummary == "CPU 0  96%   ·   CPU 1  75%",
+            verify(RobotResources(m).cpuSummary == "CPU 0  96%   ·   CPU 1  75%",
                   "CAN 乘 100 换算不影响同包 CPU 的 0–100 刻度")
         }
         m.recordCANSample(utilization: m.hasCANSample ? m.can.utilizationPercent : nil,
                           connected: m.commConnected, at: baseTime.addingTimeInterval(Double(index)))
-        check(m.canHistory.count == 1 && abs(m.canHistory[0].utilization - expectedPercent) < 0.001,
+        verify(m.canHistory.count == 1 && abs(m.canHistory[0].utilization - expectedPercent) < 0.001,
               "recordCANSample 将 0–1 比例 \(ratio) 写入 0–100 历史刻度")
     }
 
     // 完整历史曲线：0 → 0.5 → 1、缺失样本不插零、异常值受限或丢弃、断联保留曲线但当前值转 —
     let curve = connectedModel()
     curve.recordCANSample(utilization: nil, connected: true, at: baseTime)
-    check(curve.canHistory.isEmpty, "连接但缺 0x0E 时 recordCANSample 不写假零值")
+    verify(curve.canHistory.isEmpty, "连接但缺 0x0E 时 recordCANSample 不写假零值")
     curve.recordCANSample(utilization: 0.0, connected: true, at: baseTime.addingTimeInterval(1))
     curve.recordCANSample(utilization: 0.5, connected: true, at: baseTime.addingTimeInterval(2))
     curve.recordCANSample(utilization: 1.0, connected: true, at: baseTime.addingTimeInterval(3))
@@ -273,37 +327,37 @@ private func robotCANReadoutTests(_ check: @MainActor (@autoclosure () -> Bool, 
     curve.recordCANSample(utilization: .nan, connected: true, at: baseTime.addingTimeInterval(6))
     curve.recordCANSample(utilization: .infinity, connected: true, at: baseTime.addingTimeInterval(7))
     curve.recordCANSample(utilization: -.infinity, connected: true, at: baseTime.addingTimeInterval(8))
-    check(curve.canHistory.map(\.utilization) == [0, 50, 100, 0, 100],
+    verify(curve.canHistory.map(\.utilization) == [0, 50, 100, 0, 100],
           "CAN 历史曲线按 0–100 记录并限制越界、过滤非有限样本")
     curve.handleClientEventForTest(.response(canPacket(seq: 20, ratio: 0.5)))
     curve.handleClientEventForTest(.commState(.searching))
     curve.recordCANSample(utilization: 0.5, connected: false, at: baseTime.addingTimeInterval(9))
-    check(curve.canHistory.count == 5 && !curve.hasCANSample
+    verify(curve.canHistory.count == 5 && !curve.hasCANSample
           && RobotCANTelemetry(curve).utilizationText == "—"
-          && RobotCANTelemetry(curve).historySummary.contains("当前 —"),
+          && RobotCANTelemetry(curve).historySummary == expectedHistorySummary("—"),
           "断联后保留既有历史曲线但不再写入，且实时与历史当前值回落为 —")
 
     // 负零与越界/非有限原始值
-    check(RobotCANUtilization(ratio: -0.0)?.text == "0.0%"
+    verify(RobotCANUtilization(ratio: -0.0)?.text == "0.0%"
           && RobotCANUtilization(ratio: -0.2)?.text == "0.0%"
           && RobotCANUtilization(ratio: 1.4)?.text == "100.0%",
           "CAN 比例负零和越界受限于 0.0%…100.0%")
-    check(RobotCANUtilization(ratio: .nan) == nil && RobotCANUtilization(ratio: .infinity) == nil
+    verify(RobotCANUtilization(ratio: .nan) == nil && RobotCANUtilization(ratio: .infinity) == nil
           && RobotCANUtilization(ratio: -.infinity) == nil,
           "非有限 CAN 比例返回 nil")
-    check(RobotCANUtilization(percent: 50)?.percent == 50
+    verify(RobotCANUtilization(percent: 50)?.percent == 50
           && RobotCANUtilization(percent: 120)?.percent == 100
           && RobotCANUtilization(percent: -5)?.percent == 0
           && RobotCANUtilization(percent: .nan) == nil,
           "已换算的 0–100 历史点不重复乘 100 且过滤非有限值")
-    check(RobotCANUtilization.domain == 0.0...100.0 && RobotCANUtilization.ticks == [0, 25, 50, 75, 100],
+    verify(RobotCANUtilization.domain == 0.0...100.0 && RobotCANUtilization.ticks == [0, 25, 50, 75, 100],
           "CAN 历史纵轴和刻度均按 0–100%")
 
     // 非有限 0x0E 包：利用率为 —，但计数仍正常发布
     let invalidPacketModel = connectedModel()
     invalidPacketModel.handleClientEventForTest(.response(canPacket(seq: 30, ratio: .nan, busOff: 8, txFull: 9, rxErr: 1, txErr: 2)))
     let invalidTelemetry = RobotCANTelemetry(invalidPacketModel)
-    check(invalidTelemetry.utilization == nil && invalidTelemetry.utilizationText == "—"
+    verify(invalidTelemetry.utilization == nil && invalidTelemetry.utilizationText == "—"
           && invalidTelemetry.busOffText == "8" && invalidTelemetry.txFullText == "9"
           && invalidTelemetry.rxErrorText == "1" && invalidTelemetry.txErrorText == "2",
           "非有限 CAN 利用率显示 —，不影响同包 CAN 计数")

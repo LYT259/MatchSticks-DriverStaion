@@ -279,6 +279,8 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
       ? [{
           id: "req-demo-1",
           request: { session: "s-1", method: "enable", target: "127.0.0.1", params: { mode: "teleop", duration: 5 }, leaseId: null },
+          rawParamsJson: '{"duration":5,"mode":"teleop"}',
+          rawRequestJson: '{"leaseId":null,"method":"enable","params":{"duration":5,"mode":"teleop"},"session":"s-1","target":"127.0.0.1"}',
           secondsRemaining: 22.4,
           untrusted: true,
         }]
