@@ -261,17 +261,22 @@ private struct NT4StopReleaseReport {
 }
 
 func nt4StopReleasesListenerTests() {
-    // 8 条线程各守一个口。每轮有两次 stop()（本轮的，和停了之后立刻再起的那台），macOS 上各要等监听线程
-    // 200 毫秒的读等待超时，顺序跑一轮约 0.4 秒；并行跑这一组 3 秒出头
-    let threads = 8
+    // 多条线程各守一个口，但条数有上限。服务器的监听循环和每条连接的处理各占一个阻塞在系统调用上的 GCD 块：
+    // 没连过客户端的轮，每条线程同时占 3 个（两台服务器的监听循环，加重启那台收一条连接的处理）；连过客户端的轮占 4 个。
+    // Linux 上 libdispatch 的全局线程池实测只有 21 条宽（4 核，2026-12-17）：8 条线程时连接处理的块排不上，握手等满 4 秒超时。
+    // 5 条线程峰值 15 个，3 条线程峰值 12 个，都留有余地。
+    // 每轮有两次 stop()（本轮的，和停了之后立刻再起的那台），macOS 上各要等监听线程 200 毫秒的读等待超时，
+    // 顺序跑一轮约 0.4 秒；这一组并行跑不到 3 秒。这一组抓窗口是概率性的，确定性的是 nt4CloseOnceRelease
+    let bareThreads = 5
+    let clientThreads = 3
     let roundsPerThread = 4
     let clientRounds = 3
 
     // 没连过客户端的监听口
-    let bare = nt4RunStopReleaseRounds(threads: threads, roundsPerThread: roundsPerThread, withClient: false)
+    let bare = nt4RunStopReleaseRounds(threads: bareThreads, roundsPerThread: roundsPerThread, withClient: false)
     let report = nt4StopReleaseReport(bare, label: "没连过客户端的")
-    check(bare.count == threads * roundsPerThread,
-          "NT4 stop() 端口释放：没连过客户端的 \(threads * roundsPerThread) 轮全部跑完（跑了 \(bare.count) 轮）")
+    check(bare.count == bareThreads * roundsPerThread,
+          "NT4 stop() 端口释放：没连过客户端的 \(bareThreads * roundsPerThread) 轮全部跑完（跑了 \(bare.count) 轮）")
     check(report.judged > 0, "NT4 stop() 端口释放：没连过客户端的口至少有一轮判得了（\(report.judged) 轮）")
     check(report.restartFailures == 0,
           "NT4 stop() 端口释放：没连过客户端的口，每停一次同一个口上立刻都能再起、新监听者都收连接（\(report.judged) 轮里 \(report.restartFailures) 轮没有）")
@@ -286,10 +291,10 @@ func nt4StopReleasesListenerTests() {
     #endif
 
     // 连过客户端的口：停了之后在同一个口上再起一台，这是固定端口的调用方真实的写法
-    let connected = nt4RunStopReleaseRounds(threads: threads, roundsPerThread: clientRounds, withClient: true)
+    let connected = nt4RunStopReleaseRounds(threads: clientThreads, roundsPerThread: clientRounds, withClient: true)
     let again = nt4StopReleaseReport(connected, label: "连过客户端的")
-    check(connected.count == threads * clientRounds,
-          "NT4 stop() 端口释放：连过客户端的 \(threads * clientRounds) 轮全部跑完（跑了 \(connected.count) 轮）")
+    check(connected.count == clientThreads * clientRounds,
+          "NT4 stop() 端口释放：连过客户端的 \(clientThreads * clientRounds) 轮全部跑完（跑了 \(connected.count) 轮）")
     check(again.judged > 0, "NT4 stop() 端口释放：连过客户端的口至少有一轮判得了（\(again.judged) 轮）")
     check(again.restartFailures == 0,
           "NT4 stop() 端口释放：连过客户端的口，每停一次同一个口上立刻都能再起、新监听者都收连接（\(again.judged) 轮里 \(again.restartFailures) 轮没有）")
