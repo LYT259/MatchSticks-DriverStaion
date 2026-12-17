@@ -59,11 +59,18 @@ let package = Package(
             dependencies: ["DSCore"],
             swiftSettings: swiftV5
         ),
+        // 联机练习房间 5A 联测驱动的证据分析：读各实例的控制包记录，算切点、同步偏差与「不该有使能包」的判定。
+        // 纯计算，只依赖 Foundation；驱动 DSCoreRoomBench 与回归测试 DSCoreTests 共用这一份实现，三平台一起编。
+        .target(
+            name: "DSCoreRoomBenchEvidence",
+            path: "Tests/DSCoreRoomBenchEvidence",
+            swiftSettings: swiftV5
+        ),
         // 自带 runner 的回归测试（CLT 工具链无 XCTest/TestingMacros，swift run DSCoreTests 执行）。
         // 依赖 DSCoreFFI：Tauri 壳的后端门禁（CoreBridge）与协议核心同一套三平台断言（ADR-0021）。
         .executableTarget(
             name: "DSCoreTests",
-            dependencies: ["DSCore", "DSCoreFFI"],
+            dependencies: ["DSCore", "DSCoreFFI", "DSCoreRoomBenchEvidence"],
             path: "Tests/DSCoreTests",
             swiftSettings: swiftV5
         ),
@@ -71,7 +78,7 @@ let package = Package(
         // 只用 DSCore / DSCoreFFI 的公开入口，不进全量清单，不随应用打包；built with --product DSCoreRoomBench
         .executableTarget(
             name: "DSCoreRoomBench",
-            dependencies: ["DSCore", "DSCoreFFI"],
+            dependencies: ["DSCore", "DSCoreFFI", "DSCoreRoomBenchEvidence"],
             path: "Tests/DSCoreRoomBench",
             swiftSettings: swiftV5
         ),
