@@ -124,3 +124,39 @@ fn cli_health_always_returns_structured_diagnostics() {
     assert_eq!(data["tokenReady"], false);
     assert_eq!(data["authenticatedSessions"], 0);
 }
+
+#[test]
+fn concurrent_pause_and_cutoff_are_not_blocked_by_ordinary_calls() {
+    use std::sync::Arc;
+    use std::thread;
+
+    let core = Arc::new(Core::new().unwrap());
+    core.set_global_stop_state(GLOBAL_STOP::READY);
+    core.set_lifecycle_monitor(LifecycleMonitor::ACTIVE);
+    assert_eq!(invoke(&core, "policy_update", json!({"level": "simOnly"}))["ok"], true);
+
+    let c1 = Arc::clone(&core);
+    let c2 = Arc::clone(&core);
+    let c3 = Arc::clone(&core);
+
+    let t1 = thread::spawn(move || {
+        for _ in 0..20 {
+            let _ = invoke(&c1, "snapshot", json!({}));
+            let _ = invoke(&c1, "decide", json!({"requestId": "nonexistent", "approve": true}));
+        }
+    });
+    let t2 = thread::spawn(move || {
+        assert_eq!(invoke(&c2, "pause", json!({}))["ok"], true);
+    });
+    let t3 = thread::spawn(move || {
+        let res = invoke(&c3, "cutoff", json!({}));
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["data"]["policy"]["level"], "off");
+        assert_eq!(res["data"]["listening"], false);
+    });
+
+    t1.join().unwrap();
+    t2.join().unwrap();
+    t3.join().unwrap();
+    assert_eq!(invoke(&core, "snapshot", json!({}))["data"]["policy"]["level"], "off");
+}

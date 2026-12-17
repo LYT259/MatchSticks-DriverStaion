@@ -4,6 +4,7 @@ import {
   AI_STALE_ACTIVE_MS,
   AI_STALE_IDLE_MS,
   aiClient,
+  type AIActionOptions,
   type AIHostError,
   type AIHostStateView,
   type AIResult,
@@ -22,6 +23,7 @@ const defaultAIHostState: AIHostStateView = {
   loadError: null,
   actionError: null,
   busy: false,
+  stopping: false,
   refresh: noopAsync,
   applySnapshotResult: () => false,
   runSnapshotAction: noopAction,
@@ -46,13 +48,34 @@ export function useAIHostController(options: {
   const [actionError, setActionError] = useState<AIHostError | null>(null);
   const [consecutiveFailures, setConsecutiveFailures] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [now, setNow] = useState(() => Date.now());
 
-  const seqRef = useRef(0);
+  const mountedRef = useRef(true);
+  // Monotonic sequence for snapshot freshness ordering.
+  const snapshotSeqRef = useRef(0);
+  const appliedSeqRef = useRef(0);
+  // Monotonic epoch incremented on every emergency pause/cutoff so older ordinary
+  // requests or background polls can never overwrite a newer stop state.
+  const stopEpochRef = useRef(0);
+  const activeStopCountRef = useRef(0);
+  const normalInFlightRef = useRef(0);
+  // Decoupled sequence for user action errors so background refresh() never swallows failures.
+  const actionSeqRef = useRef(0);
+  const lastActionOutcomeSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const applySnapshotResult = useCallback((result: AIResult<AISnapshot>): boolean => {
-    seqRef.current += 1;
+    if (!mountedRef.current) return false;
+    const seq = ++snapshotSeqRef.current;
     if (result.ok) {
+      appliedSeqRef.current = Math.max(appliedSeqRef.current, seq);
       setSnapshot(result.data);
       setLastUpdatedAt(Date.now());
       setLoadError(null);
@@ -60,17 +83,30 @@ export function useAIHostController(options: {
       setLoading(false);
       return true;
     }
+    const actionTicket = ++actionSeqRef.current;
+    lastActionOutcomeSeqRef.current = Math.max(lastActionOutcomeSeqRef.current, actionTicket);
     setActionError(result.error);
     return false;
   }, []);
 
   const refresh = useCallback(async () => {
-    if (frozenFixture) return;
-    const ticket = ++seqRef.current;
-    const result = await aiClient.snapshot();
-    if (ticket < seqRef.current) return;
+    if (frozenFixture || !mountedRef.current) return;
+    // Do not let background polling race with an in-flight pause/cutoff command.
+    if (activeStopCountRef.current > 0) return;
+    const myStopEpoch = stopEpochRef.current;
+    const seq = ++snapshotSeqRef.current;
+    let result: AIResult<AISnapshot>;
+    try {
+      result = await aiClient.snapshot();
+    } catch {
+      result = { ok: false, error: { code: "IPC_ERROR", reason: "invoke_rejected" } };
+    }
+    if (!mountedRef.current) return;
+    if (myStopEpoch < stopEpochRef.current || activeStopCountRef.current > 0) return;
+    if (seq < appliedSeqRef.current) return;
     setLoading(false);
     if (result.ok) {
+      appliedSeqRef.current = seq;
       setSnapshot(result.data);
       setLastUpdatedAt(Date.now());
       setLoadError(null);
@@ -81,29 +117,79 @@ export function useAIHostController(options: {
     }
   }, [frozenFixture]);
 
-  const runSnapshotAction = useCallback(async (action: () => Promise<AIResult<AISnapshot>>): Promise<AIResult<AISnapshot>> => {
+  const runSnapshotAction = useCallback(async (
+    action: () => Promise<AIResult<AISnapshot>>,
+    actionOptions?: AIActionOptions,
+  ): Promise<AIResult<AISnapshot>> => {
     if (frozenFixture) {
       return { ok: false, error: { code: "UNAVAILABLE", reason: "desktop_unavailable" } };
     }
-    setBusy(true);
-    setActionError(null);
-    const ticket = ++seqRef.current;
+    const isStop = actionOptions?.priority === "stop";
+    const actionTicket = ++actionSeqRef.current;
+    const seq = ++snapshotSeqRef.current;
+    let myStopEpoch: number;
+
+    if (isStop) {
+      stopEpochRef.current += 1;
+      myStopEpoch = stopEpochRef.current;
+      activeStopCountRef.current += 1;
+      if (mountedRef.current) {
+        setStopping(true);
+        setActionError(null);
+      }
+    } else {
+      myStopEpoch = stopEpochRef.current;
+      normalInFlightRef.current += 1;
+      if (mountedRef.current) {
+        setBusy(true);
+        setActionError(null);
+      }
+    }
+
     try {
-      const result = await action();
-      if (ticket >= seqRef.current) {
+      let result: AIResult<AISnapshot>;
+      try {
+        result = await action();
+      } catch {
+        result = { ok: false, error: { code: "IPC_ERROR", reason: "invoke_rejected" } };
+      }
+
+      if (!mountedRef.current) return result;
+
+      // Discard stale ordinary or superseded stop responses once a newer stop has been issued.
+      const supersededByNewerStop = myStopEpoch < stopEpochRef.current;
+      if (!supersededByNewerStop) {
         if (result.ok) {
-          setSnapshot(result.data);
-          setLastUpdatedAt(Date.now());
-          setLoadError(null);
-          setConsecutiveFailures(0);
-          setLoading(false);
-        } else {
+          if (isStop || seq >= appliedSeqRef.current) {
+            appliedSeqRef.current = Math.max(appliedSeqRef.current, seq);
+            setSnapshot(result.data);
+            setLastUpdatedAt(Date.now());
+            setLoadError(null);
+            setConsecutiveFailures(0);
+            setLoading(false);
+          }
+          if (actionTicket >= lastActionOutcomeSeqRef.current) {
+            lastActionOutcomeSeqRef.current = actionTicket;
+            setActionError(null);
+          }
+        } else if (actionTicket >= lastActionOutcomeSeqRef.current) {
+          lastActionOutcomeSeqRef.current = actionTicket;
           setActionError(result.error);
         }
       }
       return result;
     } finally {
-      setBusy(false);
+      if (isStop) {
+        activeStopCountRef.current = Math.max(0, activeStopCountRef.current - 1);
+        if (mountedRef.current) {
+          setStopping(activeStopCountRef.current > 0);
+        }
+      } else {
+        normalInFlightRef.current = Math.max(0, normalInFlightRef.current - 1);
+        if (mountedRef.current) {
+          setBusy(normalInFlightRef.current > 0);
+        }
+      }
     }
   }, [frozenFixture]);
 
@@ -140,6 +226,7 @@ export function useAIHostController(options: {
       loadError: frozenFixture.loadError ?? null,
       actionError: null,
       busy: false,
+      stopping: false,
       refresh: noopAsync,
       applySnapshotResult: () => false,
       runSnapshotAction: noopAction,
@@ -161,6 +248,7 @@ export function useAIHostController(options: {
     loadError,
     actionError,
     busy,
+    stopping,
     refresh,
     applySnapshotResult,
     runSnapshotAction,

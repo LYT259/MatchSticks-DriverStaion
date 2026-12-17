@@ -11,6 +11,7 @@ func runAIPhase2HeadlessTests() {
     runTest("aiPhase2HeadlessSimulator", aiP2SimulatorTests)
     runTest("aiPhase2SimStopStatus", aiP2SimStopStatusTests)
     runTest("aiPhase2HeadlessControl", aiP2ControlTests)
+    runTest("aiPhase2KeeperStopsUsingSession", aiP2KeeperStopsUsingSessionTests)
     runTest("aiPhase2HeadlessPolicy", aiP2PolicyTests)
     runTest("aiPhase2HeadlessRunStepPID", aiP2RunStepPIDTests)
     runTest("aiPhase2HeadlessRunStepVision", aiP2RunStepVisionTests)
@@ -224,15 +225,18 @@ private final class AIP2KeeperLog: @unchecked Sendable {
     }
 }
 
-/// 模拟 CLI 的续约循环：独占一个会话，按节奏续约到被叫停为止。同一个会话上不做并发请求。
-/// 线程只抓值和两个小盒子，不抓它自己：构造到一半就能起线程。
+/// 模拟 CLI 的续约循环：独占一个会话，按节奏续约到被叫停为止。同一个会话上不做并发请求——
+/// 线程还在的时候调用方不能用这个会话；`stop()` 回来之后它才归调用方（#334、#339）。
+/// 线程只抓值和三个小盒子，不抓它自己：构造到一半就能起线程。
 final class AIP2Keeper: @unchecked Sendable {
     private let halted = AIP2Flag()
+    private let left = AIP2Flag()
     private let log = AIP2KeeperLog()
     private let thread: Thread
 
     init(client: AIIPCClient, leaseID: Int64, every interval: TimeInterval = 0.2) {
         let halted = self.halted
+        let left = self.left
         let log = self.log
         thread = Thread {
             var nextRenewal = aiP2Now() + interval
@@ -247,15 +251,22 @@ final class AIP2Keeper: @unchecked Sendable {
                     log.noteRefusal(denial)
                 } catch {}
             }
+            left.raise()
         }
         thread.start()
     }
 
     var lastRefusal: AIDenial? { log.lastRefusal }
     var renewals: Int { log.renewals }
+    /// 续约线程已经退出：从这一刻起，传进来的那个会话不再被它碰。
+    var hasLeft: Bool { left.isRaised }
 
+    /// 叫停，等线程把手头这次续约做完、离开会话再回来。只升旗就回来是不够的：调用方往往紧接着就在同一个会话上
+    /// 发请求，两条线程同时收发，客户端读到对方的应答就把连接关掉，后面这个会话上的调用全都落空。
+    /// 等待有上限（比夹具里最长的请求超时 20 秒还长）：线程真卡在调用里时到点照常返回，`hasLeft` 如实是 false。
     func stop() {
         halted.raise()
+        _ = aiP2Wait(timeout: 25) { left.isRaised }
     }
 }
 
@@ -798,6 +809,9 @@ func aiP2ControlTests() {
     check(aiP2AppliedAxis(bob, 0) == nil && aiP2Snapshot(bob)["control"]["virtualInput"]["neutral"].boolValue == true
           && robot.joysticks.isEmpty && rig.host.plane.isRobotEnabled,
           "0.5 s without a refresh the input is neutral while the robot stays enabled")
+    // 续约线程还醒着的时候不能拿 alice 发请求：同一个会话同一时刻只能有一条线程在用（#334）。
+    // 它刚续过约，租约还有将近一秒，够下面这几步用完再由持有者自己收掉。
+    inputKeeper.stop()
     check(aiP2Is(aiP2Refusal(alice, "input.set", aiP2Params(["slot": .int(6)])), .invalidArgument, "invalid_slot"), "slot 6 does not exist")
     check(aiP2Is(aiP2Refusal(alice, "input.set", aiP2Params(["axes": ["x"]])), .invalidArgument, "invalid_axes"), "an axis must be a number")
     check(aiP2Is(aiP2Refusal(alice, "input.set", aiP2Params(["buttons": .double(1.5)])), .invalidArgument, "invalid_buttons"),
@@ -808,7 +822,6 @@ func aiP2ControlTests() {
     let cleared = aiP2Call(alice, "input.clear")["status"]
     check(cleared["control"]["virtualInput"]["neutral"].boolValue == true && aiP2AppliedAxis(bob, 1) == nil,
           "input clear returns every slot to neutral")
-    inputKeeper.stop()
     _ = try? alice.call("disable")
 
     // NT4 写入：类型要对，主题要合格，写到机器人代码读的那张表里
@@ -866,6 +879,48 @@ func aiP2ControlTests() {
     }
     directPlane.detach()
     directRobot.stop()
+}
+
+// MARK: #334 / #339：续租夹具把会话还回来之后，调用方才能接着用
+
+/// 同一个 AIIPCClient 同一时刻只能有一条线程在用。两条线程在同一条连接上同时收发，会读到对方的应答，
+/// 客户端按应答 id 对不上把连接关掉，之后这个会话上的每一次调用都落空——Windows runner 上练习赛那三条
+/// （续约读到空的 lastEnd、第二次起赛没使能）就是这么来的。
+private func aiP2KeeperStopsUsingSessionTests() {
+    guard let rig = try? AIPhase2Rig(label: "keeper-stop") else {
+        check(false, "the rig is built")
+        return
+    }
+    defer { rig.cleanup() }
+    try? rig.host.start()
+    let holder = rig.client()
+    defer { holder.close() }
+    _ = aiP2Call(holder, "sim.start", [:])
+    let lease = aiP2Call(holder, "enable", aiP2Params(["duration": .double(10)]))["status"]["lease"]
+    let leaseID = lease["id"].intValue ?? 0
+    check(leaseID > 0, "the holder owns a lease (\(lease))")
+    // 续约间隔压到循环的睡醒粒度：叫停的时候线程多半还醒着，正要再续一次
+    let keeper = AIP2Keeper(client: holder, leaseID: leaseID, every: 0.02)
+    Thread.sleep(forTimeInterval: 0.3)
+    check(keeper.renewals >= 3, "the keeper renews while it runs (\(keeper.renewals))")
+
+    keeper.stop()
+    check(keeper.hasLeft, "stop() returns only once the renewal thread has left the session")
+
+    // 叫停之后调用方马上独占这个会话：连着查 30 次（和刚才那一段续约加起来还在宿主每秒 100 条的限速之内），一次都不能落空
+    var misses = 0
+    for _ in 0..<30 where aiP2Snapshot(holder)["lease"]["id"].intValue != leaseID { misses += 1 }
+    check(misses == 0, "right after stop() the caller owns the session: every call answers (\(misses) of 30 came back empty)")
+    // 线程叫停之后最多再睡一轮（20ms）才退出；过了这一轮再看，会话还是持有者自己的
+    Thread.sleep(forTimeInterval: 0.1)
+    let settled = aiP2Snapshot(holder)
+    check(settled["lease"]["id"].intValue == leaseID, "and it is still the holder's own session a moment later (\(settled["lease"]))")
+    let again = aiP2Now()
+    keeper.stop()
+    check(keeper.hasLeft && aiP2Now() - again < 1, "stopping a keeper that has already left returns at once")
+    let ended = aiP2Call(holder, "disable")
+    check(ended["disabled"].boolValue == true && (ended["leaseId"].intValue ?? 0) == leaseID,
+          "the holder still ends its own lease (\(ended))")
 }
 
 // MARK: 人工策略文件与审计
