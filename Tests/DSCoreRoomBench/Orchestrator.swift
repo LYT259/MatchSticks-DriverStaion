@@ -1312,14 +1312,19 @@ final class BenchRun: @unchecked Sendable {
                 entry["packetsInWindow"] = NSNumber(value: verdict.packets)
                 entry["evidenceProblems"] = verdict.problems
                 if let limit = moment.limitMilliseconds {
-                    let evidence = verdict.problems.isEmpty ? "" : "；" + verdict.problems.joined(separator: "；")
+                    // 失败明细只写真正没满足的那几条：慢了、之后又使能了、证据站不住或盖不住
+                    var why: [String] = []
+                    if sinceDone > limit { why.append("首个失能包在 \(sinceDone) ms，超过上限") }
+                    if afterwards > 0 { why.append("之后仍有 \(afterwards) 个使能包") }
+                    why += verdict.problems
                     check("2P-1.12", "\(moment.name)：\(moment.instance) 在 \(String(format: "%.2f", sinceDone)) ms 内发出首个失能控制包（上限 \(Int(limit)) ms），之后到下一次武装前使能包 \(afterwards) 个",
-                          sinceDone <= limit && verdict.passed, "首个失能包在 \(sinceDone) ms；之后仍有 \(afterwards) 个使能包" + evidence)
+                          sinceDone <= limit && verdict.passed, why.joined(separator: "；"))
                 }
             } else {
                 entry["firstDisabledPacket"] = NSNull()
                 if let limit = moment.limitMilliseconds {
-                    check("2P-1.12", "\(moment.name)：\(moment.instance) 在 \(Int(limit)) ms 内发出首个失能控制包", false, "30 秒内没有看到失能控制包")
+                    check("2P-1.12", "\(moment.name)：\(moment.instance) 在 \(Int(limit)) ms 内发出首个失能控制包", false,
+                          "到窗口结束（\(String(format: "%.2f", Double(until &- moment.at) / 1_000_000_000)) 秒后）都没有看到失能控制包")
                 }
             }
             latencies.append(entry)

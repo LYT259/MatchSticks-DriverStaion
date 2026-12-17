@@ -673,6 +673,20 @@ func aiPhase2RunStepMetricsTests() {
           "the limits are the ones schema documents")
     check(AIRunStep.rounded(0.123456789) == 0.123457 && AIRunStep.rounded(Double.nan) == 0 && AIRunStep.rounded(-0.0) == 0,
           "series numbers are rounded to a millionth and never NaN")
+
+    // 到点要走的拍数（#287）：按时长向上取整到整拍，不受 0.3 / 0.02 这类除法的浮点毛刺影响
+    let tickCounts: [(Double, Int)] = [
+        (2.5, 125), (2, 100), (1, 50), (0.6, 30), (0.3, 15), (0.333, 17), (0.61, 31), (0.6199, 31),
+        (0.04, 2), (0.02, 1), (0.019, 1), (0.001, 1), (300, 15_000),
+    ]
+    for (duration, wanted) in tickCounts {
+        check(AIRunStep.nominalTicks(forDuration: duration) == wanted,
+              "\(duration) s is \(wanted) ticks (got \(AIRunStep.nominalTicks(forDuration: duration)))")
+    }
+    // 预算按同一份拍数算：1 秒、每拍一采是 50 拍 + 使能那一拍，再加 1 的余量；一个主题加三列遥测
+    check((AIRunStep.nominalTicks(forDuration: 1) + 2) * (1 + AIRunStep.telemetryColumns.count)
+              == AIRunStep.seriesValueCount(duration: 1, sampleIntervalTicks: 1, topicCount: 1),
+          "the series budget is built on the same tick count")
 }
 
 // MARK: run-step 的请求

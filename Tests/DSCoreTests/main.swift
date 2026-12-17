@@ -503,6 +503,7 @@ runTest("matchRoomLoopbackNewerMatchSnapshot", matchRoomLoopbackNewerMatchSnapsh
 runTest("matchRoomLoopbackForgedLead", matchRoomLoopbackForgedLeadTests)
 runTest("matchRoomLoopbackOverflowingLead", matchRoomLoopbackOverflowingLeadTests)
 runTest("matchRoomLoopbackLinkRestored", matchRoomLoopbackLinkRestoredTests)
+runTest("matchRoomLoopbackRoomLostDeadline", matchRoomLoopbackRoomLostDeadlineTests)
 // 联机练习房间传输层与局域网发现（ADR-0020；真实 socket、真实线程，全部绑 127.0.0.1 + 临时端口 0）
 runTest("matchRoomFrameStream", matchRoomFrameStreamTests)
 runTest("matchRoomTransportBinding", matchRoomTransportBindingTests)
@@ -542,6 +543,10 @@ runAIPhase3HostBridgeTests()
 runAIIssue208Tests()
 runAIIssue209Tests()
 runAIIssue271Tests()
+// #282：上一轮控制环的迟到事件不改写停止之后或新一轮的状态（冒充回调，只有调试构建里有这道测试缝）
+runAIIssue282Tests()
+// #287：run-step 收尾前被抢占的拍要补做（注入时钟，只在调试构建里能注入）
+runAIIssue287Tests()
 #endif
 // #268：仿真机器人起停的生命周期（顺序、并发、停在启动途中）
 runAIIssue268Tests()
@@ -567,6 +572,7 @@ runTest("matchRoomTransportReadBudgetFollowsClock", matchRoomTransportReadBudget
 runTest("matchRoomClientClockWindowMatchesReference", matchRoomClientClockWindowMatchesReferenceTests)
 runTest("matchRoomClientClockWindowHighRate", matchRoomClientClockWindowHighRateTests)
 runTest("matchRoomClientRejoinPendingAtRoomLost", matchRoomClientRejoinPendingAtRoomLostTests)
+runTest("matchRoomClientRoomLostDeadline", matchRoomClientRoomLostDeadlineTests)
 // 手柄造型（GamepadProfile：识别/映射/容错；轴序样本锚定 2026-11-18 真机实测）
 runTest("gamepadProfileDetection", gamepadProfileDetectionTests)
 runTest("gamepadFamilySupport", gamepadFamilySupportTests)
