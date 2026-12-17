@@ -8,6 +8,7 @@ import DSCore
 //   ② 并发起停：两个线程同时调，先到的先生效，两个调用都回来之后不留端口、不留线程；
 //   ③ 停在启动途中（仅调试构建，靠钩子）：start() 停在「NT4 端点起来了、UDP 套接字还没绑」那一拍时，另一个线程调 stop()。
 //   ④ stop() 等收包线程退出才返回（仅调试构建，靠 #263 的钩子）。
+//   ⑤ 收包线程卡过停机等待的上限、同一个实例又重启了（#312，仅调试构建）：上一轮的收包线程、节拍、NT4 回调都改不了新一轮。
 // 只用系统分配的回环端口，不碰 1110 / 1150 / 1740 这些固定端口；每一段等待都有上限。
 
 func runAIIssue268Tests() {
@@ -17,6 +18,10 @@ func runAIIssue268Tests() {
     runTest("aiIssue268SimLifecycleParkedLeak", aiIssue268ParkedLeakTests)
     runTest("aiIssue268SimLifecycleParkedTimer", aiIssue268ParkedTimerTests)
     runTest("aiIssue268SimLifecycleStopWaitsReceiver", aiIssue268StopWaitsForReceiverTests)
+    runTest("aiIssue312SimLifecycleStalePacketAfterRestart", aiIssue312StalePacketAfterRestartTests)
+    runTest("aiIssue312SimLifecycleStaleThreadsAcrossRestarts", aiIssue312StaleThreadsAcrossRestartsTests)
+    runTest("aiIssue312SimLifecycleStaleClockTick", aiIssue312StaleClockTickTests)
+    runTest("aiIssue312SimLifecycleStaleNT4Value", aiIssue312StaleNT4ValueTests)
     #endif
 }
 
@@ -584,5 +589,543 @@ private func aiIssue268StopWaitsForReceiverTests() {
     resume.signal()
     check(stopper.wait(timeout: .now() + .seconds(10)) == .success, "#268: stop() returns once the receive thread leaves")
     ai268CheckStopped("stop after the parked receiver", parked, ports: ports)
+}
+
+// MARK: ⑤ 停机等到上限才返回，之后重启（#312，仅调试构建）
+
+/// stop() 等收包线程退出的上限，秒。#312 没有动它：测试按它认出 stop() 是「等满了才放弃」，不是提前溜走。
+private let ai312StopWaitLimit: TimeInterval = 2
+
+/// 一次使能跳变里能比的部分。时间戳每份都不同，不比。
+private struct AI312Edge: Equatable {
+    let enabled: Bool
+    let estop: Bool
+    let packetSequence: UInt16
+}
+
+/// 新一轮的输入与计数。旧线程恢复之前取一份、恢复之后再取一份，两份必须一样。默认值 = 一个包都没收到过。
+private struct AI312Input {
+    var enabled = false
+    var estop = false
+    var packets: Int64 = 0
+    var enabledPackets: Int64 = 0
+    var joysticks: [JoystickData] = []
+    var edges: [AI312Edge] = []
+    var control = ControlWord()
+
+    static func of(_ robot: AISimRobot) -> AI312Input {
+        var input = AI312Input()
+        input.enabled = robot.isEnabledNow
+        input.estop = robot.isRemoteEstopLatched
+        input.packets = robot.packetsSeen
+        input.enabledPackets = robot.enabledPacketCount
+        input.joysticks = robot.joysticks
+        input.edges = robot.enableEdges.map { AI312Edge(enabled: $0.enabled, estop: $0.estop, packetSequence: $0.packetSequence) }
+        input.control = robot.admittedControlForTest
+        return input
+    }
+}
+
+private func ai312SameInput(_ lhs: AI312Input, _ rhs: AI312Input) -> Bool {
+    lhs.enabled == rhs.enabled && lhs.estop == rhs.estop && lhs.packets == rhs.packets
+        && lhs.enabledPackets == rhs.enabledPackets && lhs.joysticks == rhs.joysticks
+        && lhs.edges == rhs.edges && lhs.control == rhs.control
+}
+
+private func ai312Describe(_ input: AI312Input) -> String {
+    "enabled \(input.enabled), estop \(input.estop), packets \(input.packets), enabled packets \(input.enabledPackets),"
+        + " joysticks \(input.joysticks.count), edge sequences \(input.edges.map { $0.packetSequence }),"
+        + " control enabled \(input.control.enabled), mode \(input.control.mode.rawValue)"
+}
+
+/// 一个包都没收到过的实例。
+private let ai312NothingArrived = AI312Input()
+
+/// 停在钩子里的那条旧收包线程：放行它的信号、它离开钩子的信号，和它那一轮的端口
+private struct AI312Stale {
+    let resume = DispatchSemaphore(value: 0)
+    let leftHook = DispatchSemaphore(value: 0)
+    let ports: AISimRobot.Endpoint
+}
+
+/// 钩子被调到了几次
+private final class AI312Arrivals: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    /// 记一次到达，返回这是第几次
+    func next() -> Int {
+        lock.lock()
+        count += 1
+        let index = count
+        lock.unlock()
+        return index
+    }
+}
+
+/// 一包控制包，使能、遥操作、带一根顶满的轴；序号由调用方给，哪一轮的包漏了进来从序号上看得出
+private func ai312Packet(seq: UInt16) -> Data {
+    var control = ControlWord()
+    control.enabled = true
+    control.mode = .teleoperated
+    return NICodec.controlPacket(seq: seq, control: control, request: RequestWord(), alliance: .red1,
+                                 joysticks: [JoystickData(axes: [1], buttonCount: 12, buttons: 0x801, povs: [-1])])
+}
+
+private func ai268PortsHeld(_ ports: AISimRobot.Endpoint) -> Bool {
+    !ai268PortIsFree(tcp: false, ports.controlPort) && !ai268PortIsFree(tcp: true, ports.ntPort)
+}
+
+/// 比例增益 kP：NT4 上写的参数落在模型里的那一个
+private func ai312Gain(_ robot: AISimRobot) -> Double {
+    switch robot.value(of: AISimTopics.kp) {
+    case .double(let number)?: return number
+    default: return .nan
+    }
+}
+
+/// 让当前这一轮的收包线程攥着一个控制包停在接纳前（#263 留下的钩子），再从另一个线程 stop()。
+/// 收包线程不放行，stop() 等满上限才返回：回来时实例已经停了、这一轮的端口已经放掉，那条线程还停在钩子里。
+private func ai312ParkReceiverAndStop(_ robot: AISimRobot, packet: Data, label: String, lingering: Int) -> AI312Stale? {
+    guard let ports = robot.endpoint, let sender = AI268Sender() else {
+        check(false, "#312 setup (\(label)): the simulator reports its ports and the test opens a socket")
+        return nil
+    }
+    let stale = AI312Stale(ports: ports)
+    let reached = DispatchSemaphore(value: 0)
+    robot.hookBeforeAdmitForTest = {
+        reached.signal()
+        _ = stale.resume.wait(timeout: .now() + .seconds(30))
+        stale.leftHook.signal()
+    }
+    sender.send(packet, port: ports.controlPort)
+    guard reached.wait(timeout: .now() + .seconds(5)) == .success else {
+        check(false, "#312 setup (\(label)): the receive thread reaches the gap between decode and admit")
+        return nil
+    }
+    let stopper = DispatchGroup()
+    stopper.enter()
+    Thread.detachNewThread {
+        robot.stop()
+        stopper.leave()
+    }
+    let began = ai268Now()
+    let returned = stopper.wait(timeout: .now() + .seconds(15)) == .success
+    let seconds = ai268Now() - began
+    check(returned && seconds >= ai312StopWaitLimit && seconds < 15,
+          "#312 (\(label)): stop() waits its full limit for the parked receive thread, then returns"
+          + " (returned \(returned), took \(seconds)s)")
+    // 停机已经返回：实例算停了、这一轮的端口放掉了；那条收包线程还停在钩子里，一条不多一条不少
+    let state = AI312Input.of(robot)
+    check(!robot.isRunning && ai312SameInput(state, ai312NothingArrived),
+          "#312 (\(label)): the stop() that gave up leaves the simulator stopped with nothing admitted (\(ai312Describe(state)))")
+    check(robot.isReceivingForTest && robot.liveReceiveThreadCountForTest == lingering,
+          "#312 (\(label)): stop() has returned while that run's receive thread is still inside"
+          + " (receive thread up \(robot.isReceivingForTest), live receive threads \(robot.liveReceiveThreadCountForTest), expected \(lingering))")
+    let released = ai268PortsReleased(stale.ports)
+    check(released, "#312 (\(label)): the stopped run's ports are released although its receive thread is still inside"
+          + " (ports \(ai268Describe(stale.ports)) released \(released))")
+    return stale
+}
+
+/// 放行一条停在钩子里的旧收包线程，等它退出。
+private func ai312ReleaseStaleReceiver(_ stale: AI312Stale, robot: AISimRobot, label: String, liveAfter: Int) {
+    stale.resume.signal()
+    let left = stale.leftHook.wait(timeout: .now() + .seconds(10)) == .success
+    let exited = ai268Wait(timeout: 5) { robot.liveReceiveThreadCountForTest == liveAfter }
+    check(left && exited,
+          "#312 (\(label)): the stale receive thread leaves the hook and exits"
+          + " (left the hook \(left), live receive threads \(robot.liveReceiveThreadCountForTest), expected \(liveAfter))")
+}
+
+/// #312 的原样复现。第一轮的有效包停在接纳前，stop() 等到上限返回；同一个实例重启，新端口上一个包都不发；这时放行旧线程。
+/// 修前它看到 running 又是真，把上一轮那包入了账：新一轮没收到任何请求就进了使能，收包数变 1、多出一根摇杆、
+/// 多出一条序号 7 的使能跳变，退出时还把新一轮的收包标记清掉。
+private func aiIssue312StalePacketAfterRestartTests() {
+    ai268DetectorSelfChecks()
+    var options = AISimRobot.Options()
+    options.startClock = false
+    let robot = AISimRobot(options: options)
+    defer { robot.stop() }
+    // 不管从哪条路退出，都放行可能还停在钩子里的旧线程
+    var parked: AI312Stale?
+    defer { parked?.resume.signal() }
+
+    do {
+        try robot.start()
+    } catch {
+        check(false, "#312 setup: the simulator starts (\(error))")
+        return
+    }
+    guard let first = ai268CheckRunning("first start", robot, packet: false) else { return }
+    parked = ai312ParkReceiverAndStop(robot, packet: ai312Packet(seq: 7), label: "first stop", lingering: 1)
+    guard let stale = parked else { return }
+
+    // 重启。新端口上一个包都不发，旧线程还攥着上一轮那包停在钩子里
+    do {
+        try robot.start()
+    } catch {
+        check(false, "#312: the same simulator restarts after a stop() that gave up waiting (\(error))")
+        return
+    }
+    guard let second = robot.endpoint, second.controlPort > 0, second.ntPort > 0 else {
+        check(false, "#312: the restarted simulator reports both ports (endpoint \(ai268Describe(robot.endpoint)))")
+        return
+    }
+    let atRestart = AI312Input.of(robot)
+    check(robot.isRunning && robot.isReceivingForTest && robot.liveReceiveThreadCountForTest == 2 && ai268PortsHeld(second),
+          "#312: right after the restart the new run is up with its own receive thread and both its ports, the old thread still inside"
+          + " (running \(robot.isRunning), receive thread up \(robot.isReceivingForTest), live receive threads \(robot.liveReceiveThreadCountForTest),"
+          + " ports \(ai268Describe(second)) held \(ai268PortsHeld(second)))")
+    check(ai312SameInput(atRestart, ai312NothingArrived),
+          "#312: right after the restart nothing has arrived — not enabled, 0 packets, no joystick, no edge (\(ai312Describe(atRestart)))")
+
+    // 放行旧线程：它攥着的那包不许进新一轮，退出时也不许动新一轮的标记和端口
+    ai312ReleaseStaleReceiver(stale, robot: robot, label: "release after the restart", liveAfter: 1)
+    let afterRelease = AI312Input.of(robot)
+    check(ai312SameInput(afterRelease, atRestart),
+          "#312: the packet the previous run's receive thread was holding does not reach the restarted run"
+          + " (before \(ai312Describe(atRestart)); after \(ai312Describe(afterRelease)))")
+    check(robot.isRunning && robot.isReceivingForTest && robot.liveReceiveThreadCountForTest == 1 && ai268PortsHeld(second),
+          "#312: the previous run's receive thread exiting clears neither of the new run's flags nor its ports"
+          + " (running \(robot.isRunning), receive thread up \(robot.isReceivingForTest), live receive threads \(robot.liveReceiveThreadCountForTest),"
+          + " ports \(ai268Describe(second)) held \(ai268PortsHeld(second)))")
+
+    // 新一轮自己收到的包照常入账，而且只算它自己收到的：一包，序号 8
+    robot.hookBeforeAdmitForTest = nil
+    guard let sender = AI268Sender() else {
+        check(false, "#312 setup: the test opens a loopback socket to send a control packet")
+        return
+    }
+    sender.send(ai312Packet(seq: 8), port: second.controlPort)
+    let admitted = ai268Wait(timeout: 2) { robot.isEnabledNow && robot.packetsSeen == 1 && robot.joysticks.count == 1 }
+    let own = AI312Input.of(robot)
+    check(admitted && own.enabledPackets == 1 && own.edges.map { $0.packetSequence } == [8] && own.control.enabled,
+          "#312: the restarted run admits its own first packet exactly once (\(ai312Describe(own)))")
+
+    robot.stop()
+    ai268CheckStopped("stop after the restart", robot, ports: second)
+    check(robot.liveReceiveThreadCountForTest == 0,
+          "#312: no receive thread of either run is left (live receive threads \(robot.liveReceiveThreadCountForTest))")
+    let bothReleased = ai268PortsReleased(first) && ai268PortsReleased(second)
+    check(bothReleased, "#312: the port pairs of both runs are released (first \(ai268Describe(first)), second \(ai268Describe(second)))")
+}
+
+/// 连续几轮「等到上限才停掉、立刻重启」，每轮都留下一条攥着包的旧收包线程。之后在新一轮里逆序放行：
+/// 先放最后停下的那条，中间停一次、空转三轮起停、再起一轮；最早停下、已经隔了七次起停的那一条留到最后，
+/// 而且是在第四轮的 stop() 正等着它自己那条被卡住的线程时放行的——旧线程退出不许让这个 stop() 提前返回。
+/// 哪一条旧线程都不许把自己那包写进当时在跑的那一轮。
+private func aiIssue312StaleThreadsAcrossRestartsTests() {
+    ai268DetectorSelfChecks()
+    var options = AISimRobot.Options()
+    options.startClock = false
+    let robot = AISimRobot(options: options)
+    defer { robot.stop() }
+    var stales: [AI312Stale] = []
+    var usedPorts: [AISimRobot.Endpoint] = []
+    // 不管从哪条路退出，都放行还停在钩子里的旧线程
+    defer { for stale in stales { stale.resume.signal() } }
+
+    do {
+        try robot.start()
+    } catch {
+        check(false, "#312 setup: the simulator starts (\(error))")
+        return
+    }
+    let rounds = 2
+    for round in 0..<rounds {
+        if let ports = robot.endpoint { usedPorts.append(ports) }
+        guard let stale = ai312ParkReceiverAndStop(robot, packet: ai312Packet(seq: UInt16(7 + round)),
+                                                    label: "round \(round), stop", lingering: round + 1) else { return }
+        stales.append(stale)
+        // 立刻重启，新端口上一个包都不发
+        do {
+            try robot.start()
+        } catch {
+            check(false, "#312 round \(round): the simulator restarts right after a stop() that gave up waiting (\(error))")
+            return
+        }
+        guard let ports = robot.endpoint else {
+            check(false, "#312 round \(round): the restarted simulator reports both ports (endpoint \(ai268Describe(robot.endpoint)))")
+            return
+        }
+        let atRestart = AI312Input.of(robot)
+        check(robot.isRunning && robot.isReceivingForTest && robot.liveReceiveThreadCountForTest == round + 2 && ai268PortsHeld(ports),
+              "#312 round \(round): the restart brings up a new run with its own receive thread and ports beside \(round + 1) parked thread(s)"
+              + " (running \(robot.isRunning), receive thread up \(robot.isReceivingForTest), live receive threads \(robot.liveReceiveThreadCountForTest),"
+              + " ports \(ai268Describe(ports)) held \(ai268PortsHeld(ports)))")
+        check(ai312SameInput(atRestart, ai312NothingArrived),
+              "#312 round \(round): the fresh run has received nothing (\(ai312Describe(atRestart)))")
+    }
+    guard let third = robot.endpoint, let sender = AI268Sender() else { return }
+
+    // 第三轮在跑：先放行最后停下的那一条（第二轮的）。放完还剩第一轮那条和第三轮自己的
+    var before = AI312Input.of(robot)
+    ai312ReleaseStaleReceiver(stales[1], robot: robot, label: "release the round 1 thread into round 2", liveAfter: 2)
+    let after = AI312Input.of(robot)
+    check(ai312SameInput(after, before) && robot.isRunning && robot.isReceivingForTest && ai268PortsHeld(third),
+          "#312: the stale thread of the previous run leaves nothing in the run started after it"
+          + " (before \(ai312Describe(before)); after \(ai312Describe(after)); running \(robot.isRunning),"
+          + " receive thread up \(robot.isReceivingForTest), ports held \(ai268PortsHeld(third)))")
+
+    // 第三轮自己收一包，再停掉、起第四轮。第四轮新端口上不发任何包
+    robot.hookBeforeAdmitForTest = nil
+    sender.send(ai312Packet(seq: 20), port: third.controlPort)
+    let admitted = ai268Wait(timeout: 2) { robot.packetsSeen == 1 && robot.isEnabledNow }
+    check(admitted, "#312: the third run admits its own packet (packets \(robot.packetsSeen), enabled \(robot.isEnabledNow))")
+    robot.stop()
+    // 第一轮那条旧线程还停在钩子里，所以这里不查「没有收包线程了」，只查停机的其余几条和线程数
+    let stoppedWithStale = !robot.isRunning && !robot.isEnabledNow && robot.joysticks.isEmpty
+    let thirdReleased = ai268PortsReleased(third)
+    check(stoppedWithStale && thirdReleased && robot.liveReceiveThreadCountForTest == 1,
+          "#312: the third run stops and releases its ports with one stale thread still inside"
+          + " (stopped \(stoppedWithStale), ports \(ai268Describe(third)) released \(thirdReleased),"
+          + " live receive threads \(robot.liveReceiveThreadCountForTest))")
+
+    // 再空转三轮起停，新端口上都不发包。最早那条旧线程全程停在钩子里：三轮都要起得完整、停得干净，它也不因此多出任何痕迹
+    var idlePorts: [AISimRobot.Endpoint] = []
+    var idleCyclesClean = true
+    for cycle in 0..<3 {
+        do {
+            try robot.start()
+        } catch {
+            check(false, "#312: the simulator restarts for idle cycle \(cycle) (\(error))")
+            idleCyclesClean = false
+            break
+        }
+        guard let ports = robot.endpoint else {
+            idleCyclesClean = false
+            break
+        }
+        idlePorts.append(ports)
+        let up = robot.isRunning && robot.isReceivingForTest && robot.liveReceiveThreadCountForTest == 2 && ai268PortsHeld(ports)
+        robot.stop()
+        let down = !robot.isRunning && robot.liveReceiveThreadCountForTest == 1 && ai268PortsReleased(ports)
+        idleCyclesClean = idleCyclesClean && up && down
+    }
+    check(idleCyclesClean && robot.packetsSeen == 1 && robot.enableEdges.last?.packetSequence == 20 && !robot.isEnabledNow,
+          "#312: three idle start()/stop() cycles beside the stale thread each come up whole and stop clean, and admit nothing"
+          + " (clean \(idleCyclesClean), packets \(robot.packetsSeen), last edge \(robot.enableEdges.last?.packetSequence ?? 0),"
+          + " live receive threads \(robot.liveReceiveThreadCountForTest))")
+
+    // 计数和使能跳变是实例一辈子累计的，停机不清、重启也不清：第四轮起跑时的输入要和停机那一刻一模一样
+    let atStop = AI312Input.of(robot)
+    do {
+        try robot.start()
+    } catch {
+        check(false, "#312: the simulator restarts a third time (\(error))")
+        return
+    }
+    guard let fourth = robot.endpoint else { return }
+    before = AI312Input.of(robot)
+    check(robot.isRunning && robot.isReceivingForTest && robot.liveReceiveThreadCountForTest == 2
+          && ai312SameInput(before, atStop),
+          "#312: the fourth run is up with the oldest stale thread still inside, and the restart itself changes no input"
+          + " (running \(robot.isRunning), receive thread up \(robot.isReceivingForTest), live receive threads \(robot.liveReceiveThreadCountForTest);"
+          + " at stop \(ai312Describe(atStop)); after the restart \(ai312Describe(before)))")
+
+    // 第四轮自己照常收包
+    sender.send(ai312Packet(seq: 21), port: fourth.controlPort)
+    let ownAdmitted = ai268Wait(timeout: 2) { robot.packetsSeen == 2 && robot.isEnabledNow }
+    check(ownAdmitted, "#312: the fourth run admits its own packet (packets \(robot.packetsSeen), enabled \(robot.isEnabledNow))")
+
+    // 再让第四轮自己的收包线程也攥着一包停在接纳前，从另一个线程 stop()：它等的是自己这一轮的线程。
+    // 这时才放行最早停下的那一条（第一轮的，已经隔了三次重启）：它退出不许让 stop() 以为自己等的那条走了
+    let reachedOwn = DispatchSemaphore(value: 0)
+    let resumeOwn = DispatchSemaphore(value: 0)
+    defer { resumeOwn.signal() }
+    robot.hookBeforeAdmitForTest = {
+        reachedOwn.signal()
+        _ = resumeOwn.wait(timeout: .now() + .seconds(30))
+    }
+    sender.send(ai312Packet(seq: 22), port: fourth.controlPort)
+    guard reachedOwn.wait(timeout: .now() + .seconds(5)) == .success else {
+        check(false, "#312 setup: the fourth run's receive thread reaches the gap between decode and admit")
+        return
+    }
+    let stopper = DispatchGroup()
+    stopper.enter()
+    Thread.detachNewThread {
+        robot.stop()
+        stopper.leave()
+    }
+    let zeroedAtOnce = ai268Wait(timeout: 1) { !robot.isRunning && robot.joysticks.isEmpty }
+    ai312ReleaseStaleReceiver(stales[0], robot: robot, label: "release the round 0 thread while a later stop() is waiting", liveAfter: 1)
+    // 看满 0.8 秒：第四轮那条线程还停在钩子里，stop() 不许返回
+    let returnedEarly = stopper.wait(timeout: .now() + .milliseconds(800)) == .success
+    let duringStop = AI312Input.of(robot)
+    check(zeroedAtOnce && !returnedEarly && robot.isReceivingForTest && robot.liveReceiveThreadCountForTest == 1,
+          "#312: a stale thread of an earlier run exiting does not end a later run's stop() — that run's own receive thread is still inside"
+          + " (zeroed at once \(zeroedAtOnce), stop() returned early \(returnedEarly), receive thread up \(robot.isReceivingForTest),"
+          + " live receive threads \(robot.liveReceiveThreadCountForTest))")
+    check(!robot.isRunning && !duringStop.enabled && duringStop.packets == 2
+          && duringStop.edges.map { $0.packetSequence } == [20, 21],
+          "#312: neither the stale packet nor the stopped run's own in-flight packet is counted (\(ai312Describe(duringStop)))")
+
+    // 放行第四轮自己的那条，stop() 这才返回；它攥着的那包同样不算
+    resumeOwn.signal()
+    check(stopper.wait(timeout: .now() + .seconds(10)) == .success, "#312: stop() returns once its own run's receive thread leaves")
+    let afterStop = AI312Input.of(robot)
+    check(!robot.isRunning && afterStop.packets == 2 && afterStop.edges.map { $0.packetSequence } == [20, 21]
+          && robot.liveReceiveThreadCountForTest == 0,
+          "#312: after the final stop() no further packet is counted and every receive thread of the seven runs has exited"
+          + " (\(ai312Describe(afterStop)); live receive threads \(robot.liveReceiveThreadCountForTest))")
+    ai268CheckStopped("final stop", robot, ports: fourth)
+    let allPorts = usedPorts + idlePorts + [third, fourth]
+    let released = allPorts.allSatisfy { ai268PortsReleased($0) }
+    check(allPorts.count == 7 && released,
+          "#312: the port pairs of all seven runs are released (\(allPorts.map { ai268Describe($0) }.joined(separator: " ")))")
+}
+
+/// 节拍也是一轮一个。定时器排在串行队列上的一拍在 stop() 之后才轮到执行时，实例可能已经重启：
+/// 修前它只看 running，会把新一轮的被控对象推进一步。把第一轮的第一拍停在钩子里，停掉、重启，再放行。
+/// 视觉被控对象的目标角每走一步都变。新一轮的第一拍进了钩子（它排在旧的那一拍后面，进了钩子就说明旧的那拍已经走完）时，目标角必须还是原值。
+private func aiIssue312StaleClockTickTests() {
+    var options = AISimRobot.Options()
+    options.plant = .vision
+    let robot = AISimRobot(options: options)
+    defer { robot.stop() }
+    let arrivals = AI312Arrivals()
+    let reached = DispatchSemaphore(value: 0)
+    let resume = DispatchSemaphore(value: 0)
+    // 不管从哪条路退出，都放行还停在钩子里的那一拍
+    defer { resume.signal() }
+    robot.hookBeforeStepForTest = {
+        // 只停前两拍：第一拍属于第一轮，第二拍属于重启后的那一轮
+        guard arrivals.next() <= 2 else { return }
+        reached.signal()
+        _ = resume.wait(timeout: .now() + .seconds(10))
+    }
+    do {
+        try robot.start()
+    } catch {
+        check(false, "#312 setup: the simulator starts (\(error))")
+        return
+    }
+    guard let first = robot.endpoint else { return }
+    guard reached.wait(timeout: .now() + .seconds(5)) == .success else {
+        check(false, "#312 setup: the first clock tick of the first run reaches the hook")
+        return
+    }
+    let yawAtStart = ai268Yaw(robot)
+    robot.stop()
+    ai268CheckStopped("stop with a clock tick still inside", robot, ports: first)
+    check(ai268Yaw(robot) == yawAtStart,
+          "#312 setup: the first run never stepped its plant, its only tick is parked (yaw \(ai268Yaw(robot)), at start \(yawAtStart))")
+
+    do {
+        try robot.start()
+    } catch {
+        check(false, "#312: the simulator restarts with a clock tick of the previous run still inside (\(error))")
+        return
+    }
+    guard let second = robot.endpoint else { return }
+    // 放行第一轮的那一拍，再等新一轮的第一拍进钩子
+    resume.signal()
+    guard reached.wait(timeout: .now() + .seconds(5)) == .success else {
+        check(false, "#312 setup: the restarted run's first clock tick reaches the hook once the parked one has left")
+        return
+    }
+    let yawAfterStale = ai268Yaw(robot)
+    check(robot.isRunning && yawAfterStale == yawAtStart,
+          "#312: the clock tick the previous run left in flight does not step the restarted run's plant"
+          + " (yaw \(yawAtStart) → \(yawAfterStale), running \(robot.isRunning))")
+
+    // 新一轮自己的节拍照常推进被控对象
+    resume.signal()
+    let moving = ai268Wait(timeout: 2) { ai268Yaw(robot) != yawAtStart }
+    check(moving, "#312: the restarted run's own clock advances the plant (yaw \(ai268Yaw(robot)))")
+
+    robot.stop()
+    ai268CheckStopped("stop after the restart", robot, ports: second)
+    let yawStopped = ai268Yaw(robot)
+    Thread.sleep(forTimeInterval: 0.08)
+    check(ai268Yaw(robot) == yawStopped, "#312: after the final stop() no clock tick of either run advances the plant")
+}
+
+/// NT4 上的参数写也是回调进来的。上一轮连接上的一个写停在「到了、还没写进模型」那一拍，停掉、重启之后再放行：
+/// 修前它照常写进新一轮的参数表。新一轮自己连接上的写要照常生效。
+private func aiIssue312StaleNT4ValueTests() {
+    var options = AISimRobot.Options()
+    options.startClock = false
+    let robot = AISimRobot(options: options)
+    defer { robot.stop() }
+    let reached = DispatchSemaphore(value: 0)
+    let resume = DispatchSemaphore(value: 0)
+    let leftHook = DispatchSemaphore(value: 0)
+    // 不管从哪条路退出，都放行还停在钩子里的那个回调
+    defer { resume.signal() }
+    robot.hookBeforeParameterWriteForTest = {
+        reached.signal()
+        _ = resume.wait(timeout: .now() + .seconds(10))
+        leftHook.signal()
+    }
+    let policy = AIPolicy.preset(.simOnly)
+    do {
+        try robot.start()
+    } catch {
+        check(false, "#312 setup: the simulator starts (\(error))")
+        return
+    }
+    guard let first = robot.endpoint else { return }
+    let initial = ai312Gain(robot)
+    check(initial == 1, "#312 setup: the simulator starts with the default proportional gain (kP \(initial))")
+
+    // 旧连接上写一个增益，写到模型之前被停住；连接随即断开
+    let oldClient = NT4Client()
+    do {
+        try oldClient.connect(host: first.host, port: first.ntPort, policy: policy)
+        try oldClient.set(topic: AISimTopics.kp, value: .double(3.5), policy: policy)
+    } catch {
+        oldClient.disconnect()
+        check(false, "#312 setup: a client writes a gain over the first run's NT4 endpoint (\(error))")
+        return
+    }
+    oldClient.disconnect()
+    guard reached.wait(timeout: .now() + .seconds(5)) == .success else {
+        check(false, "#312 setup: the first run's NT4 callback reaches the gap before the model write")
+        return
+    }
+    check(ai312Gain(robot) == initial, "#312 setup: the write is parked before it reaches the model (kP \(ai312Gain(robot)))")
+
+    // 停掉、重启。放行上一轮的回调，给它一点时间看会不会写进去
+    robot.stop()
+    check(ai268Wait(timeout: 1) { ai268PortIsFree(tcp: false, first.controlPort) },
+          "#312: the stopped run's control port is released although an NT4 callback of that run is still inside")
+    do {
+        try robot.start()
+    } catch {
+        check(false, "#312: the simulator restarts with an NT4 callback of the previous run still inside (\(error))")
+        return
+    }
+    guard let second = robot.endpoint else { return }
+    check(ai312Gain(robot) == initial, "#312: the restarted run begins with the gain the old write never reached (kP \(ai312Gain(robot)))")
+    resume.signal()
+    guard leftHook.wait(timeout: .now() + .seconds(10)) == .success else {
+        check(false, "#312 setup: the parked NT4 callback leaves the hook")
+        return
+    }
+    robot.hookBeforeParameterWriteForTest = nil
+    let leaked = ai268Wait(timeout: 0.5) { ai312Gain(robot) != initial }
+    check(!leaked && robot.isRunning,
+          "#312: the NT4 value the previous run's callback was holding does not reach the restarted run's parameters"
+          + " (kP \(initial) → \(ai312Gain(robot)), running \(robot.isRunning))")
+
+    // 新一轮自己连接上的写照常生效
+    let client = NT4Client()
+    do {
+        try client.connect(host: second.host, port: second.ntPort, policy: policy)
+        try client.set(topic: AISimTopics.kp, value: .double(2.5), policy: policy)
+    } catch {
+        client.disconnect()
+        check(false, "#312: a client writes a gain over the restarted run's NT4 endpoint (\(error))")
+        return
+    }
+    let applied = ai268Wait(timeout: 2) { ai312Gain(robot) == 2.5 }
+    check(applied, "#312: the restarted run accepts a parameter written over its own NT4 connection (kP \(ai312Gain(robot)))")
+    client.disconnect()
+    robot.stop()
+    check(!robot.isRunning && ai268Wait(timeout: 1) { ai268PortIsFree(tcp: false, second.controlPort) },
+          "#312: the restarted run stops and releases its control port (running \(robot.isRunning))")
 }
 #endif
