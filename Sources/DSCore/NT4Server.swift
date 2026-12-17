@@ -15,21 +15,45 @@ import Foundation
 //   - type_id：0 bool / 1 double / 2 int / 3 float / 4 string / 5 raw(protobuf)
 
 /// 套接字描述符的唯一持有者。对这个描述符的系统调用一律经 withSocket：标记关闭之后不再开始新的调用，
-/// close(2) 只等该描述符上进行中的调用返回才执行。号被系统分给别的套接字后，旧代码碰不到它。
-private final class CloseOnce: @unchecked Sendable {
+/// close(2) 只等该描述符上进行中的调用全部返回才执行，而且只执行一次。号被系统分给别的套接字后，旧代码碰不到它。
+///
+/// 关闭分三步，别混在一起（#288）：
+/// 1. 开始关闭（`isClosed`）：不再开始新的调用。进行中的调用还在跑，描述符还开着；
+/// 2. 认领 close（`closeClaimed`）：进行中的调用都返回了，某一个线程拿到了执行 close 的权柄。从认领到交还，
+///    除了它的那一次 close，谁都不对这个编号做系统调用——close 随时可能已经执行完，编号会被系统分给别人；
+/// 3. 实际交还（`isReleased`）：close 的系统调用已经返回。
+/// 带等待的关闭（stop() 走的那种）等到的是第 3 步，不是「有人认领了」。它回来时描述符一定已经关了，除非还有
+/// 进行中的调用等满了排空上限仍没回来——那种情况 close 由那个调用回来时负责，isReleased 如实仍是假。
+/// 公开仅供行为测试（NT4CloseOnceTests 用注入的 shutdown / close 把并发钉在确定的次序上）；运行时只由 `NT4Server` 使用。
+public final class CloseOnce: @unchecked Sendable {
     let fd: Int32
     private let condition = NSCondition()
+    /// 让阻塞在描述符上的调用立刻返回（shutdown），不动描述符本身
+    private let interrupt: (Int32) -> Void
+    /// 真正的关闭（close / closesocket）
+    private let release: (Int32) -> Void
+    /// 第 1 步：已经开始关闭
     private var closed = false
     private var didShutdown = false
     private var inFlight = 0
+    /// 第 2 步：有线程认领了 close，系统调用可能正在执行
+    private var closeClaimed = false
+    /// 第 3 步：close 已经执行完，编号已经回到系统手里
     private var released = false
-    /// stop() 等进行中调用返回的上限；超过就交给最后一个返回的调用去 close
+    /// stop() 等进行中调用返回的上限；超过就交给最后一个返回的调用去 close。
+    /// close 被认领之后等它执行完，另给同样的上限
     private static let drainTimeout: TimeInterval = 0.5
 
-    init(_ fd: Int32) { self.fd = fd }
+    public init(_ fd: Int32,
+                interrupt: @escaping (Int32) -> Void = SocketCompat.shutdownReadWrite,
+                release: @escaping (Int32) -> Void = SocketCompat.closeSocket) {
+        self.fd = fd
+        self.interrupt = interrupt
+        self.release = release
+    }
 
     @discardableResult
-    func withSocket<T>(_ body: (Int32) -> T) -> T? {
+    public func withSocket<T>(_ body: (Int32) -> T) -> T? {
         condition.lock()
         if closed || released { condition.unlock(); return nil }
         inFlight += 1
@@ -37,47 +61,68 @@ private final class CloseOnce: @unchecked Sendable {
         let result = body(fd)
         condition.lock()
         inFlight -= 1
-        let releaseNow = closed && inFlight == 0 && !released
-        if releaseNow { released = true }
-        if closed && inFlight == 0 { condition.broadcast() }
+        // 关闭之后最后一个返回的调用负责 close：先在锁内认领，再到锁外执行
+        let claim = closed && inFlight == 0 && !closeClaimed
+        if claim { closeClaimed = true }
         condition.unlock()
-        if releaseNow { SocketCompat.closeSocket(fd) }
+        if claim { handBack() }
         return result
     }
 
-    func close() { retire(shutdown: false) }
+    public func close() { retire(shutdown: false) }
 
-    func shutdownAndClose() { retire(shutdown: true) }
+    public func shutdownAndClose() { retire(shutdown: true) }
 
     /// 调用线程不能等的时候用：标记关闭并 shutdown（阻塞中的调用立刻返回），有进行中的调用就把 close
     /// 交给最后返回的那一个，没有就当场关。任何情况下都立刻返回
-    func shutdownWithoutWaiting() { retire(shutdown: true, drain: false) }
+    public func shutdownWithoutWaiting() { retire(shutdown: true, drain: false) }
 
-    /// 描述符是否已经真正关掉
-    var isReleased: Bool {
+    /// 已经开始关闭：之后不再开始新的调用。描述符可能还开着，进行中的调用可能还在跑
+    public var isClosed: Bool {
+        condition.lock(); defer { condition.unlock() }
+        return closed
+    }
+
+    /// 描述符是否已经真正关掉：close 的系统调用已经返回。编号从这一刻起可能已经分给了别的套接字
+    public var isReleased: Bool {
         condition.lock(); defer { condition.unlock() }
         return released
     }
 
-    /// 幂等。带等待的那种会把上一次没等到头的进行中调用继续等到头（或超时）；已经关掉的句柄不再碰描述符
+    /// 幂等。带等待的那种回来时描述符已经交还，除非还有进行中的调用等满了排空上限仍没回来（close 由那个调用负责）；
+    /// 上一次没等到头的进行中调用，这一次接着等。已经交还的句柄不再碰描述符
     private func retire(shutdown: Bool, drain: Bool = true) {
         condition.lock()
         if released { condition.unlock(); return }
         closed = true
         // 先 shutdown：阻塞在 accept / recv / send 上的调用才会立刻返回，下面的等待才有界。
-        // 持锁执行：released 只会在持锁时置位，所以走到这里的描述符一定还没关
-        if shutdown && !didShutdown {
+        // 持锁执行，而且只在还没人认领 close 时执行：认领之后那个线程随时可能关掉描述符，编号会被系统分给别人
+        if shutdown && !didShutdown && !closeClaimed {
             didShutdown = true
-            SocketCompat.shutdownReadWrite(fd)
+            interrupt(fd)
         }
         if drain {
-            let deadline = Date().addingTimeInterval(Self.drainTimeout)
+            var deadline = Date().addingTimeInterval(Self.drainTimeout)
+            // 等进行中的调用返回；最后一个返回的会认领 close、去执行
             while inFlight > 0 && !released && Date() < deadline { _ = condition.wait(until: deadline) }
+            // close 已被认领、正在别的线程上执行：等到它返回。这只是一次系统调用的时间，另给同样的上限
+            deadline = Date().addingTimeInterval(Self.drainTimeout)
+            while closeClaimed && !released && Date() < deadline { _ = condition.wait(until: deadline) }
         }
-        let releaseNow = inFlight == 0 && !released
-        if releaseNow { released = true }
+        let claim = inFlight == 0 && !closeClaimed
+        if claim { closeClaimed = true }
         condition.unlock()
-        if releaseNow { SocketCompat.closeSocket(fd) }
+        if claim { handBack() }
+    }
+
+    /// 交还描述符：close 在锁外执行，执行完才置 released、才叫醒等的人。置位与叫醒在同一把锁内，
+    /// 等的一方醒来看到的 released 一定是「close 已经返回」
+    private func handBack() {
+        release(fd)
+        condition.lock()
+        released = true
+        condition.broadcast()
+        condition.unlock()
     }
 }
 
@@ -338,6 +383,8 @@ public final class NT4Server: @unchecked Sendable {
         }
     }
 
+    /// 停监听、断开全部客户端。回来的时候，监听口和各条连接的描述符都已经交还给系统：紧接着在同一个端口上重启绑得上。
+    /// 例外是某条连接上的调用等满了排空上限（0.5 秒）还没回来，那一条的 close 由它回来时执行
     public func stop() {
         lock.lock()
         runningFlag = false

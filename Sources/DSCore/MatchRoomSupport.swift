@@ -28,6 +28,7 @@ public struct MatchRoomTimings: Sendable, Hashable {
     /// 成员多久收不到房主报文判房主失联。
     public var hostTimeout: TimeInterval
     /// 房主失联后成员继续留在房间里等待的上限，超过即认定房间已经结束。
+    /// 到点优先于还挂着的重连请求：不留到「发出时刻 + joinTimeout」，逾期到达的回复也不采纳。
     public var roomLostTimeout: TimeInterval
     /// 失联成员的身份（标识、站位、时长编辑授权）保留多久。
     public var reservationRetention: TimeInterval
