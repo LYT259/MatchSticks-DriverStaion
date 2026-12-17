@@ -98,10 +98,12 @@ extension BenchRun {
                                  selfOut["code"] as? String == "forbidden" && memberOut["code"] as? String == "notHosting"
                                      && nobody["code"] as? String == "unknownMember",
                                  "\(selfOut["code"] ?? "ok") / \(memberOut["code"] ?? "ok") / \(nobody["code"] ?? "ok")")
-                      let reply = self.host.room("kick_member", ["memberID": self.memberID("Blue 2")])
+                      let (kickTiming, reply) = self.host.roomWithTiming("kick_member", ["memberID": self.memberID("Blue 2")])
                       let stopped = b.wait(timeout: 1) { _ in !self.isEnabled(b) && self.runReason(b) == "roomDroppedByHost" }
                       self.check("2P-1.5", "房主移出 B：B 当帧失能并作废本局（roomDroppedByHost）", (reply["ok"] as? Bool) == true && stopped,
                                  "\(reply["code"] ?? "ok") reason=\(self.runReason(b))")
+                      // 包级证据：B 在房主处理完移出命令之后发出首个失能包，并且到下一局被武装之前不再使能（#327）
+                      self.noteLatency("房主移出 B", b, kickTiming)
                       let gone = b.wait(timeout: 12) { benchText($0, "room.role") == "none" }
                       let released = benchWait(timeout: 2) { self.member(named: "Blue 2") == nil }
                       self.check("2P-1.5", "被移出的 B 重连凭证作废，退回入口（role = none）；站位随即释放，房主名单里不再有 B",
@@ -120,6 +122,9 @@ extension BenchRun {
                                  back && armedCount() == armedBefore && !self.isEnabled(b) && self.runState(b) == "idle"
                                      && benchFlag(b.status(), "room.controlsLocked"),
                                  "stage=\(benchText(b.status(), "room.stage") ?? "nil") run=\(self.runState(b)) locked=\(benchFlag(b.status(), "room.controlsLocked")) matchArmed \(armedBefore) → \(armedCount())")
+                      // 负对照：往 B 的记录里追加一个带使能位的包（正常联测里什么也不做）。等 B 确实失能之后再做：
+                      // 事件那一瞬还在使能的常规包不算，追加得太早会落在首个失能包之前
+                      self.negativeControl("kick", "B")
                   }), completesNaturally: false, backToIdle: ["B"])
     }
 

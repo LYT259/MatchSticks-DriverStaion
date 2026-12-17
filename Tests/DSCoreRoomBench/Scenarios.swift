@@ -630,7 +630,7 @@ extension BenchRun {
         // 房主中止本局 → 返回大厅 → 下一轮仍须逐台人工 Ready
         playMatch("abort", item: "2P-1.10", participants: ["H", "A", "B"], auto: 4, transition: 2, teleop: 4,
                   hooks: Hooks(duringAuto: { _ in
-                      let reply = self.host.room("abort_match")
+                      let (abortTiming, reply) = self.host.roomWithTiming("abort_match")
                       let stopped = ["H", "A", "B"].allSatisfy { identifier in
                           self.instance(identifier).wait(timeout: 1) { _ in !self.isEnabled(self.instance(identifier)) }
                       }
@@ -643,7 +643,13 @@ extension BenchRun {
                       }
                       let again = self.host.room("abort_match")
                       self.check("2P-1.10", "同一局不能中止两次：\(again["code"] ?? "ok")", again["code"] as? String == "noActiveMatch", "\(again["code"] ?? "ok")")
-                      self.noteLatency("房主中止本局", self.instance("A"), ["tDone": NSNumber(value: benchNowNS())])
+                      // 三台都量「事件 → 首个失能包」：事件时刻取房主处理完中止命令的那一刻（成员要等房主的权威状态推过来才失能）。
+                      // 原先只量 A，而且从「三台都已失能之后」起算，量到的是下一拍的间隔，不是反应时延（#327）
+                      for identifier in ["H", "A", "B"] {
+                          self.noteLatency("房主中止本局", self.instance(identifier), abortTiming)
+                      }
+                      // 负对照：往房主的记录里追加一个带使能位的包（正常联测里什么也不做）
+                      self.negativeControl("abort", "H")
                   }), expectEndReason: "abortedByHost", completesNaturally: false)
 
         // 本机回车（前台 / 全局）：只停本车

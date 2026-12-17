@@ -39,8 +39,8 @@ case "", "help", "-h", "--help":
 
     --negative-control 往指定实例的证据记录里故意做手脚（可用：forged-enable、corrupt-line、missing-timestamp、
     undecodable、stop-recording、forged-enable-spectator、undecodable-spectator、stop-recording-after-stop、
-    stop-recording-clean-round），用来证明零使能断言读的是这份记录、而且能被弄失败，同步统计也认得出被动过的记录。
-    那一轮的结论不能当联测结果用。
+    stop-recording-clean-round、forged-enable-after-abort、forged-enable-after-kick），用来证明零使能断言读的是
+    这份记录、而且能被弄失败，同步统计与停机时延也认得出被动过的记录。那一轮的结论不能当联测结果用。
 
     通常经 scripts/room-bench.sh 调用。
     """)

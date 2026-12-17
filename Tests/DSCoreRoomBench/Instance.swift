@@ -466,7 +466,7 @@ final class BenchInstance: @unchecked Sendable {
     /// 动过手脚的行都带 `forged` 字段；三种持续型的（之后每个控制包都受影响）由 `clear` 恢复。
     private func evidenceFault(_ fault: String) -> (Bool, Any) {
         switch fault {
-        case "forged-enable", "forged-enable-spectator":
+        case let name where name.hasPrefix("forged-enable"):
             // 追加一行像模像样的使能控制包：字节是真的按协议编出来的，时刻取现在
             var control = ControlWord()
             control.enabled = true
@@ -475,7 +475,7 @@ final class BenchInstance: @unchecked Sendable {
             packets.write(["t": NSNumber(value: benchNowNS()), "dir": "controlOut", "seq": NSNumber(value: 0),
                            "enabled": true, "estop": false, "mode": NSNumber(value: 0), "alliance": NSNumber(value: 0),
                            "restartCode": false, "rebootRoboRIO": false, "bytes": NSNumber(value: wire.count),
-                           "hex": benchHex(wire), "forged": "negativeControl:" + fault])
+                           "hex": benchHex(wire), "forged": "negativeControl:" + name])
         case "corrupt-line":
             packets.write(line: "{\"alliance\":0,\"bytes\":1024,\"dir\":\"controlOut\",\"enab")
         case "clear":
