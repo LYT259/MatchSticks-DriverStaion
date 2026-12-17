@@ -4,6 +4,7 @@
 import Foundation
 import DSCore
 import DSCoreFFI
+import DSCoreRoomBenchEvidence
 
 func benchRunMain(_ arguments: [String]) -> Never {
     // 实例被 kill -9 之后，编排器往它已经没人读的标准输入写命令会触发 SIGPIPE。默认处置是直接结束进程，
@@ -36,6 +37,55 @@ func benchRunMain(_ arguments: [String]) -> Never {
         exit(2)
     }
     BenchRun(options: options).run()
+}
+
+/// 对一份已有的证据目录离线重算：不起任何进程，把 run 收尾后的那段事后分析再跑一遍，结果写进另一个目录。
+/// 证据目录只读。局的结束时刻与是否自然跑完取自那份证据自己写的 sync-deviation.json（rounds.jsonl 里没有这两项）；
+/// 关键时刻取自 latencies.json（旧文件没记合格上限时只重算数值、不下判定）。
+func benchReanalyzeMain(_ arguments: [String]) -> Never {
+    var evidence = ""
+    var out = ""
+    var iterator = arguments.makeIterator()
+    while let flag = iterator.next() {
+        switch flag {
+        case "--evidence": evidence = iterator.next() ?? ""
+        case "--out": out = iterator.next() ?? ""
+        default: break
+        }
+    }
+    guard !evidence.isEmpty, !out.isEmpty else {
+        FileHandle.standardError.write(Data("reanalyze: 需要 --evidence <已有证据目录> 与 --out <结果目录>（两者不能是同一个目录，结果目录也不能在证据目录里面）\n".utf8))
+        exit(2)
+    }
+    let source = URL(fileURLWithPath: evidence).standardizedFileURL.path
+    let target = URL(fileURLWithPath: out).standardizedFileURL.path
+    guard FileManager.default.fileExists(atPath: source + "/rounds.jsonl") else {
+        FileHandle.standardError.write(Data("reanalyze: 证据目录里没有 rounds.jsonl：\(source)\n".utf8))
+        exit(2)
+    }
+    guard target != source, !target.hasPrefix(source + "/") else {
+        FileHandle.standardError.write(Data("reanalyze: 结果目录不能是证据目录本身或在它里面（证据目录只读）：\(target)\n".utf8))
+        exit(2)
+    }
+    if let names = try? FileManager.default.contentsOfDirectory(atPath: target), !names.isEmpty {
+        FileHandle.standardError.write(Data("reanalyze: 结果目录不是空的，不覆盖：\(target)\n".utf8))
+        exit(2)
+    }
+    do {
+        try FileManager.default.createDirectory(atPath: target, withIntermediateDirectories: true)
+        var options = BenchRun.Options()
+        options.out = target
+        options.reanalysisOf = source
+        if let text = try? String(contentsOfFile: source + "/summary.json", encoding: .utf8) { options.sha = benchText(benchParse(text), "baselineSHA") ?? "" }
+        let run = BenchRun(options: options)
+        try run.loadEvidence(from: source)
+        run.analyze()
+        run.writeSummary()
+        exit(run.failures == 0 ? 0 : 1)
+    } catch {
+        FileHandle.standardError.write(Data("reanalyze: \(error)\n".utf8))
+        exit(2)
+    }
 }
 
 /// 一个 DS 实例（编排器这一侧的句柄）：往它的标准输入写命令，从它的标准输出收回复。
@@ -267,6 +317,8 @@ final class BenchRun: @unchecked Sendable {
         var selfPath = ""
         var portBase: UInt16 = 21_400
         var cleanRounds = 3
+        /// reanalyze：被重算的证据目录。正常联测是空的。
+        var reanalysisOf = ""
     }
 
     /// 一局的记录：谁参赛、什么时候开的赛、时间表、预期怎么收场。
@@ -451,6 +503,69 @@ final class BenchRun: @unchecked Sendable {
     func instance(_ identifier: String) -> InstanceHandle {
         guard let handle = instances[identifier] else { fatalError("没有实例 \(identifier)") }
         return handle
+    }
+
+    /// 读一份 run 留下的证据目录，把事后分析要用的现场还原出来：局次清单、各实例历次进程的证据目录、关键时刻。
+    /// 不启动任何进程（实例句柄都没有进程，读数里它们一律算已退出）。四个实例无论有没有目录都列进来，
+    /// 缺目录的实例读出来是空记录，由分析里的判据去报，不在这里悄悄跳过。
+    func loadEvidence(from evidence: String) throws {
+        guard let roundsText = try? String(contentsOfFile: evidence + "/rounds.jsonl", encoding: .utf8) else {
+            throw BenchProcessError.failed("证据目录里没有 rounds.jsonl：\(evidence)")
+        }
+        var endings: [String: (endedAt: UInt64, completesNaturally: Bool)] = [:]
+        if let reportedText = try? String(contentsOfFile: evidence + "/sync-deviation.json", encoding: .utf8),
+           let reported = benchParse(reportedText), let entries = reported["perRound"] as? [[String: Any]] {
+            for entry in entries {
+                endings[entry["label"] as? String ?? ""] = ((entry["tEnd"] as? NSNumber)?.uint64Value ?? 0, (entry["completesNaturally"] as? Bool) ?? false)
+            }
+        }
+        for line in roundsText.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let record = benchParse(String(line)), let label = record["label"] as? String,
+                  let participants = record["participants"] as? [String],
+                  let auto = benchNumber(record, "auto"), let transition = benchNumber(record, "transition"),
+                  let teleop = benchNumber(record, "teleop") else { continue }
+            var round = Round(label: label, item: record["item"] as? String ?? "", participants: participants,
+                              schedule: (auto, transition, teleop), startedAt: (record["tStartCommand"] as? NSNumber)?.uint64Value ?? 0)
+            round.startAt = (record["tStartAt"] as? NSNumber)?.uint64Value ?? 0
+            if let ending = endings[label] { round.endedAt = ending.endedAt; round.completesNaturally = ending.completesNaturally }
+            rounds.append(round)
+        }
+        guard !rounds.isEmpty else { throw BenchProcessError.failed("rounds.jsonl 里没有可用的局次：\(evidence)") }
+        // 各实例历次进程的证据目录：cleanup.json 里记着，但那是当时的绝对路径。证据目录会被搬走或复制，
+        // 所以只取目录名、相对这份证据的根来找（找不到的目录不列）；更早的证据没有这一项时按命名规则（A、A-2、A-3…）找。
+        var recorded: [String: [String]] = [:]
+        if let cleanupText = try? String(contentsOfFile: evidence + "/cleanup.json", encoding: .utf8),
+           let cleanup = benchParse(cleanupText), let directories = cleanup["launchDirectories"] as? [String: [String]] {
+            for (identifier, paths) in directories {
+                recorded[identifier] = paths.map { ($0 as NSString).lastPathComponent }.filter {
+                    FileManager.default.fileExists(atPath: evidence + "/" + $0 + "/control.jsonl")
+                }.map { evidence + "/" + $0 }
+            }
+        }
+        for identifier in ["H", "A", "B", "C"] {
+            var directories = recorded[identifier] ?? []
+            if directories.isEmpty {
+                for launch in 1...99 {
+                    let directory = evidence + "/" + identifier + (launch == 1 ? "" : "-" + String(launch))
+                    guard FileManager.default.fileExists(atPath: directory + "/control.jsonl") else { break }
+                    directories.append(directory)
+                }
+            }
+            instances[identifier] = InstanceHandle(identifier: identifier, name: identifier, directory: directories.first ?? evidence + "/" + identifier,
+                                                   ports: (0, 0, 0), gate: "", roomSeed: nil)
+            if !directories.isEmpty { launchDirectories[identifier] = directories }
+            order.append(identifier)
+        }
+        if let text = try? String(contentsOfFile: evidence + "/latencies.json", encoding: .utf8), let object = benchParse(text),
+           let moments = object["moments"] as? [[String: Any]] {
+            for entry in moments {
+                guard let name = entry["name"] as? String, let instance = entry["instance"] as? String,
+                      let at = (entry["tEvent"] as? NSNumber)?.uint64Value else { continue }
+                latencyMoments.append(LatencyMoment(name: name, instance: instance, at: at,
+                                                    issued: (entry["tIssued"] as? NSNumber)?.uint64Value ?? at,
+                                                    limitMilliseconds: (entry["limitMilliseconds"] as? NSNumber)?.doubleValue))
+            }
+        }
     }
 
     /// 取一个让房间码带前导零的种子：照桥接层建房的抽取顺序预览（先房间标识，再房间码）。
@@ -852,7 +967,8 @@ final class BenchRun: @unchecked Sendable {
 
     // MARK: 事后分析（读各实例落盘的控制包）
 
-    struct ControlEdges {
+    /// 旧版读数，只剩 assertNeverEnabled 在用（#311 修复时换成模块里的判定）。
+    struct LegacyControlEdges {
         var autoEnable: UInt64?
         var transitionDisable: UInt64?
         var teleopEnable: UInt64?
@@ -887,17 +1003,27 @@ final class BenchRun: @unchecked Sendable {
         }.flatMap { ($0["t"] as? NSNumber)?.uint64Value }
     }
 
-    /// 读一个实例的控制包记录（历次进程一起读，按时间窗口取）：窗口内四个切点的首个控制包、使能包总数，
-    /// 以及各关键时刻之后的首个使能 / 失能包。`moments` 里每个时刻另数「首个失能包之后又出现的使能包」。
-    func controlEdges(_ identifier: String, from: UInt64, to: UInt64, moments: [UInt64] = []) -> ControlEdges {
-        var edges = ControlEdges()
+    /// 某个实例历次进程的控制包记录文件，按启动先后。
+    func controlRecordFiles(_ identifier: String) -> [String] {
+        evidenceDirectories(for: identifier).map { $0 + "/control.jsonl" }
+    }
+
+    /// 一个实例的控制包记录在一段时间窗口 [from, to] 里的读数，历次进程一起读。
+    func controlRecord(_ identifier: String, from: UInt64, to: UInt64) -> ControlRecordRead {
+        ControlRecord.read(files: controlRecordFiles(identifier), from: from, to: to)
+    }
+
+    /// 旧版读数（只剩 assertNeverEnabled 在用）：读一个实例的控制包记录，按时间窗口取四个切点、使能包总数，
+    /// 以及各关键时刻之后的首个使能 / 失能包。
+    func controlEdges(_ identifier: String, from: UInt64, to: UInt64, moments: [UInt64] = []) -> LegacyControlEdges {
+        var edges = LegacyControlEdges()
         for directory in evidenceDirectories(for: identifier) {
             edges = controlEdges(edges, file: directory + "/control.jsonl", from: from, to: to, moments: moments)
         }
         return edges
     }
 
-    private func controlEdges(_ edges: ControlEdges, file path: String, from: UInt64, to: UInt64, moments: [UInt64]) -> ControlEdges {
+    private func controlEdges(_ edges: LegacyControlEdges, file path: String, from: UInt64, to: UInt64, moments: [UInt64]) -> LegacyControlEdges {
         var edges = edges
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return edges }
         for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
@@ -924,8 +1050,6 @@ final class BenchRun: @unchecked Sendable {
         return edges
     }
 
-    static let events = [("start", "autoEnable"), ("transition", "transitionDisable"), ("teleop", "teleopEnable"), ("end", "endDisable")]
-
     func analyze() {
         begin("2P-1.9", "同步偏差与停机时延（读控制包记录）")
         var perRound: [[String: Any]] = []
@@ -945,10 +1069,10 @@ final class BenchRun: @unchecked Sendable {
                 entry["teleopSeconds"] = NSNumber(value: schedule.teleop)
             }
             for identifier in order {
-                edges[identifier] = controlEdges(identifier, from: round.startedAt, to: to)
+                edges[identifier] = ControlEdges.compute(controlRecord(identifier, from: round.startedAt, to: to).packets)
                 entry[identifier + ".enabledPackets"] = NSNumber(value: edges[identifier]!.enabledPackets)
                 var times: [String: NSNumber] = [:]
-                for (_, key) in BenchRun.events { times[key] = NSNumber(value: edges[identifier]!.value(forKey: key)) }
+                for edge in ScheduleEdge.allCases { times[edge.edgeKey] = NSNumber(value: edges[identifier]!.timestamp(for: edge) ?? 0) }
                 entry[identifier + ".edges"] = times
             }
             // 未参赛的成员：整局零使能包
@@ -957,45 +1081,48 @@ final class BenchRun: @unchecked Sendable {
                       edges[identifier]!.enabledPackets == 0, "出现了 \(edges[identifier]!.enabledPackets) 个使能包")
             }
             var spreads: [String: Any] = [:]
+            var roundLateness: [String: NSNumber] = [:]
             // 「干净局」只认标签以 clean- 开头、全员跑完的那几局。带故障的局即便权威结束原因是 completed，
             // 切点也被本机停机改写过了（例如 Auto 段被回车停下的实例，它的首个失能包不是过渡段），不能混进同步统计。
             let clean = round.label.hasPrefix("clean-") && round.completesNaturally
-            for (event, key) in BenchRun.events {
-                let valid = round.participants.filter { edges[$0]!.value(forKey: key) != 0 }
+            for edge in ScheduleEdge.allCases {
+                let valid = round.participants.filter { edges[$0]!.timestamp(for: edge) != nil }
                 guard valid.count >= 2 else { continue }
-                // 差值一律在有符号整数里算：各实例谁先谁后不固定，无符号相减会回绕成天文数字
-                let values = valid.map { Int64(edges[$0]!.value(forKey: key)) }
-                let highest = values.max() ?? 0
-                let lowest = values.min() ?? 0
-                let spread = Double(highest - lowest) / 1_000_000
-                spreads[event] = NSNumber(value: spread)
+                let values = valid.map { edges[$0]!.timestamp(for: edge)! }
+                let spread = SyncStatistics.spreadMilliseconds(values)
+                spreads[edge.rawValue] = NSNumber(value: spread)
                 guard clean, valid.count == round.participants.count else { continue }
-                cleanSpreads[event, default: []].append(spread)
+                cleanSpreads[edge.rawValue, default: []].append(spread)
                 for i in 0..<valid.count {
                     for j in (i + 1)..<valid.count {
                         let pair = [valid[i], valid[j]].sorted().joined(separator: "↔")
-                        pairSpreads["\(pair)|\(event)", default: []].append(Double(abs(values[i] - values[j])) / 1_000_000)
+                        pairSpreads["\(pair)|\(edge.rawValue)", default: []].append(SyncStatistics.differenceMilliseconds(values[i], values[j]))
                     }
                 }
-                // 相对房主权威时间表的迟到量：该切点的首个控制包 −（开赛时刻 + 切点的标称偏移）
+                // 相对房主权威时间表的迟到量：该切点的首个控制包 −（开赛时刻 + 切点的标称偏移）。
+                // 时间表按秒给，换成纳秒只在 SyncStatistics 里做一次，相减全程是纳秒。
                 if let schedule = round.schedule, round.startAt > 0 {
-                    let offsets: [String: Double] = ["start": 0, "transition": Double(schedule.auto),
-                                                     "teleop": Double(schedule.auto + schedule.transition),
-                                                     "end": Double(schedule.auto + schedule.transition + schedule.teleop)]
-                    for (index, identifier) in valid.enumerated() {
-                        lateness["\(identifier)|\(event)", default: []].append(Double(values[index] - Int64(round.startAt)) / 1_000_000 - offsets[event]!)
+                    for identifier in valid {
+                        let late = SyncStatistics.latenessMilliseconds(packetAt: edges[identifier]!.timestamp(for: edge)!, startAt: round.startAt,
+                                                                       edge: edge, auto: schedule.auto, transition: schedule.transition, teleop: schedule.teleop)
+                        lateness["\(identifier)|\(edge.rawValue)", default: []].append(late)
+                        roundLateness["\(identifier)|\(edge.rawValue)"] = NSNumber(value: late)
                     }
                 }
             }
             entry["spreadMilliseconds"] = spreads
+            if !roundLateness.isEmpty { entry["latenessMilliseconds"] = roundLateness }
             perRound.append(entry)
         }
+        // 两类数字分开报：cleanRoundsSpreadMilliseconds / pairSpreadMilliseconds 是实例之间的同步偏差，
+        // latenessAgainstAuthoritativeTimelineMilliseconds 是各实例相对房主权威时间表的迟到量。两个量不能互相代替。
         deviations = ["perRound": perRound,
                       "cleanRoundsSpreadMilliseconds": cleanSpreads.mapValues { BenchRun.stats($0.sorted()) },
+                      "spreadNote": "实例之间的同步偏差：干净局里同一切点上各实例首个对应控制包的最大值 − 最小值，单位毫秒。只在各实例之间相减，与时间表无关",
                       "pairSpreadMilliseconds": pairSpreads.mapValues { BenchRun.stats($0.sorted()) },
-                      "pairSpreadNote": "键是「实例对|切点」，值是干净局里两台各自的首个对应控制包相差多少毫秒（取绝对值）",
+                      "pairSpreadNote": "同样是实例之间的同步偏差。键是「实例对|切点」，值是干净局里两台各自的首个对应控制包相差多少毫秒（取绝对值）",
                       "latenessAgainstAuthoritativeTimelineMilliseconds": lateness.mapValues { BenchRun.stats($0.sorted()) },
-                      "latenessNote": "键是「实例|切点」，值是干净局里该实例的首个对应控制包比「开赛时刻 + 切点标称偏移」晚多少毫秒（负数是早）",
+                      "latenessNote": "相对时间表的迟到量，与上面两项同步偏差不是一回事。键是「实例|切点」，值是干净局里该实例的首个对应控制包比「开赛时刻 + 切点标称偏移」晚多少毫秒（负数是早）；标称偏移按秒给、折成毫秒后再相减。各实例一起晚时迟到量增大而同步偏差不变",
                       "measurement": "每个切点取该实例控制环发出的首个对应控制包（Auto 使能、Transition 失能、Teleop 使能、结束失能）；时间戳在 sendto 返回后立刻取自系统单调时钟；同一台机器各进程读同一个钟（见 clock-calibration.json）；本机没有 BPF 权限，取不到单点 pcap"]
         for (event, values) in cleanSpreads.sorted(by: { $0.key < $1.key }) {
             let stats = BenchRun.stats(values.sorted())
@@ -1008,18 +1135,26 @@ final class BenchRun: @unchecked Sendable {
             let inside = values.filter { $0 <= 350 }.count
             note(String(format: "%@ 切点：%d / %d 个干净局的极差不超过 350 ms，最差 %.1f ms", event, inside, values.count, worst))
         }
+        // 迟到量对着房主的权威时间表，和上面的实例间极差是两个量：全体一起晚，极差不变而迟到量增大
+        note("以下迟到量相对房主权威时间表（开赛时刻 + 切点标称偏移），与上面的实例间极差是两个量，不能互相代替")
+        for (key, values) in lateness.sorted(by: { $0.key < $1.key }) {
+            let stats = BenchRun.stats(values.sorted())
+            note(String(format: "干净局 %@ 相对权威时间表的迟到量：%d 局，中位 %.1f ms，最大 %.1f ms",
+                        key, values.count, stats["median"]?.doubleValue ?? 0, stats["max"]?.doubleValue ?? 0))
+        }
         // 停机时延：事件之后该实例控制环发出的首个失能包
         var latencies: [[String: Any]] = []
         for moment in latencyMoments {
             // 窗口止于这个实例下一次被武装（之后的使能属于下一局）；没有下一局就往后看 30 秒。
             let until = min(moment.at &+ 30_000_000_000, nextArming(moment.instance, after: moment.at).map { $0 &- 50_000_000 } ?? UInt64.max)
-            let edges = controlEdges(moment.instance, from: moment.at &- 50_000_000, to: until, moments: [moment.at])
+            let after = AfterMoment.compute(moment.at, in: controlRecord(moment.instance, from: moment.at &- 50_000_000, to: until).packets)
             var entry: [String: Any] = ["name": moment.name, "instance": moment.instance, "tEvent": NSNumber(value: moment.at),
-                                        "windowEnd": NSNumber(value: until)]
-            if let first = edges.disabledAfter[moment.at] {
+                                        "tIssued": NSNumber(value: moment.issued), "windowEnd": NSNumber(value: until),
+                                        "limitMilliseconds": moment.limitMilliseconds.map { NSNumber(value: $0) } ?? NSNull()]
+            if let first = after.firstDisabled {
                 let sinceDone = Double(first &- moment.at) / 1_000_000
                 let sinceIssued = moment.issued > 0 ? Double(first &- moment.issued) / 1_000_000 : sinceDone
-                let afterwards = edges.enabledAfterDisable[moment.at] ?? 0
+                let afterwards = after.enabledAfterFirstDisable
                 entry["firstDisabledPacket"] = NSNumber(value: first)
                 entry["millisecondsAfterHandled"] = NSNumber(value: sinceDone)
                 entry["millisecondsAfterIssued"] = NSNumber(value: sinceIssued)
@@ -1053,6 +1188,7 @@ final class BenchRun: @unchecked Sendable {
         }
         let summary: [String: Any] = [
             "baselineSHA": options.sha,
+            "reanalysisOf": options.reanalysisOf,
             "startedAt": NSNumber(value: startedAt),
             "startedWallClock": ISO8601DateFormatter().string(from: Date()),
             "endedAt": NSNumber(value: benchNowNS()),
@@ -1071,17 +1207,6 @@ final class BenchRun: @unchecked Sendable {
             print("   \(item)：\(entry["status"]!)（通过 \(entry["passed"]!)，失败 \(entry["failed"]!)，未验证 \(entry["unverified"]!)）")
         }
         fflush(stdout)
-    }
-}
-
-extension BenchRun.ControlEdges {
-    func value(forKey key: String) -> UInt64 {
-        switch key {
-        case "autoEnable": return autoEnable ?? 0
-        case "transitionDisable": return transitionDisable ?? 0
-        case "teleopEnable": return teleopEnable ?? 0
-        default: return endDisable ?? 0
-        }
     }
 }
 

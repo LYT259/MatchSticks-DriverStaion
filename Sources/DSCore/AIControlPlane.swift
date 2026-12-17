@@ -241,6 +241,8 @@ public final class AIControlPlane: @unchecked Sendable {
     private var ds: DSClient?
     private var nt4: NT4Client?
     private var simulator: AISimRobot?
+    /// 挂接代际：每挂接、每摘除各加一。控制环的回调带着挂上时的那一代回来，不是当代的一律丢弃（见 receive）
+    private var linkGeneration: UInt64 = 0
     /// 上层使能位：对应桌面端快照里的 control.enabled
     private var armed = false
     private var armedLeaseID: Int64?
@@ -342,18 +344,21 @@ public final class AIControlPlane: @unchecked Sendable {
             config.tcpPort = endpoint.tcpPort
         }
         control.snapshotProvider = { [weak self] in self?.currentSnapshot() ?? DSClient.Snapshot() }
-        control.eventHandler = { [weak self] in self?.receive($0) }
 
         stateLock.lock()
+        linkGeneration &+= 1
+        let generation = linkGeneration
+        control.eventHandler = { [weak self] in self?.receive($0, generation: generation) }
         self.endpoint = endpoint
         simulator = robot
         simulatorMode = modeName
         simulatorKind = robot?.options.plant
         simulatorSeed = robot?.options.seed
-        commConnected = false
-        commHost = nil
-        remoteEstop = false
-        watchdogTripped = false
+        // 新的一轮从「没有机器人」开始：上一台报过的使能、代码、电压不留给这一台，
+        // 新机器人的第一条应答到之前读到的不该是它们。上一台的控制台也一并收走
+        resetLinkStateLocked()
+        console = []
+        consoleDropped = 0
         armed = false
         armedLeaseID = nil
         lastEnding = nil
@@ -383,7 +388,12 @@ public final class AIControlPlane: @unchecked Sendable {
             simulatorMode = ""
             let timer = self.timer
             self.timer = nil
+            // DSClient.stop() 只把它自己的 commState 置回 idle，不发事件；链路与机器人报过的状态由这里清（#282）。
+            // 必须清：留着的话 status 会一直说机器人连着、使能着，直到下一次挂接
+            resetLinkStateLocked()
             targetBox.set(AIPolicyTarget(host: ""))
+            // 从这一刻起上一轮控制环的回调一律丢弃：下面 stop() 返回之前，它的队列里可能还有一拍在发事件
+            linkGeneration &+= 1
             stateLock.unlock()
             timer?.cancel()
             control?.stop()
@@ -391,6 +401,18 @@ public final class AIControlPlane: @unchecked Sendable {
             // 进程内仿真器在这里明着停掉：不等谁来释放最后一个引用
             embedded?.stop()
         }
+    }
+
+    /// 链路与机器人报过的一切回到「没有机器人」。在 stateLock 内调用。
+    private func resetLinkStateLocked() {
+        commConnected = false
+        commHost = nil
+        remoteEstop = false
+        watchdogTripped = false
+        robotEnabledReported = false
+        robotCodePresent = false
+        brownoutReported = false
+        batteryVolts = nil
     }
 
     /// 人工停止由宿主在控制环与控制面队列之外调用，调用时不得持有状态锁。
@@ -558,9 +580,15 @@ public final class AIControlPlane: @unchecked Sendable {
         }
     }
 
-    private func receive(_ event: DSClient.Event) {
+    /// 控制环的回调。generation 是这个控制环挂上时的代际；摘除或换了一轮之后它就不是当代，事件整个丢弃——
+    /// 不许上一轮的应答、断链、急停改写停止之后或新一轮的状态（#282）。
+    private func receive(_ event: DSClient.Event, generation: UInt64) {
         var ending: (AIErrorCode, String)?
         stateLock.lock()
+        guard generation == linkGeneration else {
+            stateLock.unlock()
+            return
+        }
         switch event {
         case .commState(let state):
             if case .connected(let host) = state {
@@ -1076,6 +1104,20 @@ public final class AIControlPlane: @unchecked Sendable {
     }
 
     // MARK: 观测
+
+    #if DEBUG
+    /// 当前挂接代际（测试用）。
+    public var linkGenerationForTest: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return linkGeneration
+    }
+
+    /// 冒充某一代控制环送来一个事件（测试用）：上一轮的事件要在这里被丢弃。
+    public func receiveForTest(_ event: DSClient.Event, generation: UInt64) {
+        receive(event, generation: generation)
+    }
+    #endif
 
     public var isAttached: Bool {
         stateLock.lock()
