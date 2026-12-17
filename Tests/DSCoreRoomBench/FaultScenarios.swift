@@ -20,7 +20,7 @@ extension BenchRun {
                                  aborted && unready, "run=\(self.runState(b)) reason=\(self.runReason(b))")
                       _ = b.call(["cmd": "globalStop", "state": "ready"])
                   }, expectedNotStarting: ["B"]), completesNaturally: false)
-        assertNeverEnabled("gate-loss-armed", "B", item: "2P-1.8", what: "武装期门禁失效的 B 整局")
+        expectNeverEnabled("gate-loss-armed", "B", item: "2P-1.8", what: "武装期门禁失效的 B 整局")
 
         // ② 竞态注入：起跑前最后一瞬撤去放行条件，到点才被门禁拦下 → startRefused
         playMatch("race-start", item: "2P-1.8", participants: ["H", "A", "B"], auto: 4, transition: 2, teleop: 4,
@@ -32,22 +32,23 @@ extension BenchRun {
               runState(memberB) == "aborted" && (bView["reason"] as? String) == "startRefused"
                   && (bView["refusal"] as? String) == "notConnected",
               "run=\(bView)")
-        assertNeverEnabled("race-start", "B", item: "2P-1.8", what: "起跑被拒的 B 整局")
+        expectNeverEnabled("race-start", "B", item: "2P-1.8", what: "起跑被拒的 B 整局")
         _ = memberB.call(["cmd": "gateOverride"])
 
         // ③ 竞态注入：Teleop 再使能前撤去放行条件 → teleopRefused
         playMatch("race-teleop", item: "2P-1.8", participants: ["H", "A", "B"], auto: 4, transition: 2, teleop: 4,
                   hooks: Hooks(beforeTeleop: {
                       _ = self.memberA.call(["cmd": "gateOverride", "refusal": "watchdogUnhealthy"])
+                      // 负对照：往 A 的控制包记录里做手脚（正常联测里什么也不做）。做在局内、锚点（过渡段失能）之后：
+                      // 零使能断言要到收尾才判，「之后不再写记录」这类手脚离窗口终点足够远，才看得出记录断了
+                      self.negativeControl("race-teleop", "A")
                   }), completesNaturally: false)
         let aView = benchPath(memberA.status(), "room.run") as? [String: Any] ?? [:]
         check("2P-1.8", "Teleop 再使能前撤去放行条件：过渡段之后不再使能，本局作废 teleopRefused、refusal = watchdogUnhealthy",
               runState(memberA) == "aborted" && (aView["reason"] as? String) == "teleopRefused"
                   && (aView["refusal"] as? String) == "watchdogUnhealthy",
               "run=\(aView)")
-        // 负对照：在下一条断言之前往 A 的控制包记录里做手脚（正常联测里什么也不做）
-        negativeControl("race-teleop", "A")
-        assertNeverEnabled("race-teleop", "A", item: "2P-1.8", what: "Teleop 被拒的 A 自过渡段失能之后", after: .transitionDisable)
+        expectNeverEnabled("race-teleop", "A", item: "2P-1.8", what: "Teleop 被拒的 A 自这一局的第一个失能包（过渡段）之后", after: .firstDisable)
         _ = memberA.call(["cmd": "gateOverride"])
 
         // ④ 真机制：Auto 段把全局停机监听报成未就绪，当场失能并中止
@@ -60,33 +61,27 @@ extension BenchRun {
                                  aborted && self.isEnabled(self.host) && self.isEnabled(self.memberB), "reason=\(self.runReason(self.memberA))")
                       _ = self.memberA.call(["cmd": "globalStop", "state": "ready"])
                   }), completesNaturally: false)
-        assertNeverEnabled("gate-loss-auto", "A", item: "2P-1.8", what: "Auto 段门禁失效的 A 自失能之后", after: .transitionDisable)
+        expectNeverEnabled("gate-loss-auto", "A", item: "2P-1.8", what: "Auto 段门禁失效的 A 自失能之后", after: .firstDisable)
     }
 
-    enum After { case start, transitionDisable }
+    /// 一条「这段时间里不该有使能包」的断言从哪儿起算：整局（编排器发出开赛命令那一刻），或这个实例这一局的第一个失能包
+    /// （首个 Auto 使能包之后的首个失能包：全员跑完的局里就是过渡段，中途被本机停机或门禁拦下的实例是它出事那一帧）。
+    enum After: String {
+        case start
+        case firstDisable
+    }
 
-    /// 读控制包记录，断言某个实例在一局的某个时刻之后一个使能包都没有。
-    func assertNeverEnabled(_ label: String, _ identifier: String, item: String, what: String, after: After = .start) {
-        guard let round = rounds.last(where: { $0.label == label }) else {
+    /// 登记一条断言：某个实例在一局的某个时刻之后不该再有使能包。
+    ///
+    /// 场景里只登记，收尾之后由 evaluateZeroEnableWindows 逐条判。当场判有两个毛病：记录由实例进程异步落盘，
+    /// 读到的可能还没写完；更要紧的是记录在断言之后才停写、或实例在断言之后才偷偷使能，当场都看不出来。
+    /// 收尾之后记录不再变动，窗口也能一直延伸到这个实例下一次被武装之前（或它的进程结束）。
+    func expectNeverEnabled(_ label: String, _ identifier: String, item: String, what: String, after: After = .start) {
+        guard rounds.contains(where: { $0.label == label }) else {
             check(item, "\(label)：找不到这一局的记录", false, "")
             return
         }
-        // 控制包记录由实例进程异步落盘；等它把窗口内的包写完
-        Thread.sleep(forTimeInterval: 0.2)
-        let edges = controlEdges(identifier, from: round.startedAt, to: benchNowNS(), moments: [])
-        switch after {
-        case .start:
-            check(item, "\(label)：\(what)零使能包（控制环共发出 \(edges.packets) 个控制包）", edges.enabledPackets == 0,
-                  "出现了 \(edges.enabledPackets) 个使能包")
-        case .transitionDisable:
-            guard let transition = edges.transitionDisable else {
-                check(item, "\(label)：\(what)零使能包", false, "没找到过渡段失能的首个失能包")
-                return
-            }
-            let later = controlEdges(identifier, from: transition, to: benchNowNS(), moments: [transition])
-            let count = later.enabledAfterMoment[transition] ?? 0
-            check(item, "\(label)：\(what)零使能包（过渡段失能之后 \(count) 个）", count == 0, "")
-        }
+        zeroEnableWindows.append(ZeroEnableWindow(label: label, item: item, what: what, instance: identifier, after: after))
     }
 
     // MARK: 2P-1.5 房主权限：移出成员
@@ -192,7 +187,7 @@ extension BenchRun {
                       self.check("2P-1.12", "接回之后 Teleop 开始，A 没有被补入使能（房主与 B 在 Teleop 使能）",
                                  !self.isEnabled(a) && self.isEnabled(self.host) && self.isEnabled(self.memberB), "A enabled=\(self.isEnabled(a))")
                   }), completesNaturally: false)
-        assertNeverEnabled("link-cut", "A", item: "2P-1.12", what: "断链的 A 自重新接回到这一局结束", after: .transitionDisable)
+        expectNeverEnabled("link-cut", "A", item: "2P-1.12", what: "断链的 A 自断链失能之后（含重新接回）", after: .firstDisable)
 
         // ② 链路哑掉（相当于拔线）：两头都收不到，只能靠心跳超时发现
         playMatch("link-blackhole", item: "2P-1.12", participants: ["H", "A", "B"], auto: 14, transition: 2, teleop: 3,
@@ -214,7 +209,7 @@ extension BenchRun {
                                  back && !self.isEnabled(a) && !benchFlag(a.status(), "room.ready.consent") && self.runState(a) == "aborted",
                                  "stage=\(benchText(a.status(), "room.stage") ?? "nil") run=\(self.runState(a))")
                   }), completesNaturally: false)
-        assertNeverEnabled("link-blackhole", "A", item: "2P-1.12", what: "链路哑掉的 A 自重新接回到这一局结束", after: .transitionDisable)
+        expectNeverEnabled("link-blackhole", "A", item: "2P-1.12", what: "链路哑掉的 A 自失联失能之后（含重新接回）", after: .firstDisable)
     }
 
     // MARK: 2P-1.12 房主退出
@@ -227,6 +222,7 @@ extension BenchRun {
                  hooks: Hooks(duringAuto: { _ in
                      let process = self.host.process
                      let killed = benchNowNS()
+                     self.noteLaunchEnd("H", at: killed)
                      kill(self.host.pid, SIGKILL)
                      let exited = benchWait(timeout: 3) { !(process?.isRunning ?? false) }
                      self.latencyMoments.append(LatencyMoment(name: "房主异常退出（kill -9，没有关房帧）", instance: "B", at: killed, issued: killed, limitMilliseconds: 200))
@@ -253,7 +249,7 @@ extension BenchRun {
             check("2P-1.12", "\(identifier)\(viaRelay ? "（经中继，重连请求发得出去但没有回音）" : "") 的房间事件：房间丢失上限到点记 roomEnded / hostLost（实际 \(ended.last ?? "无")）",
                   ended.last == "hostLost", "\(events.map { "\($0["kind"] ?? "")/\($0["value"] ?? "")" })")
         }
-        assertNeverEnabled("host-crash", "A", item: "2P-1.12", what: "房主异常退出那一局里没参赛的 A")
+        expectNeverEnabled("host-crash", "A", item: "2P-1.12", what: "房主异常退出那一局里没参赛的 A")
 
         // ② 房主重启、重新建房（系统随机源），成员重新入房
         try startInstance("H", name: "Red 1", gate: "listener")
@@ -278,6 +274,7 @@ extension BenchRun {
                  hooks: Hooks(duringAuto: { _ in
                      let process = self.host.process
                      let quit = benchNowNS()
+                     self.noteLaunchEnd("H", at: quit)
                      self.latencyMoments.append(LatencyMoment(name: "房主正常退出（先关房再停）", instance: "B", at: quit, issued: quit, limitMilliseconds: 200))
                      _ = self.host.call(["cmd": "quit"], timeout: 5)
                      let exited = benchWait(timeout: 6) { !(process?.isRunning ?? false) }
@@ -299,7 +296,7 @@ extension BenchRun {
             rounds[index].endedAt = benchNowNS()
             rounds[index].completesNaturally = false
         }
-        assertNeverEnabled("host-quit", "A", item: "2P-1.12", what: "房主正常退出那一局里没参赛的 A")
+        expectNeverEnabled("host-quit", "A", item: "2P-1.12", what: "房主正常退出那一局里没参赛的 A")
         let idle = ["A", "B", "C"].allSatisfy { benchText(self.instance($0).status(), "room.stage") == "idle" && !self.isEnabled(self.instance($0)) }
         check("2P-1.12", "房主退出后三名成员都退回入口（stage = idle）、保持失能，不会自己重连或重新使能", idle, "")
     }

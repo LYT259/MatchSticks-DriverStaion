@@ -41,11 +41,19 @@ public struct ControlRecordRead: Equatable, Sendable {
 
     public init() {}
 
-    /// 把读数收窄到 [from, to]：控制包与判读不了的时刻都只留窗口里的，其余计数照旧带着。
+    /// 把读数收窄到 [from, to]：控制包与判读不了的时刻都只留窗口里的，时间逆序按窗口里相邻的两包重数；
+    /// 坏行与缺时间戳不分窗口，照旧带着。
     public func narrowed(from: UInt64, to: UInt64) -> ControlRecordRead {
         var read = self
         read.packets = packets.filter { $0.at >= from && $0.at <= to }
         read.unreadable = unreadable.filter { $0 >= from && $0 <= to }
+        var outOfOrder = 0
+        var previous: UInt64?
+        for at in read.packets.map(\.at) {
+            if let last = previous, at < last { outOfOrder += 1 }
+            previous = at
+        }
+        read.outOfOrder = outOfOrder
         return read
     }
 }

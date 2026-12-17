@@ -170,6 +170,9 @@ func roomBenchEvidenceControlRecordTests() {
     check(shuffled.outOfOrder == 1 && shuffled.packets.map(\.at) == [roomBenchStart, roomBenchStart + 40_000_000, roomBenchStart + 20_000_000]
               && shuffled.lastPacketAt == roomBenchStart + 40_000_000,
           "时间逆序记一处，控制包保持记录里的先后")
+    let calm = shuffled.narrowed(from: roomBenchStart, to: roomBenchStart + 20_000_000)
+    check(calm.outOfOrder == 0 && calm.packets.map(\.at) == [roomBenchStart, roomBenchStart + 20_000_000],
+          "把读数收窄到逆序那一对之外（窗口 [开赛, 开赛 + 20 ms] 只含第一、第三个包，且先后正常）：窗口里不再算逆序")
 }
 
 func roomBenchEvidenceSyncStatisticsTests() {
@@ -497,6 +500,7 @@ func roomBenchZeroEnableCoverageTests() {
         verdict?.problems.contains { $0.contains(fragment) } == true
     }
     let middle = scenario.anchor + (end - scenario.anchor) / 2
+    check(NoEnableCheck.allowedGap == roomBenchSecond, "记录允许的最大空档是 1 秒（控制环 20 ms 一拍，实测最大间隔约 106 ms）")
     // 记录在窗口结束前断掉：断在容差之内照常判，断得太早就当这段没被观测到
     let nearlyEnd = end - roomBenchSecond + 3 * roomBenchZeroTick
     let nearlyComplete = afterFirstDisable(scenario.lines(through: nearlyEnd))
@@ -540,6 +544,60 @@ func roomBenchZeroEnableCoverageTests() {
           "窗口开始 1.08 秒之后才有第一个控制包：不通过（\(lateStart.problems)）")
 }
 
+func roomBenchZeroEnableCountFromTests() {
+    // 停机时延那种窗口：证据要盖住 [事件, 终点]，使能包只数首个失能包之后的——事件那一瞬还在使能的最后一个常规包不算
+    let firstDisabled = roomBenchStart + 3 * roomBenchZeroTick
+    let end = roomBenchStart + 60 * roomBenchZeroTick
+    var read = ControlRecordRead()
+    read.packets = roomBenchRun(first: roomBenchStart, count: 3, enabled: true, mode: 2)
+    read.packets += roomBenchRun(first: firstDisabled, count: 57, enabled: false, mode: 0)
+    let fromDisable = NoEnableCheck.verdict(read, from: roomBenchStart, to: end, countFrom: firstDisabled)
+    check(fromDisable.passed && fromDisable.enabledPackets == 0 && fromDisable.packets == 60 && fromDisable.firstEnabledPacket == nil,
+          "从首个失能包起数：之前 3 个使能包不算，窗口里 60 个包齐全，判通过（\(fromDisable.problems)）")
+    let fromStart = NoEnableCheck.verdict(read, from: roomBenchStart, to: end)
+    check(!fromStart.passed && fromStart.enabledPackets == 3 && fromStart.firstEnabledPacket == roomBenchStart,
+          "从窗口起点数：那 3 个使能包都数到，不通过")
+    // 起算点之后的使能包一个不漏；起算点之前那段证据坏了照样要报
+    read.packets += [ControlPacket(at: firstDisabled + roomBenchZeroTick, enabled: true, mode: 0)]
+    let relapse = NoEnableCheck.verdict(read, from: roomBenchStart, to: end, countFrom: firstDisabled)
+    check(!relapse.passed && relapse.enabledPackets == 1 && relapse.firstEnabledPacket == firstDisabled + roomBenchZeroTick,
+          "首个失能包之后又冒出一个使能包：数到 1 个")
+    read.packets = roomBenchRun(first: roomBenchStart, count: 3, enabled: true, mode: 2)
+    read.packets += [ControlPacket(at: firstDisabled, enabled: false, mode: 0)]
+    let truncated = NoEnableCheck.verdict(read, from: roomBenchStart, to: end, countFrom: firstDisabled)
+    check(!truncated.passed && truncated.enabledPackets == 0 && truncated.problems.contains { $0.contains("记录断了") },
+          "起算点之后使能包是 0 个，但记录在起算点之后就断了：不通过（\(truncated.problems)）")
+}
+
+func roomBenchEvidenceWindowEndTests() {
+    let moment = roomBenchStart + 10 * roomBenchSecond
+    let fallback = moment + 400 * roomBenchSecond
+    let arming = moment + 100 * roomBenchSecond
+    let margin: UInt64 = 50_000_000
+    check(EvidenceWindowEnd.resolve(after: moment, fallback: fallback, nextArming: nil, launchEnds: []) == (fallback, .fallback),
+          "没有下一局、进程也没结束：窗口到兜底时刻为止")
+    check(EvidenceWindowEnd.resolve(after: moment, fallback: fallback, nextArming: arming, launchEnds: [nil]) == (arming - margin, .nextArming(arming)),
+          "实例 100 秒后要被武装：窗口在它之前 50 ms 为止")
+    check(EvidenceWindowEnd.resolve(after: moment, fallback: fallback, nextArming: arming, launchEnds: [moment + 30 * roomBenchSecond])
+              == (moment + 30 * roomBenchSecond, .launchEnd(moment + 30 * roomBenchSecond)),
+          "进程 30 秒后结束、下一局在 100 秒后：窗口在进程结束时为止")
+    check(EvidenceWindowEnd.resolve(after: moment, fallback: fallback, nextArming: arming, launchEnds: [moment + 300 * roomBenchSecond]) == (arming - margin, .nextArming(arming)),
+          "下一局在 100 秒后、进程 300 秒后结束：窗口在下一局之前为止")
+    check(EvidenceWindowEnd.resolve(after: moment, fallback: moment + 2 * roomBenchSecond, nextArming: arming, launchEnds: [moment + 30 * roomBenchSecond])
+              == (moment + 2 * roomBenchSecond, .fallback),
+          "兜底时刻比两道截止都早：窗口到兜底时刻为止")
+    check(EvidenceWindowEnd.resolve(after: moment, fallback: fallback, nextArming: nil, launchEnds: [moment - roomBenchSecond, nil]) == (fallback, .fallback),
+          "上一个进程在窗口起点之前就结束了、这个进程还在跑：不算结束")
+    check(EvidenceWindowEnd.resolve(after: moment, fallback: fallback, nextArming: nil, launchEnds: [moment - roomBenchSecond, moment + 5 * roomBenchSecond])
+              == (moment + 5 * roomBenchSecond, .launchEnd(moment + 5 * roomBenchSecond)),
+          "重启后的这个进程 5 秒后结束：窗口在它结束时为止")
+    check(EvidenceWindowEnd.resolve(after: moment, fallback: fallback, nextArming: moment - roomBenchSecond, launchEnds: []) == (fallback, .fallback),
+          "时刻在窗口起点之前的武装不算下一局")
+    check(EvidenceWindowEnd.Bound.nextArming(arming).name == "nextArming" && EvidenceWindowEnd.Bound.launchEnd(arming).name == "launchEnd"
+              && EvidenceWindowEnd.Bound.fallback.name == "fallback",
+          "终点的依据写进证据文件时各有一个固定的名字")
+}
+
 /// 联测驱动证据分析的全部回归。
 func runRoomBenchEvidenceTests() {
     runTest("roomBenchEvidenceEdges", roomBenchEvidenceEdgesTests)
@@ -550,4 +608,6 @@ func runRoomBenchEvidenceTests() {
     runTest("roomBenchZeroEnableAnchor", roomBenchZeroEnableAnchorTests)
     runTest("roomBenchZeroEnableEvidence", roomBenchZeroEnableEvidenceTests)
     runTest("roomBenchZeroEnableCoverage", roomBenchZeroEnableCoverageTests)
+    runTest("roomBenchZeroEnableCountFrom", roomBenchZeroEnableCountFromTests)
+    runTest("roomBenchEvidenceWindowEnd", roomBenchEvidenceWindowEndTests)
 }

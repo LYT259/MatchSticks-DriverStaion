@@ -34,7 +34,8 @@ case "", "help", "-h", "--help":
       DSCoreRoomBench instance --config <实例配置 JSON>
       DSCoreRoomBench clockrecv --port <UDP 端口>
 
-    reanalyze 不起任何进程，只读已有证据目录里的控制包记录重算同步统计与停机时延，结果写进另一个目录。
+    reanalyze 不起任何进程，只读已有证据目录里的控制包记录重算同步统计、零使能断言与停机时延，结果写进另一个目录。
+    「某时刻之后不该有使能包」的断言都在收尾之后统一判，逐条结果在证据目录的 zero-enable-windows.json 里。
 
     --negative-control 往指定实例的证据记录里故意做手脚（可用：forged-enable、corrupt-line、missing-timestamp、
     undecodable、stop-recording、forged-enable-spectator、undecodable-spectator、stop-recording-after-stop），
