@@ -317,8 +317,12 @@ func nativeSafetyGapFirstEstopTests(_ check: @MainActor (@autoclosure () -> Bool
     window.isReleasedWhenClosed = false
     window.appearance = NSAppearance(named: .darkAqua)
     window.contentView = host
+    // 钩子开启时先按策略落到内建屏（合盖时为主显示器）再显示，不落在外接主屏上；显示后回读实际所在屏。
+    WindowScreenPolicy.place(window)
     window.orderFront(nil)
     defer { window.orderOut(nil); window.close() }
+    check(window.screen === WindowScreenPolicy.targetScreen(),
+          "the FIRST e-stop accessibility window is shown on the target screen (actual \(window.screen?.localizedName ?? "none"))")
     window.layoutIfNeeded()
     host.layoutSubtreeIfNeeded()
     settle(0.4)

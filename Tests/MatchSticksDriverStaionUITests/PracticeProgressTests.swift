@@ -137,13 +137,103 @@ func practiceProgressTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     check(abs(badStart.practiceRemaining - 14.5) < 1e-9, "基点建立后正常推进")
     badStart.aStop()
 
-    // ===== D. 真实窗口：显示帧必须读取与 Practice 相同的单调时钟并连续推进 =====
-    hostedPracticeFrameTests(check, settings: suite)
+// ===== D. 真实窗口：进度条必须跟着显示帧读取与 Practice 相同的单调时钟连续推进 =====
+hostedPracticeFrameTests(check, settings: suite)
 }
 
-private struct HostedPracticeGeometry {
-    let columns: Range<Int>
-    let contentWidth: Double
+// MARK: - 托管窗口里的显示帧观测
+//
+// 观测方式（2026-12-17，#323）：直接记录进度条（原生 NSProgressIndicator）每次被 SwiftUI 写入的时刻和数值，
+// 并排在同一个宿主里放一个探针 TimelineView(.animation) 记录显示帧的交付。原来的做法是让 8ms 定时器去读指示器的值
+// 当「采样」：测试二进制是未优化构建，逐帧重绘把主线程占到九成，Timer 只能在帧间缝隙里被服务（实测 8ms 定时器
+// 中位 33ms 才进一次），进度条真实更新了几十次却只数到个位数样本，健康的逐帧动画因此被判成 10Hz。
+// 窗口全程离屏、不上屏（#324）：离屏窗口照样收到 TimelineView(.animation) 的显示帧，所以不占任何屏幕，也不激活应用。
+// 阳性对照：同一进程里另放一根只跟 10Hz 定时器走的进度条，下面的逐帧判据必须把它判成「不是逐帧推进」。
+
+private struct HostedPracticeFrameLog {
+    /// 进度条每次被写入：写入值，以及写入那一刻模型的显示值（同一时钟域）。
+    var barWrites: [(at: TimeInterval, progress: Double, model: Double)] = []
+    /// 探针 TimelineView 每次收到显示帧。
+    var frames: [TimeInterval] = []
+    /// 对照进度条每次被写入。
+    var controlWrites: [(at: TimeInterval, progress: Double)] = []
+    /// 4ms 心跳定时器每次被服务：相邻间隔反映 Timer 在主线程上的实际可用性。只记录，不参与判定。
+    var heartbeats: [TimeInterval] = []
+    /// 观测窗口内主运行循环睡过的次数与总时长。只记录。
+    var loopSleepCount = 0
+    var loopIdleSeconds: TimeInterval = 0
+    var loopSleptAt: TimeInterval = 0
+}
+
+/// 探针：和产品进度条同在一个宿主里的 TimelineView，每收到一帧记一次时刻。
+private struct HostedFramePulse: View {
+    let model: DSModel
+    let onFrame: (TimeInterval) -> Void
+    var body: some View {
+        TimelineView(.animation(paused: !model.practiceActive)) { _ in
+            onFrame(ProcessInfo.processInfo.systemUptime)
+            return Color.clear.frame(width: 1, height: 1)
+        }
+    }
+}
+
+/// 阳性对照：数值只由 0.1s 定时器更新，等于「进度条只跟 Practice tick 走」的退化形态。
+private final class HostedControlBox: ObservableObject {
+    @Published var value = 0.0
+}
+
+private struct HostedControlBar: View {
+    @ObservedObject var box: HostedControlBox
+    var body: some View { ProgressView(value: box.value).frame(width: 300) }
+}
+
+/// 逐帧推进判据，进度条和对照进度条用同一套：推进次数（数值比上一次大 0.001 以上）、推进频率、相邻推进间隔。
+private struct HostedAdvanceStats {
+    let advances: Int
+    let rate: Double
+    let hasClosePair: Bool
+
+    init(_ samples: [(at: TimeInterval, progress: Double)]) {
+        var times: [TimeInterval] = []
+        for (previous, current) in zip(samples, samples.dropFirst()) where current.progress > previous.progress + 0.001 {
+            times.append(current.at)
+        }
+        advances = times.count
+        let elapsed = (samples.last?.at ?? 0) - (samples.first?.at ?? 0)
+        rate = elapsed > 0 ? Double(times.count) / elapsed : 0
+        hasClosePair = zip(times, times.dropFirst()).contains { $1 - $0 < 0.09 }
+    }
+
+    /// 推进频率大于 12Hz，且存在相隔不到 90ms 的相邻两次推进。
+    var isFrameDriven: Bool { rate > 12 && hasClosePair }
+}
+
+private func hostedMedian(_ values: [Double]) -> Double {
+    guard !values.isEmpty else { return 0 }
+    let sorted = values.sorted()
+    let middle = sorted.count / 2
+    return sorted.count % 2 == 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
+}
+
+private func hostedIntervalSummary(_ times: [TimeInterval]) -> String {
+    let intervals = zip(times, times.dropFirst()).map { ($1 - $0) * 1000 }.sorted()
+    guard !intervals.isEmpty else { return "\(times.count) 次" }
+    return String(format: "%d 次，间隔 ms 最小 %.1f 中位 %.1f 最大 %.1f",
+                  times.count, intervals[0], hostedMedian(intervals), intervals[intervals.count - 1])
+}
+
+/// 调用线程（主线程）累计消耗的 CPU 时间（用户态 + 内核态）。
+private func hostedMainThreadCPUSeconds() -> TimeInterval {
+    var data = thread_basic_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info_data_t>.size / MemoryLayout<integer_t>.size)
+    let result = withUnsafeMutablePointer(to: &data) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            thread_info(mach_thread_self(), thread_flavor_t(THREAD_BASIC_INFO), $0, &count)
+        }
+    }
+    guard result == KERN_SUCCESS else { return 0 }
+    return Double(data.user_time.seconds) + Double(data.user_time.microseconds) / 1e6
+        + Double(data.system_time.seconds) + Double(data.system_time.microseconds) / 1e6
 }
 
 @MainActor
@@ -152,9 +242,6 @@ private func hostedPracticeFrameTests(
     settings: UserDefaults
 ) {
     NSApplication.shared.finishLaunching()
-    let previousPolicy = NSApplication.shared.activationPolicy()
-    NSApplication.shared.setActivationPolicy(.regular)
-
     let model = DSModel(settingsDefaults: settings, persistenceEnabled: false, globalStopTap: TestStopTap())
     model.practiceSeasonYear = 2025
     model.practiceStartDelay = 2
@@ -163,26 +250,42 @@ private func hostedPracticeFrameTests(
     model.practiceCountdownSpeech = CountdownSpeechSpy()
     model.commState = .connected(host: "127.0.0.1")
 
+    var log = HostedPracticeFrameLog()
     let width = 1_200
     let height = 360
+    let pulse = HostedFramePulse(model: model) { log.frames.append($0) }
     let host = NSHostingView(rootView: OperationView(model: model)
         .frame(width: CGFloat(width), height: CGFloat(height))
-        .background(DSTheme.canvas))
+        .background(DSTheme.canvas)
+        .overlay(alignment: .topLeading) { pulse.frame(width: 1, height: 1) })
     host.frame = NSRect(x: 0, y: 0, width: width, height: height)
-    let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: width, height: height),
+    let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: width, height: height),
                           styleMask: [.titled], backing: .buffered, defer: false)
     window.appearance = NSAppearance(named: .aqua)
     window.contentView = host
     window.isReleasedWhenClosed = false
-    window.makeKeyAndOrderFront(nil)
-    NSApplication.shared.activate(ignoringOtherApps: true)
-    window.layoutIfNeeded()
-    host.layoutSubtreeIfNeeded()
+
+    let controlBox = HostedControlBox()
+    let controlHost = NSHostingView(rootView: HostedControlBar(box: controlBox))
+    controlHost.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
+    let controlWindow = NSWindow(contentRect: controlHost.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+    controlWindow.isReleasedWhenClosed = false
+    controlWindow.contentView = controlHost
+
+    var observations: [NSKeyValueObservation] = []
+    var heartbeatTimer: Timer?
+    var controlTimer: Timer?
+    var loopObserver: CFRunLoopObserver?
     defer {
+        observations.forEach { $0.invalidate() }
+        heartbeatTimer?.invalidate()
+        controlTimer?.invalidate()
         model.aStop()
+        if let loopObserver { CFRunLoopRemoveObserver(CFRunLoopGetMain(), loopObserver, .commonModes) }
         window.orderOut(nil)
         window.close()
-        NSApplication.shared.setActivationPolicy(previousPolicy)
+        controlWindow.orderOut(nil)
+        controlWindow.close()
     }
 
     func snapshot() -> NSBitmapImageRep? {
@@ -205,40 +308,64 @@ private func hostedPracticeFrameTests(
         return bitmap
     }
 
-    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-    guard let initial = snapshot(), let geometry = hostedPracticeGeometry(in: initial) else {
-        check(false, "hosted Practice view exposes its real duration-card and progress-bar geometry")
-        return
-    }
-    model.startPractice()
-    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
     func descendants(_ view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap(descendants)
     }
-    let hostedViews = descendants(host)
-    let progressIndicator = hostedViews.compactMap { $0 as? NSProgressIndicator }.first
-    var lastBitmap: NSBitmapImageRep?
 
-    var samples: [(at: TimeInterval, progress: Double)] = []
-    var captureFailed = false
-    let samplingStart = ProcessInfo.processInfo.systemUptime
-    func capture() {
-        if let progressIndicator {
-            samples.append((ProcessInfo.processInfo.systemUptime, progressIndicator.doubleValue))
-            return
-        }
-        guard let bitmap = snapshot() else {
-            captureFailed = true
-            return
-        }
-        samples.append((ProcessInfo.processInfo.systemUptime,
-                        hostedPracticeProgress(in: bitmap, geometry: geometry)))
-        lastBitmap = bitmap
+    window.layoutIfNeeded()
+    host.layoutSubtreeIfNeeded()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    // 开赛前先确认真实渲染得出时长卡片那一行：后面的帧观测不靠截图，但视图必须真的画得出来。
+    guard let initial = snapshot(), hostedPracticeGeometry(in: initial) != nil else {
+        check(false, "hosted Practice view exposes its real duration-card and progress-bar geometry")
+        return
     }
-    let sampleTimer = Timer(timeInterval: 0.008, repeats: true) { _ in
-        MainActor.assumeIsolated { capture() }
+    // 对照进度条先布局好：它的原生指示器开赛前就该在视图树里。
+    controlWindow.layoutIfNeeded()
+    controlHost.layoutSubtreeIfNeeded()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    let controlIndicators = descendants(controlHost).compactMap { $0 as? NSProgressIndicator }
+    // 进度条的原生指示器要等 SwiftUI 提交第一帧后才出现在视图树里。等它出现（最多 1s）并记下等了多久；
+    // 等不到就明确失败，不悄悄换一条采样路径。
+    let startedAt = ProcessInfo.processInfo.systemUptime
+    model.startPractice()
+    var barIndicators: [NSProgressIndicator] = []
+    repeat {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+        barIndicators = descendants(host).compactMap { $0 as? NSProgressIndicator }
+    } while barIndicators.isEmpty && ProcessInfo.processInfo.systemUptime - startedAt < 1
+    let indicatorWaitMilliseconds = (ProcessInfo.processInfo.systemUptime - startedAt) * 1000
+    guard barIndicators.count == 1, controlIndicators.count == 1 else {
+        check(false, "hosted Practice view exposes exactly one native progress indicator each for the bar and the control "
+              + "(found \(barIndicators.count) and \(controlIndicators.count); the bar's took "
+              + "\(String(format: "%.0f", indicatorWaitMilliseconds))ms)")
+        return
     }
-    RunLoop.main.add(sampleTimer, forMode: .common)
+
+    observations.append(barIndicators[0].observe(\.doubleValue, options: [.new]) { indicator, _ in
+        MainActor.assumeIsolated {
+            let now = ProcessInfo.processInfo.systemUptime
+            log.barWrites.append((now, indicator.doubleValue, model.livePracticeDisplay.progress))
+        }
+    })
+    observations.append(controlIndicators[0].observe(\.doubleValue, options: [.new]) { indicator, _ in
+        MainActor.assumeIsolated {
+            log.controlWrites.append((ProcessInfo.processInfo.systemUptime, indicator.doubleValue))
+        }
+    })
+    let heartbeat = Timer(timeInterval: 0.004, repeats: true) { _ in
+        MainActor.assumeIsolated { log.heartbeats.append(ProcessInfo.processInfo.systemUptime) }
+    }
+    RunLoop.main.add(heartbeat, forMode: .common)
+    heartbeatTimer = heartbeat
+    let controlStartedAt = ProcessInfo.processInfo.systemUptime
+    let controlTick = Timer(timeInterval: 0.1, repeats: true) { _ in
+        MainActor.assumeIsolated {
+            controlBox.value = min(1, (ProcessInfo.processInfo.systemUptime - controlStartedAt) / model.practiceStartDelay)
+        }
+    }
+    RunLoop.main.add(controlTick, forMode: .common)
+    controlTimer = controlTick
     let stopTimer = Timer(timeInterval: 0.6, repeats: false) { _ in
         MainActor.assumeIsolated {
             NSApplication.shared.stop(nil)
@@ -249,43 +376,87 @@ private func hostedPracticeFrameTests(
         }
     }
     RunLoop.main.add(stopTimer, forMode: .common)
-    NSApplication.shared.run()
-    sampleTimer.invalidate()
-    stopTimer.invalidate()
-    if let finalBitmap = snapshot() { lastBitmap = finalBitmap }
-    if captureFailed {
-        check(false, "hosted Practice view can be sampled during a real practice")
-        return
+    let observer = CFRunLoopObserverCreateWithHandler(
+        kCFAllocatorDefault,
+        CFRunLoopActivity.beforeWaiting.rawValue | CFRunLoopActivity.afterWaiting.rawValue, true, 0
+    ) { _, activity in
+        let now = ProcessInfo.processInfo.systemUptime
+        if activity == .beforeWaiting {
+            log.loopSleptAt = now
+        } else if log.loopSleptAt > 0 {
+            log.loopSleepCount += 1
+            log.loopIdleSeconds += now - log.loopSleptAt
+        }
     }
-    if let lastBitmap { saveHostedPracticeReview(lastBitmap, name: "practice-last") }
+    CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    loopObserver = observer
 
+    let samplingStart = ProcessInfo.processInfo.systemUptime
+    let cpuBefore = hostedMainThreadCPUSeconds()
+    NSApplication.shared.run()
+    let stoppedAt = ProcessInfo.processInfo.systemUptime
+    let cpuUsed = hostedMainThreadCPUSeconds() - cpuBefore
+    stopTimer.invalidate()
+    observations.forEach { $0.invalidate() }
+    observations.removeAll()
+    heartbeatTimer?.invalidate()
+    heartbeatTimer = nil
+    controlTimer?.invalidate()
+    controlTimer = nil
+    if let finalBitmap = snapshot() { saveHostedPracticeReview(finalBitmap, name: "practice-last") }
+
+    let samples = log.barWrites.map { (at: $0.at, progress: $0.progress) }
+    let bar = HostedAdvanceStats(samples)
+    let control = HostedAdvanceStats(log.controlWrites.map { (at: $0.at, progress: $0.progress) })
+    let frameCount = log.frames.count
+    let barLags = log.barWrites.map { abs($0.progress - $0.model) * model.currentPracticePhaseDuration * 1000 }
+    let wall = stoppedAt - samplingStart
     let description = samples.map { String(format: "%.3f@%.3fs", $0.progress, $0.at - samplingStart) }
         .joined(separator: ", ")
+
+    // 每次运行都留下可核对的帧时间记录：进度条写入、显示帧交付、对照、Timer 可用性、主线程 CPU。
+    print("[practice-frames] 进度条的原生指示器开赛后 \(String(format: "%.0f", indicatorWaitMilliseconds))ms 出现；"
+          + "进度条写入 \(hostedIntervalSummary(log.barWrites.map(\.at)))，推进 \(bar.advances) 次 "
+          + "\(String(format: "%.1f", bar.rate)) Hz；探针显示帧 \(hostedIntervalSummary(log.frames))；"
+          + "对照进度条推进 \(control.advances) 次 \(String(format: "%.1f", control.rate)) Hz；"
+          + "写入值与模型显示值之差 ms 中位 \(String(format: "%.2f", hostedMedian(barLags))) "
+          + "最大 \(String(format: "%.2f", barLags.max() ?? 0))；4ms 心跳 \(hostedIntervalSummary(log.heartbeats))；"
+          + "主线程 CPU \(String(format: "%.0f", wall > 0 ? cpuUsed / wall * 100 : 0))%，"
+          + "主运行循环睡过 \(log.loopSleepCount) 次，合计 \(String(format: "%.0f", log.loopIdleSeconds * 1000)) ms")
     print("Hosted Practice progress samples: \(description)")
+
     guard let first = samples.first, let last = samples.last else {
         check(false, "hosted Practice view produces real frame samples")
         return
     }
-
-    var advanceTimes: [TimeInterval] = []
-    for (previous, current) in zip(samples, samples.dropFirst()) where current.progress > previous.progress + 0.001 {
-        advanceTimes.append(current.at)
-    }
-    let elapsed = last.at - first.at
-    let advanceRate = elapsed > 0 ? Double(advanceTimes.count) / elapsed : 0
-    let closeAdvances = zip(advanceTimes, advanceTimes.dropFirst()).contains { $1 - $0 < 0.09 }
     let regresses = zip(samples, samples.dropFirst()).contains { $1.progress + 0.02 < $0.progress }
 
+    check(frameCount >= 8,
+          "display frames reach the hosted Practice view while practice is running (actual \(frameCount) frames)")
     check(samples.count >= 8, "real TimelineView frames are sampled during the hosted Practice run")
     check(first.at - samplingStart < 0.3 && first.progress < 0.5,
           "hosted Practice's first sample is early and does not jump to full (actual \(first.progress) at \(first.at - samplingStart)s)")
     check(last.progress > first.progress,
           "hosted Practice visibly advances during real display-frame sampling (actual \(first.progress) → \(last.progress))")
-    check(advanceRate > 12 && closeAdvances,
-          "hosted Practice progress advances on display frames, not only the 10 Hz Practice tick (actual \(advanceRate) Hz)")
+    check(bar.isFrameDriven,
+          "hosted Practice progress advances on display frames, not only the 10 Hz Practice tick (actual \(String(format: "%.1f", bar.rate)) Hz)")
     check(!regresses, "hosted Practice progress remains monotonic between display frames")
     check(abs(last.progress - model.livePracticeDisplay.progress) < 0.12,
           "hosted native indicator uses the model's real systemUptime clock domain (rendered \(last.progress), model \(model.livePracticeDisplay.progress))")
+    // 逐帧的时间一致性：每一帧写入的值都该是「写入那一刻」模型的显示值；只跟 tick 取值的进度条会落后 0–100ms。
+    check(hostedMedian(barLags) <= 1000 * 0.1 / 8,
+          "each frame is rendered from the same clock reading as the model (median lag \(String(format: "%.2f", hostedMedian(barLags))) ms)")
+    // 进度条跟着交付的显示帧走：推进次数不应明显少于同一宿主收到的帧数。
+    check(Double(bar.advances) >= 0.5 * Double(frameCount),
+          "hosted Practice progress keeps up with the delivered display frames (actual \(bar.advances) advances / \(frameCount) frames)")
+    // 对照：同一套判据必须把只跟 10Hz tick 走的进度条判成「不是逐帧推进」，否则上面的逐帧断言没有牙口。
+    check(!control.isFrameDriven,
+          "the same frame criteria reject the tick-only control bar (actual \(String(format: "%.1f", control.rate)) Hz, \(control.advances) advances)")
+}
+
+private struct HostedPracticeGeometry {
+    let columns: Range<Int>
+    let contentWidth: Double
 }
 
 private func saveHostedPracticeReview(_ bitmap: NSBitmapImageRep, name: String) {
@@ -314,23 +485,6 @@ private func hostedPracticeGeometry(in bitmap: NSBitmapImageRep) -> HostedPracti
         }
     }
     return nil
-}
-
-private func hostedPracticeProgress(in bitmap: NSBitmapImageRep, geometry: HostedPracticeGeometry) -> Double {
-    var longestRun = 0
-    for y in 0..<bitmap.pixelsHigh {
-        var run = 0
-        for x in geometry.columns {
-            if hostedPracticePixel(bitmap, x: x, y: y, hex: 0x007AFF) ||
-                hostedPracticePixel(bitmap, x: x, y: y, hex: 0xAAAAAA) {
-                run += 1
-                longestRun = max(longestRun, run)
-            } else {
-                run = 0
-            }
-        }
-    }
-    return min(1, Double(longestRun) / geometry.contentWidth)
 }
 
 private func hostedPracticePixel(_ bitmap: NSBitmapImageRep, x: Int, y: Int, hex: UInt32) -> Bool {
