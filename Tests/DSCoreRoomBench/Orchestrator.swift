@@ -41,7 +41,20 @@ func benchRunMain(_ arguments: [String]) -> Never {
         FileHandle.standardError.write(Data("run: 证据目录里已有 checks.jsonl：不覆盖旧证据，换一个目录\n".utf8))
         exit(2)
     }
-    BenchRun(options: options).run()
+    // 三份证据记录（checks / scenario / rounds）在 BenchRun.init 里就打开着写：目录要先建出来；
+    // 建不出记录就立刻失败，不带着残缺的证据把整轮跑完（#336）
+    do {
+        try FileManager.default.createDirectory(atPath: options.out, withIntermediateDirectories: true)
+    } catch {
+        FileHandle.standardError.write(Data("run: 建不了证据目录 \(options.out)：\(error)\n".utf8))
+        exit(2)
+    }
+    let run = BenchRun(options: options)
+    guard run.checks != nil, run.scenario != nil, run.roundLog != nil else {
+        FileHandle.standardError.write(Data("run: 在证据目录里建不出 checks.jsonl / scenario.jsonl / rounds.jsonl（不可写？）：\(options.out)\n".utf8))
+        exit(2)
+    }
+    run.run()
 }
 
 /// 对一份已有的证据目录离线重算：不起任何进程，把 run 收尾后的那段事后分析再跑一遍，结果写进另一个目录。
