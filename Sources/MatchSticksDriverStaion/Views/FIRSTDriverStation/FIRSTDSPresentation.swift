@@ -77,9 +77,9 @@ enum FIRSTDSReadout {
         return String(format: "%6.2fV", Double(volts))
     }
 
-    /// Reporting 页的 CAN 行：每路总线一位；NI 协议只报一路，其余记「-」。
-    static func canLines(bus0: Float?) -> [String] {
-        let first = bus0.map { String(Int($0.rounded())) } ?? "-"
+    /// Reporting 沿用整数百分数。只有经过有限值检查、限幅的读数才转整数。
+    static func canLines(bus0: RobotCANUtilization?) -> [String] {
+        let first = bus0.map { String(Int($0.percent.rounded())) } ?? "-"
         return ["CAN: 0: \(first)   1: -   2: -", "      3: -   4: -"]
     }
 

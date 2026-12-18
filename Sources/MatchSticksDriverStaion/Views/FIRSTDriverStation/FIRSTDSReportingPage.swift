@@ -9,8 +9,8 @@ struct FIRSTDSReportingPage: View {
 
     private var L: FIRSTDS.Layout.Type { FIRSTDS.Layout.self }
 
-    private var infoLines: [String] {
-        var lines = FIRSTDSReadout.canLines(bus0: model.commConnected ? model.can.utilizationPercent : nil)
+    var infoLines: [String] {
+        var lines = FIRSTDSReadout.canLines(bus0: RobotCANTelemetry(model).utilization)
         lines += FIRSTDSReadout.dsLines(
             batteryPercent: model.macStatus.batteryPercent,
             cpuPercent: model.macStatus.systemCPUPercent,
@@ -34,41 +34,46 @@ struct FIRSTDSReportingPage: View {
     var body: some View {
         let page = L.primaryPageRect
         ZStack(alignment: .topLeading) {
+            // 先把各行组合到同一张卡上，避免逐行绘制背景盖住前面的读数。
             FIRSTDSCard {
-                ForEach(Array(infoLines.enumerated()), id: \.offset) { index, line in
-                    Text(line)
-                        .font(FIRSTDS.mono(FIRSTDS.smallMonoSize))
-                        .foregroundStyle(FIRSTDS.text)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .firstDSFrame(CGRect(x: 5, y: L.reportingFirstLineTop - L.reportingInfoCard.minY
-                                                 + CGFloat(index) * L.reportingLinePitch,
-                                             width: L.reportingInfoCard.width - 5, height: 16))
+                ZStack(alignment: .topLeading) {
+                    ForEach(Array(infoLines.enumerated()), id: \.offset) { index, line in
+                        Text(line)
+                            .font(FIRSTDS.mono(FIRSTDS.smallMonoSize))
+                            .foregroundStyle(FIRSTDS.text)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .firstDSFrame(CGRect(x: 5, y: L.reportingFirstLineTop - L.reportingInfoCard.minY
+                                                     + CGFloat(index) * L.reportingLinePitch,
+                                                 width: L.reportingInfoCard.width - 5, height: 16))
+                    }
                 }
             }
             .firstDSFrame(L.reportingInfoCard, in: page)
 
             FIRSTDSCard {
-                Text("Versions")
-                    .font(FIRSTDS.label(weight: .bold))
-                    .foregroundStyle(FIRSTDS.text)
-                    .firstDSFrame(CGRect(x: 0, y: -2, width: L.reportingVersionsCard.width, height: 24))
-                ForEach(Array(versionLines.enumerated()), id: \.offset) { index, line in
-                    Text(line)
-                        .font(FIRSTDS.mono(FIRSTDS.smallMonoSize))
+                ZStack(alignment: .topLeading) {
+                    Text("Versions")
+                        .font(FIRSTDS.label(weight: .bold))
                         .foregroundStyle(FIRSTDS.text)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .frame(width: L.reportingVersionsCard.width - 10, height: 16, alignment: .leading)
-                        .clipped()
-                        .firstDSFrame(CGRect(x: 0, y: L.reportingVersionLineTops[index] - L.reportingVersionsCard.minY,
-                                             width: L.reportingVersionsCard.width - 10, height: 16))
+                        .firstDSFrame(CGRect(x: 0, y: -2, width: L.reportingVersionsCard.width, height: 24))
+                    ForEach(Array(versionLines.enumerated()), id: \.offset) { index, line in
+                        Text(line)
+                            .font(FIRSTDS.mono(FIRSTDS.smallMonoSize))
+                            .foregroundStyle(FIRSTDS.text)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .frame(width: L.reportingVersionsCard.width - 10, height: 16, alignment: .leading)
+                            .clipped()
+                            .firstDSFrame(CGRect(x: 0, y: L.reportingVersionLineTops[index] - L.reportingVersionsCard.minY,
+                                                 width: L.reportingVersionsCard.width - 10, height: 16))
+                    }
+                    // 横向滚动条的滑块：一条 100×2 的浅灰线。
+                    Capsule()
+                        .fill(Color(sRGBHex: 0x8C8C8C))
+                        .firstDSFrame(L.reportingScrollBar.offsetBy(dx: -L.reportingVersionsCard.minX,
+                                                                   dy: -L.reportingVersionsCard.minY))
                 }
-                // 横向滚动条的滑块：一条 100×2 的浅灰线。
-                Capsule()
-                    .fill(Color(sRGBHex: 0x8C8C8C))
-                    .firstDSFrame(L.reportingScrollBar.offsetBy(dx: -L.reportingVersionsCard.minX,
-                                                               dy: -L.reportingVersionsCard.minY))
             }
             .firstDSFrame(L.reportingVersionsCard, in: page)
 

@@ -189,6 +189,7 @@ struct RobotCANUtilization: Equatable {
     static let domain = 0.0...100.0
     static let ticks = [0.0, 25, 50, 75, 100]
     let percent: Double
+    var ratio: Double { percent / 100 }
     var text: String { String(format: "%.1f%%", percent) }
 
     /// 接受协议 0–1 原始比例，换算为 0–100 百分数并限制在显示范围内。

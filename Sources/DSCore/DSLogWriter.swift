@@ -18,7 +18,7 @@ public struct DSLogEntry: Sendable, Equatable {
     public var robotTeleop: Bool
     public var robotAuton: Bool
     public var robotDisabled: Bool
-    public var canPercent: Float?       // x/2 %
+    public var canPercent: Float?       // 0–100 百分数，编码步长 0.5%，缺测沿用 0 字节值
     public var wifiDB: Int?             // x/2 dB
     public var wifiMb: Int?
     public var pdpCurrents: [Double]?   // 16 端口电流（A）

@@ -2247,10 +2247,10 @@ final class DSModel {
 
     // MARK: 本机监控历史与 .dslog 采样（1Hz）
 
-    private func updateDSLogWriter() {
+    func updateDSLogWriter(in directory: URL? = nil) {
         if dslogEnabled {
             guard dslogWriter == nil else { return }
-            let dir = appSupport().subdirectory("Logs")
+            let dir = directory ?? appSupport().subdirectory("Logs")
             let formatter = DateFormatter()
             formatter.dateFormat = "yyyy_MM_dd HH_mm_ss"
             let base = formatter.string(from: Date())
@@ -2294,26 +2294,29 @@ final class DSModel {
     }
 
     /// 记录 0x0E CAN 总线利用率的 0–1 原始比例，统一换算为 0–100 百分数写入历史。
-    func recordCANSample(utilization: Float?, connected: Bool, at now: Date = Date()) {
+    @discardableResult
+    func recordCANSample(utilization: Float?, connected: Bool, at now: Date = Date()) -> RobotCANUtilization? {
         canHistory = MacHardwareMath.trimmed(canHistory, at: now, window: 3_600, timestamp: \.timestamp)
         guard connected, let ratio = utilization,
-              let reading = RobotCANUtilization(ratio: ratio) else { return }
+              let reading = RobotCANUtilization(ratio: ratio) else { return nil }
         canHistory.append(CANHistorySample(timestamp: now, utilization: reading.percent))
+        return reading
     }
 
-    private func appendDSLogEntry() {
+    func appendDSLogEntry() {
         // 读后台采样缓存（IOKit/mach 重采样已移出主线程）；日志写器仍在本主线程 tick 内
         if let sampled = macStatusSampler.latest, sampled.sampledAt != macStatus.sampledAt {
             macStatus = sampled
             recordMacStatusSample(sampled)
         }
-        recordCANSample(utilization: hasCANSample ? can.utilizationPercent : nil, connected: commConnected)
+        let reading = recordCANSample(utilization: hasCANSample ? can.utilizationPercent : nil, connected: commConnected)
+        let canPercent = reading.map { Float($0.percent) }
         applyLocalNetworkSummary(networkMonitor.summary)
-        appendWPILogSamples()
+        appendWPILogSamples(canUtilization: reading)
         sessionRecorder.noteSample(
             SessionSample(lossPercent: lossPercent, txCount: txCount, rxCount: rxCount, batteryVolts: batteryVolts,
                           rioCPUPercent: cpuCores.isEmpty ? nil : cpuCores.map { $0.reduce(0, +) }.max(),
-                          canUtilizationPercent: commConnected ? can.utilizationPercent : nil,
+                          canUtilizationPercent: canPercent,
                           macCPUPercent: macStatus.systemCPUPercent, macMemoryMB: macStatus.processMemoryMB,
                           robotWatchdogNotFed: watchdogNotFed, brownout: robotStatus.brownout,
                           radioReachable: radioReachable, hasRobotCode: robotTrace.hasRobotCode),
@@ -2330,7 +2333,7 @@ final class DSModel {
         entry.robotTeleop = robotTrace.teleopMode
         entry.robotAuton = robotTrace.autonomousMode
         entry.robotDisabled = robotTrace.disabled
-        entry.canPercent = can.utilizationPercent
+        entry.canPercent = canPercent
         w.append(entry)
     }
 
@@ -2351,12 +2354,13 @@ final class DSModel {
         )
     }
 
-    private func appendWPILogSamples() {
+    private func appendWPILogSamples(canUtilization: RobotCANUtilization?) {
         guard let w = wpilogWriter, let ids = wpilogIDs else { return }
         w.appendDouble(ids.battery, Double(batteryVolts))
         w.appendDouble(ids.loss, lossPercent)
         w.appendDouble(ids.cpu, Double(cpuCores.map { $0.reduce(0, +) }.max() ?? 0))
-        w.appendDouble(ids.can, Double(can.utilizationPercent))
+        // /DS/CAN Util 自首次发布就写 0–1 的 double。缺测时只跳过本字段。
+        if let canUtilization { w.appendDouble(ids.can, canUtilization.ratio) }
         w.appendBoolean(ids.enabled, enabled)
         w.appendString(ids.mode, mode.displayName)
         w.appendBoolean(ids.radio, radioReachable)

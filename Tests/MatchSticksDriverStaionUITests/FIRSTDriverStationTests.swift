@@ -55,7 +55,7 @@ func firstDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
               && FIRSTDSReadout.voltage(9.5, connected: true) == "  9.50V"
               && FIRSTDSReadout.voltage(.nan, connected: true) == " 0.00V",
           "voltage is six characters wide with two decimals and  0.00V without a robot")
-    check(FIRSTDSReadout.canLines(bus0: 37) == ["CAN: 0: 37   1: -   2: -", "      3: -   4: -"]
+    check(FIRSTDSReadout.canLines(bus0: RobotCANUtilization(percent: 37)) == ["CAN: 0: 37   1: -   2: -", "      3: -   4: -"]
               && FIRSTDSReadout.canLines(bus0: nil).first == "CAN: 0: -   1: -   2: -",
           "the Reporting page lists bus 0 utilization and dashes for the buses the NI protocol does not report")
     check(FIRSTDSReadout.dsLines(batteryPercent: 95, cpuPercent: 15.4, memoryUsedPercent: 70)
@@ -85,6 +85,8 @@ func firstDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     for name in ["Roboto-Regular", "Roboto-Medium", "Roboto-Bold", "RobotoMono-Regular"] {
         check(AppFonts.isAvailable(postScriptName: name), "bundled font \(name) is registered and resolvable")
     }
+
+    canConsumptionTests(check)
 
     // ===== ③ 整页 @2x 渲染，按官方 alpha-8 截图取色 =====
     // 官方截图的局面：没连机器人，No Radio Connection，0.00V，0:00，队伍 12363，Red 1。
