@@ -90,7 +90,7 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
            "errorMessages", "dsEvents"].allSatisfy(niSource.contains),
           "the FRC Driver Station reference exposes real Team/status lights/enabled time/PC metrics, Alliance and messages")
     check(["batteryHistory", "Canvas", "model.mode", "model.alliance", "model.teamNumber",
-           "commState", "model.joystickSlots", "errorMessages", "stdoutLines", "can.utilizationPercent",
+           "commState", "model.joystickSlots", "errorMessages", "stdoutLines", "RobotCANTelemetry(model).utilization",
            "versionEntries", "macCPUHistory"].allSatisfy(firstImplementation.contains),
           "the FIRST Driver Station reference exposes real mode, Alliance, Team/IP, link lights, chart and report data")
 

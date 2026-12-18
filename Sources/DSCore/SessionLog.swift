@@ -90,6 +90,7 @@ public struct SessionSample: Sendable, Equatable {
     public var rxCount: UInt64
     public var batteryVolts: Float
     public var rioCPUPercent: Float?
+    /// 0–100 百分数。缺测写 null，真实零值写 0。
     public var canUtilizationPercent: Float?
     public var macCPUPercent: Double?
     public var macMemoryMB: Double?

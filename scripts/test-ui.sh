@@ -166,6 +166,7 @@ swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
   Sources/MatchSticksDriverStaion/WindowScreenPolicy.swift \
   Tests/MatchSticksDriverStaionUITests/MiniDriverStationTests.swift \
   Tests/MatchSticksDriverStaionUITests/FIRSTDriverStationTests.swift \
+  Tests/MatchSticksDriverStaionUITests/CANConsumptionTests.swift \
   Tests/MatchSticksDriverStaionUITests/LocalNetworkDiscoveryTests.swift \
   Tests/MatchSticksDriverStaionUITests/GlobalSafetyShortcutTests.swift \
   Tests/MatchSticksDriverStaionUITests/E2EProbeIsolationTests.swift \
