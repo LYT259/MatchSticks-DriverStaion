@@ -24,6 +24,20 @@ struct UIStateTests {
             print("UIStateTests: 测试必须静音；请设置 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1")
             exit(2)
         }
+        if CommandLine.arguments.contains("--ai-snapshots") {
+            let args = CommandLine.arguments
+            guard args.count == 3, args[1] == "--ai-snapshots", !args[2].hasPrefix("--"),
+                  !args[2].isEmpty else {
+                print("用法：--ai-snapshots <空输出目录>")
+                exit(2)
+            }
+            let directory = URL(fileURLWithPath: args[2], isDirectory: true)
+            let result = renderAIPhase3VisualSnapshots(into: directory)
+            print("AI Phase 3 snapshots: \(result.written)/\(AISnapshotResult.requiredCount) written, \(result.failed.count) failed → \(directory.path)")
+            for failure in result.failed { print("FAIL: \(failure)") }
+            exit(result.complete ? 0 : 1)
+        }
+
         var checks = 0
         var failures: [String] = []
         func check(_ condition: @autoclosure () -> Bool, _ name: String) {
@@ -59,16 +73,9 @@ struct UIStateTests {
             exit(failures.isEmpty ? 0 : 1)
         }
 
-        if let index = CommandLine.arguments.firstIndex(of: "--ai-snapshots"), index + 1 < CommandLine.arguments.count {
-            let directory = URL(fileURLWithPath: CommandLine.arguments[index + 1])
-            let result = renderAIPhase3VisualSnapshots(into: directory)
-            print("AI Phase 3 snapshots: \(result.written) written, \(result.failed.count) failed → \(directory.path)")
-            for failure in result.failed { print("FAIL: \(failure)") }
-            exit(result.failed.isEmpty ? 0 : 1)
-        }
-
         if CommandLine.arguments.contains("--ai-only") {
             aiControlPhase3Tests(check)
+            failures += TestSettingsSuite.deleteAll().map { "测试设置未释放：\($0)" }
             print("AI Phase 3 desktop control: \(checks) checks, \(failures.count) failures")
             for failure in failures { print("FAIL: \(failure)") }
             exit(failures.isEmpty ? 0 : 1)

@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 import DSCore
 
@@ -254,6 +255,7 @@ func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     aiIssue316ModeSwitchAtomicityTests(check)
     aiCLIInstallAndHealthTests(check)
     aiBilingualAndOffscreenViewTests(check)
+    aiSnapshotIntegrityTests(check)
 }
 
 // MARK: 1. 默认状态与重启不恢复旧授权
@@ -1667,194 +1669,492 @@ private func aiBilingualAndOffscreenViewTests(_ check: @MainActor (@autoclosure 
     }
 }
 
-/// 真实 2x 离屏渲染 AI 页面关键状态截图（供界面视觉验收核对浅色/深色/小窗口/英文/审批/监控卡片）。
-@MainActor
-func renderAIPhase3VisualSnapshots(into directory: URL) -> (written: Int, failed: [String]) {
-    _ = NSApplication.shared
-    setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", "1", 1)
-    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    var written = 0
-    var failed: [String] = []
-    let previousLang = LanguageManager.shared.mode
-    defer { LanguageManager.shared.setMode(previousLang) }
+// MARK: - #321 真实 2x 离屏截图
 
-    func capture(_ name: String, model: DSModel, size: CGSize, scheme: ColorScheme, lang: LanguageMode,
-                 page: RootView.Page = .ai, directAIContent: Bool = false) {
-        model.beatHeartbeatForAITest()
-        LanguageManager.shared.setMode(lang)
-        let rootContent: AnyView = directAIContent
-            ? AnyView(
-                AIControlView(model: model, openPermissions: {})
-                    .background(DSTheme.canvas)
-                    .environment(\.colorScheme, scheme)
-            )
-            : AnyView(
-                RootView(model: model, updates: UpdateCenter(), windowFlow: DriverStationWindowFlow(), initialPage: page)
-                    .environment(\.colorScheme, scheme)
-            )
-        let hosting = NSHostingView(rootView: rootContent)
-        hosting.frame = NSRect(origin: .zero, size: size)
-        let window = NSWindow(contentRect: hosting.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+private struct AISnapshotError: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
+}
+
+private struct AISnapshot {
+    enum Group: CaseIterable { case off, active, approval }
+    let name: String
+    let group: Group
+    let size: CGSize
+    let scheme: ColorScheme
+    let language: LanguageMode
+    let page: RootView.Page
+    let fullPage: Bool
+    var file: String { "\(name)@2x.png" }
+
+    init(_ name: String, _ group: Group, _ width: CGFloat, _ height: CGFloat,
+         _ scheme: ColorScheme, _ language: LanguageMode, page: RootView.Page = .ai, fullPage: Bool = false) {
+        self.name = name
+        self.group = group
+        size = CGSize(width: width, height: height)
+        self.scheme = scheme
+        self.language = language
+        self.page = page
+        self.fullPage = fullPage
+    }
+
+    static let expected: [AISnapshot] = [
+        .init("ai-off-light-zh", .off, 1120, 820, .light, .chinese),
+        .init("ai-off-dark-zh", .off, 1120, 820, .dark, .chinese),
+        .init("ai-active-full-light-zh", .active, 920, 3350, .light, .chinese, fullPage: true),
+        .init("ai-active-full-dark-zh", .active, 920, 3350, .dark, .chinese, fullPage: true),
+        .init("ai-active-small-en", .active, 1040, 740, .light, .english),
+        .init("drive-badge-active-light-zh", .active, 1100, 720, .light, .chinese, page: .operation),
+        .init("ai-approval-light-zh", .approval, 1120, 960, .light, .chinese),
+        .init("ai-approval-dark-en", .approval, 1040, 740, .dark, .english)
+    ]
+
+    func validate(_ data: Data) throws {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) as String? == "public.png",
+              CGImageSourceGetCount(source) == 1,
+              let image = CGImageSourceCreateImageAtIndex(source, 0,
+                  [kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
+            throw AISnapshotError("PNG 损坏或无法解码")
+        }
+        guard image.width == Int(size.width * 2), image.height == Int(size.height * 2) else {
+            throw AISnapshotError("PNG 尺寸错误：\(image.width)×\(image.height)，预期 \(Int(size.width * 2))×\(Int(size.height * 2))")
+        }
+    }
+
+    @MainActor
+    func render(_ model: DSModel) throws -> NSBitmapImageRep {
+        LanguageManager.shared.setMode(language)
+        if language == .english && (tr("AI 控制与权限") != "AI Control & Permissions"
+            || tr("人工审批队列") != "Human Approval Queue") {
+            throw AISnapshotError("DSCore 英文资源未加载")
+        }
+        let content = fullPage
+            ? AnyView(AIControlView(model: model, openPermissions: {}).background(DSTheme.canvas))
+            : AnyView(RootView(model: model, updates: UpdateCenter(), windowFlow: DriverStationWindowFlow(), initialPage: page))
+        let hosting = NSHostingView(rootView: content.environment(\.colorScheme, scheme))
+        hosting.sizingOptions = []
+        let rect = NSRect(origin: NSPoint(x: -20000, y: -20000), size: size)
+        let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer {
+            window.contentView = nil
+            window.close()
+        }
         window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        model.beatHeartbeatForAITest()
         window.contentView = hosting
+        model.beatHeartbeatForAITest()
         window.layoutIfNeeded()
         hosting.layoutSubtreeIfNeeded()
         model.beatHeartbeatForAITest()
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         hosting.layoutSubtreeIfNeeded()
-        model.beatHeartbeatForAITest()
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: Int(size.width * 2),
-            pixelsHigh: Int(size.height * 2),
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
-        ), let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
-            failed.append("\(name): bitmap failed")
-            window.close()
-            return
+        if group == .approval {
+            func findScrollView(_ view: NSView) -> NSScrollView? {
+                if let scroll = view as? NSScrollView, scroll.contentSize.width > size.width / 2 { return scroll }
+                for child in view.subviews {
+                    if let scroll = findScrollView(child) { return scroll }
+                }
+                return nil
+            }
+            guard let scroll = findScrollView(hosting), let document = scroll.documentView else {
+                throw AISnapshotError("未找到审批队列滚动区域")
+            }
+            // 两种视口均保留全局徽章，让审批卡及批准、拒绝和切断按钮完整落在滚动区内。
+            document.scroll(NSPoint(x: 0, y: 460))
+            hosting.layoutSubtreeIfNeeded()
+        }
+        guard !window.isVisible, hosting.bounds.size == size else {
+            throw AISnapshotError("窗口未保持离屏或布局尺寸不符：\(hosting.bounds)")
+        }
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil,
+            pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let ctx = NSGraphicsContext(bitmapImageRep: rep) else {
+            throw AISnapshotError("创建位图失败")
         }
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = ctx
         ctx.cgContext.scaleBy(x: 2, y: 2)
-        hosting.displayIgnoringOpacity(hosting.bounds, in: ctx)
-        NSGraphicsContext.restoreGraphicsState()
-        model.beatHeartbeatForAITest()
-        if let png = rep.representation(using: .png, properties: [:]) {
-            do {
-                try png.write(to: directory.appendingPathComponent("\(name)@2x.png"))
-                written += 1
-            } catch {
-                failed.append("\(name): \(error.localizedDescription)")
+        // 大图整张绘制会阻塞主线程超过看门狗预算。按条带绘制同一帧，只有主线程取得进展才更新心跳。
+        for y in stride(from: CGFloat.zero, to: size.height, by: 100) {
+            model.beatHeartbeatForAITest()
+            let strip = NSRect(x: 0, y: y, width: size.width, height: min(100, size.height - y))
+            ctx.cgContext.saveGState()
+            if hosting.isFlipped {
+                ctx.cgContext.translateBy(x: 0, y: size.height - strip.maxY - strip.minY)
             }
-        } else {
-            failed.append("\(name): png failed")
+            ctx.cgContext.clip(to: strip)
+            hosting.displayIgnoringOpacity(strip, in: ctx)
+            ctx.cgContext.restoreGState()
         }
-        model.beatHeartbeatForAITest()
-        window.contentView = nil
-        window.close()
+        NSGraphicsContext.restoreGraphicsState()
+        return rep
+    }
+}
+
+struct AISnapshotResult {
+    var written = 0
+    var failed: [String] = []
+    static let requiredCount = 8
+    var complete: Bool { written == Self.requiredCount && failed.isEmpty }
+}
+
+// 只认本轮排他写出的字节。最后统一从磁盘回读，避免计数掩盖丢图、旧图或文件被替换。
+private struct AISnapshotOutput {
+    let directory: URL
+    private var generated: [String: Data] = [:]
+
+    init(_ directory: URL) throws {
+        self.directory = directory
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let existing = try fm.contentsOfDirectory(atPath: directory.path)
+        guard existing.isEmpty else { throw AISnapshotError("输出目录非空，请使用新目录；已保留原文件") }
     }
 
-    guard let dir = makeShortTempDir("msai-snap") else {
-        return (0, ["temp dir creation failed"])
+    mutating func write(_ png: Data, for scene: AISnapshot) throws {
+        try png.write(to: directory.appendingPathComponent(scene.file), options: .withoutOverwriting)
+        generated[scene.file] = png
+    }
+
+    func verify(_ scenes: [AISnapshot], failures: [String: String]) -> AISnapshotResult {
+        var result = AISnapshotResult()
+        var decoded = Set<String>()
+        for scene in scenes {
+            do {
+                if let reason = failures[scene.name] { throw AISnapshotError(reason) }
+                guard let original = generated[scene.file] else { throw AISnapshotError("本轮未写入") }
+                let file = directory.appendingPathComponent(scene.file)
+                guard FileManager.default.fileExists(atPath: file.path) else { throw AISnapshotError("文件缺失") }
+                let type = try FileManager.default.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType
+                guard type == .typeRegular else { throw AISnapshotError("不是普通文件") }
+                let data = try Data(contentsOf: file)
+                guard data == original else { throw AISnapshotError("文件与本轮输出不符") }
+                try scene.validate(data)
+                decoded.insert(scene.file)
+            } catch {
+                result.failed.append("\(scene.file): \(error)")
+            }
+        }
+        do {
+            let names = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
+            result.written = decoded.intersection(names).count
+            for missing in decoded.subtracting(names).sorted() {
+                result.failed.append("\(missing): 核对期间文件丢失")
+            }
+            let extra = names.subtracting(scenes.map(\.file))
+            if !extra.isEmpty { result.failed.append("出现计划外文件：\(extra.sorted())") }
+        } catch { result.failed.append("核对输出目录失败：\(error)") }
+        return result
+    }
+}
+
+private final class AISnapshotApproval: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reply: Result<AIJSON, Error>?
+    var result: Result<AIJSON, Error>? { lock.withLock { reply } }
+
+    init(_ ipc: AIIPCClient) {
+        DispatchQueue.global().async {
+            let value = Result { try ipc.call("enable", params: ["duration": 5]) }
+            self.lock.withLock { self.reply = value }
+        }
+    }
+}
+
+@MainActor
+private final class AISnapshotRun {
+    private var failures: [String: String] = [:]
+    private var cleanupErrors: [String] = []
+    private var output: AISnapshotOutput
+
+    init(directory: URL) throws { output = try AISnapshotOutput(directory) }
+
+    func run() -> AISnapshotResult {
+        for group in AISnapshot.Group.allCases {
+            let scenes = AISnapshot.expected.filter { $0.group == group }
+            do {
+                // 先结束控制与 IPC，再编码大图。渲染期间只有主线程更新心跳。
+                let frames = try collect(group, scenes: scenes)
+                for (scene, rep) in frames {
+                    do {
+                        guard let png = rep.representation(using: .png, properties: [:]) else {
+                            throw AISnapshotError("PNG 编码失败")
+                        }
+                        try output.write(png, for: scene)
+                    } catch { failures[scene.name] = "写图失败：\(error)" }
+                }
+            } catch {
+                for scene in scenes where failures[scene.name] == nil { failures[scene.name] = "\(error)" }
+            }
+        }
+        cleanupErrors += TestSettingsSuite.deleteAll().map { "测试设置未释放：\($0)" }
+        var result = output.verify(AISnapshot.expected, failures: failures)
+        result.failed += cleanupErrors
+        return result
+    }
+
+    private func collect(_ group: AISnapshot.Group, scenes: [AISnapshot]) throws -> [(AISnapshot, NSBitmapImageRep)] {
+        guard let dir = makeShortTempDir("msai-snap") else { throw AISnapshotError("创建夹具目录失败") }
+        defer {
+            do { try FileManager.default.removeItem(at: dir) }
+            catch { cleanupErrors.append("\(group) 清理夹具目录失败：\(error)") }
+        }
+        let robot = AISimRobot()
+        do { try robot.start() }
+        catch { throw AISnapshotError("模拟器启动失败：\(error)") }
+        defer {
+            robot.stop()
+            if robot.isRunning || robot.isEnabledNow { cleanupErrors.append("\(group) 模拟器未停止") }
+        }
+        guard let endpoint = robot.endpoint else { throw AISnapshotError("模拟器未提供回环端点") }
+        let client = DSClient()
+        client.updateConfig {
+            $0.controlPort = endpoint.controlPort
+            $0.responsePort = 0
+            $0.tcpPort = 0
+        }
+        let cli = group == .active ? try makeCLI(in: dir) : nil
+        let model = makeTestAIModel(dir: dir, client: client, ntPort: endpoint.ntPort, cli: cli)
+        let icons = Bundle.module.bundleURL.appendingPathComponent("Contents/Resources/AppIcons")
+        model.appIconCenter.artworkLoader = { NSImage(contentsOf: icons.appendingPathComponent("\($0).png")) }
+        model.appIconCenter.applier = { _ in }
+        model.appIconCenter.reapply()
+        model.aiLifecycleMonitorOverrideForTest = true
+        model.manualIP = "127.0.0.1"
+        model.protocolKind = .ni
+        let socket = dir.appendingPathComponent("ai-cli.sock")
+        var options = AIIPCClient.Options()
+        options.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+        let ipc = AIIPCClient(endpoint: AILocalEndpoint(address: socket.path), options: options)
+        var approval: AISnapshotApproval?
+
+        func disabled() -> Bool {
+            !model.enabled && !model.latestPublishedSnapshotEnabled && !model.robotStatus.enabled
+                && !robot.isEnabledNow && model.aiState.owner == nil && model.aiState.activeLease == nil
+                && model.aiState.virtualInputNeutral
+        }
+        func idle() -> Bool {
+            disabled() && !model.aiControlLocked && !model.aiEngaged && model.aiState.pendingApprovals.isEmpty
+                && !model.practiceActive && !model.timeoutActive && model.aiState.arbitration != .physical
+        }
+        func ready() -> Bool {
+            let safety = model.aiState.safety
+            return model.commConnected && model.robotTrace.hasRobotCode && safety.connected && safety.loopback
+                && safety.watchdogHealthy && safety.monitored && safety.globalStopReady && !safety.estop && !safety.remoteEstop
+        }
+        model.startClientForAITest()
+        defer {
+            // 异常时先切断控制并唤醒等待审批的 IPC，再关客户端、回环和模拟器。
+            if model.aiState.configuredLevel != .off || model.aiState.listening || model.aiEngaged {
+                if !model.cutOffAI() { cleanupErrors.append("\(group) 切断 AI 失败：\(model.aiLastError ?? "未知")") }
+            }
+            ipc.close()
+            if !pumpMainRunLoop(model, until: {
+                idle() && !model.aiState.listening && model.aiState.sessions.isEmpty
+                    && (approval == nil || approval?.result != nil) && !FileManager.default.fileExists(atPath: socket.path)
+            }) { cleanupErrors.append("\(group) 失能、撤租、审批或 IPC 清理超时") }
+            model.stopClientForAITest()
+            client.eventHandler = { _ in }
+            client.desktopFrameSent = nil
+            client.snapshotProvider = { .init() }
+            if client.localUDPPortForTest != nil { cleanupErrors.append("\(group) UDP 端口未释放") }
+        }
+        guard pumpMainRunLoop(model, until: { ready() && idle() }) else {
+            throw AISnapshotError("等待回环连接、机器人代码、安全门就绪与失能超时：\(model.aiState.safety)")
+        }
+
+        let level: AIPermissionLevel
+        switch group {
+        case .off:
+            level = .off
+        case .active:
+            level = .simOnly
+            var policy = AIPolicy.preset(level)
+            policy.guardrails.maxStickMagnitude = 0.25
+            policy.guardrails.leaseIntervalSeconds = 5
+            policy.guardrails.requirePerEnableApproval = false
+            try connect(model, ipc, policy: policy)
+            try startControl(model, ipc)
+        case .approval:
+            level = .askBeforeAct
+            try connect(model, ipc, policy: .preset(level))
+            approval = AISnapshotApproval(ipc)
+        }
+
+        func matches() -> Bool {
+            let state = model.aiState
+            guard ready(), state.configuredLevel == level, state.effectiveLevel == level else { return false }
+            if group == .off { return idle() && !state.listening && state.sessions.isEmpty }
+            guard state.listening, state.sessions.count == 1 else { return false }
+            if group == .approval {
+                return disabled() && state.pendingApprovals.count == 1 && state.pendingApprovals.first?.method == "enable"
+                    && model.aiBadge.pendingCount == 1 && approval?.result == nil
+            }
+            return model.enabled && model.latestPublishedSnapshotEnabled && model.robotStatus.enabled && robot.isEnabledNow
+                && state.owner != nil && state.activeLease != nil && state.inputHistory.last?.sent != nil
+                && state.ntWrites.count == 2 && model.aiBadge.prominent && model.aiBadge.tone == .warning
+        }
+        guard pumpMainRunLoop(model, until: { matches() || approval?.result != nil }), matches() else {
+            if let result = approval?.result { throw AISnapshotError("审批请求提前结束：\(result)") }
+            throw AISnapshotError("等待 \(level) \(group == .approval ? "待审批队列" : "控制状态同步")超时：\(model.aiState.safety)")
+        }
+        print("[AI 截图] \(group) 就绪，UDP \(endpoint.controlPort) / \(client.localUDPPortForTest ?? 0)，NT4 \(endpoint.ntPort)，待审批 \(model.aiState.pendingApprovals.count)")
+        var frames: [(AISnapshot, NSBitmapImageRep)] = []
+        for scene in scenes {
+            do {
+                model.beatHeartbeatForAITest()
+                model.refreshAIState()
+                guard matches() else { throw AISnapshotError("渲染前 \(level) 状态不符") }
+                if group == .active, let lease = model.aiState.activeLease {
+                    let reply = try callIPC(ipc, model: model, method: "lease.renew", params: ["leaseId": .int(lease.id)])
+                    guard reply["status"]["lease"]["id"].intValue == lease.id else {
+                        throw AISnapshotError("活动租约续租失败")
+                    }
+                }
+                let frame = try scene.render(model)
+                model.beatHeartbeatForAITest()
+                model.refreshAIState()
+                guard matches() else { throw AISnapshotError("渲染期间 \(level) 状态失效：\(model.aiState.lastStop ?? "未知")") }
+                frames.append((scene, frame))
+            } catch { failures[scene.name] = "\(error)" }
+        }
+        if group == .active {
+            // 宿主已撤租、主线程尚未收到通知时，不能把上一拍 enabled 又发布回去。
+            let reply = try ipc.call("disable")
+            model.syncStateFromAIHost()
+            guard reply["disabled"] == true, pumpMainRunLoop(model, until: { ready() && idle() }) else {
+                throw AISnapshotError("失能、租约释放或机器人状态同步失败")
+            }
+        } else if let approval {
+            guard let id = model.aiState.pendingApprovals.first?.id, model.decideAIApproval(id: id, approve: false),
+                  pumpMainRunLoop(model, until: { approval.result != nil && idle() }),
+                  case .failure(AIIPCClient.Failure.host(let denial))? = approval.result,
+                  denial.code == .rejectedByApproval else {
+                throw AISnapshotError("拒绝待审批请求或等待 IPC 拒绝回包失败")
+            }
+        }
+        return frames
+    }
+
+    private func connect(_ model: DSModel, _ ipc: AIIPCClient, policy: AIPolicy) throws {
+        guard model.applyAIPolicy(policy) else {
+            throw AISnapshotError("应用 \(policy.level) 策略失败：\(model.aiLastError ?? "未知")")
+        }
+        guard pumpMainRunLoop(model, until: {
+            model.aiState.policy == policy && model.aiState.effectiveLevel == policy.level
+        }) else { throw AISnapshotError("等待 \(policy.level) 策略生效超时") }
+        guard model.startAIListening() else { throw AISnapshotError("IPC 监听失败：\(model.aiLastError ?? "未知")") }
+        do { try ipc.connect() } catch { throw AISnapshotError("IPC 连接失败：\(error)") }
+        guard pumpMainRunLoop(model, until: { model.aiState.listening && model.aiState.sessions.count == 1 }) else {
+            throw AISnapshotError("等待 IPC 会话同步超时")
+        }
+    }
+
+    private func startControl(_ model: DSModel, _ ipc: AIIPCClient) throws {
+        guard model.runAICLIAction(.install) else { throw AISnapshotError("安装临时 CLI 失败：\(model.aiLastError ?? "未知")") }
+        func request(_ method: String, _ params: AIJSON) throws {
+            do { _ = try callIPC(ipc, model: model, method: method, params: params) }
+            catch { throw AISnapshotError("IPC \(method) 失败：\(error)") }
+        }
+        for value: AIJSON in [1, 2.5] {
+            try request("nt.set", ["topic": "/Tuning/kP", "type": "double", "value": value])
+        }
+        try request("enable", ["duration": 15])
+        try request("input.set", ["axes": [0.9, -0.8], "buttons": 5, "povs": [90]])
+        model.loadAIAuditPage(before: nil, limit: 20)
+        guard !model.aiAuditPage.records.isEmpty, model.runAICLIAction(.health), model.aiCLIHealth?.healthy == true else {
+            throw AISnapshotError("审计记录或 CLI 诊断未就绪：\(model.aiLastError ?? model.aiCLIHealth?.pathIssueReason ?? "未知")")
+        }
+    }
+
+    private func makeCLI(in dir: URL) throws -> AICLIPath {
+        let home = dir.appendingPathComponent("home", isDirectory: true)
+        let binary = home.appendingPathComponent("MatchSticksDriverStaionCLI")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: binary)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+        return AICLIPath(home: home, executable: binary, searchPath: home.appendingPathComponent(".local/bin").path)
+    }
+}
+
+/// 仅从独立的截图进程入口调用。在任何模型、日志或本地化表初始化前设置隔离环境。
+@MainActor
+func renderAIPhase3VisualSnapshots(into directory: URL) -> AISnapshotResult {
+    guard let root = makeShortTempDir("msai-snap-run") else {
+        return AISnapshotResult(failed: AISnapshot.expected.map { "\($0.file): 无法创建截图测试数据目录" })
+    }
+    var result = AISnapshotResult()
+    do {
+        let suite = TestSettingsSuite.register("org.ghfrc.driverstation.test.ai.snapshots")
+        let bundle = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+            .appendingPathComponent("uitest/DSCoreResources/MatchSticksDriverStaion_DSCore.bundle")
+        guard setenv(AppSupportDirectory.overrideEnvironmentKey, root.path, 1) == 0,
+              setenv("MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE", suite, 1) == 0,
+              setenv("MATCHSTICKS_DRIVER_STAION_LOG_FILE", root.appendingPathComponent("snapshot.log").path, 1) == 0,
+              setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", "1", 1) == 0,
+              setenv("DSCORE_RESOURCE_BUNDLE", bundle.path, 0) == 0 else {
+            throw AISnapshotError("设置截图测试环境失败")
+        }
+        guard AppSupportDirectory.applicationSupportBaseURL().standardizedFileURL.path == root.standardizedFileURL.path else {
+            throw AISnapshotError("Application Support 隔离失败")
+        }
+        let run = try AISnapshotRun(directory: directory)
+        _ = NSApplication.shared
+        let previousLang = LanguageManager.shared.mode
+        defer { LanguageManager.shared.setMode(previousLang) }
+        result = run.run()
+    } catch {
+        result.failed = AISnapshot.expected.map { "\($0.file): \(error)" }
+        result.failed += TestSettingsSuite.deleteAll().map { "测试设置未释放：\($0)" }
+    }
+    do { try FileManager.default.removeItem(at: root) }
+    catch { result.failed.append("清理截图测试目录失败：\(error)") }
+    return result
+}
+
+// 用小位图走与命令行相同的写入、回读与退出判据，负对照不需要启动第二套模拟器。
+@MainActor
+private func aiSnapshotIntegrityTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let scenes = AISnapshot.expected
+    check(scenes.count == 8 && Set(scenes.map(\.file)).count == 8, "AI 截图清单包含 8 个独立目标")
+    check(!AISnapshotResult(written: 6).complete, "AI 截图即使未记录异常也不能以 6 张通过")
+    guard let dir = makeShortTempDir("msai-integrity") else {
+        check(false, "创建 AI 截图负对照目录")
+        return
     }
     defer { try? FileManager.default.removeItem(at: dir) }
-
-    // 1) 默认 Off 态（浅色 + 深色）
-    let offModel = makeTestAIModel(dir: dir)
-    offModel.aiLifecycleMonitorOverrideForTest = true
-    offModel.manualIP = "127.0.0.1"
-    offModel.commState = .connected(host: "127.0.0.1")
-    offModel.robotTrace.hasRobotCode = true
-    offModel.refreshAIState()
-    capture("ai-off-light-zh", model: offModel, size: CGSize(width: 1120, height: 820), scheme: .light, lang: .chinese)
-    capture("ai-off-dark-zh", model: offModel, size: CGSize(width: 1120, height: 820), scheme: .dark, lang: .chinese)
-
-    // 2) 真实回环活跃控制态（带虚拟输入三列对照、NT4 前后值、审计日志与 CLI 诊断）+ 驾驶页全局徽章
-    let robot = AISimRobot()
-    if (try? robot.start()) != nil, let endpoint = robot.endpoint {
-        defer { robot.stop() }
-        let client = DSClient()
-        client.updateConfig { c in
-            c.controlPort = endpoint.controlPort
-            c.responsePort = 0
-            c.tcpPort = 0
-        }
-        let home = dir.appendingPathComponent("home", isDirectory: true)
-        let cliBin = home.appendingPathComponent("MatchSticksDriverStaionCLI")
-        let binDir = home.appendingPathComponent(".local/bin", isDirectory: true)
-        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true,
-                                                 attributes: [.posixPermissions: 0o700])
-        try? Data("#!/bin/sh\nexit 0\n".utf8).write(to: cliBin)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cliBin.path)
-        let cli = AICLIPath(home: home, executable: cliBin, searchPath: binDir.path)
-
-        let activeModel = makeTestAIModel(dir: dir, client: client, ntPort: endpoint.ntPort, cli: cli)
-        activeModel.aiLifecycleMonitorOverrideForTest = true
-        activeModel.manualIP = "127.0.0.1"
-        activeModel.protocolKind = .ni
-        activeModel.startClientForAITest()
-        defer { activeModel.stopClientForAITest() }
-        if pumpMainRunLoop(activeModel, timeout: 3.0, until: { activeModel.commConnected && activeModel.robotTrace.hasRobotCode }) {
-            var policy = AIPolicy.preset(.simOnly)
-            policy.guardrails.maxStickMagnitude = 0.25
-            policy.guardrails.leaseIntervalSeconds = 5.0
-            policy.guardrails.requirePerEnableApproval = false
-            policy.guardrails.allowVirtualInput = true
-            policy.guardrails.allowNT4Write = true
-            if activeModel.applyAIPolicy(policy), activeModel.startAIListening() {
-                _ = activeModel.runAICLIAction(.install)
-                var opts = AIIPCClient.Options()
-                opts.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
-                let ipc = AIIPCClient(
-                    endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path),
-                    options: opts
-                )
-                if (try? ipc.connect()) != nil {
-                    defer { ipc.close() }
-                    _ = try? callIPC(ipc, model: activeModel, method: "nt.set", params: ["topic": "/Tuning/kP", "type": "double", "value": 1])
-                    _ = try? callIPC(ipc, model: activeModel, method: "nt.set", params: ["topic": "/Tuning/kP", "type": "double", "value": 2.5])
-                    _ = try? callIPC(ipc, model: activeModel, method: "enable", params: ["duration": 15])
-                    _ = try? callIPC(ipc, model: activeModel, method: "input.set", params: ["axes": [0.9, -0.8], "buttons": 5, "povs": [90]])
-                    _ = pumpMainRunLoop(activeModel, timeout: 2.0, until: {
-                        activeModel.enabled && activeModel.aiState.inputHistory.last?.sent != nil
-                    })
-                    activeModel.loadAIAuditPage(before: nil, limit: 20)
-                    _ = activeModel.runAICLIAction(.health)
-                    // 后台保活心跳，防止离屏 PNG 编码耗时触发看门狗影响正常活跃态截图
-                    let beatTimer = DispatchSource.makeTimerSource(queue: .global(qos: .userInteractive))
-                    beatTimer.schedule(deadline: .now(), repeating: .milliseconds(40))
-                    beatTimer.setEventHandler { activeModel.beatHeartbeatForAITest() }
-                    beatTimer.resume()
-                    defer { beatTimer.cancel() }
-
-                    capture("ai-active-full-light-zh", model: activeModel, size: CGSize(width: 920, height: 3350), scheme: .light, lang: .chinese, directAIContent: true)
-                    capture("ai-active-full-dark-zh", model: activeModel, size: CGSize(width: 920, height: 3350), scheme: .dark, lang: .chinese, directAIContent: true)
-                    capture("ai-active-small-en", model: activeModel, size: CGSize(width: 1040, height: 740), scheme: .light, lang: .english)
-                    capture("drive-badge-active-light-zh", model: activeModel, size: CGSize(width: 1100, height: 720), scheme: .light, lang: .chinese, page: .operation)
-                    _ = try? callIPC(ipc, model: activeModel, method: "disable")
-                    _ = pumpMainRunLoop(activeModel, timeout: 1.5, until: { !activeModel.enabled && !robot.isEnabledNow && !activeModel.robotStatus.enabled })
-                }
-            }
-            // 3) Ask-Before-Act 待审批卡片实拍
-            var askPolicy = AIPolicy.preset(.askBeforeAct)
-            askPolicy.guardrails.allowVirtualInput = true
-            askPolicy.guardrails.allowNT4Write = true
-            askPolicy.guardrails.maxEnableDurationSeconds = 30
-            if activeModel.applyAIPolicy(askPolicy) {
-                var opts = AIIPCClient.Options()
-                opts.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
-                let ipc = AIIPCClient(
-                    endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path),
-                    options: opts
-                )
-                if (try? ipc.connect()) != nil {
-                    defer { ipc.close() }
-                    let beatTimer = DispatchSource.makeTimerSource(queue: .global(qos: .userInteractive))
-                    beatTimer.schedule(deadline: .now(), repeating: .milliseconds(40))
-                    beatTimer.setEventHandler { activeModel.beatHeartbeatForAITest() }
-                    beatTimer.resume()
-                    defer { beatTimer.cancel() }
-
-                    let done = DispatchSemaphore(value: 0)
-                    DispatchQueue.global().async {
-                        _ = try? ipc.call("enable", params: ["duration": 5])
-                        done.signal()
-                    }
-                    if pumpMainRunLoop(activeModel, timeout: 2.0, until: { !activeModel.aiState.pendingApprovals.isEmpty }) {
-                        capture("ai-approval-light-zh", model: activeModel, size: CGSize(width: 1120, height: 960), scheme: .light, lang: .chinese)
-                        capture("ai-approval-dark-en", model: activeModel, size: CGSize(width: 1040, height: 740), scheme: .dark, lang: .english)
-                    }
-                    _ = activeModel.cutOffAI()
-                    _ = done.wait(timeout: .now() + 2.0)
-                }
-            }
-        }
+    guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4,
+              bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+              colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+          let png = bitmap.representation(using: .png, properties: [:]) else {
+        check(false, "AI 截图负对照初始化")
+        return
     }
-    return (written, failed)
+    do {
+        let small = AISnapshot("probe", .off, 2, 2, .light, .chinese)
+        var output = try AISnapshotOutput(dir)
+        let denied = output.verify(scenes, failures: ["ai-approval-dark-en": "策略拒绝"])
+        check(!denied.complete && denied.failed.contains(where: { $0.contains("ai-approval-dark-en") && $0.contains("策略拒绝") }),
+              "AI 截图报告审批前置条件失败及受影响场景")
+        let file = dir.appendingPathComponent(small.file)
+        try png.write(to: file)
+        check((try? AISnapshotOutput(dir)) == nil && output.verify([small], failures: [:]).written == 0,
+              "AI 截图拒绝旧目录和未由本轮写出的有效 PNG")
+        try FileManager.default.removeItem(at: file)
+        try output.write(png, for: small)
+        check(output.verify([small], failures: [:]).written == 1, "AI 截图回读本轮写出的正确尺寸 PNG")
+        check((try? small.validate(Data("bad png".utf8))) == nil && (try? scenes.first?.validate(png)) == nil,
+              "AI 截图拒绝损坏文件和错误尺寸")
+        try Data("replaced".utf8).write(to: file)
+        check(output.verify([small], failures: [:]).written == 0, "AI 截图拒绝被替换的文件")
+        try FileManager.default.removeItem(at: file)
+        let missing = output.verify([small], failures: [:])
+        check(!missing.complete && missing.written == 0 && missing.failed.first?.contains(small.file) == true,
+              "AI 截图写完丢失时列出缺图并失败")
+    } catch { check(false, "AI 截图负对照异常：\(error)") }
 }
