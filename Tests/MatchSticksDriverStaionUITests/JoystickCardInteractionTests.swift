@@ -101,7 +101,7 @@ func joystickCardInteractionTests(_ check: (@autoclosure () -> Bool, String) -> 
           "single PS4 is available for the hosted interaction test")
 
     let host = NSHostingView(rootView: USBDevicesView(model: model))
-    let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 1_000, height: 360),
+    let window = UITestHostWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 1_000, height: 360),
                           styleMask: [.titled], backing: .buffered, defer: false)
     window.contentView = host
     window.isReleasedWhenClosed = false

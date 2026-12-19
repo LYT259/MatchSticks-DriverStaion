@@ -130,3 +130,39 @@ func windowScreenPolicyTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
           "Mini 贴底优先同一块目标屏（内建屏，或合盖时的主显示器）")
     window.close()
 }
+
+/// 带标题栏的测试宿主即使指定了负坐标，也可能被 AppKit 挪回外接主屏。
+/// 首次显示前放到测试屏，后续只核对位置，不能替 Mini 恢复隐藏前的窗口坐标。
+@MainActor
+final class UITestHostWindow: NSWindow {
+    private var prepared = false
+
+    override func order(_ place: NSWindow.OrderingMode, relativeTo otherWin: Int) {
+        if place != .out && !prepared {
+            prepared = true
+            animationBehavior = .none
+            tabbingMode = .disallowed
+            collectionBehavior.insert(.canJoinAllApplications)
+            WindowScreenPolicy.place(self)
+            verifyPlacement()
+            for name in [NSWindow.didMoveNotification, NSWindow.didChangeScreenNotification, NSWindow.didResizeNotification] {
+                NotificationCenter.default.addObserver(self, selector: #selector(checkVisibleFrame(_:)), name: name, object: self)
+            }
+        }
+        super.order(place, relativeTo: otherWin)
+        if place != .out { verifyPlacement() }
+    }
+
+    @objc private func checkVisibleFrame(_ notification: Notification) {
+        if isVisible { verifyPlacement() }
+    }
+
+    private func verifyPlacement() {
+        guard let target = WindowScreenPolicy.targetScreen(), screen === target, target.frame.contains(frame) else {
+            print("FAIL: 测试窗口离开目标屏，窗口 \(windowNumber)，位置 \(frame)")
+            orderOut(nil)
+            TestSettingsSuite.deleteAll()
+            exit(1)
+        }
+    }
+}

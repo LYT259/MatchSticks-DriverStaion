@@ -453,8 +453,8 @@ private func miniFloatingWindowTests(_ check: @MainActor (@autoclosure () -> Boo
 
 @MainActor
 private func miniWindowAttachHandoffTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
-    let mini = makeOffscreenDriverStationWindow(identifier: NSUserInterfaceItemIdentifier("mini"))
-    let main = makeOffscreenDriverStationWindow(identifier: NSUserInterfaceItemIdentifier("placeholder-main"))
+    let mini = makeDriverStationTestWindow(identifier: NSUserInterfaceItemIdentifier("mini"))
+    let main = makeDriverStationTestWindow(identifier: NSUserInterfaceItemIdentifier("placeholder-main"))
 
     // 窗口流：mini 模式下收到挂载回调就完成切换；main 模式下只登记窗口、不动作。
     let flow = DriverStationWindowFlow()
@@ -480,14 +480,14 @@ private func miniWindowAttachHandoffTests(_ check: @MainActor (@autoclosure () -
     let identifier = NSUserInterfaceItemIdentifier("MatchSticksDriverStaion.test.attach-window")
     var attachedWindows: [NSWindow] = []
     let identity = WindowIdentity(identifier: identifier, onAttach: { attachedWindows.append($0) })
-    let first = makeOffscreenDriverStationWindow(identifier: NSUserInterfaceItemIdentifier("placeholder-a"))
+    let first = makeDriverStationTestWindow(identifier: NSUserInterfaceItemIdentifier("placeholder-a"))
     let hosting = NSHostingView(rootView: identity)
     first.contentView = hosting
     settleUI(0.15)
     check(first.identifier == identifier, "attaching WindowIdentity stamps its identifier onto the host window")
     check(attachedWindows.count == 1 && attachedWindows.first === first,
           "the attach callback fires exactly once and hands over the real window (fired \(attachedWindows.count))")
-    let second = makeOffscreenDriverStationWindow(identifier: NSUserInterfaceItemIdentifier("placeholder-b"))
+    let second = makeDriverStationTestWindow(identifier: NSUserInterfaceItemIdentifier("placeholder-b"))
     second.contentView = hosting
     settleUI(0.15)
     check(second.identifier == identifier && attachedWindows.count == 2 && attachedWindows.last === second,
@@ -500,7 +500,7 @@ private func miniWindowAttachHandoffTests(_ check: @MainActor (@autoclosure () -
 
 @MainActor
 private func windowChromeAccessoryTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
-    let window = makeOffscreenDriverStationWindow(identifier: NSUserInterfaceItemIdentifier("MatchSticksDriverStaion.test.chrome-window"))
+    let window = makeDriverStationTestWindow(identifier: NSUserInterfaceItemIdentifier("MatchSticksDriverStaion.test.chrome-window"))
     window.setContentSize(NSSize(width: 600, height: 400))
     let probe = ChromeAccessoryView(rootView: Color.red.frame(width: 120, height: 24))
     window.contentView?.addSubview(probe)
@@ -601,7 +601,7 @@ private func miniDriverStationPresenterTests(_ check: @MainActor (@autoclosure (
     // 此刻没有任何 Mini 标识窗口，等价于「关闭后被系统回收」的再次进入。
     check(NSApp.windows.first { $0.identifier == DriverStationWindowPresenter.miniWindowIdentifier } == nil,
           "precondition: no stale mini window exists before the re-entry scenarios")
-    let mainWindow = makeOffscreenDriverStationWindow(identifier: DriverStationWindowPresenter.mainWindowIdentifier)
+    let mainWindow = makeDriverStationTestWindow(identifier: DriverStationWindowPresenter.mainWindowIdentifier)
     mainWindow.orderFront(nil)
     var fallbackOpens = 0
     DriverStationWindowPresenter.apply(.showMiniOnly, openMini: { fallbackOpens += 1 })
@@ -626,7 +626,7 @@ private func miniDriverStationPresenterTests(_ check: @MainActor (@autoclosure (
         raceFlow.send(.miniEntryTapped)
         check(raceOpens == 1 && mainWindow.isVisible,
               "entry with no registered mini window requests a rebuild and keeps main visible")
-        let lateMini = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 1280, height: 228),
+        let lateMini = UITestHostWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 1280, height: 228),
                                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                 backing: .buffered, defer: false)
         lateMini.isReleasedWhenClosed = false
@@ -655,14 +655,14 @@ private func miniDriverStationPresenterTests(_ check: @MainActor (@autoclosure (
     }
 
     var miniWindow: NSWindow?
-    check(mainWindow.isVisible, "offscreen fixture main window starts visible")
+    check(mainWindow.isVisible, "fixture main window starts visible")
 
     let flow = DriverStationWindowFlow()
     var miniOpenCount = 0
     flow.perform = { effect in
         DriverStationWindowPresenter.apply(effect, openMini: {
             miniOpenCount += 1
-            let window = makeOffscreenDriverStationWindow(identifier: DriverStationWindowPresenter.miniWindowIdentifier)
+            let window = makeDriverStationTestWindow(identifier: DriverStationWindowPresenter.miniWindowIdentifier)
             window.makeKeyAndOrderFront(nil)
             miniWindow = window
         })
@@ -706,7 +706,7 @@ private func miniDriverStationPresenterTests(_ check: @MainActor (@autoclosure (
     closeFlow.perform = { effect in
         DriverStationWindowPresenter.apply(effect, openMini: {
             let window = miniWindow
-                ?? makeOffscreenDriverStationWindow(identifier: DriverStationWindowPresenter.miniWindowIdentifier)
+                ?? makeDriverStationTestWindow(identifier: DriverStationWindowPresenter.miniWindowIdentifier)
             window.makeKeyAndOrderFront(nil)
             miniWindow = window
         })
@@ -745,8 +745,8 @@ private func miniDriverStationPresenterTests(_ check: @MainActor (@autoclosure (
 }
 
 @MainActor
-private func makeOffscreenDriverStationWindow(identifier: NSUserInterfaceItemIdentifier) -> NSWindow {
-    let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 480, height: 320),
+private func makeDriverStationTestWindow(identifier: NSUserInterfaceItemIdentifier) -> NSWindow {
+    let window = UITestHostWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 480, height: 320),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
