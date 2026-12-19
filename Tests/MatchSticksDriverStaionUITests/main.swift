@@ -1612,7 +1612,7 @@ struct UIStateTests {
         // 再用 delegate 结束通知、按钮 target/action 与跨字段切换证明不是“无条件 resign 后 AppKit 又聚焦”。
         let previousActivationPolicy = NSApplication.shared.activationPolicy()
         NSApplication.shared.setActivationPolicy(.prohibited)
-        let focusWindow = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 320, height: 160),
+        let focusWindow = UITestHostWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 320, height: 160),
                                    styleMask: [.titled, .closable], backing: .buffered, defer: false)
         focusWindow.isReleasedWhenClosed = false
         let focusContent = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 160))
