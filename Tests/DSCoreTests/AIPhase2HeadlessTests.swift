@@ -16,6 +16,7 @@ func runAIPhase2HeadlessTests() {
     runTest("aiPhase2HeadlessRunStepPID", aiP2RunStepPIDTests)
     runTest("aiPhase2HeadlessRunStepVision", aiP2RunStepVisionTests)
     runTest("aiPhase2HeadlessAbort", aiP2AbortTests)
+    runTest("aiPhase2HeadlessRunStepLifecycle", aiP2RunStepLifecycleTests)
     runTest("aiIssue205LeaseEventOwnership", aiIssue205LeaseEventOwnershipTests)
     runTest("aiIssue206PracticeSafety", aiIssue206PracticeSafetyTests)
     runTest("aiPhase2HeadlessCLI", aiP2CLITests)
@@ -1469,6 +1470,233 @@ func aiP2AbortTests() {
     check(["sim.start", "sim.stop", "mode.set", "enable", "lease.renew", "disable", "nt.set", "run.step", "control.disable"]
         .allSatisfy { actions.contains($0) } && !files.isEmpty,
           "every control step left an audit entry on disk (\(actions.sorted()))")
+}
+
+// MARK: #370 / #371：准备中的试验也属于停机语义
+
+private func aiP2LifecycleRequest(duration: TimeInterval = 0.4, settleTicks: Int = 100) -> AIJSON {
+    aiP2Params([
+        "duration": .double(duration),
+        "settleTicks": .int(Int64(settleTicks)),
+        "mode": "teleop",
+        "topics": [.string(AISimTopics.measurement)],
+    ])
+}
+
+private func aiP2LifecycleFinal(_ stream: AIIPCControlStream, timeout: TimeInterval = 4) -> AIJSON? {
+    let deadline = aiP2Now() + timeout
+    while aiP2Now() < deadline {
+        if let frame = stream.nextFrame(timeoutMs: 20), frame.final { return frame.result }
+    }
+    return nil
+}
+
+private func aiP2LifecycleRun(_ host: AIHeadlessHost, session: String,
+                              duration: TimeInterval = 0.4, settleTicks: Int = 100) -> AIJSON? {
+    do {
+        let stream = try host.startControlStream("run.step", params: aiP2LifecycleRequest(
+            duration: duration, settleTicks: settleTicks), session: session)
+        let final = aiP2LifecycleFinal(stream)
+        stream.abort()
+        check(final != nil, "#370/#371: \(session) returns a final frame")
+        return final
+    } catch {
+        check(false, "#370/#371: \(session) starts (\(error))")
+        return nil
+    }
+}
+
+func aiP2RunStepLifecycleTests() {
+    guard let rig = try? AIPhase2Rig(label: "run-step-lifecycle") else {
+        check(false, "the run-step lifecycle rig is built")
+        return
+    }
+    let host = rig.host
+    defer {
+        _ = try? host.handleControl("sim.stop", params: [:], session: "operator")
+        host.audit?.close()
+        rig.cleanup()
+    }
+
+    func startRobot(_ label: String) -> AISimRobot? {
+        do {
+            let reply = try host.handleControl("sim.start", params: ["simulator": "embedded"], session: "operator")
+            guard reply["connected"].boolValue == true, let robot = host.plane.embeddedSimulator else {
+                check(false, "#370/#371: \(label) starts an embedded simulator (\(reply))")
+                return nil
+            }
+            check(aiP2Wait { robot.packetsSeen >= 2 } && robot.enabledPacketCount == 0,
+                  "#370/#371: \(label) is a fresh loopback target with no enabled packets")
+            return robot
+        } catch {
+            check(false, "#370/#371: \(label) starts (\(error))")
+            return nil
+        }
+    }
+
+    func preparing(_ stream: AIIPCControlStream) -> Bool {
+        aiP2Wait {
+            let status = host.statusSnapshot()
+            return status["control"]["runStepActive"].boolValue == true && status["lease"] == .null
+        }
+    }
+
+    guard var robot = startRobot("the initial target") else { return }
+
+    // 正常试验：ADR-0026 的名义拍数与样本数不变，模拟器确实收到了使能包。
+    let normalBefore = robot.enabledPacketCount
+    let normal = aiP2LifecycleRun(host, session: "normal")
+    let normalAfter = robot.enabledPacketCount
+    check(normal?["status"].stringValue == "completed" && normal?["reason"].stringValue == "duration_elapsed"
+          && normal?["ticks"].intValue == 20 && normal?["series"]["samples"].intValue == 21,
+          "#370/#371: a normal run still finishes on nominal ticks with its samples (\(String(describing: normal)))")
+    check(normalAfter > normalBefore,
+          "#370/#371: the normal control really enables the simulator (\(normalBefore) -> \(normalAfter) packets)")
+
+    // #370：尚无租约时，另一个会话的 disable 必须取消登记过的试验。
+    do {
+        guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(), session: "experiment") else {
+            check(false, "#370: the settling run starts")
+            return
+        }
+        check(preparing(stream), "#370 setup: registered, settling and without a lease")
+        let before = robot.enabledPacketCount
+        let reply = (try? host.handleControl("disable", params: [:], session: "operator")) ?? [:]
+        let atReturn = robot.enabledPacketCount
+        let final = aiP2LifecycleFinal(stream)
+        stream.abort()
+        check(reply["disabled"].boolValue == true, "#370: disable reports that it cancelled the settling run (\(reply))")
+        check(final?["status"].stringValue == "aborted" && final?["code"].stringValue == "ABORTED_BY_STOP_REQUEST"
+              && final?["reason"].stringValue == "disabled_by_stop_request",
+              "#370: the settling run keeps its stop reason (\(String(describing: final)))")
+        check(atReturn == before && robot.enabledPacketCount == before,
+              "#370: no enabled packet after disable returns (\(before) -> \(atReturn) -> \(robot.enabledPacketCount))")
+    }
+
+    // 停止之后，同一个目标上的新试验可以重新开始。
+    let restartedBefore = robot.enabledPacketCount
+    let restarted = aiP2LifecycleRun(host, session: "after-disable", duration: 0.2, settleTicks: 0)
+    check(restarted?["status"].stringValue == "completed" && restarted?["ticks"].intValue == 10
+          && robot.enabledPacketCount > restartedBefore,
+          "#370: a new run works after cancellation (\(restartedBefore) -> \(robot.enabledPacketCount) packets)")
+
+    // #371：stop 后立刻 start，不先等旧调用方消费末帧。旧试验不能在新目标上租约或使能。
+    do {
+        let old = robot
+        guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(), session: "old-target") else {
+            check(false, "#371: the old-target run starts")
+            return
+        }
+        check(preparing(stream), "#371 setup: registered, settling and without a lease")
+        let oldBefore = old.enabledPacketCount
+        let stopped = (try? host.handleControl("sim.stop", params: [:], session: "operator")) ?? [:]
+        let oldAtReturn = old.enabledPacketCount
+        guard let fresh = startRobot("the immediate replacement") else {
+            stream.abort()
+            return
+        }
+        robot = fresh
+        let final = aiP2LifecycleFinal(stream)
+        stream.abort()
+        Thread.sleep(forTimeInterval: 2.2)
+        check(stopped["stopped"].boolValue == true && fresh !== old && oldAtReturn == oldBefore
+              && old.enabledPacketCount == oldBefore,
+              "#371: the old target receives no enabled packet after sim.stop (\(oldBefore) -> \(old.enabledPacketCount))")
+        check(final?["status"].stringValue == "aborted" && final?["reason"].stringValue == "simulator_stopping",
+              "#371: the old run ends with simulator_stopping (\(String(describing: final)))")
+        check(fresh.enabledPacketCount == 0,
+              "#371: the replacement inherits no enabling from the old run after its original settle window (\(fresh.enabledPacketCount))")
+    }
+
+    // 新目标只属于重启后明确发起的试验。
+    let freshBefore = robot.enabledPacketCount
+    let freshRun = aiP2LifecycleRun(host, session: "new-target", duration: 0.2, settleTicks: 0)
+    check(freshRun?["status"].stringValue == "completed" && freshRun?["ticks"].intValue == 10
+          && robot.enabledPacketCount > freshBefore,
+          "#371: an explicit run on the replacement works (\(freshBefore) -> \(robot.enabledPacketCount) packets)")
+
+    // 已使能后的 disable 保持原有行为，并直接断言停止返回之后没有新增使能包。
+    do {
+        guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(
+            duration: 6, settleTicks: 0), session: "enabled-run") else {
+            check(false, "#370: the enabled control run starts")
+            return
+        }
+        let before = robot.enabledPacketCount
+        check(aiP2Wait { robot.enabledPacketCount >= before + 2 }, "#370 control: the run reaches the enabled phase")
+        _ = try? host.handleControl("disable", params: [:], session: "operator")
+        let atReturn = robot.enabledPacketCount
+        let final = aiP2LifecycleFinal(stream)
+        stream.abort()
+        Thread.sleep(forTimeInterval: 0.1)
+        check(final?["status"].stringValue == "aborted" && final?["reason"].stringValue == "disabled_by_stop_request"
+              && atReturn >= before + 2 && robot.enabledPacketCount == atReturn,
+              "#370: enabled-phase disable adds no enabled packet after returning (\(before) -> \(atReturn) -> \(robot.enabledPacketCount))")
+    }
+
+    // 原调用方主动中止准备中的流：同样是已登记试验的停止。
+    do {
+        guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(), session: "caller") else {
+            check(false, "#370/#371: the caller-abort run starts")
+            return
+        }
+        check(preparing(stream), "caller abort setup: registered and without a lease")
+        let before = robot.enabledPacketCount
+        stream.abort()
+        let final = aiP2LifecycleFinal(stream)
+        check(final?["status"].stringValue == "aborted" && final?["reason"].stringValue == "session_ended"
+              && robot.enabledPacketCount == before,
+              "caller abort ends the settling run without enabling (\(before) -> \(robot.enabledPacketCount))")
+    }
+
+    // 准备阶段收到机器人急停也要当拍取消，不能等到 settle 结束才拒绝租约。
+    do {
+        guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(), session: "estop-run") else {
+            check(false, "#370/#371: the e-stop run starts")
+            return
+        }
+        check(preparing(stream), "e-stop setup: registered and without a lease")
+        let before = robot.enabledPacketCount
+        robot.latchRemoteEstop()
+        check(aiP2Wait { host.statusSnapshot()["robot"]["estopReported"].boolValue == true },
+              "e-stop setup: the control plane receives the robot report")
+        let final = aiP2LifecycleFinal(stream, timeout: 1)
+        stream.abort()
+        robot.clearRemoteEstop()
+        check(final?["status"].stringValue == "aborted" && final?["code"].stringValue == "BLOCKED_BY_SAFETY_GATE"
+              && final?["reason"].stringValue == "robot_reports_estop" && robot.enabledPacketCount == before,
+              "an e-stop cancels the settling run at once without enabling (\(String(describing: final)))")
+        check(aiP2Wait { host.statusSnapshot()["control"]["runStepActive"].boolValue == false },
+              "the e-stop run releases its slot")
+    }
+
+    // 连续换两轮目标；每一轮都先证明旧试验没有越过原 settle 窗口，再证明新试验能正常跑。
+    for round in 1...2 {
+        let old = robot
+        guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(
+            duration: 0.4, settleTicks: 10), session: "switch-old-\(round)") else {
+            check(false, "#371: switch round \(round) starts")
+            return
+        }
+        check(preparing(stream), "#371 switch \(round): the old run is settling")
+        let oldBefore = old.enabledPacketCount
+        _ = try? host.handleControl("sim.stop", params: [:], session: "operator")
+        guard let fresh = startRobot("switch replacement \(round)") else {
+            stream.abort()
+            return
+        }
+        let final = aiP2LifecycleFinal(stream, timeout: 1)
+        stream.abort()
+        Thread.sleep(forTimeInterval: 0.5)
+        check(final?["reason"].stringValue == "simulator_stopping" && old.enabledPacketCount == oldBefore
+              && fresh.enabledPacketCount == 0,
+              "#371 switch \(round): no old-run enabling crosses into the replacement (old \(oldBefore) -> \(old.enabledPacketCount), fresh \(fresh.enabledPacketCount))")
+        let before = fresh.enabledPacketCount
+        let current = aiP2LifecycleRun(host, session: "switch-new-\(round)", duration: 0.2, settleTicks: 0)
+        check(current?["status"].stringValue == "completed" && fresh.enabledPacketCount > before,
+              "#371 switch \(round): the new target accepts a newly registered run (\(before) -> \(fresh.enabledPacketCount))")
+        robot = fresh
+    }
 }
 
 // MARK: #282：sim stop 之后 status 与 watch 不再报上一台机器人
