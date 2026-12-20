@@ -184,33 +184,64 @@ struct RootView: View {
         }
     }
 
+    // 侧栏垂直间距与 Tauri 端（app/web/src/styles/ui.css）对齐：11 个导航项（含英文 3 项折行）
+    // 在 1040×740 最小窗口下无需滚动即可完整展示；同时保留导航区纵向滚动和底部固定说明，
+    // 防止更小高度或字号缩放时「仅供练习与调试 / Practice & debugging only」被裁切。
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            DriverStationBrandView(model: model)
-                .padding(.horizontal, 22).padding(.top, 46).padding(.bottom, 32)
-            navGroup(tr("操作"), pages: [.operation, .room, .ai, .setup, .usb])
-            navGroup(tr("监测"), pages: [.mac, .robot, .camera, .messages])
-                .padding(.top, 22)
-            Spacer(minLength: 24)
-            VStack(alignment: .leading, spacing: 5) {
-                navRow(.settings)
-                navRow(.permissions)
+            GeometryReader { proxy in
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        DriverStationBrandView(model: model)
+                            .reportSidebarFrame(.brand)
+                            .padding(.horizontal, 22).padding(.top, 28).padding(.bottom, 20)
+                        navGroup(tr("操作"), pages: [.operation, .room, .ai, .setup, .usb])
+                        navGroup(tr("监测"), pages: [.mac, .robot, .camera, .messages])
+                            .padding(.top, 14)
+                        Spacer(minLength: 12)
+                        VStack(alignment: .leading, spacing: 3) {
+                            navRow(.settings)
+                            navRow(.permissions)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .top)
+                }
+                .scrollIndicators(.automatic)
+                .scrollBounceBehavior(.basedOnSize)
+                .reportSidebarFrame(.scrollViewport)
             }
-            Divider().padding(.vertical, 16).padding(.horizontal, 10)
-            VStack(alignment: .leading, spacing: 5) {
-                Text(model.teamNumber > 0 ? "TEAM \(model.teamNumber)" : tr("尚未设置队伍"))
-                    .font(.system(size: 12, weight: .semibold)).monospacedDigit()
-                Text(tr("仅供练习与调试")).font(.caption).foregroundStyle(DSTheme.textSecondary)
-            }
-            .padding(.horizontal, 12).padding(.bottom, 22)
+            Divider().padding(.vertical, 10).padding(.horizontal, 20)
+            sidebarFooter
+                .padding(.horizontal, 10)
         }
-        .padding(.horizontal, 10)
         .frame(width: 196)
         .background(DSTheme.sidebar)
+        .reportSidebarFrame(.sidebarBounds)
+        .coordinateSpace(name: RootSidebarGeometry.coordinateSpaceName)
+    }
+
+    private var sidebarFooter: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(model.teamNumber > 0 ? "TEAM \(model.teamNumber)" : tr("尚未设置队伍"))
+                .font(.system(size: 12, weight: .semibold)).monospacedDigit()
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("sidebar-team-status")
+                .reportSidebarFrame(.teamStatus)
+            Text(tr("仅供练习与调试"))
+                .font(.caption)
+                .foregroundStyle(DSTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("sidebar-practice-notice")
+                .reportSidebarFrame(.practiceNotice)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12).padding(.bottom, 14)
+        .layoutPriority(1)
     }
 
     private func navGroup(_ title: String, pages: [Page]) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 3) {
             Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(DSTheme.textSecondary)
                 .padding(.leading, 12).padding(.bottom, 5)
             ForEach(pages, id: \.self) { navRow($0) }
@@ -251,6 +282,8 @@ struct RootView: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selection == page ? .isSelected : [])
+        .accessibilityIdentifier("sidebar-nav-\(page.rawValue)")
+        .reportSidebarFrame(.nav(page))
     }
 
     @ViewBuilder private var pageContent: some View {
@@ -336,5 +369,41 @@ struct SafetyControlBar: View {
             }
         }
         .frame(minWidth: 92, minHeight: 34, alignment: .leading)
+    }
+}
+
+/// 侧栏关键元素在 `RootSidebarGeometry.coordinateSpaceName` 内的真实 SwiftUI 布局框，
+/// 供原生布局回归核对最小窗口、动态缩放与底部安全说明不被裁切；生产路径无额外开销。
+enum RootSidebarElement: Hashable, Sendable {
+    case sidebarBounds
+    case scrollViewport
+    case brand
+    case nav(RootView.Page)
+    case teamStatus
+    case practiceNotice
+}
+
+struct RootSidebarGeometry: Equatable {
+    static let coordinateSpaceName = "matchsticks.rootSidebar"
+    var frames: [RootSidebarElement: CGRect] = [:]
+}
+
+struct RootSidebarGeometryKey: PreferenceKey {
+    static let defaultValue = RootSidebarGeometry()
+    static func reduce(value: inout RootSidebarGeometry, nextValue: () -> RootSidebarGeometry) {
+        value.frames.merge(nextValue().frames) { _, newer in newer }
+    }
+}
+
+private extension View {
+    func reportSidebarFrame(_ element: RootSidebarElement) -> some View {
+        background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: RootSidebarGeometryKey.self,
+                    value: RootSidebarGeometry(frames: [element: proxy.frame(in: .named(RootSidebarGeometry.coordinateSpaceName))])
+                )
+            }
+        )
     }
 }
