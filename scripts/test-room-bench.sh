@@ -593,8 +593,11 @@ check "旁观者到这一步还在" 'running "$SPECTATOR"'
 
 echo "== 待验版本：产品文件的实际内容要对得上待验 SHA =="
 REPO="$WORK/repo"
+ORCH="Tests/DSCoreRoomBench"
+EVIDENCE="Tests/DSCoreRoomBenchEvidence"
+TAB=$'\t'
 mkdir -p "$REPO/Sources/DSCore" "$REPO/Sources/MatchSticksDriverStaionSim" "$REPO/app/web/src" "$REPO/app/src-tauri/src" \
-    "$REPO/Tests/DSCoreRoomBench" "$REPO/scripts" "$REPO/docs"
+    "$REPO/$ORCH" "$REPO/$EVIDENCE" "$REPO/scripts" "$REPO/docs"
 echo 'let a = 1' > "$REPO/Sources/DSCore/A.swift"
 echo 'let room = 2' > "$REPO/Sources/DSCore/MatchRoomSupport.swift"
 echo '// 模拟器' > "$REPO/Sources/MatchSticksDriverStaionSim/main.swift"
@@ -602,7 +605,10 @@ echo '// 模拟器' > "$REPO/Sources/MatchSticksDriverStaionSim/main.swift"
 : > "$REPO/Package.resolved"
 echo 'export {}' > "$REPO/app/web/src/main.ts"
 echo 'fn main() {}' > "$REPO/app/src-tauri/src/main.rs"
-echo '// 驱动' > "$REPO/Tests/DSCoreRoomBench/Orchestrator.swift"
+echo '// 驱动' > "$REPO/$ORCH/Orchestrator.swift"
+# 证据模块是 Package.swift 里 DSCoreRoomBench 的依赖，照样参与构建（#375）。名字带空格和中文的那份专门试特殊字符
+echo '// 证据判定' > "$REPO/$EVIDENCE/NoEnableCheck.swift"
+echo '// 同步统计' > "$REPO/$EVIDENCE/同步 statistics.swift"
 cp scripts/room-bench.sh scripts/port-lock.sh "$REPO/scripts/"
 echo '# 文档' > "$REPO/docs/x.md"
 # 忽略规则照真仓库的来：.DS_Store、app/ 下的依赖与构建产物是被忽略的
@@ -613,15 +619,59 @@ GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_N
     GIT_COMMITTER_EMAIL=fixture@example.invalid git -C "$REPO" commit -qm 基线
 SHA="$(git -C "$REPO" rev-parse HEAD)"
 reset_repo() {
+    local file
     # 先清索引标记再 reset：带 skip-worktree 的文件，reset --hard 是不会去覆盖的
-    git -C "$REPO" update-index --no-assume-unchanged -- Sources/DSCore/A.swift 2>/dev/null || true
-    git -C "$REPO" update-index --no-skip-worktree -- Sources/DSCore/A.swift 2>/dev/null || true
-    git -C "$REPO" reset -q --hard
+    for file in Sources/DSCore/A.swift "$ORCH/Orchestrator.swift" "$EVIDENCE/NoEnableCheck.swift"; do
+        git -C "$REPO" update-index --no-assume-unchanged -- "$file" 2>/dev/null || true
+        git -C "$REPO" update-index --no-skip-worktree -- "$file" 2>/dev/null || true
+    done
+    # 回到待验 SHA 本身，不是回到 HEAD：有用例会在它上面再提交
+    git -C "$REPO" reset -q --hard "$SHA"
     git -C "$REPO" clean -qfdx
     : > "$REPO/.git/info/exclude"
 }
+commit_repo() { # 把夹具仓库里现在的改动提交掉，从此 HEAD 领先待验 SHA
+    git -C "$REPO" add -A
+    GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_NAME=fixture \
+        GIT_COMMITTER_EMAIL=fixture@example.invalid git -C "$REPO" commit -qm 后续提交
+}
+# git 替身：ROOM_BENCH_TEST_GIT_FAIL 指的子命令，参数里带着 ROOM_BENCH_TEST_GIT_NEEDLE 时失败，其余照常转给真 git
+mkdir -p "$WORK/badgit"
+cat > "$WORK/badgit/git" <<'EOF'
+#!/bin/bash
+if [ "${1:-}" = "${ROOM_BENCH_TEST_GIT_FAIL:-}" ]; then
+    for argument in "$@"; do
+        if [ "$argument" = "${ROOM_BENCH_TEST_GIT_NEEDLE:-}" ]; then
+            echo "git ${1}: 模拟 git 出错" >&2
+            exit 128
+        fi
+    done
+fi
+exec "$ROOM_BENCH_TEST_REAL_GIT" "$@"
+EOF
+chmod +x "$WORK/badgit/git"
+tree_section() { # $1=product|driver|rest $2=tree.txt（默认 $WORK/tree.txt）：这一段下面的记录，每行「状态<TAB>路径」
+    awk -v wanted="$1" '
+        /^产品文件相对待验/ { section = "product" }
+        /^测试驱动相对待验/ { section = "driver" }
+        /^其余不参与/ { section = "rest" }
+        index($0, "\t") && section == wanted' "${2:-$WORK/tree.txt}"
+}
+tree_section_text() { # $1=段 $2=tree.txt：这一段的记录拼成一行给人看
+    tree_section "$1" "$2" | awk '{ gsub(/\t/, "<TAB>"); printf "%s  ", $0 }'
+}
+sorted_lines() { if [ -n "$1" ]; then printf '%s\n' "$1" | sort; fi; }
+tree_section_is() { # $1=段 $2=这一段应有的全部记录（多行；空 = 这一段应该是空的）$3=说明 $4=tree.txt（默认 $WORK/tree.txt）
+    local file="${4:-$WORK/tree.txt}"
+    if [ "$(tree_section "$1" "$file" | sort)" = "$(sorted_lines "$2")" ]; then
+        ok "$3"
+    else
+        bad "${3}（${1} 一段实际是：$(tree_section_text "$1" "$file")）"
+    fi
+}
 tree_check() { # $1=描述 $2=预期退出码 $3=产品差异里应有的一行（可空）。在临时仓库里调用
-    local what="$1" expected="$2" needle="${3:-}" rc=0
+    local what="$1" expected="$2" needle="${3:-}" rc=0 repeated
+    rm -f "$WORK/tree.txt"
     (
         cd "$REPO"
         rc=0
@@ -633,13 +683,123 @@ tree_check() { # $1=描述 $2=预期退出码 $3=产品差异里应有的一行�
     if [ "$rc" != "$expected" ]; then
         bad "${what}（退出码 ${rc}，预期 ${expected}；$(tr '\n' ' ' < "$WORK/tree-stderr.log")；产品差异：$(tr '\n' ' ' < "$WORK/product.diff")）"
     elif [ -n "$needle" ] && ! file_has "$WORK/product.diff" "$needle"; then
-        bad "${what}（差异里没有「${needle}」，实际：$(tr '\n' ' ' < "$WORK/product.diff"))"
+        bad "${what}（差异里没有「${needle}」，实际：$(tr '\n' ' ' < "$WORK/product.diff")）"
     else
         ok "$what"
+    fi
+    # 版本确认得了的时候（退出码 0 或 1），一条记录只许在三段里出现一次
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then
+        repeated="$({ tree_section product; tree_section driver; tree_section rest; } | sort | uniq -d | tr '\n' ' ')"
+        [ -z "$repeated" ] || bad "${what}：三段里有重复的记录：${repeated}"
+    fi
+}
+tree_check_git_failure() { # $1=描述 $2=要失败的 git 子命令 $3=它的参数里要出现的字样
+    local rc=0
+    rm -f "$WORK/tree.txt"
+    (
+        cd "$REPO"
+        rc=0
+        PATH="$WORK/badgit:$REAL_PATH" ROOM_BENCH_TEST_REAL_GIT="$(command -v git)" \
+            ROOM_BENCH_TEST_GIT_FAIL="$2" ROOM_BENCH_TEST_GIT_NEEDLE="$3" \
+            room_bench_record_tree "$SHA" "$WORK/tree.txt" 2> "$WORK/tree-stderr.log" || rc=$?
+        exit "$rc"
+    ) || rc=$?
+    if [ "$rc" = 2 ] && file_has "$WORK/tree-stderr.log" "版本无法确认" && [ ! -e "$WORK/tree.txt" ]; then
+        ok "$1"
+    else
+        bad "$1（退出码 ${rc}，预期 2；$(tr '\n' ' ' < "$WORK/tree-stderr.log")）"
     fi
 }
 reset_repo
 tree_check "干净的工作目录：一致" 0
+tree_section_is product "" "干净的工作目录：产品一段是空的"
+tree_section_is driver "" "干净的工作目录：测试驱动一段是空的"
+tree_section_is rest "" "干净的工作目录：其余一段是空的"
+check "tree.txt 的头两行写明待验 SHA 与工作树 HEAD" \
+    'file_has "$WORK/tree.txt" "待验 SHA：${SHA}" && file_has "$WORK/tree.txt" "工作树 HEAD：${SHA}"'
+check "tree.txt 的段标题照范围数组列出路径（#375 那份证据的标题里就没有证据模块）" \
+    'file_has "$WORK/tree.txt" "测试驱动相对待验 SHA 的差异（Tests/DSCoreRoomBench、Tests/DSCoreRoomBenchEvidence、scripts/room-bench.sh、scripts/port-lock.sh；" && file_has "$WORK/tree.txt" "产品文件相对待验 SHA 的差异（Sources、app、Package.swift、Package.resolved；"'
+
+# #375：证据模块参与构建，它的改动是测试驱动的差异，不是「不参与本次构建的改动」
+echo '// 验收探针' > "$REPO/$EVIDENCE/Dec20AcceptanceProbe.swift"
+tree_check "#375：证据模块里未跟踪的新文件算测试驱动的差异，放行" 0
+tree_section_is driver "$(printf '?\t%s/Dec20AcceptanceProbe.swift' "$EVIDENCE")" "#375：新文件记在测试驱动一段，只记一次"
+tree_section_is rest "" "#375：其余一段里没有它（修复前它被记成不参与本次构建）"
+tree_section_is product "" "#375：产品一段是空的"
+
+reset_repo
+echo '// 场景草稿' >> "$REPO/$ORCH/Orchestrator.swift"
+echo '// 新场景' > "$REPO/$ORCH/Draft.swift"
+echo '// 判定改了' >> "$REPO/$EVIDENCE/NoEnableCheck.swift"
+echo '// 延迟统计的草稿' > "$REPO/$EVIDENCE/LatencyStatistics.swift"
+git -C "$REPO" add "$EVIDENCE/LatencyStatistics.swift"
+tree_check "驱动两个模块的新增与修改（未暂存、未跟踪、已暂存）：允许通过" 0
+tree_section_is driver "$(printf 'M\t%s/Orchestrator.swift\n?\t%s/Draft.swift\nM\t%s/NoEnableCheck.swift\nA\t%s/LatencyStatistics.swift' \
+    "$ORCH" "$ORCH" "$EVIDENCE" "$EVIDENCE")" "驱动两个模块的差异逐条记全"
+tree_section_is rest "" "驱动的差异不会又出现在其余一段"
+reset_repo
+rm "$REPO/$EVIDENCE/NoEnableCheck.swift"
+tree_check "证据模块里未暂存的删除：允许通过" 0
+tree_section_is driver "$(printf 'D\t%s/NoEnableCheck.swift' "$EVIDENCE")" "证据模块里的删除记在测试驱动一段"
+reset_repo
+git -C "$REPO" rm -q "$EVIDENCE/NoEnableCheck.swift"
+tree_check "证据模块里已暂存的删除：允许通过" 0
+tree_section_is driver "$(printf 'D\t%s/NoEnableCheck.swift' "$EVIDENCE")" "证据模块里已暂存的删除记在测试驱动一段"
+reset_repo
+git -C "$REPO" mv "$EVIDENCE/NoEnableCheck.swift" "$EVIDENCE/NoEnableWindow.swift"
+tree_check "证据模块里已暂存的重命名：允许通过" 0
+tree_section_is driver "$(printf 'R100\t%s/NoEnableCheck.swift -> %s/NoEnableWindow.swift' "$EVIDENCE" "$EVIDENCE")" \
+    "证据模块里的重命名记成一条「旧 -> 新」"
+
+reset_repo
+echo '// 场景草稿' >> "$REPO/$ORCH/Orchestrator.swift"
+echo '// 判定改了' >> "$REPO/$EVIDENCE/NoEnableCheck.swift"
+echo '// 新的证据模块' > "$REPO/$EVIDENCE/ControlRecord.swift"
+commit_repo
+tree_check "测试驱动相对待验 SHA 有已提交的差异（HEAD 领先）：允许通过" 0
+tree_section_is driver "$(printf 'M\t%s/Orchestrator.swift\nM\t%s/NoEnableCheck.swift\nA\t%s/ControlRecord.swift' \
+    "$ORCH" "$EVIDENCE" "$EVIDENCE")" "已提交的驱动差异逐条记在测试驱动一段"
+check "待验 SHA 与工作树 HEAD 不是同一个提交，tree.txt 两行各写各的" \
+    'file_has "$WORK/tree.txt" "待验 SHA：${SHA}" && ! file_has "$WORK/tree.txt" "工作树 HEAD：${SHA}"'
+reset_repo
+echo '// 提交了的改动' >> "$REPO/Sources/DSCore/MatchRoomSupport.swift"
+commit_repo
+tree_check "产品文件相对待验 SHA 有已提交的差异：停下" 1 "$(printf 'M\tSources/DSCore/MatchRoomSupport.swift')"
+
+reset_repo
+echo '// 已提交的产品改动' >> "$REPO/Sources/DSCore/MatchRoomSupport.swift"
+echo '// 已提交的驱动改动' >> "$REPO/$ORCH/Orchestrator.swift"
+echo '// 已提交的证据改动' >> "$REPO/$EVIDENCE/NoEnableCheck.swift"
+echo '# 已提交的文档改动' >> "$REPO/docs/x.md"
+commit_repo
+echo '// 未暂存的产品改动' >> "$REPO/Sources/DSCore/A.swift"
+echo 'let staged = 1' > "$REPO/Sources/DSCore/Staged.swift"
+git -C "$REPO" add "$REPO/Sources/DSCore/Staged.swift"
+echo 'let fresh = 1' > "$REPO/Sources/DSCore/Fresh.swift"
+echo '// 未暂存的驱动改动' >> "$REPO/$ORCH/Orchestrator.swift"
+echo '// 未暂存的证据改动' >> "$REPO/$EVIDENCE/NoEnableCheck.swift"
+echo '// 验收探针' > "$REPO/$EVIDENCE/Dec20AcceptanceProbe.swift"
+echo '// 文档草稿' > "$REPO/docs/draft.md"
+tree_check "混合差异（已提交、已暂存、未暂存、未跟踪都有）：产品有差异就停下" 1
+tree_section_is product "$(printf 'M\tSources/DSCore/MatchRoomSupport.swift\nM\tSources/DSCore/A.swift\nA\tSources/DSCore/Staged.swift\n?\tSources/DSCore/Fresh.swift')" \
+    "混合差异：产品一段只有产品的四条"
+tree_section_is driver "$(printf 'M\t%s/Orchestrator.swift\nM\t%s/NoEnableCheck.swift\n?\t%s/Dec20AcceptanceProbe.swift' \
+    "$ORCH" "$EVIDENCE" "$EVIDENCE")" "混合差异：测试驱动一段只有驱动的三条"
+tree_section_is rest "$(printf 'M\tdocs/x.md\n?\tdocs/draft.md')" "混合差异：其余一段只有文档的两条"
+
+reset_repo
+git -C "$REPO" mv Sources/DSCore/A.swift "$ORCH/A.swift"
+tree_check "产品文件被挪进驱动目录（已暂存的重命名）：产品文件少了，停下" 1
+tree_section_is product "$(printf 'R100\tSources/DSCore/A.swift -> %s/A.swift' "$ORCH")" \
+    "跨类的重命名记在产品一段，新旧两个路径都在这条记录里"
+tree_section_is driver "" "跨类的重命名不在测试驱动一段里再记一遍"
+tree_section_is rest "" "跨类的重命名也不在其余一段里"
+reset_repo
+git -C "$REPO" mv docs/x.md docs/y.md
+tree_check "其余改动里的重命名：不算产品差异" 0
+tree_section_is rest "$(printf 'R100\tdocs/x.md -> docs/y.md')" "其余一段里的重命名也记成一条「旧 -> 新」"
+
+reset_repo
 echo '// 未提交的注释' >> "$REPO/Sources/DSCore/MatchRoomSupport.swift"
 tree_check "未暂存的修改（#320 的复现）：停下" 1 "$(printf 'M\tSources/DSCore/MatchRoomSupport.swift')"
 reset_repo
@@ -653,6 +813,7 @@ tree_check "已暂存的新文件：停下" 1 "$(printf 'A\tSources/DSCore/Stage
 reset_repo
 echo 'let fresh = 1' > "$REPO/Sources/DSCore/Fresh.swift"
 tree_check "未跟踪的新文件：停下" 1 "$(printf '?\tSources/DSCore/Fresh.swift')"
+tree_section_is product "$(printf '?\tSources/DSCore/Fresh.swift')" "未跟踪的新文件在产品一段里只记一次"
 reset_repo
 echo 'let fresh = 1' > "$REPO/Sources/DSCore/Fresh.swift"
 echo 'Sources/DSCore/Fresh.swift' >> "$REPO/.git/info/exclude"
@@ -675,11 +836,16 @@ reset_repo
 git -C "$REPO" rm -q Sources/DSCore/A.swift
 tree_check "已暂存的删除：停下" 1 "$(printf 'D\tSources/DSCore/A.swift')"
 reset_repo
+git -C "$REPO" rm -q --cached Sources/DSCore/A.swift
+tree_check "git rm --cached 过的产品文件（索引里删了、磁盘上还在）：停下" 1 "$(printf 'D\tSources/DSCore/A.swift')"
+tree_section_is product "$(printf 'D\tSources/DSCore/A.swift\n?\tSources/DSCore/A.swift')" "索引里的删除与磁盘上的文件各记一条，都在产品一段"
+reset_repo
 mv "$REPO/Sources/DSCore/A.swift" "$REPO/Sources/DSCore/Renamed.swift"
 tree_check "未暂存的重命名：停下（记成一处删除加一个新增）" 1 "$(printf '?\tSources/DSCore/Renamed.swift')"
 reset_repo
 git -C "$REPO" mv Sources/DSCore/A.swift Sources/DSCore/Renamed.swift
 tree_check "已暂存的重命名：停下" 1 R
+tree_section_is product "$(printf 'R100\tSources/DSCore/A.swift -> Sources/DSCore/Renamed.swift')" "已暂存的重命名记成一条「旧 -> 新」"
 reset_repo
 echo '// swift-tools-version:6.1' >> "$REPO/Package.swift"
 tree_check "Package.swift 改了：停下" 1 "$(printf 'M\tPackage.swift')"
@@ -689,6 +855,67 @@ tree_check "Package.resolved 改了：停下" 1 "$(printf 'M\tPackage.resolved')
 reset_repo
 echo '// app 改了' >> "$REPO/app/web/src/main.ts"
 tree_check "app/ 下已跟踪的文件改了：停下" 1 "$(printf 'M\tapp/web/src/main.ts')"
+reset_repo
+
+# 名字里的空格、中文原样记下来；引号、反斜杠、控制字符照 git 的写法整条加引号转义（名字里的换行不能把记录拆成两行）。分类不受影响
+echo 'let spaced = 1' > "$REPO/Sources/DSCore/with space.swift"
+echo 'let named = 1' > "$REPO/Sources/DSCore/中文 名字.swift"
+tree_check "产品目录下名字带空格、中文的未跟踪文件：停下" 1
+tree_section_is product "$(printf '?\tSources/DSCore/with space.swift\n?\tSources/DSCore/中文 名字.swift')" "产品一段原样记下带空格、中文的名字"
+reset_repo
+echo '// 探针' > "$REPO/$EVIDENCE/证据 探针 #1 [草稿].swift"
+echo '// 引号' > "$REPO/$EVIDENCE/quote\"in.swift"
+echo '// 反斜杠' > "$REPO/$EVIDENCE/back\\slash.swift"
+echo '// 制表符' > "$REPO/$EVIDENCE/tab${TAB}name.swift"
+echo '// 换行' > "$REPO/$EVIDENCE/new"$'\n'"line.swift"
+echo '// 改了' >> "$REPO/$EVIDENCE/同步 statistics.swift"
+tree_check "驱动目录下名字带空格、中文、引号、反斜杠、制表符、换行的文件：允许通过" 0
+tree_section_is driver "$(printf '%s\n' \
+    "M${TAB}${EVIDENCE}/同步 statistics.swift" \
+    "?${TAB}${EVIDENCE}/证据 探针 #1 [草稿].swift" \
+    "?${TAB}\"${EVIDENCE}/quote\\\"in.swift\"" \
+    "?${TAB}\"${EVIDENCE}/back\\\\slash.swift\"" \
+    "?${TAB}\"${EVIDENCE}/tab\\tname.swift\"" \
+    "?${TAB}\"${EVIDENCE}/new\\nline.swift\"")" "驱动一段照实记下各种名字，一条不丢、不串行"
+reset_repo
+echo '// 文档改了' >> "$REPO/docs/x.md"
+echo '# 带空格' > "$REPO/docs/说明 v2.md"
+mkdir -p "$REPO/Tests/DSCoreTests"
+echo '// 别的测试' > "$REPO/Tests/DSCoreTests/别的.swift"
+tree_check "只有文档和别的测试有差异：不算产品差异" 0
+tree_section_is product "" "文档和别的测试的差异不算产品文件"
+tree_section_is driver "" "文档和别的测试的差异不算测试驱动"
+tree_section_is rest "$(printf 'M\tdocs/x.md\n?\tdocs/说明 v2.md\n?\tTests/DSCoreTests/别的.swift')" "其余改动记在第三段，与另外两段是同一种格式"
+
+# 范围按目录边界认，不按字符串前缀认
+reset_repo
+mkdir -p "$REPO/Tests/DSCoreRoomBenchEvidence-extra" "$REPO/Tests/DSCoreRoomBenchEvidence2" "$REPO/Tests/DSCoreRoomBench2" \
+    "$REPO/Sources-extra" "$REPO/scripts/sub" "$REPO/$EVIDENCE/sub"
+echo '// a' > "$REPO/Tests/DSCoreRoomBenchEvidence-extra/a.swift"
+echo '// b' > "$REPO/Tests/DSCoreRoomBenchEvidence2/b.swift"
+echo '// c' > "$REPO/Tests/DSCoreRoomBench2/c.swift"
+echo '// d' > "$REPO/Sources-extra/d.swift"
+echo '// e' > "$REPO/Package.swift.bak"
+echo '# f' > "$REPO/scripts/room-bench.sh.bak"
+echo '# g' > "$REPO/scripts/port-lock.sh.orig"
+echo '// h' > "$REPO/scripts/sub/h.swift"
+echo '// i' > "$REPO/$EVIDENCE/sub/i.swift"
+echo '// j' > "$REPO/$ORCH/.hidden.swift"
+tree_check "范围按目录边界认：名字相近的目录和文件不算驱动，产品一段是空的，放行" 0
+tree_section_is product "" "名字相近的目录不算产品文件"
+tree_section_is driver "$(printf '?\t%s/sub/i.swift\n?\t%s/.hidden.swift' "$EVIDENCE" "$ORCH")" "驱动目录下的子目录、隐藏文件算驱动"
+tree_section_is rest "$(printf '?\tPackage.swift.bak\n?\tSources-extra/d.swift\n?\tTests/DSCoreRoomBench2/c.swift\n?\tTests/DSCoreRoomBenchEvidence-extra/a.swift\n?\tTests/DSCoreRoomBenchEvidence2/b.swift\n?\tscripts/port-lock.sh.orig\n?\tscripts/room-bench.sh.bak\n?\tscripts/sub/h.swift')" \
+    "名字相近的目录和文件都记在其余一段"
+reset_repo
+
+echo '// 草稿' > "$REPO/$ORCH/Draft.swift"
+echo '// 探针' > "$REPO/$EVIDENCE/Probe.swift"
+printf '%s\n' "$ORCH/Draft.swift" "$EVIDENCE/Probe.swift" >> "$REPO/.git/info/exclude"
+touch "$REPO/$ORCH/.DS_Store" "$REPO/$EVIDENCE/.DS_Store"
+if [ -z "$(git -C "$REPO" status --porcelain)" ]; then ok "前置：被忽略之后 git status 看不到这两个源文件"; else bad "前置：被忽略之后 git status 仍看得到这两个源文件"; fi
+tree_check "驱动目录下被忽略的新源文件同样会被编译：记进测试驱动一段，放行" 0
+tree_section_is driver "$(printf '?\t%s/Draft.swift\n?\t%s/Probe.swift' "$ORCH" "$EVIDENCE")" "驱动目录下被忽略的两个源文件都记下来了（修复前哪一段都不记）；.DS_Store 不算"
+
 reset_repo
 echo '// 本地补丁' >> "$REPO/Sources/DSCore/A.swift"
 git -C "$REPO" update-index --assume-unchanged Sources/DSCore/A.swift
@@ -700,18 +927,186 @@ echo '// 本地补丁' >> "$REPO/Sources/DSCore/A.swift"
 git -C "$REPO" update-index --skip-worktree Sources/DSCore/A.swift
 tree_check "skip-worktree 的产品文件：版本无法确认，停下" 2
 reset_repo
-echo '// 场景草稿' >> "$REPO/Tests/DSCoreRoomBench/Orchestrator.swift"
-echo '// 新场景' > "$REPO/Tests/DSCoreRoomBench/Draft.swift"
-echo '# 入口脚本的本地改动' >> "$REPO/scripts/room-bench.sh"
-tree_check "只有测试驱动有差异（含未跟踪的新文件）：允许通过" 0
-check "测试驱动的差异被单独记下来" \
-    'file_has "$WORK/driver.diff" "$(printf "M\tTests/DSCoreRoomBench/Orchestrator.swift")" && file_has "$WORK/driver.diff" "$(printf "?\tTests/DSCoreRoomBench/Draft.swift")" && file_has "$WORK/driver.diff" "$(printf "M\tscripts/room-bench.sh")"'
-check "tree.txt 里产品、驱动、其余三段都在" \
-    'file_has "$WORK/tree.txt" "产品文件相对待验 SHA 的差异" && file_has "$WORK/tree.txt" "测试驱动相对待验 SHA 的差异" && file_has "$WORK/tree.txt" "其余不参与本次构建的改动"'
+echo '// 本地补丁' >> "$REPO/$EVIDENCE/NoEnableCheck.swift"
+git -C "$REPO" update-index --assume-unchanged "$EVIDENCE/NoEnableCheck.swift"
+if [ -z "$(git -C "$REPO" status --porcelain)" ]; then ok "前置：驱动文件 assume-unchanged 之后 git status 看不出改动"; else bad "前置：驱动文件 assume-unchanged 之后 git status 仍看得到改动"; fi
+tree_check "assume-unchanged 的驱动文件：驱动的差异记不全，版本无法确认，停下" 2
+check "说明里点了名是哪个驱动文件" 'file_has "$WORK/tree-stderr.log" "assume-unchanged 或 skip-worktree" && file_has "$WORK/tree-stderr.log" "$EVIDENCE/NoEnableCheck.swift"'
+check "版本无法确认时不写 tree.txt，不留「一致」的记录" '[ ! -e "$WORK/tree.txt" ]'
 reset_repo
-echo '# 文档改了' >> "$REPO/docs/x.md"
-tree_check "只有文档有差异：不算产品差异" 0
-check "其余改动记在第三段" 'file_has "$WORK/tree.txt" " M docs/x.md"'
+echo '// 本地补丁' >> "$REPO/$ORCH/Orchestrator.swift"
+git -C "$REPO" update-index --skip-worktree "$ORCH/Orchestrator.swift"
+tree_check "skip-worktree 的驱动文件：版本无法确认，停下" 2
+
+# git 没能可靠完成核对时必须报出来。修复前驱动那一条是「|| true」，git 出错会被当成没有差异
+reset_repo
+tree_check_git_failure "列驱动目录下未跟踪的文件时 git 出错：版本无法确认，停下" ls-files Tests/DSCoreRoomBench
+tree_check_git_failure "读驱动文件的索引标记时 git 出错：版本无法确认，停下" ls-files Tests/DSCoreRoomBenchEvidence
+tree_check_git_failure "比对待验 SHA 时 git 出错：版本无法确认，停下" diff "$SHA"
+check "待验 SHA 不是本仓库的提交：git 报错，版本无法确认，停下" '
+    (
+        cd "$REPO"
+        rc=0
+        room_bench_record_tree 1111111111111111111111111111111111111111 "$WORK/tree-badsha.txt" 2> "$WORK/tree-stderr.log" || rc=$?
+        [ "$rc" = 2 ] && file_has "$WORK/tree-stderr.log" "版本无法确认" && [ ! -e "$WORK/tree-badsha.txt" ]
+    )' 'tr "\n" " " < "$WORK/tree-stderr.log"'
+reset_repo
+check "产品与驱动的范围要是写重叠了：版本无法确认，不下结论" '
+    (
+        cd "$REPO"
+        ROOM_BENCH_DRIVER_PATHS=(Tests/DSCoreRoomBench Sources/DSCore)
+        rc=0
+        room_bench_record_tree "$SHA" "$WORK/tree-overlap.txt" 2> "$WORK/tree-stderr.log" || rc=$?
+        [ "$rc" = 2 ] && file_has "$WORK/tree-stderr.log" "重叠" && [ ! -e "$WORK/tree-overlap.txt" ]
+    )' 'tr "\n" " " < "$WORK/tree-stderr.log"'
+reset_repo
+
+echo "== 驱动的范围：照 Package.swift 的真实依赖核对 =="
+room_bench_scope_problems() { # $1=Package.swift。入口脚本构建的两个产品依赖到的每个 target，目录都要落在产品或驱动的范围里；
+    # 有不在的逐条打印出来并返回 1；清单读不懂返回 2
+    python3 - "$1" "${ROOM_BENCH_PRODUCT_PATHS[@]}" -- "${ROOM_BENCH_DRIVER_PATHS[@]}" <<'PY'
+import re
+import sys
+
+
+def strip_comments(source):  # 去掉 // 注释；字符串里的 //（下载地址）不动
+    result, index, quoted = [], 0, False
+    while index < len(source):
+        character = source[index]
+        if quoted and character == "\\":
+            result.append(source[index:index + 2])
+            index += 2
+            continue
+        if character == '"':
+            quoted = not quoted
+        elif not quoted and source[index:index + 2] == "//":
+            end = source.find("\n", index)
+            if end < 0:
+                break
+            index = end
+            continue
+        result.append(character)
+        index += 1
+    return "".join(result)
+
+
+def under(path, roots):
+    return any(path == root or path.startswith(root + "/") for root in roots)
+
+
+def give_up(message):
+    sys.stderr.write("test-room-bench.sh: " + manifest + "：" + message + "\n")
+    sys.exit(2)
+
+
+manifest, arguments = sys.argv[1], sys.argv[2:]
+split = arguments.index("--")
+product_roots, driver_roots = arguments[:split], arguments[split + 1:]
+
+targets = {}
+source = strip_comments(open(manifest, encoding="utf-8").read())
+for match in re.finditer(r"\.(executableTarget|target|testTarget)\s*\(", source):
+    depth, index = 1, match.end()
+    while index < len(source) and depth:
+        depth += {"(": 1, ")": -1}.get(source[index], 0)
+        index += 1
+    block = source[match.end():index - 1]
+    name = re.search(r'(?<![A-Za-z])name\s*:\s*"([^"]+)"', block)
+    if depth or not name:
+        give_up("认不出一个 target 的名字，或者它的括号配不上对")
+    path = re.search(r'(?<![A-Za-z])path\s*:\s*"([^"]+)"', block)
+    dependencies = re.search(r"dependencies\s*:\s*\[(.*?)\]", block, re.S)
+    targets[name.group(1)] = {
+        # 没写 path 的 target 在 Sources/ 下（测试 target 在 Tests/ 下）
+        "path": path.group(1) if path else ("Tests/" if match.group(1) == "testTarget" else "Sources/") + name.group(1),
+        "quoted": re.findall(r'"([^"]+)"', dependencies.group(1)) if dependencies else [],
+    }
+# 依赖里引号括起来的名字只留本包的 target：.product(name: "Sparkle", package: "Sparkle") 指的是别的包。
+# 全部 target 认完再筛，不依赖清单里谁写在谁前面
+for target in targets.values():
+    target["dependencies"] = [quoted for quoted in target["quoted"] if quoted in targets]
+if "DSCoreRoomBenchEvidence" not in targets:
+    give_up("清单里已经没有 DSCoreRoomBenchEvidence 这个 target：驱动的范围和这条回归要跟着改")
+
+closure, pending = {}, ["DSCoreRoomBench", "MatchSticksDriverStaionSim"]  # room-bench.sh 构建的两个产品
+while pending:
+    name = pending.pop()
+    if name in closure:
+        continue
+    if name not in targets:
+        give_up("认不出 target " + name + "，清单的写法可能变了")
+    closure[name] = targets[name]
+    pending += closure[name]["dependencies"]
+if "DSCore" not in closure or len(closure) < 3:
+    give_up("只认出 " + str(len(closure)) + " 个相关 target，依赖没读全，清单的写法可能变了")
+
+problems = [name + " 的目录 " + target["path"] + " 不在产品或驱动的范围里"
+            for name, target in sorted(closure.items()) if not under(target["path"], product_roots + driver_roots)]
+for problem in problems:
+    print(problem)
+sys.exit(1 if problems else 0)
+PY
+}
+check "照真仓库的 Package.swift 核对：两个产品依赖到的每个 target，目录都在产品或驱动的范围里" \
+    'room_bench_scope_problems Package.swift' 'room_bench_scope_problems Package.swift >&2'
+check "反例：驱动的范围里少了证据模块（#375 之前的写法），核对点名 Tests/DSCoreRoomBenchEvidence" '
+    ! (ROOM_BENCH_DRIVER_PATHS=(Tests/DSCoreRoomBench scripts/room-bench.sh scripts/port-lock.sh); room_bench_scope_problems Package.swift) \
+        > "$WORK/scope-evidence.log" 2>&1 && file_has "$WORK/scope-evidence.log" "Tests/DSCoreRoomBenchEvidence"'
+# 反例的清单：照真仓库的写法写一份小的，范围对得上时核对通过；多一个范围外的依赖 target 就要报出来
+cat > "$WORK/Package-fixture.swift" <<'EOF'
+// swift-tools-version:6.0
+import PackageDescription
+
+let package = Package(
+    name: "Fixture",
+    dependencies: [
+        .package(url: "https://example.invalid/Updater", from: "2.7.0"),
+    ],
+    targets: [
+        // 纯计算，只依赖 Foundation
+        .target(
+            name: "DSCoreRoomBenchEvidence",
+            path: "Tests/DSCoreRoomBenchEvidence"
+        ),
+        .target(
+            name: "DSCore",
+            resources: [.process("Resources")],
+            swiftSettings: swiftV5
+        ),
+        .target(
+            name: "DSCoreFFI",
+            dependencies: ["DSCore"],
+            path: "Sources/DSCoreFFI",
+            swiftSettings: swiftV5
+        ),
+        .executableTarget(
+            name: "MatchSticksDriverStaionSim",
+            dependencies: ["DSCore"]
+        ),
+        .executableTarget(
+            name: "DSCoreRoomBench",
+            dependencies: ["DSCore", "DSCoreFFI", .product(name: "Updater", package: "Updater"), "DSCoreRoomBenchEvidence"],
+            path: "Tests/DSCoreRoomBench"
+        ),
+    ]
+)
+EOF
+check "反例用的清单：写法照真仓库、范围对得上，核对通过（别的包的 product 不当成 target）" 'room_bench_scope_problems "$WORK/Package-fixture.swift"' \
+    'room_bench_scope_problems "$WORK/Package-fixture.swift" >&2'
+python3 - "$WORK/Package-fixture.swift" "$WORK/Package-extra.swift" <<'PY'
+import sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+first = text.replace('"DSCoreRoomBenchEvidence"],\n', '"DSCoreRoomBenchEvidence", "DSCoreRoomBenchFixture"],\n')
+second = first.replace('        .executableTarget(\n            name: "DSCoreRoomBench",',
+                       '        .target(name: "DSCoreRoomBenchFixture", path: "Tests/DSCoreRoomBenchFixture"),\n'
+                       '        .executableTarget(\n            name: "DSCoreRoomBench",')
+if first == text or second == first:
+    sys.exit("test-room-bench.sh: 夹具清单的写法变了，这个反例要跟着改")
+open(sys.argv[2], "w", encoding="utf-8").write(second)
+PY
+check "反例：清单里多一个范围外的依赖 target，核对点名它的目录" \
+    '! room_bench_scope_problems "$WORK/Package-extra.swift" > "$WORK/scope-extra.log" 2>&1 && file_has "$WORK/scope-extra.log" "Tests/DSCoreRoomBenchFixture"'
 reset_repo
 
 echo "== 整个入口脚本：用桩编排器走一遍 =="
@@ -808,12 +1203,16 @@ E2E_ENV=(ROOM_BENCH_STUB_MODE=ok ROOM_BENCH_STUB_PORTS="$WORK/plan-broken.json")
 run_bench --out "$WORK/out-broken" --sha "$SHA" --port-base "$BASE"
 check "ports.json 是坏的：退出码 1" '[ "$E2E_RC" = 1 ] && file_has "$WORK/e2e.log" "不是合法 JSON"'
 
-echo '// 驱动的本地改动' >> "$REPO/Tests/DSCoreRoomBench/Orchestrator.swift"
+echo '// 驱动的本地改动' >> "$REPO/$ORCH/Orchestrator.swift"
 echo '// 入口脚本的本地改动' >> "$REPO/scripts/room-bench.sh"
+echo '// 证据判定的本地改动' >> "$REPO/$EVIDENCE/NoEnableCheck.swift"
+echo '// 验收探针' > "$REPO/$EVIDENCE/Dec20AcceptanceProbe.swift"
 E2E_ENV=(ROOM_BENCH_STUB_MODE=ok ROOM_BENCH_STUB_PORTS="$WORK/plan-e2e.json")
 run_bench --out "$WORK/out-driver" --sha "$SHA" --port-base "$BASE"
 check "只有测试驱动有差异：照常跑完，退出码 0，并提示差异已记录" '[ "$E2E_RC" = 0 ] && file_has "$WORK/e2e.log" "测试驱动相对待验 SHA 有差异"'
 check "tree.txt 里写着驱动的差异" 'file_has "$WORK/out-driver/tree.txt" "$(printf "M\tTests/DSCoreRoomBench/Orchestrator.swift")"'
+check "证据模块的差异也写在测试驱动一段，产品、其余两段是空的" \
+    'file_has "$WORK/out-driver/tree.txt" "$(printf "M\tTests/DSCoreRoomBenchEvidence/NoEnableCheck.swift")" && file_has "$WORK/out-driver/tree.txt" "$(printf "?\tTests/DSCoreRoomBenchEvidence/Dec20AcceptanceProbe.swift")" && [ -z "$(tree_section rest "$WORK/out-driver/tree.txt")" ] && [ -z "$(tree_section product "$WORK/out-driver/tree.txt")" ]'
 reset_repo
 
 E2E_ENV=()
