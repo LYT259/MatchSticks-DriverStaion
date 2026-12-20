@@ -382,8 +382,10 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
     if (!exportState || !exportState.jsonl) return;
     try {
       await navigator.clipboard.writeText(exportState.jsonl);
+      if (!mountedRef.current) return;
       setExportState((prev) => (prev ? { ...prev, copied: true } : prev));
     } catch {
+      if (!mountedRef.current) return;
       setExportState((prev) => (prev ? { ...prev, showPreview: true } : prev));
     }
   };
@@ -397,7 +399,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
   const cliHealthRef = useRef<AICLIHealthReport | null>(fixtures?.cliHealth ?? null);
 
   const runCLIAction = useCallback(async (action: "health" | "install" | "uninstall") => {
-    if (reference) return;
+    if (reference || !mountedRef.current) return;
     const reqId = ++cliReqSeqRef.current;
     setCliLoading(true);
     const res = action === "health"
@@ -520,7 +522,8 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
   const handleApplyPolicy = async () => {
     if (validationErrors.length > 0) return;
     const payload = buildPolicyInput(draft);
-    const res = await host.runSnapshotAction(() => aiClient.policyUpdate(payload));
+    const res = await host.runSnapshotAction(() => aiClient.policyUpdate(payload), { priority: "normal", kind: "normal" });
+    if (!mountedRef.current) return;
     if (res.ok) {
       setDraft(toDraft(res.data));
       setDirty(false);
@@ -531,7 +534,8 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
   };
 
   const handleListen = async () => {
-    const res = await host.runSnapshotAction(() => aiClient.listen());
+    const res = await host.runSnapshotAction(() => aiClient.listen(), { priority: "normal", kind: "normal" });
+    if (!mountedRef.current) return;
     if (res.ok) {
       void runCLIAction("health");
       resetAuditToFirstPage();
@@ -539,21 +543,24 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
   };
 
   const handlePause = async () => {
-    const res = await host.runSnapshotAction(() => aiClient.pause(), { priority: "stop" });
+    const res = await host.runSnapshotAction(() => aiClient.pause(), { priority: "stop", kind: "pause" });
+    if (!mountedRef.current) return;
     if (res.ok) {
       void runCLIAction("health");
     }
   };
 
   const handleResume = async () => {
-    const res = await host.runSnapshotAction(() => aiClient.resume());
+    const res = await host.runSnapshotAction(() => aiClient.resume(), { priority: "normal", kind: "normal" });
+    if (!mountedRef.current) return;
     if (res.ok) {
       void runCLIAction("health");
     }
   };
 
   const handleCutoff = async () => {
-    const res = await host.runSnapshotAction(() => aiClient.cutoff(), { priority: "stop" });
+    const res = await host.runSnapshotAction(() => aiClient.cutoff(), { priority: "stop", kind: "cutoff" });
+    if (!mountedRef.current) return;
     if (res.ok) {
       setDraft(toDraft(res.data));
       setDirty(false);
@@ -565,11 +572,13 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
   };
 
   const handleDecide = async (requestId: string, approve: boolean) => {
-    await host.runSnapshotAction(() => aiClient.decide(requestId, approve));
+    await host.runSnapshotAction(() => aiClient.decide(requestId, approve), { priority: "normal", kind: "normal" });
   };
 
-  // Derived safety & gating states (fail-closed when snapshot missing or stale)
+  // Derived safety & gating states (fail-closed when snapshot missing, stale, or stop pending)
   const fresh = Boolean(snap && !host.stale);
+  const stopping = Boolean(host.stopping);
+  const actionPending = Boolean(host.busy || stopping);
   const safetyBlockedForControl = Boolean(
     !snap ||
       !snap.safety.globalStopReady ||
@@ -578,7 +587,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
       snap.safety.estop ||
       snap.safety.remoteEstop,
   );
-  const canStartListening = Boolean(fresh && snap && snap.policy.level !== "off" && !snap.listening && !host.busy);
+  const canStartListening = Boolean(fresh && snap && snap.policy.level !== "off" && !snap.listening && !actionPending);
   const canResume = Boolean(
     fresh &&
       snap &&
@@ -586,10 +595,10 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
       snap.policy.level !== "off" &&
       snap.arbitration !== "physical" &&
       !safetyBlockedForControl &&
-      !host.busy,
+      !actionPending,
   );
   const canApplyPolicy = Boolean(
-    !host.busy &&
+    !actionPending &&
       validationErrors.length === 0 &&
       snap &&
       changeSummary.changed &&
@@ -603,7 +612,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
       !safetyBlockedForControl &&
       snap.safety.connected &&
       snap.safety.loopback &&
-      !host.busy,
+      !actionPending,
   );
 
   // Interpolated timers (strictly counting down, clamped to >= 0)
@@ -640,10 +649,22 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
             </span>
           </div>
           <div className="ai-banner-actions">
-            <button type="button" className="btn" data-testid="ai-refresh" onClick={() => { void host.refresh(); }}>
+            <button type="button" className="btn" data-testid="ai-refresh" disabled={stopping} onClick={() => { void host.refresh(); }}>
               <Symbol name="arrow.clockwise" size={12} weight="medium" />
               {t("重试加载")}
             </button>
+          </div>
+        </div>
+      ) : null}
+
+      {stopping ? (
+        <div className="ai-banner tone-warning" data-testid="ai-stopping-banner">
+          <span className="ai-banner-icon"><Symbol name="exclamationmark.triangle.fill" size={14} weight="semibold" /></span>
+          <div className="ai-banner-body">
+            <span className="ai-banner-title">{t("正在执行停机操作")}</span>
+            <span className="ai-banner-text">
+              {t("正在等待宿主确认暂停或紧急切断；确认前已阻止冲突的普通控制与审批操作，您仍可随时再次点击「紧急切断 AI」。")}
+            </span>
           </div>
         </div>
       ) : null}
@@ -661,7 +682,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
             </span>
           </div>
           <div className="ai-banner-actions">
-            <button type="button" className="btn" data-testid="ai-refresh-stale" onClick={() => { void host.refresh(); }}>
+            <button type="button" className="btn" data-testid="ai-refresh-stale" disabled={stopping} onClick={() => { void host.refresh(); }}>
               <Symbol name="arrow.clockwise" size={12} weight="medium" />
               {t("立即刷新")}
             </button>
@@ -669,25 +690,44 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
         </div>
       ) : null}
 
-      {host.actionError ? (
-        <div className="ai-banner tone-danger" data-testid="ai-action-error">
-          <span className="ai-banner-icon"><Symbol name="exclamationmark.octagon.fill" size={14} weight="semibold" /></span>
-          <div className="ai-banner-body">
-            <span className="ai-banner-title">
-              {t("操作被拒绝")} · {errorCodeLabel(host.actionError.code)}
-            </span>
-            <span className="ai-banner-text">
-              {errorReasonMessage(host.actionError.reason, host.actionError.code)}
-              {host.actionError.missing ? ` (${escapeUntrustedText(host.actionError.missing, 64).text})` : ""}
-            </span>
+      {host.actionError ? (() => {
+        const err = host.actionError;
+        const missingSuffix = err.missing ? ` (${escapeUntrustedText(err.missing, 64).text})` : "";
+        const rawDetail = `${errorReasonMessage(err.reason, err.code)}${missingSuffix}`;
+        const compactDetail = rawDetail.replace(/[。.]$/, "");
+        const title = err.action === "cutoff"
+          ? t("紧急切断失败")
+          : err.action === "pause"
+            ? t("暂停 AI 失败")
+            : t("操作被拒绝");
+        const body = err.action === "cutoff"
+          ? format(
+              "紧急切断请求未获宿主确认（%@）。请勿假定 AI 已切断，请重试「紧急切断 AI」或使用全局急停键。",
+              compactDetail,
+            )
+          : err.action === "pause"
+            ? format(
+                "暂停 AI 请求未获宿主确认（%@）。请勿假定 AI 已暂停，请重试「暂停 AI」或直接点击「紧急切断 AI」。",
+                compactDetail,
+              )
+            : rawDetail;
+        return (
+          <div className="ai-banner tone-danger" data-testid="ai-action-error">
+            <span className="ai-banner-icon"><Symbol name="exclamationmark.octagon.fill" size={14} weight="semibold" /></span>
+            <div className="ai-banner-body">
+              <span className="ai-banner-title">
+                {title} · {errorCodeLabel(err.code)}
+              </span>
+              <span className="ai-banner-text">{body}</span>
+            </div>
+            <div className="ai-banner-actions">
+              <button type="button" className="btn" data-testid="ai-dismiss-error" onClick={host.clearActionError}>
+                {t("忽略")}
+              </button>
+            </div>
           </div>
-          <div className="ai-banner-actions">
-            <button type="button" className="btn" data-testid="ai-dismiss-error" onClick={host.clearActionError}>
-              {t("忽略")}
-            </button>
-          </div>
-        </div>
-      ) : null}
+        );
+      })() : null}
 
       {snap && breakerRemain !== null && breakerRemain > 0 ? (
         <div className="ai-banner tone-warning" data-testid="ai-breaker-banner">
@@ -984,9 +1024,11 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                 ? unverifiableMsg
                 : expired || host.stale
                   ? t("该审批已过期或快照已过期，无法批准。")
-                  : !canApproveGlobally
-                    ? t("当前处于暂停、实体手柄接管或安全门未就绪状态，无法批准。")
-                    : undefined;
+                  : stopping
+                    ? t("正在执行暂停或紧急切断，已阻止批准操作。")
+                    : !canApproveGlobally
+                      ? t("当前处于暂停、实体手柄接管或安全门未就绪状态，无法批准。")
+                      : undefined;
               const isExpanded = Boolean(expandedApprovals[item.id]);
               const showFullBinding = Boolean(fullBindingApprovals[item.id] && paramsView.formattedRequest);
               const activeText = showFullBinding && paramsView.formattedRequest
@@ -1081,7 +1123,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                         data-testid={`ai-approval-copy-${index}`}
                         onClick={() => {
                           void navigator.clipboard?.writeText(copySource).then(
-                            () => setCopiedApprovalId(item.id),
+                            () => { if (mountedRef.current) setCopiedApprovalId(item.id); },
                             () => undefined,
                           );
                         }}
@@ -1114,7 +1156,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                       type="button"
                       className="btn"
                       data-testid={`ai-reject-${index}`}
-                      disabled={host.busy}
+                      disabled={actionPending}
                       onClick={() => { void handleDecide(item.id, false); }}
                     >
                       <Symbol name="xmark.circle" size={12} weight="medium" />
@@ -1266,7 +1308,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                 className="ai-level-card"
                 data-testid={`ai-level-${level}`}
                 aria-pressed={selected}
-                disabled={!allowed || host.busy}
+                disabled={!allowed || actionPending}
                 onClick={() => selectLevel(level)}
               >
                 <div className="ai-level-head">
@@ -1316,7 +1358,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
               </div>
               <ToggleSwitch
                 checked={draft.guardrails.requirePerEnableApproval}
-                disabled={draft.level === "off" || host.busy}
+                disabled={draft.level === "off" || actionPending}
                 label={t("每次使能前二次人工确认")}
                 testId="ai-guard-require-approval"
                 onChange={(next) => updateGuardrail("requirePerEnableApproval", next)}
@@ -1339,7 +1381,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                 min={0}
                 max={3600}
                 step={1}
-                disabled={draft.level === "off" || host.busy}
+                disabled={draft.level === "off" || actionPending}
                 value={Number.isFinite(draft.guardrails.maxEnableDurationSeconds) ? draft.guardrails.maxEnableDurationSeconds : ""}
                 onChange={(e) => updateGuardrail("maxEnableDurationSeconds", e.target.value === "" ? Number.NaN : Number(e.target.value))}
               />
@@ -1350,7 +1392,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                     type="button"
                     className="ai-chip tabular"
                     aria-pressed={draft.guardrails.maxEnableDurationSeconds === sec}
-                    disabled={draft.level === "off" || host.busy}
+                    disabled={draft.level === "off" || actionPending}
                     onClick={() => updateGuardrail("maxEnableDurationSeconds", sec)}
                   >
                     {sec}s
@@ -1375,7 +1417,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                 min={0.05}
                 max={60}
                 step={0.05}
-                disabled={draft.level === "off" || host.busy}
+                disabled={draft.level === "off" || actionPending}
                 value={Number.isFinite(draft.guardrails.leaseIntervalSeconds) ? draft.guardrails.leaseIntervalSeconds : ""}
                 onChange={(e) => updateGuardrail("leaseIntervalSeconds", e.target.value === "" ? Number.NaN : Number(e.target.value))}
               />
@@ -1386,7 +1428,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                     type="button"
                     className="ai-chip tabular"
                     aria-pressed={draft.guardrails.leaseIntervalSeconds === sec}
-                    disabled={draft.level === "off" || host.busy}
+                    disabled={draft.level === "off" || actionPending}
                     onClick={() => updateGuardrail("leaseIntervalSeconds", sec)}
                   >
                     {sec}s
@@ -1416,7 +1458,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                 min={0}
                 max={100}
                 step={5}
-                disabled={draft.level === "off" || host.busy}
+                disabled={draft.level === "off" || actionPending}
                 value={Math.round(draft.guardrails.maxStickMagnitude * 100)}
                 onChange={(e) => updateGuardrail("maxStickMagnitude", Number(e.target.value) / 100)}
               />
@@ -1427,7 +1469,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                     type="button"
                     className="ai-chip tabular"
                     aria-pressed={Math.abs(draft.guardrails.maxStickMagnitude - mag) < 1e-6}
-                    disabled={draft.level === "off" || host.busy}
+                    disabled={draft.level === "off" || actionPending}
                     onClick={() => updateGuardrail("maxStickMagnitude", mag)}
                   >
                     {Math.round(mag * 100)}%
@@ -1452,7 +1494,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                 min={1}
                 max={86400}
                 step={10}
-                disabled={draft.level === "off" || host.busy}
+                disabled={draft.level === "off" || actionPending}
                 value={Number.isFinite(draft.guardrails.idleRevokeSeconds) ? draft.guardrails.idleRevokeSeconds : ""}
                 onChange={(e) => updateGuardrail("idleRevokeSeconds", e.target.value === "" ? Number.NaN : Number(e.target.value))}
               />
@@ -1463,7 +1505,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                     type="button"
                     className="ai-chip tabular"
                     aria-pressed={draft.guardrails.idleRevokeSeconds === sec}
-                    disabled={draft.level === "off" || host.busy}
+                    disabled={draft.level === "off" || actionPending}
                     onClick={() => updateGuardrail("idleRevokeSeconds", sec)}
                   >
                     {sec}s
@@ -1490,7 +1532,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                     className="ai-chip"
                     data-testid={`ai-guard-mode-${mode}`}
                     aria-pressed={pressed}
-                    disabled={locked || draft.level === "off" || host.busy}
+                    disabled={locked || draft.level === "off" || actionPending}
                     title={locked ? t("桌面 AI 控制子集不含单机练习赛") : undefined}
                     onClick={() => toggleAllowedMode(mode)}
                   >
@@ -1510,7 +1552,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
               </div>
               <ToggleSwitch
                 checked={draft.guardrails.allowVirtualInput}
-                disabled={draft.level === "off" || host.busy}
+                disabled={draft.level === "off" || actionPending}
                 label={t("允许发送虚拟手柄输入")}
                 testId="ai-guard-virtual-input"
                 onChange={(next) => updateGuardrail("allowVirtualInput", next)}
@@ -1527,7 +1569,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
               </div>
               <ToggleSwitch
                 checked={draft.guardrails.allowNT4Write}
-                disabled={draft.level === "off" || host.busy}
+                disabled={draft.level === "off" || actionPending}
                 label={t("允许写入 NT4 调参数据")}
                 testId="ai-guard-nt4-write"
                 onChange={(next) => updateGuardrail("allowNT4Write", next)}
@@ -1543,7 +1585,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                 placeholder={t("输入前缀，例如 /Tuning/")}
                 aria-label={t("NT4 写入主题前缀白名单")}
                 data-testid="ai-guard-prefix-input"
-                disabled={draft.level === "off" || host.busy}
+                disabled={draft.level === "off" || actionPending}
                 value={prefixInput}
                 onChange={(e) => { setPrefixInput(e.target.value); setPrefixError(""); }}
                 onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); handleAddPrefix(); } }}
@@ -1552,7 +1594,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                 type="button"
                 className="btn"
                 data-testid="ai-guard-prefix-add"
-                disabled={draft.level === "off" || host.busy || !prefixInput.trim()}
+                disabled={draft.level === "off" || actionPending || !prefixInput.trim()}
                 onClick={handleAddPrefix}
               >
                 <Symbol name="plus" size={12} weight="medium" />
@@ -1569,7 +1611,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                       type="button"
                       className="ai-prefix-remove"
                       aria-label={`${t("移除")} ${prefix}`}
-                      disabled={draft.level === "off" || host.busy}
+                      disabled={draft.level === "off" || actionPending}
                       onClick={() => handleRemovePrefix(prefix)}
                     >
                       <Symbol name="xmark.circle.fill" size={12} />
@@ -1636,7 +1678,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
             type="button"
             className="btn"
             data-testid="ai-reset-preset"
-            disabled={host.busy}
+            disabled={actionPending}
             onClick={handleResetToPreset}
           >
             {t("恢复档位默认")}
@@ -1645,7 +1687,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
             type="button"
             className="btn"
             data-testid="ai-revert-policy"
-            disabled={!dirty || !snap || host.busy}
+            disabled={!dirty || !snap || actionPending}
             onClick={handleRevertDraft}
           >
             <Symbol name="arrow.uturn.backward" size={12} weight="medium" />

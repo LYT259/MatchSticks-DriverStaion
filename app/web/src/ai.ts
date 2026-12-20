@@ -211,6 +211,7 @@ export interface AIHostError {
   code: string;
   reason: string;
   missing?: string;
+  action?: AIActionKind;
 }
 
 export type AIResult<T> =
@@ -277,6 +278,9 @@ registerTranslations({
   "AI 已关闭": "AI Off",
   "AI 检测中": "AI Checking",
   "AI 异常": "AI Error",
+  "AI 切断失败": "AI Cutoff Failed",
+  "AI 暂停失败": "AI Pause Failed",
+  "AI 停机中": "AI Stopping",
   "AI 快照过期": "AI Stale",
   "AI 已暂停": "AI Paused",
   "AI 熔断冷却": "AI Cooldown",
@@ -362,6 +366,15 @@ registerTranslations({
   "重试加载": "Retry",
   "立即刷新": "Refresh Now",
   "操作被拒绝": "Action Refused",
+  "紧急切断失败": "Emergency Cutoff Failed",
+  "暂停 AI 失败": "Pause AI Failed",
+  "紧急切断请求未获宿主确认（%@）。请勿假定 AI 已切断，请重试「紧急切断 AI」或使用全局急停键。":
+    "Emergency cutoff was not confirmed by the host (%@). Do not assume AI is cut off; retry Emergency Cutoff AI or use the global E-Stop key.",
+  "暂停 AI 请求未获宿主确认（%@）。请勿假定 AI 已暂停，请重试「暂停 AI」或直接点击「紧急切断 AI」。":
+    "Pause AI was not confirmed by the host (%@). Do not assume AI is paused; retry Pause AI or click Emergency Cutoff AI directly.",
+  "正在执行停机操作": "Stop Operation in Progress",
+  "正在等待宿主确认暂停或紧急切断；确认前已阻止冲突的普通控制与审批操作，您仍可随时再次点击「紧急切断 AI」。":
+    "Waiting for the host to confirm Pause or Emergency Cutoff. Conflicting control and approval actions are blocked until confirmed; Emergency Cutoff AI remains available.",
   "忽略": "Dismiss",
   "重试风暴熔断冷却中": "Retry-storm circuit breaker active",
   "短时间连续触发拒绝（窗口内 %d 次），当前冷却剩余 %@ 秒。期间控制请求将被自动拦截。":
@@ -433,6 +446,7 @@ registerTranslations({
   "拒绝": "Reject",
   "紧急切断": "Cutoff",
   "该审批已过期或快照已过期，无法批准。": "Cannot approve because this request or the snapshot has expired.",
+  "正在执行暂停或紧急切断，已阻止批准操作。": "Pause or emergency cutoff is in progress; approval is blocked.",
   "当前处于暂停、实体手柄接管或安全门未就绪状态，无法批准。": "Cannot approve while paused, under physical takeover, or blocked by safety gates.",
   "快照未就绪": "Snapshot unavailable",
 
@@ -658,6 +672,7 @@ registerTranslations({
   "方法不存在": "Method Not Found",
   "内部错误": "Internal Error",
   "通信异常": "IPC Error",
+  "网络异常": "Network Error",
   "响应格式异常": "Invalid Host Response",
   "状态冲突": "State Conflict",
 
@@ -687,6 +702,11 @@ registerTranslations({
   "系统生命周期监视不可用。": "System lifecycle monitoring is unavailable.",
   "未收到合法的宿主响应数据，已按安全失败处理。": "Host returned malformed or empty data; treated as fail-closed.",
   "与桌面后端的 IPC 调用失败。": "IPC call to the desktop backend failed.",
+  "与桌面宿主的连接中断或发生网络错误。": "Connection to the desktop host was interrupted or encountered a network error.",
+  "正在执行暂停或紧急切断，已阻止冲突的控制操作。": "Pause or emergency cutoff is in progress; conflicting control actions are blocked.",
+  "已有控制操作正在提交，请等待当前请求完成。": "Another control action is already in flight; wait for it to finish.",
+  "等待桌面宿主响应超时，状态尚未确认。": "Timed out waiting for the desktop host response; state is unconfirmed.",
+  "该操作已被更新的停机请求取代。": "This action was superseded by a newer stop request.",
   "导出的审计日志序号与当前屏幕展示的记录不一致（日志可能已轮转或发生变化），已取消导出；请先刷新日志后重试。":
     "Exported audit sequence numbers do not match the records currently shown on screen (the log may have rotated or changed); export aborted. Refresh the log and try again.",
 
@@ -1554,6 +1574,7 @@ export function errorCodeLabel(code: string): string {
     case "METHOD_NOT_FOUND": return t("方法不存在");
     case "INTERNAL_ERROR": return t("内部错误");
     case "IPC_ERROR": return t("通信异常");
+    case "NETWORK_ERROR": return t("网络异常");
     case "INVALID_RESPONSE": return t("响应格式异常");
     case "CONFLICT": return t("状态冲突");
     default: return code;
@@ -1601,6 +1622,17 @@ export function errorReasonMessage(reason: string | undefined, code?: string): s
       return t("未收到合法的宿主响应数据，已按安全失败处理。");
     case "invoke_rejected":
       return t("与桌面后端的 IPC 调用失败。");
+    case "network_error":
+    case "transport_disconnected":
+      return t("与桌面宿主的连接中断或发生网络错误。");
+    case "stop_in_progress":
+      return t("正在执行暂停或紧急切断，已阻止冲突的控制操作。");
+    case "action_in_progress":
+      return t("已有控制操作正在提交，请等待当前请求完成。");
+    case "timeout":
+      return t("等待桌面宿主响应超时，状态尚未确认。");
+    case "superseded_by_stop":
+      return t("该操作已被更新的停机请求取代。");
     case "audit_export_page_mismatch":
       return t("导出的审计日志序号与当前屏幕展示的记录不一致（日志可能已轮转或发生变化），已取消导出；请先刷新日志后重试。");
     default:
@@ -2109,8 +2141,11 @@ export const aiClient = {
 
 export type AIBadgeTone = "neutral" | "accent" | "success" | "warning" | "danger";
 
+export type AIActionKind = "normal" | "pause" | "cutoff";
+
 export interface AIActionOptions {
   priority?: "normal" | "stop";
+  kind?: AIActionKind;
 }
 
 export interface AIHostStateView {
@@ -2139,7 +2174,34 @@ export interface AIBadgePresentation {
   tooltip: string;
 }
 
-export function deriveAIBadge(host: Pick<AIHostStateView, "snapshot" | "loading" | "stale" | "loadError">): AIBadgePresentation {
+export function deriveAIBadge(
+  host: Pick<AIHostStateView, "snapshot" | "loading" | "stale" | "loadError"> &
+    Partial<Pick<AIHostStateView, "actionError" | "stopping">>,
+): AIBadgePresentation {
+  if (host.actionError?.action === "cutoff") {
+    return {
+      tone: "danger",
+      symbol: "exclamationmark.triangle.fill",
+      label: t("AI 切断失败"),
+      tooltip: `${t("紧急切断失败")} · ${errorReasonMessage(host.actionError.reason, host.actionError.code)} — ${t("点击打开「AI 控制与权限」")}`,
+    };
+  }
+  if (host.actionError?.action === "pause") {
+    return {
+      tone: "danger",
+      symbol: "exclamationmark.triangle.fill",
+      label: t("AI 暂停失败"),
+      tooltip: `${t("暂停 AI 失败")} · ${errorReasonMessage(host.actionError.reason, host.actionError.code)} — ${t("点击打开「AI 控制与权限」")}`,
+    };
+  }
+  if (host.stopping) {
+    return {
+      tone: "warning",
+      symbol: "pause",
+      label: t("AI 停机中"),
+      tooltip: `${t("正在执行停机操作")} — ${t("点击打开「AI 控制与权限」")}`,
+    };
+  }
   if (host.loadError && !host.snapshot) {
     return {
       tone: "danger",
@@ -2234,9 +2296,12 @@ export function deriveAIBadge(host: Pick<AIHostStateView, "snapshot" | "loading"
 }
 
 export function deriveAINavIndicator(
-  host?: Pick<AIHostStateView, "snapshot" | "stale" | "loadError">,
+  host?: Pick<AIHostStateView, "snapshot" | "stale" | "loadError"> &
+    Partial<Pick<AIHostStateView, "actionError" | "stopping">>,
 ): "active" | "warning" | "live" | "danger" | undefined {
   if (!host) return undefined;
+  if (host.actionError?.action === "cutoff" || host.actionError?.action === "pause") return "danger";
+  if (host.stopping) return "warning";
   if (host.loadError && !host.snapshot) return "danger";
   if (host.stale) return "warning";
   const snap = host.snapshot;

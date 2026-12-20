@@ -1,7 +1,6 @@
 import { useState, type ReactNode } from "react";
 import type { CoreStatus } from "../core";
-import type { AIHostError, AISnapshot } from "../ai";
-import { AIHostProvider, useAIHostController } from "../aiHost";
+import { AIHostProvider, useAIHostController, type AIFrozenFixture } from "../aiHost";
 import { derive, type Derived } from "../status";
 import { useCoreStatus } from "../hooks";
 import { pageTitle, Sidebar, type Page } from "./Sidebar";
@@ -16,7 +15,7 @@ export function AppShell({ render, reference }: {
     status: CoreStatus;
     team: number;
     systemDark: boolean;
-    aiFixture?: { snapshot: AISnapshot | null; stale?: boolean; loadError?: AIHostError | null } | null;
+    aiFixture?: AIFrozenFixture | null;
   };
 }) {
   const [statePage, setStatePage] = useState<Page>("operation");

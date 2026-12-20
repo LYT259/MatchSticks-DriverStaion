@@ -1047,6 +1047,9 @@ if (HAS_NODE_MODULES) {
 
       const cases = [
         { name: "loadError", host: { snapshot: null, loading: false, stale: false, loadError: { code: "DENIED_BY_POLICY", reason: "desktop_window_required" } }, zh: "AI 异常", en: "AI Error" },
+        { name: "cutoffError", host: { snapshot: makeSnapshot(), loading: false, stale: false, loadError: null, actionError: { code: "IPC_ERROR", reason: "invoke_rejected", action: "cutoff" }, stopping: false }, zh: "AI 切断失败", en: "AI Cutoff Failed" },
+        { name: "pauseError", host: { snapshot: makeSnapshot(), loading: false, stale: false, loadError: null, actionError: { code: "NETWORK_ERROR", reason: "network_error", action: "pause" }, stopping: false }, zh: "AI 暂停失败", en: "AI Pause Failed" },
+        { name: "stopping", host: { snapshot: makeSnapshot(), loading: false, stale: false, loadError: null, actionError: null, stopping: true }, zh: "AI 停机中", en: "AI Stopping" },
         { name: "stale", host: { snapshot: makeSnapshot(), loading: false, stale: true, loadError: null }, zh: "AI 快照过期", en: "AI Stale" },
         { name: "approval", host: { snapshot: makeSnapshot({ pending: [{ id: "p1", request: { session: "s1", method: "enable", target: "127.0.0.1", params: {}, leaseId: null }, secondsRemaining: 10, untrusted: true }] }), loading: false, stale: false, loadError: null }, zh: "AI 待审批 · 1", en: "AI Approval · 1" },
         { name: "controlling", host: { snapshot: makeSnapshot({ owner: "s1", safety: { ...makeSnapshot().safety, enabled: true }, lease: { ...makeSnapshot().lease, hardStopSecondsRemaining: 4.2 } }), loading: false, stale: false, loadError: null }, zh: "AI 控车中 · 4.2s", en: "AI Controlling · 4.2s" },
@@ -1075,7 +1078,7 @@ if (HAS_NODE_MODULES) {
       // 全量参考夹具状态在英文模式下零中文泄漏
       mod.forceLanguage("en");
       const enDerived = mod.derive(status);
-      for (const aiState of ["off", "listening", "controlling", "approval", "physical", "stale", "error"]) {
+      for (const aiState of ["off", "listening", "controlling", "approval", "physical", "stale", "error", "stopping", "cutoffError"]) {
         const ref = mod.referenceAIFixture(aiState);
         const enPage = render(mod.AIControlPage, {
           status,
@@ -1088,8 +1091,9 @@ if (HAS_NODE_MODULES) {
             staleSeconds: ref.hostFixture.stale ? 12 : 0,
             lastUpdatedAt: Date.now(),
             loadError: ref.hostFixture.loadError ?? null,
-            actionError: aiState === "error" ? { code: "DENIED_BY_POLICY", reason: "policy_relaxation_requires_disabled" } : null,
+            actionError: ref.hostFixture.actionError ?? (aiState === "error" ? { code: "DENIED_BY_POLICY", reason: "policy_relaxation_requires_disabled" } : null),
             busy: false,
+            stopping: Boolean(ref.hostFixture.stopping),
             refresh: async () => undefined,
             applySnapshotResult: () => false,
             runSnapshotAction: async () => ({ ok: false, error: { code: "UNAVAILABLE", reason: "desktop_unavailable" } }),
@@ -1760,6 +1764,581 @@ if (HAS_NODE_MODULES) {
       }, "en");
       assert.ok(enStale.byTestId.has("ai-cli-stale-banner"));
       assert.equal(mod.hasCJK(enStale.html), false, "#319 CLI 过期态英文模式不得泄漏中文");
+    });
+
+    await t.test("13. #372 切断/暂停等待拦截冲突普通操作、失败防吞错、优先级与乱序、卸载及恢复全覆盖", async () => {
+      function createDeferred() {
+        let resolve;
+        let reject;
+        const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+        return { promise, resolve, reject };
+      }
+
+      const approvalItem = {
+        id: "req-372-1",
+        request: { session: "s-1", method: "nt.set", target: "127.0.0.1", params: { topic: "/Tuning/kP", type: "double", value: 0.5 }, leaseId: null },
+        rawParamsJson: '{"topic":"/Tuning/kP","type":"double","value":0.5}',
+        rawRequestJson: '{"leaseId":null,"method":"nt.set","params":{"topic":"/Tuning/kP","type":"double","value":0.5},"session":"s-1","target":"127.0.0.1"}',
+        secondsRemaining: 24,
+        untrusted: true,
+      };
+      const approvalSnap = makeSnapshot({
+        policy: { level: "askBeforeAct", guardrails: mod.presetGuardrails("askBeforeAct") },
+        listening: true,
+        paused: false,
+        pending: [approvalItem],
+      });
+      const pausedSnap = makeSnapshot({
+        policy: { level: "askBeforeAct", guardrails: mod.presetGuardrails("askBeforeAct") },
+        listening: true,
+        paused: true,
+        pending: [],
+        lastStop: "pause",
+      });
+      const pausedNotListeningSnap = makeSnapshot({
+        policy: { level: "askBeforeAct", guardrails: mod.presetGuardrails("askBeforeAct") },
+        listening: false,
+        paused: true,
+        pending: [approvalItem],
+        lastStop: "pause",
+      });
+      const cutoffSnap = makeSnapshot({
+        policy: { level: "off", guardrails: mod.presetGuardrails("off") },
+        listening: false,
+        paused: false,
+        pending: [],
+        lastStop: "cutoff",
+      });
+      const cutoffSnap2 = makeSnapshot({
+        policy: { level: "off", guardrails: mod.presetGuardrails("off") },
+        listening: false,
+        paused: false,
+        pending: [],
+        lastStop: "cutoff",
+        lastCommand: "cutoff-v2",
+      });
+      const simStoppedSnap = makeSnapshot({
+        policy: { level: "simOnly", guardrails: mod.presetGuardrails("simOnly") },
+        listening: false,
+        paused: false,
+        pending: [],
+      });
+      const simListeningSnap = makeSnapshot({
+        policy: { level: "simOnly", guardrails: mod.presetGuardrails("simOnly") },
+        listening: true,
+        paused: false,
+        pending: [],
+      });
+
+      const queues = {
+        ai_snapshot: [],
+        ai_decide: [],
+        ai_pause: [],
+        ai_cutoff: [],
+        ai_policy_update: [],
+        ai_listen: [],
+        ai_resume: [],
+      };
+      let liveSnapshot = approvalSnap;
+
+      const pushDeferred = (cmd) => {
+        const d = createDeferred();
+        queues[cmd].push(d);
+        return d;
+      };
+
+      const resetHandler = () => {
+        invokeCalls.length = 0;
+        for (const k of Object.keys(queues)) queues[k].length = 0;
+        setInvokeHandler((cmd) => {
+          if (queues[cmd] && queues[cmd].length > 0) {
+            return queues[cmd].shift().promise;
+          }
+          if (cmd === "ai_audit_page") return Promise.resolve({ ok: true, data: { records: [], nextBefore: null } });
+          if (cmd === "ai_cli_health") return Promise.resolve({ ok: true, data: makeCLIHealth({ listening: liveSnapshot.listening }) });
+          return Promise.resolve({ ok: true, data: liveSnapshot });
+        });
+      };
+
+      const status = makeStatus();
+      const derived = mod.derive(status);
+      let latestHost = null;
+
+      function ControlledPage({ activePage = true, showPage = true }) {
+        const host = mod.useAIHostController({ activePage });
+        latestHost = host;
+        if (!showPage) {
+          return mod.StatusBar({ status, derived, onNavigate: () => {}, ai: host });
+        }
+        return mod.AIControlPage({
+          status,
+          derived,
+          hostOverride: host,
+          fixtures: { auditPage: { records: [], nextBefore: null }, cliHealth: makeCLIHealth() },
+        });
+      }
+
+      // ------------------------------------------------------------------
+      // 场景 1：切断先发，普通批准/拒绝/策略尝试后发（#372 原始复现 + 控制器同步硬拦截）
+      // ------------------------------------------------------------------
+      resetHandler();
+      let mounted = mount(ControlledPage, { activePage: true, showPage: true }, "zh");
+      await mounted.act(async () => undefined);
+      invokeCalls.length = 0;
+
+      const cut1 = pushDeferred("ai_cutoff");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      assert.equal(latestHost.stopping, true, "ai_cutoff 等待期间 stopping 必须为 true");
+      assert.ok(mounted.byTestId.has("ai-stopping-banner"), "等待停机期间应显示停机进行中横幅");
+      assert.equal(mounted.byTestId.get("ai-approve-0")?.props.disabled, true, "切断等待期间批准按钮必须禁用");
+      assert.equal(mounted.byTestId.get("ai-reject-0")?.props.disabled, true, "切断等待期间拒绝按钮必须禁用");
+      assert.equal(mounted.byTestId.get("ai-level-simOnly")?.props.disabled, true, "切断等待期间策略档位按钮必须禁用");
+      assert.equal(mounted.byTestId.get("ai-apply-policy")?.props.disabled, true, "切断等待期间应用策略必须禁用");
+      assert.equal(mounted.byTestId.get("ai-cutoff")?.props.disabled, false, "切断等待期间顶部紧急切断必须保持可用");
+      assert.equal(mounted.byTestId.get("ai-approval-cutoff-0")?.props.disabled, false, "切断等待期间审批卡紧急切断必须保持可用");
+      assert.equal(mounted.byTestId.get("ai-pause")?.props.disabled, false, "切断等待期间暂停入口保持可用");
+
+      // 即使绕过 disabled 直接调 onClick 或 runSnapshotAction（模拟同帧连点/竞态），控制器层也必须阻止发出 ai_decide
+      let blockedRes = null;
+      await mounted.act(async () => {
+        mounted.byTestId.get("ai-approve-0").props.onClick();
+        blockedRes = await latestHost.runSnapshotAction(() => mod.aiClient.decide("req-372-1", true));
+      });
+      assert.equal(blockedRes.ok, false);
+      assert.equal(blockedRes.error.code, "ABORTED_BY_STOP_REQUEST");
+      assert.equal(blockedRes.error.reason, "stop_in_progress");
+      assert.deepEqual(
+        invokeCalls.map((c) => c.command),
+        ["ai_cutoff"],
+        "切断等待期间绝不得发出冲突的 ai_decide 命令",
+      );
+
+      // 切断返回 IPC_ERROR / invoke_rejected：必须明确展示紧急切断失败横幅，不可被吞掉
+      await mounted.act(() => {
+        cut1.resolve({ ok: false, error: { code: "IPC_ERROR", reason: "invoke_rejected" } });
+      });
+      assert.equal(latestHost.stopping, false);
+      assert.equal(latestHost.actionError?.code, "IPC_ERROR");
+      assert.equal(latestHost.actionError?.reason, "invoke_rejected");
+      assert.equal(latestHost.actionError?.action, "cutoff");
+      assert.ok(mounted.byTestId.has("ai-action-error"), "切断失败后必须显示 ai-action-error 横幅");
+      assert.ok(mounted.html.includes("紧急切断失败"), "中文错误横幅必须明确告知紧急切断失败");
+      assert.ok(mounted.html.includes("请勿假定 AI 已切断"), "中文错误横幅必须给出明确安全指引");
+
+      // 校验英文模式下切断失败横幅清晰且零中文泄漏
+      const enCutoffFail = render(mod.AIControlPage, {
+        status,
+        derived: mod.derive(status),
+        hostOverride: latestHost,
+        fixtures: { auditPage: { records: [], nextBefore: null }, cliHealth: makeCLIHealth() },
+      }, "en");
+      assert.ok(enCutoffFail.byTestId.has("ai-action-error"));
+      assert.ok(enCutoffFail.html.includes("Emergency Cutoff Failed"));
+      assert.ok(enCutoffFail.html.includes("Do not assume AI is cut off"));
+      assert.equal(mod.hasCJK(enCutoffFail.html), false, "切断失败英文模式不得泄漏中文");
+      mod.forceLanguage("zh");
+
+      // ------------------------------------------------------------------
+      // 场景 2：切断失败与后台刷新、后续普通操作成功交错（绝不得吞掉切断失败提示）
+      // ------------------------------------------------------------------
+      const interimRefresh = pushDeferred("ai_snapshot");
+      const refreshPromise1 = latestHost.refresh();
+      await mounted.act(() => {
+        interimRefresh.resolve({ ok: true, data: approvalSnap });
+      });
+      await refreshPromise1;
+      assert.equal(latestHost.actionError?.action, "cutoff", "后台刷新成功不得吞掉切断失败错误");
+      assert.ok(mounted.byTestId.has("ai-action-error"));
+
+      // 切断失败后，即使普通操作（如 ai_decide）随后成功返回，也不得吞掉未确认的切断失败告警
+      const postFailDecide = pushDeferred("ai_decide");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-approve-0").props.onClick();
+      });
+      await mounted.act(() => {
+        postFailDecide.resolve({ ok: true, data: approvalSnap });
+      });
+      assert.equal(latestHost.actionError?.action, "cutoff", "普通操作成功不得吞掉未确认的切断失败错误");
+      assert.ok(mounted.byTestId.has("ai-action-error"));
+
+      // 只有重试切断成功（或人工点击忽略）才清除切断失败错误
+      const retryCutOk = pushDeferred("ai_cutoff");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      assert.equal(latestHost.actionError?.action, "cutoff", "重试切断在途期间应保留旧切断失败警示直至确认成功");
+      liveSnapshot = cutoffSnap;
+      await mounted.act(() => {
+        retryCutOk.resolve({ ok: true, data: cutoffSnap });
+      });
+      assert.equal(latestHost.actionError, null, "重试切断成功后应清除切断失败提示");
+      assert.equal(latestHost.snapshot?.policy.level, "off");
+
+      // ------------------------------------------------------------------
+      // 场景 3：普通批准先发，切断后发（批准先成功、切断后失败；以及切断先失败、批准后成功）
+      // ------------------------------------------------------------------
+      liveSnapshot = approvalSnap;
+      await mounted.act(async () => {
+        await latestHost.refresh();
+      });
+      invokeCalls.length = 0;
+
+      // 3a: 普通批准先发（挂起）-> 切断后发（不禁用，保留 #315）-> 批准先返回成功 -> 切断后返回 IPC_ERROR
+      const firstApprove = pushDeferred("ai_decide");
+      const secondCut = pushDeferred("ai_cutoff");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-approve-0").props.onClick();
+      });
+      assert.equal(latestHost.busy, true);
+      assert.equal(mounted.byTestId.get("ai-cutoff")?.props.disabled, false, "#315：普通批准等待期间紧急切断必须可用");
+      assert.equal(mounted.byTestId.get("ai-approval-cutoff-0")?.props.disabled, false);
+      assert.equal(mounted.byTestId.get("ai-pause")?.props.disabled, false);
+
+      // 快速连点普通批准：同一帧内重复触发不得发出第二条 ai_decide
+      let dupNormalRes = null;
+      await mounted.act(async () => {
+        dupNormalRes = await latestHost.runSnapshotAction(() => mod.aiClient.decide("req-372-1", true));
+      });
+      assert.equal(dupNormalRes.ok, false);
+      assert.equal(dupNormalRes.error.code, "CONFLICT");
+      assert.equal(invokeCalls.filter((c) => c.command === "ai_decide").length, 1, "普通操作快速连点不得重复下发");
+
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      assert.deepEqual(invokeCalls.map((c) => c.command), ["ai_decide", "ai_cutoff"]);
+
+      // 批准先返回成功（已被切断取代），切断随后返回网络错误
+      await mounted.act(() => {
+        firstApprove.resolve({ ok: true, data: approvalSnap });
+      });
+      await mounted.act(() => {
+        secondCut.resolve({ ok: false, error: { code: "NETWORK_ERROR", reason: "network_error" } });
+      });
+      assert.equal(latestHost.actionError?.code, "NETWORK_ERROR", "先发批准先成功不得吞掉后发切断的失败提示");
+      assert.equal(latestHost.actionError?.action, "cutoff");
+      assert.ok(mounted.byTestId.has("ai-action-error"));
+      assert.ok(mounted.html.includes("网络异常"));
+
+      // 3b: 普通批准先发 -> 切断后发 -> 切断先返回失败 -> 旧批准后返回成功（同样不得吞错或覆盖状态）
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-dismiss-error").props.onClick();
+      });
+      assert.equal(latestHost.actionError, null);
+      const approveBeforeCutFail = pushDeferred("ai_decide");
+      const fastFailCut = pushDeferred("ai_cutoff");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-approve-0").props.onClick();
+      });
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      await mounted.act(() => {
+        fastFailCut.reject(new Error("ipc channel closed"));
+      });
+      assert.equal(latestHost.actionError?.code, "IPC_ERROR");
+      assert.equal(latestHost.actionError?.action, "cutoff");
+      await mounted.act(() => {
+        approveBeforeCutFail.resolve({ ok: true, data: approvalSnap });
+      });
+      assert.equal(latestHost.actionError?.code, "IPC_ERROR", "迟到的旧批准成功不得清掉切断失败提示");
+      assert.equal(latestHost.actionError?.action, "cutoff");
+
+      // 3c: 策略更新在途时被切断取代，切断先成功后，迟到的策略更新不得覆盖草稿或快照
+      const pendingPolicy = pushDeferred("ai_policy_update");
+      const winningCut = pushDeferred("ai_cutoff");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-dismiss-error").props.onClick();
+      });
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-level-simOnly").props.onClick();
+      });
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-apply-policy").props.onClick();
+      });
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      liveSnapshot = cutoffSnap;
+      await mounted.act(() => {
+        winningCut.resolve({ ok: true, data: cutoffSnap });
+      });
+      await mounted.act(() => {
+        pendingPolicy.resolve({ ok: true, data: simStoppedSnap });
+      });
+      assert.equal(latestHost.snapshot?.policy.level, "off", "迟到的策略更新不得覆盖切断后的 off 快照");
+      assert.equal(mounted.byTestId.get("ai-level-off")?.props["aria-pressed"], true, "迟到的策略更新不得把草稿覆盖回 simOnly");
+
+      // ------------------------------------------------------------------
+      // 场景 4：暂停等待拦截冲突普通操作 + 暂停与切断双向交错（含多次暂停乱序）
+      // ------------------------------------------------------------------
+      liveSnapshot = pausedNotListeningSnap;
+      await mounted.act(async () => {
+        await latestHost.refresh();
+      });
+      invokeCalls.length = 0;
+
+      // 4a: 暂停等待期间，监听/恢复/批准/拒绝/策略全部禁用；切断仍可立即升级
+      const pauseWait = pushDeferred("ai_pause");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-pause").props.onClick();
+      });
+      assert.equal(latestHost.stopping, true);
+      assert.equal(mounted.byTestId.get("ai-listen")?.props.disabled, true, "暂停等待期间启动监听必须禁用");
+      assert.equal(mounted.byTestId.get("ai-resume")?.props.disabled, true, "暂停等待期间恢复按钮必须禁用");
+      assert.equal(mounted.byTestId.get("ai-approve-0")?.props.disabled, true, "暂停等待期间批准按钮必须禁用");
+      assert.equal(mounted.byTestId.get("ai-reject-0")?.props.disabled, true, "暂停等待期间拒绝按钮必须禁用");
+      assert.equal(mounted.byTestId.get("ai-cutoff")?.props.disabled, false, "暂停等待期间必须允许升级为紧急切断");
+
+      // 暂停先发 -> 切断后发 -> 暂停先成功，切断后失败：切断失败不得被暂停成功吞掉
+      const escalatedCutFail = pushDeferred("ai_cutoff");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      await mounted.act(() => {
+        pauseWait.resolve({ ok: true, data: pausedSnap });
+      });
+      await mounted.act(() => {
+        escalatedCutFail.resolve({ ok: false, error: { code: "IPC_ERROR", reason: "invoke_rejected" } });
+      });
+      assert.equal(latestHost.actionError?.action, "cutoff", "暂停成功不得吞掉更新的切断失败");
+      assert.ok(mounted.byTestId.has("ai-action-error"));
+
+      // 4b: 切断先发 -> 暂停后发（反向交错）：暂停先成功不得吞掉切断失败；切断先成功不得被后到暂停覆盖
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-dismiss-error").props.onClick();
+      });
+      const cutFirstFail = pushDeferred("ai_cutoff");
+      const pauseDuringCut1 = pushDeferred("ai_pause");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-pause").props.onClick();
+      });
+      await mounted.act(() => {
+        pauseDuringCut1.resolve({ ok: true, data: pausedSnap });
+      });
+      await mounted.act(() => {
+        cutFirstFail.resolve({ ok: false, error: { code: "IPC_ERROR", reason: "invoke_rejected" } });
+      });
+      assert.equal(latestHost.actionError?.action, "cutoff", "切断在途时点暂停并先成功，不得吞掉切断失败");
+
+      const cutFirstOk = pushDeferred("ai_cutoff");
+      const pauseDuringCut2 = pushDeferred("ai_pause");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-pause").props.onClick();
+      });
+      liveSnapshot = cutoffSnap;
+      await mounted.act(() => {
+        cutFirstOk.resolve({ ok: true, data: cutoffSnap });
+      });
+      await mounted.act(() => {
+        pauseDuringCut2.resolve({ ok: true, data: pausedSnap });
+      });
+      assert.equal(latestHost.snapshot?.policy.level, "off", "切断先成功后，切断期间发出的暂停迟到不得把 off 覆盖回 askBeforeAct");
+      assert.equal(latestHost.actionError, null);
+
+      // 4c: 多次暂停乱序（后发暂停失败，先发暂停后返回成功不得覆盖失败）
+      liveSnapshot = approvalSnap;
+      await mounted.act(async () => {
+        await latestHost.refresh();
+      });
+      const pauseOld = pushDeferred("ai_pause");
+      const pauseNew = pushDeferred("ai_pause");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-pause").props.onClick();
+      });
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-pause").props.onClick();
+      });
+      await mounted.act(() => {
+        pauseNew.resolve({ ok: false, error: { code: "IPC_ERROR", reason: "invoke_rejected" } });
+      });
+      await mounted.act(() => {
+        pauseOld.resolve({ ok: true, data: pausedSnap });
+      });
+      assert.equal(latestHost.actionError?.action, "pause", "旧暂停响应不得覆盖更新暂停的失败状态");
+      assert.ok(mounted.html.includes("暂停 AI 失败"));
+
+      // ------------------------------------------------------------------
+      // 场景 5：多次切断响应乱序（全组合：新成功/旧失败、新失败/旧成功、新成功/旧成功）
+      // ------------------------------------------------------------------
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-dismiss-error").props.onClick();
+      });
+
+      // 5a: cutoff#1 慢失败，cutoff#2 快成功 -> 保持 cutoff#2 快照且不误报旧失败
+      const cutOldFail = pushDeferred("ai_cutoff");
+      const cutNewOk = pushDeferred("ai_cutoff");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      liveSnapshot = cutoffSnap2;
+      await mounted.act(() => {
+        cutNewOk.resolve({ ok: true, data: cutoffSnap2 });
+      });
+      assert.equal(latestHost.stopping, true, "尚有在途切断请求时 stopping 保持为 true");
+      await mounted.act(() => {
+        cutOldFail.resolve({ ok: false, error: { code: "IPC_ERROR", reason: "invoke_rejected" } });
+      });
+      assert.equal(latestHost.stopping, false);
+      assert.equal(latestHost.snapshot?.lastCommand, "cutoff-v2");
+      assert.equal(latestHost.actionError, null, "旧切断失败不得覆盖更新切断的成功结果");
+
+      // 5b: cutoff#1 慢成功（旧快照），cutoff#2 快失败 -> 保持最新切断失败告警且不被旧成功覆盖
+      const cutOldOk = pushDeferred("ai_cutoff");
+      const cutNewFail = pushDeferred("ai_cutoff");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      await mounted.act(() => {
+        cutNewFail.resolve({ ok: false, error: { code: "TIMEOUT", reason: "timeout" } });
+      });
+      await mounted.act(() => {
+        cutOldOk.resolve({ ok: true, data: approvalSnap });
+      });
+      assert.equal(latestHost.stopping, false);
+      assert.equal(latestHost.actionError?.code, "TIMEOUT", "旧切断成功不得吞掉最新切断的超时失败");
+      assert.equal(latestHost.actionError?.action, "cutoff");
+      assert.equal(latestHost.snapshot?.policy.level, "off", "旧切断响应不得覆盖较新的 off 状态");
+
+      // 5c: cutoff#1 与 cutoff#2 均成功但乱序返回 -> 保留更新快照 cutoffSnap2
+      const cutOldSnap = pushDeferred("ai_cutoff");
+      const cutNewSnap = pushDeferred("ai_cutoff");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      await mounted.act(() => {
+        cutNewSnap.resolve({ ok: true, data: cutoffSnap2 });
+      });
+      await mounted.act(() => {
+        cutOldSnap.resolve({ ok: true, data: cutoffSnap });
+      });
+      assert.equal(latestHost.snapshot?.lastCommand, "cutoff-v2", "先发后到的旧切断快照不得覆盖新切断快照");
+      assert.equal(latestHost.actionError, null);
+
+      // ------------------------------------------------------------------
+      // 场景 6：页面切换与完整卸载及重新挂载恢复
+      // ------------------------------------------------------------------
+      // 6a: 切断在途时切离 AI 页（AIControlPage 卸载，useAIHostController 存活）-> 切断失败 -> 状态栏红标 -> 切回 AI 页仍见失败横幅
+      liveSnapshot = approvalSnap;
+      await mounted.act(async () => {
+        await latestHost.refresh();
+      });
+      const cutDuringSwitch = pushDeferred("ai_cutoff");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-cutoff").props.onClick();
+      });
+      mounted.rerender({ activePage: false, showPage: false });
+      assert.ok(mounted.html.includes("AI 停机中"), "切离 AI 页时顶部状态栏应显示停机中");
+      await mounted.act(() => {
+        cutDuringSwitch.resolve({ ok: false, error: { code: "IPC_ERROR", reason: "invoke_rejected" } });
+      });
+      assert.ok(mounted.html.includes("AI 切断失败"), "切离 AI 页期间切断失败必须在状态栏显著警示");
+      mounted.rerender({ activePage: true, showPage: true });
+      await mounted.act(async () => undefined);
+      assert.ok(mounted.byTestId.has("ai-action-error"), "切回 AI 页后切断失败横幅仍须可见，不得被回页刷新吞掉");
+      assert.equal(latestHost.actionError?.action, "cutoff");
+
+      // 6b: 整页控制器卸载期间存在在途切断/刷新，resolve 与 reject 均不抛异常
+      const unmountCut = pushDeferred("ai_cutoff");
+      const unmountCutPromise = latestHost.runSnapshotAction(() => mod.aiClient.cutoff(), { priority: "stop", kind: "cutoff" });
+      mounted.unmount();
+      unmountCut.reject(new Error("unmounted transport error"));
+      const unmountRes = await unmountCutPromise;
+      assert.equal(unmountRes.ok, false);
+      assert.equal(unmountRes.error.code, "IPC_ERROR");
+
+      // ------------------------------------------------------------------
+      // 场景 7：重新挂载后正常恢复操作（切断 -> 重新应用策略 -> 启动监听 -> 暂停 -> 恢复 -> 批准）
+      // ------------------------------------------------------------------
+      resetHandler();
+      liveSnapshot = cutoffSnap;
+      mounted = mount(ControlledPage, { activePage: true, showPage: true }, "zh");
+      await mounted.act(async () => undefined);
+      assert.equal(latestHost.stopping, false);
+      assert.equal(latestHost.busy, false);
+      assert.equal(latestHost.actionError, null);
+      assert.equal(mounted.byTestId.get("ai-current-level")?.props.children, "关闭");
+
+      // 选择 simOnly 并应用策略
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-level-simOnly").props.onClick();
+      });
+      assert.equal(mounted.byTestId.get("ai-apply-policy")?.props.disabled, false);
+      const applyDef = pushDeferred("ai_policy_update");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-apply-policy").props.onClick();
+      });
+      liveSnapshot = simStoppedSnap;
+      await mounted.act(() => {
+        applyDef.resolve({ ok: true, data: simStoppedSnap });
+      });
+      assert.equal(latestHost.snapshot?.policy.level, "simOnly");
+      assert.equal(mounted.byTestId.get("ai-listen")?.props.disabled, false);
+
+      // 启动本机监听
+      const listenDef = pushDeferred("ai_listen");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-listen").props.onClick();
+      });
+      liveSnapshot = simListeningSnap;
+      await mounted.act(() => {
+        listenDef.resolve({ ok: true, data: simListeningSnap });
+      });
+      assert.equal(latestHost.snapshot?.listening, true);
+
+      // 暂停 -> 恢复
+      const pauseRec = pushDeferred("ai_pause");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-pause").props.onClick();
+      });
+      liveSnapshot = pausedSnap;
+      await mounted.act(() => {
+        pauseRec.resolve({ ok: true, data: pausedSnap });
+      });
+      assert.equal(latestHost.snapshot?.paused, true);
+      assert.equal(mounted.byTestId.get("ai-resume")?.props.disabled, false);
+
+      const resumeRec = pushDeferred("ai_resume");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-resume").props.onClick();
+      });
+      liveSnapshot = approvalSnap;
+      await mounted.act(() => {
+        resumeRec.resolve({ ok: true, data: approvalSnap });
+      });
+      assert.equal(latestHost.snapshot?.paused, false);
+      assert.equal(mounted.byTestId.get("ai-approve-0")?.props.disabled, false);
+
+      // 正常批准一次
+      const approveRec = pushDeferred("ai_decide");
+      await mounted.act(() => {
+        mounted.byTestId.get("ai-approve-0").props.onClick();
+      });
+      liveSnapshot = simListeningSnap;
+      await mounted.act(() => {
+        approveRec.resolve({ ok: true, data: simListeningSnap });
+      });
+      assert.equal(latestHost.busy, false);
+      assert.equal(latestHost.actionError, null);
+      assert.equal(latestHost.snapshot?.pending.length, 0);
+      mounted.unmount();
     });
 
   });

@@ -1401,6 +1401,30 @@ final class DSModel {
                 }
                 return
             }
+            if soundSource == .operatorAction {
+                switch aiHost.commitOperatorEnableFromMainActor(expectedMode: mode) {
+                case .committed:
+                    break
+                case .modeMismatch:
+                    syncStateFromAIHost()
+                    log("拒绝使能：控制模式已切换为 \(mode.displayName)，请确认后重新使能")
+                    return
+                case .controlOccupied:
+                    if aiEngaged {
+                        aiHost.stopFromMainActor(reason: "operator", estop: estopEngaged, pauseAI: true, flushNow: true)
+                        refreshAIState()
+                        log(tr("拒绝使能：%@", tr("AI 控制或待审批进行中，请先暂停或切断 AI 后再手动使能。")))
+                    } else {
+                        syncStateFromAIHost()
+                        log("拒绝使能：控制状态正在变化，请重新确认")
+                    }
+                    return
+                case .safetyStopped:
+                    syncStateFromAIHost()
+                    log("拒绝使能：安全状态已变化，请重新确认")
+                    return
+                }
+            }
         }
         if on {
             sessionBeginIsPractice = soundSource == .automatic
