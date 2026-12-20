@@ -2005,6 +2005,15 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
         state.broadcast()
     }
 
+    /// 在建连与发送之间主动落实总期限。只有已经到点时才调用 poll，因此这里不会产生心跳等额外输出。
+    /// 调用方持状态锁；返回 true 时 client 已回入口，routeLocked 清掉握手，这里再清掉整个待发队列。
+    private func expireRoomAtDeadlineLocked(at now: TimeInterval, batch: inout Batch) -> Bool {
+        guard client.roomLostDeadlinePassed(at: now) else { return false }
+        routeLocked(client.poll(at: now), at: now, batch: &batch)
+        outbox.removeAll()
+        return true
+    }
+
     private func establishLink(generation: UInt64) {
         let endpoint = configuration.endpoint
         let resolved: MatchRoomResolvedBinding
@@ -2036,12 +2045,21 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
             candidate.owner.retireAfterShutdown()
             return
         }
+        var batch = Batch()
+        // TCP 建连期间时钟可能已经跨过总期限。候选链路尚未接管，直接结束房间并关闭它，
+        // 不把缓存握手重新排队，也不等下一次周期 poll。
+        if expireRoomAtDeadlineLocked(at: now, batch: &batch) {
+            linkStateValue = .idle
+            state.broadcast()
+            state.unlock()
+            finish(batch, [candidate])
+            return
+        }
         candidate.establishedAt = now
         candidate.lastFrameAt = now
         link = candidate
         linkStateValue = .connected
         nextTickAt = now
-        var batch = Batch()
         batch.events.append(.linkUp(endpoint))
         switch client.stage {
         case .hostLost:
@@ -2273,6 +2291,20 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
         }
         state.lock()
         guard self.link === link else { state.unlock(); link.writeLock.unlock(); return }
+        var batch = Batch()
+        // 握手可能在期限内排好，等写锁或 onEvent 回调期间到点。出队之前再判一次：
+        // 清掉握手与整个队列、结束房间并摘除链路，旧帧不能越过期限写出。
+        if expireRoomAtDeadlineLocked(at: clock.now(), batch: &batch) {
+            self.link = nil
+            linkStateValue = .idle
+            batch.events.append(.linkDown(.notNeeded))
+            holdUntilReleasedLocked(link.owner)
+            state.broadcast()
+            state.unlock()
+            link.writeLock.unlock()
+            finish(batch, [link])
+            return
+        }
         let queued = outbox
         outbox.removeAll()
         state.unlock()
