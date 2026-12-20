@@ -306,6 +306,226 @@ func nt4StopReleasesListenerTests() {
     #endif
 }
 
+// MARK: 快速重启时旧监听不得改写新一轮状态（#369）
+
+private final class NT4RestartLogGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var listeningCount = 0
+    private var callbackTimedOut = false
+    let listening: [DispatchSemaphore]
+    let resume: [DispatchSemaphore]
+    let listenFailed = DispatchSemaphore(value: 0)
+
+    init(listenerCount: Int) {
+        listening = (0..<listenerCount).map { _ in DispatchSemaphore(value: 0) }
+        resume = (0..<listenerCount).map { _ in DispatchSemaphore(value: 0) }
+    }
+
+    func log(_ line: String) {
+        if line.hasPrefix("NT4 server ") {
+            lock.lock()
+            let index = listeningCount
+            listeningCount += 1
+            lock.unlock()
+            guard index < listening.count else { return }
+            listening[index].signal()
+            if resume[index].wait(timeout: .now() + .seconds(5)) == .timedOut {
+                lock.lock(); callbackTimedOut = true; lock.unlock()
+            }
+        } else if line.contains("NT4 监听失败") || line.contains("NT4 listen failed") {
+            listenFailed.signal()
+        }
+    }
+
+    func releaseAll() { resume.forEach { $0.signal() } }
+    var didTimeOut: Bool { lock.lock(); defer { lock.unlock() }; return callbackTimedOut }
+}
+
+private final class NT4RestartValueProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var name: String?
+    private var value: NT4Server.NT4Value?
+    let received = DispatchSemaphore(value: 0)
+
+    func receive(_ name: String, value: NT4Server.NT4Value) {
+        lock.lock(); self.name = name; self.value = value; lock.unlock()
+        received.signal()
+    }
+
+    var snapshot: (name: String?, value: NT4Server.NT4Value?) {
+        lock.lock(); defer { lock.unlock() }
+        return (name, value)
+    }
+}
+
+private func nt4UnusedLoopbackPort() -> UInt16? {
+    let sock = SocketCompat.tcpSocket()
+    guard sock >= 0 else { return nil }
+    defer { SocketCompat.closeSocket(sock) }
+    var address = SocketCompat.loopbackAddress(port: 0)
+    guard SocketCompat.bindSocket(sock, &address) == 0,
+          SocketCompat.listenSocket(sock, backlog: 1) == 0,
+          let local = SocketCompat.localAddress(sock) else { return nil }
+    return SocketCompat.port(of: local)
+}
+
+private func nt4RestartWait(_ timeout: TimeInterval, until condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if condition() { return true }
+        Thread.sleep(forTimeInterval: 0.002)
+    }
+    return condition()
+}
+
+private func nt4RestartCallbackScenario(port: UInt16, label: String) {
+    let server = NT4Server(port: port)
+    let gate = NT4RestartLogGate(listenerCount: 2)
+    let valueProbe = NT4RestartValueProbe()
+    var client: Int32 = -1
+    #if !os(Windows)
+    var ledger = NT4FixtureSocketLedger()
+    #endif
+    server.onLog = gate.log
+    server.onValue = valueProbe.receive
+    defer {
+        gate.releaseAll()
+        server.stop()
+        if client >= 0 { SocketCompat.closeSocket(client) }
+    }
+
+    server.start(loopbackOnly: true)
+    guard gate.listening[0].wait(timeout: .now() + .seconds(3)) == .success,
+          let first = server.listeningEndpoint else {
+        check(false, "NT4 #369 \(label)：第一轮监听成功并进入回调")
+        return
+    }
+    #if !os(Windows)
+    ledger.track(port: first.port)
+    #endif
+
+    server.stop()
+    check(!server.isRunning && server.listeningEndpoint == nil,
+          "NT4 #369 \(label)：停在首次成功回调里的旧监听已经关闭")
+    server.start(loopbackOnly: true)
+    guard gate.listening[1].wait(timeout: .now() + .seconds(3)) == .success,
+          let second = server.listeningEndpoint else {
+        check(false, "NT4 #369 \(label)：旧回调未返回时第二轮监听成功")
+        return
+    }
+    #if !os(Windows)
+    ledger.track(port: second.port)
+    #endif
+    check(server.isRunning && second.host == "127.0.0.1" && second.port != 0,
+          "NT4 #369 \(label)：放行旧回调前第二轮运行状态与端点有效")
+    if port != 0 {
+        check(first.port == port && second.port == port,
+              "NT4 #369 \(label)：stop() 返回后同一个固定端口立即重绑")
+    }
+
+    gate.resume[0].signal()
+    guard gate.listenFailed.wait(timeout: .now() + .seconds(3)) == .success else {
+        check(false, "NT4 #369 \(label)：旧监听执行完非阻塞设置的失败分支")
+        return
+    }
+    let after = server.listeningEndpoint
+    check(server.isRunning, "NT4 #369 \(label)：旧监听失败分支不清除新一轮 runningFlag")
+    check(after?.host == second.host && after?.port == second.port,
+          "NT4 #369 \(label)：旧监听失败分支不清除新一轮 listener")
+    guard server.isRunning, after != nil else { return }
+    gate.resume[1].signal()
+
+    let topic = "/Dscomm/Issue369/Server"
+    let robotTopic = "/Dscomm/Issue369/Robot"
+    server.publish(name: topic, type: "raw")
+    guard let upgraded = nt4TestUpgradedClient(server, label: "NT4 #369 \(label)：新一轮客户端") else { return }
+    client = upgraded.sock
+    let subscribe = Data("[{\"method\":\"subscribe\",\"params\":{\"topics\":[\"\(topic)\"],\"subuid\":7,\"options\":{\"prefix\":true,\"all\":true}}}]".utf8)
+    nt4TestSendFrame(client, payload: subscribe)
+    let announce = NT4Server.readTestFrame(client)
+    check(announce?.opcode == 0x1,
+          "NT4 #369 \(label)：新一轮实际接受连接并完成订阅 announce")
+    let expected = Data([3, 6, 9])
+    server.set(name: topic, .raw(expected), timestampMs: 123)
+    let valueFrame = NT4Server.readTestFrame(client)
+    let records = valueFrame.flatMap { try? MsgPack.unpackAll($0.payload) } as? [[Any]]
+    check(valueFrame?.opcode == 0x2 && records?.first?.count == 4 && records?.first?[3] as? Data == expected,
+          "NT4 #369 \(label)：新一轮向已订阅客户端发送正确 NT4 值")
+
+    let publish = Data("[{\"method\":\"publish\",\"params\":{\"name\":\"\(robotTopic)\",\"pubuid\":369,\"type\":\"double\",\"properties\":{}}}]".utf8)
+    nt4TestSendFrame(client, payload: publish)
+    _ = NT4Server.readTestFrame(client)
+    nt4SendMaskedBinary(client, MsgPack.pack([369, 123000, 1, 42.5] as [Any]))
+    check(valueProbe.received.wait(timeout: .now() + .seconds(3)) == .success,
+          "NT4 #369 \(label)：新一轮处理客户端发布的 NT4 二进制值")
+    let received = valueProbe.snapshot
+    var receivedDouble: Double?
+    if case .double(let number)? = received.value { receivedDouble = number }
+    check(received.name == robotTopic && receivedDouble == 42.5,
+          "NT4 #369 \(label)：新一轮回调收到正确主题与值")
+
+    server.stop()
+    SocketCompat.closeSocket(client)
+    client = -1
+    check(!server.isRunning && server.listeningEndpoint == nil && server.connectionCount == 0,
+          "NT4 #369 \(label)：带客户端停止后状态与连接表清空")
+    check(nt4RestartWait(3, until: { server.writerThreadCountForTest == 0 }),
+          "NT4 #369 \(label)：写线程最终全部退出")
+    #if !os(Windows)
+    let verdict = ledger.settle(limit: 3)
+    check(verdict.isClean, "NT4 #369 \(label)：监听、连接及测试客户端描述符全部释放（\(verdict.problem ?? "无遗留")）")
+    #endif
+    check(!gate.didTimeOut, "NT4 #369 \(label)：所有受控日志回调均在 gate 内正常放行")
+}
+
+private func nt4NormalRestartRounds() {
+    let server = NT4Server(port: 0)
+    var client: Int32 = -1
+    #if !os(Windows)
+    var ledger = NT4FixtureSocketLedger()
+    #endif
+    defer {
+        server.stop()
+        if client >= 0 { SocketCompat.closeSocket(client) }
+    }
+    var completed = 0
+    for round in 0..<8 {
+        guard let port = nt4StartAndWait(server) else {
+            check(false, "NT4 #369 正常退出：第 \(round + 1) 轮监听启动")
+            break
+        }
+        #if !os(Windows)
+        ledger.track(port: port)
+        #endif
+        if round % 2 == 1 {
+            client = nt4TestUpgradedClient(server, label: "NT4 #369 正常退出：第 \(round + 1) 轮客户端")?.sock ?? -1
+            if client < 0 { break }
+        }
+        server.stop()
+        if client >= 0 { SocketCompat.closeSocket(client); client = -1 }
+        check(!server.isRunning && server.listeningEndpoint == nil && server.connectionCount == 0,
+              "NT4 #369 正常退出：第 \(round + 1) 轮\(round % 2 == 1 ? "带客户端" : "无客户端")停止")
+        completed += 1
+    }
+    check(completed == 8, "NT4 #369 正常退出：同一实例连续 8 轮 stop/start 全部完成")
+    check(nt4RestartWait(3, until: { server.writerThreadCountForTest == 0 }),
+          "NT4 #369 正常退出：多轮停止之后写线程全部退出")
+    #if !os(Windows)
+    let verdict = ledger.settle(limit: 3)
+    check(verdict.isClean, "NT4 #369 正常退出：多轮停止之后描述符全部释放（\(verdict.problem ?? "无遗留")）")
+    #endif
+}
+
+func nt4ListenerRestartIsolationTests() {
+    nt4RestartCallbackScenario(port: 0, label: "随机端口")
+    if let fixed = nt4UnusedLoopbackPort() {
+        nt4RestartCallbackScenario(port: fixed, label: "固定端口")
+    } else {
+        check(false, "NT4 #369 固定端口：夹具能取得独立回环端口")
+    }
+    nt4NormalRestartRounds()
+}
+
 // MARK: CloseOnce：开始关闭、认领 close、实际交还
 //
 // 三个阶段分得清（#288）：
