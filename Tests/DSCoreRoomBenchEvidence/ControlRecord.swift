@@ -28,7 +28,7 @@ public struct ControlRecordRead: Equatable, Sendable {
     public var packets: [ControlPacket] = []
     /// 读到的文件里解析不了的行数。不分方向也不分窗口：坏行没法确定时刻，整份记录都得打折看。
     public var unparseableLines = 0
-    /// 标了 controlOut 却缺时间戳（或时间戳不是数）的行数，同样不分窗口。
+    /// 标了 controlOut 却没有可用时刻（缺时间戳、不是数、或者大得离谱）的行数，同样不分窗口。
     public var missingTimestamp = 0
     /// 窗口内有时刻、但判读不了的控制包（没有使能位或模式）。实例解码失败的包就是这么记的。只留时刻。
     public var unreadable: [UInt64] = []
@@ -76,7 +76,8 @@ public enum ControlRecord {
             // 整行先过一遍 JSON：被截断的行认不出方向，先按方向筛会把它漏掉
             guard parse(String(line)) != nil else { read.unparseableLines += 1; continue }
             guard line.contains("\"dir\":\"controlOut\"") else { continue }
-            guard let at = integer("t", in: line) else { read.missingTimestamp += 1; continue }
+            // 时刻只认 2^63 以内的非负整数（系统单调时钟离这个上限还有几百年）：承重的相减都落在有符号 64 位里，离谱的读数按「没有可用的时刻」处理
+            guard let at = integer("t", in: line), at < UInt64(1) << 63 else { read.missingTimestamp += 1; continue }
             guard let enabled = boolean("enabled", in: line), let mode = integer("mode", in: line), mode <= 3 else {
                 if at >= from, at <= to { read.unreadable.append(at) }
                 continue

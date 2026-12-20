@@ -645,6 +645,382 @@ func roomBenchEvidenceWindowEndTests() {
           "终点的依据写进证据文件时各有一个固定的名字")
 }
 
+// MARK: 严格取值与证据文件的读取（#374）
+// 离线重算读的几份证据文件是外部输入。这里拿手写的 JSON 逐条验：读得对、坏类型不被当成好数据、对不上的地方都列成问题，
+// 而且任何输入都不越界、不强解包、不溢出。时间戳取自 2026-12-20 那轮 5A 的量级。
+
+/// 把一段 JSON 字面量解析成 Any?（外面套一层数组，标量才过得了 JSONSerialization）。
+private func roomBenchValue(_ json: String) -> Any? {
+    guard let data = "[\(json)]".data(using: .utf8), let array = try? JSONSerialization.jsonObject(with: data) as? [Any] else { return nil }
+    return array.first
+}
+
+private let roomBenchCleanup = """
+{"beganAt":121538424309291,"exits":{"A#1":{"exitedDuringScenario":false},"H#1":{"exitedDuringScenario":true,"status":9},"H#2":{"exitedDuringScenario":true}},"launchDirectories":{"A":["/evidence/A"],"B":["/evidence/B"],"C":["/evidence/C"],"H":["/evidence/H","/evidence/H-2"]},"launchEnds":{"A":[121538574651333],"B":[121538499483875],"C":[121538424342083],"H":[121494569690125,121529971818750]}}
+"""
+
+private func roomBenchRoundLine(label: String = "clean-1") -> String {
+    "{\"auto\":4,\"item\":\"2P-1.9\",\"label\":\"\(label)\",\"participants\":[\"H\",\"A\",\"B\"],\"teleop\":4,\"transition\":2,\"tStartAt\":121263586162707,\"tStartCommand\":121258586428791}"
+}
+
+/// 测试样本里的 cleanup.json，带着类型的几层字典，方便改一处。
+private struct RoomBenchCleanupSample {
+    var root: [String: Any]
+    var launchDirectories: [String: Any] {
+        get { root["launchDirectories"] as! [String: Any] }
+        set { root["launchDirectories"] = newValue }
+    }
+    var launchEnds: [String: Any] {
+        get { root["launchEnds"] as! [String: Any] }
+        set { root["launchEnds"] = newValue }
+    }
+    var exits: [String: Any] {
+        get { root["exits"] as! [String: Any] }
+        set { root["exits"] = newValue }
+    }
+}
+
+/// 把 cleanup.json 的 JSON 改一处再读出来。
+private func roomBenchLaunches(_ mutate: @escaping (inout RoomBenchCleanupSample) -> Void) -> (launches: EvidenceFiles.Launches, problems: [EvidenceProblem]) {
+    guard let object = try? JSONSerialization.jsonObject(with: Data(roomBenchCleanup.utf8)) as? [String: Any] else {
+        fatalError("测试样本不是合法的 JSON 对象")
+    }
+    var sample = RoomBenchCleanupSample(root: object)
+    mutate(&sample)
+    let text = String(data: try! JSONSerialization.data(withJSONObject: sample.root), encoding: .utf8)!
+    return EvidenceFiles.launches(cleanupText: text)
+}
+
+private func roomBenchReconciled(_ mutate: @escaping (inout RoomBenchCleanupSample) -> Void) -> (launches: EvidenceFiles.Launches, problems: [EvidenceProblem]) {
+    let (read, problems) = roomBenchLaunches(mutate)
+    var launches = read
+    let directories = ["A": ["A"], "B": ["B"], "C": ["C"], "H": ["H", "H-2"]]
+    let reconciled = EvidenceFiles.reconcileLaunches(&launches, directories: directories)
+    return (launches, problems + reconciled)
+}
+
+private func roomBenchMentions(_ problems: [EvidenceProblem], severity: EvidenceProblem.Severity, _ fragment: String) -> Bool {
+    problems.contains { $0.severity == severity && ($0.rule.contains(fragment) || $0.detail.contains(fragment)) }
+}
+
+func roomBenchEvidenceValueTests() {
+    func integer(_ json: String) -> UInt64? { EvidenceValue.unsignedInteger(roomBenchValue(json)) }
+    check(integer("123") == 123 && integer("0") == 0 && integer("18446744073709551615") == UInt64.max, "非负整数：只认不带小数点的整数，64 位内的都读得出")
+    check(integer("\"123\"") == nil && integer("true") == nil && integer("false") == nil, "非负整数：字符串、布尔值都不认")
+    check(integer("-5") == nil && integer("1.5") == nil && integer("1.0") == nil && integer("1e3") == nil, "非负整数：负数、小数（哪怕值是整的）、带指数的写法都不认")
+    check(integer("123456789012345678901234567890") == nil && integer("null") == nil && integer("[1]") == nil && integer("{}") == nil, "非负整数：超出 64 位、null、数组、对象都不认")
+
+    func timestamp(_ json: String) -> UInt64? { EvidenceValue.timestamp(roomBenchValue(json)) }
+    check(timestamp("121538574651333") == 121538574651333 && timestamp("9223372036854775807") == 9_223_372_036_854_775_807, "时间戳：64 位有符号范围内的非负整数")
+    check(timestamp("9223372036854775808") == nil && timestamp("18446744073709551615") == nil && timestamp("-1") == nil && timestamp("true") == nil
+              && timestamp("\"121538574651333\"") == nil && timestamp("121538574651333.0") == nil,
+          "时间戳：2^63 及以上、负数、布尔值、数字字符串、带小数点的都不认")
+
+    func flag(_ json: String) -> Bool? { EvidenceValue.flag(roomBenchValue(json)) }
+    check(flag("true") == true && flag("false") == false, "布尔值：只认 JSON 的 true / false")
+    check(flag("1") == nil && flag("0") == nil && flag("\"true\"") == nil && flag("null") == nil, "布尔值：数字 1 / 0、字符串、null 都不当布尔值用")
+
+    func number(_ json: String) -> Double? { EvidenceValue.positiveNumber(roomBenchValue(json)) }
+    check(number("200") == 200 && number("200.5") == 200.5, "有限的正数：整数与小数都读得出")
+    check(number("0") == nil && number("-1") == nil && number("true") == nil && number("\"200\"") == nil && number("null") == nil, "有限的正数：零、负数、布尔值、字符串、null 都不认")
+
+    check(EvidenceValue.describe(roomBenchValue("\"x\"")).hasPrefix("字符串") && EvidenceValue.describe(roomBenchValue("true")).hasPrefix("布尔值")
+              && EvidenceValue.describe(roomBenchValue("1")).hasPrefix("数字") && EvidenceValue.describe(roomBenchValue("null")) == "null"
+              && EvidenceValue.describe(nil) == "没有这一项" && EvidenceValue.describe(roomBenchValue("[1]")) == "数组",
+          "「读到了什么」按类型写出来：字符串、布尔值、数字、null、缺失、数组各不相同")
+}
+
+func roomBenchEvidenceRoundsTests() {
+    let lines = [roomBenchRoundLine(), roomBenchRoundLine(label: "clean-2").replacingOccurrences(of: "\"teleop\":4", with: "\"teleop\":9")]
+    let good = EvidenceFiles.rounds(lines: lines)
+    check(good.rounds.count == 2 && good.problems.isEmpty && good.rejectedLines == 0, "两行完好的局次记录：读出两局，没有问题")
+    check(good.rounds.first == EvidenceFiles.Round(label: "clean-1", item: "2P-1.9", participants: ["H", "A", "B"], auto: 4, transition: 2, teleop: 4,
+                                                   startCommand: 121258586428791, startAt: 121263586162707),
+          "局次的每个字段按原样读出：标签、条目、参赛实例、三段时长、开赛命令时刻、统一开赛时刻")
+    check(good.rounds.last?.teleop == 9 && good.rounds.last?.startAt == 121263586162707, "第二局的 Teleop 时长读到 9 秒")
+
+    // 空行跳过，行号照原文件数
+    let spaced = EvidenceFiles.rounds(lines: ["", roomBenchRoundLine(), "   ", "{not json", roomBenchRoundLine(label: "clean-2")])
+    check(spaced.rounds.count == 2 && spaced.rejectedLines == 1 && spaced.problems.count == 1 && spaced.problems.first?.detail.contains("第 4 行") == true,
+          "空行跳过、行号不变：第 4 行不是 JSON，只拒这一行（\(spaced.problems.map(\.detail))）")
+    check(spaced.problems.first?.severity == .damaged && spaced.problems.first?.file == "rounds.jsonl", "读不出来的行记成 rounds.jsonl 的失败问题")
+
+    // 必需字段坏了：整行不产出局次
+    let broken: [(String, String, String)] = [
+        ("没有 label", roomBenchRoundLine().replacingOccurrences(of: "\"label\":\"clean-1\",", with: ""), "没有 label"),
+        ("label 不是字符串", roomBenchRoundLine().replacingOccurrences(of: "\"label\":\"clean-1\"", with: "\"label\":3"), "label 不是非空字符串"),
+        ("没有 participants", "{\"auto\":4,\"label\":\"clean-1\",\"teleop\":4,\"transition\":2,\"tStartAt\":1,\"tStartCommand\":1}", "没有 participants"),
+        ("参赛实例不认识", roomBenchRoundLine().replacingOccurrences(of: "[\"H\",\"A\",\"B\"]", with: "[\"H\",\"A\",\"X\"]"), "不是由 H / A / B / C 组成"),
+        ("参赛实例不是数组", roomBenchRoundLine().replacingOccurrences(of: "[\"H\",\"A\",\"B\"]", with: "\"HAB\""), "不是由 H / A / B / C 组成"),
+        ("参赛实例是空数组", roomBenchRoundLine().replacingOccurrences(of: "[\"H\",\"A\",\"B\"]", with: "[]"), "不是由 H / A / B / C 组成"),
+        ("参赛实例重复", roomBenchRoundLine().replacingOccurrences(of: "[\"H\",\"A\",\"B\"]", with: "[\"H\",\"A\",\"A\"]"), "不是由 H / A / B / C 组成"),
+        ("auto 超出上限", roomBenchRoundLine().replacingOccurrences(of: "\"auto\":4", with: "\"auto\":1000"), "auto 不是 1–999 的整数"),
+        ("auto 是 0", roomBenchRoundLine().replacingOccurrences(of: "\"auto\":4", with: "\"auto\":0"), "auto 不是 1–999 的整数"),
+        ("auto 是大整数（修复前在这里整数溢出崩溃）", roomBenchRoundLine().replacingOccurrences(of: "\"auto\":4", with: "\"auto\":9223372036854775807"), "auto 不是 1–999 的整数"),
+        ("auto 是小数", roomBenchRoundLine().replacingOccurrences(of: "\"auto\":4", with: "\"auto\":4.5"), "auto 不是 1–999 的整数"),
+        ("auto 是字符串", roomBenchRoundLine().replacingOccurrences(of: "\"auto\":4", with: "\"auto\":\"4\""), "auto 不是 1–999 的整数"),
+        ("auto 是布尔值", roomBenchRoundLine().replacingOccurrences(of: "\"auto\":4", with: "\"auto\":true"), "auto 不是 1–999 的整数"),
+        ("没有 transition", roomBenchRoundLine().replacingOccurrences(of: "\"transition\":2,", with: ""), "没有 transition"),
+        ("teleop 是负数", roomBenchRoundLine().replacingOccurrences(of: "\"teleop\":4", with: "\"teleop\":-5"), "teleop 不是 1–999 的整数"),
+        ("没有开赛命令时刻", roomBenchRoundLine().replacingOccurrences(of: ",\"tStartCommand\":121258586428791", with: ""), "没有 tStartCommand"),
+        ("开赛命令时刻是字符串", roomBenchRoundLine().replacingOccurrences(of: "121258586428791", with: "\"abc\""), "tStartCommand 不是非负整数时间戳"),
+        ("开赛命令时刻是数字字符串", roomBenchRoundLine().replacingOccurrences(of: "121258586428791", with: "\"121258586428791\""), "tStartCommand 不是非负整数时间戳"),
+        ("开赛命令时刻超出 2^63", roomBenchRoundLine().replacingOccurrences(of: "121258586428791", with: "9223372036854775808"), "tStartCommand 不是非负整数时间戳"),
+        ("开赛命令时刻大得离谱", roomBenchRoundLine().replacingOccurrences(of: "121258586428791", with: "123456789012345678901234567890"), "tStartCommand 不是非负整数时间戳"),
+    ]
+    for (name, line, fragment) in broken {
+        let result = EvidenceFiles.rounds(lines: [roomBenchRoundLine(label: "ok"), line])
+        check(result.rounds.count == 1 && result.rounds.first?.label == "ok" && result.rejectedLines == 1
+                  && roomBenchMentions(result.problems, severity: .damaged, fragment),
+              "\(name)：这一行不产出局次，记一条失败问题，写着「\(fragment)」（\(result.problems.map(\.detail))）")
+    }
+
+    // 可选字段坏了：局次照常产出，只记问题
+    let badStart = EvidenceFiles.rounds(lines: [roomBenchRoundLine().replacingOccurrences(of: "\"tStartAt\":121263586162707", with: "\"tStartAt\":true")])
+    check(badStart.rounds.count == 1 && badStart.rounds.first?.startAt == nil && badStart.rejectedLines == 0
+              && roomBenchMentions(badStart.problems, severity: .damaged, "tStartAt 不是非负整数时间戳"),
+          "统一开赛时刻是布尔值：局次照常产出、统一开赛时刻留空，记一条失败问题（\(badStart.problems.map(\.detail))）")
+    let before = EvidenceFiles.rounds(lines: [roomBenchRoundLine().replacingOccurrences(of: "121263586162707", with: "1")])
+    check(before.rounds.count == 1 && before.rounds.first?.startAt == nil && roomBenchMentions(before.problems, severity: .damaged, "统一开赛时刻晚于开赛命令"),
+          "统一开赛时刻早于开赛命令：记失败问题，统一开赛时刻不采信（\(before.problems.map(\.detail))）")
+    let absent = EvidenceFiles.rounds(lines: [roomBenchRoundLine().replacingOccurrences(of: ",\"tStartAt\":121263586162707", with: "")])
+    check(absent.rounds.count == 1 && absent.rounds.first?.startAt == nil && absent.problems.isEmpty, "更早的证据没有统一开赛时刻：不算问题，留空")
+    let twice = EvidenceFiles.rounds(lines: [roomBenchRoundLine(), roomBenchRoundLine()])
+    check(twice.rounds.count == 2 && roomBenchMentions(twice.problems, severity: .damaged, "与第 1 行重复") && twice.rejectedLines == 0,
+          "标签重复：两局都留着，记一条失败问题（\(twice.problems.map(\.detail))）")
+    let nothing = EvidenceFiles.rounds(lines: [])
+    check(nothing.rounds.isEmpty && nothing.problems.isEmpty, "空文件读出零局、零问题（「一局都没有」由调用方报）")
+}
+
+func roomBenchEvidenceLaunchesTests() {
+    let absent = EvidenceFiles.launches(cleanupText: nil)
+    check(absent.launches == EvidenceFiles.Launches() && absent.problems.isEmpty && absent.launches.recordsEnds == false,
+          "cleanup.json 不在：空记录，没有 launchEnds，也不算问题（调用方记未验证）")
+    let unreadable = EvidenceFiles.launches(cleanupText: "{\"beganAt\":121538424309291,\"exits\":{\"A#1\"")
+    check(unreadable.launches.unreadable && roomBenchMentions(unreadable.problems, severity: .damaged, "是合法的 JSON 对象") && unreadable.problems.count == 1,
+          "cleanup.json 被截断：整个文件算读不出来，记一条失败问题（\(unreadable.problems.map(\.detail))）")
+
+    let (good, noProblems) = roomBenchReconciled { _ in }
+    check(noProblems.isEmpty && good.directories == ["A": ["A"], "B": ["B"], "C": ["C"], "H": ["H", "H-2"]]
+              && good.ends == ["A": [121538574651333], "B": [121538499483875], "C": [121538424342083], "H": [121494569690125, 121529971818750]]
+              && good.beganAt == 121538424309291 && good.exitedInScenario == ["H#1", "H#2"] && good.recordsEnds && good.unreadableEnds.isEmpty,
+          "完好的 cleanup.json：目录只取最后一段、结束时刻逐项读出、收尾开始时刻与场景中退出的进程都对，没有问题")
+
+    // #374 的原例：launchEnds.H 比证据目录少一项。修复前在这里按目录数硬取下标，越界崩溃
+    let (short, shortProblems) = roomBenchReconciled { $0.launchEnds["H"] = [121494569690125] }
+    check(short.ends["H"] == [121494569690125] && shortProblems.count == 1 && shortProblems.first?.severity == .unknown
+              && shortProblems.first?.detail.contains("H 有 2 个证据目录，launchEnds.H 只有 1 项") == true,
+          "launchEnds.H 只有 1 项、目录有 2 个：不崩溃，记一条未验证问题（\(shortProblems.map(\.detail))）")
+    check(short.unreadableEnds == ["H"], "对不上的实例列为「结束时刻读不出来」")
+
+    let (empty, emptyProblems) = roomBenchReconciled { $0.launchEnds["H"] = [Any]() }
+    check(emptyProblems.count == 1 && emptyProblems.first?.detail.contains("launchEnds.H 只有 0 项") == true && empty.unreadableEnds == ["H"],
+          "launchEnds.H 是空数组：未验证（\(emptyProblems.map(\.detail))）")
+    let (longer, longerProblems) = roomBenchReconciled { $0.launchEnds["A"] = [121538574651333, 1] }
+    check(longerProblems.count == 1 && longerProblems.first?.detail.contains("launchEnds.A 只有 2 项") == true && longer.unreadableEnds == ["A"],
+          "launchEnds.A 比目录多一项：未验证（\(longerProblems.map(\.detail))）")
+    for (name, key, absent) in [("A", "A", "launchEnds.A 没有这一项"), ("H", "H", "launchEnds.H 没有这一项")] {
+        let (missing, problems) = roomBenchReconciled { $0.launchEnds.removeValue(forKey: key) }
+        check(problems.count == 1 && problems.first?.severity == .unknown && problems.first?.detail.contains(absent) == true && missing.unreadableEnds == [key],
+              "有 \(name) 的目录却没有 launchEnds.\(name)：未验证（\(problems.map(\.detail))）")
+    }
+
+    // 根不是对象 / 某个实例不是数组：这些是文件坏了，明确判失败，全部实例的结束时刻都当读不出来
+    for (name, value, all) in [("数字", 5 as Any, true), ("字符串", "x" as Any, true), ("数组", [1, 2] as Any, true)] {
+        let (root, problems) = roomBenchLaunches { $0.root["launchEnds"] = value }
+        check(roomBenchMentions(problems, severity: .damaged, "launchEnds 是「实例名 → 结束时刻数组」")
+                  && (root.unreadableEnds == Set(EvidenceFiles.instances)) == all && root.recordsEnds,
+              "launchEnds 根是\(name)：记失败问题，四个实例的结束时刻都读不出来（\(problems.map(\.detail))）")
+    }
+    for (name, value) in [("数字", 121538574651333 as Any), ("对象", ["0": 1] as Any), ("字符串", "none" as Any)] {
+        let (instance, problems) = roomBenchLaunches { $0.launchEnds["A"] = value }
+        check(roomBenchMentions(problems, severity: .damaged, "A 不是数组") && instance.unreadableEnds == ["A"],
+              "launchEnds.A 是\(name)：记失败问题，A 的结束时刻读不出来（\(problems.map(\.detail))）")
+    }
+    let unknown = roomBenchLaunches { $0.launchEnds["D"] = [1] }
+    check(roomBenchMentions(unknown.problems, severity: .damaged, "不认识的实例") && unknown.launches.ends["D"] == nil,
+          "launchEnds 里有不认识的实例 D：记失败问题，不采信（\(unknown.problems.map(\.detail))）")
+
+    // 数组里的元素：null 是「没记下」，别的坏类型都读不出来。都记未验证，都不崩溃。
+    // 超出 64 位的数 JSON 解析出来是小数（系统框架没法按整数存），所以样本直接给一个小数
+    for (name, value) in [("字符串", "\"121538574651333\"" as Any), ("布尔值", true as Any), ("负数", -1 as Any), ("小数", 121538574651333.5 as Any),
+                          ("超出 64 位", NSNumber(value: 1.2345678901234568e29)), ("超出有符号 64 位", UInt64(9_223_372_036_854_775_808)),
+                          ("2^63 − 1", 9_223_372_036_854_775_807 as Any)] {
+        let (element, problems) = roomBenchLaunches { $0.launchEnds["A"] = [value] }
+        let expected: UInt64? = name == "2^63 − 1" ? 9_223_372_036_854_775_807 : nil
+        check(element.ends["A"] == [expected], "launchEnds.A 的元素是\(name)：读出 \(element.ends["A"].map { "\($0)" } ?? "nil")")
+        if expected == nil {
+            check(problems.count == 1 && problems.first?.severity == .unknown && problems.first?.detail.contains("A 第 1 项不是非负整数时间戳") == true
+                      && element.unreadableEnds == ["A"],
+                  "launchEnds.A 的元素是\(name)：未验证（\(problems.map(\.detail))）")
+        } else {
+            check(problems.isEmpty && element.unreadableEnds.isEmpty, "launchEnds.A 的元素是 2^63 − 1（还在有符号 64 位里）：照常读出，没有问题")
+        }
+    }
+    let null = roomBenchLaunches { $0.launchEnds["A"] = [NSNull()] }
+    check(null.launches.ends["A"] == [nil] && null.launches.unreadableEnds == ["A"] && null.problems.count == 1 && null.problems.first?.severity == .unknown
+              && null.problems.first?.detail.contains("A 第 1 项是 null") == true,
+          "launchEnds.A 的元素是 null：这次进程的结束时刻没记下，未验证（\(null.problems.map(\.detail))）")
+
+    // 没记下结束时刻的实例，后面再对目录也不重复报
+    let twice = roomBenchReconciled { $0.launchEnds["A"] = [NSNull()] }
+    check(twice.problems.count == 1 && twice.launches.unreadableEnds == ["A"], "元素是 null 的实例不再重复记「对不上」")
+
+    // launchDirectories
+    let directoryProblems: [(name: String, mutate: (inout RoomBenchCleanupSample) -> Void, fragment: String)] = [
+        ("不是对象", { $0.root["launchDirectories"] = "x" as Any }, "launchDirectories 是「实例名 → 证据目录路径数组」"),
+        ("某个实例不是数组", { $0.launchDirectories["A"] = 5 as Any }, "A：不是非空字符串组成的数组"),
+        ("某个实例里有非字符串", { $0.launchDirectories["A"] = ["/evidence/A", 5] as Any }, "A：不是非空字符串组成的数组"),
+        ("有不认识的实例", { $0.launchDirectories["D"] = ["/evidence/D"] as Any }, "D：不认识的实例"),
+    ]
+    for (name, mutate, fragment) in directoryProblems {
+        let (damaged, problems) = roomBenchLaunches(mutate)
+        check(roomBenchMentions(problems, severity: .damaged, fragment) && damaged.recordsEnds && damaged.unreadableEnds.isEmpty,
+              "launchDirectories \(name)：记失败问题，launchEnds 照常读出（\(problems.map(\.detail))）")
+    }
+    let noDirectories = roomBenchReconciled { $0.root.removeValue(forKey: "launchDirectories") }
+    check(noDirectories.launches.directories.isEmpty && noDirectories.problems.isEmpty && noDirectories.launches.recordsEnds, "没有 launchDirectories：目录交给调用方按命名规则找，结束时刻照常核对")
+
+    // 只在更早的证据里用得上的两项
+    let badBegan = roomBenchLaunches { $0.root["beganAt"] = "soon" }
+    check(badBegan.launches.beganAt == nil && roomBenchMentions(badBegan.problems, severity: .damaged, "beganAt 是非负整数时间戳"), "beganAt 是字符串：记失败问题（\(badBegan.problems.map(\.detail))）")
+    let badExits = roomBenchLaunches { $0.root["exits"] = [1, 2] }
+    check(badExits.launches.exitedInScenario.isEmpty && roomBenchMentions(badExits.problems, severity: .damaged, "exits 是对象"), "exits 是数组：记失败问题（\(badExits.problems.map(\.detail))）")
+    let badExit = roomBenchLaunches { $0.exits["A#1"] = 5 }
+    check(badExit.launches.exitedInScenario == ["H#1", "H#2"] && roomBenchMentions(badExit.problems, severity: .damaged, "exits 的每一项是对象"), "exits 的某一项不是对象：记失败问题，别的项照常（\(badExit.problems.map(\.detail))）")
+    let legacy = roomBenchLaunches { $0.root.removeValue(forKey: "launchEnds") }
+    check(legacy.launches.recordsEnds == false && legacy.problems.isEmpty && legacy.launches.beganAt == 121538424309291, "更早的证据没有 launchEnds：不算问题，调用方以收尾开始时刻代")
+}
+
+func roomBenchEvidenceRegistryTests() {
+    let registry = """
+    {"windows":[{"after":"start","instance":"B","item":"2P-1.8","label":"gate-loss-armed","what":"武装期门禁失效的 B 整局"},{"after":"firstDisable","instance":"A","item":"2P-1.8","label":"race-teleop","what":"Teleop 被拒的 A 自这一局的第一个失能包（过渡段）之后"}]}
+    """
+    let good = EvidenceFiles.zeroEnableWindows(text: registry)
+    check(good.windows.count == 2 && good.problems.isEmpty && good.windows.first == EvidenceFiles.ZeroEnableRecord(label: "gate-loss-armed", item: "2P-1.8", what: "武装期门禁失效的 B 整局", instance: "B", after: "start")
+              && good.windows.last?.after == "firstDisable",
+          "zero-enable-windows.json：两条断言原样读出")
+    check(EvidenceFiles.zeroEnableWindows(text: nil).windows.isEmpty && EvidenceFiles.zeroEnableWindows(text: nil).problems.isEmpty, "zero-enable-windows.json 不在：没有断言，也不算问题（调用方记未验证）")
+    for (name, text) in [("被截断", "{\"windows\":[{\"after\""), ("不是对象", "[]"), ("windows 不是数组", "{\"windows\":\"none\"}")] {
+        let damaged = EvidenceFiles.zeroEnableWindows(text: text)
+        check(damaged.windows.isEmpty && damaged.problems.count == 1 && roomBenchMentions(damaged.problems, severity: .damaged, "是带 windows 数组的 JSON 对象"),
+              "zero-enable-windows.json \(name)：记一条失败问题（\(damaged.problems.map(\.detail))）")
+    }
+    for (name, old, new, fragment) in [("起算点不认识", "\"after\":\"start\"", "\"after\":\"midnight\"", "after 字符串「midnight」"),
+                                       ("起算点是布尔值", "\"after\":\"start\"", "\"after\":true", "after 布尔值"),
+                                       ("实例不认识", "\"instance\":\"B\"", "\"instance\":\"X\"", "instance 字符串「X」"),
+                                       ("没有实例", ",\"instance\":\"B\"", "", "instance 没有这一项"),
+                                       ("没有局次", "\"label\":\"gate-loss-armed\",", "", "label 没有这一项")] {
+        let damaged = EvidenceFiles.zeroEnableWindows(text: registry.replacingOccurrences(of: old, with: new))
+        check(damaged.windows.count == 1 && damaged.windows.first?.label == "race-teleop" && damaged.problems.count == 1
+                  && roomBenchMentions(damaged.problems, severity: .damaged, "windows 的每一条都读得出") && damaged.problems.first?.detail.contains(fragment) == true,
+              "第一条断言\(name)：只拒这一条，记失败问题（\(damaged.problems.map(\.detail))）")
+    }
+    let notObject = EvidenceFiles.zeroEnableWindows(text: "{\"windows\":[5]}")
+    check(notObject.windows.isEmpty && roomBenchMentions(notObject.problems, severity: .damaged, "不是 JSON 对象"), "某一条不是 JSON 对象：记失败问题")
+
+    let moments = """
+    {"moments":[{"firstDisabledPacket":121309097329125,"instance":"H","limitMilliseconds":200,"millisecondsAfterHandled":2.777,"name":"房主中止本局","packetsInWindow":322,"tEvent":121303859412541,"tIssued":121303857400000,"windowEnd":121315523017958},{"firstDisabledPacket":null,"instance":"A","limitMilliseconds":null,"name":"成员链路哑掉（相当于拔线，只能靠心跳超时发现）","tEvent":121475502445541,"tIssued":121475502445541,"windowEnd":121538574651333}]}
+    """
+    let read = EvidenceFiles.latencies(text: moments)
+    check(read.moments.count == 2 && read.problems.isEmpty
+              && read.moments.first == EvidenceFiles.LatencyRecord(name: "房主中止本局", instance: "H", at: 121303859412541, issued: 121303857400000, limitMilliseconds: 200)
+              && read.moments.last?.limitMilliseconds == nil && read.moments.last?.issued == 121475502445541,
+          "latencies.json：两个关键时刻原样读出；没记合格上限的那段上限是 nil（只重算数值，不下判定）")
+    check(EvidenceFiles.latencies(text: nil).moments.isEmpty && EvidenceFiles.latencies(text: nil).problems.isEmpty, "latencies.json 不在：没有关键时刻，也不算问题（调用方记未验证）")
+    for (name, text) in [("被截断", "{\"moments\":[{\"instance\""), ("不是对象", "[1]"), ("moments 不是数组", "{\"moments\":\"none\"}")] {
+        let damaged = EvidenceFiles.latencies(text: text)
+        check(damaged.moments.isEmpty && damaged.problems.count == 1 && roomBenchMentions(damaged.problems, severity: .damaged, "是带 moments 数组的 JSON 对象"),
+              "latencies.json \(name)：记一条失败问题（\(damaged.problems.map(\.detail))）")
+    }
+    // 第二条是完好的（带着发出时刻）：第一条坏了只拒第一条
+    let other = ",{\"instance\":\"A\",\"limitMilliseconds\":null,\"name\":\"成员链路哑掉\",\"tEvent\":121475502445541,\"tIssued\":121475502445541}]}"
+    func latencyText(_ entry: String) -> String { "{\"moments\":[" + entry + other }
+    for (name, entry, fragment) in [
+        ("不是 JSON 对象", "\"x\"", "不是 JSON 对象"),
+        ("没有名称", "{\"instance\":\"H\",\"limitMilliseconds\":200,\"tEvent\":1,\"tIssued\":1}", "name 没有这一项"),
+        ("实例不认识", "{\"instance\":\"X\",\"limitMilliseconds\":200,\"name\":\"n\",\"tEvent\":1,\"tIssued\":1}", "instance 字符串「X」"),
+        ("没有事件时刻", "{\"instance\":\"H\",\"limitMilliseconds\":200,\"name\":\"n\",\"tIssued\":1}", "tEvent 没有这一项"),
+        ("事件时刻是字符串", "{\"instance\":\"H\",\"limitMilliseconds\":200,\"name\":\"n\",\"tEvent\":\"soon\",\"tIssued\":1}", "tEvent 字符串「soon」"),
+        ("事件时刻是布尔值", "{\"instance\":\"H\",\"limitMilliseconds\":200,\"name\":\"n\",\"tEvent\":false,\"tIssued\":1}", "tEvent 布尔值"),
+        ("合格上限是 1e300（修复前在这里 Int(…) 崩溃）", "{\"instance\":\"H\",\"limitMilliseconds\":1e300,\"name\":\"n\",\"tEvent\":1,\"tIssued\":1}", "limitMilliseconds 是不超过 3600000 的正数或 null"),
+        ("合格上限是 0", "{\"instance\":\"H\",\"limitMilliseconds\":0,\"name\":\"n\",\"tEvent\":1,\"tIssued\":1}", "limitMilliseconds 是不超过 3600000 的正数或 null"),
+        ("合格上限是负数", "{\"instance\":\"H\",\"limitMilliseconds\":-200,\"name\":\"n\",\"tEvent\":1,\"tIssued\":1}", "limitMilliseconds 是不超过 3600000 的正数或 null"),
+        ("合格上限是字符串", "{\"instance\":\"H\",\"limitMilliseconds\":\"200\",\"name\":\"n\",\"tEvent\":1,\"tIssued\":1}", "limitMilliseconds 是不超过 3600000 的正数或 null"),
+        ("合格上限是布尔值", "{\"instance\":\"H\",\"limitMilliseconds\":true,\"name\":\"n\",\"tEvent\":1,\"tIssued\":1}", "limitMilliseconds 是不超过 3600000 的正数或 null"),
+    ] {
+        let damaged = EvidenceFiles.latencies(text: latencyText(entry))
+        check(damaged.moments.count == 1 && damaged.moments.first?.name == "成员链路哑掉" && damaged.problems.count == 1
+                  && damaged.problems.first?.severity == .damaged && roomBenchMentions(damaged.problems, severity: .damaged, fragment),
+              "第一个关键时刻\(name)：只拒这一条，记一条失败问题（\(damaged.problems.map(\.detail))）")
+    }
+    // 必需字段同时坏了几处：一条说明里逐个列出来，读得对的不列
+    let several = EvidenceFiles.latencies(text: latencyText("{\"instance\":\"X\",\"limitMilliseconds\":200,\"tEvent\":\"soon\",\"tIssued\":1}"))
+    check(several.moments.count == 1 && several.problems.count == 1 && several.problems.first?.detail.contains("instance 字符串「X」，tEvent 字符串「soon」") == true,
+          "实例与事件时刻都不对：一条说明里只列这两个字段（\(several.problems.map(\.detail))）")
+    check(EvidenceFiles.latencies(text: latencyText("{\"instance\":\"H\",\"limitMilliseconds\":200,\"name\":\"n\",\"tEvent\":1}")).problems.first?.severity == .damaged,
+          "没有发出时刻：记失败问题")
+    let badIssued = EvidenceFiles.latencies(text: latencyText("{\"instance\":\"H\",\"limitMilliseconds\":200,\"name\":\"n\",\"tEvent\":1,\"tIssued\":\"soon\"}"))
+    check(badIssued.moments.count == 2 && badIssued.moments.first?.issued == nil && roomBenchMentions(badIssued.problems, severity: .damaged, "tIssued 是非负整数时间戳"),
+          "发出时刻是字符串：这一段照常读出（只按事件处理完的时刻算），记失败问题（\(badIssued.problems.map(\.detail))）")
+
+    // sync-deviation.json 的 perRound 与 summary.json
+    let sync = EvidenceFiles.endings(text: "{\"perRound\":[{\"completesNaturally\":true,\"label\":\"clean-1\",\"tEnd\":121273623241750},{\"completesNaturally\":false,\"label\":\"abort\",\"tEnd\":121308852297000}]}")
+    check(sync.usable && sync.problems.isEmpty && sync.endings == ["clean-1": EvidenceFiles.RoundEnding(endedAt: 121273623241750, completesNaturally: true),
+                                                                    "abort": EvidenceFiles.RoundEnding(endedAt: 121308852297000, completesNaturally: false)],
+          "sync-deviation.json：每局的结束时刻与是否自然跑完原样读出")
+    check(!EvidenceFiles.endings(text: nil).usable && EvidenceFiles.endings(text: nil).problems.isEmpty, "sync-deviation.json 不在：读不出来，也不算问题（调用方记未验证）")
+    for (name, text, fragment) in [("被截断", "{\"perRound\":[{\"label\"", "是带 perRound 数组的 JSON 对象"),
+                                   ("perRound 不是数组", "{\"perRound\":\"none\"}", "是带 perRound 数组的 JSON 对象"),
+                                   ("某一条不是对象", "{\"perRound\":[5]}", "不是 JSON 对象"),
+                                   ("结束时刻是字符串", "{\"perRound\":[{\"label\":\"a\",\"tEnd\":\"later\",\"completesNaturally\":true}]}", "tEnd 字符串「later」"),
+                                   ("结束时刻是负数", "{\"perRound\":[{\"label\":\"a\",\"tEnd\":-1,\"completesNaturally\":true}]}", "tEnd 数字 -1"),
+                                   ("是否自然跑完是字符串", "{\"perRound\":[{\"label\":\"a\",\"tEnd\":1,\"completesNaturally\":\"yes\"}]}", "completesNaturally 字符串「yes」"),
+                                   ("是否自然跑完是数字 1", "{\"perRound\":[{\"label\":\"a\",\"tEnd\":1,\"completesNaturally\":1}]}", "completesNaturally 数字 1"),
+                                   ("是否自然跑完缺失", "{\"perRound\":[{\"label\":\"a\",\"tEnd\":1}]}", "completesNaturally 没有这一项")] {
+        let damaged = EvidenceFiles.endings(text: text)
+        check(damaged.endings.isEmpty && damaged.problems.count == 1 && roomBenchMentions(damaged.problems, severity: .damaged, fragment),
+              "sync-deviation.json \(name)：记失败问题（\(damaged.problems.map(\.detail))）")
+    }
+    let twice = EvidenceFiles.endings(text: "{\"perRound\":[{\"label\":\"a\",\"tEnd\":1,\"completesNaturally\":true},{\"label\":\"a\",\"tEnd\":2,\"completesNaturally\":true}]}")
+    check(twice.endings.count == 1 && twice.endings["a"]?.endedAt == 2 && roomBenchMentions(twice.problems, severity: .damaged, "重复"), "perRound 里标签重复：记失败问题")
+    check(EvidenceFiles.baselineSHA(text: "{\"baselineSHA\":\"e7bd492\"}") == "e7bd492" && EvidenceFiles.baselineSHA(text: "{\"checks\":60}") == nil
+              && EvidenceFiles.baselineSHA(text: nil) == nil && EvidenceFiles.baselineSHA(text: "{\"baselineSHA\":5}") == nil,
+          "summary.json 的待验提交号：字符串读得出，缺失、不是字符串、文件不在都是 nil")
+}
+
+func roomBenchEvidenceArithmeticTests() {
+    check(EvidenceArithmetic.difference(5, 2) == 3 && EvidenceArithmetic.difference(2, 5) == -3 && EvidenceArithmetic.difference(7, 7) == 0, "带饱和的相减：范围内的差与普通减法一样")
+    // 2^63 以上的读数原本不该出现（时间戳读取时就不认）；这里直接拿它调相减，确认兜底的那一层不会算出错误的符号
+    check(EvidenceArithmetic.difference(0, UInt64.max) == .min && EvidenceArithmetic.difference(UInt64.max, 0) == .max, "超出有符号 64 位：取边界值，不崩溃")
+    let edge: UInt64 = UInt64(1) << 63
+    check(EvidenceArithmetic.difference(edge - 1, 0) == .max && EvidenceArithmetic.difference(0, edge - 1) == -.max, "2^63 − 1 与 0 相减：正好落在边界上")
+    check(EvidenceArithmetic.difference(edge, 0) == .max && EvidenceArithmetic.difference(0, edge) == .min, "2^63 与 0 相减：正方向放不下取上限，负方向正好是下限")
+    check(EvidenceArithmetic.difference(edge + 5, 3) == .max && EvidenceArithmetic.difference(3, edge + 5) == .min && EvidenceArithmetic.difference(edge, edge) == 0,
+          "2^63 以上的两个读数相减：按数值大小判符号，不按位重解释（得到 \(EvidenceArithmetic.difference(edge, 0))、\(EvidenceArithmetic.difference(0, edge))）")
+    // 坏证据里的离谱时刻：只算出离谱的数，不让同步统计崩溃
+    check(SyncStatistics.spreadMilliseconds([0, UInt64.max]) == Double(Int64.max) / 1_000_000, "极差：时刻离谱时算出有符号 64 位上限的毫秒数")
+    check(SyncStatistics.differenceMilliseconds(0, UInt64.max) == Double(edge) / 1_000_000, "两两差值：同上（取绝对值，下限的绝对值是 2^63）")
+    check(SyncStatistics.latenessMilliseconds(packetAt: UInt64.max, startAt: 0, edge: .start, auto: 999, transition: 999, teleop: 999) == Double(Int64.max) / 1_000_000
+              && SyncStatistics.latenessMilliseconds(packetAt: 0, startAt: UInt64.max, edge: .start, auto: 999, transition: 999, teleop: 999) == Double(Int64.min) / 1_000_000,
+          "迟到量（起点的标称偏移是 0）：时刻离谱时取边界值，不崩溃")
+
+    // 控制包记录里的离谱时刻按「没有可用的时刻」处理，不当成窗口外的包放过
+    let directory = roomBenchScratchDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let absurd = directory.appendingPathComponent("absurd.jsonl")
+    try? (roomBenchControlLine(roomBenchStart, enabled: false, mode: 0) + "\n"
+          + "{\"bytes\":1024,\"dir\":\"controlOut\",\"enabled\":true,\"estop\":false,\"hex\":\"\",\"mode\":0,\"seq\":1,\"t\":9223372036854775808}\n"
+          + "{\"bytes\":1024,\"dir\":\"controlOut\",\"enabled\":true,\"estop\":false,\"hex\":\"\",\"mode\":0,\"seq\":2,\"t\":123456789012345678901234567890}\n")
+        .write(toFile: absurd.path, atomically: true, encoding: .utf8)
+    let read = ControlRecord.read(files: [absurd.path], from: 0, to: UInt64.max)
+    check(read.packets.count == 1 && read.missingTimestamp == 2 && read.unreadable.isEmpty && read.unparseableLines == 0,
+          "两个使能包的时刻在 2^63 及以上：都按「没有可用的时刻」记下（得到 \(read.missingTimestamp) 个），不进控制包列表")
+    let verdict = NoEnableCheck.verdict(read, from: roomBenchStart, to: roomBenchStart + roomBenchSecond)
+    check(!verdict.passed && verdict.enabledPackets == 0 && verdict.problems.contains { $0.contains("缺时间戳或时间戳无效") },
+          "这样的记录交给零使能判定：数到的使能包是 0 个，仍然不通过（\(verdict.problems)）")
+}
+
 /// 联测驱动证据分析的全部回归。
 func runRoomBenchEvidenceTests() {
     runTest("roomBenchEvidenceEdges", roomBenchEvidenceEdgesTests)
@@ -658,4 +1034,9 @@ func runRoomBenchEvidenceTests() {
     runTest("roomBenchZeroEnableCountFrom", roomBenchZeroEnableCountFromTests)
     runTest("roomBenchRecordCoverage", roomBenchRecordCoverageTests)
     runTest("roomBenchEvidenceWindowEnd", roomBenchEvidenceWindowEndTests)
+    runTest("roomBenchEvidenceValue", roomBenchEvidenceValueTests)
+    runTest("roomBenchEvidenceRounds", roomBenchEvidenceRoundsTests)
+    runTest("roomBenchEvidenceLaunches", roomBenchEvidenceLaunchesTests)
+    runTest("roomBenchEvidenceRegistry", roomBenchEvidenceRegistryTests)
+    runTest("roomBenchEvidenceArithmetic", roomBenchEvidenceArithmeticTests)
 }

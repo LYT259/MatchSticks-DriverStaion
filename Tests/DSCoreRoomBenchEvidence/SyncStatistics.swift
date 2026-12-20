@@ -35,15 +35,15 @@ public enum ScheduleEdge: String, CaseIterable, Sendable {
 
 public enum SyncStatistics {
     /// 一组时刻的极差：最大值减最小值，单位毫秒。差值在有符号整数里算：各实例谁先谁后不固定，无符号相减会回绕成天文数字。
+    /// 相减带饱和（EvidenceArithmetic）：坏证据只会算出离谱的数，不会溢出崩溃。
     public static func spreadMilliseconds(_ values: [UInt64]) -> Double {
-        let signed = values.map { Int64(bitPattern: $0) }
-        guard let highest = signed.max(), let lowest = signed.min() else { return 0 }
-        return Double(highest - lowest) / 1_000_000
+        guard let highest = values.max(), let lowest = values.min() else { return 0 }
+        return Double(EvidenceArithmetic.difference(highest, lowest)) / 1_000_000
     }
 
     /// 两个时刻相差多少毫秒（绝对值）。
     public static func differenceMilliseconds(_ a: UInt64, _ b: UInt64) -> Double {
-        Double(abs(Int64(bitPattern: a) - Int64(bitPattern: b))) / 1_000_000
+        Double(EvidenceArithmetic.difference(a, b).magnitude) / 1_000_000
     }
 
     /// 首个对应控制包比「统一开赛时刻 + 该切点的标称偏移」晚多少毫秒，负数是早。
@@ -51,6 +51,7 @@ public enum SyncStatistics {
     public static func latenessMilliseconds(packetAt: UInt64, startAt: UInt64, edge: ScheduleEdge,
                                             auto: Int, transition: Int, teleop: Int) -> Double {
         let offset = edge.nominalOffset(auto: auto, transition: transition, teleop: teleop)
-        return Double(Int64(bitPattern: packetAt) - Int64(bitPattern: startAt) - offset) / 1_000_000
+        let (late, overflow) = EvidenceArithmetic.difference(packetAt, startAt).subtractingReportingOverflow(offset)
+        return Double(overflow ? (offset >= 0 ? .min : .max) : late) / 1_000_000
     }
 }

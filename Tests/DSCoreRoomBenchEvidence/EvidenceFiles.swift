@@ -1,0 +1,551 @@
+// DSCoreRoomBenchEvidence — 读编排器自己写下的几份证据文件（离线重算 reanalyze 用）。
+//
+// 证据文件是外部输入：字段缺失、类型不对、几份文件彼此对不上，都不能让复核崩溃（#374），也不能悄悄跳过。
+// 这里的每个读取函数只做两件事：严格取值（EvidenceValue），把读到的东西原样交回，并把不对劲的地方列成 EvidenceProblem。
+// 问题怎么处置（明确失败、记未验证、还是停止分析）由调用方决定，见 DSCoreRoomBench 的 loadEvidence。
+import Foundation
+
+/// 严格取 JSON 里的标量。不走 NSNumber 的宽松桥接：各平台的桥接规则不一样（布尔能当数字用），而一份证据该不该被认，三端必须一个口径。
+/// JSONSerialization 解析出来的数字，整数是 q / i / s / l / Q 这些类型码，小数是 d / f，布尔是 c。
+public enum EvidenceValue {
+    /// 只认 JSON 的 true / false。
+    public static func flag(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber, !(value is String), typeCode(number) == "c" else { return nil }
+        return number.boolValue
+    }
+
+    /// 不带小数点、不带指数、不是负数的整数。布尔、字符串、小数、负数、超出 64 位的都不认。
+    public static func unsignedInteger(_ value: Any?) -> UInt64? {
+        guard let number = value as? NSNumber, !(value is String) else { return nil }
+        switch typeCode(number) {
+        case "q", "i", "s", "l":
+            guard number.int64Value >= 0 else { return nil }
+            return UInt64(number.int64Value)
+        case "Q", "I", "S", "L":
+            return number.uint64Value
+        default:
+            return nil
+        }
+    }
+
+    /// 时间戳：系统单调时钟的纳秒读数。非负整数，而且小于 2^63（离这个上限还有几百年）——承重的相减都落在有符号 64 位里。
+    public static func timestamp(_ value: Any?) -> UInt64? {
+        guard let integer = unsignedInteger(value), integer < UInt64(1) << 63 else { return nil }
+        return integer
+    }
+
+    /// 有限的正数（合格上限这一类量）。布尔、字符串、零、负数、无穷大都不认。
+    public static func positiveNumber(_ value: Any?) -> Double? {
+        guard let number = value as? NSNumber, !(value is String), typeCode(number) != "c" else { return nil }
+        guard number.doubleValue.isFinite, number.doubleValue > 0 else { return nil }
+        return number.doubleValue
+    }
+
+    public static func text(_ value: Any?) -> String? { value as? String }
+    public static func object(_ value: Any?) -> [String: Any]? { value as? [String: Any] }
+    public static func array(_ value: Any?) -> [Any]? { value as? [Any] }
+    public static func isNull(_ value: Any?) -> Bool { value is NSNull }
+
+    /// 写给人看的「读到了什么」。
+    public static func describe(_ value: Any?) -> String {
+        if isNull(value) { return "null" }
+        if value == nil { return "没有这一项" }
+        if let text = value as? String { return "字符串「\(text)」" }
+        if let number = value as? NSNumber { return typeCode(number) == "c" ? "布尔值 \(number)" : "数字 \(number)" }
+        if value is [Any] { return "数组" }
+        if value is [String: Any] { return "对象" }
+        return "别的类型"
+    }
+
+    private static func typeCode(_ number: NSNumber) -> String { String(cString: number.objCType) }
+
+    /// 把一份文件的全文解析成 JSON 对象；解析不了、或者顶层不是对象，返回 nil。
+    static func parseObject(_ text: String) -> [String: Any]? {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        return object as? [String: Any]
+    }
+}
+
+// MARK: - 问题
+
+public struct EvidenceProblem: Equatable, Sendable {
+    public enum Severity: Equatable, Sendable {
+        /// 证据缺损或自相矛盾：这一条明确判失败。
+        case damaged
+        /// 该有的信息定不下来（比如某个进程的结束时刻没记全）：依赖它的断言记未验证。
+        case unknown
+    }
+
+    public var severity: Severity
+    public var file: String
+    /// 被违反的那条要求的名字。同一份文件同一条要求的几处问题并成一条报出来。
+    public var rule: String
+    /// 给人读的说明：哪一行、哪一条、哪个字段、读到了什么。
+    public var detail: String
+
+    public init(_ severity: Severity, file: String, rule: String, detail: String) {
+        self.severity = severity
+        self.file = file
+        self.rule = rule
+        self.detail = detail
+    }
+
+    public static func damaged(_ file: String, _ rule: String, _ detail: String) -> EvidenceProblem {
+        EvidenceProblem(.damaged, file: file, rule: rule, detail: detail)
+    }
+
+    public static func unknown(_ file: String, _ rule: String, _ detail: String) -> EvidenceProblem {
+        EvidenceProblem(.unknown, file: file, rule: rule, detail: detail)
+    }
+}
+
+// MARK: - 各份文件的读取
+
+public enum EvidenceFiles {
+    /// 驱动会拉起的四个实例。
+    public static let instances = ["H", "A", "B", "C"]
+    /// 一段时长的合法上限。产品只接受 1–999 秒的整数。
+    public static let maxDurationSeconds: UInt64 = 999
+    /// 停机时延合格上限的合理上限（1 小时）。比它还大的数只可能是坏了的证据。
+    public static let maxLimitMilliseconds: Double = 3_600_000
+
+    private static let completeRound = "每一行都是完整的局次记录"
+
+    // MARK: rounds.jsonl
+
+    /// 一局的记录（rounds.jsonl 的一行）。
+    public struct Round: Equatable, Sendable {
+        public var label: String
+        public var item: String
+        public var participants: [String]
+        public var auto: Int
+        public var transition: Int
+        public var teleop: Int
+        /// 编排器发出开赛命令的时刻。
+        public var startCommand: UInt64
+        /// 统一开赛时刻（房主权威时间线）。读不出来时为 nil：迟到量不重算，别的不受影响。
+        public var startAt: UInt64?
+
+        public init(label: String, item: String, participants: [String], auto: Int, transition: Int, teleop: Int, startCommand: UInt64, startAt: UInt64?) {
+            self.label = label
+            self.item = item
+            self.participants = participants
+            self.auto = auto
+            self.transition = transition
+            self.teleop = teleop
+            self.startCommand = startCommand
+            self.startAt = startAt
+        }
+    }
+
+    public struct RoundLines: Equatable, Sendable {
+        public var rounds: [Round] = []
+        public var problems: [EvidenceProblem] = []
+        /// 读不出来、没有产出局次的行数。
+        public var rejectedLines = 0
+    }
+
+    /// rounds.jsonl 的各行（空行跳过，行号按原文件数）。必需字段读不出来的行不产出局次，记一条 damaged 问题；
+    /// 可选字段（统一开赛时刻）读不出来只记问题，局次照常产出。
+    public static func rounds(lines: [String]) -> RoundLines {
+        var result = RoundLines()
+        var seen: [String: Int] = [:]
+        for (index, line) in lines.enumerated() {
+            let number = index + 1
+            guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+            func reject(_ detail: String) {
+                result.problems.append(.damaged("rounds.jsonl", completeRound, "第 \(number) 行\(detail)"))
+                result.rejectedLines += 1
+            }
+            guard let object = EvidenceValue.parseObject(line) else {
+                reject("不是合法的 JSON 对象")
+                continue
+            }
+            func absent(_ key: String, _ expectation: String) -> Bool {
+                guard object[key] == nil else { return false }
+                reject("没有 \(key)（应为\(expectation)）")
+                return true
+            }
+            guard !absent("label", "非空字符串"), !absent("participants", "由实例名组成的非空数组"),
+                  !absent("auto", "1–999 的整数"), !absent("transition", "1–999 的整数"), !absent("teleop", "1–999 的整数"),
+                  !absent("tStartCommand", "非负整数时间戳") else { continue }
+            guard let label = EvidenceValue.text(object["label"]), !label.isEmpty else {
+                reject("的 label 不是非空字符串（读到 \(EvidenceValue.describe(object["label"]))）")
+                continue
+            }
+            let listed = EvidenceValue.array(object["participants"])
+            let participants = listed?.compactMap(EvidenceValue.text) ?? []
+            guard let listed, !listed.isEmpty, participants.count == listed.count, Set(participants).count == participants.count,
+                  participants.allSatisfy({ instances.contains($0) }) else {
+                let shown = listed.map { "[" + $0.map(EvidenceValue.describe).joined(separator: ", ") + "]" } ?? EvidenceValue.describe(object["participants"])
+                reject("（\(label)）的 participants 不是由 H / A / B / C 组成、不重复的非空数组（读到 \(shown)）")
+                continue
+            }
+            var fault: String?
+            func duration(_ key: String) -> UInt64? {
+                if let seconds = EvidenceValue.unsignedInteger(object[key]), (1...maxDurationSeconds).contains(seconds) { return seconds }
+                if fault == nil { fault = "（\(label)）的 \(key) 不是 1–999 的整数（读到 \(EvidenceValue.describe(object[key]))）" }
+                return nil
+            }
+            let auto = duration("auto"), transition = duration("transition"), teleop = duration("teleop")
+            guard fault == nil, let auto, let transition, let teleop, let command = EvidenceValue.timestamp(object["tStartCommand"]) else {
+                reject(fault ?? "（\(label)）的 tStartCommand 不是非负整数时间戳（读到 \(EvidenceValue.describe(object["tStartCommand"]))）")
+                continue
+            }
+            var startAt: UInt64?
+            if object["tStartAt"] != nil {
+                if let at = EvidenceValue.timestamp(object["tStartAt"]) {
+                    startAt = at
+                } else {
+                    result.problems.append(.damaged("rounds.jsonl", "统一开赛时刻是合法的时间戳",
+                                                    "第 \(number) 行（\(label)）的 tStartAt 不是非负整数时间戳（读到 \(EvidenceValue.describe(object["tStartAt"]))），这一局的迟到量不重算"))
+                }
+            }
+            if let at = startAt, at <= command {
+                result.problems.append(.damaged("rounds.jsonl", "统一开赛时刻晚于开赛命令", "第 \(number) 行（\(label)）：tStartAt \(at) 不晚于 tStartCommand \(command)"))
+                startAt = nil
+            }
+            if let first = seen[label] {
+                result.problems.append(.damaged("rounds.jsonl", "标签不重复", "第 \(number) 行的标签 \(label) 与第 \(first) 行重复"))
+            } else {
+                seen[label] = number
+            }
+            result.rounds.append(Round(label: label, item: EvidenceValue.text(object["item"]) ?? "", participants: participants,
+                                       auto: Int(auto), transition: Int(transition), teleop: Int(teleop), startCommand: command, startAt: startAt))
+        }
+        return result
+    }
+
+    // MARK: sync-deviation.json
+
+    public struct RoundEnding: Equatable, Sendable {
+        public var endedAt: UInt64
+        public var completesNaturally: Bool
+
+        public init(endedAt: UInt64, completesNaturally: Bool) {
+            self.endedAt = endedAt
+            self.completesNaturally = completesNaturally
+        }
+    }
+
+    public struct Endings: Equatable, Sendable {
+        public var endings: [String: RoundEnding] = [:]
+        public var problems: [EvidenceProblem] = []
+        /// 结束时刻读不读得出来。文件不存在、不是带 perRound 数组的 JSON 对象都是 false。
+        public var usable = false
+    }
+
+    private static let completeEnding = "perRound 的每一条都读得出标签、结束时刻与是否自然跑完"
+
+    /// sync-deviation.json 的 perRound：每局的结束时刻与是否自然跑完。
+    public static func endings(text: String?) -> Endings {
+        var result = Endings()
+        guard let text else { return result }
+        guard let object = EvidenceValue.parseObject(text), let entries = EvidenceValue.array(object["perRound"]) else {
+            result.problems.append(.damaged("sync-deviation.json", "是带 perRound 数组的 JSON 对象", "解析不出来"))
+            return result
+        }
+        result.usable = true
+        for (index, value) in entries.enumerated() {
+            let position = "第 \(index + 1) 条"
+            guard let entry = EvidenceValue.object(value) else {
+                result.problems.append(.damaged("sync-deviation.json", completeEnding, "\(position)不是 JSON 对象"))
+                continue
+            }
+            // 必需字段逐个取值；说明里只列不对的那几个，各自写着读到了什么
+            let label = EvidenceValue.text(entry["label"]).flatMap { $0.isEmpty ? nil : $0 }
+            let endedAt = EvidenceValue.timestamp(entry["tEnd"])
+            let natural = EvidenceValue.flag(entry["completesNaturally"])
+            guard let label, let endedAt, let natural else {
+                func wrong(_ name: String, _ value: Any?) -> String? { value == nil ? "\(name) \(EvidenceValue.describe(entry[name]))" : nil }
+                let faults = [wrong("label", label), wrong("tEnd", endedAt), wrong("completesNaturally", natural)].compactMap { $0 }
+                result.problems.append(.damaged("sync-deviation.json", completeEnding, "\(position)：\(faults.joined(separator: "，"))"))
+                continue
+            }
+            if result.endings[label] != nil {
+                result.problems.append(.damaged("sync-deviation.json", "perRound 里标签不重复", "\(position)的标签 \(label) 重复"))
+            }
+            result.endings[label] = RoundEnding(endedAt: endedAt, completesNaturally: natural)
+        }
+        return result
+    }
+
+    // MARK: cleanup.json
+
+    /// cleanup.json 里各实例历次进程的记录。
+    public struct Launches: Equatable, Sendable {
+        /// 每个实例历次进程的证据目录名（只取路径的最后一段：证据目录会被搬走，绝对路径不可信）。
+        public var directories: [String: [String]] = [:]
+        /// 每个实例历次进程的结束时刻，与 directories 一一对应；没记下的是 nil。
+        public var ends: [String: [UInt64?]] = [:]
+        public var beganAt: UInt64?
+        /// 场景进行中就退出的进程（「实例#第几次」）。
+        public var exitedInScenario: Set<String> = []
+        /// 文件里有没有 launchEnds。更早的驱动不写这一项，那时还活着的进程以收尾开始那一刻为界。
+        public var recordsEnds = false
+        /// 结束时刻读不出来的实例。与证据目录对不对得上由 reconcileLaunches 另查。
+        public var unreadableEnds: Set<String> = []
+        /// 文件在，但整个读不出来。
+        public var unreadable = false
+
+        public init() {}
+    }
+
+    private static let directoriesRule = "launchDirectories 是「实例名 → 证据目录路径数组」"
+    private static let endsRule = "launchEnds 是「实例名 → 结束时刻数组」"
+
+    public static func launches(cleanupText text: String?) -> (launches: Launches, problems: [EvidenceProblem]) {
+        var launches = Launches()
+        var problems: [EvidenceProblem] = []
+        guard let text else { return (launches, problems) }
+        guard let object = EvidenceValue.parseObject(text) else {
+            problems.append(.damaged("cleanup.json", "是合法的 JSON 对象", "解析不出来"))
+            launches.unreadable = true
+            return (launches, problems)
+        }
+        if object["launchDirectories"] != nil {
+            if let listed = EvidenceValue.object(object["launchDirectories"]) {
+                for identifier in listed.keys.sorted() {
+                    let paths = EvidenceValue.array(listed[identifier])
+                    let names = paths?.compactMap { path -> String? in
+                        guard let path = EvidenceValue.text(path), !path.isEmpty else { return nil }
+                        return (path as NSString).lastPathComponent
+                    }
+                    guard instances.contains(identifier), let paths, let names, names.count == paths.count else {
+                        let why = instances.contains(identifier) ? "不是非空字符串组成的数组" : "不认识的实例"
+                        problems.append(.damaged("cleanup.json", directoriesRule, "\(identifier)：\(why)（读到 \(EvidenceValue.describe(listed[identifier]))）"))
+                        continue
+                    }
+                    launches.directories[identifier] = names
+                }
+            } else {
+                problems.append(.damaged("cleanup.json", directoriesRule, "读到 \(EvidenceValue.describe(object["launchDirectories"]))"))
+            }
+        }
+        if object["launchEnds"] != nil {
+            launches.recordsEnds = true
+            if let listed = EvidenceValue.object(object["launchEnds"]) {
+                for identifier in listed.keys.sorted() {
+                    guard instances.contains(identifier) else {
+                        problems.append(.damaged("cleanup.json", endsRule, "不认识的实例 \(identifier)（读到 \(EvidenceValue.describe(listed[identifier]))）"))
+                        continue
+                    }
+                    guard let values = EvidenceValue.array(listed[identifier]) else {
+                        problems.append(.damaged("cleanup.json", endsRule, "\(identifier) 不是数组（读到 \(EvidenceValue.describe(listed[identifier]))）"))
+                        launches.unreadableEnds.insert(identifier)
+                        continue
+                    }
+                    var ends: [UInt64?] = []
+                    for (index, value) in values.enumerated() {
+                        // null = 这次进程的结束时刻没记下。驱动只在自己没经退出路径就死掉的进程上留 null：那一轮的收尾检查本来就不通过
+                        if EvidenceValue.isNull(value) {
+                            ends.append(nil)
+                            problems.append(.unknown("cleanup.json", "launchEnds 的每一项都记下了结束时刻", "\(identifier) 第 \(index + 1) 项是 null：这次进程的结束时刻没记下"))
+                            continue
+                        }
+                        guard let ended = EvidenceValue.timestamp(value) else {
+                            // 读不出来的那一项照样占一位（留 nil），结束时刻数组与进程次数始终一一对应
+                            ends.append(nil)
+                            problems.append(.unknown("cleanup.json", "launchEnds 的每一项是结束时刻或 null",
+                                                     "\(identifier) 第 \(index + 1) 项不是非负整数时间戳（读到 \(EvidenceValue.describe(value))）"))
+                            continue
+                        }
+                        ends.append(ended)
+                    }
+                    launches.ends[identifier] = ends
+                    if ends.contains(where: { $0 == nil }) { launches.unreadableEnds.insert(identifier) }
+                }
+            } else {
+                problems.append(.damaged("cleanup.json", endsRule, "读到 \(EvidenceValue.describe(object["launchEnds"]))"))
+                launches.unreadableEnds.formUnion(instances)
+            }
+        }
+        if object["beganAt"] != nil {
+            if let began = EvidenceValue.timestamp(object["beganAt"]) {
+                launches.beganAt = began
+            } else {
+                problems.append(.damaged("cleanup.json", "beganAt 是非负整数时间戳", "读到 \(EvidenceValue.describe(object["beganAt"]))"))
+            }
+        }
+        if object["exits"] != nil {
+            if let exits = EvidenceValue.object(object["exits"]) {
+                for (key, value) in exits.sorted(by: { $0.key < $1.key }) {
+                    guard let entry = EvidenceValue.object(value) else {
+                        problems.append(.damaged("cleanup.json", "exits 的每一项是对象", "\(key)：读到 \(EvidenceValue.describe(value))"))
+                        continue
+                    }
+                    if EvidenceValue.flag(entry["exitedDuringScenario"]) == true { launches.exitedInScenario.insert(key) }
+                }
+            } else {
+                problems.append(.damaged("cleanup.json", "exits 是对象", "读到 \(EvidenceValue.describe(object["exits"]))"))
+            }
+        }
+        return (launches, problems)
+    }
+
+    /// 记下的结束时刻要和证据目录对得上：每个有目录的实例，launchEnds 里都得有一项，长度相等。
+    /// 对不上的实例记 unknown 问题并列为读不出来（#374：数组过短时原先直接越界崩溃）。
+    public static func reconcileLaunches(_ launches: inout Launches, directories: [String: [String]]) -> [EvidenceProblem] {
+        var problems: [EvidenceProblem] = []
+        guard launches.recordsEnds, !launches.unreadable else { return problems }
+        for identifier in instances.sorted() {
+            guard let count = directories[identifier]?.count, count > 0, !launches.unreadableEnds.contains(identifier) else { continue }
+            let recorded = launches.ends[identifier]?.count
+            if recorded != count {
+                let shown = launches.ends[identifier] == nil ? "没有这一项" : "只有 \(recorded ?? 0) 项"
+                problems.append(.unknown("cleanup.json", "launchEnds 与 launchDirectories 一一对应",
+                                         "\(identifier) 有 \(count) 个证据目录，launchEnds.\(identifier) \(shown)"))
+                launches.unreadableEnds.insert(identifier)
+            }
+        }
+        return problems
+    }
+
+    // MARK: zero-enable-windows.json
+
+    /// 联测时登记的一条「这段时间里不该有使能包」断言。
+    public struct ZeroEnableRecord: Equatable, Sendable {
+        public var label: String
+        public var item: String
+        public var what: String
+        public var instance: String
+        /// start（整局）或 firstDisable（首个失能包之后）。
+        public var after: String
+
+        public init(label: String, item: String, what: String, instance: String, after: String) {
+            self.label = label
+            self.item = item
+            self.what = what
+            self.instance = instance
+            self.after = after
+        }
+    }
+
+    private static let completeWindow = "windows 的每一条都读得出局次、实例与起算点"
+
+    /// zero-enable-windows.json：联测时登记过的「这段时间里不该有使能包」断言。
+    public static func zeroEnableWindows(text: String?) -> (windows: [ZeroEnableRecord], problems: [EvidenceProblem]) {
+        var windows: [ZeroEnableRecord] = []
+        var problems: [EvidenceProblem] = []
+        guard let text else { return (windows, problems) }
+        guard let object = EvidenceValue.parseObject(text), let entries = EvidenceValue.array(object["windows"]) else {
+            problems.append(.damaged("zero-enable-windows.json", "是带 windows 数组的 JSON 对象", "解析不出来"))
+            return (windows, problems)
+        }
+        for (index, value) in entries.enumerated() {
+            let position = "第 \(index + 1) 条"
+            guard let entry = EvidenceValue.object(value) else {
+                problems.append(.damaged("zero-enable-windows.json", completeWindow, "\(position)不是 JSON 对象"))
+                continue
+            }
+            // 必需字段逐个取值；说明里只列不对的那几个，各自写着读到了什么
+            let label = EvidenceValue.text(entry["label"]).flatMap { $0.isEmpty ? nil : $0 }
+            let instance = EvidenceValue.text(entry["instance"]).flatMap { instances.contains($0) ? $0 : nil }
+            let after = EvidenceValue.text(entry["after"]).flatMap { ["start", "firstDisable"].contains($0) ? $0 : nil }
+            guard let label, let instance, let after else {
+                func wrong(_ name: String, _ value: Any?) -> String? { value == nil ? "\(name) \(EvidenceValue.describe(entry[name]))" : nil }
+                let faults = [wrong("label", label), wrong("instance", instance), wrong("after", after)].compactMap { $0 }
+                problems.append(.damaged("zero-enable-windows.json", completeWindow,
+                                         "\(position)：\(faults.joined(separator: "，"))（instance 应是 H / A / B / C 之一，after 应是 start 或 firstDisable）"))
+                continue
+            }
+            windows.append(ZeroEnableRecord(label: label, item: EvidenceValue.text(entry["item"]) ?? "", what: EvidenceValue.text(entry["what"]) ?? "",
+                                            instance: instance, after: after))
+        }
+        return (windows, problems)
+    }
+
+    // MARK: latencies.json
+
+    /// 联测时记下的一个关键时刻（事件 → 首个失能包）。
+    public struct LatencyRecord: Equatable, Sendable {
+        public var name: String
+        public var instance: String
+        /// 事件处理完的时刻。
+        public var at: UInt64
+        /// 编排器发出命令的时刻；没记时为 nil。
+        public var issued: UInt64?
+        /// 合格上限（毫秒）。没记时为 nil：只重算数值，不下判定。
+        public var limitMilliseconds: Double?
+
+        public init(name: String, instance: String, at: UInt64, issued: UInt64?, limitMilliseconds: Double?) {
+            self.name = name
+            self.instance = instance
+            self.at = at
+            self.issued = issued
+            self.limitMilliseconds = limitMilliseconds
+        }
+    }
+
+    private static let completeMoment = "moments 的每一条都读得出名称、实例、事件时刻与合格上限"
+
+    /// latencies.json：联测时记下的关键时刻。
+    public static func latencies(text: String?) -> (moments: [LatencyRecord], problems: [EvidenceProblem]) {
+        var moments: [LatencyRecord] = []
+        var problems: [EvidenceProblem] = []
+        guard let text else { return (moments, problems) }
+        guard let object = EvidenceValue.parseObject(text), let entries = EvidenceValue.array(object["moments"]) else {
+            problems.append(.damaged("latencies.json", "是带 moments 数组的 JSON 对象", "解析不出来"))
+            return (moments, problems)
+        }
+        for (index, value) in entries.enumerated() {
+            let position = "第 \(index + 1) 条"
+            guard let entry = EvidenceValue.object(value) else {
+                problems.append(.damaged("latencies.json", completeMoment, "\(position)不是 JSON 对象"))
+                continue
+            }
+            // 必需字段逐个取值；说明里只列不对的那几个，各自写着读到了什么
+            let name = EvidenceValue.text(entry["name"]).flatMap { $0.isEmpty ? nil : $0 }
+            let instance = EvidenceValue.text(entry["instance"]).flatMap { instances.contains($0) ? $0 : nil }
+            let at = EvidenceValue.timestamp(entry["tEvent"])
+            guard let name, let instance, let at else {
+                func wrong(_ field: String, _ value: Any?) -> String? { value == nil ? "\(field) \(EvidenceValue.describe(entry[field]))" : nil }
+                let faults = [wrong("name", name), wrong("instance", instance), wrong("tEvent", at)].compactMap { $0 }
+                problems.append(.damaged("latencies.json", completeMoment, "\(position)：\(faults.joined(separator: "，"))"))
+                continue
+            }
+            var issued: UInt64?
+            if !EvidenceValue.isNull(entry["tIssued"]) {
+                if let value = EvidenceValue.timestamp(entry["tIssued"]) {
+                    issued = value
+                } else {
+                    problems.append(.damaged("latencies.json", "tIssued 是非负整数时间戳",
+                                             "\(position)（\(instance) \(name)）读到 \(EvidenceValue.describe(entry["tIssued"]))，这一段只按事件处理完的时刻算"))
+                }
+            }
+            var limit: Double?
+            if !EvidenceValue.isNull(entry["limitMilliseconds"]) {
+                if let value = EvidenceValue.positiveNumber(entry["limitMilliseconds"]), value <= maxLimitMilliseconds {
+                    limit = value
+                } else {
+                    problems.append(.damaged("latencies.json", "limitMilliseconds 是不超过 \(Int(maxLimitMilliseconds)) 的正数或 null",
+                                             "\(position)（\(instance) \(name)）读到 \(EvidenceValue.describe(entry["limitMilliseconds"]))"))
+                    continue
+                }
+            }
+            moments.append(LatencyRecord(name: name, instance: instance, at: at, issued: issued, limitMilliseconds: limit))
+        }
+        return (moments, problems)
+    }
+
+    /// summary.json 里的待验提交号；读不出来返回 nil。
+    public static func baselineSHA(text: String?) -> String? {
+        guard let text, let object = EvidenceValue.parseObject(text) else { return nil }
+        return EvidenceValue.text(object["baselineSHA"])
+    }
+}
+
+// MARK: - 承重的相减
+
+public enum EvidenceArithmetic {
+    /// a − b，超出有符号 64 位时取边界值。时间戳先经 EvidenceValue.timestamp 限定在 2^63 以内，这里再兜一层：
+    /// 坏数据只会算出离谱的数、让断言不通过，不会崩溃。
+    public static func difference(_ a: UInt64, _ b: UInt64) -> Int64 {
+        // 先在无符号里减出差值的绝对值，再看它落不落在有符号范围内：不能直接把两个读数按位重解释成有符号数再相减，
+        // 2^63 以上的读数重解释之后是负数，减出来的符号和数值都不对。负方向的边界正好是 2^63，不用再分
+        let (magnitude, aFirst) = a >= b ? (a - b, true) : (b - a, false)
+        if magnitude >= UInt64(1) << 63 { return aFirst ? .max : .min }
+        return aFirst ? Int64(magnitude) : -Int64(magnitude)
+    }
+}

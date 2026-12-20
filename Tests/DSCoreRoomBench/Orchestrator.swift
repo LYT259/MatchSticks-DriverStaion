@@ -60,6 +60,10 @@ func benchRunMain(_ arguments: [String]) -> Never {
 /// 对一份已有的证据目录离线重算：不起任何进程，把 run 收尾后的那段事后分析再跑一遍，结果写进另一个目录。
 /// 证据目录只读。局的结束时刻与是否自然跑完取自那份证据自己写的 sync-deviation.json（rounds.jsonl 里没有这两项）；
 /// 关键时刻取自 latencies.json（旧文件没记合格上限时只重算数值、不下判定）。
+///
+/// 证据文件是外部输入（#374）：缺字段、类型不对、彼此对不上，都记成「证据完整性」的检查——缺损的明确判失败，
+/// 定不下来的记未验证；任何情况都不越界、不强解包、不溢出。退出码：0 = 全部通过、没有未验证；1 = 有不通过的检查；
+/// 2 = 没法分析（参数不对、缺 rounds.jsonl、结果目录写不了、局次清单读不出来）；3 = 没有不通过的检查，但有未验证的。
 func benchReanalyzeMain(_ arguments: [String]) -> Never {
     var evidence = ""
     var out = ""
@@ -94,12 +98,17 @@ func benchReanalyzeMain(_ arguments: [String]) -> Never {
         var options = BenchRun.Options()
         options.out = target
         options.reanalysisOf = source
-        if let text = try? String(contentsOfFile: source + "/summary.json", encoding: .utf8) { options.sha = benchText(benchParse(text), "baselineSHA") ?? "" }
+        if let text = try? String(contentsOfFile: source + "/summary.json", encoding: .utf8) { options.sha = EvidenceFiles.baselineSHA(text: text) ?? "" }
         let run = BenchRun(options: options)
-        try run.loadEvidence(from: source)
-        run.analyze()
+        // 三份记录建不出来就立刻结束（#336 对 run 的同一条要求）：否则结果只打在屏幕上，checks.jsonl 并不存在
+        guard run.checks != nil, run.scenario != nil, run.roundLog != nil else {
+            FileHandle.standardError.write(Data("reanalyze: 在结果目录里建不出 checks.jsonl / scenario.jsonl / rounds.jsonl（不可写？）：\(target)\n".utf8))
+            exit(2)
+        }
+        // 局次清单读不出来就不往下分析：每一段窗口的起止都从它来
+        if run.loadEvidence(from: source) { run.analyze() }
         run.writeSummary()
-        exit(run.failures == 0 ? 0 : 1)
+        exit(run.failures > 0 ? 1 : (run.unverifiedCount > 0 ? 3 : 0))
     } catch {
         FileHandle.standardError.write(Data("reanalyze: \(error)\n".utf8))
         exit(2)
@@ -362,6 +371,9 @@ final class BenchRun: @unchecked Sendable {
         var endedAt: UInt64 = 0
         /// 全员按时间表跑完、权威结束原因是 completed 的局；同步偏差只统计这些局。
         var completesNaturally = false
+        /// 结束时刻读不读得出来。联测时恒为 true；离线重算时这一局在 sync-deviation.json 里没有结束记录（或那个文件读不出来）就是 false，
+        /// 以「这一局结束之后」为终点的窗口随之定不下来。
+        var endingKnown = true
     }
 
     struct Tally {
@@ -384,6 +396,13 @@ final class BenchRun: @unchecked Sendable {
     /// 每个实例历次进程的结束时刻，与 launchDirectories 一一对应：编排器发出退出命令或 kill 的那一刻，之后那个进程不再发包。
     /// 还没结束（或旧证据里没记）的为 nil。证据窗口的终点不能越过它，否则一段已经没人写的记录会被当成「记录断了」。
     var launchEnds: [String: [UInt64?]] = [:]
+    /// 进程结束时刻记录不全的实例（离线重算时从 cleanup.json 里看出来，#374）。它们的窗口只有止于下一次武装的还判得了：
+    /// 那种窗口的终点不看进程结束，而且比它短的窗口里使能包只会更少——长了的那段判通过，短的自然也通过。
+    var unreliableLaunches: Set<String> = []
+    /// 上面那些实例是哪里对不上，写进未验证的原因里。
+    var launchNotes: [String] = []
+    /// 各局的结束时刻与是否自然跑完读不读得出来（离线重算取自 sync-deviation.json）。读不出来时干净局的同步统计不判，记未验证。
+    var endingsUsable = true
     var order: [String] = []
     var sims: [String: SimHandle] = [:]
     var relay: LinkRelay?
@@ -613,96 +632,183 @@ final class BenchRun: @unchecked Sendable {
     }
 
     /// 读一份 run 留下的证据目录，把事后分析要用的现场还原出来：局次清单、各实例历次进程的证据目录与结束时刻、
-    /// 登记过的零使能断言、关键时刻。
-    /// 不启动任何进程（实例句柄都没有进程，读数里它们一律算已退出）。四个实例无论有没有目录都列进来，
-    /// 缺目录的实例读出来是空记录，由分析里的判据去报，不在这里悄悄跳过。
-    func loadEvidence(from evidence: String) throws {
-        guard let roundsText = try? String(contentsOfFile: evidence + "/rounds.jsonl", encoding: .utf8) else {
-            throw BenchProcessError.failed("证据目录里没有 rounds.jsonl：\(evidence)")
+    /// 登记过的零使能断言、关键时刻。不启动任何进程（实例句柄都没有进程，读数里它们一律算已退出）。
+    ///
+    /// 证据文件是外部输入：缺字段、类型不对、彼此对不上，都记成「证据完整性」的检查——缺损的明确判失败，定不下来的记未验证；
+    /// 读不出来的那一条断言不会悄悄跳过，任何情况都不越界、不强解包（#374）。
+    /// 返回 false 表示局次清单本身不可靠（rounds.jsonl 有读不出来的行）：每一段窗口的起止都从它来，不做后续分析。
+    func loadEvidence(from evidence: String) -> Bool {
+        // 文件在却读不出来（不是 UTF-8 文本、没有权限）也是缺损，与「不在」分开记
+        var damaged: [EvidenceProblem] = []
+        var unknown: [EvidenceProblem] = []
+        func file(_ name: String) -> (present: Bool, text: String?) {
+            let path = evidence + "/" + name
+            guard FileManager.default.fileExists(atPath: path) else { return (false, nil) }
+            guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+                damaged.append(.damaged(name, "读得出来", "文件在，但读不出来（不是 UTF-8 文本或没有读取权限）"))
+                return (true, nil)
+            }
+            return (true, text)
         }
-        var endings: [String: (endedAt: UInt64, completesNaturally: Bool)] = [:]
-        if let reportedText = try? String(contentsOfFile: evidence + "/sync-deviation.json", encoding: .utf8),
-           let reported = benchParse(reportedText), let entries = reported["perRound"] as? [[String: Any]] {
-            for entry in entries {
-                endings[entry["label"] as? String ?? ""] = ((entry["tEnd"] as? NSNumber)?.uint64Value ?? 0, (entry["completesNaturally"] as? Bool) ?? false)
+        func exists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: path) }
+
+        // 局次清单：必需字段读不出来的行不产出局次；只要有一行读不出来，后面的分析就不做
+        let roundsFile = file("rounds.jsonl")
+        let roundLines = EvidenceFiles.rounds(lines: (roundsFile.text ?? "").split(separator: "\n", omittingEmptySubsequences: false).map(String.init))
+        damaged += roundLines.problems
+        rounds = roundLines.rounds.map {
+            Round(label: $0.label, item: $0.item, participants: $0.participants, schedule: ($0.auto, $0.transition, $0.teleop),
+                  startedAt: $0.startCommand, startAt: $0.startAt ?? 0)
+        }
+        if roundLines.rounds.isEmpty {
+            damaged.append(.damaged("rounds.jsonl", "至少有一局", roundsFile.present ? "文件里没有可用的局次记录" : "证据目录里没有这个文件"))
+        }
+        let usable = !rounds.isEmpty && roundLines.rejectedLines == 0
+
+        // 待验提交号（只用在汇总里）
+        let summary = file("summary.json")
+        if summary.present, EvidenceFiles.baselineSHA(text: summary.text) == nil {
+            damaged.append(.damaged("summary.json", "是带待验提交号的 JSON 对象", "解析不出来"))
+        }
+
+        // 各局的结束时刻与是否自然跑完
+        let endings = EvidenceFiles.endings(text: file("sync-deviation.json").text)
+        endingsUsable = endings.usable
+        damaged += endings.problems
+        for index in rounds.indices {
+            guard let ending = endings.endings[rounds[index].label] else {
+                rounds[index].endingKnown = false
+                continue
+            }
+            rounds[index].endedAt = ending.endedAt
+            rounds[index].completesNaturally = ending.completesNaturally
+            if ending.endedAt < rounds[index].startedAt {
+                damaged.append(.damaged("sync-deviation.json", "结束时刻不早于这一局的开赛命令",
+                                        "\(rounds[index].label)：tEnd \(ending.endedAt) 早于 tStartCommand \(rounds[index].startedAt)"))
             }
         }
-        for line in roundsText.split(separator: "\n", omittingEmptySubsequences: true) {
-            guard let record = benchParse(String(line)), let label = record["label"] as? String,
-                  let participants = record["participants"] as? [String],
-                  let auto = benchNumber(record, "auto"), let transition = benchNumber(record, "transition"),
-                  let teleop = benchNumber(record, "teleop") else { continue }
-            var round = Round(label: label, item: record["item"] as? String ?? "", participants: participants,
-                              schedule: (auto, transition, teleop), startedAt: (record["tStartCommand"] as? NSNumber)?.uint64Value ?? 0)
-            round.startAt = (record["tStartAt"] as? NSNumber)?.uint64Value ?? 0
-            if let ending = endings[label] { round.endedAt = ending.endedAt; round.completesNaturally = ending.completesNaturally }
-            rounds.append(round)
+        if endings.usable, usable {
+            let absent = rounds.map(\.label).filter { endings.endings[$0] == nil }
+            if !absent.isEmpty { damaged.append(.damaged("sync-deviation.json", "里有每一局的结束记录", "缺：\(absent.joined(separator: "、"))")) }
+            let extra = endings.endings.keys.filter { label in !rounds.contains { $0.label == label } }.sorted()
+            if !extra.isEmpty { damaged.append(.damaged("sync-deviation.json", "里的标签都对得上一局", "多出：\(extra.joined(separator: "、"))")) }
         }
-        guard !rounds.isEmpty else { throw BenchProcessError.failed("rounds.jsonl 里没有可用的局次：\(evidence)") }
-        // 各实例历次进程的证据目录：cleanup.json 里记着，但那是当时的绝对路径。证据目录会被搬走或复制，
-        // 所以只取目录名、相对这份证据的根来找（找不到的目录不列）；更早的证据没有这一项时按命名规则（A、A-2、A-3…）找。
-        var recorded: [String: [String]] = [:]
-        if let cleanupText = try? String(contentsOfFile: evidence + "/cleanup.json", encoding: .utf8),
-           let cleanup = benchParse(cleanupText), let directories = cleanup["launchDirectories"] as? [String: [String]] {
-            for (identifier, paths) in directories {
-                recorded[identifier] = paths.map { ($0 as NSString).lastPathComponent }.filter {
-                    FileManager.default.fileExists(atPath: evidence + "/" + $0 + "/control.jsonl")
-                }.map { evidence + "/" + $0 }
-            }
+
+        // 各实例历次进程的证据目录与结束时刻。目录只取 cleanup.json 里记的名字、相对这份证据的根来找（那是当时的绝对路径，
+        // 证据目录会被搬走）；更早的证据没有这一项时按命名规则（A、A-2、A-3…）找。结束时刻：有 launchEnds 就照读，
+        // 更早的证据里收尾时还活着的进程以收尾开始那一刻为界，场景里就退出的当时没记下时刻、留空。
+        let cleanupFile = file("cleanup.json")
+        let (read, launchProblems) = EvidenceFiles.launches(cleanupText: cleanupFile.text)
+        var launches = read
+        damaged += launchProblems.filter { $0.severity == .damaged }
+        unknown += launchProblems.filter { $0.severity == .unknown }
+        if !cleanupFile.present {
+            unknown.append(.unknown("cleanup.json", "各实例历次进程的结束时刻", "证据里没有 cleanup.json（更早的驱动不写这个文件）"))
         }
-        for identifier in ["H", "A", "B", "C"] {
-            var directories = recorded[identifier] ?? []
-            if directories.isEmpty {
+        var directories: [String: [String]] = [:]
+        for identifier in EvidenceFiles.instances {
+            var names = launches.directories[identifier] ?? []
+            if names.isEmpty {
                 for launch in 1...99 {
-                    let directory = evidence + "/" + identifier + (launch == 1 ? "" : "-" + String(launch))
-                    guard FileManager.default.fileExists(atPath: directory + "/control.jsonl") else { break }
-                    directories.append(directory)
+                    let name = identifier + (launch == 1 ? "" : "-" + String(launch))
+                    guard exists(evidence + "/" + name + "/control.jsonl") else { break }
+                    names.append(name)
                 }
             }
-            instances[identifier] = InstanceHandle(identifier: identifier, name: identifier, directory: directories.first ?? evidence + "/" + identifier,
+            if !names.isEmpty { directories[identifier] = names }
+        }
+        let missingRecords = launches.directories.flatMap { identifier, names in names.map { (identifier, $0) } }
+            .filter { !exists(evidence + "/" + $0.1 + "/control.jsonl") }
+            .map { "\($0.1)/control.jsonl（\($0.0) 的）" }
+        if !missingRecords.isEmpty {
+            damaged.append(.damaged("cleanup.json", "launchDirectories 记下的每个证据目录里都有 control.jsonl", "缺：\(missingRecords.joined(separator: "、"))"))
+        }
+        unknown += EvidenceFiles.reconcileLaunches(&launches, directories: directories)
+        for identifier in EvidenceFiles.instances {
+            launchDirectories[identifier] = directories[identifier]?.map { evidence + "/" + $0 }
+            instances[identifier] = InstanceHandle(identifier: identifier, name: identifier, directory: launchDirectories[identifier]?.first ?? evidence + "/" + identifier,
                                                    ports: (0, 0, 0), gate: "", roomSeed: nil)
-            if !directories.isEmpty { launchDirectories[identifier] = directories }
             order.append(identifier)
-        }
-        // 各次进程的结束时刻：cleanup.json 里有就照读。更早的证据没有这一项——收尾时还活着的进程以收尾开始那一刻为界；
-        // 场景里就退出的（被 kill -9 或正常退出的房主）当时没记下时刻，留空，由窗口的兜底时刻去兜。
-        if let cleanupText = try? String(contentsOfFile: evidence + "/cleanup.json", encoding: .utf8), let cleanup = benchParse(cleanupText) {
-            let recorded = cleanup["launchEnds"] as? [String: [Any]] ?? [:]
-            let began = (cleanup["beganAt"] as? NSNumber)?.uint64Value
-            var exitedInScenario = Set<String>()
-            for (key, value) in cleanup["exits"] as? [String: Any] ?? [:]
-            where ((value as? [String: Any])?["exitedDuringScenario"] as? Bool) == true {
-                exitedInScenario.insert(key)
+            guard let count = directories[identifier]?.count, count > 0 else { continue }
+            if launches.recordsEnds {
+                // 长度对不上时缺的几项按「没记下」处理，并已经记了未验证；这里不再按下标硬取
+                let recorded = launches.ends[identifier] ?? []
+                launchEnds[identifier] = (0..<count).map { $0 < recorded.count ? recorded[$0] : nil }
+            } else {
+                launchEnds[identifier] = (0..<count).map { index in launches.exitedInScenario.contains("\(identifier)#\(index + 1)") ? nil : launches.beganAt }
             }
-            for identifier in ["H", "A", "B", "C"] {
-                let count = launchDirectories[identifier]?.count ?? 0
-                guard count > 0 else { continue }
-                launchEnds[identifier] = (1...count).map { index in
-                    if let value = recorded[identifier]?[index - 1] { return (value as? NSNumber)?.uint64Value }
-                    return exitedInScenario.contains("\(identifier)#\(index)") ? nil : began
+        }
+        unreliableLaunches = launches.unreadableEnds
+        if launches.unreadable || !cleanupFile.present || (!launches.recordsEnds && launches.beganAt == nil) {
+            unreliableLaunches.formUnion(directories.keys)
+        }
+        if launches.recordsEnds {
+            // launchEnds 与 launchDirectories 是同一次改动写进来的，不会只有一个；目录靠命名规则找回来了也要点名
+            if launches.directories.isEmpty {
+                damaged.append(.damaged("cleanup.json", "有 launchEnds 就有 launchDirectories", "launchEnds 在，launchDirectories 不在"))
+            } else {
+                let absent = directories.keys.filter { launches.directories[$0] == nil }.sorted()
+                if !absent.isEmpty { damaged.append(.damaged("cleanup.json", "launchDirectories 里有每个有记录的实例", "缺：\(absent.joined(separator: "、"))")) }
+            }
+            // 进程结束了就不可能再参赛：最后一个结束时刻不能早于它参加的最后一局的开赛命令
+            // 结束时刻本来就对不上的实例跳过：缺的那一项正是后来那次进程的，剩下的那项早于后面的局不算矛盾（已经记了未验证）
+            for identifier in EvidenceFiles.instances where !unreliableLaunches.contains(identifier) {
+                guard let last = launchEnds[identifier]?.compactMap({ $0 }).max(),
+                      let round = rounds.last(where: { $0.participants.contains(identifier) }), round.startedAt > last else { continue }
+                damaged.append(.damaged("cleanup.json", "结束时刻不早于这个实例参加的最后一局",
+                                        "\(identifier) 的最后一个结束时刻 \(last) 早于 \(round.label) 的开赛命令 \(round.startedAt)"))
+                unreliableLaunches.insert(identifier)
+            }
+        }
+        launchNotes = unknown.filter { $0.file == "cleanup.json" }.map(\.detail)
+
+        // 登记过的零使能断言（有 zero-enable-windows.json 的证据才有）。文件不在、或者一条都没有：这些断言在这里没法重判，记未验证
+        let registry = file("zero-enable-windows.json")
+        let (windows, windowProblems) = EvidenceFiles.zeroEnableWindows(text: registry.text)
+        damaged += windowProblems
+        zeroEnableWindows = windows.map { ZeroEnableWindow(label: $0.label, item: $0.item, what: $0.what, instance: $0.instance, after: After(rawValue: $0.after) ?? .start) }
+        // 关键时刻（有 latencies.json 的证据才有）
+        let momentsFile = file("latencies.json")
+        let (moments, momentProblems) = EvidenceFiles.latencies(text: momentsFile.text)
+        damaged += momentProblems
+        latencyMoments = moments.map {
+            LatencyMoment(name: $0.name, instance: $0.instance, at: $0.at, issued: $0.issued ?? $0.at, limitMilliseconds: $0.limitMilliseconds)
+        }
+
+        if registry.present, cleanupFile.present, !launches.recordsEnds {
+            damaged.append(.damaged("cleanup.json", "有 zero-enable-windows.json 的证据就记了 launchEnds", "zero-enable-windows.json 在，cleanup.json 里没有 launchEnds"))
+        }
+        // 报出来：缺损的明确判失败，定不下来的记未验证。同一份文件同一条要求的几处并成一条
+        for (isDamaged, problems) in [(true, damaged), (false, unknown)] {
+            var groups: [(file: String, rule: String, details: [String])] = []
+            for problem in problems {
+                if let index = groups.firstIndex(where: { $0.file == problem.file && $0.rule == problem.rule }) {
+                    groups[index].details.append(problem.detail)
+                } else {
+                    groups.append((problem.file, problem.rule, [problem.detail]))
                 }
             }
-        }
-        // 登记过的零使能断言（有 zero-enable-windows.json 的证据才有）
-        if let text = try? String(contentsOfFile: evidence + "/zero-enable-windows.json", encoding: .utf8), let object = benchParse(text),
-           let windows = object["windows"] as? [[String: Any]] {
-            for entry in windows {
-                guard let label = entry["label"] as? String, let identifier = entry["instance"] as? String,
-                      let after = After(rawValue: entry["after"] as? String ?? "") else { continue }
-                zeroEnableWindows.append(ZeroEnableWindow(label: label, item: entry["item"] as? String ?? "", what: entry["what"] as? String ?? "",
-                                                          instance: identifier, after: after))
+            for group in groups {
+                let detail = group.details.joined(separator: "；")
+                if isDamaged { check("证据完整性", "\(group.file)：\(group.rule)", false, detail) }
+                else { unverified("证据完整性", "\(group.file)：\(group.rule)", detail) }
             }
         }
-        if let text = try? String(contentsOfFile: evidence + "/latencies.json", encoding: .utf8), let object = benchParse(text),
-           let moments = object["moments"] as? [[String: Any]] {
-            for entry in moments {
-                guard let name = entry["name"] as? String, let instance = entry["instance"] as? String,
-                      let at = (entry["tEvent"] as? NSNumber)?.uint64Value else { continue }
-                latencyMoments.append(LatencyMoment(name: name, instance: instance, at: at,
-                                                    issued: (entry["tIssued"] as? NSNumber)?.uint64Value ?? at,
-                                                    limitMilliseconds: (entry["limitMilliseconds"] as? NSNumber)?.doubleValue))
-            }
+        // 文件在却读不出来 / 空的两种原因分开写
+        if registry.present, windows.isEmpty {
+            let read = registry.text != nil && windowProblems.isEmpty
+            unverified("证据完整性", "登记过的零使能断言逐条重判",
+                       read ? "zero-enable-windows.json 里一条断言都没有" : "zero-enable-windows.json 读不出来（见上），登记过的断言有多少条都不知道")
+        } else if !registry.present {
+            unverified("证据完整性", "登记过的零使能断言逐条重判", "证据里没有 zero-enable-windows.json（更早的驱动把这些断言写在场景里当场判，这里不重算）")
         }
+        if momentsFile.present, moments.isEmpty {
+            let read = momentsFile.text != nil && momentProblems.isEmpty
+            unverified("证据完整性", "停机时延逐段重判", read ? "latencies.json 里一个关键时刻都没有" : "latencies.json 读不出来（见上），有几段时延都不知道")
+        } else if !momentsFile.present {
+            unverified("证据完整性", "停机时延逐段重判", "证据里没有 latencies.json")
+        }
+        return usable
     }
 
     /// 取一个让房间码带前导零的种子：照桥接层建房的抽取顺序预览（先房间标识，再房间码）。
@@ -1150,16 +1256,35 @@ final class BenchRun: @unchecked Sendable {
                                   launchEnds: launchEnds[identifier] ?? [])
     }
 
+    /// 这个实例的证据窗口终点定不定得下来。它的进程结束时刻记录不全（cleanup.json 对不上，#374）时，
+    /// 只有止于下一次武装的窗口还判得了：那种窗口的终点不看进程结束，而且终点只会比真实的晚、不会早——
+    /// 长了的那段里使能包是 0 个，短的自然也是 0 个。别的窗口记未验证并返回 true。
+    func windowEndUnverifiable(_ identifier: String, bound: EvidenceWindowEnd.Bound, item: String, name: String) -> Bool {
+        guard unreliableLaunches.contains(identifier) else { return false }
+        if case .nextArming = bound { return false }
+        unverified(item, name, "实例 \(identifier) 的进程结束时刻记录不全，窗口终点定不下来：\(launchNotes.joined(separator: "；"))")
+        return true
+    }
+
     /// 逐条判「这段时间里不该有使能包」。每条窗口的起止、终点的依据、读数与判定写进 zero-enable-windows.json。
     /// after = firstDisable 的窗口以这个实例这一局的第一个失能包为锚点，找不到锚点就直接判不通过。
     func evaluateZeroEnableWindows() {
         var entries: [[String: Any]] = []
         for window in zeroEnableWindows {
             guard let round = rounds.last(where: { $0.label == window.label }) else {
-                check(window.item, "\(window.label)：找不到这一局的记录", false, "")
+                check(window.item, "\(window.label)：登记的零使能断言对得上一局", false,
+                      "zero-enable-windows.json 里有它的断言，rounds.jsonl 里没有这一局")
                 continue
             }
             let end = evidenceWindowEnd(window.instance, after: round.startedAt, fallback: benchNowNS())
+            let name = "\(window.label)：\(window.what)零使能包"
+            if windowEndUnverifiable(window.instance, bound: end.bound, item: window.item, name: name) {
+                entries.append(["label": window.label, "item": window.item, "instance": window.instance, "what": window.what,
+                                "after": window.after.rawValue, "tRoundStart": NSNumber(value: round.startedAt),
+                                "tTo": NSNumber(value: end.at), "endBound": end.bound.name, "passed": NSNull(),
+                                "problems": ["未验证：实例 \(window.instance) 的进程结束时刻记录不全，窗口终点定不下来"]])
+                continue
+            }
             let record = controlRecord(window.instance, from: round.startedAt, to: end.at)
             var from = round.startedAt
             var verdict: NoEnableCheck.Verdict
@@ -1174,7 +1299,7 @@ final class BenchRun: @unchecked Sendable {
                     verdict = NoEnableCheck.rejected(["这一局里没找到它的第一个失能包（首个 Auto 使能包之后）"])
                 }
             }
-            check(window.item, "\(window.label)：\(window.what)零使能包（窗口里 \(verdict.packets) 个控制包）", verdict.passed,
+            check(window.item, "\(name)（窗口里 \(verdict.packets) 个控制包）", verdict.passed,
                   verdict.problems.joined(separator: "；"))
             entries.append(["label": window.label, "item": window.item, "instance": window.instance, "what": window.what,
                             "after": window.after.rawValue, "tRoundStart": NSNumber(value: round.startedAt),
@@ -1194,9 +1319,6 @@ final class BenchRun: @unchecked Sendable {
         begin("2P-1.9", "同步偏差、零使能断言与停机时延（读控制包记录）")
         // 场景里登记的零使能断言在这里判：收尾之后，各实例的记录不再变动
         evaluateZeroEnableWindows()
-        if !options.reanalysisOf.isEmpty, zeroEnableWindows.isEmpty, !rounds.isEmpty {
-            note("这份证据没有登记零使能断言的窗口（更早的驱动把它们写在场景里、当场判，结果在它自己的 checks.jsonl 里），那几条在这里不重算")
-        }
         var perRound: [[String: Any]] = []
         var cleanSpreads: [String: [Double]] = [:]
         var pairSpreads: [String: [Double]] = [:]
@@ -1225,8 +1347,14 @@ final class BenchRun: @unchecked Sendable {
             // 未参赛的成员：整局零使能包。和别的零使能断言同一个判据——记录站得住、盖得住，数出来的 0 个才算数
             for identifier in order where !round.participants.contains(identifier) {
                 let end = evidenceWindowEnd(identifier, after: round.startedAt, fallback: to)
+                let name = "\(round.label)：未 Ready 的 \(identifier) 整局零使能包"
+                if !round.endingKnown {
+                    unverified("2P-1.7", name, "这一局的结束时刻读不出来（sync-deviation.json 里没有它的记录，或这个文件读不出来），整局的窗口定不下终点")
+                    continue
+                }
+                if windowEndUnverifiable(identifier, bound: end.bound, item: "2P-1.7", name: name) { continue }
                 let verdict = NoEnableCheck.verdict(controlRecord(identifier, from: round.startedAt, to: end.at), from: round.startedAt, to: end.at)
-                check("2P-1.7", "\(round.label)：未 Ready 的 \(identifier) 整局零使能包（收到 \(verdict.packets) 个控制包）",
+                check("2P-1.7", "\(name)（收到 \(verdict.packets) 个控制包）",
                       verdict.passed, verdict.problems.joined(separator: "；"))
             }
             var spreads: [String: Any] = [:]
@@ -1236,11 +1364,12 @@ final class BenchRun: @unchecked Sendable {
             let clean = round.label.hasPrefix("clean-") && round.completesNaturally
             // 干净局里每个参赛实例四个切点都得有。少一个就不能悄悄把它从统计里剔掉：全员跑完的一局里缺切点，
             // 正是记录出了问题的样子（#326）
-            if clean {
+            if clean, endingsUsable {
                 for identifier in round.participants {
-                    let missing = ScheduleEdge.allCases.filter { edges[identifier]!.timestamp(for: $0) == nil }
+                    let found = edges[identifier] ?? ControlEdges()
+                    let missing = ScheduleEdge.allCases.filter { found.timestamp(for: $0) == nil }
                     check("2P-1.9", "干净局 \(round.label)：\(identifier) 的四个切点在控制包记录里都找到了", missing.isEmpty,
-                          "这一局它读到 \(edges[identifier]!.packets) 个控制包，但找不到 \(missing.map { $0.rawValue }.joined(separator: "、")) 的首个对应控制包")
+                          "这一局它读到 \(found.packets) 个控制包，但找不到 \(missing.map { $0.rawValue }.joined(separator: "、")) 的首个对应控制包")
                     // 记录还得盖住整局（开赛命令到收场后 1 秒）。中途断过再接上的话，四个切点都在、只是落到恢复之后的那一包，
                     // 极差和迟到量会被悄悄带偏。容差与零使能窗口同一个：1 秒（#354）
                     let gaps = NoEnableCheck.coverage(reads[identifier] ?? ControlRecordRead(), from: round.startedAt, to: to)
@@ -1249,9 +1378,9 @@ final class BenchRun: @unchecked Sendable {
                 }
             }
             for edge in ScheduleEdge.allCases {
-                let valid = round.participants.filter { edges[$0]!.timestamp(for: edge) != nil }
+                let valid = round.participants.filter { edges[$0]?.timestamp(for: edge) != nil }
                 guard valid.count >= 2 else { continue }
-                let values = valid.map { edges[$0]!.timestamp(for: edge)! }
+                let values = valid.compactMap { edges[$0]?.timestamp(for: edge) }
                 let spread = SyncStatistics.spreadMilliseconds(values)
                 spreads[edge.rawValue] = NSNumber(value: spread)
                 guard clean, valid.count == round.participants.count else { continue }
@@ -1266,7 +1395,8 @@ final class BenchRun: @unchecked Sendable {
                 // 时间表按秒给，换成纳秒只在 SyncStatistics 里做一次，相减全程是纳秒。
                 if let schedule = round.schedule, round.startAt > 0 {
                     for identifier in valid {
-                        let late = SyncStatistics.latenessMilliseconds(packetAt: edges[identifier]!.timestamp(for: edge)!, startAt: round.startAt,
+                        guard let packetAt = edges[identifier]?.timestamp(for: edge) else { continue }
+                        let late = SyncStatistics.latenessMilliseconds(packetAt: packetAt, startAt: round.startAt,
                                                                        edge: edge, auto: schedule.auto, transition: schedule.transition, teleop: schedule.teleop)
                         lateness["\(identifier)|\(edge.rawValue)", default: []].append(late)
                         roundLateness["\(identifier)|\(edge.rawValue)"] = NSNumber(value: late)
@@ -1278,10 +1408,15 @@ final class BenchRun: @unchecked Sendable {
             perRound.append(entry)
         }
         // 有同步统计的干净局必须等于跑过的干净局：哪一局、哪台少了切点上面已经逐局报过，这里再对一次总数（#326）
-        let cleanRounds = rounds.filter { $0.label.hasPrefix("clean-") && $0.completesNaturally }.count
-        check("2P-1.9", "跑过的 \(cleanRounds) 局干净局都进了同步统计（四个切点各 \(cleanRounds) 局）",
-              cleanRounds > 0 && ScheduleEdge.allCases.allSatisfy { cleanSpreads[$0.rawValue]?.count == cleanRounds },
-              ScheduleEdge.allCases.map { "\($0.rawValue)=\(cleanSpreads[$0.rawValue]?.count ?? 0) 局" }.joined(separator: "，"))
+        // 「跑过的干净局」按标签数：以 clean- 开头的局一局都不能少，少一局（哪怕因为 sync-deviation.json 里没有它的结束记录）这里都对不上
+        let cleanRounds = rounds.filter { $0.label.hasPrefix("clean-") }.count
+        if endingsUsable {
+            check("2P-1.9", "跑过的 \(cleanRounds) 局干净局都进了同步统计（四个切点各 \(cleanRounds) 局）",
+                  cleanRounds > 0 && ScheduleEdge.allCases.allSatisfy { cleanSpreads[$0.rawValue]?.count == cleanRounds },
+                  ScheduleEdge.allCases.map { "\($0.rawValue)=\(cleanSpreads[$0.rawValue]?.count ?? 0) 局" }.joined(separator: "，"))
+        } else {
+            unverified("2P-1.9", "跑过的干净局都进了同步统计", "各局是否自然跑完读不出来（见证据完整性）：干净局的四个切点、记录覆盖与同步偏差都没有判")
+        }
         // 两类数字分开报：cleanRoundsSpreadMilliseconds / pairSpreadMilliseconds 是实例之间的同步偏差，
         // latenessAgainstAuthoritativeTimelineMilliseconds 是各实例相对房主权威时间表的迟到量。两个量不能互相代替。
         deviations = ["perRound": perRound,
@@ -1318,6 +1453,15 @@ final class BenchRun: @unchecked Sendable {
             // 按事件找的话房主的窗口会一直伸到 30 秒、跨过它的下一次武装，把下一局的正常使能也算成违规（#327）
             let bound = evidenceWindowEnd(moment.instance, after: moment.at, fallback: moment.at &+ 30_000_000_000)
             let until = bound.at
+            let wholeName = "\(moment.name)：\(moment.instance) 的停机时延，以及之后到下一次武装前的零使能包"
+            if windowEndUnverifiable(moment.instance, bound: bound.bound, item: "2P-1.12", name: wholeName) {
+                latencies.append(["name": moment.name, "instance": moment.instance, "tEvent": NSNumber(value: moment.at),
+                                  "tIssued": NSNumber(value: moment.issued), "windowEnd": NSNumber(value: until),
+                                  "windowEndBound": bound.bound.name, "firstDisabledPacket": NSNull(),
+                                  "unverified": "实例 \(moment.instance) 的进程结束时刻记录不全，窗口终点定不下来"])
+                continue
+            }
+            let limitText = moment.limitMilliseconds.map { String(format: "%.0f", $0) } ?? "—"
             let record = controlRecord(moment.instance, from: moment.at, to: until)
             let after = AfterMoment.compute(moment.at, in: record.packets)
             var entry: [String: Any] = ["name": moment.name, "instance": moment.instance, "tEvent": NSNumber(value: moment.at),
@@ -1326,7 +1470,8 @@ final class BenchRun: @unchecked Sendable {
                                         "limitMilliseconds": moment.limitMilliseconds.map { NSNumber(value: $0) } ?? NSNull()]
             if let first = after.firstDisabled {
                 let sinceDone = Double(first &- moment.at) / 1_000_000
-                let sinceIssued = moment.issued > 0 ? Double(first &- moment.issued) / 1_000_000 : sinceDone
+                // 发出时刻晚于首个失能包只可能是证据坏了（读的时候已经记过）：不拿无符号相减去减出一个天文数字
+                let sinceIssued = moment.issued > 0 && moment.issued <= first ? Double(first &- moment.issued) / 1_000_000 : sinceDone
                 // 处理完之后、到窗口结束之前不该再有使能包。数使能包之前先看这段记录站不站得住、全不全：
                 // 只数读得出来的使能包，记录是空的或者中途断了也会得到 0 个（#311）
                 let verdict = NoEnableCheck.verdict(record, from: moment.at, to: until, countFrom: first)
@@ -1343,13 +1488,13 @@ final class BenchRun: @unchecked Sendable {
                     if sinceDone > limit { why.append("首个失能包在 \(sinceDone) ms，超过上限") }
                     if afterwards > 0 { why.append("之后仍有 \(afterwards) 个使能包") }
                     why += verdict.problems
-                    check("2P-1.12", "\(moment.name)：\(moment.instance) 在 \(String(format: "%.2f", sinceDone)) ms 内发出首个失能控制包（上限 \(Int(limit)) ms），之后到下一次武装前使能包 \(afterwards) 个",
+                    check("2P-1.12", "\(moment.name)：\(moment.instance) 在 \(String(format: "%.2f", sinceDone)) ms 内发出首个失能控制包（上限 \(limitText) ms），之后到下一次武装前使能包 \(afterwards) 个",
                           sinceDone <= limit && verdict.passed, why.joined(separator: "；"))
                 }
             } else {
                 entry["firstDisabledPacket"] = NSNull()
-                if let limit = moment.limitMilliseconds {
-                    check("2P-1.12", "\(moment.name)：\(moment.instance) 在 \(Int(limit)) ms 内发出首个失能控制包", false,
+                if moment.limitMilliseconds != nil {
+                    check("2P-1.12", "\(moment.name)：\(moment.instance) 在 \(limitText) ms 内发出首个失能控制包", false,
                           "到窗口结束（\(String(format: "%.2f", Double(until &- moment.at) / 1_000_000_000)) 秒后）都没有看到失能控制包")
                 }
             }

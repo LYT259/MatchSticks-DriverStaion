@@ -42,7 +42,7 @@ public enum NoEnableCheck {
         var problems: [String] = []
         func milliseconds(_ nanoseconds: Int64) -> String { String(format: "%.0f", Double(nanoseconds) / 1_000_000) }
         func secondsAfterStart(_ at: UInt64) -> String {
-            String(format: "%.2f", Double(Int64(bitPattern: at) - Int64(bitPattern: from)) / 1_000_000_000)
+            String(format: "%.2f", Double(EvidenceArithmetic.difference(at, from)) / 1_000_000_000)
         }
         let limit = Int64(bitPattern: allowedGap)
 
@@ -52,14 +52,15 @@ public enum NoEnableCheck {
         var previous: UInt64?
         for at in read.packets.map(\.at) {
             if let before = previous {
-                let gap = Int64(bitPattern: at) - Int64(bitPattern: before)
+                // 相减带饱和：时刻离谱的坏证据只会算出超限的空档，不会溢出崩溃
+                let gap = EvidenceArithmetic.difference(at, before)
                 if gap > limit { problems.append("窗口开始 \(secondsAfterStart(before)) 秒之后断了 \(milliseconds(gap)) ms，这一段没有控制包") }
             }
             previous = at
         }
-        let head = Int64(bitPattern: first.at) - Int64(bitPattern: from)
+        let head = EvidenceArithmetic.difference(first.at, from)
         if head > limit { problems.append("窗口开始 \(milliseconds(head)) ms 后才有第一个控制包") }
-        let tail = Int64(bitPattern: to) - Int64(bitPattern: last.at)
+        let tail = EvidenceArithmetic.difference(to, last.at)
         if tail > limit { problems.append("最后一个控制包离窗口结束还有 \(milliseconds(tail)) ms，记录断了") }
         return problems
     }
@@ -73,7 +74,7 @@ public enum NoEnableCheck {
 
         // 证据站得住：坏行与缺时间戳不分窗口（它们没法确定时刻，整份记录都得打折看），判读不了只看窗口里的
         if read.unparseableLines > 0 { problems.append("记录里有 \(read.unparseableLines) 行不是合法 JSON") }
-        if read.missingTimestamp > 0 { problems.append("记录里有 \(read.missingTimestamp) 个控制包缺时间戳") }
+        if read.missingTimestamp > 0 { problems.append("记录里有 \(read.missingTimestamp) 个控制包缺时间戳或时间戳无效") }
         if !read.unreadable.isEmpty { problems.append("窗口里有 \(read.unreadable.count) 个控制包判读不了（没有使能位或模式）") }
         if read.outOfOrder > 0 { problems.append("窗口里有 \(read.outOfOrder) 处控制包时间逆序") }
 
