@@ -90,9 +90,16 @@ private func aiIssue208RunStepOwnershipTests() {
         _ = try plane.armForRunStep(session: "owner-cleanup", generation: generation, mode: .teleop, duration: 5)
         try plane.applyRunStepInput(AIControlInput(slot: 1, axes: [0.5]), session: "owner-cleanup", generation: generation)
         _ = try plane.handle("disable", session: "another-session")
-        try plane.applyRunStepInput(AIControlInput(slot: 1, axes: [0.5]), session: "owner-cleanup", generation: generation)
-        plane.finishRunStep(session: "owner-cleanup", generation: generation, code: .abortedByStopRequest,
-                            reason: "disabled_by_stop_request")
+        do {
+            try plane.applyRunStepInput(AIControlInput(slot: 1, axes: [0.5]), session: "owner-cleanup", generation: generation)
+            check(false, "a run cancelled by another session cannot inject more input")
+        } catch let denial as AIDenial {
+            check(denial.code == .abortedByStopRequest && denial.reason == "disabled_by_stop_request",
+                  "input after the stop request carries the original stop reason (\(denial))")
+        }
+        let ending = plane.finishRunStep(session: "owner-cleanup", generation: generation, code: nil, reason: "duration_elapsed")
+        check(ending?.code == .abortedByStopRequest && ending?.reason == "disabled_by_stop_request",
+              "a normal finish cannot overwrite a stop that arrived first (\(String(describing: ending)))")
         check(plane.appliedAxis(slot: 1) == nil && !plane.isRobotEnabled,
               "finishRunStep clears its own input even when the lease is already gone")
     } catch {
@@ -121,6 +128,22 @@ private func aiIssue208RunStepOwnershipTests() {
               "a stale finish cannot release the current generation")
     } catch {
         check(false, "the stale-generation fixture runs (\(error))")
+    }
+    // 一个会话的准备中试验结束，不得撤掉另一会话早已持有的租约或清空它的输入。
+    do {
+        _ = try plane.handle("enable", params: ["duration": .double(5)], session: "other-control")
+        _ = try plane.handle("input.set", params: ["axes": [.double(0.5)]], session: "other-control")
+        let generation = try plane.reserveRunStep(session: "ended-preparation")
+        plane.sessionEnded("ended-preparation")
+        check(ai208Wait {
+            plane.runStepCancellation(session: "ended-preparation", generation: generation)?.reason == "session_ended"
+        }, "sessionEnded records a cancellation for its registered preparation")
+        plane.finishRunStep(session: "ended-preparation", generation: generation, code: .timeoutAutoDisabled, reason: "session_ended")
+        check(plane.isRobotEnabled && plane.statusJSON["lease"] != .null && plane.appliedAxis(slot: 0) == 0.5,
+              "an unrelated lease and its input survive another session's preparation ending")
+        _ = try plane.handle("disable", session: "other-control")
+    } catch {
+        check(false, "the unrelated-lease fixture runs (\(error))")
     }
 }
 

@@ -1562,10 +1562,14 @@ func aiP2RunStepLifecycleTests() {
         check(preparing(stream), "#370 setup: registered, settling and without a lease")
         let before = robot.enabledPacketCount
         let reply = (try? host.handleControl("disable", params: [:], session: "operator")) ?? [:]
+        let repeated = (try? host.handleControl("disable", params: [:], session: "operator")) ?? [:]
         let atReturn = robot.enabledPacketCount
         let final = aiP2LifecycleFinal(stream)
         stream.abort()
         check(reply["disabled"].boolValue == true, "#370: disable reports that it cancelled the settling run (\(reply))")
+        check(repeated["disabled"].boolValue == false
+              && repeated["lastEnd"]["reason"].stringValue == "disabled_by_stop_request",
+              "#370: a repeated stop is idempotent and keeps the first stop reason (\(repeated))")
         check(final?["status"].stringValue == "aborted" && final?["code"].stringValue == "ABORTED_BY_STOP_REQUEST"
               && final?["reason"].stringValue == "disabled_by_stop_request",
               "#370: the settling run keeps its stop reason (\(String(describing: final)))")
@@ -1647,6 +1651,36 @@ func aiP2RunStepLifecycleTests() {
         check(final?["status"].stringValue == "aborted" && final?["reason"].stringValue == "session_ended"
               && robot.enabledPacketCount == before,
               "caller abort ends the settling run without enabling (\(before) -> \(robot.enabledPacketCount))")
+    }
+
+    // IPC 会话结束的后端通知与全局停机入口，在准备阶段也走同一份取消登记。
+    do {
+        guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(), session: "lost-session") else {
+            check(false, "#370/#371: the lost-session run starts")
+            return
+        }
+        check(preparing(stream), "session-ended setup: registered and without a lease")
+        let before = robot.enabledPacketCount
+        host.sessionEnded("lost-session")
+        let final = aiP2LifecycleFinal(stream, timeout: 1)
+        stream.abort()
+        check(final?["status"].stringValue == "aborted" && final?["code"].stringValue == "TIMEOUT_AUTO_DISABLED"
+              && final?["reason"].stringValue == "session_ended" && robot.enabledPacketCount == before,
+              "sessionEnded cancels a registered run before its lease (\(String(describing: final)))")
+    }
+    do {
+        guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(), session: "halted-run") else {
+            check(false, "#370/#371: the halted run starts")
+            return
+        }
+        check(preparing(stream), "halt setup: registered and without a lease")
+        let before = robot.enabledPacketCount
+        host.plane.halt(reason: "test_over")
+        let final = aiP2LifecycleFinal(stream, timeout: 1)
+        stream.abort()
+        check(final?["status"].stringValue == "aborted" && final?["code"].stringValue == "ABORTED_BY_HUMAN"
+              && final?["reason"].stringValue == "test_over" && robot.enabledPacketCount == before,
+              "halt cancels a registered run before its lease and preserves its reason (\(String(describing: final)))")
     }
 
     // 准备阶段收到机器人急停也要当拍取消，不能等到 settle 结束才拒绝租约。
