@@ -121,6 +121,742 @@ func driverStationBrandTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     check(restored.appIconCenter.pushedFileNames == ["app-icon-mono-night"] &&
           restored.appIconCenter.artwork === dark && restoredDockImage === dark,
           "the first brand render pushes monochrome dark artwork exactly once and applies the same NSImage")
+
+    sidebarLayoutAndClippingTests(check)
+}
+
+// MARK: - #361 侧栏布局、真实 2x 像素裁切与动态缩放回归
+
+private final class SidebarGeometryBox {
+    var latest = RootSidebarGeometry()
+}
+
+private struct SidebarObservedRootView: View {
+    let model: DSModel
+    let updates: UpdateCenter
+    let windowFlow: DriverStationWindowFlow
+    let initialPage: RootView.Page
+    let scheme: ColorScheme
+    let box: SidebarGeometryBox
+
+    var body: some View {
+        RootView(model: model, updates: updates, windowFlow: windowFlow, initialPage: initialPage)
+            .environment(\.colorScheme, scheme)
+            .onPreferenceChange(RootSidebarGeometryKey.self) { geometry in
+                box.latest = geometry
+            }
+    }
+}
+
+private final class SidebarApprovalProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    var isFinished: Bool { lock.withLock { finished } }
+
+    init(ipc: AIIPCClient) {
+        DispatchQueue.global().async {
+            _ = try? ipc.call("enable", params: ["duration": 5])
+            self.lock.withLock { self.finished = true }
+        }
+    }
+}
+
+@MainActor
+private func sidebarLayoutAndClippingTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let previousMode = LanguageManager.shared.mode
+    let previousSkipChrome = ProcessInfo.processInfo.environment["MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY"]
+    let previousAppearance = NSApplication.shared.appearance
+    setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", "1", 1)
+    defer {
+        LanguageManager.shared.setMode(previousMode)
+        NSApplication.shared.appearance = previousAppearance
+        if let previousSkipChrome {
+            setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", previousSkipChrome, 1)
+        } else {
+            unsetenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY")
+        }
+    }
+
+    LanguageManager.shared.setMode(.english)
+    let englishTableLoaded = tr("仅供练习与调试") == "Practice & debugging only"
+        && tr("AI 控制与权限") == "AI Control & Permissions"
+        && tr("联机练习赛") == "Multiplayer Practice"
+        && tr("权限与帮助") == "Permissions & Help"
+    check(ProcessInfo.processInfo.environment["DSCORE_RESOURCE_BUNDLE"] == nil || englishTableLoaded,
+          "#361: 指定 DSCORE_RESOURCE_BUNDLE 时必须加载到真实英文侧栏译文")
+
+    // 默认 scripts/test-ui.sh 全量进程未加载英文资源包；自动用同路径英文包起一次隔离自检子进程，
+    // 确保每次 test-ui.sh / validate-all.sh 都实际执行真实英文 1040×740 裁切回归。
+    if !englishTableLoaded && ProcessInfo.processInfo.environment["MATCHSTICKS_DS_SIDEBAR_EN_CHILD"] != "1" {
+        let executable = URL(fileURLWithPath: CommandLine.arguments[0])
+        let bundle = executable.deletingLastPathComponent()
+            .appendingPathComponent("uitest/DSCoreResources/MatchSticksDriverStaion_DSCore.bundle")
+        let stringsPath = bundle.appendingPathComponent("Contents/Resources/en.lproj/Localizable.strings").path
+        if FileManager.default.fileExists(atPath: stringsPath) {
+            let childSupport = URL(fileURLWithPath: "/tmp", isDirectory: true)
+                .appendingPathComponent("msds-sb-en-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            let childSuite = TestSettingsSuite.register("org.ghfrc.driverstation.test.sidebar.enchild")
+            try? FileManager.default.createDirectory(at: childSupport, withIntermediateDirectories: true)
+            defer {
+                try? FileManager.default.removeItem(at: childSupport)
+                TestSettingsSuite.delete(childSuite)
+            }
+            let process = Process()
+            process.executableURL = executable
+            process.arguments = ["--brand-only"]
+            var env = ProcessInfo.processInfo.environment
+            env["DSCORE_RESOURCE_BUNDLE"] = bundle.path
+            env["MATCHSTICKS_DS_SIDEBAR_EN_CHILD"] = "1"
+            env["MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO"] = "1"
+            env["MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN"] = "builtin"
+            env[AppSupportDirectory.overrideEnvironmentKey] = childSupport.path
+            env["MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE"] = childSuite
+            env["MATCHSTICKS_DRIVER_STATION_SETTINGS_SUITE"] = childSuite
+            env["MATCHSTICKS_DS_SETTINGS_SUITE"] = childSuite
+            env["GHDS_SETTINGS_SUITE"] = childSuite
+            process.environment = env
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+            do {
+                try process.run()
+                process.waitUntilExit()
+                let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                check(process.terminationStatus == 0 && output.contains("0 failures"),
+                      "#361: 真实英文资源子进程回归全部通过（exit=\(process.terminationStatus)）\(process.terminationStatus == 0 ? "" : "\n\(output)")")
+            } catch {
+                check(false, "#361: 无法启动真实英文资源子进程回归：\(error)")
+            }
+        }
+    }
+
+    let snapshotDir: URL? = ProcessInfo.processInfo.environment["MATCHSTICKS_DS_SIDEBAR_SNAPSHOT_DIR"].flatMap { raw in
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let url = URL(fileURLWithPath: trimmed, isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    let tempDir = URL(fileURLWithPath: "/tmp", isDirectory: true)
+        .appendingPathComponent("msds-sb-\(UUID().uuidString.prefix(8))", isDirectory: true)
+    try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true,
+                                             attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let iconsDir = Bundle.module.bundleURL.appendingPathComponent("Contents/Resources/AppIcons")
+    func makeModel(subdir: String, team: Int = 0) -> (model: DSModel, suite: TestSettingsSuite.Handle, dir: URL) {
+        let dir = tempDir.appendingPathComponent(subdir, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        let suite = TestSettingsSuite.make("org.ghfrc.driverstation.test.sidebar.\(subdir)")
+        let config = AIDesktopConfiguration(
+            endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai.sock").path),
+            tokenFile: dir.appendingPathComponent("ai.token").path,
+            auditDirectory: dir,
+            ntPort: 5810
+        )
+        let model = DSModel(
+            settingsDefaults: suite.defaults,
+            persistenceEnabled: false,
+            globalStopTap: TestStopTap(),
+            configureAppIcon: { center in
+                center.artworkLoader = { NSImage(contentsOf: iconsDir.appendingPathComponent("\($0).png")) }
+                center.applier = { _ in }
+            },
+            aiConfiguration: config
+        )
+        model.appIconCenter.reapply()
+        model.teamNumber = team
+        return (model, suite, dir)
+    }
+
+    func settle(_ window: NSWindow, _ hosting: NSView, duration: TimeInterval = 0.06) {
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(duration))
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+    }
+
+    func render2x(_ hosting: NSView, size: CGSize) -> NSBitmapImageRep? {
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(size.width * 2),
+            pixelsHigh: Int(size.height * 2),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ), let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        ctx.cgContext.scaleBy(x: 2, y: 2)
+        hosting.displayIgnoringOpacity(hosting.bounds, in: ctx)
+        NSGraphicsContext.restoreGraphicsState()
+        return rep
+    }
+
+    func saveSnapshot(_ rep: NSBitmapImageRep, name: String) {
+        guard let snapshotDir, let data = rep.representation(using: .png, properties: [:]) else { return }
+        try? data.write(to: snapshotDir.appendingPathComponent("\(name)@2x.png"))
+    }
+
+    let orderedNavPages: [RootView.Page] = [
+        .operation, .room, .ai, .setup, .usb,
+        .mac, .robot, .camera, .messages,
+        .settings, .permissions
+    ]
+
+    func verifyLayout(
+        label: String,
+        geometry: RootSidebarGeometry,
+        bitmap: NSBitmapImageRep,
+        language: LanguageMode,
+        expectAllNavVisible: Bool,
+        expectedTeamToken: String,
+        runOCR: Bool
+    ) {
+        guard let sidebarRect = geometry.frames[.sidebarBounds],
+              let viewportRect = geometry.frames[.scrollViewport],
+              let brandRect = geometry.frames[.brand],
+              let teamRect = geometry.frames[.teamStatus],
+              let noticeRect = geometry.frames[.practiceNotice] else {
+            check(false, "#361(\(label)): 侧栏关键元素几何上报完整")
+            return
+        }
+        check(abs(sidebarRect.width - 196) <= 1 && sidebarRect.height > 0,
+              "#361(\(label)): 侧栏宽度保持 196pt（实际 \(sidebarRect)）")
+        check(brandRect.minY >= 24 && brandRect.minY <= 34,
+              "#361(\(label)): 顶部品牌区未因溢出被上推（brand.minY=\(brandRect.minY)）")
+
+        let noticeBottomClearance = sidebarRect.maxY - noticeRect.maxY
+        check(noticeRect.height >= 11 && noticeRect.width >= 60,
+              "#361(\(label)): 底部练习说明具备完整尺寸（\(noticeRect)）")
+        check(noticeBottomClearance >= 10,
+              "#361(\(label)): 底部练习说明完整落在侧栏边界内且保留底部安全距（clearance=\(noticeBottomClearance)pt）")
+        check(teamRect.height >= 12 && teamRect.maxY <= noticeRect.minY + 0.5,
+              "#361(\(label)): 队伍行位于练习说明上方且不重叠（team=\(teamRect), notice=\(noticeRect)）")
+        check(viewportRect.maxY < teamRect.minY,
+              "#361(\(label)): 导航滚动区位于底部分隔与说明之上（viewportMaxY=\(viewportRect.maxY), teamMinY=\(teamRect.minY)）")
+
+        var previousMaxY = brandRect.maxY
+        for page in orderedNavPages {
+            guard let rowRect = geometry.frames[.nav(page)] else {
+                check(false, "#361(\(label)): 导航项 \(page.rawValue) 几何缺失")
+                continue
+            }
+            check(rowRect.height >= 28 && rowRect.minY >= previousMaxY - 0.5,
+                  "#361(\(label)): 导航项 \(page.rawValue) 顺序排布且无重叠（\(rowRect), prevMaxY=\(previousMaxY)）")
+            if expectAllNavVisible {
+                check(rowRect.minY >= viewportRect.minY - 0.5 && rowRect.maxY <= viewportRect.maxY + 0.5,
+                      "#361(\(label)): 导航项 \(page.rawValue) 完整落在可视区无需滚动（row=\(rowRect), viewport=\(viewportRect)）")
+            }
+            previousMaxY = rowRect.maxY
+        }
+
+        let clearancePx = sidebarBottomClearancePixels(in: bitmap)
+        check(clearancePx >= 16,
+              "#361(\(label)): 2x 实际像素底部留白充足、无底边文字裁切（bottomClearance=\(clearancePx)px）")
+        let topMarginPx = sidebarTopContentStartPixel(in: bitmap)
+        check(topMarginPx >= 56,
+              "#361(\(label)): 2x 实际像素顶部品牌区留白正常、未被上推（firstContentY=\(topMarginPx)px）")
+        check(sidebarFooterHasVisibleInk(in: bitmap, noticeRect: noticeRect),
+              "#361(\(label)): 2x 实际像素确认底部练习说明区域真实绘制了前景文字")
+
+        if runOCR {
+            let expectedNotice = language == .english ? "Practice & debugging only" : "仅供练习与调试"
+            let ocrText = sidebarFooterOCR(in: bitmap, language: language)
+            let normalizedOCR = ocrText.lowercased().replacingOccurrences(of: " ", with: "")
+            let normalizedNotice = expectedNotice.lowercased().replacingOccurrences(of: " ", with: "")
+            let normalizedTeam = expectedTeamToken.lowercased().replacingOccurrences(of: " ", with: "")
+            check(normalizedOCR.contains(normalizedTeam) && normalizedOCR.contains(normalizedNotice),
+                  "#361(\(label)): 2x 底部截图 OCR 完整可读（期望 '\(expectedTeamToken)' + '\(expectedNotice)'，实际 '\(ocrText)'）")
+        }
+    }
+
+    func runScenario(
+        label: String,
+        size: CGSize,
+        scheme: ColorScheme,
+        language: LanguageMode,
+        page: RootView.Page = .ai,
+        model: DSModel,
+        expectAllNavVisible: Bool = true,
+        expectedTeamToken: String,
+        runOCR: Bool = false,
+        snapshotName: String? = nil
+    ) -> (bitmap: NSBitmapImageRep?, geometry: RootSidebarGeometry, scrollView: NSScrollView?) {
+        LanguageManager.shared.setMode(language)
+        let box = SidebarGeometryBox()
+        let root = SidebarObservedRootView(
+            model: model,
+            updates: UpdateCenter(),
+            windowFlow: DriverStationWindowFlow(),
+            initialPage: page,
+            scheme: scheme,
+            box: box
+        )
+        let hosting = NSHostingView(rootView: root)
+        hosting.sizingOptions = []
+        let window = NSWindow(
+            contentRect: NSRect(origin: NSPoint(x: -20_000, y: -20_000), size: size),
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        window.contentView = hosting
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        settle(window, hosting)
+        let scrollView = findSidebarScrollView(in: hosting)
+        guard let bitmap = render2x(hosting, size: size) else {
+            check(false, "#361(\(label)): 2x 离屏渲染初始化")
+            return (nil, box.latest, scrollView)
+        }
+        if let snapshotName { saveSnapshot(bitmap, name: snapshotName) }
+        verifyLayout(
+            label: label,
+            geometry: box.latest,
+            bitmap: bitmap,
+            language: language,
+            expectAllNavVisible: expectAllNavVisible,
+            expectedTeamToken: expectedTeamToken,
+            runOCR: runOCR
+        )
+        return (bitmap, box.latest, scrollView)
+    }
+
+    // 1. 常规矩阵：1040×740（浅/深、中/英、AI 未启用）、1100×720、1180×820、1440×960
+    let languagesToCheck: [LanguageMode] = englishTableLoaded ? [.english, .chinese] : [.chinese]
+    let baseFixture = makeModel(subdir: "base", team: 0)
+    defer { baseFixture.suite.delete() }
+
+    var enMinLightBitmap: NSBitmapImageRep?
+    for lang in languagesToCheck {
+        let tag = lang == .english ? "en" : "zh"
+        let teamToken = lang == .english ? "No team set" : "尚未设置队伍"
+
+        let minLight = runScenario(
+            label: "1040x740-\(tag)-light-off",
+            size: CGSize(width: 1040, height: 740),
+            scheme: .light,
+            language: lang,
+            page: .ai,
+            model: baseFixture.model,
+            expectedTeamToken: teamToken,
+            runOCR: true,
+            snapshotName: "sidebar-1040x740-\(tag)-light-off"
+        )
+        if lang == .english { enMinLightBitmap = minLight.bitmap }
+
+        _ = runScenario(
+            label: "1040x740-\(tag)-dark-off",
+            size: CGSize(width: 1040, height: 740),
+            scheme: .dark,
+            language: lang,
+            page: .ai,
+            model: baseFixture.model,
+            expectedTeamToken: teamToken,
+            runOCR: true,
+            snapshotName: "sidebar-1040x740-\(tag)-dark-off"
+        )
+
+        _ = runScenario(
+            label: "1100x720-\(tag)-light-off",
+            size: CGSize(width: 1100, height: 720),
+            scheme: .light,
+            language: lang,
+            page: .operation,
+            model: baseFixture.model,
+            expectedTeamToken: teamToken
+        )
+
+        _ = runScenario(
+            label: "1180x820-\(tag)-light-off",
+            size: CGSize(width: 1180, height: 820),
+            scheme: .light,
+            language: lang,
+            page: .operation,
+            model: baseFixture.model,
+            expectedTeamToken: teamToken,
+            snapshotName: lang == .english ? "sidebar-1180x820-en-light" : nil
+        )
+
+        _ = runScenario(
+            label: "1440x960-\(tag)-dark-off",
+            size: CGSize(width: 1440, height: 960),
+            scheme: .dark,
+            language: lang,
+            page: .ai,
+            model: baseFixture.model,
+            expectedTeamToken: teamToken,
+            snapshotName: lang == .english ? "sidebar-1440x960-en-dark" : nil
+        )
+    }
+
+    // 2. 负对照（裁切检测器自检）：人为裁掉底部留白和半截练习说明，验证检测器必报失败
+    if let goodBitmap = enMinLightBitmap {
+        let clipped = makeSyntheticallyClippedBottomBitmap(from: goodBitmap, dropBottomPixels: 46)
+        check(clipped != nil, "#361(negative): 构造底部裁切负对照位图")
+        if let clipped {
+            let clippedClearance = sidebarBottomClearancePixels(in: clipped)
+            let clippedOCR = sidebarFooterOCR(in: clipped, language: .english)
+                .lowercased().replacingOccurrences(of: " ", with: "")
+            check(clippedClearance < 8,
+                  "#361(negative): 裁切检测器能捕获底边文字被截断（clippedClearance=\(clippedClearance)px）")
+            check(!clippedOCR.contains("practice&debuggingonly"),
+                  "#361(negative): OCR 能区分完整说明与被裁切残缺文字（实际 '\(clippedOCR)'）")
+        }
+    }
+
+    // 3. AI 活动态（带状态点 + 队伍号）与真实 AI 待审批态（带数字角标）
+    let primaryLang: LanguageMode = englishTableLoaded ? .english : .chinese
+    let primaryTag = primaryLang == .english ? "en" : "zh"
+
+    let activeFixture = makeModel(subdir: "active", team: 2590)
+    defer {
+        _ = activeFixture.model.cutOffAI()
+        activeFixture.suite.delete()
+    }
+    activeFixture.model.aiLifecycleMonitorOverrideForTest = true
+    activeFixture.model.manualIP = "127.0.0.1"
+    activeFixture.model.commState = .connected(host: "127.0.0.1")
+    activeFixture.model.robotTrace.hasRobotCode = true
+    check(activeFixture.model.applyAIPolicy(.preset(.simOnly)), "#361(active): 启用 Sim-Only 策略显示 AI 活动指示")
+    _ = runScenario(
+        label: "1040x740-\(primaryTag)-light-ai-active",
+        size: CGSize(width: 1040, height: 740),
+        scheme: .light,
+        language: primaryLang,
+        page: .ai,
+        model: activeFixture.model,
+        expectedTeamToken: "TEAM 2590",
+        runOCR: true,
+        snapshotName: "sidebar-1040x740-\(primaryTag)-light-ai-active"
+    )
+
+    let approvalFixture = makeModel(subdir: "approval", team: 0)
+    defer { approvalFixture.suite.delete() }
+    approvalFixture.model.aiLifecycleMonitorOverrideForTest = true
+    approvalFixture.model.manualIP = "127.0.0.1"
+    approvalFixture.model.commState = .connected(host: "127.0.0.1")
+    approvalFixture.model.robotTrace.hasRobotCode = true
+    let approvalSock = approvalFixture.dir.appendingPathComponent("ai.sock").path
+    var ipcOptions = AIIPCClient.Options()
+    ipcOptions.tokenFilePath = approvalFixture.dir.appendingPathComponent("ai.token").path
+    let approvalIPC = AIIPCClient(endpoint: AILocalEndpoint(address: approvalSock), options: ipcOptions)
+    let approvalApplied = approvalFixture.model.applyAIPolicy(.preset(.askBeforeAct))
+        && approvalFixture.model.startAIListening()
+    check(approvalApplied, "#361(approval): 启用 Ask-Before-Act 与本机 IPC 监听")
+    if approvalApplied {
+        defer {
+            _ = approvalFixture.model.cutOffAI()
+            approvalIPC.close()
+            let cleanupDeadline = Date().addingTimeInterval(2.0)
+            while Date() < cleanupDeadline {
+                approvalFixture.model.refreshAIState()
+                if !approvalFixture.model.aiState.listening && !FileManager.default.fileExists(atPath: approvalSock) {
+                    break
+                }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+        }
+        do {
+            try approvalIPC.connect()
+            let pendingProbe = SidebarApprovalProbe(ipc: approvalIPC)
+            let waitDeadline = Date().addingTimeInterval(3.0)
+            while Date() < waitDeadline {
+                approvalFixture.model.beatHeartbeatForAITest()
+                approvalFixture.model.refreshAIState()
+                if approvalFixture.model.aiBadge.pendingCount == 1 { break }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            check(approvalFixture.model.aiBadge.pendingCount == 1,
+                  "#361(approval): 侧栏 AI 审批角标真实进入待审批态（pending=\(approvalFixture.model.aiBadge.pendingCount)）")
+            _ = runScenario(
+                label: "1040x740-\(primaryTag)-dark-ai-approval",
+                size: CGSize(width: 1040, height: 740),
+                scheme: .dark,
+                language: primaryLang,
+                page: .ai,
+                model: approvalFixture.model,
+                expectedTeamToken: primaryLang == .english ? "No team set" : "尚未设置队伍",
+                runOCR: true,
+                snapshotName: "sidebar-1040x740-\(primaryTag)-dark-ai-approval"
+            )
+            if let id = approvalFixture.model.aiState.pendingApprovals.first?.id {
+                _ = approvalFixture.model.decideAIApproval(id: id, approve: false)
+            }
+            let doneDeadline = Date().addingTimeInterval(2.0)
+            while Date() < doneDeadline && !pendingProbe.isFinished {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+        } catch {
+            check(false, "#361(approval): 本机 IPC 连接异常 \(error)")
+        }
+    }
+
+    // 4. 连续动态缩放：从 1440×960 连续缩小到 1040×740 再回到 1280×860
+    do {
+        LanguageManager.shared.setMode(primaryLang)
+        let box = SidebarGeometryBox()
+        let root = SidebarObservedRootView(
+            model: baseFixture.model,
+            updates: UpdateCenter(),
+            windowFlow: DriverStationWindowFlow(),
+            initialPage: .ai,
+            scheme: .light,
+            box: box
+        )
+        let hosting = NSHostingView(rootView: root)
+        hosting.sizingOptions = []
+        let initialSize = CGSize(width: 1440, height: 960)
+        let window = NSWindow(
+            contentRect: NSRect(origin: NSPoint(x: -20_000, y: -20_000), size: initialSize),
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = hosting
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        let steps: [CGSize] = [
+            CGSize(width: 1440, height: 960),
+            CGSize(width: 1320, height: 880),
+            CGSize(width: 1180, height: 820),
+            CGSize(width: 1100, height: 780),
+            CGSize(width: 1040, height: 740),
+            CGSize(width: 1280, height: 860),
+        ]
+        var initialBrandTop: CGFloat?
+        for step in steps {
+            window.setContentSize(step)
+            hosting.frame = NSRect(origin: .zero, size: step)
+            settle(window, hosting)
+            guard let bitmap = render2x(hosting, size: step) else {
+                check(false, "#361(resize \(Int(step.width))x\(Int(step.height))): 渲染失败")
+                continue
+            }
+            if step == CGSize(width: 1040, height: 740) {
+                saveSnapshot(bitmap, name: "sidebar-resize-end-1040x740-\(primaryTag)-light")
+            }
+            verifyLayout(
+                label: "resize-\(Int(step.width))x\(Int(step.height))-\(primaryTag)",
+                geometry: box.latest,
+                bitmap: bitmap,
+                language: primaryLang,
+                expectAllNavVisible: true,
+                expectedTeamToken: primaryLang == .english ? "No team set" : "尚未设置队伍",
+                runOCR: step == CGSize(width: 1040, height: 740)
+            )
+            if let brandMinY = box.latest.frames[.brand]?.minY {
+                if let expected = initialBrandTop {
+                    check(abs(brandMinY - expected) <= 1.0,
+                          "#361(resize \(Int(step.width))x\(Int(step.height))): 缩放期间品牌顶距稳定（\(brandMinY) vs \(expected)）")
+                } else {
+                    initialBrandTop = brandMinY
+                }
+            }
+        }
+    }
+
+    // 5. 隐藏标题栏（fullSizeContentView）安全区验证：确认品牌区在红绿灯下方、底部说明不裁切
+    do {
+        LanguageManager.shared.setMode(primaryLang)
+        let box = SidebarGeometryBox()
+        let root = SidebarObservedRootView(
+            model: baseFixture.model,
+            updates: UpdateCenter(),
+            windowFlow: DriverStationWindowFlow(),
+            initialPage: .ai,
+            scheme: .light,
+            box: box
+        )
+        let hosting = NSHostingView(rootView: root)
+        let size = CGSize(width: 1040, height: 740)
+        let window = NSWindow(
+            contentRect: NSRect(origin: NSPoint(x: -20_000, y: -20_000), size: size),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = hosting
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        settle(window, hosting)
+        let safeTop = window.frame.height - window.contentLayoutRect.height
+        let closeBottomFromTop: CGFloat = {
+            guard let close = window.standardWindowButton(.closeButton), let superv = close.superview else { return 24 }
+            let inWin = superv.convert(close.frame, to: nil)
+            return window.frame.height - inWin.minY
+        }()
+        if let brandRect = box.latest.frames[.brand],
+           let sidebarRect = box.latest.frames[.sidebarBounds],
+           let noticeRect = box.latest.frames[.practiceNotice] {
+            let brandTopFromWindowTop = safeTop + brandRect.minY
+            check(brandTopFromWindowTop >= closeBottomFromTop + 20,
+                  "#361(hiddenTitleBar): 品牌区完整位于红绿灯下方（brandTop=\(brandTopFromWindowTop), trafficLightBottom=\(closeBottomFromTop)）")
+            check(sidebarRect.maxY - noticeRect.maxY >= 10,
+                  "#361(hiddenTitleBar): 隐藏标题栏 1040×740 窗口底部练习说明完整可见（clearance=\(sidebarRect.maxY - noticeRect.maxY)pt）")
+        } else {
+            check(false, "#361(hiddenTitleBar): 获取隐藏标题栏窗口侧栏几何")
+        }
+    }
+
+    // 6. 极小高度压力回退（1040×640，低于产品最小高 740）：底部安全说明固定不裁切，导航区自动启用滚动
+    do {
+        let stress = runScenario(
+            label: "stress-1040x640-\(primaryTag)-light",
+            size: CGSize(width: 1040, height: 640),
+            scheme: .light,
+            language: primaryLang,
+            page: .ai,
+            model: baseFixture.model,
+            expectAllNavVisible: false,
+            expectedTeamToken: primaryLang == .english ? "No team set" : "尚未设置队伍",
+            runOCR: true,
+            snapshotName: "sidebar-stress-1040x640-\(primaryTag)-light"
+        )
+        if let scrollView = stress.scrollView, let docView = scrollView.documentView {
+            check(docView.frame.height > scrollView.contentSize.height + 1,
+                  "#361(stress-640): 极端矮窗口下侧栏导航启用滚动避免裁切（docH=\(docView.frame.height), viewportH=\(scrollView.contentSize.height)）")
+        } else {
+            check(false, "#361(stress-640): 侧栏应包含导航滚动容器")
+        }
+    }
+}
+
+private func findSidebarScrollView(in view: NSView) -> NSScrollView? {
+    if let scroll = view as? NSScrollView, scroll.frame.width <= 220 { return scroll }
+    for child in view.subviews {
+        if let found = findSidebarScrollView(in: child) { return found }
+    }
+    return nil
+}
+
+private func sidebarPixelDiff(_ a: NSColor, _ b: NSColor) -> CGFloat {
+    abs(a.redComponent - b.redComponent)
+        + abs(a.greenComponent - b.greenComponent)
+        + abs(a.blueComponent - b.blueComponent)
+}
+
+/// 扫描 2x 侧栏（x: 20..<372 px）自底向上的纯背景行数，0 表示文字紧贴底边或已裁切。
+private func sidebarBottomClearancePixels(in bitmap: NSBitmapImageRep) -> Int {
+    guard let bg = bitmap.colorAt(x: 10, y: 10) else { return 0 }
+    let maxX = min(372, bitmap.pixelsWide - 1)
+    for offset in 0..<bitmap.pixelsHigh {
+        let y = bitmap.pixelsHigh - 1 - offset
+        for x in stride(from: 20, to: maxX, by: 2) {
+            if let c = bitmap.colorAt(x: x, y: y), sidebarPixelDiff(c, bg) > 0.05 {
+                return offset
+            }
+        }
+    }
+    return bitmap.pixelsHigh
+}
+
+/// 扫描 2x 侧栏自顶向下的首个非背景像素行（用于检测溢出居中导致品牌图标被上推）。
+private func sidebarTopContentStartPixel(in bitmap: NSBitmapImageRep) -> Int {
+    guard let bg = bitmap.colorAt(x: 10, y: 10) else { return 0 }
+    let maxX = min(372, bitmap.pixelsWide - 1)
+    for y in 0..<bitmap.pixelsHigh {
+        for x in stride(from: 20, to: maxX, by: 2) {
+            if let c = bitmap.colorAt(x: x, y: y), sidebarPixelDiff(c, bg) > 0.05 {
+                return y
+            }
+        }
+    }
+    return bitmap.pixelsHigh
+}
+
+private func sidebarFooterHasVisibleInk(in bitmap: NSBitmapImageRep, noticeRect: CGRect) -> Bool {
+    guard let bg = bitmap.colorAt(x: 10, y: 10) else { return false }
+    let minX = max(0, Int(noticeRect.minX * 2))
+    let maxX = min(bitmap.pixelsWide - 1, Int(noticeRect.maxX * 2))
+    let minY = max(0, Int(noticeRect.minY * 2))
+    let maxY = min(bitmap.pixelsHigh - 1, Int(noticeRect.maxY * 2))
+    guard minX < maxX, minY < maxY else { return false }
+    var inkCount = 0
+    for y in minY...maxY {
+        for x in minX...maxX {
+            if let c = bitmap.colorAt(x: x, y: y), sidebarPixelDiff(c, bg) > 0.08 {
+                inkCount += 1
+                if inkCount >= 20 { return true }
+            }
+        }
+    }
+    return false
+}
+
+/// 构造模拟 #361 裁切的负对照位图：将侧栏内容下移 dropBottomPixels，使底边练习说明只露字顶。
+private func makeSyntheticallyClippedBottomBitmap(from bitmap: NSBitmapImageRep, dropBottomPixels: Int) -> NSBitmapImageRep? {
+    guard let cgImage = bitmap.cgImage,
+          dropBottomPixels > 0,
+          dropBottomPixels < bitmap.pixelsHigh,
+          let rep = NSBitmapImageRep(
+              bitmapDataPlanes: nil,
+              pixelsWide: bitmap.pixelsWide,
+              pixelsHigh: bitmap.pixelsHigh,
+              bitsPerSample: 8,
+              samplesPerPixel: 4,
+              hasAlpha: true,
+              isPlanar: false,
+              colorSpaceName: .deviceRGB,
+              bytesPerRow: 0,
+              bitsPerPixel: 0
+          ),
+          let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = ctx
+    ctx.cgContext.draw(cgImage, in: CGRect(x: 0, y: -CGFloat(dropBottomPixels),
+                                           width: CGFloat(bitmap.pixelsWide), height: CGFloat(bitmap.pixelsHigh)))
+    NSGraphicsContext.restoreGraphicsState()
+    return rep
+}
+
+private func sidebarFooterOCR(in bitmap: NSBitmapImageRep, language: LanguageMode) -> String {
+    guard let cgImage = bitmap.cgImage else { return "" }
+    let cropWidth = min(392, cgImage.width)
+    let cropHeight = min(130, cgImage.height)
+    let cropRect = CGRect(x: 0, y: cgImage.height - cropHeight, width: cropWidth, height: cropHeight)
+    guard let cropped = cgImage.cropping(to: cropRect),
+          let context = CGContext(
+              data: nil,
+              width: cropped.width * 2,
+              height: cropped.height * 2,
+              bitsPerComponent: 8,
+              bytesPerRow: cropped.width * 8,
+              space: CGColorSpaceCreateDeviceRGB(),
+              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+          ) else { return "" }
+    context.interpolationQuality = .high
+    context.draw(cropped, in: CGRect(x: 0, y: 0, width: cropped.width * 2, height: cropped.height * 2))
+    guard let scaled = context.makeImage() else { return "" }
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    request.usesLanguageCorrection = false
+    request.recognitionLanguages = language == .english ? ["en-US"] : ["zh-Hans", "en-US"]
+    guard let _ = try? VNImageRequestHandler(cgImage: scaled, options: [:]).perform([request]),
+          let observations = request.results else { return "" }
+    return observations.compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
 }
 
 /// Boundary pixels for the brand detector, independent of the attached display. The AppKit snapshot
