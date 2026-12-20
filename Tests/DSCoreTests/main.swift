@@ -561,6 +561,7 @@ runTest("matchRoomTransportSlowPeerIsolation", matchRoomTransportSlowPeerIsolati
 runTest("matchRoomTransportStalledQueueTimesOut", matchRoomTransportStalledQueueTimesOutTests)
 runTest("matchRoomTransportCloseRoomBoundedDrain", matchRoomTransportCloseRoomBoundedDrainTests)
 runTest("matchRoomTransportSendTimeoutCarries", matchRoomTransportSendTimeoutCarriesTests)
+runTest("matchRoomTransportRoomLostDeadline", matchRoomTransportRoomLostDeadlineTests)
 // 联机练习房间传输层：四个公开 Issue 的回归（#153 / #155 / #156 / #151）
 runTest("matchRoomTransportSafetyBeforeSendLeave", matchRoomTransportSafetyBeforeSendLeaveTests)
 runTest("matchRoomTransportSafetyBeforeSendRoomClosed", matchRoomTransportSafetyBeforeSendRoomClosedTests)
