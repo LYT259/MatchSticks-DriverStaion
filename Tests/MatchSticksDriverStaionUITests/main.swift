@@ -24,6 +24,12 @@ struct UIStateTests {
             print("UIStateTests: 测试必须静音；请设置 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1")
             exit(2)
         }
+        // 数据目录门禁（#338）：有用例把诊断上传队列写到 Application Support 根下，根没被覆盖就是正式数据目录。
+        // 不论带什么参数启动，都在构造任何应用状态之前确认它已被指到别处；不通过就拒绝启动。
+        if let defect = UITestDataIsolation.defect() {
+            print("UIStateTests: \(UITestDataIsolation.refusal)（\(defect)）；请经 scripts/test-ui.sh 运行，或把 \(AppSupportDirectory.overrideEnvironmentKey) 设为一个临时目录")
+            exit(2)
+        }
         if CommandLine.arguments.contains("--ai-snapshots") {
             let args = CommandLine.arguments
             guard args.count == 3, args[1] == "--ai-snapshots", !args[2].hasPrefix("--"),
@@ -194,6 +200,10 @@ struct UIStateTests {
             for failure in failures { print("FAIL: \(failure)") }
             exit(failures.isEmpty ? 0 : 1)
         }
+
+        // 数据目录门禁的判定规则，以及本进程确实带着可用的覆盖值启动（#338）。放在最前面：此时环境还没被后面的
+        // 用例临时改过。
+        UITestDataIsolation.checks(check)
 
         globalSafetyShortcutTests(check)
         let model = DSModel(globalStopTap: TestStopTap())
