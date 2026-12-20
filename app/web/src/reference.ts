@@ -7,7 +7,7 @@ import { presetGuardrails, type AIAuditPage, type AICLIHealthReport, type AIHost
 
 export type ReferenceState = "disconnected" | "connected" | "enabled" | "estop" | "practice";
 export type ReferenceRoomState = "entry" | "lobby" | "armed" | "running" | "aborted" | "finished" | "hostLost" | "rejoining";
-export type ReferenceAIState = "off" | "listening" | "controlling" | "approval" | "physical" | "stale" | "error";
+export type ReferenceAIState = "off" | "listening" | "controlling" | "approval" | "physical" | "stale" | "error" | "stopping" | "cutoffError";
 
 export const REFERENCE_TEAM: Record<ReferenceState, number> = {
   disconnected: 0, connected: 1234, enabled: 1234, estop: 1234, practice: 1234,
@@ -198,7 +198,17 @@ export function referenceRoomState(): ReferenceRoomState | null {
 export function referenceAIState(): ReferenceAIState | null {
   if (typeof window === "undefined") return null;
   const raw = new URLSearchParams(window.location.search).get("aiState");
-  if (raw === "off" || raw === "listening" || raw === "controlling" || raw === "approval" || raw === "physical" || raw === "stale" || raw === "error") {
+  if (
+    raw === "off" ||
+    raw === "listening" ||
+    raw === "controlling" ||
+    raw === "approval" ||
+    raw === "physical" ||
+    raw === "stale" ||
+    raw === "error" ||
+    raw === "stopping" ||
+    raw === "cutoffError"
+  ) {
     return raw;
   }
   return null;
@@ -206,7 +216,13 @@ export function referenceAIState(): ReferenceAIState | null {
 
 /** Visual-verification fixtures for AIControlPage (used strictly under `?reference=1`). */
 export function referenceAIFixture(aiState: ReferenceAIState): {
-  hostFixture: { snapshot: AISnapshot | null; stale?: boolean; loadError?: AIHostError | null };
+  hostFixture: {
+    snapshot: AISnapshot | null;
+    stale?: boolean;
+    loadError?: AIHostError | null;
+    actionError?: AIHostError | null;
+    stopping?: boolean;
+  };
   pageFixtures: { auditPage?: AIAuditPage | null; auditError?: AIHostError | null; cliHealth?: AICLIHealthReport | null; cliError?: AIHostError | null };
 } {
   const baseAudit: AIAuditPage = {
@@ -237,8 +253,9 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
       },
     };
   }
-  const guardrails = presetGuardrails(aiState === "off" ? "off" : aiState === "approval" ? "askBeforeAct" : "simOnly");
-  if (aiState === "controlling" || aiState === "approval" || aiState === "physical") {
+  const approvalLike = aiState === "approval" || aiState === "stopping" || aiState === "cutoffError";
+  const guardrails = presetGuardrails(aiState === "off" ? "off" : approvalLike ? "askBeforeAct" : "simOnly");
+  if (aiState === "controlling" || approvalLike || aiState === "physical") {
     guardrails.maxStickMagnitude = 0.5;
     guardrails.allowVirtualInput = true;
     guardrails.allowNT4Write = true;
@@ -252,14 +269,14 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
     : { neutral: true, activeSlots: [] };
   const snapshot: AISnapshot = {
     policy: {
-      level: aiState === "off" ? "off" : aiState === "approval" ? "askBeforeAct" : "simOnly",
+      level: aiState === "off" ? "off" : approvalLike ? "askBeforeAct" : "simOnly",
       levelSummary: "",
       guardrails,
       allows: { attach: aiState !== "off", read: aiState !== "off", control: aiState !== "off", realRobot: false },
     },
     lease: {
-      configuredLevel: aiState === "off" ? "off" : aiState === "approval" ? "askBeforeAct" : "simOnly",
-      effectiveLevel: aiState === "off" ? "off" : aiState === "approval" ? "askBeforeAct" : "simOnly",
+      configuredLevel: aiState === "off" ? "off" : approvalLike ? "askBeforeAct" : "simOnly",
+      effectiveLevel: aiState === "off" ? "off" : approvalLike ? "askBeforeAct" : "simOnly",
       idleDowngraded: false,
       breakerRejectionsInWindow: 0,
       activeLease,
@@ -273,9 +290,9 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
       : [{ id: "s-1", client: { untrusted: true, source: "log.metadata", truncated: false, originalByteCount: 15, text: "codex-tuning-v1" } }],
     listening: aiState !== "off",
     owner: aiState === "controlling" ? "s-1" : null,
-    lastCommand: aiState === "controlling" ? "input.set" : aiState === "approval" ? "enable" : null,
+    lastCommand: aiState === "controlling" ? "input.set" : approvalLike ? "enable" : null,
     lastStop: aiState === "physical" ? "human_intervention" : null,
-    pending: aiState === "approval"
+    pending: approvalLike
       ? [{
           id: "req-demo-1",
           request: { session: "s-1", method: "enable", target: "127.0.0.1", params: { mode: "teleop", duration: 5 }, leaseId: null },
@@ -312,7 +329,7 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
           sent: { axes: [0.496, -0.203], buttons: "3", povs: [90] },
         }]
       : [],
-    ntWrites: aiState === "controlling" || aiState === "approval"
+    ntWrites: aiState === "controlling" || approvalLike
       ? [{
           topic: { untrusted: true, source: "nt4.topic", truncated: false, originalByteCount: 10, text: "/Tuning/kP" },
           session: "s-1",
@@ -324,7 +341,14 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
     arbitration: aiState === "physical" ? "physical" : aiState === "controlling" ? "virtual" : "neutral",
   };
   return {
-    hostFixture: { snapshot, stale: aiState === "stale" },
+    hostFixture: {
+      snapshot,
+      stale: aiState === "stale",
+      stopping: aiState === "stopping",
+      actionError: aiState === "cutoffError"
+        ? { code: "IPC_ERROR", reason: "invoke_rejected", action: "cutoff" }
+        : null,
+    },
     pageFixtures: { auditPage: baseAudit, cliHealth: baseCLI },
   };
 }

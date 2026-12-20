@@ -22,7 +22,8 @@ function StatusItem({ label, active, onClick, hint }: { label: string; active: b
 /** DSStatusBar: robot status, link/program/joystick indicators, persistent AI badge, battery. */
 export function StatusBar({ status, derived, onNavigate, ai }: {
   status: CoreStatus; derived: Derived; onNavigate: (p: Page) => void;
-  ai?: Pick<AIHostStateView, "snapshot" | "loading" | "stale" | "loadError">;
+  ai?: Pick<AIHostStateView, "snapshot" | "loading" | "stale" | "loadError"> &
+    Partial<Pick<AIHostStateView, "actionError" | "stopping">>;
 }) {
   const aiBadge = ai ? deriveAIBadge(ai) : null;
   return (
