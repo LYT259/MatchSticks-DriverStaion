@@ -1047,6 +1047,14 @@ public final class AIControlPlane: @unchecked Sendable {
             let target = verifiedDSTargetLocked()
             stateLock.unlock()
             if let denial = gate.adjudicate(.enable(mode: mode, target: target, duration: duration), recordsActivity: false) { throw denial }
+            stateLock.lock()
+            let estop = remoteEstop
+            stateLock.unlock()
+            if estop {
+                let denial = AIDenial(code: .blockedBySafetyGate, reason: "robot_reports_estop")
+                leaseGuard.noteRejection(denial)
+                throw denial
+            }
         }
     }
 
