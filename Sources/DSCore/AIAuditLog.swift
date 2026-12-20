@@ -5,6 +5,7 @@ import Foundation
 // 每条记录一行 JSON，字段固定：序号、时间、会话、动作、参数摘要、判定、错误码、拦截原因。
 // 落盘路径做规范校验：目录取解析符号链接之后的规范路径，日志文件本身与轮转备份都不能是符号链接，
 // 防止有人用一条链接把审计写到别处。文件有大小上限，到量轮转一份备份，磁盘占用有界。
+// 序号跨轮转、跨重开连续：保留的两份文件里不重号，桌面分页才靠它当游标。
 
 /// 一次动作的判定结果类别。
 public enum AIAuditDecision: String, Sendable, CaseIterable {
@@ -331,7 +332,10 @@ public final class AIAuditLog: @unchecked Sendable {
     private let lock = NSLock()
     private var handle: FileHandle?
     private var currentBytes: Int64 = 0
+    /// 下一条记录的序号。打开日志时从保留的两份文件恢复一次，之后只增不减；轮转换的是文件，不动它（#368）。
     private var nextSequence: Int64 = 1
+    /// 序号已经用到 Int64 上限，再往下编不出不重复的号。之后每一条都拒写，宿主按审计写入失败处理。
+    private var sequenceExhausted = false
 
     public var fileURL: URL { directory.appendingPathComponent(AIAuditLog.fileName, isDirectory: false) }
     public var rotatedFileURL: URL { directory.appendingPathComponent(AIAuditLog.rotatedFileName, isDirectory: false) }
@@ -343,6 +347,7 @@ public final class AIAuditLog: @unchecked Sendable {
         self.options = options
         self.clock = clock
         try openCurrentFile()
+        recoverSequence()
     }
 
     deinit {
@@ -365,9 +370,16 @@ public final class AIAuditLog: @unchecked Sendable {
     public func append(_ record: inout AIAuditRecord) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        guard !sequenceExhausted else { return false }
         record.sequence = nextSequence
         record.timestamp = clock()
-        nextSequence += 1
+        if nextSequence == Int64.max {
+            // 最后一个号分出去了，这一条照写，之后的都写不了。立刻按写入失败报出去，宿主好断开监听。
+            sequenceExhausted = true
+            writeFailure = .cannotWrite("sequence_exhausted")
+        } else {
+            nextSequence += 1
+        }
         record.sessionID = AIUntrustedData.sanitizedText(record.sessionID, maximumBytes: AIAuditRecord.maximumSessionBytes)
         record.action = AIUntrustedData.sanitizedText(record.action, maximumBytes: AIAuditRecord.maximumActionBytes)
         record.reason = record.reason.map { AIUntrustedData.sanitizedText($0, maximumBytes: AIAuditRecord.maximumReasonBytes) }
@@ -388,13 +400,7 @@ public final class AIAuditLog: @unchecked Sendable {
     public func read(_ query: Query = Query()) throws -> [AIAuditRecord] {
         lock.lock()
         defer { lock.unlock() }
-        var records: [AIAuditRecord] = []
-        for url in [rotatedFileURL, fileURL] {
-            guard FileManager.default.fileExists(atPath: url.path) else { continue }
-            try validateExistingFile(url)
-            records += AIAuditLog.parse(try Data(contentsOf: url))
-        }
-        return AIAuditLog.apply(query, to: records)
+        return AIAuditLog.apply(query, to: try readRetainedLocked())
     }
 
     /// 按时间顺序（旧 → 新）导出为 JSONL。
@@ -431,6 +437,24 @@ public final class AIAuditLog: @unchecked Sendable {
         guard AISafePath.contained(url, within: directory) else { throw Failure.escapesDirectory(url.path) }
     }
 
+    /// 保留的两份文件里的全部记录，按写入先后：先备份、后当前文件，各自按行序。不过滤、不排序。
+    /// 桌面分页拿它给同号的记录定先后；通用 read 按墙钟排，校时回拨之后就不是写入顺序了。
+    func readInAppendOrder() throws -> [AIAuditRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        return try readRetainedLocked()
+    }
+
+    private func readRetainedLocked() throws -> [AIAuditRecord] {
+        var records: [AIAuditRecord] = []
+        for url in [rotatedFileURL, fileURL] {
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            try validateExistingFile(url)
+            records += AIAuditLog.parse(try Data(contentsOf: url))
+        }
+        return records
+    }
+
     private func openCurrentFile() throws {
         let manager = FileManager.default
         let url = fileURL
@@ -447,16 +471,9 @@ public final class AIAuditLog: @unchecked Sendable {
         // 可读可写地打开：接着上一次的序号往下编要先读文件尾部，只写打开的句柄读不了，非空文件每次重开都会失败
         guard let opened = try? FileHandle(forUpdating: url) else { throw Failure.cannotOpen(url.path) }
         do {
-            let size = try opened.seekToEnd()
-            var tail = Data()
-            if size > 0 {
-                try opened.seek(toOffset: size > 65_536 ? size - 65_536 : 0)
-                tail = try opened.readToEnd() ?? Data()
-                try opened.seekToEnd()
-            }
+            let (size, tail) = try AIAuditLog.readTail(opened)
             handle = opened
             currentBytes = Int64(size)
-            nextSequence = AIAuditLog.lastSequence(in: tail) + 1
             // 最后一行没写完（进程在写到一半时退出）：先补一个换行把它收掉。不补的话下一条记录会紧接在残行后面，
             // 两段拼成一条坏行，重启后写的第一条记录就读不回来了（#163）
             if let last = tail.last, last != 0x0A {
@@ -497,6 +514,9 @@ public final class AIAuditLog: @unchecked Sendable {
 
     /// 当前文件改名为备份，再开一个新文件。备份的位置上是符号链接（含悬空链接）时拒绝轮转；
     /// 其他任何一步失败都退回继续写原文件。失败原因经抛出交给调用方记进 lastWriteFailure。
+    ///
+    /// 轮转换的是文件，不是计数：两条路径上的 openCurrentFile 都不动 nextSequence。触发轮转的那条记录已经领了号，
+    /// 新文件是空的，改名没成时原文件里也还没有它；照文件重算的话，下一条会拿到同一个号（#368）。
     private func rotateLocked() throws {
         guard let current = handle else { throw Failure.cannotOpen(fileURL.path) }
         let rotated = rotatedFileURL
@@ -518,17 +538,69 @@ public final class AIAuditLog: @unchecked Sendable {
         try openCurrentFile()
     }
 
-    /// 末尾最后一条合法记录的序号；读不出来就数行数。序号只增不减，续写时接着往下编。
-    private static func lastSequence(in tail: Data) -> Int64 {
-        var lines: Int64 = 0
-        var last: Int64 = 0
-        for piece in tail.split(separator: 0x0A, omittingEmptySubsequences: true) {
-            lines += 1
-            if let value = try? AIJSON.decode(Data(piece)), let sequence = value["seq"].intValue {
-                last = sequence
+    // MARK: 序号恢复
+
+    private typealias SequenceFloor = (highest: Int64, lines: Int64)
+
+    /// 恢复序号时每个文件先只读末尾这么多字节
+    private static let sequenceScanBytes: UInt64 = 65_536
+
+    /// 接着往下编的起点：保留的两份文件里读得出的最高序号加一。只在打开日志时做一次。
+    ///
+    /// 两份都要看。轮转之后当前文件是新的，进程如果在写下一条之前退出，重开时它是空的，连文件都可能还没建出来；
+    /// 以前只看当前文件，序号就从 1 重新开始，与备份里的记录重号（#368）。
+    /// 备份只读不写，沿用读取时的同一套校验；校验不过或打不开就不读，不影响打开。
+    /// 下限已经到了 Int64 上限：再往下编不出不重复的号，之后每一条都拒写。
+    private func recoverSequence() {
+        var floor = handle.map(AIAuditLog.sequenceFloor(of:)) ?? SequenceFloor(0, 0)
+        if FileManager.default.fileExists(atPath: rotatedFileURL.path),
+           (try? validateExistingFile(rotatedFileURL)) != nil,
+           let rotated = try? FileHandle(forReadingFrom: rotatedFileURL) {
+            defer { try? rotated.close() }
+            let backup = AIAuditLog.sequenceFloor(of: rotated)
+            floor = (max(floor.highest, backup.highest), max(floor.lines, backup.lines))
+        }
+        let highest = max(floor.highest, floor.lines)
+        if highest == Int64.max {
+            sequenceExhausted = true
+            writeFailure = .cannotWrite("sequence_exhausted")
+        } else {
+            nextSequence = highest + 1
+        }
+    }
+
+    /// 文件末尾最多 64 KiB 与文件大小。读完句柄仍停在末尾。
+    private static func readTail(_ handle: FileHandle) throws -> (size: UInt64, tail: Data) {
+        let size = try handle.seekToEnd()
+        guard size > 0 else { return (0, Data()) }
+        try handle.seek(toOffset: size > sequenceScanBytes ? size - sequenceScanBytes : 0)
+        let tail = try handle.readToEnd() ?? Data()
+        try handle.seekToEnd()
+        return (size, tail)
+    }
+
+    /// 一份已经打开的文件里读得出的序号下限。先只看末尾；末尾一条序号都读不出来、而文件比这一段长时，
+    /// 前面没看过的部分里可能还有完整记录，读完整份再定。读完句柄仍停在末尾。
+    private static func sequenceFloor(of handle: FileHandle) -> SequenceFloor {
+        guard let (size, tail) = try? readTail(handle) else { return (0, 0) }
+        let windowed = sequenceFloor(in: tail)
+        guard windowed.highest == 0, size > sequenceScanBytes,
+              (try? handle.seek(toOffset: 0)) != nil, let whole = try? handle.readToEnd() else { return windowed }
+        _ = try? handle.seekToEnd()
+        return sequenceFloor(in: whole)
+    }
+
+    /// 一段文件内容里读得出的最高序号与行数。序号只认正整数；一行序号都读不出来时按行数算下限
+    /// （每行一条记录、从 1 编号时的最低估计）。序号只增不减，续写时接着往下编。
+    private static func sequenceFloor(in data: Data) -> SequenceFloor {
+        var floor: SequenceFloor = (0, 0)
+        for piece in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
+            floor.lines += 1
+            if let sequence = (try? AIJSON.decode(Data(piece)))?["seq"].intValue, sequence > floor.highest {
+                floor.highest = sequence
             }
         }
-        return max(last, lines)
+        return floor
     }
 
     static func parse(_ data: Data) -> [AIAuditRecord] {

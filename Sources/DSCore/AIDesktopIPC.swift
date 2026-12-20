@@ -51,21 +51,32 @@ public struct AIDesktopConfiguration: Sendable {
 
 public extension AIAuditLog {
     /// 以序号为排他游标，新写入不会挤乱下一页。导出与展示共用同一页，桌面调用者自行选保存位置。
+    ///
+    /// 次序是序号降序，同号的按写入先后倒序。游标只认序号，同号的几条必须落在同一页里：拆到两页的话，
+    /// 下一页从同一个序号往前取，后一条永远取不到。所以取满一页之后，与页末同号的记录一并带上，页可以比 limit 长。
+    /// 新写的日志序号唯一，走不到这一步；旧版本轮转后从 1 重编留下的文件里有重号（#368），那些记录不改，靠这里取全。
     func desktopPage(before: Int64?, limit: Int, export: Bool) throws -> AIJSON {
         guard (1...100).contains(limit), (before ?? 1) > 0 else {
             throw AIDenial(code: .invalidArgument, reason: "invalid_page")
         }
         // 通用 read 按墙钟排序。桌面分页只能按游标所用的序号排序，避免校时后漏项。
-        let ordered = try read().sorted { $0.sequence > $1.sequence }
-        let page = Array(ordered.lazy.filter { record in
-            before.map { record.sequence < $0 } ?? true
-        }.prefix(limit + 1))
-        let records = page.prefix(limit)
-        var result: [String: AIJSON] = ["nextBefore": page.count > limit ? .int(page[limit - 1].sequence) : .null]
+        let ordered = try readInAppendOrder().enumerated().sorted { lhs, rhs in
+            lhs.element.sequence != rhs.element.sequence ? lhs.element.sequence > rhs.element.sequence : lhs.offset > rhs.offset
+        }.map(\.element)
+        var page: [AIAuditRecord] = []
+        var hasMore = false
+        for record in ordered where (before.map { record.sequence < $0 } ?? true) {
+            if page.count >= limit, record.sequence != page.last?.sequence {
+                hasMore = true
+                break
+            }
+            page.append(record)
+        }
+        var result: [String: AIJSON] = ["nextBefore": hasMore ? .int(page[limit - 1].sequence) : .null]
         if export {
-            result["jsonl"] = .string(records.map { $0.json.description + "\n" }.joined())
+            result["jsonl"] = .string(page.map { $0.json.description + "\n" }.joined())
         } else {
-            result["records"] = .array(records.map(\.json))
+            result["records"] = .array(page.map(\.json))
         }
         return .object(result)
     }
