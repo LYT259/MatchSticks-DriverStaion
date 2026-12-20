@@ -15,6 +15,11 @@ func runAllAICoreTests() {
     runTest("aiUntrustedData", aiUntrustedDataTests)
     runTest("aiAuditLog", aiAuditLogTests)
     runTest("aiAuditLogReopen", aiAuditLogReopenTests)
+    // #368：序号在轮转与重开之间只增不减；桌面分页与一次性读回逐条一致。旧版本轮转后从 1 重编留下的重号也在分页里核对。
+    runTest("aiAuditSequenceAcrossRotation", aiAuditSequenceAcrossRotationTests)
+    runTest("aiAuditSequenceBoundaries", aiAuditSequenceBoundariesTests)
+    runTest("aiAuditSequenceExhausted", aiAuditSequenceExhaustedTests)
+    runTest("aiAuditDesktopPaging", aiAuditDesktopPagingTests)
     runTest("aiSafePath", aiSafePathTests)
 }
 
@@ -1637,4 +1642,584 @@ private func aiAuditLogBody() throws {
     check(AISafePath.canonicalURL(root.appendingPathComponent("alias/x")).path.hasSuffix("/log/x"),
           "canonicalURL resolves links in front of an existing file")
     #endif
+}
+
+// MARK: 审计序号与桌面分页（#368）
+
+/// 磁盘上保留的全部记录，按写入先后：先轮转备份、后当前文件，各自按行序。
+/// 不经被测的读取接口，直接解码文件内容，给分页结果当对照。
+private func aiAuditRecords(onDisk log: AIAuditLog) throws -> [AIAuditRecord] {
+    var records: [AIAuditRecord] = []
+    for url in [log.rotatedFileURL, log.fileURL] {
+        records += try aiAuditRecords(in: url)
+    }
+    return records
+}
+
+private func aiAuditRecords(in url: URL) throws -> [AIAuditRecord] {
+    guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+    let data = try Data(contentsOf: url)
+    return data.split(separator: 0x0A).compactMap { (try? AIJSON.decode(Data($0))).flatMap(AIAuditRecord.fromJSON) }
+}
+
+/// 序号从第一条到最后一条连续不断、各不相同
+private func aiAuditSequencesContiguous(_ records: [AIAuditRecord]) -> Bool {
+    // 首尾倒置（轮转之后新文件从更小的号开始）时区间本身就不成立，不能拿去构造范围
+    guard let first = records.first?.sequence, let last = records.last?.sequence, first <= last else { return false }
+    return records.map(\.sequence) == Array(first...last)
+}
+
+private struct AIAuditPageWalk {
+    var records: [AIAuditRecord] = []
+    /// 末页之前每一页回的 nextBefore，按页序
+    var cursors: [Int64] = []
+    var sizes: [Int] = []
+    /// 导出的 JSONL 里解不出来的行数
+    var undecodable = 0
+    /// 取到页数上限还没见 nextBefore = null，或者游标没有落在本页第一条之前
+    var unterminated = false
+}
+
+/// 从第一页起跟着 nextBefore 取到底。export 取逐页导出的 JSONL，否则取屏幕分页；每取完一页调一次 afterPage。
+private func aiAuditWalkPages(_ log: AIAuditLog, limit: Int, export: Bool,
+                              afterPage: (_ taken: Int) -> Void = { _ in }) throws -> AIAuditPageWalk {
+    var walk = AIAuditPageWalk()
+    var before: Int64? = nil
+    // 除末页外每页至少 limit 条；按十万条记录算出页数上限
+    for _ in 0..<max(16, 100_000 / limit) {
+        let page = try log.desktopPage(before: before, limit: limit, export: export)
+        let records: [AIAuditRecord]
+        if export {
+            let lines = (page["jsonl"].stringValue ?? "").split(separator: "\n", omittingEmptySubsequences: true)
+            records = lines.compactMap { (try? AIJSON.decode(Data($0.utf8))).flatMap(AIAuditRecord.fromJSON) }
+            walk.undecodable += lines.count - records.count
+        } else {
+            records = (page["records"].arrayValue ?? []).compactMap(AIAuditRecord.fromJSON)
+        }
+        walk.records += records
+        walk.sizes.append(records.count)
+        afterPage(walk.records.count)
+        // nextBefore = null 是末页，到此为止。不是末页的话游标必须严格往前走，并且等于本页最后一条的序号
+        guard let next = page["nextBefore"].intValue else { return walk }
+        walk.cursors.append(next)
+        guard next < (before ?? Int64.max), records.last?.sequence == next else { break }
+        before = next
+    }
+    walk.unterminated = true
+    return walk
+}
+
+/// 用六种页长各翻一遍：逐页取回的与 expected 逐条一致（条数、内容、次序），屏幕分页与逐页导出同一份数据，
+/// 没有重复也没有遗漏。expected 是按分页应有的次序（新在前）排好的全部记录。
+private func aiAuditCheckPaging(_ log: AIAuditLog, _ label: String, expected: [AIAuditRecord],
+                                uniqueSequences: Bool = true) throws {
+    for limit in [1, 2, 3, 5, 50, 100] {
+        let screen = try aiAuditWalkPages(log, limit: limit, export: false)
+        let export = try aiAuditWalkPages(log, limit: limit, export: true)
+        let name = "\(label), limit \(limit)"
+        check(!screen.unterminated && !export.unterminated,
+              "\(name): following nextBefore reaches the last page (cursors \(screen.cursors))")
+        check(screen.undecodable == 0 && export.undecodable == 0, "\(name): every exported line decodes")
+        check(screen.records == export.records && screen.cursors == export.cursors,
+              "\(name): the screen pages and the exported pages carry the same records in the same order")
+        check(screen.records == expected,
+              "\(name): page by page equals the records read at once, record for record (seq \(screen.records.map(\.sequence)) vs \(expected.map(\.sequence)))")
+        let sequences = screen.records.map(\.sequence)
+        check(!uniqueSequences || (sequences == sequences.sorted(by: >) && Set(sequences).count == sequences.count),
+              "\(name): sequences come back strictly decreasing with no repeat (\(sequences))")
+        check(!screen.sizes.isEmpty && screen.sizes.dropLast().allSatisfy { $0 >= limit }
+              && screen.cursors.count == screen.sizes.count - 1,
+              "\(name): every page but the last is full and the walk ends on the page that returns nextBefore = null (sizes \(screen.sizes))")
+    }
+}
+
+/// #368：序号在追加、轮转、退出重开之间只增不减。轮转换的是文件，不是计数；重开时保留的两份文件都要看。
+func aiAuditSequenceAcrossRotationTests() {
+    do {
+        try aiAuditSequenceAcrossRotationBody()
+    } catch {
+        check(false, "the audit sequence test body ran to the end (\(error))")
+    }
+}
+
+private func aiAuditSequenceAcrossRotationBody() throws {
+    let root = aiTempDirectory("audit-sequence")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let manager = FileManager.default
+    func makeDirectory(_ name: String) throws -> URL {
+        let url = root.appendingPathComponent(name, isDirectory: true)
+        try manager.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+    var tiny = AIAuditLog.Options()
+    tiny.maximumFileBytes = 2_048
+    var tick = Date(timeIntervalSince1970: 3_000)
+    func append(_ log: AIAuditLog, _ action: String) -> Bool {
+        tick = tick.addingTimeInterval(1)
+        return log.append(session: "s", action: action, decision: .event)
+    }
+
+    // 照验收探针：上限 2048 字节，写到第一次轮转，再追加一条。以前这一条从 1 重新编号，与备份里的第一条重号
+    let rotating = try makeDirectory("rotate")
+    let log = try AIAuditLog(directory: rotating, options: tiny, clock: { tick })
+    defer { log.close() }
+    var written = 0
+    while !manager.fileExists(atPath: log.rotatedFileURL.path), written < 2_000 {
+        written += 1
+        guard append(log, "event-\(written)") else {
+            check(false, "record event-\(written) is written before the first rotation")
+            return
+        }
+    }
+    guard manager.fileExists(atPath: log.rotatedFileURL.path), append(log, "after-rotation") else {
+        check(false, "the log reaches its first rotation and accepts the next record")
+        return
+    }
+    let firstRotation = try aiAuditRecords(onDisk: log)
+    check(firstRotation.map(\.sequence) == Array(1...Int64(firstRotation.count)),
+          "sequences continue across the first rotation instead of starting over at 1 (\(firstRotation.map(\.sequence)))")
+    check(firstRotation.count == written + 1,
+          "the record that triggers the rotation opens the new file (\(firstRotation.count) records, \(written) appends before the extra one)")
+
+    // 同一个进程里接着轮转：每换一次文件，新文件的第一条接着上一个文件的最后一条往下编
+    for index in 1...150 {
+        guard append(log, "more-\(index)") else {
+            check(false, "record more-\(index) is written")
+            return
+        }
+    }
+    let afterMany = try aiAuditRecords(onDisk: log)
+    check(aiAuditSequencesContiguous(afterMany) && afterMany.count > 2,
+          "sequences stay unique and contiguous across repeated rotations (\(afterMany.first?.sequence ?? 0)…\(afterMany.last?.sequence ?? 0), \(afterMany.count) records)")
+    let rotated = try aiAuditRecords(in: log.rotatedFileURL)
+    let live = try aiAuditRecords(in: log.fileURL)
+    check(aiAuditSequencesContiguous(rotated) && aiAuditSequencesContiguous(live)
+          && live.first?.sequence == rotated.last.map { $0.sequence + 1 },
+          "the live file continues the rotated file's numbering (\(rotated.first?.sequence ?? 0)…\(rotated.last?.sequence ?? 0), then \(live.first?.sequence ?? 0)…\(live.last?.sequence ?? 0))")
+    check((try manager.contentsOfDirectory(atPath: rotating.path)).sorted() == [AIAuditLog.rotatedFileName, AIAuditLog.fileName],
+          "rotation still keeps exactly two files")
+    let sizes = [log.rotatedFileURL, log.fileURL].map { (try? manager.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.int64Value ?? -1 }
+    check(sizes.allSatisfy { $0 > 0 && $0 <= tiny.maximumFileBytes }, "each file stays within the size limit (\(sizes))")
+
+    // 轮转之后退出重开，再写够轮转两次的量，再退出重开：每一轮之后序号都接着上一轮
+    log.close()
+    var expected = afterMany.last?.sequence ?? 0
+    var instance = try AIAuditLog(directory: rotating, options: tiny, clock: { tick })
+    defer { instance.close() }
+    for round in 0..<3 {
+        for index in 1...60 {
+            expected += 1
+            guard append(instance, "round-\(round)-\(index)") else {
+                check(false, "round \(round) record \(index) is written")
+                return
+            }
+        }
+        instance.close()
+        instance = try AIAuditLog(directory: rotating, options: tiny, clock: { tick })
+        expected += 1
+        guard append(instance, "after-reopen-\(round)") else {
+            check(false, "a reopened log accepts a record (round \(round))")
+            return
+        }
+        let afterReopen = try aiAuditRecords(onDisk: instance)
+        check(afterReopen.last?.sequence == expected && aiAuditSequencesContiguous(afterReopen),
+              "after reopen \(round) the sequence continues past both files (\(afterReopen.first?.sequence ?? 0)…\(afterReopen.last?.sequence ?? 0), expected \(expected))")
+    }
+    instance.close()
+
+    // 旧版本留下的现场用真实日志生成，写法逐字节一致：先在另一份目录里写够条数，再拷到目标目录
+    func seeded(_ name: String, _ count: Int, _ prefix: String) throws -> Data {
+        let directory = try makeDirectory(name)
+        let seed = try AIAuditLog(directory: directory, clock: { tick })
+        for index in 1...count { _ = append(seed, "\(prefix)-\(index)") }
+        seed.close()
+        return try Data(contentsOf: seed.fileURL)
+    }
+    /// 摆出轮转之后的目录：backup 放在备份的位置，live 放在当前文件（nil = 当前文件不存在）
+    func laidOut(_ name: String, backup: Data, live: Data?) throws -> URL {
+        let directory = try makeDirectory(name)
+        try backup.write(to: directory.appendingPathComponent(AIAuditLog.rotatedFileName))
+        if let live { try live.write(to: directory.appendingPathComponent(AIAuditLog.fileName)) }
+        return directory
+    }
+    let backup = try seeded("seed-backup", 21, "backup")
+
+    // 轮转刚完成、下一条还没写进程就退出了：当前文件是空的（改名之后新文件还没建出来就退出时连文件都没有）。
+    // 以前重开只看当前文件，序号回到 1，与备份里的 21 条全部重号
+    for (name, empty) in [("empty-live", Data()), ("missing-live", nil)] {
+        let recovered = try AIAuditLog(directory: try laidOut(name, backup: backup, live: empty), options: tiny, clock: { tick })
+        defer { recovered.close() }
+        guard append(recovered, "after-crash") else {
+            check(false, "\(name): the log reopens and accepts a record")
+            continue
+        }
+        let records = try aiAuditRecords(onDisk: recovered)
+        check(records.map(\.sequence) == Array(1...22),
+              "\(name): the sequence resumes past the backup instead of starting over (\(records.map(\.sequence)))")
+    }
+
+    // 旧版本轮转后从 1 重编留下的重号：备份 1…21，当前文件 1…3。既有记录一个字节不动，新记录接着 22 往下编
+    let legacyLive = try seeded("seed-legacy-live", 3, "live")
+    let repaired = try AIAuditLog(directory: try laidOut("legacy", backup: backup, live: legacyLive), options: tiny, clock: { tick })
+    defer { repaired.close() }
+    guard append(repaired, "after-legacy"), append(repaired, "after-legacy-2") else {
+        check(false, "a log left with duplicate sequences by an earlier version reopens")
+        return
+    }
+    let repairedRecords = try aiAuditRecords(onDisk: repaired)
+    check(repairedRecords.map(\.sequence) == Array(1...21) + [1, 2, 3, 22, 23],
+          "new records continue past the highest sequence in both files (\(repairedRecords.map(\.sequence)))")
+    check(try Data(contentsOf: repaired.rotatedFileURL) == backup, "the rotated file is left byte for byte as it was")
+    check(try Data(contentsOf: repaired.fileURL).starts(with: legacyLive), "records already in the live file are not rewritten")
+
+    // 轮转之后当前文件的最后一条写了一半：续写的序号不与任何一条完整记录重复
+    let tornLine = "{\"seq\":22,\"time\":3001,\"session\":\"s\",\"action\":\"torn\",\"params\":null,\"decision\":\"event\"}\n{\"seq\":23,\"ti"
+    let torn = try AIAuditLog(directory: try laidOut("torn", backup: backup, live: Data(tornLine.utf8)), clock: { tick })
+    defer { torn.close() }
+    guard append(torn, "after-torn") else {
+        check(false, "a log whose last line is torn reopens")
+        return
+    }
+    let tornRecords = try aiAuditRecords(onDisk: torn)
+    check(tornRecords.last?.sequence == 23 && tornRecords.map(\.sequence).count == Set(tornRecords.map(\.sequence)).count,
+          "the record after a torn line takes the sequence the torn line claimed (\(tornRecords.map(\.sequence)))")
+
+    // 备份的最后一条是残行、当前文件是空的：残行占着的那个号不再分给新记录
+    let tornBackup = Data(backup.prefix(backup.count - 12))
+    let tornBackupLog = try AIAuditLog(directory: try laidOut("torn-backup", backup: tornBackup, live: Data()), clock: { tick })
+    defer { tornBackupLog.close() }
+    if append(tornBackupLog, "after-torn-backup") {
+        let records = try aiAuditRecords(onDisk: tornBackupLog)
+        check(records.count == 21 && records.last?.sequence == 22,
+              "a torn last line in the backup keeps its number reserved (\(records.map(\.sequence)))")
+    } else {
+        check(false, "a log with a torn last line in its backup reopens")
+    }
+}
+
+/// #368 顺带核对的边界：写盘失败、轮转被挡、并发追加与文件权限下，序号都不重号、不回退。
+func aiAuditSequenceBoundariesTests() {
+    do {
+        try aiAuditSequenceBoundariesBody()
+    } catch {
+        check(false, "the audit sequence boundary test body ran to the end (\(error))")
+    }
+}
+
+private final class AIAuditRefusals: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func add() { lock.lock(); count += 1; lock.unlock() }
+    var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+}
+
+private func aiAuditSequenceBoundariesBody() throws {
+    let root = aiTempDirectory("audit-sequence-boundaries")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let manager = FileManager.default
+    func makeDirectory(_ name: String) throws -> URL {
+        let url = root.appendingPathComponent(name, isDirectory: true)
+        try manager.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+    var tick = Date(timeIntervalSince1970: 4_000)
+    func append(_ log: AIAuditLog, _ action: String) -> Bool {
+        tick = tick.addingTimeInterval(1)
+        return log.append(session: "s", action: action, decision: .event)
+    }
+
+    // 写盘失败：分出去的序号不复用。失败的记录不在盘上，同一次运行里后面的记录不会与它同号
+    let closed = try AIAuditLog(directory: try makeDirectory("write-failure"), clock: { tick })
+    defer { closed.close() }
+    _ = append(closed, "one")
+    closed.close()
+    var failed = AIAuditRecord(sequence: 0, timestamp: Date(timeIntervalSince1970: 0), sessionID: "s", action: "failed",
+                               parameters: .null, decision: .event, errorCode: nil, reason: nil)
+    check(!closed.append(&failed) && failed.sequence == 2 && !closed.isWriteHealthy,
+          "an append after the log was closed fails and still takes a sequence")
+    failed.action = "failed-again"
+    check(!closed.append(&failed) && failed.sequence == 3 && closed.lastWriteFailure == .cannotOpen(closed.fileURL.path),
+          "the next failed append takes the next sequence (\(String(describing: closed.lastWriteFailure)))")
+    check(try aiAuditRecords(onDisk: closed).map(\.sequence) == [1], "the failed records are not on disk")
+
+    // 并发追加：桌面宿主从控制环、IPC 和界面几条线程往同一份日志写。分号与写盘在同一把锁里，盘上的序号按写入次序连续
+    let concurrent = try AIAuditLog(directory: try makeDirectory("concurrent"), clock: { tick })
+    defer { concurrent.close() }
+    let refusals = AIAuditRefusals()
+    let threads = 8
+    let perThread = 40
+    let group = DispatchGroup()
+    for thread in 0..<threads {
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            for index in 0..<perThread
+            where !concurrent.append(session: "t\(thread)", action: "t\(thread)-\(index)", decision: .event) {
+                refusals.add()
+            }
+            group.leave()
+        }
+    }
+    check(group.wait(timeout: .now() + 30) == .success, "concurrent appends all return")
+    let concurrentRecords = try aiAuditRecords(onDisk: concurrent)
+    check(refusals.value == 0 && concurrentRecords.map(\.sequence) == Array(1...Int64(threads * perThread)),
+          "concurrent appends get every sequence exactly once, in the order the records reached the disk (\(concurrentRecords.count) records)")
+
+    #if !os(Windows)
+    // 轮转被挡住（目录只读，改不了名）：记录照写进当前文件，宁可超出上限；序号接着往下编
+    var tiny = AIAuditLog.Options()
+    tiny.maximumFileBytes = 2_048
+    let blockedDirectory = try makeDirectory("blocked")
+    let blocked = try AIAuditLog(directory: blockedDirectory, options: tiny, clock: { tick })
+    defer {
+        blocked.close()
+        try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: blockedDirectory.path)
+    }
+    try manager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: blockedDirectory.path)
+    for index in 1...40 { _ = append(blocked, "blocked-\(index)") }
+    try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: blockedDirectory.path)
+    let blockedRecords = try aiAuditRecords(onDisk: blocked)
+    if manager.fileExists(atPath: blocked.rotatedFileURL.path) {
+        check(true, "a read-only directory does not block rotation on this platform; the blocked-rotation checks are skipped")
+    } else {
+        check(blockedRecords.count == 40 && aiAuditSequencesContiguous(blockedRecords),
+              "records keep being written with increasing sequences while rotation is blocked (\(blockedRecords.count) records)")
+        check(blocked.lastWriteFailure != nil && !blocked.isWriteHealthy,
+              "the blocked rotation is reported so the host fails closed (\(String(describing: blocked.lastWriteFailure)))")
+        let liveSize = (try? manager.attributesOfItem(atPath: blocked.fileURL.path)[.size] as? NSNumber)?.int64Value ?? -1
+        check(liveSize > tiny.maximumFileBytes, "the live file grows past the limit instead of dropping records (\(liveSize) bytes)")
+        blocked.close()
+        let afterBlocked = try AIAuditLog(directory: blockedDirectory, options: tiny, clock: { tick })
+        defer { afterBlocked.close() }
+        let reopened: [AIAuditRecord] = append(afterBlocked, "after-blocked") ? try aiAuditRecords(onDisk: afterBlocked) : []
+        check(reopened.count == 41 && aiAuditSequencesContiguous(reopened),
+              "the sequence continues after a reopen that follows a blocked rotation (\(reopened.first?.sequence ?? 0)…\(reopened.last?.sequence ?? 0), \(reopened.count) records)")
+    }
+
+    // 文件权限：轮转出来的备份与新文件一样只有属主可读写
+    let rotating = try AIAuditLog(directory: try makeDirectory("permissions"), options: tiny, clock: { tick })
+    defer { rotating.close() }
+    var permissionRecords = 0
+    while !manager.fileExists(atPath: rotating.rotatedFileURL.path), permissionRecords < 2_000 {
+        permissionRecords += 1
+        _ = append(rotating, "permission-\(permissionRecords)")
+    }
+    check(manager.fileExists(atPath: rotating.rotatedFileURL.path), "the permission fixture reaches a rotation")
+    let modes = try [rotating.rotatedFileURL, rotating.fileURL].map { url in
+        (try manager.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int).map { String(format: "%o", $0) } ?? "?"
+    }
+    check(modes == ["600", "600"], "the rotated and the live file are owner-only (\(modes))")
+    #endif
+}
+
+/// #368 顺带核对的整数边界：序号用到 Int64 上限之后不能再编。最后那个号还能分出去，之后拒写；不崩溃，也不回绕去重号。
+/// 单独成一个套件：修复前的代码在这里整数溢出，整个测试进程都会被带走。
+func aiAuditSequenceExhaustedTests() {
+    do {
+        try aiAuditSequenceExhaustedBody()
+    } catch {
+        check(false, "the audit sequence limit test body ran to the end (\(error))")
+    }
+}
+
+private func aiAuditSequenceExhaustedBody() throws {
+    let root = aiTempDirectory("audit-sequence-limit")
+    defer { try? FileManager.default.removeItem(at: root) }
+    func laidOut(_ name: String, backup: Int64?, live: Int64?) throws -> URL {
+        let directory = root.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        func line(_ sequence: Int64) -> Data {
+            Data("{\"seq\":\(sequence),\"time\":1,\"session\":\"a\",\"action\":\"x\",\"params\":null,\"decision\":\"allowed\"}\n".utf8)
+        }
+        if let backup { try line(backup).write(to: directory.appendingPathComponent(AIAuditLog.rotatedFileName)) }
+        if let live { try line(live).write(to: directory.appendingPathComponent(AIAuditLog.fileName)) }
+        return directory
+    }
+    let zero = Date(timeIntervalSince1970: 0)
+
+    // 备份里已经用到倒数第二个号，当前文件是空的
+    let nearLimit = try AIAuditLog(directory: try laidOut("near-limit", backup: Int64.max - 1, live: nil), clock: { zero })
+    defer { nearLimit.close() }
+    var last = AIAuditRecord(sequence: 0, timestamp: zero, sessionID: "b", action: "last", parameters: .null,
+                             decision: .allowed, errorCode: nil, reason: nil)
+    check(nearLimit.append(&last) && last.sequence == Int64.max, "the largest sequence can still be assigned")
+    var refused = last
+    check(!nearLimit.append(&refused) && nearLimit.lastWriteFailure == .cannotWrite("sequence_exhausted") && !nearLimit.isWriteHealthy,
+          "an exhausted sequence refuses the record and is reported as a write failure (\(String(describing: nearLimit.lastWriteFailure)))")
+    check(try aiAuditRecords(onDisk: nearLimit).map(\.sequence) == [Int64.max - 1, Int64.max], "nothing is written past the largest sequence")
+
+    // 最大那个号已经在盘上：重开后第一条就拒写。在备份里、在当前文件里都一样
+    let atLimit = try AIAuditLog(directory: try laidOut("at-limit", backup: Int64.max, live: nil), clock: { zero })
+    defer { atLimit.close() }
+    check(!atLimit.isWriteHealthy && atLimit.lastWriteFailure == .cannotWrite("sequence_exhausted"),
+          "a log that already used the largest sequence reports itself unhealthy as soon as it opens (\(String(describing: atLimit.lastWriteFailure)))")
+    check(!atLimit.append(session: "b", action: "next", decision: .allowed)
+              && atLimit.lastWriteFailure == .cannotWrite("sequence_exhausted"),
+          "and refuses the next record (\(String(describing: atLimit.lastWriteFailure)))")
+    check(try aiAuditRecords(onDisk: atLimit).map(\.sequence) == [Int64.max], "the refused record is not on disk")
+    let atLimitLive = try AIAuditLog(directory: try laidOut("at-limit-live", backup: nil, live: Int64.max), clock: { zero })
+    defer { atLimitLive.close() }
+    check(!atLimitLive.append(session: "b", action: "next", decision: .allowed), "the same when the largest sequence sits in the live file")
+}
+
+/// #368：桌面分页按排他游标取。逐页取回的与一次性读回的逐条一致，屏幕分页与逐页导出同一份数据。
+func aiAuditDesktopPagingTests() {
+    do {
+        try aiAuditDesktopPagingBody()
+    } catch {
+        check(false, "the audit desktop paging test body ran to the end (\(error))")
+    }
+}
+
+private func aiAuditDesktopPagingBody() throws {
+    let root = aiTempDirectory("audit-paging")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let manager = FileManager.default
+    func makeDirectory(_ name: String) throws -> URL {
+        let url = root.appendingPathComponent(name, isDirectory: true)
+        try manager.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+    var tiny = AIAuditLog.Options()
+    tiny.maximumFileBytes = 2_048
+    var tick = Date(timeIntervalSince1970: 5_000)
+    func append(_ log: AIAuditLog, _ action: String, advance: Bool = true) -> Bool {
+        if advance { tick = tick.addingTimeInterval(1) }
+        return log.append(session: "s", action: action, decision: .event)
+    }
+    /// 时钟单调时，一次性读取按墙钟排出来的次序就是分页的次序；校时回拨之后两者不同，改按写入先后的倒序对照
+    func checkPaging(_ log: AIAuditLog, _ label: String, byTime: Bool = true) throws {
+        let expected = byTime ? try log.read() : Array(try aiAuditRecords(onDisk: log).reversed())
+        try aiAuditCheckPaging(log, label, expected: expected)
+    }
+
+    let log = try AIAuditLog(directory: try makeDirectory("log"), options: tiny, clock: { tick })
+    defer { log.close() }
+
+    for index in 1...7 { _ = append(log, "plain-\(index)") }
+    try checkPaging(log, "before any rotation")
+
+    var written = 7
+    while !manager.fileExists(atPath: log.rotatedFileURL.path), written < 500 {
+        written += 1
+        _ = append(log, "plain-\(written)")
+    }
+    check(manager.fileExists(atPath: log.rotatedFileURL.path), "the paging fixture reaches its first rotation")
+    // 触发轮转的那一条在换文件之前就领了号，落在新文件里不重号；旧版本从下一条开始重号。照验收单的步骤再追加一条。
+    written += 1
+    _ = append(log, "plain-\(written)")
+    try checkPaging(log, "around the first rotation")
+
+    for index in 1...150 { _ = append(log, "bulk-\(index)") }
+    try checkPaging(log, "after repeated rotations")
+
+    log.close()
+    let reopened = try AIAuditLog(directory: log.directory, options: tiny, clock: { tick })
+    defer { reopened.close() }
+    for index in 1...5 { _ = append(reopened, "reopened-\(index)") }
+    try checkPaging(reopened, "after a reopen that follows rotations")
+
+    // 时间戳相同：全部同一条时间，次序只看序号
+    for index in 1...30 { _ = append(reopened, "same-time-\(index)", advance: false) }
+    try checkPaging(reopened, "with identical timestamps")
+
+    // 校时回拨：时间越写越早，分页照样按序号走
+    for index in 1...12 {
+        tick = tick.addingTimeInterval(-10)
+        _ = append(reopened, "clock-back-\(index)", advance: false)
+    }
+    let newestFirst = Array(try aiAuditRecords(onDisk: reopened).reversed())
+    check(try reopened.read() != newestFirst, "after the clock is set back the wall-clock order differs from the write order")
+    try checkPaging(reopened, "after the clock is set back", byTime: false)
+
+    // 翻页途中写进新记录（这份日志不轮转）：已经翻过的页不受影响，逐页取回的恰好是开始翻页时盘上的那一些
+    let steady = try AIAuditLog(directory: try makeDirectory("during"), clock: { tick })
+    defer { steady.close() }
+    for index in 1...40 { _ = append(steady, "steady-\(index)") }
+    var added = 0
+    for export in [false, true] {
+        let atStart = try aiAuditRecords(onDisk: steady)
+        let walk = try aiAuditWalkPages(steady, limit: 3, export: export) { _ in
+            added += 1
+            _ = append(steady, "during-\(added)", advance: false)
+        }
+        check(!walk.unterminated && walk.records == Array(atStart.reversed()),
+              "records written while paging (export \(export)) do not disturb the pages (seq \(walk.records.map(\.sequence).prefix(6))…)")
+    }
+    let during = try aiAuditRecords(onDisk: steady)
+    check(during.count == 40 + added && Array(during.prefix(40)).map(\.action) == (1...40).map { "steady-\($0)" }
+              && aiAuditSequencesContiguous(during),
+          "the records written while paging come after the others and keep the sequence contiguous (\(during.count) records)")
+    try checkPaging(steady, "after records were written during paging")
+
+    // 翻页途中既有新记录又有轮转：翻过的页不受影响；还没翻到的部分只少掉已经被轮转掉的旧记录。不重复、不乱序，每条都真实存在过
+    let beforeRotating = try aiAuditRecords(onDisk: reopened)
+    var stamped: [AIAuditRecord] = []
+    let rotating = try aiAuditWalkPages(reopened, limit: 3, export: false) { _ in
+        var record = AIAuditRecord(sequence: 0, timestamp: tick, sessionID: "s", action: "rotating-\(stamped.count + 1)",
+                                   parameters: .null, decision: .event, errorCode: nil, reason: nil)
+        _ = reopened.append(&record)
+        stamped.append(record)
+    }
+    let universe = Set((beforeRotating + stamped).map { $0.json.description })
+    let served = rotating.records.map { $0.json.description }
+    check(!rotating.unterminated && Set(served).count == served.count && Set(served).isSubset(of: universe)
+              && rotating.records.map(\.sequence) == rotating.records.map(\.sequence).sorted(by: >),
+          "with new records and rotations during paging, pages stay newest first with nothing twice (\(served.count) records, \(stamped.count) added)")
+    try checkPaging(reopened, "after records were written during paging", byTime: false)
+
+    // 旧版本留下的重号：备份 1…21，当前文件 1…3（旧版本轮转后从 1 重编）。同号的记录不分到两页，全部都取得到
+    func seeded(_ name: String, _ count: Int, _ prefix: String) throws -> Data {
+        let directory = try makeDirectory(name)
+        let seed = try AIAuditLog(directory: directory, clock: { tick })
+        for index in 1...count { _ = append(seed, "\(prefix)-\(index)") }
+        seed.close()
+        return try Data(contentsOf: seed.fileURL)
+    }
+    func legacyLog(_ name: String, backup: Data, live: Data) throws -> AIAuditLog {
+        let directory = try makeDirectory(name)
+        try backup.write(to: directory.appendingPathComponent(AIAuditLog.rotatedFileName))
+        try live.write(to: directory.appendingPathComponent(AIAuditLog.fileName))
+        return try AIAuditLog(directory: directory, options: tiny, clock: { tick })
+    }
+    /// 分页应有的次序：序号大的在前；同号的，写在后面的在前
+    func pagedOrder(_ records: [AIAuditRecord]) -> [AIAuditRecord] {
+        records.enumerated().sorted { lhs, rhs in
+            lhs.element.sequence != rhs.element.sequence ? lhs.element.sequence > rhs.element.sequence : lhs.offset > rhs.offset
+        }.map(\.element)
+    }
+    let backup = try seeded("paging-backup", 21, "backup")
+    let legacy = try legacyLog("legacy", backup: backup, live: try seeded("paging-live", 3, "live"))
+    defer { legacy.close() }
+    let legacyOnDisk = try aiAuditRecords(onDisk: legacy)
+    check(legacyOnDisk.map(\.sequence) == Array(1...21) + [1, 2, 3],
+          "the legacy fixture holds two records numbered 1 (\(legacyOnDisk.map(\.sequence)))")
+    try aiAuditCheckPaging(legacy, "legacy duplicates", expected: pagedOrder(legacyOnDisk), uniqueSequences: false)
+
+    // 验收单里的两个游标：before=2、limit=1 以前只回一条序号 1，再往前就取空，另一条再也取不到
+    let both = try legacy.desktopPage(before: 2, limit: 1, export: false)
+    check(both["records"].arrayValue?.map { $0["action"] } == [.string("live-1"), .string("backup-1")]
+              && both["nextBefore"] == .null,
+          "one page carries both records numbered 1, the newer first (\(both))")
+    let exported = try legacy.desktopPage(before: 2, limit: 1, export: true)
+    check(exported["jsonl"].stringValue?.split(separator: "\n").count == 2 && exported["nextBefore"] == .null,
+          "the page exported for the same cursor carries the same two records")
+    let pastEnd = try legacy.desktopPage(before: 1, limit: 1, export: false)
+    check(pastEnd["records"].arrayValue?.isEmpty == true && pastEnd["nextBefore"] == .null, "before=1 is past the oldest record")
+
+    // 接着往下写：新记录排在最前，旧记录照样全部取得到
+    check(append(legacy, "after-legacy") && append(legacy, "after-legacy-2"), "the legacy log accepts new records")
+    let afterLegacy = try aiAuditRecords(onDisk: legacy)
+    check(afterLegacy.map(\.sequence) == Array(1...21) + [1, 2, 3, 22, 23],
+          "new records take the sequences past both files (\(afterLegacy.map(\.sequence)))")
+    try aiAuditCheckPaging(legacy, "legacy duplicates with new records", expected: pagedOrder(afterLegacy), uniqueSequences: false)
+
+    // 重号更多：当前文件比备份长；重号只有一处：当前文件只有一条
+    let longer = try legacyLog("legacy-longer-live", backup: backup, live: try seeded("paging-longer-live", 25, "live"))
+    defer { longer.close() }
+    try aiAuditCheckPaging(longer, "legacy duplicates with a longer live file",
+                           expected: pagedOrder(try aiAuditRecords(onDisk: longer)), uniqueSequences: false)
+    let single = try legacyLog("legacy-single", backup: backup, live: try seeded("paging-single-live", 1, "live"))
+    defer { single.close() }
+    try aiAuditCheckPaging(single, "legacy duplicates with a single live record",
+                           expected: pagedOrder(try aiAuditRecords(onDisk: single)), uniqueSequences: false)
 }
