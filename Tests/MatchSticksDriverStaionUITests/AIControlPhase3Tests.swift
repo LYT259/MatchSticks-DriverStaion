@@ -253,6 +253,7 @@ func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     aiIssue306InFlightClientEventsTests(check)
     aiIssue307ModeSetRaceTests(check)
     aiIssue316ModeSwitchAtomicityTests(check)
+    aiIssue367PendingModeEnableTests(check)
     aiCLIInstallAndHealthTests(check)
     aiBilingualAndOffscreenViewTests(check)
     aiSnapshotIntegrityTests(check)
@@ -1475,6 +1476,301 @@ private func aiIssue316ModeSwitchAtomicityTests(_ check: @MainActor (@autoclosur
               "#316(udp): 本机回环实测控制包 \(udpStats.total) 帧（源模式使能 \(udpStats.enabledSource) 帧），Autonomous+enabled=true 必须为 0（实际 \(udpStats.forbiddenEnabled)）")
     } catch {
         check(false, "#316(udp): 回环模拟器异常 \(error)")
+    }
+}
+
+// MARK: 8e. #367 旧界面模式下的人工使能必须拒绝，看到新模式后重新确认
+
+@MainActor
+private func aiIssue367PendingModeEnableTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let dir = makeShortTempDir("msai-367") else { check(false, "#367 夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    var ipcModel: DSModel?
+    func callWithoutDrainingMainActor(_ ipc: AIIPCClient, method: String, params: AIJSON) -> Bool {
+        if ipcModel?.aiState.paused == true { _ = ipcModel?.resumeAI() }
+        let done = DispatchSemaphore(value: 0)
+        final class FlagBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var ok = false
+            func set(_ value: Bool) { lock.lock(); ok = value; lock.unlock() }
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return ok }
+        }
+        let flag = FlagBox()
+        DispatchQueue.global().async {
+            if (try? ipc.call(method, params: params)) != nil { flag.set(true) }
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + 3.0) == .success else { return false }
+        return flag.get()
+    }
+
+    final class SnapshotProviderBox: @unchecked Sendable {
+        let read: () -> DSClient.Snapshot
+        init(_ read: @escaping () -> DSClient.Snapshot) { self.read = read }
+    }
+
+    final class ConcurrentSnapshotMonitor: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stopFlag = false
+        private var totalReads = 0
+        private var forbiddenEnabledReads = 0
+        private let done = DispatchSemaphore(value: 0)
+
+        func start(provider: SnapshotProviderBox, forbiddenMode: NIMode) {
+            DispatchQueue.global(qos: .userInteractive).async {
+                while true {
+                    self.lock.lock()
+                    let stopped = self.stopFlag
+                    self.lock.unlock()
+                    if stopped { break }
+                    let snap = provider.read()
+                    self.lock.lock()
+                    self.totalReads += 1
+                    if snap.control.enabled && snap.control.mode == forbiddenMode {
+                        self.forbiddenEnabledReads += 1
+                    }
+                    self.lock.unlock()
+                }
+                self.done.signal()
+            }
+        }
+
+        func stop() -> (total: Int, forbiddenEnabled: Int, terminated: Bool) {
+            lock.lock()
+            stopFlag = true
+            lock.unlock()
+            let terminated = done.wait(timeout: .now() + 3.0) == .success
+            lock.lock()
+            defer { lock.unlock() }
+            return (totalReads, forbiddenEnabledReads, terminated)
+        }
+    }
+
+    final class PacketAuditBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var forbiddenMode: NIMode?
+        private var totalPackets = 0
+        private var forbiddenEnabledPackets = 0
+
+        func reset(forbiddenMode: NIMode) {
+            lock.lock()
+            self.forbiddenMode = forbiddenMode
+            totalPackets = 0
+            forbiddenEnabledPackets = 0
+            lock.unlock()
+        }
+
+        func record(_ direction: RecordedDirection, _ data: Data) {
+            guard direction == .controlOut, let packet = NICodec.decodeControl(data) else { return }
+            lock.lock()
+            totalPackets += 1
+            if packet.control.enabled && packet.control.mode == forbiddenMode {
+                forbiddenEnabledPackets += 1
+            }
+            lock.unlock()
+        }
+
+        func stats() -> (total: Int, forbiddenEnabled: Int) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (totalPackets, forbiddenEnabledPackets)
+        }
+    }
+
+    let allPairs: [(NIMode, NIMode)] = [
+        (.teleoperated, .autonomous), (.autonomous, .teleoperated),
+        (.autonomous, .test), (.test, .autonomous),
+        (.test, .teleoperated), (.teleoperated, .test),
+    ]
+    func ipcMode(_ mode: NIMode) -> String {
+        switch mode {
+        case .teleoperated: return "teleop"
+        case .autonomous: return "autonomous"
+        case .test: return "test"
+        @unknown default: return "teleop"
+        }
+    }
+    var simPolicy = AIPolicy.preset(.simOnly)
+    simPolicy.guardrails.requirePerEnableApproval = false
+
+    do {
+        let client = DSClient()
+        let model = makeTestAIModel(dir: dir, client: client)
+        ipcModel = model
+        model.aiLifecycleMonitorOverrideForTest = true
+        model.manualIP = "127.0.0.1"
+        model.protocolKind = .ni
+        model.commState = .connected(host: "127.0.0.1")
+        model.robotTrace.hasRobotCode = true
+        model.setMode(.teleoperated)
+        guard model.applyAIPolicy(simPolicy), model.startAIListening() else {
+            check(false, "#367 启动本机监听")
+            return
+        }
+        defer { _ = model.cutOffAI() }
+
+        var options = AIIPCClient.Options()
+        options.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+        let ipc = AIIPCClient(
+            endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path),
+            options: options
+        )
+        do {
+            try ipc.connect()
+        } catch {
+            check(false, "#367 IPC 连接失败：\(error)")
+            return
+        }
+        defer { ipc.close() }
+
+        for (from, to) in allPairs {
+            model.setMode(from)
+            model.setEnabled(false)
+            let monitor = ConcurrentSnapshotMonitor()
+            monitor.start(provider: SnapshotProviderBox(client.snapshotProvider), forbiddenMode: to)
+
+            check(callWithoutDrainingMainActor(ipc, method: "mode.set", params: ["mode": .string(ipcMode(to))]),
+                  "#367(pending \(from)->\(to)): IPC mode.set 成功")
+            check(model.mode == from && !model.enabled && model.canEnable && !model.aiControlLocked
+                  && model.latestPublishedSnapshotMode == to && !model.latestPublishedSnapshotEnabled,
+                  "#367(pending \(from)->\(to)): 界面仍为 \(from)，快照已是 \(to) 且失能")
+
+            model.setEnabled(true)
+            check(!model.enabled && !model.latestPublishedSnapshotEnabled,
+                  "#367(pending \(from)->\(to)): 首次使能必须被拒绝且控制快照保持失能")
+            check(model.mode == to && model.latestPublishedSnapshotMode == to,
+                  "#367(pending \(from)->\(to)): 拒绝后界面同步到实际模式 \(to)")
+            _ = pumpMainRunLoop(model, timeout: 0.06, until: { false })
+            let rejectedReads = monitor.stop()
+            check(rejectedReads.terminated && rejectedReads.total > 0 && rejectedReads.forbiddenEnabled == 0,
+                  "#367(race \(from)->\(to)): 并发读取 \(rejectedReads.total) 次，未同步模式使能必须为 0（实际 \(rejectedReads.forbiddenEnabled)）")
+
+            model.setEnabled(true)
+            check(model.enabled && model.latestPublishedSnapshotEnabled
+                  && model.mode == to && model.latestPublishedSnapshotMode == to,
+                  "#367(retry \(from)->\(to)): 看到 \(to) 后重新点击才允许使能")
+            model.setEnabled(false)
+
+            model.setMode(from)
+            check(callWithoutDrainingMainActor(ipc, method: "mode.set", params: ["mode": .string(ipcMode(to))]),
+                  "#367(poll \(from)->\(to)): IPC mode.set 成功")
+            model.pollAndPublishSnapshot()
+            check(model.mode == to && model.latestPublishedSnapshotMode == to,
+                  "#367(poll \(from)->\(to)): 50Hz 同步过程中界面已追到 \(to)")
+            model.setEnabled(true)
+            check(model.enabled && model.latestPublishedSnapshotEnabled && model.mode == to,
+                  "#367(poll \(from)->\(to)): 已看到同步模式时首次点击可使能")
+            model.setEnabled(false)
+
+            model.setMode(from)
+            check(callWithoutDrainingMainActor(ipc, method: "mode.set", params: ["mode": .string(ipcMode(to))]),
+                  "#367(synced \(from)->\(to)): IPC mode.set 成功")
+            model.refreshAIState()
+            check(model.mode == to && model.latestPublishedSnapshotMode == to,
+                  "#367(synced \(from)->\(to)): refreshAIState 完成后界面为 \(to)")
+            model.setEnabled(true)
+            check(model.enabled && model.latestPublishedSnapshotEnabled && model.mode == to,
+                  "#367(synced \(from)->\(to)): 同步完成后人工使能保持正常")
+            model.setEnabled(false)
+
+            model.setMode(from)
+            check(callWithoutDrainingMainActor(ipc, method: "mode.set", params: ["mode": .string(ipcMode(to))]),
+                  "#367(reselect \(from)->\(to)): IPC mode.set 成功")
+            model.setMode(from)
+            model.setEnabled(true)
+            check(model.enabled && model.latestPublishedSnapshotEnabled
+                  && model.mode == from && model.latestPublishedSnapshotMode == from,
+                  "#367(reselect \(from)->\(to)): 人工重选 \(from) 后可在该模式使能")
+            _ = pumpMainRunLoop(model, timeout: 0.03, until: { false })
+            check(model.enabled && model.mode == from && model.latestPublishedSnapshotMode == from,
+                  "#367(reselect \(from)->\(to)): 异步通知到达后不翻回 \(to)")
+            model.setEnabled(false)
+        }
+    }
+
+    let robot = AISimRobot()
+    do {
+        try robot.start()
+        defer { robot.stop() }
+        guard let endpoint = robot.endpoint else {
+            check(false, "#367(udp): 仿真端点不可用")
+            return
+        }
+        let client = DSClient()
+        client.updateConfig { config in
+            config.controlPort = endpoint.controlPort
+            config.responsePort = 0
+            config.tcpPort = 0
+        }
+        let packetAudit = PacketAuditBox()
+        client.recordSink = { direction, data in packetAudit.record(direction, data) }
+        let model = makeTestAIModel(dir: dir, client: client, ntPort: endpoint.ntPort)
+        ipcModel = model
+        model.aiLifecycleMonitorOverrideForTest = true
+        model.manualIP = "127.0.0.1"
+        model.protocolKind = .ni
+        model.startClientForAITest()
+        defer {
+            _ = model.cutOffAI()
+            model.setEnabled(false)
+            model.stopClientForAITest()
+        }
+        guard pumpMainRunLoop(model, timeout: 3.0, until: {
+            model.commConnected && model.robotTrace.hasRobotCode
+        }) else {
+            check(false, "#367(udp): 本机仿真机器人建链")
+            return
+        }
+        guard model.applyAIPolicy(simPolicy), model.startAIListening() else {
+            check(false, "#367(udp): 启动本机监听")
+            return
+        }
+
+        var options = AIIPCClient.Options()
+        options.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+        let ipc = AIIPCClient(
+            endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path),
+            options: options
+        )
+        try ipc.connect()
+        defer { ipc.close() }
+
+        for (from, to) in allPairs {
+            model.setEnabled(false)
+            model.setMode(from)
+            _ = pumpMainRunLoop(model, timeout: 1.0, until: {
+                !model.enabled && !model.robotStatus.enabled && !robot.isEnabledNow
+            })
+            packetAudit.reset(forbiddenMode: to)
+            check(callWithoutDrainingMainActor(ipc, method: "mode.set", params: ["mode": .string(ipcMode(to))]),
+                  "#367(udp \(from)->\(to)): IPC mode.set 成功")
+            check(model.mode == from && model.latestPublishedSnapshotMode == to
+                  && !model.latestPublishedSnapshotEnabled,
+                  "#367(udp \(from)->\(to)): 发包前界面与控制快照处于待同步交错")
+
+            model.setEnabled(true)
+            _ = pumpMainRunLoop(model, timeout: 0.08, until: { false })
+            let rejected = packetAudit.stats()
+            check(rejected.total > 0 && rejected.forbiddenEnabled == 0,
+                  "#367(udp \(from)->\(to)): 拒绝期间实发 \(rejected.total) 帧，\(to)+enabled 必须为 0（实际 \(rejected.forbiddenEnabled)）")
+            check(!model.enabled && !robot.isEnabledNow && model.mode == to,
+                  "#367(udp \(from)->\(to)): 拒绝后模型与仿真端保持失能，界面已同步")
+
+            model.setEnabled(true)
+            check(pumpMainRunLoop(model, timeout: 1.0, until: {
+                model.enabled && model.latestPublishedSnapshotEnabled && robot.isEnabledNow
+            }), "#367(udp retry \(from)->\(to)): 重新确认后仿真端进入 \(to) 使能")
+            let intentional = packetAudit.stats()
+            check(intentional.forbiddenEnabled > 0,
+                  "#367(udp retry \(from)->\(to)): 阳性对照实际发出 \(to)+enabled 包")
+            model.setEnabled(false)
+            check(pumpMainRunLoop(model, timeout: 1.0, until: {
+                !model.enabled && !model.robotStatus.enabled && !robot.isEnabledNow
+            }), "#367(udp retry \(from)->\(to)): 清理后仿真端失能")
+        }
+    } catch {
+        check(false, "#367(udp): 回环模拟器异常 \(error)")
     }
 }
 

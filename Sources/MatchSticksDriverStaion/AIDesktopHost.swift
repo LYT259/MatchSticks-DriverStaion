@@ -16,6 +16,13 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         var stopReason: String?
     }
 
+    enum OperatorEnableCommitResult {
+        case committed
+        case modeMismatch
+        case controlOccupied
+        case safetyStopped
+    }
+
     struct ClientEventAck: Sendable {
         fileprivate let tracksClientMirror: Bool
         fileprivate let tracksSafetyStop: Bool
@@ -302,7 +309,10 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             } else {
                 snapshot.control.mode = mirror.mode
             }
-            let desiredEnabled = mirror.enabled && watchdogHealthy && commConnected && !estopEngaged && !remoteEstopReported
+            let modeMatchesMirror = snapshot.control.mode == mirror.mode
+                && (pendingAIModeSync == nil || pendingAIModeSync == mirror.mode)
+            let desiredEnabled = mirror.enabled && modeMatchesMirror && watchdogHealthy && commConnected
+                && !estopEngaged && !remoteEstopReported
             if pendingSafetyStopEvents == 0 && disablesInFlight == 0 && !configChangeInFlight {
                 snapshot.control.enabled = desiredEnabled
             } else if !desiredEnabled {
@@ -358,6 +368,28 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         return replacedPending || modeChanged
     }
 
+    /// 操作员使能的最终提交点。显示模式、待同步 AI 模式、控制占用与安全事件必须在同一把锁内复核，
+    /// 防止操作员依据旧界面点击时在另一个模式使能；拒绝时不等待 MainActor 或控制环队列。
+    func commitOperatorEnableFromMainActor(expectedMode: NIMode) -> OperatorEnableCommitResult {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !ai.engaged && disablesInFlight == 0 && !configChangeInFlight && !timeoutActive else {
+            return .controlOccupied
+        }
+        guard pendingSafetyStopEvents == 0 && commConnected && watchdogHealthy
+                && !estopEngaged && !remoteEstopReported else {
+            snapshot.control.enabled = false
+            return .safetyStopped
+        }
+        let pendingModeMismatch = pendingAIModeSync != nil && pendingAIModeSync != expectedMode
+        guard snapshot.control.mode == expectedMode && !pendingModeMismatch else {
+            snapshot.control.enabled = false
+            return .modeMismatch
+        }
+        snapshot.control.enabled = true
+        return .committed
+    }
+
     /// 50Hz 主线程控制快照发布：同步实体手柄、执行实体手柄优先仲裁，并在 AI 拥有控制时保持单源一致。
     func syncMainActorTick(
         mirror: MirrorState,
@@ -409,7 +441,10 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             } else {
                 snapshot.control.mode = mirror.mode
             }
-            let desiredEnabled = mirror.enabled && watchdogHealthy && commConnected && !estopEngaged && !remoteEstopReported
+            let modeMatchesMirror = snapshot.control.mode == mirror.mode
+                && (pendingAIModeSync == nil || pendingAIModeSync == mirror.mode)
+            let desiredEnabled = mirror.enabled && modeMatchesMirror && watchdogHealthy && commConnected
+                && !estopEngaged && !remoteEstopReported
             if pendingSafetyStopEvents == 0 && disablesInFlight == 0 && !configChangeInFlight {
                 snapshot.control.enabled = desiredEnabled
             } else if !desiredEnabled {
