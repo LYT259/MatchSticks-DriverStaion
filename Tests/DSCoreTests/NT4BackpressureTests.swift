@@ -596,7 +596,7 @@ private final class NT4SlowClientWatchdog: @unchecked Sendable {
 }
 
 /// 客户端 → 服务器的二进制帧（客户端帧必须掩码）
-private func nt4SendMaskedBinary(_ sock: Int32, _ payload: Data) {
+func nt4SendMaskedBinary(_ sock: Int32, _ payload: Data) {
     var frame = Data([0x82, 0x80 | 126])
     frame.append(UInt8(payload.count >> 8)); frame.append(UInt8(payload.count & 0xFF))
     let mask: [UInt8] = [0x55, 0x66, 0x77, 0x88]

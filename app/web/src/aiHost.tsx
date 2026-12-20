@@ -4,6 +4,7 @@ import {
   AI_STALE_ACTIVE_MS,
   AI_STALE_IDLE_MS,
   aiClient,
+  type AIActionKind,
   type AIActionOptions,
   type AIHostError,
   type AIHostStateView,
@@ -36,33 +37,60 @@ export function useAIHost(): AIHostStateView {
   return useContext(AIHostContext);
 }
 
+function resolveActionKind(options?: AIActionOptions): AIActionKind {
+  if (options?.kind === "cutoff" || options?.kind === "pause" || options?.kind === "normal") {
+    return options.kind;
+  }
+  return options?.priority === "stop" ? "cutoff" : "normal";
+}
+
+function isStickyStopError(error: AIHostError | null): boolean {
+  return error?.action === "cutoff" || error?.action === "pause";
+}
+
+export interface AIFrozenFixture {
+  snapshot: AISnapshot | null;
+  stale?: boolean;
+  loadError?: AIHostError | null;
+  actionError?: AIHostError | null;
+  stopping?: boolean;
+}
+
 export function useAIHostController(options: {
   activePage: boolean;
-  frozenFixture?: { snapshot: AISnapshot | null; stale?: boolean; loadError?: AIHostError | null } | null;
+  frozenFixture?: AIFrozenFixture | null;
 }): AIHostStateView {
   const { activePage, frozenFixture } = options;
   const [snapshot, setSnapshot] = useState<AISnapshot | null>(frozenFixture ? frozenFixture.snapshot : null);
   const [loading, setLoading] = useState<boolean>(!frozenFixture);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(frozenFixture?.snapshot ? Date.now() : null);
   const [loadError, setLoadError] = useState<AIHostError | null>(frozenFixture?.loadError ?? null);
-  const [actionError, setActionError] = useState<AIHostError | null>(null);
+  const [actionError, setActionError] = useState<AIHostError | null>(frozenFixture?.actionError ?? null);
   const [consecutiveFailures, setConsecutiveFailures] = useState(0);
   const [busy, setBusy] = useState(false);
-  const [stopping, setStopping] = useState(false);
+  const [stopping, setStopping] = useState(Boolean(frozenFixture?.stopping));
   const [now, setNow] = useState(() => Date.now());
 
   const mountedRef = useRef(true);
   // Monotonic sequence for snapshot freshness ordering.
   const snapshotSeqRef = useRef(0);
   const appliedSeqRef = useRef(0);
-  // Monotonic epoch incremented on every emergency pause/cutoff so older ordinary
-  // requests or background polls can never overwrite a newer stop state.
-  const stopEpochRef = useRef(0);
-  const activeStopCountRef = useRef(0);
-  const normalInFlightRef = useRef(0);
-  // Decoupled sequence for user action errors so background refresh() never swallows failures.
+  // Strict priority epochs: cutoff (highest) > pause > normal > background refresh.
+  // - stopBarrierRef increments on every pause/cutoff to supersede older normal actions & polls.
+  // - cutoffEpochRef increments only on cutoff to supersede older cutoffs and pauses.
+  // - pauseEpochRef increments only on pause to supersede older pauses.
+  const stopBarrierRef = useRef(0);
+  const cutoffEpochRef = useRef(0);
+  const pauseEpochRef = useRef(0);
+  const activeCutoffCountRef = useRef(0);
+  const activePauseCountRef = useRef(0);
+  // Tracks in-flight ordinary actions keyed by actionTicket -> stopBarrier at start.
+  const inFlightNormalMapRef = useRef<Map<number, number>>(new Map());
+  // Decoupled sequence for ordinary action errors so background refresh() never swallows failures.
   const actionSeqRef = useRef(0);
   const lastActionOutcomeSeqRef = useRef(0);
+  // Synchronous mirror of actionError to prevent stale closures from swallowing cutoff/pause failures.
+  const actionErrorRef = useRef<AIHostError | null>(frozenFixture?.actionError ?? null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -71,8 +99,25 @@ export function useAIHostController(options: {
     };
   }, []);
 
+  const updateActionError = useCallback((next: AIHostError | null) => {
+    actionErrorRef.current = next;
+    if (mountedRef.current) {
+      setActionError(next);
+    }
+  }, []);
+
+  const isStopActive = () => activeCutoffCountRef.current > 0 || activePauseCountRef.current > 0;
+
+  const hasActiveNormalInCurrentBarrier = () => {
+    const barrier = stopBarrierRef.current;
+    for (const entryBarrier of inFlightNormalMapRef.current.values()) {
+      if (entryBarrier === barrier) return true;
+    }
+    return false;
+  };
+
   const applySnapshotResult = useCallback((result: AIResult<AISnapshot>): boolean => {
-    if (!mountedRef.current) return false;
+    if (!mountedRef.current || isStopActive()) return false;
     const seq = ++snapshotSeqRef.current;
     if (result.ok) {
       appliedSeqRef.current = Math.max(appliedSeqRef.current, seq);
@@ -83,17 +128,19 @@ export function useAIHostController(options: {
       setLoading(false);
       return true;
     }
-    const actionTicket = ++actionSeqRef.current;
-    lastActionOutcomeSeqRef.current = Math.max(lastActionOutcomeSeqRef.current, actionTicket);
-    setActionError(result.error);
+    if (!isStickyStopError(actionErrorRef.current)) {
+      const actionTicket = ++actionSeqRef.current;
+      lastActionOutcomeSeqRef.current = Math.max(lastActionOutcomeSeqRef.current, actionTicket);
+      updateActionError(result.error);
+    }
     return false;
-  }, []);
+  }, [updateActionError]);
 
   const refresh = useCallback(async () => {
     if (frozenFixture || !mountedRef.current) return;
     // Do not let background polling race with an in-flight pause/cutoff command.
-    if (activeStopCountRef.current > 0) return;
-    const myStopEpoch = stopEpochRef.current;
+    if (isStopActive()) return;
+    const myStopBarrier = stopBarrierRef.current;
     const seq = ++snapshotSeqRef.current;
     let result: AIResult<AISnapshot>;
     try {
@@ -102,7 +149,7 @@ export function useAIHostController(options: {
       result = { ok: false, error: { code: "IPC_ERROR", reason: "invoke_rejected" } };
     }
     if (!mountedRef.current) return;
-    if (myStopEpoch < stopEpochRef.current || activeStopCountRef.current > 0) return;
+    if (myStopBarrier < stopBarrierRef.current || isStopActive()) return;
     if (seq < appliedSeqRef.current) return;
     setLoading(false);
     if (result.ok) {
@@ -124,76 +171,162 @@ export function useAIHostController(options: {
     if (frozenFixture) {
       return { ok: false, error: { code: "UNAVAILABLE", reason: "desktop_unavailable" } };
     }
-    const isStop = actionOptions?.priority === "stop";
+    const kind = resolveActionKind(actionOptions);
+    const isStop = kind !== "normal";
+
+    // Fail-closed guard: block conflicting ordinary control operations while a pause or
+    // emergency cutoff is waiting on the host, and block duplicate rapid normal clicks.
+    if (!isStop) {
+      if (isStopActive()) {
+        return { ok: false, error: { code: "ABORTED_BY_STOP_REQUEST", reason: "stop_in_progress" } };
+      }
+      if (hasActiveNormalInCurrentBarrier()) {
+        return { ok: false, error: { code: "CONFLICT", reason: "action_in_progress" } };
+      }
+    }
+
     const actionTicket = ++actionSeqRef.current;
     const seq = ++snapshotSeqRef.current;
-    let myStopEpoch: number;
+    let myStopBarrier = stopBarrierRef.current;
+    let myCutoffEpoch = cutoffEpochRef.current;
+    let myPauseEpoch = pauseEpochRef.current;
+    let startedDuringCutoff = false;
 
-    if (isStop) {
-      stopEpochRef.current += 1;
-      myStopEpoch = stopEpochRef.current;
-      activeStopCountRef.current += 1;
+    if (kind === "cutoff") {
+      cutoffEpochRef.current += 1;
+      stopBarrierRef.current += 1;
+      myCutoffEpoch = cutoffEpochRef.current;
+      myStopBarrier = stopBarrierRef.current;
+      activeCutoffCountRef.current += 1;
       if (mountedRef.current) {
         setStopping(true);
-        setActionError(null);
+        // Any earlier normal actions are now superseded by this stop barrier.
+        setBusy(false);
+        // Keep an existing cutoff failure visible until this retry succeeds (or replaces it on failure).
+        if (actionErrorRef.current && actionErrorRef.current.action !== "cutoff") {
+          updateActionError(null);
+        }
+      }
+    } else if (kind === "pause") {
+      startedDuringCutoff = activeCutoffCountRef.current > 0;
+      pauseEpochRef.current += 1;
+      stopBarrierRef.current += 1;
+      myPauseEpoch = pauseEpochRef.current;
+      myCutoffEpoch = cutoffEpochRef.current;
+      myStopBarrier = stopBarrierRef.current;
+      activePauseCountRef.current += 1;
+      if (mountedRef.current) {
+        setStopping(true);
+        setBusy(false);
+        // Never clear a sticky cutoff/pause error merely by starting pause.
+        if (actionErrorRef.current && !isStickyStopError(actionErrorRef.current)) {
+          updateActionError(null);
+        }
       }
     } else {
-      myStopEpoch = stopEpochRef.current;
-      normalInFlightRef.current += 1;
+      myStopBarrier = stopBarrierRef.current;
+      inFlightNormalMapRef.current.set(actionTicket, myStopBarrier);
       if (mountedRef.current) {
         setBusy(true);
-        setActionError(null);
+        // Never let starting an ordinary action swallow an unacknowledged cutoff/pause failure.
+        if (actionErrorRef.current && !isStickyStopError(actionErrorRef.current)) {
+          updateActionError(null);
+        }
       }
     }
 
     try {
       let result: AIResult<AISnapshot>;
       try {
-        result = await action();
+        const rawResult = await action();
+        result = rawResult && typeof rawResult === "object" && typeof rawResult.ok === "boolean"
+          ? rawResult
+          : { ok: false, error: { code: "INVALID_RESPONSE", reason: "malformed_host_response" } };
       } catch {
         result = { ok: false, error: { code: "IPC_ERROR", reason: "invoke_rejected" } };
       }
 
       if (!mountedRef.current) return result;
 
-      // Discard stale ordinary or superseded stop responses once a newer stop has been issued.
-      const supersededByNewerStop = myStopEpoch < stopEpochRef.current;
-      if (!supersededByNewerStop) {
-        if (result.ok) {
-          if (isStop || seq >= appliedSeqRef.current) {
-            appliedSeqRef.current = Math.max(appliedSeqRef.current, seq);
-            setSnapshot(result.data);
-            setLastUpdatedAt(Date.now());
-            setLoadError(null);
-            setConsecutiveFailures(0);
-            setLoading(false);
-          }
-          if (actionTicket >= lastActionOutcomeSeqRef.current) {
-            lastActionOutcomeSeqRef.current = actionTicket;
-            setActionError(null);
+      // Determine whether a higher-priority or newer stop has superseded this response.
+      const superseded = kind === "cutoff"
+        ? myCutoffEpoch < cutoffEpochRef.current
+        : kind === "pause"
+          ? startedDuringCutoff ||
+            myCutoffEpoch < cutoffEpochRef.current ||
+            activeCutoffCountRef.current > 0 ||
+            myPauseEpoch < pauseEpochRef.current
+          : myStopBarrier < stopBarrierRef.current || isStopActive();
+
+      if (superseded) {
+        return { ok: false, error: { code: "ABORTED_BY_STOP_REQUEST", reason: "superseded_by_stop" } };
+      }
+
+      if (result.ok) {
+        if (isStop || seq >= appliedSeqRef.current) {
+          appliedSeqRef.current = Math.max(appliedSeqRef.current, seq);
+          setSnapshot(result.data);
+          setLastUpdatedAt(Date.now());
+          setLoadError(null);
+          setConsecutiveFailures(0);
+          setLoading(false);
+        }
+        if (kind === "cutoff") {
+          lastActionOutcomeSeqRef.current = Math.max(lastActionOutcomeSeqRef.current, actionTicket);
+          updateActionError(null);
+        } else if (kind === "pause") {
+          lastActionOutcomeSeqRef.current = Math.max(lastActionOutcomeSeqRef.current, actionTicket);
+          // A pause success resolves prior pause/normal errors but never swallows an unacknowledged cutoff failure.
+          if (actionErrorRef.current?.action !== "cutoff") {
+            updateActionError(null);
           }
         } else if (actionTicket >= lastActionOutcomeSeqRef.current) {
           lastActionOutcomeSeqRef.current = actionTicket;
-          setActionError(result.error);
+          // An ordinary action succeeding must never swallow an unacknowledged cutoff or pause failure.
+          if (!isStickyStopError(actionErrorRef.current)) {
+            updateActionError(null);
+          }
         }
+        return result;
       }
-      return result;
+
+      const enrichedError: AIHostError = isStop ? { ...result.error, action: kind } : result.error;
+      if (kind === "cutoff") {
+        lastActionOutcomeSeqRef.current = Math.max(lastActionOutcomeSeqRef.current, actionTicket);
+        updateActionError(enrichedError);
+      } else if (kind === "pause") {
+        if (actionErrorRef.current?.action !== "cutoff") {
+          lastActionOutcomeSeqRef.current = Math.max(lastActionOutcomeSeqRef.current, actionTicket);
+          updateActionError(enrichedError);
+        }
+      } else if (actionTicket >= lastActionOutcomeSeqRef.current && !isStickyStopError(actionErrorRef.current)) {
+        lastActionOutcomeSeqRef.current = actionTicket;
+        updateActionError(enrichedError);
+      }
+      return { ok: false, error: enrichedError };
     } finally {
-      if (isStop) {
-        activeStopCountRef.current = Math.max(0, activeStopCountRef.current - 1);
+      if (kind === "cutoff") {
+        activeCutoffCountRef.current = Math.max(0, activeCutoffCountRef.current - 1);
         if (mountedRef.current) {
-          setStopping(activeStopCountRef.current > 0);
+          setStopping(isStopActive());
+        }
+      } else if (kind === "pause") {
+        activePauseCountRef.current = Math.max(0, activePauseCountRef.current - 1);
+        if (mountedRef.current) {
+          setStopping(isStopActive());
         }
       } else {
-        normalInFlightRef.current = Math.max(0, normalInFlightRef.current - 1);
+        inFlightNormalMapRef.current.delete(actionTicket);
         if (mountedRef.current) {
-          setBusy(normalInFlightRef.current > 0);
+          setBusy(hasActiveNormalInCurrentBarrier());
         }
       }
     }
-  }, [frozenFixture]);
+  }, [frozenFixture, updateActionError]);
 
-  const clearActionError = useCallback(() => setActionError(null), []);
+  const clearActionError = useCallback(() => {
+    updateActionError(null);
+  }, [updateActionError]);
 
   const isBusyActivity = Boolean(
     snapshot && (snapshot.listening || snapshot.pending.length > 0 || snapshot.owner !== null || snapshot.lease.activeLease),
@@ -224,9 +357,9 @@ export function useAIHostController(options: {
       staleSeconds: frozenFixture.stale ? 12 : 0,
       lastUpdatedAt: frozenFixture.snapshot ? now : null,
       loadError: frozenFixture.loadError ?? null,
-      actionError: null,
+      actionError: frozenFixture.actionError ?? null,
       busy: false,
-      stopping: false,
+      stopping: Boolean(frozenFixture.stopping),
       refresh: noopAsync,
       applySnapshotResult: () => false,
       runSnapshotAction: noopAction,

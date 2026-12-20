@@ -347,8 +347,9 @@ public enum NICodec {
             set { ramFreeBytes = newValue }
         }
         public var can = CANMetrics()
-        /// NI 协议无此概念（恒 true）；MRC 应答 bit0（连续 5 包缺失 → DS 显示 Watchdog Not Fed）
+        /// 已识别标签；CAN 仅在完整样本可发布时置位。
         public var presentTags: Set<UInt8> = []
+        /// NI 协议无此概念（恒 true）；MRC 应答 bit0（连续 5 包缺失 → DS 显示 Watchdog Not Fed）
         public var watchdogFed = true
     }
 
@@ -369,7 +370,9 @@ public enum NICodec {
         while !r.isExhausted {
             guard let size = r.u8(), let id = r.u8(), size >= 1 else { return nil }
             guard let payload = r.bytes(Int(size) - 1) else { return nil }
-            p.presentTags.insert(id)
+            if id != 0x0E {
+                p.presentTags.insert(id)
+            }
             var tr = ByteReader(payload)
             switch id {
             case 0x01: // Joystick Output（可多个 7 字节记录拼接）
@@ -397,12 +400,19 @@ public enum NICodec {
             case 0x06: // RAM：Block u32 + Free Space u32（roboRIO 1.0/2.0 实物布局）
                 p.ramBlock = tr.u32be() ?? 0
                 p.ramFreeBytes = tr.u32be() ?? 0
-            case 0x0E: // CAN 指标
-                p.can.utilizationPercent = tr.f32be() ?? 0
-                p.can.busOffCount = tr.u32be() ?? 0
-                p.can.txFullCount = tr.u32be() ?? 0
-                p.can.rxErrorCount = tr.u8() ?? 0
-                p.can.txErrorCount = tr.u8() ?? 0
+            case 0x0E: // CAN：仅完整 14 字节样本可发布，残缺重复标签不覆盖已有完整样本
+                if payload.count == 14,
+                   let utilization = tr.f32be(), let busOff = tr.u32be(), let txFull = tr.u32be(),
+                   let rxError = tr.u8(), let txError = tr.u8() {
+                    var can = CANMetrics()
+                    can.utilizationPercent = utilization
+                    can.busOffCount = busOff
+                    can.txFullCount = txFull
+                    can.rxErrorCount = rxError
+                    can.txErrorCount = txError
+                    p.can = can
+                    p.presentTags.insert(id)
+                }
             default: break // 0x08 PDP log、0x09 未知：跳过
             }
         }

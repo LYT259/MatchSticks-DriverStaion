@@ -63,7 +63,8 @@ function roomNavIndicator(room?: RoomStatus): "active" | "warning" | "live" | un
 
 export function Sidebar({ current, onSelect, team, iconStyle, systemDark, room, ai }: {
   current: Page; onSelect: (p: Page) => void; team: number; iconStyle?: IconStyle; systemDark?: boolean; room?: RoomStatus;
-  ai?: Pick<AIHostStateView, "snapshot" | "stale" | "loadError">;
+  ai?: Pick<AIHostStateView, "snapshot" | "stale" | "loadError"> &
+    Partial<Pick<AIHostStateView, "actionError" | "stopping">>;
 }) {
   const by = (id: Page) => PAGES.find((p) => p.id === id)!;
   return (
