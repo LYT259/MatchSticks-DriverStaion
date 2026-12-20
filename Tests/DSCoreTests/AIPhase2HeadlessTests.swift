@@ -1697,6 +1697,8 @@ func aiP2RunStepLifecycleTests() {
         let final = aiP2LifecycleFinal(stream, timeout: 1)
         stream.abort()
         robot.clearRemoteEstop()
+        check(aiP2Wait { host.statusSnapshot()["robot"]["estopReported"].boolValue == false },
+              "the cleared e-stop is reported before the next run")
         check(final?["status"].stringValue == "aborted" && final?["code"].stringValue == "BLOCKED_BY_SAFETY_GATE"
               && final?["reason"].stringValue == "robot_reports_estop" && robot.enabledPacketCount == before,
               "an e-stop cancels the settling run at once without enabling (\(String(describing: final)))")
