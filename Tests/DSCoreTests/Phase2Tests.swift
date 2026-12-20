@@ -1614,6 +1614,7 @@ func runAllPhase2Tests() {
     runTest("nt4DescriptorOwnership", nt4DescriptorOwnershipTests)
     runTest("nt4StopReleasesListener", nt4StopReleasesListenerTests)
     runTest("nt4CloseOnceRelease", nt4CloseOnceReleaseTests)
+    runTest("nt4ListenerRestartIsolation", nt4ListenerRestartIsolationTests)
     runTest("nt4SlowClientNeverBlocksCaller", nt4SlowClientNeverBlocksCallerTests)
     runTest("nt4DefaultClientCap", nt4DefaultClientCapTests)
     runTest("nt4ConcurrentWritersSerialize", nt4ConcurrentWritersSerializeTests)
