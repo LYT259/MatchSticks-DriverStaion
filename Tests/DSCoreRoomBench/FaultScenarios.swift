@@ -60,6 +60,10 @@ extension BenchRun {
                       self.check("2P-1.8", "Auto 段撤去全局停机监听：A 当帧失能并作废本局（globalStopLost），H 与 B 不受影响",
                                  aborted && self.isEnabled(self.host) && self.isEnabled(self.memberB), "reason=\(self.runReason(self.memberA))")
                       _ = self.memberA.call(["cmd": "globalStop", "state": "ready"])
+                  }, beforeStartCommand: {
+                      // 负对照：在下一局（就是这一局）开赛命令之前，往上一段零使能窗口原先漏检的那一段里塞一个使能包（正常联测里什么也不做）。
+                      // 上一段是 race-teleop 里 A 自过渡段失能之后到它再一次被武装之前；原先窗口提前 50 ms 收尾，这个包查不到（#373）
+                      self.negativeControl("gate-loss-auto", "A", at: .beforeStartCommand)
                   }), completesNaturally: false)
         expectNeverEnabled("gate-loss-auto", "A", item: "2P-1.8", what: "Auto 段门禁失效的 A 自失能之后", after: .firstDisable)
     }
@@ -294,8 +298,12 @@ extension BenchRun {
                          }
                          let role = benchText(handle.status(), "room.role") ?? "nil"
                          self.check("2P-1.12", "房主正常退出：\(identifier) \(participating ? "当帧失能并中止本机局次（roomClosed），" : "没参赛、当帧保持失能，")离开房间（role = \(role)）",
-                                    stopped && role == "none", "enabled=\(self.isEnabled(handle)) reason=\(self.runReason(handle)) role=\(role)")
-                     }
+                                   stopped && role == "none", "enabled=\(self.isEnabled(handle)) reason=\(self.runReason(handle)) role=\(role)")
+                    }
+                 }, beforeStartCommand: {
+                     // 负对照：房主异常退出 30 秒之后、这一局开赛命令之前，往 B 的记录里追加一个使能包（正常联测里什么也不做）。
+                     // 上一段是 B 在房主异常退出之后到它再一次被武装之前；原先 30 秒的兜底抢在武装前面，这个包查不到
+                     self.negativeControl("host-quit", "B", at: .beforeStartCommand)
                  }))
         if let index = rounds.lastIndex(where: { $0.label == "host-quit" }) {
             rounds[index].endedAt = benchNowNS()

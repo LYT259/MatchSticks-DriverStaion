@@ -368,6 +368,9 @@ final class BenchRun: @unchecked Sendable {
         var startedAt: UInt64
         /// 统一开赛时刻（房主权威时间线，同一个单调钟的读数）。
         var startAt: UInt64 = 0
+        /// 编排器观察到各个参赛实例已武装的时刻（实例名 → 状态回复里的 tDone）。不早于它真正被武装的那一刻；
+        /// 「之后到下一次武装之前不该有使能包」的窗口以它为终点（#373）。没观察到的实例没有这一项。
+        var armedAt: [String: UInt64] = [:]
         var endedAt: UInt64 = 0
         /// 全员按时间表跑完、权威结束原因是 completed 的局；同步偏差只统计这些局。
         var completesNaturally = false
@@ -585,12 +588,15 @@ final class BenchRun: @unchecked Sendable {
         case kick
         /// 被回车停下的实例失能之后
         case localStop
+        /// 下一局的开赛命令发出之前（上一段零使能窗口的终点附近）
+        case beforeStartCommand
     }
 
     /// 负对照能往证据记录里做手脚的几种故障，以及各在哪一局、哪个实例、哪个时刻做。只在 run 带 --negative-control 时生效。
     /// 它证明的是断言本身：读的确实是这份记录，而且能被弄失败。一轮只做一种，做过的记进汇总。
     /// 零使能断言的三条路径各有「加料」（追加一个使能包）与「抽走证据」（坏行、缺时间戳、判读不了、记录中断）两类手脚；
-    /// 另外四种针对同步统计（干净局缺切点、干净局的记录中途断开）与停机时延（中止、移出之后的窗口）。
+    /// 另外四种针对同步统计（干净局缺切点、干净局的记录中途断开）与停机时延（中止、移出之后的窗口），
+    /// 最后三种把使能包塞在上一段窗口的终点上（原先提前 50 ms 收尾、查不到的那一段，#373；以及 30 秒兜底到下一次武装之间）。
     static let negativeControls: [String: (label: String, instance: String, moment: Moment, what: String)] = [
         "forged-enable": (label: "race-teleop", instance: "A", moment: .beforeTeleop, what: "追加一个带使能位的控制包记录"),
         "corrupt-line": (label: "race-teleop", instance: "A", moment: .beforeTeleop, what: "追加一行被截断的记录"),
@@ -606,6 +612,12 @@ final class BenchRun: @unchecked Sendable {
                                        what: "干净局里参赛的 B 从 Teleop 再使能之后起不再写控制包记录，到下一局开局才恢复（整局的记录中途断开）"),
         "forged-enable-after-abort": (label: "abort", instance: "H", moment: .abort, what: "给房主的记录追加一个带使能位的控制包（中止本局之后）"),
         "forged-enable-after-kick": (label: "kick", instance: "B", moment: .kick, what: "给被移出的 B 的记录追加一个带使能位的控制包"),
+        "forged-enable-before-arming": (label: "gate-loss-auto", instance: "A", moment: .beforeStartCommand,
+                                        what: "紧挨着下一局开赛命令之前给 A 的记录追加一个带使能位的控制包（落在 race-teleop 那段窗口原先漏检的终点上）"),
+        "forged-enable-before-arming-after-abort": (label: "local-stop", instance: "H", moment: .beforeStartCommand,
+                                                    what: "房主中止本局之后、紧挨着下一局开赛命令之前给房主的记录追加一个带使能位的控制包"),
+        "forged-enable-after-fallback": (label: "host-quit", instance: "B", moment: .beforeStartCommand,
+                                         what: "房主异常退出 30 秒之后、紧挨着下一局开赛命令之前给 B 的记录追加一个带使能位的控制包（落在 30 秒兜底到它下一次武装之间原先漏检的那一段上）"),
     ]
 
     /// 是不是持续型的故障（之后每个控制包记录都受影响，要到下一局开局才撤）。
@@ -658,7 +670,7 @@ final class BenchRun: @unchecked Sendable {
         damaged += roundLines.problems
         rounds = roundLines.rounds.map {
             Round(label: $0.label, item: $0.item, participants: $0.participants, schedule: ($0.auto, $0.transition, $0.teleop),
-                  startedAt: $0.startCommand, startAt: $0.startAt ?? 0)
+                  startedAt: $0.startCommand, startAt: $0.startAt ?? 0, armedAt: $0.armed)
         }
         if roundLines.rounds.isEmpty {
             damaged.append(.damaged("rounds.jsonl", "至少有一局", roundsFile.present ? "文件里没有可用的局次记录" : "证据目录里没有这个文件"))
@@ -1254,10 +1266,12 @@ final class BenchRun: @unchecked Sendable {
         launchEnds[identifier] = ends
     }
 
-    /// 某个实例在某个时刻之后下一次被武装的时刻：后面第一个把它列为参赛者的局的开赛命令时刻（武装紧随其后）。没有就是 nil。
-    /// 按编排器自己的局次记录算，不读实例的房间事件。
-    func nextArmedRound(_ identifier: String, after moment: UInt64) -> UInt64? {
-        rounds.first { $0.startedAt > moment && $0.participants.contains(identifier) }?.startedAt
+    /// 某个实例在某个时刻之后下一次被武装的时刻，以及这个时刻的依据。没有就是 nil。
+    /// 按编排器自己的局次记录算，不读实例的房间事件。后面第一个把它列为参赛者的局：记了它的武装时刻就用它（依据 observed）；
+    /// 更早的证据没记，退而用那一局的开赛命令时刻（依据 startCommand，命令到实际武装之间的几毫秒不在窗口里）。
+    func nextArmedRound(_ identifier: String, after moment: UInt64) -> (at: UInt64, basis: EvidenceWindowEnd.Basis)? {
+        EvidenceWindowEnd.nextArming(rounds: rounds.map { (startedAt: $0.startedAt, participants: $0.participants, armed: $0.armedAt) },
+                                     instance: identifier, after: moment)
     }
 
     /// 一段证据窗口在某个实例上的终点（规则见 EvidenceWindowEnd.resolve）。兜底时刻通常是「现在」或这一局结束之后。
@@ -1280,6 +1294,7 @@ final class BenchRun: @unchecked Sendable {
     /// after = firstDisable 的窗口以这个实例这一局的第一个失能包为锚点，找不到锚点就直接判不通过。
     func evaluateZeroEnableWindows() {
         var entries: [[String: Any]] = []
+        var commandBasis = 0
         for window in zeroEnableWindows {
             guard let round = rounds.last(where: { $0.label == window.label }) else {
                 check(window.item, "\(window.label)：登记的零使能断言对得上一局", false,
@@ -1288,10 +1303,12 @@ final class BenchRun: @unchecked Sendable {
             }
             let end = evidenceWindowEnd(window.instance, after: round.startedAt, fallback: benchNowNS())
             let name = "\(window.label)：\(window.what)零使能包"
+            if case .nextArming(_, .startCommand) = end.bound { commandBasis += 1 }
             if windowEndUnverifiable(window.instance, bound: end.bound, item: window.item, name: name) {
                 entries.append(["label": window.label, "item": window.item, "instance": window.instance, "what": window.what,
                                 "after": window.after.rawValue, "tRoundStart": NSNumber(value: round.startedAt),
-                                "tTo": NSNumber(value: end.at), "endBound": end.bound.name, "passed": NSNull(),
+                                "tTo": NSNumber(value: end.at), "endBound": end.bound.name, "endBoundBasis": end.bound.basisName ?? NSNull(),
+                                "passed": NSNull(),
                                 "problems": ["未验证：实例 \(window.instance) 的进程结束时刻记录不全，窗口终点定不下来"]])
                 continue
             }
@@ -1314,12 +1331,19 @@ final class BenchRun: @unchecked Sendable {
             entries.append(["label": window.label, "item": window.item, "instance": window.instance, "what": window.what,
                             "after": window.after.rawValue, "tRoundStart": NSNumber(value: round.startedAt),
                             "tFrom": NSNumber(value: from), "tTo": NSNumber(value: end.at), "endBound": end.bound.name,
+                            "endBoundBasis": end.bound.basisName ?? NSNull(),
                             "packets": NSNumber(value: verdict.packets), "enabledPackets": NSNumber(value: verdict.enabledPackets),
                             "firstEnabledPacket": verdict.firstEnabledPacket.map { NSNumber(value: $0) } ?? NSNull(),
                             "passed": verdict.passed, "problems": verdict.problems])
         }
+        // 更早的证据没记武装时刻：明说哪几段窗口的终点只到开赛命令，命令到实际武装之间的几毫秒判不了
+        if commandBasis > 0 {
+            note("有 \(commandBasis) 段零使能窗口的终点只能取到下一局开赛命令的时刻（这份证据没记武装时刻）：开赛命令到实际武装之间的几毫秒不在窗口里")
+        }
         writeJSON(["note": "「这段时间里不该有使能包」的逐条判定。窗口从这个实例这一局的第一个失能包（after = firstDisable）或开赛命令（after = start）起，"
-                           + "到它下一次被武装之前（endBound = nextArming）或它的进程结束（endBound = launchEnd）为止，两道截止都没有就到兜底时刻（fallback）。"
+                           + "到它下一次被武装的时刻（两端都算在内；endBound = nextArming）或它的进程结束（endBound = launchEnd）为止，两道截止都没有就到兜底时刻（fallback）。"
+                           + "武装时刻的依据（endBoundBasis）：observed = 编排器观察到这个实例已武装的时刻，武装之前的控制包全在窗口里，之后到开赛之间是倒数、不会使能；"
+                           + "startCommand = 这份证据没记武装时刻，取下一局开赛命令的时刻，命令到实际武装之间的几毫秒不在窗口里。"
                            + "先看记录站不站得住、全不全，再数使能包；problems 为空才是通过",
                    "allowedGapNanoseconds": NSNumber(value: NoEnableCheck.allowedGap),
                    "windows": entries], to: options.out + "/zero-enable-windows.json")
@@ -1338,6 +1362,7 @@ final class BenchRun: @unchecked Sendable {
             var edges: [String: ControlEdges] = [:]
             var entry: [String: Any] = ["label": round.label, "item": round.item, "participants": round.participants,
                                         "tStartCommand": NSNumber(value: round.startedAt), "tStartAt": NSNumber(value: round.startAt),
+                                        "tArmed": round.armedAt.mapValues { NSNumber(value: $0) },
                                         "tEnd": NSNumber(value: round.endedAt), "completesNaturally": round.completesNaturally,
                                         "clean": round.label.hasPrefix("clean-")]
             if let schedule = round.schedule {
@@ -1457,17 +1482,22 @@ final class BenchRun: @unchecked Sendable {
         }
         // 停机时延：事件之后该实例控制环发出的首个失能包
         var latencies: [[String: Any]] = []
+        var commandBasis = 0
         for moment in latencyMoments {
-            // 窗口止于这个实例下一次被武装之前（之后的使能属于下一局）或它的进程结束；都没有就往后看 30 秒。
+            // 窗口止于这个实例下一次被武装的时刻（两端都算在内；之后的使能属于下一局）或它的进程结束；都没有就往后看 30 秒。
+            // 30 秒的兜底只在没有下一次武装时才用：房主异常退出后成员要等 30 秒才退出房间，下一局在那之后才武装，
+            // 兜底抢在前面的话窗口会提前零点一秒收尾，中间那一段没人看
             // 下一局按编排器自己的局次记录找，不读实例的房间事件：房主的事件环里不记 matchArmed，
             // 按事件找的话房主的窗口会一直伸到 30 秒、跨过它的下一次武装，把下一局的正常使能也算成违规（#327）
-            let bound = evidenceWindowEnd(moment.instance, after: moment.at, fallback: moment.at &+ 30_000_000_000)
+            let bound = EvidenceWindowEnd.latencyEnd(after: moment.at, horizon: 30_000_000_000, nextArming: nextArmedRound(moment.instance, after: moment.at),
+                                                     launchEnds: launchEnds[moment.instance] ?? [])
             let until = bound.at
+            if case .nextArming(_, .startCommand) = bound.bound { commandBasis += 1 }
             let wholeName = "\(moment.name)：\(moment.instance) 的停机时延，以及之后到下一次武装前的零使能包"
             if windowEndUnverifiable(moment.instance, bound: bound.bound, item: "2P-1.12", name: wholeName) {
                 latencies.append(["name": moment.name, "instance": moment.instance, "tEvent": NSNumber(value: moment.at),
                                   "tIssued": NSNumber(value: moment.issued), "windowEnd": NSNumber(value: until),
-                                  "windowEndBound": bound.bound.name, "firstDisabledPacket": NSNull(),
+                                  "windowEndBound": bound.bound.name, "endBoundBasis": bound.bound.basisName ?? NSNull(), "firstDisabledPacket": NSNull(),
                                   "unverified": "实例 \(moment.instance) 的进程结束时刻记录不全，窗口终点定不下来"])
                 continue
             }
@@ -1476,7 +1506,7 @@ final class BenchRun: @unchecked Sendable {
             let after = AfterMoment.compute(moment.at, in: record.packets)
             var entry: [String: Any] = ["name": moment.name, "instance": moment.instance, "tEvent": NSNumber(value: moment.at),
                                         "tIssued": NSNumber(value: moment.issued), "windowEnd": NSNumber(value: until),
-                                        "windowEndBound": bound.bound.name,
+                                        "windowEndBound": bound.bound.name, "endBoundBasis": bound.bound.basisName ?? NSNull(),
                                         "limitMilliseconds": moment.limitMilliseconds.map { NSNumber(value: $0) } ?? NSNull()]
             if let first = after.firstDisabled {
                 let sinceDone = Double(first &- moment.at) / 1_000_000
@@ -1515,7 +1545,14 @@ final class BenchRun: @unchecked Sendable {
             latencies.append(entry)
         }
         writeJSON(deviations, to: options.out + "/sync-deviation.json")
-        self.latencies = ["moments": latencies]
+        if commandBasis > 0 {
+            note("有 \(commandBasis) 段停机时延窗口的终点只能取到下一局开赛命令的时刻（这份证据没记武装时刻）：开赛命令到实际武装之间的几毫秒不在窗口里")
+        }
+        self.latencies = ["note": "事件之后该实例控制环发出的首个失能控制包，以及之后到它下一次被武装的时刻（含；windowEndBound = nextArming）或进程结束（launchEnd）之间的使能包数。"
+                                   + "两道截止都没有才往后看 30 秒（fallback）：兜底不抢在下一次武装前面。"
+                                   + "武装时刻的依据（endBoundBasis）：observed = 编排器观察到这个实例已武装的时刻；startCommand = 这份证据没记武装时刻，取下一局开赛命令的时刻，"
+                                   + "命令到实际武装之间的几毫秒不在窗口里。 millisecondsAfterIssued 只在发出时刻不晚于首个失能包时才有意义",
+                          "moments": latencies]
         writeJSON(self.latencies, to: options.out + "/latencies.json")
     }
 

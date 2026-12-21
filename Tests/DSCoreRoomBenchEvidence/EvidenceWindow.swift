@@ -2,16 +2,26 @@
 //
 // 「某个时刻之后不该再有使能包」这类窗口不能无限往后延：实例会被重新武装，下一局的使能是正当的；
 // 进程被结束之后记录也不再增长。终点取两道截止里早的那一个，都没有（或都晚于兜底时刻）才用到调用方给的兜底时刻。
+//
+// 终点落在武装时刻本身上，窗口 [起, 终] 两端都算在内（#373：原先提前 50 ms 收尾，紧挨着下一次武装的那几十毫秒成了盲区）。
+// 这样是安全的：实例被武装之前不可能有正当的使能包；武装之后到统一开赛之间是倒数，期间也不使能。
+// 所以终点之前不会有下一局的正当使能。终点之后到开赛之间的使能不属于这一段窗口，离线目前也没有断言盖住它（#394）。
 
 public enum EvidenceWindowEnd {
-    /// 窗口终点落在这个实例下一次被武装之前多少纳秒。武装紧随开赛命令，留出这点余量。
-    public static let armingMargin: UInt64 = 50_000_000
+    /// 下一次武装的时刻是怎么定下来的。
+    public enum Basis: Equatable, Sendable {
+        /// 编排器观察到这个实例已武装的时刻（rounds.jsonl 的 tArmed）：不早于它真正被武装的那一刻。
+        /// 武装之前的控制包全在窗口里。
+        case observed
+        /// 更早的证据没记武装时刻，退而取它参加的下一局的开赛命令时刻。命令到实际武装之间的几毫秒不在窗口里。
+        case startCommand
+    }
 
     public enum Bound: Equatable, Sendable {
         /// 两道截止都没有，或都晚于兜底时刻：到兜底时刻为止（通常是「现在」或这一局结束之后）。
         case fallback
-        /// 这个实例下一次被武装之前（值是下一次武装的时刻）。
-        case nextArming(UInt64)
+        /// 到这个实例下一次被武装的时刻为止（含）：值是下一次武装的时刻，依据见 Basis。
+        case nextArming(at: UInt64, basis: Basis)
         /// 这个实例的进程结束（值是编排器发出退出命令或 kill 的时刻）。
         case launchEnd(UInt64)
 
@@ -23,24 +33,57 @@ public enum EvidenceWindowEnd {
             case .launchEnd: return "launchEnd"
             }
         }
+
+        /// 终点依据的名字：止于下一次武装时是 observed 或 startCommand，别的为 nil。
+        public var basisName: String? {
+            switch self {
+            case .nextArming(_, let basis):
+                switch basis {
+                case .observed: return "observed"
+                case .startCommand: return "startCommand"
+                }
+            default: return nil
+            }
+        }
     }
 
-    /// 终点不晚于三者里最早的：兜底时刻 `fallback`；`nextArming` 之前 50 ms；`launchEnds` 里第一个晚于 `moment` 的进程结束时刻。
+    /// 终点不晚于三者里最早的：兜底时刻 `fallback`；这个实例下一次被武装的时刻 `nextArming`（含）；`launchEnds` 里第一个晚于 `moment` 的进程结束时刻。
     /// `nextArming` 不晚于 `moment` 的不算（那是已经过去的武装）。
-    public static func resolve(after moment: UInt64, fallback: UInt64, nextArming: UInt64?, launchEnds: [UInt64?]) -> (at: UInt64, bound: Bound) {
+    public static func resolve(after moment: UInt64, fallback: UInt64, nextArming: (at: UInt64, basis: Basis)?, launchEnds: [UInt64?]) -> (at: UInt64, bound: Bound) {
         var best = fallback
         var bound = Bound.fallback
-        if let arming = nextArming, arming > moment {
-            let limit = arming > armingMargin ? arming - armingMargin : 0
-            if limit < best {
-                best = limit
-                bound = .nextArming(arming)
-            }
+        if let arming = nextArming, arming.at > moment, arming.at < best {
+            best = arming.at
+            bound = .nextArming(at: arming.at, basis: arming.basis)
         }
         if let ended = launchEnds.compactMap({ $0 }).first(where: { $0 > moment }), ended < best {
             best = ended
             bound = .launchEnd(ended)
         }
         return (best, bound)
+    }
+
+    /// 停机时延窗口（latencies.json）的终点：止于这个实例下一次被武装的时刻或它的进程结束；两道截止都没有，才往后看 `horizon` 这么久。
+    /// 兜底不能抢在下一次武装前面：房主异常退出后成员要等房间丢失上限 30 秒才退出房间，下一局在那之后才武装。
+    /// 兜底也取 30 秒的话，窗口会提前零点一秒收尾，兜底到下一次武装之间没人看——和 #373 提前 50 ms 收尾是同一类盲区。
+    public static func latencyEnd(after moment: UInt64, horizon: UInt64, nextArming: (at: UInt64, basis: Basis)?,
+                                  launchEnds: [UInt64?]) -> (at: UInt64, bound: Bound) {
+        let next = nextArming.flatMap { $0.at > moment ? $0 : nil }
+        return resolve(after: moment, fallback: next == nil ? moment &+ horizon : UInt64.max, nextArming: next, launchEnds: launchEnds)
+    }
+
+    /// 一局里与「下一次武装」有关的三样：开赛命令的时刻、参赛实例、观察到的各参赛实例已武装的时刻。
+    public typealias RoundArming = (startedAt: UInt64, participants: [String], armed: [String: UInt64])
+
+    /// 这个实例在 `moment` 之后下一次被武装的时刻与依据：按局的先后，找后面第一个把它列为参赛者的局。
+    /// 那一局记了它的武装时刻就用它（observed）；更早的证据没记，退而用那一局的开赛命令时刻（startCommand）。没有这样的局就是 nil。
+    /// 只看编排器自己的局次记录，不看实例的房间事件：房主的事件环里不记 matchArmed，按事件找房主的窗口会跨过它真正的下一次武装（#327）。
+    public static func nextArming(rounds: [RoundArming], instance: String, after moment: UInt64) -> (at: UInt64, basis: Basis)? {
+        for round in rounds where round.startedAt > moment && round.participants.contains(instance) {
+            // 武装发生在开赛命令之后；不晚于它的读数不是观察到的武装时刻（读取时就不采信，这里再兜一层）
+            if let observed = round.armed[instance], observed > round.startedAt { return (observed, .observed) }
+            return (round.startedAt, .startCommand)
+        }
+        return nil
     }
 }

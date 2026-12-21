@@ -617,33 +617,102 @@ func roomBenchZeroEnableCountFromTests() {
           "起算点之后使能包是 0 个，但记录在起算点之后就断了：不通过（\(truncated.problems)）")
 }
 
+// MARK: 证据窗口的终点（#373）
+
 func roomBenchEvidenceWindowEndTests() {
     let moment = roomBenchStart + 10 * roomBenchSecond
     let fallback = moment + 400 * roomBenchSecond
     let arming = moment + 100 * roomBenchSecond
-    let margin: UInt64 = 50_000_000
-    check(EvidenceWindowEnd.resolve(after: moment, fallback: fallback, nextArming: nil, launchEnds: []) == (fallback, .fallback),
-          "没有下一局、进程也没结束：窗口到兜底时刻为止")
-    check(EvidenceWindowEnd.resolve(after: moment, fallback: fallback, nextArming: arming, launchEnds: [nil]) == (arming - margin, .nextArming(arming)),
-          "实例 100 秒后要被武装：窗口在它之前 50 ms 为止")
-    check(EvidenceWindowEnd.resolve(after: moment, fallback: fallback, nextArming: arming, launchEnds: [moment + 30 * roomBenchSecond])
-              == (moment + 30 * roomBenchSecond, .launchEnd(moment + 30 * roomBenchSecond)),
+    let observed: (at: UInt64, basis: EvidenceWindowEnd.Basis)? = (arming, .observed)
+    func resolve(_ next: (at: UInt64, basis: EvidenceWindowEnd.Basis)?, _ launchEnds: [UInt64?], fallback to: UInt64 = fallback) -> (at: UInt64, bound: EvidenceWindowEnd.Bound) {
+        EvidenceWindowEnd.resolve(after: moment, fallback: to, nextArming: next, launchEnds: launchEnds)
+    }
+    check(resolve(nil, []) == (fallback, .fallback), "没有下一局、进程也没结束：窗口到兜底时刻为止")
+    check(resolve(observed, [nil]) == (arming, .nextArming(at: arming, basis: .observed)),
+          "实例 100 秒后被武装：窗口到它被武装那一刻为止（两端都算在内），不再提前 50 ms 收尾")
+    check(resolve((arming, .startCommand), []) == (arming, .nextArming(at: arming, basis: .startCommand)),
+          "武装时刻只能取到开赛命令时终点相同，依据记成 startCommand")
+    check(resolve(observed, [moment + 30 * roomBenchSecond]) == (moment + 30 * roomBenchSecond, .launchEnd(moment + 30 * roomBenchSecond)),
           "进程 30 秒后结束、下一局在 100 秒后：窗口在进程结束时为止")
-    check(EvidenceWindowEnd.resolve(after: moment, fallback: fallback, nextArming: arming, launchEnds: [moment + 300 * roomBenchSecond]) == (arming - margin, .nextArming(arming)),
-          "下一局在 100 秒后、进程 300 秒后结束：窗口在下一局之前为止")
-    check(EvidenceWindowEnd.resolve(after: moment, fallback: moment + 2 * roomBenchSecond, nextArming: arming, launchEnds: [moment + 30 * roomBenchSecond])
-              == (moment + 2 * roomBenchSecond, .fallback),
+    check(resolve(observed, [moment + 300 * roomBenchSecond]) == (arming, .nextArming(at: arming, basis: .observed)),
+          "下一局在 100 秒后、进程 300 秒后结束：窗口到下一局武装为止")
+    check(resolve(observed, [moment + 30 * roomBenchSecond], fallback: moment + 2 * roomBenchSecond) == (moment + 2 * roomBenchSecond, .fallback),
           "兜底时刻比两道截止都早：窗口到兜底时刻为止")
-    check(EvidenceWindowEnd.resolve(after: moment, fallback: fallback, nextArming: nil, launchEnds: [moment - roomBenchSecond, nil]) == (fallback, .fallback),
-          "上一个进程在窗口起点之前就结束了、这个进程还在跑：不算结束")
-    check(EvidenceWindowEnd.resolve(after: moment, fallback: fallback, nextArming: nil, launchEnds: [moment - roomBenchSecond, moment + 5 * roomBenchSecond])
-              == (moment + 5 * roomBenchSecond, .launchEnd(moment + 5 * roomBenchSecond)),
+    check(resolve(nil, [moment - roomBenchSecond, nil]) == (fallback, .fallback), "上一个进程在窗口起点之前就结束了、这个进程还在跑：不算结束")
+    check(resolve(nil, [moment - roomBenchSecond, moment + 5 * roomBenchSecond]) == (moment + 5 * roomBenchSecond, .launchEnd(moment + 5 * roomBenchSecond)),
           "重启后的这个进程 5 秒后结束：窗口在它结束时为止")
-    check(EvidenceWindowEnd.resolve(after: moment, fallback: fallback, nextArming: moment - roomBenchSecond, launchEnds: []) == (fallback, .fallback),
-          "时刻在窗口起点之前的武装不算下一局")
-    check(EvidenceWindowEnd.Bound.nextArming(arming).name == "nextArming" && EvidenceWindowEnd.Bound.launchEnd(arming).name == "launchEnd"
+    check(resolve((moment, .observed), []) == (fallback, .fallback), "武装时刻不晚于窗口起点的不算下一局")
+    check(resolve((fallback + 1, .observed), []) == (fallback, .fallback), "武装时刻比兜底时刻还晚：窗口到兜底时刻为止")
+    check(resolve(observed, [arming]) == (arming, .nextArming(at: arming, basis: .observed)) && resolve(observed, [arming - 1]) == (arming - 1, .launchEnd(arming - 1)),
+          "进程恰好在武装那一刻结束：算到下一次武装；早 1 纳秒结束就算进程结束")
+
+    // 停机时延窗口：兜底（事件之后 30 秒）不能抢在下一次武装前面。房主异常退出后成员等 30 秒才退出房间，下一局在那之后才武装
+    let thirty = moment + 30 * roomBenchSecond
+    func latencyEnd(_ next: (at: UInt64, basis: EvidenceWindowEnd.Basis)?, _ launchEnds: [UInt64?]) -> (at: UInt64, bound: EvidenceWindowEnd.Bound) {
+        EvidenceWindowEnd.latencyEnd(after: moment, horizon: 30 * roomBenchSecond, nextArming: next, launchEnds: launchEnds)
+    }
+    check(latencyEnd((thirty + 108_627_000, .observed), []) == (thirty + 108_627_000, .nextArming(at: thirty + 108_627_000, basis: .observed)),
+          "下一次武装在兜底之后 108.6 ms：窗口到武装那一刻为止，不在兜底处提前收尾")
+    check(latencyEnd(nil, []) == (thirty, .fallback), "没有下一次武装、进程也没结束：往后看 30 秒")
+    check(latencyEnd((thirty + 108_627_000, .observed), [thirty + 50_000_000]) == (thirty + 50_000_000, .launchEnd(thirty + 50_000_000)),
+          "进程在兜底之后、下一次武装之前结束：窗口在进程结束时为止")
+    check(latencyEnd((moment, .observed), []) == (thirty, .fallback), "武装时刻不晚于窗口起点的不算下一次武装：照旧往后看 30 秒")
+    check(EvidenceWindowEnd.Bound.nextArming(at: arming, basis: .observed).name == "nextArming" && EvidenceWindowEnd.Bound.launchEnd(arming).name == "launchEnd"
               && EvidenceWindowEnd.Bound.fallback.name == "fallback",
           "终点的依据写进证据文件时各有一个固定的名字")
+    check(EvidenceWindowEnd.Bound.nextArming(at: arming, basis: .observed).basisName == "observed"
+              && EvidenceWindowEnd.Bound.nextArming(at: arming, basis: .startCommand).basisName == "startCommand"
+              && EvidenceWindowEnd.Bound.launchEnd(arming).basisName == nil && EvidenceWindowEnd.Bound.fallback.basisName == nil,
+          "止于下一次武装时写明武装时刻的依据（observed / startCommand），别的终点没有这一项")
+
+    // 终点落在武装时刻上，连着控制包记录一起看：原先漏检的那一段（武装前 50 ms 到武装之间）现在在窗口里
+    let directory = roomBenchScratchDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    func verdict(_ enabled: UInt64...) -> NoEnableCheck.Verdict {
+        var lines: [(at: UInt64, enabled: Bool)] = []
+        var at = moment
+        while at <= arming + roomBenchSecond {
+            lines.append((at, false))
+            at += roomBenchZeroTick
+        }
+        lines += enabled.map { ($0, true) }
+        let path = directory.appendingPathComponent("record-\(lines.count)-\(enabled.first ?? 0).jsonl")
+        try? lines.sorted { $0.at < $1.at }.map { roomBenchControlLine($0.at, enabled: $0.enabled, mode: 0) }.joined(separator: "\n")
+            .write(toFile: path.path, atomically: true, encoding: .utf8)
+        let end = resolve(observed, [])
+        return NoEnableCheck.verdict(ControlRecord.read(files: [path.path], from: moment, to: end.at), from: moment, to: end.at)
+    }
+    let clean = verdict()
+    check(clean.passed && clean.enabledPackets == 0, "到武装那一刻为止全是失能包：通过（\(clean.problems)）")
+    for (name, at) in [("武装前 49 ms", arming - 49_000_000), ("武装前 1 ms", arming - 1_000_000), ("武装前 20 ms", arming - 20_000_000), ("武装那一刻", arming)] {
+        let injected = verdict(at)
+        check(!injected.passed && injected.enabledPackets == 1 && injected.firstEnabledPacket == at && injected.problems == ["出现了 1 个使能包"],
+              "使能包落在\(name)：在窗口里，不通过（数到 \(injected.enabledPackets) 个：\(injected.problems)）")
+    }
+    let afterwards = verdict(arming + 1_000_000)
+    check(afterwards.passed && afterwards.enabledPackets == 0 && afterwards.packets == clean.packets,
+          "使能包落在武装后 1 ms：在窗口之外（武装之后是下一局的倒数，不属于这一段窗口），这段照常通过（\(afterwards.problems)）")
+    let commandBasis = EvidenceWindowEnd.resolve(after: moment, fallback: fallback, nextArming: (arming, .startCommand), launchEnds: [])
+    check(commandBasis.at == arming, "更早的证据没有武装时刻：终点取到开赛命令那一刻，命令之后到武装之间的包判不了（依据 startCommand）")
+
+    // 下一次武装怎么找：按局的先后，第一个把它列为参赛者的局
+    let first: EvidenceWindowEnd.RoundArming = (startedAt: moment + 50 * roomBenchSecond, participants: ["H", "A"], armed: ["H": moment + 50 * roomBenchSecond + 3_000_000])
+    let second: EvidenceWindowEnd.RoundArming = (startedAt: moment + 60 * roomBenchSecond, participants: ["H", "B"], armed: ["H": moment + 60 * roomBenchSecond + 2_000_000, "B": 0])
+    let third: EvidenceWindowEnd.RoundArming = (startedAt: moment + 70 * roomBenchSecond, participants: ["H", "A", "B", "C"], armed: [:])
+    let earlier: EvidenceWindowEnd.RoundArming = (startedAt: moment - roomBenchSecond, participants: ["A"], armed: ["A": moment])
+    // 写成「时刻（相对窗口起点）|依据」便于比较；没有下一次武装是 nil
+    func next(_ instance: String, _ rounds: [EvidenceWindowEnd.RoundArming], after: UInt64 = moment) -> String {
+        EvidenceWindowEnd.nextArming(rounds: rounds, instance: instance, after: after).map { "\($0.at - moment)|\($0.basis)" } ?? "nil"
+    }
+    check(next("A", [earlier, first, second, third]) == "\(first.startedAt - moment)|startCommand",
+          "A 参加的下一局没记它的武装时刻：取那一局的开赛命令（依据 startCommand），不越过它去用更后面记了的局")
+    check(next("H", [earlier, first, second, third]) == "\((first.armed["H"] ?? 0) - moment)|observed", "H 在下一局记了武装时刻：取它（依据 observed）")
+    check(next("B", [earlier, first, second, third]) == "\(second.startedAt - moment)|startCommand", "B 没参加第一局：下一局是第二局；武装时刻是 0（没观察到）不采信，取开赛命令")
+    check(next("C", [first, second, third]) == "\(third.startedAt - moment)|startCommand", "C 只在第三局参赛：下一局是第三局，整个 tArmed 是空的照样取开赛命令")
+    check(next("C", [first, second]) == "nil", "后面的局都不参赛：没有下一次武装")
+    check(next("A", [first, second, third], after: first.startedAt + 1) == "\(third.startedAt - moment)|startCommand",
+          "窗口起点在第一局开赛命令之后：第一局不算下一局（得到 \(next("A", [first, second, third], after: first.startedAt + 1))）")
+    check(next("A", [earlier]) == "nil", "只有更早的局：没有下一次武装")
 }
 
 // MARK: 严格取值与证据文件的读取（#374）
@@ -791,6 +860,39 @@ func roomBenchEvidenceRoundsTests() {
           "标签重复：两局都留着，记一条失败问题（\(twice.problems.map(\.detail))）")
     let nothing = EvidenceFiles.rounds(lines: [])
     check(nothing.rounds.isEmpty && nothing.problems.isEmpty, "空文件读出零局、零问题（「一局都没有」由调用方报）")
+
+    // 武装时刻（#373）：有这一项就得对得上——只列参赛实例、每个参赛实例都有、在开赛命令之后、统一开赛时刻之前。更早的证据没有，不算问题
+    func armed(_ json: String, label: String = "clean-1") -> String { String(roomBenchRoundLine(label: label).dropLast()) + ",\"tArmed\":" + json + "}" }
+    let recorded = EvidenceFiles.rounds(lines: [armed("{\"H\":121258586429000,\"A\":121258586429400,\"B\":121258586429900}")])
+    check(recorded.rounds.first?.armed == ["H": 121258586429000, "A": 121258586429400, "B": 121258586429900] && recorded.problems.isEmpty,
+          "三个参赛实例的武装时刻原样读出，没有问题")
+    let legacyRound = EvidenceFiles.rounds(lines: [roomBenchRoundLine()])
+    check(legacyRound.rounds.first?.armed.isEmpty == true && legacyRound.problems.isEmpty, "更早的证据没有 tArmed：武装时刻是空的，不算问题")
+    let rule = "tArmed 里有每个参赛实例的武装时刻"
+    for (name, json, fragment) in [
+        ("是字符串", "\"soon\"", "tArmed 是「实例名 → 武装时刻」"),
+        ("是数组", "[121258586429000]", "tArmed 是「实例名 → 武装时刻」"),
+        ("少一个参赛实例", "{\"H\":121258586429000,\"A\":121258586429400}", rule),
+        ("是空对象", "{}", rule),
+        ("有不参赛的实例", "{\"H\":121258586429000,\"A\":121258586429400,\"B\":121258586429900,\"C\":121258586429000}", rule),
+        ("有不认识的实例", "{\"H\":121258586429000,\"A\":121258586429400,\"B\":121258586429900,\"X\":121258586429000}", rule),
+        ("等于开赛命令", "{\"H\":121258586428791,\"A\":121258586429400,\"B\":121258586429900}", rule),
+        ("早于开赛命令", "{\"H\":121258586428790,\"A\":121258586429400,\"B\":121258586429900}", rule),
+        ("等于统一开赛时刻", "{\"H\":121263586162707,\"A\":121258586429400,\"B\":121258586429900}", rule),
+        ("晚于统一开赛时刻", "{\"H\":121263586162708,\"A\":121258586429400,\"B\":121258586429900}", rule),
+    ] {
+        let result = EvidenceFiles.rounds(lines: [armed(json)])
+        check(result.rounds.count == 1 && result.rejectedLines == 0 && roomBenchMentions(result.problems, severity: .damaged, fragment),
+              "武装时刻\(name)：局次照常产出，记失败问题（\(result.problems.map(\.detail))）")
+    }
+    let partial = EvidenceFiles.rounds(lines: [armed("{\"H\":121258586429000,\"A\":\"soon\",\"B\":121258586429900}")])
+    check(partial.rounds.first?.armed == ["H": 121258586429000, "B": 121258586429900] && partial.problems.count == 1
+              && partial.problems.first?.detail.contains("A 读到 字符串「soon」") == true,
+          "一个实例的武装时刻是字符串：只不采信它，别的照常读出（\(partial.problems.map(\.detail))）")
+    let mixed = EvidenceFiles.rounds(lines: [armed("{\"H\":121258586429000,\"A\":121258586429400,\"B\":121258586429900}"), roomBenchRoundLine(label: "clean-2")])
+    check(mixed.rounds.count == 2 && mixed.problems.count == 1 && roomBenchMentions(mixed.problems, severity: .damaged, "每一局都记了武装时刻")
+              && mixed.problems.first?.detail.contains("第 2 行（clean-2）") == true,
+          "记武装时刻的驱动写出的证据里有一局没有这一项：记失败问题（\(mixed.problems.map(\.detail))）")
 }
 
 func roomBenchEvidenceLaunchesTests() {
