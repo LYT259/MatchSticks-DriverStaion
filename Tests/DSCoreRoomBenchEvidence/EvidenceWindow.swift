@@ -78,3 +78,25 @@ public enum EvidenceWindowEnd {
         return nil
     }
 }
+
+/// 停机时延窗口（事件之后不该再有使能包）的起点：使能包从哪里开始数。
+public enum LatencyStart {
+    /// 事件时刻 `at` 是哪个时点，决定了从哪里数起。
+    public enum After: String, Equatable, Sendable {
+        /// 命令类事件：`at` 是实例处理完这条命令的那一刻（状态回复里的 tDone）。处理完之后不该再发出使能包，从 `at` 数起。
+        /// 实例处理命令时同步发出的那个失能包，时间戳比 tDone 早一点，按「事件之后的首个失能包」去找会落到下一个控制包上，
+        /// 中间这最长 20 ms 就没人看。
+        case handled
+        /// 外部计时的事件（中继切断、链路哑掉、房主被杀或退出）：`at` 是编排器动手的那一刻，实例要到失能时才知道出了事，
+        /// 这之前照常发出的使能包是正当的。从事件之后的首个失能包数起。
+        case firstDisabled
+    }
+
+    /// 使能包从这个时刻起数（含）。`.firstDisabled` 而事件之后没有失能包时是 nil，那种情况由调用方另判「一直没失能」。
+    public static func countFrom(after: After, at: UInt64, firstDisabled: UInt64?) -> UInt64? {
+        switch after {
+        case .handled: return at
+        case .firstDisabled: return firstDisabled
+        }
+    }
+}

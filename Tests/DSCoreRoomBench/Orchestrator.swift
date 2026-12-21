@@ -420,6 +420,8 @@ final class BenchRun: @unchecked Sendable {
         var at: UInt64
         var issued: UInt64
         var limitMilliseconds: Double?
+        /// 事件之后不该有的使能包从哪里数起（LatencyStart）。外部计时的事件默认从首个失能包数起；命令类的由登记处写明 .handled。
+        var after: LatencyStart.After = .firstDisabled
     }
 
     var latencyMoments: [LatencyMoment] = []
@@ -792,7 +794,8 @@ final class BenchRun: @unchecked Sendable {
         let (moments, momentProblems) = EvidenceFiles.latencies(text: momentsFile.text)
         damaged += momentProblems
         latencyMoments = moments.map {
-            LatencyMoment(name: $0.name, instance: $0.instance, at: $0.at, issued: $0.issued ?? $0.at, limitMilliseconds: $0.limitMilliseconds)
+            LatencyMoment(name: $0.name, instance: $0.instance, at: $0.at, issued: $0.issued ?? $0.at, limitMilliseconds: $0.limitMilliseconds,
+                          after: $0.after)
         }
 
         if registry.present, cleanupFile.present, !launches.recordsEnds {
@@ -1492,7 +1495,7 @@ final class BenchRun: @unchecked Sendable {
             if windowEndUnverifiable(moment.instance, bound: bound.bound, item: "2P-1.12", name: wholeName) {
                 latencies.append(["name": moment.name, "instance": moment.instance, "tEvent": NSNumber(value: moment.at),
                                   "tIssued": NSNumber(value: moment.issued), "windowEnd": NSNumber(value: until),
-                                  "windowEndBound": bound.bound.name, "endBoundBasis": bound.bound.basisName ?? NSNull(), "firstDisabledPacket": NSNull(),
+                                  "windowEndBound": bound.bound.name, "endBoundBasis": bound.bound.basisName ?? NSNull(), "after": moment.after.rawValue, "firstDisabledPacket": NSNull(),
                                   "unverified": "实例 \(moment.instance) 的进程结束时刻记录不全，窗口终点定不下来"])
                 continue
             }
@@ -1513,9 +1516,14 @@ final class BenchRun: @unchecked Sendable {
                 let sinceIssued = moment.issued <= first ? Double(first &- moment.issued) / 1_000_000 : sinceDone
                 // 处理完之后、到窗口结束之前不该再有使能包。数使能包之前先看这段记录站不站得住、全不全：
                 // 只数读得出来的使能包，记录是空的或者中途断了也会得到 0 个（#311）
-                let verdict = NoEnableCheck.verdict(record, from: moment.at, to: until, countFrom: first)
+                // 从哪里数起看事件的种类（LatencyStart）：命令类的从处理完那一刻数起——实例处理命令时同步发出的失能包比 tDone 早一点，
+                // 要是从「事件之后的首个失能包」数起，处理完到下一个控制包之间这最长 20 ms 就没人看；外部计时的事件实例要到失能才知道，从首个失能包数起
+                let counting = LatencyStart.countFrom(after: moment.after, at: moment.at, firstDisabled: first)
+                let verdict = NoEnableCheck.verdict(record, from: moment.at, to: until, countFrom: counting)
                 let afterwards = verdict.enabledPackets
                 entry["firstDisabledPacket"] = NSNumber(value: first)
+                entry["after"] = moment.after.rawValue
+                entry["countFrom"] = NSNumber(value: counting ?? first)
                 entry["millisecondsAfterHandled"] = NSNumber(value: sinceDone)
                 entry["millisecondsAfterIssued"] = NSNumber(value: sinceIssued)
                 entry["enabledPacketsAfterFirstDisable"] = NSNumber(value: afterwards)
@@ -1545,7 +1553,8 @@ final class BenchRun: @unchecked Sendable {
         }
         self.latencies = ["note": "事件之后该实例控制环发出的首个失能控制包，以及之后到它下一次被武装的时刻（含；windowEndBound = nextArming）或进程结束（launchEnd）之间的使能包数。"
                                    + "武装时刻的依据（endBoundBasis）：observed = 编排器观察到这个实例已武装的时刻；startCommand = 这份证据没记武装时刻，取下一局开赛命令的时刻，"
-                                   + "命令到实际武装之间的几毫秒不在窗口里。 millisecondsAfterIssued 只在发出时刻不晚于首个失能包时才有意义",
+                                   + "命令到实际武装之间的几毫秒不在窗口里。 millisecondsAfterIssued 只在发出时刻不晚于首个失能包时才有意义"
+                                   + " after 是使能包从哪里数起：handled = 事件时刻是实例处理完命令的那一刻，从它数起；firstDisabled = 外部计时的事件，从事件之后的首个失能包数起。countFrom 是实际数起的时刻",
                           "moments": latencies]
         writeJSON(self.latencies, to: options.out + "/latencies.json")
     }

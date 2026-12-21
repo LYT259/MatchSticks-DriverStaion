@@ -37,8 +37,9 @@ case "", "help", "-h", "--help":
     reanalyze 不起任何进程，只读已有证据目录里的控制包记录重算同步统计、零使能断言与停机时延，结果写进另一个目录。
     「某时刻之后不该有使能包」的断言都在收尾之后统一判，逐条结果在证据目录的 zero-enable-windows.json 里。
     这类窗口以这个实例下一次被武装的时刻为终点（两端都算在内）：武装时刻取编排器观察到它已武装的那一刻，记在 rounds.jsonl 的 tArmed 里；
-    更早的证据没记，退而取下一局开赛命令的时刻，依据写在 endBoundBasis 里。退出码：0 全部通过、1 有不通过的检查、
-    2 没法分析（缺 rounds.jsonl 等）、3 没有不通过的检查但有未验证。
+    更早的证据没记，退而取下一局开赛命令的时刻，依据写在 endBoundBasis 里。停机时延那种窗口（latencies.json）的使能包从哪里数起写在 after 里：
+    命令类事件从实例处理完那一刻数起（handled），外部计时的事件从事件之后的首个失能包数起（firstDisabled）。
+    退出码：0 全部通过、1 有不通过的检查、2 没法分析（缺 rounds.jsonl 等）、3 没有不通过的检查但有未验证。
 
     --negative-control 往指定实例的证据记录里故意做手脚（可用：forged-enable、corrupt-line、missing-timestamp、
     undecodable、stop-recording、forged-enable-spectator、undecodable-spectator、stop-recording-after-stop、
