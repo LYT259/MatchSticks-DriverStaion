@@ -581,7 +581,8 @@ public enum EvidenceFiles {
             }
             // after：使能包从哪里数起。种类由两个时刻定：命令是先发出、实例再处理的，发出时刻早于事件时刻的是命令类（从处理完那一刻数起）；
             // 外部计时的事件发出时刻就是事件时刻（实例要到失能才知道，从首个失能包数起）。更早的证据没记 after，就按这个推断；
-            // 记了也不能替它改口径——写了却与两个时刻对不上的，这一条判失败、不往下算
+            // 记了也不能替它改口径——写了却与两个时刻对不上的，这一条判失败、不往下算。
+            // 发出时刻是 null（没记）就没法这样核对：没记 after 的按命令类算，只会更严；记着 firstDisabled 的对不上，同样判失败
             let inferred: LatencyStart.After = issued == at ? .firstDisabled : .handled
             let after: LatencyStart.After
             if entry["after"] == nil || EvidenceValue.isNull(entry["after"]) {

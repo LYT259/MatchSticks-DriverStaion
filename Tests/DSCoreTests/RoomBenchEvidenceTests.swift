@@ -1132,6 +1132,14 @@ func roomBenchEvidenceRegistryTests() {
     }
     let nullAfter = EvidenceFiles.latencies(text: latencyText("{\"instance\":\"H\",\"after\":null,\"limitMilliseconds\":200,\"name\":\"n\",\"tEvent\":2,\"tIssued\":1}"))
     check(nullAfter.moments.first?.after == .handled && nullAfter.problems.isEmpty, "after 是 null：当作没记，命令类的从处理完那一刻数起")
+    // 发出时刻是 null（没记）：拿两个时刻核对不了 after。没记 after 的按命令类算，只会更严；记着 firstDisabled 的对不上，判失败
+    let nullIssued = EvidenceFiles.latencies(text: latencyText("{\"instance\":\"H\",\"limitMilliseconds\":200,\"name\":\"n\",\"tEvent\":2,\"tIssued\":null}"))
+    check(nullIssued.moments.count == 2 && nullIssued.moments.first?.after == .handled && nullIssued.problems.isEmpty,
+          "发出时刻是 null、没记 after：按命令类算，从处理完那一刻数起，不记问题（\(nullIssued.problems.map(\.detail))）")
+    let nullIssuedRelaxed = latencyAfter("\"firstDisabled\"", tIssued: "null")
+    check(nullIssuedRelaxed.moments.isEmpty && nullIssuedRelaxed.problems.count == 1
+              && nullIssuedRelaxed.problems.first?.rule == "after 是 handled（发出时刻早于事件时刻）",
+          "发出时刻是 null、after 写 firstDisabled：对不上，判失败（\(nullIssuedRelaxed.problems.map(\.detail))）")
 
     // sync-deviation.json 的 perRound 与 summary.json
     let sync = EvidenceFiles.endings(text: "{\"perRound\":[{\"completesNaturally\":true,\"label\":\"clean-1\",\"tEnd\":121273623241750},{\"completesNaturally\":false,\"label\":\"abort\",\"tEnd\":121308852297000}]}")
