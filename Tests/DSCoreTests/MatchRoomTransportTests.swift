@@ -2615,3 +2615,406 @@ func matchRoomTransportSendTimeoutCarriesTests() {
     if case .writeFailed? = roomWireCloses(scene.events, of: scene.stalled).first { timedOut = true }
     check(timedOut, "and it is the send that gives up (got \(roomWireCloses(scene.events, of: scene.stalled)))")
 }
+
+// MARK: - #377 重连握手与房间丢失总期限交错
+
+struct RoomDeadlineCommand: Equatable {
+    let connection: Int
+    let at: TimeInterval
+    let command: MatchRoomCommand
+}
+
+/// 真实回环 TCP 房主。首次入房正常确认；第一次重连按场景扣住回复或断线，之后的重连正常确认。
+/// 每条命令在交给房主状态机的位置记下连接序号与注入时钟，不靠成员端输出推断线上帧数。
+final class RoomDeadlineHost: @unchecked Sendable {
+    private let fd: Int32
+    private let condition = NSCondition()
+    private let writeLock = NSLock()
+    private let clock: any MatchRoomClock
+    private let closeFirstRejoin: Bool
+    private let holdFirstRejoin: Bool
+    private let duplicateReplies: Bool
+    private var running = true
+    private var finished = false
+    private var closed = false
+    private var room: MatchRoomHost
+    private var member: MatchRoomMemberID?
+    private var currentPeer: Int32?
+    private var heldReply: [Data] = []
+    private var rejoinCount = 0
+    private var acceptedCount = 0
+    private var observed: [RoomDeadlineCommand] = []
+    private(set) var endpoint: MatchRoomTransportEndpoint?
+
+    init?(seed: UInt64, timings: MatchRoomTimings, clock: any MatchRoomClock,
+          closeFirstRejoin: Bool, holdFirstRejoin: Bool, duplicateReplies: Bool) {
+        let fd = SocketCompat.tcpSocket()
+        guard fd >= 0 else { return nil }
+        SocketCompat.setReuseAddress(fd)
+        var local = SocketCompat.loopbackAddress(port: 0)
+        guard SocketCompat.bindSocket(fd, &local) == 0, SocketCompat.listenSocket(fd, backlog: 4) == 0 else {
+            SocketCompat.closeSocket(fd)
+            return nil
+        }
+        guard var named = SocketCompat.localAddress(fd) else {
+            SocketCompat.closeSocket(fd)
+            return nil
+        }
+        endpoint = MatchRoomTransportEndpoint(host: SocketCompat.ipString(of: &named), port: SocketCompat.port(of: named))
+        self.fd = fd
+        self.clock = clock
+        self.closeFirstRejoin = closeFirstRejoin
+        self.holdFirstRejoin = holdFirstRejoin
+        self.duplicateReplies = duplicateReplies
+        var opened = MatchRoomHost(random: roomWireRandom(seed), clock: clock, timings: timings)
+        opened.createRoom(name: "DS D", at: 0)
+        room = opened
+        let thread = Thread { [self] in loop() }
+        thread.name = "MatchSticksTests.RoomDeadlineHost"
+        thread.start()
+    }
+
+    var roomCode: MatchRoomCode? {
+        condition.lock(); defer { condition.unlock() }
+        return room.roomCode
+    }
+
+    var commands: [RoomDeadlineCommand] {
+        condition.lock(); defer { condition.unlock() }
+        return observed
+    }
+
+    var joins: [RoomDeadlineCommand] {
+        commands.filter { if case .joinRoom = $0.command { return true }; return false }
+    }
+
+    var rejoins: [RoomDeadlineCommand] {
+        commands.filter { if case .rejoinRoom = $0.command { return true }; return false }
+    }
+
+    var hasHeldReply: Bool {
+        condition.lock(); defer { condition.unlock() }
+        return !heldReply.isEmpty
+    }
+
+    @discardableResult
+    func releaseHeldReply() -> Bool {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        condition.lock()
+        let peer = currentPeer
+        let frames = heldReply
+        heldReply = []
+        condition.unlock()
+        guard let peer, !frames.isEmpty else { return false }
+        return writeFrames(frames, to: peer)
+    }
+
+    @discardableResult
+    func stop() -> Bool {
+        condition.lock()
+        running = false
+        condition.unlock()
+        let deadline = Date().addingTimeInterval(4)
+        while Date() < deadline {
+            condition.lock()
+            let done = finished
+            condition.unlock()
+            if done { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        condition.lock()
+        let done = finished
+        let closeNow = done && !closed
+        closed = true
+        condition.unlock()
+        if closeNow { SocketCompat.closeSocket(fd) }
+        return done
+    }
+
+    private func loop() {
+        while true {
+            condition.lock()
+            let active = running
+            condition.unlock()
+            guard active else { break }
+            guard SocketCompat.waitReadable(fd, timeoutMs: 50) else { continue }
+            let peer = SocketCompat.acceptSocket(fd)
+            guard peer >= 0 else { continue }
+            condition.lock()
+            acceptedCount += 1
+            let ordinal = acceptedCount
+            condition.unlock()
+            serve(peer, connection: ordinal)
+            writeLock.lock()
+            condition.lock()
+            if currentPeer == peer { currentPeer = nil }
+            condition.unlock()
+            SocketCompat.shutdownReadWrite(peer)
+            SocketCompat.closeSocket(peer)
+            writeLock.unlock()
+        }
+        condition.lock()
+        finished = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    private func serve(_ peer: Int32, connection: Int) {
+        _ = SocketCompat.setBlocking(peer)
+        _ = SocketCompat.setReceiveTimeout(peer, seconds: 0, microseconds: 20_000)
+        _ = SocketCompat.setSendTimeout(peer, seconds: 1, microseconds: 0)
+        condition.lock()
+        currentPeer = peer
+        condition.unlock()
+        var stream = MatchRoomFrameStream()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            condition.lock()
+            let active = running
+            condition.unlock()
+            guard active else { return }
+            let count = SocketCompat.receive(peer, &buffer, buffer.count)
+            if count == 0 { return }
+            if count < 0 {
+                let code = SocketCompat.lastError
+                guard SocketCompat.wouldBlock(code) || code == SocketCompat.eintr else { return }
+                continue
+            }
+            for step in stream.feed(Array(buffer[0 ..< count])) {
+                guard case .frame(let data) = step,
+                      case .success(.command(let command)) = MatchRoomFrame.decode(data) else { continue }
+                condition.lock()
+                let now = clock.now()
+                observed.append(RoomDeadlineCommand(connection: connection, at: now, command: command))
+                let sender: MatchRoomSender
+                switch command {
+                case .joinRoom, .rejoinRoom:
+                    sender = .unassociated
+                case .heartbeat(_, let memberID):
+                    sender = .member(memberID)
+                default:
+                    sender = command.envelope.map { MatchRoomSender.member($0.memberID) } ?? .unassociated
+                }
+                let frames = absorb(room.receive(command, from: sender, at: now))
+                var close = false
+                var hold = false
+                if case .rejoinRoom = command {
+                    rejoinCount += 1
+                    if rejoinCount == 1 {
+                        close = closeFirstRejoin
+                        hold = holdFirstRejoin
+                        if hold { heldReply = frames }
+                    }
+                }
+                condition.unlock()
+                if close { return }
+                if !hold {
+                    writeLock.lock()
+                    _ = writeFrames(frames, to: peer)
+                    if duplicateReplies { _ = writeFrames(frames, to: peer) }
+                    writeLock.unlock()
+                }
+            }
+        }
+    }
+
+    /// 调用方持 condition。
+    private func absorb(_ outputs: [MatchRoomOutput]) -> [Data] {
+        var frames: [Data] = []
+        for output in outputs {
+            guard case .transmit(.event(let event)) = output,
+                  let frame = try? MatchRoomFrame.encode(.event(event)) else { continue }
+            if case .joined(_, let memberID, _, _, _) = event { member = memberID }
+            frames.append(frame)
+        }
+        return frames
+    }
+
+    /// 调用方持 writeLock；当前连接已经换掉时不写旧描述符。
+    private func writeFrames(_ frames: [Data], to peer: Int32) -> Bool {
+        condition.lock()
+        let current = currentPeer == peer
+        condition.unlock()
+        guard current else { return false }
+        var data = Data()
+        for frame in frames { data.append(frame) }
+        return data.isEmpty || SocketCompat.sendAll(peer, data)
+    }
+}
+
+func matchRoomTransportRoomLostDeadlineTests() {
+    let timings = MatchRoomTimings()
+    let lostAt: TimeInterval = 1
+    let firstRejoinAt: TimeInterval = 2
+    let deadline = lostAt + timings.roomLostTimeout
+
+    func scene(_ seed: UInt64, closeFirstRejoin: Bool = true, holdFirstRejoin: Bool = false,
+               duplicateReplies: Bool = false)
+        -> (clock: RoomSteppingClock, host: RoomDeadlineHost, member: MatchRoomClientTransport,
+            outputs: RoomMailbox, originalMember: MatchRoomMemberID)? {
+        let clock = RoomSteppingClock(0)
+        guard let host = RoomDeadlineHost(seed: seed, timings: timings, clock: clock,
+                                          closeFirstRejoin: closeFirstRejoin, holdFirstRejoin: holdFirstRejoin,
+                                          duplicateReplies: duplicateReplies),
+              let endpoint = host.endpoint, let code = host.roomCode else {
+            check(false, "deadline host starts on an ephemeral loopback port")
+            return nil
+        }
+        var configuration = MatchRoomClientTransport.Configuration.default(endpoint: endpoint, timings: timings,
+                                                                           binding: .loopback)
+        configuration.tickInterval = 0.05
+        configuration.reconnectInterval = 1
+        let member = MatchRoomClientTransport(random: roomWireRandom(seed ^ 0x377), clock: clock,
+                                              timings: timings, configuration: configuration)
+        let outputs = RoomMailbox()
+        member.onOutput = { [outputs] in outputs.append($0) }
+        guard (try? member.start()) != nil else {
+            check(false, "deadline member starts")
+            host.stop()
+            return nil
+        }
+        member.join(code: code, name: "DS A")
+        guard roomWireWait(5, until: { member.memberID != nil && host.joins.count == 1 }),
+              let original = member.memberID else {
+            check(false, "first normal join succeeds over real TCP")
+            member.stop()
+            host.stop()
+            return nil
+        }
+        check(host.joins.first?.at == 0 && member.stage == .inRoom,
+              "first normal join is received once at time zero")
+        return (clock, host, member, outputs, original)
+    }
+
+    func interruptAfterHandshake(_ scene: (clock: RoomSteppingClock, host: RoomDeadlineHost,
+                                           member: MatchRoomClientTransport, outputs: RoomMailbox,
+                                           originalMember: MatchRoomMemberID)) -> Bool {
+        scene.clock.set(lostAt)
+        scene.member.dropLink()
+        guard roomWireWait(3, until: { scene.member.stage == .hostLost && scene.member.linkState == .waiting }) else {
+            check(false, "the first disconnect enters hostLost")
+            return false
+        }
+        scene.clock.set(firstRejoinAt)
+        guard roomWireWait(5, until: { scene.host.rejoins.count == 1 }) else {
+            check(false, "the host actually receives the first rejoin before the deadline")
+            return false
+        }
+        guard roomWireWait(3, until: {
+            scene.member.stage == .rejoining
+                && (scene.member.linkState == .waiting || scene.host.hasHeldReply)
+        }) else {
+            check(false, "the handshake connection is interrupted or its reply is held")
+            return false
+        }
+        return true
+    }
+
+    func checkStopped(_ member: MatchRoomClientTransport, _ host: RoomDeadlineHost, _ label: String) {
+        member.stop()
+        check(roomWireWaitIdle(member.resources), "\(label): the member releases its link and thread")
+        check(host.stop(), "\(label): the host thread exits and its listener is released")
+    }
+
+    func expired(_ offset: TimeInterval, queued: Bool, seed: UInt64, label: String) {
+        guard let scene = scene(seed) else { return }
+        defer { scene.member.stop(); scene.host.stop() }
+        guard interruptAfterHandshake(scene) else { return }
+        let firstRequest = scene.host.rejoins.first?.command
+        if queued {
+            let jumped = RoomLog<Bool>()
+            scene.member.onEvent = { event in
+                if case .linkUp = event, jumped.all.isEmpty {
+                    jumped.append(true)
+                    scene.clock.set(deadline)
+                }
+            }
+            // establishLink 在期限内排队；linkUp 输出之后、flushOutbox 之前恰好到点。
+            scene.clock.set(deadline - 0.1)
+        } else {
+            scene.clock.set(deadline + offset)
+        }
+        check(roomWireWait(5, until: {
+            scene.outputs.local.contains(.roomEnded(.hostLost)) && scene.member.stage == .entry
+        }), "\(label): the deadline ends the room without waiting for a periodic poll")
+        check(roomWireWait(3, until: { scene.member.linkState == .idle }),
+              "\(label): the completed connection is closed when the room ends")
+        check(scene.member.memberID == nil && scene.member.roomID == nil && scene.member.roomCode == nil
+              && scene.member.snapshot == nil && scene.member.match == nil && !scene.member.isReady,
+              "\(label): identity, room state and match state are cleared")
+        scene.clock.set(deadline + 4)
+        _ = scene.member.poll()
+        check(scene.outputs.local.filter { $0 == .roomEnded(.hostLost) }.count == 1,
+              "\(label): roomEnded(.hostLost) is emitted exactly once")
+
+        // 到期退出后重新正常入房。房主顺序处理连接，因此这时也已经收完旧链路上可能存在的全部字节。
+        scene.member.onEvent = nil
+        scene.clock.set(deadline + 5)
+        if let code = scene.host.roomCode {
+            scene.member.join(code: code, name: "DS N")
+        }
+        check(roomWireWait(5, until: {
+            scene.member.stage == .inRoom && scene.member.memberID != nil
+                && scene.member.memberID != scene.originalMember && scene.host.joins.count == 2
+        }), "\(label): a fresh normal join after expiry is clean and gets a new identity")
+        let overdue = scene.host.rejoins.filter { $0.at >= deadline }
+        check(overdue.isEmpty,
+              "\(label): the host receives zero old rejoin frames at or after \(deadline) (all rejoins: \(scene.host.rejoins))")
+        check(scene.host.rejoins.count == 1 && scene.host.rejoins.first?.command == firstRequest,
+              "\(label): only the pre-deadline handshake was received; no cached copy survives the exit")
+        check(scene.outputs.local.filter { $0 == .roomEnded(.hostLost) }.count == 1
+              && scene.outputs.safety.map(\.reason) == [.hostLost],
+              "\(label): no duplicate room end, repeated disable or automatic enable follows")
+        checkStopped(scene.member, scene.host, label)
+    }
+
+    // 总期限之前：同一请求号跨连接重发，房主幂等确认，身份恢复；再次断线仍能正常接回。
+    guard let early = scene(0x3770_0001, duplicateReplies: true) else { return }
+    defer { early.member.stop(); early.host.stop() }
+    guard interruptAfterHandshake(early) else { return }
+    early.clock.set(deadline - 0.1)
+    check(roomWireWait(5, until: { early.member.stage == .inRoom && early.host.rejoins.count == 2 }),
+          "before the deadline: the cached rejoin is sent and accepted")
+    check(early.host.rejoins.count == 2 && early.host.rejoins[0].command == early.host.rejoins[1].command,
+          "before the deadline: the retried handshake keeps its request ID and resume token")
+    check(early.member.memberID == early.originalMember && !early.member.isReady && early.member.match == nil
+          && early.outputs.local.filter { $0 == .reattached }.count == 1,
+          "before the deadline: duplicate requests and replies restore the same identity exactly once, not Ready")
+    early.clock.set(deadline + 1)
+    early.member.dropLink()
+    check(roomWireWait(3, until: { early.member.stage == .hostLost }), "a second real disconnect is observed")
+    early.clock.set(deadline + 2)
+    check(roomWireWait(5, until: {
+        early.member.stage == .inRoom && early.host.rejoins.count == 3
+            && early.outputs.local.filter { $0 == .reattached }.count == 2
+    }), "repeated disconnects reconnect normally with a fresh request for the new loss period")
+    check(early.member.memberID == early.originalMember
+          && early.outputs.safety.map(\.reason) == [.hostLost, .hostLost]
+          && !early.outputs.local.contains { if case .roomEnded = $0 { return true }; return false },
+          "repeated recovery preserves identity and never emits a room end or automatic enable")
+    checkStopped(early.member, early.host, "before deadline")
+
+    expired(0, queued: false, seed: 0x3770_0002, label: "exactly at deadline during establish")
+    expired(0.2, queued: false, seed: 0x3770_0003, label: "after deadline during establish")
+    expired(0, queued: true, seed: 0x3770_0004, label: "handshake queued before deadline but flushed at deadline")
+
+    // 已接通的重连在期限内发出，确认被扣到恰好到点：经真实 TCP 送达也不接受，且不再发握手。
+    guard let late = scene(0x3770_0005, closeFirstRejoin: false, holdFirstRejoin: true) else { return }
+    defer { late.member.stop(); late.host.stop() }
+    guard interruptAfterHandshake(late) else { return }
+    check(late.member.linkState == .connected && late.host.hasHeldReply,
+          "late reply: the rejoin link is connected and its confirmation is held")
+    late.clock.set(deadline)
+    check(late.host.releaseHeldReply(), "late reply: the held confirmation is really written to the TCP link")
+    check(roomWireWait(5, until: {
+        late.member.stage == .entry && late.outputs.local.contains(.roomEnded(.hostLost))
+    }), "late reply: a confirmation delivered exactly at the deadline is rejected")
+    check(roomWireWait(3, until: { late.member.linkState == .idle })
+          && late.host.rejoins.count == 1 && late.host.rejoins.first?.at == firstRejoinAt,
+          "late reply: the link is cleaned up and no further handshake is sent")
+    check(late.outputs.local.filter { $0 == .roomEnded(.hostLost) }.count == 1
+          && late.outputs.safety.map(\.reason) == [.hostLost] && !late.outputs.local.contains(.reattached),
+          "late reply: one hostLost ending, one initial disable, no reattachment or automatic enable")
+    checkStopped(late.member, late.host, "late reply")
+}

@@ -524,8 +524,10 @@ public struct MatchRoomClient: Sendable {
 
     /// 房间丢失总期限是否已到：从房主失联那一刻起，留在房间里等待的上限（ADR-0017 §4）。
     /// 到点即认定房间结束。它优先于单次重连请求的超时，也优先于任何逾期到达的房主报文（#317）。
-    private func roomLostDeadlinePassed(at now: TimeInterval) -> Bool {
-        now - hostLostSince >= timings.roomLostTimeout
+    /// 传输层在建连完成与发送缓存握手前也查这一条，不等下一次周期推进（#377）。
+    public func roomLostDeadlinePassed(at now: TimeInterval? = nil) -> Bool {
+        guard stage == .hostLost || stage == .rejoining else { return false }
+        return resolve(now) - hostLostSince >= timings.roomLostTimeout
     }
 
     /// 总期限已到：认定房间结束，退回入口，不留任何房间状态。
