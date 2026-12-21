@@ -596,7 +596,7 @@ final class BenchRun: @unchecked Sendable {
     /// 它证明的是断言本身：读的确实是这份记录，而且能被弄失败。一轮只做一种，做过的记进汇总。
     /// 零使能断言的三条路径各有「加料」（追加一个使能包）与「抽走证据」（坏行、缺时间戳、判读不了、记录中断）两类手脚；
     /// 另外四种针对同步统计（干净局缺切点、干净局的记录中途断开）与停机时延（中止、移出之后的窗口），
-    /// 最后两种把使能包塞在上一段窗口的终点上（原先提前 50 ms 收尾、查不到的那一段，#373）。
+    /// 最后三种把使能包塞在上一段窗口的终点上（原先提前 50 ms 收尾、查不到的那一段，#373；以及 30 秒兜底到下一次武装之间）。
     static let negativeControls: [String: (label: String, instance: String, moment: Moment, what: String)] = [
         "forged-enable": (label: "race-teleop", instance: "A", moment: .beforeTeleop, what: "追加一个带使能位的控制包记录"),
         "corrupt-line": (label: "race-teleop", instance: "A", moment: .beforeTeleop, what: "追加一行被截断的记录"),
@@ -616,6 +616,8 @@ final class BenchRun: @unchecked Sendable {
                                         what: "紧挨着下一局开赛命令之前给 A 的记录追加一个带使能位的控制包（落在 race-teleop 那段窗口原先漏检的终点上）"),
         "forged-enable-before-arming-after-abort": (label: "local-stop", instance: "H", moment: .beforeStartCommand,
                                                     what: "房主中止本局之后、紧挨着下一局开赛命令之前给房主的记录追加一个带使能位的控制包"),
+        "forged-enable-after-fallback": (label: "host-quit", instance: "B", moment: .beforeStartCommand,
+                                         what: "房主异常退出 30 秒之后、紧挨着下一局开赛命令之前给 B 的记录追加一个带使能位的控制包（落在 30 秒兜底到它下一次武装之间原先漏检的那一段上）"),
     ]
 
     /// 是不是持续型的故障（之后每个控制包记录都受影响，要到下一局开局才撤）。
