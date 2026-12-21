@@ -10,8 +10,11 @@
 # 全程无窗口、无声音：实例是不带界面的后台进程，模拟器关掉了摄像头通道；静音与落屏两个变量照常导出。
 #
 # 待验版本：从当前工作目录构建。产品文件（Sources/、app/、Package.swift、Package.resolved）的实际内容必须与待验 SHA
-# 一致——暂存、未暂存、未跟踪、删除、重命名都算差异，有差异就停，不去清理工作目录。测试驱动自己
-# （Tests/DSCoreRoomBench、本脚本、scripts/port-lock.sh）可以有差异，单独记进 tree.txt。
+# 一致——暂存、未暂存、未跟踪、删除、重命名都算，有差异就停，不去清理工作目录。测试驱动自己（Package.swift 里
+# DSCoreRoomBench 依赖的 Tests/DSCoreRoomBench 与 Tests/DSCoreRoomBenchEvidence，加上本脚本和它 source 的
+# scripts/port-lock.sh）可以有差异，单独记进 tree.txt。范围写在 ROOM_BENCH_PRODUCT_PATHS / ROOM_BENCH_DRIVER_PATHS，
+# scripts/test-room-bench.sh 对照 Package.swift 核对。git 核对不了时（git 出错，文件被标记成 assume-unchanged 或
+# skip-worktree）不下「一致」的结论，停下并说明原因。
 #
 # 进程归属：编排器和它拉起的全部子进程放在本轮专用的会话（session）里。Foundation 的 Process.run 会把每个
 # 子进程放进它自己的进程组，按进程组找会漏掉实例和模拟器；会话它们离不开（子进程自己就是组长，调不了 setsid）。
@@ -46,9 +49,11 @@ ROOM_BENCH_KILL_SECONDS=10
 # 起完占位进程之后，最多核对多少轮「会话建好了没有」（每轮 0.05 秒加一两次 python）。平时一两轮就好，
 # 留这么多余量是给高负载下的解释器启动。占位进程已经退了的，第一轮就跳出。测试会把它调成 0
 ROOM_BENCH_START_CHECKS=200
-# 产品与构建配置的范围；测试驱动的范围
+# 产品与构建配置的范围；测试驱动的范围。两边不许重叠，room_bench_tree_diffs 开头会核对。
+# 驱动范围 = Package.swift 里 DSCoreRoomBench 及它依赖的 target 的目录（DSCore、DSCoreFFI 在 Sources/ 下，算产品文件），
+# 加上本脚本和它 source 的 scripts/port-lock.sh。Tests/DSCoreRoomBenchEvidence 是 DSCoreRoomBench 的依赖（#375）
 ROOM_BENCH_PRODUCT_PATHS=(Sources app Package.swift Package.resolved)
-ROOM_BENCH_DRIVER_PATHS=(Tests/DSCoreRoomBench scripts/room-bench.sh scripts/port-lock.sh)
+ROOM_BENCH_DRIVER_PATHS=(Tests/DSCoreRoomBench Tests/DSCoreRoomBenchEvidence scripts/room-bench.sh scripts/port-lock.sh)
 # 本轮的状态：证据目录、起始端口、本轮会话，以及收尾时读的结果
 # （ROOM_BENCH_SCRIPT 在文件开头算好：本脚本的绝对路径，占位进程回头要以 --reap-session 调它）
 ROOM_BENCH_OUT=""
@@ -449,67 +454,156 @@ room_bench_ports_recheck() { # $1=ports.json $2=--port-base $3=结果文件
     echo "端口复核：$(printf '%s\n' "$plan" | wc -l | tr -d ' ') 个规划端口都已释放（$3）"
 }
 
-# 工作目录相对待验提交在给定路径下的差异，一行一条「状态<TAB>路径」追加到 $2。
-# 已跟踪的文件比对的是工作目录的实际内容，暂存、未暂存、删除、重命名都在里面；未跟踪的新文件记作 ?。
-room_bench_diff_report() { # $1=待验 SHA $2=输出文件 其余=路径
-    local sha="$1" out="$2"
-    shift 2
-    git diff --no-color --name-status "$sha" -- "$@" >> "$out" || return 2
-    git ls-files --others --exclude-standard -- "$@" | awk '{ print "?\t" $0 }' >> "$out" || return 2
-    return 0
+# 数组用「、」连成一行，给 tree.txt 的段标题和报错用。不动 IFS：那是全局设置，这个脚本会被别的脚本 source
+room_bench_join() { # 其余参数=要连的项
+    local item first=1
+    for item in "$@"; do
+        if [ -n "$first" ]; then first=""; else printf '、'; fi
+        printf '%s' "$item"
+    done
+}
+
+# 工作目录相对待验 SHA 的全部差异，按路径各归一类：产品文件、测试驱动、其余改动，写成三份清单
+# （$2.product、$2.driver、$2.rest）。每行「状态<TAB>路径」，按路径排好序；一条记录只出现在一份里、只出现一次。
+# 返回 0 = 核对完成；2 = 没能可靠地核对完（git 出错、产品或驱动的文件被标记成 assume-unchanged / skip-worktree、
+# 两个范围写重叠了），原因写在 stderr，调用方不许把它当成一致
+room_bench_tree_diffs() { # $1=待验 SHA $2=输出文件的前缀
+    python3 - "$1" "$2" "${ROOM_BENCH_PRODUCT_PATHS[@]}" -- "${ROOM_BENCH_DRIVER_PATHS[@]}" <<'PY'
+import subprocess
+import sys
+
+sha, prefix = sys.argv[1], sys.argv[2]
+arguments = sys.argv[3:]
+split = arguments.index("--")
+product_roots, driver_roots = arguments[:split], arguments[split + 1:]
+# 列未跟踪文件时，这几个范围不看忽略规则：被 .gitignore 挡住的源文件照样会被编译。
+# app/ 不在其中：它的依赖和 Rust 构建产物是被忽略的，成千上万个文件，也不参与编译
+ignored_too_roots = [root for root in product_roots if root != "app"] + driver_roots
+
+
+def fail(message):
+    sys.stderr.write("room-bench.sh: " + message + "\n")
+    sys.exit(2)
+
+
+def text(raw):
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def under(path, roots):
+    return any(path == root or path.startswith(root + "/") for root in roots)
+
+
+def shown(path):
+    # 空格、中文这些原样写。控制字符、引号、反斜杠照 git 的写法整条加引号转义：一行一条记录，名字里的换行不能把它拆成两行
+    if not any(character < " " or character == "\x7f" or character in '"\\' for character in path):
+        return path
+    escapes = {"\\": "\\\\", '"': '\\"', "\t": "\\t", "\n": "\\n", "\r": "\\r"}
+    def escape(character):
+        if character in escapes:
+            return escapes[character]
+        return "\\%03o" % ord(character) if character < " " or character == "\x7f" else character
+    return '"' + "".join(escape(character) for character in path) + '"'
+
+
+def category_of(*paths):
+    # 重命名的新旧路径落在不同类里时（比如产品文件被挪进了驱动目录），算最要紧的那一类：产品文件少了必须拦下
+    categories = ["product" if under(path, product_roots) else "driver" if under(path, driver_roots) else "rest" for path in paths]
+    return "product" if "product" in categories else "driver" if "driver" in categories else "rest"
+
+
+def git(*arguments):
+    # -z：路径原样给、用 NUL 分开。不带 -z 时 git 会给中文、引号这类名字加引号转义，记下来的就对不上磁盘上的名字
+    result = subprocess.run(["git"] + list(arguments), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode != 0:
+        fail("版本无法确认：git " + arguments[0] + " 没有正常结束（退出码 " + str(result.returncode) + "）："
+             + text(result.stderr).strip())
+    return [raw for raw in result.stdout.split(b"\0") if raw]
+
+
+for driver in driver_roots:
+    for product in product_roots:
+        if under(driver, [product]) or under(product, [driver]):
+            fail("版本无法确认：产品文件的范围与测试驱动的范围重叠：" + product + " 与 " + driver)
+
+changes = {"product": set(), "driver": set(), "rest": set()}
+
+
+def record(category, path, status):
+    # 同一条记录只留一次。同一个路径上的两件事各记各的：git rm --cached 过的文件是「索引里删了」加「磁盘上还在」
+    changes[category].add((path, status))
+
+
+# 已跟踪的文件比对的是工作目录的实际内容：暂存、未暂存、删除、重命名都在里面。重命名（R）、复制（C）后面跟着新旧两个路径
+records = git("diff", "--no-color", "--name-status", "--find-renames", "-z", sha)
+position = 0
+while position < len(records):
+    status = text(records[position])
+    width = 3 if status[:1] in ("R", "C") else 2
+    if not status or position + width > len(records):
+        fail("版本无法确认：git diff 的输出不是认得的格式：" + repr(records[position:position + width]))
+    paths = [text(raw) for raw in records[position + 1:position + width]]
+    position += width
+    record(category_of(*paths), " -> ".join(shown(path) for path in paths), status)
+
+# 未跟踪的文件记作 ?。先按忽略规则列一遍整棵树（被忽略的目录不进去，.build、node_modules 再大也不花时间），
+# 再在不看忽略规则的那几个范围里列一遍
+for raw in git("ls-files", "--others", "--exclude-standard", "-z"):
+    path = text(raw)
+    record(category_of(path), shown(path), "?")
+for raw in git("ls-files", "--others", "-z", "--", *ignored_too_roots):
+    path = text(raw)
+    if path.rpartition("/")[2] != ".DS_Store":  # Finder 在哪个目录都会留 .DS_Store，它不参与编译
+        record(category_of(path), shown(path), "?")
+
+# git 被叮嘱过「这些文件没改」（assume-unchanged，标记是小写字母；skip-worktree，标记是 S）时，上面的比对看不见它们的改动。
+# 产品文件的改动看不见会放过不一致的树，驱动文件的看不见会漏记，两种都不下结论。
+# 输出每条是「标记 空格 路径」；合并冲突没解决的文件带大写 M、会出现三次，不算
+hidden = []
+for raw in git("ls-files", "-v", "-z", "--", *(product_roots + driver_roots)):
+    if raw[1:2] != b" ":
+        fail("版本无法确认：git ls-files -v 的输出不是认得的格式：" + repr(raw))
+    tag, path = text(raw[:1]), text(raw[2:])
+    if tag.islower() or tag == "S":
+        hidden.append(tag + "\t" + path)
+if hidden:
+    fail("版本无法确认：这些产品文件或测试驱动的文件被标记成 assume-unchanged 或 skip-worktree，git 不会报告它们的改动：\n"
+         + "\n".join(hidden))
+
+for name in ("product", "driver", "rest"):
+    with open(prefix + "." + name, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as handle:
+        for path, status in sorted(changes[name]):
+            handle.write(status + "\t" + path + "\n")
+PY
 }
 
 # 把工作目录与待验 SHA 的关系写进 $2：产品文件、测试驱动、其余改动三段。
-# 产品文件与待验 SHA 一致返回 0，有差异返回 1（明细在 ROOM_BENCH_PRODUCT_DIFF），git 核对不了返回 2（原因在 stderr）。
+# 产品文件与待验 SHA 一致返回 0，有差异返回 1（明细在 ROOM_BENCH_PRODUCT_DIFF），核对不了返回 2（原因在 stderr，不写 $2）
 room_bench_record_tree() { # $1=待验 SHA $2=tree.txt
-    local sha="$1" out="$2" work hidden ignored listed
+    local sha="$1" out="$2" work
     ROOM_BENCH_PRODUCT_DIFF=""
     ROOM_BENCH_DRIVER_DIFF=""
-    work="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-room-bench-tree.XXXXXX")" || return 2
-    : > "$work/product"
-    : > "$work/driver"
-    : > "$work/rest"
-    if ! room_bench_diff_report "$sha" "$work/product" "${ROOM_BENCH_PRODUCT_PATHS[@]}"; then
+    work="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-room-bench-tree.XXXXXX")" || { echo "room-bench.sh: 版本无法确认：建不出临时目录" >&2; return 2; }
+    if ! room_bench_tree_diffs "$sha" "$work/tree"; then
         rm -rf -- "$work"
-        echo "room-bench.sh: 版本无法确认：git 比不出产品文件与待验 SHA ${sha} 的差异" >&2
         return 2
     fi
-    # Sources/ 与两份清单下被 .gitignore 挡住的文件同样会被编译，也要看；Finder 留下的 .DS_Store 不算
-    if ! ignored="$(git ls-files --others -- Sources Package.swift Package.resolved 2>/dev/null)"; then
-        rm -rf -- "$work"
-        echo "room-bench.sh: 版本无法确认：git 列不出 Sources/ 下未跟踪的文件" >&2
-        return 2
-    fi
-    printf '%s\n' "$ignored" | grep -v -E '(^|/)\.DS_Store$' | awk 'NF { print "?\t" $0 }' >> "$work/product" || true
-    # git 被叮嘱过「这些文件没改」（assume-unchanged / skip-worktree）时，上面的比对看不见它们的改动，这种情况不下结论
-    if ! listed="$(git ls-files -v -- "${ROOM_BENCH_PRODUCT_PATHS[@]}" 2>/dev/null)"; then
-        rm -rf -- "$work"
-        echo "room-bench.sh: 版本无法确认：git 读不出产品文件的索引状态" >&2
-        return 2
-    fi
-    hidden="$(printf '%s\n' "$listed" | grep -E '^[a-zS]' || true)"
-    room_bench_diff_report "$sha" "$work/driver" "${ROOM_BENCH_DRIVER_PATHS[@]}" || true
-    git status --porcelain -- . ':(exclude)Sources' ':(exclude)app' ':(exclude)Package.swift' ':(exclude)Package.resolved' \
-        ':(exclude)Tests/DSCoreRoomBench' ':(exclude)scripts/room-bench.sh' ':(exclude)scripts/port-lock.sh' >> "$work/rest" || true
     {
         echo "待验 SHA：${sha}"
         echo "工作树 HEAD：$(git rev-parse HEAD 2>/dev/null || echo 未知)（分支 $(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo 未知)）"
-        echo "产品文件相对待验 SHA 的差异（Sources/、app/、Package.swift、Package.resolved；比对的是工作目录的实际内容，"
-        echo "暂存、未暂存、未跟踪、删除、重命名都算；空 = 产品文件与待验 SHA 一致）："
-        cat "$work/product"
-        echo "测试驱动相对待验 SHA 的差异（Tests/DSCoreRoomBench、scripts/room-bench.sh、scripts/port-lock.sh；允许存在，单独记录；空 = 一致）："
-        cat "$work/driver"
+        echo "每行一条记录：「状态<TAB>路径」。状态字母同 git diff --name-status（M 修改、A 新增、D 删除、R 重命名），? 是未跟踪的文件；"
+        echo "重命名写成「旧 -> 新」。"
+        echo "产品文件相对待验 SHA 的差异（$(room_bench_join "${ROOM_BENCH_PRODUCT_PATHS[@]}")；比对的是工作目录的实际内容，"
+        echo "暂存、未暂存、未跟踪、删除、重命名都算，Sources 与两份清单下被 .gitignore 挡住的未跟踪文件也算；空 = 产品文件与待验 SHA 一致）："
+        cat "$work/tree.product"
+        echo "测试驱动相对待验 SHA 的差异（$(room_bench_join "${ROOM_BENCH_DRIVER_PATHS[@]}")；允许存在，单独记录；未跟踪的文件同上，被 .gitignore 挡住的也算；空 = 一致）："
+        cat "$work/tree.driver"
         echo "其余不参与本次构建的改动（仅记录；空 = 没有）："
-        cat "$work/rest"
+        cat "$work/tree.rest"
     } > "$out"
-    ROOM_BENCH_PRODUCT_DIFF="$(cat "$work/product")"
-    ROOM_BENCH_DRIVER_DIFF="$(cat "$work/driver")"
+    ROOM_BENCH_PRODUCT_DIFF="$(cat "$work/tree.product")"
+    ROOM_BENCH_DRIVER_DIFF="$(cat "$work/tree.driver")"
     rm -rf -- "$work"
-    if [ -n "$hidden" ]; then
-        echo "room-bench.sh: 版本无法确认：这些产品文件被标记成 assume-unchanged 或 skip-worktree，git 不会报告它们的改动：" >&2
-        echo "$hidden" >&2
-        return 2
-    fi
     [ -z "$ROOM_BENCH_PRODUCT_DIFF" ] || return 1
     return 0
 }
@@ -594,7 +688,7 @@ room_bench_main() {
     case "${tree_status}" in
         0) echo "产品文件与待验 SHA ${SHA} 一致" ;;
         1)
-            echo "room-bench.sh: 工作目录的产品文件（Sources/、app/、Package.swift、Package.resolved）与待验 SHA ${SHA} 不一致，停下；不会去清理工作目录。差异：" >&2
+            echo "room-bench.sh: 工作目录的产品文件（$(room_bench_join "${ROOM_BENCH_PRODUCT_PATHS[@]}")）与待验 SHA ${SHA} 不一致，停下；不会去清理工作目录。差异：" >&2
             printf '%s\n' "$ROOM_BENCH_PRODUCT_DIFF" >&2
             exit 2 ;;
         *) exit 2 ;;
