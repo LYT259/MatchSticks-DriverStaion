@@ -63,6 +63,15 @@ public enum EvidenceWindowEnd {
         return (best, bound)
     }
 
+    /// 停机时延窗口（latencies.json）的终点：止于这个实例下一次被武装的时刻或它的进程结束；两道截止都没有，才往后看 `horizon` 这么久。
+    /// 兜底不能抢在下一次武装前面：房主异常退出后成员要等房间丢失上限 30 秒才退出房间，下一局在那之后才武装。
+    /// 兜底也取 30 秒的话，窗口会提前零点一秒收尾，兜底到下一次武装之间没人看——和 #373 提前 50 ms 收尾是同一类盲区。
+    public static func latencyEnd(after moment: UInt64, horizon: UInt64, nextArming: (at: UInt64, basis: Basis)?,
+                                  launchEnds: [UInt64?]) -> (at: UInt64, bound: Bound) {
+        let next = nextArming.flatMap { $0.at > moment ? $0 : nil }
+        return resolve(after: moment, fallback: next == nil ? moment &+ horizon : UInt64.max, nextArming: next, launchEnds: launchEnds)
+    }
+
     /// 一局里与「下一次武装」有关的三样：开赛命令的时刻、参赛实例、观察到的各参赛实例已武装的时刻。
     public typealias RoundArming = (startedAt: UInt64, participants: [String], armed: [String: UInt64])
 
