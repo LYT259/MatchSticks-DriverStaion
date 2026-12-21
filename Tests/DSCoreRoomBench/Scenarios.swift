@@ -626,11 +626,13 @@ extension BenchRun {
         return rounds.last(where: { $0.label == label })
     }
 
-    /// 记一个要量「事件 → 首个失能控制包」的时刻。
+    /// 记一个要量「事件 → 首个失能控制包」的时刻。事件时刻取实例处理完这条命令那一刻（tDone）：处理完之后不该再有使能包，
+    /// 所以这段窗口的使能包从它数起（after = handled）。实例处理时同步发出的那个失能包比 tDone 早一点，不算「之后的」。
     func noteLatency(_ name: String, _ handle: InstanceHandle, _ reply: [String: Any]?, limitMilliseconds: Double? = 200) {
         guard let reply, let done = (reply["tDone"] as? NSNumber)?.uint64Value else { return }
         latencyMoments.append(LatencyMoment(name: name, instance: handle.identifier, at: done,
-                                            issued: (reply["tIssued"] as? NSNumber)?.uint64Value ?? done, limitMilliseconds: limitMilliseconds))
+                                            issued: (reply["tIssued"] as? NSNumber)?.uint64Value ?? done, limitMilliseconds: limitMilliseconds,
+                                            after: .handled))
     }
 
     // MARK: 2P-1.9 ~ 2P-1.11 基础对局

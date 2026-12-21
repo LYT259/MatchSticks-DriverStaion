@@ -519,17 +519,21 @@ public enum EvidenceFiles {
         public var issued: UInt64?
         /// 合格上限（毫秒）。没记时为 nil：只重算数值，不下判定。
         public var limitMilliseconds: Double?
+        /// 事件之后不该有的使能包从哪里数起。
+        public var after: LatencyStart.After
 
-        public init(name: String, instance: String, at: UInt64, issued: UInt64?, limitMilliseconds: Double?) {
+        public init(name: String, instance: String, at: UInt64, issued: UInt64?, limitMilliseconds: Double?,
+                    after: LatencyStart.After = .firstDisabled) {
             self.name = name
             self.instance = instance
             self.at = at
             self.issued = issued
             self.limitMilliseconds = limitMilliseconds
+            self.after = after
         }
     }
 
-    private static let completeMoment = "moments 的每一条都读得出名称、实例、事件时刻与合格上限"
+    private static let completeMoment = "moments 的每一条都读得出名称、实例、事件时刻、合格上限与使能包从哪里数起（after，与发出时刻、事件时刻对得上）"
 
     /// latencies.json：联测时记下的关键时刻。
     public static func latencies(text: String?) -> (moments: [LatencyRecord], problems: [EvidenceProblem]) {
@@ -575,7 +579,22 @@ public enum EvidenceFiles {
                     continue
                 }
             }
-            moments.append(LatencyRecord(name: name, instance: instance, at: at, issued: issued, limitMilliseconds: limit))
+            // after：使能包从哪里数起。种类由两个时刻定：命令是先发出、实例再处理的，发出时刻早于事件时刻的是命令类（从处理完那一刻数起）；
+            // 外部计时的事件发出时刻就是事件时刻（实例要到失能才知道，从首个失能包数起）。更早的证据没记 after，就按这个推断；
+            // 记了也不能替它改口径——写了却与两个时刻对不上的，这一条判失败、不往下算。
+            // 发出时刻是 null（没记）就没法这样核对：没记 after 的按命令类算，只会更严；记着 firstDisabled 的对不上，同样判失败
+            let inferred: LatencyStart.After = issued == at ? .firstDisabled : .handled
+            let after: LatencyStart.After
+            if entry["after"] == nil || EvidenceValue.isNull(entry["after"]) {
+                after = inferred
+            } else if let value = EvidenceValue.text(entry["after"]), let read = LatencyStart.After(rawValue: value), read == inferred {
+                after = read
+            } else {
+                let want = inferred == .handled ? "handled（发出时刻早于事件时刻）" : "firstDisabled（发出时刻等于事件时刻）"
+                problems.append(.damaged("latencies.json", "after 是 \(want)", "\(position)（\(instance) \(name)）读到 \(EvidenceValue.describe(entry["after"]))"))
+                continue
+            }
+            moments.append(LatencyRecord(name: name, instance: instance, at: at, issued: issued, limitMilliseconds: limit, after: after))
         }
         return (moments, problems)
     }

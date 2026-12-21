@@ -617,6 +617,42 @@ func roomBenchZeroEnableCountFromTests() {
           "起算点之后使能包是 0 个，但记录在起算点之后就断了：不通过（\(truncated.problems)）")
 }
 
+// MARK: 停机时延窗口的起点
+
+func roomBenchLatencyStartTests() {
+    let handled = roomBenchStart + 5 * roomBenchZeroTick
+    let nextPacket = handled + 17 * roomBenchZeroTick   // 实例处理命令时同步发出的失能包比 tDone 早一点，下一个常规包要到这儿才来
+    check(LatencyStart.countFrom(after: .handled, at: handled, firstDisabled: nextPacket) == handled,
+          "命令类事件：从处理完那一刻数起，不等首个失能包")
+    check(LatencyStart.countFrom(after: .firstDisabled, at: handled, firstDisabled: nextPacket) == nextPacket,
+          "外部计时的事件：从事件之后的首个失能包数起，这之前照常发出的使能包是正当的")
+    check(LatencyStart.countFrom(after: .firstDisabled, at: handled, firstDisabled: nil) == nil
+              && LatencyStart.countFrom(after: .handled, at: handled, firstDisabled: nil) == handled,
+          "事件之后没有失能包：外部计时的交回调用方另判，命令类的照常从处理完那一刻数起")
+    check(LatencyStart.After(rawValue: "handled") == .handled && LatencyStart.After(rawValue: "firstDisabled") == .firstDisabled
+              && LatencyStart.After(rawValue: "soon") == nil,
+          "证据文件里的两个词与种类一一对应，别的词不认")
+
+    // 处理完之后、下一个常规包之前塞进一个使能包：实跑负对照 forged-enable-after-abort 落空的那一段
+    var read = ControlRecordRead()
+    read.packets = roomBenchRun(first: roomBenchStart, count: 3, enabled: true, mode: 2)
+    read.packets += [ControlPacket(at: handled - roomBenchZeroTick, enabled: false, mode: 2)]      // 处理命令时同步发出的失能包
+    read.packets += [ControlPacket(at: handled + 8 * roomBenchZeroTick, enabled: true, mode: 0)]   // 塞进来的
+    read.packets += roomBenchRun(first: nextPacket, count: 40, enabled: false, mode: 0)
+    let end = nextPacket + 39 * roomBenchZeroTick
+    let after = AfterMoment.compute(handled, in: read.packets)
+    check(after.firstDisabled == nextPacket && after.enabledAfterFirstDisable == 0,
+          "按「事件之后的首个失能包」找：同步发出的那个失能包比事件时刻早，不算；塞进来的使能包在它之前，也不数（修复前就是这样放过的）")
+    let strict = NoEnableCheck.verdict(read, from: handled, to: end,
+                                       countFrom: LatencyStart.countFrom(after: .handled, at: handled, firstDisabled: after.firstDisabled))
+    check(!strict.passed && strict.enabledPackets == 1 && strict.firstEnabledPacket == handled + 8 * roomBenchZeroTick,
+          "命令类事件从处理完那一刻数起：那一段里的使能包数到，不通过（\(strict.problems)）")
+    let lenient = NoEnableCheck.verdict(read, from: handled, to: end,
+                                        countFrom: LatencyStart.countFrom(after: .firstDisabled, at: handled, firstDisabled: after.firstDisabled))
+    check(lenient.passed && lenient.enabledPackets == 0,
+          "外部计时的事件照旧从首个失能包数起：事件那一瞬之后、失能之前的使能包是正当的（\(lenient.problems)）")
+}
+
 // MARK: 证据窗口的终点（#373）
 
 func roomBenchEvidenceWindowEndTests() {
@@ -1042,9 +1078,11 @@ func roomBenchEvidenceRegistryTests() {
     """
     let read = EvidenceFiles.latencies(text: moments)
     check(read.moments.count == 2 && read.problems.isEmpty
-              && read.moments.first == EvidenceFiles.LatencyRecord(name: "房主中止本局", instance: "H", at: 121303859412541, issued: 121303857400000, limitMilliseconds: 200)
-              && read.moments.last?.limitMilliseconds == nil && read.moments.last?.issued == 121475502445541,
-          "latencies.json：两个关键时刻原样读出；没记合格上限的那段上限是 nil（只重算数值，不下判定）")
+              && read.moments.first == EvidenceFiles.LatencyRecord(name: "房主中止本局", instance: "H", at: 121303859412541, issued: 121303857400000, limitMilliseconds: 200,
+                                                                   after: .handled)
+              && read.moments.last?.limitMilliseconds == nil && read.moments.last?.issued == 121475502445541
+              && read.moments.last?.after == .firstDisabled,
+          "latencies.json：两个关键时刻原样读出；没记合格上限的那段上限是 nil（只重算数值，不下判定）；没记 after 时命令类的从处理完那一刻数起，发出时刻与事件时刻相同的外部计时事件从首个失能包数起")
     check(EvidenceFiles.latencies(text: nil).moments.isEmpty && EvidenceFiles.latencies(text: nil).problems.isEmpty, "latencies.json 不在：没有关键时刻，也不算问题（调用方记未验证）")
     for (name, text) in [("被截断", "{\"moments\":[{\"instance\""), ("不是对象", "[1]"), ("moments 不是数组", "{\"moments\":\"none\"}")] {
         let damaged = EvidenceFiles.latencies(text: text)
@@ -1081,6 +1119,39 @@ func roomBenchEvidenceRegistryTests() {
     let badIssued = EvidenceFiles.latencies(text: latencyText("{\"instance\":\"H\",\"limitMilliseconds\":200,\"name\":\"n\",\"tEvent\":1,\"tIssued\":\"soon\"}"))
     check(badIssued.moments.count == 2 && badIssued.moments.first?.issued == nil && roomBenchMentions(badIssued.problems, severity: .damaged, "tIssued 是非负整数时间戳"),
           "发出时刻是字符串：这一段照常读出（只按事件处理完的时刻算），记失败问题（\(badIssued.problems.map(\.detail))）")
+    // after：使能包从哪里数起。种类由发出时刻与事件时刻定；写了就要与它们对得上，不能替它改口径
+    func latencyAfter(_ value: String, tIssued: String) -> (moments: [EvidenceFiles.LatencyRecord], problems: [EvidenceProblem]) {
+        EvidenceFiles.latencies(text: "{\"moments\":[{\"instance\":\"H\",\"after\":\(value),\"limitMilliseconds\":200,\"name\":\"n\",\"tEvent\":2,\"tIssued\":\(tIssued)}]}")
+    }
+    let consistentHandled = latencyAfter("\"handled\"", tIssued: "1")
+    check(consistentHandled.moments.first?.after == .handled && consistentHandled.problems.isEmpty,
+          "after 写了 handled，发出时刻早于事件时刻：对得上，从处理完那一刻数起")
+    let consistentExternal = latencyAfter("\"firstDisabled\"", tIssued: "2")
+    check(consistentExternal.moments.first?.after == .firstDisabled && consistentExternal.problems.isEmpty,
+          "after 写了 firstDisabled，发出时刻等于事件时刻：对得上，从首个失能包数起")
+    for (name, value, tIssued, rule, detail) in [
+        ("命令类写成 firstDisabled，想把口径放宽", "\"firstDisabled\"", "1", "after 是 handled（发出时刻早于事件时刻）", "字符串「firstDisabled」"),
+        ("外部计时写成 handled", "\"handled\"", "2", "after 是 firstDisabled（发出时刻等于事件时刻）", "字符串「handled」"),
+        ("不认识的词", "\"soon\"", "1", "after 是 handled（发出时刻早于事件时刻）", "字符串「soon」"),
+        ("数字", "5", "1", "after 是 handled（发出时刻早于事件时刻）", "数字 5"),
+        ("布尔值", "true", "1", "after 是 handled（发出时刻早于事件时刻）", "布尔值 1"),
+    ] {
+        let damaged = EvidenceFiles.latencies(text: "{\"moments\":[{\"instance\":\"H\",\"after\":\(value),\"limitMilliseconds\":200,\"name\":\"n\",\"tEvent\":2,\"tIssued\":\(tIssued)},"
+            + "{\"instance\":\"A\",\"limitMilliseconds\":null,\"name\":\"成员链路哑掉\",\"tEvent\":121475502445541,\"tIssued\":121475502445541}]}")
+        check(damaged.moments.count == 1 && damaged.moments.first?.name == "成员链路哑掉" && damaged.problems.count == 1
+                  && damaged.problems.first?.rule == rule && damaged.problems.first?.detail.contains(detail) == true,
+              "after \(name)：只拒这一条，记一条失败问题，说明里写明这一条该是什么（\(damaged.problems.map(\.rule))）")
+    }
+    let nullAfter = EvidenceFiles.latencies(text: latencyText("{\"instance\":\"H\",\"after\":null,\"limitMilliseconds\":200,\"name\":\"n\",\"tEvent\":2,\"tIssued\":1}"))
+    check(nullAfter.moments.first?.after == .handled && nullAfter.problems.isEmpty, "after 是 null：当作没记，命令类的从处理完那一刻数起")
+    // 发出时刻是 null（没记）：拿两个时刻核对不了 after。没记 after 的按命令类算，只会更严；记着 firstDisabled 的对不上，判失败
+    let nullIssued = EvidenceFiles.latencies(text: latencyText("{\"instance\":\"H\",\"limitMilliseconds\":200,\"name\":\"n\",\"tEvent\":2,\"tIssued\":null}"))
+    check(nullIssued.moments.count == 2 && nullIssued.moments.first?.after == .handled && nullIssued.problems.isEmpty,
+          "发出时刻是 null、没记 after：按命令类算，从处理完那一刻数起，不记问题（\(nullIssued.problems.map(\.detail))）")
+    let nullIssuedRelaxed = latencyAfter("\"firstDisabled\"", tIssued: "null")
+    check(nullIssuedRelaxed.moments.isEmpty && nullIssuedRelaxed.problems.count == 1
+              && nullIssuedRelaxed.problems.first?.rule == "after 是 handled（发出时刻早于事件时刻）",
+          "发出时刻是 null、after 写 firstDisabled：对不上，判失败（\(nullIssuedRelaxed.problems.map(\.detail))）")
 
     // sync-deviation.json 的 perRound 与 summary.json
     let sync = EvidenceFiles.endings(text: "{\"perRound\":[{\"completesNaturally\":true,\"label\":\"clean-1\",\"tEnd\":121273623241750},{\"completesNaturally\":false,\"label\":\"abort\",\"tEnd\":121308852297000}]}")
@@ -1176,6 +1247,7 @@ func runRoomBenchEvidenceTests() {
     runTest("roomBenchZeroEnableCountFrom", roomBenchZeroEnableCountFromTests)
     runTest("roomBenchRecordCoverage", roomBenchRecordCoverageTests)
     runTest("roomBenchEvidenceWindowEnd", roomBenchEvidenceWindowEndTests)
+    runTest("roomBenchLatencyStart", roomBenchLatencyStartTests)
     runTest("roomBenchEvidenceValue", roomBenchEvidenceValueTests)
     runTest("roomBenchEvidenceRounds", roomBenchEvidenceRoundsTests)
     runTest("roomBenchEvidenceLaunches", roomBenchEvidenceLaunchesTests)
