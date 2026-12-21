@@ -77,6 +77,7 @@ public enum NoEnableCheck {
         if read.missingTimestamp > 0 { problems.append("记录里有 \(read.missingTimestamp) 个控制包缺时间戳或时间戳无效") }
         if !read.unreadable.isEmpty { problems.append("窗口里有 \(read.unreadable.count) 个控制包判读不了（没有使能位或模式）") }
         if read.outOfOrder > 0 { problems.append("窗口里有 \(read.outOfOrder) 处控制包时间逆序") }
+        if read.reversedTimestamps > 0 { problems.append("记录里有 \(read.reversedTimestamps) 处控制包时间逆序（不限窗口）") }
 
         // 证据盖住整个窗口：开头、相邻两包之间、结尾都不能有超过容差的空档
         problems += coverage(read, from: from, to: to)

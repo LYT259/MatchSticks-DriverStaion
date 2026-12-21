@@ -665,10 +665,11 @@ final class BenchRun: @unchecked Sendable {
         }
         let usable = !rounds.isEmpty && roundLines.rejectedLines == 0
 
-        // 待验提交号（只用在汇总里）
+        // 待验提交号：每次联测收尾都会写 summary.json，离线重算的汇总要靠它写明验的是哪个提交
         let summary = file("summary.json")
-        if summary.present, EvidenceFiles.baselineSHA(text: summary.text) == nil {
-            damaged.append(.damaged("summary.json", "是带待验提交号的 JSON 对象", "解析不出来"))
+        if EvidenceFiles.baselineSHA(text: summary.text) == nil {
+            damaged.append(.damaged("summary.json", "是带待验提交号（字符串 baselineSHA）的 JSON 对象",
+                                    summary.present ? "读不出待验提交号" : "证据目录里没有这个文件"))
         }
 
         // 各局的结束时刻与是否自然跑完
@@ -761,6 +762,15 @@ final class BenchRun: @unchecked Sendable {
             }
         }
         launchNotes = unknown.filter { $0.file == "cleanup.json" }.map(\.detail)
+        // 到收尾结束所有进程都已退出，之后不可能再有控制包。整份记录的最后一个控制包晚于收尾结束时刻，只可能是时刻写坏了或被改过
+        // （比如把一个使能包的时刻挪到遥远的将来，好让它落在所有窗口之外）。没有记收尾结束时刻的更早证据不查
+        if let ended = launches.endedAt {
+            for identifier in EvidenceFiles.instances {
+                guard let last = ControlRecord.lastPacket(at: controlRecordFiles(identifier)), last > ended else { continue }
+                damaged.append(.damaged("\(identifier)/control.jsonl", "控制包时刻不晚于收尾结束时刻",
+                                        "\(identifier) 的最后一个控制包在 \(last)，晚于 cleanup.json 的 endedAt \(ended)"))
+            }
+        }
 
         // 登记过的零使能断言（有 zero-enable-windows.json 的证据才有）。文件不在、或者一条都没有：这些断言在这里没法重判，记未验证
         let registry = file("zero-enable-windows.json")
@@ -1470,8 +1480,12 @@ final class BenchRun: @unchecked Sendable {
                                         "limitMilliseconds": moment.limitMilliseconds.map { NSNumber(value: $0) } ?? NSNull()]
             if let first = after.firstDisabled {
                 let sinceDone = Double(first &- moment.at) / 1_000_000
-                // 发出时刻晚于首个失能包只可能是证据坏了（读的时候已经记过）：不拿无符号相减去减出一个天文数字
-                let sinceIssued = moment.issued > 0 && moment.issued <= first ? Double(first &- moment.issued) / 1_000_000 : sinceDone
+                // 命令先发出、实例才有反应：发出时刻晚于首个失能包只可能是证据坏了。记下来，相减时不拿它去减出一个天文数字
+                if moment.issued > first {
+                    check("证据完整性", "latencies.json：发出时刻不晚于这个实例的首个失能控制包", false,
+                          "\(moment.name)：\(moment.instance) 的 tIssued \(moment.issued) 晚于首个失能控制包 \(first)")
+                }
+                let sinceIssued = moment.issued <= first ? Double(first &- moment.issued) / 1_000_000 : sinceDone
                 // 处理完之后、到窗口结束之前不该再有使能包。数使能包之前先看这段记录站不站得住、全不全：
                 // 只数读得出来的使能包，记录是空的或者中途断了也会得到 0 个（#311）
                 let verdict = NoEnableCheck.verdict(record, from: moment.at, to: until, countFrom: first)

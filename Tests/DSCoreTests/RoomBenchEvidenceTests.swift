@@ -527,7 +527,8 @@ func roomBenchZeroEnableCoverageTests() {
 
     // 整局零使能包（没参赛、起跑被拒）：窗口从开赛那一刻起算，开赛前的使能包（大厅里手动使能过）不算
     func disabled(_ line: String) -> String { line.replacingOccurrences(of: "\"enabled\":true", with: "\"enabled\":false") }
-    let lobby = roomBenchRun(first: roomBenchStart - 3 * roomBenchSecond, count: 10, enabled: true, mode: 0).map {
+    // 大厅里的包排在这份记录的最前面（比场景的第一行还早），文件里的先后与时间先后一致
+    let lobby = roomBenchRun(first: RoomBenchZeroScenario.firstLine - 3 * roomBenchSecond, count: 10, enabled: true, mode: 0).map {
         roomBenchControlLine($0.at, enabled: true, mode: 0)
     }
     let neverStarted = lobby + scenario.lines().map(disabled)
@@ -656,7 +657,7 @@ private func roomBenchValue(_ json: String) -> Any? {
 }
 
 private let roomBenchCleanup = """
-{"beganAt":121538424309291,"exits":{"A#1":{"exitedDuringScenario":false},"H#1":{"exitedDuringScenario":true,"status":9},"H#2":{"exitedDuringScenario":true}},"launchDirectories":{"A":["/evidence/A"],"B":["/evidence/B"],"C":["/evidence/C"],"H":["/evidence/H","/evidence/H-2"]},"launchEnds":{"A":[121538574651333],"B":[121538499483875],"C":[121538424342083],"H":[121494569690125,121529971818750]}}
+{"beganAt":121538424309291,"endedAt":121538600000000,"exits":{"A#1":{"exitedDuringScenario":false},"H#1":{"exitedDuringScenario":true,"status":9},"H#2":{"exitedDuringScenario":true}},"launchDirectories":{"A":["/evidence/A"],"B":["/evidence/B"],"C":["/evidence/C"],"H":["/evidence/H","/evidence/H-2"]},"launchEnds":{"A":[121538574651333],"B":[121538499483875],"C":[121538424342083],"H":[121494569690125,121529971818750]}}
 """
 
 private func roomBenchRoundLine(label: String = "clean-1") -> String {
@@ -803,8 +804,8 @@ func roomBenchEvidenceLaunchesTests() {
     let (good, noProblems) = roomBenchReconciled { _ in }
     check(noProblems.isEmpty && good.directories == ["A": ["A"], "B": ["B"], "C": ["C"], "H": ["H", "H-2"]]
               && good.ends == ["A": [121538574651333], "B": [121538499483875], "C": [121538424342083], "H": [121494569690125, 121529971818750]]
-              && good.beganAt == 121538424309291 && good.exitedInScenario == ["H#1", "H#2"] && good.recordsEnds && good.unreadableEnds.isEmpty,
-          "完好的 cleanup.json：目录只取最后一段、结束时刻逐项读出、收尾开始时刻与场景中退出的进程都对，没有问题")
+              && good.beganAt == 121538424309291 && good.endedAt == 121538600000000 && good.exitedInScenario == ["H#1", "H#2"] && good.recordsEnds && good.unreadableEnds.isEmpty,
+          "完好的 cleanup.json：目录只取最后一段、结束时刻逐项读出、收尾开始与结束时刻、场景中退出的进程都对，没有问题")
 
     // #374 的原例：launchEnds.H 比证据目录少一项。修复前在这里按目录数硬取下标，越界崩溃
     let (short, shortProblems) = roomBenchReconciled { $0.launchEnds["H"] = [121494569690125] }
@@ -884,6 +885,21 @@ func roomBenchEvidenceLaunchesTests() {
     // 只在更早的证据里用得上的两项
     let badBegan = roomBenchLaunches { $0.root["beganAt"] = "soon" }
     check(badBegan.launches.beganAt == nil && roomBenchMentions(badBegan.problems, severity: .damaged, "beganAt 是非负整数时间戳"), "beganAt 是字符串：记失败问题（\(badBegan.problems.map(\.detail))）")
+    // 收尾结束时刻：控制包不可能晚于它，所以它也得读得对
+    let badEnded = roomBenchLaunches { $0.root["endedAt"] = "later" }
+    check(badEnded.launches.endedAt == nil && roomBenchMentions(badEnded.problems, severity: .damaged, "endedAt 是非负整数时间戳"), "endedAt 是字符串：记失败问题（\(badEnded.problems.map(\.detail))）")
+    let earlyEnded = roomBenchLaunches { $0.root["endedAt"] = 121538424309290 }
+    check(earlyEnded.launches.endedAt == 121538424309290 && roomBenchMentions(earlyEnded.problems, severity: .damaged, "收尾结束时刻不早于收尾开始时刻"),
+          "endedAt 比 beganAt 早 1 纳秒：记失败问题（\(earlyEnded.problems.map(\.detail))）")
+    let noBegan = roomBenchLaunches { $0.root.removeValue(forKey: "beganAt") }
+    check(noBegan.launches.beganAt == nil && noBegan.problems.count == 1 && roomBenchMentions(noBegan.problems, severity: .damaged, "beganAt 是非负整数时间戳"),
+          "没有 beganAt：记失败问题（\(noBegan.problems.map(\.detail))）")
+    let noEnded = roomBenchLaunches { $0.root.removeValue(forKey: "endedAt") }
+    check(noEnded.launches.endedAt == nil && noEnded.problems.count == 1 && roomBenchMentions(noEnded.problems, severity: .damaged, "endedAt 是非负整数时间戳"),
+          "没有 endedAt：记失败问题（\(noEnded.problems.map(\.detail))）")
+    let noExits = roomBenchLaunches { $0.root.removeValue(forKey: "exits") }
+    check(noExits.launches.exitedInScenario.isEmpty && noExits.problems.count == 1 && roomBenchMentions(noExits.problems, severity: .damaged, "exits 是对象"),
+          "没有 exits：记失败问题（\(noExits.problems.map(\.detail))）")
     let badExits = roomBenchLaunches { $0.root["exits"] = [1, 2] }
     check(badExits.launches.exitedInScenario.isEmpty && roomBenchMentions(badExits.problems, severity: .damaged, "exits 是对象"), "exits 是数组：记失败问题（\(badExits.problems.map(\.detail))）")
     let badExit = roomBenchLaunches { $0.exits["A#1"] = 5 }
@@ -1019,6 +1035,30 @@ func roomBenchEvidenceArithmeticTests() {
     let verdict = NoEnableCheck.verdict(read, from: roomBenchStart, to: roomBenchStart + roomBenchSecond)
     check(!verdict.passed && verdict.enabledPackets == 0 && verdict.problems.contains { $0.contains("缺时间戳或时间戳无效") },
           "这样的记录交给零使能判定：数到的使能包是 0 个，仍然不通过（\(verdict.problems)）")
+    check(read.reversedTimestamps == 0, "时刻超出范围的包不参与先后的比较：剩下的包按序，整份记录没有逆序")
+
+    // 时刻还在范围内、只是离谱地远的使能包：落在所有窗口之外，窗口里的读数是干净的。
+    // 整份记录的先后里看得出倒退，照样不通过
+    let farFuture = directory.appendingPathComponent("far-future.jsonl")
+    let far = roomBenchStart + 9_000_000_000_000_000_000
+    try? ([roomBenchControlLine(roomBenchStart, enabled: false, mode: 0), roomBenchControlLine(far, enabled: true, mode: 0),
+           roomBenchControlLine(roomBenchStart + roomBenchSecond / 50, enabled: false, mode: 0),
+           roomBenchControlLine(roomBenchStart + roomBenchSecond, enabled: false, mode: 0)].joined(separator: "\n") + "\n")
+        .write(toFile: farFuture.path, atomically: true, encoding: .utf8)
+    let hidden = ControlRecord.read(files: [farFuture.path], from: roomBenchStart, to: roomBenchStart + roomBenchSecond)
+    check(hidden.packets.count == 3 && hidden.packets.allSatisfy { !$0.enabled } && hidden.reversedTimestamps == 1 && hidden.outOfOrder == 0 && hidden.missingTimestamp == 0,
+          "时刻挪到 9000 秒之后的使能包：窗口里只剩 3 个失能包，窗口内没有逆序，整份记录有 1 处逆序（得到 \(hidden.reversedTimestamps) 处）")
+    check(hidden.narrowed(from: roomBenchStart, to: roomBenchStart + roomBenchSecond / 2).reversedTimestamps == 1, "收窄窗口也不丢整份记录的逆序")
+    // 排在文件最末尾的离谱时刻：后面没有包可以比先后，靠整份记录的最后一个时刻对上收尾结束时刻来发现
+    let trailing = directory.appendingPathComponent("trailing.jsonl")
+    try? ([roomBenchControlLine(roomBenchStart, enabled: false, mode: 0), roomBenchControlLine(roomBenchStart + roomBenchSecond, enabled: false, mode: 0),
+           roomBenchControlLine(far, enabled: true, mode: 0)].joined(separator: "\n") + "\n").write(toFile: trailing.path, atomically: true, encoding: .utf8)
+    check(ControlRecord.lastPacket(at: [trailing.path]) == far, "整份记录最后一个控制包的时刻读得出（不限窗口）：\(ControlRecord.lastPacket(at: [trailing.path]).map { "\($0)" } ?? "nil")")
+    check(ControlRecord.lastPacket(at: [trailing.path, farFuture.path]) == far && ControlRecord.lastPacket(at: [directory.appendingPathComponent("none.jsonl").path]) == nil,
+          "多份文件取最晚的；文件不在是 nil")
+    let hiddenVerdict = NoEnableCheck.verdict(hidden, from: roomBenchStart, to: roomBenchStart + roomBenchSecond)
+    check(!hiddenVerdict.passed && hiddenVerdict.enabledPackets == 0 && hiddenVerdict.problems.contains { $0.contains("时间逆序（不限窗口）") },
+          "这样的记录交给零使能判定：窗口里数到的使能包是 0 个，仍然不通过（\(hiddenVerdict.problems)）")
 }
 
 /// 联测驱动证据分析的全部回归。

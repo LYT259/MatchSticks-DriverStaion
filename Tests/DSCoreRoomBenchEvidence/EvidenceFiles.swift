@@ -280,6 +280,8 @@ public enum EvidenceFiles {
         /// 每个实例历次进程的结束时刻，与 directories 一一对应；没记下的是 nil。
         public var ends: [String: [UInt64?]] = [:]
         public var beganAt: UInt64?
+        /// 收尾结束的时刻（cleanup.json 的 endedAt）。到这时所有进程都已退出，之后不可能再有控制包。
+        public var endedAt: UInt64?
         /// 场景进行中就退出的进程（「实例#第几次」）。
         public var exitedInScenario: Set<String> = []
         /// 文件里有没有 launchEnds。更早的驱动不写这一项，那时还活着的进程以收尾开始那一刻为界。
@@ -361,25 +363,30 @@ public enum EvidenceFiles {
                 launches.unreadableEnds.formUnion(instances)
             }
         }
-        if object["beganAt"] != nil {
-            if let began = EvidenceValue.timestamp(object["beganAt"]) {
-                launches.beganAt = began
-            } else {
-                problems.append(.damaged("cleanup.json", "beganAt 是非负整数时间戳", "读到 \(EvidenceValue.describe(object["beganAt"]))"))
-            }
+        // 收尾开始、收尾结束、各进程的退出记录：写出 cleanup.json 的每一版驱动都记，缺了就是证据不全
+        if let began = EvidenceValue.timestamp(object["beganAt"]) {
+            launches.beganAt = began
+        } else {
+            problems.append(.damaged("cleanup.json", "beganAt 是非负整数时间戳", "读到 \(EvidenceValue.describe(object["beganAt"]))"))
         }
-        if object["exits"] != nil {
-            if let exits = EvidenceValue.object(object["exits"]) {
-                for (key, value) in exits.sorted(by: { $0.key < $1.key }) {
-                    guard let entry = EvidenceValue.object(value) else {
-                        problems.append(.damaged("cleanup.json", "exits 的每一项是对象", "\(key)：读到 \(EvidenceValue.describe(value))"))
-                        continue
-                    }
-                    if EvidenceValue.flag(entry["exitedDuringScenario"]) == true { launches.exitedInScenario.insert(key) }
-                }
-            } else {
-                problems.append(.damaged("cleanup.json", "exits 是对象", "读到 \(EvidenceValue.describe(object["exits"]))"))
+        if let ended = EvidenceValue.timestamp(object["endedAt"]) {
+            launches.endedAt = ended
+            if let began = launches.beganAt, ended < began {
+                problems.append(.damaged("cleanup.json", "收尾结束时刻不早于收尾开始时刻", "endedAt \(ended) 早于 beganAt \(began)"))
             }
+        } else {
+            problems.append(.damaged("cleanup.json", "endedAt 是非负整数时间戳", "读到 \(EvidenceValue.describe(object["endedAt"]))"))
+        }
+        if let exits = EvidenceValue.object(object["exits"]) {
+            for (key, value) in exits.sorted(by: { $0.key < $1.key }) {
+                guard let entry = EvidenceValue.object(value) else {
+                    problems.append(.damaged("cleanup.json", "exits 的每一项是对象", "\(key)：读到 \(EvidenceValue.describe(value))"))
+                    continue
+                }
+                if EvidenceValue.flag(entry["exitedDuringScenario"]) == true { launches.exitedInScenario.insert(key) }
+            }
+        } else {
+            problems.append(.damaged("cleanup.json", "exits 是对象", "读到 \(EvidenceValue.describe(object["exits"]))"))
         }
         return (launches, problems)
     }
