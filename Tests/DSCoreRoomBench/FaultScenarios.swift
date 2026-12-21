@@ -60,6 +60,10 @@ extension BenchRun {
                       self.check("2P-1.8", "Auto 段撤去全局停机监听：A 当帧失能并作废本局（globalStopLost），H 与 B 不受影响",
                                  aborted && self.isEnabled(self.host) && self.isEnabled(self.memberB), "reason=\(self.runReason(self.memberA))")
                       _ = self.memberA.call(["cmd": "globalStop", "state": "ready"])
+                  }, beforeStartCommand: {
+                      // 负对照：在下一局（就是这一局）开赛命令之前，往上一段零使能窗口原先漏检的那一段里塞一个使能包（正常联测里什么也不做）。
+                      // 上一段是 race-teleop 里 A 自过渡段失能之后到它再一次被武装之前；原先窗口提前 50 ms 收尾，这个包查不到（#373）
+                      self.negativeControl("gate-loss-auto", "A", at: .beforeStartCommand)
                   }), completesNaturally: false)
         expectNeverEnabled("gate-loss-auto", "A", item: "2P-1.8", what: "Auto 段门禁失效的 A 自失能之后", after: .firstDisable)
     }

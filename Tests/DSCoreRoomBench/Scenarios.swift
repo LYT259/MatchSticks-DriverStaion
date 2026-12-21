@@ -421,6 +421,8 @@ extension BenchRun {
         var beforeTeleop: (() -> Void)?
         /// Teleop 边界后约 0.7 秒。
         var duringTeleop: (() -> Void)?
+        /// 房主发出这一局开赛命令之前。只给负对照用（把一个使能包塞进上一段零使能窗口原先漏检的那几十毫秒里）；正常联测里它什么也不做。
+        var beforeStartCommand: (() -> Void)?
         /// 这局里故意在起跑前拦下的参赛实例（门禁失效、起跑被拒）。它们不该起跑，不计入「全部起跑」，各有专门的断言。
         var expectedNotStarting: [String] = []
     }
@@ -459,6 +461,7 @@ extension BenchRun {
         }
         let canStart = benchPath(host.status(), "room.start") as? [String: Any] ?? [:]
         check(item, "\(label)：房主 canStart = true", (canStart["canStart"] as? Bool) == true, "\(canStart)")
+        hooks.beforeStartCommand?()
         var round = Round(label: label, item: item, participants: participants, schedule: (auto, transition, teleop), startedAt: benchNowNS())
         let started = host.room("start_match")
         check(item, "\(label)：房主发起同步开赛", (started["ok"] as? Bool) == true, "\(started["code"] ?? "ok")")
@@ -467,7 +470,22 @@ extension BenchRun {
         // 武装倒数。统一开赛时刻取房主的权威时间线：状态里的 startIn 是房主出状态那一刻算的余量，
         // 加上实例回包时读的钟就是它（同机各进程读同一个单调钟，见 clock-calibration.json）。
         // 不拿编排器轮询「看到使能」的时刻当起点，那个时刻带着轮询延迟。
-        let armed = benchWait(timeout: 3) { participants.allSatisfy { self.runState(self.instance($0)) == "armed" } }
+        //
+        // 轮询时顺手记下各台被观察到已武装的时刻（状态回复里的 tDone，不早于它真正被武装的那一刻）：
+        // 「之后到下一次武装之前不该有使能包」的事后判定以它为终点（#373）。原先按开赛命令再往前留 50 ms 估，
+        // 而武装发生在命令之后，紧挨着武装的那几十毫秒就没被检查过
+        var observedArmed: [String: UInt64] = [:]
+        let armed = benchWait(timeout: 3) {
+            for identifier in participants where observedArmed[identifier] == nil {
+                if let reply = self.instance(identifier).call(["cmd": "status"]), (reply["ok"] as? Bool) == true,
+                   benchText(reply["result"], "room.run.state") == "armed",
+                   let done = (reply["tDone"] as? NSNumber)?.uint64Value {
+                    observedArmed[identifier] = done
+                }
+            }
+            return observedArmed.count == participants.count
+        }
+        round.armedAt = observedArmed
         guard let armedReply = host.call(["cmd": "status"]), let armedDone = (armedReply["tDone"] as? NSNumber)?.uint64Value,
               let armedView = armedReply["result"] as? [String: Any] else { return nil }
         let first = benchDouble(armedView, "room.run.startIn") ?? -1
@@ -554,7 +572,9 @@ extension BenchRun {
         rounds.append(round)
         roundLog?.write(["label": label, "item": item, "participants": participants, "tStartCommand": NSNumber(value: round.startedAt),
                          "tStartAt": NSNumber(value: startAt), "tAutoBegan": NSNumber(value: autoBegan), "auto": NSNumber(value: auto),
-                         "transition": NSNumber(value: transition), "teleop": NSNumber(value: teleop)])
+                         "transition": NSNumber(value: transition), "teleop": NSNumber(value: teleop),
+                         // 各台被观察到已武装的时刻：事后「之后到下一次武装之前不该有使能包」的窗口以它为终点（#373）
+                         "tArmed": round.armedAt.mapValues { NSNumber(value: $0) }])
         return round
     }
 
@@ -676,6 +696,10 @@ extension BenchRun {
                                  ["A", "B"].allSatisfy { benchText(self.instance($0).status(), "room.link") == "connected" }, "")
                       // 负对照：让被停下的 A 从此不再写控制包记录，看事后「停机之后零使能包」的断言会不会被空记录蒙过去
                       self.negativeControl("local-stop", "A", at: .localStop)
+                  }, beforeStartCommand: {
+                      // 负对照：房主中止本局之后、这一局开赛命令之前，往房主的记录里塞一个使能包（正常联测里什么也不做）。
+                      // 中止之后的零使能窗口原先提前 50 ms 收尾，这个包查不到（#373）
+                      self.negativeControl("local-stop", "H", at: .beforeStartCommand)
                   }))
 
         // Space 急停：停本车并锁存；其他车不受影响；复位后不自动使能

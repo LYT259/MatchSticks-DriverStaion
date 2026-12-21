@@ -111,6 +111,7 @@ public enum EvidenceFiles {
     public static let maxLimitMilliseconds: Double = 3_600_000
 
     private static let completeRound = "每一行都是完整的局次记录"
+    private static let armedRule = "tArmed 里有每个参赛实例的武装时刻，在开赛命令之后、统一开赛时刻之前"
 
     // MARK: rounds.jsonl
 
@@ -126,8 +127,12 @@ public enum EvidenceFiles {
         public var startCommand: UInt64
         /// 统一开赛时刻（房主权威时间线）。读不出来时为 nil：迟到量不重算，别的不受影响。
         public var startAt: UInt64?
+        /// 编排器观察到各个参赛实例已武装的时刻（tArmed，实例名 → 时刻）。「之后到下一次武装之前不该有使能包」的窗口以它为终点（#373）。
+        /// 更早的证据没有这一项，或是空的：窗口终点退而取下一局开赛命令的时刻。
+        public var armed: [String: UInt64]
 
-        public init(label: String, item: String, participants: [String], auto: Int, transition: Int, teleop: Int, startCommand: UInt64, startAt: UInt64?) {
+        public init(label: String, item: String, participants: [String], auto: Int, transition: Int, teleop: Int, startCommand: UInt64, startAt: UInt64?,
+                    armed: [String: UInt64] = [:]) {
             self.label = label
             self.item = item
             self.participants = participants
@@ -136,6 +141,7 @@ public enum EvidenceFiles {
             self.teleop = teleop
             self.startCommand = startCommand
             self.startAt = startAt
+            self.armed = armed
         }
     }
 
@@ -151,6 +157,8 @@ public enum EvidenceFiles {
     public static func rounds(lines: [String]) -> RoundLines {
         var result = RoundLines()
         var seen: [String: Int] = [:]
+        var armedMentioned = false
+        var roundsWithoutArmed: [(number: Int, label: String)] = []
         for (index, line) in lines.enumerated() {
             let number = index + 1
             guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
@@ -162,6 +170,7 @@ public enum EvidenceFiles {
                 reject("不是合法的 JSON 对象")
                 continue
             }
+            armedMentioned = armedMentioned || object["tArmed"] != nil
             func absent(_ key: String, _ expectation: String) -> Bool {
                 guard object[key] == nil else { return false }
                 reject("没有 \(key)（应为\(expectation)）")
@@ -206,13 +215,48 @@ public enum EvidenceFiles {
                 result.problems.append(.damaged("rounds.jsonl", "统一开赛时刻晚于开赛命令", "第 \(number) 行（\(label)）：tStartAt \(at) 不晚于 tStartCommand \(command)"))
                 startAt = nil
             }
+            // 武装时刻（#373）：有这一项就得对得上——只列参赛实例、每个参赛实例都有、时刻在开赛命令之后、统一开赛时刻之前。
+            // 不对的条目不采信。更早的证据整个没有这一项，不算问题（窗口终点退而取开赛命令的时刻，依据写明）
+            var armed: [String: UInt64] = [:]
+            if object["tArmed"] != nil {
+                if let listed = EvidenceValue.object(object["tArmed"]) {
+                    let foreign = listed.keys.filter { !participants.contains($0) }.sorted()
+                    if !foreign.isEmpty {
+                        result.problems.append(.damaged("rounds.jsonl", armedRule,
+                                                        "第 \(number) 行（\(label)）的 tArmed 里有不是参赛实例的：\(foreign.joined(separator: "、"))"))
+                    }
+                    var faults: [String] = []
+                    for identifier in participants {
+                        if let at = EvidenceValue.timestamp(listed[identifier]), at > command, startAt.map({ at < $0 }) ?? true {
+                            armed[identifier] = at
+                        } else {
+                            faults.append("\(identifier) 读到 \(EvidenceValue.describe(listed[identifier]))")
+                        }
+                    }
+                    if !faults.isEmpty {
+                        result.problems.append(.damaged("rounds.jsonl", armedRule,
+                                                        "第 \(number) 行（\(label)）的 tArmed 里\(faults.joined(separator: "，"))，应在开赛命令 \(command) 之后、统一开赛时刻之前"))
+                    }
+                } else {
+                    result.problems.append(.damaged("rounds.jsonl", "tArmed 是「实例名 → 武装时刻」",
+                                                    "第 \(number) 行（\(label)）的 tArmed 读到 \(EvidenceValue.describe(object["tArmed"]))"))
+                }
+            } else {
+                roundsWithoutArmed.append((number, label))
+            }
             if let first = seen[label] {
                 result.problems.append(.damaged("rounds.jsonl", "标签不重复", "第 \(number) 行的标签 \(label) 与第 \(first) 行重复"))
             } else {
                 seen[label] = number
             }
             result.rounds.append(Round(label: label, item: EvidenceValue.text(object["item"]) ?? "", participants: participants,
-                                       auto: Int(auto), transition: Int(transition), teleop: Int(teleop), startCommand: command, startAt: startAt))
+                                       auto: Int(auto), transition: Int(transition), teleop: Int(teleop), startCommand: command, startAt: startAt,
+                                       armed: armed))
+        }
+        // 记武装时刻的驱动每一局都写这一项：别的局有、这一局没有，就是证据不全
+        if armedMentioned, !roundsWithoutArmed.isEmpty {
+            let whereText = roundsWithoutArmed.map { "第 \($0.number) 行（\($0.label)）" }.joined(separator: "、")
+            result.problems.append(.damaged("rounds.jsonl", "每一局都记了武装时刻", "没有 tArmed：\(whereText)"))
         }
         return result
     }
