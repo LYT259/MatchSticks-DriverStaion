@@ -384,6 +384,38 @@ assert_contains "test-ui 独立运行也默认静音" scripts/test-ui.sh \
 assert_contains "UI 测试二进制拒绝有声运行" Tests/MatchSticksDriverStaionUITests/main.swift \
     'guard SoundOutputMute.isMuted() else'
 
+echo "== 原生 UI 测试入口：数据目录隔离（#338；行为回归在 scripts/test-ui-data-isolation.sh）=="
+if awk '
+    /^matchsticks_ui_test_data_enter$/ { enter = NR }
+    /matchsticks_ui_test_(run_host|guard_selfcheck)/ { if (!launch) launch = NR }
+    END { exit (enter && launch && enter < launch) ? 0 : 1 }' scripts/test-ui.sh; then
+    ok "test-ui 先进入数据目录隔离，之后才启动宿主"
+else
+    bad "test-ui 没有在启动宿主之前进入数据目录隔离"
+fi
+if awk '/^ *\.build\/MatchSticksDriverStaionUIStateTests/ { direct = 1 } END { exit direct ? 1 : 0 }' scripts/test-ui.sh; then
+    ok "test-ui 的每一趟宿主都经隔离启动函数启动，不再直接启动"
+else
+    bad "test-ui 里有直接启动宿主的行（不经 matchsticks_ui_test_run_host）"
+fi
+assert_contains "test-ui 的收尾先结束自己拉起的宿主、删自建的数据目录" scripts/test-ui.sh \
+    'matchsticks_ui_test_data_cleanup'
+assert_contains "test-ui 把信号转成 exit，EXIT trap 才收得了尾" scripts/test-ui.sh "trap 'exit 143' TERM"
+assert_contains "test-ui 跑完后核对替身里的正式数据目录" scripts/test-ui.sh \
+    'matchsticks_ui_test_data_verify'
+assert_contains "test-ui 没跑到最后却以 0 退出时判失败（macOS bash 3.2 的假绿）" scripts/test-ui.sh \
+    'MATCHSTICKS_UI_TEST_REACHED_END'
+assert_contains "UI 测试二进制没有数据目录覆盖值就拒绝启动" Tests/MatchSticksDriverStaionUITests/main.swift \
+    'UITestDataIsolation.defect()'
+assert_contains "数据目录覆盖值指回正式位置也算没隔离" Tests/MatchSticksDriverStaionUITests/UITestDataIsolation.swift \
+    '覆盖值就是正式的 Application Support'
+assert_contains "隔离辅助脚本建不出运行目录就停，不回退" scripts/ui-test-data-isolation.sh \
+    '不会改用正式数据目录'
+assert_contains "调用者指定的数据目录退出时不删" scripts/ui-test-data-isolation.sh \
+    '退出时不删'
+assert_absent "validate-all 不替各测试脚本预设数据目录（由 test-ui 自己建）" scripts/validate-all.sh \
+    'export MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT'
+
 echo "== 遥测双语专项：不依赖系统语言与英文表是否加载 =="
 assert_contains "test-ui 为双语专项组装 DSCore 资源包" scripts/test-ui.sh \
     'DSCORE_BUNDLE="$PWD/.build/uitest/DSCoreResources/MatchSticksDriverStaion_DSCore.bundle"'

@@ -400,12 +400,26 @@ public final class NT4Server: @unchecked Sendable {
         for handle in sessions.map(\.handle) + dropped { handle.shutdownAndClose() }
     }
 
+    /// 只有仍拥有当前共享监听状态的线程才能把这一轮标成失败。尚未发布的 listener 不在共享状态里；
+    /// 已发布的 listener 同时核对代次与对象身份。描述符仍由各自的 CloseOnce 在锁外关闭。
+    private func markListenerFailed(generation: Int, publishedListener: CloseOnce? = nil) {
+        lock.lock()
+        let ownsListener = publishedListener.map { self.listener === $0 } ?? (self.listener == nil)
+        guard runningFlag, generation == lifecycleGeneration, ownsListener else {
+            lock.unlock()
+            return
+        }
+        runningFlag = false
+        if publishedListener != nil { listener = nil }
+        lock.unlock()
+    }
+
     // MARK: 监听与握手
 
     private func listenLoop(loopbackOnly: Bool, generation: Int) {
         let fd = SocketCompat.tcpSocket()
         guard fd >= 0 else {
-            lock.lock(); runningFlag = false; lock.unlock()
+            markListenerFailed(generation: generation)
             onLog?(tr("NT4 socket 创建失败"))
             return
         }
@@ -419,7 +433,7 @@ public final class NT4Server: @unchecked Sendable {
         var addr = loopbackOnly ? SocketCompat.loopbackAddress(port: port) : SocketCompat.anyAddress(port: port)
         let bound = SocketCompat.bindSocket(fd, &addr)
         guard bound == 0, SocketCompat.listenSocket(fd, backlog: 8) == 0 else {
-            lock.lock(); runningFlag = false; lock.unlock()
+            markListenerFailed(generation: generation)
             if loopbackOnly {
                 onLog?(tr("NT4 回环监听失败 %@:%d（errno %d）", "127.0.0.1", port, Int(SocketCompat.lastError)))
             } else {
@@ -429,7 +443,7 @@ public final class NT4Server: @unchecked Sendable {
             return
         }
         guard var actualAddress = SocketCompat.localAddress(fd) else {
-            lock.lock(); runningFlag = false; lock.unlock()
+            markListenerFailed(generation: generation)
             onLog?(tr("NT4 监听失败 :%d（errno %d）", port, Int(SocketCompat.lastError)))
             listener.close()
             return
@@ -450,7 +464,7 @@ public final class NT4Server: @unchecked Sendable {
         // 监听套接字设为非阻塞，等待用 poll：stop() 之后循环最多再等一个周期就退出。
         // 不能靠 shutdown 唤醒阻塞的 accept——macOS 上唤不醒，线程和监听套接字会一起留下来。
         guard listener.withSocket({ SocketCompat.setNonBlocking($0) }) == true else {
-            lock.lock(); runningFlag = false; self.listener = nil; lock.unlock()
+            markListenerFailed(generation: generation, publishedListener: listener)
             onLog?(tr("NT4 监听失败 :%d（errno %d）", port, Int(SocketCompat.lastError)))
             listener.close()
             return

@@ -32,9 +32,26 @@ enum TestSettingsSuite {
         return name
     }
 
+    /// cfprefsd 落盘 suite 的目录。macOS 上按登录身份取：测试进程跑在替身家目录（CFFIXED_USER_HOME，
+    /// 见 scripts/ui-test-data-isolation.sh）里时，CF 眼里的家目录是替身，cfprefsd 却照旧把 plist 写到
+    /// 真实的偏好目录——拿替身去删，删不到，空 plist 就留下来了。
+    private static let preferencesDirectory: URL = {
+        #if os(macOS)
+        var record = passwd()
+        var buffer = [CChar](repeating: 0, count: 4096)
+        var found: UnsafeMutablePointer<passwd>? = nil
+        if getpwuid_r(getuid(), &record, &buffer, buffer.count, &found) == 0,
+           let found, let directory = found.pointee.pw_dir {
+            return URL(fileURLWithPath: String(cString: directory), isDirectory: true)
+                .appendingPathComponent("Library/Preferences", isDirectory: true)
+        }
+        #endif
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Preferences", isDirectory: true)
+    }()
+
     static func plistURL(for name: String) -> URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Preferences/\(name).plist")
+        preferencesDirectory.appendingPathComponent("\(name).plist")
     }
 
     /// 删除一个 suite 的全部值；macOS 上同时删掉它的 plist 文件。
