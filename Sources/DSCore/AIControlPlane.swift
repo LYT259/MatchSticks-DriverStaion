@@ -250,7 +250,13 @@ public final class AIControlPlane: @unchecked Sendable {
     private var practice: PracticeSequencer?
     private var practiceStartedAt: TimeInterval = 0
     private var practiceElapsed: TimeInterval = 0
-    private var runStepOwner: (session: String, generation: UInt64)?
+    private struct RunStepOwner {
+        let session: String
+        let generation: UInt64
+        let linkGeneration: UInt64
+        var cancellation: AIDenial?
+    }
+    private var runStepOwner: RunStepOwner?
     private var nextRunStepGeneration: UInt64 = 0
     private var commConnected = false
     private var commHost: String?
@@ -445,8 +451,8 @@ public final class AIControlPlane: @unchecked Sendable {
                 endControlOnQueue(.timeoutAutoDisabled, "lease_renewal_overdue", now: now, leaseID: leaseID, session: session)
             case .leaseMaxDurationReached(let leaseID, let session):
                 endControlOnQueue(.timeoutAutoDisabled, "enable_duration_limit_reached", now: now, leaseID: leaseID, session: session)
-            case .leaseRevoked(_, _, let code):
-                endControlOnQueue(code, "lease_revoked", now: now)
+            case .leaseRevoked(let revokedLeaseID, let revokedSession, let code):
+                endControlOnQueue(code, "lease_revoked", now: now, leaseID: revokedLeaseID, session: revokedSession)
             case .leaseReleased, .idleRevoked, .breakerTripped, .breakerCooldownEnded, .breakerReset:
                 break
             }
@@ -491,20 +497,30 @@ public final class AIControlPlane: @unchecked Sendable {
     // MARK: 失能的唯一入口
 
     /// 失能并收尾。必须在控制面队列上调用，调用时不得持有状态锁。
-    /// code 为 nil 表示正常收尾。没有使能也没有租约时什么都不做（也不覆盖上一次结束的记录）。
+    /// code 为 nil 表示正常收尾。没有使能、租约、Practice 或待收尾试验时什么都不做（也不覆盖上一次结束的记录）。
     private func endControlOnQueue(_ code: AIErrorCode?, _ reason: String, now: TimeInterval? = nil,
                                    leaseID: Int64? = nil, session: String? = nil) {
         let at = now ?? Self.monotonic()
         let lease = leaseGuard.activeLease
         let endedLeaseID = lease?.id ?? leaseID
-        let endedSession = lease?.session ?? session
         stateLock.lock()
-        let active = armed || lease != nil || practice != nil
+        let owner = runStepOwner
+        let endedSession = lease?.session ?? session ?? owner?.session
+        let alreadyEnded = leaseID != nil && lastEnding?.leaseID == leaseID
+            && lease?.id != leaseID && armedLeaseID != leaseID
+        let active = !alreadyEnded && (armed || lease != nil || practice != nil
+                                       || (owner != nil && owner?.cancellation == nil))
+        guard active else {
+            stateLock.unlock()
+            return
+        }
+        if let code, runStepOwner?.cancellation == nil {
+            runStepOwner?.cancellation = AIDenial(code: code, reason: reason)
+        }
         armed = false
         armedLeaseID = nil
         practice = nil
         stateLock.unlock()
-        guard active else { return }
         // 2. 虚拟输入归零
         arbitrator.clear()
         // 3. 撤销租约：守卫里留一条带原因的事件
@@ -599,7 +615,7 @@ public final class AIControlPlane: @unchecked Sendable {
                 commHost = nil
                 remoteEstop = false
                 robotEnabledReported = false
-                if armed || practice != nil || leaseGuard.activeLease != nil { ending = (.notConnected, "robot_connection_lost") }
+                if armed || practice != nil || runStepOwner != nil || leaseGuard.activeLease != nil { ending = (.notConnected, "robot_connection_lost") }
             }
             refreshControlTargetLocked()
         case .response(let packet):
@@ -608,18 +624,18 @@ public final class AIControlPlane: @unchecked Sendable {
             robotCodePresent = packet.trace.hasRobotCode
             brownoutReported = packet.status.brownout
             batteryVolts = Double(packet.batteryVoltage)
-            // 机器人报急停：门禁立即关上，使能中的马上失能
-            if packet.status.estop, armed || practice != nil || leaseGuard.activeLease != nil {
+            // 机器人报急停：门禁立即关上，使能中的控制与准备中的试验都马上收尾
+            if packet.status.estop, armed || practice != nil || runStepOwner != nil || leaseGuard.activeLease != nil {
                 ending = (.blockedBySafetyGate, "robot_reports_estop")
             }
         case .watchdogTripped:
             watchdogTripped = true
-            if armed || practice != nil || leaseGuard.activeLease != nil { ending = (.blockedBySafetyGate, "control_loop_heartbeat") }
+            if armed || practice != nil || runStepOwner != nil || leaseGuard.activeLease != nil { ending = (.blockedBySafetyGate, "control_loop_heartbeat") }
         case .watchdogRecovered:
             watchdogTripped = false
         case .autoDisabled:
             // 控制环自己的兜底（失联、绑卡失败、看门狗）：上层必须跟着落下使能位
-            if armed || practice != nil || leaseGuard.activeLease != nil { ending = (.timeoutAutoDisabled, "auto_disabled") }
+            if armed || practice != nil || runStepOwner != nil || leaseGuard.activeLease != nil { ending = (.timeoutAutoDisabled, "auto_disabled") }
         case .tcpEvent(.stdout(let message)):
             appendConsoleLocked(message.message, error: false)
         case .tcpEvent(.error(let message)):
@@ -665,11 +681,28 @@ public final class AIControlPlane: @unchecked Sendable {
         }
     }
 
-    /// 持有租约的会话断了（进程被杀、IPC 断开）：立即失能归零。原因标识与续约超时分开。
+    /// 持有租约或登记了试验的会话断了（进程被杀、IPC 断开）：立即失能归零。原因标识与续约超时分开。
     public func sessionEnded(_ session: String) {
         queue.async { [weak self] in
-            guard let self, self.leaseGuard.activeLease?.session == session else { return }
-            self.endControlOnQueue(.timeoutAutoDisabled, "session_ended")
+            guard let self else { return }
+            self.stateLock.lock()
+            let ownsRun = self.runStepOwner?.session == session
+            self.stateLock.unlock()
+            let lease = self.leaseGuard.activeLease
+            guard ownsRun || lease?.session == session else { return }
+            if lease == nil || lease?.session == session {
+                self.endControlOnQueue(.timeoutAutoDisabled, "session_ended")
+                return
+            }
+            // 另一个会话的租约先于这份准备登记存在：只取消自己的试验，不能撤别人的控制。
+            self.stateLock.lock()
+            if self.runStepOwner?.session == session, self.runStepOwner?.cancellation == nil {
+                self.runStepOwner?.cancellation = AIDenial(code: .timeoutAutoDisabled, reason: "session_ended")
+            }
+            self.stateLock.unlock()
+            self.appendAudit(session: session, action: "control.disable",
+                             parameters: ["reason": "session_ended", "code": "TIMEOUT_AUTO_DISABLED"],
+                             decision: .event, errorCode: .timeoutAutoDisabled, reason: "session_ended")
         }
     }
 
@@ -704,8 +737,23 @@ public final class AIControlPlane: @unchecked Sendable {
     }
 
     private func runStepInactiveDenialLocked(session: String, generation: UInt64) -> AIDenial? {
-        runStepOwner?.session == session && runStepOwner?.generation == generation
-            ? nil : AIDenial(code: .abortedByStopRequest, reason: "run_step_not_active")
+        guard let owner = runStepOwner, owner.session == session, owner.generation == generation else {
+            return AIDenial(code: .abortedByStopRequest, reason: "run_step_not_active")
+        }
+        if let cancellation = owner.cancellation { return cancellation }
+        guard owner.linkGeneration == linkGeneration else {
+            return AIDenial(code: .notConnected, reason: "robot_connection_lost")
+        }
+        return nil
+    }
+
+    /// 引擎每一拍都问一次：登记之后任何停止路径都能在这里留下原因，包括尚无租约的准备阶段。
+    func runStepCancellation(session: String, generation: UInt64) -> AIDenial? {
+        queue.sync {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return runStepInactiveDenialLocked(session: session, generation: generation)
+        }
     }
 
     private func safetyStateLocked() -> SafetyGate.State {
@@ -806,28 +854,29 @@ public final class AIControlPlane: @unchecked Sendable {
     /// reason：持有者自己收尾时可以带上原因（stopped_by_signal、caller_exited）。带了就按人工中止记账。
     private func disable(session: String, reason: String? = nil) -> AIJSON {
         let lease = leaseGuard.activeLease
-        if let lease {
-            let byOwner = lease.session == session
-            let ownerReason = reason.flatMap { Self.stopIdentifier($0) }
-            endControlOnQueue(byOwner ? ownerReason.map { _ in AIErrorCode.abortedByHuman } : .abortedByStopRequest,
-                              byOwner ? (ownerReason ?? "disabled_by_owner") : "disabled_by_stop_request")
-            stateLock.lock()
-            let ending = lastEnding
-            stateLock.unlock()
-            return ["disabled": true, "byOwner": .bool(byOwner), "leaseId": .int(lease.id), "lastEnd": ending?.json ?? .null]
-        }
         stateLock.lock()
-        let residual = armed || practice != nil
+        let owner = runStepOwner
+        let active = armed || practice != nil || (owner != nil && owner?.cancellation == nil) || lease != nil
         let ending = lastEnding
         stateLock.unlock()
-        if residual {
-            endControlOnQueue(.abortedByStopRequest, "disabled_by_stop_request")
-            stateLock.lock()
-            let settled = lastEnding
-            stateLock.unlock()
-            return ["disabled": true, "byOwner": false, "lastEnd": settled?.json ?? .null]
+        guard active else { return ["disabled": false, "lastEnd": ending?.json ?? .null] }
+
+        let byOwner = lease?.session == session || owner?.session == session
+        let ownerReason = byOwner ? reason.flatMap { Self.stopIdentifier($0) } : nil
+        let code: AIErrorCode?
+        if byOwner {
+            code = ownerReason != nil || owner != nil ? .abortedByHuman : nil
+        } else {
+            code = .abortedByStopRequest
         }
-        return ["disabled": false, "lastEnd": ending?.json ?? .null]
+        let stopReason = byOwner ? (ownerReason ?? "disabled_by_owner") : "disabled_by_stop_request"
+        endControlOnQueue(code, stopReason)
+        stateLock.lock()
+        let settled = lastEnding
+        stateLock.unlock()
+        var result: [String: AIJSON] = ["disabled": true, "byOwner": .bool(byOwner), "lastEnd": settled?.json ?? .null]
+        if let lease { result["leaseId"] = .int(lease.id) }
+        return .object(result)
     }
 
     private func setInput(_ params: AIJSON, session: String) throws -> AIJSON {
@@ -981,7 +1030,8 @@ public final class AIControlPlane: @unchecked Sendable {
             guard runStepOwner == nil else { throw AIDenial(code: .exceededLimit, reason: "run_step_in_progress") }
             nextRunStepGeneration &+= 1
             let generation = nextRunStepGeneration
-            runStepOwner = (session, generation)
+            runStepOwner = RunStepOwner(session: session, generation: generation,
+                                        linkGeneration: linkGeneration, cancellation: nil)
             return generation
         }
     }
@@ -997,23 +1047,39 @@ public final class AIControlPlane: @unchecked Sendable {
             let target = verifiedDSTargetLocked()
             stateLock.unlock()
             if let denial = gate.adjudicate(.enable(mode: mode, target: target, duration: duration), recordsActivity: false) { throw denial }
+            stateLock.lock()
+            let estop = remoteEstop
+            stateLock.unlock()
+            if estop {
+                let denial = AIDenial(code: .blockedBySafetyGate, reason: "robot_reports_estop")
+                leaseGuard.noteRejection(denial)
+                throw denial
+            }
         }
     }
 
     /// 试验结束：属于这个会话与代际的使能立即收尾，自有输入无条件归零，试验位放开。幂等。
-    func finishRunStep(session: String, generation: UInt64, code: AIErrorCode?, reason: String) {
+    /// 如果停止已经落在登记上，把它交给引擎，正常收尾不能覆盖先到的停止原因。
+    @discardableResult
+    func finishRunStep(session: String, generation: UInt64, code: AIErrorCode?, reason: String) -> AIDenial? {
         queue.sync {
             stateLock.lock()
-            let ownsRun = runStepOwner?.session == session && runStepOwner?.generation == generation
-            let residual = armed || practice != nil
+            guard let owner = runStepOwner, owner.session == session, owner.generation == generation else {
+                stateLock.unlock()
+                return nil
+            }
+            let cancellation = owner.cancellation
             stateLock.unlock()
-            guard ownsRun else { return }
             let lease = leaseGuard.activeLease
-            if lease?.session == session || (lease == nil && residual) { endControlOnQueue(code, reason) }
-            arbitrator.clear()
+            // 外部停止已经走过 endControl；这里不重复撤租、补帧或写审计。主动 abort 的准备阶段尚未走过，要在这里收尾。
+            if cancellation == nil, lease?.session == session || lease == nil {
+                endControlOnQueue(code, reason)
+            }
+            if lease == nil || lease?.session == session { arbitrator.clear() }
             stateLock.lock()
-            runStepOwner = nil
+            if runStepOwner?.session == session, runStepOwner?.generation == generation { runStepOwner = nil }
             stateLock.unlock()
+            return cancellation
         }
     }
 
