@@ -1564,17 +1564,21 @@ func aiP2RunStepLifecycleTests() {
         let reply = (try? host.handleControl("disable", params: [:], session: "operator")) ?? [:]
         let repeated = (try? host.handleControl("disable", params: [:], session: "operator")) ?? [:]
         let atReturn = robot.enabledPacketCount
+        let packetsAtReturn = robot.packetsSeen
+        let disableReceived = aiP2Wait { robot.packetsSeen >= packetsAtReturn + 3 }
+        let disabledObserved = robot.enabledPacketCount
         let final = aiP2LifecycleFinal(stream)
         stream.abort()
-        check(reply["disabled"].boolValue == true, "#370: disable reports that it cancelled the settling run (\(reply))")
+        check(reply["disabled"].boolValue == true && disableReceived,
+              "#370: disable cancels the run and the simulator drains post-return disable packets (\(reply))")
         check(repeated["disabled"].boolValue == false
               && repeated["lastEnd"]["reason"].stringValue == "disabled_by_stop_request",
               "#370: a repeated stop is idempotent and keeps the first stop reason (\(repeated))")
         check(final?["status"].stringValue == "aborted" && final?["code"].stringValue == "ABORTED_BY_STOP_REQUEST"
               && final?["reason"].stringValue == "disabled_by_stop_request",
               "#370: the settling run keeps its stop reason (\(String(describing: final)))")
-        check(atReturn == before && robot.enabledPacketCount == before,
-              "#370: no enabled packet after disable returns (\(before) -> \(atReturn) -> \(robot.enabledPacketCount))")
+        check(robot.enabledPacketCount == disabledObserved,
+              "#370: no new enabled packet after the disable receive barrier (before \(before), return \(atReturn), barrier \(disabledObserved), final \(robot.enabledPacketCount))")
     }
 
     // 停止之后，同一个目标上的新试验可以重新开始。
@@ -1630,12 +1634,18 @@ func aiP2RunStepLifecycleTests() {
         check(aiP2Wait { robot.enabledPacketCount >= before + 2 }, "#370 control: the run reaches the enabled phase")
         _ = try? host.handleControl("disable", params: [:], session: "operator")
         let atReturn = robot.enabledPacketCount
+        let packetsAtReturn = robot.packetsSeen
+        // sendDisableNow 在控制环队列同步发完 3 帧失能才返回，之后的 tick 不可能再发旧使能；
+        // 返回前已发出的 UDP 可能在返回后才收账。再等 3 个失能包建立接收屏障，把在途包与停止后的新包分开。
+        check(aiP2Wait { robot.packetsSeen >= packetsAtReturn + 3 },
+              "#370 control: the simulator drains post-return disable packets")
+        let disabledObserved = robot.enabledPacketCount
         let final = aiP2LifecycleFinal(stream)
         stream.abort()
         Thread.sleep(forTimeInterval: 0.1)
         check(final?["status"].stringValue == "aborted" && final?["reason"].stringValue == "disabled_by_stop_request"
-              && atReturn >= before + 2 && robot.enabledPacketCount == atReturn,
-              "#370: enabled-phase disable adds no enabled packet after returning (\(before) -> \(atReturn) -> \(robot.enabledPacketCount))")
+              && atReturn >= before + 2 && robot.enabledPacketCount == disabledObserved,
+              "#370: no new enabled packet after the disable is observed (before \(before), return \(atReturn), disabled \(disabledObserved), final \(robot.enabledPacketCount))")
     }
 
     // 原调用方主动中止准备中的流：同样是已登记试验的停止。
