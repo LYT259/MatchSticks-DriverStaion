@@ -3,6 +3,8 @@
 # Builds DSCore from source into its own dylib+swiftmodule, then compiles the
 # MatchSticks Driver Station app layer and tests against them — independent of SPM's build layout, which
 # differs between the Xcode and native toolchains.
+# 设置域、数据目录与家目录都隔离：每次运行用自己的设置 suite、自己的数据目录和替身家目录，
+# 不读写正式数据目录（见 scripts/ui-test-data-isolation.sh）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
@@ -27,7 +29,30 @@ cleanup_settings_suite() {
     defaults delete "$suite" >/dev/null 2>&1 || true
     rm -f "$HOME/Library/Preferences/$suite.plist" 2>/dev/null || true
 }
-trap cleanup_settings_suite EXIT
+
+# 数据目录隔离（#338）：宿主里有用例把诊断上传队列写到 Application Support 根下，根没被覆盖就是正式数据目录。
+# 调用者设了 MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT 就用它（退出时不删）；没设就每次运行自建一个唯一的
+# 目录（退出时删），建不出来就停，不落到正式数据目录。宿主还在替身家目录里运行，跑完后核对替身里的正式数据目录
+# 一个字节没变。细节见 scripts/ui-test-data-isolation.sh。
+source scripts/ui-test-data-isolation.sh
+MATCHSTICKS_UI_TEST_REACHED_END=0
+cleanup_on_exit() {
+    local status=$?
+    matchsticks_ui_test_data_cleanup        # 先结束本脚本拉起的宿主、删本次自建的数据目录
+    cleanup_settings_suite
+    # macOS 自带的 bash 3.2 在 set -e + EXIT trap 下遇到未定义变量这类展开错误时，是带着 0 进这里的。
+    # 没跑到脚本末尾却要以 0 退出，一律算失败，不给假绿。
+    if [ "$status" -eq 0 ] && [ "$MATCHSTICKS_UI_TEST_REACHED_END" -ne 1 ]; then
+        echo "test-ui.sh: 脚本没有跑到最后就以 0 退出（多半是 bash 3.2 吞掉的未定义变量错误）" >&2
+        exit 1
+    fi
+}
+trap cleanup_on_exit EXIT
+# 信号先转成 exit，EXIT trap 才有机会收尾（bash 被信号直接带走时不跑 EXIT trap）。
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+matchsticks_ui_test_data_enter
 
 # 本机默认 Xcode（CLT 无 SwiftUI 宏插件，编不过主工程）；其他环境沿用系统默认工具链
 if [ -z "${DEVELOPER_DIR:-}" ] && [ -d /Applications/Xcode.app ]; then
@@ -187,12 +212,21 @@ swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
   Tests/MatchSticksDriverStaionUITests/AIControlPhase3Tests.swift \
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuite.swift \
   Tests/MatchSticksDriverStaionUITests/TestSettingsSuiteTests.swift \
+  Tests/MatchSticksDriverStaionUITests/UITestDataIsolation.swift \
   -o .build/MatchSticksDriverStaionUIStateTests
-.build/MatchSticksDriverStaionUIStateTests "$@"
+# 门禁自检（#338）：去掉数据目录覆盖值启动真实宿主，它必须拒绝启动。--safety-only 里有真的会写 Outbox 的用例
+# （sessionRecordingTests），门禁失灵时才写得出来。
+matchsticks_ui_test_guard_selfcheck .build/MatchSticksDriverStaionUIStateTests --safety-only
+# 每一趟都经 matchsticks_ui_test_run_host 启动：数据目录覆盖值经 export 继承，家目录换成替身，
+# 信号打断时收尾知道该结束哪个子进程。
+matchsticks_ui_test_run_host .build/MatchSticksDriverStaionUIStateTests "$@"
 if [[ $# -eq 0 || "$1" == "--safety-shortcuts-only" ]]; then
-  MATCHSTICKS_DRIVER_STAION_AUTO_SIM=1 .build/MatchSticksDriverStaionUIStateTests --sim-stop-gate-only
+  MATCHSTICKS_DRIVER_STAION_AUTO_SIM=1 matchsticks_ui_test_run_host .build/MatchSticksDriverStaionUIStateTests --sim-stop-gate-only
   # 遥测双语专项（#322）：显式加载真实英文表，CAN 历史摘要在简体中文、English 下各验一遍。
   # RobotTelemetryTests 断言「指定了资源包就必须真的加载到英文表」，包坏了或路径错了这里直接失败。
   DSCORE_RESOURCE_BUNDLE="$DSCORE_BUNDLE" \
-    .build/MatchSticksDriverStaionUIStateTests --robot-telemetry-only
+    matchsticks_ui_test_run_host .build/MatchSticksDriverStaionUIStateTests --robot-telemetry-only
 fi
+# 替身里的正式数据目录在这几趟里必须一个字节没变（#338）：有代码绕过覆盖值去写，这里报出来并失败。
+matchsticks_ui_test_data_verify
+MATCHSTICKS_UI_TEST_REACHED_END=1
