@@ -506,9 +506,10 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
         condition.unlock()
     }
 
-    /// 走一拍。返回 true 表示试验已经收尾、最后一帧已经交出。等待阶段每拍都看一眼中止请求。
+    /// 走一拍。返回 true 表示试验已经收尾、最后一帧已经交出。每一拍都先看调用方与控制面的取消。
     private func step() -> Bool {
         if let denial = pendingAbort() { return finish(denial) }
+        if let denial = plane.runStepCancellation(session: session, generation: generation ?? 0) { return finish(denial) }
         switch phase {
         case .preset:
             for write in request.presets {
@@ -627,6 +628,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
 
     /// 收尾。只允许一个线程走到这里；返回之前控制面已经失能归零，最后一帧已经入队。
     private func finish(_ failure: AIDenial?) -> Bool {
+        var effectiveFailure = failure ?? pendingAbort()
         condition.lock()
         if closed {
             condition.unlock()
@@ -636,13 +638,15 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
         condition.unlock()
         let elapsed = enabledNanos == 0 ? 0 : Double(clock.now() - enabledNanos) / 1_000_000_000
         // 先失能归零，再组报告：报告里记的是收尾那一刻的样子
-        plane.finishRunStep(session: session, generation: generation ?? 0, code: failure?.code, reason: failure?.reason ?? "duration_elapsed")
+        let cancellation = plane.finishRunStep(session: session, generation: generation ?? 0,
+                                               code: effectiveFailure?.code, reason: effectiveFailure?.reason ?? "duration_elapsed")
+        if effectiveFailure == nil { effectiveFailure = cancellation }
         // elapsedS 记实际经过的时间：顺延过的试验会比 durationS 长一点，如实报
         let outcome = AIRunStepReport.Outcome(request: request, series: series, applied: applied, stepWritten: stepWritten,
-                                              ticks: ticks, elapsed: elapsed, failure: failure,
+                                              ticks: ticks, elapsed: elapsed, failure: effectiveFailure,
                                               lateRenewals: lateRenewals)
         let report = AIRunStepReport.build(outcome)
-        emit(report, final: true, failure: failure?.withMissingInData)
+        emit(report, final: true, failure: effectiveFailure?.withMissingInData)
         return true
     }
 }
