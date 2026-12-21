@@ -1486,9 +1486,12 @@ final class BenchRun: @unchecked Sendable {
         var commandBasis = 0
         for moment in latencyMoments {
             // 窗口止于这个实例下一次被武装的时刻（两端都算在内；之后的使能属于下一局）或它的进程结束；都没有就往后看 30 秒。
+            // 30 秒的兜底只在没有下一次武装时才用：房主异常退出后成员要等 30 秒才退出房间，下一局在那之后才武装，
+            // 兜底抢在前面的话窗口会提前零点一秒收尾，中间那一段没人看
             // 下一局按编排器自己的局次记录找，不读实例的房间事件：房主的事件环里不记 matchArmed，
             // 按事件找的话房主的窗口会一直伸到 30 秒、跨过它的下一次武装，把下一局的正常使能也算成违规（#327）
-            let bound = evidenceWindowEnd(moment.instance, after: moment.at, fallback: moment.at &+ 30_000_000_000)
+            let bound = EvidenceWindowEnd.latencyEnd(after: moment.at, horizon: 30_000_000_000, nextArming: nextArmedRound(moment.instance, after: moment.at),
+                                                     launchEnds: launchEnds[moment.instance] ?? [])
             let until = bound.at
             if case .nextArming(_, .startCommand) = bound.bound { commandBasis += 1 }
             let wholeName = "\(moment.name)：\(moment.instance) 的停机时延，以及之后到下一次武装前的零使能包"
@@ -1552,6 +1555,7 @@ final class BenchRun: @unchecked Sendable {
             note("有 \(commandBasis) 段停机时延窗口的终点只能取到下一局开赛命令的时刻（这份证据没记武装时刻）：开赛命令到实际武装之间的几毫秒不在窗口里")
         }
         self.latencies = ["note": "事件之后该实例控制环发出的首个失能控制包，以及之后到它下一次被武装的时刻（含；windowEndBound = nextArming）或进程结束（launchEnd）之间的使能包数。"
+                                   + "两道截止都没有才往后看 30 秒（fallback）：兜底不抢在下一次武装前面。"
                                    + "武装时刻的依据（endBoundBasis）：observed = 编排器观察到这个实例已武装的时刻；startCommand = 这份证据没记武装时刻，取下一局开赛命令的时刻，"
                                    + "命令到实际武装之间的几毫秒不在窗口里。 millisecondsAfterIssued 只在发出时刻不晚于首个失能包时才有意义"
                                    + " after 是使能包从哪里数起：handled = 事件时刻是实例处理完命令的那一刻，从它数起；firstDisabled = 外部计时的事件，从事件之后的首个失能包数起。countFrom 是实际数起的时刻",

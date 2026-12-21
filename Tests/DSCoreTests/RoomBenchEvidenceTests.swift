@@ -681,6 +681,18 @@ func roomBenchEvidenceWindowEndTests() {
     check(resolve((fallback + 1, .observed), []) == (fallback, .fallback), "武装时刻比兜底时刻还晚：窗口到兜底时刻为止")
     check(resolve(observed, [arming]) == (arming, .nextArming(at: arming, basis: .observed)) && resolve(observed, [arming - 1]) == (arming - 1, .launchEnd(arming - 1)),
           "进程恰好在武装那一刻结束：算到下一次武装；早 1 纳秒结束就算进程结束")
+
+    // 停机时延窗口：兜底（事件之后 30 秒）不能抢在下一次武装前面。房主异常退出后成员等 30 秒才退出房间，下一局在那之后才武装
+    let thirty = moment + 30 * roomBenchSecond
+    func latencyEnd(_ next: (at: UInt64, basis: EvidenceWindowEnd.Basis)?, _ launchEnds: [UInt64?]) -> (at: UInt64, bound: EvidenceWindowEnd.Bound) {
+        EvidenceWindowEnd.latencyEnd(after: moment, horizon: 30 * roomBenchSecond, nextArming: next, launchEnds: launchEnds)
+    }
+    check(latencyEnd((thirty + 108_627_000, .observed), []) == (thirty + 108_627_000, .nextArming(at: thirty + 108_627_000, basis: .observed)),
+          "下一次武装在兜底之后 108.6 ms：窗口到武装那一刻为止，不在兜底处提前收尾")
+    check(latencyEnd(nil, []) == (thirty, .fallback), "没有下一次武装、进程也没结束：往后看 30 秒")
+    check(latencyEnd((thirty + 108_627_000, .observed), [thirty + 50_000_000]) == (thirty + 50_000_000, .launchEnd(thirty + 50_000_000)),
+          "进程在兜底之后、下一次武装之前结束：窗口在进程结束时为止")
+    check(latencyEnd((moment, .observed), []) == (thirty, .fallback), "武装时刻不晚于窗口起点的不算下一次武装：照旧往后看 30 秒")
     check(EvidenceWindowEnd.Bound.nextArming(at: arming, basis: .observed).name == "nextArming" && EvidenceWindowEnd.Bound.launchEnd(arming).name == "launchEnd"
               && EvidenceWindowEnd.Bound.fallback.name == "fallback",
           "终点的依据写进证据文件时各有一个固定的名字")
