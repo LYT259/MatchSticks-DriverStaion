@@ -286,6 +286,15 @@ private struct OutboundTarget {
     let outbound: OutboundQueue
 }
 
+/// 监听器启动阶段；仅供测试在锁外固定 start/stop 交错
+public enum NT4ListenerStartStage {
+    case socketCreated
+    case bound
+    case listened
+    case addressRead
+    case registered
+}
+
 public final class NT4Server: @unchecked Sendable {
     public enum NT4Value {
         case boolean(Bool)
@@ -314,9 +323,13 @@ public final class NT4Server: @unchecked Sendable {
     private let outboundFrameLimit: Int
     private let sendTimeoutSeconds: Int
     private let lock = NSLock()
+    /// 已 bind/listen、读取地址并发布的监听器；启动中尚未发布的由 startingListener 持有
     private var listener: CloseOnce?
+    /// 已创建、可能正在 bind/listen 的监听器。stop() 从登记这一刻起就能回收它
+    private var startingListener: CloseOnce?
     private var runningFlag = false
     private var lifecycleGeneration = 0
+    private var activeListenerThreads = 0
 
     private var topics: [String: (id: UInt32, type: String)] = [:]
     private var nextTopicID: UInt32 = 1
@@ -330,6 +343,10 @@ public final class NT4Server: @unchecked Sendable {
     /// 机器人侧写入的值（DS 关心的状态位等）；任意线程回调
     public var onValue: ((String, NT4Value) -> Void)?
     public var onLog: ((String) -> Void)?
+    /// 各启动阶段的测试同步点；总在 NT4Server.lock 与 CloseOnce.withSocket 之外调用，生产中不设置
+    public var listenerStartHookForTest: ((NT4ListenerStartStage, CloseOnce) -> Void)?
+    /// 测试注入端点读取失败，保持已 listen 的套接字不主动关闭；生产中保持 false
+    public var failListenerAddressReadForTest = false
 
     /// - Parameters:
     ///   - maxClients: 同时接入的客户端上限
@@ -370,10 +387,17 @@ public final class NT4Server: @unchecked Sendable {
         return activeWriterThreads
     }
 
+    /// 仍在执行启动或监听循环的线程数（测试用：全部停止后应回到 0）
+    public var listenerThreadCountForTest: Int {
+        lock.lock(); defer { lock.unlock() }
+        return activeListenerThreads
+    }
+
     public func start(loopbackOnly: Bool = false) {
         lock.lock()
         guard !runningFlag else { lock.unlock(); return }
         listener = nil
+        startingListener = nil
         lifecycleGeneration &+= 1
         let generation = lifecycleGeneration
         runningFlag = true
@@ -383,11 +407,13 @@ public final class NT4Server: @unchecked Sendable {
         }
     }
 
-    /// 停监听、断开全部客户端。回来的时候，监听口和各条连接的描述符都已经交还给系统：紧接着在同一个端口上重启绑得上。
-    /// 例外是某条连接上的调用等满了排空上限（0.5 秒）还没回来，那一条的 close 由它回来时执行
+    /// 停监听、断开全部客户端。回来的时候，启动中或已发布的监听口和各条连接的描述符都已经交还给系统：
+    /// 紧接着在同一个端口上重启绑得上。例外是某条连接上的调用等满了排空上限（0.5 秒）还没回来，
+    /// 那一条的 close 由它回来时执行。
     public func stop() {
         lock.lock()
         runningFlag = false
+        let startingListener = self.startingListener
         let listener = self.listener
         let sessions = clients
         clients.removeAll()
@@ -396,27 +422,32 @@ public final class NT4Server: @unchecked Sendable {
         lock.unlock()
         // 先关队列：写线程立刻醒来（没发的帧作废），之后不再碰这个套接字
         for session in sessions { session.outbound.close() }
+        startingListener?.shutdownAndClose()
         listener?.shutdownAndClose()
         for handle in sessions.map(\.handle) + dropped { handle.shutdownAndClose() }
     }
 
-    /// 只有仍拥有当前共享监听状态的线程才能把这一轮标成失败。尚未发布的 listener 不在共享状态里；
-    /// 已发布的 listener 同时核对代次与对象身份。描述符仍由各自的 CloseOnce 在锁外关闭。
-    private func markListenerFailed(generation: Int, publishedListener: CloseOnce? = nil) {
+    /// 只有仍拥有当前共享监听状态的线程才能把这一轮标成失败。启动中与已发布的 listener 都核对代次和对象身份；
+    /// socket 创建失败时则要求两种监听器都还是空位。描述符仍由各自的 CloseOnce 在锁外关闭。
+    private func markListenerFailed(generation: Int, ownedListener: CloseOnce? = nil) {
         lock.lock()
-        let ownsListener = publishedListener.map { self.listener === $0 } ?? (self.listener == nil)
+        let ownsListener = ownedListener.map { listener === $0 || startingListener === $0 }
+            ?? (listener == nil && startingListener == nil)
         guard runningFlag, generation == lifecycleGeneration, ownsListener else {
             lock.unlock()
             return
         }
         runningFlag = false
-        if publishedListener != nil { listener = nil }
+        if listener === ownedListener { listener = nil }
+        if startingListener === ownedListener { startingListener = nil }
         lock.unlock()
     }
 
     // MARK: 监听与握手
 
     private func listenLoop(loopbackOnly: Bool, generation: Int) {
+        lock.lock(); activeListenerThreads += 1; lock.unlock()
+        defer { lock.lock(); activeListenerThreads -= 1; lock.unlock() }
         let fd = SocketCompat.tcpSocket()
         guard fd >= 0 else {
             markListenerFailed(generation: generation)
@@ -424,49 +455,60 @@ public final class NT4Server: @unchecked Sendable {
             return
         }
         let listener = CloseOnce(fd)
-        SocketCompat.setReuseAddress(fd)
         lock.lock()
-        let currentListener = runningFlag && generation == lifecycleGeneration
+        let registered = runningFlag && generation == lifecycleGeneration && self.listener == nil && startingListener == nil
+        if registered { startingListener = listener }
         lock.unlock()
-        guard currentListener else { listener.close(); return }
+        guard registered else { listener.close(); return }
+        listenerStartHookForTest?(.socketCreated, listener)
+        // 从登记起，stop() 就能关闭这个句柄；之后每一次启动系统调用都必须经 CloseOnce，
+        // 防止 close 后描述符编号已分给别的套接字，旧线程还在这个编号上 bind/listen。
+        guard listener.withSocket({ SocketCompat.setReuseAddress($0) }) != nil else { listener.close(); return }
 
-        var addr = loopbackOnly ? SocketCompat.loopbackAddress(port: port) : SocketCompat.anyAddress(port: port)
-        let bound = SocketCompat.bindSocket(fd, &addr)
-        guard bound == 0, SocketCompat.listenSocket(fd, backlog: 8) == 0 else {
-            markListenerFailed(generation: generation)
-            if loopbackOnly {
-                onLog?(tr("NT4 回环监听失败 %@:%d（errno %d）", "127.0.0.1", port, Int(SocketCompat.lastError)))
+        // 失败收敛先实际交还当前 listener，再发布停止状态和回调；否则回调内同端口重启会撞上旧 fd（#415）。
+        // close 可能改变 errno，日志使用进入本函数前保存的错误码。
+        func listenerFailed(error: Int32, reportLoopback: Bool = false) {
+            listener.close()
+            markListenerFailed(generation: generation, ownedListener: listener)
+            if reportLoopback {
+                onLog?(tr("NT4 回环监听失败 %@:%d（errno %d）", "127.0.0.1", port, Int(error)))
             } else {
-                onLog?(tr("NT4 监听失败 :%d（errno %d）", port, Int(SocketCompat.lastError)))
+                onLog?(tr("NT4 监听失败 :%d（errno %d）", port, Int(error)))
             }
-            listener.close()
-            return
         }
-        guard var actualAddress = SocketCompat.localAddress(fd) else {
-            markListenerFailed(generation: generation)
-            onLog?(tr("NT4 监听失败 :%d（errno %d）", port, Int(SocketCompat.lastError)))
-            listener.close()
+        var addr = loopbackOnly ? SocketCompat.loopbackAddress(port: port) : SocketCompat.anyAddress(port: port)
+        let bound = listener.withSocket({ SocketCompat.bindSocket($0, &addr) })
+        guard bound == 0 else { listenerFailed(error: SocketCompat.lastError, reportLoopback: loopbackOnly); return }
+        listenerStartHookForTest?(.bound, listener)
+        guard listener.withSocket({ SocketCompat.listenSocket($0, backlog: 8) }) == 0 else {
+            listenerFailed(error: SocketCompat.lastError, reportLoopback: loopbackOnly); return
+        }
+        listenerStartHookForTest?(.listened, listener)
+        guard !failListenerAddressReadForTest,
+              var actualAddress = listener.withSocket({ SocketCompat.localAddress($0) }) ?? nil else {
+            listenerFailed(error: SocketCompat.lastError)
             return
         }
         let actualHost = SocketCompat.ipString(of: &actualAddress)
         let actualPort = SocketCompat.port(of: actualAddress)
+        listenerStartHookForTest?(.addressRead, listener)
         lock.lock()
-        if runningFlag && generation == lifecycleGeneration {
+        if runningFlag && generation == lifecycleGeneration && startingListener === listener {
             self.listener = listener
+            startingListener = nil
             lock.unlock()
         } else {
             lock.unlock()
             listener.close()
             return
         }
+        listenerStartHookForTest?(.registered, listener)
         onLog?(tr("NT4 server 监听 %@:%d", actualHost, actualPort))
 
         // 监听套接字设为非阻塞，等待用 poll：stop() 之后循环最多再等一个周期就退出。
         // 不能靠 shutdown 唤醒阻塞的 accept——macOS 上唤不醒，线程和监听套接字会一起留下来。
         guard listener.withSocket({ SocketCompat.setNonBlocking($0) }) == true else {
-            markListenerFailed(generation: generation, publishedListener: listener)
-            onLog?(tr("NT4 监听失败 :%d（errno %d）", port, Int(SocketCompat.lastError)))
-            listener.close()
+            listenerFailed(error: SocketCompat.lastError)
             return
         }
 
