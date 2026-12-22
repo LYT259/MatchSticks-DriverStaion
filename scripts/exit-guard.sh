@@ -32,6 +32,8 @@
 # 有意的提前成功退出（跳过某一步、--help）写 matchsticks_exit_guard_exit 0，不要写 exit 0；非零的 exit 不用改。
 # 没设 EXIT trap 的脚本用不着它。经管道执行的脚本（scripts/install.sh）source 不到本文件，在脚本里内联同样的判断。
 # 只在主壳里调用 install：被别的脚本 source 的库文件（如 port-lock.sh）不要在这里装 trap。
+# 进入脚本时就被忽略的信号，bash 装不上 trap（经 nohup 起的进程对 HUP，非交互 shell 里用 & 起的作业对 INT）：
+# 那种启动方式下这里设的 HUP / INT trap 不生效，脚本自己写的 trap 也一样；EXIT trap 不受影响（#441）。
 
 MATCHSTICKS_EXIT_GUARD_REACHED_END=0
 MATCHSTICKS_EXIT_GUARD_CLEANUP=''
