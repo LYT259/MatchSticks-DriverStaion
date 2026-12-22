@@ -70,9 +70,11 @@ extension BenchRun {
 
     /// 一条「这段时间里不该有使能包」的断言从哪儿起算：整局（编排器发出开赛命令那一刻），或这个实例这一局的第一个失能包
     /// （首个 Auto 使能包之后的首个失能包：全员跑完的局里就是过渡段，中途被本机停机或门禁拦下的实例是它出事那一帧）。
+    /// 武装之后到统一开赛之前的倒数段另成一类（armed）：按局次记录每局每个参赛实例派生，窗口两端见 CountdownWindow。
     enum After: String {
         case start
         case firstDisable
+        case armed
     }
 
     /// 登记一条断言：某个实例在一局的某个时刻之后不该再有使能包。
@@ -87,6 +89,14 @@ extension BenchRun {
         }
         zeroEnableWindows.append(ZeroEnableWindow(label: label, item: item, what: what, instance: identifier, after: after))
     }
+
+    /// 联测计划里各场景登记的零使能断言：哪一局、哪个实例、从哪里起算（#407）。
+    /// 上面那些 expectNeverEnabled 的调用要与这张表一致——两边各写一遍，登记清单少了哪一条、或者多出一条对不上的，都对得出来
+    /// （见 EvidenceFiles.auditZeroEnableRegistry）。倒数段不在此列：那一类按局次记录派生，每局每个参赛实例一段。
+    static let plannedZeroEnableWindows: [(label: String, instance: String, after: After)] = [
+        ("gate-loss-armed", "B", .start), ("race-start", "B", .start), ("race-teleop", "A", .firstDisable), ("gate-loss-auto", "A", .firstDisable),
+        ("link-cut", "A", .firstDisable), ("link-blackhole", "A", .firstDisable), ("host-crash", "A", .start), ("host-quit", "A", .start),
+    ]
 
     // MARK: 2P-1.5 房主权限：移出成员
 
