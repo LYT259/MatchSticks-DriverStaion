@@ -9,6 +9,7 @@ export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN="${MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN:-builtin}"
 
 source scripts/room-bench.sh
+source scripts/exit-guard.sh
 
 mkdir -p "$ROOT/.build"
 WORK="$(mktemp -d "$ROOT/.build/room-bench-tests.XXXXXX")"
@@ -166,7 +167,7 @@ cleanup() {
     # 调试时设 TEST_ROOM_BENCH_KEEP=1 留下临时目录（各用例的日志都在里面）
     [ "${TEST_ROOM_BENCH_KEEP:-0}" = 1 ] || rm -rf -- "$WORK"
 }
-trap cleanup EXIT
+matchsticks_exit_guard_install cleanup
 trap 'exit 130' INT TERM
 
 command -v python3 >/dev/null 2>&1 || { echo "test-room-bench.sh: 需要 python3" >&2; exit 1; }
@@ -215,7 +216,7 @@ tweak_plan() { # $1=端口表文件 $2=python 语句（p 是端口表）；把�
 
 echo "== 结构：隔离端口、测试锁、退出机制都还在 =="
 for needle in 'source scripts/port-lock.sh' 'matchsticks_test_port_lock_acquire' 'matchsticks_test_port_lock_release' \
-              'trap cleanup EXIT' "trap 'exit 130' INT TERM"; do
+              'matchsticks_exit_guard_install cleanup' "trap 'exit 130' INT TERM"; do
     check "room-bench.sh 仍有：${needle}" 'grep -Fq -- "$needle" scripts/room-bench.sh'
 done
 check "不再按命令行里的路径找进程" '! grep -Eq "pgrep +(-[a-z]+ +)*-f" scripts/room-bench.sh'
@@ -609,7 +610,7 @@ echo '// 驱动' > "$REPO/$ORCH/Orchestrator.swift"
 # 证据模块是 Package.swift 里 DSCoreRoomBench 的依赖，照样参与构建（#375）。名字带空格和中文的那份专门试特殊字符
 echo '// 证据判定' > "$REPO/$EVIDENCE/NoEnableCheck.swift"
 echo '// 同步统计' > "$REPO/$EVIDENCE/同步 statistics.swift"
-cp scripts/room-bench.sh scripts/port-lock.sh "$REPO/scripts/"
+cp scripts/room-bench.sh scripts/port-lock.sh scripts/exit-guard.sh "$REPO/scripts/"
 echo '# 文档' > "$REPO/docs/x.md"
 # 忽略规则照真仓库的来：.DS_Store、app/ 下的依赖与构建产物是被忽略的
 cp .gitignore "$REPO/.gitignore"
@@ -718,7 +719,7 @@ tree_section_is rest "" "干净的工作目录：其余一段是空的"
 check "tree.txt 的头两行写明待验 SHA 与工作树 HEAD" \
     'file_has "$WORK/tree.txt" "待验 SHA：${SHA}" && file_has "$WORK/tree.txt" "工作树 HEAD：${SHA}"'
 check "tree.txt 的段标题照范围数组列出路径（#375 那份证据的标题里就没有证据模块）" \
-    'file_has "$WORK/tree.txt" "测试驱动相对待验 SHA 的差异（Tests/DSCoreRoomBench、Tests/DSCoreRoomBenchEvidence、scripts/room-bench.sh、scripts/port-lock.sh；" && file_has "$WORK/tree.txt" "产品文件相对待验 SHA 的差异（Sources、app、Package.swift、Package.resolved；"'
+    'file_has "$WORK/tree.txt" "测试驱动相对待验 SHA 的差异（Tests/DSCoreRoomBench、Tests/DSCoreRoomBenchEvidence、scripts/room-bench.sh、scripts/port-lock.sh、scripts/exit-guard.sh；" && file_has "$WORK/tree.txt" "产品文件相对待验 SHA 的差异（Sources、app、Package.swift、Package.resolved；"'
 
 # #375：证据模块参与构建，它的改动是测试驱动的差异，不是「不参与本次构建的改动」
 echo '// 验收探针' > "$REPO/$EVIDENCE/Dec20AcceptanceProbe.swift"
@@ -1307,3 +1308,4 @@ if [ "$FAIL" -gt 0 ]; then
     exit 1
 fi
 echo "room-bench.sh 回归全部通过"
+matchsticks_exit_guard_finish

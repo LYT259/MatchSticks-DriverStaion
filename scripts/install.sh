@@ -21,7 +21,11 @@ DMG="MatchSticks-DriverStaion-${VERSION#v}.dmg"
 
 echo "▶ 下载 ${DMG}"
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+# 这个脚本是经管道执行的（curl … | bash），source 不到 scripts/exit-guard.sh，这里内联同样的判断（#386）：
+# macOS 自带的 bash 3.2 在 set -e + EXIT trap 下遇到未定义变量这类展开错误时，会带着 0 进 EXIT trap。
+# 没走到最后却要以 0 退出，一律算失败。
+INSTALL_REACHED_END=0
+trap 'status=$?; rm -rf "$TMP"; if [ "$status" -eq 0 ] && [ "$INSTALL_REACHED_END" -ne 1 ]; then echo "✗ 安装脚本没有跑完就退出了（见上方的 bash 报错），没有装上" >&2; exit 1; fi' EXIT
 curl -fL --retry 2 -o "$TMP/$DMG" "$BASE/$DMG"
 
 echo "▶ SHA256 校验"
@@ -38,3 +42,4 @@ hdiutil detach -quiet "$TMP/mnt"
 
 echo "✅ 安装完成：/Applications/MatchSticks Driver Station.app（${VERSION#v}）"
 echo "   首次连接机器人时，macOS 会弹一次「本地网络」应用内授权——点「允许」即可。"
+INSTALL_REACHED_END=1

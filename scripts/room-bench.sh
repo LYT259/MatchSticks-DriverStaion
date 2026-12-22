@@ -12,7 +12,7 @@
 # 待验版本：从当前工作目录构建。产品文件（Sources/、app/、Package.swift、Package.resolved）的实际内容必须与待验 SHA
 # 一致——暂存、未暂存、未跟踪、删除、重命名都算，有差异就停，不去清理工作目录。测试驱动自己（Package.swift 里
 # DSCoreRoomBench 依赖的 Tests/DSCoreRoomBench 与 Tests/DSCoreRoomBenchEvidence，加上本脚本和它 source 的
-# scripts/port-lock.sh）可以有差异，单独记进 tree.txt。范围写在 ROOM_BENCH_PRODUCT_PATHS / ROOM_BENCH_DRIVER_PATHS，
+# scripts/port-lock.sh、scripts/exit-guard.sh）可以有差异，单独记进 tree.txt。范围写在 ROOM_BENCH_PRODUCT_PATHS / ROOM_BENCH_DRIVER_PATHS，
 # scripts/test-room-bench.sh 对照 Package.swift 核对。git 核对不了时（git 出错，文件被标记成 assume-unchanged 或
 # skip-worktree）不下「一致」的结论，停下并说明原因。
 #
@@ -36,6 +36,7 @@ set -euo pipefail
 ROOM_BENCH_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 source scripts/port-lock.sh
+source scripts/exit-guard.sh
 
 # 编排器规划的端口表：房间 1 个、链路中继 1 个、每个实例 3 个 × 4 个实例（Tests/DSCoreRoomBench 的 planPorts）
 ROOM_BENCH_EXPECTED_INSTANCES=4
@@ -51,9 +52,9 @@ ROOM_BENCH_KILL_SECONDS=10
 ROOM_BENCH_START_CHECKS=200
 # 产品与构建配置的范围；测试驱动的范围。两边不许重叠，room_bench_tree_diffs 开头会核对。
 # 驱动范围 = Package.swift 里 DSCoreRoomBench 及它依赖的 target 的目录（DSCore、DSCoreFFI 在 Sources/ 下，算产品文件），
-# 加上本脚本和它 source 的 scripts/port-lock.sh。Tests/DSCoreRoomBenchEvidence 是 DSCoreRoomBench 的依赖（#375）
+# 加上本脚本和它 source 的 scripts/port-lock.sh、scripts/exit-guard.sh。Tests/DSCoreRoomBenchEvidence 是 DSCoreRoomBench 的依赖（#375）
 ROOM_BENCH_PRODUCT_PATHS=(Sources app Package.swift Package.resolved)
-ROOM_BENCH_DRIVER_PATHS=(Tests/DSCoreRoomBench Tests/DSCoreRoomBenchEvidence scripts/room-bench.sh scripts/port-lock.sh)
+ROOM_BENCH_DRIVER_PATHS=(Tests/DSCoreRoomBench Tests/DSCoreRoomBenchEvidence scripts/room-bench.sh scripts/port-lock.sh scripts/exit-guard.sh)
 # 本轮的状态：证据目录、起始端口、本轮会话，以及收尾时读的结果
 # （ROOM_BENCH_SCRIPT 在文件开头算好：本脚本的绝对路径，占位进程回头要以 --reap-session 调它）
 ROOM_BENCH_OUT=""
@@ -663,7 +664,7 @@ room_bench_main() {
     export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
     PORT_WAIT="${MATCHSTICKS_DS_TEST_PORT_WAIT:-0}"
 
-    trap cleanup EXIT
+    matchsticks_exit_guard_install cleanup
     trap 'exit 130' INT TERM
     trap 'exit 129' HUP
     # 与别的 room-bench 互斥：端口段固定，两份同时跑会撞端口
@@ -737,7 +738,7 @@ room_bench_main() {
         *) recheck_text="端口复核没有执行，不能算通过" ;;
     esac
     echo "== room-bench.sh 退出码 ${RC}（编排器退出码 ${ROOM_BENCH_RC:-未知}；遗留进程：${leftover_text}；端口复核：${recheck_text}；证据目录：${ROOM_BENCH_OUT}）=="
-    exit "${RC}"
+    matchsticks_exit_guard_exit "${RC}"
 }
 
 [ "${BASH_SOURCE[0]}" != "$0" ] || room_bench_main "$@"

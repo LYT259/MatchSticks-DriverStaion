@@ -5,6 +5,7 @@
 # 不触碰 dist/。用法：scripts/test-icon.sh（退出码 0=全绿，1=有失败）
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/exit-guard.sh
 ROOT="$PWD"
 GEN="$ROOT/scripts/make-icon.swift"
 MASTER_SRC="$ROOT/Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-day.png"
@@ -15,7 +16,7 @@ if [ ! -f "$MASTER_SRC" ]; then
 fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-icon-test.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+matchsticks_exit_guard_install 'rm -rf "$TMP"'
 
 PASS=0
 FAIL=0
@@ -167,3 +168,4 @@ if [ "$FAIL" -gt 0 ]; then
   exit 1
 fi
 echo "✅ 图标生成器行为全部符合契约"
+matchsticks_exit_guard_finish

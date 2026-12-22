@@ -2,13 +2,14 @@
 # GitHub Star link regression: hosted-button test with an injected opener only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/exit-guard.sh
 
 if [ -z "${DEVELOPER_DIR:-}" ] && [ -d /Applications/Xcode.app ]; then
   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
 
 BUILD_DIR=".build/star-link-test"
-trap 'rm -rf "$BUILD_DIR"' EXIT
+matchsticks_exit_guard_install 'rm -rf "$BUILD_DIR"'
 mkdir -p "$BUILD_DIR"
 cat > "$BUILD_DIR/BundleModuleShim.swift" <<'EOF'
 import Foundation
@@ -74,3 +75,4 @@ swiftc -parse-as-library -swift-version 5 \
   Tests/MatchSticksDriverStaionUITests/GitHubStarButtonTests.swift \
   -o "$BUILD_DIR/GitHubStarButtonTests"
 "$BUILD_DIR/GitHubStarButtonTests"
+matchsticks_exit_guard_finish

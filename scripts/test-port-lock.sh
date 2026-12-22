@@ -6,6 +6,7 @@ export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN="${MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN:-builtin}"
 
 source scripts/port-lock.sh
+source scripts/exit-guard.sh
 
 mkdir -p "$PWD/.build"
 WORK="$(mktemp -d "$PWD/.build/port-lock-tests.XXXXXX")"
@@ -22,7 +23,7 @@ cleanup() {
     done
     rm -rf -- "$WORK"
 }
-trap cleanup EXIT
+matchsticks_exit_guard_install cleanup
 trap 'exit 130' INT TERM
 
 fail() { echo "  ✗ $1" >&2; exit 1; }
@@ -151,7 +152,7 @@ MATCHSTICKS_DS_TEST_PORT_WAIT=1 \
     bash "$WORK/fixture.sh" "$PWD" TIMEOUT "$LOCK_A" "$LOG_TIMEOUT" "$WORK" >/dev/null 2>&1
 TIMEOUT_RC=$?
 set -e
-[ "$TIMEOUT_RC" -eq 3 ] || fail "等待超时退出码为 $TIMEOUT_RC，预期 3"
+[ "$TIMEOUT_RC" -eq 3 ] || fail "等待超时退出码为 ${TIMEOUT_RC}，预期 3"
 [ "$(lines "$LOG_TIMEOUT")" -eq 1 ] || fail "超时实例进入了临界区"
 [ -d "$LOCK_A" ] || fail "超时实例误删了 HOLDER 的锁"
 touch "$WORK/HOLDER.release"
@@ -171,3 +172,4 @@ echo "== ownership token 防止误释放 =="
 pass "非持有者不能释放锁"
 
 echo "固定端口锁回归全部通过"
+matchsticks_exit_guard_finish

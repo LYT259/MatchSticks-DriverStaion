@@ -34,6 +34,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/port-lock.sh
+source scripts/exit-guard.sh
 
 SMOKE=1
 for arg in "$@"; do
@@ -68,7 +69,7 @@ cleanup() {
     fi
     matchsticks_test_port_lock_release
 }
-trap cleanup EXIT
+matchsticks_exit_guard_install cleanup
 trap 'exit 130' INT TERM
 
 # 固定端口预检（与 test-core.sh 同一约定）：DSClient 固定绑定 UDP 1150，无法隔离；同机另一份 DSCoreTests、
@@ -101,12 +102,12 @@ fi
 if [ "$SMOKE" != 1 ]; then
     echo
     echo "== test-tauri-shell.sh：已按要求跳过冒烟（--no-smoke）=="
-    exit 0
+    matchsticks_exit_guard_exit 0
 fi
 if [ "$(uname -s)" != "Darwin" ]; then
     echo
     echo "== test-tauri-shell.sh：冒烟只在 macOS 上运行（窗口落屏依赖内建屏探测），本平台跳过 =="
-    exit 0
+    matchsticks_exit_guard_exit 0
 fi
 
 matchsticks_test_port_lock_acquire "test-tauri-shell.sh"
@@ -171,3 +172,4 @@ cleanup
 
 echo
 echo "== test-tauri-shell.sh 通过（cargo test + node --test + 冒烟 core/robot）=="
+matchsticks_exit_guard_finish

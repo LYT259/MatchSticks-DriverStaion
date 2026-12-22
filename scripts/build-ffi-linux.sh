@@ -8,6 +8,7 @@
 # 避免主机访问 GitHub。远端逻辑在 build-ffi-linux.remote.sh（上传后以参数调用，避免多层转义）。
 set -uo pipefail
 cd "$(dirname "$0")/.."
+source scripts/exit-guard.sh
 
 HOST="${MATCHSTICKS_DS_LINUX_SSH_HOST:-dkc-home}"
 SWIFT_BIN="${MATCHSTICKS_DS_LINUX_SWIFT_BIN:-swift}"
@@ -26,7 +27,8 @@ case "$REMOTE_DIR" in
     *) fail "$HOST 的 mktemp 返回了意外路径（拒绝使用）：$REMOTE_DIR" ;;
 esac
 cleanup() { "${SSH[@]}" "rm -rf -- '$REMOTE_DIR'" >/dev/null 2>&1 || true; }
-trap cleanup EXIT INT TERM
+matchsticks_exit_guard_install cleanup
+trap cleanup INT TERM
 echo "远端临时目录：$HOST:${REMOTE_DIR}（退出时删除）"
 
 "${SSH[@]}" "mkdir -p '$REMOTE_DIR/.build/checkouts' '$REMOTE_DIR/.build/artifacts'" || fail "远端建目录失败"
@@ -61,3 +63,4 @@ mkdir -p "$OUT_DIR"
 "${SSH[@]}" "ldd '$REMOTE_SO' | awk '{print \$1}' | sort -u" > "$OUT_DIR/ldd.txt" || true
 echo "== 完成：$OUT_DIR/libDSCoreFFI.so（$(stat -f %z "$OUT_DIR/libDSCoreFFI.so") bytes）；动态依赖见 $OUT_DIR/ldd.txt =="
 cat "$OUT_DIR/ldd.txt"
+matchsticks_exit_guard_finish
