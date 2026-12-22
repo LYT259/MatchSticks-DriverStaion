@@ -3017,4 +3017,60 @@ func matchRoomTransportRoomLostDeadlineTests() {
           && late.outputs.safety.map(\.reason) == [.hostLost] && !late.outputs.local.contains(.reattached),
           "late reply: one hostLost ending, one initial disable, no reattachment or automatic enable")
     checkStopped(late.member, late.host, "late reply")
+
+    // #406：期限内排好旧握手，linkUp 回调里恰好到点并主动离房。离房已经清掉成员状态，
+    // 但队列里的旧握手也必须失效；随后重新入房要拿到干净的新身份。
+    guard let leaving = scene(0x4060_0001) else { return }
+    defer { leaving.member.stop(); leaving.host.stop() }
+    guard interruptAfterHandshake(leaving) else { return }
+    let left = RoomLog<Bool>()
+    leaving.member.onEvent = { event in
+        if case .linkUp = event, left.all.isEmpty {
+            left.append(true)
+            leaving.clock.set(deadline)
+            leaving.member.leave()
+        }
+    }
+    leaving.clock.set(deadline - 0.1)
+    check(roomWireWait(5, until: {
+        !left.all.isEmpty && leaving.member.stage == .entry && leaving.member.linkState == .idle
+            && leaving.outputs.local.contains(.roomEnded(.left))
+    }), "leave at deadline: the active leave finishes and releases the rejoin link")
+    check(leaving.member.memberID == nil && leaving.member.roomID == nil && leaving.member.roomCode == nil
+          && leaving.member.snapshot == nil && leaving.member.match == nil && !leaving.member.isReady,
+          "leave at deadline: identity, room, match and Ready state are cleared")
+    leaving.member.onEvent = nil
+    leaving.clock.set(deadline + 1)
+    if let code = leaving.host.roomCode {
+        leaving.member.join(code: code, name: "DS N")
+    }
+    check(roomWireWait(5, until: {
+        leaving.member.stage == .inRoom && leaving.member.memberID != nil
+            && leaving.member.memberID != leaving.originalMember && leaving.host.joins.count == 2
+    }), "leave at deadline: a fresh join succeeds and gets a new identity")
+    check(leaving.host.rejoins.map(\.at) == [firstRejoinAt],
+          "leave at deadline: the host receives only the first rejoin at \(firstRejoinAt), never the queued stale copy (got \(leaving.host.rejoins))")
+    check(leaving.outputs.local.filter { $0 == .roomEnded(.left) }.count == 1
+          && !leaving.outputs.local.contains(.roomEnded(.hostLost))
+          && !leaving.outputs.local.contains(.reattached)
+          && leaving.outputs.safety.map(\.reason) == [.hostLost],
+          "leave at deadline: one active-left ending, no hostLost ending, reattachment, repeated disable or automatic enable")
+    checkStopped(leaving.member, leaving.host, "leave at deadline")
+
+    // 对照：正常在房主动离房仍把 leaveRoom 发给房主，不能跟失效握手一起被清掉。
+    guard let normal = scene(0x4060_0002) else { return }
+    defer { normal.member.stop(); normal.host.stop() }
+    normal.clock.set(0.5)
+    normal.member.leave()
+    check(roomWireWait(5, until: {
+        normal.host.commands.contains { command in
+            if case .leaveRoom = command.command { return command.at == 0.5 }
+            return false
+        }
+    }), "normal leave: the legal leaveRoom command still reaches the host")
+    check(normal.member.stage == .entry && normal.member.linkState == .idle
+          && normal.outputs.local.filter { $0 == .roomEnded(.left) }.count == 1
+          && normal.outputs.safety.isEmpty && !normal.member.isReady,
+          "normal leave: the member exits once without extra disable or stale Ready state")
+    checkStopped(normal.member, normal.host, "normal leave")
 }
