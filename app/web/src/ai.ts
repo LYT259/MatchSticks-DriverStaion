@@ -707,8 +707,8 @@ registerTranslations({
   "已有控制操作正在提交，请等待当前请求完成。": "Another control action is already in flight; wait for it to finish.",
   "等待桌面宿主响应超时，状态尚未确认。": "Timed out waiting for the desktop host response; state is unconfirmed.",
   "该操作已被更新的停机请求取代。": "This action was superseded by a newer stop request.",
-  "导出的审计日志序号与当前屏幕展示的记录不一致（日志可能已轮转或发生变化），已取消导出；请先刷新日志后重试。":
-    "Exported audit sequence numbers do not match the records currently shown on screen (the log may have rotated or changed); export aborted. Refresh the log and try again.",
+  "导出的审计日志记录与当前屏幕展示的记录不一致（日志可能已轮转或发生变化），已取消导出；请先刷新日志后重试。":
+    "Exported audit records do not match the records currently shown on screen (the log may have rotated or changed); export aborted. Refresh the log and try again.",
 
   // Stop reasons
   "人工暂停": "Paused by human",
@@ -1634,7 +1634,7 @@ export function errorReasonMessage(reason: string | undefined, code?: string): s
     case "superseded_by_stop":
       return t("该操作已被更新的停机请求取代。");
     case "audit_export_page_mismatch":
-      return t("导出的审计日志序号与当前屏幕展示的记录不一致（日志可能已轮转或发生变化），已取消导出；请先刷新日志后重试。");
+      return t("导出的审计日志记录与当前屏幕展示的记录不一致（日志可能已轮转或发生变化），已取消导出；请先刷新日志后重试。");
     default:
       if (reason) {
         const stopLabel = stopReasonLabel(reason, false);
@@ -2010,31 +2010,129 @@ export function parseAISnapshot(raw: unknown): AISnapshot | null {
   };
 }
 
+export function parseAuditRecord(item: unknown): AIAuditRecord | null {
+  if (!isRecord(item)) return null;
+  const seq = asNumber(item.seq);
+  const time = asNumber(item.time);
+  const session = asString(item.session);
+  const action = asString(item.action);
+  const decision = item.decision === "allowed" || item.decision === "denied" || item.decision === "failed" || item.decision === "event"
+    ? item.decision
+    : null;
+  if (seq === null || !Number.isInteger(seq) || time === null || session === null || action === null || !decision) {
+    return null;
+  }
+  return {
+    seq,
+    time,
+    session,
+    action,
+    params: item.params ?? null,
+    decision,
+    errorCode: asString(item.errorCode) ?? undefined,
+    reason: asString(item.reason) ?? undefined,
+  };
+}
+
+function canonicalJSONString(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "number") return Number.isFinite(value) ? JSON.stringify(value) : "null";
+  if (typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJSONString(item)).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJSONString(obj[k])}`).join(",")}}`;
+  }
+  return "null";
+}
+
+function hashText64Hex(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+export function auditRecordCanonicalJSON(record: AIAuditRecord): string {
+  return canonicalJSONString({
+    seq: record.seq,
+    time: record.time,
+    session: record.session,
+    action: record.action,
+    params: record.params ?? null,
+    decision: record.decision,
+    ...(record.errorCode !== undefined ? { errorCode: record.errorCode } : {}),
+    ...(record.reason !== undefined ? { reason: record.reason } : {}),
+  });
+}
+
+export function parseExportedAuditRecords(jsonl: string): AIAuditRecord[] | null {
+  const lines = jsonl.split("\n").filter((line) => line.length > 0);
+  const records: AIAuditRecord[] = [];
+  for (const line of lines) {
+    try {
+      const parsed = JSON.parse(line) as unknown;
+      const record = parseAuditRecord(parsed);
+      if (!record) return null;
+      records.push(record);
+    } catch {
+      return null;
+    }
+  }
+  return records;
+}
+
+export function auditRecordsMatch(
+  displayed: readonly AIAuditRecord[],
+  exported: readonly AIAuditRecord[],
+): boolean {
+  if (displayed.length !== exported.length) return false;
+  for (let i = 0; i < displayed.length; i += 1) {
+    if (auditRecordCanonicalJSON(displayed[i]) !== auditRecordCanonicalJSON(exported[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Builds deterministic, unique React keys for an audit page even when legacy logs repeat seq numbers. */
+export function buildAuditRowKeys(records: readonly AIAuditRecord[]): string[] {
+  const seen = new Map<string, number>();
+  return records.map((rec) => {
+    const base = `${rec.seq}:${hashText64Hex(auditRecordCanonicalJSON(rec))}`;
+    const occ = seen.get(base) ?? 0;
+    seen.set(base, occ + 1);
+    return `${base}:${occ}`;
+  });
+}
+
+/** Builds unique row data-testid values while preserving ai-audit-row-<seq> for the first occurrence. */
+export function buildAuditRowTestIds(records: readonly AIAuditRecord[]): string[] {
+  const seenSeq = new Map<number, number>();
+  return records.map((rec) => {
+    const occ = seenSeq.get(rec.seq) ?? 0;
+    seenSeq.set(rec.seq, occ + 1);
+    return occ === 0 ? `ai-audit-row-${rec.seq}` : `ai-audit-row-${rec.seq}-${occ + 1}`;
+  });
+}
+
 export function parseAuditPage(raw: unknown): AIAuditPage | null {
   if (!isRecord(raw) || !Array.isArray(raw.records)) return null;
   const nextBefore = raw.nextBefore === null || raw.nextBefore === undefined ? null : asNumber(raw.nextBefore);
   if (raw.nextBefore !== null && raw.nextBefore !== undefined && nextBefore === null) return null;
   const records: AIAuditRecord[] = [];
   for (const item of raw.records) {
-    if (!isRecord(item)) continue;
-    const seq = asNumber(item.seq);
-    const time = asNumber(item.time);
-    const session = asString(item.session);
-    const action = asString(item.action);
-    const decision = item.decision === "allowed" || item.decision === "denied" || item.decision === "failed" || item.decision === "event"
-      ? item.decision
-      : null;
-    if (seq === null || time === null || session === null || action === null || !decision) continue;
-    records.push({
-      seq,
-      time,
-      session,
-      action,
-      params: item.params ?? null,
-      decision,
-      errorCode: asString(item.errorCode) ?? undefined,
-      reason: asString(item.reason) ?? undefined,
-    });
+    const record = parseAuditRecord(item);
+    if (record) records.push(record);
   }
   return { records, nextBefore };
 }
@@ -2112,11 +2210,24 @@ async function callFixed<T>(command: (typeof AI_COMMANDS)[number], args: Record<
   }
 }
 
-function pageArgs(before?: number, limit?: number): Record<string, unknown> {
+export function validateAuditPageArgs(
+  before?: number,
+  limit?: number,
+): { ok: true; args: Record<string, unknown> } | { ok: false; error: AIHostError } {
   const args: Record<string, unknown> = {};
-  if (typeof before === "number" && Number.isInteger(before) && before > 0) args.before = before;
-  if (typeof limit === "number" && Number.isInteger(limit) && limit >= 1 && limit <= 100) args.limit = limit;
-  return args;
+  if (before !== undefined) {
+    if (typeof before !== "number" || !Number.isSafeInteger(before) || before <= 0) {
+      return { ok: false, error: { code: "INVALID_ARGUMENT", reason: "invalid_page" } };
+    }
+    args.before = before;
+  }
+  if (limit !== undefined) {
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+      return { ok: false, error: { code: "INVALID_ARGUMENT", reason: "invalid_page" } };
+    }
+    args.limit = limit;
+  }
+  return { ok: true, args };
 }
 
 /** Strictly typed wrappers around the 12 fixed Tauri AI commands (ADR-0025 §4). */
@@ -2128,8 +2239,16 @@ export const aiClient = {
   pause: () => callFixed("ai_pause", undefined, parseAISnapshot),
   resume: () => callFixed("ai_resume", undefined, parseAISnapshot),
   cutoff: () => callFixed("ai_cutoff", undefined, parseAISnapshot),
-  auditPage: (before?: number, limit?: number) => callFixed("ai_audit_page", pageArgs(before, limit), parseAuditPage),
-  auditExport: (before?: number, limit?: number) => callFixed("ai_audit_export", pageArgs(before, limit), parseAuditExport),
+  auditPage: (before?: number, limit?: number) => {
+    const validated = validateAuditPageArgs(before, limit);
+    if (!validated.ok) return Promise.resolve(validated);
+    return callFixed("ai_audit_page", validated.args, parseAuditPage);
+  },
+  auditExport: (before?: number, limit?: number) => {
+    const validated = validateAuditPageArgs(before, limit);
+    if (!validated.ok) return Promise.resolve(validated);
+    return callFixed("ai_audit_export", validated.args, parseAuditExport);
+  },
   cliHealth: () => callFixed("ai_cli_health", undefined, parseCLIHealth),
   cliInstall: () => callFixed("ai_cli_install", undefined, parseCLIHealth),
   cliUninstall: () => callFixed("ai_cli_uninstall", undefined, parseCLIHealth),
