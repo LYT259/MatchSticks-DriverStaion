@@ -255,6 +255,7 @@ func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     aiIssue316ModeSwitchAtomicityTests(check)
     aiIssue367PendingModeEnableTests(check)
     aiIssue348AuditExportTests(check)
+    aiIssue403EnableDenialLocalizationTests(check)
     aiCLIInstallAndHealthTests(check)
     aiBilingualAndOffscreenViewTests(check)
     aiSnapshotIntegrityTests(check)
@@ -2184,6 +2185,184 @@ func aiIssue348AuditExportTests(_ check: @MainActor (@autoclosure () -> Bool, St
         }
     } catch {
         check(false, "#348(rotation): 异常 \(error)")
+    }
+}
+
+// MARK: 8g. #403 模式切换/状态变化拒绝使能原因双语回归（含真实英文资源与 #367 再确认保留）
+
+@MainActor
+func aiIssue403EnableDenialLocalizationTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let dir = makeShortTempDir("msai-403") else { check(false, "#403 夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let previousMode = LanguageManager.shared.mode
+    defer { LanguageManager.shared.setMode(previousMode) }
+
+    LanguageManager.shared.setMode(.english)
+    let englishTableLoaded = tr("AI 控制与权限") == "AI Control & Permissions"
+    check(ProcessInfo.processInfo.environment["DSCORE_RESOURCE_BUNDLE"] == nil || englishTableLoaded,
+          "#403: 指定 DSCORE_RESOURCE_BUNDLE 后必须加载真实英文资源表")
+
+    func containsCJK(_ text: String) -> Bool {
+        text.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) || (0x3000...0x303F).contains($0.value) }
+    }
+
+    func ipcMode(_ mode: NIMode) -> String {
+        switch mode {
+        case .teleoperated: return "teleop"
+        case .autonomous: return "autonomous"
+        case .test: return "test"
+        @unknown default: return "teleop"
+        }
+    }
+
+    func expectedModeLabel(_ mode: NIMode, english: Bool) -> String {
+        switch mode {
+        case .teleoperated: return english ? "Teleoperated" : "遥控"
+        case .autonomous: return english ? "Autonomous" : "自动"
+        case .test: return english ? "Test" : "测试"
+        @unknown default: return mode.displayName
+        }
+    }
+
+    func stripLogTimestamp(_ line: String) -> String {
+        guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { return line }
+        let after = line.index(after: close)
+        if after < line.endIndex && line[after] == " " {
+            return String(line[line.index(after: after)...])
+        }
+        return String(line[after...])
+    }
+
+    func callWithoutDrainingMainActor(_ model: DSModel, _ ipc: AIIPCClient, method: String, params: AIJSON) -> Bool {
+        if model.aiState.paused { _ = model.resumeAI() }
+        let done = DispatchSemaphore(value: 0)
+        final class FlagBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var ok = false
+            func set(_ v: Bool) { lock.lock(); ok = v; lock.unlock() }
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return ok }
+        }
+        let flag = FlagBox()
+        DispatchQueue.global().async {
+            if (try? ipc.call(method, params: params)) != nil { flag.set(true) }
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + 3.0) == .success else { return false }
+        return flag.get()
+    }
+
+    let client = DSClient()
+    let model = makeTestAIModel(dir: dir, client: client)
+    model.aiLifecycleMonitorOverrideForTest = true
+    model.manualIP = "127.0.0.1"
+    model.protocolKind = .ni
+    model.commState = .connected(host: "127.0.0.1")
+    model.robotTrace.hasRobotCode = true
+    var simPolicy = AIPolicy.preset(.simOnly)
+    simPolicy.guardrails.requirePerEnableApproval = false
+    guard model.applyAIPolicy(simPolicy), model.startAIListening() else {
+        check(false, "#403: 启动本机 AI 监听")
+        return
+    }
+    defer { _ = model.cutOffAI() }
+
+    var opts = AIIPCClient.Options()
+    opts.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+    let ipc = AIIPCClient(
+        endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path),
+        options: opts
+    )
+    do {
+        try ipc.connect()
+    } catch {
+        check(false, "#403: IPC 连接失败 \(error)")
+        return
+    }
+    defer { ipc.close() }
+
+    let pairs: [(NIMode, NIMode)] = [
+        (.teleoperated, .autonomous),
+        (.autonomous, .teleoperated),
+        (.teleoperated, .test),
+        (.test, .autonomous),
+        (.autonomous, .test),
+        (.test, .teleoperated),
+    ]
+
+    for lang in [LanguageMode.chinese, LanguageMode.english] {
+        LanguageManager.shared.setMode(lang)
+        let isRealEnglish = (lang == .english && englishTableLoaded)
+        let tag = lang == .chinese ? "zh" : (isRealEnglish ? "en" : "en-fallback")
+
+        // 1) modeMismatch：6 组方向全部复现 #367 未同步使能拒绝，验证 dsEvents 最后一行双语和模式名本地化
+        for (from, to) in pairs {
+            model.setEnabled(false)
+            model.setMode(from)
+            check(callWithoutDrainingMainActor(model, ipc, method: "mode.set", params: ["mode": .string(ipcMode(to))]),
+                  "#403(\(tag) \(from)->\(to)): IPC mode.set 成功")
+            check(model.mode == from && !model.enabled && model.latestPublishedSnapshotMode == to,
+                  "#403(\(tag) \(from)->\(to)): 点击前界面保持 \(from)，快照已切至 \(to)")
+
+            model.setEnabled(true)
+            check(!model.enabled && !model.latestPublishedSnapshotEnabled,
+                  "#403(\(tag) \(from)->\(to)): 首次使能继续被拒绝（保留 #367）")
+            check(model.mode == to && model.latestPublishedSnapshotMode == to,
+                  "#403(\(tag) \(from)->\(to)): 拒绝后同步至实际模式 \(to)")
+
+            let lastEvent = stripLogTimestamp(model.dsEvents.last?.text ?? "")
+            let expected: String
+            if isRealEnglish {
+                expected = "Enable denied: Control mode switched to \(expectedModeLabel(to, english: true)). Confirm and enable again."
+                check(!containsCJK(lastEvent), "#403(\(tag) \(from)->\(to)): 英文界面拒绝原因不得含中文（实际：\(lastEvent)）")
+            } else {
+                expected = "拒绝使能：控制模式已切换为\(expectedModeLabel(to, english: false))，请确认后重新使能。"
+            }
+            check(lastEvent == expected,
+                  "#403(\(tag) \(from)->\(to)): dsEvents 最后一行匹配预期（期望：\(expected)；实际：\(lastEvent)）")
+
+            // 状态同步后由操作员重新确认才能使能（保留 #367）
+            model.setEnabled(true)
+            check(model.enabled && model.latestPublishedSnapshotEnabled && model.mode == to,
+                  "#403(\(tag) \(from)->\(to)): 同步后重新确认允许使能")
+            model.setEnabled(false)
+            _ = pumpMainRunLoop(model, timeout: 0.03, until: { false })
+        }
+
+        // 2) safetyStopped：控制环安全停机事件已进入宿主但主线程尚未处理时点击使能
+        model.commState = .connected(host: "127.0.0.1")
+        model.watchdogHealthy = true
+        model.robotStatus.estop = false
+        model.robotTrace.hasRobotCode = true
+        if model.estopEngaged { model.resetEstop() }
+        model.setEnabled(false)
+        client.eventHandler(.commState(.searching))
+        model.setEnabled(true)
+        check(!model.enabled && !model.latestPublishedSnapshotEnabled,
+              "#403(\(tag) safetyStopped): 安全事件在途时拒绝使能")
+        let safetyEvent = stripLogTimestamp(model.dsEvents.last?.text ?? "")
+        let expectedSafety = isRealEnglish
+            ? "Enable denied: Safety state changed. Confirm and try again."
+            : "拒绝使能：安全状态已变化，请重新确认。"
+        check(safetyEvent == expectedSafety,
+              "#403(\(tag) safetyStopped): safetyStopped 文案准确（期望：\(expectedSafety)；实际：\(safetyEvent)）")
+        if isRealEnglish {
+            check(!containsCJK(safetyEvent), "#403(\(tag) safetyStopped): 英文提示不含中文")
+        }
+        _ = pumpMainRunLoop(model, timeout: 0.05, until: { false })
+        model.commState = .connected(host: "127.0.0.1")
+        model.robotTrace.hasRobotCode = true
+
+        // 3) controlOccupied（非 AI 活跃分支）文案核验
+        let occupiedText = AIControlStrings.operatorEnableDenialText(.controlOccupied, mode: .autonomous)
+        let expectedOccupied = isRealEnglish
+            ? "Enable denied: Control state is changing. Confirm and try again."
+            : "拒绝使能：控制状态正在变化，请重新确认。"
+        check(occupiedText == expectedOccupied,
+              "#403(\(tag) controlOccupied): controlOccupied 文案准确（期望：\(expectedOccupied)；实际：\(occupiedText)）")
+        if isRealEnglish {
+            check(!containsCJK(occupiedText), "#403(\(tag) controlOccupied): 英文提示不含中文")
+        }
     }
 }
 

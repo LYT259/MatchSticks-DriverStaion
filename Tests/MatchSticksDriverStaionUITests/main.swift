@@ -89,6 +89,7 @@ struct UIStateTests {
 
         if CommandLine.arguments.contains("--ai-l10n-only") {
             aiIssue348AuditExportTests(check)
+            aiIssue403EnableDenialLocalizationTests(check)
             failures += TestSettingsSuite.deleteAll().map { "测试设置未释放：\($0)" }
             print("AI l10n regression: \(checks) checks, \(failures.count) failures")
             for failure in failures { print("FAIL: \(failure)") }

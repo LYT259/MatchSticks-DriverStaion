@@ -563,6 +563,9 @@
 "WebUI 设置覆盖：%@ = %@" = "WebUI setting override: %@ = %@";
 "机器人使能或 Practice 进行中，不能修改运行配置；请先失能并停止 Practice。" = "Runtime settings are locked while the robot is enabled or Practice is running. Disable and stop Practice first.";
 "拒绝使能：%@" = "Enable denied: %@";
+"控制模式已切换为%@，请确认后重新使能。" = "Control mode switched to %@. Confirm and enable again.";
+"控制状态正在变化，请重新确认。" = "Control state is changing. Confirm and try again.";
+"安全状态已变化，请重新确认。" = "Safety state changed. Confirm and try again.";
 "拒绝开始练习：%@" = "Practice start denied: %@";
 "机器人回传 E-Stop：已当帧失能并中止练习，机器人解除急停前使能保持锁定。" = "Robot reported E-Stop: outputs disabled and Practice aborted immediately; Enable stays locked until the robot clears E-Stop.";
 "机器人回传 E-Stop：机器人解除急停前使能保持锁定。" = "Robot reported E-Stop: Enable stays locked until the robot clears E-Stop.";

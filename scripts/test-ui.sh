@@ -226,7 +226,7 @@ if [[ $# -eq 0 || "$1" == "--safety-shortcuts-only" ]]; then
   # RobotTelemetryTests 断言「指定了资源包就必须真的加载到英文表」，包坏了或路径错了这里直接失败。
   DSCORE_RESOURCE_BUNDLE="$DSCORE_BUNDLE" \
     matchsticks_ui_test_run_host .build/MatchSticksDriverStaionUIStateTests --robot-telemetry-only
-  # AI 双语专项（#348）：加载真实英文资源表验证审计导出阻断提示与全流程。
+  # AI 双语专项（#348 / #403）：加载真实英文资源表验证审计导出阻断提示与模式切换拒绝使能双语提示。
   DSCORE_RESOURCE_BUNDLE="$DSCORE_BUNDLE" \
     matchsticks_ui_test_run_host .build/MatchSticksDriverStaionUIStateTests --ai-l10n-only
 fi
