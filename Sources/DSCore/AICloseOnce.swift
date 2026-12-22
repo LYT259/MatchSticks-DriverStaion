@@ -13,7 +13,10 @@ final class AICloseOnce<Handle>: @unchecked Sendable {
     private let interrupt: (Handle) -> Void
     private let release: (Handle) -> Void
     private var closed = false
+    private var didInterrupt = false
     private var inFlight = 0
+    /// 已有线程认领 release；真正的关闭可能正在执行。
+    private var closeClaimed = false
     private var released = false
 
     /// - interrupt: 让阻塞在这个句柄上的调用立刻返回（shutdown 一类），不动句柄本身。
@@ -39,11 +42,10 @@ final class AICloseOnce<Handle>: @unchecked Sendable {
         let result = body(handle)
         condition.lock()
         inFlight -= 1
-        let releaseNow = closed && inFlight == 0 && !released
-        if releaseNow { released = true }
-        if closed && inFlight == 0 { condition.broadcast() }
+        let claim = closed && inFlight == 0 && !closeClaimed
+        if claim { closeClaimed = true }
         condition.unlock()
-        if releaseNow { release(handle) }
+        if claim { handBack() }
         return result
     }
 
@@ -59,16 +61,29 @@ final class AICloseOnce<Handle>: @unchecked Sendable {
 
     private func retire(interrupting: Bool) {
         condition.lock()
-        if closed { condition.unlock(); return }
+        if released { condition.unlock(); return }
         closed = true
+        // interrupt 与 close 认领共用一把锁；认领之后旧句柄随时可能释放并复用，不得再碰它。
+        if interrupting && !didInterrupt && !closeClaimed {
+            didInterrupt = true
+            interrupt(handle)
+        }
+        var deadline = Date().addingTimeInterval(aiHandleDrainTimeout)
+        while inFlight > 0 && !released && Date() < deadline { _ = condition.wait(until: deadline) }
+        // 另一个线程已经认领 release：等它真正返回，而不是把「已认领」当成「已交还」。
+        deadline = Date().addingTimeInterval(aiHandleDrainTimeout)
+        while closeClaimed && !released && Date() < deadline { _ = condition.wait(until: deadline) }
+        let claim = inFlight == 0 && !closeClaimed
+        if claim { closeClaimed = true }
         condition.unlock()
-        if interrupting { interrupt(handle) }
+        if claim { handBack() }
+    }
+
+    private func handBack() {
+        release(handle)
         condition.lock()
-        let deadline = Date().addingTimeInterval(aiHandleDrainTimeout)
-        while inFlight > 0 && Date() < deadline { _ = condition.wait(until: deadline) }
-        let releaseNow = inFlight == 0 && !released
-        if releaseNow { released = true }
+        released = true
+        condition.broadcast()
         condition.unlock()
-        if releaseNow { release(handle) }
     }
 }
