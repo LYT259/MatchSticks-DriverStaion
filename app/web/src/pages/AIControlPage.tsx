@@ -1187,7 +1187,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                       onClick={() => { void handleDecide(item.id, false); }}
                     >
                       <Symbol name="xmark.circle" size={12} weight="medium" />
-                      {t("拒绝")}
+                      {t("拒绝", "ai.approval.action")}
                     </button>
                     <span className="ai-grow" />
                     <button
@@ -1742,7 +1742,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
             <div className="ai-kv">
               <span className="ai-kv-label">{t("目标对端")}</span>
               <span className="ai-kv-value mono" data-testid="ai-target-peer">
-                {snap?.target ? escapeUntrustedText(snap.target, 64).text : t("未连接")}
+                {snap?.target ? escapeUntrustedText(snap.target, 64).text : t("未连接", "ai.target")}
               </span>
             </div>
             <div className="ai-kv">

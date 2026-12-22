@@ -2,7 +2,7 @@
 // Strictly invokes the 12 fixed typed Tauri commands in app/src-tauri/src/ai.rs; all safety,
 // policy, lease, approval and cutoff decisions remain authoritative in DSCore / CoreBridge.
 import { invoke } from "@tauri-apps/api/core";
-import { format, registerTranslations, t } from "./i18n";
+import { format, registerContextualTranslations, registerTranslations, t } from "./i18n";
 
 export type AIPermissionLevel =
   | "off"
@@ -585,7 +585,6 @@ registerTranslations({
     "The local audit log is not initialized yet (created automatically when the local listener first starts).",
   "审计日志读取失败": "Failed to load audit log",
   "放行": "Allowed",
-  "拒绝（审计）": "Denied",
   "失败": "Failed",
   "事件": "Event",
   "已导出 %d 行 JSONL（%d 字节）": "Exported %d JSONL lines (%d bytes)",
@@ -663,7 +662,6 @@ registerTranslations({
   "参数无效": "Invalid Argument",
   "协议不匹配": "Protocol Mismatch",
   "未授权": "Unauthorized",
-  "未连接（错误）": "Not Connected",
   "未找到": "Not Found",
   "服务不可用": "Unavailable",
   "操作超时": "Timeout",
@@ -726,6 +724,25 @@ registerTranslations({
   "其他会话停机请求": "Disabled by stop request",
   "机器人通信断开": "Robot disconnected",
   "系统生命周期事件失能": "Lifecycle event disable",
+});
+
+registerContextualTranslations("ai.audit.decision", {
+  "放行": "Allowed",
+  "拒绝": "Denied",
+  "失败": "Failed",
+  "事件": "Event",
+});
+
+registerContextualTranslations("ai.errorCode", {
+  "未连接": "Not Connected",
+});
+
+registerContextualTranslations("ai.approval.action", {
+  "拒绝": "Reject",
+});
+
+registerContextualTranslations("ai.target", {
+  "未连接": "Disconnected",
 });
 
 // ============================================================================
@@ -1565,7 +1582,7 @@ export function errorCodeLabel(code: string): string {
     case "INVALID_ARGUMENT": return t("参数无效");
     case "PROTOCOL_MISMATCH": return t("协议不匹配");
     case "UNAUTHORIZED": return t("未授权");
-    case "NOT_CONNECTED": return t("未连接（错误）");
+    case "NOT_CONNECTED": return t("未连接", "ai.errorCode");
     case "NOT_FOUND": return t("未找到");
     case "UNAVAILABLE": return t("服务不可用");
     case "TIMEOUT": return t("操作超时");
@@ -1703,10 +1720,10 @@ export function cliPathIssueMessage(issue: string): string {
 
 export function auditDecisionLabel(decision: AIAuditDecision): string {
   switch (decision) {
-    case "allowed": return t("放行");
-    case "denied": return t("拒绝（审计）");
-    case "failed": return t("失败");
-    case "event": return t("事件");
+    case "allowed": return t("放行", "ai.audit.decision");
+    case "denied": return t("拒绝", "ai.audit.decision");
+    case "failed": return t("失败", "ai.audit.decision");
+    case "event": return t("事件", "ai.audit.decision");
   }
 }
 
