@@ -1970,7 +1970,7 @@ func aiP2SimStopStatusTests() {
 }
 
 /// #282 那一段的布景：使能、起续租线程、等到状态报「已使能」。timeout 是等使能的上限。
-/// 等到了，续租线程还在续，调用方用完必须 stop()。
+/// 等到了，续租线程还在续，调用方用完必须 stop()；没等到，线程在返回之前已经停掉（#376）。
 private func aiP2EnableUnderKeeper(alice: AIIPCClient, bob: AIIPCClient, timeout: TimeInterval = 4)
     -> (keeper: AIP2Keeper, live: Bool, reported: AIJSON) {
     let armed = aiP2Call(alice, "enable", aiP2Params(["duration": .double(10)]))["status"]
@@ -1982,6 +1982,9 @@ private func aiP2EnableUnderKeeper(alice: AIIPCClient, bob: AIIPCClient, timeout
             && robot["batteryVolts"].doubleValue != nil
     }
     let reported = aiP2Snapshot(bob)["robot"]
+    // 没等到使能，调用方就要提前返回、随后关掉这个会话：续租线程必须先在这里停下再交还控制权。
+    // 线程还醒着就去碰一个关掉的会话，和同一个会话不能并发使用是一条线上的事（#334、#339）
+    if !live { keeper.stop() }
     return (keeper, live, reported)
 }
 
