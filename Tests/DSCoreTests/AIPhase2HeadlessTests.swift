@@ -10,6 +10,7 @@ import DSCore
 func runAIPhase2HeadlessTests() {
     runTest("aiPhase2HeadlessSimulator", aiP2SimulatorTests)
     runTest("aiPhase2SimStopStatus", aiP2SimStopStatusTests)
+    runTest("aiPhase2KeeperStopsOnTimeout", aiP2KeeperStopsOnTimeoutTests)
     runTest("aiPhase2HeadlessControl", aiP2ControlTests)
     runTest("aiPhase2KeeperStopsUsingSession", aiP2KeeperStopsUsingSessionTests)
     runTest("aiPhase2HeadlessPolicy", aiP2PolicyTests)
@@ -200,6 +201,14 @@ private final class AIP2KeeperLog: @unchecked Sendable {
     private let lock = NSLock()
     private var refusals: [AIDenial] = []
     private var renewCount = 0
+    private var attemptCount = 0
+
+    /// 线程每碰一次会话记一笔，续成的、被拒的、没连上的都算：碰一个已经关闭的会话只有这里看得到
+    func noteAttempt() {
+        lock.lock()
+        attemptCount += 1
+        lock.unlock()
+    }
 
     func noteRenewal() {
         lock.lock()
@@ -224,6 +233,12 @@ private final class AIP2KeeperLog: @unchecked Sendable {
         defer { lock.unlock() }
         return renewCount
     }
+
+    var attempts: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return attemptCount
+    }
 }
 
 /// 模拟 CLI 的续约循环：独占一个会话，按节奏续约到被叫停为止。同一个会话上不做并发请求——
@@ -245,6 +260,7 @@ final class AIP2Keeper: @unchecked Sendable {
                 Thread.sleep(forTimeInterval: 0.02)
                 guard aiP2Now() >= nextRenewal else { continue }
                 nextRenewal = aiP2Now() + interval
+                log.noteAttempt()
                 do {
                     _ = try client.call("lease.renew", params: ["leaseId": .int(leaseID)])
                     log.noteRenewal()
@@ -259,6 +275,8 @@ final class AIP2Keeper: @unchecked Sendable {
 
     var lastRefusal: AIDenial? { log.lastRefusal }
     var renewals: Int { log.renewals }
+    /// 续租线程一共碰过会话多少次；线程停了它就不再变
+    var attempts: Int { log.attempts }
     /// 续约线程已经退出：从这一刻起，传进来的那个会话不再被它碰。
     var hasLeft: Bool { left.isRaised }
 
@@ -1781,17 +1799,13 @@ func aiP2SimStopStatusTests() {
         check(false, "the simulator is up for the sim-stop-status case")
         return
     }
-    let armed = aiP2Call(alice, "enable", aiP2Params(["duration": .double(10)]))["status"]
-    let keeper = AIP2Keeper(client: alice, leaseID: armed["lease"]["id"].intValue ?? 0)
-    let live = aiP2Wait {
-        let robot = aiP2Snapshot(bob)["robot"]
-        return robot["connected"].boolValue == true && robot["enabledReported"].boolValue == true
-            && robot["robotCode"].boolValue == true && robot["host"].stringValue == "127.0.0.1"
-            && robot["batteryVolts"].doubleValue != nil
-    }
-    let reported = aiP2Snapshot(bob)["robot"]
-    check(live && reported != aiP2NoRobot, "#282 setup: enabled under a lease, and the status says so (\(reported))")
-    guard live else { return }
+    let armed = aiP2EnableUnderKeeper(alice: alice, bob: bob)
+    check(armed.live && armed.reported != aiP2NoRobot,
+          "#282 setup: enabled under a lease, and the status says so (\(armed.reported))")
+    guard armed.live else { return }
+    let keeper = armed.keeper
+    // 往后不论从哪条路返回，都先叫停续租线程再回到外层：它比外层关会话的 defer 晚登记，所以先执行
+    defer { keeper.stop() }
 
     let stopBegan = aiP2Now()
     let stop = aiP2Call(bob, "sim.stop")
@@ -1953,6 +1967,88 @@ func aiP2SimStopStatusTests() {
     }
     direct.detach()
     directRobot.stop()
+}
+
+/// #282 那一段的布景：使能、起续租线程、等到状态报「已使能」。timeout 是等使能的上限。
+/// 等到了，续租线程还在续，调用方用完必须 stop()。
+private func aiP2EnableUnderKeeper(alice: AIIPCClient, bob: AIIPCClient, timeout: TimeInterval = 4)
+    -> (keeper: AIP2Keeper, live: Bool, reported: AIJSON) {
+    let armed = aiP2Call(alice, "enable", aiP2Params(["duration": .double(10)]))["status"]
+    let keeper = AIP2Keeper(client: alice, leaseID: armed["lease"]["id"].intValue ?? 0)
+    let live = aiP2Wait(timeout: timeout) {
+        let robot = aiP2Snapshot(bob)["robot"]
+        return robot["connected"].boolValue == true && robot["enabledReported"].boolValue == true
+            && robot["robotCode"].boolValue == true && robot["host"].stringValue == "127.0.0.1"
+            && robot["batteryVolts"].doubleValue != nil
+    }
+    let reported = aiP2Snapshot(bob)["robot"]
+    return (keeper, live, reported)
+}
+
+// MARK: #376：等使能超时的返回路径，先停续租线程再关会话
+
+/// 可控的未使能夹具：测试自己持有一台仿真机器人，宿主经闸门挂上来，闸门扣住使能包。
+/// 使能成功、租约真在手里、续租线程真在续，机器人却永远收不到使能、不回报已使能，等使能必然超时。
+/// 走的就是 aiP2SimStopStatusTests 等使能的那条路，只是把上限压短。
+func aiP2KeeperStopsOnTimeoutTests() {
+    guard let rig = try? AIPhase2Rig(label: "keeper-timeout") else {
+        check(false, "the keeper-timeout rig is built")
+        return
+    }
+    defer { rig.cleanup() }
+    try? rig.host.start()
+    let alice = rig.client()
+    let bob = rig.client()
+    defer { alice.close(); bob.close() }
+    let robot = AISimRobot()
+    do {
+        try robot.start()
+    } catch {
+        check(false, "#376: the gated simulator starts (\(error))")
+        return
+    }
+    defer { robot.stop() }
+    guard let bound = robot.endpoint, let gate = try? AIP2RobotGate(robotPort: bound.controlPort) else {
+        check(false, "#376: the gated simulator reports its endpoint and the gate opens")
+        return
+    }
+    defer { gate.stop() }
+    gate.holdEnabledRequests()
+    let attached = aiP2Call(alice, "sim.start", aiP2Params(["host": "127.0.0.1", "controlPort": .int(Int64(gate.port)),
+                                                            "ntPort": .int(Int64(bound.ntPort))]))
+    let linked = aiP2Wait {
+        let status = aiP2Snapshot(bob)["robot"]
+        return status["connected"].boolValue == true && status["robotCode"].boolValue == true
+    }
+    check(attached["connected"].boolValue == true && linked && attached["simulator"]["mode"].stringValue == "attached",
+          "#376 setup: the host attaches to the gated simulator (\(attached))")
+    guard attached["connected"].boolValue == true, linked else { return }
+
+    let outcome = aiP2EnableUnderKeeper(alice: alice, bob: bob, timeout: 0.5)
+    let keeper = outcome.keeper
+    let during = aiP2Snapshot(bob)
+    check(!outcome.live && during["control"]["enabled"].boolValue == true && during["lease"] != .null
+              && during["robot"]["enabledReported"].boolValue == false && !robot.isEnabledNow
+              && robot.enabledPacketCount == 0 && gate.heldEnabledRequestCount > 0,
+          "#376 setup: armed under a real lease while the robot never sees an enabled packet "
+              + "(live \(outcome.live), enabled \(during["control"]["enabled"]), lease \(during["lease"]), "
+              + "enabledReported \(during["robot"]["enabledReported"]), robot packets \(robot.enabledPacketCount), held \(gate.heldEnabledRequestCount))")
+    // 返回那一刻线程是不是已经离开了会话
+    let leftAtReturn = keeper.hasLeft
+    let atExit = keeper.attempts
+    // 调用方照常关会话；隔三个续租周期再数线程碰会话的次数，一次都不许多
+    alice.close()
+    Thread.sleep(forTimeInterval: 0.6)
+    let afterClose = keeper.attempts
+    // 夹具自己的收尾：上面要是没停，在这里停，不让线程跑进后面的用例
+    keeper.stop()
+    check(!outcome.live && keeper.renewals >= 1 && atExit >= 1,
+          "#376 setup: the keeper really renewed while it waited (\(keeper.renewals) renewals, \(atExit) attempts)")
+    check(leftAtReturn,
+          "#376: on the timeout path the renewal thread has left the session before the caller gets control back (hasLeft \(leftAtReturn))")
+    check(afterClose == atExit,
+          "#376: after the timeout exit nothing touches the closed session (\(atExit) -> \(afterClose) attempts)")
+    check(keeper.hasLeft, "#376: no renewal thread is left behind (hasLeft \(keeper.hasLeft))")
 }
 
 // MARK: #206：Practice 延迟段始终失能，安全事件立即中止
