@@ -88,6 +88,11 @@ public enum EvidenceWindowEnd {
     }
 }
 
+/// 倒数段的零使能窗口（#394）。目前是占位：现在的驱动没有这段断言，窗口定不下来。
+public enum CountdownWindow {
+    public static func bounds(command: UInt64, armed: UInt64?, startAt: UInt64?) -> (from: UInt64, to: UInt64)? { nil }
+}
+
 /// 停机时延窗口（事件之后不该再有使能包）的起点：使能包从哪里开始数。
 public enum LatencyStart {
     /// 事件时刻 `at` 是哪个时点，决定了从哪里数起。

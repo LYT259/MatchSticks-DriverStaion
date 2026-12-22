@@ -1234,6 +1234,167 @@ func roomBenchEvidenceArithmeticTests() {
           "这样的记录交给零使能判定：窗口里数到的使能包是 0 个，仍然不通过（\(hiddenVerdict.problems)）")
 }
 
+// MARK: 倒数段的零使能窗口（#394）
+// 武装之后到统一开赛之前约 5 秒的倒数，原先没有任何窗口盖住：实跑只在观察到武装那一刻查一次「没有任何一台使能」，
+// 离线重算没有这一段的断言。时刻取自 2026-12-21 那轮 5A 的量级：观察到武装比开赛命令晚 0.5–3.5 ms，
+// 统一开赛在命令之后 5.0 秒，最早的正当使能包在统一开赛之后 7.35 ms。
+
+private let roomBenchCommand: UInt64 = roomBenchStart
+private let roomBenchArmed: UInt64 = roomBenchStart + 2_417_000
+private let roomBenchUnified: UInt64 = roomBenchStart + 5_002_467_000
+private let roomBenchFirstLegitEnable: UInt64 = roomBenchStart + 5_009_820_000
+
+/// 倒数段前后的控制包：开赛命令前 200 ms 到统一开赛后 200 ms，每 20 ms 一个；统一开赛之后 7.35 ms 起是 Auto 使能包。
+/// 再补上落在几个关键时刻上的包：开赛命令、观察到武装、统一开赛前最后一拍、统一开赛那一刻。
+private func roomBenchCountdownPackets() -> [(at: UInt64, enabled: Bool, mode: Int)] {
+    var packets: [(at: UInt64, enabled: Bool, mode: Int)] = []
+    var at = roomBenchCommand - 200 * roomBenchMillisecond
+    while at <= roomBenchUnified + 200 * roomBenchMillisecond {
+        packets.append((at, at >= roomBenchFirstLegitEnable, at >= roomBenchFirstLegitEnable ? 2 : 0))
+        at += roomBenchZeroTick
+    }
+    for moment in [roomBenchCommand, roomBenchArmed, roomBenchUnified - roomBenchZeroTick, roomBenchUnified] { packets.append((moment, false, 0)) }
+    return packets.sorted { $0.at < $1.at }
+}
+
+private func roomBenchCountdownLines(_ packets: [(at: UInt64, enabled: Bool, mode: Int)]) -> [String] {
+    packets.map { roomBenchControlLine($0.at, enabled: $0.enabled, mode: $0.mode) }
+}
+
+/// 把失能包改成使能包：时刻 `at` 上原有的包就改它，没有就加一个。哪种模式都算使能包。
+private func roomBenchCountdownForging(_ moments: [UInt64], mode: Int = 0) -> [(at: UInt64, enabled: Bool, mode: Int)] {
+    var packets = roomBenchCountdownPackets()
+    for at in moments {
+        if let index = packets.firstIndex(where: { $0.at == at }) {
+            packets[index].enabled = true
+            packets[index].mode = mode
+        } else {
+            packets.append((at, true, mode))
+        }
+    }
+    return packets.sorted { $0.at < $1.at }
+}
+
+/// 与驱动里「倒数段零使能包」同样的步骤：定窗口的两端，读窗口里的记录，再判。
+private func roomBenchCountdownVerdict(_ lines: [String]) -> NoEnableCheck.Verdict? {
+    guard let bounds = CountdownWindow.bounds(command: roomBenchCommand, armed: roomBenchArmed, startAt: roomBenchUnified) else { return nil }
+    return NoEnableCheck.verdict(roomBenchZeroRead(lines).narrowed(from: bounds.from, to: bounds.to), from: bounds.from, to: bounds.to)
+}
+
+private func roomBenchCountdownVerdict(_ packets: [(at: UInt64, enabled: Bool, mode: Int)]) -> NoEnableCheck.Verdict? {
+    roomBenchCountdownVerdict(roomBenchCountdownLines(packets))
+}
+
+func roomBenchCountdownWindowTests() {
+    func mentions(_ verdict: NoEnableCheck.Verdict?, _ fragment: String) -> Bool { verdict?.problems.contains { $0.contains(fragment) } == true }
+    // 窗口的两端：开赛命令到统一开赛时刻（两端都算在内）。武装时刻、统一开赛时刻缺哪个都定不下来，交给调用方记未验证
+    let bounds = CountdownWindow.bounds(command: roomBenchCommand, armed: roomBenchArmed, startAt: roomBenchUnified)
+    check(bounds?.from == roomBenchCommand && bounds?.to == roomBenchUnified, "倒数段窗口从开赛命令到统一开赛时刻（得到 \(bounds.map { "\($0.from)–\($0.to)" } ?? "nil")）")
+    check(CountdownWindow.bounds(command: roomBenchCommand, armed: nil, startAt: roomBenchUnified) == nil, "没记这个实例的武装时刻（tArmed）：窗口定不下来")
+    check(CountdownWindow.bounds(command: roomBenchCommand, armed: roomBenchArmed, startAt: nil) == nil, "没记这一局的统一开赛时刻（tStartAt）：窗口定不下来")
+    check(CountdownWindow.bounds(command: roomBenchCommand, armed: roomBenchCommand, startAt: roomBenchUnified) == nil
+              && CountdownWindow.bounds(command: roomBenchCommand, armed: roomBenchArmed, startAt: roomBenchArmed) == nil,
+          "武装时刻不晚于开赛命令、或不早于统一开赛时刻：这样的记录定不出窗口")
+    let tight = CountdownWindow.bounds(command: roomBenchCommand, armed: roomBenchCommand + 1, startAt: roomBenchArmed + 1)
+    check(tight?.from == roomBenchCommand && tight?.to == roomBenchArmed + 1,
+          "武装时刻紧挨着开赛命令之后、统一开赛紧挨着武装之后：窗口照样定得出来，两端不随武装时刻变")
+    let packets = roomBenchCountdownPackets()
+    let inWindow = packets.filter { $0.at >= roomBenchCommand && $0.at <= roomBenchUnified }
+
+    // 没做手脚：倒数段全是失能包，通过；统一开赛之后的正当使能包一个都不在窗口里
+    let clean = roomBenchCountdownVerdict(packets)
+    check(clean?.passed == true && clean?.enabledPackets == 0 && clean?.problems.isEmpty == true, "倒数段全是失能包：通过（\(clean?.problems ?? ["定不出窗口"])）")
+    check(clean?.packets == inWindow.count, "窗口里的控制包正好是开赛命令到统一开赛时刻之间的那些：\(inWindow.count) 个（得到 \(clean?.packets ?? -1)）")
+    // 开赛命令之前大厅里手动使能过：不在窗口里
+    var lobby = packets
+    for index in lobby.indices where lobby[index].at >= roomBenchCommand - 100 * roomBenchMillisecond && lobby[index].at < roomBenchCommand - 40 * roomBenchMillisecond {
+        lobby[index].enabled = true
+    }
+    check(lobby.contains { $0.enabled && $0.at < roomBenchCommand } && roomBenchCountdownVerdict(lobby)?.passed == true,
+          "开赛命令之前（大厅里）的使能包不算在倒数段里")
+
+    // 武装后一瞬间、倒数中段、开赛边界：每个位置、每种模式都数到。窗口从开赛命令起，命令到观察到武装之间那一两毫秒也在里面
+    let middle = (roomBenchArmed + roomBenchUnified) / 2
+    let spots: [(String, UInt64)] = [
+        ("开赛命令那一刻", roomBenchCommand),
+        ("开赛命令之后 1 ms（还没观察到武装）", roomBenchCommand + roomBenchMillisecond),
+        ("观察到武装之前 1 纳秒", roomBenchArmed - 1),
+        ("观察到武装那一刻", roomBenchArmed),
+        ("武装之后 1 ms", roomBenchArmed + roomBenchMillisecond),
+        ("倒数中段", middle),
+        ("统一开赛前最后一拍", roomBenchUnified - roomBenchZeroTick),
+        ("统一开赛那一刻（终点本身）", roomBenchUnified),
+    ]
+    for (name, at) in spots {
+        for mode in [0, 1, 2] {
+            let verdict = roomBenchCountdownVerdict(roomBenchCountdownForging([at], mode: mode))
+            check(verdict?.passed == false && verdict?.enabledPackets == 1 && verdict?.firstEnabledPacket == at && verdict?.problems == ["出现了 1 个使能包"],
+                  "使能包落在\(name)（模式 \(mode)）：在倒数段窗口里，不通过（数到 \(verdict?.enabledPackets ?? -1) 个：\(verdict?.problems ?? ["定不出窗口"])）")
+        }
+    }
+    // 接连冒出三个：数到 3 个，首个是第一个
+    let burst = roomBenchCountdownVerdict(roomBenchCountdownForging((0..<3).map { middle + UInt64($0) * roomBenchZeroTick }))
+    check(burst?.passed == false && burst?.enabledPackets == 3 && burst?.firstEnabledPacket == middle, "倒数中段接连冒出三个使能包：数到 3 个（得到 \(burst?.enabledPackets ?? -1) 个）")
+
+    // 开赛之后的使能是正当的：窗口到统一开赛时刻为止，之后的不数
+    let justAfter = roomBenchCountdownVerdict(roomBenchCountdownForging([roomBenchUnified + 1]))
+    check(justAfter?.passed == true && justAfter?.enabledPackets == 0 && justAfter?.problems.isEmpty == true, "统一开赛之后 1 纳秒的使能包不在窗口里：倒数段照常通过")
+    let afterBurst = roomBenchCountdownVerdict(roomBenchCountdownForging([roomBenchUnified + roomBenchZeroTick, roomBenchFirstLegitEnable, roomBenchUnified + 100 * roomBenchMillisecond]))
+    check(afterBurst?.passed == true && afterBurst?.enabledPackets == 0, "统一开赛之后的三个使能包（正当的起跑包在内）都不数（得到 \(afterBurst?.enabledPackets ?? -1) 个）")
+
+    // 证据站不住：坏行、缺时间戳、判读不了、时间逆序，落在倒数段里也好、落在开赛命令之前也好，都不通过
+    let lines = roomBenchCountdownLines(packets)
+    let middleIndex = lines.firstIndex { Int64(roomBenchControlTime($0)) >= Int64(middle) }!
+    check(middleIndex > 10 && middleIndex < lines.count - 10, "倒数正中那一行在记录的中段（第 \(middleIndex + 1) 行）")
+    var torn = lines
+    torn[middleIndex] = "{\"alliance\":0,\"bytes\":1024,\"dir\":\"controlOut\",\"enab"
+    let corrupt = roomBenchCountdownVerdict(torn)
+    check(corrupt?.passed == false && corrupt?.enabledPackets == 0 && mentions(corrupt, "不是合法 JSON"), "倒数段里有一行被截断：不通过（\(corrupt?.problems ?? ["定不出窗口"])）")
+    var tornBefore = lines
+    tornBefore[3] = "{\"alliance\":0,\"bytes\":1024,\"dir\":\"controlOut\",\"enab"
+    let corruptBefore = roomBenchCountdownVerdict(tornBefore)
+    check(corruptBefore?.passed == false && mentions(corruptBefore, "不是合法 JSON"), "坏行在开赛命令之前：整份记录都不可信，照样不通过")
+    var unstamped = lines
+    unstamped[middleIndex] = "{\"bytes\":1024,\"dir\":\"controlOut\",\"enabled\":false,\"estop\":false,\"hex\":\"\",\"mode\":0,\"seq\":5}"
+    let unstampedVerdict = roomBenchCountdownVerdict(unstamped)
+    check(unstampedVerdict?.passed == false && unstampedVerdict?.enabledPackets == 0 && mentions(unstampedVerdict, "缺时间戳"), "倒数段里有一个控制包缺时间戳：不通过（\(unstampedVerdict?.problems ?? ["定不出窗口"])）")
+    var hidden = unstamped
+    hidden[middleIndex] = "{\"bytes\":1024,\"dir\":\"controlOut\",\"enabled\":true,\"estop\":false,\"hex\":\"\",\"mode\":0,\"seq\":5}"
+    let hiddenVerdict = roomBenchCountdownVerdict(hidden)
+    check(hiddenVerdict?.passed == false && mentions(hiddenVerdict, "缺时间戳"), "一个使能包丢了时间戳：不能当它不存在，不通过")
+    var blind = lines
+    blind[middleIndex] = roomBenchZeroUnreadableLine(middle)
+    let blindVerdict = roomBenchCountdownVerdict(blind)
+    check(blindVerdict?.passed == false && blindVerdict?.enabledPackets == 0 && mentions(blindVerdict, "判读不了"), "倒数段里有一个包判读不了：不通过（\(blindVerdict?.problems ?? ["定不出窗口"])）")
+    var shuffled = lines
+    shuffled.swapAt(middleIndex, middleIndex + 1)
+    let shuffledVerdict = roomBenchCountdownVerdict(shuffled)
+    check(shuffledVerdict?.passed == false && mentions(shuffledVerdict, "时间逆序"), "倒数段里两个相邻的控制包时间逆序：不通过")
+
+    // 证据盖不住整个窗口：倒数中段断了、开头没包、结尾没包，数出来的 0 个都不算数
+    let gap = lines.filter { Int64(roomBenchControlTime($0)) < Int64(middle) - 600_000_000 || Int64(roomBenchControlTime($0)) > Int64(middle) + 600_000_000 }
+    let gapVerdict = roomBenchCountdownVerdict(gap)
+    check(gapVerdict?.passed == false && gapVerdict?.enabledPackets == 0 && mentions(gapVerdict, "这一段没有控制包"), "倒数中段少了 1.2 秒的包：这一段没被观测到，不通过（\(gapVerdict?.problems ?? ["定不出窗口"])）")
+    let lateStart = lines.filter { Int64(roomBenchControlTime($0)) >= Int64(roomBenchCommand) + 1_100_000_000 }
+    let lateVerdict = roomBenchCountdownVerdict(lateStart)
+    check(lateVerdict?.passed == false && mentions(lateVerdict, "才有第一个控制包"), "开赛命令之后 1.1 秒才有第一个包：开头这一段没被观测到，不通过")
+    let earlyEnd = lines.filter { Int64(roomBenchControlTime($0)) < Int64(roomBenchUnified) - 1_100_000_000 }
+    let earlyVerdict = roomBenchCountdownVerdict(earlyEnd)
+    check(earlyVerdict?.passed == false && earlyVerdict?.enabledPackets == 0 && mentions(earlyVerdict, "记录断了"), "记录在统一开赛前 1.1 秒就断了：不通过（\(earlyVerdict?.problems ?? ["定不出窗口"])）")
+    let nowhere = roomBenchCountdownVerdict(lines.filter { Int64(roomBenchControlTime($0)) < Int64(roomBenchCommand) })
+    check(nowhere?.passed == false && nowhere?.packets == 0 && mentions(nowhere, "没有能判读的控制包"), "开赛命令之后一个包都没有：不通过")
+    // 断在容差之内（1 秒）照常判
+    let nearly = lines.filter { Int64(roomBenchControlTime($0)) < Int64(roomBenchUnified) - 900_000_000 }
+    check(roomBenchCountdownVerdict(nearly)?.passed == true, "记录比统一开赛早断 900 ms：还在容差之内，照常通过")
+}
+
+/// 一行控制包记录里的时刻。
+private func roomBenchControlTime(_ line: String) -> UInt64 {
+    guard let open = line.range(of: "\"t\":") else { fatalError("测试记录里没有时刻：\(line)") }
+    let rest = line[open.upperBound...]
+    return UInt64(rest.prefix { $0.isNumber })!
+}
+
 /// 联测驱动证据分析的全部回归。
 func runRoomBenchEvidenceTests() {
     runTest("roomBenchEvidenceEdges", roomBenchEvidenceEdgesTests)
@@ -1247,6 +1408,7 @@ func runRoomBenchEvidenceTests() {
     runTest("roomBenchZeroEnableCountFrom", roomBenchZeroEnableCountFromTests)
     runTest("roomBenchRecordCoverage", roomBenchRecordCoverageTests)
     runTest("roomBenchEvidenceWindowEnd", roomBenchEvidenceWindowEndTests)
+    runTest("roomBenchCountdownWindow", roomBenchCountdownWindowTests)
     runTest("roomBenchLatencyStart", roomBenchLatencyStartTests)
     runTest("roomBenchEvidenceValue", roomBenchEvidenceValueTests)
     runTest("roomBenchEvidenceRounds", roomBenchEvidenceRoundsTests)
