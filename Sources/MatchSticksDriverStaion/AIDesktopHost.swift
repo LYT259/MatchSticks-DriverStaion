@@ -876,7 +876,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     private func openAuditLog(create: Bool) throws -> AIAuditLog {
         auditOpenLock.lock()
         defer { auditOpenLock.unlock() }
-        if let existing = withAIControl({ auditLogInstance }) { return existing }
+        if let existing = withAIControl({ auditLogInstance }), !(create && existing.isReadOnly) { return existing }
         let opened = try configuration.audit(create: create)
         withAIControl { auditLogInstance = opened }
         return opened

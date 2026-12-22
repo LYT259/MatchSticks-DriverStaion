@@ -18,7 +18,8 @@ export type ReferenceAIState =
   | "stopping"
   | "cutoffError"
   | "auditExport"
-  | "auditExportError";
+  | "auditExportError"
+  | "notConnectedError";
 
 export const REFERENCE_TEAM: Record<ReferenceState, number> = {
   disconnected: 0, connected: 1234, enabled: 1234, estop: 1234, practice: 1234,
@@ -220,7 +221,8 @@ export function referenceAIState(): ReferenceAIState | null {
     raw === "stopping" ||
     raw === "cutoffError" ||
     raw === "auditExport" ||
-    raw === "auditExportError"
+    raw === "auditExportError" ||
+    raw === "notConnectedError"
   ) {
     return raw;
   }
@@ -247,11 +249,12 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
   };
 } {
   const baseAudit: AIAuditPage = {
-    nextBefore: 42,
+    nextBefore: 40,
     records: [
       { seq: 44, time: 1797240002.125, session: "s-1", action: "input.set", params: { slot: 0, axes: [0.85, 0] }, decision: "allowed" },
-      { seq: 43, time: 1797240001.41, session: "s-1", action: "nt.set", params: { topic: "/Tuning/kP", type: "double", value: 0.42 }, decision: "allowed" },
-      { seq: 42, time: 1797240000.05, session: "-", action: "desktop.listen", params: { level: "askBeforeAct" }, decision: "event" },
+      { seq: 43, time: 1797240001.41, session: "s-1", action: "enable", params: { mode: "teleop", duration: 5 }, decision: "denied", errorCode: "NOT_CONNECTED", reason: "robot_connection_lost" },
+      { seq: 42, time: 1797240000.85, session: "s-1", action: "nt.set", params: { topic: "/Tuning/kP", type: "double", value: 0.42 }, decision: "failed", errorCode: "TIMEOUT", reason: "timeout" },
+      { seq: 41, time: 1797240000.05, session: "-", action: "desktop.listen", params: { level: "askBeforeAct" }, decision: "event" },
     ],
   };
   const legacyExportAudit: AIAuditPage = {
@@ -285,7 +288,7 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
       },
     };
   }
-  const approvalLike = aiState === "approval" || aiState === "stopping" || aiState === "cutoffError";
+  const approvalLike = aiState === "approval" || aiState === "stopping" || aiState === "cutoffError" || aiState === "notConnectedError";
   const guardrails = presetGuardrails(aiState === "off" ? "off" : approvalLike ? "askBeforeAct" : "simOnly");
   if (aiState === "controlling" || approvalLike || aiState === "physical") {
     guardrails.maxStickMagnitude = 0.5;
@@ -334,10 +337,10 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
           untrusted: true,
         }]
       : [],
-    target: aiState === "off" ? null : "127.0.0.1",
+    target: aiState === "off" || aiState === "notConnectedError" ? null : "127.0.0.1",
     safety: {
       enabled: aiState === "controlling",
-      connected: aiState !== "off",
+      connected: aiState !== "off" && aiState !== "notConnectedError",
       mode: 0,
       lease: activeLease ?? null,
       lastEnd: null,
@@ -347,7 +350,7 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
       remoteEstop: false,
       watchdogHealthy: true,
       monitored: true,
-      loopback: aiState !== "off",
+      loopback: aiState !== "off" && aiState !== "notConnectedError",
       paused: false,
     },
     virtualInput,
@@ -379,7 +382,9 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
       stopping: aiState === "stopping",
       actionError: aiState === "cutoffError"
         ? { code: "IPC_ERROR", reason: "invoke_rejected", action: "cutoff" }
-        : null,
+        : aiState === "notConnectedError"
+          ? { code: "NOT_CONNECTED", reason: "robot_connection_lost" }
+          : null,
     },
     pageFixtures: {
       auditPage: aiState === "auditExport" || aiState === "auditExportError" ? legacyExportAudit : baseAudit,

@@ -100,7 +100,7 @@ extension CoreBridge: AIDesktopDelegate {
     private func auditLog(create: Bool) throws -> AIAuditLog {
         aiAuditOpen.lock()
         defer { aiAuditOpen.unlock() }
-        if let log = withAIControl({ aiAudit }) { return log }
+        if let log = withAIControl({ aiAudit }), !(create && log.isReadOnly) { return log }
         let log = try aiConfiguration.audit(create: create)
         withAIControl { aiAudit = log }
         return log

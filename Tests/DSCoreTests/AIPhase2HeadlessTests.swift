@@ -88,6 +88,10 @@ final class AIPhase2Rig {
         owned = []
     }
 
+    func handoffAuditToExternalHost() {
+        host.audit?.close()
+    }
+
     /// 一个已经握手的会话。
     func client() -> AIIPCClient {
         var options = AIIPCClient.Options()
@@ -2780,6 +2784,7 @@ func aiP2ProcessDaemonTests() {
         return
     }
     defer { rig.cleanup() }
+    rig.handoffAuditToExternalHost()
     func cli(_ arguments: [String], timeout: TimeInterval = 25) -> AIP2ProcessRun? {
         aiP2RunProcess(executable, arguments, rig.environment, timeout: timeout)
     }
@@ -2787,7 +2792,7 @@ func aiP2ProcessDaemonTests() {
     // 没有无头宿主：sim start 自己拉起一个，结果里带上它的进程号
     let firstRun = cli(["sim", "start", "--sim", "embedded"])
     guard let first = firstRun, first.code == 0 else {
-        check(false, "sim start succeeds with no host running (\(firstRun?.err ?? aiP2ProcessProblem()))")
+        check(false, "sim start succeeds with no host running (\(firstRun?.err ?? aiP2ProcessProblem()); stdout=\(firstRun?.out ?? "nil"))")
         return
     }
     let daemon = first.first["result"]["daemon"]
@@ -2847,6 +2852,7 @@ func aiP2ProcessKillTests() {
         return
     }
     defer { rig.cleanup() }
+    rig.handoffAuditToExternalHost()
     // 守护进程由测试程序自己拉起：结束时好收
     let daemon = AIP2ProcessHandle(executable: executable, arguments: ["daemon"], environment: rig.environment)
     do {
@@ -3116,6 +3122,7 @@ func aiP2ProcessSimStopStatusTests() {
         return
     }
     defer { rig.cleanup() }
+    rig.handoffAuditToExternalHost()
     // 守护进程由测试程序自己拉起：结束时好收
     let daemon = AIP2ProcessHandle(executable: executable, arguments: ["daemon"], environment: rig.environment)
     do {

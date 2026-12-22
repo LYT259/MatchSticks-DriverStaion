@@ -493,6 +493,7 @@ test("静态守卫：ai.ts 与 ai.rs 的全部 12 条固定命令及参数键逐
   ]) {
     assert.doesNotMatch(src, /dangerouslySetInnerHTML|innerHTML|\beval\s*\(|new Function/, `${name} 不得使用危险 HTML/eval`);
     assert.doesNotMatch(src, /ds_core_ai_call|estop_reset|policy_set/, `${name} 不得包含通用透传或禁止方法`);
+    assert.doesNotMatch(src, /拒绝（审计）|未连接（错误）/, `${name} 不得把内部消歧后缀写进中文源文案`);
   }
 
   // 校验 AIControlPage / StatusBar / Sidebar 中所有 Symbol 均在 symbols.json 清单内
@@ -1093,7 +1094,7 @@ if (HAS_NODE_MODULES) {
       // 全量参考夹具状态在英文模式下零中文泄漏
       mod.forceLanguage("en");
       const enDerived = mod.derive(status);
-      for (const aiState of ["off", "listening", "controlling", "approval", "physical", "stale", "error", "stopping", "cutoffError", "auditExport", "auditExportError"]) {
+      for (const aiState of ["off", "listening", "controlling", "approval", "physical", "stale", "error", "stopping", "cutoffError", "auditExport", "auditExportError", "notConnectedError"]) {
         const ref = mod.referenceAIFixture(aiState);
         const enPage = render(mod.AIControlPage, {
           status,
@@ -2662,6 +2663,163 @@ if (HAS_NODE_MODULES) {
       );
       assert.ok(edgePage.html.includes("当前页没有可导出的审计记录。"));
       edgePage.unmount();
+    });
+
+    await t.test("15. #398 中英文消歧回归：审计决策徽章、错误码、审批按钮与目标连接状态均不暴露内部后缀且无串译", () => {
+      // 15a: 全量审计决策徽章中英文对照
+      const expectedDecisions = [
+        ["allowed", "放行", "Allowed"],
+        ["denied", "拒绝", "Denied"],
+        ["failed", "失败", "Failed"],
+        ["event", "事件", "Event"],
+      ];
+      for (const [decision, zh, en] of expectedDecisions) {
+        mod.forceLanguage("zh");
+        const zhText = mod.auditDecisionLabel(decision);
+        assert.equal(zhText, zh, `中文 auditDecisionLabel(${decision}) 应为「${zh}」`);
+        assert.doesNotMatch(zhText, /（审计）|（错误）|ai\./, `中文决策文案不得暴露内部后缀或翻译键：${zhText}`);
+
+        mod.forceLanguage("en");
+        const enText = mod.auditDecisionLabel(decision);
+        assert.equal(enText, en, `英文 auditDecisionLabel(${decision}) 应为 "${en}"`);
+        assert.equal(mod.hasCJK(enText), false, `英文决策文案不得泄漏中文：${enText}`);
+      }
+
+      // 15b: 全量 23 个错误码中英文对照（含 NOT_CONNECTED -> 未连接 / Not Connected）
+      const expectedErrorCodes = [
+        ["DENIED_BY_POLICY", "策略拒绝", "Denied by Policy"],
+        ["REJECTED_BY_APPROVAL", "审批未通过", "Rejected by Approval"],
+        ["BLOCKED_BY_SAFETY_GATE", "安全门拦截", "Blocked by Safety Gate"],
+        ["EXCEEDED_LIMIT", "超出限制", "Exceeded Limit"],
+        ["ABORTED_BY_HUMAN", "人工中止", "Aborted by Human"],
+        ["ABORTED_BY_STOP_REQUEST", "停机请求中止", "Aborted by Stop Request"],
+        ["TIMEOUT_AUTO_DISABLED", "超时自动失能", "Timeout Auto-Disabled"],
+        ["RATE_LIMITED", "触发限流熔断", "Rate Limited"],
+        ["INVALID_ARGUMENT", "参数无效", "Invalid Argument"],
+        ["PROTOCOL_MISMATCH", "协议不匹配", "Protocol Mismatch"],
+        ["UNAUTHORIZED", "未授权", "Unauthorized"],
+        ["NOT_CONNECTED", "未连接", "Not Connected"],
+        ["NOT_FOUND", "未找到", "Not Found"],
+        ["UNAVAILABLE", "服务不可用", "Unavailable"],
+        ["TIMEOUT", "操作超时", "Timeout"],
+        ["CORRUPT_FILE", "文件损坏", "Corrupt File"],
+        ["IO_ERROR", "文件读写失败", "I/O Error"],
+        ["METHOD_NOT_FOUND", "方法不存在", "Method Not Found"],
+        ["INTERNAL_ERROR", "内部错误", "Internal Error"],
+        ["IPC_ERROR", "通信异常", "IPC Error"],
+        ["NETWORK_ERROR", "网络异常", "Network Error"],
+        ["INVALID_RESPONSE", "响应格式异常", "Invalid Host Response"],
+        ["CONFLICT", "状态冲突", "State Conflict"],
+      ];
+      for (const [code, zh, en] of expectedErrorCodes) {
+        mod.forceLanguage("zh");
+        const zhText = mod.errorCodeLabel(code);
+        assert.equal(zhText, zh, `中文 errorCodeLabel(${code}) 应为「${zh}」`);
+        assert.doesNotMatch(zhText, /（审计）|（错误）|ai\./, `中文错误码文案不得暴露内部后缀或翻译键：${zhText}`);
+
+        mod.forceLanguage("en");
+        const enText = mod.errorCodeLabel(code);
+        assert.equal(enText, en, `英文 errorCodeLabel(${code}) 应为 "${en}"`);
+        assert.equal(mod.hasCJK(enText), false, `英文错误码文案不得泄漏中文：${enText}`);
+      }
+      assert.equal(mod.errorCodeLabel("FUTURE_UNKNOWN_CODE"), "FUTURE_UNKNOWN_CODE");
+
+      // 15c: errorReasonMessage 兜底路径不泄漏（错误）后缀
+      mod.forceLanguage("zh");
+      assert.equal(mod.errorReasonMessage(undefined, "NOT_CONNECTED"), "未连接");
+      assert.equal(mod.errorReasonMessage("custom_reason", "NOT_CONNECTED"), "未连接 (custom_reason)");
+      assert.equal(mod.t("拒绝"), "拒绝");
+      assert.equal(mod.t("拒绝", "ai.audit.decision"), "拒绝");
+      assert.equal(mod.t("拒绝", "ai.approval.action"), "拒绝");
+      assert.equal(mod.t("拒绝", "unknown.context"), "拒绝");
+      assert.equal(mod.t("未连接"), "未连接");
+      assert.equal(mod.t("未连接", "ai.errorCode"), "未连接");
+      assert.equal(mod.t("未连接", "ai.target"), "未连接");
+
+      mod.forceLanguage("en");
+      assert.equal(mod.errorReasonMessage(undefined, "NOT_CONNECTED"), "Not Connected");
+      assert.equal(mod.errorReasonMessage("custom_reason", "NOT_CONNECTED"), "Not Connected (custom_reason)");
+      assert.equal(mod.t("拒绝"), "Reject");
+      assert.equal(mod.t("拒绝", "ai.approval.action"), "Reject");
+      assert.equal(mod.t("拒绝", "ai.audit.decision"), "Denied");
+      assert.equal(mod.t("拒绝", "unknown.context"), "Reject");
+      assert.equal(mod.t("未连接"), "Disconnected");
+      assert.equal(mod.t("未连接", "ai.target"), "Disconnected");
+      assert.equal(mod.t("未连接", "ai.errorCode"), "Not Connected");
+
+      // 15d: 整页渲染回归——同时包含审批拒绝按钮、目标未连接、NOT_CONNECTED 报错横幅与全 4 种审计决策徽章
+      const status = makeStatus({ commState: "disconnected", host: "" });
+      const snap = makeSnapshot({
+        policy: { level: "askBeforeAct", guardrails: mod.presetGuardrails("askBeforeAct") },
+        target: null,
+        safety: { connected: false, loopback: false },
+        pending: [
+          {
+            id: "req-398-1",
+            request: { session: "s-1", method: "enable", target: "127.0.0.1", params: { mode: "teleop", duration: 5 }, leaseId: null },
+            rawParamsJson: '{"duration":5,"mode":"teleop"}',
+            rawRequestJson: '{"leaseId":null,"method":"enable","params":{"duration":5,"mode":"teleop"},"session":"s-1","target":"127.0.0.1"}',
+            secondsRemaining: 20,
+            untrusted: true,
+          },
+        ],
+      });
+      const host = {
+        snapshot: snap,
+        loading: false,
+        stale: false,
+        staleSeconds: 0,
+        lastUpdatedAt: Date.now(),
+        loadError: null,
+        actionError: { code: "NOT_CONNECTED", reason: "robot_connection_lost" },
+        busy: false,
+        refresh: async () => undefined,
+        applySnapshotResult: () => true,
+        runSnapshotAction: async (action) => action(),
+        clearActionError: () => undefined,
+      };
+      const auditPage = {
+        nextBefore: null,
+        records: [
+          { seq: 4, time: 1797240004, session: "s-1", action: "input.set", params: null, decision: "allowed" },
+          { seq: 3, time: 1797240003, session: "s-1", action: "enable", params: { duration: 5 }, decision: "denied", errorCode: "NOT_CONNECTED", reason: "robot_connection_lost" },
+          { seq: 2, time: 1797240002, session: "s-1", action: "nt.set", params: null, decision: "failed", errorCode: "TIMEOUT", reason: "timeout" },
+          { seq: 1, time: 1797240001, session: "-", action: "desktop.listen", params: null, decision: "event" },
+        ],
+      };
+
+      const zhPage = render(mod.AIControlPage, {
+        status,
+        derived: mod.derive(status),
+        hostOverride: host,
+        fixtures: { auditPage, cliHealth: makeCLIHealth() },
+      }, "zh");
+      assert.equal(zhPage.html.includes("拒绝（审计）"), false, "中文页面不得出现「拒绝（审计）」");
+      assert.equal(zhPage.html.includes("未连接（错误）"), false, "中文页面不得出现「未连接（错误）」");
+      assert.equal(zhPage.html.includes("ai.audit.decision"), false, "中文页面不得暴露内部上下文键");
+      assert.equal(zhPage.html.includes("ai.errorCode"), false, "中文页面不得暴露内部上下文键");
+      assert.ok(zhPage.html.includes("操作被拒绝 · 未连接"), "中文 NOT_CONNECTED 报错横幅应显示「操作被拒绝 · 未连接」");
+      assert.equal(zhPage.byTestId.get("ai-target-peer")?.props.children, "未连接");
+      assert.ok(zhPage.html.includes("data-testid=\"ai-reject-0\"") && zhPage.html.includes("拒绝</button>"));
+      const zhDeniedRowHtml = zhPage.html.split('data-testid="ai-audit-row-3"')[1]?.split("</tr>")[0] ?? "";
+      assert.ok(zhDeniedRowHtml.includes(">拒绝<"), `中文 denied 审计行应显示「拒绝」徽章：${zhDeniedRowHtml}`);
+      assert.equal(zhDeniedRowHtml.includes("拒绝（审计）"), false);
+
+      const enPage = render(mod.AIControlPage, {
+        status,
+        derived: mod.derive(status),
+        hostOverride: host,
+        fixtures: { auditPage, cliHealth: makeCLIHealth() },
+      }, "en");
+      assert.equal(mod.hasCJK(enPage.html), false, "英文页面不得泄漏任何中文字符");
+      assert.equal(enPage.html.includes("ai.audit.decision"), false);
+      assert.equal(enPage.html.includes("ai.errorCode"), false);
+      assert.ok(enPage.html.includes("Action Refused · Not Connected"), "英文 NOT_CONNECTED 报错横幅应显示 Not Connected");
+      assert.equal(enPage.byTestId.get("ai-target-peer")?.props.children, "Disconnected", "英文目标未连接应显示 Disconnected");
+      assert.ok(enPage.html.includes("Reject</button>"), "英文审批拒绝按钮应显示 Reject");
+      const enDeniedRowHtml = enPage.html.split('data-testid="ai-audit-row-3"')[1]?.split("</tr>")[0] ?? "";
+      assert.ok(enDeniedRowHtml.includes(">Denied<"), `英文 denied 审计行应显示 Denied 徽章：${enDeniedRowHtml}`);
+      assert.equal(enDeniedRowHtml.includes(">Reject<"), false, "英文审计徽章不得串译为 Reject");
     });
 
   });
