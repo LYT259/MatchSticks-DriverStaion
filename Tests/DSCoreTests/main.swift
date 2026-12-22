@@ -559,6 +559,8 @@ runAIIssue287Tests()
 runAIIssue268Tests()
 // #279：按行分帧只找没找过的字节（扫描量、慢机器下的短超时、分段 / 多行 / 超限 / 关闭的边界）
 runAIIssue279Tests()
+// #397：空闲撤权倒计时只在计时器真的在走时下发（守卫状态矩阵、撤权落点、租约与保护不变、桌面快照形态；只用公开接口）
+runAIIssue397Tests()
 // PR #141 评审修复：入站流饿不死成员端的周期推进、发现套接字的网卡绑定、描述符归属、房主写路径、边界
 runTest("matchRoomTransportInboundFlood", matchRoomTransportInboundFloodTests)
 runTest("matchRoomSocketOwnerRetire", matchRoomSocketOwnerRetireTests)
