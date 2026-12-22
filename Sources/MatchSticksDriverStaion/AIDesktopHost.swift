@@ -609,6 +609,11 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             return (ai.snapshot(aiContextLocked(), listening: false), auditLogInstance, server)
         }
         closing?.interrupt()
+        defer {
+            withAIControl {
+                if let log, auditLogInstance === log { auditLogInstance = nil }
+            }
+        }
         try appendDesktopAudit(log: log, server: activeServer, action: "desktop.cutoff", parameters: [:])
         scheduleStateChange()
         return AIControlSnapshot.decode(json)

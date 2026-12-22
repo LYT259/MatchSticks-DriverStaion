@@ -88,6 +88,13 @@ extension CoreBridge: AIDesktopDelegate {
             return (ai.snapshot(aiContextLocked(), listening: aiServer?.listening == true), aiAudit, aiServer)
         }
         closing?.interrupt()
+        defer {
+            if operation == "cutoff" {
+                withAIControl {
+                    if let log, aiAudit === log { aiAudit = nil }
+                }
+            }
+        }
         if operation != "snapshot", let log,
            !log.append(session: "-", action: "desktop." + operation, parameters: operation == "listen" ? data["policy"] : args,
                        decision: .event) {
