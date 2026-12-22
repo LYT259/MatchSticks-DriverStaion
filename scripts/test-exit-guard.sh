@@ -268,8 +268,46 @@ check "清理里兜住的失败不算失败：退出码 0" 'rc_is 0' 'detail'
 check "清理里兜住的失败：清理跑完" 'file_has "$WORK/run.cleanup" step' 'cat "$WORK/run.cleanup"'
 
 echo "== 六、信号：转成 128 + 信号号，照常清理 =="
+# 进入本进程时就被忽略的信号（nohup 起的进程对 HUP，非交互 shell 用 & 起的作业对 INT），bash 装不上 trap：
+# 夹具里 matchsticks_exit_guard_install 设的 trap 静默无效，信号发过去谁都不倒，脚本睡满、走到末尾、以 0 退出（#441）。
+# bash 自己改不了这种忽略，所以先探一下；有被忽略的，就经 python 把 HUP / INT / TERM 恢复成默认处置再 exec 夹具
+#（python 进程不受 shell 那条规则限制）；找不到 python 时这些信号的用例跳过，并写明原因。
+SIGNAL_RESET='import os, signal, sys
+for name in ("SIGHUP", "SIGINT", "SIGTERM"):
+    try:
+        signal.signal(getattr(signal, name), signal.SIG_DFL)
+    except (AttributeError, ValueError, OSError, RuntimeError):
+        pass
+os.execvp(sys.argv[1], sys.argv[1:])'
+signal_ignored_on_entry() { # $1=信号名。另起一个 bash：装上 trap、给自己发这个信号；装不上的才走得到 echo
+    local out
+    out="$(bash -c 'trap "exit 99" "$1"; kill -"$1" $$; echo stayed' _ "$1" 2>/dev/null)" || true
+    [ "$out" = "stayed" ]
+}
+SIGNALS_IGNORED=''
+for signal in HUP INT TERM; do
+    if signal_ignored_on_entry "$signal"; then SIGNALS_IGNORED="$SIGNALS_IGNORED $signal"; fi
+done
+SIGNAL_PYTHON=''
+SIGNAL_LAUNCHER=()
+if [ -n "$SIGNALS_IGNORED" ]; then
+    SIGNAL_PYTHON="$(command -v python3 || command -v python || true)"
+    if [ -n "$SIGNAL_PYTHON" ]; then
+        SIGNAL_LAUNCHER=("$SIGNAL_PYTHON" -c "$SIGNAL_RESET")
+        echo "  本进程进入时忽略的信号：${SIGNALS_IGNORED# }。夹具经 python 恢复默认处置后再起，信号用例照常跑"
+    else
+        echo "  本进程进入时忽略的信号：${SIGNALS_IGNORED# }；找不到 python，这些信号的用例跳过（bash 改不了这种忽略）"
+    fi
+fi
 signal_case() { # $1=信号名 $2=期望退出码 $3=装上 trap 之后的内容（可空） $4=可选 pid：只把信号发给脚本自己，不发给它那一组
     local signal="$1" expected="$2" extra="$3" target="${4:-group}" pid i rc log
+    case " $SIGNALS_IGNORED " in
+        *" $signal "*)
+            if [ -z "$SIGNAL_PYTHON" ]; then
+                echo "  － 跳过 ${signal}：本进程进入时就忽略它，又找不到 python 恢复默认处置"
+                return 0
+            fi ;;
+    esac
     # ready 写在脚本自己的 trap 之后：看到 ready 时，夹具已经装好了它要装的全部 trap
     log="$WORK/signal-$signal-$expected-${target}.log"
     rm -f "$log"
@@ -282,7 +320,7 @@ matchsticks_exit_guard_finish"
     set +e
     set -m
     (cd "$WORK" && GUARD="$GUARD" FIXTURE_LOG="$WORK/run" TMPDIR="$WORK/tmpmark" \
-        exec bash "$FIXTURE" > "$WORK/out" 2> "$WORK/err") &
+        exec ${SIGNAL_LAUNCHER[@]+"${SIGNAL_LAUNCHER[@]}"} bash "$FIXTURE" > "$WORK/out" 2> "$WORK/err") &
     set +m
     set -e
     pid=$!

@@ -565,6 +565,11 @@ runAIIssue397Tests()
 // PR #141 评审修复：入站流饿不死成员端的周期推进、发现套接字的网卡绑定、描述符归属、房主写路径、边界
 runTest("matchRoomTransportInboundFlood", matchRoomTransportInboundFloodTests)
 runTest("matchRoomSocketOwnerRetire", matchRoomSocketOwnerRetireTests)
+#if DEBUG
+runTest("matchRoomSocketOwnerRelease", matchRoomSocketOwnerReleaseTests)
+runTest("aiCloseOnceRelease", aiCloseOnceReleaseTests)
+#endif
+runTest("closeResourceImmediateRebind", closeResourceImmediateRebindTests)
 runTest("matchRoomTransportStopReleasesLateLink", matchRoomTransportStopReleasesLateLinkTests)
 runTest("matchRoomTransportHandshakingLimitAtAdmission", matchRoomTransportHandshakingLimitAtAdmissionTests)
 runTest("matchRoomTransportSlowPeerIsolation", matchRoomTransportSlowPeerIsolationTests)
