@@ -61,6 +61,8 @@ func benchRunMain(_ arguments: [String]) -> Never {
 /// 证据目录只读。局的结束时刻与是否自然跑完取自那份证据自己写的 sync-deviation.json（rounds.jsonl 里没有这两项）；
 /// 关键时刻取自 latencies.json（只计时、没记合格上限的事件不判上限，事件之后不该再有使能包照样判）。
 /// 倒数段的零使能断言按 rounds.jsonl 派生（每局每个参赛实例一段）；没记武装时刻或统一开赛时刻的记未验证。
+/// zero-enable-windows.json 当作一份登记清单核对（#407）：条数对 summary.json 记的总数与分类计数，倒数段对局次记录，
+/// 场景登记的断言对联测计划；少了、多了、重复、错配都记失败，不因为「剩下的都通过了」就报告通过。
 ///
 /// 证据文件是外部输入（#374）：缺字段、类型不对、彼此对不上，都记成「证据完整性」的检查——缺损的明确判失败，
 /// 定不下来的记未验证；任何情况都不越界、不强解包、不溢出。退出码：0 = 全部通过、没有未验证；1 = 有不通过的检查；
@@ -802,9 +804,25 @@ final class BenchRun: @unchecked Sendable {
 
         // 登记过的零使能断言（有 zero-enable-windows.json 的证据才有）。文件不在、或者一条都没有：这些断言在这里没法重判，记未验证
         let registry = file("zero-enable-windows.json")
-        let (windows, _, windowProblems) = EvidenceFiles.zeroEnableWindows(text: registry.text)
+        let (windows, entries, windowProblems) = EvidenceFiles.zeroEnableWindows(text: registry.text)
         damaged += windowProblems
         zeroEnableWindows = windows.map { ZeroEnableWindow(label: $0.label, item: $0.item, what: $0.what, instance: $0.instance, after: After(rawValue: $0.after) ?? .start) }
+        // 登记清单是一份清单：整条删掉的断言，剩下的逐条判都会通过。所以先拿它对照摘要记的登记数、按局次记录该有的倒数段、联测计划（#407）。
+        // 有哪一样对不上就是清单不全，记失败；这时不再把「一条都没有」记成未验证
+        var registryDamaged = !windowProblems.isEmpty
+        if registry.present {
+            let recorded = EvidenceFiles.summaryRegistry(text: summary.text)
+            if let problem = recorded.problem {
+                damaged.append(problem)
+                registryDamaged = true
+            } else if !recorded.countPresent {
+                damaged.append(.damaged("summary.json", "有 zeroEnableWindows（登记过的零使能断言数）", "zero-enable-windows.json 在，summary.json 里没有这一项"))
+                registryDamaged = true
+            }
+            let audit = EvidenceFiles.auditZeroEnableRegistry(windows, entries: entries, expectations: registryExpectations(summaryCount: recorded.count, summaryKinds: recorded.kinds))
+            registryDamaged = registryDamaged || !audit.isEmpty
+            damaged += audit
+        }
         // 关键时刻（有 latencies.json 的证据才有）
         let momentsFile = file("latencies.json")
         let (moments, momentProblems) = EvidenceFiles.latencies(text: momentsFile.text)
@@ -833,8 +851,8 @@ final class BenchRun: @unchecked Sendable {
                 else { unverified("证据完整性", "\(group.file)：\(group.rule)", detail) }
             }
         }
-        // 文件在却读不出来 / 空的两种原因分开写
-        if registry.present, windows.isEmpty {
+        // 文件在却读不出来 / 空的两种原因分开写。清单对不上摘要、局次记录或联测计划的，上面已经判了失败，这里不再记未验证
+        if registry.present, windows.isEmpty, !registryDamaged {
             let read = registry.text != nil && windowProblems.isEmpty
             unverified("证据完整性", "登记过的零使能断言逐条重判",
                        read ? "zero-enable-windows.json 里一条断言都没有" : "zero-enable-windows.json 读不出来（见上），登记过的断言有多少条都不知道")
@@ -1307,13 +1325,27 @@ final class BenchRun: @unchecked Sendable {
         return true
     }
 
+    /// 登记清单该对照的几样东西（#407）：摘要记的登记数（离线重算才有）、按局次记录每局每个参赛实例该有的倒数段断言、联测计划里场景登记的断言。
+    func registryExpectations(summaryCount: UInt64? = nil, summaryKinds: [String: UInt64]? = nil) -> EvidenceFiles.RegistryExpectations {
+        var expectations = EvidenceFiles.RegistryExpectations()
+        expectations.summaryCount = summaryCount
+        expectations.summaryKinds = summaryKinds
+        expectations.countdown = rounds.flatMap { round in round.participants.map { .init(label: round.label, instance: $0) } }
+        expectations.roundLabels = Set(rounds.map(\.label))
+        expectations.planned = BenchRun.plannedZeroEnableWindows.map { .init(label: $0.label, instance: $0.instance, after: $0.after.rawValue) }
+        return expectations
+    }
+
     /// 逐条判「这段时间里不该有使能包」。每条窗口的起止、终点的依据、读数与判定写进 zero-enable-windows.json。
     /// after = firstDisable 的窗口以这个实例这一局的第一个失能包为锚点，找不到锚点就直接判不通过。
     /// 倒数段（after = armed）不按登记逐条判，按局次记录每局每个参赛实例派生（见 countdownWindow）。
     func evaluateZeroEnableWindows() {
         var entries: [[String: Any]] = []
         var commandBasis = 0
+        var judged: Set<String> = []
         for window in zeroEnableWindows where window.after != .armed {
+            // 同一条断言登记了两次的只判一次（重复登记本身由登记清单的核对报失败，见 loadEvidence）
+            guard judged.insert("\(window.label)／\(window.instance)／\(window.after.rawValue)").inserted else { continue }
             guard let round = rounds.last(where: { $0.label == window.label }) else {
                 check(window.item, "\(window.label)：登记的零使能断言对得上一局", false,
                       "zero-enable-windows.json 里有它的断言，rounds.jsonl 里没有这一局")
@@ -1407,6 +1439,15 @@ final class BenchRun: @unchecked Sendable {
 
     func analyze() {
         begin("2P-1.9", "同步偏差、零使能断言与停机时延（读控制包记录）")
+        // 登记清单与联测计划、局次记录对不对得上（#407）。联测时在这里查一遍：场景里登记的与计划表两边不一致，当场就红。
+        // 离线重算还要对摘要，在 loadEvidence 里连同摘要一起查过了，这里不重复
+        if options.reanalysisOf.isEmpty {
+            let problems = EvidenceFiles.auditZeroEnableRegistry(
+                zeroEnableWindows.map { .init(label: $0.label, item: $0.item, what: $0.what, instance: $0.instance, after: $0.after.rawValue) },
+                entries: zeroEnableWindows.count, expectations: registryExpectations())
+            check("证据完整性", "登记的 \(zeroEnableWindows.count) 条零使能断言与联测计划、局次记录对得上", problems.isEmpty,
+                  problems.map { "\($0.rule)：\($0.detail)" }.joined(separator: "；"))
+        }
         // 场景里登记的零使能断言在这里判：收尾之后，各实例的记录不再变动
         evaluateZeroEnableWindows()
         var perRound: [[String: Any]] = []
@@ -1627,12 +1668,16 @@ final class BenchRun: @unchecked Sendable {
                            "passed": NSNumber(value: tally.passed), "failed": NSNumber(value: tally.failed),
                            "unverified": NSNumber(value: tally.unverified), "failedNames": tally.failedNames]
         }
+        var windowKinds: [String: UInt64] = [:]
+        for window in zeroEnableWindows { windowKinds[window.after.rawValue, default: 0] += 1 }
         let summary: [String: Any] = [
             "baselineSHA": options.sha,
             "reanalysisOf": options.reanalysisOf,
             "negativeControl": options.negativeControl,
             "negativeControlsApplied": negativeControlsApplied,
             "zeroEnableWindows": NSNumber(value: zeroEnableWindows.count),
+            // 按起算点分类的登记数：离线重算拿它与登记清单对（#407）
+            "zeroEnableWindowKinds": windowKinds.mapValues { NSNumber(value: $0) },
             "startedAt": NSNumber(value: startedAt),
             "startedWallClock": ISO8601DateFormatter().string(from: Date()),
             "endedAt": NSNumber(value: benchNowNS()),

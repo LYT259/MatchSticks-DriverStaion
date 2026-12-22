@@ -90,6 +90,14 @@ extension BenchRun {
         zeroEnableWindows.append(ZeroEnableWindow(label: label, item: item, what: what, instance: identifier, after: after))
     }
 
+    /// 联测计划里各场景登记的零使能断言：哪一局、哪个实例、从哪里起算（#407）。
+    /// 上面那些 expectNeverEnabled 的调用要与这张表一致——两边各写一遍，登记清单少了哪一条、或者多出一条对不上的，都对得出来
+    /// （见 EvidenceFiles.auditZeroEnableRegistry）。倒数段不在此列：那一类按局次记录派生，每局每个参赛实例一段。
+    static let plannedZeroEnableWindows: [(label: String, instance: String, after: After)] = [
+        ("gate-loss-armed", "B", .start), ("race-start", "B", .start), ("race-teleop", "A", .firstDisable), ("gate-loss-auto", "A", .firstDisable),
+        ("link-cut", "A", .firstDisable), ("link-blackhole", "A", .firstDisable), ("host-crash", "A", .start), ("host-quit", "A", .start),
+    ]
+
     // MARK: 2P-1.5 房主权限：移出成员
 
     func scenarioKick() {
