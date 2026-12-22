@@ -391,6 +391,7 @@ func axisEncodingSaturation() {
 // MARK: runner
 
 if aiIssue207MsgPackChildRequested() { exit(0) }
+if packetRecorderWriteFailureChildRequested() { exit(0) }
 #if DEBUG
 if aiIssue208MetricsChildRequested() { exit(0) }
 #endif

@@ -112,10 +112,32 @@ func sessionRecordingTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     let quit = makeModel("quit")
     quit.handleClientEventForTest(.commState(.connected(host: "127.0.0.1")))
     quit.setEnabled(true)
+    let captureURL = directory("quit-capture").appendingPathComponent("quit.dsrec")
+    let quitBox = Mirror(reflecting: quit).descendant("recorderBox") as? RecorderBox
+    check(quitBox != nil, "使能中退出：取得现有抓包录制盒")
+    var enabledControl = ControlWord()
+    enabledControl.enabled = true
+    enabledControl.mode = .teleoperated
+    quitBox?.start(directory: captureURL.deletingLastPathComponent()) { $0.appendingPathComponent(captureURL.lastPathComponent) }
+    quitBox?.record(.controlOut, NICodec.controlPacket(seq: 1, control: enabledControl, request: RequestWord(),
+                                                       alliance: .red1, joysticks: []))
     var quitSentDisable = false
-    quit.synchronousDisableSenderForTest = { quitSentDisable = true }
+    quit.synchronousDisableSenderForTest = {
+        quitSentDisable = true
+        for seq in UInt16(2)...4 {
+            quitBox?.record(.controlOut, NICodec.controlPacket(seq: seq, control: ControlWord(), request: RequestWord(),
+                                                               alliance: .red1, joysticks: []))
+        }
+    }
     quit.handleAppWillTerminate()
     check(quitSentDisable && !quit.enabled, "使能中退出：先同步发送失能再收尾")
+    check(quitBox?.currentFileName == nil, "使能中退出：同步失能补帧后关闭抓包录制器")
+    quit.handleAppWillTerminate()
+    let quitReplay = try? ReplaySource(fileURL: captureURL)
+    let quitControls = quitReplay?.records.filter { $0.direction == .controlOut }.compactMap { NICodec.decodeControl($0.payload) } ?? []
+    check(quitControls.count == 4 && quitControls.first?.control.enabled == true
+          && quitControls.suffix(3).count == 3 && quitControls.suffix(3).allSatisfy { !$0.control.enabled },
+          "使能中退出：抓包完整回放且末尾恰好保留三帧同步失能")
     check(text(lines("quit").last ?? [:], "reason") == "appQuit", "使能中退出：结束原因 = appQuit")
 
     // ⑥ 安全门拒绝的使能不建文件

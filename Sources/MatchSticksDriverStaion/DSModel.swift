@@ -2498,6 +2498,7 @@ final class DSModel {
 
     func handleAppWillTerminate() {
         disableForLifecycleBoundary(endReason: .appQuit, reason: "lifecycle: appQuit", cutOffAI: true)
+        recorderBox.stop()
         sessionRecorder.finishForAppQuit()
     }
 
