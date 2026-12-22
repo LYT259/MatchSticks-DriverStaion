@@ -1395,6 +1395,161 @@ private func roomBenchControlTime(_ line: String) -> UInt64 {
     return UInt64(rest.prefix { $0.isNumber })!
 }
 
+// MARK: 登记清单齐不齐（#407）
+// zero-enable-windows.json 是一份登记清单。整条删掉之后，剩下的逐条判都会通过，所以不能只看剩下的那些：
+// 要拿它对照 summary.json 记的登记数（总数、按起算点分类的计数）、按局次记录该有的倒数段断言、联测计划里场景登记的断言。
+// 样本取自 2026-12-22 那轮 5A：17 局，场景登记 8 条，倒数段 49 段。
+
+private let roomBenchPlanRounds: [(label: String, participants: [String])] = [
+    ("readonly-armed", ["H", "A", "B"]), ("clean-1", ["H", "A", "B"]), ("clean-2", ["H", "A", "B"]), ("clean-3", ["H", "A", "B"]),
+    ("abort", ["H", "A", "B"]), ("local-stop", ["H", "A", "B"]), ("local-estop", ["H", "A", "B"]), ("astop", ["H", "A", "B"]),
+    ("kick", ["H", "A", "B"]), ("gate-loss-armed", ["H", "A", "B"]), ("race-start", ["H", "A", "B"]), ("race-teleop", ["H", "A", "B"]),
+    ("gate-loss-auto", ["H", "A", "B"]), ("link-cut", ["H", "A", "B"]), ("link-blackhole", ["H", "A", "B"]),
+    ("host-crash", ["H", "B"]), ("host-quit", ["H", "B"]),
+]
+private let roomBenchPlan: [(label: String, instance: String, after: String)] = [
+    ("gate-loss-armed", "B", "start"), ("race-start", "B", "start"), ("race-teleop", "A", "firstDisable"), ("gate-loss-auto", "A", "firstDisable"),
+    ("link-cut", "A", "firstDisable"), ("link-blackhole", "A", "firstDisable"), ("host-crash", "A", "start"), ("host-quit", "A", "start"),
+]
+
+private func roomBenchScenarioRecords() -> [EvidenceFiles.ZeroEnableRecord] {
+    roomBenchPlan.map { EvidenceFiles.ZeroEnableRecord(label: $0.label, item: "2P", what: "场景登记的断言", instance: $0.instance, after: $0.after) }
+}
+
+private func roomBenchCountdownRecords(rounds: [(label: String, participants: [String])] = roomBenchPlanRounds) -> [EvidenceFiles.ZeroEnableRecord] {
+    rounds.flatMap { round in round.participants.map { EvidenceFiles.ZeroEnableRecord(label: round.label, item: "2P-1.9", what: "倒数段", instance: $0, after: "armed") } }
+}
+
+private func roomBenchExpectations(count: UInt64? = 57, kinds: [String: UInt64]? = ["start": 4, "firstDisable": 4, "armed": 49],
+                                   rounds: [(label: String, participants: [String])] = roomBenchPlanRounds) -> EvidenceFiles.RegistryExpectations {
+    var expectations = EvidenceFiles.RegistryExpectations()
+    expectations.summaryCount = count
+    expectations.summaryKinds = kinds
+    expectations.countdown = rounds.flatMap { round in round.participants.map { EvidenceFiles.RegistryExpectations.Pair(label: round.label, instance: $0) } }
+    expectations.roundLabels = Set(rounds.map(\.label))
+    expectations.planned = roomBenchPlan.map { EvidenceFiles.RegistryExpectations.Planned(label: $0.label, instance: $0.instance, after: $0.after) }
+    return expectations
+}
+
+private func roomBenchAudit(_ windows: [EvidenceFiles.ZeroEnableRecord], entries: Int? = nil, _ expectations: EvidenceFiles.RegistryExpectations) -> [EvidenceProblem] {
+    EvidenceFiles.auditZeroEnableRegistry(windows, entries: entries ?? windows.count, expectations: expectations)
+}
+
+private func roomBenchRules(_ problems: [EvidenceProblem]) -> [String] { problems.map(\.rule) }
+
+private func roomBenchRegistryText(_ windows: [EvidenceFiles.ZeroEnableRecord]) -> String {
+    let entries: [[String: Any]] = windows.map { ["label": $0.label, "item": $0.item, "what": $0.what, "instance": $0.instance, "after": $0.after] }
+    return String(data: try! JSONSerialization.data(withJSONObject: ["windows": entries]), encoding: .utf8)!
+}
+
+func roomBenchRegistryAuditTests() {
+    let complete = roomBenchScenarioRecords() + roomBenchCountdownRecords()
+    let legacy = roomBenchScenarioRecords()
+    check(complete.count == 57 && roomBenchCountdownRecords().count == 49, "样本：场景登记 8 条、倒数段 49 段，共 57 条（得到 \(complete.count) / \(roomBenchCountdownRecords().count)）")
+    check(roomBenchAudit(complete, roomBenchExpectations()).isEmpty, "登记清单齐全、与摘要对得上：没有问题")
+    check(roomBenchAudit(legacy, roomBenchExpectations(count: 8, kinds: nil)).isEmpty, "更早的登记清单（只有场景登记的 8 条，摘要只有总数）：不算问题")
+    check(roomBenchAudit(legacy, roomBenchExpectations(count: 8, kinds: ["start": 4, "firstDisable": 4])).isEmpty,
+          "摘要按起算点分类的计数里没有倒数段、清单里也没有：对得上")
+    func without(_ label: String, _ instance: String, _ after: String, from records: [EvidenceFiles.ZeroEnableRecord] = complete) -> [EvidenceFiles.ZeroEnableRecord] {
+        records.filter { !($0.label == label && $0.instance == instance && $0.after == after) }
+    }
+    func mentions(_ problems: [EvidenceProblem], _ text: String) -> Bool { problems.contains { $0.detail.contains(text) } }
+    let fullKinds: [String: UInt64] = ["start": 4, "firstDisable": 4, "armed": 49]
+
+    // #407 的原例：Teleop 被拒的 A 那一条整条删掉。摘要没动：条数对不上，联测计划里也少了它
+    let omitted = roomBenchAudit(without("race-teleop", "A", "firstDisable"), roomBenchExpectations())
+    check(Set(roomBenchRules(omitted)) == ["条数与 summary.json 记的登记数对得上", "各起算点的条数与 summary.json 记的对得上", "联测计划里场景登记的断言都在"]
+              && omitted.allSatisfy({ $0.severity == .damaged && $0.file == "zero-enable-windows.json" })
+              && omitted.contains { $0.detail.contains("56") && $0.detail.contains("57") } && mentions(omitted, "race-teleop"),
+          "删掉 Teleop 被拒的 A 那一条、摘要没动：条数对不上，联测计划里也少了它（\(omitted.map(\.rule))）")
+    // 摘要的总数跟着改小，更早的摘要没有分类计数：剩下的每一条都对得上，只有联测计划看得出少了一条
+    let consistent = roomBenchAudit(without("race-teleop", "A", "firstDisable"), roomBenchExpectations(count: 56, kinds: nil))
+    check(roomBenchRules(consistent) == ["联测计划里场景登记的断言都在"] && mentions(consistent, "race-teleop") && mentions(consistent, "A"),
+          "总数也改成 56：条数对得上，联测计划里少了 Teleop 被拒的 A（\(consistent.map(\.detail))）")
+    let fullyConsistent = roomBenchAudit(without("race-teleop", "A", "firstDisable"), roomBenchExpectations(count: 56, kinds: ["start": 4, "firstDisable": 3, "armed": 49]))
+    check(roomBenchRules(fullyConsistent) == ["联测计划里场景登记的断言都在"], "总数和分类计数都跟着改：还是只有联测计划看得出少了一条")
+    // 分类计数对不上
+    let kindsOff = roomBenchAudit(complete, roomBenchExpectations(kinds: ["start": 4, "firstDisable": 4, "armed": 48]))
+    check(roomBenchRules(kindsOff) == ["各起算点的条数与 summary.json 记的对得上"] && mentions(kindsOff, "armed"),
+          "清单里倒数段 49 条、摘要记的是 48：记失败问题，写明是哪一个起算点（\(kindsOff.map(\.detail))）")
+    // 倒数段少登记一段
+    let shortCountdown = roomBenchAudit(without("clean-3", "B", "armed"), roomBenchExpectations(count: 56, kinds: ["start": 4, "firstDisable": 4, "armed": 48]))
+    check(roomBenchRules(shortCountdown) == ["每局每个参赛实例都登记了倒数段断言"] && mentions(shortCountdown, "clean-3") && mentions(shortCountdown, "B"),
+          "倒数段少登记了 clean-3 的 B，摘要也跟着改：按局次记录对得出来（\(shortCountdown.map(\.detail))）")
+    // 倒数段登记到了没参赛的实例上
+    let outsider = complete + [EvidenceFiles.ZeroEnableRecord(label: "clean-1", item: "2P-1.9", what: "倒数段", instance: "C", after: "armed")]
+    let stray = roomBenchAudit(outsider, roomBenchExpectations(count: 58, kinds: ["start": 4, "firstDisable": 4, "armed": 50]))
+    check(roomBenchRules(stray) == ["登记的倒数段断言都对得上一局的参赛实例"] && mentions(stray, "C"),
+          "给没参赛的 C 登记了 clean-1 的倒数段：记失败问题（\(stray.map(\.detail))）")
+    // 重复登记
+    let twice = roomBenchAudit(complete + [roomBenchScenarioRecords()[0]], roomBenchExpectations(count: 58, kinds: ["start": 5, "firstDisable": 4, "armed": 49]))
+    check(roomBenchRules(twice) == ["同一条断言不重复登记"] && mentions(twice, "gate-loss-armed"),
+          "同一条断言登记了两次，摘要也多记一条：记失败问题（\(twice.map(\.detail))）")
+    // 错配：改成别的局、别的实例、别的起算点。联测计划里少了原来那条，多出一条对不上的
+    for (name, label, instance, after, kinds) in [("别的局", "race-start", "A", "firstDisable", fullKinds),
+                                                   ("别的实例", "race-teleop", "B", "firstDisable", fullKinds),
+                                                   ("别的起算点", "race-teleop", "A", "start", ["start": 5, "firstDisable": 3, "armed": 49] as [String: UInt64])] {
+        var mismatched = complete
+        let index = mismatched.firstIndex { $0.label == "race-teleop" && $0.instance == "A" }!
+        mismatched[index].label = label
+        mismatched[index].instance = instance
+        mismatched[index].after = after
+        let problems = roomBenchAudit(mismatched, roomBenchExpectations(kinds: kinds))
+        check(Set(roomBenchRules(problems)) == ["联测计划里场景登记的断言都在", "登记的场景断言都在联测计划里"]
+                  && mentions(problems, label) && mentions(problems, instance),
+              "Teleop 被拒的 A 那一条改成\(name)：联测计划里少了原来那条，多出一条对不上的（\(problems.map(\.rule))）")
+    }
+    var unknown = complete
+    let unknownIndex = unknown.firstIndex { $0.label == "race-teleop" && $0.instance == "A" }!
+    unknown[unknownIndex].label = "no-such-round"
+    check(roomBenchRules(roomBenchAudit(unknown, roomBenchExpectations())) == ["联测计划里场景登记的断言都在", "登记的场景断言都在联测计划里"],
+          "标签改成了没有这一局的：同上，两边都对不上")
+    // 计划里的某一局这一轮没跑到：不算缺
+    // （房主正常退出那一局两个参赛实例：少 1 条场景登记与 2 段倒数，共 54 条）
+    let earlyStop = roomBenchAudit(complete.filter { $0.label != "host-quit" }, roomBenchExpectations(count: 54, kinds: ["start": 3, "firstDisable": 4, "armed": 47], rounds: roomBenchPlanRounds.filter { $0.label != "host-quit" }))
+    check(earlyStop.isEmpty, "这一轮在房主正常退出那一局之前就停了：计划里它的断言与倒数段都不算缺")
+    // 倒数段全删、摘要也改回更早驱动的样子：与更早的登记文件分不开，不算问题（倒数段照样按局次记录判）
+    check(roomBenchAudit(legacy, roomBenchExpectations(count: 8, kinds: nil)).isEmpty, "倒数段一条都没登记、摘要只有场景登记的 8 条：与更早的驱动分不开，不算问题")
+    // 摘要的总数读不出来、或者没有：条数没法对，其余照查
+    // 摘要的总数读不出来、或者没有：条数没法对，其余照查（清单在而摘要里没有这一项，由离线重算那头判，见 summaryRegistry 的用例）
+    check(roomBenchRules(roomBenchAudit(without("race-teleop", "A", "firstDisable"), roomBenchExpectations(count: nil, kinds: nil))) == ["联测计划里场景登记的断言都在"],
+          "摘要的总数读不出来、或者没有：条数不比，联测计划照对")
+    let nothing = roomBenchRules(roomBenchAudit([], entries: 0, roomBenchExpectations()))
+    check(Set(nothing) == ["条数与 summary.json 记的登记数对得上", "各起算点的条数与 summary.json 记的对得上", "每局每个参赛实例都登记了倒数段断言", "联测计划里场景登记的断言都在"],
+          "清单一条都没有、摘要说有 57 条：条数对不上，49 段倒数段与计划里的 8 条全缺（\(nothing)）")
+
+    // 登记文件本身：条数按文件里的算，读不出来的那些也占一条
+    let parsed = EvidenceFiles.zeroEnableWindows(text: roomBenchRegistryText(complete))
+    check(parsed.windows.count == 57 && parsed.entries == 57 && parsed.problems.isEmpty && parsed.windows.last?.after == "armed" && parsed.windows.last?.instance == "B",
+          "带倒数段登记的 zero-enable-windows.json：57 条原样读出，after = armed 认得")
+    let mixed = EvidenceFiles.zeroEnableWindows(text: String(roomBenchRegistryText(complete).dropLast(2)) + ",5]}")
+    check(mixed.windows.count == 57 && mixed.entries == 58 && mixed.problems.count == 1 && mixed.problems.first?.severity == .damaged,
+          "第 58 条不是 JSON 对象：只拒这一条，条数按文件里的算（58）")
+    let unreadable = EvidenceFiles.zeroEnableWindows(text: roomBenchRegistryText([]))
+    check(unreadable.windows.isEmpty && unreadable.entries == 0 && unreadable.problems.isEmpty, "空的 windows 数组：0 条，不算读坏了")
+    check(EvidenceFiles.zeroEnableWindows(text: "{\"windows\":[{").entries == 0 && EvidenceFiles.zeroEnableWindows(text: "{\"windows\":[{").problems.count == 1, "文件读不出来：0 条，记失败问题")
+
+    // summary.json 里与登记清单有关的两个数
+    let summary = EvidenceFiles.summaryRegistry(text: "{\"zeroEnableWindows\":57,\"zeroEnableWindowKinds\":{\"armed\":49,\"firstDisable\":4,\"start\":4}}")
+    check(summary.countPresent && summary.count == 57 && summary.kinds == ["armed": 49, "firstDisable": 4, "start": 4] && summary.problem == nil,
+          "摘要的总数与按起算点分类的计数原样读出")
+    let older = EvidenceFiles.summaryRegistry(text: "{\"zeroEnableWindows\":8}")
+    check(older.countPresent && older.count == 8 && older.kinds == nil && older.problem == nil, "更早的摘要只有总数：读得出，没有分类计数")
+    let absent = EvidenceFiles.summaryRegistry(text: "{\"baselineSHA\":\"94cfaf2\"}")
+    check(!absent.countPresent && absent.count == nil && absent.kinds == nil && absent.problem == nil, "摘要里没有总数：不算读坏了，由调用方判缺")
+    for (name, json, fragment) in [("总数是字符串", "{\"zeroEnableWindows\":\"8\"}", "zeroEnableWindows"), ("总数是负数", "{\"zeroEnableWindows\":-1}", "zeroEnableWindows"),
+                                   ("总数是小数", "{\"zeroEnableWindows\":8.5}", "zeroEnableWindows"),
+                                   ("分类计数里是字符串", "{\"zeroEnableWindows\":8,\"zeroEnableWindowKinds\":{\"start\":\"2\"}}", "zeroEnableWindowKinds"),
+                                   ("分类计数不是对象", "{\"zeroEnableWindows\":8,\"zeroEnableWindowKinds\":[2,6]}", "zeroEnableWindowKinds"),
+                                   ("摘要读不出来", "{\"zeroEnableWindows\":", "JSON")] {
+        let damaged = EvidenceFiles.summaryRegistry(text: json)
+        check(damaged.problem?.severity == .damaged && damaged.problem?.file == "summary.json" && (damaged.problem?.rule.contains(fragment) ?? false)
+                  && (damaged.problem?.detail.contains(fragment) ?? false) && damaged.count == nil,
+              "摘要\(name)：记一条 summary.json 的失败问题，写明「\(fragment)」（\(damaged.problem?.detail ?? "没有问题")）")
+    }
+    check(EvidenceFiles.zeroEnableKinds(complete) == fullKinds && EvidenceFiles.zeroEnableKinds([]).isEmpty, "按起算点数条数：start 4、firstDisable 4、armed 49")
+}
+
 /// 联测驱动证据分析的全部回归。
 func runRoomBenchEvidenceTests() {
     runTest("roomBenchEvidenceEdges", roomBenchEvidenceEdgesTests)
@@ -1409,6 +1564,7 @@ func runRoomBenchEvidenceTests() {
     runTest("roomBenchRecordCoverage", roomBenchRecordCoverageTests)
     runTest("roomBenchEvidenceWindowEnd", roomBenchEvidenceWindowEndTests)
     runTest("roomBenchCountdownWindow", roomBenchCountdownWindowTests)
+    runTest("roomBenchRegistryAudit", roomBenchRegistryAuditTests)
     runTest("roomBenchLatencyStart", roomBenchLatencyStartTests)
     runTest("roomBenchEvidenceValue", roomBenchEvidenceValueTests)
     runTest("roomBenchEvidenceRounds", roomBenchEvidenceRoundsTests)

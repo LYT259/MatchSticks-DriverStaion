@@ -802,7 +802,7 @@ final class BenchRun: @unchecked Sendable {
 
         // 登记过的零使能断言（有 zero-enable-windows.json 的证据才有）。文件不在、或者一条都没有：这些断言在这里没法重判，记未验证
         let registry = file("zero-enable-windows.json")
-        let (windows, windowProblems) = EvidenceFiles.zeroEnableWindows(text: registry.text)
+        let (windows, _, windowProblems) = EvidenceFiles.zeroEnableWindows(text: registry.text)
         damaged += windowProblems
         zeroEnableWindows = windows.map { ZeroEnableWindow(label: $0.label, item: $0.item, what: $0.what, instance: $0.instance, after: After(rawValue: $0.after) ?? .start) }
         // 关键时刻（有 latencies.json 的证据才有）

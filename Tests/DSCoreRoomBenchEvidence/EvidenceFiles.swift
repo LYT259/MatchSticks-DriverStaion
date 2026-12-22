@@ -475,14 +475,14 @@ public enum EvidenceFiles {
 
     private static let completeWindow = "windows 的每一条都读得出局次、实例与起算点"
 
-    /// zero-enable-windows.json：联测时登记过的「这段时间里不该有使能包」断言。
-    public static func zeroEnableWindows(text: String?) -> (windows: [ZeroEnableRecord], problems: [EvidenceProblem]) {
+    /// zero-enable-windows.json：联测时登记过的「这段时间里不该有使能包」断言。entries 是文件里 windows 数组的条数（读不出来的那些也算）。
+    public static func zeroEnableWindows(text: String?) -> (windows: [ZeroEnableRecord], entries: Int, problems: [EvidenceProblem]) {
         var windows: [ZeroEnableRecord] = []
         var problems: [EvidenceProblem] = []
-        guard let text else { return (windows, problems) }
+        guard let text else { return (windows, 0, problems) }
         guard let object = EvidenceValue.parseObject(text), let entries = EvidenceValue.array(object["windows"]) else {
             problems.append(.damaged("zero-enable-windows.json", "是带 windows 数组的 JSON 对象", "解析不出来"))
-            return (windows, problems)
+            return (windows, 0, problems)
         }
         for (index, value) in entries.enumerated() {
             let position = "第 \(index + 1) 条"
@@ -504,7 +504,61 @@ public enum EvidenceFiles {
             windows.append(ZeroEnableRecord(label: label, item: EvidenceValue.text(entry["item"]) ?? "", what: EvidenceValue.text(entry["what"]) ?? "",
                                             instance: instance, after: after))
         }
-        return (windows, problems)
+        return (windows, entries.count, problems)
+    }
+
+    /// 按起算点数条数（start / firstDisable / armed 各几条）。
+    public static func zeroEnableKinds(_ windows: [ZeroEnableRecord]) -> [String: UInt64] {
+        var kinds: [String: UInt64] = [:]
+        for window in windows { kinds[window.after, default: 0] += 1 }
+        return kinds
+    }
+
+    /// zero-enable-windows.json 作为一份登记清单，该对照的三样东西。
+    public struct RegistryExpectations: Sendable {
+        /// 联测计划里的一条：哪一局、哪个实例、从哪里起算。
+        public struct Planned: Equatable, Sendable {
+            public var label: String
+            public var instance: String
+            public var after: String
+            public init(label: String, instance: String, after: String) {
+                self.label = label
+                self.instance = instance
+                self.after = after
+            }
+        }
+
+        /// 按局次记录该有的一条倒数段断言：哪一局、哪个实例。
+        public struct Pair: Equatable, Sendable {
+            public var label: String
+            public var instance: String
+            public init(label: String, instance: String) {
+                self.label = label
+                self.instance = instance
+            }
+        }
+
+        /// summary.json 有没有 zeroEnableWindows（联测时登记了几条）。
+        public var summaryCountPresent = false
+        /// summary.json 的 zeroEnableWindows；读不出来时为 nil。
+        public var summaryCount: UInt64?
+        /// summary.json 的 zeroEnableWindowKinds（各起算点几条）。更早的摘要没有这一项时为 nil。
+        public var summaryKinds: [String: UInt64]?
+        /// 按局次记录，每局每个参赛实例一条。
+        public var countdown: [Pair] = []
+        /// 局次记录里有的标签。
+        public var roundLabels: Set<String> = []
+        /// 联测计划：场景给哪一局、哪个实例登记哪一类断言。
+        public var planned: [Planned] = []
+        public init() {}
+    }
+
+    /// 登记清单齐不齐、对不对（#407）。目前是占位：不报问题。
+    public static func auditZeroEnableRegistry(_ windows: [ZeroEnableRecord], entries: Int, expectations: RegistryExpectations) -> [EvidenceProblem] { [] }
+
+    /// summary.json 里与登记清单有关的两个数。目前是占位：都读不出来。
+    public static func summaryRegistry(text: String?) -> (countPresent: Bool, count: UInt64?, kinds: [String: UInt64]?, problem: EvidenceProblem?) {
+        (false, nil, nil, nil)
     }
 
     // MARK: latencies.json
