@@ -289,16 +289,28 @@ public struct MatchRoomFrameStream: Sendable {
 public final class MatchRoomSocketOwner: @unchecked Sendable {
     let fd: Int32
     private let condition = NSCondition()
+    private let release: (Int32) -> Void
     private var closed = false
-    private var inFlight = 0
-    private var released = false
     private var didShutdown = false
+    private var inFlight = 0
+    /// 已有线程认领 close；系统调用可能正在执行，描述符编号随时可能被系统复用。
+    private var closeClaimed = false
+    /// close 已经返回，描述符确实交还系统。
+    private var released = false
     /// 描述符交还系统之后要告诉的人：只登记一个、只通知一次，通知在锁外发出。
     private var releaseNotifier: (@Sendable () -> Void)?
     /// retire 等进行中调用返回的上限；超过就交给最后一个返回的调用去关闭。
     private static let drainTimeout: TimeInterval = 0.5
 
-    public init(_ fd: Int32) { self.fd = fd }
+    public init(_ fd: Int32) {
+        self.fd = fd
+        self.release = SocketCompat.closeSocket
+    }
+
+    init(_ fd: Int32, release: @escaping (Int32) -> Void) {
+        self.fd = fd
+        self.release = release
+    }
 
     public func withSocket<T>(_ body: (Int32) -> T) -> T? {
         condition.lock()
@@ -308,11 +320,11 @@ public final class MatchRoomSocketOwner: @unchecked Sendable {
         let result = body(fd)
         condition.lock()
         inFlight -= 1
-        let releaseNow = closed && inFlight == 0 && !released
-        if releaseNow { released = true }
-        if closed && inFlight == 0 { condition.broadcast() }
+        // 最后一个返回的调用先在锁内认领 close，再到锁外执行；等待方只等实际交还。
+        let claim = closed && inFlight == 0 && !closeClaimed
+        if claim { closeClaimed = true }
         condition.unlock()
-        if releaseNow { handBack() }
+        if claim { handBack() }
         return result
     }
 
@@ -352,34 +364,37 @@ public final class MatchRoomSocketOwner: @unchecked Sendable {
         return true
     }
 
-    /// 标记关闭，shutdown，等排空，关闭。与 NT4Server 的 CloseOnce.retire（PR #140）是同一套做法：
-    /// - shutdown 在锁内做：close 也要拿锁（withSocket 的收尾与下面的排空都在锁内），所以 shutdown 一定先于 close。
-    ///   放到解锁之后做，进行中的调用可能恰好自己返回并关掉描述符，这个号已被系统分给别的套接字——shutdown 就打到了别人身上。
-    /// - 重复 retire 不重复 shutdown；但只要描述符还没 released（上一次等满了排空上限，或者别的线程还在等），
-    ///   照常接着等排空，不能一看「已经标记关闭」就走人。
-    /// - 不等的那种（`drain` 为 false）只标记、shutdown，能当场关就关：在 shutdown 叫不醒卡着的调用的那些
-    ///   Windows 版本上等它等于白等；描述符由那个调用返回时自己收尾，不会泄漏，也不会被关两次。
+    /// 关闭分三步：closed 表示不再开始新调用；closeClaimed 表示某线程已认领 close；released 表示 close 已返回。
+    /// - shutdown 持锁执行，而且只在还没人认领 close 时执行。认领之后描述符随时可能交还并复用，旧调用不得再碰这个编号。
+    /// - 重复 retire 不重复 shutdown；带等待的关闭会继续等进行中调用和已认领的 close，不能一看 closed 就走人。
+    /// - `drain` 为 false 时不等待；进行中的调用返回后会自己认领并关闭，描述符不会泄漏，也不会被关两次。
     private func retireLocked(shutdown: Bool, drain: Bool = true) {
         condition.lock()
         if released { condition.unlock(); return }
         closed = true
-        if shutdown && !didShutdown {
+        if shutdown && !didShutdown && !closeClaimed {
             didShutdown = true
             SocketCompat.shutdownReadWrite(fd)
         }
-        let deadline = Date().addingTimeInterval(Self.drainTimeout)
-        while drain && inFlight > 0 && !released && Date() < deadline { _ = condition.wait(until: deadline) }
-        let releaseNow = inFlight == 0 && !released
-        if releaseNow { released = true }
+        if drain {
+            var deadline = Date().addingTimeInterval(Self.drainTimeout)
+            while inFlight > 0 && !released && Date() < deadline { _ = condition.wait(until: deadline) }
+            deadline = Date().addingTimeInterval(Self.drainTimeout)
+            while closeClaimed && !released && Date() < deadline { _ = condition.wait(until: deadline) }
+        }
+        let claim = inFlight == 0 && !closeClaimed
+        if claim { closeClaimed = true }
         condition.unlock()
-        if releaseNow { handBack() }
+        if claim { handBack() }
     }
 
-    /// 描述符交还系统：先 close，再告诉登记过的人。两步都在锁外——被通知的人要拿传输层的状态锁，
-    /// 而读句柄状态（isReleased）是先拿状态锁、再拿这里的锁；通知要是攥着这把锁发出去，两边就死锁了。
+    /// close 在锁外执行，返回后才置 released 并叫醒等待方。通知也在锁外发出：被通知的人要拿传输层状态锁，
+    /// 而读句柄状态是先拿状态锁、再拿这里的锁；攥着这里的锁发通知会形成相反的锁顺序。
     private func handBack() {
-        SocketCompat.closeSocket(fd)
+        release(fd)
         condition.lock()
+        released = true
+        condition.broadcast()
         let notifier = releaseNotifier
         releaseNotifier = nil
         condition.unlock()
