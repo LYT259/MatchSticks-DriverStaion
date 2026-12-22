@@ -254,6 +254,7 @@ func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     aiIssue307ModeSetRaceTests(check)
     aiIssue316ModeSwitchAtomicityTests(check)
     aiIssue367PendingModeEnableTests(check)
+    aiIssue348AuditExportTests(check)
     aiCLIInstallAndHealthTests(check)
     aiBilingualAndOffscreenViewTests(check)
     aiSnapshotIntegrityTests(check)
@@ -1771,6 +1772,418 @@ private func aiIssue367PendingModeEnableTests(_ check: @MainActor (@autoclosure 
         }
     } catch {
         check(false, "#367(udp): 回环模拟器异常 \(error)")
+    }
+}
+
+// MARK: 8f. #348 审计日志当前页锚定导出、重号身份、游标边界、轮转阻断与快速切页
+
+@MainActor
+func aiIssue348AuditExportTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let root = makeShortTempDir("msai-348") else { check(false, "#348 夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    func makeAuditLine(
+        seq: Int64,
+        time: Double,
+        session: String = "s1",
+        action: String,
+        params: AIJSON = [:],
+        decision: AIAuditDecision = .allowed,
+        errorCode: String? = nil,
+        reason: String? = nil
+    ) -> String {
+        var obj: [String: AIJSON] = [
+            "seq": .int(seq),
+            "time": .double((time * 1000).rounded() / 1000),
+            "session": .string(session),
+            "action": .string(action),
+            "params": params,
+            "decision": .string(decision.rawValue),
+        ]
+        if let errorCode { obj["errorCode"] = .string(errorCode) }
+        if let reason { obj["reason"] = .string(reason) }
+        return AIJSON.encodeToString(.object(obj)) + "\n"
+    }
+
+    func appendRawLines(_ lines: [String], to fileURL: URL) throws {
+        let data = Data(lines.joined().utf8)
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            let handle = try FileHandle(forUpdating: fileURL)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: data)
+        } else {
+            try data.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    func verifyExportMatchesDisplayed(
+        _ model: DSModel,
+        label: String,
+        expectedBefore: Int64? = nil,
+        checkBefore: Bool = false,
+        expectedLimit: Int? = nil
+    ) {
+        let displayed = model.aiAuditPage.records
+        switch model.exportDisplayedAIAuditPage() {
+        case .failure(let err):
+            check(false, "#348(\(label)): 导出失败 \(err.message)")
+        case .success(let payload):
+            if checkBefore {
+                check(payload.request.before == expectedBefore,
+                      "#348(\(label)): 锚定 before 应为 \(String(describing: expectedBefore))（实际 \(String(describing: payload.request.before))）")
+            }
+            if let expectedLimit {
+                check(payload.request.limit == expectedLimit,
+                      "#348(\(label)): 锚定 limit 应为 \(expectedLimit)（实际 \(payload.request.limit)）")
+            }
+            check(payload.recordCount == displayed.count,
+                  "#348(\(label)): 导出记录数 \(payload.recordCount) 与展示数 \(displayed.count) 一致")
+            let parsed = AIAuditPageExport.parseExportedJSONL(payload.jsonl)
+            check(parsed != nil && parsed?.count == displayed.count,
+                  "#348(\(label)): 导出 JSONL 行数与结构合法")
+            if let parsed {
+                let allMatch = zip(parsed, displayed).allSatisfy { $0.matchesExported($1) }
+                check(allMatch, "#348(\(label)): 导出记录顺序、序号、同号次序与全部字段与展示一致")
+            }
+        }
+    }
+
+    // 1) 第 1 页加载后新增 1 条与多条日志不漂移；后续页、末页、刷新后、不同页长（20/50/100）与快速切页
+    do {
+        let dir = root.appendingPathComponent("drift-and-pages", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let log = try AIAuditLog(directory: dir)
+        for i in 1...130 {
+            _ = log.append(session: "cli-\(i % 4)", action: "cmd.\(i)", parameters: ["idx": .int(Int64(i))], decision: .allowed)
+        }
+        let model = makeTestAIModel(dir: dir)
+        var pagination = AIAuditPaginationState()
+
+        // 1a. 第 1 页（limit 20）：展示 130...111，新增 1 条（131）后导出仍为 130...111
+        let req1 = pagination.selectPageSize(20)
+        model.loadAIAuditPage(before: req1.before, limit: req1.limit)
+        check(model.aiAuditPage.records.map(\.seq) == Array(stride(from: Int64(130), through: 111, by: -1)),
+              "#348(page1-init): 第 1 页展示 130...111")
+        _ = log.append(session: "cli-new", action: "cmd.131", parameters: ["idx": 131], decision: .event)
+        verifyExportMatchesDisplayed(model, label: "page1-after-1-append", expectedBefore: 131, checkBefore: true, expectedLimit: 20)
+
+        // 1b. 继续新增 25 条（132...156），未刷新前导出第 1 页仍严格锁定 130...111
+        for i in 132...156 {
+            _ = log.append(session: "cli-burst", action: "cmd.\(i)", parameters: ["idx": .int(Int64(i))], decision: .allowed)
+        }
+        verifyExportMatchesDisplayed(model, label: "page1-after-many-appends", expectedBefore: 131, checkBefore: true, expectedLimit: 20)
+
+        // 1c. 刷新后第 1 页更新为 156...137；再新增 157 后导出严格锁定 156...137
+        let refreshReq = pagination.resetToFirstPage()
+        model.loadAIAuditPage(before: refreshReq.before, limit: refreshReq.limit)
+        check(model.aiAuditPage.records.first?.seq == 156 && model.aiAuditPage.records.last?.seq == 137,
+              "#348(refreshed): 刷新后第 1 页为 156...137")
+        _ = log.append(session: "cli-after-refresh", action: "cmd.157", parameters: ["idx": 157], decision: .event)
+        verifyExportMatchesDisplayed(model, label: "refreshed-page1", expectedBefore: 157, checkBefore: true, expectedLimit: 20)
+
+        // 1d. 翻页至第 2 页与末页，期间持续写入新记录，验证后续页与末页导出一致
+        for size in [20, 50, 100] {
+            let first = pagination.selectPageSize(size)
+            model.loadAIAuditPage(before: first.before, limit: first.limit)
+            check(pagination.pageNumber == 1 && pagination.pageSize == size,
+                  "#348(size-\(size)): 切页长回到第 1 页")
+            verifyExportMatchesDisplayed(model, label: "size-\(size)-p1")
+            var guardSteps = 0
+            while let next = pagination.stepNext(from: model.aiAuditPage), guardSteps < 20 {
+                guardSteps += 1
+                model.loadAIAuditPage(before: next.before, limit: next.limit)
+                _ = log.append(session: "cli-page", action: "while.p\(pagination.pageNumber)", parameters: ["size": .int(Int64(size))], decision: .event)
+                verifyExportMatchesDisplayed(model, label: "size-\(size)-p\(pagination.pageNumber)")
+            }
+            check(model.aiAuditPage.nextBefore == nil && !model.aiAuditPage.records.isEmpty,
+                  "#348(size-\(size)): 到达非空末页")
+            verifyExportMatchesDisplayed(model, label: "size-\(size)-last")
+        }
+
+        // 1e. 快速切页（Next -> Next -> Prev -> ChangeSize -> Next -> Prev -> Refresh）与导出状态清理
+        pagination.setExportStatus(message: "old-status", isError: true)
+        let r0 = pagination.selectPageSize(20)
+        model.loadAIAuditPage(before: r0.before, limit: r0.limit)
+        check(pagination.exportMessage == nil && !pagination.exportIsError,
+              "#348(rapid): 切换页长清除过期导出提示")
+        if let n1 = pagination.stepNext(from: model.aiAuditPage) { model.loadAIAuditPage(before: n1.before, limit: n1.limit) }
+        if let n2 = pagination.stepNext(from: model.aiAuditPage) { model.loadAIAuditPage(before: n2.before, limit: n2.limit) }
+        check(pagination.pageNumber == 3, "#348(rapid): 连翻两页到达第 3 页")
+        pagination.setExportStatus(message: "p3-msg", isError: false)
+        if let p2 = pagination.stepPrevious() { model.loadAIAuditPage(before: p2.before, limit: p2.limit) }
+        check(pagination.pageNumber == 2 && pagination.exportMessage == nil,
+              "#348(rapid): 返回上一页清除旧提示并保持页码同步")
+        _ = log.append(session: "cli-rapid", action: "rapid.append", parameters: [:], decision: .event)
+        verifyExportMatchesDisplayed(model, label: "rapid-p2")
+        if let p1 = pagination.stepPrevious() { model.loadAIAuditPage(before: p1.before, limit: p1.limit) }
+        check(pagination.pageNumber == 1 && !pagination.canGoPrevious, "#348(rapid): 回到第 1 页")
+        _ = log.append(session: "cli-rapid", action: "rapid.append2", parameters: [:], decision: .event)
+        verifyExportMatchesDisplayed(model, label: "rapid-back-p1")
+    } catch {
+        check(false, "#348(drift-and-pages): 异常 \(error)")
+    }
+
+    // 2) 空页、无日志目录、错误页均拒绝错误导出
+    do {
+        let missingDir = root.appendingPathComponent("missing-audit-dir", isDirectory: true)
+        let missingModel = makeTestAIModel(dir: missingDir)
+        missingModel.loadAIAuditPage(before: nil, limit: 20)
+        if case .failure(let err) = missingModel.exportDisplayedAIAuditPage() {
+            check(!err.message.isEmpty, "#348(no-dir): 无审计目录拒绝导出并给提示")
+        } else {
+            check(false, "#348(no-dir): 无审计目录不应导出成功")
+        }
+
+        let emptyDir = root.appendingPathComponent("empty-audit-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let emptyLog = try AIAuditLog(directory: emptyDir)
+        let emptyModel = makeTestAIModel(dir: emptyDir)
+        emptyModel.loadAIAuditPage(before: nil, limit: 20)
+        check(emptyModel.aiAuditPage.hasAuditLog && emptyModel.aiAuditPage.records.isEmpty,
+              "#348(empty-page): 空日志文件加载为空页")
+        // 即使之后新增了日志，也不得把未展示的记录当成空页导出
+        _ = emptyLog.append(session: "s", action: "late.write", parameters: [:], decision: .event)
+        if case .failure = emptyModel.exportDisplayedAIAuditPage() {
+            check(true, "#348(empty-page): 空页展示后新增日志仍拒绝导出")
+        } else {
+            check(false, "#348(empty-page): 空页展示后不应导出新增日志")
+        }
+
+        let errorPage = AIAuditPageResult(records: [], nextBefore: nil, hasAuditLog: false, errorMessage: "simulated error")
+        if case .failure = emptyModel.exportDisplayedAIAuditPage(errorPage) {
+            check(true, "#348(error-page): 加载失败页拒绝导出")
+        } else {
+            check(false, "#348(error-page): 加载失败页不应导出")
+        }
+    } catch {
+        check(false, "#348(empty-pages): 异常 \(error)")
+    }
+
+    // 3) #368 旧历史日志重复序号：同号行身份唯一、补齐超页长（含 >100 条）、同号内容篡改拦截
+    do {
+        // 3a. 备份与当前文件存在同序号 1...5，逐页遍历并核对每条身份
+        let dupDir = root.appendingPathComponent("dup-seq", isDirectory: true)
+        try FileManager.default.createDirectory(at: dupDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let backupURL = dupDir.appendingPathComponent(AIAuditLog.rotatedFileName)
+        let currentURL = dupDir.appendingPathComponent(AIAuditLog.fileName)
+        try appendRawLines((1...5).map { i in
+            makeAuditLine(seq: Int64(i), time: 1_700_000_000 + Double(i), action: "backup.\(i)", params: ["src": "backup"])
+        }, to: backupURL)
+        try appendRawLines((1...5).map { i in
+            makeAuditLine(seq: Int64(i), time: 1_700_000_100 + Double(i), action: "current.\(i)", params: ["src": "current"])
+        }, to: currentURL)
+
+        let dupModel = makeTestAIModel(dir: dupDir)
+        dupModel.loadAIAuditPage(before: nil, limit: 3)
+        // limit=3 命中的第 3 条是 seq=4(current)，后端按 #368 补齐同号 seq=4(backup)，返回 4 条
+        check(dupModel.aiAuditPage.records.count == 4, "#348(dup-expand): 同号补齐返回 4 条超出 limit=3")
+        check(Set(dupModel.aiAuditPage.records.map(\.id)).count == 4,
+              "#348(dup-id): 重复序号行拥有唯一 RowID（seq + occurrence）")
+        check(dupModel.aiAuditPage.records.map(\.action) == ["current.5", "backup.5", "current.4", "backup.4"],
+              "#348(dup-order): 同号按写入先后倒序展示")
+
+        // 展示后追加新序号 6，导出仍锚定这 4 条且 limit 合法（firstTailIndex+1 == 3）
+        let writer = try AIAuditLog(directory: dupDir)
+        _ = writer.append(session: "s-new", action: "after.dup", parameters: [:], decision: .event)
+        verifyExportMatchesDisplayed(dupModel, label: "dup-p1-expanded", expectedBefore: 6, checkBefore: true, expectedLimit: 3)
+
+        // 篡改其中一条同序号记录的 action（数量和 seq 列表完全不变，但行身份已变）必须拦截
+        let displayedSnapshot = dupModel.aiAuditPage
+        let tampered = try String(contentsOf: backupURL, encoding: .utf8)
+            .replacingOccurrences(of: "\"backup.4\"", with: "\"tampered.4\"")
+        try Data(tampered.utf8).write(to: backupURL, options: .atomic)
+        if case .failure = dupModel.exportDisplayedAIAuditPage(displayedSnapshot) {
+            check(true, "#348(dup-tamper): 同序号记录内容被篡改时阻止导出")
+        } else {
+            check(false, "#348(dup-tamper): 同序号记录内容变化时不应放行导出")
+        }
+
+        // 3b. 单页因末段重号补齐超过 100 条（105 条）：锚定 limit 仍须合法（<=100）且完整导出 105 条
+        let over100Dir = root.appendingPathComponent("dup-over-100", isDirectory: true)
+        try FileManager.default.createDirectory(at: over100Dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var overLines: [String] = []
+        for idx in 1...6 {
+            overLines.append(makeAuditLine(seq: 1, time: 1_700_000_000 + Double(idx), action: "dup1.\(idx)", params: ["copy": .int(Int64(idx))]))
+        }
+        for seq in 2...100 {
+            overLines.append(makeAuditLine(seq: Int64(seq), time: 1_700_000_100 + Double(seq), action: "seq.\(seq)"))
+        }
+        try appendRawLines(overLines, to: over100Dir.appendingPathComponent(AIAuditLog.fileName))
+        let over100Model = makeTestAIModel(dir: over100Dir)
+        over100Model.loadAIAuditPage(before: nil, limit: 100)
+        check(over100Model.aiAuditPage.records.count == 105, "#348(over100): 同号补齐展示 105 条")
+        check(Set(over100Model.aiAuditPage.records.map(\.id)).count == 105, "#348(over100): 105 条记录 RowID 全部唯一")
+        let over100Log = try AIAuditLog(directory: over100Dir)
+        _ = over100Log.append(session: "s", action: "seq.101", parameters: [:], decision: .event)
+        verifyExportMatchesDisplayed(over100Model, label: "dup-over-100", expectedBefore: 101, checkBefore: true, expectedLimit: 100)
+
+        // 3c. 120 条全部同为 seq=1：limit 锚定为 1（<=100），完整导出 120 条
+        let allSameDir = root.appendingPathComponent("dup-all-same", isDirectory: true)
+        try FileManager.default.createDirectory(at: allSameDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let sameLines = (1...120).map { idx in
+            makeAuditLine(seq: 1, time: 1_700_000_000 + Double(idx), action: "same.\(idx)", params: ["k": .int(Int64(idx))])
+        }
+        try appendRawLines(sameLines, to: allSameDir.appendingPathComponent(AIAuditLog.fileName))
+        let allSameModel = makeTestAIModel(dir: allSameDir)
+        allSameModel.loadAIAuditPage(before: nil, limit: 100)
+        check(allSameModel.aiAuditPage.records.count == 120, "#348(all-same): 全部同号展示 120 条")
+        verifyExportMatchesDisplayed(allSameModel, label: "dup-all-120", expectedBefore: 2, checkBefore: true, expectedLimit: 1)
+    } catch {
+        check(false, "#348(dup-seq): 异常 \(error)")
+    }
+
+    // 4) 游标上限与序号边界：Int64.max - 1、Int64.max、seq == 0、负 seq、超范围页与畸形 JSONL
+    do {
+        let maxDir = root.appendingPathComponent("seq-bounds", isDirectory: true)
+        try FileManager.default.createDirectory(at: maxDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let fileURL = maxDir.appendingPathComponent(AIAuditLog.fileName)
+        try appendRawLines([
+            makeAuditLine(seq: Int64.max - 2, time: 1_700_001_000, action: "near.max.1"),
+            makeAuditLine(seq: Int64.max - 1, time: 1_700_001_001, action: "near.max.2"),
+        ], to: fileURL)
+        let boundModel = makeTestAIModel(dir: maxDir)
+        boundModel.loadAIAuditPage(before: nil, limit: 20)
+        // 新增 Int64.max 后，原展示页（顶条 Int64.max - 1）应以 before = Int64.max 精确导出、不溢出
+        try appendRawLines([makeAuditLine(seq: Int64.max, time: 1_700_001_002, action: "at.max")], to: fileURL)
+        verifyExportMatchesDisplayed(boundModel, label: "near-int64-max", expectedBefore: Int64.max, checkBefore: true, expectedLimit: 2)
+
+        // 刷新后顶条为 Int64.max：before 必须使用 nil 而不溢出，且完整导出含 Int64.max 的页面
+        boundModel.loadAIAuditPage(before: nil, limit: 20)
+        check(boundModel.aiAuditPage.records.first?.seq == Int64.max, "#348(int64-max): 刷新后顶条为 Int64.max")
+        verifyExportMatchesDisplayed(boundModel, label: "at-int64-max", expectedBefore: nil, checkBefore: true, expectedLimit: 3)
+
+        // seq == 0 与负 seq 边界：游标下限钳到最小合法正值 1
+        let zeroDir = root.appendingPathComponent("seq-nonpositive", isDirectory: true)
+        try FileManager.default.createDirectory(at: zeroDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let zeroFile = zeroDir.appendingPathComponent(AIAuditLog.fileName)
+        try appendRawLines([
+            makeAuditLine(seq: -5, time: 1_700_002_000, action: "neg.seq"),
+            makeAuditLine(seq: 0, time: 1_700_002_001, action: "zero.seq"),
+        ], to: zeroFile)
+        let zeroModel = makeTestAIModel(dir: zeroDir)
+        zeroModel.loadAIAuditPage(before: nil, limit: 20)
+        try appendRawLines([makeAuditLine(seq: 1, time: 1_700_002_002, action: "pos.seq")], to: zeroFile)
+        verifyExportMatchesDisplayed(zeroModel, label: "zero-and-neg-seq", expectedBefore: 1, checkBefore: true, expectedLimit: 2)
+
+        // 纯负 seq（无 0）：before 仍取最小合法正值 1，导出成功；若期间写入 seq=0 则被一致性核验拦截
+        let negOnlyDir = root.appendingPathComponent("seq-neg-only", isDirectory: true)
+        try FileManager.default.createDirectory(at: negOnlyDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let negFile = negOnlyDir.appendingPathComponent(AIAuditLog.fileName)
+        try appendRawLines([makeAuditLine(seq: -5, time: 1_700_002_100, action: "only.neg")], to: negFile)
+        let negModel = makeTestAIModel(dir: negOnlyDir)
+        negModel.loadAIAuditPage(before: nil, limit: 20)
+        verifyExportMatchesDisplayed(negModel, label: "neg-only-seq", expectedBefore: 1, checkBefore: true, expectedLimit: 1)
+        try appendRawLines([makeAuditLine(seq: 0, time: 1_700_002_101, action: "intruding.zero")], to: negFile)
+        if case .failure = negModel.exportDisplayedAIAuditPage() {
+            check(true, "#348(neg-intrude): 负序号页期间插入 seq=0 时阻止错误导出")
+        } else {
+            check(false, "#348(neg-intrude): 负序号页期间插入 seq=0 不应放行导出")
+        }
+
+        // 合成异常页：顺序错乱、超过 100 个不同序号、空行/坏 JSONL
+        let unsorted = AIAuditPageResult(
+            records: [
+                AIAuditEntry(seq: 1, time: Date(timeIntervalSince1970: 1), session: "s", action: "a", paramsText: "", decision: .allowed),
+                AIAuditEntry(seq: 2, time: Date(timeIntervalSince1970: 2), session: "s", action: "b", paramsText: "", decision: .allowed),
+            ],
+            nextBefore: nil, hasAuditLog: true, errorMessage: nil
+        )
+        if case .failure = AIAuditPageExport.plan(for: unsorted) {
+            check(true, "#348(unsorted): 顺序异常的展示页拒绝规划导出")
+        } else {
+            check(false, "#348(unsorted): 顺序异常的展示页不应规划成功")
+        }
+
+        let tooManyDistinct = AIAuditPageResult(
+            records: (1...101).reversed().map { i in
+                AIAuditEntry(seq: Int64(i), time: Date(timeIntervalSince1970: Double(i)), session: "s", action: "a\(i)", paramsText: "", decision: .allowed)
+            },
+            nextBefore: nil, hasAuditLog: true, errorMessage: nil
+        )
+        if case .failure = AIAuditPageExport.plan(for: tooManyDistinct) {
+            check(true, "#348(over-distinct-limit): 超过 100 个不同序号的非法页拒绝导出")
+        } else {
+            check(false, "#348(over-distinct-limit): 超过 100 个不同序号不应规划成功")
+        }
+
+        let validLine = makeAuditLine(seq: 1, time: 1_700_000_000, action: "ok")
+        let singleEntry = AIAuditPageExport.parseExportedJSONL(validLine) ?? []
+        check(singleEntry.count == 1, "#348(parse-valid): 单行合法 JSONL 解析成功")
+        if case .failure = AIAuditPageExport.verify(jsonl: validLine + "\n" + validLine, matches: singleEntry) {
+            check(true, "#348(verify-blank-line): 含空行的 JSONL 被拒绝")
+        } else {
+            check(false, "#348(verify-blank-line): 含空行的 JSONL 不应通过核验")
+        }
+        if case .failure = AIAuditPageExport.verify(jsonl: "{not-json}\n", matches: singleEntry) {
+            check(true, "#348(verify-corrupt): 畸形 JSONL 被拒绝")
+        } else {
+            check(false, "#348(verify-corrupt): 畸形 JSONL 不应通过核验")
+        }
+    } catch {
+        check(false, "#348(seq-bounds): 异常 \(error)")
+    }
+
+    // 5) 真实日志轮转：单次轮转保留在备份文件时仍可精确导出；二次轮转驱逐展示记录时明确报错并阻止导出
+    do {
+        let rotDir = root.appendingPathComponent("rotation", isDirectory: true)
+        try FileManager.default.createDirectory(at: rotDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var opts = AIAuditLog.Options()
+        opts.maximumFileBytes = 1536
+        let rotLog = try AIAuditLog(directory: rotDir, options: opts)
+        let pad = String(repeating: "x", count: 140)
+        for i in 1...6 {
+            _ = rotLog.append(session: "rot", action: "phase1.\(i)", parameters: ["pad": .string(pad)], decision: .allowed)
+        }
+        let rotModel = makeTestAIModel(dir: rotDir)
+        rotModel.loadAIAuditPage(before: nil, limit: 20)
+        check(rotModel.aiAuditPage.records.count == 6, "#348(rot): 初始加载 6 条记录")
+
+        // 触发第 1 次轮转：原 6 条整体移入 ai-audit.1.jsonl，仍可读回并精确导出
+        var rotatedOnce = false
+        for i in 7...30 {
+            _ = rotLog.append(session: "rot", action: "phase2.\(i)", parameters: ["pad": .string(pad)], decision: .allowed)
+            if FileManager.default.fileExists(atPath: rotLog.rotatedFileURL.path) {
+                rotatedOnce = true
+                break
+            }
+        }
+        check(rotatedOnce, "#348(rot-1): 已触发首次文件轮转")
+        verifyExportMatchesDisplayed(rotModel, label: "after-first-rotation", expectedBefore: 7, checkBefore: true, expectedLimit: 6)
+
+        // 继续写入直到再次轮转、将原 ai-audit.1.jsonl 驱逐：此时必须阻止导出并给出明确提示
+        for i in 31...80 {
+            _ = rotLog.append(session: "rot", action: "phase3.\(i)", parameters: ["pad": .string(pad)], decision: .allowed)
+        }
+        let previousMode = LanguageManager.shared.mode
+        defer { LanguageManager.shared.setMode(previousMode) }
+
+        LanguageManager.shared.setMode(.chinese)
+        if case .failure(let zhErr) = rotModel.exportDisplayedAIAuditPage() {
+            check(zhErr.message == "当前展示的审计日志已因轮转或并发写入发生变化，已阻止导出；请刷新后重试。",
+                  "#348(rot-evict-zh): 轮转驱逐后中文阻断提示准确（实际：\(zhErr.message)）")
+        } else {
+            check(false, "#348(rot-evict-zh): 展示记录已被轮转驱逐时必须阻止导出")
+        }
+
+        LanguageManager.shared.setMode(.english)
+        let englishTableLoaded = tr("AI 控制与权限") == "AI Control & Permissions"
+        check(ProcessInfo.processInfo.environment["DSCORE_RESOURCE_BUNDLE"] == nil || englishTableLoaded,
+              "#348(rot-evict-en): 指定 DSCORE_RESOURCE_BUNDLE 时必须加载真实英文资源")
+        if case .failure(let enErr) = rotModel.exportDisplayedAIAuditPage() {
+            if englishTableLoaded {
+                check(enErr.message == "Displayed audit records changed due to log rotation or concurrent writes. Export was blocked; refresh and try again.",
+                      "#348(rot-evict-en): 轮转驱逐后真实英文阻断提示准确（实际：\(enErr.message)）")
+                check(!enErr.message.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }),
+                      "#348(rot-evict-en): 英文阻断提示不含中文字符")
+            } else {
+                check(!enErr.message.isEmpty, "#348(rot-evict-en-fallback): 无英文包时阻断提示非空")
+            }
+        } else {
+            check(false, "#348(rot-evict-en): 展示记录已被轮转驱逐时必须阻止导出")
+        }
+    } catch {
+        check(false, "#348(rotation): 异常 \(error)")
     }
 }
 

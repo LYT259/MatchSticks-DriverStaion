@@ -2788,6 +2788,34 @@ final class DSModel {
         }
     }
 
+    /// 锚定当前展示的审计页面执行导出，并在交付文件前逐条核对数量、顺序与行身份（#348）。
+    func exportDisplayedAIAuditPage(_ page: AIAuditPageResult? = nil) -> Result<AIAuditExportPayload, AIUserMessageError> {
+        let displayed = page ?? aiAuditPage
+        let request: AIAuditPageExport.Request
+        switch AIAuditPageExport.plan(for: displayed) {
+        case .success(let planned):
+            request = planned
+        case .failure(let error):
+            return .failure(error)
+        }
+        switch exportAIAuditPageJSONL(before: request.before, limit: request.limit) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let exported):
+            switch AIAuditPageExport.verify(jsonl: exported.jsonl, matches: displayed.records) {
+            case .success:
+                return .success(AIAuditExportPayload(
+                    jsonl: exported.jsonl,
+                    recordCount: displayed.records.count,
+                    nextBefore: exported.nextBefore,
+                    request: request
+                ))
+            case .failure(let error):
+                return .failure(error)
+            }
+        }
+    }
+
     @discardableResult
     func runAICLIAction(_ action: AICLIPath.Action) -> Bool {
         do {

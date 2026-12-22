@@ -1058,6 +1058,12 @@
 "导出 JSONL…" = "Export JSONL…";
 "已导出当前页审计日志（JSONL）：%@" = "Exported current audit page (JSONL): %@";
 "写入导出文件失败：%@" = "Failed to write export file: %@";
+"当前页审计日志加载失败，无法导出，请刷新后重试。" = "The current audit page failed to load and cannot be exported. Refresh and try again.";
+"当前页没有可导出的审计记录。" = "There are no audit records on this page to export.";
+"当前展示的审计记录顺序异常，已阻止导出；请刷新后重试。" = "Displayed audit records are out of order. Export was blocked; refresh and try again.";
+"当前页记录超出单页导出范围，请刷新后重试。" = "The displayed page exceeds the single-page export limit. Refresh and try again.";
+"当前展示的审计日志已因轮转或并发写入发生变化，已阻止导出；请刷新后重试。" = "Displayed audit records changed due to log rotation or concurrent writes. Export was blocked; refresh and try again.";
+"导出的审计日志格式无效，已阻止保存；请刷新后重试。" = "Exported audit data is malformed and was not saved. Refresh and try again.";
 "CLI 安装与健康诊断" = "CLI Installation & Health Diagnostics";
 "仅在 ~/.local/bin 维护指向随包 MatchSticksDriverStaionCLI 的 msds-ai-cli 符号链接；不提权、不覆盖已有普通文件或外来链接、不改写 shell 配置。" = "Manages only the ~/.local/bin/msds-ai-cli symlink to bundled MatchSticksDriverStaionCLI; no elevation, overwrites, or shell rc edits.";
 "路径检查异常（%@）：目标目录权限不安全，或 ~/.local/bin/msds-ai-cli 已被普通文件或旧链接占用。为安全起见未自动覆盖，请人工核查后重试。" = "Path safety check failed (%@): directory permissions are unsafe or ~/.local/bin/msds-ai-cli is occupied by a file or foreign link. Nothing was overwritten.";
