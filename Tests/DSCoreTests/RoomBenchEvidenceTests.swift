@@ -1077,12 +1077,14 @@ func roomBenchEvidenceRegistryTests() {
     {"moments":[{"firstDisabledPacket":121309097329125,"instance":"H","limitMilliseconds":200,"millisecondsAfterHandled":2.777,"name":"房主中止本局","packetsInWindow":322,"tEvent":121303859412541,"tIssued":121303857400000,"windowEnd":121315523017958},{"firstDisabledPacket":null,"instance":"A","limitMilliseconds":null,"name":"成员链路哑掉（相当于拔线，只能靠心跳超时发现）","tEvent":121475502445541,"tIssued":121475502445541,"windowEnd":121538574651333}]}
     """
     let read = EvidenceFiles.latencies(text: moments)
+    let first = read.moments.first, last = read.moments.last
     check(read.moments.count == 2 && read.problems.isEmpty
-              && read.moments.first == EvidenceFiles.LatencyRecord(name: "房主中止本局", instance: "H", at: 121303859412541, issued: 121303857400000, limitMilliseconds: 200,
-                                                                   after: .handled)
-              && read.moments.last?.limitMilliseconds == nil && read.moments.last?.issued == 121475502445541
-              && read.moments.last?.after == .firstDisabled,
-          "latencies.json：两个关键时刻原样读出；没记合格上限的那段上限是 nil（只重算数值，不下判定）；没记 after 时命令类的从处理完那一刻数起，发出时刻与事件时刻相同的外部计时事件从首个失能包数起")
+              && first?.name == "房主中止本局" && first?.instance == "H" && first?.at == 121303859412541 && first?.issued == 121303857400000
+              && first?.limitMilliseconds == 200 && first?.after == .handled
+              && first?.claim.firstDisabledPacket == .value(121309097329125) && first?.claim.millisecondsAfterHandled == .value(2.777)
+              && first?.claim.countFrom == .absent && first?.claim.windowEnd == .value(121315523017958)
+              && last?.limitMilliseconds == nil && last?.issued == 121475502445541 && last?.after == .firstDisabled && last?.claim.firstDisabledPacket == .nothing,
+          "latencies.json：两个关键时刻原样读出（记下的读数与 null 也一样）；没记合格上限的那段上限是 nil（只重算数值，不下判定）；没记 after 时命令类的从处理完那一刻数起，发出时刻与事件时刻相同的外部计时事件从首个失能包数起")
     check(EvidenceFiles.latencies(text: nil).moments.isEmpty && EvidenceFiles.latencies(text: nil).problems.isEmpty, "latencies.json 不在：没有关键时刻，也不算问题（调用方记未验证）")
     for (name, text) in [("被截断", "{\"moments\":[{\"instance\""), ("不是对象", "[1]"), ("moments 不是数组", "{\"moments\":\"none\"}")] {
         let damaged = EvidenceFiles.latencies(text: text)
@@ -1144,14 +1146,15 @@ func roomBenchEvidenceRegistryTests() {
     }
     let nullAfter = EvidenceFiles.latencies(text: latencyText("{\"instance\":\"H\",\"after\":null,\"limitMilliseconds\":200,\"name\":\"n\",\"tEvent\":2,\"tIssued\":1}"))
     check(nullAfter.moments.first?.after == .handled && nullAfter.problems.isEmpty, "after 是 null：当作没记，命令类的从处理完那一刻数起")
-    // 发出时刻是 null（没记）：拿两个时刻核对不了 after。没记 after 的按命令类算，只会更严；记着 firstDisabled 的对不上，判失败
+    // 发出时刻是 null（没记）：拿两个时刻核对不了 after，口径定不下来（after = nil，#413）。不按命令类从严推断：
+    // 外部计时的事件要到失能才知道出了事，那之前的使能包是正当的，推断成命令类会把它们数成违规
     let nullIssued = EvidenceFiles.latencies(text: latencyText("{\"instance\":\"H\",\"limitMilliseconds\":200,\"name\":\"n\",\"tEvent\":2,\"tIssued\":null}"))
-    check(nullIssued.moments.count == 2 && nullIssued.moments.first?.after == .handled && nullIssued.problems.isEmpty,
-          "发出时刻是 null、没记 after：按命令类算，从处理完那一刻数起，不记问题（\(nullIssued.problems.map(\.detail))）")
+    check(nullIssued.moments.count == 2 && nullIssued.moments.first?.after == nil && nullIssued.problems.isEmpty,
+          "发出时刻是 null、没记 after：口径定不下来，不记问题，由判定记未验证（\(nullIssued.problems.map(\.detail))）")
     let nullIssuedRelaxed = latencyAfter("\"firstDisabled\"", tIssued: "null")
     check(nullIssuedRelaxed.moments.isEmpty && nullIssuedRelaxed.problems.count == 1
-              && nullIssuedRelaxed.problems.first?.rule == "after 是 handled（发出时刻早于事件时刻）",
-          "发出时刻是 null、after 写 firstDisabled：对不上，判失败（\(nullIssuedRelaxed.problems.map(\.detail))）")
+              && roomBenchMentions(nullIssuedRelaxed.problems, severity: .damaged, "发出时刻"),
+          "发出时刻是 null、after 写 firstDisabled：没有发出时刻核对不了口径，判失败（\(nullIssuedRelaxed.problems.map(\.rule))）")
 
     // sync-deviation.json 的 perRound 与 summary.json
     let sync = EvidenceFiles.endings(text: "{\"perRound\":[{\"completesNaturally\":true,\"label\":\"clean-1\",\"tEnd\":121273623241750},{\"completesNaturally\":false,\"label\":\"abort\",\"tEnd\":121308852297000}]}")
@@ -1550,6 +1553,241 @@ func roomBenchRegistryAuditTests() {
     check(EvidenceFiles.zeroEnableKinds(complete) == fullKinds && EvidenceFiles.zeroEnableKinds([]).isEmpty, "按起算点数条数：start 4、firstDisable 4、armed 49")
 }
 
+// MARK: 停机时延记录自相矛盾（#408）与首版旧格式（#413）
+// 样本照 2026-12-22 那轮 5A 的 latencies.json：命令类的「房主中止本局 / H」（上限 200 ms），
+// 外部计时的「成员链路哑掉 / A」（只计时，没有合格上限，5 秒后才失能）。
+// latencies.json 记下的读数（首个失能包、数起的时刻、毫秒数）是当时算出来的结果，离线重算要拿它与按控制包记录重算的对一遍。
+
+private let roomBenchCommandEvent: UInt64 = 2_174_329_628_666
+private let roomBenchCommandIssued: UInt64 = roomBenchCommandEvent - 3_250_000
+private let roomBenchCommandFirst: UInt64 = roomBenchCommandEvent + 4_518_917
+private let roomBenchCommandWindowEnd: UInt64 = roomBenchCommandEvent + 6_301_042_000
+private let roomBenchExternalEvent: UInt64 = 2_175_948_666_666
+private let roomBenchExternalFirst: UInt64 = roomBenchExternalEvent + 5_028_509_500
+
+private func roomBenchHandledMoment(limit: Double? = 200, issued: UInt64? = roomBenchCommandIssued,
+                                    after: LatencyStart.After? = .handled) -> EvidenceFiles.LatencyRecord {
+    EvidenceFiles.LatencyRecord(name: "房主中止本局", instance: "H", at: roomBenchCommandEvent, issued: issued, limitMilliseconds: limit, after: after)
+}
+
+private func roomBenchExternalMoment() -> EvidenceFiles.LatencyRecord {
+    EvidenceFiles.LatencyRecord(name: "成员链路哑掉", instance: "A", at: roomBenchExternalEvent, issued: roomBenchExternalEvent, limitMilliseconds: nil, after: .firstDisabled)
+}
+
+private func roomBenchCleanEvidence(_ enabled: Int = 0) -> NoEnableCheck.Verdict {
+    NoEnableCheck.Verdict(passed: enabled == 0, enabledPackets: enabled, packets: 324, firstEnabledPacket: enabled > 0 ? roomBenchCommandEvent + 2_258_333 : nil,
+                          problems: enabled > 0 ? ["出现了 \(enabled) 个使能包"] : [])
+}
+
+private func roomBenchLatencyText(_ entries: [[String: Any]]) -> String {
+    String(data: try! JSONSerialization.data(withJSONObject: ["moments": entries]), encoding: .utf8)!
+}
+
+private func roomBenchMilliseconds(_ from: UInt64, _ to: UInt64) -> Double { Double(to - from) / 1_000_000 }
+
+/// 当前格式的一条命令类记录：发出时刻、合格上限、after、countFrom 与各项读数都在。
+private func roomBenchHandledEntry() -> [String: Any] {
+    ["name": "房主中止本局", "instance": "H", "tEvent": NSNumber(value: roomBenchCommandEvent), "tIssued": NSNumber(value: roomBenchCommandIssued),
+     "limitMilliseconds": NSNumber(value: 200), "after": "handled", "firstDisabledPacket": NSNumber(value: roomBenchCommandFirst),
+     "countFrom": NSNumber(value: roomBenchCommandEvent),
+     "millisecondsAfterHandled": NSNumber(value: roomBenchMilliseconds(roomBenchCommandEvent, roomBenchCommandFirst)),
+     "millisecondsAfterIssued": NSNumber(value: roomBenchMilliseconds(roomBenchCommandIssued, roomBenchCommandFirst)),
+     "windowEnd": NSNumber(value: roomBenchCommandWindowEnd)]
+}
+
+/// 当前格式的一条外部计时记录：发出时刻就是事件时刻，只计时，没有合格上限。
+private func roomBenchExternalEntry() -> [String: Any] {
+    ["name": "成员链路哑掉", "instance": "A", "tEvent": NSNumber(value: roomBenchExternalEvent), "tIssued": NSNumber(value: roomBenchExternalEvent),
+     "limitMilliseconds": NSNull(), "after": "firstDisabled", "firstDisabledPacket": NSNumber(value: roomBenchExternalFirst),
+     "countFrom": NSNumber(value: roomBenchExternalFirst),
+     "millisecondsAfterHandled": NSNumber(value: roomBenchMilliseconds(roomBenchExternalEvent, roomBenchExternalFirst)),
+     "millisecondsAfterIssued": NSNumber(value: roomBenchMilliseconds(roomBenchExternalEvent, roomBenchExternalFirst)),
+     "windowEnd": NSNumber(value: roomBenchExternalEvent + 30_000_000_000)]
+}
+
+/// 首版驱动（2026-12-14）写的一条：没有发出时刻、合格上限、after、countFrom，只有事件时刻与当时算出的读数。
+private func roomBenchFirstGenerationEntry() -> [String: Any] {
+    ["name": "房主中止本局", "instance": "H", "tEvent": NSNumber(value: roomBenchCommandEvent), "firstDisabledPacket": NSNumber(value: roomBenchCommandFirst),
+     "millisecondsAfterHandled": NSNumber(value: roomBenchMilliseconds(roomBenchCommandEvent, roomBenchCommandFirst)),
+     "millisecondsAfterIssued": NSNumber(value: roomBenchMilliseconds(roomBenchCommandIssued, roomBenchCommandFirst)),
+     "enabledPacketsAfterFirstDisable": NSNumber(value: 0), "windowEnd": NSNumber(value: roomBenchCommandWindowEnd)]
+}
+
+func roomBenchLatencyConsistencyTests() {
+    let handledMs = roomBenchMilliseconds(roomBenchCommandEvent, roomBenchCommandFirst)
+    let issuedMs = roomBenchMilliseconds(roomBenchCommandIssued, roomBenchCommandFirst)
+    func ms(_ value: Double) -> String { String(format: "%.6f", value) }
+    func text(_ entries: [[String: Any]]) -> String { roomBenchLatencyText(entries) }
+    func entry(_ mutate: (inout [String: Any]) -> Void) -> [String: Any] {
+        var value = roomBenchHandledEntry()
+        mutate(&value)
+        return value
+    }
+    func claim(_ fill: (inout EvidenceFiles.LatencyClaim) -> Void) -> EvidenceFiles.LatencyClaim {
+        var value = EvidenceFiles.LatencyClaim()
+        fill(&value)
+        return value
+    }
+    let handledClaim = claim {
+        $0.firstDisabledPacket = .value(roomBenchCommandFirst)
+        $0.countFrom = .value(roomBenchCommandEvent)
+        $0.millisecondsAfterHandled = .value(handledMs)
+        $0.millisecondsAfterIssued = .value(issuedMs)
+        $0.windowEnd = .value(roomBenchCommandWindowEnd)
+    }
+    let externalClaim = claim {
+        $0.firstDisabledPacket = .value(roomBenchExternalFirst)
+        $0.countFrom = .value(roomBenchExternalFirst)
+        $0.millisecondsAfterHandled = .value(roomBenchMilliseconds(roomBenchExternalEvent, roomBenchExternalFirst))
+        $0.millisecondsAfterIssued = .value(roomBenchMilliseconds(roomBenchExternalEvent, roomBenchExternalFirst))
+        $0.windowEnd = .value(roomBenchExternalEvent + 30_000_000_000)
+    }
+
+    // 读取：发出与处理的先后、旧格式、缺项、读数
+    var expectedHandled = roomBenchHandledMoment()
+    expectedHandled.claim = handledClaim
+    var expectedExternal = roomBenchExternalMoment()
+    expectedExternal.claim = externalClaim
+    let current = EvidenceFiles.latencies(text: text([roomBenchHandledEntry(), roomBenchExternalEntry()]))
+    check(current.problems.isEmpty && current.moments == [expectedHandled, expectedExternal],
+          "当前格式的两条记录原样读出：发出时刻、合格上限、口径（after）与记下的读数；只计时的外部事件上限是 nil（\(current.problems.map(\.detail))）")
+    let reversed = EvidenceFiles.latencies(text: text([entry { $0["tIssued"] = NSNumber(value: roomBenchCommandEvent + 1) }, roomBenchExternalEntry()]))
+    check(reversed.moments.count == 1 && reversed.moments.first?.name == "成员链路哑掉" && reversed.problems.count == 1
+              && reversed.problems.first?.severity == .damaged && reversed.problems.first?.rule.contains("tIssued") == true && reversed.problems.first?.rule.contains("tEvent") == true
+              && reversed.problems.first?.detail.contains("晚于") == true,
+          "发出时刻晚于处理完成的时刻（#408 的原例）：命令先发出、实例才处理完，时序不成立。只拒这一条，记失败问题（\(reversed.problems.map(\.rule))）")
+    let firstGeneration = EvidenceFiles.latencies(text: text([roomBenchFirstGenerationEntry()]))
+    check(firstGeneration.problems.isEmpty && firstGeneration.moments.count == 1 && firstGeneration.moments.first?.name == "房主中止本局"
+              && firstGeneration.moments.first?.issued == nil && firstGeneration.moments.first?.limitMilliseconds == nil && firstGeneration.moments.first?.after == nil
+              && firstGeneration.moments.first?.claim.firstDisabledPacket == .value(roomBenchCommandFirst) && firstGeneration.moments.first?.claim.countFrom == .absent
+              && firstGeneration.moments.first?.claim.millisecondsAfterHandled == .value(handledMs) && firstGeneration.moments.first?.claim.millisecondsAfterIssued == .value(issuedMs),
+          "首版格式（整份文件都没记发出时刻、合格上限与 after，#413）：是格式演进，不算问题；发出时刻与上限读成 nil，口径定不下来（after = nil），记下的读数照样读出")
+    for (name, key, rule) in [("发出时刻", "tIssued", "tIssued 是非负整数时间戳"), ("合格上限", "limitMilliseconds", "limitMilliseconds 是不超过 3600000 的正数或 null")] {
+        let missing = EvidenceFiles.latencies(text: text([entry { $0.removeValue(forKey: key) }, roomBenchExternalEntry()]))
+        check(missing.moments.count == 1 && missing.problems.count == 1 && missing.problems.first?.severity == .damaged
+                  && missing.problems.first?.rule == rule && missing.problems.first?.detail.contains("没有这一项") == true,
+              "别的条目有\(name)、这一条没有：是证据不全，记失败问题（\(missing.problems.map(\.rule))）")
+    }
+    let noLimit = EvidenceFiles.latencies(text: text([entry { $0["limitMilliseconds"] = NSNull() }]))
+    check(noLimit.problems.isEmpty && noLimit.moments.first?.limitMilliseconds == nil && noLimit.moments.first?.after == .handled,
+          "命令类事件的合格上限记成 null：读得出，口径照样定得出来；上限判不了由判定点名记未验证（\(noLimit.problems.map(\.detail))）")
+    let noIssued = EvidenceFiles.latencies(text: text([entry { $0["tIssued"] = NSNull(); $0.removeValue(forKey: "after"); $0.removeValue(forKey: "countFrom") }]))
+    check(noIssued.problems.isEmpty && noIssued.moments.first?.after == nil,
+          "发出时刻是 null、没记 after：口径定不下来（after = nil）。不按命令类从严推断——外部计时的事件要到失能才知道出了事，那之前的使能包是正当的（#413）")
+    let unverifiableKind = EvidenceFiles.latencies(text: text([entry { $0["tIssued"] = NSNull(); $0["after"] = "firstDisabled" }]))
+    check(unverifiableKind.moments.isEmpty && unverifiableKind.problems.count == 1 && roomBenchMentions(unverifiableKind.problems, severity: .damaged, "发出时刻"),
+          "写了 after 却没记发出时刻（两个时刻才核对得了口径）：记失败问题（\(unverifiableKind.problems.map(\.rule))）")
+    let nullFirst = EvidenceFiles.latencies(text: text([entry { $0["firstDisabledPacket"] = NSNull(); $0.removeValue(forKey: "countFrom"); $0.removeValue(forKey: "millisecondsAfterHandled") }]))
+    check(nullFirst.problems.isEmpty && nullFirst.moments.first?.claim.firstDisabledPacket == .nothing && nullFirst.moments.first?.claim.countFrom == .absent
+              && nullFirst.moments.first?.claim.millisecondsAfterHandled == .absent,
+          "读数记的是 null、这一版格式没记：分开成 nothing 与 absent")
+    for (name, key, value) in [("首个失能包", "firstDisabledPacket", "soon" as Any), ("数起的时刻", "countFrom", NSNumber(value: -1) as Any),
+                               ("处理完之后的毫秒数", "millisecondsAfterHandled", NSNumber(value: -0.5) as Any), ("发出之后的毫秒数", "millisecondsAfterIssued", "5 ms" as Any)] {
+        let bad = EvidenceFiles.latencies(text: text([entry { $0[key] = value }, roomBenchExternalEntry()]))
+        check(bad.moments.count == 1 && bad.moments.first?.name == "成员链路哑掉" && bad.problems.count == 1 && bad.problems.first?.severity == .damaged
+                  && bad.problems.first?.detail.contains(key) == true,
+              "记下的\(name)读不出来：只拒这一条，记失败问题（\(bad.problems.map(\.detail))）")
+    }
+
+    // 使能包从哪里数起
+    check(EvidenceFiles.latencyCountFrom(after: .handled, at: roomBenchCommandEvent, firstDisabled: roomBenchCommandFirst) == roomBenchCommandEvent
+              && EvidenceFiles.latencyCountFrom(after: .firstDisabled, at: roomBenchCommandEvent, firstDisabled: roomBenchCommandFirst) == roomBenchCommandFirst
+              && EvidenceFiles.latencyCountFrom(after: nil, at: roomBenchCommandEvent, firstDisabled: roomBenchCommandFirst) == roomBenchCommandFirst
+              && EvidenceFiles.latencyCountFrom(after: nil, at: roomBenchCommandEvent, firstDisabled: nil) == nil
+              && EvidenceFiles.latencyCountFrom(after: .handled, at: roomBenchCommandEvent, firstDisabled: nil) == roomBenchCommandEvent,
+          "使能包从哪里数起：口径定得出来按口径；定不出来的退而从首个失能包数起——无论哪种事件，那之后都不该有使能包")
+
+    // 判定
+    let noLimitReason = "latencies.json 这一条没记合格上限：命令类事件都记，时延上限没判"
+    let oldFormatReason = "这份 latencies.json 没记发出时刻、也没记合格上限与 after（更早的格式）：时延上限没判；使能包从哪里数起定不下来，事件到首个失能包之间没判"
+    func judged(_ moment: EvidenceFiles.LatencyRecord, first: UInt64? = roomBenchCommandFirst, evidence: NoEnableCheck.Verdict? = roomBenchCleanEvidence(),
+                window: Double = 6.3) -> EvidenceFiles.LatencyJudgment {
+        EvidenceFiles.latencyJudgment(moment, firstDisabled: first, evidence: evidence, windowSeconds: window)
+    }
+    check(judged(roomBenchHandledMoment()) == .checked(name: "房主中止本局：H 在 4.52 ms 内发出首个失能控制包（上限 200 ms），之后到下一次武装前使能包 0 个",
+                                                        passed: true, problems: [], unverifiedName: nil, unverifiedReason: nil),
+          "记了上限：时延与事件之后的使能包一起判，名称与联测时同一句")
+    check(judged(roomBenchHandledMoment(), evidence: roomBenchCleanEvidence(1))
+              == .checked(name: "房主中止本局：H 在 4.52 ms 内发出首个失能控制包（上限 200 ms），之后到下一次武装前使能包 1 个", passed: false,
+                          problems: ["之后仍有 1 个使能包", "出现了 1 个使能包"], unverifiedName: nil, unverifiedReason: nil),
+          "记了上限、处理完之后有使能包：不通过")
+    check(judged(roomBenchHandledMoment(), first: roomBenchCommandFirst + 245_481_083)
+              == .checked(name: "房主中止本局：H 在 250.00 ms 内发出首个失能控制包（上限 200 ms），之后到下一次武装前使能包 0 个", passed: false,
+                          problems: ["首个失能包在 250.00 ms，超过上限"], unverifiedName: nil, unverifiedReason: nil),
+          "记了上限、首个失能包来晚了：不通过")
+    // #408 的原例：有使能包，再把上限改成 null
+    check(judged(roomBenchHandledMoment(limit: nil), evidence: roomBenchCleanEvidence(1))
+              == .checked(name: "房主中止本局：H 处理完之后到下一次武装前使能包 1 个", passed: false, problems: ["之后仍有 1 个使能包", "出现了 1 个使能包"],
+                          unverifiedName: "房主中止本局：H 的停机时延上限", unverifiedReason: noLimitReason),
+          "命令类事件没记合格上限、处理完之后有使能包：使能包照样不通过，上限点名记未验证")
+    check(judged(roomBenchHandledMoment(limit: nil))
+              == .checked(name: "房主中止本局：H 处理完之后到下一次武装前使能包 0 个", passed: true, problems: [],
+                          unverifiedName: "房主中止本局：H 的停机时延上限", unverifiedReason: noLimitReason),
+          "命令类事件没记合格上限、之后没有使能包：使能包这一半通过，上限记未验证")
+    check(judged(roomBenchExternalMoment(), first: roomBenchExternalFirst)
+              == .checked(name: "成员链路哑掉：A 首个失能控制包在 5028.51 ms（只计时，没有合格上限），之后到下一次武装前使能包 0 个", passed: true, problems: [],
+                          unverifiedName: nil, unverifiedReason: nil),
+          "外部计时的事件只计时、没有合格上限：使能包照判，不记未验证")
+    check(judged(roomBenchExternalMoment(), first: roomBenchExternalFirst, evidence: roomBenchCleanEvidence(2))
+              == .checked(name: "成员链路哑掉：A 首个失能控制包在 5028.51 ms（只计时，没有合格上限），之后到下一次武装前使能包 2 个", passed: false,
+                          problems: ["之后仍有 2 个使能包", "出现了 2 个使能包"], unverifiedName: nil, unverifiedReason: nil),
+          "只计时的外部事件、首个失能包之后有使能包：不通过")
+    check(judged(roomBenchHandledMoment(limit: nil, issued: nil, after: nil))
+              == .unverified(name: "房主中止本局：H 的停机时延，以及之后到下一次武装前的零使能包", reason: oldFormatReason + "。首个失能包之后到下一次武装前没有使能包"),
+          "首版格式：上限与数起的口径都定不下来，记未验证，写明首个失能包之后没有使能包")
+    check(judged(roomBenchHandledMoment(limit: nil, issued: nil, after: nil), evidence: roomBenchCleanEvidence(1))
+              == .checked(name: "房主中止本局：H 首个失能控制包之后到下一次武装前使能包 1 个", passed: false, problems: ["之后仍有 1 个使能包", "出现了 1 个使能包"],
+                          unverifiedName: nil, unverifiedReason: nil),
+          "首版格式、首个失能包之后有使能包：无论哪种事件都不该有，不通过")
+    check(judged(roomBenchHandledMoment(issued: nil, after: nil))
+              == .checked(name: "房主中止本局：H 在 4.52 ms 内发出首个失能控制包（上限 200 ms）", passed: true, problems: [],
+                          unverifiedName: "房主中止本局：H 事件之后到下一次武装前的使能包",
+                          unverifiedReason: "这份 latencies.json 没记发出时刻、也没记 after：使能包从哪里数起定不下来，事件到首个失能包之间没判。首个失能包之后到下一次武装前没有使能包"),
+          "记了上限、没记发出时刻：上限照判，事件到首个失能包之间记未验证")
+    // 到窗口结束都没有失能包
+    let none = "到窗口结束（6.30 秒后）都没有看到失能控制包"
+    check(judged(roomBenchHandledMoment(), first: nil, evidence: nil)
+              == .checked(name: "房主中止本局：H 在 200 ms 内发出首个失能控制包", passed: false, problems: [none], unverifiedName: nil, unverifiedReason: nil),
+          "记了上限、到窗口结束都没失能：不通过")
+    check(judged(roomBenchHandledMoment(limit: nil), first: nil, evidence: nil)
+              == .checked(name: "房主中止本局：H 处理完之后到下一次武装前使能包 0 个", passed: false, problems: [none], unverifiedName: nil, unverifiedReason: nil),
+          "没记上限、处理完之后到窗口结束都没失能：不通过，不因为没上限就放过")
+    check(judged(roomBenchExternalMoment(), first: nil, evidence: nil, window: 30)
+              == .unverified(name: "成员链路哑掉：A 首个失能控制包之后到下一次武装前的零使能包", reason: "到窗口结束（30.00 秒后）都没有看到失能控制包：从首个失能包数起的使能包没法判"),
+          "只计时的外部事件、到窗口结束都没失能：记未验证")
+    check(judged(roomBenchHandledMoment(limit: nil, issued: nil, after: nil), first: nil, evidence: nil, window: 30)
+              == .unverified(name: "房主中止本局：H 的停机时延，以及之后到下一次武装前的零使能包",
+                             reason: "到窗口结束（30.00 秒后）都没有看到失能控制包；" + oldFormatReason),
+          "首版格式、到窗口结束都没失能：记未验证")
+
+    // 记下的读数与重算的对不对得上
+    func readings(_ claim: EvidenceFiles.LatencyClaim, _ moment: EvidenceFiles.LatencyRecord = roomBenchHandledMoment(), first: UInt64? = roomBenchCommandFirst) -> [String] {
+        EvidenceFiles.latencyReadingProblems(claim, moment: moment, firstDisabled: first, windowEnd: roomBenchCommandWindowEnd)
+    }
+    check(readings(handledClaim).isEmpty && readings(externalClaim, roomBenchExternalMoment(), first: roomBenchExternalFirst).isEmpty && readings(.init()).isEmpty,
+          "记下的读数与重算的一致、或者这一版格式没记读数：没有问题")
+    let moved = roomBenchCommandFirst + 59_625_000
+    check(readings(claim { $0.firstDisabledPacket = .value(moved) }) == ["首个失能包记的是 \(moved)，按控制包记录重算是 \(roomBenchCommandFirst)"],
+          "首个失能包被改到后面的一个包上：对不上")
+    check(readings(claim { $0.firstDisabledPacket = .nothing; $0.windowEnd = .value(roomBenchCommandWindowEnd) }) == ["首个失能包记的是 null，按控制包记录重算是 \(roomBenchCommandFirst)"],
+          "首个失能包记的是 null、控制包记录里却有：对不上")
+    check(readings(claim { $0.firstDisabledPacket = .nothing; $0.windowEnd = .value(roomBenchCommandEvent + 1_000_000) }).isEmpty,
+          "记的是 null、当时的窗口在首个失能包之前就收了（更早的驱动终点取得早）：不算对不上")
+    check(readings(claim { $0.firstDisabledPacket = .value(roomBenchCommandFirst) }, first: nil) == ["首个失能包记的是 \(roomBenchCommandFirst)，按控制包记录重算到窗口结束都没有失能包"],
+          "记了首个失能包、重算找不到：对不上")
+    check(readings(claim { $0.countFrom = .value(roomBenchCommandFirst) }) == ["countFrom 记的是 \(roomBenchCommandFirst)，按这一条的口径应是 \(roomBenchCommandEvent)"],
+          "数起的时刻被改成首个失能包（把处理完到首个失能包之间让过去）：对不上")
+    check(readings(claim { $0.millisecondsAfterHandled = .value(handledMs + 1) })
+              == ["millisecondsAfterHandled 记的是 \(ms(handledMs + 1)) ms，按控制包记录重算是 \(ms(handledMs)) ms"],
+          "处理完之后的毫秒数被改：对不上")
+    check(readings(claim { $0.millisecondsAfterIssued = .value(issuedMs + 1) })
+              == ["millisecondsAfterIssued 记的是 \(ms(issuedMs + 1)) ms，按控制包记录重算是 \(ms(issuedMs)) ms"],
+          "发出之后的毫秒数被改：对不上")
+    check(readings(claim { $0.firstDisabledPacket = .value(roomBenchCommandFirst); $0.millisecondsAfterHandled = .value(handledMs); $0.millisecondsAfterIssued = .value(issuedMs + 1); $0.windowEnd = .value(roomBenchCommandWindowEnd) },
+                   roomBenchHandledMoment(limit: nil, issued: nil, after: nil)).isEmpty,
+          "首版格式的读数：没有发出时刻，发出之后的毫秒数核对不了，不比；其余对得上")
+}
+
 /// 联测驱动证据分析的全部回归。
 func runRoomBenchEvidenceTests() {
     runTest("roomBenchEvidenceEdges", roomBenchEvidenceEdgesTests)
@@ -1566,6 +1804,7 @@ func runRoomBenchEvidenceTests() {
     runTest("roomBenchCountdownWindow", roomBenchCountdownWindowTests)
     runTest("roomBenchRegistryAudit", roomBenchRegistryAuditTests)
     runTest("roomBenchLatencyStart", roomBenchLatencyStartTests)
+    runTest("roomBenchLatencyConsistency", roomBenchLatencyConsistencyTests)
     runTest("roomBenchEvidenceValue", roomBenchEvidenceValueTests)
     runTest("roomBenchEvidenceRounds", roomBenchEvidenceRoundsTests)
     runTest("roomBenchEvidenceLaunches", roomBenchEvidenceLaunchesTests)

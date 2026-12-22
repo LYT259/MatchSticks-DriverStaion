@@ -41,6 +41,13 @@ public enum EvidenceValue {
         return number.doubleValue
     }
 
+    /// 有限的非负数（记下的毫秒数这一类量）。布尔、字符串、负数、无穷大都不认。
+    public static func nonNegativeNumber(_ value: Any?) -> Double? {
+        guard let number = value as? NSNumber, !(value is String), typeCode(number) != "c" else { return nil }
+        guard number.doubleValue.isFinite, number.doubleValue >= 0 else { return nil }
+        return number.doubleValue
+    }
+
     public static func text(_ value: Any?) -> String? { value as? String }
     public static func object(_ value: Any?) -> [String: Any]? { value as? [String: Any] }
     public static func array(_ value: Any?) -> [Any]? { value as? [Any] }
@@ -663,19 +670,64 @@ public enum EvidenceFiles {
         public var issued: UInt64?
         /// 合格上限（毫秒）。没记时为 nil：只重算数值，不下判定。
         public var limitMilliseconds: Double?
-        /// 事件之后不该有的使能包从哪里数起。
-        public var after: LatencyStart.After
+        /// 事件之后不该有的使能包从哪里数起。没记、又没有发出时刻可以推断的，是 nil：口径定不下来，由判定记未验证（#413）。
+        public var after: LatencyStart.After?
+        /// 文件里记下的读数（首个失能包、数起的时刻、毫秒数）。离线重算时拿它与按控制包记录重算的结果对照（#408）；联测时是空的。
+        public var claim: LatencyClaim
 
         public init(name: String, instance: String, at: UInt64, issued: UInt64?, limitMilliseconds: Double?,
-                    after: LatencyStart.After = .firstDisabled) {
+                    after: LatencyStart.After? = .firstDisabled, claim: LatencyClaim = LatencyClaim()) {
             self.name = name
             self.instance = instance
             self.at = at
             self.issued = issued
             self.limitMilliseconds = limitMilliseconds
             self.after = after
+            self.claim = claim
         }
     }
+
+    /// latencies.json 里记下的读数。absent = 这一版格式没记这一项；nothing = 记的是 null；value = 记下的值。
+    public struct LatencyClaim: Equatable, Sendable {
+        public enum Reading<Value: Equatable & Sendable>: Equatable, Sendable {
+            case absent
+            case nothing
+            case value(Value)
+        }
+
+        public var firstDisabledPacket: Reading<UInt64> = .absent
+        public var countFrom: Reading<UInt64> = .absent
+        public var millisecondsAfterHandled: Reading<Double> = .absent
+        public var millisecondsAfterIssued: Reading<Double> = .absent
+        /// 当时的窗口终点。离线重算的窗口可能比它长（更早的驱动取终点取得早）：记下的首个失能包在它之后的，不算对不上。
+        public var windowEnd: Reading<UInt64> = .absent
+        public init() {}
+
+        /// 有没有记下任何一项读数。
+        public var isEmpty: Bool {
+            firstDisabledPacket == .absent && countFrom == .absent && millisecondsAfterHandled == .absent && millisecondsAfterIssued == .absent && windowEnd == .absent
+        }
+    }
+
+    /// 一条停机时延记录判下来的结果。
+    public enum LatencyJudgment: Equatable, Sendable {
+        /// 这一条一段都判不了：记未验证。
+        case unverified(name: String, reason: String)
+        /// 判得了的检查（联测与离线重算共用同一句名称）；判不了的那部分另记一条未验证，没有就是 nil。
+        case checked(name: String, passed: Bool, problems: [String], unverifiedName: String?, unverifiedReason: String?)
+    }
+
+    /// 使能包从哪里数起。目前是占位。
+    public static func latencyCountFrom(after: LatencyStart.After?, at: UInt64, firstDisabled: UInt64?) -> UInt64? { firstDisabled }
+
+    /// 一条停机时延记录怎么判。目前是占位。
+    public static func latencyJudgment(_ moment: LatencyRecord, firstDisabled: UInt64?, evidence: NoEnableCheck.Verdict?,
+                                       windowSeconds: Double) -> LatencyJudgment {
+        .unverified(name: "占位", reason: "占位")
+    }
+
+    /// 记下的读数与重算的对不对得上。目前是占位。
+    public static func latencyReadingProblems(_ claim: LatencyClaim, moment: LatencyRecord, firstDisabled: UInt64?, windowEnd: UInt64) -> [String] { [] }
 
     private static let completeMoment = "moments 的每一条都读得出名称、实例、事件时刻、合格上限与使能包从哪里数起（after，与发出时刻、事件时刻对得上）"
 

@@ -421,10 +421,25 @@ final class BenchRun: @unchecked Sendable {
         var name: String
         var instance: String
         var at: UInt64
-        var issued: UInt64
+        /// 编排器发出命令的时刻。离线重算时更早的 latencies.json 没记，是 nil。
+        var issued: UInt64?
         var limitMilliseconds: Double?
         /// 事件之后不该有的使能包从哪里数起（LatencyStart）。外部计时的事件默认从首个失能包数起；命令类的由登记处写明 .handled。
-        var after: LatencyStart.After = .firstDisabled
+        /// 离线重算时口径定不下来的，是 nil。
+        var after: LatencyStart.After?
+        /// 离线重算时 latencies.json 记下的读数；联测时是空的。
+        var claim = EvidenceFiles.LatencyClaim()
+
+        init(name: String, instance: String, at: UInt64, issued: UInt64?, limitMilliseconds: Double?, after: LatencyStart.After? = .firstDisabled,
+             claim: EvidenceFiles.LatencyClaim = EvidenceFiles.LatencyClaim()) {
+            self.name = name
+            self.instance = instance
+            self.at = at
+            self.issued = issued
+            self.limitMilliseconds = limitMilliseconds
+            self.after = after
+            self.claim = claim
+        }
     }
 
     var latencyMoments: [LatencyMoment] = []
@@ -828,8 +843,8 @@ final class BenchRun: @unchecked Sendable {
         let (moments, momentProblems) = EvidenceFiles.latencies(text: momentsFile.text)
         damaged += momentProblems
         latencyMoments = moments.map {
-            LatencyMoment(name: $0.name, instance: $0.instance, at: $0.at, issued: $0.issued ?? $0.at, limitMilliseconds: $0.limitMilliseconds,
-                          after: $0.after)
+            LatencyMoment(name: $0.name, instance: $0.instance, at: $0.at, issued: $0.issued, limitMilliseconds: $0.limitMilliseconds,
+                          after: $0.after, claim: $0.claim)
         }
 
         if registry.present, cleanupFile.present, !launches.recordsEnds {
@@ -1581,6 +1596,8 @@ final class BenchRun: @unchecked Sendable {
         var latencies: [[String: Any]] = []
         var commandBasis = 0
         for moment in latencyMoments {
+            let issuedAt = moment.issued ?? moment.at
+            let startKind = moment.after ?? .firstDisabled
             // 窗口止于这个实例下一次被武装的时刻（两端都算在内；之后的使能属于下一局）或它的进程结束；都没有就往后看 30 秒。
             // 30 秒的兜底只在没有下一次武装时才用：房主异常退出后成员要等 30 秒才退出房间，下一局在那之后才武装，
             // 兜底抢在前面的话窗口会提前零点一秒收尾，中间那一段没人看
@@ -1593,8 +1610,8 @@ final class BenchRun: @unchecked Sendable {
             let wholeName = "\(moment.name)：\(moment.instance) 的停机时延，以及之后到下一次武装前的零使能包"
             if windowEndUnverifiable(moment.instance, bound: bound.bound, item: "2P-1.12", name: wholeName) {
                 latencies.append(["name": moment.name, "instance": moment.instance, "tEvent": NSNumber(value: moment.at),
-                                  "tIssued": NSNumber(value: moment.issued), "windowEnd": NSNumber(value: until),
-                                  "windowEndBound": bound.bound.name, "endBoundBasis": bound.bound.basisName ?? NSNull(), "after": moment.after.rawValue, "firstDisabledPacket": NSNull(),
+                                  "tIssued": NSNumber(value: issuedAt), "windowEnd": NSNumber(value: until),
+                                  "windowEndBound": bound.bound.name, "endBoundBasis": bound.bound.basisName ?? NSNull(), "after": startKind.rawValue, "firstDisabledPacket": NSNull(),
                                   "unverified": "实例 \(moment.instance) 的进程结束时刻记录不全，窗口终点定不下来"])
                 continue
             }
@@ -1602,26 +1619,26 @@ final class BenchRun: @unchecked Sendable {
             let record = controlRecord(moment.instance, from: moment.at, to: until)
             let after = AfterMoment.compute(moment.at, in: record.packets)
             var entry: [String: Any] = ["name": moment.name, "instance": moment.instance, "tEvent": NSNumber(value: moment.at),
-                                        "tIssued": NSNumber(value: moment.issued), "windowEnd": NSNumber(value: until),
+                                        "tIssued": NSNumber(value: issuedAt), "windowEnd": NSNumber(value: until),
                                         "windowEndBound": bound.bound.name, "endBoundBasis": bound.bound.basisName ?? NSNull(),
                                         "limitMilliseconds": moment.limitMilliseconds.map { NSNumber(value: $0) } ?? NSNull()]
             if let first = after.firstDisabled {
                 let sinceDone = Double(first &- moment.at) / 1_000_000
                 // 命令先发出、实例才有反应：发出时刻晚于首个失能包只可能是证据坏了。记下来，相减时不拿它去减出一个天文数字
-                if moment.issued > first {
+                if issuedAt > first {
                     check("证据完整性", "latencies.json：发出时刻不晚于这个实例的首个失能控制包", false,
-                          "\(moment.name)：\(moment.instance) 的 tIssued \(moment.issued) 晚于首个失能控制包 \(first)")
+                          "\(moment.name)：\(moment.instance) 的 tIssued \(issuedAt) 晚于首个失能控制包 \(first)")
                 }
-                let sinceIssued = moment.issued <= first ? Double(first &- moment.issued) / 1_000_000 : sinceDone
+                let sinceIssued = issuedAt <= first ? Double(first &- issuedAt) / 1_000_000 : sinceDone
                 // 处理完之后、到窗口结束之前不该再有使能包。数使能包之前先看这段记录站不站得住、全不全：
                 // 只数读得出来的使能包，记录是空的或者中途断了也会得到 0 个（#311）
                 // 从哪里数起看事件的种类（LatencyStart）：命令类的从处理完那一刻数起——实例处理命令时同步发出的失能包比 tDone 早一点，
                 // 要是从「事件之后的首个失能包」数起，处理完到下一个控制包之间这最长 20 ms 就没人看；外部计时的事件实例要到失能才知道，从首个失能包数起
-                let counting = LatencyStart.countFrom(after: moment.after, at: moment.at, firstDisabled: first)
+                let counting = LatencyStart.countFrom(after: startKind, at: moment.at, firstDisabled: first)
                 let verdict = NoEnableCheck.verdict(record, from: moment.at, to: until, countFrom: counting)
                 let afterwards = verdict.enabledPackets
                 entry["firstDisabledPacket"] = NSNumber(value: first)
-                entry["after"] = moment.after.rawValue
+                entry["after"] = startKind.rawValue
                 entry["countFrom"] = NSNumber(value: counting ?? first)
                 entry["millisecondsAfterHandled"] = NSNumber(value: sinceDone)
                 entry["millisecondsAfterIssued"] = NSNumber(value: sinceIssued)
