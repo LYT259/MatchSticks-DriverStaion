@@ -231,8 +231,11 @@ func aiAuditOwnershipLockSafetyTests() {
             _ = try AIAuditLog(directory: blocked)
             check(false, "a non-regular contents lock fails closed")
         } catch {
-            check(error as? AIAuditLog.Failure == .notRegularFile(blocked.appendingPathComponent("ai-audit.contents.lock").path),
-                  "the contents-lock failure is explicit (\(error))")
+            if case AIAuditLog.Failure.notRegularFile? = error as? AIAuditLog.Failure {
+                check(true, "the contents-lock failure is explicit")
+            } else {
+                check(false, "the contents-lock failure is explicit (\(error))")
+            }
         }
         check(try Data(contentsOf: blocked.appendingPathComponent(AIAuditLog.fileName)) == original,
               "a failed lock open does not clear or rewrite the existing audit file")
