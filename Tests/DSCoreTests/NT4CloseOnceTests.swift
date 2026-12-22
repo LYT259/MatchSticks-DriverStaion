@@ -526,6 +526,350 @@ func nt4ListenerRestartIsolationTests() {
     nt4NormalRestartRounds()
 }
 
+// MARK: 各启动阶段停止与同端口立即重启（#410）
+
+private final class NT4StartGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var paused = false
+    private var timedOut = false
+    private let target: NT4ListenerStartStage
+    let entered = DispatchSemaphore(value: 0)
+    private let resume = DispatchSemaphore(value: 0)
+
+    init(target: NT4ListenerStartStage) { self.target = target }
+
+    func pauseFirst(_ stage: NT4ListenerStartStage, _ handle: CloseOnce) {
+        lock.lock()
+        guard !paused && stage == target else { lock.unlock(); return }
+        paused = true
+        lock.unlock()
+        entered.signal()
+        if resume.wait(timeout: .now() + .seconds(5)) == .timedOut {
+            lock.lock(); timedOut = true; lock.unlock()
+        }
+    }
+
+    func release() { resume.signal() }
+    var didTimeOut: Bool { lock.lock(); defer { lock.unlock() }; return timedOut }
+}
+
+/// 第一代停在指定阶段，stop 后立刻在同一对象、同一端口起第二代；旧线程必须退出且不影响新监听。
+@discardableResult
+private func nt4StopAtStartStage(_ stage: NT4ListenerStartStage, server: NT4Server, port: UInt16,
+                                 exerciseClient: Bool, label: String) -> Bool {
+    let gate = NT4StartGate(target: stage)
+    var client: Int32 = -1
+    server.listenerStartHookForTest = gate.pauseFirst
+    defer {
+        gate.release()
+        server.stop()
+        _ = nt4RestartWait(3, until: { server.listenerThreadCountForTest == 0 })
+        server.listenerStartHookForTest = nil
+        if client >= 0 { SocketCompat.closeSocket(client) }
+    }
+
+    server.start(loopbackOnly: true)
+    guard gate.entered.wait(timeout: .now() + .seconds(3)) == .success else {
+        check(false, "NT4 #410 \(label)：第一代停在 \(stage) 同步点")
+        return false
+    }
+    server.stop()
+    check(!server.isRunning && server.listeningEndpoint == nil,
+          "NT4 #410 \(label)：\(stage) 阶段停止后状态与公开端点清空")
+    #if !os(Windows)
+    let heldAtReturn = nt4SocketsHolding(port: port)
+    check(heldAtReturn.isEmpty,
+          "NT4 #410 \(label)：\(stage) 阶段 stop() 返回时监听资源已交还（仍占用 \(heldAtReturn)）")
+    #endif
+
+    server.start(loopbackOnly: true)
+    guard let second = nt4StartAndWait(server) else {
+        check(false, "NT4 #410 \(label)：\(stage) 阶段 stop() 后同端口立即重启成功")
+        gate.release()
+        return false
+    }
+    check(second == port && server.isRunning,
+          "NT4 #410 \(label)：第二代使用同一固定端口并保持运行")
+    gate.release()
+    let oldExited = nt4RestartWait(3, until: { server.listenerThreadCountForTest == 1 })
+    check(oldExited, "NT4 #410 \(label)：延迟放行的第一代退出，只剩第二代监听线程")
+    check(server.listeningEndpoint?.port == port && server.isRunning,
+          "NT4 #410 \(label)：旧线程恢复后不清除或替换第二代监听")
+    guard oldExited else { return false }
+
+    if exerciseClient {
+        let topic = "/Dscomm/Issue410/Server"
+        server.publish(name: topic, type: "raw")
+        guard let upgraded = nt4TestUpgradedClient(server, label: "NT4 #410 \(label)：第二代客户端") else { return false }
+        client = upgraded.sock
+        let subscribe = Data("[{\"method\":\"subscribe\",\"params\":{\"topics\":[\"\(topic)\"],\"subuid\":410,\"options\":{\"prefix\":true,\"all\":true}}}]".utf8)
+        nt4TestSendFrame(client, payload: subscribe)
+        let announce = NT4Server.readTestFrame(client)
+        check(announce?.opcode == 0x1, "NT4 #410 \(label)：第二代接受客户端并返回订阅 announce")
+        let expected = Data([4, 1, 0])
+        server.set(name: topic, .raw(expected), timestampMs: 410)
+        let value = NT4Server.readTestFrame(client)
+        let records = value.flatMap { try? MsgPack.unpackAll($0.payload) } as? [[Any]]
+        check(value?.opcode == 0x2 && records?.first?.count == 4 && records?.first?[3] as? Data == expected,
+              "NT4 #410 \(label)：第二代向已订阅客户端发送正确 NT4 值")
+    }
+
+    server.stop()
+    if client >= 0 { SocketCompat.closeSocket(client); client = -1 }
+    let drained = nt4RestartWait(3, until: { server.listenerThreadCountForTest == 0 && server.writerThreadCountForTest == 0 })
+    check(drained, "NT4 #410 \(label)：最终停止后监听与写线程全部退出")
+    check(!gate.didTimeOut, "NT4 #410 \(label)：同步点正常放行，stop() 不等待被暂停的旧启动线程")
+    return drained && !gate.didTimeOut
+}
+
+func nt4StopAfterAddressBeforeRegistrationTests() {
+    guard let port = nt4UnusedLoopbackPort() else {
+        check(false, "NT4 #410：夹具取得隔离回环端口")
+        return
+    }
+    let server = NT4Server(port: port)
+    #if !os(Windows)
+    var ledger = NT4FixtureSocketLedger()
+    ledger.track(port: port)
+    #endif
+    nt4StopAtStartStage(.addressRead, server: server, port: port, exerciseClient: true, label: "登记前")
+    #if !os(Windows)
+    let verdict = ledger.settle(limit: 3)
+    check(verdict.isClean, "NT4 #410：两代监听及客户端描述符全部释放（\(verdict.problem ?? "无遗留")）")
+    #endif
+}
+
+func nt4StartStopStageStressTests() {
+    guard let port = nt4UnusedLoopbackPort() else {
+        check(false, "NT4 #410 压力：夹具取得隔离回环端口")
+        return
+    }
+    let stages: [NT4ListenerStartStage] = [.socketCreated, .bound, .listened, .addressRead, .registered]
+    let rounds = 50
+    let server = NT4Server(port: port)
+    var completed = 0
+    let began = Date()
+    #if !os(Windows)
+    var ledger = NT4FixtureSocketLedger()
+    ledger.track(port: port)
+    #endif
+    defer { server.stop() }
+    for round in 0..<rounds {
+        let stage = stages[round % stages.count]
+        guard nt4StopAtStartStage(stage, server: server, port: port,
+                                  exerciseClient: false, label: "压力第 \(round + 1) 轮") else { break }
+        completed += 1
+    }
+    check(completed == rounds, "NT4 #410 压力：五阶段交错完成 \(completed)/\(rounds) 轮")
+    check(server.listenerThreadCountForTest == 0 && server.writerThreadCountForTest == 0 && !server.isRunning,
+          "NT4 #410 压力：最终没有监听/写线程或运行状态残留")
+    #if !os(Windows)
+    let verdict = ledger.settle(limit: 3)
+    check(verdict.isClean, "NT4 #410 压力：端口与描述符无泄漏（\(verdict.problem ?? "无遗留")）")
+    #endif
+    print("  #410 启动交错压力：\(completed)/\(rounds) 轮（\(completed * 2) 次 start、\(completed * 2) 次 stop），"
+        + "耗时 \(String(format: "%.2f", Date().timeIntervalSince(began)))s，最终监听线程 \(server.listenerThreadCountForTest)，写线程 \(server.writerThreadCountForTest)")
+}
+
+func nt4StopInsideListenerCallbackTests() {
+    let server = NT4Server(port: 0)
+    let stopped = DispatchSemaphore(value: 0)
+    server.onLog = { line in
+        if line.hasPrefix("NT4 server ") {
+            server.stop()
+            stopped.signal()
+        }
+    }
+    server.start(loopbackOnly: true)
+    guard stopped.wait(timeout: .now() + .seconds(3)) == .success else {
+        check(false, "NT4 #410：监听回调内 stop() 正常返回")
+        server.stop()
+        return
+    }
+    check(!server.isRunning && server.listeningEndpoint == nil,
+          "NT4 #410：监听回调内 stop() 不重入死锁并清空状态")
+    check(nt4RestartWait(3, until: { server.listenerThreadCountForTest == 0 }),
+          "NT4 #410：回调内停止后监听线程退出")
+    server.onLog = nil
+    server.start(loopbackOnly: true)
+    check(nt4StartAndWait(server) != nil, "NT4 #410：回调内停止后同一对象可再次启动")
+    server.stop()
+}
+
+// MARK: 启动失败后的回收与同对象恢复
+
+private final class NT4StartFailureProbe: @unchecked Sendable {
+    let failed = DispatchSemaphore(value: 0)
+    func log(_ line: String) {
+        if line.contains("NT4") && (line.contains("失败") || line.contains("failed")) { failed.signal() }
+    }
+}
+
+private func nt4RestartAfterFailure(_ server: NT4Server, port: UInt16?, label: String) {
+    check(!server.isRunning && server.listeningEndpoint == nil && server.connectionCount == 0,
+          "NT4 #410 \(label)：失败后运行状态、端点与连接表清空")
+    let exited = nt4RestartWait(3, until: { server.listenerThreadCountForTest == 0 })
+    check(exited, "NT4 #410 \(label)：失败路径的启动线程退出")
+    if let port {
+        #if !os(Windows)
+        check(nt4SocketsHolding(port: port).isEmpty,
+              "NT4 #410 \(label)：失败路径归还固定回环端口")
+        #endif
+    }
+    guard exited else { return }
+    server.listenerStartHookForTest = nil
+    server.onLog = nil
+    server.start(loopbackOnly: true)
+    let restarted = nt4StartAndWait(server)
+    check(restarted != nil && (port == nil || restarted == port),
+          "NT4 #410 \(label)：失败后同一对象立即恢复监听")
+    server.stop()
+    check(nt4RestartWait(3, until: { server.listenerThreadCountForTest == 0 }),
+          "NT4 #410 \(label)：恢复后的监听再次停止并退出")
+}
+
+func nt4StartFailureRecoveryTests() {
+    #if !os(Windows)
+    // 真 EMFILE：创建 listener socket 就失败，不进入 bind；恢复描述符额度后同一对象能启动。
+    do {
+        let server = NT4Server(port: 0)
+        let probe = NT4StartFailureProbe()
+        server.onLog = probe.log
+        guard let restore = nt4SqueezeDescriptors() else {
+            check(false, "NT4 #410 socket 创建失败：夹具耗尽本进程描述符")
+            return
+        }
+        var restored = false
+        defer { if !restored { restore() } }
+        server.start(loopbackOnly: true)
+        let reported = probe.failed.wait(timeout: .now() + .seconds(3)) == .success
+        restore()
+        restored = true
+        check(reported, "NT4 #410 socket 创建失败：报告真实 EMFILE 路径")
+        if reported { nt4RestartAfterFailure(server, port: nil, label: "socket 创建失败") } else { server.stop() }
+    }
+    #endif
+
+    guard let port = nt4UnusedLoopbackPort() else {
+        check(false, "NT4 #410 启动失败：夹具取得隔离回环端口")
+        return
+    }
+
+    // 真地址冲突：bind 失败；外部 blocker 移除后，同一对象在同一端口恢复。
+    do {
+        let blocker = SocketCompat.tcpSocket()
+        var address = SocketCompat.loopbackAddress(port: port)
+        let occupied = blocker >= 0 && SocketCompat.bindSocket(blocker, &address) == 0
+            && SocketCompat.listenSocket(blocker, backlog: 1) == 0
+        check(occupied, "NT4 #410 bind 失败：回环 blocker 占住固定端口")
+        guard occupied else {
+            if blocker >= 0 { SocketCompat.closeSocket(blocker) }
+            return
+        }
+        let server = NT4Server(port: port)
+        let probe = NT4StartFailureProbe()
+        server.onLog = probe.log
+        server.start(loopbackOnly: true)
+        let reported = probe.failed.wait(timeout: .now() + .seconds(3)) == .success
+        SocketCompat.closeSocket(blocker)
+        check(reported, "NT4 #410 bind 失败：报告真实地址冲突")
+        if reported { nt4RestartAfterFailure(server, port: port, label: "bind 失败") } else { server.stop() }
+    }
+
+    // 在下一步系统调用之前关闭当前 CloseOnce，稳定走 listen、地址读取、非阻塞设置的失败分支。
+    // 句柄已经真正 close，失败路径只收敛本次状态；随后同一对象在同一固定端口恢复。
+    for stage in [NT4ListenerStartStage.bound, .listened, .registered] {
+        let server = NT4Server(port: port)
+        let probe = NT4StartFailureProbe()
+        server.onLog = probe.log
+        server.listenerStartHookForTest = { current, handle in
+            if current == stage { handle.close() }
+        }
+        server.start(loopbackOnly: true)
+        let reported = probe.failed.wait(timeout: .now() + .seconds(3)) == .success
+        check(reported, "NT4 #410 \(stage) 后失败：进入对应清理分支")
+        if reported {
+            nt4RestartAfterFailure(server, port: port, label: "\(stage) 后失败")
+        } else {
+            server.stop()
+        }
+    }
+}
+
+// MARK: 启动失败回调内立即重启
+
+private final class NT4AddressFailureCallbackState: @unchecked Sendable {
+    private enum Phase { case firstFailure, secondOutcome, finished }
+    private let lock = NSLock()
+    private var phase = Phase.firstFailure
+    private var secondListening = false
+    private var secondLog = ""
+    private var timedOut = false
+    let secondOutcome = DispatchSemaphore(value: 0)
+    let firstCallbackReturned = DispatchSemaphore(value: 0)
+
+    func log(_ line: String, server: NT4Server) {
+        let failed = line.contains("NT4") && (line.contains("失败") || line.contains("failed"))
+        let listening = line.hasPrefix("NT4 server ")
+        lock.lock()
+        if phase == .firstFailure && failed {
+            phase = .secondOutcome
+            lock.unlock()
+            server.failListenerAddressReadForTest = false
+            server.start(loopbackOnly: true)
+            if secondOutcome.wait(timeout: .now() + .seconds(5)) == .timedOut {
+                lock.lock(); timedOut = true; lock.unlock()
+            }
+            firstCallbackReturned.signal()
+            return
+        }
+        if phase == .secondOutcome && (failed || listening) {
+            phase = .finished
+            secondListening = listening
+            secondLog = line
+            lock.unlock()
+            secondOutcome.signal()
+            return
+        }
+        lock.unlock()
+    }
+
+    var snapshot: (secondListening: Bool, secondLog: String, timedOut: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        return (secondListening, secondLog, timedOut)
+    }
+}
+
+func nt4RestartInsideAddressFailureCallbackTests() {
+    guard let port = nt4UnusedLoopbackPort() else {
+        check(false, "NT4 地址读取失败回调：夹具取得隔离回环端口")
+        return
+    }
+    let server = NT4Server(port: port)
+    let state = NT4AddressFailureCallbackState()
+    server.failListenerAddressReadForTest = true
+    server.onLog = { state.log($0, server: server) }
+    defer {
+        server.failListenerAddressReadForTest = false
+        server.onLog = nil
+        server.stop()
+    }
+    server.start(loopbackOnly: true)
+    guard state.firstCallbackReturned.wait(timeout: .now() + .seconds(6)) == .success else {
+        check(false, "NT4 地址读取失败回调：第一代回调内启动第二代并得到明确结果")
+        return
+    }
+    let outcome = state.snapshot
+    check(outcome.secondListening,
+          "NT4 地址读取失败回调：旧 listener 归还后，回调内同端口立即重启成功（第二代日志 \(outcome.secondLog)）")
+    check(!outcome.timedOut, "NT4 地址读取失败回调：两次回调没有相互等待或死锁")
+    check(server.listeningEndpoint?.port == port && server.isRunning,
+          "NT4 地址读取失败回调：第二代监听在第一代回调返回后保持有效")
+    server.stop()
+    check(nt4RestartWait(3, until: { server.listenerThreadCountForTest == 0 }),
+          "NT4 地址读取失败回调：最终停止后监听线程全部退出")
+}
+
 // MARK: CloseOnce：开始关闭、认领 close、实际交还
 //
 // 三个阶段分得清（#288）：
