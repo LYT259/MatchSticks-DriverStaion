@@ -1407,7 +1407,7 @@ final class DSModel {
                     break
                 case .modeMismatch:
                     syncStateFromAIHost()
-                    log("拒绝使能：控制模式已切换为 \(mode.displayName)，请确认后重新使能")
+                    log(AIControlStrings.operatorEnableDenialText(.modeMismatch, mode: mode))
                     return
                 case .controlOccupied:
                     if aiEngaged {
@@ -1416,12 +1416,12 @@ final class DSModel {
                         log(tr("拒绝使能：%@", tr("AI 控制或待审批进行中，请先暂停或切断 AI 后再手动使能。")))
                     } else {
                         syncStateFromAIHost()
-                        log("拒绝使能：控制状态正在变化，请重新确认")
+                        log(AIControlStrings.operatorEnableDenialText(.controlOccupied, mode: mode))
                     }
                     return
                 case .safetyStopped:
                     syncStateFromAIHost()
-                    log("拒绝使能：安全状态已变化，请重新确认")
+                    log(AIControlStrings.operatorEnableDenialText(.safetyStopped, mode: mode))
                     return
                 }
             }
@@ -2785,6 +2785,34 @@ final class DSModel {
             return .failure(.init(message: tr("尚未生成审计日志，暂无可导出内容。")))
         } catch {
             return .failure(.init(message: tr("导出审计日志失败：%@", error.localizedDescription)))
+        }
+    }
+
+    /// 锚定当前展示的审计页面执行导出，并在交付文件前逐条核对数量、顺序与行身份（#348）。
+    func exportDisplayedAIAuditPage(_ page: AIAuditPageResult? = nil) -> Result<AIAuditExportPayload, AIUserMessageError> {
+        let displayed = page ?? aiAuditPage
+        let request: AIAuditPageExport.Request
+        switch AIAuditPageExport.plan(for: displayed) {
+        case .success(let planned):
+            request = planned
+        case .failure(let error):
+            return .failure(error)
+        }
+        switch exportAIAuditPageJSONL(before: request.before, limit: request.limit) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let exported):
+            switch AIAuditPageExport.verify(jsonl: exported.jsonl, matches: displayed.records) {
+            case .success:
+                return .success(AIAuditExportPayload(
+                    jsonl: exported.jsonl,
+                    recordCount: displayed.records.count,
+                    nextBefore: exported.nextBefore,
+                    request: request
+                ))
+            case .failure(let error):
+                return .failure(error)
+            }
         }
     }
 

@@ -139,9 +139,21 @@ const en: Record<string, string> = {
   "仅供练习与测试使用，第三方 Driver Station 不用于正式比赛。": "Practice and testing only; third-party driver stations are not for official competitions.",
 };
 
+const contextualEn: Record<string, Record<string, string>> = Object.create(null);
+
 /** Pages add their own English strings at module load (keeps page work out of this shared table). */
 export function registerTranslations(table: Record<string, string>): void {
   for (const [key, value] of Object.entries(table)) if (!(key in en)) en[key] = value;
+}
+
+/**
+ * Registers context-scoped English overrides for Chinese source strings whose English
+ * wording differs by UI role (for example, 拒绝 -> Reject vs Denied, 未连接 -> Disconnected vs Not Connected),
+ * avoiding internal disambiguation suffixes in the Chinese UI.
+ */
+export function registerContextualTranslations(context: string, table: Record<string, string>): void {
+  const bucket = contextualEn[context] ?? (contextualEn[context] = Object.create(null));
+  for (const [key, value] of Object.entries(table)) if (!(key in bucket)) bucket[key] = value;
 }
 
 let forcedChinese: boolean | null = null;
@@ -160,9 +172,13 @@ export function hasCJK(text: string): boolean {
   return /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]/.test(text);
 }
 
-export function t(source: string): string {
+export function t(source: string, context?: string): string {
   const chinese = forcedChinese ?? systemChinese;
   if (chinese) return source;
+  if (context) {
+    const scoped = contextualEn[context]?.[source];
+    if (scoped !== undefined) return scoped;
+  }
   return en[source] ?? source;
 }
 

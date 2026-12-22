@@ -212,6 +212,7 @@ async function loadAIHarness() {
   const invokeCalls = [];
   let invokeHandler = () => Promise.resolve({ ok: true, data: makeSnapshot() });
   let recordedElements = new Map();
+  let recordedAuditRows = [];
   let activeHookState = null;
 
   const hooks = {
@@ -275,9 +276,12 @@ async function loadAIHarness() {
     },
   };
 
-  function recordNode(type, props) {
+  function recordNode(type, props, key) {
     if (props && typeof props["data-testid"] === "string") {
-      recordedElements.set(props["data-testid"], { type, props });
+      recordedElements.set(props["data-testid"], { type, props, key });
+      if (type === "tr" && props["data-testid"].startsWith("ai-audit-row-")) {
+        recordedAuditRows.push({ testId: props["data-testid"], key, seq: props["data-audit-seq"] });
+      }
     }
   }
 
@@ -287,11 +291,11 @@ async function loadAIHarness() {
     jsxRuntime: {
       Fragment: reactJsxRuntime.Fragment,
       jsx(type, props, key) {
-        recordNode(type, props);
+        recordNode(type, props, key);
         return reactJsxRuntime.jsx(type, props, key);
       },
       jsxs(type, props, key) {
-        recordNode(type, props);
+        recordNode(type, props, key);
         return reactJsxRuntime.jsxs(type, props, key);
       },
     },
@@ -384,8 +388,9 @@ async function loadAIHarness() {
   function render(Component, props, lang = "zh") {
     mod.forceLanguage(lang);
     recordedElements = new Map();
+    recordedAuditRows = [];
     const html = reactDomServer.renderToStaticMarkup(react.createElement(Component, props));
-    return { html, byTestId: recordedElements };
+    return { html, byTestId: recordedElements, auditRows: [...recordedAuditRows] };
   }
 
   function mount(Component, initialProps, lang = "zh") {
@@ -393,6 +398,7 @@ async function loadAIHarness() {
     let currentProps = initialProps;
     let lastHtml = "";
     let lastByTestId = new Map();
+    let lastAuditRows = [];
 
     function flush() {
       mod.forceLanguage(lang);
@@ -401,6 +407,7 @@ async function loadAIHarness() {
         state.dirty = false;
         state.pendingEffects = [];
         recordedElements = new Map();
+        recordedAuditRows = [];
         activeHookState = state;
         let tree;
         try {
@@ -410,12 +417,13 @@ async function loadAIHarness() {
         }
         lastHtml = reactDomServer.renderToStaticMarkup(tree);
         lastByTestId = recordedElements;
+        lastAuditRows = [...recordedAuditRows];
         const effects = state.pendingEffects;
         state.pendingEffects = [];
         for (const fn of effects) fn();
         if (!state.dirty) break;
       }
-      return { html: lastHtml, byTestId: lastByTestId };
+      return { html: lastHtml, byTestId: lastByTestId, auditRows: lastAuditRows };
     }
 
     flush();
@@ -423,6 +431,7 @@ async function loadAIHarness() {
     return {
       get html() { return lastHtml; },
       get byTestId() { return lastByTestId; },
+      get auditRows() { return lastAuditRows; },
       rerender(nextProps = currentProps) {
         currentProps = nextProps;
         return flush();
@@ -434,7 +443,7 @@ async function loadAIHarness() {
           await Promise.resolve();
           flush();
         }
-        return { html: lastHtml, byTestId: lastByTestId };
+        return { html: lastHtml, byTestId: lastByTestId, auditRows: lastAuditRows };
       },
       unmount() {
         for (const h of state.hooks) {
@@ -484,6 +493,7 @@ test("静态守卫：ai.ts 与 ai.rs 的全部 12 条固定命令及参数键逐
   ]) {
     assert.doesNotMatch(src, /dangerouslySetInnerHTML|innerHTML|\beval\s*\(|new Function/, `${name} 不得使用危险 HTML/eval`);
     assert.doesNotMatch(src, /ds_core_ai_call|estop_reset|policy_set/, `${name} 不得包含通用透传或禁止方法`);
+    assert.doesNotMatch(src, /拒绝（审计）|未连接（错误）/, `${name} 不得把内部消歧后缀写进中文源文案`);
   }
 
   // 校验 AIControlPage / StatusBar / Sidebar 中所有 Symbol 均在 symbols.json 清单内
@@ -903,7 +913,13 @@ if (HAS_NODE_MODULES) {
           };
         }
         if (cmd === "ai_audit_export") {
-          return { ok: true, data: { jsonl: '{"seq":100,"action":"enable"}\n', nextBefore: 100 } };
+          return {
+            ok: true,
+            data: {
+              jsonl: `${JSON.stringify({ seq: 100, time: 1797240001, session: "s-1", action: "enable", params: { duration: 5 }, decision: "denied", errorCode: "DENIED_BY_POLICY", reason: "simulation_only" })}\n`,
+              nextBefore: 100,
+            },
+          };
         }
         if (cmd === "ai_cli_health") {
           return { ok: true, data: makeCLIHealth({ installed: false, onPath: false, shadowed: true, healthy: false }) };
@@ -1078,7 +1094,7 @@ if (HAS_NODE_MODULES) {
       // 全量参考夹具状态在英文模式下零中文泄漏
       mod.forceLanguage("en");
       const enDerived = mod.derive(status);
-      for (const aiState of ["off", "listening", "controlling", "approval", "physical", "stale", "error", "stopping", "cutoffError"]) {
+      for (const aiState of ["off", "listening", "controlling", "approval", "physical", "stale", "error", "stopping", "cutoffError", "auditExport", "auditExportError", "notConnectedError"]) {
         const ref = mod.referenceAIFixture(aiState);
         const enPage = render(mod.AIControlPage, {
           status,
@@ -1568,14 +1584,14 @@ if (HAS_NODE_MODULES) {
       const page = mount(mod.AIControlPage, { status, derived: mod.derive(status), hostOverride: host }, "zh");
       await page.act(async () => undefined);
 
-      // 场景 A：第 1 页加载 [100, 99, 98, 97] 后新增 101，点击导出必须锚定 before=101, limit=4，导出精确 4 条（不含 101）
+      // 场景 A：第 1 页加载 [100, 99, 98, 97]（请求页长 50）后新增 101，点击导出必须锚定 before=101 并保留原始请求页长 limit=50，导出精确 4 条（不含 101）
       assert.ok(page.html.includes("#100") && page.html.includes("#97"));
       allRecords = [rec(101, "new_after_load"), ...allRecords];
       await page.act(async () => {
         await page.byTestId.get("ai-audit-export").props.onClick();
       });
       const exportCall1 = invokeCalls.filter((c) => c.command === "ai_audit_export").at(-1);
-      assert.deepEqual(exportCall1.args, { before: 101, limit: 4 }, "第 1 页导出必须以当前首条 seq+1 与条数锚定，不受新记录影响");
+      assert.deepEqual(exportCall1.args, { before: 101, limit: 50 }, "第 1 页导出必须以当前首条 seq+1 锚定并保留原始请求页长，不受新记录影响");
       assert.ok(page.byTestId.has("ai-audit-export-result"));
       assert.ok(page.html.includes("已导出 4 行 JSONL"));
 
@@ -2339,6 +2355,471 @@ if (HAS_NODE_MODULES) {
       assert.equal(latestHost.actionError, null);
       assert.equal(latestHost.snapshot?.pending.length, 0);
       mounted.unmount();
+    });
+
+    await t.test("14. #404 旧日志重复序号补齐导出、请求页长契约、行唯一 React key 与真实变更拦截", async () => {
+      // 镜像 Sources/DSCore/AIAuditLog.swift desktopPage + Sources/DSCoreFFI/AIHostBridge.swift 默认 limit=50 契约
+      function dscoreDesktopPage(appendOrderRecords, args, exportMode) {
+        const before = args?.before;
+        const limit = args?.limit ?? 50;
+        if (
+          !Number.isInteger(limit) || limit < 1 || limit > 100 ||
+          (before !== undefined && (!Number.isInteger(before) || before <= 0))
+        ) {
+          return { ok: false, error: { code: "INVALID_ARGUMENT", reason: "invalid_page" } };
+        }
+        const ordered = appendOrderRecords
+          .map((record, offset) => ({ record, offset }))
+          .sort((a, b) => (a.record.seq !== b.record.seq ? b.record.seq - a.record.seq : b.offset - a.offset))
+          .map((item) => item.record);
+        const page = [];
+        let hasMore = false;
+        for (const record of ordered) {
+          if (before !== undefined && !(record.seq < before)) continue;
+          if (page.length >= limit && record.seq !== page[page.length - 1].seq) {
+            hasMore = true;
+            break;
+          }
+          page.push(record);
+        }
+        const nextBefore = hasMore ? page[limit - 1].seq : null;
+        if (exportMode) {
+          return {
+            ok: true,
+            data: {
+              jsonl: page.map((r) => `${JSON.stringify(r)}\n`).join(""),
+              nextBefore,
+            },
+          };
+        }
+        return { ok: true, data: { records: page, nextBefore } };
+      }
+
+      function makeSeed(numbers, tag, baseTime) {
+        return numbers.map((seq, off) => ({
+          seq,
+          time: baseTime + off,
+          session: "s",
+          action: `${tag}-${off}`,
+          params: null,
+          decision: "event",
+        }));
+      }
+
+      // 14a: aiClient 参数校验 fail-closed（超过 100、非正数、非整数绝不静默丢弃回退 50）
+      invokeCalls.length = 0;
+      setInvokeHandler(async () => ({ ok: true, data: { jsonl: "", nextBefore: null } }));
+      for (const [before, limit] of [
+        [102, 101],
+        [102, 0],
+        [102, -5],
+        [102, 50.5],
+        [0, 50],
+        [-1, 50],
+        [1.2, 50],
+      ]) {
+        const pageBad = await mod.aiClient.auditPage(before, limit);
+        assert.equal(pageBad.ok, false, `auditPage(${before}, ${limit}) 应 fail-closed`);
+        assert.equal(pageBad.error.code, "INVALID_ARGUMENT");
+        assert.equal(pageBad.error.reason, "invalid_page");
+
+        const exportBad = await mod.aiClient.auditExport(before, limit);
+        assert.equal(exportBad.ok, false, `auditExport(${before}, ${limit}) 应 fail-closed`);
+        assert.equal(exportBad.error.code, "INVALID_ARGUMENT");
+        assert.equal(exportBad.error.reason, "invalid_page");
+      }
+      assert.equal(invokeCalls.length, 0, "非法分页参数不得发往宿主以免静默回退默认值");
+
+      // 14b: 独立验收复现数据——旧日志（备份 1..100 + 当前 101, 1..90）与新连续日志（备份 1..100 + 当前 101..191）
+      const legacyAppendOrder = [
+        ...makeSeed(Array.from({ length: 100 }, (_, i) => i + 1), "backup", 3000),
+        ...makeSeed([101, ...Array.from({ length: 90 }, (_, i) => i + 1)], "live", 3100),
+      ];
+      const continuousAppendOrder = [
+        ...makeSeed(Array.from({ length: 100 }, (_, i) => i + 1), "backup", 3000),
+        ...makeSeed(Array.from({ length: 91 }, (_, i) => i + 101), "live", 3100),
+      ];
+
+      const status = makeStatus();
+      const host = {
+        snapshot: makeSnapshot(), loading: false, stale: false, staleSeconds: 0, lastUpdatedAt: Date.now(),
+        loadError: null, actionError: null, busy: false,
+        refresh: async () => undefined, applySnapshotResult: () => true,
+        runSnapshotAction: async (action) => action(), clearActionError: () => undefined,
+      };
+
+      for (const dataset of [
+        { name: "legacy", records: legacyAppendOrder, cursor: 102, extra: 1 },
+        { name: "new-log", records: continuousAppendOrder, cursor: 192, extra: 0 },
+      ]) {
+        let activeRecords = [...dataset.records];
+        let lastExportPayload = null;
+        invokeCalls.length = 0;
+        setInvokeHandler(async (cmd, args) => {
+          if (cmd === "ai_cli_health") return { ok: true, data: makeCLIHealth() };
+          if (cmd === "ai_audit_page") return dscoreDesktopPage(activeRecords, args, false);
+          if (cmd === "ai_audit_export") {
+            const res = dscoreDesktopPage(activeRecords, args, true);
+            lastExportPayload = res.ok ? res.data.jsonl : null;
+            return res;
+          }
+          throw new Error(`unexpected cmd: ${cmd}`);
+        });
+
+        const page = mount(mod.AIControlPage, { status, derived: mod.derive(status), hostOverride: host }, "zh");
+        await page.act(async () => undefined);
+
+        for (const size of [20, 50, 100]) {
+          await page.act(() => {
+            page.byTestId.get("ai-audit-limit").props.onChange({ target: { value: String(size) } });
+          });
+          await page.act(async () => undefined);
+
+          const expectedRows = size + dataset.extra;
+          assert.equal(page.auditRows.length, expectedRows, `${dataset.name} limit=${size} 应展示 ${expectedRows} 行`);
+          assert.equal(
+            new Set(page.auditRows.map((r) => String(r.key))).size,
+            expectedRows,
+            `${dataset.name} limit=${size} 每行必须有唯一 React key`,
+          );
+          assert.equal(
+            new Set(page.auditRows.map((r) => r.testId)).size,
+            expectedRows,
+            `${dataset.name} limit=${size} 每行必须有唯一 data-testid`,
+          );
+          assert.ok(page.html.includes(`第 1 页 · 本页 ${expectedRows} 条`));
+
+          lastExportPayload = null;
+          await page.act(() => page.byTestId.get("ai-audit-export").props.onClick());
+          await page.act(async () => undefined);
+
+          const lastExportCall = invokeCalls.filter((c) => c.command === "ai_audit_export").at(-1);
+          assert.deepEqual(
+            lastExportCall.args,
+            { before: dataset.cursor, limit: size },
+            `${dataset.name} limit=${size} 导出必须传原始请求页长 limit=${size} 与首页锚定 before=${dataset.cursor}`,
+          );
+          assert.equal(page.byTestId.has("ai-audit-export-error"), false, `${dataset.name} limit=${size} 不应误报内容冲突`);
+          assert.ok(page.byTestId.has("ai-audit-export-result"), `${dataset.name} limit=${size} 应成功导出`);
+          assert.ok(page.html.includes(`已导出 ${expectedRows} 行 JSONL`));
+          const exportedLines = lastExportPayload.trim().split("\n");
+          assert.equal(exportedLines.length, expectedRows, `${dataset.name} limit=${size} 导出 JSONL 行数应与展示一致`);
+        }
+
+        // 14c: 仅针对 legacy 数据进一步验证：后续页/末页逐页导出总计 191 条、日志新增时首页锚定、刷新与上一页
+        if (dataset.name === "legacy") {
+          // 当前在 limit=100 第 1 页（101 条）：先追加 seq=102/103 新记录，不刷新直接导出仍精准导出原 101 条
+          activeRecords = [
+            ...activeRecords,
+            { seq: 102, time: 3300, session: "s", action: "new-102", params: null, decision: "allowed" },
+            { seq: 103, time: 3301, session: "s", action: "new-103", params: null, decision: "allowed" },
+          ];
+          await page.act(() => page.byTestId.get("ai-audit-export").props.onClick());
+          await page.act(async () => undefined);
+          assert.equal(page.byTestId.has("ai-audit-export-error"), false, "新增记录后导出原第 1 页仍应匹配");
+          assert.ok(page.html.includes("已导出 101 行 JSONL"));
+          assert.equal(lastExportPayload.includes('"seq":102'), false, "第 1 页锚定导出不得混入后续新增记录 #102");
+
+          // 翻到第 2 页（末页，before=46，展示 90 条），直接导出应发送 before=46, limit=100 并导出 90 条
+          await page.act(() => page.byTestId.get("ai-audit-next").props.onClick());
+          await page.act(async () => undefined);
+          assert.equal(page.auditRows.length, 90);
+          assert.equal(new Set(page.auditRows.map((r) => String(r.key))).size, 90);
+          assert.equal(page.byTestId.get("ai-audit-next")?.props.disabled, true);
+          await page.act(() => page.byTestId.get("ai-audit-export").props.onClick());
+          await page.act(async () => undefined);
+          const page2ExportCall = invokeCalls.filter((c) => c.command === "ai_audit_export").at(-1);
+          assert.deepEqual(page2ExportCall.args, { before: 46, limit: 100 });
+          assert.ok(page.html.includes("已导出 90 行 JSONL"));
+
+          // 返回上一页 + 刷新：回到第 1 页看到 #103，导出锚定 before=104, limit=100
+          await page.act(() => page.byTestId.get("ai-audit-prev").props.onClick());
+          await page.act(async () => undefined);
+          await page.act(() => page.byTestId.get("ai-audit-refresh").props.onClick());
+          await page.act(async () => undefined);
+          assert.equal(page.auditRows[0].seq, 103);
+          const refreshedRowCount = page.auditRows.length;
+          await page.act(() => page.byTestId.get("ai-audit-export").props.onClick());
+          await page.act(async () => undefined);
+          const refreshExportCall = invokeCalls.filter((c) => c.command === "ai_audit_export").at(-1);
+          assert.deepEqual(refreshExportCall.args, { before: 104, limit: 100 });
+          assert.ok(page.html.includes(`已导出 ${refreshedRowCount} 行 JSONL`));
+
+          // 14d: 完整逐页走完 limit=50（51 + 50 + 50 + 40 = 191 条），每页均可导出且并集无漏无重
+          activeRecords = [...dataset.records];
+          await page.act(() => {
+            page.byTestId.get("ai-audit-limit").props.onChange({ target: { value: "50" } });
+          });
+          await page.act(async () => undefined);
+          const pageCounts = [];
+          const exportedAllActions = [];
+          for (let guard = 0; guard < 10; guard += 1) {
+            pageCounts.push(page.auditRows.length);
+            await page.act(() => page.byTestId.get("ai-audit-export").props.onClick());
+            await page.act(async () => undefined);
+            assert.equal(page.byTestId.has("ai-audit-export-error"), false);
+            for (const line of lastExportPayload.trim().split("\n")) {
+              exportedAllActions.push(JSON.parse(line).action);
+            }
+            if (page.byTestId.get("ai-audit-next")?.props.disabled) break;
+            await page.act(() => page.byTestId.get("ai-audit-next").props.onClick());
+            await page.act(async () => undefined);
+          }
+          assert.deepEqual(pageCounts, [51, 50, 50, 40]);
+          assert.equal(exportedAllActions.length, 191);
+          assert.equal(new Set(exportedAllActions).size, 191, "逐页导出 191 条旧日志应与全量无遗漏、无重复");
+        }
+
+        page.unmount();
+      }
+
+      // 14e: 边界场景——3 条同号记录在页尾（limit=100 返回 103 条）、末页同号补齐（>limit 且 nextBefore=null）、
+      // 完全同内容重复行 React key 唯一性、空页导出不发 RPC、真实内容变化严格拦截
+      const tripleTailRecords = [
+        ...makeSeed(Array.from({ length: 99 }, (_, i) => i + 2), "main", 4000),
+        { seq: 1, time: 3901, session: "s", action: "same-1", params: { k: 1 }, decision: "event" },
+        { seq: 1, time: 3901, session: "s", action: "same-1", params: { k: 1 }, decision: "event" },
+        { seq: 1, time: 3902, session: "s", action: "same-2", params: { k: 2 }, decision: "event" },
+        { seq: 1, time: 3903, session: "s", action: "same-3", params: { k: 3 }, decision: "event" },
+      ];
+      let mode = "triple";
+      let exportMutator = null;
+      invokeCalls.length = 0;
+      setInvokeHandler(async (cmd, args) => {
+        if (cmd === "ai_cli_health") return { ok: true, data: makeCLIHealth() };
+        if (cmd === "ai_audit_page") {
+          if (mode === "empty") return { ok: true, data: { records: [], nextBefore: null } };
+          return dscoreDesktopPage(tripleTailRecords, args, false);
+        }
+        if (cmd === "ai_audit_export") {
+          const res = dscoreDesktopPage(tripleTailRecords, args, true);
+          if (exportMutator && res.ok) {
+            return { ok: true, data: { ...res.data, jsonl: exportMutator(res.data.jsonl) } };
+          }
+          return res;
+        }
+        throw new Error(`unexpected cmd: ${cmd}`);
+      });
+
+      const edgePage = mount(mod.AIControlPage, { status, derived: mod.derive(status), hostOverride: host }, "zh");
+      await edgePage.act(async () => undefined);
+      await edgePage.act(() => {
+        edgePage.byTestId.get("ai-audit-limit").props.onChange({ target: { value: "100" } });
+      });
+      await edgePage.act(async () => undefined);
+      // 99 条 (100..2) + 4 条 seq=1 = 103 条（且已是末页 nextBefore=null，包含两条完全同内容的 seq=1）
+      assert.equal(edgePage.auditRows.length, 103);
+      assert.equal(new Set(edgePage.auditRows.map((r) => String(r.key))).size, 103, "含完全同内容重复行时 React key 仍必须全部唯一");
+      assert.equal(new Set(edgePage.auditRows.map((r) => r.testId)).size, 103);
+      assert.equal(edgePage.byTestId.get("ai-audit-next")?.props.disabled, true, "末页同号补齐后下一页应禁用");
+      await edgePage.act(() => edgePage.byTestId.get("ai-audit-export").props.onClick());
+      await edgePage.act(async () => undefined);
+      assert.equal(edgePage.byTestId.has("ai-audit-export-error"), false);
+      assert.ok(edgePage.html.includes("已导出 103 行 JSONL"));
+
+      // 真实内容变化 1：同号记录顺序互换（seq 序列完全不变但记录内容顺序变了）必须报错拦截
+      exportMutator = (jsonl) => {
+        const lines = jsonl.trim().split("\n");
+        const last = lines.length - 1;
+        [lines[last - 3], lines[last]] = [lines[last], lines[last - 3]];
+        return `${lines.join("\n")}\n`;
+      };
+      await edgePage.act(() => edgePage.byTestId.get("ai-audit-export").props.onClick());
+      await edgePage.act(async () => undefined);
+      assert.ok(edgePage.byTestId.has("ai-audit-export-error"), "同号记录内容/顺序变化时必须拒绝导出");
+      assert.equal(edgePage.byTestId.has("ai-audit-export-result"), false);
+
+      // 真实内容变化 2：某条记录字段被篡改（seq 不变但 action 变化）必须报错拦截
+      exportMutator = (jsonl) => jsonl.replace('"same-3"', '"mutated-3"');
+      await edgePage.act(() => edgePage.byTestId.get("ai-audit-export").props.onClick());
+      await edgePage.act(async () => undefined);
+      assert.ok(edgePage.byTestId.has("ai-audit-export-error"), "同号记录字段变化时必须拒绝导出");
+      assert.equal(edgePage.byTestId.has("ai-audit-export-result"), false);
+
+      // 真实内容变化 3：导出条数减少（模拟日志轮转丢失旧备份）必须报错拦截
+      exportMutator = (jsonl) => `${jsonl.trim().split("\n").slice(0, 51).join("\n")}\n`;
+      await edgePage.act(() => edgePage.byTestId.get("ai-audit-export").props.onClick());
+      await edgePage.act(async () => undefined);
+      assert.ok(edgePage.byTestId.has("ai-audit-export-error"), "导出条数缩水时必须拒绝导出");
+
+      // 真实内容变化 4：损坏 JSONL 行必须报错拦截
+      exportMutator = (jsonl) => `${jsonl}{bad-json\n`;
+      await edgePage.act(() => edgePage.byTestId.get("ai-audit-export").props.onClick());
+      await edgePage.act(async () => undefined);
+      assert.ok(edgePage.byTestId.has("ai-audit-export-error"), "导出含损坏 JSON 行时必须拒绝导出");
+
+      // 空页导出：不发 ai_audit_export RPC，提示无记录
+      exportMutator = null;
+      mode = "empty";
+      const exportCountBeforeEmpty = invokeCalls.filter((c) => c.command === "ai_audit_export").length;
+      await edgePage.act(() => edgePage.byTestId.get("ai-audit-refresh").props.onClick());
+      await edgePage.act(async () => undefined);
+      await edgePage.act(() => edgePage.byTestId.get("ai-audit-export").props.onClick());
+      await edgePage.act(async () => undefined);
+      assert.equal(
+        invokeCalls.filter((c) => c.command === "ai_audit_export").length,
+        exportCountBeforeEmpty,
+        "空页点击导出不应调用 ai_audit_export",
+      );
+      assert.ok(edgePage.html.includes("当前页没有可导出的审计记录。"));
+      edgePage.unmount();
+    });
+
+    await t.test("15. #398 中英文消歧回归：审计决策徽章、错误码、审批按钮与目标连接状态均不暴露内部后缀且无串译", () => {
+      // 15a: 全量审计决策徽章中英文对照
+      const expectedDecisions = [
+        ["allowed", "放行", "Allowed"],
+        ["denied", "拒绝", "Denied"],
+        ["failed", "失败", "Failed"],
+        ["event", "事件", "Event"],
+      ];
+      for (const [decision, zh, en] of expectedDecisions) {
+        mod.forceLanguage("zh");
+        const zhText = mod.auditDecisionLabel(decision);
+        assert.equal(zhText, zh, `中文 auditDecisionLabel(${decision}) 应为「${zh}」`);
+        assert.doesNotMatch(zhText, /（审计）|（错误）|ai\./, `中文决策文案不得暴露内部后缀或翻译键：${zhText}`);
+
+        mod.forceLanguage("en");
+        const enText = mod.auditDecisionLabel(decision);
+        assert.equal(enText, en, `英文 auditDecisionLabel(${decision}) 应为 "${en}"`);
+        assert.equal(mod.hasCJK(enText), false, `英文决策文案不得泄漏中文：${enText}`);
+      }
+
+      // 15b: 全量 23 个错误码中英文对照（含 NOT_CONNECTED -> 未连接 / Not Connected）
+      const expectedErrorCodes = [
+        ["DENIED_BY_POLICY", "策略拒绝", "Denied by Policy"],
+        ["REJECTED_BY_APPROVAL", "审批未通过", "Rejected by Approval"],
+        ["BLOCKED_BY_SAFETY_GATE", "安全门拦截", "Blocked by Safety Gate"],
+        ["EXCEEDED_LIMIT", "超出限制", "Exceeded Limit"],
+        ["ABORTED_BY_HUMAN", "人工中止", "Aborted by Human"],
+        ["ABORTED_BY_STOP_REQUEST", "停机请求中止", "Aborted by Stop Request"],
+        ["TIMEOUT_AUTO_DISABLED", "超时自动失能", "Timeout Auto-Disabled"],
+        ["RATE_LIMITED", "触发限流熔断", "Rate Limited"],
+        ["INVALID_ARGUMENT", "参数无效", "Invalid Argument"],
+        ["PROTOCOL_MISMATCH", "协议不匹配", "Protocol Mismatch"],
+        ["UNAUTHORIZED", "未授权", "Unauthorized"],
+        ["NOT_CONNECTED", "未连接", "Not Connected"],
+        ["NOT_FOUND", "未找到", "Not Found"],
+        ["UNAVAILABLE", "服务不可用", "Unavailable"],
+        ["TIMEOUT", "操作超时", "Timeout"],
+        ["CORRUPT_FILE", "文件损坏", "Corrupt File"],
+        ["IO_ERROR", "文件读写失败", "I/O Error"],
+        ["METHOD_NOT_FOUND", "方法不存在", "Method Not Found"],
+        ["INTERNAL_ERROR", "内部错误", "Internal Error"],
+        ["IPC_ERROR", "通信异常", "IPC Error"],
+        ["NETWORK_ERROR", "网络异常", "Network Error"],
+        ["INVALID_RESPONSE", "响应格式异常", "Invalid Host Response"],
+        ["CONFLICT", "状态冲突", "State Conflict"],
+      ];
+      for (const [code, zh, en] of expectedErrorCodes) {
+        mod.forceLanguage("zh");
+        const zhText = mod.errorCodeLabel(code);
+        assert.equal(zhText, zh, `中文 errorCodeLabel(${code}) 应为「${zh}」`);
+        assert.doesNotMatch(zhText, /（审计）|（错误）|ai\./, `中文错误码文案不得暴露内部后缀或翻译键：${zhText}`);
+
+        mod.forceLanguage("en");
+        const enText = mod.errorCodeLabel(code);
+        assert.equal(enText, en, `英文 errorCodeLabel(${code}) 应为 "${en}"`);
+        assert.equal(mod.hasCJK(enText), false, `英文错误码文案不得泄漏中文：${enText}`);
+      }
+      assert.equal(mod.errorCodeLabel("FUTURE_UNKNOWN_CODE"), "FUTURE_UNKNOWN_CODE");
+
+      // 15c: errorReasonMessage 兜底路径不泄漏（错误）后缀
+      mod.forceLanguage("zh");
+      assert.equal(mod.errorReasonMessage(undefined, "NOT_CONNECTED"), "未连接");
+      assert.equal(mod.errorReasonMessage("custom_reason", "NOT_CONNECTED"), "未连接 (custom_reason)");
+      assert.equal(mod.t("拒绝"), "拒绝");
+      assert.equal(mod.t("拒绝", "ai.audit.decision"), "拒绝");
+      assert.equal(mod.t("拒绝", "ai.approval.action"), "拒绝");
+      assert.equal(mod.t("拒绝", "unknown.context"), "拒绝");
+      assert.equal(mod.t("未连接"), "未连接");
+      assert.equal(mod.t("未连接", "ai.errorCode"), "未连接");
+      assert.equal(mod.t("未连接", "ai.target"), "未连接");
+
+      mod.forceLanguage("en");
+      assert.equal(mod.errorReasonMessage(undefined, "NOT_CONNECTED"), "Not Connected");
+      assert.equal(mod.errorReasonMessage("custom_reason", "NOT_CONNECTED"), "Not Connected (custom_reason)");
+      assert.equal(mod.t("拒绝"), "Reject");
+      assert.equal(mod.t("拒绝", "ai.approval.action"), "Reject");
+      assert.equal(mod.t("拒绝", "ai.audit.decision"), "Denied");
+      assert.equal(mod.t("拒绝", "unknown.context"), "Reject");
+      assert.equal(mod.t("未连接"), "Disconnected");
+      assert.equal(mod.t("未连接", "ai.target"), "Disconnected");
+      assert.equal(mod.t("未连接", "ai.errorCode"), "Not Connected");
+
+      // 15d: 整页渲染回归——同时包含审批拒绝按钮、目标未连接、NOT_CONNECTED 报错横幅与全 4 种审计决策徽章
+      const status = makeStatus({ commState: "disconnected", host: "" });
+      const snap = makeSnapshot({
+        policy: { level: "askBeforeAct", guardrails: mod.presetGuardrails("askBeforeAct") },
+        target: null,
+        safety: { connected: false, loopback: false },
+        pending: [
+          {
+            id: "req-398-1",
+            request: { session: "s-1", method: "enable", target: "127.0.0.1", params: { mode: "teleop", duration: 5 }, leaseId: null },
+            rawParamsJson: '{"duration":5,"mode":"teleop"}',
+            rawRequestJson: '{"leaseId":null,"method":"enable","params":{"duration":5,"mode":"teleop"},"session":"s-1","target":"127.0.0.1"}',
+            secondsRemaining: 20,
+            untrusted: true,
+          },
+        ],
+      });
+      const host = {
+        snapshot: snap,
+        loading: false,
+        stale: false,
+        staleSeconds: 0,
+        lastUpdatedAt: Date.now(),
+        loadError: null,
+        actionError: { code: "NOT_CONNECTED", reason: "robot_connection_lost" },
+        busy: false,
+        refresh: async () => undefined,
+        applySnapshotResult: () => true,
+        runSnapshotAction: async (action) => action(),
+        clearActionError: () => undefined,
+      };
+      const auditPage = {
+        nextBefore: null,
+        records: [
+          { seq: 4, time: 1797240004, session: "s-1", action: "input.set", params: null, decision: "allowed" },
+          { seq: 3, time: 1797240003, session: "s-1", action: "enable", params: { duration: 5 }, decision: "denied", errorCode: "NOT_CONNECTED", reason: "robot_connection_lost" },
+          { seq: 2, time: 1797240002, session: "s-1", action: "nt.set", params: null, decision: "failed", errorCode: "TIMEOUT", reason: "timeout" },
+          { seq: 1, time: 1797240001, session: "-", action: "desktop.listen", params: null, decision: "event" },
+        ],
+      };
+
+      const zhPage = render(mod.AIControlPage, {
+        status,
+        derived: mod.derive(status),
+        hostOverride: host,
+        fixtures: { auditPage, cliHealth: makeCLIHealth() },
+      }, "zh");
+      assert.equal(zhPage.html.includes("拒绝（审计）"), false, "中文页面不得出现「拒绝（审计）」");
+      assert.equal(zhPage.html.includes("未连接（错误）"), false, "中文页面不得出现「未连接（错误）」");
+      assert.equal(zhPage.html.includes("ai.audit.decision"), false, "中文页面不得暴露内部上下文键");
+      assert.equal(zhPage.html.includes("ai.errorCode"), false, "中文页面不得暴露内部上下文键");
+      assert.ok(zhPage.html.includes("操作被拒绝 · 未连接"), "中文 NOT_CONNECTED 报错横幅应显示「操作被拒绝 · 未连接」");
+      assert.equal(zhPage.byTestId.get("ai-target-peer")?.props.children, "未连接");
+      assert.ok(zhPage.html.includes("data-testid=\"ai-reject-0\"") && zhPage.html.includes("拒绝</button>"));
+      const zhDeniedRowHtml = zhPage.html.split('data-testid="ai-audit-row-3"')[1]?.split("</tr>")[0] ?? "";
+      assert.ok(zhDeniedRowHtml.includes(">拒绝<"), `中文 denied 审计行应显示「拒绝」徽章：${zhDeniedRowHtml}`);
+      assert.equal(zhDeniedRowHtml.includes("拒绝（审计）"), false);
+
+      const enPage = render(mod.AIControlPage, {
+        status,
+        derived: mod.derive(status),
+        hostOverride: host,
+        fixtures: { auditPage, cliHealth: makeCLIHealth() },
+      }, "en");
+      assert.equal(mod.hasCJK(enPage.html), false, "英文页面不得泄漏任何中文字符");
+      assert.equal(enPage.html.includes("ai.audit.decision"), false);
+      assert.equal(enPage.html.includes("ai.errorCode"), false);
+      assert.ok(enPage.html.includes("Action Refused · Not Connected"), "英文 NOT_CONNECTED 报错横幅应显示 Not Connected");
+      assert.equal(enPage.byTestId.get("ai-target-peer")?.props.children, "Disconnected", "英文目标未连接应显示 Disconnected");
+      assert.ok(enPage.html.includes("Reject</button>"), "英文审批拒绝按钮应显示 Reject");
+      const enDeniedRowHtml = enPage.html.split('data-testid="ai-audit-row-3"')[1]?.split("</tr>")[0] ?? "";
+      assert.ok(enDeniedRowHtml.includes(">Denied<"), `英文 denied 审计行应显示 Denied 徽章：${enDeniedRowHtml}`);
+      assert.equal(enDeniedRowHtml.includes(">Reject<"), false, "英文审计徽章不得串译为 Reject");
     });
 
   });

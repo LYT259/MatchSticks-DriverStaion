@@ -369,7 +369,13 @@ struct AIControlSnapshot: Equatable, Sendable {
 // MARK: - 审计日志分页与 CLI 健康报告
 
 struct AIAuditEntry: Identifiable, Equatable, Sendable {
+    struct RowID: Hashable, Sendable {
+        var seq: Int64
+        var occurrence: Int
+    }
+
     var seq: Int64
+    var occurrence: Int = 0
     var time: Date
     var session: String
     var action: String
@@ -377,10 +383,12 @@ struct AIAuditEntry: Identifiable, Equatable, Sendable {
     var decision: AIAuditDecision
     var errorCode: String?
     var reason: String?
+    /// 原始记录规范 JSON 文本（与 `desktopPage(export: true)` 逐行输出一致），用于同序号与全字段导出核验。
+    var canonicalLine: String? = nil
 
-    var id: Int64 { seq }
+    var id: RowID { RowID(seq: seq, occurrence: occurrence) }
 
-    static func decode(_ json: AIJSON) -> AIAuditEntry? {
+    static func decode(_ json: AIJSON, occurrence: Int = 0) -> AIAuditEntry? {
         guard let seq = json["seq"].intValue,
               let action = json["action"].stringValue,
               let decisionRaw = json["decision"].stringValue,
@@ -389,14 +397,34 @@ struct AIAuditEntry: Identifiable, Equatable, Sendable {
         let params = json["params"]
         return AIAuditEntry(
             seq: seq,
+            occurrence: occurrence,
             time: Date(timeIntervalSince1970: seconds),
             session: json["session"].stringValue ?? "-",
             action: action,
             paramsText: params.isNull ? "" : params.description,
             decision: decision,
             errorCode: json["errorCode"].stringValue,
-            reason: json["reason"].stringValue
+            reason: json["reason"].stringValue,
+            canonicalLine: json.description
         )
+    }
+
+    func matchesExported(_ expected: AIAuditEntry) -> Bool {
+        guard seq == expected.seq,
+              occurrence == expected.occurrence,
+              session == expected.session,
+              action == expected.action,
+              paramsText == expected.paramsText,
+              decision == expected.decision,
+              errorCode == expected.errorCode,
+              reason == expected.reason,
+              abs(time.timeIntervalSince1970 - expected.time.timeIntervalSince1970) <= 0.0005 else {
+            return false
+        }
+        if let actualCanonical = canonicalLine, let expectedCanonical = expected.canonicalLine {
+            return actualCanonical == expectedCanonical
+        }
+        return true
     }
 }
 
@@ -407,13 +435,168 @@ struct AIAuditPageResult: Equatable, Sendable {
     var errorMessage: String?
 
     static func decodePage(_ json: AIJSON) -> AIAuditPageResult {
-        let records = (json["records"].arrayValue ?? []).compactMap(AIAuditEntry.decode)
+        var seenCounts: [Int64: Int] = [:]
+        let records: [AIAuditEntry] = (json["records"].arrayValue ?? []).compactMap { item in
+            guard let seq = item["seq"].intValue else { return nil }
+            let occurrence = seenCounts[seq, default: 0]
+            guard let entry = AIAuditEntry.decode(item, occurrence: occurrence) else { return nil }
+            seenCounts[seq] = occurrence + 1
+            return entry
+        }
         return AIAuditPageResult(
             records: records,
             nextBefore: json["nextBefore"].intValue,
             hasAuditLog: true,
             errorMessage: nil
         )
+    }
+}
+
+struct AIAuditExportPayload: Equatable, Sendable {
+    var jsonl: String
+    var recordCount: Int
+    var nextBefore: Int64?
+    var request: AIAuditPageExport.Request
+}
+
+/// 审计日志当前展示页的锚定导出规划与一致性核验（#348，不改动底层 `desktopPage` 分页契约）。
+enum AIAuditPageExport {
+    static let validLimitRange = 1...100
+
+    struct Request: Equatable, Sendable {
+        var before: Int64?
+        var limit: Int
+    }
+
+    /// 根据当前界面实际展示的记录计算合法的 `desktopPage` 锚定参数：
+    /// - 上界游标 `before` 取首条 `seq + 1`（排除后续新写入），处理 `Int64.max`（只能用 `nil`）与非正序号下界（取最小合法游标 `1`）；
+    /// - 请求页长 `limit` 取末段同序号分组起始下标 `+ 1`，兼容 #368 旧日志同序号补齐超出请求页长甚至超过 100 条的情况，始终保持在 `1...100` 合法范围内。
+    static func plan(for page: AIAuditPageResult) -> Result<Request, AIUserMessageError> {
+        if let error = page.errorMessage, !error.isEmpty {
+            return .failure(.init(message: tr("当前页审计日志加载失败，无法导出，请刷新后重试。")))
+        }
+        let records = page.records
+        guard !records.isEmpty else {
+            if !page.hasAuditLog {
+                return .failure(.init(message: tr("尚未生成审计日志，暂无可导出内容。")))
+            }
+            return .failure(.init(message: tr("当前页没有可导出的审计记录。")))
+        }
+        guard zip(records, records.dropFirst()).allSatisfy({ $0.seq >= $1.seq }) else {
+            return .failure(.init(message: tr("当前展示的审计记录顺序异常，已阻止导出；请刷新后重试。")))
+        }
+
+        let topSeq = records[0].seq
+        let anchorBefore: Int64?
+        if topSeq == Int64.max {
+            anchorBefore = nil
+        } else if topSeq < 0 {
+            anchorBefore = 1
+        } else {
+            anchorBefore = topSeq + 1
+        }
+
+        let tailSeq = records[records.count - 1].seq
+        let firstTailIndex = records.firstIndex(where: { $0.seq == tailSeq }) ?? 0
+        let requiredLimit = firstTailIndex + 1
+        guard validLimitRange.contains(requiredLimit) else {
+            return .failure(.init(message: tr("当前页记录超出单页导出范围，请刷新后重试。")))
+        }
+
+        return .success(Request(before: anchorBefore, limit: requiredLimit))
+    }
+
+    static func parseExportedJSONL(_ jsonl: String) -> [AIAuditEntry]? {
+        if jsonl.isEmpty { return [] }
+        var rawLines = jsonl.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if jsonl.hasSuffix("\n"), rawLines.last == "" {
+            rawLines.removeLast()
+        }
+        var seenCounts: [Int64: Int] = [:]
+        var entries: [AIAuditEntry] = []
+        entries.reserveCapacity(rawLines.count)
+        for line in rawLines {
+            guard !line.isEmpty,
+                  let parsed = try? AIJSON.decode(line),
+                  let object = parsed.objectValue,
+                  let seq = object["seq"]?.intValue,
+                  object["time"]?.doubleValue != nil,
+                  object["session"]?.stringValue != nil,
+                  object["action"]?.stringValue != nil,
+                  object["decision"]?.stringValue != nil,
+                  object["params"] != nil else {
+                return nil
+            }
+            let occurrence = seenCounts[seq, default: 0]
+            guard let entry = AIAuditEntry.decode(parsed, occurrence: occurrence) else {
+                return nil
+            }
+            seenCounts[seq] = occurrence + 1
+            entries.append(entry)
+        }
+        return entries
+    }
+
+    static func verify(jsonl: String, matches expected: [AIAuditEntry]) -> Result<Void, AIUserMessageError> {
+        guard let exported = parseExportedJSONL(jsonl) else {
+            return .failure(.init(message: tr("导出的审计日志格式无效，已阻止保存；请刷新后重试。")))
+        }
+        guard exported.count == expected.count else {
+            return .failure(.init(message: tr("当前展示的审计日志已因轮转或并发写入发生变化，已阻止导出；请刷新后重试。")))
+        }
+        for (actual, target) in zip(exported, expected) where !actual.matchesExported(target) {
+            return .failure(.init(message: tr("当前展示的审计日志已因轮转或并发写入发生变化，已阻止导出；请刷新后重试。")))
+        }
+        return .success(())
+    }
+}
+
+struct AIAuditPaginationState: Equatable, Sendable {
+    static let allowedPageSizes = [20, 50, 100]
+
+    var pageSize: Int = 50
+    var cursorStack: [Int64?] = [nil]
+    var exportMessage: String? = nil
+    var exportIsError = false
+
+    var pageNumber: Int { cursorStack.count }
+    var currentCursor: Int64? { cursorStack.last ?? nil }
+    var canGoPrevious: Bool { cursorStack.count > 1 }
+
+    mutating func resetToFirstPage() -> AIAuditPageExport.Request {
+        cursorStack = [nil]
+        clearExportStatus()
+        return AIAuditPageExport.Request(before: nil, limit: pageSize)
+    }
+
+    mutating func selectPageSize(_ newSize: Int) -> AIAuditPageExport.Request {
+        pageSize = max(AIAuditPageExport.validLimitRange.lowerBound,
+                       min(AIAuditPageExport.validLimitRange.upperBound, newSize))
+        return resetToFirstPage()
+    }
+
+    mutating func stepPrevious() -> AIAuditPageExport.Request? {
+        guard cursorStack.count > 1 else { return nil }
+        cursorStack.removeLast()
+        clearExportStatus()
+        return AIAuditPageExport.Request(before: currentCursor, limit: pageSize)
+    }
+
+    mutating func stepNext(from page: AIAuditPageResult) -> AIAuditPageExport.Request? {
+        guard page.errorMessage == nil, let next = page.nextBefore else { return nil }
+        cursorStack.append(next)
+        clearExportStatus()
+        return AIAuditPageExport.Request(before: next, limit: pageSize)
+    }
+
+    mutating func setExportStatus(message: String?, isError: Bool) {
+        exportMessage = message
+        exportIsError = isError
+    }
+
+    mutating func clearExportStatus() {
+        exportMessage = nil
+        exportIsError = false
     }
 }
 
@@ -724,6 +907,27 @@ enum AIControlStrings {
         case .autonomous: return tr("自动")
         case .test: return tr("测试")
         case .practice: return tr("练习赛")
+        }
+    }
+
+    static func modeName(_ mode: NIMode) -> String {
+        switch mode {
+        case .teleoperated: return tr("遥控")
+        case .autonomous: return tr("自动")
+        case .test: return tr("测试")
+        }
+    }
+
+    static func operatorEnableDenialText(_ result: AIDesktopHost.OperatorEnableCommitResult, mode: NIMode) -> String {
+        switch result {
+        case .committed:
+            return ""
+        case .modeMismatch:
+            return tr("拒绝使能：%@", tr("控制模式已切换为%@，请确认后重新使能。", modeName(mode)))
+        case .controlOccupied:
+            return tr("拒绝使能：%@", tr("控制状态正在变化，请重新确认。"))
+        case .safetyStopped:
+            return tr("拒绝使能：%@", tr("安全状态已变化，请重新确认。"))
         }
     }
 

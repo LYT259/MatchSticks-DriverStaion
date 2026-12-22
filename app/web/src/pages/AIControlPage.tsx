@@ -8,6 +8,9 @@ import {
   aiClient,
   approvalIntegrityMessage,
   auditDecisionLabel,
+  auditRecordsMatch,
+  buildAuditRowKeys,
+  buildAuditRowTestIds,
   buildPolicyInput,
   classifyPolicyChange,
   cliPathIssueMessage,
@@ -24,6 +27,7 @@ import {
   levelLabel,
   modeLabel,
   niModeLabel,
+  parseExportedAuditRecords,
   presetGuardrails,
   stopReasonLabel,
   utf8ByteLength,
@@ -47,9 +51,21 @@ import { Symbol } from "../symbols/Symbol";
 import type { PageProps } from "./types";
 import "./AIControl.css";
 
+export interface AIControlPageExportFixture {
+  jsonl: string;
+  lines: number;
+  bytes: number;
+  delivery: "picker" | "download" | "preview";
+  showPreview?: boolean;
+  copied?: boolean;
+}
+
 export interface AIControlPageFixtures {
   auditPage?: AIAuditPage | null;
+  auditLimit?: number;
   auditError?: AIHostError | null;
+  exportState?: AIControlPageExportFixture | null;
+  exportError?: AIHostError | null;
   cliHealth?: AICLIHealthReport | null;
   cliError?: AIHostError | null;
   cliStale?: boolean;
@@ -170,21 +186,6 @@ export async function saveJSONLFile(jsonl: string, filename: string): Promise<"p
   return "preview";
 }
 
-function extractExportedAuditSeqs(jsonl: string): number[] | null {
-  const lines = jsonl.split("\n").filter((line) => line.length > 0);
-  const seqs: number[] = [];
-  for (const line of lines) {
-    try {
-      const parsed = JSON.parse(line) as { seq?: unknown };
-      if (typeof parsed?.seq !== "number" || !Number.isInteger(parsed.seq)) return null;
-      seqs.push(parsed.seq);
-    } catch {
-      return null;
-    }
-  }
-  return seqs;
-}
-
 function defaultExportFilename(): string {
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -267,15 +268,28 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
     };
   }, []);
 
-  // Audit log pagination & JSONL export state (atomic query state + sequence guard to prevent desync)
+  // Audit log pagination & JSONL export state (atomic query state + requested-limit tracking)
+  const initialAuditLimit =
+    fixtures?.auditLimit !== undefined && Number.isInteger(fixtures.auditLimit) && fixtures.auditLimit >= 1 && fixtures.auditLimit <= 100
+      ? fixtures.auditLimit
+      : 50;
   const [auditQuery, setAuditQuery] = useState<{
     stack: (number | undefined)[];
     limit: number;
     nonce: number;
-  }>({ stack: [undefined], limit: 50, nonce: 0 });
+  }>({ stack: [undefined], limit: initialAuditLimit, nonce: 0 });
   const auditReqSeqRef = useRef(0);
   const exportReqSeqRef = useRef(0);
-  const [auditPage, setAuditPage] = useState<AIAuditPage | null>(fixtures?.auditPage ?? null);
+  const [auditView, setAuditView] = useState<{
+    page: AIAuditPage | null;
+    requestedBefore: number | undefined;
+    requestedLimit: number;
+  }>({
+    page: fixtures?.auditPage ?? null,
+    requestedBefore: undefined,
+    requestedLimit: initialAuditLimit,
+  });
+  const auditPage = auditView.page;
   const [auditLoading, setAuditLoading] = useState<boolean>(false);
   const [auditError, setAuditError] = useState<AIHostError | null>(fixtures?.auditError ?? null);
   const [exporting, setExporting] = useState<boolean>(false);
@@ -286,8 +300,16 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
     delivery: "picker" | "download" | "preview";
     showPreview: boolean;
     copied: boolean;
-  } | null>(null);
-  const [exportError, setExportError] = useState<AIHostError | null>(null);
+  } | null>(
+    fixtures?.exportState
+      ? {
+          ...fixtures.exportState,
+          showPreview: Boolean(fixtures.exportState.showPreview),
+          copied: Boolean(fixtures.exportState.copied),
+        }
+      : null,
+  );
+  const [exportError, setExportError] = useState<AIHostError | null>(fixtures?.exportError ?? null);
 
   const auditLimit = auditQuery.limit;
   const auditCursorStack = auditQuery.stack;
@@ -310,7 +332,11 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
       if (!mountedRef.current || reqId !== auditReqSeqRef.current) return;
       setAuditLoading(false);
       if (res.ok) {
-        setAuditPage(res.data);
+        setAuditView({
+          page: res.data,
+          requestedBefore: currentAuditBefore,
+          requestedLimit: auditLimit,
+        });
         setAuditError(null);
       } else {
         setAuditError(res.error);
@@ -335,6 +361,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
   };
 
   const handleAuditLimitChange = (nextLimit: number) => {
+    if (!Number.isInteger(nextLimit) || nextLimit < 1 || nextLimit > 100) return;
     setAuditQuery((prev) => ({ stack: [undefined], limit: nextLimit, nonce: prev.nonce + 1 }));
   };
 
@@ -346,9 +373,11 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
       setExportState({ jsonl: "", lines: 0, bytes: 0, delivery: "preview", showPreview: false, copied: false });
       return;
     }
-    const expectedSeqs = displayedRecords.map((rec) => rec.seq);
-    const anchorBefore = expectedSeqs[0] + 1;
-    const anchorLimit = expectedSeqs.length;
+    const anchorBefore =
+      auditView.requestedBefore !== undefined
+        ? auditView.requestedBefore
+        : displayedRecords[0].seq + 1;
+    const anchorLimit = auditView.requestedLimit;
     const exportId = ++exportReqSeqRef.current;
     setExporting(true);
     setExportError(null);
@@ -361,17 +390,13 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
       return;
     }
     const jsonl = res.data.jsonl;
-    const exportedSeqs = extractExportedAuditSeqs(jsonl);
-    if (
-      !exportedSeqs ||
-      exportedSeqs.length !== expectedSeqs.length ||
-      exportedSeqs.some((seq, idx) => seq !== expectedSeqs[idx])
-    ) {
+    const exportedRecords = parseExportedAuditRecords(jsonl);
+    if (!exportedRecords || !auditRecordsMatch(displayedRecords, exportedRecords)) {
       setExportError({ code: "CONFLICT", reason: "audit_export_page_mismatch" });
       setExportState(null);
       return;
     }
-    const lines = exportedSeqs.length;
+    const lines = exportedRecords.length;
     const bytes = utf8ByteLength(jsonl);
     const delivery = await saveJSONLFile(jsonl, defaultExportFilename());
     if (!mountedRef.current || exportId !== exportReqSeqRef.current) return;
@@ -632,6 +657,8 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
   const aiEnabling = Boolean(snap && snap.owner !== null && snap.safety.enabled);
   const inputHistoryDesc = useMemo(() => (snap ? [...snap.inputHistory].reverse() : []), [snap]);
   const ntWritesDesc = useMemo(() => (snap ? [...snap.ntWrites].reverse() : []), [snap]);
+  const auditRowKeys = useMemo(() => (auditPage ? buildAuditRowKeys(auditPage.records) : []), [auditPage]);
+  const auditRowTestIds = useMemo(() => (auditPage ? buildAuditRowTestIds(auditPage.records) : []), [auditPage]);
   const auditNotInitialized = Boolean(
     auditError && auditError.code === "UNAVAILABLE" && auditError.reason === "desktop_unavailable" && !auditPage,
   );
@@ -1160,7 +1187,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                       onClick={() => { void handleDecide(item.id, false); }}
                     >
                       <Symbol name="xmark.circle" size={12} weight="medium" />
-                      {t("拒绝")}
+                      {t("拒绝", "ai.approval.action")}
                     </button>
                     <span className="ai-grow" />
                     <button
@@ -1715,7 +1742,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
             <div className="ai-kv">
               <span className="ai-kv-label">{t("目标对端")}</span>
               <span className="ai-kv-value mono" data-testid="ai-target-peer">
-                {snap?.target ? escapeUntrustedText(snap.target, 64).text : t("未连接")}
+                {snap?.target ? escapeUntrustedText(snap.target, 64).text : t("未连接", "ai.target")}
               </span>
             </div>
             <div className="ai-kv">
@@ -2062,7 +2089,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                 </tr>
               </thead>
               <tbody>
-                {auditPage.records.map((rec) => {
+                {auditPage.records.map((rec, idx) => {
                   const decisionTone: BadgeTone =
                     rec.decision === "allowed" ? "success"
                       : rec.decision === "denied" ? "warning"
@@ -2070,7 +2097,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
                           : "neutral";
                   const paramsText = formatUntrustedJSON(rec.params, 260);
                   return (
-                    <tr key={rec.seq} data-testid={`ai-audit-row-${rec.seq}`}>
+                    <tr key={auditRowKeys[idx]} data-testid={auditRowTestIds[idx]} data-audit-seq={rec.seq}>
                       <td className="ai-cell-mono">#{rec.seq}</td>
                       <td className="ai-cell-mono">{formatAuditTime(rec.time)}</td>
                       <td><StatusBadge tone={decisionTone}>{auditDecisionLabel(rec.decision)}</StatusBadge></td>
