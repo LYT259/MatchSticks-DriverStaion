@@ -1478,6 +1478,37 @@ func aiP2AbortTests() {
 
 // MARK: #370 / #371：准备中的试验也属于停机语义
 
+#if DEBUG
+/// 测试用的一次性闸门：装到 hookBeforeAdmitForTest 上之后，收包线程在下一个包入账之前停在这里，放行一次之后不再拦。
+private final class AIP2AdmitHold: @unchecked Sendable {
+    private let condition = NSCondition()
+    private let entered = DispatchSemaphore(value: 0)
+    private var held = true
+
+    var hook: @Sendable () -> Void {
+        { [self] in
+            condition.lock()
+            guard held else { condition.unlock(); return }
+            condition.unlock()
+            entered.signal()
+            condition.lock()
+            // 等满 10 秒照常放行：用例从哪条路退出都不能把收包线程留在里面
+            while held, condition.wait(until: Date(timeIntervalSinceNow: 10)) {}
+            condition.unlock()
+        }
+    }
+
+    func waitUntilHeld() -> Bool { entered.wait(timeout: .now() + .seconds(4)) == .success }
+
+    func release() {
+        condition.lock()
+        held = false
+        condition.broadcast()
+        condition.unlock()
+    }
+}
+#endif
+
 private func aiP2LifecycleRequest(duration: TimeInterval = 0.4, settleTicks: Int = 100) -> AIJSON {
     aiP2Params([
         "duration": .double(duration),
@@ -1747,6 +1778,35 @@ func aiP2RunStepLifecycleTests() {
               "#371 switch \(round): the new target accepts a newly registered run (\(before) -> \(fresh.enabledPacketCount))")
         robot = fresh
     }
+
+    #if DEBUG
+    // #429：收包线程晚一步入账的时候，停机前读到的使能包数不是最终值。挡住收包线程，让控制环发出去的使能包排在它后面。
+    do {
+        _ = try? host.handleControl("sim.stop", params: [:], session: "operator")
+        guard let held = startRobot("held receiver") else { return }
+        let hold = AIP2AdmitHold()
+        // 宿主以状态作答的方法统一包在 status 里
+        let armed = (try? host.handleControl("enable", params: aiP2Params(["duration": .double(10)]), session: "holder"))?["status"] ?? [:]
+        let reached = aiP2Wait { held.enabledPacketCount >= 3 }
+        held.hookBeforeAdmitForTest = hold.hook
+        defer { hold.release() }
+        check(armed["control"]["requested"].boolValue == true && reached,
+              "#429 setup: the holder enables and the simulator accounts a few enabled packets (\(held.enabledPacketCount))")
+        check(hold.waitUntilHeld(), "#429 setup: the receiver is held before admitting its next packet")
+        let parked = held.packetsSeen
+        Thread.sleep(forTimeInterval: 0.1)
+        check(held.packetsSeen == parked,
+              "#429 setup: nothing is admitted while the receiver is held (\(parked) -> \(held.packetsSeen))")
+        _ = try? host.handleControl("disable", params: [:], session: "holder")
+        let before = held.enabledPacketCount
+        hold.release()
+        let released = held.packetsSeen
+        _ = aiP2Wait { held.packetsSeen >= released + 20 }
+        check(held.enabledPacketCount == before,
+              "#429: the pre-stop enabled count is final once the held packets are admitted (\(before) -> \(held.enabledPacketCount))")
+        held.hookBeforeAdmitForTest = nil
+    }
+    #endif
 }
 
 // MARK: #282：sim stop 之后 status 与 watch 不再报上一台机器人
