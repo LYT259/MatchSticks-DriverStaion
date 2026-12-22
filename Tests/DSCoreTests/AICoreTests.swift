@@ -20,6 +20,8 @@ func runAllAICoreTests() {
     runTest("aiAuditSequenceBoundaries", aiAuditSequenceBoundariesTests)
     runTest("aiAuditSequenceExhausted", aiAuditSequenceExhaustedTests)
     runTest("aiAuditDesktopPaging", aiAuditDesktopPagingTests)
+    runAIAuditSequenceRecovery405Tests()
+    runAIAuditOwnershipTests()
     runTest("aiSafePath", aiSafePathTests)
 }
 
@@ -1796,8 +1798,11 @@ private func aiAuditSequenceAcrossRotationBody() throws {
     check(aiAuditSequencesContiguous(rotated) && aiAuditSequencesContiguous(live)
           && live.first?.sequence == rotated.last.map { $0.sequence + 1 },
           "the live file continues the rotated file's numbering (\(rotated.first?.sequence ?? 0)…\(rotated.last?.sequence ?? 0), then \(live.first?.sequence ?? 0)…\(live.last?.sequence ?? 0))")
-    check((try manager.contentsOfDirectory(atPath: rotating.path)).sorted() == [AIAuditLog.rotatedFileName, AIAuditLog.fileName],
-          "rotation still keeps exactly two files")
+    let retainedNames = (try manager.contentsOfDirectory(atPath: rotating.path)).filter {
+        $0 == AIAuditLog.rotatedFileName || $0 == AIAuditLog.fileName
+    }.sorted()
+    check(retainedNames == [AIAuditLog.rotatedFileName, AIAuditLog.fileName],
+          "rotation still keeps exactly two JSONL files alongside the lock metadata")
     let sizes = [log.rotatedFileURL, log.fileURL].map { (try? manager.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.int64Value ?? -1 }
     check(sizes.allSatisfy { $0 > 0 && $0 <= tiny.maximumFileBytes }, "each file stays within the size limit (\(sizes))")
 

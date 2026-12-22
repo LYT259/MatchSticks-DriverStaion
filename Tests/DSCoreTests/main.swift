@@ -13,6 +13,10 @@ import WinSDK
 #endif
 import DSCore
 
+if CommandLine.arguments.dropFirst().first == "--ai-audit-ownership-helper" {
+    aiAuditOwnershipHelperMain()
+}
+
 final class LoopbackResponder {
     var rxSock: Int32 = -1
     var txSock: Int32 = -1
@@ -391,6 +395,7 @@ func axisEncodingSaturation() {
 // MARK: runner
 
 if aiIssue207MsgPackChildRequested() { exit(0) }
+if packetRecorderWriteFailureChildRequested() { exit(0) }
 #if DEBUG
 if aiIssue208MetricsChildRequested() { exit(0) }
 #endif
@@ -441,6 +446,7 @@ runTest("nt4LargeFrameAccepted", nt4LargeFrameAcceptedTests)
 runTest("loopbackIntegration", loopbackIntegrationTest)
 runTest("dateTagLifecycle", dateTagLifecycleTests)
 runTest("niTelemetryRotation", niTelemetryRotationTests)
+runTest("niTelemetryResponderLifecycle", niTelemetryResponderLifecycleTests)
 runTest("refreshConnectionDecision", refreshConnectionDecisionTests)
 runTest("refreshConnectionRebindsImmediately", refreshConnectionRebindsImmediately)
 runTest("refreshConnectionSafety", refreshConnectionSafetyScenario)
@@ -537,6 +543,8 @@ runAIPhase2ContractTests()
 // Phase 2 的内核（ADR-0023）：无头天花板与策略文件、两个被控对象、run-step 的指标与请求校验、回环硬锁的判定
 runAIPhase2KernelTests()
 runAIPhase2HeadlessTests()
+// #402：停机请求按归属分别记账——租约持有者主动收尾时，另一会话准备中的试验是被停机请求中止的
+runAIIssue402Tests()
 runAllAIAdversarialSecurityTests()
 runAIPhase3HostBridgeTests()
 #if DEBUG
@@ -552,6 +560,8 @@ runAIIssue287Tests()
 runAIIssue268Tests()
 // #279：按行分帧只找没找过的字节（扫描量、慢机器下的短超时、分段 / 多行 / 超限 / 关闭的边界）
 runAIIssue279Tests()
+// #397：空闲撤权倒计时只在计时器真的在走时下发（守卫状态矩阵、撤权落点、租约与保护不变、桌面快照形态；只用公开接口）
+runAIIssue397Tests()
 // PR #141 评审修复：入站流饿不死成员端的周期推进、发现套接字的网卡绑定、描述符归属、房主写路径、边界
 runTest("matchRoomTransportInboundFlood", matchRoomTransportInboundFloodTests)
 runTest("matchRoomSocketOwnerRetire", matchRoomSocketOwnerRetireTests)

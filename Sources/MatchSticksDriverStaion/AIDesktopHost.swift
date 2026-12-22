@@ -609,6 +609,11 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             return (ai.snapshot(aiContextLocked(), listening: false), auditLogInstance, server)
         }
         closing?.interrupt()
+        defer {
+            withAIControl {
+                if let log, auditLogInstance === log { auditLogInstance = nil }
+            }
+        }
         try appendDesktopAudit(log: log, server: activeServer, action: "desktop.cutoff", parameters: [:])
         scheduleStateChange()
         return AIControlSnapshot.decode(json)
@@ -876,7 +881,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     private func openAuditLog(create: Bool) throws -> AIAuditLog {
         auditOpenLock.lock()
         defer { auditOpenLock.unlock() }
-        if let existing = withAIControl({ auditLogInstance }) { return existing }
+        if let existing = withAIControl({ auditLogInstance }), !(create && existing.isReadOnly) { return existing }
         let opened = try configuration.audit(create: create)
         withAIControl { auditLogInstance = opened }
         return opened

@@ -88,6 +88,13 @@ extension CoreBridge: AIDesktopDelegate {
             return (ai.snapshot(aiContextLocked(), listening: aiServer?.listening == true), aiAudit, aiServer)
         }
         closing?.interrupt()
+        defer {
+            if operation == "cutoff" {
+                withAIControl {
+                    if let log, aiAudit === log { aiAudit = nil }
+                }
+            }
+        }
         if operation != "snapshot", let log,
            !log.append(session: "-", action: "desktop." + operation, parameters: operation == "listen" ? data["policy"] : args,
                        decision: .event) {
@@ -100,7 +107,7 @@ extension CoreBridge: AIDesktopDelegate {
     private func auditLog(create: Bool) throws -> AIAuditLog {
         aiAuditOpen.lock()
         defer { aiAuditOpen.unlock() }
-        if let log = withAIControl({ aiAudit }) { return log }
+        if let log = withAIControl({ aiAudit }), !(create && log.isReadOnly) { return log }
         let log = try aiConfiguration.audit(create: create)
         withAIControl { aiAudit = log }
         return log

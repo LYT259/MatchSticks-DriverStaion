@@ -10,6 +10,7 @@ import DSCore
 func runAIPhase2HeadlessTests() {
     runTest("aiPhase2HeadlessSimulator", aiP2SimulatorTests)
     runTest("aiPhase2SimStopStatus", aiP2SimStopStatusTests)
+    runTest("aiPhase2KeeperStopsOnTimeout", aiP2KeeperStopsOnTimeoutTests)
     runTest("aiPhase2HeadlessControl", aiP2ControlTests)
     runTest("aiPhase2KeeperStopsUsingSession", aiP2KeeperStopsUsingSessionTests)
     runTest("aiPhase2HeadlessPolicy", aiP2PolicyTests)
@@ -25,6 +26,7 @@ func runAIPhase2HeadlessTests() {
     runTest("aiPhase2ProcessKill", aiP2ProcessKillTests)
     runTest("aiPhase2ProcessSimStopStatus", aiP2ProcessSimStopStatusTests)
     runTest("aiPhase2ProcessRunStepSignal", aiP2ProcessRunStepSignalTests)
+    runTest("aiPhase2ProcessTwoSessionStop", aiP2ProcessTwoSessionStopTests)
 }
 
 // MARK: 夹具
@@ -86,6 +88,10 @@ final class AIPhase2Rig {
         host.stop()
         for url in owned { try? FileManager.default.removeItem(at: url) }
         owned = []
+    }
+
+    func handoffAuditToExternalHost() {
+        host.audit?.close()
     }
 
     /// 一个已经握手的会话。
@@ -200,6 +206,14 @@ private final class AIP2KeeperLog: @unchecked Sendable {
     private let lock = NSLock()
     private var refusals: [AIDenial] = []
     private var renewCount = 0
+    private var attemptCount = 0
+
+    /// 线程每碰一次会话记一笔，续成的、被拒的、没连上的都算：碰一个已经关闭的会话只有这里看得到
+    func noteAttempt() {
+        lock.lock()
+        attemptCount += 1
+        lock.unlock()
+    }
 
     func noteRenewal() {
         lock.lock()
@@ -224,6 +238,12 @@ private final class AIP2KeeperLog: @unchecked Sendable {
         defer { lock.unlock() }
         return renewCount
     }
+
+    var attempts: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return attemptCount
+    }
 }
 
 /// 模拟 CLI 的续约循环：独占一个会话，按节奏续约到被叫停为止。同一个会话上不做并发请求——
@@ -245,6 +265,7 @@ final class AIP2Keeper: @unchecked Sendable {
                 Thread.sleep(forTimeInterval: 0.02)
                 guard aiP2Now() >= nextRenewal else { continue }
                 nextRenewal = aiP2Now() + interval
+                log.noteAttempt()
                 do {
                     _ = try client.call("lease.renew", params: ["leaseId": .int(leaseID)])
                     log.noteRenewal()
@@ -259,6 +280,8 @@ final class AIP2Keeper: @unchecked Sendable {
 
     var lastRefusal: AIDenial? { log.lastRefusal }
     var renewals: Int { log.renewals }
+    /// 续租线程一共碰过会话多少次；线程停了它就不再变
+    var attempts: Int { log.attempts }
     /// 续约线程已经退出：从这一刻起，传进来的那个会话不再被它碰。
     var hasLeft: Bool { left.isRaised }
 
@@ -1296,9 +1319,49 @@ func aiP2RunStepVisionTests() {
     let shallowLatency = vision(shallow)["latencyMsMean"].doubleValue ?? 0
     let mediumLatency = vision(medium)["latencyMsMean"].doubleValue ?? 0
     let deepLatency = vision(deep)["latencyMsMean"].doubleValue ?? 0
-    check(shallowLatency > 0 && shallowLatency < 25 && mediumLatency > shallowLatency
-          && deepLatency > mediumLatency && deepLatency >= 116,
+    check(shallowLatency > 0 && shallowLatency < 25 && mediumLatency > shallowLatency && deepLatency > mediumLatency,
           "queue depth shows up as latency (\(shallowLatency), \(mediumLatency), \(deepLatency) ms)")
+
+    // 延迟的账要对到稳态样本上（#366）。一次发射的延迟是「(depth − 1) 个帧周期」加上本步最后一次采集到步末的余量，
+    // 不到一个步长。流水线填满之前发布的还是上一轮留下的估计，这几拍采到的是陈旧值；有几拍取决于采样与模型步进的
+    // 相位：仿真机器人和引擎各走各的 20ms 时钟，中间还隔着 NT4 的传播。整段均值里混着它们，会随相位起伏——
+    // Windows runner 上深度 8 的 101 个样本里有 10 个还是上一轮的 50ms，均值落到 115.973597，低于原先 116 的下限，
+    // 而模型在稳态没有一次发射低于 116.666667。所以只核对稳态样本：把模型单独逐拍走一遍，拿到这一档在稳态会发布的
+    // 全部延迟值；样本序列从第一个属于这些取值的样本起，每一个都必须在其中，之前的只能是同一个值（上一轮留下的估计）。
+    func steadyLatencies(depth: Int) -> [Double] {
+        var tracker = AISimVisionTracker()
+        tracker.parameters.queueDepth = depth
+        tracker.parameters.exposureMs = 10
+        var random = AISimRandom(seed: 7)
+        var seen = Set<Double>()
+        for step in 0..<(depth + 200) {
+            tracker.step(enabled: true, random: &random)
+            if step >= depth + 2 { seen.insert(AIRunStep.rounded(tracker.estimate.latencyMs)) }
+        }
+        return seen.sorted()
+    }
+    var camera = AISimVisionTracker()
+    camera.parameters.exposureMs = 10
+    let framePeriodMs = camera.currentFramePeriod * 1000
+    for (depth, name, run) in [(1, "depth 1", shallow), (4, "depth 4", medium), (8, "depth 8", deep)] {
+        let expected = steadyLatencies(depth: depth)
+        let floor = expected.first ?? 0
+        // 序列里存的是原始双精度值，和回放值差在 1e-12 量级；两边都按指标的同一个取整来比
+        let column = run.aiP2Value?["series"][AISimTopics.latencyMs].arrayValue?.map { $0.doubleValue.map(AIRunStep.rounded) } ?? []
+        let firstFresh = column.firstIndex { $0.map(expected.contains) == true } ?? column.count
+        let stale = column[..<firstFresh].compactMap { $0 }
+        let steady = column[firstFresh...].compactMap { $0 }
+        let odd = steady.filter { !expected.contains($0) }
+        let ticks = run.aiP2Value?["ticks"].intValue ?? -1
+        check(abs(floor - Double(depth - 1) * framePeriodMs) < 1e-6 && expected.count == 5,
+              "\(name): the model's smallest steady latency is (depth − 1) frame periods of \(framePeriodMs) ms (\(expected))")
+        check(column.count == ticks + 1 && !column.contains { $0 == nil } && steady.count >= 50 && odd.isEmpty
+              && Set(stale).count <= 1,
+              "\(name): every steady sample is a latency the model itself publishes, want \(expected) ms "
+              + "(\(column.count) samples, \(stale.count) leading samples still carry the previous run's "
+              + "\(stale.first.map { "\($0) ms" } ?? "value"), steady mean \(steady.isEmpty ? 0 : steady.reduce(0, +) / Double(steady.count)), "
+              + "whole-run mean \(vision(run)["latencyMsMean"]), odd \(odd))")
+    }
     let shallowTracking = vision(shallow)["trackingErrorMean"].doubleValue ?? 0
     let deepTracking = vision(deep)["trackingErrorMean"].doubleValue ?? 0
     let shallowEstimate = vision(shallow)["estimateErrorMean"].doubleValue ?? 1
@@ -1474,6 +1537,37 @@ func aiP2AbortTests() {
 
 // MARK: #370 / #371：准备中的试验也属于停机语义
 
+#if DEBUG
+/// 测试用的一次性闸门：装到 hookBeforeAdmitForTest 上之后，收包线程在下一个包入账之前停在这里，放行一次之后不再拦。
+private final class AIP2AdmitHold: @unchecked Sendable {
+    private let condition = NSCondition()
+    private let entered = DispatchSemaphore(value: 0)
+    private var held = true
+
+    var hook: @Sendable () -> Void {
+        { [self] in
+            condition.lock()
+            guard held else { condition.unlock(); return }
+            condition.unlock()
+            entered.signal()
+            condition.lock()
+            // 等满 10 秒照常放行：用例从哪条路退出都不能把收包线程留在里面
+            while held, condition.wait(until: Date(timeIntervalSinceNow: 10)) {}
+            condition.unlock()
+        }
+    }
+
+    func waitUntilHeld() -> Bool { entered.wait(timeout: .now() + .seconds(4)) == .success }
+
+    func release() {
+        condition.lock()
+        held = false
+        condition.broadcast()
+        condition.unlock()
+    }
+}
+#endif
+
 private func aiP2LifecycleRequest(duration: TimeInterval = 0.4, settleTicks: Int = 100) -> AIJSON {
     aiP2Params([
         "duration": .double(duration),
@@ -1481,6 +1575,20 @@ private func aiP2LifecycleRequest(duration: TimeInterval = 0.4, settleTicks: Int
         "mode": "teleop",
         "topics": [.string(AISimTopics.measurement)],
     ])
+}
+
+/// 接收屏障（#429）：仿真机器人的收包线程空转时 5 ms 才轮询一次 socket，停机前已经发出去的包会在试验返回之后才入账，
+/// 这时取的读数偏小。等到连续 4 个新入账的包都没有让使能包数变化再取读数。
+/// 使能包在发送次序上是连着的一段，失能之后发出去的都是失能包；还没入账的使能包排在最前面，接下来入账的包里一定有一个让读数变一次。
+private func aiP2AccountedEnabledPackets(_ robot: AISimRobot) -> Int64 {
+    var unchanged = 0
+    while unchanged < 4 {
+        let enabled = robot.enabledPacketCount
+        let seen = robot.packetsSeen
+        guard aiP2Wait({ robot.packetsSeen > seen }) else { break }
+        unchanged = robot.enabledPacketCount == enabled ? unchanged + 1 : 0
+    }
+    return robot.enabledPacketCount
 }
 
 private func aiP2LifecycleFinal(_ stream: AIIPCControlStream, timeout: TimeInterval = 4) -> AIJSON? {
@@ -1591,12 +1699,13 @@ func aiP2RunStepLifecycleTests() {
     // #371：stop 后立刻 start，不先等旧调用方消费末帧。旧试验不能在新目标上租约或使能。
     do {
         let old = robot
+        // 上一段试验的最后一个使能包可能还在路上：先等它入账，再取停机前的读数（#429）
+        let oldBefore = aiP2AccountedEnabledPackets(old)
         guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(), session: "old-target") else {
             check(false, "#371: the old-target run starts")
             return
         }
         check(preparing(stream), "#371 setup: registered, settling and without a lease")
-        let oldBefore = old.enabledPacketCount
         let stopped = (try? host.handleControl("sim.stop", params: [:], session: "operator")) ?? [:]
         let oldAtReturn = old.enabledPacketCount
         guard let fresh = startRobot("the immediate replacement") else {
@@ -1719,13 +1828,14 @@ func aiP2RunStepLifecycleTests() {
     // 连续换两轮目标；每一轮都先证明旧试验没有越过原 settle 窗口，再证明新试验能正常跑。
     for round in 1...2 {
         let old = robot
+        // 同上：先等上一段试验的使能包入账。第二轮的旧机器人刚跑完一段使能
+        let oldBefore = aiP2AccountedEnabledPackets(old)
         guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(
             duration: 0.4, settleTicks: 10), session: "switch-old-\(round)") else {
             check(false, "#371: switch round \(round) starts")
             return
         }
         check(preparing(stream), "#371 switch \(round): the old run is settling")
-        let oldBefore = old.enabledPacketCount
         _ = try? host.handleControl("sim.stop", params: [:], session: "operator")
         guard let fresh = startRobot("switch replacement \(round)") else {
             stream.abort()
@@ -1743,6 +1853,38 @@ func aiP2RunStepLifecycleTests() {
               "#371 switch \(round): the new target accepts a newly registered run (\(before) -> \(fresh.enabledPacketCount))")
         robot = fresh
     }
+
+    #if DEBUG
+    // #429：收包线程晚一步入账的时候，停机前读到的使能包数不是最终值。挡住收包线程，让控制环发出去的使能包排在它后面。
+    do {
+        _ = try? host.handleControl("sim.stop", params: [:], session: "operator")
+        guard let held = startRobot("held receiver") else { return }
+        let hold = AIP2AdmitHold()
+        // 宿主以状态作答的方法统一包在 status 里
+        let armed = (try? host.handleControl("enable", params: aiP2Params(["duration": .double(10)]), session: "holder"))?["status"] ?? [:]
+        let reached = aiP2Wait { held.enabledPacketCount >= 3 }
+        held.hookBeforeAdmitForTest = hold.hook
+        defer { hold.release() }
+        check(armed["control"]["requested"].boolValue == true && reached,
+              "#429 setup: the holder enables and the simulator accounts a few enabled packets (\(held.enabledPacketCount))")
+        check(hold.waitUntilHeld(), "#429 setup: the receiver is held before admitting its next packet")
+        let parked = held.packetsSeen
+        Thread.sleep(forTimeInterval: 0.1)
+        check(held.packetsSeen == parked,
+              "#429 setup: nothing is admitted while the receiver is held (\(parked) -> \(held.packetsSeen))")
+        _ = try? host.handleControl("disable", params: [:], session: "holder")
+        let stale = held.enabledPacketCount
+        hold.release()
+        let settled = aiP2AccountedEnabledPackets(held)
+        let settledSeen = held.packetsSeen
+        _ = aiP2Wait { held.packetsSeen >= settledSeen + 20 }
+        check(settled > stale,
+              "#429: enabled packets sent before the stop are admitted once the receiver is released (\(stale) -> \(settled))")
+        check(held.enabledPacketCount == settled,
+              "#429: the reading behind the receive barrier is final (\(settled) -> \(held.enabledPacketCount))")
+        held.hookBeforeAdmitForTest = nil
+    }
+    #endif
 }
 
 // MARK: #282：sim stop 之后 status 与 watch 不再报上一台机器人
@@ -1781,17 +1923,13 @@ func aiP2SimStopStatusTests() {
         check(false, "the simulator is up for the sim-stop-status case")
         return
     }
-    let armed = aiP2Call(alice, "enable", aiP2Params(["duration": .double(10)]))["status"]
-    let keeper = AIP2Keeper(client: alice, leaseID: armed["lease"]["id"].intValue ?? 0)
-    let live = aiP2Wait {
-        let robot = aiP2Snapshot(bob)["robot"]
-        return robot["connected"].boolValue == true && robot["enabledReported"].boolValue == true
-            && robot["robotCode"].boolValue == true && robot["host"].stringValue == "127.0.0.1"
-            && robot["batteryVolts"].doubleValue != nil
-    }
-    let reported = aiP2Snapshot(bob)["robot"]
-    check(live && reported != aiP2NoRobot, "#282 setup: enabled under a lease, and the status says so (\(reported))")
-    guard live else { return }
+    let armed = aiP2EnableUnderKeeper(alice: alice, bob: bob)
+    check(armed.live && armed.reported != aiP2NoRobot,
+          "#282 setup: enabled under a lease, and the status says so (\(armed.reported))")
+    guard armed.live else { return }
+    let keeper = armed.keeper
+    // 往后不论从哪条路返回，都先叫停续租线程再回到外层：它比外层关会话的 defer 晚登记，所以先执行
+    defer { keeper.stop() }
 
     let stopBegan = aiP2Now()
     let stop = aiP2Call(bob, "sim.stop")
@@ -1953,6 +2091,91 @@ func aiP2SimStopStatusTests() {
     }
     direct.detach()
     directRobot.stop()
+}
+
+/// #282 那一段的布景：使能、起续租线程、等到状态报「已使能」。timeout 是等使能的上限。
+/// 等到了，续租线程还在续，调用方用完必须 stop()；没等到，线程在返回之前已经停掉（#376）。
+private func aiP2EnableUnderKeeper(alice: AIIPCClient, bob: AIIPCClient, timeout: TimeInterval = 4)
+    -> (keeper: AIP2Keeper, live: Bool, reported: AIJSON) {
+    let armed = aiP2Call(alice, "enable", aiP2Params(["duration": .double(10)]))["status"]
+    let keeper = AIP2Keeper(client: alice, leaseID: armed["lease"]["id"].intValue ?? 0)
+    let live = aiP2Wait(timeout: timeout) {
+        let robot = aiP2Snapshot(bob)["robot"]
+        return robot["connected"].boolValue == true && robot["enabledReported"].boolValue == true
+            && robot["robotCode"].boolValue == true && robot["host"].stringValue == "127.0.0.1"
+            && robot["batteryVolts"].doubleValue != nil
+    }
+    let reported = aiP2Snapshot(bob)["robot"]
+    // 没等到使能，调用方就要提前返回、随后关掉这个会话：续租线程必须先在这里停下再交还控制权。
+    // 线程还醒着就去碰一个关掉的会话，和同一个会话不能并发使用是一条线上的事（#334、#339）
+    if !live { keeper.stop() }
+    return (keeper, live, reported)
+}
+
+// MARK: #376：等使能超时的返回路径，先停续租线程再关会话
+
+/// 可控的未使能夹具：测试自己持有一台仿真机器人，宿主经闸门挂上来，闸门扣住使能包。
+/// 使能成功、租约真在手里、续租线程真在续，机器人却永远收不到使能、不回报已使能，等使能必然超时。
+/// 走的就是 aiP2SimStopStatusTests 等使能的那条路，只是把上限压短。
+func aiP2KeeperStopsOnTimeoutTests() {
+    guard let rig = try? AIPhase2Rig(label: "keeper-timeout") else {
+        check(false, "the keeper-timeout rig is built")
+        return
+    }
+    defer { rig.cleanup() }
+    try? rig.host.start()
+    let alice = rig.client()
+    let bob = rig.client()
+    defer { alice.close(); bob.close() }
+    let robot = AISimRobot()
+    do {
+        try robot.start()
+    } catch {
+        check(false, "#376: the gated simulator starts (\(error))")
+        return
+    }
+    defer { robot.stop() }
+    guard let bound = robot.endpoint, let gate = try? AIP2RobotGate(robotPort: bound.controlPort) else {
+        check(false, "#376: the gated simulator reports its endpoint and the gate opens")
+        return
+    }
+    defer { gate.stop() }
+    gate.holdEnabledRequests()
+    let attached = aiP2Call(alice, "sim.start", aiP2Params(["host": "127.0.0.1", "controlPort": .int(Int64(gate.port)),
+                                                            "ntPort": .int(Int64(bound.ntPort))]))
+    let linked = aiP2Wait {
+        let status = aiP2Snapshot(bob)["robot"]
+        return status["connected"].boolValue == true && status["robotCode"].boolValue == true
+    }
+    check(attached["connected"].boolValue == true && linked && attached["simulator"]["mode"].stringValue == "attached",
+          "#376 setup: the host attaches to the gated simulator (\(attached))")
+    guard attached["connected"].boolValue == true, linked else { return }
+
+    let outcome = aiP2EnableUnderKeeper(alice: alice, bob: bob, timeout: 0.5)
+    let keeper = outcome.keeper
+    let during = aiP2Snapshot(bob)
+    check(!outcome.live && during["control"]["enabled"].boolValue == true && during["lease"] != .null
+              && during["robot"]["enabledReported"].boolValue == false && !robot.isEnabledNow
+              && robot.enabledPacketCount == 0 && gate.heldEnabledRequestCount > 0,
+          "#376 setup: armed under a real lease while the robot never sees an enabled packet "
+              + "(live \(outcome.live), enabled \(during["control"]["enabled"]), lease \(during["lease"]), "
+              + "enabledReported \(during["robot"]["enabledReported"]), robot packets \(robot.enabledPacketCount), held \(gate.heldEnabledRequestCount))")
+    // 返回那一刻线程是不是已经离开了会话
+    let leftAtReturn = keeper.hasLeft
+    let atExit = keeper.attempts
+    // 调用方照常关会话；隔三个续租周期再数线程碰会话的次数，一次都不许多
+    alice.close()
+    Thread.sleep(forTimeInterval: 0.6)
+    let afterClose = keeper.attempts
+    // 夹具自己的收尾：上面要是没停，在这里停，不让线程跑进后面的用例
+    keeper.stop()
+    check(!outcome.live && keeper.renewals >= 1 && atExit >= 1,
+          "#376 setup: the keeper really renewed while it waited (\(keeper.renewals) renewals, \(atExit) attempts)")
+    check(leftAtReturn,
+          "#376: on the timeout path the renewal thread has left the session before the caller gets control back (hasLeft \(leftAtReturn))")
+    check(afterClose == atExit,
+          "#376: after the timeout exit nothing touches the closed session (\(atExit) -> \(afterClose) attempts)")
+    check(keeper.hasLeft, "#376: no renewal thread is left behind (hasLeft \(keeper.hasLeft))")
 }
 
 // MARK: #206：Practice 延迟段始终失能，安全事件立即中止
@@ -2780,6 +3003,7 @@ func aiP2ProcessDaemonTests() {
         return
     }
     defer { rig.cleanup() }
+    rig.handoffAuditToExternalHost()
     func cli(_ arguments: [String], timeout: TimeInterval = 25) -> AIP2ProcessRun? {
         aiP2RunProcess(executable, arguments, rig.environment, timeout: timeout)
     }
@@ -2787,7 +3011,7 @@ func aiP2ProcessDaemonTests() {
     // 没有无头宿主：sim start 自己拉起一个，结果里带上它的进程号
     let firstRun = cli(["sim", "start", "--sim", "embedded"])
     guard let first = firstRun, first.code == 0 else {
-        check(false, "sim start succeeds with no host running (\(firstRun?.err ?? aiP2ProcessProblem()))")
+        check(false, "sim start succeeds with no host running (\(firstRun?.err ?? aiP2ProcessProblem()); stdout=\(firstRun?.out ?? "nil"))")
         return
     }
     let daemon = first.first["result"]["daemon"]
@@ -2847,6 +3071,7 @@ func aiP2ProcessKillTests() {
         return
     }
     defer { rig.cleanup() }
+    rig.handoffAuditToExternalHost()
     // 守护进程由测试程序自己拉起：结束时好收
     let daemon = AIP2ProcessHandle(executable: executable, arguments: ["daemon"], environment: rig.environment)
     do {
@@ -3116,6 +3341,7 @@ func aiP2ProcessSimStopStatusTests() {
         return
     }
     defer { rig.cleanup() }
+    rig.handoffAuditToExternalHost()
     // 守护进程由测试程序自己拉起：结束时好收
     let daemon = AIP2ProcessHandle(executable: executable, arguments: ["daemon"], environment: rig.environment)
     do {
@@ -3278,5 +3504,117 @@ func aiP2ProcessRunStepSignalTests() {
     let after = aiP2Snapshot(probe)
     check(robot.enabledPacketCount == enabledBefore && after["control"]["enabled"].boolValue == false && released,
           "the quiet-phase signal never enables the robot and releases the run (packets \(enabledBefore) → \(robot.enabledPacketCount))")
+    #endif
+}
+
+// MARK: #402：两个真的 CLI，租约持有者收到停机信号时另一个的试验在准备期
+
+func aiP2ProcessTwoSessionStopTests() {
+    #if os(Windows)
+    check(true, "Windows uses session teardown rather than POSIX signals")
+    #else
+    guard let executable = aiP2CLIExecutable() else {
+        print("  SKIP  aiPhase2ProcessTwoSessionStop: the CLI is not built next to the test program")
+        return
+    }
+    guard let rig = try? AIPhase2Rig(label: "proc-two-session-stop") else {
+        check(false, "the two-session stop rig is built")
+        return
+    }
+    defer { rig.cleanup() }
+    try? rig.host.start()
+    let probe = rig.client()
+    defer { probe.close() }
+    _ = aiP2Call(probe, "sim.start", ["simulator": "embedded"])
+    guard let robot = rig.host.plane.embeddedSimulator else {
+        check(false, "the two-session simulator is directly observable")
+        return
+    }
+    func snapshot() -> AIJSON { aiP2Snapshot(probe) }
+    func launch(_ arguments: [String], _ moment: String) -> AIP2ProcessHandle? {
+        let handle = AIP2ProcessHandle(executable: executable, arguments: arguments, environment: rig.environment)
+        do {
+            try handle.start()
+        } catch {
+            check(false, "#402: the \(moment) process starts")
+            return nil
+        }
+        return handle
+    }
+    /// 两个进程无论从哪条路退出都要收掉：还在跑的 Process 被释放会让测试进程崩掉
+    func settle(_ handle: AIP2ProcessHandle, timeout: TimeInterval) -> AIP2ProcessRun? {
+        let run = handle.collect(timeout: timeout)
+        if run == nil {
+            handle.hardKill()
+            _ = handle.collect(timeout: 3)
+        }
+        return run
+    }
+
+    guard let holder = launch(["enable", "--duration", "10"], "enable") else { return }
+    guard aiP2Wait(timeout: 8, {
+        let status = snapshot()
+        return status["control"]["enabled"].boolValue == true && status["robot"]["enabledReported"].boolValue == true
+    }) else {
+        check(false, "#402: the enable process enables the robot")
+        _ = settle(holder, timeout: 3)
+        return
+    }
+    // 试验的进程在租约使能之后才登记：它准备 2 秒，这期间租约的持有者收到停机信号
+    guard let runner = launch(["run-step", "--duration", "0.4", "--settle-ms", "2000", "--sample", "/Tuning/measurement"],
+                              "run-step") else {
+        _ = settle(holder, timeout: 3)
+        return
+    }
+    let registered = aiP2Wait(timeout: 8, {
+        let status = snapshot()
+        return status["control"]["runStepActive"].boolValue == true && status["lease"] != .null
+            && status["control"]["enabled"].boolValue == true
+    })
+    check(registered, "#402: the trial registers while the lease is still enabled")
+    guard registered else {
+        _ = settle(runner, timeout: 3)
+        _ = settle(holder, timeout: 3)
+        return
+    }
+
+    holder.requestStop()
+    let holderRun = settle(holder, timeout: 5)
+    let runnerRun = settle(runner, timeout: 8)
+    let disabled = aiP2WaitForEnd(timeout: 2) { robot.isEnabledNow }
+    // 机器人回报的使能位是宿主一侧的镜像，控制环下一拍排空应答时才落回；停机前见过它为 true，这里等它落回
+    let reportedOff = aiP2WaitForEnd(timeout: 2) { snapshot()["robot"]["enabledReported"].boolValue == true }
+    let after = snapshot()
+    // 持有者：自己先发带原因的 disable，再以 ABORTED_BY_HUMAN 退出。它的租约按停机信号记，说法只有它自己的
+    check(holderRun?.code == AIErrorCode.abortedByHuman.exitCode
+          && holderRun?.err.contains("ABORTED_BY_HUMAN: stopped_by_signal") == true,
+          "#402: the signalled enable process disables first and exits 8 (\(holderRun?.err ?? ""))")
+    let holderLast = holderRun?.lines.last ?? [:]
+    check(holderLast["disabled"].boolValue == true && holderLast["byOwner"].boolValue == true
+          && holderLast["lastEnd"]["code"].stringValue == "ABORTED_BY_HUMAN"
+          && holderLast["lastEnd"]["reason"].stringValue == "stopped_by_signal"
+          && after["lastEnd"] == holderLast["lastEnd"],
+          "#402: the holder's lease is on record as stopped by its own signal "
+              + "(reply \(holderLast["lastEnd"]), status \(after["lastEnd"]))")
+    // 试验：对它来说这是另一个会话的停机请求，以 18 退出
+    let runnerLast = runnerRun?.lines.last ?? [:]
+    check(runnerRun?.code == AIErrorCode.abortedByStopRequest.exitCode
+          && runnerRun?.err.contains("ABORTED_BY_STOP_REQUEST: disabled_by_stop_request") == true
+          && runnerLast["error"]["code"].stringValue == "ABORTED_BY_STOP_REQUEST"
+          && runnerLast["error"]["message"].stringValue == "disabled_by_stop_request"
+          && runnerLast["result"]["status"].stringValue == "aborted"
+          && runnerLast["result"]["code"].stringValue == "ABORTED_BY_STOP_REQUEST"
+          && runnerLast["result"]["reason"].stringValue == "disabled_by_stop_request",
+          "#402: the preparing run-step process is aborted by the stop request and exits 18 (\(runnerRun?.err ?? ""); "
+              + "error \(runnerLast["error"]["code"]) \(runnerLast["error"]["message"]), "
+              + "result \(runnerLast["result"]["status"]) \(runnerLast["result"]["code"]) \(runnerLast["result"]["reason"]))")
+    check(disabled.map { $0 < 1 } == true && reportedOff != nil
+              && after["control"]["enabled"].boolValue == false
+              && after["control"]["runStepActive"].boolValue == false && after["lease"] == .null
+              && after["robot"]["enabledReported"].boolValue == false,
+          "#402: both processes are gone, the robot is disabled and nothing is left enabled "
+              + "(after \(disabled.map { "\($0)s" } ?? "never"), reported off \(reportedOff.map { "\($0)s" } ?? "never"), "
+              + "control \(after["control"]["enabled"])/\(after["control"]["runStepActive"]), "
+              + "lease \(after["lease"]), robot \(after["robot"]["enabledReported"]))")
     #endif
 }

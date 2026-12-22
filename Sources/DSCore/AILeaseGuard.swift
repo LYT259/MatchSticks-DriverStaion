@@ -133,6 +133,7 @@ public final class AILeaseGuard: @unchecked Sendable {
         public var activeLease: Lease?
         public var leaseSecondsRemaining: Double?
         public var hardStopSecondsRemaining: Double?
+        /// 空闲撤权倒计时。计时器不在走时为 nil，json 里省略这个键（ADR-0025：缺少倒计时表示该计时器未启用）。
         public var idleSecondsRemaining: Double?
         public var breakerCoolingSecondsRemaining: Double?
         public var breakerRejectionsInWindow: Int
@@ -310,8 +311,7 @@ public final class AILeaseGuard: @unchecked Sendable {
             coolingUntil = nil
             pendingEvents.append(.breakerCooldownEnded)
         }
-        if lease == nil, !idleDowngraded, policy.level > timing.idleRevokeTarget,
-           now - lastActivityAt >= policy.guardrails.idleRevokeSeconds {
+        if idleRevokeArmedLocked, now - lastActivityAt >= policy.guardrails.idleRevokeSeconds {
             idleDowngraded = true
             pendingEvents.append(.idleRevoked(from: policy.level, to: timing.idleRevokeTarget))
         }
@@ -362,6 +362,8 @@ public final class AILeaseGuard: @unchecked Sendable {
     }
 
     /// 只读摘要。不改变任何状态；到期的租约由 pollDue 处理。
+    /// idleSecondsRemaining 只在空闲撤权计时器真的在走时才有值（#397）：Off、Read-Only 这类不高于撤权落点的档位，
+    /// 持有租约或已经降级时都是 nil，快照里不出现这个键，宿主与界面不该凭空画一个倒计时。
     public func summary() -> Summary {
         lock.lock()
         defer { lock.unlock() }
@@ -372,7 +374,7 @@ public final class AILeaseGuard: @unchecked Sendable {
         if let current = lease {
             leaseRemaining = Self.rounded(current.renewalDeadline - now)
             hardStopRemaining = Self.rounded(current.hardStopAt - now)
-        } else {
+        } else if idleRevokeArmedLocked {
             idleRemaining = Self.rounded(policy.guardrails.idleRevokeSeconds - (now - lastActivityAt))
         }
         let coolingRemaining = coolingUntil.map { Self.rounded($0 - now) }
@@ -403,6 +405,13 @@ public final class AILeaseGuard: @unchecked Sendable {
     private var effectiveLevelLocked: AIPermissionLevel {
         if idleDowngraded, timing.idleRevokeTarget < policy.level { return timing.idleRevokeTarget }
         return policy.level
+    }
+
+    /// 空闲撤权计时器此刻在不在走：没有租约、还没降过级、配置档位高于撤权落点。
+    /// pollDue 按它决定要不要降级，summary 按它决定要不要下发 idleSecondsRemaining（#397），两处共用这一个判据。
+    /// 落点按 timing.idleRevokeTarget 的真实值比，不写死成 Read-Only：落点是 Off 时 Read-Only 档同样在撤权范围内。
+    private var idleRevokeArmedLocked: Bool {
+        lease == nil && !idleDowngraded && policy.level > timing.idleRevokeTarget
     }
 
     private func effectivePolicyLocked() -> AIPolicy {

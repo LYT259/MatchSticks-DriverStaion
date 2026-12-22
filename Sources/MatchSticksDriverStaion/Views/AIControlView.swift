@@ -74,17 +74,27 @@ struct AIStatusBadge: View {
 struct AIControlView: View {
     let model: DSModel
     var openPermissions: () -> Void = {}
+    var skipInitialAuditReload = false
 
     @State private var draft = AIPolicyDraft()
     @State private var draftDirty = false
     @State private var draftValidationError: String? = nil
 
-    @State private var auditPageSize = 50
-    @State private var auditCursorStack: [Int64?] = [nil]
-    @State private var auditExportMessage: String? = nil
-    @State private var auditExportIsError = false
+    @State private var auditPagination: AIAuditPaginationState
 
     @ObservedObject private var language = LanguageManager.shared
+
+    init(
+        model: DSModel,
+        openPermissions: @escaping () -> Void = {},
+        initialAuditPagination: AIAuditPaginationState = AIAuditPaginationState(),
+        skipInitialAuditReload: Bool = false
+    ) {
+        self.model = model
+        self.openPermissions = openPermissions
+        self.skipInitialAuditReload = skipInitialAuditReload
+        self._auditPagination = State(initialValue: initialAuditPagination)
+    }
 
     private var snapshot: AIControlSnapshot { model.aiState }
 
@@ -106,7 +116,7 @@ struct AIControlView: View {
         .onAppear {
             model.refreshAIState()
             if !draftDirty { draft.load(from: snapshot.policy) }
-            reloadAuditFromStart()
+            if !skipInitialAuditReload { reloadAuditFromStart() }
             if model.aiCLIHealth == nil {
                 _ = model.runAICLIAction(.health)
             }
@@ -1269,8 +1279,7 @@ struct AIControlView: View {
 
     private var auditLogPanel: some View {
         let page = model.aiAuditPage
-        let currentCursor = auditCursorStack.last ?? nil
-        let pageNumber = auditCursorStack.count
+        let pageNumber = auditPagination.pageNumber
 
         return DSPanel(title: tr("审计日志"),
                        subtitle: tr("按追加序号倒序分页，不受系统校时影响；导出不含会话凭据，保存位置由系统对话框选定。")) {
@@ -1279,18 +1288,18 @@ struct AIControlView: View {
                     HStack(spacing: 10) {
                         auditControlsLeft(pageNumber: pageNumber)
                         Spacer(minLength: 8)
-                        auditControlsRight(page: page, currentCursor: currentCursor)
+                        auditControlsRight(page: page)
                     }
                     VStack(alignment: .leading, spacing: 10) {
                         auditControlsLeft(pageNumber: pageNumber)
-                        auditControlsRight(page: page, currentCursor: currentCursor)
+                        auditControlsRight(page: page)
                     }
                 }
 
-                if let msg = auditExportMessage, !msg.isEmpty {
+                if let msg = auditPagination.exportMessage, !msg.isEmpty {
                     inlineNotice(
-                        symbol: auditExportIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
-                        color: auditExportIsError ? DSTheme.danger : DSTheme.success,
+                        symbol: auditPagination.exportIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                        color: auditPagination.exportIsError ? DSTheme.danger : DSTheme.success,
                         text: msg
                     )
                 }
@@ -1324,10 +1333,10 @@ struct AIControlView: View {
             DSSegmentedControl(
                 title: tr("每页条数"),
                 selection: Binding(
-                    get: { auditPageSize },
+                    get: { auditPagination.pageSize },
                     set: { newSize in
-                        auditPageSize = newSize
-                        reloadAuditFromStart()
+                        let request = auditPagination.selectPageSize(newSize)
+                        model.loadAIAuditPage(before: request.before, limit: request.limit)
                     }
                 ),
                 options: [
@@ -1345,7 +1354,7 @@ struct AIControlView: View {
         }
     }
 
-    private func auditControlsRight(page: AIAuditPageResult, currentCursor: Int64?) -> some View {
+    private func auditControlsRight(page: AIAuditPageResult) -> some View {
         HStack(spacing: 8) {
             Button(tr("刷新"), systemImage: "arrow.clockwise") {
                 reloadAuditFromStart()
@@ -1353,26 +1362,24 @@ struct AIControlView: View {
             .buttonStyle(DSActionStyle())
 
             Button(tr("上一页"), systemImage: "chevron.left") {
-                guard auditCursorStack.count > 1 else { return }
-                auditCursorStack.removeLast()
-                model.loadAIAuditPage(before: auditCursorStack.last ?? nil, limit: auditPageSize)
+                guard let request = auditPagination.stepPrevious() else { return }
+                model.loadAIAuditPage(before: request.before, limit: request.limit)
             }
             .buttonStyle(DSActionStyle())
-            .disabled(auditCursorStack.count <= 1)
+            .disabled(!auditPagination.canGoPrevious)
 
             Button(tr("下一页"), systemImage: "chevron.right") {
-                guard let next = page.nextBefore else { return }
-                auditCursorStack.append(next)
-                model.loadAIAuditPage(before: next, limit: auditPageSize)
+                guard let request = auditPagination.stepNext(from: page) else { return }
+                model.loadAIAuditPage(before: request.before, limit: request.limit)
             }
             .buttonStyle(DSActionStyle())
-            .disabled(page.nextBefore == nil)
+            .disabled(page.nextBefore == nil || page.errorMessage != nil)
 
             Button(tr("导出 JSONL…"), systemImage: "square.and.arrow.up") {
-                exportCurrentAuditPage(before: currentCursor)
+                exportCurrentAuditPage(page: page)
             }
             .buttonStyle(DSActionStyle())
-            .disabled(page.records.isEmpty)
+            .disabled(page.records.isEmpty || page.errorMessage != nil)
         }
     }
 
@@ -1382,9 +1389,11 @@ struct AIControlView: View {
                 Text("#\(record.seq)")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(DSTheme.textSecondary)
+                    .fixedSize(horizontal: true, vertical: false)
                 Text(Self.auditTimeFormatter.string(from: record.time))
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(DSTheme.textSecondary)
+                    .fixedSize(horizontal: true, vertical: false)
                 DSBadge(
                     text: AIControlStrings.decisionLabel(record.decision),
                     color: decisionColor(record.decision),
@@ -1392,9 +1401,13 @@ struct AIControlView: View {
                 )
                 Text(record.action)
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 Text(tr("会话：%@", record.session))
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(DSTheme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 Spacer(minLength: 0)
             }
             if let code = record.errorCode, !code.isEmpty {
@@ -1403,11 +1416,15 @@ struct AIControlView: View {
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(DSTheme.danger)
                     .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else if let reason = record.reason, !reason.isEmpty {
                 Text(reason)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(DSTheme.textSecondary)
                     .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             if !record.paramsText.isEmpty {
                 Text(record.paramsText)
@@ -1424,28 +1441,31 @@ struct AIControlView: View {
     }
 
     private func reloadAuditFromStart() {
-        auditCursorStack = [nil]
-        model.loadAIAuditPage(before: nil, limit: auditPageSize)
+        let request = auditPagination.resetToFirstPage()
+        model.loadAIAuditPage(before: request.before, limit: request.limit)
     }
 
-    private func exportCurrentAuditPage(before: Int64?) {
-        switch model.exportAIAuditPageJSONL(before: before, limit: auditPageSize) {
+    private func exportCurrentAuditPage(page: AIAuditPageResult) {
+        switch model.exportDisplayedAIAuditPage(page) {
         case .failure(let error):
-            auditExportIsError = true
-            auditExportMessage = error.message
+            auditPagination.setExportStatus(message: error.message, isError: true)
         case .success(let payload):
             let panel = NSSavePanel()
             panel.canCreateDirectories = true
-            panel.nameFieldStringValue = "ai-audit-page-\(auditCursorStack.count).jsonl"
+            panel.nameFieldStringValue = "ai-audit-page-\(auditPagination.pageNumber).jsonl"
             panel.allowedContentTypes = [UTType(filenameExtension: "jsonl") ?? .plainText]
             guard panel.runModal() == .OK, let destination = panel.url else { return }
             do {
                 try Data(payload.jsonl.utf8).write(to: destination, options: .atomic)
-                auditExportIsError = false
-                auditExportMessage = tr("已导出当前页审计日志（JSONL）：%@", destination.lastPathComponent)
+                auditPagination.setExportStatus(
+                    message: tr("已导出当前页审计日志（JSONL）：%@", destination.lastPathComponent),
+                    isError: false
+                )
             } catch {
-                auditExportIsError = true
-                auditExportMessage = tr("写入导出文件失败：%@", error.localizedDescription)
+                auditPagination.setExportStatus(
+                    message: tr("写入导出文件失败：%@", error.localizedDescription),
+                    isError: true
+                )
             }
         }
     }

@@ -44,6 +44,33 @@ func enTableTests() {
     check(tr("正在后台下载新版本 %d%%（低优先级，可忽略，不影响使用）", 50).contains("50%"), "%% 字面百分号展开")
     check(tr("控制环吞吐：%.1f Hz（tx=%d rx=%d loss=%.1f%%）", 49.95, 100, 99, 1.0).hasPrefix("Control loop throughput: 50.0 Hz"), "多参数格式键")
     check(tr("模式切换：%@", "Test") == "Mode switched to Test", "失能状态切模式的英文日志")
+    check(tr("当前页审计日志加载失败，无法导出，请刷新后重试。")
+          == "The current audit page failed to load and cannot be exported. Refresh and try again.",
+          "#348 审计页加载失败导出阻断英文文案")
+    check(tr("当前页没有可导出的审计记录。")
+          == "There are no audit records on this page to export.",
+          "#348 空审计页导出阻断英文文案")
+    check(tr("当前展示的审计日志已因轮转或并发写入发生变化，已阻止导出；请刷新后重试。")
+          == "Displayed audit records changed due to log rotation or concurrent writes. Export was blocked; refresh and try again.",
+          "#348 轮转或并发写入导出阻断英文文案")
+    check(tr("导出的审计日志格式无效，已阻止保存；请刷新后重试。")
+          == "Exported audit data is malformed and was not saved. Refresh and try again.",
+          "#348 畸形 JSONL 导出阻断英文文案")
+    check(tr("拒绝使能：%@", tr("控制模式已切换为%@，请确认后重新使能。", tr("自动")))
+          == "Enable denied: Control mode switched to Autonomous. Confirm and enable again.",
+          "#403 模式切换拒绝使能英文文案（自动）")
+    check(tr("拒绝使能：%@", tr("控制模式已切换为%@，请确认后重新使能。", tr("遥控")))
+          == "Enable denied: Control mode switched to Teleoperated. Confirm and enable again.",
+          "#403 模式切换拒绝使能英文文案（遥控）")
+    check(tr("拒绝使能：%@", tr("控制模式已切换为%@，请确认后重新使能。", tr("测试")))
+          == "Enable denied: Control mode switched to Test. Confirm and enable again.",
+          "#403 模式切换拒绝使能英文文案（测试）")
+    check(tr("拒绝使能：%@", tr("控制状态正在变化，请重新确认。"))
+          == "Enable denied: Control state is changing. Confirm and try again.",
+          "#403 控制状态变化拒绝使能英文文案")
+    check(tr("拒绝使能：%@", tr("安全状态已变化，请重新确认。"))
+          == "Enable denied: Safety state changed. Confirm and try again.",
+          "#403 安全状态变化拒绝使能英文文案")
     check(tr("尚未连接机器人") == "Not Connected to Robot", "机器人页未连接空状态使用英文")
     check(tr("机器人输出") == "Robot Output", "动态 tr(rawValue) 来源名称：机器人输出")
     check(tr("错误与警告") == "Errors & Warnings", "动态 tr(rawValue) 来源名称：错误与警告")
