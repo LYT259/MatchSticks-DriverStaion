@@ -304,6 +304,13 @@ private func niCANDuplicateAndMixedTagTests() {
 // 只绑 127.0.0.1 上的临时端口（port 为 0 时由系统分配），不碰任何固定端口。它对描述符做过的每一个动作都经
 // NITelemetryResponderSockets 走：默认是真的 SocketCompat 调用，换成 NITelemetryResponderProbe，就能把应答线程
 // 钉在某一个真调用之前、记下每个调用的先后。#409 的回归靠这一点钉出确定的交错。
+//
+// 生命周期（#409）：描述符归应答线程一个人所有。start() 开好交给它，之后只在它退出时关，而且只关一次；
+// stop() 不碰描述符，只请它退出、把它从轮询等待里叫醒，等它的线程体返回才回来。线程体返回前的次序是定死的：
+// 摘下并关掉两个描述符 → 活线程数减一、通知 onWorkerExit → 标成关闭。stop() 等的就是最后这一下，所以它回来的时候
+// 线程体里已经没有一句会碰描述符的代码，端口也已经交还。之后 stop() 再等一小会儿，等内核把这条线程从进程里拆掉。
+// 等待都有上限：两个套接字都是非阻塞的，线程不会卡在系统调用里；stop() 最多等 limit 这么久。等不到只有两种情况，
+// 都返回 false，描述符仍归应答线程，由它退出时自己关——那时不能由别的线程去关，编号可能已经分给了别人的东西。
 
 /// 应答器对描述符做的全部动作
 private struct NITelemetryResponderSockets {
@@ -344,15 +351,114 @@ private enum NITelemetryResponderWorkers {
     static func leave() { lock.lock(); live -= 1; lock.unlock() }
 }
 
+#if os(Windows)
+// WinSDK 里带强制转换的宏（SYNCHRONIZE、WAIT_OBJECT_0、INVALID_HANDLE_VALUE）不保证能导入，按头文件的值写
+private let niTelemetryWindowsSynchronize: DWORD = 0x0010_0000
+private let niTelemetryWindowsWaitObject0: DWORD = 0
+
+/// 这条线程是不是已经退完了。线程对象一被触发就是退完了，不管还有没有谁握着它的句柄；
+/// 按线程号开它，开不出来（线程对象已经没了）也算退完了
+private func niTelemetryWindowsThreadTerminated(_ id: DWORD) -> Bool {
+    guard let handle = OpenThread(niTelemetryWindowsSynchronize, false, id) else { return true }
+    defer { _ = CloseHandle(handle) }
+    return WaitForSingleObject(handle, 0) == niTelemetryWindowsWaitObject0
+}
+
+/// 本进程此刻还没退完的线程号（工具帮助快照）。快照打不开返回 nil。
+/// 快照里带着已经退了、线程对象还没销毁的线程，所以逐个再问一遍
+private func niTelemetryWindowsThreadIDs() -> [DWORD]? {
+    guard let snapshot = CreateToolhelp32Snapshot(DWORD(TH32CS_SNAPTHREAD), 0),
+          UInt(bitPattern: snapshot) != UInt.max else { return nil }
+    defer { _ = CloseHandle(snapshot) }
+    var entry = THREADENTRY32()
+    entry.dwSize = DWORD(MemoryLayout<THREADENTRY32>.size)
+    var ids: [DWORD] = []
+    let process = GetCurrentProcessId()
+    var more = Thread32First(snapshot, &entry)
+    while more {
+        if entry.th32OwnerProcessID == process && !niTelemetryWindowsThreadTerminated(entry.th32ThreadID) {
+            ids.append(entry.th32ThreadID)
+        }
+        more = Thread32Next(snapshot, &entry)
+    }
+    return ids
+}
+#endif
+
+/// 应答线程在操作系统里的身份。线程体返回之后，内核还要一小会儿才把这条线程从进程里拆掉；
+/// stop() 拿它等到线程真的没了才回去，这样 stop() 返回之后数进程线程数的不会多数出一条
+private struct NITelemetryResponderThreadIdentity {
+    #if os(Windows)
+    let id: DWORD
+
+    /// 只能在应答线程自己身上取
+    static func current() -> NITelemetryResponderThreadIdentity { .init(id: GetCurrentThreadId()) }
+
+    /// 开不出线程对象，或者线程对象已经被触发，都是退掉了
+    var isGone: Bool { niTelemetryWindowsThreadTerminated(id) }
+
+    func release() {}
+    #elseif os(Linux)
+    let id: Int
+
+    /// 只能在应答线程自己身上取。走原始系统调用：glibc 和 musl 都有 syscall 与 SYS_gettid，gettid() 的包装不一定有
+    static func current() -> NITelemetryResponderThreadIdentity { .init(id: syscall(CLong(SYS_gettid))) }
+
+    /// 线程退掉之后，/proc 里它的那一项就没了
+    var isGone: Bool { access("/proc/self/task/\(id)", F_OK) != 0 }
+
+    func release() {}
+    #else
+    let port: mach_port_t
+
+    /// 只能在应答线程自己身上取。它给出的是这个端口的一份引用，之后要 release()
+    static func current() -> NITelemetryResponderThreadIdentity { .init(port: mach_thread_self()) }
+
+    /// 线程退掉之后，它自己的这个端口只剩一个 dead name。类型值照 mach/port.h 的 MACH_PORT_TYPE：
+    /// 1 左移 (right + 16) 位，dead name 的 right 是 4；那两个宏带强制转换，导不进来，这里按定义写
+    var isGone: Bool {
+        var type: mach_port_type_t = 0
+        return mach_port_type(mach_task_self_, port, &type) != KERN_SUCCESS || type == mach_port_type_t(1) << 20
+    }
+
+    func release() { _ = mach_port_deallocate(mach_task_self_, port) }
+    #endif
+}
+
 private final class NITelemetryLoopbackResponder: @unchecked Sendable {
-    private let lock = NSLock()
+    enum Lifecycle {
+        /// 刚建出来，什么都没开
+        case idle
+        /// start() 正在开套接字、绑端口
+        case starting
+        /// 应答线程在跑
+        case running
+        /// 两个描述符都关了，应答线程的线程体也返回了。之后不再变
+        case closed
+    }
+
+    /// stop() 默认最多等应答线程这么久。线程里的套接字都是非阻塞的，等的只是它从一次轮询等待里醒来
+    static let defaultStopWait: TimeInterval = 5
+    /// 线程体返回之后，等内核把这条线程拆掉的上限
+    private static let terminationWait: TimeInterval = 0.25
+    /// 没收到东西时，隔这么久再看一次套接字
+    private static let pollInterval: TimeInterval = 0.005
+
+    /// 一把锁连带条件变量，守住下面这些共享字段。stop() 和轮询等待都靠它叫醒对方
+    private let condition = NSCondition()
+    private var lifecycle: Lifecycle = .idle
+    private var stopRequested = false
     private var rxSock: Int32 = -1
     private var txSock: Int32 = -1
-    private var stopped = false
     private var response: Data
+    /// 应答线程的身份。stop() 从这条线程自己身上调的时候不能等自己
+    private var workerID: ObjectIdentifier?
+    /// 应答线程在操作系统里的身份。它退掉、也被 stop() 等到之后交还，交还后是 nil
+    private var workerIdentity: NITelemetryResponderThreadIdentity?
     private let requestedPort: UInt16
     private let sockets: NITelemetryResponderSockets
     private let onWorkerExit: () -> Void
+    /// 绑上的口。只在 start() 返回 true 之后有意义
     private(set) var port: UInt16 = 0
 
     /// port 为 0 时由系统分配
@@ -364,73 +470,159 @@ private final class NITelemetryLoopbackResponder: @unchecked Sendable {
         self.onWorkerExit = onWorkerExit
     }
 
+    var state: Lifecycle {
+        condition.lock()
+        defer { condition.unlock() }
+        return lifecycle
+    }
+
+    /// 两个描述符都关了，应答线程的线程体也返回了
+    var isReleased: Bool { state == .closed }
+
+    /// 只能起一次：起过（成败都算）或者停过，再起返回 false，什么都不碰
     func start() -> Bool {
-        rxSock = SocketCompat.udpSocket()
-        txSock = SocketCompat.udpSocket()
-        guard rxSock >= 0, txSock >= 0 else {
-            closeSockets()
+        condition.lock()
+        guard lifecycle == .idle else {
+            condition.unlock()
             return false
         }
-        _ = SocketCompat.setNonBlocking(rxSock)
-        var address = SocketCompat.loopbackAddress(port: requestedPort)
-        guard SocketCompat.bindSocket(rxSock, &address) == 0,
-              let local = SocketCompat.localAddress(rxSock) else {
-            closeSockets()
+        lifecycle = .starting
+        condition.unlock()
+
+        // 套接字在锁外开。开不出来、设不成非阻塞、绑不上口：只关自己刚开出来的那两个，再标成关闭。线程还没起，没人跟它抢
+        let rx = SocketCompat.udpSocket()
+        let tx = rx >= 0 ? SocketCompat.udpSocket() : -1
+        var local: SocketCompat.Address?
+        if rx >= 0, tx >= 0, SocketCompat.setNonBlocking(rx), SocketCompat.setNonBlocking(tx) {
+            var address = SocketCompat.loopbackAddress(port: requestedPort)
+            if SocketCompat.bindSocket(rx, &address) == 0 { local = SocketCompat.localAddress(rx) }
+        }
+        guard let local else {
+            release(rx, tx)
+            markClosed()
             return false
         }
+
+        condition.lock()
+        rxSock = rx
+        txSock = tx
         port = SocketCompat.port(of: local)
-        Thread.detachNewThread { [weak self] in
-            guard let responder = self else { return }
-            NITelemetryResponderWorkers.enter()
-            defer { NITelemetryResponderWorkers.leave() }
-            responder.loop()
-            responder.onWorkerExit()
-        }
+        lifecycle = .running
+        let thread = Thread { [self] in workerBody() }
+        thread.name = "matchsticks.driverstaion.tests.ni-telemetry-loopback-responder"
+        thread.start()
+        condition.unlock()
         return true
     }
 
     func setResponse(_ next: Data) {
-        lock.lock()
+        condition.lock()
         response = next
-        lock.unlock()
+        condition.unlock()
     }
 
-    func stop() {
-        lock.lock()
-        stopped = true
-        lock.unlock()
-        closeSockets()
-    }
-
-    private func closeSockets() {
-        if rxSock >= 0 {
-            sockets.shutdown(rxSock)
-            sockets.close(rxSock)
-            rxSock = -1
+    /// 停下。回来时两个描述符已经关掉、应答线程的线程体也已经返回，而且内核已经把这条线程从进程里拆掉了，
+    /// 不可能再有这个应答器的套接字调用，数进程线程数也不会多数出一条。
+    /// 返回 false：等满 limit 应答线程还没退完，或者是以应答线程自己的身份调的（等自己就是死锁，所以不等）。
+    /// 两种情况下描述符都还在应答线程手里，由它退出时关；之后再来 stop() 接着等，已经关了就直接返回 true
+    @discardableResult
+    func stop(waitingAtMost limit: TimeInterval = NITelemetryLoopbackResponder.defaultStopWait) -> Bool {
+        condition.lock()
+        stopRequested = true
+        condition.broadcast()                                             // 把停在轮询等待里的应答线程叫醒
+        if lifecycle == .idle { lifecycle = .closed }
+        let fromWorker = workerID == ObjectIdentifier(Thread.current)
+        let deadline = Date().addingTimeInterval(limit)
+        while lifecycle != .closed && !fromWorker {
+            if !condition.wait(until: deadline) { break }                 // 等满了
         }
-        if txSock >= 0 {
-            sockets.close(txSock)
-            txSock = -1
+        let closed = lifecycle == .closed
+        let identity = closed ? workerIdentity : nil
+        condition.unlock()
+        if let identity {
+            awaitTermination(of: identity, until: deadline)
         }
+        return closed
     }
 
-    private func loop() {
+    /// 线程体已经返回，等内核把这条线程拆掉（本机实测中位 10 微秒、最慢约 0.25 毫秒）。
+    /// 这一段另有上限，哪一端判不准也最多多等这么久，不占 stop() 的限额；到头了照旧回去。
+    /// 线程没了之后交还它的身份（macOS 上是端口引用）；几个 stop() 同时在等，也只交还一次
+    private func awaitTermination(of identity: NITelemetryResponderThreadIdentity, until deadline: Date) {
+        let until = min(deadline, Date().addingTimeInterval(Self.terminationWait))
+        while !identity.isGone && Date() < until {
+            Thread.sleep(forTimeInterval: 0.0002)
+        }
+        condition.lock()
+        if workerIdentity != nil && identity.isGone {
+            identity.release()
+            workerIdentity = nil
+        }
+        condition.unlock()
+    }
+
+    /// 应答线程的线程体。退出的次序是定死的，见文件头：描述符只在这里关，关一次；活线程数减一、通知 onWorkerExit
+    /// 都在标成关闭之前，stop() 等的是最后那一下
+    private func workerBody() {
+        NITelemetryResponderWorkers.enter()
+        condition.lock()
+        workerID = ObjectIdentifier(Thread.current)
+        workerIdentity = .current()
+        condition.unlock()
+        serveLoop()
+        condition.lock()
+        let rx = rxSock
+        let tx = txSock
+        rxSock = -1
+        txSock = -1
+        condition.unlock()
+        release(rx, tx)
+        NITelemetryResponderWorkers.leave()
+        onWorkerExit()
+        markClosed()
+    }
+
+    /// 每一轮先在锁里看一眼：停了就出去，没停才带着这一轮要用的两个描述符和应答内容去收发。收与发都在锁外，
+    /// 套接字都是非阻塞的，不会卡住；stop() 来了也不去动这两个描述符，只等这一轮做完
+    private func serveLoop() {
         var buffer = [UInt8](repeating: 0, count: 2048)
         while true {
-            lock.lock()
-            let shouldStop = stopped
+            condition.lock()
+            let shouldStop = stopRequested
             let current = response
-            lock.unlock()
-            if shouldStop { break }
+            let rx = rxSock
+            let tx = txSock
+            condition.unlock()
+            if shouldStop { return }
 
-            let received = sockets.receive(rxSock, &buffer, buffer.count)
+            let received = sockets.receive(rx, &buffer, buffer.count)
             if received.count <= 0 {
-                Thread.sleep(forTimeInterval: 0.005)
+                condition.lock()
+                if !stopRequested { _ = condition.wait(until: Date().addingTimeInterval(Self.pollInterval)) }
+                condition.unlock()
                 continue
             }
             guard NICodec.decodeControl(Data(buffer[0..<received.count])) != nil else { continue }
-            _ = sockets.send(txSock, current, received.source)
+            _ = sockets.send(tx, current, received.source)
         }
+    }
+
+    /// 关掉这两个描述符，接收的那个先中断再关。调用方是它们当时的唯一主人：刚开出来还没交出去，或者应答线程正在退出
+    private func release(_ rx: Int32, _ tx: Int32) {
+        if rx >= 0 {
+            sockets.shutdown(rx)
+            sockets.close(rx)
+        }
+        if tx >= 0 {
+            sockets.close(tx)
+        }
+    }
+
+    private func markClosed() {
+        condition.lock()
+        lifecycle = .closed
+        condition.broadcast()
+        condition.unlock()
     }
 }
 
@@ -486,8 +678,8 @@ private func niCANShortTagLoopbackTests() {
     defer {
         bridge.stop()
         responder.stop()
-        check(NITelemetryResponderWorkers.count == 0,
-              "#358 回环应答器：收尾的 stop() 返回那一刻应答线程已经退出（还活着 \(NITelemetryResponderWorkers.count) 条）")
+        check(responder.isReleased && NITelemetryResponderWorkers.count == 0,
+              "#358 回环应答器：收尾的 stop() 返回那一刻应答器已关闭、应答线程已经退出（状态 \(responder.state)，还活着 \(NITelemetryResponderWorkers.count) 条）")
     }
 
     check(niTelemetryWait(4.0) {
@@ -563,12 +755,13 @@ private func niCANShortTagCacheTests() {
 // MARK: 应答器的生命周期（#409）
 //
 // #409 的交错：应答线程读到 stopped == false、放开锁，还没去收；另一条线程 stop() 把两个描述符关掉、置成 -1，
-// stop() 已经返回了，应答线程这才去收，拿到的是 -1。这里用探针把应答线程钉在那一点上，钉住了再去 stop()，
+// stop() 已经返回，应答线程这才去收，拿到的是 -1。这里用探针把应答线程钉在那一点上，钉住了再去 stop()，
 // 每次运行都是同一个交错。修没修好只认探针记下的序号：stop() 返回之后没有新的收发；每一次收发用的都是还开着的
 // 描述符；套接字调用都在线程退出之前，线程退出在 stop() 返回之前；两个描述符各关一次；同一个口当场能重绑。
-// 线程那一项分两层：应答线程自己的账（NITelemetryResponderWorkers）在 stop() 返回那一刻必须是 0；全进程的
-// 线程数、套接字数只要求停完之后不长过启动前——进程里别的子系统的线程和套接字随时在来去，个数不要求相等。
-// 描述符同样按归属认：挂在本夹具端口上的套接字才算夹具的，不按全进程的 fd 号和个数差比。
+// 线程那一项分三层：应答线程自己的账（NITelemetryResponderWorkers）在 stop() 返回那一刻必须是 0；每一轮
+// stop() 返回那一刻，全进程的线程数回到这一轮启动前——stop() 等到内核把线程拆掉才回来，别的子系统的线程恰好
+// 在某一轮里来去会让那一轮对不上，所以留两轮余量；都停完之后，全进程的线程数、套接字数不长过启动前。
+// 描述符按归属认：挂在本夹具端口上的套接字才算夹具的，不按全进程的 fd 号和个数差比。
 
 /// 多个线程都要读的开关
 private final class NITelemetryResponderFlag: @unchecked Sendable {
@@ -824,24 +1017,16 @@ private func niTelemetryRebind(port: UInt16) -> NITelemetryRebind {
     #endif
 }
 
+/// 重绑这一项算不算过：当场绑上算过；被别的进程拿走了号只记一笔，也算过。本进程的套接字还占着、探针自己失灵，不过
+private func niTelemetryRebindSucceeded(_ rebind: NITelemetryRebind) -> Bool {
+    rebind == .rebound || rebind == .foreignHolder
+}
+
 /// 本进程此刻的线程数：macOS 数 Mach 线程，Linux 数 /proc/self/task，Windows 用工具帮助快照数本进程的线程。
 /// 量不到返回 nil，那一项就不量
 private func niTelemetryThreadCount() -> Int? {
     #if os(Windows)
-    // 失败时快照句柄是全 1 的指针（INVALID_HANDLE_VALUE 是带强制转换的宏，不保证能导入，按位比）
-    guard let snapshot = CreateToolhelp32Snapshot(DWORD(TH32CS_SNAPTHREAD), 0),
-          UInt(bitPattern: snapshot) != UInt.max else { return nil }
-    defer { _ = CloseHandle(snapshot) }
-    var entry = THREADENTRY32()
-    entry.dwSize = DWORD(MemoryLayout<THREADENTRY32>.size)
-    var count = 0
-    let process = GetCurrentProcessId()
-    var more = Thread32First(snapshot, &entry)
-    while more {
-        if entry.th32OwnerProcessID == process { count += 1 }
-        more = Thread32Next(snapshot, &entry)
-    }
-    return count
+    return niTelemetryWindowsThreadIDs()?.count
     #elseif os(Linux)
     return (try? FileManager.default.contentsOfDirectory(atPath: "/proc/self/task"))?.count
     #else
@@ -872,17 +1057,24 @@ private func niTelemetryClosedEachOnce(_ probe: NITelemetryResponderProbe) -> Bo
 }
 
 /// stop() 返回那一刻的核对（调用前先 probe.markStopReturned()）。只认探针记下的序号
-private func niResponderCheckStopped(_ probe: NITelemetryResponderProbe, port: UInt16, label: String) {
+private func niResponderCheckStopped(_ probe: NITelemetryResponderProbe,
+                                     responder: NITelemetryLoopbackResponder, label: String) {
     let late = probe.dataCallsAfterStop
     check(late.isEmpty, "\(label)：stop() 返回之后没有新的收发调用（\(late.count) 次：\(probe.timeline)）")
     let alive = NITelemetryResponderWorkers.count
     check(alive == 0, "\(label)：stop() 返回那一刻应答线程已经退出（还活着 \(alive) 条）")
+    check(responder.isReleased, "\(label)：stop() 返回时应答器已经关闭（状态 \(responder.state)）")
     let dataCalls = probe.events(of: [.receive, .send])
     check(dataCalls.allSatisfy { $0.fd >= 0 }, "\(label)：每一次收发用的都是还开着的描述符（\(probe.timeline)）")
     check(niTelemetryClosedEachOnce(probe), "\(label)：两个描述符各关闭一次（\(probe.timeline)）")
     check(probe.exitsBeforeStopReturns,
           "\(label)：套接字调用都在线程退出之前，线程退出在 stop() 返回之前（\(probe.timeline)）")
-    check(niTelemetryRebind(port: port) != .heldByOwnSocket, "\(label)：stop() 一返回，同一个口当场能重绑")
+    check(niTelemetryRebindSucceeded(niTelemetryRebind(port: responder.port)), "\(label)：stop() 一返回，同一个口当场能重绑")
+    #if !os(Windows)
+    // 收的那个套接字绑在这个口上，按口认得出；发的那个没绑地址，只认关闭记录
+    let onPort = niTelemetryOwnSockets(on: responder.port)
+    check(onPort.isEmpty, "\(label)：stop() 返回那一刻本进程已经没有套接字挂在这个口上（\(onPort)）")
+    #endif
     print("  #409 时序（\(label)）：\(probe.timeline)")
 }
 
@@ -924,6 +1116,7 @@ private func niResponderStopWhileParked(_ park: NITelemetryResponderProbe.Park, 
     thread.name = "matchsticks.driverstaion.tests.ni-telemetry-responder-stopper"
     thread.start()
     stopper = thread
+    // 给 stop() 50 毫秒去露出「不等应答线程就返回」的那一面。这不是在等谁退出：应答线程此刻正被钉着
     Thread.sleep(forTimeInterval: 0.05)
     check(!returned.isRaised, "#409 \(label)：应答线程还停在这一轮里时 stop() 不返回")
     probe.release()
@@ -932,7 +1125,103 @@ private func niResponderStopWhileParked(_ park: NITelemetryResponderProbe.Park, 
         let reply = niTelemetryReceive(sender, limit: 2)
         check(reply == response, "#409 \(label)：放行后那一次应答真的发出来了")
     }
-    niResponderCheckStopped(probe, port: responder.port, label: "#409 \(label)")
+    niResponderCheckStopped(probe, responder: responder, label: "#409 \(label)")
+}
+
+/// 多条线程各自交回的结果
+private final class NITelemetryResponderOutcomes: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Bool] = []
+    func append(_ value: Bool) { lock.lock(); values.append(value); lock.unlock() }
+    var all: [Bool] { lock.lock(); defer { lock.unlock() }; return values }
+}
+
+/// 应答线程里那次 stop() 的结果
+private final class NITelemetryResponderStopAttempt: @unchecked Sendable {
+    private let lock = NSLock()
+    private var attempted = false
+    private var released = false
+    private var seconds: TimeInterval = 0
+
+    func record(released: Bool, seconds: TimeInterval) {
+        lock.lock()
+        attempted = true
+        self.released = released
+        self.seconds = seconds
+        lock.unlock()
+    }
+    var hasAttempted: Bool { lock.lock(); defer { lock.unlock() }; return attempted }
+    var hasReleased: Bool { lock.lock(); defer { lock.unlock() }; return released }
+    var elapsed: TimeInterval { lock.lock(); defer { lock.unlock() }; return seconds }
+}
+
+/// 让应答线程里的代码够得着还没建出来的应答器
+private final class NITelemetryResponderLateReference: @unchecked Sendable {
+    weak var responder: NITelemetryLoopbackResponder?
+}
+
+/// 等不到就回来，而且不去碰描述符：应答线程被钉住时 stop(waitingAtMost:) 等满就返回 false，两个描述符还开着，
+/// 也没有谁去关；放行之后它自己退出、自己关，之后再来 stop() 立刻返回 true
+private func niResponderStopWaitIsBounded() {
+    let label = "#409 等待有上限"
+    let probe = NITelemetryResponderProbe()
+    let responder = NITelemetryLoopbackResponder(
+        response: niTelemetryData(), sockets: probe.sockets, onWorkerExit: probe.workerExited)
+    defer {
+        probe.release()
+        responder.stop()
+    }
+    probe.parkNext(.receive)
+    guard responder.start(), probe.callEntered.wait(timeout: .now() + .seconds(5)) == .success else {
+        check(false, "\(label)：应答线程停在真套接字调用之前")
+        return
+    }
+    let socketsHeld = niTelemetrySocketCount()
+    let began = Date()
+    let released = responder.stop(waitingAtMost: 0.2)
+    let elapsed = Date().timeIntervalSince(began)
+    check(!released && !responder.isReleased && elapsed >= 0.2 && elapsed < 5,
+          "\(label)：应答线程退不完，stop() 等满 0.2 秒就回来，报还没关闭（返回 \(released)，等了 \(String(format: "%.2f", elapsed)) 秒）")
+    check(probe.events(of: [.shutdown, .close]).isEmpty && NITelemetryResponderWorkers.count == 1
+              && niTelemetrySocketCount() == socketsHeld,
+          "\(label)：等不到的时候没有谁去关描述符，应答线程和两个套接字都还在")
+    probe.release()
+    check(niTelemetryWait(5, { responder.isReleased }), "\(label)：放行之后应答线程自己退出、自己关")
+    check(niTelemetryClosedEachOnce(probe) && NITelemetryResponderWorkers.count == 0,
+          "\(label)：放行之后两个描述符各关闭一次，没有应答线程留下（\(probe.timeline)）")
+    let again = Date()
+    check(responder.stop() && Date().timeIntervalSince(again) < 1, "\(label)：已经关闭之后再 stop() 立刻返回 true")
+    check(niTelemetryRebindSucceeded(niTelemetryRebind(port: responder.port)), "\(label)：口也交还了")
+}
+
+/// 从应答线程自己身上 stop()：等自己就是死锁，所以不等，当场回来报还没关闭；线程体接着走完，退出时自己关
+private func niResponderStopFromWorker() {
+    let label = "#409 应答线程自己 stop"
+    let probe = NITelemetryResponderProbe()
+    let attempt = NITelemetryResponderStopAttempt()
+    let reference = NITelemetryResponderLateReference()
+    var sockets = probe.sockets
+    let plainReceive = sockets.receive
+    sockets.receive = { fd, buffer, count in
+        let began = Date()
+        let released = reference.responder?.stop(waitingAtMost: 5) ?? false
+        attempt.record(released: released, seconds: Date().timeIntervalSince(began))
+        return plainReceive(fd, buffer, count)
+    }
+    let responder = NITelemetryLoopbackResponder(
+        response: niTelemetryData(), sockets: sockets, onWorkerExit: probe.workerExited)
+    reference.responder = responder
+    guard responder.start() else {
+        check(false, "\(label)：应答器绑上回环临时端口")
+        return
+    }
+    check(niTelemetryWait(5, { attempt.hasAttempted }), "\(label)：应答线程在第一次收之前调了一次 stop()")
+    check(!attempt.hasReleased && attempt.elapsed < 1,
+          "\(label)：从应答线程自己身上 stop() 不等自己，当场回来报还没关闭（返回 \(attempt.hasReleased)，等了 \(String(format: "%.3f", attempt.elapsed)) 秒）")
+    check(niTelemetryWait(5, { responder.isReleased }), "\(label)：线程体接着走完，退出时自己关")
+    check(niTelemetryClosedEachOnce(probe) && NITelemetryResponderWorkers.count == 0,
+          "\(label)：两个描述符各关闭一次，没有应答线程留下（\(probe.timeline)）")
+    check(responder.stop(), "\(label)：之后测试线程再 stop() 立刻返回 true")
 }
 
 /// 几条线程同时 stop()：都返回，描述符还是各关一次，没有应答线程留下
@@ -947,11 +1236,10 @@ private func niResponderRepeatedStop() {
         return
     }
     let stoppers = 4
-    let returned = (0..<stoppers).map { _ in NITelemetryResponderFlag() }
-    let threads = returned.map { flag -> Thread in
+    let outcomes = NITelemetryResponderOutcomes()
+    let threads = (0..<stoppers).map { _ -> Thread in
         let thread = Thread {
-            responder.stop()
-            flag.raise()
+            outcomes.append(responder.stop())
         }
         thread.name = "matchsticks.driverstaion.tests.ni-telemetry-responder-stopper"
         thread.start()
@@ -959,12 +1247,14 @@ private func niResponderRepeatedStop() {
     }
     let joined = threads.map { niTelemetryJoin($0, limit: 5) }
     probe.markStopReturned()
-    check(joined.allSatisfy { $0 } && returned.allSatisfy(\.isRaised), "\(label)：\(stoppers) 条线程同时 stop()，都返回")
+    check(joined.allSatisfy { $0 } && outcomes.all.count == stoppers && outcomes.all.allSatisfy { $0 },
+          "\(label)：\(stoppers) 条线程同时 stop()，都返回 true（返回 \(outcomes.all)）")
+    check(responder.isReleased, "\(label)：都返回之后应答器是关闭状态（状态 \(responder.state)）")
     check(niTelemetryClosedEachOnce(probe), "\(label)：同时来、连着来，两个描述符还是各关闭一次（\(probe.timeline)）")
     let alive = NITelemetryResponderWorkers.count
     check(alive == 0, "\(label)：都返回之后没有应答线程活着（还活着 \(alive) 条）")
     check(probe.dataCallsAfterStop.isEmpty, "\(label)：stop() 返回之后没有新的收发调用")
-    check(niTelemetryRebind(port: responder.port) != .heldByOwnSocket, "\(label)：同一个口当场能重绑")
+    check(niTelemetryRebindSucceeded(niTelemetryRebind(port: responder.port)), "\(label)：同一个口当场能重绑")
 }
 
 /// 还没启动就 stop()
@@ -973,12 +1263,11 @@ private func niResponderStopBeforeStart() {
     let probe = NITelemetryResponderProbe()
     let responder = NITelemetryLoopbackResponder(
         response: niTelemetryData(), sockets: probe.sockets, onWorkerExit: probe.workerExited)
-    responder.stop()
-    check(probe.all.isEmpty && NITelemetryResponderWorkers.count == 0,
-          "\(label)：还没启动就 stop()，不碰任何描述符，也没有线程")
+    let stopped = responder.stop()
+    check(stopped && responder.isReleased && probe.all.isEmpty && NITelemetryResponderWorkers.count == 0,
+          "\(label)：还没启动就 stop() 返回 true，不碰任何描述符，也没有线程（返回 \(stopped)，探针记下 \(probe.all.count) 个动作）")
     let started = responder.start()
-    responder.stop()
-    check(!started && probe.all.isEmpty && NITelemetryResponderWorkers.count == 0,
+    check(!started && probe.all.isEmpty && NITelemetryResponderWorkers.count == 0 && responder.isReleased,
           "\(label)：停过的应答器不再启动：不起线程，也不留描述符（start 返回 \(started)，探针记下 \(probe.all.count) 个动作）")
 }
 
@@ -998,16 +1287,13 @@ private func niResponderStartFailure() {
     let started = responder.start()
     check(!started, "\(label)：口被占着时 start() 返回 false")
     check(responder.port == 0, "\(label)：没绑上就不公布端口")
-    check(NITelemetryResponderWorkers.count == 0, "\(label)：没绑上就不起线程")
+    check(responder.isReleased && NITelemetryResponderWorkers.count == 0, "\(label)：没绑上就不起线程，直接是关闭状态")
     check(niTelemetryClosedEachOnce(probe), "\(label)：开出来的两个套接字各关闭一次（\(probe.timeline)）")
-    responder.stop()
+    let stopped = responder.stop()
     let restarted = responder.start()
-    responder.stop()
-    let closesAfter = probe.events(of: [.close]).count
-    let alive = NITelemetryResponderWorkers.count
-    check(!restarted, "\(label)：失败的应答器不再启动：start() 返回 \(restarted)")
-    check(closesAfter == 2 && probe.events(of: [.receive, .send]).isEmpty && alive == 0,
-          "\(label)：之后的 stop() 和再一次 start() 都不碰描述符、不起线程（关闭 \(closesAfter) 次，还活着 \(alive) 条）")
+    check(stopped && !restarted && niTelemetryClosedEachOnce(probe) && probe.events(of: [.receive, .send]).isEmpty
+              && NITelemetryResponderWorkers.count == 0,
+          "\(label)：之后的 stop() 返回 true，再一次 start() 返回 false，都不碰描述符、不起线程（\(probe.timeline)）")
 }
 
 /// 多轮启停：每一轮起来、真收下一个控制包并回一个应答、停掉、当场核对，下一轮就在同一个口上再起
@@ -1032,9 +1318,20 @@ private func niResponderStartStopRounds() {
     var closeFaults = 0
     var orderFaults = 0
     var heldAtReturn = 0
+    // Windows 上没有描述符表可查：按端口认套接字、数全进程套接字这两项不量
+    #if !os(Windows)
+    var rxOffPortWhileRunning = 0
+    var rxOnPortAtReturn = 0
+    var socketDeltasWhileRunning: Set<Int> = []
+    var socketDeltasAtReturn: Set<Int> = []
+    #else
+    let socketDeltasWhileRunning: Set<Int> = [], socketDeltasAtReturn: Set<Int> = []
+    #endif
 
     check(sender >= 0, "\(label)：测试的发送端绑上回环临时端口")
     for _ in 0..<rounds {
+        // 每一轮各取一次线程基线：离得近，进程里别的子系统的线程不会正好在这一会儿来去
+        let threadsBeforeRound = niTelemetryThreadCount()
         let probe = NITelemetryResponderProbe()
         let responder = NITelemetryLoopbackResponder(
             response: response, port: port, sockets: probe.sockets, onWorkerExit: probe.workerExited)
@@ -1069,13 +1366,22 @@ private func niResponderStartStopRounds() {
             return probe.count(of: .send) > 0
         }
         check(served, "\(label)：第 \(started) 轮应答器收下控制包、回了应答")
+        #if !os(Windows)
+        // 运行中，本进程恰有一个套接字挂在这个口上：收的那个。发的那个没绑地址，按端口认不出，只认关闭记录
+        if niTelemetryOwnSockets(on: responder.port).count != 1 { rxOffPortWhileRunning += 1 }
+        if let socketsBefore { socketDeltasWhileRunning.insert((niTelemetrySocketCount() ?? 0) - socketsBefore) }
+        #endif
         responder.stop()
         probe.markStopReturned()
         if NITelemetryResponderWorkers.count != 0 { aliveAtReturn += 1 }
-        if let threadsBefore {
+        if let threadsBeforeRound {
             threadSamples += 1
-            if niTelemetryThreadCount() == threadsBefore { threadsBackAtReturn += 1 }
+            if niTelemetryThreadCount() == threadsBeforeRound { threadsBackAtReturn += 1 }
         }
+        #if !os(Windows)
+        if let socketsBefore { socketDeltasAtReturn.insert((niTelemetrySocketCount() ?? 0) - socketsBefore) }
+        if !niTelemetryOwnSockets(on: responder.port).isEmpty { rxOnPortAtReturn += 1 }
+        #endif
         lateCalls += probe.dataCallsAfterStop.count
         if !niTelemetryClosedEachOnce(probe) { closeFaults += 1 }
         if !probe.exitsBeforeStopReturns { orderFaults += 1 }
@@ -1091,10 +1397,19 @@ private func niResponderStartStopRounds() {
     check(started > 0, "\(label)：至少有一轮起来了（\(started) 轮）")
     check(aliveAtReturn == 0,
           "\(label)：每一轮 stop() 返回那一刻应答线程都已退出（\(started) 轮里 \(aliveAtReturn) 轮还活着）")
+    // 进程里别的子系统的线程恰好在某一轮里来去，会让那一轮对不上，留两轮余量
+    check(threadSamples == 0 || threadsBackAtReturn >= started - 2,
+          "\(label)：stop() 返回那一刻，内核也已经把应答线程从进程里拆掉了（\(threadSamples) 轮里 \(threadsBackAtReturn) 轮全进程线程数回到了这一轮启动前）")
     check(lateCalls == 0, "\(label)：所有轮次加起来，stop() 返回之后没有新的收发调用（\(lateCalls) 次）")
     check(closeFaults == 0 && orderFaults == 0,
           "\(label)：每一轮两个描述符各关一次，而且都在线程退出之前、线程退出在 stop() 返回之前（关闭不对 \(closeFaults) 轮，先后不对 \(orderFaults) 轮）")
     check(heldAtReturn == 0, "\(label)：没有哪一轮停下之后，本进程的套接字还占着那个口（\(heldAtReturn) 轮）")
+    #if !os(Windows)
+    check(rxOffPortWhileRunning == 0,
+          "\(label)：每一轮运行中，本进程恰有一个套接字挂在这个口上（\(started) 轮里 \(rxOffPortWhileRunning) 轮不是）")
+    check(rxOnPortAtReturn == 0,
+          "\(label)：每一轮 stop() 返回那一刻，本进程已经没有套接字挂在这个口上（\(started) 轮里 \(rxOnPortAtReturn) 轮还有）")
+    #endif
     check(rebound > 0 && rebound + foreign == started,
           "\(label)：每停一次，同一个口当场能再绑上（\(started) 轮里 \(rebound) 轮当场绑上，\(foreign) 轮被别的进程拿走了号）")
     let threadsNow = niTelemetryThreadCount()
@@ -1106,7 +1421,8 @@ private func niResponderStartStopRounds() {
     check(socketsSettled,
           "\(label)：都停完之后，全进程的套接字数不长过启动前（启动前 \(socketsBefore.map(String.init) ?? "量不到")，现在 \(socketsNow.map(String.init) ?? "量不到")）")
     print("  #409 多轮启停：\(started) 轮；stop() 返回那一刻应答线程还活着 \(aliveAtReturn) 轮，"
-        + "全进程线程数回到启动前 \(threadsBackAtReturn)/\(threadSamples) 轮；同一个口当场重绑 \(rebound) 轮、被别的进程拿走号 \(foreign) 轮、本进程套接字占着 \(heldAtReturn) 轮；"
+        + "全进程线程数回到这一轮启动前 \(threadsBackAtReturn)/\(threadSamples) 轮；同一个口当场重绑 \(rebound) 轮、被别的进程拿走号 \(foreign) 轮、本进程套接字占着 \(heldAtReturn) 轮；"
+        + "全进程套接字数相对启动前：运行中 \(socketDeltasWhileRunning.sorted())，stop() 返回那一刻 \(socketDeltasAtReturn.sorted())；"
         + "线程数 \(threadsBefore.map(String.init) ?? "量不到")→\(threadsNow.map(String.init) ?? "量不到")，套接字数 \(socketsBefore.map(String.init) ?? "量不到")→\(socketsNow.map(String.init) ?? "量不到")")
 }
 
@@ -1114,6 +1430,8 @@ func niTelemetryResponderLifecycleTests() {
     niResponderStopWhileParked(.receive, label: "已取得运行许可、尚未接收")
     niResponderStopWhileParked(.send, label: "已收下控制包、尚未发送")
     niResponderRepeatedStop()
+    niResponderStopWaitIsBounded()
+    niResponderStopFromWorker()
     niResponderStopBeforeStart()
     niResponderStartFailure()
     niResponderStartStopRounds()
