@@ -1407,7 +1407,7 @@ final class DSModel {
                     break
                 case .modeMismatch:
                     syncStateFromAIHost()
-                    log("拒绝使能：控制模式已切换为 \(mode.displayName)，请确认后重新使能")
+                    log(AIControlStrings.operatorEnableDenialText(.modeMismatch, mode: mode))
                     return
                 case .controlOccupied:
                     if aiEngaged {
@@ -1416,12 +1416,12 @@ final class DSModel {
                         log(tr("拒绝使能：%@", tr("AI 控制或待审批进行中，请先暂停或切断 AI 后再手动使能。")))
                     } else {
                         syncStateFromAIHost()
-                        log("拒绝使能：控制状态正在变化，请重新确认")
+                        log(AIControlStrings.operatorEnableDenialText(.controlOccupied, mode: mode))
                     }
                     return
                 case .safetyStopped:
                     syncStateFromAIHost()
-                    log("拒绝使能：安全状态已变化，请重新确认")
+                    log(AIControlStrings.operatorEnableDenialText(.safetyStopped, mode: mode))
                     return
                 }
             }

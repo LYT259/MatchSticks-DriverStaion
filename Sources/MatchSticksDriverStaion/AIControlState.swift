@@ -910,6 +910,27 @@ enum AIControlStrings {
         }
     }
 
+    static func modeName(_ mode: NIMode) -> String {
+        switch mode {
+        case .teleoperated: return tr("遥控")
+        case .autonomous: return tr("自动")
+        case .test: return tr("测试")
+        }
+    }
+
+    static func operatorEnableDenialText(_ result: AIDesktopHost.OperatorEnableCommitResult, mode: NIMode) -> String {
+        switch result {
+        case .committed:
+            return ""
+        case .modeMismatch:
+            return tr("拒绝使能：%@", tr("控制模式已切换为%@，请确认后重新使能。", modeName(mode)))
+        case .controlOccupied:
+            return tr("拒绝使能：%@", tr("控制状态正在变化，请重新确认。"))
+        case .safetyStopped:
+            return tr("拒绝使能：%@", tr("安全状态已变化，请重新确认。"))
+        }
+    }
+
     static func modeName(raw: String) -> String {
         if let mode = AIRobotMode(rawValue: raw) { return modeName(mode) }
         return raw
