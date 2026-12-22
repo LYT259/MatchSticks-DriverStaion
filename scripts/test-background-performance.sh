@@ -4,6 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/port-lock.sh
+source scripts/exit-guard.sh
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
@@ -90,7 +91,7 @@ cleanup() {
     esac
     matchsticks_test_port_lock_release
 }
-trap cleanup EXIT
+matchsticks_exit_guard_install cleanup
 trap 'exit 130' INT TERM
 matchsticks_test_port_lock_acquire "test-background-performance.sh"
 
@@ -195,3 +196,4 @@ if [ "$REPORT_STATUS" -ne 0 ]; then exit "$REPORT_STATUS"; fi
 
 echo "✅ 隐藏窗口整段真实 UDP ≥40Hz，无持续 UI 停顿或看门狗，且没有使能或急停"
 echo "  证据：$RESULT_DIR"
+matchsticks_exit_guard_finish

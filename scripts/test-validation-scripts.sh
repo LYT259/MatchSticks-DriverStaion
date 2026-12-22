@@ -3,10 +3,11 @@
 # 可由 validate-all.sh 自动发现；不会连接 SSH/GitHub，不会启动 App。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/exit-guard.sh
 ROOT="$PWD"
 mkdir -p "$ROOT/.build"
 WORK="$(mktemp -d "$ROOT/.build/validation-script-tests.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
+matchsticks_exit_guard_install 'rm -rf "$WORK"'
 PASS=0
 FAIL=0
 ok() { echo "  ✓ $1"; PASS=$((PASS + 1)); }
@@ -23,8 +24,8 @@ REMOTE_DIR="/tmp/matchsticks-driver-staion-validation.abc123"
 
 make_fixture() { # $1=名称；向 stdout 输出临时夹具目录
     local dir="$WORK/$1"
-    mkdir -p "$dir/scripts" "$dir/bin" "$dir/.github/workflows"
-    cp scripts/validate-all.sh "$dir/scripts/"
+    mkdir -p "$dir/scripts" "$dir/bin" "$dir/.github/workflows" "$dir/tmp"
+    cp scripts/validate-all.sh scripts/exit-guard.sh "$dir/scripts/"
     printf '%s\n' '#!/bin/sh' 'exit 0' > "$dir/scripts/test-core.sh"
     : > "$dir/Package.swift"
     printf '%s\n' "$SHA" > "$dir/head"
@@ -39,6 +40,10 @@ make_fixture() { # $1=名称；向 stdout 输出临时夹具目录
     cat > "$dir/scripts/test-auto-discovery.sh" <<'EOF'
 #!/bin/bash
 printf 'auto-discovered\n' >> "$VALIDATION_TEST_LOG"
+# 后三行写到 stderr：一行普通输出，另两行长得像 bash 的报错但都不是本脚本自己的（作业通报、别的目录下同名脚本的报错）
+echo "auto-discovered-stderr-marker" >&2
+echo "scripts/test-auto-discovery.sh: line 9:  4242 Terminated: 15  some/background-job" >&2
+echo "$PWD/scripts/test-core.sh: line 1: TYPO: unbound variable" >&2
 EOF
 
     cat > "$dir/bin/git" <<'EOF'
@@ -120,6 +125,7 @@ run_validation() { # $1=夹具目录
         VALIDATION_TEST_SHA="$SHA" \
         VALIDATION_TEST_CHANGED_SHA="$CHANGED_SHA" \
         VALIDATION_TEST_REMOTE_DIR="$REMOTE_DIR" \
+        TMPDIR="$1/tmp" \
             bash scripts/validate-all.sh >"$1/stdout" 2>&1
     )
 }
@@ -243,7 +249,7 @@ assert_contains "ports_busy 复用 ss UDP 过滤器" scripts/test-core.sh 'ss -H
 echo "== test-port-lock：无 .build 的隔离目录可独立运行 =="
 port_lock_case="$WORK/port-lock-clean-tree"
 mkdir -p "$port_lock_case/scripts"
-cp scripts/port-lock.sh scripts/test-port-lock.sh \
+cp scripts/exit-guard.sh scripts/port-lock.sh scripts/test-port-lock.sh \
     scripts/test-core.sh scripts/test-e2e.sh scripts/test-update.sh \
     scripts/test-tauri-shell.sh scripts/test-background-performance.sh \
     "$port_lock_case/scripts/"
@@ -258,7 +264,7 @@ fi
 echo "== test-core：--release 转换为 SwiftPM 的 -c release =="
 core_dir="$WORK/test-core-release"
 mkdir -p "$core_dir/scripts" "$core_dir/bin"
-cp scripts/test-core.sh "$core_dir/scripts/"
+cp scripts/test-core.sh scripts/exit-guard.sh scripts/test-exit-guard.sh "$core_dir/scripts/"
 cat > "$core_dir/scripts/port-lock.sh" <<'EOF'
 matchsticks_test_port_lock_acquire() { :; }
 matchsticks_test_port_lock_release() { :; }
@@ -306,6 +312,7 @@ assert_contains "show-bin-path 收到 -c release" "$core_dir/swift.log" \
 assert_contains "swift run DSCoreTests 收到 -c release" "$core_dir/swift.log" \
     'swift|run|DSCoreTests|-c|release'
 assert_absent "SwiftPM 不再收到原始 --release" "$core_dir/swift.log" '|--release'
+assert_contains "test-core 在构建之前先跑退出状态保护的回归（#386）" "$core_dir/stdout" 'exit-guard 回归全部通过'
 
 echo "== validate-all：固定 SHA、磁盘预检、缓存隔离、PATH 与自动发现 =="
 case_dir="$(make_fixture full)"
@@ -322,6 +329,72 @@ assert_contains "SwiftPM cache 指向本次远端目录" "$case_dir/commands.log
 assert_contains "manifest cache 固定在本次包的 build 目录" "$case_dir/commands.log" 'SWIFTPM_MANIFEST_CACHE=local'
 assert_contains "Clang module cache 指向本次远端目录" "$case_dir/commands.log" "CLANG_MODULE_CACHE_PATH='$REMOTE_DIR/clang-module-cache'"
 assert_contains "全部 test-*.sh 仍自动发现并执行" "$case_dir/commands.log" 'auto-discovered'
+assert_contains "Mac 脚本的 stderr 照常透传" "$case_dir/stdout" 'auto-discovered-stderr-marker'
+# 下面两条先证明两行对照确实到了 validate-all 的输出里；「全 mock 三端流程通过」才说明它们没被当成被吞掉的错误
+assert_contains "对照：作业被信号结束的通报确实在输出里" "$case_dir/stdout" '4242 Terminated: 15'
+assert_contains "对照：别的目录下同名脚本的报错确实在输出里" "$case_dir/stdout" 'TYPO: unbound variable'
+if [ -z "$(ls -A "$case_dir/tmp")" ]; then
+    ok "stderr 副本的临时目录跑完不残留"
+else
+    bad "stderr 副本的临时目录有残留：$(ls -A "$case_dir/tmp" | tr '\n' ' ')"
+fi
+
+echo "== validate-all：下级脚本失败、或者把 bash 报的错吞掉，整轮都必须失败（#386）=="
+case_dir="$(make_fixture step-fails)"
+printf '%s\n' '#!/bin/bash' 'echo "step-stderr-before-failure" >&2' 'exit 7' > "$case_dir/scripts/test-auto-discovery.sh"
+if run_validation "$case_dir"; then
+    bad "下级脚本以非零退出，validate-all 仍然通过"
+else
+    ok "下级脚本以非零退出时 validate-all 失败"
+fi
+assert_contains "失败说明点名失败的脚本" "$case_dir/stdout" 'scripts/test-auto-discovery.sh 失败'
+assert_contains "失败脚本的 stderr 照常透传" "$case_dir/stdout" 'step-stderr-before-failure'
+if grep -E -q '^  Mac +失败 ' "$case_dir/stdout"; then
+    ok "汇总里 Mac 记为失败"
+else
+    bad "汇总里没有把 Mac 记为失败：$(grep -E '^  Mac ' "$case_dir/stdout")"
+fi
+assert_absent "Mac 有脚本失败时不再往下跑 Linux" "$case_dir/commands.log" 'git	archive'
+if [ -z "$(ls -A "$case_dir/tmp")" ]; then
+    ok "失败路径上 stderr 副本的临时目录也不残留"
+else
+    bad "失败路径上 stderr 副本的临时目录有残留：$(ls -A "$case_dir/tmp" | tr '\n' ' ')"
+fi
+
+echo "== validate-all：自动发现数到的脚本少于必需清单时，预检就停（不带着残缺的清单往下跑）=="
+case_dir="$(make_fixture discovery-broken)"
+# 让夹具里的发现这一步自己出错（换成匹配不到任何文件的模式），其余照旧
+python3 -I - "$case_dir/scripts/validate-all.sh" <<'PYX'
+import io, sys
+p = sys.argv[1]
+s = io.open(p, encoding="utf-8").read()
+old = 'for path in scripts/test-*.sh; do'
+assert s.count(old) == 1, s.count(old)
+io.open(p, "w", encoding="utf-8").write(s.replace(old, 'for path in scripts/test-zz-*.sh; do'))
+PYX
+if run_validation "$case_dir"; then
+    bad "自动发现数到 0 个脚本，validate-all 仍然通过"
+else
+    ok "自动发现数到的脚本少于必需清单时 validate-all 预检失败"
+fi
+assert_contains "预检说明指出清单不完整" "$case_dir/stdout" '清单不完整，不继续'
+assert_absent "这时一个 Mac 测试都不跑" "$case_dir/commands.log" 'auto-discovered'
+
+case_dir="$(make_fixture step-swallows-error)"
+cat > "$case_dir/scripts/test-auto-discovery.sh" <<'EOF'
+#!/bin/bash
+# 模拟展开错误出在 "$(...)" 里时的下场（各版本 bash 都这样）：bash 报了错，脚本却接着跑到末尾、以 0 退出
+echo 'scripts/test-auto-discovery.sh: line 4: TYPO_A: unbound variable' >&2
+exit 0
+EOF
+if run_validation "$case_dir"; then
+    bad "下级脚本以 0 退出却留下 bash 报的错，validate-all 仍然通过"
+else
+    ok "下级脚本以 0 退出却留下 bash 报的错时 validate-all 失败"
+fi
+assert_contains "失败说明指出错误被吞掉" "$case_dir/stdout" '错误被吞掉了'
+assert_contains "被吞掉的那一行跟着打印出来" "$case_dir/stdout" 'TYPO_A: unbound variable'
+assert_absent "这时也不再往下跑 Linux" "$case_dir/commands.log" 'git	archive'
 
 echo "== validate-all：磁盘空间不足时明确失败，不归档也不跑 Linux 测试 =="
 case_dir="$(make_fixture low-disk)"
@@ -403,8 +476,114 @@ assert_contains "test-ui 的收尾先结束自己拉起的宿主、删自建的�
 assert_contains "test-ui 把信号转成 exit，EXIT trap 才收得了尾" scripts/test-ui.sh "trap 'exit 143' TERM"
 assert_contains "test-ui 跑完后核对替身里的正式数据目录" scripts/test-ui.sh \
     'matchsticks_ui_test_data_verify'
-assert_contains "test-ui 没跑到最后却以 0 退出时判失败（macOS bash 3.2 的假绿）" scripts/test-ui.sh \
-    'MATCHSTICKS_UI_TEST_REACHED_END'
+assert_contains "test-ui 的收尾经退出状态保护装上（#386）" scripts/test-ui.sh \
+    'matchsticks_exit_guard_install cleanup_on_exit'
+
+echo "== 退出状态保护（#386；行为回归在 scripts/test-exit-guard.sh）=="
+# macOS 自带的 bash 3.2 在 set -e 加 EXIT trap 时，未定义变量这类展开错误会让脚本以 0 结束，或者被管道 / 后台子壳吞掉。
+# 设了 EXIT trap 的脚本一律经 scripts/exit-guard.sh 装 trap（经管道执行的 install.sh 内联同样的判断）；
+# 「$变量 后面紧跟非 ASCII 字符」在 bash 3.2 里会被并进变量名、报成未定义，所以不许写。
+# heredoc 里的内容是别的脚本或数据，不扫。先拿一份带已知毛病的样例确认扫描器抓得到，再扫真的脚本
+if ! command -v python3 >/dev/null 2>&1; then
+    bad "脚本结构检查需要 python3"
+else
+    # Python 先写进文件再跑：bash 3.2 解析 $( … ) 里的 heredoc 时会被正文里的引号带乱
+    cat > "$WORK/script-lint.py" <<'PY'
+import io
+import re
+import sys
+
+TRAP_EXIT = re.compile(r"(?<![\w-])trap\b.*\bEXIT\b")
+FULLWIDTH = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*(?=[^\x00-\x7f])")
+HEREDOC = re.compile(r"<<(-?)\s*\\?(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+
+
+def strip_comment(line):
+    # 去掉行尾注释：# 在行首或空白、; & | ( 之后，前面不是 $ 或 \，且它之前的引号成对
+    quote = None
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "\\":
+            i += 1
+        elif ch == "#" and (i == 0 or line[i - 1] in " \t;&|("):
+            return line[:i]
+        i += 1
+    return line
+
+
+def scan(text):
+    found = []
+    pending = []  # 还没结束的 heredoc：(分隔符, 是否去掉行首制表符)
+    for number, line in enumerate(text.split("\n"), 1):
+        if pending:
+            delimiter, strip_tabs = pending[0]
+            body = line.lstrip("\t") if strip_tabs else line
+            if body.rstrip("\r") == delimiter:
+                pending.pop(0)
+            continue
+        code = strip_comment(line)
+        if TRAP_EXIT.search(code):
+            found.append((number, "直接写了 trap … EXIT；换成 source scripts/exit-guard.sh 加 matchsticks_exit_guard_install"))
+        if FULLWIDTH.search(code):
+            found.append((number, "$变量 后面紧跟非 ASCII 字符（bash 3.2 会把它并进变量名、报成未定义）；写成 ${变量}"))
+        for match in HEREDOC.finditer(code):
+            pending.append((match.group(3), match.group(1) == "-"))
+    return found
+
+
+SAMPLE = '''#!/bin/bash
+set -euo pipefail
+# 注释里的 trap x EXIT 不算
+trap 'rm -rf "$TMP"' EXIT
+cat > "$TMP/f.sh" <<'EOF'
+trap inner EXIT
+echo "$X（个）"
+EOF
+echo "值：$V（个）"
+printf '%s\\n' "$X，"
+'''
+if [number for number, _ in scan(SAMPLE)] != [4, 9, 10]:
+    print("扫描器自检失败：样例应在第 4、9、10 行各报一处（heredoc 里两处不算），实际 %r" % (scan(SAMPLE),))
+    sys.exit(2)
+
+violations = 0
+for path in sys.argv[1:]:
+    with io.open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    own_trap_allowed = path.endswith("/exit-guard.sh") or path.endswith("/install.sh")
+    if "matchsticks_exit_guard_install" in text and not (
+            "matchsticks_exit_guard_finish" in text or "matchsticks_exit_guard_exit" in text):
+        print("%s: 装了 matchsticks_exit_guard_install，却没有 matchsticks_exit_guard_finish / matchsticks_exit_guard_exit" % path)
+        violations += 1
+    for number, message in scan(text):
+        if own_trap_allowed and "trap … EXIT" in message:
+            continue
+        print("%s:%d: %s" % (path, number, message))
+        violations += 1
+print("扫了 %d 个脚本" % len(sys.argv[1:]))
+sys.exit(1 if violations else 0)
+PY
+    lint_status=0
+    python3 "$WORK/script-lint.py" scripts/*.sh > "$WORK/script-lint.out" 2>&1 || lint_status=$?
+    if [ "$lint_status" -eq 0 ]; then
+        ok "没有脚本绕开保护自己设 EXIT trap，没有变量后面紧跟非 ASCII 字符，装了保护的都有收尾（$(tail -n 1 "$WORK/script-lint.out")）"
+    else
+        bad "脚本结构检查没过（退出码 ${lint_status}）：$(tr '\n' ' ' < "$WORK/script-lint.out" | cut -c1-600)"
+    fi
+fi
+assert_contains "install.sh 经管道执行、source 不到保护文件：trap 里内联同样的判断" scripts/install.sh \
+    '[ "$INSTALL_REACHED_END" -ne 1 ]'
+if [ "$(tail -n 1 scripts/install.sh)" = "INSTALL_REACHED_END=1" ]; then
+    ok "install.sh 的最后一句标记走到了末尾"
+else
+    bad "install.sh 的最后一句不是 INSTALL_REACHED_END=1（实际：$(tail -n 1 scripts/install.sh)）"
+fi
 assert_contains "UI 测试二进制没有数据目录覆盖值就拒绝启动" Tests/MatchSticksDriverStaionUITests/main.swift \
     'UITestDataIsolation.defect()'
 assert_contains "数据目录覆盖值指回正式位置也算没隔离" Tests/MatchSticksDriverStaionUITests/UITestDataIsolation.swift \
@@ -577,3 +756,4 @@ else
     echo "validation script tests: $FAIL failed, $PASS passed" >&2
     exit 1
 fi
+matchsticks_exit_guard_finish

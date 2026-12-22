@@ -7,6 +7,7 @@
 #       再跑 build-app-linux.remote.sh（npm ci + web build + cargo build + xvfb 冒烟）。远端临时目录退出时删除。
 set -uo pipefail
 cd "$(dirname "$0")/.."
+source scripts/exit-guard.sh
 
 HOST="${MATCHSTICKS_DS_LINUX_SSH_HOST:-dkc-home}"
 SWIFT_BIN="${MATCHSTICKS_DS_LINUX_SWIFT_BIN:-swift}"
@@ -24,7 +25,8 @@ case "$REMOTE_DIR" in
     *) fail "$HOST 的 mktemp 返回了意外路径（拒绝使用）：$REMOTE_DIR" ;;
 esac
 cleanup() { "${SSH[@]}" "rm -rf -- '$REMOTE_DIR'" >/dev/null 2>&1 || true; }
-trap cleanup EXIT INT TERM
+matchsticks_exit_guard_install cleanup
+trap cleanup INT TERM
 echo "远端临时目录：$HOST:${REMOTE_DIR}（退出时删除）"
 
 "${SSH[@]}" "mkdir -p '$REMOTE_DIR/.build/checkouts' '$REMOTE_DIR/.build/artifacts'" || fail "远端建目录失败"
@@ -59,3 +61,4 @@ if ! "${SSH[@]}" "bash '$REMOTE_DIR/build-app-linux.remote.sh' '$REMOTE_DIR' '$S
 fi
 rm -f "$app_log"
 echo "== 完成：Tauri 壳在实体 Linux 主机上构建并通过冒烟（产物在远端临时目录，已随清理删除）=="
+matchsticks_exit_guard_finish

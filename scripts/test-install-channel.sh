@@ -4,10 +4,11 @@
 # 可由 validate-all.sh 按 test-*.sh 自动发现，不需要网络或真实安装包。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/exit-guard.sh
 ROOT="$PWD"
 INSTALL="$ROOT/scripts/install.sh"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-install-channel.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
+matchsticks_exit_guard_install 'rm -rf "$WORK"'
 
 BIN="$WORK/bin"
 mkdir -p "$BIN" "$WORK/fixtures"
@@ -246,3 +247,4 @@ if [ "$FAIL" -gt 0 ]; then
     exit 1
 fi
 echo "✅ 安装通道选择、SHA256 与安装门禁全部符合契约"
+matchsticks_exit_guard_finish

@@ -38,6 +38,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/port-lock.sh
+source scripts/exit-guard.sh
 # 本机完整 Xcode（CLAUDE.md 工具链钉死；Xcode-beta 已不存在时回退 /Applications/Xcode.app，与 test-ui.sh 一致）
 if [ -z "${DEVELOPER_DIR:-}" ]; then
   if [ -d /Applications/Xcode-beta.app ]; then
@@ -183,7 +184,7 @@ cleanup() {
     fi
     matchsticks_test_port_lock_release
 }
-trap cleanup EXIT
+matchsticks_exit_guard_install cleanup
 trap 'exit 130' INT TERM
 
 # 前置：不抢占真实使用或其他会话。发现即报告退出，不自动强杀。
@@ -790,3 +791,4 @@ fi
 
 echo ""
 echo "✅ Sparkle 升级链路 E2E 通过（Leg A stable→9.9.9 且 beta 条目不可见；Leg D beta→9.9.10；Leg E beta 收 stable；Leg C 离线零检查、上线后自动重试升级；Leg B 通信活跃安全门阻断 + 强退后不自动重启；Leg F 就绪不点击正常退出即安装且重开为新版本；生产 URLProtocol 实际命中且源站零 token/凭证；正式域除 AppKit 窗口框架键外未变）"
+matchsticks_exit_guard_finish
