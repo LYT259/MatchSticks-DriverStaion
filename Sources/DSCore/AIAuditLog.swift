@@ -347,7 +347,13 @@ public final class AIAuditLog: @unchecked Sendable {
         self.options = options
         self.clock = clock
         try openCurrentFile()
-        recoverSequence()
+        do {
+            try recoverSequence()
+        } catch {
+            try? handle?.close()
+            handle = nil
+            throw error
+        }
     }
 
     deinit {
@@ -542,23 +548,33 @@ public final class AIAuditLog: @unchecked Sendable {
 
     private typealias SequenceFloor = (highest: Int64, lines: Int64)
 
-    /// 恢复序号时每个文件先只读末尾这么多字节
+    /// 打开时读取尾部残行、恢复序号时分块读取的单次字节数。
     private static let sequenceScanBytes: UInt64 = 65_536
 
     /// 接着往下编的起点：保留的两份文件里读得出的最高序号加一。只在打开日志时做一次。
     ///
     /// 两份都要看。轮转之后当前文件是新的，进程如果在写下一条之前退出，重开时它是空的，连文件都可能还没建出来；
     /// 以前只看当前文件，序号就从 1 重新开始，与备份里的记录重号（#368）。
-    /// 备份只读不写，沿用读取时的同一套校验；校验不过或打不开就不读，不影响打开。
+    /// 备份只读不写，沿用读取时的同一套校验。能打开的文件必须扫描完成；读取失败时不能用部分结果继续编号。
     /// 下限已经到了 Int64 上限：再往下编不出不重复的号，之后每一条都拒写。
-    private func recoverSequence() {
-        var floor = handle.map(AIAuditLog.sequenceFloor(of:)) ?? SequenceFloor(0, 0)
+    private func recoverSequence() throws {
+        var floor = SequenceFloor(0, 0)
+        if let handle {
+            do { floor = try AIAuditLog.sequenceFloor(of: handle) }
+            catch { throw Failure.cannotOpen(fileURL.path) }
+        }
         if FileManager.default.fileExists(atPath: rotatedFileURL.path),
-           (try? validateExistingFile(rotatedFileURL)) != nil,
-           let rotated = try? FileHandle(forReadingFrom: rotatedFileURL) {
+           (try? validateExistingFile(rotatedFileURL)) != nil {
+            guard let rotated = try? FileHandle(forReadingFrom: rotatedFileURL) else {
+                throw Failure.cannotOpen(rotatedFileURL.path)
+            }
             defer { try? rotated.close() }
-            let backup = AIAuditLog.sequenceFloor(of: rotated)
-            floor = (max(floor.highest, backup.highest), max(floor.lines, backup.lines))
+            do {
+                let backup = try AIAuditLog.sequenceFloor(of: rotated)
+                floor = (max(floor.highest, backup.highest), max(floor.lines, backup.lines))
+            } catch {
+                throw Failure.cannotOpen(rotatedFileURL.path)
+            }
         }
         let highest = max(floor.highest, floor.lines)
         if highest == Int64.max {
@@ -579,28 +595,35 @@ public final class AIAuditLog: @unchecked Sendable {
         return (size, tail)
     }
 
-    /// 一份已经打开的文件里读得出的序号下限。先只看末尾；末尾一条序号都读不出来、而文件比这一段长时，
-    /// 前面没看过的部分里可能还有完整记录，读完整份再定。读完句柄仍停在末尾。
-    private static func sequenceFloor(of handle: FileHandle) -> SequenceFloor {
-        guard let (size, tail) = try? readTail(handle) else { return (0, 0) }
-        let windowed = sequenceFloor(in: tail)
-        guard windowed.highest == 0, size > sequenceScanBytes,
-              (try? handle.seek(toOffset: 0)) != nil, let whole = try? handle.readToEnd() else { return windowed }
-        _ = try? handle.seekToEnd()
-        return sequenceFloor(in: whole)
+    /// 一份已经打开的文件里读得出的序号下限。最高序号可能因旧版轮转而在任意位置，必须看完整份文件；
+    /// 分块读取并只保留当前行，避免超大文件再占一份等体积内存。读完句柄仍停在末尾。
+    private static func sequenceFloor(of handle: FileHandle) throws -> SequenceFloor {
+        var floor: SequenceFloor = (0, 0)
+        var line = Data()
+        defer { _ = try? handle.seekToEnd() }
+        try handle.seek(toOffset: 0)
+        while let chunk = try handle.read(upToCount: Int(sequenceScanBytes)), !chunk.isEmpty {
+            var remainder = chunk[...]
+            while let newline = remainder.firstIndex(of: 0x0A) {
+                line.append(remainder[..<newline])
+                consumeSequenceLine(line, into: &floor)
+                line.removeAll(keepingCapacity: true)
+                remainder = remainder[remainder.index(after: newline)...]
+            }
+            line.append(remainder)
+        }
+        if !line.isEmpty { consumeSequenceLine(line, into: &floor) }
+        return floor
     }
 
-    /// 一段文件内容里读得出的最高序号与行数。序号只认正整数；一行序号都读不出来时按行数算下限
-    /// （每行一条记录、从 1 编号时的最低估计）。序号只增不减，续写时接着往下编。
-    private static func sequenceFloor(in data: Data) -> SequenceFloor {
-        var floor: SequenceFloor = (0, 0)
-        for piece in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
-            floor.lines += 1
-            if let sequence = (try? AIJSON.decode(Data(piece)))?["seq"].intValue, sequence > floor.highest {
-                floor.highest = sequence
-            }
+    /// 一行完整或末尾残缺内容都计入行数下限；只有完整合法 JSON 的正序号参与最高值。
+    private static func consumeSequenceLine(_ line: Data, into floor: inout SequenceFloor) {
+        floor.lines += 1
+        var piece = line
+        if piece.last == 0x0D { piece.removeLast() }
+        if let sequence = (try? AIJSON.decode(piece))?["seq"].intValue, sequence > floor.highest {
+            floor.highest = sequence
         }
-        return floor
     }
 
     static func parse(_ data: Data) -> [AIAuditRecord] {

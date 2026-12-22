@@ -20,6 +20,7 @@ func runAllAICoreTests() {
     runTest("aiAuditSequenceBoundaries", aiAuditSequenceBoundariesTests)
     runTest("aiAuditSequenceExhausted", aiAuditSequenceExhaustedTests)
     runTest("aiAuditDesktopPaging", aiAuditDesktopPagingTests)
+    runAIAuditSequenceRecovery405Tests()
     runTest("aiSafePath", aiSafePathTests)
 }
 
