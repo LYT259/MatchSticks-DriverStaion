@@ -633,6 +633,15 @@ func replayResponseBatchTCPBoundaryTest() {
 
 import Foundation
 import DSCore
+#if os(Windows)
+import WinSDK
+#elseif canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 // MARK: - Phase 2 验证套件：安全逻辑单测 + 场景级集成测试
 // 场景覆盖（红线 3 的验证证据链）：E-Stop 锁存与复位 / roboRIO 重启断联与恢复 /
@@ -1386,6 +1395,116 @@ func recorderTests() {
     try? FileManager.default.removeItem(at: url)
 }
 
+func recorderConcurrentCloseTests() {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("matchsticks-recorder-concurrent-\(UUID().uuidString).dsrec")
+    let recorder = try! PacketRecorder(fileURL: url)
+    defer {
+        recorder.close()
+        try? FileManager.default.removeItem(at: url)
+    }
+    let writers = 8
+    let writesPerWriter = 200
+    let queue = DispatchQueue(label: "matchsticks.recorder.concurrent-test", attributes: .concurrent)
+    let group = DispatchGroup()
+    for writer in 0..<writers {
+        group.enter()
+        queue.async {
+            for index in 0..<writesPerWriter {
+                recorder.record(.controlOut, Data([UInt8(writer), UInt8(index), 0x5A]))
+            }
+            group.leave()
+        }
+    }
+    group.enter()
+    queue.async {
+        recorder.close()
+        group.leave()
+    }
+    guard group.wait(timeout: .now() + 10) == .success else {
+        check(false, "并发写入与关闭在 10 秒内完成，无死锁")
+        return
+    }
+    recorder.close()
+    recorder.record(.controlOut, Data([0xFF]))
+    recorder.close()
+    guard let source = try? ReplaySource(fileURL: url) else {
+        check(false, "并发写入与关闭后的文件仍可完整回放")
+        return
+    }
+    check(source.records.count <= writers * writesPerWriter,
+          "并发关闭不会产生额外记录（\(source.records.count) 条）")
+    check(source.records.allSatisfy {
+        let bytes = [UInt8]($0.payload)
+        return bytes.count == 3 && bytes[0] < UInt8(writers) && bytes[1] < UInt8(writesPerWriter) && bytes[2] == 0x5A
+    }, "并发写入的每条载荷完整且字节序未被交叉污染")
+    check(!source.records.contains { $0.payload == Data([0xFF]) }, "关闭返回后的写入不会重新打开录制器")
+}
+
+#if !os(Windows)
+private func packetRecorderOpenDescriptor(for url: URL) -> Int32? {
+    var wanted = stat()
+    guard stat(url.path, &wanted) == 0 else { return nil }
+    for fd in Int32(0)..<1024 {
+        var candidate = stat()
+        if fstat(fd, &candidate) == 0 && candidate.st_dev == wanted.st_dev && candidate.st_ino == wanted.st_ino {
+            return fd
+        }
+    }
+    return nil
+}
+#endif
+
+func packetRecorderWriteFailureChildRequested() -> Bool {
+    guard ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_TEST_RECORDER_WRITE_FAILURE"] == "1",
+          let rawPath = ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_TEST_RECORDER_WRITE_FAILURE_PATH"]
+    else { return false }
+    let url = URL(fileURLWithPath: rawPath)
+    let recorder = try! PacketRecorder(fileURL: url)
+    recorder.record(.controlOut, Data([1, 2, 3]))
+    #if os(Windows)
+    exit(3)
+    #else
+    guard let fd = packetRecorderOpenDescriptor(for: url), close(fd) == 0 else { exit(3) }
+    recorder.record(.controlOut, Data([4, 5, 6]))
+    recorder.close()
+    recorder.record(.controlOut, Data([7, 8, 9]))
+    guard let source = try? ReplaySource(fileURL: url),
+          source.records.count == 1, source.records[0].payload == Data([1, 2, 3]) else { exit(2) }
+    exit(0)
+    #endif
+}
+
+func recorderWriteFailureTests() {
+    #if os(Windows)
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("matchsticks-recorder-write-failure-\(UUID().uuidString)", isDirectory: true)
+    try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    check((try? PacketRecorder(fileURL: directory)) == nil, "异常 I/O：不可写目标在初始化时明确失败")
+    #else
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("matchsticks-recorder-write-failure-\(UUID().uuidString).dsrec")
+    defer { try? FileManager.default.removeItem(at: url) }
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    var environment = ProcessInfo.processInfo.environment
+    environment["MATCHSTICKS_DRIVER_STAION_TEST_RECORDER_WRITE_FAILURE"] = "1"
+    environment["MATCHSTICKS_DRIVER_STAION_TEST_RECORDER_WRITE_FAILURE_PATH"] = url.path
+    process.environment = environment
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    do {
+        try process.run()
+        process.waitUntilExit()
+        check(process.terminationReason == .exit && process.terminationStatus == 0,
+              "异常 I/O：写入失败不崩溃，已完成记录和 ReplaySource 读取保持完整（\(process.terminationStatus)）")
+    } catch {
+        check(false, "异常 I/O 子进程启动失败：\(error)")
+    }
+    #endif
+}
+
 // MARK: 注册
 
 // MARK: Phase 3 场景：MRC 模式 DS ↔ SystemCore 应答器（正向全链路）
@@ -1585,6 +1704,8 @@ func runAllPhase2Tests() {
     runTest("practiceSequencerCatchUpTests", practiceSequencerCatchUpTests)
     runTest("practiceTimelineTests", practiceTimelineTests)
     runTest("recorderTests", recorderTests)
+    runTest("recorderConcurrentClose", recorderConcurrentCloseTests)
+    runTest("recorderWriteFailure", recorderWriteFailureTests)
     runTest("estopLatchScenario", estopLatchScenario)
     runTest("rebootOutageScenario", rebootOutageScenario)
     runTest("watchdogScenario", watchdogScenario)

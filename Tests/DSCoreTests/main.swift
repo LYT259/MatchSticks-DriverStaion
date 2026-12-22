@@ -13,6 +13,10 @@ import WinSDK
 #endif
 import DSCore
 
+if CommandLine.arguments.dropFirst().first == "--ai-audit-ownership-helper" {
+    aiAuditOwnershipHelperMain()
+}
+
 final class LoopbackResponder {
     var rxSock: Int32 = -1
     var txSock: Int32 = -1
@@ -391,6 +395,7 @@ func axisEncodingSaturation() {
 // MARK: runner
 
 if aiIssue207MsgPackChildRequested() { exit(0) }
+if packetRecorderWriteFailureChildRequested() { exit(0) }
 #if DEBUG
 if aiIssue208MetricsChildRequested() { exit(0) }
 #endif

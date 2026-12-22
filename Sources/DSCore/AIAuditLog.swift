@@ -6,6 +6,7 @@ import Foundation
 // 落盘路径做规范校验：目录取解析符号链接之后的规范路径，日志文件本身与轮转备份都不能是符号链接，
 // 防止有人用一条链接把审计写到别处。文件有大小上限，到量轮转一份备份，磁盘占用有界。
 // 序号跨轮转、跨重开连续：保留的两份文件里不重号，桌面分页才靠它当游标。
+// 同一目录只有一个写入者；操作系统文件锁同时管住同进程与不同进程。未取得写所有权的实例只做加锁一致性读取。
 
 /// 一次动作的判定结果类别。
 public enum AIAuditDecision: String, Sendable, CaseIterable {
@@ -266,6 +267,8 @@ private extension URL {
 public final class AIAuditLog: @unchecked Sendable {
     public static let fileName = "ai-audit.jsonl"
     public static let rotatedFileName = "ai-audit.1.jsonl"
+    static let writerLockFileName = "ai-audit.writer.lock"
+    static let contentsLockFileName = "ai-audit.contents.lock"
 
     public struct Options: Sendable, Equatable {
         /// 单个文件的上限，到量轮转。磁盘上最多两份。
@@ -320,17 +323,26 @@ public final class AIAuditLog: @unchecked Sendable {
         defer { lock.unlock() }
         return writeFailure
     }
-    /// 当前句柄可写且从未留下未处理的写盘 / 轮转失败。
+    /// 当前实例持有目录写所有权、句柄可写且从未留下未处理的写盘 / 轮转失败。
     public var isWriteHealthy: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return handle != nil && writeFailure == nil
+        return !readOnly && writerLock != nil && handle != nil && writeFailure == nil
+    }
+    /// 未取得写所有权的实例可以读取一致快照，但所有追加都会被拒绝。
+    public var isReadOnly: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return readOnly
     }
 
     private let options: Options
     private let clock: () -> Date
     private let lock = NSLock()
     private var handle: FileHandle?
+    private var writerLock: AIAuditFileLock?
+    private var contentsLock: AIAuditFileLock?
+    private var readOnly = false
     private var currentBytes: Int64 = 0
     /// 下一条记录的序号。打开日志时从保留的两份文件恢复一次，之后只增不减；轮转换的是文件，不动它（#368）。
     private var nextSequence: Int64 = 1
@@ -346,12 +358,37 @@ public final class AIAuditLog: @unchecked Sendable {
         self.directory = AISafePath.canonicalURL(directory)
         self.options = options
         self.clock = clock
-        try openCurrentFile()
-        recoverSequence()
+        let writerLockURL = self.directory.appendingPathComponent(Self.writerLockFileName, isDirectory: false)
+        let contentsLockURL = self.directory.appendingPathComponent(Self.contentsLockFileName, isDirectory: false)
+        let ownership = try AIAuditFileLock(url: writerLockURL, directory: self.directory)
+        do {
+            try ownership.acquire(.exclusive, nonBlocking: true)
+        } catch AIAuditFileLock.Failure.busy {
+            readOnly = true
+            writeFailure = .cannotWrite("writer_already_active")
+            contentsLock = try AIAuditFileLock(url: contentsLockURL, directory: self.directory)
+            return
+        } catch {
+            throw Failure.cannotOpen(writerLockURL.path)
+        }
+        writerLock = ownership
+        do {
+            contentsLock = try AIAuditFileLock(url: contentsLockURL, directory: self.directory)
+            try withContentsLock(.exclusive) {
+                try openCurrentFile()
+                recoverSequence()
+            }
+        } catch {
+            try? handle?.close()
+            handle = nil
+            writerLock = nil
+            throw error
+        }
     }
 
     deinit {
         try? handle?.close()
+        writerLock = nil
     }
 
     // MARK: 写
@@ -370,6 +407,10 @@ public final class AIAuditLog: @unchecked Sendable {
     public func append(_ record: inout AIAuditRecord) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        guard !readOnly else {
+            writeFailure = .cannotWrite("writer_already_active")
+            return false
+        }
         guard !sequenceExhausted else { return false }
         record.sequence = nextSequence
         record.timestamp = clock()
@@ -385,7 +426,15 @@ public final class AIAuditLog: @unchecked Sendable {
         record.reason = record.reason.map { AIUntrustedData.sanitizedText($0, maximumBytes: AIAuditRecord.maximumReasonBytes) }
         record.parameters = AIAuditRecord.boundedParameters(record.parameters, maximumBytes: options.maximumParameterBytes)
         let line = AIJSON.encodeLine(record.json)
-        return writeLocked(line)
+        do {
+            return try withContentsLock(.exclusive) { writeLocked(line) }
+        } catch let failure as Failure {
+            writeFailure = failure
+            return false
+        } catch {
+            writeFailure = .cannotWrite("contents_lock")
+            return false
+        }
     }
 
     public func close() {
@@ -393,6 +442,7 @@ public final class AIAuditLog: @unchecked Sendable {
         defer { lock.unlock() }
         try? handle?.close()
         handle = nil
+        writerLock = nil
     }
 
     // MARK: 读与导出
@@ -400,7 +450,9 @@ public final class AIAuditLog: @unchecked Sendable {
     public func read(_ query: Query = Query()) throws -> [AIAuditRecord] {
         lock.lock()
         defer { lock.unlock() }
-        return AIAuditLog.apply(query, to: try readRetainedLocked())
+        return try withContentsLock(.shared) {
+            AIAuditLog.apply(query, to: try readRetainedLocked())
+        }
     }
 
     /// 按时间顺序（旧 → 新）导出为 JSONL。
@@ -431,6 +483,28 @@ public final class AIAuditLog: @unchecked Sendable {
 
     // MARK: 内部
 
+    private func withContentsLock<T>(_ mode: AIAuditFileLock.Mode, _ body: () throws -> T) throws -> T {
+        guard let contentsLock else { throw Failure.cannotOpen("contents_lock") }
+        do {
+            try contentsLock.acquire(mode)
+        } catch {
+            throw Failure.cannotOpen("contents_lock")
+        }
+        let result: T
+        do {
+            result = try body()
+        } catch {
+            try? contentsLock.unlock()
+            throw error
+        }
+        do {
+            try contentsLock.unlock()
+        } catch {
+            throw mode == .exclusive ? Failure.cannotWrite("contents_unlock") : Failure.cannotOpen("contents_unlock")
+        }
+        return result
+    }
+
     private func validateExistingFile(_ url: URL) throws {
         guard !AISafePath.isSymbolicLink(url) else { throw Failure.symbolicLinkRejected(url.path) }
         guard AISafePath.isRegularFile(url) else { throw Failure.notRegularFile(url.path) }
@@ -442,7 +516,7 @@ public final class AIAuditLog: @unchecked Sendable {
     func readInAppendOrder() throws -> [AIAuditRecord] {
         lock.lock()
         defer { lock.unlock() }
-        return try readRetainedLocked()
+        return try withContentsLock(.shared) { try readRetainedLocked() }
     }
 
     private func readRetainedLocked() throws -> [AIAuditRecord] {

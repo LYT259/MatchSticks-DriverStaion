@@ -6,6 +6,7 @@ func runAIPhase3HostBridgeTests() {
     runTest("aiPhase3Endpoint", phase3Endpoint)
     runTest("aiPhase3Approval", phase3Approval)
     runTest("aiPhase3Host", phase3Host)
+    runTest("aiPhase3AuditOwnership", phase3AuditOwnership)
     runTest("aiPhase3PendingSafety", phase3PendingSafety)
     runTest("aiPhase3History", phase3History)
     runTest("aiPhase3Boundaries", phase3Boundaries)
@@ -214,6 +215,67 @@ private func phase3Host() {
     b.triggerEstop()
     _ = callAI(b,"cutoff")
     check(b.currentSnapshot.control.estop, "切断不解锁")
+}
+
+private func phase3AuditOwnership() {
+    #if os(Windows)
+    let root = aiTempDirectory("phase3-audit-owner")
+    let firstEndpoint = AILocalEndpoint(address: "\\\\.\\pipe\\MatchSticks-AI-Audit-A-\(UUID().uuidString)")
+    let secondEndpoint = AILocalEndpoint(address: "\\\\.\\pipe\\MatchSticks-AI-Audit-B-\(UUID().uuidString)")
+    #else
+    guard let root = aiShortTempDirectory("p3audit") else { check(false, "没有临时目录"); return }
+    let firstEndpoint = AILocalEndpoint(address: root.path + "/first.sock")
+    let secondEndpoint = AILocalEndpoint(address: root.path + "/second.sock")
+    #endif
+    defer { try? FileManager.default.removeItem(at: root) }
+    let firstConfiguration = AIDesktopConfiguration(endpoint: firstEndpoint, tokenFile: root.appendingPathComponent("first.token").path,
+                                                     auditDirectory: root)
+    let secondConfiguration = AIDesktopConfiguration(endpoint: secondEndpoint, tokenFile: root.appendingPathComponent("second.token").path,
+                                                      auditDirectory: root)
+    var first: CoreBridge? = CoreBridge(client: DSClient(), ai: firstConfiguration)
+    let second = CoreBridge(client: DSClient(), ai: secondConfiguration)
+    defer { second.stop() }
+    p3Ready(first!)
+    p3Ready(second)
+    check(callAI(first!, "policy_update", p3Sim)["ok"] == true, "第一个宿主的仿真策略就绪")
+    check(callAI(second, "policy_update", p3Sim)["ok"] == true, "第二个宿主的仿真策略就绪")
+    check(callAI(first!, "listen")["ok"] == true, "第一个宿主取得审计所有权并启动监听")
+
+    let readOnlyPage = callAI(second, "audit_page", ["limit": 100])
+    check(readOnlyPage["ok"] == true && readOnlyPage["data"]["records"].arrayValue?.isEmpty == false,
+          "第二个宿主在第一个写入者运行时读取一致的分页快照")
+    let deniedListen = callAI(second, "listen")
+    check(deniedListen["ok"] == false && deniedListen["error"]["code"] == "UNAVAILABLE",
+          "第二个宿主取得只读日志后仍不能启动 AI 控制监听")
+    check(callAI(second, "snapshot")["data"]["listening"] == false
+          && callAI(second, "cli_health")["data"]["listening"] == false,
+          "拒绝审计写入的宿主没有监听或凭据就绪假象")
+
+    second.setControl(enabled: true, estop: false, mode: 0, alliance: 0)
+    second.triggerDisable()
+    check(!second.currentSnapshot.control.enabled, "只读审计不挡住人工失能")
+    second.setControl(enabled: true, estop: false, mode: 0, alliance: 0)
+    second.triggerEstop()
+    check(!second.currentSnapshot.control.enabled && second.currentSnapshot.control.estop,
+          "只读审计不挡住人工急停与锁存")
+    let cutOff = callAI(second, "cutoff")
+    check(cutOff["ok"] == false && callAI(second, "snapshot")["data"]["policy"]["level"] == "off"
+          && !second.currentSnapshot.control.enabled && second.currentSnapshot.control.estop,
+          "切断在审计拒写时仍先完成撤权和停机，且不复位急停")
+
+    first?.stop()
+    first = nil
+    let ownershipProbe = try? AIAuditLog(directory: root)
+    check(ownershipProbe?.isReadOnly == false, "第一个桥接宿主释放后目录写所有权可由新实例取得")
+    ownershipProbe?.close()
+    second.clearEstop()
+    let policyAfterRecovery = callAI(second, "policy_update", p3Sim)
+    let recovered = callAI(second, "listen")
+    check(recovered["ok"] == true && callAI(second, "snapshot")["data"]["listening"] == true,
+          "原写入者退出后，已有只读宿主重新竞争所有权并可显式启动监听（policy=\(policyAfterRecovery), listen=\(recovered), snapshot=\(callAI(second, "snapshot"))）")
+    check(callAI(second, "audit_export")["data"]["jsonl"].stringValue?.contains("desktop.start") == true,
+          "恢复后的宿主把新监听事件追加到原审计流")
+    check(callAI(second, "cutoff")["ok"] == true, "恢复后的宿主仍能正常切断")
 }
 
 private struct Phase3Files: AICLIFileSystem {
