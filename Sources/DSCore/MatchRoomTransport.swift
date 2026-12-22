@@ -2353,6 +2353,11 @@ public final class MatchRoomClientTransport: @unchecked Sendable {
         case .joining, .rejoining:
             break
         default:
+            // 握手只在其请求仍有效时可以重发。离房、确认入房或房间结束会使旧请求失效；
+            // 只清缓存不够，队列里尚未写出的同一份帧也要撤下。leaveRoom 等其他合法帧保留。
+            if let handshake {
+                outbox.removeAll { $0 == handshake }
+            }
             handshake = nil
         }
     }
