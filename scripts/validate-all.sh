@@ -19,6 +19,8 @@
 #   [0/4] 预检：环境变量 → 所需工具 → 仓库根 → Mac 脚本清单齐全 → 工作树干净 → HEAD 已推送且与 origin 一致
 #         → gh 已登录 → workflow 文件已提交 → 实体 Linux SSH 优先；不可达时未获明确批准立即停
 #   [1/4] Mac：swift build + Mac 脚本清单（必需基础脚本 + 自动发现的 scripts/test-*.sh，去重后各跑一次）
+#         每个脚本按退出码判成败；它的 stderr 照常透传之外另存一份——以 0 退出却在 stderr 留下 bash 自己报的错
+#         （未定义变量、语法错误等，见下方「被吞掉的错误」）同样算失败
 #   [2/4] Linux：探测远端（Linux / bash / tar / mktemp / Swift >= 6）→ mktemp -d 独立目录
 #         → df 预检 /tmp 与根分区 → git archive <固定 SHA> | ssh tar -xf -
 #         → 缓存隔离到本次目录 → bash scripts/test-core.sh → 复核 HEAD → 退出（含失败/Ctrl-C）只删本次目录
@@ -64,6 +66,7 @@
 set -uo pipefail
 export GIT_TERMINAL_PROMPT=0  # 凭据不可用时让 git 立即失败，不在预检或归档阶段挂起
 cd "$(dirname "$0")/.."
+source scripts/exit-guard.sh
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
 export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 
@@ -105,6 +108,8 @@ MAC_DETAIL="—"; LINUX_DETAIL="—"; WINDOWS_DETAIL="—"
 SUMMARY_PRINTED=0
 HEAD_SHA=""
 REMOTE_DIR=""
+MAC_STEP_ERR_DIR=""   # Mac 脚本 stderr 副本所在的临时目录（空 = 还没建）
+MAC_STEP_RELAY_PID="" # 正在替某个 Mac 脚本转送 stderr 的后台作业（空 = 没有）
 
 summary() {
     SUMMARY_PRINTED=1
@@ -143,8 +148,15 @@ cleanup() {
         fi
     fi
     [ "$SUMMARY_PRINTED" = "1" ] || summary
+    # 自己起的后台作业只按记下的进程号收，而且只收仍是本脚本作业的那一个（进程号退出后可能被别的进程复用）
+    if [ -n "$MAC_STEP_RELAY_PID" ]; then
+        case " $(jobs -p 2>/dev/null) " in
+            *" $MAC_STEP_RELAY_PID "*) kill "$MAC_STEP_RELAY_PID" 2>/dev/null ;;
+        esac
+    fi
+    [ -z "$MAC_STEP_ERR_DIR" ] || rm -rf "$MAC_STEP_ERR_DIR"
 }
-trap cleanup EXIT
+matchsticks_exit_guard_install cleanup
 trap 'exit 130' INT
 trap 'exit 143' TERM
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15 "$HOST")
@@ -210,7 +222,7 @@ preflight() {
 
     # 所需工具（本脚本直接调用的）
     missing=""
-    for tool in git swift ssh gh; do
+    for tool in git swift ssh gh mkfifo; do
         command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
     done
     [ -z "$missing" ] || pf "缺少工具：$missing"
@@ -232,6 +244,9 @@ preflight() {
     done <<EOF
 $discovered
 EOF
+    # 必需清单里的脚本都叫 scripts/test-*.sh，自动发现数到的至少有这么多；数少了说明发现这一步自己出了错，不带着残缺的清单往下跑
+    [ "$discovered_count" -ge "${#REQUIRED_MAC_STEPS[@]}" ] \
+        || pf "自动发现 scripts/test-*.sh 只数到 ${discovered_count} 个，少于必需清单的 ${#REQUIRED_MAC_STEPS[@]} 个；清单不完整，不继续"
     echo "Mac 脚本清单（必需 ${#REQUIRED_MAC_STEPS[@]} 个 + 自动发现 ${discovered_count} 个 scripts/test-*.sh，去重后按下列顺序各跑一次）："
     for step in "${REQUIRED_MAC_STEPS[@]}"; do
         add_mac_step "$step"
@@ -295,6 +310,23 @@ EOF
 preflight
 export MATCHSTICKS_DS_TEST_PORT_WAIT
 
+# 从 stderr 副本里挑出 bash 自己报的展开 / 语法错误：打头的是仓库里的脚本名（scripts/xxx.sh；被 source 的文件也算），
+# 后面是未定义变量、替换写错、语法错误这一类。「line N:  PID Terminated: 15  命令」是作业被信号结束的通报，不算。
+# 只认 bash 的英文与中文措辞；别的语言下认不出来（本机 bash 3.2 与 Git Bash 都只出英文）。
+mac_step_swallowed_errors() { # $1=stderr 副本；挑出的行输出到 stdout
+    {
+        LC_ALL=C grep -a -E '(^|[^A-Za-z0-9_./-])scripts/[A-Za-z0-9_.-]+\.sh: (line |行 )?[0-9]+: [^ ]' "$1" 2>/dev/null || true
+    } | LC_ALL=C grep -a -E 'unbound variable|bad substitution|parameter null|syntax error|unexpected EOF|未绑定的变量|语法错误' || true
+}
+mac_step_relay_stderr() { # 后台作业：stdin 是 fifo；逐行立即写到本脚本的 stderr，并追加进 $step_err
+    local line=''
+    while IFS= read -r line; do
+        printf '%s\n' "$line" >> "$step_err"
+        printf '%s\n' "$line" >&2
+    done
+    [ -z "$line" ] || { printf '%s' "$line" >> "$step_err"; printf '%s' "$line" >&2; }
+}
+
 # ---- [1/4] Mac：当前 HEAD ----
 echo
 echo "== [1/4] Mac 本机：commit=$HEAD_SHA =="
@@ -303,11 +335,45 @@ MAC_DETAIL="swift build"
 mac_fail() { MAC_STATUS="失败"; MAC_DETAIL="${MAC_DETAIL} ✗"; fail "Mac $*"; }
 head_unchanged || mac_fail "开始前 HEAD 已改变或无法复核"
 swift build || mac_fail "swift build 失败"
+# 被吞掉的错误：下级脚本靠退出码判成败，但展开错误出在 "$(...)" 或 <(...) 里时，各版本的 bash 都让外层命令
+# 照常成功，脚本接着跑到末尾、以 0 退出，只在 stderr 留一行 bash 自己报的错（scripts/exit-guard.sh 看不到这一种，#386）。
+# 所以每个脚本的 stderr 经 fifo 由后台作业转送：照常透传给本脚本的 stderr，另存一份供下面的检查。
+# 不用 tee：它的输出经 stdio 整块缓冲，本脚本的输出不是终端时（重定向进日志），下级脚本的 stderr 要等它退出或攒够
+# 一整块才落到日志里，次序全乱。副本文件名用脚本名（清单里的路径都是 scripts/ 下的一层）。
+MAC_STEP_ERR_DIR="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-validate-all-stderr.XXXXXX")" \
+    || mac_fail "建不出存放 stderr 副本的临时目录"
 for step in "${MAC_STEPS[@]}"; do
     echo "-- Mac：$step"
     MAC_DETAIL="$MAC_DETAIL · ${step#scripts/}"
-    bash "$step" || mac_fail "$step 失败"
+    step_err="$MAC_STEP_ERR_DIR/${step#scripts/}.err"
+    step_status=0
+    mkfifo "$step_err.pipe" || mac_fail "建不出管道 $step_err.pipe"
+    # 转送放在后台作业里：不开作业控制时后台作业不跟着 Ctrl-C 一起死，被打断的那一轮里脚本收尾写到 stderr 的内容照样透传
+    mac_step_relay_stderr < "$step_err.pipe" &
+    MAC_STEP_RELAY_PID=$!
+    bash "$step" 2> "$step_err.pipe" || step_status=$?
+    # 写端全部关了转送才退出。有进程一直抓着这条 stderr 不放时它不退出：最多等 5 秒，然后收掉自己的这个作业
+    step_wait=0
+    while kill -0 "$MAC_STEP_RELAY_PID" 2>/dev/null && [ "$step_wait" -lt 50 ]; do
+        sleep 0.1
+        step_wait=$((step_wait + 1))
+    done
+    if [ "$step_wait" -ge 50 ] && kill -0 "$MAC_STEP_RELAY_PID" 2>/dev/null; then
+        echo "validate-all.sh: 警告：$step 退出后仍有进程抓着它的 stderr 不放，不再转送它的后续输出" >&2
+        kill "$MAC_STEP_RELAY_PID" 2>/dev/null
+    fi
+    wait "$MAC_STEP_RELAY_PID" 2>/dev/null
+    MAC_STEP_RELAY_PID=""
+    rm -f "$step_err.pipe"
+    [ "$step_status" -eq 0 ] || mac_fail "$step 失败"
+    step_swallowed="$(mac_step_swallowed_errors "$step_err")"
+    if [ -n "$step_swallowed" ]; then
+        printf '%s\n' "$step_swallowed" | sed 's/^/    /' >&2
+        mac_fail "$step 以 0 退出，但 stderr 里有 bash 自己报的错（上面带缩进的行）：错误被吞掉了，按失败处理"
+    fi
 done
+rm -rf "$MAC_STEP_ERR_DIR"
+MAC_STEP_ERR_DIR=""
 MAC_STATUS="通过"
 
 # ---- [2/4] Linux：实体主机优先；只有明确批准时才走 GitHub Linux fallback ----
@@ -521,3 +587,4 @@ fi
 summary
 echo
 echo "三端全部通过。本脚本不合并 beta/stable、不发 Release——后续动作需另行点名。"
+matchsticks_exit_guard_finish

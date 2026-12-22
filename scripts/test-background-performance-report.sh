@@ -1,9 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/exit-guard.sh
 export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-background-performance-report.XXXXXX")"
-trap 'rm -rf -- "$WORK"' EXIT
+matchsticks_exit_guard_install 'rm -rf -- "$WORK"'
 
 cat >"$WORK/sim-stats.jsonl" <<'EOF'
 {"at":0.0,"packets":0}
@@ -180,3 +181,4 @@ sed -n '/^stop_controlled_load()/,/^}/p' scripts/test-background-performance.sh 
 )
 
 echo "✅ 后台性能报告：末窗正常不能掩盖整段降拍、UI 停顿和看门狗"
+matchsticks_exit_guard_finish

@@ -10,6 +10,7 @@
 # 用法：bash scripts/test-defaults-domain-diff.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/exit-guard.sh
 DIFF="scripts/defaults-domain-diff.py"
 
 fail() { echo "✗ $1" >&2; exit 1; }
@@ -17,7 +18,7 @@ fail() { echo "✗ $1" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || fail "需要 python3"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-driver-staion-domain-diff-test.XXXXXX")"
-trap 'rm -rf -- "$WORK"' EXIT
+matchsticks_exit_guard_install 'rm -rf -- "$WORK"'
 
 SECRET="SENTINEL_SECRET_VALUE_7f3a9c"
 python3 - "$WORK" "$SECRET" <<'PY'
@@ -158,3 +159,4 @@ ok "全部输出不含任何值"
 
 echo ""
 echo "✅ defaults-domain-diff fixture 测试通过（${PASS} 例）"
+matchsticks_exit_guard_finish

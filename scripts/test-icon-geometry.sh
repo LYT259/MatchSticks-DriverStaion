@@ -15,6 +15,7 @@
 # 用法：scripts/test-icon-geometry.sh（退出码 0=全绿，1=有失败）
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/exit-guard.sh
 ROOT="$PWD"
 GEO="$ROOT/scripts/icon-geometry.swift"
 CAL="$ROOT/scripts/calibrate-icon.swift"
@@ -29,7 +30,7 @@ for M in app-icon-day.png app-icon-night.png app-icon-mono-day.png app-icon-mono
 done
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-icon-geo.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+matchsticks_exit_guard_install 'rm -rf "$TMP"'
 PASS=0; FAIL=0; FAILED=()
 ok()  { echo "  ✓ $1"; PASS=$((PASS + 1)); }
 bad() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); FAILED+=("$1"); }
@@ -218,3 +219,4 @@ if [ "$FAIL" -gt 0 ]; then
   exit 1
 fi
 echo "✅ 图标几何契约全部符合"
+matchsticks_exit_guard_finish

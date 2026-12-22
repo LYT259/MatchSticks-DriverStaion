@@ -1208,8 +1208,13 @@ private func niResponderStopWaitIsBounded() {
     let began = Date()
     let released = responder.stop(waitingAtMost: 0.2)
     let elapsed = Date().timeIntervalSince(began)
-    check(!released && !responder.isReleased && elapsed >= 0.2 && elapsed < 5,
-          "\(label)：应答线程退不完，stop() 等满 0.2 秒就回来，报还没关闭（返回 \(released)，等了 \(String(format: "%.2f", elapsed)) 秒）")
+    // 「报还没关闭」和「等满了才回来」分开判，失败时看得出是哪一个。下界留 50 毫秒容差：stop() 的截止时刻在 began 之后才取，
+    // 按构造不会早回；但 NSCondition.wait(until:) 的超时换算和 Date() 的读数都有误差（Windows 上计时器粒度粗），
+    // 量出来比限额小几毫秒是正常的，贴着 0.2 判会把它当成提前返回（#439）
+    check(!released && !responder.isReleased,
+          "\(label)：应答线程退不完，stop() 报还没关闭（返回 \(released)，状态 \(responder.state)）")
+    check(elapsed >= 0.15 && elapsed < 5,
+          "\(label)：stop() 等满 0.2 秒才回来（等了 \(String(format: "%.3f", elapsed)) 秒）")
     check(probe.events(of: [.shutdown, .close]).isEmpty && NITelemetryResponderWorkers.count == 1
               && niTelemetrySocketCount() == socketsHeld,
           "\(label)：等不到的时候没有谁去关描述符，应答线程和两个套接字都还在")

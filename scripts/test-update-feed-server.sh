@@ -6,6 +6,7 @@
 # 可由 validate-all.sh 自动发现；只用临时申请的回环端口，不触碰 8123–8180，不启动 App。
 set -uo pipefail
 cd "$(dirname "$0")/.."
+source scripts/exit-guard.sh
 ROOT="$PWD"
 SERVER="$ROOT/scripts/update-feed-server.py"
 mkdir -p "$ROOT/.build"
@@ -16,7 +17,7 @@ cleanup() {
     for pid in $PIDS; do wait "$pid" 2>/dev/null || true; done
     rm -rf "$WORK"
 }
-trap cleanup EXIT
+matchsticks_exit_guard_install cleanup
 PASS=0
 FAIL=0
 ok() { echo "  ✓ $1"; PASS=$((PASS + 1)); }
@@ -228,3 +229,4 @@ else
     echo "❌ 本地升级源端口契约未满足"
     exit 1
 fi
+matchsticks_exit_guard_finish

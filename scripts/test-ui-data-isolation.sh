@@ -14,17 +14,10 @@ cd "$(dirname "$0")/.."
 ROOT="$PWD"
 mkdir -p "$ROOT/.build"
 WORK="$(mktemp -d "$ROOT/.build/ui-data-isolation-tests.XXXXXX")"
-REACHED_END=0
-finish() {
-    local status=$?
-    rm -rf "$WORK"
-    # macOS 自带的 bash 3.2 在 set -e + EXIT trap 下遇到未定义变量时是带着 0 进这里的：没跑到末尾就算失败。
-    if [ "$status" -eq 0 ] && [ "$REACHED_END" -ne 1 ]; then
-        echo "test-ui-data-isolation.sh: 没跑到最后就以 0 退出" >&2
-        exit 1
-    fi
-}
-trap finish EXIT
+# 退出状态保护（#386，scripts/exit-guard.sh）：macOS 自带的 bash 3.2 在 set -e + EXIT trap 下遇到未定义变量时是带着 0
+# 进 EXIT trap 的：没跑到末尾就以 0 退出算失败
+source scripts/exit-guard.sh
+matchsticks_exit_guard_install 'rm -rf "$WORK"'
 PASS=0
 FAIL=0
 RC=0
@@ -92,7 +85,7 @@ make_fixture() { # $1=名称；夹具目录写到 stdout
     mkdir -p "$dir/scripts" "$dir/bin" "$dir/$resources/Gamepads" "$dir/$resources/Countdown" \
              "$dir/Sources/DSCore/Resources/en.lproj" "$dir/tmp" \
              "$dir/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64/Sparkle.framework"
-    cp scripts/test-ui.sh scripts/ui-test-data-isolation.sh "$dir/scripts/"
+    cp scripts/test-ui.sh scripts/ui-test-data-isolation.sh scripts/exit-guard.sh "$dir/scripts/"
     cp "$resources/FOGHORN.wav" "$dir/$resources/"
     cp Sources/DSCore/Resources/en.lproj/Localizable.strings "$dir/Sources/DSCore/Resources/en.lproj/"
     cat > "$dir/bin/swift" <<'EOF'
@@ -205,6 +198,9 @@ host_field() { # $1=夹具目录 $2=模式（guard/run）$3=字段序号；输�
 run_overrides() { # $1=夹具目录；正式趟（带着覆盖值）各自看到的数据目录
     awk -F'|' '$1 == "HOST" && $2 == "run" && $5 != "" { print $5 }' "$1/host.log" 2>/dev/null || true
 }
+run_modes() { # $1=夹具目录；正式趟各自的参数，本趟不带参数记作"本趟"
+    awk -F'|' '$1 == "HOST" && $2 == "run" && $5 != "" { print ($9 == "" ? "本趟" : $9) }' "$1/host.log" 2>/dev/null || true
+}
 host_launches() { # $1=夹具目录；宿主被启动过的总次数（含门禁自检那一趟）
     [ -f "$1/host.log" ] || { echo 0; return 0; }
     grep -c '^HOST|' "$1/host.log" || true
@@ -224,10 +220,16 @@ check "走的是桩，没有真编译" grep_q "^swift build" "$case_dir/commands
 check "门禁自检去掉覆盖值启动过一次宿主" count_is "$(host_field "$case_dir" guard 1 | count_lines)" 1
 check "门禁自检那一趟看到的覆盖值是空的" count_is "$(host_field "$case_dir" guard 5 | count_lines)" 0
 overrides="$(run_overrides "$case_dir")"
-check "本趟、sim-stop-gate、robot-telemetry 三趟正式运行都启动了" count_is "$(printf '%s\n' "$overrides" | count_lines)" 3
+# 正式趟的数目会变：test-ui.sh 每加一趟，下面这个数就得跟着改。#445 就是 #403 加了 --ai-l10n-only 之后没改，3 对 4 稳定失败。
+# 所以数目之外再按参数逐趟认一遍，多了少了都报出看到的是哪几趟
+check "本趟、sim-stop-gate、robot-telemetry、ai-l10n 四趟正式运行都启动了" count_is "$(printf '%s\n' "$overrides" | count_lines)" 4
+modes="$(run_modes "$case_dir" | LC_ALL=C sort | paste -sd ' ' -)"
+check "四趟各是哪一趟：本趟、--sim-stop-gate-only、--robot-telemetry-only、--ai-l10n-only" \
+      same "$modes" "--ai-l10n-only --robot-telemetry-only --sim-stop-gate-only 本趟"
+[ "$modes" = "--ai-l10n-only --robot-telemetry-only --sim-stop-gate-only 本趟" ] || echo "    实际看到的正式趟：${modes}"
 first="$(printf '%s\n' "$overrides" | head -n 1)"
 run_root="$(run_root_of "$first")"
-check "三趟用的是同一个数据目录" count_is "$(printf '%s\n' "$overrides" | sort -u | count_lines)" 1
+check "四趟用的是同一个数据目录" count_is "$(printf '%s\n' "$overrides" | sort -u | count_lines)" 1
 case "$first" in
     "$case_dir/tmp"/matchsticks-driver-staion-ui-tests/run-*) ok "覆盖值在本次 TMPDIR 下，按 run-<pid> 命名" ;;
     *) bad "覆盖值不在预期的运行目录下（${first}）" ;;
@@ -253,7 +255,7 @@ run_ui "$case_dir"
 EXTRA_ENV=()
 check "脚本以 0 退出" rc_is 0
 [ "$RC" -eq 0 ] || echo "    stderr：$(tail_of "$case_dir/stderr")"
-check "三趟正式运行看到的都是调用者指定的目录" same "$(run_overrides "$case_dir" | sort -u)" "$explicit"
+check "四趟正式运行看到的都是调用者指定的目录" same "$(run_overrides "$case_dir" | sort -u)" "$explicit"
 check "调用者目录里原有的文件还在" exists "$case_dir/explicit-data/keep-me"
 check "宿主写进调用者目录的文件没被脚本删掉（清理归调用者）" exists "$case_dir/explicit-data/MatchSticksDriverStaion/Outbox/queue.json"
 check "调用者指定的目录退出后仍在" exists "$case_dir/explicit-data"
@@ -469,14 +471,14 @@ digest_before="$(stand_in_digest "$case_dir/home")"
 mv "$case_dir/scripts/test-ui.probe" "$case_dir/scripts/test-ui.sh"
 run_ui "$case_dir"
 check "注入一个未定义变量后脚本以非零退出（不是 0）" differs "$RC" 0
-check "说明里写明没跑到最后" grep_q "没有跑到最后" "$case_dir/stderr"
+check "说明里写明没有跑到末尾" grep_q "没有跑到末尾" "$case_dir/stderr"
 check "替身正式数据目录一个字节没变" stand_in_unchanged "$case_dir" "$digest_before"
 
 echo
-REACHED_END=1
 if [ "$FAIL" -eq 0 ]; then
     echo "UI 测试数据目录隔离：$PASS 项通过"
 else
     echo "UI 测试数据目录隔离：$FAIL 项失败，$PASS 项通过" >&2
     exit 1
 fi
+matchsticks_exit_guard_finish

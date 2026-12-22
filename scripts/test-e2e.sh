@@ -35,6 +35,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/port-lock.sh
+source scripts/exit-guard.sh
 # 本机完整 Xcode：未设时按 test-update.sh / build-app.sh 同一顺序探测（有 Xcode-beta 用 beta，否则 /Applications/Xcode.app），
 # 都没有就明确失败。之前写死 Xcode-beta 路径，本机无该目录时 xcrun 直接报错退出。
 if [ -z "${DEVELOPER_DIR:-}" ]; then
@@ -124,7 +125,7 @@ cleanup() {
     fi
     matchsticks_test_port_lock_release
 }
-trap cleanup EXIT
+matchsticks_exit_guard_install cleanup
 trap 'exit 130' INT TERM
 
 fail() { echo "✗ $1" >&2; exit 1; }
@@ -486,3 +487,4 @@ echo "  ✓ 正式域 ${PROD_DOMAIN} 除 AppKit 窗口框架键外全部一致�
 
 echo ""
 echo "✅ 打包版 E2E 通过：进程存活 + 控制环吞吐 ≥ ${HZ_FLOOR}Hz + connected + radio 已响应 + 日志 + 诊断上传 + 使能中正常退出末尾失能 + 正式域未变"
+matchsticks_exit_guard_finish

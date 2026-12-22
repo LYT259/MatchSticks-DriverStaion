@@ -8,6 +8,7 @@
 # 两道门都从 scripts/build-app.sh 现场抽取对应段落执行，防止实现与测试漂移。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/exit-guard.sh
 ROOT="$PWD"
 BUILD_SH="$ROOT/scripts/build-app.sh"
 ICON_SRC="$ROOT/Sources/MatchSticksDriverStaion/Resources/AppIcons"
@@ -29,7 +30,7 @@ ACTOOL="$(xcrun --find actool 2>/dev/null)" || ACTOOL=""
 TMP="$ROOT/.build/icon-test/gate-scratch.$$"
 rm -rf "$TMP"
 mkdir -p "$TMP"
-trap 'rm -rf "$TMP"' EXIT
+matchsticks_exit_guard_install 'rm -rf "$TMP"'
 PASS=0; FAIL=0; FAILED=()
 ok()  { echo "  ✓ $1"; PASS=$((PASS + 1)); }
 bad() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); FAILED+=("$1"); }
@@ -246,3 +247,4 @@ if [ "$FAIL" -gt 0 ]; then
   exit 1
 fi
 echo "✅ 图标链两道门全部符合契约"
+matchsticks_exit_guard_finish
