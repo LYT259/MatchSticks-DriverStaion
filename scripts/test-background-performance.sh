@@ -15,9 +15,54 @@ mkdir -p "$WORK/support" "$RESULT_DIR"
 SUITE="org.ghfrc.driverstation.test.background-performance.$$.$(date +%Y%m%d%H%M%S).$RANDOM"
 APP_PID=""
 SIM_PID=""
+RESOURCE_MONITOR_PID=""
+LOAD_WORKERS="${MATCHSTICKS_DRIVER_STAION_PERF_LOAD_WORKERS:-0}"
+LOGICAL_CPU_COUNT="$(sysctl -n hw.logicalcpu 2>/dev/null || echo 0)"
+LOAD_PIDS=()
 
 fail() { echo "✗ $1" >&2; exit 1; }
+case "$LOAD_WORKERS" in
+    ''|*[!0-9]*) fail "MATCHSTICKS_DRIVER_STAION_PERF_LOAD_WORKERS 必须是非负整数" ;;
+esac
+case "$LOGICAL_CPU_COUNT" in
+    ''|*[!0-9]*) fail "无法读取逻辑 CPU 数" ;;
+esac
+if [ "$LOAD_WORKERS" -gt 0 ]; then
+    YES_BIN="$(command -v yes)" || fail "受控 CPU 负载需要 yes"
+else
+    YES_BIN=""
+fi
+
+sample_resources() {
+    local at load1 cpu_sum
+    at="$(date +%s)"
+    load1="$(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}')"
+    cpu_sum="$(ps -A -o %cpu= 2>/dev/null | awk '{sum += $1} END {printf "%.2f", sum}')"
+    printf '{"at":%s,"loadAverage1":%s,"processCpuPercentSum":%s}\n' \
+        "$at" "${load1:-0}" "${cpu_sum:-0}" >>"$WORK/resources.jsonl"
+}
+resource_monitor() {
+    while true; do
+        sample_resources
+        sleep 1
+    done
+}
+stop_resource_monitor() {
+    if [ -n "$RESOURCE_MONITOR_PID" ]; then
+        kill -TERM "$RESOURCE_MONITOR_PID" 2>/dev/null || true
+        wait "$RESOURCE_MONITOR_PID" 2>/dev/null || true
+        RESOURCE_MONITOR_PID=""
+    fi
+}
+stop_controlled_load() {
+    local pid
+    for pid in ${LOAD_PIDS[@]+"${LOAD_PIDS[@]}"}; do kill -TERM "$pid" 2>/dev/null || true; done
+    for pid in ${LOAD_PIDS[@]+"${LOAD_PIDS[@]}"}; do wait "$pid" 2>/dev/null || true; done
+    LOAD_PIDS=()
+}
 cleanup() {
+    stop_resource_monitor
+    stop_controlled_load
     if [ -n "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; then
         osascript -e "tell application \"System Events\" to set visible of (first process whose unix id is $APP_PID) to true" >/dev/null 2>&1 || true
         kill -TERM "$APP_PID" 2>/dev/null || true
@@ -35,7 +80,7 @@ cleanup() {
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then kill -9 "$pid" 2>/dev/null || true; fi
         if [ -n "$pid" ]; then wait "$pid" 2>/dev/null || true; fi
     done
-    for name in app.log sim-stats.jsonl sim.log status.json build.log; do
+    for name in app.log sim-stats.jsonl sim.log status.json build.log resources.jsonl; do
         if [ -f "$WORK/$name" ]; then cp "$WORK/$name" "$RESULT_DIR/$name"; fi
     done
     defaults delete "$SUITE" >/dev/null 2>&1 || true
@@ -70,7 +115,7 @@ cp -R "dist/MatchSticks Driver Station.app" "$WORK/BackgroundPerformance.app"
 defaults write "$SUITE" matchsticks.language -string chinese
 
 "$WORK/BackgroundPerformance.app/Contents/MacOS/MatchSticksDriverStaionSim" \
-    --quiet --radio-port 8080 --stats-file "$WORK/sim-stats.jsonl" >"$WORK/sim.log" 2>&1 &
+    --quiet --radio-port 8080 --stats-file "$WORK/sim-stats.jsonl" --packet-trace >"$WORK/sim.log" 2>&1 &
 SIM_PID=$!
 sleep 1
 kill -0 "$SIM_PID" 2>/dev/null || fail "模拟器未能启动"
@@ -105,66 +150,48 @@ sleep 6
 kill -0 "$SIM_PID" 2>/dev/null || fail "模拟器在观测前退出"
 
 # Hide only this test instance. The raw UDP counter remains independent of UI timing.
+PACKET_OFFSET=0
 STALL_OFFSET=0
 osascript -e "tell application \"System Events\" to set visible of (first process whose unix id is $APP_PID) to false"
 HIDDEN="$(osascript -e "tell application \"System Events\" to get visible of (first process whose unix id is $APP_PID)")"
 [ "$HIDDEN" = "false" ] || fail "窗口隐藏未生效，不能作为后台调度回归"
-echo "▶ 隐藏窗口 185 秒；末 5 秒检查真实 UDP 节拍与主线程停顿"
-sleep 180
+PACKET_OFFSET="$(wc -l <"$WORK/sim-stats.jsonl" | tr -d ' ')"
 STALL_OFFSET="$(wc -l <"$WORK/app.log" | tr -d ' ')"
+sample_resources
+resource_monitor &
+RESOURCE_MONITOR_PID=$!
+if [ "$LOAD_WORKERS" -gt 0 ]; then
+    echo "▶ 施加受控 CPU 负载：$LOAD_WORKERS workers（仅本任务 PID）"
+    for ((i = 0; i < LOAD_WORKERS; i++)); do
+        "$YES_BIN" >/dev/null &
+        LOAD_PIDS+=("$!")
+    done
+fi
+echo "▶ 隐藏窗口 185 秒；检查整段真实 UDP 节拍、主线程停顿与看门狗"
+sleep 180
+FINAL_STALL_OFFSET="$(wc -l <"$WORK/app.log" | tr -d ' ')"
 sleep 5
+stop_resource_monitor
+stop_controlled_load
 STATUS="$(curl -s --max-time 2 http://127.0.0.1:6768/api/status 2>/dev/null || true)"
-printf '%s' "$STATUS" | grep -q '"enabled":"false"' || fail "观测结束时不是失能状态"
-printf '%s' "$STATUS" | grep -q '"estopEngaged":"false"' || fail "观测结束时存在急停锁存"
 printf '%s' "$STATUS" >"$WORK/status.json"
-STALL_OFFSET="$STALL_OFFSET" RESULT_DIR="$RESULT_DIR" WORK="$WORK" python3 - <<'PY'
-import json
-import os
-from pathlib import Path
+set +e
+python3 scripts/background-performance-report.py \
+    --stats-file "$WORK/sim-stats.jsonl" \
+    --log-file "$WORK/app.log" \
+    --stats-start-line "$PACKET_OFFSET" \
+    --log-start-line "$STALL_OFFSET" \
+    --final-log-start-line "$FINAL_STALL_OFFSET" \
+    --require-packet-trace \
+    --resource-file "$WORK/resources.jsonl" \
+    --logical-cpu-count "$LOGICAL_CPU_COUNT" \
+    --controlled-load-workers "$LOAD_WORKERS" \
+    --output "$RESULT_DIR/summary.json"
+REPORT_STATUS=$?
+set -e
+printf '%s' "$STATUS" | grep -q '"enabled":"false"' || fail "观测结束时未确认失能状态"
+printf '%s' "$STATUS" | grep -q '"estopEngaged":"false"' || fail "观测结束时未确认无急停锁存"
+if [ "$REPORT_STATUS" -ne 0 ]; then exit "$REPORT_STATUS"; fi
 
-work = Path(os.environ["WORK"])
-records = [json.loads(line) for line in (work / "sim-stats.jsonl").read_text().splitlines() if line.strip()]
-if len(records) < 7:
-    raise SystemExit(f"raw UDP samples insufficient: {len(records)}")
-recent = records[-6:]
-intervals = []
-for previous, current in zip(recent, recent[1:]):
-    elapsed = current["at"] - previous["at"]
-    packets = current["packets"] - previous["packets"]
-    if elapsed <= 0 or packets < 0:
-        raise SystemExit(f"invalid raw UDP counter sequence: {previous} -> {current}")
-    intervals.append({"seconds": elapsed, "packets": packets, "hz": packets / elapsed})
-stalls = []
-for line in (work / "app.log").read_text().splitlines()[int(os.environ["STALL_OFFSET"]):]:
-    if "UI stall " in line:
-        stalls.append(int(line.split("UI stall ", 1)[1].split("ms", 1)[0]))
-watchdog_trips = sum("看门狗触发" in line or "Watchdog tripped" in line
-                     for line in (work / "app.log").read_text().splitlines()[int(os.environ["STALL_OFFSET"]):])
-summary = {
-    "scenario": "packaged app, loopback simulator, disabled, hidden window",
-    "rawUdpWindowSeconds": recent[-1]["at"] - recent[0]["at"],
-    "rawUdpIntervals": intervals,
-    "rawUdpMinHz": min(item["hz"] for item in intervals),
-    "uiStallCountLast5Seconds": len(stalls),
-    "uiStallMaxMsLast5Seconds": max(stalls, default=0),
-    "watchdogTripsLast5Seconds": watchdog_trips,
-}
-(Path(os.environ["RESULT_DIR"]) / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-print(json.dumps(summary, ensure_ascii=False, indent=2))
-errors = []
-if summary["rawUdpWindowSeconds"] < 4:
-    errors.append("raw UDP observation window is too short")
-if summary["rawUdpMinHz"] < 40:
-    errors.append(f"raw UDP cadence {summary['rawUdpMinHz']:.1f}Hz < 40Hz")
-if len(stalls) > 2:
-    errors.append(f"{len(stalls)} UI stalls in the final 5 seconds")
-if max(stalls, default=0) > 200:
-    errors.append(f"UI stall reached {max(stalls)}ms")
-if watchdog_trips:
-    errors.append(f"watchdog tripped {watchdog_trips} times")
-if errors:
-    raise SystemExit("; ".join(errors))
-PY
-
-echo "✅ 隐藏窗口下真实 UDP ≥40Hz，末 5 秒无持续 UI 停顿，且没有使能或急停"
+echo "✅ 隐藏窗口整段真实 UDP ≥40Hz，无持续 UI 停顿或看门狗，且没有使能或急停"
 echo "  证据：$RESULT_DIR"
