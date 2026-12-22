@@ -29,7 +29,12 @@ public final class PacketRecorder {
         guard let handle = try? FileHandle(forWritingTo: fileURL) else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: fileURL.path])
         }
-        try? handle.write(contentsOf: Data(PacketRecorder.magic.utf8))
+        do {
+            try handle.write(contentsOf: Data(PacketRecorder.magic.utf8))
+        } catch {
+            try? handle.close()
+            throw error
+        }
         self.handle = handle
     }
 
@@ -40,8 +45,14 @@ public final class PacketRecorder {
         w.f32be(Float(-start.timeIntervalSinceNow))
         w.u8(direction.rawValue)
         w.u32be(UInt32(payload.count))
-        handle.write(Data(w.data))
-        handle.write(payload)
+        var data = Data(w.data)
+        data.append(payload)
+        do {
+            try handle.write(contentsOf: data)
+        } catch {
+            closed = true
+            try? handle.close()
+        }
     }
 
     public func close() {
