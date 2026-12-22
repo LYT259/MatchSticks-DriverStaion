@@ -276,6 +276,22 @@ private func phase3AuditOwnership() {
     check(callAI(second, "audit_export")["data"]["jsonl"].stringValue?.contains("desktop.start") == true,
           "恢复后的宿主把新监听事件追加到原审计流")
     check(callAI(second, "cutoff")["ok"] == true, "恢复后的宿主仍能正常切断")
+
+    #if os(Windows)
+    let thirdEndpoint = AILocalEndpoint(address: "\\\\.\\pipe\\MatchSticks-AI-Audit-C-\(UUID().uuidString)")
+    #else
+    let thirdEndpoint = AILocalEndpoint(address: root.path + "/third.sock")
+    #endif
+    let thirdConfiguration = AIDesktopConfiguration(endpoint: thirdEndpoint, tokenFile: root.appendingPathComponent("third.token").path,
+                                                     auditDirectory: root)
+    let third = CoreBridge(client: DSClient(), ai: thirdConfiguration)
+    defer { third.stop() }
+    p3Ready(third)
+    check(callAI(third, "policy_update", p3Sim)["ok"] == true, "后继宿主的仿真策略就绪")
+    let afterCutoff = callAI(third, "listen")
+    check(afterCutoff["ok"] == true && callAI(third, "snapshot")["data"]["listening"] == true,
+          "切断释放审计写所有权，原宿主仍存活也不挡住后继宿主监听（\(afterCutoff)）")
+    check(callAI(third, "cutoff")["ok"] == true, "后继宿主正常切断")
 }
 
 private struct Phase3Files: AICLIFileSystem {
