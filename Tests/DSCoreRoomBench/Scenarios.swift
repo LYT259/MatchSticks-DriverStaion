@@ -481,6 +481,8 @@ extension BenchRun {
                    benchText(reply["result"], "room.run.state") == "armed",
                    let done = (reply["tDone"] as? NSNumber)?.uint64Value {
                     observedArmed[identifier] = done
+                    // 负对照：刚观察到它已武装，就往它的记录里追加一个使能包（正常联测里什么也不做）。落在武装之后一两毫秒的倒数段里（#394）
+                    self.negativeControl(label, identifier, at: .justArmed)
                 }
             }
             return observedArmed.count == participants.count
@@ -510,6 +512,10 @@ extension BenchRun {
                   "run=\(benchText(status, "room.run.state") ?? "nil") snapshot=\(benchText(status, "room.snapshot.state.kind") ?? "nil") controlsLocked=\(benchFlag(status, "room.controlsLocked"))")
         }
         hooks.afterArmed?(second)
+        // 负对照：等到倒数正中，往指定参赛实例的记录里追加一个使能包（正常联测里什么也不做）。中点取观察到武装的时刻与统一开赛时刻的中间（#394）
+        for identifier in participants {
+            negativeControl(label, identifier, at: .midCountdown, waitUntil: observedArmed[identifier].map { ($0 &+ startAt) / 2 })
+        }
 
         // 起跑前的最后一瞬（开赛时刻前 0.3 秒）
         if let beforeStart = hooks.beforeStart {
@@ -570,6 +576,11 @@ extension BenchRun {
         }
         hooks.duringTeleop?()
         rounds.append(round)
+        // 每个参赛实例登记一段「武装之后到统一开赛之前」的倒数段零使能断言，和其他窗口一样收尾之后统一判（#394）。
+        // 武装时刻没观察到的实例照样登记：那一段到时记未验证，不悄悄少一条
+        for identifier in participants {
+            zeroEnableWindows.append(ZeroEnableWindow(label: label, item: "2P-1.9", what: "武装之后到统一开赛之前的倒数段", instance: identifier, after: .armed))
+        }
         roundLog?.write(["label": label, "item": item, "participants": participants, "tStartCommand": NSNumber(value: round.startedAt),
                          "tStartAt": NSNumber(value: startAt), "tAutoBegan": NSNumber(value: autoBegan), "auto": NSNumber(value: auto),
                          "transition": NSNumber(value: transition), "teleop": NSNumber(value: teleop),

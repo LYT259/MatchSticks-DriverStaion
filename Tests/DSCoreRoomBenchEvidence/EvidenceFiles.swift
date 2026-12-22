@@ -461,7 +461,7 @@ public enum EvidenceFiles {
         public var item: String
         public var what: String
         public var instance: String
-        /// start（整局）或 firstDisable（首个失能包之后）。
+        /// start（整局）、firstDisable（首个失能包之后）或 armed（武装之后到统一开赛之前的倒数段）。
         public var after: String
 
         public init(label: String, item: String, what: String, instance: String, after: String) {
@@ -493,12 +493,12 @@ public enum EvidenceFiles {
             // 必需字段逐个取值；说明里只列不对的那几个，各自写着读到了什么
             let label = EvidenceValue.text(entry["label"]).flatMap { $0.isEmpty ? nil : $0 }
             let instance = EvidenceValue.text(entry["instance"]).flatMap { instances.contains($0) ? $0 : nil }
-            let after = EvidenceValue.text(entry["after"]).flatMap { ["start", "firstDisable"].contains($0) ? $0 : nil }
+            let after = EvidenceValue.text(entry["after"]).flatMap { ["start", "firstDisable", "armed"].contains($0) ? $0 : nil }
             guard let label, let instance, let after else {
                 func wrong(_ name: String, _ value: Any?) -> String? { value == nil ? "\(name) \(EvidenceValue.describe(entry[name]))" : nil }
                 let faults = [wrong("label", label), wrong("instance", instance), wrong("after", after)].compactMap { $0 }
                 problems.append(.damaged("zero-enable-windows.json", completeWindow,
-                                         "\(position)：\(faults.joined(separator: "，"))（instance 应是 H / A / B / C 之一，after 应是 start 或 firstDisable）"))
+                                         "\(position)：\(faults.joined(separator: "，"))（instance 应是 H / A / B / C 之一，after 应是 start、firstDisable 或 armed）"))
                 continue
             }
             windows.append(ZeroEnableRecord(label: label, item: EvidenceValue.text(entry["item"]) ?? "", what: EvidenceValue.text(entry["what"]) ?? "",

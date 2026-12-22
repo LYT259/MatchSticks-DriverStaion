@@ -59,7 +59,8 @@ func benchRunMain(_ arguments: [String]) -> Never {
 
 /// 对一份已有的证据目录离线重算：不起任何进程，把 run 收尾后的那段事后分析再跑一遍，结果写进另一个目录。
 /// 证据目录只读。局的结束时刻与是否自然跑完取自那份证据自己写的 sync-deviation.json（rounds.jsonl 里没有这两项）；
-/// 关键时刻取自 latencies.json（旧文件没记合格上限时只重算数值、不下判定）。
+/// 关键时刻取自 latencies.json（只计时、没记合格上限的事件不判上限，事件之后不该再有使能包照样判）。
+/// 倒数段的零使能断言按 rounds.jsonl 派生（每局每个参赛实例一段）；没记武装时刻或统一开赛时刻的记未验证。
 ///
 /// 证据文件是外部输入（#374）：缺字段、类型不对、彼此对不上，都记成「证据完整性」的检查——缺损的明确判失败，
 /// 定不下来的记未验证；任何情况都不越界、不强解包、不溢出。退出码：0 = 全部通过、没有未验证；1 = 有不通过的检查；
@@ -592,13 +593,18 @@ final class BenchRun: @unchecked Sendable {
         case localStop
         /// 下一局的开赛命令发出之前（上一段零使能窗口的终点附近）
         case beforeStartCommand
+        /// 编排器刚观察到这个实例已武装（紧挨着武装之后，在倒数段里）
+        case justArmed
+        /// 倒数正中：观察到武装的时刻与统一开赛时刻的中点
+        case midCountdown
     }
 
     /// 负对照能往证据记录里做手脚的几种故障，以及各在哪一局、哪个实例、哪个时刻做。只在 run 带 --negative-control 时生效。
     /// 它证明的是断言本身：读的确实是这份记录，而且能被弄失败。一轮只做一种，做过的记进汇总。
     /// 零使能断言的三条路径各有「加料」（追加一个使能包）与「抽走证据」（坏行、缺时间戳、判读不了、记录中断）两类手脚；
     /// 另外四种针对同步统计（干净局缺切点、干净局的记录中途断开）与停机时延（中止、移出之后的窗口），
-    /// 最后三种把使能包塞在上一段窗口的终点上（原先提前 50 ms 收尾、查不到的那一段，#373；以及 30 秒兜底到下一次武装之间）。
+    /// 再有三种把使能包塞在上一段窗口的终点上（原先提前 50 ms 收尾、查不到的那一段， #373；以及 30 秒兜底到下一次武装之间）。
+    /// 最后两种把使能包塞在倒数段里（#394）：刚观察到武装之后，和倒数正中。
     static let negativeControls: [String: (label: String, instance: String, moment: Moment, what: String)] = [
         "forged-enable": (label: "race-teleop", instance: "A", moment: .beforeTeleop, what: "追加一个带使能位的控制包记录"),
         "corrupt-line": (label: "race-teleop", instance: "A", moment: .beforeTeleop, what: "追加一行被截断的记录"),
@@ -620,6 +626,10 @@ final class BenchRun: @unchecked Sendable {
                                                     what: "房主中止本局之后、紧挨着下一局开赛命令之前给房主的记录追加一个带使能位的控制包"),
         "forged-enable-after-fallback": (label: "host-quit", instance: "B", moment: .beforeStartCommand,
                                          what: "房主异常退出 30 秒之后、紧挨着下一局开赛命令之前给 B 的记录追加一个带使能位的控制包（落在 30 秒兜底到它下一次武装之间原先漏检的那一段上）"),
+        "forged-enable-right-after-arming": (label: "local-stop", instance: "H", moment: .justArmed,
+                                             what: "刚观察到房主已武装，就给它的记录追加一个带使能位的控制包（武装之后一两毫秒，落在倒数段里）"),
+        "forged-enable-mid-countdown": (label: "clean-2", instance: "B", moment: .midCountdown,
+                                        what: "倒数正中给 B 的记录追加一个带使能位的控制包（干净局里 B 没有别的窗口盖着这一段）"),
     ]
 
     /// 是不是持续型的故障（之后每个控制包记录都受影响，要到下一局开局才撤）。
@@ -628,10 +638,14 @@ final class BenchRun: @unchecked Sendable {
     }
 
     /// 到了目标局的目标实例、指定的时刻，就往它的证据记录里做手脚。别的局、别的实例、别的时刻上一声不响地什么也不做。
-    func negativeControl(_ label: String, _ identifier: String, at moment: Moment) {
+    /// `waitUntil`：落点要等到的时刻（倒数正中）——到了再下手，追加的包上的时刻就是实例写进记录那一刻。
+    func negativeControl(_ label: String, _ identifier: String, at moment: Moment, waitUntil: UInt64? = nil) {
         let fault = options.negativeControl
         guard !fault.isEmpty, let target = BenchRun.negativeControls[fault], target.label == label, target.instance == identifier,
               target.moment == moment else { return }
+        if let waitUntil {
+            while Int64(waitUntil) - Int64(benchNowNS()) > 0 { Thread.sleep(forTimeInterval: 0.002) }
+        }
         let reply = instance(identifier).call(["cmd": "evidenceFault", "fault": fault])
         negativeControlsApplied.append("\(fault)@\(label)/\(identifier)/\(moment.rawValue)")
         note("负对照：往 \(identifier) 的控制包记录里做了手脚（\(fault)：\(target.what)）。预期针对它的断言失败；"
@@ -1295,10 +1309,11 @@ final class BenchRun: @unchecked Sendable {
 
     /// 逐条判「这段时间里不该有使能包」。每条窗口的起止、终点的依据、读数与判定写进 zero-enable-windows.json。
     /// after = firstDisable 的窗口以这个实例这一局的第一个失能包为锚点，找不到锚点就直接判不通过。
+    /// 倒数段（after = armed）不按登记逐条判，按局次记录每局每个参赛实例派生（见 countdownWindow）。
     func evaluateZeroEnableWindows() {
         var entries: [[String: Any]] = []
         var commandBasis = 0
-        for window in zeroEnableWindows {
+        for window in zeroEnableWindows where window.after != .armed {
             guard let round = rounds.last(where: { $0.label == window.label }) else {
                 check(window.item, "\(window.label)：登记的零使能断言对得上一局", false,
                       "zero-enable-windows.json 里有它的断言，rounds.jsonl 里没有这一局")
@@ -1328,6 +1343,9 @@ final class BenchRun: @unchecked Sendable {
                 } else {
                     verdict = NoEnableCheck.rejected(["这一局里没找到它的第一个失能包（首个 Auto 使能包之后）"])
                 }
+            case .armed:
+                // 倒数段按局次记录派生（见 countdownWindow），不按登记逐条判
+                continue
             }
             check(window.item, "\(name)（窗口里 \(verdict.packets) 个控制包）", verdict.passed,
                   verdict.problems.joined(separator: "；"))
@@ -1339,17 +1357,52 @@ final class BenchRun: @unchecked Sendable {
                             "firstEnabledPacket": verdict.firstEnabledPacket.map { NSNumber(value: $0) } ?? NSNull(),
                             "passed": verdict.passed, "problems": verdict.problems])
         }
+        // 倒数段（#394）：每局每个参赛实例一段，按局次记录派生。登记文件里有没有这一条不决定判不判——
+        // 更早的驱动没登记，只要记了武装时刻与统一开赛时刻，这一段照样判得了
+        entries += rounds.flatMap { round in round.participants.map { countdownWindow(round, $0) } }
         // 更早的证据没记武装时刻：明说哪几段窗口的终点只到开赛命令，命令到实际武装之间的几毫秒判不了
         if commandBasis > 0 {
             note("有 \(commandBasis) 段零使能窗口的终点只能取到下一局开赛命令的时刻（这份证据没记武装时刻）：开赛命令到实际武装之间的几毫秒不在窗口里")
         }
-        writeJSON(["note": "「这段时间里不该有使能包」的逐条判定。窗口从这个实例这一局的第一个失能包（after = firstDisable）或开赛命令（after = start）起，"
+        writeJSON(["note": "「这段时间里不该有使能包」的逐条判定。场景登记的窗口从这个实例这一局的第一个失能包（after = firstDisable）或开赛命令（after = start）起，"
                            + "到它下一次被武装的时刻（两端都算在内；endBound = nextArming）或它的进程结束（endBound = launchEnd）为止，两道截止都没有就到兜底时刻（fallback）。"
                            + "武装时刻的依据（endBoundBasis）：observed = 编排器观察到这个实例已武装的时刻，武装之前的控制包全在窗口里，之后到开赛之间是倒数、不会使能；"
                            + "startCommand = 这份证据没记武装时刻，取下一局开赛命令的时刻，命令到实际武装之间的几毫秒不在窗口里。"
+                           + "倒数段（after = armed，#394）按局次记录每局每个参赛实例派生一段：从开赛命令到统一开赛时刻（endBound = startAt，两端都算在内），tArmed 是编排器观察到它已武装的时刻；"
+                           + "这份证据没记武装时刻或统一开赛时刻的那些记 passed = null，原因在 problems 里。"
                            + "先看记录站不站得住、全不全，再数使能包；problems 为空才是通过",
                    "allowedGapNanoseconds": NSNumber(value: NoEnableCheck.allowedGap),
                    "windows": entries], to: options.out + "/zero-enable-windows.json")
+    }
+
+    /// 一局里一个参赛实例的倒数段（#394）：武装之后到统一开赛之前不该有使能包，窗口从开赛命令到统一开赛时刻（含，见 CountdownWindow）。
+    /// 记了武装时刻才判得了：编排器观察到它已武装的时刻（rounds.jsonl 的 tArmed）说明这一局它确实武装了；没记的记未验证，不悄悄少一条。
+    /// 终点由这一局的权威时间线定，不看进程结束时刻，所以进程结束时刻记录不全的实例（#374）这一段照样判得了。
+    func countdownWindow(_ round: Round, _ identifier: String) -> [String: Any] {
+        let name = "\(round.label)：\(identifier) 武装之后到统一开赛之前的倒数段零使能包"
+        var entry: [String: Any] = ["label": round.label, "item": "2P-1.9", "instance": identifier, "what": "武装之后到统一开赛之前的倒数段",
+                                    "after": After.armed.rawValue, "tRoundStart": NSNumber(value: round.startedAt),
+                                    "tArmed": round.armedAt[identifier].map { NSNumber(value: $0) } ?? NSNull()]
+        guard let bounds = CountdownWindow.bounds(command: round.startedAt, armed: round.armedAt[identifier], startAt: round.startAt > 0 ? round.startAt : nil) else {
+            let reason = round.armedAt[identifier] == nil
+                ? "这份证据没记 \(identifier) 在这一局的武装时刻（rounds.jsonl 的 tArmed），说不清它武装了没有，倒数段定不下范围"
+                : "这一局没记统一开赛时刻（rounds.jsonl 的 tStartAt），倒数段的终点定不下来"
+            unverified("2P-1.9", name, reason)
+            entry["passed"] = NSNull()
+            entry["problems"] = ["未验证：" + reason]
+            return entry
+        }
+        let verdict = NoEnableCheck.verdict(controlRecord(identifier, from: bounds.from, to: bounds.to), from: bounds.from, to: bounds.to)
+        check("2P-1.9", "\(name)（窗口里 \(verdict.packets) 个控制包）", verdict.passed, verdict.problems.joined(separator: "；"))
+        entry["tFrom"] = NSNumber(value: bounds.from)
+        entry["tTo"] = NSNumber(value: bounds.to)
+        entry["endBound"] = "startAt"
+        entry["packets"] = NSNumber(value: verdict.packets)
+        entry["enabledPackets"] = NSNumber(value: verdict.enabledPackets)
+        entry["firstEnabledPacket"] = verdict.firstEnabledPacket.map { NSNumber(value: $0) } ?? NSNull()
+        entry["passed"] = verdict.passed
+        entry["problems"] = verdict.problems
+        return entry
     }
 
     func analyze() {
