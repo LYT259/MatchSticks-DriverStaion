@@ -25,6 +25,7 @@ struct Args {
     var radioPort: UInt16 = 0         // --radio-port <n>：模拟 radio 可达性端口
     var cameraPort: UInt16 = 6769     // --camera-port <n|0>：MOCK 摄像头通道端口（0 = 关闭；非 SystemCore 真实协议，见协议档案待实测）
     var statsFile: String? = nil       // --stats-file <path>：每秒追加真实收包数与单调时钟
+    var packetTrace = false            // --packet-trace：随 stats-file 批量写出逐包单调时刻与序号
     var mrc = false                   // --mrc：扮演 SystemCore（MrcComm V2 协议）
     // AI CLI Phase 2（ADR-0023）：给了 --nt-port 才开调参端点，端点只绑回环；同时把标准输入当生命线。
     // 不给这三个参数时行为与以前逐字节一致
@@ -47,6 +48,7 @@ let args: Args = {
         case "--radio-port": if let v = value(), let p = UInt16(v) { a.radioPort = p }
         case "--camera-port": if let v = value(), let p = UInt16(v) { a.cameraPort = p }
         case "--stats-file": a.statsFile = value()
+        case "--packet-trace": a.packetTrace = true
         case "--mrc": a.mrc = true
         case "--quiet": a.quiet = true
         case "--nt-port": if let v = value(), let p = UInt16(v), p > 0 { a.ntPort = p }
@@ -309,6 +311,36 @@ nonisolated(unsafe) var replayCursor = 0
 nonisolated(unsafe) var packetStatsHandle: FileHandle?
 nonisolated(unsafe) var packetStatsTimer: DispatchSourceTimer?
 
+final class PacketTraceRecorder: @unchecked Sendable {
+    struct Entry: Sendable {
+        let at: Double
+        let seq: UInt16
+    }
+
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+    private let enabled: Bool
+
+    init(enabled: Bool) { self.enabled = enabled }
+
+    func record(at: Double, seq: UInt16) {
+        guard enabled else { return }
+        lock.lock()
+        entries.append(Entry(at: at, seq: seq))
+        lock.unlock()
+    }
+
+    func drain() -> [Entry] {
+        lock.lock()
+        defer { lock.unlock() }
+        let result = entries
+        entries.removeAll(keepingCapacity: true)
+        return result
+    }
+}
+
+let packetTraceRecorder = PacketTraceRecorder(enabled: args.packetTrace && args.statsFile != nil)
+
 func runUDP(_ a: Args) {
     let rxSock = socket(AF_INET, SOCK_DGRAM, 0)
     let txSock = socket(AF_INET, SOCK_DGRAM, 0)
@@ -338,8 +370,15 @@ func runUDP(_ a: Args) {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         timer.schedule(deadline: .now(), repeating: 1.0, leeway: .milliseconds(50))
         timer.setEventHandler {
-            let line = String(format: "{\"at\":%.6f,\"packets\":%llu}\n",
+            var line = String(format: "{\"at\":%.6f,\"packets\":%llu",
                               ProcessInfo.processInfo.systemUptime, robot.packetCount)
+            if args.packetTrace {
+                let trace = packetTraceRecorder.drain().map {
+                    "{\"at\":\(String(format: "%.6f", $0.at)),\"seq\":\($0.seq)}"
+                }.joined(separator: ",")
+                line += ",\"trace\":[\(trace)]"
+            }
+            line += "}\n"
             _ = handle.seekToEndOfFile()
             handle.write(Data(line.utf8))
         }
@@ -358,6 +397,7 @@ func runUDP(_ a: Args) {
                 }
             }
             guard n > 0 else { continue }
+            let receivedAt = ProcessInfo.processInfo.systemUptime
 
             // MRC 模式优先：SystemCore 协议（0x02 / 24B 头 + CRC32C ×2 / 0x2E 输出 tag）
             if args.mrc {
@@ -393,6 +433,7 @@ func runUDP(_ a: Args) {
                 simLog("⚠️  malformed control packet (\(n)B), dropped")
                 continue
             }
+            packetTraceRecorder.record(at: receivedAt, seq: packet.seq)
             let shouldReply = robot.handleControl(packet)
             guard shouldReply else { continue }
             var dst = src
