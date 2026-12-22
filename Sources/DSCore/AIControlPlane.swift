@@ -498,8 +498,11 @@ public final class AIControlPlane: @unchecked Sendable {
 
     /// 失能并收尾。必须在控制面队列上调用，调用时不得持有状态锁。
     /// code 为 nil 表示正常收尾。没有使能、租约、Practice 或待收尾试验时什么都不做（也不覆盖上一次结束的记录）。
+    /// trialStop：登记中的试验属于另一个会话、结束的说法又与控制本身不同时（disable 按归属各记各的，见 disable），
+    /// 用它取消试验并另记一条审计；nil 表示试验与控制是同一种结束。
     private func endControlOnQueue(_ code: AIErrorCode?, _ reason: String, now: TimeInterval? = nil,
-                                   leaseID: Int64? = nil, session: String? = nil) {
+                                   leaseID: Int64? = nil, session: String? = nil,
+                                   trialStop: (session: String, denial: AIDenial)? = nil) {
         let at = now ?? Self.monotonic()
         let lease = leaseGuard.activeLease
         let endedLeaseID = lease?.id ?? leaseID
@@ -514,7 +517,13 @@ public final class AIControlPlane: @unchecked Sendable {
             stateLock.unlock()
             return
         }
-        if let code, runStepOwner?.cancellation == nil {
+        // 试验的取消说法：只认点名到登记会话、又还没被取消的那一份；其余与控制同一种结束
+        let separateTrialStop = trialStop.flatMap { stop in
+            owner.flatMap { $0.session == stop.session ? stop : nil }
+        }
+        if let separateTrialStop, runStepOwner?.cancellation == nil {
+            runStepOwner?.cancellation = separateTrialStop.denial
+        } else if let code, runStepOwner?.cancellation == nil {
             runStepOwner?.cancellation = AIDenial(code: code, reason: reason)
         }
         armed = false
@@ -536,6 +545,13 @@ public final class AIControlPlane: @unchecked Sendable {
         appendAudit(session: endedSession ?? "-", action: "control.disable",
                     parameters: ["reason": .string(reason), "code": code.map { .string($0.rawValue) } ?? .null],
                     decision: .event, errorCode: code, reason: reason)
+        // 另一个会话的试验有自己的结束说法：审计里另记一条，会话、原因与错误码都是它自己的
+        if let separateTrialStop {
+            appendAudit(session: separateTrialStop.session, action: "control.disable",
+                        parameters: ["reason": .string(separateTrialStop.denial.reason),
+                                     "code": .string(separateTrialStop.denial.code.rawValue)],
+                        decision: .event, errorCode: separateTrialStop.denial.code, reason: separateTrialStop.denial.reason)
+        }
     }
 
     private func endForSafety(_ code: AIErrorCode, _ reason: String) {
@@ -852,6 +868,10 @@ public final class AIControlPlane: @unchecked Sendable {
     }
 
     /// reason：持有者自己收尾时可以带上原因（stopped_by_signal、caller_exited）。带了就按人工中止记账。
+    ///
+    /// 租约与登记中的试验各按各的归属记（ADR-0023 第 4 节，#402）：调用方是哪一份的主人，哪一份就按持有者自己收尾记；
+    /// 不是它的主人，那一份就是被另一个会话的停机请求中止的。两份属于不同会话时说法可以不一样，
+    /// 由 endControlOnQueue 分别落到 lastEnd、审计与试验的取消原因上。
     private func disable(session: String, reason: String? = nil) -> AIJSON {
         let lease = leaseGuard.activeLease
         stateLock.lock()
@@ -861,16 +881,36 @@ public final class AIControlPlane: @unchecked Sendable {
         stateLock.unlock()
         guard active else { return ["disabled": false, "lastEnd": ending?.json ?? .null] }
 
-        let byOwner = lease?.session == session || owner?.session == session
+        let ownsLease = lease?.session == session
+        let ownsTrial = owner?.session == session
+        let byOwner = ownsLease || ownsTrial
         let ownerReason = byOwner ? reason.flatMap { Self.stopIdentifier($0) } : nil
-        let code: AIErrorCode?
-        if byOwner {
-            code = ownerReason != nil || owner != nil ? .abortedByHuman : nil
+        // 试验的主人自己停掉试验：按人工中止记账。准备期还没有租约，也要给登记留下取消原因（#370）
+        let ownTrialEnding = AIDenial(code: .abortedByHuman, reason: ownerReason ?? "disabled_by_owner")
+        let foreignEnding = AIDenial(code: .abortedByStopRequest, reason: "disabled_by_stop_request")
+        // 控制本身（租约、使能位、Practice）怎么结束；trialStop 是登记中试验另有的一种说法（nil = 与控制相同）
+        var stopCode: AIErrorCode?
+        var stopReason: String
+        var trialStop: (session: String, denial: AIDenial)?
+        if lease == nil {
+            // 没有租约、只有一份试验：控制本身的结束就是这份试验的结束
+            let choice = ownsTrial ? ownTrialEnding : foreignEnding
+            (stopCode, stopReason) = (choice.code, choice.reason)
+        } else if ownsLease, ownsTrial {
+            // 租约就是这份试验自己的：同一种结束
+            (stopCode, stopReason) = (ownTrialEnding.code, ownTrialEnding.reason)
+        } else if ownsLease {
+            // 持有者自己收尾：不带原因是正常收尾，没有错误码
+            stopCode = ownerReason != nil ? .abortedByHuman : nil
+            stopReason = ownerReason ?? "disabled_by_owner"
+            // 另一个会话的准备试验：对它来说这是一次停机请求
+            if let owner { trialStop = (owner.session, foreignEnding) }
         } else {
-            code = .abortedByStopRequest
+            // 别人停的：租约是被停机请求中止的。试验的主人停掉自己的试验，不把别人的租约记成持有者自己收尾
+            (stopCode, stopReason) = (foreignEnding.code, foreignEnding.reason)
+            if let owner, ownsTrial { trialStop = (owner.session, ownTrialEnding) }
         }
-        let stopReason = byOwner ? (ownerReason ?? "disabled_by_owner") : "disabled_by_stop_request"
-        endControlOnQueue(code, stopReason)
+        endControlOnQueue(stopCode, stopReason, trialStop: trialStop)
         stateLock.lock()
         let settled = lastEnding
         stateLock.unlock()

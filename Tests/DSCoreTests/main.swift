@@ -542,6 +542,8 @@ runAIPhase2ContractTests()
 // Phase 2 的内核（ADR-0023）：无头天花板与策略文件、两个被控对象、run-step 的指标与请求校验、回环硬锁的判定
 runAIPhase2KernelTests()
 runAIPhase2HeadlessTests()
+// #402：停机请求按归属分别记账——租约持有者主动收尾时，另一会话准备中的试验是被停机请求中止的
+runAIIssue402Tests()
 runAllAIAdversarialSecurityTests()
 runAIPhase3HostBridgeTests()
 #if DEBUG

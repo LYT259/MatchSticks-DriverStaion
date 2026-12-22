@@ -26,6 +26,7 @@ func runAIPhase2HeadlessTests() {
     runTest("aiPhase2ProcessKill", aiP2ProcessKillTests)
     runTest("aiPhase2ProcessSimStopStatus", aiP2ProcessSimStopStatusTests)
     runTest("aiPhase2ProcessRunStepSignal", aiP2ProcessRunStepSignalTests)
+    runTest("aiPhase2ProcessTwoSessionStop", aiP2ProcessTwoSessionStopTests)
 }
 
 // MARK: 夹具
@@ -3384,5 +3385,117 @@ func aiP2ProcessRunStepSignalTests() {
     let after = aiP2Snapshot(probe)
     check(robot.enabledPacketCount == enabledBefore && after["control"]["enabled"].boolValue == false && released,
           "the quiet-phase signal never enables the robot and releases the run (packets \(enabledBefore) → \(robot.enabledPacketCount))")
+    #endif
+}
+
+// MARK: #402：两个真的 CLI，租约持有者收到停机信号时另一个的试验在准备期
+
+func aiP2ProcessTwoSessionStopTests() {
+    #if os(Windows)
+    check(true, "Windows uses session teardown rather than POSIX signals")
+    #else
+    guard let executable = aiP2CLIExecutable() else {
+        print("  SKIP  aiPhase2ProcessTwoSessionStop: the CLI is not built next to the test program")
+        return
+    }
+    guard let rig = try? AIPhase2Rig(label: "proc-two-session-stop") else {
+        check(false, "the two-session stop rig is built")
+        return
+    }
+    defer { rig.cleanup() }
+    try? rig.host.start()
+    let probe = rig.client()
+    defer { probe.close() }
+    _ = aiP2Call(probe, "sim.start", ["simulator": "embedded"])
+    guard let robot = rig.host.plane.embeddedSimulator else {
+        check(false, "the two-session simulator is directly observable")
+        return
+    }
+    func snapshot() -> AIJSON { aiP2Snapshot(probe) }
+    func launch(_ arguments: [String], _ moment: String) -> AIP2ProcessHandle? {
+        let handle = AIP2ProcessHandle(executable: executable, arguments: arguments, environment: rig.environment)
+        do {
+            try handle.start()
+        } catch {
+            check(false, "#402: the \(moment) process starts")
+            return nil
+        }
+        return handle
+    }
+    /// 两个进程无论从哪条路退出都要收掉：还在跑的 Process 被释放会让测试进程崩掉
+    func settle(_ handle: AIP2ProcessHandle, timeout: TimeInterval) -> AIP2ProcessRun? {
+        let run = handle.collect(timeout: timeout)
+        if run == nil {
+            handle.hardKill()
+            _ = handle.collect(timeout: 3)
+        }
+        return run
+    }
+
+    guard let holder = launch(["enable", "--duration", "10"], "enable") else { return }
+    guard aiP2Wait(timeout: 8, {
+        let status = snapshot()
+        return status["control"]["enabled"].boolValue == true && status["robot"]["enabledReported"].boolValue == true
+    }) else {
+        check(false, "#402: the enable process enables the robot")
+        _ = settle(holder, timeout: 3)
+        return
+    }
+    // 试验的进程在租约使能之后才登记：它准备 2 秒，这期间租约的持有者收到停机信号
+    guard let runner = launch(["run-step", "--duration", "0.4", "--settle-ms", "2000", "--sample", "/Tuning/measurement"],
+                              "run-step") else {
+        _ = settle(holder, timeout: 3)
+        return
+    }
+    let registered = aiP2Wait(timeout: 8, {
+        let status = snapshot()
+        return status["control"]["runStepActive"].boolValue == true && status["lease"] != .null
+            && status["control"]["enabled"].boolValue == true
+    })
+    check(registered, "#402: the trial registers while the lease is still enabled")
+    guard registered else {
+        _ = settle(runner, timeout: 3)
+        _ = settle(holder, timeout: 3)
+        return
+    }
+
+    holder.requestStop()
+    let holderRun = settle(holder, timeout: 5)
+    let runnerRun = settle(runner, timeout: 8)
+    let disabled = aiP2WaitForEnd(timeout: 2) { robot.isEnabledNow }
+    // 机器人回报的使能位是宿主一侧的镜像，控制环下一拍排空应答时才落回；停机前见过它为 true，这里等它落回
+    let reportedOff = aiP2WaitForEnd(timeout: 2) { snapshot()["robot"]["enabledReported"].boolValue == true }
+    let after = snapshot()
+    // 持有者：自己先发带原因的 disable，再以 ABORTED_BY_HUMAN 退出。它的租约按停机信号记，说法只有它自己的
+    check(holderRun?.code == AIErrorCode.abortedByHuman.exitCode
+          && holderRun?.err.contains("ABORTED_BY_HUMAN: stopped_by_signal") == true,
+          "#402: the signalled enable process disables first and exits 8 (\(holderRun?.err ?? ""))")
+    let holderLast = holderRun?.lines.last ?? [:]
+    check(holderLast["disabled"].boolValue == true && holderLast["byOwner"].boolValue == true
+          && holderLast["lastEnd"]["code"].stringValue == "ABORTED_BY_HUMAN"
+          && holderLast["lastEnd"]["reason"].stringValue == "stopped_by_signal"
+          && after["lastEnd"] == holderLast["lastEnd"],
+          "#402: the holder's lease is on record as stopped by its own signal "
+              + "(reply \(holderLast["lastEnd"]), status \(after["lastEnd"]))")
+    // 试验：对它来说这是另一个会话的停机请求，以 18 退出
+    let runnerLast = runnerRun?.lines.last ?? [:]
+    check(runnerRun?.code == AIErrorCode.abortedByStopRequest.exitCode
+          && runnerRun?.err.contains("ABORTED_BY_STOP_REQUEST: disabled_by_stop_request") == true
+          && runnerLast["error"]["code"].stringValue == "ABORTED_BY_STOP_REQUEST"
+          && runnerLast["error"]["message"].stringValue == "disabled_by_stop_request"
+          && runnerLast["result"]["status"].stringValue == "aborted"
+          && runnerLast["result"]["code"].stringValue == "ABORTED_BY_STOP_REQUEST"
+          && runnerLast["result"]["reason"].stringValue == "disabled_by_stop_request",
+          "#402: the preparing run-step process is aborted by the stop request and exits 18 (\(runnerRun?.err ?? ""); "
+              + "error \(runnerLast["error"]["code"]) \(runnerLast["error"]["message"]), "
+              + "result \(runnerLast["result"]["status"]) \(runnerLast["result"]["code"]) \(runnerLast["result"]["reason"]))")
+    check(disabled.map { $0 < 1 } == true && reportedOff != nil
+              && after["control"]["enabled"].boolValue == false
+              && after["control"]["runStepActive"].boolValue == false && after["lease"] == .null
+              && after["robot"]["enabledReported"].boolValue == false,
+          "#402: both processes are gone, the robot is disabled and nothing is left enabled "
+              + "(after \(disabled.map { "\($0)s" } ?? "never"), reported off \(reportedOff.map { "\($0)s" } ?? "never"), "
+              + "control \(after["control"]["enabled"])/\(after["control"]["runStepActive"]), "
+              + "lease \(after["lease"]), robot \(after["robot"]["enabledReported"]))")
     #endif
 }
