@@ -13,6 +13,10 @@ import WinSDK
 #endif
 import DSCore
 
+if CommandLine.arguments.dropFirst().first == "--ai-audit-ownership-helper" {
+    aiAuditOwnershipHelperMain()
+}
+
 final class LoopbackResponder {
     var rxSock: Int32 = -1
     var txSock: Int32 = -1

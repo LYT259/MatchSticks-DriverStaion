@@ -415,7 +415,9 @@ public final class AIHeadlessHost: AIIPCControlBackend, AIIPCDataSource, @unchec
         guard let audit, audit.isWriteHealthy else {
             plane.auditWriteFailed()
             throw AIDenial(code: .unavailable, reason: "audit_log_unavailable",
-                           data: ["directory": .string(auditDirectory.path)])
+                           data: ["directory": .string(auditDirectory.path),
+                                  "readOnly": .bool(audit?.isReadOnly ?? false),
+                                  "writeFailure": audit?.lastWriteFailure.map { .string($0.description) } ?? .null])
         }
     }
 
