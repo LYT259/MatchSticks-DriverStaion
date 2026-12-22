@@ -7,7 +7,18 @@ import { presetGuardrails, type AIAuditPage, type AICLIHealthReport, type AIHost
 
 export type ReferenceState = "disconnected" | "connected" | "enabled" | "estop" | "practice";
 export type ReferenceRoomState = "entry" | "lobby" | "armed" | "running" | "aborted" | "finished" | "hostLost" | "rejoining";
-export type ReferenceAIState = "off" | "listening" | "controlling" | "approval" | "physical" | "stale" | "error" | "stopping" | "cutoffError";
+export type ReferenceAIState =
+  | "off"
+  | "listening"
+  | "controlling"
+  | "approval"
+  | "physical"
+  | "stale"
+  | "error"
+  | "stopping"
+  | "cutoffError"
+  | "auditExport"
+  | "auditExportError";
 
 export const REFERENCE_TEAM: Record<ReferenceState, number> = {
   disconnected: 0, connected: 1234, enabled: 1234, estop: 1234, practice: 1234,
@@ -207,7 +218,9 @@ export function referenceAIState(): ReferenceAIState | null {
     raw === "stale" ||
     raw === "error" ||
     raw === "stopping" ||
-    raw === "cutoffError"
+    raw === "cutoffError" ||
+    raw === "auditExport" ||
+    raw === "auditExportError"
   ) {
     return raw;
   }
@@ -223,7 +236,15 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
     actionError?: AIHostError | null;
     stopping?: boolean;
   };
-  pageFixtures: { auditPage?: AIAuditPage | null; auditError?: AIHostError | null; cliHealth?: AICLIHealthReport | null; cliError?: AIHostError | null };
+  pageFixtures: {
+    auditPage?: AIAuditPage | null;
+    auditLimit?: number;
+    auditError?: AIHostError | null;
+    exportState?: { jsonl: string; lines: number; bytes: number; delivery: "picker" | "download" | "preview"; showPreview?: boolean; copied?: boolean } | null;
+    exportError?: AIHostError | null;
+    cliHealth?: AICLIHealthReport | null;
+    cliError?: AIHostError | null;
+  };
 } {
   const baseAudit: AIAuditPage = {
     nextBefore: 42,
@@ -231,6 +252,17 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
       { seq: 44, time: 1797240002.125, session: "s-1", action: "input.set", params: { slot: 0, axes: [0.85, 0] }, decision: "allowed" },
       { seq: 43, time: 1797240001.41, session: "s-1", action: "nt.set", params: { topic: "/Tuning/kP", type: "double", value: 0.42 }, decision: "allowed" },
       { seq: 42, time: 1797240000.05, session: "-", action: "desktop.listen", params: { level: "askBeforeAct" }, decision: "event" },
+    ],
+  };
+  const legacyExportAudit: AIAuditPage = {
+    nextBefore: 46,
+    records: [
+      { seq: 101, time: 1797243100, session: "s-1", action: "live-0", params: { mode: "teleop" }, decision: "allowed" },
+      { seq: 100, time: 1797243099, session: "s-1", action: "backup-99", params: null, decision: "event" },
+      { seq: 90, time: 1797243190, session: "s-1", action: "live-90", params: { duration: 5 }, decision: "denied", errorCode: "DENIED_BY_POLICY", reason: "simulation_only" },
+      { seq: 90, time: 1797243089, session: "s-1", action: "backup-89", params: null, decision: "event" },
+      { seq: 46, time: 1797243146, session: "s-1", action: "live-46", params: null, decision: "failed", errorCode: "TIMEOUT", reason: "timeout" },
+      { seq: 46, time: 1797243045, session: "s-1", action: "backup-45", params: null, decision: "event" },
     ],
   };
   const baseCLI: AICLIHealthReport = {
@@ -349,7 +381,24 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
         ? { code: "IPC_ERROR", reason: "invoke_rejected", action: "cutoff" }
         : null,
     },
-    pageFixtures: { auditPage: baseAudit, cliHealth: baseCLI },
+    pageFixtures: {
+      auditPage: aiState === "auditExport" || aiState === "auditExportError" ? legacyExportAudit : baseAudit,
+      auditLimit: aiState === "auditExport" || aiState === "auditExportError" ? 100 : undefined,
+      exportState: aiState === "auditExport"
+        ? {
+            jsonl: `${legacyExportAudit.records.map((r) => JSON.stringify(r)).join("\n")}\n`,
+            lines: 101,
+            bytes: 11249,
+            delivery: "download",
+            showPreview: false,
+            copied: false,
+          }
+        : null,
+      exportError: aiState === "auditExportError"
+        ? { code: "CONFLICT", reason: "audit_export_page_mismatch" }
+        : null,
+      cliHealth: baseCLI,
+    },
   };
 }
 
