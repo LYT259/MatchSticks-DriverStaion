@@ -717,21 +717,158 @@ public enum EvidenceFiles {
         case checked(name: String, passed: Bool, problems: [String], unverifiedName: String?, unverifiedReason: String?)
     }
 
-    /// 使能包从哪里数起。目前是占位。
-    public static func latencyCountFrom(after: LatencyStart.After?, at: UInt64, firstDisabled: UInt64?) -> UInt64? { firstDisabled }
-
-    /// 一条停机时延记录怎么判。目前是占位。
-    public static func latencyJudgment(_ moment: LatencyRecord, firstDisabled: UInt64?, evidence: NoEnableCheck.Verdict?,
-                                       windowSeconds: Double) -> LatencyJudgment {
-        .unverified(name: "占位", reason: "占位")
+    /// 使能包从哪里数起。口径定得出来按口径（LatencyStart）；定不出来的（更早的格式没记发出时刻与 after）退而从首个失能包数起——
+    /// 无论哪种事件，首个失能包之后都不该再有使能包，这一段照样判得了。事件之后没有失能包、口径又定不出来的，是 nil：数不了。
+    public static func latencyCountFrom(after: LatencyStart.After?, at: UInt64, firstDisabled: UInt64?) -> UInt64? {
+        if let after { return LatencyStart.countFrom(after: after, at: at, firstDisabled: firstDisabled) }
+        return firstDisabled
     }
 
-    /// 记下的读数与重算的对不对得上。目前是占位。
-    public static func latencyReadingProblems(_ claim: LatencyClaim, moment: LatencyRecord, firstDisabled: UInt64?, windowEnd: UInt64) -> [String] { [] }
+    /// 这一格的毫秒数；读数离谱时只算出离谱的数，不崩溃。
+    private static func milliseconds(_ nanoseconds: UInt64) -> Double { Double(nanoseconds) / 1_000_000 }
+
+    /// 一条停机时延记录怎么判（#408、#413）。`firstDisabled` 与 `evidence` 是按控制包记录重算出来的：
+    /// 事件之后的首个失能包，以及这段窗口的记录站不站得住、盖不盖得住、从数起的时刻之后有几个使能包（数不了的是 nil）。
+    /// 记了合格上限、口径也定得出来的，时延与事件之后的使能包一起判，名称与联测时同一句。其余按「判得了多少判多少」：
+    /// 没记上限的，使能包照样判，上限点名记未验证；只计时的外部事件本来就没有上限，不记未验证；
+    /// 口径定不出来的，从首个失能包之后判，那一段没有使能包也只算未验证——事件到首个失能包之间没判。
+    public static func latencyJudgment(_ moment: LatencyRecord, firstDisabled: UInt64?, evidence: NoEnableCheck.Verdict?,
+                                       windowSeconds: Double) -> LatencyJudgment {
+        let who = "\(moment.name)：\(moment.instance)"
+        let none = "到窗口结束（\(String(format: "%.2f", windowSeconds)) 秒后）都没有看到失能控制包"
+        let limitText = moment.limitMilliseconds.map { String(format: "%.0f", $0) } ?? "—"
+        // 更早的格式没记发出时刻（也没记 after）：数起的口径定不下来
+        let noIssued = "这份 latencies.json 没记发出时刻、也没记 after：使能包从哪里数起定不下来，事件到首个失能包之间没判"
+        let firstGeneration = "这份 latencies.json 没记发出时刻、也没记合格上限与 after（更早的格式）：时延上限没判；使能包从哪里数起定不下来，事件到首个失能包之间没判"
+        let kindKnown = moment.after != nil
+
+        guard let first = firstDisabled else {
+            // 处理完之后到窗口结束都没有失能包：不管有没有上限都不该发生。使能包从处理完那一刻数起，数到几个写几个
+            if moment.after == .handled, moment.limitMilliseconds == nil {
+                return .checked(name: "\(who) 处理完之后到下一次武装前使能包 \(evidence?.enabledPackets ?? 0) 个", passed: false,
+                                problems: enableProblems(evidence) + [none], unverifiedName: nil, unverifiedReason: nil)
+            }
+            if moment.limitMilliseconds != nil, kindKnown {
+                return .checked(name: "\(who) 在 \(limitText) ms 内发出首个失能控制包", passed: false, problems: [none], unverifiedName: nil, unverifiedReason: nil)
+            }
+            // 只计时的外部事件：使能包从首个失能包数起，没有失能包就没法判。口径定不下来的同理，上限与口径一并写明
+            if moment.after == .firstDisabled { return .unverified(name: "\(who) 首个失能控制包之后到下一次武装前的零使能包", reason: none + "：从首个失能包数起的使能包没法判") }
+            return .unverified(name: "\(who) 的停机时延，以及之后到下一次武装前的零使能包",
+                               reason: none + "；" + (moment.limitMilliseconds == nil ? firstGeneration : noIssued))
+        }
+
+        let sinceDone = milliseconds(first &- moment.at)
+        let verdict = evidence ?? NoEnableCheck.rejected(["这一段的控制包记录没有读出来"])
+        func exceeded(_ limit: Double) -> [String] { sinceDone > limit ? ["首个失能包在 \(String(format: "%.2f", sinceDone)) ms，超过上限"] : [] }
+        let afterwards = verdict.enabledPackets
+
+        // 记了上限、口径也定得出来：时延与事件之后的使能包一起判
+        if let limit = moment.limitMilliseconds, kindKnown {
+            return .checked(name: "\(who) 在 \(String(format: "%.2f", sinceDone)) ms 内发出首个失能控制包（上限 \(limitText) ms），之后到下一次武装前使能包 \(afterwards) 个",
+                            passed: sinceDone <= limit && verdict.passed, problems: exceeded(limit) + enableProblems(verdict), unverifiedName: nil, unverifiedReason: nil)
+        }
+        switch (moment.after, moment.limitMilliseconds) {
+        case (.some(.firstDisabled), nil):
+            return .checked(name: "\(who) 首个失能控制包在 \(String(format: "%.2f", sinceDone)) ms（只计时，没有合格上限），之后到下一次武装前使能包 \(afterwards) 个",
+                            passed: verdict.passed, problems: enableProblems(verdict), unverifiedName: nil, unverifiedReason: nil)
+        case (.some(.handled), nil):
+            // 当前格式里命令类事件都记合格上限。没记的判不了上限，点名记未验证；事件之后的使能包不靠上限，照样判
+            return .checked(name: "\(who) 处理完之后到下一次武装前使能包 \(afterwards) 个", passed: verdict.passed, problems: enableProblems(verdict),
+                            unverifiedName: "\(who) 的停机时延上限", unverifiedReason: "latencies.json 这一条没记合格上限：命令类事件都记，时延上限没判")
+        case (_, .some(let limit)):
+            // 到这儿口径还没定下来（没记发出时刻）却记了上限：上限照判。使能包只能从首个失能包之后判，判不出的那一段记未验证；判得出的那一段有问题照样不通过
+            let clear = verdict.passed
+            return .checked(name: "\(who) 在 \(String(format: "%.2f", sinceDone)) ms 内发出首个失能控制包（上限 \(limitText) ms）",
+                            passed: sinceDone <= limit && clear, problems: exceeded(limit) + enableProblems(verdict),
+                            unverifiedName: clear ? "\(who) 事件之后到下一次武装前的使能包" : nil,
+                            unverifiedReason: clear ? noIssued + "。首个失能包之后到下一次武装前没有使能包" : nil)
+        case (nil, nil):
+            // 首版格式：上限与口径都没记。首个失能包之后有使能包的，无论哪种事件都不该有，不通过；没有的只算未验证
+            if verdict.passed {
+                return .unverified(name: "\(who) 的停机时延，以及之后到下一次武装前的零使能包", reason: firstGeneration + "。首个失能包之后到下一次武装前没有使能包")
+            }
+            return .checked(name: "\(who) 首个失能控制包之后到下一次武装前使能包 \(afterwards) 个", passed: false, problems: enableProblems(verdict),
+                            unverifiedName: nil, unverifiedReason: nil)
+        }
+    }
+
+    /// 不通过的原因里与使能包有关的那几条：之后又使能了几个、记录站不住或盖不住。失败明细只写真正没满足的。
+    private static func enableProblems(_ verdict: NoEnableCheck.Verdict?) -> [String] {
+        guard let verdict else { return [] }
+        return (verdict.enabledPackets > 0 ? ["之后仍有 \(verdict.enabledPackets) 个使能包"] : []) + verdict.problems
+    }
+
+    /// latencies.json 记下的读数与按控制包记录重算的对不对得上（#408）。返回对不上的说明，每条不带是哪一条（调用方加）；对得上、或者这一版格式没记的，是空的。
+    /// 只核对其中的几个点：首个失能包、数起的时刻、两个毫秒数。窗口里读到几个包那类数与窗口终点有关，更早的驱动终点取得早，不比。
+    public static func latencyReadingProblems(_ claim: LatencyClaim, moment: LatencyRecord, firstDisabled: UInt64?, windowEnd: UInt64) -> [String] {
+        var problems: [String] = []
+        func value<Value>(_ reading: LatencyClaim.Reading<Value>) -> Value? {
+            if case .value(let stored) = reading { return stored }
+            return nil
+        }
+        func milliseconds(_ nanoseconds: UInt64) -> Double { Double(nanoseconds) / 1_000_000 }
+        func shown(_ value: Double) -> String { String(format: "%.6f", value) }
+        func differs(_ recorded: Double, _ recomputed: Double) -> Bool { abs(recorded - recomputed) > 5e-7 }
+
+        // 首个失能包。记的是 null 而重算找得到一个时，那个包要落在当时记下的窗口终点之前才算对不上：更早的驱动终点取得早，窗口里本来就没有它
+        let recordedEnd = value(claim.windowEnd) ?? windowEnd
+        switch claim.firstDisabledPacket {
+        case .absent:
+            break
+        case .nothing:
+            if let first = firstDisabled, first <= recordedEnd { problems.append("首个失能包记的是 null，按控制包记录重算是 \(first)") }
+        case .value(let recorded):
+            if let first = firstDisabled {
+                if first != recorded, recorded <= windowEnd { problems.append("首个失能包记的是 \(recorded)，按控制包记录重算是 \(first)") }
+            } else if recorded <= windowEnd {
+                problems.append("首个失能包记的是 \(recorded)，按控制包记录重算到窗口结束都没有失能包")
+            }
+        }
+        // 数起的时刻：口径定得出来才比
+        if let first = firstDisabled, moment.after != nil {
+            let want = latencyCountFrom(after: moment.after, at: moment.at, firstDisabled: first)
+            let wantText = want.map(String.init) ?? "null"
+            switch claim.countFrom {
+            case .absent:
+                break
+            case .nothing:
+                if want != nil { problems.append("countFrom 记的是 null，按这一条的口径应是 \(wantText)") }
+            case .value(let recorded):
+                if recorded != want { problems.append("countFrom 记的是 \(recorded)，按这一条的口径应是 \(wantText)") }
+            }
+        }
+        // 毫秒数
+        if let first = firstDisabled {
+            let handled = milliseconds(first &- moment.at)
+            switch claim.millisecondsAfterHandled {
+            case .absent:
+                break
+            case .nothing:
+                problems.append("millisecondsAfterHandled 记的是 null，按控制包记录重算是 \(shown(handled)) ms")
+            case .value(let recorded):
+                if differs(recorded, handled) { problems.append("millisecondsAfterHandled 记的是 \(shown(recorded)) ms，按控制包记录重算是 \(shown(handled)) ms") }
+            }
+            // 发出之后的毫秒数：发出时刻早于或等于首个失能包时从发出时刻算，否则（证据坏了）从处理完的时刻算。没记发出时刻的不比
+            if let issued = moment.issued {
+                let afterIssued = milliseconds(first &- (issued <= first ? issued : moment.at))
+                switch claim.millisecondsAfterIssued {
+                case .absent:
+                    break
+                case .nothing:
+                    problems.append("millisecondsAfterIssued 记的是 null，按控制包记录重算是 \(shown(afterIssued)) ms")
+                case .value(let recorded):
+                    if differs(recorded, afterIssued) { problems.append("millisecondsAfterIssued 记的是 \(shown(recorded)) ms，按控制包记录重算是 \(shown(afterIssued)) ms") }
+                }
+            }
+        }
+        return problems
+    }
 
     private static let completeMoment = "moments 的每一条都读得出名称、实例、事件时刻、合格上限与使能包从哪里数起（after，与发出时刻、事件时刻对得上）"
 
     /// latencies.json：联测时记下的关键时刻。
+    /// 自相矛盾的（发出时刻晚于处理完成的时刻、after 与两个时刻对不上）、读数读不出来的，记失败问题、这一条不往下判（#408）。
+    /// 更早的驱动没记发出时刻与合格上限的不算问题：读成 nil，判得了多少判多少（#413）。
     public static func latencies(text: String?) -> (moments: [LatencyRecord], problems: [EvidenceProblem]) {
         var moments: [LatencyRecord] = []
         var problems: [EvidenceProblem] = []
@@ -740,6 +877,11 @@ public enum EvidenceFiles {
             problems.append(.damaged("latencies.json", "是带 moments 数组的 JSON 对象", "解析不出来"))
             return (moments, problems)
         }
+        // 整份文件每一条都没记发出时刻、或都没记合格上限：是更早的驱动写的格式，不是证据缺损（#413）。
+        // 别的条目有、这一条没有，才是证据不全
+        let records = entries.map { EvidenceValue.object($0) }
+        let anyIssued = records.contains { $0?["tIssued"] != nil }
+        let anyLimit = records.contains { $0?["limitMilliseconds"] != nil }
         for (index, value) in entries.enumerated() {
             let position = "第 \(index + 1) 条"
             guard let entry = EvidenceValue.object(value) else {
@@ -756,41 +898,95 @@ public enum EvidenceFiles {
                 problems.append(.damaged("latencies.json", completeMoment, "\(position)：\(faults.joined(separator: "，"))"))
                 continue
             }
+            let who = "\(position)（\(instance) \(name)）"
+            // 发出时刻。整份文件每一条都没记的是更早的驱动写的格式，不算问题（#413）；别的条目有、这一条没有，才是证据不全。
+            // 写了就得读得出；写的是 null 等于没记
             var issued: UInt64?
-            if !EvidenceValue.isNull(entry["tIssued"]) {
+            if entry["tIssued"] != nil, !EvidenceValue.isNull(entry["tIssued"]) {
                 if let value = EvidenceValue.timestamp(entry["tIssued"]) {
                     issued = value
                 } else {
                     problems.append(.damaged("latencies.json", "tIssued 是非负整数时间戳",
-                                             "\(position)（\(instance) \(name)）读到 \(EvidenceValue.describe(entry["tIssued"]))，这一段只按事件处理完的时刻算"))
+                                             "\(who)读到 \(EvidenceValue.describe(entry["tIssued"]))，这一段只按事件处理完的时刻算"))
                 }
+            } else if entry["tIssued"] == nil, anyIssued {
+                problems.append(.damaged("latencies.json", "tIssued 是非负整数时间戳", "\(who)tIssued 没有这一项（别的条目有）"))
+                continue
             }
+            // 命令先发出、实例才处理完：发出时刻晚于处理完成的时刻，时序不成立（#408）
+            if let issued, issued > at {
+                problems.append(.damaged("latencies.json", "命令类事件的发出时刻不晚于处理完成的时刻（tIssued ≤ tEvent）",
+                                         "\(who)tIssued \(issued) 晚于 tEvent \(at)"))
+                continue
+            }
+            // 合格上限：没记（null，或整份文件都没有）的只重算数值；别的条目有、这一条没有，才是证据不全
             var limit: Double?
-            if !EvidenceValue.isNull(entry["limitMilliseconds"]) {
+            if entry["limitMilliseconds"] != nil, !EvidenceValue.isNull(entry["limitMilliseconds"]) {
                 if let value = EvidenceValue.positiveNumber(entry["limitMilliseconds"]), value <= maxLimitMilliseconds {
                     limit = value
                 } else {
                     problems.append(.damaged("latencies.json", "limitMilliseconds 是不超过 \(Int(maxLimitMilliseconds)) 的正数或 null",
-                                             "\(position)（\(instance) \(name)）读到 \(EvidenceValue.describe(entry["limitMilliseconds"]))"))
+                                             "\(who)读到 \(EvidenceValue.describe(entry["limitMilliseconds"]))"))
                     continue
                 }
+            } else if entry["limitMilliseconds"] == nil, anyLimit {
+                problems.append(.damaged("latencies.json", "limitMilliseconds 是不超过 \(Int(maxLimitMilliseconds)) 的正数或 null",
+                                         "\(who)limitMilliseconds 没有这一项（别的条目有）"))
+                continue
             }
             // after：使能包从哪里数起。种类由两个时刻定：命令是先发出、实例再处理的，发出时刻早于事件时刻的是命令类（从处理完那一刻数起）；
             // 外部计时的事件发出时刻就是事件时刻（实例要到失能才知道，从首个失能包数起）。更早的证据没记 after，就按这个推断；
             // 记了也不能替它改口径——写了却与两个时刻对不上的，这一条判失败、不往下算。
-            // 发出时刻是 null（没记）就没法这样核对：没记 after 的按命令类算，只会更严；记着 firstDisabled 的对不上，同样判失败
-            let inferred: LatencyStart.After = issued == at ? .firstDisabled : .handled
-            let after: LatencyStart.After
-            if entry["after"] == nil || EvidenceValue.isNull(entry["after"]) {
+            // 没记发出时刻就核对不了：没记 after 的口径定不下来（after = nil），不按命令类从严推断——外部计时的事件要到失能才知道出了事，
+            // 那之前的使能包是正当的，推断成命令类会把它们数成违规（#413）；记了 after 的没有两个时刻核对，判失败
+            let inferred: LatencyStart.After? = issued.map { $0 == at ? .firstDisabled : .handled }
+            let recordedAfter = entry["after"]
+            let after: LatencyStart.After?
+            if recordedAfter == nil || EvidenceValue.isNull(recordedAfter) {
                 after = inferred
-            } else if let value = EvidenceValue.text(entry["after"]), let read = LatencyStart.After(rawValue: value), read == inferred {
+            } else if let text = EvidenceValue.text(recordedAfter), let read = LatencyStart.After(rawValue: text), read == inferred {
                 after = read
+            } else if let text = EvidenceValue.text(recordedAfter), LatencyStart.After(rawValue: text) != nil {
+                let rule = inferred == nil ? "记了 after 就得记发出时刻（拿发出时刻与事件时刻核对口径）"
+                    : "after 是 \(inferred == .handled ? "handled（发出时刻早于事件时刻）" : "firstDisabled（发出时刻等于事件时刻）")"
+                problems.append(.damaged("latencies.json", rule, "\(who)after 读到 字符串「\(text)」，tIssued \(EvidenceValue.describe(entry["tIssued"]))"))
+                continue
             } else {
-                let want = inferred == .handled ? "handled（发出时刻早于事件时刻）" : "firstDisabled（发出时刻等于事件时刻）"
-                problems.append(.damaged("latencies.json", "after 是 \(want)", "\(position)（\(instance) \(name)）读到 \(EvidenceValue.describe(entry["after"]))"))
+                let want = (inferred ?? .handled) == .handled ? "handled（发出时刻早于事件时刻）" : "firstDisabled（发出时刻等于事件时刻）"
+                problems.append(.damaged("latencies.json", "after 是 \(want)", "\(who)读到 \(EvidenceValue.describe(recordedAfter))"))
                 continue
             }
-            moments.append(LatencyRecord(name: name, instance: instance, at: at, issued: issued, limitMilliseconds: limit, after: after))
+            // 记下的读数：时间戳或 null（毫秒数是非负数或 null）。读不出来的记失败、这一条不往下判
+            var claim = LatencyClaim()
+            var unreadable: [String] = []
+            func timestampReading(_ key: String) -> LatencyClaim.Reading<UInt64> {
+                guard let value = entry[key] else { return .absent }
+                if EvidenceValue.isNull(value) { return .nothing }
+                guard let read = EvidenceValue.timestamp(value) else {
+                    unreadable.append("\(key) 读到 \(EvidenceValue.describe(value))")
+                    return .absent
+                }
+                return .value(read)
+            }
+            func millisecondsReading(_ key: String) -> LatencyClaim.Reading<Double> {
+                guard let value = entry[key] else { return .absent }
+                if EvidenceValue.isNull(value) { return .nothing }
+                guard let read = EvidenceValue.nonNegativeNumber(value) else {
+                    unreadable.append("\(key) 读到 \(EvidenceValue.describe(value))")
+                    return .absent
+                }
+                return .value(read)
+            }
+            claim.firstDisabledPacket = timestampReading("firstDisabledPacket")
+            claim.countFrom = timestampReading("countFrom")
+            claim.millisecondsAfterHandled = millisecondsReading("millisecondsAfterHandled")
+            claim.millisecondsAfterIssued = millisecondsReading("millisecondsAfterIssued")
+            claim.windowEnd = timestampReading("windowEnd")
+            if !unreadable.isEmpty {
+                problems.append(.damaged("latencies.json", "记下的读数是时间戳或 null（毫秒数是非负数或 null）", "\(who)\(unreadable.joined(separator: "，"))"))
+                continue
+            }
+            moments.append(LatencyRecord(name: name, instance: instance, at: at, issued: issued, limitMilliseconds: limit, after: after, claim: claim))
         }
         return (moments, problems)
     }

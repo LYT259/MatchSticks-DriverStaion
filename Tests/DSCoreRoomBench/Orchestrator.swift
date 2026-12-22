@@ -60,6 +60,9 @@ func benchRunMain(_ arguments: [String]) -> Never {
 /// 对一份已有的证据目录离线重算：不起任何进程，把 run 收尾后的那段事后分析再跑一遍，结果写进另一个目录。
 /// 证据目录只读。局的结束时刻与是否自然跑完取自那份证据自己写的 sync-deviation.json（rounds.jsonl 里没有这两项）；
 /// 关键时刻取自 latencies.json（只计时、没记合格上限的事件不判上限，事件之后不该再有使能包照样判）。
+/// 这份文件里自相矛盾的记失败（#408）：发出时刻晚于处理完成的时刻、after 与两个时刻对不上、记下的读数（首个失能包、数起的时刻、毫秒数）
+/// 与按控制包记录重算的对不上。没记合格上限的命令类事件，使能包照样判、上限点名记未验证。
+/// 更早的驱动没记发出时刻与合格上限的不算问题（#413）：口径定不下来的从首个失能包之后判，那一段没有使能包也只算未验证。
 /// 倒数段的零使能断言按 rounds.jsonl 派生（每局每个参赛实例一段）；没记武装时刻或统一开赛时刻的记未验证。
 /// zero-enable-windows.json 当作一份登记清单核对（#407）：条数对 summary.json 记的总数与分类计数，倒数段对局次记录，
 /// 场景登记的断言对联测计划；少了、多了、重复、错配都记失败，不因为「剩下的都通过了」就报告通过。
@@ -1595,9 +1598,9 @@ final class BenchRun: @unchecked Sendable {
         // 停机时延：事件之后该实例控制环发出的首个失能包
         var latencies: [[String: Any]] = []
         var commandBasis = 0
+        var readingProblems: [String] = []
+        var anyReading = false
         for moment in latencyMoments {
-            let issuedAt = moment.issued ?? moment.at
-            let startKind = moment.after ?? .firstDisabled
             // 窗口止于这个实例下一次被武装的时刻（两端都算在内；之后的使能属于下一局）或它的进程结束；都没有就往后看 30 秒。
             // 30 秒的兜底只在没有下一次武装时才用：房主异常退出后成员要等 30 秒才退出房间，下一局在那之后才武装，
             // 兜底抢在前面的话窗口会提前零点一秒收尾，中间那一段没人看
@@ -1607,61 +1610,76 @@ final class BenchRun: @unchecked Sendable {
                                                      launchEnds: launchEnds[moment.instance] ?? [])
             let until = bound.at
             if case .nextArming(_, .startCommand) = bound.bound { commandBasis += 1 }
-            let wholeName = "\(moment.name)：\(moment.instance) 的停机时延，以及之后到下一次武装前的零使能包"
+            let who = "\(moment.name)：\(moment.instance)"
+            let wholeName = "\(who) 的停机时延，以及之后到下一次武装前的零使能包"
+            let windowSeconds = Double(until &- moment.at) / 1_000_000_000
+            var entry: [String: Any] = ["name": moment.name, "instance": moment.instance, "tEvent": NSNumber(value: moment.at),
+                                        "tIssued": moment.issued.map { NSNumber(value: $0) } ?? NSNull(), "windowEnd": NSNumber(value: until),
+                                        "windowEndBound": bound.bound.name, "endBoundBasis": bound.bound.basisName ?? NSNull(),
+                                        "after": moment.after?.rawValue ?? NSNull(), "limitMilliseconds": moment.limitMilliseconds.map { NSNumber(value: $0) } ?? NSNull()]
             if windowEndUnverifiable(moment.instance, bound: bound.bound, item: "2P-1.12", name: wholeName) {
-                latencies.append(["name": moment.name, "instance": moment.instance, "tEvent": NSNumber(value: moment.at),
-                                  "tIssued": NSNumber(value: issuedAt), "windowEnd": NSNumber(value: until),
-                                  "windowEndBound": bound.bound.name, "endBoundBasis": bound.bound.basisName ?? NSNull(), "after": startKind.rawValue, "firstDisabledPacket": NSNull(),
-                                  "unverified": "实例 \(moment.instance) 的进程结束时刻记录不全，窗口终点定不下来"])
+                entry["firstDisabledPacket"] = NSNull()
+                entry["unverified"] = "实例 \(moment.instance) 的进程结束时刻记录不全，窗口终点定不下来"
+                latencies.append(entry)
                 continue
             }
-            let limitText = moment.limitMilliseconds.map { String(format: "%.0f", $0) } ?? "—"
             let record = controlRecord(moment.instance, from: moment.at, to: until)
-            let after = AfterMoment.compute(moment.at, in: record.packets)
-            var entry: [String: Any] = ["name": moment.name, "instance": moment.instance, "tEvent": NSNumber(value: moment.at),
-                                        "tIssued": NSNumber(value: issuedAt), "windowEnd": NSNumber(value: until),
-                                        "windowEndBound": bound.bound.name, "endBoundBasis": bound.bound.basisName ?? NSNull(),
-                                        "limitMilliseconds": moment.limitMilliseconds.map { NSNumber(value: $0) } ?? NSNull()]
-            if let first = after.firstDisabled {
-                let sinceDone = Double(first &- moment.at) / 1_000_000
-                // 命令先发出、实例才有反应：发出时刻晚于首个失能包只可能是证据坏了。记下来，相减时不拿它去减出一个天文数字
-                if issuedAt > first {
-                    check("证据完整性", "latencies.json：发出时刻不晚于这个实例的首个失能控制包", false,
-                          "\(moment.name)：\(moment.instance) 的 tIssued \(issuedAt) 晚于首个失能控制包 \(first)")
-                }
-                let sinceIssued = issuedAt <= first ? Double(first &- issuedAt) / 1_000_000 : sinceDone
-                // 处理完之后、到窗口结束之前不该再有使能包。数使能包之前先看这段记录站不站得住、全不全：
-                // 只数读得出来的使能包，记录是空的或者中途断了也会得到 0 个（#311）
-                // 从哪里数起看事件的种类（LatencyStart）：命令类的从处理完那一刻数起——实例处理命令时同步发出的失能包比 tDone 早一点，
-                // 要是从「事件之后的首个失能包」数起，处理完到下一个控制包之间这最长 20 ms 就没人看；外部计时的事件实例要到失能才知道，从首个失能包数起
-                let counting = LatencyStart.countFrom(after: startKind, at: moment.at, firstDisabled: first)
-                let verdict = NoEnableCheck.verdict(record, from: moment.at, to: until, countFrom: counting)
-                let afterwards = verdict.enabledPackets
+            let first = AfterMoment.compute(moment.at, in: record.packets).firstDisabled
+            // 使能包从哪里数起（LatencyStart）：命令类的从处理完那一刻数起——实例处理命令时同步发出的失能包比 tDone 早一点，
+            // 要是从「事件之后的首个失能包」数起，处理完到下一个控制包之间这最长 20 ms 就没人看；外部计时的事件实例要到失能才知道，从首个失能包数起；
+            // 更早的 latencies.json 两者都没记的，从首个失能包数起（EvidenceFiles.latencyCountFrom），判不了的记未验证（#413）
+            // 处理完之后、到窗口结束之前不该再有使能包。数使能包之前先看这段记录站不站得住、全不全：
+            // 只数读得出来的使能包，记录是空的或者中途断了也会得到 0 个（#311）
+            let counting = EvidenceFiles.latencyCountFrom(after: moment.after, at: moment.at, firstDisabled: first)
+            let evidence = counting.map { NoEnableCheck.verdict(record, from: moment.at, to: until, countFrom: $0) }
+            // 命令先发出、实例才有反应：发出时刻晚于处理完成的时刻或首个失能包，只可能是证据坏了。离线重算时读取那头已经拒了
+            // 发出晚于处理完成的，这里兜住其余的；联测时两条都在这里查。记下来，相减时不拿它去减出一个天文数字
+            if let issued = moment.issued, issued > moment.at, moment.after == .handled {
+                check("证据完整性", "发出时刻不晚于处理完成的时刻（命令先发出、实例才处理完）", false, "\(who) 的 tIssued \(issued) 晚于 tEvent \(moment.at)")
+            }
+            if let issued = moment.issued, let first, issued > first {
+                check("证据完整性", "latencies.json：发出时刻不晚于这个实例的首个失能控制包", false,
+                      "\(who) 的 tIssued \(issued) 晚于首个失能控制包 \(first)")
+            }
+            let sinceDone = first.map { Double($0 &- moment.at) / 1_000_000 }
+            let sinceIssued: Double? = first.flatMap { first in
+                moment.issued.map { issued in Double(first &- (issued <= first ? issued : moment.at)) / 1_000_000 }
+            }
+            if let first {
                 entry["firstDisabledPacket"] = NSNumber(value: first)
-                entry["after"] = startKind.rawValue
-                entry["countFrom"] = NSNumber(value: counting ?? first)
-                entry["millisecondsAfterHandled"] = NSNumber(value: sinceDone)
-                entry["millisecondsAfterIssued"] = NSNumber(value: sinceIssued)
-                entry["enabledPacketsAfterFirstDisable"] = NSNumber(value: afterwards)
-                entry["packetsInWindow"] = NSNumber(value: verdict.packets)
-                entry["evidenceProblems"] = verdict.problems
-                if let limit = moment.limitMilliseconds {
-                    // 失败明细只写真正没满足的那几条：慢了、之后又使能了、证据站不住或盖不住
-                    var why: [String] = []
-                    if sinceDone > limit { why.append("首个失能包在 \(sinceDone) ms，超过上限") }
-                    if afterwards > 0 { why.append("之后仍有 \(afterwards) 个使能包") }
-                    why += verdict.problems
-                    check("2P-1.12", "\(moment.name)：\(moment.instance) 在 \(String(format: "%.2f", sinceDone)) ms 内发出首个失能控制包（上限 \(limitText) ms），之后到下一次武装前使能包 \(afterwards) 个",
-                          sinceDone <= limit && verdict.passed, why.joined(separator: "；"))
-                }
+                entry["countFrom"] = counting.map { NSNumber(value: $0) } ?? NSNull()
+                entry["millisecondsAfterHandled"] = NSNumber(value: sinceDone ?? 0)
+                if let sinceIssued { entry["millisecondsAfterIssued"] = NSNumber(value: sinceIssued) }
+                entry["enabledPacketsAfterFirstDisable"] = NSNumber(value: evidence?.enabledPackets ?? 0)
+                entry["packetsInWindow"] = NSNumber(value: evidence?.packets ?? record.packets.count)
+                entry["evidenceProblems"] = evidence?.problems ?? []
             } else {
                 entry["firstDisabledPacket"] = NSNull()
-                if moment.limitMilliseconds != nil {
-                    check("2P-1.12", "\(moment.name)：\(moment.instance) 在 \(limitText) ms 内发出首个失能控制包", false,
-                          "到窗口结束（\(String(format: "%.2f", Double(until &- moment.at) / 1_000_000_000)) 秒后）都没有看到失能控制包")
+            }
+            let read = EvidenceFiles.LatencyRecord(name: moment.name, instance: moment.instance, at: moment.at, issued: moment.issued, limitMilliseconds: moment.limitMilliseconds,
+                                                   after: moment.after, claim: moment.claim)
+            // 离线重算：文件里记下的读数要与按控制包记录重算的对得上，对不上说明这份 latencies.json 不是这份记录算出来的（#408）
+            if !moment.claim.isEmpty {
+                anyReading = true
+                readingProblems += EvidenceFiles.latencyReadingProblems(moment.claim, moment: read, firstDisabled: first, windowEnd: until).map { "\(who)：\($0)" }
+            }
+            // 判得了多少判多少：没记合格上限的，事件之后的使能包照样判、上限记未验证；口径定不出来的，从首个失能包之后判（#408、#413）
+            switch EvidenceFiles.latencyJudgment(read, firstDisabled: first, evidence: evidence, windowSeconds: windowSeconds) {
+            case .unverified(let name, let reason):
+                unverified("2P-1.12", name, reason)
+                entry["unverified"] = reason
+            case .checked(let name, let passed, let problems, let unverifiedName, let unverifiedReason):
+                // 失败明细只写真正没满足的那几条：慢了、之后又使能了、证据站不住或盖不住
+                check("2P-1.12", name, passed, problems.joined(separator: "；"))
+                if let unverifiedName, let unverifiedReason {
+                    unverified("2P-1.12", unverifiedName, unverifiedReason)
+                    entry["unverified"] = unverifiedReason
                 }
             }
             latencies.append(entry)
+        }
+        if anyReading {
+            check("证据完整性", "latencies.json：记下的读数与按控制包记录重算的对得上", readingProblems.isEmpty, readingProblems.joined(separator: "；"))
         }
         writeJSON(deviations, to: options.out + "/sync-deviation.json")
         if commandBasis > 0 {
