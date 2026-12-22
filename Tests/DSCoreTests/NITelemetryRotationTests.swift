@@ -766,9 +766,9 @@ private func niCANShortTagCacheTests() {
 // stop() 已经返回，应答线程这才去收，拿到的是 -1。这里用探针把应答线程钉在那一点上，钉住了再去 stop()，
 // 每次运行都是同一个交错。修没修好只认探针记下的序号：stop() 返回之后没有新的收发；每一次收发用的都是还开着的
 // 描述符；套接字调用都在线程退出之前，线程退出在 stop() 返回之前；两个描述符各关一次；同一个口当场能重绑。
-// 线程那一项分三层：应答线程自己的账（NITelemetryResponderWorkers）在 stop() 返回那一刻必须是 0；每一轮
-// stop() 返回那一刻，全进程的线程数回到这一轮启动前——stop() 等到内核把线程拆掉才回来，别的子系统的线程恰好
-// 在某一轮里来去会让那一轮对不上，所以留两轮余量；都停完之后，全进程的线程数、套接字数不长过启动前。
+// 线程那一项分三层：应答线程自己的账（NITelemetryResponderWorkers）在 stop() 返回那一刻必须是 0；
+// 每一轮按线程标识认出应答线程是哪一条，stop() 返回那一刻它必须已经不在进程里——stop() 等到内核把线程拆掉才回来；
+// 都停完之后，全进程的线程数、套接字数不长过启动前。
 // 描述符按归属认：挂在本夹具端口上的套接字才算夹具的，不按全进程的 fd 号和个数差比。
 
 /// 多个线程都要读的开关
@@ -1030,13 +1030,16 @@ private func niTelemetryRebindSucceeded(_ rebind: NITelemetryRebind) -> Bool {
     rebind == .rebound || rebind == .foreignHolder
 }
 
-/// 本进程此刻的线程数：macOS 数 Mach 线程，Linux 数 /proc/self/task，Windows 用工具帮助快照数本进程的线程。
-/// 量不到返回 nil，那一项就不量
-private func niTelemetryThreadCount() -> Int? {
+/// 本进程此刻的线程标识集合：macOS 是线程在整个生命期里不变的编号（thread_info 的 THREAD_IDENTIFIER_INFO），
+/// Linux 是 /proc 里的线程号，Windows 是还没退完的线程的线程号。量不到返回 nil。
+/// 每一轮启动前、运行中、停下之后各取一次，用来认出哪一个是这一轮的应答线程——
+/// 进程里别的子系统的线程随时在来去，只比个数会被它们带偏
+private func niTelemetryThreadIDs() -> Set<UInt64>? {
     #if os(Windows)
-    return niTelemetryWindowsThreadIDs()?.count
+    return niTelemetryWindowsThreadIDs().map { Set($0.map(UInt64.init)) }
     #elseif os(Linux)
-    return (try? FileManager.default.contentsOfDirectory(atPath: "/proc/self/task"))?.count
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: "/proc/self/task")) ?? []
+    return names.isEmpty ? nil : Set(names.compactMap { UInt64($0) })
     #else
     var threads: thread_act_array_t?
     var count = mach_msg_type_number_t(0)
@@ -1045,8 +1048,25 @@ private func niTelemetryThreadCount() -> Int? {
         _ = vm_deallocate(mach_task_self_, vm_address_t(UInt(bitPattern: threads)),
                           vm_size_t(Int(count)) * vm_size_t(MemoryLayout<thread_t>.stride))
     }
-    return Int(count)
+    var ids = Set<UInt64>()
+    for index in 0..<Int(count) {
+        // 不拿端口名当身份：引用交还之后，同一个名字可能分给别的线程
+        var info = thread_identifier_info()
+        var infoCount = mach_msg_type_number_t(MemoryLayout<thread_identifier_info>.size / MemoryLayout<integer_t>.size)
+        let known = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(infoCount)) {
+                thread_info(threads[index], thread_flavor_t(THREAD_IDENTIFIER_INFO), $0, &infoCount)
+            } == KERN_SUCCESS
+        }
+        if known { ids.insert(info.thread_id) }
+        _ = mach_port_deallocate(mach_task_self_, threads[index])      // task_threads 给的每个线程端口的那份引用都要交还
+    }
+    return ids
     #endif
+}
+
+private func niTelemetryThreadCount() -> Int? {
+    niTelemetryThreadIDs().map { $0.count }
 }
 
 /// 本进程此刻打开的套接字个数。Windows 上量不到，返回 nil
@@ -1320,8 +1340,12 @@ private func niResponderStartStopRounds() {
     var rebound = 0
     var foreign = 0
     var aliveAtReturn = 0
-    var threadsBackAtReturn = 0
     var threadSamples = 0
+    /// 认出了应答线程是哪一条的轮数，以及 stop() 返回那一刻它已经不在进程里的轮数
+    var attributedRounds = 0
+    var workerGoneAtReturn = 0
+    /// 只作诊断：全进程线程数整个回到这一轮启动前的轮数。别的子系统的线程恰好在某一轮里来去，那一轮就对不上
+    var threadsBackAtReturn = 0
     var lateCalls = 0
     var closeFaults = 0
     var orderFaults = 0
@@ -1338,8 +1362,7 @@ private func niResponderStartStopRounds() {
 
     check(sender >= 0, "\(label)：测试的发送端绑上回环临时端口")
     for _ in 0..<rounds {
-        // 每一轮各取一次线程基线：离得近，进程里别的子系统的线程不会正好在这一会儿来去
-        let threadsBeforeRound = niTelemetryThreadCount()
+        let threadsBeforeRound = niTelemetryThreadIDs()
         let probe = NITelemetryResponderProbe()
         let responder = NITelemetryLoopbackResponder(
             response: response, port: port, sockets: probe.sockets, onWorkerExit: probe.workerExited)
@@ -1374,6 +1397,10 @@ private func niResponderStartStopRounds() {
             return probe.count(of: .send) > 0
         }
         check(served, "\(label)：第 \(started) 轮应答器收下控制包、回了应答")
+        // 认出这一轮应答线程是哪一条：运行中有、启动前没有的线程标识恰好多出一个，那一个就是它。
+        // 多出不止一个（别的子系统恰好这时起了线程）或者一个都没多出（标识被复用），这一轮就认不出，不硬判
+        let born = niTelemetryThreadIDs()?.subtracting(threadsBeforeRound ?? [])
+        let workerThread = born?.count == 1 ? born?.first : nil
         #if !os(Windows)
         // 运行中，本进程恰有一个套接字挂在这个口上：收的那个。发的那个没绑地址，按端口认不出，只认关闭记录
         if niTelemetryOwnSockets(on: responder.port).count != 1 { rxOffPortWhileRunning += 1 }
@@ -1382,9 +1409,13 @@ private func niResponderStartStopRounds() {
         responder.stop()
         probe.markStopReturned()
         if NITelemetryResponderWorkers.count != 0 { aliveAtReturn += 1 }
-        if let threadsBeforeRound {
+        if let threadsBeforeRound, let atReturn = niTelemetryThreadIDs() {
             threadSamples += 1
-            if niTelemetryThreadCount() == threadsBeforeRound { threadsBackAtReturn += 1 }
+            if atReturn == threadsBeforeRound { threadsBackAtReturn += 1 }
+            if let workerThread {
+                attributedRounds += 1
+                if !atReturn.contains(workerThread) { workerGoneAtReturn += 1 }
+            }
         }
         #if !os(Windows)
         if let socketsBefore { socketDeltasAtReturn.insert((niTelemetrySocketCount() ?? 0) - socketsBefore) }
@@ -1405,9 +1436,8 @@ private func niResponderStartStopRounds() {
     check(started > 0, "\(label)：至少有一轮起来了（\(started) 轮）")
     check(aliveAtReturn == 0,
           "\(label)：每一轮 stop() 返回那一刻应答线程都已退出（\(started) 轮里 \(aliveAtReturn) 轮还活着）")
-    // 进程里别的子系统的线程恰好在某一轮里来去，会让那一轮对不上，留两轮余量
-    check(threadSamples == 0 || threadsBackAtReturn >= started - 2,
-          "\(label)：stop() 返回那一刻，内核也已经把应答线程从进程里拆掉了（\(threadSamples) 轮里 \(threadsBackAtReturn) 轮全进程线程数回到了这一轮启动前）")
+    check(attributedRounds > 0 && workerGoneAtReturn == attributedRounds,
+          "\(label)：认得出应答线程的每一轮，stop() 返回那一刻它的线程已经不在进程里（\(threadSamples) 轮里认得出 \(attributedRounds) 轮，其中 \(workerGoneAtReturn) 轮已经不在）")
     check(lateCalls == 0, "\(label)：所有轮次加起来，stop() 返回之后没有新的收发调用（\(lateCalls) 次）")
     check(closeFaults == 0 && orderFaults == 0,
           "\(label)：每一轮两个描述符各关一次，而且都在线程退出之前、线程退出在 stop() 返回之前（关闭不对 \(closeFaults) 轮，先后不对 \(orderFaults) 轮）")
@@ -1429,7 +1459,8 @@ private func niResponderStartStopRounds() {
     check(socketsSettled,
           "\(label)：都停完之后，全进程的套接字数不长过启动前（启动前 \(socketsBefore.map(String.init) ?? "量不到")，现在 \(socketsNow.map(String.init) ?? "量不到")）")
     print("  #409 多轮启停：\(started) 轮；stop() 返回那一刻应答线程还活着 \(aliveAtReturn) 轮，"
-        + "全进程线程数回到这一轮启动前 \(threadsBackAtReturn)/\(threadSamples) 轮；同一个口当场重绑 \(rebound) 轮、被别的进程拿走号 \(foreign) 轮、本进程套接字占着 \(heldAtReturn) 轮；"
+        + "认得出应答线程的 \(attributedRounds)/\(threadSamples) 轮里它的线程已经不在进程里 \(workerGoneAtReturn) 轮（全进程线程数整个回到启动前 \(threadsBackAtReturn) 轮，只作诊断）；"
+        + "同一个口当场重绑 \(rebound) 轮、被别的进程拿走号 \(foreign) 轮、本进程套接字占着 \(heldAtReturn) 轮；"
         + "全进程套接字数相对启动前：运行中 \(socketDeltasWhileRunning.sorted())，stop() 返回那一刻 \(socketDeltasAtReturn.sorted())；"
         + "线程数 \(threadsBefore.map(String.init) ?? "量不到")→\(threadsNow.map(String.init) ?? "量不到")，套接字数 \(socketsBefore.map(String.init) ?? "量不到")→\(socketsNow.map(String.init) ?? "量不到")")
 }
