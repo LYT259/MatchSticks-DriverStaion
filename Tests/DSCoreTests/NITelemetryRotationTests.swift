@@ -399,13 +399,21 @@ private struct NITelemetryResponderThreadIdentity {
 
     func release() {}
     #elseif os(Linux)
-    let id: Int
+    /// 这条线程在 /proc 里的那一项，比如 "4242/task/4243"；取不到是空串
+    let taskPath: String
 
-    /// 只能在应答线程自己身上取。走原始系统调用：glibc 和 musl 都有 syscall 与 SYS_gettid，gettid() 的包装不一定有
-    static func current() -> NITelemetryResponderThreadIdentity { .init(id: syscall(CLong(SYS_gettid))) }
+    /// 只能在应答线程自己身上取。/proc/thread-self 指向调用线程自己的那一项。
+    /// 不取线程号：SYS_gettid 的宏不在 Swift 的 Glibc 模块里（实体主机上编不过），gettid() 的包装 glibc 2.30 才有
+    static func current() -> NITelemetryResponderThreadIdentity {
+        var buffer = [CChar](repeating: 0, count: 64)
+        let length = readlink("/proc/thread-self", &buffer, buffer.count - 1)
+        guard length > 0, length < buffer.count - 1 else { return .init(taskPath: "") }
+        return .init(taskPath: String(cString: buffer))
+    }
 
-    /// 线程退掉之后，/proc 里它的那一项就没了
-    var isGone: Bool { access("/proc/self/task/\(id)", F_OK) != 0 }
+    /// 线程退掉之后，/proc 里它的那一项就没了（实体主机上实测：线程体返回之后不到 0.01 毫秒）。
+    /// 取不到路径的时候判不了：按退掉了算，不让 stop() 空等到头
+    var isGone: Bool { taskPath.isEmpty || access("/proc/\(taskPath)", F_OK) != 0 }
 
     func release() {}
     #else
