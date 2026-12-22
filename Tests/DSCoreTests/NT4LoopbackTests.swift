@@ -457,7 +457,7 @@ private func nt4Wait(_ timeout: TimeInterval, until condition: () -> Bool) -> Bo
 /// 上限限的是新分配出去的编号，不是个数：进程继承了不连续的低位描述符时（比如开着 0、1、2、7），只按已用个数压，
 /// 中间的空号还分得出去，accept 照常成功（#188）。恢复只关闭这里登记的填充 fd，再恢复本函数改过的上限，且可重复调用。
 /// 这个环境不允许降上限，或者占号时出了别的错时返回 nil；setrlimit 后的所有早退都由 defer 清理。
-private func nt4SqueezeDescriptors() -> (() -> Void)? {
+func nt4SqueezeDescriptors() -> (() -> Void)? {
     var limit = rlimit()
     guard nt4DescriptorLimit(&limit), let highest = nt4HighestOpenDescriptor() else { return nil }
     let original = limit

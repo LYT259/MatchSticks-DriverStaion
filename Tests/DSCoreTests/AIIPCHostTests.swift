@@ -13,6 +13,7 @@ func aiRunIPCHostTests() {
     runTest("aiIPCHostCloseGrace", aiIPCHostCloseGraceTests)
     runTest("aiIPCHostNT4AndLogs", aiIPCHostNT4AndLogsTests)
     runTest("aiIPCHostPolicyCut", aiIPCHostPolicyCutTests)
+    runTest("aiIPCHostIdleCountdown", aiIPCHostIdleCountdownTests)
 }
 
 /// 轮询等待一个条件成立（宿主的会话线程是异步的）。
@@ -852,6 +853,128 @@ func aiIPCHostMethodsTests() {
     }
     check(leaseFrames.count == 1 && leaseFrames.first?.0["lease"]["effectiveLevel"].stringValue == "readOnly",
           "watch frames carry the lease report on a guarded host")
+}
+
+// MARK: #397：policy / watch 帧里的 lease 报告
+
+/// policy 与 watch 帧里的 lease 报告：空闲撤权计时器不在走时 idleSecondsRemaining 写 null，在走时写数值。
+/// 读请求裁决前会推进守卫；policy 帧要报生效档位，取值时同样推进，到点即降级。
+private func aiIPCHostIdleCountdownTests() {
+    /// 回复里的 lease 报告；没有就是 null。
+    func leaseOf(_ reply: AIJSON?) -> AIJSON { reply?["lease"] ?? .null }
+    func idleNumber(_ lease: AIJSON) -> Double? { lease["idleSecondsRemaining"].doubleValue }
+    func idleText(_ lease: AIJSON) -> String { idleNumber(lease).map { "\($0)" } ?? "null" }
+    func watchLease(_ client: AIIPCClient, _ label: String) -> AIJSON? {
+        var frames: [AIJSON] = []
+        do {
+            _ = try client.stream("watch") { frame, _ in frames.append(frame) }
+        } catch {
+            check(false, "#397 \(label)：watch（\(error)）")
+            return nil
+        }
+        guard frames.count == 1 else {
+            check(false, "#397 \(label)：watch 给出一帧（\(frames.count)）")
+            return nil
+        }
+        return frames.first?["lease"]
+    }
+
+    // 默认落点 Read-Only、宿主也是 Read-Only：没有空闲撤权计时器，等再久也是 null
+    do {
+        let clock = AIManualClock()
+        let fixture = try AITestHost(label: "ipc-idle-397-ro", policy: AIPolicy(level: .readOnly), audit: true,
+                                     leaseGuard: AILeaseGuard(policy: AIPolicy(level: .readOnly), clock: clock))
+        defer { fixture.cleanup() }
+        guard aiStart(fixture) else { return }
+        let client = fixture.client()
+        guard aiConnect(client) else { return }
+        defer { client.close() }
+        clock.advance(by: 7_200)
+        check(aiCall(client, "status") != nil, "#397 Read-Only 宿主：空闲两小时后 status 照常可读")
+        let report = leaseOf(aiCall(client, "policy"))
+        check(report["idleSecondsRemaining"].isNull && report["idleDowngraded"].boolValue == false
+              && report["effectiveLevel"].stringValue == "readOnly",
+              "#397 Read-Only 宿主：policy 帧的 idleSecondsRemaining 为 null（\(String(describing: report))）")
+        let watched = watchLease(client, "Read-Only 宿主")
+        check(watched?["idleSecondsRemaining"].isNull == true, "#397 Read-Only 宿主：watch 帧同样为 null")
+        check(!fixture.auditRecords().contains { $0.action == "lease.event" && $0.reason == "idleRevoked" },
+              "#397 Read-Only 宿主：没有降级事件")
+    } catch {
+        check(false, "#397 Read-Only 宿主（\(error)）")
+    }
+
+    // Sim-Only、默认落点：计时器在走，报数值；到点后由下一条读请求推进守卫，之后改回 null
+    do {
+        let clock = AIManualClock()
+        var policy = AIPolicy.preset(.simOnly)
+        policy.guardrails.idleRevokeSeconds = 2
+        let fixture = try AITestHost(label: "ipc-idle-397-sim", policy: policy, audit: true,
+                                     leaseGuard: AILeaseGuard(policy: policy, clock: clock))
+        defer { fixture.cleanup() }
+        guard aiStart(fixture) else { return }
+        let client = fixture.client()
+        guard aiConnect(client) else { return }
+        defer { client.close() }
+        let fresh = leaseOf(aiCall(client, "policy"))
+        check(idleNumber(fresh) == 2 && fresh["idleDowngraded"].boolValue == false,
+              "#397 Sim-Only 宿主：计时器在走，policy 帧报 2 秒（\(String(describing: fresh))）")
+        clock.advance(by: 1)
+        check(idleNumber(leaseOf(aiCall(client, "policy"))) == 1,
+              "#397 Sim-Only 宿主：一秒后报 1 秒（\(idleText(leaseOf(aiCall(client, "policy"))))）")
+        clock.advance(by: 1)
+        // policy 帧报生效档位之前先推进守卫：到点即降级，帧里已经不带倒计时
+        let dueReply = aiCall(client, "policy")
+        let due = leaseOf(dueReply)
+        check(due["idleDowngraded"].boolValue == true && due["idleSecondsRemaining"].isNull
+              && due["effectiveLevel"].stringValue == "readOnly" && dueReply?["configuredLevel"].stringValue == "simOnly",
+              "#397 Sim-Only 宿主：到点后的 policy 帧已降级、不带倒计时（\(String(describing: dueReply ?? .null))）")
+        let watched = watchLease(client, "Sim-Only 宿主")
+        check(watched?["idleSecondsRemaining"].isNull == true && watched?["idleDowngraded"].boolValue == true
+              && watched?["effectiveLevel"].stringValue == "readOnly",
+              "#397 Sim-Only 宿主：降级后的 watch 帧同样不带倒计时（\(String(describing: watched ?? .null))）")
+        let after = leaseOf(aiCall(client, "policy"))
+        check(after["idleSecondsRemaining"].isNull && after["idleDowngraded"].boolValue == true,
+              "#397 Sim-Only 宿主：降级后 policy 帧一直是 null（\(String(describing: after))）")
+        // 守卫事件随下一条留审计的请求落盘
+        check(aiCall(client, "status") != nil, "#397 Sim-Only 宿主：降级到 Read-Only 之后读请求照常")
+        let idle = fixture.auditRecords().filter { $0.action == "lease.event" && $0.reason == "idleRevoked" }
+        check(idle.count == 1 && idle.first?.parameters["from"].stringValue == "simOnly"
+              && idle.first?.parameters["to"].stringValue == "readOnly",
+              "#397 Sim-Only 宿主：降级事件落在审计里（\(idle.count)）")
+    } catch {
+        check(false, "#397 Sim-Only 宿主（\(error)）")
+    }
+
+    // 撤权落点 Off：Read-Only 宿主也有计时器，照报数值；降级之后是 null
+    do {
+        let clock = AIManualClock()
+        var policy = AIPolicy(level: .readOnly)
+        policy.guardrails.idleRevokeSeconds = 1
+        var timing = AILeaseGuard.Timing()
+        timing.idleRevokeTarget = .off
+        let fixture = try AITestHost(label: "ipc-idle-397-off", policy: policy, audit: true,
+                                     leaseGuard: AILeaseGuard(policy: policy, clock: clock, timing: timing))
+        defer { fixture.cleanup() }
+        guard aiStart(fixture) else { return }
+        let client = fixture.client()
+        guard aiConnect(client) else { return }
+        defer { client.close() }
+        check(idleNumber(leaseOf(aiCall(client, "policy"))) == 1,
+              "#397 落点 Off：Read-Only 宿主也报倒计时（\(idleText(leaseOf(aiCall(client, "policy"))))）")
+        clock.advance(by: 0.6)
+        check(aiCall(client, "status") != nil, "#397 落点 Off：0.6 秒后的读请求照常放行并重新起算")
+        clock.advance(by: 0.5)
+        check(idleNumber(leaseOf(aiCall(client, "policy"))) == 0.5,
+              "#397 落点 Off：读请求之后空闲计时从那次请求起算（\(idleText(leaseOf(aiCall(client, "policy"))))）")
+        clock.advance(by: 0.6)
+        check(aiHostDenial(client, "status")?.reason == "ai_interface_off", "#397 落点 Off：到点后读请求被拒")
+        let after = leaseOf(aiCall(client, "policy"))
+        check(after["idleSecondsRemaining"].isNull && after["idleDowngraded"].boolValue == true
+              && after["effectiveLevel"].stringValue == "off",
+              "#397 落点 Off：降级到 Off 之后不再带倒计时（\(String(describing: after))）")
+    } catch {
+        check(false, "#397 落点 Off 的宿主（\(error)）")
+    }
 }
 
 private struct AIHostConstantClock: AIMonotonicClock {
