@@ -64,11 +64,11 @@ final class AIAuditFileLock {
         guard opened >= 0 else { throw AIAuditLog.Failure.cannotOpen(url.path) }
         var information = stat()
         guard fstat(opened, &information) == 0 else {
-            _ = closeFile(opened)
+            Self.closeFile(opened)
             throw AIAuditLog.Failure.cannotOpen(url.path)
         }
         guard information.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
-            _ = closeFile(opened)
+            Self.closeFile(opened)
             throw AIAuditLog.Failure.notRegularFile(url.path)
         }
         fd = opened
@@ -84,7 +84,7 @@ final class AIAuditFileLock {
         if !Self.isInvalid(handle) { CloseHandle(handle) }
         #else
         if locked { _ = flock(fd, LOCK_UN) }
-        _ = closeFile(fd)
+        Self.closeFile(fd)
         #endif
     }
 
