@@ -1518,6 +1518,20 @@ private func aiP2LifecycleRequest(duration: TimeInterval = 0.4, settleTicks: Int
     ])
 }
 
+/// 接收屏障（#429）：仿真机器人的收包线程空转时 5 ms 才轮询一次 socket，停机前已经发出去的包会在试验返回之后才入账，
+/// 这时取的读数偏小。等到连续 4 个新入账的包都没有让使能包数变化再取读数。
+/// 使能包在发送次序上是连着的一段，失能之后发出去的都是失能包；还没入账的使能包排在最前面，接下来入账的包里一定有一个让读数变一次。
+private func aiP2AccountedEnabledPackets(_ robot: AISimRobot) -> Int64 {
+    var unchanged = 0
+    while unchanged < 4 {
+        let enabled = robot.enabledPacketCount
+        let seen = robot.packetsSeen
+        guard aiP2Wait({ robot.packetsSeen > seen }) else { break }
+        unchanged = robot.enabledPacketCount == enabled ? unchanged + 1 : 0
+    }
+    return robot.enabledPacketCount
+}
+
 private func aiP2LifecycleFinal(_ stream: AIIPCControlStream, timeout: TimeInterval = 4) -> AIJSON? {
     let deadline = aiP2Now() + timeout
     while aiP2Now() < deadline {
@@ -1626,12 +1640,13 @@ func aiP2RunStepLifecycleTests() {
     // #371：stop 后立刻 start，不先等旧调用方消费末帧。旧试验不能在新目标上租约或使能。
     do {
         let old = robot
+        // 上一段试验的最后一个使能包可能还在路上：先等它入账，再取停机前的读数（#429）
+        let oldBefore = aiP2AccountedEnabledPackets(old)
         guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(), session: "old-target") else {
             check(false, "#371: the old-target run starts")
             return
         }
         check(preparing(stream), "#371 setup: registered, settling and without a lease")
-        let oldBefore = old.enabledPacketCount
         let stopped = (try? host.handleControl("sim.stop", params: [:], session: "operator")) ?? [:]
         let oldAtReturn = old.enabledPacketCount
         guard let fresh = startRobot("the immediate replacement") else {
@@ -1754,13 +1769,14 @@ func aiP2RunStepLifecycleTests() {
     // 连续换两轮目标；每一轮都先证明旧试验没有越过原 settle 窗口，再证明新试验能正常跑。
     for round in 1...2 {
         let old = robot
+        // 同上：先等上一段试验的使能包入账。第二轮的旧机器人刚跑完一段使能
+        let oldBefore = aiP2AccountedEnabledPackets(old)
         guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(
             duration: 0.4, settleTicks: 10), session: "switch-old-\(round)") else {
             check(false, "#371: switch round \(round) starts")
             return
         }
         check(preparing(stream), "#371 switch \(round): the old run is settling")
-        let oldBefore = old.enabledPacketCount
         _ = try? host.handleControl("sim.stop", params: [:], session: "operator")
         guard let fresh = startRobot("switch replacement \(round)") else {
             stream.abort()
@@ -1798,12 +1814,15 @@ func aiP2RunStepLifecycleTests() {
         check(held.packetsSeen == parked,
               "#429 setup: nothing is admitted while the receiver is held (\(parked) -> \(held.packetsSeen))")
         _ = try? host.handleControl("disable", params: [:], session: "holder")
-        let before = held.enabledPacketCount
+        let stale = held.enabledPacketCount
         hold.release()
-        let released = held.packetsSeen
-        _ = aiP2Wait { held.packetsSeen >= released + 20 }
-        check(held.enabledPacketCount == before,
-              "#429: the pre-stop enabled count is final once the held packets are admitted (\(before) -> \(held.enabledPacketCount))")
+        let settled = aiP2AccountedEnabledPackets(held)
+        let settledSeen = held.packetsSeen
+        _ = aiP2Wait { held.packetsSeen >= settledSeen + 20 }
+        check(settled > stale,
+              "#429: enabled packets sent before the stop are admitted once the receiver is released (\(stale) -> \(settled))")
+        check(held.enabledPacketCount == settled,
+              "#429: the reading behind the receive barrier is final (\(settled) -> \(held.enabledPacketCount))")
         held.hookBeforeAdmitForTest = nil
     }
     #endif
