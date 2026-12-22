@@ -1319,9 +1319,49 @@ func aiP2RunStepVisionTests() {
     let shallowLatency = vision(shallow)["latencyMsMean"].doubleValue ?? 0
     let mediumLatency = vision(medium)["latencyMsMean"].doubleValue ?? 0
     let deepLatency = vision(deep)["latencyMsMean"].doubleValue ?? 0
-    check(shallowLatency > 0 && shallowLatency < 25 && mediumLatency > shallowLatency
-          && deepLatency > mediumLatency && deepLatency >= 116,
+    check(shallowLatency > 0 && shallowLatency < 25 && mediumLatency > shallowLatency && deepLatency > mediumLatency,
           "queue depth shows up as latency (\(shallowLatency), \(mediumLatency), \(deepLatency) ms)")
+
+    // 延迟的账要对到稳态样本上（#366）。一次发射的延迟是「(depth − 1) 个帧周期」加上本步最后一次采集到步末的余量，
+    // 不到一个步长。流水线填满之前发布的还是上一轮留下的估计，这几拍采到的是陈旧值；有几拍取决于采样与模型步进的
+    // 相位：仿真机器人和引擎各走各的 20ms 时钟，中间还隔着 NT4 的传播。整段均值里混着它们，会随相位起伏——
+    // Windows runner 上深度 8 的 101 个样本里有 10 个还是上一轮的 50ms，均值落到 115.973597，低于原先 116 的下限，
+    // 而模型在稳态没有一次发射低于 116.666667。所以只核对稳态样本：把模型单独逐拍走一遍，拿到这一档在稳态会发布的
+    // 全部延迟值；样本序列从第一个属于这些取值的样本起，每一个都必须在其中，之前的只能是同一个值（上一轮留下的估计）。
+    func steadyLatencies(depth: Int) -> [Double] {
+        var tracker = AISimVisionTracker()
+        tracker.parameters.queueDepth = depth
+        tracker.parameters.exposureMs = 10
+        var random = AISimRandom(seed: 7)
+        var seen = Set<Double>()
+        for step in 0..<(depth + 200) {
+            tracker.step(enabled: true, random: &random)
+            if step >= depth + 2 { seen.insert(AIRunStep.rounded(tracker.estimate.latencyMs)) }
+        }
+        return seen.sorted()
+    }
+    var camera = AISimVisionTracker()
+    camera.parameters.exposureMs = 10
+    let framePeriodMs = camera.currentFramePeriod * 1000
+    for (depth, name, run) in [(1, "depth 1", shallow), (4, "depth 4", medium), (8, "depth 8", deep)] {
+        let expected = steadyLatencies(depth: depth)
+        let floor = expected.first ?? 0
+        // 序列里存的是原始双精度值，和回放值差在 1e-12 量级；两边都按指标的同一个取整来比
+        let column = run.aiP2Value?["series"][AISimTopics.latencyMs].arrayValue?.map { $0.doubleValue.map(AIRunStep.rounded) } ?? []
+        let firstFresh = column.firstIndex { $0.map(expected.contains) == true } ?? column.count
+        let stale = column[..<firstFresh].compactMap { $0 }
+        let steady = column[firstFresh...].compactMap { $0 }
+        let odd = steady.filter { !expected.contains($0) }
+        let ticks = run.aiP2Value?["ticks"].intValue ?? -1
+        check(abs(floor - Double(depth - 1) * framePeriodMs) < 1e-6 && expected.count == 5,
+              "\(name): the model's smallest steady latency is (depth − 1) frame periods of \(framePeriodMs) ms (\(expected))")
+        check(column.count == ticks + 1 && !column.contains { $0 == nil } && steady.count >= 50 && odd.isEmpty
+              && Set(stale).count <= 1,
+              "\(name): every steady sample is a latency the model itself publishes, want \(expected) ms "
+              + "(\(column.count) samples, \(stale.count) leading samples still carry the previous run's "
+              + "\(stale.first.map { "\($0) ms" } ?? "value"), steady mean \(steady.isEmpty ? 0 : steady.reduce(0, +) / Double(steady.count)), "
+              + "whole-run mean \(vision(run)["latencyMsMean"]), odd \(odd))")
+    }
     let shallowTracking = vision(shallow)["trackingErrorMean"].doubleValue ?? 0
     let deepTracking = vision(deep)["trackingErrorMean"].doubleValue ?? 0
     let shallowEstimate = vision(shallow)["estimateErrorMean"].doubleValue ?? 1
