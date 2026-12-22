@@ -35,19 +35,14 @@ cleanup_settings_suite() {
 # 目录（退出时删），建不出来就停，不落到正式数据目录。宿主还在替身家目录里运行，跑完后核对替身里的正式数据目录
 # 一个字节没变。细节见 scripts/ui-test-data-isolation.sh。
 source scripts/ui-test-data-isolation.sh
-MATCHSTICKS_UI_TEST_REACHED_END=0
+# 退出状态保护（#386，scripts/exit-guard.sh）：macOS 自带的 bash 3.2 在 set -e + EXIT trap 下遇到未定义变量这类展开错误时，
+# 是带着 0 进 EXIT trap 的。没跑到脚本末尾却要以 0 退出，一律算失败，不给假绿；清理只在主壳里、由 trap 跑一次
+source scripts/exit-guard.sh
 cleanup_on_exit() {
-    local status=$?
     matchsticks_ui_test_data_cleanup        # 先结束本脚本拉起的宿主、删本次自建的数据目录
     cleanup_settings_suite
-    # macOS 自带的 bash 3.2 在 set -e + EXIT trap 下遇到未定义变量这类展开错误时，是带着 0 进这里的。
-    # 没跑到脚本末尾却要以 0 退出，一律算失败，不给假绿。
-    if [ "$status" -eq 0 ] && [ "$MATCHSTICKS_UI_TEST_REACHED_END" -ne 1 ]; then
-        echo "test-ui.sh: 脚本没有跑到最后就以 0 退出（多半是 bash 3.2 吞掉的未定义变量错误）" >&2
-        exit 1
-    fi
 }
-trap cleanup_on_exit EXIT
+matchsticks_exit_guard_install cleanup_on_exit
 # 信号先转成 exit，EXIT trap 才有机会收尾（bash 被信号直接带走时不跑 EXIT trap）。
 trap 'exit 129' HUP
 trap 'exit 130' INT
@@ -232,4 +227,4 @@ if [[ $# -eq 0 || "$1" == "--safety-shortcuts-only" ]]; then
 fi
 # 替身里的正式数据目录在这几趟里必须一个字节没变（#338）：有代码绕过覆盖值去写，这里报出来并失败。
 matchsticks_ui_test_data_verify
-MATCHSTICKS_UI_TEST_REACHED_END=1
+matchsticks_exit_guard_finish

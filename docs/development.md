@@ -62,6 +62,16 @@ docs/                                  协议档案 / 发版操作单（release-
 - **beta → stable 之后**：重新检查 GitHub 仓库 About（简介、homepage、topics）、README（中英两份）与 Release 正文模板是否仍与现状一致——平台支持范围、语言、更新通道、下载对照表任一变化都要同步。
 
 决策记录见 [ADR-0003](decisions/0003-three-platform-validation.md) 与 [ADR-0019](decisions/0019-docs-only-validation-exemption.md)（纯文档免验修订）；更新通道与连通性决策见 [ADR-0004](decisions/0004-update-channels-and-connectivity.md)；协议核心可移植性 ADR：[ADR-0005](decisions/0005-portable-dscore-validation.md)。
+
+### Shell 脚本的退出状态（#386）
+
+macOS 自带的 `/bin/bash` 是 3.2，它同时开着 `set -e`、又设了 `trap … EXIT` 的脚本碰到未定义变量这类展开错误时不会非零退出：主壳里出错是带着 0 跑进 EXIT trap、脚本以 0 结束，调用方记成通过；管道或后台子壳里出错是子壳把 EXIT trap 跑一遍再以 0 退出，脚本接着往下跑。bash 4 起没有这个毛病。所以 `scripts/` 下的脚本守下面几条（`scripts/test-validation-scripts.sh` 查写法，`scripts/test-exit-guard.sh` 查行为，两者都在 `validate-all.sh` 的自动发现里）：
+
+- 要设 EXIT trap 的脚本不直接写 `trap`，而是 `source scripts/exit-guard.sh`，用 `matchsticks_exit_guard_install '<清理命令>'` 装 trap，脚本最后一句写 `matchsticks_exit_guard_finish`：没走到末尾却要以 0 退出的，一律按失败处理；开着 `set -e` 时，管道或后台子壳里被吞掉的展开错误也会在收尾时判失败；清理只在主壳里跑一次。没开 `set -e` 的脚本（`validate-all.sh`、`build-*-linux.sh`）里状态没被检查的管道出错，保护机制看不到，这类脚本要自己查管道的状态。
+- 有意的提前成功退出（比如跳过某一步）写 `matchsticks_exit_guard_exit 0`，不写 `exit 0`；非零的 `exit` 和 `install` 之前的早退（如 `--help`）不用改。脚本自己的信号 trap 照旧写在 `install` 之后。
+- `$变量` 后面紧跟中文标点等非 ASCII 字符时写 `${变量}`：bash 3.2 会把它并进变量名，报成未定义。
+- 展开错误出在 `"$(...)"` 或 `<(...)` 里、又只是某条命令的参数时（`echo "值：$(…)"`），各版本的 bash 都让外层命令照常成功，`exit-guard.sh` 看不到；`validate-all.sh` 因此把每个脚本的 stderr 另存一份，以 0 退出却留下 bash 自己报的错的同样判失败。别的调用方要自己查，或者先把结果赋给变量再判断。
+
 ## 路线图
 
 | 阶段 | 内容 | 状态 |

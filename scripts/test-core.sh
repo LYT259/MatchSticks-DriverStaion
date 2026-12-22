@@ -19,6 +19,8 @@
 #   Tauri 壳安全对等（ADR-0021；CoreBridge 后端门禁 / 运行态锁 / 停机键 / 生命周期失能 / 看门狗与机器人急停回环；
 #   随 DSCoreTests 一起构建 libDSCoreFFI，回环用例只用隔离端口 UDP 12730/12731、TCP 12732）。
 # 不覆盖：macOS App / SwiftUI / Sparkle / 打包版 E2E（由 test-ui.sh、test-update.sh、test-e2e.sh 承担）。
+# 另：构建之前先跑 scripts/test-exit-guard.sh（退出状态保护 scripts/exit-guard.sh 的行为回归，#386）。本脚本是唯一在
+# 三端都执行的脚本，而它自己就靠这层保护收尾，所以保护机制跟着三端的 bash（macOS 3.2、Linux 5.x、Git Bash）各验一遍；不占端口。
 #
 # 用法：scripts/test-core.sh [--release]
 #       scripts/test-core.sh --filter-netstat < netstat-ano.txt   （测试钩子：对 stdin 应用 Windows 端口过滤）
@@ -32,6 +34,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/port-lock.sh
+source scripts/exit-guard.sh
 
 # Windows `netstat -ano` 过滤：UDP 行没有 State 列，只看本地端口 1150/1110；TCP 只认 1740 的 LISTENING
 netstat_filter() {
@@ -72,7 +75,7 @@ if [ -z "${DEVELOPER_DIR:-}" ] && [ "$PLATFORM" = "macOS" ] && [ -d /Application
 fi
 
 # 从预检到构建、测试结束全程串行；信号与异常退出由 EXIT trap 释放。
-trap matchsticks_test_port_lock_release EXIT
+matchsticks_exit_guard_install matchsticks_test_port_lock_release
 trap 'exit 130' INT TERM
 matchsticks_test_port_lock_acquire "test-core.sh"
 
@@ -118,6 +121,8 @@ fi
 
 echo "== test-core.sh [$PLATFORM] =="
 echo "swift: $(swift --version 2>&1 | head -1)"
+echo "== 退出状态保护回归（scripts/test-exit-guard.sh）=="
+bash scripts/test-exit-guard.sh
 # AI 只读 CLI 一并构建：它的进程入口只有十几行，DSCoreTests 里有一组用例直接拿这个可执行文件跑
 swift build --product MatchSticksDriverStaionCLI ${CONFIG[@]+"${CONFIG[@]}"}
 swift build --product DSCoreTests ${CONFIG[@]+"${CONFIG[@]}"}
@@ -140,4 +145,4 @@ fi
 RC=$?
 set -e
 echo "== test-core.sh [$PLATFORM] 退出码 ${RC}（覆盖：DSCore 协议/控制环/安全/日志/映射/迁移/双语/WebUI/SocketCompat/联机房间/AI 只读 CLI；不含 macOS App/UI/E2E）=="
-exit $RC
+matchsticks_exit_guard_exit "$RC"
