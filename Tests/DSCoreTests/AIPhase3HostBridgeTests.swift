@@ -16,6 +16,7 @@ func runAIPhase3HostBridgeTests() {
     runTest("aiPhase3ApprovalIPC", phase3ApprovalIPC)
     runTest("aiPhase3ApprovalSessionLifecycle", phase3ApprovalSessionLifecycle)
     runTest("aiPhase3Loopback", phase3Loopback)
+    runTest("aiPhase3FixtureHeartbeat", phase3FixtureHeartbeat)
     runTest("aiPhase3HaltOrdering", phase3HaltOrdering)
     runTest("aiPhase3SynchronousDisable") {
         // #259 不用替代发送钩子，真实 DSClient 在补帧后才调用 tickHook。
@@ -755,7 +756,61 @@ private func p3Wait(_ bridge: CoreBridge, _ condition: () -> Bool) -> Bool {
     return false
 }
 
-private func p3HostFixture(_ policy: AIJSON, body: (CoreBridge, AILocalEndpoint, String, AISimRobot) throws -> Void) {
+/// 夹具里的「界面线程」替身（#342、#356）。
+///
+/// 真实宿主由界面线程定期打心跳，控制环据此刻判定界面是否冻结（`DSClient.Configuration.heartbeatLimit`，200 毫秒）。
+/// 本文件原先只在 `p3Wait` 与 `readResponse` 的轮询里替界面打点；同步的 IPC 握手与调用期间测试线程阻塞在读写上，
+/// 打不了点。慢机器上一次握手就能超过上限：控制环报看门狗，桥接层按安全停机把 AI 控制暂停（`paused`），
+/// 之后同一个夹具里的每个控制请求都被产品拒绝（`human_intervention`）。
+///
+/// 这里只补上「界面还活着」这一件事实。看门狗不动：上限、判定、停机与暂停路径都是产品原样，
+/// 由 `phase3FixtureHeartbeat` 守着——替身在，阻塞超过上限也不暂停；替身一停，看门狗照常触发、照常暂停、照常拒绝。
+private final class P3UIHeartbeat: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "DSCoreTests.P3UIHeartbeat")
+    private var timer: DispatchSourceTimer?
+
+    init(_ bridge: CoreBridge) {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(20))
+        timer.setEventHandler { bridge.heartbeat() }
+        timer.resume()
+        self.timer = timer
+    }
+
+    func cancel() {
+        guard let timer else { return }
+        self.timer = nil
+        timer.cancel()
+        // 等已经在执行的那一次打点返回：夹具收尾之后不再有人碰这座桥
+        queue.sync {}
+    }
+}
+
+/// 宿主当时的状态，用在失败信息里（#342）。只取桥接层自己的状态与事件日志，不含令牌、端点路径与对端数据。
+private func p3State(_ b: CoreBridge, session: AIJSON? = nil) -> String {
+    let view = callAI(b, "snapshot")["data"]
+    let status = (try? AIJSON.decode(b.pollJSON())) ?? [:]
+    let sessions = view["sessions"].arrayValue?.count ?? -1
+    let heartbeatAge = status["heartbeatAgeMillis"].isNull ? "nil" : status["heartbeatAgeMillis"].description
+    var text = "paused=\(view["paused"]) lastStop=\(view["lastStop"]) lastCommand=\(view["lastCommand"]) owner=\(view["owner"])"
+        + " arbitration=\(view["arbitration"]) virtualInputNeutral=\(view["virtualInput"]["neutral"])"
+        + " sessions=\(sessions) comm=\(status["commState"]) watchdogTripped=\(status["watchdogTripped"])"
+        + " heartbeatAgeMs=\(heartbeatAge)"
+    if let session { text += " session=\(session)" }
+    let log = status["logs"].arrayValue?.compactMap(\.stringValue) ?? []
+    return text + " events=\(p3RedactedTail(log))"
+}
+
+/// 事件日志的末尾几行，路径一律换成占位符。
+private func p3RedactedTail(_ lines: [String]) -> [String] {
+    lines.suffix(8).map { line in
+        line.replacingOccurrences(of: #"[A-Za-z]:\\[^\s"']+|\\\\[^\s"']+|(?:^|(?<=\s))/(?:[\w.\-]+/)+[\w.\-]+"#,
+                                  with: "<路径>", options: .regularExpression)
+    }
+}
+
+private func p3HostFixture(_ policy: AIJSON, heartbeat: ((P3UIHeartbeat) -> Void)? = nil,
+                           body: (CoreBridge, AILocalEndpoint, String, AISimRobot) throws -> Void) {
     #if os(Windows)
     let dir = aiTempDirectory("phase3")
     let socket = AILocalEndpoint(address: "\\\\.\\pipe\\MatchSticks-AI-Test-\(UUID().uuidString)")
@@ -786,6 +841,10 @@ private func p3HostFixture(_ policy: AIJSON, body: (CoreBridge, AILocalEndpoint,
         let options = AIDesktopConfiguration(endpoint: socket, tokenFile: token, auditDirectory: dir,
                                               ntPort: endpoint.ntPort, cli: cli)
         let b = CoreBridge(client: client, ai: options)
+        // 界面线程的替身从这一刻起打心跳；夹具退出时桥先停，它随后收掉
+        let ui = P3UIHeartbeat(b)
+        defer { ui.cancel() }
+        heartbeat?(ui)
         p3Ready(b)
         _ = b.configure(team: 0, manualIP: p3Host, protocolKind: 0)
         b.start()
@@ -796,7 +855,12 @@ private func p3HostFixture(_ policy: AIJSON, body: (CoreBridge, AILocalEndpoint,
         check(callAI(b, "policy_update", policy)["ok"] == true, "开启仿真策略")
         let listen = callAI(b, "listen")
         guard listen["ok"] == true else { check(false, "IPC 启动失败 \(listen)"); return }
-        try body(b, socket, token, robot)
+        do {
+            try body(b, socket, token, robot)
+        } catch {
+            // 夹具还在运行时取状态：桥停了之后 paused 与 lastStop 已经被收尾改写
+            check(false, "IPC 夹具 \(error)（\(p3State(b))）")
+        }
     } catch { check(false, "IPC 夹具 \(error)") }
 }
 
@@ -1342,11 +1406,54 @@ private func phase3Loopback() {
     ]
     for (name,stop) in stops {
         p3Fixture(p3Sim) { b,ipc,_ in
-            _ = try ipc.call("enable",params:["duration":3])
-            _ = try ipc.call("input.set",params:["axes":[1],"buttons":1])
-            check(b.currentSnapshot.control.enabled, "\(name) 前置")
+            let session = ipc.handshake?["session"]
+            var step = "enable"
+            do {
+                _ = try ipc.call("enable",params:["duration":3])
+                step = "input.set"
+                _ = try ipc.call("input.set",params:["axes":[1],"buttons":1])
+            } catch {
+                // 哪一轮、哪个方法被拒，宿主当时的状态与事件顺序（#342）；令牌、端点路径与对端数据不进来
+                check(false, "停机轮「\(name)」的 \(step) 被拒：\(error)（\(p3State(b, session: session))）")
+                return
+            }
+            check(b.currentSnapshot.control.enabled, "\(name) 前置（\(p3State(b, session: session))）")
             stop(b,ipc)
             p3AssertStopped(b)
+        }
+    }
+}
+
+// #342 / #356：夹具替界面线程打心跳。看门狗的上限、判定、停机与暂停路径都是产品原样，这里两头都守：
+// 替身在，测试线程阻塞超过上限也不触发、不暂停；替身一停，同一处阻塞照常触发、照常暂停，控制请求照常被拒。
+private func phase3FixtureHeartbeat() {
+    let limit = DSClient.Configuration().heartbeatLimit
+    p3HostFixture(p3Sim) { b,_,_,_ in
+        // 测试线程只顾阻塞（相当于一次很慢的同步 IPC 调用），自己不打点
+        Thread.sleep(forTimeInterval: limit * 3)
+        let status = (try? AIJSON.decode(b.pollJSON())) ?? [:]
+        let view = callAI(b, "snapshot")["data"]
+        check(status["watchdogTripped"] != true, "测试线程阻塞超过心跳上限：替身在打点，看门狗没有触发（\(p3State(b))）")
+        check(view["paused"] != true, "测试线程阻塞超过心跳上限：AI 控制没有被暂停（\(p3State(b))）")
+    }
+    p3HostFixture(p3Sim, heartbeat: { $0.cancel() }) { b,socket,token,_ in
+        var config = AIIPCClient.Options()
+        config.tokenFilePath = token
+        let ipc = AIIPCClient(endpoint: socket, options: config)
+        try ipc.connect()
+        defer { ipc.close() }
+        Thread.sleep(forTimeInterval: limit * 3)
+        let view = callAI(b, "snapshot")["data"]
+        check(view["paused"] == true && view["lastStop"] == "watchdog",
+              "替身停掉后同一处阻塞：看门狗触发并暂停 AI 控制（\(p3State(b, session: ipc.handshake?["session"]))）")
+        do {
+            _ = try ipc.call("enable", params: ["duration": 3])
+            check(false, "看门狗停机之后控制请求不得放行（\(p3State(b))）")
+        } catch AIIPCClient.Failure.host(let denial) {
+            check(denial.code == .abortedByHuman && denial.reason == "human_intervention",
+                  "看门狗停机之后控制请求被拒：\(denial.code.rawValue) \(denial.reason)")
+        } catch {
+            check(false, "看门狗停机之后的控制请求抛了别的错：\(error)（\(p3State(b))）")
         }
     }
 }
