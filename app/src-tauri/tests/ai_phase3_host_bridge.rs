@@ -160,3 +160,48 @@ fn concurrent_pause_and_cutoff_are_not_blocked_by_ordinary_calls() {
     t3.join().unwrap();
     assert_eq!(invoke(&core, "snapshot", json!({}))["data"]["policy"]["level"], "off");
 }
+
+#[test]
+fn idle_countdown_field_follows_issue_397_contract_over_ffi() {
+    let core = Core::new().unwrap();
+    core.set_global_stop_state(GLOBAL_STOP::READY);
+    core.set_lifecycle_monitor(LifecycleMonitor::ACTIVE);
+
+    let off = invoke(&core, "snapshot", json!({}));
+    assert_eq!(off["ok"], true);
+    assert_eq!(off["data"]["lease"]["configuredLevel"], "off");
+    assert!(
+        off["data"]["lease"].get("idleSecondsRemaining").is_none(),
+        "Off 快照不应携带 idleSecondsRemaining：{}",
+        off["data"]["lease"]
+    );
+
+    let read_only = invoke(&core, "policy_update", json!({"level": "readOnly"}));
+    assert_eq!(read_only["ok"], true);
+    assert_eq!(read_only["data"]["lease"]["configuredLevel"], "readOnly");
+    assert!(
+        read_only["data"]["lease"].get("idleSecondsRemaining").is_none(),
+        "默认 Read-Only 快照不应携带 idleSecondsRemaining：{}",
+        read_only["data"]["lease"]
+    );
+
+    let sim_only = invoke(&core, "policy_update", json!({"level": "simOnly"}));
+    assert_eq!(sim_only["ok"], true);
+    assert_eq!(sim_only["data"]["lease"]["configuredLevel"], "simOnly");
+    assert!(
+        sim_only["data"]["lease"]
+            .get("idleSecondsRemaining")
+            .and_then(|v| v.as_f64())
+            .is_some_and(|v| v > 0.0),
+        "Sim-Only 无租约快照应携带正数 idleSecondsRemaining：{}",
+        sim_only["data"]["lease"]
+    );
+
+    let back_to_off = invoke(&core, "cutoff", json!({}));
+    assert_eq!(back_to_off["ok"], true);
+    assert!(
+        back_to_off["data"]["lease"].get("idleSecondsRemaining").is_none(),
+        "切断回 Off 后快照不应残留 idleSecondsRemaining：{}",
+        back_to_off["data"]["lease"]
+    );
+}

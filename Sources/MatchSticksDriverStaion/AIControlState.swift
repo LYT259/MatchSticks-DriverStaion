@@ -194,11 +194,38 @@ struct AIControlSnapshot: Equatable, Sendable {
 
     static let initial = AIControlSnapshot()
 
+    /// 当前真实在走的空闲自动撤权倒计时（#397）。
+    /// 后端在 `lease == nil && !idleDowngraded && policy.level > timing.idleRevokeTarget` 时才下发该字段，
+    /// 不再写死 `configuredLevel > .readOnly` 以支持自定义 `idleRevokeTarget == .off` 的 Read-Only 档；
+    /// 同时兼容旧快照可能携带的多余数值：Off 档、已闲置降级或持有租约时不展示也不计入活动计时器。
+    var activeIdleSecondsRemaining: Double? {
+        guard activeLease == nil,
+              !idleDowngraded,
+              configuredLevel != .off,
+              effectiveLevel != .off,
+              let remaining = idleSecondsRemaining,
+              remaining.isFinite,
+              remaining >= 0 else {
+            return nil
+        }
+        return remaining
+    }
+
+    /// 当前真实处于冷却中的熔断倒计时（> 0 秒）。
+    var activeBreakerCoolingSecondsRemaining: Double? {
+        guard let cooling = breakerCoolingSecondsRemaining,
+              cooling.isFinite,
+              cooling > 0 else {
+            return nil
+        }
+        return cooling
+    }
+
     var hasActiveCountdown: Bool {
         activeLease != nil
             || !pendingApprovals.isEmpty
-            || breakerCoolingSecondsRemaining != nil
-            || (configuredLevel > .readOnly && idleSecondsRemaining != nil)
+            || activeBreakerCoolingSecondsRemaining != nil
+            || activeIdleSecondsRemaining != nil
     }
 
     static func decode(_ json: AIJSON) -> AIControlSnapshot {

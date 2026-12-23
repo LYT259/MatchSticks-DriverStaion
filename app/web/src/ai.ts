@@ -1737,6 +1737,56 @@ export function formatDurationSeconds(seconds: number): string {
   return `${clamped.toFixed(1)}s`;
 }
 
+/**
+ * Returns the active idle auto-revoke countdown in seconds, or null when inactive (#397 / ADR-0025).
+ * Trusts the backend's field presence for valid levels (so custom `idleRevokeTarget = "off"` at Read-Only
+ * is preserved), while defending against legacy snapshots carrying extraneous values in Off,
+ * idle-downgraded, or active-lease states.
+ */
+export function activeIdleSecondsRemaining(lease: AILeaseSummary): number | null {
+  if (lease.activeLease != null) return null;
+  if (lease.idleDowngraded) return null;
+  if (lease.configuredLevel === "off" || lease.effectiveLevel === "off") return null;
+  const raw = lease.idleSecondsRemaining;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return null;
+  return raw;
+}
+
+/** Returns active circuit-breaker cooldown seconds (> 0), or null when inactive/expired. */
+export function activeBreakerCoolingSecondsRemaining(lease: AILeaseSummary): number | null {
+  const raw = lease.breakerCoolingSecondsRemaining;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return null;
+  return raw;
+}
+
+/**
+ * Determines whether the AI Control page has at least one live countdown that needs 200ms ticking.
+ * Covers renewal lease, hard stop, active idle auto-revoke, circuit-breaker cooldown, and pending approvals.
+ */
+export function hasActiveCountdownTimers(
+  snap: AISnapshot | null,
+  elapsedSinceSnapshotSec = 0,
+): boolean {
+  if (!snap) return false;
+  const elapsed = Number.isFinite(elapsedSinceSnapshotSec) && elapsedSinceSnapshotSec > 0
+    ? elapsedSinceSnapshotSec
+    : 0;
+  if (snap.pending.some((item) => Number.isFinite(item.secondsRemaining) && item.secondsRemaining - elapsed > 0)) {
+    return true;
+  }
+  if (snap.lease.activeLease != null) {
+    const leaseRem = snap.lease.leaseSecondsRemaining;
+    const hardRem = snap.lease.hardStopSecondsRemaining;
+    if (typeof leaseRem === "number" && Number.isFinite(leaseRem) && leaseRem - elapsed > 0) return true;
+    if (typeof hardRem === "number" && Number.isFinite(hardRem) && hardRem - elapsed > 0) return true;
+  }
+  const idle = activeIdleSecondsRemaining(snap.lease);
+  if (idle !== null && idle - elapsed > 0) return true;
+  const breaker = activeBreakerCoolingSecondsRemaining(snap.lease);
+  if (breaker !== null && breaker - elapsed > 0) return true;
+  return false;
+}
+
 export function decodeButtonsHex(hex: string): number[] {
   const clean = hex.trim().replace(/^0x/i, "");
   if (!clean || !/^[0-9a-f]+$/i.test(clean)) return [];

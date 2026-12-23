@@ -9,6 +9,8 @@ export type ReferenceState = "disconnected" | "connected" | "enabled" | "estop" 
 export type ReferenceRoomState = "entry" | "lobby" | "armed" | "running" | "aborted" | "finished" | "hostLost" | "rejoining";
 export type ReferenceAIState =
   | "off"
+  | "readOnly"
+  | "idleDowngraded"
   | "listening"
   | "controlling"
   | "approval"
@@ -212,6 +214,8 @@ export function referenceAIState(): ReferenceAIState | null {
   const raw = new URLSearchParams(window.location.search).get("aiState");
   if (
     raw === "off" ||
+    raw === "readOnly" ||
+    raw === "idleDowngraded" ||
     raw === "listening" ||
     raw === "controlling" ||
     raw === "approval" ||
@@ -277,7 +281,7 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
     pathIssue: null,
     listening: aiState !== "off",
     tokenReady: aiState !== "off",
-    authenticatedSessions: aiState === "off" || aiState === "listening" ? 0 : 1,
+    authenticatedSessions: aiState === "off" || aiState === "readOnly" || aiState === "idleDowngraded" || aiState === "listening" ? 0 : 1,
   };
   if (aiState === "error") {
     return {
@@ -289,7 +293,16 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
     };
   }
   const approvalLike = aiState === "approval" || aiState === "stopping" || aiState === "cutoffError" || aiState === "notConnectedError";
-  const guardrails = presetGuardrails(aiState === "off" ? "off" : approvalLike ? "askBeforeAct" : "simOnly");
+  const configuredLevel = aiState === "off"
+    ? "off"
+    : aiState === "readOnly"
+      ? "readOnly"
+      : approvalLike
+        ? "askBeforeAct"
+        : "simOnly";
+  const idleDowngraded = aiState === "idleDowngraded";
+  const effectiveLevel = idleDowngraded ? "readOnly" : configuredLevel;
+  const guardrails = presetGuardrails(configuredLevel);
   if (aiState === "controlling" || approvalLike || aiState === "physical") {
     guardrails.maxStickMagnitude = 0.5;
     guardrails.allowVirtualInput = true;
@@ -299,28 +312,34 @@ export function referenceAIFixture(aiState: ReferenceAIState): {
   const activeLease = aiState === "controlling"
     ? { id: 7, mode: "teleop" as const, target: "127.0.0.1", startedAt: 100, renewalDeadline: 101, hardStopAt: 105, requestedDuration: 5 }
     : undefined;
+  const idleRevokeArmed = !activeLease && !idleDowngraded && (configuredLevel === "simOnly" || configuredLevel === "askBeforeAct");
   const virtualInput = aiState === "controlling"
     ? { neutral: false, activeSlots: [{ slot: 0, axes: [0.5, -0.2], buttons: "3", povs: [90] }] }
     : { neutral: true, activeSlots: [] };
   const snapshot: AISnapshot = {
     policy: {
-      level: aiState === "off" ? "off" : approvalLike ? "askBeforeAct" : "simOnly",
+      level: configuredLevel,
       levelSummary: "",
       guardrails,
-      allows: { attach: aiState !== "off", read: aiState !== "off", control: aiState !== "off", realRobot: false },
+      allows: {
+        attach: configuredLevel !== "off",
+        read: configuredLevel !== "off",
+        control: effectiveLevel === "simOnly" || effectiveLevel === "askBeforeAct",
+        realRobot: false,
+      },
     },
     lease: {
-      configuredLevel: aiState === "off" ? "off" : approvalLike ? "askBeforeAct" : "simOnly",
-      effectiveLevel: aiState === "off" ? "off" : approvalLike ? "askBeforeAct" : "simOnly",
-      idleDowngraded: false,
+      configuredLevel,
+      effectiveLevel,
+      idleDowngraded,
       breakerRejectionsInWindow: 0,
       activeLease,
       leaseSecondsRemaining: aiState === "controlling" ? 0.7 : undefined,
       hardStopSecondsRemaining: aiState === "controlling" ? 3.8 : undefined,
-      idleSecondsRemaining: aiState === "listening" ? 542 : undefined,
+      idleSecondsRemaining: idleRevokeArmed ? 542 : undefined,
     },
     paused: false,
-    sessions: aiState === "off" || aiState === "listening"
+    sessions: aiState === "off" || aiState === "readOnly" || aiState === "idleDowngraded" || aiState === "listening"
       ? []
       : [{ id: "s-1", client: { untrusted: true, source: "log.metadata", truncated: false, originalByteCount: 15, text: "codex-tuning-v1" } }],
     listening: aiState !== "off",
