@@ -499,16 +499,22 @@ func matchRoomTransportEndToEndTests() {
     check(Date().timeIntervalSince(abortAt) < 4, "the abort reaches the members promptly, not on a timeout")
     check(c.localEvents.isEmpty, "the spectator hears nothing about the aborted match")
 
-    // 回大厅，然后关房：成员立即失能并离开房间
+    // 回大厅，然后关房：成员立即失能并离开房间。
+    // 关房这条路径的前提是三台成员都回到了房间里的 lobby：每台都采纳了回大厅的快照、人还在线，才清输出、再关房。
+    // 原先只等 A：B / C 若还在处理上一帧、或者正在重连（整进程卡顿之后会这样，#356），关房帧就到不了它，
+    // 之后读到的不是关房，而是失联。这里等的是前提，关房之后的三条断言一条不放松。
     host.returnToLobby()
-    _ = roomWireWait(4) { a.transport.snapshot?.state.isLobby == true }
+    check(roomWireWait(4) {
+        members.allSatisfy { $0.transport.stage == .inRoom && $0.transport.snapshot?.state.isLobby == true }
+    }, "everyone is back in the lobby and still in the room before it closes (\(members.map { "\($0.name): \($0.transport.stage) \($0.transport.linkState) \(String(describing: $0.transport.snapshot?.state))" }))")
     for member in members { member.outputs.clear() }
     host.closeRoom()
     check(roomWireWait(4) { members.allSatisfy { $0.transport.stage == .entry } }, "closing the room empties it")
-    // 回到入口的是状态；失能与关房两条输出随后才到，先等它们
+    // 回到入口的是状态；失能与关房两条输出随后才到，先等它们。
+    // 失败时带上链路事件与收到的房主事件：分得清「房主真的静默了」还是「成员自己误判」（#356）。
     for member in members {
         check(roomWireWait(4) { member.localEvents.contains(.roomEnded(.closedByHost)) && !member.safetyEvents.isEmpty },
-              "\(member.name) hears the close (safety: \(member.safetyEvents.map(\.reason)), local: \(member.localEvents))")
+              "\(member.name) hears the close (safety: \(member.safetyEvents.map(\.reason)), local: \(member.localEvents), stage: \(member.transport.stage), link: \(member.transport.linkState), link events: \(member.linkEvents.all.suffix(8)), host events: \(member.hostEventKinds.suffix(12)))")
         check(member.safetyEvents.map(\.reason) == [.roomClosed],
               "\(member.name) is told to disable exactly once, when the room closes (got \(member.safetyEvents.map(\.reason)))")
         check(member.localEvents.contains(.roomEnded(.closedByHost)), "\(member.name) is told the room ended")
