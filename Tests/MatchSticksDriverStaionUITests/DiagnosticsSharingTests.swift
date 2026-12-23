@@ -84,6 +84,8 @@ private func diagnosticsGunzip(_ data: Data) -> Data? {
 
 @MainActor
 func diagnosticsSharingTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let previousMode = LanguageManager.shared.mode
+    defer { LanguageManager.shared.setMode(previousMode) }
     let fileManager = FileManager.default
     let root = fileManager.temporaryDirectory
         .appendingPathComponent("matchsticks-driver-staion-diagsharing-\(UUID().uuidString)", isDirectory: true)
@@ -120,6 +122,13 @@ func diagnosticsSharingTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
             .filter { $0 != "queue.json" }.sorted()
     }
     let modelLog: (DSModel) -> [String] = { model in model.dsEvents.map(\.text) }
+    func requestFileName(_ transport: FakeDiagnosticsTransport, at index: Int = 0) -> String {
+        guard transport.requests.indices.contains(index),
+              let parsed = parseDiagnosticsUpload(transport.requests[index].body),
+              let begin = parsed.manifest["begin"] as? [String: Any],
+              let id = begin["id"] as? String else { return "" }
+        return "\(id).\(DiagnosticsUpload.outboxFileExtension)"
+    }
 
     // ① 上传地址的解析：只认最新前缀；显式关闭优先于地址；不合法的地址不要
     check(DSModel.diagnosticsEndpoint(environment: ["MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT": "https://x.example/v1/sessions"])
@@ -197,8 +206,9 @@ func diagnosticsSharingTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     }
     check(onModel.diagnosticsPendingCount == 0 && onModel.diagnosticsUploadedCount == 1, "发完队列为空、累计 1")
     check(outboxEntries("on").isEmpty, "发完 Outbox 里不留请求体")
-    check(modelLog(onModel).contains { $0.contains("诊断记录已上传") }, "事件日志记下已上传")
-    check(modelLog(onModel).contains { $0.contains("诊断记录已加入上传队列") }, "事件日志记下入队")
+    let onFileName = requestFileName(on)
+    check(!onFileName.isEmpty && modelLog(onModel).contains { $0.hasSuffix(tx("诊断记录已上传：%@", onFileName)) }, "事件日志记下已上传")
+    check(!onFileName.isEmpty && modelLog(onModel).contains { $0.hasSuffix(tx("诊断记录已加入上传队列：%@", onFileName)) }, "事件日志记下入队")
 
     // ④ 使能期间绝不发：在途的取消，没发的等失能后再发
     let gated = FakeDiagnosticsTransport()
@@ -231,7 +241,10 @@ func diagnosticsSharingTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     runSession(retryModel)
     settle()
     check(retryModel.diagnosticsPendingCount == 1 && retryModel.diagnosticsUploadedCount == 0, "503 后留在队列")
-    check(modelLog(retryModel).contains { $0.contains("暂未发出") }, "事件日志记下稍后重试")
+    let retryFileName = outboxEntries("retry").first ?? ""
+    check(!retryFileName.isEmpty && modelLog(retryModel).contains {
+              $0.hasSuffix(tx("诊断记录暂未发出（第 %d 次：%@），稍后重试：%@", 1, "HTTP 503", retryFileName))
+          }, "事件日志记下稍后重试")
     retryModel.diagnosticsUploaderForTest?.resume()
     check(retry.requests.count == 1, "退避期内不重发")
     now = now.addingTimeInterval(61)
@@ -262,7 +275,10 @@ func diagnosticsSharingTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     settle()
     check(rejectedModel.diagnosticsPendingCount == 0 && rejectedModel.diagnosticsUploadedCount == 0, "被拒后不重试也不算成功")
     check(outboxEntries("rejected").isEmpty, "被拒的请求体已删除")
-    check(modelLog(rejectedModel).contains { $0.contains("拒收") }, "事件日志记下拒收")
+    let rejectedFileName = requestFileName(rejected)
+    check(!rejectedFileName.isEmpty && modelLog(rejectedModel).contains {
+              $0.hasSuffix(tx("接收端拒收了诊断记录（HTTP %d）：%@", 400, rejectedFileName))
+          }, "事件日志记下拒收")
 
     // ⑧ 关掉共享：在途取消、待发删光；设置项跟着落盘，WebUI 改不了这一项
     let disabling = FakeDiagnosticsTransport()
@@ -273,7 +289,7 @@ func diagnosticsSharingTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     settle()
     check(disabling.requests[0].task.cancelled && disablingModel.diagnosticsPendingCount == 0, "关掉共享：在途取消、队列清空")
     check(outboxEntries("disabling").isEmpty, "关掉共享：待发的请求体删光")
-    check(modelLog(disablingModel).contains { $0.contains("已关闭共享") }, "事件日志记下已关闭")
+    check(modelLog(disablingModel).contains { $0.hasSuffix(tx("已关闭共享，删除 %d 份待发送的诊断记录", 1)) }, "事件日志记下已关闭")
     check(DSModel.resolvedSettingsDefaults().bool(forKey: "matchsticks.diagnosticsSharing") == false, "设置项落盘为关闭")
     disablingModel.diagnosticsSharing = true
     check(DSModel.resolvedSettingsDefaults().bool(forKey: "matchsticks.diagnosticsSharing"), "设置项落盘为打开")

@@ -522,7 +522,7 @@ digest_before="$(stand_in_digest "$case_dir/home")"
     while IFS= read -r line; do
         printf '%s\n' "$line"
         case "$line" in
-            *'.build/MatchSticksDriverStaionUIStateTests "$@"'*)
+            *'${HOST_ARGS[@]+"${HOST_ARGS[@]}"}'*)
                 printf '%s\n' 'echo "probe: $MATCHSTICKS_UI_TEST_UNBOUND_PROBE"' ;;
         esac
     done

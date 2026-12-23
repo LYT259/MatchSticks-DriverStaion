@@ -520,6 +520,37 @@ assert_contains "延迟复核之后还删不掉就报出来并返回非零" scri
 assert_contains "脚本自己的设置 suite 也记进登记簿" scripts/ui-test-data-isolation.sh \
     '"$MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE" >> "$MATCHSTICKS_UI_TEST_SUITE_LEDGER"'
 
+echo "== 原生 UI 全量：真实资源、显式语言与语言状态隔离（#378）=="
+assert_contains "真实英文期望助手加入宿主编译清单" scripts/test-ui.sh \
+    'Tests/MatchSticksDriverStaionUITests/TestText.swift'
+assert_contains "test-ui 支持装配并加载同源码真实资源" scripts/test-ui.sh \
+    '--real-resources)'
+assert_contains "真实资源包与当前源码逐字节一致" scripts/test-ui.sh \
+    'cmp -s "$DSCORE_BUNDLE/Contents/Resources/en.lproj/Localizable.strings"'
+assert_contains "test-ui 支持显式中文与英文" scripts/test-ui.sh \
+    '--language)'
+assert_contains "宿主读取显式测试语言" Tests/MatchSticksDriverStaionUITests/main.swift \
+    'MATCHSTICKS_DRIVER_STAION_TEST_LANGUAGE'
+assert_contains "每组结束核对并恢复进入时的语言模式" Tests/MatchSticksDriverStaionUITests/main.swift \
+    'func runLanguageGroup('
+assert_contains "倒数语音组不再把共享语言留成 system" Tests/MatchSticksDriverStaionUITests/PracticeCountdownSpeechTests.swift \
+    'defer { LanguageManager.shared.setMode(previousMode) }'
+assert_contains "真实英文表必须实际加载，而不是只看环境变量" Tests/MatchSticksDriverStaionUITests/TestText.swift \
+    'tr("跟随系统") == "Follow System"'
+assert_contains "缺译文与承重译文漂移汇入最终失败" Tests/MatchSticksDriverStaionUITests/main.swift \
+    'failures += drainTestTextProblems()'
+if awk '
+    /CommandLine[.]arguments[.]contains\("--gamepad-only"\)/ { active=1 }
+    active && /^[[:space:]]*gamepadSkinPickerTests\(check\)$/ { picker=1 }
+    active && /^[[:space:]]*gamepadSkinPickerInteractionTests\(check\)$/ { interaction=1 }
+    active && /^        \}$/ { closed=1; exit }
+    END { exit (active && closed && picker && interaction) ? 0 : 1 }
+' Tests/MatchSticksDriverStaionUITests/main.swift; then
+    ok "gamepad-only 覆盖搜索与清空列表两组语言回归"
+else
+    bad "gamepad-only 覆盖搜索与清空列表两组语言回归"
+fi
+
 echo "== 退出状态保护（#386；行为回归在 scripts/test-exit-guard.sh）=="
 # macOS 自带的 bash 3.2 在 set -e 加 EXIT trap 时，未定义变量这类展开错误会让脚本以 0 结束，或者被管道 / 后台子壳吞掉。
 # 设了 EXIT trap 的脚本一律经 scripts/exit-guard.sh 装 trap（经管道执行的 install.sh 内联同样的判断）；

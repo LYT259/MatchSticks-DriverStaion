@@ -50,7 +50,7 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     remote.robotStatus.estop = true
     check(remote.remoteEstopReported, "safety: remote E-Stop is reported while connected")
     check(!remote.canEnable, "safety: remote E-Stop blocks the model gate")
-    check(remote.enableExplanation.contains("Reboot") && remote.enableExplanation.contains("重启机器人程序"),
+    check(remote.enableExplanation == tx("机器人仍报告急停；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。"),
           "safety: NI remote E-Stop explains restart-code and Reboot recovery")
     remote.setEnabled(true)
     check(!remote.enabled, "safety: direct enable cannot bypass remote E-Stop")
@@ -66,7 +66,7 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     practice.startPractice()
     check(!practice.practiceActive && !practice.enabled && !practice.practiceTimerScheduledForTest,
           "safety: remote E-Stop refuses to start Practice instead of running a schedule that can never enable")
-    check(practice.dsEvents.last?.text.contains(tr("拒绝开始练习")) == true,
+    check(practice.dsEvents.last?.text.hasSuffix(tx("拒绝开始练习：%@", tx("机器人仍报告急停；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。"))) == true,
           "safety: the Practice refusal names its real reason in the log")
 
     let disable = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())

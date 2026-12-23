@@ -65,15 +65,42 @@ struct UIStateTests {
             if !condition() { failures.append(name) }
         }
 
+        var runLanguageMode = LanguageManager.shared.mode
+        func runLanguageGroup(_ name: String, _ body: () -> Void) {
+            let previousMode = LanguageManager.shared.mode
+            body()
+            let currentMode = LanguageManager.shared.mode
+            if currentMode != previousMode {
+                failures.append("语言状态泄漏：\(name) 把语言从 \(previousMode.rawValue) 改成 \(currentMode.rawValue)")
+                LanguageManager.shared.setMode(previousMode)
+            }
+        }
+
         // 过滤入口与整轮运行的唯一出口（#387）：先删掉本次登记的全部测试设置 suite（删不掉的算失败），再打印结果、
         // 按结果退出。以前各入口直接 exit，只有 --ai-only / --ai-l10n-only 记得删，其余入口建的 suite 全留在偏好目录里。
         func finish(_ title: String, chineseStyle: Bool = false) -> Never {
             failures += TestSettingsSuite.deleteAll().map { "测试设置未释放：\($0)" }
+            let currentMode = LanguageManager.shared.mode
+            if currentMode != runLanguageMode {
+                failures.append("语言状态泄漏：整轮把语言从 \(runLanguageMode.rawValue) 改成 \(currentMode.rawValue)")
+                LanguageManager.shared.setMode(runLanguageMode)
+            }
+            failures += drainTestTextProblems()
             if chineseStyle { print("\(title)：\(checks) 项，\(failures.count) 项失败") }
             else { print("\(title): \(checks) checks, \(failures.count) failures") }
             for failure in failures { print("FAIL: \(failure)") }
             exit(failures.isEmpty ? 0 : 1)
         }
+
+        if let requested = ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_TEST_LANGUAGE"] {
+            guard let mode = LanguageMode(rawValue: requested) else {
+                failures.append("未知的测试语言：\(requested)")
+                finish("MatchSticks Driver Station UI state")
+            }
+            LanguageManager.shared.setMode(mode)
+        }
+        runLanguageMode = LanguageManager.shared.mode
+        probeEnglishTable()
 
         if CommandLine.arguments.contains("--robot-telemetry-only") {
             robotTelemetryTests(check)
@@ -155,6 +182,8 @@ struct UIStateTests {
 
         if CommandLine.arguments.contains("--gamepad-only") {
             gamepadArtworkTests(check)
+            gamepadSkinPickerTests(check)
+            gamepadSkinPickerInteractionTests(check)
             thumbstickMotionTests(check)
             thumbstickSceneTests(check)
             direwolfArtworkTests(check)
@@ -203,9 +232,9 @@ struct UIStateTests {
         // 用例临时改过。
         UITestDataIsolation.checks(check)
 
-        globalSafetyShortcutTests(check)
+        runLanguageGroup("globalSafetyShortcutTests") { globalSafetyShortcutTests(check) }
         let model = DSModel(globalStopTap: TestStopTap())
-        check(model.uiStatus == "未连接机器人", "initial status explains missing connection")
+        check(model.uiStatus == tx("未连接机器人"), "initial status explains missing connection")
         check(!model.canEnable, "offline enable stays unavailable")
         check(DSTheme.allianceRed == DSTheme.danger &&
               [AllianceStation.red1, .red2, .red3].allSatisfy { DSTheme.allianceColor(for: $0) == DSTheme.danger },
@@ -220,29 +249,29 @@ struct UIStateTests {
         model.setEnabled(true)
         check(!model.enabled, "offline enable request is refused")
         model.triggerEstop()
-        check(model.uiStatus == "急停已锁定", "local estop is immediately visible without robot response")
+        check(model.uiStatus == tx("急停已锁定"), "local estop is immediately visible without robot response")
         check(!model.canEnable, "estop keeps enable unavailable")
         model.resetEstop()
-        check(model.uiStatus == "未连接机器人", "reset does not imply a connection")
+        check(model.uiStatus == tx("未连接机器人"), "reset does not imply a connection")
         check(!model.enabled, "reset never enables")
 
         model.commState = .connected(host: "127.0.0.1")
         check(model.canEnable, "existing gate remains usable without a joystick or robot-code flag")
-        check(model.uiStatus == "已失能", "connected and confirmed disabled")
+        check(model.uiStatus == tx("已失能"), "connected and confirmed disabled")
         check(model.connectionDetail == "127.0.0.1", "connected address is visible")
         model.setEnabled(true)
         check(model.enabled, "enable still routes through original gate")
         check(!model.canEnable, "enabled state does not offer duplicate enable")
-        check(model.uiStatus == "等待机器人使能", "request not confused with robot acknowledgement")
+        check(model.uiStatus == tx("等待机器人使能"), "request not confused with robot acknowledgement")
         model.robotStatus.enabled = true
-        check(model.uiStatus.hasPrefix("已使能"), "acknowledged enabled status")
+        check(model.uiStatus.hasPrefix(txPrefix("已使能 · %@")), "acknowledged enabled status")
         model.setEnabled(false)
-        check(model.uiStatus == "等待机器人失能", "disable awaits robot acknowledgement")
+        check(model.uiStatus == tx("等待机器人失能"), "disable awaits robot acknowledgement")
         model.robotStatus.enabled = false
-        check(model.uiStatus == "已失能", "disable acknowledgement")
+        check(model.uiStatus == tx("已失能"), "disable acknowledgement")
 
         model.watchdogHealthy = false
-        check(model.uiStatus == "控制已冻结", "watchdog failure is visible")
+        check(model.uiStatus == tx("控制已冻结"), "watchdog failure is visible")
         check(!model.canEnable, "watchdog gate preserved")
         model.setEnabled(true)
         check(!model.enabled, "watchdog rejects enable")
@@ -250,24 +279,25 @@ struct UIStateTests {
         model.setEnabled(true)
         model.triggerEstop()
         check(!model.enabled && model.estopEngaged, "estop removes enabled intent and latches")
-        check(model.uiStatus == "急停已锁定", "estop takes precedence over pending acknowledgement")
+        check(model.uiStatus == tx("急停已锁定"), "estop takes precedence over pending acknowledgement")
         model.setEnabled(true)
         check(!model.enabled, "latched estop refuses enable")
         model.resetEstop()
         check(!model.enabled && !model.estopEngaged, "reset only clears local latch")
         model.robotStatus.estop = true
-        check(model.uiStatus == "急停已锁定", "robot estop remains visible until acknowledgement")
-        check(model.enableExplanation.contains("仍报告急停"), "remote estop explains recovery instead of implying readiness")
+        check(model.uiStatus == tx("急停已锁定"), "robot estop remains visible until acknowledgement")
+        check(model.enableExplanation == tx("机器人仍报告急停；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。"),
+              "remote estop explains recovery instead of implying readiness")
         model.robotStatus.estop = false
         model.robotStatus.brownout = true
-        check(model.uiStatus == "电池欠压", "brownout is distinct from disabled")
+        check(model.uiStatus == tx("电池欠压"), "brownout is distinct from disabled")
         model.commState = .searching
-        check(model.uiStatus == "未连接机器人", "cached brownout is not presented as current while offline")
+        check(model.uiStatus == tx("未连接机器人"), "cached brownout is not presented as current while offline")
         check(model.uiStatusColor == DSTheme.textSecondary, "offline status does not retain stale brownout color")
-        check(model.connectionDetail == "正在寻找机器人", "search state wording")
+        check(model.connectionDetail == tx("正在寻找机器人"), "search state wording")
         model.robotStatus.brownout = false
         model.robotStatus.enabled = true
-        check(model.uiStatus == "未连接机器人", "cached enabled telemetry cannot imply live connection")
+        check(model.uiStatus == tx("未连接机器人"), "cached enabled telemetry cannot imply live connection")
         check(!model.uiConnectionEditingLocked, "stale enabled telemetry does not prevent reconnecting")
         model.commState = .connected(host: "127.0.0.1")
         check(model.uiConnectionEditingLocked, "live enabled acknowledgement protects connection editing")
@@ -336,14 +366,14 @@ struct UIStateTests {
         }
         check(updateBlockReason(upd) == nil, "update gate allows on fresh offline disabled model")
         upd.triggerEstop()
-        check(updateBlockReason(upd)?.contains("急停") == true, "estop latch blocks update restart")
+        check(updateBlockReason(upd) == tx("急停锁存中——复位急停后才可重启更新"), "estop latch blocks update restart")
         upd.resetEstop()
         upd.commState = .connected(host: "127.0.0.1")
-        check(updateBlockReason(upd)?.contains("通信") == true, "active connection blocks update restart")
+        check(updateBlockReason(upd) == tx("通信活跃（已连接机器人）——重启会中断控制包，先断开连接"), "active connection blocks update restart")
         upd.setEnabled(true)
-        check(updateBlockReason(upd)?.contains("使能") == true, "enabled intent outranks connection as block reason")
+        check(updateBlockReason(upd) == tx("机器人使能中——重启会中断控制包，先失能"), "enabled intent outranks connection as block reason")
         upd.setEnabled(false)
-        check(updateBlockReason(upd)?.contains("通信") == true, "disable falls back to connection block reason")
+        check(updateBlockReason(upd) == tx("通信活跃（已连接机器人）——重启会中断控制包，先断开连接"), "disable falls back to connection block reason")
 
         // 更新流状态机 + 安全门联动（Phase 4；Sparkle 集成层之外的纯逻辑回归）
         let flow = UpdateFlowModel()
@@ -364,8 +394,8 @@ struct UIStateTests {
         // 安全门阻断：使能中点击无效，且状态保持就绪（不进入安装）
         var gateState = UpdateSafetyGate.State(enabled: true, commConnected: false, estopEngaged: false)
         flow.gateStateProvider = { gateState }
-        if case .blocked(let r) = flow.requestRestart() { check(r.contains("使能"), "enabled gate blocks restart") } else { check(false, "expected block while enabled") }
-        check(flow.lastBlockReason?.contains("使能") == true, "block reason surfaced for tooltip")
+        if case .blocked(let r) = flow.requestRestart() { check(r == tx("机器人使能中——重启会中断控制包，先失能"), "enabled gate blocks restart") } else { check(false, "expected block while enabled") }
+        check(flow.lastBlockReason == tx("机器人使能中——重启会中断控制包，先失能"), "block reason surfaced for tooltip")
         if case .ready = flow.phase {} else { check(false, "blocked tap keeps ready (no install)") }
         // 状态变化后同一角标可放行：现场求值（不缓存判定）
         gateState = UpdateSafetyGate.State(enabled: false, commConnected: false, estopEngaged: false)
@@ -380,7 +410,7 @@ struct UIStateTests {
         // 未接安全门（gateStateProvider = nil）：保守阻断
         let flow3 = UpdateFlowModel()
         flow3.downloadCompleted(version: "x")
-        if case .blocked(let r) = flow3.requestRestart() { check(r.contains("未接入"), "missing gate provider blocks conservatively") } else { check(false, "expected conservative block") }
+        if case .blocked(let r) = flow3.requestRestart() { check(r == tx("驾驶台状态未接入（安全门保守阻断）"), "missing gate provider blocks conservatively") } else { check(false, "expected conservative block") }
 
         // 主窗口标题栏双击：AppleActionOnDoubleClick 纯解析（无窗口、无 UserDefaults 依赖）
         check(MainWindowDoubleClickAction.resolve(nil) == .zoom, "unset double-click preference falls back to zoom")
@@ -592,53 +622,53 @@ struct UIStateTests {
             check(slot.data.povs == originalPOVs, "\(snapshot.name) 皮肤提取不改变 POV")
         }
 
-        f310XInputReportTests(check)
-        f310XInputLifecycleTests(check)
-        gamepadArtworkTests(check)
-        gamepadSkinPickerTests(check)
-        gamepadSkinPickerInteractionTests(check)
-        gamepadSkinOverrideRefreshTests(check)
-        gamepadSkinPickerCardRefreshTests(check)
-        gamepadKeyFeedbackTests(check)
-        thumbstickMotionTests(check)
-        thumbstickSceneTests(check)
-        flightStickSceneTests(check)
-        direwolfArtworkTests(check)
-        artworkIntegrityTests(check)
-        gamepadRenderingTests(check)
-        gamepadTriggerRangeTests(check)
-        joystickSlotOrderingTests(check)
-        joystickSlotDragBoundaryTests(check)
-        joystickDeviceIdentityTests(check)
-        joystickCardInteractionTests(check)
-        appIconAppearanceTests(check)
-        driverStationBrandTests(check)
-        permissionRuntimeMonitorTests(check)
-        firewallVerificationProbeTests(check)
-        miniDriverStationTests(check)
-        firstDriverStationTests(check)
-        localNetworkDiscoveryTests(check)
-        updateChannelTests(check)
-        selectControlToggleTests(check)
-        updateSchedulerTests(check)
-        updateReachabilityTests(check)
-        updateRequestRoutingTests(check)
-        updateBadgeBehaviorTests(check)
-        appLifecycleTests(check)
-        practiceProgressTests(check)
-        practiceCountdownSpeechTests(check)
-        practiceRoomTests(check)
-        macHardwareMonitoringTests(check)
-        macHardwareInterfaceTests(check)
-        robotTelemetryTests(check)
-        audioOutputMuteTests(check)
-        windowScreenPolicyTests(check)
-        sessionRecordingTests(check)
-        diagnosticsSharingTests(check)
-        safetyAcceptancePolishTests(check)
-        safetyHardeningTests(check)
-        nativeSafetyGapTests(check)
-        aiControlPhase3Tests(check)
+        runLanguageGroup("f310XInputReportTests") { f310XInputReportTests(check) }
+        runLanguageGroup("f310XInputLifecycleTests") { f310XInputLifecycleTests(check) }
+        runLanguageGroup("gamepadArtworkTests") { gamepadArtworkTests(check) }
+        runLanguageGroup("gamepadSkinPickerTests") { gamepadSkinPickerTests(check) }
+        runLanguageGroup("gamepadSkinPickerInteractionTests") { gamepadSkinPickerInteractionTests(check) }
+        runLanguageGroup("gamepadSkinOverrideRefreshTests") { gamepadSkinOverrideRefreshTests(check) }
+        runLanguageGroup("gamepadSkinPickerCardRefreshTests") { gamepadSkinPickerCardRefreshTests(check) }
+        runLanguageGroup("gamepadKeyFeedbackTests") { gamepadKeyFeedbackTests(check) }
+        runLanguageGroup("thumbstickMotionTests") { thumbstickMotionTests(check) }
+        runLanguageGroup("thumbstickSceneTests") { thumbstickSceneTests(check) }
+        runLanguageGroup("flightStickSceneTests") { flightStickSceneTests(check) }
+        runLanguageGroup("direwolfArtworkTests") { direwolfArtworkTests(check) }
+        runLanguageGroup("artworkIntegrityTests") { artworkIntegrityTests(check) }
+        runLanguageGroup("gamepadRenderingTests") { gamepadRenderingTests(check) }
+        runLanguageGroup("gamepadTriggerRangeTests") { gamepadTriggerRangeTests(check) }
+        runLanguageGroup("joystickSlotOrderingTests") { joystickSlotOrderingTests(check) }
+        runLanguageGroup("joystickSlotDragBoundaryTests") { joystickSlotDragBoundaryTests(check) }
+        runLanguageGroup("joystickDeviceIdentityTests") { joystickDeviceIdentityTests(check) }
+        runLanguageGroup("joystickCardInteractionTests") { joystickCardInteractionTests(check) }
+        runLanguageGroup("appIconAppearanceTests") { appIconAppearanceTests(check) }
+        runLanguageGroup("driverStationBrandTests") { driverStationBrandTests(check) }
+        runLanguageGroup("permissionRuntimeMonitorTests") { permissionRuntimeMonitorTests(check) }
+        runLanguageGroup("firewallVerificationProbeTests") { firewallVerificationProbeTests(check) }
+        runLanguageGroup("miniDriverStationTests") { miniDriverStationTests(check) }
+        runLanguageGroup("firstDriverStationTests") { firstDriverStationTests(check) }
+        runLanguageGroup("localNetworkDiscoveryTests") { localNetworkDiscoveryTests(check) }
+        runLanguageGroup("updateChannelTests") { updateChannelTests(check) }
+        runLanguageGroup("selectControlToggleTests") { selectControlToggleTests(check) }
+        runLanguageGroup("updateSchedulerTests") { updateSchedulerTests(check) }
+        runLanguageGroup("updateReachabilityTests") { updateReachabilityTests(check) }
+        runLanguageGroup("updateRequestRoutingTests") { updateRequestRoutingTests(check) }
+        runLanguageGroup("updateBadgeBehaviorTests") { updateBadgeBehaviorTests(check) }
+        runLanguageGroup("appLifecycleTests") { appLifecycleTests(check) }
+        runLanguageGroup("practiceProgressTests") { practiceProgressTests(check) }
+        runLanguageGroup("practiceCountdownSpeechTests") { practiceCountdownSpeechTests(check) }
+        runLanguageGroup("practiceRoomTests") { practiceRoomTests(check) }
+        runLanguageGroup("macHardwareMonitoringTests") { macHardwareMonitoringTests(check) }
+        runLanguageGroup("macHardwareInterfaceTests") { macHardwareInterfaceTests(check) }
+        runLanguageGroup("robotTelemetryTests") { robotTelemetryTests(check) }
+        runLanguageGroup("audioOutputMuteTests") { audioOutputMuteTests(check) }
+        runLanguageGroup("windowScreenPolicyTests") { windowScreenPolicyTests(check) }
+        runLanguageGroup("sessionRecordingTests") { sessionRecordingTests(check) }
+        runLanguageGroup("diagnosticsSharingTests") { diagnosticsSharingTests(check) }
+        runLanguageGroup("safetyAcceptancePolishTests") { safetyAcceptancePolishTests(check) }
+        runLanguageGroup("safetyHardeningTests") { safetyHardeningTests(check) }
+        runLanguageGroup("nativeSafetyGapTests") { nativeSafetyGapTests(check) }
+        runLanguageGroup("aiControlPhase3Tests") { aiControlPhase3Tests(check) }
 
         // ③ Mac 状态重采样在后台：主线程睡眠（不跑 runloop）期间采样仍推进
         let sampler = MacStatusMonitor.BackgroundSampler()
@@ -665,7 +695,7 @@ struct UIStateTests {
         try? FileManager.default.removeItem(atPath: stallPath)
 
         // 测试套件自身的清理契约：删除 suite 必须连它的 plist 一起删掉
-        testSettingsSuiteTests(check)
+        runLanguageGroup("testSettingsSuiteTests") { testSettingsSuiteTests(check) }
 
         // ===== 设置域隔离 / manualIP 持久化 / 已应用地址警告 / 状态日志（2026-11-21）=====
 
@@ -743,29 +773,31 @@ struct UIStateTests {
         check(warnModel.appliedManualIPWarning == nil, "no applied-address warning when manualIP is empty")
         warnModel.manualIP = "10.25.90.2"
         let ordinaryWarning = warnModel.appliedManualIPWarning ?? ""
-        check(ordinaryWarning.contains("自动发现已关闭") && ordinaryWarning.contains("仅向该地址发送"),
+        let loopbackWord = testFixtureText("本机", "this Mac")
+        let realRobotWord = testFixtureText("真实机器人", "real robot")
+        check(ordinaryWarning == tx("已应用手动地址 %@：自动发现已关闭，仅向该地址发送。", "10.25.90.2"),
               "ordinary manual address warns that auto-discovery is off and traffic targets only that address")
-        check(!ordinaryWarning.contains("本机"), "ordinary manual address is not described as loopback")
+        check(!ordinaryWarning.contains(loopbackWord), "ordinary manual address is not described as loopback")
         warnModel.teamNumber = 2590
         warnModel.manualIP = "127.0.0.1"
         let loopbackWarning = warnModel.appliedManualIPWarning ?? ""
-        check(loopbackWarning.contains("本机") && loopbackWarning.contains("真实机器人"),
+        check(loopbackWarning.contains(loopbackWord) && loopbackWarning.contains(realRobotWord),
               "127/8 with a team number explicitly points at this Mac, not a real robot")
-        check(loopbackWarning.contains("自动发现已关闭") && loopbackWarning.contains("仅向该地址发送"),
+        check(loopbackWarning == tx("已应用手动地址 %@：该地址指向本机，而非真实机器人；自动发现已关闭，仅向该地址发送。", "127.0.0.1"),
               "loopback warning keeps the auto-discovery/single-target semantics")
         warnModel.manualIP = "127.255.255.254"
-        check((warnModel.appliedManualIPWarning ?? "").contains("本机"),
+        check((warnModel.appliedManualIPWarning ?? "").contains(loopbackWord),
               "the whole 127/8 range is treated as loopback")
         warnModel.manualIP = "128.0.0.1"
-        check(!(warnModel.appliedManualIPWarning ?? "").contains("本机"), "128/8 is not loopback")
+        check(!(warnModel.appliedManualIPWarning ?? "").contains(loopbackWord), "128/8 is not loopback")
         warnModel.manualIP = "127.0.0"
-        check(!(warnModel.appliedManualIPWarning ?? "").contains("本机"),
+        check(!(warnModel.appliedManualIPWarning ?? "").contains(loopbackWord),
               "invalid address is not misclassified as loopback")
         warnModel.manualIP = "10.25.90.2"
         let warnDraft = ConnectionDraft()
         warnDraft.load(from: warnModel)
         warnDraft.targetText = "127.0.0.1"
-        check(!(warnModel.appliedManualIPWarning ?? "").contains("本机"),
+        check(!(warnModel.appliedManualIPWarning ?? "").contains(loopbackWord),
               "warning follows the applied model value, not the editable draft")
 
         // 单目标连接草稿（2026-11-22）：解析、旧双值恢复、team/IP 映射、脏检查
@@ -917,19 +949,22 @@ struct UIStateTests {
         func radioLogCount(_ needle: String) -> Int {
             radioModel.dsEvents.filter { $0.text.contains(needle) }.count
         }
+        func radioStatusLogCount() -> Int {
+            radioLogCount(tx("Radio 状态：已响应")) + radioLogCount(tx("Radio 状态：无响应"))
+        }
         radioModel.applyRadioResult(false)
         check(!radioModel.radioReachable, "initial false result keeps radio offline")
-        check(radioLogCount("Radio 状态") == 0, "initial no-response is not logged as a flip")
+        check(radioStatusLogCount() == 0, "initial no-response is not logged as a flip")
         radioModel.applyRadioResult(true)
         check(radioModel.radioReachable, "radio response flips state")
-        check(radioLogCount("Radio 状态：已响应") == 1, "first response flip is logged")
+        check(radioLogCount(tx("Radio 状态：已响应")) == 1, "first response flip is logged")
         radioModel.applyRadioResult(true)
-        check(radioLogCount("Radio 状态") == 1, "duplicate response does not spam the event log")
+        check(radioStatusLogCount() == 1, "duplicate response does not spam the event log")
         radioModel.applyRadioResult(false)
         check(!radioModel.radioReachable, "radio timeout flips state")
-        check(radioLogCount("Radio 状态：无响应") == 1, "first no-response flip is logged")
+        check(radioLogCount(tx("Radio 状态：无响应")) == 1, "first no-response flip is logged")
         radioModel.applyRadioResult(false)
-        check(radioLogCount("Radio 状态") == 2, "duplicate no-response does not spam the event log")
+        check(radioStatusLogCount() == 2, "duplicate no-response does not spam the event log")
 
         // ⑨ 本机网络状态：检测中 → 实际状态记录一次；变化记录；重复不刷
         let netModel = DSModel(settingsDefaults: makeSuite(suiteNames[5]), persistenceEnabled: true)
@@ -938,18 +973,18 @@ struct UIStateTests {
         }
         netModel.applyLocalNetworkSummary(tr("检测中…"))
         check(netModel.localNetworkSummary == tr("检测中…"), "placeholder summary stays in place")
-        check(netLogCount("本机网络状态") == 0, "placeholder is not logged")
+        check(netLogCount(txPrefix("本机网络状态：%@")) == 0, "placeholder is not logged")
         netModel.applyLocalNetworkSummary("WiFi")
         check(netModel.localNetworkSummary == "WiFi", "first real network summary is published")
-        check(netLogCount("本机网络状态：WiFi") == 1, "first real network status is logged")
+        check(netLogCount(tx("本机网络状态：%@", "WiFi")) == 1, "first real network status is logged")
         netModel.applyLocalNetworkSummary("WiFi")
-        check(netLogCount("本机网络状态") == 1, "duplicate network summary does not spam the event log")
+        check(netLogCount(txPrefix("本机网络状态：%@")) == 1, "duplicate network summary does not spam the event log")
         netModel.applyLocalNetworkSummary("有线")
         check(netModel.localNetworkSummary == "有线", "changed network summary is published")
-        check(netLogCount("本机网络状态：WiFi") == 1 && netLogCount("本机网络状态：有线") == 1,
+        check(netLogCount(tx("本机网络状态：%@", "WiFi")) == 1 && netLogCount(tx("本机网络状态：%@", "有线")) == 1,
               "network status change is logged exactly once")
         netModel.applyLocalNetworkSummary("有线")
-        check(netLogCount("本机网络状态") == 2, "repeated changed status is not logged again")
+        check(netLogCount(txPrefix("本机网络状态：%@")) == 2, "repeated changed status is not logged again")
 
         // ⑩ 年份官方时序：一键应用只改设置，并使年份与独立开始前等待跨启动恢复
         let seasonSuite = makeSuite(suiteNames[6])
@@ -1238,7 +1273,7 @@ struct UIStateTests {
         let partial = launchModel.launchSelectedDashboards()
         check(opened == ["AdvantageScope", "shuffleboard"] && partial == [.advantageScope, .shuffleboard],
               "one failed dashboard does not stop the remaining launches")
-        check(launchModel.dsEvents.contains { $0.text.contains("启动 Dashboard 失败") && $0.text.contains("Elastic") },
+        check(launchModel.dsEvents.contains { $0.text.hasSuffix(tx("启动 Dashboard 失败：%@（%@）——请确认已安装该应用", DashboardKind.elastic.rawValue, FakeLaunchError.missing.localizedDescription)) },
               "a failed dashboard launch is logged")
 
         // 任意 1–3 个组合：一次启动恰好全部选中项，顺序恒为字母序
@@ -1476,7 +1511,8 @@ struct UIStateTests {
         recordingModel.recording = true
         check((recordingSuite.object(forKey: "matchsticks.recording") as? NSNumber)?.boolValue == true,
               "recording preference persists immediately")
-        check(recordingModel.dsEvents.contains { $0.text.contains("抓包录制开始") },
+        let initialCaptureFiles = (try? FileManager.default.contentsOfDirectory(atPath: AppSupportDirectory().subdirectory("captures", create: false).path)) ?? []
+        check(initialCaptureFiles.count == 1 && recordingModel.dsEvents.last?.text.hasSuffix(tx("抓包录制开始：%@", initialCaptureFiles[0])) == true,
               "starting recording logs the capture file")
         recordingModel.recording = false
         check((recordingSuite.object(forKey: "matchsticks.recording") as? NSNumber)?.boolValue == false,
@@ -1491,7 +1527,9 @@ struct UIStateTests {
         let scratchCaptureCount = scratchCaptureFiles.filter { $0.hasPrefix("capture-") && $0.hasSuffix(".dsrec") }.count
         check((1...2).contains(scratchCaptureCount),
               "recording writes capture files only into the redirected Application Support directory")
-        check(restoredRecording.dsEvents.contains { $0.text.contains("抓包录制开始") },
+        check(scratchCaptureFiles.contains { name in
+                  restoredRecording.dsEvents.last?.text.hasSuffix(tx("抓包录制开始：%@", name)) == true
+              },
               "restored recording logs its start like a manual toggle")
         restoredRecording.recording = false
         check(!restoredRecording.recording, "recording can be switched off after restore")
@@ -1594,7 +1632,7 @@ struct UIStateTests {
               "restart applies the restored appearance and language")
         beforeRestart.recording = false
         afterRestart.recording = false
-        afterRestart.languageMode = .system
+        afterRestart.languageMode = runLanguageMode
         afterRestart.appearanceMode = .system
         NSApplication.shared.appearance = previousAppearance
 
@@ -2203,9 +2241,9 @@ struct UIStateTests {
               LocalNetworkEvidence(commState: .searching).tone == .warning &&
               LocalNetworkEvidence(commState: .connected(host: "127.0.0.1")).tone == .warning,
               "no connection, searching and loopback simulator are warnings rather than green")
-        check(LocalNetworkEvidence(commState: .connected(host: "10.25.90.2")).badge == "机器人通信正常" &&
-              LocalNetworkEvidence(commState: .connected(host: "127.0.0.1")).badge == "已连接本机模拟器" &&
-              LocalNetworkEvidence(commState: .idle).badge == "尚未通过连接验证",
+        check(LocalNetworkEvidence(commState: .connected(host: "10.25.90.2")).badge == tx("机器人通信正常") &&
+              LocalNetworkEvidence(commState: .connected(host: "127.0.0.1")).badge == tx("已连接本机模拟器") &&
+              LocalNetworkEvidence(commState: .idle).badge == tx("尚未通过连接验证"),
               "network badge wording stays with its evidence state")
         check(LocalNetworkEvidence(commState: .connected(host: "10.25.90.2"))
                   .explanation(connectionDetail: "10.25.90.2") == tr("已与 %@ 建立通信，当前连接可用。", "10.25.90.2") &&

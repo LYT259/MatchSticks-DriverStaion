@@ -12,7 +12,7 @@ func gamepadSkinPickerTests(_ check: (@autoclosure () -> Bool, String) -> Void) 
     }
     func search(_ query: String) -> [GamepadSkin?] {
         DSSelectControl<GamepadSkin?>.filter(options: options, query: query) {
-            $0?.searchableText ?? "自动识别 自动检测 自动 Auto Detect"
+            $0?.searchableText ?? tx("自动识别 自动检测 自动 Auto Detect")
         }.map(\.value)
     }
     check(search("") == options.map(\.value), "空查询恢复自动、通用与所有具体型号")
@@ -24,13 +24,13 @@ func gamepadSkinPickerTests(_ check: (@autoclosure () -> Bool, String) -> Void) 
     check(search(" pS 4 ") == [.dualshock4], "搜索忽略首尾空格、大小写与名称内空格")
     check(search("PlayStation").count == 2, "PlayStation 英文别名只覆盖保留的两代")
     check(search("DualSense") == [.dualsense], "DualSense 别名精确命中 PS5")
-    check(search("冰原狼") == [.direwolf4], "冰原狼搜索只保留四代")
+    check(search(testFixtureText("冰原狼", "Direwolf")) == [.direwolf4], "冰原狼搜索只保留四代")
     check(search("Direwolf 4") == [.direwolf4], "英文型号与代数可组合搜索")
     check(search("Direwolf 2").isEmpty, "已移除的冰原狼旧型号不再出现")
     check(search("Logitech").contains(.f310) && search("Logitech").contains(.extreme3DPro),
           "罗技英文名可找到 F310 与飞行摇杆")
     check(search("不存在的型号").isEmpty, "无结果查询返回空列表")
-    check(search("自动检测") == [nil], "自动项可通过其中文别名找到")
+    check(search(tx("自动识别")) == [nil], "自动项可通过当前语言的显示名找到")
 }
 
 // MARK: 手柄造型即时刷新（2026-11-29 用户报告：下拉改型号后要动一下摇杆/按键才换图）
@@ -362,28 +362,28 @@ func gamepadSkinPickerCardRefreshTests(_ check: (@autoclosure () -> Bool, String
         gamepadTestPanelImagesMatch(in: host, spec: GamepadArtworkCatalog.spec(for: skin))
     }
     func artworkLabel() -> String? {
-        axNode(role: nil, labelPrefix: tr("手柄造型 · "), in: host)
+        axNode(role: nil, labelPrefix: txPrefix("手柄造型 · %@"), in: host)
             .flatMap { axAttribute($0, "accessibilityLabel") as? String }
     }
-    check(panelImagesMatch(.dualshock4) && artworkLabel() == tr("手柄造型 · %@", GamepadSkin.dualshock4.displayName),
+    check(panelImagesMatch(.dualshock4) && artworkLabel() == tx("手柄造型 · %@", GamepadSkin.dualshock4.displayName),
           "USB 设备页首帧：左右场景分别画出自动识别的 PS4 机身与井口面板")
 
-    let pickedXbox = pick("Xbox", triggerLabel: tr("手柄造型"), in: window, host: host)
+    let pickedXbox = pick("Xbox", triggerLabel: tx("手柄造型"), in: window, host: host)
     check(pickedXbox, "点开槽位卡的「手柄造型」下拉并回车选中 Xbox")
     guard pickedXbox else { return }
     check(visiblePopover(excluding: window) == nil && model.gamepadSkinOverride(for: slot) == .xboxSeries,
           "回车后下拉关闭，手动覆盖写入模型")
     // 没有重新发布槽位，也没有任何轴/按键输入。
-    check(panelImagesMatch(.xboxSeries) && artworkLabel() == tr("手柄造型 · %@", GamepadSkin.xboxSeries.displayName),
+    check(panelImagesMatch(.xboxSeries) && artworkLabel() == tx("手柄造型 · %@", GamepadSkin.xboxSeries.displayName),
           "改型号后左右场景当场换成 Xbox 机身与井口面板，不用动摇杆或按键")
-    check(axNode(role: NSAccessibility.Role.button.rawValue, label: tr("手柄造型"), in: host)
+    check(axNode(role: NSAccessibility.Role.button.rawValue, label: tx("手柄造型"), in: host)
             .flatMap { axAttribute($0, "accessibilityValue") as? String } == GamepadSkin.xboxSeries.displayName,
           "下拉自己的显示文字同步变成 Xbox")
 
-    let pickedAuto = pick("自动检测", triggerLabel: tr("手柄造型"), in: window, host: host)
+    let pickedAuto = pick(tx("自动识别"), triggerLabel: tx("手柄造型"), in: window, host: host)
     check(pickedAuto, "再次点开下拉并回车选回自动识别")
     guard pickedAuto else { return }
     check(model.gamepadSkinOverride(for: slot) == nil && panelImagesMatch(.dualshock4) &&
-          artworkLabel() == tr("手柄造型 · %@", GamepadSkin.dualshock4.displayName),
+          artworkLabel() == tx("手柄造型 · %@", GamepadSkin.dualshock4.displayName),
           "改回自动识别后左右场景当场恢复 PS4 机身与井口面板")
 }

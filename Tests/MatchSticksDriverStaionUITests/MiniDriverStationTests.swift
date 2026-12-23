@@ -766,14 +766,14 @@ private func miniDriverStationRefreshTests(_ check: @MainActor (@autoclosure () 
     check(refreshModel.refreshRobotConnection(),
           "refresh while disconnected reports a real re-search was requested")
     check(refreshCalls == 1, "the injected robot re-search action runs exactly once per request")
-    check(refreshModel.dsEvents.contains { $0.text.contains("重新搜索") },
+    check(refreshModel.dsEvents.contains { $0.text.hasSuffix(tx("已请求重新搜索机器人")) },
           "requesting a re-search is logged where the operator can see it")
     refreshModel.commState = .connected(host: "127.0.0.1")
     check(!refreshModel.refreshRobotConnection(),
           "refresh while connected does not claim a re-search")
     check(refreshCalls == 1,
           "refresh while connected does not touch the live control link")
-    check(refreshModel.dsEvents.contains { $0.text.contains("已连接") },
+    check(refreshModel.dsEvents.contains { $0.text.hasSuffix(tx("已连接机器人，无需刷新；刷新仅在未连接时重新搜索。")) },
           "refresh while connected explains itself in the log")
 
     // 未注入（生产路径）：调用真实 DSClient.refreshConnection（未 start → 无副作用，不崩溃）
