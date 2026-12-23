@@ -245,7 +245,11 @@ func aiLogExportWPILogTests() {
     check(summary["recordCount"].intValue == 6 && summary["dataRecordCount"].intValue == 3
           && summary["controlRecordCount"].intValue == 3, "records are split into data and control (\(summary["recordCount"]))")
     check(summary["entryCount"].intValue == 2, "two entries were started")
-    check(summary["firstTimestampMs"].intValue == 1_000 && summary["lastTimestampMs"].intValue == 1_000, "timestamps are collected")
+    check(summary["timestampUnit"].stringValue == "microseconds", "the on-disk timestamp unit is explicit")
+    check(summary["firstTimestampMs"].intValue == 1_000 && summary["lastTimestampMs"].intValue == 1_000,
+          "millisecond summary fields keep millisecond semantics")
+    check(summary["firstTimestampUs"].intValue == 1_000_000 && summary["lastTimestampUs"].intValue == 1_000_000,
+          "standard microsecond timestamps are collected")
     let entries = summary["entries"].arrayValue ?? []
     check(entries.map { $0["id"].intValue } == [1, 2], "entries are listed by id")
     check(entries[0]["name"]["text"].stringValue == "/X" && entries[0]["type"]["text"].stringValue == "double"

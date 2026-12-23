@@ -324,13 +324,16 @@ func mrcLoopbackScenario() {
 // MARK: WPILog 编码/读取 单测（2027 VarInt 布局，依据 allwpilib datalog 模块核查）
 
 func wpilogTests() {
-    // 记录头 VarInt 金样本：entry=1, payloadSize=5, ts=123456789ms(=0x075BCD15, 4B LE)
-    let header = WPILogFormat.recordHeader(entry: 1, timestampMs: 123_456_789, payloadSize: 5)
+    // 原始微秒记录头 VarInt 金样本：entry=1, payloadSize=5, ts=123456789µs(=0x075BCD15, 4B LE)
+    let header = WPILogFormat.recordHeader(entry: 1, timestampUs: 123_456_789, payloadSize: 5)
     check(header == [0x30, 0x01, 0x05, 0x15, 0xCD, 0x5B, 0x07],
           "记录头金样本（" + header.map { String(format: "%02X", $0) }.joined() + "）")
-    // 大数值：entry=300 → 2 字节 LE (AC 01)
+    // 大数值 entry=300 → 2 字节 LE (AC 01)，公开毫秒入口仍收 1ms，线上写 1000µs。
     let header2 = WPILogFormat.recordHeader(entry: 300, timestampMs: 1, payloadSize: 1)
-    check(header2 == [0x01, 0x2C, 0x01, 0x01, 0x01], "多字节 entry 变长（" + header2.map { String(format: "%02X", $0) }.joined() + "）")
+    check(header2 == [0x11, 0x2C, 0x01, 0x01, 0xE8, 0x03], "多字节 entry 变长（" + header2.map { String(format: "%02X", $0) }.joined() + "）")
+    let millisecondHeader = WPILogFormat.recordHeader(entry: 1, timestampMs: 1, payloadSize: 1)
+    check(millisecondHeader == [0x10, 0x01, 0x01, 0xE8, 0x03],
+          "公开毫秒入口写成标准微秒（" + millisecondHeader.map { String(format: "%02X", $0) }.joined() + "）")
 
     // 全文件往返：START/double/boolean/string/FINISH
     let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("matchsticks-driver-staion-\(Int.random(in: 0...999_999)).wpilog")
@@ -355,6 +358,10 @@ func wpilogTests() {
     let dataRecords = file.records.filter { $0.entry != 0 }
     let doubles = dataRecords.filter { $0.entry == batteryID }
     check(doubles.count == 2, "battery 数据记录 2 条")
+    check(doubles.map(\.timestampMs) == [1_700_000_000_000, 1_700_000_000_020],
+          "注入时钟保持毫秒语义 \(doubles.map(\.timestampMs))")
+    check(doubles.map(\.timestampUs) == [1_700_000_000_000_000, 1_700_000_000_020_000],
+          "记录头保存标准微秒 \(doubles.map(\.timestampUs))")
     let v0 = doubles[0].payload.reduce(0.0) { acc, b in
         var d = acc; d = d / 256.0 + Double(b) / 256.0; return d // 占位
     }
@@ -371,6 +378,102 @@ func wpilogTests() {
     // 坏魔数
     check((try? WPILogFile(data: Data("NOTWPILOG!!".utf8))) == nil, "坏魔数拒绝")
     try? FileManager.default.removeItem(at: url)
+}
+
+
+func wpilogTimestampPrecisionTests() {
+    for timestamp in [Int64(0), 1, 255, 256, 65_535, 65_536, Int64.max] {
+        let length = WPILogFormat.varintLength(UInt64(timestamp))
+        let header = WPILogFormat.recordHeader(entry: 1, timestampUs: timestamp, payloadSize: 0)
+        check(Int(header[0] >> 4) + 1 == length, "微秒 VarInt 长度 \(timestamp)")
+        check(Array(header.suffix(length)) == WPILogFormat.fixedVarInt(UInt64(timestamp), length: length),
+              "微秒 VarInt 字节 \(timestamp)")
+    }
+    check(WPILogFormat.recordHeader(entry: 1, timestampUs: -1, payloadSize: 0)
+          == WPILogFormat.recordHeader(entry: 1, timestampUs: 0, payloadSize: 0), "负微秒沿用归零")
+    check(WPILogFormat.recordHeader(entry: 1, timestampMs: Int64.max, payloadSize: 0)
+          == WPILogFormat.recordHeader(entry: 1, timestampUs: Int64.max, payloadSize: 0), "毫秒上溢饱和而不陷阱")
+    check(WPILogFormat.recordHeader(entry: 1, timestampMs: Int64.min, payloadSize: 0)
+          == WPILogFormat.recordHeader(entry: 1, timestampUs: 0, payloadSize: 0), "毫秒下溢后沿用归零")
+    let maxWholeMilliseconds = Int64.max / 1_000
+    check(WPILogFormat.recordHeader(entry: 1, timestampMs: maxWholeMilliseconds, payloadSize: 0)
+          == WPILogFormat.recordHeader(entry: 1, timestampUs: maxWholeMilliseconds * 1_000, payloadSize: 0),
+          "最大可完整表示的毫秒精确保留")
+
+    let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("wpilog-us-\(UUID().uuidString).wpilog")
+    defer { try? FileManager.default.removeItem(at: url) }
+    let base = Int64(1_700_000_000_000_000)
+    let stamps = [base + 1, base + 1, base + 20_002]
+    var cursor = 0
+    let writer = try! WPILogWriter(fileURL: url, timestampUsProvider: {
+        defer { cursor += 1 }
+        return stamps[min(cursor, stamps.count - 1)]
+    })
+    let entry = writer.startEntry(name: "/Precision", type: "double")
+    writer.appendDouble(entry, 1)
+    writer.appendDouble(entry, 2)
+    writer.close()
+    let records = try! WPILogFile(fileURL: url).records.filter { $0.entry == entry }
+    check(records.map(\.timestampUs) == [base + 1, base + 20_002], "微秒注入精确保留 \(records.map(\.timestampUs))")
+    check(records.count == 2 && records[1].timestampUs - records[0].timestampUs == 20_001, "1µs 分辨率不丢失")
+    check(records.map(\.timestampMs) == [(base + 1) / 1_000, (base + 20_002) / 1_000],
+          "兼容毫秒字段由标准微秒换算")
+}
+
+func wpilogLegacyTimestampMigrationTests() {
+    let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("wpilog-legacy-\(UUID().uuidString).wpilog")
+    defer { try? FileManager.default.removeItem(at: url) }
+    let extra = Data("legacy-fixture".utf8)
+    let writer = try! WPILogWriter(fileURL: url, extraHeader: extra, timestampUsProvider: { 1_000 })
+    let entry = writer.startEntry(name: "/Legacy", type: "double")
+    writer.appendDouble(entry, 12.5)
+    writer.finishEntry(entry)
+    writer.close()
+    let original = try! Data(contentsOf: url)
+
+    // 原始 1000 是旧版项目写出的毫秒；默认标准读取不得自行放大。
+    let standard = try! WPILogFile(data: original)
+    check(standard.timestampEncoding == .microseconds && standard.records.map(\.timestampUs) == [1_000, 1_000, 1_000],
+          "默认读取不猜旧单位")
+    let legacy = try! WPILogFile(data: original, timestampEncoding: .legacyMilliseconds)
+    check(legacy.timestampEncoding == .legacyMilliseconds && legacy.records.map(\.timestampMs) == [1_000, 1_000, 1_000],
+          "显式旧版读取保留毫秒")
+    check(legacy.records.map(\.timestampUs) == [1_000_000, 1_000_000, 1_000_000], "旧版毫秒对应正确微秒")
+    check(try! WPILogFile(fileURL: url, timestampEncoding: .legacyMilliseconds).records == legacy.records,
+          "旧版 Data/File 两路读取一致")
+
+    let migrated: Data
+    do {
+        migrated = try WPILogFile.migratingLegacyMillisecondsToMicroseconds(data: original)
+    } catch {
+        check(false, "旧版数据可迁移 \(error)")
+        return
+    }
+    check(migrated != original, "迁移只改变时间戳编码")
+    check(Data(migrated.prefix(12 + extra.count)) == Data(original.prefix(12 + extra.count)), "扩展头逐字节保留")
+    let migratedFile = try! WPILogFile(data: migrated)
+    check(migratedFile.extraHeader == extra && migratedFile.entries == legacy.entries, "迁移保留扩展头与条目")
+    check(migratedFile.records.map(\.entry) == legacy.records.map(\.entry)
+          && migratedFile.records.map(\.payload) == legacy.records.map(\.payload), "迁移保留顺序和载荷")
+    check(migratedFile.records.map(\.timestampMs) == legacy.records.map(\.timestampMs)
+          && migratedFile.records.map(\.timestampUs) == legacy.records.map(\.timestampUs), "迁移后的标准读取时间不变")
+    check(try! WPILogFile(data: original).records.map(\.timestampUs) == [1_000, 1_000, 1_000], "原数据未被迁移改写")
+
+    let header = Data("WPILOG".utf8) + Data([0x00, 0x01, 0, 0, 0, 0])
+    let overflow = header + Data(WPILogFormat.recordHeader(entry: 1, timestampUs: Int64.max, payloadSize: 0))
+    let negative = header + Data([0x70, 0x01, 0x00]) + Data(repeating: 0xFF, count: 8)
+    func migrationError(_ data: Data) -> WPILogDecodeError? {
+        do {
+            _ = try WPILogFile.migratingLegacyMillisecondsToMicroseconds(data: data)
+            return nil
+        } catch let error as WPILogDecodeError {
+            return error
+        } catch {
+            return nil
+        }
+    }
+    check(migrationError(overflow) == .timestampOutOfRange, "旧版毫秒乘 1000 溢出时拒绝迁移")
+    check(migrationError(negative) == .timestampOutOfRange, "负的旧版时间戳拒绝迁移")
 }
 
 
@@ -1721,6 +1824,8 @@ func runAllPhase2Tests() {
     runTest("tcpPositiveScenario", tcpPositiveScenario)
     runTest("statsUnderflowScenario", statsUnderflowScenario)
     runTest("wpilogTests", wpilogTests)
+    runTest("wpilogTimestampPrecision", wpilogTimestampPrecisionTests)
+    runTest("wpilogLegacyTimestampMigration", wpilogLegacyTimestampMigrationTests)
     runTest("crc32cTests", crc32cTests)
     runTest("mrcGoldenPacketTests", mrcGoldenPacketTests)
     runTest("mrcControlRoundTrip", mrcControlRoundTrip)
