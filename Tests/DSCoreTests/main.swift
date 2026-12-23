@@ -590,6 +590,8 @@ runTest("matchRoomTransportReadBudgetFollowsClock", matchRoomTransportReadBudget
 runTest("matchRoomClientClockWindowMatchesReference", matchRoomClientClockWindowMatchesReferenceTests)
 runTest("matchRoomClientClockWindowHighRate", matchRoomClientClockWindowHighRateTests)
 runTest("matchRoomClientRejoinPendingAtRoomLost", matchRoomClientRejoinPendingAtRoomLostTests)
+// #455：重连请求挂着的时候房主关房，成员收到本房间的关房帧就按关房结束
+runTest("matchRoomClientRejoinHearsRoomClosed", matchRoomClientRejoinHearsRoomClosedTests)
 runTest("matchRoomClientRoomLostDeadline", matchRoomClientRoomLostDeadlineTests)
 // 手柄造型（GamepadProfile：识别/映射/容错；轴序样本锚定 2026-11-18 真机实测）
 runTest("gamepadProfileDetection", gamepadProfileDetectionTests)

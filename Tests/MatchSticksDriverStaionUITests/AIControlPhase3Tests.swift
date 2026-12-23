@@ -256,6 +256,7 @@ func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     aiIssue367PendingModeEnableTests(check)
     aiIssue348AuditExportTests(check)
     aiIssue403EnableDenialLocalizationTests(check)
+    aiIssue397IdleCountdownUITests(check)
     aiCLIInstallAndHealthTests(check)
     aiBilingualAndOffscreenViewTests(check)
     aiSnapshotIntegrityTests(check)
@@ -2364,6 +2365,460 @@ func aiIssue403EnableDenialLocalizationTests(_ check: @MainActor (@autoclosure (
             check(!containsCJK(occupiedText), "#403(\(tag) controlOccupied): 英文提示不含中文")
         }
     }
+}
+
+// MARK: 8g. #397 空闲撤权倒计时真实宿主契约、自定义落点、旧快照兼容与 0.25s 刷新次数回归
+
+@MainActor
+private func ai397AXAttribute(_ element: AnyObject, _ getter: String) -> Any? {
+    let selector = NSSelectorFromString(getter)
+    guard element.responds(to: selector) else { return nil }
+    return element.perform(selector)?.takeUnretainedValue()
+}
+
+@MainActor
+private func collectAccessibilityTexts(from root: Any) -> [String] {
+    var out: [String] = []
+    var visited = Set<ObjectIdentifier>()
+    func visit(_ node: Any, depth: Int) {
+        guard depth < 32 else { return }
+        let obj = node as AnyObject
+        let oid = ObjectIdentifier(obj)
+        if visited.contains(oid) { return }
+        visited.insert(oid)
+        for getter in ["accessibilityLabel", "accessibilityTitle", "accessibilityValue"] {
+            if let text = ai397AXAttribute(obj, getter) as? String, !text.isEmpty {
+                out.append(text)
+            }
+        }
+        if let children = ai397AXAttribute(obj, "accessibilityChildren") as? [Any] {
+            for child in children { visit(child, depth: depth + 1) }
+        }
+        if let view = node as? NSView {
+            for sub in view.subviews { visit(sub, depth: depth + 1) }
+        }
+    }
+    visit(root, depth: 0)
+    return out
+}
+
+@MainActor
+private func inspectAIControlViewTexts(model: DSModel, language: LanguageMode, scheme: ColorScheme, size: CGSize) -> [String] {
+    let previous = LanguageManager.shared.mode
+    LanguageManager.shared.setMode(language)
+    defer { LanguageManager.shared.setMode(previous) }
+    NSApplication.shared.finishLaunching()
+    NSApplication.shared.setActivationPolicy(.accessory)
+    let axSelector = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+    if NSApp.responds(to: axSelector) {
+        _ = NSApp.perform(axSelector, with: NSNumber(value: true), with: "AXEnhancedUserInterface")
+    }
+    model.beatHeartbeatForAITest()
+    let view = AIControlView(model: model, openPermissions: {}, skipInitialAuditReload: true)
+        .environment(\.colorScheme, scheme)
+    let hosting = NSHostingView(rootView: view)
+    hosting.frame = NSRect(origin: .zero, size: size)
+    let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -20000, y: -20000), size: size),
+                          styleMask: .borderless, backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+    model.beatHeartbeatForAITest()
+    window.contentView = hosting
+    model.beatHeartbeatForAITest()
+    window.layoutIfNeeded()
+    hosting.layoutSubtreeIfNeeded()
+    model.beatHeartbeatForAITest()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    model.beatHeartbeatForAITest()
+    hosting.layoutSubtreeIfNeeded()
+    let texts = collectAccessibilityTexts(from: hosting)
+    model.beatHeartbeatForAITest()
+    window.contentView = nil
+    window.close()
+    model.beatHeartbeatForAITest()
+    return texts
+}
+
+@MainActor
+func aiIssue397IdleCountdownUITests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    // 1) 真实 AILeaseGuard（含自定义 idleRevokeTarget = .off）与旧快照多余数值的解码契约核对
+    do {
+        func wrapLease(_ leaseJSON: AIJSON, policy: AIPolicy) -> AIControlSnapshot {
+            let root: AIJSON = [
+                "policy": policy.json,
+                "lease": leaseJSON,
+                "paused": .bool(false),
+                "sessions": .array([]),
+                "listening": .bool(policy.level != .off),
+                "owner": .null,
+                "lastCommand": .null,
+                "lastStop": .null,
+                "pending": .array([]),
+                "target": .string("127.0.0.1"),
+                "safety": [
+                    "enabled": .bool(false),
+                    "connected": .bool(true),
+                    "mode": .int(0),
+                    "lease": .null,
+                    "lastEnd": .null,
+                    "virtualInput": ["neutral": .bool(true), "activeSlots": .array([])],
+                    "globalStopReady": .bool(true),
+                    "estop": .bool(false),
+                    "remoteEstop": .bool(false),
+                    "watchdogHealthy": .bool(true),
+                    "monitored": .bool(true),
+                    "loopback": .bool(true),
+                    "paused": .bool(false),
+                ],
+                "virtualInput": ["neutral": .bool(true), "activeSlots": .array([])],
+                "inputHistory": .array([]),
+                "ntWrites": .array([]),
+                "arbitration": .string("neutral"),
+            ]
+            return AIControlSnapshot.decode(root)
+        }
+
+        // 1a) 自定义 idleRevokeTarget = .off：Read-Only 档存在真实倒计时，不得被写死的 configuredLevel > .readOnly 误隐藏
+        var offTiming = AILeaseGuard.Timing()
+        offTiming.idleRevokeTarget = .off
+        var shortRO = AIPolicy.headlessReadOnly
+        shortRO.guardrails.idleRevokeSeconds = 2
+        let customClock = AIManualClock()
+        let customGuard = AILeaseGuard(policy: shortRO, clock: customClock, timing: offTiming)
+        let armedRO = wrapLease(customGuard.summary().json, policy: shortRO)
+        check(armedRO.configuredLevel == .readOnly && armedRO.effectiveLevel == .readOnly && !armedRO.idleDowngraded,
+              "#397 自定义落点 Off：Read-Only 解码档位正确")
+        check(armedRO.idleSecondsRemaining == 2.0 && armedRO.activeIdleSecondsRemaining == 2.0 && armedRO.hasActiveCountdown,
+              "#397 自定义落点 Off：Read-Only 真实空闲倒计时必须保留并计入 hasActiveCountdown")
+        customClock.advance(by: 2.0)
+        customGuard.pollDue()
+        let downgradedRO = wrapLease(customGuard.summary().json, policy: shortRO)
+        check(downgradedRO.idleDowngraded && downgradedRO.effectiveLevel == .off
+              && downgradedRO.idleSecondsRemaining == nil && downgradedRO.activeIdleSecondsRemaining == nil
+              && !downgradedRO.hasActiveCountdown,
+              "#397 自定义落点 Off：降级到 Off 后倒计时清零且 hasActiveCountdown=false")
+
+        // 1b) 旧快照带多余 idleSecondsRemaining 的兼容兜底（Off / 已闲置降级 / 持有租约 / 熔断 0.0）
+        let legacyOffLease: AIJSON = [
+            "configuredLevel": .string("off"),
+            "effectiveLevel": .string("off"),
+            "idleDowngraded": .bool(false),
+            "breakerRejectionsInWindow": .int(0),
+            "idleSecondsRemaining": .double(600),
+        ]
+        let legacyOff = wrapLease(legacyOffLease, policy: .default)
+        check(legacyOff.activeIdleSecondsRemaining == nil && !legacyOff.hasActiveCountdown,
+              "#397 旧快照兼容：Off 带多余 600s 时不展示也不触发倒计时刷新")
+
+        let legacyDowngradedLease: AIJSON = [
+            "configuredLevel": .string("simOnly"),
+            "effectiveLevel": .string("readOnly"),
+            "idleDowngraded": .bool(true),
+            "breakerRejectionsInWindow": .int(0),
+            "idleSecondsRemaining": .double(0),
+        ]
+        let legacyDowngraded = wrapLease(legacyDowngradedLease, policy: .preset(.simOnly))
+        check(legacyDowngraded.activeIdleSecondsRemaining == nil && !legacyDowngraded.hasActiveCountdown,
+              "#397 旧快照兼容：已闲置降级带多余 0.0s 时不展示也不触发倒计时刷新")
+
+        let legacyDowngradedOffLease: AIJSON = [
+            "configuredLevel": .string("readOnly"),
+            "effectiveLevel": .string("off"),
+            "idleDowngraded": .bool(true),
+            "breakerRejectionsInWindow": .int(0),
+            "idleSecondsRemaining": .double(0),
+        ]
+        let legacyDowngradedOff = wrapLease(legacyDowngradedOffLease, policy: shortRO)
+        check(legacyDowngradedOff.activeIdleSecondsRemaining == nil && !legacyDowngradedOff.hasActiveCountdown,
+              "#397 旧快照兼容：自定义落点已降级到 Off 带 0.0s 时不展示也不触发刷新")
+
+        let legacyLeasedWithIdle: AIJSON = [
+            "configuredLevel": .string("simOnly"),
+            "effectiveLevel": .string("simOnly"),
+            "idleDowngraded": .bool(false),
+            "breakerRejectionsInWindow": .int(0),
+            "activeLease": [
+                "id": .int(1), "mode": .string("teleop"), "target": .string("127.0.0.1"),
+                "startedAt": .double(0), "renewalDeadline": .double(1), "hardStopAt": .double(5), "requestedDuration": .double(5),
+            ],
+            "leaseSecondsRemaining": .double(0.8),
+            "hardStopSecondsRemaining": .double(4.8),
+            "idleSecondsRemaining": .double(600),
+        ]
+        let legacyLeased = wrapLease(legacyLeasedWithIdle, policy: .preset(.simOnly))
+        check(legacyLeased.activeIdleSecondsRemaining == nil && legacyLeased.hasActiveCountdown,
+              "#397 旧快照兼容：持有租约带多余空闲值时屏蔽空闲倒计时但保留租约倒计时")
+
+        let zeroBreakerLease: AIJSON = [
+            "configuredLevel": .string("readOnly"),
+            "effectiveLevel": .string("readOnly"),
+            "idleDowngraded": .bool(false),
+            "breakerRejectionsInWindow": .int(0),
+            "breakerCoolingSecondsRemaining": .double(0),
+        ]
+        let zeroBreaker = wrapLease(zeroBreakerLease, policy: .headlessReadOnly)
+        check(zeroBreaker.activeBreakerCoolingSecondsRemaining == nil && !zeroBreaker.hasActiveCountdown,
+              "#397 边界：熔断冷却为 0.0 时不再维持活动倒计时刷新")
+    }
+
+    // 2) 真实 DSModel + AIDesktopHost + AISimRobot 回环 + AIManualClock 全生命周期与周期刷新次数验证
+    guard let dir = makeShortTempDir("msai-397") else { check(false, "#397 夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let clock = AIManualClock()
+    let robot = AISimRobot()
+    do {
+        try robot.start()
+        defer { robot.stop() }
+        guard let endpoint = robot.endpoint else { check(false, "#397 仿真端点"); return }
+        let client = DSClient()
+        client.updateConfig { c in
+            c.controlPort = endpoint.controlPort
+            c.responsePort = 0
+            c.tcpPort = 0
+        }
+        let model = makeTestAIModel(dir: dir, client: client, clock: clock, ntPort: endpoint.ntPort)
+        model.aiLifecycleMonitorOverrideForTest = true
+        model.manualIP = "127.0.0.1"
+        model.startClientForAITest()
+        defer { model.stopClientForAITest() }
+        guard pumpMainRunLoop(model, timeout: 3.0, until: { model.commConnected && model.robotTrace.hasRobotCode }) else {
+            check(false, "#397 本机回环仿真就绪")
+            return
+        }
+
+        func countPeriodicRefreshes(_ ticks: Int) -> Int {
+            var count = 0
+            for _ in 0..<ticks {
+                if model.runAIPeriodicTick() { count += 1 }
+            }
+            return count
+        }
+
+        // 2a) Off：无空闲倒计时、0 次周期刷新、真实视图显示无活跃使能租约
+        check(model.aiState.configuredLevel == .off
+              && model.aiState.idleSecondsRemaining == nil
+              && model.aiState.activeIdleSecondsRemaining == nil
+              && !model.aiState.hasActiveCountdown
+              && !model.shouldPollAIStateOnTick,
+              "#397 Off：无空闲倒计时且无需周期轮询")
+        let offTicks = countPeriodicRefreshes(8)
+        check(offTicks == 0, "#397 Off：8 拍周期定时器刷新次数为 0（实测 \(offTicks)）")
+        let offTextsZh = inspectAIControlViewTexts(model: model, language: .chinese, scheme: .light, size: CGSize(width: 1040, height: 740))
+        check(offTextsZh.contains(where: { $0.contains("当前无活跃使能租约") })
+              && !offTextsZh.contains(where: { $0.contains("空闲自动撤权倒计时") }),
+              "#397 Off 视图：显示无活跃使能租约且不显示空闲倒计时")
+
+        // 2b) 默认 Read-Only：推进 2 小时仍无倒计时、0 次周期刷新；但事件推送（会话接入、拒绝触发熔断）仍即时更新
+        check(model.applyAIPolicy(.headlessReadOnly) && model.startAIListening(), "#397 默认 Read-Only 启动监听")
+        clock.advance(by: 7_200)
+        model.pollAndPublishSnapshot()
+        let roTicks = countPeriodicRefreshes(8)
+        check(model.aiState.configuredLevel == .readOnly && model.aiState.effectiveLevel == .readOnly
+              && !model.aiState.idleDowngraded && model.aiState.idleSecondsRemaining == nil
+              && model.aiState.activeIdleSecondsRemaining == nil && !model.aiState.hasActiveCountdown
+              && roTicks == 0,
+              "#397 默认 Read-Only：空闲 2 小时仍无倒计时、8 拍周期刷新为 0（实测 \(roTicks)）")
+        let roTextsZh = inspectAIControlViewTexts(model: model, language: .chinese, scheme: .dark, size: CGSize(width: 1040, height: 740))
+        check(roTextsZh.contains(where: { $0.contains("当前无活跃使能租约") })
+              && !roTextsZh.contains(where: { $0.contains("空闲自动撤权倒计时") }),
+              "#397 默认 Read-Only 视图：显示无活跃使能租约且不显示空闲倒计时")
+
+        var ipcOptions = AIIPCClient.Options()
+        ipcOptions.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+        let ipc = AIIPCClient(
+            endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path),
+            options: ipcOptions
+        )
+        try ipc.connect()
+        defer { ipc.close() }
+        check(pumpMainRunLoop(model, timeout: 1.5, until: { model.aiState.sessions.count == 1 }),
+              "#397 默认 Read-Only 停轮询后 CLI 接入仍经事件推送实时同步")
+        // 连续 6 次被拒触发熔断冷却（即使此前在 Read-Only 下 0 周期轮询，拒绝推送也能立即唤醒熔断冷却计时）
+        for _ in 0..<6 {
+            _ = try? callIPC(ipc, model: model, method: "nt.set", params: ["topic": "/Forbidden/x", "type": "double", "value": 1])
+        }
+        check(pumpMainRunLoop(model, timeout: 1.5, until: { (model.aiState.activeBreakerCoolingSecondsRemaining ?? 0) > 0 }),
+              "#397 熔断冷却经拒绝事件推送唤醒并开启倒计时")
+        check(model.aiState.hasActiveCountdown && model.shouldPollAIStateOnTick, "#397 熔断冷却期间周期刷新激活")
+        clock.advance(by: 1.0)
+        let breakerTicks = countPeriodicRefreshes(4)
+        check(breakerTicks == 4 && (model.aiState.activeBreakerCoolingSecondsRemaining ?? 0) == 29.0,
+              "#397 熔断冷却 4 拍全部刷新并递减到 29.0s（ticks=\(breakerTicks), rem=\(String(describing: model.aiState.activeBreakerCoolingSecondsRemaining))）")
+        clock.advance(by: 30.0)
+        _ = model.runAIPeriodicTick()
+        check(model.aiState.activeBreakerCoolingSecondsRemaining == nil && !model.aiState.hasActiveCountdown
+              && countPeriodicRefreshes(8) == 0,
+              "#397 熔断冷却结束后恢复 0 周期刷新")
+
+        // 2c) 高权限空闲（Sim-Only，idleRevokeSeconds=2s）：有效空闲倒计时显示并正常刷新递减
+        var simPolicy = AIPolicy.preset(.simOnly)
+        simPolicy.guardrails.requirePerEnableApproval = false
+        simPolicy.guardrails.leaseIntervalSeconds = 1.0
+        simPolicy.guardrails.idleRevokeSeconds = 2.0
+        check(model.applyAIPolicy(simPolicy), "#397 切到 Sim-Only")
+        check(model.aiState.activeIdleSecondsRemaining == 2.0 && model.aiState.hasActiveCountdown && model.shouldPollAIStateOnTick,
+              "#397 Sim-Only 高权限空闲启用 2.0s 空闲撤权倒计时")
+        clock.advance(by: 0.5)
+        let simIdleTicks = countPeriodicRefreshes(4)
+        check(simIdleTicks == 4 && model.aiState.activeIdleSecondsRemaining == 1.5,
+              "#397 Sim-Only 空闲 4 拍均刷新且倒计时推进到 1.5s（ticks=\(simIdleTicks)）")
+        let simIdleTextsZh = inspectAIControlViewTexts(model: model, language: .chinese, scheme: .light, size: CGSize(width: 1040, height: 740))
+        check(simIdleTextsZh.contains(where: { $0.contains("空闲自动撤权倒计时") })
+              && !simIdleTextsZh.contains(where: { $0.contains("当前无活跃使能租约") }),
+              "#397 Sim-Only 空闲视图：显示真实空闲自动撤权倒计时")
+
+        // 2d) 持有租约：续约与硬停倒计时正常刷新，不显示空闲倒计时；释放后回到空闲倒计时
+        _ = try callIPC(ipc, model: model, method: "enable", params: ["duration": 5])
+        check(pumpMainRunLoop(model, timeout: 1.5, until: { model.enabled && model.aiState.activeLease != nil }),
+              "#397 持有租约使能成功")
+        check(model.aiState.activeIdleSecondsRemaining == nil && model.aiState.hasActiveCountdown && model.shouldPollAIStateOnTick,
+              "#397 持有租约时空闲倒计时不出现、租约倒计时激活")
+        clock.advance(by: 0.4)
+        let leaseTicks = countPeriodicRefreshes(4)
+        check(leaseTicks == 4 && (model.aiState.leaseSecondsRemaining ?? 0) == 0.6
+              && (model.aiState.hardStopSecondsRemaining ?? 0) == 4.6,
+              "#397 持有租约 4 拍均刷新，续约 0.6s / 硬停 4.6s（ticks=\(leaseTicks)）")
+        if let leaseID = model.aiState.activeLease?.id {
+            _ = try callIPC(ipc, model: model, method: "lease.renew", params: ["leaseId": .int(leaseID)])
+            model.refreshAIState()
+            check((model.aiState.leaseSecondsRemaining ?? 0) == 1.0, "#397 续约后心跳续约倒计时重置为 1.0s")
+        }
+        _ = try callIPC(ipc, model: model, method: "disable")
+        check(pumpMainRunLoop(model, timeout: 1.5, until: { !model.enabled && model.aiState.activeLease == nil }),
+              "#397 失能释放租约完成")
+        check(model.aiState.activeIdleSecondsRemaining != nil && model.aiState.hasActiveCountdown,
+              "#397 释放租约后回到 Sim-Only 空闲撤权倒计时")
+
+        // 2e) 刚闲置降级：推进到 2.0s 触发降级 -> 倒计时消失、不停留 0.0 s、显示无活跃使能租约与降级横幅、0 周期刷新
+        clock.advance(by: 2.0)
+        // 这一拍由运行中的倒计时触发宿主推进完成降级
+        check(model.runAIPeriodicTick(), "#397 闲置到点首拍完成宿主动静推进")
+        check(model.aiState.configuredLevel == .simOnly && model.aiState.effectiveLevel == .readOnly
+              && model.aiState.idleDowngraded && model.aiState.idleSecondsRemaining == nil
+              && model.aiState.activeIdleSecondsRemaining == nil && !model.aiState.hasActiveCountdown
+              && !model.shouldPollAIStateOnTick,
+              "#397 刚闲置降级：无空闲倒计时且撤销周期刷新")
+        let downgradedTicks = countPeriodicRefreshes(8)
+        check(downgradedTicks == 0, "#397 刚闲置降级后 8 拍周期刷新次数必须为 0（实测 \(downgradedTicks)）")
+        let downgradedTextsZh = inspectAIControlViewTexts(model: model, language: .chinese, scheme: .light, size: CGSize(width: 1040, height: 740))
+        check(downgradedTextsZh.contains(where: { $0.contains("当前无活跃使能租约") })
+              && downgradedTextsZh.contains(where: { $0.contains("长时间无指令已触发空闲自动撤权") })
+              && !downgradedTextsZh.contains(where: { $0.contains("空闲自动撤权倒计时") })
+              && !downgradedTextsZh.contains(where: { $0 == "0.0 s" }),
+              "#397 已闲置降级视图：显示降级横幅与无活跃使能租约，不显示假倒计时或 0.0 s")
+
+        // 2f) 断联与恢复：降级态断联再重连不恢复权限也不空转刷新
+        model.handleClientEventForTest(.commState(.searching))
+        check(!model.aiState.safety.connected && model.aiState.idleDowngraded && countPeriodicRefreshes(4) == 0,
+              "#397 断联后同步更新未连接状态且保持 0 刷新")
+        model.handleClientEventForTest(.commState(.connected(host: "127.0.0.1")))
+        model.handleClientEventForTest(.response(makeAIResponsePacket(hasRobotCode: true)!))
+        check(model.aiState.safety.connected && model.aiState.idleDowngraded && countPeriodicRefreshes(4) == 0,
+              "#397 断联恢复后仍维持降级与 0 刷新")
+
+        // 2g) 重新授权：重新应用同一份 Sim-Only 策略 -> 清除降级、倒计时从 2.0s 重起、周期刷新恢复
+        check(model.applyAIPolicy(simPolicy), "#397 重新授权应用 Sim-Only")
+        check(!model.aiState.idleDowngraded && model.aiState.effectiveLevel == .simOnly
+              && model.aiState.activeIdleSecondsRemaining == 2.0 && model.aiState.hasActiveCountdown
+              && model.shouldPollAIStateOnTick,
+              "#397 重新授权后恢复 2.0s 空闲倒计时并重启周期刷新")
+        clock.advance(by: 0.5)
+        let reauthTicks = countPeriodicRefreshes(4)
+        check(reauthTicks == 4 && model.aiState.activeIdleSecondsRemaining == 1.5,
+              "#397 重新授权后 4 拍正常推进到 1.5s（ticks=\(reauthTicks)）")
+
+        // 2h) 审批到期计时器：Ask-Before-Act 待审批期间保持周期刷新，拒绝后仍受有效空闲倒计时驱动，切回 Read-Only 后立刻停刷新
+        var askPolicy = AIPolicy.preset(.askBeforeAct)
+        askPolicy.guardrails.idleRevokeSeconds = 10.0
+        check(model.applyAIPolicy(askPolicy), "#397 切到 Ask-Before-Act")
+        let pendingDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = try? ipc.call("enable", params: ["duration": 3])
+            pendingDone.signal()
+        }
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { model.aiState.pendingApprovals.count == 1 }),
+              "#397 Ask-Before-Act 产生待审批请求")
+        check(model.aiState.hasActiveCountdown && model.shouldPollAIStateOnTick, "#397 待审批激活周期刷新")
+        clock.advance(by: 1.0)
+        check(countPeriodicRefreshes(2) == 2 && (model.aiState.pendingApprovals.first?.secondsRemaining ?? 30) <= 29.0,
+              "#397 待审批倒计时正常刷新递减")
+        if let reqID = model.aiState.pendingApprovals.first?.id {
+            check(model.decideAIApproval(id: reqID, approve: false), "#397 拒绝待审批请求")
+        }
+        _ = pendingDone.wait(timeout: .now() + 2.0)
+
+        // 2i) 快速切换状态（Sim-Only → Read-Only → Sim-Only → Off）：每步刷新门控精确
+        check(model.applyAIPolicy(.headlessReadOnly) && !model.shouldPollAIStateOnTick && countPeriodicRefreshes(4) == 0,
+              "#397 快速切到 Read-Only 立刻撤销刷新")
+        check(model.applyAIPolicy(simPolicy) && model.shouldPollAIStateOnTick && countPeriodicRefreshes(2) == 2,
+              "#397 快速切回 Sim-Only 立刻恢复刷新")
+        check(model.cutOffAI() && !model.shouldPollAIStateOnTick && countPeriodicRefreshes(4) == 0,
+              "#397 紧急切断回 Off 立刻撤销刷新")
+
+        print("  #397 SwiftUI 周期刷新对照：Off=\(offTicks)/8, Read-Only=\(roTicks)/8, Sim-Only空闲=\(simIdleTicks)/4, 活跃租约=\(leaseTicks)/4, 熔断冷却=\(breakerTicks)/4, 刚降级=\(downgradedTicks)/8, 重新授权=\(reauthTicks)/4")
+    } catch {
+        check(false, "#397 SwiftUI 真实宿主回归异常：\(error)")
+    }
+}
+
+@MainActor
+func aiIssue397IdleCountdownLocalizationTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let dir = makeShortTempDir("msai-397-l10n") else { check(false, "#397 双语夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let hasRealEnglish = ProcessInfo.processInfo.environment["DSCORE_RESOURCE_BUNDLE"] != nil
+    let previous = LanguageManager.shared.mode
+    defer { LanguageManager.shared.setMode(previous) }
+
+    let clock = AIManualClock()
+    let model = makeTestAIModel(dir: dir, clock: clock)
+    model.aiLifecycleMonitorOverrideForTest = true
+    model.manualIP = "127.0.0.1"
+    model.commState = .connected(host: "127.0.0.1")
+    model.robotTrace.hasRobotCode = true
+
+    LanguageManager.shared.setMode(.english)
+    if hasRealEnglish {
+        check(tr("当前无活跃使能租约") == "No active enable lease"
+              && tr("空闲自动撤权倒计时") == "Idle Auto-Revoke Countdown",
+              "#397 双语：真实英文表已加载")
+    }
+    let expectedNoLease = hasRealEnglish ? "No active enable lease" : "当前无活跃使能租约"
+    let expectedIdleTitle = hasRealEnglish ? "Idle Auto-Revoke Countdown" : "空闲自动撤权倒计时"
+    let expectedDowngraded = hasRealEnglish ? "Idle auto-revoke downgraded access" : "长时间无指令已触发空闲自动撤权"
+
+    // Off
+    let offTexts = inspectAIControlViewTexts(model: model, language: .english, scheme: .light, size: CGSize(width: 1040, height: 740))
+    check(offTexts.contains(where: { $0.contains(expectedNoLease) })
+          && !offTexts.contains(where: { $0.contains(expectedIdleTitle) }),
+          "#397 英文最小窗口 Off：显示无活跃租约、不显示空闲倒计时")
+
+    // Default Read-Only
+    check(model.applyAIPolicy(.headlessReadOnly), "#397 双语切到 Read-Only")
+    let roTexts = inspectAIControlViewTexts(model: model, language: .english, scheme: .dark, size: CGSize(width: 1040, height: 740))
+    check(roTexts.contains(where: { $0.contains(expectedNoLease) })
+          && !roTexts.contains(where: { $0.contains(expectedIdleTitle) }),
+          "#397 英文深色最小窗口 Read-Only：显示无活跃租约、不显示空闲倒计时")
+
+    // High-permission Sim-Only idle
+    var simPolicy = AIPolicy.preset(.simOnly)
+    simPolicy.guardrails.idleRevokeSeconds = 2.0
+    check(model.applyAIPolicy(simPolicy), "#397 双语切到 Sim-Only")
+    let simTexts = inspectAIControlViewTexts(model: model, language: .english, scheme: .light, size: CGSize(width: 1040, height: 740))
+    check(simTexts.contains(where: { $0.contains(expectedIdleTitle) })
+          && !simTexts.contains(where: { $0.contains(expectedNoLease) }),
+          "#397 英文 Sim-Only 空闲：显示真实空闲倒计时")
+
+    // Idle-Downgraded
+    clock.advance(by: 2.0)
+    _ = model.runAIPeriodicTick()
+    let dgTexts = inspectAIControlViewTexts(model: model, language: .english, scheme: .dark, size: CGSize(width: 1040, height: 740))
+    check(dgTexts.contains(where: { $0.contains(expectedNoLease) })
+          && dgTexts.contains(where: { $0.contains(expectedDowngraded) })
+          && !dgTexts.contains(where: { $0.contains(expectedIdleTitle) })
+          && !dgTexts.contains(where: { $0 == "0.0 s" }),
+          "#397 英文深色最小窗口已闲置降级：显示降级横幅与无活跃租约，不显示假倒计时或 0.0 s")
 }
 
 // MARK: 9. CLI 安装、卸载、健康检查与 PATH 异常隔离（含 #276 降级语义）

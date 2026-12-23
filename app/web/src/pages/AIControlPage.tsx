@@ -5,6 +5,8 @@ import {
   AI_LEVELS,
   AI_MODES,
   AI_PHASE3_ENABLED_LEVELS,
+  activeBreakerCoolingSecondsRemaining,
+  activeIdleSecondsRemaining,
   aiClient,
   approvalIntegrityMessage,
   auditDecisionLabel,
@@ -22,6 +24,7 @@ import {
   formatNT4Value,
   formatUntrustedEnvelope,
   formatUntrustedJSON,
+  hasActiveCountdownTimers,
   inspectApprovalParams,
   levelDescription,
   levelLabel,
@@ -242,23 +245,20 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
 
   // Local monotonic countdown interpolation (counts strictly down, never extends backend deadlines).
   const [clockNow, setClockNow] = useState(() => Date.now());
+  const elapsedSinceSnapshotSec =
+    !reference && host.lastUpdatedAt !== null ? Math.max(0, (clockNow - host.lastUpdatedAt) / 1000) : 0;
+  const baseIdleRemain = snap ? activeIdleSecondsRemaining(snap.lease) : null;
+  const baseBreakerRemain = snap ? activeBreakerCoolingSecondsRemaining(snap.lease) : null;
   const hasTickingTimers = Boolean(
     !reference &&
-      snap &&
-      (snap.pending.length > 0 ||
-        snap.lease.leaseSecondsRemaining != null ||
-        snap.lease.hardStopSecondsRemaining != null ||
-        snap.lease.idleSecondsRemaining != null ||
-        snap.lease.breakerCoolingSecondsRemaining != null),
+      host.lastUpdatedAt !== null &&
+      hasActiveCountdownTimers(snap, elapsedSinceSnapshotSec),
   );
   useEffect(() => {
     if (!hasTickingTimers) return;
     const id = window.setInterval(() => setClockNow(Date.now()), 200);
     return () => window.clearInterval(id);
   }, [hasTickingTimers]);
-
-  const elapsedSinceSnapshotSec =
-    !reference && host.lastUpdatedAt !== null ? Math.max(0, (clockNow - host.lastUpdatedAt) / 1000) : 0;
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -641,17 +641,17 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
   );
 
   // Interpolated timers (strictly counting down, clamped to >= 0)
-  const leaseRemain = snap?.lease.leaseSecondsRemaining != null
+  const leaseRemain = snap?.lease.activeLease != null && snap.lease.leaseSecondsRemaining != null
     ? Math.max(0, snap.lease.leaseSecondsRemaining - elapsedSinceSnapshotSec)
     : null;
-  const hardStopRemain = snap?.lease.hardStopSecondsRemaining != null
+  const hardStopRemain = snap?.lease.activeLease != null && snap.lease.hardStopSecondsRemaining != null
     ? Math.max(0, snap.lease.hardStopSecondsRemaining - elapsedSinceSnapshotSec)
     : null;
-  const idleRemain = snap?.lease.idleSecondsRemaining != null
-    ? Math.max(0, snap.lease.idleSecondsRemaining - elapsedSinceSnapshotSec)
+  const idleRemain = baseIdleRemain !== null
+    ? Math.max(0, baseIdleRemain - elapsedSinceSnapshotSec)
     : null;
-  const breakerRemain = snap?.lease.breakerCoolingSecondsRemaining != null
-    ? Math.max(0, snap.lease.breakerCoolingSecondsRemaining - elapsedSinceSnapshotSec)
+  const breakerRemain = baseBreakerRemain !== null
+    ? Math.max(0, baseBreakerRemain - elapsedSinceSnapshotSec)
     : null;
 
   const aiEnabling = Boolean(snap && snap.owner !== null && snap.safety.enabled);
@@ -934,7 +934,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
         <div className="panel-divider" />
 
         {/* Lease & countdown progress bars */}
-        {snap && (snap.lease.activeLease || idleRemain !== null || breakerRemain !== null) ? (
+        {snap && (snap.lease.activeLease || idleRemain !== null || (breakerRemain !== null && breakerRemain > 0)) ? (
           <div className="ai-timers" data-testid="ai-lease-timers">
             {snap.lease.activeLease ? (
               <>
@@ -1017,7 +1017,7 @@ export function AIControlPage({ onNavigate, hostOverride, fixtures }: AIControlP
             ) : null}
           </div>
         ) : (
-          <div className="callout secondary with-symbol">
+          <div className="callout secondary with-symbol" data-testid="ai-no-active-lease">
             <Symbol name="timer" size={14} />
             <span>{t("当前无活跃控制租约")}</span>
           </div>

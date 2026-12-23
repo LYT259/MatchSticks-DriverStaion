@@ -203,6 +203,8 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
                 if ai.engaged || snapshot.control.enabled {
                     stopForSafetyLocked(reason: "link lost")
                     shouldNotify = true
+                } else if ai.level != .off {
+                    shouldNotify = true
                 }
             } else if ai.level != .off {
                 shouldNotify = true
@@ -731,14 +733,17 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
 
     func aiRequest(_ server: AIDesktopServer, session: String, method: String, params: AIJSON,
                    waiting: String?) throws -> AIDesktopReply {
-        let reply = try withAIControl { () -> AIDesktopReply in
+        var belongsToActiveServer = false
+        defer {
+            if belongsToActiveServer { scheduleStateChange() }
+        }
+        return try withAIControl { () -> AIDesktopReply in
             guard self.server === server else { throw AIDesktopServer.unavailable }
+            belongsToActiveServer = true
             let effect = try ai.authorize(method, params: params, session: session, waiting: waiting,
                                           context: aiContextLocked())
             return applyEffectLocked(effect)
         }
-        scheduleStateChange()
-        return reply
     }
 
     func aiCanWrite(_ server: AIDesktopServer, write: AIDesktopWrite) -> Bool {

@@ -154,7 +154,7 @@ struct AIControlView: View {
                     )
                 }
 
-                if let cooling = snapshot.breakerCoolingSecondsRemaining, cooling > 0 {
+                if let cooling = snapshot.activeBreakerCoolingSecondsRemaining {
                     inlineNotice(
                         symbol: "flame.fill",
                         color: DSTheme.danger,
@@ -320,7 +320,7 @@ struct AIControlView: View {
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DSTheme.warning.opacity(0.35)))
             } else {
                 HStack(spacing: 16) {
-                    if snapshot.configuredLevel > .readOnly, let idleRem = snapshot.idleSecondsRemaining {
+                    if let idleRem = snapshot.activeIdleSecondsRemaining {
                         let idleTotal = max(snapshot.policy.guardrails.idleRevokeSeconds, 1)
                         countdownMeter(
                             title: tr("空闲自动撤权倒计时"),

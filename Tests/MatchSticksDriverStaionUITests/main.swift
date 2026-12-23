@@ -103,6 +103,7 @@ struct UIStateTests {
         if CommandLine.arguments.contains("--ai-l10n-only") {
             aiIssue348AuditExportTests(check)
             aiIssue403EnableDenialLocalizationTests(check)
+            aiIssue397IdleCountdownLocalizationTests(check)
             finish("AI l10n regression")
         }
 

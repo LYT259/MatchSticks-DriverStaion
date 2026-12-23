@@ -245,6 +245,11 @@ public struct MatchRoomClient: Sendable {
             return abandonPending(.rejected(reason))
         case .roomClosed where !pending.isRejoin:
             return abandonPending(.rejected(.roomNotFound))
+        // #455：重连途中房主关了房。本房间的关房帧就是权威的结束，不必等重连被拒才走；
+        // 与房间里、失联等待中收到它时同样收尾：交一次关房停机，按 closedByHost 结束。
+        // 只认本房间、不低于已采纳版本号的帧（与房间里同一道门禁）；总期限已过的不走这里，上面已经按房间丢失结束了（#317）。
+        case .roomClosed where event.header.roomID == roomID && event.header.revision >= (revision ?? 0):
+            return endRoom(.closedByHost, safety: .roomClosed)
         default:
             return []
         }

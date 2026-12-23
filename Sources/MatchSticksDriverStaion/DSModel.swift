@@ -1032,9 +1032,7 @@ final class DSModel {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if self.enabled || self.practiceActive || self.aiEngaged { self.shortcuts.checkWhileDriving() }
-                if self.aiState.hasActiveCountdown || self.aiHost.isEngaged || self.aiHost.currentLevel != .off {
-                    self.syncStateFromAIHost()
-                }
+                _ = self.runAIPeriodicTick()
                 guard let since = self.enabledSince else { return }
                 self.enabledElapsed = Date().timeIntervalSince(since)
             }
@@ -2606,6 +2604,20 @@ final class DSModel {
         if stopReason != nil {
             refreshAIState()
         }
+    }
+
+    /// 是否需要在 0.25s 周期定时器里拉取 AI 宿主状态（#397）。
+    /// 仅在存在活动倒计时（租约、硬停、有效空闲撤权、熔断冷却、待审批）或活跃控制/待审批时拉取；
+    /// Off、默认 Read-Only 与已闲置降级后不再空转轮询，状态变更由宿主事件推送。
+    var shouldPollAIStateOnTick: Bool {
+        aiState.hasActiveCountdown || aiHost.isEngaged
+    }
+
+    @discardableResult
+    func runAIPeriodicTick() -> Bool {
+        guard shouldPollAIStateOnTick else { return false }
+        syncStateFromAIHost()
+        return true
     }
 
     func syncStateFromAIHost() {
