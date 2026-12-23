@@ -38,9 +38,13 @@ source scripts/ui-test-data-isolation.sh
 # 退出状态保护（#386，scripts/exit-guard.sh）：macOS 自带的 bash 3.2 在 set -e + EXIT trap 下遇到未定义变量这类展开错误时，
 # 是带着 0 进 EXIT trap 的。没跑到脚本末尾却要以 0 退出，一律算失败，不给假绿；清理只在主壳里、由 trap 跑一次
 source scripts/exit-guard.sh
+# 收尾顺序：先结束宿主、删自建的数据目录；再删脚本自己的设置 suite；最后是测试设置 suite 的登记簿
+#（#387）：宿主建的 suite 由宿主自己删，宿主崩溃、被杀、带过滤参数提前 exit 时没删的，脚本按登记簿删，
+# 延迟复核之后删登记簿——还有删不掉的，这一步返回非零，整趟算失败。放在最后：它要等一会儿。
 cleanup_on_exit() {
     matchsticks_ui_test_data_cleanup        # 先结束本脚本拉起的宿主、删本次自建的数据目录
     cleanup_settings_suite
+    matchsticks_ui_test_suites_finish
 }
 matchsticks_exit_guard_install cleanup_on_exit
 # 信号先转成 exit，EXIT trap 才有机会收尾（bash 被信号直接带走时不跑 EXIT trap）。

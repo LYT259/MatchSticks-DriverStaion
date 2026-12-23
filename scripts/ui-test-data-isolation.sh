@@ -16,6 +16,12 @@
 #      替身家里预先放好带哨兵的正式数据目录，matchsticks_ui_test_data_verify 比对前后快照，变了就失败。
 #   3. 收尾。matchsticks_ui_test_data_cleanup 结束本脚本拉起的宿主、删掉本次运行自建的目录。脚本被
 #      kill -9 带走的目录，下一次运行按属主进程还在不在来清扫；别人的目录不碰。
+#   4. 测试设置 suite 的登记簿（#387）。宿主每建一个测试 suite，就把名字追加进本次运行的登记簿
+#      （MATCHSTICKS_DRIVER_STAION_TEST_SUITE_LEDGER，宿主里的 TestSettingsSuite 认这个变量）；脚本自己的
+#      设置 suite 也在里面。脚本收尾时按登记簿删一遍、等一会儿再复核一遍——宿主崩溃、被 kill -9、带着过滤参数
+#      提前 exit，自己都删不了。脚本自己也被 kill -9 时，登记簿留在运行目录的上级，下一次运行的清扫按
+#      「属主进程已经不在」把它连 suite 一起清掉。
+#      只动登记簿里记下的、org.ghfrc.driverstation.test. 开头的名字；历史上留下的、没有登记簿的 plist 不碰。
 #
 # 宿主自己还有一道门禁：没有覆盖值就拒绝启动（Tests/MatchSticksDriverStaionUITests/UITestDataIsolation.swift）。
 # 谁建的目录谁来删，这里不替宿主挑目录，宿主也不自己建。
@@ -40,6 +46,8 @@ MATCHSTICKS_UI_TEST_CHILD_PID=""           # 本脚本拉起的、还在运行�
 MATCHSTICKS_UI_TEST_STAND_IN_SNAPSHOT=""   # 替身正式目录进入隔离时的快照
 MATCHSTICKS_UI_TEST_REAL_HOME="${HOME:-}"  # source 时的家目录：只用来认出「调用者的目录就是正式位置」
 MATCHSTICKS_UI_TEST_PRODUCTION_REASON=""   # matchsticks_ui_test_is_production 判定为正式位置时写下的原因
+MATCHSTICKS_UI_TEST_SUITE_LEDGER=""         # 本次运行的测试设置 suite 登记簿（#387）；空 = 还没进入隔离
+MATCHSTICKS_UI_TEST_SUITE_LEFTOVER=""       # 延迟复核之后仍删不掉的 suite 名，收尾时报出来
 
 matchsticks_ui_test_data_error() {
     echo "test-ui 数据目录隔离：$*" >&2
@@ -57,25 +65,113 @@ matchsticks_ui_test_pid_alive() {
     kill -0 "$1" 2>/dev/null
 }
 
-# 清扫被 kill -9 或断电留下的运行目录：只删本机制建的、属于当前用户、属主进程已经不在的。
-# 活着的会话的目录一律不动；属主 pid 被别的进程复用，只会让遗留目录多留一轮，不会误删。
+# 测试设置 suite 的名字（#387）：进程外清理只认 org.ghfrc.driverstation.test. 开头、后接至少一个字符、
+# 字符限于字母数字下划线点连字符的。正式域 org.ghfrc.driverstation 没有这一段前缀，不会被当成测试 suite。
+matchsticks_ui_test_suite_name_ok() { # $1=suite 名
+    case "$1" in org.ghfrc.driverstation.test.[A-Za-z0-9_.-]*) ;; *) return 1 ;; esac
+    case "$1" in *[!A-Za-z0-9_.-]*) return 1 ;; esac
+    return 0
+}
+
+# 删一个测试 suite：经 cfprefsd 删掉整个域，再删它的 plist 文件。只删文件不行——cfprefsd 内存里还有这个域，
+# 稍后会把它写回来；它自己删完也会留下一个空 plist，所以最后再删一次文件。
+matchsticks_ui_test_suite_delete() { # $1=suite 名
+    matchsticks_ui_test_suite_name_ok "$1" || return 0
+    defaults delete "$1" >/dev/null 2>&1 || true
+    rm -f "$HOME/Library/Preferences/$1.plist" 2>/dev/null || true
+}
+
+# 删掉一份登记簿里列出的全部 suite（不跳过任何名字）。读不了的登记簿不动它。
+matchsticks_ui_test_ledger_delete_all() { # $1=登记簿文件
+    local name
+    [ -f "$1" ] && [ ! -L "$1" ] || return 0
+    while IFS= read -r name || [ -n "$name" ]; do
+        matchsticks_ui_test_suite_delete "$name"
+    done < "$1"
+    return 0
+}
+
+# 清扫被 kill -9 或断电留下的运行目录与登记簿：只删本机制建的、属于当前用户、属主进程已经不在的。
+# 活着的会话的目录与登记簿一律不动；属主 pid 被别的进程复用，只会让遗留的多留一轮，不会误删。
 matchsticks_ui_test_sweep_stale() { # $1=上级目录
-    local root="$1" entry name owner
+    local root="$1" entry name owner suffix
     [ -d "$root" ] || return 0
-    for entry in "$root"/run-*; do
-        [ -d "$entry" ] && [ ! -L "$entry" ] || continue
+    for entry in "$root"/run-* "$root"/suites-*; do
         name="${entry##*/}"
-        owner="${name#run-}"
-        owner="${owner%%-*}"
+        owner=""
         case "$name" in
-            run-[0-9]*-[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]) ;;
+            run-*)
+                [ -d "$entry" ] && [ ! -L "$entry" ] || continue
+                owner="${name#run-}"
+                owner="${owner%%-*}"
+                case "$name" in
+                    run-[0-9]*-[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]) ;;
+                    *) continue ;;
+                esac
+                ;;
+            suites-*)
+                [ -f "$entry" ] && [ ! -L "$entry" ] || continue
+                owner="${name#suites-}"
+                owner="${owner%%-*}"
+                suffix="${name#suites-"$owner"-}"
+                case "$suffix" in ''|*[!A-Za-z0-9]*) continue ;; esac
+                ;;
             *) continue ;;
         esac
         case "$owner" in ''|*[!0-9]*) continue ;; esac
         [ "$(stat -f '%u' "$entry" 2>/dev/null)" = "$(id -u)" ] || continue
         matchsticks_ui_test_pid_alive "$owner" && continue
+        case "$name" in suites-*) matchsticks_ui_test_ledger_delete_all "$entry" ;; esac
         rm -rf -- "$entry" 2>/dev/null || true
     done
+    return 0
+}
+
+# 进入隔离的中途失败：登记簿里还没有任何宿主登记的 suite（只有调用方自己的那一个，调用方会自己删），直接丢掉
+matchsticks_ui_test_abandon_ledger() {
+    if [ -n "$MATCHSTICKS_UI_TEST_SUITE_LEDGER" ]; then
+        rm -f "$MATCHSTICKS_UI_TEST_SUITE_LEDGER" 2>/dev/null || true
+    fi
+    MATCHSTICKS_UI_TEST_SUITE_LEDGER=""
+    return 0
+}
+
+# 延迟复核：先等一会儿，再看登记簿里的 suite 有没有（又）出现在盘上——cfprefsd 可能还有一笔没落完的写，
+# 盖在刚做的删除上（2026-12-23 实测：密集写入后 8 秒才落盘）。又出现的再删一次，还在的记进 MATCHSTICKS_UI_TEST_SUITE_LEFTOVER。
+matchsticks_ui_test_ledger_recheck() { # $1=等待秒数
+    local ledger="$MATCHSTICKS_UI_TEST_SUITE_LEDGER" name waited=0
+    [ -n "$ledger" ] && [ -f "$ledger" ] || return 0
+    while [ "$waited" -lt "$1" ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    while IFS= read -r name || [ -n "$name" ]; do
+        # 不合规的名字一律跳过：正式域的 plist 本来就该在，既不能删，也不能当成「删不掉的 suite」
+        matchsticks_ui_test_suite_name_ok "$name" || continue
+        [ -e "$HOME/Library/Preferences/$name.plist" ] || continue
+        matchsticks_ui_test_suite_delete "$name"
+        [ -e "$HOME/Library/Preferences/$name.plist" ] && MATCHSTICKS_UI_TEST_SUITE_LEFTOVER="$MATCHSTICKS_UI_TEST_SUITE_LEFTOVER $name"
+    done < "$ledger"
+    return 0
+}
+
+# 放在调用方 EXIT trap 的最后一步：删掉登记簿里的 suite，延迟复核，再删登记簿。
+# 复核之后还有删不掉的 → 报出来并返回 1（调用方的退出状态保护会把它算成失败）；登记簿留着，下一次运行再清。
+# 等待秒数由 MATCHSTICKS_UI_TEST_SUITE_RECHECK_SECONDS 给（默认 10，0 = 不等）。
+matchsticks_ui_test_suites_finish() {
+    local recheck="${MATCHSTICKS_UI_TEST_SUITE_RECHECK_SECONDS-10}" count
+    case "$recheck" in ''|*[!0-9]*) recheck=10 ;; esac
+    [ -n "$MATCHSTICKS_UI_TEST_SUITE_LEDGER" ] || return 0
+    matchsticks_ui_test_ledger_delete_all "$MATCHSTICKS_UI_TEST_SUITE_LEDGER"
+    matchsticks_ui_test_ledger_recheck "$recheck"
+    if [ -n "${MATCHSTICKS_UI_TEST_SUITE_LEFTOVER// /}" ]; then
+        matchsticks_ui_test_data_error "测试设置 suite 删不掉（延迟复核 ${recheck}s 之后仍留在偏好目录）：${MATCHSTICKS_UI_TEST_SUITE_LEFTOVER# }"
+        return 1
+    fi
+    count="$(grep -c . "$MATCHSTICKS_UI_TEST_SUITE_LEDGER" 2>/dev/null)" || count=0
+    echo "test-ui 设置 suite：本次登记 ${count} 个（含脚本自己的设置 suite），已全部删除；延迟复核 ${recheck}s 后没有再出现"
+    rm -f "$MATCHSTICKS_UI_TEST_SUITE_LEDGER" 2>/dev/null || true
+    MATCHSTICKS_UI_TEST_SUITE_LEDGER=""
     return 0
 }
 
@@ -215,6 +311,8 @@ matchsticks_ui_test_data_enter() {
     MATCHSTICKS_UI_TEST_OWNS_DATA_DIR=0
     MATCHSTICKS_UI_TEST_CHILD_PID=""
     MATCHSTICKS_UI_TEST_STAND_IN_SNAPSHOT=""
+    MATCHSTICKS_UI_TEST_SUITE_LEDGER=""
+    MATCHSTICKS_UI_TEST_SUITE_LEFTOVER=""
     root="$(matchsticks_ui_test_data_root)"
     if ! mkdir -p -- "$root" 2>/dev/null || [ ! -w "$root" ]; then
         matchsticks_ui_test_data_error "建不出测试运行目录 ${root}（检查 TMPDIR）；不会改用正式数据目录"
@@ -226,9 +324,24 @@ matchsticks_ui_test_data_enter() {
         matchsticks_ui_test_data_error "建不出本次运行的目录（$root/run-$$-…）；不会改用正式数据目录"
         return 1
     fi
+    # 登记簿（#387）：放在运行目录的上级、与运行目录并列，名字 suites-<pid>-<随机>；清扫按 pid 认属主
+    MATCHSTICKS_UI_TEST_SUITE_LEDGER="$(mktemp "$root/suites-$$-XXXXXX" 2>/dev/null)" || MATCHSTICKS_UI_TEST_SUITE_LEDGER=""
+    if [ -z "$MATCHSTICKS_UI_TEST_SUITE_LEDGER" ] || [ ! -f "$MATCHSTICKS_UI_TEST_SUITE_LEDGER" ]; then
+        MATCHSTICKS_UI_TEST_SUITE_LEDGER=""
+        matchsticks_ui_test_data_error "建不出本次运行的测试设置 suite 登记簿（$root/suites-$$-…）"
+        matchsticks_ui_test_remove_run_root "$MATCHSTICKS_UI_TEST_RUN_ROOT"
+        MATCHSTICKS_UI_TEST_RUN_ROOT=""
+        return 1
+    fi
+    export MATCHSTICKS_DRIVER_STAION_TEST_SUITE_LEDGER="$MATCHSTICKS_UI_TEST_SUITE_LEDGER"
+    # 调用方自己的设置 suite（MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE）也记进来：脚本被 kill -9 时靠它清
+    case "${MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE:-}" in
+        org.ghfrc.driverstation.test.*) printf '%s\n' "$MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE" >> "$MATCHSTICKS_UI_TEST_SUITE_LEDGER" ;;
+    esac
     MATCHSTICKS_UI_TEST_FAKE_HOME="$MATCHSTICKS_UI_TEST_RUN_ROOT/home"
     if ! mkdir -p -- "$MATCHSTICKS_UI_TEST_FAKE_HOME" || ! matchsticks_ui_test_seed_stand_in; then
         matchsticks_ui_test_data_error "替身家目录没建起来（${MATCHSTICKS_UI_TEST_FAKE_HOME}）"
+        matchsticks_ui_test_abandon_ledger
         matchsticks_ui_test_remove_run_root "$MATCHSTICKS_UI_TEST_RUN_ROOT"
         MATCHSTICKS_UI_TEST_RUN_ROOT=""
         MATCHSTICKS_UI_TEST_FAKE_HOME=""
@@ -241,6 +354,7 @@ matchsticks_ui_test_data_enter() {
     explicit="${MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT:-}"
     if [ -n "$explicit" ]; then
         if ! explicit="$(matchsticks_ui_test_resolve_explicit "$explicit")"; then
+            matchsticks_ui_test_abandon_ledger
             matchsticks_ui_test_remove_run_root "$MATCHSTICKS_UI_TEST_RUN_ROOT"
             MATCHSTICKS_UI_TEST_RUN_ROOT=""
             MATCHSTICKS_UI_TEST_FAKE_HOME=""

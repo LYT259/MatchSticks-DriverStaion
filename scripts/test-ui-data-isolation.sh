@@ -9,15 +9,19 @@
 #   - TMPDIR 指向一次性目录，运行目录建在那里，清扫也只扫那里；
 #   - 其余环境变量一概不带（env -i），所以「调用者没设覆盖值」是真的没设。
 # 每个场景前后给替身正式数据目录拍摘要，必须一模一样。
+# 十一节起是测试设置 suite 登记簿的回归（#387）：/usr/bin/defaults 换成会留痕的替身，宿主替身多了几个
+# STUB_HOST_BEHAVIOR（见下）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 mkdir -p "$ROOT/.build"
 WORK="$(mktemp -d "$ROOT/.build/ui-data-isolation-tests.XXXXXX")"
+# 调试：UI_DATA_ISOLATION_KEEP=1 时跑完不删夹具目录（默认删）
+[ "${UI_DATA_ISOLATION_KEEP:-0}" = 1 ] && echo "夹具目录（调试保留）：$WORK"
 # 退出状态保护（#386，scripts/exit-guard.sh）：macOS 自带的 bash 3.2 在 set -e + EXIT trap 下遇到未定义变量时是带着 0
 # 进 EXIT trap 的：没跑到末尾就以 0 退出算失败
 source scripts/exit-guard.sh
-matchsticks_exit_guard_install 'rm -rf "$WORK"'
+matchsticks_exit_guard_install '[ "${UI_DATA_ISOLATION_KEEP:-0}" = 1 ] || rm -rf "$WORK"'
 PASS=0
 FAIL=0
 RC=0
@@ -69,11 +73,13 @@ seed_stand_in() { # $1=家目录；照正式数据目录的样子放哨兵
 }
 
 # 与被测脚本里的快照无关的另一套算法：整棵树的清单 + 大小 + 修改时刻 + 类型，再加每个文件的内容哈希，最后压成一个摘要。
+# 范围是替身家目录里的 Library/Application Support 整棵树（四个品牌的正式数据目录都在这下面）。
+# 家目录下的 Library/Preferences 不算：#387 起 defaults 替身会在那里建、删测试 suite 的 plist，本来就该变。
 stand_in_digest() { # $1=家目录
-    local home="$1"
+    local support="$1/Library/Application Support"
     {
-        (cd "$home" && find . -print0 | LC_ALL=C sort -z | xargs -0 stat -f '%N|%z|%Fm|%HT')
-        (cd "$home" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256)
+        (cd "$support" && find . -print0 | LC_ALL=C sort -z | xargs -0 stat -f '%N|%z|%Fm|%HT')
+        (cd "$support" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256)
     } | shasum -a 256 | cut -d' ' -f1
 }
 stand_in_unchanged() { # $1=夹具目录 $2=进入场景前的摘要
@@ -120,6 +126,12 @@ EOF
 #   fail               退出码 7
 #   killed             自己 kill -9
 #   hang               挂住等 stop 文件（信号场景用）；hang-ignore-term 另外不理 TERM
+#   suites             normal 之外，登记两个测试 suite（#387）：plist 写进替身家目录的偏好目录，名字追加进登记簿
+#   suites-killed      suites 之后 kill -9（自己来不及删）
+#   suites-hang        suites 之后挂住等 stop 文件（脚本被信号、被 kill -9 的场景用）
+#   suites-late-write  suites 之后退出；另一个后台进程在脚本收尾、按登记簿删过一遍之后 1 秒，把登记过的 plist 写回来
+#                      （模拟 cfprefsd 没落完的写；只有延迟复核的等待才拦得住）
+#   suites-undeletable suites 之后，把其中一个 plist 换成删不掉的目录（rm -f 删不了目录）
 override="${MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT:-}"
 echo "$PPID" > "$FIXTURE/script.pid"
 echo "$$" > "$FIXTURE/host.pid"
@@ -133,7 +145,42 @@ fi
 echo "HOST|run|$$|$PPID|$override|$HOME|${CFFIXED_USER_HOME:-}|${MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE:-}|$*" >> "$FIXTURE/host.log"
 # 孙进程：隔离环境要一路继承下去
 ( echo "GRANDCHILD|$MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT|$HOME|${CFFIXED_USER_HOME:-}" >> "$FIXTURE/host.log" )
+register_suites() { # #387：照真实宿主的做法，每建一个 suite 就把名字追加进登记簿
+    # 真实的 cfprefsd 不认替身家目录：suite 的 plist 照旧落在脚本那个家目录的 Library/Preferences。替身照此办理。
+    local ledger="${MATCHSTICKS_DRIVER_STAION_TEST_SUITE_LEDGER:-}" name prefs="${STUB_REAL_PREFS:-$HOME/Library/Preferences}"
+    echo "LEDGER|$ledger" >> "$FIXTURE/host.log"
+    mkdir -p "$prefs"
+    for name in org.ghfrc.driverstation.test.stub.AAAA org.ghfrc.driverstation.test.stub.BBBB; do
+        [ -n "$ledger" ] && printf '%s\n' "$name" >> "$ledger"
+        printf '{"matchsticks.probe":"stub"}' > "$prefs/$name.plist" 2>/dev/null
+        echo "SUITE|$name" >> "$FIXTURE/host.log"
+    done
+}
 case "${STUB_HOST_BEHAVIOR:-normal}" in
+    suites) register_suites ;;
+    suites-killed) register_suites; kill -9 $$ ;;
+    suites-hang) register_suites; touch "$FIXTURE/ready"; while [ ! -e "$FIXTURE/stop" ]; do sleep 0.1; done ;;
+    suites-late-write)
+        register_suites
+        # 模拟 cfprefsd 没落完的写：等脚本开始收尾（它先删自己的设置 suite，那一笔记在 defaults.log 里）1 秒后，
+        # 把登记过的 plist 写回来——这时脚本已经按登记簿删过一遍，正处在延迟复核的等待里。最多等 60 秒
+        (
+            waited=0
+            while ! grep -q '^defaults delete org\.ghfrc\.driverstation\.test\.ui\.' "$FIXTURE/defaults.log" 2>/dev/null; do
+                [ "$waited" -lt 600 ] || exit 0
+                sleep 0.1
+                waited=$((waited + 1))
+            done
+            sleep 1
+            printf '{}' > "${STUB_REAL_PREFS:-$HOME/Library/Preferences}/org.ghfrc.driverstation.test.stub.AAAA.plist"
+            echo "late-write $$" >> "$FIXTURE/late-write.log"
+        ) &
+        ;;
+    suites-undeletable)
+        register_suites
+        rm -f "${STUB_REAL_PREFS:-$HOME/Library/Preferences}/org.ghfrc.driverstation.test.stub.AAAA.plist"
+        mkdir "${STUB_REAL_PREFS:-$HOME/Library/Preferences}/org.ghfrc.driverstation.test.stub.AAAA.plist"
+        ;;
     normal|noguard)
         [ -n "$override" ] && mkdir -p "$override/MatchSticksDriverStaion/Outbox" \
             && echo '{"items":[],"uploadedCount":0}' > "$override/MatchSticksDriverStaion/Outbox/queue.json" ;;
@@ -146,6 +193,16 @@ case "${STUB_HOST_BEHAVIOR:-normal}" in
     hang) touch "$FIXTURE/ready"; while [ ! -e "$FIXTURE/stop" ]; do sleep 0.1; done ;;
     hang-ignore-term) touch "$FIXTURE/ready"; trap '' TERM; while [ ! -e "$FIXTURE/stop" ]; do sleep 0.1; done ;;
 esac
+EOF
+    cat > "$dir/bin/defaults" <<'EOF'
+#!/bin/bash
+# defaults 替身（#387）：只认 delete。真的 defaults delete 之后 cfprefsd 会留下一个空 plist，这里照做，并把调用记下来。
+echo "defaults $*" >> "$FIXTURE/defaults.log"
+if [ "$1" = "delete" ] && [ -n "${2:-}" ]; then
+    mkdir -p "$HOME/Library/Preferences"
+    printf '{}' > "$HOME/Library/Preferences/$2.plist"
+fi
+exit 0
 EOF
     chmod +x "$dir/bin/"* "$dir/stub-host.sh"
     seed_stand_in "$dir/home"
@@ -162,7 +219,9 @@ run_ui() {
     (
         cd "$dir"
         env -i PATH="$dir/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$dir/home" TMPDIR="$dir/tmp" \
-            FIXTURE="$dir" STUB_HOST_BEHAVIOR="${STUB_HOST_BEHAVIOR:-normal}" ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"} \
+            FIXTURE="$dir" STUB_HOST_BEHAVIOR="${STUB_HOST_BEHAVIOR:-normal}" \
+            MATCHSTICKS_UI_TEST_SUITE_RECHECK_SECONDS="${MATCHSTICKS_UI_TEST_SUITE_RECHECK_SECONDS:-0}" \
+            STUB_REAL_PREFS="$dir/home/Library/Preferences" ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"} \
             bash scripts/test-ui.sh "$@" > "$dir/stdout" 2> "$dir/stderr"
     ) 2>/dev/null || RC=$?
     return 0
@@ -473,6 +532,124 @@ run_ui "$case_dir"
 check "注入一个未定义变量后脚本以非零退出（不是 0）" differs "$RC" 0
 check "说明里写明没有跑到末尾" grep_q "没有跑到末尾" "$case_dir/stderr"
 check "替身正式数据目录一个字节没变" stand_in_unchanged "$case_dir" "$digest_before"
+
+echo "== 十一、测试设置 suite 的登记簿（#387）：宿主没删的由脚本删，延迟复核，只动登记簿里的 =="
+stub_a="org.ghfrc.driverstation.test.stub.AAAA"
+stub_b="org.ghfrc.driverstation.test.stub.BBBB"
+stub_prefs() { printf '%s/home/Library/Preferences' "$1"; }   # $1=夹具目录
+stub_plist() { printf '%s/%s.plist' "$(stub_prefs "$1")" "$2"; }   # $1=夹具目录 $2=suite 名
+defaults_deletes() { awk '$1 == "defaults" && $2 == "delete" { print $3 }' "$1/defaults.log" 2>/dev/null || true; }   # $1=夹具目录
+# 宿主替身每趟都会登记同样两个 suite，正式趟有四趟，所以只断言「删过」，不断言次数
+defaults_deleted() { [ "$(defaults_deletes "$1" | grep -cx -- "$2")" -ge 1 ]; }   # $1=夹具目录 $2=suite 名
+both_stub_suites_deleted() { defaults_deleted "$1" "$stub_a" && defaults_deleted "$1" "$stub_b"; }
+defaults_never_deleted() { [ "$(defaults_deletes "$1" | grep -cx -- "$2")" -eq 0 ]; }
+ledgers_in() { ls "$1"/suites-* 2>/dev/null || true; }   # $1=运行目录的上级
+host_ledger() { awk -F'|' '$1 == "LEDGER" { print $2 }' "$1/host.log" 2>/dev/null | sort -u; }   # $1=夹具目录
+# 放一个没有登记簿的「历史残留」与一个不属于本机制的域，整节都不许被碰
+plant_untouchables() { # $1=夹具目录
+    mkdir -p "$(stub_prefs "$1")"
+    printf '{"old":1}' > "$(stub_plist "$1" org.ghfrc.driverstation.test.legacy.Old000)"
+    printf '{"formal":1}' > "$(stub_plist "$1" org.ghfrc.driverstation)"
+}
+untouchables_intact() { # $1=夹具目录
+    [ "$(cat "$(stub_plist "$1" org.ghfrc.driverstation.test.legacy.Old000)" 2>/dev/null)" = '{"old":1}' ] &&
+    [ "$(cat "$(stub_plist "$1" org.ghfrc.driverstation)" 2>/dev/null)" = '{"formal":1}' ]
+}
+
+case_dir="$(make_fixture suites-normal)"
+plant_untouchables "$case_dir"
+STUB_HOST_BEHAVIOR=suites run_ui "$case_dir"
+check "宿主登记了 suite：脚本以 0 退出" rc_is 0
+[ "$RC" -eq 0 ] || echo "    stderr：$(tail_of "$case_dir/stderr")"
+check "宿主拿到了登记簿的路径" count_is "$(host_ledger "$case_dir" | count_lines)" 1
+case "$(host_ledger "$case_dir")" in
+    */matchsticks-driver-staion-ui-tests/suites-[0-9]*-[A-Za-z0-9]*) ok "登记簿在运行目录的上级，按 suites-<pid> 命名" ;;
+    *) bad "登记簿的位置或命名不对（$(host_ledger "$case_dir")）" ;;
+esac
+check "宿主登记的 suite 被经 cfprefsd 删掉（defaults delete 有记录）" both_stub_suites_deleted "$case_dir"
+check "宿主登记的 suite 的 plist 已不在" bash -c '[ ! -e "$1" ] && [ ! -e "$2" ]' _ "$(stub_plist "$case_dir" "$stub_a")" "$(stub_plist "$case_dir" "$stub_b")"
+check "脚本自己的设置 suite 也被删" grep_q '^defaults delete org\.ghfrc\.driverstation\.test\.ui\.' "$case_dir/defaults.log"
+check "收尾后登记簿已删" count_is "$(ledgers_in "$case_dir/tmp/matchsticks-driver-staion-ui-tests" | count_lines)" 0
+check "没有登记簿的历史残留不碰，正式域不碰" untouchables_intact "$case_dir"
+
+case_dir="$(make_fixture suites-host-killed)"
+plant_untouchables "$case_dir"
+STUB_HOST_BEHAVIOR=suites-killed run_ui "$case_dir"
+check "宿主登记 suite 后被 kill -9：脚本以 137 退出" rc_is 137
+check "被杀的宿主来不及删的 suite 由脚本删掉（defaults delete 有记录）" both_stub_suites_deleted "$case_dir"
+check "被杀的宿主登记的 suite 的 plist 已不在" bash -c '[ ! -e "$1" ] && [ ! -e "$2" ]' _ "$(stub_plist "$case_dir" "$stub_a")" "$(stub_plist "$case_dir" "$stub_b")"
+check "收尾后登记簿已删" count_is "$(ledgers_in "$case_dir/tmp/matchsticks-driver-staion-ui-tests" | count_lines)" 0
+check "被杀的宿主：历史残留与正式域不碰" untouchables_intact "$case_dir"
+
+case_dir="$(make_fixture suites-script-killed)"
+plant_untouchables "$case_dir"
+STUB_HOST_BEHAVIOR=suites-hang run_ui_signalled "$case_dir" KILL
+check "脚本被 kill -9：退出码 137" rc_is 137
+dead_ledger="$(ledgers_in "$case_dir/tmp/matchsticks-driver-staion-ui-tests" | head -n 1)"
+check "脚本被 kill -9：登记簿留了下来（它记着的 suite 还没人删）" exists "$(stub_plist "$case_dir" "$stub_a")"
+check "脚本被 kill -9：登记簿文件还在" exists "$dead_ledger"
+STUB_HOST_BEHAVIOR=normal run_ui "$case_dir"
+touch "$case_dir/stop"
+check "下一次运行把死属主登记簿里的 suite 清掉" missing "$(stub_plist "$case_dir" "$stub_a")"
+check "下一次运行把死属主的登记簿文件清掉" missing "$dead_ledger"
+check "脚本被 kill -9 之后：历史残留与正式域不碰" untouchables_intact "$case_dir"
+
+case_dir="$(make_fixture suites-script-term)"
+plant_untouchables "$case_dir"
+STUB_HOST_BEHAVIOR=suites-hang run_ui_signalled "$case_dir" TERM
+check "脚本收到 TERM：以 143 退出" rc_is 143
+touch "$case_dir/stop"
+check "脚本收到 TERM：宿主登记的 suite 被删干净" bash -c '[ ! -e "$1" ] && [ ! -e "$2" ]' _ "$(stub_plist "$case_dir" "$stub_a")" "$(stub_plist "$case_dir" "$stub_b")"
+check "脚本收到 TERM：登记簿已删" count_is "$(ledgers_in "$case_dir/tmp/matchsticks-driver-staion-ui-tests" | count_lines)" 0
+
+# 活着的属主（这里放的是回归脚本自己的 pid）的登记簿与里面的 suite 一律不动
+case_dir="$(make_fixture suites-live-owner)"
+plant_untouchables "$case_dir"
+live_root="$case_dir/tmp/matchsticks-driver-staion-ui-tests"
+mkdir -p "$live_root" "$(stub_prefs "$case_dir")"
+printf '%s\n' "org.ghfrc.driverstation.test.someone.else" > "$live_root/suites-$$-Live00"
+printf '{"theirs":1}' > "$(stub_plist "$case_dir" org.ghfrc.driverstation.test.someone.else)"
+run_ui "$case_dir"
+check "属主还活着的登记簿不动" exists "$live_root/suites-$$-Live00"
+check "属主还活着的登记簿里的 suite 不动" exists "$(stub_plist "$case_dir" org.ghfrc.driverstation.test.someone.else)"
+check "属主还活着的场景：脚本照样以 0 退出" rc_is 0
+
+# 死属主的登记簿里混进不合规的名字：只有测试 suite 被删，正式域与别的域不碰
+case_dir="$(make_fixture suites-poisoned-ledger)"
+plant_untouchables "$case_dir"
+poison_root="$case_dir/tmp/matchsticks-driver-staion-ui-tests"
+mkdir -p "$poison_root" "$(stub_prefs "$case_dir")"
+sleep 0 & dead_owner=$!; wait "$dead_owner"
+printf '%s\n' "org.ghfrc.driverstation.test.poison.Me" "org.ghfrc.driverstation" "org.ghfrc.driverstation.decoy" \
+    "org.ghfrc.driverstation.test/../escape" > "$poison_root/suites-$dead_owner-Pois00"
+printf '{"poison":1}' > "$(stub_plist "$case_dir" org.ghfrc.driverstation.test.poison.Me)"
+printf '{"decoy":1}' > "$(stub_plist "$case_dir" org.ghfrc.driverstation.decoy)"
+run_ui "$case_dir"
+check "被污染的死属主登记簿被清掉" missing "$poison_root/suites-$dead_owner-Pois00"
+check "里面列的测试 suite 被删" missing "$(stub_plist "$case_dir" org.ghfrc.driverstation.test.poison.Me)"
+check "里面混进的正式域名没有触发删除" defaults_never_deleted "$case_dir" "org.ghfrc.driverstation"
+check "里面混进的别的域没有触发删除" defaults_never_deleted "$case_dir" "org.ghfrc.driverstation.decoy"
+check "正式域与别的域的 plist 都还在" bash -c '[ "$(cat "$1")" = "{\"formal\":1}" ] && [ "$(cat "$2")" = "{\"decoy\":1}" ]' _ \
+      "$(stub_plist "$case_dir" org.ghfrc.driverstation)" "$(stub_plist "$case_dir" org.ghfrc.driverstation.decoy)"
+
+case_dir="$(make_fixture suites-late-write)"
+plant_untouchables "$case_dir"
+EXTRA_ENV=("MATCHSTICKS_UI_TEST_SUITE_RECHECK_SECONDS=4")
+STUB_HOST_BEHAVIOR=suites-late-write run_ui "$case_dir"
+EXTRA_ENV=()
+check "宿主退出后 plist 又被写回：脚本以 0 退出（延迟复核再删一次就干净）" rc_is 0
+[ "$RC" -eq 0 ] || echo "    stderr：$(tail_of "$case_dir/stderr")"
+check "写回确实发生在收尾的等待里（没有这一条，下面两条就是空过的）" exists "$case_dir/late-write.log"
+check "延迟复核把写回来的 plist 删掉了" missing "$(stub_plist "$case_dir" "$stub_a")"
+check "写回的场景：登记簿已删" count_is "$(ledgers_in "$case_dir/tmp/matchsticks-driver-staion-ui-tests" | count_lines)" 0
+
+case_dir="$(make_fixture suites-undeletable)"
+plant_untouchables "$case_dir"
+STUB_HOST_BEHAVIOR=suites-undeletable run_ui "$case_dir"
+check "有 suite 删不掉：脚本以非零退出" differs "$RC" 0
+check "说明里指出哪个 suite 删不掉" grep_q "测试设置 suite 删不掉" "$case_dir/stderr"
+check "说明里带着那个 suite 的名字" grep_q "$stub_a" "$case_dir/stderr"
+check "删不掉时登记簿留着，下一次运行再清" count_is "$(ledgers_in "$case_dir/tmp/matchsticks-driver-staion-ui-tests" | count_lines)" 1
 
 echo
 if [ "$FAIL" -eq 0 ]; then

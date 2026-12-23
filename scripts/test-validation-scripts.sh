@@ -479,6 +479,47 @@ assert_contains "test-ui 跑完后核对替身里的正式数据目录" scripts/
 assert_contains "test-ui 的收尾经退出状态保护装上（#386）" scripts/test-ui.sh \
     'matchsticks_exit_guard_install cleanup_on_exit'
 
+echo "== 原生 UI 测试入口：测试设置 suite 的登记与清理（#387；行为回归在 scripts/test-ui-data-isolation.sh 十一节与 TestSettingsSuiteTests）=="
+# 宿主：每建一个 suite 就登记；过滤入口与整轮运行只从 finish() 出去，exit 前先删光。直接 exit 的只剩门禁 2 处、
+# 信号收尾 1 处、--ai-snapshots 2 处（它自己的两条路径都删）、--ui-reference 1 处（自己 deleteAll）、finish 自己 1 处
+if [ "$(grep -c '\bexit(' Tests/MatchSticksDriverStaionUITests/main.swift)" = 7 ]; then
+    ok "main.swift 里直接 exit( 的只剩 7 处，过滤入口都经 finish() 删 suite 再退出"
+else
+    bad "main.swift 里 exit( 有 $(grep -c '\bexit(' Tests/MatchSticksDriverStaionUITests/main.swift) 处（期望 7）：新增的入口要走 finish()"
+fi
+assert_contains "finish() 先删掉全部登记的 suite，删不掉算失败" Tests/MatchSticksDriverStaionUITests/main.swift \
+    'failures += TestSettingsSuite.deleteAll().map { "测试设置未释放：\($0)" }'
+assert_contains "宿主装了可处理信号的收尾" Tests/MatchSticksDriverStaionUITests/main.swift \
+    'TestSettingsSuite.installSignalCleanup { number in'
+assert_contains "UiReferenceSnapshots 的 suite 经 TestSettingsSuite 登记" Tests/MatchSticksDriverStaionUITests/UiReferenceSnapshots.swift \
+    'TestSettingsSuite.make("org.ghfrc.driverstation.test.uireference")'
+assert_absent "UiReferenceSnapshots 不再用裸 UserDefaults 建 suite" Tests/MatchSticksDriverStaionUITests/UiReferenceSnapshots.swift \
+    'UserDefaults(suiteName:'
+if cmp -s Tests/MatchSticksDriverStaionUITests/TestSettingsSuite.swift Tests/DSCoreTests/TestSettingsSuite.swift; then
+    ok "两份 TestSettingsSuite.swift 内容一致（DSCoreTests 与 UI 测试各一份，修改时同步）"
+else
+    bad "两份 TestSettingsSuite.swift 不一致：Tests/DSCoreTests/TestSettingsSuite.swift 要与 UI 测试的那份逐字节相同"
+fi
+assert_contains "登记簿只记测试前缀的名字，正式域不算" Tests/MatchSticksDriverStaionUITests/TestSettingsSuite.swift \
+    'guard name.hasPrefix(prefix) else { return false }'
+assert_contains "清扫只动属主进程已经不在的登记簿" Tests/MatchSticksDriverStaionUITests/TestSettingsSuite.swift \
+    'guard let owner = ledgerOwner(entry), owner != getpid(), !processIsAlive(owner) else { continue }'
+# 脚本：登记簿、收尾时按登记簿删并延迟复核；删 suite 与复核都先过名字校验
+assert_contains "进入隔离时把登记簿路径交给宿主" scripts/ui-test-data-isolation.sh \
+    'export MATCHSTICKS_DRIVER_STAION_TEST_SUITE_LEDGER="$MATCHSTICKS_UI_TEST_SUITE_LEDGER"'
+assert_contains "收尾时按登记簿删 suite（宿主崩溃、被杀、提前 exit 时它自己删不了的那些）" scripts/ui-test-data-isolation.sh \
+    'matchsticks_ui_test_ledger_delete_all "$MATCHSTICKS_UI_TEST_SUITE_LEDGER"'
+assert_contains "test-ui 的收尾最后做登记簿的延迟复核" scripts/test-ui.sh \
+    'matchsticks_ui_test_suites_finish'
+assert_contains "脚本删 suite 先过名字校验" scripts/ui-test-data-isolation.sh \
+    'matchsticks_ui_test_suite_name_ok "$1" || return 0'
+assert_contains "延迟复核的循环也过名字校验" scripts/ui-test-data-isolation.sh \
+    'matchsticks_ui_test_suite_name_ok "$name" || continue'
+assert_contains "延迟复核之后还删不掉就报出来并返回非零" scripts/ui-test-data-isolation.sh \
+    '测试设置 suite 删不掉（延迟复核'
+assert_contains "脚本自己的设置 suite 也记进登记簿" scripts/ui-test-data-isolation.sh \
+    '"$MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE" >> "$MATCHSTICKS_UI_TEST_SUITE_LEDGER"'
+
 echo "== 退出状态保护（#386；行为回归在 scripts/test-exit-guard.sh）=="
 # macOS 自带的 bash 3.2 在 set -e 加 EXIT trap 时，未定义变量这类展开错误会让脚本以 0 结束，或者被管道 / 后台子壳吞掉。
 # 设了 EXIT trap 的脚本一律经 scripts/exit-guard.sh 装 trap（经管道执行的 install.sh 内联同样的判断）；

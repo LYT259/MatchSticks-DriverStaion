@@ -30,6 +30,20 @@ struct UIStateTests {
             print("UIStateTests: \(UITestDataIsolation.refusal)（\(defect)）；请经 scripts/test-ui.sh 运行，或把 \(AppSupportDirectory.overrideEnvironmentKey) 设为一个临时目录")
             exit(2)
         }
+        // 可处理信号的收尾（#387）：HUP / INT / QUIT / TERM 到达时，在专门的队列上删掉本次登记的全部测试设置 suite，
+        // 再按「被信号带走」的退出码（128 + 信号号）退出。崩溃与 kill -9 这里接不到，由登记簿在进程外删
+        //（TestSettingsSuite.swift）。
+        TestSettingsSuite.installSignalCleanup { number in
+            let notClean = TestSettingsSuite.deleteAll()
+            print("UIStateTests: 收到信号 \(number)，退出前删除本次登记的测试设置 suite" +
+                  (notClean.isEmpty ? "" : "；没清干净：\(notClean.joined(separator: ", "))"))
+            exit(128 + number)
+        }
+        // #387 生命周期回归的子进程入口（TestSettingsSuiteTests.swift）：登记几个 suite 后挂住等父进程发信号，
+        // 由父进程验证被信号打断、被强杀之后的清理
+        if CommandLine.arguments.contains("--suite-lifecycle-child") {
+            suiteLifecycleChild()
+        }
         if CommandLine.arguments.contains("--ai-snapshots") {
             let args = CommandLine.arguments
             guard args.count == 3, args[1] == "--ai-snapshots", !args[2].hasPrefix("--"),
@@ -51,49 +65,45 @@ struct UIStateTests {
             if !condition() { failures.append(name) }
         }
 
-        if CommandLine.arguments.contains("--robot-telemetry-only") {
-            robotTelemetryTests(check)
-            print("机器人遥测：\(checks) 项，\(failures.count) 项失败")
+        // 过滤入口与整轮运行的唯一出口（#387）：先删掉本次登记的全部测试设置 suite（删不掉的算失败），再打印结果、
+        // 按结果退出。以前各入口直接 exit，只有 --ai-only / --ai-l10n-only 记得删，其余入口建的 suite 全留在偏好目录里。
+        func finish(_ title: String, chineseStyle: Bool = false) -> Never {
+            failures += TestSettingsSuite.deleteAll().map { "测试设置未释放：\($0)" }
+            if chineseStyle { print("\(title)：\(checks) 项，\(failures.count) 项失败") }
+            else { print("\(title): \(checks) checks, \(failures.count) failures") }
             for failure in failures { print("FAIL: \(failure)") }
             exit(failures.isEmpty ? 0 : 1)
+        }
+
+        if CommandLine.arguments.contains("--robot-telemetry-only") {
+            robotTelemetryTests(check)
+            finish("机器人遥测", chineseStyle: true)
         }
 
         if CommandLine.arguments.contains("--safety-shortcuts-only") {
             globalSafetyShortcutTests(check)
-            print("Global safety shortcuts: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("Global safety shortcuts")
         }
 
         if CommandLine.arguments.contains("--sim-stop-gate-only") {
             autoSimStopGateTests(check)
-            print("AUTO_SIM stop gate: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("AUTO_SIM stop gate")
         }
 
         if CommandLine.arguments.contains("--safety-acceptance-polish-only") {
             safetyAcceptancePolishTests(check)
-            print("Safety acceptance polish: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("Safety acceptance polish")
         }
 
         if CommandLine.arguments.contains("--ai-only") {
             aiControlPhase3Tests(check)
-            failures += TestSettingsSuite.deleteAll().map { "测试设置未释放：\($0)" }
-            print("AI Phase 3 desktop control: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("AI Phase 3 desktop control")
         }
 
         if CommandLine.arguments.contains("--ai-l10n-only") {
             aiIssue348AuditExportTests(check)
             aiIssue403EnableDenialLocalizationTests(check)
-            failures += TestSettingsSuite.deleteAll().map { "测试设置未释放：\($0)" }
-            print("AI l10n regression: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("AI l10n regression")
         }
 
         if CommandLine.arguments.contains("--safety-only") {
@@ -103,39 +113,33 @@ struct UIStateTests {
             practiceCountdownSpeechTests(check)
             sessionRecordingTests(check)
             joystickCardInteractionTests(check)
-            print("MatchSticks Driver Station safety state: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("MatchSticks Driver Station safety state")
         }
 
         if let index = CommandLine.arguments.firstIndex(of: "--ui-reference"), index + 1 < CommandLine.arguments.count {
             let directory = URL(fileURLWithPath: CommandLine.arguments[index + 1])
             let result = UiReferenceSnapshots.render(into: directory)
-            print("UI reference snapshots: \(result.written) written, \(result.failed.count) failed → \(directory.path)")
-            for failure in result.failed { print("FAIL: \(failure)") }
-            exit(result.failed.isEmpty ? 0 : 1)
+            var failed = result.failed
+            failed += TestSettingsSuite.deleteAll().map { "测试设置未释放：\($0)" }
+            print("UI reference snapshots: \(result.written) written, \(failed.count) failed → \(directory.path)")
+            for failure in failed { print("FAIL: \(failure)") }
+            exit(failed.isEmpty ? 0 : 1)
         }
         if CommandLine.arguments.contains("--brand-only") {
             driverStationBrandTests(check)
-            print("MatchSticks Driver Station brand state: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("MatchSticks Driver Station brand state")
         }
 
         if CommandLine.arguments.contains("--mac-only") {
             macHardwareMonitoringTests(check)
             macHardwareInterfaceTests(check)
-            print("MatchSticks Driver Station Mac hardware state: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("MatchSticks Driver Station Mac hardware state")
         }
 
         if CommandLine.arguments.contains("--permission-only") {
             permissionRuntimeMonitorTests(check)
             firewallVerificationProbeTests(check)
-            print("MatchSticks Driver Station permission state: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("MatchSticks Driver Station permission state")
         }
 
         if CommandLine.arguments.contains("--gamepad-geometry-only") {
@@ -145,9 +149,7 @@ struct UIStateTests {
             flightStickSceneTests(check, renderFrames: false)
             gamepadTriggerRangeTests(check)
             gamepadKeyFeedbackTests(check)
-            print("MatchSticks Driver Station controller geometry and controls: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("MatchSticks Driver Station controller geometry and controls")
         }
 
         if CommandLine.arguments.contains("--gamepad-only") {
@@ -161,53 +163,39 @@ struct UIStateTests {
             gamepadSkinPickerCardRefreshTests(check)
             gamepadKeyFeedbackTests(check)
             artworkIntegrityTests(check)
-            print("MatchSticks Driver Station gamepad state: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("MatchSticks Driver Station gamepad state")
         }
 
         // 用原生 SwiftUI 渲染器核对按键，可在无显示器的 Mac 上运行。
         if CommandLine.arguments.contains("--key-feedback-only") {
             gamepadKeyFeedbackTests(check)
-            print("MatchSticks Driver Station key feedback state: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("MatchSticks Driver Station key feedback state")
         }
 
         if CommandLine.arguments.contains("--first-ds-only") {
             firstDriverStationTests(check)
-            print("MatchSticks Driver Station FIRST DS replica state: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("MatchSticks Driver Station FIRST DS replica state")
         }
 
         if CommandLine.arguments.contains("--joystick-identity-only") {
             joystickDeviceIdentityTests(check)
             f310XInputLifecycleTests(check)
-            print("MatchSticks Driver Station joystick identity: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("MatchSticks Driver Station joystick identity")
         }
 
         if CommandLine.arguments.contains("--practice-only") {
             practiceProgressTests(check)
-            print("MatchSticks Driver Station practice state: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("MatchSticks Driver Station practice state")
         }
 
         if CommandLine.arguments.contains("--mini-only") {
             miniDriverStationTests(check)
-            print("MatchSticks Driver Station Mini state: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("MatchSticks Driver Station Mini state")
         }
 
         if CommandLine.arguments.contains("--room-only") {
             practiceRoomTests(check)
-            print("MatchSticks Driver Station practice room state: \(checks) checks, \(failures.count) failures")
-            for failure in failures { print("FAIL: \(failure)") }
-            exit(failures.isEmpty ? 0 : 1)
+            finish("MatchSticks Driver Station practice room state")
         }
 
         // 数据目录门禁的判定规则，以及本进程确实带着可用的覆盖值启动（#338）。放在最前面：此时环境还没被后面的
@@ -2283,9 +2271,7 @@ struct UIStateTests {
         let leftoverSuites = TestSettingsSuite.deleteAll()
         check(leftoverSuites.isEmpty,
               "the test run leaves no settings suite plist behind (left: \(leftoverSuites.prefix(3).joined(separator: ", ")))")
-        print("MatchSticks Driver Station UI state: \(checks) checks, \(failures.count) failures")
-        for failure in failures { print("FAIL: \(failure)") }
-        exit(failures.isEmpty ? 0 : 1)
+        finish("MatchSticks Driver Station UI state")
     }
 }
 
