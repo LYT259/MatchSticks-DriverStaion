@@ -176,6 +176,8 @@ func gamepadSkinPickerInteractionTests(_ check: (@autoclosure () -> Bool, String
     let fieldRect = clearField.convert(clearField.bounds, to: content)
     let clearPoint = CGPoint(x: fieldRect.maxX + 16, y: fieldRect.midY)
     click(content.convert(clearPoint, to: nil), in: emptyPopover)
+    // 清空会恢复完整列表并停留在当前选中项；按 Home 回到首项，再核对通用项确实重新出现。
+    key(115, "\u{F729}", in: emptyPopover)
     check(clearField.stringValue.isEmpty && textLabels(in: emptyPopover).contains(GamepadSkin.generic.displayName),
           "清空按钮恢复完整手柄列表")
     check(clearField.currentEditor() != nil, "清空后仍可继续在搜索框输入")

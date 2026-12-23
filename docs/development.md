@@ -15,6 +15,8 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer  # 完整 Xcode�
 swift build
 scripts/test-core.sh    # 完整 DSCoreTests（协议金样本/容错 + 安全门禁/时序机/录制回放/迁移/双语/WebUI/SocketCompat/联机房间；0 failures）
 scripts/test-ui.sh      # UI 状态干测试（状态文案/安全门禁/急停锁存与复位快照/连接草稿/设置隔离与地址警告/状态日志/更新流状态机与安全门联动语义；不起 socket 与 HID；含遥测双语专项；0 failures）
+scripts/test-ui.sh --real-resources --language english # 同一源码的真实英文资源 + 英文全量；改语言相关测试或产品文案后必跑
+scripts/test-ui.sh --real-resources --language chinese # 同一资源包的中文全量对照
                         #   设置域、数据目录、家目录都自动隔离，不读写正式数据目录；要自己指定数据目录就设 MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT（退出时不删）
                         #   测试设置 suite 每建一个就登记（#387）：宿主崩溃、被杀、带过滤参数提前退出时由脚本按登记簿删，收尾时延迟复核；只动登记簿里的名字
 scripts/test-ui-data-isolation.sh  # 上面这条隔离的回归（桩宿主，不编译）：没设/显式/连续/并行/建不出目录/异常退出；测试设置 suite 的登记簿

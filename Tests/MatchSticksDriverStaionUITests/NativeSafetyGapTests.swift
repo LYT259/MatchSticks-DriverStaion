@@ -180,8 +180,8 @@ func nativeSafetyGapRemoteEstopTests(_ check: @MainActor (@autoclosure () -> Boo
           "远端急停：中止 Practice 与计时器")
     check(model.latestPublishedMatchTime == nil, "远端急停：快照里不再带练习用时")
     check(model.remoteEstopReported && model.robotStatus.estop, "远端急停：robotStatus.estop 当帧发布，门禁零延迟生效")
-    check(model.dsEvents.last?.text.contains(tr("机器人回传 E-Stop")) == true, "远端急停：日志明确记录")
-    check(!model.canEnable && model.enableExplanation == tr("机器人仍报告急停；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。"),
+    check(model.dsEvents.last?.text.hasSuffix(tx("机器人回传 E-Stop：已当帧失能并中止练习，机器人解除急停前使能保持锁定。")) == true, "远端急停：日志明确记录")
+    check(!model.canEnable && model.enableExplanation == tx("机器人仍报告急停；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。"),
           "远端急停：使能保持锁定并说明原因")
     model.setEnabled(true)
     check(!model.enabled, "远端急停：直接使能被拒绝")
@@ -388,10 +388,10 @@ func nativeSafetyGapFirstEstopTests(_ check: @MainActor (@autoclosure () -> Bool
     // 日志行带时间戳前缀，所以按后缀比。
     let matchLogged = model.dsEvents.count > before ? model.dsEvents[before...].map(\.text).joined(separator: " | ") : ""
     check(!model.practiceActive && !model.practiceTimerScheduledForTest && model.dsEvents.count == before + 1
-              && model.dsEvents.last?.text.hasSuffix(tr("拒绝开始练习：%@", tr("先在「连接」页配置机器人。"))) == true,
+              && model.dsEvents.last?.text.hasSuffix(tx("拒绝开始练习：%@", tx("先在「连接」页配置机器人。"))) == true,
           "FIRST：未连接时点 Match 不进入 Practice，并记下拒绝原因（路径 \(matchPath)：\(matchLogged)）")
     let matchHelp = matchButton.flatMap { axAttribute($0, "accessibilityHelp") as? String }
-    check(matchHelp == tr("先在「连接」页配置机器人。"), "FIRST：Match 格的提示就是拒绝原因（\(matchHelp ?? "nil")）")
+    check(matchHelp == tx("先在「连接」页配置机器人。"), "FIRST：Match 格的提示就是拒绝原因（\(matchHelp ?? "nil")）")
     model.aStop()
 }
 
@@ -416,26 +416,26 @@ func nativeSafetyGapPracticeGateTests(_ check: @MainActor (@autoclosure () -> Bo
         check(!model.practiceActive && !model.enabled && !model.practiceTimerScheduledForTest,
               "\(name)：拒绝开始练习")
         let logged = model.dsEvents.dropFirst(before).map(\.text).joined(separator: " | ")
-        check(logged.contains(tr("拒绝开始练习")) && logged.contains(reason), "\(name)：日志写出真实原因（\(logged)）")
+        check(logged.hasSuffix(tx("拒绝开始练习：%@", reason)), "\(name)：日志写出真实原因（\(logged)）")
         check(!model.canStartPractice && model.practiceStartRefusal == reason,
               "\(name)：按钮禁用态与提示文字同源")
         model.aStop()
         model.cancelTimeout()
     }
-    expectRefusal("未连接", reason: tr("先在「连接」页配置机器人。")) { _ in }
-    expectRefusal("远端急停", reason: tr("机器人仍报告急停；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。")) { model in
+    expectRefusal("未连接", reason: tx("先在「连接」页配置机器人。")) { _ in }
+    expectRefusal("远端急停", reason: tx("机器人仍报告急停；请重启机器人程序，或在 roboRIO 上重启控制器（Reboot）以解除急停锁存。")) { model in
         model.commState = .connected(host: "127.0.0.1")
         model.robotStatus.estop = true
     }
-    expectRefusal("心跳异常", reason: tr("界面心跳异常，使能输出已冻结。")) { model in
+    expectRefusal("心跳异常", reason: tx("界面心跳异常，使能输出已冻结。")) { model in
         model.commState = .connected(host: "127.0.0.1")
         model.handleClientEventForTest(.watchdogTripped(frozenSeconds: 0.3))
     }
-    expectRefusal("本地急停", reason: tr("急停已锁定；复位将请求重启机器人程序。")) { model in
+    expectRefusal("本地急停", reason: tx("急停已锁定；复位将请求重启机器人程序。")) { model in
         model.commState = .connected(host: "127.0.0.1")
         model.triggerEstop()
     }
-    expectRefusal("Timeout 进行中", reason: tr("Timeout 进行中")) { model in
+    expectRefusal("Timeout 进行中", reason: tx("Timeout 进行中")) { model in
         model.commState = .connected(host: "127.0.0.1")
         model.practiceSeasonYear = 2022
         model.startTimeout()

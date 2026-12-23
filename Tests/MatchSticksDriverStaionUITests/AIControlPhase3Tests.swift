@@ -2751,8 +2751,11 @@ func aiIssue397IdleCountdownUITests(_ check: @MainActor (@autoclosure () -> Bool
         // 2i) 快速切换状态（Sim-Only → Read-Only → Sim-Only → Off）：每步刷新门控精确
         check(model.applyAIPolicy(.headlessReadOnly) && !model.shouldPollAIStateOnTick && countPeriodicRefreshes(4) == 0,
               "#397 快速切到 Read-Only 立刻撤销刷新")
-        check(model.applyAIPolicy(simPolicy) && model.shouldPollAIStateOnTick && countPeriodicRefreshes(2) == 2,
-              "#397 快速切回 Sim-Only 立刻恢复刷新")
+        let quickSimApplied = model.applyAIPolicy(simPolicy)
+        let quickSimShouldPoll = model.shouldPollAIStateOnTick
+        let quickSimTicks = countPeriodicRefreshes(2)
+        check(quickSimApplied && quickSimShouldPoll && quickSimTicks == 2,
+              "#397 快速切回 Sim-Only 立刻恢复刷新（applied=\(quickSimApplied), shouldPoll=\(quickSimShouldPoll), ticks=\(quickSimTicks), activeIdle=\(String(describing: model.aiState.activeIdleSecondsRemaining)), downgraded=\(model.aiState.idleDowngraded)）")
         check(model.cutOffAI() && !model.shouldPollAIStateOnTick && countPeriodicRefreshes(4) == 0,
               "#397 紧急切断回 Off 立刻撤销刷新")
 

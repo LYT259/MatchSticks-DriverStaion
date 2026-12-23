@@ -10,6 +10,33 @@ cd "$(dirname "$0")/.."
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
 export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 
+MATCHSTICKS_UI_TEST_REAL_RESOURCES=0
+MATCHSTICKS_UI_TEST_LANGUAGE=""
+HOST_ARGS=()
+HOST_ARGS_PRESENT=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --real-resources)
+            MATCHSTICKS_UI_TEST_REAL_RESOURCES=1
+            shift
+            ;;
+        --language)
+            [ $# -ge 2 ] || { echo "test-ui.sh: --language 需要 chinese 或 english" >&2; exit 2; }
+            case "$2" in
+                chinese|english) MATCHSTICKS_UI_TEST_LANGUAGE="$2" ;;
+                *) echo "test-ui.sh: --language 只支持 chinese 或 english（得到 $2）" >&2; exit 2 ;;
+            esac
+            shift 2
+            ;;
+        *)
+            HOST_ARGS+=("$1")
+            HOST_ARGS_PRESENT=1
+            shift
+            ;;
+    esac
+done
+HOST_FILTER="${HOST_ARGS[0]-}"
+
 # 测试隔离：每次运行生成唯一、合法的反 DNS suite 名，导出给被测进程。
 # 新前缀 MATCHSTICKS_DRIVER_STAION_*；中间形态 MATCHSTICKS_DRIVER_STATION_SETTINGS_SUITE 与旧
 # MATCHSTICKS_DS_SETTINGS_SUITE / GHDS_SETTINGS_SUITE 作为兼容 alias 一并导出，保证任何仍读
@@ -65,7 +92,7 @@ swift build   # 先确认主工程可构建（常规门禁）
 mkdir -p .build/uitest
 # 手工编译无 SPM 资源代码生成：Bundle.module 指向按 SwiftPM 扁平结构组装的测试资源包。
 # 手柄与倒数音频按 SwiftPM .process 的真实平铺布局组装。DSCore 英文表不在 libDSCore.dylib 旁边，
-# 默认全量路径照旧不加载它（English 模式回退中文键）；真实英文表只在文件末尾的遥测双语专项里显式加载。
+# 默认全量路径照旧不加载它（English 模式回退中文键）；--real-resources 给主宿主显式加载同一源码组装的包。
 cat > .build/uitest/BundleModuleShim.swift <<'EOF'
 import Foundation
 extension Bundle {
@@ -85,6 +112,13 @@ rm -rf "$PWD/.build/uitest/DSCoreResources"
 mkdir -p "$DSCORE_BUNDLE/Contents/Resources"
 ditto Sources/DSCore/Resources "$DSCORE_BUNDLE/Contents/Resources"
 test -f "$DSCORE_BUNDLE/Contents/Resources/en.lproj/Localizable.strings"
+if [ "$MATCHSTICKS_UI_TEST_REAL_RESOURCES" = 1 ]; then
+    cmp -s "$DSCORE_BUNDLE/Contents/Resources/en.lproj/Localizable.strings" \
+        Sources/DSCore/Resources/en.lproj/Localizable.strings || {
+        echo "test-ui.sh: 真实资源包与当前源码的英文表不一致" >&2
+        exit 1
+    }
+fi
 swiftc -swift-version 5 -emit-library -emit-module -module-name DSCore \
   -emit-module-path .build/uitest/DSCore.swiftmodule \
   Sources/DSCore/*.swift .build/uitest/BundleModuleShim.swift -o .build/uitest/libDSCore.dylib
@@ -148,6 +182,7 @@ swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
   Sources/MatchSticksDriverStaion/Views/PermissionsView.swift \
   Sources/MatchSticksDriverStaion/Views/SettingsView.swift \
   Tests/MatchSticksDriverStaionUITests/UiReferenceSnapshots.swift \
+  Tests/MatchSticksDriverStaionUITests/TestText.swift \
   Tests/MatchSticksDriverStaionUITests/main.swift Tests/MatchSticksDriverStaionUITests/F310XInputReportTests.swift \
   Tests/MatchSticksDriverStaionUITests/UpdateChannelTests.swift \
   Tests/MatchSticksDriverStaionUITests/SelectControlToggleTests.swift \
@@ -218,8 +253,20 @@ swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
 matchsticks_ui_test_guard_selfcheck .build/MatchSticksDriverStaionUIStateTests --safety-only
 # 每一趟都经 matchsticks_ui_test_run_host 启动：数据目录覆盖值经 export 继承，家目录换成替身，
 # 信号打断时收尾知道该结束哪个子进程。
-matchsticks_ui_test_run_host .build/MatchSticksDriverStaionUIStateTests "$@"
-if [[ $# -eq 0 || "$1" == "--safety-shortcuts-only" ]]; then
+HOST_ENV=()
+if [ "$MATCHSTICKS_UI_TEST_REAL_RESOURCES" = 1 ]; then
+    HOST_ENV+=("DSCORE_RESOURCE_BUNDLE=$DSCORE_BUNDLE")
+fi
+if [ -n "$MATCHSTICKS_UI_TEST_LANGUAGE" ]; then
+    HOST_ENV+=("MATCHSTICKS_DRIVER_STAION_TEST_LANGUAGE=$MATCHSTICKS_UI_TEST_LANGUAGE")
+    case "$MATCHSTICKS_UI_TEST_LANGUAGE" in
+        chinese) HOST_ARGS+=("-AppleLanguages" "(zh-Hans)") ;;
+        english) HOST_ARGS+=("-AppleLanguages" "(en)") ;;
+    esac
+fi
+matchsticks_ui_test_run_host env ${HOST_ENV[@]+"${HOST_ENV[@]}"} .build/MatchSticksDriverStaionUIStateTests \
+    ${HOST_ARGS[@]+"${HOST_ARGS[@]}"}
+if [ "$HOST_ARGS_PRESENT" -eq 0 ] || [ "$HOST_FILTER" = "--safety-shortcuts-only" ]; then
   MATCHSTICKS_DRIVER_STAION_AUTO_SIM=1 matchsticks_ui_test_run_host .build/MatchSticksDriverStaionUIStateTests --sim-stop-gate-only
   # 遥测双语专项（#322）：显式加载真实英文表，CAN 历史摘要在简体中文、English 下各验一遍。
   # RobotTelemetryTests 断言「指定了资源包就必须真的加载到英文表」，包坏了或路径错了这里直接失败。

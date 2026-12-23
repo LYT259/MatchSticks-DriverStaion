@@ -22,6 +22,8 @@ final class CountdownSpeechSpy: PracticeCountdownSpeaking {
 
 @MainActor
 func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> Void) {
+    let previousMode = LanguageManager.shared.mode
+    defer { LanguageManager.shared.setMode(previousMode) }
     check(PracticeCountdownAudioCatalog.fileName(for: .driversBehindLine) == "DriversBehindTheLine",
           "开头提示使用固定录音")
     check(PracticeCountdownAudioCatalog.fileName(for: .ten) == "ten",
@@ -99,7 +101,7 @@ func practiceCountdownSpeechTests(_ check: (@autoclosure () -> Bool, String) -> 
         check(model.practicePhase == .autonomous, "倒数后进入 Auto")
         model.aStop()
     }
-    LanguageManager.shared.setMode(.system)
+    LanguageManager.shared.setMode(previousMode)
 
     let partialCatchUp = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
     let partialCatchUpSpy = CountdownSpeechSpy()
