@@ -953,6 +953,15 @@ private final class P3RawSession {
     }
 }
 
+/// 发控制请求之前先核对夹具没有停在安全停机上（#356）。AI 控制一旦被暂停，同一个夹具里后面的控制请求
+/// 全部被拒绝，成片的断言跟着红，日志里看不出起因。这里红了就带着宿主当时的状态结束该场景，不往下演。
+/// 不替人工恢复：暂停只能由人解除，夹具代为 resume 等于把一次安全停机当作没发生。
+private func p3NotPaused(_ b: CoreBridge, _ scenario: String) -> Bool {
+    let paused = callAI(b, "snapshot")["data"]["paused"] == true
+    check(!paused, "\(scenario)：控制请求发出之前夹具已被安全停机暂停，这个场景往下无从验证（\(p3State(b))）")
+    return !paused
+}
+
 private func phase3ApprovalSessionLifecycle() {
     // #275 场景 1：审批等待期对端插队发送只读请求，服务端应回错误帧、立即断开并释放会话名额，不再提供只读服务。
     p3HostFixture(p3Ask) { b, socket, token, _ in
@@ -962,6 +971,7 @@ private func phase3ApprovalSessionLifecycle() {
             callAI(b, "snapshot")["data"]["sessions"].arrayValue?.count == 1
                 && callAI(b, "cli_health")["data"]["authenticatedSessions"] == 1
         }, "插队前监控列表与认证会话数一致")
+        guard p3NotPaused(b, "#275 场景 1") else { return }
         check(raw.sendRequest(id: 1, method: "enable", params: ["duration": 3]), "发出待审批使能请求")
         check(p3Wait(b) {
             callAI(b, "snapshot")["data"]["pending"].arrayValue?.count == 1
@@ -991,6 +1001,7 @@ private func phase3ApprovalSessionLifecycle() {
     p3HostFixture(p3Ask) { b, socket, token, robot in
         let raw = try P3RawSession(endpoint: socket, tokenPath: token, client: "leased-pipeliner")
         defer { raw.close() }
+        guard p3NotPaused(b, "#275 场景 2") else { return }
         check(raw.sendRequest(id: 10, method: "enable", params: ["duration": 5]), "发起使能审批")
         var enableID: AIJSON = .null
         check(p3Wait(b) {
@@ -1026,6 +1037,7 @@ private func phase3ApprovalSessionLifecycle() {
     p3HostFixture(p3Ask) { b, socket, token, _ in
         let malformed = try P3RawSession(endpoint: socket, tokenPath: token, client: "malformed")
         defer { malformed.close() }
+        guard p3NotPaused(b, "#275 场景 3 畸形行") else { return }
         check(malformed.sendRequest(id: 1, method: "enable", params: ["duration": 3]), "畸形帧用例发起审批")
         check(p3Wait(b) { callAI(b, "snapshot")["data"]["pending"].arrayValue?.count == 1 }, "畸形帧用例入队")
         check(malformed.sendRaw(Data("not-json\n".utf8)), "发送畸形行")
@@ -1040,6 +1052,7 @@ private func phase3ApprovalSessionLifecycle() {
 
         let prePipelined = try P3RawSession(endpoint: socket, tokenPath: token, client: "pre-pipelined")
         defer { prePipelined.close() }
+        guard p3NotPaused(b, "#275 场景 3 同包预插队") else { return }
         let firstLine = AIJSON.encodeToString(AIIPCRequest(id: .int(1), method: "enable", params: ["duration": 3]).json)
         let secondLine = AIJSON.encodeToString(AIIPCRequest(id: .int(2), method: "mode.set", params: ["mode": "teleop"]).json)
         check(prePipelined.sendRaw(Data((firstLine + "\n" + secondLine + "\n").utf8), timeoutMs: 2_000),
@@ -1054,6 +1067,7 @@ private func phase3ApprovalSessionLifecycle() {
         }, "同包预插队后会话与审批清空")
 
         let dropper = try P3RawSession(endpoint: socket, tokenPath: token, client: "dropper")
+        guard p3NotPaused(b, "#275 场景 3 直接断开") else { dropper.close(); return }
         check(dropper.sendRequest(id: 1, method: "enable", params: ["duration": 3]), "直接断开用例发起审批")
         check(p3Wait(b) { callAI(b, "snapshot")["data"]["pending"].arrayValue?.count == 1 }, "直接断开用例入队")
         dropper.close()
@@ -1090,6 +1104,7 @@ private func phase3ApprovalSessionLifecycle() {
             check(false, "满编拒绝返回了非预期错误 \(error)")
         }
 
+        guard p3NotPaused(b, "#275 场景 4") else { return }
         for (index, item) in stubborn.enumerated() {
             check(item.sendRequest(id: Int64(index + 1), method: "enable", params: ["duration": 3]),
                   "槽位 \(index) 发起审批")
@@ -1153,6 +1168,7 @@ private func phase3ApprovalSessionLifecycle() {
             callAI(b, "snapshot")["data"]["sessions"].arrayValue?.count == 2
                 && callAI(b, "cli_health")["data"]["authenticatedSessions"] == 2
         }, "并发双会话均上线")
+        guard p3NotPaused(b, "#275 场景 5") else { return }
 
         let goodDone = DispatchSemaphore(value: 0)
         var goodSucceeded = false
@@ -1197,6 +1213,7 @@ private func phase3ApprovalSessionLifecycle() {
         for round in 0..<6 {
             let racer = try P3RawSession(endpoint: socket, tokenPath: token, client: "racer-\(round)")
             defer { racer.close() }
+            guard p3NotPaused(b, "竞态第 \(round) 轮") else { return }
             check(racer.sendRequest(id: 1, method: "enable", params: ["duration": 3]), "竞态第 \(round) 轮发起使能")
             var raceID: AIJSON = .null
             check(p3Wait(b) {
@@ -1265,6 +1282,7 @@ private func phase3ApprovalSessionLifecycle() {
     p3HostFixture(p3Ask) { b, socket, token, _ in
         let flooder = try P3RawSession(endpoint: socket, tokenPath: token, client: "flooder")
         defer { flooder.close() }
+        guard p3NotPaused(b, "#279 超限帧") else { return }
         check(flooder.sendRequest(id: 1, method: "enable", params: ["duration": 3]), "超限帧用例发起审批")
         check(p3Wait(b) { callAI(b, "snapshot")["data"]["pending"].arrayValue?.count == 1 }, "超限帧用例入队")
         // 对端持续写 17 个 64 KiB 的块（1 MiB + 64 KiB，都没有换行符）。放在别的线程上写：
