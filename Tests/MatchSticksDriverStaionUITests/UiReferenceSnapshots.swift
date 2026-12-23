@@ -63,6 +63,9 @@ enum UiReferenceSnapshots {
     /// 离屏渲染真实 RootView：ImageRenderer 不渲染 ScrollView 内容，必须用 hosting view 的绘制路径。
     /// 输出位图固定 2200×1440（1100×720 的 2 倍），并在 2x 缩放的图形上下文里绘制，
     /// 所以内建 Retina 屏不在线（合盖或外接 1x 显示器）时基准图仍与真机一致。
+    /// 每张图的模型用自己的隔离 suite，经 TestSettingsSuite 登记（#387）：渲染完就删，名字留在登记里，
+    /// 退出前 main.swift 的 finish() 还会复核一次。以前是固定名字的裸 UserDefaults 再 removePersistentDomain，
+    /// 键清了、plist 留在 ~/Library/Preferences（2026-12-21 积到 135 个）。
     @MainActor
     static func render(into directory: URL) -> (written: Int, failed: [String]) {
         setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", "1", 1)
@@ -73,10 +76,8 @@ enum UiReferenceSnapshots {
         for state in states {
             for page in pages {
                 for appearance in [ColorScheme.light, .dark] {
-                    let suiteName = "org.ghfrc.driverstation.test.uireference.\(state.name).\(page.id)"
-                    let suite = UserDefaults(suiteName: suiteName) ?? .standard
-                    suite.removePersistentDomain(forName: suiteName)
-                    let model = DSModel(settingsDefaults: suite, persistenceEnabled: true) { center in
+                    let settings = TestSettingsSuite.make("org.ghfrc.driverstation.test.uireference")
+                    let model = DSModel(settingsDefaults: settings.defaults, persistenceEnabled: true) { center in
                         center.artworkLoader = { name in NSImage(contentsOf: icons.appendingPathComponent("\(name).png")) }
                         center.applier = { _ in }
                     }
@@ -96,13 +97,13 @@ enum UiReferenceSnapshots {
                     let name = "\(page.id)-\(state.name)-\(appearance == .light ? "light" : "dark")@2x.png"
                     // UI_REFERENCE_FILTER=<前缀>：只渲染名字以此开头的截图（调试单张用）。
                     if let filter = ProcessInfo.processInfo.environment["UI_REFERENCE_FILTER"], !name.hasPrefix(filter) {
-                        window.close(); continue
+                        window.close(); settings.delete(); continue
                     }
                     // 用显式 2x 位图：不依赖任何真实显示器的 backingScaleFactor（合盖 / 外接 1x 也出 @2x）。
                     guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
                                                      bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                                      colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
-                        failed.append("\(name): no bitmap rep"); window.close(); continue
+                        failed.append("\(name): no bitmap rep"); window.close(); settings.delete(); continue
                     }
                     // 在 2x 缩放的图形上下文里直接绘制：位图像素数固定 2200×1440，不依赖显示器缩放。
                     NSGraphicsContext.saveGraphicsState()
@@ -112,7 +113,7 @@ enum UiReferenceSnapshots {
                     hosting.displayIgnoringOpacity(hosting.bounds, in: context!)
                     NSGraphicsContext.restoreGraphicsState()
                     guard let png = rep.representation(using: .png, properties: [:]) else {
-                        failed.append("\(name): png encode failed"); window.close(); continue
+                        failed.append("\(name): png encode failed"); window.close(); settings.delete(); continue
                     }
                     do {
                         try png.write(to: directory.appendingPathComponent(name))
@@ -121,14 +122,10 @@ enum UiReferenceSnapshots {
                         failed.append("\(name): \(error.localizedDescription)")
                     }
                     window.close()
+                    settings.delete()
                 }
             }
         }
         return (written, failed)
-    }
-
-    private static func suiteSuiteName(_ defaults: UserDefaults) -> String {
-        // volatile / persistent domain name for cleanup; not used for anything else
-        return "org.ghfrc.driverstation.test.uireference"
     }
 }
