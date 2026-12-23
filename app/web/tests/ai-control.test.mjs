@@ -1094,7 +1094,7 @@ if (HAS_NODE_MODULES) {
       // 全量参考夹具状态在英文模式下零中文泄漏
       mod.forceLanguage("en");
       const enDerived = mod.derive(status);
-      for (const aiState of ["off", "listening", "controlling", "approval", "physical", "stale", "error", "stopping", "cutoffError", "auditExport", "auditExportError", "notConnectedError"]) {
+      for (const aiState of ["off", "readOnly", "idleDowngraded", "listening", "controlling", "approval", "physical", "stale", "error", "stopping", "cutoffError", "auditExport", "auditExportError", "notConnectedError"]) {
         const ref = mod.referenceAIFixture(aiState);
         const enPage = render(mod.AIControlPage, {
           status,
@@ -2820,6 +2820,445 @@ if (HAS_NODE_MODULES) {
       const enDeniedRowHtml = enPage.html.split('data-testid="ai-audit-row-3"')[1]?.split("</tr>")[0] ?? "";
       assert.ok(enDeniedRowHtml.includes(">Denied<"), `英文 denied 审计行应显示 Denied 徽章：${enDeniedRowHtml}`);
       assert.equal(enDeniedRowHtml.includes(">Reject<"), false, "英文审计徽章不得串译为 Reject");
+    });
+
+    await t.test("16. #397 空闲撤权倒计时真实快照契约、旧快照兼容、自定义落点、200ms 刷新次数与切页/断联/恢复生命周期", async () => {
+      // 16a: 可控假时钟（同时统计 200ms 定时器活跃数与触发次数）
+      let fakeNow = 100_000;
+      let nextIntervalId = 1;
+      const activeIntervals = new Map();
+      let ticks200 = 0;
+      let created200 = 0;
+      let cleared200 = 0;
+
+      const origDateNow = Date.now;
+      const origSetInterval = globalThis.window.setInterval;
+      const origClearInterval = globalThis.window.clearInterval;
+
+      Date.now = () => fakeNow;
+      globalThis.window.setInterval = (fn, ms) => {
+        const id = nextIntervalId++;
+        const intervalMs = Number(ms);
+        activeIntervals.set(id, { fn, ms: intervalMs, nextAt: fakeNow + intervalMs });
+        if (intervalMs === 200) created200 += 1;
+        return id;
+      };
+      globalThis.window.clearInterval = (id) => {
+        const entry = activeIntervals.get(id);
+        if (entry && entry.ms === 200) cleared200 += 1;
+        activeIntervals.delete(id);
+      };
+
+      const countActive200 = () => [...activeIntervals.values()].filter((e) => e.ms === 200).length;
+
+      const advanceClock = async (ms, mountedPage = null) => {
+        const target = fakeNow + ms;
+        while (true) {
+          let dueId = null;
+          let dueAt = target + 1;
+          for (const [id, entry] of activeIntervals.entries()) {
+            if (entry.nextAt <= target && entry.nextAt < dueAt) {
+              dueAt = entry.nextAt;
+              dueId = id;
+            }
+          }
+          if (dueId === null) break;
+          fakeNow = dueAt;
+          const entry = activeIntervals.get(dueId);
+          if (!entry) continue;
+          entry.nextAt = fakeNow + entry.ms;
+          if (entry.ms === 200) ticks200 += 1;
+          if (mountedPage) {
+            await mountedPage.act(() => {
+              entry.fn();
+            });
+          } else {
+            entry.fn();
+          }
+        }
+        fakeNow = target;
+      };
+
+      // 构造与 DSCore AIDesktopControl.snapshot / AILeaseGuard.Summary.json 逐字段一致的原始载荷并经 parseAISnapshot 解析
+      const parseRawHostSnapshot = ({
+        configuredLevel = "off",
+        effectiveLevel = configuredLevel,
+        idleDowngraded = false,
+        idleSecondsRemaining = undefined,
+        includeExplicitNullIdle = false,
+        activeLease = undefined,
+        leaseSecondsRemaining = undefined,
+        hardStopSecondsRemaining = undefined,
+        breakerCoolingSecondsRemaining = undefined,
+        breakerRejectionsInWindow = 0,
+        pending = [],
+        listening = configuredLevel !== "off",
+        paused = false,
+        connected = true,
+        loopback = true,
+        target = connected ? "127.0.0.1" : null,
+        owner = activeLease ? "s-1" : null,
+        idleRevokeSeconds = 2,
+      } = {}) => {
+        const guardrails = {
+          ...mod.presetGuardrails(configuredLevel),
+          idleRevokeSeconds,
+        };
+        const leaseObj = {
+          configuredLevel,
+          effectiveLevel,
+          idleDowngraded,
+          breakerRejectionsInWindow,
+        };
+        if (activeLease !== undefined) leaseObj.activeLease = activeLease;
+        if (leaseSecondsRemaining !== undefined) leaseObj.leaseSecondsRemaining = leaseSecondsRemaining;
+        if (hardStopSecondsRemaining !== undefined) leaseObj.hardStopSecondsRemaining = hardStopSecondsRemaining;
+        if (includeExplicitNullIdle) {
+          leaseObj.idleSecondsRemaining = null;
+        } else if (idleSecondsRemaining !== undefined) {
+          leaseObj.idleSecondsRemaining = idleSecondsRemaining;
+        }
+        if (breakerCoolingSecondsRemaining !== undefined) {
+          leaseObj.breakerCoolingSecondsRemaining = breakerCoolingSecondsRemaining;
+        }
+        const raw = {
+          policy: {
+            level: configuredLevel,
+            levelSummary: configuredLevel,
+            guardrails,
+            allows: {
+              attach: configuredLevel !== "off",
+              read: configuredLevel !== "off",
+              control: effectiveLevel === "simOnly" || effectiveLevel === "askBeforeAct",
+              realRobot: false,
+            },
+          },
+          lease: leaseObj,
+          paused,
+          sessions: listening && owner ? [{ id: owner, client: { untrusted: true, source: "log.metadata", truncated: false, originalByteCount: 6, text: "ai-cli" } }] : [],
+          listening,
+          owner,
+          lastCommand: null,
+          lastStop: idleDowngraded ? "idle_revoked" : null,
+          pending,
+          target,
+          safety: {
+            enabled: Boolean(activeLease),
+            connected,
+            mode: 0,
+            lease: activeLease ?? null,
+            lastEnd: null,
+            virtualInput: { neutral: true, activeSlots: [] },
+            globalStopReady: true,
+            estop: false,
+            remoteEstop: false,
+            watchdogHealthy: true,
+            monitored: true,
+            loopback: connected && loopback,
+            paused,
+          },
+          virtualInput: { neutral: true, activeSlots: [] },
+          inputHistory: [],
+          ntWrites: [],
+          arbitration: "neutral",
+        };
+        const parsed = mod.parseAISnapshot(raw);
+        assert.ok(parsed, "真实宿主快照载荷必须被 parseAISnapshot 正常解析");
+        return parsed;
+      };
+
+      const makeLiveHost = (snap, overrides = {}) => ({
+        snapshot: snap,
+        loading: false,
+        stale: false,
+        staleSeconds: 0,
+        lastUpdatedAt: fakeNow,
+        loadError: null,
+        actionError: null,
+        busy: false,
+        stopping: false,
+        refresh: async () => undefined,
+        applySnapshotResult: () => true,
+        runSnapshotAction: async (action) => action(),
+        clearActionError: () => undefined,
+        ...overrides,
+      });
+
+      const status = makeStatus();
+      const derived = mod.derive(status);
+
+      setInvokeHandler((command) => {
+        if (command === "ai_audit_page") return Promise.resolve({ ok: true, data: { records: [], nextBefore: null } });
+        if (command === "ai_cli_health") return Promise.resolve({ ok: true, data: makeCLIHealth({ listening: false, tokenReady: false, authenticatedSessions: 0 }) });
+        return Promise.resolve({ ok: true, data: makeSnapshot() });
+      });
+
+      try {
+        // 16b: 契约与旧快照兼容、自定义 idleRevokeTarget 静态判据核对
+        const offNew = parseRawHostSnapshot({ configuredLevel: "off" });
+        const offNull = parseRawHostSnapshot({ configuredLevel: "off", includeExplicitNullIdle: true });
+        const offLegacy = parseRawHostSnapshot({ configuredLevel: "off", idleSecondsRemaining: 600 });
+        assert.equal(offNew.lease.idleSecondsRemaining, undefined);
+        assert.equal(offNull.lease.idleSecondsRemaining, undefined);
+        assert.equal(mod.activeIdleSecondsRemaining(offNew.lease), null);
+        assert.equal(mod.activeIdleSecondsRemaining(offLegacy.lease), null, "旧快照 Off 带 600s 也必须被拦截");
+        assert.equal(mod.hasActiveCountdownTimers(offNew), false);
+        assert.equal(mod.hasActiveCountdownTimers(offLegacy), false);
+
+        const roDefault = parseRawHostSnapshot({ configuredLevel: "readOnly" });
+        const roNull = parseRawHostSnapshot({ configuredLevel: "readOnly", includeExplicitNullIdle: true });
+        assert.equal(mod.activeIdleSecondsRemaining(roDefault.lease), null);
+        assert.equal(mod.activeIdleSecondsRemaining(roNull.lease), null);
+        assert.equal(mod.hasActiveCountdownTimers(roDefault), false);
+
+        // 自定义 idleRevokeTarget = "off" 时 Read-Only 档确实带有效倒计时，不能误隐藏
+        const roCustomTarget = parseRawHostSnapshot({ configuredLevel: "readOnly", effectiveLevel: "readOnly", idleDowngraded: false, idleSecondsRemaining: 2 });
+        assert.equal(mod.activeIdleSecondsRemaining(roCustomTarget.lease), 2, "自定义 idleRevokeTarget=off 下 Read-Only 真实倒计时不得被误隐藏");
+        assert.equal(mod.hasActiveCountdownTimers(roCustomTarget), true);
+        const roCustomDowngradedLegacy = parseRawHostSnapshot({ configuredLevel: "readOnly", effectiveLevel: "off", idleDowngraded: true, idleSecondsRemaining: 0 });
+        assert.equal(mod.activeIdleSecondsRemaining(roCustomDowngradedLegacy.lease), null, "自定义落点降级到 Off 后即使旧快照带 0.0 也必须隐藏");
+        assert.equal(mod.hasActiveCountdownTimers(roCustomDowngradedLegacy), false);
+
+        // 已闲置降级（新快照缺键 + 旧快照带 0.0）
+        const downgradedNew = parseRawHostSnapshot({ configuredLevel: "simOnly", effectiveLevel: "readOnly", idleDowngraded: true });
+        const downgradedLegacy = parseRawHostSnapshot({ configuredLevel: "simOnly", effectiveLevel: "readOnly", idleDowngraded: true, idleSecondsRemaining: 0 });
+        assert.equal(mod.activeIdleSecondsRemaining(downgradedNew.lease), null);
+        assert.equal(mod.activeIdleSecondsRemaining(downgradedLegacy.lease), null);
+        assert.equal(mod.hasActiveCountdownTimers(downgradedNew), false);
+        assert.equal(mod.hasActiveCountdownTimers(downgradedLegacy), false);
+
+        // 持有活跃租约时即使旧快照混入多余 idleSecondsRemaining 也不显示空闲倒计时
+        const activeLeaseObj = { id: 9, mode: "teleop", target: "127.0.0.1", startedAt: 10, renewalDeadline: 11, hardStopAt: 15, requestedDuration: 5 };
+        const leasedWithStrayIdle = parseRawHostSnapshot({
+          configuredLevel: "simOnly",
+          activeLease: activeLeaseObj,
+          leaseSecondsRemaining: 1,
+          hardStopSecondsRemaining: 5,
+          idleSecondsRemaining: 600,
+        });
+        assert.equal(mod.activeIdleSecondsRemaining(leasedWithStrayIdle.lease), null);
+        assert.equal(mod.hasActiveCountdownTimers(leasedWithStrayIdle), true);
+
+        // 16c: 挂载真实 AIControlPage（非 reference 模式），用可控时钟测量各状态实际显示与 200ms 刷新次数
+        const page = mount(mod.AIControlPage, { status, derived, hostOverride: makeLiveHost(offNew) }, "zh");
+        await page.act(async () => undefined);
+
+        // 状态 1：Off -> 无空闲倒计时卡、显示无活跃控制租约、0 次 200ms 刷新
+        assert.equal(page.byTestId.has("ai-idle-timer-card"), false, "Off 不得显示空闲自动撤权卡片");
+        assert.equal(page.byTestId.has("ai-lease-timers"), false);
+        assert.ok(page.byTestId.has("ai-no-active-lease") && page.html.includes("当前无活跃控制租约"));
+        assert.equal(countActive200(), 0, "Off 不得启动 200ms 定时器");
+        ticks200 = 0;
+        await advanceClock(2000, page);
+        assert.equal(ticks200, 0, "Off 持续 2 秒内 200ms 刷新次数必须为 0");
+
+        // 状态 1b：旧快照 Off 带 600s -> 同样 0 刷新、不显示假倒计时
+        page.rerender({ status, derived, hostOverride: makeLiveHost(offLegacy) });
+        assert.equal(page.byTestId.has("ai-idle-timer-card"), false);
+        assert.ok(page.byTestId.has("ai-no-active-lease"));
+        assert.equal(countActive200(), 0);
+        await advanceClock(1000, page);
+        assert.equal(ticks200, 0, "旧快照 Off 200ms 刷新次数必须为 0");
+
+        // 状态 2：默认 Read-Only -> 无空闲倒计时卡、显示无活跃控制租约、0 次 200ms 刷新
+        page.rerender({ status, derived, hostOverride: makeLiveHost(roDefault) });
+        assert.equal(page.byTestId.has("ai-idle-timer-card"), false, "默认 Read-Only 不得显示空闲自动撤权卡片");
+        assert.ok(page.byTestId.has("ai-no-active-lease") && page.html.includes("当前无活跃控制租约"));
+        assert.equal(countActive200(), 0, "默认 Read-Only 不得启动 200ms 定时器");
+        ticks200 = 0;
+        await advanceClock(2000, page);
+        assert.equal(ticks200, 0, "默认 Read-Only 持续 2 秒内 200ms 刷新次数必须为 0");
+
+        // 状态 2b：自定义 idleRevokeTarget = "off" 的 Read-Only -> 显示真实倒计时并正常 200ms 递减，到点停止
+        page.rerender({ status, derived, hostOverride: makeLiveHost(roCustomTarget) });
+        assert.ok(page.byTestId.has("ai-idle-timer-card"), "自定义落点 Off 的 Read-Only 应显示空闲倒计时卡片");
+        assert.ok(page.html.includes("剩余 2.0s"));
+        assert.equal(countActive200(), 1, "有效空闲倒计时应启动 1 个 200ms 定时器");
+        ticks200 = 0;
+        await advanceClock(600, page);
+        assert.equal(ticks200, 3, "600ms 应恰好触发 3 次 200ms 刷新");
+        assert.ok(page.html.includes("剩余 1.4s"), `自定义落点倒计时应推进到 1.4s：${page.html.match(/剩余 [0-9.]+s/)?.[0]}`);
+
+        // 状态 3：高权限空闲（Sim-Only，idleRevokeSeconds=2s）-> 显示并递减
+        const simIdle = parseRawHostSnapshot({ configuredLevel: "simOnly", idleSecondsRemaining: 2, idleRevokeSeconds: 2 });
+        page.rerender({ status, derived, hostOverride: makeLiveHost(simIdle) });
+        assert.ok(page.byTestId.has("ai-idle-timer-card"));
+        assert.ok(page.html.includes("剩余 2.0s"));
+        assert.equal(countActive200(), 1);
+        ticks200 = 0;
+        await advanceClock(1000, page);
+        assert.equal(ticks200, 5, "Sim-Only 高权限空闲 1000ms 内应触发 5 次 200ms 刷新");
+        assert.ok(page.html.includes("剩余 1.0s"));
+
+        // 到点那一拍（idleSecondsRemaining=0, idleDowngraded=false）：显示 0.0s 且不再空转刷新
+        const simAtBoundary = parseRawHostSnapshot({ configuredLevel: "simOnly", idleSecondsRemaining: 0, idleDowngraded: false, idleRevokeSeconds: 2 });
+        page.rerender({ status, derived, hostOverride: makeLiveHost(simAtBoundary) });
+        assert.ok(page.byTestId.has("ai-idle-timer-card") && page.html.includes("剩余 0.0s"));
+        assert.equal(countActive200(), 0, "已到 0.0s 的边界拍不再空转 200ms 定时器");
+        ticks200 = 0;
+        await advanceClock(1000, page);
+        assert.equal(ticks200, 0);
+
+        // 状态 4：刚闲置降级（新快照缺键 & 旧快照带 0.0）-> 空闲卡消失、不停留 0.0s、显式提示无活跃租约、0 刷新
+        for (const dgSnap of [downgradedNew, downgradedLegacy]) {
+          page.rerender({ status, derived, hostOverride: makeLiveHost(dgSnap) });
+          assert.equal(page.byTestId.has("ai-idle-timer-card"), false, "已闲置降级后不得显示空闲自动撤权卡片");
+          assert.equal(page.html.includes("0.0s"), false, "已闲置降级后不得停留在 0.0s");
+          assert.ok(page.byTestId.has("ai-idle-downgrade-banner"), "已闲置降级横幅应保留");
+          assert.ok(page.byTestId.has("ai-no-active-lease") && page.html.includes("当前无活跃控制租约"));
+          assert.equal(countActive200(), 0, "已闲置降级后必须撤销 200ms 定时器");
+          ticks200 = 0;
+          await advanceClock(2000, page);
+          assert.equal(ticks200, 0, "已闲置降级持续 2 秒内 200ms 刷新次数必须为 0");
+        }
+
+        // 状态 5：重新授权（重新应用 Sim-Only）-> 横幅消失、空闲倒计时恢复并继续 200ms 刷新
+        const reauthorized = parseRawHostSnapshot({ configuredLevel: "simOnly", effectiveLevel: "simOnly", idleDowngraded: false, idleSecondsRemaining: 2, idleRevokeSeconds: 2 });
+        page.rerender({ status, derived, hostOverride: makeLiveHost(reauthorized) });
+        assert.equal(page.byTestId.has("ai-idle-downgrade-banner"), false);
+        assert.ok(page.byTestId.has("ai-idle-timer-card") && page.html.includes("剩余 2.0s"));
+        assert.equal(countActive200(), 1);
+        ticks200 = 0;
+        await advanceClock(400, page);
+        assert.equal(ticks200, 2);
+        assert.ok(page.html.includes("剩余 1.6s"));
+
+        // 状态 6：持有活跃租约（续期 + 硬停正常递减，即使旧快照混入 idleSecondsRemaining 也不画空闲卡）
+        page.rerender({ status, derived, hostOverride: makeLiveHost(leasedWithStrayIdle) });
+        assert.ok(page.byTestId.has("ai-lease-renewal-card") && page.byTestId.has("ai-lease-hardstop-card"));
+        assert.equal(page.byTestId.has("ai-idle-timer-card"), false, "持有租约时不得显示空闲倒计时卡片");
+        assert.equal(countActive200(), 1);
+        ticks200 = 0;
+        await advanceClock(400, page);
+        assert.equal(ticks200, 2);
+        assert.ok(page.html.includes("剩余 0.6 秒") && page.html.includes("剩余 4.6s"));
+
+        // 状态 7：熔断冷却（独立于已闲置降级运行，归零后不留空 .ai-timers 容器且撤销 200ms 定时器）
+        const downgradedWithBreaker = parseRawHostSnapshot({
+          configuredLevel: "simOnly",
+          effectiveLevel: "readOnly",
+          idleDowngraded: true,
+          breakerCoolingSecondsRemaining: 0.6,
+          breakerRejectionsInWindow: 6,
+        });
+        page.rerender({ status, derived, hostOverride: makeLiveHost(downgradedWithBreaker) });
+        assert.ok(page.byTestId.has("ai-breaker-banner") && page.byTestId.has("ai-breaker-timer-card"));
+        assert.equal(page.byTestId.has("ai-idle-timer-card"), false);
+        assert.equal(countActive200(), 1, "已降级但存在熔断冷却时 200ms 定时器必须继续运行");
+        ticks200 = 0;
+        await advanceClock(400, page);
+        assert.equal(ticks200, 2);
+        assert.ok(page.html.includes("0.2 秒"));
+        await advanceClock(200, page);
+        assert.equal(ticks200, 3);
+        assert.equal(page.byTestId.has("ai-breaker-timer-card"), false, "冷却归零后应隐藏熔断卡片");
+        assert.equal(page.byTestId.has("ai-lease-timers"), false, "冷却归零且无其他卡片时不得残留空的 ai-lease-timers 容器");
+        assert.ok(page.byTestId.has("ai-no-active-lease"), "冷却归零后应恢复显示无活跃控制租约提示");
+        assert.equal(countActive200(), 0, "所有倒计时归零后必须自动撤销 200ms 定时器");
+        await advanceClock(1000, page);
+        assert.equal(ticks200, 3, "冷却归零后不再产生多余刷新");
+
+        // 状态 8：审批到期计时器 + 多计时器叠加（一个结束另一个仍在时继续刷新，全部结束才撤销）
+        const pendingWithIdle = parseRawHostSnapshot({
+          configuredLevel: "askBeforeAct",
+          idleSecondsRemaining: 1.2,
+          idleRevokeSeconds: 2,
+          pending: [{
+            id: "req-397-1",
+            request: { session: "s-1", method: "enable", target: "127.0.0.1", params: { duration: 3, mode: "teleop" }, leaseId: null },
+            rawParamsJson: '{"duration":3,"mode":"teleop"}',
+            rawRequestJson: '{"leaseId":null,"method":"enable","params":{"duration":3,"mode":"teleop"},"session":"s-1","target":"127.0.0.1"}',
+            secondsRemaining: 0.6,
+            untrusted: true,
+          }],
+        });
+        page.rerender({ status, derived, hostOverride: makeLiveHost(pendingWithIdle) });
+        assert.ok(page.byTestId.has("ai-approval-card-0") && page.byTestId.has("ai-idle-timer-card"));
+        assert.equal(countActive200(), 1);
+        ticks200 = 0;
+        await advanceClock(600, page);
+        assert.equal(ticks200, 3);
+        assert.ok(page.html.includes("审批已过期"), "0.6s 后审批卡应标记已过期");
+        assert.equal(countActive200(), 1, "审批过期但空闲撤权仍有 0.6s 时 200ms 定时器必须继续走");
+        await advanceClock(600, page);
+        assert.equal(ticks200, 6);
+        assert.equal(countActive200(), 0, "空闲撤权也到 0.0s 后必须撤销 200ms 定时器");
+
+        // 状态 9：断联恢复（快照过期停止刷新，重连收到降级快照维持 0 刷新，重连重新授权恢复刷新）
+        const staleSim = parseRawHostSnapshot({ configuredLevel: "simOnly", idleSecondsRemaining: 0.4, idleRevokeSeconds: 2, connected: false, loopback: false });
+        page.rerender({ status, derived, hostOverride: makeLiveHost(staleSim, { stale: true, staleSeconds: 5 }) });
+        assert.ok(page.byTestId.has("ai-stale-banner"));
+        assert.equal(countActive200(), 1);
+        ticks200 = 0;
+        await advanceClock(400, page);
+        assert.equal(ticks200, 2);
+        assert.equal(countActive200(), 0, "断联快照本地归零后停止空转");
+        await advanceClock(1000, page);
+        assert.equal(ticks200, 2, "断联期间本地归零后不再空转");
+        page.rerender({ status, derived, hostOverride: makeLiveHost(downgradedNew, { stale: false, staleSeconds: 0 }) });
+        assert.equal(page.byTestId.has("ai-stale-banner"), false);
+        assert.equal(page.byTestId.has("ai-idle-timer-card"), false);
+        assert.ok(page.byTestId.has("ai-no-active-lease") && page.byTestId.has("ai-idle-downgrade-banner"));
+        assert.equal(countActive200(), 0);
+        page.rerender({ status, derived, hostOverride: makeLiveHost(reauthorized, { stale: false, staleSeconds: 0 }) });
+        assert.equal(countActive200(), 1, "断联恢复后重新授权应重启 200ms 定时器");
+
+        // 状态 10：快速切换状态不泄漏定时器
+        const rapidSequence = [offNew, simIdle, roDefault, leasedWithStrayIdle, downgradedNew, reauthorized, roDefault, simIdle, offNew];
+        for (const nextSnap of rapidSequence) {
+          page.rerender({ status, derived, hostOverride: makeLiveHost(nextSnap) });
+          assert.ok(countActive200() <= 1, `快速切换后活跃 200ms 定时器最多 1 个，当前 ${countActive200()}`);
+        }
+        assert.equal(countActive200(), 0, "快速切换最终回到 Off 后 200ms 定时器必须清零");
+
+        // 状态 11：切页 / 离开页面卸载立即清除活跃 200ms 定时器，切回后按当前状态正确启停
+        page.rerender({ status, derived, hostOverride: makeLiveHost(simIdle) });
+        assert.equal(countActive200(), 1);
+        page.unmount();
+        assert.equal(countActive200(), 0, "离开 AI 控制页卸载时必须立即 clearInterval");
+        ticks200 = 0;
+        await advanceClock(2000, null);
+        assert.equal(ticks200, 0, "离开页面后 2 秒内 200ms 刷新次数必须为 0");
+
+        // 重新进入页面：默认 Read-Only 0 定时器；切回 Sim-Only 重启 1 个定时器
+        const pageReturned = mount(mod.AIControlPage, { status, derived, hostOverride: makeLiveHost(roDefault) }, "zh");
+        assert.equal(countActive200(), 0, "切回页面处于 Read-Only 时不应创建 200ms 定时器");
+        pageReturned.rerender({ status, derived, hostOverride: makeLiveHost(simIdle) });
+        assert.equal(countActive200(), 1, "切回页面处于 Sim-Only 时应正常创建 200ms 定时器");
+        pageReturned.unmount();
+        assert.equal(countActive200(), 0);
+        assert.equal(created200, cleared200, `所有创建的 200ms 定时器都必须成对清理（created=${created200}, cleared=${cleared200}）`);
+
+        // 状态 12：中英文双语核对（Off / Read-Only / 已闲置降级 / 自定义落点 / 高权限空闲 / 熔断冷却）
+        for (const [label, snapCase, expectIdleCard] of [
+          ["off", offNew, false],
+          ["readOnly", roDefault, false],
+          ["idleDowngraded", downgradedNew, false],
+          ["customTargetReadOnly", roCustomTarget, true],
+          ["simOnlyIdle", simIdle, true],
+          ["downgradedWithBreaker", downgradedWithBreaker, false],
+        ]) {
+          const enView = render(mod.AIControlPage, {
+            status,
+            derived: mod.derive(status),
+            hostOverride: makeLiveHost(snapCase),
+            fixtures: { auditPage: { records: [], nextBefore: null }, cliHealth: makeCLIHealth() },
+          }, "en");
+          assert.equal(mod.hasCJK(enView.html), false, `英文模式 (${label}) 不得泄漏中文`);
+          assert.equal(enView.byTestId.has("ai-idle-timer-card"), expectIdleCard, `英文模式 (${label}) 空闲卡片可见性`);
+          if (!expectIdleCard && label !== "downgradedWithBreaker") {
+            assert.ok(enView.html.includes("No active control lease"), `英文模式 (${label}) 应显示 No active control lease`);
+          }
+          if (label === "idleDowngraded") {
+            assert.ok(enView.html.includes("Idle auto-revoke active"), "英文已闲置降级横幅");
+            assert.equal(enView.html.includes("0.0s"), false, "英文已闲置降级不得停留 0.0s");
+          }
+        }
+      } finally {
+        Date.now = origDateNow;
+        globalThis.window.setInterval = origSetInterval;
+        globalThis.window.clearInterval = origClearInterval;
+      }
     });
 
   });
