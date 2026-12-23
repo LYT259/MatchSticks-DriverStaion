@@ -4,7 +4,7 @@ import Foundation
 // 依据：allwpilib datalog 模块 DataLog.cpp/DataLog.hpp（2026-09-16 核查，读参考不复制）：
 //   头部："WPILOG"(6B) + {0x00,0x01}(版本 1.0) + extraHeader 长度 u32 LE + extraHeader
 //   记录：[headerLen u8]（= ((tsLen-1)<<4)|((payloadLen-1)<<2)|(entryLen-1)）
-//         + entry 变长 LE + payloadSize 变长 LE + timestamp 变长 LE（毫秒）+ payload
+//         + entry 变长 LE + payloadSize 变长 LE + timestamp 变长 LE（微秒）+ payload
 //   控制记录（entry 字段=0）：payload[0]=0 START（[id u32LE][name][type][metadata]，三段
 //         u32 LE 前缀字符串）；payload[0]=1 FINISH（[id u32LE]）；2 = SET_METADATA
 //   数据记录：entry≥1；double=8B LE、boolean=1B、string=u32 LE 前缀、int64=8B LE
@@ -31,14 +31,24 @@ public enum WPILogFormat {
     }
 
     public static func recordHeader(entry: UInt32, timestampMs: Int64, payloadSize: Int) -> [UInt8] {
+        recordHeader(entry: entry, timestampUs: microseconds(fromMilliseconds: timestampMs), payloadSize: payloadSize)
+    }
+
+    public static func recordHeader(entry: UInt32, timestampUs: Int64, payloadSize: Int) -> [UInt8] {
         let entryLen = varintLength(UInt64(entry))
         let payloadLen = varintLength(UInt64(payloadSize))
-        let tsLen = varintLength(UInt64(max(0, timestampMs)))
+        let tsLen = varintLength(UInt64(max(0, timestampUs)))
         var out: [UInt8] = [UInt8(((tsLen - 1) << 4) | ((payloadLen - 1) << 2) | (entryLen - 1))]
         out += fixedVarInt(UInt64(entry), length: entryLen)
         out += fixedVarInt(UInt64(payloadSize), length: payloadLen)
-        out += fixedVarInt(UInt64(max(0, timestampMs)), length: tsLen)
+        out += fixedVarInt(UInt64(max(0, timestampUs)), length: tsLen)
         return out
+    }
+
+    static func microseconds(fromMilliseconds timestampMs: Int64) -> Int64 {
+        let converted = timestampMs.multipliedReportingOverflow(by: 1_000)
+        if !converted.overflow { return converted.partialValue }
+        return timestampMs >= 0 ? Int64.max : Int64.min
     }
 
     public static func lengthPrefixedString(_ s: String) -> [UInt8] {
@@ -58,10 +68,23 @@ public final class WPILogWriter {
     private let lock = NSLock()
     private var closed = false
     private var nextEntryID: UInt32 = 1
-    private let timestampProvider: () -> Int64
+    private let timestampUsProvider: () -> Int64
+
+    public convenience init(fileURL: URL, extraHeader: Data = Data()) throws {
+        try self.init(fileURL: fileURL, extraHeader: extraHeader, timestampUsProvider: {
+            Int64(Date().timeIntervalSince1970 * 1_000_000)
+        })
+    }
+
+    public convenience init(fileURL: URL, extraHeader: Data = Data(),
+                            timestampProvider: @escaping () -> Int64) throws {
+        try self.init(fileURL: fileURL, extraHeader: extraHeader, timestampUsProvider: {
+            WPILogFormat.microseconds(fromMilliseconds: timestampProvider())
+        })
+    }
 
     public init(fileURL: URL, extraHeader: Data = Data(),
-                timestampProvider: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) throws {
+                timestampUsProvider: @escaping () -> Int64) throws {
         FileManager.default.createFile(atPath: fileURL.path, contents: nil)
         guard let handle = try? FileHandle(forWritingTo: fileURL) else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: fileURL.path])
@@ -73,14 +96,14 @@ public final class WPILogWriter {
         header += extraHeader
         try? handle.write(contentsOf: Data(header))
         self.handle = handle
-        self.timestampProvider = timestampProvider
+        self.timestampUsProvider = timestampUsProvider
     }
 
-    private func write(recordEntry: UInt32, payload: [UInt8], timestampMs: Int64? = nil) {
+    private func write(recordEntry: UInt32, payload: [UInt8], timestampUs: Int64? = nil) {
         lock.lock(); defer { lock.unlock() }
         guard !closed else { return }
-        let ts = timestampMs ?? timestampProvider()
-        var data = Data(WPILogFormat.recordHeader(entry: recordEntry, timestampMs: ts, payloadSize: payload.count))
+        let ts = timestampUs ?? timestampUsProvider()
+        var data = Data(WPILogFormat.recordHeader(entry: recordEntry, timestampUs: ts, payloadSize: payload.count))
         data.append(Data(payload))
         try? handle.write(contentsOf: data)
     }
@@ -146,8 +169,14 @@ public final class WPILogWriter {
 
 public struct WPILogRecord: Sendable, Equatable {
     public var timestampMs: Int64
+    public var timestampUs: Int64
     public var entry: UInt32
     public var payload: Data
+}
+
+public enum WPILogTimestampEncoding: Sendable, Equatable {
+    case microseconds
+    case legacyMilliseconds
 }
 
 public struct WPILogEntryInfo: Sendable, Equatable {
@@ -160,14 +189,17 @@ public struct WPILogEntryInfo: Sendable, Equatable {
 public enum WPILogDecodeError: Error, Equatable {
     case badMagic
     case truncated
+    case timestampOutOfRange
 }
 
 public struct WPILogFile {
     public var extraHeader: Data
     public var records: [WPILogRecord]
     public var entries: [WPILogEntryInfo] // START 记录解码结果
+    public var timestampEncoding: WPILogTimestampEncoding
 
-    public init(data: Data) throws {
+    public init(data: Data, timestampEncoding: WPILogTimestampEncoding = .microseconds) throws {
+        self.timestampEncoding = timestampEncoding
         var r = ByteReader(data)
         guard let magicBytes = r.bytes(6), String(decoding: magicBytes, as: UTF8.self) == WPILogFormat.magic else {
             throw WPILogDecodeError.badMagic
@@ -183,7 +215,7 @@ public struct WPILogFile {
             guard let headerLenByte = r.u8() else { throw WPILogDecodeError.truncated }
             let entryLen = Int(headerLenByte & 0x03) + 1      // bits 0-1
             let payloadLen = Int((headerLenByte >> 2) & 0x03) + 1 // bits 2-3
-            let tsLen = Int(headerLenByte >> 4) + 1            // bits 4-7（i64 毫秒需 6B，掩 2 位会截断）
+            let tsLen = Int(headerLenByte >> 4) + 1            // bits 4-7（完整 4 位长度，支持 i64 微秒）
             guard let entryBytes = r.bytes(entryLen), let payloadBytes = r.bytes(payloadLen),
                   let tsBytes = r.bytes(tsLen) else { throw WPILogDecodeError.truncated }
             var e: UInt32 = 0
@@ -194,7 +226,18 @@ public struct WPILogFile {
             for (i, b) in tsBytes.enumerated() { ts |= Int64(b) << (8 * i) }
             guard let payload = r.bytes(Int(size)) else { throw WPILogDecodeError.truncated }
 
-            records.append(WPILogRecord(timestampMs: ts, entry: e, payload: Data(payload)))
+            let timestampMs: Int64
+            let timestampUs: Int64
+            switch timestampEncoding {
+            case .microseconds:
+                timestampMs = ts / 1_000
+                timestampUs = ts
+            case .legacyMilliseconds:
+                timestampMs = ts
+                timestampUs = WPILogFormat.microseconds(fromMilliseconds: ts)
+            }
+            records.append(WPILogRecord(timestampMs: timestampMs, timestampUs: timestampUs,
+                                        entry: e, payload: Data(payload)))
 
             if e == 0, payload.count >= 5 {
                 let control = payload[0]
@@ -207,8 +250,25 @@ public struct WPILogFile {
         }
     }
 
-    public init(fileURL: URL) throws {
-        try self.init(data: try Data(contentsOf: fileURL))
+    /// 把明确由旧版本项目写出的毫秒数据迁移成标准微秒；返回新数据，不修改原文件。
+    public static func migratingLegacyMillisecondsToMicroseconds(data: Data) throws -> Data {
+        let legacy = try WPILogFile(data: data, timestampEncoding: .legacyMilliseconds)
+        let headerSize = 12 + legacy.extraHeader.count
+        guard headerSize <= data.count else { throw WPILogDecodeError.truncated }
+        var migrated = Data(data.prefix(headerSize))
+        for record in legacy.records {
+            guard record.timestampMs >= 0 else { throw WPILogDecodeError.timestampOutOfRange }
+            let timestamp = record.timestampMs.multipliedReportingOverflow(by: 1_000)
+            guard !timestamp.overflow else { throw WPILogDecodeError.timestampOutOfRange }
+            migrated.append(contentsOf: WPILogFormat.recordHeader(entry: record.entry, timestampUs: timestamp.partialValue,
+                                                                  payloadSize: record.payload.count))
+            migrated.append(record.payload)
+        }
+        return migrated
+    }
+
+    public init(fileURL: URL, timestampEncoding: WPILogTimestampEncoding = .microseconds) throws {
+        try self.init(data: try Data(contentsOf: fileURL), timestampEncoding: timestampEncoding)
     }
 }
 

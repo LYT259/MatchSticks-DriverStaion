@@ -404,8 +404,11 @@ public enum AILogExport {
             "untrackedEntries": .int(Int64(untrackedEntries)),
             "entries": .array(entryList),
         ]
-        summary["firstTimestampMs"] = minTimestamp.map { .int($0) } ?? .null
-        summary["lastTimestampMs"] = maxTimestamp.map { .int($0) } ?? .null
+        summary["timestampUnit"] = .string("microseconds")
+        summary["firstTimestampUs"] = minTimestamp.map { .int($0) } ?? .null
+        summary["lastTimestampUs"] = maxTimestamp.map { .int($0) } ?? .null
+        summary["firstTimestampMs"] = minTimestamp.map { .int($0 / 1_000) } ?? .null
+        summary["lastTimestampMs"] = maxTimestamp.map { .int($0 / 1_000) } ?? .null
         return (.object(summary), defect)
     }
 
