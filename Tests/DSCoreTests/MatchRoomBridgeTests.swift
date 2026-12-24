@@ -1627,7 +1627,17 @@ private func roomBridgeLateReadyTests() {
     feed(member.bridge, [.local(.rejected(.notEditable))])
     check(roomConsent(member.bridge), "别的请求被拒：同意不受影响")
     check(roomEventValues(member.bridge, "readyWithdrawn") == ["rejected"], "没有多出 readyWithdrawn 事件")
+    let hostSawCancelReady = RoomDisableProbe()
+    hostBridge.setRoomCommandObserverForTest { command, sender in
+        if case .member(_) = sender, case .setReady(_, _, _, false) = command { hostSawCancelReady.record("cancelReady") }
+    }
     check(roomCall(member.bridge, "set_ready", ["ready": false]).ok && !roomConsent(member.bridge), "取消 Ready：同意收回")
+    // 同步屏障（#487）：成员取消 Ready 经真实 TCP 发出，房主在已 isReady=false 时不回帧；须等房主网络读线程
+    // 实际裁决完这条命令再进 C 段开赛。传输层 onCommand 在 room.receive 与 deliver 之后调用，此刻房主仍在大厅、
+    // 该命令已裁定且不产生迟到拒绝，C 段的同意收回只可能来自本段开赛对账的 notListed。
+    let hostProcessedCancel = roomBridgeWait(2) { hostSawCancelReady.count == 1 }
+    hostBridge.setRoomCommandObserverForTest(nil)
+    check(hostProcessedCancel, "房主已收到并裁决完 B 段取消 Ready（同步屏障）")
 
     // C. 房间开赛而本机不在参赛名单里：晚到的那条 Ready 房主不会接受，同意作废，整局零使能
     member.bridge.raiseRoomConsentForTest()
@@ -1640,7 +1650,8 @@ private func roomBridgeLateReadyTests() {
     check(started.ok, "房主独自开赛（\(started.code ?? "ok")）")
     check(roomBridgeWait(2) { text(roomView(member.bridge), "snapshot.state.kind") == "armed" }, "成员收到房间的武装状态")
     check(!roomConsent(member.bridge), "房间已开赛、本机不在参赛名单里：同意作废")
-    check(roomEventValues(member.bridge, "readyWithdrawn").last == "notListed", "事件 readyWithdrawn / notListed")
+    let withdrawnReasons = roomEventValues(member.bridge, "readyWithdrawn")
+    check(withdrawnReasons.last == "notListed", "事件 readyWithdrawn / notListed（实际序列 \(withdrawnReasons)）")
     check(roomBridgeWait(8) { runState(hostBridge) == "finished" && !control(hostBridge).enabled }, "房主走完整局")
     check(!control(member.bridge).enabled && runState(member.bridge) == "idle" && member.probe.count == 0,
           "成员整局零使能、本机局次仍是 idle")
