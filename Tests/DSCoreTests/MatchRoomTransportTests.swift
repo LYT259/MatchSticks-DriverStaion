@@ -2895,14 +2895,15 @@ func matchRoomTransportRoomLostDeadlineTests() {
 
     func interruptAfterHandshake(_ scene: (clock: RoomSteppingClock, host: RoomDeadlineHost,
                                            member: MatchRoomClientTransport, outputs: RoomMailbox,
-                                           originalMember: MatchRoomMemberID)) -> Bool {
+                                           originalMember: MatchRoomMemberID),
+                                 firstRejoinClock: TimeInterval? = nil) -> Bool {
         scene.clock.set(lostAt)
         scene.member.dropLink()
         guard roomWireWait(3, until: { scene.member.stage == .hostLost && scene.member.linkState == .waiting }) else {
             check(false, "the first disconnect enters hostLost")
             return false
         }
-        scene.clock.set(firstRejoinAt)
+        scene.clock.set(firstRejoinClock ?? firstRejoinAt)
         guard roomWireWait(5, until: { scene.host.rejoins.count == 1 }) else {
             check(false, "the host actually receives the first rejoin before the deadline")
             return false
@@ -2975,15 +2976,24 @@ func matchRoomTransportRoomLostDeadlineTests() {
         checkStopped(scene.member, scene.host, label)
     }
 
+    func rejoinDigest(_ entries: [RoomDeadlineCommand]) -> String {
+        entries.map { "conn=\($0.connection)@\($0.at):\($0.command)" }.joined(separator: ", ")
+    }
+
     // 总期限之前：同一请求号跨连接重发，房主幂等确认，身份恢复；再次断线仍能正常接回。
+    // 首次重连在 deadline - 2 发出、deadline - 0.1 重试：既贴近总期限（仍早于 deadline），又保证重试距首次发出
+    // 仅 1.9s < joinTimeout(5s)、nextConnectAt（首次发出 + reconnectInterval = deadline - 1）早于重试时刻，
+    // 不会在重连发出前被 poll 按单次请求超时退回 hostLost 换新请求号（#449）。
     guard let early = scene(0x3770_0001, duplicateReplies: true) else { return }
     defer { early.member.stop(); early.host.stop() }
-    guard interruptAfterHandshake(early) else { return }
+    guard interruptAfterHandshake(early, firstRejoinClock: deadline - 2) else { return }
     early.clock.set(deadline - 0.1)
-    check(roomWireWait(5, until: { early.member.stage == .inRoom && early.host.rejoins.count == 2 }),
-          "before the deadline: the cached rejoin is sent and accepted")
-    check(early.host.rejoins.count == 2 && early.host.rejoins[0].command == early.host.rejoins[1].command,
-          "before the deadline: the retried handshake keeps its request ID and resume token")
+    let earlyAccepted = roomWireWait(5, until: { early.member.stage == .inRoom && early.host.rejoins.count == 2 })
+    let earlyRejoins = early.host.rejoins
+    check(earlyAccepted,
+          "before the deadline: the cached rejoin is sent and accepted (stage=\(early.member.stage), link=\(early.member.linkState), rejoins=[\(rejoinDigest(earlyRejoins))])")
+    check(earlyRejoins.count == 2 && earlyRejoins[0].command == earlyRejoins[1].command,
+          "before the deadline: the retried handshake keeps its request ID and resume token (count=\(earlyRejoins.count), stage=\(early.member.stage), link=\(early.member.linkState), rejoins=[\(rejoinDigest(earlyRejoins))])")
     check(early.member.memberID == early.originalMember && !early.member.isReady && early.member.match == nil
           && early.outputs.local.filter { $0 == .reattached }.count == 1,
           "before the deadline: duplicate requests and replies restore the same identity exactly once, not Ready")
@@ -2991,10 +3001,13 @@ func matchRoomTransportRoomLostDeadlineTests() {
     early.member.dropLink()
     check(roomWireWait(3, until: { early.member.stage == .hostLost }), "a second real disconnect is observed")
     early.clock.set(deadline + 2)
-    check(roomWireWait(5, until: {
+    let earlySecondAccepted = roomWireWait(5, until: {
         early.member.stage == .inRoom && early.host.rejoins.count == 3
             && early.outputs.local.filter { $0 == .reattached }.count == 2
-    }), "repeated disconnects reconnect normally with a fresh request for the new loss period")
+    })
+    let earlyAllRejoins = early.host.rejoins
+    check(earlySecondAccepted,
+          "repeated disconnects reconnect normally with a fresh request for the new loss period (stage=\(early.member.stage), rejoins=[\(rejoinDigest(earlyAllRejoins))])")
     check(early.member.memberID == early.originalMember
           && early.outputs.safety.map(\.reason) == [.hostLost, .hostLost]
           && !early.outputs.local.contains { if case .roomEnded = $0 { return true }; return false },
