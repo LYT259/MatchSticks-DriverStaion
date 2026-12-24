@@ -1444,6 +1444,11 @@ final class DSModel {
             case .lifecycleBoundary:
                 sessionEndContext = endContext ?? (.operatorDisable, "")
             }
+            // 若控制环在这次 MainActor 失能执行之前已经触发看门狗 / 自动失能 / 远端急停（事件 Task 仍在排队），
+            // 会话真实结束原因早已是那次安全事件——按源端先后记真实原因，不写成 operatorDisable 掩盖（#450）。
+            if let loopContext = aiHost.oldestUnacknowledgedLoopEndContext() {
+                sessionEndContext = (loopContext.reason, loopContext.detail)
+            }
         }
         enabled = on
         enabledSince = on ? Date() : nil
@@ -1928,6 +1933,25 @@ final class DSModel {
         handle(event)
         aiHost.acknowledgeClientEventFromMainActor(ack)
     }
+
+    private var loopAcksPendingOnMainForTest: [AIDesktopHost.ClientEventAck] = []
+
+    /// 测试入口：对应 client.eventHandler 在控制环队列上的前半段（同步进 aiHost，MainActor 的 handle 尚未执行）。
+    func deliverLoopEventToHostOnlyForTest(_ event: DSClient.Event) {
+        let ack = aiHost.handleClientEventSynchronously(event, expectMainActorAck: true)
+        loopAcksPendingOnMainForTest.append(ack)
+    }
+
+    /// 测试入口：对应随后轮到 MainActor 执行的后半段（model.handle(event) + acknowledge）。
+    func deliverMainActorEventFromLoopForTest(_ event: DSClient.Event) {
+        handle(event)
+        if !loopAcksPendingOnMainForTest.isEmpty {
+            let ack = loopAcksPendingOnMainForTest.removeFirst()
+            aiHost.acknowledgeClientEventFromMainActor(ack)
+        }
+    }
+
+    var sessionEndContextReasonForTest: SessionEndReason? { sessionEndContext?.reason }
 
     private func handle(_ event: DSClient.Event) {
         switch event {
@@ -2590,8 +2614,14 @@ final class DSModel {
             enabledSince = Date()
             log(tr("AI 已使能（%@）", hostMode.displayName))
         } else if !hostEnabled && enabled {
+            // #306 要求 fail-closed：安全事件在途时本次 50Hz poll 立即把 enabled 拉回 false（线上早已在控制环
+            // 与 aiHost 停输出，这里同步上层状态，绝不能等 handle 才失能）。但会话结束原因不能再猜兜底
+            // .autoDisable（detail 甚至是 "AI"）——优先取 aiHost 已同步收到、尚未在 MainActor handle 完的
+            // 最早循环安全事件真实上下文（看门狗→watchdog，失联→autoDisable+原 reason，急停→estop）（#450）。
             if practiceActive { cancelPracticeForSafetyStop() }
-            if sessionEndContext == nil {
+            if let loopContext = aiHost.oldestUnacknowledgedLoopEndContext() {
+                sessionEndContext = (loopContext.reason, loopContext.detail)
+            } else if sessionEndContext == nil {
                 sessionEndContext = (.autoDisable, stopReason ?? "AI")
             }
             enabled = false
@@ -2901,6 +2931,8 @@ final class DSModel {
 
     private func enabledChangedForSession(_ isOn: Bool) {
         if isOn {
+            // 新会话不继承空闲期迟到事件留下的结束原因上下文（#450）
+            sessionEndContext = nil
             // 先停下在途的上传，再做别的：使能期间控制环与网络都不该被上传打扰
             diagnosticsUploader?.pause()
             sessionRecorder.begin(manifest: sessionManifest(practice: sessionBeginIsPractice))

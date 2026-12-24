@@ -821,6 +821,157 @@ assert_absent "构建成功时不碰缓存里的旧可执行文件" "$case_dir/l
 if [ "$(grep -c 'xvfb-run' "$case_dir/log")" -eq 1 ]; then ok "冒烟恰好跑了一次"
 else bad "冒烟应当恰好跑一次：$(grep -c 'xvfb-run' "$case_dir/log")"; fi
 
+echo "== #450 test-e2e 失败诊断转存与清理接线 =="
+E2E_SCRIPT="scripts/test-e2e.sh"
+assert_contains "test-e2e 引入失败诊断保留助手" "$E2E_SCRIPT" 'source scripts/e2e-failure-diagnostics.sh'
+assert_contains "test-e2e 初始化未成功标志" "$E2E_SCRIPT" 'E2E_SUCCEEDED=0'
+e2e_success_line="$( { grep -n '^E2E_SUCCEEDED=1$' "$E2E_SCRIPT" || true; } | tail -1 | cut -d: -f1)"
+e2e_finish_line="$( { grep -n '^matchsticks_exit_guard_finish$' "$E2E_SCRIPT" || true; } | tail -1 | cut -d: -f1)"
+if [ -n "$e2e_success_line" ] && [ -n "$e2e_finish_line" ] \
+    && [ "$((e2e_finish_line - e2e_success_line))" -eq 1 ]; then
+    ok "E2E_SUCCEEDED=1 紧邻出口保护收尾设置（只在完整跑完后视为成功）"
+else
+    bad "E2E_SUCCEEDED=1 未紧邻 matchsticks_exit_guard_finish（行号 ${e2e_success_line:-无}/${e2e_finish_line:-无}）"
+fi
+assert_contains "test-e2e cleanup 仅失败时转存诊断" "$E2E_SCRIPT" 'if [ "${E2E_SUCCEEDED:-0}" != "1" ]; then'
+assert_contains "test-e2e cleanup 调用失败诊断转存" "$E2E_SCRIPT" 'preserve_e2e_failure_diagnostics'
+
+if [ -f scripts/e2e-failure-diagnostics.sh ]; then
+    diag_case="$WORK/e2e-diagnostics-case"
+    mkdir -p "$diag_case/work/support/MatchSticksDriverStaion/Sessions" "$diag_case/keep-root" "$diag_case/work/received"
+    diag_work="$diag_case/work"
+    diag_support="$diag_work/support"
+    cat > "$diag_work/e2e.log" <<'EOF_LOG'
+[12:00:01] 测试窗口已放到内建屏 (0,0)
+[12:00:05] ENABLED（Teleoperated）
+[12:00:07] 自动失能：communication lost (> 1250ms silence)
+[12:00:07] Disabled
+[12:00:09] 控制环吞吐：49.8 Hz（tx=1000 rx=1000 loss=0.0%）
+EOF_LOG
+    printf 'secret-should-not-be-copied\n' > "$diag_work/production-before.plist"
+    printf 'mock-received-log\n' > "$diag_work/receiver.log"
+    printf '{"accepted":1}\n' > "$diag_work/received/summary.json"
+    printf '{"type":"begin","id":"s1"}\n{"type":"disabled","reason":"autoDisable","detail":"communication lost (> 1250ms silence)"}\n{"type":"mark","kind":"linkDown"}\n{"type":"end","reason":"autoDisable","detail":"communication lost (> 1250ms silence)"}\n' \
+        > "$diag_support/MatchSticksDriverStaion/Sessions/session-1.mssession"
+    printf '{"type":"begin","id":"s2"}\n{"type":"end","reason":"operatorDisable"}\n' \
+        > "$diag_support/MatchSticksDriverStaion/Sessions/session-2.mssession"
+
+    # 模拟 test-e2e.sh 真实清理流程：set -e 下失败进 EXIT trap，助手内部任何报错都不得打断后续删 WORK / 释放端口锁
+    cat > "$diag_case/harness.sh" <<'EOF_HARNESS'
+#!/bin/bash
+set -euo pipefail
+source "$HELPER_PATH"
+WORK_DIR="$1"
+SUPPORT="$2"
+KEEP_BASE="$3"
+MODE="$4"
+E2E_SUCCEEDED=0
+E2E_STAGE="使能诊断记录检查"
+lock_file="$WORK_DIR.lock"
+: > "$lock_file"
+cleanup() {
+    set +e
+    if [ "${E2E_SUCCEEDED:-0}" != "1" ]; then
+        preserve_e2e_failure_diagnostics "$WORK_DIR" "$SUPPORT" "$E2E_STAGE" "$KEEP_BASE" || true
+    fi
+    rm -rf -- "$WORK_DIR"
+    rm -f -- "$lock_file"
+    return 0
+}
+trap cleanup EXIT
+if [ "$MODE" = "success" ]; then
+    E2E_SUCCEEDED=1
+    exit 0
+fi
+exit 1
+EOF_HARNESS
+
+    fail_rc=0
+    fail_out="$(HELPER_PATH="$ROOT/scripts/e2e-failure-diagnostics.sh" bash "$diag_case/harness.sh" \
+        "$diag_work" "$diag_support" "$diag_case/keep-root" fail 2>&1)" || fail_rc=$?
+    keep_dirs=( "$diag_case/keep-root"/matchsticks-e2e-failure.* )
+    keep_dir="${keep_dirs[0]}"
+    if [ "$fail_rc" -ne 0 ]; then ok "失败路径保持非零退出码（rc=${fail_rc}）"
+    else bad "失败路径被吞成 0 退出码"; fi
+    if [ ${#keep_dirs[@]} -eq 1 ] && [ -d "$keep_dir" ] && [ ! -e "$diag_work" ] && [ ! -e "$diag_work.lock" ]; then
+        ok "失败路径转存到独立目录后删除 WORK 并释放锁"
+    else
+        bad "失败路径保留目录或清理异常（dirs=${#keep_dirs[@]}）"
+    fi
+    if [ -d "$keep_dir" ]; then
+        [ -f "$keep_dir/e2e.log" ] && grep -q '自动失能：communication lost' "$keep_dir/e2e.log" \
+            && ok "失败转存包含完整应用日志（含 自动失能 原因）" \
+            || bad "失败转存缺少应用日志或关键原因行"
+        [ -f "$keep_dir/sessions/session-1.mssession" ] && [ -f "$keep_dir/sessions/session-2.mssession" ] \
+            && ok "失败转存包含全部 .mssession（不只第一份）" \
+            || bad "失败转存未完整复制所有 .mssession"
+        [ -f "$keep_dir/receiver.log" ] && [ -f "$keep_dir/upload-summary.json" ] \
+            && ok "失败转存包含替身接收端日志与汇总" \
+            || bad "失败转存缺少替身接收端上下文"
+        [ ! -e "$keep_dir/production-before.plist" ] \
+            && ok "失败转存不复制正式域设置快照" \
+            || bad "失败转存误复制了正式域设置快照"
+        [ "$(stat -f %Lp "$keep_dir" 2>/dev/null || stat -c %a "$keep_dir")" = "700" ] \
+            && ok "失败保留目录权限为 0700" \
+            || bad "失败保留目录权限不是 0700"
+    fi
+    for needle in 'communication lost (> 1250ms silence)' '自动失能' '"reason":"autoDisable"' 'session-2.mssession' '使能诊断记录检查'; do
+        case "$fail_out" in
+            *"$needle"*) ok "失败摘要输出包含关键行：$needle" ;;
+            *) bad "失败摘要输出缺少关键行：${needle}（实际：$(printf '%s' "$fail_out" | tail -20)）" ;;
+        esac
+    done
+
+    # 成功路径：即使调用保留入口的条件成立与否，E2E_SUCCEEDED=1 时 cleanup 不生成任何保留目录
+    mkdir -p "$diag_case/work2"
+    success_out="$(HELPER_PATH="$ROOT/scripts/e2e-failure-diagnostics.sh" bash "$diag_case/harness.sh" \
+        "$diag_case/work2" "$diag_case/no-support" "$diag_case/keep-root" success 2>&1)" || success_out="rc=$?"
+    if [ "$(find "$diag_case/keep-root" -maxdepth 1 -name 'matchsticks-e2e-failure.*' | wc -l | tr -d ' ')" -eq 1 ] \
+        && [ ! -e "$diag_case/work2" ] && [ -z "$success_out" ]; then
+        ok "成功路径不生成失败诊断目录且清理临时目录"
+    else
+        bad "成功路径残留或产生了额外诊断目录"
+    fi
+
+    # 鲁棒性：WORK 为空/不存在、日志缺失、.mssession 截断损坏时，在 set -euo pipefail 下仍返回 0 且不中断后续清理
+    robust_out="$(
+        set -euo pipefail
+        source "$ROOT/scripts/e2e-failure-diagnostics.sh"
+        preserve_e2e_failure_diagnostics "" "" "预检" "$diag_case/keep-root"
+        mkdir -p "$diag_case/corrupt-work/sessions-tmp"
+        preserve_e2e_failure_diagnostics "$diag_case/no-such-work" "$diag_case/no-such-support" "早期失败" "$diag_case/keep-root"
+        mkdir -p "$diag_case/corrupt-work/sup/MatchSticksDriverStaion/Sessions"
+        printf '{"type":"begin"}\n{"type":"end","rea' > "$diag_case/corrupt-work/sup/MatchSticksDriverStaion/Sessions/broken.mssession"
+        preserve_e2e_failure_diagnostics "$diag_case/corrupt-work" "$diag_case/corrupt-work/sup" "损坏记录" "$diag_case/keep-root" >/dev/null 2>&1
+        echo "ROBUST_OK"
+    )" || robust_out="FAILED:$robust_out"
+    case "$robust_out" in
+        *ROBUST_OK*) ok "空路径、缺失日志与截断 .mssession 下保留函数仍安全返回 0" ;;
+        *) bad "保留函数在异常输入下中断：$robust_out" ;;
+    esac
+fi
+
+echo "== #450 check-session-log 失败详情与 .mssession 选取顺序 =="
+assert_contains "test-e2e 按文件名排序取最早 .mssession" scripts/test-e2e.sh \
+    "find \"\$DIAG_DIR\" -type f -name '*.mssession' -print 2>/dev/null | LC_ALL=C sort"
+cs_case="$WORK/check-session-log-450"
+mkdir -p "$cs_case"
+cat > "$cs_case/auto.mssession" <<'EOF_CS'
+{"type":"begin","format":1,"simulator":true}
+{"type":"ticks","runs":[[100,1,0.0]]}
+{"type":"disabled","t":2.1,"reason":"autoDisable","detail":"communication lost (> 1250ms silence)"}
+{"type":"end","reason":"autoDisable","detail":"communication lost (> 1250ms silence)","summary":{"enabledMs":2100,"enabledTicks":100,"sendFailures":0,"linkLostWhileEnabled":1,"uncleanExit":false}}
+EOF_CS
+cs_out="$(python3 scripts/check-session-log.py "$cs_case/auto.mssession" 2>&1)" && cs_rc=0 || cs_rc=$?
+if [ "$cs_rc" -ne 0 ]; then ok "autoDisable 记录在 check-session-log 仍判失败（不放宽门禁）"
+else bad "autoDisable 记录被 check-session-log 放行（安全门禁被削弱）"; fi
+for needle in 'communication lost (> 1250ms silence)' '2100ms' '100' 'linkLostWhileEnabled=1'; do
+    case "$cs_out" in
+        *"$needle"*) ok "check-session-log 失败说明直接带出底层线索：$needle" ;;
+        *) bad "check-session-log 失败说明缺少线索 ${needle}（实际：${cs_out}）" ;;
+    esac
+done
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     echo "validation script tests: $PASS passed"
