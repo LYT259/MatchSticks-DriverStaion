@@ -275,6 +275,7 @@ func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     aiIssue316ModeSwitchAtomicityTests(check)
     aiIssue367PendingModeEnableTests(check)
     aiIssue431HostLifecycleAndAuditLockTests(check)
+    aiIssue440DisableResurrectionTests(check)
     aiIssue348AuditExportTests(check)
     aiIssue403EnableDenialLocalizationTests(check)
     aiIssue397IdleCountdownUITests(check)
@@ -1957,6 +1958,187 @@ private func aiIssue431HostLifecycleAndAuditLockTests(_ check: @MainActor (@auto
         _ = blocked.cutOffAI()
     } catch {
         check(false, "#431(busy-diag): 异常 \(error)")
+    }
+}
+
+// MARK: 8e-3. #440 回归：AI 失能/撤租/断会话后，过期 MainActor enabled=true 不得复活控制快照使能位
+
+@MainActor
+private func aiIssue440DisableResurrectionTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let root = makeShortTempDir("msai-440-latch") else { check(false, "#440(latch) 夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    func callWithoutDrainingMainActor(_ ipc: AIIPCClient, method: String, params: AIJSON = [:]) -> AIJSON? {
+        final class Box: @unchecked Sendable {
+            let lock = NSLock()
+            var value: AIJSON?
+            func set(_ v: AIJSON?) { lock.lock(); value = v; lock.unlock() }
+            func get() -> AIJSON? { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            box.set(try? ipc.call(method, params: params))
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + 3.0) == .success else { return nil }
+        return box.get()
+    }
+
+    var simPolicy = AIPolicy.preset(.simOnly)
+    simPolicy.guardrails.requirePerEnableApproval = false
+    simPolicy.guardrails.leaseIntervalSeconds = 1.0
+
+    // 1) IPC disable 后在异步 syncStateFromAIHost 到达前触发 50Hz pollAndPublishSnapshot 与遥测 didSet
+    do {
+        let dir = root.appendingPathComponent("ipc-disable", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let robot = AISimRobot()
+        try robot.start()
+        defer { robot.stop() }
+        guard let endpoint = robot.endpoint else { check(false, "#440(latch): 仿真端点不可用"); return }
+        let client = DSClient()
+        client.updateConfig { c in
+            c.controlPort = endpoint.controlPort
+            c.responsePort = 0
+            c.tcpPort = 0
+        }
+        let model = makeTestAIModel(dir: dir, client: client, ntPort: endpoint.ntPort)
+        model.aiLifecycleMonitorOverrideForTest = true
+        model.manualIP = "127.0.0.1"
+        model.protocolKind = .ni
+        model.startClientForAITest()
+        defer {
+            _ = model.cutOffAI()
+            model.stopClientForAITest()
+        }
+        guard pumpMainRunLoop(model, timeout: 3.0, until: {
+            model.commConnected && model.robotTrace.hasRobotCode && model.watchdogHealthy
+        }) else {
+            check(false, "#440(latch): 回环仿真建链失败")
+            return
+        }
+        if let err = applyPolicyAndStartAIListening(model, policy: simPolicy) {
+            check(false, "#440(latch): \(err)")
+            return
+        }
+        var opts = AIIPCClient.Options()
+        opts.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+        let ipc = AIIPCClient(endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path), options: opts)
+        try ipc.connect()
+        defer { ipc.close() }
+
+        // 1a) IPC disable 后未排空主线程通知时立即 50Hz pollAndPublishSnapshot（复现 #440 6 项连锁失败首因）
+        _ = try callIPC(ipc, model: model, method: "enable", params: ["duration": 3])
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && robot.isEnabledNow }),
+              "#440(poll): 前置 AI 已使能且仿真端确认")
+        let disableReply = callWithoutDrainingMainActor(ipc, method: "disable")
+        check(disableReply?["disabled"] == true, "#440(poll): IPC disable 已在宿主侧完成撤租")
+        check(model.enabled, "#440(poll): 主线程尚未排空异步通知，model.enabled 仍为过期 true")
+        model.pollAndPublishSnapshot()
+        check(!model.latestPublishedSnapshotEnabled && !model.enabled,
+              "#440(poll): 50Hz poll 不得把过期 model.enabled=true 写回控制快照（snap=\(model.latestPublishedSnapshotEnabled), model=\(model.enabled)）")
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { !model.enabled && !robot.isEnabledNow && !model.robotStatus.enabled }),
+              "#440(poll): 仿真机器人确认失能")
+
+        // 1b) IPC disable 后未排空主线程通知时立即触发遥测 didSet（syncAIContextMirror -> updateContextFromMainActor）
+        _ = try callIPC(ipc, model: model, method: "enable", params: ["duration": 3])
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && robot.isEnabledNow }),
+              "#440(didSet): 前置 AI 再次使能")
+        let disableReply2 = callWithoutDrainingMainActor(ipc, method: "disable")
+        check(disableReply2?["disabled"] == true, "#440(didSet): IPC disable 已完成撤租")
+        check(model.enabled, "#440(didSet): 主线程仍持过期 model.enabled=true")
+        model.robotStatus.enabled = true
+        check(!model.latestPublishedSnapshotEnabled && !model.enabled,
+              "#440(didSet): 遥测 didSet 不得把过期 model.enabled=true 写回控制快照（snap=\(model.latestPublishedSnapshotEnabled), model=\(model.enabled)）")
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { !model.enabled && !robot.isEnabledNow && !model.robotStatus.enabled }),
+              "#440(didSet): 仿真机器人确认失能")
+    } catch {
+        check(false, "#440(ipc-disable): 异常 \(error)")
+    }
+
+    // 2) 租约到期与 IPC 会话断开后，未排空主线程通知前触发 50Hz poll 不得复活使能；同步失能后人工与 Practice 使能照常可用
+    do {
+        let dir = root.appendingPathComponent("lease-and-detach", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let clock = AIManualClock()
+        let client = DSClient()
+        let model = makeTestAIModel(dir: dir, client: client, clock: clock)
+        model.aiLifecycleMonitorOverrideForTest = true
+        model.manualIP = "127.0.0.1"
+        model.protocolKind = .ni
+        model.commState = .connected(host: "127.0.0.1")
+        model.robotTrace.hasRobotCode = true
+        if let err = applyPolicyAndStartAIListening(model, policy: simPolicy) {
+            check(false, "#440(lease-detach): \(err)")
+            return
+        }
+        defer { _ = model.cutOffAI() }
+
+        var opts = AIIPCClient.Options()
+        opts.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+        let ipc1 = AIIPCClient(endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path), options: opts)
+        try ipc1.connect()
+        defer { ipc1.close() }
+
+        // 2a) 租约到期由控制环 snapshotProvider 发现并停机，主线程仍持过期 enabled=true 时 50Hz poll 不得复活使能
+        _ = try callIPC(ipc1, model: model, method: "enable", params: ["duration": 3])
+        check(pumpMainRunLoop(model, timeout: 1.5, until: { model.enabled && model.aiEngaged }),
+              "#440(lease-expired): 前置 AI 使能已同步到主线程")
+        clock.advance(by: 1.1)
+        let expiredSnap = client.snapshotProvider()
+        check(!expiredSnap.control.enabled && !model.aiEngaged, "#440(lease-expired): 控制环读快照时立即触发租约到期失能")
+        check(model.enabled, "#440(lease-expired): 主线程尚未排空通知，model.enabled 仍为过期 true")
+        model.pollAndPublishSnapshot()
+        check(!model.latestPublishedSnapshotEnabled && !model.enabled,
+              "#440(lease-expired): 租约到期后 50Hz poll 保持失能不复活（snap=\(model.latestPublishedSnapshotEnabled), model=\(model.enabled)）")
+        check(model.resumeAI(), "#440(lease-expired): 租约到期后允许恢复 AI（\(aiDiagnosticDetail(model))）")
+
+        // 2b) AI 会话异常断开触发 aiDetach 后，主线程仍持过期 enabled=true 时 50Hz poll 不得复活使能
+        _ = try callIPC(ipc1, model: model, method: "enable", params: ["duration": 3])
+        check(pumpMainRunLoop(model, timeout: 1.5, until: { model.enabled && model.aiEngaged }),
+              "#440(session-closed): 前置 AI 再次使能")
+        ipc1.close()
+        let detachDeadline = Date().addingTimeInterval(2.0)
+        while model.aiEngaged && Date() < detachDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        check(!model.aiEngaged, "#440(session-closed): 宿主已检测到对端断开并撤租")
+        check(model.enabled, "#440(session-closed): 主线程尚未排空通知，model.enabled 仍为过期 true")
+        model.pollAndPublishSnapshot()
+        check(!model.latestPublishedSnapshotEnabled && !model.enabled,
+              "#440(session-closed): 会话断开后 50Hz poll 保持失能不复活（snap=\(model.latestPublishedSnapshotEnabled), model=\(model.enabled)）")
+        check(model.resumeAI(), "#440(session-closed): 会话断开清理后允许恢复 AI（\(aiDiagnosticDetail(model))）")
+
+        // 2c) 阳性对照：AI 快速 enable+disable（主线程全程未见 enabled=true）后，人工与 Practice 使能均不被闩锁误伤
+        let ipc2 = AIIPCClient(endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path), options: opts)
+        try ipc2.connect()
+        defer { ipc2.close() }
+        check(callWithoutDrainingMainActor(ipc2, method: "enable", params: ["duration": 3]) != nil,
+              "#440(positive): AI 快速使能成功")
+        check(callWithoutDrainingMainActor(ipc2, method: "disable")?["disabled"] == true,
+              "#440(positive): AI 立即失能成功")
+        check(!model.enabled, "#440(positive): 主线程期间保持 enabled=false")
+        model.setEnabled(true)
+        check(model.enabled && model.latestPublishedSnapshotEnabled,
+              "#440(positive): 人工显式使能照常放行")
+        model.setEnabled(false)
+        check(model.resumeAI(), "#440(positive): 操作员失能暂停 AI 后恢复供 Practice 对照")
+
+        // Practice 自动使能（soundSource == .automatic）在 AI 快速 enable+disable 后同样正常放行
+        check(callWithoutDrainingMainActor(ipc2, method: "enable", params: ["duration": 3]) != nil,
+              "#440(positive-practice): AI 快速使能成功")
+        check(callWithoutDrainingMainActor(ipc2, method: "disable")?["disabled"] == true,
+              "#440(positive-practice): AI 立即失能成功")
+        model.practiceSeasonYear = 2025
+        model.practiceStartDelay = 0
+        model.practiceAutoTime = 2
+        model.startPractice()
+        check(model.practiceActive && model.enabled && model.latestPublishedSnapshotEnabled,
+              "#440(positive-practice): Practice 自动使能照常放行")
+        model.aStop()
+    } catch {
+        check(false, "#440(lease-detach): 异常 \(error)")
     }
 }
 
