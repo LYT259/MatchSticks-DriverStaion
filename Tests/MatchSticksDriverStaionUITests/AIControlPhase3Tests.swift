@@ -2230,6 +2230,50 @@ private func aiIssue440DisableResurrectionTests(_ check: @MainActor (@autoclosur
     } catch {
         check(false, "#440(lease-detach): 异常 \(error)")
     }
+
+    // 3) #491：AI 为 Off 或曾切断后，纯人工使能触发看门狗等安全停机时，闩锁保持 fail-closed，
+    //    但不得输出不相关的「AI 控制已停止」日志（也不得泄漏更早历史 AI 会话的 lastStop）
+    do {
+        let dir = root.appendingPathComponent("non-ai-watchdog", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let client = DSClient()
+        let model = makeTestAIModel(dir: dir, client: client)
+        model.aiLifecycleMonitorOverrideForTest = true
+        model.manualIP = "127.0.0.1"
+        model.protocolKind = .ni
+        model.commState = .connected(host: "127.0.0.1")
+        model.robotTrace.hasRobotCode = true
+
+        // 3a) AI 从未开启（Off），纯人工使能后控制环发生看门狗停机
+        model.setEnabled(true)
+        check(model.enabled && model.latestPublishedSnapshotEnabled, "#491(off): 纯人工使能成功")
+        let beforeOffLogs = model.dsEvents.count
+        model.deliverLoopEventToHostOnlyForTest(.watchdogTripped(frozenSeconds: 0.3))
+        model.pollAndPublishSnapshot()
+        let offNewLogs = model.dsEvents.dropFirst(beforeOffLogs).map(\.text)
+        check(!model.enabled && !model.latestPublishedSnapshotEnabled, "#491(off): 闩锁仍立即 fail-closed 失能")
+        check(!offNewLogs.contains(where: { $0.contains("AI 控制已停止") || $0.contains("AI control stopped") }),
+              "#491(off): AI 关闭时纯人工看门狗停机不得误记 AI 停止日志（实际新增：\(offNewLogs)）")
+        model.deliverMainActorEventFromLoopForTest(.watchdogTripped(frozenSeconds: 0.3))
+        model.handleClientEventForTest(.watchdogRecovered)
+
+        // 3b) 历史曾开过 AI 并紧急切断（ai.lastStop == "cutoff"），切回 Off 后纯人工使能再触发看门狗
+        check(applyPolicyAndStartAIListening(model, policy: simPolicy) == nil, "#491(history): 历史 AI 监听启动")
+        check(model.cutOffAI(), "#491(history): 紧急切断留下历史 lastStop")
+        model.setEnabled(true)
+        check(model.enabled && model.latestPublishedSnapshotEnabled, "#491(history): 切断回 Off 后纯人工使能成功")
+        let beforeHistLogs = model.dsEvents.count
+        model.deliverLoopEventToHostOnlyForTest(.watchdogTripped(frozenSeconds: 0.3))
+        model.pollAndPublishSnapshot()
+        let histNewLogs = model.dsEvents.dropFirst(beforeHistLogs).map(\.text)
+        check(!model.enabled && !model.latestPublishedSnapshotEnabled, "#491(history): 闩锁仍立即 fail-closed 失能")
+        check(!histNewLogs.contains(where: { $0.contains("AI 控制已停止") || $0.contains("AI control stopped") }),
+              "#491(history): 历史切断后纯人工看门狗停机不得泄漏旧 lastStop 日志（实际新增：\(histNewLogs)）")
+        model.deliverMainActorEventFromLoopForTest(.watchdogTripped(frozenSeconds: 0.3))
+        model.handleClientEventForTest(.watchdogRecovered)
+    } catch {
+        check(false, "#491: 异常 \(error)")
+    }
 }
 
 // MARK: 8e-4. #440 / #451 回归：回环测试夹具心跳替身与看门狗真触发对照（不削弱生产 200ms 看门狗）
