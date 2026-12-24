@@ -24,9 +24,10 @@ REMOTE_DIR="/tmp/matchsticks-driver-staion-validation.abc123"
 
 make_fixture() { # $1=名称；向 stdout 输出临时夹具目录
     local dir="$WORK/$1"
-    mkdir -p "$dir/scripts" "$dir/bin" "$dir/.github/workflows" "$dir/tmp"
+    mkdir -p "$dir/scripts" "$dir/bin" "$dir/.github/workflows" "$dir/tmp" "$dir/app/node_modules"
     cp scripts/validate-all.sh scripts/exit-guard.sh "$dir/scripts/"
     printf '%s\n' '#!/bin/sh' 'exit 0' > "$dir/scripts/test-core.sh"
+    printf '%s\n' '#!/bin/sh' 'printf "tauri-step-ran\n" >> "$VALIDATION_TEST_LOG"' 'exit 0' > "$dir/scripts/test-tauri-shell.sh"
     : > "$dir/Package.swift"
     printf '%s\n' "$SHA" > "$dir/head"
     printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' > "$dir/df.txt"
@@ -108,6 +109,15 @@ case "$*" in
     *) echo "unexpected gh args: $*" >&2; exit 46 ;;
 esac
 EOF
+
+    local ttool
+    for ttool in cargo node npx npm; do
+        cat > "$dir/bin/$ttool" <<EOF_TOOL
+#!/bin/bash
+printf '${ttool}\\t%s\\n' "\$*" >> "\$VALIDATION_TEST_LOG"
+exit 0
+EOF_TOOL
+    done
     chmod +x "$dir/bin/"*
     printf '%s\n' "$dir"
 }
@@ -502,6 +512,11 @@ assert_contains "manifest cache 固定在本次包的 build 目录" "$case_dir/c
 assert_contains "Clang module cache 指向本次远端目录" "$case_dir/commands.log" "CLANG_MODULE_CACHE_PATH='$REMOTE_DIR/clang-module-cache'"
 assert_contains "全部 test-*.sh 仍自动发现并执行" "$case_dir/commands.log" 'auto-discovered'
 assert_contains "Mac 脚本的 stderr 照常透传" "$case_dir/stdout" 'auto-discovered-stderr-marker'
+assert_contains "清单中的 test-tauri-shell 空壳被执行" "$case_dir/commands.log" 'tauri-step-ran'
+assert_contains "commands.log 以制表符分隔命令名（工具断言阳性对照）" "$case_dir/commands.log" $'git\t'
+assert_absent "预检只静态查 cargo 而不执行它" "$case_dir/commands.log" $'cargo\t'
+assert_absent "预检只静态查 node/npx 而不执行它们" "$case_dir/commands.log" $'node\t'
+assert_absent "预检不自动调用 npm" "$case_dir/commands.log" $'npm\t'
 # 下面两条先证明两行对照确实到了 validate-all 的输出里；「全 mock 三端流程通过」才说明它们没被当成被吞掉的错误
 assert_contains "对照：作业被信号结束的通报确实在输出里" "$case_dir/stdout" '4242 Terminated: 15'
 assert_contains "对照：别的目录下同名脚本的报错确实在输出里" "$case_dir/stdout" 'TYPO: unbound variable'
@@ -616,6 +631,130 @@ fi
 assert_contains "云端结果明确标为 GitHub Ubuntu" "$case_dir/stdout" 'Linux GitHub Actions ubuntu-24.04 DSCoreTests'
 assert_contains "云端结果不冒充实体验证" "$case_dir/stdout" '用户已批准'
 assert_absent "批准 fallback 后不跑实体 Linux 测试" "$case_dir/commands.log" 'scripts/test-core.sh'
+
+echo "== #490 validate-all：清单含 test-tauri-shell.sh 时预检先查 app/node_modules 与 cargo/node/npx =="
+mark_all_steps_logging() { # $1=夹具目录：所有 Mac 测试桩都只记 STEP_RAN 并退出 0
+    local script
+    for script in "$1"/scripts/test-*.sh; do
+        printf '%s\n' '#!/bin/sh' 'printf "STEP_RAN %s\n" "$0" >> "$VALIDATION_TEST_LOG"' 'exit 0' > "$script"
+    done
+}
+
+prepare_tauri_minbin() { # $1=夹具目录 $2...=额外保留的 Tauri 工具（从夹具 bin 复制）
+    local dir="$1" minbin="$1/minbin" tool src
+    shift
+    rm -rf "$minbin"
+    mkdir -p "$minbin"
+    for tool in git swift ssh gh; do
+        cp "$dir/bin/$tool" "$minbin/$tool"
+    done
+    for tool in mkfifo mktemp rm rmdir dirname sort cat tr sed awk grep head tail sh bash wc sleep; do
+        src="$(command -v "$tool" 2>/dev/null || true)"
+        if [ -n "$src" ]; then ln -sf "$src" "$minbin/$tool"; fi
+    done
+    for tool in ${@+"$@"}; do
+        [ -n "$tool" ] || continue
+        cp "$dir/bin/$tool" "$minbin/$tool"
+    done
+}
+
+run_validation_with_path() { # $1=夹具目录 $2=PATH
+    (
+        cd "$1"
+        PATH="$2" \
+        MATCHSTICKS_DS_LINUX_SSH_HOST=fixture-host \
+        MATCHSTICKS_DS_LINUX_SWIFT_BIN=/opt/swift/bin/swift \
+        GIT_TERMINAL_PROMPT=1 \
+        VALIDATION_TEST_HEAD="$1/head" \
+        VALIDATION_TEST_LOG="$1/commands.log" \
+        VALIDATION_TEST_DF="$1/df.txt" \
+        VALIDATION_TEST_SHA="$SHA" \
+        VALIDATION_TEST_CHANGED_SHA="$CHANGED_SHA" \
+        VALIDATION_TEST_REMOTE_DIR="$REMOTE_DIR" \
+        TMPDIR="$1/tmp" \
+            /bin/bash scripts/validate-all.sh >"$1/stdout" 2>&1
+    )
+}
+
+assert_tauri_preflight_zero_side_effects() { # $1=夹具目录 $2=描述前缀
+    assert_absent "$2：0 个测试脚本被执行" "$1/commands.log" 'STEP_RAN'
+    assert_absent "$2：0 次 swift 调用（Mac 构建未开始）" "$1/commands.log" $'swift\t'
+    assert_absent "$2：0 条 SSH" "$1/commands.log" $'ssh\t'
+    assert_absent "$2：0 次 gh 调用" "$1/commands.log" $'gh\t'
+    assert_absent "$2：0 次 scp 调用" "$1/commands.log" 'scp'
+    assert_absent "$2：未到 git ls-remote（预检最早阶段即停）" "$1/commands.log" 'ls-remote'
+    assert_absent "$2：未调用 cargo 桩" "$1/commands.log" $'cargo\t'
+    assert_absent "$2：未调用 node 桩" "$1/commands.log" $'node\t'
+    assert_absent "$2：未调用 npm 自动安装" "$1/commands.log" $'npm\t'
+}
+
+# 负向 1：缺 app/node_modules（工具齐全）——预检立刻失败且指引 npm ci，绝不自动跑 npm ci
+case_dir="$(make_fixture tauri-no-nm)"
+mark_all_steps_logging "$case_dir"
+rm -rf "$case_dir/app/node_modules"
+pf_rc=0
+run_validation_with_path "$case_dir" "$case_dir/bin:$PATH" || pf_rc=$?
+if [ "$pf_rc" -ne 0 ]; then ok "缺 app/node_modules 时预检立即非零失败（rc=${pf_rc}）"
+else bad "缺 app/node_modules 时预检仍通过（#490 原样）"; fi
+assert_contains "缺 node_modules 报错点名 app/node_modules" "$case_dir/stdout" 'app/node_modules'
+assert_contains "缺 node_modules 报错给出 cd app && npm ci 指引" "$case_dir/stdout" 'cd app && npm ci'
+assert_contains "缺 node_modules 报错属预检失败且声明未跑测试/SSH/Actions" "$case_dir/stdout" '预检失败'
+assert_contains "缺 node_modules 报错点名 scripts/test-tauri-shell.sh" "$case_dir/stdout" 'scripts/test-tauri-shell.sh'
+assert_tauri_preflight_zero_side_effects "$case_dir" "缺 app/node_modules"
+
+# 负向 2：node_modules 在，但缺 cargo 与 node —— 一次性列全缺失项后立即失败
+case_dir="$(make_fixture tauri-no-tools)"
+mark_all_steps_logging "$case_dir"
+prepare_tauri_minbin "$case_dir" npx   # minbin 只有 npx，没有 cargo 与 node
+pf_rc=0
+run_validation_with_path "$case_dir" "$case_dir/minbin" || pf_rc=$?
+if [ "$pf_rc" -ne 0 ]; then ok "缺 cargo/node 时预检立即非零失败（rc=${pf_rc}）"
+else bad "缺 cargo/node 时预检仍通过"; fi
+assert_contains "缺工具报错点名 cargo" "$case_dir/stdout" 'cargo'
+assert_contains "缺工具报错点名 node" "$case_dir/stdout" 'node'
+assert_absent "node_modules 存在时不误报缺 app/node_modules" "$case_dir/stdout" '前置缺失（app/node_modules'
+assert_tauri_preflight_zero_side_effects "$case_dir" "缺 cargo/node"
+
+# 负向 3：只缺 npx（cargo、node、node_modules 都在）——同样被预检拦下
+case_dir="$(make_fixture tauri-no-npx)"
+mark_all_steps_logging "$case_dir"
+prepare_tauri_minbin "$case_dir" cargo node
+pf_rc=0
+run_validation_with_path "$case_dir" "$case_dir/minbin" || pf_rc=$?
+if [ "$pf_rc" -ne 0 ]; then ok "只缺 npx 时预检也拦截（rc=${pf_rc}）"
+else bad "只缺 npx 时预检仍放行"; fi
+assert_contains "缺 npx 报错点名 npx" "$case_dir/stdout" 'npx'
+assert_absent "cargo 存在时不误报 cargo 缺失（缺项括号内）" "$case_dir/stdout" '前置缺失（cargo'
+assert_tauri_preflight_zero_side_effects "$case_dir" "只缺 npx"
+
+# 条件跳过 1：清单不含 test-tauri-shell.sh（删掉该脚本）——即使 node_modules 与工具都缺，预检也不查它们
+case_dir="$(make_fixture tauri-not-in-list)"
+mark_all_steps_logging "$case_dir"
+rm -f "$case_dir/scripts/test-tauri-shell.sh"
+rm -rf "$case_dir/app/node_modules"
+prepare_tauri_minbin "$case_dir"   # 不含 cargo/node/npx
+if run_validation_with_path "$case_dir" "$case_dir/minbin"; then
+    ok "清单不含 test-tauri-shell.sh 时跳过 Tauri 前置检查，三端 mock 流程照常通过"
+else
+    bad "清单不含 test-tauri-shell.sh 却误查 Tauri 前置：$(cat "$case_dir/stdout")"
+fi
+assert_contains "条件跳过对照：测试脚本确实执行了（STEP_RAN 日志器有效）" "$case_dir/commands.log" 'STEP_RAN'
+
+# 条件跳过 2：正常夹具（有 test-tauri-shell.sh + 空 app/node_modules + 桩工具）照常全过
+case_dir="$(make_fixture tauri-preflight-ok)"
+mark_all_steps_logging "$case_dir"
+if run_validation_with_path "$case_dir" "$case_dir/bin:$PATH"; then
+    ok "Tauri 前置齐备时预检通过并执行 test-tauri-shell.sh"
+else
+    bad "Tauri 前置齐备时预检误拒：$(cat "$case_dir/stdout")"
+fi
+assert_contains "条件通过对照：test-tauri-shell.sh 被调用" "$case_dir/commands.log" 'STEP_RAN'
+if grep 'STEP_RAN' "$case_dir/commands.log" | grep -q 'test-tauri-shell.sh'; then
+    ok "条件通过对照：STEP_RAN 明确覆盖到 test-tauri-shell.sh"
+else
+    bad "条件通过对照未跑到 test-tauri-shell.sh"
+fi
+assert_absent "Tauri 前置齐备时仍不自动跑 npm ci" "$case_dir/commands.log" $'npm\t'
 
 echo "== 本机测试环境：统一内建屏与静音 =="
 assert_contains "validate-all 给全部 Mac 测试统一落屏" scripts/validate-all.sh \
