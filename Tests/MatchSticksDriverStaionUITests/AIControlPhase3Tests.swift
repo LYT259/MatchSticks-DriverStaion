@@ -176,11 +176,68 @@ private func makeAIResponsePacket(estop: Bool = false, enabled: Bool = false, ha
     return NICodec.decodeResponse(w.data)
 }
 
+/// 仅用于无主消息循环的回环测试夹具（#440 / #451，与 DSCoreTests #342 同理）：
+/// 测试二进制不调用 `DSModel.start()` / `installTimers()`，主线程在 `ipc.connect()`、
+/// 阻塞等待或高负载调度期间无法持续调用 `beatHeartbeatForAITest()`，会导致 `DSClient`
+/// 真实的 200ms 看门狗误触发。生产看门狗与安全门逻辑原样不动，夹具退出时同步停表。
+private final class AITestHeartbeatKeeper: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "matchsticks.driverstaion.uitest.ai-heartbeat", qos: .userInteractive)
+    private var timer: DispatchSourceTimer?
+
+    init(model: DSModel) {
+        model.beatHeartbeatForAITest()
+        let source = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+        source.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20), leeway: .milliseconds(2))
+        source.setEventHandler { [weak model] in
+            model?.beatHeartbeatForAITest()
+        }
+        timer = source
+        source.resume()
+    }
+
+    func stop() {
+        queue.sync {
+            timer?.cancel()
+            timer = nil
+        }
+    }
+
+    deinit {
+        stop()
+    }
+}
+
+private final class AITestFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    func set() {
+        lock.lock()
+        value = true
+        lock.unlock()
+    }
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+@MainActor
+private func aiLoopbackSafetyReady(_ model: DSModel) -> Bool {
+    let safety = model.aiState.safety
+    return model.commConnected && model.robotTrace.hasRobotCode && model.watchdogHealthy
+        && safety.connected && safety.loopback && safety.watchdogHealthy
+        && safety.globalStopReady && safety.monitored && !safety.estop && !safety.remoteEstop
+}
+
 @MainActor
 private func withLoopbackAISession(
     policy: AIPolicy,
     _ check: @MainActor (@autoclosure () -> Bool, String) -> Void,
     label: String,
+    beforePolicyDelay: TimeInterval = 0,
     body: @MainActor (DSModel, AIIPCClient, AISimRobot, TestStopTap, URL) throws -> Void
 ) {
     guard let dir = makeShortTempDir("msai") else {
@@ -208,21 +265,31 @@ private func withLoopbackAISession(
         model.aiLifecycleMonitorOverrideForTest = true
         model.manualIP = "127.0.0.1"
         model.protocolKind = .ni
+        let heartbeatKeeper = AITestHeartbeatKeeper(model: model)
         model.startClientForAITest()
-        defer { model.stopClientForAITest() }
+        defer {
+            heartbeatKeeper.stop()
+            model.stopClientForAITest()
+        }
 
         guard pumpMainRunLoop(model, timeout: 3.0, until: {
-            model.commConnected && model.robotTrace.hasRobotCode
+            aiLoopbackSafetyReady(model)
         }) else {
-            check(false, "AI \(label): 本机仿真机器人建链并回报 robotCode")
+            check(false, "AI \(label): 本机仿真机器人建链并满足安全前置（\(aiDiagnosticDetail(model))）")
             return
         }
+        if beforePolicyDelay > 0 {
+            Thread.sleep(forTimeInterval: beforePolicyDelay)
+            _ = pumpMainRunLoop(model, timeout: 1.5, until: {
+                aiLoopbackSafetyReady(model)
+            })
+        }
         guard model.applyAIPolicy(policy) else {
-            check(false, "AI \(label): 应用策略失败（\(model.aiLastError ?? "unknown")）")
+            check(false, "AI \(label): 应用策略失败（\(aiDiagnosticDetail(model))）")
             return
         }
         guard model.startAIListening() else {
-            check(false, "AI \(label): 启动 IPC 监听失败（\(model.aiLastError ?? "unknown")）")
+            check(false, "AI \(label): 启动 IPC 监听失败（\(aiDiagnosticDetail(model))）")
             return
         }
         var ipcOptions = AIIPCClient.Options()
@@ -243,7 +310,7 @@ private func withLoopbackAISession(
 @MainActor
 private func aiDiagnosticDetail(_ model: DSModel) -> String {
     let safety = model.aiState.safety
-    return "aiLastError=\(model.aiLastError ?? "nil"), level=\(model.aiState.configuredLevel.rawValue)/\(model.aiState.effectiveLevel.rawValue), listening=\(model.aiState.listening), paused=\(model.aiState.paused), lastStop=\(model.aiState.lastStop ?? "nil"), safety(conn=\(safety.connected), loopback=\(safety.loopback), wd=\(safety.watchdogHealthy), stop=\(safety.globalStopReady), mon=\(safety.monitored), estop=\(safety.estop), remoteEstop=\(safety.remoteEstop), enabled=\(safety.enabled))"
+    return "aiLastError=\(model.aiLastError ?? "nil"), level=\(model.aiState.configuredLevel.rawValue)/\(model.aiState.effectiveLevel.rawValue), listening=\(model.aiState.listening), paused=\(model.aiState.paused), arb=\(model.aiState.arbitration.rawValue), robotEnabled=\(model.robotStatus.enabled), lastStop=\(model.aiState.lastStop ?? "nil"), safety(conn=\(safety.connected), loopback=\(safety.loopback), wd=\(safety.watchdogHealthy), stop=\(safety.globalStopReady), mon=\(safety.monitored), estop=\(safety.estop), remoteEstop=\(safety.remoteEstop), enabled=\(safety.enabled))"
 }
 
 @MainActor
@@ -276,6 +343,7 @@ func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     aiIssue367PendingModeEnableTests(check)
     aiIssue431HostLifecycleAndAuditLockTests(check)
     aiIssue440DisableResurrectionTests(check)
+    aiIssue440And451WatchdogSyncTests(check)
     aiIssue348AuditExportTests(check)
     aiIssue403EnableDenialLocalizationTests(check)
     aiIssue397IdleCountdownUITests(check)
@@ -613,13 +681,13 @@ private func aiLoopbackApprovalQueueTests(_ check: @MainActor (@autoclosure () -
 
     withLoopbackAISession(policy: policy, check, label: "Ask-Before-Act") { model, ipc, robot, _, _ in
         for action in ["reject", "approve", "pause", "cutoff"] {
-            let finished = DispatchSemaphore(value: 0)
-            let succeeded = DispatchSemaphore(value: 0)
+            let finished = AITestFlag()
+            let succeeded = AITestFlag()
             DispatchQueue.global().async {
                 if (try? ipc.call("enable", params: ["duration": 3])) != nil {
-                    succeeded.signal()
+                    succeeded.set()
                 }
-                finished.signal()
+                finished.set()
             }
             var requestID = ""
             check(pumpMainRunLoop(model, timeout: 2.0, until: {
@@ -628,7 +696,7 @@ private func aiLoopbackApprovalQueueTests(_ check: @MainActor (@autoclosure () -
                     return true
                 }
                 return false
-            }), "Ask-Before-Act \(action): enable 请求进入待审批队列")
+            }), "Ask-Before-Act \(action): enable 请求进入待审批队列（\(aiDiagnosticDetail(model))）")
             check(!model.enabled && !robot.isEnabledNow && model.aiBadge.pendingCount == 1,
                   "Ask-Before-Act \(action): 批准前保持失能且全局徽章提示待审批数")
 
@@ -645,22 +713,26 @@ private func aiLoopbackApprovalQueueTests(_ check: @MainActor (@autoclosure () -
                 check(model.cutOffAI(), "紧急切断 AI 立即作废待审批队列")
             }
 
-            check(finished.wait(timeout: .now() + 2.5) == .success, "Ask-Before-Act \(action): 等待中的 IPC 立即结束")
-            let didSucceed = (succeeded.wait(timeout: .now()) == .success)
+            check(pumpMainRunLoop(model, timeout: 2.5, until: { finished.isSet }),
+                  "Ask-Before-Act \(action): 等待中的 IPC 立即结束（\(aiDiagnosticDetail(model))）")
+            let didSucceed = succeeded.isSet
             check(didSucceed == (action == "approve"), "Ask-Before-Act \(action): 仅批准分支放行一次")
 
             if action == "approve" {
-                check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && robot.isEnabledNow }),
+                check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && robot.isEnabledNow && model.robotStatus.enabled }),
                       "Ask-Before-Act 批准后落到主控制环并使能")
                 let disableReply = try callIPC(ipc, model: model, method: "disable")
                 check(disableReply["disabled"] == true, "IPC disable 正常释放批准后的租约")
                 check(pumpMainRunLoop(model, timeout: 2.0, until: { !model.enabled && !robot.isEnabledNow && !model.robotStatus.enabled }),
                       "IPC disable 后机器人确认失能")
             }
-            _ = pumpMainRunLoop(model, timeout: 1.0, until: { model.aiState.pendingApprovals.isEmpty })
+            _ = pumpMainRunLoop(model, timeout: 1.5, until: {
+                model.aiState.pendingApprovals.isEmpty
+                    && (action != "pause" || (aiLoopbackSafetyReady(model) && !model.enabled && !robot.isEnabledNow && !model.robotStatus.enabled))
+            })
             check(model.aiState.pendingApprovals.isEmpty, "Ask-Before-Act \(action): 决策或停机后无残留审批卡")
             if action == "pause" {
-                check(model.resumeAI(), "暂停后安全门就绪允许恢复")
+                check(model.resumeAI(), "暂停后安全门就绪允许恢复（\(aiDiagnosticDetail(model))）")
             }
         }
     }
@@ -709,8 +781,8 @@ private func aiPhysicalPriorityAndStopPathsTests(_ check: @MainActor (@autoclosu
 
         _ = try callIPC(ipc, model: model, method: "enable", params: ["duration": 3])
         _ = try callIPC(ipc, model: model, method: "input.set", params: ["axes": [0.4], "buttons": 1])
-        check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && robot.isEnabledNow }),
-              "实体仲裁前置：AI 已使能并输出虚拟输入")
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && robot.isEnabledNow && model.robotStatus.enabled }),
+              "实体仲裁前置：AI 已使能并输出虚拟输入（\(aiDiagnosticDetail(model))）")
 
         var flushCount = 0
         model.synchronousDisableSenderForTest = { flushCount += 1 }
@@ -728,8 +800,11 @@ private func aiPhysicalPriorityAndStopPathsTests(_ check: @MainActor (@autoclosu
         model.pollAndPublishSnapshot()
         model.refreshAIState()
         model.synchronousDisableSenderForTest = nil
-        _ = pumpMainRunLoop(model, timeout: 1.5, until: { !robot.isEnabledNow && !model.robotStatus.enabled })
-        check(model.resumeAI() && !model.aiState.paused, "实体手柄回中后可恢复 AI（且不重放旧指令）")
+        check(pumpMainRunLoop(model, timeout: 2.0, until: {
+            !robot.isEnabledNow && !model.robotStatus.enabled && aiLoopbackSafetyReady(model)
+                && model.aiState.arbitration == .neutral
+        }), "实体手柄回中后机器人确认失能且安全门就绪（\(aiDiagnosticDetail(model))）")
+        check(model.resumeAI() && !model.aiState.paused, "实体手柄回中后可恢复 AI（且不重放旧指令，\(aiDiagnosticDetail(model))）")
         check(!model.enabled, "恢复 AI 绝不自动重新使能")
 
         // 本地急停 + 切断永不复位急停
@@ -829,10 +904,10 @@ private func aiPhysicalPriorityAndStopPathsTests(_ check: @MainActor (@autoclosu
     var askPolicy = AIPolicy.preset(.askBeforeAct)
     askPolicy.guardrails.allowVirtualInput = true
     withLoopbackAISession(policy: askPolicy, check, label: "PendingGlobalStop") { model, ipc, _, _, _ in
-        let done = DispatchSemaphore(value: 0)
+        let done = AITestFlag()
         DispatchQueue.global().async {
             _ = try? ipc.call("enable", params: ["duration": 2])
-            done.signal()
+            done.set()
         }
         check(pumpMainRunLoop(model, timeout: 2.0, until: { !model.aiState.pendingApprovals.isEmpty }),
               "待审批阶段全局停机前置：审批卡已入队")
@@ -841,7 +916,7 @@ private func aiPhysicalPriorityAndStopPathsTests(_ check: @MainActor (@autoclosu
         model.setEnabled(true)
         check(!model.enabled && !model.aiEngaged && model.aiState.pendingApprovals.isEmpty,
               "待审批阶段手动使能被拒绝并清掉待审批队列")
-        check(done.wait(timeout: .now() + 2.0) == .success, "待审批 IPC 随之返回")
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { done.isSet }), "待审批 IPC 随之返回")
     }
 }
 
@@ -867,10 +942,14 @@ private func aiLeaseTimersAndCircuitBreakerTests(_ check: @MainActor (@autoclosu
         let model = makeTestAIModel(dir: dir, client: client, clock: clock, ntPort: endpoint.ntPort)
         model.aiLifecycleMonitorOverrideForTest = true
         model.manualIP = "127.0.0.1"
+        let heartbeatKeeper = AITestHeartbeatKeeper(model: model)
         model.startClientForAITest()
-        defer { model.stopClientForAITest() }
-        guard pumpMainRunLoop(model, timeout: 3.0, until: { model.commConnected && model.robotTrace.hasRobotCode }) else {
-            check(false, "AI 时钟测试本机仿真就绪")
+        defer {
+            heartbeatKeeper.stop()
+            model.stopClientForAITest()
+        }
+        guard pumpMainRunLoop(model, timeout: 3.0, until: { aiLoopbackSafetyReady(model) }) else {
+            check(false, "AI 时钟测试本机仿真就绪（\(aiDiagnosticDetail(model))）")
             return
         }
         var policy = AIPolicy.preset(.simOnly)
@@ -892,13 +971,16 @@ private func aiLeaseTimersAndCircuitBreakerTests(_ check: @MainActor (@autoclosu
 
         // 租约到期自动停机
         _ = try callIPC(ipc, model: model, method: "enable", params: ["duration": 3])
-        check(pumpMainRunLoop(model, timeout: 1.5, until: { model.enabled && model.aiEngaged }), "租约到期前置已使能")
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && model.aiEngaged && robot.isEnabledNow && model.robotStatus.enabled }),
+              "租约到期前置已使能（\(aiDiagnosticDetail(model))）")
         clock.advance(by: 1.1)
         model.pollAndPublishSnapshot()
         model.refreshAIState()
         check(!model.enabled && !model.aiEngaged, "租约超时后控制快照立即失能")
-        _ = pumpMainRunLoop(model, timeout: 1.5, until: { !robot.isEnabledNow && !model.robotStatus.enabled })
-        check(model.resumeAI(), "租约超时暂停后可人工恢复")
+        check(pumpMainRunLoop(model, timeout: 2.0, until: {
+            !robot.isEnabledNow && !model.robotStatus.enabled && aiLoopbackSafetyReady(model)
+        }), "租约超时后机器人确认失能且安全门就绪（\(aiDiagnosticDetail(model))）")
+        check(model.resumeAI(), "租约超时暂停后可人工恢复（\(aiDiagnosticDetail(model))）")
 
         // 连续拒绝触发熔断冷却（超过默认阈值 5 次拒绝后进入 30s 冷却）
         for _ in 0..<6 {
@@ -1477,11 +1559,15 @@ private func aiIssue316ModeSwitchAtomicityTests(_ check: @MainActor (@autoclosur
         let udpModel = makeTestAIModel(dir: dir, client: udpClient, ntPort: endpoint.ntPort)
         udpModel.manualIP = "127.0.0.1"
         udpModel.protocolKind = .ni
+        let heartbeatKeeper = AITestHeartbeatKeeper(model: udpModel)
         udpModel.startClientForAITest()
-        defer { udpModel.stopClientForAITest() }
+        defer {
+            heartbeatKeeper.stop()
+            udpModel.stopClientForAITest()
+        }
 
         guard pumpMainRunLoop(udpModel, timeout: 3.0, until: {
-            udpModel.commConnected && udpModel.robotTrace.hasRobotCode
+            udpModel.commConnected && udpModel.robotTrace.hasRobotCode && udpModel.watchdogHealthy
         }) else {
             check(false, "#316(udp): 本机仿真机器人建链")
             return
@@ -1736,16 +1822,18 @@ private func aiIssue367PendingModeEnableTests(_ check: @MainActor (@autoclosure 
         model.aiLifecycleMonitorOverrideForTest = true
         model.manualIP = "127.0.0.1"
         model.protocolKind = .ni
+        let heartbeatKeeper = AITestHeartbeatKeeper(model: model)
         model.startClientForAITest()
         defer {
             _ = model.cutOffAI()
             model.setEnabled(false)
+            heartbeatKeeper.stop()
             model.stopClientForAITest()
         }
         guard pumpMainRunLoop(model, timeout: 3.0, until: {
-            model.commConnected && model.robotTrace.hasRobotCode
+            aiLoopbackSafetyReady(model)
         }) else {
-            check(false, "#367(udp): 本机仿真机器人建链")
+            check(false, "#367(udp): 本机仿真机器人建链（\(aiDiagnosticDetail(model))）")
             return
         }
         if let err = applyPolicyAndStartAIListening(model, policy: simPolicy) {
@@ -2007,15 +2095,17 @@ private func aiIssue440DisableResurrectionTests(_ check: @MainActor (@autoclosur
         model.aiLifecycleMonitorOverrideForTest = true
         model.manualIP = "127.0.0.1"
         model.protocolKind = .ni
+        let heartbeatKeeper = AITestHeartbeatKeeper(model: model)
         model.startClientForAITest()
         defer {
             _ = model.cutOffAI()
+            heartbeatKeeper.stop()
             model.stopClientForAITest()
         }
         guard pumpMainRunLoop(model, timeout: 3.0, until: {
-            model.commConnected && model.robotTrace.hasRobotCode && model.watchdogHealthy
+            aiLoopbackSafetyReady(model)
         }) else {
-            check(false, "#440(latch): 回环仿真建链失败")
+            check(false, "#440(latch): 回环仿真建链失败（\(aiDiagnosticDetail(model))）")
             return
         }
         if let err = applyPolicyAndStartAIListening(model, policy: simPolicy) {
@@ -2030,7 +2120,7 @@ private func aiIssue440DisableResurrectionTests(_ check: @MainActor (@autoclosur
 
         // 1a) IPC disable 后未排空主线程通知时立即 50Hz pollAndPublishSnapshot（复现 #440 6 项连锁失败首因）
         _ = try callIPC(ipc, model: model, method: "enable", params: ["duration": 3])
-        check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && robot.isEnabledNow }),
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && robot.isEnabledNow && model.robotStatus.enabled }),
               "#440(poll): 前置 AI 已使能且仿真端确认")
         let disableReply = callWithoutDrainingMainActor(ipc, method: "disable")
         check(disableReply?["disabled"] == true, "#440(poll): IPC disable 已在宿主侧完成撤租")
@@ -2043,7 +2133,7 @@ private func aiIssue440DisableResurrectionTests(_ check: @MainActor (@autoclosur
 
         // 1b) IPC disable 后未排空主线程通知时立即触发遥测 didSet（syncAIContextMirror -> updateContextFromMainActor）
         _ = try callIPC(ipc, model: model, method: "enable", params: ["duration": 3])
-        check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && robot.isEnabledNow }),
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && robot.isEnabledNow && model.robotStatus.enabled }),
               "#440(didSet): 前置 AI 再次使能")
         let disableReply2 = callWithoutDrainingMainActor(ipc, method: "disable")
         check(disableReply2?["disabled"] == true, "#440(didSet): IPC disable 已完成撤租")
@@ -2139,6 +2229,118 @@ private func aiIssue440DisableResurrectionTests(_ check: @MainActor (@autoclosur
         model.aStop()
     } catch {
         check(false, "#440(lease-detach): 异常 \(error)")
+    }
+}
+
+// MARK: 8e-4. #440 / #451 回归：回环测试夹具心跳替身与看门狗真触发对照（不削弱生产 200ms 看门狗）
+
+@MainActor
+private func aiIssue440And451WatchdogSyncTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    var askPolicy = AIPolicy.preset(.askBeforeAct)
+    askPolicy.guardrails.allowVirtualInput = true
+
+    // 1) 复现 #451：withLoopbackAISession 在建链后、applyAIPolicy 前发生 >200ms 调度停顿时，
+    //    夹具心跳替身与安全前置就绪等待可防止误触发看门狗导致 PendingGlobalStop 的 applyAIPolicy 拒绝
+    var entered451Body = false
+    withLoopbackAISession(policy: askPolicy, check, label: "#451-StallBeforePolicy", beforePolicyDelay: 0.35) { model, _, _, _, _ in
+        entered451Body = true
+        check(model.aiState.configuredLevel == .askBeforeAct && model.watchdogHealthy && model.aiState.safety.watchdogHealthy,
+              "#451(keeper): 超过 200ms 停顿后安全前置与看门狗仍健康并成功进入 Ask-Before-Act（\(aiDiagnosticDetail(model))）")
+    }
+    check(entered451Body, "#451(keeper): 成功通过 applyAIPolicy 进入回环会话体")
+
+    // 2) 复现 #440（3 项连锁波动）：Ask-Before-Act 暂停后主线程在等待窗口阻塞 >200ms，
+    //    夹具心跳替身保证看门狗不误触发，resumeAI 成功且随后的 enable 正常进入待审批队列
+    withLoopbackAISession(policy: askPolicy, check, label: "#440-PauseResumeStall") { model, ipc, _, _, _ in
+        let done1 = AITestFlag()
+        DispatchQueue.global().async {
+            _ = try? ipc.call("enable", params: ["duration": 2])
+            done1.set()
+        }
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { !model.aiState.pendingApprovals.isEmpty }),
+              "#440(keeper): 首次 enable 进入待审批")
+        check(model.pauseAI(), "#440(keeper): pauseAI 成功")
+        // 模拟高负载下阻塞等待 >200ms（大于 DSClient 200ms heartbeatLimit）
+        Thread.sleep(forTimeInterval: 0.35)
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { done1.isSet }), "#440(keeper): 暂停后原 IPC 返回")
+        _ = pumpMainRunLoop(model, timeout: 1.5, until: {
+            model.aiState.pendingApprovals.isEmpty && aiLoopbackSafetyReady(model)
+        })
+        check(model.resumeAI(), "#440(keeper): 暂停后安全门就绪允许恢复（\(aiDiagnosticDetail(model))）")
+
+        let done2 = AITestFlag()
+        DispatchQueue.global().async {
+            _ = try? ipc.call("enable", params: ["duration": 2])
+            done2.set()
+        }
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { !model.aiState.pendingApprovals.isEmpty }),
+              "#440(keeper): 恢复后后续 enable 正常进入待审批队列（\(aiDiagnosticDetail(model))）")
+        _ = model.cutOffAI()
+        _ = pumpMainRunLoop(model, timeout: 2.0, until: { done2.isSet })
+    }
+
+    // 3) 负对照（证明生产 200ms 看门狗与安全门丝毫未削弱）：不启动夹具心跳替身，同样 0.35s 阻塞必须触发真实看门狗、
+    //    暂停活跃 AI，并在看门狗未恢复前拒绝 applyAIPolicy / resumeAI（报 desktop_safety_unavailable）
+    guard let dir = makeShortTempDir("msai-451-neg") else { check(false, "#451(neg) 夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let robot = AISimRobot()
+    do {
+        try robot.start()
+        defer { robot.stop() }
+        guard let endpoint = robot.endpoint else { check(false, "#451(neg): 仿真端点不可用"); return }
+        let client = DSClient()
+        client.updateConfig { c in
+            c.controlPort = endpoint.controlPort
+            c.responsePort = 0
+            c.tcpPort = 0
+        }
+        let model = makeTestAIModel(dir: dir, client: client, ntPort: endpoint.ntPort)
+        model.aiLifecycleMonitorOverrideForTest = true
+        model.manualIP = "127.0.0.1"
+        model.protocolKind = .ni
+        model.startClientForAITest()
+        defer {
+            _ = model.cutOffAI()
+            model.stopClientForAITest()
+        }
+        guard pumpMainRunLoop(model, timeout: 3.0, until: {
+            model.commConnected && model.robotTrace.hasRobotCode && model.watchdogHealthy
+        }) else {
+            check(false, "#451(neg): 负对照回环建链失败")
+            return
+        }
+        var simPolicy = AIPolicy.preset(.simOnly)
+        simPolicy.guardrails.requirePerEnableApproval = false
+        if let err = applyPolicyAndStartAIListening(model, policy: simPolicy) {
+            check(false, "#451(neg): \(err)")
+            return
+        }
+        var opts = AIIPCClient.Options()
+        opts.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+        let ipc = AIIPCClient(endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path), options: opts)
+        try ipc.connect()
+        defer { ipc.close() }
+        _ = try callIPC(ipc, model: model, method: "enable", params: ["duration": 3])
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && robot.isEnabledNow && model.robotStatus.enabled }),
+              "#451(neg): 负对照前置 AI 已使能")
+
+        // 无心跳替身：主线程停顿 0.35s > 0.2s heartbeatLimit，必须触发真实生产看门狗停机并暂停 AI
+        Thread.sleep(forTimeInterval: 0.35)
+        // 先不调用 beatHeartbeatForAITest，只读当前宿主状态确认看门狗已真触发且拦截 resumeAI
+        check(!model.latestPublishedSnapshotEnabled, "#451(neg): 无心跳替身停顿 >200ms 真实看门狗立即清控制快照使能")
+        model.refreshAIState()
+        check(!model.aiState.safety.watchdogHealthy && model.aiState.paused && model.aiState.lastStop == "watchdog",
+              "#451(neg): 真实看门狗触发并暂停 AI（\(aiDiagnosticDetail(model))）")
+        check(!model.resumeAI(), "#451(neg): 看门狗异常期间 resumeAI 仍被安全门拒绝")
+        check(model.aiLastError == AIControlStrings.denialText(AIDenial(code: .blockedBySafetyGate, reason: "desktop_safety_unavailable")),
+              "#451(neg): 看门狗异常拒绝返回精确的 desktop_safety_unavailable 文案（实际：\(model.aiLastError ?? "nil")）")
+        // 恢复心跳并等待真实 DSClient 发出 watchdogRecovered 后，安全门才放行恢复
+        check(pumpMainRunLoop(model, timeout: 2.0, until: {
+            model.watchdogHealthy && model.aiState.safety.watchdogHealthy && !robot.isEnabledNow && !model.robotStatus.enabled
+        }), "#451(neg): 恢复心跳后真实看门狗恢复健康且机器人确认失能")
+        check(model.resumeAI() && !model.aiState.paused, "#451(neg): 看门狗恢复健康后才允许恢复 AI")
+    } catch {
+        check(false, "#451(neg): 异常 \(error)")
     }
 }
 
@@ -2945,10 +3147,14 @@ func aiIssue397IdleCountdownUITests(_ check: @MainActor (@autoclosure () -> Bool
         let model = makeTestAIModel(dir: dir, client: client, clock: clock, ntPort: endpoint.ntPort)
         model.aiLifecycleMonitorOverrideForTest = true
         model.manualIP = "127.0.0.1"
+        let heartbeatKeeper = AITestHeartbeatKeeper(model: model)
         model.startClientForAITest()
-        defer { model.stopClientForAITest() }
-        guard pumpMainRunLoop(model, timeout: 3.0, until: { model.commConnected && model.robotTrace.hasRobotCode }) else {
-            check(false, "#397 本机回环仿真就绪")
+        defer {
+            heartbeatKeeper.stop()
+            model.stopClientForAITest()
+        }
+        guard pumpMainRunLoop(model, timeout: 3.0, until: { aiLoopbackSafetyReady(model) }) else {
+            check(false, "#397 本机回环仿真就绪（\(aiDiagnosticDetail(model))）")
             return
         }
 
@@ -3098,10 +3304,10 @@ func aiIssue397IdleCountdownUITests(_ check: @MainActor (@autoclosure () -> Bool
         var askPolicy = AIPolicy.preset(.askBeforeAct)
         askPolicy.guardrails.idleRevokeSeconds = 10.0
         check(model.applyAIPolicy(askPolicy), "#397 切到 Ask-Before-Act")
-        let pendingDone = DispatchSemaphore(value: 0)
+        let pendingDone = AITestFlag()
         DispatchQueue.global().async {
             _ = try? ipc.call("enable", params: ["duration": 3])
-            pendingDone.signal()
+            pendingDone.set()
         }
         check(pumpMainRunLoop(model, timeout: 2.0, until: { model.aiState.pendingApprovals.count == 1 }),
               "#397 Ask-Before-Act 产生待审批请求")
@@ -3112,7 +3318,7 @@ func aiIssue397IdleCountdownUITests(_ check: @MainActor (@autoclosure () -> Bool
         if let reqID = model.aiState.pendingApprovals.first?.id {
             check(model.decideAIApproval(id: reqID, approve: false), "#397 拒绝待审批请求")
         }
-        _ = pendingDone.wait(timeout: .now() + 2.0)
+        _ = pumpMainRunLoop(model, timeout: 2.0, until: { pendingDone.isSet && aiLoopbackSafetyReady(model) })
 
         // 2i) 快速切换状态（Sim-Only → Read-Only → Sim-Only → Off）：每步刷新门控精确
         check(model.applyAIPolicy(.headlessReadOnly) && !model.shouldPollAIStateOnTick && countPeriodicRefreshes(4) == 0,
