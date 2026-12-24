@@ -89,6 +89,9 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     /// 在 MainActor 真正确认 `mirror.enabled == false`（或发起一次全新的本地使能）之前，
     /// 禁止 50Hz `syncMainActorTick` 或属性 `didSet` 携带的过期 `mirror.enabled == true` 复活使能（#440）。
     private var awaitingMainActorDisabled = false
+    /// 仅当 `awaitingMainActorDisabled` 由 AI 活跃控制停机（或 AI 主动失能/会话断开）触发时记录对应原因，
+    /// 避免纯人工使能触发看门狗等安全停机时在 MainActor 误记「AI 控制已停止」日志（#491）。
+    private var pendingAIStopReason: String?
     private var pendingNotify = false
 
     /// 锁外同步补发失能帧（默认接 `DSClient.sendDisableNow()`，测试可注入观察点）。
@@ -157,7 +160,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     var currentSnapshotEnabledAndMode: (enabled: Bool, mode: NIMode, owner: String?, lastStop: String?) {
         lock.lock()
         defer { lock.unlock() }
-        return (snapshot.control.enabled, snapshot.control.mode, ai.owner, ai.lastStop)
+        return (snapshot.control.enabled, snapshot.control.mode, ai.owner, pendingAIStopReason)
     }
 
     // MARK: - 控制环接口（DSClient.snapshotProvider / desktopFrameSent / eventHandler）
@@ -356,6 +359,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         if !wasOwnedByAI && ai.owner == nil {
             if !mirror.enabled {
                 awaitingMainActorDisabled = false
+                pendingAIStopReason = nil
             }
             let staleMirrorEnabled = awaitingMainActorDisabled && mirror.enabled
             if let pendingMode = pendingAIModeSync {
@@ -446,6 +450,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             return .modeMismatch
         }
         awaitingMainActorDisabled = false
+        pendingAIStopReason = nil
         snapshot.control.enabled = true
         return .committed
     }
@@ -496,6 +501,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         if !wasOwnedByAI && ai.owner == nil && stopReason == nil {
             if !mirror.enabled {
                 awaitingMainActorDisabled = false
+                pendingAIStopReason = nil
             }
             let staleMirrorEnabled = awaitingMainActorDisabled && mirror.enabled
             if let pendingMode = pendingAIModeSync {
@@ -515,7 +521,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
                 snapshot.control.enabled = false
             }
             if staleMirrorEnabled {
-                stopReason = ai.lastStop ?? "operator_disabled"
+                stopReason = pendingAIStopReason
             }
         }
 
@@ -542,6 +548,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         let wasEngaged = ai.engaged
         if snapshot.control.enabled || ai.owner != nil {
             awaitingMainActorDisabled = true
+            pendingAIStopReason = wasEngaged ? reason : nil
         }
         estopEngaged = estop
         snapshot.control.estop = estop
@@ -577,6 +584,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         let wasEnabled = snapshot.control.enabled
         if wasEnabled || wasEngaged {
             awaitingMainActorDisabled = true
+            pendingAIStopReason = wasEngaged ? reason : nil
         }
         snapshot.joysticks = Array(repeating: JoystickData(), count: AIVirtualInputState.slotCount)
         snapshot.joystickDescriptors = (0..<AIVirtualInputState.slotCount).map {
@@ -792,7 +800,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     func aiDetach(_ server: AIDesktopServer, session: String) {
         withAIControl {
             if self.server === server && ai.detach(session) {
-                stopForSafetyLocked(reason: "session_closed")
+                stopForSafetyLocked(reason: "session_closed", fromAI: true)
             }
         }
         scheduleStateChange()
@@ -884,9 +892,11 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         return reason
     }
 
-    private func stopForSafetyLocked(reason: String, pauseAI: Bool = true) {
-        if snapshot.control.enabled || ai.owner != nil {
+    private func stopForSafetyLocked(reason: String, pauseAI: Bool = true, fromAI: Bool = false) {
+        let wasAIEngaged = ai.engaged || fromAI
+        if snapshot.control.enabled || ai.owner != nil || fromAI {
             awaitingMainActorDisabled = true
+            pendingAIStopReason = wasAIEngaged ? reason : nil
         }
         if ai.level != .off {
             if ai.engaged { recordAILocked("desktop.stop", ["reason": .string(reason)]) }
@@ -935,10 +945,11 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             }
             snapshot.control.enabled = true
             awaitingMainActorDisabled = true
+            pendingAIStopReason = nil
             pendingAIModeSync = mode
         case .disable(let result):
             if ai.engaged {
-                stopForSafetyLocked(reason: result["lastEnd"]["reason"].stringValue ?? "ai_disable", pauseAI: false)
+                stopForSafetyLocked(reason: result["lastEnd"]["reason"].stringValue ?? "ai_disable", pauseAI: false, fromAI: true)
             }
             return .result(result)
         case .updated:
