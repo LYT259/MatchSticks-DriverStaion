@@ -638,7 +638,9 @@ runAllDiagnosticsQueueTests()
 runTest("languageResolve", languageResolveTests)
 runTest("languageManager", languageManagerTests)
 runTest("enTable", enTableTests)
+#if DEBUG
 runTest("localizationRuntimeTable", localizationRuntimeTableTests)
+#endif
 runTest("localizationSourceCoverage", localizationSourceCoverageTests)
 runTest("webuiLanguage", webuiLanguageTests)
 runTest("testSettingsSuite", testSettingsSuiteTests)
