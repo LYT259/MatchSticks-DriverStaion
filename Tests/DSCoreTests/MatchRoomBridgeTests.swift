@@ -2362,11 +2362,18 @@ private func roomBridgeMissedStartAndShutdownTests() {
         check(roomBridgeWait(4) { stage(memberC.bridge) == "inRoom" }, "成员入房成功（前置）")
         // 不调 stop()：node 作用域结束时直接释放房主桥（deinit → requestShutdown → shutdown）
     }
-    check(roomBridgeWait(5) { role(memberC.bridge) == "none" || stage(memberC.bridge) == "idle" },
-          "房主释放（不调 stop）：成员收到 roomClosed 并离开房间（实际 role=\(role(memberC.bridge)) stage=\(stage(memberC.bridge))）")
-    check(roomEventValues(memberC.bridge, "roomEnded").contains("closedByHost")
-            || roomEventValues(memberC.bridge, "roomEnded").contains("hostLost"),
-          "成员侧房间结束事件（closedByHost / hostLost）")
+    // #489：MatchRoomClient 在传输层 state 锁内 reset 回 .entry（renderLocked 此时已读到 role=none / stage=idle），
+    // 而 roomEnded 事件在解锁后经 onOutput → handle 才写入桥接事件环。只等 role/stage 会在事件落盘前读到空数组；
+    // 改为先等明确的 roomEnded 终态事件落盘（8s 上限覆盖 roomLostTimeout=6s 的 hostLost 兜底），再严格断言原值域。
+    check(roomBridgeWait(8) { !roomEventValues(memberC.bridge, "roomEnded").isEmpty },
+          "房主释放（不调 stop）：成员收到 roomEnded 终态事件（8s 内仍为空：roomEnded=\(roomEventValues(memberC.bridge, "roomEnded"))，joinFailed=\(roomEventValues(memberC.bridge, "joinFailed"))，lastError=\(String(describing: roomView(memberC.bridge)["lastError"]))，role=\(role(memberC.bridge))，stage=\(stage(memberC.bridge))）")
+    check(role(memberC.bridge) == "none" || stage(memberC.bridge) == "idle",
+          "房主释放（不调 stop）：成员离开房间回到入口（实际 role=\(role(memberC.bridge)) stage=\(stage(memberC.bridge))）")
+    let endedValuesC = roomEventValues(memberC.bridge, "roomEnded")
+    let joinFailedValuesC = roomEventValues(memberC.bridge, "joinFailed")
+    let viewC = roomView(memberC.bridge)
+    check(!endedValuesC.isEmpty && endedValuesC.allSatisfy { $0 == "closedByHost" || $0 == "hostLost" },
+          "成员侧房间结束事件（closedByHost / hostLost） roomEnded=\(endedValuesC) joinFailed=\(joinFailedValuesC) hostLost事件=\(roomEventValues(memberC.bridge, "hostLost")) lastError=\(String(describing: viewC["lastError"])) role=\(role(memberC.bridge)) stage=\(stage(memberC.bridge)) events=\(viewC["events"] ?? []) roomLogs=\(polledLogs(memberC.bridge).filter { $0.contains("Room") }.suffix(12))")
     let rebind = makeRoomNode(seed: 0xB0D7)
     var rebound = false
     let deadline = Date().addingTimeInterval(5)
