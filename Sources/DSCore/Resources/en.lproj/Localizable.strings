@@ -1103,3 +1103,5 @@
 "~/.local/bin/msds-ai-cli 已被普通文件占用；为安全起见未自动覆盖，请人工确认并移走后再安装。" = "~/.local/bin/msds-ai-cli is occupied by a regular file; it was not overwritten. Inspect or remove it manually before installing.";
 "~/.local/bin/msds-ai-cli 指向其他位置或旧应用副本；为安全起见未自动替换，请人工核查后重试。" = "~/.local/bin/msds-ai-cli points to a different target or an older app copy; it was not replaced automatically. Inspect it manually before retrying.";
 "~/.local 或 ~/.local/bin 目录本身是符号链接或不可信路径，已拒绝操作。" = "~/.local or ~/.local/bin is a symbolic link or untrusted path; installation was refused.";
+"控制环吞吐：%.1f Hz（tx=%d rx=%d loss=%.1f%%；backlog=1 含主线程积压窗口，按控制环单调时间计）" = "Control loop throughput: %.1f Hz (tx=%d rx=%d loss=%.1f%%; backlog=1 main-thread backlog window, measured on control-loop monotonic clock)";
+"控制环吞吐：异常窗口不计速率（window=invalid reason=%@ tx=%d rx=%d loss=%.1f%%）" = "Control loop throughput: invalid window, rate omitted (window=invalid reason=%@ tx=%d rx=%d loss=%.1f%%)";

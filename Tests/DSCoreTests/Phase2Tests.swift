@@ -988,7 +988,7 @@ final class ClientSink: @unchecked Sendable {
             case .railFaults(let s, let f, let th): railFaults = (s, f, th)
             case .unknown: break
             }
-        case .stats(let loss, _, let tx, let rx):
+        case .stats(let loss, _, let tx, let rx, _):
             statsEvents += 1
             lastLoss = loss
             if rx > tx { sawRxExceedTx = true }

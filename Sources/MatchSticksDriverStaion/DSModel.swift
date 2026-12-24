@@ -690,8 +690,7 @@ final class DSModel {
     private var heartbeatTimer: DispatchSourceTimer?
     private var tickers: [Timer] = []
     // 吞吐汇总行状态（打包版 E2E 判活断言用；Diag 镜像，不进 UI 日志）
-    private var statsTickCount = 0
-    private var lastThroughputTick: (tx: UInt64, at: TimeInterval)?
+    private var throughputTracker = ControlLoopThroughputTracker()
 
     // MARK: 生命周期
 
@@ -1993,19 +1992,16 @@ final class DSModel {
                 opModes = list
                 log(tr("收到 OpMode 列表（%d 项）", list.count))
             }
-        case .stats(let loss, _, let tx, let rx):
+        case .stats(let loss, _, let tx, let rx, let statsAt):
             lossPercent = loss
             txCount = tx
             rxCount = rx
-            // 控制环吞吐汇总行（stats 事件 1Hz；每 5s 一条）：打包版 E2E 判活依据——
-            // 不能只看建链/进程存在，要看到控制包在按节拍持续发出（2026-09-16 教训）。
-            statsTickCount += 1
-            let nowT = Date().timeIntervalSinceReferenceDate
-            if statsTickCount % 5 == 0, let last = lastThroughputTick, nowT > last.at {
-                let hz = Double(tx &- last.tx) / (nowT - last.at)
-                Diag.write(tr("控制环吞吐：%.1f Hz（tx=%d rx=%d loss=%.1f%%）", hz, tx, rx, loss))
+            // 控制环吞吐汇总行（每 5 个统计区间一条）：打包版 E2E 判活依据——
+            // 分母用控制环生成统计时的单调时刻差，主线程积压不会把分母压成毫秒级算出假超高值（#433）。
+            let receivedMono = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+            if let report = throughputTracker.ingest(tx: tx, rx: rx, loss: loss, at: statsAt, receivedAt: receivedMono) {
+                Diag.write(report.logLine)
             }
-            if statsTickCount % 5 == 0 { lastThroughputTick = (tx, nowT) }
             lossHistory.append(LossPoint(t: Date(), loss: loss))
             if lossHistory.count > 300 { lossHistory.removeFirst(lossHistory.count - 300) }
             if !cpuCores.isEmpty {

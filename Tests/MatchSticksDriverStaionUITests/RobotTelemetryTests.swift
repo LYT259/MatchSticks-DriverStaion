@@ -84,6 +84,7 @@ func robotTelemetryTests(_ check: @MainActor (@autoclosure () -> Bool, String) -
           "指定 DSCORE_RESOURCE_BUNDLE 后英文表必须真的加载到")
     robotResourceReadoutTests(check)
     robotCANReadoutTests(check, englishTableLoaded: englishTableLoaded)
+    controlLoopThroughputBacklogTests(check)
     var wire = ByteWriter()
     wire.u16be(41); wire.u8(0x01); wire.u8(0x00); wire.u8(0x31); wire.u16be(0x0C8D); wire.u8(0x01)
     NICodec.appendTag(0x04, Data([0x00, 0x00, 0x00, 0x06, 0xC4, 0x2C, 0x70, 0x00]), to: &wire)
@@ -361,4 +362,113 @@ private func robotCANReadoutChecks(
           && invalidTelemetry.busOffText == "8" && invalidTelemetry.txFullText == "9"
           && invalidTelemetry.rxErrorText == "1" && invalidTelemetry.txErrorText == "2",
           "非有限 CAN 利用率显示 —，不影响同包 CAN 计数")
+}
+
+// MARK: - #433 控制环吞吐日志：主线程停顿恢复、.stats 积压排空时的吞吐计算
+
+private func throughputLogHz(_ line: String) -> Double? {
+    for marker in ["吞吐：", "throughput: "] {
+        if let range = line.range(of: marker) {
+            let rest = line[range.upperBound...]
+            guard let hzRange = rest.range(of: " Hz") else { continue }
+            return Double(rest[..<hzRange.lowerBound])
+        }
+    }
+    return nil
+}
+
+@MainActor
+private func controlLoopThroughputBacklogTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let fileManager = FileManager.default
+    let dir = fileManager.temporaryDirectory
+        .appendingPathComponent("matchsticks-throughput-test-\(UUID().uuidString)", isDirectory: true)
+    try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fileManager.removeItem(at: dir) }
+
+    var currentLogURL = dir.appendingPathComponent("throughput-initial.log")
+    check(Diag.setFileOutput(path: currentLogURL.path), "#433 诊断日志可重定向到隔离临时文件")
+    defer { _ = Diag.setFileOutput(path: "") }
+
+    func freshLog() {
+        currentLogURL = dir.appendingPathComponent("throughput-\(UUID().uuidString).log")
+        _ = Diag.setFileOutput(path: currentLogURL.path)
+    }
+
+    func readThroughputLines() -> [String] {
+        let text = (try? String(contentsOf: currentLogURL, encoding: .utf8)) ?? ""
+        return text.split(separator: "\n").map(String.init).filter {
+            $0.contains("吞吐：") || $0.contains("throughput:")
+        }
+    }
+
+    func makeModel() -> DSModel {
+        let model = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
+        model.soundsEnabled = false
+        model.enableDisableSoundsEnabled = false
+        model.estopSoundPlayer = {}
+        return model
+    }
+
+    // ① 主线程冻结后排空积压：控制环样本在单调钟上间隔 1.01s（tx 每秒 +50 ≈ 50Hz），
+    // MainActor 侧在几毫秒内连续消费完——无论中间墙钟怎么睡，结果都按控制环单调区间算，并显式标 backlog。
+    do {
+        freshLog()
+        let model = makeModel()
+        var tx: UInt64 = 10_000
+        for index in 0..<15 {
+            if index > 0 { Thread.sleep(forTimeInterval: index == 5 ? 0.08 : 0.0005) }
+            tx += 50
+            let loopAt = 100.0 + Double(index) * 1.01
+            model.handleClientEventForTest(.stats(lossPercent: 0.05, rttMillis: nil, txCount: tx, rxCount: tx - 10, at: loopAt))
+        }
+        let lines = readThroughputLines()
+        let hzValues = lines.compactMap(throughputLogHz)
+        check(!lines.isEmpty && hzValues.count == lines.count,
+              "#433 积压排空后每条吞吐窗口都有明确速率结论：\(lines)")
+        check(!hzValues.isEmpty && hzValues.allSatisfy { $0 > 40 && $0 < 60 },
+              "#433 积压排空后吞吐值等于控制环真实约 49.5Hz，绝不输出 119410/65446 Hz：\(hzValues)")
+        check(lines.allSatisfy { $0.contains("backlog=1") },
+              "#433 主线程积压排空窗口必须带显式 backlog=1 标记：\(lines)")
+    }
+
+    // ② 异常窗口：计数回退、时间戳停滞、跨度异常小、物理不可能高值——一律 window=invalid 且无 Hz 数值片段
+    do {
+        freshLog()
+        let model = makeModel()
+        for index in 0..<10 {
+            let tx: UInt64 = index < 5 ? UInt64(50_000 + index * 50) : UInt64(index * 50)
+            let loopAt = 200.0 + Double(index) * 1.01
+            model.handleClientEventForTest(.stats(lossPercent: 0, rttMillis: nil, txCount: tx, rxCount: tx, at: loopAt))
+        }
+        let lines = readThroughputLines()
+        check(lines.count == 1 && lines[0].contains("window=invalid") && lines[0].contains("reason=counterReset")
+              && throughputLogHz(lines[0]) == nil && !lines[0].contains(" Hz"),
+              "#433 计数回退窗口显式标 invalid 且绝不输出 Hz 数值：\(lines)")
+    }
+
+    do {
+        freshLog()
+        let model = makeModel()
+        for index in 0..<10 {
+            model.handleClientEventForTest(.stats(lossPercent: 0, rttMillis: nil, txCount: UInt64(10_000 + index * 50),
+                                                  rxCount: 1, at: 300.0))
+        }
+        let lines = readThroughputLines()
+        check(lines.count == 1 && lines[0].contains("window=invalid") && lines[0].contains("reason=nonMonotonicSpan")
+              && throughputLogHz(lines[0]) == nil,
+              "#433 控制环时间戳停滞窗口显式标 invalid 且不输出 Hz：\(lines)")
+    }
+
+    do {
+        freshLog()
+        let model = makeModel()
+        for index in 0..<10 {
+            model.handleClientEventForTest(.stats(lossPercent: 0, rttMillis: nil, txCount: UInt64(index * 2_000),
+                                                  rxCount: UInt64(index * 50), at: 400.0 + Double(index) * 1.01))
+        }
+        let lines = readThroughputLines()
+        check(lines.count == 1 && lines[0].contains("window=invalid") && lines[0].contains("reason=implausibleRate")
+              && throughputLogHz(lines[0]) == nil,
+              "#433 物理不可能高值窗口显式标 invalid 且不输出超高 Hz：\(lines)")
+    }
 }
