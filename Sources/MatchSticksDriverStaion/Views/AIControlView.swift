@@ -175,7 +175,7 @@ struct AIControlView: View {
                             .foregroundStyle(DSTheme.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        Button(tr("关闭")) { model.clearAILastError() }
+                        Button(tr("关闭提示")) { model.clearAILastError() }
                             .buttonStyle(DSActionStyle())
                     }
                     .padding(10)

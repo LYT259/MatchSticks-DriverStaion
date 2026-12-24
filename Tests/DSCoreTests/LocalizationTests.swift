@@ -97,9 +97,13 @@ func enTableTests() {
     check(tr("无机器人连接") == "No Robot Connection", "#437 en 表含「无机器人连接」")
     check(tr("UDP 机器人直连：%@ → 网卡 %@（索引 %d）", "10.0.0.2", "en0", 3)
           == "UDP robot direct route: 10.0.0.2 → interface en0 (index 3)", "#437 en 表含「UDP 机器人直连」格式串")
+    check(tr("关闭") == "Off", "#454 AI Off 档位「关闭」英文保持 Off")
+    check(tr("关闭提示") == "Dismiss", "#454 AI 错误提示条关闭按钮英文为 Dismiss")
+    check(tr("关闭提示") != tr("关闭"), "#454 AI 错误提示条关闭按钮与 Off 档位译文分离")
     LanguageManager.shared.setMode(.chinese)
     check(SafetyGate.evaluateEnable(unavailable) == .deny(reason:
         "全局急停监听未就绪。请在「权限与帮助」开启输入监控并重新检测。"), "未就绪门禁提供中文授权说明")
+    check(tr("关闭提示") == "关闭提示", "#454 AI 错误提示条关闭按钮中文为「关闭提示」")
 }
 
 #if DEBUG
