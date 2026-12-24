@@ -149,8 +149,27 @@ bin="$(printf '%s\n' "$build_out" | sed -n 's/^.*Built application at: //p' | ta
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN="${MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN:-builtin}"
 export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 
+# #437：冒烟固定按 English 跑（-AppleLanguages "(en)"），除 Rust 冒烟内的英文译文正向断言外，
+# 还要求进程输出里没有「resource bundle not found」和「en 表缺失键」（覆盖 DEBUG 与 Release）。
+run_smoke_en() { # $1=core|robot，$2=输出日志路径
+    local mode="$1" log="$2"
+    if ! MDS_SMOKE="$mode" "$bin" -AppleLanguages "(en)" >"$log" 2>&1; then
+        cat "$log"
+        die "冒烟 $mode 进程非零退出"
+    fi
+    cat "$log"
+    if grep -q "DSCore: resource bundle not found" "$log"; then
+        die "冒烟 $mode 未找到 DSCore 资源包（#437）"
+    fi
+    if grep -q "\[L10n\] en 表缺失键" "$log"; then
+        die "冒烟 $mode 在 English 下仍报 en 表缺失键（#437）"
+    fi
+    grep -q "MDS_SMOKE: PASS DSCore English resource bundle loaded" "$log" \
+        || die "冒烟 $mode 缺少 DSCore 英文表加载的正向断言（#437）"
+}
+
 step "④ 冒烟 core：不连机器人"
-MDS_SMOKE=core "$bin"
+run_smoke_en core "$PWD/.build/test-tauri-shell-smoke-core.log"
 
 step "⑤ 冒烟 robot：本脚本自己起一份 MatchSticksDriverStaionSim"
 swift build --product MatchSticksDriverStaionSim
@@ -167,7 +186,7 @@ until { lsof -nP -a -p "$SIM_PID" -iTCP:1740 2>/dev/null || true; } | tail -n +2
 done
 others="$(ports_busy "$SIM_PID")"
 [ -z "$others" ] || die "起模拟器时端口被别人占用：$others"
-MDS_SMOKE=robot "$bin"
+run_smoke_en robot "$PWD/.build/test-tauri-shell-smoke-robot.log"
 cleanup
 
 echo

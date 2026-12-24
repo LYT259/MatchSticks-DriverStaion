@@ -465,6 +465,15 @@ pub fn spawn_smoke(app: AppHandle) {
         // 没有 nonce 的内联 <script> 被 script-src-elem 拦下
         let blocked = after.len() == page_violations.len() + 1 && after.last().is_some_and(|line| line.starts_with("script-src"));
         check(blocked, format!("strict CSP is enforced: an ad-hoc inline script is blocked (violations now: {})", after.len()));
+        // #437：DSCore 资源包必须真实加载到英文表，DSClient 经 tr() 输出的 UDP 网卡绑定日志在英文下是英文译文
+        // 而不是回退中文键。脚本以 -AppleLanguages "(en)" 启动冒烟，正向断言不依赖本机系统语言，Release 同样有效。
+        let status_end = status_now();
+        let end_logs: Vec<&str> = status_end["logs"].as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        let route_log = end_logs.iter().find(|line| line.starts_with("UDP robot direct route:")).copied();
+        check(route_log.is_some_and(|line| line.contains(" → interface ") && line.contains(" (index ")),
+              format!("DSCore English resource bundle loaded (UDP route log translated in English: {route_log:?})"));
         if failed > 0 {
             eprintln!("MDS_SMOKE: core logs:");
             for line in status["logs"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>()).unwrap_or_default() {

@@ -24,6 +24,9 @@ import WinSDK
 enum DSCoreResources {
     static let bundleName = "MatchSticksDriverStaion_DSCore.bundle"
 
+    /// 位于本模块镜像数据段内的静态锚点（dladdr 只认镜像内地址，不能传 strdup 之类的堆指针）。
+    private static var imageAnchor: UInt8 = 0
+
     private static let bundle: Bundle? = {
         let candidates = candidateURLs()
         for url in candidates where FileManager.default.fileExists(atPath: url.path) {
@@ -49,9 +52,10 @@ enum DSCoreResources {
         return URL(fileURLWithPath: path).deletingLastPathComponent().path
         #elseif canImport(Darwin)
         var info = dl_info()
-        let addr = unsafeBitCast(bundleNameStorage, to: UnsafeRawPointer.self)
-        guard dladdr(addr, &info) != 0, let fname = info.dli_fname else { return nil }
-        return URL(fileURLWithPath: String(cString: fname)).deletingLastPathComponent().path
+        return withUnsafePointer(to: &imageAnchor) { anchor -> String? in
+            guard dladdr(UnsafeRawPointer(anchor), &info) != 0, let fname = info.dli_fname else { return nil }
+            return URL(fileURLWithPath: String(cString: fname)).deletingLastPathComponent().path
+        }
         #else
         // Linux：Glibc 模块未暴露 dladdr；从 /proc/self/maps 找含 DSCore 代码的镜像（libDSCoreFFI.so 或宿主）。
         guard let maps = try? String(contentsOfFile: "/proc/self/maps", encoding: .utf8) else { return nil }
@@ -64,8 +68,6 @@ enum DSCoreResources {
         return nil
         #endif
     }
-
-    private static let bundleNameStorage: UnsafePointer<CChar> = UnsafePointer(strdup(bundleName)!)
 
     private static func candidateURLs() -> [URL] {
         var urls: [URL] = []
