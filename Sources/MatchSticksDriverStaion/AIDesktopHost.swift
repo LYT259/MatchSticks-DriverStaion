@@ -163,6 +163,63 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         return (snapshot.control.enabled, snapshot.control.mode, ai.owner, pendingAIStopReason)
     }
 
+    struct RelaxationGuardSnapshot {
+        var currentlyEnabled: Bool
+        var robotEnabled: Bool
+        var occupied: Bool
+        var configChangeInFlight: Bool
+        var disablesInFlight: Int
+        var practiceActive: Bool
+        var timeoutActive: Bool
+        var physical: Bool
+        var engaged: Bool
+        var active: Bool
+        var hasOwner: Bool
+        var pendingApprovals: Bool
+        var globalEstopReady: Bool
+        var monitored: Bool
+        var watchdogHealthy: Bool
+        var estopEngaged: Bool
+        var remoteEstopReported: Bool
+        var commConnected: Bool
+        var paused: Bool
+        var blocked: String?
+        var pendingClientEvents: Int
+        var pendingSafetyStopEvents: Int
+    }
+
+    /// 只读诊断快照（#469）：在同一把锁内读取 checkRelaxation 实际看到的上下文与占用计数，
+    /// 不调用 pollAILocked、不补发失能帧、不改变任何控制或策略状态。
+    func relaxationGuardSnapshot() -> RelaxationGuardSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        let context = aiContextLocked()
+        return RelaxationGuardSnapshot(
+            currentlyEnabled: context.safety.currentlyEnabled,
+            robotEnabled: context.robotEnabled,
+            occupied: context.occupied,
+            configChangeInFlight: configChangeInFlight,
+            disablesInFlight: disablesInFlight,
+            practiceActive: practiceActive,
+            timeoutActive: timeoutActive,
+            physical: ai.physical,
+            engaged: ai.engaged,
+            active: ai.active,
+            hasOwner: ai.owner != nil,
+            pendingApprovals: ai.pending,
+            globalEstopReady: context.safety.globalEstopReady,
+            monitored: context.monitored,
+            watchdogHealthy: context.safety.watchdogHealthy,
+            estopEngaged: context.safety.estopEngaged,
+            remoteEstopReported: context.safety.remoteEstopReported,
+            commConnected: context.safety.commConnected,
+            paused: ai.paused,
+            blocked: context.blocked,
+            pendingClientEvents: pendingClientEvents,
+            pendingSafetyStopEvents: pendingSafetyStopEvents
+        )
+    }
+
     // MARK: - 控制环接口（DSClient.snapshotProvider / desktopFrameSent / eventHandler）
 
     /// 控制环每 20ms 读取的最终控制快照。只在副本中叠加 AI 虚拟输入，绝不污染实体手柄缓存。
