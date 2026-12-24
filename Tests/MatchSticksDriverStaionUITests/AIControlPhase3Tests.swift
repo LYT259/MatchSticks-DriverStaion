@@ -1617,7 +1617,13 @@ private func aiIssue367PendingModeEnableTests(_ check: @MainActor (@autoclosure 
 
     var ipcModel: DSModel?
     func callWithoutDrainingMainActor(_ ipc: AIIPCClient, method: String, params: AIJSON) -> Bool {
-        if ipcModel?.aiState.paused == true { _ = ipcModel?.resumeAI() }
+        if let model = ipcModel, model.aiState.paused {
+            // #507：恢复前按 checkRelaxation 同集合守卫有界等待最新逐包遥测落地，不吞掉 resumeAI 失败直接发后续 IPC
+            let resumed = pumpMainRunLoop(model, timeout: 2.0, until: {
+                aiRelaxationGuardReady(model) && model.resumeAI()
+            })
+            if !resumed { return false }
+        }
         let done = DispatchSemaphore(value: 0)
         final class FlagBox: @unchecked Sendable {
             private let lock = NSLock()
@@ -1870,9 +1876,12 @@ private func aiIssue367PendingModeEnableTests(_ check: @MainActor (@autoclosure 
         for (from, to) in allPairs {
             model.setEnabled(false)
             model.setMode(from)
-            _ = pumpMainRunLoop(model, timeout: 1.0, until: {
-                !model.enabled && !model.robotStatus.enabled && !robot.isEnabledNow
+            // #507：不用受 100ms 显示节流影响的 model.robotStatus.enabled 判失能，改按真实宿主放宽守卫与在途事件清零等待
+            let settled367 = pumpMainRunLoop(model, timeout: 2.0, until: {
+                !model.enabled && !robot.isEnabledNow && aiRelaxationGuardReady(model)
+                    && model.aiRelaxationGuardSnapshot.pendingClientEvents == 0
             })
+            check(settled367, "#367(udp \(from)->\(to)): mode.set 前失能与遥测守卫稳定（\(aiRelaxationGuardDetail(model)), robotNow=\(robot.isEnabledNow)）")
             packetAudit.reset(forbiddenMode: to)
             check(callWithoutDrainingMainActor(ipc, method: "mode.set", params: ["mode": .string(ipcMode(to))]),
                   "#367(udp \(from)->\(to)): IPC mode.set 成功")
