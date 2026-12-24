@@ -545,6 +545,8 @@ runAIPhase2KernelTests()
 runAIPhase2HeadlessTests()
 // #402：停机请求按归属分别记账——租约持有者主动收尾时，另一会话准备中的试验是被停机请求中止的
 runAIIssue402Tests()
+// #427：run.step 已使能且租约是它自己的，持有者不带原因自停无错误码；准备期取消与跨会话归因不退
+runAIIssue427Tests()
 runAllAIAdversarialSecurityTests()
 runAIPhase3HostBridgeTests()
 #if DEBUG

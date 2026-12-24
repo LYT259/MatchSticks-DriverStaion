@@ -243,9 +243,12 @@ public enum AIRunStepReport {
         public var failure: AIDenial?
         /// 续约晚了几次（正常恒为 0；记下来是为了排查节拍被拖垮的运行）
         public var lateRenewals: Int
+        /// failure 为 nil 时的正常收尾原因（如持有者自己收尾的 disabled_by_owner）；nil 表示到点 duration_elapsed
+        public var endReason: String?
 
         public init(request: AIRunStepRequest, series: AISampleSeries, applied: [AIJSON], stepWritten: Bool,
-                    ticks: Int, elapsed: TimeInterval, failure: AIDenial?, lateRenewals: Int = 0) {
+                    ticks: Int, elapsed: TimeInterval, failure: AIDenial?, lateRenewals: Int = 0,
+                    endReason: String? = nil) {
             self.request = request
             self.series = series
             self.applied = applied
@@ -254,6 +257,7 @@ public enum AIRunStepReport {
             self.elapsed = elapsed
             self.failure = failure
             self.lateRenewals = lateRenewals
+            self.endReason = endReason
         }
     }
 
@@ -306,7 +310,7 @@ public enum AIRunStepReport {
     public static func build(_ outcome: Outcome) -> AIJSON {
         var object: [String: AIJSON] = [
             "status": outcome.failure == nil ? "completed" : "aborted",
-            "reason": .string(outcome.failure?.reason ?? "duration_elapsed"),
+            "reason": .string(outcome.failure?.reason ?? outcome.endReason ?? "duration_elapsed"),
             "mode": .string(outcome.request.mode.rawValue),
             "durationS": .double(outcome.request.duration),
             "elapsedS": .double(AIRunStep.rounded(outcome.elapsed)),
@@ -510,6 +514,9 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
     private func step() -> Bool {
         if let denial = pendingAbort() { return finish(denial) }
         if let denial = plane.runStepCancellation(session: session, generation: generation ?? 0) { return finish(denial) }
+        if let wrapUp = plane.runStepOwnerWrapUp(session: session, generation: generation ?? 0) {
+            return finish(nil, endReason: wrapUp)
+        }
         switch phase {
         case .preset:
             for write in request.presets {
@@ -568,7 +575,16 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
             if let denial = sample(elapsed: 0) { return finish(denial) }
             return false
         case .running:
-            if let denial = liveness() { return finish(denial) }
+            if let wrapUp = plane.runStepOwnerWrapUp(session: session, generation: generation ?? 0) {
+                return finish(nil, endReason: wrapUp)
+            }
+            if let denial = liveness() {
+                // 存活检查期间插进了持有者自己的正常收尾：终帧按无错误码收尾，不能报成 lease_lost 或超时
+                if let wrapUp = plane.runStepOwnerWrapUp(session: session, generation: generation ?? 0) {
+                    return finish(nil, endReason: wrapUp)
+                }
+                return finish(denial)
+            }
             if let input = request.input {
                 do { try plane.applyRunStepInput(input, session: session, generation: generation ?? 0) } catch let denial as AIDenial { return finish(denial) } catch {
                     return finish(AIDenial(code: .internalError, reason: "internal_error"))
@@ -627,7 +643,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
     }
 
     /// 收尾。只允许一个线程走到这里；返回之前控制面已经失能归零，最后一帧已经入队。
-    private func finish(_ failure: AIDenial?) -> Bool {
+    private func finish(_ failure: AIDenial?, endReason: String? = nil) -> Bool {
         var effectiveFailure = failure ?? pendingAbort()
         condition.lock()
         if closed {
@@ -639,12 +655,13 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
         let elapsed = enabledNanos == 0 ? 0 : Double(clock.now() - enabledNanos) / 1_000_000_000
         // 先失能归零，再组报告：报告里记的是收尾那一刻的样子
         let cancellation = plane.finishRunStep(session: session, generation: generation ?? 0,
-                                               code: effectiveFailure?.code, reason: effectiveFailure?.reason ?? "duration_elapsed")
+                                               code: effectiveFailure?.code,
+                                               reason: effectiveFailure?.reason ?? endReason ?? "duration_elapsed")
         if effectiveFailure == nil { effectiveFailure = cancellation }
         // elapsedS 记实际经过的时间：顺延过的试验会比 durationS 长一点，如实报
         let outcome = AIRunStepReport.Outcome(request: request, series: series, applied: applied, stepWritten: stepWritten,
                                               ticks: ticks, elapsed: elapsed, failure: effectiveFailure,
-                                              lateRenewals: lateRenewals)
+                                              lateRenewals: lateRenewals, endReason: endReason)
         let report = AIRunStepReport.build(outcome)
         emit(report, final: true, failure: effectiveFailure?.withMissingInData)
         return true
