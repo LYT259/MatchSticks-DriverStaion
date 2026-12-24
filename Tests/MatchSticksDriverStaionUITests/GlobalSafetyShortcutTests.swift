@@ -265,6 +265,31 @@ func globalSafetyShortcutTests(_ check: @MainActor (@autoclosure () -> Bool, Str
               "an actionable Enable keeps the original tooltip while denied states show the real reason")
     }
 
+    // TCC 预检短缓存（#494）：TTL 内多次读只打一次 tccd 查询；过期、invalidate、时钟倒退都重查
+    do {
+        var fakeClock: TimeInterval = 100
+        var granted = true
+        var queryCount = 0
+        let cache = ListenAccessPreflightCache(ttl: 0.2, now: { fakeClock }, query: {
+            queryCount += 1
+            return granted
+        })
+        check(cache.value() && queryCount == 1, "preflight cache queries system once on first read")
+        var allCachedTrue = true
+        for _ in 0..<50 { if !cache.value() { allCachedTrue = false } }
+        check(allCachedTrue && queryCount == 1, "50 reads within TTL issue only one TCC query")
+        granted = false
+        check(cache.value() && queryCount == 1, "cached grant is returned inside TTL")
+        fakeClock += 0.21
+        check(!cache.value() && queryCount == 2, "after TTL expiry cache re-queries and observes revocation")
+        fakeClock += 0.05
+        cache.invalidate()
+        granted = true
+        check(cache.value() && queryCount == 3, "explicit invalidation forces fresh query inside TTL")
+        fakeClock -= 1.0
+        check(cache.value() && queryCount == 4, "clock jumping backwards cannot pin a stale cached value")
+    }
+
     autoSimNT4LoopbackTests(check)
     e2eProbeIsolationTests(check)
 }

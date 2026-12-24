@@ -27,6 +27,7 @@ private func makeE2EProbeModel() -> (DSModel, E2EProbeSchedule) {
         schedule.delays.append(delay)
         schedule.actions.append(action)
     }
+    model.e2eMainThreadQuietForTest = { true }
     model.e2eTerminateForTest = { schedule.terminations += 1 }
     model.manualIP = "127.0.0.1"
     return (model, schedule)
@@ -193,13 +194,14 @@ func e2eProbeIsolationTests(_ check: @MainActor (@autoclosure () -> Bool, String
     valid.shortcuts.refresh()
     check(valid.globalEstopReady, "probe tests remain constrained even with Input Monitoring authorized")
     armE2EProbe(valid)
-    check(validSchedule.delays == [1, 4, 40], "valid probe schedules enable, disable and quit callbacks")
+    check(validSchedule.delays == [1, 40], "quiet probe initially schedules enable check and quit callbacks")
     validSchedule.run(0)
-    check(valid.enabled, "valid loopback session enables at the first callback")
-    validSchedule.run(1)
-    check(!valid.enabled, "valid loopback session disables at its ordinary probe deadline")
+    check(valid.enabled && validSchedule.delays == [1, 40, 3],
+          "quiet loopback session enables at first check and schedules disable relative to actual enable")
     validSchedule.run(2)
-    check(valid.enabled && validSchedule.delays.count == 4,
+    check(!valid.enabled, "valid loopback session disables at its ordinary probe deadline")
+    validSchedule.run(1)
+    check(valid.enabled && validSchedule.actions.count == 4,
           "valid quit probe enables before scheduling its second callback")
     validSchedule.run(3)
     check(validSchedule.terminations == 1, "valid loopback session requests normal termination")
@@ -214,11 +216,11 @@ func e2eProbeIsolationTests(_ check: @MainActor (@autoclosure () -> Bool, String
 
     let (targetBeforeQuit, targetBeforeQuitSchedule) = makeE2EProbeModel()
     armE2EProbe(targetBeforeQuit)
-    targetBeforeQuitSchedule.run(2)
-    check(targetBeforeQuit.enabled && targetBeforeQuitSchedule.actions.count == 4,
-          "second-wait fixture is enabled before changing target")
+    targetBeforeQuitSchedule.run(1)
+    check(targetBeforeQuit.enabled && targetBeforeQuitSchedule.actions.count == 3,
+          "quit-probe fixture is enabled before changing target")
     targetBeforeQuit.manualIP = "192.0.2.2"
-    targetBeforeQuitSchedule.run(3)
+    targetBeforeQuitSchedule.run(2)
     check(!targetBeforeQuit.enabled && targetBeforeQuitSchedule.terminations == 0,
           "changing target during the second wait disables without terminating the replacement session")
 
@@ -242,22 +244,114 @@ func e2eProbeIsolationTests(_ check: @MainActor (@autoclosure () -> Bool, String
     armE2EProbe(reconnected)
     reconnected.handleClientEventForTest(.commState(.searching))
     reconnected.handleClientEventForTest(.commState(.connected(host: "127.0.0.1")))
-    check(reconnectedSchedule.actions.count == 3, "same-address reconnect does not duplicate the old probe")
+    check(reconnectedSchedule.actions.count == 2, "same-address reconnect does not duplicate the old probe")
     reconnectedSchedule.run(0)
-    reconnectedSchedule.run(2)
+    reconnectedSchedule.run(1)
     check(!reconnected.enabled && reconnectedSchedule.terminations == 0,
           "old callbacks cannot enable or quit a disconnected and reconnected session")
     reconnected.setEnabled(true)
-    reconnectedSchedule.run(1)
-    check(reconnected.enabled, "old delayed disable cannot operate the replacement session")
-    check(reconnectedSchedule.actions.count == 3 && reconnectedSchedule.terminations == 0,
+    for index in reconnectedSchedule.actions.indices { reconnectedSchedule.run(index) }
+    check(reconnected.enabled, "old probe callbacks cannot operate the replacement session")
+    check(reconnectedSchedule.actions.count == 2 && reconnectedSchedule.terminations == 0,
           "reconnecting to the same address never revives the old quit chain")
     reconnected.setEnabled(false)
 
     let (refused, refusedSchedule) = makeE2EProbeModel()
     armE2EProbe(refused)
     refused.robotStatus.estop = true
-    refusedSchedule.run(2)
-    check(!refused.enabled && refusedSchedule.actions.count == 3 && refusedSchedule.terminations == 0,
+    refusedSchedule.run(1)
+    check(!refused.enabled && refusedSchedule.actions.count == 2 && refusedSchedule.terminations == 0,
           "a refused quit-probe enable never schedules termination")
+
+    // #494 冷启动平稳闸门：主线程未平稳时探针顺延而不强行使能，平稳后再使能并按实际使能计时完整窗口
+    var fakeQuiet = false
+    let (settle, settleSchedule) = makeE2EProbeModel()
+    settle.e2eMainThreadQuietForTest = { fakeQuiet }
+    armE2EProbe(settle)
+    settleSchedule.run(0)
+    check(!settle.enabled && settleSchedule.delays == [1, 40, 0.25] && settleSchedule.actions.count == 3,
+          "unquiet main thread defers first probe enable instead of enabling immediately (#494)")
+    settleSchedule.run(2)
+    check(!settle.enabled && settleSchedule.delays == [1, 40, 0.25, 0.25] && settleSchedule.actions.count == 4,
+          "continued unquiet main thread keeps deferring without enabling")
+    fakeQuiet = true
+    settleSchedule.run(3)
+    check(settle.enabled && settleSchedule.delays == [1, 40, 0.25, 0.25, 3],
+          "probe enables once quiet and schedules full enable duration from actual enable")
+    settleSchedule.run(4)
+    check(!settle.enabled, "deferred probe disables at full window after actual enable")
+    settleSchedule.run(0)
+    check(!settle.enabled, "completed enable probe cannot be resurrected by replaying an old attempt")
+
+    // 一直不平稳：顺延有有限上限，放弃使能后保持失能（fail-closed），事后转平稳也不复活
+    let (never, neverSchedule) = makeE2EProbeModel()
+    never.e2eMainThreadQuietForTest = { false }
+    armE2EProbe(never)
+    neverSchedule.run(0)
+    var attemptIndex = 2
+    var attemptCount = 1
+    while attemptIndex < neverSchedule.actions.count && attemptCount < 100 {
+        let current = attemptIndex
+        attemptIndex += 1
+        attemptCount += 1
+        neverSchedule.run(current)
+    }
+    check(!never.enabled && attemptCount < 100 && attemptCount >= 40 && attemptCount <= 50,
+          "never-quiet main thread stops deferring at a finite bound and never enables (attempts=\(attemptCount))")
+    never.e2eMainThreadQuietForTest = { true }
+    neverSchedule.run(0)
+    for index in 2..<neverSchedule.actions.count { neverSchedule.run(index) }
+    check(!never.enabled, "giving up at the deferral bound is terminal and stays fail-closed")
+
+    // 真实 HeartbeatBox 平稳度读数（不经测试闭包）：>100ms 心跳间隔记入 sinceLastStall，beat 后 ageSeconds 归零
+    let hb = HeartbeatBox()
+    hb.beat()
+    let hbFresh = hb.quietState()
+    check(hbFresh.beatAge < 0.05 && hbFresh.sinceLastStall > 10,
+          "fresh HeartbeatBox right after beat reports tiny beatAge and no recent stall")
+    Thread.sleep(forTimeInterval: 0.15)
+    hb.beat()
+    let hbAfterGap = hb.quietState()
+    check(hbAfterGap.sinceLastStall < 0.05 && hb.ageSeconds() < 0.05,
+          ">100ms gap without beat is recorded as a recent stall while beat still feeds ageSeconds")
+    check(hbAfterGap.beatAge < 0.05, "beat immediately after stall still resets beatAge used by watchdog")
+
+    let (realQuietModel, realQuietSchedule) = makeE2EProbeModel()
+    realQuietModel.e2eMainThreadQuietForTest = nil
+    realQuietModel.beatHeartbeatForAITest()
+    armE2EProbe(realQuietModel)
+    realQuietSchedule.run(0)
+    check(realQuietModel.enabled, "probe with real HeartbeatBox enables when recent window had no stall")
+
+    let (realBusyModel, realBusySchedule) = makeE2EProbeModel()
+    realBusyModel.e2eMainThreadQuietForTest = nil
+    Thread.sleep(forTimeInterval: 0.15)
+    realBusyModel.beatHeartbeatForAITest()
+    armE2EProbe(realBusyModel)
+    realBusySchedule.run(0)
+    check(!realBusyModel.enabled && realBusySchedule.actions.count == 3,
+          "probe with real HeartbeatBox refuses to enable right after a >100ms main-thread gap")
+
+    // 退出探针内层终止：不再因窗口内已失能而卡死，但急停、换目标、代际变化仍严格拦截
+    let (qDisable, qDisableSchedule) = makeE2EProbeModel()
+    armE2EProbe(qDisable)
+    qDisableSchedule.run(1)
+    qDisable.setEnabled(false)
+    qDisableSchedule.run(2)
+    check(qDisableSchedule.terminations == 1,
+          "quit-probe termination still runs if already disabled inside its 1s window")
+
+    let (qEstop, qEstopSchedule) = makeE2EProbeModel()
+    armE2EProbe(qEstop)
+    qEstopSchedule.run(1)
+    qEstop.triggerEstop()
+    qEstopSchedule.run(2)
+    check(qEstopSchedule.terminations == 0, "quit-probe termination is still blocked by E-Stop")
+
+    let (qTarget, qTargetSchedule) = makeE2EProbeModel()
+    armE2EProbe(qTarget)
+    qTargetSchedule.run(1)
+    qTarget.manualIP = "192.0.2.2"
+    qTargetSchedule.run(2)
+    check(qTargetSchedule.terminations == 0, "quit-probe termination is still blocked by target change")
 }
