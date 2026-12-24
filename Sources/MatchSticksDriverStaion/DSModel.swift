@@ -1438,6 +1438,11 @@ final class DSModel {
                 sessionEndContext = endContext ?? (.operatorDisable, "")
             }
         }
+        if on && soundSource != .operatorAction {
+            // MainActor 在自动使能（Practice）前处于失能态：同步消费可能残留的 AI 停机闩锁，
+            // 仍保留在途安全事件门禁。
+            aiHost.updateContextFromMainActor(aiMirrorState)
+        }
         enabled = on
         enabledSince = on ? Date() : nil
         if !on { enabledElapsed = 0 }
@@ -2620,7 +2625,7 @@ final class DSModel {
     }
 
     func refreshAIState() {
-        if aiHost.currentLevel != .off {
+        if aiHost.currentLevel != .off || aiHost.isAwaitingMainActorDisabled {
             let preState = aiHost.currentSnapshotEnabledAndMode
             if preState.mode != mode {
                 mode = preState.mode
