@@ -79,7 +79,8 @@ public final class DSClient {
         case response(NICodec.ResponsePacket)
         case tcpEvent(NICodec.TCPEvent)
         case opModes([MRCOpModeInfo])
-        case stats(lossPercent: Double, rttMillis: Double?, txCount: UInt64, rxCount: UInt64)
+        /// at = 控制环生成该统计时的单调时刻（秒，DispatchTime uptime，与 TickTrace.at 同源）；默认值为调用处单调时刻。
+        case stats(lossPercent: Double, rttMillis: Double?, txCount: UInt64, rxCount: UInt64, at: Double = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000)
         case watchdogTripped(frozenSeconds: Double)
         case watchdogRecovered
         case autoDisabled(reason: String)
@@ -1013,7 +1014,7 @@ public final class DSClient {
                     ? 0.0
                     : (Double(txWindow) - Double(rxWindow)) / Double(txWindow) * 100
                 emit(.stats(lossPercent: min(100, max(0, loss)), rttMillis: nil,
-                            txCount: txCount, rxCount: rxCount))
+                            txCount: txCount, rxCount: rxCount, at: now))
             }
             txCountAtStats = txCount
             rxCountAtStats = rxCount

@@ -99,7 +99,7 @@ func loopbackIntegrationTest() {
         case .response(let p):
             sink.responses += 1
             sink.battery = p.batteryVoltage
-        case .stats(let loss, _, _, _): sink.statsLoss = loss
+        case .stats(let loss, _, _, _, _): sink.statsLoss = loss
         default: break
         }
     }
@@ -630,6 +630,7 @@ runTest("appSupportFailureCleanup", appSupportFailureCleanupTests)
 runTest("appSupportOverride", appSupportOverrideTests)
 runTest("legacyReplayMagic", legacyReplayCompatibilityTests)
 // 使能诊断记录（格式 / 记录器状态机 / 目录维护 / 真实控制环只读探针端到端）
+runAllControlLoopThroughputTests()
 runAllSessionLogTests()
 // 诊断记录上传队列（退避 / 超限 / 拒绝不重试 / 落盘恢复 / 请求体封帧 / 清单拼装）
 runAllDiagnosticsQueueTests()

@@ -1429,7 +1429,7 @@ public final class CoreBridge: @unchecked Sendable {
             break
         case .opModes(let modes):
             status.opModes = modes.map { ["name": $0.name, "group": $0.group, "description": $0.description] }
-        case .stats(let loss, let rtt, let tx, let rx):
+        case .stats(let loss, let rtt, let tx, let rx, _):
             status.lossPercent = loss
             status.rttMillis = rtt
             status.txCount = tx
