@@ -182,6 +182,39 @@ func localizationSourceCoverageTests() {
     check(missing.isEmpty, "所有 tr 字面键均有英文翻译；缺失：\(missing)")
 }
 
+private func findStringsFilesForDuplicateCheck(in repoRoot: URL) -> [URL] {
+    let skippedDirNames: Set<String> = ["node_modules", "build", "target", "DerivedData"]
+    let sourcesRoot = repoRoot.appendingPathComponent("Sources", isDirectory: true)
+    var stringsFiles: [URL] = []
+    let fileManager = FileManager.default
+    if let enumerator = fileManager.enumerator(
+        at: sourcesRoot, includingPropertiesForKeys: nil, options: [], errorHandler: nil
+    ) {
+        for case let url as URL in enumerator {
+            var isDir: ObjCBool = false
+            guard fileManager.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+            if isDir.boolValue {
+                if url.lastPathComponent.hasPrefix(".") || skippedDirNames.contains(url.lastPathComponent) {
+                    enumerator.skipDescendants()
+                }
+            } else if url.pathExtension == "strings" {
+                stringsFiles.append(url)
+            }
+        }
+    }
+    return stringsFiles.sorted { $0.path < $1.path }
+}
+
+private func duplicateStringKeys(in sourceText: String) -> [String] {
+    var counts: [String: Int] = [:]
+    for pair in OpenStepStringsTable.parsePairs(sourceText) {
+        counts[pair.key, default: 0] += 1
+    }
+    return counts.filter { $0.value > 1 }
+        .map { "\($0.key)（\($0.value) 次）" }
+        .sorted()
+}
+
 /// #463 直接解析原始 .strings 源码检查重复键（不经覆盖后的字典，任何重复键即失败）。
 func localizationNoDuplicateKeysTests() {
     let synthetic = """
@@ -202,30 +235,49 @@ func localizationNoDuplicateKeysTests() {
     let syntheticDict = OpenStepStringsTable.parse(synthetic)
     check(syntheticDict["dup"] == "2" && syntheticDict.count == syntheticPairs.count - 2,
           "#463 自检：parse 仍保持后项覆盖前项")
+    check(duplicateStringKeys(in: "\"a\" = \"1\"; \"a\" = \"2\";").count == 1
+          && duplicateStringKeys(in: "\"a\" = \"1\";").isEmpty,
+          "#463 自检：重复键判定函数对重复返回非空、对单次返回空")
+
+    let fileManager = FileManager.default
+    let fixtureRoot = fileManager.temporaryDirectory
+        .appendingPathComponent("msds-l10n-scope-\(UUID().uuidString)", isDirectory: true)
+    do {
+        let ownDir = fixtureRoot.appendingPathComponent("Sources/A/en.lproj", isDirectory: true)
+        let thirdPartyDir = fixtureRoot.appendingPathComponent(
+            "ThirdPartyVendor/Sparkle.framework/Resources/Base.lproj", isDirectory: true
+        )
+        let buildDir = fixtureRoot.appendingPathComponent(".build/Fake", isDirectory: true)
+        try fileManager.createDirectory(at: ownDir, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: thirdPartyDir, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: buildDir, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: fixtureRoot) }
+        let ownURL = ownDir.appendingPathComponent("Localizable.strings")
+        try Data("\"ok\" = \"OK\";\n".utf8).write(to: ownURL)
+        // 无 BOM 的非法 UTF-8 字节序列：任何平台都不能当 UTF-8 解码（模拟第三方 UTF-16 .strings 不应被扫入）。
+        let nonUTF8 = Data([0x28, 0x81, 0xFF, 0x00, 0xFE])
+        try nonUTF8.write(to: thirdPartyDir.appendingPathComponent("Sparkle.strings"))
+        try nonUTF8.write(to: buildDir.appendingPathComponent("Sparkle.strings"))
+
+        let fixtureFiles = findStringsFilesForDuplicateCheck(in: fixtureRoot)
+        check(fixtureFiles.map(\.standardizedFileURL.path) == [ownURL.standardizedFileURL.path],
+              "#510 扫描范围只含自有源码 Sources 下 .strings，不含第三方或 .build（实际：\(fixtureFiles.map(\.path))）")
+        for file in fixtureFiles {
+            guard let text = try? String(contentsOf: file, encoding: .utf8) else {
+                check(false, "#510 合成夹具自有 .strings 可按 UTF-8 读取（\(file.lastPathComponent)）")
+                continue
+            }
+            check(duplicateStringKeys(in: text).isEmpty, "#510 合成夹具自有 .strings 无重复键")
+        }
+    } catch {
+        check(false, "#510 合成目录夹具构造失败：\(error)")
+    }
 
     let root = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
         .deletingLastPathComponent()
-    let skippedDirNames: Set<String> = ["node_modules", "dist", "DerivedData"]
-    var stringsFiles: [URL] = []
-    let fileManager = FileManager.default
-    if let enumerator = fileManager.enumerator(
-        at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles], errorHandler: nil
-    ) {
-        for case let url as URL in enumerator {
-            var isDir: ObjCBool = false
-            guard fileManager.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
-            if isDir.boolValue {
-                if skippedDirNames.contains(url.lastPathComponent) {
-                    enumerator.skipDescendants()
-                }
-            } else if url.pathExtension == "strings" {
-                stringsFiles.append(url)
-            }
-        }
-    }
-    stringsFiles.sort { $0.path < $1.path }
+    let stringsFiles = findStringsFilesForDuplicateCheck(in: root)
     check(!stringsFiles.isEmpty, "#463 防呆：至少扫描到一个 .strings 文件（路径解析失败时不允许空跑判绿）")
     check(stringsFiles.contains { $0.path.hasSuffix("Sources/DSCore/Resources/en.lproj/Localizable.strings") },
           "#463 防呆：扫描范围包含 Sources/DSCore/Resources/en.lproj/Localizable.strings")
@@ -236,13 +288,7 @@ func localizationNoDuplicateKeysTests() {
             check(false, "#463 \(rel) 必须可按 UTF-8 读取")
             continue
         }
-        var counts: [String: Int] = [:]
-        for pair in OpenStepStringsTable.parsePairs(text) {
-            counts[pair.key, default: 0] += 1
-        }
-        let duplicates = counts.filter { $0.value > 1 }
-            .map { "\($0.key)（\($0.value) 次）" }
-            .sorted()
+        let duplicates = duplicateStringKeys(in: text)
         check(duplicates.isEmpty, "\(rel) 存在重复键：\(duplicates.joined(separator: ", "))")
     }
 }
