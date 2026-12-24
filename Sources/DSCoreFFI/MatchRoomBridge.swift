@@ -701,36 +701,47 @@ public final class MatchRoomBridge: @unchecked Sendable {
         // 先登记新搜索并清掉上一轮命中，再启动搜索线程（#435）：start() 会起后台线程，回环应答可能立即到达；
         // 若先 start() 再清 discoveryHits，noteHit 已入账的命中会被随后的清空抹掉，而搜索层已按地址端口去重、
         // 不会再回调 onHit，结果日志有 found、discovery.hits 却永远为空。start() 仍在桥接锁外调用（锁序纪律）。
+        // binding 与 discovery: started 事件等 start() 成功后再提交，失败回滚时恢复 previousBinding（#496）。
+        var previousBinding = RoomStatusBinding(kind: "any")
         core.withRoomLock {
             withStateLock {
+                previousBinding = self.binding
                 search = started
                 discoveryStarted = true
                 discoveryHits = []
-                self.binding = binding.status
             }
-            pushEventLocked("discovery", value: "started")
         }
         do {
             try started.start()
         } catch let error as MatchRoomTransportError {
-            rollbackDiscoveryStart(started)
+            rollbackDiscoveryStart(started, previousBinding: previousBinding)
             return rejected(core, operation, Code.discoveryFailed, error.description)
         } catch {
-            rollbackDiscoveryStart(started)
+            rollbackDiscoveryStart(started, previousBinding: previousBinding)
             return rejected(core, operation, Code.discoveryFailed, "\(error)")
+        }
+        core.withRoomLock {
+            let stillCurrent = withStateLock { () -> Bool in
+                guard search === started else { return false }
+                self.binding = binding.status
+                return true
+            }
+            if stillCurrent { pushEventLocked("discovery", value: "started") }
         }
         let startHook = withStateLock { afterDiscoverySearchStartForTest }
         startHook?()
         return Outcome()
     }
 
-    private func rollbackDiscoveryStart(_ started: MatchRoomDiscoverySearch) {
+    private func rollbackDiscoveryStart(_ started: MatchRoomDiscoverySearch, previousBinding: RoomStatusBinding) {
+        started.cancel()
         core?.withRoomLock {
             withStateLock {
                 guard search === started else { return }
                 search = nil
                 discoveryStarted = false
                 discoveryHits = []
+                self.binding = previousBinding
             }
         }
     }
