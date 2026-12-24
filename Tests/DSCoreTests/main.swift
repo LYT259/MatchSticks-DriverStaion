@@ -137,11 +137,18 @@ func check(_ cond: Bool, _ label: String, file: StaticString = #file, line: UInt
     if !cond { failures.append("\(file):\(line) — \(label)") }
 }
 
-// 本地定位用：MATCHSTICKS_DRIVER_STAION_TEST_ONLY=<子串> 只跑名字包含该子串的测试；不设 = 全量
-nonisolated(unsafe) let testOnlyFilter = ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_TEST_ONLY"]
+// 本地定位用：MATCHSTICKS_DRIVER_STAION_TEST_ONLY=<子串> 只跑名字包含该子串的测试；
+// 不设或只含空白字符 = 全量（空串绝不等于「一个都不跑」）。非空过滤 0 套件匹配在末尾判失败。
+let testOnlyFilter: String? = {
+    guard let raw = ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_TEST_ONLY"] else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+}()
+nonisolated(unsafe) var matchedTestSuites = 0
 
 func runTest(_ name: String, _ body: () -> Void) {
     if let testOnlyFilter, !name.localizedCaseInsensitiveContains(testOnlyFilter) { return }
+    matchedTestSuites += 1
     let before = failures.count
     body()
     print(failures.count == before ? "  PASS  \(name)" : "  FAIL  \(name)")
@@ -639,7 +646,11 @@ runTest("testSettingsSuite", testSettingsSuiteTests)
 let leftoverSuites = TestSettingsSuite.deleteAll()
 check(leftoverSuites.isEmpty,
       "the test run leaves no settings suite plist behind (left: \(leftoverSuites.prefix(3).joined(separator: ", ")))")
+// 一个套件都没匹配到时明确失败：绝不用末尾这条清理检查凑出「1 checks, 0 failures」退出 0（#428）
+check(matchedTestSuites > 0,
+      "no test suite matched MATCHSTICKS_DRIVER_STAION_TEST_ONLY (filter=\(testOnlyFilter ?? "nil")); refusing an empty green run")
 
 print("\n\(checks) checks, \(failures.count) failures")
+print("matched suites: \(matchedTestSuites)")
 for f in failures { print("  ✗ \(f)") }
 exit(failures.isEmpty ? 0 : 1)

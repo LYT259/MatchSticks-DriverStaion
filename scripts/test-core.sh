@@ -31,6 +31,10 @@
 #                                  机器级锁或端口被其他实例占用时最多等待的秒数（默认 0 = 冲突即失败并提示）。
 #                                  锁覆盖预检、构建、运行到退出；不得抢占他人端口。
 #   端口预检：macOS 用 lsof，Linux 用 ss，Windows（Git Bash 无 lsof/ss）用 netstat -ano。
+#   MATCHSTICKS_DRIVER_STAION_TEST_ONLY
+#                                  可选本地过滤子串：不设或只含空白字符 = 全量；非空 = 只跑名称匹配的套件。
+#                                  全量时核对结果行（<N> checks, 0 failures）与全量下限（checks≥10000、PASS 套件≥200）；
+#                                  非空过滤至少 1 个 PASS 套件。任何模式都要求运行前先通过两个毫秒级过滤探针（#428）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/port-lock.sh
@@ -75,7 +79,18 @@ if [ -z "${DEVELOPER_DIR:-}" ] && [ "$PLATFORM" = "macOS" ] && [ -d /Application
 fi
 
 # 从预检到构建、测试结束全程串行；信号与异常退出由 EXIT trap 释放。
-matchsticks_exit_guard_install matchsticks_test_port_lock_release
+CORE_RUN_LOG=""
+CORE_PROBE_DIR=""
+cleanup_test_core() {
+    if [ -n "$CORE_RUN_LOG" ]; then
+        rm -f "$CORE_RUN_LOG"
+    fi
+    if [ -n "$CORE_PROBE_DIR" ]; then
+        rm -rf -- "$CORE_PROBE_DIR"
+    fi
+    matchsticks_test_port_lock_release
+}
+matchsticks_exit_guard_install cleanup_test_core
 trap 'exit 130' INT TERM
 matchsticks_test_port_lock_acquire "test-core.sh"
 
@@ -136,13 +151,87 @@ elif [ -x "$BIN/DSCoreTests.exe" ]; then
 else
     EXEC=""  # 回落到 swift run（由 SwiftPM 自行定位产物）
 fi
+run_dscoretests() {
+    if [ -n "$EXEC" ]; then
+        "$EXEC"
+    else
+        swift run DSCoreTests ${CONFIG[@]+"${CONFIG[@]}"}
+    fi
+}
+
+# 快速过滤探针（不跑网络套件、毫秒级）：0 匹配必须非 0 退出；已知纯编解码套件必须命中并通过。
+# 直接验证本次构建出的真实 DSCoreTests，防止运行器自身退回「空跑也退出 0」（#428）。
+CORE_PROBE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-test-core-probe.XXXXXX")"
 set +e
-if [ -n "$EXEC" ]; then
-    "$EXEC"
-else
-    swift run DSCoreTests ${CONFIG[@]+"${CONFIG[@]}"}
-fi
-RC=$?
+MATCHSTICKS_DRIVER_STAION_TEST_ONLY="__mds_zero_match_probe_428__" run_dscoretests > "$CORE_PROBE_DIR/zero.out" 2>&1
+ZERO_PROBE_RC=$?
 set -e
-echo "== test-core.sh [$PLATFORM] 退出码 ${RC}（覆盖：DSCore 协议/控制环/安全/日志/映射/迁移/双语/WebUI/SocketCompat/联机房间/AI 只读 CLI；不含 macOS App/UI/E2E）=="
-matchsticks_exit_guard_exit "$RC"
+if [ "$ZERO_PROBE_RC" -eq 0 ]; then
+    echo "test-core.sh: 过滤探针失败——0 套件匹配时 DSCoreTests 仍退出 0（拒绝空跑假绿，#428）：" >&2
+    tail -n 10 "$CORE_PROBE_DIR/zero.out" >&2
+    matchsticks_exit_guard_exit 1
+fi
+
+set +e
+MATCHSTICKS_DRIVER_STAION_TEST_ONLY="controlPacketGoldenMin" run_dscoretests > "$CORE_PROBE_DIR/one.out" 2>&1
+ONE_PROBE_RC=$?
+set -e
+if [ "$ONE_PROBE_RC" -ne 0 ] || ! grep -q '^  PASS  controlPacketGoldenMin$' "$CORE_PROBE_DIR/one.out" || ! grep -Eq '^[0-9]+ checks, 0 failures$' "$CORE_PROBE_DIR/one.out"; then
+    echo "test-core.sh: 过滤探针失败——controlPacketGoldenMin 未正常匹配并通过（rc=${ONE_PROBE_RC}，#428）：" >&2
+    tail -n 15 "$CORE_PROBE_DIR/one.out" >&2
+    matchsticks_exit_guard_exit 1
+fi
+
+CORE_RUN_LOG="$(mktemp "${TMPDIR:-/tmp}/matchsticks-test-core-run.XXXXXX")"
+set +e
+run_dscoretests | tee "$CORE_RUN_LOG"
+pipe_rc=("${PIPESTATUS[@]}")
+set -e
+RC="${pipe_rc[0]}"
+TEE_RC="${pipe_rc[1]}"
+if [ "$RC" -eq 0 ] && [ "$TEE_RC" -ne 0 ]; then
+    RC="$TEE_RC"
+fi
+
+COVERAGE_LINE="== test-core.sh [$PLATFORM] 退出码 ${RC}（覆盖：DSCore 协议/控制环/安全/日志/映射/迁移/双语/WebUI/SocketCompat/联机房间/AI 只读 CLI；不含 macOS App/UI/E2E）=="
+if [ "$RC" -ne 0 ]; then
+    echo "$COVERAGE_LINE"
+    matchsticks_exit_guard_exit "$RC"
+fi
+
+# 二进制以 0 退出仍核对结果行、PASS/FAIL 套件行与全量下限，防止空跑或抽样冒充全量（#428）
+summary_line="$(grep -E '^[0-9]+ checks, [0-9]+ failures$' "$CORE_RUN_LOG" | tail -n 1 || true)"
+pass_suites="$(grep -E -c '^  PASS  ' "$CORE_RUN_LOG" || true)"
+fail_suites="$(grep -E -c '^  FAIL  ' "$CORE_RUN_LOG" || true)"
+if [ -z "$summary_line" ]; then
+    echo "test-core.sh: DSCoreTests 退出 0，但缺少「<N> checks, <M> failures」结果行（拒绝假绿，#428）" >&2
+    matchsticks_exit_guard_exit 1
+fi
+result_checks="${summary_line%% checks,*}"
+result_rest="${summary_line#* checks, }"
+result_failures="${result_rest%% failures}"
+if [ "$result_failures" != "0" ] || [ "$fail_suites" -ne 0 ]; then
+    echo "test-core.sh: 结果行或套件行含失败（${summary_line}，FAIL 套件 ${fail_suites}），按失败处理" >&2
+    matchsticks_exit_guard_exit 1
+fi
+
+FULL_MIN_CHECKS=10000
+FULL_MIN_SUITES=200
+raw_filter="${MATCHSTICKS_DRIVER_STAION_TEST_ONLY-}"
+case "$raw_filter" in
+    *[![:space:]]*)
+        if [ "$pass_suites" -lt 1 ]; then
+            echo "test-core.sh: 过滤运行未匹配到任何 PASS 套件（${summary_line}），拒绝空跑假绿（#428）" >&2
+            matchsticks_exit_guard_exit 1
+        fi
+        ;;
+    *)
+        if [ "$result_checks" -lt "$FULL_MIN_CHECKS" ] || [ "$pass_suites" -lt "$FULL_MIN_SUITES" ]; then
+            echo "test-core.sh: 全量结果未达下限（${summary_line}，PASS 套件 ${pass_suites}；要求 checks≥${FULL_MIN_CHECKS}、PASS 套件≥${FULL_MIN_SUITES}），空跑/抽样不得冒充全量（#428）" >&2
+            matchsticks_exit_guard_exit 1
+        fi
+        ;;
+esac
+
+echo "$COVERAGE_LINE"
+matchsticks_exit_guard_finish
