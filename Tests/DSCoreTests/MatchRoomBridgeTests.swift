@@ -2598,6 +2598,7 @@ func runAllMatchRoomBridgeTests() {
     runTest("MatchRoomBridge.㉓ 复审后续与提前放锁回归：consume 锁纪律、sawRoomMatch 边界、取消 Ready 冲刷（#212 / #217）") { roomBridge212FollowUpTests() }
     runTest("MatchRoomBridge.㉔ 房主武装期自己的命令被引擎拒绝：不动 Ready 同意，到点照常起跑（#284）") { roomBridgeHostOwnRejectionTests() }
     runTest("MatchRoomBridge.㉕ 发现命中不被启动后清空抹掉（#435）") { roomBridgeDiscoveryStartOrderTests() }
+    runTest("MatchRoomBridge.㉖ 发现启动失败回滚保持原绑定且无 started 事件（#496）") { roomBridgeDiscoveryStartRollbackTests() }
 }
 
 // MARK: ㉕ 发现启动与命中入账顺序（#435）
@@ -2650,4 +2651,62 @@ private func roomBridgeDiscoveryStartOrderTests() {
     let joined = roomCall(memberNode.bridge, "join", ["roomCode": code, "name": "Blue 1"])
     check(joined.ok && roomBridgeWait(4) { stage(memberNode.bridge) == "inRoom" },
           "#435 凭发现结果真实入房成功（code=\(joined.code ?? "nil")，stage=\(stage(memberNode.bridge))）")
+}
+
+// MARK: ㉖ 发现启动失败回滚（#496）
+
+private func roomBridgeDiscoveryStartRollbackTests() {
+    // RFC 5737 TEST-NET-1 保留地址 192.0.2.49 不属于本机任何网卡，MatchRoomDiscoverySearch.start() 绑 UDP 时同步
+    // 抛 bindFailed（EADDRNOTAVAIL），确定性进入 rollbackDiscoveryStart，不依赖线程调度时序。
+    func makeFailingNode(seed: UInt64) -> CoreBridge {
+        CoreBridge(client: DSClient(), now: { Date(timeIntervalSince1970: 5_000) },
+                   room: MatchRoomConfiguration(port: 0, bind: .address("192.0.2.49"), timings: roomBridgeTimings,
+                                                tickInterval: 0.05, reconnectInterval: 0.2,
+                                                discoveryTimeout: 0.5, clock: MatchRoomSystemClock(),
+                                                random: roomBridgeRandom(seed)))
+    }
+    func discoveryStartedSeqs(_ bridge: CoreBridge) -> [Int] {
+        ((roomView(bridge)["events"] as? [[String: Any]]) ?? []).compactMap { event in
+            guard (event["kind"] as? String) == "discovery", (event["value"] as? String) == "started" else { return nil }
+            return number(event, "seq")
+        }
+    }
+    func bindingKind(_ view: [String: Any]) -> String? { path(view, "binding.kind") as? String }
+    func returnedBindingKind(_ reply: RoomReplyResult) -> String? {
+        path(reply.json, "room.binding.kind") as? String
+    }
+
+    // 1. 已有非默认绑定（先以 loopback: true 成功启动过一次）：启动失败后 binding 保持 loopback，且不新增 started 事件。
+    let reused = makeFailingNode(seed: 0x4960_0001)
+    defer { reused.stop() }
+    let firstOK = roomCall(reused, "discovery_start", ["roomCode": "496049", "port": 19795, "loopback": true])
+    check(firstOK.ok, "#496 前置：先以回环成功启动发现（code=\(firstOK.code ?? "ok")）")
+    check(bindingKind(roomView(reused)) == "loopback",
+          "#496 前置：成功启动后 binding 更新为 loopback（实际 \(bindingKind(roomView(reused)) ?? "nil")）")
+    check(discoveryStartedSeqs(reused).count == 1, "#496 前置：成功启动产生 1 条 discovery: started 事件")
+    _ = roomCall(reused, "discovery_cancel")
+    let beforeSeqs = discoveryStartedSeqs(reused)
+    let failed = roomCall(reused, "discovery_start", ["roomCode": "496049", "port": 19795])
+    let afterSeqs = discoveryStartedSeqs(reused)
+    let afterView = roomView(reused)
+    check(!failed.ok && failed.code == "discoveryFailed",
+          "#496 非本地地址绑定失败返回 discoveryFailed（实际 ok=\(failed.ok) code=\(failed.code ?? "nil") detail=\(text(failed.json, "detail") ?? "nil")）")
+    check(bindingKind(afterView) == "loopback" && returnedBindingKind(failed) == "loopback",
+          "#496 start() 失败后 binding 恢复并保持 previousBinding=loopback（实际 status=\(bindingKind(afterView) ?? "nil")，返回 room=\(returnedBindingKind(failed) ?? "nil")）")
+    check(afterSeqs == beforeSeqs,
+          "#496 start() 失败后事件环不新增 discovery: started（前 \(beforeSeqs) → 后 \(afterSeqs)，discovery 值=\(roomEventValues(reused, "discovery"))）")
+    check(afterView["discovery"] == nil && text(afterView, "lastError.code") == "discoveryFailed",
+          "#496 回滚清理 discoveryStarted 并记录 lastError（discovery=\(String(describing: afterView["discovery"]))，lastError.code=\(text(afterView, "lastError.code") ?? "nil")）")
+
+    // 2. 初始默认绑定 any 直接失败：binding 保持 any，事件环完全没有 discovery: started。
+    let fresh = makeFailingNode(seed: 0x4960_0002)
+    defer { fresh.stop() }
+    let freshFailed = roomCall(fresh, "discovery_start", ["roomCode": "496049", "port": 19795])
+    let freshView = roomView(fresh)
+    check(!freshFailed.ok && freshFailed.code == "discoveryFailed",
+          "#496 初始状态 start() 失败返回 discoveryFailed（实际 \(freshFailed.code ?? "ok")）")
+    check(bindingKind(freshView) == "any" && returnedBindingKind(freshFailed) == "any",
+          "#496 初始失败恢复 previousBinding=any（实际 status=\(bindingKind(freshView) ?? "nil")，返回 room=\(returnedBindingKind(freshFailed) ?? "nil")）")
+    check(discoveryStartedSeqs(fresh).isEmpty,
+          "#496 初始失败事件环不含 discovery: started（实际 seq=\(discoveryStartedSeqs(fresh))）")
 }
