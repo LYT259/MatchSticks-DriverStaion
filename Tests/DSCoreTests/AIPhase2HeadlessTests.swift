@@ -3141,9 +3141,23 @@ func aiP2ProcessKillTests() {
     // Windows runner 上起一个进程要一秒上下，那样量出来的多半是测量自己的开销
     let probe = rig.client()
     defer { probe.close() }
-    check(probe.isConnected && aiP2Wait(timeout: 8) { aiP2Snapshot(probe)["control"].objectValue != nil },
+    // #482：守护进程对每条 IPC 会话限速 maximumRequestsPerSecond = 100，超限回 RATE_LIMITED too_many_requests。
+    // 机器人状态本身按 50 Hz（20ms）更新，probe 的 status 查询按同一拍距节流（任意 1 秒窗口最多 51 次请求），
+    // 避免 5ms 轮询把会话打进限速；读取偶发失败有界重试，持续失败显式判失败，绝不把 .null 当成已失能。
+    var lastStatusQueryAt = 0.0
+    func snapshot() -> AIJSON {
+        for _ in 0..<5 {
+            let sinceLast = aiP2Now() - lastStatusQueryAt
+            if sinceLast < 0.02 { Thread.sleep(forTimeInterval: 0.02 - sinceLast) }
+            lastStatusQueryAt = aiP2Now()
+            if let reply = try? probe.call("status"), let snap = reply["snapshot"].objectValue { return .object(snap) }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        check(false, "probe status snapshot stays unavailable after bounded retries")
+        return .null
+    }
+    check(probe.isConnected && aiP2Wait(timeout: 8) { snapshot()["control"].objectValue != nil },
           "the test program talks to the daemon directly")
-    func snapshot() -> AIJSON { aiP2Snapshot(probe) }
     func waitEnabled() -> Bool {
         aiP2Wait(timeout: 8) { snapshot()["control"]["enabled"].boolValue == true }
     }
@@ -3184,7 +3198,7 @@ func aiP2ProcessKillTests() {
     func killAndSettle(_ victim: AIP2ProcessHandle, _ moment: String) {
         victim.hardKill()
         check(aiP2Wait(timeout: 3) { !victim.isRunning }, "the killed process is gone (\(moment))")
-        let disabled = aiP2WaitForEnd(timeout: 3) { snapshot()["control"]["enabled"].boolValue == true }
+        let disabled = aiP2WaitForEnd(timeout: 3) { snapshot()["control"]["enabled"].boolValue != false }
         let after = snapshot()
         check(disabled.map { $0 < 1.5 } == true,
               "\(moment): the control plane is disabled right after the kill (\(disabled.map { "\($0)s" } ?? "never"))")
@@ -3205,7 +3219,7 @@ func aiP2ProcessKillTests() {
     }) {
         killAndSettle(victim, "enable confirmed")
         // 机器人已回报失能：杀之前见过它回报使能，这里的 false 是它落回之后的值，不是初始值
-        let reported = aiP2WaitForEnd(timeout: 2) { snapshot()["robot"]["enabledReported"].boolValue == true }
+        let reported = aiP2WaitForEnd(timeout: 2) { snapshot()["robot"]["enabledReported"].boolValue != false }
         let after = snapshot()
         check(reported != nil && after["robot"]["enabledReported"].boolValue == false
               && after["control"]["enabled"].boolValue == false,
@@ -3318,7 +3332,7 @@ func aiP2ProcessKillTests() {
         let lateAnswer = aiP2Wait(timeout: 2) { snapshot()["robot"]["enabledReported"].boolValue == true }
         gate.releaseAllResponses()
         // 机器人已回报失能：先见过它回报使能，再等它落回
-        let reported = aiP2WaitForEnd(timeout: 2) { snapshot()["robot"]["enabledReported"].boolValue == true }
+        let reported = aiP2WaitForEnd(timeout: 2) { snapshot()["robot"]["enabledReported"].boolValue != false }
         let after = snapshot()
         check(released && lateAnswer && reported != nil
               && after["control"]["enabled"].boolValue == false && after["robot"]["enabledReported"].boolValue == false,
