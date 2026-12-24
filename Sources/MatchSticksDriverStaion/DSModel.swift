@@ -610,12 +610,14 @@ final class DSModel {
     private(set) var aiAuditPage: AIAuditPageResult = AIAuditPageResult()
     private(set) var aiCLIHealth: AICLIHealthReport? = nil
     private(set) var aiLastError: String? = nil
+    private(set) var aiLastDenialReason: String? = nil
     var aiLifecycleMonitorOverrideForTest: Bool? = nil {
         didSet { syncAIContextMirror() }
     }
 
     var aiEngaged: Bool { aiHost.isEngaged }
     var aiControlLocked: Bool { aiHost.hasActiveControlOrDisable }
+    var aiRelaxationGuardSnapshot: AIDesktopHost.RelaxationGuardSnapshot { aiHost.relaxationGuardSnapshot() }
     var aiBadge: AIBadgePresentation { AIBadgePresentation.resolve(from: aiState) }
     var aiLifecycleMonitored: Bool { aiLifecycleMonitorOverrideForTest ?? !sessionObservers.isEmpty }
 
@@ -638,8 +640,10 @@ final class DSModel {
             remoteEstopReported: remoteEstopReported,
             globalStopReady: globalEstopReady,
             monitored: aiLifecycleMonitored,
-            robotCode: commConnected && robotTrace.hasRobotCode,
-            robotEnabled: commConnected && robotStatus.enabled,
+            // AI 安全上下文取最新到达的逐包遥测（pendingResponse 优先），不能用 100ms 显示节流的
+            // robotStatus / robotTrace 把旧值回填给 aiHost，覆盖宿主已同步的最新逐包状态（#469）。
+            robotCode: commConnected && (pendingResponse?.trace.hasRobotCode ?? robotTrace.hasRobotCode),
+            robotEnabled: commConnected && (pendingResponse?.status.enabled ?? robotStatus.enabled),
             practiceActive: practiceActive,
             timeoutActive: timeoutActive,
             mode: mode,
@@ -2677,6 +2681,7 @@ final class DSModel {
         do {
             let latest = try aiHost.updatePolicy(proposed)
             aiLastError = nil
+            aiLastDenialReason = nil
             let hostState = aiHost.currentSnapshotEnabledAndMode
             applyAIHostControlSync(enabled: hostState.enabled, mode: hostState.mode,
                                    stopReason: hostState.enabled ? nil : hostState.lastStop)
@@ -2684,10 +2689,12 @@ final class DSModel {
             log(tr("AI 权限策略已更新为 %@", AIControlStrings.shortLevelName(latest.configuredLevel)))
             return true
         } catch let denial as AIDenial {
+            aiLastDenialReason = denial.reason
             aiLastError = AIControlStrings.denialText(denial)
             refreshAIState()
             return false
         } catch {
+            aiLastDenialReason = "non_denial:\(type(of: error))"
             aiLastError = error.localizedDescription
             refreshAIState()
             return false

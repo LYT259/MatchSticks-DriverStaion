@@ -313,6 +313,21 @@ private func aiDiagnosticDetail(_ model: DSModel) -> String {
     return "aiLastError=\(model.aiLastError ?? "nil"), level=\(model.aiState.configuredLevel.rawValue)/\(model.aiState.effectiveLevel.rawValue), listening=\(model.aiState.listening), paused=\(model.aiState.paused), arb=\(model.aiState.arbitration.rawValue), robotEnabled=\(model.robotStatus.enabled), lastStop=\(model.aiState.lastStop ?? "nil"), safety(conn=\(safety.connected), loopback=\(safety.loopback), wd=\(safety.watchdogHealthy), stop=\(safety.globalStopReady), mon=\(safety.monitored), estop=\(safety.estop), remoteEstop=\(safety.remoteEstop), enabled=\(safety.enabled))"
 }
 
+/// checkRelaxation 实际看到的守卫分量（#469 诊断）：与 DSModel 显示镜像分开列出，直接定位哪一道守卫拒绝。
+@MainActor
+private func aiRelaxationGuardDetail(_ model: DSModel) -> String {
+    let g = model.aiRelaxationGuardSnapshot
+    return "aiLastError=\(model.aiLastError ?? "nil"), aiLastDenialReason=\(model.aiLastDenialReason ?? "nil"), guards(curEnabled=\(g.currentlyEnabled), robotEnabled=\(g.robotEnabled), occupied=\(g.occupied), configChange=\(g.configChangeInFlight), disablesInFlight=\(g.disablesInFlight), practice=\(g.practiceActive), timeout=\(g.timeoutActive), physical=\(g.physical), engaged=\(g.engaged), globalEstopReady=\(g.globalEstopReady), monitored=\(g.monitored), wdHealthy=\(g.watchdogHealthy), estop=\(g.estopEngaged), remoteEstop=\(g.remoteEstopReported), comm=\(g.commConnected), active=\(g.active), owner=\(g.hasOwner), pendingAppr=\(g.pendingApprovals), blocked=\(g.blocked ?? "nil"), pendingCliEv=\(g.pendingClientEvents), pendingSafetyEv=\(g.pendingSafetyStopEvents)), modelEnabled=\(model.enabled), modelRobotEnabled=\(model.robotStatus.enabled)"
+}
+
+/// 与 checkRelaxation(context, control: true) 完全同集合的只读前置（不放宽任一条件，只用于等待具体就绪条件）。
+@MainActor
+private func aiRelaxationGuardReady(_ model: DSModel) -> Bool {
+    let g = model.aiRelaxationGuardSnapshot
+    return !g.currentlyEnabled && !g.robotEnabled && !g.occupied && !g.physical && !g.engaged
+        && g.globalEstopReady && g.monitored && g.watchdogHealthy && !g.estopEngaged && !g.remoteEstopReported
+}
+
 @MainActor
 private func applyPolicyAndStartAIListening(
     _ model: DSModel,
@@ -347,6 +362,7 @@ func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     aiIssue348AuditExportTests(check)
     aiIssue403EnableDenialLocalizationTests(check)
     aiIssue397IdleCountdownUITests(check)
+    aiIssue469PolicyRelaxationMirrorTests(check)
     aiCLIInstallAndHealthTests(check)
     aiBilingualAndOffscreenViewTests(check)
     aiSnapshotIntegrityTests(check)
@@ -3354,7 +3370,7 @@ func aiIssue397IdleCountdownUITests(_ check: @MainActor (@autoclosure () -> Bool
             pendingDone.set()
         }
         check(pumpMainRunLoop(model, timeout: 2.0, until: { model.aiState.pendingApprovals.count == 1 }),
-              "#397 Ask-Before-Act 产生待审批请求")
+              "#397 Ask-Before-Act 产生待审批请求（\(aiRelaxationGuardDetail(model)), pendingDone=\(pendingDone.isSet), pendingCount=\(model.aiState.pendingApprovals.count)）")
         check(model.aiState.hasActiveCountdown && model.shouldPollAIStateOnTick, "#397 待审批激活周期刷新")
         clock.advance(by: 1.0)
         check(countPeriodicRefreshes(2) == 2 && (model.aiState.pendingApprovals.first?.secondsRemaining ?? 30) <= 29.0,
@@ -3362,16 +3378,20 @@ func aiIssue397IdleCountdownUITests(_ check: @MainActor (@autoclosure () -> Bool
         if let reqID = model.aiState.pendingApprovals.first?.id {
             check(model.decideAIApproval(id: reqID, approve: false), "#397 拒绝待审批请求")
         }
-        _ = pumpMainRunLoop(model, timeout: 2.0, until: { pendingDone.isSet && aiLoopbackSafetyReady(model) })
+        let step2hSettled = pumpMainRunLoop(model, timeout: 2.5, until: {
+            pendingDone.isSet && model.aiState.pendingApprovals.isEmpty && aiRelaxationGuardReady(model)
+        })
+        check(step2hSettled, "#397 2h 收尾就绪：拒绝审批已返回且放宽守卫就绪（\(aiRelaxationGuardDetail(model))）")
 
         // 2i) 快速切换状态（Sim-Only → Read-Only → Sim-Only → Off）：每步刷新门控精确
         check(model.applyAIPolicy(.headlessReadOnly) && !model.shouldPollAIStateOnTick && countPeriodicRefreshes(4) == 0,
-              "#397 快速切到 Read-Only 立刻撤销刷新")
+              "#397 快速切到 Read-Only 立刻撤销刷新（\(aiRelaxationGuardDetail(model))）")
+        let relaxReady = pumpMainRunLoop(model, timeout: 2.0, until: { aiRelaxationGuardReady(model) })
         let quickSimApplied = model.applyAIPolicy(simPolicy)
         let quickSimShouldPoll = model.shouldPollAIStateOnTick
         let quickSimTicks = countPeriodicRefreshes(2)
-        check(quickSimApplied && quickSimShouldPoll && quickSimTicks == 2,
-              "#397 快速切回 Sim-Only 立刻恢复刷新（applied=\(quickSimApplied), shouldPoll=\(quickSimShouldPoll), ticks=\(quickSimTicks), activeIdle=\(String(describing: model.aiState.activeIdleSecondsRemaining)), downgraded=\(model.aiState.idleDowngraded)）")
+        check(relaxReady && quickSimApplied && quickSimShouldPoll && quickSimTicks == 2,
+              "#397 快速切回 Sim-Only 立刻恢复刷新（applied=\(quickSimApplied), shouldPoll=\(quickSimShouldPoll), ticks=\(quickSimTicks), activeIdle=\(String(describing: model.aiState.activeIdleSecondsRemaining)), downgraded=\(model.aiState.idleDowngraded), relaxReady=\(relaxReady), step2hSettled=\(step2hSettled), \(aiRelaxationGuardDetail(model))）")
         check(model.cutOffAI() && !model.shouldPollAIStateOnTick && countPeriodicRefreshes(4) == 0,
               "#397 紧急切断回 Off 立刻撤销刷新")
 
@@ -3379,6 +3399,79 @@ func aiIssue397IdleCountdownUITests(_ check: @MainActor (@autoclosure () -> Bool
     } catch {
         check(false, "#397 SwiftUI 真实宿主回归异常：\(error)")
     }
+}
+
+/// #469：DSModel 显示遥测 robotStatus/robotTrace 有 100ms 发布节流，AI 上下文镜像不能用节流显示值
+/// 覆盖宿主已同步的最新逐包状态。双向验证：新失能不被旧显示 true 拖住，新使能不被旧显示 false 掩盖。
+@MainActor
+func aiIssue469PolicyRelaxationMirrorTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    var simPolicy = AIPolicy.preset(.simOnly)
+    simPolicy.guardrails.requirePerEnableApproval = false
+
+    // A) 机器人已回传最新 enabled=false（宿主逐包已收），但 100ms 显示节流让 model.robotStatus.enabled 仍为 true：
+    //    从 Read-Only 放宽到 Sim-Only 应按最新应答放行，不被节流显示镜像拖住。
+    guard let dirA = makeShortTempDir("msai469a") else {
+        check(false, "#469(A) 夹具目录")
+        return
+    }
+    defer { try? FileManager.default.removeItem(at: dirA) }
+    let modelA = makeTestAIModel(dir: dirA, clock: AIManualClock())
+    modelA.aiLifecycleMonitorOverrideForTest = true
+    modelA.manualIP = "127.0.0.1"
+    modelA.protocolKind = .ni
+    modelA.handleClientEventForTest(.commState(.connected(host: "127.0.0.1")))
+    if let p0 = makeAIResponsePacket(enabled: false, hasRobotCode: true) {
+        modelA.handleClientEventForTest(.response(p0))
+    }
+    check(!modelA.robotStatus.enabled && modelA.applyAIPolicy(.headlessReadOnly),
+          "#469(A) 前置：Read-Only 就绪（\(aiRelaxationGuardDetail(modelA))）")
+
+    // 令显示层 robotStatus.enabled=true 且刚发布过（节流窗口内 lastTelemetryPublishAt 新鲜），再送达更新的 enabled=false
+    var staleEnabledStatus = modelA.robotStatus
+    staleEnabledStatus.enabled = true
+    modelA.robotStatus = staleEnabledStatus
+    if let freshDisabled = makeAIResponsePacket(enabled: false, hasRobotCode: true) {
+        modelA.handleClientEventForTest(.response(freshDisabled))
+    }
+    check(modelA.robotStatus.enabled && !modelA.aiRelaxationGuardSnapshot.robotEnabled
+          && modelA.aiRelaxationGuardSnapshot.pendingClientEvents == 0,
+          "#469(A) 夹具确认：节流窗口内 model.robotStatus.enabled 仍为旧 true，宿主逐包 robotEnabled 已为 false")
+
+    let appliedA = modelA.applyAIPolicy(simPolicy)
+    check(appliedA && modelA.aiState.configuredLevel == .simOnly && modelA.shouldPollAIStateOnTick
+          && modelA.aiLastDenialReason == nil,
+          "#469(A) 最新应答已失能时放宽不被节流旧镜像拒绝（applied=\(appliedA), \(aiRelaxationGuardDetail(modelA))）")
+
+    // B) 反向安全门（「稳定前仍拒绝放宽策略」负向断言）：机器人最新应答 enabled=true 仍在节流暂存里，
+    //    显示层 model.robotStatus.enabled 还是 false；放宽策略必须按最新 true 拒绝，绝不能被旧显示 false 放行。
+    guard let dirB = makeShortTempDir("msai469b") else {
+        check(false, "#469(B) 夹具目录")
+        return
+    }
+    defer { try? FileManager.default.removeItem(at: dirB) }
+    let modelB = makeTestAIModel(dir: dirB, clock: AIManualClock())
+    modelB.aiLifecycleMonitorOverrideForTest = true
+    modelB.manualIP = "127.0.0.1"
+    modelB.protocolKind = .ni
+    modelB.handleClientEventForTest(.commState(.connected(host: "127.0.0.1")))
+    if let p0 = makeAIResponsePacket(enabled: false, hasRobotCode: true) {
+        modelB.handleClientEventForTest(.response(p0))
+    }
+    check(!modelB.robotStatus.enabled && modelB.applyAIPolicy(.headlessReadOnly) && aiRelaxationGuardReady(modelB),
+          "#469(B) 前置：Read-Only 且放宽守卫就绪（\(aiRelaxationGuardDetail(modelB))）")
+
+    if let freshEnabled = makeAIResponsePacket(enabled: true, hasRobotCode: true) {
+        modelB.handleClientEventForTest(.response(freshEnabled))
+    }
+    check(!modelB.robotStatus.enabled && modelB.aiRelaxationGuardSnapshot.robotEnabled
+          && modelB.aiRelaxationGuardSnapshot.pendingClientEvents == 0,
+          "#469(B) 夹具确认：节流窗口内 model.robotStatus.enabled 仍为旧 false，宿主逐包 robotEnabled 已为 true")
+
+    let appliedB = modelB.applyAIPolicy(simPolicy)
+    check(!appliedB && modelB.aiLastDenialReason == "policy_relaxation_requires_disabled"
+          && modelB.aiState.configuredLevel == .readOnly && modelB.aiState.effectiveLevel == .readOnly
+          && !modelB.shouldPollAIStateOnTick,
+          "#469(B) 最新应答仍使能时拒绝放宽到 Sim-Only（applied=\(appliedB), \(aiRelaxationGuardDetail(modelB))）")
 }
 
 @MainActor
