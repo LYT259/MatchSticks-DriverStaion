@@ -1,12 +1,17 @@
 import Foundation
 import DSCore
+#if DEBUG
+@testable import DSCoreFFI
+#else
 import DSCoreFFI
+#endif
 
 func runAIPhase3HostBridgeTests() {
     runTest("aiPhase3Endpoint", phase3Endpoint)
     runTest("aiPhase3Approval", phase3Approval)
     runTest("aiPhase3Host", phase3Host)
     runTest("aiPhase3AuditOwnership", phase3AuditOwnership)
+    runTest("aiPhase3AuditReleaseOnStop", phase3AuditReleaseOnStop)
     runTest("aiPhase3PendingSafety", phase3PendingSafety)
     runTest("aiPhase3History", phase3History)
     runTest("aiPhase3Boundaries", phase3Boundaries)
@@ -293,6 +298,182 @@ private func phase3AuditOwnership() {
     check(afterCutoff["ok"] == true && callAI(third, "snapshot")["data"]["listening"] == true,
           "切断释放审计写所有权，原宿主仍存活也不挡住后继宿主监听（\(afterCutoff)）")
     check(callAI(third, "cutoff")["ok"] == true, "后继宿主正常切断")
+}
+
+// MARK: #471 CoreBridge 在切断 / 切回 Off / 停机 / 审计失败 / 析构时同步释放审计写锁
+
+private func phase3AuditReleaseOnStop() {
+    let fm = FileManager.default
+    let base: URL
+    #if os(Windows)
+    base = aiTempDirectory("p3-audit-release")
+    #else
+    guard let shortBase = aiShortTempDirectory("p471") else { check(false, "没有临时目录"); return }
+    base = shortBase
+    #endif
+    defer { try? fm.removeItem(at: base) }
+
+    func makeEndpoint(_ tag: String) -> AILocalEndpoint {
+        #if os(Windows)
+        return AILocalEndpoint(address: "\\\\.\\pipe\\MatchSticks-AI-471-\(tag)-\(UUID().uuidString)")
+        #else
+        return AILocalEndpoint(address: base.path + "/\(tag)-\(UUID().uuidString.prefix(8)).sock")
+        #endif
+    }
+
+    func makeBridge(_ tag: String, in dir: URL) -> CoreBridge {
+        let config = AIDesktopConfiguration(endpoint: makeEndpoint(tag),
+                                            tokenFile: dir.appendingPathComponent("\(tag).token").path,
+                                            auditDirectory: dir)
+        let bridge = CoreBridge(client: DSClient(), ai: config)
+        p3Ready(bridge)
+        return bridge
+    }
+
+    func startWriter(_ bridge: CoreBridge, label: String) -> Bool {
+        let policy = callAI(bridge, "policy_update", p3Sim)
+        let listen = callAI(bridge, "listen")
+        let ok = policy["ok"] == true && listen["ok"] == true
+            && callAI(bridge, "snapshot")["data"]["listening"].boolValue == true
+        check(ok, "#471 \(label): 起始监听与审计写所有权就绪（policy=\(policy), listen=\(listen)）")
+        return ok
+    }
+
+    /// 同步检查目录排他文件锁当前是否空闲，且后继宿主能立即以写所有权监听（不落只读、不报 UNAVAILABLE）。
+    func assertWriteOwnershipReleased(in dir: URL, label: String, auditActionExpected: String? = nil) {
+        var rawWritable = false
+        var rawHealthy = false
+        do {
+            let probe = try AIAuditLog(directory: dir)
+            rawWritable = !probe.isReadOnly
+            rawHealthy = probe.isWriteHealthy
+            probe.close()
+        } catch {
+            check(false, "#471 \(label): 打开 AIAuditLog 探测抛错 \(error)")
+        }
+        check(rawWritable && rawHealthy,
+              "#471 \(label): 写锁已同步释放（isReadOnly 应为 false，实际 writable=\(rawWritable), healthy=\(rawHealthy)）")
+        if let expected = auditActionExpected {
+            if let reader = try? AIAuditLog(directory: dir) {
+                let all = (try? reader.read(AIAuditLog.Query(newestFirst: false))) ?? []
+                reader.close()
+                check(all.contains { $0.action == expected },
+                      "#471 \(label): 关闭前已落盘审计 \(expected)（实际 \(all.map(\.action))）")
+            } else {
+                check(false, "#471 \(label): 读取审计日志核对 \(expected) 失败")
+            }
+        }
+
+        let next = makeBridge("next", in: dir)
+        defer { next.stop() }
+        _ = callAI(next, "policy_update", p3Sim)
+        let listen = callAI(next, "listen")
+        check(listen["ok"].boolValue == true && callAI(next, "snapshot")["data"]["listening"].boolValue == true,
+              "#471 \(label): 后继宿主立即取得写所有权并监听成功（listen=\(listen)）")
+        _ = callAI(next, "cutoff")
+    }
+
+    func makeSubdir(_ name: String) -> URL? {
+        let dir = base.appendingPathComponent(name, isDirectory: true)
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            return dir
+        } catch {
+            check(false, "#471 \(name): 建子目录失败 \(error)")
+            return nil
+        }
+    }
+
+    // 1. cutoff：原对象仍存活，且显式保留旧 AIDesktopServer（它强引用 audit 日志）也不占写锁。
+    if let dir = makeSubdir("cutoff") {
+        let first = makeBridge("first", in: dir)
+        defer { first.stop() }
+        if startWriter(first, label: "cutoff") {
+            #if DEBUG
+            let retainedServer = first.aiServer
+            #endif
+            let result = callAI(first, "cutoff")
+            check(result["ok"] == true, "#471 cutoff: cutoff 命令成功（\(result)）")
+            check(callAI(first, "snapshot")["ok"] == true, "#471 cutoff: 原 CoreBridge 对象仍存活可用")
+            assertWriteOwnershipReleased(in: dir, label: "cutoff", auditActionExpected: "desktop.cutoff")
+            #if DEBUG
+            _ = retainedServer
+            #endif
+        }
+    }
+
+    // 2. policy_update 切回 off：原对象仍存活，写所有权立即交还。
+    if let dir = makeSubdir("policy-off") {
+        let first = makeBridge("first", in: dir)
+        defer { first.stop() }
+        if startWriter(first, label: "policy-off") {
+            #if DEBUG
+            let retainedServer = first.aiServer
+            #endif
+            let result = callAI(first, "policy_update", ["level": "off"])
+            check(result["ok"] == true, "#471 policy-off: policy_update(off) 成功（\(result)）")
+            assertWriteOwnershipReleased(in: dir, label: "policy-off", auditActionExpected: "desktop.policy_update")
+            #if DEBUG
+            _ = retainedServer
+            #endif
+        }
+    }
+
+    // 3. CoreBridge.stop()：不析构原对象、监听未先切 Off 时直接停机。
+    if let dir = makeSubdir("stop") {
+        let first = makeBridge("first", in: dir)
+        if startWriter(first, label: "stop") {
+            #if DEBUG
+            let retainedServer = first.aiServer
+            #endif
+            first.stop()
+            check(callAI(first, "snapshot")["ok"] == true, "#471 stop: 停机后原 CoreBridge 对象仍存活")
+            assertWriteOwnershipReleased(in: dir, label: "stop")
+            #if DEBUG
+            _ = retainedServer
+            #endif
+        }
+    }
+
+    // 3b. lifecycleDisable(.windowClosed)（不经 stop() 的生命周期关窗路径）同样释放写锁。
+    if let dir = makeSubdir("window-closed") {
+        let first = makeBridge("first", in: dir)
+        defer { first.stop() }
+        if startWriter(first, label: "windowClosed") {
+            first.lifecycleDisable(reason: .windowClosed)
+            assertWriteOwnershipReleased(in: dir, label: "windowClosed")
+        }
+    }
+
+    // 4. aiFailed(_:)：当前监听实例报告审计失败，原对象仍存活。
+    #if DEBUG
+    if let dir = makeSubdir("ai-failed") {
+        let first = makeBridge("first", in: dir)
+        defer { first.stop() }
+        if startWriter(first, label: "aiFailed"), let server = first.aiServer {
+            first.aiFailed(server)
+            check(callAI(first, "snapshot")["ok"] == true
+                  && callAI(first, "snapshot")["data"]["listening"].boolValue == false,
+                  "#471 aiFailed: 审计失败后监听关闭且原对象仍存活")
+            assertWriteOwnershipReleased(in: dir, label: "aiFailed")
+            _ = server
+        }
+    }
+
+    // 5. deinit：原桥接对象释放时，即使旧 AIDesktopServer（及其 audit 引用）仍在外部存活，写锁也同步释放。
+    if let dir = makeSubdir("deinit") {
+        var dying: CoreBridge? = makeBridge("dying", in: dir)
+        weak let weakDying = dying
+        var retainedServer: AIDesktopServer?
+        if let bridge = dying, startWriter(bridge, label: "deinit") {
+            retainedServer = bridge.aiServer
+        }
+        dying = nil
+        check(dying == nil && weakDying == nil, "#471 deinit: 桥接对象已真正释放")
+        assertWriteOwnershipReleased(in: dir, label: "deinit")
+        _ = retainedServer
+    }
+    #endif
 }
 
 private struct Phase3Files: AICLIFileSystem {

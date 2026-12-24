@@ -171,6 +171,7 @@ public final class CoreBridge: @unchecked Sendable {
     var aiServer: AIDesktopServer?
     let aiAuditOpen = NSLock()
     private let aiEvents = DispatchQueue(label: "DSCoreFFI.AI.audit")
+    private let aiEventsSpecificKey = DispatchSpecificKey<Bool>()
     var aiAudit: AIAuditLog?
     var aiStarting = false
     var aiEpoch: UInt64 = 0
@@ -223,6 +224,7 @@ public final class CoreBridge: @unchecked Sendable {
                 ai configuration: AIDesktopConfiguration = AIDesktopConfiguration()) {
         aiConfiguration = configuration
         ai = AIDesktopControl(clock: configuration.clock)
+        aiEvents.setSpecific(key: aiEventsSpecificKey, value: true)
         self.client = client
         self.now = now
         heartbeatAt = now()
@@ -243,6 +245,10 @@ public final class CoreBridge: @unchecked Sendable {
 
     deinit {
         aiServer?.interrupt()
+        drainAIEvents()
+        let log = aiAudit
+        aiAudit = nil
+        log?.close()
         // 没有经过 stop() 就被释放（例如宿主直接丢弃桥接对象）：房间的监听与线程照样要收掉。
         // 桥接对象被收尾任务接住，活到收尾做完为止。
         room.requestShutdown()
@@ -873,6 +879,7 @@ public final class CoreBridge: @unchecked Sendable {
         lock.unlock()
         flushDisable(disable)
         closing?.interrupt()
+        if reason == .appQuit || reason == .windowClosed { releaseCurrentAIAudit() }
     }
 
     /// 停机键上报（前台 webview 或全局只读监听）。返回 true = 已处理。语义见 stopAction；
@@ -1261,6 +1268,34 @@ public final class CoreBridge: @unchecked Sendable {
             self.recordAILocked("lease.event", $0)
         }) else { return }
         stopForSafetyLocked(reason: reason)
+    }
+
+    /// 排空 aiEvents 上已投递的审计写入。在 aiEvents 队列内部调用时不得 sync 自己（防自死锁）。
+    func drainAIEvents() {
+        if DispatchQueue.getSpecific(key: aiEventsSpecificKey) == nil {
+            aiEvents.sync {}
+        }
+    }
+
+    /// 置空 aiAudit 并显式 close()，同步释放操作系统排他文件锁（#431 / #471）。
+    /// 锁顺序与 auditLog(create:) 一致：aiAuditOpen → lock；close() 不持 lock 执行。
+    func releaseAIAudit(_ log: AIAuditLog?) {
+        guard let log else { return }
+        aiAuditOpen.lock()
+        lock.lock()
+        let shouldClose = aiAudit === log
+        if shouldClose { aiAudit = nil }
+        lock.unlock()
+        if shouldClose { log.close() }
+        aiAuditOpen.unlock()
+    }
+
+    func releaseCurrentAIAudit() {
+        drainAIEvents()
+        lock.lock()
+        let current = aiAudit
+        lock.unlock()
+        releaseAIAudit(current)
     }
 
     /// 单向投递。控制环不等审计文件锁；后台写入失败只切断原来的监听实例。

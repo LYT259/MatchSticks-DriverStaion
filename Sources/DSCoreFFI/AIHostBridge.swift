@@ -65,6 +65,7 @@ extension CoreBridge: AIDesktopDelegate {
             throw AIDesktopServer.unavailable
         }
         var closing: AIDesktopServer?
+        var policyTurnedOff = false
         let (data, log, server) = try withAIControl {
             switch operation {
             case "snapshot", "listen": break
@@ -73,7 +74,10 @@ extension CoreBridge: AIDesktopDelegate {
                 if try ai.update(proposed, context: aiContextLocked()) {
                     stopForSafetyLocked(reason: "policy_tightened", pauseAI: false)
                 }
-                if proposed.level == .off { closing = aiCloseLocked() }
+                if proposed.level == .off {
+                    closing = aiCloseLocked()
+                    policyTurnedOff = true
+                }
             case "pause": stopForSafetyLocked(reason: "pause")
             case "resume": try ai.resume(aiContextLocked())
             case "cutoff":
@@ -88,12 +92,10 @@ extension CoreBridge: AIDesktopDelegate {
             return (ai.snapshot(aiContextLocked(), listening: aiServer?.listening == true), aiAudit, aiServer)
         }
         closing?.interrupt()
+        let releaseAudit = operation == "cutoff" || policyTurnedOff
+        if releaseAudit { drainAIEvents() }
         defer {
-            if operation == "cutoff" {
-                withAIControl {
-                    if let log, aiAudit === log { aiAudit = nil }
-                }
-            }
+            if releaseAudit { releaseAIAudit(log) }
         }
         if operation != "snapshot", let log,
            !log.append(session: "-", action: "desktop." + operation, parameters: operation == "listen" ? data["policy"] : args,
@@ -150,12 +152,15 @@ extension CoreBridge: AIDesktopDelegate {
     }
 
     public func aiFailed(_ server: AIDesktopServer) {
-        let old = withAIControl { () -> AIDesktopServer? in
-            guard aiServer === server else { return nil }
+        let (old, failedLog) = withAIControl { () -> (AIDesktopServer?, AIAuditLog?) in
+            guard aiServer === server else { return (nil, nil) }
             stopForSafetyLocked(reason: "audit_failed")
-            return aiCloseLocked()
+            let log = (aiAudit === server.audit) ? aiAudit : nil
+            return (aiCloseLocked(), log)
         }
         old?.interrupt()
+        drainAIEvents()
+        releaseAIAudit(failedLog)
     }
 
     public func aiStatus(_ server: AIDesktopServer) -> AIJSON {
