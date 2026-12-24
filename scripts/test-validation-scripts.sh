@@ -261,20 +261,17 @@ else
     bad "test-port-lock 在无 .build 的隔离目录中失败：$(cat "$port_lock_case/run.log")"
 fi
 
-echo "== test-core：--release 转换为 SwiftPM 的 -c release =="
-core_dir="$WORK/test-core-release"
-mkdir -p "$core_dir/scripts" "$core_dir/bin"
-cp scripts/test-core.sh scripts/exit-guard.sh scripts/test-exit-guard.sh "$core_dir/scripts/"
-cat > "$core_dir/scripts/port-lock.sh" <<'EOF'
-matchsticks_test_port_lock_acquire() { :; }
-matchsticks_test_port_lock_release() { :; }
-EOF
-cat > "$core_dir/bin/swift" <<'EOF'
+# test-core.sh 离线夹具：桩 swift / 桩 DSCoreTests 可执行文件。
+# 桩 runner 支持探针（0 匹配与单个已知套件），主运行输出由 MOCK_CORE_MAIN_MODE 控制。
+make_core_runner_mock() { # $1=输出文件路径
+    cat > "$1" <<'EOF'
 #!/bin/bash
 set -euo pipefail
-printf 'swift' >> "$VALIDATION_TEST_CORE_LOG"
-printf '|%s' "$@" >> "$VALIDATION_TEST_CORE_LOG"
-printf '\n' >> "$VALIDATION_TEST_CORE_LOG"
+if [ -n "${VALIDATION_TEST_CORE_LOG:-}" ]; then
+    printf 'swift' >> "$VALIDATION_TEST_CORE_LOG"
+    printf '|%s' "$@" >> "$VALIDATION_TEST_CORE_LOG"
+    printf '\n' >> "$VALIDATION_TEST_CORE_LOG"
+fi
 for arg in "$@"; do
     if [ "$arg" = "--release" ]; then
         echo "error: Unknown option '--release'" >&2
@@ -283,21 +280,111 @@ for arg in "$@"; do
 done
 if [ "${1:-}" = "--version" ]; then
     echo "Swift version 6.0 (fixture)"
-elif [ "${1:-}" = "build" ] && [ "${2:-}" = "--show-bin-path" ]; then
-    printf '%s\n' "$VALIDATION_TEST_CORE_BIN"
+    exit 0
 fi
+if [ "${1:-}" = "build" ] && [ "${2:-}" = "--show-bin-path" ]; then
+    printf '%s\n' "$VALIDATION_TEST_CORE_BIN"
+    exit 0
+fi
+if [ "${1:-}" = "build" ]; then
+    exit 0
+fi
+filter="${MATCHSTICKS_DRIVER_STAION_TEST_ONLY-}"
+if [ "$filter" = "__mds_zero_match_probe_428__" ]; then
+    printf 'DSCore 协议回归测试\n\n1 checks, 0 failures\n'
+    exit "${MOCK_ZERO_PROBE_RC:-1}"
+fi
+if [ "$filter" = "controlPacketGoldenMin" ]; then
+    if [ -n "${MOCK_ONE_PROBE_BAD:-}" ]; then
+        printf 'DSCore 协议回归测试\n\n1 checks, 1 failures\n'
+        exit 1
+    fi
+    printf 'DSCore 协议回归测试\n  PASS  controlPacketGoldenMin\n\n2 checks, 0 failures\n'
+    exit 0
+fi
+if [ -n "${VALIDATION_TEST_CORE_LOG:-}" ]; then
+    printf 'MAIN_RAN filter=%s\n' "$filter" >> "$VALIDATION_TEST_CORE_LOG"
+fi
+case "${MOCK_CORE_MAIN_MODE:-ok-full}" in
+    ok-full)
+        for ((i = 1; i <= 240; i++)); do echo "  PASS  suite$i"; done
+        printf '\n16500 checks, 0 failures\n'
+        exit 0 ;;
+    ok-filtered)
+        printf '  PASS  controlPacketGoldenMin\n\n2 checks, 0 failures\n'
+        exit 0 ;;
+    fake-one-check)
+        printf 'DSCore 协议回归测试\n\n1 checks, 0 failures\n'
+        exit 0 ;;
+    no-summary)
+        printf '  PASS  suite1\n'
+        exit 0 ;;
+    low-checks)
+        for ((i = 1; i <= 5; i++)); do echo "  PASS  suite$i"; done
+        printf '\n20 checks, 0 failures\n'
+        exit 0 ;;
+    failed-run)
+        printf '  FAIL  suite1\n\n100 checks, 2 failures\n'
+        exit 7 ;;
+esac
+exit 0
 EOF
-printf '%s\n' '#!/bin/sh' 'exit 0' > "$core_dir/bin/lsof"
-chmod +x "$core_dir/bin/"*
+    chmod +x "$1"
+}
+
+make_core_fixture() { # $1=夹具目录
+    local dir="$1"
+    mkdir -p "$dir/scripts" "$dir/bin" "$dir/tmp" "$dir/mock-bin"
+    cp scripts/test-core.sh scripts/exit-guard.sh scripts/test-exit-guard.sh "$dir/scripts/"
+    cat > "$dir/scripts/port-lock.sh" <<'EOF'
+matchsticks_test_port_lock_acquire() { :; }
+matchsticks_test_port_lock_release() { :; }
+EOF
+    make_core_runner_mock "$dir/bin/swift"
+    cat > "$dir/mock-bin/DSCoreTests" <<'EOF'
+#!/bin/bash
+exec "$(dirname "$0")/../bin/swift" run DSCoreTests
+EOF
+    chmod +x "$dir/mock-bin/DSCoreTests"
+    printf '%s\n' '#!/bin/sh' 'exit 0' > "$dir/bin/lsof"
+    chmod +x "$dir/bin/"*
+}
+
+run_core_fixture() { # $1=目录 $2=模式（exec- 前缀走可执行文件分支）$3=TEST_ONLY（__UNSET__ 表示不设）；$4... 透传
+    local dir="$1" mode="$2" filter="$3"
+    shift 3
+    local bin_dir="$dir/no-binary"
+    case "$mode" in
+        exec-*) bin_dir="$dir/mock-bin"; mode="${mode#exec-}" ;;
+    esac
+    mkdir -p "$dir/tmp"
+    (
+        cd "$dir" || exit 1
+        if [ "$filter" = "__UNSET__" ]; then
+            env -u MATCHSTICKS_DRIVER_STAION_TEST_ONLY \
+                PATH="$dir/bin:$PATH" TMPDIR="$dir/tmp" \
+                VALIDATION_TEST_CORE_LOG="$dir/swift.log" VALIDATION_TEST_CORE_BIN="$bin_dir" \
+                MOCK_CORE_MAIN_MODE="$mode" MOCK_ZERO_PROBE_RC="${MOCK_ZERO_PROBE_RC:-1}" \
+                MOCK_ONE_PROBE_BAD="${MOCK_ONE_PROBE_BAD:-}" \
+                MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
+                bash scripts/test-core.sh "$@"
+        else
+            env MATCHSTICKS_DRIVER_STAION_TEST_ONLY="$filter" \
+                PATH="$dir/bin:$PATH" TMPDIR="$dir/tmp" \
+                VALIDATION_TEST_CORE_LOG="$dir/swift.log" VALIDATION_TEST_CORE_BIN="$bin_dir" \
+                MOCK_CORE_MAIN_MODE="$mode" MOCK_ZERO_PROBE_RC="${MOCK_ZERO_PROBE_RC:-1}" \
+                MOCK_ONE_PROBE_BAD="${MOCK_ONE_PROBE_BAD:-}" \
+                MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
+                bash scripts/test-core.sh "$@"
+        fi
+    ) >"$dir/stdout" 2>&1
+}
+
+echo "== test-core：--release 转换为 SwiftPM 的 -c release =="
+core_dir="$WORK/test-core-release"
+make_core_fixture "$core_dir"
 core_status=0
-(
-    cd "$core_dir"
-    PATH="$core_dir/bin:$PATH" \
-    VALIDATION_TEST_CORE_LOG="$core_dir/swift.log" \
-    VALIDATION_TEST_CORE_BIN="$core_dir/no-binary" \
-    MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
-        bash scripts/test-core.sh --release >"$core_dir/stdout" 2>&1
-) || core_status=$?
+run_core_fixture "$core_dir" ok-full __UNSET__ --release || core_status=$?
 if [ "$core_status" -eq 0 ]; then
     ok "Release 参数经桩运行成功"
 else
@@ -313,6 +400,45 @@ assert_contains "swift run DSCoreTests 收到 -c release" "$core_dir/swift.log" 
     'swift|run|DSCoreTests|-c|release'
 assert_absent "SwiftPM 不再收到原始 --release" "$core_dir/swift.log" '|--release'
 assert_contains "test-core 在构建之前先跑退出状态保护的回归（#386）" "$core_dir/stdout" 'exit-guard 回归全部通过'
+
+echo "== test-core：结果行与全量下限防假绿（#428）=="
+core_case_status() { # $1=模式 $2=过滤值 $3=描述 $4=期望（ok | nonzero）
+    local mode="$1" filter="$2" desc="$3" expected="$4"
+    : > "$core_dir/swift.log"
+    local rc=0
+    run_core_fixture "$core_dir" "$mode" "$filter" || rc=$?
+    if { [ "$expected" = ok ] && [ "$rc" -eq 0 ]; } || { [ "$expected" = nonzero ] && [ "$rc" -ne 0 ]; }; then
+        ok "${desc}（rc=${rc}）"
+    else
+        bad "${desc}（期望 ${expected}，实际 rc=${rc}）：$(tail -n 8 "$core_dir/stdout")"
+    fi
+}
+
+core_case_status ok-full __UNSET__ "不设过滤时全量结果正常通过" ok
+core_case_status ok-full "" "空串过滤按全量处理并通过" ok
+core_case_status ok-full "   " "纯空白过滤按全量处理并通过" ok
+core_case_status fake-one-check __UNSET__ "不设过滤却只有「1 checks, 0 failures」判失败（#428 原样）" nonzero
+core_case_status fake-one-check "" "空串过滤跑出「1 checks, 0 failures」判失败" nonzero
+core_case_status fake-one-check "   " "纯空白过滤跑出「1 checks, 0 failures」判失败" nonzero
+core_case_status ok-filtered "controlPacketGoldenMin" "非空过滤命中少量套件时不套全量下限" ok
+core_case_status fake-one-check "__mds_no_such_suite__" "非空过滤 0 套件匹配即使退出 0 也判失败" nonzero
+core_case_status no-summary __UNSET__ "有 PASS 行但缺结果行判失败" nonzero
+core_case_status low-checks __UNSET__ "全量 checks 低于下限判失败" nonzero
+core_case_status failed-run __UNSET__ "runner 非零退出时失败不被吞掉（swift run 分支）" nonzero
+core_case_status exec-failed-run __UNSET__ "runner 非零退出时失败不被 tee 吞掉（可执行文件分支）" nonzero
+core_case_status exec-ok-full __UNSET__ "可执行文件分支全量正常通过" ok
+
+MOCK_ZERO_PROBE_RC=0 core_case_status exec-ok-full __UNSET__ "0 匹配却退出 0 的坏 runner 被探针拦截且不跑主测试" nonzero
+assert_absent "0 匹配探针坏 runner 不进入主测试运行" "$core_dir/swift.log" 'MAIN_RAN'
+
+MOCK_ONE_PROBE_BAD=1 core_case_status exec-ok-full __UNSET__ "已知套件探针失败的坏 runner 被探针拦截且不跑主测试" nonzero
+assert_absent "已知套件探针失败时不进入主测试运行" "$core_dir/swift.log" 'MAIN_RAN'
+
+if [ -z "$(ls -A "$core_dir/tmp")" ]; then
+    ok "test-core 临时运行日志在成功与失败路径均已清理"
+else
+    bad "test-core 临时运行日志有残留：$(ls -A "$core_dir/tmp" | tr '\n' ' ')"
+fi
 
 echo "== validate-all：固定 SHA、磁盘预检、缓存隔离、PATH 与自动发现 =="
 case_dir="$(make_fixture full)"
