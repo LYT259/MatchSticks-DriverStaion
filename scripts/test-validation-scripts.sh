@@ -1283,6 +1283,250 @@ for needle in 'communication lost (> 1250ms silence)' '2100ms' '100' 'linkLostWh
     esac
 done
 
+echo "== #493 build-app.sh DMG 创建：Resource busy 有限退避重试、并发锁隔离与完整日志 =="
+assert_contains "build-app.sh 保持对外卷名为 \$APP_NAME" scripts/build-app.sh '-volname "$APP_NAME"'
+assert_contains "build-app.sh 关闭创建期 Spotlight 索引" scripts/build-app.sh '-nospotlight'
+assert_absent "build-app.sh 不再用 tail -1 截断 hdiutil 输出" scripts/build-app.sh 'hdiutil create -volname "$APP_NAME" -srcfolder "$OUT_DIR/stage" -ov -format UDZO "$DMG" | tail -1'
+assert_contains "build-app.sh 接入退出状态保护收尾" scripts/build-app.sh 'matchsticks_exit_guard_finish'
+
+dmg_snippet="$WORK/dmg-create-snippet.sh"
+awk '/^# DMG-CREATE-START/{flag=1} /^# DMG-CREATE-END/{flag=0} flag' scripts/build-app.sh > "$dmg_snippet"
+if [ -s "$dmg_snippet" ] && grep -Fq 'hdiutil create' "$dmg_snippet"; then
+    ok "从 build-app.sh 抽取 DMG 创建段（$(wc -l < "$dmg_snippet" | tr -d ' ') 行）"
+else
+    bad "无法从 build-app.sh 抽取 DMG 创建段"
+fi
+
+make_dmg_fixture() { # $1=目录名；stdout 输出夹具路径
+    local dir="$WORK/$1"
+    mkdir -p "$dir/bin" "$dir/out/stage" "$dir/tmp"
+    printf 'stage-payload\n' > "$dir/out/stage/payload.txt"
+    cat > "$dir/bin/hdiutil" <<'EOF_HDI'
+#!/bin/bash
+{
+    printf 'CALL'
+    for arg in "$@"; do printf ' [%s]' "$arg"; done
+    printf '\n'
+} >> "$DMG_TEST_HDIUTIL_LOG"
+target=""
+for arg in "$@"; do target="$arg"; done
+case "${DMG_HDIUTIL_MODE:-ok}" in
+    ok)
+        echo "hdiutil: stub warning line"
+        printf 'FAKE-DMG-OK\n' > "$target"
+        echo "created: $target"
+        exit 0 ;;
+    busy-then-ok)
+        n=0
+        if [ -f "$DMG_TEST_STATE" ]; then n="$(cat "$DMG_TEST_STATE")"; fi
+        n=$((n + 1))
+        echo "$n" > "$DMG_TEST_STATE"
+        if [ "$n" -le 2 ]; then
+            echo "hdiutil: attempt ${n} stdout detail before failure"
+            echo "hdiutil: create failed - Resource busy" >&2
+            exit 1
+        fi
+        echo "hdiutil: attempt ${n} stdout detail on success"
+        printf 'FAKE-DMG-OK\n' > "$target"
+        echo "created: $target"
+        exit 0 ;;
+    always-busy)
+        echo "hdiutil: create failed - Resource busy (stderr)"
+        echo "diskimages-helper: Resource busy diagnostic (stdout)"
+        exit 1 ;;
+    non-busy-fail)
+        echo "hdiutil: create failed - Invalid argument" >&2
+        exit 1 ;;
+esac
+echo "unexpected DMG_HDIUTIL_MODE=${DMG_HDIUTIL_MODE}" >&2
+exit 64
+EOF_HDI
+    cat > "$dir/bin/sleep" <<'EOF_SLEEP'
+#!/bin/bash
+printf '%s\n' "${1:-}" >> "$DMG_TEST_SLEEP_LOG"
+if [ -n "${DMG_TEST_SLEEP_HOOK:-}" ] && [ -f "${DMG_TEST_SLEEP_HOOK:-}" ]; then
+    bash "$DMG_TEST_SLEEP_HOOK"
+fi
+exit 0
+EOF_SLEEP
+    chmod +x "$dir/bin/hdiutil" "$dir/bin/sleep"
+    {
+        printf '%s\n' '#!/bin/bash' 'set -euo pipefail'
+        printf '%s\n' 'source "$DMG_TEST_ROOT/scripts/exit-guard.sh"'
+        printf '%s\n' 'export PATH="$DMG_CASE_DIR/bin:/usr/bin:/bin"'
+        printf '%s\n' 'export TMPDIR="$DMG_CASE_DIR/tmp"'
+        printf '%s\n' 'APP_NAME="MatchSticks Driver Station"'
+        printf '%s\n' 'OUT_DIR="$DMG_CASE_DIR/out"'
+        printf '%s\n' 'VERSION="0.0.0-dmgtest"'
+        cat "$dmg_snippet"
+        printf '%s\n' 'matchsticks_exit_guard_finish'
+    } > "$dir/run-dmg.sh"
+    printf '%s\n' "$dir"
+}
+
+run_dmg_case() { # $1=夹具目录 $2=模式；其余环境经环境变量传入
+    local dir="$1" mode="$2"
+    (
+        cd "$dir"
+        env \
+            DMG_TEST_ROOT="$ROOT" \
+            DMG_CASE_DIR="$dir" \
+            DMG_TEST_HDIUTIL_LOG="$dir/hdiutil.log" \
+            DMG_TEST_SLEEP_LOG="$dir/sleep.log" \
+            DMG_TEST_STATE="$dir/state" \
+            DMG_HDIUTIL_MODE="$mode" \
+            MATCHSTICKS_DMG_CREATE_LOCK_DIR="${TEST_DMG_LOCK_DIR:-$dir/dmg.lock}" \
+            MATCHSTICKS_DMG_CREATE_LOCK_WAIT_SECONDS="${TEST_DMG_LOCK_WAIT:-20}" \
+            DMG_TEST_SLEEP_HOOK="${TEST_DMG_SLEEP_HOOK:-}" \
+            bash "$dir/run-dmg.sh" > "$dir/stdout" 2> "$dir/stderr"
+    )
+}
+
+dmg_line_count() { # $1=文件；不存在或空文件输出 0
+    if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi
+}
+
+# 1) 基线成功：一次通过，卷名与 -nospotlight 参数正确，无锁/临时文件残留
+case_dir="$(make_dmg_fixture dmg-ok)"
+dmg_rc=0; run_dmg_case "$case_dir" ok || dmg_rc=$?
+if [ "$dmg_rc" -eq 0 ] && [ "$(cat "$case_dir/out/MatchSticks-DriverStaion-0.0.0-dmgtest.dmg" 2>/dev/null)" = "FAKE-DMG-OK" ]; then
+    ok "正常 DMG 一次创建成功（rc=0）"
+else
+    bad "正常 DMG 创建失败（rc=${dmg_rc}）：$(cat "$case_dir/stderr")"
+fi
+assert_contains "hdiutil 参数保持 -volname MatchSticks Driver Station" "$case_dir/hdiutil.log" '[-volname] [MatchSticks Driver Station]'
+assert_contains "hdiutil 带 -nospotlight" "$case_dir/hdiutil.log" '[-nospotlight]'
+assert_contains "hdiutil 先写本次专属 .partial 临时文件（以 .dmg 结尾防自动改名）" "$case_dir/hdiutil.log" '.partial.'
+if [ ! -d "$case_dir/dmg.lock" ] && [ -z "$(find "$case_dir/tmp" -mindepth 1 -print -quit 2>/dev/null)" ] \
+    && [ -z "$(find "$case_dir/out" -name '*partial*' -print -quit 2>/dev/null)" ]; then
+    ok "成功后锁目录、临时工作目录与 .partial 均已清理"
+else
+    bad "成功后残留锁或临时目录（lock=$([ -d "$case_dir/dmg.lock" ] && echo 1 || echo 0)，tmp=$(ls -A "$case_dir/tmp")）"
+fi
+
+# 2) Resource busy 连续 2 次后第 3 次成功：有限退避 1s、2s，完整错误日志保留
+case_dir="$(make_dmg_fixture dmg-busy-recover)"
+dmg_rc=0; run_dmg_case "$case_dir" busy-then-ok || dmg_rc=$?
+if [ "$dmg_rc" -eq 0 ] && [ "$(cat "$case_dir/out/MatchSticks-DriverStaion-0.0.0-dmgtest.dmg" 2>/dev/null)" = "FAKE-DMG-OK" ]; then
+    ok "Resource busy 重试后成功并产出最终 DMG（rc=0）"
+else
+    bad "Resource busy 重试后仍失败（rc=${dmg_rc}）：$(cat "$case_dir/stderr")"
+fi
+if [ "$(dmg_line_count "$case_dir/hdiutil.log")" = "3" ]; then
+    ok "Resource busy 恢复场景恰好调用 hdiutil 3 次"
+else
+    bad "Resource busy 恢复场景 hdiutil 调用次数不符预期（期望 3，实际 $(dmg_line_count "$case_dir/hdiutil.log")）"
+fi
+if [ "$(cat "$case_dir/sleep.log" 2>/dev/null | tr '\n' ' ')" = "1 2 " ]; then
+    ok "退避间隔依次为 1s、2s"
+else
+    bad "退避间隔不是 1、2：$(cat "$case_dir/sleep.log" 2>/dev/null | tr '\n' ' ')"
+fi
+assert_contains "完整保留第 1 次失败的 stdout 行" "$case_dir/stderr" 'hdiutil: attempt 1 stdout detail before failure'
+assert_contains "完整保留 Resource busy stderr 原文" "$case_dir/stderr" 'hdiutil: create failed - Resource busy'
+assert_contains "完整保留成功尝试的输出" "$case_dir/stdout" 'hdiutil: attempt 3 stdout detail on success'
+if [ ! -d "$case_dir/dmg.lock" ] && [ -z "$(find "$case_dir/tmp" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+    ok "重试成功后锁与临时目录均已释放"
+else
+    bad "重试成功后锁或临时目录未释放"
+fi
+
+# 3) 持续 Resource busy：至多 5 次尝试（退避 1/2/4/8），耗尽明确非零失败、日志全部保留、锁释放
+case_dir="$(make_dmg_fixture dmg-busy-exhaust)"
+dmg_rc=0; run_dmg_case "$case_dir" always-busy || dmg_rc=$?
+if [ "$dmg_rc" -ne 0 ]; then ok "持续 Resource busy 耗尽重试后非零退出（rc=${dmg_rc}）"
+else bad "持续 Resource busy 仍返回 0（假绿）"; fi
+if [ "$(dmg_line_count "$case_dir/hdiutil.log")" = "5" ]; then
+    ok "持续 Resource busy 严格停在 5 次尝试上限"
+else
+    bad "持续 Resource busy 调用 hdiutil $(dmg_line_count "$case_dir/hdiutil.log") 次（期望 5）"
+fi
+if [ "$(cat "$case_dir/sleep.log" 2>/dev/null | tr '\n' ' ')" = "1 2 4 8 " ]; then
+    ok "耗尽前指数退避为 1/2/4/8s（最后一次失败后不再 sleep）"
+else
+    bad "耗尽前退避序列不符（实际：$(cat "$case_dir/sleep.log" 2>/dev/null | tr '\n' ' ')）"
+fi
+assert_contains "失败输出点名已达有限尝试上限" "$case_dir/stderr" '已达有限尝试上限'
+assert_contains "失败输出保留完整 Resource busy 原文" "$case_dir/stderr" 'diskimages-helper: Resource busy diagnostic (stdout)'
+if [ ! -f "$case_dir/out/MatchSticks-DriverStaion-0.0.0-dmgtest.dmg" ]; then
+    ok "耗尽失败不留下伪造的最终 DMG"
+else
+    bad "耗尽失败仍留下最终 DMG"
+fi
+if [ ! -d "$case_dir/dmg.lock" ]; then
+    ok "耗尽失败路径退出保护释放了 DMG 锁"
+else
+    bad "耗尽失败后锁未释放（死锁风险）"
+fi
+kept_dirs=( "$case_dir"/tmp/matchsticks-dmg-failed-logs.* )
+if [ -d "${kept_dirs[0]}" ] && [ "$(ls "${kept_dirs[0]}"/hdiutil-attempt-*.log 2>/dev/null | wc -l | tr -d ' ')" = "5" ]; then
+    ok "耗尽失败后完整保留 5 份 hdiutil 尝试日志文件"
+else
+    bad "耗尽失败未保留 5 份尝试日志：$(ls -la "$case_dir/tmp")"
+fi
+
+# 4) 非 Resource busy 错误：不重试，立即非零失败且完整报错
+case_dir="$(make_dmg_fixture dmg-non-busy)"
+dmg_rc=0; run_dmg_case "$case_dir" non-busy-fail || dmg_rc=$?
+if [ "$dmg_rc" -ne 0 ] && [ "$(dmg_line_count "$case_dir/hdiutil.log")" = "1" ] \
+    && [ "$(dmg_line_count "$case_dir/sleep.log")" = "0" ]; then
+    ok "非 Resource busy 错误只调用 1 次即失败、不 sleep 重试（rc=${dmg_rc}）"
+else
+    bad "非 Resource busy 错误重试行为错误（rc=${dmg_rc}，hdiutil=$(dmg_line_count "$case_dir/hdiutil.log")，sleep=$(dmg_line_count "$case_dir/sleep.log")）"
+fi
+assert_contains "非 busy 错误原文完整输出" "$case_dir/stderr" 'hdiutil: create failed - Invalid argument'
+if [ ! -d "$case_dir/dmg.lock" ]; then ok "非 busy 失败同样释放锁"; else bad "非 busy 失败未释放锁"; fi
+
+# 5) 并发锁：死属主锁经原子回收后可继续；活属主未释放时有界等待后拒绝且不动他人锁
+case_dir="$(make_dmg_fixture dmg-stale-owner)"
+mkdir "$case_dir/dmg.lock"
+printf '99999999 deadtoken\n' > "$case_dir/dmg.lock/owner"
+dmg_rc=0; run_dmg_case "$case_dir" ok || dmg_rc=$?
+if [ "$dmg_rc" -eq 0 ] && [ ! -d "$case_dir/dmg.lock" ] && [ -z "$(ls -d "$case_dir"/dmg.lock.reap.* 2>/dev/null || true)" ]; then
+    ok "死属主残留锁被安全回收并完成打包，无 reap 目录残留（rc=0）"
+else
+    bad "死属主锁回收失败（rc=${dmg_rc}）：$(cat "$case_dir/stderr")"
+fi
+
+case_dir="$(make_dmg_fixture dmg-live-owner)"
+sleep 30 &
+live_owner_pid=$!
+mkdir "$case_dir/dmg.lock"
+printf '%s livetoken\n' "$live_owner_pid" > "$case_dir/dmg.lock/owner"
+dmg_rc=0
+TEST_DMG_LOCK_WAIT=2 run_dmg_case "$case_dir" ok || dmg_rc=$?
+kill "$live_owner_pid" 2>/dev/null || true
+wait "$live_owner_pid" 2>/dev/null || true
+if [ "$dmg_rc" -ne 0 ] && [ "$(dmg_line_count "$case_dir/hdiutil.log")" = "0" ]; then
+    ok "活属主持锁超时即有界失败，0 次 hdiutil 调用（rc=${dmg_rc}）"
+else
+    bad "活属主锁未阻止并发 hdiutil（rc=${dmg_rc}，hdiutil=$(dmg_line_count "$case_dir/hdiutil.log")）"
+fi
+if [ -f "$case_dir/dmg.lock/owner" ] && grep -q "livetoken" "$case_dir/dmg.lock/owner"; then
+    ok "超时退出不删除其他会话的锁目录或 owner 文件"
+else
+    bad "超时退出误删了其他会话的锁（安全红线：不得抢占他人资源）"
+fi
+assert_contains "锁超时说明不抢占、不结束其他会话进程" "$case_dir/stderr" '不抢占、不结束其他会话进程'
+
+# 6) 并发锁等待后对方释放：在 sleep 钩子里释放锁，下一次循环拿到锁并正常完成
+case_dir="$(make_dmg_fixture dmg-lock-handoff)"
+mkdir "$case_dir/dmg.lock"
+printf '%s handofftoken\n' "$$" > "$case_dir/dmg.lock/owner"
+cat > "$case_dir/release-lock.sh" <<EOF_HOOK
+#!/bin/bash
+rm -f "$case_dir/dmg.lock/owner"
+rmdir "$case_dir/dmg.lock"
+EOF_HOOK
+chmod +x "$case_dir/release-lock.sh"
+dmg_rc=0
+TEST_DMG_SLEEP_HOOK="$case_dir/release-lock.sh" run_dmg_case "$case_dir" ok || dmg_rc=$?
+if [ "$dmg_rc" -eq 0 ] && [ "$(dmg_line_count "$case_dir/hdiutil.log")" = "1" ] && [ ! -d "$case_dir/dmg.lock" ]; then
+    ok "并发持锁者释放后下一次循环取得锁并成功打包（rc=0）"
+else
+    bad "锁交接场景失败（rc=${dmg_rc}）：$(cat "$case_dir/stderr")"
+fi
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     echo "validation script tests: $PASS passed"
