@@ -4,6 +4,7 @@
 # 依赖：Xcode（DEVELOPER_DIR 指向完整 Xcode，SPM 宏需要）；打包红线见可行性研究报告 §5.5
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/exit-guard.sh
 
 VERSION="${1:-0.1.0}"
 # SwiftUI 宏需要完整 Xcode：优先环境变量，其次探测 Xcode-beta / Xcode（本机装了哪个用哪个）
@@ -337,11 +338,166 @@ rm -rf "$OUT_DIR/stage"
 mkdir -p "$OUT_DIR/stage"
 cp -R "$APP" "$OUT_DIR/stage/"
 ln -sf /Applications "$OUT_DIR/stage/Applications"
+# DMG-CREATE-START：hdiutil create 内部会把临时卷挂到 /Volumes/<volname>。多个工作树同时用同一个
+# 卷名打包会互抢挂载点与卸载，Spotlight 索引临时卷也会占住文件句柄触发 Resource busy（#493）。
+# 处理：① 机器级 mkdir 锁把本机 DMG 创建临界区串行化（有界等待、死属主原子改名回收、退出/信号释放，
+#       绝不强杀或结束其他进程）；
+#       ② -nospotlight 关闭创建期 Spotlight 索引；对外 -volname 仍为 $APP_NAME，发布 DMG 卷名语义不变；
+#       ③ 仅对 Resource busy 做有限次指数退避重试（至多 5 次尝试，退避 1/2/4/8s），每次完整 stdout+stderr
+#          都打印保留；非 Resource busy 立即失败，耗尽上限也明确非零退出并保留全部尝试日志；
+#       ④ 先写到本次专属的 .partial 文件，成功后再原子 mv 到最终 DMG，失败不留半截产物。
+DMG_LOCK_HELD_DIR=""
+DMG_LOCK_OWNER_PID_VALUE=""
+DMG_LOCK_OWNER_TOKEN_VALUE=""
+DMG_PARTIAL_FILE=""
+DMG_WORK_DIR=""
+DMG_LOCK_WAIT_SECONDS="${MATCHSTICKS_DMG_CREATE_LOCK_WAIT_SECONDS:-300}"
+case "$DMG_LOCK_WAIT_SECONDS" in
+    ''|*[!0-9]*) echo "✗ MATCHSTICKS_DMG_CREATE_LOCK_WAIT_SECONDS 必须是非负整数秒数（得到：${DMG_LOCK_WAIT_SECONDS}）" >&2; exit 2 ;;
+esac
+DMG_CREATE_LOCK_DIR="${MATCHSTICKS_DMG_CREATE_LOCK_DIR:-/tmp/matchsticks-driver-staion-dmg-create.lock}"
+
+dmg_lock_pid_alive() {
+    case "$1" in
+        ''|0|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$1" 2>/dev/null
+}
+
+release_dmg_create_lock() {
+    if [ -n "${DMG_LOCK_HELD_DIR:-}" ] && [ -d "${DMG_LOCK_HELD_DIR:-}" ]; then
+        local cur_pid="" cur_token=""
+        if [ -f "${DMG_LOCK_HELD_DIR}/owner" ]; then
+            read -r cur_pid cur_token < "${DMG_LOCK_HELD_DIR}/owner" 2>/dev/null || true
+        fi
+        if [ -n "$cur_pid" ] && [ "$cur_pid" = "$DMG_LOCK_OWNER_PID_VALUE" ] \
+            && [ "$cur_token" = "$DMG_LOCK_OWNER_TOKEN_VALUE" ]; then
+            rm -f "${DMG_LOCK_HELD_DIR}/owner" 2>/dev/null || true
+            rmdir "$DMG_LOCK_HELD_DIR" 2>/dev/null || true
+        fi
+    fi
+    DMG_LOCK_HELD_DIR=""
+    return 0
+}
+
+cleanup_dmg_section() {
+    release_dmg_create_lock || true
+    if [ -n "${DMG_PARTIAL_FILE:-}" ]; then
+        rm -f "$DMG_PARTIAL_FILE" "$DMG_PARTIAL_FILE.dmg" 2>/dev/null || true
+        DMG_PARTIAL_FILE=""
+    fi
+    if [ -n "${DMG_WORK_DIR:-}" ]; then
+        rm -rf "$DMG_WORK_DIR" 2>/dev/null || true
+        DMG_WORK_DIR=""
+    fi
+    return 0
+}
+
+acquire_dmg_create_lock() {
+    local waited=0 owner_pid="" owner_token="" check_pid="" check_token="" stale_dir="" stale_seq=0 no_owner_count=0
+    while true; do
+        if mkdir "$DMG_CREATE_LOCK_DIR" 2>/dev/null; then
+            owner_token="${RANDOM}${RANDOM}.$$"
+            if printf '%s %s\n' "$$" "$owner_token" > "${DMG_CREATE_LOCK_DIR}/owner"; then
+                DMG_LOCK_HELD_DIR="$DMG_CREATE_LOCK_DIR"
+                DMG_LOCK_OWNER_PID_VALUE="$$"
+                DMG_LOCK_OWNER_TOKEN_VALUE="$owner_token"
+                return 0
+            fi
+            rm -f "${DMG_CREATE_LOCK_DIR}/owner" 2>/dev/null || true
+            rmdir "$DMG_CREATE_LOCK_DIR" 2>/dev/null || true
+        fi
+        owner_pid=""; owner_token=""
+        if [ -f "${DMG_CREATE_LOCK_DIR}/owner" ]; then
+            read -r owner_pid owner_token < "${DMG_CREATE_LOCK_DIR}/owner" 2>/dev/null || true
+        fi
+        if [ -n "$owner_pid" ]; then no_owner_count=0; else no_owner_count=$((no_owner_count + 1)); fi
+        if { [ -n "$owner_pid" ] && ! dmg_lock_pid_alive "$owner_pid"; } \
+            || { [ -z "$owner_pid" ] && [ "$no_owner_count" -ge 3 ]; }; then
+            stale_seq=$((stale_seq + 1))
+            stale_dir="${DMG_CREATE_LOCK_DIR}.reap.$$.$stale_seq"
+            if [ ! -e "$stale_dir" ] && mv "$DMG_CREATE_LOCK_DIR" "$stale_dir" 2>/dev/null; then
+                check_pid=""; check_token=""
+                if [ -f "${stale_dir}/owner" ]; then
+                    read -r check_pid check_token < "${stale_dir}/owner" 2>/dev/null || true
+                fi
+                if [ "$check_pid" = "$owner_pid" ] && [ "$check_token" = "$owner_token" ]; then
+                    rm -rf "$stale_dir" 2>/dev/null || true
+                    no_owner_count=0
+                    continue
+                fi
+                if [ ! -e "$DMG_CREATE_LOCK_DIR" ]; then
+                    mv "$stale_dir" "$DMG_CREATE_LOCK_DIR" 2>/dev/null || true
+                fi
+                rm -rf "$stale_dir" 2>/dev/null || true
+            fi
+        fi
+        if [ "$waited" -ge "$DMG_LOCK_WAIT_SECONDS" ]; then
+            echo "✗ 等待 DMG 创建锁超时（${DMG_LOCK_WAIT_SECONDS}s，锁目录 ${DMG_CREATE_LOCK_DIR}，属主 PID=${owner_pid:-未知}）；不抢占、不结束其他会话进程" >&2
+            return 1
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+}
+
+matchsticks_exit_guard_install cleanup_dmg_section
 DMG="$OUT_DIR/MatchSticks-DriverStaion-$VERSION.dmg"
-rm -f "$DMG"
-hdiutil create -volname "$APP_NAME" -srcfolder "$OUT_DIR/stage" -ov -format UDZO "$DMG" | tail -1
+DMG_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-dmg-create.XXXXXX")"
+# hdiutil create 对不带 .dmg 后缀的输出会自动补 .dmg：partial 名必须以 .dmg 结尾（且藏为点开头的隐藏文件）
+DMG_PARTIAL_FILE="${OUT_DIR}/.MatchSticks-DriverStaion-${VERSION}.partial.$$.dmg"
+DMG_MAX_ATTEMPTS=5
+
+if ! acquire_dmg_create_lock; then
+    exit 1
+fi
+
+attempt=1
+dmg_created=0
+while [ "$attempt" -le "$DMG_MAX_ATTEMPTS" ]; do
+    rm -f "$DMG_PARTIAL_FILE" "$DMG_PARTIAL_FILE.dmg"
+    attempt_log="${DMG_WORK_DIR}/hdiutil-attempt-${attempt}.log"
+    attempt_rc=0
+    hdiutil create -volname "$APP_NAME" -srcfolder "$OUT_DIR/stage" -nospotlight -ov -format UDZO "$DMG_PARTIAL_FILE" > "$attempt_log" 2>&1 || attempt_rc=$?
+    if [ "$attempt_rc" -eq 0 ] && [ -s "$DMG_PARTIAL_FILE" ]; then
+        cat "$attempt_log"
+        echo
+        mv -f "$DMG_PARTIAL_FILE" "$DMG"
+        DMG_PARTIAL_FILE=""
+        dmg_created=1
+        break
+    fi
+    if [ "$attempt_rc" -eq 0 ]; then
+        attempt_rc=1
+        echo "hdiutil: create 退出码为 0 但未产出非空 DMG（${DMG_PARTIAL_FILE}）" >> "$attempt_log"
+    fi
+    echo "✗ hdiutil create 第 ${attempt}/${DMG_MAX_ATTEMPTS} 次尝试失败（退出码 ${attempt_rc}），完整输出：" >&2
+    cat "$attempt_log" >&2
+    if ! grep -q "Resource busy" "$attempt_log"; then
+        echo "✗ hdiutil create 失败原因不是 Resource busy，不重试，立即失败" >&2
+        break
+    fi
+    if [ "$attempt" -lt "$DMG_MAX_ATTEMPTS" ]; then
+        backoff=$(( 1 << (attempt - 1) ))
+        echo "  Resource busy：${backoff}s 后做第 $((attempt + 1)) 次尝试（上限 ${DMG_MAX_ATTEMPTS} 次）" >&2
+        sleep "$backoff"
+    fi
+    attempt=$((attempt + 1))
+done
+release_dmg_create_lock
+
+if [ "$dmg_created" -ne 1 ]; then
+    DMG_KEEP_LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-dmg-failed-logs.XXXXXX")"
+    cp "${DMG_WORK_DIR}"/hdiutil-attempt-*.log "$DMG_KEEP_LOG_DIR/" 2>/dev/null || true
+    echo "✗ DMG 创建失败（已达有限尝试上限或遇非 Resource busy 错误）；全部尝试日志保留在 ${DMG_KEEP_LOG_DIR}" >&2
+    exit 1
+fi
+rm -rf "$DMG_WORK_DIR"
+DMG_WORK_DIR=""
+# DMG-CREATE-END
 
 echo "▶ SHA256"
 (cd "$OUT_DIR" && shasum -a 256 "MatchSticks-DriverStaion-$VERSION.dmg" | tee SHA256SUMS)
 
 echo "✅ 完成：$APP / $DMG"
+matchsticks_exit_guard_finish
