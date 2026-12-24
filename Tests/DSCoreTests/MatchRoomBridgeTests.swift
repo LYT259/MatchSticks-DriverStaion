@@ -2586,4 +2586,57 @@ func runAllMatchRoomBridgeTests() {
     runTest("MatchRoomBridge.㉒ 错过开赛 / 被移出后解锁与宿主释放收尾（#203）") { roomBridgeMissedStartAndShutdownTests() }
     runTest("MatchRoomBridge.㉓ 复审后续与提前放锁回归：consume 锁纪律、sawRoomMatch 边界、取消 Ready 冲刷（#212 / #217）") { roomBridge212FollowUpTests() }
     runTest("MatchRoomBridge.㉔ 房主武装期自己的命令被引擎拒绝：不动 Ready 同意，到点照常起跑（#284）") { roomBridgeHostOwnRejectionTests() }
+    runTest("MatchRoomBridge.㉕ 发现命中不被启动后清空抹掉（#435）") { roomBridgeDiscoveryStartOrderTests() }
+}
+
+// MARK: ㉕ 发现启动与命中入账顺序（#435）
+
+private func roomBridgeDiscoveryStartOrderTests() {
+    // 生产 #435 现场：发现日志已写 found、discovery.hits 却为空并一直空到超时。
+    // 代码实际顺序是 handle 先 onHit（noteHit 只拿 stateLock 入账）再 emit(.hit)（noteDiscovery 拿 core.lock 写 found 日志），
+    // 而旧 discoveryStart 在 started.start() 之后才清 discoveryHits = []。这里用钩子把这一交错固定下来：
+    // 在底层搜索 start() 返回后、discovery_start 提交状态前，等到 found 日志落盘（此刻 noteHit 已经入账完毕）再返回。
+    let hostNode = makeRoomNode(seed: 0x4350_0001)
+    let created = hostCreateWithDiscovery(hostNode.bridge, hostName: "Red 1")
+    check(created.ok, "#435 房主建房成功（\(created.code ?? "ok")）")
+    defer { hostNode.bridge.stop() }
+    guard let code = created.json["roomCode"] as? String, let port = created.json["roomPort"] as? Int else { return }
+
+    let memberNode = makeRoomNode(seed: 0x4350_0002)
+    defer { memberNode.bridge.stop() }
+    let hookObserved = RoomDisableProbe()
+    memberNode.bridge.setDiscoverySearchStartHookForTest {
+        // pollJSON 只拿 core.lock（内部按 core.lock → stateLock 顺序读状态），不碰本命令线程持有的 operationLock。
+        let sawFound = roomBridgeWait(3) {
+            polledLogs(memberNode.bridge).contains { $0.contains("Room discovery: found ") }
+        }
+        if sawFound { hookObserved.record("found") }
+    }
+    let started = roomCall(memberNode.bridge, "discovery_start", ["roomCode": code, "port": port])
+    memberNode.bridge.setDiscoverySearchStartHookForTest(nil)
+    check(started.ok, "#435 discovery_start 启动成功（\(started.code ?? "ok")）")
+    check(hookObserved.count == 1, "#435 搜索在钩子窗口内已完成命中入账并写出 found 日志（实际记录 \(hookObserved.count) 条）")
+
+    // 给可能的后续回调留一个短窗口，同时确认不是「晚一点才来」，而是被抹掉后永远不再来。
+    Thread.sleep(forTimeInterval: 0.2)
+    let view = roomView(memberNode.bridge)
+    let hits = path(view, "discovery.hits") as? [[String: Any]] ?? []
+    let logs = polledLogs(memberNode.bridge).filter { $0.contains("Room discovery") }
+    let hasTargetHit = hits.contains { ($0["roomCode"] as? String) == code && ($0["port"] as? Int) == port }
+    check(logs.contains { $0.contains("Room discovery: found ") },
+          "#435 前置成立：发现日志里确实有 found（实际 \(logs)）")
+    check(hasTargetHit && hits.count == 1,
+          "#435 found 日志在案时已入账的命中不得被 discovery_start 后续清空抹掉（期望恰好 1 条目标命中，实际 hits=\(hits)，日志=\(logs)）")
+
+    // 同一成员重新开始一次发现（旧搜索取消后的迟到回调不得串入新搜索的命中表），随后经真实流程入房成功。
+    let restarted = roomCall(memberNode.bridge, "discovery_start", ["roomCode": code, "port": port])
+    check(restarted.ok, "#435 重复 discovery_start 重启搜索成功（\(restarted.code ?? "ok")）")
+    let rediscovered = roomBridgeWait(4) {
+        let current = path(roomView(memberNode.bridge), "discovery.hits") as? [[String: Any]] ?? []
+        return current.contains { ($0["roomCode"] as? String) == code && ($0["port"] as? Int) == port }
+    }
+    check(rediscovered, "#435 重启搜索后仍能发现房主")
+    let joined = roomCall(memberNode.bridge, "join", ["roomCode": code, "name": "Blue 1"])
+    check(joined.ok && roomBridgeWait(4) { stage(memberNode.bridge) == "inRoom" },
+          "#435 凭发现结果真实入房成功（code=\(joined.code ?? "nil")，stage=\(stage(memberNode.bridge))）")
 }

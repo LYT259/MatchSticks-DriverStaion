@@ -422,6 +422,8 @@ public final class MatchRoomBridge: @unchecked Sendable {
     private var search: MatchRoomDiscoverySearch?
     private var discoveryStarted = false
     private var discoveryHits: [RoomStatus.Hit] = []
+    /// 测试钩子（#435）：底层搜索 `start()` 成功后同步调用（调用线程持 `operationLock`，不持 `core.lock` / `stateLock`）。
+    private var afterDiscoverySearchStartForTest: (() -> Void)?
     private var binding = RoomStatusBinding(kind: "any")
     private var hostName: String?
     private var lastError: RoomStatus.Failure?
@@ -438,6 +440,10 @@ public final class MatchRoomBridge: @unchecked Sendable {
 
     func attach(to core: CoreBridge) {
         self.core = core
+    }
+
+    func setAfterDiscoverySearchStartForTest(_ hook: (() -> Void)?) {
+        withStateLock { afterDiscoverySearchStartForTest = hook }
     }
 
     /// 拿会话状态锁执行一段代码（只在需要读/写 host / client / search / 事件环等时用）。
@@ -687,15 +693,14 @@ public final class MatchRoomBridge: @unchecked Sendable {
                                                 unicastHosts: loopback ? ["127.0.0.1"] : [], broadcast: !loopback,
                                                 timeout: timeout)
         let started = MatchRoomDiscoverySearch(request, random: configuration.random, clock: configuration.clock)
-        started.onHit = { [weak self] hit in self?.noteHit(hit) }
-        started.onEvent = { [weak self] event in self?.noteDiscovery(event) }
-        do {
-            try started.start()
-        } catch let error as MatchRoomTransportError {
-            return rejected(core, operation, Code.discoveryFailed, error.description)
-        } catch {
-            return rejected(core, operation, Code.discoveryFailed, "\(error)")
+        started.onHit = { [weak self, weak started] hit in
+            guard let self, let started else { return }
+            self.noteHit(hit, from: started)
         }
+        started.onEvent = { [weak self] event in self?.noteDiscovery(event) }
+        // 先登记新搜索并清掉上一轮命中，再启动搜索线程（#435）：start() 会起后台线程，回环应答可能立即到达；
+        // 若先 start() 再清 discoveryHits，noteHit 已入账的命中会被随后的清空抹掉，而搜索层已按地址端口去重、
+        // 不会再回调 onHit，结果日志有 found、discovery.hits 却永远为空。start() 仍在桥接锁外调用（锁序纪律）。
         core.withRoomLock {
             withStateLock {
                 search = started
@@ -705,7 +710,29 @@ public final class MatchRoomBridge: @unchecked Sendable {
             }
             pushEventLocked("discovery", value: "started")
         }
+        do {
+            try started.start()
+        } catch let error as MatchRoomTransportError {
+            rollbackDiscoveryStart(started)
+            return rejected(core, operation, Code.discoveryFailed, error.description)
+        } catch {
+            rollbackDiscoveryStart(started)
+            return rejected(core, operation, Code.discoveryFailed, "\(error)")
+        }
+        let startHook = withStateLock { afterDiscoverySearchStartForTest }
+        startHook?()
         return Outcome()
+    }
+
+    private func rollbackDiscoveryStart(_ started: MatchRoomDiscoverySearch) {
+        core?.withRoomLock {
+            withStateLock {
+                guard search === started else { return }
+                search = nil
+                discoveryStarted = false
+                discoveryHits = []
+            }
+        }
     }
 
     private func discoveryCancel(_ core: CoreBridge) -> Outcome {
@@ -1446,8 +1473,10 @@ public final class MatchRoomBridge: @unchecked Sendable {
         core.withRoomLock { core.appendLog("Room discovery: \(event.description)") }
     }
 
-    private func noteHit(_ hit: MatchRoomDiscoveryHit) {
+    private func noteHit(_ hit: MatchRoomDiscoveryHit, from source: MatchRoomDiscoverySearch) {
         withStateLock {
+            // 只收当前搜索的命中：被取消的旧搜索若还有已在途的回调，不得写进新搜索或已重启的命中表（#435）。
+            guard search === source else { return }
             let entry = RoomStatus.Hit(roomCode: hit.roomCode.rawValue, hostName: hit.hostName,
                                        address: hit.address, port: Int(hit.port))
             if !discoveryHits.contains(entry) { discoveryHits.append(entry) }
