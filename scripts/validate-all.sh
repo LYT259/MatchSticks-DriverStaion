@@ -16,7 +16,7 @@
 #   MATCHSTICKS_DS_WINDOWS_REF=<已推送的分支> scripts/validate-all.sh   # 默认当前分支；detached HEAD 时必须显式给
 #
 # 流程（预检不过 = 一个测试、一条 SSH、一次 Actions 调用都不会发生）：
-#   [0/4] 预检：环境变量 → 所需工具 → 仓库根 → Mac 脚本清单齐全 → 工作树干净 → HEAD 已推送且与 origin 一致
+#   [0/4] 预检：环境变量 → 所需工具 → 仓库根 → Mac 脚本清单齐全 → 清单含 test-tauri-shell.sh 时查 app/node_modules 与 cargo/node/npx → 工作树干净 → HEAD 已推送且与 origin 一致
 #         → gh 已登录 → workflow 文件已提交 → 实体 Linux SSH 优先；不可达时未获明确批准立即停
 #   [1/4] Mac：swift build + Mac 脚本清单（必需基础脚本 + 自动发现的 scripts/test-*.sh，去重后各跑一次）
 #         每个脚本按退出码判成败；它的 stderr 照常透传之外另存一份——以 0 退出却在 stderr 留下 bash 自己报的错
@@ -66,6 +66,7 @@
 set -uo pipefail
 export GIT_TERMINAL_PROMPT=0  # 凭据不可用时让 git 立即失败，不在预检或归档阶段挂起
 cd "$(dirname "$0")/.."
+REPO_ROOT="$PWD"
 source scripts/exit-guard.sh
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
 export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
@@ -191,6 +192,7 @@ copy_sparkle_cache_if_available() {
 # ---- [0/4] 预检：以下任何一项不过，都不得运行测试、SSH 或 Actions ----
 preflight() {
     local value missing tool step path discovered discovered_count=0 dirty_sample
+    local has_tauri_step=0 tauri_missing="" tauri_tool
     pf() { echo "validate-all.sh: 预检失败：$*（未运行任何测试、SSH 或 Actions）" >&2; exit 1; }
 
     # 环境变量（会被拼进远端命令 / gh 参数，逐项校验）
@@ -258,6 +260,26 @@ EOF
     done <<EOF
 $discovered
 EOF
+
+    # Tauri 壳前置（#490）：清单含 scripts/test-tauri-shell.sh 时，在预检一次性查齐 app/node_modules
+    # 与 test-tauri-shell.sh 用到的 cargo / node / npx；缺失只报错指引，绝不自动联网 npm ci。
+    # 放在 ls-remote / gh / SSH 探测之前：缺前置时 0 测试脚本、0 SSH、0 gh。
+    for step in ${MAC_STEPS[@]+"${MAC_STEPS[@]}"}; do
+        if [ "$step" = "scripts/test-tauri-shell.sh" ]; then has_tauri_step=1; break; fi
+    done
+    if [ "$has_tauri_step" -eq 1 ]; then
+        if [ ! -d "$REPO_ROOT/app/node_modules" ]; then
+            tauri_missing="$tauri_missing app/node_modules"
+        fi
+        for tauri_tool in cargo node npx; do
+            if ! command -v "$tauri_tool" >/dev/null 2>&1; then
+                tauri_missing="$tauri_missing $tauri_tool"
+            fi
+        done
+        if [ -n "$tauri_missing" ]; then
+            pf "scripts/test-tauri-shell.sh 前置缺失（${tauri_missing# }）；请先在仓库根执行 cd app && npm ci 准备 app/node_modules，并安装 Rust 工具链（cargo，见 https://rustup.rs）与 Node.js >= 20（含 node/npx）；本脚本预检不自动安装依赖"
+        fi
+    fi
 
     # 工作树必须干净：Mac 端只验证已提交的 HEAD（否则三端验证的不是同一个 commit）
     value="$(git status --porcelain)"
