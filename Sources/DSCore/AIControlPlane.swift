@@ -516,7 +516,7 @@ public final class AIControlPlane: @unchecked Sendable {
         let alreadyEnded = leaseID != nil && lastEnding?.leaseID == leaseID
             && lease?.id != leaseID && armedLeaseID != leaseID
         let active = !alreadyEnded && (armed || lease != nil || practice != nil
-                                       || (owner != nil && owner?.cancellation == nil))
+                                       || (owner != nil && owner?.cancellation == nil && owner?.ownerWrapUp == nil))
         guard active else {
             stateLock.unlock()
             return
@@ -886,7 +886,8 @@ public final class AIControlPlane: @unchecked Sendable {
         let lease = leaseGuard.activeLease
         stateLock.lock()
         let owner = runStepOwner
-        let active = armed || practice != nil || (owner != nil && owner?.cancellation == nil) || lease != nil
+        let active = armed || practice != nil
+            || (owner != nil && owner?.cancellation == nil && owner?.ownerWrapUp == nil) || lease != nil
         let ending = lastEnding
         stateLock.unlock()
         guard active else { return ["disabled": false, "lastEnd": ending?.json ?? .null] }
@@ -1197,8 +1198,12 @@ public final class AIControlPlane: @unchecked Sendable {
         try queue.sync {
             stateLock.lock()
             let denial = runStepInactiveDenialLocked(session: session, generation: generation)
+            let wrappingUp = runStepOwner?.session == session && runStepOwner?.generation == generation
+                && runStepOwner?.ownerWrapUp != nil
             stateLock.unlock()
             if let denial { throw denial }
+            // 持有者自停已完成失能、清输入与撤租（#427），终帧前收尾窗口内不再接受尾拍写入（#495）
+            if wrappingUp { throw AIDenial(code: .abortedByStopRequest, reason: "run_step_not_active") }
             try applyInput(input)
         }
     }
