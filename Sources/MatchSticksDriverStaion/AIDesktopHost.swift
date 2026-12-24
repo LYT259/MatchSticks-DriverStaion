@@ -80,6 +80,10 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     /// 记录由 AI 发起但尚未被 MainActor 消费的模式变更，防止 50Hz `pollAndPublishSnapshot` / `refreshAIState`
     /// 携带尚未更新的旧 `mirror.mode` 把 `mode.set` 覆盖回旧值（#307）。
     private var pendingAIModeSync: NIMode?
+    /// 宿主侧（AI 使能/失能、租约到期、会话断开、审计失败或安全停机）已接管或落下控制快照使能位；
+    /// 在 MainActor 真正确认 `mirror.enabled == false`（或发起一次全新的本地使能）之前，
+    /// 禁止 50Hz `syncMainActorTick` 或属性 `didSet` 携带的过期 `mirror.enabled == true` 复活使能（#440）。
+    private var awaitingMainActorDisabled = false
     private var pendingNotify = false
 
     /// 锁外同步补发失能帧（默认接 `DSClient.sendDisableNow()`，测试可注入观察点）。
@@ -99,9 +103,12 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     deinit {
         lock.lock()
         let activeServer = server
+        let activeAudit = auditLogInstance
         server = nil
+        auditLogInstance = nil
         lock.unlock()
         activeServer?.interrupt()
+        activeAudit?.close()
     }
 
     // MARK: - 轻量只读查询（供 DSModel / ShortcutManager 即时读取）
@@ -134,6 +141,12 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return server?.listening == true
+    }
+
+    var isAwaitingMainActorDisabled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return awaitingMainActorDisabled
     }
 
     var currentSnapshotEnabledAndMode: (enabled: Bool, mode: NIMode, owner: String?, lastStop: String?) {
@@ -304,6 +317,10 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         timeoutActive = mirror.timeoutActive
         snapshot.control.estop = mirror.estopEngaged
         if !wasOwnedByAI && ai.owner == nil {
+            if !mirror.enabled {
+                awaitingMainActorDisabled = false
+            }
+            let staleMirrorEnabled = awaitingMainActorDisabled && mirror.enabled
             if let pendingMode = pendingAIModeSync {
                 if mirror.mode == pendingMode {
                     pendingAIModeSync = nil
@@ -313,12 +330,15 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             }
             let modeMatchesMirror = snapshot.control.mode == mirror.mode
                 && (pendingAIModeSync == nil || pendingAIModeSync == mirror.mode)
-            let desiredEnabled = mirror.enabled && modeMatchesMirror && watchdogHealthy && commConnected
-                && !estopEngaged && !remoteEstopReported
+            let desiredEnabled = !awaitingMainActorDisabled && mirror.enabled && modeMatchesMirror && watchdogHealthy
+                && commConnected && !estopEngaged && !remoteEstopReported
             if pendingSafetyStopEvents == 0 && disablesInFlight == 0 && !configChangeInFlight {
                 snapshot.control.enabled = desiredEnabled
             } else if !desiredEnabled {
                 snapshot.control.enabled = false
+            }
+            if staleMirrorEnabled {
+                shouldNotify = true
             }
         } else if !mirror.globalStopReady && ai.engaged {
             stopForSafetyLocked(reason: "global stop lost")
@@ -388,6 +408,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             snapshot.control.enabled = false
             return .modeMismatch
         }
+        awaitingMainActorDisabled = false
         snapshot.control.enabled = true
         return .committed
     }
@@ -436,6 +457,10 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         }
 
         if !wasOwnedByAI && ai.owner == nil && stopReason == nil {
+            if !mirror.enabled {
+                awaitingMainActorDisabled = false
+            }
+            let staleMirrorEnabled = awaitingMainActorDisabled && mirror.enabled
             if let pendingMode = pendingAIModeSync {
                 if mirror.mode == pendingMode {
                     pendingAIModeSync = nil
@@ -445,12 +470,15 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             }
             let modeMatchesMirror = snapshot.control.mode == mirror.mode
                 && (pendingAIModeSync == nil || pendingAIModeSync == mirror.mode)
-            let desiredEnabled = mirror.enabled && modeMatchesMirror && watchdogHealthy && commConnected
-                && !estopEngaged && !remoteEstopReported
+            let desiredEnabled = !awaitingMainActorDisabled && mirror.enabled && modeMatchesMirror && watchdogHealthy
+                && commConnected && !estopEngaged && !remoteEstopReported
             if pendingSafetyStopEvents == 0 && disablesInFlight == 0 && !configChangeInFlight {
                 snapshot.control.enabled = desiredEnabled
             } else if !desiredEnabled {
                 snapshot.control.enabled = false
+            }
+            if staleMirrorEnabled {
+                stopReason = ai.lastStop ?? "operator_disabled"
             }
         }
 
@@ -475,6 +503,9 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     func stopFromMainActor(reason: String, estop: Bool, pauseAI: Bool = true, flushNow: Bool = false) -> Bool {
         lock.lock()
         let wasEngaged = ai.engaged
+        if snapshot.control.enabled || ai.owner != nil {
+            awaitingMainActorDisabled = true
+        }
         estopEngaged = estop
         snapshot.control.estop = estop
         snapshot.control.enabled = false
@@ -507,6 +538,9 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         lock.lock()
         let wasEngaged = ai.engaged
         let wasEnabled = snapshot.control.enabled
+        if wasEnabled || wasEngaged {
+            awaitingMainActorDisabled = true
+        }
         snapshot.joysticks = Array(repeating: JoystickData(), count: AIVirtualInputState.slotCount)
         snapshot.joystickDescriptors = (0..<AIVirtualInputState.slotCount).map {
             JoystickSlot.emptyDescriptor(index: $0)
@@ -519,6 +553,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             ai.invalidateControl(reason, pause: !cutOff)
         }
         let closing: AIDesktopServer? = cutOff ? closeServerLocked() : nil
+        let logToRelease: AIAuditLog? = cutOff ? auditLogInstance : nil
         if forceDisableFlush || wasEngaged || wasEnabled {
             pendingDisable = pendingDisable ?? reason
         }
@@ -526,6 +561,10 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         lock.unlock()
         flushDisable(disable)
         closing?.interrupt()
+        if cutOff {
+            auditEventQueue.sync {}
+            releaseAuditLog(logToRelease)
+        }
         scheduleStateChange()
     }
 
@@ -550,6 +589,14 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             return (ai.snapshot(aiContextLocked(), listening: server?.listening == true), auditLogInstance, server)
         }
         closing?.interrupt()
+        if proposed.level == .off {
+            auditEventQueue.sync {}
+        }
+        defer {
+            if proposed.level == .off {
+                releaseAuditLog(log)
+            }
+        }
         try appendDesktopAudit(log: log, server: activeServer, action: "desktop.policy_update", parameters: proposed.json)
         scheduleStateChange()
         return AIControlSnapshot.decode(json)
@@ -611,10 +658,9 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             return (ai.snapshot(aiContextLocked(), listening: false), auditLogInstance, server)
         }
         closing?.interrupt()
+        auditEventQueue.sync {}
         defer {
-            withAIControl {
-                if let log, auditLogInstance === log { auditLogInstance = nil }
-            }
+            releaseAuditLog(log)
         }
         try appendDesktopAudit(log: log, server: activeServer, action: "desktop.cutoff", parameters: [:])
         scheduleStateChange()
@@ -716,12 +762,14 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     }
 
     func aiFailed(_ server: AIDesktopServer) {
-        let closing = withAIControl { () -> AIDesktopServer? in
-            guard self.server === server else { return nil }
+        let (closing, failedLog) = withAIControl { () -> (AIDesktopServer?, AIAuditLog?) in
+            guard self.server === server else { return (nil, nil) }
             stopForSafetyLocked(reason: "audit_failed")
-            return closeServerLocked()
+            let log = (auditLogInstance === server.audit) ? auditLogInstance : nil
+            return (closeServerLocked(), log)
         }
         closing?.interrupt()
+        releaseAuditLog(failedLog)
         scheduleStateChange()
     }
 
@@ -800,6 +848,9 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     }
 
     private func stopForSafetyLocked(reason: String, pauseAI: Bool = true) {
+        if snapshot.control.enabled || ai.owner != nil {
+            awaitingMainActorDisabled = true
+        }
         if ai.level != .off {
             if ai.engaged { recordAILocked("desktop.stop", ["reason": .string(reason)]) }
             ai.invalidateControl(reason, pause: pauseAI)
@@ -825,6 +876,9 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             return .write(write)
         case .mode(let mode):
             if snapshot.control.mode != mode {
+                if snapshot.control.enabled {
+                    awaitingMainActorDisabled = true
+                }
                 snapshot.control.enabled = false
             }
             snapshot.control.mode = mode
@@ -843,6 +897,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
                 return .result(["status": ai.status(aiContextLocked())])
             }
             snapshot.control.enabled = true
+            awaitingMainActorDisabled = true
             pendingAIModeSync = mode
         case .disable(let result):
             if ai.engaged {
@@ -890,6 +945,25 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         let opened = try configuration.audit(create: create)
         withAIControl { auditLogInstance = opened }
         return opened
+    }
+
+    /// 显式关闭并解除本宿主持有的审计日志写所有权。
+    /// 即使旧 `AIDesktopServer` 的 `acceptLoop`/`serve` 线程仍在收尾，调用 `log.close()` 后
+    /// 操作系统排他文件锁也会同步释放，避免同目录重开监听或后继宿主偶发落入只读失败（#431）。
+    private func releaseAuditLog(_ log: AIAuditLog?) {
+        guard let log else { return }
+        auditOpenLock.lock()
+        let shouldClose = withAIControl { () -> Bool in
+            if auditLogInstance === log {
+                auditLogInstance = nil
+                return true
+            }
+            return false
+        }
+        if shouldClose {
+            log.close()
+        }
+        auditOpenLock.unlock()
     }
 
     private func appendDesktopAudit(log: AIAuditLog?, server activeServer: AIDesktopServer?,

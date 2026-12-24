@@ -33,10 +33,58 @@ enum AppIconArtwork {
         "app-icon-day", "app-icon-night", "app-icon-mono-day", "app-icon-mono-night",
     ]
 
+    /// 已加载图稿缓存的 bundle 键上限：生产只用 .module 一个 bundle，额外槽位留给预览 / 测试 bundle。
+    /// 每个 bundle 只缓存白名单内文件，故总条目数也不超过 maxCachedBundles × whitelist.count。
+    static let maxCachedBundles = 16
+
     /// 已加载图稿缓存：键 = bundle 路径 + 文件名（不同 bundle 互不串味）。设置页卡片
     /// body 每次求值都取图稿，命中即返回同一 NSImage，不再重读 1024 PNG；缺失（nil）
-    /// 不入缓存。NSCache 自身线程安全，任意线程并发加载共享同一份缓存。
-    private static let loadedImages = NSCache<NSString, NSImage>()
+    /// 不入缓存。用 NSLock 保护的强引用 LRU 字典而非 NSCache：系统内存压力不会随时
+    /// 回收条目（#419），白名单内 4 张静态图体积小、数量有硬上限，常驻内存可控。
+    private static let loadedImages = ImageCacheStorage(maxBundles: maxCachedBundles)
+
+    private final class ImageCacheStorage: @unchecked Sendable {
+        private let lock = NSLock()
+        private let maxBundles: Int
+        private var imagesByBundle: [String: [String: NSImage]] = [:]
+        private var bundleRecency: [String] = []   // 最久未用在前，最近使用在末尾；调用方须持锁
+
+        init(maxBundles: Int) {
+            self.maxBundles = max(1, maxBundles)
+        }
+
+        func image(fileName: String, bundlePath: String) -> NSImage? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let image = imagesByBundle[bundlePath]?[fileName] else { return nil }
+            touch(bundlePath)
+            return image
+        }
+
+        /// 原子「有则返回已有，无则写入并返回给定实例」，保证并发首次加载也共享同一 NSImage。
+        func cachedOrStore(_ image: NSImage, fileName: String, bundlePath: String) -> NSImage {
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = imagesByBundle[bundlePath]?[fileName] {
+                touch(bundlePath)
+                return existing
+            }
+            var files = imagesByBundle[bundlePath] ?? [:]
+            files[fileName] = image
+            imagesByBundle[bundlePath] = files
+            touch(bundlePath)
+            while imagesByBundle.count > maxBundles, let oldest = bundleRecency.first {
+                bundleRecency.removeFirst()
+                imagesByBundle.removeValue(forKey: oldest)
+            }
+            return image
+        }
+
+        private func touch(_ bundlePath: String) {
+            bundleRecency.removeAll { $0 == bundlePath }
+            bundleRecency.append(bundlePath)
+        }
+    }
 
     /// 样式 × 深浅 → 图稿文件名。
     static func fileName(style: IconStyle, dark: Bool) -> String {
@@ -53,11 +101,10 @@ enum AppIconArtwork {
     static func image(fileName: String, bundle: Bundle = .module) -> NSImage? {
         guard whitelist.contains(fileName),
               let url = bundle.url(forResource: fileName, withExtension: "png") else { return nil }
-        let key = "\(bundle.bundlePath)|\(fileName)" as NSString
-        if let cached = loadedImages.object(forKey: key) { return cached }
+        let bundlePath = bundle.bundlePath
+        if let cached = loadedImages.image(fileName: fileName, bundlePath: bundlePath) { return cached }
         guard let image = NSImage(contentsOf: url) else { return nil }
-        loadedImages.setObject(image, forKey: key)
-        return image
+        return loadedImages.cachedOrStore(image, fileName: fileName, bundlePath: bundlePath)
     }
 
     /// 按样式 × 深浅加载白名单图稿。

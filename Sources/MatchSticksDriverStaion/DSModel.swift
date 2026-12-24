@@ -174,14 +174,29 @@ final class DSModel {
         wireAIHostAndClient()
     }
 
+    private func wireClientControlCallbacks() {
+        client.snapshotProvider = { [weak aiHost] in aiHost?.currentControlSnapshot() ?? DSClient.Snapshot() }
+        client.desktopFrameSent = { [weak aiHost] ids, sticks in aiHost?.recordTransmittedFrame(ids, joysticks: sticks) }
+        client.heartbeatAge = { [heartbeatBox] in heartbeatBox.ageSeconds() }
+        client.eventHandler = { [weak self, weak aiHost] event in
+            let model = self
+            let ack = aiHost?.handleClientEventSynchronously(event, expectMainActorAck: model != nil)
+            guard let model else { return }
+            Task { @MainActor in
+                model.handle(event)
+                if let ack { aiHost?.acknowledgeClientEventFromMainActor(ack) }
+            }
+        }
+    }
+
     private func wireAIHostAndClient() {
         let clientRef = client
         let senderBox = disableSenderBox
-        aiHost.disableFlusher = {
+        aiHost.disableFlusher = { [weak clientRef] in
             if let sender = senderBox.get() {
                 sender()
             } else {
-                clientRef.sendDisableNow()
+                clientRef?.sendDisableNow()
             }
         }
         aiHost.onStateChange = { [weak self] in
@@ -189,18 +204,7 @@ final class DSModel {
                 self?.syncStateFromAIHost()
             }
         }
-        client.snapshotProvider = { [aiHost] in aiHost.currentControlSnapshot() }
-        client.desktopFrameSent = { [aiHost] ids, sticks in aiHost.recordTransmittedFrame(ids, joysticks: sticks) }
-        client.heartbeatAge = { [heartbeatBox] in heartbeatBox.ageSeconds() }
-        client.eventHandler = { [weak self, aiHost] event in
-            let model = self
-            let ack = aiHost.handleClientEventSynchronously(event, expectMainActorAck: model != nil)
-            guard let model else { return }
-            Task { @MainActor in
-                model.handle(event)
-                aiHost.acknowledgeClientEventFromMainActor(ack)
-            }
-        }
+        wireClientControlCallbacks()
         aiHost.updateContextFromMainActor(aiMirrorState)
         aiState = aiHost.currentUISnapshot()
     }
@@ -813,25 +817,14 @@ final class DSModel {
         GamepadInputManager.shared.start()
         rescanJoysticks()
 
-        client.snapshotProvider = { [aiHost] in aiHost.currentControlSnapshot() }
-        client.desktopFrameSent = { [aiHost] ids, sticks in aiHost.recordTransmittedFrame(ids, joysticks: sticks) }
+        wireClientControlCallbacks()
         syncClientConfig()
-        client.heartbeatAge = { [heartbeatBox] in heartbeatBox.ageSeconds() }
         // 冷启动伪触发修复：HeartbeatBox 的 lastBeat 在模型创建时初始化，而 beat 定时器
         // 要到 runloop 下一轮才首跳——控制环在 client.start() 后 20ms 内读到的心跳年龄
         // 实为「应用启动耗时」（实测 0.3–1s），必然 >200ms 误判冻结并强清使能。
         // 这里在控制环启动前同步喂一次，把年龄归零；定时器随即接管（真冻结仍会触发）。
         heartbeatBox.beat()
         client.recordSink = { [recorderBox] dir, data in recorderBox.record(dir, data) }
-        client.eventHandler = { [weak self, aiHost] event in
-            let model = self
-            let ack = aiHost.handleClientEventSynchronously(event, expectMainActorAck: model != nil)
-            guard let model else { return }
-            Task { @MainActor in
-                model.handle(event)
-                aiHost.acknowledgeClientEventFromMainActor(ack)
-            }
-        }
         // radio 选址（root cause ②，2026-10-31 真机确认）：
         // - 普通自动 = 队号派生 10.T.E.1:80；manualRadioIP 可独立指定 Cudy 等第三方 radio，
         //   roboRIO manualIP 始终不参与（旧实现曾让 radio 灯亮来自 roboRIO:80）；
@@ -1443,6 +1436,11 @@ final class DSModel {
             case .lifecycleBoundary:
                 sessionEndContext = endContext ?? (.operatorDisable, "")
             }
+        }
+        if on && soundSource != .operatorAction {
+            // MainActor 在自动使能（Practice）前处于失能态：同步消费可能残留的 AI 停机闩锁，
+            // 仍保留在途安全事件门禁。
+            aiHost.updateContextFromMainActor(aiMirrorState)
         }
         enabled = on
         enabledSince = on ? Date() : nil
@@ -2623,7 +2621,7 @@ final class DSModel {
     }
 
     func refreshAIState() {
-        if aiHost.currentLevel != .off {
+        if aiHost.currentLevel != .off || aiHost.isAwaitingMainActorDisabled {
             let preState = aiHost.currentSnapshotEnabledAndMode
             if preState.mode != mode {
                 mode = preState.mode

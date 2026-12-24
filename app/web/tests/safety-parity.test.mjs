@@ -131,7 +131,7 @@ async function loadFrontendHarness() {
     export { idleStatus } from "./hooks";
     export { derive } from "./status";
     export { forceLanguage, t, hasCJK } from "./i18n";
-    export { referenceStatus } from "./reference";
+    export { referenceStatus, referenceAIFixture } from "./reference";
     export { SafetyBar } from "./shell/SafetyBar";
     export { StatusBar } from "./shell/StatusBar";
     export { PermissionsPage } from "./pages/PermissionsPage";
@@ -343,6 +343,45 @@ test("契约：PermissionsPage 移除过时的「暂无后台全局快捷键」�
   }
   const joySrc = readFileSync(path.join(WEB_SRC, "pages", "JoysticksPage.tsx"), "utf8");
   assert.ok(!joySrc.includes("F1"), "JoysticksPage 不得展示 Tauri 壳尚未接通的 F1 快捷键提示");
+});
+
+test("缺陷回归（#453）：最小窗口 760×480 下 StatusBar 样式在窄宽时将 AI 徽章折至次行且锁定电池单行不溢出，常规 1100×720 保持单行 74px 对齐", () => {
+  const conf = JSON.parse(readFileSync(path.join(APP_DIR, "src-tauri", "tauri.conf.json"), "utf8"));
+  const win = conf.app.windows[0];
+  assert.equal(win.minWidth, 760, "tauri.conf.json 最小宽度应为 760");
+  assert.equal(win.width, 1100, "tauri.conf.json 默认宽度应为 1100");
+
+  const css = readFileSync(path.join(WEB_SRC, "styles", "ui.css"), "utf8");
+  const statusBarRule = css.match(/\.status-bar\s*\{([^}]*)\}/);
+  assert.ok(statusBarRule, "ui.css 必须定义 .status-bar 样式");
+  assert.match(statusBarRule[1], /\bmin-height:\s*74px\b/, ".status-bar 应使用 min-height: 74px（宽屏保持 74px，窄屏可自然增高不裁切）");
+  assert.doesNotMatch(statusBarRule[1], /(?:^|[\s;])height:\s*74px\b/, ".status-bar 不得使用固定 height: 74px 导致双行溢出裁切");
+  assert.match(statusBarRule[1], /padding:\s*15px\s+18\.5px\s+15px\s+18px/, "常规宽度 .status-bar 必须保持 SwiftUI 像素对齐内边距");
+  assert.match(statusBarRule[1], /\bgap:\s*18px\b/, "常规宽度 .status-bar 必须保持 gap: 18px");
+
+  const batteryRule = css.match(/\.battery\s*\{([^}]*)\}/);
+  assert.ok(batteryRule, "ui.css 必须定义 .battery 样式");
+  assert.match(batteryRule[1], /\bflex:\s*none\b/, ".battery 必须 flex: none 防止被压缩挤出");
+  assert.match(batteryRule[1], /\bwhite-space:\s*nowrap\b/, ".battery 必须禁止换行");
+  assert.match(css, /\.battery-label\s*,\s*\.battery-value\s*\{[^}]*\bwhite-space:\s*nowrap\b/, ".battery-label 与 .battery-value 必须显式禁止换行");
+  assert.match(css, /\.status-items\s*\{[^}]*\bflex:\s*none\b/, ".status-items 必须 flex: none");
+  assert.match(css, /\.status-item\s*\{[^}]*\bwhite-space:\s*nowrap\b/, ".status-item 必须禁止换行");
+  assert.match(css, /\.status-label-text\s*\{[^}]*\bmin-width:\s*0\b[^}]*\boverflow:\s*hidden\b[^}]*\btext-overflow:\s*ellipsis\b/, ".status-label-text 必须具备防溢出省略保护");
+  assert.match(css, /\.status-ai-badge-label\s*\{[^}]*\bmin-width:\s*0\b[^}]*\boverflow:\s*hidden\b[^}]*\btext-overflow:\s*ellipsis\b/, ".status-ai-badge-label 必须具备防溢出省略保护");
+
+  const mediaMatch = css.match(/@media\s*\(\s*max-width:\s*(\d+)px\s*\)\s*\{([\s\S]*?\n)\}/);
+  assert.ok(mediaMatch, "ui.css 必须定义顶栏窄宽响应式 @media (max-width: ...px) 规则");
+  const breakpoint = Number(mediaMatch[1]);
+  assert.ok(
+    breakpoint >= 960 && breakpoint < win.width && breakpoint > win.minWidth,
+    `顶栏窄宽断点（${breakpoint}px）必须覆盖最小窗口 ${win.minWidth}px 及长英文徽章过渡宽度，且低于默认宽度 ${win.width}px 以保持常规像素对齐`,
+  );
+  const mediaBody = mediaMatch[2];
+  assert.match(mediaBody, /\.status-bar\s*\{[^}]*display:\s*grid\b/, "窄宽模式下 .status-bar 必须切为 grid 布局");
+  assert.match(mediaBody, /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto\s+auto\s+auto\b/, "窄宽模式下第一行必须由 robot-status 弹性占剩余宽、右侧状态项与电池按固有宽度对齐");
+  assert.match(mediaBody, /\.status-bar\s+\.robot-status\s*\{[^}]*min-width:\s*0\b/, "窄宽模式下 .robot-status 必须解除硬性 min-width 限制");
+  assert.match(mediaBody, /\.status-bar\s+\.status-ai-badge\s*\{[^}]*grid-column:\s*1\s*\/\s*-1\b[^}]*grid-row:\s*2\b/, "窄宽模式下 .status-ai-badge 必须独立折至第二行留在卡片内");
+  assert.match(mediaBody, /\.status-bar\s+\.battery\s*\{[^}]*grid-column:\s*4\b[^}]*grid-row:\s*1\b/, "窄宽模式下 .battery 必须稳居第一行第 4 列不被挤出");
 });
 
 test("契约：SafetyBar 的失能按钮不经 core.setControl 发送缓存模式/站位", () => {
@@ -864,6 +903,47 @@ if (HAS_NODE_MODULES) {
       const bar = render(mod.StatusBar, { status: st, derived, onNavigate: () => {} }, "en");
       assert.ok(bar.html.includes(expected), `StatusBar 渲染应包含 ${expected}`);
       assert.equal(mod.hasCJK(bar.html), false, `StatusBar (mode=${mode}) 英文模式泄漏中文：${bar.html.match(/[\u2e80-\u9fff\uff00-\uffef]+/g)}`);
+    }
+  });
+
+  test("缺陷回归（#453）：StatusBar 在无徽章与各类 AI 徽章状态下均输出完整防溢出语义结构且中英文无泄漏", async () => {
+    const { mod, render } = await harnessPromise;
+    const connected = mod.referenceStatus("connected");
+
+    // 1. 无 AI 徽章：不带 has-ai-badge，电池读数与防换行类齐全
+    for (const lang of ["zh", "en"]) {
+      mod.forceLanguage(lang);
+      const bar = render(mod.StatusBar, { status: connected, derived: mod.derive(connected), onNavigate: () => {} }, lang);
+      assert.ok(bar.html.includes('class="status-bar hairline"'), `${lang} 无 AI 徽章时不应附加 has-ai-badge`);
+      assert.ok(bar.html.includes('class="robot-status-title '), `${lang} 应渲染 .robot-status-title`);
+      assert.ok(bar.html.includes('class="status-label-text"'), `${lang} 应渲染 .status-label-text`);
+      assert.ok(bar.html.includes('class="battery-label '), `${lang} 应渲染 .battery-label`);
+      assert.ok(bar.html.includes("12.42 V"), `${lang} 应保留完整电池读数 12.42 V`);
+      if (lang === "en") {
+        assert.equal(mod.hasCJK(bar.html), false, "无 AI 徽章英文模式不得泄漏中文");
+      }
+    }
+
+    // 2. 带 AI 徽章：覆盖最长英文监听、控车、待审批与关闭状态
+    const aiCases = [
+      { aiState: "readOnly", statusState: "connected", enBadge: "AI Listening · Read-Only", zhBadge: "AI 监听中 · 只读", voltage: "12.42 V" },
+      { aiState: "controlling", statusState: "enabled", enBadge: "AI Controlling · 3.8s", zhBadge: "AI 控车中 · 3.8s", voltage: "12.31 V" },
+      { aiState: "approval", statusState: "connected", enBadge: "AI Approval · 1", zhBadge: "AI 待审批 · 1", voltage: "12.42 V" },
+      { aiState: "off", statusState: "connected", enBadge: "AI Off", zhBadge: "AI 已关闭", voltage: "12.42 V" },
+    ];
+    for (const item of aiCases) {
+      const st = mod.referenceStatus(item.statusState);
+      const aiHost = { ...mod.referenceAIFixture(item.aiState).hostFixture, loading: false, stale: false, loadError: null };
+      for (const [lang, expectedBadge] of [["en", item.enBadge], ["zh", item.zhBadge]]) {
+        mod.forceLanguage(lang);
+        const bar = render(mod.StatusBar, { status: st, derived: mod.derive(st), onNavigate: () => {}, ai: aiHost }, lang);
+        assert.ok(bar.html.includes('class="status-bar hairline has-ai-badge"'), `${item.aiState}/${lang} 应标记 has-ai-badge`);
+        assert.ok(bar.html.includes(`<span class="status-ai-badge-label">${expectedBadge}</span>`), `${item.aiState}/${lang} 应包含 ${expectedBadge}`);
+        assert.ok(bar.html.includes(item.voltage), `${item.aiState}/${lang} 应包含电池读数 ${item.voltage}`);
+        if (lang === "en") {
+          assert.equal(mod.hasCJK(bar.html), false, `${item.aiState} 英文模式不得泄漏中文`);
+        }
+      }
     }
   });
 }
