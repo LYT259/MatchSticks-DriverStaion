@@ -92,6 +92,101 @@ func appIconAppearanceTests(_ check: @MainActor (@autoclosure () -> Bool, String
           !FileManager.default.fileExists(atPath: otherBundleDirectory.path),
           "app-icon test bundles are removed")
 
+    // ===== C2. 缓存生命周期与上限（#419）：复用、nil 不缓存、并发同一实例、bundle 键数有硬上限 =====
+    final class ConcurrentLoads: @unchecked Sendable {
+        let lock = NSLock()
+        var images: [NSImage?] = []
+        func append(_ image: NSImage?) {
+            lock.lock()
+            images.append(image)
+            lock.unlock()
+        }
+    }
+
+    let cap = AppIconArtwork.maxCachedBundles
+    check(cap >= 1 && cap <= 64, "icon cache bundle cap is positive and bounded (actual \(cap))")
+
+    // 缺一个白名单文件的特殊 bundle：缺失文件两次返回 nil（不缓存占位或毒化），同 bundle 另一张照常加载并复用
+    let partialDirectory = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        .appendingPathComponent("MatchSticks-DriverStaion-appicon-partial-\(UUID().uuidString).bundle", isDirectory: true)
+    let partialResources = partialDirectory.appendingPathComponent("Contents/Resources", isDirectory: true)
+    try? FileManager.default.createDirectory(at: partialResources, withIntermediateDirectories: true)
+    try? FileManager.default.copyItem(at: iconDirectory.appendingPathComponent("app-icon-day.png"),
+                                      to: partialResources.appendingPathComponent("app-icon-day.png"))
+    defer { try? FileManager.default.removeItem(at: partialDirectory) }
+    if let partialBundle = Bundle(path: partialDirectory.path) {
+        let missing1 = AppIconArtwork.image(fileName: "app-icon-night", bundle: partialBundle)
+        let missing2 = AppIconArtwork.image(fileName: "app-icon-night", bundle: partialBundle)
+        check(missing1 == nil && missing2 == nil, "missing whitelisted file returns nil on repeated lookups (not cached)")
+        let day1 = AppIconArtwork.image(fileName: "app-icon-day", bundle: partialBundle)
+        let day2 = AppIconArtwork.image(fileName: "app-icon-day", bundle: partialBundle)
+        check(day1 != nil && day1 === day2, "missing sibling does not poison other cached entries in the same bundle")
+    } else {
+        check(false, "partial test bundle loads")
+    }
+
+    // 并发冷加载同一 bundle 的同一文件：所有调用方拿到非 nil 且完全相同的 NSImage 实例（锁保护 + 原子去重）
+    let (concurrentBundle, concurrentDirectory) = makeArtworkBundle()
+    defer { try? FileManager.default.removeItem(at: concurrentDirectory) }
+    if let concurrentBundle {
+        let group = DispatchGroup()
+        let results = ConcurrentLoads()
+        for _ in 0..<16 {
+            DispatchQueue.global(qos: .userInitiated).async(group: group) {
+                for _ in 0..<20 {
+                    results.append(AppIconArtwork.image(fileName: "app-icon-mono-day", bundle: concurrentBundle))
+                }
+            }
+        }
+        group.wait()
+        let distinctLoaded = Set(results.images.compactMap { $0.map { ObjectIdentifier($0) } }).count
+        check(results.images.count == 320 && results.images.allSatisfy { $0 != nil } && distinctLoaded == 1,
+              "concurrent cold-cache lookups return one shared non-nil NSImage instance (got \(results.images.count) results, \(distinctLoaded) distinct)")
+    } else {
+        check(false, "concurrency test bundle loads")
+    }
+
+    // bundle 键上限：连续装入 cap + 8 个互不相同的 bundle 后，最近 cap 个仍命中同一实例，
+    // 最早 8 个已被淘汰（重新读盘返回新实例）；全程目录保留在磁盘上，结束后统一清理。
+    let overflowCount = 8
+    let totalBundles = cap + overflowCount
+    var overflowBundles: [(bundle: Bundle?, directory: URL, first: NSImage?)] = []
+    for _ in 0..<totalBundles {
+        let (b, dir) = makeArtworkBundle()
+        let first = b.flatMap { AppIconArtwork.image(fileName: "app-icon-day", bundle: $0) }
+        overflowBundles.append((b, dir, first))
+    }
+    defer {
+        for item in overflowBundles { try? FileManager.default.removeItem(at: item.directory) }
+    }
+    var recentResident = 0
+    for i in overflowCount..<totalBundles {
+        if let b = overflowBundles[i].bundle,
+           AppIconArtwork.image(fileName: "app-icon-day", bundle: b) === overflowBundles[i].first,
+           overflowBundles[i].first != nil {
+            recentResident += 1
+        }
+    }
+    var evictedEarliest = 0
+    for i in 0..<overflowCount {
+        if let b = overflowBundles[i].bundle, let first = overflowBundles[i].first,
+           let reloaded = AppIconArtwork.image(fileName: "app-icon-day", bundle: b),
+           reloaded !== first {
+            evictedEarliest += 1
+        }
+    }
+    check(recentResident == cap,
+          "the most recent \(cap) bundles stay cached by identity after filling the cache (actual \(recentResident))")
+    check(evictedEarliest == overflowCount,
+          "the oldest \(overflowCount) bundles are evicted once the bundle cap is exceeded (actual evicted \(evictedEarliest))")
+
+    var allOverflowCleaned = true
+    for item in overflowBundles {
+        try? FileManager.default.removeItem(at: item.directory)
+        if FileManager.default.fileExists(atPath: item.directory.path) { allOverflowCleaned = false }
+    }
+    check(allOverflowCleaned, "overflow app-icon test bundles are all removed")
+
     // ===== D. AppIconCenter 解析矩阵：样式 × 外观 × 系统深浅 =====
     let stubArtwork = NSImage(size: NSSize(width: 4, height: 4))
     for style in IconStyle.allCases {
