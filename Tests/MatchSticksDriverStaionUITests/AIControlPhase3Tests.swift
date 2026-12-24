@@ -361,6 +361,7 @@ func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     aiIssue440And451WatchdogSyncTests(check)
     aiIssue348AuditExportTests(check)
     aiIssue403EnableDenialLocalizationTests(check)
+    aiIssue454ErrorBannerDismissLabelTests(check)
     aiIssue397IdleCountdownUITests(check)
     aiIssue469PolicyRelaxationMirrorTests(check)
     aiCLIInstallAndHealthTests(check)
@@ -3531,6 +3532,196 @@ func aiIssue397IdleCountdownLocalizationTests(_ check: @MainActor (@autoclosure 
           && !dgTexts.contains(where: { $0.contains(expectedIdleTitle) })
           && !dgTexts.contains(where: { $0 == "0.0 s" }),
           "#397 英文深色最小窗口已闲置降级：显示降级横幅与无活跃租约，不显示假倒计时或 0.0 s")
+}
+
+// MARK: #454 错误提示条关闭按钮独立文案键（英文 Dismiss，不占用 Off 档位键）
+
+@MainActor
+private func ai454CollectBannerButtons(
+    root: Any,
+    errorText: String
+) -> (texts: [String], bannerButton: String?, context: [String], allButtons: [String]) {
+    struct NodeSummary {
+        var nodeCount = 1
+        var texts: Set<String> = []
+        var buttons: [String] = []
+        var summaryLabel = ""
+    }
+    var collectedTexts = Set<String>()
+    var bestMatch: (size: Int, button: String?, context: [String])? = nil
+    var allButtonLabels: [String] = []
+
+    func firstNonEmpty(_ values: [Any?]) -> String {
+        for v in values {
+            if let s = v as? String, !s.isEmpty { return s }
+        }
+        return ""
+    }
+
+    func visit(_ node: Any, depth: Int, ancestors: Set<ObjectIdentifier>) -> NodeSummary {
+        guard depth < 30 else { return NodeSummary() }
+        let obj = node as AnyObject
+        let oid = ObjectIdentifier(obj)
+        if ancestors.contains(oid) { return NodeSummary() }
+        var nextAncestors = ancestors
+        nextAncestors.insert(oid)
+
+        let role = (ai397AXAttribute(obj, "accessibilityRole") as? String) ?? ""
+        let isButton = role == NSAccessibility.Role.button.rawValue
+        let ownText = firstNonEmpty([
+            ai397AXAttribute(obj, "accessibilityLabel"),
+            ai397AXAttribute(obj, "accessibilityTitle"),
+            ai397AXAttribute(obj, "accessibilityValue"),
+        ])
+
+        var summary = NodeSummary()
+        summary.summaryLabel = ownText.isEmpty ? role : ownText
+        if !ownText.isEmpty {
+            summary.texts.insert(ownText)
+            collectedTexts.insert(ownText)
+        }
+
+        let children = ai397AXAttribute(obj, "accessibilityChildren") as? [Any] ?? []
+        var childSummaries: [NodeSummary] = []
+        for child in children {
+            let cs = visit(child, depth: depth + 1, ancestors: nextAncestors)
+            childSummaries.append(cs)
+            summary.nodeCount += cs.nodeCount
+            summary.texts.formUnion(cs.texts)
+            summary.buttons.append(contentsOf: cs.buttons)
+        }
+
+        if isButton {
+            summary.buttons = ownText.isEmpty ? [] : [ownText]
+            allButtonLabels.append(ownText)
+        } else {
+            for idx in childSummaries.indices {
+                let cs = childSummaries[idx]
+                guard cs.buttons.isEmpty, cs.texts.contains(where: { $0.contains(errorText) }) else { continue }
+                var following: [String] = []
+                var foundButton: String? = nil
+                for nextIdx in childSummaries.indices where nextIdx > idx {
+                    let ns = childSummaries[nextIdx]
+                    if let firstBtn = ns.buttons.first, foundButton == nil {
+                        foundButton = firstBtn
+                    }
+                    if following.count < 4 {
+                        following.append(ns.summaryLabel)
+                    }
+                }
+                if bestMatch == nil || summary.nodeCount < bestMatch!.size {
+                    bestMatch = (summary.nodeCount, foundButton, [cs.summaryLabel] + following)
+                }
+                break
+            }
+        }
+        return summary
+    }
+
+    _ = visit(root, depth: 0, ancestors: [])
+    return (Array(collectedTexts).sorted(), bestMatch?.button, bestMatch?.context ?? [], allButtonLabels)
+}
+
+@MainActor
+private func ai454InspectErrorBanner(
+    model: DSModel,
+    language: LanguageMode,
+    scheme: ColorScheme,
+    errorText: String
+) -> (texts: [String], bannerButton: String?, context: [String], allButtons: [String]) {
+    let previous = LanguageManager.shared.mode
+    LanguageManager.shared.setMode(language)
+    defer { LanguageManager.shared.setMode(previous) }
+    NSApplication.shared.finishLaunching()
+    NSApplication.shared.setActivationPolicy(.accessory)
+    let axSelector = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+    if NSApp.responds(to: axSelector) {
+        _ = NSApp.perform(axSelector, with: NSNumber(value: true), with: "AXEnhancedUserInterface")
+    }
+    model.beatHeartbeatForAITest()
+    let view = AIControlView(model: model, openPermissions: {}, skipInitialAuditReload: true)
+        .environment(\.colorScheme, scheme)
+    let hosting = NSHostingView(rootView: view)
+    hosting.frame = NSRect(origin: .zero, size: CGSize(width: 1100, height: 900))
+    let window = NSWindow(contentRect: NSRect(origin: NSPoint(x: -20000, y: -20000), size: CGSize(width: 1100, height: 900)),
+                          styleMask: .borderless, backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+    model.beatHeartbeatForAITest()
+    window.contentView = hosting
+    model.beatHeartbeatForAITest()
+    window.layoutIfNeeded()
+    hosting.layoutSubtreeIfNeeded()
+    model.beatHeartbeatForAITest()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    model.beatHeartbeatForAITest()
+    hosting.layoutSubtreeIfNeeded()
+
+    let result = ai454CollectBannerButtons(root: hosting, errorText: errorText)
+
+    window.contentView = nil
+    window.close()
+    model.beatHeartbeatForAITest()
+    return result
+}
+
+@MainActor
+func aiIssue454ErrorBannerDismissLabelTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let dir = makeShortTempDir("msai-454-l10n") else { check(false, "#454 夹具目录创建失败"); return }
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let previousMode = LanguageManager.shared.mode
+    defer { LanguageManager.shared.setMode(previousMode) }
+
+    LanguageManager.shared.setMode(.english)
+    let englishTableLoaded = tr("AI 控制与权限") == "AI Control & Permissions"
+    check(ProcessInfo.processInfo.environment["DSCORE_RESOURCE_BUNDLE"] == nil || englishTableLoaded,
+          "#454: 指定 DSCORE_RESOURCE_BUNDLE 时必须加载真实英文表")
+    if englishTableLoaded {
+        check(tr("关闭") == "Off", "#454(英): AI 档位「关闭」译文保持 Off")
+        check(tr("关闭提示") == "Dismiss", "#454(英): 独立关闭键译为 Dismiss（实际：\(tr("关闭提示"))）")
+        check(tr("关闭提示") != tr("关闭"), "#454(英): 错误条关闭按钮译文与 Off 档位分离")
+    }
+    check(AIControlStrings.shortLevelName(.off) == "Off", "#454: shortLevelName(.off) 保持 Off")
+
+    let brokenTap = TestStopTap(enabled: false)
+    brokenTap.canEnable = false
+    let model = makeTestAIModel(dir: dir, tap: brokenTap)
+    model.aiLifecycleMonitorOverrideForTest = true
+    model.manualIP = "127.0.0.1"
+    model.commState = .connected(host: "127.0.0.1")
+    model.robotTrace.hasRobotCode = true
+    check(model.runAICLIAction(.health) && model.aiCLIHealth != nil && model.aiLastError == nil,
+          "#454: 预置 CLI 健康报告（实际 aiLastError=\(model.aiLastError ?? "nil")）")
+
+    let expectedEnButton = englishTableLoaded ? "Dismiss" : "关闭提示"
+    let cases: [(String, LanguageMode, ColorScheme, String)] = [
+        ("en-light", .english, .light, expectedEnButton),
+        ("en-dark", .english, .dark, expectedEnButton),
+        ("zh-light", .chinese, .light, "关闭提示"),
+    ]
+    for (tag, lang, scheme, expectedButton) in cases {
+        LanguageManager.shared.setMode(lang)
+        model.clearAILastError()
+        check(!model.applyAIPolicy(.preset(.simOnly)), "#454(\(tag)): 全局急停未就绪时切 Sim-Only 被拒绝并产生 aiLastError")
+        guard let err = model.aiLastError, !err.isEmpty else {
+            check(false, "#454(\(tag)): aiLastError 非空")
+            continue
+        }
+        let result = ai454InspectErrorBanner(model: model, language: lang, scheme: scheme, errorText: err)
+        check(model.aiLastError == err, "#454(\(tag)): SwiftUI 宿主 onAppear 后错误提示仍在（未被意外清除）")
+        check(result.texts.contains(where: { $0.contains(err) }), "#454(\(tag)): 错误提示正文在可访问性树中可见")
+        let diag = "context=\(result.context), bannerButton=\(result.bannerButton ?? "nil"), allButtons=\(result.allButtons)"
+        check(result.bannerButton != nil, "#454(\(tag)): 定位到错误正文之后的关闭按钮（\(diag)）")
+        if let btnLabel = result.bannerButton {
+            check(btnLabel == expectedButton, "#454(\(tag)): 错误条按钮文案应为 \(expectedButton)，实际 \(btnLabel)")
+            if lang == .english && englishTableLoaded {
+                check(btnLabel != "Off", "#454(\(tag)): 英文错误条按钮不得显示 Off")
+            }
+        }
+        model.clearAILastError()
+        check(model.aiLastError == nil, "#454(\(tag)): clearAILastError 清除 aiLastError")
+    }
 }
 
 // MARK: 9. CLI 安装、卸载、健康检查与 PATH 异常隔离（含 #276 降级语义）

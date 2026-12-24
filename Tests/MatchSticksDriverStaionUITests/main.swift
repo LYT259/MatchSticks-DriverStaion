@@ -131,6 +131,7 @@ struct UIStateTests {
             aiIssue348AuditExportTests(check)
             aiIssue403EnableDenialLocalizationTests(check)
             aiIssue397IdleCountdownLocalizationTests(check)
+            aiIssue454ErrorBannerDismissLabelTests(check)
             finish("AI l10n regression")
         }
 

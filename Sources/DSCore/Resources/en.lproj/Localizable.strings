@@ -153,6 +153,7 @@
 "自动识别" = "Auto Detect";
 "准备时间" = "Preparation Time";
 "关闭" = "Off";
+"关闭提示" = "Dismiss";
 "准备时间须为 0 秒或至少 %d 秒，才能完整播报" = "Preparation time must be 0s or at least %ds for the full announcement";
 "播放阶段提示音" = "Play Phase Sounds";
 "播放使能/失能音效" = "Play Enable/Disable Sounds";
