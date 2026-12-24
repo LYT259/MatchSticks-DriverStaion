@@ -440,6 +440,52 @@ else
     bad "test-core 临时运行日志有残留：$(ls -A "$core_dir/tmp" | tr '\n' ' ')"
 fi
 
+echo "== DSCoreTests：@testable import 必须在 #if DEBUG 下（Release 打包构建防回归，#484）=="
+# build-app.sh 的不带 --product universal release 构建会连带编 DSCoreTests，而 Release 下 DSCore 不带 -enable-testing；
+# 任何裸 @testable 都会让 build-app.sh 与 test-update.sh 编不过（f96f8a8 后 #437 的 4497c51 再次踩中）。
+cat > "$WORK/testable-debug-guard.py" <<'PY'
+import glob
+import os
+import sys
+
+root = sys.argv[1]
+violations = []
+scanned = 0
+for path in sorted(glob.glob(os.path.join(root, "*.swift"))):
+    with open(path, encoding="utf-8") as handle:
+        lines = handle.read().splitlines()
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped.startswith("@testable") or "import" not in stripped:
+            continue
+        scanned += 1
+        prev = lines[idx - 1].strip() if idx > 0 else ""
+        if prev != "#if DEBUG":
+            violations.append("%s:%d（上一行是 %r，不是 #if DEBUG）" % (os.path.basename(path), idx + 1, prev))
+if scanned == 0:
+    print("一个 @testable import 都没扫到，扫描规则失效", file=sys.stderr)
+    sys.exit(2)
+print("扫描了 %d 处 @testable import" % scanned)
+for item in violations:
+    print("未包 #if DEBUG：%s" % item)
+sys.exit(1 if violations else 0)
+PY
+guard_status=0
+python3 "$WORK/testable-debug-guard.py" Tests/DSCoreTests > "$WORK/testable-guard.out" 2>&1 || guard_status=$?
+if [ "$guard_status" -eq 0 ]; then
+    ok "DSCoreTests 全部 @testable import 均在 #if DEBUG 下（$(tail -n 1 "$WORK/testable-guard.out")）"
+else
+    bad "DSCoreTests 存在未包 #if DEBUG 的 @testable import（退出码 ${guard_status}）：$(tr '\n' ' ' < "$WORK/testable-guard.out")"
+fi
+# 阳性对照：已知坏样例必须被扫描器抓到，防空断言假绿
+mkdir -p "$WORK/testable-guard-sample"
+printf 'import Foundation\n@testable import DSCore\n' > "$WORK/testable-guard-sample/Bad.swift"
+if python3 "$WORK/testable-debug-guard.py" "$WORK/testable-guard-sample" >/dev/null 2>&1; then
+    bad "@testable 扫描器漏掉了已知裸用样例"
+else
+    ok "@testable 扫描器能抓到已知裸用样例"
+fi
+
 echo "== validate-all：固定 SHA、磁盘预检、缓存隔离、PATH 与自动发现 =="
 case_dir="$(make_fixture full)"
 if run_validation "$case_dir"; then
