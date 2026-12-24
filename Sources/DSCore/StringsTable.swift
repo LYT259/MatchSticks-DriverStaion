@@ -5,12 +5,20 @@ import Foundation
 // `en.lproj/Localizable.strings` 是 OpenStep 老式 plist 文本（"key" = "value";，支持 /* */ 与 // 注释、
 // \" \\ \n \r \t 与 \uXXXX 转义）。Apple 平台的 Bundle.localizedString 能读它，但 corelibs Foundation
 // 在 Linux/Windows 上对该格式的支持不可依赖，故统一自己解析。
-// 容错：坏条目（缺等号/无值/未闭合引号）跳过不入表，不影响其余条目；重复键取后者。
+// 容错：坏条目（缺等号/无值/未闭合引号）跳过不入表，不影响其余条目；parse 对重复键取后者，parsePairs 保留原始顺序供重复检查。
 
 public enum OpenStepStringsTable {
     public static func parse(_ text: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for pair in parsePairs(text) {
+            result[pair.key] = pair.value
+        }
+        return result
+    }
+
+    public static func parsePairs(_ text: String) -> [(key: String, value: String)] {
         var parser = Parser(text)
-        return parser.parseEntries()
+        return parser.parsePairs()
     }
 
     private struct Parser {
@@ -23,8 +31,8 @@ public enum OpenStepStringsTable {
 
         var end: Int { scalars.count }
 
-        mutating func parseEntries() -> [String: String] {
-            var result: [String: String] = [:]
+        mutating func parsePairs() -> [(key: String, value: String)] {
+            var result: [(key: String, value: String)] = []
             while true {
                 skipTrivia()
                 guard index < end else { break }
@@ -43,7 +51,7 @@ public enum OpenStepStringsTable {
                 }
                 skipTrivia()
                 if index < end, scalars[index] == ";" { index += 1 }
-                result[key] = value
+                result.append((key: key, value: value))
             }
             return result
         }

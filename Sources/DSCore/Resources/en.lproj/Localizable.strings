@@ -145,12 +145,9 @@
 "Transition Shift" = "Transition Shift";
 "每个 Alliance Shift" = "Each Alliance Shift";
 "Endgame" = "Endgame";
-   "自动阶段" = "Autonomous";
-"遥控阶段" = "Teleoperated";
 "阶段间等待" = "Delay Between Phases";
 "Auto → Teleop 过渡" = "Auto → Teleop Transition";
 "开始前等待" = "Start Delay";
-"自动识别" = "Auto Detect";
 "准备时间" = "Preparation Time";
 "关闭" = "Off";
 "关闭提示" = "Dismiss";
@@ -685,7 +682,6 @@
 "方向键 · POV %d" = "D-Pad · POV %d";
 "方向键" = "D-Pad";
 "后退" = "Back";
-"开始" = "Start";
 "视图" = "View";
 "菜单" = "Menu";
 "创建" = "Create";

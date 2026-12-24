@@ -100,6 +100,10 @@ func enTableTests() {
     check(tr("关闭") == "Off", "#454 AI Off 档位「关闭」英文保持 Off")
     check(tr("关闭提示") == "Dismiss", "#454 AI 错误提示条关闭按钮英文为 Dismiss")
     check(tr("关闭提示") != tr("关闭"), "#454 AI 错误提示条关闭按钮与 Off 档位译文分离")
+    check(tr("自动识别") == "Auto-Detect", "#463 「自动识别」英文统一为 Auto-Detect")
+    check(tr("自动阶段") == "Autonomous", "#463 「自动阶段」英文统一为 Autonomous")
+    check(tr("遥控阶段") == "Teleoperated", "#463 「遥控阶段」英文统一为 Teleoperated")
+    check(tr("开始") == "Start", "#463 「开始」英文统一为 Start")
     LanguageManager.shared.setMode(.chinese)
     check(SafetyGate.evaluateEnable(unavailable) == .deny(reason:
         "全局急停监听未就绪。请在「权限与帮助」开启输入监控并重新检测。"), "未就绪门禁提供中文授权说明")
@@ -176,6 +180,71 @@ func localizationSourceCoverageTests() {
         }
     }
     check(missing.isEmpty, "所有 tr 字面键均有英文翻译；缺失：\(missing)")
+}
+
+/// #463 直接解析原始 .strings 源码检查重复键（不经覆盖后的字典，任何重复键即失败）。
+func localizationNoDuplicateKeysTests() {
+    let synthetic = """
+    /* "注释键" = "a"; "注释键" = "b"; */
+    // "行注释键" = "c";
+    "dup" = "1";
+    "dup" = "2";
+    "\\u81ea\\u52a8" = "escaped";
+    "自动" = "plain";
+    """
+    let syntheticPairs = OpenStepStringsTable.parsePairs(synthetic)
+    check(!syntheticPairs.contains { $0.key == "注释键" || $0.key == "行注释键" },
+          "#463 自检：注释里的键不进入条目序列")
+    check(syntheticPairs.filter { $0.key == "dup" }.map(\.value) == ["1", "2"],
+          "#463 自检：parsePairs 按原文顺序保留重复键")
+    check(syntheticPairs.filter { $0.key == "自动" }.count == 2,
+          "#463 自检：转义键与字面键归一成同一键后能识别为重复")
+    let syntheticDict = OpenStepStringsTable.parse(synthetic)
+    check(syntheticDict["dup"] == "2" && syntheticDict.count == syntheticPairs.count - 2,
+          "#463 自检：parse 仍保持后项覆盖前项")
+
+    let root = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let skippedDirNames: Set<String> = ["node_modules", "dist", "DerivedData"]
+    var stringsFiles: [URL] = []
+    let fileManager = FileManager.default
+    if let enumerator = fileManager.enumerator(
+        at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles], errorHandler: nil
+    ) {
+        for case let url as URL in enumerator {
+            var isDir: ObjCBool = false
+            guard fileManager.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+            if isDir.boolValue {
+                if skippedDirNames.contains(url.lastPathComponent) {
+                    enumerator.skipDescendants()
+                }
+            } else if url.pathExtension == "strings" {
+                stringsFiles.append(url)
+            }
+        }
+    }
+    stringsFiles.sort { $0.path < $1.path }
+    check(!stringsFiles.isEmpty, "#463 防呆：至少扫描到一个 .strings 文件（路径解析失败时不允许空跑判绿）")
+    check(stringsFiles.contains { $0.path.hasSuffix("Sources/DSCore/Resources/en.lproj/Localizable.strings") },
+          "#463 防呆：扫描范围包含 Sources/DSCore/Resources/en.lproj/Localizable.strings")
+
+    for file in stringsFiles {
+        let rel = file.path.hasPrefix(root.path + "/") ? String(file.path.dropFirst(root.path.count + 1)) : file.path
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else {
+            check(false, "#463 \(rel) 必须可按 UTF-8 读取")
+            continue
+        }
+        var counts: [String: Int] = [:]
+        for pair in OpenStepStringsTable.parsePairs(text) {
+            counts[pair.key, default: 0] += 1
+        }
+        let duplicates = counts.filter { $0.value > 1 }
+            .map { "\($0.key)（\($0.value) 次）" }
+            .sorted()
+        check(duplicates.isEmpty, "\(rel) 存在重复键：\(duplicates.joined(separator: ", "))")
+    }
 }
 
 func webuiLanguageTests() {

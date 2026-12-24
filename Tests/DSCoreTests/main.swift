@@ -642,6 +642,7 @@ runTest("enTable", enTableTests)
 runTest("localizationRuntimeTable", localizationRuntimeTableTests)
 #endif
 runTest("localizationSourceCoverage", localizationSourceCoverageTests)
+runTest("localizationNoDuplicateKeys", localizationNoDuplicateKeysTests)
 runTest("webuiLanguage", webuiLanguageTests)
 runTest("testSettingsSuite", testSettingsSuiteTests)
 
