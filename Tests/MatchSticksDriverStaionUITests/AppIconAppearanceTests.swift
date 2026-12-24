@@ -214,21 +214,27 @@ func appIconAppearanceTests(_ check: @MainActor (@autoclosure () -> Bool, String
     check(missing.pushedFileNames.isEmpty && missingApplied == 0,
           "missing artwork is a quiet no-op instead of clearing the icon")
 
-    // ===== E. 跟随系统：真实系统外观驱动（分布式通知 + 全局 AppleInterfaceStyle）；固定模式免疫 =====
-    // 机制（2026-11-23 本机活体验证，公开 API）：系统深浅切换在 DistributedNotificationCenter
-    // 投递 AppleInterfaceThemeChangedNotification（真实切换逐条投递、不带方向信息）；
+    // ===== E. 跟随系统：系统外观驱动（注入进程内通知中心模拟系统翻转）与固定模式免疫 =====
+    // 机制（2026-11-23 本机活体验证，公开 API）：生产 AppIconCenter 默认订阅
+    // DistributedNotificationCenter 的 AppleInterfaceThemeChangedNotification（逐条投递、不带方向信息）；
     // 读值唯一免缓存路径是 persistentDomain(forName: "NSGlobalDomain") 的 AppleInterfaceStyle
-    // （进程内 CFPreferences 缓存不随外部变化刷新）。测试投递同名通知模拟系统翻转。
+    // （进程内 CFPreferences 缓存不随外部变化刷新）。
+    //
+    // 进程内隔离（#474）：测试不再向 DistributedNotificationCenter 投递同名广播——分布式广播跨进程可达，
+    // 两份并行 test-ui.sh 会互相把对方发出的模拟翻转当成系统切换投递给本进程的 AppIconCenter。
+    // 这里把被测 AppIconCenter 的 notificationCenter 注入为本用例专属的进程内 NotificationCenter，
+    // 同名通知只在当前进程内投递；生产默认通知中心仍在下方与 H 段核对为 DistributedNotificationCenter.default()。
     //
     // 等待策略：期望推送的场景用「到达即继续」的条件等待（负载下不再依赖固定 0.6s 假设）；
     // 期望不变的场景（停止观察 / 固定模式 / 界面外观静默）保留明确 quiet window——
     // 「没有再推」只能用静默期证明；重复注册场景在到达期望后再留防假绿静默窗，
     // 防同一投递的第二次推送稍后才到时立即断言而假绿。
+    let appearanceTestCenter = NotificationCenter()
     func postSystemAppearanceChanged() {
-        DistributedNotificationCenter.default().postNotificationName(
-            Notification.Name("AppleInterfaceThemeChangedNotification"), object: nil, deliverImmediately: true)
+        appearanceTestCenter.post(
+            name: Notification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
     }
-    /// 跑主 runloop 一段固定时间（分布式投递经 distnotd 往返，异步送达）。
+    /// 跑主 runloop 一段固定时间（注入中心的通知经主队列异步投递；静默窗同时验证无额外推送）。
     func runMainLoop(_ seconds: Double) {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
@@ -243,9 +249,38 @@ func appIconAppearanceTests(_ check: @MainActor (@autoclosure () -> Bool, String
         return center.pushedFileNames.count >= expected
     }
 
+    // 隔离通道契约（#474）：生产默认仍指向系统分布式中心；注入通道不受 NotificationCenter.default 干扰。
+    let defaultChannelCenter = AppIconCenter()
+    check(defaultChannelCenter.notificationCenter === DistributedNotificationCenter.default() &&
+          defaultChannelCenter.notificationCenter is DistributedNotificationCenter,
+          "production AppIconCenter defaults to DistributedNotificationCenter.default()")
+    check(!(appearanceTestCenter is DistributedNotificationCenter),
+          "test appearance notification channel is in-process only (#474)")
+
+    let channelBound = AppIconCenter()
+    var channelDark = false
+    channelBound.artworkLoader = { _ in stubArtwork }
+    channelBound.systemDarkProvider = { channelDark }
+    channelBound.applier = { _ in }
+    channelBound.notificationCenter = appearanceTestCenter
+    channelBound.update(style: .color, mode: .system)
+    channelBound.startObservingSystemAppearance()
+    NotificationCenter.default.post(
+        name: Notification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
+    runMainLoop(0.2)
+    check(channelBound.pushedFileNames == ["app-icon-day"],
+          "injected channel ignores appearance posts on NotificationCenter.default()")
+    channelDark = true
+    postSystemAppearanceChanged()
+    check(waitForPushCount(channelBound, 2) &&
+          channelBound.pushedFileNames == ["app-icon-day", "app-icon-night"],
+          "injected channel still delivers appearance changes posted on itself")
+    channelBound.stopObservingSystemAppearance()
+
     var systemDark = false
     let previousAppearance = NSApplication.shared.appearance
     let system = AppIconCenter()
+    system.notificationCenter = appearanceTestCenter
     system.artworkLoader = { _ in stubArtwork }
     system.systemDarkProvider = { systemDark }
     system.applier = { _ in }
@@ -281,6 +316,7 @@ func appIconAppearanceTests(_ check: @MainActor (@autoclosure () -> Bool, String
 
     // 改界面外观本身不得被误当系统切换（界面主题固定深色，系统仍浅色 → 图标保持日间）
     let interfacePinned = AppIconCenter()
+    interfacePinned.notificationCenter = appearanceTestCenter
     var pinnedSystemDark = false
     interfacePinned.artworkLoader = { _ in stubArtwork }
     interfacePinned.systemDarkProvider = { pinnedSystemDark }
@@ -303,6 +339,7 @@ func appIconAppearanceTests(_ check: @MainActor (@autoclosure () -> Bool, String
 
     // 固定模式对系统切换免疫（「不应再推」用明确 quiet window 证明）
     let fixedLight = AppIconCenter()
+    fixedLight.notificationCenter = appearanceTestCenter
     fixedLight.artworkLoader = { _ in stubArtwork }
     fixedLight.systemDarkProvider = { systemDark }
     fixedLight.applier = { _ in }
@@ -318,6 +355,7 @@ func appIconAppearanceTests(_ check: @MainActor (@autoclosure () -> Bool, String
     fixedLight.stopObservingSystemAppearance()
 
     let fixedDark = AppIconCenter()
+    fixedDark.notificationCenter = appearanceTestCenter
     fixedDark.artworkLoader = { _ in stubArtwork }
     fixedDark.systemDarkProvider = { systemDark }
     fixedDark.applier = { _ in }
@@ -457,10 +495,14 @@ func appIconAppearanceTests(_ check: @MainActor (@autoclosure () -> Bool, String
         "Sources/MatchSticksDriverStaion/Views/AppIconAppearanceCards.swift"), encoding: .utf8)) ?? ""
     let modelSource = (try? String(contentsOf: repositoryRoot.appendingPathComponent(
         "Sources/MatchSticksDriverStaion/DSModel.swift"), encoding: .utf8)) ?? ""
+    let iconSource = (try? String(contentsOf: repositoryRoot.appendingPathComponent(
+        "Sources/MatchSticksDriverStaion/AppIconAppearance.swift"), encoding: .utf8)) ?? ""
     let englishTable = (try? String(contentsOf: repositoryRoot.appendingPathComponent(
         "Sources/DSCore/Resources/en.lproj/Localizable.strings"), encoding: .utf8)) ?? ""
-    check(!settingsSource.isEmpty && !cardsSource.isEmpty && !modelSource.isEmpty && !englishTable.isEmpty,
+    check(!settingsSource.isEmpty && !cardsSource.isEmpty && !modelSource.isEmpty && !iconSource.isEmpty && !englishTable.isEmpty,
           "app-icon placement test loads its source fixtures")
+    check(iconSource.contains("var notificationCenter: NotificationCenter = DistributedNotificationCenter.default()"),
+          "production AppIconCenter source keeps DistributedNotificationCenter.default() as its default channel (#474)")
     if let generalStart = settingsSource.range(of: "private var generalPanel")?.lowerBound,
        let generalEnd = settingsSource.range(of: "private var dashboardPanel")?.lowerBound {
         let general = String(settingsSource[generalStart..<generalEnd])
