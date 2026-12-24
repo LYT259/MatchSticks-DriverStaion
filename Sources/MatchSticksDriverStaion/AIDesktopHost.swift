@@ -99,9 +99,12 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     deinit {
         lock.lock()
         let activeServer = server
+        let activeAudit = auditLogInstance
         server = nil
+        auditLogInstance = nil
         lock.unlock()
         activeServer?.interrupt()
+        activeAudit?.close()
     }
 
     // MARK: - 轻量只读查询（供 DSModel / ShortcutManager 即时读取）
@@ -519,6 +522,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             ai.invalidateControl(reason, pause: !cutOff)
         }
         let closing: AIDesktopServer? = cutOff ? closeServerLocked() : nil
+        let logToRelease: AIAuditLog? = cutOff ? auditLogInstance : nil
         if forceDisableFlush || wasEngaged || wasEnabled {
             pendingDisable = pendingDisable ?? reason
         }
@@ -526,6 +530,10 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         lock.unlock()
         flushDisable(disable)
         closing?.interrupt()
+        if cutOff {
+            auditEventQueue.sync {}
+            releaseAuditLog(logToRelease)
+        }
         scheduleStateChange()
     }
 
@@ -550,6 +558,14 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             return (ai.snapshot(aiContextLocked(), listening: server?.listening == true), auditLogInstance, server)
         }
         closing?.interrupt()
+        if proposed.level == .off {
+            auditEventQueue.sync {}
+        }
+        defer {
+            if proposed.level == .off {
+                releaseAuditLog(log)
+            }
+        }
         try appendDesktopAudit(log: log, server: activeServer, action: "desktop.policy_update", parameters: proposed.json)
         scheduleStateChange()
         return AIControlSnapshot.decode(json)
@@ -611,10 +627,9 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             return (ai.snapshot(aiContextLocked(), listening: false), auditLogInstance, server)
         }
         closing?.interrupt()
+        auditEventQueue.sync {}
         defer {
-            withAIControl {
-                if let log, auditLogInstance === log { auditLogInstance = nil }
-            }
+            releaseAuditLog(log)
         }
         try appendDesktopAudit(log: log, server: activeServer, action: "desktop.cutoff", parameters: [:])
         scheduleStateChange()
@@ -716,12 +731,14 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     }
 
     func aiFailed(_ server: AIDesktopServer) {
-        let closing = withAIControl { () -> AIDesktopServer? in
-            guard self.server === server else { return nil }
+        let (closing, failedLog) = withAIControl { () -> (AIDesktopServer?, AIAuditLog?) in
+            guard self.server === server else { return (nil, nil) }
             stopForSafetyLocked(reason: "audit_failed")
-            return closeServerLocked()
+            let log = (auditLogInstance === server.audit) ? auditLogInstance : nil
+            return (closeServerLocked(), log)
         }
         closing?.interrupt()
+        releaseAuditLog(failedLog)
         scheduleStateChange()
     }
 
@@ -890,6 +907,25 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         let opened = try configuration.audit(create: create)
         withAIControl { auditLogInstance = opened }
         return opened
+    }
+
+    /// 显式关闭并解除本宿主持有的审计日志写所有权。
+    /// 即使旧 `AIDesktopServer` 的 `acceptLoop`/`serve` 线程仍在收尾，调用 `log.close()` 后
+    /// 操作系统排他文件锁也会同步释放，避免同目录重开监听或后继宿主偶发落入只读失败（#431）。
+    private func releaseAuditLog(_ log: AIAuditLog?) {
+        guard let log else { return }
+        auditOpenLock.lock()
+        let shouldClose = withAIControl { () -> Bool in
+            if auditLogInstance === log {
+                auditLogInstance = nil
+                return true
+            }
+            return false
+        }
+        if shouldClose {
+            log.close()
+        }
+        auditOpenLock.unlock()
     }
 
     private func appendDesktopAudit(log: AIAuditLog?, server activeServer: AIDesktopServer?,
