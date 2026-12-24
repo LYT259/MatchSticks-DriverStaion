@@ -41,15 +41,18 @@ public final class CloseOnce: @unchecked Sendable {
     /// 第 3 步：close 已经执行完，编号已经回到系统手里
     private var released = false
     /// stop() 等进行中调用返回的上限；超过就交给最后一个返回的调用去 close。
-    /// close 被认领之后等它执行完，另给同样的上限
-    private static let drainTimeout: TimeInterval = 0.5
+    /// close 被认领之后等它执行完，另给同样的上限。默认 0.5 秒（#288）；测试可注入更大上限隔开调度抖动，默认不变
+    private static let defaultDrainTimeout: TimeInterval = 0.5
+    private let drainTimeout: TimeInterval
 
     public init(_ fd: Int32,
                 interrupt: @escaping (Int32) -> Void = SocketCompat.shutdownReadWrite,
-                release: @escaping (Int32) -> Void = SocketCompat.closeSocket) {
+                release: @escaping (Int32) -> Void = SocketCompat.closeSocket,
+                drainTimeout: TimeInterval = 0.5) {
         self.fd = fd
         self.interrupt = interrupt
         self.release = release
+        self.drainTimeout = drainTimeout.isFinite && drainTimeout > 0 ? drainTimeout : Self.defaultDrainTimeout
     }
 
     @discardableResult
@@ -102,11 +105,11 @@ public final class CloseOnce: @unchecked Sendable {
             interrupt(fd)
         }
         if drain {
-            var deadline = Date().addingTimeInterval(Self.drainTimeout)
+            var deadline = Date().addingTimeInterval(drainTimeout)
             // 等进行中的调用返回；最后一个返回的会认领 close、去执行
             while inFlight > 0 && !released && Date() < deadline { _ = condition.wait(until: deadline) }
             // close 已被认领、正在别的线程上执行：等到它返回。这只是一次系统调用的时间，另给同样的上限
-            deadline = Date().addingTimeInterval(Self.drainTimeout)
+            deadline = Date().addingTimeInterval(drainTimeout)
             while closeClaimed && !released && Date() < deadline { _ = condition.wait(until: deadline) }
         }
         let claim = inFlight == 0 && !closeClaimed

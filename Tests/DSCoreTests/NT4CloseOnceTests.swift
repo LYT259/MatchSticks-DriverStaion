@@ -896,6 +896,11 @@ private final class NT4CloseOnceProbe: @unchecked Sendable {
     private var holds = false
     let closeEntered = DispatchSemaphore(value: 0)
     let closeMayFinish = DispatchSemaphore(value: 0)
+    private let closeHoldTimeout: TimeInterval
+
+    init(closeHoldTimeout: TimeInterval = 10) {
+        self.closeHoldTimeout = closeHoldTimeout
+    }
 
     var shutdowns: Int { lock.lock(); defer { lock.unlock() }; return shutdownCount }
     var closes: Int { lock.lock(); defer { lock.unlock() }; return closeCount }
@@ -911,17 +916,18 @@ private final class NT4CloseOnceProbe: @unchecked Sendable {
         lock.unlock()
         if hold {
             closeEntered.signal()
-            _ = closeMayFinish.wait(timeout: .now() + .seconds(10))
+            _ = closeMayFinish.wait(timeout: .now() + .milliseconds(Int(closeHoldTimeout * 1_000)))
         }
     }
 }
 
 /// 让一次 withSocket 停在描述符上：线程进了 body 先报到，等放行才返回
-private func nt4ParkCall(on handle: CloseOnce, entered: DispatchSemaphore, gate: DispatchSemaphore) -> Thread {
+private func nt4ParkCall(on handle: CloseOnce, entered: DispatchSemaphore, gate: DispatchSemaphore,
+                         timeout: TimeInterval = 10) -> Thread {
     let thread = Thread {
         _ = handle.withSocket { _ in
             entered.signal()
-            _ = gate.wait(timeout: .now() + .seconds(10))
+            _ = gate.wait(timeout: .now() + .milliseconds(Int(timeout * 1_000)))
             return 0
         }
     }
@@ -1064,12 +1070,14 @@ func nt4CloseOnceReleaseTests() {
     do {
         let fd = SocketCompat.tcpSocket()
         defer { SocketCompat.closeSocket(fd) }
-        let probe = NT4CloseOnceProbe()
-        let handle = CloseOnce(fd, interrupt: probe.interrupt, release: probe.release)
+        // 本步注入远大于调度抖动的排空上限与信号量等待上限（CloseOnce 产品默认仍是 0.5 秒，第 4 步继续测默认上限本身），
+        // 钉住的是「调用没回 / close 没执行完时等待方不回来」，不再赌 0.5 秒内一定调度得上
+        let probe = NT4CloseOnceProbe(closeHoldTimeout: 60)
+        let handle = CloseOnce(fd, interrupt: probe.interrupt, release: probe.release, drainTimeout: 30)
         let callers = 6
         let entered = DispatchSemaphore(value: 0)
         let gates = (0..<callers).map { _ in DispatchSemaphore(value: 0) }
-        let parked = gates.map { nt4ParkCall(on: handle, entered: entered, gate: $0) }
+        let parked = gates.map { nt4ParkCall(on: handle, entered: entered, gate: $0, timeout: 60) }
         defer {
             gates.forEach { $0.signal() }
             probe.closeMayFinish.signal()
@@ -1080,6 +1088,8 @@ func nt4CloseOnceReleaseTests() {
         check(allParked, "CloseOnce：6 个调用都停在描述符上")
         let outcomes = (0..<5).map { _ in NT4CloseOnceFlag() }
         let stoppers = outcomes.map { nt4RetireAsync(handle, returned: $0) { $0.shutdownAndClose() } }
+        // 先等 shutdown 确实发出（至少一个带等待的关闭已进门），再看停着的调用面前一个都不回来
+        _ = nt4RestartWait(5) { probe.shutdowns == 1 }
         Thread.sleep(forTimeInterval: 0.05)
         check(outcomes.allSatisfy { !$0.isRaised } && probe.closes == 0 && probe.shutdowns == 1,
               "CloseOnce：调用还停着的时候，5 个带等待的关闭一个都不回来，shutdown 只做一次（\(probe.shutdowns) 次）")
@@ -1088,7 +1098,7 @@ func nt4CloseOnceReleaseTests() {
             gate.signal()
             Thread.sleep(forTimeInterval: 0.005)
         }
-        check(probe.closeEntered.wait(timeout: .now() + .seconds(5)) == .success, "CloseOnce：最后一个返回的调用去执行 close")
+        check(probe.closeEntered.wait(timeout: .now() + .seconds(30)) == .success, "CloseOnce：最后一个返回的调用去执行 close")
         Thread.sleep(forTimeInterval: 0.05)
         check(outcomes.allSatisfy { !$0.isRaised }, "CloseOnce：close 正在执行时，5 个带等待的关闭都还在等")
         probe.closeMayFinish.signal()
