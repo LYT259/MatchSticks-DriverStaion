@@ -1,5 +1,9 @@
 import Foundation
+#if DEBUG
+@testable import DSCore
+#else
 import DSCore
+#endif
 
 // MARK: - #427：run.step 已使能且租约是它自己的，持有者不带原因 disable 按「无错误码收尾」记
 //
@@ -11,6 +15,7 @@ import DSCore
 
 func runAIIssue427Tests() {
     runTest("aiIssue427RunStepSelfDisable", aiIssue427RunStepSelfDisableTests)
+    runTest("aiIssue495OwnerWrapUpWindow", aiIssue495OwnerWrapUpWindowTests)
 }
 
 private struct AI427Record: Equatable {
@@ -307,5 +312,168 @@ func aiIssue427RunStepSelfDisableTests() {
               && after["lease"] == .null && !robot.isEnabledNow && !host.plane.isRobotEnabled
               && after["control"]["runStepActive"].boolValue == false,
               "#370 prior lease: no enable packets after stop barrier or past original settle window (packets \(atBarrier) -> \(robot.enabledPacketCount))")
+    }
+}
+
+// MARK: - #495：ownerWrapUp 收尾窗口内二次 disable 幂等、终帧不改写、尾拍不写虚拟输入
+
+private func ai495FreshRobot(_ host: AIHeadlessHost, _ label: String) -> AISimRobot? {
+    _ = try? host.handleControl("sim.stop", params: [:], session: "operator")
+    do {
+        let reply = try host.handleControl("sim.start", params: ["simulator": "embedded"], session: "operator")
+        guard reply["connected"].boolValue == true, let robot = host.plane.embeddedSimulator,
+              ai427Wait({
+                  let status = host.statusSnapshot()["robot"]
+                  return robot.packetsSeen >= 2 && status["connected"].boolValue == true
+                      && status["robotCode"].boolValue == true && robot.enabledPacketCount == 0
+              }) else {
+            check(false, "#495: \(label) gets a fresh connected loopback target (\(reply))")
+            return nil
+        }
+        return robot
+    } catch {
+        check(false, "#495: \(label) starts a simulator (\(error))")
+        return nil
+    }
+}
+
+private func ai495Armed(_ host: AIHeadlessHost, _ robot: AISimRobot) -> Bool {
+    ai427Wait {
+        let status = host.statusSnapshot()
+        return robot.isEnabledNow && robot.enabledPacketCount >= 1
+            && status["control"]["enabled"].boolValue == true
+            && status["lease"] != .null
+    }
+}
+
+func aiIssue495OwnerWrapUpWindowTests() {
+    let owner = "owner-495"
+    let other = "other-495"
+    let expectedAudit = AI427Record(session: owner, reason: "disabled_by_owner", code: nil)
+
+    #if DEBUG
+    // A. 确定性保持窗口（不起引擎线程，测试自己决定何时 finishRunStep）：
+    // 分别验证尾拍输入拒绝、同会话/他会话二次 disable、endControlOnQueue 直达路径都不改写已收尾状态。
+    func heldWindowCase(_ label: String, secondSession: String) {
+        guard let rig = try? AIPhase2Rig(label: "issue-495-\(label)") else {
+            check(false, "#495 held \(label): rig is built")
+            return
+        }
+        let host = rig.host
+        defer {
+            _ = try? host.handleControl("sim.stop", params: [:], session: "operator")
+            host.audit?.close()
+            rig.cleanup()
+        }
+        guard ai495FreshRobot(host, label) != nil else { return }
+        let plane = host.plane
+        do {
+            let generation = try plane.reserveRunStep(session: owner)
+            _ = try plane.armForRunStep(session: owner, generation: generation, mode: .teleop, duration: 6)
+            try plane.applyRunStepInput(AIControlInput(slot: 0, axes: [0.5]), session: owner, generation: generation)
+            check(plane.appliedAxis(slot: 0) != nil, "#495 held \(label): trial input is applied before disable")
+            let marker = ai427LastSequence(host.audit)
+            let first = ai427Disable(host, owner)
+            check(first["disabled"].boolValue == true && first["lastEnd"]["code"] == .null
+                  && first["lastEnd"]["reason"].stringValue == "disabled_by_owner"
+                  && plane.runStepOwnerWrapUp(session: owner, generation: generation) == "disabled_by_owner"
+                  && plane.runStepCancellation(session: owner, generation: generation) == nil,
+                  "#495 held \(label): first disable enters ownerWrapUp (\(first), wrapUp \(String(describing: plane.runStepOwnerWrapUp(session: owner, generation: generation))))")
+
+            // 尾拍输入：失能收尾后必须拒绝，且 arbitrator 保持中性
+            do {
+                try plane.applyRunStepInput(AIControlInput(slot: 0, axes: [0.9]), session: owner, generation: generation)
+                check(false, "#495 held \(label): tail applyRunStepInput must be refused after owner disable")
+            } catch {
+                check(true, "#495 held \(label): tail applyRunStepInput throws")
+            }
+            check(plane.appliedAxis(slot: 0) == nil
+                  && plane.statusJSON["control"]["virtualInput"]["neutral"].boolValue == true,
+                  "#495 held \(label): arbitrator stays neutral after tail write attempt")
+
+            // 窗口内立即二次 disable（同会话或他会话）：幂等返回 disabled=false，不改写 lastEnd 与取消原因
+            let second = ai427Disable(host, secondSession)
+            check(second["disabled"].boolValue == false && second["lastEnd"] == first["lastEnd"]
+                  && plane.statusJSON["lastEnd"] == first["lastEnd"]
+                  && plane.runStepCancellation(session: owner, generation: generation) == nil,
+                  "#495 held \(label): immediate second disable is idempotent and keeps lastEnd (\(second["disabled"]), \(second["lastEnd"]))")
+
+            // endControlOnQueue 直达路径（halt 绕过 disable 的 active 预判）：同样不得二次收尾
+            plane.halt(reason: "late_halt_in_wrapup_window")
+            check(plane.statusJSON["lastEnd"] == first["lastEnd"]
+                  && plane.runStepCancellation(session: owner, generation: generation) == nil
+                  && plane.runStepOwnerWrapUp(session: owner, generation: generation) == "disabled_by_owner",
+                  "#495 held \(label): endControlOnQueue does not re-end a wrapping-up owner (\(plane.statusJSON["lastEnd"]))")
+
+            let records = ai427DisableRecords(host.audit, after: marker)
+            check(records == [expectedAudit],
+                  "#495 held \(label): exactly one code-free disable audit record, got \(ai427Label(records))")
+
+            let cancellation = plane.finishRunStep(session: owner, generation: generation, code: nil, reason: "duration_elapsed")
+            check(cancellation == nil && plane.statusJSON["lastEnd"] == first["lastEnd"]
+                  && plane.statusJSON["control"]["runStepActive"].boolValue == false,
+                  "#495 held \(label): finishRunStep completes cleanly after wrap-up window")
+        } catch {
+            check(false, "#495 held \(label): unexpected setup error \(error)")
+        }
+    }
+
+    heldWindowCase("held-same", secondSession: owner)
+    heldWindowCase("held-cross", secondSession: other)
+    #endif
+
+    // B. 公开接口真实引擎流（Debug / Release 同跑）：无原因 disable 后不等终帧立即二次 disable。
+    // 二次调用紧跟首次返回（微秒级），命中引擎下一拍 finishRunStep 之前的 ~20ms 窗口。
+    for round in 0..<3 {
+        for secondSession in [owner, other] {
+            let label = "stream-r\(round)-\(secondSession == owner ? "same" : "cross")"
+            guard let rig = try? AIPhase2Rig(label: "issue-495-\(label)") else {
+                check(false, "#495 stream \(label): rig is built")
+                continue
+            }
+            let host = rig.host
+            defer {
+                _ = try? host.handleControl("sim.stop", params: [:], session: "operator")
+                host.audit?.close()
+                rig.cleanup()
+            }
+            guard let robot = ai495FreshRobot(host, label) else { continue }
+            var params = ai427Request(settleTicks: 0, duration: 6).objectValue ?? [:]
+            params["input"] = ["slot": .int(0), "axes": [.double(0.4)]]
+            guard let stream = try? host.startControlStream("run.step", params: .object(params), session: owner) else {
+                check(false, "#495 stream \(label): run.step starts")
+                continue
+            }
+            defer { stream.abort() }
+            let ready = ai495Armed(host, robot)
+                && ai427Wait { host.statusSnapshot()["control"]["virtualInput"]["neutral"].boolValue == false }
+            guard ready else {
+                check(false, "#495 stream \(label): run.step armed with input before disable")
+                continue
+            }
+            let marker = ai427LastSequence(host.audit)
+            let first = ai427Disable(host, owner)
+            let second = ai427Disable(host, secondSession)
+            let final = ai427Final(stream, timeout: 3)
+            Thread.sleep(forTimeInterval: 0.05)
+            let after = host.statusSnapshot()
+            let records = ai427DisableRecords(host.audit, after: marker)
+
+            check(first["disabled"].boolValue == true && first["lastEnd"]["code"] == .null
+                  && first["lastEnd"]["reason"].stringValue == "disabled_by_owner"
+                  && second["disabled"].boolValue == false && second["lastEnd"] == first["lastEnd"]
+                  && after["lastEnd"] == first["lastEnd"],
+                  "#495 stream \(label): immediate second disable is idempotent (\(first["lastEnd"]), second \(second["disabled"]) \(second["lastEnd"]))")
+            check(final?.final == true && final?.failure == nil
+                  && final?.result["status"].stringValue == "completed"
+                  && final?.result["code"] == .null
+                  && final?.result["reason"].stringValue == "disabled_by_owner",
+                  "#495 stream \(label): final frame stays completed disabled_by_owner (\(String(describing: final?.result["status"])) / \(String(describing: final?.result["code"])) / \(String(describing: final?.result["reason"])), failure \(String(describing: final?.failure)))")
+            check(records == [expectedAudit],
+                  "#495 stream \(label): one disable audit without error code, got \(ai427Label(records))")
+            check(ai427Wait { !robot.isEnabledNow && !host.plane.isRobotEnabled }
+                  && after["lease"] == .null && after["control"]["enabled"].boolValue == false,
+                  "#495 stream \(label): robot and lease stay disabled and released")
+        }
     }
 }

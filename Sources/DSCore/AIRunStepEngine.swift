@@ -586,7 +586,13 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
                 return finish(denial)
             }
             if let input = request.input {
-                do { try plane.applyRunStepInput(input, session: session, generation: generation ?? 0) } catch let denial as AIDenial { return finish(denial) } catch {
+                do { try plane.applyRunStepInput(input, session: session, generation: generation ?? 0) } catch let denial as AIDenial {
+                    // 存活检查之后插进持有者正常收尾：尾拍被拒，终帧仍按无错误码收尾（#495）
+                    if let wrapUp = plane.runStepOwnerWrapUp(session: session, generation: generation ?? 0) {
+                        return finish(nil, endReason: wrapUp)
+                    }
+                    return finish(denial)
+                } catch {
                     return finish(AIDenial(code: .internalError, reason: "internal_error"))
                 }
             }
