@@ -275,6 +275,12 @@ public final class CoreBridge: @unchecked Sendable {
         lock.lock(); roomCommandObserverForTest = observer; lock.unlock()
     }
 
+    /// 测试钩子：观测 `discovery_start` 底层搜索 `start()` 完成与桥接状态提交的窗口（#435）。
+    /// 钩子在命令线程同步执行且 `operationLock` 仍被持有，钩子内不得调用同一桥的房间命令（可读 `pollJSON`）。
+    public func setDiscoverySearchStartHookForTest(_ hook: (() -> Void)?) {
+        room.setAfterDiscoverySearchStartForTest(hook)
+    }
+
     /// 测试钩子：立起操作员的 Ready 同意（尚未被房主确认），等价于「本机对照着还是大厅的快照发出了 Ready」。
     /// 用来复现开赛之后才到房主的那条 Ready。它不经过安全门，也不让任何东西使能——使能仍然只发生在起跑与 Teleop 那两处。
     public func raiseRoomConsentForTest() {
