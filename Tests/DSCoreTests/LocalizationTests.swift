@@ -217,7 +217,8 @@ func localizationNoDuplicateKeysTests() {
             var isDir: ObjCBool = false
             guard fileManager.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
             if isDir.boolValue {
-                if skippedDirNames.contains(url.lastPathComponent) {
+                // Windows 的 .skipsHiddenFiles 只看 FILE_ATTRIBUTE_HIDDEN，点号目录 .build/.git 不带该属性（#510）
+                if skippedDirNames.contains(url.lastPathComponent) || url.lastPathComponent.hasPrefix(".") {
                     enumerator.skipDescendants()
                 }
             } else if url.pathExtension == "strings" {
@@ -226,6 +227,10 @@ func localizationNoDuplicateKeysTests() {
         }
     }
     stringsFiles.sort { $0.path < $1.path }
+    check(stringsFiles.allSatisfy { url in
+        let rel = url.path.hasPrefix(root.path + "/") ? String(url.path.dropFirst(root.path.count + 1)) : url.path
+        return !rel.split(separator: "/").contains { $0.hasPrefix(".") }
+    }, "#510 .strings 扫描不进入 .build / .git 等点号目录")
     check(!stringsFiles.isEmpty, "#463 防呆：至少扫描到一个 .strings 文件（路径解析失败时不允许空跑判绿）")
     check(stringsFiles.contains { $0.path.hasSuffix("Sources/DSCore/Resources/en.lproj/Localizable.strings") },
           "#463 防呆：扫描范围包含 Sources/DSCore/Resources/en.lproj/Localizable.strings")
