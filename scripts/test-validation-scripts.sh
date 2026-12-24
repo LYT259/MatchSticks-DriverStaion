@@ -1098,6 +1098,61 @@ for needle in 'communication lost (> 1250ms silence)' '2100ms' '100' 'linkLostWh
     esac
 done
 
+echo "== #484 DSCoreTests 的 @testable import DSCore 必须有 #if DEBUG 守卫 =="
+cat > "$WORK/testable-guard.py" <<'PY_GUARD'
+import glob
+import os
+import sys
+
+root = sys.argv[1]
+bad = []
+files = sorted(glob.glob(os.path.join(root, "*.swift")))
+for path in files:
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("@testable import DSCore") and not stripped.startswith("//"):
+            j = i - 1
+            while j >= 0 and not lines[j].strip():
+                j -= 1
+            prev = lines[j].strip() if j >= 0 else ""
+            if prev != "#if DEBUG":
+                bad.append(f"{os.path.basename(path)}:{i + 1} 前一条非空行是 {prev!r}，应为 #if DEBUG")
+if bad:
+    print("\n".join(bad))
+    sys.exit(1)
+print(f"ok: {len(files)} files")
+PY_GUARD
+if ! command -v python3 >/dev/null 2>&1; then
+    bad "#484 @testable 守卫检查需要 python3"
+else
+    guard_bad_dir="$WORK/testable-bad-fixture"
+    guard_ok_dir="$WORK/testable-ok-fixture"
+    mkdir -p "$guard_bad_dir" "$guard_ok_dir"
+    printf 'import Foundation\n@testable import DSCore\n' > "$guard_bad_dir/Bad.swift"
+    printf '#if DEBUG\n@testable import DSCore\n#else\nimport DSCore\n#endif\n' > "$guard_bad_dir/Good.swift"
+    cp "$guard_bad_dir/Good.swift" "$guard_ok_dir/Good.swift"
+    guard_bad_rc=0
+    guard_bad_out="$(python3 "$WORK/testable-guard.py" "$guard_bad_dir" 2>&1)" || guard_bad_rc=$?
+    if [ "$guard_bad_rc" -ne 0 ]; then
+        case "$guard_bad_out" in *Bad.swift*) ok "#484 守卫阳性对照能抓出未包 #if DEBUG 的文件" ;; *) bad "#484 守卫报错但未点名坏文件：$guard_bad_out" ;; esac
+    else
+        bad "#484 守卫阳性对照漏掉了未守卫的 @testable"
+    fi
+    if python3 "$WORK/testable-guard.py" "$guard_ok_dir" >/dev/null 2>&1; then
+        ok "#484 守卫阴性对照放行规范包裹的文件"
+    else
+        bad "#484 守卫阴性对照误伤规范文件"
+    fi
+    guard_real_out="$(python3 "$WORK/testable-guard.py" "Tests/DSCoreTests" 2>&1)" && guard_real_ok=1 || guard_real_ok=0
+    if [ "$guard_real_ok" -eq 1 ]; then
+        ok "#484 真实 Tests/DSCoreTests 下全部 @testable import DSCore 均有 #if DEBUG 守卫"
+    else
+        bad "#484 真实源码仍有裸 @testable import DSCore：$(printf '%s' "$guard_real_out" | tr '\n' ' ')"
+    fi
+fi
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     echo "validation script tests: $PASS passed"

@@ -4,7 +4,13 @@
 // 格式键与 %% 字面百分号、未命中回退中文键、WebUI 首页双语与 ?lang= 覆盖。
 
 import Foundation
+// 只在调试构建里用 @testable：release 构建里 DSCore 不带 -enable-testing，裸 @testable 会让
+// scripts/build-app.sh 的 universal release 构建（连 DSCoreTests 一起编）编不过（#484，同 #279 惯例）。
+#if DEBUG
 @testable import DSCore
+#else
+import DSCore
+#endif
 
 func languageResolveTests() {
     check(LanguageManager.resolve(mode: .chinese, preferred: ["ja-JP"]) == .chinese, "手动中文优先于系统语言")
@@ -98,6 +104,7 @@ func enTableTests() {
         "全局急停监听未就绪。请在「权限与帮助」开启输入监控并重新检测。"), "未就绪门禁提供中文授权说明")
 }
 
+#if DEBUG
 /// 运行时加载的英文表必须与当前源码树 en.lproj/Localizable.strings 逐键一致（防旧资源包副本、空表或解析遗漏）。
 func localizationRuntimeTableTests() {
     let root = URL(fileURLWithPath: #filePath)
@@ -123,6 +130,7 @@ func localizationRuntimeTableTests() {
           && loaded["UDP 机器人直连：%@ → 网卡 %@（索引 %d）"] == "UDP robot direct route: %1$@ → interface %2$@ (index %3$d)",
           "#437 两条文案都在运行时英文表中")
 }
+#endif
 
 func localizationSourceCoverageTests() {
     let root = URL(fileURLWithPath: #filePath)
