@@ -782,7 +782,10 @@
 "诊断记录已保存：%@" = "Diagnostic log saved: %@";
 "诊断记录无法创建（%@），本次使能没有记录" = "Could not create the diagnostic log (%@); this enable run was not recorded";
 "诊断记录写入中断（%@），本次使能的记录不完整" = "Diagnostic log write failed (%@); the record of this enable run is incomplete";
-"E2E 使能探针：1 秒后自动使能，%.1f 秒后自动失能（仅本机模拟器）" = "E2E enable probe: enabling in 1 s, disabling after %.1f s (local simulator only)";
+"E2E 使能探针：1 秒后检查主线程平稳度，平稳后使能 %.1f 秒（仅本机模拟器）" = "E2E enable probe: checks main-thread quietness in 1 s and enables once settled for %.1f s (local simulator only)";
+"E2E 使能探针：主线程未平稳，0.25 秒后重查（已顺延 %.1f 秒，仅本机模拟器）" = "E2E enable probe: main thread not quiet yet, rechecking in 0.25 s (deferred %.1f s so far, local simulator only)";
+"E2E 使能探针：主线程持续未平稳，放弃本次自动使能（保持失能，仅本机模拟器）" = "E2E enable probe: main thread stayed busy past the wait limit, giving up auto-enable and staying disabled (local simulator only)";
+"E2E 使能探针：安全门拒绝本次使能（保持失能，仅本机模拟器）" = "E2E enable probe: safety gate refused this enable (staying disabled, local simulator only)";
 "E2E 退出探针：%.1f 秒后使能并正常退出（仅本机模拟器）" = "E2E quit probe: enabling and terminating normally after %.1f s (local simulator only)";
 
 /* ===== 诊断数据共享（DSModel 上传器回报 / SettingsView 诊断数据面板；ADR-0011）===== */

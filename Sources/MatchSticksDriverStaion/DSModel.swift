@@ -21,15 +21,20 @@ final class DisableSenderBox: @unchecked Sendable {
 final class HeartbeatBox: @unchecked Sendable {
     private let lock = NSLock()
     private var lastBeat = Date()
+    private var lastStallAt = Date.distantPast
 
     func beat() {
         var stallMS: Int?
+        let now = Date()
         lock.lock()
         // 主线程停滞探针（Diag 输出开启时生效）：心跳本应 10ms 一跳，
         // 间隔超过 100ms 说明主队列/主线程被阻塞过——记录实际停滞毫秒数。
-        let gap = Date().timeIntervalSince(lastBeat)
-        if gap > 0.1 { stallMS = Int(gap * 1000) }
-        lastBeat = Date()
+        let gap = now.timeIntervalSince(lastBeat)
+        if gap > 0.1 {
+            stallMS = Int(gap * 1000)
+            lastStallAt = now
+        }
+        lastBeat = now
         lock.unlock()
         // 探针写盘在锁外执行：持锁做文件 I/O 会拖住 ageSeconds()——控制环 20ms
         // 队列每个控制包都在读它，锁内写盘等于把 UI 停滞转嫁给控制环。
@@ -41,6 +46,14 @@ final class HeartbeatBox: @unchecked Sendable {
     func ageSeconds() -> Double {
         lock.lock(); defer { lock.unlock() }
         return Date().timeIntervalSince(lastBeat)
+    }
+
+    /// 主线程平稳度只读快照（仅供 E2E 使能探针避开冷启动/负载尖峰；看门狗仍只看 ageSeconds()）。
+    func quietState() -> (beatAge: TimeInterval, sinceLastStall: TimeInterval) {
+        let now = Date()
+        lock.lock()
+        defer { lock.unlock() }
+        return (now.timeIntervalSince(lastBeat), now.timeIntervalSince(lastStallAt))
     }
 }
 
@@ -2444,6 +2457,8 @@ final class DSModel {
     private var sessionEndContext: (reason: SessionEndReason, detail: String)?
     private var e2eSessionGeneration: UInt64 = 0
     private var e2eEnableProbeArmed = false
+    private var e2eEnableProbeCompleted = false
+    var e2eMainThreadQuietForTest: (() -> Bool)?
     var e2eScheduleAfterForTest: ((TimeInterval, @escaping @MainActor () -> Void) -> Void)?
     var e2eTerminateForTest: (() -> Void)?
 
@@ -2987,9 +3002,11 @@ final class DSModel {
         return manifest
     }
 
-    /// E2E 专用（`MATCHSTICKS_DRIVER_STAION_E2E_ENABLE_PROBE=<秒>`）：连上**本机模拟器** 1 秒后自动使能一次，
-    /// 到点自动失能，用来在打包版里端到端验证使能诊断记录与共享上传。三重闸门——AUTO_SIM 会话、
-    /// 已连接、对端是回环地址——任一不满足即忽略，绝不会对真实机器人生效。
+    /// E2E 专用（`MATCHSTICKS_DRIVER_STAION_E2E_ENABLE_PROBE=<秒>`）：连上**本机模拟器** 1 秒后开始检查主线程平稳度，
+    /// 等距上次主线程 >100ms 间隔满 1.5s 且当前心跳年龄 <50ms 时再使能一次，从实际使能起计时 `seconds` 秒后自动失能，
+    /// 用来在打包版里端到端验证使能诊断记录与共享上传。三重闸门——AUTO_SIM 会话、已连接、对端是回环地址——任一
+    /// 不满足即忽略，绝不会对真实机器人生效。首次检查后最多顺延 11s，仍不平稳则保持失能放弃使能（fail-closed）；
+    /// 使能期间 200ms 看门狗阈值与全部安全门原样生效，普通用户不设该环境变量时完全不进入本路径。
     private func armE2EEnableProbeIfEligible() {
         guard case .connected(let host) = commState else { return }
         guard !e2eEnableProbeArmed, autoSimLoopbackDestination,
@@ -2997,12 +3014,9 @@ final class DSModel {
               let seconds = Double(raw), seconds > 0, seconds <= 60 else { return }
         e2eEnableProbeArmed = true
         let generation = e2eSessionGeneration
-        log(tr("E2E 使能探针：1 秒后自动使能，%.1f 秒后自动失能（仅本机模拟器）", seconds))
+        log(tr("E2E 使能探针：1 秒后检查主线程平稳度，平稳后使能 %.1f 秒（仅本机模拟器）", seconds))
         scheduleE2ECallback(after: 1.0) { [weak self] in
-            self?.applyE2EProbeCommand(true, sessionGeneration: generation)
-        }
-        scheduleE2ECallback(after: 1.0 + seconds) { [weak self] in
-            self?.applyE2EProbeCommand(false, sessionGeneration: generation)
+            self?.runE2EEnableProbeAttempt(generation: generation, enableSeconds: seconds, waited: 0)
         }
         if let quitDelay = Self.e2eQuitProbeDelay(environment: ProcessInfo.processInfo.environment,
                                                   autoSim: Self.isAutoSim, host: host) {
@@ -3014,11 +3028,50 @@ final class DSModel {
                 self.setEnabled(true)
                 guard self.enabled else { return }
                 self.scheduleE2ECallback(after: 1.0) { [weak self] in
+                    // 退出前 1s 内若已失能（例如人工失能或看门狗已 fail-closed 失能），正常退出仍须执行——
+                    // NSApp.terminate 的 willTerminate 钩子会走完整生命周期失能与抓包收尾；急停/换目标/重连照旧拦截。
                     guard let self, self.e2eSessionGeneration == generation,
-                          self.autoSimLoopbackDestination, self.enabled, !self.estopEngaged else { return }
+                          self.autoSimLoopbackDestination, !self.estopEngaged else { return }
                     self.performE2EProbeTermination()
                 }
             }
+        }
+    }
+
+    private func runE2EEnableProbeAttempt(generation: UInt64, enableSeconds: TimeInterval, waited: TimeInterval) {
+        guard !e2eEnableProbeCompleted else { return }
+        guard e2eSessionGeneration == generation, autoSimLoopbackDestination, !estopEngaged else {
+            e2eEnableProbeCompleted = true
+            return
+        }
+        let quiet: Bool
+        if let e2eMainThreadQuietForTest {
+            quiet = e2eMainThreadQuietForTest()
+        } else {
+            let state = heartbeatBox.quietState()
+            quiet = state.beatAge < 0.05 && state.sinceLastStall >= 1.5
+        }
+        if !quiet {
+            let nextWaited = waited + 0.25
+            guard nextWaited <= 11.0 else {
+                e2eEnableProbeCompleted = true
+                log(tr("E2E 使能探针：主线程持续未平稳，放弃本次自动使能（保持失能，仅本机模拟器）"))
+                return
+            }
+            log(tr("E2E 使能探针：主线程未平稳，0.25 秒后重查（已顺延 %.1f 秒，仅本机模拟器）", nextWaited))
+            scheduleE2ECallback(after: 0.25) { [weak self] in
+                self?.runE2EEnableProbeAttempt(generation: generation, enableSeconds: enableSeconds, waited: nextWaited)
+            }
+            return
+        }
+        e2eEnableProbeCompleted = true
+        applyE2EProbeCommand(true, sessionGeneration: generation)
+        guard enabled else {
+            log(tr("E2E 使能探针：安全门拒绝本次使能（保持失能，仅本机模拟器）"))
+            return
+        }
+        scheduleE2ECallback(after: enableSeconds) { [weak self] in
+            self?.applyE2EProbeCommand(false, sessionGeneration: generation)
         }
     }
 

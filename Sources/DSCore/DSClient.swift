@@ -134,10 +134,15 @@ public final class DSClient {
     public var timeZoneProvider: () -> String = { TimeZone.current.identifier }
 
     public private(set) var config = Configuration()
+    private let configLock = NSLock()
+    private var configSnapshotStorage = Configuration()
 
-    /// 当前配置的线程安全快照。config 归 loop queue 所有：updateConfig 之外不要在别的线程直接读它。
+    /// 当前配置的线程安全快照：config 本体归 loop queue 所有，这里读由 updateConfig 同步维护的短锁副本，
+    /// 不在主线程用 queue.sync 排在控制环节拍与 I/O 后面（#494）。
     public var configurationSnapshot: Configuration {
-        queue.sync(execute: { config })
+        configLock.lock()
+        defer { configLock.unlock() }
+        return configSnapshotStorage
     }
 
     // MARK: 内部状态（全部归 loop queue 所有）
@@ -217,6 +222,9 @@ public final class DSClient {
     public func updateConfig(_ mutate: (inout Configuration) -> Void) {
         queue.sync {
             mutate(&config)
+            configLock.lock()
+            configSnapshotStorage = config
+            configLock.unlock()
             rebuildCandidatesLocked()
         }
     }

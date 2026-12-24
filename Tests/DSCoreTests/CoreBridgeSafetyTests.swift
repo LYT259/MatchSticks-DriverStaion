@@ -517,6 +517,41 @@ private func coreBridgeRuntimeLockTests() {
     check(bridge.configure(team: 4321, manualIP: "10.0.0.1", protocolKind: 0), "Practice 结束：恢复改配置")
     check(client.configurationSnapshot.teamNumber == 4321, "解锁后的配置落到 DSClient")
     check(!status(bridge).configLocked, "Practice 结束：configLocked = false")
+
+    // #494 configurationSnapshot 短锁副本并发一致性：多线程并发 updateConfig 与快照读取不死锁、最终值一致
+    let cfgClient = DSClient()
+    let cfgGroup = DispatchGroup()
+    let cfgQueue = DispatchQueue(label: "coreBridge.config-snapshot.stress", attributes: .concurrent)
+    for writer in 1...8 {
+        cfgGroup.enter()
+        cfgQueue.async {
+            for k in 1...40 {
+                cfgClient.updateConfig { cfg in
+                    cfg.teamNumber = writer * 1000 + k
+                    cfg.manualIP = "10.0.\(writer).\(k)"
+                }
+            }
+            cfgGroup.leave()
+        }
+    }
+    for _ in 0..<4 {
+        cfgGroup.enter()
+        cfgQueue.async {
+            for _ in 0..<300 {
+                let snap = cfgClient.configurationSnapshot
+                _ = snap.teamNumber
+                _ = snap.manualIP
+            }
+            cfgGroup.leave()
+        }
+    }
+    check(cfgGroup.wait(timeout: .now() + 10) == .success, "并发 updateConfig / configurationSnapshot 在 10s 内完成（无死锁）")
+    cfgClient.updateConfig { cfg in
+        cfg.teamNumber = 7777
+        cfg.manualIP = "10.9.9.9"
+    }
+    check(cfgClient.configurationSnapshot.teamNumber == 7777 && cfgClient.configurationSnapshot.manualIP == "10.9.9.9",
+          "并发结束后 configurationSnapshot 返回最新 updateConfig 值")
 }
 
 // MARK: ④b 失能方向永不被配置锁阻断（审计 follow-up：带过期模式 / 站位的失能请求）

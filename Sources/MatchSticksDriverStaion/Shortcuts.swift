@@ -21,13 +21,51 @@ protocol GlobalStopTap: AnyObject {
     func invalidate()
 }
 
+/// TCC 预检结果的极短 TTL 缓存（#494）：CGPreflightListenEventAccess 每次都要走 XPC 往返，
+/// 镜像同步与多视图派生属性在同一帧里反复读 globalEstopReady 时会在主线程背靠背等 tccd。
+/// 只缓存 permissionGranted（权限授予状态）；tap.isEnabled 与 secureInputActive 不缓存、每次实时读——
+/// 权限被撤销时系统会禁用事件 tap（tap.isEnabled 立即变 false，另有 tapDisabled 回调兜底立即失能），
+/// 缓存里旧的 true 绝不会单独把 globalStop 判成 ready。时钟倒退或显式 invalidate 立即重查。
+final class ListenAccessPreflightCache {
+    private let ttl: TimeInterval
+    private let now: () -> TimeInterval
+    private let query: () -> Bool
+    private var cachedValue = false
+    private var cachedAt: TimeInterval = -.infinity
+    private var hasCached = false
+
+    init(ttl: TimeInterval = 0.2,
+         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         query: @escaping () -> Bool = { CGPreflightListenEventAccess() }) {
+        self.ttl = ttl
+        self.now = now
+        self.query = query
+    }
+
+    func value() -> Bool {
+        let t = now()
+        if !hasCached || t - cachedAt >= ttl || t < cachedAt {
+            cachedValue = query()
+            cachedAt = t
+            hasCached = true
+        }
+        return cachedValue
+    }
+
+    func invalidate() {
+        hasCached = false
+        cachedAt = -.infinity
+    }
+}
+
 @MainActor
 final class SessionStopTap: GlobalStopTap {
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
     private var receive: ((CGEventType, CGEvent) -> Void)?
+    private let preflightCache = ListenAccessPreflightCache()
 
-    var permissionGranted: Bool { CGPreflightListenEventAccess() }
+    var permissionGranted: Bool { preflightCache.value() }
     var secureInputActive: Bool { IsSecureEventInputEnabled() }
     var isEnabled: Bool {
         guard let port, let source, CFMachPortIsValid(port), CFRunLoopSourceIsValid(source) else { return false }
@@ -36,6 +74,7 @@ final class SessionStopTap: GlobalStopTap {
 
     func install(_ receive: @escaping (CGEventType, CGEvent) -> Void) {
         invalidate()
+        preflightCache.invalidate()
         guard permissionGranted else { return }
         let mask = CGEventMask(1) << CGEventType.keyDown.rawValue
         guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
