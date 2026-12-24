@@ -24,6 +24,12 @@
 # 检测），绝不 pkill -x 或按宽匹配抢占；结束只清理由本脚本记录的 PID 或唯一 WORK 路径下的进程。
 # 测试设置只写 org.ghfrc.driverstation.test.* suite。
 #
+# 失败诊断（#450）：只有完整跑到末尾才置 E2E_SUCCEEDED=1；任何失败、信号中断或未跑完末尾的退出，
+# cleanup 在删掉临时 WORK 之前先把 e2e.log、全部 .mssession、替身接收端记录转存到 $TMPDIR 下独立的
+# matchsticks-e2e-failure.* 目录（0700），并把触发 autoDisabled / 看门狗的关键行与 end 行打印到 stderr。
+# 预检阶段（WORK 尚未创建，如端口被别的会话占用）不产生保留目录。进程、测试设置 suite、端口锁在成败两路都照常清理；
+# 成功路径零残留，也不会产生失败诊断目录。
+#
 # 屏幕与声音（AGENTS.md「工作流」）：被测 App 以 MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin 启动，
 # 主窗 / Mini 落 Mac 内建屏；合盖、探测不到内建屏时按 2026-11-30 规则落外接主屏。
 # 启动前用 system_profiler 判定是哪种情况并打印，启动后断言日志出现「测试窗口已放到…」。
@@ -36,6 +42,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/port-lock.sh
 source scripts/exit-guard.sh
+source scripts/e2e-failure-diagnostics.sh
 # 本机完整 Xcode：未设时按 test-update.sh / build-app.sh 同一顺序探测（有 Xcode-beta 用 beta，否则 /Applications/Xcode.app），
 # 都没有就明确失败。之前写死 Xcode-beta 路径，本机无该目录时 xcrun 直接报错退出。
 if [ -z "${DEVELOPER_DIR:-}" ]; then
@@ -82,6 +89,8 @@ WORK=""
 SUPPORT_ROOT=""
 APP_PID=""
 SIM_PID=""
+E2E_SUCCEEDED=0
+E2E_STAGE="预检"
 
 # 只按唯一 WORK 路径清理本测试启动的 app/sim，不碰其他会话。
 work_app_pids() {
@@ -115,20 +124,27 @@ stop_receiver_mock() {
     MOCK_PID=""
 }
 cleanup() {
+    # exit-guard 在 set -e 下 eval 本函数且进入前跑过其它命令，$? 与 set -e 都不可靠：
+    # 这里显式关掉 set -e，成败都先把进程/设置域/锁清干净，转存失败也绝不打断删 WORK 与释放端口锁。
+    set +e
     stop_work_processes
     stop_receiver_mock
     cleanup_settings_suite
+    if [ "${E2E_SUCCEEDED:-0}" != "1" ]; then
+        preserve_e2e_failure_diagnostics "${WORK:-}" "${SUPPORT_ROOT:-}" "${E2E_STAGE:-未标注阶段}" || true
+    fi
     if [ -n "${WORK:-}" ]; then
         case "$WORK" in
             "$TMP_BASE"/matchsticks-driver-staion-packaged-e2e.*) rm -rf -- "$WORK" ;;
         esac
     fi
-    matchsticks_test_port_lock_release
+    matchsticks_test_port_lock_release || true
+    return 0
 }
 matchsticks_exit_guard_install cleanup
 trap 'exit 130' INT TERM
 
-fail() { echo "✗ $1" >&2; exit 1; }
+fail() { echo "✗ $1（阶段：${E2E_STAGE}）" >&2; exit 1; }
 
 # 前置：不抢占真实使用或其他会话。发现即报告退出，不自动强杀。
 # 旧进程名（MatchSticksDriverStation / MatchSticksDS / GHDS 及其模拟器）仅在此用于冲突检测。
@@ -180,6 +196,7 @@ mkdir -p "$SUPPORT_ROOT"
 defaults write "$MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE" matchsticks.language -string chinese
 defaults write "$MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE" ghds.language -string chinese
 
+E2E_STAGE="打包与正式域快照"
 echo "▶ 打包（universal release + ad-hoc 签名 + dmg）"
 bash scripts/build-app.sh "${MATCHSTICKS_DRIVER_STAION_E2E_VERSION:-${MATCHSTICKS_DRIVER_STATION_E2E_VERSION:-${MATCHSTICKS_DS_E2E_VERSION:-${GHDS_E2E_VERSION:-0.0.0-e2etest}}}}" >/dev/null
 cp -R "dist/MatchSticks Driver Station.app" "$WORK/MatchSticksDriverStaion-E2E.app"
@@ -221,6 +238,7 @@ while [ "$i" -lt 20 ] && ! grep -q "listening on" "$WORK/receiver.log" 2>/dev/nu
 done
 grep -q "listening on" "$WORK/receiver.log" 2>/dev/null || { cat "$WORK/receiver.log"; fail "替身接收端 5s 内未开始监听"; }
 
+E2E_STAGE="启动被测应用并等待窗口落屏"
 echo "▶ 启动包内 MatchSticksDriverStaionSim + 打包版 app（AUTO_SIM 连 127.0.0.1，radio 端口 8080）"
 "$WORK/MatchSticksDriverStaion-E2E.app/Contents/MacOS/MatchSticksDriverStaionSim" --quiet --radio-port 8080 >/dev/null 2>&1 &
 SIM_PID=$!
@@ -302,6 +320,7 @@ stop_simulator() {
     SIM_PID=""
 }
 
+E2E_STAGE="WebUI 建链"
 echo "▶ 等待建链（WebUI /api/status，≤30s）"
 CONNECTED=0
 for i in $(seq 1 15); do
@@ -312,6 +331,7 @@ done
 [ "$CONNECTED" = "1" ] || { cat "$WORK/e2e.log" 2>/dev/null | grep -v "UI stall" | tail -10; fail "30s 内未通过 /api/status 观测到 connected"; }
 echo "  ✓ /api_status connected"
 
+E2E_STAGE="25s 吞吐观测窗"
 echo "▶ 观测窗 25s（进程存活 + 吞吐汇总行 ≥ ${HZ_FLOOR}Hz）"
 DEADLINE=$((SECONDS + 25))
 while [ $SECONDS -lt $DEADLINE ]; do
@@ -322,6 +342,7 @@ done
 kill -0 "$APP_PID" 2>/dev/null || fail "观测窗结束时进程已退出"
 echo "  ✓ 进程全程存活"
 
+E2E_STAGE="Radio 与吞吐下限断言"
 echo "▶ Radio 可达性断言（MatchSticksDriverStaionSim --radio-port 8080）"
 # 不杀模拟器制造离线：只读日志，离线场景由单元测试覆盖
 grep -Eq "Radio 状态：已响应|Radio status: responding" "$WORK/e2e.log" 2>/dev/null || {
@@ -338,6 +359,7 @@ echo "  ✓ 吞吐汇总行 ${COUNT} 条，最低 ${MIN_HZ} Hz"
 awk -v hz="$MIN_HZ" -v floor="$HZ_FLOOR" 'BEGIN { exit (hz+0 >= floor+0) ? 0 : 1 }' \
     || fail "吞吐 ${MIN_HZ}Hz 低于下限 ${HZ_FLOOR}Hz"
 
+E2E_STAGE="日志落盘检查"
 echo "▶ 日志落盘检查（/api/logs + 本次新支持目录）"
 LOGS="$(curl -s --max-time 3 http://127.0.0.1:6768/api/logs 2>/dev/null || true)"
 printf '%s' "$LOGS" | grep -q '"name"' || fail "打包版未产生日志文件（/api/logs 为空）"
@@ -367,12 +389,14 @@ EOF_LOGS
 [ "$MATCHED_API_NAME" = "1" ] || fail "/api/logs 未列出本次新支持目录中的日志（日志目录未隔离？）"
 echo "  ✓ 本次新支持目录已落盘 .dslog + .wpilog，且 /api/logs 列出同一批文件"
 
+E2E_STAGE="使能诊断记录检查"
 echo "▶ 使能诊断记录检查（E2E 探针：连上本机模拟器后自动使能 3 秒再失能；ADR-0011）"
 # 探针有三重闸门（AUTO_SIM 会话 + 已连接 + 对端是回环地址），只在本机模拟器上触发。
 grep -Eq "E2E 使能探针|E2E enable probe" "$WORK/e2e.log" 2>/dev/null \
     || { grep -v "UI stall" "$WORK/e2e.log" 2>/dev/null | tail -8; fail "e2e.log 未见探针启动行（MATCHSTICKS_DRIVER_STAION_E2E_ENABLE_PROBE 未生效？）"; }
 DIAG_DIR="$SUPPORT_ROOT/MatchSticksDriverStaion/Sessions"
-DIAG_FILE="$(find "$DIAG_DIR" -type f -name '*.mssession' -print -quit 2>/dev/null || true)"
+# 按文件名时间戳排序取最早一份（探针第一局），避免目录枚举顺序不确定（#450）。
+DIAG_FILE="$(find "$DIAG_DIR" -type f -name '*.mssession' -print 2>/dev/null | LC_ALL=C sort | sed -n '1p')" || true
 [ -n "$DIAG_FILE" ] \
     || { grep -v "UI stall" "$WORK/e2e.log" 2>/dev/null | tail -8; fail "新支持目录未产生 .mssession 使能诊断记录（${DIAG_DIR}）"; }
 # 失能后还有 3 秒尾段才收尾：最多等 12s 出现 end 行
@@ -390,6 +414,7 @@ mtime="$(stat -f %m "$DIAG_FILE" 2>/dev/null || echo 0)"
 grep -Eq "诊断记录已保存|Diagnostic log saved" "$WORK/e2e.log" 2>/dev/null \
     || fail "e2e.log 未见「诊断记录已保存」（记录器没有正常收尾）"
 
+E2E_STAGE="诊断数据共享上传检查"
 echo "▶ 诊断数据共享上传检查（本机回环替身接收端 :${RECEIVER_PORT}；ADR-0011）"
 # 记录收尾后入队、压缩、上传；替身收到第一份合法上传后自行退出。最多等 20s。
 i=0
@@ -421,6 +446,7 @@ grep -Eq "诊断记录已上传|Diagnostic log uploaded" "$WORK/e2e.log" 2>/dev/
     || fail "e2e.log 未见「诊断记录已上传」"
 echo "  ✓ 失能后自动上传 1 份，替身校验通过，Outbox 已清空"
 
+E2E_STAGE="正常退出安全链"
 echo "▶ 正常退出安全链（本机模拟器使能中 NSApp.terminate；抓包末尾必须有 3 帧失能）"
 grep -Eq "E2E 退出探针|E2E quit probe" "$WORK/e2e.log" 2>/dev/null \
     || fail "E2E 退出探针未启动"
@@ -463,6 +489,7 @@ print(f"正常退出抓包：{len(controls)} 个控制包，末尾连续 {traili
 PY
 
 # 先停进程再读正式域：确保 app 的设置写入已结算，不会在比较之后才落盘。
+E2E_STAGE="正式域全量设置核对"
 echo "▶ 停打包版并核对正式域全量设置未被测试改动（键级比较，只输出变化键名）"
 stop_packaged_app
 if kill -0 "$APP_PID" 2>/dev/null; then fail "打包版进程未在停止阶段退出"; fi
@@ -487,4 +514,5 @@ echo "  ✓ 正式域 ${PROD_DOMAIN} 除 AppKit 窗口框架键外全部一致�
 
 echo ""
 echo "✅ 打包版 E2E 通过：进程存活 + 控制环吞吐 ≥ ${HZ_FLOOR}Hz + connected + radio 已响应 + 日志 + 诊断上传 + 使能中正常退出末尾失能 + 正式域未变"
+E2E_SUCCEEDED=1
 matchsticks_exit_guard_finish

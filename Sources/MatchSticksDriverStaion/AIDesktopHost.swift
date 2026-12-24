@@ -26,6 +26,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     struct ClientEventAck: Sendable {
         fileprivate let tracksClientMirror: Bool
         fileprivate let tracksSafetyStop: Bool
+        fileprivate let sequence: UInt64
     }
 
     struct MirrorState {
@@ -77,6 +78,10 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     private var configChangeInFlight = false
     private var pendingClientEvents = 0
     private var pendingSafetyStopEvents = 0
+    private var nextClientEventSequence: UInt64 = 0
+    /// 已在控制环线程同步落入本协调器、但 MainActor 尚未处理完对应 DSModel.handle 的安全事件结束原因（按 sequence 索引）。
+    /// 供 DSModel 判断「aiHost 已停」背后是哪一个具体安全事件，避免用猜测的上下文抢先收尾会话（#450）。
+    private var unacknowledgedLoopEndContexts: [UInt64: (reason: SessionEndReason, detail: String)] = [:]
     /// 记录由 AI 发起但尚未被 MainActor 消费的模式变更，防止 50Hz `pollAndPublishSnapshot` / `refreshAIState`
     /// 携带尚未更新的旧 `mirror.mode` 把 `mode.set` 覆盖回旧值（#307）。
     private var pendingAIModeSync: NIMode?
@@ -193,12 +198,20 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     /// 控制环事件同步安全落点：先在锁内更新安全位并触发当帧失能，再由 `DSModel` 在 MainActor 更新 UI。
     @discardableResult
     func handleClientEventSynchronously(_ event: DSClient.Event, expectMainActorAck: Bool = false) -> ClientEventAck {
-        let ack = ClientEventAck(
-            tracksClientMirror: expectMainActorAck && Self.updatesClientMirror(event),
-            tracksSafetyStop: expectMainActorAck && Self.isSafetyStopClientEvent(event)
-        )
         var shouldNotify = false
         lock.lock()
+        nextClientEventSequence &+= 1
+        let ack = ClientEventAck(
+            tracksClientMirror: expectMainActorAck && Self.updatesClientMirror(event),
+            tracksSafetyStop: expectMainActorAck && Self.isSafetyStopClientEvent(event),
+            sequence: nextClientEventSequence
+        )
+        if ack.tracksSafetyStop, let context = Self.loopEndContext(for: event) {
+            unacknowledgedLoopEndContexts[ack.sequence] = context
+            if unacknowledgedLoopEndContexts.count > 256, let oldest = unacknowledgedLoopEndContexts.keys.min() {
+                unacknowledgedLoopEndContexts.removeValue(forKey: oldest)
+            }
+        }
         if ack.tracksClientMirror { pendingClientEvents += 1 }
         if ack.tracksSafetyStop { pendingSafetyStopEvents += 1 }
         switch event {
@@ -267,7 +280,31 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         lock.lock()
         if ack.tracksClientMirror && pendingClientEvents > 0 { pendingClientEvents -= 1 }
         if ack.tracksSafetyStop && pendingSafetyStopEvents > 0 { pendingSafetyStopEvents -= 1 }
+        unacknowledgedLoopEndContexts.removeValue(forKey: ack.sequence)
         lock.unlock()
+    }
+
+    /// 最早一个尚未被 MainActor 消费、且对应明确会话结束原因的循环安全事件上下文。
+    func oldestUnacknowledgedLoopEndContext() -> (reason: SessionEndReason, detail: String)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let key = unacknowledgedLoopEndContexts.keys.min() else { return nil }
+        return unacknowledgedLoopEndContexts[key]
+    }
+
+    /// 与 DSModel 各事件处理器写入的 sessionEndContext 保持一致；.commState(.searching) 本身不直接结束
+    /// 非 AI 会话，其后紧跟的 .autoDisabled 自带精确原因。
+    private static func loopEndContext(for event: DSClient.Event) -> (reason: SessionEndReason, detail: String)? {
+        switch event {
+        case .watchdogTripped:
+            return (.watchdog, "UI 冻结 >200ms")
+        case .autoDisabled(let reason):
+            return (.autoDisable, reason)
+        case .response(let packet) where packet.status.estop:
+            return (.estop, "robot status")
+        default:
+            return nil
+        }
     }
 
     private static func updatesClientMirror(_ event: DSClient.Event) -> Bool {

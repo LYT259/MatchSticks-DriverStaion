@@ -33,7 +33,14 @@ def main(path):
     if begin.get("simulator") is not True:
         fail("begin 没有标明是模拟器：探针只应在本机回环连接上触发")
     if end.get("reason") != "operatorDisable":
-        fail(f"结束原因应为 operatorDisable（探针到点自动失能），实际 {end.get('reason')}")
+        disabled_row = next((row for row in rows if row.get("type") == "disabled"), {})
+        s = end.get("summary") or {}
+        fail(
+            f"结束原因应为 operatorDisable（探针到点自动失能），实际 {end.get('reason')}"
+            f"（end.detail={end.get('detail')!r}，disabled.detail={disabled_row.get('detail')!r}，"
+            f"enabledMs={s.get('enabledMs')}ms，enabledTicks={s.get('enabledTicks')}，"
+            f"sendFailures={s.get('sendFailures')}，linkLostWhileEnabled={s.get('linkLostWhileEnabled')}）"
+        )
     if not any(row.get("type") == "disabled" for row in rows):
         fail("缺少 disabled 行")
     if not any(row.get("type") == "ticks" for row in rows):

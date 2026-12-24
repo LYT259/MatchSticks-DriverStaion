@@ -233,4 +233,126 @@ func sessionRecordingTests(_ check: @MainActor (@autoclosure () -> Bool, String)
         check(files(label).count == 1, "\(label)：恰好一份记录（\(files(label).count)）")
     }
     check(files("snapshot").isEmpty, "只取快照不建文件")
+
+    sessionEndReasonOrderingTests(check, root: root)
+}
+
+// MARK: #450 结束原因归类顺序：区分「真实看门狗/自动失能」与「MainActor 调度交错造成的误归类」
+
+@MainActor
+private func sessionEndReasonOrderingTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void,
+                                           root: URL) {
+    let fileManager = FileManager.default
+    func makeOrderingModel(_ label: String) -> DSModel {
+        let model = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap())
+        model.hidPoller = { [] }
+        model.soundsEnabled = false
+        model.enableDisableSoundsEnabled = false
+        model.estopSoundPlayer = {}
+        model.practiceAudio.playHandler = { _ in }
+        model.manualIP = "127.0.0.1"
+        model.startSessionRecording(directory: root.appendingPathComponent(label, isDirectory: true))
+        model.handleClientEventForTest(.commState(.connected(host: "127.0.0.1")))
+        model.setEnabled(true)
+        model.pumpSessionRecording()
+        return model
+    }
+    func rows(_ label: String) -> [[String: Any]] {
+        let dir = root.appendingPathComponent(label, isDirectory: true)
+        let files = ((try? fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == SessionLogFormat.fileExtension }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard let url = files.first else { return [] }
+        return SessionLogReader.lines(in: (try? Data(contentsOf: url)) ?? Data())
+    }
+    func text(_ line: [String: Any], _ key: String) -> String? { line[key] as? String }
+
+    // A. 控制环已触发看门狗（aiHost 同步停了输出），MainActor 20ms 轮询 / onStateChange 抢在 handle(.watchdogTripped) 前跑：
+    //    不得提前用 .autoDisable 猜原因收尾；应由随后到达的 handle 落真实原因 watchdog。
+    do {
+        let label = "order-watchdog"
+        let model = makeOrderingModel(label)
+        check(model.enabled, "A 前置：手动会话已使能")
+        model.deliverLoopEventToHostOnlyForTest(.watchdogTripped(frozenSeconds: 0.32))
+        check(model.latestPublishedSnapshotEnabled == false, "A 安全前提：控制环/aiHost 侧输出已同步关闭")
+        model.pollAndPublishSnapshot()
+        model.syncStateFromAIHost()
+        model.deliverMainActorEventFromLoopForTest(.watchdogTripped(frozenSeconds: 0.32))
+        model.finishSessionRecordingNow()
+        let end = rows(label).last ?? [:]
+        check(text(end, "reason") == "watchdog",
+              "A 看门狗事件不得被提前轮询误归类为其他原因（实得 \(text(end, "reason") ?? "nil")）")
+        check(text(end, "detail") == "UI 冻结 >200ms",
+              "A 看门狗结束 detail 保留真实原因（实得 \(text(end, "detail") ?? "nil")）")
+        check(model.enabled == false, "A 最终主线程使能状态已同步为失能")
+    }
+
+    // B. 控制环失联自动失能：.commState(.searching) + .autoDisabled(reason) 同步进 aiHost，MainActor 交错轮询后按序 handle：
+    //    结束原因 autoDisable 且 detail 必须是真实 reason，不能是兜底 "AI"。
+    do {
+        let label = "order-autodisable"
+        let reason = "communication lost (> 1250ms silence)"
+        let model = makeOrderingModel(label)
+        model.deliverLoopEventToHostOnlyForTest(.commState(.searching))
+        model.deliverLoopEventToHostOnlyForTest(.autoDisabled(reason: reason))
+        check(model.latestPublishedSnapshotEnabled == false, "B 安全前提：失联后输出已同步关闭")
+        model.pollAndPublishSnapshot()
+        model.syncStateFromAIHost()
+        model.deliverMainActorEventFromLoopForTest(.commState(.searching))
+        model.deliverMainActorEventFromLoopForTest(.autoDisabled(reason: reason))
+        model.finishSessionRecordingNow()
+        let end = rows(label).last ?? [:]
+        check(text(end, "reason") == "autoDisable" && text(end, "detail") == reason,
+              "B 真实失联自动失能保留原 reason 详情（实得 \(text(end, "reason") ?? "nil") / \(text(end, "detail") ?? "nil")）")
+    }
+
+    // C. 跨调度器边界：探针/操作员 GCD 定时器 block 在已触发的循环安全事件 Task 之前执行：
+    //    若控制环在探针失能之前已发生自动失能/看门狗，会话真实原因不能被写成 operatorDisable 掩盖安全事件。
+    do {
+        let label = "probe-after-auto"
+        let reason = "communication lost (> 1250ms silence)"
+        let model = makeOrderingModel(label)
+        model.deliverLoopEventToHostOnlyForTest(.autoDisabled(reason: reason))
+        model.setEnabled(false) // 干测试非 AUTO_SIM，直接执行探针定时器内部调用的 setEnabled(false)
+        model.deliverMainActorEventFromLoopForTest(.autoDisabled(reason: reason))
+        model.finishSessionRecordingNow()
+        let end = rows(label).last ?? [:]
+        check(text(end, "reason") == "autoDisable" && text(end, "detail") == reason,
+              "C1 循环侧先发生的自动失能不被后到的探针定时器掩盖成 operatorDisable（实得 \(text(end, "reason") ?? "nil")）")
+    }
+
+    do {
+        let label = "probe-after-watchdog"
+        let model = makeOrderingModel(label)
+        model.deliverLoopEventToHostOnlyForTest(.watchdogTripped(frozenSeconds: 0.25))
+        model.setEnabled(false) // 干测试非 AUTO_SIM，直接执行探针定时器内部调用的 setEnabled(false)
+        model.deliverMainActorEventFromLoopForTest(.watchdogTripped(frozenSeconds: 0.25))
+        model.finishSessionRecordingNow()
+        let end = rows(label).last ?? [:]
+        check(text(end, "reason") == "watchdog",
+              "C2 循环侧先发生的看门狗不被后到的探针定时器掩盖成 operatorDisable（实得 \(text(end, "reason") ?? "nil")）")
+    }
+
+    do {
+        // 对照：没有更早的循环安全事件时，探针到点失能仍然如实记为 operatorDisable
+        let label = "probe-clean-disable"
+        let model = makeOrderingModel(label)
+        model.setEnabled(false) // 干测试非 AUTO_SIM，直接执行探针定时器内部调用的 setEnabled(false)
+        model.finishSessionRecordingNow()
+        let end = rows(label).last ?? [:]
+        check(text(end, "reason") == "operatorDisable", "C3 正常探针到点失能仍记 operatorDisable（实得 \(text(end, "reason") ?? "nil")）")
+    }
+
+    // D. 空闲期（已失能时）到达的迟到自动失能事件不得残留 sessionEndContext 污染下一轮使能
+    do {
+        let model = makeOrderingModel("stale-context")
+        model.setEnabled(false)
+        model.handleClientEventForTest(.autoDisabled(reason: "communication lost (> 1250ms silence)"))
+        check(model.enabled == false, "D 空闲期迟到事件不改变当前未使能状态")
+        model.setEnabled(true)
+        check(model.enabled && model.sessionEndContextReasonForTest == nil,
+              "D 新一轮使能开始时不得继承空闲期残留的结束原因（实得 \(String(describing: model.sessionEndContextReasonForTest))）")
+        model.setEnabled(false)
+        model.finishSessionRecordingNow()
+    }
 }
