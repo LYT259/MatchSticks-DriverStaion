@@ -139,8 +139,12 @@ final class AppIconCenter {
     @ObservationIgnored var artworkLoader: (String) -> NSImage? = { AppIconArtwork.image(fileName: $0) }
     @ObservationIgnored var systemDarkProvider: () -> Bool = { AppIconCenter.systemPrefersDark() }
     @ObservationIgnored var applier: (NSImage) -> Void = { NSApplication.shared.applicationIconImage = $0 }
+    /// 系统深浅切换的通知中心：默认仍是 DistributedNotificationCenter.default()，生产跟随系统逻辑不变；
+    /// 测试注入独立的进程内 NotificationCenter，避免并行测试进程间经分布式广播互相投递（#474）。
+    @ObservationIgnored var notificationCenter: NotificationCenter = DistributedNotificationCenter.default()
 
-    @ObservationIgnored private var distributedObserver: NSObjectProtocol?
+    @ObservationIgnored private var appearanceObserver: NSObjectProtocol?
+    @ObservationIgnored private var observedCenter: NotificationCenter?
 
     /// 偏好变化入口（设置页 didSet / 启动恢复后各调一次）：更新两维并立即重推。
     func update(style: IconStyle, mode: AppearanceMode) {
@@ -159,11 +163,12 @@ final class AppIconCenter {
         applier(image)
     }
 
-    /// 监听真实系统深浅切换（分布式通知）：仅跟随系统模式重推；固定浅色/深色不受影响。
+    /// 监听系统深浅切换（默认订阅分布式通知中心）：仅跟随系统模式重推；固定浅色/深色不受影响。
     /// 重复调用不重复注册。
     func startObservingSystemAppearance() {
-        guard distributedObserver == nil else { return }
-        distributedObserver = DistributedNotificationCenter.default().addObserver(
+        guard appearanceObserver == nil else { return }
+        observedCenter = notificationCenter
+        appearanceObserver = notificationCenter.addObserver(
             forName: Notification.Name(Self.systemAppearanceChangedNotificationName),
             object: nil,
             queue: .main
@@ -176,10 +181,11 @@ final class AppIconCenter {
 
     /// 停止观察并清理全部 observer。
     func stopObservingSystemAppearance() {
-        if let distributedObserver {
-            DistributedNotificationCenter.default().removeObserver(distributedObserver)
+        if let appearanceObserver, let observedCenter {
+            observedCenter.removeObserver(appearanceObserver)
         }
-        distributedObserver = nil
+        appearanceObserver = nil
+        observedCenter = nil
     }
 
     private func systemAppearanceChanged() {
@@ -188,8 +194,8 @@ final class AppIconCenter {
     }
 
     deinit {
-        if let distributedObserver {
-            DistributedNotificationCenter.default().removeObserver(distributedObserver)
+        if let appearanceObserver, let observedCenter {
+            observedCenter.removeObserver(appearanceObserver)
         }
     }
 }
