@@ -205,6 +205,7 @@ private final class AIP2Flag: @unchecked Sendable {
 private final class AIP2KeeperLog: @unchecked Sendable {
     private let lock = NSLock()
     private var refusals: [AIDenial] = []
+    private var lastErrorText: String?
     private var renewCount = 0
     private var attemptCount = 0
 
@@ -231,6 +232,18 @@ private final class AIP2KeeperLog: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return refusals.last
+    }
+
+    var lastError: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastErrorText
+    }
+
+    func noteError(_ text: String) {
+        lock.lock()
+        lastErrorText = text
+        lock.unlock()
     }
 
     var renewals: Int {
@@ -271,7 +284,9 @@ final class AIP2Keeper: @unchecked Sendable {
                     log.noteRenewal()
                 } catch AIIPCClient.Failure.host(let denial) {
                     log.noteRefusal(denial)
-                } catch {}
+                } catch {
+                    log.noteError("\(error)")
+                }
             }
             left.raise()
         }
@@ -279,6 +294,7 @@ final class AIP2Keeper: @unchecked Sendable {
     }
 
     var lastRefusal: AIDenial? { log.lastRefusal }
+    var lastError: String? { log.lastError }
     var renewals: Int { log.renewals }
     /// 续租线程一共碰过会话多少次；线程停了它就不再变
     var attempts: Int { log.attempts }
@@ -911,7 +927,10 @@ func aiP2ControlTests() {
 /// 客户端按应答 id 对不上把连接关掉，之后这个会话上的每一次调用都落空——Windows runner 上练习赛那三条
 /// （续约读到空的 lastEnd、第二次起赛没使能）就是这么来的。
 private func aiP2KeeperStopsUsingSessionTests() {
-    guard let rig = try? AIPhase2Rig(label: "keeper-stop") else {
+    // 租约守卫改用注入的手动时钟（起点对齐墙钟单调时间）：整进程卡顿只推墙钟、不推租约时钟，不会在睡眠或放行间隙里把租约拖逾期。
+    // startClock 保持默认 true：宿主 20ms 节拍与仿真机器人照常运行，续约与状态查询仍走真实 IPC 和控制面队列。
+    let leaseClock = AIManualClock(startAt: aiP2Now())
+    guard let rig = try? AIPhase2Rig(label: "keeper-stop", clock: leaseClock) else {
         check(false, "the rig is built")
         return
     }
@@ -923,28 +942,53 @@ private func aiP2KeeperStopsUsingSessionTests() {
     let lease = aiP2Call(holder, "enable", aiP2Params(["duration": .double(10)]))["status"]["lease"]
     let leaseID = lease["id"].intValue ?? 0
     check(leaseID > 0, "the holder owns a lease (\(lease))")
+    let initialDeadline = lease["renewalDeadline"].doubleValue ?? 0
     // 续约间隔压到循环的睡醒粒度：叫停的时候线程多半还醒着，正要再续一次
     let keeper = AIP2Keeper(client: holder, leaseID: leaseID, every: 0.02)
-    Thread.sleep(forTimeInterval: 0.3)
-    check(keeper.renewals >= 3, "the keeper renews while it runs (\(keeper.renewals))")
+    // 诊断只读 keeper 计数与进程内控制面快照，不碰 holder 的会话（keeper 活着时只允许 keeper 一条线程收发）
+    let diag: () -> String = {
+        let wallNow = aiP2Now()
+        let clockNow = leaseClock.now()
+        let planeStatus = rig.host.plane.statusJSON
+        let deadline = planeStatus["lease"]["renewalDeadline"].doubleValue ?? initialDeadline
+        let keeperInfo = "keeper.attempts=\(keeper.attempts) renewals=\(keeper.renewals)"
+        let refusalInfo = "lastRefusal=\(String(describing: keeper.lastRefusal)) lastError=\(String(describing: keeper.lastError))"
+        let timeInfo = String(format: "renewalDeadline=%.3f wallNow=%.3f clockNow=%.3f renewalDeadline-wallNow=%.3f renewalDeadline-clockNow=%.3f",
+                              deadline, wallNow, clockNow, deadline - wallNow, deadline - clockNow)
+        return " [\(keeperInfo) \(refusalInfo) \(timeInfo)]"
+    }
+    // 等真实续约完成至少 3 次再叫停（慢 runner 上线程起步可能慢，不固定睡 0.3 秒），断言的续约次数门槛不变
+    check(aiP2Wait(timeout: 10) { keeper.renewals >= 3 }, "the keeper renews while it runs (\(keeper.renewals))" + diag())
 
     keeper.stop()
-    check(keeper.hasLeft, "stop() returns only once the renewal thread has left the session")
+    check(keeper.hasLeft, "stop() returns only once the renewal thread has left the session" + diag())
 
     // 叫停之后调用方马上独占这个会话：连着查 30 次（和刚才那一段续约加起来还在宿主每秒 100 条的限速之内），一次都不能落空
     var misses = 0
     for _ in 0..<30 where aiP2Snapshot(holder)["lease"]["id"].intValue != leaseID { misses += 1 }
-    check(misses == 0, "right after stop() the caller owns the session: every call answers (\(misses) of 30 came back empty)")
+    check(misses == 0, "right after stop() the caller owns the session: every call answers (\(misses) of 30 came back empty)" + diag())
     // 线程叫停之后最多再睡一轮（20ms）才退出；过了这一轮再看，会话还是持有者自己的
     Thread.sleep(forTimeInterval: 0.1)
     let settled = aiP2Snapshot(holder)
-    check(settled["lease"]["id"].intValue == leaseID, "and it is still the holder's own session a moment later (\(settled["lease"]))")
+    check(settled["lease"]["id"].intValue == leaseID, "and it is still the holder's own session a moment later (\(settled["lease"]))" + diag())
     let again = aiP2Now()
     keeper.stop()
-    check(keeper.hasLeft && aiP2Now() - again < 1, "stopping a keeper that has already left returns at once")
+    check(keeper.hasLeft && aiP2Now() - again < 1, "stopping a keeper that has already left returns at once" + diag())
     let ended = aiP2Call(holder, "disable")
     check(ended["disabled"].boolValue == true && (ended["leaseId"].intValue ?? 0) == leaseID,
-          "the holder still ends its own lease (\(ended))")
+          "the holder still ends its own lease (\(ended))" + diag())
+
+    // 反向核对安全路径没被绕开：产品默认续租间隔仍是 1 秒，手动把租约时钟推过 1 秒，逾期自动失能照旧触发
+    let rearmed = aiP2Call(holder, "enable", aiP2Params(["duration": .double(10)]))["status"]["lease"]
+    let rearmedID = rearmed["id"].intValue ?? 0
+    let rearmedDeadline = rearmed["renewalDeadline"].doubleValue ?? 0
+    check(rearmedID > 0 && rearmedID != leaseID && abs(rearmedDeadline - leaseClock.now() - 1) < 0.001,
+          "product renewal interval is still 1s (\(rearmed))")
+    leaseClock.advance(by: 1.05)
+    let overdue = aiP2Snapshot(holder)
+    check(overdue["lease"] == .null && overdue["lastEnd"]["reason"].stringValue == "lease_renewal_overdue"
+              && overdue["lastEnd"]["leaseId"].intValue == rearmedID,
+          "advancing past 1s without renewal still auto-disables with lease_renewal_overdue (\(overdue["lastEnd"]))")
 }
 
 // MARK: 人工策略文件与审计

@@ -241,6 +241,26 @@ private func withLoopbackAISession(
 }
 
 @MainActor
+private func aiDiagnosticDetail(_ model: DSModel) -> String {
+    let safety = model.aiState.safety
+    return "aiLastError=\(model.aiLastError ?? "nil"), level=\(model.aiState.configuredLevel.rawValue)/\(model.aiState.effectiveLevel.rawValue), listening=\(model.aiState.listening), paused=\(model.aiState.paused), lastStop=\(model.aiState.lastStop ?? "nil"), safety(conn=\(safety.connected), loopback=\(safety.loopback), wd=\(safety.watchdogHealthy), stop=\(safety.globalStopReady), mon=\(safety.monitored), estop=\(safety.estop), remoteEstop=\(safety.remoteEstop), enabled=\(safety.enabled))"
+}
+
+@MainActor
+private func applyPolicyAndStartAIListening(
+    _ model: DSModel,
+    policy: AIPolicy
+) -> String? {
+    guard model.applyAIPolicy(policy) else {
+        return "应用策略失败（\(aiDiagnosticDetail(model))）"
+    }
+    guard model.startAIListening() else {
+        return "启动本机监听失败（\(aiDiagnosticDetail(model))）"
+    }
+    return nil
+}
+
+@MainActor
 func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
     aiStartupAndPersistenceTests(check)
     aiPolicyCeilingAndDraftTests(check)
@@ -254,6 +274,8 @@ func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     aiIssue307ModeSetRaceTests(check)
     aiIssue316ModeSwitchAtomicityTests(check)
     aiIssue367PendingModeEnableTests(check)
+    aiIssue431HostLifecycleAndAuditLockTests(check)
+    aiIssue440DisableResurrectionTests(check)
     aiIssue348AuditExportTests(check)
     aiIssue403EnableDenialLocalizationTests(check)
     aiIssue397IdleCountdownUITests(check)
@@ -286,8 +308,8 @@ private func aiStartupAndPersistenceTests(_ check: @MainActor (@autoclosure () -
 
     var simPolicy = AIPolicy.preset(.simOnly)
     simPolicy.guardrails.requirePerEnableApproval = false
-    check(first.applyAIPolicy(simPolicy) && first.startAIListening(),
-          "AI 开启 Sim-Only 并监听成功")
+    let persistStartErr = applyPolicyAndStartAIListening(first, policy: simPolicy)
+    check(persistStartErr == nil, "AI 开启 Sim-Only 并监听成功（\(persistStartErr ?? "ok")）")
     check(first.aiState.configuredLevel == .simOnly && first.aiState.listening,
           "AI 已进入 Sim-Only 监听态")
 
@@ -856,7 +878,8 @@ private func aiLeaseTimersAndCircuitBreakerTests(_ check: @MainActor (@autoclosu
         policy.guardrails.leaseIntervalSeconds = 1.0
         policy.guardrails.idleRevokeSeconds = 10.0
         policy.guardrails.nt4WritePrefixAllowlist = ["/Tuning/"]
-        check(model.applyAIPolicy(policy) && model.startAIListening(), "AI 时钟测试启动监听")
+        let clockStartErr = applyPolicyAndStartAIListening(model, policy: policy)
+        check(clockStartErr == nil, "AI 时钟测试启动监听（\(clockStartErr ?? "ok")）")
 
         var ipcOptions = AIIPCClient.Options()
         ipcOptions.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
@@ -1061,8 +1084,8 @@ private func aiIssue307ModeSetRaceTests(_ check: @MainActor (@autoclosure () -> 
     model.commState = .connected(host: "127.0.0.1")
     model.robotTrace.hasRobotCode = true
     model.setMode(.teleoperated)
-    guard model.applyAIPolicy(simPolicy), model.startAIListening() else {
-        check(false, "#307 启动本机监听")
+    if let err = applyPolicyAndStartAIListening(model, policy: simPolicy) {
+        check(false, "#307: \(err)")
         return
     }
     defer { _ = model.cutOffAI() }
@@ -1607,8 +1630,8 @@ private func aiIssue367PendingModeEnableTests(_ check: @MainActor (@autoclosure 
         model.commState = .connected(host: "127.0.0.1")
         model.robotTrace.hasRobotCode = true
         model.setMode(.teleoperated)
-        guard model.applyAIPolicy(simPolicy), model.startAIListening() else {
-            check(false, "#367 启动本机监听")
+        if let err = applyPolicyAndStartAIListening(model, policy: simPolicy) {
+            check(false, "#367: \(err)")
             return
         }
         defer { _ = model.cutOffAI() }
@@ -1725,8 +1748,8 @@ private func aiIssue367PendingModeEnableTests(_ check: @MainActor (@autoclosure 
             check(false, "#367(udp): 本机仿真机器人建链")
             return
         }
-        guard model.applyAIPolicy(simPolicy), model.startAIListening() else {
-            check(false, "#367(udp): 启动本机监听")
+        if let err = applyPolicyAndStartAIListening(model, policy: simPolicy) {
+            check(false, "#367(udp): \(err)")
             return
         }
 
@@ -1774,6 +1797,348 @@ private func aiIssue367PendingModeEnableTests(_ check: @MainActor (@autoclosure 
         }
     } catch {
         check(false, "#367(udp): 回环模拟器异常 \(error)")
+    }
+}
+
+// MARK: 8e-2. #431 宿主对象回收、切断/停机审计写锁即时释放与 startAIListening 失败诊断保留
+
+@MainActor
+private func aiIssue431HostLifecycleAndAuditLockTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let root = makeShortTempDir("msai-431") else { check(false, "#431 夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    var simPolicy = AIPolicy.preset(.simOnly)
+    simPolicy.guardrails.requirePerEnableApproval = false
+
+    func makeReadyModel(in dir: URL, client: DSClient = DSClient()) -> DSModel {
+        let model = makeTestAIModel(dir: dir, client: client)
+        model.aiLifecycleMonitorOverrideForTest = true
+        model.manualIP = "127.0.0.1"
+        model.protocolKind = .ni
+        model.commState = .connected(host: "127.0.0.1")
+        model.robotTrace.hasRobotCode = true
+        return model
+    }
+
+    func writerLockIsFree(in dir: URL) -> Bool {
+        guard let probe = try? AIAuditLog(directory: dir) else { return false }
+        let writable = !probe.isReadOnly && probe.isWriteHealthy
+        probe.close()
+        return writable
+    }
+
+    // 1) DSModel 与 DSClient 之间不得存在强引用环：释放 DSModel 后 DSClient 与 AIDesktopHost 必须同步回收
+    do {
+        let dir = root.appendingPathComponent("dealloc", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        weak var weakModel: DSModel?
+        weak var weakClient: DSClient?
+        autoreleasepool {
+            let client = DSClient()
+            let model = makeReadyModel(in: dir, client: client)
+            weakClient = client
+            weakModel = model
+            let deallocStartErr = applyPolicyAndStartAIListening(model, policy: simPolicy)
+            check(deallocStartErr == nil, "#431(dealloc): 初始宿主启动监听（\(deallocStartErr ?? "ok")）")
+            _ = model.cutOffAI()
+        }
+        check(weakModel == nil && weakClient == nil,
+              "#431(dealloc): DSModel 释放后不得经 aiHost<->client 循环引用泄漏（modelNil=\(weakModel == nil), clientNil=\(weakClient == nil)）")
+    } catch {
+        check(false, "#431(dealloc): 异常 \(error)")
+    }
+
+    // 2) 策略切回 Off、主窗口关闭与退出生命周期边界：关闭监听同时必须立即释放审计写锁，不阻挡后继宿主监听
+    let shutdownPaths: [(String, @MainActor (DSModel) -> Void)] = [
+        ("policyOff", { model in _ = model.applyAIPolicy(.default) }),
+        ("windowClosed", { model in model.handleMainWindowWillClose() }),
+        ("appQuit", { model in model.handleAppWillTerminate() }),
+    ]
+    for (label, shutdown) in shutdownPaths {
+        do {
+            let dir = root.appendingPathComponent("shutdown-\(label)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let first = makeReadyModel(in: dir)
+            let firstStartErr = applyPolicyAndStartAIListening(first, policy: simPolicy)
+            check(firstStartErr == nil, "#431(\(label)): 首个宿主启动监听（\(firstStartErr ?? "ok")）")
+            shutdown(first)
+            check(!first.aiState.listening && first.aiState.configuredLevel == .off,
+                  "#431(\(label)): 关闭后已停监听并归零为 Off")
+            check(writerLockIsFree(in: dir),
+                  "#431(\(label)): 关闭后审计目录写锁立即释放（即使原宿主对象仍存活）")
+
+            let second = makeReadyModel(in: dir)
+            let secondStartErr = applyPolicyAndStartAIListening(second, policy: simPolicy)
+            check(secondStartErr == nil, "#431(\(label)): 后继宿主同目录立即启动监听成功（\(secondStartErr ?? "ok")）")
+            _ = second.cutOffAI()
+            _ = first // 明确让首个宿主在后继宿主接管期间保持存活
+        } catch {
+            check(false, "#431(\(label)): 异常 \(error)")
+        }
+    }
+
+    // 3) 存在活跃 IPC 会话并刚触发异步审计写入时调用 cutOffAI()：即使旧 serve/accept 线程仍在收尾，
+    //    写锁也必须同步释放，保证同宿主重开与后继宿主接管（与 #367 -> #367(udp) 同目录交接同形）连续稳定成功
+    do {
+        let dir = root.appendingPathComponent("handoff-active", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var retainedPrevious: [DSModel] = []
+        for round in 1...8 {
+            let host = makeReadyModel(in: dir)
+            if let err = applyPolicyAndStartAIListening(host, policy: simPolicy) {
+                check(false, "#431(handoff-\(round)): \(err)")
+                break
+            }
+            var opts = AIIPCClient.Options()
+            opts.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+            let ipc = AIIPCClient(
+                endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path),
+                options: opts
+            )
+            try ipc.connect()
+            _ = try? callIPC(ipc, model: host, method: "mode.set", params: ["mode": "autonomous"])
+            // 保持对端连接在线的情况下直接触发 cutOffAI()，复现 serve() 退场与 auditEventQueue 仍持旧引用的竞态窗口
+            check(host.cutOffAI(), "#431(handoff-\(round)): 在线会话切断成功（\(aiDiagnosticDetail(host))）")
+            ipc.close()
+            check(writerLockIsFree(in: dir),
+                  "#431(handoff-\(round)): cutOffAI 返回瞬间审计目录写锁即已释放")
+            retainedPrevious.append(host)
+        }
+        // 同一宿主切断后立即重开监听也必须成功
+        if let last = retainedPrevious.last {
+            let relistenErr = applyPolicyAndStartAIListening(last, policy: simPolicy)
+            check(relistenErr == nil, "#431(relisten-same): 同宿主切断后立即重开监听成功（\(relistenErr ?? "ok")）")
+            _ = last.cutOffAI()
+        }
+        // 待审批阻塞期间（serve 线程正停在 20ms 轮询等待审批）直接 cutOffAI：返回瞬间写锁即释放，不等待对端关闭
+        let askHost = makeReadyModel(in: dir)
+        let askStartErr = applyPolicyAndStartAIListening(askHost, policy: .preset(.askBeforeAct))
+        check(askStartErr == nil, "#431(pending-cutoff): 待审批切断前置监听（\(askStartErr ?? "ok")）")
+        var askOpts = AIIPCClient.Options()
+        askOpts.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+        let askIPC = AIIPCClient(
+            endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path),
+            options: askOpts
+        )
+        try askIPC.connect()
+        let pendingDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = try? askIPC.call("enable", params: ["duration": 2])
+            pendingDone.signal()
+        }
+        check(pumpMainRunLoop(askHost, timeout: 2.0, until: { !askHost.aiState.pendingApprovals.isEmpty }),
+              "#431(pending-cutoff): enable 已进入待审批队列")
+        check(askHost.cutOffAI(), "#431(pending-cutoff): 待审批期间 cutOffAI 成功")
+        check(writerLockIsFree(in: dir), "#431(pending-cutoff): 待审批期间 cutOffAI 返回瞬间审计写锁即已释放")
+        let nextAfterPending = makeReadyModel(in: dir)
+        let nextStartErr = applyPolicyAndStartAIListening(nextAfterPending, policy: simPolicy)
+        check(nextStartErr == nil, "#431(pending-cutoff): 后继宿主立即接管监听成功（\(nextStartErr ?? "ok")）")
+        _ = nextAfterPending.cutOffAI()
+        askIPC.close()
+        _ = pendingDone.wait(timeout: .now() + 2.0)
+        _ = retainedPrevious.count
+    } catch {
+        check(false, "#431(handoff): 异常 \(error)")
+    }
+
+    // 4) 失败诊断回归：当目录确被其他活跃写入者占用时，失败断言必须保留底层 aiLastError（不丢失错误原因）
+    do {
+        let dir = root.appendingPathComponent("busy-diag", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let owner = try AIAuditLog(directory: dir)
+        defer { owner.close() }
+        let blocked = makeReadyModel(in: dir)
+        let diagError = applyPolicyAndStartAIListening(blocked, policy: simPolicy)
+        check(diagError != nil, "#431(busy-diag): 审计目录被另一写入者占用时拒绝启动监听")
+        check(blocked.aiLastError != nil && !blocked.aiLastError!.isEmpty,
+              "#431(busy-diag): startAIListening 失败后保留非空 aiLastError")
+        check(diagError?.contains("启动本机监听失败") == true
+              && diagError?.contains("aiLastError=\(blocked.aiLastError ?? "")") == true,
+              "#431(busy-diag): 失败诊断信息完整包含底层 aiLastError（实际：\(diagError ?? "nil")）")
+        _ = blocked.cutOffAI()
+    } catch {
+        check(false, "#431(busy-diag): 异常 \(error)")
+    }
+}
+
+// MARK: 8e-3. #440 回归：AI 失能/撤租/断会话后，过期 MainActor enabled=true 不得复活控制快照使能位
+
+@MainActor
+private func aiIssue440DisableResurrectionTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let root = makeShortTempDir("msai-440-latch") else { check(false, "#440(latch) 夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    func callWithoutDrainingMainActor(_ ipc: AIIPCClient, method: String, params: AIJSON = [:]) -> AIJSON? {
+        final class Box: @unchecked Sendable {
+            let lock = NSLock()
+            var value: AIJSON?
+            func set(_ v: AIJSON?) { lock.lock(); value = v; lock.unlock() }
+            func get() -> AIJSON? { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            box.set(try? ipc.call(method, params: params))
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + 3.0) == .success else { return nil }
+        return box.get()
+    }
+
+    var simPolicy = AIPolicy.preset(.simOnly)
+    simPolicy.guardrails.requirePerEnableApproval = false
+    simPolicy.guardrails.leaseIntervalSeconds = 1.0
+
+    // 1) IPC disable 后在异步 syncStateFromAIHost 到达前触发 50Hz pollAndPublishSnapshot 与遥测 didSet
+    do {
+        let dir = root.appendingPathComponent("ipc-disable", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let robot = AISimRobot()
+        try robot.start()
+        defer { robot.stop() }
+        guard let endpoint = robot.endpoint else { check(false, "#440(latch): 仿真端点不可用"); return }
+        let client = DSClient()
+        client.updateConfig { c in
+            c.controlPort = endpoint.controlPort
+            c.responsePort = 0
+            c.tcpPort = 0
+        }
+        let model = makeTestAIModel(dir: dir, client: client, ntPort: endpoint.ntPort)
+        model.aiLifecycleMonitorOverrideForTest = true
+        model.manualIP = "127.0.0.1"
+        model.protocolKind = .ni
+        model.startClientForAITest()
+        defer {
+            _ = model.cutOffAI()
+            model.stopClientForAITest()
+        }
+        guard pumpMainRunLoop(model, timeout: 3.0, until: {
+            model.commConnected && model.robotTrace.hasRobotCode && model.watchdogHealthy
+        }) else {
+            check(false, "#440(latch): 回环仿真建链失败")
+            return
+        }
+        if let err = applyPolicyAndStartAIListening(model, policy: simPolicy) {
+            check(false, "#440(latch): \(err)")
+            return
+        }
+        var opts = AIIPCClient.Options()
+        opts.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+        let ipc = AIIPCClient(endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path), options: opts)
+        try ipc.connect()
+        defer { ipc.close() }
+
+        // 1a) IPC disable 后未排空主线程通知时立即 50Hz pollAndPublishSnapshot（复现 #440 6 项连锁失败首因）
+        _ = try callIPC(ipc, model: model, method: "enable", params: ["duration": 3])
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && robot.isEnabledNow }),
+              "#440(poll): 前置 AI 已使能且仿真端确认")
+        let disableReply = callWithoutDrainingMainActor(ipc, method: "disable")
+        check(disableReply?["disabled"] == true, "#440(poll): IPC disable 已在宿主侧完成撤租")
+        check(model.enabled, "#440(poll): 主线程尚未排空异步通知，model.enabled 仍为过期 true")
+        model.pollAndPublishSnapshot()
+        check(!model.latestPublishedSnapshotEnabled && !model.enabled,
+              "#440(poll): 50Hz poll 不得把过期 model.enabled=true 写回控制快照（snap=\(model.latestPublishedSnapshotEnabled), model=\(model.enabled)）")
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { !model.enabled && !robot.isEnabledNow && !model.robotStatus.enabled }),
+              "#440(poll): 仿真机器人确认失能")
+
+        // 1b) IPC disable 后未排空主线程通知时立即触发遥测 didSet（syncAIContextMirror -> updateContextFromMainActor）
+        _ = try callIPC(ipc, model: model, method: "enable", params: ["duration": 3])
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { model.enabled && robot.isEnabledNow }),
+              "#440(didSet): 前置 AI 再次使能")
+        let disableReply2 = callWithoutDrainingMainActor(ipc, method: "disable")
+        check(disableReply2?["disabled"] == true, "#440(didSet): IPC disable 已完成撤租")
+        check(model.enabled, "#440(didSet): 主线程仍持过期 model.enabled=true")
+        model.robotStatus.enabled = true
+        check(!model.latestPublishedSnapshotEnabled && !model.enabled,
+              "#440(didSet): 遥测 didSet 不得把过期 model.enabled=true 写回控制快照（snap=\(model.latestPublishedSnapshotEnabled), model=\(model.enabled)）")
+        check(pumpMainRunLoop(model, timeout: 2.0, until: { !model.enabled && !robot.isEnabledNow && !model.robotStatus.enabled }),
+              "#440(didSet): 仿真机器人确认失能")
+    } catch {
+        check(false, "#440(ipc-disable): 异常 \(error)")
+    }
+
+    // 2) 租约到期与 IPC 会话断开后，未排空主线程通知前触发 50Hz poll 不得复活使能；同步失能后人工与 Practice 使能照常可用
+    do {
+        let dir = root.appendingPathComponent("lease-and-detach", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let clock = AIManualClock()
+        let client = DSClient()
+        let model = makeTestAIModel(dir: dir, client: client, clock: clock)
+        model.aiLifecycleMonitorOverrideForTest = true
+        model.manualIP = "127.0.0.1"
+        model.protocolKind = .ni
+        model.commState = .connected(host: "127.0.0.1")
+        model.robotTrace.hasRobotCode = true
+        if let err = applyPolicyAndStartAIListening(model, policy: simPolicy) {
+            check(false, "#440(lease-detach): \(err)")
+            return
+        }
+        defer { _ = model.cutOffAI() }
+
+        var opts = AIIPCClient.Options()
+        opts.tokenFilePath = dir.appendingPathComponent("ai-cli.token").path
+        let ipc1 = AIIPCClient(endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path), options: opts)
+        try ipc1.connect()
+        defer { ipc1.close() }
+
+        // 2a) 租约到期由控制环 snapshotProvider 发现并停机，主线程仍持过期 enabled=true 时 50Hz poll 不得复活使能
+        _ = try callIPC(ipc1, model: model, method: "enable", params: ["duration": 3])
+        check(pumpMainRunLoop(model, timeout: 1.5, until: { model.enabled && model.aiEngaged }),
+              "#440(lease-expired): 前置 AI 使能已同步到主线程")
+        clock.advance(by: 1.1)
+        let expiredSnap = client.snapshotProvider()
+        check(!expiredSnap.control.enabled && !model.aiEngaged, "#440(lease-expired): 控制环读快照时立即触发租约到期失能")
+        check(model.enabled, "#440(lease-expired): 主线程尚未排空通知，model.enabled 仍为过期 true")
+        model.pollAndPublishSnapshot()
+        check(!model.latestPublishedSnapshotEnabled && !model.enabled,
+              "#440(lease-expired): 租约到期后 50Hz poll 保持失能不复活（snap=\(model.latestPublishedSnapshotEnabled), model=\(model.enabled)）")
+        check(model.resumeAI(), "#440(lease-expired): 租约到期后允许恢复 AI（\(aiDiagnosticDetail(model))）")
+
+        // 2b) AI 会话异常断开触发 aiDetach 后，主线程仍持过期 enabled=true 时 50Hz poll 不得复活使能
+        _ = try callIPC(ipc1, model: model, method: "enable", params: ["duration": 3])
+        check(pumpMainRunLoop(model, timeout: 1.5, until: { model.enabled && model.aiEngaged }),
+              "#440(session-closed): 前置 AI 再次使能")
+        ipc1.close()
+        let detachDeadline = Date().addingTimeInterval(2.0)
+        while model.aiEngaged && Date() < detachDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        check(!model.aiEngaged, "#440(session-closed): 宿主已检测到对端断开并撤租")
+        check(model.enabled, "#440(session-closed): 主线程尚未排空通知，model.enabled 仍为过期 true")
+        model.pollAndPublishSnapshot()
+        check(!model.latestPublishedSnapshotEnabled && !model.enabled,
+              "#440(session-closed): 会话断开后 50Hz poll 保持失能不复活（snap=\(model.latestPublishedSnapshotEnabled), model=\(model.enabled)）")
+        check(model.resumeAI(), "#440(session-closed): 会话断开清理后允许恢复 AI（\(aiDiagnosticDetail(model))）")
+
+        // 2c) 阳性对照：AI 快速 enable+disable（主线程全程未见 enabled=true）后，人工与 Practice 使能均不被闩锁误伤
+        let ipc2 = AIIPCClient(endpoint: AILocalEndpoint(address: dir.appendingPathComponent("ai-cli.sock").path), options: opts)
+        try ipc2.connect()
+        defer { ipc2.close() }
+        check(callWithoutDrainingMainActor(ipc2, method: "enable", params: ["duration": 3]) != nil,
+              "#440(positive): AI 快速使能成功")
+        check(callWithoutDrainingMainActor(ipc2, method: "disable")?["disabled"] == true,
+              "#440(positive): AI 立即失能成功")
+        check(!model.enabled, "#440(positive): 主线程期间保持 enabled=false")
+        model.setEnabled(true)
+        check(model.enabled && model.latestPublishedSnapshotEnabled,
+              "#440(positive): 人工显式使能照常放行")
+        model.setEnabled(false)
+        check(model.resumeAI(), "#440(positive): 操作员失能暂停 AI 后恢复供 Practice 对照")
+
+        // Practice 自动使能（soundSource == .automatic）在 AI 快速 enable+disable 后同样正常放行
+        check(callWithoutDrainingMainActor(ipc2, method: "enable", params: ["duration": 3]) != nil,
+              "#440(positive-practice): AI 快速使能成功")
+        check(callWithoutDrainingMainActor(ipc2, method: "disable")?["disabled"] == true,
+              "#440(positive-practice): AI 立即失能成功")
+        model.practiceSeasonYear = 2025
+        model.practiceStartDelay = 0
+        model.practiceAutoTime = 2
+        model.startPractice()
+        check(model.practiceActive && model.enabled && model.latestPublishedSnapshotEnabled,
+              "#440(positive-practice): Practice 自动使能照常放行")
+        model.aStop()
+    } catch {
+        check(false, "#440(lease-detach): 异常 \(error)")
     }
 }
 
@@ -2262,8 +2627,8 @@ func aiIssue403EnableDenialLocalizationTests(_ check: @MainActor (@autoclosure (
     model.robotTrace.hasRobotCode = true
     var simPolicy = AIPolicy.preset(.simOnly)
     simPolicy.guardrails.requirePerEnableApproval = false
-    guard model.applyAIPolicy(simPolicy), model.startAIListening() else {
-        check(false, "#403: 启动本机 AI 监听")
+    if let err = applyPolicyAndStartAIListening(model, policy: simPolicy) {
+        check(false, "#403: \(err)")
         return
     }
     defer { _ = model.cutOffAI() }
@@ -2610,7 +2975,8 @@ func aiIssue397IdleCountdownUITests(_ check: @MainActor (@autoclosure () -> Bool
               "#397 Off 视图：显示无活跃使能租约且不显示空闲倒计时")
 
         // 2b) 默认 Read-Only：推进 2 小时仍无倒计时、0 次周期刷新；但事件推送（会话接入、拒绝触发熔断）仍即时更新
-        check(model.applyAIPolicy(.headlessReadOnly) && model.startAIListening(), "#397 默认 Read-Only 启动监听")
+        let roStartErr = applyPolicyAndStartAIListening(model, policy: .headlessReadOnly)
+        check(roStartErr == nil, "#397 默认 Read-Only 启动监听（\(roStartErr ?? "ok")）")
         clock.advance(by: 7_200)
         model.pollAndPublishSnapshot()
         let roTicks = countPeriodicRefreshes(8)
@@ -2859,7 +3225,8 @@ private func aiCLIInstallAndHealthTests(_ check: @MainActor (@autoclosure () -> 
         model.manualIP = "127.0.0.1"
         model.commState = .connected(host: "127.0.0.1")
         model.robotTrace.hasRobotCode = true
-        check(model.applyAIPolicy(.headlessReadOnly) && model.startAIListening(), "CLI 测试开启只读监听")
+        let cliStartErr = applyPolicyAndStartAIListening(model, policy: .headlessReadOnly)
+        check(cliStartErr == nil, "CLI 测试开启只读监听（\(cliStartErr ?? "ok")）")
 
         check(model.runAICLIAction(.install), "安装受控 CLI 软链接成功")
         check(model.aiCLIHealth?.installed == true && model.aiCLIHealth?.onPath == true

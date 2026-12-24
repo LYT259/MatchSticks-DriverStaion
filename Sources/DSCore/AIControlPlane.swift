@@ -255,6 +255,10 @@ public final class AIControlPlane: @unchecked Sendable {
         let generation: UInt64
         let linkGeneration: UInt64
         var cancellation: AIDenial?
+        /// 本试验自己在 armForRunStep 里拿到的租约号；nil 表示还在准备期，尚未持有本试验的租约
+        var armedLeaseID: Int64? = nil
+        /// 已使能试验的持有者不带原因自己收尾时，endControl 已完成失能/释放租约/审计，把正常收尾原因留给引擎出终帧
+        var ownerWrapUp: String? = nil
     }
     private var runStepOwner: RunStepOwner?
     private var nextRunStepGeneration: UInt64 = 0
@@ -525,6 +529,10 @@ public final class AIControlPlane: @unchecked Sendable {
             runStepOwner?.cancellation = separateTrialStop.denial
         } else if let code, runStepOwner?.cancellation == nil {
             runStepOwner?.cancellation = AIDenial(code: code, reason: reason)
+        }
+        if code == nil, runStepOwner?.cancellation == nil, let trialLease = owner?.armedLeaseID,
+           trialLease == endedLeaseID {
+            runStepOwner?.ownerWrapUp = reason
         }
         armed = false
         armedLeaseID = nil
@@ -872,6 +880,8 @@ public final class AIControlPlane: @unchecked Sendable {
     /// 租约与登记中的试验各按各的归属记（ADR-0023 第 4 节，#402）：调用方是哪一份的主人，哪一份就按持有者自己收尾记；
     /// 不是它的主人，那一份就是被另一个会话的停机请求中止的。两份属于不同会话时说法可以不一样，
     /// 由 endControlOnQueue 分别落到 lastEnd、审计与试验的取消原因上。
+    /// run.step 已使能且租约就是它自己的时不带原因自停按无错误码的 disabled_by_owner 收尾（#427）；
+    /// 准备期尚未持有本试验租约的试验取消仍留下取消原因，绝不放行旧使能包（#370）。
     private func disable(session: String, reason: String? = nil) -> AIJSON {
         let lease = leaseGuard.activeLease
         stateLock.lock()
@@ -885,30 +895,39 @@ public final class AIControlPlane: @unchecked Sendable {
         let ownsTrial = owner?.session == session
         let byOwner = ownsLease || ownsTrial
         let ownerReason = byOwner ? reason.flatMap { Self.stopIdentifier($0) } : nil
-        // 试验的主人自己停掉试验：按人工中止记账。准备期还没有租约，也要给登记留下取消原因（#370）
+        // 试验正在使能且当前租约就是它自己 arm 的那一份（区别于准备期、准备期借用的同会话先前租约、别人的租约）
+        let trialOwnsActiveLease = ownsTrial && owner?.armedLeaseID != nil && lease?.id == owner?.armedLeaseID
+        // 准备期试验取消仍须带错误码留下取消原因（#370）；已使能且租约自己的试验由主人不带原因自停走正常收尾
         let ownTrialEnding = AIDenial(code: .abortedByHuman, reason: ownerReason ?? "disabled_by_owner")
         let foreignEnding = AIDenial(code: .abortedByStopRequest, reason: "disabled_by_stop_request")
         // 控制本身（租约、使能位、Practice）怎么结束；trialStop 是登记中试验另有的一种说法（nil = 与控制相同）
         var stopCode: AIErrorCode?
         var stopReason: String
         var trialStop: (session: String, denial: AIDenial)?
-        if lease == nil {
+        if trialOwnsActiveLease {
+            // 租约就是这份已使能试验自己的：试验与租约同一种结束，不带原因是正常收尾（无错误码，#427）
+            stopCode = ownerReason != nil ? .abortedByHuman : nil
+            stopReason = ownerReason ?? "disabled_by_owner"
+            trialStop = nil
+        } else if lease == nil {
             // 没有租约、只有一份试验：控制本身的结束就是这份试验的结束
             let choice = ownsTrial ? ownTrialEnding : foreignEnding
             (stopCode, stopReason) = (choice.code, choice.reason)
-        } else if ownsLease, ownsTrial {
-            // 租约就是这份试验自己的：同一种结束
-            (stopCode, stopReason) = (ownTrialEnding.code, ownTrialEnding.reason)
-        } else if ownsLease {
-            // 持有者自己收尾：不带原因是正常收尾，没有错误码
-            stopCode = ownerReason != nil ? .abortedByHuman : nil
-            stopReason = ownerReason ?? "disabled_by_owner"
-            // 另一个会话的准备试验：对它来说这是一次停机请求
-            if let owner { trialStop = (owner.session, foreignEnding) }
+            trialStop = nil
         } else {
-            // 别人停的：租约是被停机请求中止的。试验的主人停掉自己的试验，不把别人的租约记成持有者自己收尾
-            (stopCode, stopReason) = (foreignEnding.code, foreignEnding.reason)
-            if let owner, ownsTrial { trialStop = (owner.session, ownTrialEnding) }
+            // 租约按租约归属记、尚未持有本试验租约的试验按试验归属记（#402 / #370）
+            if ownsLease {
+                stopCode = ownerReason != nil ? .abortedByHuman : nil
+                stopReason = ownerReason ?? "disabled_by_owner"
+            } else {
+                (stopCode, stopReason) = (foreignEnding.code, foreignEnding.reason)
+            }
+            let trialDenial = ownsTrial ? ownTrialEnding : foreignEnding
+            if let owner, trialDenial.code != stopCode || trialDenial.reason != stopReason {
+                trialStop = (owner.session, trialDenial)
+            } else {
+                trialStop = nil
+            }
         }
         endControlOnQueue(stopCode, stopReason, trialStop: trialStop)
         stateLock.lock()
@@ -1099,7 +1118,7 @@ public final class AIControlPlane: @unchecked Sendable {
     }
 
     /// 试验结束：属于这个会话与代际的使能立即收尾，自有输入无条件归零，试验位放开。幂等。
-    /// 如果停止已经落在登记上，把它交给引擎，正常收尾不能覆盖先到的停止原因。
+    /// 如果停止已经落在登记上（或已按持有者收尾走过 endControl），把它交给引擎，正常收尾不能覆盖先到的停止原因。
     @discardableResult
     func finishRunStep(session: String, generation: UInt64, code: AIErrorCode?, reason: String) -> AIDenial? {
         queue.sync {
@@ -1109,10 +1128,11 @@ public final class AIControlPlane: @unchecked Sendable {
                 return nil
             }
             let cancellation = owner.cancellation
+            let ownerWrapUp = owner.ownerWrapUp
             stateLock.unlock()
             let lease = leaseGuard.activeLease
-            // 外部停止已经走过 endControl；这里不重复撤租、补帧或写审计。主动 abort 的准备阶段尚未走过，要在这里收尾。
-            if cancellation == nil, lease?.session == session || lease == nil {
+            // 外部停止或持有者自己收尾已经走过 endControl；这里不重复撤租、补帧或写审计。尚未收尾的登记在这里收尾。
+            if cancellation == nil, ownerWrapUp == nil, lease?.session == session || lease == nil {
                 endControlOnQueue(code, reason)
             }
             if lease == nil || lease?.session == session { arbitrator.clear() }
@@ -1129,7 +1149,25 @@ public final class AIControlPlane: @unchecked Sendable {
             let denial = runStepInactiveDenialLocked(session: session, generation: generation)
             stateLock.unlock()
             if let denial { throw denial }
-            return try arm(session: session, mode: mode, duration: duration)
+            let lease = try arm(session: session, mode: mode, duration: duration)
+            stateLock.lock()
+            if runStepOwner?.session == session, runStepOwner?.generation == generation {
+                runStepOwner?.armedLeaseID = lease.id
+            }
+            stateLock.unlock()
+            return lease
+        }
+    }
+
+    /// 试验已使能且租约是它自己的，持有者不带原因自己收尾：endControl 已做完失能、释放租约与审计，
+    /// 把正常收尾原因交给引擎出无错误码的终帧（引擎据此直接 finish，不再走租约丢失分支）。
+    func runStepOwnerWrapUp(session: String, generation: UInt64) -> String? {
+        queue.sync {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            guard let owner = runStepOwner, owner.session == session, owner.generation == generation,
+                  owner.cancellation == nil else { return nil }
+            return owner.ownerWrapUp
         }
     }
 

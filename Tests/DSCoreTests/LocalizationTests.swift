@@ -4,7 +4,7 @@
 // 格式键与 %% 字面百分号、未命中回退中文键、WebUI 首页双语与 ?lang= 覆盖。
 
 import Foundation
-import DSCore
+@testable import DSCore
 
 func languageResolveTests() {
     check(LanguageManager.resolve(mode: .chinese, preferred: ["ja-JP"]) == .chinese, "手动中文优先于系统语言")
@@ -90,9 +90,38 @@ func enTableTests() {
     check(SafetyGate.evaluateEnable(unavailable) == .deny(reason:
         "Global E-Stop is unavailable. Open Permissions & Help, allow Input Monitoring, and check again."),
           "未就绪门禁提供英文授权说明")
+    check(tr("无机器人连接") == "No Robot Connection", "#437 en 表含「无机器人连接」")
+    check(tr("UDP 机器人直连：%@ → 网卡 %@（索引 %d）", "10.0.0.2", "en0", 3)
+          == "UDP robot direct route: 10.0.0.2 → interface en0 (index 3)", "#437 en 表含「UDP 机器人直连」格式串")
     LanguageManager.shared.setMode(.chinese)
     check(SafetyGate.evaluateEnable(unavailable) == .deny(reason:
         "全局急停监听未就绪。请在「权限与帮助」开启输入监控并重新检测。"), "未就绪门禁提供中文授权说明")
+}
+
+/// 运行时加载的英文表必须与当前源码树 en.lproj/Localizable.strings 逐键一致（防旧资源包副本、空表或解析遗漏）。
+func localizationRuntimeTableTests() {
+    let root = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let sourceURL = root.appendingPathComponent("Sources/DSCore/Resources/en.lproj/Localizable.strings")
+    guard let sourceText = try? String(contentsOf: sourceURL, encoding: .utf8) else {
+        check(false, "源码 en.lproj/Localizable.strings 必须可读")
+        return
+    }
+    let expected = OpenStepStringsTable.parse(sourceText)
+    check(!expected.isEmpty, "源码英文表非空")
+    check(DSCoreResources.current != nil, "DSCoreResources 资源包定位成功")
+    #if canImport(Darwin)
+    check(DSCoreResources.libraryDirectory != nil, "DSCoreResources 能从所属镜像解析出目录（非堆指针 dladdr）")
+    #endif
+    let loaded = EnglishStrings.load()
+    check(loaded.count == expected.count, "运行时英文表键数与源码一致（loaded \(loaded.count) vs source \(expected.count)）")
+    let mismatched = expected.filter { loaded[$0.key] != $0.value }.map(\.key)
+    check(mismatched.isEmpty, "运行时英文表没有缺失或与源码不一致的键（前 5 个：\(mismatched.prefix(5))）")
+    check(loaded["无机器人连接"] == "No Robot Connection"
+          && loaded["UDP 机器人直连：%@ → 网卡 %@（索引 %d）"] == "UDP robot direct route: %1$@ → interface %2$@ (index %3$d)",
+          "#437 两条文案都在运行时英文表中")
 }
 
 func localizationSourceCoverageTests() {

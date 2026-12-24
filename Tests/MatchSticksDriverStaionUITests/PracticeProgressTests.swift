@@ -14,20 +14,40 @@ func practiceProgressTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     defer { TestSettingsSuite.delete(suiteName) }
 
     // ===== A. 主线程停顿跨越阶段边界：恢复后进入正确阶段 =====
-    // 定时器已挂在 .common 模式，但 NSTimer 在主线程停顿后只补发一次：固定 tick(0.1)
-    // 会让停顿 5.2s 跨过 5s 开始等待后仍停在「准备自动阶段」。
+    // 定时器是挂在 .common 模式的单次 Timer（间隔 0.1s，每次 tick 后重排）。主线程停顿 5.2s 跨过 5s
+    // 开始等待后，已到期定时器只负责唤醒一次；若状态机按固定步进而非真实 elapsed 推进，会停在开始等待。
+    // 等待策略：在有界超时内循环跑 runloop，直到定时器实际触发并离开开始等待（替代固定 20ms 单趟窗口，
+    // 防止主线程被抢占 / 定时器未对齐时误判），剩余时间按该次 tick 的真实单调时钟读数精确核对（#448）。
     let stalled = DSModel(settingsDefaults: suite, persistenceEnabled: false, globalStopTap: TestStopTap())
-    stalled.practiceStartDelay = 5
+    stalled.practiceStartDelay = 5   // 开始等待 5s，跨过它的主线程停顿为 5.2s；Auto 时长取模型 practiceAutoTime
     stalled.practiceCountdownSpeech = CountdownSpeechSpy()
     stalled.commState = .connected(host: "127.0.0.1")
+    var aClockReads: [TimeInterval] = []
+    stalled.practiceClock = {
+        let now = ProcessInfo.processInfo.systemUptime
+        aClockReads.append(now)
+        return now
+    }
     stalled.startPractice()
-    check(stalled.practicePhase == .delayBeforeAuto, "练习从开始等待进入")
-    Thread.sleep(forTimeInterval: 5.2)   // 模拟主线程被阻塞（拖窗口/菜单期间的同步工作）
-    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-    check(stalled.practicePhase == .autonomous,
-          "主线程停顿 0.5s 跨过 0.3s 开始等待后，恢复时按真实时间进入自动阶段（实际 \(stalled.practicePhase.rawValue)）")
-    check(stalled.practiceRemaining > 14.5 && stalled.practiceRemaining < 14.9,
-          "恢复后的剩余时间按真实经过时间扣减（实际 \(stalled.practiceRemaining)）")
+    let aStartClock = aClockReads.first ?? 0
+    check(stalled.practicePhase == .delayBeforeAuto, "练习从开始等待进入（开始等待 5s）")
+    check(stalled.practiceTimerScheduledForTest, "练习定时器已挂到主 RunLoop")
+    let aReadsBeforeSleep = aClockReads.count
+    Thread.sleep(forTimeInterval: 5.2)   // 主线程真实阻塞 5.2s，跨过 5s 开始等待（模拟拖窗口/菜单等同步工作）
+    let aWaitDeadline = ProcessInfo.processInfo.systemUptime + 3.0
+    while stalled.practicePhase == .delayBeforeAuto, ProcessInfo.processInfo.systemUptime < aWaitDeadline {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    }
+    let aTimerFiredAfterStall = aClockReads.count > aReadsBeforeSleep
+    // 停顿结束后首个时钟读数即本次恢复 tick 在 practiceTick() 入口读到的 now（停顿期间主线程未跑代码）
+    let aTickClock = aTimerFiredAfterStall ? aClockReads[aReadsBeforeSleep] : aStartClock
+    let aElapsedAtResume = max(0, aTickClock - aStartClock)
+    let aExpectedRemaining = max(0, stalled.practiceAutoTime - max(0, aElapsedAtResume - stalled.practiceStartDelay))
+    check(aTimerFiredAfterStall && stalled.practicePhase == .autonomous,
+          "主线程停顿 5.2s 跨过 5s 开始等待后，有界等待定时器实际触发恢复并按真实时间进入自动阶段（实际 \(stalled.practicePhase.rawValue)，停顿后定时器已触发 \(aTimerFiredAfterStall)）")
+    check(aElapsedAtResume >= 5.19 && aElapsedAtResume < stalled.practiceStartDelay + stalled.practiceAutoTime &&
+          abs(stalled.practiceRemaining - aExpectedRemaining) < 0.05,
+          "恢复后的剩余时间按真实经过时间扣减（开始等待 5s、Auto \(stalled.practiceAutoTime)s，tick 距开始 \(String(format: "%.3f", aElapsedAtResume))s 应剩 \(String(format: "%.3f", aExpectedRemaining))，实际 \(stalled.practiceRemaining)）")
     stalled.aStop()
     check(!stalled.practiceActive && !stalled.enabled, "A-Stop 结束练习且不使能")
 

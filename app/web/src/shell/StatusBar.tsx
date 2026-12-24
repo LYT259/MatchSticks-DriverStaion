@@ -27,12 +27,12 @@ export function StatusBar({ status, derived, onNavigate, ai }: {
 }) {
   const aiBadge = ai ? deriveAIBadge(ai) : null;
   return (
-    <section className="status-bar hairline">
+    <section className={`status-bar hairline${aiBadge ? " has-ai-badge" : ""}`}>
       <div className="robot-status">
-        <span className="fs11 secondary">{t("机器人状态")}</span>
+        <span className="robot-status-title fs11 secondary">{t("机器人状态")}</span>
         <span className={`status-label tone-${derived.statusTone}`}>
           <Symbol name={derived.statusSymbol} size={14} weight="semibold" />
-          <span>{derived.statusText}</span>
+          <span className="status-label-text">{derived.statusText}</span>
         </span>
       </div>
       <div className="status-items">
@@ -50,12 +50,12 @@ export function StatusBar({ status, derived, onNavigate, ai }: {
           onClick={() => onNavigate("ai")}
         >
           <Symbol name={aiBadge.symbol} size={11} weight="medium" />
-          <span>{aiBadge.label}</span>
+          <span className="status-ai-badge-label">{aiBadge.label}</span>
         </button>
       ) : null}
       <div className="status-divider" />
       <div className="battery">
-        <span className="fs11 secondary">{t("机器人电池")}</span>
+        <span className="battery-label fs11 secondary">{t("机器人电池")}</span>
         <span className={`battery-value fs19 w-semibold tabular tone-${derived.batteryTone}`}>{derived.batteryText}</span>
       </div>
     </section>
