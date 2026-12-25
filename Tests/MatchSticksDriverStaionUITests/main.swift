@@ -122,6 +122,11 @@ struct UIStateTests {
             finish("Safety acceptance polish")
         }
 
+        if CommandLine.arguments.contains("--audio-only") {
+            audioOutputMuteTests(check)
+            finish("Audio mute and non-blocking playback")
+        }
+
         if CommandLine.arguments.contains("--ai-only") {
             aiControlPhase3Tests(check)
             finish("AI Phase 3 desktop control")
