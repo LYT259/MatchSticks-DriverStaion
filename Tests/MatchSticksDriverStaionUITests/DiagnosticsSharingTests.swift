@@ -1,5 +1,6 @@
 import AppKit
 import DSCore
+import Network
 
 // MARK: 共享诊断数据的应用层接线（DSModel + DiagnosticsUploader；ADR-0011 第三步）
 //
@@ -96,12 +97,14 @@ func diagnosticsSharingTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     func directory(_ label: String, _ kind: String) -> URL {
         root.appendingPathComponent("\(label)-\(kind)", isDirectory: true)
     }
+    /// 单测默认关闭真实系统 NWPathMonitor（monitorsSystemPath: false），网络事件一律经 simulatePathUpdateForTest / simulateNetworkChangeForTest 显式注入。
     func makeModel(_ label: String, transport: FakeDiagnosticsTransport, sharing: Bool = false, withEndpoint: Bool = true,
-                   endpoints: [URL]? = nil) -> DSModel {
+                   endpoints: [URL]? = nil, monitorsSystemPath: Bool = false) -> DSModel {
         let model = DSModel(globalStopTap: TestStopTap())
         model.estopSoundPlayer = {}
         model.startSessionRecording(directory: directory(label, "sessions"), outboxDirectory: directory(label, "outbox"),
-                                    transport: transport, endpoints: endpoints ?? (withEndpoint ? [endpoint] : []))
+                                    transport: transport, endpoints: endpoints ?? (withEndpoint ? [endpoint] : []),
+                                    monitorsSystemPath: monitorsSystemPath)
         if sharing { model.diagnosticsSharing = true }
         return model
     }
@@ -317,13 +320,16 @@ func diagnosticsSharingTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     settle()
     check(outboxEntries("restart").count == 1 && outboxEntries("restart")[0].hasSuffix(".msdiag"),
           "失败的请求体留在 Outbox（\(outboxEntries("restart"))）")
+    // 模拟旧进程退出：停掉旧上传器的在途与重试计时（不清队列），且 makeModel 已关闭其真实 NWPathMonitor，
+    // 保证读回期间旧上传器绝不会因迟到回调改写共享 queue.json
+    firstModel.diagnosticsUploaderForTest?.pause()
     // 新进程：先恢复设置（开关上次是开着的），再建上传器——与真实启动顺序一致
     let second = FakeDiagnosticsTransport()
     let secondModel = DSModel()
     secondModel.loadPersistedSettings()
     check(secondModel.diagnosticsSharing, "设置从上次的运行恢复：开关仍开着")
     secondModel.startSessionRecording(directory: directory("restart", "sessions"), outboxDirectory: directory("restart", "outbox"),
-                                      transport: second, endpoints: [endpoint])
+                                      transport: second, endpoints: [endpoint], monitorsSystemPath: false)
     secondModel.diagnosticsUploaderForTest?.clock = { restartNow }
     check(secondModel.diagnosticsPendingCount == 1, "新进程读回上次没发完的队列")
     check(second.requests.isEmpty, "读回时不立刻重发：上一份还在退避期内")
@@ -355,4 +361,172 @@ func diagnosticsSharingTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     rotate.answer(.success(200))
     settle()
     check(rotateModel.diagnosticsUploadedCount == 1 && rotateModel.diagnosticsPendingCount == 0, "绕回第一个地址后成功")
+
+    // ⑫ 网络路径回报与退避保护（#525）：初始回报、相同 .satisfied 重估与 .unsatisfied 都不清 503/429 退避；
+    // 只有 .unsatisfied → .satisfied 恢复跃迁或 .satisfied 下实质接口切换才 wake 并补发。全程注入受控路径与假时钟。
+    func snapshot(_ satisfied: Bool, _ interfaces: [(String, NWInterface.InterfaceType)] = [("en0", .wifi)]) -> DiagnosticsPathSnapshot {
+        DiagnosticsPathSnapshot(isSatisfied: satisfied,
+                                interfaces: Set(interfaces.map { DiagnosticsPathSnapshot.Interface(name: $0.0, type: $0.1) }))
+    }
+    func persistedNextAttempts(_ label: String) -> [Date?] {
+        let url = directory(label, "outbox").appendingPathComponent("queue.json")
+        guard let data = try? Data(contentsOf: url),
+              let state = try? JSONDecoder().decode(DiagnosticsQueueState.self, from: data) else { return [] }
+        return state.items.map(\.nextAttemptAt)
+    }
+
+    // ① 启动后的首次初始 .satisfied 回报（含在 503 退避写入后才迟到的初始回报）只记基线、不清退避
+    let pathNow = Date(timeIntervalSince1970: 1_764_100_000)
+    let initialT = FakeDiagnosticsTransport()
+    let initialModel = makeModel("path-initial", transport: initialT, sharing: true)
+    initialModel.diagnosticsUploaderForTest?.clock = { pathNow }
+    initialT.scripted = [.success(503)]
+    runSession(initialModel)
+    settle()
+    let initialBackoff: [Date?] = [pathNow.addingTimeInterval(60)]
+    check(initialT.requests.count == 1 && persistedNextAttempts("path-initial") == initialBackoff,
+          "初始回报前置：503 后已写入 60 秒退避并落盘")
+    initialModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(true))
+    settle()
+    check(initialT.requests.count == 1, "① 迟到的首次初始 .satisfied 回报不清 503 退避、不重发（\(initialT.requests.count) 次）")
+    check(persistedNextAttempts("path-initial") == initialBackoff, "① 初始 .satisfied 回报不改写落盘的退避到期时间")
+
+    // ② 相同 .satisfied 路径的重复重估回调不清 503 / 429 退避
+    initialModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(true))
+    initialModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(true))
+    settle()
+    check(initialT.requests.count == 1 && persistedNextAttempts("path-initial") == initialBackoff,
+          "② 相同 .satisfied 路径重复重估不清 503 退避")
+
+    var rateNow = Date(timeIntervalSince1970: 1_764_200_000)
+    let rateT = FakeDiagnosticsTransport()
+    let rateModel = makeModel("path-429", transport: rateT, sharing: true)
+    rateModel.diagnosticsUploaderForTest?.clock = { rateNow }
+    rateT.scripted = [.success(429), .success(429)]
+    runSession(rateModel)
+    rateModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(true)) // 基线
+    settle()
+    check(rateT.requests.count == 1, "② 前置：429 首次初始基线回报也不清退避（\(rateT.requests.count) 次请求）")
+    rateNow = rateNow.addingTimeInterval(61)
+    rateModel.diagnosticsUploaderForTest?.resume()
+    settle()
+    let rateBackoff: [Date?] = [rateNow.addingTimeInterval(300)]
+    check(rateT.requests.count == 2 && persistedNextAttempts("path-429") == rateBackoff,
+          "② 前置：429 第二次失败进入 300 秒指数退避（实际 \(rateT.requests.count) 次请求）")
+    for _ in 0..<5 {
+        rateModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(true))
+    }
+    settle()
+    check(rateT.requests.count == 2, "② 相同 .satisfied 重复重估不清 429 指数退避（\(rateT.requests.count) 次）")
+    check(persistedNextAttempts("path-429") == rateBackoff, "② 429 的 300 秒退避到期时间保持不变")
+
+    // ③ .unsatisfied 回调不清退避（含接口列表尚未清空但 status 非 satisfied 的情况）
+    rateModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(false))
+    rateModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(false, [("en0", .wifi)]))
+    rateModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(false))
+    settle()
+    check(rateT.requests.count == 2, "③ .unsatisfied 回调不清退避、不重发（\(rateT.requests.count) 次）")
+    check(persistedNextAttempts("path-429") == rateBackoff, "③ .unsatisfied 回调不改写落盘退避时间")
+
+    // ④ 真实断网恢复跃迁与 .satisfied 下实质接口切换确实 wake 并补发
+    let recoveryT = FakeDiagnosticsTransport()
+    let recoveryModel = makeModel("path-recovery", transport: recoveryT, sharing: true)
+    recoveryModel.diagnosticsUploaderForTest?.clock = { pathNow }
+    recoveryT.scripted = [.success(503)]
+    runSession(recoveryModel)
+    recoveryModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(true, [("en0", .wifi)])) // 基线
+    recoveryModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(false)) // 断网
+    settle()
+    check(recoveryT.requests.count == 1 && persistedNextAttempts("path-recovery") == initialBackoff,
+          "④ 前置：断网期间不唤醒、退避仍在")
+    recoveryModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(true, [("en0", .wifi)])) // 恢复为同一接口
+    check(recoveryT.requests.count == 2, "④ .unsatisfied → .satisfied 恢复跃迁立即 wake 并补发（\(recoveryT.requests.count) 次）")
+    check(recoveryT.unanswered.count == 1, "④ 恢复补发请求确实进入在途")
+    recoveryT.answer(.success(200))
+    settle()
+    check(recoveryModel.diagnosticsUploadedCount == 1 && recoveryModel.diagnosticsPendingCount == 0, "④ 恢复补发后上传成功、队列清空")
+
+    let switchT = FakeDiagnosticsTransport()
+    let switchModel = makeModel("path-switch", transport: switchT, sharing: true)
+    switchModel.diagnosticsUploaderForTest?.clock = { pathNow }
+    switchT.scripted = [.success(503)]
+    runSession(switchModel)
+    switchModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(true, [("en0", .wifi)]))
+    switchModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(true, [("en4", .wiredEthernet)]))
+    check(switchT.requests.count == 2 && switchT.unanswered.count == 1, "④ .satisfied 下 Wi-Fi → 以太网实质切换立即 wake 补发")
+    switchT.answer(.success(200))
+    settle()
+    check(switchModel.diagnosticsUploadedCount == 1 && switchModel.diagnosticsPendingCount == 0, "④ 切网补发后成功、队列清空")
+
+    // ⑤ 第 ⑤ 段场景在可控延迟初始路径回报下稳定通过
+    var delayedNow = Date(timeIntervalSince1970: 1_764_300_000)
+    let delayedT = FakeDiagnosticsTransport()
+    let delayedModel = makeModel("path-delayed-backoff", transport: delayedT, sharing: true)
+    delayedModel.diagnosticsUploaderForTest?.clock = { delayedNow }
+    delayedT.scripted = [.success(503)]
+    runSession(delayedModel)
+    delayedModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(true)) // 503 之后立即到达的初始回报
+    settle()
+    delayedModel.diagnosticsUploaderForTest?.resume()
+    check(delayedT.requests.count == 1 && delayedT.unanswered.isEmpty,
+          "⑤ 受控延迟初始回报后：退避期内不重发（\(delayedT.requests.count) 次）")
+    delayedModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(true))
+    delayedNow = delayedNow.addingTimeInterval(61)
+    delayedModel.diagnosticsUploaderForTest?.resume()
+    check(delayedT.requests.count == 2, "⑤ 受控延迟初始回报后：60 秒到期仍能重发")
+    delayedT.answer(.success(200))
+    settle()
+    check(delayedModel.diagnosticsUploadedCount == 1 && delayedModel.diagnosticsPendingCount == 0, "⑤ 到期重发成功")
+
+    // ⑤ 第 ⑩ 段场景在可控延迟初始路径回报下稳定通过：旧进程与新进程的迟到初始回报都不改写共享 queue.json
+    let restartSuite = TestSettingsSuite.make("org.ghfrc.driverstation.test.diagshare525")
+    defer { restartSuite.delete() }
+    do {
+        var restartClock = Date() // 新进程 startSessionRecording 在注入假时钟前先用真实时钟判到期
+        let oldT = FakeDiagnosticsTransport()
+        let oldModel = DSModel(settingsDefaults: restartSuite.defaults, persistenceEnabled: true, globalStopTap: TestStopTap())
+        oldModel.estopSoundPlayer = {}
+        oldModel.startSessionRecording(directory: directory("path-restart", "sessions"),
+                                       outboxDirectory: directory("path-restart", "outbox"),
+                                       transport: oldT, endpoints: [endpoint], monitorsSystemPath: false)
+        oldModel.diagnosticsSharing = true
+        oldModel.diagnosticsUploaderForTest?.clock = { restartClock }
+        oldT.scripted = [.failure(URLError(.networkConnectionLost))]
+        runSession(oldModel)
+        settle()
+        let restartBackoff: [Date?] = [restartClock.addingTimeInterval(60)]
+        check(persistedNextAttempts("path-restart") == restartBackoff, "⑤ 重启前置：旧进程退避已落盘")
+
+        oldModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(true)) // 旧上传器迟到的初始回报
+        oldModel.diagnosticsUploaderForTest?.pause() // 模拟进程退出：停泵但保留 Outbox
+        settle()
+        check(persistedNextAttempts("path-restart") == restartBackoff && oldT.requests.count == 1,
+              "⑤ 旧上传器迟到初始回报与停止不改写共享 queue.json 退避")
+
+        let newT = FakeDiagnosticsTransport()
+        let newModel = DSModel(settingsDefaults: restartSuite.defaults, persistenceEnabled: true, globalStopTap: TestStopTap())
+        newModel.estopSoundPlayer = {}
+        newModel.loadPersistedSettings()
+        check(newModel.diagnosticsSharing, "⑤ 新进程从同一设置域恢复共享开关为开")
+        newModel.startSessionRecording(directory: directory("path-restart", "sessions"),
+                                       outboxDirectory: directory("path-restart", "outbox"),
+                                       transport: newT, endpoints: [endpoint], monitorsSystemPath: false)
+        newModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(true)) // 注入假时钟前到达的初始回报
+        newModel.diagnosticsUploaderForTest?.clock = { restartClock }
+        newModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(true))
+        oldModel.diagnosticsUploaderForTest?.simulatePathUpdateForTest(snapshot(true)) // 新进程读回后旧上传器又收到重估
+        settle()
+        check(newModel.diagnosticsPendingCount == 1 && newT.requests.isEmpty,
+              "⑤ 新进程读回后：受控延迟初始回报下仍在退避期内不重发（\(newT.requests.count) 次）")
+        check(persistedNextAttempts("path-restart") == restartBackoff, "⑤ 新进程读回后落盘退避时间仍未被清掉")
+
+        restartClock = restartClock.addingTimeInterval(120)
+        newModel.diagnosticsUploaderForTest?.resume()
+        check(newT.requests.count == 1, "⑤ 退避到期后新进程正常补发")
+        newT.answer(.success(200))
+        settle()
+        check(newModel.diagnosticsUploadedCount == 1 && newModel.diagnosticsPendingCount == 0, "⑤ 新进程补发成功、队列清空")
+        newModel.diagnosticsSharing = false
+        oldModel.diagnosticsSharing = false
+    }
 }

@@ -7,7 +7,7 @@ import DSCore
 // 约束（安全优先）：
 // - 只在未使能时上传。使能瞬间取消在途请求，失能后再续；门由 DSModel 提供（mayUpload）。
 // - 队列状态落盘在 Outbox/queue.json，待发的请求体落盘在 Outbox/<id>.msdiag，重启后继续。
-// - 失败后按退避重试，网络路径变化立即唤醒；服务端明确拒绝（4xx，429 除外）的不再重试。
+// - 失败后按退避重试，网络路径真实变化（断网恢复或可用接口切换）立即唤醒；服务端明确拒绝（4xx，429 除外）的不再重试。
 // - 关掉共享 = 取消在途、删光待发。
 // - 对用户静默：不弹窗，只有事件日志与设置页的状态行。
 // - 压缩、读盘、网络都在后台；只有状态变更回主线程。
@@ -54,6 +54,27 @@ final class URLSessionDiagnosticsTransport: DiagnosticsTransport {
         }
         task.resume()
         return task
+    }
+}
+
+/// 网络路径快照：只保留退避唤醒判定需要的要素（是否可用 + 可用接口集合），可跨队列值传递。
+struct DiagnosticsPathSnapshot: Equatable, Sendable {
+    struct Interface: Equatable, Hashable, Sendable {
+        var name: String
+        var type: NWInterface.InterfaceType
+    }
+
+    var isSatisfied: Bool
+    var interfaces: Set<Interface>
+
+    init(isSatisfied: Bool, interfaces: Set<Interface>) {
+        self.isSatisfied = isSatisfied
+        self.interfaces = interfaces
+    }
+
+    init(path: NWPath) {
+        isSatisfied = path.status == .satisfied
+        interfaces = Set(path.availableInterfaces.map { Interface(name: $0.name, type: $0.type) })
     }
 }
 
@@ -123,12 +144,16 @@ final class DiagnosticsUploader {
     private var inFlight: (id: String, task: any DiagnosticsCancelable)?
     private var retryTimer: Timer?
     private var pathMonitor: NWPathMonitor?
+    private let monitorsSystemPath: Bool
+    private var lastPathSnapshot: DiagnosticsPathSnapshot?
     private var started = false
 
-    init(endpoints: [URL], outboxDirectory: URL, transport: any DiagnosticsTransport) {
+    /// monitorsSystemPath：生产默认 true 监听真实系统路径；单测可传 false 关闭系统 NWPathMonitor 后注入受控路径回报。
+    init(endpoints: [URL], outboxDirectory: URL, transport: any DiagnosticsTransport, monitorsSystemPath: Bool = true) {
         self.endpoints = endpoints
         self.outboxDirectory = outboxDirectory
         self.transport = transport
+        self.monitorsSystemPath = monitorsSystemPath
         stateURL = outboxDirectory.appendingPathComponent("queue.json")
     }
 
@@ -145,13 +170,15 @@ final class DiagnosticsUploader {
         }
         refreshCounts()
         persist()
-        let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] path in
-            // 路径一变就唤醒：断网期间攒下的记录不用等到退避到期
-            DispatchQueue.main.async { [weak self] in self?.pathChanged() }
+        if monitorsSystemPath {
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { [weak self] path in
+                let snapshot = DiagnosticsPathSnapshot(path: path)
+                DispatchQueue.main.async { [weak self] in self?.handlePathSnapshot(snapshot) }
+            }
+            monitor.start(queue: DispatchQueue(label: "matchsticks.driverstaion.diagnostics-path", qos: .utility))
+            pathMonitor = monitor
         }
-        monitor.start(queue: DispatchQueue(label: "matchsticks.driverstaion.diagnostics-path", qos: .utility))
-        pathMonitor = monitor
     }
 
     func setSharing(_ enabled: Bool) {
@@ -276,12 +303,29 @@ final class DiagnosticsUploader {
         state.items.first { $0.id == id }?.attempts ?? 0
     }
 
-    /// 测试入口：当作网络路径刚刚变化过。
+    /// 测试入口：当作网络路径刚刚变化过（显式触发，直接唤醒退避，不经路径快照过滤）。
     func simulateNetworkChangeForTest() {
-        pathChanged()
+        wakeForNetworkChange()
     }
 
-    private func pathChanged() {
+    /// 测试入口：注入一次受控的系统路径回报（与 NWPathMonitor 回调同一入口）。
+    func simulatePathUpdateForTest(_ snapshot: DiagnosticsPathSnapshot) {
+        handlePathSnapshot(snapshot)
+    }
+
+    /// 首次初始回报只记基线；网络不可用不唤醒；只有上次非 .satisfied 恢复为 .satisfied，
+    /// 或 .satisfied 下可用接口集合发生实质变化时才清退避补发。重复重估绝不清退避。
+    private func handlePathSnapshot(_ snapshot: DiagnosticsPathSnapshot) {
+        let previous = lastPathSnapshot
+        lastPathSnapshot = snapshot
+        guard let previous, snapshot.isSatisfied else { return }
+        let recovered = !previous.isSatisfied
+        let interfacesChanged = previous.interfaces != snapshot.interfaces
+        guard recovered || interfacesChanged else { return }
+        wakeForNetworkChange()
+    }
+
+    private func wakeForNetworkChange() {
         guard sharingEnabled, !state.items.isEmpty else { return }
         DiagnosticsQueue.wake(&state)
         persist()
@@ -309,6 +353,6 @@ final class DiagnosticsUploader {
 
     private func persist() {
         try? FileManager.default.createDirectory(at: outboxDirectory, withIntermediateDirectories: true)
-        DiagnosticsQueue.save(state, to: stateURL)
+        _ = DiagnosticsQueue.save(state, to: stateURL)
     }
 }

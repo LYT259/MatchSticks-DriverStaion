@@ -2918,7 +2918,8 @@ final class DSModel {
     /// 诊断记录启动：建目录、补上次异常退出的标记、清理过期文件并接控制环探针，
     /// 并建好上传队列（共享开关打开时才会上传）。不启动控制环，测试可直接调用并指定目录与传输层。
     func startSessionRecording(directory sessionsDirectory: URL? = nil, outboxDirectory: URL? = nil,
-                               transport: (any DiagnosticsTransport)? = nil, endpoints: [URL]? = nil) {
+                               transport: (any DiagnosticsTransport)? = nil, endpoints: [URL]? = nil,
+                               monitorsSystemPath: Bool = true) {
         guard !SessionLogFormat.disabledByEnvironment() else { return }
         sessionRecorder.onDiagnostic = { [weak self] message in
             Task { @MainActor in
@@ -2934,7 +2935,8 @@ final class DSModel {
         client.tickObserver = { [sessionRecorder] trace in sessionRecorder.noteTick(trace) }
         let uploader = DiagnosticsUploader(endpoints: endpoints ?? Self.diagnosticsEndpoints(),
                                            outboxDirectory: outboxDirectory ?? appSupport().subdirectory("Outbox"),
-                                           transport: transport ?? URLSessionDiagnosticsTransport())
+                                           transport: transport ?? URLSessionDiagnosticsTransport(),
+                                           monitorsSystemPath: monitorsSystemPath)
         uploader.onEvent = { [weak self] event in
             guard let self else { return }
             self.log(self.diagnosticsEventText(event))
