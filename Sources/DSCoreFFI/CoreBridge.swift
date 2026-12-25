@@ -175,6 +175,10 @@ public final class CoreBridge: @unchecked Sendable {
     var aiAudit: AIAuditLog?
     var aiStarting = false
     var aiEpoch: UInt64 = 0
+    /// 测试钩子：锁外、cutoff / policy_update(off) 调用 releaseAIAudit 前触发（#516）。
+    var aiAuditReleaseHookForTest: (() -> Void)?
+    /// 测试钩子：锁外、aiListen 置 aiStarting 后、打开审计前触发（#516）。
+    var aiAuditListenStartHookForTest: (() -> Void)?
     private var aiConfiguredHost: String?
     private var disablesInFlight = 0
     /// 联机房间（ADR-0024）：网络与会话层。使能与否的裁决不在它那里，在本类的 room*Locked 方法里。
@@ -539,6 +543,14 @@ public final class CoreBridge: @unchecked Sendable {
     /// 测试钩子：替代 client.sendDisableNow() 的同步观测点（生产路径为 nil）。
     public func setDisableSenderForTest(_ sender: ((String) -> Void)?) {
         lock.lock(); disableSenderForTest = sender; lock.unlock()
+    }
+
+    public func setAIAuditReleaseHookForTest(_ hook: (() -> Void)?) {
+        aiAuditReleaseHookForTest = hook
+    }
+
+    public func setAIAuditListenStartHookForTest(_ hook: (() -> Void)?) {
+        aiAuditListenStartHookForTest = hook
     }
 
     /// 控制环当前读取的快照（只读副本）。
@@ -1278,12 +1290,13 @@ public final class CoreBridge: @unchecked Sendable {
     }
 
     /// 置空 aiAudit 并显式 close()，同步释放操作系统排他文件锁（#431 / #471）。
+    /// 仅当无活跃监听且未在启动（aiServer == nil && !aiStarting）时才关闭，避免旧 cutoff/off 尾段误关新监听复用句柄（#516）。
     /// 锁顺序与 auditLog(create:) 一致：aiAuditOpen → lock；close() 不持 lock 执行。
     func releaseAIAudit(_ log: AIAuditLog?) {
         guard let log else { return }
         aiAuditOpen.lock()
         lock.lock()
-        let shouldClose = aiAudit === log
+        let shouldClose = aiAudit === log && aiServer == nil && !aiStarting
         if shouldClose { aiAudit = nil }
         lock.unlock()
         if shouldClose { log.close() }

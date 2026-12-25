@@ -344,6 +344,14 @@ private func applyPolicyAndStartAIListening(
 
 @MainActor
 func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    if let only = ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_AI_SUITE_ONLY"] {
+        switch only {
+        case "issue516": aiIssue516AuditLockConcurrencyTests(check); return
+        case "issue431": aiIssue431HostLifecycleAndAuditLockTests(check); return
+        case "issue367": aiIssue367PendingModeEnableTests(check); return
+        default: break
+        }
+    }
     aiStartupAndPersistenceTests(check)
     aiPolicyCeilingAndDraftTests(check)
     aiSafetyGateAndTargetTests(check)
@@ -367,6 +375,7 @@ func aiControlPhase3Tests(_ check: @MainActor (@autoclosure () -> Bool, String) 
     aiCLIInstallAndHealthTests(check)
     aiBilingualAndOffscreenViewTests(check)
     aiSnapshotIntegrityTests(check)
+    aiIssue516AuditLockConcurrencyTests(check)
 }
 
 // MARK: 1. 默认状态与重启不恢复旧授权
@@ -4414,4 +4423,278 @@ private func aiSnapshotIntegrityTests(_ check: @MainActor (@autoclosure () -> Bo
         check(!missing.complete && missing.written == 0 && missing.failed.first?.contains(small.file) == true,
               "AI 截图写完丢失时列出缺图并失败")
     } catch { check(false, "AI 截图负对照异常：\(error)") }
+}
+
+
+// MARK: 8e-4. #516 原生 AIDesktopHost 审计写锁并发边缘与失败释放
+
+private final class Audit516OnceState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    func take() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if fired { return false }
+        fired = true
+        return true
+    }
+}
+
+private final class Audit516BoolBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored = false
+    func set(_ value: Bool) { lock.lock(); stored = value; lock.unlock() }
+    func get() -> Bool { lock.lock(); defer { lock.unlock() }; return stored }
+}
+
+private func audit516WriterLockIsFree(in dir: URL) -> Bool {
+    guard let probe = try? AIAuditLog(directory: dir) else { return false }
+    let free = !probe.isReadOnly && probe.isWriteHealthy
+    probe.close()
+    return free
+}
+
+private func audit516WriterLockHeld(in dir: URL) -> Bool {
+    guard let probe = try? AIAuditLog(directory: dir) else { return false }
+    let held = probe.isReadOnly
+    probe.close()
+    return held
+}
+
+@MainActor
+private func aiIssue516AuditLockConcurrencyTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    guard let root = makeShortTempDir("msai-516") else { check(false, "#516 夹具目录"); return }
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    var simPolicy = AIPolicy.preset(.simOnly)
+    simPolicy.guardrails.requirePerEnableApproval = false
+
+    func makeHost(auditDir: URL, endpoint: AILocalEndpoint, tokenPath: String) -> AIDesktopHost {
+        let host = AIDesktopHost(configuration: AIDesktopConfiguration(
+            endpoint: endpoint, tokenFile: tokenPath, auditDirectory: auditDir))
+        host.updateContextFromMainActor(AIDesktopHost.MirrorState(
+            commConnected: true, peerHost: "127.0.0.1", configuredHost: "127.0.0.1",
+            watchdogHealthy: true, estopEngaged: false, remoteEstopReported: false,
+            globalStopReady: true, monitored: true, robotCode: true, robotEnabled: false,
+            practiceActive: false, timeoutActive: false, mode: .teleoperated, enabled: false))
+        return host
+    }
+
+    func makeSubdir(_ name: String) -> URL? {
+        let dir = root.appendingPathComponent(name, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            return dir
+        } catch {
+            check(false, "#516(native) 建子目录 \(name) 失败 \(error)")
+            return nil
+        }
+    }
+
+    // 1) 问题 1：并发 cutoff / policy_update(off) 尾段与新 policy_update(sim)+startListening 复用同一 log 交错
+    for isPolicyOff in [false, true] {
+        let label = isPolicyOff ? "policy-off" : "cutoff"
+        guard let dir = makeSubdir(label) else { continue }
+        let tag = isPolicyOff ? "po" : "co"
+        let endpoint = AILocalEndpoint(address: dir.appendingPathComponent("\(tag).sock").path)
+        let tokenPath = dir.appendingPathComponent("\(tag).token").path
+        let host = makeHost(auditDir: dir, endpoint: endpoint, tokenPath: tokenPath)
+
+        _ = host.loadAuditPage(before: nil, limit: 5)
+        check(audit516WriterLockHeld(in: dir) && !host.isListening,
+              "#516(native \(label)): 前置条件为持有审计写锁且无监听")
+
+        let once = Audit516OnceState()
+        let parked = DispatchSemaphore(value: 0)
+        let proceed = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        let outcome = Audit516BoolBox()
+        host.auditReleaseHookForTest = {
+            if once.take() {
+                parked.signal()
+                _ = proceed.wait(timeout: .now() + 10)
+            }
+        }
+
+        DispatchQueue.global().async {
+            do {
+                if isPolicyOff {
+                    _ = try host.updatePolicy(AIPolicy.default)
+                } else {
+                    _ = try host.cutOffAI()
+                }
+                outcome.set(true)
+            } catch {
+                outcome.set(false)
+            }
+            done.signal()
+        }
+
+        guard parked.wait(timeout: .now() + 5) == .success else {
+            check(false, "#516(native \(label)): 旧 \(label) 尾段未按预期进入释放前钩子")
+            proceed.signal()
+            _ = done.wait(timeout: .now() + 5)
+            host.auditReleaseHookForTest = nil
+            _ = try? host.cutOffAI()
+            continue
+        }
+
+        var interleaveError: String?
+        var newListenOK = false
+        do {
+            _ = try host.updatePolicy(simPolicy)
+            let snap = try host.startListening()
+            newListenOK = snap.listening && host.isListening
+        } catch {
+            interleaveError = "\(error)"
+        }
+        host.auditReleaseHookForTest = nil
+        proceed.signal()
+        let tailFinished = done.wait(timeout: .now() + 5) == .success
+
+        check(interleaveError == nil && newListenOK && tailFinished && outcome.get(),
+              "#516(native \(label)): 旧收尾尾段交错新 updatePolicy(sim)+startListening 均成功（err=\(interleaveError ?? "nil"), listen=\(newListenOK)）")
+        check(audit516WriterLockHeld(in: dir),
+              "#516(native \(label)): 旧收尾尾段未误关新监听复用的审计句柄（目录写所有权仍由本宿主持有）")
+        check(host.isListening, "#516(native \(label)): 旧收尾返回后新监听仍在监听")
+
+        var opts = AIIPCClient.Options()
+        opts.tokenFilePath = tokenPath
+        opts.requestTimeoutMs = 2_000
+        let ipc = AIIPCClient(endpoint: endpoint, options: opts)
+        let connected = (try? ipc.connect()) != nil
+        let statusReply: AIJSON? = connected ? (try? ipc.call("status")) : nil
+        ipc.close()
+        check(statusReply != nil, "#516(native \(label)): 新监听后续 IPC status 请求成功（审计写入正常）")
+        check(host.isListening, "#516(native \(label)): 新监听后续审计写入后未被切断")
+
+        let allRecords = (try? AIAuditLog(directory: dir).read(AIAuditLog.Query(newestFirst: false))) ?? []
+        let listenSeq = allRecords.filter { $0.action == "desktop.listen" }.map(\.sequence).max() ?? 0
+        check(listenSeq > 0 && allRecords.contains { $0.action == "status" && $0.sequence > listenSeq },
+              "#516(native \(label)): 审计落盘包含旧收尾之后新监听写入的记录")
+
+        _ = try? host.cutOffAI()
+        check(audit516WriterLockIsFree(in: dir), "#516(native \(label)): 测试收尾后审计写锁正常交还")
+    }
+
+    // 2) 问题 2a：openAuditLog(create: true) 新开写锁后 startListening 抛错（tokenFile 指向已存在目录）
+    if let dir = makeSubdir("native-start-fail") {
+        let tokenDir = dir.appendingPathComponent("token-is-dir", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: tokenDir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            check(false, "#516(native start-fail): 建占位目录失败 \(error)")
+        }
+        let endpoint = AILocalEndpoint(address: dir.appendingPathComponent("sf.sock").path)
+        let host = makeHost(auditDir: dir, endpoint: endpoint, tokenPath: tokenDir.path)
+        do {
+            _ = try host.updatePolicy(simPolicy)
+        } catch {
+            check(false, "#516(native start-fail): 前置策略失败 \(error)")
+        }
+        var startThrew = false
+        do {
+            _ = try host.startListening()
+        } catch {
+            startThrew = true
+        }
+        check(startThrew && !host.isListening, "#516(native start-fail): startListening 启动失败抛错")
+        let records = (try? AIAuditLog(directory: dir).read(AIAuditLog.Query(newestFirst: false))) ?? []
+        check(records.contains { $0.action == "desktop.start" },
+              "#516(native start-fail): 失败发生在已新开写锁审计并执行 server.start 写入之后")
+        check(audit516WriterLockIsFree(in: dir),
+              "#516(native start-fail): startListening 抛错后同步交还本次新打开的审计写锁")
+
+        let nextEndpoint = AILocalEndpoint(address: dir.appendingPathComponent("sf-nx.sock").path)
+        let nextToken = dir.appendingPathComponent("next.token").path
+        let next = makeHost(auditDir: dir, endpoint: nextEndpoint, tokenPath: nextToken)
+        var nextOK = false
+        do {
+            _ = try next.updatePolicy(simPolicy)
+            _ = try next.startListening()
+            nextOK = next.isListening
+        } catch {
+            nextOK = false
+        }
+        check(nextOK, "#516(native start-fail): 同目录后继宿主立即取得写所有权并监听成功")
+        _ = try? next.cutOffAI()
+    }
+
+    // 3) 问题 2b：startListening 捕获 startEpoch 后被并发 cutOffAI 推进 epoch，落入 !accepted 分支
+    if let dir = makeSubdir("native-preempted") {
+        let endpoint = AILocalEndpoint(address: dir.appendingPathComponent("pre.sock").path)
+        let tokenPath = dir.appendingPathComponent("pre.token").path
+        let host = makeHost(auditDir: dir, endpoint: endpoint, tokenPath: tokenPath)
+        do {
+            _ = try host.updatePolicy(simPolicy)
+        } catch {
+            check(false, "#516(native !accepted): 前置策略失败 \(error)")
+        }
+        check(audit516WriterLockIsFree(in: dir), "#516(native !accepted): 前置尚未持有审计写锁")
+
+        let once = Audit516OnceState()
+        let parked = DispatchSemaphore(value: 0)
+        let proceed = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        let outcome = Audit516BoolBox()
+        host.auditListenStartHookForTest = {
+            if once.take() {
+                parked.signal()
+                _ = proceed.wait(timeout: .now() + 10)
+            }
+        }
+
+        DispatchQueue.global().async {
+            do {
+                _ = try host.startListening()
+                outcome.set(true)
+            } catch {
+                outcome.set(false)
+            }
+            done.signal()
+        }
+
+        if parked.wait(timeout: .now() + 5) != .success {
+            check(false, "#516(native !accepted): startListening 未按预期进入启动前钩子")
+            proceed.signal()
+            _ = done.wait(timeout: .now() + 5)
+            host.auditListenStartHookForTest = nil
+            _ = try? host.cutOffAI()
+        } else {
+            var cutOK = false
+            do {
+                _ = try host.cutOffAI()
+                cutOK = true
+            } catch {
+                cutOK = false
+            }
+            host.auditListenStartHookForTest = nil
+            proceed.signal()
+            let listenFinished = done.wait(timeout: .now() + 10) == .success
+
+            check(cutOK && listenFinished && !outcome.get(),
+                  "#516(native !accepted): 并发 cutOffAI 推进 epoch 后 startListening 落入 !accepted 并抛错")
+            let records = (try? AIAuditLog(directory: dir).read(AIAuditLog.Query(newestFirst: false))) ?? []
+            check(records.contains { $0.action == "desktop.start" },
+                  "#516(native !accepted): startListening 实际完成了 server.start 审计写入（确认走 !accepted 而非启动抛错）")
+            check(audit516WriterLockIsFree(in: dir),
+                  "#516(native !accepted): !accepted 路径同步交还本次新打开的审计写锁")
+
+            let nextEndpoint = AILocalEndpoint(address: dir.appendingPathComponent("pre-nx.sock").path)
+            let nextToken = dir.appendingPathComponent("next.token").path
+            let next = makeHost(auditDir: dir, endpoint: nextEndpoint, tokenPath: nextToken)
+            var nextOK = false
+            do {
+                _ = try next.updatePolicy(simPolicy)
+                _ = try next.startListening()
+                nextOK = next.isListening
+            } catch {
+                nextOK = false
+            }
+            check(nextOK, "#516(native !accepted): 同目录后继宿主立即取得写所有权并监听成功")
+            _ = try? next.cutOffAI()
+        }
+    }
 }

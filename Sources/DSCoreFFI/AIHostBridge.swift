@@ -95,7 +95,10 @@ extension CoreBridge: AIDesktopDelegate {
         let releaseAudit = operation == "cutoff" || policyTurnedOff
         if releaseAudit { drainAIEvents() }
         defer {
-            if releaseAudit { releaseAIAudit(log) }
+            if releaseAudit {
+                aiAuditReleaseHookForTest?()
+                releaseAIAudit(log)
+            }
         }
         if operation != "snapshot", let log,
            !log.append(session: "-", action: "desktop." + operation, parameters: operation == "listen" ? data["policy"] : args,
@@ -121,11 +124,22 @@ extension CoreBridge: AIDesktopDelegate {
             aiStarting = true
             return aiEpoch
         }
-        defer { withAIControl { aiStarting = false } }
+        aiAuditListenStartHookForTest?()
+        var openedLog: AIAuditLog?
+        var accepted = false
+        defer {
+            // 先复位 aiStarting 再判释放，避免失败收尾把本次调用误判为仍在启动而跳过关闭（#516）
+            withAIControl { aiStarting = false }
+            if !accepted, let openedLog, !openedLog.isReadOnly {
+                releaseAIAudit(openedLog)
+            }
+        }
+        let log = try auditLog(create: true)
+        openedLog = log
         let server = try AIDesktopServer(configuration: aiConfiguration, control: ai,
-                                         audit: auditLog(create: true), delegate: self)
+                                         audit: log, delegate: self)
         try server.start()
-        let accepted = withAIControl {
+        accepted = withAIControl {
             guard epoch == aiEpoch, ai.level != .off else { return false }
             aiServer = server
             return true
