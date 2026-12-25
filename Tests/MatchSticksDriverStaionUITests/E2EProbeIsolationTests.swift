@@ -88,17 +88,375 @@ private func mrcTestControlFrame(host: String, port: UInt16, publish: () -> Void
     }
     guard String(decoding: header, as: UTF8.self).contains("101") else { return nil }
     mrcTestSendSubscription(sock)
-    Thread.sleep(forTimeInterval: 0.05)
+    guard mrcWaitForTopicAnnounce(maxFrames: 64, deadline: Date().addingTimeInterval(3), readFrame: {
+        NT4Server.readTestFrame(sock)
+    }) else { return nil }
     publish()
-    for _ in 0..<4 {
-        guard let frame = NT4Server.readTestFrame(sock) else { return nil }
+    return mrcReadBinaryValueFrame(maxFrames: 64, deadline: Date().addingTimeInterval(3), readFrame: {
+        NT4Server.readTestFrame(sock)
+    })
+}
+
+private let mrcControlDataTopicName = "/Dscomm/Control/ControlData"
+
+private func mrcFrameAnnouncesTopic(_ frame: (opcode: UInt8, payload: Data), topic: String) -> Bool {
+    guard frame.opcode == 0x1,
+          let array = try? JSONSerialization.jsonObject(with: frame.payload) as? [[String: Any]] else { return false }
+    return array.contains { event in
+        guard (event["method"] as? String) == "announce",
+              let params = event["params"] as? [String: Any] else { return false }
+        return (params["name"] as? String) == topic
+    }
+}
+
+private func mrcWaitForTopicAnnounce(topic: String = mrcControlDataTopicName,
+                                     maxFrames: Int,
+                                     deadline: Date,
+                                     now: () -> Date = { Date() },
+                                     readFrame: () -> (opcode: UInt8, payload: Data)?) -> Bool {
+    guard maxFrames > 0 else { return false }
+    for _ in 0..<maxFrames {
+        guard now() < deadline else { return false }
+        guard let frame = readFrame() else { return false }
+        if mrcFrameAnnouncesTopic(frame, topic: topic) { return true }
+    }
+    return false
+}
+
+private func mrcReadBinaryValueFrame(maxFrames: Int,
+                                     deadline: Date,
+                                     now: () -> Date = { Date() },
+                                     readFrame: () -> (opcode: UInt8, payload: Data)?) -> Data? {
+    guard maxFrames > 0 else { return nil }
+    for _ in 0..<maxFrames {
+        guard now() < deadline else { return nil }
+        guard let frame = readFrame() else { return nil }
         if frame.opcode == 0x2 { return frame.payload }
+        if frame.opcode == 0x8 { return nil }
     }
     return nil
 }
 
+private func mrcTestServerFrame(opcode: UInt8, payload: Data) -> Data {
+    var frame = Data([0x80 | opcode])
+    if payload.count < 126 {
+        frame.append(UInt8(payload.count))
+    } else {
+        frame.append(126)
+        frame.append(UInt8((payload.count >> 8) & 0xFF))
+        frame.append(UInt8(payload.count & 0xFF))
+    }
+    frame.append(payload)
+    return frame
+}
+
+private func mrcTestTextPayload(_ events: [[String: Any]]) -> Data {
+    (try? JSONSerialization.data(withJSONObject: events)) ?? Data()
+}
+
+private func mrcTestAnnouncePayload(name: String, id: Int) -> Data {
+    mrcTestTextPayload([["method": "announce", "params": ["name": name, "id": id, "type": "raw", "properties": [String: Any]()]]])
+}
+
+private func mrcTestRecvExact(_ fd: Int32, _ count: Int) -> Data? {
+    var out: [UInt8] = []
+    out.reserveCapacity(count)
+    while out.count < count {
+        var chunk = [UInt8](repeating: 0, count: count - out.count)
+        let got = chunk.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return 0 }
+            return SocketCompat.receive(fd, base, raw.count)
+        }
+        guard got > 0 else { return nil }
+        out.append(contentsOf: chunk[0..<got])
+    }
+    return Data(out)
+}
+
+private func mrcTestReadClientFrame(_ fd: Int32) -> (opcode: UInt8, masked: Bool, payload: Data)? {
+    guard let header = mrcTestRecvExact(fd, 2) else { return nil }
+    let bytes = [UInt8](header)
+    let opcode = bytes[0] & 0x0F
+    let masked = (bytes[1] & 0x80) != 0
+    var length = Int(bytes[1] & 0x7F)
+    if length == 126 {
+        guard let ext = mrcTestRecvExact(fd, 2) else { return nil }
+        let e = [UInt8](ext)
+        length = Int(e[0]) << 8 | Int(e[1])
+    } else if length == 127 {
+        guard let ext = mrcTestRecvExact(fd, 8) else { return nil }
+        var value: UInt64 = 0
+        for b in ext { value = (value << 8) | UInt64(b) }
+        guard value <= 1_048_576 else { return nil }
+        length = Int(value)
+    }
+    guard length <= 1_048_576 else { return nil }
+    var mask: [UInt8] = []
+    if masked {
+        guard let m = mrcTestRecvExact(fd, 4) else { return nil }
+        mask = [UInt8](m)
+    }
+    guard let rawPayload = mrcTestRecvExact(fd, length) else { return nil }
+    var payload = [UInt8](rawPayload)
+    if masked {
+        for index in payload.indices { payload[index] ^= mask[index % 4] }
+    }
+    return (opcode, masked, Data(payload))
+}
+
+private final class MRCSubscribePeerState: @unchecked Sendable {
+    let lock = NSLock()
+    var sawSubscribe = false
+    var subscriptionActive = false
+    var publishCalls = 0
+    var publishBeforeSubscription = false
+    var publishAfterSubscription = false
+}
+
+private struct MRCDelayedExchangeResult {
+    var payload: Data?
+    var sawSubscribe: Bool
+    var subscriptionActive: Bool
+    var publishCalls: Int
+    var publishBeforeSubscription: Bool
+    var publishAfterSubscription: Bool
+    var peerFinished: Bool
+}
+
+// 回环对端复刻 NT4Server 语义：setSubscriptions 之前到达的 publish 因无订阅者被 set 丢弃，激活后才发 announce。
+@MainActor
+private func mrcRunDelayedSubscribeExchange(serverDelay: TimeInterval, sentinel: Data) -> MRCDelayedExchangeResult {
+    let state = MRCSubscribePeerState()
+    let publishSemaphore = DispatchSemaphore(value: 0)
+    let peerDone = DispatchSemaphore(value: 0)
+    let listenSock = SocketCompat.tcpSocket()
+    guard listenSock >= 0 else {
+        return MRCDelayedExchangeResult(payload: nil, sawSubscribe: false, subscriptionActive: false,
+                                        publishCalls: 0, publishBeforeSubscription: false,
+                                        publishAfterSubscription: false, peerFinished: false)
+    }
+    SocketCompat.setReuseAddress(listenSock)
+    var bindAddr = SocketCompat.loopbackAddress(port: 0)
+    guard SocketCompat.bindSocket(listenSock, &bindAddr) == 0,
+          SocketCompat.listenSocket(listenSock, backlog: 4) == 0,
+          let bound = SocketCompat.localAddress(listenSock) else {
+        SocketCompat.closeSocket(listenSock)
+        return MRCDelayedExchangeResult(payload: nil, sawSubscribe: false, subscriptionActive: false,
+                                        publishCalls: 0, publishBeforeSubscription: false,
+                                        publishAfterSubscription: false, peerFinished: false)
+    }
+    let port = SocketCompat.port(of: bound)
+
+    let peer = Thread {
+        defer { peerDone.signal() }
+        guard SocketCompat.waitReadable(listenSock, timeoutMs: 3000) else { return }
+        let client = SocketCompat.acceptSocket(listenSock)
+        guard client >= 0 else { return }
+        defer { SocketCompat.closeSocket(client) }
+        SocketCompat.setNoDelay(client)
+        SocketCompat.setReceiveTimeout(client, seconds: 2)
+
+        var header = Data()
+        var byte: UInt8 = 0
+        while header.count < 4096 {
+            guard SocketCompat.receive(client, &byte, 1) == 1 else { return }
+            header.append(byte)
+            if header.suffix(4) == Data([0x0D, 0x0A, 0x0D, 0x0A]) { break }
+        }
+        guard String(decoding: header, as: UTF8.self).contains("Sec-WebSocket-Key") else { return }
+        let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+        guard SocketCompat.sendAll(client, Data(response.utf8)) else { return }
+
+        guard let subscribe = mrcTestReadClientFrame(client),
+              subscribe.opcode == 0x1, subscribe.masked,
+              String(decoding: subscribe.payload, as: UTF8.self).contains("\"subscribe\"") else { return }
+        state.lock.lock()
+        state.sawSubscribe = true
+        state.lock.unlock()
+
+        let activateAt = Date().addingTimeInterval(serverDelay)
+        if publishSemaphore.wait(timeout: DispatchTime.now() + max(0, serverDelay)) == .success {
+            state.lock.lock()
+            state.publishCalls += 1
+            state.publishBeforeSubscription = true
+            state.lock.unlock()
+        }
+        let remaining = activateAt.timeIntervalSinceNow
+        if remaining > 0 { Thread.sleep(forTimeInterval: remaining) }
+
+        state.lock.lock()
+        state.subscriptionActive = true
+        let alreadyPublished = state.publishBeforeSubscription
+        state.lock.unlock()
+
+        let otherBefore = mrcTestServerFrame(opcode: 0x1, payload: mrcTestAnnouncePayload(name: "/Dscomm/Control/AlphaOther", id: 3))
+        let otherBefore2 = mrcTestServerFrame(opcode: 0x1, payload: mrcTestAnnouncePayload(name: "/Dscomm/Control/MiddleOther", id: 2))
+        let controlAnnounce = mrcTestServerFrame(opcode: 0x1, payload: mrcTestAnnouncePayload(name: mrcControlDataTopicName, id: 1))
+        let otherAfter = mrcTestServerFrame(opcode: 0x1, payload: mrcTestAnnouncePayload(name: "/Dscomm/Control/ZetaOther", id: 4))
+        guard SocketCompat.sendAll(client, otherBefore), SocketCompat.sendAll(client, otherBefore2),
+              SocketCompat.sendAll(client, controlAnnounce), SocketCompat.sendAll(client, otherAfter) else { return }
+
+        if !alreadyPublished {
+            guard publishSemaphore.wait(timeout: .now() + 2) == .success else { return }
+            state.lock.lock()
+            state.publishCalls += 1
+            let active = state.subscriptionActive
+            if active { state.publishAfterSubscription = true }
+            state.lock.unlock()
+            guard active else { return }
+            _ = SocketCompat.sendAll(client, mrcTestServerFrame(opcode: 0x2, payload: sentinel))
+        }
+    }
+    peer.name = "mrc-test-delayed-subscribe-peer"
+    peer.start()
+
+    let payload = mrcTestControlFrame(host: "127.0.0.1", port: port, publish: {
+        publishSemaphore.signal()
+    })
+    let peerFinished = peerDone.wait(timeout: .now() + 3) == .success
+    SocketCompat.closeSocket(listenSock)
+
+    state.lock.lock()
+    defer { state.lock.unlock() }
+    return MRCDelayedExchangeResult(payload: payload,
+                                    sawSubscribe: state.sawSubscribe,
+                                    subscriptionActive: state.subscriptionActive,
+                                    publishCalls: state.publishCalls,
+                                    publishBeforeSubscription: state.publishBeforeSubscription,
+                                    publishAfterSubscription: state.publishAfterSubscription,
+                                    peerFinished: peerFinished)
+}
+
+@MainActor
+private func mrcSubscriptionHandshakeSelfTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let target = mrcControlDataTopicName
+    let matching = (opcode: UInt8(0x1), payload: mrcTestAnnouncePayload(name: target, id: 1))
+    let other = (opcode: UInt8(0x1), payload: mrcTestAnnouncePayload(name: "/Dscomm/Control/Other", id: 2))
+    let prefixSharing = (opcode: UInt8(0x1), payload: mrcTestAnnouncePayload(name: target + "Extra", id: 3))
+
+    check(mrcFrameAnnouncesTopic(matching, topic: target), "announce parser accepts matching ControlData announce text frame")
+    let batched = (opcode: UInt8(0x1), payload: mrcTestTextPayload([
+        ["method": "announce", "params": ["name": "/Dscomm/Control/Other"]],
+        ["method": "announce", "params": ["name": target]]
+    ]))
+    check(mrcFrameAnnouncesTopic(batched, topic: target), "announce parser finds matching announce inside multi-event JSON array")
+
+    let nonAnnounceMethod = (opcode: UInt8(0x1), payload: mrcTestTextPayload([["method": "publish", "params": ["name": target]]]))
+    let missingParams = (opcode: UInt8(0x1), payload: mrcTestTextPayload([["method": "announce"]]))
+    let nonStringName = (opcode: UInt8(0x1), payload: mrcTestTextPayload([["method": "announce", "params": ["name": 123]]]))
+    let objectNotArray = (opcode: UInt8(0x1),
+                          payload: (try? JSONSerialization.data(withJSONObject: ["method": "announce", "params": ["name": target]])) ?? Data())
+    let nonObjectArray = (opcode: UInt8(0x1), payload: Data("[\"announce\"]".utf8))
+    let emptyArray = (opcode: UInt8(0x1), payload: Data("[]".utf8))
+    let malformed = (opcode: UInt8(0x1), payload: Data("{\"method\":".utf8))
+    let binarySamePayload = (opcode: UInt8(0x2), payload: matching.payload)
+    check(!mrcFrameAnnouncesTopic(other, topic: target)
+          && !mrcFrameAnnouncesTopic(prefixSharing, topic: target)
+          && !mrcFrameAnnouncesTopic(nonAnnounceMethod, topic: target)
+          && !mrcFrameAnnouncesTopic(missingParams, topic: target)
+          && !mrcFrameAnnouncesTopic(nonStringName, topic: target)
+          && !mrcFrameAnnouncesTopic(objectNotArray, topic: target)
+          && !mrcFrameAnnouncesTopic(nonObjectArray, topic: target)
+          && !mrcFrameAnnouncesTopic(emptyArray, topic: target)
+          && !mrcFrameAnnouncesTopic(malformed, topic: target)
+          && !mrcFrameAnnouncesTopic(binarySamePayload, topic: target),
+          "announce parser rejects other topics, prefix-sharing names, non-announce, non-array and malformed frames")
+    check(!mrcFrameAnnouncesTopic(matching, topic: "/Dscomm/Control/Other"),
+          "announce parser honors exact requested topic rather than prefix")
+
+    let binaryNoise = (opcode: UInt8(0x2), payload: Data([0x81, 0x00]))
+    let mixedQueue: [(opcode: UInt8, payload: Data)?] = [other, nonAnnounceMethod, binaryNoise, malformed, matching, binaryNoise]
+    var mixedReads = 0
+    let mixedOK = mrcWaitForTopicAnnounce(maxFrames: 16, deadline: Date().addingTimeInterval(1), readFrame: {
+        let next = mixedReads < mixedQueue.count ? mixedQueue[mixedReads] : nil
+        mixedReads += 1
+        return next
+    })
+    check(mixedOK && mixedReads == 5, "bounded announce wait skips other topics and non-announce frames and stops at target announce")
+
+    var timeoutReads = 0
+    let timeoutOK = mrcWaitForTopicAnnounce(maxFrames: 16, deadline: Date().addingTimeInterval(1), readFrame: {
+        timeoutReads += 1
+        return timeoutReads == 1 ? other : nil
+    })
+    check(!timeoutOK && timeoutReads == 2, "bounded announce wait fails closed when read times out or hits EOF")
+
+    var floodReads = 0
+    let floodOK = mrcWaitForTopicAnnounce(maxFrames: 5, deadline: Date().addingTimeInterval(60), readFrame: {
+        floodReads += 1
+        return other
+    })
+    check(!floodOK && floodReads == 5, "bounded announce wait stops at frame budget under endless non-matching frames")
+
+    let fixedNow = Date()
+    var expiredReads = 0
+    let expiredOK = mrcWaitForTopicAnnounce(maxFrames: 5, deadline: fixedNow, now: { fixedNow }, readFrame: {
+        expiredReads += 1
+        return matching
+    })
+    check(!expiredOK && expiredReads == 0, "bounded announce wait fails closed immediately once deadline is reached")
+
+    let sentinel = Data([0xDE, 0xAD, 0xBE, 0xEF])
+    let binaryPayload = (opcode: UInt8(0x2), payload: sentinel)
+    let postQueue: [(opcode: UInt8, payload: Data)?] = [matching, other, binaryPayload]
+    var postReads = 0
+    let postValue = mrcReadBinaryValueFrame(maxFrames: 8, deadline: Date().addingTimeInterval(1), readFrame: {
+        let next = postReads < postQueue.count ? postQueue[postReads] : nil
+        postReads += 1
+        return next
+    })
+    check(postValue == sentinel && postReads == 3, "post-publish binary reader skips leftover announce text frames before binary value")
+
+    var postTimeoutReads = 0
+    let postTimeoutValue = mrcReadBinaryValueFrame(maxFrames: 8, deadline: Date().addingTimeInterval(1), readFrame: {
+        postTimeoutReads += 1
+        return postTimeoutReads == 1 ? matching : nil
+    })
+    check(postTimeoutValue == nil && postTimeoutReads == 2, "post-publish binary reader fails closed with nil on timeout or EOF")
+
+    var postFloodReads = 0
+    let postFloodValue = mrcReadBinaryValueFrame(maxFrames: 4, deadline: Date().addingTimeInterval(60), readFrame: {
+        postFloodReads += 1
+        return matching
+    })
+    check(postFloodValue == nil && postFloodReads == 4, "post-publish binary reader fails closed with nil when frame budget exhausts")
+
+    var postExpiredReads = 0
+    let postExpiredValue = mrcReadBinaryValueFrame(maxFrames: 4, deadline: fixedNow, now: { fixedNow }, readFrame: {
+        postExpiredReads += 1
+        return binaryPayload
+    })
+    check(postExpiredValue == nil && postExpiredReads == 0, "post-publish binary reader fails closed with nil on expired deadline")
+
+    let delayed = mrcRunDelayedSubscribeExchange(serverDelay: 0.25, sentinel: sentinel)
+    check(delayed.peerFinished && delayed.sawSubscribe && delayed.subscriptionActive
+          && delayed.publishCalls == 1 && !delayed.publishBeforeSubscription && delayed.publishAfterSubscription,
+          "controlled 250ms subscription delay publishes only after ControlData announce and never early (#521)")
+    check(delayed.payload == sentinel,
+          "controlled 250ms subscription delay still delivers published binary payload (#521)")
+
+    let multiServer = NT4Server(port: 0)
+    multiServer.start(loopbackOnly: true)
+    multiServer.publish(name: "/Dscomm/Control/ZetaOther", type: "raw")
+    multiServer.publish(name: mrcControlDataTopicName, type: "proto:mrc.proto.ProtobufControlData")
+    multiServer.publish(name: "/Dscomm/Control/AlphaOther", type: "raw")
+    if let multiEndpoint = mrcListeningEndpoint(multiServer) {
+        let multiRaw = Data([0x10, 0x20, 0x30, 0x40])
+        let multiFrame = mrcTestControlFrame(host: "127.0.0.1", port: multiEndpoint.port, publish: {
+            multiServer.set(name: mrcControlDataTopicName, .raw(multiRaw))
+        })
+        let multiValue = ((try? MsgPack.unpackAll(multiFrame ?? Data())) as? [[Any]])?.first
+        check(multiValue?.count == 4 && multiValue?[3] as? Data == multiRaw,
+              "real NT4Server with multiple /Dscomm/Control/* topics delivers ControlData after announce sync")
+    } else {
+        check(false, "real multi-topic NT4Server starts a loopback listener")
+    }
+    multiServer.stop()
+}
+
 @MainActor
 func autoSimNT4LoopbackTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    mrcSubscriptionHandshakeSelfTests(check)
     if DSModel.isAutoSim {
         let startupServer = NT4Server(port: 0)
         let startup = DSModel(persistenceEnabled: false, globalStopTap: TestStopTap(), nt4Server: startupServer)
