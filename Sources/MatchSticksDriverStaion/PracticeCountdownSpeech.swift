@@ -34,8 +34,15 @@ final class PracticeCountdownSpeech: NSObject, NSSoundDelegate, PracticeCountdow
     /// 测试注入：静音钩子的环境字典；nil 时读进程环境。
     var muteEnvironment: [String: String]?
     var diagnosticHandler: (String) -> Void = { NSLog("Practice countdown audio: %@", $0) }
+    /// 主线程仅持有当前音效的身份引用供兼容回调比对，不在主线程调用其 play/stop/改 delegate。
     private var currentSound: NSSound?
     private(set) var activeSoundName: String?
+    private let worker = SoundPlaybackWorker(label: "matchsticks.driverstaion.countdown-audio")
+    private var currentToken: UInt64 = 0
+
+    deinit {
+        worker.invalidate()
+    }
 
     func speak(_ cue: PracticeCountdownCue) {
         stop()
@@ -46,37 +53,74 @@ final class PracticeCountdownSpeech: NSObject, NSSoundDelegate, PracticeCountdow
             playHandler(name)
             return
         }
-        let sound: NSSound?
+        let environment = muteEnvironment ?? ProcessInfo.processInfo.environment
         if let soundFactory {
-            sound = soundFactory(name)
-        } else if let url = PracticeCountdownAudioCatalog.url(for: cue) {
-            sound = NSSound(contentsOf: url, byReference: false)
-        } else {
-            sound = nil
+            guard let sound = soundFactory(name) else {
+                currentSound = nil
+                activeSoundName = nil
+                diagnosticHandler("Missing audio file: \(name).wav")
+                return
+            }
+            // 在交出到后台队列前同步应用静音：调用返回瞬间音量为 0，后台 play() 绝不以非零音量进入 CoreAudio
+            SoundOutputMute.apply(to: sound, environment: environment)
+            currentSound = sound
+            let token = worker.advanceToken()
+            currentToken = token
+            worker.playPrepared(token: token, sound: sound) { [weak self] finishedToken in
+                self?.finishPlayback(forToken: finishedToken)
+            }
+            return
         }
-        guard let sound else {
+        guard let url = PracticeCountdownAudioCatalog.url(for: cue) else {
+            currentSound = nil
             activeSoundName = nil
             diagnosticHandler("Missing audio file: \(name).wav")
             return
         }
-        currentSound = sound
-        sound.delegate = self
-        SoundOutputMute.apply(to: sound, environment: muteEnvironment ?? ProcessInfo.processInfo.environment)
-        _ = sound.play()
+        let token = worker.advanceToken()
+        currentToken = token
+        worker.play(
+            token: token,
+            url: url,
+            muteEnvironment: environment,
+            onLoadFailedOnMain: { [weak self] failedToken in
+                self?.handleLoadFailed(forToken: failedToken, name: name)
+            },
+            onFinishOnMain: { [weak self] finishedToken in
+                self?.finishPlayback(forToken: finishedToken)
+            }
+        )
     }
 
     func stop() {
         guard activeSoundName != nil || currentSound != nil else { return }
-        currentSound?.delegate = nil
-        currentSound?.stop()
         currentSound = nil
         activeSoundName = nil
+        let token = worker.advanceToken()
+        currentToken = token
+        worker.stop(token: token)
         stopHandler?()
+    }
+
+    private func finishPlayback(forToken token: UInt64) {
+        guard token == currentToken, activeSoundName != nil || currentSound != nil else { return }
+        currentSound = nil
+        activeSoundName = nil
+    }
+
+    private func handleLoadFailed(forToken token: UInt64, name: String) {
+        guard token == currentToken, activeSoundName != nil || currentSound != nil else { return }
+        currentSound = nil
+        activeSoundName = nil
+        diagnosticHandler("Missing audio file: \(name).wav")
     }
 
     func sound(_ sound: NSSound, didFinishPlaying successfully: Bool) {
         guard sound === currentSound else { return }
         currentSound = nil
         activeSoundName = nil
+        let token = worker.advanceToken()
+        currentToken = token
+        worker.stop(token: token)
     }
 }
