@@ -11,9 +11,11 @@ final class TestStopTap: GlobalStopTap {
     var canEnable = true
     private(set) var installs = 0
     private(set) var retries = 0
+    private(set) var permissionCacheInvalidations = 0
     private var receive: ((CGEventType, CGEvent) -> Void)?
 
     init(enabled: Bool = true) { isEnabled = enabled }
+    func invalidatePermissionCache() { permissionCacheInvalidations += 1 }
     func install(_ receive: @escaping (CGEventType, CGEvent) -> Void) {
         installs += 1
         self.receive = receive
@@ -288,6 +290,92 @@ func globalSafetyShortcutTests(_ check: @MainActor (@autoclosure () -> Bool, Str
         check(cache.value() && queryCount == 3, "explicit invalidation forces fresh query inside TTL")
         fakeClock -= 1.0
         check(cache.value() && queryCount == 4, "clock jumping backwards cannot pin a stale cached value")
+    }
+
+    do {
+        let alreadyTap = TestStopTap(enabled: false)
+        let already = model(alreadyTap)
+        var alreadyReqCalls = 0
+        var alreadyOpenCalls = 0
+        already.shortcuts.openListenSettings = { alreadyOpenCalls += 1 }
+        already.shortcuts.requestPermissionWithRecovery(requestAccess: { alreadyReqCalls += 1; return true })
+        check(alreadyReqCalls == 0 && alreadyOpenCalls == 0 && already.globalEstopReady &&
+              alreadyTap.installs == 1 && !already.enabled,
+              "granted permission recovers the tap without re-requesting or opening settings or enabling")
+        already.shortcuts.stopPermissionPolling()
+
+        let nativeTap = TestStopTap(enabled: false)
+        nativeTap.permissionGranted = false
+        let native = model(nativeTap)
+        var nativeReqCalls = 0
+        var nativeOpenCalls = 0
+        native.shortcuts.openListenSettings = { nativeOpenCalls += 1 }
+        native.shortcuts.requestPermissionWithRecovery(requestAccess: {
+            nativeReqCalls += 1
+            nativeTap.permissionGranted = true
+            return true
+        })
+        check(nativeReqCalls == 1 && nativeOpenCalls == 0 && native.globalEstopReady &&
+              native.canEnable && !native.enabled,
+              "native prompt grant recovers readiness without opening settings or auto-enabling")
+        native.shortcuts.stopPermissionPolling()
+
+        let sysTap = TestStopTap(enabled: false)
+        sysTap.permissionGranted = false
+        let sys = model(sysTap)
+        var sysReqCalls = 0
+        var sysOpenCalls = 0
+        var fakeNow = Date(timeIntervalSince1970: 1_700_000_000)
+        sys.shortcuts.openListenSettings = { sysOpenCalls += 1 }
+        sys.shortcuts.now = { fakeNow }
+        sys.shortcuts.requestPermissionWithRecovery(requestAccess: { sysReqCalls += 1; return false })
+        check(sysReqCalls == 1 && sysOpenCalls == 1 && sys.shortcuts.hasActivePermissionPoll &&
+              !sys.globalEstopReady && !sys.canEnable,
+              "non-prompting permission request opens settings once and starts a bounded poll without enabling")
+        sys.shortcuts.pollPermissionRecoveryTick()
+        check(sysReqCalls == 1 && !sys.globalEstopReady && sys.shortcuts.hasActivePermissionPoll,
+              "polling only preflights and never re-fires CGRequestListenEventAccess while user grants in Settings")
+        sysTap.permissionGranted = true
+        sys.shortcuts.pollPermissionRecoveryTick()
+        check(sys.globalEstopReady && !sys.shortcuts.hasActivePermissionPoll && sysTap.installs == 1 &&
+              !sys.enabled && sys.canEnable,
+              "granting in System Settings is picked up automatically and installs tap without auto-enable")
+        sys.shortcuts.stopPermissionPolling()
+
+        let timeoutTap = TestStopTap(enabled: false)
+        timeoutTap.permissionGranted = false
+        let timed = model(timeoutTap)
+        var timeoutReqCalls = 0
+        timed.shortcuts.openListenSettings = {}
+        timed.shortcuts.now = { fakeNow }
+        timed.shortcuts.requestPermissionWithRecovery(requestAccess: { timeoutReqCalls += 1; return false })
+        fakeNow = fakeNow.addingTimeInterval(300)
+        timed.shortcuts.pollPermissionRecoveryTick()
+        check(!timed.shortcuts.hasActivePermissionPoll && !timed.globalEstopReady && timeoutReqCalls == 1,
+              "permission poll stops after its deadline and stays fail-closed")
+        timed.shortcuts.stopPermissionPolling()
+
+        let inactiveTap = TestStopTap(enabled: false)
+        inactiveTap.canEnable = false
+        let inactive = model(inactiveTap)
+        inactive.shortcuts.refresh()
+        check(inactive.shortcuts.currentEvidence == .tapUnavailable &&
+              inactive.globalStopExplanation ==
+                  tr("输入监控已授权，但监听器未启动，无法使能机器人。请重新检测，必要时退出并重新打开应用。") &&
+              inactive.globalStopExplanation != SafetyGate.globalEstopUnavailableReason &&
+              inactive.practiceStartRefusal == inactive.globalStopExplanation && !inactive.canEnable,
+              "tapUnavailable banner and Practice refusal explain inactive listener rather than asking for permission")
+        inactiveTap.permissionGranted = false
+        inactive.shortcuts.refresh()
+        check(inactive.globalStopExplanation == SafetyGate.globalEstopUnavailableReason,
+              "permissionRequired keeps the input monitoring guidance")
+
+        let secureBannerTap = TestStopTap(enabled: true)
+        let secureBanner = model(secureBannerTap)
+        secureBannerTap.secureInputActive = true
+        check(secureBanner.shortcuts.currentEvidence == .secureInput &&
+              secureBanner.globalStopExplanation == GlobalStopEvidence.secureInputReason,
+              "secure input explanation takes priority in the shared stop-gate banner")
     }
 
     autoSimNT4LoopbackTests(check)

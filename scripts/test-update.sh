@@ -355,10 +355,8 @@ prepare_leg_app() {
     # 保险：即使某条重启路径没有继承环境，也不会去碰生产 appcast。
     set_plist_string SUFeedURL "$feed_url" "$plist"
     set_plist_string SUDefaultsDomain "$suite" "$plist"
-    codesign --force --deep -s - "$app" >/dev/null 2>&1 \
-        || fail "测试副本重新签名失败：$app"
-    codesign --verify --deep --strict "$app" >/dev/null 2>&1 \
-        || fail "测试副本签名校验失败：$app"
+    bash scripts/sign-app.sh "$app" >/dev/null 2>&1 \
+        || fail "测试副本重新签名或签名校验失败：$app"
 }
 
 # 把已 prepare 的 payload 打成 zip、用测试密钥签名，并把 edSignature / length 写入全局 SIG / LEN（供 appcast）

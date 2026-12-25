@@ -96,13 +96,12 @@ struct PermissionsView: View {
                 case .tapUnavailable:
                     Text(tr("输入监控已授权，但监听器未启动，无法使能机器人。请重新检测，必要时退出并重新打开应用。"))
                 }
-                Text(tr("在「系统设置 → 隐私与安全性 → 输入监控」开启 MatchSticks Driver Station。安装新的未公证版本后，可能需要重新勾选。若已勾选仍未就绪，请退出并重新打开应用。"))
+                Text(tr("在「系统设置 → 隐私与安全性 → 输入监控」开启 MatchSticks Driver Station。点「请求输入监控权限」会打开该设置页并自动检测授权结果。若已开启仍未就绪，先选中本应用点「−」移除，再重新添加开启。"))
                     .font(.caption).foregroundStyle(DSTheme.textSecondary)
             }
             HStack {
                 Button(tr("请求输入监控权限")) {
-                    _ = CGRequestListenEventAccess()
-                    model.shortcuts.refresh()
+                    model.shortcuts.requestPermissionWithRecovery(requestAccess: { CGRequestListenEventAccess() })
                 }
                 .disabled(evidence == .ready)
                 Button(tr("打开隐私与安全性")) {

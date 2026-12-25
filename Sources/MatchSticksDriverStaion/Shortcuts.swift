@@ -19,6 +19,7 @@ protocol GlobalStopTap: AnyObject {
     func install(_ receive: @escaping (CGEventType, CGEvent) -> Void)
     func reenable()
     func invalidate()
+    func invalidatePermissionCache()
 }
 
 /// TCC 预检结果的极短 TTL 缓存（#494）：CGPreflightListenEventAccess 每次都要走 XPC 往返，
@@ -110,6 +111,8 @@ final class SessionStopTap: GlobalStopTap {
         receive = nil
     }
 
+    func invalidatePermissionCache() { preflightCache.invalidate() }
+
     deinit {
         if let source { CFRunLoopSourceInvalidate(source) }
         if let port { CFMachPortInvalidate(port) }
@@ -144,6 +147,70 @@ final class ShortcutManager: NSObject {
     // Both APIs see the same hardware timestamp. Keep only handled stop keys (at most four).
     @ObservationIgnored private var lastHandled: [UInt16: CGEventTimestamp] = [:]
     private(set) var evidence: GlobalStopEvidence = .permissionRequired
+    @ObservationIgnored var openListenSettings: () -> Void = {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+    @ObservationIgnored var now: () -> Date = { Date() }
+    @ObservationIgnored private var permissionPollTimer: Timer?
+    private var pollDeadline: Date = .distantPast
+
+    var hasActivePermissionPoll: Bool { permissionPollTimer != nil }
+
+    func stopPermissionPolling() {
+        permissionPollTimer?.invalidate()
+        permissionPollTimer = nil
+    }
+
+    // 已授权只恢复监听，绝不重发系统权限请求去碰已有授权记录（部分系统代理会把它改写成拒绝）。
+    // requestAccess 只作为本次调用的参数传入：轮询方法拿不到它，后台不可能自动发起权限请求。
+    // 未授权先尝试一次原生请求；仍无权限则打开系统设置输入监控页，用限时轮询自动接管用户在设置里的授权。
+    func requestPermissionWithRecovery(requestAccess: () -> Bool) {
+        stopPermissionPolling()
+        tap.invalidatePermissionCache()
+        refresh()
+        if tap.permissionGranted { return }
+
+        _ = requestAccess()
+        tap.invalidatePermissionCache()
+        refresh()
+        if tap.permissionGranted { return }
+
+        openListenSettings()
+        pollDeadline = now().addingTimeInterval(120)
+        let timer = Timer(timeInterval: 0.5, target: self, selector: #selector(permissionPollTimerFired), userInfo: nil, repeats: true)
+        permissionPollTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        model?.log(tr("已打开系统设置的输入监控页，正在自动等待授权；授权后会自动恢复监听，不会自动使能机器人。"))
+    }
+
+    @objc private func permissionPollTimerFired() {
+        pollPermissionRecoveryTick()
+    }
+
+    func pollPermissionRecoveryTick() {
+        guard permissionPollTimer != nil else { return }
+        tap.invalidatePermissionCache()
+        if now() >= pollDeadline {
+            stopPermissionPolling()
+            refresh()
+            model?.log(tr("输入监控自动检测超时，仍未授权；开启后请点击「重新检测」。"))
+            return
+        }
+        if tap.permissionGranted { refresh() }
+        if isReady { stopPermissionPolling() }
+    }
+
+    var globalStopUnavailableExplanation: String {
+        switch currentEvidence {
+        case .ready: return ""
+        case .secureInput: return GlobalStopEvidence.secureInputReason
+        case .tapUnavailable:
+            return tr("输入监控已授权，但监听器未启动，无法使能机器人。请重新检测，必要时退出并重新打开应用。")
+        case .permissionRequired: return SafetyGate.globalEstopUnavailableReason
+        }
+    }
 
     init(tap: GlobalStopTap) {
         self.tap = tap
@@ -245,6 +312,7 @@ final class ShortcutManager: NSObject {
     @objc private func resignedActive(_ notification: Notification) { pressedKeys.removeAll() }
 
     func uninstall() {
+        stopPermissionPolling()
         for monitor in monitors { NSEvent.removeMonitor(monitor) }
         monitors.removeAll()
         NotificationCenter.default.removeObserver(self)

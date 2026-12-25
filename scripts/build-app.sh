@@ -327,11 +327,9 @@ cat > "$APP/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<'STRINGS'
 "NSHumanReadableCopyright" = "© 2026 GH-FRC — Practice Only（第三方 DS 不得用于正式比赛）";
 STRINGS
 
-# ad-hoc 签名（打包红线：保留有效签名；未公证分发按报告 §5.5 方案 A）
-codesign --force --deep -s - "$APP"
-# --deep --strict：连同嵌套可执行文件（MatchSticksDriverStaionSim）一起做资源密封校验；
-# 打包红线「签名损坏=只剩 xattr 终端路的死胡同」依赖这道门禁真正兜住嵌套代码
-codesign --verify --deep --strict --verbose=2 "$APP" >/dev/null && echo "  ✓ 签名校验通过（deep+strict，含嵌套 MatchSticksDriverStaionSim / MatchSticksDriverStaionCLI）"
+# ad-hoc 签名（打包红线：保留有效签名；未公证分发按报告 §5.5 方案 A）；
+# 外层固定 identifier DR，避免重打包 cdhash 变化导致已授予的输入监控权限失效
+bash scripts/sign-app.sh "$APP"
 
 echo "▶ 打 DMG"
 rm -rf "$OUT_DIR/stage"

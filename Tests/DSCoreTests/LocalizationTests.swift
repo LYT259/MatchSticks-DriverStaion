@@ -104,10 +104,18 @@ func enTableTests() {
     check(tr("自动阶段") == "Autonomous", "#463 「自动阶段」英文统一为 Autonomous")
     check(tr("遥控阶段") == "Teleoperated", "#463 「遥控阶段」英文统一为 Teleoperated")
     check(tr("开始") == "Start", "#463 「开始」英文统一为 Start")
+    check(tr("在「系统设置 → 隐私与安全性 → 输入监控」开启 MatchSticks Driver Station。点「请求输入监控权限」会打开该设置页并自动检测授权结果。若已开启仍未就绪，先选中本应用点「−」移除，再重新添加开启。")
+          == "Allow MatchSticks Driver Station under System Settings → Privacy & Security → Input Monitoring. Request Input Monitoring opens that page and checks automatically once you allow it. If it is on but still not ready, remove MatchSticks Driver Station with - and add it again.",
+          "#524 输入监控引导说明英文翻译正确")
+    check(tr("输入监控已授权，但监听器未启动，无法使能机器人。请重新检测，必要时退出并重新打开应用。")
+          == "Input Monitoring is allowed, but the listener is inactive. Robot enable is blocked. Check again, then quit and reopen the app if needed.",
+          "#524 监听器未启动说明英文翻译正确")
     LanguageManager.shared.setMode(.chinese)
     check(SafetyGate.evaluateEnable(unavailable) == .deny(reason:
         "全局急停监听未就绪。请在「权限与帮助」开启输入监控并重新检测。"), "未就绪门禁提供中文授权说明")
     check(tr("关闭提示") == "关闭提示", "#454 AI 错误提示条关闭按钮中文为「关闭提示」")
+    check(tr("在「系统设置 → 隐私与安全性 → 输入监控」开启 MatchSticks Driver Station。点「请求输入监控权限」会打开该设置页并自动检测授权结果。若已开启仍未就绪，先选中本应用点「−」移除，再重新添加开启。").hasPrefix("在「系统设置"),
+          "#524 输入监控引导说明中文为原文键")
 }
 
 #if DEBUG
