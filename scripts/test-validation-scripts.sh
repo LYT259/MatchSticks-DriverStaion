@@ -52,14 +52,15 @@ EOF
 set -euo pipefail
 printf 'git-prompt=%s\n' "${GIT_TERMINAL_PROMPT:-unset}" >> "$VALIDATION_TEST_LOG"
 printf 'git\t%s\n' "$*" >> "$VALIDATION_TEST_LOG"
+branch="${VALIDATION_TEST_BRANCH:-beta}"
 case "$*" in
     'rev-parse --is-inside-work-tree') echo true ;;
     'status --porcelain') ;;
     'rev-parse --verify HEAD') cat "$VALIDATION_TEST_HEAD" ;;
-    'rev-parse --abbrev-ref HEAD') echo beta ;;
-    'check-ref-format --branch beta') ;;
-    'ls-remote --exit-code --heads origin refs/heads/beta')
-        printf '%s\trefs/heads/beta\n' "$VALIDATION_TEST_SHA" ;;
+    'rev-parse --abbrev-ref HEAD') echo "$branch" ;;
+    'check-ref-format --branch '*) ;;
+    "ls-remote --exit-code --heads origin refs/heads/$branch")
+        printf '%s\trefs/heads/%s\n' "$VALIDATION_TEST_SHA" "$branch" ;;
     archive*) ;;
     *) echo "unexpected git args: $*" >&2; exit 44 ;;
 esac
@@ -122,21 +123,39 @@ EOF_TOOL
     printf '%s\n' "$dir"
 }
 
-run_validation() { # $1=夹具目录
+# 只清导出的控制变量，不动 exit-guard 的非导出运行态；调用方在子壳里调用后再用 env 显式设夹具默认值与单例覆盖值。
+clear_fixture_env() {
+    local name
+    for name in $(compgen -e MATCHSTICKS_DS_ || true) \
+                $(compgen -e MATCHSTICKS_DMG_ || true) \
+                $(compgen -e MATCHSTICKS_DRIVER_STAION_ || true); do
+        unset "$name"
+    done
+    unset MATCHSTICKS_EXIT_GUARD_UNDER_TEST WINDOWS_REF
+}
+
+run_validation() { # $1=夹具目录；$2...=本用例显式覆盖的环境变量（KEY=VALUE，覆盖下方夹具默认值）
+    local dir="$1"
+    shift
     (
-        cd "$1"
-        PATH="$1/bin:$PATH" \
-        MATCHSTICKS_DS_LINUX_SSH_HOST=fixture-host \
-        MATCHSTICKS_DS_LINUX_SWIFT_BIN=/opt/swift/bin/swift \
-        GIT_TERMINAL_PROMPT=1 \
-        VALIDATION_TEST_HEAD="$1/head" \
-        VALIDATION_TEST_LOG="$1/commands.log" \
-        VALIDATION_TEST_DF="$1/df.txt" \
-        VALIDATION_TEST_SHA="$SHA" \
-        VALIDATION_TEST_CHANGED_SHA="$CHANGED_SHA" \
-        VALIDATION_TEST_REMOTE_DIR="$REMOTE_DIR" \
-        TMPDIR="$1/tmp" \
-            bash scripts/validate-all.sh >"$1/stdout" 2>&1
+        cd "$dir"
+        clear_fixture_env
+        env \
+            PATH="$dir/bin:$PATH" \
+            MATCHSTICKS_DS_LINUX_SSH_HOST=fixture-host \
+            MATCHSTICKS_DS_LINUX_SWIFT_BIN=/opt/swift/bin/swift \
+            MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
+            MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin \
+            GIT_TERMINAL_PROMPT=1 \
+            VALIDATION_TEST_HEAD="$dir/head" \
+            VALIDATION_TEST_LOG="$dir/commands.log" \
+            VALIDATION_TEST_DF="$dir/df.txt" \
+            VALIDATION_TEST_SHA="$SHA" \
+            VALIDATION_TEST_CHANGED_SHA="$CHANGED_SHA" \
+            VALIDATION_TEST_REMOTE_DIR="$REMOTE_DIR" \
+            TMPDIR="$dir/tmp" \
+            ${@+"$@"} \
+            bash scripts/validate-all.sh >"$dir/stdout" 2>&1
     )
 }
 
@@ -265,7 +284,9 @@ cp scripts/exit-guard.sh scripts/port-lock.sh scripts/test-port-lock.sh \
     "$port_lock_case/scripts/"
 if [ -e "$port_lock_case/.build" ]; then
     bad "port-lock 隔离夹具不应预先包含 .build"
-elif (cd "$port_lock_case" && bash scripts/test-port-lock.sh >run.log 2>&1); then
+elif (cd "$port_lock_case" && clear_fixture_env \
+    && MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin \
+    bash scripts/test-port-lock.sh >run.log 2>&1); then
     ok "test-port-lock 在无 .build 的隔离目录中通过"
 else
     bad "test-port-lock 在无 .build 的隔离目录中失败：$(cat "$port_lock_case/run.log")"
@@ -370,6 +391,7 @@ run_core_fixture() { # $1=目录 $2=模式（exec- 前缀走可执行文件分�
     mkdir -p "$dir/tmp"
     (
         cd "$dir" || exit 1
+        clear_fixture_env
         if [ "$filter" = "__UNSET__" ]; then
             env -u MATCHSTICKS_DRIVER_STAION_TEST_ONLY \
                 PATH="$dir/bin:$PATH" TMPDIR="$dir/tmp" \
@@ -600,7 +622,7 @@ assert_contains "失败路径仍只清理本次远端目录" "$case_dir/commands
 
 echo "== validate-all：Windows 等待期间 HEAD 改变也必须失败 =="
 case_dir="$(make_fixture changed-head)"
-if VALIDATION_TEST_CHANGE_ON_RUN_LIST=1 run_validation "$case_dir"; then
+if run_validation "$case_dir" VALIDATION_TEST_CHANGE_ON_RUN_LIST=1; then
     bad "HEAD 已改变仍然输出三端通过"
 else
     ok "结束时复核 HEAD 并拒绝变化"
@@ -610,7 +632,7 @@ assert_contains "失败报告包含变化后的 SHA" "$case_dir/stdout" "$CHANGE
 
 echo "== validate-all：实体 Linux 不可达且未批准会立即停止 =="
 case_dir="$(make_fixture offline-unapproved)"
-if VALIDATION_TEST_SSH_OFFLINE=1 run_validation "$case_dir"; then
+if run_validation "$case_dir" VALIDATION_TEST_SSH_OFFLINE=1; then
     bad "SSH 不可达且未批准仍然通过"
 else
     ok "SSH 不可达且未批准会失败"
@@ -623,7 +645,7 @@ assert_absent "未批准不触发云端 dispatch" "$case_dir/commands.log" 'work
 
 echo "== validate-all：明确批准后才允许 GitHub Linux fallback =="
 case_dir="$(make_fixture offline-approved)"
-if MATCHSTICKS_DS_LINUX_GITHUB_APPROVED=允许 VALIDATION_TEST_SSH_OFFLINE=1 run_validation "$case_dir"; then
+if run_validation "$case_dir" VALIDATION_TEST_SSH_OFFLINE=1 MATCHSTICKS_DS_LINUX_GITHUB_APPROVED=允许; then
     ok "明确批准后 Linux fallback 可完成"
 else
     bad "明确批准后 Linux fallback 仍失败：$(cat "$case_dir/stdout")"
@@ -658,21 +680,28 @@ prepare_tauri_minbin() { # $1=夹具目录 $2...=额外保留的 Tauri 工具（
     done
 }
 
-run_validation_with_path() { # $1=夹具目录 $2=PATH
+run_validation_with_path() { # $1=夹具目录 $2=PATH；$3...=本用例显式覆盖的环境变量（KEY=VALUE）
+    local dir="$1" path_value="$2"
+    shift 2
     (
-        cd "$1"
-        PATH="$2" \
-        MATCHSTICKS_DS_LINUX_SSH_HOST=fixture-host \
-        MATCHSTICKS_DS_LINUX_SWIFT_BIN=/opt/swift/bin/swift \
-        GIT_TERMINAL_PROMPT=1 \
-        VALIDATION_TEST_HEAD="$1/head" \
-        VALIDATION_TEST_LOG="$1/commands.log" \
-        VALIDATION_TEST_DF="$1/df.txt" \
-        VALIDATION_TEST_SHA="$SHA" \
-        VALIDATION_TEST_CHANGED_SHA="$CHANGED_SHA" \
-        VALIDATION_TEST_REMOTE_DIR="$REMOTE_DIR" \
-        TMPDIR="$1/tmp" \
-            /bin/bash scripts/validate-all.sh >"$1/stdout" 2>&1
+        cd "$dir"
+        clear_fixture_env
+        env \
+            PATH="$path_value" \
+            MATCHSTICKS_DS_LINUX_SSH_HOST=fixture-host \
+            MATCHSTICKS_DS_LINUX_SWIFT_BIN=/opt/swift/bin/swift \
+            MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
+            MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin \
+            GIT_TERMINAL_PROMPT=1 \
+            VALIDATION_TEST_HEAD="$dir/head" \
+            VALIDATION_TEST_LOG="$dir/commands.log" \
+            VALIDATION_TEST_DF="$dir/df.txt" \
+            VALIDATION_TEST_SHA="$SHA" \
+            VALIDATION_TEST_CHANGED_SHA="$CHANGED_SHA" \
+            VALIDATION_TEST_REMOTE_DIR="$REMOTE_DIR" \
+            TMPDIR="$dir/tmp" \
+            ${@+"$@"} \
+            /bin/bash scripts/validate-all.sh >"$dir/stdout" 2>&1
     )
 }
 
@@ -1368,6 +1397,7 @@ run_dmg_case() { # $1=夹具目录 $2=模式；其余环境经环境变量传入
     local dir="$1" mode="$2"
     (
         cd "$dir"
+        clear_fixture_env
         env \
             DMG_TEST_ROOT="$ROOT" \
             DMG_CASE_DIR="$dir" \
@@ -1375,6 +1405,7 @@ run_dmg_case() { # $1=夹具目录 $2=模式；其余环境经环境变量传入
             DMG_TEST_SLEEP_LOG="$dir/sleep.log" \
             DMG_TEST_STATE="$dir/state" \
             DMG_HDIUTIL_MODE="$mode" \
+            MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
             MATCHSTICKS_DMG_CREATE_LOCK_DIR="${TEST_DMG_LOCK_DIR:-$dir/dmg.lock}" \
             MATCHSTICKS_DMG_CREATE_LOCK_WAIT_SECONDS="${TEST_DMG_LOCK_WAIT:-20}" \
             DMG_TEST_SLEEP_HOOK="${TEST_DMG_SLEEP_HOOK:-}" \
@@ -1526,6 +1557,199 @@ if [ "$dmg_rc" -eq 0 ] && [ "$(dmg_line_count "$case_dir/hdiutil.log")" = "1" ] 
 else
     bad "锁交接场景失败（rc=${dmg_rc}）：$(cat "$case_dir/stderr")"
 fi
+
+echo "== #515 环境变量泄漏回归：外层干扰变量不进夹具，显式覆盖仍按设计生效 =="
+# 模拟调用方（例如 detached HEAD 下跑 validate-all.sh）在外层合法导出的一批非默认控制变量。
+# 只在子壳里调用本函数，子壳退出即还原，不污染本脚本后续用例。
+export_env_fixture_leaks() {
+    export MATCHSTICKS_DS_WINDOWS_REF=validate/non-beta-ref
+    export WINDOWS_REF=validate/derived-non-beta
+    export MATCHSTICKS_DS_LINUX_FALLBACK_APPROVED=1
+    export MATCHSTICKS_DS_LINUX_GITHUB_APPROVED=允许
+    export MATCHSTICKS_DS_TEST_PORT_WAIT=not-a-number
+    export MATCHSTICKS_DS_LINUX_SSH_HOST=leaked-ssh-host
+    export MATCHSTICKS_DS_LINUX_SWIFT_BIN=relative/swift
+    export MATCHSTICKS_DS_WINDOWS_WORKFLOW=leaked-workflow.yml
+    export MATCHSTICKS_DS_WINDOWS_WAIT=not-a-number
+    export MATCHSTICKS_DMG_CREATE_LOCK_DIR="$WORK/leaked-dmg.lock"
+    export MATCHSTICKS_DMG_CREATE_LOCK_WAIT_SECONDS=not-a-number
+    export MATCHSTICKS_DRIVER_STAION_TEST_ONLY=leakedFilter
+    export MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT="$WORK/leaked-app-support"
+    export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=leaked-external-screen
+    export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=0
+    export MATCHSTICKS_EXIT_GUARD_UNDER_TEST="$WORK/nonexistent-exit-guard.sh"
+}
+
+# A1：run_validation 全 mock 三端流程只依赖夹具默认 beta 分支与夹具 SSH/Swift 配置
+leak_full_dir="$(make_fixture env-leak-full)"
+leak_rc=0
+(
+    export_env_fixture_leaks
+    run_validation "$leak_full_dir"
+) || leak_rc=$?
+if [ "$leak_rc" -eq 0 ]; then
+    ok "外层注入非 beta WINDOWS_REF 等干扰变量时，run_validation 全 mock 三端流程照常通过"
+else
+    bad "干扰变量下 run_validation 失败（rc=${leak_rc}）：$(tail -n 6 "${leak_full_dir}/stdout")"
+fi
+assert_contains "泄漏隔离：mock 仍查询夹具 beta 远端分支" "${leak_full_dir}/commands.log" \
+    'ls-remote --exit-code --heads origin refs/heads/beta'
+assert_absent "泄漏隔离：不查询外层注入的非 beta 分支" "${leak_full_dir}/commands.log" \
+    'refs/heads/validate/non-beta-ref'
+assert_absent "泄漏隔离：不使用外层 SSH 主机" "${leak_full_dir}/commands.log" 'leaked-ssh-host'
+assert_absent "泄漏隔离：不使用外层派生 WINDOWS_REF 变量" "${leak_full_dir}/commands.log" \
+    'refs/heads/validate/derived-non-beta'
+assert_contains "泄漏隔离：全流程跑到固定 SHA 的 Linux 归档" "${leak_full_dir}/commands.log" \
+    "git	archive --format=tar $SHA"
+assert_contains "泄漏隔离：三端汇总一致" "${leak_full_dir}/stdout" "三端 commit 一致：$SHA"
+
+# A2：run_validation_with_path 同样隔离外层变量
+leak_path_dir="$(make_fixture env-leak-path)"
+leak_rc=0
+(
+    export_env_fixture_leaks
+    run_validation_with_path "$leak_path_dir" "$leak_path_dir/bin:$PATH"
+) || leak_rc=$?
+if [ "$leak_rc" -eq 0 ]; then
+    ok "外层注入干扰变量时，run_validation_with_path 全 mock 三端流程照常通过"
+else
+    bad "干扰变量下 run_validation_with_path 失败（rc=${leak_rc}）：$(tail -n 6 "${leak_path_dir}/stdout")"
+fi
+assert_contains "run_validation_with_path 泄漏隔离：仍查询夹具 beta 远端分支" "${leak_path_dir}/commands.log" \
+    'ls-remote --exit-code --heads origin refs/heads/beta'
+assert_absent "run_validation_with_path 泄漏隔离：不查询外层非 beta 分支" "${leak_path_dir}/commands.log" \
+    'refs/heads/validate/non-beta-ref'
+assert_contains "run_validation_with_path 泄漏隔离：全流程跑到 Linux 归档" "${leak_path_dir}/commands.log" \
+    "git	archive --format=tar $SHA"
+
+# A3：负向 mock 预检（缺 npx）在外层干扰变量下仍按夹具预期的原因失败，不被泄漏变量抢先报错
+leak_pf_dir="$(make_fixture env-leak-tauri-no-npx)"
+mark_all_steps_logging "$leak_pf_dir"
+prepare_tauri_minbin "$leak_pf_dir" cargo node
+leak_rc=0
+(
+    export_env_fixture_leaks
+    run_validation_with_path "$leak_pf_dir" "$leak_pf_dir/minbin"
+) || leak_rc=$?
+if [ "$leak_rc" -ne 0 ]; then
+    ok "干扰变量下缺 npx 预检用例仍非零失败（rc=${leak_rc}）"
+else
+    bad "干扰变量下缺 npx 预检用例误通过（rc=0）"
+fi
+assert_contains "干扰变量下预检失败原因仍是夹具构造的缺 npx" "${leak_pf_dir}/stdout" 'npx'
+assert_contains "干扰变量下预检失败仍属前置缺失" "${leak_pf_dir}/stdout" '前置缺失'
+assert_absent "泄漏的端口等待值未触发 validate-all 预检报错" "${leak_pf_dir}/stdout" \
+    'MATCHSTICKS_DS_TEST_PORT_WAIT 必须是非负整数'
+assert_absent "泄漏的 SWIFT_BIN 未触发 validate-all 预检报错" "${leak_pf_dir}/stdout" \
+    'MATCHSTICKS_DS_LINUX_SWIFT_BIN 含目录时必须是绝对路径'
+assert_absent "泄漏的 WINDOWS_REF 未让预检走到 ls-remote 报错" "${leak_pf_dir}/stdout" '无法访问 origin'
+assert_tauri_preflight_zero_side_effects "$leak_pf_dir" "干扰变量下缺 npx"
+
+# A4：外层误导出 MATCHSTICKS_DS_LINUX_GITHUB_APPROVED=允许 / FALLBACK_APPROVED=1 时，未批准离线用例仍拒绝 fallback
+leak_offline_dir="$(make_fixture env-leak-offline-unapproved)"
+leak_rc=0
+(
+    export_env_fixture_leaks
+    run_validation "$leak_offline_dir" VALIDATION_TEST_SSH_OFFLINE=1
+) || leak_rc=$?
+if [ "$leak_rc" -ne 0 ]; then
+    ok "外层导出批准变量时，未批准离线夹具仍拒绝并停止（rc=${leak_rc}）"
+else
+    bad "外层批准变量泄漏进未批准离线夹具，误走了云端 fallback"
+fi
+assert_contains "未批准离线夹具仍询问是否允许 GitHub Linux" "${leak_offline_dir}/stdout" \
+    '是否允许使用 GitHub 提供的 Linux 环境进行验证'
+assert_absent "未批准离线夹具未进入云端 fallback" "${leak_offline_dir}/stdout" '用户已批准'
+assert_absent "未批准离线夹具未执行 Linux 归档" "${leak_offline_dir}/commands.log" 'git	archive'
+
+# A5：本用例显式传入 MATCHSTICKS_DS_LINUX_GITHUB_APPROVED=允许 时，在外层干扰变量下仍按显式值生效
+leak_approved_dir="$(make_fixture env-leak-offline-approved)"
+leak_rc=0
+(
+    export_env_fixture_leaks
+    run_validation "$leak_approved_dir" VALIDATION_TEST_SSH_OFFLINE=1 MATCHSTICKS_DS_LINUX_GITHUB_APPROVED=允许
+) || leak_rc=$?
+if [ "$leak_rc" -eq 0 ]; then
+    ok "显式传入批准变量覆盖外层干扰后，云端 fallback 用例照常完成"
+else
+    bad "显式批准覆盖在外层干扰下失效（rc=${leak_rc}）：$(tail -n 6 "${leak_approved_dir}/stdout")"
+fi
+assert_contains "显式批准覆盖：结果明确标为用户已批准" "${leak_approved_dir}/stdout" '用户已批准'
+assert_contains "显式批准覆盖：其余变量仍按夹具 beta 分支隔离" "${leak_approved_dir}/commands.log" \
+    'ls-remote --exit-code --heads origin refs/heads/beta'
+
+# A6：run_core_fixture 不受外层端口等待、过滤器与 exit-guard 路径覆盖变量影响
+leak_core_dir="$WORK/core-env-leak"
+make_core_fixture "$leak_core_dir"
+leak_rc=0
+(
+    export_env_fixture_leaks
+    run_core_fixture "$leak_core_dir" ok-full __UNSET__
+) || leak_rc=$?
+if [ "$leak_rc" -eq 0 ]; then
+    ok "外层端口/过滤器/exit-guard 干扰变量下，run_core_fixture 全量桩流程照常通过"
+else
+    bad "干扰变量下 run_core_fixture 失败（rc=${leak_rc}）：$(tail -n 6 "${leak_core_dir}/stdout")"
+fi
+assert_contains "run_core_fixture 泄漏隔离：按全量桩结果计数" "${leak_core_dir}/stdout" '16500 checks, 0 failures'
+assert_contains "run_core_fixture 泄漏隔离：未被 MATCHSTICKS_EXIT_GUARD_UNDER_TEST 带偏" \
+    "${leak_core_dir}/stdout" 'exit-guard 回归全部通过'
+
+# A7：run_dmg_case 不受外层 MATCHSTICKS_DMG_* 锁目录与等待秒数干扰
+leak_dmg_dir="$(make_dmg_fixture env-leak-dmg)"
+leak_rc=0
+(
+    export_env_fixture_leaks
+    run_dmg_case "$leak_dmg_dir" ok
+) || leak_rc=$?
+if [ "$leak_rc" -eq 0 ] && [ -f "${leak_dmg_dir}/out/MatchSticks-DriverStaion-0.0.0-dmgtest.dmg" ]; then
+    ok "外层 MATCHSTICKS_DMG_* 干扰变量下，DMG 夹具照常使用自身锁目录完成"
+else
+    bad "干扰变量下 DMG 夹具失败（rc=${leak_rc}）：$(cat "${leak_dmg_dir}/stderr" 2>/dev/null || true)"
+fi
+if [ ! -e "$WORK/leaked-dmg.lock" ]; then
+    ok "DMG 夹具未在外层指定的泄漏锁路径建锁"
+else
+    bad "DMG 夹具误用了外层泄漏的锁目录 ${WORK}/leaked-dmg.lock"
+fi
+
+echo "== #515 MATCHSTICKS_DS_WINDOWS_REF 功能：显式指定非默认分支生效，分支不匹配仍拦截 =="
+# B1：外层已是另一个非 beta 值，本用例显式指定的 MATCHSTICKS_DS_WINDOWS_REF 仍优先并驱动 mock git 预检
+ref_case_dir="$(make_fixture windows-ref-explicit)"
+leak_rc=0
+(
+    export_env_fixture_leaks
+    run_validation "$ref_case_dir" \
+        MATCHSTICKS_DS_WINDOWS_REF=validate/explicit-ref \
+        VALIDATION_TEST_BRANCH=validate/explicit-ref
+) || leak_rc=$?
+if [ "$leak_rc" -eq 0 ]; then
+    ok "显式指定 MATCHSTICKS_DS_WINDOWS_REF=validate/explicit-ref 时三端 mock 流程通过"
+else
+    bad "显式 MATCHSTICKS_DS_WINDOWS_REF 指定分支时失败（rc=${leak_rc}）：$(cat "${ref_case_dir}/stdout")"
+fi
+assert_contains "显式 WINDOWS_REF：ls-remote 查询显式指定的分支" "${ref_case_dir}/commands.log" \
+    'ls-remote --exit-code --heads origin refs/heads/validate/explicit-ref'
+assert_absent "显式 WINDOWS_REF：不回落到夹具默认 beta 查询" "${ref_case_dir}/commands.log" \
+    'refs/heads/beta'
+assert_absent "显式 WINDOWS_REF：不被外层泄漏的非 beta 分支覆盖" "${ref_case_dir}/commands.log" \
+    'refs/heads/validate/non-beta-ref'
+assert_contains "显式 WINDOWS_REF：全流程跑到三端一致" "${ref_case_dir}/stdout" "三端 commit 一致：$SHA"
+
+# B2：阳性对照——显式分支与夹具远端分支不一致时预检必须失败，证明该变量确实参与校验而非被写死忽略
+ref_mismatch_dir="$(make_fixture windows-ref-mismatch)"
+leak_rc=0
+run_validation "$ref_mismatch_dir" MATCHSTICKS_DS_WINDOWS_REF=validate/mismatch-ref || leak_rc=$?
+if [ "$leak_rc" -ne 0 ]; then
+    ok "显式 MATCHSTICKS_DS_WINDOWS_REF 与远端分支不符时预检拦截（rc=${leak_rc}）"
+else
+    bad "显式 MATCHSTICKS_DS_WINDOWS_REF 分支不符仍通过（变量未生效）"
+fi
+assert_contains "分支不符对照：ls-remote 确实按显式分支查询" "${ref_mismatch_dir}/commands.log" \
+    'ls-remote --exit-code --heads origin refs/heads/validate/mismatch-ref'
+assert_contains "分支不符对照：预检报告无法访问 origin" "${ref_mismatch_dir}/stdout" '无法访问 origin'
+assert_absent "分支不符对照：预检失败不启动 Mac 构建" "${ref_mismatch_dir}/commands.log" "swift	build"
+assert_absent "分支不符对照：预检失败不归档 Linux" "${ref_mismatch_dir}/commands.log" 'git	archive'
 
 echo
 if [ "$FAIL" -eq 0 ]; then
