@@ -127,6 +127,11 @@ struct UIStateTests {
             finish("Audio mute and non-blocking playback")
         }
 
+        if CommandLine.arguments.contains("--diagnostics-sharing-only") {
+            runLanguageGroup("diagnosticsSharingTests") { diagnosticsSharingTests(check) }
+            finish("Diagnostics sharing")
+        }
+
         if CommandLine.arguments.contains("--ai-only") {
             aiControlPhase3Tests(check)
             finish("AI Phase 3 desktop control")
