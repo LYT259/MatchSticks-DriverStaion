@@ -187,6 +187,10 @@ final class DSModel {
         wireAIHostAndClient()
     }
 
+    deinit {
+        estopAudioWorker.invalidate()
+    }
+
     private func wireClientControlCallbacks() {
         client.snapshotProvider = { [weak aiHost] in aiHost?.currentControlSnapshot() ?? DSClient.Snapshot() }
         client.desktopFrameSent = { [weak aiHost] ids, sticks in aiHost?.recordTransmittedFrame(ids, joysticks: sticks) }
@@ -344,7 +348,7 @@ final class DSModel {
     }
     private(set) var estopEngaged = false
     var estopSoundPlayer: (() -> Void)?
-    private var estopSound: NSSound?
+    private let estopAudioWorker = SoundPlaybackWorker(label: "matchsticks.driverstaion.estop-audio")
     var enabledSince: Date?
     var enabledElapsed: TimeInterval = 0
 
@@ -1880,14 +1884,10 @@ final class DSModel {
             estopSoundPlayer()
             return
         }
-        if estopSound == nil {
-            guard let url = Bundle.module.url(forResource: "FOGHORN", withExtension: "wav") else { return }
-            estopSound = NSSound(contentsOf: url, byReference: false)
-        }
-        if let estopSound {
-            SoundOutputMute.apply(to: estopSound)
-            _ = estopSound.play()
-        }
+        guard let url = Bundle.module.url(forResource: "FOGHORN", withExtension: "wav") else { return }
+        let environment = ProcessInfo.processInfo.environment
+        let token = estopAudioWorker.advanceToken()
+        estopAudioWorker.play(token: token, url: url, muteEnvironment: environment) { _ in }
     }
 
     private func playPracticeCountdownCue(_ cue: PracticeCountdownCue) {
