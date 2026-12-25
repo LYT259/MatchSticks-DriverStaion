@@ -1876,10 +1876,11 @@ private func aiIssue367PendingModeEnableTests(_ check: @MainActor (@autoclosure 
         for (from, to) in allPairs {
             model.setEnabled(false)
             model.setMode(from)
-            // #507：不用受 100ms 显示节流影响的 model.robotStatus.enabled 判失能，改按真实宿主放宽守卫与在途事件清零等待
+            // #507：不用受 100ms 显示节流影响的 model.robotStatus.enabled 判失能，改按真实宿主放宽守卫与在途安全事件清零等待
+            // #514：50Hz 普通 .response 会让 pendingClientEvents 瞬时在 0↔1 抖动；普通遥测不计入 pendingSafetyStopEvents，改核它既不等瞬时清零也不漏在途安全事件
             let settled367 = pumpMainRunLoop(model, timeout: 2.0, until: {
                 !model.enabled && !robot.isEnabledNow && aiRelaxationGuardReady(model)
-                    && model.aiRelaxationGuardSnapshot.pendingClientEvents == 0
+                    && model.aiRelaxationGuardSnapshot.pendingSafetyStopEvents == 0
             })
             check(settled367, "#367(udp \(from)->\(to)): mode.set 前失能与遥测守卫稳定（\(aiRelaxationGuardDetail(model)), robotNow=\(robot.isEnabledNow)）")
             packetAudit.reset(forbiddenMode: to)
