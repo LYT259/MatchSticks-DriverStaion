@@ -83,6 +83,7 @@ private final class ProbeSoundState: @unchecked Sendable {
     private var _playCalls = 0
     private var _stopCalls = 0
     private var _playedOnMainThread: [Bool] = []
+    private var _stoppedOnMainThread: [Bool] = []
     private var _volumesAtPlay: [Float] = []
 
     var playReturnValue = true
@@ -101,15 +102,17 @@ private final class ProbeSoundState: @unchecked Sendable {
         lock.unlock()
     }
 
-    func recordStop() {
+    func recordStop(onMain: Bool) {
         lock.lock()
         _stopCalls += 1
+        _stoppedOnMainThread.append(onMain)
         lock.unlock()
     }
 
     var playCalls: Int { lock.lock(); defer { lock.unlock() }; return _playCalls }
     var stopCalls: Int { lock.lock(); defer { lock.unlock() }; return _stopCalls }
     var playedOnMainThread: [Bool] { lock.lock(); defer { lock.unlock() }; return _playedOnMainThread }
+    var stoppedOnMainThread: [Bool] { lock.lock(); defer { lock.unlock() }; return _stoppedOnMainThread }
     var volumesAtPlay: [Float] { lock.lock(); defer { lock.unlock() }; return _volumesAtPlay }
 }
 
@@ -148,6 +151,7 @@ private final class ProbeNSSound: NSSound {
     var playCalls: Int { probe.playCalls }
     var stopCalls: Int { probe.stopCalls }
     var playedOnMainThread: [Bool] { probe.playedOnMainThread }
+    var stoppedOnMainThread: [Bool] { probe.stoppedOnMainThread }
     var volumesAtPlay: [Float] { probe.volumesAtPlay }
 
     override func play() -> Bool {
@@ -169,7 +173,7 @@ private final class ProbeNSSound: NSSound {
     }
 
     override func stop() -> Bool {
-        probe.recordStop()
+        probe.recordStop(onMain: Thread.isMainThread)
         probe.onStopCalled?()
         return true
     }
@@ -481,6 +485,373 @@ func audioNonBlockingPlaybackTests(_ check: @MainActor (@autoclosure () -> Bool,
         let estopElapsed = ProcessInfo.processInfo.systemUptime - t0
         check(model.estopEngaged && estopElapsed < 0.05,
               "急停雾号：triggerEstop() 经后台音频执行器播放，主线程不阻塞（实测 \(Int(estopElapsed * 1000))ms）")
+    }
+
+    practiceCountdownNonBlockingTests(check)
+}
+
+@MainActor
+private func practiceCountdownNonBlockingTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let muted: [String: String] = ["MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO": "1"]
+
+    // 1. #522 核心回归：speak(.go) 不被约 250ms 慢 NSSound.play() 阻塞主线程，底层 play() 在非主线程以 0 音量执行
+    do {
+        let speech = PracticeCountdownSpeech()
+        speech.muteEnvironment = muted
+        let gate = DispatchSemaphore(value: 0)
+        let entered = DispatchSemaphore(value: 0)
+        var captured: ProbeNSSound?
+        speech.soundFactory = { _ in
+            guard let probe = makeProbeSound("Go") else { return nil }
+            probe.playGate = gate
+            probe.playGateTimeout = 0.25
+            probe.autoFinishAfterPlay = true
+            probe.onPlayEntered = { entered.signal() }
+            captured = probe
+            return probe
+        }
+
+        let t0 = ProcessInfo.processInfo.systemUptime
+        speech.speak(.go)
+        let elapsed = ProcessInfo.processInfo.systemUptime - t0
+        check(elapsed < 0.08, "#522: speak(.go) 不被 250ms 慢 play() 阻塞主线程（实测 \(Int(elapsed * 1000))ms）")
+        check(speech.activeSoundName == "Go", "#522: speak(.go) 返回后 activeSoundName 立即为 Go")
+        check(captured?.volume == 0, "#522: speak(.go) 返回瞬间 sound.volume == 0（同步应用静音）")
+
+        let didEnter = entered.wait(timeout: .now() + 1.0) == .success
+        check(didEnter, "#522: speak(.go) 后台队列实际进入慢 play()")
+        // gate 未放行前后台 play() 仍阻塞在 250ms 等待中，主线程却已走到这里
+        check(captured?.playedOnMainThread == [false],
+              "#522: 底层 play() 在非主线程执行（后台仍阻塞时主线程已继续运行）")
+        check(captured?.volumesAtPlay == [0], "#522: 进入 play() 时刻音量为 0，绝不以非零音量进入 CoreAudio")
+
+        gate.signal()
+        let cleared = waitOnMainRunLoop(timeout: 1.5) { speech.activeSoundName == nil }
+        check(cleared, "#522: 后台慢 play() 完成后经 didFinishPlaying 正常清理 activeSoundName")
+        speech.stop()
+    }
+
+    // 2. 生产路径（soundFactory == nil）真实包资源 Go.wav 后台加载播放与缺失诊断契约
+    do {
+        let realSpeech = PracticeCountdownSpeech()
+        realSpeech.muteEnvironment = muted
+        var realDiagnostics: [String] = []
+        realSpeech.diagnosticHandler = { realDiagnostics.append($0) }
+        let t0 = ProcessInfo.processInfo.systemUptime
+        realSpeech.speak(.go)
+        let elapsed = ProcessInfo.processInfo.systemUptime - t0
+        check(elapsed < 0.08 && realSpeech.activeSoundName == "Go",
+              "#522: 真实 Go.wav 后台加载路径 speak(.go) 不阻塞主线程并立即置 activeSoundName（\(Int(elapsed * 1000))ms）")
+        let finished = waitOnMainRunLoop(timeout: 4.0) { realSpeech.activeSoundName == nil }
+        check(finished && realDiagnostics.isEmpty,
+              "#522: 真实 Go.wav 在 0 音量下后台播完并清空 activeSoundName，无缺失诊断")
+        realSpeech.stop()
+
+        let missing = PracticeCountdownSpeech()
+        var missingDiagnostics: [String] = []
+        var missingStops = 0
+        missing.stopHandler = { missingStops += 1 }
+        missing.muteEnvironment = muted
+        missing.soundFactory = { _ in nil }
+        missing.diagnosticHandler = { missingDiagnostics.append($0) }
+        missing.speak(.go)
+        check(missing.activeSoundName == nil && missingDiagnostics == ["Missing audio file: Go.wav"] && missingStops == 0,
+              "#522: soundFactory 返回 nil 时同步清空 activeSoundName 并恰好报一次 Missing audio file 诊断")
+    }
+
+    // 3. 快速连续 speak / stop / speak 抢占：旧音效在后台被停止、中间过期音效跳过 play()、迟到回调不误清
+    do {
+        let speech = PracticeCountdownSpeech()
+        speech.muteEnvironment = muted
+        let concurrency = ProbeSoundConcurrencyGuard()
+        let gateThree = DispatchSemaphore(value: 0)
+        let gateTwo = DispatchSemaphore(value: 0)
+        let enteredThree = DispatchSemaphore(value: 0)
+        let enteredOne = DispatchSemaphore(value: 0)
+        let staleLock = NSLock()
+        var staleThreeDelegate: (any NSSoundDelegate)?
+        var probes: [String: [ProbeNSSound]] = [:]
+        var createdCount = 0
+
+        speech.soundFactory = { name in
+            guard let probe = makeProbeSound("Go") else { return nil }
+            createdCount += 1
+            let ordinal = createdCount
+            probe.concurrencyGuard = concurrency
+            probes[name, default: []].append(probe)
+            if ordinal == 1 {
+                probe.playGate = gateThree
+                probe.playGateTimeout = 0.25
+                probe.onPlayEntered = {
+                    staleLock.lock()
+                    staleThreeDelegate = probe.delegate
+                    staleLock.unlock()
+                    enteredThree.signal()
+                }
+            } else if name == "two" {
+                probe.playGate = gateTwo
+                probe.playGateTimeout = 0.25
+            } else if name == "one" {
+                probe.onPlayEntered = { enteredOne.signal() }
+            }
+            return probe
+        }
+
+        let tThree = ProcessInfo.processInfo.systemUptime
+        speech.speak(.three)
+        let threeElapsed = ProcessInfo.processInfo.systemUptime - tThree
+        check(threeElapsed < 0.08, "#522(抢占): three 的 250ms 慢 play() 不阻塞主线程（实测 \(Int(threeElapsed * 1000))ms）")
+        check(enteredThree.wait(timeout: .now() + 1.0) == .success, "#522(抢占): three 已进入慢 play()")
+
+        let tTwo = ProcessInfo.processInfo.systemUptime
+        speech.speak(.two)
+        let twoElapsed = ProcessInfo.processInfo.systemUptime - tTwo
+        check(twoElapsed < 0.05 && speech.activeSoundName == "two",
+              "#522(抢占): speak(.two) 抢占立即完成并置 activeSoundName=two（\(Int(twoElapsed * 1000))ms）")
+
+        let tStop = ProcessInfo.processInfo.systemUptime
+        speech.stop()
+        let stopElapsed = ProcessInfo.processInfo.systemUptime - tStop
+        check(stopElapsed < 0.05 && speech.activeSoundName == nil,
+              "#522(抢占): stop() 立即清空 activeSoundName 且不阻塞主线程（\(Int(stopElapsed * 1000))ms）")
+
+        speech.speak(.one)
+        check(speech.activeSoundName == "one", "#522(抢占): stop 后再 speak(.one)，当前音效为 one")
+
+        // 模拟旧音效迟到完成回调（既走捕获的旧 delegate 绕过 delegate=nil，也走宿主兼容入口）
+        staleLock.lock()
+        let capturedStaleDelegate = staleThreeDelegate
+        staleLock.unlock()
+        let probeThree = probes["three"]?.first
+        if let probeThree {
+            capturedStaleDelegate?.sound?(probeThree, didFinishPlaying: true)
+            speech.sound(probeThree, didFinishPlaying: true)
+        }
+        _ = waitOnMainRunLoop(timeout: 0.05) { false }
+        check(speech.activeSoundName == "one", "#522(抢占): three 迟到回调在 one 成为当前音效后不误清 activeSoundName")
+
+        gateThree.signal()
+        gateTwo.signal()
+        check(enteredOne.wait(timeout: .now() + 1.5) == .success, "#522(抢占): 前曲释放后最终音效 one 在后台串行开播")
+        check(!concurrency.concurrentPlayDetected, "#522(抢占): 所有 NSSound.play() 严格串行、无并发重叠")
+        check(probeThree?.stopCalls ?? 0 >= 1 && probeThree?.stoppedOnMainThread == [false],
+              "#522(抢占): 被抢占旧音效在后台队列停止（stoppedOnMainThread=\(String(describing: probeThree?.stoppedOnMainThread))）")
+        check((probes["two"]?.first?.playCalls ?? -1) == 0,
+              "#522(抢占): 被 stop/speak 覆盖的中间音效 two 直接跳过 play()，不白唤醒 CoreAudio")
+        check(probeThree?.playedOnMainThread == [false] && probes["one"]?.first?.playedOnMainThread == [false],
+              "#522(抢占): three 与 one 的 play() 均在非主线程执行")
+
+        if let oneProbe = probes["one"]?.first {
+            speech.sound(probeThree ?? oneProbe, didFinishPlaying: true)
+            check(speech.activeSoundName == "one", "#522(抢占): 已结束旧音效的宿主回调不误清 one")
+            oneProbe.fireDidFinishOnMain(successfully: true)
+        }
+        check(speech.activeSoundName == nil, "#522(抢占): 当前音效 one 完成回调正常清空 activeSoundName")
+        speech.stop()
+    }
+
+    // 4. 后台 play() 阻塞期间调用 stop()：主线程立即返回、stopHandler 恰好一次、旧音效在后台补停
+    do {
+        let speech = PracticeCountdownSpeech()
+        speech.muteEnvironment = muted
+        let gate = DispatchSemaphore(value: 0)
+        let entered = DispatchSemaphore(value: 0)
+        let staleLock = NSLock()
+        var staleDelegate: (any NSSoundDelegate)?
+        var captured: ProbeNSSound?
+        var stopHandlerCalls = 0
+        speech.stopHandler = { stopHandlerCalls += 1 }
+        speech.soundFactory = { _ in
+            guard let probe = makeProbeSound("Go") else { return nil }
+            probe.playGate = gate
+            probe.playGateTimeout = 0.25
+            probe.onPlayEntered = {
+                staleLock.lock()
+                staleDelegate = probe.delegate
+                staleLock.unlock()
+                entered.signal()
+            }
+            captured = probe
+            return probe
+        }
+
+        speech.speak(.go)
+        check(entered.wait(timeout: .now() + 1.0) == .success, "#522(stop): 后台已进入慢 play()")
+        let t0 = ProcessInfo.processInfo.systemUptime
+        speech.stop()
+        let elapsed = ProcessInfo.processInfo.systemUptime - t0
+        check(elapsed < 0.05 && speech.activeSoundName == nil && stopHandlerCalls == 1,
+              "#522(stop): 慢 play() 阻塞中 stop() 立即返回、清空状态且 stopHandler 恰一次（\(Int(elapsed * 1000))ms）")
+
+        gate.signal()
+        let stoppedInBackground = waitOnMainRunLoop(timeout: 1.0) { (captured?.stopCalls ?? 0) >= 1 }
+        check(stoppedInBackground && captured?.stoppedOnMainThread == [false],
+              "#522(stop): 慢 play() 退出后在后台队列停止过期音效，主线程不调用底层 stop()")
+        staleLock.lock()
+        let lateDelegate = staleDelegate
+        staleLock.unlock()
+        if let probe = captured {
+            lateDelegate?.sound?(probe, didFinishPlaying: true)
+            speech.sound(probe, didFinishPlaying: true)
+        }
+        _ = waitOnMainRunLoop(timeout: 0.05) { false }
+        check(speech.activeSoundName == nil && stopHandlerCalls == 1,
+              "#522(stop): 停止后迟到回调不改状态、不重复触发 stopHandler")
+    }
+
+    // 5. SoundPlaybackWorker 后台 NSSound 加载失败的回调扩展：token 有效时回主线程报加载失败，过期 token 不报
+    do {
+        let worker = SoundPlaybackWorker(label: "matchsticks.driverstaion.test.issue522-load")
+        defer { worker.invalidate() }
+        let badURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mds522-missing-\(UUID().uuidString).wav")
+        var failedTokens: [UInt64] = []
+        var finishCalls = 0
+        let token = worker.advanceToken()
+        worker.play(token: token, url: badURL, muteEnvironment: muted,
+                    onLoadFailedOnMain: { failedToken in failedTokens.append(failedToken) },
+                    onFinishOnMain: { _ in finishCalls += 1 })
+        let reported = waitOnMainRunLoop(timeout: 1.0) { failedTokens == [token] }
+        check(reported && finishCalls == 0,
+              "#522(加载失败): 后台 NSSound 加载失败在 token 有效时回主线程回调一次 onLoadFailedOnMain")
+
+        let staleToken = worker.advanceToken()
+        _ = worker.advanceToken()
+        var staleFailedCount = 0
+        worker.play(token: staleToken, url: badURL, muteEnvironment: muted,
+                    onLoadFailedOnMain: { _ in staleFailedCount += 1 },
+                    onFinishOnMain: { _ in staleFailedCount += 1 })
+        _ = waitOnMainRunLoop(timeout: 0.05) { false }
+        check(staleFailedCount == 0, "#522(加载失败): 已被抢占/停止的过期 token 加载失败不回主线程报诊断")
+    }
+
+    // 6. 零准备时间 Practice 起跑（startDelay == 0 → [.entered(.autonomous), .enable, .countdown(.go)]）
+    //    配合 250ms 慢倒数 play()：主线程不卡顿、真实 200ms 看门狗不误触发；末尾负对照证明看门狗仍灵敏。
+    do {
+        check(DSClient.Configuration().heartbeatLimit == 0.2, "#522(看门狗): 200ms 看门狗阈值保持 0.2s 未改动")
+        var sequencer = PracticeSequencer(config: .init(startDelay: 0))
+        check(sequencer.start() == [.entered(.autonomous), .enable, .countdown(.go)],
+              "#522(看门狗): startDelay == 0 触发事件序列 [.entered(.autonomous), .enable, .countdown(.go)]")
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mds522-practice-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            check(false, "#522(看门狗): 创建临时目录失败 \(error)")
+            return
+        }
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let robot = AISimRobot()
+        do {
+            try robot.start()
+        } catch {
+            check(false, "#522(看门狗): 回环仿真机器人启动失败 \(error)")
+            return
+        }
+        defer { robot.stop() }
+        guard let endpoint = robot.endpoint else {
+            check(false, "#522(看门狗): 仿真端点不可用")
+            return
+        }
+
+        let client = DSClient()
+        client.updateConfig { c in
+            c.controlPort = endpoint.controlPort
+            c.responsePort = 0
+            c.tcpPort = 0
+        }
+        let suite = TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.issue522-zero-delay")
+        defer { suite.delete() }
+        let model = DSModel(
+            settingsDefaults: suite.defaults,
+            persistenceEnabled: false,
+            globalStopTap: TestStopTap(),
+            client: client
+        )
+        model.dslogEnabled = false
+        model.hidPoller = { [] }
+        model.enableDisableSoundsEnabled = false
+        model.practiceStartDelay = 0
+        model.manualIP = "127.0.0.1"
+        model.protocolKind = .ni
+        model.practiceAudio.muteEnvironment = muted
+
+        let speech = PracticeCountdownSpeech()
+        speech.muteEnvironment = muted
+        let gate = DispatchSemaphore(value: 0)
+        let entered = DispatchSemaphore(value: 0)
+        var captured: ProbeNSSound?
+        speech.soundFactory = { _ in
+            guard let probe = makeProbeSound("Go") else { return nil }
+            // 不提前 signal：让慢 play() 在后台完整阻塞约 250ms 直到门超时
+            probe.playGate = gate
+            probe.playGateTimeout = 0.25
+            probe.autoFinishAfterPlay = true
+            probe.onPlayEntered = { entered.signal() }
+            captured = probe
+            return probe
+        }
+        model.practiceCountdownSpeech = speech
+
+        // 与生产 installTimers 相同的主队列 10ms 心跳源：主线程真卡顿时停跳，绝不由后台线程代打掩盖卡顿
+        model.beatHeartbeatForAITest()
+        let beatSource = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        beatSource.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .microseconds(200))
+        beatSource.setEventHandler { [weak model] in
+            model?.beatHeartbeatForAITest()
+        }
+        beatSource.resume()
+
+        model.startClientForAITest()
+        defer {
+            model.aStop()
+            beatSource.cancel()
+            model.stopClientForAITest()
+        }
+
+        let linked = waitOnMainRunLoop(timeout: 3.0) {
+            model.commConnected && model.robotTrace.hasRobotCode && model.watchdogHealthy
+        }
+        guard linked else {
+            check(false, "#522(看门狗): 回环建链与安全前置未就绪（comm=\(model.commConnected), watchdog=\(model.watchdogHealthy)）")
+            return
+        }
+
+        let t0 = ProcessInfo.processInfo.systemUptime
+        model.startPractice()
+        let startElapsed = ProcessInfo.processInfo.systemUptime - t0
+        check(startElapsed < 0.08,
+              "#522(看门狗): startDelay == 0 startPractice() 不被 250ms 慢倒数 play() 阻塞主线程（实测 \(Int(startElapsed * 1000))ms）")
+        check(model.practicePhase == .autonomous, "#522(看门狗): 零准备时间起跑直接进入 Auto 阶段")
+        check(entered.wait(timeout: .now() + 1.0) == .success, "#522(看门狗): 倒数 Go 的慢 play() 已在后台队列开始")
+
+        // 持续运转主 RunLoop 超过 200ms 阈值与 250ms 慢 play() 时长（至 380ms），期间保持主线程心跳源正常工作
+        let windowStart = Date()
+        var stayedHealthyWhileBlocked = true
+        while Date().timeIntervalSince(windowStart) < 0.38 {
+            model.pollAndPublishSnapshot()
+            if !model.watchdogHealthy || !model.enabled || !model.practiceActive {
+                stayedHealthyWhileBlocked = false
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        model.pollAndPublishSnapshot()
+        check(stayedHealthyWhileBlocked && model.enabled && model.practiceActive && model.watchdogHealthy,
+              "#522(看门狗): 慢倒数 play() 阻塞 250ms 期间与之后主线程看门狗不误触发、保持使能与 Practice（enabled=\(model.enabled), healthy=\(model.watchdogHealthy)）")
+        check(robot.isEnabledNow, "#522(看门狗): 回环仿真机器人确认收到持续使能帧（未被看门狗冻结）")
+        check(captured?.playedOnMainThread == [false] && captured?.volumesAtPlay == [0],
+              "#522(看门狗): 慢倒数 play() 在非主线程且以 0 音量执行")
+        let cueCleared = waitOnMainRunLoop(timeout: 1.0) { speech.activeSoundName == nil }
+        check(cueCleared, "#522(看门狗): 慢倒数 Go 播完后 activeSoundName 正常清空")
+
+        // 负对照：主线程真冻结 0.30s（>200ms）时，同一套生产看门狗必须触发并中止使能/Practice
+        Thread.sleep(forTimeInterval: 0.30)
+        let tripped = waitOnMainRunLoop(timeout: 1.5) { !model.watchdogHealthy }
+        model.pollAndPublishSnapshot()
+        check(tripped && !model.enabled && !model.practiceActive && !robot.isEnabledNow,
+              "#522(看门狗负对照): 主线程真冻结 300ms 时生产 200ms 看门狗确实触发、失能并中止 Practice")
     }
 }
 

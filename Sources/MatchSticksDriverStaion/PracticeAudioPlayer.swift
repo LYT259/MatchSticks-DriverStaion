@@ -79,10 +79,13 @@ final class SoundPlaybackWorker: @unchecked Sendable {
     }
 
     /// 在后台串行队列加载并播放包资源音效（生产路径：文件解码与 CoreAudio 唤醒均离主线程）。
+    /// `onLoadFailedOnMain` 非空时单独报告 `NSSound` 加载失败（仍受 `token == latestToken` 约束）；
+    /// 缺省为 nil 时沿用原有 `onFinishOnMain` 收尾，既有调用方行为不变。
     func play(
         token: UInt64,
         url: URL,
         muteEnvironment: [String: String],
+        onLoadFailedOnMain: (@MainActor (UInt64) -> Void)? = nil,
         onFinishOnMain: @escaping @MainActor (UInt64) -> Void
     ) {
         queue.async { [self] in
@@ -90,7 +93,14 @@ final class SoundPlaybackWorker: @unchecked Sendable {
             stopActiveOnQueue()
             guard isCurrent(token) else { return }
             guard let sound = NSSound(contentsOf: url, byReference: false) else {
-                notifyFinishedIfCurrent(token: token, onFinishOnMain: onFinishOnMain)
+                if let onLoadFailedOnMain {
+                    guard isCurrent(token) else { return }
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated { onLoadFailedOnMain(token) }
+                    }
+                } else {
+                    notifyFinishedIfCurrent(token: token, onFinishOnMain: onFinishOnMain)
+                }
                 return
             }
             SoundOutputMute.apply(to: sound, environment: muteEnvironment)
