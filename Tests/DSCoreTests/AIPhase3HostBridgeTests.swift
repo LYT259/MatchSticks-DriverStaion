@@ -12,6 +12,9 @@ func runAIPhase3HostBridgeTests() {
     runTest("aiPhase3Host", phase3Host)
     runTest("aiPhase3AuditOwnership", phase3AuditOwnership)
     runTest("aiPhase3AuditReleaseOnStop", phase3AuditReleaseOnStop)
+    runTest("aiIssue516AuditTailVsListen", aiIssue516AuditTailVsListen)
+    runTest("aiIssue516ListenStartFailureReleasesLock", aiIssue516ListenStartFailureReleasesLock)
+    runTest("aiIssue516ListenPreemptedReleasesLock", aiIssue516ListenPreemptedReleasesLock)
     runTest("aiPhase3PendingSafety", phase3PendingSafety)
     runTest("aiPhase3History", phase3History)
     runTest("aiPhase3Boundaries", phase3Boundaries)
@@ -1830,4 +1833,307 @@ private func phase3DisableBarrier() {
     check(returned.wait(timeout: .now() + 2) == .success, "补帧与桥锁无环")
     bridge.setDisableSenderForTest(nil)
     check(callAI(bridge, "policy_update", p3Sim)["ok"] == true, "完成后释放运行态锁")
+}
+
+
+// MARK: #516 审计写锁并发边缘：旧 cutoff/off 尾段不误关新监听句柄；启动失败与 !accepted 交还写锁
+
+private final class Issue516OnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    func take() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if fired { return false }
+        fired = true
+        return true
+    }
+}
+
+private final class Issue516ResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: AIJSON = .null
+    func set(_ value: AIJSON) { lock.lock(); stored = value; lock.unlock() }
+    func get() -> AIJSON { lock.lock(); defer { lock.unlock() }; return stored }
+}
+
+private func issue516WriterLockIsFree(in dir: URL) -> Bool {
+    guard let probe = try? AIAuditLog(directory: dir) else { return false }
+    let free = !probe.isReadOnly && probe.isWriteHealthy
+    probe.close()
+    return free
+}
+
+private func issue516WriterLockHeld(in dir: URL) -> Bool {
+    guard let probe = try? AIAuditLog(directory: dir) else { return false }
+    let held = probe.isReadOnly
+    probe.close()
+    return held
+}
+
+private func issue516MakeSubdir(in base: URL, name: String) -> URL? {
+    let dir = base.appendingPathComponent(name, isDirectory: true)
+    do {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        return dir
+    } catch {
+        check(false, "#516 建子目录 \(name) 失败 \(error)")
+        return nil
+    }
+}
+
+private func issue516Endpoint(_ tag: String, base: URL) -> AILocalEndpoint {
+    #if os(Windows)
+    return AILocalEndpoint(address: "\\\\.\\pipe\\MatchSticks-AI-516-\(tag)-\(UUID().uuidString)")
+    #else
+    return AILocalEndpoint(address: base.path + "/\(tag)-\(UUID().uuidString.prefix(8)).sock")
+    #endif
+}
+
+private func aiIssue516AuditTailVsListen() {
+    let fm = FileManager.default
+    let base: URL
+    #if os(Windows)
+    base = aiTempDirectory("p3-audit-516-tail")
+    #else
+    guard let shortBase = aiShortTempDirectory("p516") else { check(false, "#516 没有临时目录"); return }
+    base = shortBase
+    #endif
+    defer { try? fm.removeItem(at: base) }
+
+    for isPolicyOff in [false, true] {
+        let label = isPolicyOff ? "policy-off" : "cutoff"
+        guard let dir = issue516MakeSubdir(in: base, name: label) else { continue }
+        let ep = issue516Endpoint(isPolicyOff ? "po" : "co", base: base)
+        let tokenPath = dir.appendingPathComponent("ai.token").path
+        let config = AIDesktopConfiguration(endpoint: ep, tokenFile: tokenPath, auditDirectory: dir)
+        let bridge = CoreBridge(client: DSClient(), ai: config)
+        p3Ready(bridge)
+
+        // 在 aiServer == nil 时预开可写审计句柄，使旧收尾的 closing == nil，专注验证句柄复用后的释放守卫
+        let page = callAI(bridge, "audit_page", ["limit": 5])
+        check(page["ok"] == true, "#516(\(label)): 预开审计日志成功")
+        check(issue516WriterLockHeld(in: dir) && callAI(bridge, "snapshot")["data"]["listening"].boolValue == false,
+              "#516(\(label)): 前置条件为持有审计写锁且无监听")
+
+        let once = Issue516OnceFlag()
+        let parked = DispatchSemaphore(value: 0)
+        let proceed = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        let resultBox = Issue516ResultBox()
+        bridge.setAIAuditReleaseHookForTest {
+            if once.take() {
+                parked.signal()
+                _ = proceed.wait(timeout: .now() + 10)
+            }
+        }
+
+        let offOp = isPolicyOff ? "policy_update" : "cutoff"
+        let offArgs: AIJSON = isPolicyOff ? ["level": "off"] : [:]
+        DispatchQueue.global().async {
+            resultBox.set(callAI(bridge, offOp, offArgs))
+            done.signal()
+        }
+
+        guard parked.wait(timeout: .now() + 5) == .success else {
+            check(false, "#516(\(label)): 旧 \(label) 尾段未按预期进入释放前钩子")
+            proceed.signal()
+            _ = done.wait(timeout: .now() + 5)
+            bridge.setAIAuditReleaseHookForTest(nil)
+            bridge.stop()
+            continue
+        }
+
+        let simPolicy = callAI(bridge, "policy_update", p3Sim)
+        let listen = callAI(bridge, "listen")
+        bridge.setAIAuditReleaseHookForTest(nil)
+        proceed.signal()
+        let tailFinished = done.wait(timeout: .now() + 5) == .success
+        let offResult = resultBox.get()
+
+        check(simPolicy["ok"] == true && listen["ok"] == true && tailFinished && offResult["ok"] == true,
+              "#516(\(label)): 旧收尾尾段交错新 policy_update(sim)+listen 均执行成功（sim=\(simPolicy), listen=\(listen), off=\(offResult)）")
+        check(issue516WriterLockHeld(in: dir),
+              "#516(\(label)): 旧 \(label) 尾段未误关新监听复用的审计句柄（目录写所有权仍由本宿主持有）")
+        check(callAI(bridge, "snapshot")["data"]["listening"].boolValue == true,
+              "#516(\(label)): 旧 \(label) 返回后新监听仍在监听")
+
+        var opts = AIIPCClient.Options()
+        opts.tokenFilePath = tokenPath
+        opts.requestTimeoutMs = 2_000
+        let ipc = AIIPCClient(endpoint: ep, options: opts)
+        let connected = (try? ipc.connect()) != nil
+        let statusReply: AIJSON? = connected ? (try? ipc.call("status")) : nil
+        ipc.close()
+        check(statusReply != nil, "#516(\(label)): 新监听后续 IPC status 请求成功（审计写入正常）")
+        check(callAI(bridge, "snapshot")["data"]["listening"].boolValue == true,
+              "#516(\(label)): 新监听后续审计写入后未被切断")
+
+        let allRecords = (try? AIAuditLog(directory: dir).read(AIAuditLog.Query(newestFirst: false))) ?? []
+        let listenSeq = allRecords.filter { $0.action == "desktop.listen" }.map(\.sequence).max() ?? 0
+        check(listenSeq > 0 && allRecords.contains { $0.action == "status" && $0.sequence > listenSeq },
+              "#516(\(label)): 审计落盘包含旧收尾之后新监听写入的记录")
+
+        _ = callAI(bridge, "cutoff")
+        check(issue516WriterLockIsFree(in: dir), "#516(\(label)): 测试收尾后审计写锁正常交还")
+        bridge.stop()
+    }
+}
+
+private func aiIssue516ListenStartFailureReleasesLock() {
+    let fm = FileManager.default
+    let base: URL
+    #if os(Windows)
+    base = aiTempDirectory("p3-audit-516-fail")
+    #else
+    guard let shortBase = aiShortTempDirectory("p516f") else { check(false, "#516 没有临时目录"); return }
+    base = shortBase
+    #endif
+    defer { try? fm.removeItem(at: base) }
+
+    // 1) server.start() 抛错：tokenFile 指向已存在的目录，三平台 AITokenFile.write 都必抛错，而审计写锁已新开且桌面 start 审计已落盘
+    if let dir = issue516MakeSubdir(in: base, name: "start-fail") {
+        let tokenDir = dir.appendingPathComponent("token-is-dir", isDirectory: true)
+        do {
+            try fm.createDirectory(at: tokenDir, withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+        } catch {
+            check(false, "#516(start-fail): 建占位目录失败 \(error)")
+        }
+        let ep = issue516Endpoint("sf", base: base)
+        let config = AIDesktopConfiguration(endpoint: ep, tokenFile: tokenDir.path, auditDirectory: dir)
+        let bridge = CoreBridge(client: DSClient(), ai: config)
+        p3Ready(bridge)
+        check(callAI(bridge, "policy_update", p3Sim)["ok"] == true, "#516(start-fail): 前置策略就绪")
+        let failedListen = callAI(bridge, "listen")
+        check(failedListen["ok"] == false, "#516(start-fail): token 目标为目录时 listen 返回失败")
+        let records = (try? AIAuditLog(directory: dir).read(AIAuditLog.Query(newestFirst: false))) ?? []
+        check(records.contains { $0.action == "desktop.start" },
+              "#516(start-fail): 失败发生在已新开写锁审计并执行 server.start 写入之后")
+        check(callAI(bridge, "snapshot")["data"]["listening"].boolValue == false
+              && issue516WriterLockIsFree(in: dir),
+              "#516(start-fail): server.start 抛错后同步交还本次新打开的审计写锁")
+
+        let nextDir = dir
+        let nextEp = issue516Endpoint("sf-next", base: base)
+        let nextToken = nextDir.appendingPathComponent("next.token").path
+        let next = CoreBridge(client: DSClient(), ai: AIDesktopConfiguration(
+            endpoint: nextEp, tokenFile: nextToken, auditDirectory: nextDir))
+        p3Ready(next)
+        let nextPolicy = callAI(next, "policy_update", p3Sim)
+        let nextListen = callAI(next, "listen")
+        check(nextPolicy["ok"] == true && nextListen["ok"] == true
+              && callAI(next, "snapshot")["data"]["listening"].boolValue == true,
+              "#516(start-fail): 同目录后继宿主立即取得写所有权并监听成功（\(nextListen)）")
+        _ = callAI(next, "cutoff")
+        next.stop()
+        bridge.stop()
+    }
+
+    // 2) AIDesktopServer(...) 初始化抛错：endpoint 未过 validated()，同样在 auditLog(create: true) 之后抛错
+    if let dir = issue516MakeSubdir(in: base, name: "init-fail") {
+        #if os(Windows)
+        let badEp = AILocalEndpoint(address: "not-a-pipe-endpoint")
+        #else
+        let badEp = AILocalEndpoint(address: "relative-endpoint.sock")
+        #endif
+        let config = AIDesktopConfiguration(endpoint: badEp,
+                                            tokenFile: dir.appendingPathComponent("init.token").path,
+                                            auditDirectory: dir)
+        let bridge = CoreBridge(client: DSClient(), ai: config)
+        p3Ready(bridge)
+        check(callAI(bridge, "policy_update", p3Sim)["ok"] == true, "#516(init-fail): 前置策略就绪")
+        let failedListen = callAI(bridge, "listen")
+        check(failedListen["ok"] == false, "#516(init-fail): 非法 endpoint 时 listen 初始化失败")
+        check(issue516WriterLockIsFree(in: dir),
+              "#516(init-fail): AIDesktopServer 初始化抛错后同步交还本次新打开的审计写锁")
+
+        let nextEp = issue516Endpoint("if-next", base: base)
+        let next = CoreBridge(client: DSClient(), ai: AIDesktopConfiguration(
+            endpoint: nextEp, tokenFile: dir.appendingPathComponent("next.token").path, auditDirectory: dir))
+        p3Ready(next)
+        _ = callAI(next, "policy_update", p3Sim)
+        let nextListen = callAI(next, "listen")
+        check(nextListen["ok"] == true && callAI(next, "snapshot")["data"]["listening"].boolValue == true,
+              "#516(init-fail): 同目录后继宿主立即取得写所有权并监听成功（\(nextListen)）")
+        _ = callAI(next, "cutoff")
+        next.stop()
+        bridge.stop()
+    }
+}
+
+private func aiIssue516ListenPreemptedReleasesLock() {
+    let fm = FileManager.default
+    let base: URL
+    #if os(Windows)
+    base = aiTempDirectory("p3-audit-516-preempt")
+    #else
+    guard let shortBase = aiShortTempDirectory("p516p") else { check(false, "#516 没有临时目录"); return }
+    base = shortBase
+    #endif
+    defer { try? fm.removeItem(at: base) }
+
+    guard let dir = issue516MakeSubdir(in: base, name: "preempted") else { return }
+    let ep = issue516Endpoint("pre", base: base)
+    let tokenPath = dir.appendingPathComponent("ai.token").path
+    let bridge = CoreBridge(client: DSClient(), ai: AIDesktopConfiguration(
+        endpoint: ep, tokenFile: tokenPath, auditDirectory: dir))
+    p3Ready(bridge)
+    defer { bridge.stop() }
+
+    check(callAI(bridge, "policy_update", p3Sim)["ok"] == true && issue516WriterLockIsFree(in: dir),
+          "#516(!accepted): 前置策略为 simOnly 且尚未持有审计写锁")
+
+    let once = Issue516OnceFlag()
+    let parked = DispatchSemaphore(value: 0)
+    let proceed = DispatchSemaphore(value: 0)
+    let done = DispatchSemaphore(value: 0)
+    let resultBox = Issue516ResultBox()
+    bridge.setAIAuditListenStartHookForTest {
+        if once.take() {
+            parked.signal()
+            _ = proceed.wait(timeout: .now() + 10)
+        }
+    }
+
+    DispatchQueue.global().async {
+        resultBox.set(callAI(bridge, "listen"))
+        done.signal()
+    }
+
+    guard parked.wait(timeout: .now() + 5) == .success else {
+        check(false, "#516(!accepted): listen 未按预期进入启动前钩子")
+        proceed.signal()
+        _ = done.wait(timeout: .now() + 5)
+        bridge.setAIAuditListenStartHookForTest(nil)
+        return
+    }
+
+    // listen 已捕获旧 aiEpoch 并置 aiStarting = true；此处 cutoff 推进 aiEpoch 并切 Off 后，listen 才打开新写锁
+    let cutoffResult = callAI(bridge, "cutoff")
+    bridge.setAIAuditListenStartHookForTest(nil)
+    proceed.signal()
+    let listenFinished = done.wait(timeout: .now() + 10) == .success
+    let listenResult = resultBox.get()
+
+    check(cutoffResult["ok"] == true && listenFinished && listenResult["ok"] == false,
+          "#516(!accepted): 并发 cutoff 推进 epoch 后 listen 返回不可用（cutoff=\(cutoffResult), listen=\(listenResult)）")
+    let records = (try? AIAuditLog(directory: dir).read(AIAuditLog.Query(newestFirst: false))) ?? []
+    check(records.contains { $0.action == "desktop.start" },
+          "#516(!accepted): listen 实际完成了 server.start 审计写入（确认走 !accepted 而非启动抛错）")
+    check(issue516WriterLockIsFree(in: dir),
+          "#516(!accepted): 被抢占的 !accepted 路径同步交还本次新打开的审计写锁")
+
+    let nextEp = issue516Endpoint("pre-next", base: base)
+    let next = CoreBridge(client: DSClient(), ai: AIDesktopConfiguration(
+        endpoint: nextEp, tokenFile: dir.appendingPathComponent("next.token").path, auditDirectory: dir))
+    p3Ready(next)
+    let nextPolicy = callAI(next, "policy_update", p3Sim)
+    let nextListen = callAI(next, "listen")
+    check(nextPolicy["ok"] == true && nextListen["ok"] == true
+          && callAI(next, "snapshot")["data"]["listening"].boolValue == true,
+          "#516(!accepted): 同目录后继宿主立即取得写所有权并监听成功（\(nextListen)）")
+    _ = callAI(next, "cutoff")
+    next.stop()
 }

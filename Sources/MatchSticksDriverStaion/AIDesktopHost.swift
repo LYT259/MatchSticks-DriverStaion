@@ -96,6 +96,10 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
 
     /// 锁外同步补发失能帧（默认接 `DSClient.sendDisableNow()`，测试可注入观察点）。
     var disableFlusher: (() -> Void)?
+    /// 测试钩子：锁外、cutOffAI / updatePolicy(off) 调用 releaseAuditLog 前触发（#516）。
+    var auditReleaseHookForTest: (() -> Void)?
+    /// 测试钩子：锁外、startListening 置 starting 后、打开审计前触发（#516）。
+    var auditListenStartHookForTest: (() -> Void)?
     /// 异步通知 MainActor 刷新 `DSModel` 镜像与 UI（绝不在持锁时同步等待主线程）。
     var onStateChange: (() -> Void)?
 
@@ -696,6 +700,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         }
         defer {
             if proposed.level == .off {
+                auditReleaseHookForTest?()
                 releaseAuditLog(log)
             }
         }
@@ -710,23 +715,34 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
             starting = true
             return epoch
         }
-        defer { withAIControl { starting = false } }
+        auditListenStartHookForTest?()
+        var openedAudit: AIAuditLog?
+        var accepted = false
+        defer {
+            // 先复位 starting 再判释放，避免失败收尾把本次调用误判为仍在启动而跳过关闭（#516）
+            withAIControl { starting = false }
+            if !accepted, let openedAudit, !openedAudit.isReadOnly {
+                releaseAuditLog(openedAudit)
+            }
+        }
 
         let audit = try openAuditLog(create: true)
+        openedAudit = audit
         let created = try AIDesktopServer(configuration: configuration, control: ai, audit: audit, delegate: self)
         try created.start()
 
-        let (accepted, json, log) = withAIControl { () -> (Bool, AIJSON, AIAuditLog?) in
+        let (isAccepted, json, log) = withAIControl { () -> (Bool, AIJSON, AIAuditLog?) in
             guard startEpoch == epoch, ai.level != .off else {
                 return (false, ai.snapshot(aiContextLocked(), listening: server?.listening == true), auditLogInstance)
             }
             server = created
             return (true, ai.snapshot(aiContextLocked(), listening: created.listening), auditLogInstance)
         }
-        if !accepted {
+        if !isAccepted {
             created.interrupt()
             throw AIDesktopServer.unavailable
         }
+        accepted = true
         try appendDesktopAudit(log: log, server: created, action: "desktop.listen", parameters: json["policy"])
         scheduleStateChange()
         return AIControlSnapshot.decode(json)
@@ -762,6 +778,7 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
         closing?.interrupt()
         auditEventQueue.sync {}
         defer {
+            auditReleaseHookForTest?()
             releaseAuditLog(log)
         }
         try appendDesktopAudit(log: log, server: activeServer, action: "desktop.cutoff", parameters: [:])
@@ -1055,11 +1072,12 @@ final class AIDesktopHost: AIDesktopDelegate, @unchecked Sendable {
     /// 显式关闭并解除本宿主持有的审计日志写所有权。
     /// 即使旧 `AIDesktopServer` 的 `acceptLoop`/`serve` 线程仍在收尾，调用 `log.close()` 后
     /// 操作系统排他文件锁也会同步释放，避免同目录重开监听或后继宿主偶发落入只读失败（#431）。
+    /// 仅当无活跃监听且未在启动（server == nil && !starting）时才关闭，避免旧 cutoff/off 尾段误关新监听复用句柄（#516）。
     private func releaseAuditLog(_ log: AIAuditLog?) {
         guard let log else { return }
         auditOpenLock.lock()
         let shouldClose = withAIControl { () -> Bool in
-            if auditLogInstance === log {
+            if auditLogInstance === log && server == nil && !starting {
                 auditLogInstance = nil
                 return true
             }
