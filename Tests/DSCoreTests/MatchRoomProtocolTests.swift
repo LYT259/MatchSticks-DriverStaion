@@ -659,6 +659,10 @@ private let roomCoreFiles = ["MatchRoomClient.swift", "MatchRoomCode.swift", "Ma
                              "MatchRoomHost.swift", "MatchRoomProtocol.swift", "MatchRoomSupport.swift"]
 /// 传输层与局域网发现（ADR-0020）：只做搬运，裁决仍全在纯核心。
 private let roomTransportFiles = ["MatchRoomDiscovery.swift", "MatchRoomTransport.swift"]
+/// 蓝牙 Stage P0 纯 Swift 协议仿真核心（ADR-0030）：零平台依赖，只允许 import Foundation。
+private let roomBluetoothCoreFiles = ["MatchRoomBluetoothEngine.swift", "MatchRoomBluetoothSAR.swift"]
+/// 蓝牙 Stage P0 发现编码与 RoomMeta（ADR-0030）：只允许 import Foundation，且额外禁止重连凭证、房间标识与任何帧/状态机。
+private let roomBluetoothDiscoveryFiles = ["MatchRoomBluetoothDiscovery.swift"]
 /// 传输层与发现文件允许的 import：Foundation 与三平台的 C 模块。Network.framework、AppKit、SwiftUI 一概不许。
 private let roomTransportAllowedImports: Set<String> = ["import Foundation", "import Darwin", "import Glibc",
                                                         "import Musl", "import WinSDK"]
@@ -671,10 +675,15 @@ private let roomForbiddenWords = ["estop", "enabled", "fmsattached"]
 /// 纯核心额外不许出现：套接字、接口、线程与传输层。核心只做状态机，I/O 与并发都留给传输层。
 private let roomCoreForbiddenSymbols = ["SocketCompat", "DirectInterface", "sockaddr", "recv", "sendto", "waitReadable",
                                         "NSCondition", "DispatchQueue", "Thread", "MatchRoomTransport", "MatchRoomDiscovery"]
+/// 蓝牙 P0 纯 Swift 文件额外不许出现任何平台蓝牙或网络框架符号（系统蓝牙 I/O 留给未来独立 Rust crate）。
+private let roomBluetoothPlatformForbiddenSymbols = ["CoreBluetooth", "IOBluetooth", "CBPeripheral", "CBCentral",
+                                                     "CBManager", "Network", "zbus", "WinRT"]
 /// 局域网发现额外不许出现：重连凭证，以及任何房间帧、命令、事件与状态机。
 /// 发现只负责定位房间入口，入房仍然走房主的权威流程。
 private let roomDiscoveryForbiddenSymbols = ["ResumeToken", "MatchRoomFrame", "MatchRoomCommand", "MatchRoomEvent",
                                              "MatchRoomHost", "MatchRoomClient", "MatchRoomSender"]
+/// 蓝牙发现层（ADR-0030 §5）除既有发现禁词外，还禁止接触房间标识（广播包与 RoomMeta 绝不含 roomID 与 resumeToken）。
+private let roomBluetoothDiscoveryForbiddenSymbols = roomDiscoveryForbiddenSymbols + ["MatchRoomID", "roomID"]
 /// 传输层与发现里不许直接写出 C 类型名。套接字地址这类类型要用 `SocketCompat` 的公开别名。
 /// Foundation 在 macOS / Linux 上顺带导出系统模块，`sockaddr_in` 写得出来也编得过；Windows 上它由 WinSDK 提供，
 /// 只 import Foundation 的文件编不过。这样的问题本机发现不了，只有 Windows runner 会红
@@ -738,6 +747,15 @@ func matchRoomSafetyBoundaryTests() {
                                  extraSymbols: roomTransportForbiddenSymbols)
     check(cType.violations == ["T.swift:1: references sockaddr"],
           "the transport guard catches a C socket type named directly, which would only fail to compile on Windows")
+    let btGuard = roomBoundaryScan("import Foundation\nimport CoreBluetooth\nlet id = roomID // ResumeToken",
+                                   file: "BT.swift",
+                                   extraSymbols: roomCoreForbiddenSymbols + roomBluetoothPlatformForbiddenSymbols
+                                       + roomBluetoothDiscoveryForbiddenSymbols)
+    check(btGuard.violations == [
+        "BT.swift:2: only import Foundation may be imported, found import CoreBluetooth",
+        "BT.swift:2: references CoreBluetooth",
+        "BT.swift:3: references roomID",
+    ], "the bluetooth discovery guard catches CoreBluetooth and roomID in code, while ignoring comments")
 
     let sources = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()   // Tests/DSCoreTests
@@ -748,9 +766,13 @@ func matchRoomSafetyBoundaryTests() {
         .filter { $0.lastPathComponent.hasPrefix("MatchRoom") && $0.pathExtension == "swift" }
         .map(\.lastPathComponent)
         .sorted()
-    let expectedFiles = Set(roomCoreFiles).union(roomTransportFiles).sorted()
+    let expectedFiles = Set(roomCoreFiles)
+        .union(roomTransportFiles)
+        .union(roomBluetoothCoreFiles)
+        .union(roomBluetoothDiscoveryFiles)
+        .sorted()
     check(present == expectedFiles,
-          "the room sources are exactly the six core files plus transport and discovery (found \(present))")
+          "the room sources are exactly the six core files, LAN transport/discovery, and Bluetooth P0 files (found \(present))")
 
     // 纯核心：只 import Foundation，不碰套接字与线程，没有任何控制相关符号。这一条不因传输层的加入而放宽。
     var coreViolations: [String] = []
@@ -788,4 +810,26 @@ func matchRoomSafetyBoundaryTests() {
     check(transportViolations.isEmpty,
           transportViolations.isEmpty ? "the room transport and discovery never touch control words, the robot client, Radio or the safety gate, and never import Network.framework or any UI framework"
                                       : "the room transport crossed the safety boundary: \(transportViolations.prefix(6))")
+
+    // 蓝牙 Stage P0 纯 Swift 协议仿真文件（ADR-0030）：只允许 import Foundation，不碰任何控制/安全门/套接字/线程/平台蓝牙框架；
+    // 蓝牙发现文件额外禁止重连凭证、房间标识以及任何房间帧与状态机符号。
+    var bluetoothViolations: [String] = []
+    var bluetoothLines = 0
+    for name in roomBluetoothCoreFiles + roomBluetoothDiscoveryFiles {
+        guard let text = try? String(contentsOf: sources.appendingPathComponent(name), encoding: .utf8) else {
+            bluetoothViolations.append("\(name): unreadable")
+            continue
+        }
+        let isDiscovery = roomBluetoothDiscoveryFiles.contains(name)
+        let extra = roomCoreForbiddenSymbols
+            + roomBluetoothPlatformForbiddenSymbols
+            + (isDiscovery ? roomBluetoothDiscoveryForbiddenSymbols : [])
+        let scan = roomBoundaryScan(text, file: name, allowedImports: ["import Foundation"], extraSymbols: extra)
+        bluetoothLines += scan.lines
+        bluetoothViolations += scan.violations
+    }
+    check(bluetoothLines > 500, "all three Bluetooth P0 files were actually scanned (\(bluetoothLines) lines)")
+    check(bluetoothViolations.isEmpty,
+          bluetoothViolations.isEmpty ? "the Bluetooth P0 sources import only Foundation, never touch platform Bluetooth/network/control/safety symbols, and discovery never references resumeToken or roomID"
+                                      : "the Bluetooth P0 sources crossed the safety boundary: \(bluetoothViolations.prefix(6))")
 }
