@@ -334,8 +334,7 @@ extension DSModel {
 
     var globalStopExplanation: String {
         guard !stopGateAllowsEnable else { return "" }
-        return shortcuts.currentEvidence == .secureInput
-            ? GlobalStopEvidence.secureInputReason : SafetyGate.globalEstopUnavailableReason
+        return shortcuts.globalStopUnavailableExplanation
     }
 
     var enableActionExplanation: String {
