@@ -69,6 +69,14 @@ struct AIStatusBadge: View {
     }
 }
 
+// MARK: - 按需展开区域标识
+
+enum AIControlSection: Hashable, Sendable {
+    case guardrails
+    case audit
+    case cli
+}
+
 // MARK: - 「AI 控制与权限」主页面（ADR-0025 原生 SwiftUI 控制台）
 
 struct AIControlView: View {
@@ -81,6 +89,11 @@ struct AIControlView: View {
     @State private var draftValidationError: String? = nil
 
     @State private var auditPagination: AIAuditPaginationState
+    @State private var auditDecisionFilter: AIAuditDecision? = nil
+
+    @State private var guardrailsExpanded: Bool
+    @State private var auditExpanded: Bool
+    @State private var cliExpanded: Bool
 
     @ObservedObject private var language = LanguageManager.shared
 
@@ -88,28 +101,52 @@ struct AIControlView: View {
         model: DSModel,
         openPermissions: @escaping () -> Void = {},
         initialAuditPagination: AIAuditPaginationState = AIAuditPaginationState(),
-        skipInitialAuditReload: Bool = false
+        skipInitialAuditReload: Bool = false,
+        initialExpandedSections: Set<AIControlSection> = []
     ) {
         self.model = model
         self.openPermissions = openPermissions
         self.skipInitialAuditReload = skipInitialAuditReload
         self._auditPagination = State(initialValue: initialAuditPagination)
+        self._guardrailsExpanded = State(initialValue: initialExpandedSections.contains(.guardrails))
+        self._auditExpanded = State(initialValue: initialExpandedSections.contains(.audit))
+        self._cliExpanded = State(initialValue: initialExpandedSections.contains(.cli))
     }
 
     private var snapshot: AIControlSnapshot { model.aiState }
 
+    private var isControlling: Bool {
+        snapshot.owner != nil || (snapshot.safety.enabled && snapshot.activeLease != nil)
+    }
+
+    private var hasPendingApprovals: Bool {
+        !snapshot.pendingApprovals.isEmpty
+    }
+
+    private var heroBorderColor: Color {
+        if isControlling || hasPendingApprovals {
+            return DSTheme.warning.opacity(0.60)
+        }
+        if snapshot.activeBreakerCoolingSecondsRemaining != nil || (model.aiLastError?.isEmpty == false) {
+            return DSTheme.danger.opacity(0.45)
+        }
+        return DSTheme.line
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                emergencyHeaderPanel
-                safetyFloorPanel
-                approvalQueuePanel
-                policyConfigurationPanel
-                liveMonitoringSection
-                auditLogPanel
-                cliDiagnosticsPanel
+            VStack(alignment: .leading, spacing: 14) {
+                heroControlCard
+                if hasPendingApprovals {
+                    approvalQueuePanel
+                }
+                liveActivityPanel
+                permissionsPanel
+                auditDisclosurePanel
+                cliDisclosurePanel
             }
-            .padding(24)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 18)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(DSTheme.canvas)
@@ -120,29 +157,36 @@ struct AIControlView: View {
             if model.aiCLIHealth == nil {
                 _ = model.runAICLIAction(.health)
             }
+            if model.aiCLIHealth?.pathIssueReason != nil {
+                cliExpanded = true
+            }
         }
         .onChange(of: snapshot.policy) { _, newPolicy in
             if !draftDirty { draft.load(from: newPolicy) }
         }
+        .onChange(of: model.aiCLIHealth?.pathIssueReason) { _, issue in
+            if issue != nil { cliExpanded = true }
+        }
     }
 
-    // MARK: 1. 顶部紧急控制条与租约倒计时
+    // MARK: 1. 顶部核心状态与紧急控制卡（集成单行物理安全底线）
 
-    private var emergencyHeaderPanel: some View {
-        DSPanel(title: tr("AI 实时控制与紧急停机"),
-                subtitle: tr("人工停机、暂停与紧急切断始终高于 AI 指令；重启应用、关窗或切断后权限均归零为 Off。")) {
-            VStack(alignment: .leading, spacing: 14) {
+    private var heroControlCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
                 ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .center, spacing: 10) {
-                        headerStatusBadges
+                    HStack(alignment: .center, spacing: 12) {
+                        heroHeadlineAndFacts
                         Spacer(minLength: 8)
-                        headerPrimaryButtons
+                        heroActionButtons
                     }
-                    VStack(alignment: .leading, spacing: 12) {
-                        headerStatusBadges
-                        headerPrimaryButtons
+                    VStack(alignment: .leading, spacing: 10) {
+                        heroHeadlineAndFacts
+                        heroActionButtons
                     }
                 }
+
+                leaseAndCountdownStrip
 
                 if snapshot.idleDowngraded {
                     inlineNotice(
@@ -163,8 +207,6 @@ struct AIControlView: View {
                     )
                 }
 
-                leaseAndCountdownStrip
-
                 if let error = model.aiLastError, !error.isEmpty {
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -183,36 +225,115 @@ struct AIControlView: View {
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DSTheme.danger.opacity(0.35)))
                 }
             }
+            .padding(16)
+
+            Divider()
+
+            physicalSafetyFloorBar
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(DSTheme.card.opacity(0.65))
         }
+        .background(DSTheme.surface, in: RoundedRectangle(cornerRadius: 10))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(heroBorderColor, lineWidth: isControlling || hasPendingApprovals ? 1.5 : 1)
+        )
     }
 
-    private var headerStatusBadges: some View {
-        HStack(spacing: 8) {
-            DSBadge(
-                text: AIControlStrings.shortLevelName(snapshot.effectiveLevel),
-                color: snapshot.effectiveLevel == .off ? DSTheme.textSecondary : DSTheme.accent,
-                symbol: snapshot.effectiveLevel == .off ? "lock.slash" : "shield.lefthalf.filled"
-            )
-            DSBadge(
-                text: snapshot.listening ? tr("IPC 监听中") : tr("IPC 未监听"),
-                color: snapshot.listening ? DSTheme.success : DSTheme.textSecondary,
-                symbol: snapshot.listening ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash"
-            )
-            DSBadge(
-                text: tr("会话 %d/4", snapshot.sessions.count),
-                color: snapshot.sessions.isEmpty ? DSTheme.textSecondary : DSTheme.accent,
-                symbol: "terminal"
-            )
-            if snapshot.owner != nil {
-                DSBadge(text: tr("AI 使能中"), color: DSTheme.warning, symbol: "bolt.fill")
-            } else if snapshot.paused && snapshot.configuredLevel != .off {
-                DSBadge(text: tr("已暂停"), color: DSTheme.warning, symbol: "pause.circle.fill")
+    private var heroHeadlineAndFacts: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(heroStatusColor)
+                    .frame(width: 8, height: 8)
+                Text(heroHeadlineText)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(DSTheme.textPrimary)
+                    .lineLimit(1)
+                if snapshot.idleDowngraded {
+                    DSBadge(
+                        text: "\(AIControlStrings.shortLevelName(snapshot.configuredLevel)) → \(AIControlStrings.shortLevelName(snapshot.effectiveLevel))",
+                        color: DSTheme.warning,
+                        symbol: "arrow.down.circle.fill"
+                    )
+                } else {
+                    DSBadge(
+                        text: AIControlStrings.shortLevelName(snapshot.effectiveLevel),
+                        color: snapshot.effectiveLevel == .off ? DSTheme.textSecondary : DSTheme.accent,
+                        symbol: snapshot.effectiveLevel == .off ? "lock.slash" : "shield.lefthalf.filled"
+                    )
+                }
+            }
+
+            HStack(spacing: 10) {
+                compactInlineFact(
+                    symbol: snapshot.listening ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash",
+                    text: snapshot.listening ? tr("IPC 监听中") : tr("IPC 未监听"),
+                    color: snapshot.listening ? DSTheme.success : DSTheme.textSecondary
+                )
+                Text("·").foregroundStyle(DSTheme.textSecondary.opacity(0.6))
+                compactInlineFact(
+                    symbol: "terminal",
+                    text: tr("会话 %d/4", snapshot.sessions.count),
+                    color: snapshot.sessions.isEmpty ? DSTheme.textSecondary : DSTheme.textPrimary
+                )
+                Text("·").foregroundStyle(DSTheme.textSecondary.opacity(0.6))
+                compactInlineFact(
+                    symbol: "network",
+                    text: snapshot.target ?? tr("未连接"),
+                    color: snapshot.safety.connected && snapshot.safety.loopback ? DSTheme.textPrimary : DSTheme.textSecondary,
+                    monospaced: snapshot.target != nil
+                )
             }
         }
     }
 
-    private var headerPrimaryButtons: some View {
-        HStack(spacing: 10) {
+    private var heroHeadlineText: String {
+        if isControlling {
+            let mode = snapshot.activeLease.map { AIControlStrings.modeName(raw: $0.mode) }
+                ?? AIControlStrings.modeName(snapshot.safety.mode)
+            return tr("AI 控车中 · %@", mode)
+        }
+        if hasPendingApprovals {
+            return tr("等待人工审批 (%d)", snapshot.pendingApprovals.count)
+        }
+        if snapshot.paused && snapshot.configuredLevel != .off {
+            return tr("AI 已暂停")
+        }
+        if snapshot.listening {
+            return tr("AI 监听中")
+        }
+        if snapshot.configuredLevel != .off {
+            return tr("待启动监听")
+        }
+        return tr("AI 关闭")
+    }
+
+    private var heroStatusColor: Color {
+        if isControlling { return DSTheme.warning }
+        if hasPendingApprovals { return DSTheme.warning }
+        if snapshot.paused && snapshot.configuredLevel != .off { return DSTheme.warning }
+        if snapshot.listening { return DSTheme.success }
+        if snapshot.configuredLevel != .off { return DSTheme.accent }
+        return DSTheme.textSecondary
+    }
+
+    private func compactInlineFact(symbol: String, text: String, color: Color, monospaced: Bool = false) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(color)
+            Text(text)
+                .font(monospaced ? .system(size: 11, weight: .medium, design: .monospaced) : .system(size: 11, weight: .medium))
+                .foregroundStyle(color)
+                .lineLimit(1)
+        }
+    }
+
+    private var heroActionButtons: some View {
+        HStack(spacing: 8) {
             if snapshot.configuredLevel != .off && !snapshot.listening {
                 Button {
                     if model.startAIListening() {
@@ -240,7 +361,7 @@ struct AIControlView: View {
                 } label: {
                     Label(tr("暂停 AI"), systemImage: "pause.fill")
                 }
-                .buttonStyle(DSActionStyle(color: DSTheme.warning, prominent: snapshot.configuredLevel != .off))
+                .buttonStyle(DSActionStyle(color: DSTheme.warning, prominent: isControlling))
                 .disabled(snapshot.configuredLevel == .off && !model.enabled && !model.aiEngaged)
                 .help(tr("立即失能并冻结后续控制指令，保留策略与只读会话。"))
             }
@@ -261,23 +382,23 @@ struct AIControlView: View {
     }
 
     private var leaseAndCountdownStrip: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        Group {
             if let lease = snapshot.activeLease {
                 let renewalMax = max(snapshot.policy.guardrails.leaseIntervalSeconds, 0.05)
                 let renewalRem = max(0, snapshot.leaseSecondsRemaining ?? 0)
                 let hardMax = max(min(lease.requestedDuration, snapshot.policy.guardrails.maxEnableDurationSeconds), 0.1)
                 let hardRem = max(0, snapshot.hardStopSecondsRemaining ?? 0)
 
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
                         Label(tr("活跃使能租约 #%d", Int(lease.id)), systemImage: "timer")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(DSTheme.warning)
                         Text(tr("会话：%@ · 模式：%@ · 目标：%@",
                                 snapshot.owner ?? "—",
                                 AIControlStrings.modeName(raw: lease.mode),
                                 lease.target))
-                            .font(.system(size: 12, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(DSTheme.textSecondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -285,7 +406,7 @@ struct AIControlView: View {
                     }
 
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 16) {
+                        HStack(spacing: 14) {
                             countdownMeter(
                                 title: tr("心跳续约剩余 (Dead-man)"),
                                 remaining: renewalRem,
@@ -296,10 +417,10 @@ struct AIControlView: View {
                                 title: tr("单次使能硬上限剩余"),
                                 remaining: hardRem,
                                 total: hardMax,
-                                tint: DSTheme.accent
+                                tint: hardRem <= 2 ? DSTheme.danger : DSTheme.accent
                             )
                         }
-                        VStack(spacing: 10) {
+                        VStack(spacing: 8) {
                             countdownMeter(
                                 title: tr("心跳续约剩余 (Dead-man)"),
                                 remaining: renewalRem,
@@ -310,54 +431,82 @@ struct AIControlView: View {
                                 title: tr("单次使能硬上限剩余"),
                                 remaining: hardRem,
                                 total: hardMax,
-                                tint: DSTheme.accent
+                                tint: hardRem <= 2 ? DSTheme.danger : DSTheme.accent
                             )
                         }
                     }
                 }
-                .padding(12)
+                .padding(10)
                 .background(DSTheme.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DSTheme.warning.opacity(0.35)))
-            } else {
-                HStack(spacing: 16) {
-                    if let idleRem = snapshot.activeIdleSecondsRemaining {
-                        let idleTotal = max(snapshot.policy.guardrails.idleRevokeSeconds, 1)
-                        countdownMeter(
-                            title: tr("空闲自动撤权倒计时"),
-                            remaining: idleRem,
-                            total: idleTotal,
-                            tint: DSTheme.accent
-                        )
-                    } else {
-                        Label(tr("当前无活跃使能租约"), systemImage: "timer")
-                            .font(.system(size: 12))
-                            .foregroundStyle(DSTheme.textSecondary)
-                        Spacer(minLength: 0)
-                    }
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DSTheme.warning.opacity(0.32)))
+            } else if let idleRem = snapshot.activeIdleSecondsRemaining {
+                let idleTotal = max(snapshot.policy.guardrails.idleRevokeSeconds, 1)
+                HStack(spacing: 14) {
+                    countdownMeter(
+                        title: tr("空闲自动撤权倒计时"),
+                        remaining: idleRem,
+                        total: idleTotal,
+                        tint: DSTheme.accent
+                    )
                     if let lastStop = snapshot.lastStop, !lastStop.isEmpty {
                         Text(tr("最近停机：%@", AIControlStrings.stopReasonText(lastStop)))
                             .font(.system(size: 11))
                             .foregroundStyle(DSTheme.textSecondary)
-                            .lineLimit(2)
+                            .lineLimit(1)
                     }
                 }
-                .padding(10)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
                 .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DSTheme.line))
+            } else {
+                HStack(spacing: 10) {
+                    Label(tr("当前无活跃使能租约"), systemImage: "timer")
+                        .font(.system(size: 11))
+                        .foregroundStyle(DSTheme.textSecondary)
+                    if let nextStep = idleNextStepHint {
+                        Text("·").foregroundStyle(DSTheme.textSecondary.opacity(0.5))
+                        Text(nextStep)
+                            .font(.system(size: 11))
+                            .foregroundStyle(DSTheme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if let lastStop = snapshot.lastStop, !lastStop.isEmpty {
+                        Text(tr("最近停机：%@", AIControlStrings.stopReasonText(lastStop)))
+                            .font(.system(size: 11))
+                            .foregroundStyle(DSTheme.textSecondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(DSTheme.line))
             }
         }
     }
 
+    private var idleNextStepHint: String? {
+        if snapshot.configuredLevel == .off {
+            return tr("选择权限档位并应用后即可启动监听。")
+        }
+        if !snapshot.listening {
+            return tr("配置已就绪，点击「启动监听」接入 CLI。")
+        }
+        return nil
+    }
+
     private func countdownMeter(title: String, remaining: Double, total: Double, tint: Color) -> some View {
         let ratio = total > 0 ? min(1, max(0, remaining / total)) : 0
-        return VStack(alignment: .leading, spacing: 5) {
+        return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(DSTheme.textSecondary)
                 Spacer(minLength: 8)
                 Text(formatDuration(remaining))
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(DSTheme.textPrimary)
             }
@@ -370,131 +519,106 @@ struct AIControlView: View {
         .frame(maxWidth: .infinity)
     }
 
-    // MARK: 2. 不可关闭的 4 条物理安全底线
+    // MARK: 1b. 单行物理安全底线（不可关闭；异常时醒目提示并给出权限入口）
 
-    private var safetyFloorPanel: some View {
-        DSPanel(title: tr("物理安全底线（不可关闭）"),
-                subtitle: tr("AI 控制与手动驾驶共用同一套 SafetyGate 与控制环；AUTO_SIM 探针豁免不适用于 AI。")) {
-            let columns = [
-                GridItem(.flexible(), spacing: 12),
-                GridItem(.flexible(), spacing: 12),
-            ]
-            LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
-                safetyFloorCard(
-                    title: tr("全局急停监听"),
-                    ok: snapshot.safety.globalStopReady,
-                    okText: tr("已就绪"),
-                    failText: tr("未就绪（阻止 AI 控制）"),
-                    detail: snapshot.safety.globalStopReady
-                        ? tr("后台按空格急停 / 回车失能有效。")
-                        : tr("须开启输入监控且无安全输入拦截。"),
-                    actionTitle: snapshot.safety.globalStopReady ? nil : tr("权限与帮助"),
-                    action: openPermissions
-                )
-                safetyFloorCard(
-                    title: tr("UI 看门狗健康"),
-                    ok: snapshot.safety.watchdogHealthy,
-                    okText: tr("健康"),
-                    failText: tr("异常（已冻结使能）"),
-                    detail: tr("心跳仅由主界面线程产生，冻结即停机。")
-                )
-                safetyFloorCard(
-                    title: tr("急停锁存状态"),
-                    ok: !snapshot.safety.estop && !snapshot.safety.remoteEstop,
-                    okText: tr("无急停锁存"),
-                    failText: snapshot.safety.estop ? tr("本地急停已锁定") : tr("机器人回传急停"),
-                    detail: tr("协议层永久不提供解除急停接口，只能人工复位。")
-                )
-                safetyFloorCard(
-                    title: tr("目标与生命周期监控"),
-                    ok: snapshot.safety.loopback && snapshot.safety.monitored,
-                    okText: tr("已核验回环 · 监控活跃"),
-                    failText: !snapshot.safety.monitored
-                        ? tr("生命周期监控未就绪")
-                        : tr("未连接 NI 127.0.0.1 仿真器"),
-                    detail: tr("当前目标：%@ · 仅限显式 NI 127.0.0.1 回环。",
-                               snapshot.target ?? tr("未连接"))
-                )
-            }
-        }
-    }
+    private var physicalSafetyFloorBar: some View {
+        let estopOK = !snapshot.safety.estop && !snapshot.safety.remoteEstop
+        let targetOK = snapshot.safety.connected && snapshot.safety.loopback && snapshot.safety.monitored
+        let estopText = snapshot.safety.estop
+            ? tr("本地急停")
+            : (snapshot.safety.remoteEstop ? tr("远端急停") : tr("无急停"))
+        let targetText: String = {
+            if !snapshot.safety.monitored { return tr("监控不可用") }
+            if snapshot.safety.connected && snapshot.safety.loopback { return "127.0.0.1" }
+            return tr("非回环或未连接")
+        }()
 
-    private func safetyFloorCard(
-        title: String,
-        ok: Bool,
-        okText: String,
-        failText: String,
-        detail: String,
-        actionTitle: String? = nil,
-        action: (() -> Void)? = nil
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 10))
-                    .foregroundStyle(DSTheme.textSecondary)
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                safetyFloorLabel
+                safetyPill(label: tr("急停监听"), value: snapshot.safety.globalStopReady ? tr("已就绪") : tr("未就绪"), ok: snapshot.safety.globalStopReady)
+                safetyPill(label: tr("看门狗"), value: snapshot.safety.watchdogHealthy ? tr("正常") : tr("异常"), ok: snapshot.safety.watchdogHealthy)
+                safetyPill(label: tr("急停"), value: estopText, ok: estopOK)
+                safetyPill(label: tr("回环与监控"), value: targetText, ok: targetOK, neutralWhenDisconnected: snapshot.safety.monitored && !snapshot.safety.connected)
                 Spacer(minLength: 0)
+                if !snapshot.safety.globalStopReady {
+                    Button(tr("权限与帮助"), action: openPermissions)
+                        .buttonStyle(DSActionStyle(color: DSTheme.accent))
+                }
             }
-            DSBadge(
-                text: ok ? okText : failText,
-                color: ok ? DSTheme.success : DSTheme.danger,
-                symbol: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
-            )
-            Text(detail)
-                .font(.system(size: 11))
-                .foregroundStyle(DSTheme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if let actionTitle, let action {
-                Button(actionTitle, action: action)
-                    .buttonStyle(DSActionStyle())
-                    .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    safetyFloorLabel
+                    Spacer(minLength: 0)
+                    if !snapshot.safety.globalStopReady {
+                        Button(tr("权限与帮助"), action: openPermissions)
+                            .buttonStyle(DSActionStyle(color: DSTheme.accent))
+                    }
+                }
+                HStack(spacing: 8) {
+                    safetyPill(label: tr("急停监听"), value: snapshot.safety.globalStopReady ? tr("已就绪") : tr("未就绪"), ok: snapshot.safety.globalStopReady)
+                    safetyPill(label: tr("看门狗"), value: snapshot.safety.watchdogHealthy ? tr("正常") : tr("异常"), ok: snapshot.safety.watchdogHealthy)
+                    safetyPill(label: tr("急停"), value: estopText, ok: estopOK)
+                    safetyPill(label: tr("回环与监控"), value: targetText, ok: targetOK, neutralWhenDisconnected: snapshot.safety.monitored && !snapshot.safety.connected)
+                }
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
-        .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(ok ? DSTheme.line : DSTheme.danger.opacity(0.4)))
         .accessibilityElement(children: .contain)
     }
 
-    // MARK: 3. 人工审批队列（Ask-Before-Act 与逐次使能确认）
+    private var safetyFloorLabel: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "lock.fill")
+                .font(.system(size: 10))
+                .foregroundStyle(DSTheme.textSecondary)
+            Text(tr("物理安全底线"))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(DSTheme.textSecondary)
+        }
+        .help(tr("不可关闭；AI 无法修改策略或复位急停。"))
+    }
+
+    private func safetyPill(label: String, value: String, ok: Bool, neutralWhenDisconnected: Bool = false) -> some View {
+        let color: Color = ok ? DSTheme.success : (neutralWhenDisconnected ? DSTheme.textSecondary : DSTheme.danger)
+        let symbol = ok ? "checkmark.circle.fill" : (neutralWhenDisconnected ? "circle" : "exclamationmark.triangle.fill")
+        return HStack(spacing: 4) {
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(color)
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(DSTheme.textSecondary)
+            Text(value)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(ok ? DSTheme.textPrimary : color)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(
+            ok ? DSTheme.surface : color.opacity(neutralWhenDisconnected ? 0.08 : 0.12),
+            in: RoundedRectangle(cornerRadius: 6)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(ok ? DSTheme.line : color.opacity(neutralWhenDisconnected ? 0.25 : 0.45))
+        )
+    }
+
+    // MARK: 2. 人工审批队列（有待批请求时置顶醒目展示，无请求时不占空间）
 
     private var approvalQueuePanel: some View {
-        DSPanel(title: tr("人工审批队列"),
-                subtitle: tr("待批上限 30 秒（单调时钟）；批准后签发仅供原请求消费的 2 秒内存短令牌，不进入 IPC 或审计日志。")) {
-            if snapshot.pendingApprovals.isEmpty {
-                HStack(spacing: 12) {
-                    Image(systemName: "checkmark.shield")
-                        .font(.system(size: 20, weight: .light))
-                        .foregroundStyle(DSTheme.textSecondary)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(tr("当前没有待审批请求"))
-                            .font(.system(size: 13, weight: .medium))
-                        Text(tr("在「逐次审批」档位或启用「每次使能前人工确认」时，AI 发起的控制请求会在此停留等待确认。"))
-                            .font(.system(size: 11))
-                            .foregroundStyle(DSTheme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(12)
-                .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DSTheme.line))
-            } else {
-                VStack(spacing: 12) {
-                    ForEach(snapshot.pendingApprovals) { item in
-                        approvalCard(item)
-                    }
+        DSPanel(title: tr("人工审批队列")) {
+            VStack(spacing: 10) {
+                ForEach(snapshot.pendingApprovals) { item in
+                    approvalCard(item)
                 }
             }
         }
         .trailingAccessory {
             DSBadge(
                 text: tr("%d / %d 待批", snapshot.pendingApprovals.count, AIApprovalQueue.capacity),
-                color: snapshot.pendingApprovals.isEmpty ? DSTheme.textSecondary : DSTheme.warning,
-                symbol: snapshot.pendingApprovals.isEmpty ? "tray" : "hand.raised.fill"
+                color: DSTheme.warning,
+                symbol: "hand.raised.fill"
             )
         }
     }
@@ -512,13 +636,13 @@ struct AIControlView: View {
             && !snapshot.safety.estop
             && !snapshot.safety.remoteEstop
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 DSBadge(text: item.actionTitle, color: DSTheme.warning, symbol: "hand.raised.fill")
                 Text(item.method)
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                 Text(item.summaryLine)
-                    .font(.system(size: 12))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(DSTheme.textPrimary)
                     .lineLimit(2)
                 Spacer(minLength: 8)
@@ -534,7 +658,7 @@ struct AIControlView: View {
                 .accessibilityLabel(tr("审批剩余时间"))
                 .accessibilityValue(String(format: "%.1f s", item.secondsRemaining))
 
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 Text(tr("目标：%@", item.target))
                 Text(tr("会话：%@", item.session))
                 if let leaseID = item.leaseID {
@@ -592,92 +716,418 @@ struct AIControlView: View {
                 .buttonStyle(DSActionStyle(color: DSTheme.danger))
             }
         }
-        .padding(14)
+        .padding(12)
         .background(DSTheme.warning.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DSTheme.warning.opacity(0.45)))
     }
 
-    // MARK: 4. 权限档位与安全护栏配置（严格遵守 ADR-0025 上限）
+    // MARK: 3. 运行状态与实际结果（合并会话、仲裁、虚拟输入对照、NT4 调参写入）
 
-    private var policyConfigurationPanel: some View {
-        let change = draft.changeSummary(against: snapshot.policy, effectiveLevel: snapshot.effectiveLevel)
-        let guardrailsEditable = draft.level == .simOnly || draft.level == .askBeforeAct
-
-        return DSPanel(title: tr("权限档位与安全护栏"),
-                       subtitle: tr("放宽权限须处于机器人失能空闲状态；收紧权限随时生效并同步失能。修改后需点击「应用策略」提交。")) {
-            VStack(alignment: .leading, spacing: 16) {
-                // 6 档权限展示：前 4 档可选，后 2 档严格按 ADR-0025 锁定不可启用
-                let columns = [GridItem(.adaptive(minimum: 215), spacing: 10)]
-                LazyVGrid(columns: columns, alignment: .leading, spacing: 10) {
-                    ForEach(AIPermissionLevel.allCases, id: \.self) { level in
-                        levelCard(level)
-                    }
-                }
-
-                Divider()
-
-                // 可勾选护栏与数值护栏
-                VStack(alignment: .leading, spacing: 14) {
-                    Text(tr("安全护栏参数"))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(DSTheme.textSecondary)
-
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .top, spacing: 18) {
-                            numericGuardrailsColumn(editable: guardrailsEditable)
-                            toggleGuardrailsColumn(editable: guardrailsEditable)
-                        }
-                        VStack(alignment: .leading, spacing: 16) {
-                            numericGuardrailsColumn(editable: guardrailsEditable)
-                            toggleGuardrailsColumn(editable: guardrailsEditable)
-                        }
-                    }
-
-                    // ADR-0025 硬锁定项（只读展示，禁止开放）
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(DSTheme.textSecondary)
-                            Text(tr("本阶段已锁定关闭的高危权限（ADR-0025 上限）"))
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(DSTheme.textSecondary)
-                        }
-                        HStack(spacing: 10) {
-                            lockedGuardrailTag(tr("允许控制真机：锁定关闭"))
-                            lockedGuardrailTag(tr("重启机器人程序：锁定关闭"))
-                            lockedGuardrailTag(tr("重启 roboRIO：锁定关闭"))
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(10)
-                    .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DSTheme.line))
-                }
-
-                if let validation = draftValidationError {
-                    inlineNotice(symbol: "exclamationmark.circle.fill", color: DSTheme.danger, text: validation)
-                }
-
-                Divider()
-
-                // 提交栏
+    private var liveActivityPanel: some View {
+        DSPanel(title: tr("运行状态与结果")) {
+            VStack(alignment: .leading, spacing: 12) {
+                // 紧凑执行摘要：模式 + 最近指令 + 实体手柄仲裁 + 活跃会话
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 12) {
-                        policyCommitStatus(change: change)
-                        Spacer(minLength: 8)
-                        policyCommitButtons(change: change)
+                        arbitrationPill
+                        compactMetricInline(label: tr("当前控制模式"), value: AIControlStrings.modeName(snapshot.safety.mode))
+                        compactMetricInline(label: tr("最近指令"), value: snapshot.lastCommand ?? tr("无"), monospaced: snapshot.lastCommand != nil)
+                        Spacer(minLength: 0)
+                        sessionsInlineSummary
                     }
-                    VStack(alignment: .leading, spacing: 10) {
-                        policyCommitStatus(change: change)
-                        policyCommitButtons(change: change)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 12) {
+                            arbitrationPill
+                            compactMetricInline(label: tr("当前控制模式"), value: AIControlStrings.modeName(snapshot.safety.mode))
+                            compactMetricInline(label: tr("最近指令"), value: snapshot.lastCommand ?? tr("无"), monospaced: snapshot.lastCommand != nil)
+                        }
+                        sessionsInlineSummary
+                    }
+                }
+
+                if snapshot.arbitration == .physical {
+                    inlineNotice(
+                        symbol: "gamecontroller.fill",
+                        color: DSTheme.warning,
+                        text: snapshot.arbitration.detail
+                    )
+                }
+
+                if !snapshot.sessions.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(snapshot.sessions) { session in
+                            HStack(spacing: 8) {
+                                DSBadge(
+                                    text: session.id,
+                                    color: session.id == snapshot.owner ? DSTheme.warning : DSTheme.accent,
+                                    symbol: "terminal"
+                                )
+                                Text(session.clientName.isEmpty ? tr("未命名客户端") : session.clientName)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                if session.truncated {
+                                    Text(tr("（已截断，原始 %d 字节）", Int(session.originalByteCount)))
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(DSTheme.textSecondary)
+                                }
+                                Spacer(minLength: 0)
+                                if session.id == snapshot.owner {
+                                    DSBadge(text: tr("当前控车"), color: DSTheme.warning, symbol: "bolt.fill")
+                                }
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(DSTheme.line))
+                        }
+                    }
+                }
+
+                if !snapshot.activeVirtualSlots.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(snapshot.activeVirtualSlots) { slot in
+                            HStack(spacing: 10) {
+                                DSBadge(text: tr("槽位 %d", slot.slot), color: DSTheme.accent, symbol: "gamecontroller")
+                                Text(tr("轴：%@", slot.sample.formattedAxes))
+                                Text(tr("按键：%@", slot.sample.formattedButtons))
+                                Text(tr("POV：%@", slot.sample.formattedPOVs))
+                                Spacer(minLength: 0)
+                            }
+                            .font(.system(size: 11, design: .monospaced))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(DSTheme.accentDim, in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                }
+
+                if snapshot.inputHistory.isEmpty && snapshot.ntWrites.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.system(size: 11))
+                            .foregroundStyle(DSTheme.textSecondary)
+                        Text(tr("暂无虚拟输入与 NT4 写入"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(DSTheme.textSecondary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 7))
+                } else {
+                    if !snapshot.inputHistory.isEmpty {
+                        Divider()
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                Text(tr("虚拟输入"))
+                                    .font(.system(size: 12, weight: .semibold))
+                                DSBadge(text: "\(snapshot.inputHistory.count)", color: DSTheme.accent, symbol: "gamecontroller")
+                                Spacer(minLength: 0)
+                            }
+                            VStack(spacing: 6) {
+                                ForEach(Array(snapshot.inputHistory.reversed())) { entry in
+                                    inputHistoryRow(entry)
+                                }
+                            }
+                        }
+                    }
+
+                    if !snapshot.ntWrites.isEmpty {
+                        Divider()
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                Text(tr("NT4 写入"))
+                                    .font(.system(size: 12, weight: .semibold))
+                                DSBadge(text: "\(snapshot.ntWrites.count)", color: DSTheme.accent, symbol: "slider.horizontal.3")
+                                Spacer(minLength: 0)
+                            }
+                            VStack(spacing: 6) {
+                                ForEach(Array(snapshot.ntWrites.reversed())) { entry in
+                                    ntWriteRow(entry)
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    private func levelCard(_ level: AIPermissionLevel) -> some View {
+    private var arbitrationPill: some View {
+        DSBadge(
+            text: snapshot.arbitration.title,
+            color: arbitrationColor(snapshot.arbitration),
+            symbol: snapshot.arbitration.symbol
+        )
+    }
+
+    private func compactMetricInline(label: String, value: String, monospaced: Bool = false) -> some View {
+        HStack(spacing: 5) {
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(DSTheme.textSecondary)
+            Text(value)
+                .font(monospaced ? .system(size: 11, weight: .semibold, design: .monospaced) : .system(size: 11, weight: .semibold))
+                .foregroundStyle(DSTheme.textPrimary)
+                .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private var sessionsInlineSummary: some View {
+        if snapshot.sessions.isEmpty {
+            Text(tr("无已认证会话"))
+                .font(.system(size: 11))
+                .foregroundStyle(DSTheme.textSecondary)
+        }
+    }
+
+    private func inputHistoryRow(_ entry: AIInputHistoryEntry) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                Text("#\(entry.id)")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(DSTheme.textSecondary)
+                Text(tr("槽位 %d", entry.slot))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                Text(entry.session)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(DSTheme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if entry.wasClamped {
+                    DSBadge(text: tr("已限幅裁剪"), color: DSTheme.warning, symbol: "scissors")
+                }
+                Spacer(minLength: 0)
+                if entry.sent != nil {
+                    DSBadge(text: tr("已观测到 UDP 发送"), color: DSTheme.success, symbol: "paperplane.fill")
+                } else {
+                    DSBadge(text: tr("未观测到发送"), color: DSTheme.textSecondary, symbol: "clock")
+                }
+            }
+
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 8) {
+                    inputStageBox(title: tr("AI 请求值"), sample: entry.requested, tint: DSTheme.textSecondary)
+                    inputStageBox(title: tr("服务端限幅值"), sample: entry.applied, tint: entry.wasClamped ? DSTheme.warning : DSTheme.accent)
+                    inputSentStageBox(sample: entry.sent)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    inputStageBox(title: tr("AI 请求值"), sample: entry.requested, tint: DSTheme.textSecondary)
+                    inputStageBox(title: tr("服务端限幅值"), sample: entry.applied, tint: entry.wasClamped ? DSTheme.warning : DSTheme.accent)
+                    inputSentStageBox(sample: entry.sent)
+                }
+            }
+        }
+        .padding(9)
+        .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(DSTheme.line))
+    }
+
+    private func inputStageBox(title: String, sample: AIInputSample, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(tint)
+            Text(tr("轴：%@", sample.formattedAxes))
+            Text(tr("按键：%@ · POV：%@", sample.formattedButtons, sample.formattedPOVs))
+        }
+        .font(.system(size: 11, design: .monospaced))
+        .foregroundStyle(DSTheme.textPrimary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(7)
+        .background(DSTheme.canvas, in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func inputSentStageBox(sample: AIInputSample?) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(tr("实际发送值 (NI 量化)"))
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(sample != nil ? DSTheme.success : DSTheme.textSecondary)
+            if let sample {
+                Text(tr("轴：%@", sample.formattedAxes))
+                Text(tr("按键：%@ · POV：%@", sample.formattedButtons, sample.formattedPOVs))
+            } else {
+                Text(tr("尚未观测到 UDP 出帧（null）"))
+                    .foregroundStyle(DSTheme.textSecondary)
+            }
+        }
+        .font(.system(size: 11, design: .monospaced))
+        .foregroundStyle(DSTheme.textPrimary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(7)
+        .background(DSTheme.canvas, in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func ntWriteRow(_ entry: AINTWriteEntry) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                Text(entry.topic)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .textSelection(.enabled)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if entry.topicTruncated {
+                    Text(tr("（主题已截断）"))
+                        .font(.system(size: 10))
+                        .foregroundStyle(DSTheme.textSecondary)
+                }
+                Spacer(minLength: 8)
+                Text(entry.beforeText ?? tr("未知（null）"))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(DSTheme.textSecondary)
+                    .textSelection(.enabled)
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(DSTheme.textSecondary)
+                Text(entry.afterText)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(DSTheme.textPrimary)
+                    .textSelection(.enabled)
+                Text(entry.session)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(DSTheme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 92, alignment: .trailing)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(entry.topic)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    Text(entry.session)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(DSTheme.textSecondary)
+                }
+                HStack(spacing: 6) {
+                    Text(entry.beforeText ?? tr("未知（null）"))
+                        .foregroundStyle(DSTheme.textSecondary)
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 10))
+                        .foregroundStyle(DSTheme.textSecondary)
+                    Text(entry.afterText)
+                        .fontWeight(.semibold)
+                }
+                .font(.system(size: 11, design: .monospaced))
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(DSTheme.line))
+    }
+
+    // MARK: 4. 权限档位与按需展开的安全护栏
+
+    private var permissionsPanel: some View {
+        let change = draft.changeSummary(against: snapshot.policy, effectiveLevel: snapshot.effectiveLevel)
+        let guardrailsEditable = draft.level == .simOnly || draft.level == .askBeforeAct
+
+        return DSPanel(title: tr("权限配置")) {
+            VStack(alignment: .leading, spacing: 12) {
+                // 紧凑 2×3 档位切换器（保留全部 6 档，避免孤行和文本截断）
+                let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 3)
+                LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
+                    ForEach(AIPermissionLevel.allCases, id: \.self) { level in
+                        compactLevelChip(level)
+                    }
+                }
+
+                // 单行当前选中档位说明
+                Text(AIControlStrings.levelSubtitle(draft.level))
+                    .font(.system(size: 11))
+                    .foregroundStyle(DSTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let validation = draftValidationError {
+                    inlineNotice(symbol: "exclamationmark.circle.fill", color: DSTheme.danger, text: validation)
+                }
+
+                // 提交栏
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        policyCommitStatus(change: change)
+                        Spacer(minLength: 8)
+                        policyCommitButtons(change: change)
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        policyCommitStatus(change: change)
+                        policyCommitButtons(change: change)
+                    }
+                }
+
+                Divider()
+
+                // 按需展开的详细安全护栏
+                VStack(alignment: .leading, spacing: 12) {
+                    Button {
+                        guardrailsExpanded.toggle()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: guardrailsExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(DSTheme.textSecondary)
+                                .frame(width: 12)
+                            Text(tr("详细安全护栏"))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(DSTheme.textPrimary)
+                            Text(guardrailsSummaryLine)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(DSTheme.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if guardrailsExpanded {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .top, spacing: 18) {
+                                numericGuardrailsColumn(editable: guardrailsEditable)
+                                toggleGuardrailsColumn(editable: guardrailsEditable)
+                            }
+                            VStack(alignment: .leading, spacing: 14) {
+                                numericGuardrailsColumn(editable: guardrailsEditable)
+                                toggleGuardrailsColumn(editable: guardrailsEditable)
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            lockedGuardrailTag(tr("允许控制真机：锁定关闭"))
+                            lockedGuardrailTag(tr("重启机器人程序：锁定关闭"))
+                            lockedGuardrailTag(tr("重启 roboRIO：锁定关闭"))
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+        }
+    }
+
+    private var guardrailsSummaryLine: String {
+        if draft.level == .off {
+            return tr("已关闭所有 AI 接口")
+        }
+        if draft.level == .readOnly {
+            let idleVal = Double(draft.idleRevokeText.trimmingCharacters(in: .whitespacesAndNewlines))
+            return tr("仅只读 · 空闲 %@", idleVal.map(formatDuration) ?? "\(draft.idleRevokeText)s")
+        }
+        let maxVal = Double(draft.maxEnableDurationText.trimmingCharacters(in: .whitespacesAndNewlines))
+        let idleVal = Double(draft.idleRevokeText.trimmingCharacters(in: .whitespacesAndNewlines))
+        return tr("最长 %@ · 限幅 %d%% · 空闲 %@",
+                  maxVal.map(formatDuration) ?? "\(draft.maxEnableDurationText)s",
+                  Int(draft.maxStickPercent.rounded()),
+                  idleVal.map(formatDuration) ?? "\(draft.idleRevokeText)s")
+    }
+
+    private func compactLevelChip(_ level: AIPermissionLevel) -> some View {
         let locked = !AIPolicyDraft.desktopAllowedLevels.contains(level)
         let selected = draft.level == level
         let activeNow = snapshot.configuredLevel == level
@@ -688,55 +1138,49 @@ struct AIControlView: View {
             draftDirty = true
             draftValidationError = nil
         } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Text(AIControlStrings.levelTitle(level))
-                        .font(.system(size: 12, weight: .semibold))
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if locked {
-                        Image(systemName: "lock.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(DSTheme.textSecondary)
-                    } else if selected {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(DSTheme.accent)
-                    }
+            HStack(spacing: 6) {
+                if activeNow && !locked {
+                    Circle()
+                        .fill(DSTheme.success)
+                        .frame(width: 6, height: 6)
                 }
-                Text(AIControlStrings.levelSubtitle(level))
-                    .font(.system(size: 11))
-                    .foregroundStyle(DSTheme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .multilineTextAlignment(.leading)
-                HStack(spacing: 6) {
-                    if locked {
-                        DSBadge(text: tr("暂未开放"), color: DSTheme.textSecondary, symbol: "lock.fill")
-                    } else if activeNow {
-                        DSBadge(text: tr("当前生效"), color: DSTheme.success, symbol: "checkmark.circle.fill")
-                    }
+                Text(AIControlStrings.levelTitle(level))
+                    .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 2)
+                if locked {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(DSTheme.textSecondary)
+                } else if selected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DSTheme.accent)
                 }
             }
-            .padding(11)
-            .frame(maxWidth: .infinity, minHeight: 88, alignment: .topLeading)
-            .background(selected && !locked ? DSTheme.accentDim : DSTheme.card, in: RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected && !locked ? DSTheme.accentDim : DSTheme.card, in: RoundedRectangle(cornerRadius: 7))
             .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(selected && !locked ? DSTheme.accent.opacity(0.6) : DSTheme.line)
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(selected && !locked ? DSTheme.accent.opacity(0.65) : DSTheme.line)
             )
-            .opacity(locked ? 0.55 : 1.0)
-            .contentShape(RoundedRectangle(cornerRadius: 8))
+            .opacity(locked ? 0.52 : 1.0)
+            .contentShape(RoundedRectangle(cornerRadius: 7))
         }
         .buttonStyle(.plain)
         .disabled(locked)
+        .help(AIControlStrings.levelSubtitle(level))
         .accessibilityLabel(AIControlStrings.levelTitle(level))
         .accessibilityValue(locked ? tr("已锁定，暂未开放") : (selected ? tr("已选择") : tr("未选择")))
         .accessibilityAddTraits(selected && !locked ? .isSelected : [])
     }
 
     private func numericGuardrailsColumn(editable: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text(tr("单次使能时长上限（秒）"))
                         .font(.system(size: 12, weight: .medium))
@@ -747,7 +1191,7 @@ struct AIControlView: View {
                     ))
                     .textFieldStyle(DSTextFieldStyle())
                     .font(.system(size: 12, design: .monospaced))
-                    .frame(width: 90)
+                    .frame(width: 84)
                     .disabled(!editable)
                     .accessibilityLabel(tr("单次使能时长上限（秒）"))
                 }
@@ -775,12 +1219,12 @@ struct AIControlView: View {
                 ))
                 .textFieldStyle(DSTextFieldStyle())
                 .font(.system(size: 12, design: .monospaced))
-                .frame(width: 90)
+                .frame(width: 84)
                 .disabled(!editable)
                 .accessibilityLabel(tr("心跳续约周期（秒）"))
             }
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text(tr("虚拟摇杆输出限幅"))
                         .font(.system(size: 12, weight: .medium))
@@ -816,13 +1260,8 @@ struct AIControlView: View {
             }
 
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(tr("空闲自动撤权（秒）"))
-                        .font(.system(size: 12, weight: .medium))
-                    Text(tr("不可关闭（1–86400 秒，默认 600 秒）"))
-                        .font(.system(size: 11))
-                        .foregroundStyle(DSTheme.textSecondary)
-                }
+                Text(tr("空闲自动撤权（秒）"))
+                    .font(.system(size: 12, weight: .medium))
                 Spacer()
                 TextField("600", text: Binding(
                     get: { draft.idleRevokeText },
@@ -830,7 +1269,7 @@ struct AIControlView: View {
                 ))
                 .textFieldStyle(DSTextFieldStyle())
                 .font(.system(size: 12, design: .monospaced))
-                .frame(width: 90)
+                .frame(width: 84)
                 .disabled(draft.level == .off)
                 .accessibilityLabel(tr("空闲自动撤权（秒）"))
             }
@@ -839,8 +1278,8 @@ struct AIControlView: View {
     }
 
     private func toggleGuardrailsColumn(editable: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 5) {
                 Text(tr("允许的模式白名单"))
                     .font(.system(size: 12, weight: .medium))
                 DSMultiSelectControl(
@@ -856,9 +1295,6 @@ struct AIControlView: View {
                         DSSelectOption(value: AIRobotMode.practice, label: tr("练习赛"), isEnabled: false),
                     ]
                 )
-                Text(tr("单机练习赛不在当前桌面 AI 控制子集内（ADR-0025）。"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(DSTheme.textSecondary)
             }
 
             guardrailToggleRow(
@@ -880,8 +1316,8 @@ struct AIControlView: View {
             )
 
             if draft.allowNT4Write || !draft.nt4PrefixesText.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(tr("NT4 写入主题前缀白名单（留空表示不限主题，逗号或换行分隔）"))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(tr("NT4 写入主题前缀白名单"))
                         .font(.system(size: 11))
                         .foregroundStyle(DSTheme.textSecondary)
                     TextField(tr("例如 /Tuning/, /SmartDashboard/"), text: Binding(
@@ -890,7 +1326,7 @@ struct AIControlView: View {
                     ), axis: .vertical)
                     .textFieldStyle(DSTextFieldStyle())
                     .font(.system(size: 12, design: .monospaced))
-                    .lineLimit(2...4)
+                    .lineLimit(2...3)
                     .disabled(!editable)
                     .accessibilityLabel(tr("NT4 写入主题前缀白名单"))
                 }
@@ -941,25 +1377,25 @@ struct AIControlView: View {
     private func policyCommitStatus(change: (hasChanges: Bool, requiresIdle: Bool, isTightening: Bool)?) -> some View {
         if let change, change.hasChanges {
             if change.requiresIdle {
-                Label(tr("待应用改动包含放宽项：须在机器人失能、无练习且无实体手柄活动时提交。"), systemImage: "info.circle")
-                    .font(.system(size: 12))
+                Label(tr("待应用：放宽权限需失能空闲。"), systemImage: "info.circle")
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(DSTheme.warning)
                     .fixedSize(horizontal: false, vertical: true)
             } else if change.isTightening {
-                Label(tr("待应用改动属于收紧权限：可随时生效，若正在使能将立即同步失能。"), systemImage: "shield.checkmark")
-                    .font(.system(size: 12))
+                Label(tr("待应用：收紧权限将立即生效并同步失能。"), systemImage: "shield.checkmark")
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(DSTheme.accentText)
                     .fixedSize(horizontal: false, vertical: true)
             }
         } else {
-            Text(tr("当前策略已生效；修改护栏或档位后点击「应用策略」提交。"))
-                .font(.system(size: 12))
+            Text(tr("当前生效"))
+                .font(.system(size: 11))
                 .foregroundStyle(DSTheme.textSecondary)
         }
     }
 
     private func policyCommitButtons(change: (hasChanges: Bool, requiresIdle: Bool, isTightening: Bool)?) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             if snapshot.configuredLevel > .readOnly {
                 Button(tr("一键降回只读")) {
                     if model.applyAIPolicy(.headlessReadOnly) {
@@ -992,6 +1428,7 @@ struct AIControlView: View {
         switch draft.buildPolicy() {
         case .failure(let error):
             draftValidationError = error.message
+            guardrailsExpanded = true
         case .success(let proposed):
             draftValidationError = nil
             if model.applyAIPolicy(proposed) {
@@ -1003,296 +1440,52 @@ struct AIControlView: View {
         }
     }
 
-    // MARK: 5. 实时监控区（会话、虚拟输入三列对照与实体仲裁、NT4 写入追踪）
+    // MARK: 5. 审计日志（默认折叠，支持分页、本页筛选与 JSONL 导出）
 
-    private var liveMonitoringSection: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            sessionsAndStatePanel
-            virtualInputAndArbitrationPanel
-            nt4WritesPanel
-        }
-    }
-
-    private var sessionsAndStatePanel: some View {
-        DSPanel(title: tr("活跃会话与执行状态"),
-                subtitle: tr("客户端名称来自本机 IPC 握手，按不可信文本展示。")) {
-            VStack(alignment: .leading, spacing: 12) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 18) {
-                        keyValueMetric(tr("租约持有人"), snapshot.owner ?? tr("无"))
-                        keyValueMetric(tr("应答对端"), snapshot.target ?? tr("未连接"))
-                        keyValueMetric(tr("当前控制模式"), snapshot.safety.mode.displayName)
-                        keyValueMetric(tr("最近指令"), snapshot.lastCommand ?? tr("无"))
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 18) {
-                            keyValueMetric(tr("租约持有人"), snapshot.owner ?? tr("无"))
-                            keyValueMetric(tr("应答对端"), snapshot.target ?? tr("未连接"))
-                        }
-                        HStack(spacing: 18) {
-                            keyValueMetric(tr("当前控制模式"), snapshot.safety.mode.displayName)
-                            keyValueMetric(tr("最近指令"), snapshot.lastCommand ?? tr("无"))
-                        }
-                    }
-                }
-
-                Divider()
-
-                if snapshot.sessions.isEmpty {
-                    Text(tr("当前没有已认证的 CLI 会话。"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(DSTheme.textSecondary)
-                } else {
-                    VStack(spacing: 8) {
-                        ForEach(snapshot.sessions) { session in
-                            HStack(spacing: 10) {
-                                DSBadge(text: session.id, color: session.id == snapshot.owner ? DSTheme.warning : DSTheme.accent, symbol: "terminal")
-                                Text(session.clientName.isEmpty ? tr("未命名客户端") : session.clientName)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .textSelection(.enabled)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                if session.truncated {
-                                    Text(tr("（已截断，原始 %d 字节）", Int(session.originalByteCount)))
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(DSTheme.textSecondary)
-                                }
-                                Spacer(minLength: 0)
-                                if session.id == snapshot.owner {
-                                    DSBadge(text: tr("当前控车"), color: DSTheme.warning, symbol: "bolt.fill")
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 7))
-                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(DSTheme.line))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private var virtualInputAndArbitrationPanel: some View {
-        DSPanel(title: tr("虚拟输入对照与实体手柄仲裁"),
-                subtitle: tr("对比 AI 原始请求值、服务端限幅值与 NI 线缆实际发送值；未观测到发送时明确标示，不代表机器人已确认。")) {
-            VStack(alignment: .leading, spacing: 14) {
-                // 实体手柄仲裁状态条
-                HStack(alignment: .center, spacing: 12) {
-                    DSBadge(
-                        text: snapshot.arbitration.title,
-                        color: arbitrationColor(snapshot.arbitration),
-                        symbol: snapshot.arbitration.symbol
-                    )
-                    Text(snapshot.arbitration.detail)
-                        .font(.system(size: 12))
-                        .foregroundStyle(DSTheme.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                }
-                .padding(10)
-                .background(arbitrationColor(snapshot.arbitration).opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(arbitrationColor(snapshot.arbitration).opacity(0.3)))
-
-                // 当前生效虚拟槽位
-                if !snapshot.activeVirtualSlots.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(tr("当前活跃虚拟槽位（0.5 秒无刷新自动归零）"))
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(DSTheme.textSecondary)
-                        ForEach(snapshot.activeVirtualSlots) { slot in
-                            HStack(spacing: 12) {
-                                Text(tr("槽位 %d", slot.slot))
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                Text(tr("轴：%@", slot.sample.formattedAxes))
-                                Text(tr("按键：%@", slot.sample.formattedButtons))
-                                Text(tr("POV：%@", slot.sample.formattedPOVs))
-                                Spacer(minLength: 0)
-                            }
-                            .font(.system(size: 11, design: .monospaced))
-                            .padding(.horizontal, 10).padding(.vertical, 6)
-                            .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 6))
-                        }
-                    }
-                }
-
-                Divider()
-
-                // 最近 32 条虚拟输入历史对照
-                if snapshot.inputHistory.isEmpty {
-                    Text(tr("尚未记录到 AI 虚拟手柄输入。"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(DSTheme.textSecondary)
-                } else {
-                    VStack(spacing: 8) {
-                        ForEach(Array(snapshot.inputHistory.reversed())) { entry in
-                            inputHistoryRow(entry)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func inputHistoryRow(_ entry: AIInputHistoryEntry) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text("#\(entry.id)")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(DSTheme.textSecondary)
-                DSBadge(text: tr("槽位 %d", entry.slot), color: DSTheme.accent, symbol: "gamecontroller")
-                Text(tr("会话：%@", entry.session))
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(DSTheme.textSecondary)
-                if entry.wasClamped {
-                    DSBadge(text: tr("已限幅裁剪"), color: DSTheme.warning, symbol: "scissors")
-                }
-                Spacer(minLength: 0)
-                if entry.sent != nil {
-                    DSBadge(text: tr("已观测到 UDP 发送"), color: DSTheme.success, symbol: "paperplane.fill")
-                } else {
-                    DSBadge(text: tr("未观测到发送"), color: DSTheme.textSecondary, symbol: "clock")
-                }
-            }
-
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 10) {
-                    inputStageBox(title: tr("AI 请求值"), sample: entry.requested, tint: DSTheme.textSecondary)
-                    inputStageBox(title: tr("服务端限幅值"), sample: entry.applied, tint: entry.wasClamped ? DSTheme.warning : DSTheme.accent)
-                    inputSentStageBox(sample: entry.sent)
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    inputStageBox(title: tr("AI 请求值"), sample: entry.requested, tint: DSTheme.textSecondary)
-                    inputStageBox(title: tr("服务端限幅值"), sample: entry.applied, tint: entry.wasClamped ? DSTheme.warning : DSTheme.accent)
-                    inputSentStageBox(sample: entry.sent)
-                }
-            }
-        }
-        .padding(10)
-        .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DSTheme.line))
-    }
-
-    private func inputStageBox(title: String, sample: AIInputSample, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(tint)
-            Text(tr("轴：%@", sample.formattedAxes))
-            Text(tr("按键：%@ · POV：%@", sample.formattedButtons, sample.formattedPOVs))
-        }
-        .font(.system(size: 11, design: .monospaced))
-        .foregroundStyle(DSTheme.textPrimary)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(8)
-        .background(DSTheme.canvas, in: RoundedRectangle(cornerRadius: 6))
-    }
-
-    private func inputSentStageBox(sample: AIInputSample?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(tr("实际发送值 (NI 量化)"))
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(sample != nil ? DSTheme.success : DSTheme.textSecondary)
-            if let sample {
-                Text(tr("轴：%@", sample.formattedAxes))
-                Text(tr("按键：%@ · POV：%@", sample.formattedButtons, sample.formattedPOVs))
-            } else {
-                Text(tr("尚未观测到 UDP 出帧（null）"))
-                    .foregroundStyle(DSTheme.textSecondary)
-            }
-        }
-        .font(.system(size: 11, design: .monospaced))
-        .foregroundStyle(DSTheme.textPrimary)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(8)
-        .background(DSTheme.canvas, in: RoundedRectangle(cornerRadius: 6))
-    }
-
-    private var nt4WritesPanel: some View {
-        DSPanel(title: tr("NT4 调参写入追踪"),
-                subtitle: tr("记录最近 32 条经本机回环 NT4 发出的参数写入前后值；主题与取值按不可信文本展示，不保证机器人已采纳。")) {
-            if snapshot.ntWrites.isEmpty {
-                Text(tr("尚未记录到 AI 的 NT4 写入。"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(DSTheme.textSecondary)
-            } else {
-                VStack(spacing: 8) {
-                    ForEach(Array(snapshot.ntWrites.reversed())) { entry in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 8) {
-                                Text(entry.topic)
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                    .textSelection(.enabled)
-                                    .lineLimit(2)
-                                if entry.topicTruncated {
-                                    Text(tr("（主题已截断）"))
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(DSTheme.textSecondary)
-                                }
-                                Spacer(minLength: 8)
-                                Text(tr("会话：%@", entry.session))
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(DSTheme.textSecondary)
-                                DSBadge(text: tr("不可信数据"), color: DSTheme.textSecondary, symbol: "exclamationmark.shield")
-                            }
-
-                            ViewThatFits(in: .horizontal) {
-                                HStack(spacing: 10) {
-                                    ntValueBox(title: tr("写入前"), value: entry.beforeText ?? tr("未知（null）"), muted: entry.beforeText == nil)
-                                    Image(systemName: "arrow.right")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(DSTheme.textSecondary)
-                                    ntValueBox(title: tr("写入后"), value: entry.afterText, muted: false)
-                                }
-                                VStack(alignment: .leading, spacing: 6) {
-                                    ntValueBox(title: tr("写入前"), value: entry.beforeText ?? tr("未知（null）"), muted: entry.beforeText == nil)
-                                    ntValueBox(title: tr("写入后"), value: entry.afterText, muted: false)
-                                }
-                            }
-                        }
-                        .padding(10)
-                        .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DSTheme.line))
-                    }
-                }
-            }
-        }
-    }
-
-    private func ntValueBox(title: String, value: String, muted: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(DSTheme.textSecondary)
-            Text(value)
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(muted ? DSTheme.textSecondary : DSTheme.textPrimary)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(DSTheme.canvas, in: RoundedRectangle(cornerRadius: 6))
-    }
-
-    // MARK: 6. 审计日志分页与 JSONL 导出
-
-    private var auditLogPanel: some View {
+    private var auditDisclosurePanel: some View {
         let page = model.aiAuditPage
         let pageNumber = auditPagination.pageNumber
+        let isExpanded = auditExpanded || page.errorMessage != nil || auditPagination.exportMessage != nil
+        let filteredRecords: [AIAuditEntry] = {
+            guard let filter = auditDecisionFilter else { return page.records }
+            return page.records.filter { $0.decision == filter }
+        }()
 
-        return DSPanel(title: tr("审计日志"),
-                       subtitle: tr("按追加序号倒序分页，不受系统校时影响；导出不含会话凭据，保存位置由系统对话框选定。")) {
-            VStack(alignment: .leading, spacing: 12) {
+        return disclosureCard(
+            title: tr("审计日志"),
+            summary: auditSummaryText(page: page, pageNumber: pageNumber),
+            summaryTone: page.errorMessage != nil ? DSTheme.danger : DSTheme.textSecondary,
+            isExpanded: isExpanded,
+            toggle: { auditExpanded.toggle() }
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         auditControlsLeft(pageNumber: pageNumber)
                         Spacer(minLength: 8)
                         auditControlsRight(page: page)
                     }
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 8) {
                         auditControlsLeft(pageNumber: pageNumber)
                         auditControlsRight(page: page)
+                    }
+                }
+
+                // 本页判定筛选条（不影响导出锚定语义）
+                HStack(spacing: 6) {
+                    Text(tr("筛选本页"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(DSTheme.textSecondary)
+                    auditFilterChip(label: tr("全部"), decision: nil)
+                    auditFilterChip(label: tr("放行"), decision: .allowed)
+                    auditFilterChip(label: tr("拒绝"), decision: .denied)
+                    auditFilterChip(label: tr("失败"), decision: .failed)
+                    auditFilterChip(label: tr("事件"), decision: .event)
+                    Spacer(minLength: 0)
+                    if auditDecisionFilter != nil {
+                        Text(tr("显示 %d / %d 条", filteredRecords.count, page.records.count))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(DSTheme.textSecondary)
                     }
                 }
 
@@ -1310,13 +1503,13 @@ struct AIControlView: View {
                     Text(tr("尚未生成审计日志（首次启动 AI 监听后自动记录）。"))
                         .font(.system(size: 12))
                         .foregroundStyle(DSTheme.textSecondary)
-                } else if page.records.isEmpty {
+                } else if filteredRecords.isEmpty {
                     Text(tr("本页没有审计记录。"))
                         .font(.system(size: 12))
                         .foregroundStyle(DSTheme.textSecondary)
                 } else {
                     VStack(spacing: 6) {
-                        ForEach(page.records) { record in
+                        ForEach(filteredRecords) { record in
                             auditRow(record)
                         }
                     }
@@ -1325,10 +1518,33 @@ struct AIControlView: View {
         }
     }
 
+    private func auditSummaryText(page: AIAuditPageResult, pageNumber: Int) -> String {
+        if page.errorMessage != nil { return tr("读取失败") }
+        if !page.hasAuditLog && page.records.isEmpty { return tr("尚未生成") }
+        return tr("第 %d 页 · %d 条", pageNumber, page.records.count)
+    }
+
+    private func auditFilterChip(label: String, decision: AIAuditDecision?) -> some View {
+        let selected = auditDecisionFilter == decision
+        return Button(label) {
+            auditDecisionFilter = decision
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 11, weight: selected ? .semibold : .medium))
+        .foregroundStyle(selected ? DSTheme.accent : DSTheme.textSecondary)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(selected ? DSTheme.accentDim : DSTheme.card, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(selected ? DSTheme.accent.opacity(0.55) : DSTheme.line)
+        )
+    }
+
     private func auditControlsLeft(pageNumber: Int) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Text(tr("每页条数"))
-                .font(.system(size: 12))
+                .font(.system(size: 11))
                 .foregroundStyle(DSTheme.textSecondary)
             DSSegmentedControl(
                 title: tr("每页条数"),
@@ -1345,17 +1561,17 @@ struct AIControlView: View {
                     DSSelectOption(value: 100, label: "100"),
                 ]
             )
-            .frame(width: 170)
+            .frame(width: 156)
 
             Text(tr("第 %d 页", pageNumber))
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .monospacedDigit()
                 .foregroundStyle(DSTheme.textSecondary)
         }
     }
 
     private func auditControlsRight(page: AIAuditPageResult) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Button(tr("刷新"), systemImage: "arrow.clockwise") {
                 reloadAuditFromStart()
             }
@@ -1384,8 +1600,8 @@ struct AIControlView: View {
     }
 
     private func auditRow(_ record: AIAuditEntry) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 7) {
                 Text("#\(record.seq)")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(DSTheme.textSecondary)
@@ -1400,7 +1616,7 @@ struct AIControlView: View {
                     symbol: decisionSymbol(record.decision)
                 )
                 Text(record.action)
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Text(tr("会话：%@", record.session))
@@ -1431,13 +1647,13 @@ struct AIControlView: View {
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(DSTheme.textSecondary)
                     .textSelection(.enabled)
-                    .lineLimit(4)
+                    .lineLimit(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(9)
-        .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(DSTheme.line))
+        .padding(8)
+        .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(DSTheme.line))
     }
 
     private func reloadAuditFromStart() {
@@ -1449,6 +1665,7 @@ struct AIControlView: View {
         switch model.exportDisplayedAIAuditPage(page) {
         case .failure(let error):
             auditPagination.setExportStatus(message: error.message, isError: true)
+            auditExpanded = true
         case .success(let payload):
             let panel = NSSavePanel()
             panel.canCreateDirectories = true
@@ -1470,20 +1687,26 @@ struct AIControlView: View {
         }
     }
 
-    // MARK: 7. CLI 安装、卸载与健康诊断
+    // MARK: 6. CLI 安装与健康诊断（默认折叠，路径异常时自动展开）
 
-    private var cliDiagnosticsPanel: some View {
+    private var cliDisclosurePanel: some View {
         let report = model.aiCLIHealth
+        let isExpanded = cliExpanded || report?.pathIssueReason != nil
 
-        return DSPanel(title: tr("CLI 安装与健康诊断"),
-                       subtitle: tr("仅在 ~/.local/bin 维护指向随包 MatchSticksDriverStaionCLI 的 msds-ai-cli 符号链接；不提权、不覆盖已有普通文件或外来链接、不改写 shell 配置。")) {
-            VStack(alignment: .leading, spacing: 14) {
+        return disclosureCard(
+            title: tr("CLI 安装与健康"),
+            summary: cliSummaryText(report: report),
+            summaryTone: cliSummaryColor(report: report),
+            isExpanded: isExpanded,
+            toggle: { cliExpanded.toggle() }
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
                 ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .top, spacing: 14) {
+                    HStack(alignment: .top, spacing: 12) {
                         cliPathStatusCard(report: report)
                         ipcHostHealthCard(report: report)
                     }
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 12) {
                         cliPathStatusCard(report: report)
                         ipcHostHealthCard(report: report)
                     }
@@ -1509,7 +1732,7 @@ struct AIControlView: View {
                     )
                 }
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Button(tr("检查健康状态"), systemImage: "stethoscope") {
                         _ = model.runAICLIAction(.health)
                     }
@@ -1533,8 +1756,23 @@ struct AIControlView: View {
         }
     }
 
+    private func cliSummaryText(report: AICLIHealthReport?) -> String {
+        guard let report else { return tr("未检查") }
+        if report.pathIssueReason != nil { return tr("路径异常") }
+        if report.healthy { return tr("正常") }
+        if !report.installed { return tr("未安装") }
+        return tr("需关注")
+    }
+
+    private func cliSummaryColor(report: AICLIHealthReport?) -> Color {
+        guard let report else { return DSTheme.textSecondary }
+        if report.pathIssueReason != nil { return DSTheme.danger }
+        if report.healthy { return DSTheme.success }
+        return DSTheme.warning
+    }
+
     private func cliPathStatusCard(report: AICLIHealthReport?) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             Text(tr("随包 CLI 与 PATH 状态"))
                 .font(.system(size: 12, weight: .semibold))
             if let report {
@@ -1562,7 +1800,7 @@ struct AIControlView: View {
                     .foregroundStyle(DSTheme.textSecondary)
             }
         }
-        .padding(12)
+        .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DSTheme.line))
@@ -1573,7 +1811,7 @@ struct AIControlView: View {
         let tokenReady = report?.tokenReady ?? false
         let sessions = report?.authenticatedSessions ?? snapshot.sessions.count
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 7) {
             Text(tr("本机 IPC 宿主连接诊断"))
                 .font(.system(size: 12, weight: .semibold))
             diagnosticRow(tr("IPC 监听状态"),
@@ -1585,13 +1823,8 @@ struct AIControlView: View {
             diagnosticRow(tr("已认证连接数"),
                           value: "\(sessions) / 4",
                           ok: sessions > 0)
-            Text(tr("本组诊断独立于 CLI 安装状态，不授予任何控制权限。"))
-                .font(.system(size: 11))
-                .foregroundStyle(DSTheme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 2)
         }
-        .padding(12)
+        .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(DSTheme.card, in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DSTheme.line))
@@ -1611,17 +1844,44 @@ struct AIControlView: View {
 
     // MARK: - 通用视觉辅助
 
-    private func keyValueMetric(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label)
-                .font(.system(size: 11))
-                .foregroundStyle(DSTheme.textSecondary)
-            Text(value)
-                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                .lineLimit(1)
-                .truncationMode(.middle)
+    private func disclosureCard<Content: View>(
+        title: String,
+        summary: String,
+        summaryTone: Color,
+        isExpanded: Bool,
+        toggle: @escaping () -> Void,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: toggle) {
+                HStack(spacing: 8) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(DSTheme.textSecondary)
+                        .frame(width: 12)
+                    Text(title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(DSTheme.textPrimary)
+                    Spacer(minLength: 8)
+                    Text(summary)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(summaryTone)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                Divider()
+                content()
+                    .padding(16)
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DSTheme.surface, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DSTheme.line))
     }
 
     private func inlineNotice(symbol: String, color: Color, text: String) -> some View {
