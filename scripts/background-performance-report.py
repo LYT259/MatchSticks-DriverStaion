@@ -56,6 +56,67 @@ def packet_metrics(records):
     }
 
 
+def tx_trace_metrics(tx_records, sim_trace, window_start, window_end):
+    obs_tx = [r for r in tx_records if window_start <= r["beforeSend"] <= window_end]
+    sender_intervals = []
+    for previous, current in zip(obs_tx, obs_tx[1:]):
+        gap = (current["beforeSend"] - previous["beforeSend"]) * 1000
+        if gap < 0:
+            raise ValueError(f"invalid tx trace sequence: {previous} -> {current}")
+        sender_intervals.append(gap)
+    sendto_durations = [max(0.0, (r["afterSend"] - r["beforeSend"]) * 1000) for r in obs_tx]
+    tick_work = [max(0.0, (r["tickEnd"] - r["tickStart"]) * 1000) for r in obs_tx]
+    snapshot_waits = [max(0.0, float(r.get("snapshotWaitMs", 0.0))) for r in obs_tx]
+    bind_durations = [max(0.0, float(r.get("bindMs", 0.0))) for r in obs_tx]
+    beat_ages = [max(0.0, float(r.get("heartbeatAgeMs", 0.0))) for r in obs_tx]
+
+    # Align sender packets with simulator receive timestamps by seq in monotonic order (handles 16-bit wraparound).
+    tx_by_seq = {}
+    for idx, rec in enumerate(tx_records):
+        tx_by_seq.setdefault(rec["seq"], []).append(idx)
+    tx_cursors = {seq: 0 for seq in tx_by_seq}
+    send_to_recv_ms = []
+    for recv in sim_trace:
+        seq = recv["seq"]
+        indices = tx_by_seq.get(seq)
+        if not indices:
+            continue
+        cursor = tx_cursors[seq]
+        matched = None
+        while cursor < len(indices):
+            cand = tx_records[indices[cursor]]
+            # Simulator receives after or essentially simultaneous with sender's beforeSend.
+            if cand["beforeSend"] <= recv["at"] + 0.005:
+                delta_s = recv["at"] - cand["afterSend"]
+                if -0.005 <= delta_s <= 30.0:
+                    matched = max(0.0, delta_s * 1000)
+                    cursor += 1
+                    break
+                cursor += 1
+            else:
+                break
+        tx_cursors[seq] = cursor
+        if matched is not None:
+            send_to_recv_ms.append(matched)
+
+    send_to_recv_sorted = sorted(send_to_recv_ms)
+    p95 = send_to_recv_sorted[int(0.95 * (len(send_to_recv_sorted) - 1))] if send_to_recv_sorted else 0.0
+    return {
+        "txTraceCount": len(obs_tx),
+        "alignedPacketCount": len(send_to_recv_ms),
+        "senderIntervalMaxMs": round(max(sender_intervals), 3) if sender_intervals else 0,
+        "senderIntervalsOver40Ms": sum(interval > 40 for interval in sender_intervals),
+        "sendtoDurationMaxMs": round(max(sendto_durations), 3) if sendto_durations else 0,
+        "sendToSimRecvMaxMs": round(max(send_to_recv_ms), 3) if send_to_recv_ms else 0,
+        "sendToSimRecvP95Ms": round(p95, 3) if send_to_recv_ms else 0,
+        "sendToSimRecvOver20Ms": sum(delta > 20 for delta in send_to_recv_ms),
+        "snapshotLockMaxMs": round(max(snapshot_waits), 3) if snapshot_waits else 0,
+        "udpBindMaxMs": round(max(bind_durations), 3) if bind_durations else 0,
+        "tickWorkMaxMs": round(max(tick_work), 3) if tick_work else 0,
+        "heartbeatAgeMaxMs": round(max(beat_ages), 3) if beat_ages else 0,
+    }
+
+
 def report(args):
     all_records = [json.loads(line) for line in args.stats_file.read_text().splitlines() if line.strip()]
     stats_start = max(0, args.stats_start_line - 1) if args.stats_start_line else 0
@@ -72,9 +133,10 @@ def report(args):
     final_stalls = stall_values(final_lines)
     watchdogs = watchdog_count(observation_lines)
     final_watchdogs = watchdog_count(final_lines)
+    trace_records = records[1:] if args.stats_start_line else records
     summary = {
         "scenario": "packaged app, loopback simulator, disabled, hidden window",
-        **packet_metrics(records[1:] if args.stats_start_line else records),
+        **packet_metrics(trace_records),
         "rawUdpObservationWindowSeconds": records[-1]["at"] - records[0]["at"],
         "rawUdpObservationMinHz": min(item["hz"] for item in observation),
         "rawUdpObservationIntervals": observation,
@@ -88,6 +150,11 @@ def report(args):
         "uiStallMaxMsLast5Seconds": max(final_stalls, default=0),
         "watchdogTripsLast5Seconds": final_watchdogs,
     }
+    if args.tx_trace_file and args.tx_trace_file.exists():
+        raw_tx = [json.loads(line) for line in args.tx_trace_file.read_text().splitlines() if line.strip()]
+        tx_start = max(0, args.tx_trace_start_line - 2) if args.tx_trace_start_line else 0
+        sim_trace = [entry for record in trace_records for entry in record.get("trace", [])]
+        summary.update(tx_trace_metrics(raw_tx[tx_start:], sim_trace, records[0]["at"], records[-1]["at"]))
     resources = []
     if args.resource_file:
         resources = [json.loads(line) for line in args.resource_file.read_text().splitlines() if line.strip()]
@@ -145,6 +212,8 @@ def main():
     parser.add_argument("--log-start-line", type=int, default=0)
     parser.add_argument("--final-log-start-line", type=int, required=True)
     parser.add_argument("--require-packet-trace", action="store_true")
+    parser.add_argument("--tx-trace-file", type=Path)
+    parser.add_argument("--tx-trace-start-line", type=int, default=0)
     parser.add_argument("--resource-file", type=Path)
     parser.add_argument("--logical-cpu-count", type=int, default=0)
     parser.add_argument("--controlled-load-workers", type=int, default=0)

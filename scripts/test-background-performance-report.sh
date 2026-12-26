@@ -86,6 +86,52 @@ assert summary["packetConsecutiveMissedTicksMax"] == 10, summary
 assert summary["packetSequenceGaps"] == 1, summary
 PY
 
+# 发送端逐包时序对齐（#400）：区分发送延迟与模拟器接收延迟，并处理 16 位 seq 回绕
+cat >"$WORK/sim-align.jsonl" <<'EOF'
+{"at":10.000,"packets":0,"trace":[]}
+{"at":11.000,"packets":50,"trace":[{"at":10.021,"seq":65535},{"at":10.041,"seq":0},{"at":10.095,"seq":1}]}
+{"at":12.000,"packets":100,"trace":[{"at":10.176,"seq":2}]}
+{"at":13.000,"packets":150,"trace":[]}
+{"at":14.000,"packets":200,"trace":[]}
+{"at":15.000,"packets":250,"trace":[]}
+{"at":16.000,"packets":300,"trace":[]}
+EOF
+cat >"$WORK/tx-align.jsonl" <<'EOF'
+{"seq":65534,"tickStart":9.999,"beforeSend":10.000,"afterSend":10.0001,"tickEnd":10.0002,"snapshotWaitMs":0.01,"bindMs":0.0,"heartbeatAgeMs":5.0}
+{"seq":65535,"tickStart":10.019,"beforeSend":10.020,"afterSend":10.0202,"tickEnd":10.0204,"snapshotWaitMs":0.02,"bindMs":0.01,"heartbeatAgeMs":6.0}
+{"seq":0,"tickStart":10.039,"beforeSend":10.040,"afterSend":10.0402,"tickEnd":10.0405,"snapshotWaitMs":0.03,"bindMs":0.0,"heartbeatAgeMs":7.0}
+{"seq":1,"tickStart":10.059,"beforeSend":10.060,"afterSend":10.0605,"tickEnd":10.0610,"snapshotWaitMs":0.04,"bindMs":0.0,"heartbeatAgeMs":8.0}
+{"seq":2,"tickStart":10.174,"beforeSend":10.175,"afterSend":10.1753,"tickEnd":10.1759,"snapshotWaitMs":0.08,"bindMs":0.12,"heartbeatAgeMs":14.5}
+EOF
+python3 scripts/background-performance-report.py \
+    --stats-file "$WORK/sim-align.jsonl" \
+    --log-file "$WORK/empty.log" \
+    --stats-start-line 0 \
+    --log-start-line 0 \
+    --final-log-start-line 0 \
+    --require-packet-trace \
+    --tx-trace-file "$WORK/tx-align.jsonl" \
+    --tx-trace-start-line 0 \
+    --output "$WORK/align-summary.json" >"$WORK/align-report.out" 2>&1
+python3 - "$WORK/align-summary.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+summary = json.loads(Path(sys.argv[1]).read_text())
+assert summary["txTraceCount"] == 5, summary
+assert summary["alignedPacketCount"] == 4, summary
+# seq 1 -> seq 2 发送端间隔 115ms（发送延迟）
+assert summary["senderIntervalMaxMs"] == 115.0, summary
+assert summary["senderIntervalsOver40Ms"] == 1, summary
+# seq 1 发送返回 10.0605 到模拟器收到 10.095 = 34.5ms（模拟器接收延迟）
+assert summary["sendToSimRecvMaxMs"] == 34.5, summary
+assert summary["sendToSimRecvOver20Ms"] == 1, summary
+assert summary["sendtoDurationMaxMs"] == 0.5, summary
+assert summary["snapshotLockMaxMs"] == 0.08, summary
+assert summary["udpBindMaxMs"] == 0.12, summary
+assert summary["heartbeatAgeMaxMs"] == 14.5, summary
+PY
+
 python3 - "$WORK/sim-trace.jsonl" "$WORK/sim-no-trace.jsonl" <<'PY'
 import json
 import sys
@@ -152,6 +198,9 @@ from pathlib import Path
 script = Path("scripts/test-background-performance.sh").read_text()
 assert "--packet-trace" in script
 assert "--require-packet-trace" in script
+assert 'MATCHSTICKS_DRIVER_STAION_PACKET_TRACE_FILE="$WORK/tx-trace.jsonl"' in script
+assert '--tx-trace-file "$WORK/tx-trace.jsonl"' in script
+assert '--tx-trace-start-line "$TX_TRACE_OFFSET"' in script
 assert "--resource-file \"$WORK/resources.jsonl\"" in script
 assert "--controlled-load-workers \"$LOAD_WORKERS\"" in script
 assert "--logical-cpu-count \"$LOGICAL_CPU_COUNT\"" in script

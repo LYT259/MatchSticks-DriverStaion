@@ -373,4 +373,33 @@ func safetyHardeningTests(_ check: @MainActor (@autoclosure () -> Bool, String) 
           "safety: E2E quit probe never targets a robot address")
     check(DSModel.e2eQuitProbeDelay(environment: [:], autoSim: true, host: "127.0.0.1") == nil,
           "safety: E2E quit probe requires an explicit delay")
+
+    // #400：后台防 App Nap 活动断言必须含 userInitiatedAllowingIdleSystemSleep + latencyCritical，且不阻止正常空闲睡眠
+    check(DSModel.controlLoopActivityOptions.contains(.userInitiatedAllowingIdleSystemSleep),
+          "safety: control loop activity prevents macOS App Nap background priority clamping")
+    check(DSModel.controlLoopActivityOptions.contains(.latencyCritical),
+          "safety: control loop activity requests latency-critical timer scheduling")
+    check(!DSModel.controlLoopActivityOptions.contains(.idleSystemSleepDisabled),
+          "safety: control loop activity still allows idle system sleep (sleep handler disarms robot)")
+
+    // #400：HeartbeatBox 使用注入的单调时钟，停顿 >100ms 准确记录并按年龄汇报，不因时钟回拨变负
+    var monoNow: TimeInterval = 500
+    let hb = HeartbeatBox(clock: { monoNow })
+    check(hb.ageSeconds() == 0 && hb.quietState().sinceLastStall == .infinity,
+          "safety: fresh HeartbeatBox starts with zero age and no stall")
+    monoNow += 0.015
+    check(abs(hb.ageSeconds() - 0.015) < 0.0001, "safety: HeartbeatBox age tracks monotonic elapsed time")
+    hb.beat()
+    check(hb.ageSeconds() == 0 && hb.quietState().sinceLastStall == .infinity,
+          "safety: 15ms beat does not flag a UI stall")
+    monoNow += 0.150
+    hb.beat()
+    check(hb.ageSeconds() == 0 && hb.quietState().sinceLastStall == 0,
+          "safety: >100ms beat records a UI stall timestamp")
+    monoNow += 0.5
+    check(abs(hb.quietState().sinceLastStall - 0.5) < 0.0001,
+          "safety: sinceLastStall advances monotonically after a stall")
+    monoNow -= 2.0
+    check(hb.ageSeconds() == 0 && hb.quietState().sinceLastStall == 0,
+          "safety: negative clock delta clamps safely to zero")
 }

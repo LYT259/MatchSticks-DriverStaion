@@ -106,6 +106,19 @@ struct MacProcessMemory: Sendable, Equatable, Identifiable {
     var residentBytes: UInt64
     var isCurrentProcess: Bool
 
+    /// 纯字符串提取进程显示名，避免 `URL(fileURLWithPath:)` 对数百个进程路径逐个发 `lstat` 系统调用。
+    static func processDisplayName(from path: String) -> String {
+        var trimmed = path[...]
+        while trimmed.count > 1 && trimmed.last == "/" {
+            trimmed = trimmed.dropLast()
+        }
+        if let slash = trimmed.lastIndex(of: "/") {
+            let tail = trimmed[trimmed.index(after: slash)...]
+            if !tail.isEmpty { return String(tail) }
+        }
+        return String(trimmed)
+    }
+
     static func parsePSOutput(_ output: String, currentPID: Int32) -> [MacProcessMemory] {
         output.split(whereSeparator: \.isNewline).compactMap { line in
             let fields = line.split(maxSplits: 2, whereSeparator: { $0 == " " || $0 == "\t" })
@@ -114,7 +127,7 @@ struct MacProcessMemory: Sendable, Equatable, Identifiable {
             guard !overflow else { return nil }
             let path = fields[2].trimmingCharacters(in: .whitespacesAndNewlines)
             guard !path.isEmpty else { return nil }
-            return MacProcessMemory(pid: pid, name: URL(fileURLWithPath: path).lastPathComponent,
+            return MacProcessMemory(pid: pid, name: processDisplayName(from: path),
                                     residentBytes: bytes, isCurrentProcess: pid == currentPID)
         }.sorted { $0.residentBytes > $1.residentBytes }
     }

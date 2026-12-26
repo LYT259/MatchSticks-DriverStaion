@@ -9,6 +9,7 @@ final class TestStopTap: GlobalStopTap {
     var secureInputActive = false
     var isEnabled: Bool
     var canEnable = true
+    var onPermissionChange: (@MainActor () -> Void)?
     private(set) var installs = 0
     private(set) var retries = 0
     private(set) var permissionCacheInvalidations = 0
@@ -321,6 +322,103 @@ func globalSafetyShortcutTests(_ check: @MainActor (@autoclosure () -> Bool, Str
         check(cache.value() && queryCount == 3, "explicit invalidation forces fresh query inside TTL")
         fakeClock -= 1.0
         check(cache.value() && queryCount == 4, "clock jumping backwards cannot pin a stale cached value")
+    }
+
+    // #400：后台异步刷新模式——TTL 到期后主线程不阻塞等待慢 tccd，合并并发刷新，撤销即回调并停机，invalidate 防陈旧回写
+    do {
+        final class AsyncProbeState: @unchecked Sendable {
+            let lock = NSLock()
+            var nowValue: TimeInterval = 200
+            var grantedValue = true
+            var queries = 0
+            var changes = 0
+            let enteredSlowQuery = DispatchSemaphore(value: 0)
+            let releaseSlowQuery = DispatchSemaphore(value: 0)
+            let completedChange = DispatchSemaphore(value: 0)
+            var blockNextQuery = false
+        }
+        let state = AsyncProbeState()
+        let queue = DispatchQueue(label: "test.tcc-preflight-async")
+        let cache = ListenAccessPreflightCache(
+            ttl: 0.2,
+            now: { state.lock.lock(); defer { state.lock.unlock() }; return state.nowValue },
+            query: {
+                state.lock.lock()
+                state.queries += 1
+                let shouldBlock = state.blockNextQuery
+                state.blockNextQuery = false
+                state.lock.unlock()
+                if shouldBlock {
+                    state.enteredSlowQuery.signal()
+                    _ = state.releaseSlowQuery.wait(timeout: .now() + 3.0)
+                }
+                state.lock.lock()
+                defer { state.lock.unlock() }
+                return state.grantedValue
+            },
+            asyncRefreshQueue: queue,
+            onBackgroundChange: {
+                state.lock.lock()
+                state.changes += 1
+                state.lock.unlock()
+                state.completedChange.signal()
+            }
+        )
+        check(cache.value() && state.queries == 1, "async preflight: first read is synchronous and warms cache")
+        state.lock.lock()
+        state.nowValue += 0.25
+        state.grantedValue = false
+        state.blockNextQuery = true
+        state.lock.unlock()
+
+        let callStart = DispatchTime.now().uptimeNanoseconds
+        let nonBlockingResult = cache.value()
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - callStart) / 1_000_000
+        check(nonBlockingResult == true && elapsedMs < 50,
+              "async preflight: expired steady-state read returns immediately without blocking on slow tccd (\(elapsedMs)ms)")
+        check(state.enteredSlowQuery.wait(timeout: .now() + 2.0) == .success,
+              "async preflight: background refresh started on dedicated queue")
+        // 刷新在途期间多次读取必须合并，不再堆积额外查询
+        for _ in 0..<10 { _ = cache.value() }
+        state.lock.lock()
+        let inFlightQueries = state.queries
+        state.lock.unlock()
+        check(inFlightQueries == 2, "async preflight: concurrent expired reads coalesce while refresh is in flight (\(inFlightQueries))")
+
+        state.releaseSlowQuery.signal()
+        check(state.completedChange.wait(timeout: .now() + 2.0) == .success,
+              "async preflight: revocation fires onBackgroundChange callback")
+        check(!cache.value() && state.changes == 1,
+              "async preflight: refreshed revocation is immediately visible on next read")
+
+        // invalidate 代次防护：在途旧刷新不得覆盖显式失效后的新值
+        state.lock.lock()
+        state.nowValue += 0.25
+        state.grantedValue = false
+        state.blockNextQuery = true
+        state.lock.unlock()
+        _ = cache.value() // 触发后台刷新（旧 generation）
+        check(state.enteredSlowQuery.wait(timeout: .now() + 2.0) == .success,
+              "async preflight: second slow query entered")
+        cache.invalidate()
+        state.lock.lock()
+        state.grantedValue = true
+        state.lock.unlock()
+        check(cache.value() == true, "async preflight: invalidate forces synchronous fresh read")
+        state.releaseSlowQuery.signal()
+        queue.sync {} // 等待旧闭包跑完
+        check(cache.value() == true, "async preflight: stale in-flight query cannot overwrite post-invalidate cache")
+
+        // 接线验证：后台发现权限撤销时 ShortcutManager 立即触发失效恢复并强制失能
+        let bgTap = TestStopTap(enabled: true)
+        let bgModel = model(bgTap)
+        bgModel.setEnabled(true)
+        bgModel.pollAndPublishSnapshot()
+        check(bgModel.enabled && bgModel.latestPublishedSnapshotEnabled, "bg revocation fixture starts enabled")
+        bgTap.permissionGranted = false
+        bgTap.onPermissionChange?()
+        check(!bgModel.enabled && !bgModel.latestPublishedSnapshotEnabled && !bgModel.canEnable,
+              "bg revocation callback immediately disarms driving and blocks re-enable")
     }
 
     do {

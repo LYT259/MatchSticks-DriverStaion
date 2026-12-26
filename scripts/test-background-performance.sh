@@ -81,7 +81,7 @@ cleanup() {
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then kill -9 "$pid" 2>/dev/null || true; fi
         if [ -n "$pid" ]; then wait "$pid" 2>/dev/null || true; fi
     done
-    for name in app.log sim-stats.jsonl sim.log status.json build.log resources.jsonl; do
+    for name in app.log sim-stats.jsonl sim.log status.json build.log resources.jsonl tx-trace.jsonl; do
         if [ -f "$WORK/$name" ]; then cp "$WORK/$name" "$RESULT_DIR/$name"; fi
     done
     defaults delete "$SUITE" >/dev/null 2>&1 || true
@@ -122,6 +122,7 @@ sleep 1
 kill -0 "$SIM_PID" 2>/dev/null || fail "模拟器未能启动"
 MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT="$WORK/support" \
 MATCHSTICKS_DRIVER_STAION_LOG_FILE="$WORK/app.log" \
+MATCHSTICKS_DRIVER_STAION_PACKET_TRACE_FILE="$WORK/tx-trace.jsonl" \
 MATCHSTICKS_DRIVER_STAION_AUTO_SIM=1 \
 MATCHSTICKS_DRIVER_STAION_DISABLE_UPDATE=1 \
 MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE="$SUITE" \
@@ -158,6 +159,7 @@ HIDDEN="$(osascript -e "tell application \"System Events\" to get visible of (fi
 [ "$HIDDEN" = "false" ] || fail "窗口隐藏未生效，不能作为后台调度回归"
 PACKET_OFFSET="$(wc -l <"$WORK/sim-stats.jsonl" | tr -d ' ')"
 STALL_OFFSET="$(wc -l <"$WORK/app.log" | tr -d ' ')"
+TX_TRACE_OFFSET="$( [ -f "$WORK/tx-trace.jsonl" ] && wc -l <"$WORK/tx-trace.jsonl" | tr -d ' ' || echo 0 )"
 sample_resources
 resource_monitor &
 RESOURCE_MONITOR_PID=$!
@@ -184,6 +186,8 @@ python3 scripts/background-performance-report.py \
     --log-start-line "$STALL_OFFSET" \
     --final-log-start-line "$FINAL_STALL_OFFSET" \
     --require-packet-trace \
+    --tx-trace-file "$WORK/tx-trace.jsonl" \
+    --tx-trace-start-line "$TX_TRACE_OFFSET" \
     --resource-file "$WORK/resources.jsonl" \
     --logical-cpu-count "$LOGICAL_CPU_COUNT" \
     --controlled-load-workers "$LOAD_WORKERS" \
