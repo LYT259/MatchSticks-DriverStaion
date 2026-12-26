@@ -110,7 +110,18 @@ func enTableTests() {
     check(tr("输入监控已授权，但监听器未启动，无法使能机器人。请重新检测，必要时退出并重新打开应用。")
           == "Input Monitoring is allowed, but the listener is inactive. Robot enable is blocked. Check again, then quit and reopen the app if needed.",
           "#524 监听器未启动说明英文翻译正确")
+    check(tr("输入监控自动检测超时，仍未授权；开启后请点击「重新检测」。")
+          == "Automatic Input Monitoring check timed out and permission is still not granted. Turn it on and click Re-check.",
+          "#528 权限仍未授予超时日志英文翻译正确")
+    check(tr("输入监控自动检测超时：%@", tr("macOS 安全输入正在阻止全局停机键。请退出密码输入或关闭终端的安全键盘输入，然后重新检测。"))
+          == "Automatic Input Monitoring check timed out: macOS Secure Event Input is blocking global stop keys. Leave the password field or turn off Secure Keyboard Entry in Terminal, then check again.",
+          "#528 Secure Input 超时日志英文按真实原因拼接")
+    check(tr("输入监控自动检测超时：%@", tr("输入监控已授权，但监听器未启动，无法使能机器人。请重新检测，必要时退出并重新打开应用。"))
+          == "Automatic Input Monitoring check timed out: Input Monitoring is allowed, but the listener is inactive. Robot enable is blocked. Check again, then quit and reopen the app if needed.",
+          "#528 监听器未启动超时日志英文按真实原因拼接")
     LanguageManager.shared.setMode(.chinese)
+    check(tr("输入监控自动检测超时：%@", "测试原因") == "输入监控自动检测超时：测试原因",
+          "#528 超时原因格式键中文展开正确")
     check(SafetyGate.evaluateEnable(unavailable) == .deny(reason:
         "全局急停监听未就绪。请在「权限与帮助」开启输入监控并重新检测。"), "未就绪门禁提供中文授权说明")
     check(tr("关闭提示") == "关闭提示", "#454 AI 错误提示条关闭按钮中文为「关闭提示」")

@@ -2284,8 +2284,10 @@ struct UIStateTests {
         check(permissionsSource.contains("Button(tr(\"请求输入监控权限\")) {\n                    model.shortcuts.requestPermissionWithRecovery(requestAccess: { CGRequestListenEventAccess() })\n                }") &&
               permissionsSource.components(separatedBy: "CGRequestListenEventAccess").count - 1 == 1 &&
               !shortcutsSource.contains("CGRequestListenEventAccess") && !permissionsSource.contains("CGRequestPostEventAccess") &&
-              permissionsSource.contains("Privacy_ListenEvent") && permissionsSource.contains("model.shortcuts.currentEvidence"),
-              "only the explicit request button asks for Input Monitoring and the badge uses runtime evidence")
+              permissionsSource.contains("Privacy_ListenEvent") && permissionsSource.contains("model.shortcuts.currentEvidence") &&
+              permissionsSource.contains("Button(tr(\"重新检测\")) { model.shortcuts.refresh() }") &&
+              !shortcutsSource.contains("tccutil"),
+              "only the explicit request button asks for Input Monitoring and the badge and recheck use runtime evidence")
 
         // 防火墙与本地网络：徽章读取启动级真实证据，不再把未检测写成永久状态
         check(permissionsSource.contains("DSBadge(text: firewallEvidence.badge") &&

@@ -814,6 +814,7 @@
 "输入监控已授权，但监听器未启动，无法使能机器人。请重新检测，必要时退出并重新打开应用。" = "Input Monitoring is allowed, but the listener is inactive. Robot enable is blocked. Check again, then quit and reopen the app if needed.";
 "已打开系统设置的输入监控页，正在自动等待授权；授权后会自动恢复监听，不会自动使能机器人。" = "Opened Input Monitoring in System Settings. Waiting automatically for permission. Global E-Stop monitoring resumes once allowed; the robot is never enabled automatically.";
 "输入监控自动检测超时，仍未授权；开启后请点击「重新检测」。" = "Automatic Input Monitoring check timed out and permission is still not granted. Turn it on and click Re-check.";
+"输入监控自动检测超时：%@" = "Automatic Input Monitoring check timed out: %@";
 "在「系统设置 → 隐私与安全性 → 输入监控」开启 MatchSticks Driver Station。点「请求输入监控权限」会打开该设置页并自动检测授权结果。若已开启仍未就绪，先选中本应用点「−」移除，再重新添加开启。" = "Allow MatchSticks Driver Station under System Settings → Privacy & Security → Input Monitoring. Request Input Monitoring opens that page and checks automatically once you allow it. If it is on but still not ready, remove MatchSticks Driver Station with - and add it again.";
 "请求输入监控权限" = "Request Input Monitoring";
 "macOS 安全输入正在阻止全局停机键。请退出密码输入或关闭终端的安全键盘输入，然后重新检测。" = "macOS Secure Event Input is blocking global stop keys. Leave the password field or turn off Secure Keyboard Entry in Terminal, then check again.";
