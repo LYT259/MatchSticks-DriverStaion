@@ -90,7 +90,7 @@ with open(sys.argv[1], encoding="utf-8") as fh:
             and "/mds-ble#" in d.get("package_id", "")
         ):
             for p in d.get("filenames") or []:
-                if p.endswith("build_script_build") and os.path.isfile(p):
+                if os.path.basename(p) in ("build_script_build", "build-script-build") and os.path.isfile(p):
                     exes.add(p)
 if len(exes) != 1:
     raise SystemExit(f"无法唯一定位 mds-ble build-script 可执行文件: {sorted(exes)}")
@@ -246,7 +246,16 @@ assert not any("framework" in l or "macos_cb" in l for l in libs), f"Windows 目
 assert not any("rpath" in l for l in entry.get("linked_paths", [])), f"Windows 目标 linked_paths 异常: {entry.get('linked_paths')}"
 
 out_dir = entry["out_dir"]
-stdout_text = open(os.path.join(os.path.dirname(out_dir), "run", "stdout"), encoding="utf-8").read()
+stdout_text = None
+for candidate in (
+    os.path.join(os.path.dirname(out_dir), "run", "stdout"),
+    os.path.join(os.path.dirname(out_dir), "output"),
+):
+    if os.path.isfile(candidate):
+        with open(candidate, encoding="utf-8") as fh:
+            stdout_text = fh.read()
+        break
+assert stdout_text is not None, f"找不到构建脚本 stdout 记录（out_dir={out_dir}）"
 assert "rustc-link-lib=framework=" not in stdout_text, "Windows 目标仍链接 framework"
 assert "mds_ble_macos_cb" not in stdout_text and "macos_cb.m" not in stdout_text, "Windows 目标仍引用 macOS 桥"
 assert "-Wl," not in stdout_text and "rpath" not in stdout_text, "Windows 目标仍带 Unix rpath"
@@ -298,7 +307,16 @@ for line in open(jsonl_path, encoding="utf-8"):
         bs.append(d)
 assert len(bs) == 1, f"x86_64 macOS build-script-executed 数量异常: {len(bs)}"
 out_dir = bs[0]["out_dir"]
-stdout_text = open(os.path.join(os.path.dirname(out_dir), "run", "stdout"), encoding="utf-8").read()
+stdout_text = None
+for candidate in (
+    os.path.join(os.path.dirname(out_dir), "run", "stdout"),
+    os.path.join(os.path.dirname(out_dir), "output"),
+):
+    if os.path.isfile(candidate):
+        with open(candidate, encoding="utf-8") as fh:
+            stdout_text = fh.read()
+        break
+assert stdout_text is not None, f"找不到构建脚本 stdout 记录（out_dir={out_dir}）"
 assert "cargo:rustc-link-lib=framework=CoreBluetooth" in stdout_text
 assert "cargo:rustc-link-lib=framework=Foundation" in stdout_text
 if feat == "default":
@@ -337,7 +355,16 @@ for line in open(jsonl_path, encoding="utf-8"):
         bs.append(d)
 assert len(bs) == 1, f"非 Mac 主机 build-script-executed 数量异常: {len(bs)}"
 out_dir = bs[0]["out_dir"]
-stdout_text = open(os.path.join(os.path.dirname(out_dir), "run", "stdout"), encoding="utf-8").read()
+stdout_text = None
+for candidate in (
+    os.path.join(os.path.dirname(out_dir), "run", "stdout"),
+    os.path.join(os.path.dirname(out_dir), "output"),
+):
+    if os.path.isfile(candidate):
+        with open(candidate, encoding="utf-8") as fh:
+            stdout_text = fh.read()
+        break
+assert stdout_text is not None, f"找不到构建脚本 stdout 记录（out_dir={out_dir}）"
 assert "cargo:rustc-link-lib=framework=CoreBluetooth" in stdout_text
 assert "cargo:rustc-link-lib=framework=Foundation" in stdout_text
 if feat == "default":
