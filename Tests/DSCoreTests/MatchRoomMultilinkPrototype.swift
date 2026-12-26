@@ -178,7 +178,12 @@ final class MatchRoomMultilinkNode {
     private(set) var rejectedMessageCount = 0
     private(set) var stateApplicationCount = 0
     private(set) var freshHeartbeatCount = 0
+    private(set) var receivedIncident: MatchRoomMultilinkIncident?
+    private(set) var receivedIncidentIsNew = false
+    private(set) var incidentHistory: [MatchRoomMultilinkIncident] = []
 
+    private var nextIncidentValue: UInt64 = 1
+    private var seenIncidents: Set<MatchRoomMultilinkIncident> = []
     private var nextMessageValue: UInt64 = 1
     private var nextHeartbeatValue: UInt64 = 1
     private var issuedHeartbeats: [UInt64: TimeInterval] = [:]
@@ -240,6 +245,8 @@ final class MatchRoomMultilinkNode {
 
     func receive(_ message: MatchRoomMultilinkMessage, from sender: MatchRoomMemberID,
                  on link: MatchRoomMultilinkLinkKind, at now: TimeInterval) {
+        receivedIncident = nil
+        receivedIncidentIsNew = false
         lastPacketAt[link] = now
         guard message.key.senderID == sender else { reject(message); return }
         if stage == .joining {
@@ -247,11 +254,45 @@ final class MatchRoomMultilinkNode {
             return
         }
         guard stage == .inRoom, validSource(message, from: sender) else { reject(message); return }
+        if message.kind == .emergency {
+            receiveEmergency(message, from: sender)
+            return
+        }
         if message.kind == .heartbeat {
             receiveHeartbeat(message, from: sender, at: now)
             return
         }
         receiveOrdinary(message, at: now)
+    }
+
+    func makeIncident() -> MatchRoomMultilinkIncident {
+        let incident = MatchRoomMultilinkIncident(roomID: roomID, originMemberID: memberID,
+                                                  originMembershipID: membershipID,
+                                                  incidentSequence: nextIncidentValue)
+        nextIncidentValue &+= 1
+        return incident
+    }
+
+    @discardableResult
+    func applyEmergency(_ incident: MatchRoomMultilinkIncident) -> Bool {
+        guard seenIncidents.insert(incident).inserted else { return false }
+        incidentHistory.append(incident)
+        emergencyLatched = true
+        emergencyApplyCount += 1
+        loseSafety("roomEmergency")
+        return true
+    }
+
+    private func receiveEmergency(_ message: MatchRoomMultilinkMessage, from sender: MatchRoomMemberID) {
+        guard case .incident(let incident) = message.payload, incident.roomID == roomID,
+              incident.incidentSequence > 0,
+              incident.originMembershipID == membershipByPeer[incident.originMemberID] else {
+            reject(message)
+            return
+        }
+        if isHost, sender != incident.originMemberID { reject(message); return }
+        receivedIncident = incident
+        receivedIncidentIsNew = applyEmergency(incident)
     }
 
     private func validSource(_ message: MatchRoomMultilinkMessage, from sender: MatchRoomMemberID) -> Bool {

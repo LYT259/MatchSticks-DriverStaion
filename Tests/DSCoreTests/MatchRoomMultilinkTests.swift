@@ -208,3 +208,83 @@ func matchRoomMultilinkFreshnessTests() {
     check(member.lastFreshPeerAt[.host] == 1.4,
           "an old or foreign attachment cannot refresh presence")
 }
+
+
+func matchRoomMultilinkEmergencyTests() {
+    for originIndex in [1, 2, 6] {
+        let fixture = MatchRoomMultilinkSixNodeFixture(seed: UInt64(100 + originIndex))
+        fixture.deliverAll()
+        fixture.network.packetsSent.removeAll()
+        fixture.network.events.removeAll()
+        let origin = fixture.node(originIndex)
+        check(origin.station == nil && !origin.isReady,
+              "origin \(originIndex) needs neither station nor Ready for room emergency")
+
+        fixture.triggerEmergency(from: origin.memberID, at: 5)
+        check(origin.emergencyLatched && origin.localAbortReason == "roomEmergency",
+              "origin \(originIndex) disables, aborts and latches locally without waiting for delivery")
+        check(origin.emergencyApplyCount == 1, "origin \(originIndex) applies its incident once")
+        check(fixture.network.events.first == .localLatch(origin.memberID),
+              "origin \(originIndex) local latch precedes every network operation")
+        let expectedInitialPackets = originIndex == 1 ? 15 : 3
+        check(fixture.network.packetsSent.count == expectedInitialPackets,
+              "origin \(originIndex) emits only over available star-topology room links")
+        if originIndex != 1 {
+            check(fixture.nodes.dropFirst().filter { $0.memberID != origin.memberID }.allSatisfy { !$0.emergencyLatched },
+                  "members cannot latch each other before the host receives and relays the incident")
+        }
+
+        fixture.deliverAll()
+        check(fixture.nodes.allSatisfy { $0.emergencyLatched && $0.emergencyApplyCount == 1 },
+              "origin \(originIndex) reaches all six nodes with exactly one local application each")
+        check(fixture.nodes.allSatisfy { $0.localAbortReason == "roomEmergency" },
+              "origin \(originIndex) aborts every local match through the emergency semantics")
+
+        let member = fixture.node(2)
+        guard let relay = fixture.network.packetsSent.last(where: {
+            $0.message.kind == .emergency && $0.from == .host && $0.to == member.memberID
+        })?.message else {
+            check(false, "origin \(originIndex) produced a host relay for duplicate testing")
+            continue
+        }
+        fixture.network.send(relay, from: .host, to: member.memberID, at: 6)
+        fixture.deliverAll()
+        check(member.emergencyLatched && member.emergencyApplyCount == 1,
+              "origin \(originIndex) duplicate relay neither unlocks nor reapplies the latch")
+    }
+
+    let ordered = MatchRoomMultilinkSixNodeFixture(seed: 201)
+    ordered.deliverAll()
+    let member = ordered.node(6)
+    for step in 0..<5 {
+        ordered.send(.ready, from: member.memberID, to: .host, at: TimeInterval(step))
+        ordered.deliverAll()
+    }
+    ordered.triggerEmergency(from: member.memberID, at: 6)
+    ordered.deliverAll()
+    check(ordered.nodes.allSatisfy { $0.emergencyLatched },
+          "ordinary higher message IDs cannot suppress an independent emergency incident")
+
+    let foreign = MatchRoomMultilinkSixNodeFixture(seed: 202)
+    foreign.deliverAll()
+    foreign.triggerEmergency(from: multilinkID(2), at: 1)
+    guard var forged = foreign.network.packetsSent.first(where: { $0.message.kind == .emergency })?.message,
+          case .incident(var incident) = forged.payload else {
+        check(false, "foreign-room fixture has an incident")
+        return
+    }
+    incident.roomID = MatchRoomID(rawValue: 0xFFFF)
+    forged.payload = .incident(incident)
+    foreign.network.send(forged, from: multilinkID(2), to: .host, at: 2)
+    _ = foreign.deliverFirst(where: {
+        if $0.message.key != forged.key { return false }
+        if case .incident(let candidate) = $0.message.payload { return candidate.roomID.rawValue == 0xFFFF }
+        return false
+    }, at: 2)
+    check(!foreign.node(1).emergencyLatched,
+          "an incident whose payload names another room is invalid even on a valid room link")
+
+    check(!MatchRoomMultilinkMessageKind.allCases.contains {
+        ["remoteReset", "clearEmergency", "forceEnable", "setEnabled"].contains($0.rawValue)
+    }, "the protocol vocabulary contains no remote reset, clear or force-enable operation")
+}

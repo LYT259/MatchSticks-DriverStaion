@@ -72,6 +72,10 @@ final class MatchRoomMultilinkNetwork {
                 node.attachmentByPeer[.host] = host.attachmentID
             }
         }
+        for existing in nodes.values where existing.memberID != node.memberID {
+            existing.membershipByPeer[node.memberID] = existing.membershipByPeer[node.memberID] ?? node.membershipID
+            node.membershipByPeer[existing.memberID] = node.membershipByPeer[existing.memberID] ?? existing.membershipID
+        }
         if !node.isHost {
             activeLinks[node.memberID] = links
             for kind in links { updateLink(member: node.memberID, kind: kind, available: true) }
@@ -150,7 +154,10 @@ final class MatchRoomMultilinkNetwork {
         let packet = queue.remove(at: index)
         self.now = max(self.now, now)
         guard availableLinks(between: packet.from, and: packet.to).contains(packet.linkKind) else { return packet }
-        nodes[packet.to]?.receive(packet.message, from: packet.from, on: packet.linkKind, at: now)
+        if let recipient = nodes[packet.to] {
+            recipient.receive(packet.message, from: packet.from, on: packet.linkKind, at: now)
+            processIncident(recipient, at: now)
+        }
         return packet
     }
 
@@ -172,8 +179,27 @@ final class MatchRoomMultilinkNetwork {
             let receivedAt = order == .reverse ? reverseDeliveryTime : max(now, packet.deliverAt)
             now = receivedAt
             guard availableLinks(between: packet.from, and: packet.to).contains(packet.linkKind) else { continue }
-            nodes[packet.to]?.receive(packet.message, from: packet.from, on: packet.linkKind, at: receivedAt)
+            if let recipient = nodes[packet.to] {
+                recipient.receive(packet.message, from: packet.from, on: packet.linkKind, at: receivedAt)
+                processIncident(recipient, at: receivedAt)
+            }
             delivered += 1
+        }
+    }
+
+    private func processIncident(_ node: MatchRoomMultilinkNode, at now: TimeInterval) {
+        guard let incident = node.receivedIncident else { return }
+        if node.receivedIncidentIsNew { events.append(.localLatch(node.memberID)) }
+        if node.isHost { relayIncident(incident, at: now) }
+    }
+
+    func relayIncident(_ incident: MatchRoomMultilinkIncident, at now: TimeInterval) {
+        guard let host = nodes[.host] else { return }
+        let recipients = nodes.values.filter { !$0.isHost && $0.stage == .inRoom }.sorted { $0.memberID < $1.memberID }
+        for recipient in recipients {
+            var message = host.makeMessage(.emergency, peer: recipient.memberID, at: now)
+            message.payload = .incident(incident)
+            send(message, from: .host, to: recipient.memberID, at: now)
         }
     }
 
@@ -234,6 +260,22 @@ final class MatchRoomMultilinkSixNodeFixture {
     func setLink(_ kind: MatchRoomMultilinkLinkKind, for memberID: MatchRoomMemberID,
                  available: Bool) {
         network.setLink(kind, for: memberID, available: available)
+    }
+
+    @discardableResult
+    func triggerEmergency(from memberID: MatchRoomMemberID,
+                          at now: TimeInterval) -> MatchRoomMultilinkIncident? {
+        guard let origin = network.nodes[memberID], origin.stage == .inRoom else { return nil }
+        let incident = origin.makeIncident()
+        if origin.applyEmergency(incident) { network.events.append(.localLatch(memberID)) }
+        if origin.isHost {
+            network.relayIncident(incident, at: now)
+        } else {
+            var message = origin.makeMessage(.emergency, peer: .host, at: now)
+            message.payload = .incident(incident)
+            network.send(message, from: memberID, to: .host, at: now)
+        }
+        return incident
     }
 
     func setRobotReport(for memberID: MatchRoomMemberID, connection: MatchRoomMultilinkConnection,
