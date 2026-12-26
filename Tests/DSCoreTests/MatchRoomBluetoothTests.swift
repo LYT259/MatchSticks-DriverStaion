@@ -1,5 +1,6 @@
 import Foundation
 import DSCore
+import DSCoreBluetoothProtoFFI
 
 // MARK: - 联机练习房间 · Stage P0 蓝牙协议仿真与安全边界回归测试（ADR-0030）
 //
@@ -1233,4 +1234,232 @@ func matchRoomBluetoothSimFailClosedSafetyTests() {
         check(!m1.engine.client.isReady && !m1.engine.client.isParticipating,
               "Direction B reattached member has Ready cleared and does not join active match")
     }
+}
+
+// MARK: 9. Stage P1 原型 C ABI（DSCoreBluetoothProtoFFI）跨平台回归
+
+private final class ProtoFFICrossWire {
+    var hostHandle: OpaquePointer?
+    var clientHandle: OpaquePointer?
+    var advertisedUUID: String?
+    var advertisedMeta: Data?
+    var hostOutputs: [String] = []
+    var clientOutputs: [String] = []
+    var hostEvents: [String] = []
+    var clientEvents: [String] = []
+    var hostToClientQueue: [(UInt64, Data)] = []
+    var clientToHostQueue: [(UInt64, Data)] = []
+    var linked = false
+    var mtu: Int32 = 244
+
+    func pump() {
+        for _ in 0..<64 {
+            var moved = false
+            while !clientToHostQueue.isEmpty {
+                moved = true
+                let (peer, frag) = clientToHostQueue.removeFirst()
+                if linked, let h = hostHandle {
+                    frag.withUnsafeBytes { raw in
+                        _ = mds_ble_host_on_fragment(h, peer, raw.bindMemory(to: UInt8.self).baseAddress, frag.count)
+                    }
+                }
+            }
+            while !hostToClientQueue.isEmpty {
+                moved = true
+                let (peer, frag) = hostToClientQueue.removeFirst()
+                if linked, let c = clientHandle {
+                    frag.withUnsafeBytes { raw in
+                        _ = mds_ble_client_on_fragment(c, peer, raw.bindMemory(to: UInt8.self).baseAddress, frag.count)
+                    }
+                }
+            }
+            if !moved { break }
+        }
+    }
+}
+
+func matchRoomBluetoothProtoFFITests() {
+    // 1. 纯发现与 RoomMeta C ABI 往返
+    var uuidBuf = [CChar](repeating: 0, count: 64)
+    let rcA = "000123".withCString { mds_ble_service_uuid($0, 0, &uuidBuf, uuidBuf.count) }
+    check(rcA == 36 && String(cString: uuidBuf) == "467848c2-dd42-5f58-85de-272d459be0a8",
+          "C ABI mds_ble_service_uuid Direction A matches golden vector")
+    let rcB = "000123".withCString { mds_ble_service_uuid($0, 1, &uuidBuf, uuidBuf.count) }
+    check(rcB == 36 && String(cString: uuidBuf) == "62f03fd8-efd6-524f-8fd0-b07be0ebba21",
+          "C ABI mds_ble_service_uuid Direction B matches golden vector")
+    check("bad".withCString { mds_ble_service_uuid($0, 0, &uuidBuf, uuidBuf.count) } < 0,
+          "C ABI rejects invalid room code")
+
+    for (kind, expected): (UInt8, String) in [
+        (0, "0747efea-4b19-54f9-b3ab-2bb920583bd7"),
+        (1, "cebee21d-d5c2-5167-8b69-ba2e5e371e6e"),
+        (2, "e0c5a347-f201-5904-9d13-6455bf5911b3"),
+    ] {
+        let len = mds_ble_characteristic_uuid(kind, &uuidBuf, uuidBuf.count)
+        check(len == 36 && String(cString: uuidBuf) == expected, "C ABI characteristic UUID kind=\(kind) matches")
+    }
+
+    var metaBuf = [UInt8](repeating: 0, count: 64)
+    let encodedLen = "Host FFI".withCString { mds_ble_encode_room_meta(0, $0, &metaBuf, metaBuf.count) }
+    check(encodedLen == 11, "C ABI RoomMeta encode returns 11B (got \(encodedLen))")
+    var outTopo: UInt8 = 99
+    var nameBuf = [CChar](repeating: 0, count: 64)
+    let decodedLen = mds_ble_decode_room_meta(metaBuf, Int(encodedLen), &outTopo, &nameBuf, nameBuf.count)
+    check(decodedLen == 8 && outTopo == 0 && String(cString: nameBuf) == "Host FFI",
+          "C ABI RoomMeta decode round-trips cleanly")
+
+    // 2. Host + Client 经纯 C ABI vtable 完成发现、入房、Ready、关房 fail-closed 往返
+    let wire = ProtoFFICrossWire()
+    let rawCtx = Unmanaged.passUnretained(wire).toOpaque()
+
+    let hostVTable = MDSBleDriverVTable(
+        startAdvertising: { ctx, uuid, metaPtr, metaLen in
+            guard let ctx, let uuid, let metaPtr else { return 0 }
+            let w = Unmanaged<ProtoFFICrossWire>.fromOpaque(ctx).takeUnretainedValue()
+            w.advertisedUUID = String(cString: uuid)
+            w.advertisedMeta = Data(bytes: metaPtr, count: metaLen)
+            return 1
+        },
+        stopAdvertising: { _ in },
+        startScanning: { _, _ in 1 },
+        stopScanning: { _ in },
+        openLink: { _, _ in 1 },
+        closeLink: { ctx, _ in
+            guard let ctx else { return }
+            Unmanaged<ProtoFFICrossWire>.fromOpaque(ctx).takeUnretainedValue().linked = false
+        },
+        writeFragment: { ctx, _, bytes, len in
+            guard let ctx, let bytes else { return 2 }
+            let w = Unmanaged<ProtoFFICrossWire>.fromOpaque(ctx).takeUnretainedValue()
+            guard w.linked else { return 2 }
+            w.hostToClientQueue.append((1, Data(bytes: bytes, count: len)))
+            return 0
+        },
+        negotiatedMTU: { ctx, _ in
+            guard let ctx else { return 20 }
+            return Unmanaged<ProtoFFICrossWire>.fromOpaque(ctx).takeUnretainedValue().mtu
+        },
+        onOutputJSON: { ctx, json in
+            guard let ctx, let json else { return }
+            Unmanaged<ProtoFFICrossWire>.fromOpaque(ctx).takeUnretainedValue().hostOutputs.append(String(cString: json))
+        },
+        onEventJSON: { ctx, json in
+            guard let ctx, let json else { return }
+            Unmanaged<ProtoFFICrossWire>.fromOpaque(ctx).takeUnretainedValue().hostEvents.append(String(cString: json))
+        }
+    )
+
+    let clientVTable = MDSBleDriverVTable(
+        startAdvertising: { _, _, _, _ in 1 },
+        stopAdvertising: { _ in },
+        startScanning: { _, _ in 1 },
+        stopScanning: { _ in },
+        openLink: { ctx, peer in
+            guard let ctx else { return 0 }
+            let w = Unmanaged<ProtoFFICrossWire>.fromOpaque(ctx).takeUnretainedValue()
+            w.linked = true
+            if let h = w.hostHandle { _ = mds_ble_host_on_connect(h, 2) }
+            if let c = w.clientHandle { _ = mds_ble_client_on_connect(c, peer) }
+            return 1
+        },
+        closeLink: { ctx, _ in
+            guard let ctx else { return }
+            Unmanaged<ProtoFFICrossWire>.fromOpaque(ctx).takeUnretainedValue().linked = false
+        },
+        writeFragment: { ctx, _, bytes, len in
+            guard let ctx, let bytes else { return 2 }
+            let w = Unmanaged<ProtoFFICrossWire>.fromOpaque(ctx).takeUnretainedValue()
+            guard w.linked else { return 2 }
+            w.clientToHostQueue.append((2, Data(bytes: bytes, count: len)))
+            return 0
+        },
+        negotiatedMTU: { ctx, _ in
+            guard let ctx else { return 20 }
+            return Unmanaged<ProtoFFICrossWire>.fromOpaque(ctx).takeUnretainedValue().mtu
+        },
+        onOutputJSON: { ctx, json in
+            guard let ctx, let json else { return }
+            Unmanaged<ProtoFFICrossWire>.fromOpaque(ctx).takeUnretainedValue().clientOutputs.append(String(cString: json))
+        },
+        onEventJSON: { ctx, json in
+            guard let ctx, let json else { return }
+            Unmanaged<ProtoFFICrossWire>.fromOpaque(ctx).takeUnretainedValue().clientEvents.append(String(cString: json))
+        }
+    )
+
+    guard let host = mds_ble_host_new(
+            rawCtx, 0, 1, 0xCAFE_0001,
+            hostVTable.startAdvertising, hostVTable.stopAdvertising,
+            hostVTable.startScanning, hostVTable.stopScanning,
+            hostVTable.openLink, hostVTable.closeLink,
+            hostVTable.writeFragment, hostVTable.negotiatedMTU,
+            hostVTable.onOutputJSON, hostVTable.onEventJSON),
+          let client = mds_ble_client_new(
+            rawCtx, 0, 0xCAFE_0002,
+            clientVTable.startAdvertising, clientVTable.stopAdvertising,
+            clientVTable.startScanning, clientVTable.stopScanning,
+            clientVTable.openLink, clientVTable.closeLink,
+            clientVTable.writeFragment, clientVTable.negotiatedMTU,
+            clientVTable.onOutputJSON, clientVTable.onEventJSON) else {
+        check(false, "C ABI created host and client handles")
+        return
+    }
+    wire.hostHandle = host
+    wire.clientHandle = client
+    defer {
+        mds_ble_client_free(client)
+        mds_ble_host_free(host)
+    }
+
+    var codeBuf = [CChar](repeating: 0, count: 16)
+    let createRC = "Host CABI".withCString { mds_ble_host_create_room(host, $0, &codeBuf, codeBuf.count) }
+    let code = String(cString: codeBuf)
+    check(createRC == 0 && code.count == 6, "C ABI host created room code=\(code)")
+    check(wire.advertisedUUID != nil && wire.advertisedMeta != nil, "C ABI host triggered startAdvertising")
+
+    let discRC = code.withCString { mds_ble_client_start_discovery(client, $0, nil) }
+    check(discRC == 0, "C ABI client started discovery")
+    // 周期 step() 不得提前中止 .entry 期的扫描发现（Stage P1 实机发现并修复）
+    _ = mds_ble_client_step(client)
+    _ = mds_ble_client_step(client)
+    check(!wire.clientEvents.contains { $0.contains("\"event\":\"scanningStopped\"") },
+          "C ABI step() during .entry discovery does not stop active scanning")
+    if let meta = wire.advertisedMeta {
+        let onDiscRC = meta.withUnsafeBytes { raw in
+            mds_ble_client_on_discover(client, 1, raw.bindMemory(to: UInt8.self).baseAddress, meta.count)
+        }
+        check(onDiscRC == 0, "C ABI client accepted advertised RoomMeta")
+    }
+    let joinRC = code.withCString { cCode in
+        "Member CABI".withCString { cName in
+            mds_ble_client_join(client, cCode, cName, 0)
+        }
+    }
+    check(joinRC == 0, "C ABI client join initiated")
+    wire.pump()
+
+    if let statusPtr = mds_ble_client_status_json(client) {
+        let status = String(cString: statusPtr)
+        mds_ble_free_string(statusPtr)
+        check(status.contains("\"stage\":\"inRoom\"") && status.contains("\"memberID\":2"),
+              "C ABI client reached inRoom as member #2 (got \(status))")
+    } else {
+        check(false, "C ABI client_status_json returned string")
+    }
+
+    _ = mds_ble_client_set_ready(client, 1)
+    wire.pump()
+    if let hostStatusPtr = mds_ble_host_status_json(host) {
+        let hostStatus = String(cString: hostStatusPtr)
+        mds_ble_free_string(hostStatusPtr)
+        check(hostStatus.contains("\"isReady\":true") && hostStatus.contains("\"activePeers\":1"),
+              "C ABI host sees member #2 Ready (got \(hostStatus))")
+    } else {
+        check(false, "C ABI host_status_json returned string")
+    }
+
+    // 断链触发 fail-closed disableAndAbort 经 C ABI JSON 输出
+    _ = mds_ble_client_on_disconnect(client, 0)
+    check(wire.clientOutputs.contains { $0.contains("\"kind\":\"disableAndAbort\"") && $0.contains("\"reason\":\"hostLost\"") },
+          "C ABI disconnect delivers disableAndAbort(hostLost) JSON (got \(wire.clientOutputs))")
 }

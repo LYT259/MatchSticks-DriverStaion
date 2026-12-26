@@ -1,0 +1,46 @@
+[package]
+name = "mds-ble"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+license = "Apache-2.0"
+description = "Standalone Stage P1 BLE GATT transport I/O prototype for MatchSticks Driver Station (ADR-0030)"
+
+[features]
+default = ["swift-ffi"]
+# Links DSCoreBluetoothProtoFFI so the prototype CLI runs the real Swift DSCore BT-SAR + Host/Client engines.
+swift-ffi = []
+
+[dependencies]
+# All dependencies below are already present in app/src-tauri/Cargo.lock (MIT OR Apache-2.0 / MIT).
+# Zero GPL / LGPL system bluetooth or C D-Bus bindings (ADR-0030 §3).
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Pure-Rust D-Bus client/server over system bus to BlueZ (MIT / Apache-2.0, zero C bluetooth/dbus libs).
+zbus = { version = "5", default-features = false, features = ["async-io"] }
+async-io = "2"
+futures-lite = "2"
+futures-core = { version = "0.3", default-features = false }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# WinRT Windows.Devices.Bluetooth (MIT OR Apache-2.0, already in Cargo.lock).
+windows = { version = "0.62", features = [
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Radios",
+    "Foundation",
+    "Foundation_Collections",
+    "Storage_Streams",
+] }
+
+[[bin]]
+name = "mds-ble-proto"
+path = "src/bin/mds-ble-proto.rs"
+required-features = ["swift-ffi"]

@@ -42,6 +42,9 @@ app/src-tauri/gen/
 app/.tauri-dev.log
 app/.tauri-dev.pid
 
+# 蓝牙 Stage P1 独立原型 crate 构建产物（ADR-0030）
+crates/mds-ble/target/
+
 # tauri icon 生成的移动端图标用不到（三平台桌面软件）
 app/src-tauri/icons/android/
 app/src-tauri/icons/ios/

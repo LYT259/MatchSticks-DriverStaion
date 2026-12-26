@@ -543,6 +543,7 @@ runTest("matchRoomBluetoothSimSixNodeFullCycle", matchRoomBluetoothSimSixNodeFul
 runTest("matchRoomBluetoothSimUnicastIsolation", matchRoomBluetoothSimUnicastIsolationTests)
 runTest("matchRoomBluetoothSimSlowPeerIsolation", matchRoomBluetoothSimSlowPeerIsolationTests)
 runTest("matchRoomBluetoothSimFailClosedSafety", matchRoomBluetoothSimFailClosedSafetyTests)
+runTest("matchRoomBluetoothProtoFFI", matchRoomBluetoothProtoFFITests)
 // 联机练习房间 5A 联测驱动的证据分析（Tests/DSCoreRoomBenchEvidence）：切点、同步偏差与迟到量都拿已知时间戳核对，不占端口
 runRoomBenchEvidenceTests()
 // AI 专用 CLI Phase 1（ADR-0022）：纯内核安全引擎、机器人侧 NT4 客户端、受保护本机 IPC、只读 CLI 底座。
