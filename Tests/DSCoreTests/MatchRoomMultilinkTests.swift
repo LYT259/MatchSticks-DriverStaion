@@ -87,3 +87,124 @@ func matchRoomMultilinkRoutingTests() {
     check(fixture.node(2).robot.connection == .connected && fixture.node(2).robot.linkKind == .wifi,
           "room link loss does not overwrite the independent robot report")
 }
+
+
+private func multilinkState(_ host: MatchRoomMultilinkNode, kind: MatchRoomMultilinkMessageKind = .station,
+                            revision: UInt64, fingerprint: String,
+                            matchID: MatchRoomMatchID? = nil) -> MatchRoomMultilinkMessage {
+    var message = host.makeMessage(kind)
+    message.revision = revision
+    message.stateFingerprint = fingerprint
+    message.matchID = matchID
+    let assignments = (1...6).map {
+        MatchRoomMultilinkStationAssignment(memberID: multilinkID($0), station: nil)
+    }
+    message.payload = .state(MatchRoomMultilinkStatePayload(revision: revision, fingerprint: fingerprint,
+                                                             matchID: matchID, assignments: assignments,
+                                                             readyMembers: []))
+    return message
+}
+
+func matchRoomMultilinkReplicationTests() {
+    let fixture = MatchRoomMultilinkSixNodeFixture(seed: 11)
+    fixture.deliverAll()
+    let host = fixture.node(1)
+    let member = fixture.node(2)
+    let joinFreshness = member.lastFreshPeerAt[.host]
+    let duplicateBaseline = member.duplicateMessageCount
+    let old = multilinkState(host, revision: 1, fingerprint: "1:lobby")
+    let new = multilinkState(host, revision: 2, fingerprint: "2:armed",
+                             matchID: MatchRoomMatchID(rawValue: 1))
+    fixture.network.send(old, from: .host, to: member.memberID, at: 1)
+    fixture.network.send(new, from: .host, to: member.memberID, at: 1)
+
+    check(fixture.deliverFirst(where: { $0.message.key == new.key && $0.linkKind == .ethernet }, at: 1.1) != nil,
+          "the newest valid replica arrives first")
+    check(member.revision == 2 && member.stateFingerprint == "2:armed",
+          "first valid newer state is applied immediately")
+    let applications = member.stateApplicationCount
+    check(fixture.deliverFirst(where: { $0.message.key == new.key && $0.linkKind == .wifi }, at: 1.2) != nil,
+          "a duplicate arrives on another link")
+    check(member.duplicateMessageCount == duplicateBaseline + 1 && member.stateApplicationCount == applications,
+          "an exact duplicate does not execute the state twice")
+    check(fixture.deliverFirst(where: { $0.message.key == old.key && $0.linkKind == .bluetooth }, at: 1.3) != nil,
+          "the delayed old state arrives after the new state")
+    check(member.revision == 2 && member.staleMessageCount == 1,
+          "late old revision is classified stale and cannot overwrite current state")
+    check(member.lastFreshPeerAt[.host] == joinFreshness,
+          "ordinary valid state traffic does not refresh peer presence")
+
+    var foreign = multilinkState(host, revision: 3, fingerprint: "3:foreign")
+    foreign.key.roomID = MatchRoomID(rawValue: 99)
+    fixture.network.send(foreign, from: .host, to: member.memberID, at: 2)
+    _ = fixture.deliverFirst(where: { $0.message.key == foreign.key }, at: 2.1)
+    check(member.revision == 2 && member.rejectedMessageCount == 1,
+          "a foreign room frame is rejected before duplicate or revision handling")
+
+    var conflict = new
+    conflict.stateFingerprint = "2:conflict"
+    if case .state(var payload) = conflict.payload {
+        payload.fingerprint = "2:conflict"
+        conflict.payload = .state(payload)
+    }
+    fixture.network.send(conflict, from: .host, to: member.memberID, at: 3)
+    _ = fixture.deliverFirst(where: { $0.message.key == conflict.key && $0.message.stateFingerprint == "2:conflict" }, at: 3.1)
+    check(member.localAbortReason == "inconsistentState" && member.stage == .waitingReconnect,
+          "the same message key with different content fails closed")
+    check(member.stateApplicationCount == applications,
+          "conflicting content never overwrites the accepted state")
+}
+
+func matchRoomMultilinkFreshnessTests() {
+    let fixture = MatchRoomMultilinkSixNodeFixture(seed: 13)
+    fixture.deliverAll()
+    let host = fixture.node(1)
+    let member = fixture.node(2)
+    let initialFreshness = member.lastFreshPeerAt[.host]
+
+    fixture.send(.heartbeat, from: .host, to: member.memberID, at: 1)
+    _ = fixture.deliverFirst(where: { $0.message.kind == .heartbeat && $0.linkKind == .ethernet }, at: 1.0)
+    check(member.lastFreshPeerAt[.host] == initialFreshness,
+          "a first heartbeat without an echo does not refresh presence")
+
+    fixture.send(.heartbeat, from: member.memberID, to: .host, at: 1.1)
+    _ = fixture.deliverFirst(where: { $0.message.kind == .heartbeat && $0.linkKind == .wifi
+        && $0.from == member.memberID && $0.to == .host }, at: 1.1)
+    check(host.lastFreshPeerAt[member.memberID] == 1.1,
+          "a current echo refreshes the host's proof for this member")
+
+    fixture.send(.heartbeat, from: .host, to: member.memberID, at: 1.2)
+    let fresh = fixture.network.packetsSent.last { $0.message.kind == .heartbeat }!.message
+    _ = fixture.deliverFirst(where: { $0.message.key == fresh.key && $0.linkKind == .ethernet }, at: 1.2)
+    check(member.lastFreshPeerAt[.host] == 1.2,
+          "the round-trip echo refreshes the member using its own monotonic clock")
+    let freshCount = member.freshHeartbeatCount
+
+    _ = fixture.deliverFirst(where: { $0.message.key == fresh.key && $0.linkKind == .wifi }, at: 1.3)
+    check(member.lastFreshPeerAt[.host] == 1.2 && member.freshHeartbeatCount == freshCount,
+          "the same heartbeat on a second link cannot refresh presence twice")
+
+    fixture.send(.heartbeat, from: .host, to: member.memberID, at: 1.4)
+    let newer = fixture.network.packetsSent.last { $0.message.kind == .heartbeat }!.message
+    _ = fixture.deliverFirst(where: { $0.message.key == newer.key }, at: 1.4)
+    _ = fixture.deliverFirst(where: { $0.message.key == fresh.key && $0.linkKind == .bluetooth }, at: 1.5)
+    check(member.lastFreshPeerAt[.host] == 1.4,
+          "a lower delayed heartbeat cannot refresh after a newer sequence")
+
+    fixture.send(.heartbeat, from: .host, to: member.memberID, at: 4.0)
+    let expired = fixture.network.packetsSent.last { $0.message.kind == .heartbeat }!.message
+    _ = fixture.deliverFirst(where: { $0.message.key == expired.key }, at: 4.0)
+    check(member.lastFreshPeerAt[.host] == 1.4,
+          "a new sequence carrying an expired echo is still not fresh")
+
+    var wrongAttachment = fresh
+    wrongAttachment.key.attachmentID = 99
+    if case .heartbeat(var heartbeat) = wrongAttachment.payload {
+        heartbeat.attachmentID = 99
+        wrongAttachment.payload = .heartbeat(heartbeat)
+    }
+    fixture.network.send(wrongAttachment, from: .host, to: member.memberID, at: 4.1)
+    _ = fixture.deliverFirst(where: { $0.message.key == wrongAttachment.key }, at: 4.1)
+    check(member.lastFreshPeerAt[.host] == 1.4,
+          "an old or foreign attachment cannot refresh presence")
+}

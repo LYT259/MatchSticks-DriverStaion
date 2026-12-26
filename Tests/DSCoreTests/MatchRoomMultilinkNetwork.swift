@@ -57,6 +57,21 @@ final class MatchRoomMultilinkNetwork {
     func register(_ node: MatchRoomMultilinkNode,
                   links: Set<MatchRoomMultilinkLinkKind> = []) {
         nodes[node.memberID] = node
+        if let host = nodes[.host] {
+            if node.isHost {
+                for existing in nodes.values where !existing.isHost {
+                    existing.membershipByPeer[.host] = node.membershipID
+                    existing.attachmentByPeer[.host] = node.attachmentID
+                    node.membershipByPeer[existing.memberID] = existing.membershipID
+                    node.attachmentByPeer[existing.memberID] = existing.attachmentID
+                }
+            } else {
+                host.membershipByPeer[node.memberID] = node.membershipID
+                host.attachmentByPeer[node.memberID] = node.attachmentID
+                node.membershipByPeer[.host] = host.membershipID
+                node.attachmentByPeer[.host] = host.attachmentID
+            }
+        }
         if !node.isHost {
             activeLinks[node.memberID] = links
             for kind in links { updateLink(member: node.memberID, kind: kind, available: true) }
@@ -67,7 +82,7 @@ final class MatchRoomMultilinkNetwork {
     func send(_ kind: MatchRoomMultilinkMessageKind, from: MatchRoomMemberID,
               to: MatchRoomMemberID, at now: TimeInterval) -> MatchRoomMultilinkMessage? {
         guard let sender = nodes[from], nodes[to] != nil else { return nil }
-        let message = sender.makeMessage(kind)
+        let message = sender.makeMessage(kind, peer: to, at: now)
         send(message, from: from, to: to, at: now)
         return message
     }
@@ -126,6 +141,19 @@ final class MatchRoomMultilinkNetwork {
         }
     }
 
+    @discardableResult
+    func deliverFirst(where predicate: (MatchRoomMultilinkPacket) -> Bool,
+                      at now: TimeInterval) -> MatchRoomMultilinkPacket? {
+        let candidates = queue.indices.filter { predicate(queue[$0]) }
+        guard let index = candidates.min(by: { queue[$0].deliverAt == queue[$1].deliverAt
+            ? queue[$0].id < queue[$1].id : queue[$0].deliverAt < queue[$1].deliverAt }) else { return nil }
+        let packet = queue.remove(at: index)
+        self.now = max(self.now, now)
+        guard availableLinks(between: packet.from, and: packet.to).contains(packet.linkKind) else { return packet }
+        nodes[packet.to]?.receive(packet.message, from: packet.from, on: packet.linkKind, at: now)
+        return packet
+    }
+
     func deliverAll(order: MatchRoomMultilinkDeliveryOrder = .scheduled) {
         let reverseDeliveryTime = max(now, queue.map(\.deliverAt).max() ?? now)
         var delivered = 0
@@ -144,7 +172,7 @@ final class MatchRoomMultilinkNetwork {
             let receivedAt = order == .reverse ? reverseDeliveryTime : max(now, packet.deliverAt)
             now = receivedAt
             guard availableLinks(between: packet.from, and: packet.to).contains(packet.linkKind) else { continue }
-            nodes[packet.to]?.notePacket(packet.message, on: packet.linkKind, at: receivedAt)
+            nodes[packet.to]?.receive(packet.message, from: packet.from, on: packet.linkKind, at: receivedAt)
             delivered += 1
         }
     }
@@ -220,6 +248,11 @@ final class MatchRoomMultilinkSixNodeFixture {
 
     func deliverAll(order: MatchRoomMultilinkDeliveryOrder = .scheduled) {
         network.deliverAll(order: order)
+    }
+
+    func deliverFirst(where predicate: (MatchRoomMultilinkPacket) -> Bool,
+                      at now: TimeInterval) -> MatchRoomMultilinkPacket? {
+        network.deliverFirst(where: predicate, at: now)
     }
 }
 

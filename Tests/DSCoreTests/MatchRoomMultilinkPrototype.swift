@@ -170,8 +170,22 @@ final class MatchRoomMultilinkNode {
     var presenceByPeer: [MatchRoomMemberID: MatchRoomMultilinkPresence] = [:]
     var lastFreshPeerAt: [MatchRoomMemberID: TimeInterval] = [:]
     var lastPacketAt: [MatchRoomMultilinkLinkKind: TimeInterval] = [:]
+    var membershipByPeer: [MatchRoomMemberID: String] = [:]
+    var attachmentByPeer: [MatchRoomMemberID: UInt64] = [:]
+    private(set) var acceptedMessageCount = 0
+    private(set) var duplicateMessageCount = 0
+    private(set) var staleMessageCount = 0
+    private(set) var rejectedMessageCount = 0
+    private(set) var stateApplicationCount = 0
+    private(set) var freshHeartbeatCount = 0
 
     private var nextMessageValue: UInt64 = 1
+    private var nextHeartbeatValue: UInt64 = 1
+    private var issuedHeartbeats: [UInt64: TimeInterval] = [:]
+    private var heartbeatHighWaterByPeer: [MatchRoomMemberID: (attachment: UInt64, sequence: UInt64)] = [:]
+    private var latestHeartbeatByPeer: [MatchRoomMemberID: MatchRoomMultilinkHeartbeat] = [:]
+    private var seenMessages: [MatchRoomMultilinkMessageKey: MatchRoomMultilinkMessage] = [:]
+    private var seenMessageOrder: [MatchRoomMultilinkMessageKey] = []
     private(set) var attachmentID: UInt64 = 1
 
     init(roomID: MatchRoomID, memberID: MatchRoomMemberID, membershipID: String,
@@ -188,34 +202,142 @@ final class MatchRoomMultilinkNode {
 
     var isHost: Bool { memberID == .host }
 
-    func makeMessage(_ kind: MatchRoomMultilinkMessageKind) -> MatchRoomMultilinkMessage {
+    func makeMessage(_ kind: MatchRoomMultilinkMessageKind, peer: MatchRoomMemberID? = nil,
+                     at now: TimeInterval? = nil) -> MatchRoomMultilinkMessage {
         let key = MatchRoomMultilinkMessageKey(roomID: roomID, senderID: memberID,
                                                membershipID: membershipID, attachmentID: attachmentID,
                                                messageID: nextMessageValue)
         nextMessageValue &+= 1
-        return MatchRoomMultilinkMessage(key: key, kind: kind, revision: revision,
-                                         stateFingerprint: stateFingerprint, matchID: participatingMatchID)
+        var message = MatchRoomMultilinkMessage(key: key, kind: kind, revision: revision,
+                                                stateFingerprint: stateFingerprint, matchID: participatingMatchID)
+        if kind == .heartbeat, let peer, let now {
+            let sequence = nextHeartbeatValue
+            nextHeartbeatValue &+= 1
+            issuedHeartbeats[sequence] = now
+            issuedHeartbeats = issuedHeartbeats.filter { now - $0.value <= timings.peerTimeout }
+            let latest = latestHeartbeatByPeer[peer]
+            let heartbeat = MatchRoomMultilinkHeartbeat(attachmentID: attachmentID, sequence: sequence,
+                                                        echoAttachmentID: latest?.attachmentID,
+                                                        echoSequence: latest?.sequence,
+                                                        revision: revision, stateFingerprint: stateFingerprint)
+            message.payload = .heartbeat(heartbeat)
+        }
+        return message
     }
 
     func receiveOnJoin(_ message: MatchRoomMultilinkMessage, at now: TimeInterval) -> Bool {
         guard stage == .joining, message.kind == .joinAccept, message.key.roomID == roomID,
               message.key.senderID == .host else { return false }
         stage = .inRoom
+        membershipByPeer[.host] = message.key.membershipID
+        attachmentByPeer[.host] = message.key.attachmentID
         lastFreshPeerAt[.host] = now
         presenceByPeer[.host] = .online
+        remember(message)
+        acceptedMessageCount += 1
         return true
     }
 
-    func notePacket(_ message: MatchRoomMultilinkMessage, on link: MatchRoomMultilinkLinkKind, at now: TimeInterval) {
+    func receive(_ message: MatchRoomMultilinkMessage, from sender: MatchRoomMemberID,
+                 on link: MatchRoomMultilinkLinkKind, at now: TimeInterval) {
         lastPacketAt[link] = now
+        guard message.key.senderID == sender else { reject(message); return }
         if stage == .joining {
-            _ = receiveOnJoin(message, at: now)
+            if !receiveOnJoin(message, at: now) { reject(message) }
+            return
         }
+        guard stage == .inRoom, validSource(message, from: sender) else { reject(message); return }
+        if message.kind == .heartbeat {
+            receiveHeartbeat(message, from: sender, at: now)
+            return
+        }
+        receiveOrdinary(message, at: now)
+    }
+
+    private func validSource(_ message: MatchRoomMultilinkMessage, from sender: MatchRoomMemberID) -> Bool {
+        guard message.key.roomID == roomID, message.key.membershipID == membershipByPeer[sender],
+              message.key.attachmentID == attachmentByPeer[sender] else { return false }
+        return isHost || sender == .host
+    }
+
+    private func receiveHeartbeat(_ message: MatchRoomMultilinkMessage,
+                                  from sender: MatchRoomMemberID, at now: TimeInterval) {
+        guard case .heartbeat(let heartbeat) = message.payload,
+              heartbeat.attachmentID == message.key.attachmentID,
+              heartbeat.revision == message.revision,
+              heartbeat.stateFingerprint == message.stateFingerprint else { reject(message); return }
+        if let highWater = heartbeatHighWaterByPeer[sender],
+           highWater.attachment == heartbeat.attachmentID, heartbeat.sequence <= highWater.sequence {
+            if heartbeat.sequence == highWater.sequence { duplicateMessageCount += 1 } else { staleMessageCount += 1 }
+            return
+        }
+        heartbeatHighWaterByPeer[sender] = (heartbeat.attachmentID, heartbeat.sequence)
+        latestHeartbeatByPeer[sender] = heartbeat
+        guard heartbeat.echoAttachmentID == attachmentID, let echoSequence = heartbeat.echoSequence,
+              let issuedAt = issuedHeartbeats[echoSequence], now >= issuedAt,
+              now - issuedAt <= timings.proofLifetime else { return }
+        lastFreshPeerAt[sender] = now
+        presenceByPeer[sender] = .online
+        freshHeartbeatCount += 1
+        if participatingMatchID != nil,
+           heartbeat.revision != revision || heartbeat.stateFingerprint != stateFingerprint {
+            enterReconnect("inconsistentState")
+        }
+    }
+
+    private func receiveOrdinary(_ message: MatchRoomMultilinkMessage, at now: TimeInterval) {
+        if let previous = seenMessages[message.key] {
+            if previous == message { duplicateMessageCount += 1 } else { enterReconnect("inconsistentState") }
+            return
+        }
+        remember(message)
+        if case .state(let state) = message.payload {
+            guard state.revision == message.revision, state.fingerprint == message.stateFingerprint else {
+                enterReconnect("inconsistentState")
+                return
+            }
+            if message.revision < revision { staleMessageCount += 1; return }
+            if message.revision == revision && stateApplicationCount > 0
+                && message.stateFingerprint != stateFingerprint {
+                enterReconnect("inconsistentState")
+                return
+            }
+            if message.revision > revision || stateApplicationCount == 0 {
+                revision = message.revision
+                stateFingerprint = message.stateFingerprint
+                participatingMatchID = message.matchID
+                if let assignment = state.assignments.first(where: { $0.memberID == memberID }) {
+                    station = assignment.station
+                }
+                isReady = state.readyMembers.contains(memberID)
+                stateApplicationCount += 1
+            }
+        }
+        acceptedMessageCount += 1
+        _ = now
+    }
+
+    private func remember(_ message: MatchRoomMultilinkMessage) {
+        seenMessages[message.key] = message
+        seenMessageOrder.append(message.key)
+        if seenMessageOrder.count > 128, let oldest = seenMessageOrder.first {
+            seenMessageOrder.removeFirst()
+            seenMessages.removeValue(forKey: oldest)
+        }
+    }
+
+    private func reject(_ message: MatchRoomMultilinkMessage) {
+        rejectedMessageCount += 1
+        _ = message
     }
 
     func beginAttachment() {
         attachmentID &+= 1
         nextMessageValue = 1
+        nextHeartbeatValue = 1
+        issuedHeartbeats.removeAll()
+        heartbeatHighWaterByPeer.removeAll()
+        latestHeartbeatByPeer.removeAll()
     }
 
     func loseSafety(_ reason: String) {
