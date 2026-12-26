@@ -86,6 +86,14 @@ func matchRoomMultilinkRoutingTests() {
     fixture.setLink(.bluetooth, for: multilinkID(2), available: false)
     check(fixture.node(2).robot.connection == .connected && fixture.node(2).robot.linkKind == .wifi,
           "room link loss does not overwrite the independent robot report")
+
+    let replayA = MatchRoomMultilinkSixNodeFixture(seed: 0xBEEF)
+    let replayB = MatchRoomMultilinkSixNodeFixture(seed: 0xBEEF)
+    check(replayA.network.queuedPackets == replayB.network.queuedPackets,
+          "the same seed reproduces every initial packet, identity, link and delivery deadline")
+    let different = MatchRoomMultilinkSixNodeFixture(seed: 0xF00D)
+    check(replayA.network.queuedPackets != different.network.queuedPackets,
+          "the injected seed actually controls the simulated schedule")
 }
 
 
@@ -234,6 +242,14 @@ func matchRoomMultilinkEmergencyTests() {
                   "members cannot latch each other before the host receives and relays the incident")
         }
 
+        if originIndex != 1 {
+            _ = fixture.deliverFirst(where: {
+                $0.message.kind == .emergency && $0.from == origin.memberID
+                    && $0.to == .host && $0.linkKind == .bluetooth
+            }, at: 5.2)
+            check(fixture.node(1).emergencyLatched && fixture.node(1).emergencyApplyCount == 1,
+                  "origin \(originIndex) uses its first valid bluetooth copy without waiting for ethernet or wifi")
+        }
         fixture.deliverAll()
         check(fixture.nodes.allSatisfy { $0.emergencyLatched && $0.emergencyApplyCount == 1 },
               "origin \(originIndex) reaches all six nodes with exactly one local application each")
@@ -287,4 +303,170 @@ func matchRoomMultilinkEmergencyTests() {
     check(!MatchRoomMultilinkMessageKind.allCases.contains {
         ["remoteReset", "clearEmergency", "forceEnable", "setEnabled"].contains($0.rawValue)
     }, "the protocol vocabulary contains no remote reset, clear or force-enable operation")
+}
+
+
+func matchRoomMultilinkFailureTests() {
+    let single = MatchRoomMultilinkSixNodeFixture(seed: 301)
+    single.prepareMatch()
+    single.startMatch(at: 1)
+    single.deliverAll()
+    single.exchangeHeartbeat(for: multilinkID(2), at: 2)
+    single.setLink(.ethernet, for: multilinkID(2), available: false)
+    single.advancePhase("transition", at: 2.5)
+    single.deliverAll()
+    single.exchangeHeartbeat(for: multilinkID(2), at: 3)
+    check(single.node(2).participatingMatchID?.rawValue == 1 && single.node(2).localAbortReason == nil,
+          "single-link exit preserves the match while remaining links prove fresh consistent state")
+    check(single.node(2).currentPhase == "transition" && single.availableLinks(for: multilinkID(2)) == [.wifi, .bluetooth],
+          "phase updates continue over wifi and bluetooth after ethernet disappears")
+
+    single.setLink(.wifi, for: multilinkID(3), available: false)
+    single.setLink(.ethernet, for: multilinkID(3), available: false)
+    single.setLink(.bluetooth, for: multilinkID(3), available: false)
+    check(single.node(3).localAbortReason == "allLinksLost" && single.node(3).stage == .waitingReconnect,
+          "losing the last room link immediately disables and aborts the affected member")
+    check(!single.node(3).isReady && single.node(3).participatingMatchID == nil,
+          "all-link loss clears Ready and local participation")
+    check(single.node(1).presenceByPeer[multilinkID(3)] == .offline,
+          "host marks the fully disconnected member offline")
+    check(single.node(2).participatingMatchID?.rawValue == 1 && single.node(2).localAbortReason == nil,
+          "one member's total loss does not magically interrupt a healthy peer")
+
+    let silent = MatchRoomMultilinkSixNodeFixture(seed: 302)
+    silent.deliverAll()
+    let silentMember = silent.node(4)
+    silent.send(.heartbeat, from: .host, to: silentMember.memberID, at: 1)
+    let replay = silent.network.packetsSent.last { $0.message.kind == .heartbeat }!.message
+    silent.poll(at: 6)
+    check(silentMember.localAbortReason == "heartbeatExpired" && silentMember.stage == .waitingReconnect,
+          "a silent room with no fresh proof disables and aborts at the injected deadline")
+    let expiredFreshness = silentMember.lastFreshPeerAt[.host]
+    silent.network.send(replay, from: .host, to: silentMember.memberID, at: 6)
+    silent.deliverAll()
+    check(silentMember.lastFreshPeerAt[.host] == expiredFreshness && silentMember.stage == .waitingReconnect,
+          "a heartbeat replay after expiry cannot revive presence or the aborted match")
+
+    let inconsistent = MatchRoomMultilinkSixNodeFixture(seed: 306)
+    inconsistent.prepareMatch()
+    inconsistent.startMatch(at: 1)
+    inconsistent.deliverAll()
+    inconsistent.exchangeHeartbeat(for: multilinkID(2), at: 2)
+    inconsistent.advancePhase("transition", at: 2.5)
+    inconsistent.send(.heartbeat, from: .host, to: multilinkID(2), at: 2.6)
+    _ = inconsistent.deliverFirst(where: {
+        $0.message.kind == .heartbeat && $0.to == multilinkID(2) && $0.linkKind == .ethernet
+    }, at: 2.6)
+    check(inconsistent.node(2).localAbortReason == "inconsistentState"
+          && inconsistent.node(2).stage == .waitingReconnect,
+          "a fresh heartbeat confirming a different active-match state fails closed despite available links")
+
+    let rejoined = MatchRoomMultilinkSixNodeFixture(seed: 303)
+    rejoined.prepareMatch()
+    rejoined.startMatch(at: 1)
+    rejoined.deliverAll()
+    let oldStart = rejoined.network.packetsSent.last {
+        $0.message.kind == .matchStart && $0.to == multilinkID(2)
+    }!.message
+    let oldAttachment = rejoined.node(2).attachmentID
+    for link in MatchRoomMultilinkLinkKind.allCases {
+        rejoined.setLink(link, for: multilinkID(2), available: false)
+    }
+    check(rejoined.reconnect(multilinkID(2), links: [.wifi, .bluetooth], at: 10),
+          "a member can explicitly reconnect over the remaining links")
+    rejoined.deliverAll()
+    check(rejoined.node(2).stage == .inRoom && rejoined.node(2).attachmentID != oldAttachment,
+          "reconnect creates a fresh attachment")
+    check(!rejoined.node(2).isReady && rejoined.node(2).participatingMatchID == nil,
+          "reconnect clears Ready and never resumes the running match")
+    check(rejoined.node(2).station == .red2,
+          "reconnect retains the authoritative station")
+    rejoined.network.send(oldStart, from: .host, to: multilinkID(2), at: 11)
+    rejoined.deliverAll()
+    check(rejoined.node(2).participatingMatchID == nil && !rejoined.node(2).isReady,
+          "a delayed old match-start frame cannot rejoin the match after reconnect")
+
+    let partition = MatchRoomMultilinkSixNodeFixture(seed: 304)
+    partition.deliverAll()
+    for link in MatchRoomMultilinkLinkKind.allCases {
+        partition.setLink(link, for: multilinkID(6), available: false)
+    }
+    partition.triggerEmergency(from: multilinkID(6), at: 5)
+    partition.deliverAll()
+    check(partition.node(6).emergencyLatched,
+          "a fully partitioned origin still guarantees its own local latch")
+    check(partition.nodes.filter { $0.memberID != multilinkID(6) }.allSatisfy { !$0.emergencyLatched },
+          "total partition makes no false claim that remote nodes received the incident")
+    check(partition.reconnect(multilinkID(6), links: [.bluetooth], at: 6),
+          "the partitioned member reconnects over bluetooth alone")
+    partition.deliverAll()
+    check(partition.nodes.allSatisfy { $0.emergencyLatched },
+          "stored emergency history propagates only after connectivity returns")
+
+    let crashed = MatchRoomMultilinkSixNodeFixture(seed: 305)
+    crashed.prepareMatch()
+    crashed.startMatch(at: 1)
+    crashed.deliverAll()
+    crashed.network.packetsSent.removeAll()
+    crashed.crashHost(at: 8)
+    crashed.deliverAll()
+    check(crashed.nodes.dropFirst().allSatisfy {
+        $0.localAbortReason == "allLinksLost" && $0.stage == .waitingReconnect && !$0.emergencyLatched
+    }, "host crash without a close frame still fails every member closed without inventing an emergency")
+    check(crashed.network.packetsSent.isEmpty, "a crashed host emits no close, abort or other frame")
+    check(!crashed.reconnect(multilinkID(2), links: [.wifi], at: 9),
+          "members do not migrate authority or reconnect to a dead host")
+}
+
+func matchRoomMultilinkSessionTests() {
+    let fixture = MatchRoomMultilinkSixNodeFixture(seed: 401)
+    fixture.deliverAll()
+    let member = fixture.node(2)
+    check(!fixture.requestReady(member.memberID, ready: true, at: 1),
+          "an unassigned member cannot become Ready")
+    check(fixture.assign(member.memberID, to: .red2, at: 1.1), "host can explicitly assign an unassigned member")
+    fixture.deliverAll()
+    check(member.station == .red2 && !member.isReady, "station assignment alone does not set Ready")
+    check(!fixture.requestReady(member.memberID, ready: true, at: 1.2),
+          "unknown robot connection cannot satisfy the local Ready gate")
+    fixture.setRobotReport(for: member.memberID, connection: .connected, linkKind: .unknown)
+    check(fixture.requestReady(member.memberID, ready: true, at: 1.3),
+          "direct robot evidence and an assigned station allow a Ready request")
+    check(!member.isReady, "member Ready remains unconfirmed before the host snapshot")
+    fixture.deliverAll()
+    check(member.isReady, "host-authoritative state confirms Ready")
+    check(fixture.assign(member.memberID, to: .blue1, at: 1.4), "host can move a member in the lobby")
+    fixture.deliverAll()
+    check(member.station == .blue1 && !member.isReady,
+          "changing station revokes prior Ready consent")
+    check(!fixture.startMatch(at: 2), "an unassigned and unready host cannot start a match")
+
+    fixture.prepareMatch()
+    check(fixture.startMatch(at: 3), "assigned Ready host and members can start a synchronized match")
+    fixture.deliverAll()
+    check(fixture.nodes.allSatisfy { $0.participatingMatchID?.rawValue == 1 && !$0.isReady },
+          "start freezes participants and consumes Ready consent")
+
+    fixture.returnDisable(member.memberID, at: 4)
+    fixture.deliverAll()
+    check(member.localAbortReason == "localDisable" && !member.emergencyLatched,
+          "Return aborts only the local match without latching emergency")
+    check(member.stage == .inRoom && fixture.node(3).participatingMatchID?.rawValue == 1,
+          "Return keeps the member in the room and does not abort another car")
+
+    fixture.abortMatch(at: 5)
+    fixture.deliverAll()
+    check(fixture.nodes.allSatisfy { $0.localAbortReason == "abortedByHost" && !$0.emergencyLatched },
+          "host abort ends the room match without manufacturing an emergency latch")
+
+    let stopped = MatchRoomMultilinkSixNodeFixture(seed: 402)
+    stopped.prepareMatch()
+    stopped.startMatch(at: 1)
+    stopped.deliverAll()
+    stopped.triggerEmergency(from: .host, at: 2)
+    stopped.deliverAll()
+    check(stopped.nodes.allSatisfy { $0.localAbortReason == "roomEmergency" && $0.emergencyLatched },
+          "emergency remains semantically distinct from Return and host abort")
+    check(!stopped.requestReady(multilinkID(2), ready: true, at: 3),
+          "an emergency-latched member cannot become Ready")
 }

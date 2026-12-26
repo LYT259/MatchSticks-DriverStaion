@@ -123,6 +123,8 @@ struct MatchRoomMultilinkStatePayload: Hashable, Sendable {
     var matchID: MatchRoomMatchID?
     var assignments: [MatchRoomMultilinkStationAssignment]
     var readyMembers: [MatchRoomMemberID]
+    var participants: [MatchRoomMemberID] = []
+    var phase: String? = nil
 }
 
 enum MatchRoomMultilinkPayload: Hashable, Sendable {
@@ -130,6 +132,7 @@ enum MatchRoomMultilinkPayload: Hashable, Sendable {
     case heartbeat(MatchRoomMultilinkHeartbeat)
     case incident(MatchRoomMultilinkIncident)
     case state(MatchRoomMultilinkStatePayload)
+    case readyRequest(Bool)
 }
 
 struct MatchRoomMultilinkMessageKey: Hashable, Sendable {
@@ -162,6 +165,8 @@ final class MatchRoomMultilinkNode {
     var revision: UInt64 = 0
     var stateFingerprint = "0:lobby"
     var participatingMatchID: MatchRoomMatchID?
+    var currentPhase: String?
+    var currentParticipants: Set<MatchRoomMemberID> = []
     var localAbortReason: String?
     var emergencyLatched = false
     var emergencyApplyCount = 0
@@ -346,7 +351,10 @@ final class MatchRoomMultilinkNode {
             if message.revision > revision || stateApplicationCount == 0 {
                 revision = message.revision
                 stateFingerprint = message.stateFingerprint
-                participatingMatchID = message.matchID
+                participatingMatchID = localAbortReason == nil && state.participants.contains(memberID)
+                    ? message.matchID : nil
+                currentParticipants = Set(state.participants)
+                currentPhase = state.phase
                 if let assignment = state.assignments.first(where: { $0.memberID == memberID }) {
                     station = assignment.station
                 }
@@ -354,6 +362,10 @@ final class MatchRoomMultilinkNode {
                 stateApplicationCount += 1
             }
         }
+        if message.kind == .matchStart, participatingMatchID == message.matchID {
+            currentPhase = "auto"
+        }
+        if message.kind == .abort { loseSafety("abortedByHost") }
         acceptedMessageCount += 1
         _ = now
     }
@@ -370,6 +382,13 @@ final class MatchRoomMultilinkNode {
     private func reject(_ message: MatchRoomMultilinkMessage) {
         rejectedMessageCount += 1
         _ = message
+    }
+
+    func prepareRejoin() {
+        beginAttachment()
+        stage = .joining
+        isReady = false
+        participatingMatchID = nil
     }
 
     func beginAttachment() {
