@@ -116,9 +116,12 @@ struct GitHubStarButtonTests {
             "UpdateBadge(flow: updates.flow)",
             "GitHubStarButton()"
         ], in: chromeSource), "the star button sits in the window chrome controls beside the window-flow mini entry and the update badge")
-        check(appSource.contains(".background(WindowChromeAccessory {") &&
-              appSource.contains("WindowChromeControls(windowFlow: windowFlow, updates: updates)"),
-              "the window chrome controls are mounted as the title bar's right-end accessory")
+        check(sourceOrder([
+            "Text(selection.title)",
+            "WindowChromeControls(windowFlow: windowFlow, updates: updates)",
+            ".padding(.horizontal, 24).padding(.top, 20)"
+        ], in: appSource),
+              "the window chrome controls are mounted inset in the main header row with unified top and trailing margins")
         check(chromeSource.contains("UpdateBadge(flow: updates.flow) { updates.requestRestartAndRelaunch() }") &&
               !appSource.contains("UpdateBadge(flow:"),
               "the update badge tap action is unchanged and lives with the window chrome controls")

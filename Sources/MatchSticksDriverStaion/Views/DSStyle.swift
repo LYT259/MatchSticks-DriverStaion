@@ -83,6 +83,7 @@ enum DSTheme {
 struct DSPanel<Content: View>: View {
     let title: String
     var subtitle: String? = nil
+    var fillHeight: Bool = false
     @ViewBuilder let content: Content
     /// 标题行右端的操作（如比赛时间线的「应用官方时序」）。为 nil 时标题行布局与原来完全一致。
     var trailing: AnyView? = nil
@@ -103,7 +104,7 @@ struct DSPanel<Content: View>: View {
             content
         }
         .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil, alignment: .topLeading)
         .background(DSTheme.surface, in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DSTheme.line))
     }

@@ -10,10 +10,11 @@ struct OperationView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                // 上排两栏：左驾驶 / 右练习赛。比赛时间线不进栏，整幅横条单独占一行（见下方时间线面板）。
+                // 上排两栏：左驾驶（模式 + 联盟站位）/ 右练习赛 + 机器人维护；两栏底边齐平，
+                // 比赛时间线不进栏，整幅横条单独占一行（见下方时间线面板）。
                 HStack(alignment: .top, spacing: 18) {
                     VStack(alignment: .leading, spacing: 18) {
-                        DSPanel(title: tr("驾驶模式")) {
+                        DSPanel(title: tr("驾驶模式"), fillHeight: true) {
                             VStack(spacing: 8) {
                                 modeRow(.teleoperated, title: tr("遥控"), detail: tr("用手柄直接控制机器人"), symbol: "gamecontroller")
                                 modeRow(.autonomous, title: tr("自动"), detail: tr("运行机器人预设的自动程序"), symbol: "point.topleft.down.to.point.bottomright.curvepath")
@@ -37,11 +38,10 @@ struct OperationView: View {
                                 }
                             }
                         }
-                        maintenancePanel
                     }
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     VStack(alignment: .leading, spacing: 18) {
-                        DSPanel(title: tr("练习赛")) {
+                        DSPanel(title: tr("练习赛"), fillHeight: true) {
                             VStack(alignment: .leading, spacing: 14) {
                                 PracticeDurationCards(model: model)
                                 // 说明与开始按钮的禁用态同源；运行中 / 练习中不挂横幅。
@@ -80,9 +80,11 @@ struct OperationView: View {
                         if model.practiceSeasonYear == 2022 {
                             timeoutPanel
                         }
+                        maintenancePanel
                     }
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 matchTimelinePanel
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -129,16 +131,30 @@ struct OperationView: View {
 
     private var maintenancePanel: some View {
         DSPanel(title: tr("机器人维护"), subtitle: tr("重启会中断控制。请先确认机器人已失能。")) {
-            HStack(spacing: 12) {
-                Button(tr("重启机器人程序"), systemImage: "arrow.clockwise") { confirmRestart = true }
-                    .buttonStyle(DSActionStyle())
-                    .disabled(!model.commConnected || model.enabled || model.practiceActive || model.aiControlLocked)
-                Button(tr("重启控制器"), systemImage: "power") { confirmReboot = true }
-                    .buttonStyle(DSActionStyle())
-                    .disabled(!model.commConnected || model.enabled || model.practiceActive || model.aiControlLocked)
-                Spacer(minLength: 0)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    restartRobotCodeButton
+                    rebootControllerButton
+                    Spacer(minLength: 0)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    restartRobotCodeButton
+                    rebootControllerButton
+                }
             }
         }
+    }
+
+    private var restartRobotCodeButton: some View {
+        Button(tr("重启机器人程序"), systemImage: "arrow.clockwise") { confirmRestart = true }
+            .buttonStyle(DSActionStyle())
+            .disabled(!model.commConnected || model.enabled || model.practiceActive || model.aiControlLocked)
+    }
+
+    private var rebootControllerButton: some View {
+        Button(tr("重启控制器"), systemImage: "power") { confirmReboot = true }
+            .buttonStyle(DSActionStyle())
+            .disabled(!model.commConnected || model.enabled || model.practiceActive || model.aiControlLocked)
     }
 
     private var blueAllianceGroup: some View {
