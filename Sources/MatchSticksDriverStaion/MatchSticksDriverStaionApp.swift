@@ -128,9 +128,12 @@ struct RootView: View {
             Divider()
                 .ignoresSafeArea(.container, edges: .vertical)
             VStack(spacing: 0) {
-                HStack(alignment: .center) {
+                HStack(alignment: .center, spacing: 12) {
                     Text(selection.title).font(.system(size: 22, weight: .semibold))
-                    Spacer()
+                    Spacer(minLength: 12)
+                    if ProcessInfo.processInfo.environment["MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY"] != "1" {
+                        WindowChromeControls(windowFlow: windowFlow, updates: updates)
+                    }
                 }
                 .padding(.horizontal, 24).padding(.top, 20).padding(.bottom, 16)
                 DSStatusBar(model: model,
@@ -155,11 +158,6 @@ struct RootView: View {
                 .frame(width: 1, height: 1)
                 .allowsHitTesting(false)
         }
-        // 迷你驾驶台入口 / 更新角标 / Star 固定在窗口标题栏右端（见 WindowChromeAccessory）。
-        // 不用 .toolbar：其 placement 在当前 macOS 的非全屏窗口里会排到左侧、压住侧栏分隔线。
-        .background(WindowChromeAccessory {
-            WindowChromeControls(windowFlow: windowFlow, updates: updates)
-        })
         .onAppear {
             bindWindowFlow()
             presentPermissionsRequest()
@@ -194,12 +192,14 @@ struct RootView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         DriverStationBrandView(model: model)
                             .reportSidebarFrame(.brand)
-                            .padding(.horizontal, 22).padding(.top, 28).padding(.bottom, 20)
-                        navGroup(tr("操作"), pages: [.operation, .room, .ai, .setup, .usb])
+                            .padding(.horizontal, 22).padding(.top, 28).padding(.bottom, 14)
+                        navGroup(tr("操作"), pages: [.operation, .setup, .usb])
                         navGroup(tr("监测"), pages: [.mac, .robot, .camera, .messages])
-                            .padding(.top, 14)
-                        Spacer(minLength: 12)
-                        VStack(alignment: .leading, spacing: 3) {
+                            .padding(.top, 10)
+                        navGroup(tr("扩展"), pages: [.room, .ai])
+                            .padding(.top, 10)
+                        Spacer(minLength: 10)
+                        VStack(alignment: .leading, spacing: 2) {
                             navRow(.settings)
                             navRow(.permissions)
                         }
@@ -241,9 +241,9 @@ struct RootView: View {
     }
 
     private func navGroup(_ title: String, pages: [Page]) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(DSTheme.textSecondary)
-                .padding(.leading, 12).padding(.bottom, 5)
+                .padding(.leading, 12).padding(.bottom, 3)
             ForEach(pages, id: \.self) { navRow($0) }
         }
     }
@@ -274,7 +274,7 @@ struct RootView: View {
                     }
                 }
             }
-            .padding(.horizontal, 12).padding(.vertical, 8)
+            .padding(.horizontal, 12).padding(.vertical, 7)
             .foregroundStyle(selection == page ? DSTheme.accentText : DSTheme.textPrimary)
             .background(selection == page ? DSTheme.accentDim : .clear,
                         in: RoundedRectangle(cornerRadius: 7))

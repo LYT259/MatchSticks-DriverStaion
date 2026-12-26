@@ -122,6 +122,20 @@ func driverStationBrandTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
           restored.appIconCenter.artwork === dark && restoredDockImage === dark,
           "the first brand render pushes monochrome dark artwork exactly once and applies the same NSImage")
 
+    check(rootSource.contains("navGroup(tr(\"操作\"), pages: [.operation, .setup, .usb])") &&
+          rootSource.contains("navGroup(tr(\"监测\"), pages: [.mac, .robot, .camera, .messages])") &&
+          rootSource.contains("navGroup(tr(\"扩展\"), pages: [.room, .ai])"),
+          "the sidebar separates Multiplayer Practice and AI Control into an independent Extensions group")
+    let operationSource = (try? String(contentsOf: repositoryRoot.appendingPathComponent(
+        "Sources/MatchSticksDriverStaion/Views/OperationView.swift"), encoding: .utf8)) ?? ""
+    if let practiceRange = operationSource.range(of: "DSPanel(title: tr(\"练习赛\"), fillHeight: true)"),
+       let maintenanceRange = operationSource.range(of: "maintenancePanel", range: practiceRange.upperBound..<operationSource.endIndex),
+       let timelineRange = operationSource.range(of: "matchTimelinePanel", range: maintenanceRange.upperBound..<operationSource.endIndex) {
+        check(practiceRange.upperBound < maintenanceRange.lowerBound && maintenanceRange.upperBound < timelineRange.lowerBound,
+              "OperationView places Robot Maintenance in the right column below Practice Match and above Match Timeline")
+    } else {
+        check(false, "OperationView places Robot Maintenance in the right column below Practice Match and above Match Timeline")
+    }
     sidebarLayoutAndClippingTests(check)
 }
 
@@ -306,8 +320,9 @@ private func sidebarLayoutAndClippingTests(_ check: @MainActor (@autoclosure () 
     }
 
     let orderedNavPages: [RootView.Page] = [
-        .operation, .room, .ai, .setup, .usb,
+        .operation, .setup, .usb,
         .mac, .robot, .camera, .messages,
+        .room, .ai,
         .settings, .permissions
     ]
 
