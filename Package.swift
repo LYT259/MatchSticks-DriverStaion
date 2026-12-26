@@ -11,6 +11,8 @@ let package = Package(
     products: [
         // C ABI over DSCore for the Tauri shell (macOS / Windows / Linux); built with --product DSCoreFFI
         .library(name: "DSCoreFFI", type: .dynamic, targets: ["DSCoreFFI"]),
+        // 蓝牙联机 Stage P1 独立原型 C ABI（ADR-0030）：只依赖 DSCore，不接触控制环与安全门，不随应用打包
+        .library(name: "DSCoreBluetoothProtoFFI", type: .dynamic, targets: ["DSCoreBluetoothProtoFFI"]),
     ],
     dependencies: [
         // 应用内自动更新（报告 §5.5 / CLAUDE.md 分发章；MIT，商用友好）。
@@ -34,6 +36,13 @@ let package = Package(
             name: "DSCoreFFI",
             dependencies: ["DSCore"],
             path: "Sources/DSCoreFFI",
+            swiftSettings: swiftV5
+        ),
+        // 蓝牙联机 Stage P1 独立原型 C ABI（ADR-0030）：只依赖 DSCore，供 crates/mds-ble 实机原型调用，零控制面符号
+        .target(
+            name: "DSCoreBluetoothProtoFFI",
+            dependencies: ["DSCore"],
+            path: "Sources/DSCoreBluetoothProtoFFI",
             swiftSettings: swiftV5
         ),
         // SwiftUI 主应用（Sparkle 仅此目标依赖，DSCore 保持零外部依赖）
@@ -70,7 +79,7 @@ let package = Package(
         // 依赖 DSCoreFFI：Tauri 壳的后端门禁（CoreBridge）与协议核心同一套三平台断言（ADR-0021）。
         .executableTarget(
             name: "DSCoreTests",
-            dependencies: ["DSCore", "DSCoreFFI", "DSCoreRoomBenchEvidence"],
+            dependencies: ["DSCore", "DSCoreFFI", "DSCoreBluetoothProtoFFI", "DSCoreRoomBenchEvidence"],
             path: "Tests/DSCoreTests",
             swiftSettings: swiftV5
         ),

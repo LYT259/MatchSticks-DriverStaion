@@ -1162,9 +1162,15 @@ public final class MatchRoomBluetoothClientEngine {
         deliverLocalOutputs(outputs)
 
         if client.stage == .entry {
-            pendingJoin = nil
-            stopRadioDiscovery()
-            closeCurrentLinkOnly(reason: .notNeeded)
+            if stageBefore != .entry {
+                // 状态机刚从活动会话 / 失联等待期退回 .entry（例如 30s 总期限已过）：彻底停止发现并断开链路。
+                pendingJoin = nil
+                stopRadioDiscovery()
+                closeCurrentLinkOnly(reason: .notNeeded)
+            } else if pendingJoin == nil, connectedPeerID != nil {
+                // 无待入房流程却残留底层链路：兜底清理，但绝不打断 .entry 期的扫码发现或方向 B 等待建链。
+                closeCurrentLinkOnly(reason: .notNeeded)
+            }
             return
         }
 

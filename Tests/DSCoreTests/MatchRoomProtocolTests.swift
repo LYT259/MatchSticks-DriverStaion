@@ -832,4 +832,32 @@ func matchRoomSafetyBoundaryTests() {
     check(bluetoothViolations.isEmpty,
           bluetoothViolations.isEmpty ? "the Bluetooth P0 sources import only Foundation, never touch platform Bluetooth/network/control/safety symbols, and discovery never references resumeToken or roomID"
                                       : "the Bluetooth P0 sources crossed the safety boundary: \(bluetoothViolations.prefix(6))")
+
+    // 蓝牙 Stage P1 原型 C ABI（Sources/DSCoreBluetoothProtoFFI）：只允许 import Foundation 与 import DSCore，
+    // 绝不接触机器人控制、安全门、CoreBridge、套接字或平台蓝牙框架。
+    let protoFFIDir = sources.deletingLastPathComponent().appendingPathComponent("DSCoreBluetoothProtoFFI")
+    let protoFFIFiles = ((try? FileManager.default.contentsOfDirectory(at: protoFFIDir, includingPropertiesForKeys: nil)) ?? [])
+        .filter { $0.pathExtension == "swift" }
+        .map(\.lastPathComponent)
+        .sorted()
+    check(protoFFIFiles == ["BluetoothProtoCABI.swift"],
+          "DSCoreBluetoothProtoFFI contains exactly BluetoothProtoCABI.swift (found \(protoFFIFiles))")
+    var protoFFIViolations: [String] = []
+    var protoFFILines = 0
+    for name in protoFFIFiles {
+        guard let text = try? String(contentsOf: protoFFIDir.appendingPathComponent(name), encoding: .utf8) else {
+            protoFFIViolations.append("\(name): unreadable")
+            continue
+        }
+        let extra = roomCoreForbiddenSymbols + roomBluetoothPlatformForbiddenSymbols + ["CoreBridge", "DSCoreFFI"]
+        let scan = roomBoundaryScan(text, file: name,
+                                    allowedImports: ["import Foundation", "import DSCore"],
+                                    extraSymbols: extra)
+        protoFFILines += scan.lines
+        protoFFIViolations += scan.violations
+    }
+    check(protoFFILines > 200, "DSCoreBluetoothProtoFFI was scanned (\(protoFFILines) lines)")
+    check(protoFFIViolations.isEmpty,
+          protoFFIViolations.isEmpty ? "DSCoreBluetoothProtoFFI never touches robot control, safety gate, CoreBridge or platform Bluetooth frameworks"
+                                     : "DSCoreBluetoothProtoFFI crossed the safety boundary: \(protoFFIViolations.prefix(6))")
 }

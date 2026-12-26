@@ -123,8 +123,23 @@ macOS `CBPeripheralManager` 拒绝 `ServiceData` 与 `ManufacturerData`，Window
 | 50Hz Wi-Fi 链路共存 | 叠加 6 机 5Hz 武装倒数时，各 DS 的 50Hz 机器人 UDP 保持 ≥ 49.5 Hz、0 看门狗、0 连续丢包超时 | 明确记录频段冲突警示或判 No-Go |
 | 许可证与免 root | 全链路 0 个 GPL / AGPL 库链接；Linux 非 root 路径可复现 | 绝不妥协红线 |
 
-## 影响（Stage P0 范围）
+## 影响（Stage P0 / Stage P1 原型范围）
 
-- 在 `Sources/DSCore/` 新增纯 Swift、零平台依赖的 Stage P0 原型文件：`MatchRoomBluetoothSAR.swift`、`MatchRoomBluetoothDiscovery.swift`、`MatchRoomBluetoothEngine.swift`。
-- 在 `Tests/DSCoreTests/` 新增跨平台内存仿真回归测试并扩展 `MatchRoomProtocolTests.swift` 的静态安全守卫。
-- 既有 TCP/UDP 19795 局域网实现、UI、`DSCoreFFI`、`app/` 与发版链零改动。
+- **Stage P0**：在 `Sources/DSCore/` 新增纯 Swift、零平台依赖的原型文件（`MatchRoomBluetoothSAR.swift`、`MatchRoomBluetoothDiscovery.swift`、`MatchRoomBluetoothEngine.swift`），在 `Tests/DSCoreTests/` 新增跨平台内存仿真回归测试并扩展 `MatchRoomProtocolTests.swift` 的静态安全守卫。
+- **Stage P1**：新增独立原型 C ABI（`Sources/DSCoreBluetoothProtoFFI/`，纳入同一套静态安全守卫，零控制面符号）与三平台独立 Rust BLE GATT 原型 crate（`crates/mds-ble/`，含 macOS `CoreBluetooth` ObjC 薄桥、Linux 纯 Rust `zbus 5` + 每设备 `AcquireNotify` fd 单播、Windows WinRT 后端骨架、无头命令行 `mds-ble-proto`、Linux 免 root D-Bus drop-in 模板与 macOS 临时 `.app` TCC 探测脚本）。
+- 既有 TCP/UDP 19795 局域网实现、UI、`DSCoreFFI`、`app/`、`scripts/` 与发版链零改动。
+
+## Stage P1 阶段性实机结果与诚实边界
+
+已完成 macOS（Apple 蓝牙控制器 / CoreBluetooth）↔ 实体 Linux（Intel AX210 / BlueZ 5.85，非 root 用户）双机实测与静态/离线验证；**Windows 物理蓝牙硬件尚未实测**（WinRT 后端已完成源码实现，全平台 Swift `DSCoreBluetoothProtoFFI` 与 `DSCoreTests` 由三端 CI 验证）。
+
+1. **零 GPL 依赖与免 root 已实机验证**：Linux `ldd` 与 macOS `otool -L` 确认 `mds-ble-proto` 0 个 `libbluetooth` / `libdbus` 链接；Linux 非 root 用户经纯 Rust `zbus 5` 成功完成 `RegisterApplication` + `RegisterAdvertisement`（约 `109 ms`），并由 BlueZ 5.85 签发每设备独立 `AcquireNotify` seqpacket fd（拒绝退回全局 `PropertiesChanged`）。
+2. **Mac Central ↔ Linux Peripheral（方向 A2 与方向 B1 均全链路通过）**：
+   - 协商 ATT MTU `517 B`（GATT 有效载荷 `512 B`，整帧单包/双包送达，0 丢帧）；
+   - 方向 A2（Linux 房主 Peripheral ↔ Mac 成员 Central）：入房 RTT `91.59 ms`；10 轮双向 Ready 往返 RTT `min 34.65 ms / P50 53.98 ms / P95 143.58 ms`（单向约 `27 ms` P50 / `72 ms` P95）；
+   - 方向 B1（Mac 房主 Central ↔ Linux 成员 Peripheral）：发现并建链 `4.13 s`，入房 RTT `90.52 ms`；10 轮双向 Ready 往返 RTT `min 34.68 ms / P50 69.97 ms / P95 164.23 ms`；`matchStarted` 同步后房主主动关房，房主本机 `0.37 ms`、成员经无线约 `20 ms` 触发 `disableAndAbort(roomClosed)`；
+   - 赛中硬杀（`SIGKILL`）Linux 房主进程（宿主机 `bluetoothd` 维持静默半开链路）：Mac 成员端在 ~`3.9 s` 内由 `2 s` `sendStallTimeout` 抢先于 `5 s` 房主超时捕获静默链路，严格按 `disableAndAbort(hostLost)` → `hostLost` → `linkDown(sendStalled)` → 取消 BLE 链路顺序停机并清零 Ready；主动断开链路后 Linux 房主侧 `AcquireNotify` `POLLHUP` 在 `0.22 ms` 内摘除对端。
+3. **关键真机发现 — 默认非实验版 BlueZ 5.85 双模抢道问题（方向 A1 与 B2）**：
+   - 当 Linux 作 Central 去连接 macOS Peripheral 时，Linux 能在 `101–403 ms` 内扫到 128-bit 服务 UUID；但因 macOS `CBPeripheralManager` 广播 `AdvertisingFlags=0x1a`（双模 BR/EDR+LE）及公开地址，默认非 `--experimental` 且 `ControllerMode=dual` 的 BlueZ 5.85 调用 `Device1.Connect()` 会按 `select_conn_bearer()` 优先拉起 Classic BR/EDR SDP/HFP/A2DP 并被 MacBook 拒绝超时（`PreferredBearer="le"` / `Bearer.LE1.Connect()` 仅在实验模式下生效，`ConnectProfile(0x1801)` 亦返回不支持）。
+   - 该问题同时影响方向 A1 与方向 B2，是后续 Stage P1 补测 Windows 及 Stage P2 拓扑定稿必须纳入的真实平台约束（原型代码已暴露 `PreferredBearer="le"` / `Bearer.LE1.Connect()` 优先探测，并同步修复了实机发现的两处协议与驱动缺陷：`MatchRoomBluetoothClientEngine.step()` 在 `.entry` 期误停发现，以及三平台 `stop_advertising()` 误卸载活跃 GATT 服务）。
+4. **macOS `.app` TCC 探测**：无 `.app` 包壳的裸 CLI 进程无 `NSBluetoothAlwaysUsageDescription`，`CBManager.authorization=notDetermined` 且拒绝进入 `PoweredOn`；经 `scripts/sign-app.sh` 签发的最小 ad-hoc `.app`（外层固定 `identifier` DR，改版重签更换 `CDHash` 后外层 DR 不变）通过 `codesign --verify --deep --strict` 且完整跑通上述双机无线实测。独立双击经 LaunchServices 启动的跨升级 TCC 持久化仍须在后续接入 Tauri `.app` 时人工确认一次。
