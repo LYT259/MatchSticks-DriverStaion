@@ -3261,5 +3261,107 @@ if (HAS_NODE_MODULES) {
       }
     });
 
+    await t.test("17. 信息精简改版：默认折叠/按需展开、异常自动展开、本页审计筛选不破坏整页锚定导出与无待审批去冗余", async () => {
+      invokeCalls.length = 0;
+      const sampleRecords = [
+        { seq: 20, time: 1797240020, session: "s-1", action: "input.set", params: { slot: 0 }, decision: "allowed" },
+        { seq: 19, time: 1797240019, session: "s-1", action: "enable", params: { duration: 5 }, decision: "denied", errorCode: "DENIED_BY_POLICY", reason: "simulation_only" },
+        { seq: 18, time: 1797240018, session: "s-1", action: "nt.set", params: { topic: "/Tuning/kP" }, decision: "failed", errorCode: "TIMEOUT", reason: "timeout" },
+        { seq: 17, time: 1797240017, session: "-", action: "desktop.listen", params: {}, decision: "event" },
+      ];
+      setInvokeHandler(async (cmd) => {
+        if (cmd === "ai_audit_page") {
+          return { ok: true, data: { records: sampleRecords, nextBefore: null } };
+        }
+        if (cmd === "ai_audit_export") {
+          return {
+            ok: true,
+            data: {
+              jsonl: sampleRecords.map((r) => `${JSON.stringify(r)}\n`).join(""),
+              nextBefore: null,
+            },
+          };
+        }
+        if (cmd === "ai_cli_health") {
+          return { ok: true, data: makeCLIHealth() };
+        }
+        return { ok: true, data: makeSnapshot() };
+      });
+
+      const snap = makeSnapshot({ pending: [] });
+      const host = {
+        snapshot: snap, loading: false, stale: false, staleSeconds: 0, lastUpdatedAt: Date.now(),
+        loadError: null, actionError: null, busy: false,
+        refresh: async () => undefined, applySnapshotResult: () => true,
+        runSnapshotAction: async (action) => action(), clearActionError: () => undefined,
+      };
+      const status = makeStatus();
+      const page = mount(mod.AIControlPage, { status, derived: mod.derive(status), hostOverride: host }, "zh");
+      await page.act(async () => undefined);
+
+      // 默认状态：三个详细抽屉均折叠，无待审批时不渲染审批队列卡片，物理安全底线与停机按钮常驻可见
+      assert.equal(page.byTestId.get("ai-disclosure-guardrails")?.props.open, false, "详细安全护栏默认折叠");
+      assert.equal(page.byTestId.get("ai-disclosure-audit")?.props.open, false, "审计日志默认折叠");
+      assert.equal(page.byTestId.get("ai-disclosure-cli")?.props.open, false, "CLI 安装与健康默认折叠");
+      assert.equal(page.byTestId.has("ai-approval-list"), false, "无待审批时不渲染多余审批队列占位卡片");
+      assert.ok(page.byTestId.has("ai-safety-floor"), "物理安全底线常驻可见");
+      assert.ok(page.byTestId.has("ai-pause") && page.byTestId.has("ai-cutoff"), "暂停与紧急切断常驻可见");
+
+      // 手动点击展开与收起
+      const noopEvent = { preventDefault() {} };
+      await page.act(() => {
+        page.byTestId.get("ai-toggle-guardrails").props.onClick(noopEvent);
+        page.byTestId.get("ai-toggle-audit").props.onClick(noopEvent);
+        page.byTestId.get("ai-toggle-cli").props.onClick(noopEvent);
+      });
+      assert.equal(page.byTestId.get("ai-disclosure-guardrails")?.props.open, true);
+      assert.equal(page.byTestId.get("ai-disclosure-audit")?.props.open, true);
+      assert.equal(page.byTestId.get("ai-disclosure-cli")?.props.open, true);
+
+      // 审计本页判定筛选：只展示 denied 1 条，但导出仍精准锚定并导出当前后端整页 4 条，不触发失配
+      assert.equal(page.auditRows.length, 4);
+      await page.act(() => {
+        page.byTestId.get("ai-audit-filter-denied").props.onClick();
+      });
+      assert.equal(page.auditRows.length, 1);
+      assert.equal(page.auditRows[0].seq, 19);
+      assert.ok(page.html.includes("显示 1 / 4 条"));
+      await page.act(async () => {
+        await page.byTestId.get("ai-audit-export").props.onClick();
+      });
+      assert.equal(page.byTestId.has("ai-audit-export-error"), false, "筛选本页后导出仍与后端页一致，不误报失配");
+      assert.ok(page.html.includes("已导出 4 行 JSONL"));
+
+      // 恢复全部筛选并收起护栏；输入非法数值后护栏应自动展开
+      await page.act(() => {
+        page.byTestId.get("ai-audit-filter-all").props.onClick();
+        page.byTestId.get("ai-toggle-guardrails").props.onClick(noopEvent);
+      });
+      assert.equal(page.auditRows.length, 4);
+      assert.equal(page.byTestId.get("ai-disclosure-guardrails")?.props.open, false);
+      await page.act(() => {
+        page.byTestId.get("ai-guard-max-duration").props.onChange({ target: { value: "9999" } });
+      });
+      assert.equal(page.byTestId.get("ai-disclosure-guardrails")?.props.open, true, "护栏校验失败时必须自动展开");
+      page.unmount();
+
+      // CLI 存在路径异常时自动展开 CLI 抽屉；安全门未就绪时物理安全底线直接显示「前往权限与帮助」
+      const alertView = render(mod.AIControlPage, {
+        status,
+        derived: mod.derive(status),
+        onNavigate: () => {},
+        hostOverride: {
+          ...host,
+          snapshot: makeSnapshot({ safety: { globalStopReady: false } }),
+        },
+        fixtures: {
+          auditPage: { records: [], nextBefore: null },
+          cliHealth: makeCLIHealth({ healthy: false, installed: false, pathIssue: "occupied_by_file" }),
+        },
+      }, "zh");
+      assert.equal(alertView.byTestId.get("ai-disclosure-cli")?.props.open, true, "CLI 路径异常时自动展开");
+      assert.ok(alertView.byTestId.has("ai-open-permissions"), "全局急停未就绪时底线区直接提供权限入口");
+    });
+
   });
 }
