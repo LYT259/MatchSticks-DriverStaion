@@ -2119,8 +2119,10 @@ mod tests {
     #[test]
     fn windows_source_enforces_strict_unicast_and_service_lifetime_contracts() {
         let src = include_str!("windows.rs");
+        // Split needles via concat! so this test's own source never matches include_str! self-search.
         // 1-arg NotifyValueAsync notifies every subscriber; it must never be used.
-        assert!(!src.contains(".NotifyValueAsync("));
+        let broadcast_notify = concat!(".NotifyValue", "Async(");
+        assert!(!src.contains(broadcast_notify));
         assert!(src.contains("NotifyValueForSubscribedClientAsync"));
 
         // stop_advertising must never drop/take provider or clear subscribers or close handles.
@@ -2136,7 +2138,8 @@ mod tests {
         }
 
         // Legacy IAsyncOperation::get() is removed in windows 0.62.2; all handlers must be removable.
-        assert!(!src.contains(".get()"));
+        let legacy_get = concat!(".g", "et()");
+        assert!(!src.contains(legacy_get));
         for remove_api in [
             "RemoveValueChanged",
             "RemoveConnectionStatusChanged",
