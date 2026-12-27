@@ -314,7 +314,7 @@ UI 和日志必须把“本机已锁存”“已收到远端锁存报告”“�
 
 ## 本轮实际结果与验证边界
 
-截至提交 `d70a99a`，实际执行结果：
+原型代码提交为 `d70a99a`，合并到 `beta` 的提交为 `5a0bbf4`。实际执行结果：
 
 - `swift build`：通过。
 - Debug 过滤运行 `MATCHSTICKS_DRIVER_STAION_TEST_ONLY=matchRoomMultilink swift run DSCoreTests`：6 套件、142 项断言、0 失败。
@@ -322,6 +322,7 @@ UI 和日志必须把“本机已锁存”“已收到远端锁存报告”“�
 - Release 过滤运行 `swift run -c release DSCoreTests`：同为 142 项、0 失败。
 - `scripts/test-docs.sh`：472 项断言通过。
 - 完整 `scripts/test-core.sh` 在其他会话释放固定端口锁后实际完成：494 套件、17,637 项断言、0 失败，退出码 0。首次运行出现的 `startEmitsSearching`、`malformedResponseLogging` 红灯在这次完整运行中均通过；早期超时与锁等待不计入通过证据。
+- PR #541 合入后，在同一 `beta@5a0bbf4` 上执行 `scripts/validate-all.sh`：macOS 24 个脚本全过；实体 Linux（SSH，非云端 fallback）494 套件、17,631 项断言、0 失败；Windows push run `52042885899` 成功。三端 commit 一致，统一入口退出码 0。
 
 仿真支持的是协议状态机结论：三路扇出与降级选路、首个有效副本、重复/乱序/过期处理、心跳回显新鲜度、单路退出续局、全路丢失停机、重连不续赛、房主异常、六节点急停传播和不同停机语义。固定种子队列逐包可复现。
 
