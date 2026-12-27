@@ -5,8 +5,24 @@ import { idleStatus } from "./hooks";
 import type { RoomStatus } from "./room";
 import { presetGuardrails, type AIAuditPage, type AICLIHealthReport, type AIHostError, type AISnapshot } from "./ai";
 
+import type { TopologyPreviewScenarioId } from "./roomTopology";
+
 export type ReferenceState = "disconnected" | "connected" | "enabled" | "estop" | "practice";
-export type ReferenceRoomState = "entry" | "lobby" | "armed" | "running" | "aborted" | "finished" | "hostLost" | "rejoining";
+export type ReferenceRoomState =
+  | "entry"
+  | "lobby"
+  | "armed"
+  | "running"
+  | "aborted"
+  | "finished"
+  | "hostLost"
+  | "rejoining"
+  | "previewSingle"
+  | "previewUnassigned"
+  | "previewPartial"
+  | "previewFull"
+  | "previewFaults"
+  | "previewMember";
 export type ReferenceAIState =
   | "off"
   | "readOnly"
@@ -66,8 +82,20 @@ export function referenceStatus(state: ReferenceState): CoreStatus {
 }
 
 /** Optional `?roomState=` fixture used solely by `?reference=1` visual verification captures of PracticeRoomPage. */
+export function referenceRoomPreviewScenario(roomState: ReferenceRoomState | null): TopologyPreviewScenarioId | null {
+  switch (roomState) {
+    case "previewSingle": return "oneHostUnassigned";
+    case "previewUnassigned": return "sixAllUnassigned";
+    case "previewPartial": return "sixPartiallyAssigned";
+    case "previewFull": return "sixFullyAssigned";
+    case "previewFaults": return "linkDropAndRobotFaults";
+    case "previewMember": return "memberPerspective";
+    default: return null;
+  }
+}
+
 export function referenceRoomStatus(roomState: ReferenceRoomState | null, base: CoreStatus): CoreStatus {
-  if (!roomState || roomState === "entry") return base;
+  if (!roomState || roomState === "entry" || referenceRoomPreviewScenario(roomState) !== null) return base;
   const members = [
     { id: 1, name: "Team 1234", station: 0, isHost: true, isReady: true, editGrants: ["auto", "transition", "teleop"] as ("auto" | "transition" | "teleop")[], isConnected: true },
     { id: 2, name: "Team 254", station: 3, isHost: false, isReady: true, editGrants: ["teleop"] as ("auto" | "transition" | "teleop")[], isConnected: true },
@@ -188,6 +216,8 @@ export function referenceRoomStatus(roomState: ReferenceRoomState | null, base: 
           controlsLocked: false,
         },
       };
+    default:
+      return base;
   }
 }
 
@@ -202,7 +232,13 @@ export function referenceRoomState(): ReferenceRoomState | null {
     raw === "aborted" ||
     raw === "finished" ||
     raw === "hostLost" ||
-    raw === "rejoining"
+    raw === "rejoining" ||
+    raw === "previewSingle" ||
+    raw === "previewUnassigned" ||
+    raw === "previewPartial" ||
+    raw === "previewFull" ||
+    raw === "previewFaults" ||
+    raw === "previewMember"
   ) {
     return raw;
   }

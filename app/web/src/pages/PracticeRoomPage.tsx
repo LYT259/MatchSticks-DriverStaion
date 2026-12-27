@@ -1,6 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Panel } from "../components/Panel";
+import { PracticeRoomTopology } from "../components/PracticeRoomTopology";
+import { PracticeRoomTopologyPreview } from "../components/PracticeRoomTopologyPreview";
 import { format, isChinese, registerTranslations, t } from "../i18n";
+import {
+  buildLiveRoomTopology,
+  type TopologyPreviewScenarioId,
+} from "../roomTopology";
 import {
   ROOM_PHASES,
   ROOM_STATIONS,
@@ -183,6 +189,15 @@ registerTranslations({
   "比赛中离开房间会当场失能本机并中止本轮联机练习。": "Leaving during a match immediately disables your robot and aborts your local run.",
   "确认离开": "Leave Room",
   "等待同步房间状态…": "Waiting for room snapshot…",
+
+  // Topology panel & isolated preview entry
+  "房间拓扑与联盟站位": "Room Topology & Alliance Stations",
+  "直观展示当前房间成员、联盟分配与实际连接状态；未接入协议的远端机器人与多路细节按未知/实况显示。":
+    "Visualizes current room members, alliance stations, and live links; remote robot and multi-link fields stay honest until reported by protocol.",
+  "新版可视化布局预览（模拟数据）": "Next-Gen Topology Layout Preview (Simulated Data)",
+  "查看未分配虚线圆圈、多系统图标、机器人外侧链路与三路通信的隔离演示；不影响真实联机、机器人连接或急停。":
+    "Explore the dashed unassigned circle, OS badges, outer robot links, and 3-way transports with isolated mock data. Does not affect live rooms, robot connections, or E-Stop.",
+  "打开模拟预览": "Open Mock Preview",
 });
 
 const NAME_STORAGE_KEY = "matchsticks.driverStaion.roomDisplayName";
@@ -329,9 +344,15 @@ function resolveActiveConfirm(confirm: ConfirmState | null, room: RoomStatus): C
   return members.some((m) => m.id === confirm.member.id) ? confirm : null;
 }
 
+export interface PracticeRoomPageProps extends PageProps {
+  /** Strictly for `?reference=1` visual verification captures; never set in live mode. */
+  initialPreviewScenario?: TopologyPreviewScenarioId | null;
+}
+
 /** Real Multiplayer Practice Room page wired to ADR-0024 Tauri commands and CoreStatus.room. */
-export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
+export function PracticeRoomPage({ status, derived, onNavigate, initialPreviewScenario = null }: PracticeRoomPageProps) {
   const room = status.room ?? idleRoomStatus;
+  const [previewScenario, setPreviewScenario] = useState<TopologyPreviewScenarioId | null>(initialPreviewScenario);
   const [nameState, setNameState] = useState<{ value: string; edited: boolean }>(() => {
     const saved = loadSavedName();
     return { value: saved || defaultDisplayName(status.team), edited: saved.length > 0 };
@@ -374,6 +395,15 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
   };
 
   useEffect(() => () => clearCopyTimer(), []);
+
+  // Live room always takes priority: automatically exit isolated preview if entering a real room.
+  useEffect(() => {
+    if (room.role !== "none" && previewScenario !== null) {
+      setPreviewScenario(null);
+    }
+  }, [room.role, previewScenario]);
+
+  const liveTopology = useMemo(() => buildLiveRoomTopology(room, status), [room, status]);
 
   // Follow team number automatically until the operator edits their display name manually.
   useEffect(() => {
@@ -1115,6 +1145,33 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
           </Panel>
         </div>
 
+        <Panel>
+          <div className="room-preview-teaser">
+            <div className="room-preview-teaser-copy">
+              <div className="callout w-semibold">{t("新版可视化布局预览（模拟数据）")}</div>
+              <div className="footnote secondary">
+                {t("查看未分配虚线圆圈、多系统图标、机器人外侧链路与三路通信的隔离演示；不影响真实联机、机器人连接或急停。")}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn"
+              data-testid="room-topology-preview-open"
+              onClick={() => setPreviewScenario((prev) => (prev ? null : "sixAllUnassigned"))}
+            >
+              <Symbol name="person.3" size={12} />
+              {previewScenario ? t("退出模拟预览") : t("打开模拟预览")}
+            </button>
+          </div>
+        </Panel>
+
+        {previewScenario ? (
+          <PracticeRoomTopologyPreview
+            initialScenario={previewScenario}
+            onClose={() => setPreviewScenario(null)}
+          />
+        ) : null}
+
         {room.events.length > 0 ? renderEventsDrawer() : null}
       </div>
     );
@@ -1332,6 +1389,23 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
             ) : null}
           </div>
         </Panel>
+
+        {liveTopology ? (
+          <Panel
+            title={t("房间拓扑与联盟站位")}
+            subtitle={t("直观展示当前房间成员、联盟分配与实际连接状态；未接入协议的远端机器人与多路细节按未知/实况显示。")}
+          >
+            <PracticeRoomTopology
+              model={liveTopology}
+              busy={normalBusy}
+              onAssignStation={(memberId, station) => {
+                if (station === null) return;
+                runNormalAction(() => roomApi.assignStation(memberId, station));
+              }}
+              onRequestKick={(member) => setConfirm({ kind: "kick", member })}
+            />
+          </Panel>
+        ) : null}
 
         <Panel
           title={t("成员与站位")}
@@ -1763,6 +1837,19 @@ export function PracticeRoomPage({ status, derived, onNavigate }: PageProps) {
           ) : null}
         </div>
       </Panel>
+
+      {liveTopology ? (
+        <Panel
+          title={t("房间拓扑与联盟站位")}
+          subtitle={t("直观展示当前房间成员、联盟分配与实际连接状态；未接入协议的远端机器人与多路细节按未知/实况显示。")}
+        >
+          <PracticeRoomTopology
+            model={liveTopology}
+            busy={normalBusy}
+            onRequestKick={(member) => setConfirm({ kind: "kick", member })}
+          />
+        </Panel>
+      ) : null}
 
       <Panel title={t("参赛名单")}>
         {participants.length === 0 ? (

@@ -135,7 +135,7 @@ swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
   Sources/MatchSticksDriverStaion/PermissionRuntimeMonitor.swift \
   Sources/MatchSticksDriverStaion/FirewallVerificationProbe.swift \
   Sources/MatchSticksDriverStaion/HIDInputManager.swift \
-  Sources/MatchSticksDriverStaion/MacStatusMonitor.swift Sources/MatchSticksDriverStaion/PracticeRoomState.swift \
+  Sources/MatchSticksDriverStaion/MacStatusMonitor.swift Sources/MatchSticksDriverStaion/PracticeRoomTopology.swift Sources/MatchSticksDriverStaion/PracticeRoomState.swift \
   Sources/MatchSticksDriverStaion/MacHardware.swift \
   Sources/MatchSticksDriverStaion/MacHardwareSources.swift Sources/MatchSticksDriverStaion/Views/DSStyle.swift \
   Sources/MatchSticksDriverStaion/Views/DSControls.swift Sources/MatchSticksDriverStaion/PracticeAudioPlayer.swift \
@@ -169,7 +169,7 @@ swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/FlightGripSurface.swift \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/FlightStickSceneView.swift \
   Sources/MatchSticksDriverStaion/Views/OperationView.swift \
-  Sources/MatchSticksDriverStaion/Views/PracticeTimingEditor.swift Sources/MatchSticksDriverStaion/Views/PracticeRoomView.swift \
+  Sources/MatchSticksDriverStaion/Views/PracticeTimingEditor.swift Sources/MatchSticksDriverStaion/Views/PracticeRoomTopologyView.swift Sources/MatchSticksDriverStaion/Views/PracticeRoomView.swift \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadArtwork.swift \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadArtworkOverlay.swift \
   Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadKeyShapes.swift \

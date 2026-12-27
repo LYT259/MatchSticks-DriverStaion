@@ -1,0 +1,658 @@
+/* Room Topology Visualization — native macOS aesthetic aligned with DSTheme / tokens.css.
+   Uses semantic --alliance-red and --alliance-blue exclusively (never hardcoded FIRST Avatar hex). */
+
+.topo-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+}
+
+.topo-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: space-between;
+}
+
+.topo-toolbar-left,
+.topo-toolbar-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.topo-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--accent) 8%, var(--card));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent);
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--text-primary);
+}
+.topo-hint.neutral {
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--text-secondary);
+}
+
+.topo-stage-wrap {
+  position: relative;
+  width: 100%;
+  border-radius: 10px;
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px var(--line);
+  overflow: hidden;
+}
+
+.topo-canvas {
+  position: relative;
+  width: 100%;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.topo-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+}
+
+/* ---------- Unassigned dashed circle ---------- */
+.topo-unassigned-ring {
+  fill: color-mix(in srgb, var(--surface) 48%, transparent);
+  stroke: color-mix(in srgb, var(--text-secondary) 48%, transparent);
+  stroke-width: 1.5;
+  stroke-dasharray: 6 5;
+  transition: stroke 180ms ease, fill 180ms ease;
+}
+.topo-unassigned-ring.drop-ready {
+  fill: color-mix(in srgb, var(--accent) 7%, var(--surface));
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.topo-ring-label {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform: translate(-50%, -50%);
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--card) 82%, transparent);
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.topo-ring-target {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+}
+.topo-ring-target:focus-visible {
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+
+/* ---------- Red & Blue vertical rounded rectangles ---------- */
+.topo-alliance-rect {
+  stroke-width: 1.5;
+  transition: fill 180ms ease, stroke 180ms ease;
+}
+.topo-alliance-rect.red {
+  fill: color-mix(in srgb, var(--alliance-red) 7%, var(--surface));
+  stroke: color-mix(in srgb, var(--alliance-red) 38%, transparent);
+}
+.topo-alliance-rect.blue {
+  fill: color-mix(in srgb, var(--alliance-blue) 7%, var(--surface));
+  stroke: color-mix(in srgb, var(--alliance-blue) 38%, transparent);
+}
+
+.topo-alliance-header {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  height: 30px;
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 600;
+  pointer-events: none;
+}
+.topo-alliance-header.red { color: var(--alliance-red); }
+.topo-alliance-header.blue { color: var(--alliance-blue); }
+
+.topo-alliance-count {
+  font-size: 10px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+
+/* ---------- Alliance Slots (Red 1-3, Blue 1-3) ---------- */
+.topo-slot {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border-radius: 8px;
+  padding: 4px 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  background: color-mix(in srgb, var(--surface) 74%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--line) 85%, transparent);
+  transition: box-shadow 160ms ease, background-color 160ms ease;
+}
+.topo-slot.red {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--alliance-red) 22%, transparent);
+}
+.topo-slot.blue {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--alliance-blue) 22%, transparent);
+}
+.topo-slot.assignable {
+  cursor: pointer;
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+}
+.topo-slot.red.assignable {
+  box-shadow: inset 0 0 0 1.5px var(--alliance-red);
+}
+.topo-slot.blue.assignable {
+  box-shadow: inset 0 0 0 1.5px var(--alliance-blue);
+}
+.topo-slot.assignable:hover {
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+.topo-slot.red.assignable:hover {
+  background: color-mix(in srgb, var(--alliance-red) 12%, var(--surface));
+}
+.topo-slot.blue.assignable:hover {
+  background: color-mix(in srgb, var(--alliance-blue) 12%, var(--surface));
+}
+.topo-slot:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--focus-ring);
+}
+
+.topo-slot-label {
+  font-size: 10px;
+  line-height: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.topo-slot.red .topo-slot-label { color: var(--alliance-red); }
+.topo-slot.blue .topo-slot-label { color: var(--alliance-blue); }
+
+.topo-slot-empty-hint {
+  margin: auto;
+  font-size: 10px;
+  line-height: 12px;
+  color: var(--text-secondary);
+  opacity: 0.85;
+  text-align: center;
+}
+
+/* ---------- Dashed Connector Lines ---------- */
+.topo-robot-line {
+  fill: none;
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+  stroke-linecap: round;
+  transition: stroke 180ms ease, opacity 180ms ease;
+}
+.topo-robot-line.state-connected { stroke: var(--success); }
+.topo-robot-line.state-connecting { stroke: var(--warning); stroke-dasharray: 3 3; }
+.topo-robot-line.state-interrupted { stroke: var(--danger); stroke-dasharray: 3 4; }
+.topo-robot-line.state-disconnected { stroke: var(--text-secondary); opacity: 0.4; }
+.topo-robot-line.state-unknown { stroke: var(--text-secondary); stroke-dasharray: 2 4; opacity: 0.45; }
+
+.topo-peer-line {
+  fill: none;
+  stroke-width: 1.4;
+  stroke-dasharray: 5 4;
+  stroke-linecap: round;
+  transition: stroke 180ms ease, opacity 180ms ease;
+}
+.topo-peer-line.status-connected {
+  stroke: color-mix(in srgb, var(--accent) 62%, var(--text-secondary));
+  opacity: 0.85;
+}
+.topo-peer-line.status-degraded {
+  stroke: var(--warning);
+  opacity: 0.9;
+}
+.topo-peer-line.status-interrupted {
+  stroke: var(--danger);
+  stroke-dasharray: 3 4;
+  opacity: 0.65;
+}
+
+/* ---------- Computer Nodes (smooth position transition) ---------- */
+.topo-computer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  padding: 4px 5px;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px var(--line), 0 1px 3px rgba(0, 0, 0, 0.06);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  z-index: 6;
+  transition:
+    transform 360ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 300ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 300ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 160ms ease,
+    background-color 160ms ease;
+}
+.topo-computer:hover {
+  background: var(--button-hover);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 50%, var(--line)), 0 2px 6px rgba(0, 0, 0, 0.08);
+}
+.topo-computer.is-local {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 70%, transparent), 0 1px 4px rgba(0, 0, 0, 0.07);
+}
+.topo-computer.is-selected {
+  box-shadow: inset 0 0 0 2px var(--accent), 0 3px 10px color-mix(in srgb, var(--accent) 22%, transparent);
+  z-index: 12;
+}
+.topo-computer.is-offline {
+  opacity: 0.72;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 55%, var(--line));
+}
+.topo-computer:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--focus-ring);
+}
+
+.topo-computer-top {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  width: 100%;
+}
+.topo-os-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--text-primary);
+}
+.topo-computer-name {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.topo-host-crown {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+}
+
+.topo-computer-meta {
+  display: flex;
+  align-items: center;
+  gap: 2.5px;
+  min-width: 0;
+  width: 100%;
+  font-size: 9px;
+  line-height: 11px;
+  color: var(--text-secondary);
+}
+.topo-conn-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  flex: none;
+}
+.topo-conn-dot.online { background: var(--success); }
+.topo-conn-dot.offline { background: var(--warning); }
+
+.topo-os-tag {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.topo-ready-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+}
+.topo-ready-pill.ready {
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 15%, transparent);
+}
+.topo-ready-pill.not-ready {
+  color: var(--text-secondary);
+  opacity: 0.65;
+}
+
+.topo-mini-tag {
+  flex: none;
+  padding: 0 2.5px;
+  border-radius: 3px;
+  font-size: 8px;
+  line-height: 11px;
+  font-weight: 600;
+}
+.topo-mini-tag.local {
+  color: var(--accent);
+  background: var(--accent-dim);
+}
+.topo-mini-tag.sim {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+}
+
+/* ---------- Robot Chips (outside circle / outside alliance) ---------- */
+.topo-robot {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border-radius: 7px;
+  padding: 2px 4px;
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  box-shadow: inset 0 0 0 1px var(--line);
+  z-index: 5;
+  pointer-events: auto;
+  cursor: pointer;
+  transition:
+    transform 360ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 160ms ease,
+    border-color 160ms ease;
+}
+.topo-robot.state-connected {
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 9%, var(--surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--success) 42%, transparent);
+}
+.topo-robot.state-connecting {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 44%, transparent);
+}
+.topo-robot.state-interrupted {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 46%, transparent);
+}
+.topo-robot.state-disconnected {
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  box-shadow: inset 0 0 0 1px var(--line);
+  opacity: 0.78;
+}
+.topo-robot.state-unknown {
+  color: var(--text-secondary);
+  background: color-mix(in srgb, var(--surface) 65%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text-secondary) 32%, transparent);
+  opacity: 0.82;
+}
+.topo-robot-label {
+  font-size: 9.5px;
+  line-height: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  max-width: 34px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------- Robot Link Medium Badge on Dashed Line ---------- */
+.topo-robot-link-badge {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--surface);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: inset 0 0 0 1px var(--line);
+  z-index: 7;
+  pointer-events: none;
+  transition: transform 360ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.topo-robot-link-badge.state-connected {
+  color: var(--success);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--success) 45%, transparent);
+}
+.topo-robot-link-badge.state-connecting {
+  color: var(--warning);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 48%, transparent);
+}
+.topo-robot-link-badge.state-interrupted {
+  color: var(--danger);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 52%, transparent);
+}
+.topo-robot-link-badge.state-disconnected,
+.topo-robot-link-badge.state-unknown {
+  color: var(--text-secondary);
+}
+
+/* ---------- Peer-to-Peer Multi-Transport Pill on Dashed Line ---------- */
+.topo-peer-badge {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border-radius: 999px;
+  padding: 0 5px;
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  box-shadow: inset 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, 0.06);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  z-index: 8;
+  transition: transform 360ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 160ms ease;
+}
+.topo-peer-badge.status-degraded {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 55%, transparent);
+}
+.topo-peer-badge.status-interrupted {
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 48%, transparent);
+}
+
+.topo-transport-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+}
+.topo-transport-icon.status-connected { color: var(--accent); }
+.topo-transport-icon.status-degraded { color: var(--warning); }
+.topo-transport-icon.status-interrupted { color: var(--danger); opacity: 0.82; }
+
+/* ---------- Selected Member Inspector Strip ---------- */
+.topo-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.topo-inspector-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.topo-inspector-title {
+  font-size: 13px;
+  line-height: 16px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.topo-inspector-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px 16px;
+}
+.topo-inspector-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.topo-inspector-label {
+  font-size: 10px;
+  line-height: 13px;
+  color: var(--text-secondary);
+}
+.topo-inspector-value {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-primary);
+}
+.topo-inspector-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ---------- Compact Legend ---------- */
+.topo-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 2px 2px 0;
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--text-secondary);
+}
+.topo-legend-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.topo-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.topo-legend-sep {
+  width: 1px;
+  height: 12px;
+  background: var(--separator);
+}
+
+/* ---------- Isolated Simulation Preview Banner & Controls ---------- */
+.topo-sim-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 36%, transparent);
+}
+.topo-sim-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.topo-scenario-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.topo-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: var(--button);
+  color: var(--text-primary);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 500;
+  box-shadow: inset 0 0 0 1px var(--line);
+  white-space: nowrap;
+}
+.topo-pill-btn:hover { background: var(--button-hover); }
+.topo-pill-btn[aria-pressed="true"] {
+  background: var(--accent-dim);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+  font-weight: 600;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .topo-computer,
+  .topo-robot,
+  .topo-robot-link-badge,
+  .topo-peer-badge,
+  .topo-slot,
+  .topo-unassigned-ring,
+  .topo-alliance-rect,
+  .topo-robot-line,
+  .topo-peer-line {
+    transition: none !important;
+  }
+}

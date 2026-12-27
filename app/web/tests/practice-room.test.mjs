@@ -216,6 +216,7 @@ async function loadRoomHarness() {
 
   const entrySource = `
     export * as Room from "./room";
+    export * as RoomTopology from "./roomTopology";
     export { derive } from "./status";
     export { forceLanguage, t, hasCJK } from "./i18n";
     export { Sidebar } from "./shell/Sidebar";
@@ -224,6 +225,8 @@ async function loadRoomHarness() {
     export { SetupPage } from "./pages/SetupPage";
     export * as PracticeRoomModule from "./pages/PracticeRoomPage";
     export { PracticeRoomPage } from "./pages/PracticeRoomPage";
+    export { PracticeRoomTopology } from "./components/PracticeRoomTopology";
+    export { PracticeRoomTopologyPreview } from "./components/PracticeRoomTopologyPreview";
   `;
 
   const result = await esbuild.build({
@@ -408,6 +411,9 @@ async function loadRoomHarness() {
 test("静态守卫：无预览标/演示假面板，联盟色用语义 token，全部 Symbol 均已导出", () => {
   const pageSrc = readFileSync(path.join(WEB_SRC, "pages", "PracticeRoomPage.tsx"), "utf8");
   const cssSrc = readFileSync(path.join(WEB_SRC, "pages", "PracticeRoom.css"), "utf8");
+  const topoSrc = readFileSync(path.join(WEB_SRC, "components", "PracticeRoomTopology.tsx"), "utf8");
+  const topoCssSrc = readFileSync(path.join(WEB_SRC, "components", "PracticeRoomTopology.css"), "utf8");
+  const previewSrc = readFileSync(path.join(WEB_SRC, "components", "PracticeRoomTopologyPreview.tsx"), "utf8");
   const sidebarSrc = readFileSync(path.join(WEB_SRC, "shell", "Sidebar.tsx"), "utf8");
   const manifest = JSON.parse(readFileSync(path.join(WEB_SRC, "assets", "symbols", "symbols.json"), "utf8"));
 
@@ -416,10 +422,21 @@ test("静态守卫：无预览标/演示假面板，联盟色用语义 token，�
   // 联盟色遵循软件语义色，禁止硬编码 FIRST Avatar 色
   assert.match(cssSrc, /var\(--alliance-red\)/);
   assert.match(cssSrc, /var\(--alliance-blue\)/);
+  assert.match(topoCssSrc, /var\(--alliance-red\)/);
+  assert.match(topoCssSrc, /var\(--alliance-blue\)/);
   assert.doesNotMatch(cssSrc, /#0066b3|#ed1c24/i);
+  assert.doesNotMatch(topoCssSrc, /#0066b3|#ed1c24/i);
+  // 入口页满宽对齐守卫：不再用 1088px 截断，双列 1fr 满宽
+  assert.doesNotMatch(cssSrc, /max-width:\s*1088px/);
+  assert.match(cssSrc, /\.room-columns\s*\{[\s\S]*width:\s*100%/);
 
   // 所有 Symbol 均在 symbols.json 清单内
-  for (const [label, src] of [["PracticeRoomPage.tsx", pageSrc], ["Sidebar.tsx", sidebarSrc]]) {
+  for (const [label, src] of [
+    ["PracticeRoomPage.tsx", pageSrc],
+    ["PracticeRoomTopology.tsx", topoSrc],
+    ["PracticeRoomTopologyPreview.tsx", previewSrc],
+    ["Sidebar.tsx", sidebarSrc],
+  ]) {
     for (const m of src.matchAll(/<Symbol\s+([^>]+)\/>/g)) {
       const attrs = m[1];
       const nameMatch = attrs.match(/name="([^"]+)"/);
@@ -1477,5 +1494,228 @@ test("联机第 4 步：真实前端契约、安全门与全状态渲染测试",
     assert.match(outZh.html, /data-testid="room-grant-header-auto"[^>]*>自动</);
     assert.match(outZh.html, /data-testid="room-grant-header-transition"[^>]*>过渡</);
     assert.match(outZh.html, /data-testid="room-grant-header-teleop"[^>]*>遥控</);
+  });
+
+  await t.test("16. 真实数据边界（buildLiveRoomTopology）：房间在线不误显示为机器人已连接，不伪造远端系统与蓝牙链路", () => {
+    const schedule = { autoSeconds: 15, transitionSeconds: 3, teleopSeconds: 135 };
+    const members = [
+      { id: 1, name: "Host", station: 0, isHost: true, isReady: false, editGrants: ["auto", "transition", "teleop"], isConnected: true },
+      { id: 2, name: "Remote-Online", station: 3, isHost: false, isReady: true, editGrants: [], isConnected: true },
+      { id: 3, name: "Remote-Offline", station: 1, isHost: false, isReady: false, editGrants: [], isConnected: false },
+    ];
+    // 本机在房间在线但机器人未连接（commState = "idle"）
+    const stDisconnectedRobot = makeStatus({
+      commState: "idle",
+      room: makeRoom({
+        role: "host",
+        stage: "hosting",
+        roomCode: "004218",
+        link: "connected",
+        local: members[0],
+        snapshot: { roomCode: "004218", schedule, state: { kind: "lobby" }, members },
+      }),
+    });
+    const topo1 = mod.RoomTopology.buildLiveRoomTopology(stDisconnectedRobot.room, stDisconnectedRobot);
+    assert.ok(topo1);
+    assert.equal(topo1.isSimulatedPreview, false, "真实房间绝不标记为模拟预览");
+    const hostNode = topo1.members.find((m) => m.id === 1);
+    const remoteOnline = topo1.members.find((m) => m.id === 2);
+    const remoteOffline = topo1.members.find((m) => m.id === 3);
+    assert.equal(hostNode.roomConnected, true);
+    assert.equal(hostNode.robotState, "disconnected", "本机房间在线但机器人 idle 时必须显示未连接，不得误显示为已连接");
+    assert.equal(remoteOnline.roomConnected, true);
+    assert.equal(remoteOnline.robotState, "unknown", "协议 v1 未回报远端机器人状态时必须显示未知，不得伪造已连接");
+    assert.equal(remoteOnline.platform, "unknown", "协议 v1 未回报远端系统时不得伪造 Windows/Ubuntu");
+    assert.equal(remoteOffline.roomConnected, false);
+    assert.equal(remoteOffline.robotState, "unknown");
+    // 真实协议 v1 电脑间链路只显示诚实的单路 lan，不得伪造蓝牙或三路并发
+    for (const link of topo1.peerLinks) {
+      assert.deepEqual(link.transports.map((x) => x.kind), ["lan"]);
+    }
+    assert.equal(topo1.peerLinks.find((l) => l.toId === 2).transports[0].status, "connected");
+    assert.equal(topo1.peerLinks.find((l) => l.toId === 3).transports[0].status, "interrupted");
+
+    // 本机机器人连接中（searching）与连接中断（robotLinkLost）分别准确映射
+    const stSearching = makeStatus({ commState: "searching", room: stDisconnectedRobot.room });
+    assert.equal(mod.RoomTopology.buildLiveRoomTopology(stSearching.room, stSearching).members[0].robotState, "connecting");
+    const stRobotLost = makeStatus({
+      commState: "idle",
+      room: { ...stDisconnectedRobot.room, run: { state: "aborted", matchID: 1, reason: "robotLinkLost" } },
+    });
+    assert.equal(mod.RoomTopology.buildLiveRoomTopology(stRobotLost.room, stRobotLost).members[0].robotState, "interrupted");
+
+    // 真实大厅渲染拓扑面板，且不含 simulated 节点；点击站位走真实 room_assign_station
+    const outLive = render(mod.PracticeRoomPage, { status: stDisconnectedRobot, derived: mod.derive(stDisconnectedRobot), onNavigate: () => {} }, "zh");
+    assert.ok(outLive.byTestId.has("room-topology"), "真实大厅应渲染新版房间拓扑组件");
+    assert.equal(outLive.byTestId.get("room-topology").props["data-simulated"], "false");
+    assert.equal(outLive.byTestId.get("topo-robot-1").props["data-robot-state"], "disconnected");
+    assert.equal(outLive.byTestId.get("topo-robot-2").props["data-robot-state"], "unknown");
+  });
+
+  await t.test("17. 隔离模拟预览模式：默认入口不展示模拟节点；打开后覆盖 1-6 台、未分配/部分/全部分配与零 IPC 调用", async () => {
+    mod.PracticeRoomModule.resetRoomUiSessionForTests?.();
+    setInvokeHandler(() => Promise.resolve({ ok: true, interfaces: [] }));
+
+    const entryStatus = makeStatus();
+    const m = mount(mod.PracticeRoomPage, { status: entryStatus, derived: mod.derive(entryStatus), onNavigate: () => {} }, "zh");
+    await m.flush();
+    assert.ok(!m.current().byTestId.has("room-topology-preview-container"), "默认入口页不应自动展示模拟预览");
+
+    invokeCalls.length = 0;
+    m.current().byTestId.get("room-topology-preview-open").props.onClick();
+    await m.flush();
+    assert.ok(m.current().byTestId.has("room-topology-preview-banner"), "预览模式必须有显著隔离模拟提示横幅");
+    assert.equal(m.current().byTestId.get("room-topology").props["data-simulated"], "true");
+    // 初始 6 台全部未分配：房主（id=1）不在红 1，且 4 类系统均存在
+    assert.equal(m.current().byTestId.get("topo-computer-1").props["data-station"], "unassigned");
+    assert.equal(m.current().byTestId.get("topo-computer-1").props["data-platform"], "macOS");
+    assert.equal(m.current().byTestId.get("topo-computer-2").props["data-platform"], "windows11");
+    assert.equal(m.current().byTestId.get("topo-computer-3").props["data-platform"], "windows10");
+    assert.equal(m.current().byTestId.get("topo-computer-4").props["data-platform"], "ubuntu");
+
+    // 预览内直接通过状态转移函数验证分配、移回未分配、1-6 台切换、机器人状态与多路通断，且零 room_* IPC 调用
+    let simModel = mod.RoomTopology.createTopologyPreviewScenario("sixAllUnassigned");
+    assert.equal(simModel.members[0].station, null, "房主初始未分配（非红 1）");
+    simModel = mod.RoomTopology.previewAssignStation(simModel, 1, 0);
+    assert.equal(simModel.members.find((x) => x.id === 1).station, 0, "房主可将自己分配到红 1");
+    simModel = mod.RoomTopology.previewAssignStation(simModel, 2, 0);
+    assert.equal(simModel.members.find((x) => x.id === 2).station, null, "已被占用的红 1 不能再分配给第二台电脑");
+    simModel = mod.RoomTopology.previewAssignStation(simModel, 1, null);
+    assert.equal(simModel.members.find((x) => x.id === 1).station, null, "房主可将设备移回未分配圆圈");
+    simModel = mod.RoomTopology.previewSetMemberCount(simModel, 1);
+    assert.equal(simModel.members.length, 1);
+    simModel = mod.RoomTopology.previewSetMemberCount(simModel, 6);
+    assert.equal(simModel.members.length, 6);
+    simModel = mod.RoomTopology.previewTogglePeerTransport(simModel, "1-2", "ethernet");
+    assert.equal(simModel.peerLinks.find((l) => l.id === "1-2").transports.find((tr) => tr.kind === "ethernet").status, "interrupted");
+    simModel = mod.RoomTopology.previewTogglePeerTransport(simModel, "1-2", "ethernet");
+    assert.equal(simModel.peerLinks.find((l) => l.id === "1-2").transports.some((tr) => tr.kind === "ethernet"), false, "再次切换断开的以太网后该图标干净移除");
+
+    // 挂载独立的 PracticeRoomTopology 验证交互选点、点击空站位分配与点击圆圈取消分配
+    const assignedCalls = [];
+    const topoMount = mount(mod.PracticeRoomTopology, {
+      model: mod.RoomTopology.createTopologyPreviewScenario("sixAllUnassigned"),
+      forcedWidth: 823,
+      onAssignStation: (memberId, station) => assignedCalls.push({ memberId, station }),
+    }, "zh");
+    await topoMount.flush();
+    topoMount.current().byTestId.get("topo-computer-1").props.onClick();
+    await topoMount.flush();
+    assert.ok(topoMount.current().byTestId.has("topo-inspector"), "点击电脑节点应展开设备与链路明细栏");
+    topoMount.current().byTestId.get("topo-slot-0").props.onClick();
+    await topoMount.flush();
+    assert.deepEqual(assignedCalls, [{ memberId: 1, station: 0 }]);
+    topoMount.unmount();
+
+    // 挂载链路中断与机器人五态场景验证 DOM 渲染
+    const faultModel = mod.RoomTopology.createTopologyPreviewScenario("linkDropAndRobotFaults");
+    const outFault = render(mod.PracticeRoomTopology, { model: faultModel, forcedWidth: 823 }, "zh");
+    assert.equal(outFault.byTestId.get("topo-peer-transport-1-2-ethernet").props["data-status"], "interrupted");
+    assert.equal(outFault.byTestId.get("topo-peer-transport-1-2-wifi").props["data-status"], "connected");
+    assert.equal(outFault.byTestId.get("topo-peer-transport-1-2-bluetooth").props["data-status"], "connected");
+
+    assert.equal(invokeCalls.length, 0, "模拟预览模式内任何操作绝不能发起真实 room_* IPC 请求");
+
+    // 进入真实房间后自动关闭模拟预览
+    const schedule = { autoSeconds: 15, transitionSeconds: 3, teleopSeconds: 135 };
+    const realHost = makeStatus({
+      room: makeRoom({
+        role: "host", stage: "hosting", roomCode: "001234", link: "connected",
+        local: { name: "Host", station: 0, isHost: true, isReady: false, editGrants: ["auto", "transition", "teleop"], isConnected: true },
+        snapshot: {
+          roomCode: "001234", schedule, state: { kind: "lobby" },
+          members: [{ id: 1, name: "Host", station: 0, isHost: true, isReady: false, editGrants: ["auto", "transition", "teleop"], isConnected: true }],
+        },
+      }),
+    });
+    m.rerender({ status: realHost, derived: mod.derive(realHost), onNavigate: () => {} });
+    assert.ok(!m.current().byTestId.has("room-topology-preview-container"), "进入真实房间后必须退出模拟预览");
+    assert.equal(m.current().byTestId.get("room-topology").props["data-simulated"], "false");
+    m.unmount();
+  });
+
+  await t.test("18. 几何零遮挡与外侧机器人守卫：覆盖 1-6 台 × 全部场景 × 窄/标准/宽三档窗口", () => {
+    const {
+      TOPOLOGY_PREVIEW_SCENARIOS,
+      createTopologyPreviewScenario,
+      previewSetMemberCount,
+      computeRoomTopologyLayout,
+      rectsOverlap,
+    } = mod.RoomTopology;
+    const widths = [490, 764, 823, 1163];
+
+    const verifyLayout = (layout, label) => {
+      for (let i = 0; i < layout.computers.length; i += 1) {
+        const a = layout.computers[i];
+        for (let j = i + 1; j < layout.computers.length; j += 1) {
+          const b = layout.computers[j];
+          assert.equal(rectsOverlap(a.rect, b.rect, 1), false, `[${label}] 电脑节点 ${a.member.id}/${b.member.id} 重叠`);
+          assert.equal(rectsOverlap(a.robotRect, b.robotRect, 1), false, `[${label}] 机器人 ${a.member.id}/${b.member.id} 重叠`);
+        }
+        for (let j = 0; j < layout.computers.length; j += 1) {
+          const b = layout.computers[j];
+          assert.equal(rectsOverlap(a.rect, b.robotRect, 1), false, `[${label}] 电脑 ${a.member.id} 与机器人 ${b.member.id} 重叠`);
+        }
+        if (a.member.station === null) {
+          const dist = Math.hypot(a.robotCenter.x - layout.circleCenter.x, a.robotCenter.y - layout.circleCenter.y);
+          assert.ok(dist > layout.circleRadius + 10, `[${label}] 未分配机器人 ${a.member.id} 必须位于虚线圆外`);
+        } else if (a.member.station < 3) {
+          assert.ok(a.robotRect.x + a.robotRect.w < layout.redAllianceRect.x, `[${label}] 红方机器人 ${a.member.id} 必须位于红方联盟外侧`);
+        } else {
+          assert.ok(a.robotRect.x > layout.blueAllianceRect.x + layout.blueAllianceRect.w, `[${label}] 蓝方机器人 ${a.member.id} 必须位于蓝方联盟外侧`);
+        }
+      }
+      for (let i = 0; i < layout.peerLinks.length; i += 1) {
+        const pl = layout.peerLinks[i];
+        for (const c of layout.computers) {
+          assert.equal(rectsOverlap(pl.badgeRect, c.rect, 1), false, `[${label}] 链路图标 ${pl.link.id} 遮挡电脑 ${c.member.id}`);
+          assert.equal(rectsOverlap(pl.badgeRect, c.robotRect, 1), false, `[${label}] 链路图标 ${pl.link.id} 遮挡机器人 ${c.member.id}`);
+        }
+        for (let j = i + 1; j < layout.peerLinks.length; j += 1) {
+          const other = layout.peerLinks[j];
+          assert.equal(rectsOverlap(pl.badgeRect, other.badgeRect, 1), false, `[${label}] 链路图标 ${pl.link.id}/${other.link.id} 重叠`);
+        }
+      }
+    };
+
+    for (const sc of TOPOLOGY_PREVIEW_SCENARIOS) {
+      const model = createTopologyPreviewScenario(sc.id);
+      for (const w of widths) {
+        verifyLayout(computeRoomTopologyLayout(model, w), `${sc.id}@${w}`);
+      }
+    }
+    const base = createTopologyPreviewScenario("sixAllUnassigned");
+    for (let count = 1; count <= 6; count += 1) {
+      const m = previewSetMemberCount(base, count);
+      for (const w of widths) {
+        verifyLayout(computeRoomTopologyLayout(m, w), `count${count}@${w}`);
+      }
+    }
+  });
+
+  await t.test("19. 新版拓扑与模拟预览英文模式零中文泄漏", async () => {
+    const { TOPOLOGY_PREVIEW_SCENARIOS, createTopologyPreviewScenario } = mod.RoomTopology;
+    for (const sc of TOPOLOGY_PREVIEW_SCENARIOS) {
+      const m = mount(mod.PracticeRoomTopologyPreview, { initialScenario: sc.id, forcedWidth: 823, onClose: () => {} }, "en");
+      await m.flush();
+      assert.equal(mod.hasCJK(m.current().html), false, `英文预览 ${sc.id} 泄漏中文：${m.current().html.match(/[\u2e80-\u9fff]+/g)}`);
+      m.unmount();
+
+      // 独立挂载 PracticeRoomTopology 并选中首台设备展开检查器，验证英文零中文泄漏
+      const tm = mount(mod.PracticeRoomTopology, {
+        model: createTopologyPreviewScenario(sc.id),
+        forcedWidth: 823,
+        onAssignStation: () => {},
+        onRequestKick: () => {},
+        onPreviewCycleRobot: () => {},
+        onPreviewToggleTransport: () => {},
+      }, "en");
+      await tm.flush();
+      tm.current().byTestId.get("topo-computer-1").props.onClick();
+      await tm.flush();
+      assert.ok(tm.current().byTestId.has("topo-inspector"), `英文预览 ${sc.id} 选中设备应展开检查器`);
+      assert.equal(mod.hasCJK(tm.current().html), false, `英文预览检查器 ${sc.id} 泄漏中文：${tm.current().html.match(/[\u2e80-\u9fff]+/g)}`);
+      tm.unmount();
+    }
   });
 });
