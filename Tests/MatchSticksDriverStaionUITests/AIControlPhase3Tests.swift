@@ -3967,8 +3967,8 @@ private struct AISnapshot {
     static let expected: [AISnapshot] = [
         .init("ai-off-light-zh", .off, 1120, 820, .light, .chinese),
         .init("ai-off-dark-zh", .off, 1120, 820, .dark, .chinese),
-        .init("ai-active-full-light-zh", .active, 920, 3350, .light, .chinese, fullPage: true),
-        .init("ai-active-full-dark-zh", .active, 920, 3350, .dark, .chinese, fullPage: true),
+        .init("ai-active-full-light-zh", .active, 920, 1180, .light, .chinese, fullPage: true),
+        .init("ai-active-full-dark-zh", .active, 920, 1180, .dark, .chinese, fullPage: true),
         .init("ai-active-small-en", .active, 1040, 740, .light, .english),
         .init("drive-badge-active-light-zh", .active, 1100, 720, .light, .chinese, page: .operation),
         .init("ai-approval-light-zh", .approval, 1120, 960, .light, .chinese),
@@ -4017,21 +4017,7 @@ private struct AISnapshot {
         model.beatHeartbeatForAITest()
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         hosting.layoutSubtreeIfNeeded()
-        if group == .approval {
-            func findScrollView(_ view: NSView) -> NSScrollView? {
-                if let scroll = view as? NSScrollView, scroll.contentSize.width > size.width / 2 { return scroll }
-                for child in view.subviews {
-                    if let scroll = findScrollView(child) { return scroll }
-                }
-                return nil
-            }
-            guard let scroll = findScrollView(hosting), let document = scroll.documentView else {
-                throw AISnapshotError("未找到审批队列滚动区域")
-            }
-            // 两种视口均保留全局徽章，让审批卡及批准、拒绝和切断按钮完整落在滚动区内。
-            document.scroll(NSPoint(x: 0, y: 460))
-            hosting.layoutSubtreeIfNeeded()
-        }
+        // 改版后审批队列紧贴顶部控制条之下，无需滚动即可在默认视口完整展示审批卡与操作按钮。
         guard !window.isVisible, hosting.bounds.size == size else {
             throw AISnapshotError("窗口未保持离屏或布局尺寸不符：\(hosting.bounds)")
         }

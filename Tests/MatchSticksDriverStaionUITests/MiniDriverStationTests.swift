@@ -126,9 +126,9 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
     check(!appSource.contains(".toolbar {") && !appSource.contains("ToolbarItem(placement:") &&
           !appSource.contains(".windowToolbarStyle("),
           "the main window no longer places its actions in a SwiftUI toolbar, whose items land at the leading edge")
-    check(appSource.contains(".background(WindowChromeAccessory {") &&
-              appSource.contains("WindowChromeControls(windowFlow: windowFlow, updates: updates)"),
-          "the mini entry / update badge / Star are mounted as the title bar's right-end accessory")
+    check(appSource.contains("WindowChromeControls(windowFlow: windowFlow, updates: updates)") &&
+          appSource.contains(".padding(.horizontal, 24).padding(.top, 20)"),
+          "the mini entry / update badge / Star are mounted inset inside the main header row with unified margins")
     windowChromeAccessoryTests(check)
 
     // ===== ③b 窗口重入（审查修复）：共享 flow 绑定必须保留真实 openMini 兜底 =====

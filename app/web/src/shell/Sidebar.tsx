@@ -70,20 +70,23 @@ export function Sidebar({ current, onSelect, team, iconStyle, systemDark, room, 
   return (
     <nav className="sidebar">
       <Brand iconStyle={iconStyle} systemDark={systemDark} />
-      <div className="nav-group">
+      <div className="nav-group" data-testid="nav-group-operation">
         <h2 className="nav-group-title">{t("操作")}</h2>
         <NavRow page={by("operation")} current={current} onSelect={onSelect} />
-        <NavRow page={by("room")} current={current} onSelect={onSelect} indicator={roomNavIndicator(room)} />
-        <NavRow page={by("ai")} current={current} onSelect={onSelect} indicator={deriveAINavIndicator(ai)} />
         <NavRow page={by("setup")} current={current} onSelect={onSelect} />
         <NavRow page={by("joysticks")} current={current} onSelect={onSelect} />
       </div>
-      <div className="nav-group">
+      <div className="nav-group" data-testid="nav-group-monitoring">
         <h2 className="nav-group-title">{t("监测")}</h2>
         <NavRow page={by("mac")} current={current} onSelect={onSelect} />
         <NavRow page={by("robot")} current={current} onSelect={onSelect} />
         <NavRow page={by("camera")} current={current} onSelect={onSelect} />
         <NavRow page={by("messages")} current={current} onSelect={onSelect} />
+      </div>
+      <div className="nav-group" data-testid="nav-group-extensions">
+        <h2 className="nav-group-title">{t("扩展")}</h2>
+        <NavRow page={by("room")} current={current} onSelect={onSelect} indicator={roomNavIndicator(room)} />
+        <NavRow page={by("ai")} current={current} onSelect={onSelect} indicator={deriveAINavIndicator(ai)} />
       </div>
       <div className="sidebar-spacer" />
       <div className="sidebar-bottom">

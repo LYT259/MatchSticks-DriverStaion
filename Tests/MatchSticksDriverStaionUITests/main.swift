@@ -1805,7 +1805,7 @@ struct UIStateTests {
         check(setupSource.contains(".frame(maxWidth: .infinity)") &&
               settingsSource.contains(".frame(maxWidth: .infinity)"),
               "Connection and Settings keep filling the available width")
-        check(operationSource.contains("DSPanel(title: tr(\"练习赛\"))") &&
+        check(operationSource.contains("DSPanel(title: tr(\"练习赛\"), fillHeight: true)") &&
               !operationSource.contains("tr(\"自动练习\")"),
               "Drive practice panel is titled Practice Match")
         check(englishTable.contains("\"练习赛\" = \"Practice Match\";"),
@@ -1816,15 +1816,15 @@ struct UIStateTests {
         check(englishTable.contains("\"开始练习赛\" = \"Start Practice Match\";") &&
               !englishTable.contains("Start Auto Practice"),
               "Start Practice Match is translated and the Auto wording is retired")
-        check(sourceOrder(["DSPanel(title: tr(\"驾驶模式\"))", "DSPanel(title: tr(\"联盟站位\"))", "maintenancePanel",
-                           "DSPanel(title: tr(\"练习赛\"))", "if model.practiceSeasonYear == 2022",
-                           "matchTimelinePanel", "DSPanel(title: tr(\"比赛时间线\"))",
+        check(sourceOrder(["DSPanel(title: tr(\"驾驶模式\"), fillHeight: true)", "DSPanel(title: tr(\"联盟站位\"))",
+                           "DSPanel(title: tr(\"练习赛\"), fillHeight: true)", "if model.practiceSeasonYear == 2022",
+                           "maintenancePanel", "matchTimelinePanel", "DSPanel(title: tr(\"比赛时间线\"))",
                            "PracticeMatchTimeline(model: model)"], in: operationSource),
-              "Drive keeps the two top columns (driving | practice) and puts the Match Timeline after them as its own full-width row")
-        check(sourceOrder(["DSPanel(title: tr(\"练习赛\"))", "if model.practiceSeasonYear == 2022", "matchTimelinePanel"],
+              "Drive keeps the two top columns (driving | practice + maintenance) and puts the Match Timeline after them as its own full-width row")
+        check(sourceOrder(["DSPanel(title: tr(\"练习赛\"), fillHeight: true)", "if model.practiceSeasonYear == 2022", "maintenancePanel", "matchTimelinePanel"],
                           in: operationSource) &&
               operationSource.components(separatedBy: "matchTimelinePanel").count - 1 == 2,
-              "the 2022 Timeout panel stays in the practice column and the timeline panel is defined and used exactly once")
+              "the 2022 Timeout and Robot Maintenance panels stay in the practice column and the timeline panel is defined and used exactly once")
         check(!operationSource.contains("practiceTimingPanel"),
               "the old practice timing panel is removed")
         check(!operationSource.contains("subtitle: tr(\"比赛时间线\")") &&
@@ -2284,8 +2284,10 @@ struct UIStateTests {
         check(permissionsSource.contains("Button(tr(\"请求输入监控权限\")) {\n                    model.shortcuts.requestPermissionWithRecovery(requestAccess: { CGRequestListenEventAccess() })\n                }") &&
               permissionsSource.components(separatedBy: "CGRequestListenEventAccess").count - 1 == 1 &&
               !shortcutsSource.contains("CGRequestListenEventAccess") && !permissionsSource.contains("CGRequestPostEventAccess") &&
-              permissionsSource.contains("Privacy_ListenEvent") && permissionsSource.contains("model.shortcuts.currentEvidence"),
-              "only the explicit request button asks for Input Monitoring and the badge uses runtime evidence")
+              permissionsSource.contains("Privacy_ListenEvent") && permissionsSource.contains("model.shortcuts.currentEvidence") &&
+              permissionsSource.contains("Button(tr(\"重新检测\")) { model.shortcuts.refresh() }") &&
+              !shortcutsSource.contains("tccutil"),
+              "only the explicit request button asks for Input Monitoring and the badge and recheck use runtime evidence")
 
         // 防火墙与本地网络：徽章读取启动级真实证据，不再把未检测写成永久状态
         check(permissionsSource.contains("DSBadge(text: firewallEvidence.badge") &&

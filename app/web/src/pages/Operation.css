@@ -2,8 +2,9 @@
 .scroll-page { padding: 24px; display: flex; flex-direction: column; align-items: stretch; gap: 18px; }
 .grow { flex: 1 1 0; min-width: 0; }
 
-.op-columns { display: flex; align-items: flex-start; gap: 18px; }
+.op-columns { display: flex; align-items: stretch; gap: 18px; }
 .op-column { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: stretch; gap: 18px; }
+.op-panel-fill { flex: 1 0 auto; }
 
 /* Drive mode rows: symbol 19pt in a 26pt slot, title 14/semibold, radio symbol 13pt. */
 .mode-rows { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
@@ -21,13 +22,13 @@
 .mode-row[aria-pressed="true"] .mode-check { color: var(--accent); }
 
 /* Alliance station groups */
-.alliance-groups { display: flex; align-items: flex-start; gap: 12px; }
-.alliance-group { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+.alliance-groups { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px; }
+.alliance-group { flex: 1 1 130px; min-width: 0; display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
 .alliance-title { color: var(--text-primary); }
 .alliance-group.blue .alliance-title { color: var(--alliance-blue); }
 .alliance-group.red .alliance-title { color: var(--alliance-red); }
 
-.maintenance-actions { display: flex; align-items: center; gap: 12px; }
+.maintenance-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .maintenance-error { color: var(--danger); }
 .room-lock-banner {
   display: flex; align-items: center; flex-wrap: wrap; gap: 10px;

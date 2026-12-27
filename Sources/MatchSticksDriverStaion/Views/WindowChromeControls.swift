@@ -3,7 +3,8 @@ import DSCore
 
 // MARK: - 主窗口右上角的窗口级操作区（迷你驾驶台入口 / 更新角标 / GitHub Star）
 //
-// 由 WindowChromeAccessory 装进标题栏右端。入口点击经窗口流：打开 Mini 并收起主窗（Mini 关闭即返回）。
+// 放在主内容区顶部标题行右端，与页面标题垂直居中对齐，顶部与右侧保持与窗口其余控件统一的视觉边距，
+// 同时让顶部标题栏完全留白，不影响窗口拖动、缩放、全屏与双击标题栏。
 
 struct WindowChromeControls: View {
     let windowFlow: DriverStationWindowFlow
@@ -20,6 +21,5 @@ struct WindowChromeControls: View {
             UpdateBadge(flow: updates.flow) { updates.requestRestartAndRelaunch() }
             GitHubStarButton()
         }
-        .padding(.leading, 12)
     }
 }

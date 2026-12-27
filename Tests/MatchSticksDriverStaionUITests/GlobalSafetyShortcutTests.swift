@@ -33,6 +33,37 @@ final class TestStopTap: GlobalStopTap {
 }
 
 @MainActor
+private final class CachedPermissionStopTap: GlobalStopTap {
+    var systemGranted: Bool
+    var secureInputActive = false
+    var isEnabled = false
+    var canEnable = true
+    private(set) var installs = 0
+    private(set) var permissionCacheInvalidations = 0
+    private let cacheClock: () -> TimeInterval
+    private lazy var preflightCache = ListenAccessPreflightCache(ttl: 0.2, now: cacheClock, query: { [unowned self] in
+        self.systemGranted
+    })
+
+    init(systemGranted: Bool, cacheClock: @escaping () -> TimeInterval) {
+        self.systemGranted = systemGranted
+        self.cacheClock = cacheClock
+    }
+
+    var permissionGranted: Bool { preflightCache.value() }
+    func invalidatePermissionCache() {
+        preflightCache.invalidate()
+        permissionCacheInvalidations += 1
+    }
+    func install(_ receive: @escaping (CGEventType, CGEvent) -> Void) {
+        installs += 1
+        isEnabled = permissionGranted && canEnable
+    }
+    func reenable() { isEnabled = permissionGranted && canEnable }
+    func invalidate() { isEnabled = false }
+}
+
+@MainActor
 private final class StopDraftTarget: NSObject {
     var submissions = 0
     @objc func submit(_ sender: NSTextField) { submissions += 1 }
@@ -42,7 +73,7 @@ private final class StopDraftTarget: NSObject {
 func globalSafetyShortcutTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
     let suite = TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.stop-keys")
     defer { TestSettingsSuite.delete(suite.name) }
-    func model(_ tap: TestStopTap? = nil) -> DSModel {
+    func model(_ tap: GlobalStopTap? = nil) -> DSModel {
         let ds = DSModel(settingsDefaults: suite.defaults, persistenceEnabled: false, globalStopTap: tap ?? TestStopTap())
         ds.commState = .connected(host: "192.0.2.2") // documentation address, inert model without start()
         ds.hidPoller = { [] }
@@ -376,6 +407,294 @@ func globalSafetyShortcutTests(_ check: @MainActor (@autoclosure () -> Bool, Str
         check(secureBanner.shortcuts.currentEvidence == .secureInput &&
               secureBanner.globalStopExplanation == GlobalStopEvidence.secureInputReason,
               "secure input explanation takes priority in the shared stop-gate banner")
+    }
+
+    // 截止边界与日志真实性（#528）：注入时钟与假 tap，不真实等待 120 秒
+    do {
+        let permissionTimeoutText = tr("输入监控自动检测超时，仍未授权；开启后请点击「重新检测」。")
+        let tapUnavailableText = tr("输入监控已授权，但监听器未启动，无法使能机器人。请重新检测，必要时退出并重新打开应用。")
+        func newLogs(_ ds: DSModel, from start: Int) -> [String] {
+            ds.dsEvents.dropFirst(start).map(\.text)
+        }
+        func beginPoll(_ tap: TestStopTap, start: TimeInterval = 1_700_000_000)
+            -> (ds: DSModel, setElapsed: (TimeInterval) -> Void, requests: () -> Int) {
+            tap.permissionGranted = false
+            let ds = model(tap)
+            var elapsed: TimeInterval = 0
+            var requests = 0
+            ds.shortcuts.openListenSettings = {}
+            ds.shortcuts.now = { Date(timeIntervalSince1970: start + elapsed) }
+            ds.shortcuts.requestPermissionWithRecovery(requestAccess: { requests += 1; return false })
+            check(ds.shortcuts.hasActivePermissionPoll && requests == 1 && !ds.globalEstopReady,
+                  "permission poll fixture starts active and fail-closed")
+            return (ds, { elapsed = $0 }, { requests })
+        }
+
+        let earlyTap = TestStopTap(enabled: false)
+        let early = beginPoll(earlyTap)
+        early.setElapsed(119.5)
+        earlyTap.permissionGranted = true
+        let earlyLogStart = early.ds.dsEvents.count
+        early.ds.shortcuts.pollPermissionRecoveryTick()
+        check(early.ds.shortcuts.currentEvidence == .ready && early.ds.globalEstopReady &&
+              !early.ds.shortcuts.hasActivePermissionPoll && earlyTap.installs == 1 &&
+              newLogs(early.ds, from: earlyLogStart).isEmpty && !early.ds.enabled &&
+              !early.ds.estopEngaged && early.requests() == 1,
+              "#528 截止前恢复只安装监听并停止轮询，不写超时日志也不自动使能")
+
+        let edgeTap = TestStopTap(enabled: false)
+        let edge = beginPoll(edgeTap)
+        edge.setElapsed(119.999)
+        let edgePreLogStart = edge.ds.dsEvents.count
+        edge.ds.shortcuts.pollPermissionRecoveryTick()
+        check(edge.ds.shortcuts.hasActivePermissionPoll && !edge.ds.globalEstopReady &&
+              newLogs(edge.ds, from: edgePreLogStart).isEmpty,
+              "#528 截止前 1ms 尚未授权时不提前判超时")
+        edge.setElapsed(120)
+        edgeTap.permissionGranted = true
+        let edgeLogStart = edge.ds.dsEvents.count
+        edge.ds.shortcuts.pollPermissionRecoveryTick()
+        check(edge.ds.shortcuts.currentEvidence == .ready && edge.ds.globalEstopReady &&
+              !edge.ds.shortcuts.hasActivePermissionPoll && edgeTap.installs == 1 &&
+              newLogs(edge.ds, from: edgeLogStart).isEmpty && !edge.ds.enabled && !edge.ds.estopEngaged,
+              "#528 恰好在截止时刻恢复权限时刷新成功且不写超时未授权日志")
+
+        for delay: TimeInterval in [0.5, 17.0] {
+            let delayedTap = TestStopTap(enabled: false)
+            let delayed = beginPoll(delayedTap)
+            delayed.setElapsed(120 + delay)
+            delayedTap.permissionGranted = true
+            let logStart = delayed.ds.dsEvents.count
+            delayed.ds.shortcuts.pollPermissionRecoveryTick()
+            check(delayed.ds.shortcuts.currentEvidence == .ready && delayed.ds.globalEstopReady &&
+                  !delayed.ds.shortcuts.hasActivePermissionPoll && delayedTap.installs == 1 &&
+                  newLogs(delayed.ds, from: logStart).isEmpty && !delayed.ds.enabled &&
+                  !delayed.ds.estopEngaged,
+                  "#528 主线程延迟超过截止时刻后才发现已授权时按当前真实状态恢复（延迟 \(delay)s）")
+        }
+
+        let deniedTap = TestStopTap(enabled: false)
+        let denied = beginPoll(deniedTap)
+        denied.setElapsed(119.5)
+        let deniedPreLogStart = denied.ds.dsEvents.count
+        denied.ds.shortcuts.pollPermissionRecoveryTick()
+        check(denied.ds.shortcuts.hasActivePermissionPoll && !denied.ds.globalEstopReady &&
+              newLogs(denied.ds, from: deniedPreLogStart).isEmpty,
+              "#528 截止前未授权保持轮询且不误报超时")
+        denied.setElapsed(120)
+        let deniedLogStart = denied.ds.dsEvents.count
+        denied.ds.shortcuts.pollPermissionRecoveryTick()
+        let deniedLogs = newLogs(denied.ds, from: deniedLogStart)
+        check(!denied.ds.shortcuts.hasActivePermissionPoll &&
+              denied.ds.shortcuts.currentEvidence == .permissionRequired &&
+              !denied.ds.globalEstopReady && !denied.ds.canEnable &&
+              deniedLogs.count == 1 && deniedLogs.first?.hasSuffix(permissionTimeoutText) == true &&
+              denied.requests() == 1,
+              "#528 权限确实未授予时超时只写一次准确的未授权原因")
+        denied.ds.setEnabled(true)
+        check(!denied.ds.enabled && !denied.ds.canEnable, "#528 超时后使能门禁仍 fail-closed")
+        denied.setElapsed(400)
+        let deniedRepeatLogStart = denied.ds.dsEvents.count
+        denied.ds.shortcuts.pollPermissionRecoveryTick()
+        check(newLogs(denied.ds, from: deniedRepeatLogStart).isEmpty && denied.requests() == 1,
+              "#528 超时停止后再次进入 tick 不重复写超时日志也不重发权限请求")
+
+        let securePollTap = TestStopTap(enabled: false)
+        let securePoll = beginPoll(securePollTap)
+        securePollTap.permissionGranted = true
+        securePollTap.secureInputActive = true
+        securePoll.setElapsed(2)
+        let secureEarlyLogStart = securePoll.ds.dsEvents.count
+        securePoll.ds.shortcuts.pollPermissionRecoveryTick()
+        check(securePoll.ds.shortcuts.currentEvidence == .secureInput &&
+              !securePoll.ds.globalEstopReady && !securePoll.ds.canEnable &&
+              securePoll.ds.shortcuts.hasActivePermissionPoll &&
+              securePollTap.installs == 1 && newLogs(securePoll.ds, from: secureEarlyLogStart).isEmpty,
+              "#528 已授权但 Secure Input 未解除时按 secureInput 证据保持未就绪并继续有界等待")
+        securePollTap.secureInputActive = false
+        securePoll.setElapsed(118)
+        let secureRecoverLogStart = securePoll.ds.dsEvents.count
+        securePoll.ds.shortcuts.pollPermissionRecoveryTick()
+        check(securePoll.ds.shortcuts.currentEvidence == .ready && securePoll.ds.globalEstopReady &&
+              !securePoll.ds.shortcuts.hasActivePermissionPoll &&
+              newLogs(securePoll.ds, from: secureRecoverLogStart).isEmpty && !securePoll.ds.enabled,
+              "#528 截止前解除 Secure Input 后自动恢复监听且不写超时日志")
+
+        for (label, elapsedAtTick) in [("exact-deadline", 120.0), ("main-thread-delay", 131.5)] {
+            let secDeadlineTap = TestStopTap(enabled: false)
+            let secDeadline = beginPoll(secDeadlineTap)
+            secDeadlineTap.permissionGranted = true
+            secDeadlineTap.secureInputActive = true
+            secDeadline.setElapsed(1)
+            secDeadline.ds.shortcuts.pollPermissionRecoveryTick()
+            secDeadline.setElapsed(elapsedAtTick)
+            let logStart = secDeadline.ds.dsEvents.count
+            secDeadline.ds.shortcuts.pollPermissionRecoveryTick()
+            let logs = newLogs(secDeadline.ds, from: logStart)
+            let expectedLog = tr("输入监控自动检测超时：%@", GlobalStopEvidence.secureInputReason)
+            check(!secDeadline.ds.shortcuts.hasActivePermissionPoll &&
+                  secDeadline.ds.shortcuts.currentEvidence == .secureInput &&
+                  !secDeadline.ds.globalEstopReady && !secDeadline.ds.canEnable &&
+                  logs.count == 1 && logs.first?.hasSuffix(expectedLog) == true &&
+                  logs.first?.hasSuffix(permissionTimeoutText) == false &&
+                  secDeadline.requests() == 1,
+                  "#528 截止时 Secure Input 阻断记真实原因而非仍未授权（\(label)）")
+            secDeadline.ds.setEnabled(true)
+            check(!secDeadline.ds.enabled, "#528 Secure Input 超时后使能仍被拒绝（\(label)）")
+            secDeadlineTap.secureInputActive = false
+            let afterLogStart = secDeadline.ds.dsEvents.count
+            secDeadline.ds.shortcuts.refresh()
+            secDeadline.ds.shortcuts.pollPermissionRecoveryTick()
+            check(secDeadline.ds.globalEstopReady && secDeadline.ds.shortcuts.currentEvidence == .ready &&
+                  !secDeadline.ds.shortcuts.hasActivePermissionPoll && !secDeadline.ds.enabled &&
+                  newLogs(secDeadline.ds, from: afterLogStart).isEmpty,
+                  "#528 Secure Input 超时后手动恢复不写误导日志也不自动使能（\(label)）")
+        }
+
+        for (label, elapsedAtTick) in [("exact-deadline", 120.0), ("main-thread-delay", 126.25)] {
+            let tapFail = TestStopTap(enabled: false)
+            tapFail.canEnable = false
+            let failedListener = beginPoll(tapFail)
+            tapFail.permissionGranted = true
+            failedListener.setElapsed(1)
+            let earlyLogStart = failedListener.ds.dsEvents.count
+            failedListener.ds.shortcuts.pollPermissionRecoveryTick()
+            check(tapFail.installs == 1 && failedListener.ds.shortcuts.currentEvidence == .tapUnavailable &&
+                  !failedListener.ds.globalEstopReady && !failedListener.ds.canEnable &&
+                  failedListener.ds.shortcuts.hasActivePermissionPoll &&
+                  newLogs(failedListener.ds, from: earlyLogStart).isEmpty,
+                  "#528 监听器未启动时轮询按 tapUnavailable 保持 fail-closed（\(label)）")
+            failedListener.setElapsed(elapsedAtTick)
+            let logStart = failedListener.ds.dsEvents.count
+            failedListener.ds.shortcuts.pollPermissionRecoveryTick()
+            let logs = newLogs(failedListener.ds, from: logStart)
+            let expectedLog = tr("输入监控自动检测超时：%@", tapUnavailableText)
+            check(!failedListener.ds.shortcuts.hasActivePermissionPoll &&
+                  failedListener.ds.shortcuts.currentEvidence == .tapUnavailable &&
+                  !failedListener.ds.globalEstopReady && !failedListener.ds.canEnable &&
+                  logs.count == 1 && logs.first?.hasSuffix(expectedLog) == true &&
+                  logs.first?.hasSuffix(permissionTimeoutText) == false &&
+                  failedListener.requests() == 1,
+                  "#528 监听器未启动的超时日志说明监听器原因而非仍未授权（\(label)）")
+            failedListener.ds.setEnabled(true)
+            check(!failedListener.ds.enabled, "#528 监听器未启动超时后使能仍被拒绝（\(label)）")
+        }
+
+        let lateInstallTap = TestStopTap(enabled: false)
+        lateInstallTap.canEnable = false
+        let lateInstall = beginPoll(lateInstallTap)
+        lateInstallTap.permissionGranted = true
+        lateInstall.setElapsed(119)
+        lateInstall.ds.shortcuts.pollPermissionRecoveryTick()
+        lateInstallTap.canEnable = true
+        lateInstall.setElapsed(120)
+        let lateInstallLogStart = lateInstall.ds.dsEvents.count
+        lateInstall.ds.shortcuts.pollPermissionRecoveryTick()
+        check(lateInstall.ds.shortcuts.currentEvidence == .ready && lateInstall.ds.globalEstopReady &&
+              !lateInstall.ds.shortcuts.hasActivePermissionPoll && !lateInstall.ds.enabled &&
+              newLogs(lateInstall.ds, from: lateInstallLogStart).isEmpty,
+              "#528 监听器启动失败在截止时刻恢复时不写超时失败日志")
+
+        var cacheClock: TimeInterval = 100
+        let cachedTap = CachedPermissionStopTap(systemGranted: false, cacheClock: { cacheClock })
+        let cachedDS = model(cachedTap)
+        check(!cachedTap.permissionGranted && !cachedDS.globalEstopReady,
+              "#528 缓存夹具先缓存未授权 false")
+        cacheClock += 0.05
+        cachedTap.systemGranted = true
+        cachedDS.shortcuts.refresh()
+        check(cachedDS.globalEstopReady && cachedTap.installs == 1 &&
+              cachedTap.permissionCacheInvalidations > 0 && !cachedDS.enabled &&
+              cachedDS.shortcuts.currentEvidence == .ready,
+              "#528 手动 refresh 先失效权限预检缓存，立即安装新授权监听而不读陈旧 false")
+
+        let recheckTap = TestStopTap(enabled: false)
+        let recheck = beginPoll(recheckTap)
+        recheck.ds.shortcuts.refresh()
+        recheck.ds.shortcuts.refresh()
+        check(recheck.ds.shortcuts.hasActivePermissionPoll && !recheck.ds.globalEstopReady &&
+              recheckTap.installs == 0, "#528 未授权时重复手动刷新保持轮询且不创建监听")
+        recheckTap.permissionGranted = true
+        recheck.ds.shortcuts.refresh()
+        let recheckLogStart = recheck.ds.dsEvents.count
+        recheck.ds.shortcuts.refresh()
+        recheck.ds.shortcuts.pollPermissionRecoveryTick()
+        recheck.ds.shortcuts.pollPermissionRecoveryTick()
+        check(recheck.ds.globalEstopReady && !recheck.ds.shortcuts.hasActivePermissionPoll &&
+              recheckTap.installs == 1 && newLogs(recheck.ds, from: recheckLogStart).isEmpty &&
+              !recheck.ds.enabled,
+              "#528 轮询中手动恢复立即停轮询，重复 refresh 与迟到 tick 幂等无副作用")
+
+        let cancelTap = TestStopTap(enabled: false)
+        let cancelled = beginPoll(cancelTap)
+        cancelled.setElapsed(30)
+        cancelled.ds.shortcuts.stopPermissionPolling()
+        cancelTap.permissionGranted = true
+        cancelled.setElapsed(300)
+        let cancelLogStart = cancelled.ds.dsEvents.count
+        cancelled.ds.shortcuts.pollPermissionRecoveryTick()
+        check(!cancelled.ds.shortcuts.hasActivePermissionPoll && cancelTap.installs == 0 &&
+              !cancelled.ds.globalEstopReady && newLogs(cancelled.ds, from: cancelLogStart).isEmpty,
+              "#528 主动取消轮询后迟到 tick 完全无效")
+        cancelled.ds.shortcuts.refresh()
+        check(cancelled.ds.globalEstopReady && cancelTap.installs == 1 && !cancelled.ds.enabled &&
+              newLogs(cancelled.ds, from: cancelLogStart).isEmpty,
+              "#528 取消轮询后手动 refresh 恢复监听且不补写超时日志")
+
+        let uninstallTap = TestStopTap(enabled: false)
+        let uninstalling = beginPoll(uninstallTap)
+        uninstalling.setElapsed(10)
+        uninstalling.ds.shortcuts.uninstall()
+        uninstallTap.permissionGranted = true
+        uninstalling.setElapsed(500)
+        let uninstallLogStart = uninstalling.ds.dsEvents.count
+        uninstalling.ds.shortcuts.pollPermissionRecoveryTick()
+        check(!uninstalling.ds.shortcuts.hasActivePermissionPoll && uninstallTap.installs == 0 &&
+              newLogs(uninstalling.ds, from: uninstallLogStart).isEmpty,
+              "#528 uninstall 停止轮询后迟到 tick 不复活监听也不写超时日志")
+
+        let restartTap = TestStopTap(enabled: false)
+        restartTap.permissionGranted = false
+        let restartBase = Date(timeIntervalSince1970: 1_700_100_000)
+        var restartNow = restartBase
+        var restartRequests = 0
+        var restartOpens = 0
+        let restarting = model(restartTap)
+        restarting.shortcuts.openListenSettings = { restartOpens += 1 }
+        restarting.shortcuts.now = { restartNow }
+        restarting.shortcuts.requestPermissionWithRecovery(requestAccess: { restartRequests += 1; return false })
+        restartNow = restartBase.addingTimeInterval(60)
+        restarting.shortcuts.requestPermissionWithRecovery(requestAccess: { restartRequests += 1; return false })
+        check(restartRequests == 2 && restartOpens == 2 && restarting.shortcuts.hasActivePermissionPoll,
+              "#528 轮询中再次显式请求会重启一次有界轮询并重算截止")
+        restartNow = restartBase.addingTimeInterval(125)
+        let restartEarlyLogStart = restarting.dsEvents.count
+        restarting.shortcuts.pollPermissionRecoveryTick()
+        check(restarting.shortcuts.hasActivePermissionPoll && !restarting.globalEstopReady &&
+              newLogs(restarting, from: restartEarlyLogStart).isEmpty,
+              "#528 重启后的轮询不使用旧截止误报超时")
+        restartNow = restartBase.addingTimeInterval(180)
+        let restartTimeoutLogStart = restarting.dsEvents.count
+        restarting.shortcuts.pollPermissionRecoveryTick()
+        let restartLogs = newLogs(restarting, from: restartTimeoutLogStart)
+        check(!restarting.shortcuts.hasActivePermissionPoll && !restarting.globalEstopReady &&
+              restartLogs.count == 1 && restartLogs.first?.hasSuffix(permissionTimeoutText) == true &&
+              restartRequests == 2,
+              "#528 重启后的轮询在新截止准确超时一次且轮询不发权限请求")
+
+        let activeGrantTap = TestStopTap(enabled: false)
+        activeGrantTap.permissionGranted = false
+        let activeGrant = model(activeGrantTap)
+        var activeGrantReq = 0
+        var activeGrantOpen = 0
+        activeGrant.shortcuts.openListenSettings = { activeGrantOpen += 1 }
+        activeGrant.shortcuts.now = { restartBase }
+        activeGrant.shortcuts.requestPermissionWithRecovery(requestAccess: { activeGrantReq += 1; return false })
+        activeGrantTap.permissionGranted = true
+        activeGrant.shortcuts.requestPermissionWithRecovery(requestAccess: { activeGrantReq += 1; return true })
+        check(activeGrantReq == 1 && activeGrantOpen == 1 && activeGrant.globalEstopReady &&
+              !activeGrant.shortcuts.hasActivePermissionPoll && !activeGrant.enabled,
+              "#528 轮询中再次点击时已获授权则直接恢复监听，不重发请求也不开设置页")
     }
 
     autoSimNT4LoopbackTests(check)

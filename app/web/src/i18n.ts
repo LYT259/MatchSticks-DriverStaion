@@ -14,6 +14,7 @@ const en: Record<string, string> = {
   "设置": "Settings",
   "操作": "Operation",
   "监测": "Monitoring",
+  "扩展": "Extensions",
   "尚未设置队伍": "No team set",
   "仅供练习与调试": "Practice and debugging only",
   // status bar

@@ -199,8 +199,8 @@ export function OperationPage({ status, derived, onNavigate }: PageProps) {
         </div>
       ) : null}
       <div className="op-columns">
-        <div className="op-column">
-          <Panel title={t("驾驶模式")}>
+        <div className="op-column" data-testid="operation-left-column">
+          <Panel title={t("驾驶模式")} className="op-panel-fill">
             <div className={derived.configLocked ? "mode-rows is-disabled" : "mode-rows"} title={roomLockTitle}>
               {MODES.map((m) => {
                 const selected = status.mode === m.mode;
@@ -232,24 +232,9 @@ export function OperationPage({ status, derived, onNavigate }: PageProps) {
               </div>
             </div>
           </Panel>
-          <Panel title={t("机器人维护")} subtitle={t("重启会中断控制。请先确认机器人已失能。")}>
-            <div className="maintenance-actions">
-              <button type="button" className="btn" data-testid="restart-code" disabled={maintenanceDisabled} title={roomLockTitle} onClick={() => { setMaintenanceError(null); setConfirm("restart"); }}>
-                <Symbol name="arrow.clockwise" size={12} weight="medium" />{t("重启机器人程序")}
-              </button>
-              <button type="button" className="btn" data-testid="reboot-controller" disabled={maintenanceDisabled} title={roomLockTitle} onClick={() => { setMaintenanceError(null); setConfirm("reboot"); }}>
-                <Symbol name="power" size={12} weight="medium" />{t("重启控制器")}
-              </button>
-            </div>
-            {maintenanceError ? (
-              <div className="maintenance-error callout" role="alert" data-testid="maintenance-error">
-                {maintenanceError}
-              </div>
-            ) : null}
-          </Panel>
         </div>
-        <div className="op-column">
-          <Panel title={t("练习赛")}>
+        <div className="op-column" data-testid="operation-right-column">
+          <Panel title={t("练习赛")} className="op-panel-fill">
             <div className="practice-cards">
               <div className="practice-card navy"><span className="card-title">{t("自动阶段")}</span><span className="card-clock">{practiceClock(cards.auto)}</span></div>
               <div className="practice-card blue"><span className="card-title">Teleop</span><span className="card-clock">{practiceClock(cards.teleop)}</span></div>
@@ -284,6 +269,21 @@ export function OperationPage({ status, derived, onNavigate }: PageProps) {
                 <Symbol name="play.circle" size={12} weight="medium" />{t("开始练习赛")}
               </button>
             )}
+          </Panel>
+          <Panel title={t("机器人维护")} subtitle={t("重启会中断控制。请先确认机器人已失能。")}>
+            <div className="maintenance-actions">
+              <button type="button" className="btn" data-testid="restart-code" disabled={maintenanceDisabled} title={roomLockTitle} onClick={() => { setMaintenanceError(null); setConfirm("restart"); }}>
+                <Symbol name="arrow.clockwise" size={12} weight="medium" />{t("重启机器人程序")}
+              </button>
+              <button type="button" className="btn" data-testid="reboot-controller" disabled={maintenanceDisabled} title={roomLockTitle} onClick={() => { setMaintenanceError(null); setConfirm("reboot"); }}>
+                <Symbol name="power" size={12} weight="medium" />{t("重启控制器")}
+              </button>
+            </div>
+            {maintenanceError ? (
+              <div className="maintenance-error callout" role="alert" data-testid="maintenance-error">
+                {maintenanceError}
+              </div>
+            ) : null}
           </Panel>
         </div>
       </div>

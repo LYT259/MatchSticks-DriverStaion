@@ -9,6 +9,10 @@ enum GlobalStopEvidence {
     static var secureInputReason: String {
         tr("macOS 安全输入正在阻止全局停机键。请退出密码输入或关闭终端的安全键盘输入，然后重新检测。")
     }
+
+    static var tapUnavailableReason: String {
+        tr("输入监控已授权，但监听器未启动，无法使能机器人。请重新检测，必要时退出并重新打开应用。")
+    }
 }
 
 @MainActor
@@ -195,7 +199,16 @@ final class ShortcutManager: NSObject {
         if now() >= pollDeadline {
             stopPermissionPolling()
             refresh()
-            model?.log(tr("输入监控自动检测超时，仍未授权；开启后请点击「重新检测」。"))
+            switch currentEvidence {
+            case .ready:
+                return
+            case .permissionRequired:
+                model?.log(tr("输入监控自动检测超时，仍未授权；开启后请点击「重新检测」。"))
+            case .secureInput:
+                model?.log(tr("输入监控自动检测超时：%@", GlobalStopEvidence.secureInputReason))
+            case .tapUnavailable:
+                model?.log(tr("输入监控自动检测超时：%@", GlobalStopEvidence.tapUnavailableReason))
+            }
             return
         }
         if tap.permissionGranted { refresh() }
@@ -206,8 +219,7 @@ final class ShortcutManager: NSObject {
         switch currentEvidence {
         case .ready: return ""
         case .secureInput: return GlobalStopEvidence.secureInputReason
-        case .tapUnavailable:
-            return tr("输入监控已授权，但监听器未启动，无法使能机器人。请重新检测，必要时退出并重新打开应用。")
+        case .tapUnavailable: return GlobalStopEvidence.tapUnavailableReason
         case .permissionRequired: return SafetyGate.globalEstopUnavailableReason
         }
     }
@@ -233,12 +245,15 @@ final class ShortcutManager: NSObject {
     var isReady: Bool { currentEvidence == .ready }
 
     func refresh() {
+        // 显式刷新先取最新权限（重新检测 / 回前台 / 页面出现），高频 globalEstopReady 读取仍走 #494 TTL 缓存
+        tap.invalidatePermissionCache()
         if evidence == .ready && liveEvidence != .ready { recoverDisabledTap() }
         if tap.permissionGranted && !tap.isEnabled {
             tap.install { [weak self] type, event in self?.receive(type, event) }
         }
         if !tap.permissionGranted { tap.invalidate() }
         publishEvidence()
+        if isReady { stopPermissionPolling() }
     }
 
     private func publishEvidence() {

@@ -134,6 +134,7 @@ async function loadFrontendHarness() {
     export { referenceStatus, referenceAIFixture } from "./reference";
     export { SafetyBar } from "./shell/SafetyBar";
     export { StatusBar } from "./shell/StatusBar";
+    export { Sidebar } from "./shell/Sidebar";
     export { PermissionsPage } from "./pages/PermissionsPage";
     export * as OperationModule from "./pages/OperationPage";
     export { OperationPage } from "./pages/OperationPage";
@@ -943,6 +944,61 @@ if (HAS_NODE_MODULES) {
         if (lang === "en") {
           assert.equal(mod.hasCJK(bar.html), false, `${item.aiState} 英文模式不得泄漏中文`);
         }
+      }
+    }
+  });
+
+  test("2026-12-26 桌面布局调整：侧栏独立扩展分组与驾驶页机器人维护移至右栏", async () => {
+    const { mod, render } = await harnessPromise;
+    const connected = mod.referenceStatus("connected");
+    const roomActive = { role: "host", stage: "inRoom", controlsLocked: true, run: { state: "running" } };
+    const aiHost = { ...mod.referenceAIFixture("controlling").hostFixture, loading: false, stale: false, loadError: null };
+
+    for (const [lang, expectedGroups] of [
+      ["zh", ["操作", "监测", "扩展"]],
+      ["en", ["Operation", "Monitoring", "Extensions"]],
+    ]) {
+      mod.forceLanguage(lang);
+      const sidebar = render(mod.Sidebar, {
+        current: "operation",
+        onSelect: () => {},
+        team: 1234,
+        room: roomActive,
+        ai: aiHost,
+      }, lang);
+      const html = sidebar.html;
+      const opIdx = html.indexOf('data-testid="nav-group-operation"');
+      const monIdx = html.indexOf('data-testid="nav-group-monitoring"');
+      const extIdx = html.indexOf('data-testid="nav-group-extensions"');
+      assert.ok(opIdx >= 0 && monIdx > opIdx && extIdx > monIdx, `${lang}: 侧栏应按 操作 -> 监测 -> 扩展 顺序分组`);
+      for (const title of expectedGroups) {
+        assert.ok(html.includes(`<h2 class="nav-group-title">${title}</h2>`), `${lang}: 缺少分组标题 ${title}`);
+      }
+      const roomIdx = html.indexOf('data-testid="nav-room"');
+      const aiIdx = html.indexOf('data-testid="nav-ai"');
+      const setupIdx = html.indexOf('data-testid="nav-setup"');
+      assert.ok(setupIdx > opIdx && setupIdx < monIdx, `${lang}: 连接应在操作分组内`);
+      assert.ok(roomIdx > extIdx && aiIdx > roomIdx, `${lang}: 联机练习赛与 AI 控制与权限应在扩展分组内`);
+      assert.match(html, /data-testid="nav-room"[\s\S]*?nav-dot live/, `${lang}: 联机房间状态提示应保留`);
+      assert.match(html, /data-testid="nav-ai"[\s\S]*?nav-dot danger/, `${lang}: AI 状态指示点应保留`);
+      if (lang === "en") {
+        assert.equal(mod.hasCJK(html), false, "英文侧栏不得泄漏中文");
+      }
+
+      const op = render(mod.OperationPage, { status: connected, derived: mod.derive(connected), onNavigate: () => {} }, lang);
+      const opHtml = op.html;
+      const leftIdx = opHtml.indexOf('data-testid="operation-left-column"');
+      const rightIdx = opHtml.indexOf('data-testid="operation-right-column"');
+      const restartIdx = opHtml.indexOf('data-testid="restart-code"');
+      const rebootIdx = opHtml.indexOf('data-testid="reboot-controller"');
+      const timelineTitle = lang === "zh" ? "比赛时间线" : "Match Timeline";
+      const timelineIdx = opHtml.indexOf(timelineTitle);
+      assert.ok(leftIdx >= 0 && rightIdx > leftIdx, `${lang}: 驾驶页应保留左右两栏`);
+      assert.ok(restartIdx > rightIdx && rebootIdx > rightIdx, `${lang}: 机器人维护应位于右栏`);
+      assert.ok(timelineIdx > rebootIdx, `${lang}: 比赛时间线应位于机器人维护下方并横跨两栏`);
+      assert.ok(opHtml.includes("op-panel-fill"), `${lang}: 左右栏顶部卡片应启用自然等高拉伸`);
+      if (lang === "en") {
+        assert.equal(mod.hasCJK(opHtml), false, "英文驾驶页不得泄漏中文");
       }
     }
   });

@@ -214,6 +214,40 @@ jobs:
           echo "Windows 覆盖：DSCore 协议/控制环/安全/日志/映射/迁移/双语/WebUI/SocketCompat（原生 Winsock）"
           echo "不覆盖：macOS App/SwiftUI/Sparkle/打包版 E2E —— 由 Mac 一键脚本 scripts/validate-all.sh 承担"
 
+      # #532：原先 Windows 工作流只跑 Swift DSCoreTests，漏掉 crates/mds-ble 的 Windows WinRT 后端。
+      # 这里在 Windows x64 原生 MSVC 环境检查（含默认 swift-ffi 与测试目标）、链接 Swift FFI DLL 并跑离线测试与 self-test；
+      # 不证明实体蓝牙射频互通（runner 无蓝牙适配器）。
+      - name: Verify Rust mds-ble Windows backend (check, tests, Swift FFI link and self-test)
+        shell: cmd
+        run: |
+          if not defined VCVARSALL (echo VCVARSALL was not located by the toolchain step & exit 1)
+          call "%VCVARSALL%" x64
+          if errorlevel 1 (echo vcvarsall.bat failed & exit 1)
+          if not defined SWIFT_RUNTIME_BIN (echo SWIFT_RUNTIME_BIN was not located by the toolchain step & exit 1)
+          set "PATH=%CD%\.build\debug;%SWIFT_ROOT%\bin;%SWIFT_RUNTIME_BIN%;%PATH%"
+          if not defined SDKROOT_VALUE (echo SDKROOT was not located by the toolchain step & exit 1)
+          set "SDKROOT=%SDKROOT_VALUE%"
+          where cargo >nul 2>&1
+          if errorlevel 1 if exist "%USERPROFILE%\.cargo\bin\cargo.exe" set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+          where cargo >nul 2>&1
+          if errorlevel 1 (echo cargo.exe not found on windows-2025 runner & exit 1)
+          rustc --version
+          if errorlevel 1 exit 1
+          cargo --version
+          if errorlevel 1 exit 1
+          swift build --product DSCoreBluetoothProtoFFI
+          if errorlevel 1 (echo DSCoreBluetoothProtoFFI build failed & exit 1)
+          if not exist ".build\debug\DSCoreBluetoothProtoFFI.dll" (echo DSCoreBluetoothProtoFFI.dll missing & dir .build\debug & exit 1)
+          if not exist ".build\debug\DSCoreBluetoothProtoFFI.lib" (echo DSCoreBluetoothProtoFFI.lib missing & dir .build\debug & exit 1)
+          cargo check --locked --manifest-path crates\mds-ble\Cargo.toml --target x86_64-pc-windows-msvc --all-targets
+          if errorlevel 1 exit 1
+          cargo test --locked --manifest-path crates\mds-ble\Cargo.toml --target x86_64-pc-windows-msvc
+          if errorlevel 1 exit 1
+          cargo test --locked --manifest-path crates\mds-ble\Cargo.toml --target x86_64-pc-windows-msvc --no-default-features
+          if errorlevel 1 exit 1
+          cargo run --locked --manifest-path crates\mds-ble\Cargo.toml --target x86_64-pc-windows-msvc --bin mds-ble-proto -- self-test
+          if errorlevel 1 exit 1
+
   linux-core:
     name: Linux · DSCoreTests (approved fallback)
     if: >-
