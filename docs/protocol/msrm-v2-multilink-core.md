@@ -72,11 +72,13 @@ matchID 在房间内单调不复用，phase 只能前进，同局 participants �
 
 同键不同载荷或无法一致的权威状态属于协议冲突。冲突路径进入 protocolConflict，普通发送被拒绝。房主在本机失能中止的同时推进权威 finished，向健康成员发送 abort 和绑定成员身份的 `Rejection.inconsistentState`，然后设置 `terminatedReason` 并输出 `roomTerminated` 事件，终结房间对象。
 
-成员直接检测到冲突时也终结；收到来源、membership 和 attachment 均匹配的 `Rejection.inconsistentState` 后，输出本机失能、清 Ready 和 `roomTerminated`，随后同样终止。该拒绝是退役证据，不是远程复位或控制命令。
+终态 `Rejection` 必须同时满足 `requestKind == .abort` 和 `reason == .inconsistentState`。`.abort` 不是成员可发出的请求类型，因此普通 Ready 等命令的同名拒绝只终止该请求，不终结房间。终态拒绝也遵守普通 attachment、身份和 messageID 窗口规则。
 
-终止后拒绝心跳、普通接收、状态写入、入房、重连和后续 Ready。`confirmedState`、`terminatedReason`、末次状态时间与 protocolConflict 快照仍可读取，但不允许半恢复。需要继续练习时必须创建新 roomID 和新房间对象。
+成员直接检测到冲突时也终结；收到来源、membership 和 attachment 均匹配的上述终态拒绝后，输出本机失能、清 Ready 和 `roomTerminated`，随后同样终止。该拒绝是退役证据，不是远程复位或控制命令。
 
-终态 abort、snapshot 和 Rejection 的 outbox 保留，允许 `completeOutbound` / `failOutbound` 排空，并允许既有 linkDown 事件交付。`completeOutbound` 仅在 registry 实际出队时生效；终止不通过清空关键帧队列实现。
+终止后拒绝心跳、普通接收、状态写入、入房、重连和后续 Ready。`confirmedState`、`terminatedReason`、末次状态时间与 protocolConflict 快照仍可读取，但不允许半恢复。`confirmedState` 是本机终止前最后采纳的状态，终止原因以 `terminatedReason` 为准。需要继续练习时必须创建新 roomID 和新房间对象。
+
+终态 abort、snapshot 和 Rejection 的指定 outbound 保留，其他旧业务队列清空。保留项在完成最后一条后才发出 linkDown；`failOutbound` 或队首超时则立即清理并置为 down。成员本地终止直接清空普通 outbox。`completeOutbound` 仅在 registry 实际出队时生效；终止不通过提前发出 linkDown 或误保留普通业务帧实现。
 
 ## 6. 去重与命令结果
 

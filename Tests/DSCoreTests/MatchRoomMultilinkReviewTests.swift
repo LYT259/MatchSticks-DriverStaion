@@ -713,14 +713,16 @@ func matchRoomMultilinkConflictRecoveryReviewTests() {
     let match = reviewState(match: true, revision: 5)
     _ = reviewReceive(&member, reviewStateMessage(match, kind: .matchStart, messageID: 1), at: 0)
     _ = reviewReceive(&member, reviewLog(messageID: 2, text: "first"), at: 0)
+    _ = member.send(.emergency(reviewIncident(origin: reviewMember)), to: .host, at: 0.05)
     let changed = reviewLog(messageID: 2, text: "changed")
     _ = reviewReceive(&member, changed, on: reviewLink(.wifi), at: 0.1)
     check(!reviewHasLocalAbort(reviewReceive(&member, changed, on: reviewLink(.bluetooth), at: 0.2)),
           "P2 review an already latched conflict does not repeatedly emit local abort")
     check(member.terminatedReason == .messageConflict
           && member.localSnapshot.presence == .protocolConflict
-          && member.localSnapshot.participatingMatchID == nil,
-          "P2 fourth review member conflict terminates the old room object")
+          && member.localSnapshot.participatingMatchID == nil
+          && member.pathSnapshots(for: .host).allSatisfy { $0.queuedFrames == 0 },
+          "P2 fourth review member conflict terminates the old room object and clears ordinary outbox")
     let lobby = reviewState(revision: 6)
     let accept = reviewJoinAccept(hostAttachment: 2, memberAttachment: 2, state: lobby, messageID: 10)
     let rejoin = member.prepareRejoin(attachmentID: 2)
@@ -1071,6 +1073,10 @@ func matchRoomMultilinkConflictIsolationReviewTests() {
             $0.link == frame.link && $0.queuedFrames > 0
         })
     }), "P2 fourth review terminal abort remains queued for real transport completion")
+    check(!host.poll(at: 0.3).contains(where: {
+        if case .linkDown(let id, _) = $0, id.memberID == reviewOtherMember { return true }
+        return false
+    }), "P2 fifth review terminal links stay drainable until their final outbound completes")
     var abortApplications = 0
     for frame in abortFrames {
         let effects = healthy.receive(frame.encoded, on: reviewLink(frame.link.kind), at: 0.4)
@@ -1083,6 +1089,12 @@ func matchRoomMultilinkConflictIsolationReviewTests() {
           "P2 second review healthy member leaves the aborted match")
     check(healthy.terminatedReason == .inconsistentState,
           "P2 fourth review authoritative terminal rejection retires the member room object")
+    let drained = host.poll(at: 0.4)
+    check(drained.filter {
+        if case .linkDown(let id, _) = $0, id.memberID == reviewOtherMember { return true }
+        return false
+    }.count == 3 && host.pathSnapshots(for: reviewOtherMember).allSatisfy { $0.queuedFrames == 0 },
+          "P2 fifth review terminal links emit linkDown only after the final completion")
     var lobby = reviewState(revision: 10)
     lobby = lobby.settingReady(true, for: .host)!
     check(!host.updateAuthoritativeState(lobby, at: 0.5)
@@ -1633,4 +1645,101 @@ func matchRoomMultilinkReplayOverflowReviewTests() {
     check(afterOverflow.effects.contains(where: {
         if case .rejected("incidentReplayRestart") = $0 { return true }; return false
     }), "P2 fourth review direct queue overflow invalidates the replay cursor")
+}
+
+func matchRoomMultilinkTerminalMarkerReviewTests() {
+    var member = reviewAggregator()
+    var host = reviewAggregator(local: .host, peer: reviewMember)
+    guard let request = member.makeMessage(.ready, body: .readyRequest(true)),
+          let requestBytes = reviewOutbounds(member.send(.ordinary(request), to: .host, at: 0)).first?.encoded else {
+        check(false, "P2 fifth review ordinary rejection request fixture")
+        return
+    }
+    _ = host.receive(requestBytes, on: reviewLink(member: reviewMember), at: 0)
+    let rejection = ReviewMSRM.Rejection(targetMemberID: reviewMember,
+                                         targetMembershipID: reviewMembership(reviewMember),
+                                         targetAttachmentID: 1, requestMessageID: request.key.messageID,
+                                         requestKind: .ready, reason: .inconsistentState)
+    let response = reviewMessage(kind: .rejected, body: .rejection(rejection), messageID: 1)
+    guard let recorded = host.recordResult(response, for: request.key),
+          let responseBytes = reviewOutbounds(host.send(.ordinary(recorded), to: reviewMember, at: 0.1)).first?.encoded else {
+        check(false, "P2 fifth review ordinary rejection response fixture")
+        return
+    }
+    let ordinary = member.receive(responseBytes, on: reviewLink(), at: 0.1)
+    check(reviewAccepted(ordinary) && member.terminatedReason == nil
+          && member.peerSnapshot(for: .host)?.presence == .online,
+          "P2 fifth review ordinary inconsistentState rejection does not terminate the room")
+
+    let terminalRejection = ReviewMSRM.Rejection(targetMemberID: reviewMember,
+        targetMembershipID: reviewMembership(reviewMember), targetAttachmentID: 1,
+        requestMessageID: request.key.messageID, requestKind: .abort, reason: .inconsistentState)
+    let terminalMessage = reviewMessage(kind: .rejected, body: .rejection(terminalRejection),
+                                        messageID: host.nextOutgoingMessageID)
+    guard let terminalBytes = reviewOutbounds(host.send(.ordinary(terminalMessage), to: reviewMember,
+                                                       at: 0.2)).first?.encoded else {
+        check(false, "P2 fifth review terminal marker response fixture")
+        return
+    }
+    let terminal = member.receive(terminalBytes, on: reviewLink(), at: 0.2)
+    check(terminal.contains(where: {
+        if case .roomTerminated(.inconsistentState) = $0 { return true }; return false
+    }) && member.terminatedReason == .inconsistentState,
+          "P2 fifth review reserved abort rejection is an explicit terminal marker")
+
+    var old = reviewAggregator(dedupWindow: 2)
+    _ = reviewReceive(&old, reviewLog(messageID: 100, text: "high"), at: 0)
+    let late = reviewReceive(&old, terminalMessage, at: 0.3)
+    check(late.contains(where: {
+        if case .late(_, "outsideWindow") = $0 { return true }; return false
+    }) && old.terminatedReason == nil,
+          "P2 fifth review terminal marker obeys the ordinary message window")
+}
+
+private func reviewConflictRegistry() -> (registry: MatchRoomMultilinkPathRegistry,
+                                          link: MatchRoomMultilinkPath.LinkID,
+                                          outbound: MatchRoomMultilinkPath.Outbound) {
+    var registry = MatchRoomMultilinkPathRegistry(limits: .init(maxFrames: 2, maxBytes: 4_096, maxAge: 2))
+    let link = reviewLink(.ethernet, member: reviewMember)
+    _ = registry.register(link, at: 0)
+    let message = reviewMessage(sender: reviewMember, kind: .ready, body: .readyRequest(true), messageID: 1)
+    let effects = registry.send(.ordinary(message), to: reviewMember, at: 0)
+    guard case .enqueue(let outbound)? = effects.first else { preconditionFailure("outbound fixture") }
+    registry.markProtocolConflict(for: reviewMember, reason: "messageConflict",
+                                  retainOutboundIDs: [outbound.id])
+    return (registry, link, outbound)
+}
+
+func matchRoomMultilinkConflictDrainReviewTests() {
+    var drained = reviewConflictRegistry()
+    check(drained.registry.poll(at: 0.1).isEmpty,
+          "P2 fifth review retained terminal frames do not report linkDown before draining")
+    check(drained.registry.complete(drained.outbound.id, at: 0.1)
+          && drained.registry.snapshot(for: reviewMember).first?.queuedFrames == 0
+          && drained.registry.snapshot(for: reviewMember).first?.state == .down
+          && drained.registry.poll(at: 0.2).contains(where: {
+              if case .linkDown(drained.link, _) = $0 { return true }; return false
+          }), "P2 fifth review the last terminal completion emits one consistent linkDown")
+
+    var failed = reviewConflictRegistry()
+    _ = failed.registry.fail(failed.outbound.id, at: 0.1, reason: "writeFailed")
+    check(failed.registry.snapshot(for: reviewMember).first?.state == .down
+          && failed.registry.snapshot(for: reviewMember).first?.queuedFrames == 0,
+          "P2 fifth review failed terminal write clears remaining queue and marks down")
+
+    var stalled = reviewConflictRegistry()
+    _ = stalled.registry.poll(at: 3)
+    check(stalled.registry.snapshot(for: reviewMember).first?.state == .down
+          && stalled.registry.snapshot(for: reviewMember).first?.queuedFrames == 0,
+          "P2 fifth review stalled terminal queue times out and marks down")
+}
+
+func matchRoomMultilinkDirectLobbyReadyReviewTests() {
+    var member = reviewAggregator()
+    _ = reviewReceive(&member, reviewStateMessage(reviewMatchState(id: 1, phase: .auto, revision: 5),
+                                                  kind: .matchStart, messageID: 1), at: 0)
+    _ = reviewReceive(&member, reviewStateMessage(reviewState(ready: true, revision: 6),
+                                                  kind: .snapshot, messageID: 2), at: 0.1)
+    check(member.acknowledgeLocalReady() && member.localSnapshot.isReady,
+          "P2 fifth review direct match-to-lobby state allows explicit Ready in the same frame")
 }

@@ -97,6 +97,7 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
         var lastPacketAt: TimeInterval?
         var outbox: [MatchRoomMultilinkPath.Outbound] = []
         var queuedBytes = 0
+        var downReason: String?
     }
 
     public let limits: MatchRoomMultilinkPath.Limits
@@ -152,15 +153,21 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
 
     private mutating func takeDown(_ id: MatchRoomMultilinkPath.LinkID,
                                    state: MatchRoomMultilinkPath.State, reason: String,
-                                   reports: Bool = true, preserveOutbox: Bool = false) {
-        guard var link = links[id], link.state != .down, link.state != .protocolConflict else { return }
-        link.state = state
-        if !preserveOutbox {
+                                   reports: Bool = true, retainOutboundIDs: Set<UInt64>? = nil) {
+        guard var link = links[id], link.state != .down else { return }
+        if let retainOutboundIDs {
+            link.outbox = link.outbox.filter { retainOutboundIDs.contains($0.id) }
+            link.queuedBytes = link.outbox.reduce(0) { $0 + $1.encoded.count }
+        } else {
             link.outbox.removeAll()
             link.queuedBytes = 0
         }
+        link.downReason = reason
+        link.state = state
         links[id] = link
-        if reports { pendingEffects.append(.linkDown(id, reason: reason)) }
+        if reports && (retainOutboundIDs == nil || link.outbox.isEmpty) {
+            pendingEffects.append(.linkDown(id, reason: reason))
+        }
     }
 
     public mutating func remove(_ id: MatchRoomMultilinkPath.LinkID, at now: TimeInterval) {
@@ -250,7 +257,13 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
             guard var link = links[id], let index = link.outbox.firstIndex(where: { $0.id == outboundID }) else { continue }
             let removed = link.outbox.remove(at: index)
             link.queuedBytes -= removed.encoded.count
-            links[id] = link
+            if link.state == .protocolConflict && link.outbox.isEmpty {
+                link.state = .down
+                links[id] = link
+                pendingEffects.append(.linkDown(id, reason: link.downReason ?? "protocolConflict"))
+            } else {
+                links[id] = link
+            }
             return true
         }
         return false
@@ -272,7 +285,7 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
     }
 
     public mutating func markProtocolConflict(for memberID: MatchRoomMemberID, reason: String,
-                                              preserveOutbox: Bool = false) {
+                                              retainOutboundIDs: Set<UInt64>? = nil) {
         let candidates: [MatchRoomMultilinkPath.LinkID] = links.values.map(\.id).filter {
             $0.memberID == memberID
         }
@@ -280,7 +293,7 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
             first.kind.priority == second.kind.priority
                 ? first.instanceID < second.instanceID : first.kind.priority < second.kind.priority
         }
-        for id in ids { takeDown(id, state: .protocolConflict, reason: reason, preserveOutbox: preserveOutbox) }
+        for id in ids { takeDown(id, state: .protocolConflict, reason: reason, retainOutboundIDs: retainOutboundIDs) }
     }
 
     public mutating func removePeer(memberID: MatchRoomMemberID) {
@@ -300,7 +313,8 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
             if $0.key.memberID != $1.key.memberID { return $0.key.memberID < $1.key.memberID }
             return $0.key.instanceID < $1.key.instanceID
         }) {
-            guard link.state == .available, let oldest = link.outbox.first, now >= oldest.enqueuedAt,
+            guard link.state == .available || link.state == .protocolConflict,
+                  let oldest = link.outbox.first, now >= oldest.enqueuedAt,
                   now - oldest.enqueuedAt > limits.maxAge else { continue }
             takeDown(id, state: .down, reason: "queueStalled", reports: false)
             effects.append(.linkDown(id, reason: "queueStalled"))

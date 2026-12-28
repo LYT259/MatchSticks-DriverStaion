@@ -434,7 +434,10 @@ public struct MatchRoomMultilinkAggregator: Sendable {
                   id.instanceID > peer.pendingRejoinInstances[id.kind] ?? 0 else { return false }
         }
         if pendingRejoinAttachment != nil, id.instanceID <= pendingRejoinInstances[id.kind] ?? 0 { return false }
+        let previousLinks = Set(availableLinks(for: id.memberID))
         guard registry.register(id, at: now) else { return false }
+        let currentLinks = Set(availableLinks(for: id.memberID))
+        for removed in previousLinks.subtracting(currentLinks) { handleRegistryLinkDown(removed) }
         if pendingRejoinAttachment != nil { pendingRejoinLinks.insert(id) }
         return true
     }
@@ -817,12 +820,25 @@ public struct MatchRoomMultilinkAggregator: Sendable {
             return effects
         }
         if localMemberID != .host, message.kind == .rejected,
-           case .rejection(let terminal) = message.body, terminal.reason == .inconsistentState {
+           case .rejection(let terminal) = message.body,
+           terminal.reason == .inconsistentState, terminal.requestKind == .abort {
             guard terminal.targetMemberID == localMemberID,
                   terminal.targetMembershipID == localMembershipID,
                   terminal.targetAttachmentID == localAttachmentID else {
                 return [.rejected("rejectionSource")]
             }
+            localAbortReason = .inconsistentState
+            if peer.highestMessageID > 0, message.key.messageID < peer.highestMessageID,
+               peer.highestMessageID - message.key.messageID >= UInt64(dedupWindow) {
+                return [.late(message.key, reason: "outsideWindow")]
+            }
+            peer.seen[message.key] = Receipt(encoded: encoded)
+            peer.highestMessageID = max(peer.highestMessageID, message.key.messageID)
+            peer.seen = peer.seen.filter { key, _ in
+                peer.highestMessageID >= key.messageID
+                    && peer.highestMessageID - key.messageID < UInt64(dedupWindow)
+            }
+            peers[link.memberID] = peer
             localAbortReason = .inconsistentState
             localReadyRecoveryRequired = true
             localReady = false
@@ -1003,10 +1019,9 @@ public struct MatchRoomMultilinkAggregator: Sendable {
             effects.append(.localDisableAndAbort(localMemberID, .hostAborted))
             effects.append(.clearReady(localMemberID))
         }
-        let didAbortMatch = previousMatch != nil && localParticipatingMatchID != previousMatch
         if state.matchID == nil, state.phase == nil, state.revision > (previousRevision ?? 0),
-           !didAbortMatch, pendingRejoinAttachment == nil, let previousAbortReason,
-           previousAbortReason != .messageConflict, previousAbortReason != .inconsistentState {
+           pendingRejoinAttachment == nil, previousAbortReason != nil || previousMatch != nil,
+           previousAbortReason.map({ $0 != .messageConflict && $0 != .inconsistentState }) ?? true {
             localAbortReason = nil
             localAbortedMatchID = nil
             localReadyRecoveryRequired = true
@@ -1197,16 +1212,16 @@ public struct MatchRoomMultilinkAggregator: Sendable {
             applyRemoteState(next, to: &other, at: nil, acknowledged: false)
             peers[otherID] = other
         }
-        guard let message = makeStateMessage(next.matchID != nil ? .abort : .snapshot) else {
+        guard let stateMessage = makeStateMessage(next.matchID != nil ? .abort : .snapshot) else {
             return terminateRoom(reason, at: now, effects: effects)
         }
         for otherID in peers.keys.sorted() where otherID != memberID && peers[otherID]?.invalidatedReason == nil {
-            effects.append(contentsOf: route(.ordinary(message), to: otherID, at: now))
+            effects.append(contentsOf: route(.ordinary(stateMessage), to: otherID, at: now))
             guard let other = peers[otherID] else { continue }
             let rejection = MatchRoomMultilinkProtocol.Rejection(
                 targetMemberID: otherID, targetMembershipID: other.membershipID,
                 targetAttachmentID: other.attachmentID, requestMessageID: message.key.messageID,
-                requestKind: message.kind, reason: .inconsistentState)
+                requestKind: .abort, reason: .inconsistentState)
             if let terminal = makeMessage(.rejected, body: .rejection(rejection)) {
                 effects.append(contentsOf: route(.ordinary(terminal), to: otherID, at: now))
             }
@@ -1226,7 +1241,14 @@ public struct MatchRoomMultilinkAggregator: Sendable {
             other.invalidatedReason = reason
             other.presence = .protocolConflict
             peers[otherID] = other
-            registry.markProtocolConflict(for: otherID, reason: reason.rawValue, preserveOutbox: true)
+            let retained: Set<UInt64>? = localMemberID == .host
+                ? Set(effects.compactMap {
+                    if case .enqueue(let outbound) = $0 { return outbound.id }
+                    return nil
+                })
+                : nil
+            registry.markProtocolConflict(for: otherID, reason: reason.rawValue,
+                                          retainOutboundIDs: retained)
         }
         return effects + [.roomTerminated(reason)]
     }
