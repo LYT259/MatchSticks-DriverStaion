@@ -1613,6 +1613,8 @@ private func verifySafetyAdapterStaticGuard() {
           "MatchRoomSafetyAdapter.swift 绝不在 withSafetyLock 内执行 enqueueEmergencyOutbound")
     check(callsInsideBlock(code, needle: "handoffOutbound(", lockMarkers: ["withSafetyLock {", "withSafetyLock { ()"]) == 0,
           "MatchRoomSafetyAdapter.swift 绝不在 withSafetyLock 内调用 handoffOutbound")
+    check(callsInsideBlock(code, needle: "outboundSink(", lockMarkers: ["withSafetyLock {", "withSafetyLock { ()"]) == 0,
+          "MatchRoomSafetyAdapter.swift 绝不在 withSafetyLock 内调用 outboundSink")
     // 确认 actuationLock 保护区与 network handoff 严格分离
     check(!code.contains("actuationLock.lock()\n        handoffOutbound"),
           "MatchRoomSafetyAdapter.swift 绝不在 actuationLock 内派发网络")
@@ -1972,4 +1974,305 @@ func matchRoomSafetyMSRMv2WireIntegrationTests() {
     } else {
         check(false, "CoreBridge 接收标准 MSRM v2 急停线缆帧失败：\(wireRx)")
     }
+}
+
+// MARK: - 套件 8：MSRM v2 P2 多路汇聚器（MatchRoomMultilinkAggregator）正式对接回归
+
+func matchRoomSafetyP2AggregatorBridgeTests() {
+    let roomID = MatchRoomID(rawValue: 0x00B2_C3D4_E5F6_0708)
+    // 仿真参数：仅用于确定性测试，不是生产默认值。
+    let timings = MatchRoomMultilinkAggregator.Timings(
+        heartbeatInterval: 0.1, proofLifetime: 0.3, peerTimeout: 0.8, stateConfirmationTimeout: 0.5
+    )
+    let limits = MatchRoomMultilinkPath.Limits(maxFrames: 32, maxBytes: 32_768, maxAge: 2.0)
+
+    // 8A. 链路类型与中止原因 1:1 语义隔离校验
+    for kind in MatchRoomMultilinkPath.Kind.allCases {
+        check(MatchRoomEmergencyLinkKind(kind).msrmV2PathKind == kind,
+              "P4 <-> P2 链路类型 1:1 互转（\(kind.jsonName)）")
+    }
+    check(MatchRoomLinkLossReason(multilinkAbortReason: .hostAborted) == nil,
+          "P2 .hostAborted 绝不映射为 roomLinkLoss，必须走独立 hostAbortedMatch")
+    check(MatchRoomLinkLossReason(multilinkAbortReason: .allLinksLost) == .allLinksLost
+          && MatchRoomLinkLossReason(multilinkAbortReason: .heartbeatExpired) == .heartbeatExpired
+          && MatchRoomLinkLossReason(multilinkAbortReason: .inconsistentState) == .inconsistentState
+          && MatchRoomLinkLossReason(multilinkAbortReason: .messageConflict) == .inconsistentState
+          && MatchRoomLinkLossReason(multilinkAbortReason: .stateUnconfirmed) == .inconsistentState,
+          "P2 房间失联/心跳超时/状态冲突中止原因准确映射为 roomLinkLoss 细分项")
+
+    // 8B. 六节点真实 MatchRoomMultilinkAggregator + MatchRoomSafetyAdapter 三路多播与严格顺序
+    let order = OrderedEventLog()
+    let hostID = MatchRoomMemberID.host
+    let hostM = safetyMembership(201)
+    let memberIDs = (2...6).map { safetyMemberID(UInt32($0)) }
+    let memberMs = Dictionary(uniqueKeysWithValues: memberIDs.map { ($0, safetyMembership(UInt64(200 + $0.rawValue))) })
+
+    var hostAgg = MatchRoomMultilinkAggregator(
+        roomID: roomID, localMemberID: hostID, localMembershipID: hostM.msrmV2MembershipID,
+        localAttachmentID: 1, timings: timings, queueLimits: limits, dedupWindow: 16
+    )
+    let hostSink = MockLocalSafetySink(label: "p2Host", log: order)
+    let hostAdapter = MatchRoomSafetyAdapter(sink: hostSink, transportPort: nil,
+                                             dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true)
+    hostAdapter.activateHostRoom(roomID: roomID, membershipID: hostM)
+
+    var memberAggs: [MatchRoomMemberID: MatchRoomMultilinkAggregator] = [:]
+    var memberSinks: [MatchRoomMemberID: MockLocalSafetySink] = [:]
+    var memberAdapters: [MatchRoomMemberID: MatchRoomSafetyAdapter] = [:]
+    for mid in memberIDs {
+        let mem = memberMs[mid]!
+        _ = hostAgg.addPeer(memberID: mid, membershipID: mem.msrmV2MembershipID, attachmentID: 1, at: 0)
+        hostAdapter.registerPeer(memberID: mid, membershipID: mem, online: true)
+        var agg = MatchRoomMultilinkAggregator(
+            roomID: roomID, localMemberID: mid, localMembershipID: mem.msrmV2MembershipID,
+            localAttachmentID: 1, timings: timings, queueLimits: limits, dedupWindow: 16
+        )
+        _ = agg.addPeer(memberID: hostID, membershipID: hostM.msrmV2MembershipID, attachmentID: 1, at: 0)
+        for kind in MatchRoomMultilinkPath.Kind.allCases {
+            _ = hostAgg.registerLink(MatchRoomMultilinkPath.LinkID(memberID: mid, kind: kind, instanceID: 1), at: 0)
+            _ = agg.registerLink(MatchRoomMultilinkPath.LinkID(memberID: hostID, kind: kind, instanceID: 1), at: 0)
+        }
+        let sink = MockLocalSafetySink(label: "p2M\(mid.rawValue)", log: order)
+        let adapter = MatchRoomSafetyAdapter(sink: sink, transportPort: nil,
+                                             dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true)
+        adapter.activateMemberRoom(roomID: roomID, memberID: mid, membershipID: mem, hostMembershipID: hostM)
+        memberAggs[mid] = agg
+        memberSinks[mid] = sink
+        memberAdapters[mid] = adapter
+    }
+
+    // 成员 5（未分配、未 Ready、大厅空闲）按下 Space -> 本机先完成停机，随后 P2 汇聚器才向三路生成 .enqueue 帧
+    let m5 = safetyMemberID(5)
+    order.reset()
+    var m5Agg = memberAggs[m5]!
+    let m5Trigger = memberAdapters[m5]!.triggerLocalEmergency(through: &m5Agg, at: 0.1) { out in
+        order.append("p2M5:outbound.\(out.link.kind.jsonName)")
+    }
+    memberAggs[m5] = m5Agg
+    if let inc = m5Trigger.result.incident {
+        check(m5Trigger.result.localLatched && inc.originMemberID == m5 && inc.incidentSequence == 1,
+              "成员 5 通过 P2 汇聚器触发急停事件键正确")
+    } else {
+        check(false, "成员 5 触发本地急停应成功")
+    }
+    check(m5Trigger.outboundsToSend.count == 3,
+          "成员 5 急停通过 P2 汇聚器复制到全部 3 条链路（实际 \(m5Trigger.outboundsToSend.count)）")
+    let m5SinkIdx = order.all.firstIndex { $0.hasPrefix("p2M5:sink.emergency:") }
+    let m5OutIdx = order.all.firstIndex { $0.hasPrefix("p2M5:outbound.") }
+    check(m5SinkIdx != nil && m5OutIdx != nil && m5SinkIdx! < m5OutIdx!,
+          "P2 出站严格晚于本机急停安全落点（\(order.all)）")
+
+    // 房主经真实 P2 Aggregator 收到成员 5 的三路急停副本（蓝牙首达，以太网/Wi-Fi 重复）
+    order.reset()
+    var hostRelayOutbounds: [MatchRoomMultilinkPath.Outbound] = []
+    let orderedM5Outs = m5Trigger.outboundsToSend.sorted { $0.link.kind.rawValue > $1.link.kind.rawValue } // bluetooth first
+    for (idx, out) in orderedM5Outs.enumerated() {
+        let linkAtHost = MatchRoomMultilinkPath.LinkID(memberID: m5, kind: out.link.kind, instanceID: 1)
+        let rxEffects = hostAgg.receive(out.encoded, on: linkAtHost, at: 0.12 + Double(idx) * 0.01)
+        let outcome = hostAdapter.consumeMultilinkEffects(
+            rxEffects, fromLink: linkAtHost, deliveredByMembershipID: memberMs[m5]!.msrmV2MembershipID
+        ) { relayed in
+            order.append("p2Host:relay.\(relayed.link.memberID.rawValue).\(relayed.link.kind.jsonName)")
+            hostRelayOutbounds.append(relayed)
+        }
+        if idx == 0 {
+            check(outcome.appliedEmergencies.count == 1 && outcome.outboundsToSend.count == 15,
+                  "房主首份蓝牙急停触发 1 次本机急停并产生 5 成员×3 路=15 份转发帧（实际 \(outcome.outboundsToSend.count)）")
+        } else {
+            check(outcome.appliedEmergencies.isEmpty && outcome.outboundsToSend.isEmpty,
+                  "房主收到后续重复链路副本零重复锁存、零重复扇出")
+        }
+    }
+    let hostSinkIdx = order.all.firstIndex { $0.hasPrefix("p2Host:sink.emergency:") }
+    let hostRelayIdx = order.all.firstIndex { $0.hasPrefix("p2Host:relay.") }
+    check(hostSinkIdx != nil && hostRelayIdx != nil && hostSinkIdx! < hostRelayIdx!,
+          "房主消费 P2 效果严格先执行本机安全停机再释放转发帧（\(order.all.prefix(4))）")
+    check(hostSink.emergencyCallCount == 1, "房主三路收帧只执行 1 次本机安全落点")
+
+    // 把房主的 15 份转发帧投递给 5 位成员的真实 P2 Aggregator + P4 适配层
+    for relay in hostRelayOutbounds {
+        let target = relay.link.memberID
+        var agg = memberAggs[target]!
+        let hostLinkAtMember = MatchRoomMultilinkPath.LinkID(memberID: hostID, kind: relay.link.kind, instanceID: 1)
+        let effects = agg.receive(relay.encoded, on: hostLinkAtMember, at: 0.15)
+        memberAggs[target] = agg
+        _ = memberAdapters[target]!.consumeMultilinkEffects(
+            effects, fromLink: hostLinkAtMember, deliveredByMembershipID: hostM.msrmV2MembershipID
+        )
+    }
+    for mid in memberIDs {
+        check(memberSinks[mid]!.emergencyCallCount == 1
+              && memberAdapters[mid]!.readOnlySafetySnapshot().stopSemantics.roomGlobalEmergencyLatched,
+              "六节点成员 \(mid.rawValue) 经真实 P2 汇聚器三路交付后恰好锁存 1 次")
+    }
+
+    // 单路 linkDown 不触发全链路停机；心跳超期 poll 产出 localDisableAndAbort(.heartbeatExpired) -> roomLinkLoss；
+    // hostAborted -> hostAbortedMatch；clearReady -> 仅清 Ready；roomTerminated -> 退役房间但保留既有急停锁存
+    let m2 = safetyMemberID(2)
+    let m2Adapter = memberAdapters[m2]!
+    let m2Sink = memberSinks[m2]!
+    let disableBeforeLinkDown = m2Sink.disableCallHistory.count
+    _ = m2Adapter.consumeMultilinkEffects([
+        .linkDown(MatchRoomMultilinkPath.LinkID(memberID: hostID, kind: .ethernet, instanceID: 1), reason: "cableUnplugged")
+    ])
+    check(m2Sink.disableCallHistory.count == disableBeforeLinkDown,
+          "单路 P2 .linkDown 不触发全链路失联停机")
+
+    let clearOutcome = m2Adapter.consumeMultilinkEffects([.clearReady(m2)])
+    check(clearOutcome.clearedLocalReady && m2Sink.disableCallHistory.count == disableBeforeLinkDown,
+          "P2 .clearReady 仅清除 Ready，不误触发失能")
+
+    let hostAbortOutcome = m2Adapter.consumeMultilinkEffects([.localDisableAndAbort(m2, .hostAborted)])
+    check(hostAbortOutcome.localStopSemantics == [.hostAbortedMatch]
+          && m2Adapter.readOnlySafetySnapshot().stopSemantics.lastStopSemantic == MatchRoomStopSemantic.hostAbortedMatch.rawValue,
+          "P2 .localDisableAndAbort(.hostAborted) 精确映射为 hostAbortedMatch，不混同失联或急停")
+
+    // 真实 P2 poll 心跳超期触发 .localDisableAndAbort(.heartbeatExpired)
+    var m2Agg = memberAggs[m2]!
+    let timeoutEffects = m2Agg.poll(at: 5.0)
+    memberAggs[m2] = m2Agg
+    let timeoutOutcome = m2Adapter.consumeMultilinkEffects(timeoutEffects)
+    check(timeoutOutcome.localStopSemantics.contains(.roomLinkLoss)
+          && m2Adapter.readOnlySafetySnapshot().stopSemantics.roomGlobalEmergencyLatched,
+          "P2 真实心跳超时触发 roomLinkLoss 失能，且绝不清除既有急停锁存")
+
+    let termOutcome = m2Adapter.consumeMultilinkEffects([.roomTerminated(.inconsistentState)])
+    check(termOutcome.roomTerminatedReason == .inconsistentState
+          && m2Adapter.readOnlySafetySnapshot().sessionStage == "destroyed"
+          && m2Adapter.readOnlySafetySnapshot().stopSemantics.roomGlobalEmergencyLatched,
+          "P2 .roomTerminated 退役房间会话，且绝不解除本机已经存在的急停锁存")
+
+    // 8C. 真实 P2 incidentReplayBatch 重连补送与人工复位保留去重历史
+    let replayRoomID = MatchRoomID(rawValue: 0x00B2_C3D4_E5F6_0709)
+    let rHostM = safetyMembership(221)
+    let rM6 = safetyMemberID(6)
+    let rM6M = safetyMembership(226)
+    var rHostAgg = MatchRoomMultilinkAggregator(
+        roomID: replayRoomID, localMemberID: hostID, localMembershipID: rHostM.msrmV2MembershipID,
+        localAttachmentID: 1, timings: timings, queueLimits: limits, dedupWindow: 16
+    )
+    _ = rHostAgg.addPeer(memberID: rM6, membershipID: rM6M.msrmV2MembershipID, attachmentID: 1, at: 0)
+    let rHostAdapter = MatchRoomSafetyAdapter(sink: MockLocalSafetySink(label: "rHost"),
+                                              dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true)
+    rHostAdapter.activateHostRoom(roomID: replayRoomID, membershipID: rHostM)
+    rHostAdapter.registerPeer(memberID: rM6, membershipID: rM6M, online: false)
+
+    // 成员 6 离线期间房主按 Space，记录进房主 P2 历史（成员 6 当前无链路，出站 0）
+    let offlineTrigger = rHostAdapter.triggerLocalEmergency(through: &rHostAgg, at: 1.0)
+    // 房主在无目标链路时需将事件送入 P2 历史，验证成员 6 上线后的 incidentReplayBatch 补送
+    if let hostInc = offlineTrigger.result.incident {
+        _ = rHostAgg.send(.emergency(hostInc.msrmV2Incident), to: rM6, at: 1.0)
+    }
+    // 成员 6 上线并挂通新链路
+    let m6HostLink = MatchRoomMultilinkPath.LinkID(memberID: rM6, kind: .wifi, instanceID: 2)
+    _ = rHostAgg.registerLink(m6HostLink, at: 2.0)
+    rHostAdapter.registerPeer(memberID: rM6, membershipID: rM6M, online: true)
+    var rM6Agg = MatchRoomMultilinkAggregator(
+        roomID: replayRoomID, localMemberID: rM6, localMembershipID: rM6M.msrmV2MembershipID,
+        localAttachmentID: 1, timings: timings, queueLimits: limits, dedupWindow: 16
+    )
+    _ = rM6Agg.addPeer(memberID: hostID, membershipID: rHostM.msrmV2MembershipID, attachmentID: 1, at: 2.0)
+    let hostLinkAtM6 = MatchRoomMultilinkPath.LinkID(memberID: hostID, kind: .wifi, instanceID: 2)
+    _ = rM6Agg.registerLink(hostLinkAtM6, at: 2.0)
+    let rM6Sink = MockLocalSafetySink(label: "rM6")
+    let rM6Adapter = MatchRoomSafetyAdapter(sink: rM6Sink, dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true)
+    rM6Adapter.activateMemberRoom(roomID: replayRoomID, memberID: rM6, membershipID: rM6M, hostMembershipID: rHostM)
+
+    let batch1 = rHostAgg.incidentReplayBatch(to: rM6, after: nil, at: 2.1)
+    let replayFrames1: [MatchRoomMultilinkPath.Outbound] = batch1.effects.compactMap {
+        if case .enqueue(let out) = $0 { return out }
+        return nil
+    }
+    check(replayFrames1.count == 1, "P2 incidentReplayBatch 为重连成员 6 补送 1 条急停线缆帧")
+    for out in replayFrames1 {
+        rHostAgg.completeOutbound(out.id, at: 2.15)
+        let rx = rM6Agg.receive(out.encoded, on: hostLinkAtM6, at: 2.2)
+        _ = rM6Adapter.consumeMultilinkEffects(rx, fromLink: hostLinkAtM6, deliveredByMembershipID: rHostM.msrmV2MembershipID)
+    }
+    check(rM6Sink.emergencyCallCount == 1 && rM6Adapter.readOnlySafetySnapshot().stopSemantics.roomGlobalEmergencyLatched,
+          "重连成员 6 收到 P2 补送急停帧立即锁存")
+
+    // 成员 6 人工复位保留去重历史：再次补送旧帧绝不重新锁存，但房主触发的新急停（seq=2）立即再次锁存
+    check(rM6Adapter.performManualLocalReset(), "重连成员 6 本机人工复位成功")
+    if let oldFrame = replayFrames1.first {
+        let dupRx = rM6Agg.receive(oldFrame.encoded, on: hostLinkAtM6, at: 2.3)
+        let dupOutcome = rM6Adapter.consumeMultilinkEffects(dupRx, fromLink: hostLinkAtM6, deliveredByMembershipID: rHostM.msrmV2MembershipID)
+        check(dupOutcome.appliedEmergencies.isEmpty && !rM6Adapter.readOnlySafetySnapshot().stopSemantics.roomGlobalEmergencyLatched,
+              "人工复位后重收旧 P2 急停补送帧被去重忽略，不重复锁存")
+    }
+    let secondHostTrigger = rHostAdapter.triggerLocalEmergency(through: &rHostAgg, at: 2.5)
+    check(secondHostTrigger.outboundsToSend.count == 1, "房主再次触发新急停（seq=2）产出 1 条出站帧")
+    for out in secondHostTrigger.outboundsToSend {
+        let rx2 = rM6Agg.receive(out.encoded, on: hostLinkAtM6, at: 2.55)
+        _ = rM6Adapter.consumeMultilinkEffects(rx2, fromLink: hostLinkAtM6, deliveredByMembershipID: rHostM.msrmV2MembershipID)
+    }
+    check(rM6Sink.emergencyCallCount == 2 && rM6Adapter.readOnlySafetySnapshot().stopSemantics.roomGlobalEmergencyLatched,
+          "房主触发的新 P2 急停（seq=2）立即再次锁存已复位的成员 6")
+
+    // 8D. 真实 P2 Aggregator -> MatchRoomSafetyAdapter -> CoreBridge -> DSClient -> 回环 NI UDP 应答器
+    let robot = SafetyLoopbackRobot(log: nil)
+    guard robot.start() else {
+        check(false, "P2-P4 回环 NI 应答器启动失败")
+        return
+    }
+    defer { robot.stop() }
+    let client = DSClient()
+    client.updateConfig {
+        $0.manualIP = "127.0.0.1"
+        $0.controlPort = robot.controlPort
+        $0.responsePort = 0
+        $0.tcpPort = 0
+    }
+    let bridge = CoreBridge(client: client)
+    bridge.setProbeSession(true)
+    _ = bridge.configure(team: 0, manualIP: "127.0.0.1", protocolKind: 0)
+    bridge.start()
+    defer { bridge.stop() }
+
+    check(waitWithHeartbeat(bridge, timeout: 3.0) {
+        (try? AIJSON.decode(bridge.pollJSON()))?["commState"] == "connected"
+    }, "P2-P4 回环 NI 应答器与真实 CoreBridge 建立通信")
+    bridge.setControl(enabled: true, estop: false, mode: 0, alliance: 0)
+    check(waitWithHeartbeat(bridge, timeout: 2.0) { robot.samples.contains { $0.enabled && !$0.estop } },
+          "P2-P4 回环 NI 应答器观测到使能包")
+
+    let loopRoom = MatchRoomID(rawValue: 0x00B2_C3D4_E5F6_0710)
+    let loopHostM = safetyMembership(231)
+    let loopM2 = safetyMemberID(2)
+    let loopM2M = safetyMembership(232)
+    var loopHostAgg = MatchRoomMultilinkAggregator(
+        roomID: loopRoom, localMemberID: hostID, localMembershipID: loopHostM.msrmV2MembershipID,
+        localAttachmentID: 1, timings: timings, queueLimits: limits, dedupWindow: 16
+    )
+    _ = loopHostAgg.addPeer(memberID: loopM2, membershipID: loopM2M.msrmV2MembershipID, attachmentID: 1, at: 0)
+    let loopLink = MatchRoomMultilinkPath.LinkID(memberID: loopM2, kind: .ethernet, instanceID: 1)
+    _ = loopHostAgg.registerLink(loopLink, at: 0)
+
+    let loopCoreAdapter = MatchRoomSafetyAdapter(sink: CoreBridgeRoomSafetySink(core: bridge),
+                                                 dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true)
+    loopCoreAdapter.activateHostRoom(roomID: loopRoom, membershipID: loopHostM)
+    loopCoreAdapter.registerPeer(memberID: loopM2, membershipID: loopM2M, online: true)
+
+    let incomingInc = MatchRoomMultilinkProtocol.Incident(
+        roomID: loopRoom, originMemberID: loopM2, originMembershipID: loopM2M.msrmV2MembershipID, incidentSequence: 1
+    )
+    guard let wire = try? MatchRoomMultilinkCodec.encode(.emergency(incomingInc)) else {
+        check(false, "编码 P2-P4 回环急停线缆帧失败")
+        return
+    }
+    var relayObservedCoreEstopFirst = false
+    let hostRxEffects = loopHostAgg.receive(wire, on: loopLink, at: 0.5)
+    let hostOutcome = loopCoreAdapter.consumeMultilinkEffects(
+        hostRxEffects, fromLink: loopLink, deliveredByMembershipID: loopM2M.msrmV2MembershipID
+    ) { _ in
+        if !bridge.currentSnapshot.control.enabled && bridge.currentSnapshot.control.estop {
+            relayObservedCoreEstopFirst = true
+        }
+    }
+    check(hostOutcome.appliedEmergencies.count == 1 && hostOutcome.outboundsToSend.count == 1 && relayObservedCoreEstopFirst,
+          "真实 P2 Aggregator 收帧经 consumeMultilinkEffects 时，CoreBridge 在转发回调执行前已置 enabled=0 && estop=1")
+    check(waitWithHeartbeat(bridge, timeout: 2.0) { robot.samples.contains { !$0.enabled && $0.estop } },
+          "P2-P4 回环 NI 应答器观测到由真实 P2 汇聚器触发的 enabled=0 && estop=1 控制包")
+    check(!robot.samples.contains { $0.enabled && $0.estop },
+          "P2-P4 回环线缆上绝不存在 enabled=1 && estop=1 的非法组合包")
 }
