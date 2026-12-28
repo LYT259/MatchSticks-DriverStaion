@@ -663,6 +663,8 @@ private let roomTransportFiles = ["MatchRoomDiscovery.swift", "MatchRoomTranspor
 private let roomBluetoothCoreFiles = ["MatchRoomBluetoothEngine.swift", "MatchRoomBluetoothSAR.swift"]
 /// 蓝牙 Stage P0 发现编码与 RoomMeta（ADR-0030）：只允许 import Foundation，且额外禁止重连凭证、房间标识与任何帧/状态机。
 private let roomBluetoothDiscoveryFiles = ["MatchRoomBluetoothDiscovery.swift"]
+/// 多路全场急停纯协议域状态机（ADR-0031 Stage P4）：只允许 import Foundation，禁止控制符号/线程/套接字，且禁止远程复位与强制使能。
+private let roomEmergencyFiles = ["MatchRoomSafetyIncident.swift"]
 /// MSRM v2 纯协议核心（ADR-0031 P1）：急停只有独立事件，没有远程清除、复位或使能入口。
 private let roomMultilinkCoreFiles = ["MatchRoomMultilinkCodec.swift", "MatchRoomMultilinkFreshness.swift",
                                       "MatchRoomMultilinkProtocol.swift"]
@@ -690,6 +692,10 @@ private let roomDiscoveryForbiddenSymbols = ["ResumeToken", "MatchRoomFrame", "M
                                              "MatchRoomHost", "MatchRoomClient", "MatchRoomSender"]
 /// 蓝牙发现层（ADR-0030 §5）除既有发现禁词外，还禁止接触房间标识（广播包与 RoomMeta 绝不含 roomID 与 resumeToken）。
 private let roomBluetoothDiscoveryForbiddenSymbols = roomDiscoveryForbiddenSymbols + ["MatchRoomID", "roomID"]
+/// 全场急停语义层（ADR-0031 P4）除控制/线程/套接字禁词外，额外禁止远程复位、清除急停、远程解除锁存与强制使能入口。
+private let roomEmergencyForbiddenRemoteControlSymbols = ["remoteReset", "clearEmergency", "resetEmergency",
+                                                          "unlockEmergency", "remoteUnlock", "clearLatch",
+                                                          "forceEnable", "remoteEnable", "setEnabled"]
 /// 传输层与发现里不许直接写出 C 类型名。套接字地址这类类型要用 `SocketCompat` 的公开别名。
 /// Foundation 在 macOS / Linux 上顺带导出系统模块，`sockaddr_in` 写得出来也编得过；Windows 上它由 WinSDK 提供，
 /// 只 import Foundation 的文件编不过。这样的问题本机发现不了，只有 Windows runner 会红
@@ -762,6 +768,17 @@ func matchRoomSafetyBoundaryTests() {
         "BT.swift:2: references CoreBluetooth",
         "BT.swift:3: references roomID",
     ], "the bluetooth discovery guard catches CoreBluetooth and roomID in code, while ignoring comments")
+    // 急停语义层负样本自检（ADR-0031）：任何远程清除/复位/强制使能与真实控制符号都必须被守卫拦住。
+    let emergencyNeg = roomBoundaryScan(
+        "import Foundation\nfunc clearEmergency() {}\nfunc forceEnable() {}\nlet c = ControlWord()\n// clearEmergency ControlWord",
+        file: "E.swift",
+        extraSymbols: roomCoreForbiddenSymbols + roomEmergencyForbiddenRemoteControlSymbols
+    )
+    check(emergencyNeg.violations == [
+        "E.swift:2: references clearEmergency",
+        "E.swift:3: references forceEnable",
+        "E.swift:4: references ControlWord",
+    ], "the room emergency guard catches remote clear/reset, force-enable and real control symbols while ignoring comments")
     let multilinkGuard = roomBoundaryScan("let first = resetEmergency\nlet second = forceEnable\nlet third = DSClient()",
                                           file: "V2.swift", extraSymbols: roomMultilinkForbiddenSymbols)
     check(multilinkGuard.violations == [
@@ -789,11 +806,12 @@ func matchRoomSafetyBoundaryTests() {
         .union(roomTransportFiles)
         .union(roomBluetoothCoreFiles)
         .union(roomBluetoothDiscoveryFiles)
+        .union(roomEmergencyFiles)
         .union(roomMultilinkCoreFiles)
         .union(roomMultilinkDiscoveryFiles)
         .sorted()
     check(present == expectedFiles,
-          "the room sources are exactly the registered v1, Bluetooth P0 and MSRM v2 P1 files (found \(present))")
+          "the room sources are exactly the registered v1, Bluetooth P0, MSRM v2 P1 and P4 emergency incident files (found \(present))")
 
     // 纯核心：只 import Foundation，不碰套接字与线程，没有任何控制相关符号。这一条不因传输层的加入而放宽。
     var coreViolations: [String] = []
@@ -853,6 +871,25 @@ func matchRoomSafetyBoundaryTests() {
     check(bluetoothViolations.isEmpty,
           bluetoothViolations.isEmpty ? "the Bluetooth P0 sources import only Foundation, never touch platform Bluetooth/network/control/safety symbols, and discovery never references resumeToken or roomID"
                                       : "the Bluetooth P0 sources crossed the safety boundary: \(bluetoothViolations.prefix(6))")
+
+    // 全场急停语义层（ADR-0031 Stage P4）：只允许 import Foundation，禁止控制符号/线程/套接字，
+    // 且严禁任何远程复位、清除急停或强制使能入口。
+    var emergencyViolations: [String] = []
+    var emergencyLines = 0
+    for name in roomEmergencyFiles {
+        guard let text = try? String(contentsOf: sources.appendingPathComponent(name), encoding: .utf8) else {
+            emergencyViolations.append("\(name): unreadable")
+            continue
+        }
+        let scan = roomBoundaryScan(text, file: name, allowedImports: ["import Foundation"],
+                                    extraSymbols: roomCoreForbiddenSymbols + roomEmergencyForbiddenRemoteControlSymbols)
+        emergencyLines += scan.lines
+        emergencyViolations += scan.violations
+    }
+    check(emergencyLines > 200, "the room emergency incident source was actually scanned (\(emergencyLines) lines)")
+    check(emergencyViolations.isEmpty,
+          emergencyViolations.isEmpty ? "the room emergency source imports only Foundation, touches no control/socket/thread symbols, and exposes no remote reset, clear or force-enable API"
+                                      : "the room emergency source crossed the safety boundary: \(emergencyViolations.prefix(6))")
 
     var multilinkViolations: [String] = []
     var multilinkLines = 0
