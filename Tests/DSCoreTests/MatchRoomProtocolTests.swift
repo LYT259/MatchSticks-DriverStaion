@@ -658,7 +658,9 @@ func matchRoomRequestIDTests() {
 private let roomCoreFiles = ["MatchRoomClient.swift", "MatchRoomCode.swift", "MatchRoomCodec.swift",
                              "MatchRoomHost.swift", "MatchRoomProtocol.swift", "MatchRoomSupport.swift"]
 /// 传输层与局域网发现（ADR-0020）：只做搬运，裁决仍全在纯核心。
-private let roomTransportFiles = ["MatchRoomDiscovery.swift", "MatchRoomTransport.swift"]
+private let roomTransportFiles = ["MatchRoomDiscovery.swift", "MatchRoomMultilinkAdapter.swift",
+                                  "MatchRoomMultilinkBLETransport.swift", "MatchRoomMultilinkTCPTransport.swift",
+                                  "MatchRoomMultilinkTransport.swift", "MatchRoomTransport.swift"]
 /// 蓝牙 Stage P0 纯 Swift 协议仿真核心（ADR-0030）：零平台依赖，只允许 import Foundation。
 private let roomBluetoothCoreFiles = ["MatchRoomBluetoothEngine.swift", "MatchRoomBluetoothSAR.swift"]
 /// 蓝牙 Stage P0 发现编码与 RoomMeta（ADR-0030）：只允许 import Foundation，且额外禁止重连凭证、房间标识与任何帧/状态机。
@@ -675,6 +677,7 @@ private let roomMultilinkForbiddenSymbols = ["resetEmergency", "clearEmergency",
 /// 传输层与发现文件允许的 import：Foundation 与三平台的 C 模块。Network.framework、AppKit、SwiftUI 一概不许。
 private let roomTransportAllowedImports: Set<String> = ["import Foundation", "import Darwin", "import Glibc",
                                                         "import Musl", "import WinSDK"]
+private let roomMultilinkFFIFiles = ["MatchRoomMultilinkSafetyPort.swift"]
 
 /// 源码里不许出现的符号。只看代码，注释里提到不算。
 private let roomForbiddenSymbols = ["ControlWord", "MRCControlWord", "NIMode", "MRCMode", "RequestWord", "MRCRequestWord",
@@ -794,6 +797,14 @@ func matchRoomSafetyBoundaryTests() {
               "the MSRM v2 guard rejects the forbidden operation \(symbol)")
     }
 
+    let transportRemoteGuard = roomBoundaryScan("let first = forceEnable\nlet second = clearEmergency",
+        file: "V2Transport.swift", allowedImports: roomTransportAllowedImports,
+        extraSymbols: roomTransportForbiddenSymbols + roomMultilinkForbiddenSymbols)
+    check(transportRemoteGuard.violations == [
+        "V2Transport.swift:1: references forceEnable",
+        "V2Transport.swift:2: references clearEmergency",
+    ], "the MSRM v2 transport guard catches force-enable and emergency clear operations")
+
     let sources = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()   // Tests/DSCoreTests
         .deletingLastPathComponent()   // Tests
@@ -812,7 +823,7 @@ func matchRoomSafetyBoundaryTests() {
         .union(roomMultilinkDiscoveryFiles)
         .sorted()
     check(present == expectedFiles,
-          "the room sources are exactly the registered v1, Bluetooth P0, MSRM v2 P1 and P4 emergency incident files (found \(present))")
+          "the room sources are exactly the explicitly registered files (found \(present))")
 
     // 纯核心：只 import Foundation，不碰套接字与线程，没有任何控制相关符号。这一条不因传输层的加入而放宽。
     var coreViolations: [String] = []
@@ -835,18 +846,24 @@ func matchRoomSafetyBoundaryTests() {
     // 发现层除此之外还不得出现重连凭证与房间帧。
     var transportViolations: [String] = []
     var transportLines = 0
-    for name in roomTransportFiles {
-        guard let text = try? String(contentsOf: sources.appendingPathComponent(name), encoding: .utf8) else {
+    for name in roomTransportFiles + roomMultilinkFFIFiles {
+        let directory = roomMultilinkFFIFiles.contains(name)
+            ? sources.deletingLastPathComponent().appendingPathComponent("DSCoreFFI")
+            : sources
+        guard let text = try? String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8) else {
             transportViolations.append("\(name): unreadable")
             continue
         }
-        let extra = roomTransportForbiddenSymbols
+        let extra = roomTransportForbiddenSymbols + roomMultilinkForbiddenSymbols
             + (name == "MatchRoomDiscovery.swift" ? roomDiscoveryForbiddenSymbols : [])
-        let scan = roomBoundaryScan(text, file: name, allowedImports: roomTransportAllowedImports, extraSymbols: extra)
+        let allowed = roomMultilinkFFIFiles.contains(name)
+            ? roomTransportAllowedImports.union(["import DSCore"])
+            : roomTransportAllowedImports
+        let scan = roomBoundaryScan(text, file: name, allowedImports: allowed, extraSymbols: extra)
         transportLines += scan.lines
         transportViolations += scan.violations
     }
-    check(transportLines > 500, "both transport files were actually scanned (\(transportLines) lines)")
+    check(transportLines > 500, "all registered room transport files were actually scanned (\(transportLines) lines)")
     check(transportViolations.isEmpty,
           transportViolations.isEmpty ? "the room transport and discovery never touch control words, the robot client, Radio or the safety gate, and never import Network.framework or any UI framework"
                                       : "the room transport crossed the safety boundary: \(transportViolations.prefix(6))")
