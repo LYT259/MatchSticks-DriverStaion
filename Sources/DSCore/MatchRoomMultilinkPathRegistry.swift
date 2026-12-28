@@ -154,7 +154,8 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
     private mutating func takeDown(_ id: MatchRoomMultilinkPath.LinkID,
                                    state: MatchRoomMultilinkPath.State, reason: String,
                                    reports: Bool = true, retainOutboundIDs: Set<UInt64>? = nil) {
-        guard var link = links[id], link.state != .down else { return }
+        guard var link = links[id], link.state != .down,
+              !(link.state == .protocolConflict && state == .protocolConflict) else { return }
         if let retainOutboundIDs {
             link.outbox = link.outbox.filter { retainOutboundIDs.contains($0.id) }
             link.queuedBytes = link.outbox.reduce(0) { $0 + $1.encoded.count }

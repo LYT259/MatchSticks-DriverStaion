@@ -827,7 +827,6 @@ public struct MatchRoomMultilinkAggregator: Sendable {
                   terminal.targetAttachmentID == localAttachmentID else {
                 return [.rejected("rejectionSource")]
             }
-            localAbortReason = .inconsistentState
             if peer.highestMessageID > 0, message.key.messageID < peer.highestMessageID,
                peer.highestMessageID - message.key.messageID >= UInt64(dedupWindow) {
                 return [.late(message.key, reason: "outsideWindow")]
@@ -1220,7 +1219,7 @@ public struct MatchRoomMultilinkAggregator: Sendable {
             guard let other = peers[otherID] else { continue }
             let rejection = MatchRoomMultilinkProtocol.Rejection(
                 targetMemberID: otherID, targetMembershipID: other.membershipID,
-                targetAttachmentID: other.attachmentID, requestMessageID: message.key.messageID,
+                targetAttachmentID: other.attachmentID, requestMessageID: stateMessage.key.messageID,
                 requestKind: .abort, reason: .inconsistentState)
             if let terminal = makeMessage(.rejected, body: .rejection(rejection)) {
                 effects.append(contentsOf: route(.ordinary(terminal), to: otherID, at: now))

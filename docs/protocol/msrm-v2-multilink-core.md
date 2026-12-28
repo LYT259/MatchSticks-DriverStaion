@@ -72,7 +72,7 @@ matchID 在房间内单调不复用，phase 只能前进，同局 participants �
 
 同键不同载荷或无法一致的权威状态属于协议冲突。冲突路径进入 protocolConflict，普通发送被拒绝。房主在本机失能中止的同时推进权威 finished，向健康成员发送 abort 和绑定成员身份的 `Rejection.inconsistentState`，然后设置 `terminatedReason` 并输出 `roomTerminated` 事件，终结房间对象。
 
-终态 `Rejection` 必须同时满足 `requestKind == .abort` 和 `reason == .inconsistentState`。`.abort` 不是成员可发出的请求类型，因此普通 Ready 等命令的同名拒绝只终止该请求，不终结房间。终态拒绝也遵守普通 attachment、身份和 messageID 窗口规则。
+终态 `Rejection` 必须同时满足 `requestKind == .abort` 和 `reason == .inconsistentState`。`.abort` 不是成员可发出的请求类型，因此普通 Ready 等命令的同名拒绝只终止该请求，不终结房间。终态拒绝也遵守普通 attachment、身份和 messageID 窗口规则。其 `requestMessageID` 指向本次终态 stateMessage，仅用于关联诊断，不作为成员请求关联。
 
 成员直接检测到冲突时也终结；收到来源、membership 和 attachment 均匹配的上述终态拒绝后，输出本机失能、清 Ready 和 `roomTerminated`，随后同样终止。该拒绝是退役证据，不是远程复位或控制命令。
 

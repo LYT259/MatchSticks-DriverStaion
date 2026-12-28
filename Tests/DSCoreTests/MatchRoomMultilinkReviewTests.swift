@@ -1073,6 +1073,13 @@ func matchRoomMultilinkConflictIsolationReviewTests() {
             $0.link == frame.link && $0.queuedFrames > 0
         })
     }), "P2 fourth review terminal abort remains queued for real transport completion")
+    let conflictLifecycle = host.poll(at: 0.25)
+    let offenderDowns = conflictLifecycle.compactMap { effect -> MatchRoomMultilinkPath.LinkID? in
+        if case .linkDown(let id, _) = effect, id.memberID == reviewMember { return id }
+        return nil
+    }
+    check(offenderDowns.count == 3 && Set(offenderDowns).count == 3,
+          "P2 fifth review each conflicting LinkID reports at most one down transition")
     check(!host.poll(at: 0.3).contains(where: {
         if case .linkDown(let id, _) = $0, id.memberID == reviewOtherMember { return true }
         return false
@@ -1688,11 +1695,12 @@ func matchRoomMultilinkTerminalMarkerReviewTests() {
           "P2 fifth review reserved abort rejection is an explicit terminal marker")
 
     var old = reviewAggregator(dedupWindow: 2)
-    _ = reviewReceive(&old, reviewLog(messageID: 100, text: "high"), at: 0)
+    _ = reviewReceive(&old, reviewStateMessage(reviewState(ready: true, revision: 4),
+                                               kind: .ready, messageID: 100), at: 0)
     let late = reviewReceive(&old, terminalMessage, at: 0.3)
     check(late.contains(where: {
         if case .late(_, "outsideWindow") = $0 { return true }; return false
-    }) && old.terminatedReason == nil,
+    }) && old.terminatedReason == nil && old.localSnapshot.isReady && old.acknowledgeLocalReady(),
           "P2 fifth review terminal marker obeys the ordinary message window")
 }
 
