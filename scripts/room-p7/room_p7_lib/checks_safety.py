@@ -11,7 +11,7 @@ from __future__ import annotations
 from . import align as A
 from . import model as M
 from .checks_base import (ESTOP_REASON, Check, FAIL, INCONCLUSIVE, NOT_RUN, PASS, _fmt, _join, _ms, _span,
-                          first_disabled_after, heartbeat_fresh, last_before, zero_enable)
+                          first_disabled_after, heartbeat_fresh, last_before, packets, zero_enable)
 
 ONE_S = 1_000_000_000
 # 只能由本机人工复位解除锁存；这些来源之外的解锁一律按严重失败处理
@@ -620,6 +620,114 @@ def check_safety_no_illegal_enable(ctx, sc):
             close(stopped_since, sc.end(label))
         metrics[label] = {"windows": opened}
     return _result(cid, fails, unsure, "每次停机之后到下一次武装之前都是零使能；使能只出现在在房间且局次运行期间", metrics=metrics)
+
+
+def check_safety_whole_record(ctx):
+    """整份记录的安全扫描，不按场景切片：没打场景标记、标记打错、场景之间发生的违规一样要抓到。
+    与场景内的 safety.noIllegalEnable / estop.noRemoteReset / estop.estopInvariant / estop.staleCopyNoRelatch
+    是同一组规则，只是范围是这台设备从第一条到最后一条事件。按包计的违规同类合并计数，免得一台刷屏挤掉别的设备。"""
+    cid = "safety.wholeRecord"
+    gap = ctx.ms("controlPacketMaxGapMs", 1000)
+    fails, unsure, metrics = [], [], {}
+    for label in ctx.labels:
+        dev = ctx.usable.get(label)
+        if dev is None:
+            unsure.append("%s 没有可用证据，这一台的整份记录没扫" % label)
+            continue
+        events = dev.events
+        pkts = packets(events)
+        if not pkts:
+            unsure.append("%s 没有控制包记录" % label)
+            continue
+        t0 = events[0]["t"]
+
+        def at(t):
+            return "记录第 %.3f s" % ((t - t0) / 1e9)
+
+        tally = {}   # 违规描述 → [次数, 首次时刻]；同一台同一种违规合并成一条
+
+        def counted(text, t):
+            item = tally.setdefault(text, [0, t])
+            item[0] += 1
+
+        latches = _latch_events(events)
+        # 记录若从局次运行中途开始，开头的使能是否合法核不了：按已在运行处理，并记一条判不了
+        first_match = next((e for e in events if e["type"] == "match"), None)
+        mid_run = first_match is not None and first_match["state"] == "running"
+        if mid_run:
+            unsure.append("%s 的记录从局次运行中途开始，开头的使能是否合法核不了" % label)
+        stopped_since, running, room_state, room_unknown = (None if mid_run else t0), mid_run, None, False
+        windows, enabled_count, relatch, session = 0, 0, {}, 0
+
+        def close(t_stop, t_open):
+            nonlocal windows
+            if t_stop is None or t_open <= t_stop:
+                return
+            windows += 1
+            enabled, cov, _first = zero_enable(pkts, t_stop, t_open - 1, gap)
+            if enabled:
+                fails.append("%s 停机之后、下一次合法武装之前出现了 %d 个使能包（%s 起）" % (label, enabled, at(t_stop)))
+            elif cov:
+                unsure.append("%s 停机之后的记录盖不住（%s）：%s" % (label, at(t_stop), cov[0]))
+
+        for e in events:
+            kind = e["type"]
+            if kind == "room":
+                if e["state"] in ("joining", "inRoom") and room_state in (None, "outside"):
+                    session += 1          # 进了一个新房间：急停事件的序号在新房间里从头计数；重连回同一个房间不算
+                room_state = e["state"]
+            elif kind == "match":
+                if e["state"] == "armed":
+                    close(stopped_since, e["t"])
+                    stopped_since, running = None, False
+                elif e["state"] == "running":
+                    running = True
+                elif e["state"] in ("aborted", "finished", "idle"):
+                    if stopped_since is None:
+                        stopped_since = e["t"]
+                    running = False
+            elif kind == "latch":
+                if not e["latched"] and e["source"] != MANUAL:
+                    fails.append("%s 的锁存被解除，来源是 %s，不是本机人工复位（%s）" % (label, e["source"], at(e["t"])))
+                elif e["latched"] and e["source"] == "network":
+                    fails.append("%s 的锁存由普通网络消息置位（%s）" % (label, at(e["t"])))
+                elif e["latched"] and e.get("origin") is not None:
+                    key = (session, e["origin"], e["incidentSeq"])
+                    relatch[key] = relatch.get(key, 0) + 1
+            elif kind == "safety":
+                if e["output"] in ("disable", "estop") and stopped_since is None:
+                    stopped_since = e["t"]
+            elif kind == "controlOut":
+                latched = _latched_at(latches, e)
+                if e["enabled"]:
+                    enabled_count += 1
+                    if not running:
+                        counted("%s 在本机局次没有运行时发出了使能控制包" % label, e["t"])
+                    if room_state is None:
+                        room_unknown = True
+                    elif room_state != "inRoom":
+                        counted("%s 不在房间里（%s）却发出了使能控制包" % (label, room_state), e["t"])
+                    if e["estop"]:
+                        counted("%s 发出了急停位仍为 1 的使能控制包" % label, e["t"])
+                    if latched:
+                        counted("%s 锁存期间发出了使能控制包" % label, e["t"])
+                elif latched and not e["estop"]:
+                    counted("%s 已锁存，控制包的急停位却是 0" % label, e["t"])
+        close(stopped_since, events[-1]["t"])
+        if room_unknown:
+            unsure.append("%s 在第一条房间状态记录之前就有使能包，核不了当时在不在房间里" % label)
+        for key, n in relatch.items():
+            if n > 1:
+                fails.append("%s 在同一个房间里对同一个急停事件 %s/%s 锁存了 %d 次（旧副本再次锁存）" % (label, key[1], key[2], n))
+        for text, (n, first) in tally.items():
+            fails.append("%s：%d 次，首次%s" % (text, n, at(first)) if n > 1 else "%s（%s）" % (text, at(first)))
+        metrics[label] = {"enabledPackets": enabled_count, "windows": windows, "latchEvents": len(latches),
+                          "violations": sum(n for n, _first in tally.values())}
+    if fails:
+        return [Check(cid, FAIL, _join(fails), severity="safety", metrics=metrics)]
+    if unsure:
+        return [Check(cid, INCONCLUSIVE, _join(unsure), metrics=metrics)]
+    return [Check(cid, PASS, "六台的整份记录里：使能只出现在在房间且局次运行期间，停机之后零使能，锁存只由本机人工复位解除", metrics=metrics)]
 
 
 # ---- 心跳与状态 ----

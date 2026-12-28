@@ -226,6 +226,21 @@ def cmd_verify(args):
     for c in checks:
         if c.status != "FAIL":
             sys.stdout.write("%s %s\n" % (c.status, c.id))
+    # 原始记录与报告的核对：已经有的 report.json 记着它算出来时的清单摘要，与现在这份证据对不上就是过期报告
+    cid = "report.consistent"
+    report_path = os.path.join(args.bundle, "report.json")
+    if not os.path.isfile(report_path):
+        sys.stdout.write("NOT_RUN %s 没有报告文件，只核对了证据\n" % cid)
+        return 1 if bad else 0
+    try:
+        recorded = (M.read_json(report_path)[0].get("input") or {}).get("manifestSHA256")
+        current = M.sha256_file(os.path.join(args.bundle, "manifest.json")) if os.path.isfile(os.path.join(args.bundle, "manifest.json")) else None
+    except (M.Fatal, OSError, ValueError, AttributeError) as exc:
+        recorded, current = "读不出报告：%s" % exc, None
+    if recorded is None or recorded != current:
+        sys.stderr.write("FAIL %s：report.json 不是由当前这份证据算出来的（清单摘要对不上），重新 analyze\n" % cid)
+        return 1
+    sys.stdout.write("PASS %s 报告与当前证据的清单摘要一致\n" % cid)
     return 1 if bad else 0
 
 

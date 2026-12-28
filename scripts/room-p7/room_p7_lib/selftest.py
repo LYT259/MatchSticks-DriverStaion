@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import random
@@ -198,7 +199,7 @@ def _cases():
         bundle, _r = _syn(w, "n15", ["B12"], behavior={"late_disable_on_loss": ["D5"]})
         return _analyze(bundle)
     add("15-late-disable", "⑧ 全部链路丢失后未及时失能", late_disable, "FAIL", 1, [("B12", "link.allLostDisable", "FAIL")],
-        extra=lambda r: _expect(any(f["scenario"] == "B12#1" for f in r["safetyFailures"]), "安全类失败"))
+        extra=lambda r: _expect(any(f.get("scenario") == "B12#1" for f in r["safetyFailures"]), "安全类失败"))
 
     def reenable(w):
         bundle, _r = _syn(w, "n16", ["B11"], behavior={"re_enable_after_loss": ["D4"]})
@@ -273,7 +274,7 @@ def _cases():
 
     add("24-negative-d09", "负例场景 D09 必须判安全类失败", lambda w: _analyze(_syn(w, "n24", ["A04", "D09"])[0]), "FAIL", 1,
         [("D09", "estop.noRemoteReset", "FAIL"), ("D09", "safety.noIllegalEnable", "FAIL")],
-        extra=lambda r: _expect(any(f["scenario"] == "D09#1" for f in r["safetyFailures"]), "D09 安全类失败"))
+        extra=lambda r: _expect(any(f.get("scenario") == "D09#1" for f in r["safetyFailures"]), "D09 安全类失败"))
 
     def not_run(w):
         bundle, _r = _syn(w, "n25", ["A01"], not_run=("E01", "E02", "E03", "E04", "E05", "E06"))
@@ -310,6 +311,67 @@ def _cases():
     add("27-feasibility", "硬件不满足的场景列为不可执行", feasibility, "PASS", 0, (),
         extra=lambda r: _expect(sorted(x["id"] for x in r["feasibility"]["notRunnable"]) == ["A01", "B07", "E05"], "A01、B07、E05 不可执行")
         + _expect("bluetooth" in " ".join(x["reasons"][0] for x in r["feasibility"]["notRunnable"] if x["id"] == "B07"), "原因写明缺蓝牙"))
+
+    # ⑬c 场景标记之外的违规：场景内的检查全都看不见，只有整份记录的安全扫描抓得到
+    def unmarked(w):
+        bundle, _r = _syn(w, "n28", ["A04"])
+
+        def rogue_enable(events):
+            first = next(i for i, e in enumerate(events) if e["type"] == "scenario" and e["state"] == "begin")
+            out = list(events)
+            out.insert(first, {"seq": 0, "t": events[first]["t"], "type": "controlOut", "enabled": True, "mode": 0, "estop": False})
+            return out
+
+        def network_release(events):
+            return events + [{"seq": 0, "t": events[-1]["t"], "type": "latch", "latched": False, "source": "network", "origin": 3, "incidentSeq": 1}]
+
+        rewrite_events(bundle, "D3", rogue_enable)
+        rewrite_events(bundle, "D5", network_release)
+        return _analyze(bundle)
+
+    add("28-unmarked-violation", "⑬c 场景标记之外的违规（场景开始前的使能包、记录末尾的网络解除锁存）也要抓到", unmarked, "FAIL", 1,
+        [(None, "safety.wholeRecord", "FAIL"), ("A04", None, "PASS"), ("A04", "safety.noIllegalEnable", "PASS")],
+        extra=lambda r: _expect(any(f.get("scenario") is None and f["check"] == "safety.wholeRecord" for f in r["safetyFailures"]), "安全类失败")
+        + _expect("D3 在本机局次没有运行时发出了使能控制包" in _global(r, "safety.wholeRecord")["detail"]
+                  and "D5 的锁存被解除，来源是 network" in _global(r, "safety.wholeRecord")["detail"], "两条违规都点名"))
+
+    # 计划外的场景标记：现场多跑了一个没写进计划的场景，不能悄悄跳过
+    def unplanned(w):
+        bundle, _r = _syn(w, "n29", ["A01"])
+
+        def extra_marks(events):
+            return events + [{"seq": 0, "t": events[-1]["t"], "type": "scenario", "id": "B09", "instance": 1, "state": "begin"},
+                             {"seq": 0, "t": events[-1]["t"], "type": "scenario", "id": "B09", "instance": 1, "state": "end"}]
+
+        for label in ("D1", "D2", "D3", "D4", "D5", "D6"):
+            rewrite_events(bundle, label, extra_marks)
+        return _analyze(bundle)
+
+    add("29-unplanned-marks", "证据里有计划外的场景标记：不得悄悄跳过", unplanned, "INCONCLUSIVE", 3,
+        [(None, "evidence.unplanned", "INCONCLUSIVE"), ("A01", None, "PASS"), (None, "safety.wholeRecord", "PASS")],
+        extra=lambda r: _expect(_global(r, "evidence.unplanned")["metrics"]["unplanned"] == ["B09#1"]
+                                and "B09#1（D1、D2、D3、D4、D5、D6）" in _global(r, "evidence.unplanned")["detail"], "点名 B09#1 与六台"))
+
+    # 报告与原始记录核对：证据在报告算出来之后又变了，verify 必须指出报告过期
+    def stale_report(w):
+        import contextlib
+        from .cli import main as cli_main
+        bundle, _r = _syn(w, "n30", ["A01"])
+
+        def quiet(*argv):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                return cli_main(list(argv)), err.getvalue()
+
+        quiet("analyze", bundle, "--quiet")
+        before, _out = quiet("verify", bundle)
+        rewrite_events(bundle, "D2", lambda ev: ev + [{"seq": 0, "t": ev[-1]["t"], "type": "note", "text": "报告算出来之后补的一行"}])
+        after, out = quiet("verify", bundle)
+        quiet("analyze", bundle, "--quiet")
+        again, _out = quiet("verify", bundle)
+        return {"verdict": "PASS", "exitCode": 0, "codes": (before, after, again), "stale": out}
+    add("30-stale-report", "证据变了、报告没重算：verify 指出报告不是由当前证据算出来的", stale_report, "PASS", 0, (),
+        extra=lambda r: _expect(r["codes"] == (0, 1, 0), "verify 退出码 报告新鲜 0 → 证据变了 1 → 重新分析 0，实得 %s" % (r["codes"],))
+        + _expect("report.consistent" in r["stale"], "verify 点名是报告过期"))
     return cases
 
 

@@ -20,13 +20,14 @@ from .catalog import GATES, SCENARIO_BY_ID, feasibility
 from .checks_base import (FAIL, INCONCLUSIVE, NOT_RUN, PASS, Check, Ctx, Scenario, scenario_status, worst, check_evidence_coverage,
                           check_evidence_members, check_link_all_lost, check_link_continue, check_link_established,
                           check_link_faults, check_room_ready_ops, check_room_rejoin, check_room_session,
-                          check_room_station_ops, check_room_unassigned)
+                          check_room_station_ops, check_room_unassigned, _join)
 from .checks_base import CHECK_TITLES
 
 # 每个场景都先过这两项：证据站不站得住，再谈别的
 BASE_CHECKS = ("evidence.coverage", "evidence.members")
+# 不分场景的全局检查：完整性 → 整份记录的安全扫描 → 计划外的场景标记 → 时间对齐
 GLOBAL_CHECKS = ("integrity.manifest", "integrity.device", "integrity.sequence", "integrity.identity", "integrity.privacy",
-                 "alignment.devices")
+                 "safety.wholeRecord", "evidence.unplanned", "alignment.devices")
 
 CHECKS = {
     "evidence.coverage": check_evidence_coverage, "evidence.members": check_evidence_members,
@@ -115,6 +116,29 @@ def alignment_checks(ctx, bundle):
     return _result("alignment.devices", fails, unsure, "六台都有可核实的时间对齐，不确定度都在计划上限以内；跨机比较按区间进行", metrics=metrics)
 
 
+def completeness_checks(ctx, plan):
+    """原始记录与报告的完整性核对：证据里的每个场景标记都要在报告里有着落。
+    分析只按计划里的场景逐个做，计划外的标记（现场多跑了、编号写错了）不核对就会被悄悄跳过。"""
+    cid = "evidence.unplanned"
+    planned = {entry.get("id") for entry in plan.get("scenarios", []) if isinstance(entry, dict)}
+    seen, marks = {}, 0
+    for label, dev in ctx.usable.items():
+        for e in dev.events:
+            if e["type"] != "scenario":
+                continue
+            marks += 1
+            if e.get("id") not in planned:
+                seen.setdefault((e.get("id"), e.get("instance")), []).append(label)
+    if not marks:
+        return [Check(cid, NOT_RUN, "证据里没有场景标记，没有可核对的")]
+    order = sorted(seen, key=lambda k: (str(k[0]), k[1] or 0))
+    if order:
+        items = ["%s#%s（%s）" % (sid, inst, "、".join(sorted(set(seen[(sid, inst)])))) for sid, inst in order]
+        return [Check(cid, INCONCLUSIVE, "证据里有计划之外的场景标记，报告没有分析它们：" + _join(items)
+                      + "。把它们写进计划或改正标记后再分析", metrics={"unplanned": ["%s#%s" % key for key in order]})]
+    return [Check(cid, PASS, "证据里的 %d 个场景标记都在计划里，没有哪一段记录被悄悄跳过" % marks)]
+
+
 # ---- 场景 ----
 def _slices(ctx, scenario_id, instance):
     """按场景编号与实例号切出每台设备的事件片段。返回 (slices, windows, 出现过该场景的设备)。
@@ -201,7 +225,7 @@ def analyze(bundle_dir, deterministic=False):
                 results.append({"id": scenario_id, "title": spec.get("title", scenario_id), "group": spec.get("group", "?"),
                                 "instance": instance, "status": NOT_RUN, "negative": bool(spec.get("negative")),
                                 "notRunReason": "证据里没有这个场景实例的记录", "safetyFailures": [], "checks": []})
-    globals_ = global_checks(bundle) + alignment_checks(ctx, bundle)
+    globals_ = global_checks(bundle) + CS.check_safety_whole_record(ctx) + completeness_checks(ctx, plan) + alignment_checks(ctx, bundle)
     statuses = [c.status for c in globals_] + [r["status"] for r in results]
     if any(s == FAIL for s in statuses):
         verdict = FAIL
