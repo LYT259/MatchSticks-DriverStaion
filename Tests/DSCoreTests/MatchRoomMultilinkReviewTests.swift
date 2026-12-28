@@ -1751,3 +1751,128 @@ func matchRoomMultilinkDirectLobbyReadyReviewTests() {
     check(member.acknowledgeLocalReady() && member.localSnapshot.isReady,
           "P2 fifth review direct match-to-lobby state allows explicit Ready in the same frame")
 }
+
+func matchRoomMultilinkJoinAcceptReplayReviewTests() {
+    var host = reviewAggregator(local: .host, peer: reviewMember)
+    _ = host.updateAuthoritativeState(reviewState(revision: 1), at: 0)
+    guard let accepted = host.acceptInitialJoin(memberID: reviewMember,
+        membershipID: reviewMembership(reviewMember), attachmentID: 1,
+        only: [reviewLink(.ethernet, member: reviewMember)], at: 0) else {
+        check(false, "P3 JoinAccept replay fixture")
+        return
+    }
+    for revision in UInt64(2)...12 {
+        _ = host.updateAuthoritativeState(reviewState(revision: revision), at: 0.1)
+        guard let state = host.makeStateMessage(.station) else {
+            check(false, "P3 JoinAccept replay state fixture")
+            return
+        }
+        _ = host.send(.ordinary(state), to: reviewMember, at: 0.1)
+    }
+    var member = reviewAggregator()
+    _ = reviewReceive(&member, accepted.0, at: 0)
+    for _ in UInt64(2)...12 {
+        guard let state = host.makeStateMessage(.station) else {
+            check(false, "P3 JoinAccept member state fixture")
+            return
+        }
+        _ = reviewReceive(&member, state, on: reviewLink(.wifi), at: 0.1)
+    }
+    let replay = host.send(.ordinary(accepted.0), to: reviewMember,
+                           only: [reviewLink(.wifi, member: reviewMember)], at: 0.2)
+    check(reviewOutbounds(replay).map(\.link) == [reviewLink(.wifi, member: reviewMember)]
+          && !replay.contains(where: {
+              if case .rejected("messageIDReused") = $0 { return true }; return false
+          }), "P3 an evicted JoinAccept can replay only to the same member and attachment")
+    let memberReplay = reviewReceive(&member, accepted.0, on: reviewLink(.wifi), at: 0.2)
+    check(memberReplay.contains(where: {
+        if case .duplicate = $0 { return true }; return false
+    }) && !memberReplay.contains(where: {
+        if case .rejected("joinAccept") = $0 { return true }; return false
+    }), "P3 the member accepts a known confirmation replica after its ordinary window evicts it")
+    let changed = reviewJoinAccept(hostAttachment: 1, memberAttachment: 1,
+                                   state: reviewState(revision: 99), messageID: accepted.0.key.messageID)
+    check(host.send(.ordinary(changed), to: reviewMember, at: 0.3).contains(where: {
+        if case .rejected("messageIDReused") = $0 { return true }; return false
+    }), "P3 a different payload with the historical JoinAccept key is still a conflict")
+    _ = reviewReceive(&member, changed, on: reviewLink(.wifi), at: 0.3)
+    check(member.localSnapshot.presence == .protocolConflict,
+          "P3 the receiver rejects a different payload with the accepted confirmation key as a conflict")
+}
+
+func matchRoomMultilinkJoinAcceptAttachmentReviewTests() {
+    func exhaust(_ host: inout MatchRoomMultilinkAggregator) {
+        for revision in UInt64(2)...12 {
+            _ = host.updateAuthoritativeState(reviewState(revision: revision), at: 0.1)
+            guard let message = host.makeStateMessage(.station) else { continue }
+            _ = host.send(.ordinary(message), to: reviewMember, at: 0.1)
+        }
+    }
+    var initial = reviewAggregator(local: .host, peer: reviewMember, localAttachment: 4)
+    _ = initial.updateAuthoritativeState(reviewState(revision: 1), at: 0)
+    guard let accepted = initial.acceptInitialJoin(memberID: reviewMember,
+        membershipID: reviewMembership(reviewMember), attachmentID: 1,
+        only: [reviewLink(.ethernet, member: reviewMember)], at: 0) else {
+        check(false, "P3 cross-attachment initial JoinAccept fixture")
+        return
+    }
+    exhaust(&initial)
+    check(reviewOutbounds(initial.send(.ordinary(accepted.0), to: reviewMember,
+        only: [reviewLink(.wifi, member: reviewMember)], at: 0.2)).map(\.link)
+        == [reviewLink(.wifi, member: reviewMember)],
+          "P3 initial confirmation replay uses the member attachment, not the host envelope attachment")
+
+    var rejoined = reviewAggregator(local: .host, peer: reviewMember)
+    _ = rejoined.updateAuthoritativeState(reviewState(revision: 1), at: 0)
+    let pending = reviewLink(.wifi, member: reviewMember, instance: 2)
+    _ = rejoined.preparePeerRejoin(memberID: reviewMember, membershipID: reviewMembership(reviewMember),
+                                   attachmentID: 2, links: [pending], at: 0)
+    _ = rejoined.registerLink(pending, at: 0)
+    let confirmation = rejoined.acceptRejoin(memberID: reviewMember,
+        membershipID: reviewMembership(reviewMember), attachmentID: 2, only: [pending], at: 0)
+    guard let outbound = reviewOutbounds(confirmation).first,
+          case .success(.ordinary(let acceptedRejoin)) = MatchRoomMultilinkCodec.decode(outbound.encoded) else {
+        check(false, "P3 cross-attachment rejoin confirmation fixture")
+        return
+    }
+    exhaust(&rejoined)
+    let newPath = reviewLink(.bluetooth, member: reviewMember, instance: 2)
+    _ = rejoined.registerLink(newPath, at: 0.2)
+    check(reviewOutbounds(rejoined.send(.ordinary(acceptedRejoin), to: reviewMember,
+        only: [newPath], at: 0.2)).map(\.link) == [newPath],
+          "P3 rejoin confirmation replay preserves the accepted member attachment")
+
+    var member = reviewAggregator()
+    let initialAccept = reviewJoinAccept(hostAttachment: 4, memberAttachment: 1,
+                                         state: reviewState(revision: 1), messageID: 1)
+    _ = reviewReceive(&member, initialAccept, at: 0)
+    for revision in UInt64(2)...12 {
+        _ = reviewReceive(&member, reviewStateMessage(reviewState(revision: revision),
+                                                     attachment: 4, messageID: revision), at: 0.1)
+    }
+    let changedMember = ReviewMSRM.JoinAccept(memberID: reviewOtherMember,
+        membershipID: reviewMembership(reviewMember), attachmentID: 1,
+        capabilities: .all, state: reviewState(revision: 1))
+    let changed = reviewMessage(kind: .joinAccept, body: .joinAccept(changedMember),
+                                attachment: 4, messageID: 1, revision: 1,
+                                fingerprint: reviewState(revision: 1).fingerprint)
+    let effects = reviewReceive(&member, changed, on: reviewLink(.wifi), at: 0.2)
+    check(member.terminatedReason == .messageConflict && effects.contains(where: {
+        if case .localDisableAndAbort(reviewMember, .messageConflict) = $0 { return true }; return false
+    }), "P3 a changed target member in a known JoinAccept key remains a protocol conflict")
+    let changedMembership = ReviewMSRM.JoinAccept(memberID: reviewMember,
+        membershipID: reviewMembership(reviewOtherMember), attachmentID: 1,
+        capabilities: .all, state: reviewState(revision: 1))
+    let second = reviewMessage(kind: .joinAccept, body: .joinAccept(changedMembership),
+                               attachment: 4, messageID: 1, revision: 1,
+                               fingerprint: reviewState(revision: 1).fingerprint)
+    var other = reviewAggregator()
+    _ = reviewReceive(&other, initialAccept, at: 0)
+    for revision in UInt64(2)...12 {
+        _ = reviewReceive(&other, reviewStateMessage(reviewState(revision: revision),
+                                                    attachment: 4, messageID: revision), at: 0.1)
+    }
+    _ = reviewReceive(&other, second, on: reviewLink(.wifi), at: 0.2)
+    check(other.terminatedReason == .messageConflict,
+          "P3 a changed membership in a known JoinAccept key remains a protocol conflict")
+}

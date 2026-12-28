@@ -4,7 +4,7 @@ import Foundation
 //
 // 保持 ADR-0017 MSRM v1 帧格式零改动。BLE GATT 单属性硬上限 512 字节、常见 Notify 载荷 244 字节、
 // 退化最小 ATT MTU 23 字节（载荷 20 字节），而满员快照 547B、.finished 态 .joined 563B、协议上限 1024B。
-// 本文件只在传输层内部包裹 4 字节 BT-SAR 头，完整重组后再交给 MatchRoomFrame.decode 过 CRC32C 与字段校验：
+// 本文件只在传输层内部包裹 4 字节 BT-SAR 头，完整重组后交给对应版本的严格房间解码器：
 //   [0] flags   : bit0 = START (0x01), bit1 = END (0x02), bit2..7 必须为 0
 //   [1] msgSeq  : 发送方按每条独立对端链路单调递增（0..255 回绕）
 //   [2] fragIdx : 当前片序号（0 起，必须小于 total）
@@ -161,6 +161,7 @@ public struct MatchRoomBluetoothReassembler: Sendable {
     }
 
     public let timeout: TimeInterval
+    public let expectedVersion: UInt8
 
     private var activeSequence: UInt8?
     private var lastCompletedSequence: UInt8?
@@ -176,9 +177,14 @@ public struct MatchRoomBluetoothReassembler: Sendable {
     public var isPoisoned: Bool { poisoned }
 
     public init(timeout: TimeInterval = MatchRoomBluetoothSAR.defaultReassemblyTimeout,
-                expectedInitialSequence: UInt8? = nil) {
-        precondition(timeout.isFinite && timeout > 0, "BT-SAR 重组超时必须为有限正数")
+                expectedInitialSequence: UInt8? = nil,
+                expectedVersion: UInt8 = MatchRoomProtocol.version) {
+        precondition(timeout.isFinite && timeout > 0
+                     && (expectedVersion == MatchRoomProtocol.version
+                         || expectedVersion == MatchRoomMultilinkProtocol.version),
+                     "BT-SAR 重组超时与版本必须有效")
         self.timeout = timeout
+        self.expectedVersion = expectedVersion
         if let initial = expectedInitialSequence {
             self.lastCompletedSequence = initial &- 1
         }
@@ -296,7 +302,7 @@ public struct MatchRoomBluetoothReassembler: Sendable {
         for offset in 0..<min(buffer.count, magic.count) where buffer[offset] != magic[offset] {
             return .notARoomFrame(byte: offset)
         }
-        if buffer.count > magic.count, buffer[magic.count] != MatchRoomProtocol.version {
+        if buffer.count > magic.count, buffer[magic.count] != expectedVersion {
             return .unsupportedVersion(buffer[magic.count])
         }
         if buffer.count >= MatchRoomProtocol.headerSize {
