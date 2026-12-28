@@ -273,14 +273,17 @@ func radioStrictInterfaceBindingTests() {
     #endif
 }
 
-// MARK: ① RadioProbe 语义：connected 或 refused = radio 在线；其余 = 离线
+// MARK: ① RadioProbe 语义：connected 或 refused = radio 在线；明确不可达立即离线；
+// 静默超时要连续 2 次才判离线（#545，状态机的逐拍断言在 RadioProbeStabilityTests）
 
 func radioProbeClassificationTests() {
     // 探测截止按平台给足：Windows 上「被拒」要 ~2s 才由系统报出，截止太短只能看到超时，验证不了 refused → 可达
     #if os(Windows)
     let probeTimeout = 3.0
+    let budget = 14.0   // 黑洞要连续超时 2 次，Windows 上是 2 × 3s 再加节拍
     #else
     let probeTimeout = 0.5
+    let budget = 8.0
     #endif
     let probe = RadioProbe(configuration: RadioProbe.Configuration(interval: 0.4, timeout: probeTimeout))
 
@@ -297,8 +300,8 @@ func radioProbeClassificationTests() {
     probe.hostProvider = { (host: "127.0.0.1", port: hole.port) }
     #endif
     probe.start()
-    check(waitUntil(8.0) { probe.probeAttempts >= 2 }, "黑洞阶段探测已运行 ≥2 次")
-    check(!probe.isReachable, "黑洞链路（超时）→ 不可达")
+    check(waitUntil(budget) { probe.probeAttempts >= 2 }, "黑洞阶段探测已运行 ≥2 次")
+    check(!probe.isReachable, "黑洞链路（连续超时）→ 不可达")
 
     // 2. 关闭端口 → RST（真机 OM5P:80 形态）→ 必须仍判可达（假阴性修复）
     #if os(Windows)
@@ -308,7 +311,7 @@ func radioProbeClassificationTests() {
     #else
     hole.stop()
     #endif
-    check(waitUntil(8.0) { probe.isReachable }, "RST 拒绝 = 主机在线 → 仍可达（OM5P:80 假阴性修复）")
+    check(waitUntil(budget) { probe.isReachable }, "RST 拒绝 = 主机在线 → 仍可达（OM5P:80 假阴性修复）")
 
     // 3. 再次黑洞 → 重新判离线（证明上一状态的 true 来自 refused 而非残留）
     #if os(Windows)
@@ -319,22 +322,33 @@ func radioProbeClassificationTests() {
     check(hole2.start(), "黑洞 2 就绪")
     probe.hostProvider = { (host: "127.0.0.1", port: hole2.port) }
     #endif
-    check(waitUntil(8.0) { !probe.isReachable }, "黑洞 2（超时）→ 重新不可达")
+    // 换了探测目标会先作废上一状态的 true；这里再确认新目标上的黑洞确实走到「连续超时 → 离线」的判定
+    let attemptsBefore = probe.probeAttempts
+    check(waitUntil(budget) {
+        probe.probeAttempts >= attemptsBefore + 2 && probe.lastVerdict == .offline
+    }, "黑洞 2（连续超时）→ 重新不可达（got \(probe.lastVerdict)）")
+    check(!probe.isReachable, "黑洞 2 后可达性为 false")
 
     // 4. 活监听 → connected → 可达
     let live = loopbackListen(backlog: 4)
     defer { SocketCompat.closeSocket(live.fd) }
     probe.hostProvider = { (host: "127.0.0.1", port: live.port) }
-    check(waitUntil(8.0) { probe.isReachable }, "监听中 → 可达")
+    check(waitUntil(budget) { probe.isReachable }, "监听中 → 可达")
 
     probe.stop()
+    probe.waitUntilQueuedWorkCompletes()
     check(probe.probeAttempts >= 4, "探测持续推进（\(probe.probeAttempts) 次）")
+    check(!probe.isReachable, "stop() 后可达性回落 false")
 }
 
 // MARK: ② radio 自动选址（纯函数）：队号 .1，与 roboRIO manualIP 无关
 
 func radioAutoTargetTests() {
-    check(RadioProbe.Configuration().timeout == 2.0, "OM5P 的 RST 实网约 1s，默认探测截止需 ≥2s")
+    // 2026-12-25 台架抓包：macOS 对同网段 RST 有一次 ECN SYN-RST 回退，OM5P:80 正常探测 1.001s；再丢一个包，
+    // 第 3 个 SYN 的 RST 在 2.0003–2.0030s 才到。旧的 2.0s 截止正好卡在这里，改成 2.5s（#545）。
+    check(RadioProbe.Configuration().timeout == 2.5, "默认探测截止 2.5s：盖住单包丢失后的 2.003s（got \(RadioProbe.Configuration().timeout)）")
+    check(RadioProbe.Configuration().interval == 2.0, "探测间隔保持 2.0s")
+    check(RadioProbe.Configuration().offlineTimeoutStrikes == 2, "连续 2 次静默超时才判离线（got \(RadioProbe.Configuration().offlineTimeoutStrikes)）")
 
     let sim = RadioProbe.autoTarget(autoSim: true, teamNumber: 11019)
     check(sim?.host == "127.0.0.1", "AUTO_SIM 固定本机模拟器 host（got \(sim?.host ?? "nil")）")
