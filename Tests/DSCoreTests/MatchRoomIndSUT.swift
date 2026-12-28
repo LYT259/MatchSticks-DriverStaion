@@ -94,6 +94,7 @@ final class IndNodeContext {
     let timings: IndSimTimings
     let safety: IndLocalSafetyEndpoint
     weak var node: (any IndSUTNodeAdapter)?
+    var flushAsyncWork: (() -> Void)?
     private var lastRecordedSnapshot: IndNodeSnapshot?
 
     init(memberID: UInt32, roomID: UInt64, roomCode: String, allMemberIDs: [UInt32], membershipID: String, clockOffsetNs: Int64,
@@ -252,8 +253,12 @@ final class IndHarnessWorld {
     func context(_ id: UInt32) -> IndNodeContext { contexts[id]! }
 
     func runInScope<T>(kind: String, label: String, node: UInt32? = nil, _ body: () throws -> T) rethrows -> T {
+        trace.nextNetworkBatch()
         trace.beginScope(kind: kind, label: label, node: node, simTimeNs: network.nowNs)
-        defer { trace.endScope(simTimeNs: network.nowNs) }
+        defer {
+            flushAsyncQueues()
+            trace.endScope(simTimeNs: network.nowNs)
+        }
         return try body()
     }
 
@@ -272,6 +277,7 @@ final class IndHarnessWorld {
                 "recvDeviceClockNs": NSNumber(value: pkt.recvDeviceClockNs),
             ])
             adapter.handleInboundBytes(pkt.bytes, from: pkt.from, linkKind: pkt.linkKind, linkInstanceID: pkt.linkInstanceID)
+            context(pkt.to).flushAsyncWork?()
             context(pkt.to).recordSnapshot(reason: "afterDeliver")
         }
     }
@@ -286,6 +292,7 @@ final class IndHarnessWorld {
         }
         runInScope(kind: "linkEvent", label: "linkEvent:\(recipient):\(peerForAdapter)", node: recipient) {
             adapter.handleLinkNotification(event, linkPeer: peerForAdapter)
+            contexts[recipient]?.flushAsyncWork?()
             context(recipient).recordSnapshot(reason: "afterLinkEvent")
         }
     }
@@ -301,6 +308,7 @@ final class IndHarnessWorld {
             for memberID in adapters.keys.sorted() {
                 guard let adapter = adapters[memberID], adapter.isAlive else { continue }
                 adapter.poll()
+                contexts[memberID]?.flushAsyncWork?()
                 contexts[memberID]?.recordSnapshot(reason: "afterPoll")
             }
         }
@@ -310,16 +318,28 @@ final class IndHarnessWorld {
         deliverAll(label: label, tickAfter: true)
     }
 
+    func flushAsyncQueues() {
+        for key in contexts.keys.sorted() {
+            contexts[key]?.flushAsyncWork?()
+        }
+    }
+
     func deliverAll(label: String = "deliverAll", tickAfter: Bool) {
+        trace.nextNetworkBatch()
+        flushAsyncQueues()
         network.deliverAllScheduled()
         recordAllSnapshots(reason: "afterDeliverAll:" + label)
         if tickAfter {
+            trace.nextNetworkBatch()
             pollAll(label: "localTimerAfterDeliver")
+            flushAsyncQueues()
             network.deliverAllScheduled()
         }
     }
 
     func advanceTime(byNs deltaNs: UInt64, deliver: Bool = true, pollAfter: Bool = true) {
+        trace.nextNetworkBatch()
+        flushAsyncQueues()
         let target = network.nowNs &+ deltaNs
         runInScope(kind: "advanceTime", label: "advance", node: nil) {
             if deliver {
@@ -331,8 +351,10 @@ final class IndHarnessWorld {
                 for memberID in adapters.keys.sorted() {
                     guard let adapter = adapters[memberID], adapter.isAlive else { continue }
                     adapter.poll()
+                    contexts[memberID]?.recordSnapshot(reason: "afterAdvancePoll")
                 }
             }
+            flushAsyncQueues()
         }
         recordAllSnapshots(reason: "afterAdvance")
     }
@@ -397,11 +419,12 @@ final class IndHarnessWorld {
     }
 
     func runAction<T>(_ nodeID: UInt32?, _ actionName: String, _ body: () throws -> T) rethrows -> T {
-        trace.beginScope(kind: "action", label: actionName, node: nodeID, simTimeNs: network.nowNs)
-        defer { trace.endScope(simTimeNs: network.nowNs) }
-        let result = try body()
-        if let nodeID, let context = contexts[nodeID] { context.recordSnapshot(reason: "afterAction:\(actionName)") }
-        return result
+        try runInScope(kind: "action", label: actionName, node: nodeID) { () -> T in
+            let result = try body()
+            flushAsyncQueues()
+            if let nodeID, let context = contexts[nodeID] { context.recordSnapshot(reason: "afterAction:\(actionName)") }
+            return result
+        }
     }
 
     func emitScenarioEndMarker() {
@@ -411,12 +434,13 @@ final class IndHarnessWorld {
     }
 
     func cleanUpSimulation() -> [String: Any] {
+        flushAsyncQueues()
         runInScope(kind: "cleanup", label: "shutdownAllAdapters", node: nil) {
             for memberID in adapters.keys.sorted() {
                 adapters[memberID]?.shutdownSimulation()
             }
         }
-        while trace.unclosedScopeCount > 0 { trace.endScope(simTimeNs: network.nowNs) }
+        trace.endAllScopesForCleanup(simTimeNs: network.nowNs)
         let enabledCount = adapters.values.filter { $0.snapshot().localEnabled }.count
         return [
             "completed": true,

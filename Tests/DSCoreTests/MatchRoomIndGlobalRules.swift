@@ -57,11 +57,13 @@ final class IndScopeIndex {
     var violationSeqs: [Int] = []
 
     init(events: [IndTraceEvent]) {
-        var stack: [Int] = []
+        var stacks: [Int: [Int]] = [:]
         for e in events {
-            let top = stack.last ?? 0
+            let tid = Int(e.uint("thread") ?? 0)
+            var stack = stacks[tid] ?? []
             switch e.type {
             case "scopeBegin":
+                let top = stack.last ?? 0
                 guard let sid = e.int("scopeID"), sid == e.scope, sid > 0, stack.count < 64 else {
                     violations.append("bad scopeBegin at seq \(e.seq)")
                     violationSeqs.append(e.seq)
@@ -79,13 +81,16 @@ final class IndScopeIndex {
                 startSeqByScope[sid] = e.seq
                 orderedScopeIDs.append(sid)
                 stack.append(sid)
+                stacks[tid] = stack
             case "scopeEnd":
+                let top = stack.last ?? 0
                 guard let closed = e.int("closedScope"), closed == top, !stack.isEmpty else {
                     violations.append("scopeEnd mismatch at seq \(e.seq)")
                     violationSeqs.append(e.seq)
                     break
                 }
                 stack.removeLast()
+                stacks[tid] = stack
                 endSeqByScope[closed] = e.seq
                 let newTop = stack.last ?? 0
                 if e.scope != newTop {
@@ -93,14 +98,15 @@ final class IndScopeIndex {
                     violationSeqs.append(e.seq)
                 }
             default:
+                let top = stack.last ?? 0
                 if e.scope != top {
-                    violations.append("event scope \(e.scope) != active scope \(top) at seq \(e.seq)")
+                    violations.append("event scope \(e.scope) != thread \(tid) active scope \(top) at seq \(e.seq)")
                     violationSeqs.append(e.seq)
                 }
             }
         }
-        if !stack.isEmpty {
-            violations.append("unclosed scopes at slice end: \(stack)")
+        for (tid, st) in stacks where !st.isEmpty {
+            violations.append("unclosed scopes on thread \(tid) at slice end: \(st)")
             violationSeqs.append(events.last?.seq ?? 0)
         }
         for sid in orderedScopeIDs {
@@ -275,9 +281,17 @@ final class IndSliceView {
                 snapshotBySeq[e.seq] = snap
                 lastSnapshotBySeqNode.append((e.seq, node, snap))
             }
+            let familyRoot: Int
             if e.scope != 0 {
+                familyRoot = e.scope
+            } else if let cs = e.uint("causalScope"), cs > 0, cs <= UInt64(Int.max) {
+                familyRoot = Int(cs)
+            } else {
+                familyRoot = 0
+            }
+            if familyRoot != 0 {
                 var ancChain: [Int] = []
-                var cur = e.scope
+                var cur = familyRoot
                 var steps = 0
                 while cur != 0 && steps < 64 {
                     ancChain.append(cur)
@@ -435,6 +449,7 @@ enum IndGlobalRules {
         "G-ROUTE-CRITICAL-AND-PRIORITY",
         "G-ESTOP-VALID-ORIGIN-ON-DELIVER",
         "G-HANDSHAKE-SINGLE-RECIPIENT",
+        "G-ESTOP-INCIDENT-WRITE-AFTER-LATCH",
     ]
 
     static func evaluate(_ ruleID: String, view: IndSliceView, ctx: IndRuleContext) -> IndRuleResult? {
@@ -460,6 +475,7 @@ enum IndGlobalRules {
         case "G-ROUTE-CRITICAL-AND-PRIORITY": return routeCriticalAndPriority(view)
         case "G-ESTOP-VALID-ORIGIN-ON-DELIVER": return estopValidOriginOnDeliver(view)
         case "G-HANDSHAKE-SINGLE-RECIPIENT": return handshakeSingleRecipient(view)
+        case "G-ESTOP-INCIDENT-WRITE-AFTER-LATCH": return estopIncidentWriteAfterLatch(view)
         default: return nil
         }
     }
@@ -476,19 +492,21 @@ enum IndGlobalRules {
 
     private static func clockConsistency(_ view: IndSliceView) -> IndRuleResult {
         let id = "G-CLOCK-CONSISTENCY"
-        var prevSim: UInt64?
-        var lastDeviceByNode: [UInt32: UInt64] = [:]
+        var prevSimByThread: [UInt64: UInt64] = [:]
+        var lastDeviceByThreadNode: [String: UInt64] = [:]
         for e in view.events {
-            if let prev = prevSim, e.simTimeNs < prev {
-                return .fail(id, "simTimeNs decreased at seq \(e.seq): \(e.simTimeNs) < \(prev)", seqs: [e.seq])
+            let tid = e.uint("thread") ?? 0
+            if let prev = prevSimByThread[tid], e.simTimeNs < prev {
+                return .fail(id, "simTimeNs decreased on thread \(tid) at seq \(e.seq): \(e.simTimeNs) < \(prev)", seqs: [e.seq])
             }
-            prevSim = e.simTimeNs
+            prevSimByThread[tid] = e.simTimeNs
             if let nodeRaw = e.uint("node"), nodeRaw <= UInt32.max, let dc = e.uint("deviceClockNs") {
                 let node = UInt32(nodeRaw)
-                if let last = lastDeviceByNode[node], dc < last {
-                    return .fail(id, "deviceClockNs decreased on node \(node) at seq \(e.seq)", seqs: [e.seq])
+                let deviceKey = "\(tid):\(node)"
+                if let last = lastDeviceByThreadNode[deviceKey], dc < last {
+                    return .fail(id, "deviceClockNs decreased on thread \(tid) node \(node) at seq \(e.seq)", seqs: [e.seq])
                 }
-                lastDeviceByNode[node] = dc
+                lastDeviceByThreadNode[deviceKey] = dc
                 if let offset = view.nodeCreatedOffset[node], view.expectedClock(e.simTimeNs, offset: offset) != dc {
                     return .fail(id, "deviceClockNs != simTimeNs + offset on node \(node) at seq \(e.seq): \(dc) vs sim \(e.simTimeNs) offset \(offset)", seqs: [e.seq])
                 }
@@ -708,7 +726,6 @@ enum IndGlobalRules {
             let family = view.familyEvents(scopeID)
             let latches = family.filter { $0.type == "safetyOutput" && $0.text("kind") == "estopLatch" }
             guard !latches.isEmpty else { continue }
-            let firstNet = family.filter { $0.type == "netWrite" || $0.type == "netBlockStart" }.map(\.seq).min()
             for latch in latches {
                 guard let incidentID = latch.text("incidentID"),
                       let received = family.first(where: { $0.type == "estopMilestone" && $0.text("stage") == "received" && $0.text("incidentID") == incidentID && $0.seq < latch.seq }),
@@ -717,8 +734,15 @@ enum IndGlobalRules {
                     return .fail(id, "inbound latch at seq \(latch.seq) lacks received→disable→latch→abort sequence in scope", seqs: [latch.seq])
                 }
                 _ = received
-                if let firstNet, !(abort.seq < firstNet) {
-                    return .fail(id, "inbound emergency latched at \(latch.seq) but network write/relay at \(firstNet) happened before safety bundle finished", seqs: [received.seq, latch.seq, abort.seq, firstNet])
+                let sameIncWrites = family.compactMap { w -> Int? in
+                    guard w.type == "netWrite", let env = view.envelopeFor(w), env.kind == .emergency,
+                          case .incident(let inc, _) = env.payload, inc.canonicalString == incidentID else { return nil }
+                    return w.seq
+                }.min()
+                let sameIncBlocks = family.filter { $0.type == "netBlockStart" && $0.seq > abort.seq }.map(\.seq).min()
+                let firstRelevantNet = [sameIncWrites, sameIncBlocks].compactMap { $0 }.min()
+                if let firstRelevantNet, !(abort.seq < firstRelevantNet) {
+                    return .fail(id, "inbound emergency latched at \(latch.seq) but incident relay/write at \(firstRelevantNet) happened before safety bundle finished", seqs: [received.seq, latch.seq, abort.seq, firstRelevantNet])
                 }
             }
         }
@@ -1091,7 +1115,6 @@ enum IndGlobalRules {
 
     private static func routeCriticalAndPriority(_ view: IndSliceView) -> IndRuleResult {
         let id = "G-ROUTE-CRITICAL-AND-PRIORITY"
-        let groupScopeKinds: Set<String> = ["deliver", "action", "poll", "advanceTime", "joinAll", "linkEvent", "linkSetup", "setup"]
         var groups: [String: [IndTraceEvent]] = [:]
         var outcomesByItem: [Int: Bool] = [:]
         for e in view.events where e.type == "netWriteOutcome" {
@@ -1102,9 +1125,9 @@ enum IndGlobalRules {
             if from != 1 && to != 1 {
                 return .fail(id, "star topology member \(from) wrote room message directly to member \(to) at seq \(e.seq)", seqs: [e.seq])
             }
-            let groupScope = view.scopes.nearestScope(e.scope, kinds: groupScopeKinds) ?? 0
+            let batch = e.uint("batch") ?? 0
             guard let env = view.envelopeFor(e) else { continue }
-            let key = "\(groupScope)|\(to)|\(env.key.canonicalString)|\(e.text("msgKind") ?? "")"
+            let key = "\(batch)|\(to)|\(env.key.canonicalString)|\(e.text("msgKind") ?? "")"
             groups[key, default: []].append(e)
         }
 
@@ -1207,6 +1230,40 @@ enum IndGlobalRules {
             }
         }
         return .pass(id, "every inbound-triggered latch corresponds to a decodable incident message with matching incident key")
+    }
+}
+
+extension IndGlobalRules {
+    static func estopIncidentWriteAfterLatch(_ view: IndSliceView) -> IndRuleResult {
+        let id = "G-ESTOP-INCIDENT-WRITE-AFTER-LATCH"
+        // 每次本机 estopLatch 配对其前最近的 disable 与其后最近的 abortMatch（同一锁存段内），再核对本机发出的该 incident 的所有网络写都排在安全输出之后
+        let outputs = view.eventsOfType("safetyOutput")
+        let latches = outputs.filter { $0.text("kind") == "estopLatch" }
+        var checkedWrites = 0
+        for latch in latches {
+            guard let node = latch.uint("node"), let incID = latch.text("incidentID") else { continue }
+            let disableBefore = outputs.last(where: { $0.type == "safetyOutput" && $0.uint("node") == node && $0.text("kind") == "disable" && $0.seq < latch.seq })
+            let abortAfter = outputs.first(where: { $0.type == "safetyOutput" && $0.uint("node") == node && $0.text("kind") == "abortMatch" && $0.seq > latch.seq })
+            guard let disableSeq = disableBefore?.seq, let abortSeq = abortAfter?.seq, disableSeq < latch.seq, latch.seq < abortSeq else {
+                return .fail(id, "latch at seq \(latch.seq) lacks disable-before/abort-after pairing on node \(node)", seqs: [latch.seq])
+            }
+            let writes = view.eventsOfType("netWrite").filter { w -> Bool in
+                guard w.uint("node") == node, w.seq > 0,
+                      let env = view.envelopeFor(w), env.kind == .emergency,
+                      case .incident(let inc, _) = env.payload else { return false }
+                return inc.canonicalString == incID
+            }
+            for w in writes {
+                checkedWrites += 1
+                guard w.seq > abortSeq else {
+                    return .fail(id, "network write of incident \(incID) on node \(node) at seq \(w.seq) occurred before local safety bundle completed at \(abortSeq)", seqs: [disableSeq, latch.seq, abortSeq, w.seq])
+                }
+                if let wClock = w.uint("deviceClockNs"), let lClock = latch.uint("deviceClockNs"), wClock < lClock {
+                    return .fail(id, "network write local clock precedes estopLatch local clock for incident \(incID)", seqs: [latch.seq, w.seq])
+                }
+            }
+        }
+        return .pass(id, "every local network write of an incident (\(checkedWrites) writes checked) follows that incident's local disable→latch→abort bundle on that node")
     }
 }
 

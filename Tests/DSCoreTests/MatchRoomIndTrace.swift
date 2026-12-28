@@ -30,55 +30,117 @@ struct IndTraceEvent {
 }
 
 final class IndTraceRecorder {
-    private(set) var events: [IndTraceEvent] = []
-    var currentScenario: String = "setup"
-    private var scopeStack: [Int] = []
+    private let lock = NSLock()
+    private var eventsStorage: [IndTraceEvent] = []
+    private var scenarioStorage: String = "setup"
+    private var stacksByThread: [Int: [Int]] = [:]
     private var nextScope: Int = 1
+    private var nextThreadTag: Int = 1
+    private var batchCounter: Int = 0
 
-    var activeScope: Int { scopeStack.last ?? 0 }
+    var currentScenario: String {
+        get { lock.lock(); defer { lock.unlock() }; return scenarioStorage }
+        set { lock.lock(); scenarioStorage = newValue; lock.unlock() }
+    }
+
+    var events: [IndTraceEvent] {
+        lock.lock(); defer { lock.unlock() }
+        return eventsStorage
+    }
+
+    func nextNetworkBatch() {
+        lock.lock(); batchCounter &+= 1; lock.unlock()
+    }
+
+    private func threadTagUnsafe() -> Int {
+        if Thread.isMainThread { return 0 }
+        let dict = Thread.current.threadDictionary
+        if let existing = dict["ind.trace.threadTag"] as? Int { return existing }
+        let tag = nextThreadTag
+        nextThreadTag += 1
+        dict["ind.trace.threadTag"] = tag
+        return tag
+    }
+
+    private func activeScopeUnsafe(for threadTag: Int) -> Int {
+        stacksByThread[threadTag]?.last ?? 0
+    }
+
+    var activeScope: Int {
+        lock.lock(); defer { lock.unlock() }
+        return activeScopeUnsafe(for: threadTagUnsafe())
+    }
 
     @discardableResult
     func emit(_ type: String, simTimeNs: UInt64, fields: [String: Any] = [:]) -> Int {
-        let seq = events.count
-        events.append(IndTraceEvent(seq: seq, scenario: currentScenario, scope: activeScope,
-                                    simTimeNs: simTimeNs, type: type, fields: fields))
+        lock.lock(); defer { lock.unlock() }
+        return emitUnsafe(type, simTimeNs: simTimeNs, fields: fields)
+    }
+
+    private func emitUnsafe(_ type: String, simTimeNs: UInt64, fields: [String: Any]) -> Int {
+        let tag = threadTagUnsafe()
+        let ownScope = activeScopeUnsafe(for: tag)
+        let causalScope = ownScope != 0 ? ownScope : activeScopeUnsafe(for: 0)
+        var f = fields
+        f["thread"] = NSNumber(value: tag)
+        f["batch"] = NSNumber(value: batchCounter)
+        f["causalScope"] = NSNumber(value: causalScope)
+        let seq = eventsStorage.count
+        eventsStorage.append(IndTraceEvent(seq: seq, scenario: scenarioStorage,
+                                           scope: ownScope,
+                                           simTimeNs: simTimeNs, type: type, fields: f))
         return seq
     }
 
     @discardableResult
     func beginScope(kind: String, label: String, node: UInt32?, simTimeNs: UInt64) -> Int {
-        let parent = activeScope
+        lock.lock(); defer { lock.unlock() }
+        let tag = threadTagUnsafe()
+        let parent = activeScopeUnsafe(for: tag)
         let scopeID = nextScope
         nextScope += 1
-        scopeStack.append(scopeID)
+        stacksByThread[tag, default: []].append(scopeID)
         var fields: [String: Any] = [
             "kind": kind, "label": label, "scopeID": NSNumber(value: scopeID),
             "parentScope": NSNumber(value: parent),
         ]
         if let node { fields["node"] = NSNumber(value: node) }
-        emit("scopeBegin", simTimeNs: simTimeNs, fields: fields)
+        _ = emitUnsafe("scopeBegin", simTimeNs: simTimeNs, fields: fields)
         return scopeID
     }
 
     func endScope(simTimeNs: UInt64) {
-        guard let top = scopeStack.popLast() else {
-            emit("traceStructureError", simTimeNs: simTimeNs, fields: ["reason": "endScopeWithoutBegin"])
+        lock.lock(); defer { lock.unlock() }
+        let tag = threadTagUnsafe()
+        guard var stack = stacksByThread[tag], let top = stack.popLast() else {
+            _ = emitUnsafe("traceStructureError", simTimeNs: simTimeNs, fields: ["reason": "endScopeWithoutBegin"])
             return
         }
-        emit("scopeEnd", simTimeNs: simTimeNs, fields: ["closedScope": NSNumber(value: top)])
+        stacksByThread[tag] = stack
+        _ = emitUnsafe("scopeEnd", simTimeNs: simTimeNs, fields: ["closedScope": NSNumber(value: top)])
     }
 
-    func jsonLinesData() -> Data {
-        var data = Data()
-        for event in events {
-            let line = indCanonicalJSONLine(event.jsonObject())
-            data.append(line)
-            data.append(10)
+    var unclosedScopeCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return stacksByThread.values.reduce(0) { $0 + $1.count }
+    }
+
+    func endAllScopesForCleanup(simTimeNs: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        for (tag, stack) in stacksByThread where tag != 0 && !stack.isEmpty {
+            stacksByThread[tag] = []
+            _ = emitUnsafe("traceStructureError", simTimeNs: simTimeNs, fields: ["reason": "backgroundScopeLeftOpen"])
         }
-        return data
+        while let top = stacksByThread[0]?.popLast() {
+            _ = emitUnsafe("scopeEnd", simTimeNs: simTimeNs, fields: ["closedScope": NSNumber(value: top)])
+        }
     }
 
-    var unclosedScopeCount: Int { scopeStack.count }
+    func setField(_ key: String, value: Any, onEventAtSeq seq: Int) {
+        lock.lock(); defer { lock.unlock() }
+        guard let idx = eventsStorage.firstIndex(where: { $0.seq == seq }) else { return }
+        eventsStorage[idx].fields[key] = value
+    }
 }
 
 func indCanonicalJSONLine(_ object: [String: Any]) -> Data {

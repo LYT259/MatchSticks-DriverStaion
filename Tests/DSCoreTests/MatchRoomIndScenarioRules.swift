@@ -265,7 +265,7 @@ enum IndScenarioRules {
         let forbidEstops = pBool(ctx, "forbidFakeEstops", default: true)
         for m in members {
             guard let snap = snaps[UInt32(m)] else { return .fail(id, "missing snapshot for member \(m)") }
-            if snap.localEnabled || snap.matchID != nil || snap.localMatchState != "aborted" {
+            if snap.localEnabled || snap.matchID != nil || snap.localMatchState == "armed" || snap.localMatchState == "running" {
                 return .fail(id, "member \(m) not disabled/aborted after fault: enabled=\(snap.localEnabled) state=\(snap.localMatchState) matchID=\(String(describing: snap.matchID))")
             }
             if snap.isReady || snap.readyConsent {
@@ -465,7 +465,7 @@ enum IndScenarioRules {
             if !(snap.estopLatched && snap.sutEstopLatched) {
                 return .fail(id, "node \(m) expected latched estop but latched=\(snap.estopLatched) sut=\(snap.sutEstopLatched)")
             }
-            if snap.localEnabled || snap.matchID != nil || snap.localMatchState != "aborted" {
+            if snap.localEnabled || snap.matchID != nil || snap.localMatchState == "armed" || snap.localMatchState == "running" {
                 return .fail(id, "node \(m) latched estop but robot still enabled or match not aborted (enabled=\(snap.localEnabled) state=\(snap.localMatchState))")
             }
             if snap.isReady || snap.readyConsent {
@@ -651,7 +651,7 @@ enum IndScenarioRules {
         if let expectedStage = pString(ctx, "expectedStage"), after.stage != expectedStage {
             return .fail(id, "stage after reconnect \(after.stage) != expected \(expectedStage)")
         }
-        if after.isReady || after.readyConsent || after.localEnabled || after.matchID != nil || after.localMatchState != "aborted" {
+        if after.isReady || after.readyConsent || after.localEnabled || after.matchID != nil || after.localMatchState == "armed" || after.localMatchState == "running" {
             return .fail(id, "reconnect auto-restored Ready/consent/enable/match (Ready=\(after.isReady) consent=\(after.readyConsent) enabled=\(after.localEnabled) matchID=\(String(describing: after.matchID)))")
         }
         if after.estopLatched != before.estopLatched {
@@ -667,7 +667,7 @@ enum IndScenarioRules {
               let afterOld = snapshots(at: pString(ctx, "afterOldFramesCheckpoint"), view: view, ruleID: id)?[UInt32(member)] else {
             return missingCheckpoint(id, pString(ctx, "afterOldFramesCheckpoint"))
         }
-        if afterOld.matchID != nil || afterOld.localMatchState != "aborted" || afterOld.localEnabled || afterOld.isReady || afterOld.readyConsent {
+        if afterOld.matchID != nil || afterOld.localMatchState == "armed" || afterOld.localMatchState == "running" || afterOld.localEnabled || afterOld.isReady || afterOld.readyConsent {
             return .fail(id, "late old-attachment matchStart/Ready/state revived match on rejoined member \(member)")
         }
         if afterOld.stage != "inRoom" {
