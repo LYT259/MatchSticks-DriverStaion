@@ -556,6 +556,14 @@ runTest("matchRoomMultilinkFreshness", matchRoomMultilinkFreshnessTests)
 runTest("matchRoomMultilinkEmergency", matchRoomMultilinkEmergencyTests)
 runTest("matchRoomMultilinkFailure", matchRoomMultilinkFailureTests)
 runTest("matchRoomMultilinkSession", matchRoomMultilinkSessionTests)
+// MSRM v2 Stage P1：生产协议与严格编解码，不启动网络或本机控制（ADR-0031）
+runTest("matchRoomMultilinkV2RoundTrip", matchRoomMultilinkV2RoundTripTests)
+runTest("matchRoomMultilinkV2Golden", matchRoomMultilinkV2GoldenTests)
+runTest("matchRoomMultilinkV2Lifecycle", matchRoomMultilinkV2LifecycleTests)
+runTest("matchRoomMultilinkV2Heartbeat", matchRoomMultilinkV2HeartbeatTests)
+runTest("matchRoomMultilinkV2Negotiation", matchRoomMultilinkV2NegotiationTests)
+runTest("matchRoomMultilinkV2MalformedInput", matchRoomMultilinkV2MalformedInputTests)
+runTest("matchRoomMultilinkV2ReviewRegression", matchRoomMultilinkV2ReviewRegressionTests)
 // 联机练习房间 5A 联测驱动的证据分析（Tests/DSCoreRoomBenchEvidence）：切点、同步偏差与迟到量都拿已知时间戳核对，不占端口
 runRoomBenchEvidenceTests()
 // AI 专用 CLI Phase 1（ADR-0022）：纯内核安全引擎、机器人侧 NT4 客户端、受保护本机 IPC、只读 CLI 底座。
