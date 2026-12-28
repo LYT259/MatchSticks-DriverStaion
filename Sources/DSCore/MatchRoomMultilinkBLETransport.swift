@@ -134,7 +134,7 @@ public final class MatchRoomBluetoothMultilinkConnection: MatchRoomMultilinkLink
     private let peer: MatchRoomBluetoothPeerID
     private let clock: any MatchRoomClock
     private let handshakeTimeout: TimeInterval
-    let simulationChannel = UUID()
+    public let simulationChannel = UUID()
     private var outbox: MatchRoomMultilinkBLEOutbox
     private var reassembler: MatchRoomBluetoothReassembler
     private let lock = NSLock()

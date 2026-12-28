@@ -274,3 +274,101 @@ func matchRoomMultilinkTCPLegacyAlreadyRunningTests() {
     server.stop()
     _ = legacy.stop()
 }
+
+func matchRoomMultilinkTCPResourceAccountingTests() {
+    let legacy = roomWireHost()
+    let host = tcpTestHost()
+    let server = MatchRoomVersionedHostTransport(binding: .loopback, port: 0,
+                                                legacy: legacy, multilink: host,
+                                                pathClassifier: { _ in .ethernet })
+    let endpoint = try! server.start()
+    _ = legacy.createRoom(name: "Legacy")
+    let legacyClient = roomWireClient(endpoint: endpoint, seed: 0x1234)
+    try! legacyClient.start()
+    legacyClient.join(code: legacy.roomCode!, name: "Legacy Member")
+    let member = tcpTestMember()
+    let connection = tcpTestAttach(member, endpoint: endpoint, kind: .ethernet, instance: 1)
+    check(roomWireWait(6) { legacyClient.memberID != nil && member.localMemberID == tcpTestMemberID }
+          && server.resources.openSockets == legacy.connectionResources.openSockets + 2,
+          "P3 one v1 socket, one v2 socket and one shared listener are counted exactly once: \(server.resources)")
+    member.stop()
+    connection.stopAndWait()
+    _ = legacyClient.stop()
+    host.stop()
+    server.stop()
+    check(server.resources.isIdle, "P3 resource accounting remains idle after complete cleanup")
+}
+
+func matchRoomMultilinkTCPRetiredConnectionReleaseTests() {
+    let host = tcpTestHost()
+    let server = MatchRoomVersionedHostTransport(binding: .loopback, port: 0, multilink: host,
+                                                pathClassifier: { _ in .ethernet })
+    let endpoint = try! server.start()
+    weak var retired: MatchRoomTCPMultilinkConnection?
+    for index in 0..<4 {
+        let member = tcpTestMember()
+        var connection: MatchRoomTCPMultilinkConnection? = tcpTestAttachIfPossible(member,
+            endpoint: endpoint, kind: .ethernet, instance: UInt64(index + 1))
+        retired = connection
+        member.stop()
+        connection?.stopAndWait()
+        connection = nil
+        host.removePeer(tcpTestMemberID)
+    }
+    check(retired == nil, "P3 closed TCP connections are released without polling the resources getter")
+    host.stop()
+    server.stop()
+}
+
+func matchRoomMultilinkTCPStartStopSerializationTests() {
+    let host = tcpTestHost()
+    let server = MatchRoomVersionedHostTransport(binding: .loopback, port: 0, multilink: host,
+                                                pathClassifier: { _ in .ethernet })
+    let endpoint = try! server.start()
+    let member = tcpTestMember()
+    let connection = tcpTestAttach(member, endpoint: endpoint, kind: .ethernet, instance: 1)
+    check(roomWireWait(6) { member.localMemberID == tcpTestMemberID }, "P3 start/stop fixture joins")
+    let match = tcpTestReadyMatch(host, member)
+    _ = host.update(match, kind: .matchStart, at: MatchRoomSystemClock().now())
+    let entered = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    host.onEffects = { effects in
+        if effects.contains(where: {
+            if case .localDisableAndAbort = $0 { return true }
+            return false
+        }) {
+            entered.signal()
+            _ = release.wait(timeout: .now() + 3)
+        }
+    }
+    let stopped = DispatchGroup()
+    stopped.enter()
+    DispatchQueue.global().async {
+        server.stop()
+        stopped.leave()
+    }
+    check(entered.wait(timeout: .now() + 3) == .success, "P3 stop reaches the controlled handoff barrier")
+    let restarted = DispatchGroup()
+    let restartLock = NSLock()
+    var restartEndpoint: MatchRoomTransportEndpoint?
+    restarted.enter()
+    DispatchQueue.global().async {
+        let endpoint = try? server.start()
+        restartLock.lock()
+        restartEndpoint = endpoint
+        restartLock.unlock()
+        restarted.leave()
+    }
+    _ = restarted.wait(timeout: .now() + 0.1)
+    restartLock.lock()
+    let acceptedEndpoint = restartEndpoint
+    restartLock.unlock()
+    check(acceptedEndpoint == nil && server.boundEndpoint == nil,
+          "P3 start cannot create a listener while stop still owns the handoff")
+    release.signal()
+    _ = stopped.wait(timeout: .now() + 5)
+    _ = restarted.wait(timeout: .now() + 5)
+    connection.stopAndWait()
+    member.stop()
+    server.stop()
+}

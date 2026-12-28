@@ -349,3 +349,73 @@ func matchRoomMultilinkBLEHandshakeTimeoutTests() {
           && !connection.isConnected,
           "P3 a silent BLE open fails its buffered handshake and closes after the injected deadline")
 }
+
+func matchRoomMultilinkBLEChannelInjectionTests() {
+    let clock = MatchRoomSystemClock()
+    let bus = MatchRoomBluetoothSimulatedBus(clock: clock, baseLatency: 0, jitterMax: 0)
+    let hostDriver = MatchRoomBluetoothSimulatedDriver(peerID: bleTestPeerHost, topology: .hostPeripheral)
+    let memberDriver = MatchRoomBluetoothSimulatedDriver(peerID: bleTestPeerMember, topology: .hostPeripheral)
+    bus.register(hostDriver)
+    bus.register(memberDriver)
+    let host = bleTestHost()
+    let member = bleTestMember()
+    var actions: [String] = []
+    hostDriver.onDriverAction = { actions.append("host:" + $0) }
+    memberDriver.onDriverAction = { actions.append("member:" + $0) }
+    let oldHost = try! MatchRoomBluetoothMultilinkConnection(driver: hostDriver, peer: bleTestPeerMember,
+                                                              gate: .simulationOnly, clock: clock)
+    let oldMember = try! MatchRoomBluetoothMultilinkConnection(driver: memberDriver, peer: bleTestPeerHost,
+                                                                gate: .simulationOnly, clock: clock)
+    host.attach(oldHost, kind: .bluetooth, instanceID: 1, at: clock.now())
+    oldMember.open()
+    member.attach(oldMember, kind: .bluetooth, instanceID: 1, at: clock.now())
+    check(bleTestPump(bus) { member.localMemberID == bleTestMemberID }, "P3 directed-injection fixture joins")
+    let newHost = try! MatchRoomBluetoothMultilinkConnection(driver: hostDriver, peer: bleTestPeerMember,
+                                                              gate: .simulationOnly, clock: clock)
+    let newMember = try! MatchRoomBluetoothMultilinkConnection(driver: memberDriver, peer: bleTestPeerHost,
+                                                                gate: .simulationOnly, clock: clock)
+    host.attach(newHost, kind: .bluetooth, instanceID: 2, at: clock.now())
+    check(memberDriver.openLink(multilink: newMember, to: bleTestPeerHost,
+                                targetChannel: newHost.simulationChannel),
+          "P3 a directed candidate binds only its requested channel")
+    member.attach(newMember, kind: .bluetooth, instanceID: 2, at: clock.now())
+    check(bleTestPump(bus) { member.pathSnapshots().contains {
+        $0.link.kind == .bluetooth && $0.link.instanceID == 2 && $0.state == .available
+    } }, "P3 directed replacement becomes available")
+    let newHostClose = newHost.onClose
+    newHost.onClose = { reason in
+        actions.append("newHostClosed:\(reason)")
+        newHostClose?(reason)
+    }
+    let newMemberClose = newMember.onClose
+    newMember.onClose = { reason in
+        actions.append("newMemberClosed:\(reason)")
+        newMemberClose?(reason)
+    }
+    check(newHost.isConnected && newMember.isConnected,
+          "P3 directed replacement is connected before old-instance cleanup")
+    oldHost.close()
+    oldMember.close()
+    let events = MultilinkEffectLog()
+    host.onEffects = { events.append($0) }
+    let message = MatchRoomMultilinkProtocol.Message(direction: .memberToHost,
+        key: .init(roomID: host.roomID, senderID: bleTestMemberID,
+                   membershipID: bleTestMembership(2), attachmentID: 1, messageID: 999),
+        kind: .log, revision: host.confirmedState?.revision ?? 0,
+        stateFingerprint: host.confirmedState?.fingerprint ?? 0,
+        body: .data(Data("directed".utf8)))
+    let data = try! MatchRoomMultilinkCodec.encode(.ordinary(message))
+    var fragmenter = MatchRoomBluetoothFragmenter(initialSequence: 1)
+    for fragment in try! fragmenter.fragment(data, mtu: .minimumDegraded).get() {
+        check(memberDriver.writeFragment(multilink: newMember, fragment, to: bleTestPeerHost) == .accepted,
+              "P3 a directed fragment is accepted on the replacement channel")
+    }
+    bus.pump()
+    check(events.all.contains(where: {
+        if case .accepted(let accepted) = $0, accepted.kind == .log { return true }
+        return false
+    }) && newHost.isConnected && newMember.isConnected,
+          "P3 minimum-MTU directed injection reaches only the replacement instance: actions=\(actions) events=\(events.all) host=\(newHost.isConnected) member=\(newMember.isConnected) paths=\(host.pathSnapshots(for: bleTestMemberID))")
+    member.stop()
+    host.stop()
+}

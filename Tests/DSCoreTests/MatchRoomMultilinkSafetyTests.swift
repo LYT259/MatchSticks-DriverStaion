@@ -77,8 +77,13 @@ func matchRoomMultilinkReviewSafetyPortTests() {
           }.count == 1,
           "P3 a real P4 relay uses the aggregator's existing fanout without a second authoritative broadcast")
     _ = hostSafety.triggerLocalRoomEmergency()
-    check(hostSink.emergencyCallCount == 2 && recipientSink.emergencyCallCount == 2,
-          "P3 a host-originated P4 intent is emitted through the same transport port")
+    let frames = recipientLink.server.writes.compactMap { data -> MatchRoomMultilinkProtocol.Incident? in
+        if case .success(.emergency(let incident)) = MatchRoomMultilinkCodec.decode(data) { return incident }
+        return nil
+    }
+    check(hostSink.emergencyCallCount == 2 && recipientSink.emergencyCallCount == 2
+          && frames.count == 2 && frames.filter { $0.originMemberID == .host }.count == 1,
+          "P3 a host-originated P4 intent is emitted once without replaying history or an extra snapshot: \(frames)")
 }
 
 func matchRoomMultilinkReviewIncidentBatchingTests() {
@@ -161,4 +166,96 @@ func matchRoomMultilinkReviewTerminalReplayTests() {
               if case .rejected("roomTerminated") = $0 { return true }
               return false
           }), "P3 a terminated room never reports a rejected incident replay as complete")
+}
+
+func matchRoomMultilinkReviewThirdPartyReplayGateTests() {
+    let host = transportTestHost(maxFrames: 2)
+    let origin = transportTestMemberAdapter()
+    let member = transportTestThirdMember()
+    let originLink = transportTestAttach(host, origin, .ethernet)
+    let memberLink = transportTestAttach(host, member, .ethernet)
+    let memberID = MatchRoomMemberID(rawValue: 3)
+    guard let originStation = host.confirmedState?.assigning(transportTestMember, to: .red2),
+          let stations = originStation.assigning(memberID, to: .red3) else {
+        check(false, "P3 third-party replay station fixture")
+        return
+    }
+    _ = host.update(stations, kind: .station, at: 0.1)
+    memberLink.client.drop()
+    for sequence in UInt64(1)...4 {
+        _ = origin.sendEmergency(safetyIncident(host: host, origin: transportTestMember,
+                                                 membership: 2, sequence: sequence), at: 0.1)
+    }
+    let client = MultilinkMemoryConnection()
+    let server = MultilinkMemoryConnection()
+    client.peer = server
+    server.peer = client
+    server.holdWrites = true
+    host.attach(server, kind: .ethernet, instanceID: 2, at: 0.2)
+    member.attach(client, kind: .ethernet, instanceID: 2, at: 0.2)
+    server.completeNext(.completed)
+    check(!member.send(.log, body: .data(Data("blocked".utf8)), at: 0.2)
+          && !member.acknowledgeLocalReady(), "P3 replay initially blocks ordinary traffic and Ready")
+    _ = origin.send(.ready, body: .readyRequest(true), at: 0.2)
+    check(!member.send(.log, body: .data(Data("still-blocked".utf8)), at: 0.2),
+          "P3 another member's Ready broadcast cannot unlock an incomplete replay")
+    originLink.client.drop()
+    _ = transportTestAttach(host, origin, .ethernet, instance: 2)
+    check(!member.send(.log, body: .data(Data("still-blocked".utf8)), at: 0.2),
+          "P3 another member's rejoin snapshot cannot unlock an incomplete replay")
+    let fourth = MatchRoomMultilinkMemberAdapter(roomCode: MatchRoomCode("000123")!, displayName: "Member 4",
+        localMembershipID: transportTestMembership(4),
+        timings: .init(heartbeatInterval: 0.1, proofLifetime: 0.3, peerTimeout: 0.8,
+                       stateConfirmationTimeout: 0.5),
+        queueLimits: .init(maxFrames: 16, maxBytes: 16_384, maxAge: 2), dedupWindow: 8,
+        clock: transportTestClock)
+    _ = transportTestAttach(host, fourth, .ethernet)
+    check(!member.send(.log, body: .data(Data("still-blocked".utf8)), at: 0.2)
+          && !member.acknowledgeLocalReady(),
+          "P3 another member's initial join snapshot cannot unlock an incomplete replay")
+    var completions = 1
+    while !server.pendingCompletions.isEmpty && completions < 32 {
+        server.completeNext(.completed)
+        completions += 1
+        if member.confirmedState?.revision != host.confirmedState?.revision {
+            check(!member.send(.log, body: .data(Data("still-blocked".utf8)), at: 0.2),
+                  "P3 replay remains gated until the final authoritative snapshot")
+        }
+    }
+    check(member.confirmedState?.revision == host.confirmedState?.revision
+          && member.send(.log, body: .data(Data("allowed".utf8)), at: 0.3)
+          && member.localSnapshot?.isReady == false,
+          "P3 the final snapshot restores ordinary traffic without restoring Ready")
+}
+
+func matchRoomMultilinkReviewRetirementChainTests() {
+    let host = transportTestHost()
+    let member = transportTestMemberAdapter()
+    let initial = transportTestAttach(host, member, .ethernet)
+    let hostEvents = MultilinkEffectLog()
+    let memberEvents = MultilinkEffectLog()
+    host.onEffects = { hostEvents.append($0) }
+    member.onEffects = { memberEvents.append($0) }
+    func stage(_ instance: UInt64) -> (client: MultilinkMemoryConnection, server: MultilinkMemoryConnection) {
+        let client = MultilinkMemoryConnection()
+        let server = MultilinkMemoryConnection()
+        client.peer = server
+        server.peer = client
+        server.holdWrites = true
+        host.attach(server, kind: .ethernet, instanceID: instance, at: 0)
+        member.attach(client, kind: .ethernet, instanceID: instance, at: 0)
+        return (client, server)
+    }
+    let second = stage(2)
+    let third = stage(3)
+    third.server.completeNext(.completed)
+    third.server.holdWrites = false
+    check(member.send(.log, body: .data(Data("confirmed".utf8)), at: 0.1),
+          "P3 the newest associated endpoint produces an accepted frame")
+    check(initial.server.closeCount == 1 && second.server.closeCount == 1
+          && third.server.closeCount == 0 && host.activeConnectionCount == 1,
+          "P3 consecutive same-kind replacements retire every superseded endpoint exactly once: first=\(initial.server.closeCount) second=\(second.server.closeCount) third=\(third.server.closeCount) active=\(host.activeConnectionCount) host=\(hostEvents.all) member=\(memberEvents.all)")
+    host.removePeer(transportTestMember)
+    check(third.server.closeCount == 1 && host.activeConnectionCount == 0,
+          "P3 removing a member also closes the surviving endpoint without orphaned retirement groups")
 }

@@ -216,7 +216,11 @@ private final class MatchRoomMultilinkAdapterEngine: @unchecked Sendable {
 
     func commit(_ association: MatchRoomMultilinkAdapterAssociation) {
         if !requiresUniqueInstances, !association.replaced.isEmpty {
-            pendingRetirements[association.link] = association.replaced
+            var replaced = association.replaced
+            for old in association.replaced {
+                replaced += pendingRetirements.removeValue(forKey: old.link) ?? []
+            }
+            pendingRetirements[association.link] = replaced
             return
         }
         for old in association.replaced where endpoints[old.identity] === old.endpoint {
@@ -265,10 +269,13 @@ private final class MatchRoomMultilinkAdapterEngine: @unchecked Sendable {
                                  link: MatchRoomMultilinkPath.LinkID?)
         -> [(identity: ObjectIdentifier, endpoint: MatchRoomMultilinkAdapterEndpoint,
              link: MatchRoomMultilinkPath.LinkID)] {
-        let replacements = link.flatMap { pendingRetirements.removeValue(forKey: $0) } ?? []
-        pendingRetirements = pendingRetirements.compactMapValues { replaced in
-            let remaining = replaced.filter { $0.endpoint !== endpoint }
-            return remaining.isEmpty ? nil : remaining
+        var replacements = link.flatMap { pendingRetirements.removeValue(forKey: $0) } ?? []
+        let orphanedKeys = pendingRetirements.keys.filter { key in
+            pendingRetirements[key]?.contains(where: { $0.endpoint === endpoint }) == true
+        }
+        for key in orphanedKeys {
+            let replaced = pendingRetirements.removeValue(forKey: key) ?? []
+            replacements += replaced.filter { $0.endpoint !== endpoint }
         }
         return replacements
     }
@@ -465,7 +472,6 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
         var requiresRestart = false
     }
     private var replayStates: [MatchRoomMemberID: IncidentReplayState] = [:]
-    private var pendingStateSync: Set<MatchRoomMemberID> = []
 
     public var onEffects: (([MatchRoomMultilinkEffect]) -> Void)? {
         get { engine.onEffects }
@@ -505,6 +511,7 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
     }
 
     public var localMemberID: MatchRoomMemberID { .host }
+    public var isStopped: Bool { engine.isStopped }
 
     public var activeConnectionCount: Int { engine.activeConnectionCount }
 
@@ -521,6 +528,13 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
         engine.attach(connection, kind: kind, instanceID: instanceID, at: now) { _, _ in [] }
     }
 
+    private func sendAuthority(_ message: MatchRoomMultilinkProtocol.Message,
+                               to memberID: MatchRoomMemberID, at now: TimeInterval,
+                               core: inout MatchRoomMultilinkAggregator) -> [MatchRoomMultilinkEffect] {
+        guard replayStates[memberID]?.active != true else { return [] }
+        return core.send(.ordinary(message), to: memberID, at: now)
+    }
+
     @discardableResult
     public func update(_ state: MatchRoomMultilinkProtocol.State,
                        kind: MatchRoomMultilinkProtocol.MessageKind, at now: TimeInterval) -> Bool {
@@ -533,11 +547,7 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
             var effects: [MatchRoomMultilinkEffect] = []
             if let message = aggregator.makeStateMessage(kind) {
                 for memberID in state.assignments.map(\.memberID) where memberID != .host {
-                    if replayStates[memberID]?.active == true {
-                        pendingStateSync.insert(memberID)
-                    } else if aggregator.peerSnapshot(for: memberID) != nil {
-                        effects += aggregator.send(.ordinary(message), to: memberID, at: now)
-                    }
+                    effects += sendAuthority(message, to: memberID, at: now, core: &aggregator)
                 }
             }
             core = aggregator
@@ -596,8 +606,7 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
                     if case .enqueue = $0 { return true }; return false
                 })
                 effects += next
-                if replayStates[target] != nil {
-                    replayStates[target]?.active = true
+                if replayStates[target]?.active == true {
                     effects += continueIncidentReplay(for: target, core: &aggregator, at: timestamp)
                 }
             }
@@ -664,15 +673,10 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
             handshakeReceipts = handshakeReceipts.filter { $0.value.memberID != memberID }
             engine.removePeerConnections(memberID)
             replayStates.removeValue(forKey: memberID)
-            pendingStateSync.remove(memberID)
             var effects: [MatchRoomMultilinkEffect] = []
             if let snapshot = aggregator.makeStateMessage(.snapshot) {
                 for assignment in next.assignments where assignment.memberID != .host {
-                    if replayStates[assignment.memberID]?.active == true {
-                        pendingStateSync.insert(assignment.memberID)
-                    } else {
-                        effects += aggregator.send(.ordinary(snapshot), to: assignment.memberID, at: engine.now())
-                    }
+                    effects += sendAuthority(snapshot, to: assignment.memberID, at: engine.now(), core: &aggregator)
                 }
             }
             core = aggregator
@@ -745,14 +749,7 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
         } else if replay.remaining == 0 && aggregator.incidentReplayPendingCount(for: memberID) == 0 {
             replayStates[memberID]?.active = false
             if let message = aggregator.makeStateMessage(.snapshot) {
-                let sent = aggregator.send(.ordinary(message), to: memberID, at: timestamp)
-                if sent.contains(where: {
-                    if case .enqueue = $0 { return true }
-                    return false
-                }) {
-                    pendingStateSync.remove(memberID)
-                }
-                effects += sent
+                effects += sendAuthority(message, to: memberID, at: timestamp, core: &aggregator)
             }
         }
         core = aggregator
@@ -810,6 +807,10 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
                 engine.closeLocked(endpoint)
                 return [engine.rejectLocked("handshakeRequired", on: endpoint)]
             }
+            if message.kind == .ready, message.key.senderID == link.memberID,
+               replayStates[link.memberID]?.active == true {
+                return [.rejected("incidentReplayPending")]
+            }
             var effects = aggregator.receive(data, on: link, at: engine.now())
             core = aggregator
             for effect in effects {
@@ -822,11 +823,11 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
                 state = next
                 if let response = aggregator.makeStateMessage(.ready),
                    let result = aggregator.recordResult(response, for: accepted.key) {
-                    effects += aggregator.send(.ordinary(result), to: memberID, at: engine.now())
+                    effects += sendAuthority(result, to: memberID, at: engine.now(), core: &aggregator)
                 }
                 if let broadcast = aggregator.makeStateMessage(.ready) {
                     for assignment in state.assignments where assignment.memberID != .host && assignment.memberID != memberID {
-                        effects += aggregator.send(.ordinary(broadcast), to: assignment.memberID, at: engine.now())
+                        effects += sendAuthority(broadcast, to: assignment.memberID, at: engine.now(), core: &aggregator)
                     }
                 }
             }
@@ -940,7 +941,7 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
         effects += continueIncidentReplay(for: memberID, core: &aggregator)
         if let snapshot = aggregator.makeStateMessage(.snapshot) {
             for assignment in sealed.assignments where assignment.memberID != .host && assignment.memberID != memberID {
-                effects += aggregator.send(.ordinary(snapshot), to: assignment.memberID, at: engine.now())
+                effects += sendAuthority(snapshot, to: assignment.memberID, at: engine.now(), core: &aggregator)
             }
         }
         return effects
@@ -1000,7 +1001,7 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
         if before.confirmedState?.canonicalEncoding() != next.canonicalEncoding(),
            let snapshot = aggregator.makeStateMessage(.snapshot) {
             for assignment in next.assignments where assignment.memberID != .host && assignment.memberID != memberID {
-                effects += aggregator.send(.ordinary(snapshot), to: assignment.memberID, at: engine.now())
+                effects += sendAuthority(snapshot, to: assignment.memberID, at: engine.now(), core: &aggregator)
             }
         }
         return effects
@@ -1081,6 +1082,7 @@ public final class MatchRoomMultilinkMemberAdapter: @unchecked Sendable {
     }
 
     public var localMemberID: MatchRoomMemberID? { engine.read { $0?.localMemberID } }
+    public var isStopped: Bool { engine.isStopped }
     public var activeConnectionCount: Int { engine.activeConnectionCount }
     public var confirmedState: MatchRoomMultilinkProtocol.State? { engine.read { $0?.confirmedState } }
     public var localSnapshot: MatchRoomMultilinkPeerSnapshot? { engine.read { $0?.localSnapshot } }
@@ -1204,7 +1206,7 @@ public final class MatchRoomMultilinkMemberAdapter: @unchecked Sendable {
                     engine.closeLocked(endpoint)
                 }
                 for effect in effects {
-                    if case .accepted(let message) = effect, case .state(_) = message.body {
+                    if case .accepted(let message) = effect, message.kind == .snapshot, case .state(_) = message.body {
                     incidentReplayPending = false
                 }
                 if case .accepted(let message) = effect, message.kind == .joinAccept {
@@ -1221,7 +1223,7 @@ public final class MatchRoomMultilinkMemberAdapter: @unchecked Sendable {
             }
             let effects = aggregator.receive(data, on: endpoint.link!, at: engine.now())
             for effect in effects {
-                if case .accepted(let message) = effect, case .state(_) = message.body {
+                if case .accepted(let message) = effect, message.kind == .snapshot, case .state(_) = message.body {
                     incidentReplayPending = false
                 }
                 if case .accepted(let message) = effect, message.kind == .joinAccept {

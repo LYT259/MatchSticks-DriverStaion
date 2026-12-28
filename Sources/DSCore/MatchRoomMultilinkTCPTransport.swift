@@ -1,5 +1,10 @@
 import Foundation
 
+private final class MatchRoomRetiringTCPConnection {
+    weak var connection: MatchRoomTCPMultilinkConnection?
+    init(_ connection: MatchRoomTCPMultilinkConnection) { self.connection = connection }
+}
+
 public final class MatchRoomTCPMultilinkConnection: MatchRoomMultilinkLinkConnection, @unchecked Sendable {
     private struct PendingWrite {
         let data: Data
@@ -278,7 +283,7 @@ public final class MatchRoomVersionedHostTransport: @unchecked Sendable {
     private let legacy: MatchRoomHostTransport?
     private let multilink: MatchRoomMultilinkHostAdapter?
     private let pathClassifier: ((MatchRoomTCPLocalInterface) -> MatchRoomMultilinkPath.Kind?)?
-    private let handoff = NSLock()
+    private let handoff = NSRecursiveLock()
     private let state = NSLock()
     private let threads = MatchRoomThreadGroup()
     private var listener: MatchRoomSocketOwner?
@@ -286,7 +291,8 @@ public final class MatchRoomVersionedHostTransport: @unchecked Sendable {
     private var pending: [ObjectIdentifier: MatchRoomSocketOwner] = [:]
     private var active: [ObjectIdentifier: MatchRoomTCPMultilinkConnection] = [:]
     private var retiringOwners: [ObjectIdentifier: MatchRoomSocketOwner] = [:]
-    private var retiringConnections: [ObjectIdentifier: MatchRoomTCPMultilinkConnection] = [:]
+    private var retiringConnections: [ObjectIdentifier: MatchRoomRetiringTCPConnection] = [:]
+    private var retiringListener: MatchRoomSocketOwner?
     private var instances: [MatchRoomMultilinkPath.Kind: UInt64] = [:]
     private var running = false
     private var generation: UInt64 = 0
@@ -313,14 +319,17 @@ public final class MatchRoomVersionedHostTransport: @unchecked Sendable {
     public func start() throws -> MatchRoomTransportEndpoint {
         guard legacy != nil || multilink != nil else { throw MatchRoomTransportError.invalidLimits }
         guard handshakeTimeout.isFinite, handshakeTimeout > 0,
-              multilink == nil || pathClassifier != nil else { throw MatchRoomTransportError.invalidLimits }
+              multilink == nil || pathClassifier != nil, multilink?.isStopped != true else { throw MatchRoomTransportError.invalidLimits }
+        handoff.lock()
         state.lock()
         if running, let endpoint = boundEndpointValue {
             state.unlock()
+            handoff.unlock()
             return endpoint
         }
         if legacy?.isRunning == true {
             state.unlock()
+            handoff.unlock()
             throw MatchRoomTransportError.invalidLimits
         }
         running = true
@@ -332,17 +341,23 @@ public final class MatchRoomVersionedHostTransport: @unchecked Sendable {
             opened = try openListener()
             if let legacy, let opened { try legacy.start(using: opened.0, endpoint: opened.1) }
         } catch {
-            opened?.0.retireAfterShutdown()
+            if let opened { retireListener(opened.0) }
             state.lock()
             running = false
+            boundEndpointValue = nil
             state.unlock()
+            handoff.unlock()
             throw error
         }
-        guard let opened else { throw MatchRoomTransportError.invalidLimits }
+        guard let opened else {
+            handoff.unlock()
+            throw MatchRoomTransportError.invalidLimits
+        }
         state.lock()
         guard running, generation == self.generation else {
             state.unlock()
-            opened.0.retireAfterShutdown()
+            retireListener(opened.0)
+            handoff.unlock()
             throw MatchRoomTransportError.listenFailed(code: SocketCompat.ebadf)
         }
         listener = opened.0
@@ -351,7 +366,15 @@ public final class MatchRoomVersionedHostTransport: @unchecked Sendable {
         threads.spawn(named: "MatchSticks.RoomVersionedAcceptor") { [weak self] in
             self?.acceptLoop(generation: generation)
         }
+        handoff.unlock()
         return opened.1
+    }
+
+    private func retireListener(_ owner: MatchRoomSocketOwner) {
+        state.lock()
+        retiringListener = owner
+        state.unlock()
+        owner.retireAfterShutdown()
     }
 
     private func openListener() throws -> (MatchRoomSocketOwner, MatchRoomTransportEndpoint) {
@@ -380,7 +403,7 @@ public final class MatchRoomVersionedHostTransport: @unchecked Sendable {
             return (listener, MatchRoomTransportEndpoint(host: SocketCompat.ipString(of: &local),
                                                          port: SocketCompat.port(of: local)))
         } catch {
-            listener.retireAfterShutdown()
+            retireListener(listener)
             throw error
         }
     }
@@ -464,6 +487,9 @@ public final class MatchRoomVersionedHostTransport: @unchecked Sendable {
         switch stream.lockedVersion {
         case .v1:
             guard let legacy else { owner.retireAfterShutdown(); return }
+            state.lock()
+            retiringOwners.removeValue(forKey: identity)
+            state.unlock()
             legacy.admit(owner.fd, initialBytes: received, owner: owner)
         case .v2:
             guard let multilink, let pathClassifier,
@@ -485,7 +511,7 @@ public final class MatchRoomVersionedHostTransport: @unchecked Sendable {
                 return
             }
             active[identity] = connection
-            retiringConnections[identity] = connection
+            retiringConnections[identity] = MatchRoomRetiringTCPConnection(connection)
             state.unlock()
             multilink.attach(connection, kind: kind, instanceID: instance, at: MatchRoomSystemClock().now())
             connection.onTerminate = { [weak self, weak connection] in
@@ -546,10 +572,13 @@ public final class MatchRoomVersionedHostTransport: @unchecked Sendable {
     public var resources: MatchRoomTransportResources {
         state.lock()
         retiringOwners = retiringOwners.filter { !$0.value.isReleased }
-        retiringConnections = retiringConnections.filter { !$0.value.resources.isIdle }
+        retiringConnections = retiringConnections.filter { $0.value.connection != nil }
+        if retiringListener?.isReleased == true { retiringListener = nil }
         let open = MatchRoomSocketOwner.openSocketCount(listed: Array(pending.values),
-            retiring: Array(retiringOwners.values), listening: listener)
-        let live = threads.activeCount + retiringConnections.values.reduce(0) { $0 + $1.resources.liveThreads }
+            retiring: Array(retiringOwners.values), listening: listener ?? retiringListener)
+        let live = threads.activeCount + retiringConnections.values.reduce(0) {
+            $0 + ($1.connection?.resources.liveThreads ?? 0)
+        }
         let includeLegacy = running || listener != nil
         state.unlock()
         let legacyResources = includeLegacy
@@ -566,6 +595,7 @@ public final class MatchRoomVersionedHostTransport: @unchecked Sendable {
         running = false
         generation &+= 1
         let listener = self.listener
+        retiringListener = listener
         self.listener = nil
         let pending = self.pending
         self.pending = [:]

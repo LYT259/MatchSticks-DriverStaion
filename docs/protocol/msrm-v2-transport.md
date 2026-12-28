@@ -24,7 +24,7 @@
 房主适配器提供：
 
 - `confirmedState`、`localSnapshot`、`peerSnapshot(for:)`、`pathSnapshots(for:)`。
-- `activeConnectionCount`：实际挂接端点数，停止后为 0；成员适配器也有同一接口。
+- `activeConnectionCount`：实际挂接端点数，停止后为 0；成员适配器也有同一接口。`isStopped` 可读取终态门闩。
 - `update(_:kind:at:)`：更新房主权威状态，并用指定的状态消息类型广播。
 - `sendLog(_:to:at:)`：发送非关键日志，由汇聚器选路。
 - `poll(at:)`、`acknowledgeLocalReady()`、`removePeer(_:)`、`stop()`。
@@ -72,13 +72,13 @@ let hostState = host.peerSnapshot(for: memberID)
 - 每名成员只保留当前 attachment 的确认历史。其他成员的重连不能挤掉它；旧 attachment、异载荷、错误成员和错误目标仍被拒绝。envelope attachment 属于发送方，body attachment 属于接受成员。
 - `removePeer` 先计算并验证新名单，再提交 peer、端点和握手历史变更；失败不留下半提交状态。
 
-重放游标、完成计数和重置状态由房主适配器统一持有。最后一批实际写完后，房主发送当前权威快照。成员收到该快照前只能发握手、心跳和急停，普通发送及 Ready 请求返回 `incidentReplayPending`。重放读取是幂等的，完成查询不会从头重发；新历史或失败导致的重置会启动新批次。
+重放游标、完成计数和重置状态由房主适配器统一持有。最后一批实际写完后，房主发送当前权威快照。所有权威状态发送共用同一门控，第三方 Ready、入房和重连不能提前解除该门控。成员收到该快照前只能发握手、心跳和急停，普通发送及 Ready 请求返回 `incidentReplayPending`。重放读取是幂等的，完成查询不会从头重发；新历史或失败导致的重置会启动新批次。
 
 ## 4. P4 急停端口
 
 `MatchRoomMultilinkSafetyPort` 在 `DSCoreFFI` 实现 `MatchRoomEmergencyTransportPort`，分别通过 `init(host:)` 和 `init(member:)` 创建。它只搬运 P1 `Incident`，不执行本机锁存、失能或复位。
 
-聚合器是线缆扇出与重放的唯一权威。P4 对已持有事件的 `.relayToMembers` 不再次广播；本机房主新事件经 `sendEmergency` 入历史并发送。`.replayToMember` 共用同一重放驱动，成员 `.sendToHost` 仍严格校验本机 origin。
+聚合器是线缆扇出与重放的唯一权威。P4 对已持有事件的 `.relayToMembers` 不再次广播；本机房主新事件经 `sendEmergency` 入历史并发送，正常实时事件不会触发全历史重放或额外快照。`.replayToMember` 共用同一重放驱动，成员 `.sendToHost` 仍严格校验本机 origin。
 
 ```swift
 let port = MatchRoomMultilinkSafetyPort(host: host)
@@ -114,15 +114,15 @@ connection.start()
 
 允许先 `attach` 再 `open()`；连接会暂存一条握手直到 `driverDidConnectLink`，超过 `handshakeTimeout` 会以 `handshakeTimedOut` 完成失败并关闭。底层已建链时可先 `open()` 再 `attach`。`isConnected` 可读取就绪状态。`open()` 由调用方触发，后续建立和超时由调用方或 `bus.stepAll()` / `poll` 驱动。
 
-驱动的 MTU 与分片写调用都在连接锁外。写令牌记录 ready 代次，避免 ready 先于 backpressured 返回时丢唤醒；溢出写恰好完成一次失败回调。仿真总线按连接 UUID 隔离同 peer 的新旧实例，旧实例关闭不会拆掉替换后的通道。默认队列和超时沿用 ADR-0030 原型暂定护栏，不是实测核定的生产期限。
+驱动的 MTU 与分片写调用都在连接锁外。写令牌记录 ready 代次，避免 ready 先于 backpressured 返回时丢唤醒；溢出写恰好完成一次失败回调。仿真总线按连接 UUID 隔离同 peer 的新旧实例，旧实例关闭不会拆掉替换后的通道。`simulationChannel` 是公开的仿真标识；`MatchRoomBluetoothSimulatedDriver.openLink(multilink:to:targetChannel:)` 和 `writeFragment(multilink:_:to:)` 支持定向注入，旧原始重载只保留单实例兼容。默认队列和超时沿用 ADR-0030 原型暂定护栏，不是实测核定的生产期限。
 
 BLE 反压和单路丢失只影响蓝牙路径，是否中止会话由剩余链路、心跳和权威状态共同决定。实机蓝牙、六机并发和 50 Hz 共存仍受 ADR-0030 实机门禁限制。
 
 ## 7. 停止与资源
 
-`stop()` 是终态门闩：停止后更新、发送、轮询和新连接挂载均被拒绝，新连接立即关闭。推荐停止顺序：先 `member.stop()` / `host.stop()`，再对 TCP 连接调用 `stopAndWait()`，最后 `server.stop()`。
+`stop()` 是终态门闩：停止后更新、发送、轮询和新连接挂载均被拒绝，新连接立即关闭。推荐停止顺序：先 `member.stop()` / `host.stop()`，再对 TCP 连接调用 `stopAndWait()`，最后 `server.stop()`。`start()` 与 `stop()` 共用 handoff 锁，停止中的启动不能创建新监听；已停止的适配器不能再次启动。
 
-TCP 挂载与服务器停止由 handoff 锁串行化。资源统计保留已摘牌但未释放的 socket 和未退出线程。`resources.isIdle` 只在它们都释放后成立。`MatchRoomHostTransport.connectionResources` 排除监听，供共享入口汇总；独立 `resources` 的既有口径不变。
+TCP 挂载与服务器停止由 handoff 锁串行化。资源统计保留已摘牌但未释放的 socket 和未退出线程，历史连接不通过强引用滞留。`resources.isIdle` 只在它们都释放后成立。`MatchRoomHostTransport.connectionResources` 排除监听，供共享入口汇总；独立 `resources` 的既有口径不变。
 
 ## 8. 验证边界
 

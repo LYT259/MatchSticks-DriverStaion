@@ -1346,6 +1346,11 @@ public final class MatchRoomBluetoothSimulatedDriver: MatchRoomBluetoothDriver {
         }
     }
 
+    func legacyMultilinkConnection(for peer: MatchRoomBluetoothPeerID) -> MatchRoomBluetoothMultilinkConnection? {
+        guard multilinkConnections[peer]?.count == 1 else { return nil }
+        return multilinkConnections[peer]?.values.first
+    }
+
     public func startAdvertising(serviceUUID: MatchRoomBluetoothUUID, meta: MatchRoomBluetoothMeta) -> Bool {
         onDriverAction?("startAdvertising")
         guard adapterState == .poweredOn, let bus else { return false }
@@ -1374,11 +1379,11 @@ public final class MatchRoomBluetoothSimulatedDriver: MatchRoomBluetoothDriver {
         return bus.openLink(from: peerID, to: peer)
     }
 
-    func openLink(multilink connection: MatchRoomBluetoothMultilinkConnection,
-                  to peer: MatchRoomBluetoothPeerID) -> Bool {
+    public func openLink(multilink connection: MatchRoomBluetoothMultilinkConnection,
+                         to peer: MatchRoomBluetoothPeerID, targetChannel: UUID? = nil) -> Bool {
         onDriverAction?("openLink:\(peer.rawValue)")
         guard adapterState == .poweredOn, let bus else { return false }
-        return bus.openLink(multilink: connection, from: peerID, to: peer)
+        return bus.openLink(multilink: connection, from: peerID, to: peer, targetChannel: targetChannel)
     }
 
     public func closeLink(_ peer: MatchRoomBluetoothPeerID) {
@@ -1386,13 +1391,13 @@ public final class MatchRoomBluetoothSimulatedDriver: MatchRoomBluetoothDriver {
         bus?.closeLink(from: peerID, to: peer)
     }
 
-    func closeLink(multilink connection: MatchRoomBluetoothMultilinkConnection,
+    public func closeLink(multilink connection: MatchRoomBluetoothMultilinkConnection,
                    to peer: MatchRoomBluetoothPeerID) {
         onDriverAction?("closeLink:\(peer.rawValue)")
         bus?.closeLink(multilink: connection, from: peerID, to: peer)
     }
 
-    func writeFragment(multilink connection: MatchRoomBluetoothMultilinkConnection,
+    public func writeFragment(multilink connection: MatchRoomBluetoothMultilinkConnection,
                        _ fragment: Data, to peer: MatchRoomBluetoothPeerID) -> MatchRoomBluetoothWriteResult {
         onDriverAction?("writeFragment:\(peer.rawValue)")
         guard adapterState == .poweredOn, let bus else { return .unavailable }
@@ -1552,7 +1557,16 @@ public final class MatchRoomBluetoothSimulatedBus {
                 let now = clock.now()
                 driver.hostEngine?.driverDidBecomeReadyToWrite(to: recipient, at: now)
                 driver.clientEngine?.driverDidBecomeReadyToWrite(at: now)
-                driver.multilinkConnections[recipient]?.values.forEach { $0.driverDidBecomeReadyToWrite(at: now) }
+                let pair = LinkPair(sender, recipient)
+                let channels = multilinkLinks.filter { $0.pair == pair }
+                for channel in channels {
+                    if let channelID = channel.channel(for: sender) {
+                        driver.multilinkConnections[recipient]?[channelID]?.driverDidBecomeReadyToWrite(at: now)
+                    }
+                }
+                if channels.isEmpty, let connection = driver.legacyMultilinkConnection(for: recipient) {
+                    connection.driverDidBecomeReadyToWrite(at: now)
+                }
             }
         }
     }
@@ -1670,7 +1684,7 @@ public final class MatchRoomBluetoothSimulatedBus {
                     guard links.contains(LinkPair(packet.sender, packet.recipient)) else { continue }
                     target.hostEngine?.driverDidReceiveFragment(packet.payload, from: packet.sender, at: now)
                     target.clientEngine?.driverDidReceiveFragment(packet.payload, from: packet.sender, at: now)
-                    target.multilinkConnections[packet.sender]?.values.first?.driverDidReceiveFragment(packet.payload, at: now)
+                    target.legacyMultilinkConnection(for: packet.sender)?.driverDidReceiveFragment(packet.payload, at: now)
                 }
             }
             matchAdvertisements(at: now)
@@ -1737,23 +1751,25 @@ public final class MatchRoomBluetoothSimulatedBus {
         let now = clock.now()
         initiatorDriver.hostEngine?.driverDidConnectPeer(target, at: now)
         initiatorDriver.clientEngine?.driverDidConnectLink(target, at: now)
-        initiatorDriver.multilinkConnections[target]?.values.first?.driverDidConnectLink(at: now)
+        initiatorDriver.legacyMultilinkConnection(for: target)?.driverDidConnectLink(at: now)
         targetDriver.hostEngine?.driverDidConnectPeer(initiator, at: now)
         targetDriver.clientEngine?.driverDidConnectLink(initiator, at: now)
-        targetDriver.multilinkConnections[initiator]?.values.first?.driverDidConnectLink(at: now)
+        targetDriver.legacyMultilinkConnection(for: initiator)?.driverDidConnectLink(at: now)
         return true
     }
 
     fileprivate func openLink(multilink connection: MatchRoomBluetoothMultilinkConnection,
                               from initiator: MatchRoomBluetoothPeerID,
-                              to target: MatchRoomBluetoothPeerID) -> Bool {
+                              to target: MatchRoomBluetoothPeerID, targetChannel: UUID? = nil) -> Bool {
         guard initiator != target,
               let initiatorDriver = drivers[initiator], initiatorDriver.adapterState == .poweredOn,
               let targetDriver = drivers[target], targetDriver.adapterState == .poweredOn,
               initiatorDriver.multilinkConnections[target]?[connection.simulationChannel] === connection else {
             return false
         }
-        let candidates = targetDriver.multilinkConnections[initiator]?.values.filter { $0.canAcceptSimulatedLink } ?? []
+        let candidates = targetDriver.multilinkConnections[initiator]?.values.filter {
+            $0.canAcceptSimulatedLink && (targetChannel == nil || $0.simulationChannel == targetChannel)
+        } ?? []
         guard candidates.count == 1, let targetConnection = candidates.first else { return false }
         let link = MultilinkLink(initiator: initiator, target: target,
                                  channel: connection.simulationChannel,
@@ -1776,7 +1792,7 @@ public final class MatchRoomBluetoothSimulatedBus {
         if let targetDriver = drivers[target] {
             targetDriver.hostEngine?.driverDidDisconnectPeer(initiator, at: now)
             targetDriver.clientEngine?.driverDidDisconnectLink(reason: .peerDisconnected, at: now)
-            targetDriver.multilinkConnections[initiator]?.values.first?
+            targetDriver.legacyMultilinkConnection(for: initiator)?
                 .driverDidDisconnectLink(reason: .peerDisconnected, at: now)
         }
     }
