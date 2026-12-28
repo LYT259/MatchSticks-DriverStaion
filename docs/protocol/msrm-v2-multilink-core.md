@@ -29,7 +29,7 @@
 - `makeHeartbeat(messageID:to:at:)`：保留的显式 ID 入口，只接受 `nextOutgoingMessageID`。
 - `recordResult(_:for:)`：返回实际分配好 ID 的权威响应；重复命令重放同一响应字节。
 
-每个出站键还登记作用域：普通状态可重发同一帧；heartbeat 绑定唯一成员；JoinAccept 绑定成员和 attachment；命令结果绑定原请求成员。跨成员心跳误投返回 `heartbeatTarget`，手工 heartbeat/JoinAccept 返回 `messageFactoryRequired`。失效或 pending 状态不会提前消耗新 ID。
+每个出站键还登记作用域：普通状态可重发同一帧；heartbeat 绑定唯一成员；JoinAccept 绑定成员和 attachment；命令结果绑定原请求成员。跨成员心跳误投返回 `heartbeatTarget`，手工 heartbeat/JoinAccept 返回 `messageFactoryRequired`。成员本端会话失效或 pending 时不消耗新 ID；房主的目标无关工厂可在后续发送时被具体目标拒绝。
 
 发送核对完整身份、规范编码与已分配键。旧键只有载荷完全相同且作用域允许时才可重发；同键不同载荷在本机就被拒绝。工厂与发送共用有界出站记录，新 attachment 从 messageID 1 重新分配。
 
@@ -42,8 +42,8 @@
 - `makeRejoin(roomCode:displayName:)`：创建该 attachment 的请求。
 - `registerLink`：准备后只接受各类型更高 instance，并加入待确认链路集合。
 - `cancelRejoin()`：取消 pending 请求；不恢复 Ready 或旧局，后续只能使用更高 attachment。
-- `preparePeerRejoin(memberID:membershipID:attachmentID:links:at:)`：房主登记已验证请求及期望的新链路。
-- `acceptRejoin(memberID:membershipID:attachmentID:only:at:)`：房主核对请求、期望链路和实际 available 状态后发送真实确认。
+- `preparePeerRejoin(memberID:membershipID:attachmentID:links:at:)`：房主先登记已验证请求及期望的新链路，再调用 `registerLink` 注册这些链路。低 attachment 不能覆盖更高 pending。
+- `acceptRejoin(memberID:membershipID:attachmentID:only:at:)`：房主核对请求、期望链路和实际 available 状态后发送真实确认。`only` 可以是待确认集合的非空子集，部分健康链路即可完成。
 - `removePeer`：显式终结成员生命周期，之后可用同 memberID 和新 membership 重新 `addPeer`。
 
 成员只有在 `prepareRejoin` 登记的新链路上发送请求和接受确认，旧实例重注册不会进入待确认集合。`JoinAccept` 必须匹配待确认 attachment，且 revision 不得回退。被拒绝的旧链路或过早副本不进入去重表，后续合法副本仍能执行。
@@ -70,9 +70,13 @@ matchID 在房间内单调不复用，phase 只能前进，同局 participants �
 
 ## 5. 冲突终结
 
-同键不同载荷或无法一致的权威状态属于协议冲突。冲突路径进入 protocolConflict，普通发送被拒绝。房主在本机失能中止的同时推进权威 finished，向健康成员发送 abort，然后设置 `terminatedReason` 并终结房间对象。
+同键不同载荷或无法一致的权威状态属于协议冲突。冲突路径进入 protocolConflict，普通发送被拒绝。房主在本机失能中止的同时推进权威 finished，向健康成员发送 abort 和绑定成员身份的 `Rejection.inconsistentState`，然后设置 `terminatedReason` 并输出 `roomTerminated` 事件，终结房间对象。
 
-终止后拒绝心跳、普通接收、状态写入、入房、重连和后续 Ready。`confirmedState`、`terminatedReason`、末次状态时间与 protocolConflict 快照仍可读取，但不允许半恢复。需要继续练习时必须创建新 roomID 和新房间对象，不能沿用旧会话解除闩锁。
+成员直接检测到冲突时也终结；收到来源、membership 和 attachment 均匹配的 `Rejection.inconsistentState` 后，输出本机失能、清 Ready 和 `roomTerminated`，随后同样终止。该拒绝是退役证据，不是远程复位或控制命令。
+
+终止后拒绝心跳、普通接收、状态写入、入房、重连和后续 Ready。`confirmedState`、`terminatedReason`、末次状态时间与 protocolConflict 快照仍可读取，但不允许半恢复。需要继续练习时必须创建新 roomID 和新房间对象。
+
+终态 abort、snapshot 和 Rejection 的 outbox 保留，允许 `completeOutbound` / `failOutbound` 排空，并允许既有 linkDown 事件交付。`completeOutbound` 仅在 registry 实际出队时生效；终止不通过清空关键帧队列实现。
 
 ## 6. 去重与命令结果
 
@@ -95,6 +99,7 @@ matchID 在房间内单调不复用，phase 只能前进，同局 participants �
 | `clearReady(MemberID)` | 清指定成员 Ready；成员侧本机事件固定为本机 memberID |
 | `localDisableAndAbort(MemberID, reason)` | 本机失能中止，memberID 固定为 `localMemberID` |
 | `peerOffline(MemberID, reason)` | 对端失联诊断 |
+| `roomTerminated(reason)` | 协议冲突导致本房间对象终结，驱动退役 |
 | `removePeerFromMatch(MemberID, MatchID)` | 房主将失联成员移出当前局的权威状态请求 |
 | `requestSnapshot(MemberID)` | 成员在大厅状态不一致时请求房主完整快照 |
 | `linkDown(LinkID, reason)` | 带完整实例代次的结构化链路事件 |
@@ -116,7 +121,7 @@ matchID 在房间内单调不复用，phase 只能前进，同局 participants �
 - `requiresRestart`：游标失效，必须重同步。
 - `isComplete`：`remaining == 0`、`pendingOutboundCount == 0` 且无需重同步。
 
-调用方用 `completeOutbound` 释放容量并从 `cursor` 取下一批，同时用 `poll` 处理慢链路。任一关联 outbound 失败、链路摘除或队列停滞都会使旧游标失效；继续使用非 nil 游标返回 `incidentReplayRestart`。新历史插入也会让旧游标失效。随后从 nil 调用，重新读取完整历史，直到全部写出完成。
+调用方用 `completeOutbound` 释放容量并从 `cursor` 取下一批，同时用 `poll` 处理慢链路。任一关联 outbound 失败、链路摘除、直接 queueOverflow 或队列停滞都会使旧游标失效；继续使用非 nil 游标返回 `incidentReplayRestart`。新历史插入也会让旧游标失效。随后从 nil 调用，重新读取完整历史，直到全部写出完成。非法时间或不存在的 outbound 不会扣减 pending。
 
 历史覆盖本地发起和已接收事件，房主回送副本不会再次触发本机 `emergency`。去重历史在房间对象整个生命周期内保留，房间对象销毁时释放；本机人工复位不清除它。协议没有远程清除、复位或使能操作。
 

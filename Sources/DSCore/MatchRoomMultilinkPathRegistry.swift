@@ -152,11 +152,13 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
 
     private mutating func takeDown(_ id: MatchRoomMultilinkPath.LinkID,
                                    state: MatchRoomMultilinkPath.State, reason: String,
-                                   reports: Bool = true) {
+                                   reports: Bool = true, preserveOutbox: Bool = false) {
         guard var link = links[id], link.state != .down, link.state != .protocolConflict else { return }
         link.state = state
-        link.outbox.removeAll()
-        link.queuedBytes = 0
+        if !preserveOutbox {
+            link.outbox.removeAll()
+            link.queuedBytes = 0
+        }
         links[id] = link
         if reports { pendingEffects.append(.linkDown(id, reason: reason)) }
     }
@@ -241,15 +243,17 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
         return true
     }
 
-    public mutating func complete(_ outboundID: UInt64, at now: TimeInterval) {
-        guard now.isFinite else { return }
+    @discardableResult
+    public mutating func complete(_ outboundID: UInt64, at now: TimeInterval) -> Bool {
+        guard now.isFinite else { return false }
         for id in Array(links.keys) {
             guard var link = links[id], let index = link.outbox.firstIndex(where: { $0.id == outboundID }) else { continue }
             let removed = link.outbox.remove(at: index)
             link.queuedBytes -= removed.encoded.count
             links[id] = link
-            return
+            return true
         }
+        return false
     }
 
     @discardableResult
@@ -267,7 +271,8 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
         return []
     }
 
-    public mutating func markProtocolConflict(for memberID: MatchRoomMemberID, reason: String) {
+    public mutating func markProtocolConflict(for memberID: MatchRoomMemberID, reason: String,
+                                              preserveOutbox: Bool = false) {
         let candidates: [MatchRoomMultilinkPath.LinkID] = links.values.map(\.id).filter {
             $0.memberID == memberID
         }
@@ -275,7 +280,7 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
             first.kind.priority == second.kind.priority
                 ? first.instanceID < second.instanceID : first.kind.priority < second.kind.priority
         }
-        for id in ids { takeDown(id, state: .protocolConflict, reason: reason) }
+        for id in ids { takeDown(id, state: .protocolConflict, reason: reason, preserveOutbox: preserveOutbox) }
     }
 
     public mutating func removePeer(memberID: MatchRoomMemberID) {
