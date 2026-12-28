@@ -665,6 +665,12 @@ private let roomBluetoothCoreFiles = ["MatchRoomBluetoothEngine.swift", "MatchRo
 private let roomBluetoothDiscoveryFiles = ["MatchRoomBluetoothDiscovery.swift"]
 /// 多路全场急停纯协议域状态机（ADR-0031 Stage P4）：只允许 import Foundation，禁止控制符号/线程/套接字，且禁止远程复位与强制使能。
 private let roomEmergencyFiles = ["MatchRoomSafetyIncident.swift"]
+/// MSRM v2 纯协议核心（ADR-0031 P1）：急停只有独立事件，没有远程清除、复位或使能入口。
+private let roomMultilinkCoreFiles = ["MatchRoomMultilinkCodec.swift", "MatchRoomMultilinkFreshness.swift",
+                                      "MatchRoomMultilinkProtocol.swift"]
+private let roomMultilinkDiscoveryFiles = ["MatchRoomMultilinkDiscovery.swift"]
+private let roomMultilinkForbiddenSymbols = ["resetEmergency", "clearEmergency", "remoteReset", "remoteEnable",
+                                             "forceEnable", "setEnabled", "resetEstop", "clearEstop", "enable"]
 /// 传输层与发现文件允许的 import：Foundation 与三平台的 C 模块。Network.framework、AppKit、SwiftUI 一概不许。
 private let roomTransportAllowedImports: Set<String> = ["import Foundation", "import Darwin", "import Glibc",
                                                         "import Musl", "import WinSDK"]
@@ -773,6 +779,19 @@ func matchRoomSafetyBoundaryTests() {
         "E.swift:3: references forceEnable",
         "E.swift:4: references ControlWord",
     ], "the room emergency guard catches remote clear/reset, force-enable and real control symbols while ignoring comments")
+    let multilinkGuard = roomBoundaryScan("let first = resetEmergency\nlet second = forceEnable\nlet third = DSClient()",
+                                          file: "V2.swift", extraSymbols: roomMultilinkForbiddenSymbols)
+    check(multilinkGuard.violations == [
+        "V2.swift:1: references resetEmergency",
+        "V2.swift:2: references forceEnable",
+        "V2.swift:3: references DSClient",
+    ], "the MSRM v2 guard catches remote emergency reset, force-enable and real robot-control symbols")
+    for symbol in roomMultilinkForbiddenSymbols {
+        let scan = roomBoundaryScan("let value = \(symbol)", file: "V2.swift",
+                                    extraSymbols: roomMultilinkForbiddenSymbols)
+        check(scan.violations.contains("V2.swift:1: references \(symbol)"),
+              "the MSRM v2 guard rejects the forbidden operation \(symbol)")
+    }
 
     let sources = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()   // Tests/DSCoreTests
@@ -788,9 +807,11 @@ func matchRoomSafetyBoundaryTests() {
         .union(roomBluetoothCoreFiles)
         .union(roomBluetoothDiscoveryFiles)
         .union(roomEmergencyFiles)
+        .union(roomMultilinkCoreFiles)
+        .union(roomMultilinkDiscoveryFiles)
         .sorted()
     check(present == expectedFiles,
-          "the room sources are exactly the six core files, LAN transport/discovery, Bluetooth P0, and emergency incident files (found \(present))")
+          "the room sources are exactly the registered v1, Bluetooth P0, MSRM v2 P1 and P4 emergency incident files (found \(present))")
 
     // 纯核心：只 import Foundation，不碰套接字与线程，没有任何控制相关符号。这一条不因传输层的加入而放宽。
     var coreViolations: [String] = []
@@ -869,6 +890,25 @@ func matchRoomSafetyBoundaryTests() {
     check(emergencyViolations.isEmpty,
           emergencyViolations.isEmpty ? "the room emergency source imports only Foundation, touches no control/socket/thread symbols, and exposes no remote reset, clear or force-enable API"
                                       : "the room emergency source crossed the safety boundary: \(emergencyViolations.prefix(6))")
+
+    var multilinkViolations: [String] = []
+    var multilinkLines = 0
+    for name in roomMultilinkCoreFiles + roomMultilinkDiscoveryFiles {
+        guard let text = try? String(contentsOf: sources.appendingPathComponent(name), encoding: .utf8) else {
+            multilinkViolations.append("\(name): unreadable")
+            continue
+        }
+        let isDiscovery = roomMultilinkDiscoveryFiles.contains(name)
+        let extra = roomCoreForbiddenSymbols + roomMultilinkForbiddenSymbols
+            + (isDiscovery ? roomBluetoothPlatformForbiddenSymbols + roomBluetoothDiscoveryForbiddenSymbols : [])
+        let scan = roomBoundaryScan(text, file: name, allowedImports: ["import Foundation"], extraSymbols: extra)
+        multilinkLines += scan.lines
+        multilinkViolations += scan.violations
+    }
+    check(multilinkLines > 1_000, "all four MSRM v2 P1 sources were actually scanned (\(multilinkLines) lines)")
+    check(multilinkViolations.isEmpty,
+          multilinkViolations.isEmpty ? "MSRM v2 P1 imports only Foundation and contains no robot control, remote reset, remote clear or force-enable entry"
+                                      : "MSRM v2 P1 crossed the safety boundary: \(multilinkViolations.prefix(6))")
 
     // 蓝牙 Stage P1 原型 C ABI（Sources/DSCoreBluetoothProtoFFI）：只允许 import Foundation 与 import DSCore，
     // 绝不接触机器人控制、安全门、CoreBridge、套接字或平台蓝牙框架。
