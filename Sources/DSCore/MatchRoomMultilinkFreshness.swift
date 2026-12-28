@@ -22,7 +22,9 @@ extension MatchRoomMultilinkProtocol {
                      localAttachmentID: UInt64, peerAttachmentID: UInt64,
                      proofLifetime: TimeInterval, firstSequence: UInt64 = 1) {
             guard roomID.rawValue != 0, localMemberID.rawValue != 0, peerMemberID.rawValue != 0,
-                  localMemberID != peerMemberID, localAttachmentID != 0, peerAttachmentID != 0,
+                  localMemberID != peerMemberID,
+                  (localMemberID == .host) != (peerMemberID == .host),
+                  localAttachmentID != 0, peerAttachmentID != 0,
                   proofLifetime.isFinite, proofLifetime > 0, firstSequence != 0 else { return nil }
             self.roomID = roomID
             self.localMemberID = localMemberID

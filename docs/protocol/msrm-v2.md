@@ -90,7 +90,7 @@ v2 保留 v1 的 `MSRM` 魔数、10 字节头、大端整数和 CRC32C。整帧�
 
 `Heartbeat` body 固定 44 字节：本方向 attachment UInt64、独立 sequence UInt64、回显 attachment UInt64、回显 sequence UInt64、已确认 revision UInt64、stateFingerprint UInt32。两个回显字段都为 0 表示没有回显；非零时必须成对出现。
 
-`HeartbeatLedger` 只在本地 attachment 内递增心跳序号。初始化和收发都绑定 roomID、本端/对端 memberID 与 membership、direction 和 envelope attachment；改房间、改来源、改 membership、改方向或 envelope/body attachment 不一致都不能刷新新鲜度。`makeMessage` 同时生成完整普通信封，`receive` 只接受该对端方向的完整 `Message`。
+`HeartbeatLedger` 只在本地 attachment 内递增心跳序号。初始化和收发都绑定 roomID、本端/对端 memberID 与 membership、direction 和 envelope attachment，并要求双方恰好一端为房主；改房间、改来源、改 membership、改方向或 envelope/body attachment 不一致都不能刷新新鲜度。`makeMessage` 同时生成完整普通信封，`receive` 只接受该对端方向的完整 `Message`。传给 `makeMessage` 的 `messageID` 必须取自本端 `Attachment`，且在当前 attachment 内不复用；复用会构成普通消息同键不同载荷冲突。
 
 收到新序号只更新对端回显依据；只有回显指向本机实际发出的 heartbeat，且注入单调时钟证明其未超过 `proofLifetime`，才刷新 `lastFreshPeerAt`。重复、低序号、旧 attachment、未知回显、过期回显和时间倒退均不刷新。超大序号但没有有效回显会继续抬高序号高水位，后续真实低序号只能判为 stale，这是明文互信模型下的 fail-closed 取舍，不会把旧会话复活。
 

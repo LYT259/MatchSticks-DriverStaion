@@ -513,6 +513,25 @@ func matchRoomMultilinkV2HeartbeatTests() {
                                  peerMemberID: .host, peerMembershipID: msrmV2Membership(1),
                                  localAttachmentID: 1, peerAttachmentID: 1, proofLifetime: 0) == nil,
           "P1 proof lifetime is mandatory and has no unmeasured production default")
+    check(MSRMv2.HeartbeatLedger(roomID: msrmV2Room,
+                                 localMemberID: msrmV2Member, localMembershipID: msrmV2Membership(2),
+                                 peerMemberID: MatchRoomMemberID(rawValue: 3),
+                                 peerMembershipID: msrmV2Membership(3),
+                                 localAttachmentID: 1, peerAttachmentID: 1,
+                                 proofLifetime: simulatedProofLifetime) == nil,
+          "P1 #563 a ledger without exactly one host is rejected at construction")
+    var hostLedger = MSRMv2.HeartbeatLedger(roomID: msrmV2Room,
+                                            localMemberID: .host, localMembershipID: msrmV2Membership(1),
+                                            peerMemberID: msrmV2Member, peerMembershipID: msrmV2Membership(2),
+                                            localAttachmentID: 1, peerAttachmentID: 7,
+                                            proofLifetime: simulatedProofLifetime)!
+    _ = try? hostLedger.makeMessage(messageID: 1, at: 1, revision: 9, stateFingerprint: 10)
+    let memberResponse = msrmV2PeerHeartbeat(msrmV2Heartbeat(attachment: 7, sequence: 1,
+                                                              echoAttachment: 1, echoSequence: 1),
+                                              direction: .memberToHost,
+                                              sender: msrmV2Member, membership: 2)
+    check(hostLedger.receive(memberResponse, at: 1.1) == .fresh && hostLedger.lastFreshPeerAt == 1.1,
+          "P1 #563 a host-side ledger accepts a member-direction heartbeat")
 }
 
 func matchRoomMultilinkV2NegotiationTests() {
