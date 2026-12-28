@@ -10,7 +10,7 @@
 |---|---|---|
 | [frcnetworking.readthedocs.io](https://frcnetworking.readthedocs.io/)（ds_to_rio / rio_to_ds） | 已核查（2026-09-15 抓取） | 本档案主依据；实现 `Sources/DSCore/NIPackets.swift` |
 | MatchSticksDriverStaionSim ↔ MatchSticksDriverStaion 本机回环 + 回归测试 | 已实测（本机） | 协议两端均我方实现，互通验证通过（78 checks + 50Hz E2E） |
-| 真机 roboRIO 抓包 | 已实测（NI，部分字段） | 2026-12-05 roboRIO 1.0 + OM5P-AC 失能态 `.dsrec`（51,895 应答）与 2026-12-09 roboRIO 2.0 + OM5P 失能态 pcap/`.dsrec`（122,566 有效应答）；不代表所有字段与协议年份均已覆盖 |
+| 真机 roboRIO 抓包 | 已实测（NI，部分字段） | 2026-12-05 roboRIO 1.0 + OM5P-AC 失能态 `.dsrec`（51,895 应答）、2026-12-09 roboRIO 2.0 + OM5P 失能态 pcap/`.dsrec`（122,566 有效应答）与 2026-12-25 roboRIO 2.0 + OM5P pcap/`.dsrec`（67,430 主会话应答 + 17,995 预测试应答，复验 #222/#223/#224/#359/#399）；不代表所有字段与协议年份均已覆盖 |
 
 ## 已核查条目（含实现验证）
 
@@ -113,8 +113,8 @@ robot → DS：
 
 - [ ] 控制包/应答包逐字节抓包比对（协议年份 2025/2026 变体是否存在字段漂移）
 - [ ] 0x0C 手柄 tag：多手柄时确为「每手柄一 tag」还是单 tag 多条目（两实现兼容性以真机为准）
-- [ ] 0x0F/0x10 首连触发条件：requestDate=1 的确切时机与 DS 重发策略（软件已拆分 pending/sent，实际 UDP 发出后才记已发送，首连、断线重连与切目标均有回归；机器人收到后是否清除 requestDate 及真实重发策略仍待 #222 真机复验）
-- [ ] TCP keepalive 频率与描述符重发时序（2026-12-09 roboRIO 2.0 实测 DS 侧 keepalive 约 3.6/s、干净重组 RIO→DS 仅见 `0x0B`/`0x0C` 未见 `0x0A` 版本帧；`0x02` 描述符已由 `DSModel` 填充 `axisTypes`，六轴 TCP/UDP 数量一致性有回归，实体手柄与真实重发时序仍待 #224 复验）
+- [ ] 0x0F/0x10 首连触发条件：requestDate=1 的确切时机与 DS 重发策略（2026-12-25 roboRIO 2.0 真机复验 #222 通过：会话 0 与主会话 5 轮 `requestDate=1` 簇均在 0.12–3.36ms 内发出 `0x0F`+`0x10`，roboRIO 2.0 在 19.04–39.67ms 内清零 `requestDate` 并保持 0；清零后普通断连重连不一定再置 1，重启或通信栈完整重启后会重发 `requestDate=1`，DS 在新主机建链时重置并发送一次。roboRIO 1.0 实机表现仍待补测）
+- [ ] TCP keepalive 频率与描述符重发时序（2026-12-09 roboRIO 2.0 实测 DS 侧 keepalive 约 3.6/s、干净重组 RIO→DS 仅见 `0x0B`/`0x0C` 未见 `0x0A` 版本帧；2026-12-25 roboRIO 2.0 真机复验 #224 通过：实体 XInput 手柄 `Flydigi Direwolf 4` 在 11 帧 `0x02` 描述符中，7 帧非空槽均含 `axisCount=6` 与 `axisTypes=[0,1,2,3,0,1]`，4 帧全空槽为 `type=-1`，与随后 UDP `0x0C` 6 槽轴数 11/11 一致。多款其他手柄与 roboRIO 1.0 仍待复测）
 - [ ] PDP 0x08 布局（当前跳过）；Disk 0x04 在 roboRIO 1.0/2.0 实物中的 8 字节 payload 最终语义确认
 - [ ] FMS 1115 路径（季外赛 Cheesy Arena 扩展时核对）
 - [ ] roboRIO 1.0 与 2.0 在同一实现下行为一致性（2026-12-09 已核实两代失能态 UDP 遥测格式与轮转节奏一致；使能/急停/版本帧及 roboRIO 1.0 后台 50Hz 复测仍待完成）
