@@ -25,8 +25,8 @@ use crate::{
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 use windows::core::{GUID, IInspectable, Ref};
@@ -58,7 +58,6 @@ const CENTRAL_GATT_TIMEOUT: Duration = Duration::from_secs(8);
 const CHAR_DISCOVER_TIMEOUT: Duration = Duration::from_secs(6);
 const GATT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const CCCD_TIMEOUT: Duration = Duration::from_secs(5);
-const CENTRAL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -268,11 +267,19 @@ struct WinNotifyTarget {
 }
 
 /// `win_core::Transport` 的 WinRT 实现。这里的每个方法都会阻塞到完成或超时，
-/// 所以只允许在线程池的工作线程上调用。
-struct WinRtTransport;
+/// 所以只允许在线程池的工作线程上调用。`link_write_failed` 由核心在摘掉写失败的
+/// 链路之后调用，用来释放适配层自己那一份句柄。
+struct WinRtTransport {
+    state: Weak<Mutex<WinState>>,
+    events: Sender<BlePlatformEvent>,
+    /// 构造完成后回填（核心先于后端建好）。
+    core: OnceLock<Weak<BackendCore<WinRtTransport>>>,
+}
 
 impl Transport for WinRtTransport {
     type NotifyTarget = WinNotifyTarget;
+    /// Central 带响应写用的远端特征。
+    type Link = GattCharacteristic;
 
     fn notify(&self, target: &WinNotifyTarget, bytes: &[u8], timeout: Duration) -> SendOutcome {
         // Strict single-client unicast: always pass the exact target GattSubscribedClient handle
@@ -307,6 +314,56 @@ impl Transport for WinRtTransport {
             Err(WaitError::Failed(detail)) => SendOutcome::Failed(SendFailure::StartFailed(detail)),
         }
     }
+
+    fn write(&self, link: &GattCharacteristic, bytes: &[u8], timeout: Duration) -> SendOutcome {
+        let buf = match buffer_from_slice(bytes) {
+            Ok(buf) => buf,
+            Err(e) => return SendOutcome::Failed(SendFailure::StartFailed(e)),
+        };
+        let op = match link.WriteValueWithResultAndOptionAsync(&buf, GattWriteOption::WriteWithResponse) {
+            Ok(op) => op,
+            Err(e) => return SendOutcome::Failed(SendFailure::StartFailed(e.to_string())),
+        };
+        match wait_op!(op, timeout) {
+            Ok(res) => match res.Status() {
+                Ok(GattCommunicationStatus::Success) => SendOutcome::Delivered,
+                // 对端不可达：这一片没有送达。
+                Ok(GattCommunicationStatus::Unreachable) => {
+                    SendOutcome::Failed(SendFailure::Disconnected)
+                }
+                Ok(GattCommunicationStatus::AccessDenied) => {
+                    SendOutcome::Failed(SendFailure::Rejected("GattCommunicationStatus::AccessDenied"))
+                }
+                Ok(GattCommunicationStatus::ProtocolError) => {
+                    SendOutcome::Failed(SendFailure::Rejected("GattCommunicationStatus::ProtocolError"))
+                }
+                Ok(_) => SendOutcome::Failed(SendFailure::Rejected("GattCommunicationStatus")),
+                Err(e) => SendOutcome::Failed(SendFailure::StartFailed(e.to_string())),
+            },
+            // 超时后操作已取消；它有没有生效不可知，交核心按 fail-closed 断链。
+            Err(WaitError::TimedOut) => SendOutcome::Failed(SendFailure::TimedOut),
+            Err(WaitError::Failed(detail)) => SendOutcome::Failed(SendFailure::StartFailed(detail)),
+        }
+    }
+
+    fn link_write_failed(&self, peer_id: u64, link_gen: u64) {
+        let (Some(core), Some(state)) = (
+            OnceLock::get(&self.core).and_then(|w| w.upgrade()),
+            self.state.upgrade(),
+        ) else {
+            return;
+        };
+        // 断链事件核心已经发过了（emit_event = false），这里只摘条目、释放句柄。
+        remove_central_peer(
+            &core,
+            &state,
+            &self.events,
+            peer_id,
+            Some(link_gen),
+            "WinRT Central WriteValue failed",
+            false,
+        );
+    }
 }
 
 struct WinCentralPeer {
@@ -319,7 +376,6 @@ struct WinCentralPeer {
     mtu_payload: i32,
     notify_token: Option<i64>,
     conn_token: Option<i64>,
-    in_flight_write: bool,
     link_open: bool,
 }
 
@@ -408,7 +464,11 @@ fn cleanup_central_peer_handles(peer: &WinCentralPeer) {
     let _ = peer.device.Close();
 }
 
+/// 摘掉一条 Central 链路并释放它的句柄。断链、本地关闭、写失败都从这里走：
+/// 先让核心作废这条链路（在途写的完成从此不算数），再对外发 `PeerDisconnected`，
+/// 最后注销回调、放开 `MaintainConnection`、关会话与设备。`expected_gen` 对不上就什么都不做。
 fn remove_central_peer(
+    core: &BackendCore<WinRtTransport>,
     state: &Mutex<WinState>,
     events: &Sender<BlePlatformEvent>,
     peer_id: u64,
@@ -416,7 +476,7 @@ fn remove_central_peer(
     reason: &str,
     emit_event: bool,
 ) {
-    let removed = {
+    let (should_emit, removed) = {
         let mut guard = lock_win_state(state);
         if guard.shut_down {
             return;
@@ -431,105 +491,17 @@ fn remove_central_peer(
         };
         let should_emit = emit_event && p.link_open;
         p.link_open = false;
-        p.in_flight_write = false;
         guard.discovered_meta_addrs.remove(&p.addr);
-        if should_emit {
-            let _ = events.send(BlePlatformEvent::PeerDisconnected {
-                peer_id,
-                reason: reason.to_owned(),
-            });
-        }
-        p
+        (should_emit, p)
     };
-    cleanup_central_peer_handles(&removed);
-}
-
-struct CentralWriteJob {
-    peer_id: u64,
-    link_gen: u64,
-    write_char: GattCharacteristic,
-    bytes: Vec<u8>,
-}
-
-fn run_write_worker_loop(
-    weak_state: Weak<Mutex<WinState>>,
-    events: Sender<BlePlatformEvent>,
-    rx: mpsc::Receiver<CentralWriteJob>,
-) {
-    while let Ok(job) = rx.recv() {
-        let should_run = weak_state
-            .upgrade()
-            .map(|st| {
-                let guard = lock_win_state(&st);
-                !guard.shut_down
-                    && guard
-                        .central_peers
-                        .get(&job.peer_id)
-                        .map(|p| p.link_open && p.link_gen == job.link_gen)
-                        .unwrap_or(false)
-            })
-            .unwrap_or(false);
-        if !should_run {
-            continue;
-        }
-
-        let Ok(buf) = buffer_from_slice(&job.bytes) else {
-            if let Some(st_arc) = weak_state.upgrade() {
-                if let Some(p) = lock_win_state(&st_arc).central_peers.get_mut(&job.peer_id) {
-                    if p.link_gen == job.link_gen {
-                        p.in_flight_write = false;
-                    }
-                }
-            }
-            continue;
-        };
-        let res = job
-            .write_char
-            .WriteValueWithResultAndOptionAsync(&buf, GattWriteOption::WriteWithResponse);
-        let outcome = match res {
-            Ok(op) => wait_op!(op, CENTRAL_WRITE_TIMEOUT)
-                .map_err(|e| e.to_string())
-                .map(|r| r.Status().ok()),
-            Err(e) => Err(e.to_string()),
-        };
-        match outcome {
-            Ok(Some(st)) if st == GattCommunicationStatus::Success => {
-                if let Some(st_arc) = weak_state.upgrade() {
-                    let mut guard = lock_win_state(&st_arc);
-                    if guard.shut_down {
-                        continue;
-                    }
-                    if let Some(p) = guard.central_peers.get_mut(&job.peer_id) {
-                        if p.link_gen == job.link_gen {
-                            p.in_flight_write = false;
-                            if p.link_open {
-                                let _ = events.send(BlePlatformEvent::ReadyToWrite {
-                                    peer_id: job.peer_id,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            other => {
-                let detail = match other {
-                    Ok(Some(s)) => format!("status={s:?}"),
-                    Ok(None) => "status read failed".to_owned(),
-                    Err(e) => e.to_string(),
-                };
-                if let Some(st_arc) = weak_state.upgrade() {
-                    remove_central_peer(
-                        &st_arc,
-                        &events,
-                        job.peer_id,
-                        Some(job.link_gen),
-                        &format!("WinRT Central WriteValue failed ({detail})"),
-                        true,
-                    );
-                }
-            }
-        }
+    core.link_closed(peer_id, removed.link_gen);
+    if should_emit {
+        let _ = events.send(BlePlatformEvent::PeerDisconnected {
+            peer_id,
+            reason: reason.to_owned(),
+        });
     }
+    cleanup_central_peer_handles(&removed);
 }
 
 #[derive(Clone, Copy)]
@@ -693,7 +665,6 @@ fn run_central_discovery_worker(
                 mtu_payload: res.mtu_payload,
                 notify_token: None,
                 conn_token: None,
-                in_flight_write: false,
                 link_open: false,
             };
             let old = guard.central_peers.insert(peer_id, new_peer);
@@ -736,7 +707,6 @@ pub struct WindowsBleBackend {
     /// 所有不能阻塞、不能串对端的决策都在这里；三平台可测。
     core: Arc<BackendCore<WinRtTransport>>,
     events: Sender<BlePlatformEvent>,
-    write_tx: Mutex<Option<Sender<CentralWriteJob>>>,
 }
 
 impl WindowsBleBackend {
@@ -781,6 +751,11 @@ impl WindowsBleBackend {
             last_discovery_attempt: HashMap::new(),
         }));
 
+        let transport = Arc::new(WinRtTransport {
+            state: Arc::downgrade(&state_arc),
+            events: events.clone(),
+            core: OnceLock::new(),
+        });
         let core = Arc::new(BackendCore::new(
             if is_peripheral {
                 Role::Peripheral
@@ -788,34 +763,12 @@ impl WindowsBleBackend {
                 Role::Central
             },
             super::win_core::Timings::default(),
-            Arc::new(WinRtTransport),
+            transport,
             events.clone(),
             initial_state,
         ));
-
-        let (write_tx, write_rx) = mpsc::channel();
-        let write_tx_opt = if is_peripheral {
-            drop(write_rx);
-            None
-        } else {
-            let spawned = std::thread::Builder::new()
-                .name("mds-ble-win-write".to_owned())
-                .spawn({
-                    let weak_state = Arc::downgrade(&state_arc);
-                    let ev = events.clone();
-                    move || run_write_worker_loop(weak_state, ev, write_rx)
-                });
-            match spawned {
-                Ok(handle) => {
-                    drop(handle);
-                    Some(write_tx)
-                }
-                Err(_) => {
-                    drop(write_tx);
-                    None
-                }
-            }
-        };
+        // 核心建好之后把它回填给传输层：写失败时传输层要经它走同一条清理路径。
+        let _ = core.transport().core.set(Arc::downgrade(&core));
 
         let backend = Arc::new(Self {
             is_peripheral,
@@ -824,7 +777,6 @@ impl WindowsBleBackend {
             state: state_arc,
             core,
             events: events.clone(),
-            write_tx: Mutex::new(write_tx_opt),
         });
 
         if let Some(r) = radio {
@@ -1446,7 +1398,6 @@ impl BlePlatformBackend for WindowsBleBackend {
                         mtu_payload: res.mtu_payload,
                         notify_token: None,
                         conn_token: None,
-                        in_flight_write: false,
                         link_open: false,
                     });
                     guard.discovered_meta_addrs.insert(addr);
@@ -1516,6 +1467,7 @@ impl BlePlatformBackend for WindowsBleBackend {
         };
 
         let weak_d = Arc::downgrade(&self.state);
+        let weak_dc = Arc::downgrade(&self.core);
         let ev_d = self.events.clone();
         let Ok(c_token) = device.ConnectionStatusChanged(&TypedEventHandler::new(
             move |dev: Ref<'_, BluetoothLEDevice>,
@@ -1527,8 +1479,9 @@ impl BlePlatformBackend for WindowsBleBackend {
                     .map(|s| s == BluetoothConnectionStatus::Disconnected)
                     .unwrap_or(false);
                 if disconnected {
-                    if let Some(st_arc) = weak_d.upgrade() {
+                    if let (Some(st_arc), Some(core)) = (weak_d.upgrade(), weak_dc.upgrade()) {
                         remove_central_peer(
+                            &core,
                             &st_arc,
                             &ev_d,
                             peer_id,
@@ -1599,36 +1552,43 @@ impl BlePlatformBackend for WindowsBleBackend {
         let opened = {
             let mut guard = lock_win_state(&self.state);
             if guard.shut_down || self.core.adapter_state() != BleAdapterState::PoweredOn {
-                false
-            } else if let Some(p) = guard.central_peers.get_mut(&peer_id) {
-                if p.link_gen != link_gen {
-                    false
-                } else {
-                    p.link_open = true;
-                    p.mtu_payload = mtu_payload;
-                    p.addr = addr;
-                    let _ = self.events.send(BlePlatformEvent::PeerConnected {
-                        peer_id,
-                        mtu_payload,
-                    });
-                    true
-                }
+                None
             } else {
-                false
+                match guard.central_peers.get_mut(&peer_id) {
+                    Some(p) if p.link_gen == link_gen => {
+                        p.link_open = true;
+                        p.mtu_payload = mtu_payload;
+                        p.addr = addr;
+                        Some(p.write_char.clone())
+                    }
+                    _ => None,
+                }
             }
         };
-        if opened {
-            true
-        } else {
-            remove_central_peer(
-                &self.state,
-                &self.events,
-                peer_id,
-                Some(link_gen),
-                "open_link closed before connect completed",
-                false,
-            );
-            false
+        match opened {
+            Some(write_char) => {
+                // 先让核心登记这条链路（之后 write_fragment 才收片），再告诉上层已连上：
+                // 上层收到 PeerConnected 可能立刻开写。
+                self.core
+                    .link_opened(peer_id, link_gen, write_char, mtu_payload);
+                let _ = self.events.send(BlePlatformEvent::PeerConnected {
+                    peer_id,
+                    mtu_payload,
+                });
+                true
+            }
+            None => {
+                remove_central_peer(
+                    &self.core,
+                    &self.state,
+                    &self.events,
+                    peer_id,
+                    Some(link_gen),
+                    "open_link closed before connect completed",
+                    false,
+                );
+                false
+            }
         }
     }
 
@@ -1638,114 +1598,61 @@ impl BlePlatformBackend for WindowsBleBackend {
             return;
         }
 
-        let (was_open, removed) = {
+        let removed = {
             let mut guard = lock_win_state(&self.state);
-            let mut r = guard.central_peers.remove(&peer_id);
-            let mut was_open = false;
-            if let Some(p) = r.as_mut() {
+            let removed = guard.central_peers.remove(&peer_id);
+            if let Some(p) = &removed {
                 guard.discovered_meta_addrs.remove(&p.addr);
-                was_open = p.link_open;
+            }
+            removed.map(|mut p| {
+                let was_open = p.link_open;
                 p.link_open = false;
-                p.in_flight_write = false;
-                if was_open {
-                    let _ = self.events.send(BlePlatformEvent::PeerDisconnected {
-                        peer_id,
-                        reason: "Closed by local close_link request".to_owned(),
-                    });
-                }
-            }
-            (was_open, r)
+                (was_open, p)
+            })
         };
-        if let Some(mut p) = removed {
-            if let Some(t) = p.notify_token.take() {
-                let _ = p.notify_char.RemoveValueChanged(t);
-            }
-            if let Some(t) = p.conn_token.take() {
-                let _ = p.device.RemoveConnectionStatusChanged(t);
-            }
-            if was_open {
-                // Politely clear CCCD Notify so remote Peripheral sees unsubscribe promptly,
-                // then close GATT session & device to release the BLE link on Windows.
-                if let Ok(op) = p.notify_char.WriteClientCharacteristicConfigurationDescriptorAsync(
-                    GattClientCharacteristicConfigurationDescriptorValue::None,
-                ) {
-                    let _ = wait_op!(op, UNSUBSCRIBE_TIMEOUT);
-                }
-            }
-            if let Some(s) = &p.session {
-                let _ = s.SetMaintainConnection(false);
-                let _ = s.Close();
-            }
-            let _ = p.device.Close();
+        let Some((was_open, mut p)) = removed else {
+            return;
+        };
+        // 先让核心作废这条链路（在途写的完成、之后的写都不再算数），再对外发断链。
+        self.core.link_closed(peer_id, p.link_gen);
+        if was_open {
+            let _ = self.events.send(BlePlatformEvent::PeerDisconnected {
+                peer_id,
+                reason: "Closed by local close_link request".to_owned(),
+            });
         }
+        if let Some(t) = p.notify_token.take() {
+            let _ = p.notify_char.RemoveValueChanged(t);
+        }
+        if let Some(t) = p.conn_token.take() {
+            let _ = p.device.RemoveConnectionStatusChanged(t);
+        }
+        if was_open {
+            // Politely clear CCCD Notify so remote Peripheral sees unsubscribe promptly,
+            // then close GATT session & device to release the BLE link on Windows.
+            if let Ok(op) = p.notify_char.WriteClientCharacteristicConfigurationDescriptorAsync(
+                GattClientCharacteristicConfigurationDescriptorValue::None,
+            ) {
+                let _ = wait_op!(op, UNSUBSCRIBE_TIMEOUT);
+            }
+        }
+        if let Some(s) = &p.session {
+            let _ = s.SetMaintainConnection(false);
+            let _ = s.Close();
+        }
+        let _ = p.device.Close();
     }
 
     fn write_fragment(&self, peer_id: u64, fragment: &[u8]) -> BleWriteResult {
-        if fragment.is_empty() {
-            return BleWriteResult::Unavailable;
-        }
-        if self.adapter_state() != BleAdapterState::PoweredOn {
-            return BleWriteResult::Unavailable;
-        }
-
-        if self.is_peripheral {
-            // #549：发起与等待都在发送线程池上；这里只登记在途并立刻返回。
-            return self.core.write_fragment(peer_id, fragment);
-        } else {
-            let job = {
-                let mut guard = lock_win_state(&self.state);
-                if guard.shut_down {
-                    return BleWriteResult::Unavailable;
-                }
-                let Some(p) = guard.central_peers.get_mut(&peer_id) else {
-                    return BleWriteResult::Unavailable;
-                };
-                if !p.link_open {
-                    return BleWriteResult::Unavailable;
-                }
-                if p.in_flight_write {
-                    return BleWriteResult::Backpressured;
-                }
-                p.in_flight_write = true;
-                CentralWriteJob {
-                    peer_id,
-                    link_gen: p.link_gen,
-                    write_char: p.write_char.clone(),
-                    bytes: fragment.to_vec(),
-                }
-            };
-            let sent = {
-                let tx_guard = self.write_tx.lock().unwrap_or_else(|e| e.into_inner());
-                match tx_guard.as_ref() {
-                    Some(tx) => tx.send(job).is_ok(),
-                    None => false,
-                }
-            };
-            if !sent {
-                if let Some(p) = lock_win_state(&self.state)
-                    .central_peers
-                    .get_mut(&peer_id)
-                {
-                    p.in_flight_write = false;
-                }
-                return BleWriteResult::Unavailable;
-            }
-            BleWriteResult::Accepted
-        }
+        // #549 / #550：两种角色的在途登记都在核心里，平台写永远在线程池的工作线程上等。
+        self.core.write_fragment(peer_id, fragment)
     }
 
     fn negotiated_mtu_payload(&self, peer_id: u64) -> i32 {
         if self.is_peripheral {
             self.core.client_mtu(peer_id).unwrap_or(20)
         } else {
-            let (session, fallback) = {
-                let guard = lock_win_state(&self.state);
-                match guard.central_peers.get(&peer_id) {
-                    Some(p) => (p.session.clone(), p.mtu_payload),
-                    None => return 20,
-                }
-            };
-            central_mtu_payload(&session, fallback)
+            self.core.link_mtu(peer_id).unwrap_or(20)
         }
     }
 
@@ -1753,10 +1660,6 @@ impl BlePlatformBackend for WindowsBleBackend {
         // 先让核心关门：此后所有迟到回调（在途写完成、订阅变化、射频事件）一律作废。
         self.core.shutdown();
         self.stop_scanning();
-        {
-            let mut tx_guard = self.write_tx.lock().unwrap_or_else(|e| e.into_inner());
-            tx_guard.take();
-        }
 
         let (radio, radio_token, provider, in_char, out_char, w_token, s_token, central_peers) = {
             let mut guard = lock_win_state(&self.state);
@@ -1812,6 +1715,7 @@ impl Drop for WindowsBleBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]

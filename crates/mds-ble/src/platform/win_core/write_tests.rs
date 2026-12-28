@@ -1,0 +1,309 @@
+//! #550：Central 多成员写入的隔离。方向 B 的房主同时挂 5 个成员，其中一个写得很慢。
+//! 真实实现 + 可控 WinRT 替身，三平台都跑。
+
+use super::backend::Role;
+use super::fake::{disconnected, frag, peripheral, rig, wait_until, Rig, STUCK};
+use super::send::{SendFailure, SendOutcome};
+use super::{MAX_SEND_WORKERS, SWIFT_SEND_STALL_TIMEOUT};
+use crate::{BleAdapterState, BlePlatformEvent, BleWriteResult};
+use std::time::{Duration, Instant};
+
+/// 方向 B 满员：房主 + 5 个成员，成员的 peer_id 是 10..=14。
+const MEMBERS: [u64; 5] = [10, 11, 12, 13, 14];
+
+fn central(send_timeout: Duration) -> Rig {
+    let rig = rig(Role::Central, send_timeout);
+    assert!(!rig.core.is_peripheral());
+    rig
+}
+
+/// 给每个成员摆好一条已打开的链路；链路编号直接用 peer_id，账本好对。
+fn open_members(rig: &Rig) {
+    for peer in MEMBERS {
+        rig.open_link(peer, 1, peer as u32);
+    }
+    assert!(rig.drain().is_empty(), "link_opened itself emits nothing");
+}
+
+fn frame(seq: u8) -> Vec<Vec<u8>> {
+    vec![
+        frag(0x01, seq, 0, 3, 0x10 + seq, 240),
+        frag(0x00, seq, 1, 3, 0x40 + seq, 240),
+        frag(0x02, seq, 2, 3, 0x80 + seq, 67),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// #550.1 / #550.4 慢成员不拖累健康成员
+// ---------------------------------------------------------------------------
+
+#[test]
+fn slow_member_write_does_not_delay_healthy_members() {
+    let rig = central(STUCK);
+    open_members(&rig);
+    let (slow, healthy) = (MEMBERS[0], &MEMBERS[1..]);
+    // 成员 A 的写卡住（射频重传、对端收得慢……），远不到 1.5 秒的写超时。
+    rig.fake.hold(slow as u32);
+    let t0 = Instant::now();
+    for peer in MEMBERS {
+        assert_eq!(rig.write(peer, &[0xAA]), BleWriteResult::Accepted);
+    }
+    rig.wait_active(slow as u32, 1);
+
+    // 健康的 4 个成员立刻各自拿到自己的 ReadyToWrite，不用排在 A 后面。
+    assert_eq!(rig.ready_set(healthy.len()), healthy.iter().copied().collect());
+    assert!(
+        t0.elapsed() < SWIFT_SEND_STALL_TIMEOUT,
+        "healthy members waited {:?} behind the slow one",
+        t0.elapsed()
+    );
+    rig.quiet("the slow member is still stuck");
+    assert!(rig.fake.is_held(slow as u32));
+
+    // 健康成员各自跑完一个 3 片的帧，A 全程扣着也不受影响。
+    for (i, peer) in healthy.iter().enumerate() {
+        for bytes in frame(i as u8) {
+            assert_eq!(rig.write(*peer, &bytes), BleWriteResult::Accepted);
+            rig.ready(*peer);
+        }
+        assert_eq!(
+            rig.fake.started_for(*peer as u32).len(),
+            4,
+            "peer {peer} sent exactly its own fragments"
+        );
+    }
+    assert!(
+        t0.elapsed() < SWIFT_SEND_STALL_TIMEOUT,
+        "healthy members took {:?} while the slow one was stuck",
+        t0.elapsed()
+    );
+    assert_eq!(rig.fake.started_for(slow as u32), vec![vec![0xAA]]);
+
+    // A 的写终于完成：只有 A 收到 ReadyToWrite；全程没有任何成员被断链。
+    rig.fake.release(slow as u32, SendOutcome::Delivered);
+    rig.ready(slow);
+    assert!(rig.drain().is_empty(), "no member was dropped");
+    assert!(rig.fake.link_failures().is_empty());
+}
+
+#[test]
+fn a_write_over_the_budget_drops_only_that_member_and_releases_only_its_handles() {
+    let rig = central(Duration::from_millis(400));
+    open_members(&rig);
+    let (slow, healthy) = (MEMBERS[0], &MEMBERS[1..]);
+    rig.fake.hold(slow as u32);
+    for peer in MEMBERS {
+        assert_eq!(rig.write(peer, &[1]), BleWriteResult::Accepted);
+    }
+    rig.wait_active(slow as u32, 1);
+    assert_eq!(rig.ready_set(healthy.len()), healthy.iter().copied().collect());
+
+    // 超预算的是 A：只有它被显式断链，原因写明是超时；适配层被叫去释放的也只有 A 这一代句柄。
+    let reason = rig.disconnect_reason(slow);
+    assert!(reason.contains("timed out"), "reason: {reason}");
+    assert_eq!(rig.fake.link_failures(), vec![(slow, 1)]);
+    assert_eq!(rig.write(slow, &[2]), BleWriteResult::Unavailable);
+    rig.quiet("the dropped member produces nothing further");
+
+    // 健康成员照常。
+    for peer in healthy {
+        assert_eq!(rig.write(*peer, &[2]), BleWriteResult::Accepted);
+        rig.ready(*peer);
+    }
+    assert!(!rig.drain().iter().any(|ev| MEMBERS[1..].iter().any(|p| disconnected(ev, *p))));
+    assert_eq!(rig.fake.link_failures(), vec![(slow, 1)]);
+}
+
+// ---------------------------------------------------------------------------
+// #550.2 同一成员内有序、单在途
+// ---------------------------------------------------------------------------
+
+#[test]
+fn same_member_fragments_stay_ordered_with_only_one_in_flight() {
+    let rig = central(STUCK);
+    let peer = MEMBERS[0];
+    rig.open_link(peer, 1, peer as u32);
+    let fragments = frame(3);
+    rig.fake.hold(peer as u32);
+    assert_eq!(rig.write(peer, &fragments[0]), BleWriteResult::Accepted);
+    rig.wait_active(peer as u32, 1);
+    // 第一片在途：后面两片一律 Backpressured，且不会被平台发出去。
+    assert_eq!(rig.write(peer, &fragments[1]), BleWriteResult::Backpressured);
+    assert_eq!(rig.write(peer, &fragments[2]), BleWriteResult::Backpressured);
+    assert_eq!(rig.fake.started_for(peer as u32), vec![fragments[0].clone()]);
+    rig.fake.release(peer as u32, SendOutcome::Delivered);
+    rig.ready(peer);
+    for bytes in &fragments[1..] {
+        assert_eq!(rig.write(peer, bytes), BleWriteResult::Accepted);
+        rig.ready(peer);
+    }
+    assert_eq!(rig.fake.started_for(peer as u32), fragments);
+    assert_eq!(rig.fake.peak_active(), 1, "one platform write at a time per member");
+    assert!(rig.drain().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// #550.5 并发与上限
+// ---------------------------------------------------------------------------
+
+#[test]
+fn five_members_write_concurrently_and_threads_stay_bounded() {
+    let rig = central(STUCK);
+    open_members(&rig);
+    for peer in MEMBERS {
+        rig.fake.hold(peer as u32);
+    }
+    for peer in MEMBERS {
+        assert_eq!(rig.write(peer, &[1]), BleWriteResult::Accepted);
+    }
+    // 5 个成员的写同时在途：每个成员各占一个线程池位，彼此不排队。
+    assert!(
+        wait_until(Duration::from_secs(20), || rig.fake.total_active() == MEMBERS.len()),
+        "active = {}",
+        rig.fake.total_active()
+    );
+    for peer in MEMBERS {
+        assert_eq!(rig.fake.active_for(peer as u32), 1);
+    }
+    let stats = rig.core.send_pool_stats();
+    assert_eq!(stats.workers, MEMBERS.len(), "{stats:?}");
+    assert!(stats.peak_workers <= MAX_SEND_WORKERS, "{stats:?}");
+
+    for peer in MEMBERS {
+        rig.fake.release(peer as u32, SendOutcome::Delivered);
+    }
+    let mut ready = std::collections::HashSet::new();
+    for _ in MEMBERS {
+        match rig.next("ReadyToWrite") {
+            BlePlatformEvent::ReadyToWrite { peer_id } => assert!(ready.insert(peer_id)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(ready, MEMBERS.into_iter().collect());
+    assert!(
+        wait_until(Duration::from_secs(20), || rig.core.send_pool_stats().workers == 0),
+        "{:?}",
+        rig.core.send_pool_stats()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 代次：关掉 / 重开之后的迟到完成
+// ---------------------------------------------------------------------------
+
+#[test]
+fn link_closed_during_in_flight_write_makes_its_completion_stale() {
+    let rig = central(STUCK);
+    let peer = MEMBERS[0];
+    let old = rig.open_link(peer, 1, 100);
+    rig.fake.hold(old.id);
+    assert_eq!(rig.write(peer, &[1]), BleWriteResult::Accepted);
+    assert!(rig.core.link_closed(peer, 1));
+    rig.fake.release(old.id, SendOutcome::Delivered);
+    rig.quiet("a closed link gets no late ReadyToWrite");
+    assert_eq!(rig.write(peer, &[2]), BleWriteResult::Unavailable);
+    assert!(rig.fake.link_failures().is_empty(), "closing is not a write failure");
+}
+
+#[test]
+fn reopened_link_is_a_new_generation_and_old_callbacks_cannot_touch_it() {
+    let rig = central(STUCK);
+    let peer = MEMBERS[0];
+    let old = rig.open_link(peer, 1, 100);
+    rig.fake.hold(old.id);
+    assert_eq!(rig.write(peer, &[1]), BleWriteResult::Accepted);
+    assert!(rig.core.link_closed(peer, 1));
+    // 断开后立刻重连：第二代。
+    let new = rig.open_link(peer, 2, 200);
+    assert_eq!(rig.core.link_mtu(peer), Some(244));
+
+    // 旧连接的写这时才完成：不能给新连接发 ReadyToWrite。
+    rig.fake.release(old.id, SendOutcome::Delivered);
+    rig.quiet("old generation's late completion");
+    // 旧连接的「断开」通知迟到：不能摘掉新连接。
+    assert!(!rig.core.link_closed(peer, 1));
+    assert_eq!(rig.write(peer, &[2]), BleWriteResult::Accepted);
+    rig.ready(peer);
+    assert_eq!(rig.fake.started_for(new.id), vec![vec![2]]);
+    assert_eq!(rig.fake.started_for(old.id), vec![vec![1]]);
+    assert!(rig.drain().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// #550.3 写失败 → 显式断链，适配层恰好被通知一次
+// ---------------------------------------------------------------------------
+
+#[test]
+fn write_failure_closes_the_link_once_and_tells_the_adapter_once() {
+    let cases: [(SendFailure, &str); 3] = [
+        (SendFailure::Disconnected, "disconnected"),
+        (SendFailure::Rejected("Unreachable"), "Unreachable"),
+        (SendFailure::StartFailed("op refused".to_owned()), "op refused"),
+    ];
+    for (failure, needle) in cases {
+        let rig = central(STUCK);
+        let peer = MEMBERS[2];
+        rig.open_link(peer, 7, 700);
+        rig.fake.plan(700, SendOutcome::Failed(failure.clone()));
+        assert_eq!(rig.write(peer, &[1]), BleWriteResult::Accepted);
+        let reason = rig.disconnect_reason(peer);
+        assert!(reason.contains(needle), "{failure:?} → {reason}");
+        assert_eq!(rig.fake.link_failures(), vec![(peer, 7)]);
+        assert_eq!(rig.write(peer, &[2]), BleWriteResult::Unavailable);
+        assert_eq!(rig.fake.started_for(700).len(), 1, "a rejected fragment is never retried");
+        rig.quiet("nothing after the link is gone");
+        assert_eq!(rig.fake.link_failures(), vec![(peer, 7)]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 射频状态与角色边界
+// ---------------------------------------------------------------------------
+
+#[test]
+fn radio_off_closes_central_links_and_they_need_a_fresh_open_afterwards() {
+    let rig = central(STUCK);
+    let peer = MEMBERS[0];
+    let link = rig.open_link(peer, 1, 100);
+    rig.fake.hold(link.id);
+    assert_eq!(rig.write(peer, &[1]), BleWriteResult::Accepted);
+    rig.core.adapter_state_changed(BleAdapterState::PoweredOff);
+    assert_eq!(rig.next("AdapterStateChanged(PoweredOff)"), BlePlatformEvent::AdapterStateChanged(BleAdapterState::PoweredOff));
+    rig.fake.release(link.id, SendOutcome::Delivered);
+    rig.quiet("completion straddling a radio-off transition");
+    assert_eq!(rig.write(peer, &[2]), BleWriteResult::Unavailable);
+    assert!(rig.fake.link_failures().is_empty(), "radio off is not a write failure");
+
+    rig.core.adapter_state_changed(BleAdapterState::PoweredOn);
+    assert_eq!(rig.next("AdapterStateChanged(PoweredOn)"), BlePlatformEvent::AdapterStateChanged(BleAdapterState::PoweredOn));
+    // 链路已经没了：要等上层重新 open_link（新一代）才能写。
+    assert_eq!(rig.write(peer, &[3]), BleWriteResult::Unavailable);
+    rig.open_link(peer, 2, 101);
+    assert_eq!(rig.write(peer, &[4]), BleWriteResult::Accepted);
+    rig.ready(peer);
+}
+
+#[test]
+fn peripheral_role_ignores_central_link_bookkeeping() {
+    let rig = peripheral(STUCK);
+    rig.open_link(10, 1, 100);
+    assert_eq!(rig.core.link_mtu(10), None);
+    assert!(!rig.core.link_closed(10, 1));
+    assert_eq!(rig.write(10, &[1]), BleWriteResult::Unavailable);
+    assert_eq!(rig.fake.total_started(), 0);
+}
+
+#[test]
+fn shutdown_forgets_central_links_without_touching_the_adapter() {
+    let rig = central(STUCK);
+    let peer = MEMBERS[0];
+    let link = rig.open_link(peer, 1, 100);
+    rig.fake.hold(link.id);
+    assert_eq!(rig.write(peer, &[1]), BleWriteResult::Accepted);
+    rig.core.shutdown();
+    rig.fake.release(link.id, SendOutcome::Failed(SendFailure::Disconnected));
+    rig.quiet("nothing after shutdown");
+    assert!(rig.fake.link_failures().is_empty(), "shutdown is not a write failure");
+    assert_eq!(rig.write(peer, &[2]), BleWriteResult::Unavailable);
+    assert!(!rig.core.link_closed(peer, 1));
+}

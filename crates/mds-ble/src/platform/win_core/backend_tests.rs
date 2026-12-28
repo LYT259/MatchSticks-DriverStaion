@@ -1,157 +1,12 @@
-//! `BackendCore` 的离线行为测试：真实实现 + 可控 WinRT 替身，三平台都跑。
+//! #549：Peripheral 写入路径的离线行为测试。真实实现 + 可控 WinRT 替身，三平台都跑。
 //! 每个 `FakeTarget` 对应一个已订阅的 Peripheral 客户端；`id` 只是测试给替身起的编号。
 
-use super::backend::{BackendCore, Role, SubscribedClientInfo};
-use super::fake::{wait_until, FakeControl, FakeTarget, FakeTransport};
+use super::backend::Role;
+use super::fake::{disconnected, frag, peripheral, rig, subscriptions, wait_until, STUCK};
 use super::send::{SendFailure, SendOutcome};
 use super::{Timings, MAX_POOL_QUEUE, MAX_SEND_WORKERS, SWIFT_SEND_STALL_TIMEOUT};
 use crate::{BleAdapterState, BlePlatformEvent, BleWriteResult};
-use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-/// 等事件的宽裕上限：只在真出问题时才会等到这么久。
-const WAIT: Duration = Duration::from_secs(30);
-/// 「不该有事件」的观察窗口；窗口内线程调度抖动不会制造出假事件，只会漏掉迟到的真事件，
-/// 所以断言的都是「按设计根本不会来」的事件。
-const QUIET: Duration = Duration::from_millis(250);
-
-struct Rig {
-    core: Arc<BackendCore<FakeTransport>>,
-    fake: Arc<FakeControl>,
-    rx: Receiver<BlePlatformEvent>,
-}
-
-fn rig(role: Role, send_timeout: Duration) -> Rig {
-    let (transport, fake) = FakeTransport::new();
-    let (tx, rx) = mpsc::channel();
-    let core = Arc::new(BackendCore::new(
-        role,
-        Timings {
-            send_timeout,
-            ..Timings::for_tests()
-        },
-        Arc::new(transport),
-        tx,
-        BleAdapterState::PoweredOn,
-    ));
-    Rig { core, fake, rx }
-}
-
-/// 被扣住的写要跨好几个断言，所以多数用例给 5 秒超时；专测超时的用例单独给短值。
-fn peripheral(send_timeout: Duration) -> Rig {
-    rig(Role::Peripheral, send_timeout)
-}
-
-fn subscriptions(clients: &[(&str, u32)]) -> Vec<SubscribedClientInfo<FakeTarget>> {
-    clients
-        .iter()
-        .map(|(key, id)| SubscribedClientInfo {
-            key: (*key).to_owned(),
-            target: FakeTarget { id: *id },
-            mtu_payload: 244,
-        })
-        .collect()
-}
-
-fn frag(flags: u8, seq: u8, idx: u8, total: u8, payload: u8, len: usize) -> Vec<u8> {
-    let mut f = vec![flags, seq, idx, total];
-    f.extend(std::iter::repeat(payload).take(len));
-    f
-}
-
-impl Rig {
-    /// 报一批在场客户端，返回 key → peer_id。新连上的客户端会各发一条 `PeerConnected`。
-    fn subscribe(&self, clients: &[(&str, u32)]) -> HashMap<String, u64> {
-        let keys: Vec<&str> = clients.iter().map(|(k, _)| *k).collect();
-        self.core
-            .on_subscriptions_changed(subscriptions(clients));
-        let mut by_key = HashMap::new();
-        for key in keys {
-            match self.next("PeerConnected") {
-                BlePlatformEvent::PeerConnected { peer_id, mtu_payload } => {
-                    assert_eq!(mtu_payload, 244);
-                    by_key.insert(key.to_owned(), peer_id);
-                }
-                other => panic!("expected PeerConnected for {key}, got {other:?}"),
-            }
-        }
-        by_key
-    }
-
-    /// 等一条 `PeerConnected` 并返回它的 peer_id（只新增了一个客户端时用）。
-    fn expect_connected(&self) -> u64 {
-        match self.next("PeerConnected") {
-            BlePlatformEvent::PeerConnected { peer_id, .. } => peer_id,
-            other => panic!("expected PeerConnected, got {other:?}"),
-        }
-    }
-
-    fn next(&self, what: &str) -> BlePlatformEvent {
-        match self.rx.recv_timeout(WAIT) {
-            Ok(ev) => ev,
-            Err(mpsc::RecvTimeoutError::Timeout) => panic!("timed out waiting for {what}"),
-            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("event channel closed while waiting for {what}"),
-        }
-    }
-
-    fn next_matching(
-        &self,
-        what: &str,
-        pred: impl Fn(&BlePlatformEvent) -> bool,
-    ) -> BlePlatformEvent {
-        loop {
-            let ev = self.next(what);
-            if pred(&ev) {
-                return ev;
-            }
-        }
-    }
-
-    fn ready(&self, peer: u64) {
-        match self.next("ReadyToWrite") {
-            BlePlatformEvent::ReadyToWrite { peer_id } => assert_eq!(peer_id, peer, "ReadyToWrite went to the wrong peer"),
-            other => panic!("expected ReadyToWrite for {peer}, got {other:?}"),
-        }
-    }
-
-    fn disconnect_reason(&self, peer: u64) -> String {
-        match self.next_matching("PeerDisconnected", |e| {
-            matches!(e, BlePlatformEvent::PeerDisconnected { peer_id, .. } if *peer_id == peer)
-        }) {
-            BlePlatformEvent::PeerDisconnected { reason, .. } => reason,
-            other => panic!("expected PeerDisconnected for {peer}, got {other:?}"),
-        }
-    }
-
-    /// 把通道里剩下的事件全部取出来（给「全程没有多余事件」类断言用）。
-    fn drain(&self) -> Vec<BlePlatformEvent> {
-        let mut out = Vec::new();
-        while let Ok(ev) = self.rx.try_recv() {
-            out.push(ev);
-        }
-        out
-    }
-
-    fn quiet(&self, what: &str) {
-        match self.rx.recv_timeout(QUIET) {
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Ok(ev) => panic!("unexpected event while {what}: {ev:?}"),
-            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("event channel closed while {what}"),
-        }
-    }
-
-    fn write(&self, peer: u64, bytes: &[u8]) -> BleWriteResult {
-        self.core.write_fragment(peer, bytes)
-    }
-}
-
-fn disconnected(ev: &BlePlatformEvent, peer: u64) -> bool {
-    matches!(ev, BlePlatformEvent::PeerDisconnected { peer_id, .. } if *peer_id == peer)
-}
-
-const STUCK: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
 // #549.1 / #549.2 非阻塞与三种返回值的语义
@@ -509,7 +364,16 @@ fn concurrent_sends_are_bounded_and_overflow_fails_loudly_instead_of_vanishing()
     let stats = rig.core.send_pool_stats();
     assert!(stats.peak_workers <= MAX_SEND_WORKERS, "{stats:?}");
     assert!(stats.queued <= MAX_POOL_QUEUE, "{stats:?}");
-    assert!(stats.rejected >= 1 && stats.rejected <= 6, "{stats:?}");
+    // 写全都扣着，所以容量是死的：8 个在跑 + 64 个排队。被拒收的片数只随「队列灌满时
+    // 工作线程已经取走了几片」在两条边界之间浮动；到这时已经不会再有新的提交。
+    assert_eq!(stats.workers, MAX_SEND_WORKERS, "{stats:?}");
+    assert!(stats.idle == 0, "{stats:?}");
+    assert!(
+        PEERS - MAX_POOL_QUEUE - MAX_SEND_WORKERS <= stats.rejected
+            && stats.rejected <= PEERS - MAX_POOL_QUEUE,
+        "{stats:?}"
+    );
+    let rejected = stats.rejected;
 
     // 放行全部：每个对端恰好得到一个结局——要么 ReadyToWrite，要么 DispatchFailed 断链。
     for (_, _, target) in &ids {
@@ -527,8 +391,15 @@ fn concurrent_sends_are_bounded_and_overflow_fails_loudly_instead_of_vanishing()
             other => panic!("unexpected {other:?}"),
         }
     }
-    for (_, peer, _) in &ids {
+    assert_eq!(failed.len(), rejected, "one explicit disconnect per rejected fragment");
+    for (_, peer, target) in &ids {
         assert_ne!(ready.contains(peer), failed.contains_key(peer), "peer {peer} must have exactly one outcome");
+        let sent = rig.fake.started_for(*target);
+        if failed.contains_key(peer) {
+            assert!(sent.is_empty(), "peer {peer}: a rejected fragment must never reach the platform");
+        } else {
+            assert_eq!(sent, vec![vec![1]], "peer {peer}: exactly its own fragment, once");
+        }
     }
     assert!(
         wait_until(Duration::from_secs(20), || rig.core.send_pool_stats().workers == 0),

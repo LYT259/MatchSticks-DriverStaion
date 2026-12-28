@@ -22,6 +22,8 @@ pub(crate) mod send;
 mod backend_tests;
 #[cfg(test)]
 mod fake;
+#[cfg(test)]
+mod write_tests;
 
 use std::time::Duration;
 
@@ -132,6 +134,18 @@ mod tests {
                 "stop_advertising must not contain {forbidden}"
             );
         }
+
+        // #550：不再有跨对端共享的单写线程；两种角色的写都经核心按对端调度，
+        // write_fragment 自己绝不等待 WinRT。
+        assert!(!src.contains("mds-ble-win-write"));
+        assert!(!src.contains("CentralWriteJob"));
+        let write_start = src
+            .find("    fn write_fragment(&self, peer_id: u64, fragment: &[u8]) -> BleWriteResult {")
+            .unwrap();
+        let write_end = src[write_start..].find("    fn negotiated_mtu_payload(").unwrap() + write_start;
+        let write_body = &src[write_start..write_end];
+        assert!(write_body.contains("self.core.write_fragment(peer_id, fragment)"));
+        assert!(!write_body.contains("wait_op!"));
 
         // Legacy IAsyncOperation::get() is removed in windows 0.62.2; all handlers must be removable.
         let legacy_get = concat!(".g", "et()");
