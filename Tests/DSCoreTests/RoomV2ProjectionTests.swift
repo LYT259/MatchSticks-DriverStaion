@@ -102,26 +102,17 @@ private final class ProjNet {
                 _ = addPath(member, kind)
             }
         }
-        // 初次入房握手由 P3 在握手边界完成：房主按汇聚器的下一个 messageID 手工编码 JoinAccept，
-        // 再用一条普通消息把这个序号消耗掉，保证后续状态消息的序号连续。
+        // 初次入房握手由 P3 在握手边界完成：房主经生产 acceptInitialJoin 生成 JoinAccept，
+        // 关键消息并行发往该成员的全部可用链路，后续路径上的副本只按重复去重。
         for member in ids {
-            guard var hostNode = nodes[projHost], let state = hostNode.confirmedState,
-                  let path = hostNode.availableLinks(for: member).first else { continue }
-            let accept = ProjMSRM.JoinAccept(memberID: member, membershipID: projMembership(member), attachmentID: 1,
-                                             capabilities: .all, state: state)
-            let key = ProjMSRM.MessageKey(roomID: roomID, senderID: projHost, membershipID: projMembership(projHost),
-                                          attachmentID: 1, messageID: hostNode.nextOutgoingMessageID)
-            let message = ProjMSRM.Message(direction: .hostToMember, key: key, kind: .joinAccept,
-                                           revision: state.revision, stateFingerprint: state.fingerprint,
-                                           body: .joinAccept(accept))
-            _ = hostNode.makeMessage(.log, body: .data(Data()))
+            guard var hostNode = nodes[projHost] else { continue }
+            let allowed = Set(hostNode.availableLinks(for: member))
+            guard let (_, effects) = hostNode.acceptInitialJoin(memberID: member, membershipID: projMembership(member),
+                                                                attachmentID: 1, only: allowed, at: 0) else { continue }
             nodes[projHost] = hostNode
-            guard var node = nodes[member] else { continue }
-            let mirrored = ProjLinkID(memberID: projHost, kind: path.kind, instanceID: path.instanceID)
-            let effects = node.receive(projEncode(.ordinary(message)), on: mirrored, at: 0)
-            nodes[member] = node
-            check(effects.contains { if case .accepted = $0 { return true }; return false },
-                  "P5 投影夹具：成员 \(member.rawValue) 经生产汇聚器采纳初次 JoinAccept: \(effects)")
+            let delivered = dispatch(from: projHost, effects: effects)
+            check(delivered.contains { if case .accepted = $0 { return true }; return false },
+                  "P5 投影夹具：成员 \(member.rawValue) 经生产汇聚器采纳初次 JoinAccept: \(delivered)")
         }
         step()
         step()
