@@ -906,10 +906,10 @@ func matchRoomSafetyBoundaryTests() {
         multilinkLines += scan.lines
         multilinkViolations += scan.violations
     }
-    check(multilinkLines > 1_000, "all four MSRM v2 P1 sources were actually scanned (\(multilinkLines) lines)")
+    check(multilinkLines > 1_000, "all registered MSRM v2 P1/P2 sources were actually scanned (\(multilinkLines) lines)")
     check(multilinkViolations.isEmpty,
-          multilinkViolations.isEmpty ? "MSRM v2 P1 imports only Foundation and contains no robot control, remote reset, remote clear or force-enable entry"
-                                      : "MSRM v2 P1 crossed the safety boundary: \(multilinkViolations.prefix(6))")
+          multilinkViolations.isEmpty ? "MSRM v2 imports only Foundation and contains no robot control, remote reset, remote clear or force-enable entry"
+                                      : "MSRM v2 crossed the safety boundary: \(multilinkViolations.prefix(6))")
 
     // 蓝牙 Stage P1 原型 C ABI（Sources/DSCoreBluetoothProtoFFI）：只允许 import Foundation 与 import DSCore，
     // 绝不接触机器人控制、安全门、CoreBridge、套接字或平台蓝牙框架。

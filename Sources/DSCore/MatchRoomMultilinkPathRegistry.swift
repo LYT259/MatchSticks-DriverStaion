@@ -117,7 +117,7 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
         let key = LinkKey(memberID: id.memberID, kind: id.kind)
         if links[id] == nil, let highest = highestInstances[key], id.instanceID <= highest { return false }
         if let highest = highestInstances[key], id.instanceID < highest { return false }
-        if links[id] == nil { links[id] = Link(id: id, lastPacketAt: now) }
+        if links[id] == nil { links[id] = Link(id: id) }
         activate(id)
         return true
     }
@@ -128,7 +128,7 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
         let key = LinkKey(memberID: id.memberID, kind: id.kind)
         if let highest = highestInstances[key], id.instanceID <= highest { return false }
         highestInstances[key] = id.instanceID
-        links[id] = Link(id: id, state: .connecting, lastPacketAt: now)
+        links[id] = Link(id: id, state: .connecting)
         return true
     }
 
@@ -184,9 +184,23 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
     }
 
     public mutating func notePacket(on id: MatchRoomMultilinkPath.LinkID, at now: TimeInterval) {
-        guard now.isFinite, links[id] != nil else { return }
+        guard now.isFinite, links[id]?.state == .available else { return }
         let previous = links[id]?.lastPacketAt ?? now
         links[id]?.lastPacketAt = max(previous, now)
+    }
+
+    func canEnqueue(_ frame: MatchRoomMultilinkProtocol.Frame,
+                    to memberID: MatchRoomMemberID,
+                    only allowedLinks: Set<MatchRoomMultilinkPath.LinkID>? = nil) -> Bool {
+        guard let encoded = try? MatchRoomMultilinkCodec.encode(frame) else { return false }
+        let candidates = availableLinks(for: memberID).filter {
+            allowedLinks?.contains($0) ?? true
+        }
+        return !candidates.isEmpty && candidates.allSatisfy { id in
+            guard let link = links[id] else { return false }
+            return link.outbox.count < limits.maxFrames
+                && link.queuedBytes + encoded.count <= limits.maxBytes
+        }
     }
 
     public mutating func send(_ frame: MatchRoomMultilinkProtocol.Frame,
@@ -266,7 +280,6 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
 
     public mutating func removePeer(memberID: MatchRoomMemberID) {
         links = links.filter { $0.key.memberID != memberID }
-        highestInstances = highestInstances.filter { $0.key.memberID != memberID }
         pendingEffects.removeAll {
             if case .linkDown(let id, _) = $0 { return id.memberID == memberID }
             return false
@@ -278,8 +291,9 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
         var effects = pendingEffects
         pendingEffects.removeAll()
         for (id, link) in links.sorted(by: {
-            $0.key.kind.priority == $1.key.kind.priority
-                ? $0.key.instanceID < $1.key.instanceID : $0.key.kind.priority < $1.key.kind.priority
+            if $0.key.kind.priority != $1.key.kind.priority { return $0.key.kind.priority < $1.key.kind.priority }
+            if $0.key.memberID != $1.key.memberID { return $0.key.memberID < $1.key.memberID }
+            return $0.key.instanceID < $1.key.instanceID
         }) {
             guard link.state == .available, let oldest = link.outbox.first, now >= oldest.enqueuedAt,
                   now - oldest.enqueuedAt > limits.maxAge else { continue }

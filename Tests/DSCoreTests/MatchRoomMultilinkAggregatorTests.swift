@@ -168,7 +168,7 @@ func matchRoomMultilinkAggregatorHeartbeatTests() {
                            on: aggHostLink(.ethernet), at: 0.1)
     check(aggregator.peerSnapshot(for: .host)?.lastFreshPeerAt == initialFreshness,
           "P2 a heartbeat without an echo does not refresh online evidence: \(String(describing: aggregator.peerSnapshot(for: .host)))")
-    _ = aggregator.makeHeartbeat(messageID: 1, at: 0.2)
+    _ = aggregator.makeHeartbeat(at: 0.2)
     let response = aggHeartbeat(attachment: 1, sequence: 2, echoAttachment: 1, echoSequence: 1)
     _ = aggregator.receive(aggEncode(.ordinary(response)), on: aggHostLink(.wifi), at: 0.3)
     check(aggregator.peerSnapshot(for: .host)?.lastFreshPeerAt == 0.3,
@@ -240,10 +240,13 @@ func matchRoomMultilinkAggregatorReconnectTests() {
     let accept = MSRMv2.JoinAccept(memberID: aggMember, membershipID: aggMembership(2), attachmentID: 2,
                                    capabilities: .all, state: lobby)
     let acceptMessage = MSRMv2.Message(direction: .hostToMember,
-                                       key: aggKey(attachment: 2, messageID: 100),
+                                       key: aggKey(attachment: 2, messageID: 1),
                                        kind: .joinAccept, revision: lobby.revision,
                                        stateFingerprint: lobby.fingerprint, body: .joinAccept(accept))
-    let rejoined = aggregator.receive(aggEncode(.ordinary(acceptMessage)), on: aggHostLink(.wifi), at: 1)
+    _ = aggregator.prepareRejoin(attachmentID: 2)
+    let newRejoinLink = aggLink(.wifi, member: .host, instance: 2)
+    _ = aggregator.registerLink(newRejoinLink, at: 0.9)
+    let rejoined = aggregator.receive(aggEncode(.ordinary(acceptMessage)), on: newRejoinLink, at: 1)
     check(rejoined.contains(where: {
         if case .clearReady(aggMember) = $0 { return true }
         return false
