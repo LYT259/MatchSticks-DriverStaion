@@ -196,6 +196,8 @@ public final class CoreBridge: @unchecked Sendable {
     private let now: () -> Date
     private var snapshot = DSClient.Snapshot()
     private var estopLatched = false
+    /// 本机机器人连接或急停锁存最近变更的毫秒时间戳（ADR-0031 P5 状态契约用，只在实际变更时更新）。
+    private var localObservationUpdatedAtMs: UInt64?
     private var heartbeatAt: Date
     private var status = Status()
     private var logRing: [String] = []
@@ -268,6 +270,25 @@ public final class CoreBridge: @unchecked Sendable {
     /// 房间的完整状态 JSON（与 poll JSON 里的 room 字段同一份）。
     public func roomStatusJSON() -> String {
         roomCall(MatchRoomBridge.Operation.status, jsonArguments: "{}")
+    }
+
+    /// ADR-0031 P5 联机房间只读状态契约 JSON（schemaVersion = 2，与 room.view 同一份）。
+    public func roomViewJSON() -> String {
+        withRoomLock { room.renderViewJSON(self) }
+    }
+
+    /// 供 MatchRoomBridge.renderLocked 读取本机机器人与急停观测（只读，锁内调用）。
+    func roomLocalObservationLocked() -> RoomLocalObservation {
+        RoomLocalObservation(
+            robotCommState: status.commState,
+            localEstopLatched: estopLatched,
+            updatedAtMs: localObservationUpdatedAtMs
+        )
+    }
+
+    private func recordLocalObservationChangeLocked() {
+        let secs = now().timeIntervalSince1970
+        localObservationUpdatedAtMs = secs.isFinite && secs >= 0 ? UInt64((secs * 1000).rounded()) : 0
     }
 
     /// 测试钩子：把一段房间输出直接交给桥接层，等价于传输层 onOutput 交来的那一段。
@@ -607,6 +628,7 @@ public final class CoreBridge: @unchecked Sendable {
         status.commState = "idle"
         status.host = nil
         clearRotatingTelemetryLocked()
+        recordLocalObservationChangeLocked()
         lock.unlock()
     }
 
@@ -688,6 +710,7 @@ public final class CoreBridge: @unchecked Sendable {
         guard !estopLatched else { lock.unlock(); return }
         estopLatched = true
         snapshot.control.estop = true
+        recordLocalObservationChangeLocked()
         appendLog("E-STOP triggered")
         stopForSafetyLocked(reason: "e-stop")
         publishControlLocked()
@@ -740,6 +763,7 @@ public final class CoreBridge: @unchecked Sendable {
         snapshot.control.estop = false
         status.estopLatched = false
         status.enableRefused = nil
+        recordLocalObservationChangeLocked()
         lock.unlock()
         client.sendRequestPulse(RequestWord(rebootRoboRIO: false, restartCode: true))
         lock.lock(); appendLog("E-Stop reset requested (restart code)"); lock.unlock()
@@ -1422,12 +1446,16 @@ public final class CoreBridge: @unchecked Sendable {
         lock.lock()
         switch event {
         case .commState(let state):
+            let previousCommState = status.commState
             let wasConnected = status.commState == "connected"
             let previousHost = status.host
             switch state {
             case .idle: status.commState = "idle"; status.host = nil
             case .searching: status.commState = "searching"; status.host = nil
             case .connected(let host): status.commState = "connected"; status.host = host
+            }
+            if previousCommState != status.commState || previousHost != status.host {
+                recordLocalObservationChangeLocked()
             }
             if status.host == nil || previousHost != status.host {
                 clearRotatingTelemetryLocked()

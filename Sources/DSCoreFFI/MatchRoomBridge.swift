@@ -147,6 +147,8 @@ public struct RoomStatus: Codable, Equatable, Sendable {
     public var discovery: Discovery?
     public var lastError: Failure?
     public var events: [Event] = []
+    /// ADR-0031 P5 只读状态契约（schemaVersion = 2）：追加字段，旧消费者忽略即可保持完全兼容。
+    public var view: RoomStateView = .idle
 }
 
 /// 一次房间命令的结果。ok 为 false 时 code 是 ADR-0024 第 5 节的错误码；room 是命令返回那一刻的完整房间状态。
@@ -219,6 +221,12 @@ public struct MatchRoomConfiguration: Sendable {
     public var discoveryTimeout: TimeInterval
     public var clock: any MatchRoomClock
     public var random: MatchRoomRandomSource
+    /// 本机持久安装 UUID（测试可直接注入；为 nil 时按 deviceIDStorageURL 加载或生成内存随机 UUID）。
+    public var deviceID: String?
+    /// 可选的持久设备标识文件路径（生产桌面宿主可指定到数据目录；默认 nil 避免测试污染正式目录）。
+    public var deviceIDStorageURL: URL?
+    /// 可选的本机 OS 覆盖（仅测试注入；默认自动实测当前宿主操作系统）。
+    public var localOS: RoomViewOS?
 
     public init(port: UInt16 = MatchRoomTransportDefaults.port,
                 bind: MatchRoomTransportBinding = .any,
@@ -227,7 +235,10 @@ public struct MatchRoomConfiguration: Sendable {
                 reconnectInterval: TimeInterval? = nil,
                 discoveryTimeout: TimeInterval = 1.5,
                 clock: any MatchRoomClock = MatchRoomSystemClock(),
-                random: MatchRoomRandomSource = .system) {
+                random: MatchRoomRandomSource = .system,
+                deviceID: String? = nil,
+                deviceIDStorageURL: URL? = nil,
+                localOS: RoomViewOS? = nil) {
         self.port = port
         self.bind = bind
         self.timings = timings
@@ -237,6 +248,9 @@ public struct MatchRoomConfiguration: Sendable {
         self.discoveryTimeout = discoveryTimeout
         self.clock = clock
         self.random = random
+        self.deviceID = deviceID
+        self.deviceIDStorageURL = deviceIDStorageURL
+        self.localOS = localOS
     }
 
     /// 生产配置：端口 19795、按系统路由，时间参数取 ADR-0017 的默认值。
@@ -400,9 +414,19 @@ public final class MatchRoomBridge: @unchecked Sendable {
 
     init(configuration: MatchRoomConfiguration) {
         self.configuration = configuration
+        if let explicit = RoomDeviceIDValidator.normalize(configuration.deviceID) {
+            self.localDeviceID = explicit
+        } else if let url = configuration.deviceIDStorageURL {
+            self.localDeviceID = RoomLocalDeviceIdentity.loadOrCreate(at: url)
+        } else {
+            self.localDeviceID = RoomLocalDeviceIdentity.generate()
+        }
+        self.localOS = configuration.localOS ?? RoomLocalOSDetector.current()
     }
 
     private let configuration: MatchRoomConfiguration
+    private let localDeviceID: String
+    private let localOS: RoomViewOS
     private weak var core: CoreBridge?
     /// 串行化房间命令：只排在命令线程之间，CoreBridge 的停机入口与 50 Hz 状态轮询都不经过它。
     private let operationLock = NSLock()
@@ -437,6 +461,9 @@ public final class MatchRoomBridge: @unchecked Sendable {
     /// 成员端：房主已经在快照里把本机标成 Ready（见 reconcileConsentLocked）。房主端不置真，也不靠它
     ///（#284：房主自己的命令被引擎拒绝时不收回同意）。
     private var readyAcknowledged = false
+    /// 房主端最新权威修订号与房间状态最近更新时间戳（ADR-0031 P5；仅在权威输出或阶段变化时更新，读取不自增）。
+    private var hostRevision: UInt64 = 0
+    private var roomUpdatedAtMs: UInt64?
 
     func attach(to core: CoreBridge) {
         self.core = core
@@ -577,7 +604,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
 
     private struct AssignArguments: Decodable {
         var memberID: Int
-        var station: Int
+        var station: Int?
     }
 
     private struct EditGrantArguments: Decodable {
@@ -627,10 +654,12 @@ public final class MatchRoomBridge: @unchecked Sendable {
         } catch {
             return rejected(core, operation, Code.socketFailed, "\(error)")
         }
-        if let reason = Self.rejection(in: transport.createRoom(name: arguments.hostName)) {
+        let createdOutputs = transport.createRoom(name: arguments.hostName)
+        if let reason = Self.rejection(in: createdOutputs) {
             transport.stop()
             return rejected(core, operation, reason.code)
         }
+        let createdRevision = Self.maxRevision(in: createdOutputs) ?? 1
 
         // 局域网发现应答端：与房间数据同一个端口号（UDP）。起不来不算建房失败——手填房主地址仍然能入房，
         // 只把这间房从「凭房间码发现」里摘出去；如实记进日志。
@@ -651,6 +680,8 @@ public final class MatchRoomBridge: @unchecked Sendable {
                 self.responder = responder
                 self.binding = binding.status
                 hostName = arguments.hostName
+                hostRevision = createdRevision
+                roomUpdatedAtMs = currentClockMs()
             }
             core.roomResetLocked()
             pushEventLocked("stage", value: "hosting")
@@ -816,6 +847,8 @@ public final class MatchRoomBridge: @unchecked Sendable {
                 client = transport
                 self.binding = binding.status
                 hostName = hit?.hostName ?? address
+                hostRevision = 0
+                roomUpdatedAtMs = currentClockMs()
             }
             core.roomResetLocked()
         }
@@ -835,7 +868,9 @@ public final class MatchRoomBridge: @unchecked Sendable {
         let operation = Operation.kickMember
         guard let host = core.withRoomLock({ withStateLock { host } }) else { return rejected(core, operation, Code.notHosting) }
         guard let memberID = Self.memberID(arguments.memberID) else { return rejected(core, operation, Code.invalidMember) }
-        if let reason = Self.rejection(in: host.removeMember(memberID)) { return rejected(core, operation, reason.code) }
+        let outputs = host.removeMember(memberID)
+        noteHostOutputs(outputs)
+        if let reason = Self.rejection(in: outputs) { return rejected(core, operation, reason.code) }
         return Outcome()
     }
 
@@ -875,6 +910,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
         var outputs: [MatchRoomOutput] = []
         if let host = current.host {
             outputs = host.setReady(ready)
+            noteHostOutputs(outputs)
         } else if let client = current.client {
             outputs = client.setReady(ready)
         }
@@ -899,13 +935,17 @@ public final class MatchRoomBridge: @unchecked Sendable {
         return Outcome()
     }
 
-    /// 房主给成员换站位。station 0–5：red1…red3、blue1…blue3。
+    /// 房主给成员换站位。station 0–5：red1…red3、blue1…blue3；v1 房间不支持 nil（未分配），返回 invalidStation。
     private func assignStation(_ core: CoreBridge, _ arguments: AssignArguments) -> Outcome {
         let operation = Operation.assignStation
         guard let host = core.withRoomLock({ withStateLock { host } }) else { return rejected(core, operation, Code.notHosting) }
         guard let memberID = Self.memberID(arguments.memberID) else { return rejected(core, operation, Code.invalidMember) }
-        guard let station = Self.station(arguments.station) else { return rejected(core, operation, Code.invalidStation) }
-        if let reason = Self.rejection(in: host.assign(memberID, to: station)) { return rejected(core, operation, reason.code) }
+        guard let rawStation = arguments.station, let station = Self.station(rawStation) else {
+            return rejected(core, operation, Code.invalidStation)
+        }
+        let outputs = host.assign(memberID, to: station)
+        noteHostOutputs(outputs)
+        if let reason = Self.rejection(in: outputs) { return rejected(core, operation, reason.code) }
         return Outcome()
     }
 
@@ -915,7 +955,9 @@ public final class MatchRoomBridge: @unchecked Sendable {
         guard let host = core.withRoomLock({ withStateLock { host } }) else { return rejected(core, operation, Code.notHosting) }
         guard let memberID = Self.memberID(arguments.memberID) else { return rejected(core, operation, Code.invalidMember) }
         guard let phase = Self.phase(arguments.phase) else { return rejected(core, operation, Code.invalidPhase) }
-        if let reason = Self.rejection(in: host.setEditGrant(arguments.allowed, for: memberID, phase: phase)) {
+        let outputs = host.setEditGrant(arguments.allowed, for: memberID, phase: phase)
+        noteHostOutputs(outputs)
+        if let reason = Self.rejection(in: outputs) {
             return rejected(core, operation, reason.code)
         }
         return Outcome()
@@ -931,7 +973,9 @@ public final class MatchRoomBridge: @unchecked Sendable {
         let seconds = arguments.seconds
         let current = core.withRoomLock { withStateLock { (host: host, client: client) } }
         if let host = current.host {
-            if let reason = Self.rejection(in: host.setDuration(seconds, for: phase)) { return rejected(core, operation, reason.code) }
+            let outputs = host.setDuration(seconds, for: phase)
+            noteHostOutputs(outputs)
+            if let reason = Self.rejection(in: outputs) { return rejected(core, operation, reason.code) }
             return Outcome()
         }
         guard let client = current.client else { return rejected(core, operation, Code.notInRoom) }
@@ -959,6 +1003,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
             return rejected(core, operation, Code.hostNotReady)
         }
         let outputs = host.startMatch()
+        noteHostOutputs(outputs)
         if let reason = Self.rejection(in: outputs) { return rejected(core, operation, reason.code) }
         // 房主权威不发自己的 matchArmed：从权威快照里读这一局，本机同样只在 Ready 同意下武装。
         // 锁外读、锁内写：roomNoteMatchArmedLocked 必须持 core.lock（并发读写 logRing / roomRun / roomLastMatchID）。
@@ -980,7 +1025,9 @@ public final class MatchRoomBridge: @unchecked Sendable {
         let operation = Operation.abortMatch
         guard let host = core.withRoomLock({ withStateLock { host } }) else { return rejected(core, operation, Code.notHosting) }
         if let refusal = Self.noActiveMatch(host.snapshot) { return rejected(core, operation, refusal) }
-        if let reason = Self.rejection(in: host.abortMatch()) { return rejected(core, operation, reason.code) }
+        let outputs = host.abortMatch()
+        noteHostOutputs(outputs)
+        if let reason = Self.rejection(in: outputs) { return rejected(core, operation, reason.code) }
         return Outcome()
     }
 
@@ -991,7 +1038,9 @@ public final class MatchRoomBridge: @unchecked Sendable {
         if let snapshot = host.snapshot, case .finished = snapshot.state {} else {
             return rejected(core, operation, MatchRoomRejectReason.noActiveMatch.code)
         }
-        if let reason = Self.rejection(in: host.returnToLobby()) { return rejected(core, operation, reason.code) }
+        let outputs = host.returnToLobby()
+        noteHostOutputs(outputs)
+        if let reason = Self.rejection(in: outputs) { return rejected(core, operation, reason.code) }
         return Outcome()
     }
 
@@ -1084,7 +1133,11 @@ public final class MatchRoomBridge: @unchecked Sendable {
         withStateLock {
             let responder = self.responder
             self.responder = nil
-            if self.host === host { self.host = nil }
+            if self.host === host {
+                self.host = nil
+                hostRevision = 0
+                roomUpdatedAtMs = nil
+            }
             pushEventLocked("stage", value: "idle")
             return responder
         }?.stop()
@@ -1097,7 +1150,10 @@ public final class MatchRoomBridge: @unchecked Sendable {
         let wasInRoom = client.stage != .entry
         client.stop()
         withStateLock {
-            if self.client === client { self.client = nil }
+            if self.client === client {
+                self.client = nil
+                roomUpdatedAtMs = nil
+            }
             retirePending = false
             if wasInRoom { pushEventLocked("stage", value: "idle") }
         }
@@ -1266,16 +1322,25 @@ public final class MatchRoomBridge: @unchecked Sendable {
         reconcileMatchOverLocked(core)
         reconcileConsentLocked(core)
         var status = RoomStatus()
+        let localObservation = core.roomLocalObservationLocked()
         withStateLock {
             status.lastError = lastError
             status.events = events
             status.binding = binding
+            var rawSnapshot: MatchRoomSnapshot?
+            var rawRoomID: UInt64?
+            var rawRevision: UInt64 = 0
+            var rawLocalMemberID: UInt32?
             if let host {
                 status.role = "host"
                 status.stage = host.isHosting ? "hosting" : "idle"
                 status.roomCode = host.roomCode?.rawValue
                 status.port = host.boundEndpoint.map { Int($0.port) }
+                rawRoomID = host.roomID?.rawValue
+                rawRevision = hostRevision
+                rawLocalMemberID = MatchRoomMemberID.host.rawValue
                 if let snapshot = host.snapshot {
+                    rawSnapshot = snapshot
                     status.snapshot = Self.json(snapshot)
                     if let me = snapshot.members.first(where: { $0.isHost }) { status.local = Self.localJSON(me) }
                     status.edit = RoomStatus.Edit(auto: true, transition: true, teleop: true)
@@ -1308,8 +1373,12 @@ public final class MatchRoomBridge: @unchecked Sendable {
                     status.hostAddress = client.configuration.endpoint.host
                     status.hostName = hostName
                     status.memberID = client.memberID.map { Int($0.rawValue) }
+                    rawRoomID = client.roomID?.rawValue
+                    rawRevision = client.revision ?? 0
+                    rawLocalMemberID = client.memberID?.rawValue
                     if let snapshot = client.snapshot, let memberID = client.memberID,
                        let me = snapshot.members.first(where: { $0.id == memberID }) {
+                        rawSnapshot = snapshot
                         status.snapshot = Self.json(snapshot)
                         status.local = Self.localJSON(me)
                     }
@@ -1320,12 +1389,35 @@ public final class MatchRoomBridge: @unchecked Sendable {
             if discoveryStarted {
                 status.discovery = RoomStatus.Discovery(running: search?.isRunning ?? false, hits: discoveryHits)
             }
+            status.view = RoomStateViewBuilder.buildFromV1(
+                roomID: rawRoomID,
+                roomCode: status.roomCode,
+                revision: rawRevision,
+                role: status.role,
+                stage: status.stage,
+                link: status.link,
+                localMemberID: rawLocalMemberID,
+                localDeviceID: localDeviceID,
+                localOS: localOS,
+                snapshot: rawSnapshot,
+                roomUpdatedAtMs: roomUpdatedAtMs,
+                localObservation: localObservation
+            )
         }
         status.run = runLocked(core)
         let refusal = core.roomReadyRefusalLocked()
         status.ready = RoomStatus.Ready(consent: core.roomConsent, canReady: refusal == nil, refusal: refusal?.rawValue)
         status.controlsLocked = core.roomRun.locksControl || roomMatchActiveLocked()
         return status
+    }
+
+    /// 仅编码 ADR-0031 P5 状态契约视图 JSON（供 ds_core_room_view_json 使用，锁内调用）。
+    func renderViewJSON(_ core: CoreBridge) -> String {
+        let view = renderLocked(core).view
+        guard let data = try? JSONEncoder().encode(view), let text = String(data: data, encoding: .utf8) else {
+            return "{\"schemaVersion\":2,\"roomID\":null,\"roomCode\":null,\"protocol\":\"none\",\"localMemberID\":null,\"revision\":\"0\",\"source\":\"unavailable\",\"updatedAtMs\":null,\"stale\":false,\"members\":[]}"
+        }
+        return text
     }
 
     private func runLocked(_ core: CoreBridge) -> RoomStatus.Run {
@@ -1367,8 +1459,41 @@ public final class MatchRoomBridge: @unchecked Sendable {
         core.withRoomControl { core in
             // 已经换掉的传输对象迟到的输出不认
             if let source, !withStateLock({ source === host || source === client }) { return }
+            withStateLock {
+                if let rev = Self.maxRevision(in: outputs), source === host {
+                    if rev > hostRevision { hostRevision = rev }
+                }
+                roomUpdatedAtMs = currentClockMs()
+            }
             for output in outputs { consume(output, core: core) }
         }
+    }
+
+    private func noteHostOutputs(_ outputs: [MatchRoomOutput]) {
+        guard !outputs.isEmpty else { return }
+        withStateLock {
+            if let rev = Self.maxRevision(in: outputs), rev > hostRevision {
+                hostRevision = rev
+            }
+            roomUpdatedAtMs = currentClockMs()
+        }
+    }
+
+    private func currentClockMs() -> UInt64 {
+        let secs = configuration.clock.now()
+        guard secs.isFinite, secs >= 0 else { return 0 }
+        return UInt64((secs * 1000).rounded())
+    }
+
+    private static func maxRevision(in outputs: [MatchRoomOutput]) -> UInt64? {
+        var highest: UInt64?
+        for output in outputs {
+            if case .transmit(let message) = output, case .event(let event) = message {
+                let rev = event.header.revision
+                if highest == nil || rev > highest! { highest = rev }
+            }
+        }
+        return highest
     }
 
     private func consume(_ output: MatchRoomOutput, core: CoreBridge) {

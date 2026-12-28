@@ -97,6 +97,10 @@ int32_t   ds_core_stop_key(ds_core *core, int32_t key, int32_t source, uint8_t t
  * at the unified start instant, and only while the operator's Ready consent stands. */
 char     *ds_core_room_call(ds_core *core, const char *operation, const char *arguments_json);
 
+/* Read-only ADR-0031 P5 room status contract JSON (schemaVersion = 2; matches room.view in poll JSON).
+ * Returns owned UTF-8 JSON freed by ds_core_free_string, or NULL when `core` is NULL. */
+char     *ds_core_room_view_json(ds_core *core);
+
 /* Trusted desktop operator only (ADR-0025). Never forward requests from the CLI.
  * Returns owned UTF-8 JSON {ok,data|error}, NULL for a null handle. */
 char     *ds_core_ai_call(ds_core *core, const char *operation, const char *arguments_json);

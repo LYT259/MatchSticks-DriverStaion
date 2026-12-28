@@ -103,7 +103,7 @@ pub fn set_ready_arguments(ready: bool) -> Value {
     json!({ "ready": ready })
 }
 
-pub fn assign_station_arguments(member_id: i64, station: i64) -> Value {
+pub fn assign_station_arguments(member_id: i64, station: Option<i64>) -> Value {
     json!({ "memberID": member_id, "station": station })
 }
 
@@ -172,7 +172,7 @@ pub fn room_set_ready(state: State<'_, AppState>, ready: bool) -> Value {
 }
 
 #[tauri::command(async)]
-pub fn room_assign_station(state: State<'_, AppState>, member_id: i64, station: i64) -> Value {
+pub fn room_assign_station(state: State<'_, AppState>, member_id: i64, station: Option<i64>) -> Value {
     command(&state, operation::ASSIGN_STATION, assign_station_arguments(member_id, station))
 }
 

@@ -172,6 +172,22 @@ impl Core {
             Some(text)
         }
     }
+
+    /// ADR-0031 P5 只读房间状态契约 JSON（schemaVersion = 2，与 poll JSON 中的 room.view 一致）。
+    pub fn room_view_json(&self) -> Option<String> {
+        let ptr = self.with(|c| unsafe { ds_core_room_view_json(c) });
+        if ptr.is_null() { return None; }
+        unsafe {
+            let text = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            ds_core_free_string(ptr);
+            Some(text)
+        }
+    }
+
+    /// 解析后的 ADR-0031 P5 房间状态视图 JSON。
+    pub fn room_view(&self) -> Option<serde_json::Value> {
+        serde_json::from_str(&self.room_view_json()?).ok()
+    }
 }
 
 impl Drop for CoreInner {
@@ -205,5 +221,6 @@ extern "C" {
     fn ds_core_poll_json(core: *mut c_void) -> *mut c_char;
     fn ds_core_ai_call(core: *mut c_void, operation: *const c_char, arguments_json: *const c_char) -> *mut c_char;
     fn ds_core_room_call(core: *mut c_void, operation: *const c_char, arguments_json: *const c_char) -> *mut c_char;
+    fn ds_core_room_view_json(core: *mut c_void) -> *mut c_char;
     fn ds_core_free_string(s: *mut c_char);
 }
