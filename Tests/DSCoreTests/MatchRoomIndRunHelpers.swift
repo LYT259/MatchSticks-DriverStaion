@@ -30,6 +30,7 @@ enum IndMatrixRunner {
     static func buildBundle(specs: [IndScenarioSpec], catalogID: String,
                             target: [String: Any], negativeControl: String = "",
                             partial: Bool = false,
+                            baselineSHAOverride: String? = nil,
                             factory: @escaping IndNodeAdapterFactory) -> IndEvidenceBundleData {
         var mergedEvents: [IndTraceEvent] = []
         var cleanups: [[String: Any]] = []
@@ -134,7 +135,7 @@ enum IndMatrixRunner {
             "notes": "all scenario worlds shut down adapters and verified disabled, zero real sockets/threads/processes",
         ]
 
-        let identity = IndRunIdentity.gitSHA()
+        let identity: (sha: String, source: String) = baselineSHAOverride.map { (sha: $0, source: "explicit-test-fixture") } ?? IndRunIdentity.gitSHA()
         let manifest: [String: Any] = [
             "schemaVersion": NSNumber(value: indEvidenceSchemaVersion),
             "catalogID": catalogID,

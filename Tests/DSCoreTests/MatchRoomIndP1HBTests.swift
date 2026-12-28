@@ -36,10 +36,8 @@ private func copyEvidenceDir(_ src: String, _ label: String) -> String {
 }
 
 func indP1HeartbeatFaultAndOfflineReplay() {
-    guard let sha = P1IndSHA.gitSHA(), sha.count == 40 else {
-        check(false, "P1 heartbeat tests require real 40-hex git SHA for evidence")
-        return
-    }
+    let sha = P1IndSHA.evidenceSHA()
+    check(sha.count == 40 && sha != String(repeating: "0", count: 40), "P1 heartbeat run SHA valid (origin=\(P1IndSHA.originLabel(for: sha)))")
     let keys = P1HBScriptGenerator.scenarioKeys
     check(keys.count >= 15 && Set(keys).count == keys.count, "P1 heartbeat scenario catalog has 15 distinct scenarios")
 
@@ -146,10 +144,7 @@ func indP1HeartbeatFaultAndOfflineReplay() {
 }
 
 func indP1EvidenceAndOracleNegativeControls() {
-    guard let sha = P1IndSHA.gitSHA(), sha.count == 40 else {
-        check(false, "P1 negative controls require real 40-hex git SHA")
-        return
-    }
+    let sha = P1IndSHA.evidenceSHA()
     let codecRegen: (String, UInt64) -> [String]? = { cID, s in P1CodecPlanCatalog.tokensFor(catalogID: cID, seed: s) }
     let expectedProdKind = P1CodecOnline.productionTargetKind
 
@@ -280,6 +275,11 @@ func indP1EvidenceAndOracleNegativeControls() {
     runCodecMutation("short-run-sha", expectVerdict: "fail") { d in
         var m = readObjFile(d, "manifest.json")!
         m["runSHA"] = "123456"
+        writeObjFile(d, "manifest.json", m)
+    }
+    runCodecMutation("all-zero-run-sha", expectVerdict: "fail") { d in
+        var m = readObjFile(d, "manifest.json")!
+        m["runSHA"] = String(repeating: "0", count: 40)
         writeObjFile(d, "manifest.json", m)
     }
 
