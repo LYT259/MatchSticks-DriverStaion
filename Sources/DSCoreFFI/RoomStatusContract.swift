@@ -407,9 +407,16 @@ public enum RoomLocalDeviceIdentity {
             let tmp = dir.appendingPathComponent(".room-device-id.\(UUID().uuidString).tmp")
             try payload.write(to: tmp)
             do {
+                #if os(Windows)
+                // swift-foundation 在 Windows 上调用 linkItem 实际创建符号链接，删掉 tmp 后会悬空；
+                // 直接走 moveItem 发布普通文件（目标已存在时抛错进入下方并发重读/损坏恢复逻辑）。
+                try fileManager.moveItem(at: tmp, to: url)
+                return created
+                #else
                 try fileManager.linkItem(at: tmp, to: url)
                 try? fileManager.removeItem(at: tmp)
                 return created
+                #endif
             } catch {
                 // 并发写入优先重读合法文件；遇到符号链接立即中止且不跟随。
                 if let attrs = try? fileManager.attributesOfItem(atPath: url.path),
