@@ -666,7 +666,8 @@ private let roomBluetoothDiscoveryFiles = ["MatchRoomBluetoothDiscovery.swift"]
 /// 多路全场急停纯协议域状态机（ADR-0031 Stage P4）：只允许 import Foundation，禁止控制符号/线程/套接字，且禁止远程复位与强制使能。
 private let roomEmergencyFiles = ["MatchRoomSafetyIncident.swift"]
 /// MSRM v2 纯协议核心（ADR-0031 P1）：急停只有独立事件，没有远程清除、复位或使能入口。
-private let roomMultilinkCoreFiles = ["MatchRoomMultilinkCodec.swift", "MatchRoomMultilinkFreshness.swift",
+private let roomMultilinkCoreFiles = ["MatchRoomMultilinkAggregator.swift", "MatchRoomMultilinkCodec.swift",
+                                      "MatchRoomMultilinkFreshness.swift", "MatchRoomMultilinkPathRegistry.swift",
                                       "MatchRoomMultilinkProtocol.swift"]
 private let roomMultilinkDiscoveryFiles = ["MatchRoomMultilinkDiscovery.swift"]
 private let roomMultilinkForbiddenSymbols = ["resetEmergency", "clearEmergency", "remoteReset", "remoteEnable",

@@ -575,6 +575,16 @@ runTest("matchRoomSafetyManualResetBoundary", matchRoomSafetyManualResetBoundary
 runTest("matchRoomSafetyStopSemanticsAndCoreLoop", matchRoomSafetyStopSemanticsAndCoreLoopTests)
 runTest("matchRoomSafetyReadOnlyContract", matchRoomSafetyReadOnlyContractTests)
 runTest("matchRoomSafetyMSRMv2WireIntegration", matchRoomSafetyMSRMv2WireIntegrationTests)
+// MSRM v2 Stage P2：纯链路注册表、路由与流控（ADR-0031）
+runTest("matchRoomMultilinkPathRegistry", matchRoomMultilinkPathRegistryTests)
+runTest("matchRoomMultilinkRouter", matchRoomMultilinkRouterTests)
+runTest("matchRoomMultilinkFlowControl", matchRoomMultilinkFlowControlTests)
+runTest("matchRoomMultilinkByteBudget", matchRoomMultilinkByteBudgetTests)
+runTest("matchRoomMultilinkAggregatorReplication", matchRoomMultilinkAggregatorReplicationTests)
+runTest("matchRoomMultilinkAggregatorHeartbeat", matchRoomMultilinkAggregatorHeartbeatTests)
+runTest("matchRoomMultilinkAggregatorEmergency", matchRoomMultilinkAggregatorEmergencyTests)
+runTest("matchRoomMultilinkAggregatorReconnect", matchRoomMultilinkAggregatorReconnectTests)
+runTest("matchRoomMultilinkAggregatorTimeout", matchRoomMultilinkAggregatorTimeoutTests)
 // 联机练习房间 5A 联测驱动的证据分析（Tests/DSCoreRoomBenchEvidence）：切点、同步偏差与迟到量都拿已知时间戳核对，不占端口
 runRoomBenchEvidenceTests()
 // AI 专用 CLI Phase 1（ADR-0022）：纯内核安全引擎、机器人侧 NT4 客户端、受保护本机 IPC、只读 CLI 底座。
