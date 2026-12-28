@@ -32,6 +32,7 @@ enum IndScenarioRules {
         case "S-EVENT-COUNTS": return eventCounts(view, ctx)
         case "S-BLOCK-PROBE-LOCAL-SAFE": return blockProbeLocalSafe(view, ctx)
         case "S-CATCHUP-ORDER": return catchupOrder(view, ctx)
+        case "S-P4-LOCAL-STOP-NETWORK-FREE": return indP4LocalStopNetworkFreeRule(view, ctx)
         default:
             return .unverified(ruleID, "ruleID has no registered evaluator — refusing to treat unknown rule as pass")
         }
@@ -46,6 +47,7 @@ enum IndScenarioRules {
         "S-CATCHUP-AND-REPLAY-OLD-MATCH", "S-READY-STATION-MACHINE", "S-START-AND-PARTICIPANTS",
         "S-RETURN-ABORT-ESTOP-DISTINCT", "S-ROBOT-INDEPENDENT-CHECKPOINT", "S-VERSION-REJECT-COUNT",
         "S-OLD-INSTANCE-ISOLATION", "S-EVENT-COUNTS", "S-BLOCK-PROBE-LOCAL-SAFE", "S-CATCHUP-ORDER",
+        "S-P4-LOCAL-STOP-NETWORK-FREE",
     ]
 
     // MARK: - 参数读取辅助
