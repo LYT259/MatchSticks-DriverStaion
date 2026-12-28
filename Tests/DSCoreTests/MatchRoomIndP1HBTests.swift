@@ -119,6 +119,11 @@ func indP1HeartbeatFaultAndOfflineReplay() {
         try? FileManager.default.removeItem(atPath: dst)
         try? FileManager.default.createDirectory(atPath: exp, withIntermediateDirectories: true)
         try? FileManager.default.copyItem(atPath: rootDir, toPath: dst)
+        var allThere = true
+        for key in keys {
+            if !FileManager.default.fileExists(atPath: (dst as NSString).appendingPathComponent("\(key)/records.jsonl")) { allThere = false }
+        }
+        check(allThere, "P1 explicit heartbeat matrix evidence export persisted all 15 scenario bundles")
     }
     try? FileManager.default.removeItem(atPath: rootDir)
 

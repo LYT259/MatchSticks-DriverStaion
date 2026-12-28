@@ -766,8 +766,10 @@ func p1KeepEvidenceRoot(_ dir: String, subName: String) -> String {
     if let exportRoot = env, !exportRoot.isEmpty {
         let dst = (exportRoot as NSString).appendingPathComponent(subName)
         try? FileManager.default.removeItem(atPath: dst)
-        try? FileManager.default.createDirectory(atPath: (exportRoot as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: exportRoot, withIntermediateDirectories: true)
         try? FileManager.default.copyItem(atPath: dir, toPath: dst)
+        check(FileManager.default.fileExists(atPath: (dst as NSString).appendingPathComponent("records.jsonl")),
+              "P1 explicit evidence export persisted to disk (subName=\(subName))")
     }
     return dir
 }
