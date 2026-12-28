@@ -730,7 +730,7 @@
 - [ ] **未执行项（仍待真机）**：1A（#221 Clash TUN 下正式拔 Mac↔Radio 网线 ≥15s；仅有一次非计划 13.0s USB 网卡消失旁证，期间 `.wpilog` `/DS/Radio Reachable` 连续 `false` 13.0s 无假绿灯，但无对应 pcap，不顶替 1A）、1D 后半（Radio↔roboRIO 拔线）、阶段 2 全部使能安全链（2A/2B/2C）、阶段 3 AI CLI 2Q-0/2Q-1 与 NT4 5810 只读（本轮仅核实默认 `AI Off` 与本地 `CLI --help`）、4A 使能拔手柄、4B Clash 矩阵、5B/5C 多人联机、roboRIO 1.0 复测及 `RobotHistoryView` Y 轴滚动核图。
 - [ ] **本轮独立验收新开 Issue（待修与复测）**：`#543`（`SetupView`「停止模拟器」不恢复 `manualIP`，`127.0.0.1` 持续残留）、`#544`（模拟器切回队号自动搜索后有线网卡收到 965 个合法 UDP 1150 应答但 DS 43.56 秒零接收，全程失能未自启，待真机当场 `lsof`/`netstat` 复现定根因）、`#545`（macOS 下 OM5P `:80` 探测触发 XNU ECN SYN-RST 回退且无去抖，378/382 探测耗时约 1.0s，直连常态频发约 1 秒 `no response` 闪动）。另记用户自行操作档案：9 段真机 Teleop 使能（6,580 包）均以手动 `operatorDisable` 结束，使能期相邻控制包最大 21.85–24.17ms，`linkLostWhileEnabled=0`，34 次失能态看门狗 0 次落入使能窗；使能中断线自停仍未实测。
 
-## 2S. 2026-12-28 #545 Radio 探测去抖后的台架复测（全部待真机，禁止预勾选）
+## 2T. 2026-12-28 #545 Radio 探测去抖后的台架复测（全部待真机，禁止预勾选）
 
 > 被测版本须含 ADR-0032。接线、权限与抓包方法同 2R，全程失能，地址用 `10.T.E.x` 脱敏。下面的期望值来自 `RadioProbeStabilityTests` 的离线重放，真机数字以现场为准；离线重放不能代替本节。
 

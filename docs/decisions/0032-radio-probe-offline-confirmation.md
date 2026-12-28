@@ -52,7 +52,7 @@
 
 ## 没有验证的部分
 
-- 实体 OM5P 上闪动是否消失、`TCP_ENABLE_ECN = 0` 能否把探测拉回毫秒级，都要在台架上用抓包和 `.wpilog` 确认，见 `docs/bench-checklist.md` 的 2S 节。
+- 实体 OM5P 上闪动是否消失、`TCP_ENABLE_ECN = 0` 能否把探测拉回毫秒级，都要在台架上用抓包和 `.wpilog` 确认，见 `docs/bench-checklist.md` 的 2T 节。
 - Windows 上被拒约 2 秒后才报出。默认 `timeout` 从 2.0 秒改成 2.5 秒后余量更足，这是按 ADR-0005 的实测做的推断，本轮没有 Windows 实测。
 - 丢包是否彼此独立未知。重放只覆盖当天抓到的 16 次单包丢失，没有连丢两包的样本。
 
