@@ -256,6 +256,12 @@ private func udpProbeIsConnected(_ state: DSClient.CommState?) -> Bool {
     return false
 }
 
+/// 诊断行里「解码失败 N」的 N（中文行固定按中文断言，见各套件开头的语言设定）；找不到返回 nil
+private func udpProbeUndecodableCount(in line: String) -> UInt64? {
+    guard let range = line.range(of: "解码失败 ") else { return nil }
+    return UInt64(line[range.upperBound...].prefix { $0.isNumber })
+}
+
 private final class UDPProbeSnapshotBox: @unchecked Sendable {
     private let lock = NSLock()
     private var enabledValue = false
@@ -412,19 +418,30 @@ func udpReceiveDiagnosticsFilterStagesTests() {
     responder.setMode(.garbage)
     check(udpProbeWait(4.0) { client.udpReceiveDiagnosticsNowForTest.undecodable >= beforeGarbage.undecodable + 5 },
           "允许来源的垃圾包计入 undecodable")
+    check(udpProbeWait(5.0) { events.lastState == .searching },
+          "只收到垃圾包时按失联回到 searching")
+    // 切换前在途的合法应答可能还会进一两个：失联之后取基线，在稳定窗口里比较。
+    // 恢复段的「重新建链」「接收恢复」也靠这一步，不依赖上面的来源拒绝段（Windows 没有接口候选，那一段会跳过）
+    Thread.sleep(forTimeInterval: 0.2)
+    let garbageStable = client.udpReceiveDiagnosticsNowForTest
+    check(udpProbeWait(4.0) { client.udpReceiveDiagnosticsNowForTest.undecodable >= garbageStable.undecodable + 10 },
+          "失联后持续只收到垃圾包")
     let afterGarbage = client.udpReceiveDiagnosticsNowForTest
-    check(afterGarbage.accepted == beforeGarbage.accepted, "垃圾包不建链、不计入 accepted")
-    check(afterGarbage.datagramsSeen == beforeGarbage.datagramsSeen + (afterGarbage.accepted - beforeGarbage.accepted)
-            + (afterGarbage.undecodable - beforeGarbage.undecodable)
-            + (afterGarbage.rejectedBySource - beforeGarbage.rejectedBySource),
+    check(afterGarbage.accepted == garbageStable.accepted, "垃圾包不建链、不计入 accepted")
+    check(afterGarbage.datagramsSeen == garbageStable.datagramsSeen + (afterGarbage.accepted - garbageStable.accepted)
+            + (afterGarbage.undecodable - garbageStable.undecodable)
+            + (afterGarbage.rejectedBySource - garbageStable.rejectedBySource),
           "datagramsSeen = 接受 + 拒绝 + 解码失败 的增量账")
-    check(udpProbeWait(4.0) { events.log.contains { $0.contains("无法解码应答") } },
+    check(events.log.contains { $0.contains("无法解码应答") },
           "解码失败仍走既有的「无法解码应答」留痕")
+    check(udpProbeWait(5.0) {
+        events.log.contains { $0.contains("UDP 接收诊断") && (udpProbeUndecodableCount(in: $0) ?? 0) > 0 }
+    }, "静默诊断行写出解码失败条数（区分「收到但解不出」）")
 
     // d. 恢复合法应答：重新建链，补一行「接收恢复」
     responder.setMode(.valid)
     let statesBeforeRecovery = events.stateCount
-    check(udpProbeWait(4.0) { client.udpReceiveDiagnosticsNowForTest.accepted > beforeGarbage.accepted },
+    check(udpProbeWait(4.0) { client.udpReceiveDiagnosticsNowForTest.accepted > garbageStable.accepted },
           "恢复合法应答后重新接受")
     check(udpProbeWait(4.0) { events.connected(to: "127.0.0.1", since: statesBeforeRecovery) },
           "恢复合法应答后重新建链")
