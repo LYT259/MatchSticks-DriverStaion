@@ -675,4 +675,16 @@ func runAllRoomStatusContractTests() {
     runTest("roomStatusContractUnknownStaleAndEmergency", roomStatusContractUnknownStaleAndEmergencyTests)
     runTest("roomStatusContractLiveLoopbackAndCABI", roomStatusContractLiveLoopbackAndCABITests)
     runTest("roomStatusContractSafetyGuards", roomStatusContractSafetyGuardsTests)
+    // ADR-0031 P5：生产 P2 汇聚器真实状态 → P5 只读投影（RoomV2ProjectionTests.swift）
+    runTest("roomStatusContractP2ProjectionTopology", roomStatusContractP2ProjectionTopologyTests)
+    runTest("roomStatusContractP2ProjectionStationsReady", roomStatusContractP2ProjectionStationsReadyTests)
+    runTest("roomStatusContractP2ProjectionLinks", roomStatusContractP2ProjectionLinksTests)
+    runTest("roomStatusContractP2ProjectionConflict", roomStatusContractP2ProjectionConflictTests)
+    runTest("roomStatusContractP2ProjectionHostLoss", roomStatusContractP2ProjectionHostLossTests)
+    runTest("roomStatusContractP2ProjectionRobot", roomStatusContractP2ProjectionRobotTests)
+    runTest("roomStatusContractP2ProjectionEmergency", roomStatusContractP2ProjectionEmergencyTests)
+    runTest("roomStatusContractP2ProjectionBoundary", roomStatusContractP2ProjectionBoundaryTests)
+    runTest("roomStatusContractP2ProjectionReadOnly", roomStatusContractP2ProjectionReadOnlyTests)
+    runTest("roomStatusContractP2ProjectionGuard", roomStatusContractP2ProjectionGuardTests)
+    runTest("roomStatusContractV1CompatGuard", roomStatusContractV1CompatGuardTests)
 }

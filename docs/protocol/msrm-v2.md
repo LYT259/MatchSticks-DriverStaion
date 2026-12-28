@@ -1,6 +1,6 @@
 # MSRM v2 多路房间协议（P1）
 
-本文是 ADR-0031 的 P1 工程契约。当前交付范围只有 `DSCore` 中的类型、严格编解码、身份生命周期、心跳证明和能力协商。P2 汇聚器、P3 传输适配和 P4 本机安全适配仍分阶段实施；P5 只读状态契约已由 PR #553 独立交付，等待 P2 提供权威输入。
+本文是 ADR-0031 的 P1 工程契约。当前交付范围只有 `DSCore` 中的类型、严格编解码、身份生命周期、心跳证明和能力协商。P2 汇聚器已由 PR #577 交付，P3 传输适配和 P4 本机安全适配仍分阶段实施；P5 只读状态契约由 PR #553 交付，P2 权威输入到 P5 视图的只读投影见 [msrm-v2-p5-projection.md](msrm-v2-p5-projection.md)，尚未接入 `MatchRoomBridge` 运行态。
 
 ## 1. 外框与版本
 
@@ -162,4 +162,4 @@ MATCHSTICKS_DRIVER_STAION_TEST_ONLY=matchRoomMultilinkV2 \
 swift run DSCoreTests
 ```
 
-P2/P3 尚未由这些测试实现或验证；v2 权威输入尚未接入 PR #553 的 P5 视图。真实三路、六机、实体蓝牙和机器人行为也不由纯编解码测试证明。
+P2/P3 尚未由这些测试实现或验证；v2 权威输入到 PR #553 P5 视图的只读投影见 [msrm-v2-p5-projection.md](msrm-v2-p5-projection.md)（尚未接入 `MatchRoomBridge` 运行态）。真实三路、六机、实体蓝牙和机器人行为也不由纯编解码测试证明。
