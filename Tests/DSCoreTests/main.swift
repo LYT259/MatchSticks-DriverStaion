@@ -566,6 +566,7 @@ runTest("matchRoomMultilinkV2Negotiation", matchRoomMultilinkV2NegotiationTests)
 runTest("matchRoomMultilinkV2MalformedInput", matchRoomMultilinkV2MalformedInputTests)
 runTest("matchRoomMultilinkV2ReviewRegression", matchRoomMultilinkV2ReviewRegressionTests)
 runMultilinkP1ProductionRegressionTests()
+runMultilinkP4ProductionRegressionTests()
 // 联机练习房间全场急停、本机安全状态机与 P4 安全适配层（ADR-0031 Stage P4；可控时钟、独立模拟器与回环验证，未接生产控制路径）
 runTest("matchRoomSafetyIncidentPure", matchRoomSafetyIncidentPureTests)
 runTest("matchRoomSafetyLocalPriorityOrdering", matchRoomSafetyLocalPriorityOrderingTests)

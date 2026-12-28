@@ -68,6 +68,8 @@ enum IndScenarioCatalog {
         switch catalogID {
         case fullMatrixCatalogID: return IndMatrixCatalog.fullSpecs()
         case cohortCatalogID: return IndMatrixCatalog.cohortSpecs()
+        case IndP4ProductionCatalog.syncCatalogID: return IndP4ProductionCatalog.specs()
+        case IndP4ProductionCatalog.asyncCatalogID: return IndP4ProductionCatalog.specs()
         default: return nil
         }
     }
