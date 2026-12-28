@@ -77,7 +77,7 @@ P2 汇聚器把 `safetyState` 作为 `.accepted` 透传而不保存，报告由�
 | 远端 `deviceID`、`os` | P3 握手层 / 宿主 | 现有 v2 报文不带；需要扩展协议或另行同步 |
 | `wallClockMs` | 宿主 | 汇聚器只有单调时钟；缺了就全部 `null`，不要拿单调时钟顶替 |
 | `localObservation` | `CoreBridge.roomLocalObservationLocked()` | 已有 |
-| `localEmergency` | P4 `MatchRoomSafetyAdapter.localV2EmergencyInput()` | 提供 `originMemberID` / `incidentSequence`；注意 #583，该接口的 `updatedAtMs` 目前是开机单调毫秒，投影不读这个字段 |
+| `localEmergency` | P4 `MatchRoomSafetyAdapter.localV2EmergencyInput()` | 提供 `originMemberID` / `incidentSequence`。注意 #583：该接口的 `updatedAtMs` 目前是开机单调毫秒，而投影会把它原样带进视图；接入时先把这个字段置 `nil`，或等 #583 修复后再直接传入 |
 | `peerReports` | 桥接层 | 从 `.accepted(.safetyState)` 收集；事件键从 `.emergency(Incident)` 取 |
 | `now` | 汇聚器的注入时钟 | 生产由 P3 提供 |
 
@@ -101,6 +101,7 @@ P2 汇聚器把 `safetyState` 作为 `.accepted` 透传而不保存，报告由�
 - 成员端看不到其他成员的在线性，这是星形拓扑的事实，不是缺漏。
 - 终结后的房间：`confirmedState` 是终止前最后采纳的状态，远端全部 `unknown`，路径随 P2 排空转入 `down`。桥接层应按 P2 约定退役房间对象。
 - `buildFromV2` 对房主端不设 `stale`。房间终结由 `diagnostics.roomTerminated` 表达。
+- 投影不校验调用方给的 `updatedAtMs`（`localEmergency` 与远端报告里的同名字段）是不是 Unix 毫秒，会原样带进视图。#583 修复前接入 P4 输入须先把它置 `nil`（见第 6 节）。
 
 ## 9. 测试
 
