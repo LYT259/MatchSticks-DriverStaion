@@ -7,15 +7,33 @@
 // - Simulation scenarios in this module are strictly isolated for explicit preview mode and tests.
 
 import type { CoreStatus } from "./core";
-import type { RoomMember, RoomStatus } from "./room";
+import {
+  parseRoomStateView,
+  type RoomEvidenceSource,
+  type RoomMember,
+  type RoomPresenceState,
+  type RoomProtocolVersion,
+  type RoomStateView,
+  type RoomStatus,
+  type RoomViewEmergencyState,
+  type RoomViewOS,
+} from "./room";
 
 export type ComputerPlatform =
   | "macOS"
   | "windows10"
   | "windows11"
+  | "windowsOther"
   | "ubuntu"
   | "linuxOther"
   | "unknown";
+
+export type EmergencyDisplayKind =
+  | "localLatched"
+  | "remoteLatched"
+  | "staleExpired"
+  | "unknown"
+  | "notLatched";
 
 export type RobotConnectionState =
   | "disconnected"
@@ -40,28 +58,51 @@ export interface TopologyPeerLink {
   fromId: number;
   toId: number;
   transports: PeerTransport[];
+  stale?: boolean;
 }
 
 export interface TopologyComputerNode {
   id: number;
+  deviceID: string | null;
   name: string;
   isHost: boolean;
   isLocal: boolean;
   isSimulated: boolean;
   platform: ComputerPlatform;
+  osFamily: string;
+  osVersion: string | null;
+  osDistribution: string | null;
   /** `null` = unassigned (sits on the dashed unassigned circle). `0..5` = Red 1..3 / Blue 1..3. */
   station: number | null;
   isReady: boolean;
   roomConnected: boolean;
+  presenceState: RoomPresenceState;
+  presenceEvidence: RoomEvidenceSource;
+  presenceStale: boolean;
   robotState: RobotConnectionState;
   robotMedium: RobotLinkMedium;
+  robotEvidence: RoomEvidenceSource;
+  robotStale: boolean;
   /** Optional short robot tag (e.g. "1234" or "Robot"). */
   robotLabel?: string;
+  emergencyState: RoomViewEmergencyState;
+  emergencyEvidence: RoomEvidenceSource;
+  emergencyStale: boolean;
+  emergencyOriginMemberId: number | null;
+  emergencyIncidentSequence: string | null;
+  emergencyLastKnownState: "latched" | "notLatched" | null;
+  updatedAtMs: string | null;
 }
 
 export interface RoomTopologyModel {
   isSimulatedPreview: boolean;
+  protocolVersion: RoomProtocolVersion;
+  roomID: string | null;
   roomCode: string;
+  revision: string;
+  dataSource: "v1Bridge" | "v2Authority" | "simulatedPreview" | "unavailable";
+  updatedAtMs: string | null;
+  isStale: boolean;
   stageKind: "lobby" | "armed" | "running" | "finished" | "hostLost" | "rejoining";
   localMemberId: number | null;
   viewerIsHost: boolean;
@@ -72,29 +113,60 @@ export interface RoomTopologyModel {
   peerLinks: TopologyPeerLink[];
 }
 
-/** Optional future-protocol extension fields that a RoomMember may carry once v2 protocol lands. */
-export interface RoomMemberTopologyExtensions {
-  station: number | null;
-  platform?: ComputerPlatform;
-  robotConnection?: {
-    state: RobotConnectionState;
-    medium: RobotLinkMedium;
-    label?: string;
-  };
+/**
+ * Classifies OS strictly from structured `RoomViewOS` (ADR-0031):
+ * - NEVER guesses OS from device names or navigator userAgent.
+ * - Windows 11 requires build >= 22000; Windows 10 requires 10240..21999; otherwise "windowsOther".
+ * - Ubuntu requires explicit `distribution === "ubuntu"`; otherwise "linuxOther".
+ */
+export function classifyPlatformFromOS(os: RoomViewOS | null | undefined): ComputerPlatform {
+  if (!os || typeof os.family !== "string") return "unknown";
+  const family = os.family.trim().toLowerCase();
+  if (family === "macos" || family === "darwin") return "macOS";
+  if (family === "windows") {
+    const build = parseWindowsBuildNumber(os.version);
+    if (build !== null) {
+      if (build >= 22000) return "windows11";
+      if (build >= 10240) return "windows10";
+    }
+    return "windowsOther";
+  }
+  if (family === "linux") {
+    if (typeof os.distribution === "string" && os.distribution.trim().toLowerCase() === "ubuntu") {
+      return "ubuntu";
+    }
+    return "linuxOther";
+  }
+  return "unknown";
 }
 
-/** Optional future-protocol extension fields that a RoomSnapshot may carry once multi-link protocol lands. */
-export interface RoomSnapshotTopologyExtensions {
-  peerLinks?: TopologyPeerLink[];
+function parseWindowsBuildNumber(version: string | null | undefined): number | null {
+  if (typeof version !== "string" || version.trim().length === 0) return null;
+  const parts = version.trim().split(".");
+  if (parts.length < 3) return null;
+  const major = Number(parts[0]);
+  const build = Number(parts[2]);
+  if (!Number.isInteger(major) || !Number.isInteger(build) || major < 10 || build <= 0) return null;
+  return build;
 }
 
-function detectLocalPlatform(): ComputerPlatform {
-  if (typeof navigator === "undefined") return "unknown";
-  const ua = `${navigator.userAgent ?? ""} ${navigator.platform ?? ""}`.toLowerCase();
-  if (ua.includes("mac")) return "macOS";
-  if (ua.includes("ubuntu")) return "ubuntu";
-  if (ua.includes("linux")) return "linuxOther";
-  if (ua.includes("windows")) return "windows11";
+/** Classifies a member's E-Stop state into the 4 ADR-0031 safety categories (plus non-latched). */
+export function classifyEmergencyDisplay(member: Pick<
+  TopologyComputerNode,
+  "emergencyState" | "emergencyEvidence" | "emergencyStale"
+>): EmergencyDisplayKind {
+  if (member.emergencyState === "latched" && member.emergencyEvidence === "localDirect") {
+    return "localLatched";
+  }
+  if (member.emergencyStale || member.emergencyEvidence === "staleReport") {
+    return "staleExpired";
+  }
+  if (member.emergencyState === "latched" && member.emergencyEvidence === "hostReport") {
+    return "remoteLatched";
+  }
+  if (member.emergencyState === "notLatched") {
+    return "notLatched";
+  }
   return "unknown";
 }
 
@@ -105,9 +177,9 @@ function deriveLocalRobotState(status: CoreStatus, room: RoomStatus): RobotConne
   return "disconnected";
 }
 
-function deriveLocalRobotMedium(robotState: RobotConnectionState): RobotLinkMedium {
-  // CoreStatus does not distinguish Ethernet vs Wi-Fi on the robot UDP socket yet; stay honest.
+function deriveLocalRobotMedium(robotState: RobotConnectionState, reportedKind?: "ethernet" | "wifi" | "unknown"): RobotLinkMedium {
   if (robotState === "disconnected") return "none";
+  if (reportedKind === "ethernet" || reportedKind === "wifi") return reportedKind;
   return "unknown";
 }
 
@@ -123,102 +195,285 @@ function isLocalRoomMember(member: RoomMember, room: RoomStatus): boolean {
   return room.memberID !== undefined && member.id === room.memberID;
 }
 
+function mapViewLinkState(state: "available" | "connecting" | "down" | "protocolConflict"): PeerTransportStatus {
+  if (state === "available") return "connected";
+  if (state === "connecting") return "degraded";
+  return "interrupted";
+}
+
+const TRANSPORT_ORDER: PeerTransportKind[] = ["ethernet", "wifi", "bluetooth", "lan"];
+
+/** Deduplicates directed `member.roomLinks` into undirected peer edges without inventing any missing links. */
+function buildPeerLinksFromView(view: RoomStateView): TopologyPeerLink[] {
+  const validIds = new Set(view.members.map((m) => m.memberID));
+  const edgeMap = new Map<string, { fromId: number; toId: number; transports: Map<PeerTransportKind, PeerTransportStatus>; stale: boolean }>();
+
+  const statusRank = (s: PeerTransportStatus): number => (s === "connected" ? 3 : s === "degraded" ? 2 : 1);
+
+  for (const member of view.members) {
+    for (const link of member.roomLinks) {
+      if (link.peerMemberID === member.memberID || !validIds.has(link.peerMemberID)) continue;
+      const fromId = Math.min(member.memberID, link.peerMemberID);
+      const toId = Math.max(member.memberID, link.peerMemberID);
+      const id = `${fromId}-${toId}`;
+      let edge = edgeMap.get(id);
+      if (!edge) {
+        edge = { fromId, toId, transports: new Map(), stale: false };
+        edgeMap.set(id, edge);
+      }
+      if (link.stale) edge.stale = true;
+      const mapped = mapViewLinkState(link.state);
+      const existing = edge.transports.get(link.kind);
+      // Prefer the stricter/more conservative status when endpoints disagree (e.g. local sees down/connecting while stale remote said available).
+      if (!existing || statusRank(mapped) < statusRank(existing)) {
+        edge.transports.set(link.kind, mapped);
+      }
+    }
+  }
+
+  return Array.from(edgeMap.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([id, edge]) => ({
+      id,
+      fromId: edge.fromId,
+      toId: edge.toId,
+      transports: Array.from(edge.transports.entries())
+        .sort(([a], [b]) => TRANSPORT_ORDER.indexOf(a) - TRANSPORT_ORDER.indexOf(b))
+        .map(([kind, status]) => ({ kind, status })),
+      stale: edge.stale,
+    }));
+}
+
 /**
- * Builds a live topology presentation model strictly from authoritative `RoomStatus` + local `CoreStatus`.
- * Never fabricates remote OS types, remote robot links, or multi-transport (Ethernet/Wi-Fi/Bluetooth) links.
+ * Builds a live topology presentation model strictly from ADR-0031 P5 `RoomStatus.view`
+ * (with honest fallback to legacy v1 `RoomStatus.snapshot`) plus local `CoreStatus`.
+ * Never fabricates remote OS types, remote robot links, multi-link paths, or unconfirmed E-Stop states.
  */
 export function buildLiveRoomTopology(room: RoomStatus, status: CoreStatus): RoomTopologyModel | null {
   const snapshot = room.snapshot;
-  if (!snapshot) return null;
+  const parsedView = parseRoomStateView(room.view);
+  const hasActiveView = Boolean(parsedView && parsedView.protocol !== "none" && parsedView.members.length > 0);
+  if (!snapshot && !hasActiveView) return null;
 
   const inActiveStage = room.stage === "hosting" || room.stage === "inRoom";
   const localConfirmedReady = Boolean(room.local?.isReady) && room.ready.consent && inActiveStage;
-  const localMemberId = room.role === "host" ? 1 : (room.memberID ?? null);
   const viewerIsHost = room.role === "host";
-  const inLobby = snapshot.state.kind === "lobby";
+  const inLobby = (snapshot?.state.kind ?? "lobby") === "lobby";
+  const stageStale = room.stage === "hostLost" || room.stage === "rejoining";
 
-  const localPlatform = detectLocalPlatform();
   const localRobotState = deriveLocalRobotState(status, room);
-  const localRobotMedium = deriveLocalRobotMedium(localRobotState);
   const localRobotLabel = status.team > 0 ? `${status.team}` : undefined;
-
-  const members: TopologyComputerNode[] = snapshot.members.map((rawMember) => {
-    const ext = rawMember as RoomMember & Partial<RoomMemberTopologyExtensions>;
-    const isLocal = isLocalRoomMember(rawMember, room);
-    const station = normalizeStation(ext.station);
-    const isReady = isLocal ? localConfirmedReady : rawMember.isReady;
-
-    // Room online status is NEVER conflated with robot connection state.
-    const robotState: RobotConnectionState = ext.robotConnection
-      ? ext.robotConnection.state
-      : isLocal
-        ? localRobotState
-        : "unknown";
-    const robotMedium: RobotLinkMedium = ext.robotConnection
-      ? ext.robotConnection.medium
-      : isLocal
-        ? localRobotMedium
-        : "unknown";
-    const robotLabel = ext.robotConnection?.label ?? (isLocal ? localRobotLabel : undefined);
-
-    return {
-      id: rawMember.id,
-      name: rawMember.name,
-      isHost: rawMember.isHost || rawMember.id === 1,
-      isLocal,
-      isSimulated: false,
-      platform: ext.platform ?? (isLocal ? localPlatform : "unknown"),
-      station,
-      isReady,
-      roomConnected: rawMember.isConnected && !(isLocal && (room.stage === "hostLost" || room.stage === "rejoining")),
-      robotState,
-      robotMedium,
-      robotLabel,
-    };
-  });
-
-  // Peer links: use future protocol v2 peerLinks if present; otherwise derive honest v1 host-star LAN links.
-  const snapExt = snapshot as typeof snapshot & Partial<RoomSnapshotTopologyExtensions>;
-  let peerLinks: TopologyPeerLink[];
-  if (Array.isArray(snapExt.peerLinks)) {
-    peerLinks = snapExt.peerLinks;
-  } else {
-    const host = members.find((m) => m.isHost);
-    peerLinks = host
-      ? members
-        .filter((m) => m.id !== host.id)
-        .map((member) => {
-          let linkStatus: PeerTransportStatus = member.roomConnected ? "connected" : "interrupted";
-          if (member.isLocal && room.stage === "rejoining") linkStatus = "degraded";
-          if (member.isLocal && room.stage === "hostLost") linkStatus = "interrupted";
-          if (member.isLocal && (room.link === "connecting" || room.link === "waiting")) {
-            linkStatus = room.stage === "hostLost" ? "interrupted" : "degraded";
-          }
-          return {
-            id: `${host.id}-${member.id}`,
-            fromId: host.id,
-            toId: member.id,
-            transports: [{ kind: "lan", status: linkStatus }],
-          };
-        })
-      : [];
-  }
 
   const stageKind: RoomTopologyModel["stageKind"] =
     room.stage === "hostLost"
       ? "hostLost"
       : room.stage === "rejoining"
         ? "rejoining"
-        : snapshot.state.kind;
+        : (snapshot?.state.kind ?? "lobby");
+
+  if (hasActiveView && parsedView) {
+    const isStale = parsedView.stale || (!viewerIsHost && stageStale);
+    const localMemberId = parsedView.localMemberID ?? (viewerIsHost ? 1 : (room.memberID ?? null));
+    const isV2 = parsedView.protocol === "msrm-v2";
+
+    const members: TopologyComputerNode[] = parsedView.members.map((vm) => {
+      const isLocal = localMemberId !== null && vm.memberID === localMemberId;
+      const isReady = isLocal ? (inActiveStage ? (vm.ready && room.ready.consent) : false) : vm.ready;
+      const remoteStale = !isLocal && (isStale || vm.presence.stale);
+
+      const presenceState: RoomPresenceState = isLocal
+        ? "online"
+        : remoteStale
+          ? "unknown"
+          : vm.presence.state;
+      const presenceEvidence: RoomEvidenceSource = isLocal
+        ? "localDirect"
+        : remoteStale
+          ? "staleReport"
+          : vm.presence.evidence;
+
+      let robotState: RobotConnectionState;
+      let robotMedium: RobotLinkMedium;
+      let robotEvidence: RoomEvidenceSource;
+      let robotStale: boolean;
+      if (isLocal) {
+        robotState = vm.robot.connection === "connected" ? "connected" : localRobotState;
+        robotMedium = deriveLocalRobotMedium(robotState, vm.robot.linkKind);
+        robotEvidence = "localDirect";
+        robotStale = false;
+      } else if (isStale || vm.robot.stale) {
+        robotState = "unknown";
+        robotMedium = "unknown";
+        robotEvidence = "staleReport";
+        robotStale = true;
+      } else {
+        robotState = vm.robot.connection;
+        robotMedium = vm.robot.connection === "disconnected" ? "none" : vm.robot.linkKind;
+        robotEvidence = vm.robot.evidence;
+        robotStale = false;
+      }
+
+      const emergencyStale = !isLocal && (isStale || vm.emergency.stale);
+      const emergencyState: RoomViewEmergencyState = isLocal
+        ? (status.estopLatched || vm.emergency.state === "latched" ? "latched" : "notLatched")
+        : emergencyStale
+          ? "unknown"
+          : vm.emergency.state;
+      const emergencyEvidence: RoomEvidenceSource = isLocal
+        ? "localDirect"
+        : emergencyStale
+          ? "staleReport"
+          : vm.emergency.evidence;
+
+      return {
+        id: vm.memberID,
+        deviceID: vm.device.deviceID,
+        name: vm.device.displayName,
+        isHost: vm.isHost,
+        isLocal,
+        isSimulated: false,
+        platform: classifyPlatformFromOS(vm.device.os),
+        osFamily: vm.device.os.family,
+        osVersion: vm.device.os.version,
+        osDistribution: vm.device.os.distribution,
+        station: normalizeStation(vm.station),
+        isReady,
+        roomConnected: presenceState === "online",
+        presenceState,
+        presenceEvidence,
+        presenceStale: !isLocal && (remoteStale || vm.presence.stale),
+        robotState,
+        robotMedium,
+        robotEvidence,
+        robotStale,
+        robotLabel: isLocal ? localRobotLabel : undefined,
+        emergencyState,
+        emergencyEvidence,
+        emergencyStale,
+        emergencyOriginMemberId: vm.emergency.originMemberID,
+        emergencyIncidentSequence: vm.emergency.incidentSequence,
+        emergencyLastKnownState: vm.emergency.lastKnownState,
+        updatedAtMs: vm.presence.updatedAtMs ?? parsedView.updatedAtMs,
+      };
+    });
+
+    const peerLinks = buildPeerLinksFromView(parsedView);
+    const dataSource: RoomTopologyModel["dataSource"] =
+      parsedView.source === "v2Authority"
+        ? "v2Authority"
+        : parsedView.source === "v1Bridge"
+          ? "v1Bridge"
+          : "unavailable";
+
+    return {
+      isSimulatedPreview: false,
+      protocolVersion: parsedView.protocol,
+      roomID: parsedView.roomID,
+      roomCode: parsedView.roomCode || snapshot?.roomCode || room.roomCode || "------",
+      revision: parsedView.revision,
+      dataSource,
+      updatedAtMs: parsedView.updatedAtMs,
+      isStale,
+      stageKind,
+      localMemberId,
+      viewerIsHost,
+      canAssignStations: viewerIsHost && inActiveStage && inLobby,
+      canUnassignStations: isV2 && viewerIsHost && inActiveStage && inLobby,
+      canKickMembers: viewerIsHost && inActiveStage,
+      members,
+      peerLinks,
+    };
+  }
+
+  // Legacy fallback: ADR-0024 v1 RoomStatus without `room.view`.
+  if (!snapshot) return null;
+  const localMemberId = viewerIsHost ? 1 : (room.memberID ?? null);
+  const isStale = !viewerIsHost && stageStale;
+  const localRobotMedium = deriveLocalRobotMedium(localRobotState);
+
+  const members: TopologyComputerNode[] = snapshot.members.map((rawMember) => {
+    const isLocal = isLocalRoomMember(rawMember, room);
+    const station = normalizeStation(rawMember.station);
+    const isReady = isLocal ? localConfirmedReady : rawMember.isReady;
+    const presenceState: RoomPresenceState = isLocal
+      ? "online"
+      : isStale
+        ? "unknown"
+        : rawMember.isConnected
+          ? "online"
+          : "offline";
+    const presenceEvidence: RoomEvidenceSource = isLocal
+      ? "localDirect"
+      : isStale
+        ? "staleReport"
+        : "hostReport";
+
+    return {
+      id: rawMember.id,
+      deviceID: null,
+      name: rawMember.name,
+      isHost: rawMember.isHost || rawMember.id === 1,
+      isLocal,
+      isSimulated: false,
+      platform: "unknown",
+      osFamily: "unknown",
+      osVersion: null,
+      osDistribution: null,
+      station,
+      isReady,
+      roomConnected: presenceState === "online",
+      presenceState,
+      presenceEvidence,
+      presenceStale: !isLocal && isStale,
+      robotState: isLocal ? localRobotState : "unknown",
+      robotMedium: isLocal ? localRobotMedium : "unknown",
+      robotEvidence: isLocal ? "localDirect" : isStale ? "staleReport" : "unavailable",
+      robotStale: !isLocal && isStale,
+      robotLabel: isLocal ? localRobotLabel : undefined,
+      emergencyState: isLocal ? (status.estopLatched ? "latched" : "notLatched") : "unknown",
+      emergencyEvidence: isLocal ? "localDirect" : isStale ? "staleReport" : "unavailable",
+      emergencyStale: !isLocal && isStale,
+      emergencyOriginMemberId: isLocal && status.estopLatched ? localMemberId : null,
+      emergencyIncidentSequence: null,
+      emergencyLastKnownState: isLocal ? (status.estopLatched ? "latched" : "notLatched") : null,
+      updatedAtMs: null,
+    };
+  });
+
+  const host = members.find((m) => m.isHost);
+  const peerLinks: TopologyPeerLink[] = host
+    ? members
+      .filter((m) => m.id !== host.id)
+      .map((member) => {
+        let linkStatus: PeerTransportStatus = member.presenceState === "online" ? "connected" : "interrupted";
+        if (member.isLocal && room.stage === "rejoining") linkStatus = "degraded";
+        if (member.isLocal && room.stage === "hostLost") linkStatus = "interrupted";
+        if (member.isLocal && (room.link === "connecting" || room.link === "waiting")) {
+          linkStatus = room.stage === "hostLost" ? "interrupted" : "degraded";
+        }
+        return {
+          id: `${host.id}-${member.id}`,
+          fromId: host.id,
+          toId: member.id,
+          transports: [{ kind: "lan", status: linkStatus }],
+          stale: isStale,
+        };
+      })
+    : [];
 
   return {
     isSimulatedPreview: false,
+    protocolVersion: "msrm-v1",
+    roomID: null,
     roomCode: snapshot.roomCode || room.roomCode || "------",
+    revision: "0",
+    dataSource: "v1Bridge",
+    updatedAtMs: null,
+    isStale,
     stageKind,
     localMemberId,
     viewerIsHost,
     canAssignStations: viewerIsHost && inActiveStage && inLobby,
-    // Protocol v1 does not yet accept null station over room_assign_station; keep false in live v1.
     canUnassignStations: false,
     canKickMembers: viewerIsHost && inActiveStage,
     members,
@@ -938,6 +1193,7 @@ export type TopologyPreviewScenarioId =
   | "sixPartiallyAssigned"
   | "sixFullyAssigned"
   | "linkDropAndRobotFaults"
+  | "v2EmergencyAndStale"
   | "memberPerspective";
 
 export interface TopologyPreviewScenarioMeta {
@@ -968,6 +1224,11 @@ export const TOPOLOGY_PREVIEW_SCENARIOS: TopologyPreviewScenarioMeta[] = [
     description: "演示以太网拔线后 Wi-Fi/蓝牙续传、整链中断，以及未连接/连接中/已连接/中断/未知五类机器人状态。",
   },
   {
+    id: "v2EmergencyAndStale",
+    label: "急停锁存与过期未知",
+    description: "演示本机急停锁存、已收到远端锁存报告、最后已知状态过期与对端状态未知（不显示未经确认的全场已停止）。",
+  },
+  {
     id: "oneHostUnassigned",
     label: "单机建房（未分配）",
     description: "房主刚创建房间时仅本机在圆圈上，不默认占红 1，机器人未连接。",
@@ -983,87 +1244,183 @@ function makeBaseSixMembers(): TopologyComputerNode[] {
   return [
     {
       id: 1,
+      deviceID: "7f0a9e4c-0f5f-4b1e-a1e0-1f7c4a7a0f31",
       name: "MacBook Pro",
       isHost: true,
       isLocal: true,
       isSimulated: true,
       platform: "macOS",
+      osFamily: "macOS",
+      osVersion: "26.2",
+      osDistribution: null,
       station: null,
-      isReady: true,
+      isReady: false,
       roomConnected: true,
+      presenceState: "online",
+      presenceEvidence: "localDirect",
+      presenceStale: false,
       robotState: "connected",
       robotMedium: "ethernet",
+      robotEvidence: "localDirect",
+      robotStale: false,
       robotLabel: "1234",
+      emergencyState: "notLatched",
+      emergencyEvidence: "localDirect",
+      emergencyStale: false,
+      emergencyOriginMemberId: null,
+      emergencyIncidentSequence: null,
+      emergencyLastKnownState: "notLatched",
+      updatedAtMs: "1766900000100",
     },
     {
       id: 2,
+      deviceID: "a1b2c3d4-1111-4222-8333-444455556666",
       name: "Pit-Win11",
       isHost: false,
       isLocal: false,
       isSimulated: true,
       platform: "windows11",
+      osFamily: "windows",
+      osVersion: "10.0.22631",
+      osDistribution: null,
       station: null,
-      isReady: true,
+      isReady: false,
       roomConnected: true,
+      presenceState: "online",
+      presenceEvidence: "freshHeartbeat",
+      presenceStale: false,
       robotState: "connected",
       robotMedium: "wifi",
+      robotEvidence: "hostReport",
+      robotStale: false,
       robotLabel: "254",
+      emergencyState: "notLatched",
+      emergencyEvidence: "hostReport",
+      emergencyStale: false,
+      emergencyOriginMemberId: null,
+      emergencyIncidentSequence: null,
+      emergencyLastKnownState: "notLatched",
+      updatedAtMs: "1766900000100",
     },
     {
       id: 3,
+      deviceID: "b2c3d4e5-2222-4333-8444-555566667777",
       name: "Driver-Win10",
       isHost: false,
       isLocal: false,
       isSimulated: true,
       platform: "windows10",
+      osFamily: "windows",
+      osVersion: "10.0.19045",
+      osDistribution: null,
       station: null,
       isReady: false,
       roomConnected: true,
+      presenceState: "online",
+      presenceEvidence: "freshHeartbeat",
+      presenceStale: false,
       robotState: "connecting",
       robotMedium: "wifi",
+      robotEvidence: "hostReport",
+      robotStale: false,
       robotLabel: "1678",
+      emergencyState: "notLatched",
+      emergencyEvidence: "hostReport",
+      emergencyStale: false,
+      emergencyOriginMemberId: null,
+      emergencyIncidentSequence: null,
+      emergencyLastKnownState: "notLatched",
+      updatedAtMs: "1766900000100",
     },
     {
       id: 4,
+      deviceID: "c3d4e5f6-3333-4444-8555-666677778888",
       name: "Field-Ubuntu",
       isHost: false,
       isLocal: false,
       isSimulated: true,
       platform: "ubuntu",
+      osFamily: "linux",
+      osVersion: "24.04",
+      osDistribution: "ubuntu",
       station: null,
-      isReady: true,
+      isReady: false,
       roomConnected: true,
+      presenceState: "online",
+      presenceEvidence: "freshHeartbeat",
+      presenceStale: false,
       robotState: "disconnected",
       robotMedium: "none",
+      robotEvidence: "hostReport",
+      robotStale: false,
       robotLabel: "971",
+      emergencyState: "notLatched",
+      emergencyEvidence: "hostReport",
+      emergencyStale: false,
+      emergencyOriginMemberId: null,
+      emergencyIncidentSequence: null,
+      emergencyLastKnownState: "notLatched",
+      updatedAtMs: "1766900000100",
     },
     {
       id: 5,
+      deviceID: "d4e5f607-4444-4555-8666-777788889999",
       name: "Mac-Air-DS",
       isHost: false,
       isLocal: false,
       isSimulated: true,
       platform: "macOS",
+      osFamily: "macOS",
+      osVersion: "15.4",
+      osDistribution: null,
       station: null,
       isReady: false,
       roomConnected: true,
+      presenceState: "online",
+      presenceEvidence: "freshHeartbeat",
+      presenceStale: false,
       robotState: "interrupted",
       robotMedium: "ethernet",
+      robotEvidence: "hostReport",
+      robotStale: false,
       robotLabel: "1323",
+      emergencyState: "notLatched",
+      emergencyEvidence: "hostReport",
+      emergencyStale: false,
+      emergencyOriginMemberId: null,
+      emergencyIncidentSequence: null,
+      emergencyLastKnownState: "notLatched",
+      updatedAtMs: "1766900000100",
     },
     {
       id: 6,
+      deviceID: null,
       name: "Spare-Linux",
       isHost: false,
       isLocal: false,
       isSimulated: true,
-      platform: "ubuntu",
+      platform: "linuxOther",
+      osFamily: "linux",
+      osVersion: null,
+      osDistribution: null,
       station: null,
       isReady: false,
       roomConnected: true,
+      presenceState: "online",
+      presenceEvidence: "freshHeartbeat",
+      presenceStale: false,
       robotState: "unknown",
       robotMedium: "unknown",
+      robotEvidence: "unavailable",
+      robotStale: false,
       robotLabel: "2910",
+      emergencyState: "unknown",
+      emergencyEvidence: "unavailable",
+      emergencyStale: false,
+      emergencyOriginMemberId: null,
+      emergencyIncidentSequence: null,
+      emergencyLastKnownState: null,
+      updatedAtMs: "1766900000100",
     },
   ];
 }
@@ -1120,12 +1477,21 @@ function makeBaseSixPeerLinks(): TopologyPeerLink[] {
 export function createTopologyPreviewScenario(scenario: TopologyPreviewScenarioId): RoomTopologyModel {
   const members = makeBaseSixMembers();
   const peerLinks = makeBaseSixPeerLinks();
+  const baseMeta = {
+    isSimulatedPreview: true,
+    protocolVersion: "msrm-v2" as const,
+    roomID: "81985529216486895",
+    roomCode: "004218",
+    revision: "42",
+    dataSource: "simulatedPreview" as const,
+    updatedAtMs: "1766900000100",
+    isStale: false,
+  };
 
   switch (scenario) {
     case "oneHostUnassigned":
       return {
-        isSimulatedPreview: true,
-        roomCode: "004218",
+        ...baseMeta,
         stageKind: "lobby",
         localMemberId: 1,
         viewerIsHost: true,
@@ -1146,8 +1512,7 @@ export function createTopologyPreviewScenario(scenario: TopologyPreviewScenarioI
 
     case "sixAllUnassigned":
       return {
-        isSimulatedPreview: true,
-        roomCode: "004218",
+        ...baseMeta,
         stageKind: "lobby",
         localMemberId: 1,
         viewerIsHost: true,
@@ -1160,13 +1525,14 @@ export function createTopologyPreviewScenario(scenario: TopologyPreviewScenarioI
 
     case "sixPartiallyAssigned": {
       members[0].station = 0; // Red 1
+      members[0].isReady = true;
       members[1].station = 3; // Blue 1
+      members[1].isReady = true;
       members[2].station = 1; // Red 2
       members[3].station = 4; // Blue 2
       // members[4] & members[5] remain unassigned on the dashed circle
       return {
-        isSimulatedPreview: true,
-        roomCode: "004218",
+        ...baseMeta,
         stageKind: "lobby",
         localMemberId: 1,
         viewerIsHost: true,
@@ -1180,14 +1546,16 @@ export function createTopologyPreviewScenario(scenario: TopologyPreviewScenarioI
 
     case "sixFullyAssigned": {
       members[0].station = 0; // Red 1
+      members[0].isReady = true;
       members[2].station = 1; // Red 2
       members[4].station = 2; // Red 3
       members[1].station = 3; // Blue 1
+      members[1].isReady = true;
       members[3].station = 4; // Blue 2
+      members[3].isReady = true;
       members[5].station = 5; // Blue 3
       return {
-        isSimulatedPreview: true,
-        roomCode: "004218",
+        ...baseMeta,
         stageKind: "lobby",
         localMemberId: 1,
         viewerIsHost: true,
@@ -1201,16 +1569,19 @@ export function createTopologyPreviewScenario(scenario: TopologyPreviewScenarioI
 
     case "linkDropAndRobotFaults": {
       members[0].station = 0; // Red 1, robot connected (eth)
+      members[0].isReady = true;
       members[1].station = 3; // Blue 1, robot connected (wifi)
+      members[1].isReady = true;
       members[2].station = 1; // Red 2, robot connecting (wifi)
       members[3].station = 4; // Blue 2, robot disconnected (none) while room online!
       members[4].station = 2; // Red 3, robot interrupted (eth)
       members[5].station = null; // Unassigned, robot unknown, room offline
       members[5].roomConnected = false;
+      members[5].presenceState = "offline";
+      members[5].presenceEvidence = "hostReport";
       members[5].isReady = false;
       return {
-        isSimulatedPreview: true,
-        roomCode: "004218",
+        ...baseMeta,
         stageKind: "lobby",
         localMemberId: 1,
         viewerIsHost: true,
@@ -1267,18 +1638,103 @@ export function createTopologyPreviewScenario(scenario: TopologyPreviewScenarioI
       };
     }
 
+    case "v2EmergencyAndStale": {
+      members[0].station = 0; // Local host latched
+      members[0].isReady = false;
+      members[0].emergencyState = "latched";
+      members[0].emergencyEvidence = "localDirect";
+      members[0].emergencyOriginMemberId = 1;
+      members[0].emergencyIncidentSequence = "1";
+      members[0].emergencyLastKnownState = "latched";
+
+      members[1].station = 3; // Remote latched report received
+      members[1].isReady = false;
+      members[1].emergencyState = "latched";
+      members[1].emergencyEvidence = "hostReport";
+      members[1].emergencyOriginMemberId = 1;
+      members[1].emergencyIncidentSequence = "1";
+      members[1].emergencyLastKnownState = "latched";
+
+      members[2].station = 1; // Last known latched, now stale/expired
+      members[2].isReady = false;
+      members[2].roomConnected = false;
+      members[2].presenceState = "unknown";
+      members[2].presenceEvidence = "staleReport";
+      members[2].presenceStale = true;
+      members[2].robotState = "unknown";
+      members[2].robotMedium = "unknown";
+      members[2].robotEvidence = "staleReport";
+      members[2].robotStale = true;
+      members[2].emergencyState = "unknown";
+      members[2].emergencyEvidence = "staleReport";
+      members[2].emergencyStale = true;
+      members[2].emergencyOriginMemberId = 1;
+      members[2].emergencyIncidentSequence = "1";
+      members[2].emergencyLastKnownState = "latched";
+
+      members[3].station = null; // Peer status unknown (no report received)
+      members[3].isReady = false;
+      members[3].emergencyState = "unknown";
+      members[3].emergencyEvidence = "unavailable";
+      members[3].emergencyLastKnownState = null;
+
+      return {
+        ...baseMeta,
+        stageKind: "lobby",
+        localMemberId: 1,
+        viewerIsHost: true,
+        canAssignStations: true,
+        canUnassignStations: true,
+        canKickMembers: true,
+        members: members.slice(0, 4),
+        peerLinks: [
+          {
+            id: "1-2",
+            fromId: 1,
+            toId: 2,
+            transports: [
+              { kind: "ethernet", status: "connected" },
+              { kind: "wifi", status: "connected" },
+            ],
+          },
+          {
+            id: "1-3",
+            fromId: 1,
+            toId: 3,
+            transports: [
+              { kind: "wifi", status: "interrupted" },
+              { kind: "bluetooth", status: "interrupted" },
+            ],
+            stale: true,
+          },
+          {
+            id: "1-4",
+            fromId: 1,
+            toId: 4,
+            transports: [{ kind: "bluetooth", status: "connected" }],
+          },
+        ],
+      };
+    }
+
     case "memberPerspective": {
       members[0].isLocal = false;
+      members[0].presenceEvidence = "freshHeartbeat";
+      members[0].robotEvidence = "hostReport";
+      members[0].emergencyEvidence = "hostReport";
       members[1].isLocal = true;
+      members[1].presenceEvidence = "localDirect";
+      members[1].robotEvidence = "localDirect";
+      members[1].emergencyEvidence = "localDirect";
       members[0].station = null; // Host unassigned
       members[1].station = 3; // Local member on Blue 1
+      members[1].isReady = true;
       members[2].station = 0; // Red 1
       members[3].station = null; // Unassigned
       members[4].station = 4; // Blue 2
       members[5].station = null; // Unassigned
       return {
-        isSimulatedPreview: true,
-        roomCode: "004218",
+        ...baseMeta,
         stageKind: "lobby",
         localMemberId: 2,
         viewerIsHost: false,
@@ -1308,7 +1764,12 @@ export function previewAssignStation(
   }
   return {
     ...model,
-    members: model.members.map((m) => (m.id === memberId ? { ...m, station } : m)),
+    members: model.members.map((m) => {
+      if (m.id !== memberId) return m;
+      const changed = m.station !== station;
+      // ADR-0031: station change synchronously clears Ready.
+      return { ...m, station, isReady: changed ? false : m.isReady };
+    }),
   };
 }
 

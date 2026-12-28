@@ -5,8 +5,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { format, registerContextualTranslations, registerTranslations, t } from "../i18n";
 import { ROOM_STATIONS, stationLabel } from "../room";
 import {
+  classifyEmergencyDisplay,
   computeRoomTopologyLayout,
   type ComputerPlatform,
+  type EmergencyDisplayKind,
   type PeerTransportKind,
   type PeerTransportStatus,
   type RobotConnectionState,
@@ -15,6 +17,7 @@ import {
   type TopologyComputerNode,
   type TopologyPeerLink,
 } from "../roomTopology";
+import type { RoomEvidenceSource, RoomPresenceState } from "../room";
 import "./PracticeRoomTopology.css";
 
 registerContextualTranslations("topology-card", {
@@ -33,6 +36,8 @@ registerTranslations({
   "模拟": "Sim",
   "房间在线": "Room Online",
   "房间离线": "Room Offline",
+  "在线状态未知": "Presence Unknown",
+  "数据已过期": "Stale Data",
   "仅房主可分配站位；点击电脑节点可查看设备、机器人与链路明细。":
     "Only the host can assign stations. Click any computer to inspect device, robot, and link details.",
   "点击任意电脑选中，再点击空的红/蓝站位分配，或点击已分配电脑取消站位。":
@@ -44,6 +49,43 @@ registerTranslations({
 
   // OS names
   "未知系统": "Unknown OS",
+
+  // E-Stop 4-way distinction (never claim unconfirmed "All Stopped")
+  "急停状态": "E-Stop Status",
+  "本机已锁存急停": "Local E-Stop Latched",
+  "已收到远端急停锁存报告": "Remote E-Stop Latch Reported",
+  "最后已知急停锁存状态已过期": "Last-Known E-Stop Latch Expired",
+  "最后已知急停状态已过期": "Last-Known E-Stop State Expired",
+  "对端急停状态未知": "Peer E-Stop Unknown",
+  "未锁存": "Not Latched",
+  "仅反映各节点直接观测或最新有效报告，不代表未回报节点已停止。":
+    "Reflects direct local observation and fresh reports only; unreported or stale peers are not confirmed stopped.",
+  "急停锁存与状态新鲜度提示": "E-Stop Latch & Freshness Notice",
+  "本机已锁存：%@": "Local latched: %@",
+  "已收到远端锁存报告：%@": "Remote latch reported: %@",
+  "最后已知状态已过期：%@": "Last-known state expired: %@",
+  "对端状态未知：%@": "Peer status unknown: %@",
+  "房主状态已过期，远端在线/机器人/急停状态均已降级为未知。":
+    "Host state has expired; remote presence, robot, and E-Stop states are degraded to unknown.",
+  "急停": "E-STOP",
+  "过期": "Stale",
+  "事件 #%@": "Incident #%@",
+  "触发成员 #%d": "Origin #%d",
+  "最后已知：已锁存": "Last known: Latched",
+  "最后已知：未锁存": "Last known: Not Latched",
+
+  // Identity & Evidence
+  "设备身份与数据来源": "Device Identity & Data Source",
+  "设备 ID 未知": "Device ID Unknown",
+  "本机直采": "Local Direct",
+  "实时心跳": "Fresh Heartbeat",
+  "房主上报": "Host Report",
+  "状态已过期": "Expired Report",
+  "无底层证据": "No Evidence",
+  "模拟数据": "Simulated",
+  "v1 桥接": "v1 Bridge",
+  "v2 权威视图": "v2 Authority",
+  "实时不可用": "Unavailable",
 
   // Robot link states & mediums
   "机器人连接": "Robot Link",
@@ -113,6 +155,16 @@ export function PlatformIcon({ platform, size = 14 }: { platform: ComputerPlatfo
           <rect x="8.6" y="2.2" width="5.2" height="5.2" rx="0.8" />
           <rect x="2.2" y="8.6" width="5.2" height="5.2" rx="0.8" />
           <rect x="8.6" y="8.6" width="5.2" height="5.2" rx="0.8" />
+        </svg>
+      );
+    case "windowsOther":
+      // Neutral Windows 4-pane silhouette (never guesses Win 10 vs Win 11)
+      return (
+        <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <rect x="2.3" y="2.3" width="4.8" height="4.8" rx="0.7" stroke="currentColor" strokeWidth="1.25" />
+          <rect x="8.9" y="2.3" width="4.8" height="4.8" rx="0.7" stroke="currentColor" strokeWidth="1.25" />
+          <rect x="2.3" y="8.9" width="4.8" height="4.8" rx="0.7" stroke="currentColor" strokeWidth="1.25" />
+          <rect x="8.9" y="8.9" width="4.8" height="4.8" rx="0.7" stroke="currentColor" strokeWidth="1.25" />
         </svg>
       );
     case "ubuntu":
@@ -240,6 +292,7 @@ export function platformShortLabel(platform: ComputerPlatform): string {
     case "macOS": return "macOS";
     case "windows10": return "Win 10";
     case "windows11": return "Win 11";
+    case "windowsOther": return "Windows";
     case "ubuntu": return "Ubuntu";
     case "linuxOther": return "Linux";
     case "unknown": return t("未知系统");
@@ -251,10 +304,77 @@ export function platformFullLabel(platform: ComputerPlatform): string {
     case "macOS": return "macOS";
     case "windows10": return "Windows 10";
     case "windows11": return "Windows 11";
+    case "windowsOther": return "Windows";
     case "ubuntu": return "Ubuntu";
     case "linuxOther": return "Linux";
     case "unknown": return t("未知系统");
   }
+}
+
+export function formatMemberOSDetail(member: Pick<TopologyComputerNode, "platform" | "osVersion" | "osDistribution">): string {
+  const base = platformFullLabel(member.platform);
+  if (member.platform === "unknown") return base;
+  if (member.platform === "linuxOther" && member.osDistribution) {
+    const distro = member.osDistribution.trim();
+    const label = distro ? `${distro[0].toUpperCase()}${distro.slice(1)}` : base;
+    return member.osVersion ? `${label} ${member.osVersion}` : label;
+  }
+  if (member.osVersion) {
+    if (member.platform === "windows10" || member.platform === "windows11") {
+      return `${base} (${member.osVersion})`;
+    }
+    return `${base} ${member.osVersion}`;
+  }
+  return base;
+}
+
+export function presenceLabel(state: RoomPresenceState): string {
+  switch (state) {
+    case "online": return t("房间在线");
+    case "offline": return t("房间离线");
+    case "unknown": return t("在线状态未知");
+  }
+}
+
+export function evidenceSourceLabel(source: RoomEvidenceSource): string {
+  switch (source) {
+    case "localDirect": return t("本机直采");
+    case "freshHeartbeat": return t("实时心跳");
+    case "hostReport": return t("房主上报");
+    case "staleReport": return t("状态已过期");
+    case "unavailable": return t("无底层证据");
+  }
+}
+
+export function dataSourceLabel(source: RoomTopologyModel["dataSource"]): string {
+  switch (source) {
+    case "v2Authority": return t("v2 权威视图");
+    case "v1Bridge": return t("v1 桥接");
+    case "simulatedPreview": return t("模拟数据");
+    case "unavailable": return t("实时不可用");
+  }
+}
+
+export function emergencyDisplayLabel(
+  kind: EmergencyDisplayKind,
+  lastKnownState?: "latched" | "notLatched" | null,
+): string {
+  switch (kind) {
+    case "localLatched": return t("本机已锁存急停");
+    case "remoteLatched": return t("已收到远端急停锁存报告");
+    case "staleExpired":
+      return lastKnownState === "latched"
+        ? t("最后已知急停锁存状态已过期")
+        : t("最后已知急停状态已过期");
+    case "unknown": return t("对端急停状态未知");
+    case "notLatched": return t("未锁存");
+  }
+}
+
+function shortDeviceID(deviceID: string | null): string {
+  if (!deviceID) return t("设备 ID 未知");
+  if (deviceID.length <= 13) return deviceID;
+  return `${deviceID.slice(0, 8)}…${deviceID.slice(-4)}`;
 }
 
 export function robotStateLabel(state: RobotConnectionState): string {
@@ -398,6 +518,26 @@ export function PracticeRoomTopology({
       .filter((item): item is { link: TopologyPeerLink; peer: TopologyComputerNode } => item !== null);
   }, [model.members, model.peerLinks, selectedMember]);
 
+  const emergencySummary = useMemo(() => {
+    const localLatched: TopologyComputerNode[] = [];
+    const remoteLatched: TopologyComputerNode[] = [];
+    const staleExpired: TopologyComputerNode[] = [];
+    const unknownPeers: TopologyComputerNode[] = [];
+    for (const m of model.members) {
+      const kind = classifyEmergencyDisplay(m);
+      if (kind === "localLatched") localLatched.push(m);
+      else if (kind === "remoteLatched") remoteLatched.push(m);
+      else if (kind === "staleExpired") staleExpired.push(m);
+      else if (kind === "unknown") unknownPeers.push(m);
+    }
+    const shouldShow =
+      model.isStale ||
+      localLatched.length > 0 ||
+      remoteLatched.length > 0 ||
+      staleExpired.length > 0;
+    return { localLatched, remoteLatched, staleExpired, unknownPeers, shouldShow };
+  }, [model.members, model.isStale]);
+
   const hintText = selectedMember && canInteractAssign
     ? model.canUnassignStations
       ? format("已选中 %@ — 点击空的红/蓝站位分配，或点击虚线圆圈取消站位", selectedMember.name)
@@ -407,7 +547,52 @@ export function PracticeRoomTopology({
       : t("仅房主可分配站位；点击电脑节点可查看设备、机器人与链路明细。");
 
   return (
-    <div className="topo-root" data-testid="room-topology" data-simulated={model.isSimulatedPreview ? "true" : "false"}>
+    <div
+      className="topo-root"
+      data-testid="room-topology"
+      data-simulated={model.isSimulatedPreview ? "true" : "false"}
+      data-protocol={model.protocolVersion}
+      data-stale={model.isStale ? "true" : "false"}
+    >
+      {emergencySummary.shouldShow ? (
+        <div
+          className={`topo-safety-strip${emergencySummary.localLatched.length > 0 || emergencySummary.remoteLatched.length > 0 ? " tone-danger" : " tone-warning"}`}
+          role="status"
+          data-testid="topo-safety-strip"
+        >
+          <div className="topo-safety-strip-head">
+            <span className="topo-safety-strip-title">{t("急停锁存与状态新鲜度提示")}</span>
+            <div className="topo-safety-strip-badges">
+              {emergencySummary.localLatched.length > 0 ? (
+                <span className="badge tone-danger" data-testid="topo-estop-local-latched">
+                  {format("本机已锁存：%@", emergencySummary.localLatched.map((m) => m.name).join(", "))}
+                </span>
+              ) : null}
+              {emergencySummary.remoteLatched.length > 0 ? (
+                <span className="badge tone-danger" data-testid="topo-estop-remote-latched">
+                  {format("已收到远端锁存报告：%@", emergencySummary.remoteLatched.map((m) => m.name).join(", "))}
+                </span>
+              ) : null}
+              {emergencySummary.staleExpired.length > 0 ? (
+                <span className="badge tone-warning" data-testid="topo-estop-stale-expired">
+                  {format("最后已知状态已过期：%@", emergencySummary.staleExpired.map((m) => m.name).join(", "))}
+                </span>
+              ) : null}
+              {emergencySummary.unknownPeers.length > 0 ? (
+                <span className="badge secondary" data-testid="topo-estop-unknown-peers">
+                  {format("对端状态未知：%@", emergencySummary.unknownPeers.map((m) => m.name).join(", "))}
+                </span>
+              ) : null}
+            </div>
+          </div>
+          <div className="topo-safety-strip-note">
+            {model.isStale
+              ? t("房主状态已过期，远端在线/机器人/急停状态均已降级为未知。")
+              : t("仅反映各节点直接观测或最新有效报告，不代表未回报节点已停止。")}
+          </div>
+        </div>
+      ) : null}
+
       <div className={`topo-hint${selectedMember && canInteractAssign ? "" : " neutral"}`} data-testid="topo-hint">
         <span>{hintText}</span>
         {selectedMember ? (
@@ -656,11 +841,15 @@ export function PracticeRoomTopology({
           {layout.computers.map((c) => {
             const m = c.member;
             const isSelected = activeSelectedId === m.id;
+            const emergencyKind = classifyEmergencyDisplay(m);
+            const presenceCls = m.presenceState === "online" ? "online" : m.presenceState === "offline" ? "offline" : "unknown";
             const cls = [
               "topo-computer",
               m.isLocal ? "is-local" : "",
               isSelected ? "is-selected" : "",
-              !m.roomConnected ? "is-offline" : "",
+              m.presenceState === "offline" ? "is-offline" : "",
+              m.presenceState === "unknown" || m.presenceStale ? "is-stale" : "",
+              emergencyKind === "localLatched" || emergencyKind === "remoteLatched" ? "is-estop" : "",
             ]
               .filter(Boolean)
               .join(" ");
@@ -671,6 +860,9 @@ export function PracticeRoomTopology({
                 className={cls}
                 data-testid={`topo-computer-${m.id}`}
                 data-platform={m.platform}
+                data-presence={m.presenceState}
+                data-stale={m.presenceStale ? "true" : "false"}
+                data-emergency={emergencyKind}
                 data-station={m.station === null ? "unassigned" : String(m.station)}
                 data-simulated={m.isSimulated ? "true" : "false"}
                 aria-pressed={isSelected}
@@ -682,7 +874,7 @@ export function PracticeRoomTopology({
                 onClick={() => setSelectedId((prev) => (prev === m.id ? null : m.id))}
               >
                 <div className="topo-computer-top">
-                  <span className="topo-os-icon" title={platformFullLabel(m.platform)}>
+                  <span className="topo-os-icon" title={formatMemberOSDetail(m)}>
                     <PlatformIcon platform={m.platform} size={13} />
                   </span>
                   <span className="topo-computer-name">{m.name}</span>
@@ -700,10 +892,31 @@ export function PracticeRoomTopology({
                 </div>
                 <div className="topo-computer-meta">
                   <span
-                    className={`topo-conn-dot ${m.roomConnected ? "online" : "offline"}`}
-                    title={m.roomConnected ? t("房间在线") : t("房间离线")}
+                    className={`topo-conn-dot ${presenceCls}`}
+                    data-testid={`topo-presence-dot-${m.id}`}
+                    data-presence={m.presenceState}
+                    title={presenceLabel(m.presenceState)}
                   />
                   <span className="topo-os-tag">{platformShortLabel(m.platform)}</span>
+                  {emergencyKind === "localLatched" || emergencyKind === "remoteLatched" ? (
+                    <span
+                      className="topo-mini-tag estop"
+                      data-testid={`topo-estop-pill-${m.id}`}
+                      title={emergencyDisplayLabel(emergencyKind, m.emergencyLastKnownState)}
+                    >
+                      {t("急停")}
+                    </span>
+                  ) : emergencyKind === "staleExpired" || m.presenceStale ? (
+                    <span
+                      className="topo-mini-tag stale"
+                      data-testid={`topo-stale-pill-${m.id}`}
+                      title={emergencyKind === "staleExpired"
+                        ? emergencyDisplayLabel(emergencyKind, m.emergencyLastKnownState)
+                        : t("数据已过期")}
+                    >
+                      {t("过期")}
+                    </span>
+                  ) : null}
                   {m.isLocal ? <span className="topo-mini-tag local">{t("本机", "topology-card")}</span> : null}
                   {m.isSimulated ? <span className="topo-mini-tag sim">{t("模拟")}</span> : null}
                 </div>
@@ -714,24 +927,89 @@ export function PracticeRoomTopology({
       </div>
 
       {/* Selected Computer Inspector */}
-      {selectedMember ? (
+      {selectedMember ? (() => {
+        const selectedEmergencyKind = classifyEmergencyDisplay(selectedMember);
+        const presenceBadgeTone =
+          selectedMember.presenceState === "online"
+            ? "tone-success"
+            : selectedMember.presenceState === "offline"
+              ? "tone-warning"
+              : "secondary";
+        const emergencyBadgeTone =
+          selectedEmergencyKind === "localLatched" || selectedEmergencyKind === "remoteLatched"
+            ? "tone-danger"
+            : selectedEmergencyKind === "staleExpired"
+              ? "tone-warning"
+              : "secondary";
+        return (
         <div className="topo-inspector" data-testid="topo-inspector">
           <div className="topo-inspector-head">
             <PlatformIcon platform={selectedMember.platform} size={15} />
             <span className="topo-inspector-title">{selectedMember.name}</span>
-            <span className="badge secondary">{platformFullLabel(selectedMember.platform)}</span>
+            <span className="badge secondary" data-testid="topo-inspector-os">{formatMemberOSDetail(selectedMember)}</span>
             {selectedMember.isHost ? <span className="badge tone-accent">{t("房主")}</span> : null}
             {selectedMember.isLocal ? <span className="badge tone-accent">{t("本机")}</span> : null}
             {selectedMember.isSimulated ? <span className="badge tone-warning">{t("模拟")}</span> : null}
-            <span className={`badge ${selectedMember.roomConnected ? "tone-success" : "tone-warning"}`}>
-              {selectedMember.roomConnected ? t("房间在线") : t("房间离线")}
+            <span className={`badge ${presenceBadgeTone}`} data-testid="topo-inspector-presence">
+              {presenceLabel(selectedMember.presenceState)}
             </span>
+            {selectedMember.presenceStale || model.isStale ? (
+              <span className="badge tone-warning" data-testid="topo-inspector-stale">{t("数据已过期")}</span>
+            ) : null}
             <span className={`badge ${selectedMember.isReady ? "tone-success" : "secondary"}`}>
               {selectedMember.isReady ? t("已准备") : t("未准备")}
             </span>
           </div>
 
           <div className="topo-inspector-grid">
+            <div className="topo-inspector-cell">
+              <span className="topo-inspector-label">{t("设备身份与数据来源")}</span>
+              <div className="topo-inspector-value">
+                <span
+                  className="badge secondary mono"
+                  data-testid="topo-inspector-device-id"
+                  title={selectedMember.deviceID ?? t("设备 ID 未知")}
+                >
+                  {shortDeviceID(selectedMember.deviceID)}
+                </span>
+                <span className="badge secondary" data-testid="topo-inspector-source">
+                  {dataSourceLabel(model.dataSource)}
+                </span>
+                <span className="badge secondary" data-testid="topo-inspector-presence-evidence">
+                  {evidenceSourceLabel(selectedMember.presenceEvidence)}
+                </span>
+              </div>
+            </div>
+
+            <div className="topo-inspector-cell">
+              <span className="topo-inspector-label">{t("急停状态")}</span>
+              <div className="topo-inspector-value">
+                <span className={`badge ${emergencyBadgeTone}`} data-testid="topo-inspector-emergency">
+                  {emergencyDisplayLabel(selectedEmergencyKind, selectedMember.emergencyLastKnownState)}
+                </span>
+                <span className="badge secondary" data-testid="topo-inspector-emergency-evidence">
+                  {evidenceSourceLabel(selectedMember.emergencyEvidence)}
+                </span>
+                {selectedMember.emergencyIncidentSequence ? (
+                  <span className="badge secondary mono" data-testid="topo-inspector-emergency-seq">
+                    {format("事件 #%@", selectedMember.emergencyIncidentSequence)}
+                  </span>
+                ) : null}
+                {selectedMember.emergencyOriginMemberId !== null ? (
+                  <span className="badge secondary mono">
+                    {format("触发成员 #%d", selectedMember.emergencyOriginMemberId)}
+                  </span>
+                ) : null}
+                {selectedEmergencyKind === "staleExpired" && selectedMember.emergencyLastKnownState ? (
+                  <span className="badge secondary">
+                    {selectedMember.emergencyLastKnownState === "latched"
+                      ? t("最后已知：已锁存")
+                      : t("最后已知：未锁存")}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+
             <div className="topo-inspector-cell">
               <span className="topo-inspector-label">{t("机器人连接")}</span>
               <div className="topo-inspector-value">
@@ -755,6 +1033,9 @@ export function PracticeRoomTopology({
                     size={11}
                   />
                   {robotMediumLabel(selectedMember.robotMedium)}
+                </span>
+                <span className="badge secondary">
+                  {evidenceSourceLabel(selectedMember.robotEvidence)}
                 </span>
                 {model.isSimulatedPreview && onPreviewCycleRobot ? (
                   <button
@@ -880,7 +1161,8 @@ export function PracticeRoomTopology({
             ) : null}
           </div>
         </div>
-      ) : null}
+        );
+      })() : null}
 
       {/* Compact Legend */}
       <div className="topo-legend" data-testid="topo-legend">

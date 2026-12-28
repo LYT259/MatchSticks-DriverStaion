@@ -1718,4 +1718,285 @@ test("联机第 4 步：真实前端契约、安全门与全状态渲染测试",
       tm.unmount();
     }
   });
+
+  await t.test("20. ADR-0031 P5/P6 金样本解析、大整数精度、OS 不猜测与非法字段容错", () => {
+    const { parseRoomStateView, isValidUInt64Decimal, normalizeDeviceID } = mod.Room;
+    const { classifyPlatformFromOS } = mod.RoomTopology;
+
+    // 1. UInt64 字符串精度（超过 Number.MAX_SAFE_INTEGER = 9007199254740991）
+    assert.equal(isValidUInt64Decimal("18446744073709551615"), true);
+    assert.equal(isValidUInt64Decimal("18446744073709551616"), false, "超过 UInt64.max 必须拒绝");
+    assert.equal(isValidUInt64Decimal("-1"), false);
+    assert.equal(isValidUInt64Decimal("01"), false, "前导零非规范十进制数拒绝");
+
+    // 2. deviceID 严格 UUID 格式，不接受 MAC/team/resumeToken
+    assert.equal(normalizeDeviceID("11111111-2222-4333-8444-555555555551"), "11111111-2222-4333-8444-555555555551");
+    assert.equal(normalizeDeviceID("aa:bb:cc:dd:ee:ff"), null);
+    assert.equal(normalizeDeviceID("Team-1234"), null);
+
+    // 3. OS 严格由结构化字段分类，绝不从设备名猜测
+    assert.equal(classifyPlatformFromOS({ family: "macOS", version: "26.2", distribution: null }), "macOS");
+    assert.equal(classifyPlatformFromOS({ family: "windows", version: "10.0.22631", distribution: null }), "windows11");
+    assert.equal(classifyPlatformFromOS({ family: "windows", version: "10.0.19045", distribution: null }), "windows10");
+    assert.equal(classifyPlatformFromOS({ family: "windows", version: null, distribution: null }), "windowsOther", "无 build 号时不得猜测 Win 10/11");
+    assert.equal(classifyPlatformFromOS({ family: "linux", version: "24.04", distribution: "ubuntu" }), "ubuntu");
+    assert.equal(classifyPlatformFromOS({ family: "linux", version: "42", distribution: "fedora" }), "linuxOther");
+    assert.equal(classifyPlatformFromOS({ family: "unknown", version: null, distribution: null }), "unknown");
+
+    // 4. v2 金样本完整解析并保留超安全整数字符串
+    const goldenV2 = {
+      schemaVersion: 2,
+      protocol: "msrm-v2",
+      roomID: "18446744073709551614",
+      roomCode: "004218",
+      revision: "90071992547409999",
+      localMemberID: 1,
+      source: "v2Authority",
+      updatedAtMs: "1797240005000",
+      stale: false,
+      members: [
+        {
+          memberID: 1,
+          isHost: true,
+          device: {
+            deviceID: "11111111-2222-4333-8444-555555555551",
+            displayName: "Win11-Laptop-FakeName",
+            os: { family: "unknown", version: null, distribution: null },
+          },
+          station: null,
+          ready: false,
+          presence: { state: "online", evidence: "localDirect", updatedAtMs: "1797240005000", stale: false },
+          roomLinks: [
+            { peerMemberID: 2, kind: "ethernet", state: "available", updatedAtMs: "1797240005000", stale: false },
+            { peerMemberID: 2, kind: "wifi", state: "available", updatedAtMs: "1797240005000", stale: false },
+          ],
+          robot: { connection: "connected", linkKind: "ethernet", evidence: "localDirect", updatedAtMs: "1797240005000", stale: false },
+          emergency: { state: "notLatched", originMemberID: null, incidentSequence: null, evidence: "localDirect", updatedAtMs: "1797240005000", stale: false, lastKnownState: "notLatched" },
+        },
+        {
+          memberID: 2,
+          isHost: false,
+          device: {
+            deviceID: "11111111-2222-4333-8444-555555555552",
+            displayName: "MacBook-FakeName",
+            os: { family: "linux", version: "24.04", distribution: "ubuntu" },
+          },
+          station: 3,
+          ready: true,
+          presence: { state: "online", evidence: "hostReport", updatedAtMs: "1797240005000", stale: false },
+          roomLinks: [
+            { peerMemberID: 1, kind: "ethernet", state: "available", updatedAtMs: "1797240005000", stale: false },
+            { peerMemberID: 1, kind: "wifi", state: "connecting", updatedAtMs: "1797240005000", stale: false },
+          ],
+          robot: { connection: "connected", linkKind: "wifi", evidence: "hostReport", updatedAtMs: "1797240005000", stale: false },
+          emergency: { state: "latched", originMemberID: 2, incidentSequence: "18446744073709551610", evidence: "hostReport", updatedAtMs: "1797240005000", stale: false, lastKnownState: "latched" },
+        },
+        {
+          memberID: 3,
+          isHost: false,
+          device: {
+            deviceID: null,
+            displayName: "Team 1678",
+            os: { family: "windows", version: "10.0.19045", distribution: null },
+          },
+          station: null,
+          ready: false,
+          presence: { state: "unknown", evidence: "unavailable", updatedAtMs: null, stale: false },
+          roomLinks: [],
+          robot: { connection: "unknown", linkKind: "unknown", evidence: "unavailable", updatedAtMs: null, stale: false },
+          emergency: { state: "unknown", originMemberID: null, incidentSequence: null, evidence: "unavailable", updatedAtMs: null, stale: false, lastKnownState: null },
+        },
+      ],
+    };
+
+    const parsed = parseRoomStateView(goldenV2);
+    assert.ok(parsed);
+    assert.equal(parsed.roomID, "18446744073709551614");
+    assert.equal(parsed.revision, "90071992547409999");
+    assert.equal(parsed.members[1].emergency.incidentSequence, "18446744073709551610");
+    assert.equal(parseRoomStateView({ schemaVersion: 1 }), null, "旧 schemaVersion 返回 null");
+  });
+
+  await t.test("21. ADR-0031 P6 真实 v2 接入：未分配站位/取消站位、星形链路不伪造、过期降级未知、四态急停与零越权按钮", async () => {
+    mod.PracticeRoomModule.resetRoomUiSessionForTests?.();
+    invokeCalls.length = 0;
+    setInvokeHandler(() => Promise.resolve({ ok: true, room: makeRoom(), interfaces: [] }));
+
+    const schedule = { autoSeconds: 15, transitionSeconds: 3, teleopSeconds: 135 };
+    const v2MembersSnapshot = [
+      { id: 1, name: "Host-WinFake", station: 0, isHost: true, isReady: false, editGrants: ["auto", "transition", "teleop"], isConnected: true },
+      { id: 2, name: "Peer-A", station: 3, isHost: false, isReady: true, editGrants: [], isConnected: true },
+      { id: 3, name: "Peer-B", station: 1, isHost: false, isReady: false, editGrants: [], isConnected: true },
+    ];
+    const v2View = {
+      schemaVersion: 2,
+      protocol: "msrm-v2",
+      roomID: "90071992547409931",
+      roomCode: "004218",
+      revision: "101",
+      localMemberID: 1,
+      source: "v2Authority",
+      updatedAtMs: "1797240005000",
+      stale: false,
+      members: [
+        {
+          memberID: 1,
+          isHost: true,
+          device: {
+            deviceID: "11111111-2222-4333-8444-555555555551",
+            displayName: "Host-WinFake",
+            os: { family: "unknown", version: null, distribution: null },
+          },
+          station: null,
+          ready: false,
+          presence: { state: "online", evidence: "localDirect", updatedAtMs: "1797240005000", stale: false },
+          roomLinks: [
+            { peerMemberID: 2, kind: "ethernet", state: "available", updatedAtMs: "1797240005000", stale: false },
+            { peerMemberID: 2, kind: "wifi", state: "available", updatedAtMs: "1797240005000", stale: false },
+            { peerMemberID: 3, kind: "wifi", state: "connecting", updatedAtMs: "1797240005000", stale: false },
+          ],
+          robot: { connection: "connected", linkKind: "ethernet", evidence: "localDirect", updatedAtMs: "1797240005000", stale: false },
+          emergency: { state: "latched", originMemberID: 1, incidentSequence: "90071992547409988", evidence: "localDirect", updatedAtMs: "1797240005000", stale: false, lastKnownState: "latched" },
+        },
+        {
+          memberID: 2,
+          isHost: false,
+          device: {
+            deviceID: "11111111-2222-4333-8444-555555555552",
+            displayName: "Peer-A",
+            os: { family: "windows", version: "10.0.22631", distribution: null },
+          },
+          station: 3,
+          ready: true,
+          presence: { state: "online", evidence: "hostReport", updatedAtMs: "1797240005000", stale: false },
+          roomLinks: [
+            { peerMemberID: 1, kind: "ethernet", state: "available", updatedAtMs: "1797240005000", stale: false },
+            { peerMemberID: 1, kind: "wifi", state: "available", updatedAtMs: "1797240005000", stale: false },
+          ],
+          robot: { connection: "connected", linkKind: "wifi", evidence: "hostReport", updatedAtMs: "1797240005000", stale: false },
+          emergency: { state: "latched", originMemberID: 2, incidentSequence: "90071992547409989", evidence: "hostReport", updatedAtMs: "1797240005000", stale: false, lastKnownState: "latched" },
+        },
+        {
+          memberID: 3,
+          isHost: false,
+          device: {
+            deviceID: "11111111-2222-4333-8444-555555555553",
+            displayName: "Peer-B",
+            os: { family: "linux", version: "24.04", distribution: "ubuntu" },
+          },
+          station: 1,
+          ready: false,
+          presence: { state: "unknown", evidence: "staleReport", updatedAtMs: "1797240001000", stale: true },
+          roomLinks: [
+            { peerMemberID: 1, kind: "wifi", state: "down", updatedAtMs: "1797240001000", stale: true },
+          ],
+          robot: { connection: "unknown", linkKind: "unknown", evidence: "staleReport", updatedAtMs: "1797240001000", stale: true },
+          emergency: { state: "unknown", originMemberID: null, incidentSequence: null, evidence: "staleReport", updatedAtMs: "1797240001000", stale: true, lastKnownState: "latched" },
+        },
+      ],
+    };
+
+    const stV2Host = makeStatus({
+      estopLatched: true,
+      room: makeRoom({
+        role: "host",
+        stage: "hosting",
+        roomCode: "004218",
+        link: "connected",
+        local: v2MembersSnapshot[0],
+        snapshot: { roomCode: "004218", schedule, state: { kind: "lobby" }, members: v2MembersSnapshot },
+        view: v2View,
+      }),
+    });
+
+    const topoV2 = mod.RoomTopology.buildLiveRoomTopology(stV2Host.room, stV2Host);
+    assert.ok(topoV2);
+    assert.equal(topoV2.protocolVersion, "msrm-v2");
+    assert.equal(topoV2.canUnassignStations, true, "v2 房主在大厅允许取消站位返回虚线圆圈");
+    assert.equal(topoV2.members.find((m) => m.id === 1).station, null, "v2 房主遵循权威视图未分配");
+    assert.equal(topoV2.members.find((m) => m.id === 1).platform, "unknown", "不得根据名称 Host-WinFake 猜测 Windows");
+    // 星形拓扑只有 1-2 和 1-3，绝不凭空画出 2-3 成员直连！
+    assert.deepEqual(topoV2.peerLinks.map((l) => l.id), ["1-2", "1-3"]);
+    assert.deepEqual(topoV2.peerLinks.find((l) => l.id === "1-2").transports.map((x) => x.kind), ["ethernet", "wifi"]);
+    assert.equal(topoV2.peerLinks.find((l) => l.id === "1-3").transports[0].status, "interrupted", "端点状态冲突取保守值");
+
+    // 渲染完整 v2 大厅：验证四态急停、不得出现「全场已停止」、无远程复位按钮、以及取消站位 IPC 发 station: null
+    const mHost = mount(mod.PracticeRoomPage, { status: stV2Host, derived: mod.derive(stV2Host), onNavigate: () => {} }, "zh");
+    await mHost.flush();
+    assert.ok(mHost.current().byTestId.has("topo-safety-strip"));
+    assert.ok(mHost.current().byTestId.has("topo-estop-local-latched"));
+    assert.ok(mHost.current().byTestId.has("topo-estop-remote-latched"));
+    assert.ok(mHost.current().byTestId.has("topo-estop-stale-expired"));
+    assert.equal(/全场已停止|All Stopped|解除急停|远程复位|强制使能/.test(mHost.current().html), false, "严禁出现未经确认的全场已停止或远程复位/强制使能文案");
+    assert.equal(mHost.current().byTestId.get("topo-computer-1").props["data-station"], "unassigned");
+    assert.equal(mHost.current().byTestId.get("topo-computer-3").props["data-presence"], "unknown");
+    assert.equal(mHost.current().byTestId.get("topo-presence-dot-3").props["data-presence"], "unknown", "过期成员不得继续显示绿色在线");
+
+    // 1) 在 PracticeRoomPage 成员站位下拉框中选择未分配 -> 必须调用 room_assign_station({ memberId: 2, station: null })
+    invokeCalls.length = 0;
+    mHost.current().byTestId.get("station-select-2").props.onChange({ target: { value: "unassigned" } });
+    await mHost.flush();
+    assert.ok(
+      invokeCalls.some((c) => c.command === "room_assign_station" && c.args.memberId === 2 && c.args.station === null),
+      "v2 下拉框取消站位应下发 station: null",
+    );
+    mHost.unmount();
+
+    // 2) 在独立挂载的 PracticeRoomTopology 中点击 Peer-A -> 点击虚线圆圈取消站位 -> 回调 (2, null)
+    const topoCalls = [];
+    const topoV2Mount = mount(mod.PracticeRoomTopology, {
+      model: topoV2,
+      forcedWidth: 823,
+      onAssignStation: (memberId, station) => topoCalls.push({ memberId, station }),
+    }, "zh");
+    await topoV2Mount.flush();
+    topoV2Mount.current().byTestId.get("topo-computer-2").props.onClick();
+    await topoV2Mount.flush();
+    assert.ok(topoV2Mount.current().byTestId.has("topo-unassign-circle"), "v2 选中已分配成员时应显示虚线圆圈取消站位目标");
+    assert.ok(topoV2Mount.current().byTestId.has("topo-inspector-device-id"));
+    assert.ok(topoV2Mount.current().byTestId.has("topo-inspector-emergency"));
+    topoV2Mount.current().byTestId.get("topo-unassign-circle").props.onClick();
+    await topoV2Mount.flush();
+    assert.deepEqual(topoCalls, [{ memberId: 2, station: null }]);
+    topoV2Mount.unmount();
+
+    // 非房主成员视角：不可修改站位；房主状态过期（stale=true / hostLost）时远端全部降级为 unknown，不再保持绿色
+    const stMemberStale = makeStatus({
+      estopLatched: false,
+      room: makeRoom({
+        role: "member",
+        stage: "hostLost",
+        memberID: 2,
+        roomCode: "004218",
+        link: "waiting",
+        local: v2MembersSnapshot[1],
+        snapshot: { roomCode: "004218", schedule, state: { kind: "lobby" }, members: v2MembersSnapshot },
+        view: { ...v2View, localMemberID: 2, stale: true },
+      }),
+    });
+    const topoStale = mod.RoomTopology.buildLiveRoomTopology(stMemberStale.room, stMemberStale);
+    assert.equal(topoStale.canAssignStations, false, "非房主不可分配站位");
+    assert.equal(topoStale.canUnassignStations, false, "非房主不可取消站位");
+    assert.equal(topoStale.isStale, true);
+    const remoteHostOnStale = topoStale.members.find((m) => m.id === 1);
+    assert.equal(remoteHostOnStale.presenceState, "unknown", "房主状态过期时远端在线必须降级为未知");
+    assert.equal(remoteHostOnStale.roomConnected, false, "房主状态过期时远端不得继续保持绿色在线");
+    assert.equal(remoteHostOnStale.robotState, "unknown", "房主状态过期时远端机器人必须降级为未知");
+    assert.equal(remoteHostOnStale.emergencyState, "unknown", "房主状态过期时远端急停必须降级为未知");
+    const localOnStale = topoStale.members.find((m) => m.id === 2);
+    assert.equal(localOnStale.presenceState, "online", "本机直采状态不受远端过期影响");
+    assert.equal(localOnStale.emergencyEvidence, "localDirect");
+
+    // 预览内站位变更同步撤销 Ready + 英文模式 v2 零中文泄漏
+    let sim = mod.RoomTopology.createTopologyPreviewScenario("sixPartiallyAssigned");
+    const targetBefore = sim.members.find((x) => x.isReady);
+    assert.ok(targetBefore);
+    const nextStation = targetBefore.station === 2 ? 4 : 2;
+    sim = mod.RoomTopology.previewAssignStation(sim, targetBefore.id, nextStation);
+    assert.equal(sim.members.find((x) => x.id === targetBefore.id).isReady, false, "站位变更必须同步撤销 Ready");
+
+    const enOut = render(mod.PracticeRoomPage, { status: stV2Host, derived: mod.derive(stV2Host), onNavigate: () => {} }, "en");
+    assert.equal(mod.hasCJK(enOut.html), false, `v2 英文模式泄漏中文：${enOut.html.match(/[\u2e80-\u9fff]+/g)}`);
+    assert.equal(/All Stopped|Remote Reset|Clear E-Stop/i.test(enOut.html), false);
+  });
 });

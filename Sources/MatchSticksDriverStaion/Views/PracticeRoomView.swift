@@ -7,13 +7,16 @@ struct PracticeRoomView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                previewBadge
+                modeHeaderBanner
+                alertBanners
                 switch room.stage {
                 case .entry:
                     entry
+                case .connecting:
+                    connecting
                 case .lobby:
                     lobby
-                case .running:
+                case .armed, .running:
                     running
                 case .finished:
                     finished
@@ -24,35 +27,149 @@ struct PracticeRoomView: View {
         }
     }
 
-    private var previewBadge: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            DSBadge(text: tr("本地 UI 预览"), color: DSTheme.accent, symbol: "macwindow")
-            Text(tr("房间操作仅在本机演示，不连接网络或机器人。"))
-                .font(.caption)
-                .foregroundStyle(DSTheme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
+    // MARK: - Mode Header & Honest Capability Boundary
+
+    private var modeHeaderBanner: some View {
+        HStack(alignment: .center, spacing: 10) {
+            if room.isPreviewMode {
+                DSBadge(text: tr("模拟预览（隔离数据）"), color: DSTheme.warning, symbol: "sparkles")
+                Text(tr("仅演示未接入协议的未分配圆圈、多系统与四态急停；不建立网络或蓝牙连接，不影响本机机器人控制。"))
+                    .font(.caption)
+                    .foregroundStyle(DSTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button(tr("退出模拟预览")) {
+                    room.exitPreviewMode()
+                }
+                .buttonStyle(DSActionStyle())
+            } else {
+                DSBadge(text: tr("局域网实时联机"), color: DSTheme.accent, symbol: "network")
+                Text(tr("已接入 DSCore 真实局域网房间与本机机器人/急停只读观测（端口 19795）；多路/蓝牙与同步自动使能仍按 ADR-0030/0031 分阶段接入。"))
+                    .font(.caption)
+                    .foregroundStyle(DSTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
     }
 
-    // Deterministic 2-column / 1-column layout: outer edges stay locked to full page width
-    // (aligning with DSStatusBar and other panels) with zero horizontal jump on input/state changes.
+    @ViewBuilder
+    private var alertBanners: some View {
+        if let err = room.errorBanner {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .foregroundStyle(DSTheme.danger)
+                Text(err)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DSTheme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button(tr("知道了")) { room.dismissBanners() }
+                    .buttonStyle(DSActionStyle())
+            }
+            .padding(10)
+            .background(DSTheme.danger.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DSTheme.danger.opacity(0.4)))
+        }
+        if let notice = room.statusBanner {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(DSTheme.warning)
+                Text(notice)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DSTheme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button(tr("知道了")) { room.dismissBanners() }
+                    .buttonStyle(DSActionStyle())
+            }
+            .padding(10)
+            .background(DSTheme.warning.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DSTheme.warning.opacity(0.4)))
+        }
+    }
+
+    // MARK: - Entry (Real LAN Room + Isolated Preview Teaser)
+
     private var entry: some View {
-        PracticeRoomResponsiveColumnsLayout(minColumnWidth: 300, spacing: 16) {
-            createRoomPanel
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            joinRoomPanel
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        VStack(alignment: .leading, spacing: 16) {
+            if !room.isPreviewMode {
+                identityAndInterfacePanel
+            }
+            PracticeRoomResponsiveColumnsLayout(minColumnWidth: 300, spacing: 16) {
+                createRoomPanel
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                joinRoomPanel
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !room.isPreviewMode {
+                previewTeaserPanel
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var identityAndInterfacePanel: some View {
+        DSPanel(
+            title: tr("本机信息与比赛网卡"),
+            subtitle: tr("房间通信独立于机器人控制与 Radio 配置，不修改任何 Radio 参数（端口 19795）。")
+        ) {
+            PracticeRoomResponsiveColumnsLayout(minColumnWidth: 280, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(tr("本机显示名"))
+                        .font(.system(size: 12, weight: .medium))
+                    TextField(tr("例如 Team 1234"), text: displayNameBinding)
+                        .textFieldStyle(DSTextFieldStyle())
+                    if !room.isValidDisplayName {
+                        Text(tr("显示名不能为空，最多 32 字节且不含控制字符。"))
+                            .font(.caption)
+                            .foregroundStyle(DSTheme.danger)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(tr("比赛网卡"))
+                            .font(.system(size: 12, weight: .medium))
+                        Spacer(minLength: 8)
+                        Button {
+                            room.refreshInterfaces()
+                        } label: {
+                            Label(tr("刷新网卡"), systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(DSActionStyle())
+                    }
+                    DSSelectControl<String>(
+                        title: tr("比赛网卡"),
+                        selection: Binding(
+                            get: { room.selectedInterfaceName },
+                            set: { room.selectInterface($0) }
+                        ),
+                        options: [DSSelectOption(value: "", label: tr("自动（按系统路由）"))] + room.availableInterfaces.map {
+                            DSSelectOption(value: $0.name, label: "\($0.name) (\($0.address))")
+                        }
+                    )
+                }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+        }
     }
 
     private var createRoomPanel: some View {
-        DSPanel(title: tr("创建房间"), subtitle: tr("由本机担任房主；创建后立即进入本地大厅。")) {
+        DSPanel(
+            title: tr("创建房间"),
+            subtitle: room.isPreviewMode
+                ? tr("由本机担任房主；创建后立即进入本地大厅。")
+                : tr("由本机担任房主并在局域网开放房间（端口 19795）。")
+        ) {
             VStack(alignment: .leading, spacing: 12) {
-                Text(tr("仅在本机生成房间码，不建立网络连接。房主与新成员均从「未分配」圆圈开始。"))
+                Text(room.isPreviewMode
+                    ? tr("仅在本机生成房间码，不建立网络连接。房主与新成员均从「未分配」圆圈开始。")
+                    : tr("将生成真实 6 位数字房间码（保留前导零），其他 DS 可在局域网凭码发现或手填本机 IP 加入。"))
                     .font(.system(size: 12))
                     .foregroundStyle(DSTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -62,7 +179,7 @@ struct PracticeRoomView: View {
                     Label(tr("创建练习房间"), systemImage: "plus")
                 }
                 .buttonStyle(DSActionStyle(color: DSTheme.accent, prominent: true))
-                .accessibilityHint(tr("立即以房主身份进入本地房间大厅"))
+                .disabled(!room.isPreviewMode && !room.isValidDisplayName)
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -70,15 +187,18 @@ struct PracticeRoomView: View {
     }
 
     private var joinRoomPanel: some View {
-        DSPanel(title: tr("加入房间"), subtitle: tr("输入房主提供的六位数字房间码。")) {
+        DSPanel(
+            title: tr("加入房间"),
+            subtitle: room.isPreviewMode
+                ? tr("输入房主提供的六位数字房间码。")
+                : tr("输入房主提供的 6 位数字房间码，搜索局域网或手填房主 IP。")
+        ) {
             VStack(alignment: .leading, spacing: 10) {
                 TextField(tr("六位数字房间码"), text: codeInputBinding)
                     .textFieldStyle(DSTextFieldStyle())
                     .font(.system(size: 18, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
                     .onSubmit(submitJoin)
-                    .accessibilityLabel(tr("六位数字房间码"))
-                    .accessibilityHint(tr("输入房主提供的六位数字房间码"))
                 HStack(spacing: 8) {
                     Text(tr("已输入 %d/6 位", room.codeInput.count))
                         .font(.caption)
@@ -90,22 +210,117 @@ struct PracticeRoomView: View {
                         .foregroundStyle(joinStatusColor)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+
+                if !room.isPreviewMode {
+                    HStack(spacing: 8) {
+                        Button {
+                            room.startDiscovery()
+                        } label: {
+                            Label(tr("搜索房间"), systemImage: "magnifyingglass")
+                        }
+                        .disabled(room.codeInput.count != 6 || room.discoveryRunning)
+
+                        if room.discoveryRunning {
+                            Button(tr("停止搜索")) {
+                                room.cancelDiscovery()
+                            }
+                            DSBadge(text: tr("查房中…"), color: DSTheme.accent)
+                        }
+                    }
+
+                    if !room.discoveryHits.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(tr("已发现的房主"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(DSTheme.textSecondary)
+                            ForEach(room.discoveryHits, id: \.self) { hit in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(hit.hostName).font(.system(size: 12, weight: .semibold))
+                                        Text("\(hit.roomCode.rawValue) · \(hit.address):\(hit.port)")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(DSTheme.textSecondary)
+                                    }
+                                    Spacer(minLength: 8)
+                                    Button(tr("加入此房间")) {
+                                        room.joinRoom(hit: hit)
+                                    }
+                                    .buttonStyle(DSActionStyle(color: DSTheme.accent, prominent: true))
+                                    .disabled(!room.isValidDisplayName)
+                                }
+                                .padding(8)
+                                .background(DSTheme.surface, in: RoundedRectangle(cornerRadius: 6))
+                                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(DSTheme.line))
+                            }
+                        }
+                    } else if room.discoveryCompletedEmpty {
+                        Text(tr("未在局域网找到该房间，可重试搜索或在下方手动填写房主 IP。"))
+                            .font(.caption)
+                            .foregroundStyle(DSTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(tr("手动填写房主 IP（可选兜底）"))
+                            .font(.caption.weight(.medium))
+                        TextField(tr("例如 192.168.1.20"), text: hostAddressBinding)
+                            .textFieldStyle(DSTextFieldStyle())
+                            .font(.system(size: 12, design: .monospaced))
+                        if !room.isValidHostAddress {
+                            Text(tr("房主 IP 必须是合法的 IPv4 地址。"))
+                                .font(.caption)
+                                .foregroundStyle(DSTheme.danger)
+                        }
+                    }
+                }
+
                 Button(action: submitJoin) {
                     Label(tr("加入房间"), systemImage: "arrow.right.to.line")
                 }
                 .buttonStyle(DSActionStyle(color: DSTheme.accent, prominent: room.canJoin))
                 .disabled(!room.canJoin)
-                .accessibilityHint(room.canJoin
-                    ? tr("使用当前六位房间码加入本地房间")
-                    : tr("输入满六位数字后才能加入"))
-                Text(tr("只校验六位数字格式；任意六码都会进入本地演示房间，不联网查询。"))
-                    .font(.caption)
-                    .foregroundStyle(DSTheme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }
     }
+
+    private var previewTeaserPanel: some View {
+        DSPanel(
+            title: tr("新版可视化布局预览（模拟数据）"),
+            subtitle: tr("查看未分配虚线圆圈、多系统图标、机器人外侧链路、三路通信与四态急停的隔离演示；不影响真实联机或机器人控制。")
+        ) {
+            HStack {
+                Spacer(minLength: 0)
+                Button {
+                    room.enterPreviewMode()
+                } label: {
+                    Label(tr("打开模拟预览"), systemImage: "person.3")
+                }
+                .buttonStyle(DSActionStyle())
+            }
+        }
+    }
+
+    // MARK: - Connecting
+
+    private var connecting: some View {
+        DSPanel(
+            title: tr("正在加入房间…"),
+            subtitle: tr("等待房主确认入房，期间本机保持失能。")
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    DSBadge(text: "\(tr("房间码")) \(room.roomCode)", color: DSTheme.accent)
+                    if !room.boundEndpointDescription.isEmpty {
+                        DSBadge(text: room.boundEndpointDescription, color: DSTheme.textSecondary)
+                    }
+                }
+                leaveButton
+            }
+        }
+    }
+
+    // MARK: - Lobby
 
     private var lobby: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -113,7 +328,9 @@ struct PracticeRoomView: View {
             topologyPanel
             membersManagementPanel
             lobbyDetails
-            demoPanel
+            if room.isPreviewMode {
+                demoPanel
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -143,7 +360,9 @@ struct PracticeRoomView: View {
     private var topologyPanel: some View {
         DSPanel(
             title: tr("房间拓扑与联盟站位"),
-            subtitle: tr("展示未分配虚线圆圈、红蓝联盟区域、机器人外侧连接与多路电脑间链路（当前为本地模拟预览）。")
+            subtitle: room.isPreviewMode
+                ? tr("展示未分配虚线圆圈、红蓝联盟区域、机器人外侧连接与多路电脑间链路（当前为本地模拟预览）。")
+                : tr("直观展示当前房间成员、联盟分配与实际连接状态；未接入协议的远端机器人与多路细节按未知/实况显示。")
         ) {
             PracticeRoomTopologyView(
                 snapshot: room.topologySnapshot,
@@ -153,12 +372,12 @@ struct PracticeRoomView: View {
                 onKickMember: { memberID in
                     room.kickMember(memberID: memberID)
                 },
-                onCycleSimulatedRobot: { memberID in
+                onCycleSimulatedRobot: room.isPreviewMode ? { memberID in
                     room.cycleSimulatedRobotState(memberID: memberID)
-                },
-                onToggleSimulatedTransport: { linkID, kind in
+                } : nil,
+                onToggleSimulatedTransport: room.isPreviewMode ? { linkID, kind in
                     room.toggleSimulatedPeerTransport(linkID: linkID, kind: kind)
-                }
+                } : nil
             )
         }
     }
@@ -166,7 +385,9 @@ struct PracticeRoomView: View {
     private var membersManagementPanel: some View {
         DSPanel(
             title: tr("成员与站位"),
-            subtitle: tr("房主可在大厅中分配或取消站位、移出成员；其他 DS 只读。")
+            subtitle: room.isPreviewMode
+                ? tr("房主可在大厅中分配或取消站位、移出成员；其他 DS 只读。")
+                : tr("房主可在大厅中分配站位或移出成员；其他 DS 只读。")
         ) {
             VStack(spacing: 0) {
                 ForEach(Array(room.members.enumerated()), id: \.element.id) { index, member in
@@ -180,7 +401,8 @@ struct PracticeRoomView: View {
     }
 
     private var roomCodeHeader: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let topo = room.topologySnapshot
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Text(tr("房间码"))
                     .font(.system(size: 12))
@@ -188,6 +410,21 @@ struct PracticeRoomView: View {
                 DSBadge(text: room.isHost ? tr("房主") : tr("参赛队员"),
                         color: DSTheme.accent,
                         symbol: room.isHost ? "crown.fill" : "person.fill")
+                if !room.isPreviewMode {
+                    if !room.liveLinkSummary.isEmpty {
+                        DSBadge(text: room.liveLinkSummary, color: room.isHostLostOrStale ? DSTheme.warning : DSTheme.success)
+                    }
+                    DSBadge(
+                        text: topo.protocolKind == .msrmV2 ? tr("MSRM v2 房间") : tr("MSRM v1 房间"),
+                        color: DSTheme.textSecondary
+                    )
+                    if !room.boundEndpointDescription.isEmpty {
+                        DSBadge(text: room.boundEndpointDescription, color: DSTheme.textSecondary)
+                    }
+                    if topo.isStale {
+                        DSBadge(text: tr("数据已过期"), color: DSTheme.warning)
+                    }
+                }
             }
             Text(room.roomCode)
                 .font(.system(size: 34, weight: .bold, design: .monospaced))
@@ -197,7 +434,6 @@ struct PracticeRoomView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(tr("房间码"))
         .accessibilityValue(room.roomCode)
-        .accessibilityHint(tr("房主提供的六位数字房间码"))
     }
 
     private var localSummary: some View {
@@ -258,8 +494,10 @@ struct PracticeRoomView: View {
                     if member.isSimulated {
                         DSBadge(text: tr("模拟"), color: DSTheme.warning, symbol: "sparkles")
                     }
-                    if !member.roomConnected {
+                    if member.presenceState == .offline {
                         DSBadge(text: tr("房间离线"), color: DSTheme.warning)
+                    } else if member.presenceState == .unknown {
+                        DSBadge(text: tr("在线状态未知"), color: DSTheme.textSecondary)
                     }
                 }
             }
@@ -278,6 +516,7 @@ struct PracticeRoomView: View {
 
     @ViewBuilder
     private func memberStation(_ member: PracticeRoomMember) -> some View {
+        let allowUnassign = room.topologySnapshot.canUnassignStations
         if room.isHost {
             HStack(spacing: 8) {
                 stationDot(member.station)
@@ -290,7 +529,8 @@ struct PracticeRoomView: View {
                             room.assign(memberID: member.id, station: station)
                         }
                     ),
-                    options: [DSSelectOption(value: -1, label: tr("未分配"))] + AllianceStation.allCases.map { station in
+                    options: (allowUnassign || member.station == nil ? [DSSelectOption(value: -1, label: tr("未分配"), isEnabled: allowUnassign)] : [])
+                    + AllianceStation.allCases.map { station in
                         if let owner = room.stationOwner(for: station, excluding: member.id) {
                             return DSSelectOption(
                                 value: Int(station.rawValue),
@@ -301,9 +541,6 @@ struct PracticeRoomView: View {
                         return DSSelectOption(value: Int(station.rawValue), label: stationLabel(station))
                     }
                 )
-                .accessibilityLabel(tr("%@ 联盟站位", member.name))
-                .accessibilityValue(stationLabel(member.station))
-                .accessibilityHint(tr("选择红蓝联盟与 1 至 3 号站位，或保持未分配；已被占用的站位不可选"))
             }
             .frame(minWidth: 170, maxWidth: 240)
         } else {
@@ -314,10 +551,6 @@ struct PracticeRoomView: View {
                     .foregroundStyle(stationColor(member.station))
                     .lineLimit(2)
             }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(tr("%@ 联盟站位", member.name))
-            .accessibilityValue(stationLabel(member.station))
-            .accessibilityHint(tr("站位由房主分配"))
         }
     }
 
@@ -340,6 +573,12 @@ struct PracticeRoomView: View {
                     readyButton
                     hostStartControls
                 }
+            }
+            if !room.isPreviewMode {
+                Text(tr("本机房间就绪状态已接入真实协议；自动使能同步开赛在 SwiftUI 端未启用，机器人的使能与急停完全由底部本机安全栏裁决。"))
+                    .font(.caption)
+                    .foregroundStyle(DSTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if room.isHost {
                 VStack(alignment: .leading, spacing: 3) {
@@ -369,31 +608,25 @@ struct PracticeRoomView: View {
                   systemImage: room.localMember?.isReady == true ? "xmark.circle" : "checkmark.circle")
         }
         .buttonStyle(DSActionStyle(color: DSTheme.success, prominent: room.localMember?.isReady != true))
-        .disabled(room.localMember == nil)
-        .accessibilityLabel(room.localMember.map { tr("%@ 准备状态", $0.name) } ?? tr("本机准备状态"))
-        .accessibilityValue(room.localMember?.isReady == true ? tr("已准备") : tr("未准备"))
-        .accessibilityHint(room.localMember?.isReady == true
-            ? tr("取消本机准备状态")
-            : tr("将本机标记为已准备"))
+        .disabled(room.localMember == nil || room.isHostLostOrStale)
     }
 
     @ViewBuilder
     private var hostStartControls: some View {
-        if room.isHost {
-            Button {
-                room.startMatch()
-            } label: {
-                Label(tr("开始比赛"), systemImage: "flag.checkered")
+        if room.isPreviewMode {
+            if room.isHost {
+                Button {
+                    room.startMatch()
+                } label: {
+                    Label(tr("开始比赛"), systemImage: "flag.checkered")
+                }
+                .buttonStyle(DSActionStyle(color: DSTheme.success, prominent: true))
+                .disabled(!room.canStart)
+            } else if room.localMember?.isReady == true {
+                Text(tr("等待房主开始"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(DSTheme.textSecondary)
             }
-            .buttonStyle(DSActionStyle(color: DSTheme.success, prominent: true))
-            .disabled(!room.canStart)
-            .accessibilityHint(room.canStart
-                ? tr("按本轮已准备的 DS 开始比赛")
-                : tr("房主准备且本轮有已准备 DS 后才能开始"))
-        } else if room.localMember?.isReady == true {
-            Text(tr("等待房主开始"))
-                .font(.system(size: 12))
-                .foregroundStyle(DSTheme.textSecondary)
         }
     }
 
@@ -418,10 +651,12 @@ struct PracticeRoomView: View {
                 ForEach(PracticeRoomPhase.allCases) { phase in
                     scheduleRow(phase)
                 }
-                Text(tr("时间表仅保存在本机内存，不会发送给其他 DS。"))
-                    .font(.caption)
-                    .foregroundStyle(DSTheme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                if room.isPreviewMode {
+                    Text(tr("时间表仅保存在本机内存，不会发送给其他 DS。"))
+                        .font(.caption)
+                        .foregroundStyle(DSTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
@@ -464,11 +699,6 @@ struct PracticeRoomView: View {
                 .monospacedDigit()
         }
         .disabled(!editable)
-        .accessibilityLabel(phaseTitle(phase))
-        .accessibilityValue(tr("%d 秒", seconds))
-        .accessibilityHint(editable
-            ? tr("调整%@时长，单位为秒", phaseTitle(phase))
-            : tr("只读：你没有此阶段的时长编辑权限"))
     }
 
     private var readOnlyLabel: some View {
@@ -510,13 +740,6 @@ struct PracticeRoomView: View {
                                 Text(phaseTitle(phase))
                             }
                             .toggleStyle(.checkbox)
-                            .accessibilityLabel(tr("允许 %@ 修改 %@ 的时长",
-                                                   target.name,
-                                                   phaseTitle(phase)))
-                            .accessibilityValue(binding.wrappedValue
-                                ? tr("允许")
-                                : tr("不允许"))
-                            .accessibilityHint(tr("授予或撤销该 DS 修改此阶段时长的权限"))
                         }
                     }
                 }
@@ -526,7 +749,7 @@ struct PracticeRoomView: View {
 
     @ViewBuilder
     private var demoPanel: some View {
-        if room.stage == .lobby || room.stage == .running {
+        if room.isPreviewMode && (room.stage == .lobby || room.stage == .running) {
             DSPanel(title: tr("本地演示控制"),
                     subtitle: tr("仅推进本机界面，不会连接、使能或控制任何机器人。")) {
                 if room.stage == .running {
@@ -543,10 +766,6 @@ struct PracticeRoomView: View {
                                 Label(tr("结束演示"), systemImage: "flag.checkered")
                             }
                         }
-                        Text(tr("剩余时间为当前阶段的剩余值，不会自动倒计时；请用「推进阶段」手动切换。"))
-                            .font(.caption)
-                            .foregroundStyle(DSTheme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
                         Text(tr("演示不会推进机器人控制环，也不会改变真实使能状态。"))
                             .font(.caption)
                             .foregroundStyle(DSTheme.textSecondary)
@@ -554,7 +773,6 @@ struct PracticeRoomView: View {
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 12) {
-                        // Simulation scenario presets & device count controls (1-6)
                         VStack(alignment: .leading, spacing: 6) {
                             Text(tr("模拟场景"))
                                 .font(.system(size: 11, weight: .semibold))
@@ -590,17 +808,10 @@ struct PracticeRoomView: View {
                         Divider()
 
                         if !room.isHost, room.localMember?.isReady == true {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Button {
-                                    room.simulateHostStart()
-                                } label: {
-                                    Label(tr("模拟房主开始"), systemImage: "play.circle")
-                                }
-                                .accessibilityHint(tr("仅在本机进入比赛演示，不使能机器人"))
-                                Text(tr("模拟开始后由本地演示控制推进阶段。"))
-                                    .font(.caption)
-                                    .foregroundStyle(DSTheme.textSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
+                            Button {
+                                room.simulateHostStart()
+                            } label: {
+                                Label(tr("模拟房主开始"), systemImage: "play.circle")
                             }
                         } else {
                             Text(room.isHost
@@ -608,7 +819,6 @@ struct PracticeRoomView: View {
                                 : tr("准备就绪后可模拟房主开始。"))
                                 .font(.system(size: 12))
                                 .foregroundStyle(DSTheme.textSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -647,7 +857,9 @@ struct PracticeRoomView: View {
                 }
             }
             topologyPanel
-            demoPanel
+            if room.isPreviewMode {
+                demoPanel
+            }
         }
     }
 
@@ -686,23 +898,22 @@ struct PracticeRoomView: View {
 
     private var finished: some View {
         VStack(alignment: .leading, spacing: 16) {
-            DSPanel(title: tr("预览已结束")) {
+            DSPanel(title: room.isPreviewMode ? tr("预览已结束") : tr("本轮已结束")) {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(tr("本轮比赛已在本地结束。"))
-                        .font(.system(size: 13))
                     Text(tr("房间保留，可重新准备下一轮。"))
                         .font(.system(size: 12))
                         .foregroundStyle(DSTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                     roomCodeLine
                     HStack(spacing: 12) {
-                        Button {
-                            room.returnToLobby()
-                        } label: {
-                            Label(tr("返回大厅"), systemImage: "arrow.uturn.backward")
+                        if room.isPreviewMode || room.isHost {
+                            Button {
+                                room.returnToLobby()
+                            } label: {
+                                Label(tr("返回大厅"), systemImage: "arrow.uturn.backward")
+                            }
+                            .buttonStyle(DSActionStyle(color: DSTheme.accent, prominent: true))
                         }
-                        .buttonStyle(DSActionStyle(color: DSTheme.accent, prominent: true))
-                        .accessibilityHint(tr("回到本地大厅，准备下一轮"))
                         Spacer(minLength: 12)
                         leaveButton
                     }
@@ -721,19 +932,29 @@ struct PracticeRoomView: View {
                 .font(.system(size: 13, weight: .semibold, design: .monospaced))
                 .monospacedDigit()
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(tr("房间码"))
-        .accessibilityValue(room.roomCode)
-        .accessibilityHint(tr("房主提供的六位数字房间码"))
     }
 
     private var leaveButton: some View {
         Button {
             room.leaveRoom()
         } label: {
-            Label(tr("离开房间"), systemImage: "rectangle.portrait.and.arrow.right")
+            Label(room.isHost && !room.isPreviewMode ? tr("关闭房间") : tr("离开房间"),
+                  systemImage: "rectangle.portrait.and.arrow.right")
         }
-        .accessibilityHint(tr("退出本地房间并清空房间状态"))
+    }
+
+    private var displayNameBinding: Binding<String> {
+        Binding(
+            get: { room.displayNameInput },
+            set: { room.updateDisplayName($0) }
+        )
+    }
+
+    private var hostAddressBinding: Binding<String> {
+        Binding(
+            get: { room.hostAddressInput },
+            set: { room.updateHostAddressInput($0) }
+        )
     }
 
     private var codeInputBinding: Binding<String> {
@@ -774,8 +995,8 @@ struct PracticeRoomView: View {
     }
 
     private var joinStatusText: String {
-        if room.canJoin {
-            return tr("可以加入")
+        if room.codeInput.count == 6 {
+            return room.canJoin ? tr("可以加入") : tr("请先搜索或填写房主 IP")
         }
         return tr("还需 %d 位数字", max(0, 6 - room.codeInput.count))
     }
@@ -790,32 +1011,25 @@ struct PracticeRoomView: View {
             color: stationColor(station),
             symbol: station == nil ? "circle.dashed" : "flag.fill"
         )
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(tr("%@ 联盟站位", member.name))
-            .accessibilityValue(stationLabel(station))
-            .accessibilityHint(tr("站位由房主分配"))
     }
 
     private func readyBadge(_ member: PracticeRoomMember) -> some View {
         let isReady = member.isReady
-        let isLocal = room.localMember?.id == member.id
-        return DSBadge(text: isReady ? tr("已准备") : tr("未准备"),
-                       color: isReady ? DSTheme.success : DSTheme.textSecondary,
-                       symbol: isReady ? "checkmark.circle.fill" : "circle")
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(tr("%@ 准备状态", member.name))
-            .accessibilityValue(isReady ? tr("已准备") : tr("未准备"))
-            .accessibilityHint(isLocal ? tr("准备状态由本机确认") : tr("准备状态由该 DS 确认"))
-    }
-
-    private func stationLabel(_ station: AllianceStation?) -> String {
-        guard let station else { return tr("未分配") }
-        return "\(station.isRed ? tr("红方") : tr("蓝方")) \(station.number)"
+        return DSBadge(
+            text: isReady ? tr("已准备") : tr("未准备"),
+            color: isReady ? DSTheme.success : DSTheme.textSecondary,
+            symbol: isReady ? "checkmark.circle.fill" : "circle"
+        )
     }
 
     private func stationColor(_ station: AllianceStation?) -> Color {
         guard let station else { return DSTheme.textSecondary }
         return DSTheme.allianceColor(for: station)
+    }
+
+    private func stationLabel(_ station: AllianceStation?) -> String {
+        guard let station else { return tr("未分配") }
+        return "\(station.isRed ? tr("红") : tr("蓝")) \(station.number)"
     }
 
     private func phaseTitle(_ phase: PracticeRoomPhase) -> String {
@@ -827,7 +1041,6 @@ struct PracticeRoomView: View {
     }
 
     private func clock(_ seconds: Int) -> String {
-        let value = max(0, seconds)
-        return String(format: "%d:%02d", value / 60, value % 60)
+        String(format: "%d:%02d", max(0, seconds) / 60, max(0, seconds) % 60)
     }
 }

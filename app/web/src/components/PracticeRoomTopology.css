@@ -43,6 +43,44 @@
   color: var(--text-secondary);
 }
 
+/* ---------- E-Stop & Freshness Strip ---------- */
+.topo-safety-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warning) 10%, var(--card));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 40%, transparent);
+}
+.topo-safety-strip.tone-danger {
+  background: color-mix(in srgb, var(--danger) 10%, var(--card));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 44%, transparent);
+}
+.topo-safety-strip-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+.topo-safety-strip-title {
+  font-size: 11px;
+  line-height: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.topo-safety-strip-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.topo-safety-strip-note {
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--text-secondary);
+}
+
 .topo-stage-wrap {
   position: relative;
   width: 100%;
@@ -288,6 +326,13 @@
   opacity: 0.72;
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warning) 55%, var(--line));
 }
+.topo-computer.is-stale {
+  opacity: 0.78;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text-secondary) 48%, var(--line));
+}
+.topo-computer.is-estop {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--danger) 75%, transparent), 0 1px 4px color-mix(in srgb, var(--danger) 14%, transparent);
+}
 .topo-computer:focus-visible {
   box-shadow: inset 0 0 0 2px var(--focus-ring);
 }
@@ -343,6 +388,11 @@
 }
 .topo-conn-dot.online { background: var(--success); }
 .topo-conn-dot.offline { background: var(--warning); }
+.topo-conn-dot.unknown {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.25px var(--text-secondary);
+  opacity: 0.75;
+}
 
 .topo-os-tag {
   white-space: nowrap;
@@ -385,6 +435,14 @@
 .topo-mini-tag.sim {
   color: var(--warning);
   background: color-mix(in srgb, var(--warning) 14%, transparent);
+}
+.topo-mini-tag.estop {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 15%, transparent);
+}
+.topo-mini-tag.stale {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 15%, transparent);
 }
 
 /* ---------- Robot Chips (outside circle / outside alliance) ---------- */

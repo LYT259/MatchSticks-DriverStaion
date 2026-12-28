@@ -32,6 +32,7 @@ registerTranslations({
   "链路中断与机器人状态": "Link Drops & Robot States",
   "单机建房（未分配）": "1 Host (Unassigned)",
   "普通成员视角": "Member Perspective",
+  "急停锁存与过期未知": "E-Stop & Stale States",
   "6 台不同系统电脑沿虚线圆圈排列，房主不默认红 1，展示三路/双路/单路通信与圆外机器人。":
     "6 computers with distinct OS badges around the dashed circle; host is not defaulted to Red 1; shows 1/2/3-way links and outer robots.",
   "部分电脑移入红蓝联盟，其余留在圆圈上，验证跨区域连线与机器人外侧布局。":
@@ -44,6 +45,8 @@ registerTranslations({
     "Newly created room with only the host on the dashed circle, not Red 1, and robot disconnected.",
   "非房主只读视角：查看全部电脑、联盟与链路，不可拖拽/修改他人站位或踢人。":
     "Read-only participant view: inspect computers, alliances, and links without host assignment controls.",
+  "演示本机急停锁存、已收到远端锁存报告、最后已知状态过期与对端状态未知（不显示未经确认的全场已停止）。":
+    "Demonstrates local E-Stop latch, remote latch report received, expired last-known state, and unknown peer status without claiming unconfirmed all-stopped.",
   "重置当前场景": "Reset Scenario",
 });
 

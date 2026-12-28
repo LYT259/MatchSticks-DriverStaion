@@ -2,15 +2,26 @@ import AppKit
 import SwiftUI
 import DSCore
 
-// MARK: 联机练习房间状态与拓扑布局测试（2026-11-22 / 2026-12-26 §2.5 升级）
+// MARK: 联机练习房间真实接入、状态契约与拓扑布局测试（ADR-0031 P6 / 红皮书 §2.5）
 //
-// 契约测试：仅本机内存 UI 状态与纯几何布局；不涉及网络、蓝牙、机器人或 DSModel。
-// 覆盖：房间码输入与进房、未分配初始态（房主不默认红 1）、站位分配/取消/移出、1-6 台电脑、
-// 机器人五态与房间在线解耦、单/双/三路及链路中断、零遮挡几何断言、双语与入口页对齐布局。
+// 覆盖：
+// 1. 隔离模拟预览模式（未分配圆圈、站位分配/取消同步撤销 Ready、1-6 台、7 组预设含四态急停、零网络调用）
+// 2. 真实 DSCore 局域网双实例回环（建房、UDP 发现、入房、v1 站位分配、编辑授权、时长修改、本机机器人/急停观测、踢人/关房）
+// 3. ADR-0031 v2 JSON 状态契约适配器（UInt64 大整数字符串保真、OS 不猜测、未分配与取消站位、星形不伪造、过期降级未知、四态急停）
+// 4. 几何零遮挡与入口响应列布局
 
 @MainActor
 func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
-    let room = PracticeRoomState()
+    runPreviewModeTests(check)
+    runV2ContractAdapterTests(check)
+    runLiveLoopbackTransportTests(check)
+    runGeometryAndResponsiveLayoutTests(check)
+}
+
+@MainActor
+private func runPreviewModeTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let room = PracticeRoomState(previewMode: true)
+    check(room.isPreviewMode, "preview mode initializer enters isolated preview mode")
     check(PracticeRoomPhase.allCases.map(\.rawValue) == ["auto", "transition", "teleop"],
           "room phases keep Auto, Transition, Teleop order")
     check(PracticeRoomPhase.allCases.allSatisfy { $0.id == $0 },
@@ -34,7 +45,7 @@ func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
     check(room.codeInput == "026451", "code input keeps the leading zero, drops non-digits, and caps at six")
     room.updateCodeInput("12345678")
     check(room.codeInput == "123456", "code input keeps only the first six digits")
-    check(room.canJoin, "six digits can join")
+    check(room.canJoin, "six digits can join in preview mode")
     room.updateCodeInput("02645")
     check(!room.canJoin, "five digits cannot join")
     room.updateCodeInput("abcdef")
@@ -42,7 +53,7 @@ func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
     room.joinRoom()
     check(room.stage == .entry && room.roomCode.isEmpty, "invalid join is ignored")
 
-    // Member joins room: §2.5 requires unassigned initial state (host NOT defaulted to Red 1)
+    // Member joins preview room: unassigned initial state (host NOT defaulted to Red 1)
     room.updateCodeInput("004207")
     room.joinRoom()
     check(room.stage == .lobby && room.roomCode == "004207" && room.isInRoom,
@@ -143,8 +154,8 @@ func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
     check(!room.isHost && room.localMemberID == nil && room.members.isEmpty && room.peerLinks.isEmpty,
           "leave clears host, local member, members, and peer links")
 
-    // Host creates room: §2.5 host starts UNASSIGNED (NOT Red 1)
-    let host = PracticeRoomState()
+    // Host creates preview room: host starts UNASSIGNED (NOT Red 1), station change clears Ready
+    let host = PracticeRoomState(previewMode: true)
     host.updateCodeInput("987654")
     host.createRoom()
     check(host.codeInput.isEmpty, "creating a room clears the typed code input")
@@ -173,9 +184,12 @@ func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
     host.setPermission(true, memberID: "ds-h", phase: .auto)
     check(host.editPermissions["ds-h"] == [], "the host cannot grant itself phase permissions")
 
-    // Station assignment, uniqueness, reassignment, and unassignment
+    // Station assignment, uniqueness, Ready withdrawal, reassignment, and unassignment
+    check(host.members.first { $0.id == "ds-a" }?.isReady == true, "DS A starts ready in preview")
     host.assign(memberID: "ds-h", station: .red1)
     host.assign(memberID: "ds-a", station: .blue1)
+    check(host.members.first { $0.id == "ds-a" }?.isReady == false,
+          "station change synchronously clears Ready (ADR-0031)")
     host.assign(memberID: "ds-b", station: .red2)
     host.assign(memberID: "ds-c", station: .blue2)
     check(host.stationOwner(for: .red1)?.id == "ds-h", "station owner is reported")
@@ -234,11 +248,292 @@ func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
     host.returnToLobby()
     check(host.stage == .lobby && host.members.allSatisfy { !$0.isReady }, "host return clears readiness")
     check(host.members.first { $0.id == "ds-c" }?.station == .red3, "host return preserves station assignments")
+}
 
-    // MARK: - Geometric Non-Overlap & Topology Invariant Checks (1-6 Computers × All Presets × 3 Widths)
+@MainActor
+private func runV2ContractAdapterTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    // 1. OS classification never guesses from device name
+    check(RoomComputerPlatform.classify(family: "macOS", version: "26.2", distribution: nil) == .macOS,
+          "macOS family classifies as .macOS")
+    check(RoomComputerPlatform.classify(family: "windows", version: "10.0.22631", distribution: nil) == .windows11,
+          "Windows build >= 22000 classifies as .windows11")
+    check(RoomComputerPlatform.classify(family: "windows", version: "10.0.19045", distribution: nil) == .windows10,
+          "Windows build 10240..21999 classifies as .windows10")
+    check(RoomComputerPlatform.classify(family: "windows", version: nil, distribution: nil) == .windowsOther,
+          "Windows without build classifies as .windowsOther (never guesses 10/11)")
+    check(RoomComputerPlatform.classify(family: "linux", version: "24.04", distribution: "ubuntu") == .ubuntu,
+          "Linux with ubuntu distro classifies as .ubuntu")
+    check(RoomComputerPlatform.classify(family: "linux", version: "42", distribution: "fedora") == .linuxOther,
+          "Non-Ubuntu Linux classifies as .linuxOther")
+    check(RoomComputerPlatform.classify(family: "unknown", version: nil, distribution: nil) == .unknown,
+          "Unknown OS remains .unknown")
+
+    // 2. UInt64 decimal validation & UUID normalization
+    check(RoomTopologyLiveAdapter.isValidUInt64Decimal("18446744073709551615"), "UInt64 max accepted")
+    check(!RoomTopologyLiveAdapter.isValidUInt64Decimal("18446744073709551616"), "UInt64 overflow rejected")
+    check(!RoomTopologyLiveAdapter.isValidUInt64Decimal("01"), "leading-zero decimal rejected")
+    check(RoomLocalDeviceIdentityStore.normalizeUUID("11111111-2222-4333-8444-555555555551") != nil, "valid UUID accepted")
+    check(RoomLocalDeviceIdentityStore.normalizeUUID("aa:bb:cc:dd:ee:ff") == nil, "MAC rejected as deviceID")
+
+    // 3. Golden ADR-0031 v2 JSON contract parsing
+    let goldenJSON = """
+    {
+      "schemaVersion": 2,
+      "protocol": "msrm-v2",
+      "roomID": "18446744073709551614",
+      "roomCode": "004218",
+      "revision": "90071992547409999",
+      "localMemberID": 1,
+      "source": "v2Authority",
+      "updatedAtMs": "1797240005000",
+      "stale": false,
+      "members": [
+        {
+          "memberID": 1,
+          "isHost": true,
+          "device": {
+            "deviceID": "11111111-2222-4333-8444-555555555551",
+            "displayName": "Win11-FakeName",
+            "os": { "family": "unknown", "version": null, "distribution": null }
+          },
+          "station": null,
+          "ready": false,
+          "presence": { "state": "online", "evidence": "localDirect", "updatedAtMs": "1797240005000", "stale": false },
+          "roomLinks": [
+            { "peerMemberID": 2, "kind": "ethernet", "state": "available", "updatedAtMs": "1797240005000", "stale": false },
+            { "peerMemberID": 2, "kind": "wifi", "state": "available", "updatedAtMs": "1797240005000", "stale": false },
+            { "peerMemberID": 3, "kind": "wifi", "state": "connecting", "updatedAtMs": "1797240005000", "stale": false }
+          ],
+          "robot": { "connection": "connected", "linkKind": "ethernet", "evidence": "localDirect", "updatedAtMs": "1797240005000", "stale": false },
+          "emergency": { "state": "latched", "originMemberID": 1, "incidentSequence": "18446744073709551610", "evidence": "localDirect", "updatedAtMs": "1797240005000", "stale": false, "lastKnownState": "latched" }
+        },
+        {
+          "memberID": 2,
+          "isHost": false,
+          "device": {
+            "deviceID": "11111111-2222-4333-8444-555555555552",
+            "displayName": "Peer-A",
+            "os": { "family": "windows", "version": "10.0.22631", "distribution": null }
+          },
+          "station": 3,
+          "ready": true,
+          "presence": { "state": "online", "evidence": "hostReport", "updatedAtMs": "1797240005000", "stale": false },
+          "roomLinks": [
+            { "peerMemberID": 1, "kind": "ethernet", "state": "available", "updatedAtMs": "1797240005000", "stale": false },
+            { "peerMemberID": 1, "kind": "wifi", "state": "available", "updatedAtMs": "1797240005000", "stale": false }
+          ],
+          "robot": { "connection": "connected", "linkKind": "wifi", "evidence": "hostReport", "updatedAtMs": "1797240005000", "stale": false },
+          "emergency": { "state": "latched", "originMemberID": 2, "incidentSequence": "18446744073709551611", "evidence": "hostReport", "updatedAtMs": "1797240005000", "stale": false, "lastKnownState": "latched" }
+        },
+        {
+          "memberID": 3,
+          "isHost": false,
+          "device": {
+            "deviceID": null,
+            "displayName": "Peer-B",
+            "os": { "family": "linux", "version": "24.04", "distribution": "ubuntu" }
+          },
+          "station": 1,
+          "ready": false,
+          "presence": { "state": "online", "evidence": "hostReport", "updatedAtMs": "1797240001000", "stale": true },
+          "roomLinks": [
+            { "peerMemberID": 1, "kind": "wifi", "state": "down", "updatedAtMs": "1797240001000", "stale": true }
+          ],
+          "robot": { "connection": "connected", "linkKind": "ethernet", "evidence": "hostReport", "updatedAtMs": "1797240001000", "stale": true },
+          "emergency": { "state": "latched", "originMemberID": null, "incidentSequence": null, "evidence": "hostReport", "updatedAtMs": "1797240001000", "stale": true, "lastKnownState": "latched" }
+        }
+      ]
+    }
+    """
+    let obs = PracticeRoomLocalObservation(teamNumber: 1234, commState: .connected(host: "10.12.34.2"), estopEngaged: true, canEnable: false)
+    let snap = RoomTopologyLiveAdapter.buildFromV2JSON(
+        Data(goldenJSON.utf8),
+        localObservation: obs,
+        viewerIsHost: true,
+        canAssignStations: true,
+        canKickMembers: true
+    )
+    check(snap != nil, "valid ADR-0031 v2 JSON decodes cleanly")
+    if let snap {
+        check(!snap.isSimulatedPreview, "v2 live adapter snapshot is NOT simulated")
+        check(snap.protocolKind == .msrmV2 && snap.canUnassignStations, "v2 host enables station unassign")
+        check(snap.roomID == "18446744073709551614" && snap.revision == "90071992547409999",
+              "UInt64 decimal strings preserved beyond JS MAX_SAFE_INTEGER")
+        check(snap.peerLinks.map(\.id) == ["1-2", "1-3"],
+              "star topology never fabricates direct 2-3 member links")
+        check(snap.peerLinks.first { $0.id == "1-2" }?.transports.map(\.kind) == [.ethernet, .wifi],
+              "multi-link peer displays established transports side-by-side")
+        check(snap.peerLinks.first { $0.id == "1-3" }?.transports.first?.status == .interrupted,
+              "conflicting link states resolve conservatively")
+
+        let m1 = snap.members.first { $0.id == "1" }
+        let m2 = snap.members.first { $0.id == "2" }
+        let m3 = snap.members.first { $0.id == "3" }
+        check(m1?.station == nil && m1?.platform == .unknown,
+              "host station respects null and never guesses Windows from display name Win11-FakeName")
+        check(m1?.emergencyDisplayKind == .localLatched && m1?.emergencyIncidentSequence == "18446744073709551610",
+              "local E-Stop classified as localLatched with UInt64 sequence")
+        check(m2?.emergencyDisplayKind == .remoteLatched,
+              "fresh remote E-Stop report classified as remoteLatched")
+        check(m3?.presenceState == .unknown && m3?.roomConnected == false,
+              "stale peer degrades presence to unknown (never stays green)")
+        check(m3?.robotState == .unknown && m3?.emergencyDisplayKind == .staleExpired && m3?.emergencyLastKnownState == .latched,
+              "stale peer degrades robot to unknown and E-Stop to staleExpired while retaining lastKnownState")
+    }
+}
+
+@MainActor
+private func runLiveLoopbackTransportTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let fastTimings = MatchRoomTimings()
+
+    let host = PracticeRoomState(
+        previewMode: false,
+        bindingOverride: .loopback,
+        port: 0,
+        timings: fastTimings,
+        discoveryTimeout: 0.4,
+        deviceID: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee1",
+        localOSVersion: "26.2"
+    )
+    defer { host.shutdown() }
+
+    check(!host.isPreviewMode, "default PracticeRoomState runs in real .live mode")
+    host.updateDisplayName("Host-1234")
+    host.updateLocalObservation(PracticeRoomLocalObservation(
+        teamNumber: 1234,
+        commState: .connected(host: "10.12.34.2"),
+        estopEngaged: false,
+        canEnable: true
+    ))
+    host.createRoom()
+    check(host.stage == .lobby && host.isHost && host.roomCode.count == 6,
+          "live host creates real DSCore LAN room with 6-digit code")
+    guard let boundPort = host.actualBoundPort, boundPort > 0 else {
+        check(false, "live host must bind an actual loopback TCP port")
+        return
+    }
+    let hostTopoInitial = host.topologySnapshot
+    check(!hostTopoInitial.isSimulatedPreview && hostTopoInitial.protocolKind == .msrmV1,
+          "live v1 host topology is non-simulated msrm-v1")
+    check(!hostTopoInitial.canUnassignStations,
+          "live v1 room does not force v2 unassign semantics")
+    check(hostTopoInitial.members.first?.deviceID == "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee1",
+          "live local host exposes its UUID deviceID")
+    check(hostTopoInitial.members.first?.platform == .macOS && hostTopoInitial.members.first?.osVersion == "26.2",
+          "live local host reports actual macOS version")
+    check(hostTopoInitial.members.first?.robotState == .connected && hostTopoInitial.members.first?.robotLabel == "1234",
+          "live local host reflects real DSModel robot connection")
+
+    // Join second live PracticeRoomState instance over real loopback TCP
+    let member = PracticeRoomState(
+        previewMode: false,
+        bindingOverride: .loopback,
+        port: boundPort,
+        timings: fastTimings,
+        discoveryTimeout: 0.4,
+        deviceID: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee2",
+        localOSVersion: "26.2"
+    )
+    var memberSafetyDisabled = false
+    member.onSafetyDisable = { memberSafetyDisabled = true }
+    defer { member.shutdown() }
+
+    member.updateDisplayName("Member-254")
+    member.updateCodeInput(host.roomCode)
+    member.updateHostAddressInput("127.0.0.1")
+    check(member.canJoin, "live member with valid code + loopback IP can join")
+    member.joinRoom()
+
+    // Wait up to 2.0s for real TCP handshake & snapshot sync
+    let joinDeadline = Date().addingTimeInterval(2.0)
+    while Date() < joinDeadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        host.refreshLiveProjection()
+        member.refreshLiveProjection()
+        if host.members.count == 2 && member.stage == .lobby && member.members.count == 2 {
+            break
+        }
+    }
+
+    check(host.members.count == 2 && member.stage == .lobby && member.members.count == 2,
+          "live host and member complete real TCP handshake and synchronize 2 members")
+
+    if let memberInfo = host.members.first(where: { !$0.isHost }) {
+        let memberTopo = member.topologySnapshot
+        check(memberTopo.peerLinks.count == 1 && memberTopo.peerLinks[0].transports.map(\.kind) == [.lan],
+              "live v1 room reports honest single .lan link (never fabricates Bluetooth/multi-link)")
+        check(memberTopo.members.first(where: { $0.isHost })?.platform == .unknown,
+              "live v1 remote peer OS stays .unknown (never guessed)")
+        check(memberTopo.members.first(where: { $0.isHost })?.robotState == .unknown,
+              "live v1 remote peer robot state stays .unknown")
+
+        // Real host assigns station & edits duration & grants phase
+        host.assign(memberID: memberInfo.id, station: .blue2)
+        host.setDuration(25, for: .auto)
+        host.setPermission(true, memberID: memberInfo.id, phase: .teleop)
+
+        let syncDeadline = Date().addingTimeInterval(1.5)
+        while Date() < syncDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+            host.refreshLiveProjection()
+            member.refreshLiveProjection()
+            if member.localMember?.station == .blue2 && member.duration(for: .auto) == 25 && member.canEdit(phase: .teleop) {
+                break
+            }
+        }
+        check(member.localMember?.station == .blue2, "live v1 host station assignment propagates over TCP")
+        check(member.duration(for: .auto) == 25, "live v1 shared schedule duration propagates over TCP")
+        check(member.canEdit(phase: .teleop) && !member.canEdit(phase: .auto),
+              "live v1 host edit grants propagate accurately to member")
+
+        // Local E-Stop observation immediately surfaces as localLatched without claiming remote stopped
+        member.updateLocalObservation(PracticeRoomLocalObservation(
+            teamNumber: 254,
+            commState: .idle,
+            estopEngaged: true,
+            canEnable: false
+        ))
+        let estopTopo = member.topologySnapshot
+        check(estopTopo.members.first(where: \.isLocal)?.emergencyDisplayKind == .localLatched,
+              "local DSModel estopEngaged surfaces as localLatched")
+        check(estopTopo.members.first(where: \.isHost)?.emergencyDisplayKind == .unknown,
+              "remote peer emergency stays unknown when unconfirmed")
+    }
+
+    // Preview isolation check: entering preview stops nothing in host, exits back to clean live mode
+    let previewSwitch = PracticeRoomState(previewMode: false, bindingOverride: .loopback, port: 0)
+    defer { previewSwitch.shutdown() }
+    previewSwitch.enterPreviewMode(preset: .v2EmergencyAndStale)
+    check(previewSwitch.isPreviewMode && previewSwitch.topologySnapshot.isSimulatedPreview,
+          "explicit preview mode marks snapshot as simulated")
+    check(previewSwitch.topologySnapshot.members.contains { $0.emergencyDisplayKind == .localLatched }
+          && previewSwitch.topologySnapshot.members.contains { $0.emergencyDisplayKind == .remoteLatched }
+          && previewSwitch.topologySnapshot.members.contains { $0.emergencyDisplayKind == .staleExpired }
+          && previewSwitch.topologySnapshot.members.contains { $0.emergencyDisplayKind == .unknown },
+          "v2EmergencyAndStale preset covers all 4 ADR-0031 E-Stop display categories")
+    previewSwitch.exitPreviewMode()
+    check(!previewSwitch.isPreviewMode && previewSwitch.stage == .entry && previewSwitch.members.isEmpty,
+          "exiting preview returns cleanly to empty live entry state")
+
+    // Shut down host and verify member receives close/disable cleanly
+    host.leaveRoom()
+    let endDeadline = Date().addingTimeInterval(1.5)
+    while Date() < endDeadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        member.refreshLiveProjection()
+        if member.stage == .entry || memberSafetyDisabled {
+            break
+        }
+    }
+    check(member.stage == .entry || member.isHostLostOrStale,
+          "closing live host cleanly ends or marks stale on connected member")
+}
+
+@MainActor
+private func runGeometryAndResponsiveLayoutTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
     let widths: [CGFloat] = [490, 764, 823, 1163]
     for preset in PracticeRoomSimulationPreset.allCases {
-        let sim = PracticeRoomState()
+        let sim = PracticeRoomState(previewMode: true)
         sim.createRoom()
         sim.applyPreset(preset)
         let snap = sim.topologySnapshot
@@ -277,7 +572,7 @@ func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
 
     // Also test 1..6 computer counts (all unassigned) across all widths
     for count in 1...6 {
-        let sim = PracticeRoomState()
+        let sim = PracticeRoomState(previewMode: true)
         sim.createRoom()
         sim.setSimulatedMemberCount(count)
         check(sim.members.count == count, "setSimulatedMemberCount(\(count)) sets exact member count")
@@ -287,7 +582,7 @@ func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
         }
     }
 
-    // MARK: - Responsive Entry Column Alignment Check
+    // Responsive Entry Column Alignment Check
     let wideHost = NSHostingView(rootView: PracticeRoomResponsiveColumnsLayout(minColumnWidth: 300, spacing: 16) {
         Color.clear.frame(minHeight: 80)
         Color.clear.frame(minHeight: 160)
@@ -311,7 +606,6 @@ private func verifyTopologyGeometry(
     label: String,
     check: @MainActor (@autoclosure () -> Bool, String) -> Void
 ) {
-    // 1. No two computer cards overlap
     for i in 0..<layout.computers.count {
         for j in (i + 1)..<layout.computers.count {
             let a = layout.computers[i]
@@ -321,7 +615,6 @@ private func verifyTopologyGeometry(
         }
     }
 
-    // 2. No computer card overlaps any robot chip, and no two robot chips overlap
     for i in 0..<layout.computers.count {
         let a = layout.computers[i]
         for j in 0..<layout.computers.count {
@@ -333,7 +626,6 @@ private func verifyTopologyGeometry(
                       "[\(label)] robots \(a.member.id) and \(b.member.id) must not overlap")
             }
         }
-        // Robot outer placement invariant:
         if let station = a.member.station {
             if station.isRed {
                 check(a.robotRect.maxX < layout.redAllianceRect.minX,
@@ -349,7 +641,6 @@ private func verifyTopologyGeometry(
         }
     }
 
-    // 3. Peer link badges never overlap computer cards, robot chips, or sibling peer badges
     for i in 0..<layout.peerLinks.count {
         let pl = layout.peerLinks[i]
         for c in layout.computers {
