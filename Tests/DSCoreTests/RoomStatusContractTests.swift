@@ -224,7 +224,8 @@ private func roomStatusContractOSAndDeviceIdentityTests() {
     check(first == second, "persistent deviceID stays stable across reloads")
     check(RoomDeviceIDValidator.normalize(first) == first, "persistent deviceID is canonical lowercase UUID")
 
-    // 模拟 linkItem 不可用（Windows 路径）：回退 moveItem 同样持久落盘并保持跨次一致
+    // 模拟 POSIX 平台上 linkItem 失败时的回退路径（Windows 路径直接走 moveItem）
+    #if !os(Windows)
     final class LinkFailingFileManager: FileManager {
         override func linkItem(at srcURL: URL, to dstURL: URL) throws {
             throw CocoaError(.featureUnsupported)
@@ -236,6 +237,7 @@ private func roomStatusContractOSAndDeviceIdentityTests() {
     let fallbackSecond = RoomLocalDeviceIdentity.loadOrCreate(at: fallbackURL, fileManager: fallbackFM)
     check(fallbackFirst == fallbackSecond && RoomDeviceIDValidator.normalize(fallbackFirst) == fallbackFirst,
           "deviceID persists via moveItem fallback when linkItem is unsupported (#558)")
+    #endif
 
     // 损坏文件自动替换为新的合法随机 UUID
     try? Data("00:11:22:33:44:55\n".utf8).write(to: fileURL)
