@@ -14,6 +14,27 @@ private func multilinkPackets(_ fixture: MatchRoomMultilinkSixNodeFixture,
     return fixture.network.packetsSent
 }
 
+/// #562 定向用：一对已互认 membership / attachment 的房主与成员，窗口与命令结果容量可调
+private func multilinkReplayPair(replayWindow: Int, commandResults: Int, receivedRanges: Int = 256,
+                                 memberIndex: Int = 2)
+    -> (host: MatchRoomMultilinkNode, member: MatchRoomMultilinkNode) {
+    let roomID = MatchRoomID(rawValue: 0x6162_6364_6566_6768)
+    let device = MatchRoomMultilinkDevice(deviceID: "replay-window", displayName: "Replay Window",
+                                          os: MatchRoomMultilinkOS(family: "sim", version: "1", distribution: nil))
+    let host = MatchRoomMultilinkNode(roomID: roomID, memberID: .host, membershipID: "host-membership", device: device,
+                                      stage: .inRoom, replayWindowCapacity: replayWindow,
+                                      commandResultCapacity: commandResults, receivedRangeCapacity: receivedRanges)
+    let member = MatchRoomMultilinkNode(roomID: roomID, memberID: multilinkID(memberIndex),
+                                        membershipID: "member-\(memberIndex)-membership",
+                                        device: device, stage: .inRoom, replayWindowCapacity: replayWindow,
+                                        commandResultCapacity: commandResults, receivedRangeCapacity: receivedRanges)
+    host.membershipByPeer[member.memberID] = member.membershipID
+    host.attachmentByPeer[member.memberID] = member.attachmentID
+    member.membershipByPeer[.host] = host.membershipID
+    member.attachmentByPeer[.host] = host.attachmentID
+    return (host, member)
+}
+
 func matchRoomMultilinkRoutingTests() {
     let fixture = MatchRoomMultilinkSixNodeFixture(seed: 7)
     fixture.deliverAll()
@@ -161,6 +182,275 @@ func matchRoomMultilinkReplicationTests() {
           "the same message key with different content fails closed")
     check(member.stateApplicationCount == applications,
           "conflicting content never overwrites the accepted state")
+
+    // #562：ADR-0031 §2 有界滑动窗口。按（发送者、membership、attachment）隔离，随高水位前移；
+    // 窗口内重复键返回首次结果，窗口外旧消息不执行。这里用容量 4 / 2 把每种情形钉死。
+    do {
+        let pair = multilinkReplayPair(replayWindow: 4, commandResults: 2)
+        let host = pair.host
+        let member = pair.member
+        var clock: TimeInterval = 10
+        func deliver(_ message: MatchRoomMultilinkMessage, to node: MatchRoomMultilinkNode) {
+            clock += 0.01
+            node.receive(message, from: message.key.senderID, on: .ethernet, at: clock)
+        }
+        func readyCommand(_ ready: Bool, from sender: MatchRoomMultilinkNode) -> MatchRoomMultilinkMessage {
+            var message = sender.makeMessage(.ready)
+            message.payload = .readyRequest(ready)
+            return message
+        }
+        func result(_ id: UInt64, _ outcome: MatchRoomMultilinkCommandResult.Outcome, _ revision: UInt64) -> MatchRoomMultilinkCommandResult {
+            MatchRoomMultilinkCommandResult(messageID: id, outcome: outcome, revision: revision, stateFingerprint: "\(revision)")
+        }
+        let peer = member.memberID
+
+        // 两条 Ready 命令按序到达并执行，各自留下当时的权威处理结果
+        let readyOn = readyCommand(true, from: member)
+        let readyOff = readyCommand(false, from: member)
+        deliver(readyOn, to: host)
+        host.revision = 7
+        host.stateFingerprint = "7"
+        host.settleCommandResult(from: peer, messageID: readyOn.key.messageID)
+        deliver(readyOff, to: host)
+        host.revision = 8
+        host.stateFingerprint = "8"
+        host.settleCommandResult(from: peer, messageID: readyOff.key.messageID)
+        check(host.acceptedMessageCount == 2 && host.staleMessageCount == 0,
+              "first copies of two ready commands execute once each")
+        check(host.replayWindowState(for: peer)?.retainedCommands[1]?.commandResult == result(1, .applied, 7)
+              && host.replayWindowState(for: peer)?.retainedCommands[2]?.commandResult == result(2, .applied, 8),
+              "each command keeps the authoritative result of its first processing")
+
+        // 窗口内重复：不执行，返回首次结果
+        deliver(readyOn, to: host)
+        check(host.acceptedMessageCount == 2 && host.duplicateMessageCount == 1
+              && host.lastReplayedCommandResult == result(1, .applied, 7),
+              "in-window duplicate command is not executed again and returns its first result")
+
+        // 窗口内合法乱序（4 先到、3 后到）：两条都进入业务门禁并执行
+        let third = member.makeMessage(.safetyState)
+        let fourth = member.makeMessage(.safetyState)
+        deliver(fourth, to: host)
+        deliver(third, to: host)
+        check(host.acceptedMessageCount == 4 && host.staleMessageCount == 0
+              && host.replayWindowState(for: peer)?.highWaterMessageID == 4,
+              "legitimate in-window reordering still reaches the business gates")
+
+        // 推进到高水位 10：窗口 (6, 10]，只留最后 4 份副本；6 号留在途不发
+        var inFlight: MatchRoomMultilinkMessage?
+        for _ in 0..<6 {
+            let message = member.makeMessage(.safetyState)
+            if message.key.messageID == 6 { inFlight = message } else { deliver(message, to: host) }
+        }
+        let slid = host.replayWindowState(for: peer)
+        let slidKeys = slid?.entries.keys.sorted() ?? []
+        check(slid?.highWaterMessageID == 10 && slid?.entries.count == 4 && slidKeys == [7, 8, 9, 10],
+              "window slides with the high-water mark and keeps only the last 4 copies (\(slidKeys))")
+
+        let accepted = host.acceptedMessageCount
+        // 出窗、此前到达过的命令重放：不执行，返回首次结果
+        deliver(readyOn, to: host)
+        check(host.acceptedMessageCount == accepted && host.duplicateMessageCount == 2
+              && host.lastReplayedCommandResult == result(1, .applied, 7),
+              "evicted ready command replayed outside the window returns its first result and does not execute")
+        // 出窗、此前到达过的普通消息副本：按重复处理，不执行，也没有结果可返回
+        deliver(third, to: host)
+        check(host.acceptedMessageCount == accepted && host.duplicateMessageCount == 3
+              && host.lastReplayedCommandResult == nil,
+              "evicted ordinary copy outside the window is a duplicate, never a new message")
+        // 出窗、从未到达的旧消息：只记迟到
+        if let inFlight {
+            deliver(inFlight, to: host)
+            check(host.acceptedMessageCount == accepted && host.staleMessageCount == 1 && host.outsideWindowCount == 1,
+                  "old message that never arrived is recorded late and is not executed")
+            // 同一条迟到消息经另一条链路再到：它已经到达过，按重复处理
+            deliver(inFlight, to: host)
+            check(host.acceptedMessageCount == accepted && host.staleMessageCount == 1 && host.duplicateMessageCount == 4,
+                  "a second copy of a message already recorded late is a duplicate, not late again")
+        } else {
+            check(false, "in-flight message 6 was kept back")
+        }
+
+        // 命令结果也淘汰后（容量 2）：旧命令重放仍不执行，只是不再附带结果
+        deliver(readyCommand(true, from: member), to: host)
+        deliver(readyCommand(false, from: member), to: host)
+        check(host.replayWindowState(for: peer)?.retainedCommands.count == 2
+              && host.replayWindowState(for: peer)?.retainedCommands[11]?.commandResult?.messageID == 11,
+              "retained command results stay bounded and drop the oldest first")
+        let acceptedAfterMore = host.acceptedMessageCount
+        deliver(readyOn, to: host)
+        check(host.acceptedMessageCount == acceptedAfterMore && host.lastReplayedCommandResult == nil
+              && host.duplicateMessageCount == 5,
+              "command whose result was also evicted is still never executed again")
+        let staleSoFar = host.staleMessageCount
+
+        // 不同发送者互不挤占：成员 3 的一条命令不会被成员 2 的 150 条消息挤出窗口
+        let other = multilinkReplayPair(replayWindow: 4, commandResults: 2, memberIndex: 3).member
+        host.membershipByPeer[other.memberID] = other.membershipID
+        host.attachmentByPeer[other.memberID] = other.attachmentID
+        host.revision = 20
+        host.stateFingerprint = "20"
+        let otherCommand = readyCommand(true, from: other)
+        deliver(otherCommand, to: host)
+        host.settleCommandResult(from: other.memberID, messageID: otherCommand.key.messageID)
+        let acceptedBeforeFlood = host.acceptedMessageCount
+        let duplicatesBeforeFlood = host.duplicateMessageCount
+        for _ in 0..<150 { deliver(member.makeMessage(.safetyState), to: host) }
+        deliver(otherCommand, to: host)
+        check(host.acceptedMessageCount == acceptedBeforeFlood + 150 && host.duplicateMessageCount == duplicatesBeforeFlood + 1
+              && host.staleMessageCount == staleSoFar && host.lastReplayedCommandResult == result(1, .applied, 20),
+              "another member's traffic never evicts this member's command from its own window")
+
+        // 同一成员换 attachment（重连）：旧序列的记录不带入新序列，新序列从 1 号重新开始
+        let oldAttachmentFrame = third
+        member.beginAttachment()
+        host.attachmentByPeer[peer] = member.attachmentID
+        let acceptedBeforeRejoin = host.acceptedMessageCount
+        let rejectedBeforeRejoin = host.rejectedMessageCount
+        deliver(member.makeMessage(.safetyState), to: host)
+        check(host.acceptedMessageCount == acceptedBeforeRejoin + 1 && host.staleMessageCount == staleSoFar
+              && host.replayWindowState(for: peer)?.attachmentID == member.attachmentID
+              && host.replayWindowState(for: peer)?.highWaterMessageID == 1,
+              "a new attachment starts a fresh window instead of inheriting the old high-water mark")
+        deliver(oldAttachmentFrame, to: host)
+        check(host.rejectedMessageCount == rejectedBeforeRejoin + 1 && host.acceptedMessageCount == acceptedBeforeRejoin + 1,
+              "a frame from the previous attachment is rejected before any replay handling")
+    }
+
+    // #562：同键不同载荷在窗口内外都失能中止；重复的开赛 / 中止命令不重复产生副作用
+    do {
+        var clock: TimeInterval = 20
+        func deliver(_ message: MatchRoomMultilinkMessage, to node: MatchRoomMultilinkNode) {
+            clock += 0.01
+            node.receive(message, from: message.key.senderID, on: .ethernet, at: clock)
+        }
+
+        let conflict = multilinkReplayPair(replayWindow: 4, commandResults: 2)
+        let original = conflict.member.makeMessage(.ready)
+        var altered = original
+        altered.revision &+= 1
+        deliver(original, to: conflict.host)
+        deliver(altered, to: conflict.host)
+        check(conflict.host.localAbortReason == "inconsistentState" && conflict.host.acceptedMessageCount == 1,
+              "same key with different content inside the window fails closed")
+        for _ in 0..<6 { deliver(conflict.member.makeMessage(.safetyState), to: conflict.host) }
+        conflict.host.localAbortReason = nil
+        deliver(altered, to: conflict.host)
+        check(conflict.host.localAbortReason == "inconsistentState" && conflict.host.acceptedMessageCount == 7,
+              "same key with different content is still caught outside the window while the command result is retained")
+
+        let stop = multilinkReplayPair(replayWindow: 4, commandResults: 2)
+        let stopHost = stop.host
+        let stopMember = stop.member
+        stopMember.participatingMatchID = MatchRoomMatchID(rawValue: 1)
+        stopMember.currentPhase = "countdown"
+        var start = stopHost.makeMessage(.matchStart)
+        start.matchID = MatchRoomMatchID(rawValue: 1)
+        let abort = stopHost.makeMessage(.abort)
+        deliver(start, to: stopMember)
+        check(stopMember.currentPhase == "auto", "first match start advances the member's phase")
+        stopMember.currentPhase = "countdown"
+        deliver(start, to: stopMember)
+        check(stopMember.currentPhase == "countdown", "duplicate match start does not act twice")
+        deliver(abort, to: stopMember)
+        check(stopMember.localAbortReason == "abortedByHost" && stopMember.participatingMatchID == nil,
+              "first abort disables and aborts the member's match")
+        stopMember.localAbortReason = nil
+        stopMember.isReady = true
+        deliver(abort, to: stopMember)
+        check(stopMember.localAbortReason == nil && stopMember.isReady, "in-window duplicate abort has no side effect")
+        for _ in 0..<6 { deliver(stopHost.makeMessage(.phase), to: stopMember) }
+        deliver(abort, to: stopMember)
+        check(stopMember.localAbortReason == nil && stopMember.isReady
+              && stopMember.lastReplayedCommandResult?.outcome == .applied,
+              "abort replayed outside the window returns its first result and never re-aborts")
+    }
+
+    // #562：有界性与乱序恢复——3000 条消息、确定性丢掉 899 条、夹着命令流量之后，
+    // 窗口、命令结果与已到达区间都不越界；早已出窗的旧消息重放从不执行、也不误判冲突；
+    // 仍在窗口内、此前丢失的消息迟到到达时照常进入业务门禁。
+    do {
+        let stress = multilinkReplayPair(replayWindow: 8, commandResults: 4, receivedRanges: 16)
+        let host = stress.host
+        let member = stress.member
+        var clock: TimeInterval = 30
+        // 确定性的伪随机丢弃，约三成在途丢失
+        func dropped(_ messageID: UInt64) -> Bool { ((messageID &* 0x9E37_79B9) >> 13) % 10 < 3 }
+        func deliver(_ message: MatchRoomMultilinkMessage) {
+            clock += 0.001
+            host.receive(message, from: member.memberID, on: .ethernet, at: clock)
+        }
+        var sent: [MatchRoomMultilinkMessage] = []
+        for id in 1...3000 {
+            var message = member.makeMessage(id % 50 == 0 ? .ready : .safetyState)
+            if id % 50 == 0 { message.payload = .readyRequest(true) }
+            sent.append(message)
+            if !dropped(UInt64(id)) { deliver(message) }
+        }
+        check(sent.count == 3000 && sent.last?.key.messageID == 3000, "stress run sent 3000 distinct messages")
+        check(host.acceptedMessageCount == 2101,
+              "stress run dropped 899 of 3000 on the way (accepted \(host.acceptedMessageCount))")
+        let highWater = host.replayWindowState(for: member.memberID)?.highWaterMessageID ?? 0
+        check(highWater == 2999, "high-water mark is the highest messageID that actually arrived (got \(highWater); 3000 was dropped)")
+
+        // 早已出窗的旧消息重放（其中 127 条从未到达）：从不执行、也不误判冲突
+        let acceptedBeforeReplay = host.acceptedMessageCount
+        let outsideBeforeReplay = host.outsideWindowCount
+        let replayed = sent.filter { $0.key.messageID % 7 == 0 && $0.key.messageID <= highWater - 8 }
+        for message in replayed { deliver(message) }
+        check(replayed.count == 427 && host.acceptedMessageCount == acceptedBeforeReplay && host.localAbortReason == nil,
+              "replaying \(replayed.count) long-evicted messages never executes or conflicts anything")
+        // 三成丢包下缺口远多于 16 段，区间表合并时忘掉了大部分缺口：仍记得的记迟到，忘掉的按「收过」当重复处理，两者都不执行
+        let lateRecorded = host.outsideWindowCount - outsideBeforeReplay
+        check(lateRecorded > 0 && host.replayWindowState(for: member.memberID)?.received.ranges.count == 16,
+              "never-arrived replays are recorded late while their gap is still remembered (\(lateRecorded) of 127; the 16-segment bound merged the rest away as received-before duplicates)")
+
+        // 仍在窗口内、此前在途丢失的消息现在到了：合法乱序，照常进入业务门禁执行
+        let acceptedBeforeRecovery = host.acceptedMessageCount
+        let lateInWindow = host.staleMessageCount
+        if let recovered = sent.first(where: { dropped($0.key.messageID) && $0.key.messageID > highWater - 8 }) {
+            deliver(recovered)
+            check(host.acceptedMessageCount == acceptedBeforeRecovery + 1 && host.staleMessageCount == lateInWindow,
+                  "a lost message that still fits inside the window is accepted when it finally arrives (message \(recovered.key.messageID))")
+        } else {
+            check(false, "stress pattern leaves no dropped message inside the final window")
+        }
+
+        let window = host.replayWindowState(for: member.memberID)
+        check((window?.entries.count ?? .max) <= 8 && (window?.retainedCommands.count ?? .max) <= 4
+              && (window?.received.ranges.count ?? .max) <= 16,
+              "replay bookkeeping stays within its bounds after 3000 messages with 899 lost (entries \(window?.entries.count ?? -1)/8, results \(window?.retainedCommands.count ?? -1)/4, ranges \(window?.received.ranges.count ?? -1)/16)")
+
+        // 丢包稀疏、区间表不合并时（400 条丢 39 条，40 段 < 256）：分类是精确的——
+        // 从未到达的旧消息重放全部记迟到，到达过的全部按重复处理，没有一条执行。
+        let sparse = multilinkReplayPair(replayWindow: 8, commandResults: 4, receivedRanges: 256)
+        let sparseHost = sparse.host
+        let sparseMember = sparse.member
+        var sparseSent: [MatchRoomMultilinkMessage] = []
+        for id in 1...400 {
+            let message = sparseMember.makeMessage(id % 50 == 0 ? .ready : .safetyState)
+            sparseSent.append(message)
+            if ((UInt64(id) &* 0x9E37_79B9) >> 13) % 10 != 0 {
+                clock += 0.001
+                sparseHost.receive(message, from: sparseMember.memberID, on: .ethernet, at: clock)
+            }
+        }
+        let sparseWindow = sparseHost.replayWindowState(for: sparseMember.memberID)
+        let sparseHighWater = sparseWindow?.highWaterMessageID ?? 0
+        check(sparseHost.acceptedMessageCount == 361 && sparseHighWater == 400 && sparseWindow?.received.ranges.count == 40,
+              "sparse-loss run accepted 361 of 400 with 40 received segments and no merging (\(sparseHost.acceptedMessageCount), high-water \(sparseHighWater), \(sparseWindow?.received.ranges.count ?? -1) segments)")
+        let sparseReplayed = sparseSent.filter { $0.key.messageID <= sparseHighWater - 8 }
+        let sparseAccepted = sparseHost.acceptedMessageCount
+        let sparseDuplicates = sparseHost.duplicateMessageCount
+        let sparseOutside = sparseHost.outsideWindowCount
+        for message in sparseReplayed {
+            clock += 0.001
+            sparseHost.receive(message, from: sparseMember.memberID, on: .ethernet, at: clock)
+        }
+        check(sparseReplayed.count == 392 && sparseHost.acceptedMessageCount == sparseAccepted
+              && sparseHost.outsideWindowCount == sparseOutside + 38 && sparseHost.duplicateMessageCount == sparseDuplicates + 354,
+              "with every gap remembered, the 38 never-arrived replays are all late and the 354 received ones are all duplicates (\(sparseHost.outsideWindowCount - sparseOutside) late, \(sparseHost.duplicateMessageCount - sparseDuplicates) duplicates, accepted \(sparseHost.acceptedMessageCount - sparseAccepted))")
+    }
 }
 
 func matchRoomMultilinkFreshnessTests() {
@@ -215,6 +505,61 @@ func matchRoomMultilinkFreshnessTests() {
     _ = fixture.deliverFirst(where: { $0.message.key == wrongAttachment.key }, at: 4.1)
     check(member.lastFreshPeerAt[.host] == 1.4,
           "an old or foreign attachment cannot refresh presence")
+
+    // #561：心跳里的 revision / 指纹是「发送者当前确认的状态」，核对方向有别。
+    // 房主收到成员心跳：成员带的是它上次采纳的版本，落后一拍属正常在途，只记诊断、不停房主本局；
+    // 成员收到房主心跳：房主是权威，确认的状态与已采纳的不一致就失能中止。
+    func laggingHeartbeatFixture(_ seed: UInt64) -> (fixture: MatchRoomMultilinkSixNodeFixture, revision: UInt64)? {
+        let fixture = MatchRoomMultilinkSixNodeFixture(seed: seed)
+        fixture.prepareMatch()
+        fixture.startMatch(at: 1)
+        fixture.deliverAll()
+        fixture.exchangeHeartbeat(for: multilinkID(2), at: 2)
+        // 房主推进一拍、成员还没采纳；成员此刻发出的心跳带着上一次采纳的 revision，回显指向房主刚发的那份
+        fixture.advancePhase("transition", at: 2.5)
+        fixture.send(.heartbeat, from: multilinkID(2), to: .host, at: 2.6)
+        guard let heartbeat = fixture.network.queuedPackets.last(where: {
+            $0.message.kind == .heartbeat && $0.from == multilinkID(2) && $0.to == .host
+        })?.message, case .heartbeat(let body) = heartbeat.payload,
+            body.revision == fixture.node(2).revision, body.revision < fixture.node(1).revision else { return nil }
+        return (fixture, body.revision)
+    }
+
+    if let (lagging, laggingRevision) = laggingHeartbeatFixture(17) {
+        let host = lagging.node(1)
+        let member = lagging.node(2)
+        let freshBefore = host.freshHeartbeatCount
+        _ = lagging.deliverFirst(where: { $0.message.kind == .heartbeat && $0.from == member.memberID && $0.to == .host }, at: 2.6)
+        check(host.freshHeartbeatCount == freshBefore + 1 && host.lastFreshPeerAt[member.memberID] == 2.6,
+              "host still accepts the member's lagging heartbeat as a fresh proof (freshness checks unchanged)")
+        check(host.peerConfirmedState[member.memberID]?.revision == laggingRevision
+              && laggingRevision < host.revision,
+              "host records the member's confirmed revision as diagnostic information only")
+        check(host.localAbortReason == nil && host.participatingMatchID != nil
+              && host.presenceByPeer[member.memberID] == .online,
+              "host does not stop its own match over a member's in-flight lagging heartbeat (#561)")
+
+        // 成员方向不变：成员收到确认另一份状态的新鲜房主心跳，照样失能中止
+        lagging.send(.heartbeat, from: .host, to: member.memberID, at: 2.8)
+        let memberFreshBefore = member.freshHeartbeatCount
+        _ = lagging.deliverFirst(where: { $0.message.kind == .heartbeat && $0.to == member.memberID && $0.from == .host }, at: 2.8)
+        check(member.freshHeartbeatCount == memberFreshBefore + 1 && member.localAbortReason == "inconsistentState"
+              && member.stage == .waitingReconnect && member.participatingMatchID == nil,
+              "member still fails closed on a fresh host heartbeat confirming a different state")
+    } else {
+        check(false, "lagging heartbeat fixture produced a member heartbeat behind the host revision")
+    }
+
+    // 负对照：把旧行为打开，同一类落后心跳就让房主误停
+    if let (regressed, _) = laggingHeartbeatFixture(18) {
+        let host = regressed.node(1)
+        host.reintroducesHostHeartbeatJudgeBug = true
+        _ = regressed.deliverFirst(where: { $0.message.kind == .heartbeat && $0.from == multilinkID(2) && $0.to == .host }, at: 2.6)
+        check(host.localAbortReason == "inconsistentState" && host.participatingMatchID == nil,
+              "negative control: with the old behavior switched back on, the same heartbeat stops the host")
+    } else {
+        check(false, "negative-control fixture produced a lagging heartbeat")
+    }
 }
 
 

@@ -765,6 +765,8 @@ final class MatchRoomPeerConnection: @unchecked Sendable {
     var memberID: MatchRoomMemberID?
     /// 一帧读到一半的起始时刻；没有半帧时为 nil。由状态锁保护。
     var frameStartedAt: TimeInterval?
+    /// 共享入口已经读下的字节，必须由本连接的读取线程按原顺序继续分帧。
+    var initialBytes: [UInt8] = []
 
     init(id: UInt64, address: String, port: UInt16, owner: MatchRoomSocketOwner, openedAt: TimeInterval, clock: any MatchRoomClock) {
         self.id = id
@@ -829,6 +831,7 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
     private let state = NSCondition()
     private var host: MatchRoomHost
     private var listener: MatchRoomSocketOwner?
+    private var listenerBorrowed = false
     private var connections: [MatchRoomPeerConnection] = []
     /// 已经关了、但写线程还在把排着的帧发完的连接。
     private var draining: [MatchRoomPeerConnection] = []
@@ -907,6 +910,7 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
             throw MatchRoomTransportError.listenFailed(code: SocketCompat.ebadf)
         }
         listener = opened.0
+        listenerBorrowed = false
         boundEndpointValue = opened.1
         state.unlock()
         emit(.listening(opened.1))
@@ -950,6 +954,25 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         return (listener, endpoint)
     }
 
+    /// 由共享版本入口接管监听时使用。这里只启动房间状态周期，不再绑定第二个入口。
+    func start(using listener: MatchRoomSocketOwner, endpoint: MatchRoomTransportEndpoint) throws {
+        try validate()
+        state.lock()
+        if runningFlag {
+            state.unlock()
+            throw MatchRoomTransportError.invalidLimits
+        }
+        runningFlag = true
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
+        self.listener = listener
+        listenerBorrowed = true
+        boundEndpointValue = endpoint
+        state.unlock()
+        emit(.listening(endpoint))
+        threads.spawn(named: "MatchSticks.RoomHostTicker") { [weak self] in self?.tickLoop(generation: generation) }
+    }
+
     /// 关房（开着房时成员先收到 roomClosed），然后停监听、关掉全部连接、等后台线程退出。
     @discardableResult
     public func stop() -> [MatchRoomOutput] {
@@ -958,6 +981,8 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         runningFlag = false
         lifecycleGeneration &+= 1
         let listener = self.listener
+        let releaseListener = !listenerBorrowed
+        listenerBorrowed = false
         self.listener = nil
         // 开着的与排空中的都接过来：上面的 closeRoom() 刚把它们挪进了 draining，只看 connections 一条也看不到。
         // 运行标志已经放倒，周期线程随即退出，再没有人去切断排空中的连接——这里不管，就没人管了。
@@ -967,10 +992,10 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         draining.removeAll()
         for connection in remaining { connection.memberID = nil }
         // 摘牌不等于放掉：下面最多再等一个排空上限，写线程或接入门线程还卡在这些句柄上的，交还之前继续计入 openSockets
-        if let listener { holdUntilReleasedLocked(listener) }
+        if releaseListener, let listener { holdUntilReleasedLocked(listener) }
         for connection in remaining { holdUntilReleasedLocked(connection.owner) }
         state.unlock()
-        listener?.retireAfterShutdown()
+        if releaseListener { listener?.retireAfterShutdown() }
         // 各连接的写线程把排着的帧（比如刚排上的 roomClosed）按有界排空发完，自己关描述符、退出。
         // 最多等一个排空上限（按真实时间等：这是等线程，不是协议上的时限）。还没收尾的多半正卡在一次发送上：
         // 现在就 shutdown，不等。macOS / Linux 上它随即被叫醒；Windows 上看版本，有的随即被叫醒，有的要到发送超时才返回。
@@ -1067,6 +1092,14 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         state.lock()
         let open = MatchRoomSocketOwner.openSocketCount(listed: (connections + draining).map(\.owner), retiring: retiring,
                                                         listening: listener)
+        state.unlock()
+        return MatchRoomTransportResources(openSockets: open, liveThreads: threads.activeCount)
+    }
+
+    public var connectionResources: MatchRoomTransportResources {
+        state.lock()
+        let open = MatchRoomSocketOwner.openSocketCount(listed: (connections + draining).map(\.owner),
+                                                        retiring: retiring, listening: nil)
         state.unlock()
         return MatchRoomTransportResources(openSockets: open, liveThreads: threads.activeCount)
     }
@@ -1326,8 +1359,8 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
     }
 
     /// 一条新连接：套好发送/接收超时，钉在它进来的那块网卡上，然后登记。
-    private func admit(_ fd: Int32) {
-        let owner = MatchRoomSocketOwner(fd)
+    func admit(_ fd: Int32, initialBytes: [UInt8] = [], owner existingOwner: MatchRoomSocketOwner? = nil) {
+        let owner = existingOwner ?? MatchRoomSocketOwner(fd)
         _ = owner.withSocket { SocketCompat.setBlocking($0) }
         _ = owner.withSocket { SocketCompat.setReceiveTimeout($0, seconds: 0, microseconds: Self.receiveTimeoutMicros) }
         // 秒与微秒拆开给：毫秒数到 1000 以上时，全塞进微秒就不是 timeval 认的值
@@ -1374,6 +1407,7 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
         }
         let connection = MatchRoomPeerConnection(id: nextConnectionID, address: peerText, port: peerPort, owner: owner,
                                                  openedAt: clock.now(), clock: clock)
+        connection.initialBytes = initialBytes
         nextConnectionID &+= 1
         connections.append(connection)
         let info = connection.info
@@ -1391,6 +1425,9 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
     private func readerLoop(_ connection: MatchRoomPeerConnection, generation: UInt64) {
         var stream = MatchRoomFrameStream()
         var buffer = [UInt8](repeating: 0, count: Self.readChunkSize)
+        let initial = connection.initialBytes
+        connection.initialBytes = []
+        if !initial.isEmpty && !consume(initial, from: connection, stream: &stream) { return }
         while true {
             state.lock()
             let active = runningFlag && generation == lifecycleGeneration && connections.contains { $0 === connection }
@@ -1413,21 +1450,27 @@ public final class MatchRoomHostTransport: @unchecked Sendable {
                 retireConnection(connection, reason: .readFailed(code))
                 return
             }
-            let steps = stream.feed(Array(buffer[0 ..< count]))
-            state.lock()
-            connection.frameStartedAt = stream.isMidFrame ? (connection.frameStartedAt ?? clock.now()) : nil
-            state.unlock()
-            for step in steps {
-                switch step {
-                case .frame(let data):
-                    guard handleCommand(data, from: connection) else { return }
-                case .violated(let violation):
-                    emit(.frameStreamViolation(connection.info, violation))
-                    retireConnection(connection, reason: .protocolViolation(violation.description))
-                    return
-                }
+            if !consume(Array(buffer[0 ..< count]), from: connection, stream: &stream) { return }
+        }
+    }
+
+    private func consume(_ bytes: [UInt8], from connection: MatchRoomPeerConnection,
+                         stream: inout MatchRoomFrameStream) -> Bool {
+        let steps = stream.feed(bytes)
+        state.lock()
+        connection.frameStartedAt = stream.isMidFrame ? (connection.frameStartedAt ?? clock.now()) : nil
+        state.unlock()
+        for step in steps {
+            switch step {
+            case .frame(let data):
+                guard handleCommand(data, from: connection) else { return false }
+            case .violated(let violation):
+                emit(.frameStreamViolation(connection.info, violation))
+                retireConnection(connection, reason: .protocolViolation(violation.description))
+                return false
             }
         }
+        return true
     }
 
     /// 一整帧交给解码与房主权威。返回 false 表示这条连接已被关闭。
