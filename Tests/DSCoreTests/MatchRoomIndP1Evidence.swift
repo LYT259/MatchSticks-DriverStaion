@@ -154,8 +154,8 @@ enum P1IndBundleLoader {
         let targetKind = P1IndJSON.string(m, "targetKind") ?? ""
         if targetKind.isEmpty { problems.append("targetKind missing") }
         let runSHA = P1IndJSON.string(m, "runSHA") ?? ""
-        if runSHA.count != 40 || !runSHA.allSatisfy({ $0.isHexDigit }) {
-            problems.append("runSHA invalid")
+        if runSHA.count != 40 || !runSHA.allSatisfy({ $0.isHexDigit }) || runSHA.allSatisfy({ $0 == "0" }) {
+            problems.append("runSHA invalid or all-zero placeholder")
         }
         let seedOpt = P1IndJSON.uint(m, "seed")
         if seedOpt == nil { problems.append("seed missing or wrong type") }

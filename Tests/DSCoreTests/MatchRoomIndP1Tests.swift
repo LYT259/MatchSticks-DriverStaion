@@ -742,6 +742,7 @@ enum P1CodecOnline {
             "seed": NSNumber(value: seed),
             "targetKind": targetKind,
             "runSHA": runSHA,
+            "runSHAOrigin": P1IndSHA.originLabel(for: runSHA),
             "partial": partial,
             "caseCount": tokens.count,
             "planDigest": P1IndJSON.canonicalPlanDigest(tokens),
@@ -1152,8 +1153,8 @@ func indP1CodecDifferentialAndFaultBytes() {
     check(plan.tokens == planAgain.tokens && !plan.tokens.isEmpty, "P1 codec plan deterministic for fixed seed")
     check(plan.mustReject.count > 4_000, "P1 must-reject negative slice non-vacuity (count=\(plan.mustReject.count))")
 
-    let sha = P1IndSHA.gitSHA() ?? String(repeating: "0", count: 40)
-    check(sha.count == 40 && sha != String(repeating: "0", count: 40), "P1 git SHA resolved for evidence (len=\(sha.count))")
+    let sha = P1IndSHA.evidenceSHA()
+    check(sha.count == 40 && sha != String(repeating: "0", count: 40), "P1 run SHA available for evidence (len=\(sha.count), origin=\(P1IndSHA.originLabel(for: sha)))")
     let bundle = P1CodecOnline.buildBundleTokens(tokens: plan.tokens, runSHA: sha,
                                                  catalogID: P1CodecPlanCatalog.fullCatalogID, seed: seed)
     check(bundle.result.mustRejectViolations.isEmpty,
@@ -1597,7 +1598,7 @@ func indP1DiscoveryMetaAndNegotiateDifferential() {
         return
     }
     check(plan.mustReject.count > 1_000, "P1 discovery/meta must-reject slice non-vacuity (\(plan.mustReject.count))")
-    let sha = P1IndSHA.gitSHA() ?? String(repeating: "0", count: 40)
+    let sha = P1IndSHA.evidenceSHA()
     let bundle = P1CodecOnline.buildBundleTokens(tokens: plan.tokens, runSHA: sha,
                                                  catalogID: P1CodecPlanCatalog.discoveryMetaCatalogID, seed: seed)
     check(bundle.result.mustRejectViolations.isEmpty,

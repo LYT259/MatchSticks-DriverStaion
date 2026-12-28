@@ -81,7 +81,7 @@ enum P1IndCRC {
 enum P1IndSHA {
     static func gitSHA() -> String? {
         func isHex40(_ s: String) -> Bool {
-            s.count == 40 && s.allSatisfy { $0.isHexDigit }
+            s.count == 40 && s.allSatisfy { $0.isHexDigit } && s != String(repeating: "0", count: 40)
         }
         let env = ProcessInfo.processInfo.environment
         if let forced = env["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA"], isHex40(forced) {
@@ -145,6 +145,19 @@ enum P1IndSHA {
             fileDir = parent
         }
         return nil
+    }
+    // git archive 无 .git 时的显式测试夹具 SHA：仅用于在 Linux 无 .git 树测试 allowsClaiming 门禁逻辑，
+    // manifest 的 runSHAOrigin 会明确标为 explicit-test-fixture-for-git-archive，绝不冒充真实提交。
+    static let archiveFixtureSHA = "0123456789abcdef0123456789abcdef01234567"
+
+    static func evidenceSHA() -> String {
+        if let real = gitSHA() { return real }
+        return archiveFixtureSHA
+    }
+
+    static func originLabel(for sha: String) -> String {
+        if let real = gitSHA(), real == sha { return "git-or-ci-commit-sha" }
+        return sha == archiveFixtureSHA ? "explicit-test-fixture-for-git-archive" : "caller-or-env-supplied-sha"
     }
 }
 

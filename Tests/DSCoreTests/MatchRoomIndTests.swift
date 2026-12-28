@@ -571,6 +571,10 @@ private func writeJSONObj(_ obj: [String: Any], to path: String) -> Bool {
 }
 
 func indEvidenceVerifierNegativeControlsTests() {
+    // git archive 解包目录（如 validate-all.sh 实体 Linux 端）没有 .git，真实 gitSHA 会是 "unknown"。
+    // 这里用显式 env 夹具 SHA 让门禁测试在有无 .git 的所有平台上确定一致，并单独断言 unknown SHA 必拒。
+    setenv("MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA", "0123456789abcdef0123456789abcdef01234567", 1)
+    defer { unsetenv("MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA") }
     let cohortSpecs = IndMatrixCatalog.cohortSpecs()
     let cleanBundle = IndMatrixRunner.buildBundle(
         specs: cohortSpecs, catalogID: IndScenarioCatalog.cohortCatalogID, target: indP0Target()
@@ -609,7 +613,11 @@ func indEvidenceVerifierNegativeControlsTests() {
     check(!cleanReport.allowsClaimingPass(targetKind: "production"),
           "even a .pass P0 model bundle can NEVER claim production pass")
     check(cleanReport.allowsClaimingPass(targetKind: "p0-simulation-model"),
-          ".pass P0 model bundle allows claiming only its exact model scope")
+          ".pass P0 model bundle allows claiming only its exact model scope when SHA known")
+    var unknownSHAReport = cleanReport
+    unknownSHAReport.baselineSHA = "unknown"
+    check(!unknownSHAReport.allowsClaimingPass(targetKind: "p0-simulation-model"),
+          ".pass bundle with unknown baselineSHA can never claim pass on any platform")
     check(snapshotDirBytes(cleanDir) == beforeBytes, "offline verification leaves evidence directory byte-for-byte untouched")
 
     let separateReportDir = indMakeTempDir("offline-report")

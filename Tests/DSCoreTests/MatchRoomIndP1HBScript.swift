@@ -1104,6 +1104,7 @@ enum P1HBRunAndVerify {
             "seed": NSNumber(value: plan.seed),
             "targetKind": targetKind,
             "runSHA": runSHA,
+            "runSHAOrigin": P1IndSHA.originLabel(for: runSHA),
             "partial": partial,
             "stepCount": plan.steps.count,
             "planDigest": P1IndJSON.canonicalPlanDigest(plan.planTokens()),
