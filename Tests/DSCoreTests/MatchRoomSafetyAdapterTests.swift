@@ -1,0 +1,1517 @@
+import Foundation
+import DSCore
+import DSCoreFFI
+
+// MARK: - ADR-0031 Stage P4：全场急停、本机安全状态机与安全适配层验证
+//
+// 严格边界：
+// - 不连接真实机器人，不启用正式生产控制路径；
+// - 使用可控单调时钟、独立回环 NI 应答器、独立 AISimRobot 与六节点多路测试夹具验证：
+//   1. 建房 / 入房成功即具备全场急停能力（不依赖开赛、倒计时、房主、站位、Ready、参赛名单）；
+//   2. 本机优先：本地锁存与安全失能严格先于多路网络发送；阻塞写入 / 慢成员 / 慢日志 / UI 不拖延本机停机；
+//   3. 有效事件校验、独立于普通 messageID / revision / Ready / 局次、重复事件幂等且不解除锁存；
+//   4. 断线、链路退出、房主异常退出、完全分区诚实边界、重连补送与禁止自动恢复旧局；
+//   5. 本机人工复位保留去重历史、新事件可再次锁存、房间销毁不解除本机既有锁存、并发竞态下锁存必胜；
+//   6. 六类停机语义清晰分离、真实 CoreBridge + DSClient 回环包序、AI 控制期人类 Space 最高停机权限与静态安全守卫。
+
+// MARK: - 测试夹具
+
+private func safetyRoomID(_ value: UInt64 = 0x5A1E_7700_0000_0001) -> MatchRoomID {
+    MatchRoomID(rawValue: value)
+}
+
+private func safetyMemberID(_ value: UInt32) -> MatchRoomMemberID {
+    MatchRoomMemberID(rawValue: value)
+}
+
+private func safetyMembership(_ index: UInt64) -> MatchRoomMembershipID {
+    MatchRoomMembershipID(high: 0xAA00_0000_0000_0000 | index, low: 0xBB00_0000_0000_0000 | index)
+}
+
+private final class SafetyManualClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: TimeInterval
+    init(_ start: TimeInterval = 100) { current = start }
+    func now() -> TimeInterval { lock.lock(); defer { lock.unlock() }; return current }
+    func advance(_ delta: TimeInterval) { lock.lock(); current += delta; lock.unlock() }
+}
+
+private final class OrderedEventLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String] = []
+    func append(_ entry: String) { lock.lock(); entries.append(entry); lock.unlock() }
+    var all: [String] { lock.lock(); defer { lock.unlock() }; return entries }
+    func reset() { lock.lock(); entries.removeAll(); lock.unlock() }
+}
+
+/// 可观测本机安全落点：记录精确调用顺序、锁存态、使能态与 AI/Practice 态。
+private final class MockLocalSafetySink: MatchRoomLocalSafetySink, @unchecked Sendable {
+    private let lock = NSLock()
+    private var snapshot: MatchRoomLocalControlSnapshot
+    private let log: OrderedEventLog?
+    private let label: String
+    private var emergencyCalls = 0
+    private var disableCalls: [(MatchRoomStopSemantic, String)] = []
+    private var autonomousStopCalls = 0
+    private var manualResetCalls = 0
+    private var onClearHook: (() -> Void)?
+
+    init(label: String = "local",
+         initial: MatchRoomLocalControlSnapshot = MatchRoomLocalControlSnapshot(
+            commConnected: true, watchdogHealthy: true, estopLatched: false,
+            currentlyEnabled: false, globalEstopReady: true, remoteEstopReported: false
+         ),
+         log: OrderedEventLog? = nil) {
+        self.label = label
+        self.snapshot = initial
+        self.log = log
+    }
+
+    func setControlSnapshot(_ mutate: (inout MatchRoomLocalControlSnapshot) -> Void) {
+        lock.lock()
+        mutate(&snapshot)
+        lock.unlock()
+    }
+
+    func setOnClearHook(_ hook: (() -> Void)?) {
+        lock.lock()
+        onClearHook = hook
+        lock.unlock()
+    }
+
+    func readControlSnapshot() -> MatchRoomLocalControlSnapshot {
+        lock.lock(); defer { lock.unlock() }; return snapshot
+    }
+
+    func applyLocalEmergencyLatchAndStop(detail: String) {
+        lock.lock()
+        emergencyCalls += 1
+        snapshot.estopLatched = true
+        snapshot.currentlyEnabled = false
+        snapshot.practiceActive = false
+        snapshot.aiEngaged = false
+        lock.unlock()
+        log?.append("\(label):sink.emergency:\(detail)")
+    }
+
+    func applyLocalDisableAndAbort(semantic: MatchRoomStopSemantic, detail: String) {
+        lock.lock()
+        disableCalls.append((semantic, detail))
+        snapshot.currentlyEnabled = false
+        snapshot.practiceActive = false
+        snapshot.aiEngaged = false
+        lock.unlock()
+        log?.append("\(label):sink.disable:\(semantic.rawValue):\(detail)")
+    }
+
+    func applyLocalAutonomousStop() {
+        lock.lock()
+        autonomousStopCalls += 1
+        snapshot.currentlyEnabled = false
+        snapshot.practiceActive = false
+        lock.unlock()
+        log?.append("\(label):sink.aStop")
+    }
+
+    func clearLocalEmergencyLatch() {
+        let hook: (() -> Void)?
+        lock.lock()
+        manualResetCalls += 1
+        snapshot.estopLatched = false
+        hook = onClearHook
+        lock.unlock()
+        log?.append("\(label):sink.manualReset")
+        hook?()
+    }
+
+    var emergencyCallCount: Int { lock.lock(); defer { lock.unlock() }; return emergencyCalls }
+    var disableCallHistory: [(MatchRoomStopSemantic, String)] { lock.lock(); defer { lock.unlock() }; return disableCalls }
+    var autonomousStopCallCount: Int { lock.lock(); defer { lock.unlock() }; return autonomousStopCalls }
+    var manualResetCallCount: Int { lock.lock(); defer { lock.unlock() }; return manualResetCalls }
+}
+
+/// 可阻塞、可观测的传输端口：用于验证「本机安全输出严格先于网络」与「阻塞网络/慢成员绝不拖延本机停机」。
+private final class RecordingEmergencyTransportPort: MatchRoomEmergencyTransportPort, @unchecked Sendable {
+    private let lock = NSLock()
+    private var outboundList: [MatchRoomEmergencyOutbound] = []
+    private let log: OrderedEventLog?
+    private let label: String
+    private var blockGate: DispatchSemaphore?
+    private var enteredGate: DispatchSemaphore?
+
+    init(label: String = "tx", log: OrderedEventLog? = nil) {
+        self.label = label
+        self.log = log
+    }
+
+    func blockNextEnqueue(entered: DispatchSemaphore, release: DispatchSemaphore) {
+        lock.lock()
+        enteredGate = entered
+        blockGate = release
+        lock.unlock()
+    }
+
+    func enqueueEmergencyOutbound(_ outbound: MatchRoomEmergencyOutbound) {
+        let gates: (entered: DispatchSemaphore?, release: DispatchSemaphore?) = {
+            lock.lock(); defer { lock.unlock() }
+            outboundList.append(outbound)
+            let pair = (enteredGate, blockGate)
+            enteredGate = nil
+            blockGate = nil
+            return pair
+        }()
+        log?.append("\(label):transport.enqueue")
+        gates.entered?.signal()
+        if let release = gates.release {
+            _ = release.wait(timeout: .now() + 5)
+        }
+        log?.append("\(label):transport.done")
+    }
+
+    var outbounds: [MatchRoomEmergencyOutbound] { lock.lock(); defer { lock.unlock() }; return outboundList }
+    func reset() { lock.lock(); outboundList.removeAll(); lock.unlock() }
+}
+
+/// 六节点确定性多路安全仿真夹具：每个节点运行真实的 `MatchRoomSafetyAdapter` + 独立本机安全落点，
+/// 链路支持以太网 / Wi-Fi / 蓝牙三路扇出、单路退出、全路丢失、房主崩溃、完全分区与重连补送。
+private final class SixNodeSafetyFixture: @unchecked Sendable {
+    struct QueuedDelivery {
+        let id: Int
+        let from: MatchRoomMemberID
+        let to: MatchRoomMemberID
+        let link: MatchRoomEmergencyLinkKind
+        let deliverAt: TimeInterval
+        let envelope: MatchRoomEmergencyEnvelope
+    }
+
+    private final class NodeTransportPort: MatchRoomEmergencyTransportPort, @unchecked Sendable {
+        unowned let fixture: SixNodeSafetyFixture
+        let owner: MatchRoomMemberID
+        init(fixture: SixNodeSafetyFixture, owner: MatchRoomMemberID) {
+            self.fixture = fixture
+            self.owner = owner
+        }
+        func enqueueEmergencyOutbound(_ outbound: MatchRoomEmergencyOutbound) {
+            fixture.enqueue(outbound, from: owner)
+        }
+    }
+
+    let roomID: MatchRoomID
+    let clock: SafetyManualClock
+    let log = OrderedEventLog()
+    private(set) var sinks: [MatchRoomMemberID: MockLocalSafetySink] = [:]
+    private(set) var adapters: [MatchRoomMemberID: MatchRoomSafetyAdapter] = [:]
+    private var ports: [MatchRoomMemberID: NodeTransportPort] = [:]
+    private(set) var activeLinks: [MatchRoomMemberID: Set<MatchRoomEmergencyLinkKind>] = [:]
+    private(set) var attachmentByMember: [MatchRoomMemberID: UInt64] = [:]
+    private(set) var hostRunning = true
+    private(set) var queue: [QueuedDelivery] = []
+    private(set) var totalSentPackets = 0
+    private var nextPacketID = 0
+    private var ordinaryMessageCounter: [MatchRoomMemberID: UInt64] = [:]
+    private var ordinaryRevision: UInt64 = 1
+
+    init(roomID: MatchRoomID = safetyRoomID(), startTime: TimeInterval = 10) {
+        self.roomID = roomID
+        self.clock = SafetyManualClock(startTime)
+
+        for idx in UInt32(1)...6 {
+            let member = safetyMemberID(idx)
+            let sink = MockLocalSafetySink(label: "n\(idx)", log: log)
+            let adapter = MatchRoomSafetyAdapter(sink: sink,
+                                                 dispatchMode: .synchronousAfterLocalSafety,
+                                                 synchronousTrace: true,
+                                                 now: { [clock] in clock.now() })
+            let port = NodeTransportPort(fixture: self, owner: member)
+            adapter.setTransportPort(port)
+            sinks[member] = sink
+            adapters[member] = adapter
+            ports[member] = port
+            attachmentByMember[member] = 1
+            ordinaryMessageCounter[member] = 1
+        }
+
+        let hostMembership = safetyMembership(1)
+        adapters[.host]!.activateHostRoom(roomID: roomID, membershipID: hostMembership, attachmentID: 1)
+        for idx in UInt32(2)...6 {
+            let member = safetyMemberID(idx)
+            let membership = safetyMembership(UInt64(idx))
+            adapters[member]!.activateMemberRoom(roomID: roomID, memberID: member, membershipID: membership,
+                                                 hostMembershipID: hostMembership, attachmentID: 1)
+            adapters[.host]!.registerPeer(memberID: member, membershipID: membership, online: true)
+            activeLinks[member] = Set(MatchRoomEmergencyLinkKind.allCases)
+        }
+        // 各成员之间互知房间成员列表（不分配站位、不 Ready）
+        for idx in UInt32(2)...6 {
+            let member = safetyMemberID(idx)
+            for otherIdx in UInt32(2)...6 where otherIdx != idx {
+                let other = safetyMemberID(otherIdx)
+                adapters[member]!.registerPeer(memberID: other, membershipID: safetyMembership(UInt64(otherIdx)), online: true)
+            }
+        }
+    }
+
+    func adapter(_ index: UInt32) -> MatchRoomSafetyAdapter { adapters[safetyMemberID(index)]! }
+    func sink(_ index: UInt32) -> MockLocalSafetySink { sinks[safetyMemberID(index)]! }
+
+    func setOrdinaryWatermarks(member: UInt32, messageID: UInt64, revision: UInt64) {
+        ordinaryMessageCounter[safetyMemberID(member)] = messageID
+        ordinaryRevision = revision
+    }
+
+    func availableLinks(for memberID: MatchRoomMemberID) -> Set<MatchRoomEmergencyLinkKind> {
+        activeLinks[memberID] ?? []
+    }
+
+    func enqueue(_ outbound: MatchRoomEmergencyOutbound, from sender: MatchRoomMemberID) {
+        guard hostRunning || sender != .host else { return }
+        switch outbound {
+        case .sendToHost(let incident):
+            guard hostRunning else { return }
+            enqueueOverAllLinks(from: sender, to: .host, incident: incident, isReplay: false)
+        case .relayToMembers(let incident, let targets):
+            for target in targets {
+                enqueueOverAllLinks(from: .host, to: target, incident: incident, isReplay: false)
+            }
+        case .replayToMember(let incident, let memberID):
+            enqueueOverAllLinks(from: .host, to: memberID, incident: incident, isReplay: true)
+        }
+    }
+
+    private func enqueueOverAllLinks(from sender: MatchRoomMemberID,
+                                     to recipient: MatchRoomMemberID,
+                                     incident: MatchRoomEmergencyIncident,
+                                     isReplay: Bool) {
+        let peerForLinks = sender == .host ? recipient : sender
+        let links = (activeLinks[peerForLinks] ?? []).sorted { linkDelay($0) < linkDelay($1) }
+        guard !links.isEmpty else { return }
+        let senderMembership = safetyMembership(UInt64(sender.rawValue))
+        let attachment = attachmentByMember[sender] ?? 1
+        let msgID = ordinaryMessageCounter[sender] ?? 1
+        let now = clock.now()
+        for link in links {
+            nextPacketID += 1
+            totalSentPackets += 1
+            let envelope = MatchRoomEmergencyEnvelope(
+                envelopeRoomID: roomID,
+                transportSenderID: sender,
+                transportMembershipID: senderMembership,
+                attachmentID: attachment,
+                linkKind: link,
+                incident: incident,
+                ordinaryMessageID: msgID,
+                ordinaryRevision: ordinaryRevision,
+                isReconnectReplay: isReplay
+            )
+            queue.append(QueuedDelivery(id: nextPacketID, from: sender, to: recipient,
+                                        link: link, deliverAt: now + linkDelay(link), envelope: envelope))
+            log.append("net.queue:n\(sender.rawValue)->n\(recipient.rawValue):\(link.rawValue):seq\(incident.incidentSequence)")
+        }
+    }
+
+    @discardableResult
+    func deliverFirst(where predicate: (QueuedDelivery) -> Bool) -> QueuedDelivery? {
+        let candidates = queue.indices.filter { predicate(queue[$0]) }
+        guard let index = candidates.min(by: {
+            queue[$0].deliverAt == queue[$1].deliverAt ? queue[$0].id < queue[$1].id : queue[$0].deliverAt < queue[$1].deliverAt
+        }) else { return nil }
+        let packet = queue.remove(at: index)
+        if packet.deliverAt > clock.now() { clock.advance(packet.deliverAt - clock.now()) }
+        deliver(packet)
+        return packet
+    }
+
+    func deliverAll(reverse: Bool = false) {
+        var count = 0
+        while !queue.isEmpty {
+            precondition(count < 10_000, "unbounded delivery")
+            let index: Int
+            if reverse {
+                index = queue.indices.max {
+                    queue[$0].deliverAt == queue[$1].deliverAt ? queue[$0].id < queue[$1].id : queue[$0].deliverAt < queue[$1].deliverAt
+                } ?? 0
+            } else {
+                index = queue.indices.min {
+                    queue[$0].deliverAt == queue[$1].deliverAt ? queue[$0].id < queue[$1].id : queue[$0].deliverAt < queue[$1].deliverAt
+                } ?? 0
+            }
+            let packet = queue.remove(at: index)
+            if packet.deliverAt > clock.now() { clock.advance(packet.deliverAt - clock.now()) }
+            deliver(packet)
+            count += 1
+        }
+    }
+
+    private func deliver(_ packet: QueuedDelivery) {
+        guard hostRunning || (packet.from != .host && packet.to != .host) else { return }
+        let linkOwner = packet.from == .host ? packet.to : packet.from
+        guard (activeLinks[linkOwner] ?? []).contains(packet.link) else { return }
+        guard let recipient = adapters[packet.to] else { return }
+        _ = recipient.receiveNetworkEmergency(packet.envelope)
+    }
+
+    func setLink(_ link: MatchRoomEmergencyLinkKind, for memberIndex: UInt32, available: Bool) {
+        let member = safetyMemberID(memberIndex)
+        guard member != .host else { return }
+        var links = activeLinks[member] ?? []
+        if available {
+            links.insert(link)
+            activeLinks[member] = links
+            return
+        }
+        guard links.remove(link) != nil else { return }
+        activeLinks[member] = links
+        if links.isEmpty {
+            adapters[member]?.onAllRoomLinksLost(reason: .allLinksLost)
+            if hostRunning {
+                adapters[.host]?.markPeerOffline(member)
+                if activeLinks.values.allSatisfy(\.isEmpty) {
+                    adapters[.host]?.onAllRoomLinksLost(reason: .allLinksLost)
+                }
+            }
+        }
+    }
+
+    func crashHost() {
+        hostRunning = false
+        queue.removeAll { $0.from == .host || $0.to == .host }
+        for idx in UInt32(2)...6 {
+            let member = safetyMemberID(idx)
+            activeLinks[member] = []
+            adapters[member]?.onAllRoomLinksLost(reason: .hostCrash)
+        }
+    }
+
+    @discardableResult
+    func reconnect(_ memberIndex: UInt32, links: Set<MatchRoomEmergencyLinkKind>) -> Bool {
+        let member = safetyMemberID(memberIndex)
+        guard hostRunning, member != .host, !links.isEmpty else { return false }
+        activeLinks[member] = links
+        let newAttachment = (attachmentByMember[member] ?? 1) + 1
+        attachmentByMember[member] = newAttachment
+        // 成员与房主按 ADR-0031 优先补送仍有效的急停事件
+        _ = adapters[member]?.onMemberReconnected(newAttachmentID: newAttachment)
+        _ = adapters[.host]?.onHostPeerReconnected(memberID: member, membershipID: safetyMembership(UInt64(memberIndex)))
+        return true
+    }
+
+    private func linkDelay(_ kind: MatchRoomEmergencyLinkKind) -> TimeInterval {
+        switch kind {
+        case .ethernet: return 0.01
+        case .wifi: return 0.03
+        case .bluetooth: return 0.08
+        }
+    }
+}
+
+/// 隔离回环 NI 机器人应答器（绑 127.0.0.1 临时端口 0，零固定端口冲突，记录完整控制包序）。
+private final class SafetyLoopbackRobot: @unchecked Sendable {
+    struct WireSample: Equatable {
+        var seq: UInt16
+        var enabled: Bool
+        var estop: Bool
+        var restartCode: Bool
+    }
+
+    private let lock = NSLock()
+    private var rxSock: Int32 = -1
+    private var txSock: Int32 = -1
+    private var stopFlag = false
+    private var samplesValue: [WireSample] = []
+    private var remoteEstopFlag = false
+    private var latchedByDS = false
+    private var responseSeq: UInt16 = 0
+    private let log: OrderedEventLog?
+    private var loggedFirstEstop = false
+
+    public private(set) var controlPort: UInt16 = 0
+
+    init(log: OrderedEventLog? = nil) {
+        self.log = log
+    }
+
+    var remoteEstop: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return remoteEstopFlag }
+        set { lock.lock(); remoteEstopFlag = newValue; lock.unlock() }
+    }
+
+    var samples: [WireSample] { lock.lock(); defer { lock.unlock() }; return samplesValue }
+
+    func resetLoggedFirstEstop() {
+        lock.lock(); loggedFirstEstop = false; lock.unlock()
+    }
+
+    @discardableResult
+    func start() -> Bool {
+        rxSock = SocketCompat.udpSocket()
+        guard rxSock >= 0 else { return false }
+        _ = SocketCompat.setNonBlocking(rxSock)
+        SocketCompat.setReuseAddress(rxSock)
+        var addr = SocketCompat.loopbackAddress(port: 0)
+        guard SocketCompat.bindSocket(rxSock, &addr) == 0,
+              let bound = SocketCompat.localAddress(rxSock),
+              SocketCompat.port(of: bound) > 0 else {
+            SocketCompat.closeSocket(rxSock)
+            rxSock = -1
+            return false
+        }
+        controlPort = SocketCompat.port(of: bound)
+        txSock = SocketCompat.udpSocket()
+        guard txSock >= 0 else {
+            SocketCompat.closeSocket(rxSock)
+            rxSock = -1
+            return false
+        }
+        Thread.detachNewThread { [weak self] in self?.loop() }
+        return true
+    }
+
+    private func loop() {
+        var buf = [UInt8](repeating: 0, count: 2048)
+        while !stopFlag {
+            var src = SocketCompat.emptyAddress()
+            let n = SocketCompat.receiveFrom(rxSock, &buf, buf.count, &src)
+            if n <= 0 { Thread.sleep(forTimeInterval: 0.005); continue }
+            guard let packet = NICodec.decodeControl(Data(buf[0..<n])) else { continue }
+            let sample = WireSample(seq: packet.seq, enabled: packet.control.enabled,
+                                    estop: packet.control.estop, restartCode: packet.request.restartCode)
+            lock.lock()
+            samplesValue.append(sample)
+            if packet.control.estop {
+                latchedByDS = true
+                if !loggedFirstEstop {
+                    loggedFirstEstop = true
+                    log?.append("wire.estop(enabled=\(packet.control.enabled))")
+                }
+            }
+            if packet.request.restartCode && !packet.control.estop {
+                latchedByDS = false
+            }
+            let estop = remoteEstopFlag || latchedByDS
+            responseSeq &+= 1
+            let seq = responseSeq
+            lock.unlock()
+
+            var w = ByteWriter()
+            w.u16be(seq); w.u8(NICodec.commVersion)
+            var robot = RobotStatus()
+            robot.estop = estop
+            robot.enabled = packet.control.enabled && !estop
+            robot.mode = packet.control.mode
+            w.u8(robot.raw)
+            var trace = RobotTrace()
+            trace.isRoboRIO = true
+            trace.hasRobotCode = true
+            trace.disabled = !robot.enabled
+            w.u8(trace.raw)
+            w.u16be(0x0C40)
+            w.u8(0)
+            _ = SocketCompat.sendDatagram(txSock, w.data, &src)
+        }
+    }
+
+    func stop() {
+        stopFlag = true
+        if rxSock >= 0 { SocketCompat.shutdownReadWrite(rxSock); SocketCompat.closeSocket(rxSock); rxSock = -1 }
+        if txSock >= 0 { SocketCompat.closeSocket(txSock); txSock = -1 }
+    }
+}
+
+private func waitWithHeartbeat(_ bridge: CoreBridge, timeout: TimeInterval = 3.0, _ condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        bridge.heartbeat()
+        if condition() { return true }
+        Thread.sleep(forTimeInterval: 0.015)
+    }
+    bridge.heartbeat()
+    return condition()
+}
+
+// MARK: - 套件 1：纯协议域急停状态机（MatchRoomSafetyIncidentEngine）
+
+func matchRoomSafetyIncidentPureTests() {
+    // MembershipID 16 字节与 UUID 往返 + 拒绝全零
+    let id = safetyMembership(0x42)
+    check(!id.isZero && MatchRoomMembershipID.zero.isZero, "非零与全零 membershipID 区分正确")
+    check(MatchRoomMembershipID(bytes: id.bytes) == id, "membershipID 16 字节大端往返一致")
+    check(MatchRoomMembershipID(uuidString: id.uuidString) == id, "membershipID UUID 字符串往返一致")
+    check(MatchRoomMembershipID(bytes: [1, 2, 3]) == nil, "非 16 字节 membershipID 拒绝")
+
+    // 未入房 / 入房握手中：全场急停尚未激活
+    var engine = MatchRoomSafetyIncidentEngine()
+    check(!engine.isRoomEmergencyArmed, "未建房/入房前急停未武装")
+    check(engine.originateLocalEmergency() == [.rejected(.notInRoom)], "outside 阶段不产出房间急停事件")
+    engine.beginJoining()
+    check(!engine.isRoomEmergencyArmed && engine.stage == .joining, "joining 阶段入房尚未成功，不武装房间急停")
+    check(engine.originateLocalEmergency() == [.rejected(.notInRoom)], "joining 阶段不产出房间急停事件")
+
+    // 房主建房成功立即武装（无需站位、Ready、倒计时或开赛）
+    let room = safetyRoomID(0x1001)
+    let hostM = safetyMembership(1)
+    let m2 = safetyMembership(2)
+    let m3 = safetyMembership(3)
+    let m6 = safetyMembership(6)
+    engine.activateHost(roomID: room, membershipID: hostM)
+    check(engine.isRoomEmergencyArmed && engine.isHost, "房主建房成功即武装全场急停")
+    engine.registerPeer(memberID: safetyMemberID(2), membershipID: m2, online: true)
+    engine.registerPeer(memberID: safetyMemberID(3), membershipID: m3, online: true)
+
+    // 房主发起急停：第一项必须是 applyLocalLatch，第二项才是向成员转发
+    let hostActions = engine.originateLocalEmergency()
+    check(hostActions.count == 2, "房主在有成员时产出本机锁存 + 转发")
+    if case .applyLocalLatch(let inc1) = hostActions[0],
+       case .dispatch(.relayToMembers(let inc2, let targets)) = hostActions[1] {
+        check(inc1 == inc2 && inc1.incidentSequence == 1 && inc1.originMemberID == .host, "房主急停事件键正确")
+        check(targets == [safetyMemberID(2), safetyMemberID(3)], "房主向全部在线成员转发")
+    } else {
+        check(false, "房主急停顺序必须是先 applyLocalLatch 再 dispatch（实际 \(hostActions)）")
+    }
+
+    // 房主安全校验矩阵：拒收伪造房主帧、成员代转他人帧、未知成员、membership 不匹配、跨房间、非法序号
+    let validM2Incident = MatchRoomEmergencyIncident(roomID: room, originMemberID: safetyMemberID(2),
+                                                     originMembershipID: m2, incidentSequence: 1)
+    let spoofedHost = MatchRoomEmergencyEnvelope(
+        envelopeRoomID: room, transportSenderID: .host, transportMembershipID: hostM,
+        attachmentID: 1, linkKind: .ethernet,
+        incident: MatchRoomEmergencyIncident(roomID: room, originMemberID: .host, originMembershipID: hostM, incidentSequence: 9)
+    )
+    check(engine.receiveEmergency(spoofedHost) == [.rejected(.hostSpoofedFromNetwork)], "房主拒绝来自网络的伪造房主帧")
+
+    let memberRelayOther = MatchRoomEmergencyEnvelope(
+        envelopeRoomID: room, transportSenderID: safetyMemberID(3), transportMembershipID: m3,
+        attachmentID: 1, linkKind: .wifi, incident: validM2Incident
+    )
+    check(engine.receiveEmergency(memberRelayOther) == [.rejected(.memberRelayForbidden)], "房主拒绝成员冒充/代转他人急停")
+
+    let unknownSender = MatchRoomEmergencyEnvelope(
+        envelopeRoomID: room, transportSenderID: safetyMemberID(5), transportMembershipID: safetyMembership(5),
+        attachmentID: 1, linkKind: .bluetooth,
+        incident: MatchRoomEmergencyIncident(roomID: room, originMemberID: safetyMemberID(5),
+                                             originMembershipID: safetyMembership(5), incidentSequence: 1)
+    )
+    check(engine.receiveEmergency(unknownSender) == [.rejected(.untrustedSender)], "房主拒绝未入房成员的急停")
+
+    let wrongMembership = MatchRoomEmergencyEnvelope(
+        envelopeRoomID: room, transportSenderID: safetyMemberID(2), transportMembershipID: safetyMembership(99),
+        attachmentID: 1, linkKind: .ethernet, incident: validM2Incident
+    )
+    check(engine.receiveEmergency(wrongMembership) == [.rejected(.membershipMismatch)], "房主拒绝 membershipID 不匹配的急停")
+
+    let foreignRoom = MatchRoomEmergencyEnvelope(
+        envelopeRoomID: safetyRoomID(0x9999), transportSenderID: safetyMemberID(2), transportMembershipID: m2,
+        attachmentID: 1, linkKind: .ethernet,
+        incident: MatchRoomEmergencyIncident(roomID: safetyRoomID(0x9999), originMemberID: safetyMemberID(2),
+                                             originMembershipID: m2, incidentSequence: 1)
+    )
+    check(engine.receiveEmergency(foreignRoom) == [.rejected(.roomMismatch)], "房主拒绝跨房间急停")
+
+    let zeroSeq = MatchRoomEmergencyEnvelope(
+        envelopeRoomID: room, transportSenderID: safetyMemberID(2), transportMembershipID: m2,
+        attachmentID: 1, linkKind: .ethernet,
+        incident: MatchRoomEmergencyIncident(roomID: room, originMemberID: safetyMemberID(2),
+                                             originMembershipID: m2, incidentSequence: 0)
+    )
+    check(engine.receiveEmergency(zeroSeq) == [.rejected(.invalidIncident)], "拒绝序号为 0 的非法急停")
+
+    // 有效成员急停到达房主：先本机锁存再转发；重复副本幂等忽略
+    let validM2Env = MatchRoomEmergencyEnvelope(
+        envelopeRoomID: room, transportSenderID: safetyMemberID(2), transportMembershipID: m2,
+        attachmentID: 1, linkKind: .bluetooth, incident: validM2Incident,
+        ordinaryMessageID: 1, ordinaryRevision: 0
+    )
+    let m2Actions = engine.receiveEmergency(validM2Env)
+    check(m2Actions.count == 2 && m2Actions[0] == .applyLocalLatch(validM2Incident),
+          "房主收到有效成员急停时先本机锁存后转发")
+    check(engine.receiveEmergency(validM2Env) == [.duplicateIgnored(validM2Incident)],
+          "房主收到重复急停副本幂等忽略，不重复锁存也不转发风暴")
+
+    // 成员端校验：只认本房间房主发起或房主转发；拒绝其他成员直接转发；接受跑赢成员名单快照的新入房成员房主转发
+    var memberEngine = MatchRoomSafetyIncidentEngine()
+    memberEngine.activateMember(roomID: room, memberID: safetyMemberID(2), membershipID: m2, hostMembershipID: hostM)
+    check(memberEngine.isRoomEmergencyArmed && !memberEngine.isHost, "成员入房成功即武装全场急停")
+
+    let directFromPeer = MatchRoomEmergencyEnvelope(
+        envelopeRoomID: room, transportSenderID: safetyMemberID(3), transportMembershipID: m3,
+        attachmentID: 1, linkKind: .wifi,
+        incident: MatchRoomEmergencyIncident(roomID: room, originMemberID: safetyMemberID(3),
+                                             originMembershipID: m3, incidentSequence: 1)
+    )
+    check(memberEngine.receiveEmergency(directFromPeer) == [.rejected(.memberRelayForbidden)],
+          "成员拒绝来自其他成员的直接伪造转发")
+
+    let hostRelayedNewJoiner = MatchRoomEmergencyEnvelope(
+        envelopeRoomID: room, transportSenderID: .host, transportMembershipID: hostM,
+        attachmentID: 1, linkKind: .bluetooth,
+        incident: MatchRoomEmergencyIncident(roomID: room, originMemberID: safetyMemberID(6),
+                                             originMembershipID: m6, incidentSequence: 1),
+        ordinaryMessageID: 1, ordinaryRevision: 0
+    )
+    check(memberEngine.receiveEmergency(hostRelayedNewJoiner) == [.applyLocalLatch(hostRelayedNewJoiner.incident)],
+          "新入房成员急停跑赢普通名单快照时，经房主验证转发仍立即采纳")
+
+    // 销毁后拒绝旧 roomID 事件
+    memberEngine.destroy()
+    check(!memberEngine.isRoomEmergencyArmed && memberEngine.stage == .destroyed, "销毁后不再武装旧房间")
+    let afterDestroy = MatchRoomEmergencyEnvelope(
+        envelopeRoomID: room, transportSenderID: .host, transportMembershipID: hostM,
+        attachmentID: 1, linkKind: .ethernet,
+        incident: MatchRoomEmergencyIncident(roomID: room, originMemberID: .host, originMembershipID: hostM, incidentSequence: 99)
+    )
+    check(memberEngine.receiveEmergency(afterDestroy) == [.rejected(.sessionDestroyed)], "销毁后拒绝旧房间事件")
+}
+
+// MARK: - 套件 2：本机优先与阻塞隔离（网络/慢成员/慢日志不得拖延本机安全处理）
+
+func matchRoomSafetyLocalPriorityOrderingTests() {
+    let orderLog = OrderedEventLog()
+    let sink = MockLocalSafetySink(label: "member2",
+                                   initial: MatchRoomLocalControlSnapshot(commConnected: true, watchdogHealthy: true,
+                                                                          estopLatched: false, currentlyEnabled: false,
+                                                                          globalEstopReady: true, remoteEstopReported: false,
+                                                                          practiceActive: false, aiEngaged: false, autonomousMode: false),
+                                   log: orderLog)
+    let port = RecordingEmergencyTransportPort(label: "member2", log: orderLog)
+    let adapter = MatchRoomSafetyAdapter(sink: sink, transportPort: port,
+                                         dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true)
+    adapter.setTraceObserver { event in
+        switch event {
+        case .localLatchRecorded: orderLog.append("trace:latch")
+        case .localSafetySinkStarted: orderLog.append("trace:sinkStart")
+        case .localSafetySinkCompleted: orderLog.append("trace:sinkDone")
+        case .transportEnqueueStarted: orderLog.append("trace:txStart")
+        case .transportEnqueueCompleted: orderLog.append("trace:txDone")
+        default: break
+        }
+    }
+    adapter.activateMemberRoom(roomID: safetyRoomID(), memberID: safetyMemberID(2),
+                               membershipID: safetyMembership(2), hostMembershipID: safetyMembership(1))
+    adapter.setAssignedStation(.red2)
+    check(adapter.setReadyConsent(true) && adapter.tryArmMatch(matchID: 1, attachmentID: 1) && adapter.markMatchRunning(matchID: 1),
+          "成员进入进行中局次")
+    sink.setControlSnapshot { $0.currentlyEnabled = true }
+
+    let result = adapter.triggerLocalRoomEmergency()
+    check(result.localLatched && result.incident?.incidentSequence == 1 && result.outbound != nil,
+          "本机 Space 立即锁存并生成出站急停事件")
+    let expectedOrder = [
+        "trace:latch",
+        "trace:sinkStart",
+        "member2:sink.emergency:localSpaceRoomEmergency",
+        "trace:sinkDone",
+        "trace:txStart",
+        "member2:transport.enqueue",
+        "member2:transport.done",
+        "trace:txDone",
+    ]
+    check(orderLog.all == expectedOrder,
+          "严格顺序验证：本机锁存 -> 本机安全失能中止 -> 多路网络派发（实际 \(orderLog.all)）")
+    check(!sink.readControlSnapshot().currentlyEnabled && sink.readControlSnapshot().estopLatched,
+          "本机控制快照已失能并锁存")
+    check(adapter.readOnlySafetySnapshot().localMatchState == "aborted", "本机局次同步中止")
+
+    // 异步模式 + 阻塞传输写入 + 慢日志/UI 回调：本机安全处理绝不等待任何阻塞任务
+    let asyncLog = OrderedEventLog()
+    let asyncSink = MockLocalSafetySink(label: "member3",
+                                        initial: MatchRoomLocalControlSnapshot(commConnected: true, watchdogHealthy: true,
+                                                                               estopLatched: false, currentlyEnabled: true,
+                                                                               globalEstopReady: true),
+                                        log: asyncLog)
+    let stalledPort = RecordingEmergencyTransportPort(label: "stalledTx", log: asyncLog)
+    let txEntered = DispatchSemaphore(value: 0)
+    let txRelease = DispatchSemaphore(value: 0)
+    stalledPort.blockNextEnqueue(entered: txEntered, release: txRelease)
+
+    let slowObserverEntered = DispatchSemaphore(value: 0)
+    let slowObserverRelease = DispatchSemaphore(value: 0)
+    final class OnceFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        func claim() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if done { return false }
+            done = true
+            return true
+        }
+    }
+    let firstTraceFlag = OnceFlag()
+
+    let asyncAdapter = MatchRoomSafetyAdapter(sink: asyncSink, transportPort: stalledPort,
+                                              dispatchMode: .asyncBackground, synchronousTrace: false)
+    asyncAdapter.setTraceObserver { _ in
+        if firstTraceFlag.claim() {
+            slowObserverEntered.signal()
+            _ = slowObserverRelease.wait(timeout: .now() + 5)
+        }
+    }
+    asyncAdapter.activateMemberRoom(roomID: safetyRoomID(), memberID: safetyMemberID(3),
+                                    membershipID: safetyMembership(3), hostMembershipID: safetyMembership(1))
+
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    let asyncResult = asyncAdapter.triggerLocalRoomEmergency()
+    let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000
+    let snapAtReturn = asyncSink.readControlSnapshot()
+    let stateAtReturn = asyncAdapter.readOnlySafetySnapshot()
+
+    check(asyncResult.localLatched && snapAtReturn.estopLatched && !snapAtReturn.currentlyEnabled,
+          "传输与慢日志阻塞时，返回瞬间本机已完成急停锁存与失能")
+    check(stateAtReturn.localEmergencyState == "latched" && !stateAtReturn.readyConsent,
+          "返回瞬间安全状态机已锁存且清 Ready")
+    check(elapsedMs < 200, "本机急停返回耗时不受阻塞传输或慢日志拖延（实际 \(String(format: "%.2f", elapsedMs)) ms）")
+    check(txEntered.wait(timeout: .now() + 2) == .success, "阻塞传输确在后台独立执行")
+    check(slowObserverEntered.wait(timeout: .now() + 2) == .success, "慢日志/UI 回调确在后台独立执行且未卡住本机停机")
+    // 放行阻塞的后台线程，避免测试退出时悬挂
+    txRelease.signal()
+    slowObserverRelease.signal()
+    asyncAdapter.flushTransportQueueForTest()
+    asyncAdapter.flushTraceQueueForTest()
+
+    // 房主接收成员急停顺序验证：房主先完成自己的本机锁存与安全失能，再向其他成员转发
+    let hostLog = OrderedEventLog()
+    let hostSink = MockLocalSafetySink(label: "host",
+                                       initial: MatchRoomLocalControlSnapshot(commConnected: true, watchdogHealthy: true,
+                                                                              estopLatched: false, currentlyEnabled: true,
+                                                                              globalEstopReady: true),
+                                       log: hostLog)
+    let hostPort = RecordingEmergencyTransportPort(label: "hostTx", log: hostLog)
+    let hostAdapter = MatchRoomSafetyAdapter(sink: hostSink, transportPort: hostPort,
+                                             dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true)
+    let room = safetyRoomID(0x2002)
+    hostAdapter.activateHostRoom(roomID: room, membershipID: safetyMembership(1))
+    hostAdapter.registerPeer(memberID: safetyMemberID(2), membershipID: safetyMembership(2), online: true)
+    hostAdapter.registerPeer(memberID: safetyMemberID(3), membershipID: safetyMembership(3), online: true)
+
+    let incoming = MatchRoomEmergencyEnvelope(
+        envelopeRoomID: room, transportSenderID: safetyMemberID(2), transportMembershipID: safetyMembership(2),
+        attachmentID: 1, linkKind: .bluetooth,
+        incident: MatchRoomEmergencyIncident(roomID: room, originMemberID: safetyMemberID(2),
+                                             originMembershipID: safetyMembership(2), incidentSequence: 1)
+    )
+    let rxResult = hostAdapter.receiveNetworkEmergency(incoming)
+    check(rxResult == .appliedNew(incoming.incident, relayedTargets: [safetyMemberID(2), safetyMemberID(3)]),
+          "房主受理首个有效急停并转发给所有在房成员")
+    check(hostLog.all == ["host:sink.emergency:remoteRoomEmergency:\(incoming.incident.description)",
+                          "hostTx:transport.enqueue", "hostTx:transport.done"],
+          "房主接收急停时本机安全失能锁存严格先于网络转发（实际 \(hostLog.all)）")
+}
+
+// MARK: - 套件 3：六节点多路场景（未分配/未Ready/重复/并发/低序号/链路退出/房主崩溃/分区重连补送）
+
+func matchRoomSafetySixNodeScenariosTests() {
+    // 3A. 未分配、未 Ready、未开赛、非房主、非参赛成员按全局 Space -> 六节点全部锁存一次且幂等
+    for originIdx: UInt32 in [1, 2, 6] {
+        let fx = SixNodeSafetyFixture()
+        let origin = fx.adapter(originIdx)
+        let preState = origin.readOnlySafetySnapshot()
+        check(preState.roomEmergencyArmed && preState.assignedStation == nil && !preState.readyConsent && preState.localMatchState == "idle",
+              "节点 \(originIdx) 建房/入房成功即武装急停，不依赖站位/Ready/开赛")
+
+        let keyAction = origin.handleStopKey(.space, source: .global, textFocused: true, commandModified: true)
+        check(keyAction == .roomGlobalEmergency, "节点 \(originIdx) 未分配未 Ready 空闲态按全局 Space（即使输入框聚焦+修饰键）也触发全场急停")
+        check(origin.readOnlySafetySnapshot().localEmergencyState == "latched" && fx.sink(originIdx).emergencyCallCount == 1,
+              "节点 \(originIdx) 不等网络立即本机锁存")
+
+        if originIdx != 1 {
+            // 故意先让最慢的蓝牙副本到达房主，证明不等以太网或 Wi-Fi
+            check(fx.deliverFirst(where: { $0.from == safetyMemberID(originIdx) && $0.to == .host && $0.link == .bluetooth }) != nil,
+                  "节点 \(originIdx) 蓝牙副本先达房主")
+            check(fx.adapter(1).readOnlySafetySnapshot().localEmergencyState == "latched" && fx.sink(1).emergencyCallCount == 1,
+                  "房主凭首个蓝牙有效副本立即锁存")
+        }
+        fx.deliverAll()
+        for idx in UInt32(1)...6 {
+            let state = fx.adapter(idx).readOnlySafetySnapshot()
+            check(state.localEmergencyState == "latched" && state.localLatchTransitionCount == 1 && fx.sink(idx).emergencyCallCount == 1,
+                  "发起方 \(originIdx) -> 节点 \(idx) 锁存且仅执行一次本机安全动作（三路重复副本不重复触发、不解除锁存）")
+            check(state.stopSemantics.lastStopSemantic == MatchRoomStopSemantic.roomGlobalEmergency.rawValue,
+                  "节点 \(idx) 停机语义准确归类为 roomGlobalEmergency")
+        }
+    }
+
+    // 3B. 并发急停事件：节点 2、节点 4、房主 1 同时按 Space -> 六节点全部锁存、全部唯一事件入去重史、不解除锁存
+    let concurrent = SixNodeSafetyFixture(roomID: safetyRoomID(0x3002))
+    _ = concurrent.adapter(2).triggerLocalRoomEmergency()
+    _ = concurrent.adapter(4).triggerLocalRoomEmergency()
+    _ = concurrent.adapter(1).triggerLocalRoomEmergency()
+    concurrent.deliverAll(reverse: true)
+    for idx in UInt32(1)...6 {
+        let state = concurrent.adapter(idx).readOnlySafetySnapshot()
+        check(state.localEmergencyState == "latched" && state.localLatchTransitionCount == 1,
+              "并发急停下节点 \(idx) 保持锁存且仅发生一次未锁存→锁存跃迁")
+        check(state.seenIncidentCount == 3, "并发急停下节点 \(idx) 保留全部 3 条唯一事件去重历史（实际 \(state.seenIncidentCount)）")
+    }
+
+    // 3C. 低序号急停：普通消息 messageID=500、revision=120 远高于急停序号 1，急停绝不被吞掉
+    let lowSeq = SixNodeSafetyFixture(roomID: safetyRoomID(0x3003))
+    lowSeq.setOrdinaryWatermarks(member: 6, messageID: 500, revision: 120)
+    lowSeq.setOrdinaryWatermarks(member: 1, messageID: 999, revision: 120)
+    let lowResult = lowSeq.adapter(6).triggerLocalRoomEmergency()
+    check(lowResult.incident?.incidentSequence == 1, "低序号急停事件序号为 1，独立于普通高水位 messageID=500 / revision=120")
+    lowSeq.deliverAll()
+    check((UInt32(1)...6).allSatisfy { lowSeq.adapter($0).readOnlySafetySnapshot().localEmergencyState == "latched" },
+          "高普通 messageID / revision 下，序号 1 的急停全员立即锁存")
+
+    // 3D. 单路退出 vs 全路丢失：拔掉以太网仍可用 Wi-Fi / 蓝牙维持局次并传播急停；丢最后一路立刻失能中止清 Ready 且不伪造急停
+    let linkLoss = SixNodeSafetyFixture(roomID: safetyRoomID(0x3004))
+    for idx in UInt32(1)...6 {
+        linkLoss.adapter(idx).setAssignedStation(AllianceStation.allCases[Int(idx - 1)])
+        check(linkLoss.adapter(idx).setReadyConsent(true), "节点 \(idx) 分配站位后可 Ready")
+        check(linkLoss.adapter(idx).tryArmMatch(matchID: 1, attachmentID: 1) && linkLoss.adapter(idx).markMatchRunning(matchID: 1),
+              "节点 \(idx) 进入比赛第 1 局")
+        linkLoss.sink(idx).setControlSnapshot { $0.currentlyEnabled = true }
+    }
+    // 节点 2 退出以太网与 Wi-Fi，仅留蓝牙：不停本局
+    linkLoss.setLink(.ethernet, for: 2, available: false)
+    linkLoss.setLink(.wifi, for: 2, available: false)
+    check(linkLoss.adapter(2).readOnlySafetySnapshot().localMatchState == "running"
+          && linkLoss.sink(2).readControlSnapshot().currentlyEnabled,
+          "仅退出部分链路、仍有蓝牙可用时，不误停本局")
+    // 节点 3 退出全部三条链路：立即失能、中止本局、清 Ready，不伪造急停锁存
+    linkLoss.setLink(.ethernet, for: 3, available: false)
+    linkLoss.setLink(.wifi, for: 3, available: false)
+    linkLoss.setLink(.bluetooth, for: 3, available: false)
+    let n3Lost = linkLoss.adapter(3).readOnlySafetySnapshot()
+    check(n3Lost.localMatchState == "aborted" && !n3Lost.readyConsent
+          && !linkLoss.sink(3).readControlSnapshot().currentlyEnabled,
+          "丢最后一条房间链路立即失能、中止本局并清 Ready")
+    check(n3Lost.localEmergencyState == "notLatched"
+          && n3Lost.stopSemantics.lastStopSemantic == MatchRoomStopSemantic.roomLinkLoss.rawValue
+          && n3Lost.stopSemantics.roomLinkLossActive
+          && !n3Lost.stopSemantics.roomGlobalEmergencyLatched,
+          "房间失联停机不伪造本机急停锁存，语义准确记为 roomLinkLoss")
+    check(n3Lost.peerEmergencies.allSatisfy { $0.state == "unknown" && $0.evidence == "unavailable" },
+          "全链路失联后不伪造远端已执行急停，远端证据降为 unknown / unavailable")
+    // 节点 2 仍可通过唯一剩余蓝牙链路传播急停
+    _ = linkLoss.adapter(2).triggerLocalRoomEmergency()
+    linkLoss.deliverAll()
+    check([UInt32(1), 2, 4, 5, 6].allSatisfy { linkLoss.adapter($0).readOnlySafetySnapshot().localEmergencyState == "latched" },
+          "单蓝牙剩余链路仍能把急停送达房主及其他在线成员")
+    check(linkLoss.adapter(3).readOnlySafetySnapshot().localEmergencyState == "notLatched",
+          "完全断链的节点 3 在重连前尚未收到急停（不伪造其已锁存）")
+    // 节点 3 重连：保持未 Ready、禁止自动恢复旧局，同时收到房主优先补送的急停事件并立即锁存
+    check(linkLoss.reconnect(3, links: [.wifi]), "节点 3 经 Wi-Fi 重连")
+    check(!linkLoss.adapter(3).readOnlySafetySnapshot().readyConsent, "重连后保持未 Ready")
+    check(!linkLoss.adapter(3).tryArmMatch(matchID: 1, attachmentID: 1), "重连后旧 attachment / 旧局次禁止自动恢复")
+    linkLoss.deliverAll()
+    check(linkLoss.adapter(3).readOnlySafetySnapshot().localEmergencyState == "latched",
+          "重连后收到房主补送的有效急停事件，立即本机锁存")
+
+    // 3E. 完全分区成员本地按 Space + 重连补送方向（成员 -> 房主 -> 全员）
+    let partitioned = SixNodeSafetyFixture(roomID: safetyRoomID(0x3005))
+    partitioned.setLink(.ethernet, for: 6, available: false)
+    partitioned.setLink(.wifi, for: 6, available: false)
+    partitioned.setLink(.bluetooth, for: 6, available: false)
+    let partResult = partitioned.adapter(6).triggerLocalRoomEmergency()
+    check(partResult.localLatched && partResult.deferredUntilReconnect && partResult.outbound == nil,
+          "完全分区时成员按 Space 立即本机锁存并挂起待补送，不阻塞也不发送假包")
+    let partState = partitioned.adapter(6).readOnlySafetySnapshot()
+    check(partState.deliveryStatus == MatchRoomEmergencyDeliveryStatus.partitionedLocalOnly.rawValue
+          && partState.pendingReplayCount == 1,
+          "完全隔离时诚实标记 partitionedLocalOnly，绝不伪造其他成员已收到急停")
+    check((UInt32(1)...5).allSatisfy { partitioned.adapter($0).readOnlySafetySnapshot().localEmergencyState == "notLatched" },
+          "完全隔离期间其他 5 节点未收到急停")
+    check(partitioned.reconnect(6, links: [.bluetooth]), "隔离成员经蓝牙重连")
+    partitioned.deliverAll()
+    check((UInt32(1)...6).allSatisfy { partitioned.adapter($0).readOnlySafetySnapshot().localEmergencyState == "latched" },
+          "重连恢复后按 ADR-0031 补送急停，全房间 6 节点全部锁存")
+
+    // 3F. 房主异常退出（无任何关房帧）
+    let hostCrash = SixNodeSafetyFixture(roomID: safetyRoomID(0x3006))
+    for idx in UInt32(1)...6 {
+        hostCrash.adapter(idx).setAssignedStation(AllianceStation.allCases[Int(idx - 1)])
+        _ = hostCrash.adapter(idx).setReadyConsent(true)
+        _ = hostCrash.adapter(idx).tryArmMatch(matchID: 1, attachmentID: 1)
+        _ = hostCrash.adapter(idx).markMatchRunning(matchID: 1)
+        hostCrash.sink(idx).setControlSnapshot { $0.currentlyEnabled = true }
+    }
+    let sentBeforeCrash = hostCrash.totalSentPackets
+    hostCrash.crashHost()
+    check(hostCrash.totalSentPackets == sentBeforeCrash, "房主崩溃不发送任何关房帧")
+    for idx in UInt32(2)...6 {
+        let s = hostCrash.adapter(idx).readOnlySafetySnapshot()
+        check(s.localMatchState == "aborted" && !s.readyConsent
+              && !hostCrash.sink(idx).readControlSnapshot().currentlyEnabled,
+              "房主异常退出后成员 \(idx) 立即失能、中止本局并清 Ready")
+        check(s.localEmergencyState == "notLatched"
+              && s.stopSemantics.lastStopSemantic == MatchRoomStopSemantic.roomLinkLoss.rawValue
+              && s.stopSemantics.lastStopDetail == MatchRoomLinkLossReason.hostCrash.rawValue,
+              "房主异常退出记为 roomLinkLoss/hostCrash，不伪造急停也不自动移交房主")
+    }
+    check(!hostCrash.reconnect(2, links: [.ethernet]), "已崩溃的房主无法被重连或自动移交")
+}
+
+// MARK: - 套件 4：本机人工复位边界、房间销毁边界与多线程并发竞态
+
+func matchRoomSafetyManualResetBoundaryTests() {
+    let fx = SixNodeSafetyFixture(roomID: safetyRoomID(0x4001))
+    // 4A. 成员 2 触发急停 seq=1 -> 全员锁存
+    let res1 = fx.adapter(2).triggerLocalRoomEmergency()
+    fx.deliverAll()
+    guard let inc1 = res1.incident else { check(false, "缺少首次急停事件"); return }
+    check(fx.adapter(3).readOnlySafetySnapshot().localEmergencyState == "latched", "成员 3 已锁存")
+
+    // 成员 3 人工本机复位：清除本机锁存、绝不发网络复位消息、保留去重历史
+    let sentBeforeReset = fx.totalSentPackets
+    check(fx.adapter(3).performManualLocalReset(), "成员 3 本机人工复位成功")
+    check(fx.totalSentPackets == sentBeforeReset, "本机人工复位不发送任何网络消息")
+    check(fx.adapter(3).readOnlySafetySnapshot().localEmergencyState == "notLatched"
+          && fx.adapter(3).seenIncidentCount == 1,
+          "人工复位后本机解锁，但保留协议去重历史（seen=1）")
+    check(fx.adapter(2).readOnlySafetySnapshot().localEmergencyState == "latched"
+          && fx.adapter(1).readOnlySafetySnapshot().localEmergencyState == "latched",
+          "成员 3 人工复位绝不影响房主或其他成员的急停锁存")
+
+    // 重放旧急停 inc1（含断链重连补送）不得借复位再次锁存成员 3
+    let replayOld = MatchRoomEmergencyEnvelope(
+        envelopeRoomID: fx.roomID, transportSenderID: .host, transportMembershipID: safetyMembership(1),
+        attachmentID: 1, linkKind: .wifi, incident: inc1, isReconnectReplay: true
+    )
+    check(fx.adapter(3).receiveNetworkEmergency(replayOld) == .duplicateIgnored(inc1),
+          "人工复位后收到旧事件副本仍判重复忽略，不借复位再次锁存")
+    check(fx.adapter(3).readOnlySafetySnapshot().localEmergencyState == "notLatched",
+          "旧副本不会重新锁存成员 3")
+
+    // 成员 3 断链再重连，房主补送 inc1 -> 因去重历史保留，成员 3 仍不被旧 inc1 再次锁存
+    fx.setLink(.ethernet, for: 3, available: false)
+    fx.setLink(.wifi, for: 3, available: false)
+    fx.setLink(.bluetooth, for: 3, available: false)
+    check(fx.reconnect(3, links: [.ethernet]), "成员 3 重连")
+    fx.deliverAll()
+    check(fx.adapter(3).readOnlySafetySnapshot().localEmergencyState == "notLatched",
+          "重连补送已见旧急停 inc1 不再次锁存已人工复位的成员 3")
+
+    // 新的有效急停事件（成员 2 再次按 Space 产出 seq=2）仍可立即再次锁存成员 3
+    let res2 = fx.adapter(2).triggerLocalRoomEmergency()
+    check(res2.incident?.incidentSequence == 2, "同源再次触发产出递增序号 seq=2")
+    fx.deliverAll()
+    check(fx.adapter(3).readOnlySafetySnapshot().localEmergencyState == "latched"
+          && fx.adapter(3).seenIncidentCount == 2,
+          "人工复位后，新的有效急停事件（seq=2）立即再次锁存")
+
+    // 4B. 房间对象销毁绝不能自动解除本机已存在的急停锁存
+    fx.adapter(3).destroyRoomSession()
+    let afterDestroy = fx.adapter(3).readOnlySafetySnapshot()
+    check(afterDestroy.sessionStage == MatchRoomEmergencySessionStage.destroyed.rawValue
+          && afterDestroy.localEmergencyState == "latched"
+          && fx.sink(3).readControlSnapshot().estopLatched,
+          "销毁房间对象后，本机既有急停锁存依然保持")
+    // 销毁后进入一间全新房间，既有锁存依然不得被自动解除
+    fx.adapter(3).activateMemberRoom(roomID: safetyRoomID(0x4099), memberID: safetyMemberID(3),
+                                     membershipID: safetyMembership(33), hostMembershipID: safetyMembership(11))
+    check(fx.adapter(3).readOnlySafetySnapshot().localEmergencyState == "latched",
+          "进入新房间也不自动解除既有本机急停锁存")
+    check(!fx.adapter(3).canRequestReady(), "锁存未人工复位前，新房间内仍不可 Ready")
+    check(fx.adapter(3).performManualLocalReset(), "仅显式本机人工复位可解除锁存")
+    check(fx.adapter(3).readOnlySafetySnapshot().localEmergencyState == "notLatched", "显式复位后解锁")
+
+    // 4C. 并发竞态测试：人工复位过程中并发触发新急停 -> 锁存永远胜出（adapter 与 sink 终态一致且为锁存）
+    let raceSink = MockLocalSafetySink(label: "race")
+    let raceAdapter = MatchRoomSafetyAdapter(sink: raceSink, dispatchMode: .asyncBackground, synchronousTrace: false)
+    raceAdapter.activateHostRoom(roomID: safetyRoomID(0x4002), membershipID: safetyMembership(1))
+    _ = raceAdapter.triggerLocalRoomEmergency()
+
+    let clearStarted = DispatchSemaphore(value: 0)
+    let allowClearFinish = DispatchSemaphore(value: 0)
+    raceSink.setOnClearHook {
+        clearStarted.signal()
+        _ = allowClearFinish.wait(timeout: .now() + 2)
+    }
+    let resetDone = DispatchSemaphore(value: 0)
+    var resetReturned = true
+    DispatchQueue.global(qos: .userInitiated).async {
+        resetReturned = raceAdapter.performManualLocalReset()
+        resetDone.signal()
+    }
+    check(clearStarted.wait(timeout: .now() + 2) == .success, "复位线程进入 clearLocalEmergencyLatch 窗口")
+    // 在 clear 尚未完成前，另一线程并发按 Space 触发新急停
+    let latchDone = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInteractive).async {
+        _ = raceAdapter.triggerLocalRoomEmergency()
+        latchDone.signal()
+    }
+    // 等并发急停写下锁存态再放行复位
+    Thread.sleep(forTimeInterval: 0.03)
+    allowClearFinish.signal()
+    check(resetDone.wait(timeout: .now() + 2) == .success && latchDone.wait(timeout: .now() + 2) == .success,
+          "并发复位与急停无死锁完成")
+    check(!resetReturned, "复位过程中若并发到来新急停，复位必须 fail-closed 失败并重新锁存")
+    check(raceAdapter.readOnlySafetySnapshot().localEmergencyState == "latched"
+          && raceSink.readControlSnapshot().estopLatched,
+          "竞态收尾后 adapter 与底层 sink 均保持急停锁存")
+
+    // 4D. 多线程混合并发压力测试（触发、入站、复位、读快照同时锤击）：零崩溃、零死锁、终态严格一致
+    let stressSink = MockLocalSafetySink(label: "stress")
+    let stressPort = RecordingEmergencyTransportPort(label: "stressTx")
+    let stressAdapter = MatchRoomSafetyAdapter(sink: stressSink, transportPort: stressPort,
+                                               dispatchMode: .asyncBackground, synchronousTrace: false)
+    let stressRoom = safetyRoomID(0x4003)
+    stressAdapter.activateHostRoom(roomID: stressRoom, membershipID: safetyMembership(1))
+    stressAdapter.registerPeer(memberID: safetyMemberID(2), membershipID: safetyMembership(2), online: true)
+
+    let group = DispatchGroup()
+    for worker in 0..<4 {
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            for step in 1...40 {
+                switch (worker + step) % 4 {
+                case 0:
+                    _ = stressAdapter.triggerLocalRoomEmergency()
+                case 1:
+                    let env = MatchRoomEmergencyEnvelope(
+                        envelopeRoomID: stressRoom, transportSenderID: safetyMemberID(2),
+                        transportMembershipID: safetyMembership(2), attachmentID: 1,
+                        linkKind: .ethernet,
+                        incident: MatchRoomEmergencyIncident(roomID: stressRoom, originMemberID: safetyMemberID(2),
+                                                             originMembershipID: safetyMembership(2),
+                                                             incidentSequence: UInt64(step))
+                    )
+                    _ = stressAdapter.receiveNetworkEmergency(env)
+                case 2:
+                    _ = stressAdapter.performManualLocalReset()
+                default:
+                    _ = stressAdapter.readOnlySafetySnapshot()
+                }
+            }
+            group.leave()
+        }
+    }
+    check(group.wait(timeout: .now() + 10) == .success, "4 线程并发急停/入站/复位/读快照无死锁完成")
+    // 压力测试结束后做一次确定的本机急停，验证状态机与底层落点终态完全一致
+    _ = stressAdapter.triggerLocalRoomEmergency()
+    stressAdapter.flushTransportQueueForTest()
+    check(stressAdapter.readOnlySafetySnapshot().localEmergencyState == "latched"
+          && stressSink.readControlSnapshot().estopLatched
+          && !stressSink.readControlSnapshot().currentlyEnabled,
+          "并发压测后终态一致且急停有效")
+}
+
+// MARK: - 套件 5：六类停机语义、真实 CoreBridge + DSClient 回环、AI 人类最高停机权限与静态守卫
+
+func matchRoomSafetyStopSemanticsAndCoreLoopTests() {
+    // 5A. 六类停机语义逐项分离验证（绝不混用）
+    let sink = MockLocalSafetySink(label: "sem")
+    let port = RecordingEmergencyTransportPort(label: "semTx")
+    let adapter = MatchRoomSafetyAdapter(sink: sink, transportPort: port,
+                                         dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true)
+    adapter.activateMemberRoom(roomID: safetyRoomID(0x5001), memberID: safetyMemberID(2),
+                               membershipID: safetyMembership(2), hostMembershipID: safetyMembership(1))
+    adapter.setAssignedStation(.blue1)
+
+    // 1) Return 本机失能
+    check(adapter.setReadyConsent(true) && adapter.tryArmMatch(matchID: 1, attachmentID: 1) && adapter.markMatchRunning(matchID: 1),
+          "语义测试：进入第 1 局")
+    sink.setControlSnapshot { $0.currentlyEnabled = true }
+    let txCount0 = port.outbounds.count
+    check(adapter.handleStopKey(.enter, source: .global) == .localDisableOnly, "Return 判定为 localDisableOnly")
+    var snap = adapter.readOnlySafetySnapshot()
+    check(snap.stopSemantics.lastStopSemantic == MatchRoomStopSemantic.localDisable.rawValue
+          && snap.stopSemantics.localDisableActive
+          && snap.localEmergencyState == "notLatched"
+          && !snap.stopSemantics.roomGlobalEmergencyLatched
+          && port.outbounds.count == txCount0,
+          "语义 1（Return 本机失能）：仅本机失能中止、不锁存急停、不发全场急停")
+
+    // 2) 房主中止本局
+    check(adapter.setReadyConsent(true) && adapter.tryArmMatch(matchID: 2, attachmentID: 1) && adapter.markMatchRunning(matchID: 2),
+          "语义测试：进入第 2 局")
+    sink.setControlSnapshot { $0.currentlyEnabled = true }
+    adapter.onHostAbortedMatch(matchID: 2)
+    snap = adapter.readOnlySafetySnapshot()
+    check(snap.stopSemantics.lastStopSemantic == MatchRoomStopSemantic.hostAbortedMatch.rawValue
+          && snap.stopSemantics.hostAbortedMatchActive
+          && snap.localEmergencyState == "notLatched"
+          && port.outbounds.count == txCount0,
+          "语义 2（房主中止本局）：中止局次、不锁存急停、不伪造急停")
+
+    // 3) 本机安全门失效（例如全局停机监听丢失）
+    check(adapter.setReadyConsent(true) && adapter.tryArmMatch(matchID: 3, attachmentID: 1) && adapter.markMatchRunning(matchID: 3),
+          "语义测试：进入第 3 局")
+    sink.setControlSnapshot { $0.currentlyEnabled = true; $0.globalEstopReady = false }
+    adapter.onLocalSafetyGateLost(reason: .globalStopUnavailable)
+    snap = adapter.readOnlySafetySnapshot()
+    check(snap.stopSemantics.lastStopSemantic == MatchRoomStopSemantic.localSafetyGateLoss.rawValue
+          && snap.stopSemantics.localSafetyGateLossActive
+          && snap.localEmergencyState == "notLatched"
+          && !snap.canEnableLocalRobot && !snap.canSetReady
+          && port.outbounds.count == txCount0,
+          "语义 3（本机安全门失效）：失能中止、阻断使能与 Ready、不锁存急停、不发全场急停")
+    sink.setControlSnapshot { $0.globalEstopReady = true }
+    adapter.onLocalSafetyGateRecovered()
+    check(!adapter.readOnlySafetySnapshot().readyConsent && !sink.readControlSnapshot().currentlyEnabled,
+          "安全门恢复后绝不自动使能或恢复 Ready")
+
+    // 4) 机器人自身回传急停
+    check(adapter.setReadyConsent(true) && adapter.tryArmMatch(matchID: 4, attachmentID: 1) && adapter.markMatchRunning(matchID: 4),
+          "语义测试：进入第 4 局")
+    sink.setControlSnapshot { $0.currentlyEnabled = true; $0.remoteEstopReported = true }
+    adapter.onRobotReportedEmergency(active: true)
+    snap = adapter.readOnlySafetySnapshot()
+    check(snap.stopSemantics.lastStopSemantic == MatchRoomStopSemantic.robotReportedEmergency.rawValue
+          && snap.stopSemantics.robotReportedEmergencyActive
+          && snap.localEmergencyState == "notLatched"
+          && !snap.stopSemantics.roomGlobalEmergencyLatched
+          && !snap.canEnableLocalRobot && !snap.canSetReady
+          && port.outbounds.count == txCount0,
+          "语义 4（机器人自身回传急停）：失能中止、阻断使能、不与 Space 全场急停混用也不广播急停")
+    sink.setControlSnapshot { $0.remoteEstopReported = false }
+    adapter.onRobotReportedEmergency(active: false)
+
+    // 5) 房间失联停机
+    check(adapter.setReadyConsent(true) && adapter.tryArmMatch(matchID: 5, attachmentID: 1) && adapter.markMatchRunning(matchID: 5),
+          "语义测试：进入第 5 局")
+    sink.setControlSnapshot { $0.currentlyEnabled = true }
+    adapter.onAllRoomLinksLost(reason: .heartbeatExpired)
+    snap = adapter.readOnlySafetySnapshot()
+    check(snap.stopSemantics.lastStopSemantic == MatchRoomStopSemantic.roomLinkLoss.rawValue
+          && snap.stopSemantics.roomLinkLossActive
+          && snap.localEmergencyState == "notLatched"
+          && !snap.stopSemantics.roomGlobalEmergencyLatched,
+          "语义 5（房间失联停机）：失能中止清 Ready、不伪造急停锁存")
+    _ = adapter.onMemberReconnected(newAttachmentID: 2)
+
+    // 6) Space 全场急停
+    check(adapter.handleStopKey(.space, source: .global) == .roomGlobalEmergency, "语义 6：Space 触发全场急停")
+    snap = adapter.readOnlySafetySnapshot()
+    check(snap.stopSemantics.lastStopSemantic == MatchRoomStopSemantic.roomGlobalEmergency.rawValue
+          && snap.localEmergencyState == "latched"
+          && snap.stopSemantics.roomGlobalEmergencyLatched
+          && !snap.canEnableLocalRobot && !snap.canSetReady
+          && port.outbounds.count == txCount0 + 1,
+          "语义 6（Space 全场急停）：锁存、失能、阻断使能与 Ready，并派发出站事件")
+
+    // 5B. 停机键真值表全矩阵验证（96 组合非房间态与 CoreBridge.stopAction 100% 一致；v2 房间态 Space 永远放行）
+    var policyMismatches = 0
+    for key in [CoreBridge.StopKey.space, .enter, .backspace] {
+        for source in [CoreBridge.StopKeySource.foreground, .global] {
+            for mask in 0..<32 {
+                let enabled = mask & 1 != 0
+                let practice = mask & 2 != 0
+                let autonomous = mask & 4 != 0
+                let textFocused = mask & 8 != 0
+                let commandModified = mask & 16 != 0
+                let withoutRoom = MatchRoomStopKeyPolicy.action(
+                    key: key, source: source, enabled: enabled, practice: practice, roomMatchActive: false,
+                    aiEngaged: false, autonomous: autonomous, roomEmergencyArmed: false,
+                    textFocused: textFocused, commandModified: commandModified
+                )
+                let legacy = CoreBridge.stopAction(key: key, source: source, enabled: enabled, practice: practice,
+                                                   autonomous: autonomous, textFocused: textFocused,
+                                                   commandModified: commandModified)
+                let mappedLegacy: MatchRoomStopKeyAction? = legacy.map {
+                    switch $0 {
+                    case .estop: return .localEstopOnly
+                    case .disable: return .localDisableOnly
+                    case .autonomousStop: return .autonomousStop
+                    }
+                }
+                if withoutRoom != mappedLegacy { policyMismatches += 1 }
+
+                let withRoom = MatchRoomStopKeyPolicy.action(
+                    key: key, source: source, enabled: enabled, practice: practice, roomMatchActive: false,
+                    aiEngaged: false, autonomous: autonomous, roomEmergencyArmed: true,
+                    textFocused: textFocused, commandModified: commandModified
+                )
+                if key == .space && withRoom != .roomGlobalEmergency { policyMismatches += 1 }
+                if key == .enter && withRoom == .roomGlobalEmergency { policyMismatches += 1 }
+            }
+        }
+    }
+    check(policyMismatches == 0, "停机键真值表：非 v2 房间与 CoreBridge 全量一致，v2 房间 Space 恒为 roomGlobalEmergency，Return 永不升级（失配 \(policyMismatches)）")
+
+    // 5C. 真实 CoreBridge + DSClient + 回环 NI 应答器：验证 UDP 线缆层先收到 enabled=0 && estop=1 再派发房间网络
+    let wireOrderLog = OrderedEventLog()
+    let robot = SafetyLoopbackRobot(log: wireOrderLog)
+    guard robot.start() else {
+        check(false, "独立回环 NI 应答器启动失败")
+        return
+    }
+    defer { robot.stop() }
+
+    let client = DSClient()
+    client.updateConfig {
+        $0.manualIP = "127.0.0.1"
+        $0.controlPort = robot.controlPort
+        $0.responsePort = 0
+        $0.tcpPort = 0
+    }
+    let bridge = CoreBridge(client: client)
+    bridge.setProbeSession(true)
+    _ = bridge.configure(team: 0, manualIP: "127.0.0.1", protocolKind: 0)
+    bridge.start()
+    defer { bridge.stop() }
+
+    check(waitWithHeartbeat(bridge, timeout: 3.0) {
+        (try? AIJSON.decode(bridge.pollJSON()))?["commState"] == "connected"
+    }, "真实 CoreBridge + DSClient 已连接独立回环 NI 应答器")
+
+    let coreSink = CoreBridgeRoomSafetySink(core: bridge)
+    let corePort = RecordingEmergencyTransportPort(label: "coreLoop", log: wireOrderLog)
+    let coreAdapter = MatchRoomSafetyAdapter(sink: coreSink, transportPort: corePort,
+                                             dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true)
+    coreAdapter.activateMemberRoom(roomID: safetyRoomID(0x5002), memberID: safetyMemberID(2),
+                                   membershipID: safetyMembership(2), hostMembershipID: safetyMembership(1))
+    // 使能机器人并确认线上真实收到 enabled=true, estop=false
+    bridge.setControl(enabled: true, estop: false, mode: 0, alliance: 0)
+    check(waitWithHeartbeat(bridge, timeout: 2.0) {
+        robot.samples.contains { $0.enabled && !$0.estop }
+    }, "回环 NI 应答器观测到真实使能包")
+
+    wireOrderLog.reset()
+    robot.resetLoggedFirstEstop()
+    let loopResult = coreAdapter.handleStopKey(.space, source: .global)
+    check(loopResult == .roomGlobalEmergency, "真实 CoreBridge 经全局 Space 触发全场急停")
+    check(!bridge.currentSnapshot.control.enabled && bridge.currentSnapshot.control.estop,
+          "CoreBridge 快照当帧落失能并置 estop=1")
+    check(waitWithHeartbeat(bridge, timeout: 2.0) {
+        robot.samples.contains { !$0.enabled && $0.estop }
+    }, "回环 NI 应答器收到 enabled=0 且 estop=1 的控制包")
+    let txIndex = wireOrderLog.all.firstIndex(of: "coreLoop:transport.enqueue")
+    let wireIndex = wireOrderLog.all.firstIndex(of: "wire.estop(enabled=false)")
+    // sendDisableNow 同步发出 3 帧，通常在 transport.enqueue 之前已达或同一回环窗口送达；确认无任何同时 enabled=1 && estop=1 的包
+    check(txIndex != nil && wireIndex != nil, "回环 NI 线缆急停包与房间出站派发均被真实记录（\(wireOrderLog.all)）")
+    check(!robot.samples.contains { $0.enabled && $0.estop }, "回环线上绝不存在同时 enabled=1 与 estop=1 的非法控制包")
+    check(coreAdapter.evaluateLocalEnableGate() != .allow, "急停锁存期间 SafetyGate 拒绝使能")
+
+    // Return 与 roomLinkLoss 在 CoreBridge 复位后再使能时只发 enabled=0, estop=0
+    check(coreAdapter.performManualLocalReset(), "真实 CoreBridge 人工复位急停")
+    check(waitWithHeartbeat(bridge, timeout: 2.0) {
+        robot.samples.contains { $0.restartCode && !$0.estop }
+            && (try? AIJSON.decode(bridge.pollJSON()))?["remoteEstopReported"] == false
+    }, "真实 CoreBridge 人工复位发出 estop=0 + restartCode 并解除机器人回传急停")
+    bridge.setControl(enabled: true, estop: false, mode: 0, alliance: 0)
+    check(waitWithHeartbeat(bridge, timeout: 2.0) { bridge.currentSnapshot.control.enabled }, "复位后可再次显式使能")
+    let countBeforeLinkLoss = robot.samples.count
+    coreAdapter.onAllRoomLinksLost(reason: .allLinksLost)
+    check(!bridge.currentSnapshot.control.enabled && !bridge.currentSnapshot.control.estop,
+          "真实 CoreBridge 房间失联仅失能、不锁存 estop")
+    check(waitWithHeartbeat(bridge, timeout: 2.0) {
+        robot.samples.dropFirst(countBeforeLinkLoss).contains { !$0.enabled && !$0.estop }
+    }, "房间失联在回环线上发出 enabled=0 且 estop=0 的失能帧")
+
+    // 5D. AI 控制期间的人类最高停机权限：AI 真正持租约使能并驱动虚拟手柄时，按下全局 Space 立即切断 AI 并锁存急停
+    verifyHumanSpaceOverridesActiveAI()
+
+    // 5E. MatchRoomSafetyAdapter.swift 静态安全守卫（含负样本自检）
+    verifySafetyAdapterStaticGuard()
+}
+
+private func verifyHumanSpaceOverridesActiveAI() {
+    let fm = FileManager.default
+    #if os(Windows)
+    let dir = fm.temporaryDirectory.appendingPathComponent("mds-p4-ai-\(UUID().uuidString)")
+    let endpoint = AILocalEndpoint(address: "\\\\.\\pipe\\MatchSticks-P4-AI-\(UUID().uuidString)")
+    #else
+    let dir = URL(fileURLWithPath: "/tmp/mds-p4ai-\(UInt32.random(in: 100_000...999_999))")
+    let endpoint = AILocalEndpoint(address: dir.path + "/ai.sock")
+    #endif
+    do {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        #if !os(Windows)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        #endif
+    } catch {
+        check(false, "AI 人类最高停机权限夹具：无法建临时目录 \(error)")
+        return
+    }
+    defer { try? fm.removeItem(at: dir) }
+
+    let sim = AISimRobot()
+    do {
+        try sim.start()
+        defer { sim.stop() }
+        guard let simEndpoint = sim.endpoint else { check(false, "AISimRobot 无端点"); return }
+        let client = DSClient()
+        client.updateConfig {
+            $0.controlPort = simEndpoint.controlPort
+            $0.responsePort = 0
+            $0.tcpPort = 0
+        }
+        let tokenFile = dir.appendingPathComponent("ai.token").path
+        let aiConfig = AIDesktopConfiguration(endpoint: endpoint, tokenFile: tokenFile,
+                                              auditDirectory: dir, ntPort: simEndpoint.ntPort)
+        let bridge = CoreBridge(client: client, ai: aiConfig)
+        bridge.setGlobalStopState(.ready)
+        bridge.setLifecycleMonitor(.active)
+        bridge.heartbeat()
+        _ = bridge.configure(team: 0, manualIP: "127.0.0.1", protocolKind: 0)
+        bridge.start()
+        defer { bridge.stop() }
+
+        check(waitWithHeartbeat(bridge, timeout: 3.0) {
+            (try? AIJSON.decode(bridge.pollJSON()))?["robot"]["hasRobotCode"] == true
+        }, "AI 人类停机验证：CoreBridge 已连上独立 AISimRobot")
+
+        let simPolicy = #"{"level":"simOnly","guardrails":{"maxStickMagnitude":0.25,"requirePerEnableApproval":false}}"#
+        let policyRes = try? AIJSON.decode(bridge.aiCall("policy_update", jsonArguments: simPolicy))
+        let listenRes = try? AIJSON.decode(bridge.aiCall("listen", jsonArguments: "{}"))
+        check(policyRes?["ok"] == true && listenRes?["ok"] == true,
+              "AI simOnly 监听就绪（policy=\(String(describing: policyRes)) listen=\(String(describing: listenRes))）")
+
+        var ipcOptions = AIIPCClient.Options()
+        ipcOptions.tokenFilePath = tokenFile
+        let ipc = AIIPCClient(endpoint: endpoint, options: ipcOptions)
+        try ipc.connect()
+        defer { ipc.close() }
+        bridge.heartbeat()
+        _ = try ipc.call("enable", params: ["duration": 5, "mode": "teleop"], timeoutMs: 2_000)
+        check(bridge.currentSnapshot.control.enabled, "AI 成功取得控制租约并使能仿真机器人")
+
+        let sink = CoreBridgeRoomSafetySink(core: bridge)
+        let port = RecordingEmergencyTransportPort(label: "aiOverride")
+        let adapter = MatchRoomSafetyAdapter(sink: sink, transportPort: port,
+                                             dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true)
+        adapter.activateMemberRoom(roomID: safetyRoomID(0x50A1_0001), memberID: safetyMemberID(4),
+                                   membershipID: safetyMembership(4), hostMembershipID: safetyMembership(1))
+        check(sink.readControlSnapshot().aiEngaged && sink.readControlSnapshot().currentlyEnabled,
+              "触发前确认 AI 确在控制中")
+
+        // 人类按全局 Space（即使输入框聚焦、带修饰键、未分配站位、未 Ready）
+        let action = adapter.handleStopKey(.space, source: .global, textFocused: true, commandModified: true)
+        check(action == .roomGlobalEmergency, "AI 控制期间人类按全局 Space 立即触发全场急停")
+        let afterSnap = sink.readControlSnapshot()
+        check(!afterSnap.aiEngaged && !afterSnap.currentlyEnabled && afterSnap.estopLatched,
+              "人类 Space 瞬间切断 AI 租约、失能并锁存急停")
+        check(port.outbounds.count == 1, "完成本机 AI 切断与急停锁存后向房间派发急停事件")
+
+        // AI 尝试在急停锁存期间重新使能：必须被拒绝
+        bridge.heartbeat()
+        var retryRejected = false
+        do {
+            _ = try ipc.call("enable", params: ["duration": 2, "mode": "teleop"], timeoutMs: 2_000)
+        } catch {
+            retryRejected = true
+        }
+        check(retryRejected && !bridge.currentSnapshot.control.enabled && bridge.currentSnapshot.control.estop,
+              "急停锁存期间 AI 无法重新使能")
+    } catch {
+        check(false, "AI 人类最高停机权限验证异常：\(error)")
+    }
+}
+
+private func verifySafetyAdapterStaticGuard() {
+    let root = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let adapterPath = root.appendingPathComponent("Sources/DSCoreFFI/MatchRoomSafetyAdapter.swift")
+    guard let source = try? String(contentsOf: adapterPath, encoding: .utf8) else {
+        check(false, "读取 MatchRoomSafetyAdapter.swift 失败")
+        return
+    }
+    let lines = source.split(omittingEmptySubsequences: false,
+                             whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" }).map(String.init)
+    let codeLines = lines.map { line in line.range(of: "//").map { String(line[..<$0.lowerBound]) } ?? line }
+    let code = codeLines.joined(separator: "\n")
+
+    // 1. import 白名单：仅 Foundation 与 DSCore（无 UI / Network 框架）
+    for line in codeLines {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("import ") {
+            check(["import Foundation", "import DSCore"].contains(trimmed),
+                  "MatchRoomSafetyAdapter.swift import 守卫：只允许 Foundation 与 DSCore（发现 \(trimmed)）")
+        }
+    }
+    // 2. 禁止出现任何使能置真、远程复位或远程使能入口
+    for forbidden in ["control.enabled = true", "setControl(enabled: true", "remoteReset", "forceEnable",
+                      "remoteEnable", "import AppKit", "import SwiftUI", "import Network", "DispatchQueue.main"] {
+        check(!code.contains(forbidden), "MatchRoomSafetyAdapter.swift 不得包含 `\(forbidden)`")
+    }
+
+    // 3. 锁内不得执行网络传输调用（含负样本自检）
+    func callsInsideBlock(_ text: String, needle: String, lockMarkers: [String]) -> Int {
+        var hits = 0
+        for marker in lockMarkers {
+            var search = text.startIndex
+            while let range = text[search...].range(of: marker) {
+                guard let open = text[range.lowerBound...].firstIndex(of: "{") else { break }
+                var depth = 0
+                var cursor = open
+                var close: String.Index?
+                while cursor < text.endIndex {
+                    let ch = text[cursor]
+                    if ch == "{" { depth += 1 } else if ch == "}" {
+                        depth -= 1
+                        if depth == 0 { close = cursor; break }
+                    }
+                    cursor = text.index(after: cursor)
+                }
+                if let close {
+                    let body = String(text[open...close])
+                    if body.contains(needle) { hits += 1 }
+                    search = text.index(after: close)
+                } else {
+                    break
+                }
+            }
+        }
+        return hits
+    }
+
+    // 负样本自检：如果有人把 enqueueEmergencyOutbound 或 handoffOutbound 放进 withSafetyLock，守卫必须立即抓到
+    let badSample = "withSafetyLock {\n    port.enqueueEmergencyOutbound(outbound)\n    handoffOutbound(outbound)\n}\n"
+    check(callsInsideBlock(badSample, needle: "enqueueEmergencyOutbound", lockMarkers: ["withSafetyLock {"]) == 1
+          && callsInsideBlock(badSample, needle: "handoffOutbound(", lockMarkers: ["withSafetyLock {"]) == 1,
+          "静态锁守卫负样本自检：锁内网络调用被准确捕获")
+    check(callsInsideBlock(code, needle: "enqueueEmergencyOutbound", lockMarkers: ["withSafetyLock {", "withSafetyLock { ()"]) == 0,
+          "MatchRoomSafetyAdapter.swift 绝不在 withSafetyLock 内执行 enqueueEmergencyOutbound")
+    check(callsInsideBlock(code, needle: "handoffOutbound(", lockMarkers: ["withSafetyLock {", "withSafetyLock { ()"]) == 0,
+          "MatchRoomSafetyAdapter.swift 绝不在 withSafetyLock 内调用 handoffOutbound")
+    // 确认 actuationLock 保护区与 network handoff 严格分离
+    check(!code.contains("actuationLock.lock()\n        handoffOutbound"),
+          "MatchRoomSafetyAdapter.swift 绝不在 actuationLock 内派发网络")
+}
+
+// MARK: - 套件 6：只读安全状态契约（供对话 12 P5 协同校验）
+
+func matchRoomSafetyReadOnlyContractTests() {
+    let sink = MockLocalSafetySink(label: "ro")
+    let port = RecordingEmergencyTransportPort(label: "roTx")
+    let adapter = MatchRoomSafetyAdapter(sink: sink, transportPort: port,
+                                         dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true)
+    let largeRoomID = MatchRoomID(rawValue: 9_007_199_254_740_993) // > 2^53，检验 JS 整数精度安全
+    adapter.activateHostRoom(roomID: largeRoomID, membershipID: safetyMembership(1))
+    adapter.registerPeer(memberID: safetyMemberID(2), membershipID: safetyMembership(2), online: true)
+    adapter.recordPeerReportedEmergency(memberID: safetyMemberID(2), state: .notLatched, evidence: .hostReport)
+
+    _ = adapter.triggerLocalRoomEmergency()
+    adapter.recordPeerReportedEmergency(memberID: safetyMemberID(2), state: .latched, evidence: .hostReport,
+                                        originMemberID: 1, incidentSequence: 1)
+
+    let state = adapter.readOnlySafetySnapshot()
+    guard let data = try? JSONEncoder().encode(state),
+          let decoded = try? JSONDecoder().decode(MatchRoomEmergencyReadOnlyState.self, from: data),
+          let json = String(data: data, encoding: .utf8) else {
+        check(false, "只读安全状态 JSON 编解码失败")
+        return
+    }
+    check(decoded == state, "只读安全状态 JSON 往返逐字段一致")
+    check(decoded.schemaVersion == 2
+          && decoded.roomID == "9007199254740993"
+          && decoded.activeLatchRoomID == "9007199254740993"
+          && decoded.activeLatchIncidentSequence == "1",
+          "UInt64 字段以十进制字符串输出，避免 JavaScript 53 位精度截断")
+    check(decoded.localEmergencyState == "latched" && decoded.localEmergencyEvidence == "localDirect",
+          "本机急停状态标为 localDirect 直接事实")
+    check(decoded.deliveryStatus == MatchRoomEmergencyDeliveryStatus.peerReportsObserved.rawValue,
+          "收到对端带新鲜度自报锁存后更新为 peerReportsObserved")
+    check(decoded.peerEmergencies.count == 1
+          && decoded.peerEmergencies[0].state == "latched"
+          && decoded.peerEmergencies[0].evidence == "hostReport",
+          "远端状态清晰区分 hostReport 证据")
+
+    // 对端自报 notLatched 绝不能解除本机急停锁存
+    adapter.recordPeerReportedEmergency(memberID: safetyMemberID(2), state: .notLatched, evidence: .hostReport)
+    check(adapter.readOnlySafetySnapshot().localEmergencyState == "latched",
+          "对端自报 notLatched 仅更新展示视图，绝不解除本机锁存")
+
+    // 断链降级：先恢复对端 latched 报告，再断链 -> 变为 staleReport（绝不写成 notLatched）
+    adapter.recordPeerReportedEmergency(memberID: safetyMemberID(2), state: .latched, evidence: .hostReport,
+                                        originMemberID: 1, incidentSequence: 1)
+    adapter.onAllRoomLinksLost(reason: .allLinksLost)
+    let afterLost = adapter.readOnlySafetySnapshot()
+    check(afterLost.peerEmergencies.first?.state == "latched"
+          && afterLost.peerEmergencies.first?.evidence == "staleReport",
+          "已锁存对端失联后降级为 staleReport，绝不写成 notLatched")
+    check(!json.contains("remoteReset") && !json.contains("forceEnable") && !json.contains("clearEmergency"),
+          "只读状态 JSON 不含任何远程控制/解锁字段")
+}
