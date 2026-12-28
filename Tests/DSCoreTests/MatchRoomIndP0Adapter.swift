@@ -22,11 +22,18 @@ enum P0BehaviorMutation: String {
     case fabricatePeerLink
     case robotLinkFromRoomBluetooth
     case filterEstopByOrdinaryWindow
+    /// 负向回归（#561）：房主重新拿成员心跳的 revision 判本局不一致并中止
+    case hostJudgesMemberHeartbeatRevision
+    /// 负向回归（#562）：窗口淘汰后的旧命令键重放被当成新命令再次执行
+    case evictedReplayExecutesAgain
 }
 
 final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
     let context: IndNodeContext
-    var mutation: P0BehaviorMutation = .none
+    var mutation: P0BehaviorMutation = .none {
+        // node 在建房 / 入房 / 退房时会重建，模型级变异必须跟着重设
+        didSet { applyModelMutations() }
+    }
     let memberID: UInt32
     private(set) var isAlive = true
     private var node: MatchRoomMultilinkNode
@@ -67,8 +74,24 @@ final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
         self.context = context
         self.memberID = context.memberID
         self.isHost = context.memberID == 1
-        self.node = P0MultilinkNodeAdapter.buildNode(context: context, memberID: memberID,
-                                                     stage: .outside, membership: context.membershipID)
+        self.node = Self.buildNode(context: context, memberID: memberID,
+                                   stage: .outside, membership: context.membershipID)
+    }
+
+    /// 把模型级负向变异写到当前 node 上（适配器其余变异在各处理分支里就地判断）
+    private func applyModelMutations() {
+        node.reintroducesHostHeartbeatJudgeBug = mutation == .hostJudgesMemberHeartbeatRevision
+        node.reintroducesEvictedReplayBug = mutation == .evictedReplayExecutesAgain
+    }
+
+    /// 重建 node 的统一入口：保留本机急停锁存与机器人直连报告这两项本机事实
+    private func rebuildNode(stage: MatchRoomMultilinkStage) {
+        let previousLatch = context.safety.estopLatched
+        let previousRobot = node.robot
+        node = Self.buildNode(context: context, memberID: memberID, stage: stage, membership: context.membershipID)
+        node.emergencyLatched = previousLatch
+        node.robot = previousRobot
+        applyModelMutations()
     }
 
     private static func buildNode(context: IndNodeContext, memberID: UInt32,
@@ -87,15 +110,16 @@ final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
         )
     }
 
+    private static func p0Key(_ key: IndMessageKey) -> MatchRoomMultilinkMessageKey {
+        MatchRoomMultilinkMessageKey(roomID: MatchRoomID(rawValue: key.roomID), senderID: MatchRoomMemberID(rawValue: key.senderID),
+                                     membershipID: key.membershipID, attachmentID: key.attachmentID, messageID: key.messageID)
+    }
+
     // MARK: - 会话入口
 
     func createHostRoom() {
         guard isAlive, isHost else { return }
-        let previousLatch = context.safety.estopLatched
-        let previousRobot = node.robot
-        node = Self.buildNode(context: context, memberID: memberID, stage: .inRoom, membership: context.membershipID)
-        node.emergencyLatched = previousLatch
-        node.robot = previousRobot
+        rebuildNode(stage: .inRoom)
         hostRoomOpen = true
         hostKnownMembers = [1]
         hostStations.removeAll()
@@ -115,11 +139,7 @@ final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
 
     func startJoinSession(links: [IndLinkKind]) {
         guard isAlive, !isHost else { return }
-        let previousLatch = context.safety.estopLatched
-        let previousRobot = node.robot
-        node = Self.buildNode(context: context, memberID: memberID, stage: .joining, membership: context.membershipID)
-        node.emergencyLatched = previousLatch
-        node.robot = previousRobot
+        rebuildNode(stage: .joining)
         localReadyConsent = false
         timelineConsentMatchID = nil
         pendingConsentForNextMatch = false
@@ -181,11 +201,7 @@ final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
             localReadyConsent = false
             timelineConsentMatchID = nil
             localMatchStateText = "aborted"
-            let previousRobot = node.robot
-            node = Self.buildNode(context: context, memberID: memberID, stage: .outside,
-                                  membership: context.membershipID)
-            node.emergencyLatched = context.safety.estopLatched
-            node.robot = previousRobot
+            rebuildNode(stage: .outside)
             node.localAbortReason = "hostClosed"
         } else {
             sendReadyRequest(false)
@@ -198,12 +214,7 @@ final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
             localReadyConsent = false
             timelineConsentMatchID = nil
             localMatchStateText = "aborted"
-            let wasLatched = context.safety.estopLatched
-            let previousRobot = node.robot
-            node = Self.buildNode(context: context, memberID: memberID, stage: .outside,
-                                  membership: context.membershipID)
-            node.emergencyLatched = wasLatched
-            node.robot = previousRobot
+            rebuildNode(stage: .outside)
             node.localAbortReason = "leftRoom"
         }
         refreshRoomLinks()
@@ -461,6 +472,7 @@ final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
         hostOfflineMembers.remove(target)
         node.membershipByPeer.removeValue(forKey: MatchRoomMemberID(rawValue: target))
         node.attachmentByPeer.removeValue(forKey: MatchRoomMemberID(rawValue: target))
+        node.resetReplayWindow(for: MatchRoomMemberID(rawValue: target))
         for kind in IndLinkKind.allCases {
             context.network.disconnectPhysical(member: target, kind: kind, notify: true, reason: "removedByHost")
         }
@@ -829,6 +841,10 @@ final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
             else { decision = "unprovenHeartbeat" }
         } else if dupDelta > 0 {
             decision = "duplicate"
+            // 重复命令返回的是首次权威处理结果（ADR-0031 §2），本次没有再执行
+            if let replayed = node.lastReplayedCommandResult {
+                reason = "replayedCommandResult:\(replayed.outcome.rawValue):revision=\(replayed.revision)"
+            }
         } else if staleDelta > 0 {
             decision = "late"
         } else if acceptedDelta == 0 {
@@ -853,6 +869,8 @@ final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
         if isHost, env.kind == .ready, case .readyBool(let want) = env.payload {
             if acceptedDelta > 0, dupDelta == 0, rejectedDelta == 0 {
                 hostDidReceiveReady(from, ready: want)
+                // Ready 的权威处理结果是这次广播后的状态；定稿后，重复命令返回的就是这一份
+                node.settleCommandResult(from: sender, messageID: env.key.messageID)
             }
         }
 
@@ -917,6 +935,9 @@ final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
         processedHandshakeKeys.insert(keyStr)
         node.membershipByPeer[senderKey] = env.key.membershipID
         node.attachmentByPeer[senderKey] = env.key.attachmentID
+        // 该成员开启新会话：它上一段序列的副本记录与命令结果不得带进新序列
+        node.resetReplayWindow(for: senderKey)
+        node.noteReceived(Self.p0Key(env.key))
         hostKnownMembers.insert(from)
         hostOfflineMembers.remove(from)
         hostLastMemberJoinLocalSec[from] = context.localNowSec
