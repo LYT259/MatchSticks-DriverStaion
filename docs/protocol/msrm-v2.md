@@ -45,7 +45,7 @@ v2 保留 v1 的 `MSRM` 魔数、10 字节头、大端整数和 CRC32C。整帧�
 | 1 | `join` | 成员 → 房主；`Join` |
 | 2 | `rejoin` | 成员 → 房主；`Join` |
 | 3 | `joinAccept` | 房主 → 成员；`JoinAccept` |
-| 4 | `rejected` | 房主 → 成员；请求 `messageID` UInt64 + `RejectReason` UInt8 |
+| 4 | `rejected` | 房主 → 成员；目标 member/membership/attachment + requestMessageID + requestKind + RejectReason |
 | 5 | `heartbeat` | 双向；`Heartbeat` |
 | 6 | `safetyState` | 成员 → 房主为 3 字节 `SafetyReport`；房主 → 成员为 `State` |
 | 7 | `station` | 房主 → 成员；大厅 `State` |
@@ -62,6 +62,8 @@ v2 保留 v1 的 `MSRM` 魔数、10 字节头、大端整数和 CRC32C。整帧�
 
 `Join` body 依次为：6 字节房间码、1 字节名字长度与名字、1 字节能力位、16 字节 membership、8 字节 attachment。`JoinAccept` body 依次为：接受成员号 UInt32、成员 membership、成员 attachment、能力位、完整 `State`。
 
+`Rejection` body 依次为：目标 memberID UInt32、目标 membershipID 16 字节、目标 attachmentID UInt64、requestMessageID UInt64、requestKind UInt8、RejectReason UInt8。成员按这些字段关联权威处理结果，跨 attachment 的同号请求不会混淆。仅 `join` 的 `roomNotFound` 拒绝允许 envelope roomID 为 0，其他已入房拒绝仍要求实际 roomID。
+
 ## 4. 权威状态与未分配站位
 
 `State` 编码顺序：
@@ -73,7 +75,7 @@ v2 保留 v1 的 `MSRM` 魔数、10 字节头、大端整数和 CRC32C。整帧�
 5. 参赛者数量 UInt8，随后为升序 memberID 数组。
 6. `phase` UInt8：`0 countdown`、`1 auto`、`2 transition`、`3 teleop`、`4 finished`、`0xFF` 大厅。
 
-站位、Ready 和参赛者数组都有确定性顺序。站位不得重复，Ready 必须已分配且只存在于大厅，参赛者必须已分配；有局次时房主必须在参赛名单中。
+站位、Ready 和参赛者数组都按 memberID 严格升序。站位列表首项必须是房主，站位不得重复。Ready 必须已分配且只存在于大厅，参赛者必须已分配；有局次时房主必须在参赛名单中。`matchID` 与 `phase` 必须同时为大厅标记或同时存在；大厅的参赛者列表必须为空，非大厅的 Ready 列表必须为空。
 
 `stateFingerprint` 是对第 2–6 项规范编码计算的 CRC32C，不包含前面的 revision 和 fingerprint 字段。它用于一致性检错，不是认证。消息的 envelope、心跳和 `State` 内的 revision/fingerprint 必须一致。
 
@@ -82,13 +84,19 @@ v2 保留 v1 的 `MSRM` 魔数、10 字节头、大端整数和 CRC32C。整帧�
 - `State.initial(memberIDs:revision:)`：所有成员未分配、未 Ready。
 - `assigning(_:to:)`：仅大厅；改变或取消站位清除该成员 Ready，并重新计算 revision 与指纹。
 - `settingReady(_:for:)`：仅大厅；未分配成员不能 Ready。
-- `sealed()` / `calculatedFingerprint()` / `canonicalEncoding()`：生成并核对规范状态。
+- `sealed()` / `calculatedFingerprint()` / `canonicalEncoding()`：生成并核对规范状态；任一数组超过 6 项时返回 `nil`，不做可能溢出的 UInt8 转换。其他语义冲突仍可计算诊断指纹，但 `isValid` 和消息编码会拒绝。
 
 ## 5. 心跳序列与回显证明
 
 `Heartbeat` body 固定 44 字节：本方向 attachment UInt64、独立 sequence UInt64、回显 attachment UInt64、回显 sequence UInt64、已确认 revision UInt64、stateFingerprint UInt32。两个回显字段都为 0 表示没有回显；非零时必须成对出现。
 
-`HeartbeatLedger` 只在本地方 attachment 内递增心跳序号。收到新序号只更新对端回显依据；只有回显指向本机实际发出的 heartbeat，且注入单调时钟证明其未超过 `proofLifetime`，才刷新 `lastFreshPeerAt`。重复、低序号、旧 attachment、未知回显、过期回显和时间倒退均不刷新。
+`HeartbeatLedger` 只在本地 attachment 内递增心跳序号。初始化和收发都绑定 roomID、本端/对端 memberID 与 membership、direction 和 envelope attachment；改房间、改来源、改 membership、改方向或 envelope/body attachment 不一致都不能刷新新鲜度。`makeMessage` 同时生成完整普通信封，`receive` 只接受该对端方向的完整 `Message`。
+
+收到新序号只更新对端回显依据；只有回显指向本机实际发出的 heartbeat，且注入单调时钟证明其未超过 `proofLifetime`，才刷新 `lastFreshPeerAt`。重复、低序号、旧 attachment、未知回显、过期回显和时间倒退均不刷新。超大序号但没有有效回显会继续抬高序号高水位，后续真实低序号只能判为 stale，这是明文互信模型下的 fail-closed 取舍，不会把旧会话复活。
+
+`beginAttachment(localAttachmentID:peerAttachmentID:)` 要求本端编号严格递增，对端编号可以保持不变或递增；本端序号、已发记录和双方旧新鲜证据随之清理。`resetPeerAttachment` 只推进对端，保留本端序号和已发记录，但清除对端旧新鲜度与回显状态。内部存储不能绕过这些方法直接改写。
+
+`.fresh` 和 `lastFreshPeerAt` 只证明身份匹配的回显新鲜。调用方仍须另比较 heartbeat 的 revision/stateFingerprint 与已采纳权威状态；P2 在状态不一致时必须按 ADR 失能、中止并清 Ready。
 
 `proofLifetime` 没有生产默认值。测试必须显式注入并标注为仿真参数；正式数值等待真实网络测量。
 
@@ -109,7 +117,7 @@ v2 保留 v1 的 `MSRM` 魔数、10 字节头、大端整数和 CRC32C。整帧�
 
 ## 7. 版本与能力协商
 
-能力位：`multilink = 0x01`、`roomEmergency = 0x02`、`optionalStation = 0x04`。v2 三项必须全部具备，未知位拒绝。`MatchRoomMultilinkProtocol.negotiate` 只选择提议版本；房间已锁版本时，混用 v1/v2 返回 `versionConflict`，不会尝试另一版本。
+能力位：`multilink = 0x01`、`roomEmergency = 0x02`、`optionalStation = 0x04`，未知位拒绝。发现响应和 RoomMeta 可以携带已知能力子集；入房与 `MatchRoomMultilinkProtocol.negotiate` 选择 v2 时三项必须全部具备。协商只选择提议版本；房间已锁版本时，混用 v1/v2 返回 `versionConflict`，不会尝试另一版本。
 
 发现 v2 保留 `MSRD` 外框与 CRC32C，版本为 2。查询在房间码后增加能力位；应答在端口后依次携带能力位、名字长度和名字。v1 `MatchRoomDiscoveryPacket` 保持原样。
 
@@ -120,7 +128,7 @@ RoomMeta v2 为 `version(2) + flags + nameLength + displayName`。flags 的 bit0
 - `MatchRoomMultilinkProtocol`：消息、状态、能力、身份与事件类型。
 - `MatchRoomMultilinkCodec`：`encode`、`decode`、`version(of:)`。
 - `MatchRoomMultilinkProtocol.Attachment`：membership/attachment/messageID 生命周期。
-- `MatchRoomMultilinkProtocol.HeartbeatLedger`：可注入时钟的心跳序列、回显证明和新鲜度读取。
+- `MatchRoomMultilinkProtocol.HeartbeatLedger`：绑定完整身份、可注入时钟的心跳消息生成、回显证明、两端独立 attachment 生命周期和新鲜度读取。
 - `MatchRoomMultilinkDiscoveryPacket`：MSRD v2 编解码。
 - `MatchRoomMultilinkBluetoothMeta`、`MatchRoomMultilinkBluetoothDiscovery`：BLE v2 元数据与发现派生。
 

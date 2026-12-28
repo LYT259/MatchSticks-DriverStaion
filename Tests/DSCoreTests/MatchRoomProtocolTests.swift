@@ -668,7 +668,7 @@ private let roomMultilinkCoreFiles = ["MatchRoomMultilinkCodec.swift", "MatchRoo
                                       "MatchRoomMultilinkProtocol.swift"]
 private let roomMultilinkDiscoveryFiles = ["MatchRoomMultilinkDiscovery.swift"]
 private let roomMultilinkForbiddenSymbols = ["resetEmergency", "clearEmergency", "remoteReset", "remoteEnable",
-                                             "forceEnable", "setEnabled", "resetEstop", "clearEstop"]
+                                             "forceEnable", "setEnabled", "resetEstop", "clearEstop", "enable"]
 /// 传输层与发现文件允许的 import：Foundation 与三平台的 C 模块。Network.framework、AppKit、SwiftUI 一概不许。
 private let roomTransportAllowedImports: Set<String> = ["import Foundation", "import Darwin", "import Glibc",
                                                         "import Musl", "import WinSDK"]
@@ -769,6 +769,12 @@ func matchRoomSafetyBoundaryTests() {
         "V2.swift:2: references forceEnable",
         "V2.swift:3: references DSClient",
     ], "the MSRM v2 guard catches remote emergency reset, force-enable and real robot-control symbols")
+    for symbol in roomMultilinkForbiddenSymbols {
+        let scan = roomBoundaryScan("let value = \(symbol)", file: "V2.swift",
+                                    extraSymbols: roomMultilinkForbiddenSymbols)
+        check(scan.violations.contains("V2.swift:1: references \(symbol)"),
+              "the MSRM v2 guard rejects the forbidden operation \(symbol)")
+    }
 
     let sources = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()   // Tests/DSCoreTests

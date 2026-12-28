@@ -170,19 +170,27 @@ public enum MatchRoomMultilinkProtocol {
             }
         }
 
-        public var isValid: Bool { hasValidStructure && fingerprint == calculatedFingerprint() }
+        public var isValid: Bool {
+            hasValidStructure && calculatedFingerprint().map { $0 == fingerprint } == true
+        }
 
-        public func canonicalEncoding() -> Data {
+        public func canonicalEncoding() -> Data? {
+            guard assignments.count <= MatchRoomProtocol.maxMembers,
+                  readyMembers.count <= MatchRoomProtocol.maxMembers,
+                  participants.count <= MatchRoomProtocol.maxMembers else { return nil }
             var writer = ByteWriter()
             writer.msrmV2StateContent(self)
             return writer.data
         }
 
-        public func calculatedFingerprint() -> UInt32 { CRC32C.checksum(canonicalEncoding()) }
+        public func calculatedFingerprint() -> UInt32? {
+            canonicalEncoding().map { CRC32C.checksum($0) }
+        }
 
-        public func sealed() -> State {
+        public func sealed() -> State? {
+            guard let fingerprint = calculatedFingerprint() else { return nil }
             var copy = self
-            copy.fingerprint = calculatedFingerprint()
+            copy.fingerprint = fingerprint
             return copy
         }
 
@@ -315,13 +323,26 @@ public enum MatchRoomMultilinkProtocol {
     }
 
     public struct Rejection: Hashable, Sendable {
+        public var targetMemberID: MatchRoomMemberID
+        public var targetMembershipID: MembershipID
+        public var targetAttachmentID: UInt64
         public var requestMessageID: UInt64
+        public var requestKind: MessageKind
         public var reason: RejectReason
-        public init(requestMessageID: UInt64, reason: RejectReason) {
+        public init(targetMemberID: MatchRoomMemberID, targetMembershipID: MembershipID,
+                    targetAttachmentID: UInt64, requestMessageID: UInt64,
+                    requestKind: MessageKind, reason: RejectReason) {
+            self.targetMemberID = targetMemberID
+            self.targetMembershipID = targetMembershipID
+            self.targetAttachmentID = targetAttachmentID
             self.requestMessageID = requestMessageID
+            self.requestKind = requestKind
             self.reason = reason
         }
-        public var isWellFormed: Bool { requestMessageID != 0 }
+        public var isWellFormed: Bool {
+            targetAttachmentID != 0 && requestMessageID != 0
+                && (requestKind == .join || targetMemberID.rawValue != 0)
+        }
     }
 
     public enum RobotConnection: UInt8, Hashable, Sendable {
@@ -391,6 +412,10 @@ public enum MatchRoomMultilinkProtocol {
 
         public var isWellFormed: Bool {
             guard key.attachmentID != 0, key.messageID != 0 else { return false }
+            if direction == .hostToMember, key.senderID != .host { return false }
+            if kind != .join, direction == .memberToHost, key.senderID.rawValue <= MatchRoomMemberID.host.rawValue {
+                return false
+            }
             switch kind {
             case .join:
                 guard direction == .memberToHost, key.senderID.rawValue == 0, revision == 0, stateFingerprint == 0,
@@ -405,8 +430,10 @@ public enum MatchRoomMultilinkProtocol {
                 guard isHostEvent, case .joinAccept(let accept) = body else { return false }
                 return accept.isWellFormed && matchesEnvelope(accept.state)
             case .rejected:
-                guard isHostEvent, case .rejection(let rejection) = body else { return false }
-                return rejection.isWellFormed
+                guard direction == .hostToMember, key.senderID == .host,
+                      case .rejection(let rejection) = body, rejection.isWellFormed else { return false }
+                return key.roomID.rawValue != 0
+                    || (rejection.reason == .roomNotFound && rejection.requestKind == .join)
             case .heartbeat:
                 guard key.roomID.rawValue != 0, key.senderID.rawValue != 0, case .heartbeat(let heartbeat) = body else {
                     return false
@@ -484,6 +511,7 @@ public enum MatchRoomMultilinkProtocol {
 
     public enum HeartbeatError: Error, Hashable, Sendable {
         case invalidTime
+        case invalidMessageID
         case sequenceExhausted
     }
 
@@ -497,27 +525,6 @@ public enum MatchRoomMultilinkProtocol {
         case stale
         case wrongAttachment
         case invalid
-    }
-
-    public struct HeartbeatLedger: Hashable, Sendable {
-        public internal(set) var localAttachmentID: UInt64
-        public internal(set) var peerAttachmentID: UInt64
-        public let proofLifetime: TimeInterval
-        public internal(set) var nextSequence: UInt64
-        public internal(set) var lastFreshPeerAt: TimeInterval?
-        public internal(set) var latestPeerHeartbeat: Heartbeat?
-        internal var issuedHeartbeats: [UInt64: TimeInterval] = [:]
-        internal var highestPeerSequence: UInt64 = 0
-
-        public init?(localAttachmentID: UInt64, peerAttachmentID: UInt64,
-                     proofLifetime: TimeInterval, firstSequence: UInt64 = 1) {
-            guard localAttachmentID != 0, peerAttachmentID != 0,
-                  proofLifetime.isFinite, proofLifetime > 0, firstSequence != 0 else { return nil }
-            self.localAttachmentID = localAttachmentID
-            self.peerAttachmentID = peerAttachmentID
-            self.proofLifetime = proofLifetime
-            self.nextSequence = firstSequence
-        }
     }
 }
 

@@ -174,7 +174,11 @@ public enum MatchRoomMultilinkCodec {
             writer.u8(accept.capabilities.rawValue)
             encode(accept.state, into: &writer)
         case .rejection(let rejection):
+            writer.u32be(rejection.targetMemberID.rawValue)
+            writer.bytes(rejection.targetMembershipID.bytes)
+            writer.msrmV2U64(rejection.targetAttachmentID)
             writer.msrmV2U64(rejection.requestMessageID)
+            writer.u8(rejection.requestKind.rawValue)
             writer.u8(rejection.reason.rawValue)
         case .heartbeat(let heartbeat):
             writer.msrmV2U64(heartbeat.attachmentID)
@@ -235,7 +239,7 @@ public enum MatchRoomMultilinkCodec {
                                                 attachmentID: try reader.u64(), messageID: try reader.u64())
                 let revision = try reader.u64()
                 let fingerprint = try reader.u32()
-                let body = try decodeBody(kind: kind, reader: &reader)
+                let body = try decodeBody(kind: kind, direction: direction, reader: &reader)
                 guard reader.isExhausted else { throw MatchRoomDecodeError.trailingBytes }
                 let message = MSRMv2Wire.Message(direction: direction, key: key, kind: kind,
                                                  revision: revision, stateFingerprint: fingerprint, body: body)
@@ -262,7 +266,7 @@ public enum MatchRoomMultilinkCodec {
         }
     }
 
-    private static func decodeBody(kind: MSRMv2Wire.MessageKind,
+    private static func decodeBody(kind: MSRMv2Wire.MessageKind, direction: MSRMv2Wire.Direction,
                                    reader: inout MSRMv2PayloadReader) throws -> MSRMv2Wire.Body {
         switch kind {
         case .join, .rejoin:
@@ -283,11 +287,19 @@ public enum MatchRoomMultilinkCodec {
                                                      attachmentID: attachment, capabilities: capabilities,
                                                      state: try reader.state()))
         case .rejected:
+            let targetMember = MatchRoomMemberID(rawValue: try reader.u32())
+            let targetMembership = try reader.membership()
+            let targetAttachment = try reader.u64()
             let request = try reader.u64()
-            guard let reason = MSRMv2Wire.RejectReason(rawValue: try reader.u8()) else {
-                throw MatchRoomDecodeError.invalidField("reason")
+            guard let requestKind = MSRMv2Wire.MessageKind(rawValue: try reader.u8()),
+                  let reason = MSRMv2Wire.RejectReason(rawValue: try reader.u8()) else {
+                throw MatchRoomDecodeError.invalidField("rejection")
             }
-            return .rejection(MSRMv2Wire.Rejection(requestMessageID: request, reason: reason))
+            return .rejection(MSRMv2Wire.Rejection(targetMemberID: targetMember,
+                                                   targetMembershipID: targetMembership,
+                                                   targetAttachmentID: targetAttachment,
+                                                   requestMessageID: request,
+                                                   requestKind: requestKind, reason: reason))
         case .heartbeat:
             let attachment = try reader.u64()
             let sequence = try reader.u64()
@@ -298,7 +310,10 @@ public enum MatchRoomMultilinkCodec {
                                                    echoSequence: echoSequence == 0 ? nil : echoSequence,
                                                    revision: try reader.u64(), stateFingerprint: try reader.u32()))
         case .safetyState:
-            if reader.bytes.count - reader.offset == 3 {
+            if direction == .memberToHost {
+                guard reader.bytes.count - reader.offset == 3 else {
+                    throw MatchRoomDecodeError.invalidField("safetyReport")
+                }
                 guard let connection = MSRMv2Wire.RobotConnection(rawValue: try reader.u8()),
                       let link = MSRMv2Wire.RobotLinkKind(rawValue: try reader.u8()),
                       let emergency = MSRMv2Wire.EmergencyState(rawValue: try reader.u8()) else {
@@ -311,7 +326,10 @@ public enum MatchRoomMultilinkCodec {
         case .station, .countdown, .matchStart, .phase, .abort, .snapshot:
             return .state(try reader.state())
         case .ready:
-            if reader.bytes.count - reader.offset == 1 {
+            if direction == .memberToHost {
+                guard reader.bytes.count - reader.offset == 1 else {
+                    throw MatchRoomDecodeError.invalidField("ready")
+                }
                 let raw = try reader.u8()
                 guard raw <= 1 else { throw MatchRoomDecodeError.invalidField("ready") }
                 return .readyRequest(raw == 1)

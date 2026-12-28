@@ -35,7 +35,7 @@ private func msrmV2ReadyState() -> MSRMv2.State {
 private func msrmV2MatchState(phase: MSRMv2.Phase = .auto) -> MSRMv2.State {
     let ready = msrmV2ReadyState()
     return MSRMv2.State(revision: ready.revision + 1, matchID: MatchRoomMatchID(rawValue: 4),
-                        assignments: ready.assignments, participants: [.host, msrmV2Member], phase: phase).sealed()
+                        assignments: ready.assignments, participants: [.host, msrmV2Member], phase: phase).sealed()!
 }
 
 private func msrmV2Message(kind: MSRMv2.MessageKind,
@@ -66,6 +66,45 @@ private func msrmV2Heartbeat(attachment: UInt64 = 1,
     MSRMv2.Heartbeat(attachmentID: attachment, sequence: sequence,
                      echoAttachmentID: echoAttachment, echoSequence: echoSequence,
                      revision: 9, stateFingerprint: 0xA1B2_C3D4)
+}
+
+private func msrmV2HeartbeatMessage(direction: MSRMv2.Direction = .memberToHost,
+                                    sender: MatchRoomMemberID = msrmV2Member,
+                                    membership: Int = 2,
+                                    room: MatchRoomID = msrmV2Room,
+                                    attachment: UInt64 = 1,
+                                    messageID: UInt64 = 100,
+                                    heartbeat: MSRMv2.Heartbeat) -> MSRMv2.Message {
+    msrmV2Message(kind: .heartbeat, direction: direction,
+                  key: msrmV2Key(sender: sender, membership: membership, room: room,
+                                 attachment: attachment, message: messageID),
+                  revision: heartbeat.revision, fingerprint: heartbeat.stateFingerprint,
+                  body: .heartbeat(heartbeat))
+}
+
+private func msrmV2PeerHeartbeat(_ heartbeat: MSRMv2.Heartbeat,
+                                 direction: MSRMv2.Direction = .hostToMember,
+                                 sender: MatchRoomMemberID = .host,
+                                 membership: Int = 1,
+                                 room: MatchRoomID = msrmV2Room) -> MSRMv2.Message {
+    msrmV2HeartbeatMessage(direction: direction, sender: sender, membership: membership, room: room,
+                           attachment: heartbeat.attachmentID, heartbeat: heartbeat)
+}
+
+private func msrmV2HeartbeatBody(_ message: MSRMv2.Message?) -> MSRMv2.Heartbeat? {
+    guard let message, case .heartbeat(let heartbeat) = message.body else { return nil }
+    return heartbeat
+}
+
+private func msrmV2Ledger(localAttachment: UInt64 = 1,
+                          peerAttachment: UInt64 = 7,
+                          proofLifetime: TimeInterval = 2,
+                          firstSequence: UInt64 = 1) -> MSRMv2.HeartbeatLedger {
+    MSRMv2.HeartbeatLedger(roomID: msrmV2Room,
+                           localMemberID: msrmV2Member, localMembershipID: msrmV2Membership(2),
+                           peerMemberID: .host, peerMembershipID: msrmV2Membership(1),
+                           localAttachmentID: localAttachment, peerAttachmentID: peerAttachment,
+                           proofLifetime: proofLifetime, firstSequence: firstSequence)!
 }
 
 private func msrmV2Incident() -> MSRMv2.Incident {
@@ -169,7 +208,10 @@ func matchRoomMultilinkV2RoundTripTests() {
         msrmV2Message(kind: .joinAccept, direction: .hostToMember, key: msrmV2Key(sender: .host, membership: 1),
                       revision: initial.revision, fingerprint: initial.fingerprint, body: .joinAccept(accept)),
         msrmV2Message(kind: .rejected, direction: .hostToMember, key: msrmV2Key(sender: .host, membership: 1),
-                      body: .rejection(MSRMv2.Rejection(requestMessageID: 1, reason: .stationRequired))),
+                      body: .rejection(MSRMv2.Rejection(targetMemberID: msrmV2Member,
+                                                        targetMembershipID: msrmV2Membership(),
+                                                        targetAttachmentID: 1, requestMessageID: 1,
+                                                        requestKind: .ready, reason: .stationRequired))),
         msrmV2Message(kind: .heartbeat, revision: 9, fingerprint: 0xA1B2_C3D4, body: .heartbeat(heartbeat)),
         msrmV2Message(kind: .heartbeat, direction: .hostToMember, key: msrmV2Key(sender: .host, membership: 1),
                       revision: 9, fingerprint: 0xA1B2_C3D4, body: .heartbeat(heartbeat)),
@@ -194,6 +236,47 @@ func matchRoomMultilinkV2RoundTripTests() {
         msrmV2RoundTrip(.ordinary(message), "P1 \(message.kind) \(message.direction)")
     }
     msrmV2RoundTrip(.emergency(msrmV2Incident()), "P1 independent emergency incident")
+
+    let prejoinRejection = MSRMv2.Rejection(targetMemberID: MatchRoomMemberID(rawValue: 0),
+                                             targetMembershipID: msrmV2Membership(), targetAttachmentID: 1,
+                                             requestMessageID: 1, requestKind: .join, reason: .roomNotFound)
+    let prejoinMessage = msrmV2Message(kind: .rejected, direction: .hostToMember,
+                                       key: msrmV2Key(sender: .host, membership: 1,
+                                                      room: MatchRoomID(rawValue: 0)),
+                                       body: .rejection(prejoinRejection))
+    msrmV2RoundTrip(.ordinary(prejoinMessage), "P1 pre-join roomNotFound rejection")
+    let olderRejection = MSRMv2.Rejection(targetMemberID: msrmV2Member,
+                                          targetMembershipID: msrmV2Membership(), targetAttachmentID: 1,
+                                          requestMessageID: 7, requestKind: .ready, reason: .notInLobby)
+    let newerRejection = MSRMv2.Rejection(targetMemberID: msrmV2Member,
+                                          targetMembershipID: msrmV2Membership(), targetAttachmentID: 2,
+                                          requestMessageID: 7, requestKind: .ready, reason: .notInLobby)
+    check(olderRejection != newerRejection
+          && olderRejection.targetMembershipID == newerRejection.targetMembershipID,
+          "P1 rejection identity distinguishes equal request IDs across attachments")
+
+    let contradictory = [
+        msrmV2HeartbeatMessage(direction: .hostToMember, sender: msrmV2Member, membership: 2,
+                               heartbeat: msrmV2Heartbeat()),
+        msrmV2HeartbeatMessage(direction: .memberToHost, sender: .host, membership: 1,
+                               heartbeat: msrmV2Heartbeat()),
+        msrmV2Message(kind: .log, direction: .hostToMember, body: .data(Data([1]))),
+        msrmV2Message(kind: .ready, direction: .memberToHost,
+                      key: msrmV2Key(sender: .host, membership: 1), body: .readyRequest(true)),
+    ]
+    for message in contradictory {
+        check(!message.isWellFormed
+              && (try? MatchRoomMultilinkCodec.encode(.ordinary(message))) == nil,
+              "P1 direction and sender identity must agree: \(message.kind) \(message.direction)")
+        let valid = msrmV2Message(kind: message.kind, direction: message.direction == .hostToMember
+                                  ? .memberToHost : .hostToMember,
+                                  key: message.key, revision: message.revision,
+                                  fingerprint: message.stateFingerprint, body: message.body)
+        if let data = try? MatchRoomMultilinkCodec.encode(.ordinary(valid)) {
+            msrmV2ExpectDecodeFailure(msrmV2Patch(data) { $0[5] = message.direction.rawValue },
+                                      "P1 wire direction contradicts sender for \(message.kind)")
+        }
+    }
 
     let base = msrmV2Key()
     let variants = [base,
@@ -315,73 +398,120 @@ func matchRoomMultilinkV2LifecycleTests() {
 func matchRoomMultilinkV2HeartbeatTests() {
     // 仿真参数：仅验证注入时钟下的证明规则，不是正式心跳期限。
     let simulatedProofLifetime = 2.0
-    var ledger = MSRMv2.HeartbeatLedger(localAttachmentID: 1, peerAttachmentID: 7,
-                                        proofLifetime: simulatedProofLifetime)!
-    let first = try? ledger.makeHeartbeat(at: 1, revision: 9, stateFingerprint: 10)
-    check(first?.sequence == 1 && first?.echoSequence == nil,
-          "P1 heartbeat uses an independent sequence and starts without an echo")
-    let response = MSRMv2.Heartbeat(attachmentID: 7, sequence: 1, echoAttachmentID: 1, echoSequence: 1,
-                                    revision: 9, stateFingerprint: 10)
+    var ledger = msrmV2Ledger(proofLifetime: simulatedProofLifetime)
+    let first = try? ledger.makeMessage(messageID: 1, at: 1, revision: 9, stateFingerprint: 10)
+    check(msrmV2HeartbeatBody(first)?.sequence == 1 && msrmV2HeartbeatBody(first)?.echoSequence == nil
+          && first?.key.roomID == msrmV2Room && first?.key.senderID == msrmV2Member
+          && first?.key.membershipID == msrmV2Membership(2),
+          "P1 heartbeat has an independent sequence and a complete local envelope")
+    let response = msrmV2PeerHeartbeat(msrmV2Heartbeat(attachment: 7, sequence: 1,
+                                                       echoAttachment: 1, echoSequence: 1))
     check(ledger.receive(response, at: 1.1) == .fresh && ledger.lastFreshPeerAt == 1.1,
           "P1 a current echo of an actually issued heartbeat refreshes freshness")
-    let second = try? ledger.makeHeartbeat(at: 1.2, revision: 9, stateFingerprint: 10)
-    check(second?.sequence == 2 && second?.echoAttachmentID == 7 && second?.echoSequence == 1,
+    let second = try? ledger.makeMessage(messageID: 2, at: 1.2, revision: 9, stateFingerprint: 10)
+    check(msrmV2HeartbeatBody(second)?.sequence == 2
+          && msrmV2HeartbeatBody(second)?.echoAttachmentID == 7
+          && msrmV2HeartbeatBody(second)?.echoSequence == 1,
           "P1 the next heartbeat echoes the latest accepted peer sequence")
     check(ledger.receive(response, at: 1.2) == .duplicate && ledger.lastFreshPeerAt == 1.1,
           "P1 duplicate heartbeats do not refresh freshness twice")
 
-    let noEcho = MSRMv2.Heartbeat(attachmentID: 7, sequence: 2, echoAttachmentID: nil, echoSequence: nil,
-                                  revision: 9, stateFingerprint: 10)
+    let noEcho = msrmV2PeerHeartbeat(msrmV2Heartbeat(attachment: 7, sequence: 2))
     check(ledger.receive(noEcho, at: 1.3) == .missingProof && ledger.lastFreshPeerAt == 1.1,
           "P1 a new sequence without an echo elicits a response but proves no freshness")
     check(ledger.receive(response, at: 1.4) == .stale && ledger.lastFreshPeerAt == 1.1,
           "P1 a lower old sequence cannot refresh after a newer one")
-    let expired = MSRMv2.Heartbeat(attachmentID: 7, sequence: 3, echoAttachmentID: 1, echoSequence: 1,
-                                   revision: 9, stateFingerprint: 10)
+    let expired = msrmV2PeerHeartbeat(msrmV2Heartbeat(attachment: 7, sequence: 3,
+                                                       echoAttachment: 1, echoSequence: 1))
     check(ledger.receive(expired, at: 4) == .expiredProof && ledger.lastFreshPeerAt == 1.1,
           "P1 expired echoes never refresh freshness")
-    let unknown = MSRMv2.Heartbeat(attachmentID: 7, sequence: 4, echoAttachmentID: 1, echoSequence: 999,
-                                   revision: 9, stateFingerprint: 10)
+    let unknown = msrmV2PeerHeartbeat(msrmV2Heartbeat(attachment: 7, sequence: 4,
+                                                       echoAttachment: 1, echoSequence: 999))
     check(ledger.receive(unknown, at: 4.1) == .unknownProof && ledger.lastFreshPeerAt == 1.1,
           "P1 forged or unknown echoes never refresh freshness")
-    check(ledger.receive(MSRMv2.Heartbeat(attachmentID: 6, sequence: 5, echoAttachmentID: 1, echoSequence: 2,
-                                         revision: 9, stateFingerprint: 10), at: 4.2) == .wrongAttachment,
+    let oldAttachment = msrmV2PeerHeartbeat(msrmV2Heartbeat(attachment: 6, sequence: 5,
+                                                             echoAttachment: 1, echoSequence: 2))
+    check(ledger.receive(oldAttachment, at: 4.2) == .wrongAttachment,
           "P1 an old peer attachment is rejected before sequence or echo handling")
-    var futureLedger = MSRMv2.HeartbeatLedger(localAttachmentID: 1, peerAttachmentID: 7,
-                                              proofLifetime: simulatedProofLifetime)!
-    _ = try? futureLedger.makeHeartbeat(at: 2, revision: 9, stateFingerprint: 10)
-    let future = MSRMv2.Heartbeat(attachmentID: 7, sequence: 1, echoAttachmentID: 1, echoSequence: 1,
-                                  revision: 9, stateFingerprint: 10)
+
+    let identityMutations: [(String, (inout MSRMv2.Message) -> Void)] = [
+        ("room", { $0.key.roomID = MatchRoomID(rawValue: 99) }),
+        ("sender", { $0.key.senderID = msrmV2Member }),
+        ("membership", { $0.key.membershipID = msrmV2Membership(3) }),
+        ("envelope attachment", { $0.key.attachmentID = 8 }),
+        ("direction", { $0.direction = .memberToHost }),
+    ]
+    for (label, mutate) in identityMutations {
+        var candidate = msrmV2Ledger(proofLifetime: simulatedProofLifetime)
+        _ = try? candidate.makeMessage(messageID: 1, at: 1, revision: 9, stateFingerprint: 10)
+        var forged = msrmV2PeerHeartbeat(msrmV2Heartbeat(attachment: 7, sequence: 1,
+                                                         echoAttachment: 1, echoSequence: 1))
+        mutate(&forged)
+        check(candidate.receive(forged, at: 1.1) != .fresh && candidate.lastFreshPeerAt == nil,
+              "P1 \(label) mismatch cannot refresh freshness with an otherwise valid echo")
+    }
+
+    var futureLedger = msrmV2Ledger(proofLifetime: simulatedProofLifetime)
+    _ = try? futureLedger.makeMessage(messageID: 1, at: 2, revision: 9, stateFingerprint: 10)
+    let future = msrmV2PeerHeartbeat(msrmV2Heartbeat(attachment: 7, sequence: 1,
+                                                      echoAttachment: 1, echoSequence: 1))
     check(futureLedger.receive(future, at: 1) == .futureProof && futureLedger.lastFreshPeerAt == nil,
           "P1 a non-monotonic local timestamp cannot manufacture freshness")
 
-    var nonMonotonicCalls = MSRMv2.HeartbeatLedger(localAttachmentID: 1, peerAttachmentID: 7,
-                                                   proofLifetime: simulatedProofLifetime)!
-    _ = try? nonMonotonicCalls.makeHeartbeat(at: 9, revision: 9, stateFingerprint: 10)
+    var nonMonotonicCalls = msrmV2Ledger(proofLifetime: simulatedProofLifetime)
+    _ = try? nonMonotonicCalls.makeMessage(messageID: 1, at: 9, revision: 9, stateFingerprint: 10)
     _ = nonMonotonicCalls.receive(response, at: 10)
-    _ = try? nonMonotonicCalls.makeHeartbeat(at: 9.5, revision: 9, stateFingerprint: 10)
-    let earlierButValid = MSRMv2.Heartbeat(attachmentID: 7, sequence: 2, echoAttachmentID: 1, echoSequence: 2,
-                                           revision: 9, stateFingerprint: 10)
+    _ = try? nonMonotonicCalls.makeMessage(messageID: 2, at: 9.5, revision: 9, stateFingerprint: 10)
+    let earlierButValid = msrmV2PeerHeartbeat(msrmV2Heartbeat(attachment: 7, sequence: 2,
+                                                               echoAttachment: 1, echoSequence: 2))
     check(nonMonotonicCalls.receive(earlierButValid, at: 9.6) == .fresh
           && nonMonotonicCalls.lastFreshPeerAt == 10,
           "P1 out-of-order injected calls never move the freshness high-water backwards")
 
-    check(ledger.beginAttachment(localAttachmentID: 2, peerAttachmentID: 8),
-          "P1 explicit reattachment starts a new heartbeat generation")
-    check(ledger.lastFreshPeerAt == nil && ledger.latestPeerHeartbeat == nil,
-          "P1 reattachment clears old freshness and old echo evidence")
-    let restarted = try? ledger.makeHeartbeat(at: 5, revision: 9, stateFingerprint: 10)
-    check(restarted?.attachmentID == 2 && restarted?.sequence == 1 && restarted?.echoSequence == nil,
-          "P1 heartbeat sequence restarts only inside the new attachment")
-    check(ledger.receive(response, at: 5.1) == .wrongAttachment && ledger.lastFreshPeerAt == nil,
-          "P1 a pre-reconnect heartbeat cannot revive the new attachment")
-    check(!ledger.beginAttachment(localAttachmentID: 1, peerAttachmentID: 9)
+    check(ledger.beginAttachment(localAttachmentID: 2, peerAttachmentID: 7),
+          "P1 local reattachment succeeds while the peer keeps its current attachment")
+    check(ledger.localAttachmentID == 2 && ledger.peerAttachmentID == 7
+          && ledger.lastFreshPeerAt == nil && ledger.latestPeerHeartbeat == nil,
+          "P1 local reattachment resets local evidence without inventing a peer generation")
+    let restarted = try? ledger.makeMessage(messageID: 3, at: 5, revision: 9, stateFingerprint: 10)
+    check(msrmV2HeartbeatBody(restarted)?.attachmentID == 2
+          && msrmV2HeartbeatBody(restarted)?.sequence == 1
+          && msrmV2HeartbeatBody(restarted)?.echoSequence == nil,
+          "P1 heartbeat sequence restarts only inside the new local attachment")
+    let currentPeer = msrmV2PeerHeartbeat(msrmV2Heartbeat(attachment: 7, sequence: 8,
+                                                           echoAttachment: 2, echoSequence: 1))
+    check(ledger.receive(currentPeer, at: 5.2) == .fresh && ledger.lastFreshPeerAt == 5.2,
+          "P1 the unchanged peer attachment can prove freshness after local reattachment")
+    check(ledger.receive(oldAttachment, at: 5.3) == .wrongAttachment,
+          "P1 a pre-reconnect peer attachment cannot revive the new session")
+
+    let nextBeforePeerReset = ledger.nextSequence
+    let issuedBeforePeerReset = ledger.issuedHeartbeatCount
+    check(ledger.resetPeerAttachment(8) && ledger.localAttachmentID == 2
+          && ledger.nextSequence == nextBeforePeerReset
+          && ledger.issuedHeartbeatCount == issuedBeforePeerReset
+          && ledger.lastFreshPeerAt == nil && ledger.latestPeerHeartbeat == nil,
+          "P1 peer reattachment preserves local sequence but clears peer freshness and echo state")
+    check(ledger.receive(currentPeer, at: 5.4) == .wrongAttachment,
+          "P1 the previous peer attachment is invalid after a peer-only transition")
+    check(!ledger.beginAttachment(localAttachmentID: 2, peerAttachmentID: 8)
           && !ledger.resetPeerAttachment(7), "P1 heartbeat generations never move backwards")
-    var exhausted = MSRMv2.HeartbeatLedger(localAttachmentID: 1, peerAttachmentID: 1,
-                                           proofLifetime: simulatedProofLifetime, firstSequence: .max)!
-    check((try? exhausted.makeHeartbeat(at: 1, revision: 0, stateFingerprint: 0)) == nil,
+
+    var highSequence = msrmV2Ledger(proofLifetime: simulatedProofLifetime)
+    _ = try? highSequence.makeMessage(messageID: 1, at: 1, revision: 9, stateFingerprint: 10)
+    _ = highSequence.receive(msrmV2PeerHeartbeat(msrmV2Heartbeat(attachment: 7,
+                                                                  sequence: UInt64.max - 1)), at: 1.1)
+    check(highSequence.receive(response, at: 1.2) == .stale && highSequence.lastFreshPeerAt == nil,
+          "P1 an unproven huge sequence fails closed instead of reviving later freshness")
+
+    var exhausted = msrmV2Ledger(peerAttachment: 1, proofLifetime: simulatedProofLifetime,
+                                 firstSequence: .max)
+    check((try? exhausted.makeMessage(messageID: 1, at: 1, revision: 0, stateFingerprint: 0)) == nil,
           "P1 heartbeat sequence exhaustion fails instead of wrapping")
-    check(MSRMv2.HeartbeatLedger(localAttachmentID: 1, peerAttachmentID: 1, proofLifetime: 0) == nil,
+    check(MSRMv2.HeartbeatLedger(roomID: msrmV2Room,
+                                 localMemberID: msrmV2Member, localMembershipID: msrmV2Membership(2),
+                                 peerMemberID: .host, peerMembershipID: msrmV2Membership(1),
+                                 localAttachmentID: 1, peerAttachmentID: 1, proofLifetime: 0) == nil,
           "P1 proof lifetime is mandatory and has no unmeasured production default")
 }
 
@@ -511,7 +641,7 @@ func matchRoomMultilinkV2MalformedInputTests() {
 
     var invalidState = msrmV2InitialState()
     invalidState.readyMembers = [msrmV2Member]
-    invalidState = invalidState.sealed()
+    invalidState = invalidState.sealed()!
     check(!invalidState.isValid
           && (try? MatchRoomMultilinkCodec.encode(.ordinary(msrmV2StateMessage(.ready, state: invalidState)))) == nil,
           "P1 Ready with an unassigned station is rejected by semantic validation")
@@ -543,4 +673,189 @@ private extension Result {
         if case .failure = self { return true }
         return false
     }
+}
+
+func matchRoomMultilinkV2ReviewRegressionTests() {
+    let initial = msrmV2InitialState()
+    check(initial.canonicalEncoding() == msrmV2Hex("000000000200000001ff00000002ff0000ff")
+          && initial.calculatedFingerprint() == 0xC884_CCCC,
+          "P1 review golden: canonical State bytes and independent CRC32C fingerprint")
+
+    let join = msrmV2Join()
+    let joinMessage = msrmV2Message(kind: .join,
+                                    key: msrmV2Key(sender: MatchRoomMemberID(rawValue: 0),
+                                                   room: MatchRoomID(rawValue: 0)), body: .join(join))
+    let joinBytes = msrmV2Hex("4d53524d02000100005c00000000000000000000000010000000000040008000000000000002000000000000000100000000000000010000000000000000000000003030343230370444532041071000000000004000800000000000000200000000000000018ca29b37")
+    check((try? MatchRoomMultilinkCodec.encode(.ordinary(joinMessage))) == joinBytes
+          && MatchRoomMultilinkCodec.decode(joinBytes) == .success(.ordinary(joinMessage)),
+          "P1 review golden: Join body has an independent byte vector")
+
+    let accept = MSRMv2.JoinAccept(memberID: msrmV2Member, membershipID: msrmV2Membership(), attachmentID: 1,
+                                   capabilities: .all, state: initial)
+    let acceptMessage = msrmV2Message(kind: .joinAccept, direction: .hostToMember,
+                                      key: msrmV2Key(sender: .host, membership: 1),
+                                      revision: initial.revision, fingerprint: initial.fingerprint,
+                                      body: .joinAccept(accept))
+    let acceptBytes = msrmV2Hex("4d53524d0201030000730123456789abcdef0000000110000000000040008000000000000001000000000000000100000000000000010000000000000000c884cccc00000002100000000000400080000000000000020000000000000001070000000000000000c884cccc000000000200000001ff00000002ff0000ff174ab0b0")
+    check((try? MatchRoomMultilinkCodec.encode(.ordinary(acceptMessage))) == acceptBytes
+          && MatchRoomMultilinkCodec.decode(acceptBytes) == .success(.ordinary(acceptMessage)),
+          "P1 review golden: JoinAccept carries a canonical initial State")
+
+    let rejection = MSRMv2.Rejection(targetMemberID: msrmV2Member, targetMembershipID: msrmV2Membership(),
+                                     targetAttachmentID: 1, requestMessageID: 7,
+                                     requestKind: .ready, reason: .stationRequired)
+    let rejectionMessage = msrmV2Message(kind: .rejected, direction: .hostToMember,
+                                         key: msrmV2Key(sender: .host, membership: 1, message: 9),
+                                         body: .rejection(rejection))
+    let rejectionBytes = msrmV2Hex("4d53524d02010400005e0123456789abcdef0000000110000000000040008000000000000001000000000000000100000000000000090000000000000000000000000000000210000000000040008000000000000002000000000000000100000000000000070806a7b087dc")
+    check((try? MatchRoomMultilinkCodec.encode(.ordinary(rejectionMessage))) == rejectionBytes
+          && MatchRoomMultilinkCodec.decode(rejectionBytes) == .success(.ordinary(rejectionMessage)),
+          "P1 review golden: Rejection includes complete request correlation")
+
+    let echoHeartbeat = msrmV2Heartbeat(attachment: 1, sequence: 3, echoAttachment: 7, echoSequence: 9)
+    let echoMessage = msrmV2HeartbeatMessage(direction: .hostToMember, sender: .host, membership: 1,
+                                             attachment: 1, messageID: 2, heartbeat: echoHeartbeat)
+    let echoBytes = msrmV2Hex("4d53524d0201050000640123456789abcdef0000000110000000000040008000000000000001000000000000000100000000000000020000000000000009a1b2c3d400000000000000010000000000000003000000000000000700000000000000090000000000000009a1b2c3d47b692113")
+    check((try? MatchRoomMultilinkCodec.encode(.ordinary(echoMessage))) == echoBytes
+          && MatchRoomMultilinkCodec.decode(echoBytes) == .success(.ordinary(echoMessage)),
+          "P1 review golden: non-empty heartbeat echo has a fixed byte vector")
+
+    let safety = MSRMv2.SafetyReport(robotConnection: .connected, robotLinkKind: .wifi, emergency: .notLatched)
+    let safetyMessage = msrmV2Message(kind: .safetyState, key: msrmV2Key(message: 4),
+                                      revision: 12, fingerprint: 34, body: .safetyReport(safety))
+    let safetyBytes = msrmV2Hex("4d53524d02000600003b0123456789abcdef000000021000000000004000800000000000000200000000000000010000000000000004000000000000000c000000220001015869b524")
+    check((try? MatchRoomMultilinkCodec.encode(.ordinary(safetyMessage))) == safetyBytes
+          && MatchRoomMultilinkCodec.decode(safetyBytes) == .success(.ordinary(safetyMessage)),
+          "P1 review golden: SafetyReport remains three report-only bytes")
+
+    let readyAccept = MSRMv2.JoinAccept(memberID: msrmV2Member, membershipID: msrmV2Membership(), attachmentID: 1,
+                                        capabilities: .all, state: msrmV2ReadyState())
+    let participantAccept = MSRMv2.JoinAccept(memberID: msrmV2Member, membershipID: msrmV2Membership(), attachmentID: 1,
+                                              capabilities: .all, state: msrmV2MatchState())
+    let missingAccept = MSRMv2.JoinAccept(memberID: MatchRoomMemberID(rawValue: 3),
+                                          membershipID: msrmV2Membership(3), attachmentID: 1,
+                                          capabilities: .all, state: initial)
+    check(!readyAccept.isWellFormed && !participantAccept.isWellFormed && !missingAccept.isWellFormed,
+          "P1 review: rejoin cannot preserve Ready, participation or an unknown member")
+    var wrongEnvelope = acceptMessage
+    wrongEnvelope.revision += 1
+    check(!wrongEnvelope.isWellFormed
+          && (try? MatchRoomMultilinkCodec.encode(.ordinary(wrongEnvelope))) == nil,
+          "P1 review: JoinAccept envelope must match the authoritative State")
+
+    var wrongJoinSender = joinMessage
+    wrongJoinSender.key.senderID = .host
+    var wrongJoinMembership = joinMessage
+    wrongJoinMembership.key.membershipID = msrmV2Membership(3)
+    var wrongJoinAttachment = joinMessage
+    wrongJoinAttachment.key.attachmentID = 2
+    var wrongJoinRevision = joinMessage
+    wrongJoinRevision.revision = 1
+    for invalid in [wrongJoinSender, wrongJoinMembership, wrongJoinAttachment, wrongJoinRevision] {
+        check(!invalid.isWellFormed
+              && (try? MatchRoomMultilinkCodec.encode(.ordinary(invalid))) == nil,
+              "P1 review: Join identity, attachment and negotiation fields are mandatory")
+    }
+    msrmV2ExpectDecodeFailure(msrmV2Patch(joinBytes) { $0[71] = 0x58 },
+                              "P1 review: non-numeric room code is rejected with valid CRC")
+    msrmV2ExpectDecodeFailure(msrmV2Patch(joinBytes) { $0[73] = 0xFF },
+                              "P1 review: invalid UTF-8 display name is rejected with valid CRC")
+
+    for (offset, value) in [(66, 3), (67, 255), (68, 3)] {
+        msrmV2ExpectDecodeFailure(msrmV2Patch(safetyBytes) { $0[offset] = UInt8(value) },
+                                  "P1 review: unknown SafetyReport enum at \(offset)")
+    }
+    msrmV2ExpectDecodeFailure(msrmV2Patch(rejectionBytes) { $0[rejectionBytes.count - 5] = 0xFF },
+                              "P1 review: unknown RejectReason")
+    msrmV2ExpectDecodeFailure(msrmV2Patch(rejectionBytes) { for i in 94..<102 { $0[i] = 0 } },
+                              "P1 review: zero requestMessageID")
+
+    var wrongFingerprint = initial
+    wrongFingerprint.fingerprint ^= 1
+    check(!wrongFingerprint.isValid
+          && (try? MatchRoomMultilinkCodec.encode(.ordinary(msrmV2StateMessage(.snapshot, state: wrongFingerprint)))) == nil,
+          "P1 review: State fingerprint must match canonical content")
+    var duplicateStations = msrmV2ReadyState()
+    duplicateStations.assignments[1].station = duplicateStations.assignments[0].station
+    duplicateStations = duplicateStations.sealed()!
+    check(!duplicateStations.isValid, "P1 review: duplicate stations are invalid")
+    var unsorted = msrmV2ReadyState()
+    unsorted.assignments.reverse()
+    unsorted.readyMembers.reverse()
+    unsorted = unsorted.sealed()!
+    check(!unsorted.isValid, "P1 review: assignments and Ready must be strictly sorted")
+    var lobbyParticipants = initial
+    lobbyParticipants.participants = [.host]
+    lobbyParticipants = lobbyParticipants.sealed()!
+    check(!lobbyParticipants.isValid, "P1 review: lobby participants must be empty")
+    var matchWithoutPhase = initial
+    matchWithoutPhase.matchID = MatchRoomMatchID(rawValue: 1)
+    matchWithoutPhase = matchWithoutPhase.sealed()!
+    var phaseWithoutMatch = initial
+    phaseWithoutMatch.phase = .auto
+    phaseWithoutMatch = phaseWithoutMatch.sealed()!
+    check(!matchWithoutPhase.isValid && !phaseWithoutMatch.isValid,
+          "P1 review: matchID and phase must either both be present or both be lobby markers")
+    var missingHost = msrmV2MatchState()
+    missingHost.participants = [msrmV2Member]
+    missingHost = missingHost.sealed()!
+    check(!missingHost.isValid, "P1 review: an active match requires the host participant")
+    var unassignedParticipant = msrmV2MatchState()
+    unassignedParticipant.assignments[1].station = nil
+    unassignedParticipant = unassignedParticipant.sealed()!
+    check(!unassignedParticipant.isValid, "P1 review: participants must all have stations")
+    var readyDuringMatch = msrmV2MatchState()
+    readyDuringMatch.readyMembers = [msrmV2Member]
+    readyDuringMatch = readyDuringMatch.sealed()!
+    check(!readyDuringMatch.isValid, "P1 review: Ready cannot remain outside the lobby")
+    let oversized = MSRMv2.State(assignments: Array(repeating: MSRMv2.StationAssignment(memberID: .host, station: nil),
+                                                      count: 256))
+    check(oversized.canonicalEncoding() == nil && oversized.calculatedFingerprint() == nil
+          && oversized.sealed() == nil && !oversized.isValid,
+          "P1 review: oversized local State fails explicitly instead of trapping UInt8 conversion")
+
+    let discoveryPayload = [UInt8](repeating: 0, count: 51)
+    check(MatchRoomMultilinkDiscoveryPacket.decode(msrmV2RawDiscovery(kind: 3, payload: [])).isFailure,
+          "P1 review: discovery unknown kind")
+    check(MatchRoomMultilinkDiscoveryPacket.decode(Data(repeating: 0, count: 63)).isFailure
+          && MatchRoomMultilinkDiscoveryPacket.decode(msrmV2RawDiscovery(kind: 1, payload: discoveryPayload)).isFailure,
+          "P1 review: discovery datagram and declared payload limits")
+    let responsePrefix: [UInt8] = [1, 0, 0, 0, 0, 0, 0, 0] + Array("004207".utf8)
+    check(MatchRoomMultilinkDiscoveryPacket.decode(msrmV2RawDiscovery(kind: 2,
+          payload: responsePrefix + [0, 0, 7, 2, 68, 83])).isFailure,
+          "P1 review: discovery zero port")
+    check(MatchRoomMultilinkDiscoveryPacket.decode(msrmV2RawDiscovery(kind: 2,
+          payload: responsePrefix + [0x4D, 0x53, 0x80, 2, 68, 83])).isFailure,
+          "P1 review: discovery response unknown capabilities")
+    check(MatchRoomMultilinkDiscoveryPacket.decode(msrmV2RawDiscovery(kind: 2,
+          payload: responsePrefix + [0x4D, 0x53, 7, 0])).isFailure,
+          "P1 review: discovery invalid name length")
+    check(MatchRoomMultilinkDiscoveryPacket.decode(msrmV2RawDiscovery(kind: 2,
+          payload: responsePrefix + [0x4D, 0x53, 7, 1, 0xFF])).isFailure,
+          "P1 review: discovery invalid UTF-8 host name")
+
+    let readyBytes = try! MatchRoomMultilinkCodec.encode(.ordinary(msrmV2Message(kind: .ready,
+                                                                                  body: .readyRequest(true))))
+    let validPayload = [UInt8](readyBytes.dropFirst(10).dropLast(4))
+    var generator = MatchRoomSeededGenerator(seed: 0x560)
+    var successfulStructured = 0
+    for index in 0..<3_000 {
+        let channel = index % 101 == 0 ? 0 : UInt8(truncatingIfNeeded: generator.next() % 4)
+        let type = index % 101 == 0 ? 8 : UInt8(truncatingIfNeeded: generator.next() % 20)
+        var payload = index % 101 == 0 ? validPayload : (0..<(index % 121)).map { _ in
+            UInt8(truncatingIfNeeded: generator.next())
+        }
+        if index % 101 != 0, index % 7 == 0 { payload = validPayload }
+        let data = msrmV2RawFrame(channel: channel, type: type, payload: payload)
+        switch MatchRoomMultilinkCodec.decode(data) {
+        case .success(let frame):
+            successfulStructured += 1
+            check((try? MatchRoomMultilinkCodec.encode(frame)) == data,
+                  "P1 review: every structured-fuzz success re-encodes byte for byte")
+        case .failure:
+            check(true, "P1 review: structured malformed input \(index) rejected without a crash")
+        }
+    }
+    check(successfulStructured > 20,
+          "P1 review: structured fuzz exercises successful decodes as well as rejection paths (\(successfulStructured))")
 }
