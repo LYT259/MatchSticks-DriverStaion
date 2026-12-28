@@ -148,7 +148,7 @@ func indCatalogDeterminismAndClockTests() {
 
 func indEnvelopeAndRealProductionV1BoundaryTests() {
     // 1. 独立测试信封编解码自身边界
-    var env = IndEnvelope(version: 2, kind: .heartbeat,
+    let env = IndEnvelope(version: 2, kind: .heartbeat,
                           key: IndMessageKey(roomID: 99, senderID: 2, membershipID: String(repeating: "a", count: 32),
                                              attachmentID: 3, messageID: 4),
                           revision: 5, stateFingerprint: 0x1234_5678, matchID: 7,

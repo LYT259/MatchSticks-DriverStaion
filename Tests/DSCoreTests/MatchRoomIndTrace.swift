@@ -45,6 +45,7 @@ final class IndTraceRecorder {
         return seq
     }
 
+    @discardableResult
     func beginScope(kind: String, label: String, node: UInt32?, simTimeNs: UInt64) -> Int {
         let parent = activeScope
         let scopeID = nextScope
@@ -204,7 +205,7 @@ struct IndNodeSnapshot: Equatable {
     }
 
     func jsonFields() -> [String: Any] {
-        var fields: [String: Any] = [
+        let fields: [String: Any] = [
             "node": NSNumber(value: memberID),
             "alive": alive,
             "stage": stage,

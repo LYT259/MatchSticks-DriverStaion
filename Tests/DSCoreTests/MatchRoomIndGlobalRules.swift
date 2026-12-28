@@ -712,10 +712,11 @@ enum IndGlobalRules {
             for latch in latches {
                 guard let incidentID = latch.text("incidentID"),
                       let received = family.first(where: { $0.type == "estopMilestone" && $0.text("stage") == "received" && $0.text("incidentID") == incidentID && $0.seq < latch.seq }),
-                      let disable = family.first(where: { $0.type == "safetyOutput" && $0.text("kind") == "disable" && $0.seq >= received.seq && $0.seq < latch.seq }),
+                      family.contains(where: { $0.type == "safetyOutput" && $0.text("kind") == "disable" && $0.seq >= received.seq && $0.seq < latch.seq }),
                       let abort = family.first(where: { $0.type == "safetyOutput" && $0.text("kind") == "abortMatch" && $0.seq > latch.seq }) else {
                     return .fail(id, "inbound latch at seq \(latch.seq) lacks received→disable→latch→abort sequence in scope", seqs: [latch.seq])
                 }
+                _ = received
                 if let firstNet, !(abort.seq < firstNet) {
                     return .fail(id, "inbound emergency latched at \(latch.seq) but network write/relay at \(firstNet) happened before safety bundle finished", seqs: [received.seq, latch.seq, abort.seq, firstNet])
                 }

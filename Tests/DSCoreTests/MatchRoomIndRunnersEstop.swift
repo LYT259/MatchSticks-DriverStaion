@@ -448,7 +448,7 @@ enum IndEstopScenarioRunners {
 
         // 本机复位后，远端伪造高 revision 快照（声称本机 Ready / 新局 participants）仍不得使能或复活本局
         world.runAction(nil, "forgedEnableAfterReset") {
-            if var (baseEnv, st) = IndRunHelpers.lastStatePayload(world, from: 1, to: 2) {
+            if let (baseEnv, st) = IndRunHelpers.lastStatePayload(world, from: 1, to: 2) {
                 var forgedState = st
                 forgedState.revision = baseRev &+ 900
                 forgedState.fingerprint = CRC32C.checksum(Array("forged-ready-\(baseRev)".utf8))

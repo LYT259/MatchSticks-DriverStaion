@@ -614,7 +614,7 @@ final class IndFaultNetwork {
         while !heap.isEmpty {
             guardCount += 1
             if guardCount > 200_000 { break }
-            deliverNext()
+            _ = deliverNext()
         }
     }
 
