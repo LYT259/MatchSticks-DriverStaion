@@ -618,11 +618,19 @@ private func radioProbeStabilityECNInitiationTests() {
         check(false, "不传钩子的回环连接应成功（got \(outcomeTag(plain))）")
     }
 
-    // 默认探测器整体走一遍：关闭端口 → refused（OM5P:80 形态），监听端口 → connected
+    // 默认探测器整体走一遍：关闭端口 → refused（OM5P:80 形态），监听端口 → connected。
+    // Windows 对被拒的连接请求会先重发 SYN，约 2s 后才报出（ADR-0005），截止要按平台给足。
+    #if os(Windows)
+    let directTimeout: TimeInterval = 3.0
+    #else
+    let directTimeout: TimeInterval = 1.0
+    #endif
     let dead = loopbackListen(backlog: 4)
     SocketCompat.closeSocket(dead.fd)
-    check(RadioProbe.tcpProber("127.0.0.1", dead.port, 1.0) == .refused, "默认探测器对关闭端口给 refused")
-    check(RadioProbe.tcpProber("127.0.0.1", live.port, 1.0) == .connected, "默认探测器对监听端口给 connected")
+    let deadOutcome = RadioProbe.tcpProber("127.0.0.1", dead.port, directTimeout)
+    check(deadOutcome == .refused, "默认探测器对关闭端口给 refused（got \(deadOutcome)）")
+    let liveOutcome = RadioProbe.tcpProber("127.0.0.1", live.port, directTimeout)
+    check(liveOutcome == .connected, "默认探测器对监听端口给 connected（got \(liveOutcome)）")
 }
 
 // MARK: 11 重放 #545 的时间序列：优化前后的误报次数
