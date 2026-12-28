@@ -1050,6 +1050,7 @@ public final class MatchRoomMultilinkMemberAdapter: @unchecked Sendable {
     private var associationRequest: MatchRoomMultilinkProtocol.Message?
     private var pendingRejoin: MatchRoomMultilinkProtocol.Message?
     private var incidentReplayPending = false
+    private var lastAcceptedJoin: MatchRoomMultilinkProtocol.MessageKey?
     private var nextAttachment: UInt64 = 2
 
     public var onEffects: (([MatchRoomMultilinkEffect]) -> Void)? {
@@ -1094,6 +1095,49 @@ public final class MatchRoomMultilinkMemberAdapter: @unchecked Sendable {
                        kind: MatchRoomMultilinkPath.Kind, instanceID: UInt64, at now: TimeInterval) {
         engine.attach(connection, kind: kind, instanceID: instanceID, at: now) { [weak self] core, endpoint in
             self?.prepareAttachment(endpoint, core: &core, at: now) ?? []
+        }
+    }
+
+    private func noteAcceptedJoin(_ key: MatchRoomMultilinkProtocol.MessageKey) {
+        guard let last = lastAcceptedJoin else {
+            lastAcceptedJoin = key
+            return
+        }
+        if key.attachmentID > last.attachmentID
+            || (key.attachmentID == last.attachmentID && key.messageID > last.messageID) {
+            lastAcceptedJoin = key
+        }
+    }
+
+    private func isReplayCompletionSnapshot(_ message: MatchRoomMultilinkProtocol.Message) -> Bool {
+        guard message.kind == .snapshot, case .state = message.body, let last = lastAcceptedJoin else { return false }
+        return message.key.attachmentID > last.attachmentID
+            || (message.key.attachmentID == last.attachmentID && message.key.messageID > last.messageID)
+    }
+
+    private func observeEffects(_ effects: [MatchRoomMultilinkEffect],
+                                aggregator: inout MatchRoomMultilinkAggregator) {
+        for effect in effects {
+            guard case .accepted(let message) = effect else { continue }
+            if message.kind == .joinAccept {
+                noteAcceptedJoin(message.key)
+                if pendingRejoin != nil {
+                    associationRequest = pendingRejoin
+                    pendingRejoin = nil
+                }
+                nextAttachment = max(nextAttachment,
+                                     aggregator.localAttachmentID == .max ? .max : aggregator.localAttachmentID + 1)
+            }
+            if isReplayCompletionSnapshot(message) { incidentReplayPending = false }
+            if message.kind == .rejected, case .rejection(let rejection) = message.body,
+               rejection.requestKind == .rejoin,
+               rejection.targetMemberID == aggregator.localMemberID,
+               rejection.targetMembershipID == aggregator.localMembershipID,
+               let pending = pendingRejoin,
+               pending.key.attachmentID == rejection.targetAttachmentID,
+               pending.key.messageID == rejection.requestMessageID {
+                pendingRejoin = nil
+            }
         }
     }
 
@@ -1205,45 +1249,12 @@ public final class MatchRoomMultilinkMemberAdapter: @unchecked Sendable {
                     aggregator = before
                     engine.closeLocked(endpoint)
                 }
-                for effect in effects {
-                    if case .accepted(let message) = effect, message.kind == .snapshot, case .state(_) = message.body {
-                    incidentReplayPending = false
-                }
-                if case .accepted(let message) = effect, message.kind == .joinAccept {
-                        if pendingRejoin != nil {
-                            associationRequest = pendingRejoin
-                            pendingRejoin = nil
-                        }
-                        nextAttachment = max(nextAttachment,
-                                             aggregator.localAttachmentID == .max ? .max : aggregator.localAttachmentID + 1)
-                    }
-                }
+                observeEffects(effects, aggregator: &aggregator)
                 core = aggregator
                 return effects
             }
             let effects = aggregator.receive(data, on: endpoint.link!, at: engine.now())
-            for effect in effects {
-                if case .accepted(let message) = effect, message.kind == .snapshot, case .state(_) = message.body {
-                    incidentReplayPending = false
-                }
-                if case .accepted(let message) = effect, message.kind == .joinAccept {
-                    if pendingRejoin != nil {
-                        associationRequest = pendingRejoin
-                        pendingRejoin = nil
-                    }
-                    nextAttachment = max(nextAttachment,
-                                         aggregator.localAttachmentID == .max ? .max : aggregator.localAttachmentID + 1)
-                }
-                if case .accepted(let message) = effect, message.kind == .rejected,
-                   case .rejection(let rejection) = message.body, rejection.requestKind == .rejoin,
-                   rejection.targetMemberID == aggregator.localMemberID,
-                   rejection.targetMembershipID == aggregator.localMembershipID,
-                   let pending = pendingRejoin,
-                   pending.key.attachmentID == rejection.targetAttachmentID,
-                   pending.key.messageID == rejection.requestMessageID {
-                    pendingRejoin = nil
-                }
-            }
+            observeEffects(effects, aggregator: &aggregator)
             core = aggregator
             return effects
         }

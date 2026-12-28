@@ -172,6 +172,8 @@ func matchRoomMultilinkReviewThirdPartyReplayGateTests() {
     let host = transportTestHost(maxFrames: 2)
     let origin = transportTestMemberAdapter()
     let member = transportTestThirdMember()
+    let memberEvents = MultilinkEffectLog()
+    member.onEffects = { memberEvents.append($0) }
     let originLink = transportTestAttach(host, origin, .ethernet)
     let memberLink = transportTestAttach(host, member, .ethernet)
     let memberID = MatchRoomMemberID(rawValue: 3)
@@ -214,14 +216,25 @@ func matchRoomMultilinkReviewThirdPartyReplayGateTests() {
           && !member.acknowledgeLocalReady(),
           "P3 another member's initial join snapshot cannot unlock an incomplete replay")
     var completions = 1
+    var midLoopChecks = 0
+    func acceptedSnapshotCount() -> Int {
+        memberEvents.all.filter {
+            if case .accepted(let message) = $0, message.kind == .snapshot { return true }
+            return false
+        }.count
+    }
+    let initialSnapshots = acceptedSnapshotCount()
     while !server.pendingCompletions.isEmpty && completions < 32 {
-        server.completeNext(.completed)
-        completions += 1
-        if member.confirmedState?.revision != host.confirmedState?.revision {
-            check(!member.send(.log, body: .data(Data("still-blocked".utf8)), at: 0.2),
+        if acceptedSnapshotCount() == initialSnapshots {
+            midLoopChecks += 1
+            check(!member.send(.log, body: .data(Data("still-blocked".utf8)), at: 0.2)
+                  && !member.acknowledgeLocalReady(),
                   "P3 replay remains gated until the final authoritative snapshot")
         }
+        server.completeNext(.completed)
+        completions += 1
     }
+    check(midLoopChecks > 1, "P3 replay gate assertions execute during multiple intermediate writes")
     check(member.confirmedState?.revision == host.confirmedState?.revision
           && member.send(.log, body: .data(Data("allowed".utf8)), at: 0.3)
           && member.localSnapshot?.isReady == false,
@@ -258,4 +271,47 @@ func matchRoomMultilinkReviewRetirementChainTests() {
     host.removePeer(transportTestMember)
     check(third.server.closeCount == 1 && host.activeConnectionCount == 0,
           "P3 removing a member also closes the surviving endpoint without orphaned retirement groups")
+}
+
+func matchRoomMultilinkReviewStaleSnapshotGateTests() {
+    let host = transportTestHost(maxFrames: 2)
+    let member = transportTestMemberAdapter()
+    let initial = transportTestAttach(host, member, .ethernet)
+    _ = member.sendEmergency(MatchRoomMultilinkProtocol.Incident(roomID: host.roomID,
+        originMemberID: transportTestMember, originMembershipID: transportTestMembership(2), incidentSequence: 1), at: 0.1)
+    guard var state = host.confirmedState else {
+        check(false, "P3 stale snapshot state fixture")
+        return
+    }
+    state = MatchRoomMultilinkProtocol.State(revision: state.revision + 1, matchID: nil,
+        assignments: state.assignments, phase: nil).sealed()!
+    initial.server.holdWrites = true
+    _ = host.update(state, kind: .snapshot, at: 0.1)
+    guard let delayed = initial.server.writes.last(where: {
+        guard case .success(.ordinary(let message)) = MatchRoomMultilinkCodec.decode($0) else { return false }
+        return message.kind == .snapshot
+    }) else {
+        check(false, "P3 delayed snapshot fixture")
+        return
+    }
+    initial.client.drop()
+    let client = MultilinkMemoryConnection()
+    let server = MultilinkMemoryConnection()
+    client.peer = server
+    server.peer = client
+    server.holdWrites = true
+    host.attach(server, kind: .ethernet, instanceID: 2, at: 0.2)
+    member.attach(client, kind: .ethernet, instanceID: 2, at: 0.2)
+    server.completeNext(.completed)
+    check(member.localSnapshot?.attachmentID == 2, "P3 stale snapshot rejoin fixture completes")
+    client.onFrame?(delayed)
+    check(!member.send(.log, body: .data(Data("blocked-old-snapshot".utf8)), at: 0.2),
+          "P3 a delayed pre-rejoin snapshot cannot unlock ordinary traffic during replay")
+    var completions = 1
+    while !server.pendingCompletions.isEmpty && completions < 16 {
+        server.completeNext(.completed)
+        completions += 1
+    }
+    check(member.send(.log, body: .data(Data("allowed-completion".utf8)), at: 0.3),
+          "P3 the actual post-rejoin completion snapshot unlocks ordinary traffic")
 }
