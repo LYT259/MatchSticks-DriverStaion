@@ -1,21 +1,25 @@
 //! 后端核心：`BlePlatformBackend` 里所有不能阻塞调用线程、不能让对端互相拖累的决策都在这里。
 //!
-//! 调用线程（Swift FFI 锁内、CLI 主泵线程）只会短暂拿一下状态锁、克隆句柄、把平台写丢给
-//! 发送线程池；所有 WinRT 等待都发生在线程池的工作线程上。完成回调按「对端 + 在途编号」
+//! 调用线程（Swift FFI 锁内、CLI 主泵线程）只会短暂拿一下状态锁、克隆句柄、把平台 I/O 丢给
+//! 线程池；所有 WinRT 等待都发生在线程池的工作线程上。完成回调按「对端 + 代次 / 在途编号」
 //! 对号，关掉或换代之后的链路对迟到的回调一律不认。
+//!
+//! 这个文件放两种角色共用的部分：状态锁、射频状态、Peripheral 的订阅花名册与收片、以及
+//! 写路径。Central 的地址簿、链路表、建链与扫描流程在 [`super::links`]。
 
 use crate::{BleAdapterState, BlePlatformEvent, BleWriteResult};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use super::links::LinkTable;
 use super::pool::WorkerPool;
 #[cfg(test)]
 use super::pool::PoolStats;
 use super::roster::ClientRoster;
 use super::send::{Completion, SendFailure, SendOutcome, SendScheduler, Submit};
-use super::{Timings, MAX_POOL_QUEUE, MAX_SEND_WORKERS};
+use super::{OpenFailure, OpenedLink, Timings, MAX_LINK_QUEUE, MAX_LINK_WORKERS, MAX_POOL_QUEUE, MAX_SEND_WORKERS};
 
 /// 平台 I/O 抽象：`windows.rs` 用 WinRT 实现，离线测试用可控替身实现。
 pub(crate) trait Transport: Send + Sync + 'static {
@@ -23,6 +27,10 @@ pub(crate) trait Transport: Send + Sync + 'static {
     type NotifyTarget: Clone + Send + 'static;
     /// Central 一条已打开链路的写句柄（带响应写的特征），核心不解读。
     type Link: Clone + Send + 'static;
+    /// Central：怎么找到对端（地址、地址类型、服务与特征的 UUID），核心不解读。
+    type Target: Clone + Send + 'static;
+    /// Central 一条已打开链路的全部平台句柄。链路摘掉时核心把它交还给 [`Transport::release_link`]。
+    type Handles: Send + 'static;
 
     /// 向单个已订阅客户端发一片通知，阻塞到完成或超时。
     /// 只在发送线程池的工作线程上调用；实现不得再回头调用核心。
@@ -31,10 +39,30 @@ pub(crate) trait Transport: Send + Sync + 'static {
     /// Central：向远端特征写一片（带响应），阻塞到完成或超时。调用约束同 `notify`。
     fn write(&self, link: &Self::Link, bytes: &[u8], timeout: Duration) -> SendOutcome;
 
-    /// Central：某条链路的平台写失败。核心已经摘掉这条链路并上报了 `PeerDisconnected`，
-    /// 适配层在这里释放自己的句柄与回调；`link_gen` 对不上就什么都不做。
-    /// 在发送线程池的工作线程上调用，调用时核心不持锁。
-    fn link_write_failed(&self, peer_id: u64, link_gen: u64);
+    /// Central 建链的全部平台步骤（解析设备 / 服务 / 特征、注册回调、写 CCCD 订阅），
+    /// 在链路线程池的工作线程上阻塞到 `deadline`。
+    ///
+    /// 每个平台步骤之前先调 `still_wanted()`：返回 false 表示这次建链已经作废，实现必须立刻
+    /// 收手、释放已拿到的句柄并返回 [`OpenFailure::Cancelled`]。最后一步之后不必再核对——
+    /// 核心拿到结果会自己核对代次，作废时经 [`Transport::release_link`] 把句柄要回去。
+    /// 实现不得回头调用核心的任何其他方法。
+    fn open_link(
+        &self,
+        target: &Self::Target,
+        peer_id: u64,
+        link_gen: u64,
+        deadline: Instant,
+        still_wanted: &dyn Fn() -> bool,
+    ) -> Result<OpenedLink<Self::Link, Self::Handles>, OpenFailure>;
+
+    /// Central 扫描发现：连上去读 `RoomMeta`。读完必须把连接完全放开——不留
+    /// `MaintainConnection`、不留设备句柄；要连等 `open_link` 时再建。
+    fn read_meta(&self, target: &Self::Target, deadline: Instant) -> Result<Vec<u8>, OpenFailure>;
+
+    /// Central：核心已经摘掉这条链路，适配层释放它的回调与句柄。必须很快返回，不得在
+    /// 调用线程上等待平台 I/O；需要等待的收尾（例如清 CCCD）由实现自己丢到后台
+    /// （可以经 [`BackendCore::offload`]）。调用时核心不持锁。
+    fn release_link(&self, peer_id: u64, link_gen: u64, handles: Self::Handles);
 }
 
 /// 平台报上来的一个在场订阅客户端。
@@ -55,39 +83,35 @@ struct ClientEntry<C> {
     mtu_payload: i32,
 }
 
-/// Central 一条已打开（CCCD 订阅完成）的链路。
-struct OpenLink<L> {
-    link_gen: u64,
-    link: L,
-    mtu_payload: i32,
-}
-
 /// 一次平台写的目标：Peripheral 是「通知特征 + 客户端」，Central 是写特征。
 enum SendTarget<L, C> {
     Notify(C),
     Write(L),
 }
 
-struct CoreState<T: Transport> {
-    shut_down: bool,
-    adapter_state: BleAdapterState,
-    next_peer_id: u64,
+pub(super) struct CoreState<T: Transport> {
+    pub(super) shut_down: bool,
+    pub(super) adapter_state: BleAdapterState,
+    pub(super) next_peer_id: u64,
     roster: ClientRoster,
     clients: HashMap<u64, ClientEntry<T::NotifyTarget>>,
-    links: HashMap<u64, OpenLink<T::Link>>,
-    send: SendScheduler,
+    /// Central 的地址簿与链路表（Peripheral 不用）。
+    pub(super) central: LinkTable<T>,
+    pub(super) send: SendScheduler,
 }
 
 pub(crate) struct BackendCore<T: Transport> {
-    role: Role,
-    timings: Timings,
-    transport: Arc<T>,
-    events: Sender<BlePlatformEvent>,
-    state: Mutex<CoreState<T>>,
+    pub(super) role: Role,
+    pub(super) timings: Timings,
+    pub(super) transport: Arc<T>,
+    pub(super) events: Sender<BlePlatformEvent>,
+    pub(super) state: Mutex<CoreState<T>>,
     send_pool: WorkerPool,
+    /// 建链、读元数据与句柄收尾都排在这里：线程与排队都有上限。
+    pub(super) link_pool: WorkerPool,
 }
 
-fn emit(events: &Sender<BlePlatformEvent>, event: BlePlatformEvent) {
+pub(super) fn emit(events: &Sender<BlePlatformEvent>, event: BlePlatformEvent) {
     // 通道是无界的，发送不会阻塞；接收端已经走了就当没这回事。
     let _ = events.send(event);
 }
@@ -106,6 +130,12 @@ impl<T: Transport> BackendCore<T> {
             MAX_POOL_QUEUE,
             timings.worker_idle,
         );
+        let link_pool = WorkerPool::new(
+            "mds-ble-win-link",
+            MAX_LINK_WORKERS,
+            MAX_LINK_QUEUE,
+            timings.worker_idle,
+        );
         Self {
             role,
             timings,
@@ -117,18 +147,19 @@ impl<T: Transport> BackendCore<T> {
                 next_peer_id: 10,
                 roster: ClientRoster::default(),
                 clients: HashMap::new(),
-                links: HashMap::new(),
+                central: LinkTable::default(),
                 send: SendScheduler::default(),
             }),
             send_pool,
+            link_pool,
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, CoreState<T>> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, CoreState<T>> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 平台传输层。适配层偶尔需要拿回它（例如把自己登记成写失败的清理方）。
+    /// 平台传输层。适配层偶尔需要拿回它（例如把自己登记成收尾的执行方）。
     #[cfg(target_os = "windows")]
     pub(crate) fn transport(&self) -> &Arc<T> {
         &self.transport
@@ -149,71 +180,43 @@ impl<T: Transport> BackendCore<T> {
     }
 
     /// 平台报来新的射频状态。状态确实变了才向上层发事件；蓝牙不可用时顺手关掉所有
-    /// 发送门闩并摘掉 Central 链路，在途写的完成从此作废。
+    /// 发送门闩、作废在途写，Central 侧把在建与已打开的链路全部退回地址簿并释放句柄。
     pub(crate) fn adapter_state_changed(&self, new: BleAdapterState) {
-        let mut st = self.lock();
-        if st.shut_down || st.adapter_state == new {
-            return;
+        let mut openings = Vec::new();
+        let mut handles = Vec::new();
+        {
+            let mut st = self.lock();
+            if st.shut_down || st.adapter_state == new {
+                return;
+            }
+            st.adapter_state = new;
+            if new != BleAdapterState::PoweredOn {
+                st.send.close_all();
+                let (o, h) = st.central.demote_all();
+                openings = o;
+                handles = h;
+            }
+            emit(&self.events, BlePlatformEvent::AdapterStateChanged(new));
         }
-        st.adapter_state = new;
-        if new != BleAdapterState::PoweredOn {
-            st.send.close_all();
-            st.links.clear();
+        for peer_id in openings {
+            emit(
+                &self.events,
+                BlePlatformEvent::PeerDisconnected {
+                    peer_id,
+                    reason: format!("open_link cancelled: Bluetooth adapter is {new:?}"),
+                },
+            );
         }
-        emit(&self.events, BlePlatformEvent::AdapterStateChanged(new));
-    }
-
-    /// Central：一条链路建好了。同一个对端重开就是新一代，旧代的在途完成从此失效。
-    pub(crate) fn link_opened(
-        &self,
-        peer_id: u64,
-        link_gen: u64,
-        link: T::Link,
-        mtu_payload: i32,
-    ) {
-        if self.role != Role::Central {
-            return;
+        for (peer_id, gen, h) in handles {
+            emit(
+                &self.events,
+                BlePlatformEvent::PeerDisconnected {
+                    peer_id,
+                    reason: format!("Bluetooth adapter is {new:?}; link dropped"),
+                },
+            );
+            self.transport.release_link(peer_id, gen, h);
         }
-        let mut st = self.lock();
-        if st.shut_down {
-            return;
-        }
-        st.send.open(peer_id);
-        st.links.insert(
-            peer_id,
-            OpenLink {
-                link_gen,
-                link,
-                mtu_payload,
-            },
-        );
-    }
-
-    /// Central：链路没了。代次对不上说明是旧连接的迟到通知，忽略。
-    /// 返回是否真的摘掉了一条链路。
-    pub(crate) fn link_closed(&self, peer_id: u64, link_gen: u64) -> bool {
-        if self.role != Role::Central {
-            return false;
-        }
-        let mut st = self.lock();
-        let current = st.links.get(&peer_id).map(|l| l.link_gen);
-        if current != Some(link_gen) {
-            return false;
-        }
-        st.links.remove(&peer_id);
-        st.send.close(peer_id);
-        true
-    }
-
-    pub(crate) fn link_mtu(&self, peer_id: u64) -> Option<i32> {
-        self.lock().links.get(&peer_id).map(|l| l.mtu_payload)
-    }
-
-    pub(crate) fn client_mtu(&self, peer_id: u64) -> Option<i32> {
-        self.lock()
-            .clients
-            .get(&peer_id)
-            .map(|c| c.mtu_payload)
     }
 
     /// 向一个对端写一片。永不阻塞——平台写在发送线程池上等。
@@ -248,10 +251,10 @@ impl<T: Transport> BackendCore<T> {
                 SendTarget::Notify(client.target.clone())
             }
             Role::Central => {
-                let Some(open) = st.links.get(&peer_id) else {
+                let Some(link) = st.central.write_handle(peer_id) else {
                     return BleWriteResult::Unavailable;
                 };
-                SendTarget::Write(open.link.clone())
+                SendTarget::Write(link)
             }
         };
         // 射频关过一次之后门闩是关着的；链路仍然有效就重新开一道（新代次）。
@@ -266,6 +269,14 @@ impl<T: Transport> BackendCore<T> {
         drop(st);
         self.dispatch_send(peer_id, job, target, fragment.to_vec());
         BleWriteResult::Accepted
+    }
+
+    /// Peripheral：某个已订阅客户端协商出的可载荷字节数（不在场时为 `None`）。
+    pub(crate) fn client_mtu(&self, peer_id: u64) -> Option<i32> {
+        self.lock()
+            .clients
+            .get(&peer_id)
+            .map(|c| c.mtu_payload)
     }
 
     /// 平台的订阅列表变了（`SubscribedClientsChanged`）。新连上的发 `PeerConnected`，
@@ -353,7 +364,8 @@ impl<T: Transport> BackendCore<T> {
     }
 
     /// Peripheral：本地软件撤销一个客户端（WinRT 踢不掉单个 Central）。
-    pub(crate) fn close_link(&self, peer_id: u64) {
+    /// Central 的 `close_link` 走 [`Self::tear_link`]（[`super::links`]）。
+    pub(crate) fn close_client(&self, peer_id: u64) {
         if self.role != Role::Peripheral {
             return;
         }
@@ -364,15 +376,21 @@ impl<T: Transport> BackendCore<T> {
     }
 
     /// 停机：此后不再发任何事件，迟到的回调一律丢弃，线程池排空后退出。
+    /// Central 已打开的链路句柄同步交还传输层（此刻不再清 CCCD）。
     pub(crate) fn shutdown(&self) {
-        let mut st = self.lock();
-        st.shut_down = true;
-        st.send.close_all();
-        st.clients.clear();
-        st.links.clear();
-        st.roster = ClientRoster::default();
-        drop(st);
+        let handles = {
+            let mut st = self.lock();
+            st.shut_down = true;
+            st.send.close_all();
+            st.clients.clear();
+            st.roster = ClientRoster::default();
+            st.central.demote_all().1
+        };
+        for (peer_id, gen, h) in handles {
+            self.transport.release_link(peer_id, gen, h);
+        }
         self.send_pool.shutdown();
+        self.link_pool.shutdown();
     }
 
     /// 发送线程池的即时读数（线程上限、排队与拒收数），测试据此断言上限与回收。
@@ -406,45 +424,52 @@ impl<T: Transport> BackendCore<T> {
     }
 
     fn complete_send(&self, peer_id: u64, job: u64, outcome: SendOutcome) {
-        // 适配层的句柄释放要在线程池线程上、核心不持锁时做。
-        let mut central_link_failed: Option<u64> = None;
-        let mut st = self.lock();
-        if st.shut_down {
-            return;
-        }
-        match st.send.finish(peer_id, job, outcome) {
-            Completion::Stale => {}
-            Completion::Delivered => {
-                emit(&self.events, BlePlatformEvent::ReadyToWrite { peer_id })
+        // 适配层的句柄释放要放锁之后做。
+        let mut release = None;
+        {
+            let mut st = self.lock();
+            if st.shut_down {
+                return;
             }
-            Completion::Failed(failure) => {
-                st.send.close(peer_id);
-                match self.role {
-                    Role::Central => {
-                        // 摘掉这条链路；代次带回给适配层去释放句柄。
-                        if let Some(open) = st.links.remove(&peer_id) {
-                            central_link_failed = Some(open.link_gen);
+            match st.send.finish(peer_id, job, outcome) {
+                Completion::Stale => {}
+                Completion::Delivered => {
+                    emit(&self.events, BlePlatformEvent::ReadyToWrite { peer_id })
+                }
+                Completion::Failed(failure) => {
+                    match self.role {
+                        Role::Central => {
+                            // 摘掉这条链路（远端断开、本地关闭、写失败同一条清理路径），
+                            // 句柄放锁之后还给传输层。
+                            let torn = super::links::tear_link_locked(
+                                &mut st,
+                                &self.events,
+                                peer_id,
+                                None,
+                                &failure.reason(),
+                            );
+                            release = torn.release;
+                        }
+                        Role::Peripheral => {
+                            st.send.close(peer_id);
+                            // 写失败的客户端按 fail-closed 撤销：摘掉并闩住，
+                            // 直到它真正退订再重新订阅才算一条新连接。
+                            st.roster.close_local(peer_id);
+                            st.clients.remove(&peer_id);
+                            emit(
+                                &self.events,
+                                BlePlatformEvent::PeerDisconnected {
+                                    peer_id,
+                                    reason: failure.reason(),
+                                },
+                            );
                         }
                     }
-                    Role::Peripheral => {
-                        // 写失败的客户端按 fail-closed 撤销：摘掉并闩住，
-                        // 直到它真正退订再重新订阅才算一条新连接。
-                        st.roster.close_local(peer_id);
-                        st.clients.remove(&peer_id);
-                    }
                 }
-                emit(
-                    &self.events,
-                    BlePlatformEvent::PeerDisconnected {
-                        peer_id,
-                        reason: failure.reason(),
-                    },
-                );
             }
         }
-        drop(st);
-        if let Some(link_gen) = central_link_failed {
-            self.transport.link_write_failed(peer_id, link_gen);
+        if let Some((gen, handles)) = release {
+            self.transport.release_link(peer_id, gen, handles);
         }
     }
 }
@@ -453,11 +478,16 @@ impl<T: Transport> Drop for BackendCore<T> {
     fn drop(&mut self) {
         // 没显式 shutdown 就被丢弃：同样关门、作废在途，并丢弃尚未开始的排队任务，
         // 打破「排队任务持有核心」的引用环，让线程自然退出。
-        {
+        let handles = {
             let mut st = self.lock();
             st.shut_down = true;
             st.send.close_all();
+            st.central.demote_all().1
+        };
+        for (peer_id, gen, h) in handles {
+            self.transport.release_link(peer_id, gen, h);
         }
         self.send_pool.discard_queued();
+        self.link_pool.discard_queued();
     }
 }

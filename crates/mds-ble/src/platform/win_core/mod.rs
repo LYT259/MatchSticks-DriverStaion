@@ -14,6 +14,7 @@
 //!   `FragmentReceived`，`PeerDisconnected` 一定晚于它之前收到的所有分片。
 
 pub(crate) mod backend;
+pub(crate) mod links;
 pub(crate) mod pool;
 pub(crate) mod roster;
 pub(crate) mod send;
@@ -23,7 +24,11 @@ mod backend_tests;
 #[cfg(test)]
 mod fake;
 #[cfg(test)]
+mod open_tests;
+#[cfg(test)]
 mod write_tests;
+
+pub(crate) use links::{OpenFailure, OpenedLink};
 
 use std::time::Duration;
 
@@ -79,11 +84,32 @@ pub(crate) const MAX_SEND_WORKERS: usize = 8;
 /// 发送侧一个对端同一时刻最多排一片，所以它同时限住了「有片排队的对端数」。
 pub(crate) const MAX_POOL_QUEUE: usize = 64;
 
+/// 链路线程池的线程数上限（#551）。建链、读元数据、释放句柄都排在这里；
+/// 每个任务同一时刻只连一个对端，所以它也是「同时在建的链路数」的上限。
+pub(crate) const MAX_LINK_WORKERS: usize = 8;
+
+/// 链路线程池排队任务数的上限。排满时新的 `open_link` 立刻按失败收尾（上层照常收到
+/// `PeerDisconnected`，不会干等），新的广告不再读元数据（下一帧再来）。
+pub(crate) const MAX_LINK_QUEUE: usize = 32;
+
+/// 同一个地址两次「连上去读元数据」之间的最小间隔。读失败时按它重试，
+/// 不跟着对方的广播频率空转，也不会无限快地重试。
+pub(crate) const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// 一次建链（从解析设备到 CCCD 订阅完成）的总期限（#551）。
+/// 原先各步超时相加最坏约 56 秒且全程占着调用线程；现在调用线程不等，但总时长仍有上界：
+/// 到期即按超时断链，上层不会一直占着一个「在建」名额。
+pub(crate) const OPEN_LINK_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// 后端所有超时与退避参数。生产用 [`Timings::default`]，测试注入缩短的值。
 #[derive(Clone, Debug)]
 pub(crate) struct Timings {
     /// 单片平台写的超时（Peripheral 单播通知与 Central 带响应写共用）。
     pub send_timeout: Duration,
+    /// 一次建链 / 一次读元数据的总期限。
+    pub open_timeout: Duration,
+    /// 同一个地址两次「连上去读元数据」之间的最小间隔。
+    pub discovery_retry: Duration,
     /// 线程池线程空闲多久后退出。
     pub worker_idle: Duration,
 }
@@ -92,6 +118,8 @@ impl Default for Timings {
     fn default() -> Self {
         Self {
             send_timeout: SEND_TIMEOUT,
+            open_timeout: OPEN_LINK_TIMEOUT,
+            discovery_retry: DISCOVERY_RETRY_INTERVAL,
             worker_idle: Duration::from_secs(10),
         }
     }
@@ -103,6 +131,8 @@ impl Timings {
     pub(crate) fn for_tests() -> Self {
         Self {
             send_timeout: Duration::from_millis(600),
+            open_timeout: Duration::from_secs(5),
+            discovery_retry: Duration::from_millis(150),
             worker_idle: Duration::from_millis(150),
         }
     }
@@ -150,6 +180,30 @@ mod tests {
         // Legacy IAsyncOperation::get() is removed in windows 0.62.2; all handlers must be removable.
         let legacy_get = concat!(".g", "et()");
         assert!(!src.contains(legacy_get));
+
+        // #551：open_link / close_link / stop_scanning 的调用线程不再等任何 WinRT 异步操作
+        // （它们可能在 Swift FFI 锁内）；适配层里不再有临时线程，建链与发现都排进有界的链路线程池。
+        for (start_needle, end_needle) in [
+            ("    fn stop_scanning(&self) {", "    fn open_link(&self, peer_id: u64) -> bool {"),
+            ("    fn open_link(&self, peer_id: u64) -> bool {", "    fn close_link("),
+            ("    fn close_link(&self, peer_id: u64) {", "    fn write_fragment("),
+        ] {
+            let start = src.find(start_needle).unwrap_or_else(|| panic!("missing {start_needle}"));
+            let end = src[start..].find(end_needle).unwrap() + start;
+            let body = &src[start..end];
+            for blocking in ["wait_op!", "wait_future(", "wait_step!"] {
+                assert!(!body.contains(blocking), "{start_needle} must not block on {blocking}");
+            }
+        }
+        assert!(!src.contains("std::thread::Builder"), "no ad-hoc threads: everything goes through the pools");
+        // MaintainConnection 只在真正开链的那一步设置；读元数据的发现路径读完就放开连接。
+        let keep = "SetMaintainConnection(true)";
+        assert_eq!(src.matches(keep).count(), 1, "{keep} belongs to open_session only");
+        let session_fn = src.find("    fn open_session(").unwrap();
+        let session_end = src[session_fn..].find("\n    }\n").unwrap() + session_fn;
+        let keep_at = src.find(keep).unwrap();
+        assert!(session_fn < keep_at && keep_at < session_end, "{keep} moved out of open_session");
+
         for remove_api in [
             "RemoveValueChanged",
             "RemoveConnectionStatusChanged",

@@ -1,20 +1,24 @@
 //! 可控的 WinRT 替身，只给离线测试用。
 //!
-//! 它记录每一次平台写的发起顺序，并允许测试把某个对端的写「扣住」直到显式放行，
-//! 或者预先安排一个结局。被扣住的写等到超时会像真实传输一样报超时。
-//! Central 链路在测试里只是一个编号（`FakeLink`），由测试直接调用核心的 `link_opened`
-//! 摆好；建链过程本身另有一组用例。
+//! 它记录每一次平台 I/O 的发起顺序，并允许测试把某一次 I/O「扣住」直到显式放行，或者预先
+//! 安排一个结局。被扣住的操作等到截止时刻会像真实传输一样报超时。
+//!
+//! Central 一侧替身与真实适配层同构：建链分「解析」「订阅」两个平台步骤，每一步之前核对
+//! `still_wanted`，订阅一开始就持有句柄，之后任何失败路径都把句柄放回去；读元数据读完
+//! 不留任何句柄。链路、句柄在替身里只是编号，账本记得每一份交出去的句柄有没有被要回去。
 
 use super::backend::{BackendCore, Role, SubscribedClientInfo, Transport};
+use super::links::{OpenFailure, OpenedLink};
 use super::send::{SendFailure, SendOutcome};
 use super::Timings;
 use crate::{BleAdapterState, BlePlatformEvent, BleWriteResult};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// Peripheral 已订阅客户端的发送目标（通知特征 + 客户端句柄）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FakeTarget {
     pub(crate) id: u32,
@@ -24,6 +28,42 @@ pub(crate) struct FakeTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FakeLink {
     pub(crate) id: u32,
+}
+
+/// Central：怎么找到对端。替身只认地址。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FakePeer {
+    pub(crate) addr: u64,
+}
+
+/// 一条已打开链路在适配层的全部句柄：这里就是（对端, 代次）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FakeHandles {
+    pub(crate) peer: u64,
+    pub(crate) gen: u64,
+}
+
+/// 建链的两个平台步骤。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Stage {
+    Resolve,
+    Subscribe,
+}
+
+fn stage_name(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Resolve => "GATT resolve",
+        Stage::Subscribe => "CCCD subscribe",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OpenPlan {
+    Succeed,
+    Fail {
+        at: Stage,
+        detail: &'static str,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,15 +78,41 @@ struct Held {
     verdicts: HashMap<u32, SendOutcome>,
 }
 
+#[derive(Default)]
+struct OpenCtl {
+    /// 被扣住的建链：对端 → 扣在哪一步。
+    held: HashMap<u64, Stage>,
+    plans: HashMap<u64, OpenPlan>,
+}
+
+#[derive(Default)]
+struct MetaCtl {
+    held: HashSet<u64>,
+    plans: HashMap<u64, Result<(), &'static str>>,
+}
+
 pub(crate) struct FakeControl {
     started: Mutex<Vec<SendRecord>>,
     active: Mutex<HashMap<u32, usize>>,
     peak_active: AtomicUsize,
+    threads_seen: Mutex<HashSet<std::thread::ThreadId>>,
     held: Mutex<Held>,
     wake: Condvar,
-    threads_seen: Mutex<HashSet<std::thread::ThreadId>>,
-    /// 适配层被核心告知「这条链路写失败了」的记录（peer_id, link_gen）。
-    link_failures: Mutex<Vec<(u64, u64)>>,
+    // Central 建链：每一步的发起记录、交出去且还没被要回去的句柄、要回去的记录。
+    opens: Mutex<Vec<(u64, u64, Stage)>>,
+    open_threads: Mutex<HashSet<std::thread::ThreadId>>,
+    open_ctl: Mutex<OpenCtl>,
+    open_wake: Condvar,
+    live: Mutex<HashMap<u64, (u64, FakeLink)>>,
+    released: Mutex<Vec<(u64, u64)>>,
+    last_link: Mutex<HashMap<u64, FakeLink>>,
+    next_link: AtomicU32,
+    // 读元数据：每个地址读了几次。
+    metas: Mutex<Vec<u64>>,
+    meta_ctl: Mutex<MetaCtl>,
+    meta_wake: Condvar,
+    /// 替身发现的不一致（例如句柄被带着别的代次还回来）。测试收尾时断言它为空。
+    faults: Mutex<Vec<String>>,
 }
 
 impl FakeControl {
@@ -135,11 +201,6 @@ impl FakeControl {
         self.threads_seen.lock().unwrap().contains(&thread)
     }
 
-    /// 适配层收到的「链路写失败」通知，按顺序。
-    pub(crate) fn link_failures(&self) -> Vec<(u64, u64)> {
-        self.link_failures.lock().unwrap().clone()
-    }
-
     fn wait_for(&self, target: u32, timeout: Duration) -> SendOutcome {
         let deadline = Instant::now() + timeout;
         let mut held = self.held.lock().unwrap();
@@ -162,6 +223,181 @@ impl FakeControl {
             held = guard;
         }
     }
+
+    // ----- Central 建链 -------------------------------------------------
+
+    fn open_step(&self, peer: u64, gen: u64, stage: Stage) {
+        self.open_threads
+            .lock()
+            .unwrap()
+            .insert(std::thread::current().id());
+        self.opens.lock().unwrap().push((peer, gen, stage));
+    }
+
+    fn planned_failure(&self, peer: u64, stage: Stage) -> Option<&'static str> {
+        match self.open_ctl.lock().unwrap().plans.get(&peer) {
+            Some(OpenPlan::Fail { at, detail }) if *at == stage => Some(detail),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn open_held_at(&self, peer: u64) -> Option<Stage> {
+        self.open_ctl.lock().unwrap().held.get(&peer).copied()
+    }
+
+    /// 等被扣住的建链放行；到期返回 true。
+    fn wait_open(&self, peer: u64, deadline: Instant) -> bool {
+        let mut ctl = self.open_ctl.lock().unwrap();
+        while ctl.held.contains_key(&peer) {
+            let now = Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            let (guard, _waited) = self
+                .open_wake
+                .wait_timeout(ctl, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            ctl = guard;
+        }
+        false
+    }
+
+    /// 订阅一开始适配层就持有句柄：登记为「交出去了」。
+    fn hand_out(&self, peer: u64, gen: u64) -> FakeLink {
+        let link = FakeLink {
+            id: self.next_link.fetch_add(1, Ordering::SeqCst),
+        };
+        self.live.lock().unwrap().insert(peer, (gen, link));
+        self.last_link.lock().unwrap().insert(peer, link);
+        link
+    }
+
+    fn take_back(&self, peer: u64, gen: u64) {
+        self.live.lock().unwrap().remove(&peer);
+        self.released.lock().unwrap().push((peer, gen));
+    }
+
+    /// 扣住某个对端的下一次建链，让它停在指定的平台步骤上。
+    pub(crate) fn hold_open(&self, peer: u64, at: Stage) {
+        self.open_ctl.lock().unwrap().held.insert(peer, at);
+    }
+
+    /// 放行被扣住的建链，并指定之后怎么走（默认成功）。
+    pub(crate) fn release_open(&self, peer: u64, plan: OpenPlan) {
+        let mut ctl = self.open_ctl.lock().unwrap();
+        ctl.held.remove(&peer);
+        ctl.plans.insert(peer, plan);
+        drop(ctl);
+        self.open_wake.notify_all();
+    }
+
+    /// 不扣住，直接给下一次建链安排结局。
+    pub(crate) fn plan_open(&self, peer: u64, plan: OpenPlan) {
+        self.open_ctl.lock().unwrap().plans.insert(peer, plan);
+    }
+
+    /// 某个对端上已发起的建链步骤，按发起顺序（对端, 代次, 步骤）。
+    pub(crate) fn opens_for(&self, peer: u64) -> Vec<(u64, Stage)> {
+        self.opens
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _, _)| *p == peer)
+            .map(|(_, g, s)| (*g, *s))
+            .collect()
+    }
+
+    pub(crate) fn total_opens_started(&self) -> usize {
+        self.opens.lock().unwrap().len()
+    }
+
+    /// 某个对端发起过几次建链（按代次数，不是按步数）。
+    pub(crate) fn open_attempts(&self, peer: u64) -> usize {
+        let gens: HashSet<u64> = self
+            .opens
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _, _)| *p == peer)
+            .map(|(_, g, _)| *g)
+            .collect();
+        gens.len()
+    }
+
+    /// 建链的平台步骤有没有在这条线程上跑过。
+    pub(crate) fn open_ran_on(&self, thread: std::thread::ThreadId) -> bool {
+        self.open_threads.lock().unwrap().contains(&thread)
+    }
+
+    /// 适配层此刻还持有的链路句柄（对端, 代次），按对端排序。
+    pub(crate) fn live_handles(&self) -> Vec<(u64, u64)> {
+        let mut out: Vec<(u64, u64)> = self
+            .live
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, (g, _))| (*p, *g))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// 核心还回来的句柄，按归还顺序。
+    pub(crate) fn released(&self) -> Vec<(u64, u64)> {
+        self.released.lock().unwrap().clone()
+    }
+
+    /// 替身最近一次交给某个对端的写句柄。
+    pub(crate) fn link_of(&self, peer: u64) -> Option<FakeLink> {
+        self.last_link.lock().unwrap().get(&peer).copied()
+    }
+
+    /// 替身自己发现的不一致。
+    pub(crate) fn faults(&self) -> Vec<String> {
+        self.faults.lock().unwrap().clone()
+    }
+
+    // ----- 读元数据 ------------------------------------------------------
+
+    /// 扣住某个地址的下一次读元数据。
+    pub(crate) fn hold_meta(&self, addr: u64) {
+        self.meta_ctl.lock().unwrap().held.insert(addr);
+    }
+
+    /// 放行被扣住的读元数据；`Err` 让它以错误结束。
+    pub(crate) fn release_meta(&self, addr: u64, verdict: Result<(), &'static str>) {
+        let mut ctl = self.meta_ctl.lock().unwrap();
+        ctl.held.remove(&addr);
+        ctl.plans.insert(addr, verdict);
+        drop(ctl);
+        self.meta_wake.notify_all();
+    }
+
+    /// 不扣住，直接给下一次读元数据安排结局。
+    pub(crate) fn plan_meta(&self, addr: u64, verdict: Result<(), &'static str>) {
+        self.meta_ctl.lock().unwrap().plans.insert(addr, verdict);
+    }
+
+    /// 某个地址被读了几次元数据。
+    pub(crate) fn meta_reads(&self, addr: u64) -> usize {
+        self.metas.lock().unwrap().iter().filter(|a| **a == addr).count()
+    }
+
+    fn wait_meta(&self, addr: u64, deadline: Instant) -> bool {
+        let mut ctl = self.meta_ctl.lock().unwrap();
+        while ctl.held.contains(&addr) {
+            let now = Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            let (guard, _waited) = self
+                .meta_wake
+                .wait_timeout(ctl, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            ctl = guard;
+        }
+        false
+    }
 }
 
 pub(crate) struct FakeTransport {
@@ -174,10 +410,21 @@ impl FakeTransport {
             started: Mutex::new(Vec::new()),
             active: Mutex::new(HashMap::new()),
             peak_active: AtomicUsize::new(0),
+            threads_seen: Mutex::new(HashSet::new()),
             held: Mutex::new(Held::default()),
             wake: Condvar::new(),
-            threads_seen: Mutex::new(HashSet::new()),
-            link_failures: Mutex::new(Vec::new()),
+            opens: Mutex::new(Vec::new()),
+            open_threads: Mutex::new(HashSet::new()),
+            open_ctl: Mutex::new(OpenCtl::default()),
+            open_wake: Condvar::new(),
+            live: Mutex::new(HashMap::new()),
+            released: Mutex::new(Vec::new()),
+            last_link: Mutex::new(HashMap::new()),
+            next_link: AtomicU32::new(100),
+            metas: Mutex::new(Vec::new()),
+            meta_ctl: Mutex::new(MetaCtl::default()),
+            meta_wake: Condvar::new(),
+            faults: Mutex::new(Vec::new()),
         });
         (Self { ctl: Arc::clone(&ctl) }, ctl)
     }
@@ -186,6 +433,8 @@ impl FakeTransport {
 impl Transport for FakeTransport {
     type NotifyTarget = FakeTarget;
     type Link = FakeLink;
+    type Target = FakePeer;
+    type Handles = FakeHandles;
 
     fn notify(
         &self,
@@ -206,12 +455,102 @@ impl Transport for FakeTransport {
         outcome
     }
 
-    fn link_write_failed(&self, peer_id: u64, link_gen: u64) {
-        self.ctl
-            .link_failures
+    fn open_link(
+        &self,
+        target: &FakePeer,
+        peer_id: u64,
+        link_gen: u64,
+        deadline: Instant,
+        still_wanted: &dyn Fn() -> bool,
+    ) -> Result<OpenedLink<FakeLink, FakeHandles>, OpenFailure> {
+        let _ = target;
+        // 与真实适配层同构：每个平台步骤之前核对；步骤一旦开始就只能等到放行或到期。
+        if !still_wanted() {
+            return Err(OpenFailure::Cancelled);
+        }
+        self.ctl.open_step(peer_id, link_gen, Stage::Resolve);
+        if let Some(detail) = self.ctl.planned_failure(peer_id, Stage::Resolve) {
+            return Err(OpenFailure::Failed {
+                step: stage_name(Stage::Resolve),
+                detail: detail.to_owned(),
+            });
+        }
+        if self.ctl.open_held_at(peer_id) == Some(Stage::Resolve)
+            && self.ctl.wait_open(peer_id, deadline)
+        {
+            return Err(OpenFailure::TimedOut(stage_name(Stage::Resolve)));
+        }
+        if !still_wanted() {
+            return Err(OpenFailure::Cancelled);
+        }
+        self.ctl.open_step(peer_id, link_gen, Stage::Subscribe);
+        // 订阅一开始适配层就持有设备 / 会话 / 回调：之后任何失败路径都要把它们放回去。
+        let link = self.ctl.hand_out(peer_id, link_gen);
+        if let Some(detail) = self.ctl.planned_failure(peer_id, Stage::Subscribe) {
+            self.ctl.take_back(peer_id, link_gen);
+            return Err(OpenFailure::Failed {
+                step: stage_name(Stage::Subscribe),
+                detail: detail.to_owned(),
+            });
+        }
+        if self.ctl.open_held_at(peer_id) == Some(Stage::Subscribe)
+            && self.ctl.wait_open(peer_id, deadline)
+        {
+            self.ctl.take_back(peer_id, link_gen);
+            return Err(OpenFailure::TimedOut(stage_name(Stage::Subscribe)));
+        }
+        Ok(OpenedLink {
+            link,
+            handles: FakeHandles {
+                peer: peer_id,
+                gen: link_gen,
+            },
+            mtu_payload: 244,
+        })
+    }
+
+    fn read_meta(&self, target: &FakePeer, deadline: Instant) -> Result<Vec<u8>, OpenFailure> {
+        const STEP: &str = "RoomMeta read";
+        self.ctl.open_threads
             .lock()
             .unwrap()
-            .push((peer_id, link_gen));
+            .insert(std::thread::current().id());
+        self.ctl.metas.lock().unwrap().push(target.addr);
+        let plan = self
+            .ctl
+            .meta_ctl
+            .lock()
+            .unwrap()
+            .plans
+            .get(&target.addr)
+            .cloned();
+        if self.ctl.wait_meta(target.addr, deadline) {
+            return Err(OpenFailure::TimedOut(STEP));
+        }
+        if let Some(Err(detail)) = plan {
+            return Err(OpenFailure::Failed {
+                step: STEP,
+                detail: detail.to_owned(),
+            });
+        }
+        Ok(vec![target.addr as u8; 8])
+    }
+
+    fn release_link(&self, peer_id: u64, link_gen: u64, handles: FakeHandles) {
+        if (handles.peer, handles.gen) != (peer_id, link_gen) {
+            self.ctl.faults.lock().unwrap().push(format!(
+                "handles for ({}, {}) handed back as ({peer_id}, {link_gen})",
+                handles.peer, handles.gen
+            ));
+        }
+        if self.ctl.live.lock().unwrap().remove(&peer_id).is_none() {
+            self.ctl
+                .faults
+                .lock()
+                .unwrap()
+                .push(format!("link ({peer_id}, {link_gen}) released twice or never handed out"));
+        }
+        self.ctl.released.lock().unwrap().push((peer_id, link_gen));
     }
 }
 
@@ -233,15 +572,12 @@ pub(crate) struct Rig {
     pub(crate) rx: Receiver<BlePlatformEvent>,
 }
 
-pub(crate) fn rig(role: Role, send_timeout: Duration) -> Rig {
+pub(crate) fn rig(role: Role, timings: Timings) -> Rig {
     let (transport, fake) = FakeTransport::new();
     let (tx, rx) = mpsc::channel();
     let core = Arc::new(BackendCore::new(
         role,
-        Timings {
-            send_timeout,
-            ..Timings::for_tests()
-        },
+        timings,
         Arc::new(transport),
         tx,
         BleAdapterState::PoweredOn,
@@ -251,7 +587,19 @@ pub(crate) fn rig(role: Role, send_timeout: Duration) -> Rig {
 
 /// 被扣住的写要跨好几个断言，所以多数用例给 5 秒超时；专测超时的用例单独给短值。
 pub(crate) fn peripheral(send_timeout: Duration) -> Rig {
-    rig(Role::Peripheral, send_timeout)
+    rig(
+        Role::Peripheral,
+        Timings {
+            send_timeout,
+            ..Timings::for_tests()
+        },
+    )
+}
+
+pub(crate) fn central_with(timings: Timings) -> Rig {
+    let rig = rig(Role::Central, timings);
+    assert!(!rig.core.is_peripheral());
+    rig
 }
 
 pub(crate) fn subscriptions(clients: &[(&str, u32)]) -> Vec<SubscribedClientInfo<FakeTarget>> {
@@ -302,7 +650,9 @@ impl Rig {
         match self.rx.recv_timeout(WAIT) {
             Ok(ev) => ev,
             Err(mpsc::RecvTimeoutError::Timeout) => panic!("timed out waiting for {what}"),
-            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("event channel closed while waiting for {what}"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("event channel closed while waiting for {what}")
+            }
         }
     }
 
@@ -321,18 +671,22 @@ impl Rig {
 
     pub(crate) fn ready(&self, peer: u64) {
         match self.next("ReadyToWrite") {
-            BlePlatformEvent::ReadyToWrite { peer_id } => assert_eq!(peer_id, peer, "ReadyToWrite went to the wrong peer"),
+            BlePlatformEvent::ReadyToWrite { peer_id } => {
+                assert_eq!(peer_id, peer, "ReadyToWrite went to the wrong peer")
+            }
             other => panic!("expected ReadyToWrite for {peer}, got {other:?}"),
         }
     }
 
     /// 等齐 n 条 `ReadyToWrite`，返回它们的 peer_id 集合。并发的对端谁先完成不固定，
     /// 所以并发场景只断言集合，不断言顺序。
-    pub(crate) fn ready_set(&self, n: usize) -> std::collections::HashSet<u64> {
-        let mut set = std::collections::HashSet::new();
+    pub(crate) fn ready_set(&self, n: usize) -> HashSet<u64> {
+        let mut set = HashSet::new();
         for _ in 0..n {
             match self.next("ReadyToWrite") {
-                BlePlatformEvent::ReadyToWrite { peer_id } => assert!(set.insert(peer_id), "peer {peer_id} got ReadyToWrite twice"),
+                BlePlatformEvent::ReadyToWrite { peer_id } => {
+                    assert!(set.insert(peer_id), "peer {peer_id} got ReadyToWrite twice")
+                }
                 other => panic!("expected ReadyToWrite, got {other:?}"),
             }
         }
@@ -357,6 +711,26 @@ impl Rig {
         }
     }
 
+    /// 等某个对端的 `PeerConnected` 并返回它的 MTU 载荷。
+    pub(crate) fn expect_link_up(&self, peer: u64) -> i32 {
+        match self.next_matching("PeerConnected", |e| {
+            matches!(e, BlePlatformEvent::PeerConnected { peer_id, .. } if *peer_id == peer)
+        }) {
+            BlePlatformEvent::PeerConnected { mtu_payload, .. } => mtu_payload,
+            other => panic!("expected PeerConnected for {peer}, got {other:?}"),
+        }
+    }
+
+    /// 等某个地址对应对端的 `PeerDiscovered`，返回元数据。
+    pub(crate) fn expect_discovered(&self, peer: u64) -> Vec<u8> {
+        match self.next_matching("PeerDiscovered", |e| {
+            matches!(e, BlePlatformEvent::PeerDiscovered { peer_id, .. } if *peer_id == peer)
+        }) {
+            BlePlatformEvent::PeerDiscovered { meta_bytes, .. } => meta_bytes,
+            other => panic!("expected PeerDiscovered for {peer}, got {other:?}"),
+        }
+    }
+
     /// 把通道里剩下的事件全部取出来（给「全程没有多余事件」类断言用）。
     pub(crate) fn drain(&self) -> Vec<BlePlatformEvent> {
         let mut out = Vec::new();
@@ -370,7 +744,9 @@ impl Rig {
         match self.rx.recv_timeout(QUIET) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(ev) => panic!("unexpected event while {what}: {ev:?}"),
-            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("event channel closed while {what}"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("event channel closed while {what}")
+            }
         }
     }
 
@@ -378,11 +754,57 @@ impl Rig {
         self.core.write_fragment(peer, bytes)
     }
 
-    /// Central：摆好一条已打开的链路（相当于 CCCD 订阅刚完成）。
-    pub(crate) fn open_link(&self, peer: u64, link_gen: u64, link_id: u32) -> FakeLink {
-        let link = FakeLink { id: link_id };
-        self.core.link_opened(peer, link_gen, link, 244);
-        link
+    // ----- Central：地址簿 / 扫描 / 建链 ---------------------------------
+
+    /// Central：直接登记一个地址簿条目（相当于「扫到过」），返回它的 peer_id。不发任何事件。
+    pub(crate) fn admit(&self, addr: u64) -> u64 {
+        let peer = self.core.admit_peer(addr, SERVICE, FakePeer { addr });
+        assert!(self.drain().is_empty(), "admitting a peer emits nothing");
+        peer
+    }
+
+    /// Central：开始一次扫描，返回代次。
+    pub(crate) fn scan(&self) -> u64 {
+        self.core.start_scan(SERVICE).expect("central role")
+    }
+
+    /// Central：报一条广告（相当于 watcher 的 `Received` 回调）。
+    pub(crate) fn discover(&self, scan_gen: u64, addr: u64) {
+        self.core
+            .discover(scan_gen, addr, Some(-50), SERVICE, FakePeer { addr });
+    }
+
+    /// Central：发起建链并等它连上，返回这条链路的写句柄。
+    pub(crate) fn open(&self, peer: u64) -> FakeLink {
+        assert!(self.core.open_link(peer), "open_link must be accepted");
+        self.expect_link_up(peer);
+        self.fake.link_of(peer).expect("the fake handed out a link")
+    }
+
+    /// 收尾：两个线程池的线程都退出、替身没发现不一致（句柄带着错的代次还回来、还了两次）。
+    /// 链路还开着的用例到这里为止；链路全都摘掉的用例再加一句 [`Self::all_released`]。
+    pub(crate) fn settled(&self) {
+        assert!(
+            wait_until(WAIT, || {
+                let s = self.core.send_pool_stats();
+                let l = self.core.link_pool_stats();
+                s.workers == 0 && l.workers == 0
+            }),
+            "pool threads must exit: send {:?} link {:?}",
+            self.core.send_pool_stats(),
+            self.core.link_pool_stats()
+        );
+        assert!(self.fake.faults().is_empty(), "{:?}", self.fake.faults());
+    }
+
+    /// 链路全都摘掉之后：适配层手里一份句柄都不剩。
+    pub(crate) fn all_released(&self) {
+        self.settled();
+        assert!(
+            self.fake.live_handles().is_empty(),
+            "adapter still holds link handles: {:?}",
+            self.fake.live_handles()
+        );
     }
 }
 
@@ -390,8 +812,14 @@ pub(crate) fn disconnected(ev: &BlePlatformEvent, peer: u64) -> bool {
     matches!(ev, BlePlatformEvent::PeerDisconnected { peer_id, .. } if *peer_id == peer)
 }
 
+/// Central 用例统一使用的扫描目标服务 UUID（随便一个 128-bit 值）。
+pub(crate) const SERVICE: super::ServiceId = 0x0747_efea_4b19_54f9_b3ab_2bb9_2058_3bd7;
+/// 另一个房间：换扫描目标的用例用它区分「旧房间的对端」。
+pub(crate) const OTHER_SERVICE: super::ServiceId = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+
 /// 等事件的宽裕上限：只在真出问题时才会等到这么久。
 pub(crate) const WAIT: Duration = Duration::from_secs(30);
+
 /// 「不该有事件」的观察窗口；窗口内线程调度抖动不会制造出假事件，只会漏掉迟到的真事件，
 /// 所以断言的都是「按设计根本不会来」的事件。
 pub(crate) const QUIET: Duration = Duration::from_millis(250);

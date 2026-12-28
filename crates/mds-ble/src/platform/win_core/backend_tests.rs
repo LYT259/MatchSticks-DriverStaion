@@ -67,7 +67,13 @@ fn unknown_empty_or_shut_down_writes_are_unavailable_and_never_reach_the_platfor
 
 #[test]
 fn central_role_rejects_peripheral_writes() {
-    let rig = rig(Role::Central, STUCK);
+    let rig = rig(
+        Role::Central,
+        Timings {
+            send_timeout: STUCK,
+            ..Timings::for_tests()
+        },
+    );
     assert!(!rig.core.is_peripheral());
     assert_eq!(rig.write(10, &[1]), BleWriteResult::Unavailable);
     assert_eq!(rig.fake.total_started(), 0);
@@ -247,7 +253,7 @@ fn local_close_makes_in_flight_completion_stale_and_a_real_resubscribe_reconnect
     rig.fake.hold(100);
     assert_eq!(rig.write(a, &[1]), BleWriteResult::Accepted);
     // 房主在软件层撤销 A。
-    rig.core.close_link(a);
+    rig.core.close_client(a);
     assert!(!rig.core.deliver_inbound("device-A", vec![9]), "revoked peer's inbound writes are refused");
     rig.fake.release(100, SendOutcome::Delivered);
     rig.quiet("a locally closed peer gets no late ReadyToWrite");
