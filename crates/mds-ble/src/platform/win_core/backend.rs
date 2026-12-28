@@ -13,6 +13,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use super::adapter::Recovery;
 use super::links::LinkTable;
 use super::pool::WorkerPool;
 #[cfg(test)]
@@ -98,6 +99,8 @@ pub(super) struct CoreState<T: Transport> {
     /// Central 的地址簿与链路表（Peripheral 不用）。
     pub(super) central: LinkTable<T>,
     pub(super) send: SendScheduler,
+    /// 后台恢复的预算（射频重探、扫描自动重启），见 [`super::adapter`]。
+    pub(super) recovery: Recovery,
 }
 
 pub(crate) struct BackendCore<T: Transport> {
@@ -149,6 +152,7 @@ impl<T: Transport> BackendCore<T> {
                 clients: HashMap::new(),
                 central: LinkTable::default(),
                 send: SendScheduler::default(),
+                recovery: Recovery::default(),
             }),
             send_pool,
             link_pool,

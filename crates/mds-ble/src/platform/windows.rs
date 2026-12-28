@@ -22,7 +22,7 @@
 use super::win_core::backend::{BackendCore, Role, SubscribedClientInfo, Transport};
 use super::win_core::links::{OpenFailure, OpenedLink};
 use super::win_core::send::{SendFailure, SendOutcome};
-use super::win_core::{ServiceId, Timings};
+use super::win_core::{adapter_state_for_radio, BtErrorKind, RadioKind, ServiceId, Timings};
 use crate::{
     clamp_att_mtu_to_payload, clamp_payload_limit, BleAdapterState, BleGattRole, BlePlatformBackend,
     BlePlatformEvent, BleProbeReport, BleRole, BleTopology, BleWriteResult, CHAR_ROOM_META_UUID,
@@ -106,15 +106,15 @@ impl Wake for ThreadWaker {
 enum WaitError {
     /// 超过截止时间，操作已被取消：它有没有生效不可知。
     TimedOut,
-    /// 操作以错误结束，或启动参数被拒。
-    Failed(String),
+    /// 操作以错误结束，或启动参数被拒。保留原始错误：适配器级别的失败要按 HRESULT 分类。
+    Failed(windows::core::Error),
 }
 
 impl fmt::Display for WaitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TimedOut => f.write_str("WinRT async operation timed out and was cancelled"),
-            Self::Failed(detail) => f.write_str(detail),
+            Self::Failed(e) => f.write_str(&e.to_string()),
         }
     }
 }
@@ -132,7 +132,7 @@ where
     let deadline = Instant::now() + timeout;
     loop {
         if let Poll::Ready(res) = fut.as_mut().poll(&mut cx) {
-            return res.map_err(|e| WaitError::Failed(e.to_string()));
+            return res.map_err(WaitError::Failed);
         }
         let now = Instant::now();
         if now >= deadline {
@@ -162,9 +162,9 @@ macro_rules! wait_step {
         })
         .map_err(|e| match e {
             WaitError::TimedOut => OpenFailure::TimedOut($step),
-            WaitError::Failed(detail) => OpenFailure::Failed {
+            WaitError::Failed(e) => OpenFailure::Failed {
                 step: $step,
-                detail,
+                detail: e.to_string(),
             },
         })
     }};
@@ -205,11 +205,40 @@ impl Drop for DeferralGuard {
     }
 }
 
-fn map_radio_state(st: RadioState) -> BleAdapterState {
+/// WinRT `RadioState` → 中性表示；映射成适配器状态的事交给 `win_core`（三平台可测）。
+fn radio_kind(st: RadioState) -> RadioKind {
     match st {
-        RadioState::On => BleAdapterState::PoweredOn,
-        // Off / Disabled / Unknown are all fail-closed as PoweredOff (same policy as CoreBluetooth bridge).
-        _ => BleAdapterState::PoweredOff,
+        RadioState::On => RadioKind::On,
+        RadioState::Off => RadioKind::Off,
+        RadioState::Disabled => RadioKind::Disabled,
+        _ => RadioKind::Unknown,
+    }
+}
+
+/// WinRT `BluetoothError` → 中性表示。
+fn bt_error_kind(err: Option<BluetoothError>) -> BtErrorKind {
+    match err {
+        Some(BluetoothError::Success) => BtErrorKind::Success,
+        Some(BluetoothError::RadioNotAvailable) => BtErrorKind::RadioNotAvailable,
+        Some(BluetoothError::ResourceInUse) => BtErrorKind::ResourceInUse,
+        Some(BluetoothError::DeviceNotConnected) => BtErrorKind::DeviceNotConnected,
+        Some(BluetoothError::OtherError) => BtErrorKind::OtherError,
+        Some(BluetoothError::DisabledByPolicy) => BtErrorKind::DisabledByPolicy,
+        Some(BluetoothError::NotSupported) => BtErrorKind::NotSupported,
+        Some(BluetoothError::DisabledByUser) => BtErrorKind::DisabledByUser,
+        Some(BluetoothError::ConsentRequired) => BtErrorKind::ConsentRequired,
+        Some(BluetoothError::TransportNotSupported) => BtErrorKind::TransportNotSupported,
+        Some(_) => BtErrorKind::Unknown,
+        None => BtErrorKind::Unknown,
+    }
+}
+
+/// HRESULT `E_ACCESSDENIED`：系统拒绝了这次访问（没有权限）。其余错误码不猜，只当未知。
+fn hresult_kind(err: &windows::core::Error) -> BtErrorKind {
+    if err.code() == windows::core::HRESULT::from_win32(5) {
+        BtErrorKind::AccessDenied
+    } else {
+        BtErrorKind::Unknown
     }
 }
 
@@ -219,13 +248,42 @@ struct AdapterRadioInfo {
     periph_ok: bool,
     radio: Option<Radio>,
     state: BleAdapterState,
+    /// 射频状态是明确读到的（而不是读不出来之后的 fail-closed 猜测）。
+    state_known: bool,
 }
 
-fn fetch_adapter_radio() -> Result<AdapterRadioInfo, String> {
+/// 启动 / 重探时没拿到可用的适配器。`state` 是 fail-closed 之后该报的状态；
+/// `recoverable` 为真表示之后该在后台重探（蓝牙服务一时没起来、句柄一时拿不到）。
+struct RadioProbeFailure {
+    state: BleAdapterState,
+    recoverable: bool,
+    detail: String,
+}
+
+fn probe_failed(err: &windows::core::Error, what: &str) -> RadioProbeFailure {
+    let kind = hresult_kind(err);
+    let state = kind.adapter_state().unwrap_or(BleAdapterState::PoweredOff);
+    RadioProbeFailure {
+        state,
+        recoverable: state == BleAdapterState::PoweredOff,
+        detail: format!("{what}: {err}"),
+    }
+}
+
+/// 探测默认适配器。射频状态读不出来时绝不乐观地当作 PoweredOn：没拿到 `Radio` 句柄或
+/// `State()` 失败一律按 fail-closed 报 PoweredOff（适配器不支持低能耗蓝牙才是 Unsupported），
+/// 并告诉调用方之后要不要在后台重探。
+fn fetch_adapter_radio() -> Result<AdapterRadioInfo, RadioProbeFailure> {
     let default_op = BluetoothAdapter::GetDefaultAsync()
-        .map_err(|e| format!("BluetoothAdapter::GetDefaultAsync start failed: {e}"))?;
-    let adapter = wait_op!(default_op, PROBE_TIMEOUT)
-        .map_err(|e| format!("BluetoothAdapter::GetDefaultAsync wait failed: {e}"))?;
+        .map_err(|e| probe_failed(&e, "BluetoothAdapter::GetDefaultAsync start failed"))?;
+    let adapter = wait_op!(default_op, PROBE_TIMEOUT).map_err(|e| match e {
+        WaitError::TimedOut => RadioProbeFailure {
+            state: BleAdapterState::PoweredOff,
+            recoverable: true,
+            detail: "BluetoothAdapter::GetDefaultAsync timed out".to_owned(),
+        },
+        WaitError::Failed(e) => probe_failed(&e, "BluetoothAdapter::GetDefaultAsync wait failed"),
+    })?;
     let le_ok = adapter.IsLowEnergySupported().unwrap_or(false);
     let periph_ok = adapter.IsPeripheralRoleSupported().unwrap_or(false);
     let addr = adapter.BluetoothAddress().unwrap_or(0);
@@ -233,17 +291,14 @@ fn fetch_adapter_radio() -> Result<AdapterRadioInfo, String> {
         .GetRadioAsync()
         .ok()
         .and_then(|op| wait_op!(op, PROBE_TIMEOUT).ok());
-    let state = match radio.as_ref().and_then(|r| r.State().ok()) {
-        Some(st) => map_radio_state(st),
-        None if le_ok => BleAdapterState::PoweredOn,
-        None => BleAdapterState::Unsupported,
-    };
+    let radio_state = radio.as_ref().and_then(|r| r.State().ok()).map(radio_kind);
     Ok(AdapterRadioInfo {
         addr,
         le_ok,
         periph_ok,
+        state_known: !le_ok || radio_state.is_some(),
+        state: adapter_state_for_radio(radio_state, le_ok),
         radio,
-        state: if le_ok { state } else { BleAdapterState::Unsupported },
     })
 }
 
@@ -283,10 +338,10 @@ pub fn probe() -> BleProbeReport {
                 detail: format!("IsLowEnergySupported={le_ok} IsPeripheralRoleSupported={periph_ok}"),
             }
         }
-        Err(err) => BleProbeReport {
+        Err(failure) => BleProbeReport {
             platform: "windows".to_owned(),
             backend: "WinRT Windows.Devices.Bluetooth (windows 0.62)".to_owned(),
-            adapter_state: BleAdapterState::Unsupported,
+            adapter_state: failure.state,
             adapter_name: None,
             adapter_address: None,
             supports_central: false,
@@ -299,7 +354,7 @@ pub fn probe() -> BleProbeReport {
             bluez_version: None,
             dbus_policy_note: None,
             gpl_libraries_linked: vec![],
-            detail: err,
+            detail: failure.detail,
         },
     }
 }
@@ -733,7 +788,7 @@ impl Transport for WinRtTransport {
             },
             // 超时后操作已取消；它有没有生效不可知，交核心按 fail-closed 断链。
             Err(WaitError::TimedOut) => SendOutcome::Failed(SendFailure::TimedOut),
-            Err(WaitError::Failed(detail)) => SendOutcome::Failed(SendFailure::StartFailed(detail)),
+            Err(WaitError::Failed(e)) => SendOutcome::Failed(SendFailure::StartFailed(e.to_string())),
         }
     }
 
@@ -764,7 +819,7 @@ impl Transport for WinRtTransport {
             },
             // 超时后操作已取消；它有没有生效不可知，交核心按 fail-closed 断链。
             Err(WaitError::TimedOut) => SendOutcome::Failed(SendFailure::TimedOut),
-            Err(WaitError::Failed(detail)) => SendOutcome::Failed(SendFailure::StartFailed(detail)),
+            Err(WaitError::Failed(e)) => SendOutcome::Failed(SendFailure::StartFailed(e.to_string())),
         }
     }
 
@@ -891,6 +946,8 @@ pub struct WindowsBleBackend {
     /// 所有不能阻塞、不能串对端的决策都在这里；三平台可测。
     core: Arc<BackendCore<WinRtTransport>>,
     events: Sender<BlePlatformEvent>,
+    /// 构造完成后回填：后台恢复任务要能找回后端自己。
+    weak_self: OnceLock<Weak<Self>>,
 }
 
 impl WindowsBleBackend {
@@ -903,9 +960,11 @@ impl WindowsBleBackend {
         let is_peripheral = gatt_role == BleGattRole::Peripheral;
         let (outbound_uuid, inbound_uuid) = BleGattRole::characteristic_uuids(role, topology);
 
-        let (radio, initial_state) = match fetch_adapter_radio() {
-            Ok(info) => (info.radio, info.state),
-            Err(_) => (None, BleAdapterState::Unsupported),
+        // 启动这一刻读不到射频：按 fail-closed 登记（不是 Unsupported——那会让上层把会话当成
+        // 永久不可用），蓝牙服务稍后起来时由后台重探补上。
+        let (radio, initial_state, needs_recovery) = match fetch_adapter_radio() {
+            Ok(info) => (info.radio, info.state, !info.state_known),
+            Err(failure) => (None, failure.state, failure.recoverable),
         };
 
         let state_arc = Arc::new(Mutex::new(WinState {
@@ -949,32 +1008,128 @@ impl WindowsBleBackend {
             state: state_arc,
             core,
             events: events.clone(),
+            weak_self: OnceLock::new(),
         });
+        let _ = backend.weak_self.set(Arc::downgrade(&backend));
 
         if let Some(r) = radio {
-            let weak_core = Arc::downgrade(&backend.core);
-            let token = r.StateChanged(&TypedEventHandler::new(
+            backend.attach_radio_listener(r);
+        }
+        if needs_recovery {
+            backend.schedule_radio_recovery();
+        }
+
+        Ok(backend)
+    }
+
+    /// 挂上 `Radio.StateChanged`。已经挂过就只换句柄，绝不重复登记——一个后端只有一条监听。
+    fn attach_radio_listener(&self, radio: Radio) {
+        let weak_core = Arc::downgrade(&self.core);
+        let mut guard = lock_win_state(&self.state);
+        if guard.shut_down {
+            return;
+        }
+        if guard.radio_state_token.is_none() {
+            let token = radio.StateChanged(&TypedEventHandler::new(
                 move |sender: Ref<'_, Radio>,
                       _args: Ref<'_, IInspectable>|
                       -> windows::core::Result<()> {
                     let Some(radio_ref) = sender.as_ref() else {
                         return Ok(());
                     };
-                    let st = map_radio_state(radio_ref.State().unwrap_or(RadioState::Unknown));
+                    // 读不出来（Unknown）也按 fail-closed 报 PoweredOff，绝不猜成 PoweredOn。
+                    let st = adapter_state_for_radio(
+                        Some(radio_kind(radio_ref.State().unwrap_or(RadioState::Unknown))),
+                        true,
+                    );
                     if let Some(core) = weak_core.upgrade() {
                         core.adapter_state_changed(st);
                     }
                     Ok(())
                 },
             ));
-            let mut guard = lock_win_state(&backend.state);
             if let Ok(t) = token {
                 guard.radio_state_token = Some(t);
             }
-            guard.radio = Some(r);
         }
+        guard.radio = Some(radio);
+    }
 
-        Ok(backend)
+    /// 射频此刻的真实状态（fail-closed）：手里有 `Radio` 就直接读，没有就重新探测。
+    /// 探测过程中拿到了 `Radio` 顺手把监听补上。
+    fn read_radio_state(&self) -> BleAdapterState {
+        let radio = lock_win_state(&self.state).radio.clone();
+        match radio.as_ref().and_then(|r| r.State().ok()).map(radio_kind) {
+            Some(kind) => adapter_state_for_radio(Some(kind), true),
+            None => match fetch_adapter_radio() {
+                Ok(info) => {
+                    if let Some(r) = info.radio {
+                        self.attach_radio_listener(r);
+                    }
+                    info.state
+                }
+                Err(failure) => failure.state,
+            },
+        }
+    }
+
+    /// 此刻既没有射频监听、适配器又不在 PoweredOn：之后射频回来没人会告诉我们，安排后台重探。
+    fn recover_radio_if_unlistened(&self) {
+        let (shut_down, unlistened) = {
+            let guard = lock_win_state(&self.state);
+            (guard.shut_down, guard.radio.is_none())
+        };
+        if !shut_down && unlistened && self.core.adapter_state() != BleAdapterState::PoweredOn {
+            self.schedule_radio_recovery();
+        }
+    }
+
+    /// 启动时没拿到确定的射频状态：在链路线程池上按退避重探（次数有上界），探到即止。
+    /// 每次探测都走真实的 `BluetoothAdapter::GetDefaultAsync`，拿到 `Radio` 就补挂监听，
+    /// 所以蓝牙服务稍后起来时后端能自己恢复，不用重启进程。
+    fn schedule_radio_recovery(&self) {
+        let (Some(weak_self), Some(core)) = (
+            OnceLock::get(&self.weak_self).cloned(),
+            Some(Arc::clone(&self.core)),
+        ) else {
+            return;
+        };
+        let events = self.events.clone();
+        let submitted = self.core.offload(Box::new(move || loop {
+            let Some(backend) = weak_self.upgrade() else { return };
+            match fetch_adapter_radio() {
+                Ok(info) => {
+                    if let Some(r) = info.radio {
+                        backend.attach_radio_listener(r);
+                    }
+                    backend.core.adapter_state_changed(info.state);
+                    if info.state_known {
+                        if info.state == BleAdapterState::PoweredOn {
+                            let _ = events.send(BlePlatformEvent::Log(
+                                "Windows Bluetooth adapter recovered; radio state is now PoweredOn".to_owned(),
+                            ));
+                        }
+                        return;
+                    }
+                }
+                Err(failure) if !failure.recoverable => return,
+                Err(_) => {}
+            }
+            match core.recovery_probe_delay() {
+                Some(delay) => core.sleep(delay),
+                None => {
+                    let _ = events.send(BlePlatformEvent::Log(
+                        "Windows Bluetooth adapter still unavailable; giving up background re-probing (radio StateChanged is still tracked)".to_owned(),
+                    ));
+                    return;
+                }
+            }
+        }));
+        if !submitted {
+            let _ = self.events.send(BlePlatformEvent::Log(
+                "Windows Bluetooth adapter unavailable at startup; re-probing could not be scheduled".to_owned(),
+            ));
+        }
     }
 
     fn char_uuids_for_service(&self, service_guid: GUID) -> Option<CharUuids> {
@@ -1001,6 +1156,231 @@ impl WindowsBleBackend {
         }
         if let Some(p) = provider {
             let _ = p.StopAdvertising();
+        }
+    }
+
+    /// watcher 被系统异常停掉之后的自动重启：用核心批准的预算与代次，不动上层的预算。
+    fn restart_scanning(&self, target_guid: GUID) -> bool {
+        let Some(scan_gen) = self.core.restart_scan(target_guid.to_u128()) else {
+            return false;
+        };
+        // 没起来就保留「是被系统停的」这个记号，后台恢复还能再试一次。
+        let launched = self.launch_watcher(target_guid, scan_gen);
+        if !launched {
+            self.core.scan_launch_failed(true);
+        }
+        launched
+    }
+
+    /// 起一个绑定到 `scan_gen` 这一代的 watcher。两个调用方（明确开始、自动重启）只差在
+    /// 代次从哪来；失败时各自决定这一代怎么作废。
+    fn launch_watcher(&self, target_guid: GUID, scan_gen: u64) -> bool {
+        if self.adapter_state() != BleAdapterState::PoweredOn {
+            let _ = self.events.send(BlePlatformEvent::Log(
+                "Windows StartScanning failed: Bluetooth adapter not powered on".to_owned(),
+            ));
+            return false;
+        }
+        let Some(uuids) = self.char_uuids_for_service(target_guid) else {
+            return false;
+        };
+        // 上一代 watcher 的句柄如果还在，先注销掉；核心里那一代已经作废。
+        let retired = {
+            let mut guard = lock_win_state(&self.state);
+            if guard.shut_down {
+                return false;
+            }
+            (
+                guard.watcher.take(),
+                guard.watcher_received_token.take(),
+                guard.watcher_stopped_token.take(),
+            )
+        };
+        retire_watcher(retired.0, retired.1, retired.2);
+
+        let setup: Result<(BluetoothLEAdvertisementWatcher, i64, i64), String> = (|| {
+            let watcher = BluetoothLEAdvertisementWatcher::new().map_err(|e| e.to_string())?;
+            watcher
+                .SetScanningMode(BluetoothLEScanningMode::Active)
+                .map_err(|e| e.to_string())?;
+            let filter = watcher.AdvertisementFilter().map_err(|e| e.to_string())?;
+            let adv = filter.Advertisement().map_err(|e| e.to_string())?;
+            adv.ServiceUuids()
+                .map_err(|e| e.to_string())?
+                .Append(target_guid)
+                .map_err(|e| e.to_string())?;
+
+            let weak_core = Arc::downgrade(&self.core);
+            let weak_state = Arc::downgrade(&self.state);
+            let service_id: ServiceId = target_guid.to_u128();
+            let r_token = watcher
+                .Received(&TypedEventHandler::new(
+                    move |_w: Ref<'_, BluetoothLEAdvertisementWatcher>,
+                          args: Ref<'_, BluetoothLEAdvertisementReceivedEventArgs>|
+                          -> windows::core::Result<()> {
+                        let Some(a) = args.as_ref() else { return Ok(()); };
+                        let Ok(addr) = a.BluetoothAddress() else { return Ok(()) };
+                        if addr == 0 {
+                            return Ok(());
+                        }
+                        let addr_type = a
+                            .BluetoothAddressType()
+                            .unwrap_or(BluetoothAddressType::Unspecified);
+                        let rssi = a.RawSignalStrengthInDBm().ok();
+                        let (Some(core), Some(state)) = (weak_core.upgrade(), weak_state.upgrade()) else {
+                            return Ok(());
+                        };
+                        if lock_win_state(&state).shut_down {
+                            return Ok(());
+                        }
+                        // 认领、限速、读元数据、上报全在核心里，带着这个 watcher 的代次；
+                        // 旧 watcher 的迟到回调对不上代次，污染不了新扫描。这里绝不等待。
+                        core.discover(
+                            scan_gen,
+                            addr,
+                            rssi,
+                            service_id,
+                            WinTarget {
+                                addr,
+                                addr_type,
+                                uuids,
+                            },
+                        );
+                        Ok(())
+                    },
+                ))
+                .map_err(|e| format!("Received register failed: {e}"))?;
+
+            let ev_stop = self.events.clone();
+            let weak_core = Arc::downgrade(&self.core);
+            let weak_self = OnceLock::get(&self.weak_self).cloned();
+            let s_token = watcher
+                .Stopped(&TypedEventHandler::new(
+                    move |_w: Ref<'_, BluetoothLEAdvertisementWatcher>,
+                          args: Ref<'_, BluetoothLEAdvertisementWatcherStoppedEventArgs>|
+                          -> windows::core::Result<()> {
+                        let error = args
+                            .as_ref()
+                            .and_then(|a| a.Error().ok())
+                            .filter(|e| *e != BluetoothError::Success);
+                        let (Some(core), Some(backend)) = (
+                            weak_core.upgrade(),
+                            weak_self.as_ref().and_then(|w| w.upgrade()),
+                        ) else {
+                            return Ok(());
+                        };
+                        // 主动 stop_scanning 时核心先作废这一代；早就换掉的旧 watcher 迟到的一声
+                        // 也对不上代次。只有「本该还在进行却被停了」才是异常（#552）。
+                        if !core.scan_stopped(scan_gen) {
+                            return Ok(());
+                        }
+                        let kind = bt_error_kind(error);
+                        let _ = ev_stop.send(BlePlatformEvent::Log(format!(
+                            "Windows BluetoothLEAdvertisementWatcher stopped abnormally (BluetoothError={})",
+                            kind.label()
+                        )));
+                        backend.on_watcher_stopped(scan_gen, kind, target_guid);
+                        Ok(())
+                    },
+                ))
+                .map_err(|e| format!("Stopped register failed: {e}"))?;
+
+            watcher.Start().map_err(|e| format!("watcher.Start failed: {e}"))?;
+            Ok((watcher, r_token, s_token))
+        })();
+
+        match setup {
+            Ok((watcher, r_token, s_token)) => {
+                let mut guard = lock_win_state(&self.state);
+                if guard.shut_down {
+                    drop(guard);
+                    retire_watcher(Some(watcher), Some(r_token), Some(s_token));
+                    return false;
+                }
+                guard.watcher = Some(watcher);
+                guard.watcher_received_token = Some(r_token);
+                guard.watcher_stopped_token = Some(s_token);
+                guard.scanning_uuid = Some(target_guid);
+                true
+            }
+            Err(e) => {
+                let _ = self
+                    .events
+                    .send(BlePlatformEvent::Log(format!("Windows StartScanning failed: {e}")));
+                false
+            }
+        }
+    }
+
+    /// watcher 被系统异常停掉（核心已经把这一代作废）：清掉 watcher 缓存，然后——
+    /// - 错误本身说明适配器不可用（射频被关 / 被策略禁用 / 不支持）：直接按它上报适配器状态；
+    /// - 其余情况（没带错误、资源被占、未知错误）：先重探射频、按真实状态上报（射频关了上层
+    ///   就此停掉假扫描），射频仍然开着就按退避自动重启 watcher。
+    /// 带等待的收尾都在线程池上，WinRT 回调线程里不等。
+    fn on_watcher_stopped(&self, scan_gen: u64, kind: BtErrorKind, target_guid: GUID) {
+        {
+            let mut guard = lock_win_state(&self.state);
+            if guard.shut_down {
+                return;
+            }
+            // watcher 已经自己停了：丢掉句柄与回调登记，不再 Stop，也不在它自己的回调里注销它。
+            guard.scanning_uuid = None;
+            guard.watcher = None;
+            guard.watcher_received_token = None;
+            guard.watcher_stopped_token = None;
+        }
+        if let Some(state) = kind.adapter_state() {
+            self.core.adapter_state_changed(state);
+            self.recover_radio_if_unlistened();
+            return;
+        }
+        self.schedule_scan_restart(scan_gen, target_guid);
+    }
+
+    fn schedule_scan_restart(&self, scan_gen: u64, target_guid: GUID) {
+        let (Some(weak_self), Some(core)) = (
+            OnceLock::get(&self.weak_self).cloned(),
+            Some(Arc::clone(&self.core)),
+        ) else {
+            return;
+        };
+        let events = self.events.clone();
+        let submitted = self.core.offload(Box::new(move || {
+            let Some(backend) = weak_self.upgrade() else { return };
+            // 先弄清射频的真实状态：关了就上报，不会再重启。
+            let state = backend.read_radio_state();
+            core.adapter_state_changed(state);
+            if state != BleAdapterState::PoweredOn {
+                let _ = events.send(BlePlatformEvent::Log(format!(
+                    "Windows scan (generation {scan_gen}) stopped by the system; radio is {state:?}, not restarting"
+                )));
+                backend.recover_radio_if_unlistened();
+                return;
+            }
+            loop {
+                let Some(delay) = core.scan_restart_delay() else {
+                    let _ = events.send(BlePlatformEvent::Log(format!(
+                        "Windows scan (generation {scan_gen}) stopped by the system and could not be restarted; giving up"
+                    )));
+                    return;
+                };
+                core.sleep(delay);
+                // 上层在这期间另外开过 / 停过扫描，核心就不批这次重启：按上层的意图来。
+                if backend.restart_scanning(target_guid) {
+                    let _ = events.send(BlePlatformEvent::Log(format!(
+                        "Windows scan (generation {scan_gen}) stopped by the system; restarted"
+                    )));
+                    return;
+                }
+                if !backend.core.scan_was_aborted() {
+                    return;
+                }
+            }
+        }));
+        if !submitted {
+            let _ = self.events.send(BlePlatformEvent::Log(format!(
+                "Windows scan (generation {scan_gen}) stopped by the system; restart could not be scheduled"
+            )));
         }
     }
 }
@@ -1089,6 +1469,9 @@ impl BlePlatformBackend for WindowsBleBackend {
         let mut w_token_partial: Option<i64> = None;
         let mut s_token_partial: Option<i64> = None;
         let mut provider_partial: Option<GattServiceProvider> = None;
+        // `CreateAsync` 报的是适配器级别的错误（射频不可用 / 被策略禁用 / 不支持）时记下类别，
+        // 失败后据此上报适配器状态，上层才分得清是哪一类问题。
+        let mut create_error: Option<BtErrorKind> = None;
 
         let setup: Result<
             (
@@ -1104,9 +1487,14 @@ impl BlePlatformBackend for WindowsBleBackend {
             let meta_buf = buffer_from_slice(meta_bytes)?;
             let create_op = GattServiceProvider::CreateAsync(svc_guid)
                 .map_err(|e| format!("GattServiceProvider::CreateAsync start failed: {e}"))?;
-            let create_res = wait_op!(create_op, GATT_SETUP_TIMEOUT)
-                .map_err(|e| format!("GattServiceProvider::CreateAsync failed: {e}"))?;
+            let create_res = wait_op!(create_op, GATT_SETUP_TIMEOUT).map_err(|e| {
+                if let WaitError::Failed(err) = &e {
+                    create_error = Some(hresult_kind(err));
+                }
+                format!("GattServiceProvider::CreateAsync failed: {e}")
+            })?;
             if create_res.Error().ok() != Some(BluetoothError::Success) {
+                create_error = Some(bt_error_kind(create_res.Error().ok()));
                 return Err(format!(
                     "CreateAsync BluetoothError={:?}",
                     create_res.Error().ok()
@@ -1331,6 +1719,13 @@ impl BlePlatformBackend for WindowsBleBackend {
                     in_char_partial.as_ref(),
                     out_char_partial.as_ref(),
                 );
+                // 射频不可用 / 被策略禁用 / 不支持：这就是适配器现在的状态，像射频事件一样上报。
+                if let Some(kind) = create_error {
+                    if let Some(state) = kind.adapter_state() {
+                        self.core.adapter_state_changed(state);
+                        self.recover_radio_if_unlistened();
+                    }
+                }
                 let _ = self
                     .events
                     .send(BlePlatformEvent::Log(format!("Windows StartAdvertising failed: {e}")));
@@ -1358,121 +1753,21 @@ impl BlePlatformBackend for WindowsBleBackend {
         let Ok(target_guid) = parse_guid(service_uuid) else {
             return false;
         };
-        let Some(uuids) = self.char_uuids_for_service(target_guid) else {
-            return false;
-        };
-        if self.adapter_state() != BleAdapterState::PoweredOn {
-            let _ = self.events.send(BlePlatformEvent::Log(
-                "Windows StartScanning failed: Bluetooth adapter not powered on".to_owned(),
-            ));
+        if self.char_uuids_for_service(target_guid).is_none() {
             return false;
         }
-
+        // 上层明确要求的一次扫描：自动重启的预算从这里重新起算。
+        self.core.note_scan_requested();
         // 先让核心换代（旧扫描的在途发现结果从此作废），再停旧 watcher、起新的。
         self.stop_scanning();
         let Some(scan_gen) = self.core.start_scan(target_guid.to_u128()) else {
             return false;
         };
-
-        let setup: Result<(BluetoothLEAdvertisementWatcher, i64, i64), String> = (|| {
-            let watcher = BluetoothLEAdvertisementWatcher::new().map_err(|e| e.to_string())?;
-            watcher
-                .SetScanningMode(BluetoothLEScanningMode::Active)
-                .map_err(|e| e.to_string())?;
-            let filter = watcher.AdvertisementFilter().map_err(|e| e.to_string())?;
-            let adv = filter.Advertisement().map_err(|e| e.to_string())?;
-            adv.ServiceUuids()
-                .map_err(|e| e.to_string())?
-                .Append(target_guid)
-                .map_err(|e| e.to_string())?;
-
-            let weak_core = Arc::downgrade(&self.core);
-            let weak_state = Arc::downgrade(&self.state);
-            let service_id: ServiceId = target_guid.to_u128();
-            let r_token = watcher
-                .Received(&TypedEventHandler::new(
-                    move |_w: Ref<'_, BluetoothLEAdvertisementWatcher>,
-                          args: Ref<'_, BluetoothLEAdvertisementReceivedEventArgs>|
-                          -> windows::core::Result<()> {
-                        let Some(a) = args.as_ref() else { return Ok(()); };
-                        let Ok(addr) = a.BluetoothAddress() else { return Ok(()) };
-                        if addr == 0 {
-                            return Ok(());
-                        }
-                        let addr_type = a
-                            .BluetoothAddressType()
-                            .unwrap_or(BluetoothAddressType::Unspecified);
-                        let rssi = a.RawSignalStrengthInDBm().ok();
-                        let (Some(core), Some(state)) = (weak_core.upgrade(), weak_state.upgrade()) else {
-                            return Ok(());
-                        };
-                        if lock_win_state(&state).shut_down {
-                            return Ok(());
-                        }
-                        // 认领、限速、读元数据、上报全在核心里，带着这个 watcher 的代次；
-                        // 旧 watcher 的迟到回调对不上代次，污染不了新扫描。这里绝不等待。
-                        core.discover(
-                            scan_gen,
-                            addr,
-                            rssi,
-                            service_id,
-                            WinTarget {
-                                addr,
-                                addr_type,
-                                uuids,
-                            },
-                        );
-                        Ok(())
-                    },
-                ))
-                .map_err(|e| format!("Received register failed: {e}"))?;
-
-            let ev_stop = self.events.clone();
-            let s_token = watcher
-                .Stopped(&TypedEventHandler::new(
-                    move |_w: Ref<'_, BluetoothLEAdvertisementWatcher>,
-                          args: Ref<'_, BluetoothLEAdvertisementWatcherStoppedEventArgs>|
-                          -> windows::core::Result<()> {
-                        let err = args.as_ref().and_then(|a| a.Error().ok());
-                        if err.is_some() && err != Some(BluetoothError::Success) {
-                            let _ = ev_stop.send(BlePlatformEvent::Log(format!(
-                                "Windows BluetoothLEAdvertisementWatcher stopped with BluetoothError={err:?}"
-                            )));
-                        }
-                        Ok(())
-                    },
-                ))
-                .map_err(|e| format!("Stopped register failed: {e}"))?;
-
-            watcher.Start().map_err(|e| format!("watcher.Start failed: {e}"))?;
-            Ok((watcher, r_token, s_token))
-        })();
-
-        match setup {
-            Ok((watcher, r_token, s_token)) => {
-                let mut guard = lock_win_state(&self.state);
-                if guard.shut_down {
-                    drop(guard);
-                    retire_watcher(Some(watcher), Some(r_token), Some(s_token));
-                    self.core.stop_scan();
-                    return false;
-                }
-                guard.watcher = Some(watcher);
-                guard.watcher_received_token = Some(r_token);
-                guard.watcher_stopped_token = Some(s_token);
-                guard.scanning_uuid = Some(target_guid);
-                true
-            }
-            Err(e) => {
-                // 没起来的扫描不能留着一个活的代次：上面换的代次就此作废（旧发现结果照样
-                // 不会回流），但不再认领任何广告。
-                self.core.stop_scan();
-                let _ = self
-                    .events
-                    .send(BlePlatformEvent::Log(format!("Windows StartScanning failed: {e}")));
-                false
-            }
+        let launched = self.launch_watcher(target_guid, scan_gen);
+        if !launched {
+            self.core.scan_launch_failed(false);
         }
+        launched
     }
 
     fn stop_scanning(&self) {
@@ -1672,6 +1967,38 @@ mod tests {
         assert!(timed_out.is_err());
         assert!(cancelled.load(Ordering::SeqCst));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    /// WinRT 枚举 → 中性类别（#552）。只跑在 Windows runner 上；每个类别映射成什么适配器
+    /// 状态在 win_core 的 adapter_tests 里三平台验证。
+    #[test]
+    fn winrt_error_enums_map_to_the_neutral_kinds() {
+        assert_eq!(radio_kind(RadioState::On), RadioKind::On);
+        assert_eq!(radio_kind(RadioState::Off), RadioKind::Off);
+        assert_eq!(radio_kind(RadioState::Disabled), RadioKind::Disabled);
+        assert_eq!(radio_kind(RadioState::Unknown), RadioKind::Unknown);
+
+        assert_eq!(bt_error_kind(None), BtErrorKind::Unknown);
+        for (err, kind) in [
+            (BluetoothError::Success, BtErrorKind::Success),
+            (BluetoothError::RadioNotAvailable, BtErrorKind::RadioNotAvailable),
+            (BluetoothError::ResourceInUse, BtErrorKind::ResourceInUse),
+            (BluetoothError::DeviceNotConnected, BtErrorKind::DeviceNotConnected),
+            (BluetoothError::OtherError, BtErrorKind::OtherError),
+            (BluetoothError::DisabledByPolicy, BtErrorKind::DisabledByPolicy),
+            (BluetoothError::NotSupported, BtErrorKind::NotSupported),
+            (BluetoothError::DisabledByUser, BtErrorKind::DisabledByUser),
+            (BluetoothError::ConsentRequired, BtErrorKind::ConsentRequired),
+            (BluetoothError::TransportNotSupported, BtErrorKind::TransportNotSupported),
+        ] {
+            assert_eq!(bt_error_kind(Some(err)), kind, "{kind:?}");
+        }
+
+        // E_ACCESSDENIED 是权限问题；别的 HRESULT 不猜。
+        let denied = windows::core::Error::from(windows::core::HRESULT::from_win32(5));
+        assert_eq!(hresult_kind(&denied), BtErrorKind::AccessDenied);
+        let other = windows::core::Error::from(windows::core::HRESULT::from_win32(997));
+        assert_eq!(hresult_kind(&other), BtErrorKind::Unknown);
     }
 
     #[test]

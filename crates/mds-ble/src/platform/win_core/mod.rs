@@ -13,12 +13,15 @@
 //! - 事件按状态变更的顺序发出：同一个对端的 `PeerConnected` 一定早于它的
 //!   `FragmentReceived`，`PeerDisconnected` 一定晚于它之前收到的所有分片。
 
+pub(crate) mod adapter;
 pub(crate) mod backend;
 pub(crate) mod links;
 pub(crate) mod pool;
 pub(crate) mod roster;
 pub(crate) mod send;
 
+#[cfg(test)]
+mod adapter_tests;
 #[cfg(test)]
 mod backend_tests;
 #[cfg(test)]
@@ -28,6 +31,8 @@ mod open_tests;
 #[cfg(test)]
 mod write_tests;
 
+#[cfg(target_os = "windows")]
+pub(crate) use adapter::{adapter_state_for_radio, BtErrorKind, RadioKind};
 pub(crate) use links::{OpenFailure, OpenedLink};
 
 use std::time::Duration;
@@ -70,11 +75,15 @@ pub(crate) const SWIFT_SEND_STALL_TIMEOUT: Duration = Duration::from_secs(2);
 /// 留出的 0.5 秒给事件投递与引擎 `step()`。
 pub(crate) const SEND_TIMEOUT: Duration = Duration::from_millis(1500);
 
-// 编译期守住预算：谁把 SEND_TIMEOUT 调到 Swift 滞留超时以上，正式构建直接失败。
+// 编译期守住预算：谁把 SEND_TIMEOUT 调到 Swift 滞留超时以上，测试构建与 Windows 构建直接失败。
+// （这条断言要到 codegen / 测试构建才求值；只做类型检查的 cargo check 看不到它。）
 const _: () = assert!(
     SEND_TIMEOUT.as_millis() < SWIFT_SEND_STALL_TIMEOUT.as_millis(),
     "send timeout must stay below the Swift sendStallTimeout"
 );
+// 同一条预算再用类型卡一次：数组长度在类型检查阶段就会被求值，所以连跨目标的 cargo check 也拦得住。
+// 预算被打破时这里的报错是 E0308（`[(); 1]` 对不上 `[(); 0]`），看这一行就知道原因。
+const _: [(); 1] = [(); (SEND_TIMEOUT.as_millis() < SWIFT_SEND_STALL_TIMEOUT.as_millis()) as usize];
 
 /// 发送线程池的线程数上限。一条链路的在途写同一时刻只占一个线程，所以这个数也是
 /// 「同时有在途写的对端数」的上限；超出的对端在自己的门闩上排队，不会互相阻塞。
@@ -203,6 +212,35 @@ mod tests {
         let session_end = src[session_fn..].find("\n    }\n").unwrap() + session_fn;
         let keep_at = src.find(keep).unwrap();
         assert!(session_fn < keep_at && keep_at < session_end, "{keep} moved out of open_session");
+
+        // #552：射频监听只在一处登记（attach_radio_listener），不会重复挂；没有「读不到射频就当
+        // PoweredOn」的乐观回退；权限 / 策略 / 不支持各有各的错误类别；异常停止的收尾（重探、
+        // 重启）都在线程池上，WinRT 回调线程里不等。
+        let listener = ".StateChanged(&TypedEventHandler::new(";
+        assert_eq!(src.matches(listener).count(), 1, "exactly one radio StateChanged listener");
+        let attach_at = src.find("    fn attach_radio_listener(&self, radio: Radio) {").unwrap();
+        let attach_end = src[attach_at..].find("\n    }\n").unwrap() + attach_at;
+        let listener_at = src.find(listener).unwrap();
+        assert!(attach_at < listener_at && listener_at < attach_end, "the listener belongs to attach_radio_listener");
+        assert!(!src.contains("None if le_ok"), "never report PoweredOn when the radio state is unknown");
+        let stopped_at = src
+            .find("            let s_token = watcher\n                .Stopped(&TypedEventHandler::new(")
+            .unwrap();
+        let stopped_end = src[stopped_at..].find("            watcher.Start()").unwrap() + stopped_at;
+        let stopped_body = &src[stopped_at..stopped_end];
+        for blocking in ["wait_op!", "wait_future(", "wait_step!"] {
+            assert!(!stopped_body.contains(blocking), "the Stopped handler must not block on {blocking}");
+        }
+        for kind in [
+            "DisabledByPolicy",
+            "ConsentRequired",
+            "RadioNotAvailable",
+            "DisabledByUser",
+            "TransportNotSupported",
+            "from_win32(5)",
+        ] {
+            assert!(src.contains(kind), "missing {kind}");
+        }
 
         for remove_api in [
             "RemoveValueChanged",

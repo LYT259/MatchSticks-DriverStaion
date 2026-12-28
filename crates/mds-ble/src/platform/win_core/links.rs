@@ -117,7 +117,9 @@ pub(crate) enum DiscoverySettlement {
 pub(super) struct LinkTable<T: Transport> {
     /// 扫描代次，每开一次扫描加一；`scan_active` 为假时任何发现结果都不算数。
     scan_gen: u64,
-    scan_active: bool,
+    pub(super) scan_active: bool,
+    /// 最近一代扫描是被系统异常停掉的（而不是我们主动停的）：只有这时才允许自动重启。
+    pub(super) aborted: bool,
     peers: HashMap<u64, PeerEntry<T>>,
     peer_by_addr: HashMap<u64, u64>,
     next_link_gen: u64,
@@ -134,6 +136,7 @@ impl<T: Transport> Default for LinkTable<T> {
         Self {
             scan_gen: 0,
             scan_active: false,
+            aborted: false,
             peers: HashMap::new(),
             peer_by_addr: HashMap::new(),
             next_link_gen: 0,
@@ -343,6 +346,7 @@ impl<T: Transport> LinkTable<T> {
     pub(super) fn start_scan(&mut self, service: ServiceId) -> u64 {
         self.scan_gen = self.scan_gen.wrapping_add(1).max(1);
         self.scan_active = true;
+        self.aborted = false;
         self.discovering.clear();
         self.reported.clear();
         self.attempted.clear();
@@ -361,8 +365,15 @@ impl<T: Transport> LinkTable<T> {
         self.scan_gen
     }
 
+    /// 我们主动停的：之后不允许自动重启。
     pub(super) fn stop_scan(&mut self) {
         self.scan_active = false;
+        self.aborted = false;
+    }
+
+    /// 这一代扫描是否还在进行。
+    pub(super) fn scan_is_live(&self, scan_gen: u64) -> bool {
+        self.scan_active && self.scan_gen == scan_gen
     }
 
     /// 收到一条广告。`scan_gen` 是收到它的那个 watcher 的代次；不是当前代次就当没看见，
@@ -639,7 +650,7 @@ impl<T: Transport> BackendCore<T> {
             return None;
         }
         let mut st = self.lock();
-        if st.shut_down {
+        if st.shut_down || st.adapter_state != BleAdapterState::PoweredOn {
             return None;
         }
         Some(st.central.start_scan(service))
@@ -669,7 +680,8 @@ impl<T: Transport> BackendCore<T> {
         }
         let claim = {
             let mut st = self.lock();
-            if st.shut_down {
+            // 射频不可用时 watcher 的迟到回调一律不认领。
+            if st.shut_down || st.adapter_state != BleAdapterState::PoweredOn {
                 return;
             }
             // 同一把锁内拆开借用：地址簿与下一个 peer_id 是互不相干的两块状态。

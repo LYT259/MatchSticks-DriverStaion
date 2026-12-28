@@ -573,6 +573,11 @@ pub(crate) struct Rig {
 }
 
 pub(crate) fn rig(role: Role, timings: Timings) -> Rig {
+    rig_starting_at(role, timings, BleAdapterState::PoweredOn)
+}
+
+/// 后端一建出来就是 `state`（启动时没读到射频的用例从 PoweredOff 起步）。
+pub(crate) fn rig_starting_at(role: Role, timings: Timings, state: BleAdapterState) -> Rig {
     let (transport, fake) = FakeTransport::new();
     let (tx, rx) = mpsc::channel();
     let core = Arc::new(BackendCore::new(
@@ -580,9 +585,16 @@ pub(crate) fn rig(role: Role, timings: Timings) -> Rig {
         timings,
         Arc::new(transport),
         tx,
-        BleAdapterState::PoweredOn,
+        state,
     ));
     Rig { core, fake, rx }
+}
+
+/// 启动时没读到射频的 Central 后端。
+pub(crate) fn central_with_state(state: BleAdapterState, timings: Timings) -> Rig {
+    let rig = rig_starting_at(Role::Central, timings, state);
+    assert!(!rig.core.is_peripheral());
+    rig
 }
 
 /// 被扣住的写要跨好几个断言，所以多数用例给 5 秒超时；专测超时的用例单独给短值。
