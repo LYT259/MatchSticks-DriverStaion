@@ -10,7 +10,7 @@
 
 import Foundation
 import DSCore
-@testable import DSCoreFFI
+import DSCoreFFI
 
 private func decodeJSONObject(_ text: String) -> [String: Any]? {
     guard let data = text.data(using: .utf8),
