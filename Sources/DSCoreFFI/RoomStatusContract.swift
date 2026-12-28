@@ -403,23 +403,43 @@ public enum RoomLocalDeviceIdentity {
         let dir = url.deletingLastPathComponent()
         do {
             try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+            let payload = Data((created + "\n").utf8)
             let tmp = dir.appendingPathComponent(".room-device-id.\(UUID().uuidString).tmp")
-            try Data((created + "\n").utf8).write(to: tmp, options: .atomic)
+            try payload.write(to: tmp)
             do {
                 try fileManager.linkItem(at: tmp, to: url)
                 try? fileManager.removeItem(at: tmp)
                 return created
             } catch {
-                try? fileManager.removeItem(at: tmp)
-                // 并发写入或旧损坏文件：优先重读合法文件；仍损坏则覆盖一次普通文件。
+                // 并发写入优先重读合法文件；遇到符号链接立即中止且不跟随。
+                if let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+                   let fileType = attrs[.type] as? FileAttributeType,
+                   fileType == .typeSymbolicLink {
+                    try? fileManager.removeItem(at: tmp)
+                    return created
+                }
                 if let reread = try? String(contentsOf: url, encoding: .utf8),
                    let valid = RoomDeviceIDValidator.normalize(reread) {
+                    try? fileManager.removeItem(at: tmp)
                     return valid
                 }
+                // Windows 上 linkItem 可能不受支持导致目标文件尚未创建；优先 moveItem 发布，
+                // 若目标为损坏普通文件则直接覆盖写入。
+                if !fileManager.fileExists(atPath: url.path) {
+                    do {
+                        try fileManager.moveItem(at: tmp, to: url)
+                        return created
+                    } catch {
+                        try? fileManager.removeItem(at: tmp)
+                        try payload.write(to: url)
+                        return created
+                    }
+                }
+                try? fileManager.removeItem(at: tmp)
                 if let attrs = try? fileManager.attributesOfItem(atPath: url.path),
                    let fileType = attrs[.type] as? FileAttributeType,
                    fileType == .typeRegular {
-                    try Data((created + "\n").utf8).write(to: url, options: .atomic)
+                    try payload.write(to: url, options: .atomic)
                 }
                 return created
             }
