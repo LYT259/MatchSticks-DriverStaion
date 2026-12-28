@@ -27,9 +27,89 @@ export interface RoomMatchInterface {
   broadcast: string;
 }
 
+export type RoomProtocolVersion = "msrm-v1" | "msrm-v2" | "none";
+export type RoomEvidenceSource = "localDirect" | "freshHeartbeat" | "hostReport" | "staleReport" | "unavailable";
+export type RoomPresenceState = "online" | "offline" | "unknown";
+export type RoomViewLinkKind = "ethernet" | "wifi" | "bluetooth" | "lan";
+export type RoomViewLinkState = "available" | "connecting" | "down" | "protocolConflict";
+export type RoomViewRobotConnection = "connected" | "disconnected" | "unknown";
+export type RoomViewRobotLinkKind = "ethernet" | "wifi" | "unknown";
+export type RoomViewEmergencyState = "latched" | "notLatched" | "unknown";
+
+export interface RoomViewOS {
+  family: "macOS" | "windows" | "linux" | "unknown" | string;
+  version: string | null;
+  distribution: string | null;
+}
+
+export interface RoomViewDevice {
+  deviceID: string | null;
+  displayName: string;
+  os: RoomViewOS;
+}
+
+export interface RoomViewPresence {
+  state: RoomPresenceState;
+  evidence: RoomEvidenceSource;
+  updatedAtMs: string | null;
+  stale: boolean;
+}
+
+export interface RoomViewLink {
+  peerMemberID: number;
+  kind: RoomViewLinkKind;
+  state: RoomViewLinkState;
+  updatedAtMs: string | null;
+  stale: boolean;
+}
+
+export interface RoomViewRobot {
+  connection: RoomViewRobotConnection;
+  linkKind: RoomViewRobotLinkKind;
+  evidence: RoomEvidenceSource;
+  updatedAtMs: string | null;
+  stale: boolean;
+}
+
+export interface RoomViewEmergency {
+  state: RoomViewEmergencyState;
+  evidence: RoomEvidenceSource;
+  originMemberID: number | null;
+  incidentSequence: string | null;
+  updatedAtMs: string | null;
+  stale: boolean;
+  lastKnownState: "latched" | "notLatched" | null;
+}
+
+export interface RoomViewMember {
+  memberID: number;
+  device: RoomViewDevice;
+  isHost: boolean;
+  station: number | null;
+  ready: boolean;
+  presence: RoomViewPresence;
+  roomLinks: RoomViewLink[];
+  robot: RoomViewRobot;
+  emergency: RoomViewEmergency;
+}
+
+/** ADR-0031 P5 read-only room status contract (schemaVersion = 2). */
+export interface RoomStateView {
+  schemaVersion: number;
+  roomID: string | null;
+  roomCode: string | null;
+  protocol: RoomProtocolVersion;
+  localMemberID: number | null;
+  revision: string;
+  source: "v1Bridge" | "v2Authority" | "unavailable" | string;
+  updatedAtMs: string | null;
+  stale: boolean;
+  members: RoomViewMember[];
+}
+
 export interface RoomLocalMember {
   name: string;
-  station: number;
+  station: number | null;
   isHost: boolean;
   isReady: boolean;
   editGrants: RoomPhaseName[];
@@ -141,6 +221,8 @@ export interface RoomStatus {
   discovery?: RoomDiscovery;
   lastError?: RoomFailure;
   events: RoomEvent[];
+  /** ADR-0031 P5 versioned status view (additive; absent on legacy payloads). */
+  view?: RoomStateView;
 }
 
 export interface RoomReply {
@@ -320,7 +402,7 @@ export const roomApi = {
   leave: () => invokeRoom("room_leave"),
   kickMember: (memberId: number) => invokeRoom("room_kick_member", { memberId }),
   setReady: (ready: boolean) => invokeRoom("room_set_ready", { ready }),
-  assignStation: (memberId: number, station: number) => invokeRoom("room_assign_station", { memberId, station }),
+  assignStation: (memberId: number, station: number | null) => invokeRoom("room_assign_station", { memberId, station }),
   setEditGrant: (memberId: number, phase: RoomPhaseId, allowed: boolean) =>
     invokeRoom("room_set_edit_grant", { memberId, phase, allowed }),
   setDuration: (phase: RoomPhaseId, seconds: number) => invokeRoom("room_set_duration", { phase, seconds }),
@@ -368,12 +450,190 @@ export function isValidDuration(seconds: number): boolean {
   return Number.isInteger(seconds) && seconds >= 1 && seconds <= 999;
 }
 
-export function stationAlliance(station: number): "red" | "blue" {
+/** Strict canonical decimal UInt64 string check (0..18446744073709551615) without JS Number precision loss. */
+const MAX_UINT64_STR = "18446744073709551615";
+export function isValidUInt64Decimal(raw: unknown): raw is string {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_UINT64_STR.length) return false;
+  if (raw.length > 1 && raw.startsWith("0")) return false;
+  if (!/^[0-9]+$/.test(raw)) return false;
+  if (raw.length === MAX_UINT64_STR.length && raw > MAX_UINT64_STR) return false;
+  return true;
+}
+
+export function isValidUInt32Number(raw: unknown): raw is number {
+  return typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= 0xffffffff;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export function normalizeDeviceID(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return UUID_RE.test(trimmed) ? trimmed.toLowerCase() : null;
+}
+
+/** Strict compatibility parser for ADR-0031 P5 `RoomStateView`. Rejects malformed payloads without guessing. */
+export function parseRoomStateView(raw: unknown): RoomStateView | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.schemaVersion !== 2) return null;
+  const protocol: RoomProtocolVersion =
+    obj.protocol === "msrm-v1" || obj.protocol === "msrm-v2" || obj.protocol === "none"
+      ? obj.protocol
+      : "none";
+  if (!isValidUInt64Decimal(obj.revision)) return null;
+  const roomID = obj.roomID === null || obj.roomID === undefined
+    ? null
+    : isValidUInt64Decimal(obj.roomID)
+      ? obj.roomID
+      : null;
+  const roomCode = typeof obj.roomCode === "string" ? obj.roomCode : null;
+  const localMemberID = isValidUInt32Number(obj.localMemberID) && obj.localMemberID >= 1 ? obj.localMemberID : null;
+  const source = typeof obj.source === "string" ? obj.source : "unavailable";
+  const updatedAtMs = isValidUInt64Decimal(obj.updatedAtMs) ? obj.updatedAtMs : null;
+  const stale = obj.stale === true;
+  if (!Array.isArray(obj.members)) return null;
+
+  const members: RoomViewMember[] = [];
+  for (const item of obj.members) {
+    if (!item || typeof item !== "object") continue;
+    const m = item as Record<string, unknown>;
+    if (!isValidUInt32Number(m.memberID) || m.memberID < 1) continue;
+    const devRaw = (m.device && typeof m.device === "object" ? m.device : {}) as Record<string, unknown>;
+    const osRaw = (devRaw.os && typeof devRaw.os === "object" ? devRaw.os : {}) as Record<string, unknown>;
+    const os: RoomViewOS = {
+      family: typeof osRaw.family === "string" && osRaw.family.length > 0 ? osRaw.family : "unknown",
+      version: typeof osRaw.version === "string" && osRaw.version.length > 0 ? osRaw.version : null,
+      distribution: typeof osRaw.distribution === "string" && osRaw.distribution.length > 0 ? osRaw.distribution : null,
+    };
+    const device: RoomViewDevice = {
+      deviceID: normalizeDeviceID(devRaw.deviceID),
+      displayName: typeof devRaw.displayName === "string" ? devRaw.displayName : `#${m.memberID}`,
+      os,
+    };
+    const station =
+      typeof m.station === "number" && Number.isInteger(m.station) && m.station >= 0 && m.station <= 5
+        ? m.station
+        : null;
+
+    const presRaw = (m.presence && typeof m.presence === "object" ? m.presence : {}) as Record<string, unknown>;
+    const presenceState: RoomPresenceState =
+      presRaw.state === "online" || presRaw.state === "offline" || presRaw.state === "unknown"
+        ? presRaw.state
+        : "unknown";
+    const presenceEvidence: RoomEvidenceSource = parseEvidence(presRaw.evidence);
+    const presenceStale = presRaw.stale === true || presenceEvidence === "staleReport";
+    const presence: RoomViewPresence = {
+      state: presenceStale && presenceEvidence !== "localDirect" ? "unknown" : presenceState,
+      evidence: presenceEvidence,
+      updatedAtMs: isValidUInt64Decimal(presRaw.updatedAtMs) ? presRaw.updatedAtMs : null,
+      stale: presenceStale,
+    };
+
+    const rawLinks = Array.isArray(m.roomLinks) ? m.roomLinks : [];
+    const roomLinks: RoomViewLink[] = [];
+    for (const l of rawLinks) {
+      if (!l || typeof l !== "object") continue;
+      const lr = l as Record<string, unknown>;
+      if (!isValidUInt32Number(lr.peerMemberID) || lr.peerMemberID < 1 || lr.peerMemberID === m.memberID) continue;
+      if (lr.kind !== "ethernet" && lr.kind !== "wifi" && lr.kind !== "bluetooth" && lr.kind !== "lan") continue;
+      if (lr.state !== "available" && lr.state !== "connecting" && lr.state !== "down" && lr.state !== "protocolConflict") continue;
+      roomLinks.push({
+        peerMemberID: lr.peerMemberID,
+        kind: lr.kind,
+        state: lr.state,
+        updatedAtMs: isValidUInt64Decimal(lr.updatedAtMs) ? lr.updatedAtMs : null,
+        stale: lr.stale === true,
+      });
+    }
+
+    const robRaw = (m.robot && typeof m.robot === "object" ? m.robot : {}) as Record<string, unknown>;
+    const robotEvidence = parseEvidence(robRaw.evidence);
+    const robotStale = robRaw.stale === true || robotEvidence === "staleReport";
+    const robotConn: RoomViewRobotConnection =
+      robRaw.connection === "connected" || robRaw.connection === "disconnected" || robRaw.connection === "unknown"
+        ? robRaw.connection
+        : "unknown";
+    const robotLinkKind: RoomViewRobotLinkKind =
+      robRaw.linkKind === "ethernet" || robRaw.linkKind === "wifi" || robRaw.linkKind === "unknown"
+        ? robRaw.linkKind
+        : "unknown";
+    const robot: RoomViewRobot = {
+      connection: robotStale && robotEvidence !== "localDirect" ? "unknown" : robotConn,
+      linkKind: robotStale && robotEvidence !== "localDirect" ? "unknown" : robotLinkKind,
+      evidence: robotEvidence,
+      updatedAtMs: isValidUInt64Decimal(robRaw.updatedAtMs) ? robRaw.updatedAtMs : null,
+      stale: robotStale,
+    };
+
+    const emRaw = (m.emergency && typeof m.emergency === "object" ? m.emergency : {}) as Record<string, unknown>;
+    const emEvidence = parseEvidence(emRaw.evidence);
+    const emStale = emRaw.stale === true || emEvidence === "staleReport";
+    const emState: RoomViewEmergencyState =
+      emRaw.state === "latched" || emRaw.state === "notLatched" || emRaw.state === "unknown"
+        ? emRaw.state
+        : "unknown";
+    const lastKnownState: "latched" | "notLatched" | null =
+      emRaw.lastKnownState === "latched" || emRaw.lastKnownState === "notLatched"
+        ? emRaw.lastKnownState
+        : null;
+    const emergency: RoomViewEmergency = {
+      state: emStale && emEvidence !== "localDirect" ? "unknown" : emState,
+      evidence: emEvidence,
+      originMemberID: isValidUInt32Number(emRaw.originMemberID) && emRaw.originMemberID >= 1 ? emRaw.originMemberID : null,
+      incidentSequence: isValidUInt64Decimal(emRaw.incidentSequence) ? emRaw.incidentSequence : null,
+      updatedAtMs: isValidUInt64Decimal(emRaw.updatedAtMs) ? emRaw.updatedAtMs : null,
+      stale: emStale,
+      lastKnownState,
+    };
+
+    members.push({
+      memberID: m.memberID,
+      device,
+      isHost: m.isHost === true,
+      station,
+      ready: m.ready === true,
+      presence,
+      roomLinks,
+      robot,
+      emergency,
+    });
+  }
+
+  return {
+    schemaVersion: 2,
+    roomID,
+    roomCode,
+    protocol,
+    localMemberID,
+    revision: obj.revision,
+    source,
+    updatedAtMs,
+    stale,
+    members,
+  };
+}
+
+function parseEvidence(raw: unknown): RoomEvidenceSource {
+  if (
+    raw === "localDirect" ||
+    raw === "freshHeartbeat" ||
+    raw === "hostReport" ||
+    raw === "staleReport" ||
+    raw === "unavailable"
+  ) {
+    return raw;
+  }
+  return "unavailable";
+}
+
+export function stationAlliance(station: number | null): "red" | "blue" | "unassigned" {
+  if (station === null) return "unassigned";
   return station >= 3 ? "blue" : "red";
 }
 
-export function stationLabel(station: number): string {
+export function stationLabel(station: number | null): string {
   switch (station) {
+    case null: return t("未分配");
     case 0: return t("红 1");
     case 1: return t("红 2");
     case 2: return t("红 3");

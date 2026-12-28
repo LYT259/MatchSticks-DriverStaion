@@ -11,6 +11,7 @@ export type ReferenceState = "disconnected" | "connected" | "enabled" | "estop" 
 export type ReferenceRoomState =
   | "entry"
   | "lobby"
+  | "v2Lobby"
   | "armed"
   | "running"
   | "aborted"
@@ -22,7 +23,8 @@ export type ReferenceRoomState =
   | "previewPartial"
   | "previewFull"
   | "previewFaults"
-  | "previewMember";
+  | "previewMember"
+  | "previewEmergency";
 export type ReferenceAIState =
   | "off"
   | "readOnly"
@@ -90,6 +92,7 @@ export function referenceRoomPreviewScenario(roomState: ReferenceRoomState | nul
     case "previewFull": return "sixFullyAssigned";
     case "previewFaults": return "linkDropAndRobotFaults";
     case "previewMember": return "memberPerspective";
+    case "previewEmergency": return "v2EmergencyAndStale";
     default: return null;
   }
 }
@@ -128,6 +131,82 @@ export function referenceRoomStatus(roomState: ReferenceRoomState | null, base: 
   switch (roomState) {
     case "lobby":
       return { ...base, canEnable: false, enableRefusal: "roomReady", canStartPractice: false, practiceRefusal: "roomReady", room: baseRoom };
+    case "v2Lobby":
+      return {
+        ...base,
+        room: {
+          ...baseRoom,
+          local: { ...baseRoom.local!, isReady: false },
+          ready: { consent: false, canReady: true },
+          view: {
+            schemaVersion: 2,
+            protocol: "msrm-v2",
+            roomID: "90071992547409931",
+            roomCode: "004218",
+            revision: "42",
+            localMemberID: 1,
+            source: "v2Authority",
+            updatedAtMs: "1797240005000",
+            stale: false,
+            members: [
+              {
+                memberID: 1,
+                isHost: true,
+                device: {
+                  deviceID: "11111111-2222-4333-8444-555555555551",
+                  displayName: "Team 1234",
+                  os: { family: "macOS", version: "26.2", distribution: null },
+                },
+                station: null,
+                ready: false,
+                presence: { state: "online", evidence: "localDirect", updatedAtMs: "1797240005000", stale: false },
+                roomLinks: [
+                  { peerMemberID: 2, kind: "ethernet", state: "available", updatedAtMs: "1797240005000", stale: false },
+                  { peerMemberID: 2, kind: "wifi", state: "available", updatedAtMs: "1797240005000", stale: false },
+                  { peerMemberID: 3, kind: "wifi", state: "connecting", updatedAtMs: "1797240005000", stale: false },
+                ],
+                robot: { connection: "connected", linkKind: "ethernet", evidence: "localDirect", updatedAtMs: "1797240005000", stale: false },
+                emergency: { state: "notLatched", originMemberID: null, incidentSequence: null, evidence: "localDirect", updatedAtMs: "1797240005000", stale: false, lastKnownState: "notLatched" },
+              },
+              {
+                memberID: 2,
+                isHost: false,
+                device: {
+                  deviceID: "11111111-2222-4333-8444-555555555552",
+                  displayName: "Team 254",
+                  os: { family: "windows", version: "10.0.22631", distribution: null },
+                },
+                station: 3,
+                ready: true,
+                presence: { state: "online", evidence: "hostReport", updatedAtMs: "1797240005000", stale: false },
+                roomLinks: [
+                  { peerMemberID: 1, kind: "ethernet", state: "available", updatedAtMs: "1797240005000", stale: false },
+                  { peerMemberID: 1, kind: "wifi", state: "available", updatedAtMs: "1797240005000", stale: false },
+                ],
+                robot: { connection: "connected", linkKind: "wifi", evidence: "hostReport", updatedAtMs: "1797240005000", stale: false },
+                emergency: { state: "latched", originMemberID: 2, incidentSequence: "90071992547409955", evidence: "hostReport", updatedAtMs: "1797240005000", stale: false, lastKnownState: "latched" },
+              },
+              {
+                memberID: 3,
+                isHost: false,
+                device: {
+                  deviceID: "11111111-2222-4333-8444-555555555553",
+                  displayName: "Team 1678",
+                  os: { family: "linux", version: "24.04", distribution: "ubuntu" },
+                },
+                station: 1,
+                ready: false,
+                presence: { state: "offline", evidence: "hostReport", updatedAtMs: "1797240001000", stale: true },
+                roomLinks: [
+                  { peerMemberID: 1, kind: "wifi", state: "down", updatedAtMs: "1797240001000", stale: true },
+                ],
+                robot: { connection: "unknown", linkKind: "unknown", evidence: "staleReport", updatedAtMs: "1797240001000", stale: true },
+                emergency: { state: "unknown", originMemberID: null, incidentSequence: null, evidence: "staleReport", updatedAtMs: "1797240001000", stale: true, lastKnownState: "latched" },
+              },
+            ],
+          },
+        },
+      };
     case "armed":
       return {
         ...base,
@@ -227,6 +306,7 @@ export function referenceRoomState(): ReferenceRoomState | null {
   if (
     raw === "entry" ||
     raw === "lobby" ||
+    raw === "v2Lobby" ||
     raw === "armed" ||
     raw === "running" ||
     raw === "aborted" ||
@@ -238,7 +318,8 @@ export function referenceRoomState(): ReferenceRoomState | null {
     raw === "previewPartial" ||
     raw === "previewFull" ||
     raw === "previewFaults" ||
-    raw === "previewMember"
+    raw === "previewMember" ||
+    raw === "previewEmergency"
   ) {
     return raw;
   }

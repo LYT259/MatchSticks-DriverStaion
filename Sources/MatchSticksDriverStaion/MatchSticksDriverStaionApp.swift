@@ -161,6 +161,25 @@ struct RootView: View {
         .onAppear {
             bindWindowFlow()
             presentPermissionsRequest()
+            room.onSafetyDisable = { [model] in
+                model.setEnabled(false)
+            }
+            room.syncLocalObservation(from: model)
+        }
+        .onDisappear {
+            room.shutdown()
+        }
+        .onChange(of: model.commState) { _, _ in
+            room.syncLocalObservation(from: model)
+        }
+        .onChange(of: model.teamNumber) { _, _ in
+            room.syncLocalObservation(from: model)
+        }
+        .onChange(of: model.estopEngaged) { _, _ in
+            room.syncLocalObservation(from: model)
+        }
+        .onChange(of: model.canEnable) { _, _ in
+            room.syncLocalObservation(from: model)
         }
         .onChange(of: windowFlow.permissionsRequestPending) { _, _ in
             presentPermissionsRequest()

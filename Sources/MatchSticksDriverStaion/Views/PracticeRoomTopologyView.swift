@@ -151,6 +151,17 @@ struct RoomPlatformGlyphView: View {
                     ctx.fill(Path(roundedRect: rect, cornerRadius: 0.8), with: .foreground)
                 }
 
+            case .windowsOther:
+                let tiles = [
+                    CGRect(x: 2.3, y: 2.3, width: 4.8, height: 4.8),
+                    CGRect(x: 8.9, y: 2.3, width: 4.8, height: 4.8),
+                    CGRect(x: 2.3, y: 8.9, width: 4.8, height: 4.8),
+                    CGRect(x: 8.9, y: 8.9, width: 4.8, height: 4.8),
+                ]
+                for rect in tiles {
+                    ctx.stroke(Path(roundedRect: rect, cornerRadius: 0.7), with: .foreground, style: StrokeStyle(lineWidth: 1.25))
+                }
+
             case .ubuntu:
                 let ring = Path(ellipseIn: CGRect(x: 3.7, y: 3.7, width: 8.6, height: 8.6))
                 ctx.stroke(ring, with: .foreground, style: StrokeStyle(lineWidth: 1.45, dash: [5.8, 3.2]))
@@ -354,6 +365,10 @@ struct PracticeRoomTopologyView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if shouldShowSafetyStrip {
+                safetyStatusStrip
+            }
+
             hintBanner
 
             // Full-width zero-feedback container probe + visual canvas overlay
@@ -387,6 +402,93 @@ struct PracticeRoomTopologyView: View {
             if let selectedMemberID, !ids.contains(selectedMemberID) {
                 self.selectedMemberID = nil
             }
+        }
+    }
+
+    // MARK: - E-Stop & Freshness Strip (ADR-0031 4-Way Distinction, Never Claims Unconfirmed All-Stopped)
+
+    private var localLatchedMembers: [RoomTopologyMember] {
+        snapshot.members.filter { $0.emergencyDisplayKind == .localLatched }
+    }
+
+    private var remoteLatchedMembers: [RoomTopologyMember] {
+        snapshot.members.filter { $0.emergencyDisplayKind == .remoteLatched }
+    }
+
+    private var staleExpiredMembers: [RoomTopologyMember] {
+        snapshot.members.filter { $0.emergencyDisplayKind == .staleExpired }
+    }
+
+    private var unknownEmergencyMembers: [RoomTopologyMember] {
+        snapshot.members.filter { $0.emergencyDisplayKind == .unknown }
+    }
+
+    private var shouldShowSafetyStrip: Bool {
+        snapshot.isStale
+            || !localLatchedMembers.isEmpty
+            || !remoteLatchedMembers.isEmpty
+            || !staleExpiredMembers.isEmpty
+    }
+
+    private var safetyStatusStrip: some View {
+        let hasLatched = !localLatchedMembers.isEmpty || !remoteLatchedMembers.isEmpty
+        let accentColor = hasLatched ? DSTheme.danger : DSTheme.warning
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(tr("急停锁存与状态新鲜度提示"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(DSTheme.textPrimary)
+                Spacer(minLength: 4)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    safetyStripBadges
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    safetyStripBadges
+                }
+            }
+            Text(snapshot.isStale
+                ? tr("房主状态已过期，远端在线/机器人/急停状态均已降级为未知。")
+                : tr("仅反映各节点直接观测或最新有效报告，不代表未回报节点已停止。"))
+                .font(.system(size: 11))
+                .foregroundStyle(DSTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(accentColor.opacity(0.42)))
+    }
+
+    @ViewBuilder
+    private var safetyStripBadges: some View {
+        if !localLatchedMembers.isEmpty {
+            DSBadge(
+                text: tr("本机已锁存：%@", localLatchedMembers.map(\.name).joined(separator: ", ")),
+                color: DSTheme.danger,
+                symbol: "exclamationmark.octagon.fill"
+            )
+        }
+        if !remoteLatchedMembers.isEmpty {
+            DSBadge(
+                text: tr("已收到远端锁存报告：%@", remoteLatchedMembers.map(\.name).joined(separator: ", ")),
+                color: DSTheme.danger,
+                symbol: "exclamationmark.triangle.fill"
+            )
+        }
+        if !staleExpiredMembers.isEmpty {
+            DSBadge(
+                text: tr("最后已知状态已过期：%@", staleExpiredMembers.map(\.name).joined(separator: ", ")),
+                color: DSTheme.warning
+            )
+        }
+        if !unknownEmergencyMembers.isEmpty {
+            DSBadge(
+                text: tr("对端状态未知：%@", unknownEmergencyMembers.map(\.name).joined(separator: ", ")),
+                color: DSTheme.textSecondary
+            )
         }
     }
 
@@ -723,12 +825,16 @@ struct PracticeRoomTopologyView: View {
     private func computerCardView(_ c: RoomTopologyComputerPlacement) -> some View {
         let member = c.member
         let isSelected = selectedMemberID == member.id
+        let emergencyKind = member.emergencyDisplayKind
+        let isLatched = emergencyKind == .localLatched || emergencyKind == .remoteLatched
         let borderColor: Color = isSelected
             ? DSTheme.accent
-            : member.isLocal
-                ? DSTheme.accent.opacity(0.68)
-                : (!member.roomConnected ? DSTheme.warning.opacity(0.6) : DSTheme.line)
-        let borderWidth: CGFloat = isSelected ? 2 : (member.isLocal ? 1.5 : 1)
+            : isLatched
+                ? DSTheme.danger.opacity(0.75)
+                : member.isLocal
+                    ? DSTheme.accent.opacity(0.68)
+                    : (member.presenceState == .offline ? DSTheme.warning.opacity(0.6) : DSTheme.line)
+        let borderWidth: CGFloat = isSelected ? 2 : ((member.isLocal || isLatched) ? 1.5 : 1)
 
         return Button {
             selectedMemberID = isSelected ? nil : member.id
@@ -753,15 +859,44 @@ struct PracticeRoomTopologyView: View {
                         .foregroundStyle(member.isReady ? DSTheme.success : DSTheme.textSecondary.opacity(0.65))
                 }
                 HStack(spacing: 3) {
-                    Circle()
-                        .fill(member.roomConnected ? DSTheme.success : DSTheme.warning)
-                        .frame(width: 5.5, height: 5.5)
+                    if member.presenceState == .online {
+                        Circle()
+                            .fill(DSTheme.success)
+                            .frame(width: 5.5, height: 5.5)
+                    } else if member.presenceState == .offline {
+                        Circle()
+                            .fill(DSTheme.warning)
+                            .frame(width: 5.5, height: 5.5)
+                    } else {
+                        Circle()
+                            .strokeBorder(DSTheme.textSecondary.opacity(0.75), lineWidth: 1.2)
+                            .frame(width: 5.5, height: 5.5)
+                    }
                     Text(member.platform.shortLabel)
                         .font(.system(size: 9))
                         .foregroundStyle(DSTheme.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 0)
+                    if isLatched {
+                        Text(tr("急停"))
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(DSTheme.danger)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 2.5)
+                            .padding(.vertical, 1)
+                            .background(DSTheme.danger.opacity(0.15), in: RoundedRectangle(cornerRadius: 3))
+                    } else if emergencyKind == .staleExpired || member.presenceStale {
+                        Text(tr("过期"))
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(DSTheme.warning)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 2.5)
+                            .padding(.vertical, 1)
+                            .background(DSTheme.warning.opacity(0.15), in: RoundedRectangle(cornerRadius: 3))
+                    }
                     if member.isLocal {
                         Text(compactLocalBadgeText)
                             .font(.system(size: 8, weight: .semibold))
@@ -791,13 +926,13 @@ struct PracticeRoomTopologyView: View {
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(borderColor, lineWidth: borderWidth))
             .shadow(color: Color.black.opacity(isSelected ? 0.14 : 0.06), radius: isSelected ? 6 : 2, y: 1)
-            .opacity(member.roomConnected ? 1 : 0.75)
+            .opacity(member.presenceState == .online ? 1 : 0.76)
         }
         .buttonStyle(.plain)
         .position(c.center)
-        .accessibilityLabel("\(member.name), \(member.platform.fullLabel)")
+        .accessibilityLabel("\(member.name), \(member.osDetailLabel)")
         .accessibilityValue(
-            "\(member.station.map(stationShortLabel) ?? tr("未分配")), \(member.isReady ? tr("已准备") : tr("未准备")), \(member.roomConnected ? tr("房间在线") : tr("房间离线"))"
+            "\(member.station.map(stationShortLabel) ?? tr("未分配")), \(member.isReady ? tr("已准备") : tr("未准备")), \(member.presenceState.localizedLabel), \(emergencyKind.localizedLabel(lastKnown: member.emergencyLastKnownState))"
         )
     }
 
@@ -810,13 +945,16 @@ struct PracticeRoomTopologyView: View {
             guard let peer = snapshot.members.first(where: { $0.id == peerID }) else { return nil }
             return (link, peer)
         }
+        let presenceColor: Color = member.presenceState == .online
+            ? DSTheme.success
+            : (member.presenceState == .offline ? DSTheme.warning : DSTheme.textSecondary)
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 RoomPlatformGlyphView(platform: member.platform, size: 15)
                 Text(member.name)
                     .font(.system(size: 13, weight: .semibold))
-                DSBadge(text: member.platform.fullLabel, color: DSTheme.textSecondary, symbol: "desktopcomputer")
+                DSBadge(text: member.osDetailLabel, color: DSTheme.textSecondary, symbol: "desktopcomputer")
                 if member.isHost {
                     DSBadge(text: tr("房主"), color: DSTheme.accent, symbol: "crown.fill")
                 }
@@ -826,10 +964,10 @@ struct PracticeRoomTopologyView: View {
                 if member.isSimulated {
                     DSBadge(text: tr("模拟"), color: DSTheme.warning, symbol: "sparkles")
                 }
-                DSBadge(
-                    text: member.roomConnected ? tr("房间在线") : tr("房间离线"),
-                    color: member.roomConnected ? DSTheme.success : DSTheme.warning
-                )
+                DSBadge(text: member.presenceState.localizedLabel, color: presenceColor)
+                if member.presenceStale || snapshot.isStale {
+                    DSBadge(text: tr("数据已过期"), color: DSTheme.warning)
+                }
                 DSBadge(
                     text: member.isReady ? tr("已准备") : tr("未准备"),
                     color: member.isReady ? DSTheme.success : DSTheme.textSecondary,
@@ -840,15 +978,23 @@ struct PracticeRoomTopologyView: View {
             Divider()
 
             if measuredWidth >= 680 {
-                HStack(alignment: .top, spacing: 16) {
-                    robotInspectorColumn(member).frame(maxWidth: .infinity, alignment: .leading)
-                    peerLinksInspectorColumn(memberLinks).frame(maxWidth: .infinity, alignment: .leading)
-                    if canInteractAssign {
-                        stationInspectorColumn(member).frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top, spacing: 16) {
+                        identityInspectorColumn(member).frame(maxWidth: .infinity, alignment: .leading)
+                        emergencyInspectorColumn(member).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    HStack(alignment: .top, spacing: 16) {
+                        robotInspectorColumn(member).frame(maxWidth: .infinity, alignment: .leading)
+                        peerLinksInspectorColumn(memberLinks).frame(maxWidth: .infinity, alignment: .leading)
+                        if canInteractAssign {
+                            stationInspectorColumn(member).frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
                 }
             } else {
                 VStack(alignment: .leading, spacing: 10) {
+                    identityInspectorColumn(member)
+                    emergencyInspectorColumn(member)
                     robotInspectorColumn(member)
                     peerLinksInspectorColumn(memberLinks)
                     if canInteractAssign {
@@ -862,6 +1008,48 @@ struct PracticeRoomTopologyView: View {
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DSTheme.line))
     }
 
+    private func identityInspectorColumn(_ member: RoomTopologyMember) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(tr("设备身份与数据来源"))
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(DSTheme.textSecondary)
+            HStack(spacing: 6) {
+                DSBadge(text: shortDeviceID(member.deviceID), color: DSTheme.textSecondary)
+                    .help(member.deviceID ?? tr("设备 ID 未知"))
+                DSBadge(text: snapshot.dataSource.localizedLabel, color: DSTheme.textSecondary)
+                DSBadge(text: member.presenceEvidence.localizedLabel, color: DSTheme.textSecondary)
+            }
+        }
+    }
+
+    private func emergencyInspectorColumn(_ member: RoomTopologyMember) -> some View {
+        let kind = member.emergencyDisplayKind
+        let tone: Color = (kind == .localLatched || kind == .remoteLatched)
+            ? DSTheme.danger
+            : (kind == .staleExpired ? DSTheme.warning : DSTheme.textSecondary)
+        return VStack(alignment: .leading, spacing: 5) {
+            Text(tr("急停状态"))
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(DSTheme.textSecondary)
+            HStack(spacing: 6) {
+                DSBadge(text: kind.localizedLabel(lastKnown: member.emergencyLastKnownState), color: tone)
+                DSBadge(text: member.emergencyEvidence.localizedLabel, color: DSTheme.textSecondary)
+                if let seq = member.emergencyIncidentSequence {
+                    DSBadge(text: tr("事件 #%@", seq), color: DSTheme.textSecondary)
+                }
+                if let origin = member.emergencyOriginMemberID {
+                    DSBadge(text: tr("触发成员 #%d", Int(origin)), color: DSTheme.textSecondary)
+                }
+            }
+        }
+    }
+
+    private func shortDeviceID(_ id: String?) -> String {
+        guard let id, !id.isEmpty else { return tr("设备 ID 未知") }
+        guard id.count > 13 else { return id }
+        return "\(id.prefix(8))…\(id.suffix(4))"
+    }
+
     private func robotInspectorColumn(_ member: RoomTopologyMember) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(tr("机器人连接"))
@@ -870,6 +1058,7 @@ struct PracticeRoomTopologyView: View {
             HStack(spacing: 6) {
                 DSBadge(text: member.robotState.localizedLabel, color: robotStateColor(member.robotState))
                 DSBadge(text: member.robotMedium.localizedLabel, color: DSTheme.textSecondary, symbol: "cable.connector.horizontal")
+                DSBadge(text: member.robotEvidence.localizedLabel, color: DSTheme.textSecondary)
             }
             if snapshot.isSimulatedPreview, let onCycleSimulatedRobot {
                 Button(tr("切换机器人模拟状态")) {

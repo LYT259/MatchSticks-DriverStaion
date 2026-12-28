@@ -198,6 +198,9 @@ registerTranslations({
   "查看未分配虚线圆圈、多系统图标、机器人外侧链路与三路通信的隔离演示；不影响真实联机、机器人连接或急停。":
     "Explore the dashed unassigned circle, OS badges, outer robot links, and 3-way transports with isolated mock data. Does not affect live rooms, robot connections, or E-Stop.",
   "打开模拟预览": "Open Mock Preview",
+  "MSRM v2 房间": "MSRM v2 Room",
+  "MSRM v1 房间": "MSRM v1 Room",
+  "快照已过期": "Snapshot Stale",
 });
 
 const NAME_STORAGE_KEY = "matchsticks.driverStaion.roomDisplayName";
@@ -1200,6 +1203,16 @@ export function PracticeRoomPage({ status, derived, onNavigate, initialPreviewSc
             <Symbol name={room.stage === "hostLost" || room.stage === "rejoining" ? "wifi.exclamationmark" : "network"} size={11} weight="medium" />
             {linkStatusText(room)}
           </span>
+          {liveTopology ? (
+            <span className="badge secondary mono" data-testid="room-protocol-badge">
+              {liveTopology.protocolVersion === "msrm-v2" ? t("MSRM v2 房间") : t("MSRM v1 房间")}
+            </span>
+          ) : null}
+          {liveTopology?.isStale ? (
+            <span className="badge tone-warning" data-testid="room-stale-badge">
+              {t("快照已过期")}
+            </span>
+          ) : null}
           <span className="badge secondary mono" data-testid="room-binding-badge">
             {bindingLabel(room.binding)} · :{room.port ?? 19795}
           </span>
@@ -1289,10 +1302,20 @@ export function PracticeRoomPage({ status, derived, onNavigate, initialPreviewSc
               <div className="room-local-summary">
                 <span className="room-local-name">{room.local.name}</span>
                 <span className="badge tone-accent">{t("本机")}</span>
-                <span className={`badge alliance-${stationAlliance(room.local.station)}`} data-testid="room-local-station">
-                  <Symbol name="flag.fill" size={11} weight="medium" />
-                  {stationLabel(room.local.station)}
-                </span>
+                {(() => {
+                  const localNode = liveTopology?.members.find((m) => m.isLocal);
+                  const localStation = localNode ? localNode.station : room.local.station;
+                  const alliance = stationAlliance(localStation);
+                  return (
+                    <span
+                      className={`badge ${alliance ? `alliance-${alliance}` : "secondary"}`}
+                      data-testid="room-local-station"
+                    >
+                      <Symbol name="flag.fill" size={11} weight="medium" />
+                      {stationLabel(localStation)}
+                    </span>
+                  );
+                })()}
                 <span
                   className={`badge ${localConfirmedReady ? "tone-success" : "secondary"}`}
                   data-testid="room-local-ready-badge"
@@ -1399,7 +1422,7 @@ export function PracticeRoomPage({ status, derived, onNavigate, initialPreviewSc
               model={liveTopology}
               busy={normalBusy}
               onAssignStation={(memberId, station) => {
-                if (station === null) return;
+                if (station === null && !liveTopology.canUnassignStations) return;
                 runNormalAction(() => roomApi.assignStation(memberId, station));
               }}
               onRequestKick={(member) => setConfirm({ kind: "kick", member })}
@@ -1415,7 +1438,10 @@ export function PracticeRoomPage({ status, derived, onNavigate, initialPreviewSc
             {snapshot.members.map((member) => {
               const local = isLocalMember(member, room);
               const memberReady = local ? localConfirmedReady : member.isReady;
-              const alliance = stationAlliance(member.station);
+              const topoNode = liveTopology?.members.find((m) => m.id === member.id);
+              const effectiveStation = topoNode ? topoNode.station : member.station;
+              const alliance = stationAlliance(effectiveStation);
+              const allowUnassign = Boolean(liveTopology?.canUnassignStations);
               return (
                 <div key={member.id} className="room-member-row" data-testid={`room-member-${member.id}`}>
                   <div className="room-member-identity">
@@ -1438,19 +1464,37 @@ export function PracticeRoomPage({ status, derived, onNavigate, initialPreviewSc
                   <div className="room-member-controls">
                     {isHost ? (
                       <div className="room-station-picker">
-                        <span className={`station-dot ${alliance}`} aria-hidden="true" />
+                        {alliance ? <span className={`station-dot ${alliance}`} aria-hidden="true" /> : null}
                         <select
                           className="room-select"
                           aria-label={format("%@ 联盟站位", member.name)}
                           data-testid={`station-select-${member.id}`}
-                          value={member.station}
+                          value={effectiveStation === null ? "unassigned" : String(effectiveStation)}
                           disabled={normalBusy || !inActiveRoomStage}
-                          onChange={(e) => runNormalAction(() => roomApi.assignStation(member.id, Number(e.target.value)))}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === "unassigned") {
+                              if (!allowUnassign) return;
+                              runNormalAction(() => roomApi.assignStation(member.id, null));
+                            } else {
+                              runNormalAction(() => roomApi.assignStation(member.id, Number(val)));
+                            }
+                          }}
                         >
+                          {allowUnassign || effectiveStation === null ? (
+                            <option value="unassigned" disabled={!allowUnassign}>
+                              {t("未分配")}
+                            </option>
+                          ) : null}
                           {ROOM_STATIONS.map((station) => {
-                            const owner = snapshot.members.find((other) => other.id !== member.id && other.station === station);
+                            const owner = snapshot.members.find((other) => {
+                              if (other.id === member.id) return false;
+                              const otherNode = liveTopology?.members.find((m) => m.id === other.id);
+                              const otherStation = otherNode ? otherNode.station : other.station;
+                              return otherStation === station;
+                            });
                             return (
-                              <option key={station} value={station} disabled={Boolean(owner)}>
+                              <option key={station} value={String(station)} disabled={Boolean(owner)}>
                                 {owner
                                   ? format("%@ · 已由 %@ 使用", stationLabel(station), owner.name)
                                   : stationLabel(station)}
@@ -1460,9 +1504,9 @@ export function PracticeRoomPage({ status, derived, onNavigate, initialPreviewSc
                         </select>
                       </div>
                     ) : (
-                      <span className={`badge alliance-${alliance}`} data-testid={`member-station-${member.id}`}>
-                        <span className={`station-dot ${alliance}`} aria-hidden="true" />
-                        {stationLabel(member.station)}
+                      <span className={`badge ${alliance ? `alliance-${alliance}` : "secondary"}`} data-testid={`member-station-${member.id}`}>
+                        {alliance ? <span className={`station-dot ${alliance}`} aria-hidden="true" /> : null}
+                        {stationLabel(effectiveStation)}
                       </span>
                     )}
 
