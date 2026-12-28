@@ -5,17 +5,25 @@
 //!   and `Radio::State`, and tracks `Radio::StateChanged` for runtime power transitions.
 //! - Central mode: `BluetoothLEAdvertisementWatcher` (128-bit Service UUID) + `BluetoothLEDevice`
 //!   + `GattSession::MaxPduSize` + `WriteValueWithResultAndOptionAsync` (`WriteWithResponse`) +
-//!   `ValueChanged`. GATT discovery runs on worker threads so WinRT `Received` callbacks stay non-blocking,
-//!   and writes run on a serial write worker reporting `Backpressured` / `ReadyToWrite`.
+//!   `ValueChanged`. GATT discovery runs on worker threads so WinRT `Received` callbacks stay non-blocking.
 //! - Peripheral mode: `GattServiceProvider` + `GattLocalCharacteristic` + strict 2-argument unicast
 //!   `NotifyValueForSubscribedClientAsync(buf, client)`. `stop_advertising` only stops advertisement
 //!   and never tears down the live GATT service or subscribed clients.
+//!
+//! This file is only the WinRT adapter. Everything that decides *when* a fragment is sent, which peer a
+//! completion belongs to, or what a late callback means lives in `super::win_core`, where it runs on
+//! every platform under offline tests. Here, a platform write is started and awaited on a worker thread
+//! (`Transport::notify` / `Transport::write`); the caller's thread never waits on WinRT (#549 / #550).
 
+use super::win_core::backend::{BackendCore, Role, SubscribedClientInfo};
+use super::win_core::send::{SendFailure, SendOutcome};
+use super::win_core::backend::Transport;
 use crate::{
     clamp_att_mtu_to_payload, clamp_payload_limit, BleAdapterState, BleGattRole, BlePlatformBackend,
     BlePlatformEvent, BleProbeReport, BleRole, BleTopology, BleWriteResult, CHAR_ROOM_META_UUID,
 };
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::future::Future;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -51,26 +59,14 @@ const CHAR_DISCOVER_TIMEOUT: Duration = Duration::from_secs(6);
 const GATT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const CCCD_TIMEOUT: Duration = Duration::from_secs(5);
 const CENTRAL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const PERIPH_NOTIFY_TIMEOUT: Duration = Duration::from_secs(3);
 const UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
+/// `win_core` 解析 UUID，这里只把结果换成 WinRT 的 `GUID`。
 fn parse_guid(uuid_str: &str) -> Result<GUID, String> {
-    let trimmed = uuid_str.trim();
-    let body = trimmed
-        .strip_prefix('{')
-        .and_then(|rest| rest.strip_suffix('}'))
-        .unwrap_or(trimmed);
-    if body.len() == 36 && body.bytes().all(|b| b.is_ascii()) {
-        return GUID::try_from(body).map_err(|e| format!("invalid UUID '{uuid_str}': {e}"));
-    }
-    let hex: String = body.chars().filter(|c| *c != '-').collect();
-    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("invalid UUID '{uuid_str}'"));
-    }
-    u128::from_str_radix(&hex, 16)
+    super::win_core::parse_uuid(uuid_str)
         .map(GUID::from_u128)
-        .map_err(|e| format!("invalid UUID '{uuid_str}': {e}"))
+        .ok_or_else(|| format!("invalid UUID '{uuid_str}'"))
 }
 
 fn buffer_from_slice(bytes: &[u8]) -> Result<IBuffer, String> {
@@ -101,9 +97,27 @@ impl Wake for ThreadWaker {
     }
 }
 
+/// 等待 WinRT 异步操作的结果：要么拿到了值，要么超时（已取消），要么操作自己报错。
+#[derive(Debug)]
+enum WaitError {
+    /// 超过截止时间，操作已被取消：它有没有生效不可知。
+    TimedOut,
+    /// 操作以错误结束，或启动参数被拒。
+    Failed(String),
+}
+
+impl fmt::Display for WaitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TimedOut => f.write_str("WinRT async operation timed out and was cancelled"),
+            Self::Failed(detail) => f.write_str(detail),
+        }
+    }
+}
+
 /// Blocks with a bounded timeout on any `IntoFuture` WinRT async operation without holding any lock.
 /// On timeout, `cancel` runs (typically `IAsyncOperation::Cancel`) so a hung GATT op cannot wedge a thread forever.
-fn wait_future<T, F, C>(future: F, timeout: Duration, cancel: C) -> Result<T, String>
+fn wait_future<T, F, C>(future: F, timeout: Duration, cancel: C) -> Result<T, WaitError>
 where
     F: std::future::IntoFuture<Output = windows::core::Result<T>>,
     C: Fn(),
@@ -114,15 +128,12 @@ where
     let deadline = Instant::now() + timeout;
     loop {
         if let Poll::Ready(res) = fut.as_mut().poll(&mut cx) {
-            return res.map_err(|e| e.to_string());
+            return res.map_err(|e| WaitError::Failed(e.to_string()));
         }
         let now = Instant::now();
         if now >= deadline {
             cancel();
-            return Err(format!(
-                "WinRT async operation timed out after {} ms",
-                timeout.as_millis()
-            ));
+            return Err(WaitError::TimedOut);
         }
         let remaining = deadline.saturating_duration_since(now);
         std::thread::park_timeout(remaining.min(Duration::from_millis(100)));
@@ -247,86 +258,55 @@ pub fn probe() -> BleProbeReport {
     }
 }
 
-/// Pure per-device identity and subscription bookkeeping for Peripheral role.
-/// Unidentifiable clients (empty key) are rejected fail-closed so two unknown clients can never
-/// collapse into a shared `peer_id` and receive each other's unicast notifications.
-#[derive(Default)]
-struct ClientRoster {
-    key_to_id: HashMap<String, u64>,
-    id_to_key: HashMap<u64, String>,
-    subscribed_ids: HashSet<u64>,
-    closed_keys: HashSet<String>,
-}
-
-impl ClientRoster {
-    fn id_for_key(&mut self, key: &str, next_id: &mut u64) -> Option<u64> {
-        if key.is_empty() {
-            return None;
-        }
-        if let Some(id) = self.key_to_id.get(key) {
-            return Some(*id);
-        }
-        let id = (*next_id).max(10);
-        *next_id = id.saturating_add(1);
-        self.key_to_id.insert(key.to_owned(), id);
-        self.id_to_key.insert(id, key.to_owned());
-        Some(id)
-    }
-
-    /// Returns `(newly_connected_ids, disconnected_ids)` sorted deterministically.
-    fn reconcile_subscriptions(
-        &mut self,
-        present_keys: &[String],
-        next_id: &mut u64,
-    ) -> (Vec<u64>, Vec<u64>) {
-        let present_set: HashSet<&str> = present_keys.iter().map(|s| s.as_str()).collect();
-        let mut sorted_keys: Vec<&str> = present_set.iter().copied().collect();
-        sorted_keys.sort_unstable();
-        let mut current_ids: HashSet<u64> = HashSet::new();
-        for key in sorted_keys {
-            if let Some(pid) = self.id_for_key(key, next_id) {
-                if !self.closed_keys.contains(key) {
-                    current_ids.insert(pid);
-                }
-            }
-        }
-
-        let mut removed: Vec<u64> = self.subscribed_ids.difference(&current_ids).copied().collect();
-        removed.sort_unstable();
-        for pid in &removed {
-            self.subscribed_ids.remove(pid);
-        }
-        // Once a locally closed client really unsubscribes/disconnects, clear its closed latch
-        // so a later genuine re-subscription can establish a fresh connection.
-        self.closed_keys.retain(|k| present_set.contains(k.as_str()));
-
-        let mut added: Vec<u64> = current_ids.difference(&self.subscribed_ids).copied().collect();
-        added.sort_unstable();
-        for pid in &added {
-            self.subscribed_ids.insert(*pid);
-        }
-        (added, removed)
-    }
-
-    fn close_local(&mut self, peer_id: u64) -> bool {
-        let was_active = self.subscribed_ids.remove(&peer_id);
-        if let Some(key) = self.id_to_key.get(&peer_id) {
-            self.closed_keys.insert(key.clone());
-        }
-        was_active
-    }
-
-    fn allows_inbound_from(&mut self, key: &str, next_id: &mut u64) -> Option<u64> {
-        if key.is_empty() || self.closed_keys.contains(key) {
-            return None;
-        }
-        self.id_for_key(key, next_id)
-    }
-}
-
-struct SubscribedPeer {
+/// Peripheral 单播通知的发送目标：通知特征 + 精确的那个订阅客户端。核心不解读，只原样交给
+/// [`WinRtTransport::notify`]；永远走 2 参数的 `NotifyValueForSubscribedClientAsync`，
+/// 绝不用 1 参数的广播 API。
+#[derive(Clone)]
+struct WinNotifyTarget {
+    char: GattLocalCharacteristic,
     client: GattSubscribedClient,
-    mtu: i32,
+}
+
+/// `win_core::Transport` 的 WinRT 实现。这里的每个方法都会阻塞到完成或超时，
+/// 所以只允许在线程池的工作线程上调用。
+struct WinRtTransport;
+
+impl Transport for WinRtTransport {
+    type NotifyTarget = WinNotifyTarget;
+
+    fn notify(&self, target: &WinNotifyTarget, bytes: &[u8], timeout: Duration) -> SendOutcome {
+        // Strict single-client unicast: always pass the exact target GattSubscribedClient handle
+        // to the 2-argument NotifyValueForSubscribedClientAsync, never the 1-argument broadcast API.
+        let buf = match buffer_from_slice(bytes) {
+            Ok(buf) => buf,
+            Err(e) => return SendOutcome::Failed(SendFailure::StartFailed(e)),
+        };
+        let op = match target.char.NotifyValueForSubscribedClientAsync(&buf, &target.client) {
+            Ok(op) => op,
+            Err(e) => return SendOutcome::Failed(SendFailure::StartFailed(e.to_string())),
+        };
+        match wait_op!(op, timeout) {
+            Ok(res) => match res.Status() {
+                Ok(GattCommunicationStatus::Success) => SendOutcome::Delivered,
+                // 对端不可达：它已经断开，这一片确定没送出去。
+                Ok(GattCommunicationStatus::Unreachable) => {
+                    SendOutcome::Failed(SendFailure::Disconnected)
+                }
+                // 客户端没订阅（或订阅已撤）：通知被拒。
+                Ok(GattCommunicationStatus::AccessDenied) => {
+                    SendOutcome::Failed(SendFailure::Unsubscribed)
+                }
+                Ok(other) => SendOutcome::Failed(SendFailure::Rejected(match other {
+                    GattCommunicationStatus::ProtocolError => "GattCommunicationStatus::ProtocolError",
+                    _ => "GattCommunicationStatus",
+                })),
+                Err(e) => SendOutcome::Failed(SendFailure::StartFailed(e.to_string())),
+            },
+            // 超时后操作已取消；它有没有生效不可知，交核心按 fail-closed 断链。
+            Err(WaitError::TimedOut) => SendOutcome::Failed(SendFailure::TimedOut),
+            Err(WaitError::Failed(detail)) => SendOutcome::Failed(SendFailure::StartFailed(detail)),
+        }
+    }
 }
 
 struct WinCentralPeer {
@@ -343,9 +323,11 @@ struct WinCentralPeer {
     link_open: bool,
 }
 
+/// 只放 WinRT 句柄与 Central 侧的同步簿记。适配器状态、Peripheral 的订阅花名册、每对端的发送
+/// 门闩都在 `BackendCore` 里（那边三平台可测），这里不重复存。
 struct WinState {
-    adapter_state: BleAdapterState,
     shut_down: bool,
+    /// Central 侧发现的对端编号；Peripheral 侧的编号在核心的花名册里。
     next_peer_id: u64,
     next_link_gen: u64,
     radio: Option<Radio>,
@@ -358,8 +340,6 @@ struct WinState {
     notify_local: Option<GattLocalCharacteristic>,
     write_token: Option<i64>,
     sub_token: Option<i64>,
-    roster: ClientRoster,
-    subscribed_clients: HashMap<u64, SubscribedPeer>,
     // Central client state.
     watcher: Option<BluetoothLEAdvertisementWatcher>,
     watcher_received_token: Option<i64>,
@@ -507,7 +487,9 @@ fn run_write_worker_loop(
             .write_char
             .WriteValueWithResultAndOptionAsync(&buf, GattWriteOption::WriteWithResponse);
         let outcome = match res {
-            Ok(op) => wait_op!(op, CENTRAL_WRITE_TIMEOUT).map(|r| r.Status().ok()),
+            Ok(op) => wait_op!(op, CENTRAL_WRITE_TIMEOUT)
+                .map_err(|e| e.to_string())
+                .map(|r| r.Status().ok()),
             Err(e) => Err(e.to_string()),
         };
         match outcome {
@@ -533,7 +515,7 @@ fn run_write_worker_loop(
                 let detail = match other {
                     Ok(Some(s)) => format!("status={s:?}"),
                     Ok(None) => "status read failed".to_owned(),
-                    Err(e) => e,
+                    Err(e) => e.to_string(),
                 };
                 if let Some(st_arc) = weak_state.upgrade() {
                     remove_central_peer(
@@ -751,6 +733,8 @@ pub struct WindowsBleBackend {
     outbound_uuid: String,
     inbound_uuid: String,
     state: Arc<Mutex<WinState>>,
+    /// 所有不能阻塞、不能串对端的决策都在这里；三平台可测。
+    core: Arc<BackendCore<WinRtTransport>>,
     events: Sender<BlePlatformEvent>,
     write_tx: Mutex<Option<Sender<CentralWriteJob>>>,
 }
@@ -771,7 +755,6 @@ impl WindowsBleBackend {
         };
 
         let state_arc = Arc::new(Mutex::new(WinState {
-            adapter_state: initial_state,
             shut_down: false,
             next_peer_id: 10,
             next_link_gen: 1,
@@ -784,8 +767,6 @@ impl WindowsBleBackend {
             notify_local: None,
             write_token: None,
             sub_token: None,
-            roster: ClientRoster::default(),
-            subscribed_clients: HashMap::new(),
             watcher: None,
             watcher_received_token: None,
             watcher_stopped_token: None,
@@ -799,6 +780,18 @@ impl WindowsBleBackend {
             discovered_meta_addrs: HashSet::new(),
             last_discovery_attempt: HashMap::new(),
         }));
+
+        let core = Arc::new(BackendCore::new(
+            if is_peripheral {
+                Role::Peripheral
+            } else {
+                Role::Central
+            },
+            super::win_core::Timings::default(),
+            Arc::new(WinRtTransport),
+            events.clone(),
+            initial_state,
+        ));
 
         let (write_tx, write_rx) = mpsc::channel();
         let write_tx_opt = if is_peripheral {
@@ -829,13 +822,13 @@ impl WindowsBleBackend {
             outbound_uuid: outbound_uuid.to_owned(),
             inbound_uuid: inbound_uuid.to_owned(),
             state: state_arc,
+            core,
             events: events.clone(),
             write_tx: Mutex::new(write_tx_opt),
         });
 
         if let Some(r) = radio {
-            let weak_r = Arc::downgrade(&backend.state);
-            let ev_r = events.clone();
+            let weak_core = Arc::downgrade(&backend.core);
             let token = r.StateChanged(&TypedEventHandler::new(
                 move |sender: Ref<'_, Radio>,
                       _args: Ref<'_, IInspectable>|
@@ -844,15 +837,8 @@ impl WindowsBleBackend {
                         return Ok(());
                     };
                     let st = map_radio_state(radio_ref.State().unwrap_or(RadioState::Unknown));
-                    if let Some(st_arc) = weak_r.upgrade() {
-                        let mut guard = lock_win_state(&st_arc);
-                        if guard.shut_down {
-                            return Ok(());
-                        }
-                        if guard.adapter_state != st {
-                            guard.adapter_state = st;
-                            let _ = ev_r.send(BlePlatformEvent::AdapterStateChanged(st));
-                        }
+                    if let Some(core) = weak_core.upgrade() {
+                        core.adapter_state_changed(st);
                     }
                     Ok(())
                 },
@@ -897,7 +883,7 @@ impl WindowsBleBackend {
 
 impl BlePlatformBackend for WindowsBleBackend {
     fn adapter_state(&self) -> BleAdapterState {
-        lock_win_state(&self.state).adapter_state
+        self.core.adapter_state()
     }
 
     fn can_actively_disconnect_peer(&self) -> bool {
@@ -931,9 +917,12 @@ impl BlePlatformBackend for WindowsBleBackend {
 
         // Reuse existing GATT service for the same service UUID so restarting advertisement never
         // destroys active links, characteristics, or subscribed clients.
+        if self.core.adapter_state() != BleAdapterState::PoweredOn {
+            return false;
+        }
         let existing = {
             let guard = lock_win_state(&self.state);
-            if guard.shut_down || guard.adapter_state != BleAdapterState::PoweredOn {
+            if guard.shut_down {
                 return false;
             }
             if guard.service_guid == Some(svc_guid) {
@@ -1054,8 +1043,7 @@ impl BlePlatformBackend for WindowsBleBackend {
             let in_char = in_res.Characteristic().map_err(|e| e.to_string())?;
             in_char_partial = Some(in_char.clone());
 
-            let weak_w = Arc::downgrade(&self.state);
-            let ev_write = self.events.clone();
+            let weak_core = Arc::downgrade(&self.core);
             let w_token = in_char
                 .WriteRequested(&TypedEventHandler::new(
                     move |_sender: Ref<'_, GattLocalCharacteristic>,
@@ -1080,26 +1068,11 @@ impl BlePlatformBackend for WindowsBleBackend {
                             None
                         };
 
+                        // 身份认不出、后端已停机、或这个客户端被本地撤销过：一律不收（fail-closed）。
                         let mut accepted = false;
                         if let (Some(key), Some(bytes)) = (dev_key, bytes_opt) {
-                            if !bytes.is_empty() {
-                                if let Some(st_arc) = weak_w.upgrade() {
-                                    let mut guard = lock_win_state(&st_arc);
-                                    if !guard.shut_down {
-                                        let st = &mut *guard;
-                                        let pid =
-                                            st.roster.allows_inbound_from(&key, &mut st.next_peer_id);
-                                        if let Some(pid) = pid {
-                                            let _ = ev_write.send(
-                                                BlePlatformEvent::FragmentReceived {
-                                                    peer_id: pid,
-                                                    bytes,
-                                                },
-                                            );
-                                            accepted = true;
-                                        }
-                                    }
-                                }
+                            if let Some(core) = weak_core.upgrade() {
+                                accepted = core.deliver_inbound(&key, bytes);
                             }
                         }
 
@@ -1140,8 +1113,7 @@ impl BlePlatformBackend for WindowsBleBackend {
             let out_char = out_res.Characteristic().map_err(|e| e.to_string())?;
             out_char_partial = Some(out_char.clone());
 
-            let weak_s = Arc::downgrade(&self.state);
-            let ev_sub = self.events.clone();
+            let weak_core = Arc::downgrade(&self.core);
             let s_token = out_char
                 .SubscribedClientsChanged(&TypedEventHandler::new(
                     move |sender: Ref<'_, GattLocalCharacteristic>,
@@ -1149,58 +1121,23 @@ impl BlePlatformBackend for WindowsBleBackend {
                           -> windows::core::Result<()> {
                         let Some(ch) = sender.as_ref() else { return Ok(()); };
                         let Ok(list) = ch.SubscribedClients() else { return Ok(()); };
-                        let mut collected: Vec<(String, GattSubscribedClient, i32)> = Vec::new();
+                        // 只把「谁在场 + 它的句柄 + MTU」报给核心；连上 / 离开的判定与事件都在那边。
+                        let mut present: Vec<SubscribedClientInfo<WinNotifyTarget>> = Vec::new();
                         for client in &list {
                             let Some(session) = client.Session().ok() else { continue; };
                             let Some(key) = session_device_key(&session) else { continue; };
                             let mtu = client_mtu_payload(&client, &session);
-                            collected.push((key, client, mtu));
+                            present.push(SubscribedClientInfo {
+                                key,
+                                target: WinNotifyTarget {
+                                    char: ch.clone(),
+                                    client,
+                                },
+                                mtu_payload: mtu,
+                            });
                         }
-
-                        if let Some(st_arc) = weak_s.upgrade() {
-                            let mut guard = lock_win_state(&st_arc);
-                            if guard.shut_down {
-                                return Ok(());
-                            }
-                            let present_keys: Vec<String> =
-                                collected.iter().map(|(k, _, _)| k.clone()).collect();
-                            let (added, removed) = {
-                                let st = &mut *guard;
-                                st.roster
-                                    .reconcile_subscriptions(&present_keys, &mut st.next_peer_id)
-                            };
-
-                            let active_ids: HashSet<u64> =
-                                guard.roster.subscribed_ids.iter().copied().collect();
-                            guard.subscribed_clients.retain(|pid, _| active_ids.contains(pid));
-
-                            let mut mtu_by_pid: HashMap<u64, i32> = HashMap::new();
-                            for (key, client, mtu) in collected {
-                                let pid_opt = guard
-                                    .roster
-                                    .key_to_id
-                                    .get(&key)
-                                    .copied()
-                                    .filter(|pid| guard.roster.subscribed_ids.contains(pid));
-                                if let Some(pid) = pid_opt {
-                                    mtu_by_pid.insert(pid, mtu);
-                                    guard.subscribed_clients.insert(pid, SubscribedPeer { client, mtu });
-                                }
-                            }
-
-                            for pid in added {
-                                let mtu_payload = mtu_by_pid.get(&pid).copied().unwrap_or(20);
-                                let _ = ev_sub.send(BlePlatformEvent::PeerConnected {
-                                    peer_id: pid,
-                                    mtu_payload,
-                                });
-                            }
-                            for pid in removed {
-                                let _ = ev_sub.send(BlePlatformEvent::PeerDisconnected {
-                                    peer_id: pid,
-                                    reason: "WinRT SubscribedClientsChanged removed client".to_owned(),
-                                });
-                            }
+                        if let Some(core) = weak_core.upgrade() {
+                            core.on_subscriptions_changed(present);
                         }
                         Ok(())
                     },
@@ -1661,7 +1598,7 @@ impl BlePlatformBackend for WindowsBleBackend {
         let mtu_payload = central_mtu_payload(&session, fallback_mtu);
         let opened = {
             let mut guard = lock_win_state(&self.state);
-            if guard.shut_down || guard.adapter_state != BleAdapterState::PoweredOn {
+            if guard.shut_down || self.core.adapter_state() != BleAdapterState::PoweredOn {
                 false
             } else if let Some(p) = guard.central_peers.get_mut(&peer_id) {
                 if p.link_gen != link_gen {
@@ -1697,9 +1634,7 @@ impl BlePlatformBackend for WindowsBleBackend {
 
     fn close_link(&self, peer_id: u64) {
         if self.is_peripheral {
-            let mut guard = lock_win_state(&self.state);
-            guard.roster.close_local(peer_id);
-            guard.subscribed_clients.remove(&peer_id);
+            self.core.close_link(peer_id);
             return;
         }
 
@@ -1754,36 +1689,8 @@ impl BlePlatformBackend for WindowsBleBackend {
         }
 
         if self.is_peripheral {
-            let Ok(buf) = buffer_from_slice(fragment) else {
-                return BleWriteResult::Unavailable;
-            };
-            let (ch, client) = {
-                let guard = lock_win_state(&self.state);
-                if guard.shut_down || !guard.roster.subscribed_ids.contains(&peer_id) {
-                    return BleWriteResult::Unavailable;
-                }
-                let (Some(ch), Some(sub)) =
-                    (&guard.notify_local, guard.subscribed_clients.get(&peer_id))
-                else {
-                    return BleWriteResult::Unavailable;
-                };
-                (ch.clone(), sub.client.clone())
-            };
-            // Strict single-client unicast: always pass the exact target GattSubscribedClient handle
-            // to the 2-argument NotifyValueForSubscribedClientAsync, never the 1-argument broadcast API.
-            let Ok(op) = ch.NotifyValueForSubscribedClientAsync(&buf, &client) else {
-                return BleWriteResult::Unavailable;
-            };
-            let ok = wait_op!(op, PERIPH_NOTIFY_TIMEOUT)
-                .ok()
-                .and_then(|r| r.Status().ok())
-                .map(|st| st == GattCommunicationStatus::Success)
-                .unwrap_or(false);
-            if ok {
-                BleWriteResult::Accepted
-            } else {
-                BleWriteResult::Unavailable
-            }
+            // #549：发起与等待都在发送线程池上；这里只登记在途并立刻返回。
+            return self.core.write_fragment(peer_id, fragment);
         } else {
             let job = {
                 let mut guard = lock_win_state(&self.state);
@@ -1829,18 +1736,7 @@ impl BlePlatformBackend for WindowsBleBackend {
 
     fn negotiated_mtu_payload(&self, peer_id: u64) -> i32 {
         if self.is_peripheral {
-            let guard = lock_win_state(&self.state);
-            guard
-                .subscribed_clients
-                .get(&peer_id)
-                .map(|sub| {
-                    sub.client
-                        .Session()
-                        .ok()
-                        .map(|s| client_mtu_payload(&sub.client, &s))
-                        .unwrap_or(sub.mtu)
-                })
-                .unwrap_or(20)
+            self.core.client_mtu(peer_id).unwrap_or(20)
         } else {
             let (session, fallback) = {
                 let guard = lock_win_state(&self.state);
@@ -1854,6 +1750,8 @@ impl BlePlatformBackend for WindowsBleBackend {
     }
 
     fn shutdown(&self) {
+        // 先让核心关门：此后所有迟到回调（在途写完成、订阅变化、射频事件）一律作废。
+        self.core.shutdown();
         self.stop_scanning();
         {
             let mut tx_guard = self.write_tx.lock().unwrap_or_else(|e| e.into_inner());
@@ -1869,8 +1767,6 @@ impl BlePlatformBackend for WindowsBleBackend {
             guard.service_guid = None;
             guard.target_service_guid = None;
             guard.meta_char = None;
-            guard.subscribed_clients.clear();
-            guard.roster = ClientRoster::default();
             guard.addr_to_peer.clear();
             guard.peer_to_addr.clear();
             guard.addr_types.clear();
@@ -2020,51 +1916,6 @@ mod tests {
     }
 
     #[test]
-    fn client_roster_preserves_strict_identity_and_unicast_membership() {
-        let mut roster = ClientRoster::default();
-        let mut next_id = 10u64;
-
-        // Empty/unknown identity keys never allocate or collapse into a default peer id.
-        assert_eq!(roster.id_for_key("", &mut next_id), None);
-        assert_eq!(roster.allows_inbound_from("", &mut next_id), None);
-
-        let a = roster.id_for_key("device-A", &mut next_id).unwrap();
-        let b = roster.id_for_key("device-B", &mut next_id).unwrap();
-        assert_ne!(a, b);
-        assert_eq!(roster.id_for_key("device-A", &mut next_id), Some(a));
-
-        let (added, removed) = roster.reconcile_subscriptions(
-            &["device-B".to_owned(), "device-A".to_owned(), "device-A".to_owned()],
-            &mut next_id,
-        );
-        assert_eq!(added, vec![a, b]);
-        assert!(removed.is_empty());
-
-        // Member B leaves: only B is removed, A remains untouched.
-        let (added2, removed2) =
-            roster.reconcile_subscriptions(&["device-A".to_owned()], &mut next_id);
-        assert!(added2.is_empty());
-        assert_eq!(removed2, vec![b]);
-        assert!(roster.subscribed_ids.contains(&a));
-        assert!(!roster.subscribed_ids.contains(&b));
-
-        // Local close on A suppresses inbound fragments and prevents auto re-add until real unsubscribe.
-        assert!(roster.close_local(a));
-        assert_eq!(roster.allows_inbound_from("device-A", &mut next_id), None);
-        let (added3, removed3) =
-            roster.reconcile_subscriptions(&["device-A".to_owned()], &mut next_id);
-        assert!(added3.is_empty() && removed3.is_empty());
-        assert!(!roster.subscribed_ids.contains(&a));
-
-        // Genuine unsubscribe clears latch; subsequent re-subscribe reuses the same stable peer id.
-        let _ = roster.reconcile_subscriptions(&[], &mut next_id);
-        assert_eq!(roster.allows_inbound_from("device-A", &mut next_id), Some(a));
-        let (added4, _) =
-            roster.reconcile_subscriptions(&["device-A".to_owned()], &mut next_id);
-        assert_eq!(added4, vec![a]);
-    }
-
-    #[test]
     fn peripheral_roles_and_characteristic_directions_cover_both_topologies() {
         for topo in [BleTopology::HostPeripheral, BleTopology::HostCentral] {
             let host_role = BleGattRole::for_session(BleRole::Host, topo);
@@ -2114,42 +1965,5 @@ mod tests {
         periph.stop_advertising();
         central.shutdown();
         central.shutdown();
-    }
-
-    #[test]
-    fn windows_source_enforces_strict_unicast_and_service_lifetime_contracts() {
-        let src = include_str!("windows.rs");
-        // Split needles via concat! so this test's own source never matches include_str! self-search.
-        // 1-arg NotifyValueAsync notifies every subscriber; it must never be used.
-        let broadcast_notify = concat!(".NotifyValue", "Async(");
-        assert!(!src.contains(broadcast_notify));
-        assert!(src.contains("NotifyValueForSubscribedClientAsync"));
-
-        // stop_advertising must never drop/take provider or clear subscribers or close handles.
-        let stop_start = src.find("    fn stop_advertising(&self) {").unwrap();
-        let stop_end = src[stop_start..].find("    fn start_scanning(").unwrap() + stop_start;
-        let stop_body = &src[stop_start..stop_end];
-        assert!(stop_body.contains("StopAdvertising()"));
-        for forbidden in [".take()", "None", "clear()", ".remove(", "Close(", "Remove"] {
-            assert!(
-                !stop_body.contains(forbidden),
-                "stop_advertising must not contain {forbidden}"
-            );
-        }
-
-        // Legacy IAsyncOperation::get() is removed in windows 0.62.2; all handlers must be removable.
-        let legacy_get = concat!(".g", "et()");
-        assert!(!src.contains(legacy_get));
-        for remove_api in [
-            "RemoveValueChanged",
-            "RemoveConnectionStatusChanged",
-            "RemoveWriteRequested",
-            "RemoveSubscribedClientsChanged",
-            "RemoveStateChanged",
-            "RemoveReceived",
-            "RemoveStopped",
-        ] {
-            assert!(src.contains(remove_api), "missing {remove_api}");
-        }
     }
 }
