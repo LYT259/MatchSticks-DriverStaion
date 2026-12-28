@@ -572,12 +572,11 @@ private func writeJSONObj(_ obj: [String: Any], to path: String) -> Bool {
 
 func indEvidenceVerifierNegativeControlsTests() {
     // git archive 解包目录（如 validate-all.sh 实体 Linux 端）没有 .git，真实 gitSHA 会是 "unknown"。
-    // 这里用显式 env 夹具 SHA 让门禁测试在有无 .git 的所有平台上确定一致，并单独断言 unknown SHA 必拒。
-    setenv("MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA", "0123456789abcdef0123456789abcdef01234567", 1)
-    defer { unsetenv("MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA") }
+    // 这里通过参数显式注入夹具 SHA（跨平台无 setenv 调用）让门禁测试在有无 .git 的平台都确定一致，并单独断言 unknown SHA 必拒。
     let cohortSpecs = IndMatrixCatalog.cohortSpecs()
     let cleanBundle = IndMatrixRunner.buildBundle(
-        specs: cohortSpecs, catalogID: IndScenarioCatalog.cohortCatalogID, target: indP0Target()
+        specs: cohortSpecs, catalogID: IndScenarioCatalog.cohortCatalogID, target: indP0Target(),
+        baselineSHAOverride: "0123456789abcdef0123456789abcdef01234567"
     ) { P0MultilinkNodeAdapter(context: $0) }
 
     check(cleanBundle.assertions.allSatisfy { $0.result.status == "passed" },
