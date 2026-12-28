@@ -289,22 +289,11 @@ public final class RadioProbe {
         }
     }
 
-    /// Radio 探测专用：关闭这个套接字的 TCP ECN 发起（Darwin 的 `TCP_ENABLE_ECN` 写 0）。
-    ///
-    /// XNU 的 ECN SYN-RST 回退（见 `timeout` 的注释）只在 SYN 带过 ECN 时触发；内核里 socket
-    /// 选项优先于系统开关（`tcp_set_ecn`），写入后 SYN 不带 ECE/CWR，RST 会被直接接受。
-    /// 这是 SDK 头文件里的公开选项，xnu-10002（macOS 14）起编号不变；只动这一个探测套接字，
-    /// 不碰 `net.inet.tcp.ecn` 这类全局配置。其他平台默认不发起 ECN，不需要也不编译这段。
-    /// 返回内核是否接受；不接受时探测照常进行，只是回到带 ECN 的路径。
+    /// Radio 探测专用：关闭这个套接字的 TCP ECN 发起。依据与边界见 `SocketCompat.disableTCPECNInitiation`
+    /// （套接字选项按项目约定收口在 SocketCompat）。返回内核是否接受；不接受时探测照常进行，只是回到带 ECN 的路径。
     @discardableResult
     public static func disableECNInitiation(_ fd: Int32) -> Bool {
-        #if os(macOS)
-        var zero: Int32 = 0
-        return setsockopt(fd, IPPROTO_TCP, TCP_ENABLE_ECN, &zero,
-                          socklen_t(MemoryLayout<Int32>.size)) == 0
-        #else
-        return false
-        #endif
+        SocketCompat.disableTCPECNInitiation(fd)
     }
 
     /// 默认探测器：真实 TCP 连接。

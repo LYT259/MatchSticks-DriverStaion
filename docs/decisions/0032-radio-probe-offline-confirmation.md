@@ -37,7 +37,7 @@
 - 默认参数：`interval` 2.0 秒，`timeout` 2.5 秒，`offlineTimeoutStrikes` 2。常规节拍沿用 1 秒 leeway，补测节拍不带 leeway。
 - 换目标、`stop()`、重新 `start()` 都会作废旧目标的可达性与超时计数。节拍和在途探测带一个递增的代次，停止或重启之后回来的结果一律丢弃。探测期间目标被换掉时，这次结果只算旧目标的，并且立刻探新目标。
 - Radio 状态只来自探测结局，不读机器人 UDP 通信状态。
-- Darwin 上探测套接字在 connect 前写 `TCP_ENABLE_ECN = 0`。为此 `DSClient.boundedTCPConnect` 多了一个默认为 nil 的 `socketPreparation` 参数；机器人 TCP 建链与 NT4 不传，行为不变。Windows 与 Linux 默认不发起 ECN，不设这一项。
+- Darwin 上探测套接字在 connect 前写 `TCP_ENABLE_ECN = 0`。选项经 `SocketCompat.disableTCPECNInitiation` 写入（套接字选项按约定收口在 `SocketCompat`，由 `socketCompatBoundary` 守卫），这个新函数只有 Radio 探测调用。为此 `DSClient.boundedTCPConnect` 多了一个默认为 nil 的 `socketPreparation` 参数；机器人 TCP 建链与 NT4 不传，行为不变。Windows 与 Linux 默认不发起 ECN，不设这一项。
 
 ### 与旧行为相比的时延
 

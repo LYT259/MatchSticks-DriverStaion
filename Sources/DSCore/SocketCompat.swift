@@ -246,6 +246,20 @@ public enum SocketCompat {
         #endif
     }
 
+    /// 关闭这个套接字的 TCP ECN 发起（Darwin 的 `TCP_ENABLE_ECN` 写 0）。只有 Radio 探测用它（#545）：
+    /// XNU 在本链路连接上会忽略 SYN-SENT 收到的第一个 RST，SYN 不带 ECE/CWR 就不进这个分支。
+    /// 只动调用方给的这一个套接字，不碰 `net.inet.tcp.ecn` 这类全局配置；Windows 与 Linux 默认不发起
+    /// ECN，没有也不需要这一项，返回 false。返回内核是否接受；不接受时调用方照常连接。
+    @discardableResult
+    public static func disableTCPECNInitiation(_ fd: Int32) -> Bool {
+        #if os(macOS)
+        var zero: Int32 = 0
+        return setsockopt(fd, IPPROTO_TCP, TCP_ENABLE_ECN, &zero, socklen_t(MemoryLayout<Int32>.size)) == 0
+        #else
+        return false
+        #endif
+    }
+
     /// 等待套接字可读（监听套接字有连接待取，或已连接套接字有数据）。超时、被信号打断、出错都返回 false。
     /// 监听循环用它做有界等待：不依赖 shutdown 去唤醒阻塞的 accept——macOS 上唤不醒。
     public static func waitReadable(_ fd: Int32, timeoutMs: Int) -> Bool {
