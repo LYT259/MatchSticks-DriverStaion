@@ -5,7 +5,14 @@
   flex-direction: column;
   align-items: stretch;
   gap: 16px;
-  max-width: 1088px;
+  width: 100%;
+  min-width: 0;
+}
+.room-page > .panel,
+.room-page > .room-columns,
+.room-page > .room-banner {
+  width: 100%;
+  min-width: 0;
 }
 
 /* ---------- alerts & banners ---------- */
@@ -44,10 +51,33 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px;
-  align-items: start;
+  align-items: stretch;
+  width: 100%;
 }
-@media (max-width: 780px) {
-  .room-columns { grid-template-columns: minmax(0, 1fr); }
+.room-columns > .panel {
+  width: 100%;
+  min-width: 0;
+}
+@media (max-width: 820px) {
+  .room-columns {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+  }
+}
+
+.room-preview-teaser {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.room-preview-teaser-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 280px;
 }
 
 /* ---------- form controls ---------- */

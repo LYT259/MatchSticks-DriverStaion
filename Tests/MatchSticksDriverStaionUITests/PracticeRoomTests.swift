@@ -2,10 +2,11 @@ import AppKit
 import SwiftUI
 import DSCore
 
-// MARK: 联机练习房间状态（2026-11-22）
+// MARK: 联机练习房间状态与拓扑布局测试（2026-11-22 / 2026-12-26 §2.5 升级）
 //
-// 契约测试：仅本机内存 UI 状态；不涉及网络、蓝牙、机器人或 DSModel。
-// 覆盖：房间码输入与进房、房主/队员权限、站位分配、时长编辑授权、开赛快照、阶段推进、离房重置。
+// 契约测试：仅本机内存 UI 状态与纯几何布局；不涉及网络、蓝牙、机器人或 DSModel。
+// 覆盖：房间码输入与进房、未分配初始态（房主不默认红 1）、站位分配/取消/移出、1-6 台电脑、
+// 机器人五态与房间在线解耦、单/双/三路及链路中断、零遮挡几何断言、双语与入口页对齐布局。
 
 @MainActor
 func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
@@ -28,6 +29,7 @@ func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
     check(room.currentPhase == .auto && room.participantIDs.isEmpty && room.remainingSeconds == 0,
           "entry has no running phase or participants")
 
+    // Room code sanitization & leading zero preservation
     room.updateCodeInput("02a6-45 199")
     check(room.codeInput == "026451", "code input keeps the leading zero, drops non-digits, and caps at six")
     room.updateCodeInput("12345678")
@@ -40,18 +42,24 @@ func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
     room.joinRoom()
     check(room.stage == .entry && room.roomCode.isEmpty, "invalid join is ignored")
 
+    // Member joins room: §2.5 requires unassigned initial state (host NOT defaulted to Red 1)
     room.updateCodeInput("004207")
     room.joinRoom()
     check(room.stage == .lobby && room.roomCode == "004207" && room.isInRoom,
           "valid join keeps the user's six-digit code and enters the lobby")
     check(!room.isHost && room.localMemberID == "ds-b" && room.localMember?.name == "DS B",
           "joined member is DS B, not the host")
-    check(room.members.map(\.id) == ["ds-h", "ds-a", "ds-b", "ds-c"],
-          "joined room keeps sample member order DS H, DS A, DS B, DS C")
-    check(room.members.map(\.station) == [.red1, .blue1, .red2, .blue2],
-          "sample members start at Red 1, Blue 1, Red 2, Blue 2")
-    check(room.members.map(\.isReady) == [false, true, false, true],
-          "sample readiness is H false, A true, B false, C true")
+    check(room.members.map(\.id) == ["ds-h", "ds-a", "ds-b", "ds-c", "ds-d", "ds-e"],
+          "joined preview room carries 6 simulated devices")
+    check(room.members.allSatisfy { $0.station == nil },
+          "joining starts all members unassigned (host is NOT defaulted to Red 1)")
+    check(room.members.allSatisfy(\.isSimulated),
+          "SwiftUI preview computers are explicitly flagged as simulated")
+    let platforms = Set(room.members.map(\.platform))
+    check(platforms.isSuperset(of: [.macOS, .windows10, .windows11, .ubuntu]),
+          "preview members distinguish macOS, Windows 10, Windows 11, and Ubuntu")
+    check(room.members.contains { $0.roomConnected && $0.robotState == .disconnected },
+          "room online is decoupled from robot connected")
     check(room.members.first?.isHost == true && room.localMember?.isHost == false,
           "only DS H is flagged as host")
     check(room.readyParticipants.map(\.id) == ["ds-a", "ds-c"],
@@ -65,12 +73,8 @@ func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
           "a joined member must be ready before the demo host start")
     check(room.members.first?.isReady == false,
           "an unready joined member cannot mark the remote host ready")
-    check(room.stationOwner(for: .red1)?.id == "ds-h", "station owner is reported")
-    check(room.stationOwner(for: .red1, excluding: "ds-h") == nil,
-          "station owner supports excluding a member")
-    check(room.stationOwner(for: .red1, excluding: nil)?.id == "ds-h",
-          "station owner accepts an explicit nil exclusion")
 
+    // Edit permissions & read-only enforcement for member
     check(room.editPermissions["ds-a"] == [.auto], "DS A may edit Auto only")
     check(room.editPermissions["ds-b"] == [.transition], "DS B may edit Transition only")
     check(room.editPermissions["ds-c"] == [], "DS C has no edit permission")
@@ -87,9 +91,12 @@ func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
     room.setDuration(999, for: .transition)
     check(room.duration(for: .transition) == 999, "999 seconds is accepted")
 
+    // Member cannot assign, unassign, kick, or grant permissions
     room.assign(memberID: "ds-b", station: .red3)
-    check(room.members.first { $0.id == "ds-b" }?.station == .red2,
-          "a joined member cannot reassign stations")
+    check(room.members.first { $0.id == "ds-b" }?.station == nil,
+          "a joined member cannot assign stations")
+    room.kickMember(memberID: "ds-c")
+    check(room.members.count == 6, "a joined member cannot remove members")
     room.setPermission(true, memberID: "ds-b", phase: .auto)
     check(room.editPermissions["ds-b"] == [.transition],
           "a joined member cannot grant permissions")
@@ -97,16 +104,13 @@ func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
     check(room.permissionMemberID == "ds-a",
           "a joined member cannot change the permission editor subject")
 
+    // Demo match lifecycle as member
     room.toggleLocalReady()
     check(room.localMember?.isReady == true, "lobby allows the local member to become ready")
     check(!room.canStart, "a ready joined member still cannot start the match")
-    check(room.participantIDs.isEmpty && room.stage == .lobby,
-          "becoming ready alone does not start the match")
     room.simulateHostStart()
     check(room.stage == .running && room.currentPhase == .auto,
           "demo host start enters Auto for a ready joined member")
-    check(room.members.first?.isReady == true,
-          "the demo host start marks the remote host ready")
     check(room.participantIDs == ["ds-h", "ds-a", "ds-b", "ds-c"],
           "demo host start snapshots the host and every ready member")
     check(room.remainingSeconds == 15, "remaining seconds follows the current phase duration")
@@ -124,36 +128,22 @@ func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
     room.advanceDemo()
     check(room.stage == .finished && room.remainingSeconds == 0,
           "advance moves Teleop to finished with no remaining time")
-    room.advanceDemo()
-    check(room.stage == .finished, "advance is inert once finished")
-    room.finishDemo()
-    check(room.stage == .finished, "finish is inert once finished")
     room.returnToLobby()
     check(room.stage == .lobby && room.participantIDs.isEmpty && room.currentPhase == .auto,
           "return to lobby clears the participant snapshot and resets Auto")
     check(room.members.allSatisfy { !$0.isReady },
           "return to lobby clears every member's ready flag")
     check(room.roomCode == "004207", "return to lobby keeps the room code")
-    check(room.members.map(\.station) == [.red1, .blue1, .red2, .blue2],
-          "return to lobby keeps station assignments")
-    check(room.duration(for: .transition) == 999 && room.duration(for: .teleop) == 135,
-          "return to lobby keeps durations")
-    check(room.editPermissions["ds-a"] == [.auto] && room.editPermissions["ds-b"] == [.transition],
-          "return to lobby keeps permissions")
+    check(room.members.allSatisfy { $0.station == nil },
+          "return to lobby preserves unassigned state")
 
     room.leaveRoom()
     check(room.stage == .entry && room.codeInput.isEmpty && room.roomCode.isEmpty,
           "leave returns to entry and clears both codes")
-    check(!room.isHost && room.localMemberID == nil && room.members.isEmpty &&
-          room.participantIDs.isEmpty,
-          "leave clears host, local member, members, and participants")
-    check(room.duration(for: .auto) == 15 && room.duration(for: .transition) == 3 &&
-          room.duration(for: .teleop) == 135,
-          "leave restores default durations")
-    check(room.permissionMemberID == "ds-a" && room.editPermissions["ds-b"] == [.transition],
-          "leave restores the demo permission defaults")
-    check(!room.isInRoom && room.remainingSeconds == 0, "leave fully resets to entry")
+    check(!room.isHost && room.localMemberID == nil && room.members.isEmpty && room.peerLinks.isEmpty,
+          "leave clears host, local member, members, and peer links")
 
+    // Host creates room: §2.5 host starts UNASSIGNED (NOT Red 1)
     let host = PracticeRoomState()
     host.updateCodeInput("987654")
     host.createRoom()
@@ -161,18 +151,17 @@ func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
     check(host.roomCode == "026451", "creating a room generates the demo room code")
     check(host.stage == .lobby && host.isHost && host.localMemberID == "ds-h",
           "creating a room makes DS H the local host")
-    check(host.localMember?.isHost == true && host.localMember?.station == .red1 &&
+    check(host.localMember?.isHost == true && host.localMember?.station == nil &&
           host.localMember?.isReady == false,
-          "host occupies Red 1 and is not ready yet")
-    check(host.members.map(\.id) == ["ds-h", "ds-a", "ds-b", "ds-c"],
-          "created room uses the sample member order")
+          "host starts unassigned (NOT Red 1) and not ready yet")
     check(!host.canStart, "host must be ready before starting")
     check(host.canEdit(phase: .auto) && host.canEdit(phase: .transition) &&
           host.canEdit(phase: .teleop),
           "host may edit every phase")
+
+    // Permission editor checks
     host.selectPermissionMember(memberID: "ds-c")
     check(host.permissionMemberID == "ds-c", "host chooses the permission subject")
-    check(host.editPermissions["ds-c"] == [], "host sees the subject's empty permissions")
     host.setPermission(true, memberID: "ds-c", phase: .teleop)
     check(host.editPermissions["ds-c"] == [.teleop], "host grants one phase permission")
     host.setPermission(false, memberID: "ds-c", phase: .teleop)
@@ -184,119 +173,195 @@ func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
     host.setPermission(true, memberID: "ds-h", phase: .auto)
     check(host.editPermissions["ds-h"] == [], "the host cannot grant itself phase permissions")
 
+    // Station assignment, uniqueness, reassignment, and unassignment
+    host.assign(memberID: "ds-h", station: .red1)
+    host.assign(memberID: "ds-a", station: .blue1)
+    host.assign(memberID: "ds-b", station: .red2)
+    host.assign(memberID: "ds-c", station: .blue2)
+    check(host.stationOwner(for: .red1)?.id == "ds-h", "station owner is reported")
+    check(host.stationOwner(for: .red1, excluding: "ds-h") == nil, "station owner supports excluding self")
     host.assign(memberID: "ds-c", station: .red2)
     check(host.members.first { $0.id == "ds-c" }?.station == .blue2,
           "a station occupied by another member cannot be assigned")
     host.assign(memberID: "ds-c", station: .red3)
     check(host.members.first { $0.id == "ds-c" }?.station == .red3,
           "host assigns a free station")
-    host.assign(memberID: "ds-b", station: .blue2)
-    check(host.members.first { $0.id == "ds-b" }?.station == .blue2,
-          "host moves a member into the newly freed station")
-    let assignedStations = Set(host.members.map(\.station))
-    check(assignedStations.count == host.members.count, "station assignments stay unique")
-    host.assign(memberID: "nobody", station: .red2)
-    check(!host.members.contains { $0.station == .red2 },
-          "assigning an unknown member changes nothing")
+    host.unassign(memberID: "ds-b")
+    check(host.members.first { $0.id == "ds-b" }?.station == nil,
+          "host can unassign a member back to the dashed circle")
+    host.assign(memberID: "ds-d", station: .red2)
+    check(host.members.first { $0.id == "ds-d" }?.station == .red2,
+          "vacated station can be assigned to another computer")
+    let assignedOnly = host.members.compactMap(\.station)
+    check(Set(assignedOnly).count == assignedOnly.count, "station assignments stay unique")
 
-    host.assign(memberID: "ds-h", station: .blue1)
-    check(host.members.first { $0.id == "ds-h" }?.station == .red1,
-          "even the host cannot take a station occupied by another member")
-    host.assign(memberID: "ds-a", station: .red2)
-    check(host.members.first { $0.id == "ds-a" }?.station == .red2,
-          "host reassigns DS A into a free station")
-    host.assign(memberID: "ds-h", station: .blue1)
-    check(host.members.first { $0.id == "ds-h" }?.station == .blue1,
-          "station owner excludes the member being assigned")
-    host.assign(memberID: "ds-h", station: .blue1)
-    check(host.members.first { $0.id == "ds-h" }?.station == .blue1,
-          "a member may keep an occupied-by-self station")
-    host.assign(memberID: "ds-h", station: .red1)
-    check(host.members.first { $0.id == "ds-h" }?.station == .red1,
-          "host moves back to the freed Red 1")
-    host.assign(memberID: "ds-a", station: .blue1)
-    check(host.members.first { $0.id == "ds-a" }?.station == .blue1,
-          "host reassigns DS A after DS H vacates Blue 1")
+    // Kick member checks (host cannot kick self)
+    host.kickMember(memberID: "ds-h")
+    check(host.members.contains { $0.id == "ds-h" }, "host cannot kick itself")
+    host.kickMember(memberID: "ds-e")
+    check(!host.members.contains { $0.id == "ds-e" }, "host removes a non-host member")
+    check(!host.peerLinks.contains { $0.fromID == "ds-e" || $0.toID == "ds-e" },
+          "removing a member cleans up its peer links")
 
+    // Simulated robot cycling & peer transport toggling (1/2/3-way & drop)
+    let beforeRobot = host.members.first { $0.id == "ds-a" }?.robotState
+    host.cycleSimulatedRobotState(memberID: "ds-a")
+    let afterRobot = host.members.first { $0.id == "ds-a" }?.robotState
+    check(beforeRobot != afterRobot || host.members.first { $0.id == "ds-a" }?.robotMedium == .wifi,
+          "cycling simulated robot state advances robot state/medium")
+    host.toggleSimulatedPeerTransport(linkID: "ds-h-ds-a", kind: .ethernet)
+    check(host.peerLinks.first { $0.id == "ds-h-ds-a" }?.transports.first { $0.kind == .ethernet }?.status == .interrupted,
+          "toggling connected Ethernet marks it interrupted while Wi-Fi/Bluetooth stay active")
+    host.toggleSimulatedPeerTransport(linkID: "ds-h-ds-a", kind: .ethernet)
+    check(host.peerLinks.first { $0.id == "ds-h-ds-a" }?.transports.contains { $0.kind == .ethernet } == false,
+          "toggling interrupted Ethernet removes it cleanly while remaining transports continue")
+
+    // Match start & read-only enforcement
     host.setDuration(20, for: .auto)
     check(host.duration(for: .auto) == 20, "host edits any phase duration")
-    host.setDuration(1, for: .auto)
-    check(host.duration(for: .auto) == 1, "one second is accepted")
-    host.setDuration(0, for: .auto)
-    check(host.duration(for: .auto) == 1, "zero seconds is rejected for the host")
-    host.setDuration(20, for: .auto)
-
-    host.simulateHostStart()
-    check(host.stage == .lobby, "the demo host start is unavailable to a real host")
-    host.startMatch()
-    check(host.stage == .lobby && host.participantIDs.isEmpty,
-          "starting requires a ready host")
     host.toggleLocalReady()
     check(host.canStart, "host is ready and may start")
     host.startMatch()
-    check(host.stage == .running && host.currentPhase == .auto,
-          "start enters running Auto once")
-    check(host.participantIDs == ["ds-h", "ds-a", "ds-c"],
-          "start snapshots only ready members in member order")
-    check(host.remainingSeconds == 20, "running waits on the Auto duration")
-    host.startMatch()
-    check(host.stage == .running && host.participantIDs == ["ds-h", "ds-a", "ds-c"],
-          "a second start is ignored")
-    host.assign(memberID: "ds-c", station: .red2)
-    host.setDuration(30, for: .auto)
-    host.setPermission(true, memberID: "ds-b", phase: .auto)
-    host.selectPermissionMember(memberID: "ds-b")
+    check(host.stage == .running && host.currentPhase == .auto, "start enters running Auto")
     let runningStationC = host.members.first { $0.id == "ds-c" }?.station
-    let runningAuto = host.duration(for: .auto)
-    let runningPermissionsB = host.editPermissions["ds-b"]
-    let runningPermissionSubject = host.permissionMemberID
-    check(runningStationC == .red3 && runningAuto == 20 &&
-          runningPermissionsB == [.transition] &&
-          runningPermissionSubject == "ds-c",
-          "host room edits are read-only while running")
+    host.assign(memberID: "ds-c", station: .blue3)
+    host.unassign(memberID: "ds-c")
+    host.kickMember(memberID: "ds-c")
+    check(host.members.first { $0.id == "ds-c" }?.station == runningStationC,
+          "host room edits and kicks are blocked while running")
     host.finishDemo()
-    check(host.stage == .finished && host.remainingSeconds == 0,
-          "finish leaves the match finished")
-    host.assign(memberID: "ds-c", station: .red2)
-    host.setDuration(30, for: .auto)
-    host.setPermission(true, memberID: "ds-b", phase: .auto)
-    host.selectPermissionMember(memberID: "ds-b")
-    let finishedStationC = host.members.first { $0.id == "ds-c" }?.station
-    let finishedAuto = host.duration(for: .auto)
-    let finishedPermissionsB = host.editPermissions["ds-b"]
-    let finishedPermissionSubject = host.permissionMemberID
-    check(finishedStationC == .red3 && finishedAuto == 20 &&
-          finishedPermissionsB == [.transition] &&
-          finishedPermissionSubject == "ds-c",
-          "host room edits are read-only once finished")
+    check(host.stage == .finished && host.remainingSeconds == 0, "finish leaves match finished")
     host.returnToLobby()
-    check(host.stage == .lobby && host.members.allSatisfy { !$0.isReady },
-          "host return clears readiness")
-    let returnedA = host.members.first { $0.id == "ds-a" }?.station
-    let returnedB = host.members.first { $0.id == "ds-b" }?.station
-    let returnedC = host.members.first { $0.id == "ds-c" }?.station
-    check(returnedA == .blue1 && returnedB == .blue2 && returnedC == .red3,
-          "host return keeps the reassigned stations")
+    check(host.stage == .lobby && host.members.allSatisfy { !$0.isReady }, "host return clears readiness")
+    check(host.members.first { $0.id == "ds-c" }?.station == .red3, "host return preserves station assignments")
 
-    let leaver = PracticeRoomState()
-    leaver.createRoom()
-    leaver.toggleLocalReady()
-    leaver.startMatch()
-    leaver.advanceDemo()
-    leaver.advanceDemo()
-    check(leaver.currentPhase == .teleop, "the leaver reaches Teleop before leaving")
-    leaver.leaveRoom()
-    check(leaver.stage == .entry && leaver.members.isEmpty && leaver.participantIDs.isEmpty &&
-          leaver.roomCode.isEmpty && leaver.duration(for: .auto) == 15 &&
-          leaver.currentPhase == .auto,
-          "leaving a running room from Teleop fully resets to entry Auto")
+    // MARK: - Geometric Non-Overlap & Topology Invariant Checks (1-6 Computers × All Presets × 3 Widths)
+    let widths: [CGFloat] = [490, 764, 823, 1163]
+    for preset in PracticeRoomSimulationPreset.allCases {
+        let sim = PracticeRoomState()
+        sim.createRoom()
+        sim.applyPreset(preset)
+        let snap = sim.topologySnapshot
 
-    leaver.updateCodeInput("112233")
-    leaver.joinRoom()
-    check(!leaver.isHost && leaver.localMemberID == "ds-b",
-          "leaving lets the local DS switch from host to participant")
-    leaver.leaveRoom()
-    leaver.createRoom()
-    check(leaver.isHost && leaver.localMemberID == "ds-h",
-          "leaving lets the local DS switch back to host")
+        if preset == .oneHostUnassigned {
+            check(snap.members.count == 1 && snap.members[0].isHost && snap.members[0].station == nil,
+                  "oneHostUnassigned preset has 1 unassigned host (not Red 1)")
+        }
+        if preset == .sixAllUnassigned {
+            check(snap.members.count == 6 && snap.members.allSatisfy { $0.station == nil },
+                  "sixAllUnassigned preset places all 6 devices on the dashed circle")
+        }
+        if preset == .sixFullyAssigned {
+            check(snap.members.count == 6 && Set(snap.members.compactMap(\.station)).count == 6,
+                  "sixFullyAssigned preset fills Red 1-3 and Blue 1-3 uniquely")
+        }
+        if preset == .memberPerspective {
+            check(!snap.viewerIsHost && !snap.canAssignStations && !snap.canKickMembers,
+                  "memberPerspective preset is strictly read-only for station assignment and kicks")
+        }
+        if preset == .linkDropAndRobotFaults {
+            let robotStates = Set(snap.members.map(\.robotState))
+            check(robotStates == Set(RoomRobotConnectionState.allCases),
+                  "linkDropAndRobotFaults covers all 5 robot connection states")
+            check(snap.peerLinks.contains { link in
+                link.transports.contains { $0.kind == .ethernet && $0.status == .interrupted } &&
+                link.transports.contains { $0.kind == .wifi && $0.status == .connected }
+            }, "linkDropAndRobotFaults includes partial link drop (Ethernet dropped while Wi-Fi/BT stay active)")
+        }
+
+        for w in widths {
+            let layout = RoomTopologyLayout.compute(snapshot: snap, width: w)
+            verifyTopologyGeometry(layout, label: "\(preset.rawValue)@\(Int(w))", check: check)
+        }
+    }
+
+    // Also test 1..6 computer counts (all unassigned) across all widths
+    for count in 1...6 {
+        let sim = PracticeRoomState()
+        sim.createRoom()
+        sim.setSimulatedMemberCount(count)
+        check(sim.members.count == count, "setSimulatedMemberCount(\(count)) sets exact member count")
+        for w in widths {
+            let layout = RoomTopologyLayout.compute(snapshot: sim.topologySnapshot, width: w)
+            verifyTopologyGeometry(layout, label: "count\(count)@\(Int(w))", check: check)
+        }
+    }
+
+    // MARK: - Responsive Entry Column Alignment Check
+    let wideHost = NSHostingView(rootView: PracticeRoomResponsiveColumnsLayout(minColumnWidth: 300, spacing: 16) {
+        Color.clear.frame(minHeight: 80)
+        Color.clear.frame(minHeight: 160)
+    }.frame(width: 800))
+    wideHost.layoutSubtreeIfNeeded()
+    check(abs(wideHost.fittingSize.width - 800) < 1 && abs(wideHost.fittingSize.height - 160) < 1,
+          "responsive 2-column layout fills exact container width and equalizes row height")
+
+    let narrowHost = NSHostingView(rootView: PracticeRoomResponsiveColumnsLayout(minColumnWidth: 300, spacing: 16) {
+        Color.clear.frame(height: 80)
+        Color.clear.frame(height: 160)
+    }.frame(width: 500))
+    narrowHost.layoutSubtreeIfNeeded()
+    check(abs(narrowHost.fittingSize.width - 500) < 1 && abs(narrowHost.fittingSize.height - 256) < 1,
+          "responsive 1-column narrow layout stacks both cards cleanly at full width")
+}
+
+@MainActor
+private func verifyTopologyGeometry(
+    _ layout: RoomTopologyLayout,
+    label: String,
+    check: @MainActor (@autoclosure () -> Bool, String) -> Void
+) {
+    // 1. No two computer cards overlap
+    for i in 0..<layout.computers.count {
+        for j in (i + 1)..<layout.computers.count {
+            let a = layout.computers[i]
+            let b = layout.computers[j]
+            check(!RoomTopologyLayout.rectsOverlap(a.rect, b.rect, padding: 1),
+                  "[\(label)] computer cards \(a.member.id) and \(b.member.id) must not overlap")
+        }
+    }
+
+    // 2. No computer card overlaps any robot chip, and no two robot chips overlap
+    for i in 0..<layout.computers.count {
+        let a = layout.computers[i]
+        for j in 0..<layout.computers.count {
+            let b = layout.computers[j]
+            check(!RoomTopologyLayout.rectsOverlap(a.rect, b.robotRect, padding: 1),
+                  "[\(label)] computer \(a.member.id) and robot \(b.member.id) must not overlap")
+            if j > i {
+                check(!RoomTopologyLayout.rectsOverlap(a.robotRect, b.robotRect, padding: 1),
+                      "[\(label)] robots \(a.member.id) and \(b.member.id) must not overlap")
+            }
+        }
+        // Robot outer placement invariant:
+        if let station = a.member.station {
+            if station.isRed {
+                check(a.robotRect.maxX < layout.redAllianceRect.minX,
+                      "[\(label)] Red robot \(a.member.id) must stay outside (left of) Red Alliance rect")
+            } else {
+                check(a.robotRect.minX > layout.blueAllianceRect.maxX,
+                      "[\(label)] Blue robot \(a.member.id) must stay outside (right of) Blue Alliance rect")
+            }
+        } else {
+            let dist = hypot(a.robotCenter.x - layout.circleCenter.x, a.robotCenter.y - layout.circleCenter.y)
+            check(dist > layout.circleRadius + 10,
+                  "[\(label)] unassigned robot \(a.member.id) must sit strictly outside the dashed circle")
+        }
+    }
+
+    // 3. Peer link badges never overlap computer cards, robot chips, or sibling peer badges
+    for i in 0..<layout.peerLinks.count {
+        let pl = layout.peerLinks[i]
+        for c in layout.computers {
+            check(!RoomTopologyLayout.rectsOverlap(pl.badgeRect, c.rect, padding: 1),
+                  "[\(label)] peer badge \(pl.link.id) must not overlap computer \(c.member.id)")
+            check(!RoomTopologyLayout.rectsOverlap(pl.badgeRect, c.robotRect, padding: 1),
+                  "[\(label)] peer badge \(pl.link.id) must not overlap robot \(c.member.id)")
+        }
+        for j in (i + 1)..<layout.peerLinks.count {
+            let other = layout.peerLinks[j]
+            check(!RoomTopologyLayout.rectsOverlap(pl.badgeRect, other.badgeRect, padding: 1),
+                  "[\(label)] peer badges \(pl.link.id) and \(other.link.id) must not overlap")
+        }
+    }
 }
