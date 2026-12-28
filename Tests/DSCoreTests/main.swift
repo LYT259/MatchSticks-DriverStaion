@@ -556,6 +556,7 @@ runTest("matchRoomMultilinkFreshness", matchRoomMultilinkFreshnessTests)
 runTest("matchRoomMultilinkEmergency", matchRoomMultilinkEmergencyTests)
 runTest("matchRoomMultilinkFailure", matchRoomMultilinkFailureTests)
 runTest("matchRoomMultilinkSession", matchRoomMultilinkSessionTests)
+runMultilinkIndependentRegressionTests()
 // MSRM v2 Stage P1：生产协议与严格编解码，不启动网络或本机控制（ADR-0031）
 runTest("matchRoomMultilinkV2RoundTrip", matchRoomMultilinkV2RoundTripTests)
 runTest("matchRoomMultilinkV2Golden", matchRoomMultilinkV2GoldenTests)
