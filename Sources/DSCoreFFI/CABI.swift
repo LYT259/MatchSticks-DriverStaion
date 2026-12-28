@@ -200,6 +200,14 @@ public func ds_core_room_call(_ ptr: OpaquePointer?, operation: UnsafePointer<CC
     return allocString(bridge.roomCall(name, jsonArguments: arguments))
 }
 
+/// ADR-0031 P5 联机房间只读状态契约 JSON（schemaVersion = 2，调用方用 ds_core_free_string 释放）。
+/// core 为空返回 NULL。与 ds_core_poll_json 中的 room.view 一致。
+@_cdecl("ds_core_room_view_json")
+public func ds_core_room_view_json(_ ptr: OpaquePointer?) -> UnsafeMutablePointer<CChar>? {
+    guard let bridge = bridge(ptr) else { return nil }
+    return allocString(bridge.roomViewJSON())
+}
+
 @_cdecl("ds_core_ai_call")
 public func ds_core_ai_call(_ ptr: OpaquePointer?, operation: UnsafePointer<CChar>?,
                             argumentsJSON: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {

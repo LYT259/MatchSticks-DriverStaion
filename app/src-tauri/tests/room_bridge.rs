@@ -297,7 +297,7 @@ struct SetReady {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AssignStation {
     member_id: i64,
-    station: i64,
+    station: Option<i64>,
 }
 #[derive(Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -353,8 +353,11 @@ fn documented_payloads_deserialize_and_reach_the_bridge_unchanged() {
 
     // station 4 = blue2，phase 0 = auto：数字而不是字符串，与 core_set_control 的 alliance / mode 同一种约定。
     let assign: AssignStation = serde_json::from_value(payload(r#"{"memberId":2,"station":4}"#)).unwrap();
-    assert_eq!((assign.member_id, assign.station), (2, 4));
+    assert_eq!((assign.member_id, assign.station), (2, Some(4)));
     assert_eq!(room::assign_station_arguments(assign.member_id, assign.station), payload(r#"{"memberID":2,"station":4}"#));
+    let unassign: AssignStation = serde_json::from_value(payload(r#"{"memberId":2,"station":null}"#)).unwrap();
+    assert_eq!((unassign.member_id, unassign.station), (2, None));
+    assert_eq!(room::assign_station_arguments(unassign.member_id, unassign.station), payload(r#"{"memberID":2,"station":null}"#));
 
     let grant: SetEditGrant = serde_json::from_value(payload(r#"{"memberId":2,"phase":0,"allowed":true}"#)).unwrap();
     assert_eq!((grant.member_id, grant.phase, grant.allowed), (2, 0, true));
@@ -472,11 +475,31 @@ fn two_cores_share_one_room_over_the_loopback() {
     assert_eq!(call(&host, room::operation::ABORT_MATCH, serde_json::json!({}))["code"], "noActiveMatch");
     assert_eq!(call(&host, room::operation::RETURN_TO_LOBBY, serde_json::json!({}))["code"], "noActiveMatch");
 
-    // 状态有两处入口：50 Hz 的 poll JSON 里带着 room，单独取也是同一份。
+    // 状态有两处入口：50 Hz 的 poll JSON 里带着 room，单独取也是同一份；ADR-0031 P5 的 room_view 与 room.view 一致。
     let polled = host.status().expect("status json");
     assert_eq!(polled["room"]["role"], "host");
     assert_eq!(polled["room"]["roomCode"].as_str(), Some(code.as_str()));
     assert_eq!(polled["room"], room(&host));
+    let host_view = host.room_view().expect("ds_core_room_view_json");
+    assert_eq!(host_view, polled["room"]["view"], "ds_core_room_view_json 必须与 poll JSON 的 room.view 逐字段一致");
+    assert_eq!(host_view["schemaVersion"], 2);
+    assert_eq!(host_view["protocol"], "msrm-v1");
+    assert_eq!(host_view["source"], "v1Bridge");
+    assert_eq!(host_view["stale"], false);
+    assert!(host_view["roomID"].as_str().is_some_and(|s| s.parse::<u64>().is_ok()), "roomID 必须是十进制 UInt64 字符串");
+    assert!(host_view["revision"].as_str().is_some_and(|s| s.parse::<u64>().is_ok()), "revision 必须是十进制 UInt64 字符串");
+    assert_eq!(host_view["localMemberID"], 1);
+    let view_members = host_view["members"].as_array().expect("view members");
+    assert_eq!(view_members.len(), 2);
+    assert!(view_members[0]["device"]["deviceID"].as_str().is_some_and(|s| s.len() == 36), "本机应有规范 UUID deviceID");
+    assert!(view_members[1]["device"]["deviceID"].is_null(), "v1 远端成员不应伪造 deviceID");
+    assert_eq!(view_members[1]["device"]["os"]["family"], "unknown", "v1 远端成员不应猜测 OS");
+    assert_eq!(view_members[1]["robot"]["connection"], "unknown", "v1 远端机器人状态应保持 unknown");
+    assert_eq!(view_members[1]["emergency"]["state"], "unknown", "v1 远端急停状态应保持 unknown");
+    // v1 房间对 station: null 应明确拒绝 invalidStation，不强行套用 v2 未分配语义
+    let unassign_v1 = call(&host, room::operation::ASSIGN_STATION, room::assign_station_arguments(2, None));
+    assert_eq!(unassign_v1["ok"], false);
+    assert_eq!(unassign_v1["code"], "invalidStation");
 
     // 房主不能踢自己、成员不能踢人；房主踢出 2 号成员后凭证作废、退回入口。
     assert_eq!(call(&member, room::operation::KICK_MEMBER, serde_json::json!({ "memberID": 1 }))["code"], "notHosting");
