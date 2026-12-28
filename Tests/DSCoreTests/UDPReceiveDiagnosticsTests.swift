@@ -57,8 +57,8 @@ private final class UDPProbeResponder: @unchecked Sendable {
         controlPort = SocketCompat.port(of: local)
         if let replySourceIP {
             let fd = SocketCompat.udpSocket()
-            var source = SocketCompat.address(replySourceIP, port: 0)
-            if fd >= 0, var address = source, SocketCompat.bindSocket(fd, &address) == 0 {
+            if fd >= 0, var address = SocketCompat.address(replySourceIP, port: 0),
+               SocketCompat.bindSocket(fd, &address) == 0 {
                 txAlternateSock = fd
                 alternateSourceBound = true
             } else if fd >= 0 {
