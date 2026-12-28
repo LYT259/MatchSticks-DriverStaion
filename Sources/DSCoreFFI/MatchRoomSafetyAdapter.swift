@@ -1037,6 +1037,85 @@ public final class MatchRoomSafetyAdapter: @unchecked Sendable {
 
     public var currentClockSeconds: TimeInterval { now() }
 
+    // MARK: P5 只读状态契约直连投影（对接 RoomStatusContract.swift）
+
+    /// 将本机急停观测投影为 P5 `RoomV2EmergencyInput`，供 `RoomStateViewBuilder.buildFromV2` 直接消费。
+    public func localV2EmergencyInput() -> RoomV2EmergencyInput {
+        let control = sink.readControlSnapshot()
+        let updatedMs = currentClockMillis()
+        return withSafetyLock {
+            let latched = localEmergencyLatched || control.estopLatched
+            let state: RoomV2EmergencyInput.State = latched ? .latched : .notLatched
+            return RoomV2EmergencyInput(
+                state: state,
+                originMemberID: latched ? (activeLatchIncident?.originMemberID.rawValue ?? engine.localMemberID?.rawValue) : nil,
+                incidentSequence: latched ? activeLatchIncident?.incidentSequence : nil,
+                updatedAtMs: updatedMs,
+                lastKnownState: state
+            )
+        }
+    }
+
+    /// 将指定远端成员的急停视图投影为 P5 `RoomV2EmergencyInput`（失联/未知时诚实退化，绝不伪造已急停或已解除）。
+    public func peerV2EmergencyInput(for memberID: MatchRoomMemberID) -> RoomV2EmergencyInput {
+        let updatedMs = currentClockMillis()
+        return withSafetyLock {
+            guard let view = engine.peerViews[memberID] else {
+                return RoomV2EmergencyInput(state: .unknown, updatedAtMs: nil, lastKnownState: nil)
+            }
+            let parsedState = RoomV2EmergencyInput.State(rawValue: view.state) ?? .unknown
+            let isStale = view.evidence == MatchRoomEmergencyEvidence.staleReport.rawValue
+            let seq = view.incidentSequence.flatMap(UInt64.init)
+            if isStale {
+                return RoomV2EmergencyInput(
+                    state: .unknown,
+                    originMemberID: view.originMemberID,
+                    incidentSequence: seq,
+                    updatedAtMs: updatedMs,
+                    lastKnownState: parsedState == .unknown ? nil : parsedState
+                )
+            }
+            return RoomV2EmergencyInput(
+                state: parsedState,
+                originMemberID: view.originMemberID,
+                incidentSequence: seq,
+                updatedAtMs: parsedState == .unknown ? nil : updatedMs,
+                lastKnownState: parsedState == .unknown ? nil : parsedState
+            )
+        }
+    }
+
+    /// 将本机直接事实投影为 P5 `RoomViewEmergency`（`evidence = "localDirect"`）。
+    public func localRoomViewEmergency() -> RoomViewEmergency {
+        let input = localV2EmergencyInput()
+        return RoomViewEmergency(
+            state: input.state.rawValue,
+            evidence: MatchRoomEmergencyEvidence.localDirect.rawValue,
+            originMemberID: input.originMemberID,
+            incidentSequence: input.incidentSequence.map(RoomUInt64Decimal.encode),
+            updatedAtMs: input.updatedAtMs.map(RoomUInt64Decimal.encode),
+            stale: false,
+            lastKnownState: input.lastKnownState?.rawValue
+        )
+    }
+
+    /// 将本机机器人连接与急停观测投影为 P5 `RoomLocalObservation`。
+    public func localRoomObservation() -> RoomLocalObservation {
+        let control = sink.readControlSnapshot()
+        let latched = withSafetyLock { localEmergencyLatched || control.estopLatched }
+        return RoomLocalObservation(
+            robotCommState: control.commConnected ? "connected" : "disconnected",
+            localEstopLatched: latched,
+            updatedAtMs: currentClockMillis()
+        )
+    }
+
+    private func currentClockMillis() -> UInt64 {
+        let secs = now()
+        guard secs.isFinite, secs >= 0 else { return 0 }
+        return UInt64((secs * 1000).rounded())
+    }
+
     // MARK: 内部辅助
 
     private func withSafetyLock<T>(_ body: () -> T) -> T {
