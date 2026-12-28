@@ -7,10 +7,12 @@ public enum MatchRoomMultilinkAbortReason: String, Hashable, Sendable {
     case messageConflict
     case inconsistentState
     case reconnected
+    case hostAborted
 }
 
 public enum MatchRoomMultilinkEffect: Hashable, Sendable {
     case accepted(MatchRoomMultilinkProtocol.Message)
+    case heartbeatIgnored(MatchRoomMultilinkProtocol.MessageKey, MatchRoomMultilinkProtocol.HeartbeatVerdict)
     case duplicate(MatchRoomMultilinkProtocol.MessageKey)
     case late(MatchRoomMultilinkProtocol.MessageKey, reason: String)
     case rejected(String)
@@ -18,6 +20,9 @@ public enum MatchRoomMultilinkEffect: Hashable, Sendable {
     case clearReady(MatchRoomMemberID)
     case localDisableAndAbort(MatchRoomMemberID, MatchRoomMultilinkAbortReason)
     case peerOffline(MatchRoomMemberID, MatchRoomMultilinkAbortReason)
+    case removePeerFromMatch(MatchRoomMemberID, MatchRoomMatchID)
+    case requestSnapshot(MatchRoomMemberID)
+    case linkDown(MatchRoomMultilinkPath.LinkID, reason: String)
     case enqueue(MatchRoomMultilinkPath.Outbound)
 }
 
@@ -75,12 +80,20 @@ public struct MatchRoomMultilinkAggregator: Sendable {
         }
 
         public var isValid: Bool {
-            heartbeatInterval > 0 && proofLifetime > heartbeatInterval
-                && peerTimeout > proofLifetime && stateConfirmationTimeout > 0
+            heartbeatInterval.isFinite && proofLifetime.isFinite && peerTimeout.isFinite
+                && stateConfirmationTimeout.isFinite && heartbeatInterval > 0
+                && proofLifetime > heartbeatInterval && peerTimeout > proofLifetime
+                && stateConfirmationTimeout > 0
         }
     }
 
+    private struct Receipt: Sendable {
+        var encoded: Data
+        var result: MatchRoomMultilinkProtocol.Message?
+    }
+
     private struct Peer: Sendable {
+        var memberID: MatchRoomMemberID
         var membershipID: MatchRoomMultilinkProtocol.MembershipID
         var attachmentID: UInt64
         var ledger: MatchRoomMultilinkProtocol.HeartbeatLedger
@@ -93,11 +106,9 @@ public struct MatchRoomMultilinkAggregator: Sendable {
         var lastFreshPeerAt: TimeInterval?
         var lastStateAt: TimeInterval?
         var presence: MatchRoomMultilinkPresence = .unknown
-        var invalidatedReason: String?
-        var seen: [MatchRoomMultilinkProtocol.MessageKey: Data] = [:]
-        var seenOrder: [MatchRoomMultilinkProtocol.MessageKey] = []
+        var invalidatedReason: MatchRoomMultilinkAbortReason?
+        var seen: [MatchRoomMultilinkProtocol.MessageKey: Receipt] = [:]
         var highestMessageID: UInt64 = 0
-        var incidentHistory: Set<MatchRoomMultilinkProtocol.Incident> = []
     }
 
     public let roomID: MatchRoomID
@@ -106,9 +117,16 @@ public struct MatchRoomMultilinkAggregator: Sendable {
     public private(set) var localAttachmentID: UInt64
     public let timings: Timings
     public let dedupWindow: Int
+    public private(set) var confirmedState: MatchRoomMultilinkProtocol.State?
     private var peers: [MatchRoomMemberID: Peer] = [:]
-    private var knownMemberships: [MatchRoomMemberID: MatchRoomMultilinkProtocol.MembershipID] = [:]
+    private var incidentHistory: Set<MatchRoomMultilinkProtocol.Incident> = []
     private var registry: MatchRoomMultilinkPathRegistry
+    private var localStation: AllianceStation?
+    private var localReady = false
+    private var localParticipatingMatchID: MatchRoomMatchID?
+    private var localAbortedMatchID: MatchRoomMatchID?
+    private var localAbortReason: MatchRoomMultilinkAbortReason?
+    private var localLastStateAt: TimeInterval?
 
     public init(roomID: MatchRoomID, localMemberID: MatchRoomMemberID,
                 localMembershipID: MatchRoomMultilinkProtocol.MembershipID,
@@ -132,20 +150,87 @@ public struct MatchRoomMultilinkAggregator: Sendable {
                                  attachmentID: UInt64, at now: TimeInterval) -> Bool {
         guard peers[memberID] == nil, attachmentID != 0, now.isFinite,
               (localMemberID == .host) != (memberID == .host),
+              confirmedState?.assignments.contains(where: { $0.memberID == memberID }) != false,
               let ledger = MatchRoomMultilinkProtocol.HeartbeatLedger(
                 roomID: roomID, localMemberID: localMemberID, localMembershipID: localMembershipID,
                 peerMemberID: memberID, peerMembershipID: membershipID,
                 localAttachmentID: localAttachmentID, peerAttachmentID: attachmentID,
                 proofLifetime: timings.proofLifetime) else { return false }
-        peers[memberID] = Peer(membershipID: membershipID, attachmentID: attachmentID, ledger: ledger,
-                               lastFreshPeerAt: now, lastStateAt: now, presence: .online)
-        knownMemberships[memberID] = membershipID
+        var peer = Peer(memberID: memberID, membershipID: membershipID, attachmentID: attachmentID,
+                        ledger: ledger, lastFreshPeerAt: now, lastStateAt: now, presence: .online)
+        if let confirmedState { applyRemoteState(confirmedState, to: &peer, at: now) }
+        peers[memberID] = peer
         return true
     }
 
-    public mutating func registerMembership(_ memberID: MatchRoomMemberID,
-                                   membershipID: MatchRoomMultilinkProtocol.MembershipID) {
-        knownMemberships[memberID] = membershipID
+    @discardableResult
+    public mutating func removePeer(memberID: MatchRoomMemberID) -> Bool {
+        guard localMemberID == .host, peers.removeValue(forKey: memberID) != nil else { return false }
+        registry.removePeer(memberID: memberID)
+        return true
+    }
+
+    @discardableResult
+    public mutating func acceptRejoin(memberID: MatchRoomMemberID,
+                                      membershipID: MatchRoomMultilinkProtocol.MembershipID,
+                                      attachmentID: UInt64, at now: TimeInterval) -> Bool {
+        guard localMemberID == .host, now.isFinite, var peer = peers[memberID],
+              peer.membershipID == membershipID, attachmentID > peer.attachmentID,
+              peer.ledger.resetPeerAttachment(attachmentID) else { return false }
+        peer.attachmentID = attachmentID
+        peer.seen.removeAll()
+        peer.highestMessageID = 0
+        peer.invalidatedReason = nil
+        peer.isReady = false
+        peer.participatingMatchID = nil
+        peer.lastFreshPeerAt = now
+        peer.lastStateAt = now
+        peer.presence = .online
+        if let confirmedState,
+           !confirmedState.readyMembers.contains(memberID), !confirmedState.participants.contains(memberID) {
+            applyRemoteState(confirmedState, to: &peer, at: now)
+        } else if let confirmedState {
+            peer.revision = confirmedState.revision
+            peer.stateFingerprint = confirmedState.fingerprint
+            peer.hasAuthoritativeState = true
+        }
+        peers[memberID] = peer
+        return true
+    }
+
+    @discardableResult
+    public mutating func updateAuthoritativeState(_ state: MatchRoomMultilinkProtocol.State,
+                                                  at now: TimeInterval) -> Bool {
+        guard localMemberID == .host, now.isFinite, state.isValid,
+              peers.keys.allSatisfy({ memberID in
+                  state.assignments.contains(where: { $0.memberID == memberID })
+              }) else {
+            return false
+        }
+        if let confirmedState {
+            guard state.revision > confirmedState.revision
+                    || (state.revision == confirmedState.revision
+                        && state.fingerprint == confirmedState.fingerprint) else { return false }
+        }
+        if localAbortedMatchID != state.matchID {
+            localAbortedMatchID = nil
+            localAbortReason = nil
+        }
+        confirmedState = state
+        localLastStateAt = now
+        applyLocalState(state)
+        for memberID in peers.keys {
+            guard var peer = peers[memberID] else { continue }
+            peer.revision = state.revision
+            peer.stateFingerprint = state.fingerprint
+            peer.hasAuthoritativeState = true
+            peer.lastStateAt = now
+            if peer.invalidatedReason == nil && peer.presence != .unknown {
+                applyRemoteState(state, to: &peer, at: now)
+            }
+            peers[memberID] = peer
+        }
+        return true
     }
 
     @discardableResult
@@ -162,31 +247,87 @@ public struct MatchRoomMultilinkAggregator: Sendable {
         registry.availableLinks(for: memberID)
     }
 
+    public func pathSnapshots(for memberID: MatchRoomMemberID) -> [MatchRoomMultilinkPath.Snapshot] {
+        registry.snapshot(for: memberID)
+    }
+
     public mutating func send(_ frame: MatchRoomMultilinkProtocol.Frame,
-                     to memberID: MatchRoomMemberID, at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
-        registry.send(frame, to: memberID, at: now).map {
+                              to memberID: MatchRoomMemberID,
+                              only allowedLinks: Set<MatchRoomMultilinkPath.LinkID>? = nil,
+                              at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
+        guard now.isFinite else { return [.rejected("invalidTimestamp")] }
+        guard peers[memberID] != nil else { return [.rejected("unknownPeer")] }
+        switch frame {
+        case .ordinary(let message):
+            guard message.key.roomID == roomID, message.key.senderID == localMemberID,
+                  message.key.membershipID == localMembershipID,
+                  message.key.attachmentID == localAttachmentID else { return [.rejected("ordinarySource")] }
+        case .emergency(let incident):
+            guard incident.roomID == roomID, incident.originMemberID == localMemberID,
+                  incident.originMembershipID == localMembershipID else { return [.rejected("emergencyOrigin")] }
+            incidentHistory.insert(incident)
+        }
+        return route(frame, to: memberID, only: allowedLinks, at: now)
+    }
+
+    public mutating func replayIncidents(to memberID: MatchRoomMemberID,
+                                         at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
+        guard now.isFinite, peers[memberID] != nil else { return [.rejected("unknownPeer")] }
+        let incidents = incidentHistory.sorted {
+            $0.originMemberID == $1.originMemberID
+                ? $0.incidentSequence < $1.incidentSequence
+                : $0.originMemberID < $1.originMemberID
+        }
+        return incidents.flatMap { route(.emergency($0), to: memberID, at: now) }
+    }
+
+    private mutating func route(_ frame: MatchRoomMultilinkProtocol.Frame,
+                                to memberID: MatchRoomMemberID,
+                                only allowedLinks: Set<MatchRoomMultilinkPath.LinkID>? = nil,
+                                at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
+        registry.send(frame, to: memberID, only: allowedLinks, at: now).map {
             switch $0 {
             case .enqueue(let outbound): return .enqueue(outbound)
-            case .linkDown(let id, let reason): return .rejected("\(id.kind.jsonName):\(reason)")
+            case .linkDown(let id, let reason): return .linkDown(id, reason: reason)
+            case .rejected(let reason): return .rejected(reason)
             }
         }
     }
 
+    public var localSnapshot: MatchRoomMultilinkPeerSnapshot {
+        let presence: MatchRoomMultilinkPresence
+        if localMemberID != .host {
+            presence = peers[.host]?.presence ?? .offline
+        } else if localAbortReason == .messageConflict || localAbortReason == .inconsistentState {
+            presence = .offline
+        } else {
+            presence = .online
+        }
+        return MatchRoomMultilinkPeerSnapshot(
+            membershipID: localMembershipID, attachmentID: localAttachmentID,
+            station: localStation, isReady: localReady, participatingMatchID: localParticipatingMatchID,
+            revision: confirmedState?.revision ?? 0, stateFingerprint: confirmedState?.fingerprint ?? 0,
+            lastFreshPeerAt: localMemberID == .host ? nil : peers[.host]?.lastFreshPeerAt,
+            lastStateAt: localMemberID == .host ? localLastStateAt : peers[.host]?.lastStateAt,
+            presence: presence, seenMessageCount: 0)
+    }
+
     public func peerSnapshot(for memberID: MatchRoomMemberID) -> MatchRoomMultilinkPeerSnapshot? {
         guard let peer = peers[memberID] else { return nil }
-        return MatchRoomMultilinkPeerSnapshot(membershipID: peer.membershipID,
-                                              attachmentID: peer.attachmentID, station: peer.station,
-                                              isReady: peer.isReady, participatingMatchID: peer.participatingMatchID,
-                                              revision: peer.revision, stateFingerprint: peer.stateFingerprint,
-                                              lastFreshPeerAt: peer.lastFreshPeerAt, lastStateAt: peer.lastStateAt,
-                                              presence: peer.presence, seenMessageCount: peer.seen.count)
+        return MatchRoomMultilinkPeerSnapshot(
+            membershipID: peer.membershipID, attachmentID: peer.attachmentID, station: peer.station,
+            isReady: peer.isReady, participatingMatchID: peer.participatingMatchID,
+            revision: peer.revision, stateFingerprint: peer.stateFingerprint,
+            lastFreshPeerAt: peer.lastFreshPeerAt, lastStateAt: peer.lastStateAt,
+            presence: peer.presence, seenMessageCount: peer.seen.count)
     }
 
     public mutating func makeHeartbeat(messageID: UInt64, to memberID: MatchRoomMemberID = .host,
                                        at now: TimeInterval) -> MatchRoomMultilinkProtocol.Message? {
         guard var peer = peers[memberID] else { return nil }
         let message = try? peer.ledger.makeMessage(messageID: messageID, at: now,
-                                                   revision: peer.revision, stateFingerprint: peer.stateFingerprint)
+                                                   revision: confirmedState?.revision ?? 0,
+                                                   stateFingerprint: confirmedState?.fingerprint ?? 0)
         peers[memberID] = peer
         return message
     }
@@ -208,8 +349,8 @@ public struct MatchRoomMultilinkAggregator: Sendable {
     }
 
     private mutating func receiveEmergency(_ incident: MatchRoomMultilinkProtocol.Incident,
-                                  on link: MatchRoomMultilinkPath.LinkID,
-                                  at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
+                                           on link: MatchRoomMultilinkPath.LinkID,
+                                           at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
         guard incident.roomID == roomID, let peer = peers[link.memberID] else {
             return [.rejected("emergencySource")]
         }
@@ -217,185 +358,291 @@ public struct MatchRoomMultilinkAggregator: Sendable {
             guard incident.originMemberID == link.memberID,
                   incident.originMembershipID == peer.membershipID else { return [.rejected("emergencyOrigin")] }
         } else {
-            guard link.memberID == .host,
-                  knownMemberships[incident.originMemberID] == incident.originMembershipID else {
-                return [.rejected("emergencyOrigin")]
-            }
+            guard link.memberID == .host else { return [.rejected("emergencySource")] }
+            if incident.originMemberID == .host,
+               incident.originMembershipID != peer.membershipID { return [.rejected("emergencyOrigin")] }
         }
         var effects: [MatchRoomMultilinkEffect] = []
-        var mutablePeer = peer
-        if mutablePeer.incidentHistory.insert(incident).inserted {
-            effects.append(.emergency(incident))
-        }
+        if incidentHistory.insert(incident).inserted { effects.append(.emergency(incident)) }
         if localMemberID == .host {
             for memberID in peers.keys.sorted() {
-                effects.append(contentsOf: self.send(.emergency(incident), to: memberID, at: now))
+                effects.append(contentsOf: route(.emergency(incident), to: memberID, at: now))
             }
         }
-        peers[link.memberID] = mutablePeer
         return effects
     }
 
     private mutating func receiveOrdinary(_ message: MatchRoomMultilinkProtocol.Message,
-                                 on link: MatchRoomMultilinkPath.LinkID,
-                                 at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
+                                          on link: MatchRoomMultilinkPath.LinkID,
+                                          at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
         guard var peer = peers[link.memberID], message.key.roomID == roomID,
               message.key.senderID == link.memberID,
               message.key.membershipID == peer.membershipID else { return [.rejected("ordinarySource")] }
-        if message.kind == .joinAccept {
-            return receiveJoinAccept(message, on: link, at: now)
+        if message.kind == .join || message.kind == .rejoin { return [.rejected("handshakeBoundary")] }
+        if message.kind == .joinAccept, localMemberID == .host { return [.rejected("joinAcceptDirection")] }
+        if message.key.attachmentID < peer.attachmentID { return [.late(message.key, reason: "oldAttachment")] }
+        guard message.key.attachmentID == peer.attachmentID || message.kind == .joinAccept else {
+            return [.rejected("unexpectedAttachment")]
         }
-        guard message.key.attachmentID == peer.attachmentID else {
-            return [.late(message.key, reason: "oldAttachment")]
-        }
-        if let reason = peer.invalidatedReason { return [.rejected(reason)] }
+        let encoded = dataForComparison(message)
         if let previous = peer.seen[message.key] {
-            if previous == dataForComparison(message) { return [.duplicate(message.key)] }
-            peers[link.memberID] = peer
-            return conflict(.messageConflict, for: &peer)
+            if previous.encoded != encoded { return conflict(.messageConflict, for: link.memberID) }
+            var effects: [MatchRoomMultilinkEffect] = [.duplicate(message.key)]
+            if let result = previous.result, localMemberID == .host {
+                effects.append(contentsOf: route(.ordinary(result), to: link.memberID, at: now))
+            }
+            return effects
+        }
+        if let reason = peer.invalidatedReason, message.kind != .joinAccept {
+            return [.rejected(reason.rawValue)]
         }
         if peer.highestMessageID > 0, message.key.messageID < peer.highestMessageID,
            peer.highestMessageID - message.key.messageID >= UInt64(dedupWindow) {
             return [.late(message.key, reason: "outsideWindow")]
         }
-        peer.seen[message.key] = dataForComparison(message)
-        peer.seenOrder.append(message.key)
+        peer.seen[message.key] = Receipt(encoded: encoded)
         peer.highestMessageID = max(peer.highestMessageID, message.key.messageID)
-        while peer.seenOrder.count > dedupWindow, let oldest = peer.seenOrder.first {
-            peer.seenOrder.removeFirst()
-            peer.seen.removeValue(forKey: oldest)
+        peer.seen = peer.seen.filter { key, _ in
+            peer.highestMessageID >= key.messageID
+                && peer.highestMessageID - key.messageID < UInt64(dedupWindow)
         }
         peers[link.memberID] = peer
-
-        if message.kind == .heartbeat {
-            return receiveHeartbeat(message, on: link, at: now)
-        }
-        if case .state(let state) = message.body {
-            return receiveState(state, message: message, on: link, at: now)
-        }
+        if message.kind == .joinAccept { return receiveJoinAccept(message, on: link, at: now) }
+        if message.kind == .heartbeat { return receiveHeartbeat(message, on: link, at: now) }
+        if case .state(let state) = message.body { return receiveState(state, message: message, on: link, at: now) }
         return [.accepted(message)]
     }
 
+    @discardableResult
+    public mutating func recordResult(_ response: MatchRoomMultilinkProtocol.Message,
+                                      for key: MatchRoomMultilinkProtocol.MessageKey) -> Bool {
+        guard localMemberID == .host, response.isWellFormed,
+              response.direction == .hostToMember, response.key.roomID == roomID,
+              response.key.senderID == .host, response.key.membershipID == localMembershipID,
+              response.key.attachmentID == localAttachmentID,
+              var peer = peers[key.senderID], let receipt = peer.seen[key] else { return false }
+        if case .rejection(let rejection) = response.body {
+            guard rejection.targetMemberID == key.senderID,
+                  rejection.targetMembershipID == key.membershipID,
+                  rejection.targetAttachmentID == key.attachmentID,
+                  rejection.requestMessageID == key.messageID,
+                  case .success(.ordinary(let command)) = MatchRoomMultilinkCodec.decode(receipt.encoded),
+                  rejection.requestKind == command.kind else { return false }
+        }
+        if let existing = peer.seen[key]?.result { return existing == response }
+        peer.seen[key]?.result = response
+        peers[key.senderID] = peer
+        return true
+    }
+
     private mutating func receiveHeartbeat(_ message: MatchRoomMultilinkProtocol.Message,
-                                  on link: MatchRoomMultilinkPath.LinkID,
-                                  at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
+                                           on link: MatchRoomMultilinkPath.LinkID,
+                                           at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
         guard var peer = peers[link.memberID] else { return [.rejected("heartbeatPeer")] }
         let verdict = peer.ledger.receive(message, at: now)
-        if verdict == .fresh { peer.lastFreshPeerAt = peer.ledger.lastFreshPeerAt }
-        if peer.participatingMatchID != nil,
-           (message.revision != peer.revision || message.stateFingerprint != peer.stateFingerprint) {
+        guard verdict == .fresh else {
             peers[link.memberID] = peer
-            return conflict(.inconsistentState, for: &peer)
+            return [.heartbeatIgnored(message.key, verdict)]
         }
-        if peer.participatingMatchID == nil,
-           (message.revision != peer.revision || message.stateFingerprint != peer.stateFingerprint) {
-            peer.isReady = false
+        peer.lastFreshPeerAt = peer.ledger.lastFreshPeerAt
+        guard message.revision == peer.revision, message.stateFingerprint == peer.stateFingerprint else {
+            if localMemberID == .host {
+                if peer.participatingMatchID != nil {
+                    return failPeer(link.memberID, reason: .inconsistentState, at: now)
+                }
+                peer.isReady = false
+                peer.presence = .unknown
+                peers[link.memberID] = peer
+                return [.clearReady(link.memberID), .rejected("stateFingerprintMismatch")]
+            }
+            if localParticipatingMatchID != nil {
+                return conflict(.inconsistentState, for: link.memberID)
+            }
+            localReady = false
             peer.presence = .unknown
             peers[link.memberID] = peer
-            return [.clearReady(link.memberID), .rejected("stateFingerprintMismatch")]
+            return [.clearReady(localMemberID), .requestSnapshot(.host), .rejected("stateFingerprintMismatch")]
         }
+        peer.lastStateAt = now
+        peer.presence = .online
         peers[link.memberID] = peer
-        return verdict == .invalid || verdict == .wrongAttachment
-            ? [.rejected("heartbeatProof")] : [.accepted(message)]
+        return [.accepted(message)]
     }
 
     private mutating func receiveState(_ state: MatchRoomMultilinkProtocol.State,
-                              message: MatchRoomMultilinkProtocol.Message,
-                              on link: MatchRoomMultilinkPath.LinkID,
-                              at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
+                                       message: MatchRoomMultilinkProtocol.Message,
+                                       on link: MatchRoomMultilinkPath.LinkID,
+                                       at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
         guard var peer = peers[link.memberID] else { return [.rejected("statePeer")] }
         if state.revision < peer.revision { return [.late(message.key, reason: "oldRevision")] }
         if peer.hasAuthoritativeState, state.revision == peer.revision,
            state.fingerprint != peer.stateFingerprint {
-            peers[link.memberID] = peer
-            return conflict(.inconsistentState, for: &peer)
+            return conflict(.inconsistentState, for: link.memberID)
         }
-        apply(state, to: &peer, at: now)
-        peers[link.memberID] = peer
-        return [.accepted(message)]
-    }
-
-    private mutating func receiveJoinAccept(_ message: MatchRoomMultilinkProtocol.Message,
-                                   on link: MatchRoomMultilinkPath.LinkID,
-                                   at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
-        guard case .joinAccept(let accept) = message.body,
-              accept.memberID == localMemberID, accept.membershipID == localMembershipID,
-              accept.capabilities == .all, var peer = peers[link.memberID],
-              accept.attachmentID > peer.attachmentID else { return [.rejected("joinAccept")] }
-        let hadMatch = peer.participatingMatchID != nil
-        guard peer.ledger.resetPeerAttachment(accept.attachmentID) else { return [.rejected("joinAttachment")] }
-        peer.attachmentID = accept.attachmentID
-        peer.seen.removeAll()
-        peer.seenOrder.removeAll()
-        peer.highestMessageID = 0
-        peer.invalidatedReason = nil
-        peer.isReady = false
-        peer.participatingMatchID = nil
-        peer.lastFreshPeerAt = now
+        let previousMatch = localParticipatingMatchID
+        confirmedState = state
+        applyLocalState(state)
+        applyRemoteState(state, to: &peer, at: now)
         peer.presence = .online
-        apply(accept.state, to: &peer, at: now)
         peers[link.memberID] = peer
-        var effects: [MatchRoomMultilinkEffect] = [.clearReady(link.memberID)]
-        if hadMatch { effects.append(.localDisableAndAbort(link.memberID, .reconnected)) }
+        var effects: [MatchRoomMultilinkEffect] = []
+        if message.kind == .abort {
+            localAbortReason = .hostAborted
+            localAbortedMatchID = previousMatch ?? state.matchID
+            localReady = false
+            localParticipatingMatchID = nil
+            if previousMatch != nil {
+                effects.append(.localDisableAndAbort(localMemberID, .hostAborted))
+                effects.append(.clearReady(localMemberID))
+            }
+        }
         effects.append(.accepted(message))
         return effects
     }
 
-    private func apply(_ state: MatchRoomMultilinkProtocol.State,
-                       to peer: inout Peer, at now: TimeInterval) {
+    private mutating func receiveJoinAccept(_ message: MatchRoomMultilinkProtocol.Message,
+                                            on link: MatchRoomMultilinkPath.LinkID,
+                                            at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
+        guard case .joinAccept(let accept) = message.body,
+              accept.memberID == localMemberID, accept.membershipID == localMembershipID,
+              accept.capabilities == .all, var peer = peers[link.memberID] else {
+            return [.rejected("joinAccept")]
+        }
+        let isInitialAttachment = !peer.hasAuthoritativeState && accept.attachmentID == localAttachmentID
+        guard isInitialAttachment || accept.attachmentID > localAttachmentID else {
+            return [.rejected("joinAccept")]
+        }
+        let hadMatch = localParticipatingMatchID
+        if hadMatch != nil {
+            localAbortReason = .reconnected
+            localAbortedMatchID = hadMatch
+        }
+        if !isInitialAttachment {
+            guard peer.ledger.beginAttachment(localAttachmentID: accept.attachmentID,
+                                              peerAttachmentID: message.key.attachmentID) else {
+                return [.rejected("joinAttachment")]
+            }
+            localAttachmentID = accept.attachmentID
+        }
+        if peer.attachmentID != message.key.attachmentID {
+            peer.attachmentID = message.key.attachmentID
+            peer.seen = [message.key: Receipt(encoded: dataForComparison(message))]
+            peer.highestMessageID = message.key.messageID
+        }
+        peer.invalidatedReason = nil
+        peer.lastFreshPeerAt = now
+        peer.presence = .online
+        confirmedState = accept.state
+        applyLocalState(accept.state)
+        localAbortReason = nil
+        localReady = false
+        localParticipatingMatchID = nil
+        applyRemoteState(accept.state, to: &peer, at: now)
+        peers[link.memberID] = peer
+        var effects: [MatchRoomMultilinkEffect] = [.clearReady(localMemberID)]
+        if hadMatch != nil { effects.append(.localDisableAndAbort(localMemberID, .reconnected)) }
+        effects.append(.accepted(message))
+        return effects
+    }
+
+    private func applyRemoteState(_ state: MatchRoomMultilinkProtocol.State,
+                                  to peer: inout Peer, at now: TimeInterval) {
         peer.revision = state.revision
         peer.stateFingerprint = state.fingerprint
         peer.hasAuthoritativeState = true
         peer.lastStateAt = now
-        peer.station = state.assignments.first(where: { $0.memberID == localMemberID })?.station ?? nil
-        peer.isReady = state.readyMembers.contains(localMemberID)
-        peer.participatingMatchID = state.participants.contains(localMemberID) ? state.matchID : nil
-        peer.presence = .online
+        peer.station = state.assignments.first(where: { $0.memberID == peer.memberID })?.station ?? nil
+        peer.isReady = state.readyMembers.contains(peer.memberID)
+        peer.participatingMatchID = state.phase != .finished && state.participants.contains(peer.memberID)
+            ? state.matchID : nil
     }
 
-    private func conflict(_ reason: MatchRoomMultilinkAbortReason,
-                          for peer: inout Peer) -> [MatchRoomMultilinkEffect] {
+    private mutating func applyLocalState(_ state: MatchRoomMultilinkProtocol.State) {
+        localStation = state.assignments.first(where: { $0.memberID == localMemberID })?.station ?? nil
+        localReady = state.readyMembers.contains(localMemberID)
+        localParticipatingMatchID = state.phase != .finished && state.matchID != localAbortedMatchID
+            && state.participants.contains(localMemberID) ? state.matchID : nil
+    }
+
+    private mutating func conflict(_ reason: MatchRoomMultilinkAbortReason,
+                                   for memberID: MatchRoomMemberID) -> [MatchRoomMultilinkEffect] {
+        guard var peer = peers[memberID] else { return [.rejected("unknownPeer")] }
+        if let reason = peer.invalidatedReason { return [.rejected(reason.rawValue)] }
         peer.isReady = false
         peer.participatingMatchID = nil
-        peer.invalidatedReason = reason.rawValue
+        peer.invalidatedReason = reason
         peer.presence = .protocolConflict
+        peers[memberID] = peer
+        localReady = false
+        localAbortedMatchID = localParticipatingMatchID ?? confirmedState?.matchID
+        localParticipatingMatchID = nil
+        localAbortReason = reason
         return [.localDisableAndAbort(localMemberID, reason), .clearReady(localMemberID)]
+    }
+
+    private mutating func failPeer(_ memberID: MatchRoomMemberID,
+                                   reason: MatchRoomMultilinkAbortReason,
+                                   at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
+        guard var peer = peers[memberID], peer.invalidatedReason == nil else { return [] }
+        let match = peer.participatingMatchID
+        peer.isReady = false
+        peer.participatingMatchID = nil
+        peer.invalidatedReason = reason
+        peer.presence = .offline
+        peers[memberID] = peer
+        var effects: [MatchRoomMultilinkEffect] = []
+        if localMemberID != .host {
+            localAbortReason = reason
+            localAbortedMatchID = localParticipatingMatchID ?? confirmedState?.matchID
+            localReady = false
+            localParticipatingMatchID = nil
+            effects.append(.localDisableAndAbort(localMemberID, reason))
+        }
+        effects.append(.clearReady(localMemberID == .host ? memberID : localMemberID))
+        if localMemberID == .host, let match { effects.append(.removePeerFromMatch(memberID, match)) }
+        effects.append(.peerOffline(memberID, reason))
+        if localMemberID == .host, localParticipatingMatchID != nil, localAbortReason == nil,
+           peers.values.allSatisfy({ $0.invalidatedReason != nil }) {
+            localAbortReason = reason
+            localAbortedMatchID = localParticipatingMatchID
+            localReady = false
+            localParticipatingMatchID = nil
+            effects.append(.localDisableAndAbort(localMemberID, reason))
+            effects.append(.clearReady(localMemberID))
+        }
+        _ = now
+        return effects
     }
 
     public mutating func poll(at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
         guard now.isFinite else { return [.rejected("invalidTimestamp")] }
         var effects: [MatchRoomMultilinkEffect] = registry.poll(at: now).map {
-            if case .linkDown(let id, let reason) = $0 { return .rejected("\(id.kind.jsonName):\(reason)") }
-            return .rejected("linkLifecycle")
+            switch $0 {
+            case .enqueue(let outbound): return .enqueue(outbound)
+            case .linkDown(let id, let reason): return .linkDown(id, reason: reason)
+            case .rejected(let reason): return .rejected(reason)
+            }
         }
         for memberID in peers.keys.sorted() {
             guard var peer = peers[memberID], peer.invalidatedReason == nil else { continue }
             let reason: MatchRoomMultilinkAbortReason?
             if registry.availableLinks(for: memberID).isEmpty {
                 reason = .allLinksLost
-            } else if peer.lastFreshPeerAt == nil
-                        || now < peer.lastFreshPeerAt!
+            } else if peer.lastFreshPeerAt == nil || now < peer.lastFreshPeerAt!
                         || now - peer.lastFreshPeerAt! >= timings.peerTimeout {
                 reason = .heartbeatExpired
-            } else if peer.lastStateAt == nil
-                        || now < peer.lastStateAt!
+            } else if peer.lastStateAt == nil || now < peer.lastStateAt!
                         || now - peer.lastStateAt! >= timings.stateConfirmationTimeout {
                 reason = .stateUnconfirmed
             } else {
                 reason = nil
             }
-            guard let reason else {
-                peer.presence = .online
+            if let reason {
+                effects.append(contentsOf: failPeer(memberID, reason: reason, at: now))
+            } else {
+                if peer.presence != .unknown { peer.presence = .online }
                 peers[memberID] = peer
-                continue
             }
-            peer.isReady = false
-            peer.participatingMatchID = nil
-            peer.presence = .offline
-            peers[memberID] = peer
-            effects.append(.localDisableAndAbort(memberID, reason))
-            effects.append(.clearReady(memberID))
-            effects.append(.peerOffline(memberID, reason))
         }
         return effects
     }

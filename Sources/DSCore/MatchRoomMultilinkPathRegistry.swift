@@ -66,6 +66,7 @@ public enum MatchRoomMultilinkPath {
     public enum Effect: Hashable, Sendable {
         case enqueue(Outbound)
         case linkDown(LinkID, reason: String)
+        case rejected(String)
     }
 
     public struct Snapshot: Hashable, Sendable {
@@ -85,6 +86,11 @@ public enum MatchRoomMultilinkPath {
 }
 
 public struct MatchRoomMultilinkPathRegistry: Sendable {
+    private struct LinkKey: Hashable, Sendable {
+        var memberID: MatchRoomMemberID
+        var kind: MatchRoomMultilinkPath.Kind
+    }
+
     private struct Link: Sendable {
         var id: MatchRoomMultilinkPath.LinkID
         var state: MatchRoomMultilinkPath.State = .available
@@ -95,6 +101,8 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
 
     public let limits: MatchRoomMultilinkPath.Limits
     private var links: [MatchRoomMultilinkPath.LinkID: Link] = [:]
+    private var highestInstances: [LinkKey: UInt64] = [:]
+    private var pendingEffects: [MatchRoomMultilinkPath.Effect] = []
     private var nextOutboundID: UInt64 = 1
 
     public init(limits: MatchRoomMultilinkPath.Limits) {
@@ -104,35 +112,58 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
 
     @discardableResult
     public mutating func register(_ id: MatchRoomMultilinkPath.LinkID, at now: TimeInterval) -> Bool {
-        guard id.instanceID != 0, now.isFinite else { return false }
-        let siblings = links.values.filter { $0.id.memberID == id.memberID && $0.id.kind == id.kind }
-        if siblings.contains(where: { $0.id != id && $0.id.instanceID >= id.instanceID }) { return false }
-        for sibling in siblings where sibling.id != id { links.removeValue(forKey: sibling.id) }
+        guard id.instanceID != 0, now.isFinite, links[id]?.state != .down,
+              links[id]?.state != .protocolConflict else { return false }
+        let key = LinkKey(memberID: id.memberID, kind: id.kind)
+        if links[id] == nil, let highest = highestInstances[key], id.instanceID <= highest { return false }
+        if let highest = highestInstances[key], id.instanceID < highest { return false }
         if links[id] == nil { links[id] = Link(id: id, lastPacketAt: now) }
-        links[id]?.state = .available
+        activate(id)
         return true
     }
 
     @discardableResult
     public mutating func registerConnecting(_ id: MatchRoomMultilinkPath.LinkID, at now: TimeInterval) -> Bool {
         guard id.instanceID != 0, now.isFinite, links[id] == nil else { return false }
-        let siblings = links.values.filter { $0.id.memberID == id.memberID && $0.id.kind == id.kind }
-        if siblings.contains(where: { $0.id.instanceID >= id.instanceID }) { return false }
-        for sibling in siblings { links.removeValue(forKey: sibling.id) }
+        let key = LinkKey(memberID: id.memberID, kind: id.kind)
+        if let highest = highestInstances[key], id.instanceID <= highest { return false }
+        highestInstances[key] = id.instanceID
         links[id] = Link(id: id, state: .connecting, lastPacketAt: now)
         return true
     }
 
     @discardableResult
     public mutating func markAvailable(_ id: MatchRoomMultilinkPath.LinkID, at now: TimeInterval) -> Bool {
-        guard now.isFinite, links[id] != nil else { return false }
-        links[id]?.state = .available
+        guard now.isFinite, let link = links[id], link.state != .down,
+              link.state != .protocolConflict,
+              highestInstances[LinkKey(memberID: id.memberID, kind: id.kind)] == id.instanceID else { return false }
+        activate(id)
         return true
+    }
+
+    private mutating func activate(_ id: MatchRoomMultilinkPath.LinkID) {
+        highestInstances[LinkKey(memberID: id.memberID, kind: id.kind)] = id.instanceID
+        let siblings = links.values.map(\.id).filter {
+            $0.memberID == id.memberID && $0.kind == id.kind && $0 != id
+        }
+        for sibling in siblings { takeDown(sibling, state: .down, reason: "replaced") }
+        links[id]?.state = .available
+    }
+
+    private mutating func takeDown(_ id: MatchRoomMultilinkPath.LinkID,
+                                   state: MatchRoomMultilinkPath.State, reason: String,
+                                   reports: Bool = true) {
+        guard var link = links[id], link.state != .down, link.state != .protocolConflict else { return }
+        link.state = state
+        link.outbox.removeAll()
+        link.queuedBytes = 0
+        links[id] = link
+        if reports { pendingEffects.append(.linkDown(id, reason: reason)) }
     }
 
     public mutating func remove(_ id: MatchRoomMultilinkPath.LinkID, at now: TimeInterval) {
         guard now.isFinite else { return }
-        links.removeValue(forKey: id)
+        takeDown(id, state: .down, reason: "removed")
     }
 
     public func availableLinks(for memberID: MatchRoomMemberID) -> [MatchRoomMultilinkPath.LinkID] {
@@ -159,8 +190,11 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
     }
 
     public mutating func send(_ frame: MatchRoomMultilinkProtocol.Frame,
-                              to memberID: MatchRoomMemberID, at now: TimeInterval) -> [MatchRoomMultilinkPath.Effect] {
-        guard now.isFinite, let encoded = try? MatchRoomMultilinkCodec.encode(frame) else { return [] }
+                              to memberID: MatchRoomMemberID,
+                              only allowedLinks: Set<MatchRoomMultilinkPath.LinkID>? = nil,
+                              at now: TimeInterval) -> [MatchRoomMultilinkPath.Effect] {
+        guard now.isFinite else { return [.rejected("invalidTimestamp")] }
+        guard let encoded = try? MatchRoomMultilinkCodec.encode(frame) else { return [.rejected("malformedFrame")] }
         let critical: Bool
         switch frame {
         case .ordinary(let message): critical = message.kind.isCritical
@@ -168,6 +202,7 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
         }
         var effects: [MatchRoomMultilinkPath.Effect] = []
         for link in availableLinks(for: memberID) {
+            if let allowedLinks, !allowedLinks.contains(link) { continue }
             if enqueue(encoded, on: link, critical: critical, at: now, effects: &effects), !critical { break }
         }
         return effects
@@ -178,7 +213,7 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
                                   effects: inout [MatchRoomMultilinkPath.Effect]) -> Bool {
         guard var link = links[id] else { return false }
         if link.outbox.count >= limits.maxFrames || link.queuedBytes + encoded.count > limits.maxBytes {
-            links.removeValue(forKey: id)
+            takeDown(id, state: .down, reason: "queueOverflow", reports: false)
             effects.append(.linkDown(id, reason: "queueOverflow"))
             return false
         }
@@ -212,22 +247,44 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
             let removed = link.outbox.remove(at: index)
             link.queuedBytes -= removed.encoded.count
             links[id] = link
-            remove(id, at: now)
+            takeDown(id, state: .down, reason: reason, reports: false)
             return [.linkDown(id, reason: reason)]
         }
         return []
     }
 
+    public mutating func markProtocolConflict(for memberID: MatchRoomMemberID, reason: String) {
+        let candidates: [MatchRoomMultilinkPath.LinkID] = links.values.map(\.id).filter {
+            $0.memberID == memberID
+        }
+        let ids = candidates.sorted { first, second in
+            first.kind.priority == second.kind.priority
+                ? first.instanceID < second.instanceID : first.kind.priority < second.kind.priority
+        }
+        for id in ids { takeDown(id, state: .protocolConflict, reason: reason) }
+    }
+
+    public mutating func removePeer(memberID: MatchRoomMemberID) {
+        links = links.filter { $0.key.memberID != memberID }
+        highestInstances = highestInstances.filter { $0.key.memberID != memberID }
+        pendingEffects.removeAll {
+            if case .linkDown(let id, _) = $0 { return id.memberID == memberID }
+            return false
+        }
+    }
+
     public mutating func poll(at now: TimeInterval) -> [MatchRoomMultilinkPath.Effect] {
         guard now.isFinite else { return [] }
-        var effects: [MatchRoomMultilinkPath.Effect] = []
-        for (id, link) in links {
-            guard let oldest = link.outbox.first, now >= oldest.enqueuedAt,
+        var effects = pendingEffects
+        pendingEffects.removeAll()
+        for (id, link) in links.sorted(by: {
+            $0.key.kind.priority == $1.key.kind.priority
+                ? $0.key.instanceID < $1.key.instanceID : $0.key.kind.priority < $1.key.kind.priority
+        }) {
+            guard link.state == .available, let oldest = link.outbox.first, now >= oldest.enqueuedAt,
                   now - oldest.enqueuedAt > limits.maxAge else { continue }
+            takeDown(id, state: .down, reason: "queueStalled", reports: false)
             effects.append(.linkDown(id, reason: "queueStalled"))
-        }
-        for effect in effects {
-            if case .linkDown(let id, _) = effect { links.removeValue(forKey: id) }
         }
         return effects
     }

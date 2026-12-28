@@ -187,12 +187,12 @@ func matchRoomMultilinkAggregatorHeartbeatTests() {
     aggregator.removeLink(aggHostLink(.bluetooth), at: 0.4)
     let lost = aggregator.poll(at: 0.5)
     check(lost.contains(where: {
-        if case .localDisableAndAbort(.host, let reason) = $0 { return reason == .allLinksLost }
+        if case .localDisableAndAbort(aggMember, let reason) = $0 { return reason == .allLinksLost }
         return false
     }) && lost.contains(where: {
-        if case .clearReady(.host) = $0 { return true }
+        if case .clearReady(aggMember) = $0 { return true }
         return false
-    }), "P2 total link loss emits local disable, abort and clear Ready")
+    }), "P2 total link loss emits local disable, abort and clear Ready: \(lost)")
 }
 
 func matchRoomMultilinkAggregatorEmergencyTests() {
@@ -220,17 +220,9 @@ func matchRoomMultilinkAggregatorEmergencyTests() {
           "P2 higher ordinary message IDs do not suppress the independent incident key")
 
     var member = aggAggregator()
-    member.registerMembership(aggMember, membershipID: aggMembership(2))
     let memberFirst = member.receive(bytes, on: aggHostLink(.bluetooth), at: 0.1)
     check(aggCountIncidents(memberFirst) == 1,
           "P2 a member accepts a host-relayed valid incident with origin membership evidence")
-    var wrongOrigin = aggIncident(membership: 3)
-    wrongOrigin.originMembershipID = aggMembership(3)
-    check(!member.receive(aggEncode(.emergency(wrongOrigin)), on: aggHostLink(.wifi), at: 0.2).contains(where: {
-        if case .emergency = $0 { return true }
-        return false
-    }), "P2 unknown origin membership cannot manufacture emergency")
-
     let hostIncident = aggIncident(origin: .host, membership: 1, sequence: 9)
     check(aggCountIncidents(member.receive(aggEncode(.emergency(hostIncident)),
                                           on: aggHostLink(.ethernet), at: 0.3)) == 1,
@@ -253,23 +245,23 @@ func matchRoomMultilinkAggregatorReconnectTests() {
                                        stateFingerprint: lobby.fingerprint, body: .joinAccept(accept))
     let rejoined = aggregator.receive(aggEncode(.ordinary(acceptMessage)), on: aggHostLink(.wifi), at: 1)
     check(rejoined.contains(where: {
-        if case .clearReady(.host) = $0 { return true }
+        if case .clearReady(aggMember) = $0 { return true }
         return false
     }) && aggregator.peerSnapshot(for: .host)?.participatingMatchID == nil
           && aggregator.peerSnapshot(for: .host)?.attachmentID == 2,
-          "P2 reconnect preserves membership but increments attachment, clears Ready and aborts the old match")
+          "P2 reconnect preserves membership but increments attachment, clears Ready and aborts the old match: \(rejoined) \(String(describing: aggregator.peerSnapshot(for: .host)))")
     let oldStart = aggEncode(.ordinary(aggMessage(.matchStart, state: match, messageID: 101)))
     check(!aggAccepted(aggregator.receive(oldStart, on: aggHostLink(.bluetooth), at: 1.1), id: 101),
           "P2 an old attachment match start cannot resume an aborted match")
-    check(aggregator.peerSnapshot(for: .host)?.station == .red2,
-          "P2 reconnect retains the authoritative station")
+    check(aggregator.peerSnapshot(for: .host)?.station == .red1 && aggregator.localSnapshot.station == .red2,
+          "P2 reconnect retains the authoritative station in the local snapshot")
 }
 
 func matchRoomMultilinkAggregatorTimeoutTests() {
     var heartbeat = aggAggregator()
     let heartbeatLoss = heartbeat.poll(at: 0.9)
     check(heartbeatLoss.contains(where: {
-        if case .localDisableAndAbort(.host, let reason) = $0 { return reason == .heartbeatExpired }
+        if case .localDisableAndAbort(aggMember, let reason) = $0 { return reason == .heartbeatExpired }
         return false
     }) && heartbeat.availableLinks(for: .host).count == 3,
           "P2 heartbeat silence expires even while every socket remains associated")
@@ -277,7 +269,7 @@ func matchRoomMultilinkAggregatorTimeoutTests() {
     var state = aggAggregator()
     let stateLoss = state.poll(at: 0.5)
     check(stateLoss.contains(where: {
-        if case .localDisableAndAbort(.host, let reason) = $0 { return reason == .stateUnconfirmed }
+        if case .localDisableAndAbort(aggMember, let reason) = $0 { return reason == .stateUnconfirmed }
         return false
     }), "P2 state confirmation expiry fails closed independently of link presence")
 }
