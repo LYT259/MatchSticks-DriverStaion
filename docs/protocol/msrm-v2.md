@@ -1,6 +1,6 @@
 # MSRM v2 多路房间协议（P1）
 
-本文是 ADR-0031 的 P1 工程契约。当前交付范围只有 `DSCore` 中的类型、严格编解码、身份生命周期、心跳证明和能力协商。P2 汇聚器已由 PR #577 交付，P3 传输适配和 P4 本机安全适配仍分阶段实施；P5 只读状态契约由 PR #553 交付，P2 权威输入到 P5 视图的只读投影见 [msrm-v2-p5-projection.md](msrm-v2-p5-projection.md)，尚未接入 `MatchRoomBridge` 运行态。
+本文是 ADR-0031 的 P1 工程契约。当前交付范围只有 `DSCore` 中的类型、严格编解码、身份生命周期、心跳证明和能力协商。P2 汇聚器已由 PR #577 交付，P3 传输适配已由 PR #596 交付（见 [msrm-v2-transport.md](msrm-v2-transport.md)），P4 与 P2 汇聚器的桥接仍在实施；P5 只读状态契约由 PR #553 交付，P2 权威输入到 P5 视图的只读投影见 [msrm-v2-p5-projection.md](msrm-v2-p5-projection.md)，尚未接入 `MatchRoomBridge` 运行态。
 
 ## 1. 外框与版本
 
