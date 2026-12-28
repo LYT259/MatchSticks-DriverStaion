@@ -1722,3 +1722,254 @@ func matchRoomSafetyReadOnlyContractTests() {
           && directEmergency.incidentSequence == "1",
           "localRoomViewEmergency 输出与 P5 RoomViewEmergency 完全对齐")
 }
+
+// MARK: - 套件 7：MSRM v2 P1 真实协议与线缆编解码正式对接回归
+
+func matchRoomSafetyMSRMv2WireIntegrationTests() {
+    let roomID = MatchRoomID(rawValue: 0x00A1_B2C3_D4E5_F607)
+    let hostMember = MatchRoomMemberID.host
+    let member2 = safetyMemberID(2)
+    let member3 = safetyMemberID(3)
+    let hostM = safetyMembership(101)
+    let m2 = safetyMembership(102)
+    let m3 = safetyMembership(103)
+
+    // 7A. MembershipID / Incident / EmergencyState 1:1 无损互转
+    let msrmHostM = hostM.msrmV2MembershipID
+    check(MatchRoomMembershipID(msrmHostM) == hostM && msrmHostM.uuidString == hostM.uuidString,
+          "P4 <-> P1 MembershipID 逐字节与 UUID 文本无损互转")
+    let sampleIncident = MatchRoomEmergencyIncident(roomID: roomID, originMemberID: member2,
+                                                    originMembershipID: m2, incidentSequence: 7)
+    let msrmIncident = sampleIncident.msrmV2Incident
+    check(MatchRoomEmergencyIncident(msrmIncident) == sampleIncident && msrmIncident.isWellFormed,
+          "P4 <-> P1 Incident 逐字段无损互转")
+    for state in [MatchRoomEmergencyPeerState.latched, .notLatched, .unknown] {
+        check(MatchRoomEmergencyPeerState(state.msrmV2EmergencyState) == state,
+              "P4 <-> P1 EmergencyState 无损互转（\(state.rawValue)）")
+    }
+    let badZeroSeq = MatchRoomMultilinkProtocol.Incident(roomID: roomID, originMemberID: member2,
+                                                         originMembershipID: m2.msrmV2MembershipID,
+                                                         incidentSequence: 0)
+    check(MatchRoomEmergencyIncident(badZeroSeq) == nil, "序号为 0 的非法 P1 Incident 拒绝转换为 P4 Incident")
+
+    // 7B. 成员按 Space -> 编码标准 50 字节 MSRM v2 急停帧 -> 房主先本机停机再转发 -> 成员 3 经三路收帧幂等去重
+    let order = OrderedEventLog()
+    let hostSink = MockLocalSafetySink(label: "v2Host", log: order)
+    let hostPort = RecordingEmergencyTransportPort(label: "v2HostTx", log: order)
+    let hostAdapter = MatchRoomSafetyAdapter(sink: hostSink, transportPort: hostPort,
+                                             dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true)
+    hostAdapter.activateHostRoom(roomID: roomID, membershipID: hostM)
+    hostAdapter.registerPeer(memberID: member2, membershipID: m2, online: true)
+    hostAdapter.registerPeer(memberID: member3, membershipID: m3, online: true)
+
+    let m2Sink = MockLocalSafetySink(label: "v2M2", log: order)
+    let m2Port = RecordingEmergencyTransportPort(label: "v2M2Tx", log: order)
+    let m2Adapter = MatchRoomSafetyAdapter(sink: m2Sink, transportPort: m2Port,
+                                           dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true)
+    m2Adapter.activateMemberRoom(roomID: roomID, memberID: member2, membershipID: m2, hostMembershipID: hostM)
+
+    let m3Sink = MockLocalSafetySink(label: "v2M3", log: order)
+    let m3Port = RecordingEmergencyTransportPort(label: "v2M3Tx", log: order)
+    let m3Adapter = MatchRoomSafetyAdapter(sink: m3Sink, transportPort: m3Port,
+                                           dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true)
+    m3Adapter.activateMemberRoom(roomID: roomID, memberID: member3, membershipID: m3, hostMembershipID: hostM)
+
+    // 先构造一条高序号普通 MSRM v2 房间状态帧（revision=120, messageID=500），证明普通帧绝不吞掉低序号急停
+    guard let ordinaryState = MatchRoomMultilinkProtocol.State.initial(
+        memberIDs: [hostMember, member2, member3], revision: 120
+    ) else {
+        check(false, "构造 P1 初始房间状态失败")
+        return
+    }
+    let ordinaryKey = MatchRoomMultilinkProtocol.MessageKey(
+        roomID: roomID, senderID: hostMember, membershipID: hostM.msrmV2MembershipID,
+        attachmentID: 1, messageID: 500
+    )
+    let ordinaryMessage = MatchRoomMultilinkProtocol.Message(
+        direction: .hostToMember, key: ordinaryKey, kind: .snapshot,
+        revision: ordinaryState.revision, stateFingerprint: ordinaryState.fingerprint,
+        body: .state(ordinaryState)
+    )
+    guard let ordinaryWire = try? MatchRoomMultilinkCodec.encode(.ordinary(ordinaryMessage)) else {
+        check(false, "编码高序号普通 MSRM v2 状态帧失败")
+        return
+    }
+    if case .failure(.notEmergencyFrame) = m3Adapter.receiveMSRMv2WireFrame(
+        ordinaryWire, receivedVia: .ethernet, deliveredByMemberID: hostMember,
+        deliveredByMembershipID: hostM.msrmV2MembershipID
+    ) {
+        check(!m3Adapter.readOnlySafetySnapshot().stopSemantics.roomGlobalEmergencyLatched, "普通 MSRM v2 状态帧被急停入口拒绝且不触发急停")
+    } else {
+        check(false, "普通 MSRM v2 帧应返回 .notEmergencyFrame")
+    }
+
+    // 成员 2 按下 Space（低序号 incidentSequence=1）
+    order.reset()
+    check(m2Adapter.handleStopKey(.space, source: .global) == .roomGlobalEmergency, "成员 2 Space 触发全场急停")
+    guard let m2Outbound = m2Port.outbounds.first,
+          let wireBytes = try? m2Outbound.encodeMSRMv2WireFrame() else {
+        check(false, "成员 2 急停出站编码 MSRM v2 线缆帧失败")
+        return
+    }
+    check(wireBytes.count == 50
+          && Array(wireBytes.prefix(10)) == [0x4D, 0x53, 0x52, 0x4D, 0x02, 0x02, 0x01, 0x00, 0x00, 0x24],
+          "编码产出标准 50 字节 MSRM v2 急停帧头（magic=MSRM, ver=2, ch=2, type=1, len=36）")
+    check(MatchRoomMultilinkCodec.decode(wireBytes) == .success(.emergency(m2Outbound.incident.msrmV2Incident)),
+          "MatchRoomMultilinkCodec 解码与源 Incident 逐字节一致")
+
+    // 畸形帧（篡改 CRC / 截断 / 尾随字节 / 错误成员转发）全部 fail-closed
+    var badCRC = wireBytes
+    badCRC[badCRC.count - 1] ^= 0xFF
+    if case .failure(.protocolDecodeError(.checksumMismatch)) = hostAdapter.receiveMSRMv2WireFrame(
+        badCRC, receivedVia: .wifi, deliveredByMemberID: member2, deliveredByMembershipID: m2.msrmV2MembershipID
+    ) {
+        check(!hostAdapter.readOnlySafetySnapshot().stopSemantics.roomGlobalEmergencyLatched, "CRC 损坏的急停线缆帧被拒绝且不误锁存")
+    } else {
+        check(false, "CRC 损坏帧应返回 checksumMismatch")
+    }
+    if case .failure(.protocolDecodeError(.truncated)) = hostAdapter.receiveMSRMv2WireFrame(
+        wireBytes.dropLast(), receivedVia: .bluetooth, deliveredByMemberID: member2, deliveredByMembershipID: m2.msrmV2MembershipID
+    ) {
+        check(!hostAdapter.readOnlySafetySnapshot().stopSemantics.roomGlobalEmergencyLatched, "截断急停帧被拒绝")
+    } else {
+        check(false, "截断急停帧应返回 truncated")
+    }
+    // 成员 2 试图直接把线缆帧发给成员 3（非房主转发）必须被拒绝
+    if case .success(.rejected(.memberRelayForbidden)) = m3Adapter.receiveMSRMv2WireFrame(
+        wireBytes, receivedVia: .wifi, deliveredByMemberID: member2, deliveredByMembershipID: m2.msrmV2MembershipID
+    ) {
+        check(!m3Adapter.readOnlySafetySnapshot().stopSemantics.roomGlobalEmergencyLatched, "成员间私自转发 MSRM v2 急停线缆帧被成员 3 拒绝")
+    } else {
+        check(false, "非房主转发应被拒绝")
+    }
+
+    // 房主经 Wi-Fi 收到成员 2 的标准 50 字节急停帧：先完成本机安全停机，再转发给成员 3
+    order.reset()
+    let hostRx = hostAdapter.receiveMSRMv2WireFrame(
+        wireBytes, receivedVia: .wifi, deliveredByMemberID: member2, deliveredByMembershipID: m2.msrmV2MembershipID
+    )
+    if case .success(.appliedNew(let inc, let targets)) = hostRx {
+        check(inc.incidentSequence == 1 && targets == [member2, member3],
+              "房主采纳低序号急停并向全部在房成员 [member2, member3] 转发")
+    } else {
+        check(false, "房主收成员 2 MSRM v2 急停线缆帧失败：\(hostRx)")
+    }
+    let hostSinkIdx = order.all.firstIndex { $0.hasPrefix("v2Host:sink.emergency:") }
+    let hostRelayIdx = order.all.firstIndex(of: "v2HostTx:transport.enqueue")
+    check(hostSinkIdx != nil && hostRelayIdx != nil && hostSinkIdx! < hostRelayIdx!,
+          "房主收到 MSRM v2 急停帧后严格先执行本机安全再转发（\(order.all)）")
+
+    // 房主把出站转发编码回 MSRM v2 线缆帧：发起者成员 2 收到回传副本幂等去重，成员 3 经三路首包锁存、后包去重
+    guard let relayOutbound = hostPort.outbounds.first,
+          let relayWire = try? relayOutbound.encodeMSRMv2WireFrame() else {
+        check(false, "房主转发急停编码失败")
+        return
+    }
+    check(relayWire == wireBytes, "房主转发保持同一事件键与完全相同的 50 字节 MSRM v2 急停帧")
+    if case .success(.duplicateIgnored) = m2Adapter.receiveMSRMv2WireFrame(
+        relayWire, receivedVia: .ethernet, deliveredByMemberID: hostMember, deliveredByMembershipID: hostM.msrmV2MembershipID
+    ) {
+        check(m2Sink.emergencyCallCount == 1 && m2Adapter.readOnlySafetySnapshot().stopSemantics.roomGlobalEmergencyLatched,
+              "发起者成员 2 收到房主回传 MSRM v2 急停帧幂等去重且保持锁存")
+    } else {
+        check(false, "成员 2 收到房主回传急停帧应幂等去重")
+    }
+    let m3First = m3Adapter.receiveMSRMv2WireFrame(
+        relayWire, receivedVia: .bluetooth, deliveredByMemberID: hostMember, deliveredByMembershipID: hostM.msrmV2MembershipID
+    )
+    let m3DupEth = m3Adapter.receiveMSRMv2WireFrame(
+        relayWire, receivedVia: .ethernet, deliveredByMemberID: hostMember, deliveredByMembershipID: hostM.msrmV2MembershipID
+    )
+    let m3DupWifi = m3Adapter.receiveMSRMv2WireFrame(
+        relayWire, receivedVia: .wifi, deliveredByMemberID: hostMember, deliveredByMembershipID: hostM.msrmV2MembershipID
+    )
+    if case .success(.appliedNew) = m3First,
+       case .success(.duplicateIgnored) = m3DupEth,
+       case .success(.duplicateIgnored) = m3DupWifi {
+        check(m3Sink.emergencyCallCount == 1 && m3Adapter.readOnlySafetySnapshot().stopSemantics.roomGlobalEmergencyLatched,
+              "成员 3 收到三路 MSRM v2 急停线缆帧只触发一次本机锁存且保持锁存")
+    } else {
+        check(false, "成员 3 三路急停线缆去重结果异常")
+    }
+
+    // SafetyReport 单向只读语义：对端汇报 notLatched 绝不解除本机锁存
+    check(m3Adapter.localMSRMv2SafetyReport(robotConnection: .connected, robotLinkKind: .ethernet).emergency == .latched,
+          "localMSRMv2SafetyReport 如实导出 .latched")
+    m3Adapter.recordPeerMSRMv2SafetyReport(
+        MatchRoomMultilinkProtocol.SafetyReport(robotConnection: .connected, robotLinkKind: .wifi, emergency: .notLatched),
+        for: hostMember
+    )
+    check(m3Adapter.readOnlySafetySnapshot().stopSemantics.roomGlobalEmergencyLatched, "对端 MSRM v2 SafetyReport(.notLatched) 绝不解除本机急停锁存")
+
+    // 人工复位保留去重历史：房主重连补送旧线缆帧不重复触发，新事件（seq=2）立即再次锁存
+    check(m3Adapter.performManualLocalReset(), "成员 3 本机人工复位成功")
+    check(m3Adapter.localMSRMv2SafetyReport().emergency == .notLatched, "复位后 localMSRMv2SafetyReport 变为 .notLatched")
+    // 房主确认成员 3 重连后补送旧帧，且附带 isReconnectReplay=true
+    let replays = hostAdapter.onHostPeerReconnected(memberID: member3, membershipID: m3)
+    check(replays.count == 1, "房主重连为成员 3 补送 1 条有效急停事件")
+    if let replayWire = try? replays[0].encodeMSRMv2WireFrame(),
+       case .success(.duplicateIgnored) = m3Adapter.receiveMSRMv2WireFrame(
+           replayWire, receivedVia: .ethernet, deliveredByMemberID: hostMember,
+           deliveredByMembershipID: hostM.msrmV2MembershipID, attachmentID: 2, isReconnectReplay: true
+       ) {
+        check(!m3Adapter.readOnlySafetySnapshot().stopSemantics.roomGlobalEmergencyLatched, "人工复位后收到重连补送的旧 MSRM v2 急停帧被去重忽略")
+    } else {
+        check(false, "重连补送旧帧去重失败")
+    }
+    let secondIncident = MatchRoomMultilinkProtocol.Incident(
+        roomID: roomID, originMemberID: hostMember, originMembershipID: hostM.msrmV2MembershipID, incidentSequence: 1
+    )
+    let m3Second = m3Adapter.receiveMSRMv2EmergencyIncident(
+        secondIncident, receivedVia: .wifi, deliveredByMemberID: hostMember, deliveredByMembershipID: hostM.msrmV2MembershipID
+    )
+    if case .appliedNew(let inc2, _) = m3Second {
+        check(inc2.originMemberID == hostMember && m3Adapter.readOnlySafetySnapshot().stopSemantics.roomGlobalEmergencyLatched,
+              "新 MSRM v2 急停事件（房主触发）立即再次锁存成员 3")
+    } else {
+        check(false, "新 MSRM v2 急停事件应再次锁存")
+    }
+
+    // 7C. 端到端真实线缆回环：标准 50 字节 MSRM v2 急停帧 -> CoreBridge -> DSClient -> 本机回环 NI UDP 应答器
+    let robot = SafetyLoopbackRobot(log: nil)
+    guard robot.start() else {
+        check(false, "P1-P4 回环 NI 应答器启动失败")
+        return
+    }
+    defer { robot.stop() }
+    let client = DSClient()
+    client.updateConfig {
+        $0.manualIP = "127.0.0.1"
+        $0.controlPort = robot.controlPort
+        $0.responsePort = 0
+        $0.tcpPort = 0
+    }
+    let bridge = CoreBridge(client: client)
+    bridge.setProbeSession(true)
+    _ = bridge.configure(team: 0, manualIP: "127.0.0.1", protocolKind: 0)
+    bridge.start()
+    defer { bridge.stop() }
+
+    check(waitWithHeartbeat(bridge, timeout: 3.0) {
+        (try? AIJSON.decode(bridge.pollJSON()))?["commState"] == "connected"
+    }, "P1-P4 回环 NI 应答器与真实 CoreBridge 建立通信")
+    bridge.setControl(enabled: true, estop: false, mode: 0, alliance: 0)
+    check(waitWithHeartbeat(bridge, timeout: 2.0) { robot.samples.contains { $0.enabled && !$0.estop } },
+          "P1-P4 回环 NI 应答器观测到使能包")
+
+    let coreAdapter = MatchRoomSafetyAdapter(sink: CoreBridgeRoomSafetySink(core: bridge),
+                                             dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true)
+    coreAdapter.activateMemberRoom(roomID: roomID, memberID: member3, membershipID: m3, hostMembershipID: hostM)
+    let wireRx = coreAdapter.receiveMSRMv2WireFrame(
+        relayWire, receivedVia: .ethernet, deliveredByMemberID: hostMember, deliveredByMembershipID: hostM.msrmV2MembershipID
+    )
+    if case .success(.appliedNew) = wireRx {
+        check(!bridge.currentSnapshot.control.enabled && bridge.currentSnapshot.control.estop,
+              "真实 50 字节 MSRM v2 急停线缆帧立即使 CoreBridge 当帧落失能并锁存 estop=1")
+        check(waitWithHeartbeat(bridge, timeout: 2.0) { robot.samples.contains { !$0.enabled && $0.estop } },
+              "回环 NI 应答器观测到由 MSRM v2 急停线缆帧触发的 enabled=0 && estop=1 控制包")
+        check(!robot.samples.contains { $0.enabled && $0.estop },
+              "P1-P4 回环线缆上绝不存在 enabled=1 && estop=1 的非法组合包")
+    } else {
+        check(false, "CoreBridge 接收标准 MSRM v2 急停线缆帧失败：\(wireRx)")
+    }
+}

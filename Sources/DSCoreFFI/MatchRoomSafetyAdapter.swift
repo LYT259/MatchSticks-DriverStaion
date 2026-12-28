@@ -757,6 +757,85 @@ public final class MatchRoomSafetyAdapter: @unchecked Sendable {
         }
     }
 
+    /// 正式对接 MSRM v2 P1 急停事件结构：由多路传输层在连接级来源校验后直接交付。
+    @discardableResult
+    public func receiveMSRMv2EmergencyIncident(
+        _ incident: MatchRoomMultilinkProtocol.Incident,
+        receivedVia link: MatchRoomEmergencyLinkKind,
+        deliveredByMemberID: MatchRoomMemberID,
+        deliveredByMembershipID: MatchRoomMultilinkProtocol.MembershipID,
+        attachmentID: UInt64 = 1,
+        isReconnectReplay: Bool = false
+    ) -> MatchRoomIncomingEmergencyResult {
+        guard let mapped = MatchRoomEmergencyIncident(incident) else {
+            emitTrace(.invalidEmergencyRejected(.invalidIncident))
+            return .rejected(.invalidIncident)
+        }
+        let envelope = MatchRoomEmergencyEnvelope(
+            envelopeRoomID: mapped.roomID,
+            transportSenderID: deliveredByMemberID,
+            transportMembershipID: MatchRoomMembershipID(deliveredByMembershipID),
+            attachmentID: attachmentID,
+            linkKind: link,
+            incident: mapped,
+            isReconnectReplay: isReconnectReplay
+        )
+        return receiveNetworkEmergency(envelope)
+    }
+
+    /// 正式对接 MSRM v2 P1 二进制线缆帧：直接复用 `MatchRoomMultilinkCodec` 严格解码，仅对独立急停频道触发本机安全。
+    @discardableResult
+    public func receiveMSRMv2WireFrame(
+        _ wireData: Data,
+        receivedVia link: MatchRoomEmergencyLinkKind,
+        deliveredByMemberID: MatchRoomMemberID,
+        deliveredByMembershipID: MatchRoomMultilinkProtocol.MembershipID,
+        attachmentID: UInt64 = 1,
+        isReconnectReplay: Bool = false
+    ) -> Result<MatchRoomIncomingEmergencyResult, MatchRoomEmergencyWireDecodeError> {
+        switch MatchRoomEmergencyEnvelope.decodeMSRMv2WireFrame(
+            wireData,
+            receivedVia: link,
+            deliveredByMemberID: deliveredByMemberID,
+            deliveredByMembershipID: MatchRoomMembershipID(deliveredByMembershipID),
+            attachmentID: attachmentID,
+            isReconnectReplay: isReconnectReplay
+        ) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let envelope):
+            return .success(receiveNetworkEmergency(envelope))
+        }
+    }
+
+    /// 导出本机当前急停锁存状态供 MSRM v2 P1 `SafetyReport`（`safetyState` 消息）只读上报；绝不包含远程复位语义。
+    public func localMSRMv2SafetyReport(
+        robotConnection: MatchRoomMultilinkProtocol.RobotConnection = .unknown,
+        robotLinkKind: MatchRoomMultilinkProtocol.RobotLinkKind = .unknown
+    ) -> MatchRoomMultilinkProtocol.SafetyReport {
+        let state: MatchRoomMultilinkProtocol.EmergencyState = withSafetyLock {
+            localEmergencyLatched ? .latched : .notLatched
+        }
+        return MatchRoomMultilinkProtocol.SafetyReport(
+            robotConnection: robotConnection,
+            robotLinkKind: robotLinkKind,
+            emergency: state
+        )
+    }
+
+    /// 接收对端通过 MSRM v2 P1 `SafetyReport` 汇报的急停只读视图；绝不影响或解除本机既有锁存。
+    public func recordPeerMSRMv2SafetyReport(
+        _ report: MatchRoomMultilinkProtocol.SafetyReport,
+        for memberID: MatchRoomMemberID,
+        evidence: MatchRoomEmergencyEvidence = .hostReport
+    ) {
+        recordPeerReportedEmergency(
+            memberID: memberID,
+            state: MatchRoomEmergencyPeerState(report.emergency),
+            evidence: evidence
+        )
+    }
+
     /// 接收带新鲜度的对端自报急停展示数据。
     /// 安全底线：对端自报 notLatched 仅作展示，绝不解除本机急停锁存，也绝不清除去重历史。
     public func recordPeerReportedEmergency(memberID: MatchRoomMemberID,

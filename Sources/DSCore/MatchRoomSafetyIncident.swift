@@ -639,3 +639,119 @@ public struct MatchRoomSafetyIncidentEngine: Sendable {
         nextIncidentSequence = 1
     }
 }
+
+// MARK: - MSRM v2 Stage P1 协议与编解码正式对接（复用 MatchRoomMultilinkCodec，不另造帧格式）
+
+/// 从 MSRM v2 二进制线缆帧解码全场急停事件时的失败原因。
+public enum MatchRoomEmergencyWireDecodeError: Error, Equatable, Sendable {
+    /// 帧校验合法，但属于普通频道消息而非独立急停事件频道。
+    case notEmergencyFrame
+    /// 底层 MSRM v2 编解码器拒绝了该帧（魔数、版本、长度、CRC 或字段不合法）。
+    case protocolDecodeError(MatchRoomDecodeError)
+    /// 急停事件字段不满足非零约束。
+    case malformedIncident
+}
+
+public extension MatchRoomMembershipID {
+    /// 与 MSRM v2 P1 `MatchRoomMultilinkProtocol.MembershipID` 逐字节无损互转。
+    init(_ msrm: MatchRoomMultilinkProtocol.MembershipID) {
+        self.init(bytes: msrm.bytes)!
+    }
+
+    var msrmV2MembershipID: MatchRoomMultilinkProtocol.MembershipID {
+        MatchRoomMultilinkProtocol.MembershipID(bytes: bytes)!
+    }
+}
+
+public extension MatchRoomEmergencyIncident {
+    /// 从 MSRM v2 P1 急停事件构造；不满足非零约束时返回 nil。
+    init?(_ msrm: MatchRoomMultilinkProtocol.Incident) {
+        guard msrm.isWellFormed else { return nil }
+        self.init(
+            roomID: msrm.roomID,
+            originMemberID: msrm.originMemberID,
+            originMembershipID: MatchRoomMembershipID(msrm.originMembershipID),
+            incidentSequence: msrm.incidentSequence
+        )
+    }
+
+    var msrmV2Incident: MatchRoomMultilinkProtocol.Incident {
+        MatchRoomMultilinkProtocol.Incident(
+            roomID: roomID,
+            originMemberID: originMemberID,
+            originMembershipID: originMembershipID.msrmV2MembershipID,
+            incidentSequence: incidentSequence
+        )
+    }
+
+    /// 直接调用 P1 `MatchRoomMultilinkCodec` 编码标准 MSRM v2 急停线缆帧。
+    func encodeMSRMv2WireFrame() throws -> Data {
+        try MatchRoomMultilinkCodec.encode(.emergency(msrmV2Incident))
+    }
+}
+
+public extension MatchRoomEmergencyOutbound {
+    /// 出站意图对应的唯一急停事件键。
+    var incident: MatchRoomEmergencyIncident {
+        switch self {
+        case .sendToHost(let inc): return inc
+        case .relayToMembers(let inc, _): return inc
+        case .replayToMember(let inc, _): return inc
+        }
+    }
+
+    /// 直接将本机出站急停意图编码为标准 MSRM v2 急停线缆帧。
+    func encodeMSRMv2WireFrame() throws -> Data {
+        try incident.encodeMSRMv2WireFrame()
+    }
+}
+
+public extension MatchRoomEmergencyEnvelope {
+    /// 直接通过 P1 `MatchRoomMultilinkCodec` 解码并封装为急停入站信封；普通帧与畸形帧严格拒绝。
+    static func decodeMSRMv2WireFrame(
+        _ data: Data,
+        receivedVia link: MatchRoomEmergencyLinkKind,
+        deliveredByMemberID: MatchRoomMemberID,
+        deliveredByMembershipID: MatchRoomMembershipID,
+        attachmentID: UInt64 = 1,
+        isReconnectReplay: Bool = false
+    ) -> Result<MatchRoomEmergencyEnvelope, MatchRoomEmergencyWireDecodeError> {
+        switch MatchRoomMultilinkCodec.decode(data) {
+        case .failure(let error):
+            return .failure(.protocolDecodeError(error))
+        case .success(.ordinary):
+            return .failure(.notEmergencyFrame)
+        case .success(.emergency(let msrmIncident)):
+            guard let incident = MatchRoomEmergencyIncident(msrmIncident) else {
+                return .failure(.malformedIncident)
+            }
+            return .success(MatchRoomEmergencyEnvelope(
+                envelopeRoomID: incident.roomID,
+                transportSenderID: deliveredByMemberID,
+                transportMembershipID: deliveredByMembershipID,
+                attachmentID: attachmentID,
+                linkKind: link,
+                incident: incident,
+                isReconnectReplay: isReconnectReplay
+            ))
+        }
+    }
+}
+
+public extension MatchRoomEmergencyPeerState {
+    init(_ msrm: MatchRoomMultilinkProtocol.EmergencyState) {
+        switch msrm {
+        case .latched: self = .latched
+        case .notLatched: self = .notLatched
+        case .unknown: self = .unknown
+        }
+    }
+
+    var msrmV2EmergencyState: MatchRoomMultilinkProtocol.EmergencyState {
+        switch self {
+        case .latched: return .latched
+        case .notLatched: return .notLatched
+        case .unknown: return .unknown
+        }
+    }
+}

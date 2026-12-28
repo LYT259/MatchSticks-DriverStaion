@@ -36,7 +36,8 @@
 
 ## 并行模块协同接口
 
-- **多路协议与汇聚器（MSRM v2）**：通过 `MatchRoomEmergencyTransportPort.enqueueEmergencyOutbound(_:)` 接收本机安全完成后的出站意图（`.sendToHost` / `.relayToMembers` / `.replayToMember`）；入站来源验证通过后的急停信封通过 `MatchRoomSafetyAdapter.receiveNetworkEmergency(_:)` 交付。协议层接口稳定后只需提供 `MatchRoomMultilinkProtocol` 到 `MatchRoomEmergencyEnvelope` / `MatchRoomEmergencyOutbound` 的薄转换，不改动本层安全语义。
+- **MSRM v2 P1 协议与编解码（`MatchRoomMultilinkProtocol` / `MatchRoomMultilinkCodec`）**：已直接复用 P1 线缆编码与数据结构，不另造消息格式；`MatchRoomMembershipID`、`MatchRoomEmergencyIncident` 与 `MatchRoomEmergencyPeerState` 提供与 P1 类型的逐字节无损互转，`encodeMSRMv2WireFrame()` / `decodeMSRMv2WireFrame(...)` 直接调用 `MatchRoomMultilinkCodec`，`MatchRoomSafetyAdapter` 提供 `receiveMSRMv2EmergencyIncident(...)`、`receiveMSRMv2WireFrame(...)`、`localMSRMv2SafetyReport(...)` 与 `recordPeerMSRMv2SafetyReport(...)`。
+- **多路传输与汇聚器（MSRM v2 P2 / P3）**：通过 `MatchRoomEmergencyTransportPort.enqueueEmergencyOutbound(_:)` 接收本机安全完成后的出站意图（`.sendToHost` / `.relayToMembers` / `.replayToMember`）；后续 P2/P3 多路传输就绪后直接把线缆急停帧或 `MatchRoomMultilinkProtocol.Incident` 交给上述接口即可，不改动本层安全语义。
 - **P5 只读状态契约（`RoomStatusContract.swift`）**：通过 `localV2EmergencyInput()`、`peerV2EmergencyInput(for:)`、`localRoomViewEmergency()`、`localRoomObservation()` 与 `readOnlySafetySnapshot()` 输出只读状态；UInt64 标识全部编码为十进制字符串，完全隔离期间明确标为 `partitionedLocalOnly`，不伪造远端收到急停。
 - **独立安全回归**：`MatchRoomSafetyAdapter` 支持注入可控时钟、自定义 `MatchRoomLocalSafetySink` 与可阻塞的 `MatchRoomEmergencyTransportPort`，同时提供对接真实 `CoreBridge` 的 `CoreBridgeRoomSafetySink`。
 
@@ -49,7 +50,8 @@
 - 六节点多路场景：未分配/未 Ready/倒计时/非参赛旁观者/赛后触发、三路重复、并发触发、高普通序号下的低序号急停、单路退出与全路丢失、房主崩溃、完全分区与双向重连补送（`matchRoomSafetySixNodeScenarios`）；
 - 本机人工复位去重保留、同源乱序、房间销毁保持锁存、多线程复位与急停竞态压测（`matchRoomSafetyManualResetBoundary`）；
 - 六类停机语义、停机键真值表、真实 `CoreBridge` + `DSClient` 回环 NI 应答器与 `AISimRobot` 人类 Space 最高停机权限（`matchRoomSafetyStopSemanticsAndCoreLoop`）；
-- P4 → P5 `RoomStateViewBuilder.buildFromV2` 只读投影与 JSON 契约（`matchRoomSafetyReadOnlyContract`）。
+- P4 → P5 `RoomStateViewBuilder.buildFromV2` 只读投影与 JSON 契约（`matchRoomSafetyReadOnlyContract`）；
+- P1 MSRM v2 真实 50 字节急停线缆帧编码/解码、普通高序号消息不吞低序号急停、畸形帧/错房间 fail-closed、重连线缆补送、`SafetyReport` 单向只读隔离，以及 MSRM v2 线缆帧经 `CoreBridge` 驱动本机回环 NI UDP 实发失能急停帧（`matchRoomSafetyMSRMv2WireIntegration`）。
 
 以下项尚未验证，不得将本轮仿真或回环急停结果表述为真实机器人已物理停止：
 
