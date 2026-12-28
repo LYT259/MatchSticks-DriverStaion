@@ -572,7 +572,7 @@ func matchRoomMultilinkLifecycleReviewTests() {
     let incident = reviewIncident(origin: reviewMember)
     _ = host.receive(try! MatchRoomMultilinkCodec.encode(.emergency(incident)),
                      on: reviewLink(member: reviewMember), at: 0.1)
-    let pendingLink = reviewLink(member: reviewMember)
+    let pendingLink = reviewLink(.ethernet, member: reviewMember, instance: 2)
     let wrongMembership = host.acceptRejoin(memberID: reviewMember,
         membershipID: reviewMembership(reviewOtherMember), attachmentID: 2, only: [pendingLink], at: 1)
     let staleAttachment = host.acceptRejoin(memberID: reviewMember,
@@ -582,6 +582,9 @@ func matchRoomMultilinkLifecycleReviewTests() {
     }) && staleAttachment.contains(where: {
         if case .rejected("joinAccept") = $0 { return true }; return false
     }), "P2 review rejoin rejects wrong membership and stale attachment")
+    _ = host.preparePeerRejoin(memberID: reviewMember, membershipID: reviewMembership(reviewMember),
+                               attachmentID: 2, links: [pendingLink], at: 0.9)
+    _ = host.registerLink(pendingLink, at: 0.95)
     let accepted = host.acceptRejoin(memberID: reviewMember, membershipID: reviewMembership(reviewMember),
                                      attachmentID: 2, only: [pendingLink], at: 1)
     check(reviewOutbounds(accepted).map(\.link) == [pendingLink]
@@ -599,13 +602,13 @@ func matchRoomMultilinkLifecycleReviewTests() {
     let response = reviewHeartbeat(sender: reviewMember, attachment: 2, sequence: 1,
                                    echoAttachment: 4, echoSequence: 1,
                                    revision: state.revision, fingerprint: state.fingerprint, messageID: 1)
-    check(reviewAccepted(reviewReceive(&host, response, on: reviewLink(member: reviewMember), at: 1.1)),
+    check(reviewAccepted(reviewReceive(&host, response, on: pendingLink, at: 1.1)),
           "P2 review rejoined member heartbeat is accepted in the new attachment")
     let old = reviewHeartbeat(sender: reviewMember, attachment: 1, sequence: 1,
                               echoAttachment: 4, echoSequence: 1,
                               revision: state.revision, fingerprint: state.fingerprint, messageID: 1)
     let freshBeforeOld = host.peerSnapshot(for: reviewMember)?.lastFreshPeerAt
-    _ = reviewReceive(&host, old, on: reviewLink(member: reviewMember), at: 1.2)
+    _ = reviewReceive(&host, old, on: pendingLink, at: 1.2)
     check(host.peerSnapshot(for: reviewMember)?.lastFreshPeerAt == freshBeforeOld,
           "P2 review old member attachment cannot refresh after host accepts rejoin")
     let replay = host.incidentReplayBatch(to: reviewMember, after: nil, at: 1.2).effects
@@ -619,7 +622,7 @@ func matchRoomMultilinkLifecycleReviewTests() {
           && host.availableLinks(for: reviewMember).isEmpty
           && host.poll(at: 2).isEmpty,
           "P2 review explicit departure removes peer snapshots, links and future timeout effects")
-    let replacementPath = reviewLink(.ethernet, member: reviewMember, instance: 2)
+    let replacementPath = reviewLink(.ethernet, member: reviewMember, instance: 3)
     check(host.addPeer(memberID: reviewMember, membershipID: reviewMembership(reviewOtherMember),
                        attachmentID: 1, at: 2)
           && host.registerLink(replacementPath, at: 2),
@@ -873,8 +876,12 @@ func matchRoomMultilinkIncidentReplayReviewTests() {
     let lastFrames = Set(reviewOutbounds(second.effects).map(\.encoded))
     let lastExpected = try! MatchRoomMultilinkCodec.encode(
         .emergency(reviewIncident(origin: reviewMember, sequence: 5)))
-    check(second.isComplete && second.remaining == 0 && second.cursor?.incidentSequence == 5
-          && reviewOutbounds(second.effects).count == 3 && lastFrames == [lastExpected], "P2 second review the next batch resumes after the exact cursor and drains all links")
+    check(!second.isComplete && second.remaining == 0 && second.cursor?.incidentSequence == 5
+          && reviewOutbounds(second.effects).count == 3 && lastFrames == [lastExpected],
+          "P2 second review the next batch resumes after the exact cursor and drains all links")
+    for outbound in reviewOutbounds(second.effects) { host.completeOutbound(outbound.id, at: 1.3) }
+    check(host.incidentReplayBatch(to: reviewMember, after: second.cursor, at: 1.3).isComplete,
+          "P2 third review replay is complete only after every outbound completes")
 
     var invalidOrigin = reviewAggregator(local: reviewOtherMember)
     let invalid = reviewIncident(origin: reviewOtherMember, sequence: 0)
@@ -977,8 +984,12 @@ func matchRoomMultilinkRejoinRequestReviewTests() {
 
 func matchRoomMultilinkHostConfirmReviewTests() {
     var host = reviewAggregator(local: .host, peer: reviewMember, localAttachment: 4)
-    let link = reviewLink(.wifi, member: reviewMember)
+    let link = reviewLink(.wifi, member: reviewMember, instance: 2)
     _ = host.updateAuthoritativeState(reviewState(ready: true, revision: 6), at: 0)
+    check(host.preparePeerRejoin(memberID: reviewMember, membershipID: reviewMembership(reviewMember),
+                                 attachmentID: 2, links: [link], at: 0),
+          "P2 second review host pending fixture registers rejoin")
+    _ = host.registerLink(link, at: 0.1)
     let dirty = host.acceptRejoin(memberID: reviewMember, membershipID: reviewMembership(reviewMember),
                                   attachmentID: 2, only: [link], at: 1)
     check(dirty.contains(where: {
@@ -1012,7 +1023,10 @@ func matchRoomMultilinkConflictIsolationReviewTests() {
     for kind in MatchRoomMultilinkPath.Kind.allCases {
         _ = host.registerLink(reviewLink(kind, member: reviewOtherMember), at: 0)
     }
-    let match = reviewMatchState(id: 1, phase: .auto, revision: 8)
+    var match = reviewMatchState(id: 1, phase: .auto, revision: 8,
+                                 participants: [.host, reviewMember, reviewOtherMember])
+    match.assignments[2].station = .blue1
+    match = match.sealed()!
     _ = host.updateAuthoritativeState(match, at: 0)
     guard let start = host.makeStateMessage(.matchStart) else {
         check(false, "P2 second review conflict fixture creates matchStart")
@@ -1025,6 +1039,8 @@ func matchRoomMultilinkConflictIsolationReviewTests() {
         return
     }
     _ = healthy.receive(startBytes, on: reviewLink(), at: 0)
+    check(healthy.localSnapshot.participatingMatchID?.rawValue == 1,
+          "P2 third review conflict fixture includes the healthy member in the match")
 
     _ = reviewReceive(&host, reviewLog(sender: reviewMember, messageID: 1, text: "first"),
                       on: reviewLink(member: reviewMember), at: 0.1)
@@ -1038,36 +1054,32 @@ func matchRoomMultilinkConflictIsolationReviewTests() {
     check(host.availableLinks(for: reviewMember).isEmpty
           && host.pathSnapshots(for: reviewMember).allSatisfy { $0.state == .protocolConflict },
           "P2 second review conflict paths become unavailable and retain protocolConflict snapshots")
-    guard let hostLog = host.makeMessage(.log, body: .data(Data("host".utf8))) else {
-        check(false, "P2 second review conflict fixture creates a host log")
-        return
-    }
+    let hostLog = reviewLog(messageID: host.nextOutgoingMessageID, text: "host")
     check(host.send(.ordinary(hostLog), to: reviewMember, at: 0.3).contains(where: {
-        if case .rejected("messageConflict") = $0 { return true }; return false
+        if case .rejected("roomTerminated") = $0 { return true }; return false
     }), "P2 second review ordinary sends cannot use an invalidated peer")
     check(host.confirmedState?.phase == .finished && host.confirmedState?.revision == 9,
           "P2 second review host conflict advances authoritative state to finished")
-    guard let heartbeat = host.makeHeartbeat(to: reviewOtherMember, at: 0.4) else {
-        check(false, "P2 second review conflict fixture creates a healthy heartbeat")
-        return
-    }
-    check(heartbeat.revision == 9 && heartbeat.stateFingerprint == host.confirmedState?.fingerprint,
-          "P2 second review healthy members receive the finished revision, not the aborted old match")
+    check(host.makeHeartbeat(to: reviewOtherMember, at: 0.4) == nil
+          && host.terminatedReason == .messageConflict && host.localSnapshot.lastStateAt == 0.2,
+          "P2 third review protocol conflict terminates the room instead of half-recovering")
     let abortFrames = reviewOutbounds(conflict, member: reviewOtherMember)
     check(!abortFrames.isEmpty, "P2 second review conflict broadcasts authoritative abort to healthy members")
+    var abortApplications = 0
     for frame in abortFrames {
         let effects = healthy.receive(frame.encoded, on: reviewLink(frame.link.kind), at: 0.4)
-        check(!reviewHasLocalAbort(effects) || effects.contains(where: {
+        if effects.contains(where: {
             if case .localDisableAndAbort(reviewOtherMember, .hostAborted) = $0 { return true }; return false
-        }), "P2 second review healthy member applies the authoritative abort")
+        }) { abortApplications += 1 }
     }
-    check(healthy.localSnapshot.participatingMatchID == nil,
+    check(abortApplications == 1 && healthy.localSnapshot.participatingMatchID == nil,
           "P2 second review healthy member leaves the aborted match")
     var lobby = reviewState(revision: 10)
     lobby = lobby.settingReady(true, for: .host)!
-    _ = host.updateAuthoritativeState(lobby, at: 0.5)
-    check(!host.localSnapshot.isReady && host.localSnapshot.presence == .protocolConflict,
-          "P2 second review rewriting lobby state cannot clear conflict latch or restore Ready")
+    check(!host.updateAuthoritativeState(lobby, at: 0.5)
+          && !host.localSnapshot.isReady && host.localSnapshot.presence == .protocolConflict
+          && host.availableLinks(for: reviewOtherMember).isEmpty,
+          "P2 second review terminated room rejects state rewrite and healthy path recovery")
 }
 
 func matchRoomMultilinkPeerEvidenceReviewTests() {
@@ -1153,4 +1165,406 @@ func matchRoomMultilinkHandshakeBoundaryReviewTests() {
     check(member.receive(bytes, on: reviewLink(), at: 0).contains(where: {
         if case .rejected("handshakeBoundary") = $0 { return true }; return false
     }), "P2 second review misplaced handshake traffic has an explicit boundary reason")
+}
+
+func matchRoomMultilinkFailedRejoinReviewTests() {
+    var member = reviewAggregator(peerAttachment: 1)
+    _ = member.poll(at: 0.9)
+    _ = member.prepareRejoin(attachmentID: 2)
+    let link = reviewLink(.ethernet, instance: 2)
+    _ = member.registerLink(link, at: 1)
+    guard let request = member.makeRejoin(roomCode: MatchRoomCode("000123")!, displayName: "Member") else {
+        check(false, "P2 third review invalidated member creates rejoin")
+        return
+    }
+    let sent = member.send(.ordinary(request), to: .host, at: 1.1)
+    check(reviewOutbounds(sent).map(\.link) == [link],
+          "P2 third review invalidated member can actually send rejoin on the pending path")
+
+    let rejection = ReviewMSRM.Rejection(targetMemberID: reviewMember,
+                                         targetMembershipID: reviewMembership(reviewMember),
+                                         targetAttachmentID: 2, requestMessageID: request.key.messageID,
+                                         requestKind: .rejoin, reason: .forbidden)
+    let response = reviewMessage(kind: .rejected, body: .rejection(rejection), messageID: 100)
+    let rejected = reviewReceive(&member, response, on: link, at: 1.2)
+    check(reviewAccepted(rejected), "P2 third review authoritative rejoin rejection is an accepted response: \(rejected)")
+    _ = member.prepareRejoin(attachmentID: 3)
+    member.cancelRejoin()
+    check(member.send(.ordinary(request), to: .host, at: 1.3).contains(where: {
+        if case .rejected = $0 { return true }; return false
+    }), "P2 third review cancelled rejoin cannot reuse the old pending request")
+    let retry = member.prepareRejoin(attachmentID: 4)
+    check(!retry.contains(where: {
+        if case .rejected("rejoinAttachment") = $0 { return true }; return false
+    }), "P2 third review cancellation allows a higher fresh attachment")
+}
+
+private func reviewDeliver(_ message: ReviewMSRM.Message,
+                           from host: inout MatchRoomMultilinkAggregator,
+                           to member: inout MatchRoomMultilinkAggregator,
+                           at now: TimeInterval) -> [MatchRoomMultilinkEffect] {
+    let outbounds = host.send(.ordinary(message), to: member.localMemberID, at: now)
+    guard let bytes = reviewOutbounds(outbounds).first?.encoded else {
+        check(false, "P2 third review host delivery has real bytes")
+        return []
+    }
+    return member.receive(bytes, on: reviewLink(), at: now)
+}
+
+func matchRoomMultilinkNextMatchReadyReviewTests() {
+    var host = reviewAggregator(local: .host, peer: reviewMember)
+    var member = reviewAggregator()
+    _ = host.updateAuthoritativeState(reviewState(ready: true, revision: 7), at: 0)
+    guard let ready = host.makeStateMessage(.ready) else { check(false, "P2 third review ready fixture"); return }
+    _ = reviewDeliver(ready, from: &host, to: &member, at: 0)
+    _ = host.updateAuthoritativeState(reviewMatchState(id: 1, phase: .auto, revision: 8), at: 0)
+    guard let start = host.makeStateMessage(.matchStart) else { check(false, "P2 third review start fixture"); return }
+    _ = reviewDeliver(start, from: &host, to: &member, at: 0.1)
+    _ = host.updateAuthoritativeState(reviewMatchState(id: 1, phase: .finished, revision: 9), at: 0.1)
+    guard let abort = host.makeStateMessage(.abort) else { check(false, "P2 third review abort fixture"); return }
+    _ = reviewDeliver(abort, from: &host, to: &member, at: 0.2)
+    _ = host.updateAuthoritativeState(reviewState(revision: 10), at: 0.2)
+    guard let lobby = host.makeStateMessage(.snapshot) else { check(false, "P2 third review lobby fixture"); return }
+    _ = reviewDeliver(lobby, from: &host, to: &member, at: 0.3)
+    _ = host.updateAuthoritativeState(reviewState(ready: true, revision: 11), at: 0.3)
+    guard let readyAgain = host.makeStateMessage(.ready) else { check(false, "P2 third review ready-again fixture"); return }
+    _ = reviewDeliver(readyAgain, from: &host, to: &member, at: 0.4)
+    check(!member.localSnapshot.isReady,
+          "P2 third review returning to lobby cannot restore Ready without a local explicit action")
+    check(member.acknowledgeLocalReady() && member.localSnapshot.isReady,
+          "P2 third review an assigned online member can explicitly acknowledge Ready after abort")
+    _ = host.updateAuthoritativeState(reviewMatchState(id: 2, phase: .auto, revision: 12), at: 0.4)
+    guard let second = host.makeStateMessage(.matchStart) else { check(false, "P2 third review second match fixture"); return }
+    _ = reviewDeliver(second, from: &host, to: &member, at: 0.5)
+    check(member.localSnapshot.participatingMatchID?.rawValue == 2,
+          "P2 third review ordinary host abort does not block the next explicitly prepared match")
+}
+
+func matchRoomMultilinkOutboundScopeReviewTests() {
+    var host = reviewAggregator(local: .host, peer: reviewMember)
+    _ = host.addPeer(memberID: reviewOtherMember, membershipID: reviewMembership(reviewOtherMember),
+                     attachmentID: 1, at: 0)
+    _ = host.registerLink(reviewLink(member: reviewOtherMember), at: 0)
+    guard let heartbeat = host.makeHeartbeat(to: reviewMember, at: 0.1) else {
+        check(false, "P2 third review scoped heartbeat fixture")
+        return
+    }
+    check(host.send(.ordinary(heartbeat), to: reviewOtherMember, at: 0.1).contains(where: {
+        if case .rejected("heartbeatTarget") = $0 { return true }; return false
+    }), "P2 third review heartbeat cannot be replayed to another member")
+    let pulse = ReviewMSRM.Heartbeat(attachmentID: 1, sequence: 999, echoAttachmentID: nil,
+                                     echoSequence: nil, revision: 0, stateFingerprint: 0)
+    let manualHeartbeat = reviewMessage(kind: .heartbeat, body: .heartbeat(pulse),
+                                        messageID: host.nextOutgoingMessageID)
+    check(host.send(.ordinary(manualHeartbeat), to: reviewMember, at: 0.2).contains(where: {
+        if case .rejected("messageFactoryRequired") = $0 { return true }; return false
+    }), "P2 third review hand-built heartbeat cannot bypass the ledger")
+    let accept = reviewJoinAccept(hostAttachment: 1, memberAttachment: 2,
+                                  state: reviewState(revision: 6), messageID: host.nextOutgoingMessageID)
+    check(host.send(.ordinary(accept), to: reviewMember, at: 0.2).contains(where: {
+        if case .rejected("messageFactoryRequired") = $0 { return true }; return false
+    }) && host.peerSnapshot(for: reviewMember)?.attachmentID == 1,
+          "P2 third review hand-built JoinAccept cannot bypass acceptRejoin")
+
+    var failed = reviewAggregator()
+    _ = failed.poll(at: 0.9)
+    check(failed.makeHeartbeat(at: 1) == nil
+          && failed.makeMessage(.log, body: .data(Data("blocked".utf8))) == nil,
+          "P2 third review invalidated sessions do not consume new ordinary or heartbeat IDs")
+}
+
+func matchRoomMultilinkEmergencyDedupReviewTests() {
+    var host = reviewAggregator(local: .host, peer: reviewMember)
+    let incident = reviewIncident(origin: reviewMember)
+    let bytes = try! MatchRoomMultilinkCodec.encode(.emergency(incident))
+    let first = host.receive(bytes, on: reviewLink(.ethernet, member: reviewMember), at: 0.1)
+    let second = host.receive(bytes, on: reviewLink(.wifi, member: reviewMember), at: 0.2)
+    let third = host.receive(bytes, on: reviewLink(.bluetooth, member: reviewMember), at: 0.3)
+    check(reviewOutbounds(first).count == 3 && reviewOutbounds(second).isEmpty
+          && reviewOutbounds(third).isEmpty && aggCountIncidentsForReview(first + second + third) == 1
+          && host.availableLinks(for: reviewMember).count == 3,
+          "P2 third review normal three-link replicas do not amplify emergency relay or queues")
+}
+
+func matchRoomMultilinkReadyEvidenceReviewTests() {
+    var member = reviewAggregator()
+    let ready = reviewState(ready: true, revision: 4)
+    _ = reviewReceive(&member, reviewStateMessage(ready, kind: .ready, messageID: 1), at: 0)
+    _ = member.makeHeartbeat(at: 0.1)
+    let mismatch = reviewHeartbeat(sequence: 1, echoAttachment: 1, echoSequence: 1,
+                                   revision: 0, fingerprint: 0, messageID: 3)
+    _ = reviewReceive(&member, mismatch, at: 0.2)
+    _ = reviewReceive(&member, reviewStateMessage(ready, kind: .snapshot, messageID: 4), at: 0.3)
+    check(!member.localSnapshot.isReady && !member.acknowledgeLocalReady(),
+          "P2 third review stale snapshots cannot undo mismatch clear Ready or acknowledge it")
+    _ = member.makeHeartbeat(at: 0.35)
+    let consistent = reviewHeartbeat(sequence: 2, echoAttachment: 1, echoSequence: 2,
+                                     revision: ready.revision, fingerprint: ready.fingerprint, messageID: 6)
+    _ = reviewReceive(&member, consistent, at: 0.4)
+    check(!member.localSnapshot.isReady && member.acknowledgeLocalReady()
+          && member.localSnapshot.isReady,
+          "P2 third review consistent heartbeat restores evidence but Ready needs explicit acknowledgement")
+
+    var host = reviewAggregator(local: .host, peer: reviewMember)
+    _ = host.updateAuthoritativeState(ready, at: 0)
+    _ = host.makeHeartbeat(to: reviewMember, at: 0.1)
+    let memberMismatch = reviewHeartbeat(sender: reviewMember, sequence: 1,
+                                         echoAttachment: 1, echoSequence: 1,
+                                         revision: 0, fingerprint: 0, messageID: 1)
+    _ = reviewReceive(&host, memberMismatch, on: reviewLink(member: reviewMember), at: 0.2)
+    _ = host.makeHeartbeat(to: reviewMember, at: 0.3)
+    let memberConsistent = reviewHeartbeat(sender: reviewMember, sequence: 2,
+                                           echoAttachment: 1, echoSequence: 2,
+                                           revision: ready.revision, fingerprint: ready.fingerprint, messageID: 2)
+    _ = reviewReceive(&host, memberConsistent, on: reviewLink(member: reviewMember), at: 0.4)
+    check(host.peerSnapshot(for: reviewMember)?.presence == .online
+          && host.peerSnapshot(for: reviewMember)?.isReady == true,
+          "P2 third review host restores presence before applying the authoritative Ready view")
+}
+
+func matchRoomMultilinkTimingAdmissionReviewTests() {
+    check(!MatchRoomMultilinkAggregator.Timings(heartbeatInterval: 0.1, proofLifetime: 0.3,
+                                                peerTimeout: 0.8, stateConfirmationTimeout: 0.05).isValid
+          && !MatchRoomMultilinkAggregator.Timings(heartbeatInterval: 0.1, proofLifetime: 0.3,
+                                                   peerTimeout: 0.8, stateConfirmationTimeout: 0.1).isValid,
+          "P2 third review simulation parameters require state confirmation to exceed heartbeat interval")
+    var host = reviewAggregator(local: .host, peer: reviewMember)
+    _ = host.updateAuthoritativeState(reviewMatchState(id: 1, phase: .auto, revision: 6), at: 0)
+    _ = host.removePeer(memberID: reviewMember)
+    check(!host.addPeer(memberID: reviewMember, membershipID: reviewMembership(reviewOtherMember),
+                        attachmentID: 1, at: 1),
+          "P2 third review initial admission cannot inherit Ready or participant membership")
+}
+
+func matchRoomMultilinkPollOrderReviewTests() {
+    var registry = MatchRoomMultilinkPathRegistry(limits: .init(maxFrames: 1, maxBytes: 4_096, maxAge: 2))
+    let ethernet = reviewLink(.ethernet, member: reviewMember)
+    _ = registry.register(ethernet, at: 0)
+    _ = registry.register(reviewLink(.bluetooth, member: reviewMember, instance: 1), at: 0)
+    _ = registry.register(reviewLink(.bluetooth, member: reviewMember, instance: 2), at: 0.1)
+    let command = reviewMessage(sender: reviewMember, kind: .ready, body: .readyRequest(true), messageID: 1)
+    _ = registry.send(.ordinary(command), to: reviewMember, at: 0)
+    let effects = registry.poll(at: 3)
+    let links = effects.compactMap { effect -> MatchRoomMultilinkPath.LinkID? in
+        if case .linkDown(let id, _) = effect { return id }
+        return nil
+    }
+    check(links.first == ethernet && links.last?.kind == .bluetooth,
+          "P2 third review pending and stalled lifecycle effects share one full-key ordering")
+}
+
+func matchRoomMultilinkConfirmAdmissionReviewTests() {
+    var member = reviewAggregator()
+    _ = member.prepareRejoin(attachmentID: 2)
+    let newLink = reviewLink(.ethernet, instance: 2)
+    _ = member.registerLink(newLink, at: 0)
+    let accept = reviewJoinAccept(hostAttachment: 1, memberAttachment: 2,
+                                  state: reviewState(revision: 6), messageID: 1)
+    let oldPath = reviewReceive(&member, accept, on: reviewLink(.wifi), at: 0.1)
+    check(oldPath.contains(where: {
+        if case .rejected("rejoinLink") = $0 { return true }; return false
+    }), "P2 third review old-path confirmation is rejected before deduplication")
+    check(reviewAccepted(reviewReceive(&member, accept, on: newLink, at: 0.2)),
+          "P2 third review the same confirmation remains valid on the pending path")
+
+    var early = reviewAggregator()
+    let premature = reviewReceive(&early, accept, on: reviewLink(.wifi), at: 0)
+    check(!reviewAccepted(premature), "P2 third review unsolicited confirmation is rejected")
+    _ = early.prepareRejoin(attachmentID: 2)
+    let retryLink = reviewLink(.ethernet, instance: 2)
+    _ = early.registerLink(retryLink, at: 0.1)
+    check(reviewAccepted(reviewReceive(&early, accept, on: retryLink, at: 0.2)),
+          "P2 third review rejected timing does not poison the later valid confirmation")
+}
+
+func matchRoomMultilinkRejoinSnapshotReviewTests() {
+    var member = reviewAggregator()
+    _ = reviewReceive(&member, reviewStateMessage(reviewMatchState(id: 1, phase: .auto, revision: 5),
+                                                  kind: .matchStart, messageID: 50), at: 0)
+    _ = member.prepareRejoin(attachmentID: 2)
+    let link = reviewLink(.ethernet, instance: 2)
+    _ = member.registerLink(link, at: 0.1)
+    let nextMatch = reviewMatchState(id: 2, phase: .auto, revision: 6, participants: [.host])
+    let accept = reviewJoinAccept(hostAttachment: 1, memberAttachment: 2,
+                                  state: nextMatch, messageID: 51)
+    check(reviewAccepted(reviewReceive(&member, accept, on: link, at: 0.2))
+          && member.confirmedState?.matchID?.rawValue == 2
+          && member.localSnapshot.participatingMatchID == nil,
+          "P2 third review reconnect adopts a full newer authoritative snapshot")
+
+    var initial = reviewAggregator(peerAttachment: 1)
+    let initialState = reviewState(revision: 1)
+    let initialAccept = reviewJoinAccept(hostAttachment: 2, memberAttachment: 1,
+                                         state: initialState, messageID: 1)
+    _ = reviewReceive(&initial, initialAccept, at: 0)
+    _ = initial.makeHeartbeat(at: 0.1)
+    let proof = reviewHeartbeat(attachment: 2, sequence: 1, echoAttachment: 1, echoSequence: 1,
+                                revision: initialState.revision, fingerprint: initialState.fingerprint,
+                                messageID: 2)
+    _ = reviewReceive(&initial, proof, at: 0.2)
+    check(initial.peerSnapshot(for: .host)?.lastFreshPeerAt == 0.2,
+          "P2 third review initial confirmation also advances the peer heartbeat attachment")
+
+    var conflicting = reviewAggregator()
+    _ = reviewReceive(&conflicting, reviewStateMessage(reviewState(revision: 5), messageID: 1), at: 0)
+    _ = conflicting.prepareRejoin(attachmentID: 2)
+    let conflictLink = reviewLink(.ethernet, instance: 2)
+    _ = conflicting.registerLink(conflictLink, at: 0.1)
+    let changed = reviewJoinAccept(hostAttachment: 1, memberAttachment: 2,
+                                   state: reviewState(revision: 5, memberStation: .red3), messageID: 2)
+    let effects = reviewReceive(&conflicting, changed, on: conflictLink, at: 0.2)
+    check(effects.contains(where: {
+        if case .localDisableAndAbort(reviewMember, .inconsistentState) = $0 { return true }; return false
+    }) && conflicting.localSnapshot.presence == .protocolConflict,
+          "P2 third review equal-revision different-content JoinAccept fails closed")
+}
+
+func matchRoomMultilinkHostPendingReviewTests() {
+    var host = reviewAggregator(local: .host, peer: reviewMember)
+    _ = host.updateAuthoritativeState(reviewState(revision: 7), at: 0)
+    let oldLink = reviewLink(.ethernet, member: reviewMember, instance: 1)
+    let pendingLink = reviewLink(.wifi, member: reviewMember, instance: 2)
+    check(!host.preparePeerRejoin(memberID: reviewMember, membershipID: reviewMembership(reviewMember),
+                                  attachmentID: 2, links: [oldLink], at: 0),
+          "P2 third review host pending set rejects an old instance")
+    check(host.preparePeerRejoin(memberID: reviewMember, membershipID: reviewMembership(reviewMember),
+                                 attachmentID: 2, links: [pendingLink], at: 0),
+          "P2 third review host registers the requested attachment and new pending link")
+    _ = host.registerLink(pendingLink, at: 0.1)
+    let wrongAttachment = host.acceptRejoin(memberID: reviewMember,
+        membershipID: reviewMembership(reviewMember), attachmentID: 3, only: [pendingLink], at: 0.2)
+    check(wrongAttachment.contains(where: {
+        if case .rejected("rejoinAttachment") = $0 { return true }; return false
+    }) && host.peerSnapshot(for: reviewMember)?.attachmentID == 1,
+          "P2 third review host confirmation must match the registered request attachment")
+    let wrongPath = host.acceptRejoin(memberID: reviewMember,
+        membershipID: reviewMembership(reviewMember), attachmentID: 2, only: [oldLink], at: 0.2)
+    check(wrongPath.contains(where: {
+        if case .rejected("rejoinLink") = $0 { return true }; return false
+    }) && host.peerSnapshot(for: reviewMember)?.attachmentID == 1,
+          "P2 third review host confirmation cannot commit through an old link")
+    let confirmed = host.acceptRejoin(memberID: reviewMember,
+        membershipID: reviewMembership(reviewMember), attachmentID: 2, only: [pendingLink], at: 0.3)
+    check(reviewOutbounds(confirmed).map(\.link) == [pendingLink]
+          && host.peerSnapshot(for: reviewMember)?.attachmentID == 2
+          && host.peerSnapshot(for: reviewMember)?.presence == .online,
+          "P2 third review exact request and pending link complete host confirmation")
+}
+
+func matchRoomMultilinkIncidentCompletionReviewTests() {
+    var host = reviewAggregator(local: .host, peer: reviewMember)
+    host.removeLink(reviewLink(.wifi, member: reviewMember), at: 0)
+    host.removeLink(reviewLink(.bluetooth, member: reviewMember), at: 0)
+    for sequence in 1...2 {
+        let incident = reviewIncident(origin: reviewMember, sequence: UInt64(sequence))
+        let received = host.receive(try! MatchRoomMultilinkCodec.encode(.emergency(incident)),
+                                    on: reviewLink(member: reviewMember), at: 0)
+        for outbound in reviewOutbounds(received) { host.completeOutbound(outbound.id, at: 0) }
+    }
+    let batch = host.incidentReplayBatch(to: reviewMember, after: nil, at: 0.1)
+    check(batch.remaining == 0 && !batch.isComplete,
+          "P2 third review enqueued incidents are not complete before real writes finish")
+    guard let failedID = reviewOutbounds(batch.effects).first?.id else {
+        check(false, "P2 third review incident completion fixture has an outbound")
+        return
+    }
+    _ = host.failOutbound(failedID, at: 0.2, reason: "writeFailed")
+    let stale = host.incidentReplayBatch(to: reviewMember, after: batch.cursor, at: 0.2)
+    check(stale.effects.contains(where: {
+        if case .rejected("incidentReplayRestart") = $0 { return true }; return false
+    }) && !stale.isComplete,
+          "P2 third review a discarded replay cursor cannot skip failed incidents")
+    _ = host.registerLink(reviewLink(.ethernet, member: reviewMember, instance: 2), at: 0.2)
+    let retry = host.incidentReplayBatch(to: reviewMember, after: nil, at: 0.3)
+    check(retry.remaining == 0 && !retry.isComplete && reviewOutbounds(retry.effects).count == 2,
+          "P2 third review restarting from nil replays the complete incident history")
+    for outbound in reviewOutbounds(retry.effects) { host.completeOutbound(outbound.id, at: 0.4) }
+    let completed = host.incidentReplayBatch(to: reviewMember, after: retry.cursor, at: 0.4)
+    check(completed.isComplete && completed.effects.isEmpty,
+          "P2 third review completion requires all replay outbounds to complete")
+    let invalid = host.incidentReplayBatch(to: reviewMember, after: nil, at: .infinity)
+    check(invalid.effects.contains(where: {
+        if case .rejected("invalidTimestamp") = $0 { return true }; return false
+    }), "P2 third review invalid replay time has a distinct rejection")
+}
+
+func matchRoomMultilinkReplayNewHistoryReviewTests() {
+    var host = reviewAggregator(local: .host, peer: reviewMember)
+    _ = host.addPeer(memberID: reviewOtherMember, membershipID: reviewMembership(reviewOtherMember),
+                     attachmentID: 1, at: 0)
+    _ = host.registerLink(reviewLink(member: reviewOtherMember), at: 0)
+    let laterOrigin = reviewIncident(origin: reviewOtherMember)
+    _ = host.receive(try! MatchRoomMultilinkCodec.encode(.emergency(laterOrigin)),
+                     on: reviewLink(member: reviewOtherMember), at: 0)
+    let batch = host.incidentReplayBatch(to: reviewOtherMember, after: nil, at: 0.1)
+    let earlierOrigin = reviewIncident(origin: reviewMember)
+    _ = host.receive(try! MatchRoomMultilinkCodec.encode(.emergency(earlierOrigin)),
+                     on: reviewLink(member: reviewMember), at: 0.2)
+    let stale = host.incidentReplayBatch(to: reviewOtherMember, after: batch.cursor, at: 0.2)
+    check(stale.effects.contains(where: {
+        if case .rejected("incidentReplayRestart") = $0 { return true }; return false
+    }), "P2 third review new history before the old cursor invalidates that cursor")
+    let full = host.incidentReplayBatch(to: reviewOtherMember, after: nil, at: 0.3)
+    let origins = reviewOutbounds(full.effects).compactMap { outbound -> MatchRoomMemberID? in
+        guard case .success(.emergency(let incident)) = MatchRoomMultilinkCodec.decode(outbound.encoded) else {
+            return nil
+        }
+        return incident.originMemberID
+    }
+    check(origins == [reviewMember, reviewOtherMember],
+          "P2 third review resynchronization includes newly inserted history in full-key order")
+}
+
+func matchRoomMultilinkFullRejoinReviewTests() {
+    var member = reviewAggregator(peerAttachment: 1)
+    var host = reviewAggregator(local: .host, peer: reviewMember)
+    _ = member.poll(at: 0.9)
+    _ = member.prepareRejoin(attachmentID: 2)
+    let memberLink = reviewLink(.ethernet, instance: 2)
+    _ = member.registerLink(memberLink, at: 1)
+    guard let request = member.makeRejoin(roomCode: MatchRoomCode("000123")!, displayName: "Member") else {
+        check(false, "P2 third review full rejoin creates request")
+        return
+    }
+    guard let requestBytes = reviewOutbounds(member.send(.ordinary(request), to: .host, at: 1.1)).first?.encoded else {
+        check(false, "P2 third review full rejoin sends request")
+        return
+    }
+    let hostLink = reviewLink(.wifi, member: reviewMember, instance: 2)
+    _ = host.updateAuthoritativeState(reviewState(revision: 6), at: 1.1)
+    check(host.preparePeerRejoin(memberID: reviewMember, membershipID: request.key.membershipID,
+                                 attachmentID: request.key.attachmentID, links: [hostLink], at: 1.1),
+          "P2 third review host registers the actual request attachment")
+    _ = host.registerLink(hostLink, at: 1.1)
+    let boundary = host.receive(requestBytes, on: hostLink, at: 1.1)
+    check(boundary.contains(where: {
+        if case .rejected("handshakeBoundary") = $0 { return true }; return false
+    }), "P2 third review transport handshake boundary receives the real request")
+    guard case .success(.ordinary(let decoded)) = MatchRoomMultilinkCodec.decode(requestBytes),
+          case .join(let join) = decoded.body else {
+        check(false, "P3 handshake boundary can decode the rejoin request")
+        return
+    }
+    let confirmed = host.acceptRejoin(memberID: reviewMember, membershipID: join.membershipID,
+                                      attachmentID: join.attachmentID, only: [hostLink], at: 1.2)
+    guard let acceptBytes = reviewOutbounds(confirmed).first?.encoded else {
+        check(false, "P2 third review host confirmation has bytes")
+        return
+    }
+    check(reviewAccepted(member.receive(acceptBytes, on: memberLink, at: 1.2))
+          && member.localAttachmentID == 2 && host.peerSnapshot(for: reviewMember)?.attachmentID == 2,
+          "P2 third review full rejoin completes on both attachment domains")
+
+    guard let first = member.makeHeartbeat(at: 1.3) else { check(false, "P2 third review member heartbeat"); return }
+    _ = reviewReceive(&host, first, on: hostLink, at: 1.3)
+    guard let response = host.makeHeartbeat(to: reviewMember, at: 1.3) else {
+        check(false, "P2 third review host heartbeat")
+        return
+    }
+    _ = reviewReceive(&member, response, on: memberLink, at: 1.3)
+    guard let proof = member.makeHeartbeat(at: 1.4) else { check(false, "P2 third review proof heartbeat"); return }
+    _ = reviewReceive(&host, proof, on: hostLink, at: 1.4)
+    check(member.peerSnapshot(for: .host)?.lastFreshPeerAt == 1.3
+          && host.peerSnapshot(for: reviewMember)?.lastFreshPeerAt == 1.4,
+          "P2 third review real rejoin restores bidirectional heartbeat proof")
 }

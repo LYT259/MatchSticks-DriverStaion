@@ -145,7 +145,7 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
         highestInstances[LinkKey(memberID: id.memberID, kind: id.kind)] = id.instanceID
         let siblings = links.values.map(\.id).filter {
             $0.memberID == id.memberID && $0.kind == id.kind && $0 != id
-        }
+        }.sorted { $0.instanceID < $1.instanceID }
         for sibling in siblings { takeDown(sibling, state: .down, reason: "replaced") }
         links[id]?.state = .available
     }
@@ -299,6 +299,12 @@ public struct MatchRoomMultilinkPathRegistry: Sendable {
                   now - oldest.enqueuedAt > limits.maxAge else { continue }
             takeDown(id, state: .down, reason: "queueStalled", reports: false)
             effects.append(.linkDown(id, reason: "queueStalled"))
+        }
+        effects.sort { first, second in
+            guard case .linkDown(let lhs, _) = first, case .linkDown(let rhs, _) = second else { return false }
+            if lhs.kind.priority != rhs.kind.priority { return lhs.kind.priority < rhs.kind.priority }
+            if lhs.memberID != rhs.memberID { return lhs.memberID < rhs.memberID }
+            return lhs.instanceID < rhs.instanceID
         }
         return effects
     }
