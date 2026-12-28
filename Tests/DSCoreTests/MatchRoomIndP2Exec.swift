@@ -37,7 +37,7 @@ func p2MsgKeyStr(_ k: MatchRoomMultilinkProtocol.MessageKey) -> String {
 
 func p2TimeStr(_ t: TimeInterval?) -> String {
     guard let t, t.isFinite else { return "-" }
-    return String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), t)
+    return String(format: "%.6f", t)
 }
 
 struct P2Executor {
