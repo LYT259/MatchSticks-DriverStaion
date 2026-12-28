@@ -20,46 +20,109 @@ protocol GlobalStopTap: AnyObject {
     var permissionGranted: Bool { get }
     var secureInputActive: Bool { get }
     var isEnabled: Bool { get }
+    var onPermissionChange: (@MainActor () -> Void)? { get set }
     func install(_ receive: @escaping (CGEventType, CGEvent) -> Void)
     func reenable()
     func invalidate()
     func invalidatePermissionCache()
 }
 
-/// TCC 预检结果的极短 TTL 缓存（#494）：CGPreflightListenEventAccess 每次都要走 XPC 往返，
-/// 镜像同步与多视图派生属性在同一帧里反复读 globalEstopReady 时会在主线程背靠背等 tccd。
-/// 只缓存 permissionGranted（权限授予状态）；tap.isEnabled 与 secureInputActive 不缓存、每次实时读——
-/// 权限被撤销时系统会禁用事件 tap（tap.isEnabled 立即变 false，另有 tapDisabled 回调兜底立即失能），
-/// 缓存里旧的 true 绝不会单独把 globalStop 判成 ready。时钟倒退或显式 invalidate 立即重查。
-final class ListenAccessPreflightCache {
+extension GlobalStopTap {
+    var onPermissionChange: (@MainActor () -> Void)? {
+        get { nil }
+        set {}
+    }
+}
+
+/// TCC 预检结果的极短 TTL 缓存（#494、#400）：CGPreflightListenEventAccess 每次都要走 XPC 往返，
+/// 镜像同步与多视图派生属性在同一帧里反复读 globalEstopReady 时会在主线程背靠背等 tccd；
+/// 高负载下 tccd 响应变慢甚至会直接冻结主线程触发 200ms 看门狗。
+/// - 生产环境（`asyncRefreshQueue != nil`）：首次读取或显式 `invalidate()`（启动、手动刷新、权限恢复轮询）
+///   同步取最新值；稳态 50Hz 读取在 TTL 到期时直接返回缓存值，并把合并后的后台刷新派发到专用队列，
+///   绝不在主线程同步等待 tccd XPC；后台发现权限翻转（尤其撤销）立即回调通知主线程执行安全检查。
+/// - `tap.isEnabled` 与 `secureInputActive` 不缓存、每次实时读——权限被撤销时系统会立即禁用事件 tap
+///   并投递 `tapDisabled` 回调，缓存里旧的 `true` 绝不会单独把 globalStop 判成 ready。
+/// - 默认 `asyncRefreshQueue == nil` 保持同步语义供确定性单测使用；时钟倒退或显式 invalidate 立即重查。
+final class ListenAccessPreflightCache: @unchecked Sendable {
+    private let lock = NSLock()
     private let ttl: TimeInterval
     private let now: () -> TimeInterval
     private let query: () -> Bool
+    private let asyncRefreshQueue: DispatchQueue?
+    private let onBackgroundChange: (() -> Void)?
     private var cachedValue = false
     private var cachedAt: TimeInterval = -.infinity
     private var hasCached = false
+    private var refreshInFlight = false
+    private var generation: UInt64 = 0
 
     init(ttl: TimeInterval = 0.2,
          now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-         query: @escaping () -> Bool = { CGPreflightListenEventAccess() }) {
+         query: @escaping () -> Bool = { CGPreflightListenEventAccess() },
+         asyncRefreshQueue: DispatchQueue? = nil,
+         onBackgroundChange: (() -> Void)? = nil) {
         self.ttl = ttl
         self.now = now
         self.query = query
+        self.asyncRefreshQueue = asyncRefreshQueue
+        self.onBackgroundChange = onBackgroundChange
     }
 
     func value() -> Bool {
         let t = now()
-        if !hasCached || t - cachedAt >= ttl || t < cachedAt {
-            cachedValue = query()
+        lock.lock()
+        if hasCached && t >= cachedAt && t - cachedAt < ttl {
+            let current = cachedValue
+            lock.unlock()
+            return current
+        }
+        if hasCached, let queue = asyncRefreshQueue {
+            let current = cachedValue
+            if !refreshInFlight {
+                refreshInFlight = true
+                let expectedGeneration = generation
+                lock.unlock()
+                queue.async { [weak self] in
+                    guard let self else { return }
+                    let fresh = self.query()
+                    let completedAt = self.now()
+                    var changed = false
+                    self.lock.lock()
+                    self.refreshInFlight = false
+                    if self.generation == expectedGeneration {
+                        changed = !self.hasCached || self.cachedValue != fresh
+                        self.cachedValue = fresh
+                        self.cachedAt = completedAt
+                        self.hasCached = true
+                    }
+                    self.lock.unlock()
+                    if changed { self.onBackgroundChange?() }
+                }
+                return current
+            }
+            lock.unlock()
+            return current
+        }
+        let expectedGeneration = generation
+        lock.unlock()
+
+        let fresh = query()
+        lock.lock()
+        if generation == expectedGeneration {
+            cachedValue = fresh
             cachedAt = t
             hasCached = true
         }
-        return cachedValue
+        lock.unlock()
+        return fresh
     }
 
     func invalidate() {
+        lock.lock()
+        generation &+= 1
         hasCached = false
         cachedAt = -.infinity
+        lock.unlock()
     }
 }
 
@@ -68,7 +131,19 @@ final class SessionStopTap: GlobalStopTap {
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
     private var receive: ((CGEventType, CGEvent) -> Void)?
-    private let preflightCache = ListenAccessPreflightCache()
+    var onPermissionChange: (@MainActor () -> Void)?
+    private lazy var preflightCache: ListenAccessPreflightCache = {
+        let queue = DispatchQueue(label: "matchsticks.driverstaion.tcc-preflight", qos: .userInitiated)
+        return ListenAccessPreflightCache(
+            ttl: 0.2,
+            asyncRefreshQueue: queue,
+            onBackgroundChange: { [weak self] in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.onPermissionChange?() }
+                }
+            }
+        )
+    }()
 
     var permissionGranted: Bool { preflightCache.value() }
     var secureInputActive: Bool { IsSecureEventInputEnabled() }
@@ -228,6 +303,17 @@ final class ShortcutManager: NSObject {
         self.tap = tap
         super.init()
         evidence = liveEvidence
+        tap.onPermissionChange = { [weak self] in
+            self?.handleBackgroundPermissionChange()
+        }
+    }
+
+    private func handleBackgroundPermissionChange() {
+        if evidence == .ready && liveEvidence != .ready {
+            recoverDisabledTap()
+        } else {
+            publishEvidence()
+        }
     }
 
     private var liveEvidence: GlobalStopEvidence {

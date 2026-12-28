@@ -20,16 +20,27 @@ final class DisableSenderBox: @unchecked Sendable {
 
 final class HeartbeatBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var lastBeat = Date()
-    private var lastStallAt = Date.distantPast
+    private let clock: () -> TimeInterval
+    private var lastBeat: TimeInterval
+    private var lastStallAt: TimeInterval = -.infinity
+
+    static func defaultMonotonicClock() -> TimeInterval {
+        Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+    }
+
+    init(clock: @escaping () -> TimeInterval = HeartbeatBox.defaultMonotonicClock) {
+        self.clock = clock
+        self.lastBeat = clock()
+    }
 
     func beat() {
         var stallMS: Int?
-        let now = Date()
+        let now = clock()
         lock.lock()
         // 主线程停滞探针（Diag 输出开启时生效）：心跳本应 10ms 一跳，
         // 间隔超过 100ms 说明主队列/主线程被阻塞过——记录实际停滞毫秒数。
-        let gap = now.timeIntervalSince(lastBeat)
+        // 使用单调时钟，避免系统墙钟回拨/校时触发虚假停顿或误触看门狗。
+        let gap = now - lastBeat
         if gap > 0.1 {
             stallMS = Int(gap * 1000)
             lastStallAt = now
@@ -44,16 +55,92 @@ final class HeartbeatBox: @unchecked Sendable {
     }
 
     func ageSeconds() -> Double {
+        let now = clock()
         lock.lock(); defer { lock.unlock() }
-        return Date().timeIntervalSince(lastBeat)
+        return max(0, now - lastBeat)
     }
 
     /// 主线程平稳度只读快照（仅供 E2E 使能探针避开冷启动/负载尖峰；看门狗仍只看 ageSeconds()）。
     func quietState() -> (beatAge: TimeInterval, sinceLastStall: TimeInterval) {
-        let now = Date()
+        let now = clock()
         lock.lock()
         defer { lock.unlock() }
-        return (now.timeIntervalSince(lastBeat), now.timeIntervalSince(lastStallAt))
+        let sinceStall = lastStallAt.isFinite ? max(0, now - lastStallAt) : .infinity
+        return (max(0, now - lastBeat), sinceStall)
+    }
+}
+
+/// 逐包发送时序的双缓冲后台写器（仅显式设置 `MATCHSTICKS_DRIVER_STAION_PACKET_TRACE_FILE` 时启用）。
+/// 控制环线程只做 O(1) 内存追加，每秒在 `.utility` 队列交换缓冲并落盘，绝不在控制环线程做文件 I/O。
+final class PacketTimingTraceWriter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var front: [DSClient.PacketTiming] = []
+    private var back: [DSClient.PacketTiming] = []
+    private let queue = DispatchQueue(label: "matchsticks.driverstaion.tx-trace", qos: .utility)
+    private var handle: FileHandle?
+    private var timer: DispatchSourceTimer?
+    private var closed = false
+
+    init?(path: String) {
+        FileManager.default.createFile(atPath: path, contents: nil)
+        guard let handle = FileHandle(forWritingAtPath: path) else { return nil }
+        self.handle = handle
+        front.reserveCapacity(128)
+        back.reserveCapacity(128)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 0.25, repeating: 0.25, leeway: .milliseconds(25))
+        timer.setEventHandler { [weak self] in self?.drainOnQueue() }
+        timer.resume()
+        self.timer = timer
+    }
+
+    func record(_ timing: DSClient.PacketTiming) {
+        lock.lock()
+        if !closed && front.count < 4096 {
+            front.append(timing)
+        }
+        lock.unlock()
+    }
+
+    func flushAndClose() {
+        queue.sync {
+            timer?.cancel()
+            timer = nil
+            drainOnQueue()
+            lock.lock()
+            closed = true
+            front.removeAll(keepingCapacity: false)
+            lock.unlock()
+            try? handle?.close()
+            handle = nil
+        }
+    }
+
+    private func drainOnQueue() {
+        lock.lock()
+        swap(&front, &back)
+        lock.unlock()
+        guard !back.isEmpty, let handle else {
+            back.removeAll(keepingCapacity: true)
+            return
+        }
+        var output = ""
+        output.reserveCapacity(back.count * 160)
+        for item in back {
+            output += String(
+                format: "{\"seq\":%u,\"tickStart\":%.6f,\"beforeSend\":%.6f,\"afterSend\":%.6f,\"tickEnd\":%.6f,\"snapshotWaitMs\":%.3f,\"bindMs\":%.3f,\"heartbeatAgeMs\":%.3f}\n",
+                item.seq, item.tickStart, item.beforeSend, item.afterSend, item.tickEnd,
+                item.snapshotWaitMs, item.bindMs, item.heartbeatAgeMs
+            )
+        }
+        back.removeAll(keepingCapacity: true)
+        _ = handle.seekToEndOfFile()
+        handle.write(Data(output.utf8))
+    }
+
+    deinit {
+        timer?.cancel()
+        try? handle?.close()
     }
 }
 
@@ -135,6 +222,14 @@ final class RadioTargetBox: @unchecked Sendable {
 @Observable
 final class DSModel {
     static let isAutoSim = DSEnvironment.isEnabled("AUTO_SIM")
+    /// 安全链级后台活动断言（#400）：仅传 `.latencyCritical`（0xFF00000000）不包含防 App Nap 的
+    /// 用户主动位（0x00FFFFFF），窗口隐藏约 24 秒后 macOS 仍会把整个进程压到 Background 优先级（PRI=4T）。
+    /// 组合 `.userInitiatedAllowingIdleSystemSleep` 与 `.latencyCritical` 既保持正常空闲睡眠能力，
+    /// 又彻底阻止后台降权与定时器合并。
+    static let controlLoopActivityOptions: ProcessInfo.ActivityOptions = [
+        .userInitiatedAllowingIdleSystemSleep,
+        .latencyCritical,
+    ]
     let shortcuts: ShortcutManager
     var globalEstopReady: Bool { shortcuts.isReady }
     /// log() 时间戳 formatter：创建一次复用（每次新建 DateFormatter 约 1ms，
@@ -615,6 +710,8 @@ final class DSModel {
         }
     }
     private var dslogWriter: DSLogWriter?
+    private let sessionLogIOQueue = DispatchQueue(label: "matchsticks.driverstaion.dslog-io", qos: .utility)
+    private var packetTimingTraceWriter: PacketTimingTraceWriter?
 
     // MARK: 图表历史（1Hz 采样，机器人页历史曲线的真实时间序列）
 
@@ -810,11 +907,11 @@ final class DSModel {
         permissionMonitor.beginNewLaunch(autoSim: Self.isAutoSim)
 
         // 安全链级：控制环 20ms 与 UI 心跳看门狗都是延迟敏感的常驻活动。应用进入
-        // 后台/未激活时 macOS 的 App Nap 会把 DispatchSourceTimer 节流，控制包间隔
-        // 拉长会吃掉 robot 侧约 200ms 看门狗余量，也可能让本进程心跳看门狗误判。
-        // .latencyCritical 对该进程关闭 App Nap 与相关节流。
+        // 后台/窗口隐藏约 24 秒后，仅靠 Info.plist NSAppSleepDisabled 或单独 [.latencyCritical]
+        // 无法阻止 macOS 把进程压到 Background 优先级（PRI=4T，#400 实测复现）。
+        // 必须附带 .userInitiatedAllowingIdleSystemSleep 才会真正抑制后台降权与定时器合并。
         latencyToken = ProcessInfo.processInfo.beginActivity(
-            options: [.latencyCritical],
+            options: Self.controlLoopActivityOptions,
             reason: "MatchSticks Driver Station 控制环 20ms 与安全看门狗：停发控制包即触发机器人看门狗失能")
         loadPersistedSettings()
         // 启动时重推一次，覆盖 init → start 期间的系统深浅变化，
@@ -846,6 +943,12 @@ final class DSModel {
         // 这里在控制环启动前同步喂一次，把年龄归零；定时器随即接管（真冻结仍会触发）。
         heartbeatBox.beat()
         client.recordSink = { [recorderBox] dir, data in recorderBox.record(dir, data) }
+        if let tracePath = DSEnvironment.currentString("PACKET_TRACE_FILE"),
+           !tracePath.isEmpty,
+           let traceWriter = PacketTimingTraceWriter(path: tracePath) {
+            packetTimingTraceWriter = traceWriter
+            client.packetTimingObserver = { [traceWriter] timing in traceWriter.record(timing) }
+        }
         // radio 选址（root cause ②，2026-10-31 真机确认）：
         // - 普通自动 = 队号派生 10.T.E.1:80；manualRadioIP 可独立指定 Cudy 等第三方 radio，
         //   roboRIO manualIP 始终不参与（旧实现曾让 radio 灯亮来自 roboRIO:80）；
@@ -1072,7 +1175,24 @@ final class DSModel {
             }
             controlSlots[i].apply(device)
         }
-        if removedDevice || Date().timeIntervalSince(lastRescan) > 0.5 {
+        var needsRebuild = removedDevice
+        if !needsRebuild {
+            if devices.isEmpty && controlSlots.isEmpty {
+                needsRebuild = false
+            } else {
+                var presentIDs = Set<String>()
+                for device in devices { presentIDs.insert(device.uniqueID) }
+                if presentIDs.count != controlSlots.count {
+                    needsRebuild = true
+                } else {
+                    for slot in controlSlots where !presentIDs.contains(slot.uniqueID) {
+                        needsRebuild = true
+                        break
+                    }
+                }
+            }
+        }
+        if needsRebuild {
             lastRescan = Date()
             rebuildSlots(from: devices)
         }
@@ -1119,17 +1239,22 @@ final class DSModel {
     /// 控制包里的手柄槽数（NI / MRC 协议上限；槽号 0–5）。
     static let wireJoystickSlotCount = 6
 
-    /// 可见手柄值节流发布（≥100ms 一次；结构变化走 publishVisibleSlotsNow 立即发布）
+    /// 可见手柄值节流发布（≥100ms 一次；结构变化走 publishVisibleSlotsNow 立即发布）。
+    /// 值未变化时跳过写入，避免 0 手柄或静止状态下每 100ms 触发 SwiftUI @Observable 整树重排（#400）。
     private func publishVisibleSlotsIfDue() {
         let now = Date().timeIntervalSinceReferenceDate
         guard now - lastSlotsPublishAt >= 0.1 else { return }
         lastSlotsPublishAt = now
-        joystickSlots = controlSlots
+        if joystickSlots != controlSlots {
+            joystickSlots = controlSlots
+        }
     }
 
     private func publishVisibleSlotsNow() {
         lastSlotsPublishAt = Date().timeIntervalSinceReferenceDate
-        joystickSlots = controlSlots
+        if joystickSlots != controlSlots {
+            joystickSlots = controlSlots
+        }
     }
 
     private var practiceTimeTag: Float? {
@@ -2032,7 +2157,7 @@ final class DSModel {
                 log(tr("收到 OpMode 列表（%d 项）", list.count))
             }
         case .stats(let loss, _, let tx, let rx, let statsAt):
-            lossPercent = loss
+            if lossPercent != loss { lossPercent = loss }
             txCount = tx
             rxCount = rx
             // 控制环吞吐汇总行（每 5 个统计区间一条）：打包版 E2E 判活依据——
@@ -2092,30 +2217,36 @@ final class DSModel {
         if aiHost.currentLevel != .off { refreshAIState() }
     }
 
-    /// 发布暂存的遥测到可观察属性（≥100ms 一次；见 pendingResponse 注释）
+    /// 发布暂存的遥测到可观察属性（≥100ms 一次；见 pendingResponse 注释）。
+    /// 仅在值实际变化时写入 @Observable 属性，避免稳定状态下触发无效 SwiftUI 重排和重复 didSet 锁争用（#400）。
     private func publishTelemetryIfDue() {
         guard let p = pendingResponse else { return }
         let now = Date().timeIntervalSinceReferenceDate
         guard now - lastTelemetryPublishAt >= 0.1 else { return }
         pendingResponse = nil
         lastTelemetryPublishAt = now
-        robotStatus = p.status
-        robotTrace = p.trace
-        batteryVolts = p.batteryVoltage
-        if p.presentTags.contains(0x05) { cpuCores = p.cpu.cores }
+        if robotStatus != p.status { robotStatus = p.status }
+        if robotTrace != p.trace { robotTrace = p.trace }
+        if batteryVolts != p.batteryVoltage { batteryVolts = p.batteryVoltage }
+        if p.presentTags.contains(0x05), cpuCores != p.cpu.cores { cpuCores = p.cpu.cores }
         if p.presentTags.contains(0x06) {
-            ramBlock = p.ramBlock
-            ramFreeBytes = p.ramFreeBytes
-            hasRAMSample = true
-            ramUsed = p.ramBlock
-            ramTotal = p.ramFreeBytes
+            if ramBlock != p.ramBlock { ramBlock = p.ramBlock }
+            if ramFreeBytes != p.ramFreeBytes { ramFreeBytes = p.ramFreeBytes }
+            if !hasRAMSample { hasRAMSample = true }
+            if ramUsed != p.ramBlock { ramUsed = p.ramBlock }
+            if ramTotal != p.ramFreeBytes { ramTotal = p.ramFreeBytes }
         }
-        if p.presentTags.contains(0x04) { diskFree = p.diskFreeBytesValid ? p.diskFreeBytes : nil }
+        if p.presentTags.contains(0x04) {
+            let nextDisk = p.diskFreeBytesValid ? p.diskFreeBytes : nil
+            if diskFree != nextDisk { diskFree = nextDisk }
+        }
         if p.presentTags.contains(0x0E) {
-            can = p.can
-            hasCANSample = true
+            if can != p.can { can = p.can }
+            if !hasCANSample { hasCANSample = true }
         }
-        if !p.joystickOutputs.isEmpty { joystickOutputs = p.joystickOutputs }
+        if !p.joystickOutputs.isEmpty, joystickOutputs != p.joystickOutputs {
+            joystickOutputs = p.joystickOutputs
+        }
     }
 
     private func handleTCP(_ e: NICodec.TCPEvent) {
@@ -2321,6 +2452,7 @@ final class DSModel {
                 dslogEnabled = false
             }
         } else {
+            sessionLogIOQueue.sync {}
             dslogWriter?.close(); dslogWriter = nil
             finishWPILogEntries()
             wpilogWriter?.close(); wpilogWriter = nil
@@ -2361,7 +2493,8 @@ final class DSModel {
     }
 
     func appendDSLogEntry() {
-        // 读后台采样缓存（IOKit/mach 重采样已移出主线程）；日志写器仍在本主线程 tick 内
+        // 读后台采样缓存（IOKit/mach 重采样已移出主线程）；.dslog / .wpilog 磁盘写也排入私有串行后台队列，
+        // 避免主线程 1Hz 同步文件 write(2) 在磁盘/负载抖动时拖滞心跳看门狗（#400）。
         if let sampled = macStatusSampler.latest, sampled.sampledAt != macStatus.sampledAt {
             macStatus = sampled
             recordMacStatusSample(sampled)
@@ -2369,29 +2502,60 @@ final class DSModel {
         let reading = recordCANSample(utilization: hasCANSample ? can.utilizationPercent : nil, connected: commConnected)
         let canPercent = reading.map { Float($0.percent) }
         applyLocalNetworkSummary(networkMonitor.summary)
-        appendWPILogSamples(canUtilization: reading)
+        let rioCPUMax = cpuCores.isEmpty ? nil : cpuCores.map { $0.reduce(0, +) }.max()
+        let wpiWriter = wpilogWriter
+        let ids = wpilogIDs
+        let batterySnapshot = batteryVolts
+        let lossSnapshot = lossPercent
+        let cpuSnapshot = Double(rioCPUMax ?? 0)
+        let enabledSnapshot = enabled
+        let modeNameSnapshot = mode.displayName
+        let radioSnapshot = radioReachable
+        let wpiTimestampUs = Int64(Date().timeIntervalSince1970 * 1_000_000)
+
+        var dsEntry: DSLogEntry?
+        let dsWriter = commConnected ? dslogWriter : nil
+        if dsWriter != nil {
+            var entry = DSLogEntry()
+            entry.packetLossPercent = lossSnapshot
+            entry.batteryVolts = batterySnapshot
+            entry.cpuPercent = rioCPUMax
+            entry.brownout = robotStatus.brownout
+            entry.watchdog = !watchdogHealthy
+            entry.dsTeleop = mode == .teleoperated
+            entry.dsDisabled = !enabledSnapshot
+            entry.robotTeleop = robotTrace.teleopMode
+            entry.robotAuton = robotTrace.autonomousMode
+            entry.robotDisabled = robotTrace.disabled
+            entry.canPercent = canPercent
+            dsEntry = entry
+        }
+
+        if wpiWriter != nil || dsWriter != nil {
+            sessionLogIOQueue.async {
+                if let w = wpiWriter, let ids {
+                    w.appendDouble(ids.battery, Double(batterySnapshot), timestampUs: wpiTimestampUs)
+                    w.appendDouble(ids.loss, lossSnapshot, timestampUs: wpiTimestampUs)
+                    w.appendDouble(ids.cpu, cpuSnapshot, timestampUs: wpiTimestampUs)
+                    // /DS/CAN Util 自首次发布就写 0–1 的 double。缺测时只跳过本字段。
+                    if let reading { w.appendDouble(ids.can, reading.ratio, timestampUs: wpiTimestampUs) }
+                    w.appendBoolean(ids.enabled, enabledSnapshot, timestampUs: wpiTimestampUs)
+                    w.appendString(ids.mode, modeNameSnapshot, timestampUs: wpiTimestampUs)
+                    w.appendBoolean(ids.radio, radioSnapshot, timestampUs: wpiTimestampUs)
+                }
+                if let w = dsWriter, let entry = dsEntry {
+                    w.append(entry)
+                }
+            }
+        }
         sessionRecorder.noteSample(
-            SessionSample(lossPercent: lossPercent, txCount: txCount, rxCount: rxCount, batteryVolts: batteryVolts,
-                          rioCPUPercent: cpuCores.isEmpty ? nil : cpuCores.map { $0.reduce(0, +) }.max(),
+            SessionSample(lossPercent: lossSnapshot, txCount: txCount, rxCount: rxCount, batteryVolts: batterySnapshot,
+                          rioCPUPercent: rioCPUMax,
                           canUtilizationPercent: canPercent,
                           macCPUPercent: macStatus.systemCPUPercent, macMemoryMB: macStatus.processMemoryMB,
                           robotWatchdogNotFed: watchdogNotFed, brownout: robotStatus.brownout,
-                          radioReachable: radioReachable, hasRobotCode: robotTrace.hasRobotCode),
-            dsEnabled: enabled)
-        guard let w = dslogWriter, commConnected else { return }
-        var entry = DSLogEntry()
-        entry.packetLossPercent = lossPercent
-        entry.batteryVolts = batteryVolts
-        entry.cpuPercent = cpuCores.map { $0.reduce(0, +) }.max()
-        entry.brownout = robotStatus.brownout
-        entry.watchdog = !watchdogHealthy
-        entry.dsTeleop = mode == .teleoperated
-        entry.dsDisabled = !enabled
-        entry.robotTeleop = robotTrace.teleopMode
-        entry.robotAuton = robotTrace.autonomousMode
-        entry.robotDisabled = robotTrace.disabled
-        entry.canPercent = canPercent
-        w.append(entry)
+                          radioReachable: radioSnapshot, hasRobotCode: robotTrace.hasRobotCode),
+            dsEnabled: enabledSnapshot)
     }
 
     // MARK: WPILog 条目
@@ -2409,18 +2573,6 @@ final class DSModel {
             w.startEntry(name: "/DS/Mode", type: "string"),
             w.startEntry(name: "/DS/Radio Reachable", type: "boolean")
         )
-    }
-
-    private func appendWPILogSamples(canUtilization: RobotCANUtilization?) {
-        guard let w = wpilogWriter, let ids = wpilogIDs else { return }
-        w.appendDouble(ids.battery, Double(batteryVolts))
-        w.appendDouble(ids.loss, lossPercent)
-        w.appendDouble(ids.cpu, Double(cpuCores.map { $0.reduce(0, +) }.max() ?? 0))
-        // /DS/CAN Util 自首次发布就写 0–1 的 double。缺测时只跳过本字段。
-        if let canUtilization { w.appendDouble(ids.can, canUtilization.ratio) }
-        w.appendBoolean(ids.enabled, enabled)
-        w.appendString(ids.mode, mode.displayName)
-        w.appendBoolean(ids.radio, radioReachable)
     }
 
     private func finishWPILogEntries() {
@@ -2533,6 +2685,9 @@ final class DSModel {
 
     func handleAppWillTerminate() {
         disableForLifecycleBoundary(endReason: .appQuit, reason: "lifecycle: appQuit", cutOffAI: true)
+        sessionLogIOQueue.sync {}
+        packetTimingTraceWriter?.flushAndClose()
+        packetTimingTraceWriter = nil
         recorderBox.stop()
         sessionRecorder.finishForAppQuit()
     }
@@ -3165,7 +3320,7 @@ final class DSModel {
 
 // MARK: - 手柄槽位模型
 
-struct JoystickSlot: Identifiable {
+struct JoystickSlot: Identifiable, Equatable {
     var id: String { uniqueID }
     /// 物理槽号——座次唯一真值。紧凑数组按它排序，但编号可不连续（拖放留下的空洞不在数组里）。
     var index: Int

@@ -63,7 +63,7 @@ public enum WPILogFormat {
 
 // MARK: 写入器
 
-public final class WPILogWriter {
+public final class WPILogWriter: @unchecked Sendable {
     private let handle: FileHandle
     private let lock = NSLock()
     private var closed = false
@@ -133,26 +133,26 @@ public final class WPILogWriter {
         write(recordEntry: 0, payload: payload)
     }
 
-    public func appendDouble(_ id: UInt32, _ value: Double) {
+    public func appendDouble(_ id: UInt32, _ value: Double, timestampUs: Int64? = nil) {
         var bits = value.bitPattern.littleEndian
         var payload: [UInt8] = []
         for _ in 0..<8 { payload.append(UInt8(bits & 0xFF)); bits >>= 8 }
-        write(recordEntry: id, payload: payload)
+        write(recordEntry: id, payload: payload, timestampUs: timestampUs)
     }
 
-    public func appendBoolean(_ id: UInt32, _ value: Bool) {
-        write(recordEntry: id, payload: [value ? 1 : 0])
+    public func appendBoolean(_ id: UInt32, _ value: Bool, timestampUs: Int64? = nil) {
+        write(recordEntry: id, payload: [value ? 1 : 0], timestampUs: timestampUs)
     }
 
-    public func appendString(_ id: UInt32, _ value: String) {
-        write(recordEntry: id, payload: WPILogFormat.lengthPrefixedString(value))
+    public func appendString(_ id: UInt32, _ value: String, timestampUs: Int64? = nil) {
+        write(recordEntry: id, payload: WPILogFormat.lengthPrefixedString(value), timestampUs: timestampUs)
     }
 
-    public func appendInt64(_ id: UInt32, _ value: Int64) {
+    public func appendInt64(_ id: UInt32, _ value: Int64, timestampUs: Int64? = nil) {
         var bits = UInt64(bitPattern: value).littleEndian
         var payload: [UInt8] = []
         for _ in 0..<8 { payload.append(UInt8(bits & 0xFF)); bits >>= 8 }
-        write(recordEntry: id, payload: payload)
+        write(recordEntry: id, payload: payload, timestampUs: timestampUs)
     }
 
     public func close() {

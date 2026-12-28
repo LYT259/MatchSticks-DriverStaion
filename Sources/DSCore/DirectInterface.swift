@@ -218,12 +218,29 @@ public enum DirectInterface {
         defer { freeifaddrs(head) }
 
         var result: [Candidate] = []
+        #if canImport(Darwin)
+        // Darwin 的 if_nametoindex() 内部会再次调用 getifaddrs()（sysctl）；在循环里逐项调用
+        // 会把单次枚举放大成 O(N²) 次 sysctl。同一条链表里的 AF_LINK 条目已自带 sdl_index。
+        var linkIndices: [String: UInt32] = [:]
+        var linkCursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = linkCursor {
+            linkCursor = entry.pointee.ifa_next
+            guard let addr = entry.pointee.ifa_addr, Int32(addr.pointee.sa_family) == AF_LINK else { continue }
+            let name = String(cString: entry.pointee.ifa_name)
+            let index = addr.withMemoryRebound(to: sockaddr_dl.self, capacity: 1) { UInt32($0.pointee.sdl_index) }
+            if index != 0 { linkIndices[name] = index }
+        }
+        #endif
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let entry = cursor {
             cursor = entry.pointee.ifa_next
             guard let addr = entry.pointee.ifa_addr, Int(addr.pointee.sa_family) == SocketCompat.afINET else { continue }
             let name = String(cString: entry.pointee.ifa_name)
+            #if canImport(Darwin)
+            let index = linkIndices[name] ?? SocketCompat.interfaceIndex(named: name)
+            #else
             let index = SocketCompat.interfaceIndex(named: name)
+            #endif
             guard index != 0 else { continue }
             let address = ipv4Address(addr)
             let netmask = entry.pointee.ifa_netmask.map(ipv4Address) ?? 0

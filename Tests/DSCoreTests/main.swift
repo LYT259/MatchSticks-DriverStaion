@@ -438,6 +438,11 @@ runTest("directInterfaceSilenceDisableLatch", directInterfaceSilenceDisableLatch
 runTest("mrcWatchdogEffectiveControl", mrcWatchdogEffectiveControlTests)
 runTest("sendDisableNowSynchronous", sendDisableNowSynchronousTests)
 runTest("sendDisableNowLatch", sendDisableNowLatchTests)
+// #400：逐包发送时序只读探针、TCP 描述符 Equatable 去重、Darwin AF_LINK 索引、ByteWriter/WPILog 时间戳
+runTest("dsClientPacketTimingObserver", dsClientPacketTimingObserverTests)
+runTest("dsClientTCPDescriptorDedup", dsClientTCPDescriptorDedupTests)
+runTest("directInterfaceLinkIndexConsistency", directInterfaceLinkIndexConsistencyTests)
+runTest("byteWriterAndWPILogTimestamp", byteWriterAndWPILogTimestampTests)
 // 传输层 fail-closed 兜底 / 报文防崩 / 本地服务边界（2026-12-06 安全审计 P1/P2 清零）
 runTest("transportFailClosedMatrix", transportFailClosedMatrixTests)
 runTest("transportFailClosedScenarios", transportFailClosedScenarioTests)

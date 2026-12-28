@@ -74,6 +74,31 @@ public final class DSClient {
         }
     }
 
+    /// 控制包发送时序只读探针（默认 nil = 零额外开销；性能排查与回归用）。
+    /// 所有时刻均取控制环同一单调时钟（DispatchTime uptime 秒），可按 seq 与模拟器收包时刻对齐。
+    public struct PacketTiming: Equatable, Sendable {
+        public var seq: UInt16
+        public var tickStart: Double
+        public var beforeSend: Double
+        public var afterSend: Double
+        public var tickEnd: Double
+        public var snapshotWaitMs: Double
+        public var bindMs: Double
+        public var heartbeatAgeMs: Double
+
+        public init(seq: UInt16, tickStart: Double, beforeSend: Double, afterSend: Double,
+                    tickEnd: Double, snapshotWaitMs: Double, bindMs: Double, heartbeatAgeMs: Double) {
+            self.seq = seq
+            self.tickStart = tickStart
+            self.beforeSend = beforeSend
+            self.afterSend = afterSend
+            self.tickEnd = tickEnd
+            self.snapshotWaitMs = snapshotWaitMs
+            self.bindMs = bindMs
+            self.heartbeatAgeMs = heartbeatAgeMs
+        }
+    }
+
     public enum Event: Sendable {
         case commState(CommState)
         case response(NICodec.ResponsePacket)
@@ -127,6 +152,9 @@ public final class DSClient {
     /// 控制环只读探针（tick 末尾、loop queue 上调用，每个 20ms tick 一次）。
     /// 实现方不得阻塞、不得做 I/O、不得回读本类；默认 nil = 零开销。
     public var tickObserver: ((TickTrace) -> Void)?
+    /// 逐包发送时序只读探针（默认 nil = 零开销；仅在成功发出控制包的 tick 末尾于 loop queue 调用）。
+    /// 实现方不得阻塞或做同步磁盘 I/O。
+    public var packetTimingObserver: ((PacketTiming) -> Void)?
     /// UDP 直连绑定注入（测试用；start 前设置）
     public var udpBindProviderForTest: (Int32, String) -> DirectInterface.BindResult = DirectInterface.bind
     /// 首连日期 tag 的来源
@@ -147,7 +175,8 @@ public final class DSClient {
 
     // MARK: 内部状态（全部归 loop queue 所有）
 
-    private let queue = DispatchQueue(label: "matchsticks.driverstaion.control-loop", qos: .userInitiated)
+    /// 20ms 控制环是最高优先级安全活动，使用 .userInteractive 与 UI 主线程同级，避免在中等/高负载下被普通后台任务饥饿。
+    private let queue = DispatchQueue(label: "matchsticks.driverstaion.control-loop", qos: .userInteractive)
     private var timer: DispatchSourceTimer?
     private var running = false
 
@@ -188,7 +217,7 @@ public final class DSClient {
 
     private var dateTagPending = false
     private var dateTagSent = false
-    private var lastDescriptorHash = 0
+    private var lastSentDescriptors: [NICodec.JoystickDescriptor]?
     private var lastGameData: String?
     private var lastMatchInfo: MatchInfo?
     private var lastKeepAliveAt: Double = 0
@@ -602,12 +631,24 @@ public final class DSClient {
         return control
     }
 
-    private func sendControlPacketLocked(now: Double) -> (snapshot: Snapshot, control: ControlWord) {
+    private struct SendTimingSample {
+        var sentSeq: UInt16?
+        var beforeSend: Double = 0
+        var afterSend: Double = 0
+        var snapshotWaitMs: Double = 0
+        var bindMs: Double = 0
+        var heartbeatAgeMs: Double = 0
+    }
+
+    private func sendControlPacketLocked(now: Double, measureTiming: Bool) -> (snapshot: Snapshot, control: ControlWord, timing: SendTimingSample) {
+        var timing = SendTimingSample()
+        let beforeSnap = measureTiming ? monotonicNow() : 0
         var snapshot = snapshotProvider()
+        if measureTiming { timing.snapshotWaitMs = max(0, (monotonicNow() - beforeSnap) * 1000) }
         var control = Self.failClosedControl(snapshot.control, connected: isConnectedLocked)
         guard udpSock >= 0, !candidates.isEmpty else {
             control.enabled = false
-            return (snapshot, control)
+            return (snapshot, control, timing)
         }
 
         // 目标轮换：搜索态每 500ms 换下一个候选
@@ -621,10 +662,12 @@ public final class DSClient {
         guard let target = currentTarget,
               var addr = sockaddrFor(target, port: config.controlPort) else {
             control.enabled = false
-            return (snapshot, control)
+            return (snapshot, control, timing)
         }
 
+        let beforeBind = measureTiming ? monotonicNow() : 0
         let bind = refreshUDPBindLocked(target: target, now: now)
+        if measureTiming { timing.bindMs = max(0, (monotonicNow() - beforeBind) * 1000) }
         let bindFailure: Int32?
         if case .failed(let code) = bind.result {
             bindFailure = code
@@ -639,6 +682,7 @@ public final class DSClient {
 
         // 看门狗：主线程冻结 → 冻结使能（estop 状态保持透传）
         let beatAge = heartbeatAge()
+        if measureTiming { timing.heartbeatAgeMs = max(0, beatAge * 1000) }
         if beatAge > config.heartbeatLimit {
             control.enabled = false
             if !watchdogTripped {
@@ -678,7 +722,7 @@ public final class DSClient {
             if bind.attempted {
                 awaitingUpperDisabled = true
                 control.enabled = false
-                return (snapshot, control)
+                return (snapshot, control, timing)
             }
             control.enabled = false
         } else if awaitingUpperDisabled {
@@ -703,18 +747,26 @@ public final class DSClient {
             control.enabled = false
             snapshot.joysticks = Array(repeating: JoystickData(), count: AIVirtualInputState.slotCount)
         }
-        let didSend = sendEncodedControlPacketLocked(snapshot: snapshot, control: control, request: request,
-                                                      addr: &addr, date: date, timeZone: timeZone)
-        if didSend, date != nil {
-            dateTagPending = false
-            dateTagSent = true
+        let seqForPacket = txSeq
+        let sendResult = sendEncodedControlPacketLocked(snapshot: snapshot, control: control, request: request,
+                                                        addr: &addr, date: date, timeZone: timeZone,
+                                                        measureTiming: measureTiming)
+        if sendResult.didSend {
+            timing.sentSeq = seqForPacket
+            timing.beforeSend = sendResult.beforeSend
+            timing.afterSend = sendResult.afterSend
+            if date != nil {
+                dateTagPending = false
+                dateTagSent = true
+            }
         }
-        return (snapshot, control)
+        return (snapshot, control, timing)
     }
 
     @discardableResult
     private func sendEncodedControlPacketLocked(snapshot: Snapshot, control: ControlWord, request: RequestWord,
-                                                 addr: inout sockaddr_in, date: Date?, timeZone: String?) -> Bool {
+                                                 addr: inout sockaddr_in, date: Date?, timeZone: String?,
+                                                 measureTiming: Bool = false) -> (didSend: Bool, beforeSend: Double, afterSend: Double) {
         let packet: Data
         switch config.protocolKind {
         case .ni:
@@ -737,15 +789,17 @@ public final class DSClient {
             )
         }
 
+        let beforeSend = measureTiming ? monotonicNow() : 0
         let sent = SocketCompat.sendDatagram(udpSock, packet, &addr)
-        guard sent >= 0 else { return false }
+        let afterSend = measureTiming ? monotonicNow() : 0
+        guard sent >= 0 else { return (false, beforeSend, afterSend) }
         txSeq &+= 1; txCount += 1
         if control.enabled, snapshot.desktopVirtual, !snapshot.desktopInputIDs.isEmpty,
            let actual = NICodec.decodeControl(packet) {
             desktopFrameSent?(snapshot.desktopInputIDs, actual.joysticks)
         }
         recordSink?(.controlOut, packet)
-        return true
+        return (true, beforeSend, afterSend)
     }
 
     private func nextCandidateLocked() -> String {
@@ -772,9 +826,9 @@ public final class DSClient {
 
     // MARK: TCP 1740
 
-    private func ensureTCPLocked(now: Double) {
+    private func ensureTCPLocked(now: Double, snapshot: Snapshot) {
         guard isConnectedLocked, let host = currentTarget else { return }
-        if tcpConnected { drainTCPLocked(); serviceTCPTagsLocked(now: now); return }
+        if tcpConnected { drainTCPLocked(); serviceTCPTagsLocked(now: now, snapshot: snapshot); return }
         // 后台有界连接（2s 截止，与 RadioProbe 同一 boundedTCPConnect）；in-flight 守卫 +
         // 失败 1s 退避，防止未建立期间每 tick 排队新连接（连接风暴）
         guard tcpSock < 0, !tcpConnectInFlight, now >= tcpRetryAfter else { return }
@@ -800,7 +854,7 @@ public final class DSClient {
                 self.tcpSock = fd // boundedTCPConnect 返回的 fd 已是非阻塞
                 self.tcpConnected = true
                 self.tcpBuffer = Data()
-                self.lastDescriptorHash = 0 // 触发描述符重发
+                self.lastSentDescriptors = nil // 触发描述符重发
                 self.emit(.log("tcp channel open (\(target):\(port))"))
             }
         }
@@ -944,19 +998,17 @@ public final class DSClient {
         }
     }
 
-    private func serviceTCPTagsLocked(now: Double) {
-        let snapshot = snapshotProvider()
-
+    private func serviceTCPTagsLocked(now: Double, snapshot: Snapshot) {
         // keepalive
         if now - lastKeepAliveAt > 0.25 {
             _ = tcpSend(NICodec.tcpKeepAlive)
             lastKeepAliveAt = now
         }
-        // 手柄描述符（变化时）
-        let hash = snapshot.joystickDescriptors.map { "\($0)" }.joined().hashValue
-        if hash != lastDescriptorHash {
-            lastDescriptorHash = hash
-            if !snapshot.joystickDescriptors.isEmpty || lastDescriptorHash != 0 {
+        // 手柄描述符（变化时）：直接用 Equatable 比较，避免 50Hz 在控制环线程里走 String(describing:) 反射与符号反修饰
+        if lastSentDescriptors != snapshot.joystickDescriptors {
+            let hadSentBefore = lastSentDescriptors != nil
+            lastSentDescriptors = snapshot.joystickDescriptors
+            if !snapshot.joystickDescriptors.isEmpty || hadSentBefore {
                 _ = tcpSend(NICodec.joystickDescriptorTag(snapshot.joystickDescriptors))
             }
         }
@@ -990,17 +1042,32 @@ public final class DSClient {
     private func tick() {
         guard running else { return }
         let now = monotonicNow()
+        let timingObserver = packetTimingObserver
+        let measureTiming = timingObserver != nil
         // 只读探针的基准：tx / rx 计数在一个 tick 内只增不减，前后相减即本 tick 的发出数与应答数
         let txBefore = txCount
         let rxBefore = rxCount
         drainUDPLocked(now: now)
         let responses = rxCount >= rxBefore ? Int(rxCount - rxBefore) : 0
-        let effective = sendControlPacketLocked(now: now)
-        ensureTCPLocked(now: now)
+        let effective = sendControlPacketLocked(now: now, measureTiming: measureTiming)
+        ensureTCPLocked(now: now, snapshot: effective.snapshot)
         tickHook?(effective.snapshot, effective.control)
         if let tickObserver {
             tickObserver(TickTrace(sent: txCount != txBefore, responses: responses,
                                    connected: isConnectedLocked, target: currentTarget ?? "", at: now))
+        }
+        if let timingObserver, let sentSeq = effective.timing.sentSeq {
+            let tickEnd = monotonicNow()
+            timingObserver(PacketTiming(
+                seq: sentSeq,
+                tickStart: now,
+                beforeSend: effective.timing.beforeSend,
+                afterSend: effective.timing.afterSend,
+                tickEnd: tickEnd,
+                snapshotWaitMs: effective.timing.snapshotWaitMs,
+                bindMs: effective.timing.bindMs,
+                heartbeatAgeMs: effective.timing.heartbeatAgeMs
+            ))
         }
 
         // 每秒发一次统计；窗口起点未连接（含连接瞬间的半窗）不计，

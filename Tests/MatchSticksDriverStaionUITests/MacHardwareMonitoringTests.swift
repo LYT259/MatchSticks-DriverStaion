@@ -57,6 +57,14 @@ func macHardwareMonitoringTests(_ check: @MainActor (@autoclosure () -> Bool, St
           "Process memory parsing skips malformed rows and sorts by resident bytes")
     check(processes[0].name == "Example App" && processes[1].isCurrentProcess,
           "Process memory parsing preserves display names and identifies Driver Station")
+    check(MacProcessMemory.processDisplayName(from: "/Applications/MatchSticks Driver Station.app/Contents/MacOS/MatchSticksDriverStaion") == "MatchSticksDriverStaion",
+          "processDisplayName extracts basename without filesystem stat")
+    check(MacProcessMemory.processDisplayName(from: "/usr/bin/yes/") == "yes",
+          "processDisplayName strips trailing slashes")
+    check(MacProcessMemory.processDisplayName(from: "kernel_task") == "kernel_task",
+          "processDisplayName preserves bare process names")
+    check(MacProcessMemory.processDisplayName(from: "/") == "/",
+          "processDisplayName preserves root path fallback")
 
     let backwards = MacHardwareMath.cpuPercentages(previous: current, current: previous)
     check(backwards.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 100 },

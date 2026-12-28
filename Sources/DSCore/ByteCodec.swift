@@ -20,8 +20,12 @@ public struct ByteWriter {
     }
     public mutating func f32be(_ v: Float) { u32be(v.bitPattern) }
 
+    public mutating func bytes(_ raw: Data) {
+        data.append(raw)
+    }
+
     public mutating func bytes<D: Sequence>(_ seq: D) where D.Element == UInt8 {
-        for b in seq { data.append(b) }
+        data.append(contentsOf: seq)
     }
 
     /// u8 长度前缀字符串（TCP tag 内字符串约定）

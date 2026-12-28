@@ -136,7 +136,7 @@ public enum DSLogFormat {
 
 // MARK: 写入器
 
-public final class DSLogWriter {
+public final class DSLogWriter: @unchecked Sendable {
     private let handle: FileHandle
     private var closed = false
     private let lock = NSLock()
