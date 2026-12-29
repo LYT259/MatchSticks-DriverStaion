@@ -15,6 +15,10 @@ export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer  # 完整 Xcode�
 swift build
 scripts/test-core.sh    # 完整 DSCoreTests（协议金样本/容错 + 安全门禁/时序机/录制回放/迁移/双语/WebUI/SocketCompat/联机房间；0 failures）
 MATCHSTICKS_DRIVER_STAION_TEST_ONLY=controlPacketGoldenMin bash scripts/test-core.sh  # 仅供定位，不能替代验收。经端口锁运行，不要直接执行 DSCoreTests --filter。
+bash scripts/validate-beta.sh --offscreen  # 日常本地离屏检查，不要求已推送，不登记 beta 或触发 Actions
+bash scripts/test-ui.sh --offscreen-only  # 仅原生离屏专项，检查窗口、位图和激活次数
+bash scripts/test-ui.sh --windowed-only   # 仅真实窗口交互，保留焦点与 Mini 切换
+bash scripts/test-tauri-shell.sh --offscreen-only  # Rust、注入脚本与前端渲染，不含 WKWebView 冒烟
 scripts/test-ui.sh      # UI 状态干测试（状态文案/安全门禁/急停锁存与复位快照/连接草稿/设置隔离与地址警告/状态日志/更新流状态机与安全门联动语义；不起 socket 与 HID；含遥测双语专项；0 failures）
 scripts/test-ui.sh --real-resources --language english # 同一源码的真实英文资源 + 英文全量；改语言相关测试或产品文案后必跑
 scripts/test-ui.sh --real-resources --language chinese # 同一资源包的中文全量对照

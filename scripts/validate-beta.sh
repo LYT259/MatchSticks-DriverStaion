@@ -36,6 +36,15 @@ run_matrix() {
 [ "$#" -le 1 ] || exit 2
 mode="${1:---merge}"
 case "$mode" in
+    --offscreen)
+        echo "本机离屏专项，不登记 beta 或触发 Actions。"
+        bash scripts/test-validation-offscreen.sh
+        bash scripts/test-ui.sh --offscreen-only
+        bash scripts/test-star-link.sh
+        (cd app && npm run build)
+        bash scripts/test-tauri-shell.sh --offscreen-only
+        echo "离屏专项通过。未运行真实窗口专项、WKWebView core/robot、升级、打包 E2E 和后台性能测试。"
+        matchsticks_exit_guard_exit 0 ;;
     --status) batch status; matchsticks_exit_guard_exit 0 ;;
     --resume) start_timer; matchsticks_exit_guard_exit 0 ;;
     --watch)
@@ -58,7 +67,7 @@ case "$mode" in
             esac
         done ;;
     --merge|--flush|--timer) ;;
-    *) echo "用法：bash scripts/validate-beta.sh [--merge|--flush|--status|--resume]" >&2; exit 2 ;;
+    *) echo "用法：bash scripts/validate-beta.sh [--merge|--flush|--status|--resume|--offscreen]" >&2; exit 2 ;;
 esac
 head="$(git rev-parse --verify HEAD)"
 dirty="$(git status --porcelain)"
@@ -78,7 +87,8 @@ case "$action" in
         bash scripts/test-room-p7.sh
         if [ "$action" = offline-docs ]; then bash scripts/test-docs.sh; fi ;;
     style|ordinary)
-        (cd app && npm run build && npm test) ;;
+        (cd app && npm run build)
+        bash scripts/test-tauri-shell.sh --offscreen-only ;;
     idle) echo "已登记，等待批次或收工" ;;
     *) exit 1 ;;
 esac
