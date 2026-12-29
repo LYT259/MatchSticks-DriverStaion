@@ -29,7 +29,10 @@ scripts/validate-all.sh # 三平台全量验证统一入口：Mac 全量 + Linux
 
 ```bash
 scripts/build-app.sh 0.1.0-alpha.1   # 产出 dist/MatchSticks-DriverStaion-0.1.0-alpha.1.dmg（universal .app + ad-hoc 签名）+ SHA256SUMS
+scripts/build-app.sh 0.1.0-alpha.1 --app-only   # 只产 .app（照常 SwiftPM 增量构建、组装、sign-app.sh 重签与 codesign 深校验），跳过 DMG
 ```
+
+固定端口测试锁（`scripts/port-lock.sh`）在同一默认锁目录上用递增票号排队：`MATCHSTICKS_DS_TEST_PORT_WAIT`（秒，默认 0）为排队与超时上限，超时退出码 3。五个固定端口测试脚本把不碰共享端口的构建放在拿锁前，临近启动复查端口，清理完本任务进程后放锁。锁与构建计时记录以 `MDS_METRICS <json>` 单行打到 stderr；设 `MATCHSTICKS_DS_METRICS_FILE=<路径>` 可额外写纯 JSONL，stdout 与退出码不变。详见 [ADR-0033](decisions/0033-validation-port-queue-and-build-cache.md)。
 ## 仓库结构
 
 ```

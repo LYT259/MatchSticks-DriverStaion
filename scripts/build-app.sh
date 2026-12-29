@@ -1,12 +1,38 @@
 #!/bin/bash
 # MatchSticks Driver Station 打包：universal .app + ad-hoc 签名 + DMG + SHA256
-# 用法：scripts/build-app.sh [版本号，默认 0.1.0]
+# 用法：scripts/build-app.sh [版本号，默认 0.1.0] [--app-only]
+#   默认保持原行为：universal .app + ad-hoc 签名 + DMG + SHA256。
+#   --app-only（或 MATCHSTICKS_APP_ONLY=1）只产 .app 并跳过 DMG/stage/SHA256，供不需要 DMG 的测试副本使用。
+#   SwiftPM 每次照常执行增量构建（只指定进包的 3 个 product，不连带编测试与台架 target，也绝不跳过编译检查）；
+#   图标 icns/Assets.car 是本工作树 .build 内按输入内容哈希 + 工具链/系统版本缓存的纯派生产物，
+#   命中前核对 SHA256，装入 .app 前后仍跑完整 assetutil 深色变体硬门与 sign-app.sh 重签 + codesign 深校验。
 # 依赖：Xcode（DEVELOPER_DIR 指向完整 Xcode，SPM 宏需要）；打包红线见可行性研究报告 §5.5
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/exit-guard.sh
 
-VERSION="${1:-0.1.0}"
+VERSION=""
+APP_ONLY="${MATCHSTICKS_APP_ONLY:-0}"
+case "$APP_ONLY" in
+    1|true) APP_ONLY=1 ;;
+    *) APP_ONLY=0 ;;
+esac
+for arg in "$@"; do
+    case "$arg" in
+        --app-only|--no-dmg) APP_ONLY=1 ;;
+        -h|--help) sed -n '2,/^set -euo pipefail/{/^set -euo pipefail/!p;}' "$0"; exit 0 ;;
+        *)
+            if [ -z "$VERSION" ]; then
+                VERSION="$arg"
+            else
+                echo "用法: scripts/build-app.sh [版本号] [--app-only]" >&2
+                exit 2
+            fi
+            ;;
+    esac
+done
+VERSION="${VERSION:-0.1.0}"
+
 # SwiftUI 宏需要完整 Xcode：优先环境变量，其次探测 Xcode-beta / Xcode（本机装了哪个用哪个）
 if [ -z "${DEVELOPER_DIR:-}" ]; then
     for CAND in /Applications/Xcode-beta.app /Applications/Xcode.app; do
@@ -22,11 +48,66 @@ BUILD_DIR=".build/release"
 OUT_DIR="dist"
 APP="$OUT_DIR/$APP_NAME.app"
 
-echo "▶ 构建 universal release（arm64 + x86_64）"
-swift build -c release --arch arm64 --arch x86_64
+ICON_TMP_CACHE=""
+cleanup_build_app() {
+    if [ -n "${ICON_TMP_CACHE:-}" ]; then
+        rm -rf -- "$ICON_TMP_CACHE" 2>/dev/null || true
+        ICON_TMP_CACHE=""
+    fi
+    return 0
+}
+matchsticks_exit_guard_install cleanup_build_app
+
+build_app_now_ms() { # 结果写 BUILD_APP_NOW_MS
+    local ms=""
+    ms="$(python3 -c 'import time; print(int(time.time() * 1000))' 2>/dev/null || true)"
+    case "$ms" in
+        ''|*[!0-9]*) ms="$(( $(date +%s 2>/dev/null || echo 0) * 1000 ))" ;;
+    esac
+    BUILD_APP_NOW_MS="$ms"
+}
+
+build_app_metric_field() { # $1=字符串；结果写 BUILD_APP_FIELD
+    local s="${1:-}"
+    s="${s//\\/}"
+    s="${s//\"/}"
+    s="${s//$'\n'/}"
+    s="${s//$'\r'/}"
+    BUILD_APP_FIELD="$s"
+}
+
+build_app_emit_metric() { # $1=单行 JSON（调用方在顶层作用域调用，不进 DMG-CREATE 片段）
+    local json="${1:-}"
+    [ -n "$json" ] || return 0
+    printf 'MDS_METRICS %s\n' "$json" >&2 || true
+    if [ -n "${MATCHSTICKS_DS_METRICS_FILE:-}" ]; then
+        ( printf '%s\n' "$json" >> "$MATCHSTICKS_DS_METRICS_FILE" ) 2>/dev/null || true
+    fi
+    return 0
+}
+
+TOTAL_START_MS=""
+build_app_now_ms
+TOTAL_START_MS="$BUILD_APP_NOW_MS"
+build_app_metric_field "$VERSION"
+VERSION_JSON="$BUILD_APP_FIELD"
+
+echo "▶ 构建 universal release（arm64 + x86_64，仅打包所需 product）"
+build_app_now_ms
+SWIFT_BUILD_START_MS="$BUILD_APP_NOW_MS"
+# SwiftPM 重复 --product 只取最后一个（实测 2.10 工具链），按 product 分三次调；同一 .build 共享 DSCore 等增量对象缓存。
+swift build -c release --arch arm64 --arch x86_64 --product MatchSticksDriverStaion
+swift build -c release --arch arm64 --arch x86_64 --product MatchSticksDriverStaionSim
+swift build -c release --arch arm64 --arch x86_64 --product MatchSticksDriverStaionCLI
 lipo -info "$BUILD_DIR/MatchSticksDriverStaion"
+lipo -info "$BUILD_DIR/MatchSticksDriverStaionSim"
+lipo -info "$BUILD_DIR/MatchSticksDriverStaionCLI"
+build_app_now_ms
+build_app_emit_metric "{\"schema\":1,\"event\":\"build_phase\",\"phase\":\"swift_build\",\"scope\":\"app-products\",\"version\":\"$VERSION_JSON\",\"duration_ms\":$((BUILD_APP_NOW_MS - SWIFT_BUILD_START_MS)),\"pid\":$$}" || true
 
 echo "▶ 组装 .app"
+build_app_now_ms
+ASSEMBLE_START_MS="$BUILD_APP_NOW_MS"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BUILD_DIR/MatchSticksDriverStaion" "$APP/Contents/MacOS/"
@@ -86,7 +167,47 @@ for ICON_SRC in app-icon-day.png app-icon-night.png app-icon-mono-day.png app-ic
   fi
 done
 
-# 1) 10 尺寸 iconset（每次全量重建，不跳过）→ AppIcon.icns（传统 CFBundleIconFile 兼容）
+# 图标产物缓存键：四张原稿 + 图标生成脚本 + 本脚本（含 icon.json 与图标参数）+ actool/Xcode/macOS 版本与架构
+ACTOOL="$(xcrun --find actool 2>/dev/null)" || ACTOOL=""
+if [ -z "$ACTOOL" ]; then
+  echo "  ✗ 找不到 actool——Assets.car 编译需要完整 Xcode（仅 Command Line Tools 不够）" >&2
+  exit 1
+fi
+XCODE_VER_PLIST="$DEVELOPER_DIR/../version.plist"
+XCODE_VER=""
+if [ -f "$XCODE_VER_PLIST" ]; then
+  XCODE_VER="$(plutil -extract CFBundleShortVersionString raw "$XCODE_VER_PLIST" 2>/dev/null || true)"
+fi
+OS_BUILD="$(sw_vers -buildVersion 2>/dev/null || echo unknown)"
+HOST_ARCH="$(uname -m)"
+ICON_CACHE_KEY="$({
+  shasum -a 256 \
+    "$ICON_SRC_DIR/app-icon-day.png" "$ICON_SRC_DIR/app-icon-night.png" \
+    "$ICON_SRC_DIR/app-icon-mono-day.png" "$ICON_SRC_DIR/app-icon-mono-night.png" \
+    scripts/make-icon.swift scripts/calibrate-icon.swift scripts/build-app.sh
+  printf 'ACTOOL=%s\nDEVELOPER_DIR=%s\nXCODE_VER=%s\nOS_BUILD=%s\nHOST_ARCH=%s\n' \
+    "$ACTOOL" "$DEVELOPER_DIR" "$XCODE_VER" "$OS_BUILD" "$HOST_ARCH"
+} | shasum -a 256 | awk '{print $1}')"
+ICON_CACHE_ROOT="$PWD/.build/app-icon-cache"
+ICON_CACHE_DIR="$ICON_CACHE_ROOT/$ICON_CACHE_KEY"
+ICON_CACHE_HIT=0
+if [ -s "$ICON_CACHE_DIR/AppIcon.icns" ] && [ -s "$ICON_CACHE_DIR/Assets.car" ] \
+   && [ -f "$ICON_CACHE_DIR/SHA256SUMS" ] \
+   && (cd "$ICON_CACHE_DIR" && shasum -a 256 -c SHA256SUMS >/dev/null 2>&1); then
+  ICON_CACHE_HIT=1
+fi
+
+ICON_WORK="$PWD/.build/icon-work"
+build_app_now_ms
+ICON_START_MS="$BUILD_APP_NOW_MS"
+if [ "$ICON_CACHE_HIT" -eq 1 ]; then
+  echo "▶ 图标：命中本工作树派生缓存（${ICON_CACHE_KEY}）"
+  rm -rf "$ICON_WORK"
+  mkdir -p "$ICON_WORK/actool-out"
+  cp "$ICON_CACHE_DIR/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+  cp "$ICON_CACHE_DIR/Assets.car" "$ICON_WORK/actool-out/Assets.car"
+else
+# 1) 10 尺寸 iconset → AppIcon.icns（传统 CFBundleIconFile 兼容）；未命中缓存时全量重建
 swift scripts/make-icon.swift scripts || { echo "  ✗ iconset 生成失败（见上）" >&2; exit 1; }
 for ICON_FILE in icon_16x16.png icon_16x16@2x.png icon_32x32.png icon_32x32@2x.png \
                  icon_128x128.png icon_128x128@2x.png icon_256x256.png icon_256x256@2x.png \
@@ -112,9 +233,8 @@ fi
 #    是唯一能让两张原图都真实编入且按外观翻转的写法。其余要点沿用 PathBlender 实测：
 #    glass:false 禁 Liquid Glass、组级 shadow 键整体省略（kind:"none" 会让 actool
 #    静默零产出）、translucency 置 false——不改变用户图稿、不加边圈
-# ICON_WORK 必须是绝对路径：actool 经 XPC 守护进程执行，相对 --compile 路径按守护进程
-# 自身 cwd（可能是别的 worktree）解析——会把产物写进别处、本地零 Assets.car
-ICON_WORK="$PWD/.build/icon-work"
+# ICON_WORK 必须是基于 $PWD 的绝对路径（上面已赋值）：actool 经 XPC 守护进程执行，
+# 相对 --compile 路径按守护进程自身 cwd 解析会写进别处
 rm -rf "$ICON_WORK"
 ICON_PKG="$ICON_WORK/AppIcon.icon"
 mkdir -p "$ICON_PKG/Assets" "$ICON_WORK/actool-out"
@@ -180,11 +300,6 @@ cat > "$ICON_PKG/icon.json" <<'ICONJSON'
 }
 ICONJSON
 
-ACTOOL="$(xcrun --find actool 2>/dev/null)" || ACTOOL=""
-if [ -z "$ACTOOL" ]; then
-  echo "  ✗ 找不到 actool——Assets.car 编译需要完整 Xcode（仅 Command Line Tools 不够）" >&2
-  exit 1
-fi
 if ! "$ACTOOL" "$ICON_PKG" --app-icon AppIcon \
     --compile "$ICON_WORK/actool-out" \
     --output-partial-info-plist "$ICON_WORK/actool-out/partial.plist" \
@@ -198,6 +313,7 @@ if [ ! -s "$ICON_WORK/actool-out/Assets.car" ]; then
   echo "  ✗ actool 未产出 Assets.car（icon.json 配置错误会静默零产出）：" >&2
   tail -20 "$ICON_WORK/actool.log" >&2
   exit 1
+fi
 fi
 
 # 硬检查：深色变体必须「真实存在且方向正确」。只比 Aqua/DarkAqua digest 差异不够——
@@ -247,6 +363,22 @@ sys.exit(1)
   exit 1
 fi
 cp "$ICON_WORK/actool-out/Assets.car" "$APP/Contents/Resources/Assets.car"
+
+if [ "$ICON_CACHE_HIT" -eq 0 ]; then
+  # 只在 assetutil 硬门与 icns 检查全部通过后发布缓存；临时目录原子改名，不留半成品缓存
+  ICON_TMP_CACHE="$ICON_CACHE_ROOT/.tmp.$ICON_CACHE_KEY.$$"
+  rm -rf "$ICON_TMP_CACHE"
+  mkdir -p "$ICON_TMP_CACHE"
+  cp "$APP/Contents/Resources/AppIcon.icns" "$ICON_TMP_CACHE/AppIcon.icns"
+  cp "$APP/Contents/Resources/Assets.car" "$ICON_TMP_CACHE/Assets.car"
+  (cd "$ICON_TMP_CACHE" && shasum -a 256 AppIcon.icns Assets.car > SHA256SUMS)
+  mkdir -p "$ICON_CACHE_ROOT"
+  rm -rf "$ICON_CACHE_DIR"
+  mv "$ICON_TMP_CACHE" "$ICON_CACHE_DIR"
+  ICON_TMP_CACHE=""
+fi
+build_app_now_ms
+build_app_emit_metric "{\"schema\":1,\"event\":\"build_cache\",\"cache\":\"app_icon\",\"hit\":$([ "$ICON_CACHE_HIT" -eq 1 ] && echo true || echo false),\"key\":\"$ICON_CACHE_KEY\",\"duration_ms\":$((BUILD_APP_NOW_MS - ICON_START_MS)),\"pid\":$$}" || true
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -327,11 +459,29 @@ cat > "$APP/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<'STRINGS'
 "NSHumanReadableCopyright" = "© 2026 GH-FRC — Practice Only（第三方 DS 不得用于正式比赛）";
 STRINGS
 
+build_app_now_ms
+build_app_emit_metric "{\"schema\":1,\"event\":\"build_phase\",\"phase\":\"assemble_before_sign\",\"version\":\"$VERSION_JSON\",\"duration_ms\":$((BUILD_APP_NOW_MS - ASSEMBLE_START_MS)),\"pid\":$$}" || true
+build_app_now_ms
+SIGN_START_MS="$BUILD_APP_NOW_MS"
+
 # ad-hoc 签名（打包红线：保留有效签名；未公证分发按报告 §5.5 方案 A）；
 # 外层固定 identifier DR，避免重打包 cdhash 变化导致已授予的输入监控权限失效
 bash scripts/sign-app.sh "$APP"
+codesign --verify --deep --strict "$APP"
+
+build_app_now_ms
+build_app_emit_metric "{\"schema\":1,\"event\":\"build_phase\",\"phase\":\"sign_and_verify\",\"version\":\"$VERSION_JSON\",\"duration_ms\":$((BUILD_APP_NOW_MS - SIGN_START_MS)),\"pid\":$$}" || true
+
+if [ "$APP_ONLY" -eq 1 ]; then
+  build_app_now_ms
+  build_app_emit_metric "{\"schema\":1,\"event\":\"build_summary\",\"version\":\"$VERSION_JSON\",\"app_only\":true,\"icon_cache_hit\":$([ "$ICON_CACHE_HIT" -eq 1 ] && echo true || echo false),\"total_ms\":$((BUILD_APP_NOW_MS - TOTAL_START_MS)),\"pid\":$$}" || true
+  echo "✅ 完成（仅 .app）：$APP"
+  matchsticks_exit_guard_exit 0
+fi
 
 echo "▶ 打 DMG"
+build_app_now_ms
+DMG_START_MS="$BUILD_APP_NOW_MS"
 rm -rf "$OUT_DIR/stage"
 mkdir -p "$OUT_DIR/stage"
 cp -R "$APP" "$OUT_DIR/stage/"
@@ -497,5 +647,9 @@ DMG_WORK_DIR=""
 echo "▶ SHA256"
 (cd "$OUT_DIR" && shasum -a 256 "MatchSticks-DriverStaion-$VERSION.dmg" | tee SHA256SUMS)
 
+build_app_now_ms
+build_app_emit_metric "{\"schema\":1,\"event\":\"build_phase\",\"phase\":\"dmg\",\"version\":\"$VERSION_JSON\",\"duration_ms\":$((BUILD_APP_NOW_MS - DMG_START_MS)),\"pid\":$$}" || true
+build_app_now_ms
+build_app_emit_metric "{\"schema\":1,\"event\":\"build_summary\",\"version\":\"$VERSION_JSON\",\"app_only\":false,\"icon_cache_hit\":$([ "$ICON_CACHE_HIT" -eq 1 ] && echo true || echo false),\"total_ms\":$((BUILD_APP_NOW_MS - TOTAL_START_MS)),\"pid\":$$}" || true
 echo "✅ 完成：$APP / $DMG"
 matchsticks_exit_guard_finish

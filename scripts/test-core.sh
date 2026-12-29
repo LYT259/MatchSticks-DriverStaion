@@ -29,7 +29,8 @@
 #   DEVELOPER_DIR                  macOS 上完整 Xcode 的路径（未设时默认 /Applications/Xcode.app）
 #   MATCHSTICKS_DS_TEST_PORT_WAIT  DSClient 固定绑定 UDP 1150（协议要求），控制口默认 1110、TCP 1740；
 #                                  机器级锁或端口被其他实例占用时最多等待的秒数（默认 0 = 冲突即失败并提示）。
-#                                  锁覆盖预检、构建、运行到退出；不得抢占他人端口。
+#                                  构建与退出保护回归在拿锁前完成；锁覆盖端口预检、探针、DSCoreTests 运行与
+#                                  子进程/临时文件清理，清理完本任务进程后才释放锁。不得抢占他人端口。
 #   端口预检：macOS 用 lsof，Linux 用 ss，Windows（Git Bash 无 lsof/ss）用 netstat -ano。
 #   MATCHSTICKS_DRIVER_STAION_TEST_ONLY
 #                                  可选本地过滤子串：不设或只含空白字符 = 全量；非空 = 只跑名称匹配的套件。
@@ -78,21 +79,34 @@ if [ -z "${DEVELOPER_DIR:-}" ] && [ "$PLATFORM" = "macOS" ] && [ -d /Application
   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
 
-# 从预检到构建、测试结束全程串行；信号与异常退出由 EXIT trap 释放。
+# 子进程先收尾、临时文件清理完再释放端口锁；信号与异常退出由 EXIT trap 触发同一清理。
 CORE_RUN_LOG=""
 CORE_PROBE_DIR=""
+CORE_CHILD_PID=""
 cleanup_test_core() {
-    if [ -n "$CORE_RUN_LOG" ]; then
-        rm -f "$CORE_RUN_LOG"
+    if [ -n "${CORE_CHILD_PID:-}" ]; then
+        kill -TERM "$CORE_CHILD_PID" 2>/dev/null || true
+        local i=0
+        while [ "$i" -lt 15 ] && kill -0 "$CORE_CHILD_PID" 2>/dev/null; do
+            sleep 0.2
+            i=$((i + 1))
+        done
+        if kill -0 "$CORE_CHILD_PID" 2>/dev/null; then
+            kill -KILL "$CORE_CHILD_PID" 2>/dev/null || true
+        fi
+        wait "$CORE_CHILD_PID" 2>/dev/null || true
+        CORE_CHILD_PID=""
     fi
-    if [ -n "$CORE_PROBE_DIR" ]; then
-        rm -rf -- "$CORE_PROBE_DIR"
+    if [ -n "${CORE_RUN_LOG:-}" ]; then
+        rm -f "$CORE_RUN_LOG" 2>/dev/null || true
+    fi
+    if [ -n "${CORE_PROBE_DIR:-}" ]; then
+        rm -rf -- "$CORE_PROBE_DIR" 2>/dev/null || true
     fi
     matchsticks_test_port_lock_release
 }
 matchsticks_exit_guard_install cleanup_test_core
 trap 'exit 130' INT TERM
-matchsticks_test_port_lock_acquire "test-core.sh"
 
 # 固定端口预检：DSClient 的 UDP 应答口 1150 是协议要求（roboRIO 2.0 固定回 1150），无法隔离；
 # 同机另一份 DSCoreTests 或残留的 MatchSticksDS 进程会让应答被抢走，表现为大面积「0 应答」假失败。
@@ -107,6 +121,57 @@ ports_busy() {
         { netstat -ano 2>/dev/null || true; } | netstat_filter
     fi
 }
+
+core_now_ms() {
+    local ms=""
+    ms="$(python3 -c 'import time; print(int(time.time() * 1000))' 2>/dev/null || true)"
+    case "$ms" in ''|*[!0-9]*) ms="$(( $(date +%s 2>/dev/null || echo 0) * 1000 ))" ;; esac
+    CORE_NOW_MS="$ms"
+}
+core_emit_metric() { # $1=phase $2=duration_ms
+    local phase="$1" dur="$2"
+    case "$dur" in ''|*[!0-9]*) dur=0 ;; esac
+    printf 'MDS_METRICS {"schema":1,"event":"script_phase","script":"test-core.sh","phase":"%s","duration_ms":%s,"pid":%s}\n' \
+        "$phase" "$dur" "$$" >&2 || true
+    if [ -n "${MATCHSTICKS_DS_METRICS_FILE:-}" ]; then
+        ( printf '{"schema":1,"event":"script_phase","script":"test-core.sh","phase":"%s","duration_ms":%s,"pid":%s}\n' \
+            "$phase" "$dur" "$$" >> "$MATCHSTICKS_DS_METRICS_FILE" ) 2>/dev/null || true
+    fi
+    return 0
+}
+
+# 构建与退出保护回归不占共享端口，移到拿锁之前完成，缩短持锁时间。
+echo "== test-core.sh [$PLATFORM] =="
+echo "swift: $(swift --version 2>&1 | head -1)"
+core_now_ms
+CORE_BUILD_START_MS="$CORE_NOW_MS"
+echo "== 退出状态保护回归（scripts/test-exit-guard.sh）=="
+bash scripts/test-exit-guard.sh
+# AI 只读 CLI 一并构建：它的进程入口只有十几行，DSCoreTests 里有一组用例直接拿这个可执行文件跑
+swift build --product MatchSticksDriverStaionCLI ${CONFIG[@]+"${CONFIG[@]}"}
+swift build --product DSCoreTests ${CONFIG[@]+"${CONFIG[@]}"}
+BIN="$(swift build --show-bin-path ${CONFIG[@]+"${CONFIG[@]}"} | tail -1)"
+# Windows（Git Bash）：SwiftPM 输出的是反斜杠路径，转成 MSYS 路径再给 [ -x ] 与执行用
+if command -v cygpath >/dev/null 2>&1; then BIN="$(cygpath -u "$BIN")"; fi
+if [ -x "$BIN/DSCoreTests" ]; then
+    EXEC="$BIN/DSCoreTests"
+elif [ -x "$BIN/DSCoreTests.exe" ]; then
+    EXEC="$BIN/DSCoreTests.exe"
+else
+    EXEC=""  # 回落到 swift run（由 SwiftPM 自行定位产物）
+fi
+run_dscoretests() {
+    if [ -n "$EXEC" ]; then
+        "$EXEC"
+    else
+        swift run DSCoreTests ${CONFIG[@]+"${CONFIG[@]}"}
+    fi
+}
+core_now_ms
+core_emit_metric "pre_lock_build_and_exit_guard" "$((CORE_NOW_MS - CORE_BUILD_START_MS))" || true
+
+# 拿锁覆盖端口预检到清理结束；锁内构建已挪走，临近启动时现场复查固定端口。
+matchsticks_test_port_lock_acquire "test-core.sh"
 busy="$(ports_busy)"
 if [ -n "$busy" ]; then
     if [ "$PORT_WAIT" -gt 0 ]; then
@@ -134,31 +199,6 @@ if [ -n "$busy" ]; then
     fi
 fi
 
-echo "== test-core.sh [$PLATFORM] =="
-echo "swift: $(swift --version 2>&1 | head -1)"
-echo "== 退出状态保护回归（scripts/test-exit-guard.sh）=="
-bash scripts/test-exit-guard.sh
-# AI 只读 CLI 一并构建：它的进程入口只有十几行，DSCoreTests 里有一组用例直接拿这个可执行文件跑
-swift build --product MatchSticksDriverStaionCLI ${CONFIG[@]+"${CONFIG[@]}"}
-swift build --product DSCoreTests ${CONFIG[@]+"${CONFIG[@]}"}
-BIN="$(swift build --show-bin-path ${CONFIG[@]+"${CONFIG[@]}"} | tail -1)"
-# Windows（Git Bash）：SwiftPM 输出的是反斜杠路径，转成 MSYS 路径再给 [ -x ] 与执行用
-if command -v cygpath >/dev/null 2>&1; then BIN="$(cygpath -u "$BIN")"; fi
-if [ -x "$BIN/DSCoreTests" ]; then
-    EXEC="$BIN/DSCoreTests"
-elif [ -x "$BIN/DSCoreTests.exe" ]; then
-    EXEC="$BIN/DSCoreTests.exe"
-else
-    EXEC=""  # 回落到 swift run（由 SwiftPM 自行定位产物）
-fi
-run_dscoretests() {
-    if [ -n "$EXEC" ]; then
-        "$EXEC"
-    else
-        swift run DSCoreTests ${CONFIG[@]+"${CONFIG[@]}"}
-    fi
-}
-
 # 快速过滤探针（不跑网络套件、毫秒级）：0 匹配必须非 0 退出；已知纯编解码套件必须命中并通过。
 # 直接验证本次构建出的真实 DSCoreTests，防止运行器自身退回「空跑也退出 0」（#428）。
 CORE_PROBE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-test-core-probe.XXXXXX")"
@@ -183,15 +223,26 @@ if [ "$ONE_PROBE_RC" -ne 0 ] || ! grep -q '^  PASS  controlPacketGoldenMin$' "$C
 fi
 
 CORE_RUN_LOG="$(mktemp "${TMPDIR:-/tmp}/matchsticks-test-core-run.XXXXXX")"
+core_now_ms
+CORE_RUN_START_MS="$CORE_NOW_MS"
 set +e
-run_dscoretests | tee "$CORE_RUN_LOG"
-pipe_rc=("${PIPESTATUS[@]}")
-set -e
-RC="${pipe_rc[0]}"
-TEE_RC="${pipe_rc[1]}"
-if [ "$RC" -eq 0 ] && [ "$TEE_RC" -ne 0 ]; then
-    RC="$TEE_RC"
+if [ -n "$EXEC" ]; then
+    "$EXEC" > "$CORE_RUN_LOG" 2>&1 &
+else
+    swift run DSCoreTests ${CONFIG[@]+"${CONFIG[@]}"} > "$CORE_RUN_LOG" 2>&1 &
 fi
+CORE_CHILD_PID=$!
+wait "$CORE_CHILD_PID"
+RC=$?
+CORE_CHILD_PID=""
+cat "$CORE_RUN_LOG"
+cat_rc=$?
+if [ "$RC" -eq 0 ] && [ "$cat_rc" -ne 0 ]; then
+    RC="$cat_rc"
+fi
+set -e
+core_now_ms
+core_emit_metric "dscoretests_run" "$((CORE_NOW_MS - CORE_RUN_START_MS))" || true
 
 COVERAGE_LINE="== test-core.sh [$PLATFORM] 退出码 ${RC}（覆盖：DSCore 协议/控制环/安全/日志/映射/迁移/双语/WebUI/SocketCompat/联机房间/AI 只读 CLI；不含 macOS App/UI/E2E）=="
 if [ "$RC" -ne 0 ]; then

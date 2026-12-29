@@ -37,7 +37,8 @@
 #
 # 用法：bash scripts/test-e2e.sh
 # 可调：MATCHSTICKS_DRIVER_STAION_E2E_HZ_FLOOR（默认 40——本机控制环 50Hz；慢机器场景用 8）
-#      MATCHSTICKS_DS_TEST_PORT_WAIT（共享测试锁冲突时的等待秒数，默认 0；锁覆盖预检到清理结束）
+#      MATCHSTICKS_DS_TEST_PORT_WAIT（共享测试锁冲突时的等待秒数，默认 0；打包与 .app 副本准备移到拿锁前，
+#      锁覆盖临近启动的进程/端口复查、快照、全部 leg 与进程清理，清理完本任务进程后释放锁）
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/port-lock.sh
@@ -160,9 +161,6 @@ require_no_existing_processes() {
         fail "检测到已在运行的 MatchSticksDriverStaion/MatchSticksDriverStation/MatchSticksDS/GHDS/模拟器进程：${report}。本测试不会强杀，请先退出后再跑。"
     fi
 }
-matchsticks_test_port_lock_acquire "test-e2e.sh"
-require_no_existing_processes
-
 # 屏幕规则（AGENTS.md「工作流」）：会弹窗的测试默认只在本机内建屏上做；MacBook 合盖、
 # 探测不到内建屏时，允许在外接主屏（用户工作屏）上测试（2026-11-30 用户指令）。
 report_test_display() {
@@ -172,19 +170,41 @@ report_test_display() {
         echo "  未探测到内建屏（合盖外接）：测试窗口落外接主屏"
     fi
 }
-report_test_display
 
 # 按端口再查一遍占用：占用固定端口的不一定叫上面那几个名字（2026-11-29 实测，本机的
 # /Applications/FirstDriverStation.app 同样监听 6767/6768）。开跑前点名占用者并退出，
 # 好过等到状态轮询超时才报一句看不懂的失败。本测试同样不会强杀。
+# 除 WebUI/NT4 6767/6768 与控制/应答 1110/1150 外，模拟器监听的 TCP 1740 一并纳入互斥预检。
 require_fixed_ports_free() {
     local holders=""
     # lsof 没有匹配时退出码是 1：严格模式下要兜住，否则「没人占用」反而会让脚本静默退出
     holders="$(lsof -nP -iTCP:6767 -iTCP:6768 -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 { print $1 "(" $2 ")" }' | sort -u | tr '\n' ' ' || true)"
+    holders="${holders}$(lsof -nP -iTCP:1740 -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 { print $1 "(" $2 ")" }' | sort -u | tr '\n' ' ' || true)"
     holders="${holders}$(lsof -nP -iUDP:1110 -iUDP:1150 2>/dev/null | awk 'NR > 1 { print $1 "(" $2 ")" }' | sort -u | tr '\n' ' ' || true)"
     [ -z "$(printf '%s' "$holders" | tr -d '[:space:]')" ] \
-        || fail "固定端口 6767/6768（TCP）或 1110/1150（UDP）已被占用：${holders}——请先退出该应用再跑。"
+        || fail "固定端口 6767/6768/1740（TCP）或 1110/1150（UDP）已被占用：${holders}——请先退出该应用再跑。"
 }
+
+e2e_now_ms() {
+    local ms=""
+    ms="$(python3 -c 'import time; print(int(time.time() * 1000))' 2>/dev/null || true)"
+    case "$ms" in ''|*[!0-9]*) ms="$(( $(date +%s 2>/dev/null || echo 0) * 1000 ))" ;; esac
+    E2E_NOW_MS="$ms"
+}
+e2e_emit_metric() { # $1=phase $2=duration_ms
+    local phase="$1" dur="$2"
+    case "$dur" in ''|*[!0-9]*) dur=0 ;; esac
+    printf 'MDS_METRICS {"schema":1,"event":"script_phase","script":"test-e2e.sh","phase":"%s","duration_ms":%s,"pid":%s}\n' \
+        "$phase" "$dur" "$$" >&2 || true
+    if [ -n "${MATCHSTICKS_DS_METRICS_FILE:-}" ]; then
+        ( printf '{"schema":1,"event":"script_phase","script":"test-e2e.sh","phase":"%s","duration_ms":%s,"pid":%s}\n' \
+            "$phase" "$dur" "$$" >> "$MATCHSTICKS_DS_METRICS_FILE" ) 2>/dev/null || true
+    fi
+    return 0
+}
+
+# 拿锁前先做一次只读预检（快速失败、不占锁做构建）；构建在锁前完成，锁内临近启动还会再复查。
+require_no_existing_processes
 require_fixed_ports_free
 
 WORK="$(mktemp -d "$TMP_BASE/matchsticks-driver-staion-packaged-e2e.XXXXXX")"
@@ -196,8 +216,11 @@ mkdir -p "$SUPPORT_ROOT"
 defaults write "$MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE" matchsticks.language -string chinese
 defaults write "$MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE" ghds.language -string chinese
 
+# 保留默认真实 DMG 打包作为真实 hdiutil 回归（默认 build-app.sh 行为不变），但移到拿锁之前执行。
 E2E_STAGE="打包与正式域快照"
-echo "▶ 打包（universal release + ad-hoc 签名 + dmg）"
+e2e_now_ms
+E2E_PRELOCK_START_MS="$E2E_NOW_MS"
+echo "▶ 打包（universal release + ad-hoc 签名 + dmg，锁前构建）"
 bash scripts/build-app.sh "${MATCHSTICKS_DRIVER_STAION_E2E_VERSION:-${MATCHSTICKS_DRIVER_STATION_E2E_VERSION:-${MATCHSTICKS_DS_E2E_VERSION:-${GHDS_E2E_VERSION:-0.0.0-e2etest}}}}" >/dev/null
 cp -R "dist/MatchSticks Driver Station.app" "$WORK/MatchSticksDriverStaion-E2E.app"
 
@@ -207,13 +230,18 @@ PROD_DOMAIN="$(plutil -extract CFBundleIdentifier raw "$WORK/MatchSticksDriverSt
 [ -n "$PROD_DOMAIN" ] || fail "无法从打包 app 读取 CFBundleIdentifier"
 [ "$PROD_DOMAIN" = "$EXPECTED_PROD_DOMAIN" ] || fail "打包 app 的 CFBundleIdentifier=${PROD_DOMAIN}，预期 ${EXPECTED_PROD_DOMAIN}（正式域断言会失真）"
 
-# 正式域全量快照：export 整个域到 WORK 里的 plist（覆盖所有键，含 Sparkle 键与未来新增键），
-# 结束时交给 scripts/defaults-domain-diff.py 做键级比较；任何实际值都不输出。
-# 域不存在时 export 为空 plist，前后同样比较；导出失败则明确失败。
 snapshot_production_domain() {
     defaults export "$PROD_DOMAIN" "$1" 2>/dev/null \
         || fail "无法完整导出正式域 ${PROD_DOMAIN}（全量快照不可用）"
 }
+e2e_now_ms
+e2e_emit_metric "pre_lock_build_and_copy_app" "$((E2E_NOW_MS - E2E_PRELOCK_START_MS))" || true
+
+matchsticks_test_port_lock_acquire "test-e2e.sh"
+# 临近启动复查实际进程与端口占用（覆盖整个排队等待期间的变化），不抢占他人进程或端口。
+require_no_existing_processes
+report_test_display
+require_fixed_ports_free
 
 # 启动前支持根必须为空：之后出现的任何文件都属于本次运行；旧迁移日志若被复制进来，
 # 会因 mtime 早于本次启动而失败，不能假绿。
