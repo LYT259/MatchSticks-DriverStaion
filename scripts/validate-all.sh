@@ -566,7 +566,7 @@ windows_fail() {
     [ "$LINUX_MODE" != "github" ] || LINUX_STATUS="失败"
     fail "Windows $*"
 }
-# 运行记录里的 name 是 workflow 的显示名（YAML 顶层 name；缺省时 GitHub 用文件名）
+# workflowName 才是 YAML 顶层的工作流名。使用 run-name 时，name 是本次运行标题（#618）。
 WF_NAME="$(sed -n 's/^name:[[:space:]]*//p' ".github/workflows/$WORKFLOW" | head -1)"
 DQ='"'
 SQ="'"
@@ -581,10 +581,10 @@ esac
 [ -n "$WF_NAME" ] || WF_NAME="$WORKFLOW"
 # gh 的 jq 表达式：每条运行一行 TSV。字段故意不留空值——bash 的 read 会把连续制表符合并成一个分隔符，
 # 空字段会让后面的列错位；所以 status/conclusion 合成一个字段，缺失的分支名用占位符 "?"（git 分支名不允许 ?）
-RUNS_JQ='.[] | [.databaseId, .event, .headSha, (.status + "/" + (.conclusion // "")), ((.headBranch // "") | if . == "" then "?" else . end), .name, .url, (.displayTitle | startswith("Linux fallback for Windows run "))] | @tsv'
+RUNS_JQ='.[] | [.databaseId, .event, .headSha, (.status + "/" + (.conclusion // "")), ((.headBranch // "") | if . == "" then "?" else . end), .workflowName, .url, (.displayTitle | startswith("Linux fallback for Windows run "))] | @tsv'
 WORKFLOWS_JQ='.[] | [.path, .state] | @tsv'
 
-RUNS_FIELDS=databaseId,event,headSha,status,conclusion,headBranch,name,url,displayTitle
+RUNS_FIELDS=databaseId,event,headSha,status,conclusion,headBranch,workflowName,url,displayTitle
 RUN_IDS=(); RUN_EVENTS=(); RUN_STATES=(); RUN_URLS=()
 # 读取 headSha == HEAD_SHA 的运行（一条 gh 调用，失败即停、不重试），筛出本 workflow 可消费的运行：
 #   pull_request（目标 beta/stable，由 workflow 触发器限定）、push 到 beta/stable、对本分支的 workflow_dispatch

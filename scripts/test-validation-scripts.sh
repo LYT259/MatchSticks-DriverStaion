@@ -114,6 +114,11 @@ case "$*" in
             printf '%s\tLinux · DSCoreTests (approved fallback)\n' "$VALIDATION_TEST_SHA"
         fi ;;
     'run list '*)
+        # 有 run-name 时，name 是提交标题。不能用它过滤工作流（#618）。
+        case "$*" in
+            *",workflowName,"*".workflowName,"*) ;;
+            *) echo "必须查询并选择 workflowName" >&2; exit 47 ;;
+        esac
         if [ -f bin/barrier ]; then bash bin/barrier Windows; fi
         if [ -f "$PWD/dispatched" ]; then
             printf '1\tpush\t%s\tcompleted/success\tbeta\tFull validation (Windows)\thttps://example.invalid/run/1\tfalse\n' "$VALIDATION_TEST_SHA"
@@ -713,6 +718,7 @@ run_validation "$case_dir" --core || bad "核心专项失败"
 assert_contains "核心专项跑 Mac 核心" "$case_dir/commands.log" "CORE_RAN"
 assert_contains "核心专项跑实体归档" "$case_dir/commands.log" "git"$'\t'"archive --format=tar $SHA"
 assert_contains "核心专项查 Windows" "$case_dir/commands.log" "gh"$'\t'"run view 1"
+assert_absent "已识别自定义标题的 push，不再触发工作流" "$case_dir/commands.log" "workflow run"
 assert_contains "报告 Actions 排队与执行时间边界" "$case_dir/stdout" '创建 2026-12-28T19:50:35Z · 开始 2026-12-28T19:50:38Z · 完成 2026-12-28T20:20:28Z'
 assert_absent "核心专项不启动 Tauri" "$case_dir/commands.log" "tauri-step-ran"
 assert_contains "核心专项明确标注不可当全量" "$case_dir/stdout" "非全量验收"
