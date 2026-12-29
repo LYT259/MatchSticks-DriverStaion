@@ -24,7 +24,15 @@ impl WindowMode {
 }
 
 /// 创建主窗口并带上壳层桥接脚本。
-pub fn create_main_window(app: &tauri::App, mode: WindowMode) -> tauri::Result<WebviewWindow> {
+pub fn create_main_window(app: &mut tauri::App, mode: WindowMode) -> tauri::Result<WebviewWindow> {
+    if mode != WindowMode::Normal {
+        #[cfg(target_os = "macos")]
+        {
+            // 通过 Tauri 官方 API 设 Prohibited，从系统层禁止测试进程激活前台或成为 key 窗口。
+            // 仅限测试模式（WindowMode::Smoke），生产模式（WindowMode::Normal）保持原样。
+            app.set_activation_policy(tauri::ActivationPolicy::Prohibited);
+        }
+    }
     let config = app
         .config()
         .app
@@ -37,12 +45,19 @@ pub fn create_main_window(app: &tauri::App, mode: WindowMode) -> tauri::Result<W
     if mode == WindowMode::Normal {
         return builder.build();
     }
+    // 测试模式绝不抢占前台焦点。
+    builder = builder.focused(false);
     // 先按目标屏原点定位，首次显示就在正确的屏上，不会先在别的屏上闪一下
     if let Ok((x, y)) = crate::test_screen::target_origin() {
         builder = builder.position(x, y);
     }
-    // 置顶 + 所有桌面可见：别的窗口盖住（或当前在别的桌面）时 WKWebView 不执行页面脚本，页面类检查会凭空失败。
-    let builder = builder.always_on_top(true).visible_on_all_workspaces(true);
+    // 默认关闭跨桌面置顶（always_on_top / visible_on_all_workspaces），避免日常或全量验证干扰用户工作桌面。
+    // 仅在专门测量遮挡的探针（MDS_PROBE=ui-liveness）或调用方显式指定 MDS_SMOKE_FLOAT=1 时启用。
+    let float_over_all = std::env::var("MDS_PROBE").as_deref() == Ok("ui-liveness")
+        || std::env::var("MDS_SMOKE_FLOAT").as_deref() == Ok("1");
+    if float_over_all {
+        builder = builder.always_on_top(true).visible_on_all_workspaces(true);
+    }
     #[cfg(target_os = "macos")]
     {
         smoke_window_macos(builder)
@@ -53,14 +68,24 @@ pub fn create_main_window(app: &tauri::App, mode: WindowMode) -> tauri::Result<W
     }
 }
 
-/// macOS：先不显示，建好后读回核对，核对通过才显示（AGENTS.md「工作流」：可见窗口只落内建屏）。
+/// macOS：仅测试模式设为 accessory 避免抢占前台；先隐藏建窗并落内建屏核对。
+/// - MDS_SMOKE 模式下：保持隐藏先跑完后端安全断言（①–⑧），直到步骤 ⑨ 验证 WKWebView 页面脚本与 CSP 时
+///   才通过 `show_window_without_activating` 短暂显示并回读屏幕，结束后立即隐藏。
+/// - MDS_PROBE 等模式：核对落屏后以非激活方式显示。
 #[cfg(target_os = "macos")]
 fn smoke_window_macos(builder: WebviewWindowBuilder<'_, tauri::Wry, tauri::AppHandle>) -> tauri::Result<WebviewWindow> {
+    crate::test_screen::prepare_non_activating_test_app();
     let window = builder.visible(false).build()?;
     let placement = crate::test_screen::place_and_verify(&window)
         .map_err(|error| std::io::Error::other(format!("smoke window placement failed: {error}")))?;
     eprintln!("MDS_SMOKE: {placement}");
-    window.show()?;
+    let defer_show_for_smoke = std::env::var("MDS_SMOKE").is_ok()
+        || std::env::var("MDS_PROBE").as_deref() == Ok("webview-smoke");
+    if !defer_show_for_smoke {
+        let shown = crate::test_screen::show_window_without_activating(&window)
+            .map_err(|error| std::io::Error::other(format!("smoke window show failed: {error}")))?;
+        eprintln!("MDS_SMOKE: shown {shown}");
+    }
     Ok(window)
 }
 

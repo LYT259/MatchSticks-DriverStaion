@@ -182,6 +182,7 @@ swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
   Sources/MatchSticksDriverStaion/Views/PermissionsView.swift \
   Sources/MatchSticksDriverStaion/Views/SettingsView.swift \
   Tests/MatchSticksDriverStaionUITests/UiReferenceSnapshots.swift \
+  Tests/MatchSticksDriverStaionUITests/OffscreenRenderSupport.swift \
   Tests/MatchSticksDriverStaionUITests/TestText.swift \
   Tests/MatchSticksDriverStaionUITests/main.swift Tests/MatchSticksDriverStaionUITests/F310XInputReportTests.swift \
   Tests/MatchSticksDriverStaionUITests/UpdateChannelTests.swift \
@@ -267,7 +268,7 @@ if [ -n "$MATCHSTICKS_UI_TEST_LANGUAGE" ]; then
 fi
 matchsticks_ui_test_run_host env ${HOST_ENV[@]+"${HOST_ENV[@]}"} .build/MatchSticksDriverStaionUIStateTests \
     ${HOST_ARGS[@]+"${HOST_ARGS[@]}"}
-if [ "$HOST_ARGS_PRESENT" -eq 0 ] || [ "$HOST_FILTER" = "--safety-shortcuts-only" ]; then
+if [ "$HOST_ARGS_PRESENT" -eq 0 ] || [ "$HOST_FILTER" = "--safety-shortcuts-only" ] || [ "$HOST_FILTER" = "--offscreen-only" ]; then
   MATCHSTICKS_DRIVER_STAION_AUTO_SIM=1 matchsticks_ui_test_run_host .build/MatchSticksDriverStaionUIStateTests --sim-stop-gate-only
   # 遥测双语专项（#322）：显式加载真实英文表，CAN 历史摘要在简体中文、English 下各验一遍。
   # RobotTelemetryTests 断言「指定了资源包就必须真的加载到英文表」，包坏了或路径错了这里直接失败。

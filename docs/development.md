@@ -14,6 +14,11 @@
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer  # 完整 Xcode（本机已无 Xcode-beta；装了多版本时按实际路径调整）
 swift build
 scripts/test-core.sh    # 完整 DSCoreTests（协议金样本/容错 + 安全门禁/时序机/录制回放/迁移/双语/WebUI/SocketCompat/联机房间；0 failures）
+MATCHSTICKS_DRIVER_STAION_TEST_ONLY=controlPacketGoldenMin bash scripts/test-core.sh  # 仅供定位，不能替代验收。经端口锁运行，不要直接执行 DSCoreTests --filter。
+bash scripts/validate-beta.sh --offscreen  # 日常本地离屏检查，不要求已推送，不登记 beta 或触发 Actions
+bash scripts/test-ui.sh --offscreen-only  # 仅原生离屏专项，检查窗口、位图和激活次数
+bash scripts/test-ui.sh --windowed-only   # 仅真实窗口交互，保留焦点与 Mini 切换
+bash scripts/test-tauri-shell.sh --offscreen-only  # Rust、注入脚本与前端渲染，不含 WKWebView 冒烟
 scripts/test-ui.sh      # UI 状态干测试（状态文案/安全门禁/急停锁存与复位快照/连接草稿/设置隔离与地址警告/状态日志/更新流状态机与安全门联动语义；不起 socket 与 HID；含遥测双语专项；0 failures）
 scripts/test-ui.sh --real-resources --language english # 同一源码的真实英文资源 + 英文全量；改语言相关测试或产品文案后必跑
 scripts/test-ui.sh --real-resources --language chinese # 同一资源包的中文全量对照
@@ -23,13 +28,20 @@ scripts/test-ui-data-isolation.sh  # 上面这条隔离的回归（桩宿主，�
 swift run MatchSticksDriverStaion   # 运行驾驶台
 scripts/test-update.sh  # Sparkle 本地升级链路 E2E + 安全门双阻断 + stable/beta 渠道与离线重试（会启动 App，由主代理串行运行）
 scripts/test-e2e.sh     # 打包版 E2E（会启动 App 与模拟器，由主代理串行运行）
+scripts/validate-beta.sh # beta 合入后登记并分级检查
+scripts/validate-beta.sh --flush # 本批收工立即全量
+scripts/validate-beta.sh --status # 检查计时与待验状态
+scripts/validate-beta.sh --resume # 恢复中断的本地计时
 scripts/validate-all.sh # 三平台全量验证统一入口：Mac 全量 + Linux/Windows 完整 DSCoreTests（见「分支模型」）
 ```
 ## 打包发布
 
 ```bash
 scripts/build-app.sh 0.1.0-alpha.1   # 产出 dist/MatchSticks-DriverStaion-0.1.0-alpha.1.dmg（universal .app + ad-hoc 签名）+ SHA256SUMS
+scripts/build-app.sh 0.1.0-alpha.1 --app-only   # 只产 .app（照常 SwiftPM 增量构建、组装、sign-app.sh 重签与 codesign 深校验），跳过 DMG
 ```
+
+固定端口测试锁（`scripts/port-lock.sh`）在同一默认锁目录上用递增票号排队：`MATCHSTICKS_DS_TEST_PORT_WAIT`（秒，默认 0）为排队与超时上限，超时退出码 3。五个固定端口测试脚本把不碰共享端口的构建放在拿锁前，临近启动复查端口，清理完本任务进程后放锁。锁与构建计时记录以 `MDS_METRICS <json>` 单行打到 stderr；设 `MATCHSTICKS_DS_METRICS_FILE=<路径>` 可额外写纯 JSONL，stdout 与退出码不变。详见 [ADR-0034](decisions/0034-validation-port-queue-and-build-cache.md)。
 ## 仓库结构
 
 ```
@@ -49,13 +61,14 @@ docs/                                  协议档案 / 发版操作单（release-
 
 ## 分支模型
 
-`feat/*`、`fix/*`、`docs/*` → PR → **beta**（集成分支）→ 累计用户可感知改动达标后提醒用户 → **用户明确同意** → 重新跑三平台全量验证 → **stable**（稳定分支名 = `stable`；**主干与发布基线**，仓库默认分支；Latest Release 从 stable 打 tag）。GitHub Releases 的标题 = 产品名 + 版本号（= tag）：合入 `beta` 且三端全量通过的功能先有对应的 beta Pre-release（不标记为 Latest），`stable` 发布后才标记为 Latest Release——规则见 [发版工具包](release-kit.md) 第六节。
+`feat/*`、`fix/*`、`docs/*` → PR → **beta**（集成分支）→ 累计用户可感知改动达标后提醒用户 → **用户明确同意** → 重新跑三平台全量验证 → **stable**（稳定分支名 = `stable`；**主干与发布基线**，仓库默认分支；Latest Release 从 stable 打 tag）。GitHub Releases 的标题 = 产品名 + 版本号（= tag）：beta Pre-release 按累计用户收益择机发布（不标记为 Latest），`stable` 发布后才标记为 Latest Release——规则见 [发版工具包](release-kit.md) 第六节。
 
 ### 三平台全量验证（发版门禁）
 
 - **平台**：macOS（本机）、Linux（优先配置的实体 SSH 主机）、Windows（GitHub Actions）；
 - **Linux 不可达时**：立即停止并询问「是否允许使用 GitHub 提供的 Linux 环境进行验证」，未获明确批准不得自动切云端。只有用户回答「允许」后，才可运行 GitHub `ubuntu-24.04` 的完整 `DSCoreTests`；结果必须标注为云端 fallback，不能冒充实体验证。批准方式：PR head 提交信息包含「允许使用 GitHub Linux 验证」，或在 `workflow_dispatch` 输入 `linux_approval=允许`；
-- **时机**：**所有非纯文档改动合入 `beta`** 之后（凡涉及代码、非文档测试、构建/打包脚本或 CI 工作流）；**纯文档改动豁免**（[ADR-0019](decisions/0019-docs-only-validation-exemption.md)）：仅修改 `*.md`、`.gitignore` 或 `scripts/test-docs.sh` 的改动合入 `beta` 时不需要跑三平台全量验证，只需本机静音通过 `scripts/test-docs.sh`；`stable` 合并前仍须全量验证（用户同意后在待合并的 beta 树上重新跑，不沿用旧结果）；
+- **时机**。合入 `beta` 后运行 `bash scripts/validate-beta.sh`。纯文档沿用 [ADR-0019](decisions/0019-docs-only-validation-exemption.md) 的 `scripts/test-docs.sh` 豁免。仅核心测试变更跑三端核心专项，离线工具和纯样式跑对应专项。普通改动满 5 次、满 4 小时或收工时全量。安全、协议、网络、FFI、构建、未知及混合变更立即全量。白名单、计时进程、失败恢复和工作树保留要求见 [ADR-0033](decisions/0033-validation-coordination.md)。
+- **验收边界**。无基线时先全量。专项完成不代表全量通过。发 beta 需要同一 SHA 全量通过。用户批准后，合并 stable 前用 `bash scripts/validate-all.sh --stable` 重新验收。独立复验用 `--fresh`。
 - **通过标准**：三端实际运行并全部通过才算通过；失败 / 未运行 / 跳过一律不算通过，任一端未通过不得继续（不得合 stable、不得发版）；
 - **执行范围**：Mac 自动发现并逐个执行全部 `scripts/test-*.sh`，覆盖完整 `DSCoreTests` 与 macOS App / UI / E2E；Linux / Windows 各自运行完整 `DSCoreTests`（`scripts/test-core.sh` / `.github/workflows/full-validation.yml`，不做抽样或过滤），不构建、不运行 Windows / Linux App。三端全过 ≠ Windows / Linux 上有可用 App；
 - **同一 SHA 预检**：任何平台测试开始前，要求工作树干净、当前分支已推送、本地 `HEAD` 与 `origin/<branch>` 一致；Mac 只在该树运行，Linux 只同步该树，Windows 只接受相同 `headSha` 的 run。不一致即失败，不复用其他 SHA 的结果；
@@ -97,11 +110,11 @@ macOS 自带的 `/bin/bash` 是 3.2，它同时开着 `set -e`、又设了 `trap
 
 完整操作单见 [发版工具包](release-kit.md)，决策见 [ADR-0003](decisions/0003-three-platform-validation.md) 与 [ADR-0009](decisions/0009-release-format-and-doc-languages.md)。
 
-应用内更新分 **stable** / **beta** 两条通道，读的是**同一个 appcast**（`releases/latest/download/appcast.xml`，即当前 Latest Release 的 `appcast.xml` 附件）：不带 `<sparkle:channel>` 的 stable 默认条目所有客户端可见，带 `<sparkle:channel>beta</sparkle:channel>` 的条目仅 beta 通道客户端可见；两条通道都经同一安全门安装。功能合入 `beta` 且三端全量通过后创建对应 beta Pre-release，并在**同一次 beta 发布操作**里把 beta 条目并入当前 Latest 的 appcast（stable 默认条目原样不动），未全绿不得发布；stable Latest 仍需用户批准 stable 链（合并与发版均须明确授权）。
+应用内更新分 **stable** / **beta** 两条通道，读的是**同一个 appcast**（`releases/latest/download/appcast.xml`，即当前 Latest Release 的 `appcast.xml` 附件）：不带 `<sparkle:channel>` 的 stable 默认条目所有客户端可见，带 `<sparkle:channel>beta</sparkle:channel>` 的条目仅 beta 通道客户端可见；两条通道都经同一安全门安装。功能合入 `beta` 且三端全量通过后，由负责交付的智能体决定是否创建对应 beta Pre-release。合并和全量通过均不自动触发发布。普通改动按批发布，优先等一项可独立试用的功能完成，或多项修复值得用户一起升级。影响安全、数据完整性或阻塞使用的修复可提前发布。纯文档、测试、内部 CI 和重构不单独发版。发布前核对上次 beta 以来的累计改动、目标 SHA 的三端全量结果和已有版本，避免多会话重复发布。暂缓时记录原因和下次评估条件，不创建 tag、Release 或更新 appcast。决定发布时，在**同一次 beta 发布操作**里把 beta 条目并入当前 Latest 的 appcast（stable 默认条目原样不动），未全绿不得发布；stable Latest 仍需用户批准 stable 链（合并与发版均须明确授权）。
 
 > **生产自动更新可用性前提（2026-11-24 回读，部分满足）**：仓库现为 Public，匿名 Latest appcast 返回 200；Cloudflare 镜像尚未部署。镜像部署并回读、真实客户端升级实测通过之前，**不得宣称现网应用内更新可用**，本地升级 E2E 也不构成生产可用证据。
 
-> **Release 标题与 Pre-release 规则（2026-11-24 起，2026-11-29 修订）**：GitHub Release 标题 = **产品名 + 版本号（= tag）**（2026-11-29 起；此前为「标题只写版本号（= tag）」，示例 `v0.1.0-alpha.8`），如 `MatchSticks Driver Station v0.1.0-alpha.8` / `MatchSticks Driver Station v0.1.0-beta.20261129.1`；不得在标题写改动内容、功能名、Phase、摘要或破折号；改动内容只放 Release 正文——英文在前，`<details>` 折叠简体中文，只有这两种语言；正文在 Assets 之上带平台下载对照表。GitHub 仓库首页与 Releases 页顶部只突出 Latest，完整列表才会展示所有带 Pre-release 标记的版本——所以每个合入 `beta` 且三端全量通过的功能都有一个对应的 beta Pre-release（不标记为 Latest）。历史 Release 本轮不改写（2026-11-24 口径，指当时那一轮）；其标题已于 2026-11-29 按用户点名统一为上述格式；批量改历史须另行点名。
+> **Release 标题与 Pre-release 规则（2026-11-24 起，2026-11-29 修订）**：GitHub Release 标题 = **产品名 + 版本号（= tag）**（2026-11-29 起；此前为「标题只写版本号（= tag）」，示例 `v0.1.0-alpha.8`），如 `MatchSticks Driver Station v0.1.0-alpha.8` / `MatchSticks Driver Station v0.1.0-beta.20261129.1`；不得在标题写改动内容、功能名、Phase、摘要或破折号；改动内容只放 Release 正文——英文在前，`<details>` 折叠简体中文，只有这两种语言；正文在 Assets 之上带平台下载对照表。GitHub 仓库首页与 Releases 页顶部只突出 Latest，完整列表才会展示所有带 Pre-release 标记的版本。同一版 beta 可覆盖多个合并提交，不标记为 Latest。历史 Release 本轮不改写（2026-11-24 口径，指当时那一轮）；其标题已于 2026-11-29 按用户点名统一为上述格式；批量改历史须另行点名。
 
 GitHub 仓库首页与 Releases 页顶部只突出 Latest，完整列表才会展示所有带 Pre-release 标记的版本。更新通道与连通性决策：[ADR-0004](decisions/0004-update-channels-and-connectivity.md)；协议核心可移植性 ADR：[ADR-0005](decisions/0005-portable-dscore-validation.md)。
 

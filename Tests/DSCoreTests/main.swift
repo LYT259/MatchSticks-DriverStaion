@@ -17,6 +17,13 @@ if CommandLine.arguments.dropFirst().first == "--ai-audit-ownership-helper" {
     aiAuditOwnershipHelperMain()
 }
 
+// 自定义 runner 不解析 SwiftPM 的 --filter。静默忽略会让局部检查意外占用固定端口。
+if CommandLine.arguments.dropFirst().contains(where: { $0 == "--filter" || $0.hasPrefix("--filter=") }) {
+    let hint = "DSCoreTests 不支持 --filter。请用 MATCHSTICKS_DRIVER_STAION_TEST_ONLY=用例名子串 bash scripts/test-core.sh，经端口锁运行。\n"
+    FileHandle.standardError.write(Data(hint.utf8))
+    exit(64)
+}
+
 final class LoopbackResponder {
     var rxSock: Int32 = -1
     var txSock: Int32 = -1

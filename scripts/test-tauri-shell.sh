@@ -23,11 +23,16 @@
 # 不覆盖：Windows 上的全局停机监听与生命周期监视；Linux 真实桌面上的那几样（系统总线上的真 logind、真键盘、
 #      被 xinput float 摘下来的浮空键盘、Wayland）——Linux 的用例都在私有 dbus-daemon / 私有 Xvfb 上验。
 #
-# 用法：scripts/test-tauri-shell.sh [--no-smoke]
+# 用法：scripts/test-tauri-shell.sh [--offscreen-only | --no-smoke]
+#   --offscreen-only  日常无窗口入口：执行 Rust 全部 cargo test + 注入脚本与前端渲染/安全对等测试
+#                     （macOS 上同样强制 MDS_REQUIRE_WEB_RENDER_TESTS=1），0 弹窗、0 焦点切换、不占固定端口；
+#                     不包含真实 WKWebView core/robot 冒烟（不将未运行记为通过，全量验证须不带此参数）。
+#   --no-smoke        同上但保留原有兼容参数语义（非 Darwin 或无 node_modules 时按原逻辑跳过渲染测试）。
 # 环境：
 #   DEVELOPER_DIR                  macOS 上完整 Xcode 的路径（未设时默认 /Applications/Xcode.app）
 #   MATCHSTICKS_DS_TEST_PORT_WAIT  冒烟占用 UDP 1150/1110、TCP 1740（DSClient 协议固定端口）；共享锁或
 #                                  端口被其他实例占用时最多等待的秒数（默认 0 = 冲突即失败）。不得强杀他人进程。
+#                                  cargo test、node 测试、tauri 调试包与模拟器构建都在拿锁前完成；拿锁后复查端口再冒烟。
 #   MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN / _MUTE_AUDIO  由调用方（validate-all.sh）统一设置；
 #                                  未设时按 AGENTS.md 默认：内建屏 + 静音。
 # 依赖：Rust（cargo）、Node.js（>= 20）、app/node_modules（cd app && npm ci）。
@@ -37,11 +42,13 @@ source scripts/port-lock.sh
 source scripts/exit-guard.sh
 
 SMOKE=1
+OFFSCREEN_ONLY=0
 for arg in "$@"; do
     case "$arg" in
+        --offscreen-only) SMOKE=0; OFFSCREEN_ONLY=1 ;;
         --no-smoke) SMOKE=0 ;;
         -h|--help) sed -n '2,/^set -euo pipefail/{/^set -euo pipefail/!p;}' "$0"; exit 0 ;;
-        *) echo "test-tauri-shell.sh: 未知参数：${arg}（可用：--no-smoke）" >&2; exit 2 ;;
+        *) echo "test-tauri-shell.sh: 未知参数：${arg}（可用：--offscreen-only | --no-smoke）" >&2; exit 2 ;;
     esac
 done
 
@@ -92,13 +99,19 @@ step "① Rust：cargo test"
 
 step "② 注入脚本与前端安全对等 / 联机界面：node --test"
 node --test app/src-tauri/tests/shell_bridge.test.mjs
-if [ "$SMOKE" = 1 ] && [ "$(uname -s)" = "Darwin" ]; then
+if { [ "$SMOKE" = 1 ] || [ "$OFFSCREEN_ONLY" = 1 ]; } && [ "$(uname -s)" = "Darwin" ]; then
     [ -d app/node_modules ] || die "缺 app/node_modules（先：cd app && npm ci）"
     MDS_REQUIRE_WEB_RENDER_TESTS=1 node --test app/web/tests/safety-parity.test.mjs app/web/tests/practice-room.test.mjs app/web/tests/robot-telemetry.test.mjs app/web/tests/mac-cpu.test.mjs app/web/tests/mac-host-monitor.test.mjs app/web/tests/ai-control.test.mjs
 else
     node --test app/web/tests/safety-parity.test.mjs app/web/tests/practice-room.test.mjs app/web/tests/robot-telemetry.test.mjs app/web/tests/mac-cpu.test.mjs app/web/tests/mac-host-monitor.test.mjs app/web/tests/ai-control.test.mjs
 fi
 
+if [ "$OFFSCREEN_ONLY" = 1 ]; then
+    echo
+    echo "== test-tauri-shell.sh：日常无窗口检查通过（cargo test + node --test 含渲染断言，0 窗口）=="
+    echo "  注意：真实 WKWebView 冒烟（core / robot）未包含在 --offscreen-only 中，不计为已通过；全量验收请运行 bash scripts/test-tauri-shell.sh。"
+    matchsticks_exit_guard_exit 0
+fi
 if [ "$SMOKE" != 1 ]; then
     echo
     echo "== test-tauri-shell.sh：已按要求跳过冒烟（--no-smoke）=="
@@ -109,6 +122,39 @@ if [ "$(uname -s)" != "Darwin" ]; then
     echo "== test-tauri-shell.sh：冒烟只在 macOS 上运行（窗口落屏依赖内建屏探测），本平台跳过 =="
     matchsticks_exit_guard_exit 0
 fi
+
+tauri_now_ms() {
+    local ms=""
+    ms="$(python3 -c 'import time; print(int(time.time() * 1000))' 2>/dev/null || true)"
+    case "$ms" in ''|*[!0-9]*) ms="$(( $(date +%s 2>/dev/null || echo 0) * 1000 ))" ;; esac
+    TAURI_NOW_MS="$ms"
+}
+tauri_emit_metric() { # $1=phase $2=duration_ms
+    local phase="$1" dur="$2"
+    case "$dur" in ''|*[!0-9]*) dur=0 ;; esac
+    printf 'MDS_METRICS {"schema":1,"event":"script_phase","script":"test-tauri-shell.sh","phase":"%s","duration_ms":%s,"pid":%s}\n' \
+        "$phase" "$dur" "$$" >&2 || true
+    if [ -n "${MATCHSTICKS_DS_METRICS_FILE:-}" ]; then
+        ( printf '{"schema":1,"event":"script_phase","script":"test-tauri-shell.sh","phase":"%s","duration_ms":%s,"pid":%s}\n' \
+            "$phase" "$dur" "$$" >> "$MATCHSTICKS_DS_METRICS_FILE" ) 2>/dev/null || true
+    fi
+    return 0
+}
+
+# 冒烟用的 Tauri 调试包与模拟器构建都不碰共享端口，在拿锁前完成（本工作树内产物，跨工作树不共享）。
+tauri_now_ms
+TAURI_PRELOCK_START_MS="$TAURI_NOW_MS"
+step "③ 构建 Tauri 调试包与模拟器（锁前准备，不打包）"
+build_out="$(cd app && npx tauri build --debug --no-bundle 2>&1)" || { printf '%s\n' "$build_out"; die "tauri build 失败"; }
+printf '%s\n' "$build_out" | tail -3
+bin="$(printf '%s\n' "$build_out" | sed -n 's/^.*Built application at: //p' | tail -1)"
+[ -n "$bin" ] && [ -x "$bin" ] || die "找不到 Tauri 构建产物（tauri build 没有输出 Built application at）"
+
+swift build --product MatchSticksDriverStaionSim
+SIM_BIN="$(swift build --show-bin-path | tail -1)/MatchSticksDriverStaionSim"
+[ -x "$SIM_BIN" ] || die "找不到模拟器可执行文件：$SIM_BIN"
+tauri_now_ms
+tauri_emit_metric "pre_lock_tauri_and_sim_build" "$((TAURI_NOW_MS - TAURI_PRELOCK_START_MS))" || true
 
 matchsticks_test_port_lock_acquire "test-tauri-shell.sh"
 busy="$(ports_busy)"
@@ -139,12 +185,6 @@ if [ -n "$busy" ]; then
 fi
 [ -d app/node_modules ] || die "缺 app/node_modules（先：cd app && npm ci）"
 
-step "③ 构建 Tauri 调试包（不打包；打生产 CSP 与打包后的页面）"
-build_out="$(cd app && npx tauri build --debug --no-bundle 2>&1)" || { printf '%s\n' "$build_out"; die "tauri build 失败"; }
-printf '%s\n' "$build_out" | tail -3
-bin="$(printf '%s\n' "$build_out" | sed -n 's/^.*Built application at: //p' | tail -1)"
-[ -n "$bin" ] && [ -x "$bin" ] || die "找不到 Tauri 构建产物（tauri build 没有输出 Built application at）"
-
 # AGENTS.md「工作流」：可见窗口落内建屏、全部测试静音。调用方（validate-all.sh）已设则沿用。
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN="${MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN:-builtin}"
 export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
@@ -172,9 +212,6 @@ step "④ 冒烟 core：不连机器人"
 run_smoke_en core "$PWD/.build/test-tauri-shell-smoke-core.log"
 
 step "⑤ 冒烟 robot：本脚本自己起一份 MatchSticksDriverStaionSim"
-swift build --product MatchSticksDriverStaionSim
-SIM_BIN="$(swift build --show-bin-path | tail -1)/MatchSticksDriverStaionSim"
-[ -x "$SIM_BIN" ] || die "找不到模拟器可执行文件：$SIM_BIN"
 "$SIM_BIN" --quiet --camera-port 0 --stdout-interval 0 >/dev/null 2>&1 &
 SIM_PID=$!
 i=0

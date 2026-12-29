@@ -32,9 +32,9 @@
 # SUDefaultsDomain（Sparkle 偏好也落测试 suite），随后重新 ad-hoc 签名；beta 渠道 leg 使用
 # 第二个独立 suite（预写 updateChannel=beta）；正式域 org.ghfrc.driverstation 做全量 UserDefaults
 # 键级前后比较（不只 4 个键；仅 AppKit 的 NSWindow Frame main/mini 允许变化并单独报告）。
-# 固定端口测试共享机器级锁：进程/端口预检前获取，全部 leg 与清理结束后释放；
-# MATCHSTICKS_DS_TEST_PORT_WAIT 控制等待秒数。
-# 构建三个版本（9.9.8 / 9.9.9 / 9.9.10）比旧版多一次 build-app.sh。
+# 固定端口测试共享机器级锁：三个版本的 .app 构建（9.9.8 / 9.9.9 / 9.9.10，--app-only 不出 DMG）与测试密钥
+# 生成在拿锁前完成；拿锁后复查进程与固定端口、启动本地升级源、注入 LSEnvironment/SUDefaultsDomain 并重签，
+# 跑完全部 leg 并清理本任务进程后释放锁；MATCHSTICKS_DS_TEST_PORT_WAIT 控制等待秒数。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/port-lock.sh
@@ -200,28 +200,35 @@ require_no_existing_processes() {
         fail "检测到已在运行的 GHDS/MatchSticksDriverStaion/模拟器进程：${report}。本测试不会强杀，请先退出后再跑。"
     fi
 }
-matchsticks_test_port_lock_acquire "test-update.sh"
-require_no_existing_processes
+require_fixed_ports_free() {
+    local holders=""
+    holders="$(lsof -nP -iTCP:6767 -iTCP:6768 -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 { print $1 "(" $2 ")" }' | sort -u | tr '\n' ' ' || true)"
+    holders="${holders}$(lsof -nP -iTCP:1740 -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 { print $1 "(" $2 ")" }' | sort -u | tr '\n' ' ' || true)"
+    holders="${holders}$(lsof -nP -iUDP:1110 -iUDP:1150 2>/dev/null | awk 'NR > 1 { print $1 "(" $2 ")" }' | sort -u | tr '\n' ' ' || true)"
+    [ -z "$(printf '%s' "$holders" | tr -d '[:space:]')" ] \
+        || fail "固定端口 6767/6768/1740（TCP）或 1110/1150（UDP）已被占用：${holders}——请先退出占用者再跑（本测试不会强杀）。"
+}
 
-WORK="$(mktemp -d "$TMP_BASE/matchsticks-driver-staion-update-e2e.XXXXXX")"
-mkdir -p "$WORK/web"
-HTTP_REQUEST_LOG="$WORK/http-requests.log"
+update_now_ms() {
+    local ms=""
+    ms="$(python3 -c 'import time; print(int(time.time() * 1000))' 2>/dev/null || true)"
+    case "$ms" in ''|*[!0-9]*) ms="$(( $(date +%s 2>/dev/null || echo 0) * 1000 ))" ;; esac
+    UPDATE_NOW_MS="$ms"
+}
+update_emit_metric() { # $1=phase $2=duration_ms
+    local phase="$1" dur="$2"
+    case "$dur" in ''|*[!0-9]*) dur=0 ;; esac
+    printf 'MDS_METRICS {"schema":1,"event":"script_phase","script":"test-update.sh","phase":"%s","duration_ms":%s,"pid":%s}\n' \
+        "$phase" "$dur" "$$" >&2 || true
+    if [ -n "${MATCHSTICKS_DS_METRICS_FILE:-}" ]; then
+        ( printf '{"schema":1,"event":"script_phase","script":"test-update.sh","phase":"%s","duration_ms":%s,"pid":%s}\n' \
+            "$phase" "$dur" "$$" >> "$MATCHSTICKS_DS_METRICS_FILE" ) 2>/dev/null || true
+    fi
+    return 0
+}
 
-# 日志断言使用中文键：固定测试 suite 的语言，避免宿主系统语言把断言变成假失败。
-# 新旧设置前缀都写（新版 matchsticks.*，兼容读取的旧 ghds.*），只落在隔离 suite。
-# beta 渠道 leg（D / E）用第二个 suite，并像一次真实的设置写入那样预写 updateChannel=beta（新旧键）。
-for suite in "$MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE" "$BETA_SETTINGS_SUITE"; do
-    defaults write "$suite" matchsticks.language -string chinese
-    defaults write "$suite" ghds.language -string chinese
-done
-defaults write "$BETA_SETTINGS_SUITE" matchsticks.updateChannel -string beta
-defaults write "$BETA_SETTINGS_SUITE" ghds.updateChannel -string beta
-
-# 本地升级源：一进来就启动并按 8123–8180 的顺序绑定，绑定成功才算选定（scripts/update-feed-server.py）。
-# 从这里到整个升级链结束，端口都由升级源进程占着——不再有「先查空闲 → 三次构建约 1 分钟 → 才绑定」
-# 的间隙（并行会话曾同时选中 8123，后绑定的一方以 Errno 48 失败）。被占用的候选只会顺延，绝不抢占。
-# 此刻 web 目录还是空的：健康检查（appcast 可取）挪到 appcast 生成之后，由 wait_feed_ready 负责。
-FEED_PORT_FILE="$WORK/feed-port"
+# 本地升级源：按 8123–8180 的顺序绑定，绑定成功才算选定（scripts/update-feed-server.py）。
+# 从这里到整个升级链结束，端口都由升级源进程占着；被占用的候选只会顺延，绝不抢占。
 start_feed_server() { # $1=候选端口（逗号分隔，按顺序尝试绑定）
     rm -f "$FEED_PORT_FILE"
     python3 scripts/update-feed-server.py --candidates "$1" --port-file "$FEED_PORT_FILE" \
@@ -244,7 +251,6 @@ wait_feed_ready() {
     curl -fsS --max-time 3 "http://127.0.0.1:${FEED_PORT}/appcast-stable-only.xml" >/dev/null 2>&1 \
         || fail "本地升级源 127.0.0.1:${FEED_PORT} 未提供 appcast-stable-only.xml"
 }
-start_feed_server "$(seq -s, 8123 8180)"
 
 # 全量正式域快照：export 整个域再哈希，覆盖所有键（含 Sparkle 键与未来新增键），
 # 不输出实际值。域不存在时 export 为空 plist，前后同样比较；导出失败则明确失败。
@@ -257,17 +263,45 @@ snapshot_production_domain() {
     if [ "$#" -ge 1 ]; then printf '%s' "$payload" > "$1"; fi
 }
 
+# 拿锁前先做只读进程预检快速失败；构建、密钥与 .app 副本准备全部在锁前、本 run 独立的 WORK/SUITE 内完成。
+require_no_existing_processes
+
+WORK="$(mktemp -d "$TMP_BASE/matchsticks-driver-staion-update-e2e.XXXXXX")"
+mkdir -p "$WORK/web"
+HTTP_REQUEST_LOG="$WORK/http-requests.log"
+FEED_PORT_FILE="$WORK/feed-port"
+
+# 日志断言使用中文键：固定测试 suite 的语言，避免宿主系统语言把断言变成假失败。
+# 新旧设置前缀都写（新版 matchsticks.*，兼容读取的旧 ghds.*），只落在隔离 suite。
+# beta 渠道 leg（D / E）用第二个 suite，并像一次真实的设置写入那样预写 updateChannel=beta（新旧键）。
+for suite in "$MATCHSTICKS_DRIVER_STAION_SETTINGS_SUITE" "$BETA_SETTINGS_SUITE"; do
+    defaults write "$suite" matchsticks.language -string chinese
+    defaults write "$suite" ghds.language -string chinese
+done
+defaults write "$BETA_SETTINGS_SUITE" matchsticks.updateChannel -string beta
+defaults write "$BETA_SETTINGS_SUITE" ghds.updateChannel -string beta
+
 echo "▶ 测试密钥（构建前生成，经 SU_PUBLIC_ED_KEY 进 Info.plist——签名后改 plist 会破坏资源密封，Sparkle 拒收）"
+update_now_ms
+UPDATE_PRELOCK_START_MS="$UPDATE_NOW_MS"
 KEY="$WORK/test-ed25519"
 PUB="$(swift scripts/sign-update.swift genkey "$KEY" | sed -n '1s/.*：//p')"
 [ -n "$PUB" ] || fail "测试公钥解析失败"
-echo "▶ 构建三个本地版本（9.9.8 旧版 / 9.9.9 stable / 9.9.10 beta，universal release）"
-SU_PUBLIC_ED_KEY="$PUB" bash scripts/build-app.sh 9.9.8 >/dev/null
+echo "▶ 构建三个本地版本（9.9.8 旧版 / 9.9.9 stable / 9.9.10 beta，universal release，锁前构建，仅 .app）"
+SU_PUBLIC_ED_KEY="$PUB" bash scripts/build-app.sh 9.9.8 --app-only >/dev/null
 cp -R "dist/MatchSticks Driver Station.app" "$WORK/old.app"
-SU_PUBLIC_ED_KEY="$PUB" bash scripts/build-app.sh 9.9.9 >/dev/null
+SU_PUBLIC_ED_KEY="$PUB" bash scripts/build-app.sh 9.9.9 --app-only >/dev/null
 cp -R "dist/MatchSticks Driver Station.app" "$WORK/new.app"
-SU_PUBLIC_ED_KEY="$PUB" bash scripts/build-app.sh 9.9.10 >/dev/null
+SU_PUBLIC_ED_KEY="$PUB" bash scripts/build-app.sh 9.9.10 --app-only >/dev/null
 cp -R "dist/MatchSticks Driver Station.app" "$WORK/beta.app"
+update_now_ms
+update_emit_metric "pre_lock_keygen_and_three_apps" "$((UPDATE_NOW_MS - UPDATE_PRELOCK_START_MS))" || true
+
+matchsticks_test_port_lock_acquire "test-update.sh"
+require_no_existing_processes
+require_fixed_ports_free
+# 临近启动再启动并绑定升级源端口（端口由本进程独占；appcast 生成后由 wait_feed_ready 做健康检查）。
+start_feed_server "$(seq -s, 8123 8180)"
 
 version_of() { plutil -extract CFBundleShortVersionString raw "$1/Contents/Info.plist"; }
 bundle_id_of() { plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist"; }

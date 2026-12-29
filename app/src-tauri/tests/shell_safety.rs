@@ -248,3 +248,29 @@ fn window_close_disable_only_listens_to_the_main_window() {
     assert!(filter < disable, "主窗口过滤必须挡在失能之前");
     assert!(handler.contains("CloseRequested") && handler.contains("Destroyed"));
 }
+
+// MARK: 测试模式窗口非抢焦与非跨桌面置顶守卫（不改动生产模式 WindowMode::Normal）
+
+#[test]
+fn test_window_modes_avoid_unconditional_floating_and_focus_stealing() {
+    let shell = read("src/shell.rs");
+    let create_fn = between(&shell, "pub fn create_main_window", "fn smoke_window_macos");
+    // 生产路径必须保持原样直接 return builder.build()，不受测试模式开关影响。
+    let normal_branch = between(create_fn, "if mode == WindowMode::Normal {", "}");
+    assert!(normal_branch.contains("return builder.build();"), "生产模式必须原样创建窗口：{normal_branch}");
+    // 测试模式必须禁用初始聚焦，且不得无条件开启 always_on_top / visible_on_all_workspaces。
+    assert!(create_fn.contains("builder.focused(false)"), "测试模式必须设 focused(false)：{create_fn}");
+    assert!(create_fn.contains("if float_over_all {") && create_fn.contains("MDS_SMOKE_FLOAT"),
+        "跨桌面置顶只允许在遮挡探针或显式 MDS_SMOKE_FLOAT=1 时启用：{create_fn}");
+
+    let core = read("src/core.rs");
+    let smoke_fn = between(&core, "pub fn spawn_smoke", "pub fn spawn_ui_liveness_probe");
+    assert!(smoke_fn.contains("show_window_without_activating"), "冒烟阶段必须非激活显示窗口");
+    assert!(smoke_fn.contains("hide_window"), "冒烟验完 WKWebView 后必须立即隐藏窗口");
+    assert!(smoke_fn.contains("app active=false") && smoke_fn.contains("key=false"),
+        "冒烟必须断言应用未激活且窗口未抢 key 焦点");
+
+    let ref_fn = &core[core.find("pub fn spawn_reference").expect("spawn_reference")..];
+    assert!(!ref_fn.contains("set_always_on_top(true)"), "基准截图（screencapture -l）不得强行置顶");
+    assert!(!ref_fn.contains("set_focus()"), "基准截图不得抢占前台焦点");
+}

@@ -101,14 +101,15 @@ func joystickCardInteractionTests(_ check: (@autoclosure () -> Bool, String) -> 
           "single PS4 is available for the hosted interaction test")
 
     let host = NSHostingView(rootView: USBDevicesView(model: model))
-    let window = UITestHostWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 1_000, height: 360),
-                          styleMask: [.titled], backing: .buffered, defer: false)
+    host.frame = NSRect(x: 0, y: 0, width: 1_000, height: 360)
+    let window = OffscreenBitmapWindow(size: CGSize(width: 1_000, height: 360), styleMask: [.borderless])
     window.contentView = host
-    window.isReleasedWhenClosed = false
-    window.orderFront(nil)
+    window.layoutIfNeeded()
     host.layoutSubtreeIfNeeded()
-    RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-    defer { window.close() }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    defer { window.contentView = nil; window.close() }
+    check(!window.isVisible && !NSApp.isActive,
+          "summary-card interaction host window stays offscreen and never steals focus")
 
     func descendants(_ view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap(descendants)

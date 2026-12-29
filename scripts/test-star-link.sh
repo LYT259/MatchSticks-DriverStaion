@@ -2,6 +2,8 @@
 # GitHub Star link regression: hosted-button test with an injected opener only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
+export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 source scripts/exit-guard.sh
 
 if [ -z "${DEVELOPER_DIR:-}" ] && [ -d /Applications/Xcode.app ]; then
