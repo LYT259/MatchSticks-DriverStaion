@@ -1,4 +1,5 @@
 name: Full validation
+run-name: ${{ github.event.inputs.windows_run_id && format('Linux fallback for Windows run {0}', github.event.inputs.windows_run_id) || github.event.pull_request.title || github.event.head_commit.message || 'Full validation' }}
 
 # 三端验证的 Windows 一端（Mac 本机 / 实体 Linux SSH 主机 / GitHub Actions Windows；入口见
 # scripts/validate-all.sh 与 scripts/test-core.sh）：在 GitHub 托管的 Windows 原生 Swift 工具链上
@@ -75,17 +76,23 @@ on:
         required: false
         type: string
         default: ""
+      windows_run_id:
+        description: "仅在已批准 Linux 补测且存在同一提交的 Windows push 时填写"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: full-validation-${{ github.ref }}-${{ github.sha }}
+  group: full-validation-${{ github.ref }}-${{ github.sha }}-${{ github.event.inputs.windows_run_id || 'full' }}
   cancel-in-progress: false
 
 jobs:
   windows-core:
     name: Windows · DSCoreTests
+    if: github.event.inputs.linux_approval != '允许' || !github.event.inputs.windows_run_id
     runs-on: windows-2025
     timeout-minutes: 90
     steps:

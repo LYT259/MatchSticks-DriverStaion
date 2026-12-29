@@ -581,19 +581,20 @@ esac
 [ -n "$WF_NAME" ] || WF_NAME="$WORKFLOW"
 # gh 的 jq 表达式：每条运行一行 TSV。字段故意不留空值——bash 的 read 会把连续制表符合并成一个分隔符，
 # 空字段会让后面的列错位；所以 status/conclusion 合成一个字段，缺失的分支名用占位符 "?"（git 分支名不允许 ?）
-RUNS_JQ='.[] | [.databaseId, .event, .headSha, (.status + "/" + (.conclusion // "")), ((.headBranch // "") | if . == "" then "?" else . end), .name, .url] | @tsv'
+RUNS_JQ='.[] | [.databaseId, .event, .headSha, (.status + "/" + (.conclusion // "")), ((.headBranch // "") | if . == "" then "?" else . end), .name, .url, (.displayTitle | startswith("Linux fallback for Windows run "))] | @tsv'
 WORKFLOWS_JQ='.[] | [.path, .state] | @tsv'
 
-RUNS_FIELDS=databaseId,event,headSha,status,conclusion,headBranch,name,url
+RUNS_FIELDS=databaseId,event,headSha,status,conclusion,headBranch,name,url,displayTitle
 RUN_IDS=(); RUN_EVENTS=(); RUN_STATES=(); RUN_URLS=()
 # 读取 headSha == HEAD_SHA 的运行（一条 gh 调用，失败即停、不重试），筛出本 workflow 可消费的运行：
 #   pull_request（目标 beta/stable，由 workflow 触发器限定）、push 到 beta/stable、对本分支的 workflow_dispatch
 refresh_runs() {
-    local listing id event sha state branch name url
+    local listing id event sha state branch name url linux_only
+    dispatch_seen=0
     RUN_IDS=(); RUN_EVENTS=(); RUN_STATES=(); RUN_URLS=()
     listing="$(gh run list --workflow "$WORKFLOW" --commit "$HEAD_SHA" --limit 50 --json "$RUNS_FIELDS" --jq "$RUNS_JQ" 2>&1)"
     [ "$?" = "0" ] || windows_fail "读取 Actions 运行列表失败（不自动重试）：$listing"
-    while IFS=$'\t' read -r id event sha state branch name url; do
+    while IFS=$'\t' read -r id event sha state branch name url linux_only; do
         [ -n "$id" ] || continue
         [ "$sha" = "$HEAD_SHA" ] || continue
         [ "$name" = "$WF_NAME" ] || continue
@@ -603,10 +604,13 @@ refresh_runs() {
             workflow_dispatch) [ "$branch" = "$WINDOWS_REF" ] || continue ;;
             *) continue ;;
         esac
-        if [ "$DISPATCH_ONLY" = 1 ]; then
+        if [ "$DISPATCH_ONLY" = 1 ] && [ "$id" != "$PUSH_ID" ]; then
             [ "$event" = workflow_dispatch ] || continue
             [ -z "$DISPATCH_ID" ] || [ "$id" = "$DISPATCH_ID" ] || continue
             case " $OLD_IDS " in *" $id "*) continue ;; esac
+            dispatch_seen=1
+        elif [ "$event" = workflow_dispatch ] && [ "$linux_only" = true ]; then
+            continue
         fi
         RUN_IDS+=("$id"); RUN_EVENTS+=("$event"); RUN_STATES+=("$state"); RUN_URLS+=("$url")
     done <<EOF
@@ -624,6 +628,7 @@ describe_runs() {
 }
 
 DISPATCH_ONLY=0
+PUSH_ID=""
 DISPATCH_ID=""
 OLD_IDS=""
 refresh_runs
@@ -633,6 +638,19 @@ if [ "${#RUN_IDS[@]}" -eq 0 ] && [ "$WINDOWS_REF" = beta ]; then
     refresh_runs
 fi
 if [ "$KIND" = stable ] || [ "$KIND" = fresh ] || [ "$LINUX_MODE" = github ]; then
+    # 常规补测只加一个 Linux 作业。复验和 stable 在云端重新跑两端。
+    if [ "$KIND" != stable ] && [ "$KIND" != fresh ]; then
+        for ((i=0; i<${#RUN_IDS[@]}; i++)); do
+            if [ "${RUN_EVENTS[$i]}" = push ]; then
+                PUSH_ID="${RUN_IDS[$i]}"
+                case "${RUN_STATES[$i]}" in
+                    completed/success) ;;
+                    completed/*) windows_fail "已有 Windows push 未通过 $PUSH_ID" ;;
+                esac
+                break
+            fi
+        done
+    fi
     DISPATCH_ONLY=1
     OLD_IDS="${RUN_IDS[*]-}"
     RUN_IDS=()
@@ -659,7 +677,9 @@ EOF
         windows_fail "${WORKFLOW} 在 GitHub 上的状态是 ${wf_state}（已停用），dispatch 不可用；请到仓库 Actions 设置启用后重跑（不自动重试）"
     else
         if [ "$LINUX_MODE" = "github" ]; then
-            dispatch="$(gh workflow run "$WORKFLOW" --ref "$WINDOWS_REF" -f linux_approval=允许)" \
+            extra=()
+            if [ -n "$PUSH_ID" ]; then extra=(-f "windows_run_id=$PUSH_ID"); fi
+            dispatch="$(gh workflow run "$WORKFLOW" --ref "$WINDOWS_REF" -f linux_approval=允许 ${extra[@]+"${extra[@]}"})" \
                 || windows_fail "dispatch Linux fallback ${WORKFLOW}@${WINDOWS_REF} 失败（不自动重试）"
         else
             dispatch="$(gh workflow run "$WORKFLOW" --ref "$WINDOWS_REF" -f linux_approval=)" \
@@ -672,7 +692,7 @@ EOF
         for _ in $(seq 1 40); do
             sleep 15
             refresh_runs
-            if [ "${#RUN_IDS[@]}" -gt 0 ]; then appeared=1; break; fi
+            if [ "$dispatch_seen" = 1 ]; then appeared=1; break; fi
         done
         [ "$appeared" = "1" ] || windows_fail "dispatch 已发出一次，但没有出现 headSha=${HEAD_SHA} 的运行（${WORKFLOW}@${WINDOWS_REF}）；不重发、不自动重试——请到 GitHub Actions 页面核对"
     fi
@@ -685,6 +705,10 @@ echo "  $WINDOWS_DETAIL"
 deadline=$((SECONDS + WINDOWS_WAIT * 60))
 while :; do
     [ "${#RUN_IDS[@]}" -gt 0 ] || windows_fail "运行列表变为空（GitHub 异常？不自动重试）：$WINDOWS_DETAIL"
+    if [ "$DISPATCH_ONLY" = 1 ] && [ "$dispatch_seen" != 1 ]; then windows_fail "新运行丢失"; fi
+    if [ -n "$PUSH_ID" ]; then
+        case " ${RUN_IDS[*]} " in *" $PUSH_ID "*) ;; *) windows_fail "Windows push 丢失" ;; esac
+    fi
     bad=""; pending=0; i=0
     while [ "$i" -lt "${#RUN_IDS[@]}" ]; do
         case "${RUN_STATES[$i]}" in
@@ -708,8 +732,10 @@ for id in "${RUN_IDS[@]}"; do
         [ "$tag" = timing ] || continue
         echo "Actions $id · $name · 创建 $created · 开始 $started · 完成 $ended"
     done <<< "$jobs"
-    grep -Fxq "$HEAD_SHA"$'\t'"Windows · DSCoreTests" <<< "$jobs" || windows_fail "缺少实际通过的 Windows 作业"
-    if [ "$LINUX_MODE" = github ]; then
+    if [ -z "$PUSH_ID" ] || [ "$id" = "$PUSH_ID" ]; then
+        grep -Fxq "$HEAD_SHA"$'\t'"Windows · DSCoreTests" <<< "$jobs" || windows_fail "缺少实际通过的 Windows 作业"
+    fi
+    if [ "$LINUX_MODE" = github ] && [ "$id" != "$PUSH_ID" ]; then
         grep -Fxq "$HEAD_SHA"$'\t'"Linux · DSCoreTests (approved fallback)" <<< "$jobs" || windows_fail "缺少实际通过的 Linux fallback 作业"
     fi
 done

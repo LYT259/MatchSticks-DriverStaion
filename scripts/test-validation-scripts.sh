@@ -116,6 +116,7 @@ case "$*" in
     'run list '*)
         if [ -f bin/barrier ]; then bash bin/barrier Windows; fi
         if [ -f "$PWD/dispatched" ]; then
+            printf '1\tpush\t%s\tcompleted/success\tbeta\tFull validation (Windows)\thttps://example.invalid/run/1\tfalse\n' "$VALIDATION_TEST_SHA"
             printf '3\tworkflow_dispatch\t%s\tcompleted/failure\tbeta\tFull validation (Windows)\thttps://example.invalid/run/3\n' "$VALIDATION_TEST_SHA"
             printf '2\tworkflow_dispatch\t%s\tcompleted/success\tbeta\tFull validation (Windows)\thttps://example.invalid/run/2\n' "$VALIDATION_TEST_SHA"
             exit 0
@@ -829,6 +830,9 @@ fi
 assert_contains "云端结果明确标为 GitHub Ubuntu" "$case_dir/stdout" 'Linux GitHub Actions ubuntu-24.04 DSCoreTests'
 assert_contains "云端结果不冒充实体验证" "$case_dir/stdout" '用户已批准'
 assert_absent "批准 fallback 后不跑实体 Linux 测试" "$case_dir/commands.log" 'scripts/test-core.sh'
+assert_contains "云端仅补测 Linux" "$case_dir/commands.log" "windows_run_id=1"
+assert_contains "补测时核实原 Windows push 作业" "$case_dir/commands.log" "run view 1"
+assert_contains "补测时核实实际 Linux 作业" "$case_dir/commands.log" "run view 2"
 
 case_dir="$(make_fixture offline-skipped)"
 if run_validation "$case_dir" VALIDATION_TEST_SSH_OFFLINE=1 MATCHSTICKS_DS_LINUX_GITHUB_APPROVED=允许 VALIDATION_TEST_SKIP_LINUX=1; then
