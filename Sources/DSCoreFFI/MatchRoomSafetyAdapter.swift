@@ -215,6 +215,51 @@ public enum MatchRoomLinkLossReason: String, Codable, Sendable, Hashable {
     case hostCrash
     case roomClosed
     case inconsistentState
+
+    /// 将 MSRM v2 P2 汇聚器中止原因映射为房间失联原因；`.hostAborted` 返回 nil，交由独立 `hostAbortedMatch` 语义处理。
+    public init?(multilinkAbortReason: MatchRoomMultilinkAbortReason) {
+        switch multilinkAbortReason {
+        case .allLinksLost, .reconnected:
+            self = .allLinksLost
+        case .heartbeatExpired:
+            self = .heartbeatExpired
+        case .stateUnconfirmed, .messageConflict, .inconsistentState:
+            self = .inconsistentState
+        case .hostAborted:
+            return nil
+        }
+    }
+}
+
+/// 消费一批 MSRM v2 P2 `MatchRoomMultilinkEffect` 后的结构化安全结果。
+/// 安全顺序保证：所有本机锁存、失能与中止动作均已完成且已释放全部安全锁后，才交出 `outboundsToSend`。
+public struct MatchRoomMultilinkEffectOutcome: Equatable, Sendable {
+    public var appliedEmergencies: [MatchRoomEmergencyIncident]
+    public var duplicateEmergencies: [MatchRoomEmergencyIncident]
+    public var rejectedEmergencies: [MatchRoomEmergencyRejection]
+    public var localStopSemantics: [MatchRoomStopSemantic]
+    public var clearedLocalReady: Bool
+    public var offlinePeers: [MatchRoomMemberID]
+    public var roomTerminatedReason: MatchRoomMultilinkAbortReason?
+    public var outboundsToSend: [MatchRoomMultilinkPath.Outbound]
+
+    public init(appliedEmergencies: [MatchRoomEmergencyIncident] = [],
+                duplicateEmergencies: [MatchRoomEmergencyIncident] = [],
+                rejectedEmergencies: [MatchRoomEmergencyRejection] = [],
+                localStopSemantics: [MatchRoomStopSemantic] = [],
+                clearedLocalReady: Bool = false,
+                offlinePeers: [MatchRoomMemberID] = [],
+                roomTerminatedReason: MatchRoomMultilinkAbortReason? = nil,
+                outboundsToSend: [MatchRoomMultilinkPath.Outbound] = []) {
+        self.appliedEmergencies = appliedEmergencies
+        self.duplicateEmergencies = duplicateEmergencies
+        self.rejectedEmergencies = rejectedEmergencies
+        self.localStopSemantics = localStopSemantics
+        self.clearedLocalReady = clearedLocalReady
+        self.offlinePeers = offlinePeers
+        self.roomTerminatedReason = roomTerminatedReason
+        self.outboundsToSend = outboundsToSend
+    }
 }
 
 /// 本机安全门失效细分原因（归属于 `MatchRoomStopSemantic.localSafetyGateLoss`）。
@@ -704,6 +749,11 @@ public final class MatchRoomSafetyAdapter: @unchecked Sendable {
     /// - 无效事件直接拒绝，零状态变化。
     @discardableResult
     public func receiveNetworkEmergency(_ envelope: MatchRoomEmergencyEnvelope) -> MatchRoomIncomingEmergencyResult {
+        receiveNetworkEmergencyInternal(envelope, handoffToPort: true)
+    }
+
+    private func receiveNetworkEmergencyInternal(_ envelope: MatchRoomEmergencyEnvelope,
+                                                 handoffToPort: Bool) -> MatchRoomIncomingEmergencyResult {
         enum Decision {
             case applyNew(MatchRoomEmergencyIncident, outbound: MatchRoomEmergencyOutbound?, relayTargets: [MatchRoomMemberID])
             case duplicate(MatchRoomEmergencyIncident)
@@ -750,11 +800,170 @@ public final class MatchRoomSafetyAdapter: @unchecked Sendable {
             emitTrace(.localLatchRecorded(incident))
             // 严格顺序：先同步执行本机锁存与安全失能，再转发给房间其他成员！
             executeLocalEmergencySink(detail: "remoteRoomEmergency:\(incident.description)")
-            if let outbound {
+            if handoffToPort, let outbound {
                 handoffOutbound(outbound)
             }
             return .appliedNew(incident, relayedTargets: relayTargets)
         }
+    }
+
+    /// 正式对接 MSRM v2 P2 多路汇聚器（`MatchRoomMultilinkAggregator`）：
+    /// 按两阶段严格顺序消费 `receive(...)` / `poll(at:)` / `prepareRejoin(...)` 产出的效果列表：
+    /// - 第一阶段（纯本机安全优先，不触发任何网络发送）：先同步处理 `.emergency`，再处理本机 `.localDisableAndAbort`、
+    ///   `.clearReady`、`.peerOffline` 与 `.roomTerminated`（房主中止与房间失联严格区分；房间退役绝不解除既有急停锁存；
+    ///   单路 `.linkDown` 不误判为全链路失联）；
+    /// - 第二阶段（本机安全已落完且全部安全锁已释放）：按原序交出 `.enqueue` 出站帧给外部传输回调或调用方。
+    @discardableResult
+    public func consumeMultilinkEffects(
+        _ effects: [MatchRoomMultilinkEffect],
+        fromLink: MatchRoomMultilinkPath.LinkID? = nil,
+        deliveredByMembershipID: MatchRoomMultilinkProtocol.MembershipID? = nil,
+        attachmentID: UInt64 = 1,
+        outboundSink: ((MatchRoomMultilinkPath.Outbound) -> Void)? = nil
+    ) -> MatchRoomMultilinkEffectOutcome {
+        var outcome = MatchRoomMultilinkEffectOutcome()
+        let localID = withSafetyLock { engine.localMemberID }
+        let hasEnqueuedOutbound = effects.contains {
+            if case .enqueue = $0 { return true }
+            return false
+        }
+        var localDisabledInBatch = false
+
+        // 第一阶段 A：急停事件最高优先级，先于其他任何效果与网络转发立即执行本机锁存与安全失能。
+        for effect in effects {
+            guard case .emergency(let msrmIncident) = effect else { continue }
+            guard let mapped = MatchRoomEmergencyIncident(msrmIncident) else {
+                emitTrace(.invalidEmergencyRejected(.invalidIncident))
+                outcome.rejectedEmergencies.append(.invalidIncident)
+                continue
+            }
+            let senderID = fromLink?.memberID ?? mapped.originMemberID
+            let senderMembership = deliveredByMembershipID.map(MatchRoomMembershipID.init) ?? mapped.originMembershipID
+            let linkKind = fromLink.map { MatchRoomEmergencyLinkKind($0.kind) } ?? .ethernet
+            let envelope = MatchRoomEmergencyEnvelope(
+                envelopeRoomID: mapped.roomID,
+                transportSenderID: senderID,
+                transportMembershipID: senderMembership,
+                attachmentID: attachmentID,
+                linkKind: linkKind,
+                incident: mapped
+            )
+            // 若该批效果里已包含 P2 汇聚器生成的 .enqueue 转发帧，则不在本层重复派发 transportPort，交由第二阶段统一出站。
+            let result = receiveNetworkEmergencyInternal(envelope, handoffToPort: !hasEnqueuedOutbound)
+            switch result {
+            case .appliedNew(let incident, _):
+                outcome.appliedEmergencies.append(incident)
+                outcome.localStopSemantics.append(.roomGlobalEmergency)
+                localDisabledInBatch = true
+            case .duplicateIgnored(let incident):
+                outcome.duplicateEmergencies.append(incident)
+            case .rejected(let reason):
+                outcome.rejectedEmergencies.append(reason)
+            }
+        }
+
+        // 第一阶段 B：非急停安全与生命周期效果（房主中止 / 全链路失联 / 清 Ready / 对端离线 / 房间退役）。
+        for effect in effects {
+            switch effect {
+            case .localDisableAndAbort(let memberID, let reason):
+                guard localID == nil || memberID == localID else { continue }
+                if let linkReason = MatchRoomLinkLossReason(multilinkAbortReason: reason) {
+                    onAllRoomLinksLost(reason: linkReason)
+                    outcome.localStopSemantics.append(.roomLinkLoss)
+                } else {
+                    onHostAbortedMatch()
+                    outcome.localStopSemantics.append(.hostAbortedMatch)
+                }
+                localDisabledInBatch = true
+            case .clearReady(let memberID):
+                guard localID == nil || memberID == localID else { continue }
+                setReadyConsent(false)
+                outcome.clearedLocalReady = true
+            case .peerOffline(let memberID, _):
+                markPeerOffline(memberID)
+                outcome.offlinePeers.append(memberID)
+            case .roomTerminated(let reason):
+                outcome.roomTerminatedReason = reason
+                if !localDisabledInBatch {
+                    if let linkReason = MatchRoomLinkLossReason(multilinkAbortReason: reason) {
+                        onAllRoomLinksLost(reason: linkReason)
+                        outcome.localStopSemantics.append(.roomLinkLoss)
+                    } else {
+                        onHostAbortedMatch()
+                        outcome.localStopSemantics.append(.hostAbortedMatch)
+                    }
+                    localDisabledInBatch = true
+                }
+                // 销毁房间会话：停止接收旧房间事件，绝不解除已存在的本机急停锁存。
+                destroyRoomSession()
+            case .enqueue(let outbound):
+                outcome.outboundsToSend.append(outbound)
+            case .emergency, .accepted, .heartbeatIgnored, .duplicate, .late, .rejected,
+                 .removePeerFromMatch, .requestSnapshot, .linkDown:
+                // 单路 .linkDown 仅代表该链路退出，只要房间尚有健康链路即绝不触发全链路停机。
+                break
+            }
+        }
+
+        // 第二阶段：全部本机安全输出已落完且不在任何安全锁内，再按原序交付给传输层写出。
+        if let outboundSink {
+            for outbound in outcome.outboundsToSend {
+                outboundSink(outbound)
+            }
+        }
+        return outcome
+    }
+
+    /// 本机按下 Space 触发全场急停并通过 P2 `MatchRoomMultilinkAggregator` 路由出站：
+    /// 1. 先同步完成本机急停锁存、安全失能与本局中止（并释放全部安全锁）；
+    /// 2. 随后才在安全锁外把出站急停事件交给 `MatchRoomMultilinkAggregator.send(.emergency(...))` 进行多路复制；
+    /// 3. 任何阻塞写出、慢链路或单路溢出均不得拖延本机停机。
+    @discardableResult
+    public func triggerLocalEmergency(
+        through aggregator: inout MatchRoomMultilinkAggregator,
+        at now: TimeInterval,
+        outboundSink: ((MatchRoomMultilinkPath.Outbound) -> Void)? = nil
+    ) -> (result: MatchRoomLocalEmergencyResult, outboundsToSend: [MatchRoomMultilinkPath.Outbound]) {
+        let localResult = triggerLocalRoomEmergency()
+        guard let outbound = localResult.outbound else {
+            return (localResult, [])
+        }
+        let routed = dispatchOutbound(outbound, through: &aggregator, at: now, outboundSink: outboundSink)
+        return (localResult, routed)
+    }
+
+    /// 将本机安全完成后的出站急停意图交给 P2 `MatchRoomMultilinkAggregator` 路由（必须在安全锁外调用）。
+    @discardableResult
+    public func dispatchOutbound(
+        _ outbound: MatchRoomEmergencyOutbound,
+        through aggregator: inout MatchRoomMultilinkAggregator,
+        at now: TimeInterval,
+        outboundSink: ((MatchRoomMultilinkPath.Outbound) -> Void)? = nil
+    ) -> [MatchRoomMultilinkPath.Outbound] {
+        var effects: [MatchRoomMultilinkEffect] = []
+        switch outbound {
+        case .sendToHost(let incident):
+            effects.append(contentsOf: aggregator.send(.emergency(incident.msrmV2Incident), to: .host, at: now))
+        case .relayToMembers(let incident, let targets):
+            for target in targets {
+                effects.append(contentsOf: aggregator.send(.emergency(incident.msrmV2Incident), to: target, at: now))
+            }
+        case .replayToMember(_, let memberID):
+            let batch = aggregator.incidentReplayBatch(to: memberID, after: nil, at: now)
+            effects.append(contentsOf: batch.effects)
+        }
+        var outbounds: [MatchRoomMultilinkPath.Outbound] = []
+        for effect in effects {
+            if case .enqueue(let item) = effect {
+                outbounds.append(item)
+            }
+        }
+        if let outboundSink {
+            for item in outbounds {
+                outboundSink(item)
+            }
+        }
+        return outbounds
     }
 
     /// 正式对接 MSRM v2 P1 急停事件结构：由多路传输层在连接级来源校验后直接交付。
