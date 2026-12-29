@@ -39,6 +39,15 @@ preserve_e2e_failure_diagnostics() {
         rmdir "$keep_dir/sessions" 2>/dev/null || true
     fi
 
+    local captures_dir="$support/MatchSticksDriverStaion/captures"
+    if [ -n "$support" ] && [ -d "$captures_dir" ]; then
+        mkdir -p "$keep_dir/captures" 2>/dev/null || true
+        for f in "$captures_dir"/*.dsrec; do
+            [ -f "$f" ] && cp "$f" "$keep_dir/captures/" 2>/dev/null
+        done
+        rmdir "$keep_dir/captures" 2>/dev/null || true
+    fi
+
     {
         printf 'stage: %s\n' "$stage"
         printf 'preservedAtUTC: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)"
@@ -51,13 +60,30 @@ preserve_e2e_failure_diagnostics() {
     (cd "$keep_dir" 2>/dev/null && find . -type f | LC_ALL=C sort | sed 's/^/    /') >&2 || true
 
     if [ -f "$keep_dir/e2e.log" ]; then
-        echo "  ── 应用日志 e2e.log 中自动失能 / 看门狗 / 使能探针关键行（最多 120 行）──" >&2
-        { LC_ALL=C grep -E '自动失能|autoDisabled|watchdog|看门狗|Watchdog|communication lost|connection target changed|bind failed|E2E 使能探针|E2E enable probe|E2E 退出探针|ENABLED|Disabled' "$keep_dir/e2e.log" 2>/dev/null || true; } | tail -n 120 | sed 's/^/  [e2e.log] /' >&2
+        echo "  ── 应用日志 e2e.log 中自动失能 / 看门狗 / 急停 / 探针与退出关键行（最多 120 行）──" >&2
+        { LC_ALL=C grep -E '自动失能|autoDisabled|watchdog|看门狗|Watchdog|communication lost|connection target changed|bind failed|E-STOP|E-Stop|estop|E2E 使能探针|E2E enable probe|E2E 退出探针|E2E quit probe|NSApp\.terminate|应用退出收尾|ENABLED|Disabled' "$keep_dir/e2e.log" 2>/dev/null || true; } | tail -n 120 | sed 's/^/  [e2e.log] /' >&2
         echo "  ── 应用日志 e2e.log 末尾 40 行 ──" >&2
         tail -n 40 "$keep_dir/e2e.log" 2>/dev/null | sed 's/^/  [e2e.log 尾] /' >&2 || true
     else
         echo "  ── 应用日志 e2e.log 未生成（启动早期失败）──" >&2
     fi
+
+    local capture_files=0 capture_checker="" script_dir=""
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+    if [ -n "$script_dir" ] && [ -f "$script_dir/check-e2e-normal-quit.py" ]; then
+        capture_checker="$script_dir/check-e2e-normal-quit.py"
+    elif [ -f "scripts/check-e2e-normal-quit.py" ]; then
+        capture_checker="scripts/check-e2e-normal-quit.py"
+    fi
+    for f in "$keep_dir"/captures/*.dsrec; do
+        [ -f "$f" ] || continue
+        capture_files=$((capture_files + 1))
+        if [ -n "$capture_checker" ]; then
+            echo "  ── .dsrec 抓包摘要：$(basename "$f") ──" >&2
+            python3 "$capture_checker" --capture "$f" --summary-only 2>/dev/null | sed 's/^/  [dsrec] /' >&2 || true
+        fi
+    done
+    [ "$capture_files" -gt 0 ] || echo "  ── 未找到已生成的 .dsrec 抓包文件 ──" >&2
 
     local session_files=0
     for f in "$keep_dir"/sessions/*.mssession; do
@@ -65,7 +91,7 @@ preserve_e2e_failure_diagnostics() {
         session_files=$((session_files + 1))
         echo "  ── .mssession 关键行：$(basename "$f")（共 $(wc -l < "$f" 2>/dev/null | tr -d ' ') 行）──" >&2
         { LC_ALL=C grep -E '"type":"(begin|disabled|end)"' "$f" 2>/dev/null || true; } | sed 's/^/  [mssession] /' >&2
-        { LC_ALL=C grep -E '"kind":"(linkDown|linkUp|uiStall)"|自动失能|看门狗|autoDisable' "$f" 2>/dev/null || true; } | tail -n 30 | sed 's/^/  [mssession-事件] /' >&2
+        { LC_ALL=C grep -E '"kind":"(linkDown|linkUp|uiStall|estop)"|自动失能|看门狗|autoDisable|E-STOP' "$f" 2>/dev/null || true; } | tail -n 30 | sed 's/^/  [mssession-事件] /' >&2
     done
     [ "$session_files" -gt 0 ] || echo "  ── 未找到已生成的 .mssession 文件 ──" >&2
 

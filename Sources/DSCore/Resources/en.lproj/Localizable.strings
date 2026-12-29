@@ -863,6 +863,11 @@
 "E2E 使能探针：主线程持续未平稳，放弃本次自动使能（保持失能，仅本机模拟器）" = "E2E enable probe: main thread stayed busy past the wait limit, giving up auto-enable and staying disabled (local simulator only)";
 "E2E 使能探针：安全门拒绝本次使能（保持失能，仅本机模拟器）" = "E2E enable probe: safety gate refused this enable (staying disabled, local simulator only)";
 "E2E 退出探针：%.1f 秒后使能并正常退出（仅本机模拟器）" = "E2E quit probe: enabling and terminating normally after %.1f s (local simulator only)";
+"E2E 退出探针：触发阶段被拦截（%@），取消正常退出（仅本机模拟器）" = "E2E quit probe: blocked before enable (%@), cancelling normal termination (local simulator only)";
+"E2E 退出探针：已到达触发时间，准备使能并在 1.0 秒后正常退出（仅本机模拟器）" = "E2E quit probe: trigger time reached, enabling and scheduling normal termination in 1.0 s (local simulator only)";
+"E2E 退出探针：安全门拒绝使能，取消正常退出（仅本机模拟器）" = "E2E quit probe: safety gate refused enable, cancelling normal termination (local simulator only)";
+"E2E 退出探针：终止阶段被拦截（%@），取消正常退出（仅本机模拟器）" = "E2E quit probe: blocked before termination (%@), cancelling normal termination (local simulator only)";
+"E2E 退出探针：即将调用 NSApp.terminate 正常退出（enabled=%@，仅本机模拟器）" = "E2E quit probe: invoking NSApp.terminate for normal quit (enabled=%@, local simulator only)";
 
 /* ===== 诊断数据共享（DSModel 上传器回报 / SettingsView 诊断数据面板；ADR-0011）===== */
 "诊断数据" = "Diagnostic data";

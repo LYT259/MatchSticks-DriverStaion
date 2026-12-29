@@ -90,7 +90,7 @@ struct MiniEStopControl: View {
 
     var body: some View {
         HStack(spacing: Self.resetGap) {
-            Button { model.triggerEstop() } label: {
+            Button { model.triggerEstop(source: .uiButton) } label: {
                 Label(tr("急停"), systemImage: "exclamationmark.octagon.fill")
                     .labelStyle(.titleAndIcon)
                     .font(.system(size: 12, weight: .semibold))

@@ -1492,6 +1492,165 @@ for needle in 'communication lost (> 1250ms silence)' '2100ms' '100' 'linkLostWh
     esac
 done
 
+echo "== #578 正常退出安全链校验器与失败抓包转存 =="
+assert_contains "test-e2e 接入 check-e2e-normal-quit.py" scripts/test-e2e.sh 'scripts/check-e2e-normal-quit.py'
+assert_contains "test-e2e 在正常退出阶段单独检测 E-STOP 中断" scripts/test-e2e.sh '急停退出不能冒充正常退出'
+assert_contains "test-e2e 区分 NSApp.terminate 调用时刻与退出等待起点" scripts/test-e2e.sh '即将调用 NSApp\.terminate'
+
+quit_case="$WORK/normal-quit-578"
+mkdir -p "$quit_case/work/support/MatchSticksDriverStaion/captures" \
+         "$quit_case/work/support/MatchSticksDriverStaion/Sessions" \
+         "$quit_case/keep-root"
+python3 - "$quit_case" <<'PY_FIXTURES'
+import json
+import os
+import struct
+import sys
+
+root = sys.argv[1]
+
+
+def write_dsrec(path, frames):
+    # frames: list of (enabled, estop)
+    out = bytearray(b"GHDSREC1")
+    for idx, (enabled, estop) in enumerate(frames):
+        cw = (0x04 if enabled else 0x00) | (0x80 if estop else 0x00)
+        payload = struct.pack(">HBBBB", idx + 1, 0x01, cw, 0x00, 0x00)
+        out += struct.pack(">fBI", idx * 0.02, 0, len(payload))
+        out += payload
+    with open(path, "wb") as handle:
+        handle.write(out)
+
+
+def write_session(path, reason, estop=False, unclean=False, ticks=50):
+    rows = [
+        {"type": "begin", "format": 1, "simulator": True},
+        {"type": "disabled", "t": 1.0, "reason": reason},
+        {
+            "type": "end",
+            "t": 1.1,
+            "reason": reason,
+            "summary": {
+                "enabledMs": 1000,
+                "enabledTicks": ticks,
+                "sendFailures": 0,
+                "linkLostWhileEnabled": 0,
+                "estop": estop,
+                "uncleanExit": unclean,
+            },
+        },
+    ]
+    with open(path, "w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row) + "\n")
+
+
+write_dsrec(
+    os.path.join(root, "good.dsrec"),
+    [(True, False)] * 5 + [(False, False)] * 5 + [(True, False)] * 5 + [(False, False)] * 3,
+)
+write_dsrec(
+    os.path.join(root, "single-phase.dsrec"),
+    [(True, False)] * 5 + [(False, False)] * 10,
+)
+write_dsrec(
+    os.path.join(root, "short-tail.dsrec"),
+    [(True, False)] * 5 + [(False, False)] * 5 + [(True, False)] * 5 + [(False, False)] * 2,
+)
+write_dsrec(
+    os.path.join(root, "estop.dsrec"),
+    [(True, False)] * 5 + [(False, False)] * 5 + [(True, False)] * 5 + [(False, True)] * 3,
+)
+write_dsrec(
+    os.path.join(root, "work/support/MatchSticksDriverStaion/captures/capture-fail.dsrec"),
+    [(True, False)] * 4 + [(False, True)] * 3,
+)
+
+with open(os.path.join(root, "good.log"), "w", encoding="utf-8") as handle:
+    handle.write(
+        "[10:00:00.000] E2E 退出探针：40.0 秒后使能并正常退出（仅本机模拟器）\n"
+        "[10:00:40.000] E2E 退出探针：已到达触发时间，准备使能并在 1.0 秒后正常退出（仅本机模拟器）\n"
+        "[10:00:41.000] E2E 退出探针：即将调用 NSApp.terminate 正常退出（enabled=true，仅本机模拟器）\n"
+        "应用退出收尾完成：alreadyTerminated=false\n"
+    )
+with open(os.path.join(root, "estop.log"), "w", encoding="utf-8") as handle:
+    handle.write(
+        "[10:00:00.000] E2E 退出探针：40.0 秒后使能并正常退出（仅本机模拟器）\n"
+        "[10:00:40.000] E2E 退出探针：已到达触发时间，准备使能并在 1.0 秒后正常退出（仅本机模拟器）\n"
+        "[10:00:40.650] E-STOP 触发（Space）\n"
+        "E-STOP 来源诊断：source=sessionTap appActive=false globalStopReady=true enabledBefore=true practiceBefore=false\n"
+        "[10:00:41.000] E2E 退出探针：终止阶段被拦截（estopEngaged），取消正常退出（仅本机模拟器）\n"
+    )
+with open(os.path.join(root, "missing-terminate.log"), "w", encoding="utf-8") as handle:
+    handle.write(
+        "[10:00:00.000] E2E 退出探针：40.0 秒后使能并正常退出（仅本机模拟器）\n"
+        "[10:00:40.000] E2E 退出探针：已到达触发时间，准备使能并在 1.0 秒后正常退出（仅本机模拟器）\n"
+    )
+with open(os.path.join(root, "work/e2e.log"), "w", encoding="utf-8") as handle:
+    handle.write(open(os.path.join(root, "estop.log"), encoding="utf-8").read())
+
+write_session(os.path.join(root, "appquit.mssession"), "appQuit")
+write_session(os.path.join(root, "estop.mssession"), "estop", estop=True)
+write_session(os.path.join(root, "watchdog.mssession"), "watchdog")
+write_session(
+    os.path.join(root, "work/support/MatchSticksDriverStaion/Sessions/session-2.mssession"),
+    "estop",
+    estop=True,
+)
+PY_FIXTURES
+
+q_out="$(python3 scripts/check-e2e-normal-quit.py \
+    --capture "$quit_case/good.dsrec" \
+    --log "$quit_case/good.log" \
+    --quit-session "$quit_case/appquit.mssession" \
+    --exit-code 0 --min-enabled-phases 2 --min-trailing-disabled 3 2>&1)" && q_rc=0 || q_rc=$?
+if [ "$q_rc" -eq 0 ] && printf '%s' "$q_out" | grep -q '末尾连续 3 个非急停失能包'; then
+    ok "check-e2e-normal-quit 对完整正常退出证据通过"
+else
+    bad "check-e2e-normal-quit 对合法正常退出失败（rc=${q_rc}）：${q_out}"
+fi
+
+for neg_spec in \
+    "estop-log|$quit_case/good.dsrec|$quit_case/estop.log|$quit_case/appquit.mssession|0|2" \
+    "estop-dsrec|$quit_case/estop.dsrec|$quit_case/good.log|$quit_case/appquit.mssession|0|2" \
+    "estop-session|$quit_case/good.dsrec|$quit_case/good.log|$quit_case/estop.mssession|0|2" \
+    "single-phase|$quit_case/single-phase.dsrec|$quit_case/good.log|$quit_case/appquit.mssession|0|2" \
+    "short-tail|$quit_case/short-tail.dsrec|$quit_case/good.log|$quit_case/appquit.mssession|0|2" \
+    "nonzero-exit|$quit_case/good.dsrec|$quit_case/good.log|$quit_case/appquit.mssession|15|2" \
+    "missing-terminate|$quit_case/good.dsrec|$quit_case/missing-terminate.log|$quit_case/appquit.mssession|0|2" \
+    "watchdog-session|$quit_case/good.dsrec|$quit_case/good.log|$quit_case/watchdog.mssession|0|2"
+do
+    IFS='|' read -r label cap_p log_p ses_p rc_v phases_v <<EOF_NEG
+$neg_spec
+EOF_NEG
+    neg_out="$(python3 scripts/check-e2e-normal-quit.py \
+        --capture "$cap_p" --log "$log_p" --quit-session "$ses_p" \
+        --exit-code "$rc_v" --min-enabled-phases "$phases_v" --min-trailing-disabled 3 2>&1)" && neg_rc=0 || neg_rc=$?
+    if [ "$neg_rc" -ne 0 ]; then
+        ok "check-e2e-normal-quit 拒绝负例 ${label}"
+    else
+        bad "check-e2e-normal-quit 放行了负例 ${label}（输出：${neg_out}）"
+    fi
+done
+
+diag578_out="$(
+    set -euo pipefail
+    source "$ROOT/scripts/e2e-failure-diagnostics.sh"
+    preserve_e2e_failure_diagnostics "$quit_case/work" "$quit_case/work/support" "正常退出安全链" "$quit_case/keep-root" 2>&1
+)"
+keep578_dir="$(find "$quit_case/keep-root" -maxdepth 1 -type d -name 'matchsticks-e2e-failure.*' | head -1)"
+if [ -n "$keep578_dir" ] && [ -f "$keep578_dir/captures/capture-fail.dsrec" ]; then
+    ok "失败诊断转存保留 captures/*.dsrec 抓包证据（#578）"
+else
+    bad "失败诊断转存未保留 captures/*.dsrec"
+fi
+for needle in 'E-STOP 触发（Space）' 'E-STOP 来源诊断：source=sessionTap' '终止阶段被拦截（estopEngaged）' 'estopControls=3'; do
+    case "$diag578_out" in
+        *"$needle"*) ok "失败诊断摘要包含 #578 关键线索：$needle" ;;
+        *) bad "失败诊断摘要缺少 #578 关键线索：${needle}" ;;
+    esac
+done
+
 echo "== #493 build-app.sh DMG 创建：Resource busy 有限退避重试、并发锁隔离与完整日志 =="
 assert_contains "build-app.sh 保持对外卷名为 \$APP_NAME" scripts/build-app.sh '-volname "$APP_NAME"'
 assert_contains "build-app.sh 关闭创建期 Spotlight 索引" scripts/build-app.sh '-nospotlight'

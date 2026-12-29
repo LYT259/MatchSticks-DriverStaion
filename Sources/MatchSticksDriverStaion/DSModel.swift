@@ -164,6 +164,16 @@ enum Diag {
         return openFileOutputLocked(path)
     }
 
+    /// 测试收尾：关闭测试注入的诊断文件句柄，避免影响后续用例。
+    static func clearFileOutputForTest() {
+        writerLock.lock(); defer { writerLock.unlock() }
+        if fileFD >= 0 {
+            close(fileFD)
+            fileFD = -1
+        }
+        bootstrapped = false
+    }
+
     /// 环境变量目标只在首次查询时打开一次（失败不逐行重试）
     private static func ensureFileOutput() -> Bool {
         writerLock.lock(); defer { writerLock.unlock() }
@@ -592,6 +602,7 @@ final class DSModel {
     }
     private(set) var enabled = false {
         didSet {
+            if enabled { windowCloseFlushedDisable = false }
             // 使能诊断记录的唯一挂钩点：任何路径翻转使能状态都在这里被看到，不逐处补钩子
             if oldValue != enabled { enabledChangedForSession(enabled) }
         }
@@ -1290,6 +1301,7 @@ final class DSModel {
             MainActor.assumeIsolated { self?.appendDSLogEntry() }
         }
         RunLoop.main.add(dslog, forMode: .common)
+        tickers.append(dslog)
         let poll = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
         poll.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .microseconds(200))
         poll.setEventHandler { [weak self] in
@@ -1765,8 +1777,20 @@ final class DSModel {
         if aiHost.currentLevel != .off { refreshAIState() }
     }
 
+    enum EstopTriggerSource: String, Sendable {
+        case direct = "direct"
+        case localShortcut = "localKey"
+        case globalShortcut = "sessionTap"
+        case uiButton = "uiButton"
+    }
+
     func triggerEstop() {
+        triggerEstop(source: .direct)
+    }
+
+    func triggerEstop(source: EstopTriggerSource) {
         guard !estopEngaged else { return }
+        let wasEnabled = enabled
         let wasPracticing = practiceActive
         let wasAIEngaged = aiEngaged
         aiHost.stopFromMainActor(reason: "e-stop", estop: true, pauseAI: true, flushNow: wasAIEngaged)
@@ -1786,6 +1810,13 @@ final class DSModel {
         practiceAudio.stop()
         playEstopSound()
         log(tr("E-STOP 触发（Space）"))
+        if Diag.enabled {
+            let appActive = NSApp?.isActive ?? false
+            Diag.write(
+                "E-STOP 来源诊断：source=\(source.rawValue) appActive=\(appActive) "
+                + "globalStopReady=\(globalEstopReady) enabledBefore=\(wasEnabled) practiceBefore=\(wasPracticing)"
+            )
+        }
         // 急停位上线之后的记录动作；记录器把失能瞬间 0.5 秒内的急停标记归到这次使能
         sessionRecorder.noteMark(.estop)
         if aiHost.currentLevel != .off { refreshAIState() }
@@ -2770,6 +2801,8 @@ final class DSModel {
     private var e2eSessionGeneration: UInt64 = 0
     private var e2eEnableProbeArmed = false
     private var e2eEnableProbeCompleted = false
+    private var terminationHandled = false
+    private var windowCloseFlushedDisable = false
     var e2eMainThreadQuietForTest: (() -> Bool)?
     var e2eScheduleAfterForTest: ((TimeInterval, @escaping @MainActor () -> Void) -> Void)?
     var e2eTerminateForTest: (() -> Void)?
@@ -2821,11 +2854,14 @@ final class DSModel {
         return diagnosticsEndpoint(environment: environment) != nil
     }
 
+    @discardableResult
     private func disableForLifecycleBoundary(endReason: SessionEndReason? = nil,
                                              reason: String = "lifecycle",
-                                             cutOffAI: Bool = false) {
+                                             cutOffAI: Bool = false,
+                                             ensureConnectedDisableFlush: Bool = false) -> Bool {
         let wasActive = enabled || practiceActive
-        let wasAI = aiEngaged || aiHost.currentLevel != .off || aiHost.isListening
+        let wasEngaged = aiEngaged
+        let wasAI = wasEngaged || aiHost.currentLevel != .off || aiHost.isListening
         if wasActive {
             let context = endReason.map { (reason: $0, detail: "") }
             if practiceActive { cancelPracticeForSafetyStop() }
@@ -2837,25 +2873,66 @@ final class DSModel {
                 log("Disabled")
             }
         }
-        if wasActive || wasAI {
-            aiHost.lifecycleBoundary(reason: reason, cutOff: cutOffAI, forceDisableFlush: wasActive)
+        let shouldFlushDisable = wasActive || ensureConnectedDisableFlush
+        if wasActive || wasAI || shouldFlushDisable {
+            aiHost.lifecycleBoundary(reason: reason, cutOff: cutOffAI, forceDisableFlush: shouldFlushDisable)
             refreshAIState()
+            return shouldFlushDisable || wasEngaged
         }
+        return false
     }
 
     func handleAppWillTerminate() {
-        disableForLifecycleBoundary(endReason: .appQuit, reason: "lifecycle: appQuit", cutOffAI: true)
+        let alreadyTerminated = terminationHandled
+        terminationHandled = true
+        let shouldEnsureDisableFlush = !alreadyTerminated && commConnected && !windowCloseFlushedDisable
+        if Diag.enabled {
+            Diag.write(
+                "应用退出收尾开始：alreadyTerminated=\(alreadyTerminated) enabled=\(enabled) "
+                + "practice=\(practiceActive) estop=\(estopEngaged) commConnected=\(commConnected) "
+                + "ensureFlush=\(shouldEnsureDisableFlush)"
+            )
+        }
+        if !alreadyTerminated {
+            _ = disableForLifecycleBoundary(
+                endReason: .appQuit,
+                reason: "lifecycle: appQuit",
+                cutOffAI: true,
+                ensureConnectedDisableFlush: shouldEnsureDisableFlush
+            )
+            // 先完成同步 3 帧失能补发，再显式停掉控制环与周期任务，最后关闭日志与抓包器，
+            // 确保 .dsrec 末尾即为线上最后发出的 3 帧失能，并及时释放本地端口与后台采样器（#578 / #598）。
+            client.stop()
+            pollTimer?.cancel(); pollTimer = nil
+            heartbeatTimer?.cancel(); heartbeatTimer = nil
+            for timer in tickers { timer.invalidate() }
+            tickers.removeAll()
+            practiceTimer?.invalidate(); practiceTimer = nil
+            timeoutTimer?.invalidate(); timeoutTimer = nil
+            radioProbe?.stop(); radioProbe = nil
+            localNetworkDiscovery?.cancel(); localNetworkDiscovery = nil
+            macStatusSampler.stop()
+            nt4Server.stop()
+            webUI?.stop(); webUI = nil
+        }
         builtInSimulator.terminateForAppQuit()
         sessionLogIOQueue.sync {}
+        dslogWriter?.close(); dslogWriter = nil
+        finishWPILogEntries()
+        wpilogWriter?.close(); wpilogWriter = nil
         packetTimingTraceWriter?.flushAndClose()
         packetTimingTraceWriter = nil
         recorderBox.stop()
         sessionRecorder.finishForAppQuit()
+        if Diag.enabled {
+            Diag.write("应用退出收尾完成：alreadyTerminated=\(alreadyTerminated)")
+        }
     }
 
     /// 主窗口关闭（不含切换 Mini 时的隐藏 orderOut）：按 ADR-0025 切断 AI 监听并归零为 Off。
     func handleMainWindowWillClose() {
-        disableForLifecycleBoundary(endReason: .appQuit, reason: "lifecycle: windowClosed", cutOffAI: true)
+        let flushed = disableForLifecycleBoundary(endReason: .appQuit, reason: "lifecycle: windowClosed", cutOffAI: true)
+        if flushed { windowCloseFlushedDisable = true }
     }
 
     func handleWorkspaceWillSleep() {
@@ -3341,19 +3418,38 @@ final class DSModel {
             recording = true
             log(tr("E2E 退出探针：%.1f 秒后使能并正常退出（仅本机模拟器）", quitDelay))
             scheduleE2ECallback(after: quitDelay) { [weak self] in
-                guard let self, self.e2eSessionGeneration == generation,
-                      self.autoSimLoopbackDestination, !self.estopEngaged else { return }
+                guard let self else { return }
+                if let blockReason = self.e2eQuitProbeBlockReason(expectedGeneration: generation) {
+                    self.log(tr("E2E 退出探针：触发阶段被拦截（%@），取消正常退出（仅本机模拟器）", blockReason))
+                    return
+                }
+                self.log(tr("E2E 退出探针：已到达触发时间，准备使能并在 1.0 秒后正常退出（仅本机模拟器）"))
                 self.setEnabled(true)
-                guard self.enabled else { return }
+                guard self.enabled else {
+                    self.log(tr("E2E 退出探针：安全门拒绝使能，取消正常退出（仅本机模拟器）"))
+                    return
+                }
                 self.scheduleE2ECallback(after: 1.0) { [weak self] in
+                    guard let self else { return }
                     // 退出前 1s 内若已失能（例如人工失能或看门狗已 fail-closed 失能），正常退出仍须执行——
                     // NSApp.terminate 的 willTerminate 钩子会走完整生命周期失能与抓包收尾；急停/换目标/重连照旧拦截。
-                    guard let self, self.e2eSessionGeneration == generation,
-                          self.autoSimLoopbackDestination, !self.estopEngaged else { return }
+                    if let blockReason = self.e2eQuitProbeBlockReason(expectedGeneration: generation) {
+                        self.log(tr("E2E 退出探针：终止阶段被拦截（%@），取消正常退出（仅本机模拟器）", blockReason))
+                        return
+                    }
+                    self.log(tr("E2E 退出探针：即将调用 NSApp.terminate 正常退出（enabled=%@，仅本机模拟器）",
+                                self.enabled ? "true" : "false"))
                     self.performE2EProbeTermination()
                 }
             }
         }
+    }
+
+    private func e2eQuitProbeBlockReason(expectedGeneration: UInt64) -> String? {
+        if estopEngaged { return "estopEngaged" }
+        if e2eSessionGeneration != expectedGeneration { return "sessionGenerationChanged" }
+        if !autoSimLoopbackDestination { return "nonLoopbackDestination" }
+        return nil
     }
 
     private func runE2EEnableProbeAttempt(generation: UInt64, enableSeconds: TimeInterval, waited: TimeInterval) {
