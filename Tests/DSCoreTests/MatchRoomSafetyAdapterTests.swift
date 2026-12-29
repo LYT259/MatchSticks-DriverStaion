@@ -1494,6 +1494,17 @@ private func verifyHumanSpaceOverridesActiveAI() {
         bridge.start()
         defer { bridge.stop() }
 
+        // 后台持续喂狗：避免 Windows CI 慢速命名管道建连/IPC 往返超过 200ms 误触看门狗并把 AI 置为 paused(human_intervention)
+        let heartbeatQueue = DispatchQueue(label: "matchsticks.p4.ai.heartbeat")
+        let heartbeatTimer = DispatchSource.makeTimerSource(queue: heartbeatQueue)
+        heartbeatTimer.schedule(deadline: .now(), repeating: .milliseconds(25))
+        heartbeatTimer.setEventHandler { bridge.heartbeat() }
+        heartbeatTimer.resume()
+        defer {
+            heartbeatTimer.cancel()
+            heartbeatQueue.sync {}
+        }
+
         check(waitWithHeartbeat(bridge, timeout: 3.0) {
             (try? AIJSON.decode(bridge.pollJSON()))?["robot"]["hasRobotCode"] == true
         }, "AI 人类停机验证：CoreBridge 已连上独立 AISimRobot")
@@ -2275,4 +2286,88 @@ func matchRoomSafetyP2AggregatorBridgeTests() {
           "P2-P4 回环 NI 应答器观测到由真实 P2 汇聚器触发的 enabled=0 && estop=1 控制包")
     check(!robot.samples.contains { $0.enabled && $0.estop },
           "P2-P4 回环线缆上绝不存在 enabled=1 && estop=1 的非法组合包")
+
+    // 8E. 真实 P3 回环 TCP（MatchRoomVersionedHostTransport + MatchRoomMultilinkHost/MemberAdapter + MatchRoomMultilinkSafetyPort）
+    //     与 P4 MatchRoomSafetyAdapter.consumeMultilinkEffects 端到端闭环
+    let tcpRoomID = MatchRoomID(rawValue: 0x00B3_C4D5_E6F7_0809)
+    let tcpCode = MatchRoomCode("004288")!
+    let tcpHostM = safetyMembership(241)
+    let tcpMemberM = safetyMembership(242)
+    let tcpHostAdapter = MatchRoomMultilinkHostAdapter(
+        roomID: tcpRoomID, roomCode: tcpCode, localMembershipID: tcpHostM.msrmV2MembershipID,
+        timings: timings, queueLimits: limits, dedupWindow: 16
+    )
+    let tcpMemberAdapter = MatchRoomMultilinkMemberAdapter(
+        roomCode: tcpCode, displayName: "P4TCPMember", localMembershipID: tcpMemberM.msrmV2MembershipID,
+        timings: timings, queueLimits: limits, dedupWindow: 16
+    )
+    let tcpHostSafetySink = MockLocalSafetySink(label: "p3TcpHost")
+    let tcpMemberSafetySink = MockLocalSafetySink(label: "p3TcpMember")
+    let tcpHostSafety = MatchRoomSafetyAdapter(
+        sink: tcpHostSafetySink,
+        transportPort: MatchRoomMultilinkSafetyPort(host: tcpHostAdapter),
+        dispatchMode: .synchronousAfterLocalSafety,
+        synchronousTrace: true
+    )
+    let tcpMemberSafety = MatchRoomSafetyAdapter(
+        sink: tcpMemberSafetySink,
+        transportPort: MatchRoomMultilinkSafetyPort(member: tcpMemberAdapter),
+        dispatchMode: .synchronousAfterLocalSafety,
+        synchronousTrace: true
+    )
+    tcpHostSafety.activateHostRoom(roomID: tcpRoomID, membershipID: tcpHostM)
+    tcpHostSafety.registerPeer(memberID: MatchRoomMemberID(rawValue: 2), membershipID: tcpMemberM, online: true)
+
+    tcpHostAdapter.onEffects = { effects in
+        _ = tcpHostSafety.consumeMultilinkEffects(
+            effects,
+            fromLink: MatchRoomMultilinkPath.LinkID(memberID: MatchRoomMemberID(rawValue: 2), kind: .ethernet, instanceID: 1),
+            deliveredByMembershipID: tcpMemberM.msrmV2MembershipID
+        )
+    }
+    tcpMemberAdapter.onEffects = { effects in
+        _ = tcpMemberSafety.consumeMultilinkEffects(
+            effects,
+            fromLink: MatchRoomMultilinkPath.LinkID(memberID: .host, kind: .ethernet, instanceID: 1),
+            deliveredByMembershipID: tcpHostM.msrmV2MembershipID
+        )
+    }
+
+    let legacyHost = MatchRoomHostTransport()
+    let versionedServer = MatchRoomVersionedHostTransport(
+        binding: .loopback, port: 0, legacy: legacyHost, multilink: tcpHostAdapter,
+        pathClassifier: { _ in .ethernet }
+    )
+    do {
+        let endpoint = try versionedServer.start()
+        let connection = try MatchRoomTCPMultilinkConnection.connect(endpoint: endpoint, binding: .loopback)
+        defer {
+            tcpMemberAdapter.stop()
+            tcpHostAdapter.stop()
+            connection.stopAndWait()
+            versionedServer.stop()
+        }
+        tcpMemberAdapter.attach(connection, kind: .ethernet, instanceID: 1, at: MatchRoomSystemClock().now())
+        connection.start()
+
+        let joined = roomWireWait(3.0) {
+            tcpMemberAdapter.localMemberID == MatchRoomMemberID(rawValue: 2)
+                && tcpHostAdapter.peerSnapshot(for: MatchRoomMemberID(rawValue: 2))?.presence == .online
+        }
+        check(joined, "P3-P4 真实回环 TCP 成员入房成功（未分配、未 Ready）")
+        tcpMemberSafety.activateMemberRoom(roomID: tcpRoomID, memberID: MatchRoomMemberID(rawValue: 2),
+                                           membershipID: tcpMemberM, hostMembershipID: tcpHostM)
+
+        // 成员在未分配站位、未 Ready、未开赛状态下按全局 Space -> 先本机急停，再经 P3 回环 TCP 传到房主并触发房主本机急停
+        let keyAction = tcpMemberSafety.handleStopKey(.space, source: .global)
+        check(keyAction == .roomGlobalEmergency && tcpMemberSafetySink.emergencyCallCount == 1,
+              "P3-P4 回环 TCP 成员按 Space 立即完成本机急停")
+        let hostLatched = roomWireWait(3.0) {
+            tcpHostSafetySink.emergencyCallCount == 1
+                && tcpHostSafety.readOnlySafetySnapshot().stopSemantics.roomGlobalEmergencyLatched
+        }
+        check(hostLatched, "P3-P4 真实回环 TCP 将成员急停事件送达房主并经 consumeMultilinkEffects 完成房主本机锁存")
+    } catch {
+        check(false, "P3-P4 回环 TCP 端到端闭环异常：\(error)")
+    }
 }

@@ -52,7 +52,7 @@
 - 六类停机语义、停机键真值表、真实 `CoreBridge` + `DSClient` 回环 NI 应答器与 `AISimRobot` 人类 Space 最高停机权限（`matchRoomSafetyStopSemanticsAndCoreLoop`）；
 - P4 → P5 `RoomStateViewBuilder.buildFromV2` 只读投影与 JSON 契约（`matchRoomSafetyReadOnlyContract`）；
 - P1 MSRM v2 真实 50 字节急停线缆帧编码/解码、普通高序号消息不吞低序号急停、畸形帧/错房间 fail-closed、重连线缆补送、`SafetyReport` 单向只读隔离，以及 MSRM v2 线缆帧经 `CoreBridge` 驱动本机回环 NI UDP 实发失能急停帧（`matchRoomSafetyMSRMv2WireIntegration`）；
-- P2 `MatchRoomMultilinkAggregator` 正式对接：六节点真实三路汇聚与先本机后转发顺序、单路 `linkDown` 与全链路/心跳超时隔离、`hostAborted` 与失联语义隔离、`clearReady` / `roomTerminated` 保持锁存、`incidentReplayBatch` 重连补送与人工复位保留去重历史，以及真实 P2 汇聚器经 `CoreBridge` 驱动本机回环 NI UDP 实发失能急停帧（`matchRoomSafetyP2AggregatorBridge`）。
+- P2 `MatchRoomMultilinkAggregator` 与 P3 回环 TCP（`MatchRoomVersionedHostTransport` + `MatchRoomMultilinkHostAdapter` / `MatchRoomMultilinkMemberAdapter` + `MatchRoomMultilinkSafetyPort`）正式对接：六节点真实三路汇聚与先本机后转发顺序、单路 `linkDown` 与全链路/心跳超时隔离、`hostAborted` 与失联语义隔离、`clearReady` / `roomTerminated` 保持锁存、`incidentReplayBatch` 重连补送与人工复位保留去重历史、真实 P2 汇聚器经 `CoreBridge` 驱动本机回环 NI UDP 实发失能急停帧，以及真实 P3 回环 TCP 成员按 Space 触发房主经 `consumeMultilinkEffects` 锁存急停（`matchRoomSafetyP2AggregatorBridge`）。
 
 以下项尚未验证，不得将本轮仿真或回环急停结果表述为真实机器人已物理停止：
 
