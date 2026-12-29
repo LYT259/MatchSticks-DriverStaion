@@ -155,7 +155,11 @@ mod tests {
     /// `windows.rs` 的源码守卫。原先只跑在 Windows runner 上，现在三平台都跑。
     #[test]
     fn windows_source_enforces_strict_unicast_and_service_lifetime_contracts() {
-        let src = include_str!("../windows.rs");
+        // The Windows runner checks out with CRLF and include_str! reads the raw bytes, so the
+        // multi-line needles and the "\n    }\n" function-end markers below only match after
+        // normalising to LF (the first Windows run of this guard failed exactly there).
+        let src = include_str!("../windows.rs").replace("\r\n", "\n");
+        let src = src.as_str();
         // Split needles via concat! so the needle never matches its own literal.
         // 1-arg NotifyValueAsync notifies every subscriber; it must never be used.
         let broadcast_notify = concat!(".NotifyValue", "Async(");
