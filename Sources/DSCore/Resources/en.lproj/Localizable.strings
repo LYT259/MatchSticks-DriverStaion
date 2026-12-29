@@ -123,6 +123,20 @@
 "模拟器启动失败：%@（未改动手动 IP）" = "Simulator failed to start: %@ (manual IP unchanged)";
 "模拟器已启动，连接目标已切换为本机。" = "Simulator started; connection target switched to local.";
 "模拟器已启动（127.0.0.1），手动 IP 已切换" = "Simulator started (127.0.0.1); manual IP switched";
+"临时连接本机" = "Temporary Local";
+"已临时切换为本机 127.0.0.1，停止后恢复原连接设置。" = "Temporarily using local 127.0.0.1; stopping restores your previous settings.";
+"当前使用你配置的连接目标，停止模拟器不会修改设置。" = "Using your configured target; stopping the simulator keeps current settings.";
+"模拟器已启动，已临时切换到本机 127.0.0.1。" = "Simulator started; temporarily switched to local 127.0.0.1.";
+"模拟器已启动（临时目标 127.0.0.1，原连接设置已保留）" = "Simulator started (temporary target 127.0.0.1; saved connection settings preserved)";
+"模拟器已启动，继续使用当前本机设置。" = "Simulator started; keeping your current local settings.";
+"模拟器已启动（继续使用用户配置的 127.0.0.1）" = "Simulator started (keeping user-configured 127.0.0.1)";
+"模拟器已停止，已恢复原连接设置。" = "Simulator stopped; previous connection settings restored.";
+"模拟器已停止，已恢复原连接设置" = "Simulator stopped; previous connection settings restored";
+"模拟器已停止，保留当前连接设置" = "Simulator stopped; current connection settings kept";
+"模拟器已退出，已恢复原连接设置。" = "Simulator exited; previous connection settings restored.";
+"本机模拟器已退出（状态码 %d），已恢复原连接设置" = "Local simulator exited (code %d); previous connection settings restored";
+"模拟器已退出。" = "Simulator exited.";
+"本机模拟器已退出（状态码 %d），保留当前连接设置" = "Local simulator exited (code %d); current connection settings kept";
 
 /* ===== SettingsView（设置页：通用设置）===== */
 "通用" = "General";

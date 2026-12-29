@@ -1,17 +1,15 @@
 import SwiftUI
 import DSCore
 
-// Connection edits stay local until Apply; all transport and control decisions remain in DSModel.
-// The draft object is owned by RootView and survives navigation; untouched drafts follow the model.
+// Connection edits stay local until Apply; all transport, simulator ownership, and control decisions remain in DSModel.
+// The draft object is owned by RootView and survives navigation; untouched drafts follow the model's effective target.
 struct SetupView: View {
     @Bindable var model: DSModel
-    @Binding var simProcess: Process?
     @Bindable var draft: ConnectionDraft
     @State private var actionMessage = ""
 
-    init(model: DSModel, simProcess: Binding<Process?>, draft: ConnectionDraft) {
+    init(model: DSModel, draft: ConnectionDraft) {
         self.model = model
-        _simProcess = simProcess
         self.draft = draft
     }
 
@@ -30,18 +28,25 @@ struct SetupView: View {
         }
         .background(DSTheme.canvas)
         .onAppear {
-            // 未编辑的草稿跟随模型：AUTO_SIM / 启动模拟器会在别处改写连接目标
+            // 未编辑的草稿跟随生效目标：AUTO_SIM / 启动或停止模拟器会切换当前目标
             if !draft.userEdited { draft.load(from: model) }
         }
         .onChange(of: model.teamNumber) { _, _ in syncDraftIfClean() }
         .onChange(of: model.manualIP) { _, _ in syncDraftIfClean() }
         .onChange(of: model.manualRadioIP) { _, _ in syncDraftIfClean() }
         .onChange(of: model.protocolKind) { _, _ in syncDraftIfClean() }
+        .onChange(of: model.effectiveManualIP) { _, _ in syncDraftIfClean() }
+        .onChange(of: model.effectiveProtocolKind) { _, _ in syncDraftIfClean() }
     }
 
     private func syncDraftIfClean() {
         guard !draft.userEdited else { return }
         draft.load(from: model)
+    }
+
+    private var displayedFeedbackMessage: String {
+        if !actionMessage.isEmpty { return actionMessage }
+        return model.builtInSimulator.statusMessage
     }
 
     private var connectionPanel: some View {
@@ -55,7 +60,10 @@ struct SetupView: View {
                         .foregroundStyle(DSTheme.textSecondary)
                         .textSelection(.enabled)
                 }
-                Spacer()
+                if model.simulatorTargetOverrideActive {
+                    DSBadge(text: tr("临时连接本机"), color: DSTheme.accent, symbol: "desktopcomputer")
+                }
+                Spacer(minLength: 8)
                 Button(tr("重新扫描手柄")) { model.rescanJoysticks() }
                     .buttonStyle(DSActionStyle())
             }
@@ -101,6 +109,12 @@ struct SetupView: View {
                 } else if hasConnectionChanges {
                     Text(tr("尚未应用；修改会保留到应用或还原"))
                         .font(.callout).foregroundStyle(DSTheme.textSecondary)
+                } else if !displayedFeedbackMessage.isEmpty {
+                    Text(displayedFeedbackMessage)
+                        .font(.caption)
+                        .foregroundStyle(DSTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel(tr("操作结果：%@", displayedFeedbackMessage))
                 }
                 Spacer()
                 if hasConnectionChanges {
@@ -111,9 +125,12 @@ struct SetupView: View {
                     .buttonStyle(DSActionStyle(color: DSTheme.accent, prominent: true))
                     .disabled(!hasConnectionChanges || validationMessage != nil || connectionEditingLocked)
             }
-            if !actionMessage.isEmpty {
-                Text(actionMessage).font(.caption).foregroundStyle(DSTheme.textSecondary)
-                    .accessibilityLabel(tr("操作结果：%@", actionMessage))
+            if !displayedFeedbackMessage.isEmpty && (connectionEditingLocked || hasConnectionChanges) {
+                Text(displayedFeedbackMessage)
+                    .font(.caption)
+                    .foregroundStyle(DSTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(tr("操作结果：%@", displayedFeedbackMessage))
             }
         }
     }
@@ -126,18 +143,20 @@ struct SetupView: View {
                     .foregroundStyle(DSTheme.textSecondary)
                     .frame(width: 44)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(simProcess?.isRunning == true ? tr("本机模拟器正在运行") : tr("试用连接、控制和状态反馈"))
+                    Text(model.simulatorRunning ? tr("本机模拟器正在运行") : tr("试用连接、控制和状态反馈"))
                         .font(.callout.weight(.medium))
-                }
-                Spacer()
-                if simProcess?.isRunning == true {
-                    Button(tr("停止模拟器")) {
-                        simProcess?.terminate()
-                        simProcess = nil
-                        actionMessage = tr("模拟器已停止。")
+                    if let subtitle = simulatorPanelSubtitle {
+                        Text(subtitle)
+                            .font(.footnote)
+                            .foregroundStyle(DSTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .buttonStyle(DSActionStyle())
-                    .disabled(connectionEditingLocked)
+                }
+                Spacer(minLength: 12)
+                if model.simulatorRunning {
+                    Button(tr("停止模拟器")) { stopSim() }
+                        .buttonStyle(DSActionStyle())
+                        .disabled(connectionEditingLocked)
                 } else {
                     Button(tr("启动模拟器")) { launchSim() }
                         .buttonStyle(DSActionStyle())
@@ -145,6 +164,14 @@ struct SetupView: View {
                 }
             }
         }
+    }
+
+    private var simulatorPanelSubtitle: String? {
+        guard model.simulatorRunning else { return nil }
+        if model.simulatorTargetOverrideActive {
+            return tr("已临时切换为本机 127.0.0.1，停止后恢复原连接设置。")
+        }
+        return tr("当前使用你配置的连接目标，停止模拟器不会修改设置。")
     }
 
     private var connectionStatus: String {
@@ -171,45 +198,28 @@ struct SetupView: View {
     private func resetConnectionDraft() {
         draft.load(from: model)
         actionMessage = ""
+        model.builtInSimulator.clearStatusMessage()
     }
 
     private func applyConnectionSettings() {
         guard !connectionEditingLocked else { return }
         guard draft.apply(to: model) else { return }
-        if model.protocolKind != draft.protocolKind { model.protocolKind = draft.protocolKind }
         resetConnectionDraft()
         actionMessage = tr("已应用连接设置，正在寻找机器人。")
     }
 
-    /// MatchSticksDriverStaionSim is bundled beside MatchSticksDriverStaion. Keep the process in the parent so navigation does not lose it.
     private func launchSim() {
-        guard !connectionEditingLocked, simProcess?.isRunning != true else { return }
-        guard let dir = Bundle.main.executableURL?.deletingLastPathComponent() else {
-            actionMessage = tr("无法定位模拟器，请检查应用是否完整。")
-            model.log(tr("无法定位 MatchSticksDriverStaionSim（无可执行目录）"))
-            return
+        guard !connectionEditingLocked else { return }
+        actionMessage = ""
+        if case .started = model.startBuiltInSimulator() {
+            draft.load(from: model)
         }
-        let simURL = dir.appendingPathComponent("MatchSticksDriverStaionSim")
-        guard FileManager.default.fileExists(atPath: simURL.path) else {
-            actionMessage = tr("当前应用未包含模拟器。请使用包含 MatchSticksDriverStaionSim 的完整应用。")
-            model.log(tr("未找到 MatchSticksDriverStaionSim：%@", simURL.path))
-            return
-        }
-        let p = Process()
-        p.executableURL = simURL
-        p.arguments = ["--quiet"]
-        do {
-            try p.run()
-        } catch {
-            actionMessage = tr("模拟器启动失败，连接设置未更改。")
-            model.log(tr("模拟器启动失败：%@（未改动手动 IP）", error.localizedDescription))
-            return
-        }
-        simProcess = p
-        if model.protocolKind != .ni { model.protocolKind = .ni }
-        model.manualIP = "127.0.0.1"
-        resetConnectionDraft()
-        actionMessage = tr("模拟器已启动，连接目标已切换为本机。")
-        model.log(tr("模拟器已启动（127.0.0.1），手动 IP 已切换"))
+    }
+
+    private func stopSim() {
+        guard !connectionEditingLocked else { return }
+        actionMessage = ""
+        _ = model.stopBuiltInSimulator()
+        syncDraftIfClean()
     }
 }

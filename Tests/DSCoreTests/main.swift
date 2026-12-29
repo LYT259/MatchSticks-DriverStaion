@@ -584,6 +584,7 @@ runTest("matchRoomSafetyManualResetBoundary", matchRoomSafetyManualResetBoundary
 runTest("matchRoomSafetyStopSemanticsAndCoreLoop", matchRoomSafetyStopSemanticsAndCoreLoopTests)
 runTest("matchRoomSafetyReadOnlyContract", matchRoomSafetyReadOnlyContractTests)
 runTest("matchRoomSafetyMSRMv2WireIntegration", matchRoomSafetyMSRMv2WireIntegrationTests)
+runTest("matchRoomSafetyP2AggregatorBridge", matchRoomSafetyP2AggregatorBridgeTests)
 // MSRM v2 Stage P2：纯链路注册表、路由与流控（ADR-0031）
 runTest("matchRoomMultilinkPathRegistry", matchRoomMultilinkPathRegistryTests)
 runTest("matchRoomMultilinkRouter", matchRoomMultilinkRouterTests)
