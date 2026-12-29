@@ -99,6 +99,53 @@ public final class DSClient {
         }
     }
 
+    /// UDP 接收路径的诊断计数（#544）：把「零应答」拆成能分辨的几段——套接字根本没收到数据
+    /// （datagramsSeen 不涨）、收到但被来源校验拒绝、解码失败、收发调用报错、接收循环没推进
+    /// （drainTicks 不涨）。只增不减，归 loop queue 所有；对外经 udpReceiveDiagnostics 读每秒发布的
+    /// 快照，不排在控制环节拍后面。
+    public struct UDPReceiveDiagnostics: Equatable, Sendable {
+        /// drainUDPLocked 带着有效套接字跑过的 tick 数
+        public var drainTicks: UInt64 = 0
+        /// recvfrom 返回 n > 0 的数据报总数（来源校验之前，即内核真正投递给本套接字的数）
+        public var datagramsSeen: UInt64 = 0
+        /// 通过来源校验并解码成功的应答数（等于 rxCount）
+        public var accepted: UInt64 = 0
+        /// 被来源校验拒绝的数据报数
+        public var rejectedBySource: UInt64 = 0
+        /// 最近一次被来源校验拒绝的来源 IP；没有则为空串
+        public var lastRejectedSource: String = ""
+        /// 过了来源校验却解不出应答的数据报数
+        public var undecodable: UInt64 = 0
+        /// recvfrom 返回错误且不是 EAGAIN / EWOULDBLOCK 的次数
+        public var receiveErrors: UInt64 = 0
+        /// 最近一次接收错误码；没有则为 0
+        public var lastReceiveError: Int32 = 0
+        /// 控制包 sendto 失败次数与最近一次错误码
+        public var sendFailures: UInt64 = 0
+        public var lastSendError: Int32 = 0
+
+        public init() {}
+    }
+
+    /// 搜索态「套接字静默」诊断行的模式。
+    public enum UDPSilenceDiagnosticsMode: Equatable, Sendable {
+        case off
+        /// 静默满 first 秒出第一行，之后每 every 秒一行
+        case timed(first: Double, every: Double)
+    }
+
+    /// 环境变量 MATCHSTICKS_DRIVER_STAION_UDP_RX_DIAGNOSTICS 的取值（纯函数，可测）：
+    /// 未设 = 默认（10 秒首发、30 秒重复）；"0" = 关闭；正数 = 首发与重复都用它（秒）；其余按默认。
+    public static func udpSilenceDiagnosticsMode(_ raw: String?) -> UDPSilenceDiagnosticsMode {
+        guard let raw else { return .timed(first: udpSilenceDefaultFirstInterval, every: udpSilenceDefaultRepeatInterval) }
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        if trimmed == "0" { return .off }
+        if let seconds = Double(trimmed), seconds.isFinite, seconds > 0 {
+            return .timed(first: seconds, every: seconds)
+        }
+        return .timed(first: udpSilenceDefaultFirstInterval, every: udpSilenceDefaultRepeatInterval)
+    }
+
     public enum Event: Sendable {
         case commState(CommState)
         case response(NICodec.ResponsePacket)
@@ -157,6 +204,10 @@ public final class DSClient {
     public var packetTimingObserver: ((PacketTiming) -> Void)?
     /// UDP 直连绑定注入（测试用；start 前设置）
     public var udpBindProviderForTest: (Int32, String) -> DirectInterface.BindResult = DirectInterface.bind
+    /// 搜索态「套接字静默」诊断行的模式（start 前设置；start 后仅供 loop queue 读取）。
+    /// 默认取环境变量 MATCHSTICKS_DRIVER_STAION_UDP_RX_DIAGNOSTICS（见 udpSilenceDiagnosticsMode）。
+    public var udpSilenceDiagnostics: UDPSilenceDiagnosticsMode =
+        DSClient.udpSilenceDiagnosticsMode(DSEnvironment.currentString("UDP_RX_DIAGNOSTICS"))
     /// 首连日期 tag 的来源
     public var dateProvider: () -> Date = { Date() }
     public var timeZoneProvider: () -> String = { TimeZone.current.identifier }
@@ -234,6 +285,21 @@ public final class DSClient {
     private var malformedLogState: [String: (at: Double, suppressed: Int)] = [:]
     private static let malformedLogWindow = 10.0
     private static let malformedLogMaxSources = 32
+
+    /// UDP 接收路径诊断计数（loop queue 所有）；每秒发布一份到 udpDiagnosticsSnapshot 供主线程读
+    private var udpDiagnostics = UDPReceiveDiagnostics()
+    private let udpDiagnosticsLock = NSLock()
+    private var udpDiagnosticsSnapshot = UDPReceiveDiagnostics()
+    /// 搜索态「套接字静默」跟踪（loop queue 所有）：起点、下一行时刻、起点处的收发计数、是否已报过
+    private var udpSilentSince: Double?
+    private var udpSilenceNextLogAt: Double = 0
+    private var udpSilenceTxAtStart: UInt64 = 0
+    private var udpSilenceSeenAtStart: UInt64 = 0
+    private var udpSilenceAcceptedAtStart: UInt64 = 0
+    private var udpSilenceReported = false
+    private var lastDiagnosticsPublishAt: Double = 0
+    private static let udpSilenceDefaultFirstInterval = 10.0
+    private static let udpSilenceDefaultRepeatInterval = 30.0
 
     private let resolverQueue = DispatchQueue(label: "matchsticks.driverstaion.resolver", qos: .utility)
     private var resolvedMDNS: [String] = []
@@ -317,6 +383,7 @@ public final class DSClient {
             closeTCPLocked()
             closeUDPLocked()
             resetDateTagsLocked()
+            resetUDPSilenceTrackingLocked()
             commState = .idle
         }
     }
@@ -507,6 +574,48 @@ public final class DSClient {
         queue.sync { DirectInterface.boundInterfaceIndex(fd: udpSock) }
     }
 
+    /// 最近一次发布的 UDP 接收诊断计数（控制环每秒发布一次；短锁读，不经 loop queue）。
+    public var udpReceiveDiagnostics: UDPReceiveDiagnostics {
+        udpDiagnosticsLock.lock()
+        defer { udpDiagnosticsLock.unlock() }
+        return udpDiagnosticsSnapshot
+    }
+
+    /// 测试用：立刻读 loop queue 上的最新计数。
+    public var udpReceiveDiagnosticsNowForTest: UDPReceiveDiagnostics {
+        queue.sync { udpDiagnostics }
+    }
+
+    /// 同端口具体地址占用探测（#544 的待证机制之一）：macOS 上别的套接字带 SO_REUSEADDR 绑了
+    /// 「本机地址:应答口」时，内核把发往该地址的单播投给它而不是本类的通配套接字——通配持有者
+    /// 自己查不出来。这里用一次性套接字（带 SO_REUSEADDR）逐个去绑候选本机 IPv4 与应答口：
+    /// EADDRINUSE = 该地址已被别的套接字占用。返回被占用的地址列表。
+    ///
+    /// 只在静默诊断行发出时调用，探完即关；绑定存活的几微秒里发往该地址的数据报会落到探测套接字上，
+    /// 所以只在已经静默的搜索态调用（此时没有可丢的应答，机器人侧每 20ms 重发）。
+    /// 只在 macOS 上有意义：Windows 本类用独占绑定、Linux 本类的通配套接字不带 SO_REUSEADDR，
+    /// 别的套接字根本绑不上同一端口，两者恒返回空。
+    public static func udpSpecificAddressHolders(port: UInt16, loopback: Bool) -> [String] {
+        var holders: [String] = []
+        #if os(macOS)
+        for candidate in DirectInterface.ipv4Candidates() where candidate.isUp && candidate.isLoopback == loopback {
+            let ip = SocketCompat.ipv4AddressString(candidate.address)
+            let fd = SocketCompat.udpSocket()
+            guard fd >= 0 else { continue }
+            defer { SocketCompat.closeSocket(fd) }
+            _ = SocketCompat.setReuseAddress(fd)
+            guard var local = SocketCompat.address(ip, port: port) else { continue }
+            let rc = SocketCompat.bindSocket(fd, &local)
+            let code = SocketCompat.lastError
+            if rc != 0, code == SocketCompat.eaddrinuse { holders.append(ip) }
+        }
+        #else
+        _ = port
+        _ = loopback
+        #endif
+        return holders
+    }
+
     private func closeUDPLocked() {
         resetUDPBindCacheLocked()
         guard udpSock >= 0 else { return }
@@ -520,25 +629,40 @@ public final class DSClient {
 
     private func drainUDPLocked(now: Double) {
         guard udpSock >= 0 else { return }
+        udpDiagnostics.drainTicks += 1
         var count = 0
         while count < 12 {
             var src = SocketCompat.emptyAddress()
             var buffer = [UInt8](repeating: 0, count: 4096)
             let n = SocketCompat.receiveFrom(udpSock, &buffer, buffer.count, &src)
-            guard n > 0 else { break }
+            let receiveError = n < 0 ? SocketCompat.lastError : 0
+            guard n > 0 else {
+                // EAGAIN / EWOULDBLOCK 是「暂时没数据」；别的错误码按诊断计数留痕（#544）
+                if n < 0, !SocketCompat.wouldBlock(receiveError) {
+                    udpDiagnostics.receiveErrors += 1
+                    udpDiagnostics.lastReceiveError = receiveError
+                }
+                break
+            }
             count += 1
+            udpDiagnostics.datagramsSeen += 1
 
             let srcIP = SocketCompat.ipString(of: &src)
             let connectedHost: String? = { if case .connected(let h) = commState { return h }; return nil }()
             let allowedHosts = Self.sendRotation(staticCandidates: candidates, resolvedMDNS: resolvedMDNS)
             guard Self.shouldAcceptResponse(srcIP: srcIP, connectedHost: connectedHost,
-                                            manualIP: config.manualIP, allowedHosts: allowedHosts) else { continue }
+                                            manualIP: config.manualIP, allowedHosts: allowedHosts) else {
+                udpDiagnostics.rejectedBySource += 1
+                udpDiagnostics.lastRejectedSource = srcIP
+                continue
+            }
             let decoded: NICodec.ResponsePacket?
             switch config.protocolKind {
             case .ni:
                 decoded = NICodec.decodeResponse(Data(buffer[0 ..< n]))
             case .mrc:
                 if let errorCode = MRCPackets.decodeErrorPacket(Data(buffer[0..<n])) {
+                    udpDiagnostics.undecodable += 1
                     emit(.log(tr("MRC 错误包：code %d（版本不匹配？）", Int(errorCode))))
                     continue
                 }
@@ -574,6 +698,7 @@ public final class DSClient {
                 }
             }
             guard let packet = decoded else {
+                udpDiagnostics.undecodable += 1
                 // 坏包留痕但按源限流（root cause ⑤）：真实「零应答」台架排查要能区分
                 // 「链路静默」与「协议版本漂移」；证据含来源 IP、字节数与前缀 hex。
                 // 坏包不建链、不进录制流（.dsrec 方向/schema 不变）。
@@ -593,6 +718,7 @@ public final class DSClient {
             }
 
             rxCount += 1
+            udpDiagnostics.accepted += 1
             let previousHost: String? = { if case .connected(let h) = commState { return h }; return nil }()
             if previousHost != srcIP {
                 resetDateTagsLocked()
@@ -629,6 +755,86 @@ public final class DSClient {
         var control = raw
         if !connected || control.estop { control.enabled = false }
         return control
+    }
+
+    // MARK: UDP 接收诊断（#544）
+
+    private func resetUDPSilenceTrackingLocked() {
+        udpSilentSince = nil
+        udpSilenceNextLogAt = 0
+        udpSilenceReported = false
+    }
+
+    private func publishUDPDiagnosticsLocked() {
+        udpDiagnosticsLock.lock()
+        udpDiagnosticsSnapshot = udpDiagnostics
+        udpDiagnosticsLock.unlock()
+    }
+
+    /// 搜索态「发着控制包却一直没有可用应答」的限流留痕：让下次现场能分清「内核没往本套接字投递」
+    ///（期间收到 0 个数据报）与「投递了但被来源校验拒绝 / 解不出 / 收发报错 / 接收循环没推进」。
+    /// 只读计数、只写日志，不改动任何收发行为；恢复收到可用应答时补一行，把静默窗口两端钉在日志里。
+    private func trackUDPSilenceLocked(now: Double) {
+        let mode = udpSilenceDiagnostics
+        if udpSilentSince != nil, udpDiagnostics.accepted != udpSilenceAcceptedAtStart {
+            if udpSilenceReported {
+                emit(.log(tr("UDP 接收恢复：静默 %.0f 秒后套接字重新收到可用应答", now - (udpSilentSince ?? now))))
+            }
+            resetUDPSilenceTrackingLocked()
+        }
+        guard mode != .off else { return }
+        // 静默的前提：在搜、套接字在、有候选、确实在发包（没在发是别的问题，已有各自的日志）
+        guard !isConnectedLocked, udpSock >= 0, !candidates.isEmpty, txCount > 0 else {
+            resetUDPSilenceTrackingLocked()
+            return
+        }
+        if udpSilentSince == nil {
+            udpSilentSince = now
+            udpSilenceAcceptedAtStart = udpDiagnostics.accepted
+            udpSilenceSeenAtStart = udpDiagnostics.datagramsSeen
+            udpSilenceTxAtStart = txCount
+            if case .timed(let first, _) = mode { udpSilenceNextLogAt = now + first }
+        }
+        guard now >= udpSilenceNextLogAt else { return }
+        if case .timed(_, let every) = mode { udpSilenceNextLogAt = now + every }
+        udpSilenceReported = true
+        emit(.log(udpSilenceDiagnosticLineLocked(now: now)))
+    }
+
+    private func udpSilenceDiagnosticLineLocked(now: Double) -> String {
+        let d = udpDiagnostics
+        let since = udpSilentSince ?? now
+        var line = tr("UDP 接收诊断：搜索中已连续 %.0f 秒没有收到可用应答（目标 %@，期间已发 %llu 个控制包、套接字收到 %llu 个数据报）",
+                      now - since, currentTarget ?? "", txCount - udpSilenceTxAtStart, d.datagramsSeen - udpSilenceSeenAtStart)
+        line += tr("；累计来源校验拒绝 %llu、解码失败 %llu、接收错误 %llu（最近 errno %d）、发送失败 %llu（最近 errno %d）、接收循环 %llu 拍",
+                   d.rejectedBySource, d.undecodable, d.receiveErrors, Int(d.lastReceiveError),
+                   d.sendFailures, Int(d.lastSendError), d.drainTicks)
+        if !d.lastRejectedSource.isEmpty { line += tr("，最近被拒来源 %@", d.lastRejectedSource) }
+        line += tr("；本地 %@，出口接口索引 %@", udpLocalDescriptionLocked(), udpBoundInterfaceDescriptionLocked())
+        // 同端口具体地址占用只在 macOS 上可能发生（见 udpSpecificAddressHolders）；探测取套接字实际端口
+        let target = currentTarget ?? ""
+        var actualPort: UInt16 = config.responsePort
+        if udpSock >= 0, let local = SocketCompat.localAddress(udpSock) { actualPort = SocketCompat.port(of: local) }
+        let holders = Self.udpSpecificAddressHolders(port: actualPort, loopback: DirectInterface.isLoopbackTarget(target))
+        if holders.isEmpty {
+            line += tr("；同端口具体地址占用：无")
+        } else {
+            line += tr("；同端口具体地址占用：%@（会截走发往该地址的应答）", holders.joined(separator: ", "))
+        }
+        return line
+    }
+
+    private func udpLocalDescriptionLocked() -> String {
+        guard udpSock >= 0, var local = SocketCompat.localAddress(udpSock) else {
+            return tr("无套接字（绑定失败或未打开）")
+        }
+        return "\(SocketCompat.ipString(of: &local)):\(SocketCompat.port(of: local))"
+    }
+
+    private func udpBoundInterfaceDescriptionLocked() -> String {
+        guard let index = DirectInterface.boundInterfaceIndex(fd: udpSock) else { return tr("未绑定") }
+        if case .bound(let name, _)? = udpBindResult { return "\(index)(\(name))" }
+        return "\(index)"
     }
 
     private struct SendTimingSample {
@@ -791,8 +997,14 @@ public final class DSClient {
 
         let beforeSend = measureTiming ? monotonicNow() : 0
         let sent = SocketCompat.sendDatagram(udpSock, packet, &addr)
+        let sendError = sent < 0 ? SocketCompat.lastError : 0
         let afterSend = measureTiming ? monotonicNow() : 0
-        guard sent >= 0 else { return (false, beforeSend, afterSend) }
+        guard sent >= 0 else {
+            // 发送失败只进诊断计数（#544）：控制环不因此停摆，下一拍照常重试
+            udpDiagnostics.sendFailures += 1
+            udpDiagnostics.lastSendError = sendError
+            return (false, beforeSend, afterSend)
+        }
         txSeq &+= 1; txCount += 1
         if control.enabled, snapshot.desktopVirtual, !snapshot.desktopInputIDs.isEmpty,
            let actual = NICodec.decodeControl(packet) {
@@ -1057,6 +1269,7 @@ public final class DSClient {
         let effective = sendControlPacketLocked(now: now, measureTiming: measureTiming)
         ensureTCPLocked(now: now, snapshot: effective.snapshot)
         tickHook?(effective.snapshot, effective.control)
+        trackUDPSilenceLocked(now: now)
         if let tickObserver {
             tickObserver(TickTrace(sent: txCount != txBefore, responses: responses,
                                    connected: isConnectedLocked, target: currentTarget ?? "", at: now))
@@ -1098,6 +1311,11 @@ public final class DSClient {
             }
             txCountAtStats = txCount
             rxCountAtStats = rxCount
+        }
+        // 接收路径诊断计数每秒发布一次（不论是否连接），主线程读快照不排在本队列后面
+        if now - lastDiagnosticsPublishAt >= 1.0 {
+            lastDiagnosticsPublishAt = now
+            publishUDPDiagnosticsLocked()
         }
     }
 }

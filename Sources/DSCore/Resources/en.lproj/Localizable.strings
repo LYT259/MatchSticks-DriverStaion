@@ -654,6 +654,15 @@
 "UDP 机器人直连：%@ → 网卡 %@（索引 %d）" = "UDP robot direct route: %1$@ → interface %2$@ (index %3$d)";
 "UDP 未匹配机器人网卡：%@，暂按系统路由发送" = "No robot interface matched for UDP target %@; using the system route";
 "UDP 机器人网卡绑定失败：%@（errno %d）" = "Robot interface binding failed for UDP target %1$@ (errno %2$d)";
+"UDP 接收诊断：搜索中已连续 %.0f 秒没有收到可用应答（目标 %@，期间已发 %llu 个控制包、套接字收到 %llu 个数据报）" = "UDP receive diagnostics: no usable reply for %1$.0f s while searching (target %2$@, %3$llu control packets sent and %4$llu datagrams reached the socket in that time)";
+"；累计来源校验拒绝 %llu、解码失败 %llu、接收错误 %llu（最近 errno %d）、发送失败 %llu（最近 errno %d）、接收循环 %llu 拍" = "; in total %1$llu rejected by source check, %2$llu undecodable, %3$llu receive errors (last errno %4$d), %5$llu send failures (last errno %6$d), receive loop ran %7$llu ticks";
+"，最近被拒来源 %@" = ", last rejected source %1$@";
+"；本地 %@，出口接口索引 %@" = "; local %1$@, outbound interface index %2$@";
+"无套接字（绑定失败或未打开）" = "no socket (bind failed or not opened)";
+"未绑定" = "unbound";
+"；同端口具体地址占用：无" = "; no other socket holds a specific local address on this port";
+"；同端口具体地址占用：%@（会截走发往该地址的应答）" = "; another socket holds %1$@ on this port (it receives the replies addressed to it)";
+"UDP 接收恢复：静默 %.0f 秒后套接字重新收到可用应答" = "UDP receive recovered: usable replies reach the socket again after %1$.0f s of silence";
 "NT4 机器人网卡绑定失败（errno %d），已关闭该连接" = "Robot interface binding failed for NT4 (errno %d); connection closed";
 "NT4 连接数已达上限 %d，拒绝新连接" = "NT4 connection limit (%d) reached; new connection refused";
 "NT4 客户端出站队列已满（上限 %d 帧 / %d 字节），已断开该慢客户端" = "NT4 client send queue is full (limit %d frames / %d bytes); slow client disconnected";
