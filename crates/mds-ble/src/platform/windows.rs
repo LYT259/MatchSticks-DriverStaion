@@ -5,20 +5,32 @@
 //!   and `Radio::State`, and tracks `Radio::StateChanged` for runtime power transitions.
 //! - Central mode: `BluetoothLEAdvertisementWatcher` (128-bit Service UUID) + `BluetoothLEDevice`
 //!   + `GattSession::MaxPduSize` + `WriteValueWithResultAndOptionAsync` (`WriteWithResponse`) +
-//!   `ValueChanged`. GATT discovery runs on worker threads so WinRT `Received` callbacks stay non-blocking,
-//!   and writes run on a serial write worker reporting `Backpressured` / `ReadyToWrite`.
+//!   `ValueChanged`. Reading `RoomMeta` at discovery and the whole link setup (device, GATT
+//!   resolve, CCCD subscribe) run on the bounded link pool, so neither WinRT callbacks nor the
+//!   caller's thread ever wait on WinRT (#551).
 //! - Peripheral mode: `GattServiceProvider` + `GattLocalCharacteristic` + strict 2-argument unicast
 //!   `NotifyValueForSubscribedClientAsync(buf, client)`. `stop_advertising` only stops advertisement
 //!   and never tears down the live GATT service or subscribed clients.
+//!
+//! This file is only the WinRT adapter. Everything that decides *when* a fragment is sent, which peer a
+//! completion belongs to, what a late callback means, or which peers are known / opening / open lives
+//! in `super::win_core`, where it runs on every platform under offline tests. Here a platform write
+//! or link-setup step is started and awaited on a worker thread (`Transport::notify` /
+//! `Transport::write` / `Transport::open_link`); the caller's thread never waits on WinRT
+//! (#549 / #550 / #551).
 
+use super::win_core::backend::{BackendCore, Role, SubscribedClientInfo, Transport};
+use super::win_core::links::{OpenFailure, OpenedLink};
+use super::win_core::send::{SendFailure, SendOutcome};
+use super::win_core::{adapter_state_for_radio, BtErrorKind, RadioKind, ServiceId, Timings};
 use crate::{
     clamp_att_mtu_to_payload, clamp_payload_limit, BleAdapterState, BleGattRole, BlePlatformBackend,
     BlePlatformEvent, BleProbeReport, BleRole, BleTopology, BleWriteResult, CHAR_ROOM_META_UUID,
 };
-use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::future::Future;
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 use windows::core::{GUID, IInspectable, Ref};
@@ -45,32 +57,20 @@ use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const GATT_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+/// 下面几个是 Central 建链 / 发现里每一步各自的上限；整次建链另有总期限
+///（`win_core::OPEN_LINK_TIMEOUT`），每一步实际等的是两者中较小的那个。
 const CENTRAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CENTRAL_GATT_TIMEOUT: Duration = Duration::from_secs(8);
 const CHAR_DISCOVER_TIMEOUT: Duration = Duration::from_secs(6);
 const GATT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const CCCD_TIMEOUT: Duration = Duration::from_secs(5);
-const CENTRAL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const PERIPH_NOTIFY_TIMEOUT: Duration = Duration::from_secs(3);
 const UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
-const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
+/// `win_core` 解析 UUID，这里只把结果换成 WinRT 的 `GUID`。
 fn parse_guid(uuid_str: &str) -> Result<GUID, String> {
-    let trimmed = uuid_str.trim();
-    let body = trimmed
-        .strip_prefix('{')
-        .and_then(|rest| rest.strip_suffix('}'))
-        .unwrap_or(trimmed);
-    if body.len() == 36 && body.bytes().all(|b| b.is_ascii()) {
-        return GUID::try_from(body).map_err(|e| format!("invalid UUID '{uuid_str}': {e}"));
-    }
-    let hex: String = body.chars().filter(|c| *c != '-').collect();
-    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("invalid UUID '{uuid_str}'"));
-    }
-    u128::from_str_radix(&hex, 16)
+    super::win_core::parse_uuid(uuid_str)
         .map(GUID::from_u128)
-        .map_err(|e| format!("invalid UUID '{uuid_str}': {e}"))
+        .ok_or_else(|| format!("invalid UUID '{uuid_str}'"))
 }
 
 fn buffer_from_slice(bytes: &[u8]) -> Result<IBuffer, String> {
@@ -101,9 +101,27 @@ impl Wake for ThreadWaker {
     }
 }
 
+/// 等待 WinRT 异步操作的结果：要么拿到了值，要么超时（已取消），要么操作自己报错。
+#[derive(Debug)]
+enum WaitError {
+    /// 超过截止时间，操作已被取消：它有没有生效不可知。
+    TimedOut,
+    /// 操作以错误结束，或启动参数被拒。保留原始错误：适配器级别的失败要按 HRESULT 分类。
+    Failed(windows::core::Error),
+}
+
+impl fmt::Display for WaitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TimedOut => f.write_str("WinRT async operation timed out and was cancelled"),
+            Self::Failed(e) => f.write_str(&e.to_string()),
+        }
+    }
+}
+
 /// Blocks with a bounded timeout on any `IntoFuture` WinRT async operation without holding any lock.
 /// On timeout, `cancel` runs (typically `IAsyncOperation::Cancel`) so a hung GATT op cannot wedge a thread forever.
-fn wait_future<T, F, C>(future: F, timeout: Duration, cancel: C) -> Result<T, String>
+fn wait_future<T, F, C>(future: F, timeout: Duration, cancel: C) -> Result<T, WaitError>
 where
     F: std::future::IntoFuture<Output = windows::core::Result<T>>,
     C: Fn(),
@@ -114,15 +132,12 @@ where
     let deadline = Instant::now() + timeout;
     loop {
         if let Poll::Ready(res) = fut.as_mut().poll(&mut cx) {
-            return res.map_err(|e| e.to_string());
+            return res.map_err(WaitError::Failed);
         }
         let now = Instant::now();
         if now >= deadline {
             cancel();
-            return Err(format!(
-                "WinRT async operation timed out after {} ms",
-                timeout.as_millis()
-            ));
+            return Err(WaitError::TimedOut);
         }
         let remaining = deadline.saturating_duration_since(now);
         std::thread::park_timeout(remaining.min(Duration::from_millis(100)));
@@ -138,6 +153,48 @@ macro_rules! wait_op {
     }};
 }
 
+/// 等建链 / 发现里的某一步：超时与错误都带上步骤名，上层日志能看出卡在哪一步。
+macro_rules! wait_step {
+    ($op:expr, $budget:expr, $step:expr) => {{
+        let op_ref = &$op;
+        wait_future(op_ref.clone(), $budget, || {
+            let _ = op_ref.Cancel();
+        })
+        .map_err(|e| match e {
+            WaitError::TimedOut => OpenFailure::TimedOut($step),
+            WaitError::Failed(e) => OpenFailure::Failed {
+                step: $step,
+                detail: e.to_string(),
+            },
+        })
+    }};
+}
+
+fn open_failed(step: &'static str, detail: &str) -> OpenFailure {
+    OpenFailure::Failed {
+        step,
+        detail: detail.to_owned(),
+    }
+}
+
+/// 每个平台步骤之前：先核对这次建链还算不算数（取消 / 停扫换代 / 射频关闭 / 停机），
+/// 再算这一步还能等多久。总期限已经到了就不再开始新的步骤。
+fn step_budget(
+    deadline: Instant,
+    cap: Duration,
+    step: &'static str,
+    still_wanted: &dyn Fn() -> bool,
+) -> Result<Duration, OpenFailure> {
+    if !still_wanted() {
+        return Err(OpenFailure::Cancelled);
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(OpenFailure::TimedOut(step));
+    }
+    Ok(remaining.min(cap))
+}
+
 struct DeferralGuard(Option<Deferral>);
 
 impl Drop for DeferralGuard {
@@ -148,11 +205,40 @@ impl Drop for DeferralGuard {
     }
 }
 
-fn map_radio_state(st: RadioState) -> BleAdapterState {
+/// WinRT `RadioState` → 中性表示；映射成适配器状态的事交给 `win_core`（三平台可测）。
+fn radio_kind(st: RadioState) -> RadioKind {
     match st {
-        RadioState::On => BleAdapterState::PoweredOn,
-        // Off / Disabled / Unknown are all fail-closed as PoweredOff (same policy as CoreBluetooth bridge).
-        _ => BleAdapterState::PoweredOff,
+        RadioState::On => RadioKind::On,
+        RadioState::Off => RadioKind::Off,
+        RadioState::Disabled => RadioKind::Disabled,
+        _ => RadioKind::Unknown,
+    }
+}
+
+/// WinRT `BluetoothError` → 中性表示。
+fn bt_error_kind(err: Option<BluetoothError>) -> BtErrorKind {
+    match err {
+        Some(BluetoothError::Success) => BtErrorKind::Success,
+        Some(BluetoothError::RadioNotAvailable) => BtErrorKind::RadioNotAvailable,
+        Some(BluetoothError::ResourceInUse) => BtErrorKind::ResourceInUse,
+        Some(BluetoothError::DeviceNotConnected) => BtErrorKind::DeviceNotConnected,
+        Some(BluetoothError::OtherError) => BtErrorKind::OtherError,
+        Some(BluetoothError::DisabledByPolicy) => BtErrorKind::DisabledByPolicy,
+        Some(BluetoothError::NotSupported) => BtErrorKind::NotSupported,
+        Some(BluetoothError::DisabledByUser) => BtErrorKind::DisabledByUser,
+        Some(BluetoothError::ConsentRequired) => BtErrorKind::ConsentRequired,
+        Some(BluetoothError::TransportNotSupported) => BtErrorKind::TransportNotSupported,
+        Some(_) => BtErrorKind::Unknown,
+        None => BtErrorKind::Unknown,
+    }
+}
+
+/// HRESULT `E_ACCESSDENIED`：系统拒绝了这次访问（没有权限）。其余错误码不猜，只当未知。
+fn hresult_kind(err: &windows::core::Error) -> BtErrorKind {
+    if err.code() == windows::core::HRESULT::from_win32(5) {
+        BtErrorKind::AccessDenied
+    } else {
+        BtErrorKind::Unknown
     }
 }
 
@@ -162,13 +248,42 @@ struct AdapterRadioInfo {
     periph_ok: bool,
     radio: Option<Radio>,
     state: BleAdapterState,
+    /// 射频状态是明确读到的（而不是读不出来之后的 fail-closed 猜测）。
+    state_known: bool,
 }
 
-fn fetch_adapter_radio() -> Result<AdapterRadioInfo, String> {
+/// 启动 / 重探时没拿到可用的适配器。`state` 是 fail-closed 之后该报的状态；
+/// `recoverable` 为真表示之后该在后台重探（蓝牙服务一时没起来、句柄一时拿不到）。
+struct RadioProbeFailure {
+    state: BleAdapterState,
+    recoverable: bool,
+    detail: String,
+}
+
+fn probe_failed(err: &windows::core::Error, what: &str) -> RadioProbeFailure {
+    let kind = hresult_kind(err);
+    let state = kind.adapter_state().unwrap_or(BleAdapterState::PoweredOff);
+    RadioProbeFailure {
+        state,
+        recoverable: state == BleAdapterState::PoweredOff,
+        detail: format!("{what}: {err}"),
+    }
+}
+
+/// 探测默认适配器。射频状态读不出来时绝不乐观地当作 PoweredOn：没拿到 `Radio` 句柄或
+/// `State()` 失败一律按 fail-closed 报 PoweredOff（适配器不支持低能耗蓝牙才是 Unsupported），
+/// 并告诉调用方之后要不要在后台重探。
+fn fetch_adapter_radio() -> Result<AdapterRadioInfo, RadioProbeFailure> {
     let default_op = BluetoothAdapter::GetDefaultAsync()
-        .map_err(|e| format!("BluetoothAdapter::GetDefaultAsync start failed: {e}"))?;
-    let adapter = wait_op!(default_op, PROBE_TIMEOUT)
-        .map_err(|e| format!("BluetoothAdapter::GetDefaultAsync wait failed: {e}"))?;
+        .map_err(|e| probe_failed(&e, "BluetoothAdapter::GetDefaultAsync start failed"))?;
+    let adapter = wait_op!(default_op, PROBE_TIMEOUT).map_err(|e| match e {
+        WaitError::TimedOut => RadioProbeFailure {
+            state: BleAdapterState::PoweredOff,
+            recoverable: true,
+            detail: "BluetoothAdapter::GetDefaultAsync timed out".to_owned(),
+        },
+        WaitError::Failed(e) => probe_failed(&e, "BluetoothAdapter::GetDefaultAsync wait failed"),
+    })?;
     let le_ok = adapter.IsLowEnergySupported().unwrap_or(false);
     let periph_ok = adapter.IsPeripheralRoleSupported().unwrap_or(false);
     let addr = adapter.BluetoothAddress().unwrap_or(0);
@@ -176,17 +291,14 @@ fn fetch_adapter_radio() -> Result<AdapterRadioInfo, String> {
         .GetRadioAsync()
         .ok()
         .and_then(|op| wait_op!(op, PROBE_TIMEOUT).ok());
-    let state = match radio.as_ref().and_then(|r| r.State().ok()) {
-        Some(st) => map_radio_state(st),
-        None if le_ok => BleAdapterState::PoweredOn,
-        None => BleAdapterState::Unsupported,
-    };
+    let radio_state = radio.as_ref().and_then(|r| r.State().ok()).map(radio_kind);
     Ok(AdapterRadioInfo {
         addr,
         le_ok,
         periph_ok,
+        state_known: !le_ok || radio_state.is_some(),
+        state: adapter_state_for_radio(radio_state, le_ok),
         radio,
-        state: if le_ok { state } else { BleAdapterState::Unsupported },
     })
 }
 
@@ -226,10 +338,10 @@ pub fn probe() -> BleProbeReport {
                 detail: format!("IsLowEnergySupported={le_ok} IsPeripheralRoleSupported={periph_ok}"),
             }
         }
-        Err(err) => BleProbeReport {
+        Err(failure) => BleProbeReport {
             platform: "windows".to_owned(),
             backend: "WinRT Windows.Devices.Bluetooth (windows 0.62)".to_owned(),
-            adapter_state: BleAdapterState::Unsupported,
+            adapter_state: failure.state,
             adapter_name: None,
             adapter_address: None,
             supports_central: false,
@@ -242,151 +354,147 @@ pub fn probe() -> BleProbeReport {
             bluez_version: None,
             dbus_policy_note: None,
             gpl_libraries_linked: vec![],
-            detail: err,
+            detail: failure.detail,
         },
     }
 }
 
-/// Pure per-device identity and subscription bookkeeping for Peripheral role.
-/// Unidentifiable clients (empty key) are rejected fail-closed so two unknown clients can never
-/// collapse into a shared `peer_id` and receive each other's unicast notifications.
-#[derive(Default)]
-struct ClientRoster {
-    key_to_id: HashMap<String, u64>,
-    id_to_key: HashMap<u64, String>,
-    subscribed_ids: HashSet<u64>,
-    closed_keys: HashSet<String>,
-}
-
-impl ClientRoster {
-    fn id_for_key(&mut self, key: &str, next_id: &mut u64) -> Option<u64> {
-        if key.is_empty() {
-            return None;
-        }
-        if let Some(id) = self.key_to_id.get(key) {
-            return Some(*id);
-        }
-        let id = (*next_id).max(10);
-        *next_id = id.saturating_add(1);
-        self.key_to_id.insert(key.to_owned(), id);
-        self.id_to_key.insert(id, key.to_owned());
-        Some(id)
-    }
-
-    /// Returns `(newly_connected_ids, disconnected_ids)` sorted deterministically.
-    fn reconcile_subscriptions(
-        &mut self,
-        present_keys: &[String],
-        next_id: &mut u64,
-    ) -> (Vec<u64>, Vec<u64>) {
-        let present_set: HashSet<&str> = present_keys.iter().map(|s| s.as_str()).collect();
-        let mut sorted_keys: Vec<&str> = present_set.iter().copied().collect();
-        sorted_keys.sort_unstable();
-        let mut current_ids: HashSet<u64> = HashSet::new();
-        for key in sorted_keys {
-            if let Some(pid) = self.id_for_key(key, next_id) {
-                if !self.closed_keys.contains(key) {
-                    current_ids.insert(pid);
-                }
-            }
-        }
-
-        let mut removed: Vec<u64> = self.subscribed_ids.difference(&current_ids).copied().collect();
-        removed.sort_unstable();
-        for pid in &removed {
-            self.subscribed_ids.remove(pid);
-        }
-        // Once a locally closed client really unsubscribes/disconnects, clear its closed latch
-        // so a later genuine re-subscription can establish a fresh connection.
-        self.closed_keys.retain(|k| present_set.contains(k.as_str()));
-
-        let mut added: Vec<u64> = current_ids.difference(&self.subscribed_ids).copied().collect();
-        added.sort_unstable();
-        for pid in &added {
-            self.subscribed_ids.insert(*pid);
-        }
-        (added, removed)
-    }
-
-    fn close_local(&mut self, peer_id: u64) -> bool {
-        let was_active = self.subscribed_ids.remove(&peer_id);
-        if let Some(key) = self.id_to_key.get(&peer_id) {
-            self.closed_keys.insert(key.clone());
-        }
-        was_active
-    }
-
-    fn allows_inbound_from(&mut self, key: &str, next_id: &mut u64) -> Option<u64> {
-        if key.is_empty() || self.closed_keys.contains(key) {
-            return None;
-        }
-        self.id_for_key(key, next_id)
-    }
-}
-
-struct SubscribedPeer {
+/// Peripheral 单播通知的发送目标：通知特征 + 精确的那个订阅客户端。核心不解读，只原样交给
+/// [`WinRtTransport::notify`]；永远走 2 参数的 `NotifyValueForSubscribedClientAsync`，
+/// 绝不用 1 参数的广播 API。
+#[derive(Clone)]
+struct WinNotifyTarget {
+    char: GattLocalCharacteristic,
     client: GattSubscribedClient,
-    mtu: i32,
 }
 
-struct WinCentralPeer {
+#[derive(Clone, Copy)]
+struct CharUuids {
+    service: GUID,
+    meta: GUID,
+    write: GUID,
+    notify: GUID,
+}
+
+/// Central：怎么找到对端。地址来自广播，UUID 来自当前的扫描目标；核心原样保管、原样送回。
+#[derive(Clone)]
+struct WinTarget {
     addr: u64,
-    link_gen: u64,
+    addr_type: BluetoothAddressType,
+    uuids: CharUuids,
+}
+
+/// 一条已打开的 Central 链路在适配层的全部句柄。核心摘链时把它交还给
+/// [`WinRtTransport::release_link`]，适配层由此注销回调、放开 `MaintainConnection`、关会话与设备。
+#[derive(Clone)]
+struct WinLinkHandles {
     device: BluetoothLEDevice,
     session: Option<GattSession>,
-    write_char: GattCharacteristic,
     notify_char: GattCharacteristic,
-    mtu_payload: i32,
+    notify_token: i64,
+    conn_token: i64,
+}
+
+/// 建链途中的半成品：任何一步失败，析构时把已经拿到的东西全部放回去；
+/// 成功的路径先 [`PartialLink::hand_off`] 把句柄取走。
+struct PartialLink {
+    device: BluetoothLEDevice,
+    session: Option<GattSession>,
+    notify_char: Option<GattCharacteristic>,
     notify_token: Option<i64>,
     conn_token: Option<i64>,
-    in_flight_write: bool,
-    link_open: bool,
+    handed_off: bool,
 }
 
-struct WinState {
-    adapter_state: BleAdapterState,
-    shut_down: bool,
-    next_peer_id: u64,
-    next_link_gen: u64,
-    radio: Option<Radio>,
-    radio_state_token: Option<i64>,
-    // Peripheral GATT server (kept alive across stop_advertising until shutdown).
-    service_guid: Option<GUID>,
-    provider: Option<GattServiceProvider>,
-    meta_char: Option<GattLocalCharacteristic>,
-    inbound_char: Option<GattLocalCharacteristic>,
-    notify_local: Option<GattLocalCharacteristic>,
-    write_token: Option<i64>,
-    sub_token: Option<i64>,
-    roster: ClientRoster,
-    subscribed_clients: HashMap<u64, SubscribedPeer>,
-    // Central client state.
-    watcher: Option<BluetoothLEAdvertisementWatcher>,
-    watcher_received_token: Option<i64>,
-    watcher_stopped_token: Option<i64>,
-    scanning_uuid: Option<GUID>,
-    target_service_guid: Option<GUID>,
-    central_peers: HashMap<u64, WinCentralPeer>,
-    addr_to_peer: HashMap<u64, u64>,
-    peer_to_addr: HashMap<u64, u64>,
-    addr_types: HashMap<u64, BluetoothAddressType>,
-    in_flight_discoveries: HashSet<u64>,
-    discovered_meta_addrs: HashSet<u64>,
-    last_discovery_attempt: HashMap<u64, Instant>,
-}
-
-fn lock_win_state(m: &Mutex<WinState>) -> MutexGuard<'_, WinState> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn session_device_key(session: &GattSession) -> Option<String> {
-    let dev_id = session.DeviceId().ok()?;
-    let key = dev_id.Id().ok()?.to_string();
-    if key.is_empty() {
-        None
-    } else {
-        Some(key)
+impl PartialLink {
+    fn new(device: BluetoothLEDevice) -> Self {
+        Self {
+            device,
+            session: None,
+            notify_char: None,
+            notify_token: None,
+            conn_token: None,
+            handed_off: false,
+        }
     }
+
+    fn hand_off(mut self, notify_char: GattCharacteristic) -> WinLinkHandles {
+        let notify_token = self
+            .notify_token
+            .take()
+            .expect("ValueChanged is registered before handles are handed off");
+        let conn_token = self
+            .conn_token
+            .take()
+            .expect("ConnectionStatusChanged is registered before handles are handed off");
+        self.handed_off = true;
+        WinLinkHandles {
+            device: self.device.clone(),
+            session: self.session.take(),
+            notify_char,
+            notify_token,
+            conn_token,
+        }
+    }
+}
+
+impl Drop for PartialLink {
+    fn drop(&mut self) {
+        if self.handed_off {
+            return;
+        }
+        release_tokens_session_and_device(
+            self.notify_char.as_ref(),
+            self.notify_token,
+            &self.device,
+            self.conn_token,
+            self.session.take(),
+        );
+    }
+}
+
+/// 注销回调、放开 `MaintainConnection`、关会话与设备。两个 `Option<i64>` 里没有登记过的就是 `None`。
+fn release_tokens_session_and_device(
+    notify_char: Option<&GattCharacteristic>,
+    notify_token: Option<i64>,
+    device: &BluetoothLEDevice,
+    conn_token: Option<i64>,
+    session: Option<GattSession>,
+) {
+    if let (Some(ch), Some(t)) = (notify_char, notify_token) {
+        let _ = ch.RemoveValueChanged(t);
+    }
+    if let Some(t) = conn_token {
+        let _ = device.RemoveConnectionStatusChanged(t);
+    }
+    if let Some(s) = session {
+        let _ = s.SetMaintainConnection(false);
+        let _ = s.Close();
+    }
+    let _ = device.Close();
+}
+
+/// 摘链后的收尾。`clear_cccd` 为真时先礼貌地清掉 CCCD Notify，让对端立刻看到退订——
+/// 这一步要等平台，所以只在线程池线程上做；线程池排不上或后端在停机时就跳过它，
+/// 关会话与设备本身也会让对端断开。
+fn release_win_link(mut handles: WinLinkHandles, clear_cccd: bool) {
+    if clear_cccd {
+        if let Ok(op) = handles
+            .notify_char
+            .WriteClientCharacteristicConfigurationDescriptorAsync(
+                GattClientCharacteristicConfigurationDescriptorValue::None,
+            )
+        {
+            let _ = wait_op!(op, UNSUBSCRIBE_TIMEOUT);
+        }
+    }
+    release_tokens_session_and_device(
+        Some(&handles.notify_char),
+        Some(handles.notify_token),
+        &handles.device,
+        Some(handles.conn_token),
+        handles.session.take(),
+    );
 }
 
 fn client_mtu_payload(client: &GattSubscribedClient, session: &GattSession) -> i32 {
@@ -414,335 +522,419 @@ fn central_mtu_payload(session: &Option<GattSession>, fallback: i32) -> i32 {
         .unwrap_or(fallback)
 }
 
-fn cleanup_central_peer_handles(peer: &WinCentralPeer) {
-    if let Some(t) = peer.notify_token {
-        let _ = peer.notify_char.RemoveValueChanged(t);
-    }
-    if let Some(t) = peer.conn_token {
-        let _ = peer.device.RemoveConnectionStatusChanged(t);
-    }
-    if let Some(s) = &peer.session {
-        let _ = s.SetMaintainConnection(false);
-        let _ = s.Close();
-    }
-    let _ = peer.device.Close();
+/// `win_core::Transport` 的 WinRT 实现。这里的每个方法都会阻塞到完成或超时，
+/// 所以只允许在线程池的工作线程上调用。
+struct WinRtTransport {
+    /// 构造完成后回填（核心先于后端建好）：建链时要登记通知回调，收尾时要借线程池。
+    core: OnceLock<Weak<BackendCore<WinRtTransport>>>,
 }
 
-fn remove_central_peer(
-    state: &Mutex<WinState>,
-    events: &Sender<BlePlatformEvent>,
-    peer_id: u64,
-    expected_gen: Option<u64>,
-    reason: &str,
-    emit_event: bool,
-) {
-    let removed = {
-        let mut guard = lock_win_state(state);
-        if guard.shut_down {
-            return;
-        }
-        if let Some(gen) = expected_gen {
-            if guard.central_peers.get(&peer_id).map(|p| p.link_gen) != Some(gen) {
-                return;
-            }
-        }
-        let Some(mut p) = guard.central_peers.remove(&peer_id) else {
-            return;
+impl WinRtTransport {
+    /// Central 第一步：地址 → 设备对象。
+    fn connect_device(
+        &self,
+        target: &WinTarget,
+        deadline: Instant,
+        still_wanted: &dyn Fn() -> bool,
+    ) -> Result<PartialLink, OpenFailure> {
+        const STEP: &str = "device resolve";
+        let budget = step_budget(deadline, CENTRAL_CONNECT_TIMEOUT, STEP, still_wanted)?;
+        let typed = target.addr_type == BluetoothAddressType::Public
+            || target.addr_type == BluetoothAddressType::Random;
+        let started = if typed {
+            BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(
+                target.addr,
+                target.addr_type,
+            )
+        } else {
+            BluetoothLEDevice::FromBluetoothAddressAsync(target.addr)
         };
-        let should_emit = emit_event && p.link_open;
-        p.link_open = false;
-        p.in_flight_write = false;
-        guard.discovered_meta_addrs.remove(&p.addr);
-        if should_emit {
-            let _ = events.send(BlePlatformEvent::PeerDisconnected {
-                peer_id,
-                reason: reason.to_owned(),
-            });
-        }
-        p
-    };
-    cleanup_central_peer_handles(&removed);
-}
-
-struct CentralWriteJob {
-    peer_id: u64,
-    link_gen: u64,
-    write_char: GattCharacteristic,
-    bytes: Vec<u8>,
-}
-
-fn run_write_worker_loop(
-    weak_state: Weak<Mutex<WinState>>,
-    events: Sender<BlePlatformEvent>,
-    rx: mpsc::Receiver<CentralWriteJob>,
-) {
-    while let Ok(job) = rx.recv() {
-        let should_run = weak_state
-            .upgrade()
-            .map(|st| {
-                let guard = lock_win_state(&st);
-                !guard.shut_down
-                    && guard
-                        .central_peers
-                        .get(&job.peer_id)
-                        .map(|p| p.link_open && p.link_gen == job.link_gen)
-                        .unwrap_or(false)
+        let op = started.map_err(|e| open_failed(STEP, &format!("FromBluetoothAddress start failed: {e}")))?;
+        wait_step!(op, budget, STEP)
+            .map(PartialLink::new)
+            .map_err(|e| match e {
+                OpenFailure::Failed { step, detail } => OpenFailure::Failed {
+                    step,
+                    detail: format!("FromBluetoothAddress failed: {detail}"),
+                },
+                other => other,
             })
-            .unwrap_or(false);
-        if !should_run {
-            continue;
-        }
+    }
 
-        let Ok(buf) = buffer_from_slice(&job.bytes) else {
-            if let Some(st_arc) = weak_state.upgrade() {
-                if let Some(p) = lock_win_state(&st_arc).central_peers.get_mut(&job.peer_id) {
-                    if p.link_gen == job.link_gen {
-                        p.in_flight_write = false;
-                    }
-                }
+    /// Central：在远端设备上找到目标服务。
+    fn discover_service(
+        &self,
+        device: &BluetoothLEDevice,
+        service: GUID,
+        deadline: Instant,
+        still_wanted: &dyn Fn() -> bool,
+    ) -> Result<GattDeviceService, OpenFailure> {
+        const STEP: &str = "service discovery";
+        let budget = step_budget(deadline, CENTRAL_GATT_TIMEOUT, STEP, still_wanted)?;
+        let op = device
+            .GetGattServicesForUuidWithCacheModeAsync(service, BluetoothCacheMode::Uncached)
+            .map_err(|e| open_failed(STEP, &format!("GetGattServicesForUuid start failed: {e}")))?;
+        let res = wait_step!(op, budget, STEP)?;
+        let status = res.Status().ok();
+        if status != Some(GattCommunicationStatus::Success) {
+            return Err(open_failed(
+                STEP,
+                &format!("GetGattServicesForUuid status={status:?}"),
+            ));
+        }
+        let services = res
+            .Services()
+            .map_err(|e| open_failed(STEP, &e.to_string()))?;
+        for svc in &services {
+            if svc.Uuid().ok() == Some(service) {
+                return Ok(svc);
             }
-            continue;
-        };
-        let res = job
-            .write_char
-            .WriteValueWithResultAndOptionAsync(&buf, GattWriteOption::WriteWithResponse);
-        let outcome = match res {
-            Ok(op) => wait_op!(op, CENTRAL_WRITE_TIMEOUT).map(|r| r.Status().ok()),
-            Err(e) => Err(e.to_string()),
-        };
-        match outcome {
-            Ok(Some(st)) if st == GattCommunicationStatus::Success => {
-                if let Some(st_arc) = weak_state.upgrade() {
-                    let mut guard = lock_win_state(&st_arc);
-                    if guard.shut_down {
-                        continue;
-                    }
-                    if let Some(p) = guard.central_peers.get_mut(&job.peer_id) {
-                        if p.link_gen == job.link_gen {
-                            p.in_flight_write = false;
-                            if p.link_open {
-                                let _ = events.send(BlePlatformEvent::ReadyToWrite {
-                                    peer_id: job.peer_id,
-                                });
-                            }
-                        }
-                    }
-                }
+        }
+        Err(open_failed(STEP, "service UUID not found on remote device"))
+    }
+
+    /// Central：在服务里找到指定 UUID 的特征。
+    fn find_remote_char(
+        &self,
+        svc: &GattDeviceService,
+        uuid: GUID,
+        deadline: Instant,
+        still_wanted: &dyn Fn() -> bool,
+    ) -> Result<GattCharacteristic, OpenFailure> {
+        const STEP: &str = "characteristic discovery";
+        let budget = step_budget(deadline, CHAR_DISCOVER_TIMEOUT, STEP, still_wanted)?;
+        let op = svc
+            .GetCharacteristicsForUuidWithCacheModeAsync(uuid, BluetoothCacheMode::Uncached)
+            .map_err(|e| open_failed(STEP, &format!("GetCharacteristicsForUuid start failed: {e}")))?;
+        let res = wait_step!(op, budget, STEP)?;
+        let status = res.Status().ok();
+        if status != Some(GattCommunicationStatus::Success) {
+            return Err(open_failed(
+                STEP,
+                &format!("GetCharacteristicsForUuid status={status:?}"),
+            ));
+        }
+        let list = res
+            .Characteristics()
+            .map_err(|e| open_failed(STEP, &e.to_string()))?;
+        for ch in &list {
+            if ch.Uuid().ok() == Some(uuid) {
+                return Ok(ch);
             }
-            other => {
-                let detail = match other {
-                    Ok(Some(s)) => format!("status={s:?}"),
-                    Ok(None) => "status read failed".to_owned(),
-                    Err(e) => e,
+        }
+        Err(open_failed(STEP, "expected characteristic UUID not present"))
+    }
+
+    /// Central：拿到（或建一个）会话、保持连接、读出 MTU。只有真正要开链时才走到这里——
+    /// 读完元数据就放手的发现路径从不设置 `MaintainConnection`。
+    fn open_session(
+        &self,
+        part: &mut PartialLink,
+        svc: &GattDeviceService,
+        deadline: Instant,
+        still_wanted: &dyn Fn() -> bool,
+    ) -> Result<i32, OpenFailure> {
+        const STEP: &str = "session setup";
+        let budget = step_budget(deadline, CENTRAL_CONNECT_TIMEOUT, STEP, still_wanted)?;
+        let session = match svc.Session().ok() {
+            Some(s) => Some(s),
+            None => {
+                let Some(dev_id) = part.device.BluetoothDeviceId().ok() else {
+                    return Err(open_failed(STEP, "BluetoothDeviceId unavailable"));
                 };
-                if let Some(st_arc) = weak_state.upgrade() {
-                    remove_central_peer(
-                        &st_arc,
-                        &events,
-                        job.peer_id,
-                        Some(job.link_gen),
-                        &format!("WinRT Central WriteValue failed ({detail})"),
-                        true,
-                    );
-                }
+                let op = GattSession::FromDeviceIdAsync(&dev_id)
+                    .map_err(|e| open_failed(STEP, &format!("GattSession::FromDeviceIdAsync start failed: {e}")))?;
+                Some(wait_step!(op, budget, STEP)?)
             }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct CharUuids {
-    service: GUID,
-    meta: GUID,
-    write: GUID,
-    notify: GUID,
-}
-
-struct ResolvedCentral {
-    device: BluetoothLEDevice,
-    session: Option<GattSession>,
-    write_char: GattCharacteristic,
-    notify_char: GattCharacteristic,
-    mtu_payload: i32,
-    meta_bytes: Vec<u8>,
-}
-
-fn find_remote_char(svc: &GattDeviceService, uuid: GUID) -> Result<GattCharacteristic, String> {
-    let op = svc
-        .GetCharacteristicsForUuidWithCacheModeAsync(uuid, BluetoothCacheMode::Uncached)
-        .map_err(|e| format!("GetCharacteristicsForUuid start failed: {e}"))?;
-    let res = wait_op!(op, CHAR_DISCOVER_TIMEOUT)
-        .map_err(|e| format!("GetCharacteristicsForUuid failed: {e}"))?;
-    if res.Status().ok() != Some(GattCommunicationStatus::Success) {
-        return Err(format!(
-            "GetCharacteristicsForUuid status={:?}",
-            res.Status().ok()
-        ));
-    }
-    let list = res.Characteristics().map_err(|e| e.to_string())?;
-    for ch in &list {
-        if ch.Uuid().ok() == Some(uuid) {
-            return Ok(ch);
-        }
-    }
-    Err("expected characteristic UUID not present".to_owned())
-}
-
-fn resolve_central_gatt(
-    addr: u64,
-    addr_type: BluetoothAddressType,
-    uuids: CharUuids,
-) -> Result<ResolvedCentral, String> {
-    let dev = if addr_type == BluetoothAddressType::Public || addr_type == BluetoothAddressType::Random {
-        let op = BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(addr, addr_type)
-            .map_err(|e| format!("FromBluetoothAddressWithType start failed: {e}"))?;
-        wait_op!(op, CENTRAL_CONNECT_TIMEOUT)
-    } else {
-        let op = BluetoothLEDevice::FromBluetoothAddressAsync(addr)
-            .map_err(|e| format!("FromBluetoothAddressAsync start failed: {e}"))?;
-        wait_op!(op, CENTRAL_CONNECT_TIMEOUT)
-    }
-    .map_err(|e| format!("FromBluetoothAddressAsync failed: {e}"))?;
-
-    let inner = (|| {
-        let op = dev
-            .GetGattServicesForUuidWithCacheModeAsync(uuids.service, BluetoothCacheMode::Uncached)
-            .map_err(|e| format!("GetGattServicesForUuid start failed: {e}"))?;
-        let svcs = wait_op!(op, CENTRAL_GATT_TIMEOUT)
-            .map_err(|e| format!("GetGattServicesForUuid failed: {e}"))?;
-        if svcs.Status().ok() != Some(GattCommunicationStatus::Success) {
-            return Err(format!(
-                "GetGattServicesForUuid status={:?}",
-                svcs.Status().ok()
-            ));
-        }
-        let mut found_svc = None;
-        for s in &svcs.Services().map_err(|e| e.to_string())? {
-            if s.Uuid().ok() == Some(uuids.service) {
-                found_svc = Some(s);
-                break;
-            }
-        }
-        let svc = found_svc.ok_or_else(|| "service UUID not found on remote device".to_owned())?;
-
-        let meta_c = find_remote_char(&svc, uuids.meta)?;
-        let write_c = find_remote_char(&svc, uuids.write)?;
-        let notify_c = find_remote_char(&svc, uuids.notify)?;
-
-        let rop = meta_c
-            .ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)
-            .map_err(|e| format!("ReadValue(RoomMeta) start failed: {e}"))?;
-        let read_res = wait_op!(rop, GATT_READ_TIMEOUT)
-            .map_err(|e| format!("ReadValue(RoomMeta) failed: {e}"))?;
-        if read_res.Status().ok() != Some(GattCommunicationStatus::Success) {
-            return Err(format!(
-                "ReadValue(RoomMeta) status={:?}",
-                read_res.Status().ok()
-            ));
-        }
-        let meta_buf = read_res.Value().map_err(|e| e.to_string())?;
-        let meta_bytes = slice_from_buffer(&meta_buf)?;
-
-        let session = svc.Session().ok().or_else(|| {
-            let bt_dev_id = dev.BluetoothDeviceId().ok()?;
-            let s_op = GattSession::FromDeviceIdAsync(&bt_dev_id).ok()?;
-            wait_op!(s_op, CENTRAL_CONNECT_TIMEOUT).ok()
-        });
+        };
         if let Some(s) = &session {
             // Keep the BLE link alive across idle gaps for the lifetime of the open link.
             let _ = s.SetMaintainConnection(true);
         }
         let mtu_payload = central_mtu_payload(&session, 20);
-        Ok(ResolvedCentral {
-            device: dev.clone(),
-            session,
-            write_char: write_c,
-            notify_char: notify_c,
-            mtu_payload,
-            meta_bytes,
-        })
-    })();
-
-    if inner.is_err() {
-        let _ = dev.Close();
+        part.session = session;
+        Ok(mtu_payload)
     }
-    inner
+
+    fn core_weak(&self) -> Result<Weak<BackendCore<WinRtTransport>>, OpenFailure> {
+        const STEP: &str = "register notifications";
+        OnceLock::get(&self.core)
+            .cloned()
+            .ok_or_else(|| open_failed(STEP, "transport is not bound to a core yet"))
+    }
+
+    /// Central：登记「对端发来一片」的回调。回调只认（对端, 代次），由核心决定还算不算数。
+    fn register_notify(
+        &self,
+        part: &mut PartialLink,
+        notify_char: GattCharacteristic,
+        peer_id: u64,
+        link_gen: u64,
+    ) -> Result<(), OpenFailure> {
+        const STEP: &str = "register notifications";
+        let weak_core = self.core_weak()?;
+        let token = notify_char
+            .ValueChanged(&TypedEventHandler::new(
+                move |_ch: Ref<'_, GattCharacteristic>,
+                      args: Ref<'_, GattValueChangedEventArgs>|
+                      -> windows::core::Result<()> {
+                    let Some(a) = args.as_ref() else { return Ok(()); };
+                    let Ok(buf) = a.CharacteristicValue() else { return Ok(()); };
+                    let Ok(bytes) = slice_from_buffer(&buf) else { return Ok(()); };
+                    if let Some(core) = weak_core.upgrade() {
+                        core.deliver_link_inbound(peer_id, link_gen, bytes);
+                    }
+                    Ok(())
+                },
+            ))
+            .map_err(|e| open_failed(STEP, &format!("ValueChanged register failed: {e}")))?;
+        part.notify_char = Some(notify_char);
+        part.notify_token = Some(token);
+        Ok(())
+    }
+
+    /// Central：登记「对端断开」的回调，带着这一代的代次。
+    fn register_connection_status(
+        &self,
+        part: &mut PartialLink,
+        peer_id: u64,
+        link_gen: u64,
+    ) -> Result<(), OpenFailure> {
+        const STEP: &str = "register connection status";
+        let weak_core = self.core_weak()?;
+        let token = part
+            .device
+            .ConnectionStatusChanged(&TypedEventHandler::new(
+                move |dev: Ref<'_, BluetoothLEDevice>,
+                      _args: Ref<'_, IInspectable>|
+                      -> windows::core::Result<()> {
+                    let disconnected = dev
+                        .as_ref()
+                        .and_then(|d| d.ConnectionStatus().ok())
+                        .is_some_and(|s| s == BluetoothConnectionStatus::Disconnected);
+                    if disconnected {
+                        if let Some(core) = weak_core.upgrade() {
+                            core.tear_link(
+                                peer_id,
+                                Some(link_gen),
+                                "WinRT ConnectionStatusChanged(Disconnected)",
+                            );
+                        }
+                    }
+                    Ok(())
+                },
+            ))
+            .map_err(|e| open_failed(STEP, &format!("ConnectionStatusChanged register failed: {e}")))?;
+        part.conn_token = Some(token);
+        Ok(())
+    }
+
+    /// Central：写 CCCD 订阅通知。做完这一步链路才算打开。
+    fn subscribe_notify(
+        &self,
+        notify_char: &GattCharacteristic,
+        deadline: Instant,
+        still_wanted: &dyn Fn() -> bool,
+    ) -> Result<(), OpenFailure> {
+        const STEP: &str = "CCCD subscribe";
+        let budget = step_budget(deadline, CCCD_TIMEOUT, STEP, still_wanted)?;
+        let op = notify_char
+            .WriteClientCharacteristicConfigurationDescriptorAsync(
+                GattClientCharacteristicConfigurationDescriptorValue::Notify,
+            )
+            .map_err(|e| open_failed(STEP, &format!("WriteCCCD start failed: {e}")))?;
+        let status = wait_step!(op, budget, STEP)?;
+        if status != GattCommunicationStatus::Success {
+            return Err(open_failed(STEP, &format!("WriteCCCD status={status:?}")));
+        }
+        Ok(())
+    }
 }
 
-fn run_central_discovery_worker(
-    weak_state: Weak<Mutex<WinState>>,
-    events: Sender<BlePlatformEvent>,
-    addr: u64,
-    addr_type: BluetoothAddressType,
-    peer_id: u64,
-    uuids: CharUuids,
-    rssi: Option<i16>,
-) {
-    match resolve_central_gatt(addr, addr_type, uuids) {
-        Ok(res) => {
-            let meta_for_event = res.meta_bytes.clone();
-            let old_to_cleanup = {
-            let Some(st_arc) = weak_state.upgrade() else {
-                return;
-            };
-            let mut guard = lock_win_state(&st_arc);
-            guard.in_flight_discoveries.remove(&addr);
-            if guard.shut_down {
-                return;
-            }
-            if guard
-                .central_peers
-                .get(&peer_id)
-                .map(|p| p.link_open)
-                .unwrap_or(false)
-            {
-                return;
-            }
-            let emit_meta =
-                guard.scanning_uuid.is_some() && !guard.discovered_meta_addrs.contains(&addr);
-            guard.discovered_meta_addrs.insert(addr);
-            let new_peer = WinCentralPeer {
-                addr,
-                link_gen: 0,
-                device: res.device,
-                session: res.session,
-                write_char: res.write_char,
-                notify_char: res.notify_char,
-                mtu_payload: res.mtu_payload,
-                notify_token: None,
-                conn_token: None,
-                in_flight_write: false,
-                link_open: false,
-            };
-            let old = guard.central_peers.insert(peer_id, new_peer);
-            if emit_meta {
-                let _ = events.send(BlePlatformEvent::PeerDiscovered {
-                    peer_id,
-                    meta_bytes: meta_for_event,
-                    rssi,
-                });
-            }
-            old
+impl Transport for WinRtTransport {
+    type NotifyTarget = WinNotifyTarget;
+    /// Central 带响应写用的远端特征。
+    type Link = GattCharacteristic;
+    type Target = WinTarget;
+    type Handles = WinLinkHandles;
+
+    fn notify(&self, target: &WinNotifyTarget, bytes: &[u8], timeout: Duration) -> SendOutcome {
+        // Strict single-client unicast: always pass the exact target GattSubscribedClient handle
+        // to the 2-argument NotifyValueForSubscribedClientAsync, never the 1-argument broadcast API.
+        let buf = match buffer_from_slice(bytes) {
+            Ok(buf) => buf,
+            Err(e) => return SendOutcome::Failed(SendFailure::StartFailed(e)),
         };
-        if let Some(old) = old_to_cleanup {
-            cleanup_central_peer_handles(&old);
+        let op = match target.char.NotifyValueForSubscribedClientAsync(&buf, &target.client) {
+            Ok(op) => op,
+            Err(e) => return SendOutcome::Failed(SendFailure::StartFailed(e.to_string())),
+        };
+        match wait_op!(op, timeout) {
+            Ok(res) => match res.Status() {
+                Ok(GattCommunicationStatus::Success) => SendOutcome::Delivered,
+                // 对端不可达：它已经断开，这一片确定没送出去。
+                Ok(GattCommunicationStatus::Unreachable) => {
+                    SendOutcome::Failed(SendFailure::Disconnected)
+                }
+                // 客户端没订阅（或订阅已撤）：通知被拒。
+                Ok(GattCommunicationStatus::AccessDenied) => {
+                    SendOutcome::Failed(SendFailure::Unsubscribed)
+                }
+                Ok(other) => SendOutcome::Failed(SendFailure::Rejected(match other {
+                    GattCommunicationStatus::ProtocolError => "GattCommunicationStatus::ProtocolError",
+                    _ => "GattCommunicationStatus",
+                })),
+                Err(e) => SendOutcome::Failed(SendFailure::StartFailed(e.to_string())),
+            },
+            // 超时后操作已取消；它有没有生效不可知，交核心按 fail-closed 断链。
+            Err(WaitError::TimedOut) => SendOutcome::Failed(SendFailure::TimedOut),
+            Err(WaitError::Failed(e)) => SendOutcome::Failed(SendFailure::StartFailed(e.to_string())),
         }
+    }
+
+    fn write(&self, link: &GattCharacteristic, bytes: &[u8], timeout: Duration) -> SendOutcome {
+        let buf = match buffer_from_slice(bytes) {
+            Ok(buf) => buf,
+            Err(e) => return SendOutcome::Failed(SendFailure::StartFailed(e)),
+        };
+        let op = match link.WriteValueWithResultAndOptionAsync(&buf, GattWriteOption::WriteWithResponse) {
+            Ok(op) => op,
+            Err(e) => return SendOutcome::Failed(SendFailure::StartFailed(e.to_string())),
+        };
+        match wait_op!(op, timeout) {
+            Ok(res) => match res.Status() {
+                Ok(GattCommunicationStatus::Success) => SendOutcome::Delivered,
+                // 对端不可达：这一片没有送达。
+                Ok(GattCommunicationStatus::Unreachable) => {
+                    SendOutcome::Failed(SendFailure::Disconnected)
+                }
+                Ok(GattCommunicationStatus::AccessDenied) => {
+                    SendOutcome::Failed(SendFailure::Rejected("GattCommunicationStatus::AccessDenied"))
+                }
+                Ok(GattCommunicationStatus::ProtocolError) => {
+                    SendOutcome::Failed(SendFailure::Rejected("GattCommunicationStatus::ProtocolError"))
+                }
+                Ok(_) => SendOutcome::Failed(SendFailure::Rejected("GattCommunicationStatus")),
+                Err(e) => SendOutcome::Failed(SendFailure::StartFailed(e.to_string())),
+            },
+            // 超时后操作已取消；它有没有生效不可知，交核心按 fail-closed 断链。
+            Err(WaitError::TimedOut) => SendOutcome::Failed(SendFailure::TimedOut),
+            Err(WaitError::Failed(e)) => SendOutcome::Failed(SendFailure::StartFailed(e.to_string())),
         }
-        Err(err) => {
-            let alive = weak_state
-                .upgrade()
-                .map(|st| {
-                    let mut guard = lock_win_state(&st);
-                    guard.in_flight_discoveries.remove(&addr);
-                    !guard.shut_down
-                })
-                .unwrap_or(false);
-            if alive {
-                let _ = events.send(BlePlatformEvent::Log(format!(
-                    "Windows BLE discovery failed for peer={peer_id} (addr={addr}): {err}"
-                )));
-            }
+    }
+
+    /// 建链的全部平台步骤，在线程池的工作线程上：设备 → 服务 → 两个特征 → 会话 →
+    /// 两个回调 → CCCD 订阅。每一步之前核对 `still_wanted`；任何一步失败，`part` 析构时
+    /// 把已经拿到的东西全部放回去（回调、会话、`MaintainConnection`、设备）。
+    fn open_link(
+        &self,
+        target: &WinTarget,
+        peer_id: u64,
+        link_gen: u64,
+        deadline: Instant,
+        still_wanted: &dyn Fn() -> bool,
+    ) -> Result<OpenedLink<GattCharacteristic, WinLinkHandles>, OpenFailure> {
+        let mut part = self.connect_device(target, deadline, still_wanted)?;
+        let svc = self.discover_service(&part.device, target.uuids.service, deadline, still_wanted)?;
+        let write_char = self.find_remote_char(&svc, target.uuids.write, deadline, still_wanted)?;
+        let notify_char = self.find_remote_char(&svc, target.uuids.notify, deadline, still_wanted)?;
+        let mtu_payload = self.open_session(&mut part, &svc, deadline, still_wanted)?;
+        self.register_notify(&mut part, notify_char, peer_id, link_gen)?;
+        self.register_connection_status(&mut part, peer_id, link_gen)?;
+        let notify_for_cccd = part.notify_char.clone().expect("set by register_notify");
+        self.subscribe_notify(&notify_for_cccd, deadline, still_wanted)?;
+        Ok(OpenedLink {
+            link: write_char,
+            handles: part.hand_off(notify_for_cccd),
+            mtu_payload,
+        })
+    }
+
+    /// 扫描发现：连上去读 `RoomMeta`，读完就把连接完全放开——这里从不设置
+    /// `MaintainConnection`，`part` 析构时关掉设备；要连等 `open_link` 时再建。
+    fn read_meta(&self, target: &WinTarget, deadline: Instant) -> Result<Vec<u8>, OpenFailure> {
+        let always = || true;
+        let part = self.connect_device(target, deadline, &always)?;
+        let svc = self.discover_service(&part.device, target.uuids.service, deadline, &always)?;
+        let meta_char = self.find_remote_char(&svc, target.uuids.meta, deadline, &always)?;
+        const STEP: &str = "RoomMeta read";
+        let budget = step_budget(deadline, GATT_READ_TIMEOUT, STEP, &always)?;
+        let op = meta_char
+            .ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)
+            .map_err(|e| open_failed(STEP, &format!("ReadValue start failed: {e}")))?;
+        let res = wait_step!(op, budget, STEP)?;
+        let status = res.Status().ok();
+        if status != Some(GattCommunicationStatus::Success) {
+            return Err(open_failed(STEP, &format!("ReadValue status={status:?}")));
         }
+        let buf = res.Value().map_err(|e| open_failed(STEP, &e.to_string()))?;
+        slice_from_buffer(&buf).map_err(|e| open_failed(STEP, &e))
+    }
+
+    /// 核心已经摘掉这条链路：把收尾丢到链路线程池上（那里才有空等 CCCD 清除），立刻返回。
+    /// 线程池已停机或已满时就地做不等平台的那一部分。
+    fn release_link(&self, _peer_id: u64, _link_gen: u64, handles: WinLinkHandles) {
+        let offloaded = OnceLock::get(&self.core)
+            .and_then(|weak| weak.upgrade())
+            .is_some_and(|core| {
+                let handles = handles.clone();
+                core.offload(Box::new(move || release_win_link(handles, true)))
+            });
+        if !offloaded {
+            release_win_link(handles, false);
+        }
+    }
+}
+
+/// 只放 WinRT 句柄与两边的同步簿记。适配器状态、地址簿、链路表、每对端的发送门闩都在
+/// `BackendCore` 里（那边三平台可测），这里不重复存。
+struct WinState {
+    shut_down: bool,
+    radio: Option<Radio>,
+    radio_state_token: Option<i64>,
+    // Peripheral GATT server (kept alive across stop_advertising until shutdown).
+    service_guid: Option<GUID>,
+    provider: Option<GattServiceProvider>,
+    meta_char: Option<GattLocalCharacteristic>,
+    inbound_char: Option<GattLocalCharacteristic>,
+    notify_local: Option<GattLocalCharacteristic>,
+    write_token: Option<i64>,
+    sub_token: Option<i64>,
+    // Central scanner. 扫描代次与地址簿在核心里；这里只有 watcher 和它的回调。
+    watcher: Option<BluetoothLEAdvertisementWatcher>,
+    watcher_received_token: Option<i64>,
+    watcher_stopped_token: Option<i64>,
+    scanning_uuid: Option<GUID>,
+}
+
+/// 注销回调并停掉 watcher。参数为 `None` 的那几项就是没登记成功的。
+fn retire_watcher(
+    watcher: Option<BluetoothLEAdvertisementWatcher>,
+    r_token: Option<i64>,
+    s_token: Option<i64>,
+) {
+    if let Some(w) = watcher {
+        if let Some(t) = r_token {
+            let _ = w.RemoveReceived(t);
+        }
+        if let Some(t) = s_token {
+            let _ = w.RemoveStopped(t);
+        }
+        let _ = w.Stop();
+    }
+}
+
+fn lock_win_state(m: &Mutex<WinState>) -> MutexGuard<'_, WinState> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn session_device_key(session: &GattSession) -> Option<String> {
+    let dev_id = session.DeviceId().ok()?;
+    let key = dev_id.Id().ok()?.to_string();
+    if key.is_empty() {
+        None
+    } else {
+        Some(key)
     }
 }
 
@@ -751,8 +943,11 @@ pub struct WindowsBleBackend {
     outbound_uuid: String,
     inbound_uuid: String,
     state: Arc<Mutex<WinState>>,
+    /// 所有不能阻塞、不能串对端的决策都在这里；三平台可测。
+    core: Arc<BackendCore<WinRtTransport>>,
     events: Sender<BlePlatformEvent>,
-    write_tx: Mutex<Option<Sender<CentralWriteJob>>>,
+    /// 构造完成后回填：后台恢复任务要能找回后端自己。
+    weak_self: OnceLock<Weak<Self>>,
 }
 
 impl WindowsBleBackend {
@@ -765,16 +960,15 @@ impl WindowsBleBackend {
         let is_peripheral = gatt_role == BleGattRole::Peripheral;
         let (outbound_uuid, inbound_uuid) = BleGattRole::characteristic_uuids(role, topology);
 
-        let (radio, initial_state) = match fetch_adapter_radio() {
-            Ok(info) => (info.radio, info.state),
-            Err(_) => (None, BleAdapterState::Unsupported),
+        // 启动这一刻读不到射频：按 fail-closed 登记（不是 Unsupported——那会让上层把会话当成
+        // 永久不可用），蓝牙服务稍后起来时由后台重探补上。
+        let (radio, initial_state, needs_recovery) = match fetch_adapter_radio() {
+            Ok(info) => (info.radio, info.state, !info.state_known),
+            Err(failure) => (None, failure.state, failure.recoverable),
         };
 
         let state_arc = Arc::new(Mutex::new(WinState {
-            adapter_state: initial_state,
             shut_down: false,
-            next_peer_id: 10,
-            next_link_gen: 1,
             radio: None,
             radio_state_token: None,
             service_guid: None,
@@ -784,87 +978,158 @@ impl WindowsBleBackend {
             notify_local: None,
             write_token: None,
             sub_token: None,
-            roster: ClientRoster::default(),
-            subscribed_clients: HashMap::new(),
             watcher: None,
             watcher_received_token: None,
             watcher_stopped_token: None,
             scanning_uuid: None,
-            target_service_guid: None,
-            central_peers: HashMap::new(),
-            addr_to_peer: HashMap::new(),
-            peer_to_addr: HashMap::new(),
-            addr_types: HashMap::new(),
-            in_flight_discoveries: HashSet::new(),
-            discovered_meta_addrs: HashSet::new(),
-            last_discovery_attempt: HashMap::new(),
         }));
 
-        let (write_tx, write_rx) = mpsc::channel();
-        let write_tx_opt = if is_peripheral {
-            drop(write_rx);
-            None
-        } else {
-            let spawned = std::thread::Builder::new()
-                .name("mds-ble-win-write".to_owned())
-                .spawn({
-                    let weak_state = Arc::downgrade(&state_arc);
-                    let ev = events.clone();
-                    move || run_write_worker_loop(weak_state, ev, write_rx)
-                });
-            match spawned {
-                Ok(handle) => {
-                    drop(handle);
-                    Some(write_tx)
-                }
-                Err(_) => {
-                    drop(write_tx);
-                    None
-                }
-            }
-        };
+        let transport = Arc::new(WinRtTransport {
+            core: OnceLock::new(),
+        });
+        let core = Arc::new(BackendCore::new(
+            if is_peripheral {
+                Role::Peripheral
+            } else {
+                Role::Central
+            },
+            Timings::default(),
+            transport,
+            events.clone(),
+            initial_state,
+        ));
+        // 核心建好之后把它回填给传输层：登记回调、借线程池都要经它。
+        let _ = core.transport().core.set(Arc::downgrade(&core));
 
         let backend = Arc::new(Self {
             is_peripheral,
             outbound_uuid: outbound_uuid.to_owned(),
             inbound_uuid: inbound_uuid.to_owned(),
             state: state_arc,
+            core,
             events: events.clone(),
-            write_tx: Mutex::new(write_tx_opt),
+            weak_self: OnceLock::new(),
         });
+        let _ = backend.weak_self.set(Arc::downgrade(&backend));
 
         if let Some(r) = radio {
-            let weak_r = Arc::downgrade(&backend.state);
-            let ev_r = events.clone();
-            let token = r.StateChanged(&TypedEventHandler::new(
+            backend.attach_radio_listener(r);
+        }
+        if needs_recovery {
+            backend.schedule_radio_recovery();
+        }
+
+        Ok(backend)
+    }
+
+    /// 挂上 `Radio.StateChanged`。已经挂过就只换句柄，绝不重复登记——一个后端只有一条监听。
+    fn attach_radio_listener(&self, radio: Radio) {
+        let weak_core = Arc::downgrade(&self.core);
+        let mut guard = lock_win_state(&self.state);
+        if guard.shut_down {
+            return;
+        }
+        if guard.radio_state_token.is_none() {
+            let token = radio.StateChanged(&TypedEventHandler::new(
                 move |sender: Ref<'_, Radio>,
                       _args: Ref<'_, IInspectable>|
                       -> windows::core::Result<()> {
                     let Some(radio_ref) = sender.as_ref() else {
                         return Ok(());
                     };
-                    let st = map_radio_state(radio_ref.State().unwrap_or(RadioState::Unknown));
-                    if let Some(st_arc) = weak_r.upgrade() {
-                        let mut guard = lock_win_state(&st_arc);
-                        if guard.shut_down {
-                            return Ok(());
-                        }
-                        if guard.adapter_state != st {
-                            guard.adapter_state = st;
-                            let _ = ev_r.send(BlePlatformEvent::AdapterStateChanged(st));
-                        }
+                    // 读不出来（Unknown）也按 fail-closed 报 PoweredOff，绝不猜成 PoweredOn。
+                    let st = adapter_state_for_radio(
+                        Some(radio_kind(radio_ref.State().unwrap_or(RadioState::Unknown))),
+                        true,
+                    );
+                    if let Some(core) = weak_core.upgrade() {
+                        core.adapter_state_changed(st);
                     }
                     Ok(())
                 },
             ));
-            let mut guard = lock_win_state(&backend.state);
             if let Ok(t) = token {
                 guard.radio_state_token = Some(t);
             }
-            guard.radio = Some(r);
         }
+        guard.radio = Some(radio);
+    }
 
-        Ok(backend)
+    /// 射频此刻的真实状态（fail-closed）：手里有 `Radio` 就直接读，没有就重新探测。
+    /// 探测过程中拿到了 `Radio` 顺手把监听补上。
+    fn read_radio_state(&self) -> BleAdapterState {
+        let radio = lock_win_state(&self.state).radio.clone();
+        match radio.as_ref().and_then(|r| r.State().ok()).map(radio_kind) {
+            Some(kind) => adapter_state_for_radio(Some(kind), true),
+            None => match fetch_adapter_radio() {
+                Ok(info) => {
+                    if let Some(r) = info.radio {
+                        self.attach_radio_listener(r);
+                    }
+                    info.state
+                }
+                Err(failure) => failure.state,
+            },
+        }
+    }
+
+    /// 此刻既没有射频监听、适配器又不在 PoweredOn：之后射频回来没人会告诉我们，安排后台重探。
+    fn recover_radio_if_unlistened(&self) {
+        let (shut_down, unlistened) = {
+            let guard = lock_win_state(&self.state);
+            (guard.shut_down, guard.radio.is_none())
+        };
+        if !shut_down && unlistened && self.core.adapter_state() != BleAdapterState::PoweredOn {
+            self.schedule_radio_recovery();
+        }
+    }
+
+    /// 启动时没拿到确定的射频状态：在链路线程池上按退避重探（次数有上界），探到即止。
+    /// 每次探测都走真实的 `BluetoothAdapter::GetDefaultAsync`，拿到 `Radio` 就补挂监听，
+    /// 所以蓝牙服务稍后起来时后端能自己恢复，不用重启进程。
+    fn schedule_radio_recovery(&self) {
+        let (Some(weak_self), Some(core)) = (
+            OnceLock::get(&self.weak_self).cloned(),
+            Some(Arc::clone(&self.core)),
+        ) else {
+            return;
+        };
+        let events = self.events.clone();
+        let submitted = self.core.offload(Box::new(move || loop {
+            let Some(backend) = weak_self.upgrade() else { return };
+            match fetch_adapter_radio() {
+                Ok(info) => {
+                    if let Some(r) = info.radio {
+                        backend.attach_radio_listener(r);
+                    }
+                    backend.core.adapter_state_changed(info.state);
+                    if info.state_known {
+                        if info.state == BleAdapterState::PoweredOn {
+                            let _ = events.send(BlePlatformEvent::Log(
+                                "Windows Bluetooth adapter recovered; radio state is now PoweredOn".to_owned(),
+                            ));
+                        }
+                        return;
+                    }
+                }
+                Err(failure) if !failure.recoverable => return,
+                Err(_) => {}
+            }
+            match core.recovery_probe_delay() {
+                Some(delay) => core.sleep(delay),
+                None => {
+                    let _ = events.send(BlePlatformEvent::Log(
+                        "Windows Bluetooth adapter still unavailable; giving up background re-probing (radio StateChanged is still tracked)".to_owned(),
+                    ));
+                    return;
+                }
+            }
+        }));
+        if !submitted {
+            let _ = self.events.send(BlePlatformEvent::Log(
+                "Windows Bluetooth adapter unavailable at startup; re-probing could not be scheduled".to_owned(),
+            ));
+        }
     }
 
     fn char_uuids_for_service(&self, service_guid: GUID) -> Option<CharUuids> {
@@ -893,11 +1158,236 @@ impl WindowsBleBackend {
             let _ = p.StopAdvertising();
         }
     }
+
+    /// watcher 被系统异常停掉之后的自动重启：用核心批准的预算与代次，不动上层的预算。
+    fn restart_scanning(&self, target_guid: GUID) -> bool {
+        let Some(scan_gen) = self.core.restart_scan(target_guid.to_u128()) else {
+            return false;
+        };
+        // 没起来就保留「是被系统停的」这个记号，后台恢复还能再试一次。
+        let launched = self.launch_watcher(target_guid, scan_gen);
+        if !launched {
+            self.core.scan_launch_failed(true);
+        }
+        launched
+    }
+
+    /// 起一个绑定到 `scan_gen` 这一代的 watcher。两个调用方（明确开始、自动重启）只差在
+    /// 代次从哪来；失败时各自决定这一代怎么作废。
+    fn launch_watcher(&self, target_guid: GUID, scan_gen: u64) -> bool {
+        if self.adapter_state() != BleAdapterState::PoweredOn {
+            let _ = self.events.send(BlePlatformEvent::Log(
+                "Windows StartScanning failed: Bluetooth adapter not powered on".to_owned(),
+            ));
+            return false;
+        }
+        let Some(uuids) = self.char_uuids_for_service(target_guid) else {
+            return false;
+        };
+        // 上一代 watcher 的句柄如果还在，先注销掉；核心里那一代已经作废。
+        let retired = {
+            let mut guard = lock_win_state(&self.state);
+            if guard.shut_down {
+                return false;
+            }
+            (
+                guard.watcher.take(),
+                guard.watcher_received_token.take(),
+                guard.watcher_stopped_token.take(),
+            )
+        };
+        retire_watcher(retired.0, retired.1, retired.2);
+
+        let setup: Result<(BluetoothLEAdvertisementWatcher, i64, i64), String> = (|| {
+            let watcher = BluetoothLEAdvertisementWatcher::new().map_err(|e| e.to_string())?;
+            watcher
+                .SetScanningMode(BluetoothLEScanningMode::Active)
+                .map_err(|e| e.to_string())?;
+            let filter = watcher.AdvertisementFilter().map_err(|e| e.to_string())?;
+            let adv = filter.Advertisement().map_err(|e| e.to_string())?;
+            adv.ServiceUuids()
+                .map_err(|e| e.to_string())?
+                .Append(target_guid)
+                .map_err(|e| e.to_string())?;
+
+            let weak_core = Arc::downgrade(&self.core);
+            let weak_state = Arc::downgrade(&self.state);
+            let service_id: ServiceId = target_guid.to_u128();
+            let r_token = watcher
+                .Received(&TypedEventHandler::new(
+                    move |_w: Ref<'_, BluetoothLEAdvertisementWatcher>,
+                          args: Ref<'_, BluetoothLEAdvertisementReceivedEventArgs>|
+                          -> windows::core::Result<()> {
+                        let Some(a) = args.as_ref() else { return Ok(()); };
+                        let Ok(addr) = a.BluetoothAddress() else { return Ok(()) };
+                        if addr == 0 {
+                            return Ok(());
+                        }
+                        let addr_type = a
+                            .BluetoothAddressType()
+                            .unwrap_or(BluetoothAddressType::Unspecified);
+                        let rssi = a.RawSignalStrengthInDBm().ok();
+                        let (Some(core), Some(state)) = (weak_core.upgrade(), weak_state.upgrade()) else {
+                            return Ok(());
+                        };
+                        if lock_win_state(&state).shut_down {
+                            return Ok(());
+                        }
+                        // 认领、限速、读元数据、上报全在核心里，带着这个 watcher 的代次；
+                        // 旧 watcher 的迟到回调对不上代次，污染不了新扫描。这里绝不等待。
+                        core.discover(
+                            scan_gen,
+                            addr,
+                            rssi,
+                            service_id,
+                            WinTarget {
+                                addr,
+                                addr_type,
+                                uuids,
+                            },
+                        );
+                        Ok(())
+                    },
+                ))
+                .map_err(|e| format!("Received register failed: {e}"))?;
+
+            let ev_stop = self.events.clone();
+            let weak_core = Arc::downgrade(&self.core);
+            let weak_self = OnceLock::get(&self.weak_self).cloned();
+            let s_token = watcher
+                .Stopped(&TypedEventHandler::new(
+                    move |_w: Ref<'_, BluetoothLEAdvertisementWatcher>,
+                          args: Ref<'_, BluetoothLEAdvertisementWatcherStoppedEventArgs>|
+                          -> windows::core::Result<()> {
+                        let error = args
+                            .as_ref()
+                            .and_then(|a| a.Error().ok())
+                            .filter(|e| *e != BluetoothError::Success);
+                        let (Some(core), Some(backend)) = (
+                            weak_core.upgrade(),
+                            weak_self.as_ref().and_then(|w| w.upgrade()),
+                        ) else {
+                            return Ok(());
+                        };
+                        // 主动 stop_scanning 时核心先作废这一代；早就换掉的旧 watcher 迟到的一声
+                        // 也对不上代次。只有「本该还在进行却被停了」才是异常（#552）。
+                        if !core.scan_stopped(scan_gen) {
+                            return Ok(());
+                        }
+                        let kind = bt_error_kind(error);
+                        let _ = ev_stop.send(BlePlatformEvent::Log(format!(
+                            "Windows BluetoothLEAdvertisementWatcher stopped abnormally (BluetoothError={})",
+                            kind.label()
+                        )));
+                        backend.on_watcher_stopped(scan_gen, kind, target_guid);
+                        Ok(())
+                    },
+                ))
+                .map_err(|e| format!("Stopped register failed: {e}"))?;
+
+            watcher.Start().map_err(|e| format!("watcher.Start failed: {e}"))?;
+            Ok((watcher, r_token, s_token))
+        })();
+
+        match setup {
+            Ok((watcher, r_token, s_token)) => {
+                let mut guard = lock_win_state(&self.state);
+                if guard.shut_down {
+                    drop(guard);
+                    retire_watcher(Some(watcher), Some(r_token), Some(s_token));
+                    return false;
+                }
+                guard.watcher = Some(watcher);
+                guard.watcher_received_token = Some(r_token);
+                guard.watcher_stopped_token = Some(s_token);
+                guard.scanning_uuid = Some(target_guid);
+                true
+            }
+            Err(e) => {
+                let _ = self
+                    .events
+                    .send(BlePlatformEvent::Log(format!("Windows StartScanning failed: {e}")));
+                false
+            }
+        }
+    }
+
+    /// watcher 被系统异常停掉（核心已经把这一代作废）：清掉 watcher 缓存，然后——
+    /// - 错误本身说明适配器不可用（射频被关 / 被策略禁用 / 不支持）：直接按它上报适配器状态；
+    /// - 其余情况（没带错误、资源被占、未知错误）：先重探射频、按真实状态上报（射频关了上层
+    ///   就此停掉假扫描），射频仍然开着就按退避自动重启 watcher。
+    /// 带等待的收尾都在线程池上，WinRT 回调线程里不等。
+    fn on_watcher_stopped(&self, scan_gen: u64, kind: BtErrorKind, target_guid: GUID) {
+        {
+            let mut guard = lock_win_state(&self.state);
+            if guard.shut_down {
+                return;
+            }
+            // watcher 已经自己停了：丢掉句柄与回调登记，不再 Stop，也不在它自己的回调里注销它。
+            guard.scanning_uuid = None;
+            guard.watcher = None;
+            guard.watcher_received_token = None;
+            guard.watcher_stopped_token = None;
+        }
+        if let Some(state) = kind.adapter_state() {
+            self.core.adapter_state_changed(state);
+            self.recover_radio_if_unlistened();
+            return;
+        }
+        self.schedule_scan_restart(scan_gen, target_guid);
+    }
+
+    fn schedule_scan_restart(&self, scan_gen: u64, target_guid: GUID) {
+        let (Some(weak_self), Some(core)) = (
+            OnceLock::get(&self.weak_self).cloned(),
+            Some(Arc::clone(&self.core)),
+        ) else {
+            return;
+        };
+        let events = self.events.clone();
+        let submitted = self.core.offload(Box::new(move || {
+            let Some(backend) = weak_self.upgrade() else { return };
+            // 先弄清射频的真实状态：关了就上报，不会再重启。
+            let state = backend.read_radio_state();
+            core.adapter_state_changed(state);
+            if state != BleAdapterState::PoweredOn {
+                let _ = events.send(BlePlatformEvent::Log(format!(
+                    "Windows scan (generation {scan_gen}) stopped by the system; radio is {state:?}, not restarting"
+                )));
+                backend.recover_radio_if_unlistened();
+                return;
+            }
+            loop {
+                let Some(delay) = core.scan_restart_delay() else {
+                    let _ = events.send(BlePlatformEvent::Log(format!(
+                        "Windows scan (generation {scan_gen}) stopped by the system and could not be restarted; giving up"
+                    )));
+                    return;
+                };
+                core.sleep(delay);
+                // 上层在这期间另外开过 / 停过扫描，核心就不批这次重启：按上层的意图来。
+                if backend.restart_scanning(target_guid) {
+                    let _ = events.send(BlePlatformEvent::Log(format!(
+                        "Windows scan (generation {scan_gen}) stopped by the system; restarted"
+                    )));
+                    return;
+                }
+                if !backend.core.scan_was_aborted() {
+                    return;
+                }
+            }
+        }));
+        if !submitted {
+            let _ = self.events.send(BlePlatformEvent::Log(format!(
+                "Windows scan (generation {scan_gen}) stopped by the system; restart could not be scheduled"
+            )));
+        }
+    }
 }
 
 impl BlePlatformBackend for WindowsBleBackend {
     fn adapter_state(&self) -> BleAdapterState {
-        lock_win_state(&self.state).adapter_state
+        self.core.adapter_state()
     }
 
     fn can_actively_disconnect_peer(&self) -> bool {
@@ -931,9 +1421,12 @@ impl BlePlatformBackend for WindowsBleBackend {
 
         // Reuse existing GATT service for the same service UUID so restarting advertisement never
         // destroys active links, characteristics, or subscribed clients.
+        if self.core.adapter_state() != BleAdapterState::PoweredOn {
+            return false;
+        }
         let existing = {
             let guard = lock_win_state(&self.state);
-            if guard.shut_down || guard.adapter_state != BleAdapterState::PoweredOn {
+            if guard.shut_down {
                 return false;
             }
             if guard.service_guid == Some(svc_guid) {
@@ -976,6 +1469,9 @@ impl BlePlatformBackend for WindowsBleBackend {
         let mut w_token_partial: Option<i64> = None;
         let mut s_token_partial: Option<i64> = None;
         let mut provider_partial: Option<GattServiceProvider> = None;
+        // `CreateAsync` 报的是适配器级别的错误（射频不可用 / 被策略禁用 / 不支持）时记下类别，
+        // 失败后据此上报适配器状态，上层才分得清是哪一类问题。
+        let mut create_error: Option<BtErrorKind> = None;
 
         let setup: Result<
             (
@@ -991,9 +1487,14 @@ impl BlePlatformBackend for WindowsBleBackend {
             let meta_buf = buffer_from_slice(meta_bytes)?;
             let create_op = GattServiceProvider::CreateAsync(svc_guid)
                 .map_err(|e| format!("GattServiceProvider::CreateAsync start failed: {e}"))?;
-            let create_res = wait_op!(create_op, GATT_SETUP_TIMEOUT)
-                .map_err(|e| format!("GattServiceProvider::CreateAsync failed: {e}"))?;
+            let create_res = wait_op!(create_op, GATT_SETUP_TIMEOUT).map_err(|e| {
+                if let WaitError::Failed(err) = &e {
+                    create_error = Some(hresult_kind(err));
+                }
+                format!("GattServiceProvider::CreateAsync failed: {e}")
+            })?;
             if create_res.Error().ok() != Some(BluetoothError::Success) {
+                create_error = Some(bt_error_kind(create_res.Error().ok()));
                 return Err(format!(
                     "CreateAsync BluetoothError={:?}",
                     create_res.Error().ok()
@@ -1054,8 +1555,7 @@ impl BlePlatformBackend for WindowsBleBackend {
             let in_char = in_res.Characteristic().map_err(|e| e.to_string())?;
             in_char_partial = Some(in_char.clone());
 
-            let weak_w = Arc::downgrade(&self.state);
-            let ev_write = self.events.clone();
+            let weak_core = Arc::downgrade(&self.core);
             let w_token = in_char
                 .WriteRequested(&TypedEventHandler::new(
                     move |_sender: Ref<'_, GattLocalCharacteristic>,
@@ -1080,26 +1580,11 @@ impl BlePlatformBackend for WindowsBleBackend {
                             None
                         };
 
+                        // 身份认不出、后端已停机、或这个客户端被本地撤销过：一律不收（fail-closed）。
                         let mut accepted = false;
                         if let (Some(key), Some(bytes)) = (dev_key, bytes_opt) {
-                            if !bytes.is_empty() {
-                                if let Some(st_arc) = weak_w.upgrade() {
-                                    let mut guard = lock_win_state(&st_arc);
-                                    if !guard.shut_down {
-                                        let st = &mut *guard;
-                                        let pid =
-                                            st.roster.allows_inbound_from(&key, &mut st.next_peer_id);
-                                        if let Some(pid) = pid {
-                                            let _ = ev_write.send(
-                                                BlePlatformEvent::FragmentReceived {
-                                                    peer_id: pid,
-                                                    bytes,
-                                                },
-                                            );
-                                            accepted = true;
-                                        }
-                                    }
-                                }
+                            if let Some(core) = weak_core.upgrade() {
+                                accepted = core.deliver_inbound(&key, bytes);
                             }
                         }
 
@@ -1140,8 +1625,7 @@ impl BlePlatformBackend for WindowsBleBackend {
             let out_char = out_res.Characteristic().map_err(|e| e.to_string())?;
             out_char_partial = Some(out_char.clone());
 
-            let weak_s = Arc::downgrade(&self.state);
-            let ev_sub = self.events.clone();
+            let weak_core = Arc::downgrade(&self.core);
             let s_token = out_char
                 .SubscribedClientsChanged(&TypedEventHandler::new(
                     move |sender: Ref<'_, GattLocalCharacteristic>,
@@ -1149,58 +1633,23 @@ impl BlePlatformBackend for WindowsBleBackend {
                           -> windows::core::Result<()> {
                         let Some(ch) = sender.as_ref() else { return Ok(()); };
                         let Ok(list) = ch.SubscribedClients() else { return Ok(()); };
-                        let mut collected: Vec<(String, GattSubscribedClient, i32)> = Vec::new();
+                        // 只把「谁在场 + 它的句柄 + MTU」报给核心；连上 / 离开的判定与事件都在那边。
+                        let mut present: Vec<SubscribedClientInfo<WinNotifyTarget>> = Vec::new();
                         for client in &list {
                             let Some(session) = client.Session().ok() else { continue; };
                             let Some(key) = session_device_key(&session) else { continue; };
                             let mtu = client_mtu_payload(&client, &session);
-                            collected.push((key, client, mtu));
+                            present.push(SubscribedClientInfo {
+                                key,
+                                target: WinNotifyTarget {
+                                    char: ch.clone(),
+                                    client,
+                                },
+                                mtu_payload: mtu,
+                            });
                         }
-
-                        if let Some(st_arc) = weak_s.upgrade() {
-                            let mut guard = lock_win_state(&st_arc);
-                            if guard.shut_down {
-                                return Ok(());
-                            }
-                            let present_keys: Vec<String> =
-                                collected.iter().map(|(k, _, _)| k.clone()).collect();
-                            let (added, removed) = {
-                                let st = &mut *guard;
-                                st.roster
-                                    .reconcile_subscriptions(&present_keys, &mut st.next_peer_id)
-                            };
-
-                            let active_ids: HashSet<u64> =
-                                guard.roster.subscribed_ids.iter().copied().collect();
-                            guard.subscribed_clients.retain(|pid, _| active_ids.contains(pid));
-
-                            let mut mtu_by_pid: HashMap<u64, i32> = HashMap::new();
-                            for (key, client, mtu) in collected {
-                                let pid_opt = guard
-                                    .roster
-                                    .key_to_id
-                                    .get(&key)
-                                    .copied()
-                                    .filter(|pid| guard.roster.subscribed_ids.contains(pid));
-                                if let Some(pid) = pid_opt {
-                                    mtu_by_pid.insert(pid, mtu);
-                                    guard.subscribed_clients.insert(pid, SubscribedPeer { client, mtu });
-                                }
-                            }
-
-                            for pid in added {
-                                let mtu_payload = mtu_by_pid.get(&pid).copied().unwrap_or(20);
-                                let _ = ev_sub.send(BlePlatformEvent::PeerConnected {
-                                    peer_id: pid,
-                                    mtu_payload,
-                                });
-                            }
-                            for pid in removed {
-                                let _ = ev_sub.send(BlePlatformEvent::PeerDisconnected {
-                                    peer_id: pid,
-                                    reason: "WinRT SubscribedClientsChanged removed client".to_owned(),
-                                });
-                            }
+                        if let Some(core) = weak_core.upgrade() {
+                            core.on_subscriptions_changed(present);
                         }
                         Ok(())
                     },
@@ -1270,6 +1719,13 @@ impl BlePlatformBackend for WindowsBleBackend {
                     in_char_partial.as_ref(),
                     out_char_partial.as_ref(),
                 );
+                // 射频不可用 / 被策略禁用 / 不支持：这就是适配器现在的状态，像射频事件一样上报。
+                if let Some(kind) = create_error {
+                    if let Some(state) = kind.adapter_state() {
+                        self.core.adapter_state_changed(state);
+                        self.recover_radio_if_unlistened();
+                    }
+                }
                 let _ = self
                     .events
                     .send(BlePlatformEvent::Log(format!("Windows StartAdvertising failed: {e}")));
@@ -1297,142 +1753,28 @@ impl BlePlatformBackend for WindowsBleBackend {
         let Ok(target_guid) = parse_guid(service_uuid) else {
             return false;
         };
-        let uuids = match self.char_uuids_for_service(target_guid) {
-            Some(u) => u,
-            None => return false,
-        };
-
-        self.stop_scanning();
-
-        let setup: Result<(BluetoothLEAdvertisementWatcher, i64, i64), String> = (|| {
-            if self.adapter_state() != BleAdapterState::PoweredOn {
-                return Err("Bluetooth adapter not powered on".to_owned());
-            }
-            let watcher = BluetoothLEAdvertisementWatcher::new().map_err(|e| e.to_string())?;
-            watcher
-                .SetScanningMode(BluetoothLEScanningMode::Active)
-                .map_err(|e| e.to_string())?;
-            let filter = watcher.AdvertisementFilter().map_err(|e| e.to_string())?;
-            let adv = filter.Advertisement().map_err(|e| e.to_string())?;
-            adv.ServiceUuids()
-                .map_err(|e| e.to_string())?
-                .Append(target_guid)
-                .map_err(|e| e.to_string())?;
-
-            let weak_w = Arc::downgrade(&self.state);
-            let ev_w = self.events.clone();
-            let r_token = watcher
-                .Received(&TypedEventHandler::new(
-                    move |_w: Ref<'_, BluetoothLEAdvertisementWatcher>,
-                          args: Ref<'_, BluetoothLEAdvertisementReceivedEventArgs>|
-                          -> windows::core::Result<()> {
-                        let Some(a) = args.as_ref() else { return Ok(()); };
-                        let Ok(addr) = a.BluetoothAddress() else { return Ok(()); };
-                        if addr == 0 {
-                            return Ok(());
-                        }
-                        let addr_type = a
-                            .BluetoothAddressType()
-                            .unwrap_or(BluetoothAddressType::Unspecified);
-                        let rssi = a.RawSignalStrengthInDBm().ok();
-                        let Some(st_arc) = weak_w.upgrade() else { return Ok(()); };
-
-                        let spawn_job = {
-                            let mut guard = lock_win_state(&st_arc);
-                            if guard.shut_down || guard.scanning_uuid != Some(target_guid) {
-                                None
-                            } else if guard.in_flight_discoveries.contains(&addr)
-                                || guard.discovered_meta_addrs.contains(&addr)
-                                || guard
-                                    .last_discovery_attempt
-                                    .get(&addr)
-                                    .map(|t| t.elapsed() < DISCOVERY_RETRY_INTERVAL)
-                                    .unwrap_or(false)
-                            {
-                                None
-                            } else {
-                                guard.in_flight_discoveries.insert(addr);
-                                guard.last_discovery_attempt.insert(addr, Instant::now());
-                                guard.addr_types.insert(addr, addr_type);
-                                let pid = if let Some(pid) = guard.addr_to_peer.get(&addr).copied() {
-                                    pid
-                                } else {
-                                    let new_pid = guard.next_peer_id.max(10);
-                                    guard.next_peer_id = new_pid.saturating_add(1);
-                                    guard.addr_to_peer.insert(addr, new_pid);
-                                    guard.peer_to_addr.insert(new_pid, addr);
-                                    new_pid
-                                };
-                                Some((pid, uuids))
-                            }
-                        };
-
-                        if let Some((peer_id, uuids)) = spawn_job {
-                            let weak_job = Arc::downgrade(&st_arc);
-                            let ev_job = ev_w.clone();
-                            let spawned = std::thread::Builder::new()
-                                .name(format!("mds-ble-disc-{peer_id}"))
-                                .spawn(move || {
-                                    run_central_discovery_worker(
-                                        weak_job, ev_job, addr, addr_type, peer_id, uuids, rssi,
-                                    );
-                                });
-                            if spawned.is_err() {
-                                lock_win_state(&st_arc).in_flight_discoveries.remove(&addr);
-                            }
-                        }
-                        Ok(())
-                    },
-                ))
-                .map_err(|e| format!("Received register failed: {e}"))?;
-
-            let ev_stop = self.events.clone();
-            let s_token = watcher
-                .Stopped(&TypedEventHandler::new(
-                    move |_w: Ref<'_, BluetoothLEAdvertisementWatcher>,
-                          args: Ref<'_, BluetoothLEAdvertisementWatcherStoppedEventArgs>|
-                          -> windows::core::Result<()> {
-                        let err = args.as_ref().and_then(|a| a.Error().ok());
-                        if err.is_some() && err != Some(BluetoothError::Success) {
-                            let _ = ev_stop.send(BlePlatformEvent::Log(format!(
-                                "Windows BluetoothLEAdvertisementWatcher stopped with BluetoothError={err:?}"
-                            )));
-                        }
-                        Ok(())
-                    },
-                ))
-                .map_err(|e| format!("Stopped register failed: {e}"))?;
-
-            watcher.Start().map_err(|e| format!("watcher.Start failed: {e}"))?;
-            Ok((watcher, r_token, s_token))
-        })();
-
-        match setup {
-            Ok((watcher, r_token, s_token)) => {
-                let mut guard = lock_win_state(&self.state);
-                if guard.shut_down {
-                    return false;
-                }
-                guard.watcher = Some(watcher);
-                guard.watcher_received_token = Some(r_token);
-                guard.watcher_stopped_token = Some(s_token);
-                guard.scanning_uuid = Some(target_guid);
-                guard.target_service_guid = Some(target_guid);
-                guard.discovered_meta_addrs.clear();
-                guard.last_discovery_attempt.clear();
-                true
-            }
-            Err(e) => {
-                let _ = self
-                    .events
-                    .send(BlePlatformEvent::Log(format!("Windows StartScanning failed: {e}")));
-                false
-            }
+        if self.char_uuids_for_service(target_guid).is_none() {
+            return false;
         }
+        // 上层明确要求的一次扫描：自动重启的预算从这里重新起算。
+        self.core.note_scan_requested();
+        // 先让核心换代（旧扫描的在途发现结果从此作废），再停旧 watcher、起新的。
+        self.stop_scanning();
+        let Some(scan_gen) = self.core.start_scan(target_guid.to_u128()) else {
+            return false;
+        };
+        let launched = self.launch_watcher(target_guid, scan_gen);
+        if !launched {
+            self.core.scan_launch_failed(false);
+        }
+        launched
     }
 
     fn stop_scanning(&self) {
-        let (watcher, r_token, s_token) = {
+        // 先让核心把这一代扫描作废（在途的发现结果回来时直接丢弃），再停 watcher。
+        // 地址簿留在核心里：停扫之后对刚发现的对端 open_link 照样能建链。
+        self.core.stop_scan();
+        let retired = {
             let mut guard = lock_win_state(&self.state);
             guard.scanning_uuid = None;
             (
@@ -1441,442 +1783,53 @@ impl BlePlatformBackend for WindowsBleBackend {
                 guard.watcher_stopped_token.take(),
             )
         };
-        if let Some(w) = watcher {
-            if let Some(t) = r_token {
-                let _ = w.RemoveReceived(t);
-            }
-            if let Some(t) = s_token {
-                let _ = w.RemoveStopped(t);
-            }
-            let _ = w.Stop();
-        }
+        retire_watcher(retired.0, retired.1, retired.2);
     }
 
     fn open_link(&self, peer_id: u64) -> bool {
-        if self.is_peripheral {
-            return false;
-        }
-        if self.adapter_state() != BleAdapterState::PoweredOn {
-            return false;
-        }
-
-        {
-            let guard = lock_win_state(&self.state);
-            if let Some(p) = guard.central_peers.get(&peer_id) {
-                if p.link_open {
-                    return true;
-                }
-            }
-        }
-
-        let needs_resolve = {
-            let guard = lock_win_state(&self.state);
-            !guard.central_peers.contains_key(&peer_id)
-        };
-        if needs_resolve {
-            let resolve_info = {
-                let guard = lock_win_state(&self.state);
-                guard.peer_to_addr.get(&peer_id).and_then(|addr| {
-                    let svc_guid = guard.target_service_guid?;
-                    let uuids = self.char_uuids_for_service(svc_guid)?;
-                    let addr_type = guard
-                        .addr_types
-                        .get(addr)
-                        .copied()
-                        .unwrap_or(BluetoothAddressType::Unspecified);
-                    Some((*addr, addr_type, uuids))
-                })
-            };
-            let Some((addr, addr_type, uuids)) = resolve_info else {
-                let _ = self.events.send(BlePlatformEvent::Log(format!(
-                    "Windows open_link({peer_id}) failed: unknown peer address"
-                )));
-                return false;
-            };
-            match resolve_central_gatt(addr, addr_type, uuids) {
-                Ok(res) => {
-                    let mut guard = lock_win_state(&self.state);
-                    if guard.shut_down {
-                        return false;
-                    }
-                    guard.central_peers.entry(peer_id).or_insert_with(|| WinCentralPeer {
-                        addr,
-                        link_gen: 0,
-                        device: res.device,
-                        session: res.session,
-                        write_char: res.write_char,
-                        notify_char: res.notify_char,
-                        mtu_payload: res.mtu_payload,
-                        notify_token: None,
-                        conn_token: None,
-                        in_flight_write: false,
-                        link_open: false,
-                    });
-                    guard.discovered_meta_addrs.insert(addr);
-                }
-                Err(e) => {
-                    let _ = self.events.send(BlePlatformEvent::Log(format!(
-                        "Windows open_link({peer_id}) GATT resolve failed: {e}"
-                    )));
-                    return false;
-                }
-            }
-        }
-
-        let (device, notify_char, session, fallback_mtu, addr, link_gen) = {
-            let mut guard = lock_win_state(&self.state);
-            let Some(p) = guard.central_peers.get(&peer_id) else {
-                return false;
-            };
-            let info = (
-                p.device.clone(),
-                p.notify_char.clone(),
-                p.session.clone(),
-                p.mtu_payload,
-                p.addr,
-            );
-            let gen = guard.next_link_gen.max(1);
-            guard.next_link_gen = gen.saturating_add(1);
-            (info.0, info.1, info.2, info.3, info.4, gen)
-        };
-        if let Some(s) = &session {
-            let _ = s.SetMaintainConnection(true);
-        }
-
-        let weak_n = Arc::downgrade(&self.state);
-        let ev_n = self.events.clone();
-        let Ok(n_token) = notify_char.ValueChanged(&TypedEventHandler::new(
-            move |_ch: Ref<'_, GattCharacteristic>,
-                  args: Ref<'_, GattValueChangedEventArgs>|
-                  -> windows::core::Result<()> {
-                let Some(a) = args.as_ref() else { return Ok(()); };
-                let Ok(buf) = a.CharacteristicValue() else { return Ok(()); };
-                let Ok(bytes) = slice_from_buffer(&buf) else { return Ok(()); };
-                if bytes.is_empty() {
-                    return Ok(());
-                }
-                if let Some(st_arc) = weak_n.upgrade() {
-                    let guard = lock_win_state(&st_arc);
-                    if guard.shut_down {
-                        return Ok(());
-                    }
-                    let active = guard
-                        .central_peers
-                        .get(&peer_id)
-                        .map(|p| p.link_open && p.link_gen == link_gen)
-                        .unwrap_or(false);
-                    if active {
-                        let _ = ev_n.send(BlePlatformEvent::FragmentReceived {
-                            peer_id,
-                            bytes,
-                        });
-                    }
-                }
-                Ok(())
-            },
-        )) else {
-            return false;
-        };
-
-        let weak_d = Arc::downgrade(&self.state);
-        let ev_d = self.events.clone();
-        let Ok(c_token) = device.ConnectionStatusChanged(&TypedEventHandler::new(
-            move |dev: Ref<'_, BluetoothLEDevice>,
-                  _args: Ref<'_, IInspectable>|
-                  -> windows::core::Result<()> {
-                let disconnected = dev
-                    .as_ref()
-                    .and_then(|d| d.ConnectionStatus().ok())
-                    .map(|s| s == BluetoothConnectionStatus::Disconnected)
-                    .unwrap_or(false);
-                if disconnected {
-                    if let Some(st_arc) = weak_d.upgrade() {
-                        remove_central_peer(
-                            &st_arc,
-                            &ev_d,
-                            peer_id,
-                            Some(link_gen),
-                            "WinRT ConnectionStatusChanged(Disconnected)",
-                            true,
-                        );
-                    }
-                }
-                Ok(())
-            },
-        )) else {
-            let _ = notify_char.RemoveValueChanged(n_token);
-            return false;
-        };
-
-        let (old_n, old_c, alive) = {
-            let mut guard = lock_win_state(&self.state);
-            let shut = guard.shut_down;
-            match guard.central_peers.get_mut(&peer_id) {
-                Some(p) if !shut => {
-                    p.link_gen = link_gen;
-                    let old_n = p.notify_token.replace(n_token);
-                    let old_c = p.conn_token.replace(c_token);
-                    (old_n, old_c, true)
-                }
-                _ => (None, None, false),
-            }
-        };
-        if let Some(t) = old_n {
-            let _ = notify_char.RemoveValueChanged(t);
-        }
-        if let Some(t) = old_c {
-            let _ = device.RemoveConnectionStatusChanged(t);
-        }
-        if !alive {
-            let _ = notify_char.RemoveValueChanged(n_token);
-            let _ = device.RemoveConnectionStatusChanged(c_token);
-            return false;
-        }
-
-        let cccd_res = notify_char
-            .WriteClientCharacteristicConfigurationDescriptorAsync(
-                GattClientCharacteristicConfigurationDescriptorValue::Notify,
-            )
-            .ok()
-            .map(|op| wait_op!(op, CCCD_TIMEOUT));
-        let cccd_ok = matches!(
-            cccd_res,
-            Some(Ok(st)) if st == GattCommunicationStatus::Success
-        );
-        if !cccd_ok {
-            let mut guard = lock_win_state(&self.state);
-            if let Some(p) = guard.central_peers.get_mut(&peer_id) {
-                p.notify_token = None;
-                p.conn_token = None;
-            }
-            drop(guard);
-            let _ = notify_char.RemoveValueChanged(n_token);
-            let _ = device.RemoveConnectionStatusChanged(c_token);
-            let _ = self.events.send(BlePlatformEvent::Log(format!(
-                "Windows open_link({peer_id}) CCCD Notify subscribe failed"
-            )));
-            return false;
-        }
-
-        let mtu_payload = central_mtu_payload(&session, fallback_mtu);
-        let opened = {
-            let mut guard = lock_win_state(&self.state);
-            if guard.shut_down || guard.adapter_state != BleAdapterState::PoweredOn {
-                false
-            } else if let Some(p) = guard.central_peers.get_mut(&peer_id) {
-                if p.link_gen != link_gen {
-                    false
-                } else {
-                    p.link_open = true;
-                    p.mtu_payload = mtu_payload;
-                    p.addr = addr;
-                    let _ = self.events.send(BlePlatformEvent::PeerConnected {
-                        peer_id,
-                        mtu_payload,
-                    });
-                    true
-                }
-            } else {
-                false
-            }
-        };
-        if opened {
-            true
-        } else {
-            remove_central_peer(
-                &self.state,
-                &self.events,
-                peer_id,
-                Some(link_gen),
-                "open_link closed before connect completed",
-                false,
-            );
-            false
-        }
+        // #551：只登记「开始建链」就返回；解析 GATT、订阅 CCCD 在链路线程池上跑，
+        // 结束时恰好发一条 PeerConnected 或 PeerDisconnected。调用线程（可能在 FFI 锁内）不等。
+        self.core.open_link(peer_id)
     }
 
     fn close_link(&self, peer_id: u64) {
         if self.is_peripheral {
-            let mut guard = lock_win_state(&self.state);
-            guard.roster.close_local(peer_id);
-            guard.subscribed_clients.remove(&peer_id);
+            self.core.close_client(peer_id);
             return;
         }
-
-        let (was_open, removed) = {
-            let mut guard = lock_win_state(&self.state);
-            let mut r = guard.central_peers.remove(&peer_id);
-            let mut was_open = false;
-            if let Some(p) = r.as_mut() {
-                guard.discovered_meta_addrs.remove(&p.addr);
-                was_open = p.link_open;
-                p.link_open = false;
-                p.in_flight_write = false;
-                if was_open {
-                    let _ = self.events.send(BlePlatformEvent::PeerDisconnected {
-                        peer_id,
-                        reason: "Closed by local close_link request".to_owned(),
-                    });
-                }
-            }
-            (was_open, r)
-        };
-        if let Some(mut p) = removed {
-            if let Some(t) = p.notify_token.take() {
-                let _ = p.notify_char.RemoveValueChanged(t);
-            }
-            if let Some(t) = p.conn_token.take() {
-                let _ = p.device.RemoveConnectionStatusChanged(t);
-            }
-            if was_open {
-                // Politely clear CCCD Notify so remote Peripheral sees unsubscribe promptly,
-                // then close GATT session & device to release the BLE link on Windows.
-                if let Ok(op) = p.notify_char.WriteClientCharacteristicConfigurationDescriptorAsync(
-                    GattClientCharacteristicConfigurationDescriptorValue::None,
-                ) {
-                    let _ = wait_op!(op, UNSUBSCRIBE_TIMEOUT);
-                }
-            }
-            if let Some(s) = &p.session {
-                let _ = s.SetMaintainConnection(false);
-                let _ = s.Close();
-            }
-            let _ = p.device.Close();
-        }
+        // 取消进行中的建链，或摘掉已打开的链路；句柄的收尾由核心交给传输层丢到线程池上，
+        // 所以带等待的 CCCD 清除也不在调用线程上做。
+        self.core
+            .tear_link(peer_id, None, "Closed by local close_link request");
     }
 
     fn write_fragment(&self, peer_id: u64, fragment: &[u8]) -> BleWriteResult {
-        if fragment.is_empty() {
-            return BleWriteResult::Unavailable;
-        }
-        if self.adapter_state() != BleAdapterState::PoweredOn {
-            return BleWriteResult::Unavailable;
-        }
-
-        if self.is_peripheral {
-            let Ok(buf) = buffer_from_slice(fragment) else {
-                return BleWriteResult::Unavailable;
-            };
-            let (ch, client) = {
-                let guard = lock_win_state(&self.state);
-                if guard.shut_down || !guard.roster.subscribed_ids.contains(&peer_id) {
-                    return BleWriteResult::Unavailable;
-                }
-                let (Some(ch), Some(sub)) =
-                    (&guard.notify_local, guard.subscribed_clients.get(&peer_id))
-                else {
-                    return BleWriteResult::Unavailable;
-                };
-                (ch.clone(), sub.client.clone())
-            };
-            // Strict single-client unicast: always pass the exact target GattSubscribedClient handle
-            // to the 2-argument NotifyValueForSubscribedClientAsync, never the 1-argument broadcast API.
-            let Ok(op) = ch.NotifyValueForSubscribedClientAsync(&buf, &client) else {
-                return BleWriteResult::Unavailable;
-            };
-            let ok = wait_op!(op, PERIPH_NOTIFY_TIMEOUT)
-                .ok()
-                .and_then(|r| r.Status().ok())
-                .map(|st| st == GattCommunicationStatus::Success)
-                .unwrap_or(false);
-            if ok {
-                BleWriteResult::Accepted
-            } else {
-                BleWriteResult::Unavailable
-            }
-        } else {
-            let job = {
-                let mut guard = lock_win_state(&self.state);
-                if guard.shut_down {
-                    return BleWriteResult::Unavailable;
-                }
-                let Some(p) = guard.central_peers.get_mut(&peer_id) else {
-                    return BleWriteResult::Unavailable;
-                };
-                if !p.link_open {
-                    return BleWriteResult::Unavailable;
-                }
-                if p.in_flight_write {
-                    return BleWriteResult::Backpressured;
-                }
-                p.in_flight_write = true;
-                CentralWriteJob {
-                    peer_id,
-                    link_gen: p.link_gen,
-                    write_char: p.write_char.clone(),
-                    bytes: fragment.to_vec(),
-                }
-            };
-            let sent = {
-                let tx_guard = self.write_tx.lock().unwrap_or_else(|e| e.into_inner());
-                match tx_guard.as_ref() {
-                    Some(tx) => tx.send(job).is_ok(),
-                    None => false,
-                }
-            };
-            if !sent {
-                if let Some(p) = lock_win_state(&self.state)
-                    .central_peers
-                    .get_mut(&peer_id)
-                {
-                    p.in_flight_write = false;
-                }
-                return BleWriteResult::Unavailable;
-            }
-            BleWriteResult::Accepted
-        }
+        // #549 / #550：两种角色的在途登记都在核心里，平台写永远在线程池的工作线程上等。
+        self.core.write_fragment(peer_id, fragment)
     }
 
     fn negotiated_mtu_payload(&self, peer_id: u64) -> i32 {
         if self.is_peripheral {
-            let guard = lock_win_state(&self.state);
-            guard
-                .subscribed_clients
-                .get(&peer_id)
-                .map(|sub| {
-                    sub.client
-                        .Session()
-                        .ok()
-                        .map(|s| client_mtu_payload(&sub.client, &s))
-                        .unwrap_or(sub.mtu)
-                })
-                .unwrap_or(20)
+            self.core.client_mtu(peer_id).unwrap_or(20)
         } else {
-            let (session, fallback) = {
-                let guard = lock_win_state(&self.state);
-                match guard.central_peers.get(&peer_id) {
-                    Some(p) => (p.session.clone(), p.mtu_payload),
-                    None => return 20,
-                }
-            };
-            central_mtu_payload(&session, fallback)
+            self.core.link_mtu(peer_id).unwrap_or(20)
         }
     }
 
     fn shutdown(&self) {
+        // 先让核心关门：此后所有迟到回调（在途写完成、建链完成、订阅变化、射频事件）一律作废，
+        // 已打开链路的句柄同步交还（不再清 CCCD）。
+        self.core.shutdown();
         self.stop_scanning();
-        {
-            let mut tx_guard = self.write_tx.lock().unwrap_or_else(|e| e.into_inner());
-            tx_guard.take();
-        }
 
-        let (radio, radio_token, provider, in_char, out_char, w_token, s_token, central_peers) = {
+        let (radio, radio_token, provider, in_char, out_char, w_token, s_token) = {
             let mut guard = lock_win_state(&self.state);
             if guard.shut_down {
                 return;
             }
             guard.shut_down = true;
             guard.service_guid = None;
-            guard.target_service_guid = None;
             guard.meta_char = None;
-            guard.subscribed_clients.clear();
-            guard.roster = ClientRoster::default();
-            guard.addr_to_peer.clear();
-            guard.peer_to_addr.clear();
-            guard.addr_types.clear();
-            guard.in_flight_discoveries.clear();
-            guard.discovered_meta_addrs.clear();
-            guard.last_discovery_attempt.clear();
             (
                 guard.radio.take(),
                 guard.radio_state_token.take(),
@@ -1885,7 +1838,6 @@ impl BlePlatformBackend for WindowsBleBackend {
                 guard.notify_local.take(),
                 guard.write_token.take(),
                 guard.sub_token.take(),
-                std::mem::take(&mut guard.central_peers),
             )
         };
 
@@ -1901,9 +1853,6 @@ impl BlePlatformBackend for WindowsBleBackend {
         if let Some(p) = provider {
             let _ = p.StopAdvertising();
         }
-        for (_, peer) in central_peers {
-            cleanup_central_peer_handles(&peer);
-        }
     }
 }
 
@@ -1916,6 +1865,7 @@ impl Drop for WindowsBleBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
@@ -2019,49 +1969,36 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
+    /// WinRT 枚举 → 中性类别（#552）。只跑在 Windows runner 上；每个类别映射成什么适配器
+    /// 状态在 win_core 的 adapter_tests 里三平台验证。
     #[test]
-    fn client_roster_preserves_strict_identity_and_unicast_membership() {
-        let mut roster = ClientRoster::default();
-        let mut next_id = 10u64;
+    fn winrt_error_enums_map_to_the_neutral_kinds() {
+        assert_eq!(radio_kind(RadioState::On), RadioKind::On);
+        assert_eq!(radio_kind(RadioState::Off), RadioKind::Off);
+        assert_eq!(radio_kind(RadioState::Disabled), RadioKind::Disabled);
+        assert_eq!(radio_kind(RadioState::Unknown), RadioKind::Unknown);
 
-        // Empty/unknown identity keys never allocate or collapse into a default peer id.
-        assert_eq!(roster.id_for_key("", &mut next_id), None);
-        assert_eq!(roster.allows_inbound_from("", &mut next_id), None);
+        assert_eq!(bt_error_kind(None), BtErrorKind::Unknown);
+        for (err, kind) in [
+            (BluetoothError::Success, BtErrorKind::Success),
+            (BluetoothError::RadioNotAvailable, BtErrorKind::RadioNotAvailable),
+            (BluetoothError::ResourceInUse, BtErrorKind::ResourceInUse),
+            (BluetoothError::DeviceNotConnected, BtErrorKind::DeviceNotConnected),
+            (BluetoothError::OtherError, BtErrorKind::OtherError),
+            (BluetoothError::DisabledByPolicy, BtErrorKind::DisabledByPolicy),
+            (BluetoothError::NotSupported, BtErrorKind::NotSupported),
+            (BluetoothError::DisabledByUser, BtErrorKind::DisabledByUser),
+            (BluetoothError::ConsentRequired, BtErrorKind::ConsentRequired),
+            (BluetoothError::TransportNotSupported, BtErrorKind::TransportNotSupported),
+        ] {
+            assert_eq!(bt_error_kind(Some(err)), kind, "{kind:?}");
+        }
 
-        let a = roster.id_for_key("device-A", &mut next_id).unwrap();
-        let b = roster.id_for_key("device-B", &mut next_id).unwrap();
-        assert_ne!(a, b);
-        assert_eq!(roster.id_for_key("device-A", &mut next_id), Some(a));
-
-        let (added, removed) = roster.reconcile_subscriptions(
-            &["device-B".to_owned(), "device-A".to_owned(), "device-A".to_owned()],
-            &mut next_id,
-        );
-        assert_eq!(added, vec![a, b]);
-        assert!(removed.is_empty());
-
-        // Member B leaves: only B is removed, A remains untouched.
-        let (added2, removed2) =
-            roster.reconcile_subscriptions(&["device-A".to_owned()], &mut next_id);
-        assert!(added2.is_empty());
-        assert_eq!(removed2, vec![b]);
-        assert!(roster.subscribed_ids.contains(&a));
-        assert!(!roster.subscribed_ids.contains(&b));
-
-        // Local close on A suppresses inbound fragments and prevents auto re-add until real unsubscribe.
-        assert!(roster.close_local(a));
-        assert_eq!(roster.allows_inbound_from("device-A", &mut next_id), None);
-        let (added3, removed3) =
-            roster.reconcile_subscriptions(&["device-A".to_owned()], &mut next_id);
-        assert!(added3.is_empty() && removed3.is_empty());
-        assert!(!roster.subscribed_ids.contains(&a));
-
-        // Genuine unsubscribe clears latch; subsequent re-subscribe reuses the same stable peer id.
-        let _ = roster.reconcile_subscriptions(&[], &mut next_id);
-        assert_eq!(roster.allows_inbound_from("device-A", &mut next_id), Some(a));
-        let (added4, _) =
-            roster.reconcile_subscriptions(&["device-A".to_owned()], &mut next_id);
-        assert_eq!(added4, vec![a]);
+        // E_ACCESSDENIED 是权限问题；别的 HRESULT 不猜。
+        let denied = windows::core::Error::from(windows::core::HRESULT::from_win32(5));
+        assert_eq!(hresult_kind(&denied), BtErrorKind::AccessDenied);
+        let other = windows::core::Error::from(windows::core::HRESULT::from_win32(997));
+        assert_eq!(hresult_kind(&other), BtErrorKind::Unknown);
     }
 
     #[test]
@@ -2114,42 +2051,5 @@ mod tests {
         periph.stop_advertising();
         central.shutdown();
         central.shutdown();
-    }
-
-    #[test]
-    fn windows_source_enforces_strict_unicast_and_service_lifetime_contracts() {
-        let src = include_str!("windows.rs");
-        // Split needles via concat! so this test's own source never matches include_str! self-search.
-        // 1-arg NotifyValueAsync notifies every subscriber; it must never be used.
-        let broadcast_notify = concat!(".NotifyValue", "Async(");
-        assert!(!src.contains(broadcast_notify));
-        assert!(src.contains("NotifyValueForSubscribedClientAsync"));
-
-        // stop_advertising must never drop/take provider or clear subscribers or close handles.
-        let stop_start = src.find("    fn stop_advertising(&self) {").unwrap();
-        let stop_end = src[stop_start..].find("    fn start_scanning(").unwrap() + stop_start;
-        let stop_body = &src[stop_start..stop_end];
-        assert!(stop_body.contains("StopAdvertising()"));
-        for forbidden in [".take()", "None", "clear()", ".remove(", "Close(", "Remove"] {
-            assert!(
-                !stop_body.contains(forbidden),
-                "stop_advertising must not contain {forbidden}"
-            );
-        }
-
-        // Legacy IAsyncOperation::get() is removed in windows 0.62.2; all handlers must be removable.
-        let legacy_get = concat!(".g", "et()");
-        assert!(!src.contains(legacy_get));
-        for remove_api in [
-            "RemoveValueChanged",
-            "RemoveConnectionStatusChanged",
-            "RemoveWriteRequested",
-            "RemoveSubscribedClientsChanged",
-            "RemoveStateChanged",
-            "RemoveReceived",
-            "RemoveStopped",
-        ] {
-            assert!(src.contains(remove_api), "missing {remove_api}");
-        }
     }
 }
