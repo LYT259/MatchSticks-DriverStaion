@@ -755,3 +755,22 @@ public extension MatchRoomEmergencyPeerState {
         }
     }
 }
+
+public extension MatchRoomEmergencyLinkKind {
+    /// 与 MSRM v2 P2 `MatchRoomMultilinkPath.Kind` 1:1 映射。
+    init(_ pathKind: MatchRoomMultilinkPath.Kind) {
+        switch pathKind {
+        case .ethernet: self = .ethernet
+        case .wifi: self = .wifi
+        case .bluetooth: self = .bluetooth
+        }
+    }
+
+    var msrmV2PathKind: MatchRoomMultilinkPath.Kind {
+        switch self {
+        case .ethernet: return .ethernet
+        case .wifi: return .wifi
+        case .bluetooth: return .bluetooth
+        }
+    }
+}

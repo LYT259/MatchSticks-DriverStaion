@@ -529,7 +529,8 @@ func radioProbeTests() {
 
     // 关闭监听 → RST（Connection refused）。2026-10-31 真机实测 OM5P:80 活着但拒绝：
     // ECONNREFUSED 证明 radio 主机在线，必须仍判可达；黑洞/超时路径的不可达判定
-    // 由 OM5PReadinessTests.radioProbeClassification 覆盖。
+    // 由 OM5PReadinessTests.radioProbeClassification 覆盖，超时去抖的逐拍断言在
+    // RadioProbeStabilityTests。
     let attemptsBeforeClose = probe.probeAttempts
     SocketCompat.closeSocket(listener)
     check(waitUntil(8.0) { probe.probeAttempts >= attemptsBeforeClose + 2 }, "关闭后新探测已运行")

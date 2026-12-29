@@ -881,10 +881,14 @@ public final class DSClient {
     /// connect——这两个选项不约束 connect 本身，黑洞链路会挂到内核 TCP 超时（~75s），且把
     /// ECONNREFUSED 与其他失败一并吞成 -1，OM5P 在线时的 RST 被误判离线
     /// （engineering-log/2026.10.31.md root cause ①）。
+    ///
+    /// `socketPreparation`：绑定与 connect 之前对新套接字的附加设置，默认 nil。只有 Radio 探测用它
+    /// 关闭 TCP ECN 发起（#545）；机器人 TCP 建链、NT4 等调用方不传，行为不变。
     public static func boundedTCPConnect(
         to ip: String, port: UInt16, timeout: Double,
         strictInterfaceBinding: Bool = false,
-        bindProvider: (Int32, String) -> DirectInterface.BindResult = DirectInterface.bind
+        bindProvider: (Int32, String) -> DirectInterface.BindResult = DirectInterface.bind,
+        socketPreparation: ((Int32) -> Void)? = nil
     ) -> TCPConnectOutcome {
         guard var addr = SocketCompat.address(ip, port: port) else {
             return .error(errno: SocketCompat.einval)
@@ -897,6 +901,7 @@ public final class DSClient {
             SocketCompat.closeSocket(fd)
             return .error(errno: e)
         }
+        socketPreparation?(fd)
         switch bindProvider(fd, ip) {
         case .bound:
             break
