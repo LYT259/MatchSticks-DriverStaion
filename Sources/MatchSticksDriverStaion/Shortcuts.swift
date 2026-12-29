@@ -459,7 +459,7 @@ final class ShortcutManager: NSObject {
                 textFocused: textFocused, commandModified: commandModified) else { return false }
             lastHandled[code] = timestamp
             switch action {
-            case .estop: model.triggerEstop()
+            case .estop: model.triggerEstop(source: source == .session ? .globalShortcut : .localShortcut)
             case .disable: model.setEnabled(false)
             case .autonomousStop: model.aStop()
             }
