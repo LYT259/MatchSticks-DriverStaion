@@ -243,23 +243,25 @@ final class ConnectionDraft {
 
     func load(from model: DSModel) {
         loading = true
-        targetText = model.manualIP.isEmpty ? String(model.teamNumber) : model.manualIP
+        let activeManualIP = model.effectiveManualIP
+        targetText = activeManualIP.isEmpty ? String(model.teamNumber) : activeManualIP
         radioIPText = model.manualRadioIP
-        protocolKind = model.protocolKind
+        protocolKind = model.effectiveProtocolKind
         userEdited = false
         loading = false
     }
 
     func hasChanges(comparedTo model: DSModel) -> Bool {
-        guard protocolKind == model.protocolKind,
+        guard protocolKind == model.effectiveProtocolKind,
               let target = parsedTarget,
               let radioTarget = parsedRadioTarget else { return true }
+        let activeManualIP = model.effectiveManualIP
         let targetChanged: Bool
         switch target {
         case .team(let team):
-            targetChanged = team != model.teamNumber || !model.manualIP.isEmpty
+            targetChanged = team != model.teamNumber || !activeManualIP.isEmpty
         case .manualIP(let ip):
-            targetChanged = ip != model.manualIP
+            targetChanged = ip != activeManualIP
         }
         let radioChanged: Bool
         switch radioTarget {
@@ -271,22 +273,16 @@ final class ConnectionDraft {
         return targetChanged || radioChanged
     }
 
+    @discardableResult
     func apply(to model: DSModel) -> Bool {
-        guard let target = parsedTarget, let radioTarget = parsedRadioTarget else { return false }
-        switch target {
-        case .team(let team):
-            if model.teamNumber != team { model.teamNumber = team }
-            if !model.manualIP.isEmpty { model.manualIP = "" }
-        case .manualIP(let ip):
-            if model.manualIP != ip { model.manualIP = ip }
-        }
-        switch radioTarget {
-        case .automatic:
-            if !model.manualRadioIP.isEmpty { model.manualRadioIP = "" }
-        case .manualIP(let ip):
-            if model.manualRadioIP != ip { model.manualRadioIP = ip }
-        }
-        return true
+        guard !model.uiConnectionEditingLocked,
+              let target = parsedTarget,
+              let radioTarget = parsedRadioTarget else { return false }
+        return model.applyConnectionSettings(
+            target: target,
+            protocolKind: protocolKind,
+            radioTarget: radioTarget
+        )
     }
 }
 
