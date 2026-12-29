@@ -457,6 +457,12 @@ runTest("webuiAdmission", webuiAdmissionTests)
 runTest("nt4LargeFrameAccepted", nt4LargeFrameAcceptedTests)
 runTest("loopbackIntegration", loopbackIntegrationTest)
 runTest("dateTagLifecycle", dateTagLifecycleTests)
+// #544：UDP 接收路径诊断计数、同端口具体地址占用（macOS 可稳定复现 DS 侧特征）、目标往返切换、对端不应答
+runTest("udpSilenceDiagnosticsMode", udpSilenceDiagnosticsModeTests)
+runTest("udpReceiveDiagnosticsFilterStages", udpReceiveDiagnosticsFilterStagesTests)
+runTest("udpSpecificAddressHijack", udpSpecificAddressHijackTests)
+runTest("udpTargetRoundTrip", udpTargetRoundTripTests)
+runTest("udpResponderSilent", udpResponderSilentTests)
 runTest("niTelemetryRotation", niTelemetryRotationTests)
 runTest("niTelemetryResponderLifecycle", niTelemetryResponderLifecycleTests)
 runTest("refreshConnectionDecision", refreshConnectionDecisionTests)
@@ -468,6 +474,8 @@ runTest("timeoutSequencerTests", timeoutSequencerTests)
 runTest("practiceCountdown", practiceCountdownTests)
 runAllPhase4Tests()
 runAllOM5PReadinessTests()
+// Radio 探测离线判定（#545）：虚拟时间驱动状态机 + 重放 2026-12-25 台架时间序列 + 隔离回环
+runAllRadioProbeStabilityTests()
 // Tauri 壳安全对等（ADR-0021）：CoreBridge 后端门禁 / 运行态锁 / 停机键 / 生命周期失能 / 看门狗与机器人急停回环
 runAllCoreBridgeSafetyTests()
 // 联机练习房间接入控制宿主（ADR-0024）：Ready 与同步开赛的本地安全门、房间时间线、最坏工况同步失能
@@ -576,6 +584,7 @@ runTest("matchRoomSafetyManualResetBoundary", matchRoomSafetyManualResetBoundary
 runTest("matchRoomSafetyStopSemanticsAndCoreLoop", matchRoomSafetyStopSemanticsAndCoreLoopTests)
 runTest("matchRoomSafetyReadOnlyContract", matchRoomSafetyReadOnlyContractTests)
 runTest("matchRoomSafetyMSRMv2WireIntegration", matchRoomSafetyMSRMv2WireIntegrationTests)
+runTest("matchRoomSafetyP2AggregatorBridge", matchRoomSafetyP2AggregatorBridgeTests)
 // MSRM v2 Stage P2：纯链路注册表、路由与流控（ADR-0031）
 runTest("matchRoomMultilinkPathRegistry", matchRoomMultilinkPathRegistryTests)
 runTest("matchRoomMultilinkRouter", matchRoomMultilinkRouterTests)

@@ -155,6 +155,11 @@ struct UIStateTests {
             finish("MatchSticks Driver Station safety state")
         }
 
+        if CommandLine.arguments.contains("--simulator-connection-only") {
+            builtInSimulatorConnectionTests(check)
+            finish("Built-in simulator connection restore")
+        }
+
         if let index = CommandLine.arguments.firstIndex(of: "--ui-reference"), index + 1 < CommandLine.arguments.count {
             let directory = URL(fileURLWithPath: CommandLine.arguments[index + 1])
             let result = UiReferenceSnapshots.render(into: directory)
@@ -2320,6 +2325,9 @@ struct UIStateTests {
               englishTable.contains("\"已请求打开系统设置；若未跳转到对应页面，请按上方路径进入。\" = \"Requested to open System Settings; if the right pane didn't come up, follow the path above.\";"),
               "the Privacy & Security button and request wording have English translations")
 
+        // 内置模拟器临时目标与连接设置恢复（#543）
+        builtInSimulatorConnectionTests(check)
+
         // 整轮运行的最后：所有登记过的测试 suite 必须连同 plist 一起消失（任何一个仍在都算失败）
         let leftoverSuites = TestSettingsSuite.deleteAll()
         check(leftoverSuites.isEmpty,
@@ -2410,7 +2418,7 @@ private func renderedAllianceSelectionMatches(_ station: AllianceStation, red: C
 
 /// ImageRenderer 对 ScrollView 不出内容；整页用真实离屏窗口布局后 cacheDisplay 捕获（1 px = 1 pt）。
 @MainActor
-private func windowRenderedBitmap<V: View>(_ view: V, width: Int, height: Int) -> NSBitmapImageRep? {
+func windowRenderedBitmap<V: View>(_ view: V, width: Int, height: Int) -> NSBitmapImageRep? {
     let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: width, height: height),
                           styleMask: [], backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false

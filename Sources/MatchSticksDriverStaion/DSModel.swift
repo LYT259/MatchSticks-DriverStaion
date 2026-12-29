@@ -276,10 +276,12 @@ final class DSModel {
         nt4Server: NT4Server = NT4Server(port: 6767),
         nt4ServerStartForTest: (() -> Void)? = nil,
         client: DSClient = DSClient(),
-        aiConfiguration: AIDesktopConfiguration? = nil
+        aiConfiguration: AIDesktopConfiguration? = nil,
+        builtInSimulator: BuiltInSimulatorController? = nil
     ) {
         self.client = client
         self.aiHost = AIDesktopHost(configuration: aiConfiguration ?? AIDesktopConfiguration())
+        self.builtInSimulator = builtInSimulator ?? BuiltInSimulatorController()
         shortcuts = ShortcutManager(tap: globalStopTap ?? SessionStopTap())
         settings = SettingsStore(defaults: settingsDefaults ?? Self.resolvedSettingsDefaults())
         persistenceAllowed = persistenceEnabled ?? !Self.isAutoSim
@@ -289,6 +291,7 @@ final class DSModel {
         configureAppIcon?(appIconCenter)
         restoreIconPreferences()
         shortcuts.model = self
+        wireBuiltInSimulator()
         wireAIHostAndClient()
     }
 
@@ -334,10 +337,154 @@ final class DSModel {
 
     // MARK: 连接与配置
 
+    let builtInSimulator: BuiltInSimulatorController
+    private var isBatchUpdatingConnectionSettings = false
+    private var isLoadingPersistedSettings = false
+
+    var effectiveManualIP: String { builtInSimulator.targetOverride?.manualIP ?? manualIP }
+    var effectiveProtocolKind: DSClient.ProtocolKind { builtInSimulator.targetOverride?.protocolKind ?? protocolKind }
+    var simulatorRunning: Bool { builtInSimulator.isRunning }
+    var simulatorTargetOverrideActive: Bool { builtInSimulator.targetOverride != nil }
+    var effectiveClientConfigurationForTest: DSClient.Configuration { client.configurationSnapshot }
+
+    private func wireBuiltInSimulator() {
+        builtInSimulator.onBeforeRestoreTarget = { [weak self] reason in
+            self?.disarmBeforeSimulatorTargetRestore(reason: reason)
+        }
+        builtInSimulator.onEffectiveTargetChanged = { [weak self] in
+            self?.applyEffectiveConnectionTargetChange()
+        }
+        builtInSimulator.onLog = { [weak self] line in
+            self?.log(line)
+        }
+    }
+
+    @discardableResult
+    func startBuiltInSimulator() -> BuiltInSimulatorStartResult {
+        builtInSimulator.start(
+            connectionEditingLocked: uiConnectionEditingLocked,
+            savedManualIP: manualIP,
+            savedProtocolKind: protocolKind
+        )
+    }
+
+    @discardableResult
+    func stopBuiltInSimulator() -> BuiltInSimulatorStopResult {
+        builtInSimulator.stop(connectionEditingLocked: uiConnectionEditingLocked)
+    }
+
+    /// 原子应用连接页面设置：遵守安全编辑锁；若仅修改 Radio IP，不误把模拟器临时 127.0.0.1 写入持久化。
+    @discardableResult
+    func applyConnectionSettings(
+        target: ConnectionDraft.Target,
+        protocolKind nextProtocolKind: DSClient.ProtocolKind,
+        radioTarget: ConnectionDraft.RadioTarget
+    ) -> Bool {
+        guard !uiConnectionEditingLocked else { return false }
+
+        let activeManualIP = effectiveManualIP
+        let targetChanged: Bool
+        switch target {
+        case .team(let team):
+            targetChanged = team != teamNumber || !activeManualIP.isEmpty
+        case .manualIP(let ip):
+            targetChanged = ip != activeManualIP
+        }
+        let protocolChanged = nextProtocolKind != effectiveProtocolKind
+
+        isBatchUpdatingConnectionSettings = true
+        defer { isBatchUpdatingConnectionSettings = false }
+
+        var clientNeedsSync = false
+        var protocolNeedsUpdate = false
+
+        if targetChanged || protocolChanged {
+            if builtInSimulator.relinquishTargetOverride() {
+                clientNeedsSync = true
+                protocolNeedsUpdate = true
+            }
+            switch target {
+            case .team(let team):
+                if teamNumber != team {
+                    teamNumber = team
+                    clientNeedsSync = true
+                }
+                if !manualIP.isEmpty {
+                    manualIP = ""
+                    clientNeedsSync = true
+                }
+            case .manualIP(let ip):
+                if manualIP != ip {
+                    manualIP = ip
+                    clientNeedsSync = true
+                }
+            }
+            if protocolKind != nextProtocolKind {
+                protocolKind = nextProtocolKind
+                clientNeedsSync = true
+                protocolNeedsUpdate = true
+            }
+        }
+
+        switch radioTarget {
+        case .automatic:
+            if !manualRadioIP.isEmpty { manualRadioIP = "" }
+        case .manualIP(let ip):
+            if manualRadioIP != ip { manualRadioIP = ip }
+        }
+
+        if clientNeedsSync {
+            syncClientConfig()
+        }
+        if protocolNeedsUpdate && started {
+            configureMRCTransportIfNeeded()
+        }
+        return true
+    }
+
+    /// 从内置模拟器临时目标切回机器人目标前的安全清场：
+    /// 先失能、中止练习与 AI 控制并发布失能快照，再清除模拟器陈旧连接/遥测状态，绝不继承到真实目标。
+    private func disarmBeforeSimulatorTargetRestore(reason: String) {
+        let wasRunning = enabled || practiceActive
+        let wasAI = aiEngaged
+        if wasAI {
+            aiHost.stopFromMainActor(reason: reason, estop: estopEngaged, pauseAI: true, flushNow: true)
+        }
+        if practiceActive {
+            cancelPracticeForSafetyStop()
+        }
+        if enabled {
+            setEnabled(false, soundSource: .automatic, endContext: (.autoDisable, reason))
+        } else if wasRunning || wasAI {
+            pollAndPublishSnapshot()
+        }
+        if commConnected {
+            robotStatus.enabled = false
+            commState = .searching
+            clearRotatingTelemetry()
+            permissionMonitor.record(commState: .searching)
+            recordSessionLink(.searching)
+        }
+        if wasAI {
+            refreshAIState()
+        }
+    }
+
+    private func applyEffectiveConnectionTargetChange() {
+        e2eSessionGeneration &+= 1
+        protectActiveStopGate()
+        syncClientConfig()
+        if started { configureMRCTransportIfNeeded() }
+    }
+
     var teamNumber: Int = 0 {
         didSet {
             settings.set("teamNumber", teamNumber)
             updateRadioTarget()
+            guard !isBatchUpdatingConnectionSettings else { return }
+            if !isLoadingPersistedSettings {
+                _ = builtInSimulator.relinquishTargetOverride()
+            }
             syncClientConfig()
         }
     }
@@ -353,6 +500,10 @@ final class DSModel {
             // AUTO_SIM / 禁用持久化的会话仍更新内存与 client 配置，仅跳过落盘
             if persistenceEnabled {
                 settings.set("manualIP", manualIP.isEmpty ? nil : manualIP)
+            }
+            guard !isBatchUpdatingConnectionSettings else { return }
+            if !isLoadingPersistedSettings {
+                _ = builtInSimulator.relinquishTargetOverride()
             }
             syncClientConfig()
         }
@@ -375,7 +526,7 @@ final class DSModel {
     /// 普通手动地址：自动发现已关闭，仅向该地址发送；
     /// 合法 127/8 且已设队号：明确提示这是本机回环地址，不是真实机器人。
     var appliedManualIPWarning: String? {
-        let address = manualIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = effectiveManualIP.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !address.isEmpty else { return nil }
         if teamNumber > 0, Self.isLoopbackIPv4(address) {
             return tr("已应用手动地址 %@：该地址指向本机，而非真实机器人；自动发现已关闭，仅向该地址发送。", address)
@@ -401,6 +552,10 @@ final class DSModel {
     var protocolKind: DSClient.ProtocolKind = .ni {
         didSet {
             settings.set("protocolKind", protocolKind.rawValue)
+            guard !isBatchUpdatingConnectionSettings else { return }
+            if !isLoadingPersistedSettings {
+                _ = builtInSimulator.relinquishTargetOverride()
+            }
             syncClientConfig()
             if started { configureMRCTransportIfNeeded() }
         }
@@ -748,8 +903,9 @@ final class DSModel {
     var aiLifecycleMonitored: Bool { aiLifecycleMonitorOverrideForTest ?? !sessionObservers.isEmpty }
 
     private var aiConfiguredHost: String? {
-        guard protocolKind == .ni, !manualIP.isEmpty else { return nil }
-        return manualIP
+        let host = effectiveManualIP
+        guard effectiveProtocolKind == .ni, !host.isEmpty else { return nil }
+        return host
     }
 
     private var aiMirrorState: AIDesktopHost.MirrorState {
@@ -856,6 +1012,8 @@ final class DSModel {
             updateChannel = channel
         }
         guard persistenceEnabled else { return }
+        isLoadingPersistedSettings = true
+        defer { isLoadingPersistedSettings = false }
         if let t = settings.integer("teamNumber"), t > 0 { teamNumber = t }
         if let ip = settings.string("manualIP") { manualIP = ip }
         if let ip = settings.string("manualRadioIP") { manualRadioIP = ip }
@@ -1003,7 +1161,7 @@ final class DSModel {
     var mrcTickHookForTest: ((DSClient.Snapshot, ControlWord) -> Void)? { client.tickHook }
 
     func configureMRCTransportIfNeeded() {
-        guard protocolKind == .mrc else {
+        guard effectiveProtocolKind == .mrc else {
             mrcTransportConfigured = false
             client.tickHook = nil
             return
@@ -1035,11 +1193,13 @@ final class DSModel {
 
     private func syncClientConfig() {
         let host = aiConfiguredHost
+        let activeManualIP = effectiveManualIP
+        let activeProtocolKind = effectiveProtocolKind
         aiHost.beginConfigChange(configuredHost: host)
         client.updateConfig { cfg in
             cfg.teamNumber = self.teamNumber
-            cfg.manualIP = self.manualIP.isEmpty ? nil : self.manualIP
-            cfg.protocolKind = self.protocolKind
+            cfg.manualIP = activeManualIP.isEmpty ? nil : activeManualIP
+            cfg.protocolKind = activeProtocolKind
         }
         aiHost.endConfigChange(configuredHost: host)
         syncStateFromAIHost()
@@ -1327,8 +1487,8 @@ final class DSModel {
     func webSettingsSnapshot() -> [String: String] {
         [
             "teamNumber": String(teamNumber),
-            "manualIP": manualIP,
-            "protocolKind": protocolKind.rawValue,
+            "manualIP": effectiveManualIP,
+            "protocolKind": effectiveProtocolKind.rawValue,
             "alliance": String(alliance.rawValue),
             // 旧单选键保留（首个选中项；无选中为空串），新客户端读 dashboards 拿完整多选
             "dashboardKind": dashboardKind?.rawValue ?? "",
@@ -1440,7 +1600,7 @@ final class DSModel {
     }
 
     private var autoSimLoopbackDestination: Bool {
-        Self.isAutoSimLoopbackDestination(autoSim: Self.isAutoSim, configuredHost: manualIP, link: commState)
+        Self.isAutoSimLoopbackDestination(autoSim: Self.isAutoSim, configuredHost: effectiveManualIP, link: commState)
     }
 
     var stopGateAllowsEnable: Bool { autoSimLoopbackDestination || globalEstopReady }
@@ -2756,6 +2916,7 @@ final class DSModel {
             nt4Server.stop()
             webUI?.stop(); webUI = nil
         }
+        builtInSimulator.terminateForAppQuit()
         sessionLogIOQueue.sync {}
         dslogWriter?.close(); dslogWriter = nil
         finishWPILogEntries()
@@ -3218,13 +3379,13 @@ final class DSModel {
         manifest.cpuCores = process.processorCount
         manifest.memoryGB = Int((Double(process.physicalMemory) / 1_073_741_824).rounded())
         manifest.language = languageMode.rawValue
-        manifest.protocolKind = protocolKind.rawValue
+        manifest.protocolKind = effectiveProtocolKind.rawValue
         if case .connected(let host) = commState {
             manifest.connectedHost = host
             manifest.simulator = Self.isLoopbackIPv4(host)
         }
         manifest.teamNumber = teamNumber
-        manifest.manualIP = manualIP.trimmingCharacters(in: .whitespaces)
+        manifest.manualIP = effectiveManualIP.trimmingCharacters(in: .whitespaces)
         manifest.candidates = DSClient.sendCandidates(
             manualIP: manifest.manualIP.isEmpty ? nil : manifest.manualIP, teamNumber: teamNumber)
         manifest.mode = "\(mode)"

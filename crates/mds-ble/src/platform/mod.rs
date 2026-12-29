@@ -10,6 +10,10 @@ pub mod linux;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+// Windows 后端的平台无关核心：Windows 构建用它的真实调度，各平台的测试构建用它跑离线行为测试。
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod win_core;
+
 pub fn probe_hardware() -> BleProbeReport {
     #[cfg(target_os = "macos")]
     {

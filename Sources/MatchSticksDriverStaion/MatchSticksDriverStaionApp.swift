@@ -82,7 +82,6 @@ struct RootView: View {
         _selection = State(initialValue: initialPage)
     }
 
-    @State private var simProcess: Process?
     @State private var connectionDraft = ConnectionDraft()
     @Environment(\.openWindow) private var openWindow
     // 语言切换由观察驱动 body 重算，不重建整树，保留页面与控件状态。
@@ -310,7 +309,7 @@ struct RootView: View {
         case .room: PracticeRoomView(room: room)
         case .ai: AIControlView(model: model, openPermissions: { windowFlow.send(.permissionsRequested) })
         case .operation: OperationView(model: model, openPermissions: { windowFlow.send(.permissionsRequested) })
-        case .setup: SetupView(model: model, simProcess: $simProcess, draft: connectionDraft)
+        case .setup: SetupView(model: model, draft: connectionDraft)
         case .settings: SettingsView(model: model)
         case .usb: USBDevicesView(model: model)
         case .mac: MacStatusView(model: model)

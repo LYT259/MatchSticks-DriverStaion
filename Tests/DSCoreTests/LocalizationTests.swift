@@ -119,6 +119,16 @@ func enTableTests() {
     check(tr("输入监控自动检测超时：%@", tr("输入监控已授权，但监听器未启动，无法使能机器人。请重新检测，必要时退出并重新打开应用。"))
           == "Automatic Input Monitoring check timed out: Input Monitoring is allowed, but the listener is inactive. Robot enable is blocked. Check again, then quit and reopen the app if needed.",
           "#528 监听器未启动超时日志英文按真实原因拼接")
+    check(tr("临时连接本机") == "Temporary Local", "#543 临时连接本机徽章英文译文")
+    check(tr("已临时切换为本机 127.0.0.1，停止后恢复原连接设置。")
+          == "Temporarily using local 127.0.0.1; stopping restores your previous settings.",
+          "#543 模拟器临时目标提示英文译文")
+    check(tr("模拟器已停止，已恢复原连接设置。")
+          == "Simulator stopped; previous connection settings restored.",
+          "#543 模拟器停止恢复提示英文译文")
+    check(tr("本机模拟器已退出（状态码 %d），已恢复原连接设置", 9)
+          == "Local simulator exited (code 9); previous connection settings restored",
+          "#543 模拟器异常退出恢复日志英文译文")
     LanguageManager.shared.setMode(.chinese)
     check(tr("输入监控自动检测超时：%@", "测试原因") == "输入监控自动检测超时：测试原因",
           "#528 超时原因格式键中文展开正确")
