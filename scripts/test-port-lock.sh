@@ -534,6 +534,7 @@ EOF_CSWIFT
 cat > "$CORE_FIX/mock-bin/DSCoreTests" <<'EOF_CMOCK'
 #!/bin/bash
 set -euo pipefail
+if [ "${1:-}" = --filter ]; then echo scripts/test-core.sh >&2; exit 64; fi
 f="${MATCHSTICKS_DRIVER_STAION_TEST_ONLY-}"
 if [ "$f" = "__mds_zero_match_probe_428__" ]; then echo "1 checks, 0 failures"; exit 1; fi
 if [ "$f" = "controlPacketGoldenMin" ]; then printf '  PASS  controlPacketGoldenMin\n\n2 checks, 0 failures\n'; exit 0; fi
