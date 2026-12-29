@@ -41,13 +41,38 @@ name: Full validation
 on:
   push:
     branches: [beta, stable]
+    paths-ignore:
+      - '**/*.md'
+      - '.gitignore'
+      - 'scripts/test-docs.sh'
+      - 'scripts/room-p7/**'
+      - 'scripts/test-room-p7.sh'
+      - 'app/web/src/pages/Mac.css'
+      - 'app/web/src/pages/Camera.css'
+      - 'app/web/src/pages/Messages.css'
+      - 'app/web/src/pages/Robot.css'
+      # 展示层 PR 仍提供 Windows 反馈，合批验收时按目标 SHA dispatch。
+      - 'app/web/src/pages/MacPage.tsx'
+      - 'app/web/src/pages/CameraPage.tsx'
+      - 'app/web/src/pages/MessagesPage.tsx'
+      - 'app/web/src/pages/RobotPage.tsx'
   pull_request:
     branches: [beta, stable]
+    paths-ignore:
+      - '**/*.md'
+      - '.gitignore'
+      - 'scripts/test-docs.sh'
+      - 'scripts/room-p7/**'
+      - 'scripts/test-room-p7.sh'
+      - 'app/web/src/pages/Mac.css'
+      - 'app/web/src/pages/Camera.css'
+      - 'app/web/src/pages/Messages.css'
+      - 'app/web/src/pages/Robot.css'
   workflow_dispatch:
     inputs:
       linux_approval:
         description: "仅在实体 Linux 主机不可达时，输入允许以使用 GitHub Linux runner"
-        required: true
+        required: false
         type: string
         default: ""
 
@@ -55,7 +80,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: full-validation-${{ github.ref }}
+  group: full-validation-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:

@@ -1,7 +1,7 @@
 #!/bin/bash
 # scripts/validate-all.sh — 三端一键验证：Mac 本机 + 实体 Linux SSH 主机 + GitHub Actions Windows
 #
-# 每次功能合入 beta 后、以及 stable 发布前都必须跑完本脚本且全绿。三端验证的是同一个 commit：
+# beta 合并后由 validate-beta.sh 分级。全量验证及核心专项各自验证同一个 commit：
 #   Mac     跑当前 HEAD（预检要求工作树干净，所以磁盘内容 == HEAD；Mac 开始前固定 SHA 并在结束时复核）；
 #   Linux   用 git archive <固定 SHA>（只含已提交的跟踪文件：不含 .git、未跟踪文件与任何本地秘密）解包到
 #           远端每次 mktemp -d 新建的独立目录，在该目录跑 scripts/test-core.sh；
@@ -15,6 +15,10 @@
 #   MATCHSTICKS_DS_LINUX_SSH_HOST=<别名或 user@host> scripts/validate-all.sh
 #   MATCHSTICKS_DS_WINDOWS_REF=<已推送的分支> scripts/validate-all.sh   # 默认当前分支；detached HEAD 时必须显式给
 #
+#   --core   仅三端核心专项，不能作全量验收
+#   --fresh  独立全量复验，Windows 强制新 dispatch
+#   --stable 仅用户授权的 stable 链，强制独立全量
+# 三端均由下方同一次预检放行，并行执行。并发订阅只共享仍在运行的同一契约。
 # 流程（预检不过 = 一个测试、一条 SSH、一次 Actions 调用都不会发生）：
 #   [0/4] 预检：环境变量 → 所需工具 → 仓库根 → Mac 脚本清单齐全 → 清单含 test-tauri-shell.sh 时查 app/node_modules 与 cargo/node/npx → 工作树干净 → HEAD 已推送且与 origin 一致
 #         → gh 已登录 → workflow 文件已提交 → 实体 Linux SSH 优先；不可达时未获明确批准立即停
@@ -93,10 +97,17 @@ REQUIRED_MAC_STEPS=(
 )
 MAC_STEPS=()
 
+KIND=full
+STARTED=$SECONDS
+LEADER=""
+WORKERS=()
+RUN_DIR=""
+[ "$#" -le 1 ] || exit 2
 if [ "$#" -gt 0 ]; then
     case "$1" in
+        --core|--fresh|--stable) KIND="${1#--}" ;;
         -h|--help) sed -n '2,/^set -uo pipefail/{/^set -uo pipefail/!p;}' "$0"; exit 0 ;;
-        *) echo "validate-all.sh: 本脚本不接受位置参数（用环境变量配置，见 --help）" >&2; exit 2 ;;
+        *) echo "validate-all.sh: 未知参数（见 --help）" >&2; exit 2 ;;
     esac
 fi
 
@@ -113,6 +124,7 @@ MAC_STEP_ERR_DIR=""   # Mac 脚本 stderr 副本所在的临时目录（空 = �
 MAC_STEP_RELAY_PID="" # 正在替某个 Mac 脚本转送 stderr 的后台作业（空 = 没有）
 
 summary() {
+    if [ "$KIND" = core ]; then echo "仅三端核心专项，非全量验收"; fi
     SUMMARY_PRINTED=1
     echo
     echo "== 三端验证汇总 =="
@@ -128,7 +140,7 @@ summary() {
 }
 fail() {
     echo "validate-all.sh: $*" >&2
-    summary
+    [ -n "${PLATFORM:-}" ] || summary
     exit 1
 }
 head_unchanged() {
@@ -142,13 +154,14 @@ head_unchanged() {
     return 1
 }
 # 只清理本次 mktemp 创建的远端目录（REMOTE_DIR 为空 = 尚未创建）；失败路径与 Ctrl-C 同样执行
-cleanup() {
+worker_cleanup() {
+    local cleanup_failed=0
     if [ -n "$REMOTE_DIR" ]; then
         if ! "${SSH[@]}" "rm -rf -- '$REMOTE_DIR'" >/dev/null 2>&1; then
+            cleanup_failed=1
             echo "validate-all.sh: 警告：无法清理远端临时目录 $HOST:${REMOTE_DIR}（请手动删除）" >&2
         fi
     fi
-    [ "$SUMMARY_PRINTED" = "1" ] || summary
     # 自己起的后台作业只按记下的进程号收，而且只收仍是本脚本作业的那一个（进程号退出后可能被别的进程复用）
     if [ -n "$MAC_STEP_RELAY_PID" ]; then
         case " $(jobs -p 2>/dev/null) " in
@@ -156,6 +169,34 @@ cleanup() {
         esac
     fi
     [ -z "$MAC_STEP_ERR_DIR" ] || rm -rf "$MAC_STEP_ERR_DIR"
+    return "$cleanup_failed"
+}
+state() { python3 -IB scripts/validation_state.py "$@"; }
+
+# 每端在独立进程组中由 Bash 直接启动，取消只发给本轮尚未回收的组。
+stop_workers() {
+    local pid
+    for pid in ${WORKERS[@]+"${WORKERS[@]}"}; do
+        [ -n "$pid" ] || continue
+        kill -TERM -- "-$pid" 2>/dev/null || true
+    done
+    for pid in ${WORKERS[@]+"${WORKERS[@]}"}; do
+        [ -n "$pid" ] || continue
+        wait "$pid" 2>/dev/null || true
+    done
+    WORKERS=()
+    if [ "$MAC_STATUS" = 运行中 ]; then MAC_STATUS=中止; fi
+    if [ "$LINUX_STATUS" = 运行中 ]; then LINUX_STATUS=中止; fi
+    if [ "$WINDOWS_STATUS" = 运行中 ]; then WINDOWS_STATUS=中止; fi
+}
+cleanup() {
+    local rc="$status"
+    stop_workers
+    if [ -n "$LEADER" ]; then
+        state finish "$LEADER" "$$" "$rc" || return 1
+    fi
+    echo "验证总耗时 $((SECONDS - STARTED))s · rc=$rc"
+    [ "$SUMMARY_PRINTED" = 1 ] || summary
 }
 matchsticks_exit_guard_install cleanup
 trap 'exit 130' INT
@@ -195,6 +236,7 @@ preflight() {
     local has_tauri_step=0 tauri_missing="" tauri_tool
     pf() { echo "validate-all.sh: 预检失败：$*（未运行任何测试、SSH 或 Actions）" >&2; exit 1; }
 
+    [ -z "${MATCHSTICKS_DRIVER_STAION_TEST_ONLY:-}" ] || pf "拒绝过滤 DSCoreTests"
     # 环境变量（会被拼进远端命令 / gh 参数，逐项校验）
     case "$MATCHSTICKS_DS_TEST_PORT_WAIT" in
         ''|*[!0-9]*) pf "MATCHSTICKS_DS_TEST_PORT_WAIT 必须是非负整数秒数（得到：${MATCHSTICKS_DS_TEST_PORT_WAIT}）" ;;
@@ -224,7 +266,7 @@ preflight() {
 
     # 所需工具（本脚本直接调用的）
     missing=""
-    for tool in git swift ssh gh mkfifo; do
+    for tool in git swift ssh gh mkfifo python3; do
         command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
     done
     [ -z "$missing" ] || pf "缺少工具：$missing"
@@ -261,6 +303,10 @@ EOF
 $discovered
 EOF
 
+    if [ "$KIND" = core ]; then
+        MAC_STEPS=(scripts/test-core.sh)
+        echo "本轮仅执行三端核心专项"
+    fi
     # Tauri 壳前置（#490）：清单含 scripts/test-tauri-shell.sh 时，在预检一次性查齐 app/node_modules
     # 与 test-tauri-shell.sh 用到的 cargo / node / npx；缺失只报错指引，绝不自动联网 npm ci。
     # 放在 ls-remote / gh / SSH 探测之前：缺前置时 0 测试脚本、0 SSH、0 gh。
@@ -282,7 +328,7 @@ EOF
     fi
 
     # 工作树必须干净：Mac 端只验证已提交的 HEAD（否则三端验证的不是同一个 commit）
-    value="$(git status --porcelain)"
+    value="$(git status --porcelain)" || pf "无法读取工作树状态"
     if [ -n "$value" ]; then
         dirty_sample="$(printf '%s' "$value" | head -3 | tr '\n' ' ')"
         pf "工作树有未提交改动，先提交：${dirty_sample}"
@@ -331,6 +377,31 @@ EOF
 }
 preflight
 export MATCHSTICKS_DS_TEST_PORT_WAIT
+STATE_DIR="$(state root)" || fail "无法读取共享目录"
+claim="$(state claim "$$" "$HEAD_SHA" "$KIND" "$HOST" "$SWIFT_BIN" "$LINUX_MODE" "$WORKFLOW" "$WINDOWS_REF" "$WINDOWS_WAIT")" || fail "调度登记失败"
+RUN_ID="${claim#* }"
+RUN_DIR="$STATE_DIR/$RUN_ID"
+if [ "${claim%% *}" = follow ]; then
+    echo "订阅进行中的 $KIND 验证 $RUN_ID · $HEAD_SHA"
+    while :; do
+        rc="$(state status "$RUN_ID" "$HEAD_SHA")" || fail "订阅失效"
+        [ "$rc" = running ] || break
+        [ "$((SECONDS - STARTED))" -lt 14400 ] || fail "订阅超时，不终止原任务"
+        sleep 2
+    done
+    echo "订阅等待 $((SECONDS - STARTED))s"
+    head_unchanged || fail "订阅期间 HEAD 变化"
+    changes="$(git status --porcelain)" || fail "订阅期间无法检查工作树"
+    [ -z "$changes" ] || fail "订阅期间工作树出现改动"
+    [ "$rc" = 0 ] && [ -s "$RUN_DIR/summary" ] || fail "原验证未通过或缺少汇总（rc=${rc}）"
+    cat "$RUN_DIR/summary" || fail "无法读取汇总"
+    SUMMARY_PRINTED=1
+    matchsticks_exit_guard_exit 0
+fi
+LEADER="$RUN_ID"
+export MATCHSTICKS_DS_METRICS_FILE="${MATCHSTICKS_DS_METRICS_FILE:-$RUN_DIR/metrics.jsonl}"
+echo "本轮 $KIND 验证 $RUN_ID"
+
 
 # 从 stderr 副本里挑出 bash 自己报的展开 / 语法错误：打头的是仓库里的脚本名（scripts/xxx.sh；被 source 的文件也算），
 # 后面是未定义变量、替换写错、语法错误这一类。「line N:  PID Terminated: 15  命令」是作业被信号结束的通报，不算。
@@ -349,6 +420,7 @@ mac_step_relay_stderr() { # 后台作业：stdin 是 fifo；逐行立即写到�
     [ -z "$line" ] || { printf '%s' "$line" >> "$step_err"; printf '%s' "$line" >&2; }
 }
 
+run_mac() {
 # ---- [1/4] Mac：当前 HEAD ----
 echo
 echo "== [1/4] Mac 本机：commit=$HEAD_SHA =="
@@ -356,7 +428,7 @@ MAC_STATUS="运行中"
 MAC_DETAIL="swift build"
 mac_fail() { MAC_STATUS="失败"; MAC_DETAIL="${MAC_DETAIL} ✗"; fail "Mac $*"; }
 head_unchanged || mac_fail "开始前 HEAD 已改变或无法复核"
-swift build || mac_fail "swift build 失败"
+[ "$KIND" = core ] || swift build || mac_fail "swift build 失败"
 # 被吞掉的错误：下级脚本靠退出码判成败，但展开错误出在 "$(...)" 或 <(...) 里时，各版本的 bash 都让外层命令
 # 照常成功，脚本接着跑到末尾、以 0 退出，只在 stderr 留一行 bash 自己报的错（scripts/exit-guard.sh 看不到这一种，#386）。
 # 所以每个脚本的 stderr 经 fifo 由后台作业转送：照常透传给本脚本的 stderr，另存一份供下面的检查。
@@ -365,6 +437,7 @@ swift build || mac_fail "swift build 失败"
 MAC_STEP_ERR_DIR="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-validate-all-stderr.XXXXXX")" \
     || mac_fail "建不出存放 stderr 副本的临时目录"
 for step in "${MAC_STEPS[@]}"; do
+    step_start=$SECONDS
     echo "-- Mac：$step"
     MAC_DETAIL="$MAC_DETAIL · ${step#scripts/}"
     step_err="$MAC_STEP_ERR_DIR/${step#scripts/}.err"
@@ -373,7 +446,11 @@ for step in "${MAC_STEPS[@]}"; do
     # 转送放在后台作业里：不开作业控制时后台作业不跟着 Ctrl-C 一起死，被打断的那一轮里脚本收尾写到 stderr 的内容照样透传
     mac_step_relay_stderr < "$step_err.pipe" &
     MAC_STEP_RELAY_PID=$!
-    bash "$step" 2> "$step_err.pipe" || step_status=$?
+    case "$step" in
+        scripts/test-port-lock.sh|scripts/test-validation-scripts.sh)
+            MATCHSTICKS_DS_METRICS_FILE="" bash "$step" 2> "$step_err.pipe" || step_status=$? ;;
+        *) bash "$step" 2> "$step_err.pipe" || step_status=$? ;;
+    esac
     # 写端全部关了转送才退出。有进程一直抓着这条 stderr 不放时它不退出：最多等 5 秒，然后收掉自己的这个作业
     step_wait=0
     while kill -0 "$MAC_STEP_RELAY_PID" 2>/dev/null && [ "$step_wait" -lt 50 ]; do
@@ -387,6 +464,7 @@ for step in "${MAC_STEPS[@]}"; do
     wait "$MAC_STEP_RELAY_PID" 2>/dev/null
     MAC_STEP_RELAY_PID=""
     rm -f "$step_err.pipe"
+    echo "Mac $step 耗时 $((SECONDS - step_start))s · rc=$step_status"
     [ "$step_status" -eq 0 ] || mac_fail "$step 失败"
     step_swallowed="$(mac_step_swallowed_errors "$step_err")"
     if [ -n "$step_swallowed" ]; then
@@ -398,6 +476,8 @@ rm -rf "$MAC_STEP_ERR_DIR"
 MAC_STEP_ERR_DIR=""
 MAC_STATUS="通过"
 
+}
+run_linux() {
 # ---- [2/4] Linux：实体主机优先；只有明确批准时才走 GitHub Linux fallback ----
 if [ "$LINUX_MODE" = "github" ]; then
     echo
@@ -475,6 +555,8 @@ LINUX_STATUS="通过"
 LINUX_DETAIL="host=$HOST · ${remote_swift} ✓"
 fi
 
+}
+run_windows() {
 # ---- [3/4] Windows：GitHub Actions 原生 Swift DSCoreTests，headSha == HEAD ----
 echo
 echo "== [3/4] Windows：GitHub Actions 原生 Swift DSCoreTests（headSha == ${HEAD_SHA}）=="
@@ -509,7 +591,7 @@ RUN_IDS=(); RUN_EVENTS=(); RUN_STATES=(); RUN_URLS=()
 refresh_runs() {
     local listing id event sha state branch name url
     RUN_IDS=(); RUN_EVENTS=(); RUN_STATES=(); RUN_URLS=()
-    listing="$(gh run list --commit "$HEAD_SHA" --limit 50 --json "$RUNS_FIELDS" --jq "$RUNS_JQ" 2>&1)"
+    listing="$(gh run list --workflow "$WORKFLOW" --commit "$HEAD_SHA" --limit 50 --json "$RUNS_FIELDS" --jq "$RUNS_JQ" 2>&1)"
     [ "$?" = "0" ] || windows_fail "读取 Actions 运行列表失败（不自动重试）：$listing"
     while IFS=$'\t' read -r id event sha state branch name url; do
         [ -n "$id" ] || continue
@@ -521,6 +603,11 @@ refresh_runs() {
             workflow_dispatch) [ "$branch" = "$WINDOWS_REF" ] || continue ;;
             *) continue ;;
         esac
+        if [ "$DISPATCH_ONLY" = 1 ]; then
+            [ "$event" = workflow_dispatch ] || continue
+            [ -z "$DISPATCH_ID" ] || [ "$id" = "$DISPATCH_ID" ] || continue
+            case " $OLD_IDS " in *" $id "*) continue ;; esac
+        fi
         RUN_IDS+=("$id"); RUN_EVENTS+=("$event"); RUN_STATES+=("$state"); RUN_URLS+=("$url")
     done <<EOF
 $listing
@@ -536,9 +623,22 @@ describe_runs() {
     printf '%s' "$text"
 }
 
+DISPATCH_ONLY=0
+DISPATCH_ID=""
+OLD_IDS=""
 refresh_runs
+# push 和验证入口接近同时启动时，先给 GitHub 短暂的索引时间。
+if [ "${#RUN_IDS[@]}" -eq 0 ] && [ "$WINDOWS_REF" = beta ]; then
+    sleep 15
+    refresh_runs
+fi
+if [ "$KIND" = stable ] || [ "$KIND" = fresh ] || [ "$LINUX_MODE" = github ]; then
+    DISPATCH_ONLY=1
+    OLD_IDS="${RUN_IDS[*]-}"
+    RUN_IDS=()
+fi
 if [ "${#RUN_IDS[@]}" -eq 0 ]; then
-    # 没有可消费的运行：只有这时才考虑 dispatch，且至多一次
+    # 没有可消费的运行（独立复验必须取得本次的新运行）：只有这时才考虑 dispatch，且至多一次
     registered="$(gh workflow list --all --json name,path,state --jq "$WORKFLOWS_JQ" 2>&1)"
     [ "$?" = "0" ] || windows_fail "读取 workflow 列表失败（不自动重试）：$registered"
     wf_state=""
@@ -559,12 +659,14 @@ EOF
         windows_fail "${WORKFLOW} 在 GitHub 上的状态是 ${wf_state}（已停用），dispatch 不可用；请到仓库 Actions 设置启用后重跑（不自动重试）"
     else
         if [ "$LINUX_MODE" = "github" ]; then
-            gh workflow run "$WORKFLOW" --ref "$WINDOWS_REF" -f linux_approval=允许 \
+            dispatch="$(gh workflow run "$WORKFLOW" --ref "$WINDOWS_REF" -f linux_approval=允许)" \
                 || windows_fail "dispatch Linux fallback ${WORKFLOW}@${WINDOWS_REF} 失败（不自动重试）"
         else
-            gh workflow run "$WORKFLOW" --ref "$WINDOWS_REF" \
+            dispatch="$(gh workflow run "$WORKFLOW" --ref "$WINDOWS_REF" -f linux_approval=)" \
                 || windows_fail "dispatch ${WORKFLOW}@${WINDOWS_REF} 失败（不自动重试）"
         fi
+        DISPATCH_ONLY=1
+        DISPATCH_ID="$(printf '%s\n' "$dispatch" | sed -nE 's|^.*/actions/runs/([0-9]+)/*$|\1|p')"
         echo "已 dispatch 一次（${WORKFLOW}@${WINDOWS_REF}，期望 headSha=${HEAD_SHA}）；等待运行出现……"
         appeared=0
         for _ in $(seq 1 40); do
@@ -599,14 +701,103 @@ while :; do
     refresh_runs
     WINDOWS_DETAIL="$(describe_runs)"
 done
+# 工作流总结果可能包含 skipped。要求相同 SHA 的实际目标 job 成功。
+for id in "${RUN_IDS[@]}"; do
+    jobs="$(gh run view "$id" --json headSha,createdAt,jobs --jq '.headSha as $sha | .createdAt as $created | .jobs[] | select(.status=="completed" and .conclusion=="success") | ([$sha,.name], ["timing",.name,$created,.startedAt,.completedAt]) | @tsv')" || windows_fail "读取作业失败"
+    while IFS=$'\t' read -r tag name created started ended; do
+        [ "$tag" = timing ] || continue
+        echo "Actions $id · $name · 创建 $created · 开始 $started · 完成 $ended"
+    done <<< "$jobs"
+    grep -Fxq "$HEAD_SHA"$'\t'"Windows · DSCoreTests" <<< "$jobs" || windows_fail "缺少实际通过的 Windows 作业"
+    if [ "$LINUX_MODE" = github ]; then
+        grep -Fxq "$HEAD_SHA"$'\t'"Linux · DSCoreTests (approved fallback)" <<< "$jobs" || windows_fail "缺少实际通过的 Linux fallback 作业"
+    fi
+done
 head_unchanged || windows_fail "三端验证结束时 HEAD 已改变或无法复核"
 WINDOWS_STATUS="通过"
 if [ "$LINUX_MODE" = "github" ]; then
     LINUX_STATUS="通过"
     LINUX_DETAIL="github ubuntu-24.04 · 用户已批准"
 fi
+}
 
-summary
-echo
-echo "三端全部通过。本脚本不合并 beta/stable、不发 Release——后续动作需另行点名。"
+# Bash 直接拉起平台进程。各自的退出保护、远端与 fifo 资源只属于该进程。
+platform_job() {
+    set +m
+    PLATFORM="$1"
+    local begin=$SECONDS
+    matchsticks_exit_guard_install worker_cleanup
+    echo "[$PLATFORM] 开始 $(date +%FT%T)"
+    case "$PLATFORM" in
+        Mac) run_mac; detail="$MAC_DETAIL" ;;
+        Linux) run_linux; detail="$LINUX_DETAIL" ;;
+        Windows) run_windows; detail="$WINDOWS_DETAIL" ;;
+    esac
+    detail="$detail · 耗时 $((SECONDS - begin))s"
+    echo "[$PLATFORM] 完成 $(date +%FT%T) 耗时 $((SECONDS - begin))s"
+    printf '%s\n' "$detail" > "$RUN_DIR/$PLATFORM" || exit 1
+    # Bash 3.2 后台函数自然返回可能不触发 EXIT，必须显式退出以清理远端目录。
+    matchsticks_exit_guard_exit 0
+}
+
+MAC_STATUS="运行中"
+LINUX_STATUS="运行中"
+WINDOWS_STATUS="运行中"
+names=(Mac Linux Windows)
+set -m
+for name in "${names[@]}"; do
+    if [ "$name" = Linux ] && [ "$LINUX_MODE" = github ]; then
+        WORKERS+=("")
+        continue
+    fi
+    platform_job "$name" </dev/null &
+    WORKERS+=("$!")
+done
+set +m
+
+# 等待 Bash 3.2 后台任务；只信 wait 的退出码和结束标记两者都成功的结果。
+failed=0
+while :; do
+    pending=0
+    for index in 0 1 2; do
+        pid="${WORKERS[$index]}"
+        [ -n "$pid" ] || continue
+        if kill -0 "$pid" 2>/dev/null; then pending=1; continue; fi
+        name="${names[$index]}"
+        code=0
+        wait "$pid" || code=$?
+        WORKERS[$index]=""
+        result=失败
+        if [ "$code" = 0 ] && [ -s "$RUN_DIR/$name" ] && detail="$(cat "$RUN_DIR/$name")"; then
+            result=通过
+        else
+            detail="退出码 $code 或未完成"
+            failed=1
+        fi
+        case "$name" in
+            Mac) MAC_STATUS="$result"; MAC_DETAIL="$detail" ;;
+            Linux) LINUX_STATUS="$result"; LINUX_DETAIL="$detail" ;;
+            Windows)
+                WINDOWS_STATUS="$result"; WINDOWS_DETAIL="$detail"
+                if [ "$LINUX_MODE" = github ]; then LINUX_STATUS="$result"; fi ;;
+        esac
+    done
+    if [ "$failed" = 1 ]; then
+        stop_workers
+        fail "并行验证失败，其余未完成项不计通过"
+    fi
+    [ "$pending" = 1 ] || break
+    [ "$((SECONDS - STARTED))" -lt 14400 ] || fail "并行验证超过 4 小时"
+    sleep 1
+done
+head_unchanged || fail "结束时 HEAD 不一致"
+changes="$(git status --porcelain)" || fail "无法确认工作树"
+[ -z "$changes" ] || fail "验证期间工作树出现改动"
+if [ "$KIND" = stable ]; then
+    tip="$(git ls-remote --exit-code --heads origin refs/heads/beta)" || fail "无法复核 beta"
+    [ "${tip%%$'\t'*}" = "$HEAD_SHA" ] || fail "stable 验证期间 beta 已变化"
+fi
+[ "$MAC_STATUS$LINUX_STATUS$WINDOWS_STATUS" = 通过通过通过 ] || fail "缺少实际通过结果"
+summary > "$RUN_DIR/summary" || fail "汇总写入失败"
+cat "$RUN_DIR/summary" || fail "无法读取汇总"
 matchsticks_exit_guard_finish

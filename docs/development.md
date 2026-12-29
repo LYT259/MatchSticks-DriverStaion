@@ -23,6 +23,10 @@ scripts/test-ui-data-isolation.sh  # 上面这条隔离的回归（桩宿主，�
 swift run MatchSticksDriverStaion   # 运行驾驶台
 scripts/test-update.sh  # Sparkle 本地升级链路 E2E + 安全门双阻断 + stable/beta 渠道与离线重试（会启动 App，由主代理串行运行）
 scripts/test-e2e.sh     # 打包版 E2E（会启动 App 与模拟器，由主代理串行运行）
+scripts/validate-beta.sh # beta 合入后登记并分级检查
+scripts/validate-beta.sh --flush # 本批收工立即全量
+scripts/validate-beta.sh --status # 检查计时与待验状态
+scripts/validate-beta.sh --resume # 恢复中断的本地计时
 scripts/validate-all.sh # 三平台全量验证统一入口：Mac 全量 + Linux/Windows 完整 DSCoreTests（见「分支模型」）
 ```
 ## 打包发布
@@ -55,7 +59,8 @@ docs/                                  协议档案 / 发版操作单（release-
 
 - **平台**：macOS（本机）、Linux（优先配置的实体 SSH 主机）、Windows（GitHub Actions）；
 - **Linux 不可达时**：立即停止并询问「是否允许使用 GitHub 提供的 Linux 环境进行验证」，未获明确批准不得自动切云端。只有用户回答「允许」后，才可运行 GitHub `ubuntu-24.04` 的完整 `DSCoreTests`；结果必须标注为云端 fallback，不能冒充实体验证。批准方式：PR head 提交信息包含「允许使用 GitHub Linux 验证」，或在 `workflow_dispatch` 输入 `linux_approval=允许`；
-- **时机**：**所有非纯文档改动合入 `beta`** 之后（凡涉及代码、非文档测试、构建/打包脚本或 CI 工作流）；**纯文档改动豁免**（[ADR-0019](decisions/0019-docs-only-validation-exemption.md)）：仅修改 `*.md`、`.gitignore` 或 `scripts/test-docs.sh` 的改动合入 `beta` 时不需要跑三平台全量验证，只需本机静音通过 `scripts/test-docs.sh`；`stable` 合并前仍须全量验证（用户同意后在待合并的 beta 树上重新跑，不沿用旧结果）；
+- **时机**。合入 `beta` 后运行 `bash scripts/validate-beta.sh`。纯文档沿用 [ADR-0019](decisions/0019-docs-only-validation-exemption.md) 的 `scripts/test-docs.sh` 豁免。仅核心测试变更跑三端核心专项，离线工具和纯样式跑对应专项。普通改动满 5 次、满 4 小时或收工时全量。安全、协议、网络、FFI、构建、未知及混合变更立即全量。白名单、计时进程、失败恢复和工作树保留要求见 [ADR-0033](decisions/0033-validation-coordination.md)。
+- **验收边界**。无基线时先全量。专项完成不代表全量通过。发 beta 需要同一 SHA 全量通过。用户批准后，合并 stable 前用 `bash scripts/validate-all.sh --stable` 重新验收。独立复验用 `--fresh`。
 - **通过标准**：三端实际运行并全部通过才算通过；失败 / 未运行 / 跳过一律不算通过，任一端未通过不得继续（不得合 stable、不得发版）；
 - **执行范围**：Mac 自动发现并逐个执行全部 `scripts/test-*.sh`，覆盖完整 `DSCoreTests` 与 macOS App / UI / E2E；Linux / Windows 各自运行完整 `DSCoreTests`（`scripts/test-core.sh` / `.github/workflows/full-validation.yml`，不做抽样或过滤），不构建、不运行 Windows / Linux App。三端全过 ≠ Windows / Linux 上有可用 App；
 - **同一 SHA 预检**：任何平台测试开始前，要求工作树干净、当前分支已推送、本地 `HEAD` 与 `origin/<branch>` 一致；Mac 只在该树运行，Linux 只同步该树，Windows 只接受相同 `headSha` 的 run。不一致即失败，不复用其他 SHA 的结果；

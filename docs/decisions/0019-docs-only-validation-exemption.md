@@ -1,6 +1,6 @@
 # ADR-0019：纯文档改动合入 beta 免三平台全量验证
 
-- 状态：已采纳（2026-12-06）
+- 状态：已采纳（2026-12-06）。日常 beta 验证时机已由 [ADR-0033](0033-validation-coordination.md) 局部取代。
 - 取代 / 补充：局部取代 [ADR-0003](0003-three-platform-validation.md) 第 2 节中「纯文档改动合入 `beta` 不设豁免」条款；其余三平台验证、失败判定与发版门禁不变
 - 关联：[development.md](../development.md)、[release-kit.md](../release-kit.md)
 - 编号核查：新建前检查全部分支与并行工作树 `docs/decisions/`，`0017` 已合入 `beta`，`0018` 已被并行工作树占用，本条取 `0019`；若合并撞号按先合入者保留。

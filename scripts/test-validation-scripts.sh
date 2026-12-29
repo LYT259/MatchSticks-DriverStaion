@@ -25,7 +25,7 @@ REMOTE_DIR="/tmp/matchsticks-driver-staion-validation.abc123"
 make_fixture() { # $1=名称；向 stdout 输出临时夹具目录
     local dir="$WORK/$1"
     mkdir -p "$dir/scripts" "$dir/bin" "$dir/.github/workflows" "$dir/tmp" "$dir/app/node_modules"
-    cp scripts/validate-all.sh scripts/exit-guard.sh "$dir/scripts/"
+    cp scripts/validate-all.sh scripts/validation_state.py scripts/exit-guard.sh "$dir/scripts/"
     printf '%s\n' '#!/bin/sh' 'exit 0' > "$dir/scripts/test-core.sh"
     printf '%s\n' '#!/bin/sh' 'printf "tauri-step-ran\n" >> "$VALIDATION_TEST_LOG"' 'exit 0' > "$dir/scripts/test-tauri-shell.sh"
     : > "$dir/Package.swift"
@@ -54,6 +54,7 @@ printf 'git-prompt=%s\n' "${GIT_TERMINAL_PROMPT:-unset}" >> "$VALIDATION_TEST_LO
 printf 'git\t%s\n' "$*" >> "$VALIDATION_TEST_LOG"
 branch="${VALIDATION_TEST_BRANCH:-beta}"
 case "$*" in
+    'rev-parse --git-common-dir') echo "${VALIDATION_TEST_COMMON:-$PWD}" ;;
     'rev-parse --is-inside-work-tree') echo true ;;
     'status --porcelain') ;;
     'rev-parse --verify HEAD') cat "$VALIDATION_TEST_HEAD" ;;
@@ -87,7 +88,7 @@ elif [[ "$*" == *'df -Pk /tmp /'* ]]; then
 elif [[ "$*" == *'tar -xf -'* ]]; then
     cat >/dev/null
 elif [[ "$*" == *'scripts/test-core.sh'* ]]; then
-    :
+    if [ -f bin/barrier ]; then bash bin/barrier Linux; fi
 elif [[ "$*" == *'rm -rf --'* ]]; then
     :
 else
@@ -102,7 +103,23 @@ set -euo pipefail
 printf 'gh\t%s\n' "$*" >> "$VALIDATION_TEST_LOG"
 case "$*" in
     'auth status') ;;
+    'workflow list '*) printf '.github/workflows/full-validation.yml\tactive\n' ;;
+    'workflow run '*) touch "$PWD/dispatched"; echo 'https://example.invalid/actions/runs/2' ;;
+    'run view '*)
+        if [ -z "${VALIDATION_TEST_SKIP_WINDOWS:-}" ]; then
+            printf '%s\tWindows · DSCoreTests\n' "$VALIDATION_TEST_SHA"
+            printf 'timing\tWindows · DSCoreTests\t2026-12-28T19:50:35Z\t2026-12-28T19:50:38Z\t2026-12-28T20:20:28Z\n'
+        fi
+        if [ -z "${VALIDATION_TEST_SKIP_LINUX:-}" ]; then
+            printf '%s\tLinux · DSCoreTests (approved fallback)\n' "$VALIDATION_TEST_SHA"
+        fi ;;
     'run list '*)
+        if [ -f bin/barrier ]; then bash bin/barrier Windows; fi
+        if [ -f "$PWD/dispatched" ]; then
+            printf '3\tworkflow_dispatch\t%s\tcompleted/failure\tbeta\tFull validation (Windows)\thttps://example.invalid/run/3\n' "$VALIDATION_TEST_SHA"
+            printf '2\tworkflow_dispatch\t%s\tcompleted/success\tbeta\tFull validation (Windows)\thttps://example.invalid/run/2\n' "$VALIDATION_TEST_SHA"
+            exit 0
+        fi
         if [ -n "${VALIDATION_TEST_CHANGE_ON_RUN_LIST:-}" ]; then
             printf '%s\n' "$VALIDATION_TEST_CHANGED_SHA" > "$VALIDATION_TEST_HEAD"
         fi
@@ -119,6 +136,7 @@ printf '${ttool}\\t%s\\n' "\$*" >> "\$VALIDATION_TEST_LOG"
 exit 0
 EOF_TOOL
     done
+    printf '%s\n' '#!/bin/bash' '[ "$1" = 15 ] || /bin/sleep "$@"' > "$dir/bin/sleep"
     chmod +x "$dir/bin/"*
     printf '%s\n' "$dir"
 }
@@ -135,8 +153,9 @@ clear_fixture_env() {
 }
 
 run_validation() { # $1=夹具目录；$2...=本用例显式覆盖的环境变量（KEY=VALUE，覆盖下方夹具默认值）
-    local dir="$1"
+    local dir="$1" options=()
     shift
+    case "${1:-}" in --fresh|--core|--stable) options=("$1"); shift ;; esac
     (
         cd "$dir"
         clear_fixture_env
@@ -155,10 +174,53 @@ run_validation() { # $1=夹具目录；$2...=本用例显式覆盖的环境变�
             VALIDATION_TEST_REMOTE_DIR="$REMOTE_DIR" \
             TMPDIR="$dir/tmp" \
             ${@+"$@"} \
-            bash scripts/validate-all.sh >"$dir/stdout" 2>&1
+            bash scripts/validate-all.sh ${options[@]+"${options[@]}"} >"$dir/stdout" 2>&1
     )
 }
 
+echo "== 调度分级与持久化 =="
+python3 -IB scripts/validation_batch_tests.py
+
+# 模拟关机后恢复已到期的普通批次。Git 历史来自夹具，验证替身仅写本地标记。
+timer_case="$WORK/timer"
+mkdir -p "$timer_case/scripts" "$timer_case/bin"
+cp scripts/{validate-beta.sh,validation_batch.py,validation_state.py,exit-guard.sh} "$timer_case/scripts/"
+cat > "$timer_case/bin/git" <<'EOF'
+#!/bin/bash
+set -eu
+case "$*" in
+    'rev-parse --git-common-dir') echo "$PWD/.git" ;;
+    'rev-parse --verify HEAD') echo "$TIMER_HEAD" ;;
+    'status --porcelain') ;;
+    'ls-remote --exit-code --heads origin refs/heads/beta') printf '%s\trefs/heads/beta\n' "$TIMER_HEAD" ;;
+    'log --first-parent '*) printf '%s 12345\n%s 12344\n' "$TIMER_HEAD" "$TIMER_BASE" ;;
+    'diff '*'--raw '*) printf ':100644 100644 0000000 1111111 M\0app/web/src/pages/MessagesPage.tsx\0' ;;
+    'diff '*'-U0 '*) echo '+title' ;;
+    *) exit 40 ;;
+esac
+EOF
+chmod +x "$timer_case/bin/git"
+echo 'echo full >> "$PWD/ran"' > "$timer_case/scripts/validate-all.sh"
+(
+    cd "$timer_case"
+    export PATH="$PWD/bin:$PATH" TIMER_HEAD="$SHA" TIMER_BASE="$CHANGED_SHA"
+    python3 -IB - <<'PY'
+import json, os
+from pathlib import Path
+p = Path(".git/matchsticks-validation-v1")
+p.mkdir(parents=True)
+(p / "beta.json").write_text(json.dumps(dict(
+    head=os.environ["TIMER_HEAD"], base=os.environ["TIMER_BASE"],
+    checked=os.environ["TIMER_HEAD"], checkout=os.getcwd(), count=1, due=26745,
+    timer={"pid": 1, "start": "expired"})))
+PY
+    bash scripts/validate-beta.sh --watch
+    bash scripts/validate-beta.sh --watch
+    bash scripts/validate-beta.sh --status > status.json
+)
+assert_contains "到期计时任务纳入最新登记的 SHA" "$timer_case/status.json" "\"base\": \"$SHA\""
+if [ "$(cat "$timer_case/ran")" = full ]; then ok "失效计时者恢复后到期仅全量一次"
+else bad "计时任务触发次数有误"; fi
 echo "== workflow：checkout 必须验证 PR 的精确 head，而非 merge ref =="
 checkout_block="$(sed -n '/uses: actions\/checkout@/,/      - name:/p' .github/workflows/full-validation.yml)"
 if grep -Fq 'ref: ${{ github.event.pull_request.head.sha || github.sha }}' <<< "$checkout_block"; then
@@ -548,6 +610,117 @@ else
     bad "stderr 副本的临时目录有残留：$(ls -A "$case_dir/tmp" | tr '\n' ' ')"
 fi
 
+echo "== #599：三端屏障、跨工作树订阅、取消与失败传播 =="
+# 三个端都报到后才放行；按串行执行必然超时。两个独立夹具仅共享 Git 元数据目录。
+wait_for_text() {
+    local n=0
+    while ! grep -Fq "$2" "$1" 2>/dev/null; do
+        [ "$n" -lt 160 ] || return 1
+        sleep 0.1
+        n=$((n + 1))
+    done
+}
+for outcome in success failure cancel; do
+    a="$(make_fixture "leader-$outcome")"
+    b="$(make_fixture "subscriber-$outcome")"
+    printf '%s\n' 'bash bin/barrier Mac' > "$a/scripts/test-core.sh"
+    cat > "$a/bin/barrier" <<'EOF'
+#!/bin/bash
+set -eu
+touch "$1.ready"
+# 失败或取消故意发生在释放之前或之后。
+for i in {1..200}; do
+    if [ -f Mac.ready ] && [ -f Linux.ready ] && [ -f Windows.ready ] && [ -f release ]; then
+        if [ "$1" = Linux ] && [ -f fail-linux ]; then exit 31; fi
+        exit 0
+    fi
+    sleep 0.1
+done
+exit 32
+EOF
+    if [ "$outcome" = failure ]; then touch "$a/fail-linux"; fi
+    run_validation "$a" "VALIDATION_TEST_COMMON=$a" &
+    leader=$!
+    if wait_for_text "$a/stdout" '本轮 full 验证'; then
+        run_validation "$b" "VALIDATION_TEST_COMMON=$a" "PATH=$a/bin:$PATH" &
+        subscriber=$!
+        wait_for_text "$b/stdout" '订阅进行中' || bad "订阅未发生 $outcome"
+        for platform in Mac Linux Windows; do
+            until_count=0
+            while [ ! -e "$a/$platform.ready" ] && [ "$until_count" -lt 100 ]; do
+                sleep 0.1
+                until_count=$((until_count + 1))
+            done
+            [ -e "$a/$platform.ready" ] || bad "$platform 未到达并行屏障"
+        done
+        if [ "$outcome" = cancel ] && grep -Fq "订阅进行中" "$b/stdout"; then
+            # 只向这个夹具自己创建的 Bash 持有者发 TERM。
+            owner="$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["pid"])' "$a"/matchsticks-validation-v1/*/owner.json)"
+            kill -TERM "$owner" || bad "未能取消夹具"
+        else
+            touch "$a/release"
+        fi
+        lead_rc=0; follow_rc=0
+        wait "$leader" || lead_rc=$?
+        wait "$subscriber" || follow_rc=$?
+        if [ "$outcome" = success ]; then
+            if [ "$lead_rc" = 0 ] && [ "$follow_rc" = 0 ]; then
+                ok "三端通过同一同步屏障，两个工作树共享结果"
+            else
+                bad "屏障或订阅失败 $lead_rc/$follow_rc $(tail -n 5 "$a/stdout")"
+            fi
+            assert_contains "记录 Mac 步骤耗时" "$a/stdout" 'Mac scripts/test-core.sh 耗时'
+            assert_contains "订阅者收到原始汇总" "$b/stdout" "三端 commit 一致：$SHA"
+        else
+            if [ "$lead_rc" != 0 ] && [ "$follow_rc" != 0 ]; then
+                ok "失败或取消同时传给订阅者 $outcome"
+            else
+                bad "错误放行 $outcome $lead_rc/$follow_rc"
+            fi
+            assert_absent "失败不可产生通过证据" "$b/stdout" '三端 commit 一致'
+        fi
+        assert_absent "订阅者不再启动 Mac" "$b/commands.log" $'swift\tbuild'
+        assert_absent "订阅者不再归档" "$b/commands.log" $'git\tarchive'
+        assert_absent "订阅者不触发 Actions" "$b/commands.log" $'gh\tworkflow run'
+        assert_contains "只清理自己的远端目录" "$a/commands.log" "fixture-host rm -rf -- '$REMOTE_DIR'"
+    else
+        wait "$leader" || true
+        bad "调度夹具未启动"
+    fi
+done
+case_dir="$(make_fixture filter-refused)"
+if run_validation "$case_dir" MATCHSTICKS_DRIVER_STAION_TEST_ONLY=single; then
+    bad "过滤后的结果被当作全量"
+else
+    assert_contains "拒绝外部过滤器" "$case_dir/stdout" "拒绝过滤"
+fi
+
+case_dir="$(make_fixture no-windows)"
+if run_validation "$case_dir" VALIDATION_TEST_SKIP_WINDOWS=1; then
+    bad "漏跑 Windows 作业仍然通过"
+else
+    assert_contains "核对实际 Windows 作业" "$case_dir/stdout" '缺少实际通过的 Windows 作业'
+fi
+
+case_dir="$(make_fixture core-only)"
+rm -rf "$case_dir/app/node_modules"
+printf '%s\n' 'echo CORE_RAN >> "$VALIDATION_TEST_LOG"' > "$case_dir/scripts/test-core.sh"
+run_validation "$case_dir" --core || bad "核心专项失败"
+assert_contains "核心专项跑 Mac 核心" "$case_dir/commands.log" "CORE_RAN"
+assert_contains "核心专项跑实体归档" "$case_dir/commands.log" "git"$'\t'"archive --format=tar $SHA"
+assert_contains "核心专项查 Windows" "$case_dir/commands.log" "gh"$'\t'"run view 1"
+assert_contains "报告 Actions 排队与执行时间边界" "$case_dir/stdout" '创建 2026-12-28T19:50:35Z · 开始 2026-12-28T19:50:38Z · 完成 2026-12-28T20:20:28Z'
+assert_absent "核心专项不启动 Tauri" "$case_dir/commands.log" "tauri-step-ran"
+assert_contains "核心专项明确标注不可当全量" "$case_dir/stdout" "非全量验收"
+
+for mode in --fresh --stable; do
+    case_dir="$(make_fixture "new-$mode")"
+    run_validation "$case_dir" "$mode" || bad "$mode 独立复验未通过"
+    assert_contains "$mode 新 dispatch" "$case_dir/commands.log" "gh"$'\t'"workflow run"
+    assert_contains "$mode 验证新作业" "$case_dir/commands.log" "gh"$'\t'"run view 2"
+    assert_absent "$mode 不复用旧作业" "$case_dir/commands.log" "gh"$'\t'"run view 1"
+done
+
 echo "== validate-all：下级脚本失败、或者把 bash 报的错吞掉，整轮都必须失败（#386）=="
 case_dir="$(make_fixture step-fails)"
 printf '%s\n' '#!/bin/bash' 'echo "step-stderr-before-failure" >&2' 'exit 7' > "$case_dir/scripts/test-auto-discovery.sh"
@@ -563,7 +736,7 @@ if grep -E -q '^  Mac +失败 ' "$case_dir/stdout"; then
 else
     bad "汇总里没有把 Mac 记为失败：$(grep -E '^  Mac ' "$case_dir/stdout")"
 fi
-assert_absent "Mac 有脚本失败时不再往下跑 Linux" "$case_dir/commands.log" 'git	archive'
+assert_absent "Mac 失败时不得报告全绿" "$case_dir/stdout" "三端 commit 一致"
 if [ -z "$(ls -A "$case_dir/tmp")" ]; then
     ok "失败路径上 stderr 副本的临时目录也不残留"
 else
@@ -603,7 +776,7 @@ else
 fi
 assert_contains "失败说明指出错误被吞掉" "$case_dir/stdout" '错误被吞掉了'
 assert_contains "被吞掉的那一行跟着打印出来" "$case_dir/stdout" 'TYPO_A: unbound variable'
-assert_absent "这时也不再往下跑 Linux" "$case_dir/commands.log" 'git	archive'
+assert_absent "吞错时不得报告全绿" "$case_dir/stdout" "三端 commit 一致"
 
 echo "== validate-all：磁盘空间不足时明确失败，不归档也不跑 Linux 测试 =="
 case_dir="$(make_fixture low-disk)"
@@ -654,6 +827,13 @@ assert_contains "云端结果明确标为 GitHub Ubuntu" "$case_dir/stdout" 'Lin
 assert_contains "云端结果不冒充实体验证" "$case_dir/stdout" '用户已批准'
 assert_absent "批准 fallback 后不跑实体 Linux 测试" "$case_dir/commands.log" 'scripts/test-core.sh'
 
+case_dir="$(make_fixture offline-skipped)"
+if run_validation "$case_dir" VALIDATION_TEST_SSH_OFFLINE=1 MATCHSTICKS_DS_LINUX_GITHUB_APPROVED=允许 VALIDATION_TEST_SKIP_LINUX=1; then
+    bad "缺少实际通过的 Linux job 仍报告成功"
+else
+    assert_contains "不接受 skipped Linux" "$case_dir/stdout" "缺少实际通过的 Linux fallback 作业"
+fi
+
 echo "== #490 validate-all：清单含 test-tauri-shell.sh 时预检先查 app/node_modules 与 cargo/node/npx =="
 mark_all_steps_logging() { # $1=夹具目录：所有 Mac 测试桩都只记 STEP_RAN 并退出 0
     local script
@@ -670,7 +850,7 @@ prepare_tauri_minbin() { # $1=夹具目录 $2...=额外保留的 Tauri 工具（
     for tool in git swift ssh gh; do
         cp "$dir/bin/$tool" "$minbin/$tool"
     done
-    for tool in mkfifo mktemp rm rmdir dirname sort cat tr sed awk grep head tail sh bash wc sleep; do
+    for tool in python3 date mkfifo mktemp rm rmdir dirname sort cat tr sed awk grep head tail sh bash wc sleep; do
         src="$(command -v "$tool" 2>/dev/null || true)"
         if [ -n "$src" ]; then ln -sf "$src" "$minbin/$tool"; fi
     done

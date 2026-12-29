@@ -1,7 +1,7 @@
 # 发版工具包（Releases 页物料清单 + 操作步骤）
 
 > Phase 4 分发配套（2026-10-01）；与 CLAUDE.md「分发、安装与自动更新」章配套使用。
-> 2026-11-23：发版前置 = 用户明确同意 + 三平台全量验证三端全过（[ADR-0003](decisions/0003-three-platform-validation.md)）；GitHub Actions 仅用于 Windows 全量验证。所有合入 `beta` 的改动（含文档 / 测试 / CI）都必须验证，没有豁免。
+> 2026-11-23：发版前置 = 用户明确同意 + 三平台全量验证三端全过（[ADR-0003](decisions/0003-three-platform-validation.md)）；GitHub Actions 仅用于 Windows 全量验证。日常 beta 验证现按 [ADR-0033](decisions/0033-validation-coordination.md) 分级，专项不得用于发版。
 > 2026-12-06（[ADR-0019](decisions/0019-docs-only-validation-exemption.md)）：仅修改文档（`*.md`）、`.gitignore` 或 `scripts/test-docs.sh` 的纯文档改动合入 `beta` 时免跑三平台全量验证，只需通过 `scripts/test-docs.sh`；`stable` 合并与任何发版前仍须重新跑完整三平台全量验证。
 > 2026-11-23：appcast 改为 stable / beta 双渠道、**同一个 feed**——发布规则与授权边界见「五」（决策 [ADR-0004](decisions/0004-update-channels-and-connectivity.md)）。本文件只是操作单：2026-11-23 的文档修订**未执行任何**一次 beta / stable 发布，也没改过任何 Release 的附件。
 > 2026-11-24：**GitHub Release 标题只写版本号（= tag）**；功能合入 `beta` 且三端全量通过后创建对应 beta Pre-release（不标记为 Latest）。规则与可见性见「六」，决策见 [ADR-0003](decisions/0003-three-platform-validation.md) 第 7 节。**历史 Release 本轮不改写**——本次只是规则修订，没有改过任何历史 Release 的标题、正文、附件或标记。
@@ -65,7 +65,7 @@
 > 本单只覆盖 **stable 发版链**（`beta` → `stable` 合并 + 新的 Latest Release）。**发 beta 不走本单**，走「五、5.1」（前置 = 功能已合入 `beta` + 三端全量通过，见「六」）。本单是操作单，不表示已执行。
 
 0. **前置（缺一不可）**：① 自上个 stable 以来累计的用户可感知改动达标（一个值得写进 Release notes 的新功能 / 显著改进，或一批明显修复；纯内部 CI / docs / 重构不算）；② 用户明确同意合并 stable 并发版——stable Latest 仍需用户批准 stable 链；agent 只能提醒「可能可以合并」，不得自行合并、不得先跑下面的发版链
-1. **三平台全量验证**（`scripts/validate-all.sh`：Mac 本机 + Linux 优先实体 SSH 主机 + Windows GitHub Actions）——**stable 合并前**在待合并的 beta 树上**重新跑**（不沿用改动合入 beta 时那次的结果）。执行前完成**同一 SHA 预检**：工作树干净、分支已推送、本地 `HEAD` = `origin/<branch>`；Mac 自动发现并逐个执行全部 `scripts/test-*.sh`（完整 App / UI / E2E），Linux 与 Windows 各自运行完整 `DSCoreTests`，Windows 只接受相同 `headSha` 的 run，任何不一致都不复用其他 SHA 的结果。Linux / Windows 端不运行 Windows / Linux App。**实体 Linux 主机不可达时先停止并询问是否允许 GitHub Linux fallback；只有用户明确回答「允许」后才可运行 GitHub `ubuntu-24.04`，结果不冒充实体验证**。三端全部实际通过才允许下一步；失败 / 未运行 / 跳过一律不算通过，停在此步，不得合并 / tag / 打包 / 发布
+1. **三平台全量验证**（`scripts/validate-all.sh --stable`：Mac 本机 + Linux 优先实体 SSH 主机 + Windows GitHub Actions）——**stable 合并前**在待合并的 beta 树上**重新跑**（不沿用改动合入 beta 时那次的结果）。执行前完成**同一 SHA 预检**：工作树干净、分支已推送、本地 `HEAD` = `origin/<branch>`；Mac 自动发现并逐个执行全部 `scripts/test-*.sh`（完整 App / UI / E2E），Linux 与 Windows 各自运行完整 `DSCoreTests`，Windows 只接受相同 `headSha` 的 run，任何不一致都不复用其他 SHA 的结果。Linux / Windows 端不运行 Windows / Linux App。**实体 Linux 主机不可达时先停止并询问是否允许 GitHub Linux fallback；只有用户明确回答「允许」后才可运行 GitHub `ubuntu-24.04`，结果不冒充实体验证**。三端全部实际通过才允许下一步；失败 / 未运行 / 跳过一律不算通过，停在此步，不得合并 / tag / 打包 / 发布
 2. `beta` → `stable` 合并（稳定分支名 = `stable`；用户点名后执行）。验证与合并之间 beta 不得再合入新改动；若有，回到上一步重新验证
 3. `git tag vX.Y.Z && git push origin vX.Y.Z`（tag 等点名）
 4. 打包 + 校验：`bash scripts/build-app.sh X.Y.Z`（含 universal 构建、deep 签名自检、dmg、SHA256SUMS）
@@ -88,7 +88,7 @@
 - [ ] 应用内更新零 Gatekeeper 弹窗（本地升级链路：`bash scripts/test-update.sh`）
 - [ ] 本地网络弹窗一次覆盖全部 socket 用途（UDP 1110/1150 + TCP 1740 + mDNS）
 - [ ] `bash scripts/test-e2e.sh` 打包版判活全绿
-- [ ] `bash scripts/validate-all.sh` 三端全绿（Mac / Linux / Windows 各自结果摘要记入工程日志；任一端失败或未运行 = 不得发版）
+- [ ] stable 链用 `bash scripts/validate-all.sh --stable`，beta 发版用 `bash scripts/validate-beta.sh --flush` 或核对目标 SHA 已有的完整三端全绿（Mac / Linux / Windows 各自结果摘要记入工程日志；任一端失败或未运行 = 不得发版）
 - [ ] Release 标题 = 产品名 + 版本号（= tag）：与 tag 逐字一致，没有改动内容、功能名、Phase、摘要或破折号；改动内容只在 Release 正文（英文在前 + 7 个 `<details>` 语言折叠块 + 平台下载对照表）
 - [ ] beta → stable 之后：GitHub About（简介、homepage、topics）、8 份 README 与正文模板已对照现状复查（平台范围、语言、更新通道、下载对照表）
 - [ ] beta：勾选了 Set as a pre-release 且**不标记为 Latest**；stable：已标记为 Latest Release——Latest 只随用户批准的 stable 链移动
