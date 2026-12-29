@@ -110,6 +110,7 @@ private func gamepadTestPanelImagesMatch(in view: NSView, spec: GamepadArtworkSp
 private func gamepadTestShowOnTargetScreen(_ window: NSWindow) -> Bool {
     WindowScreenPolicy.place(window)
     window.orderFront(nil)
+    UITestWindowActivityTracker.shared.noteWindowShown(window)
     guard let target = WindowScreenPolicy.targetScreen(), window.screen === target else { return false }
     return target.visibleFrame.contains(window.frame)
 }
@@ -173,15 +174,13 @@ func gamepadSkinOverrideRefreshTests(_ check: (@autoclosure () -> Bool, String) 
     let host = NSHostingView(rootView: SkinReadProbe(model: model, slot: slot, state: probe)
         .frame(width: 520, height: 400))
     host.frame = NSRect(x: 0, y: 0, width: 520, height: 400)
-    let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 520, height: 400),
-                          styleMask: [.borderless], backing: .buffered, defer: false)
+    let window = OffscreenBitmapWindow(size: CGSize(width: 520, height: 400), styleMask: [.borderless])
     window.contentView = host
-    window.isReleasedWhenClosed = false
-    check(gamepadTestShowOnTargetScreen(window), "即时刷新测试窗口落在目标屏可见区")
-    defer { window.orderOut(nil); window.close() }
+    defer { window.contentView = nil; window.close() }
+    window.layoutIfNeeded()
     host.layoutSubtreeIfNeeded()
-    host.display()
-    gamepadTestSettle()
+    gamepadTestSettle(0.05)
+    check(!window.isVisible && !NSApp.isActive, "即时刷新测试窗口保持离屏且不抢焦点")
     func panelImagesMatch(_ skin: GamepadSkin) -> Bool {
         gamepadTestPanelImagesMatch(in: host, spec: GamepadArtworkCatalog.spec(for: skin))
     }

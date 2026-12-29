@@ -23,7 +23,11 @@
 # 不覆盖：Windows 上的全局停机监听与生命周期监视；Linux 真实桌面上的那几样（系统总线上的真 logind、真键盘、
 #      被 xinput float 摘下来的浮空键盘、Wayland）——Linux 的用例都在私有 dbus-daemon / 私有 Xvfb 上验。
 #
-# 用法：scripts/test-tauri-shell.sh [--no-smoke]
+# 用法：scripts/test-tauri-shell.sh [--offscreen-only | --no-smoke]
+#   --offscreen-only  日常无窗口入口：执行 Rust 全部 cargo test + 注入脚本与前端渲染/安全对等测试
+#                     （macOS 上同样强制 MDS_REQUIRE_WEB_RENDER_TESTS=1），0 弹窗、0 焦点切换、不占固定端口；
+#                     不包含真实 WKWebView core/robot 冒烟（不将未运行记为通过，全量验证须不带此参数）。
+#   --no-smoke        同上但保留原有兼容参数语义（非 Darwin 或无 node_modules 时按原逻辑跳过渲染测试）。
 # 环境：
 #   DEVELOPER_DIR                  macOS 上完整 Xcode 的路径（未设时默认 /Applications/Xcode.app）
 #   MATCHSTICKS_DS_TEST_PORT_WAIT  冒烟占用 UDP 1150/1110、TCP 1740（DSClient 协议固定端口）；共享锁或
@@ -38,11 +42,13 @@ source scripts/port-lock.sh
 source scripts/exit-guard.sh
 
 SMOKE=1
+OFFSCREEN_ONLY=0
 for arg in "$@"; do
     case "$arg" in
+        --offscreen-only) SMOKE=0; OFFSCREEN_ONLY=1 ;;
         --no-smoke) SMOKE=0 ;;
         -h|--help) sed -n '2,/^set -euo pipefail/{/^set -euo pipefail/!p;}' "$0"; exit 0 ;;
-        *) echo "test-tauri-shell.sh: 未知参数：${arg}（可用：--no-smoke）" >&2; exit 2 ;;
+        *) echo "test-tauri-shell.sh: 未知参数：${arg}（可用：--offscreen-only | --no-smoke）" >&2; exit 2 ;;
     esac
 done
 
@@ -93,13 +99,19 @@ step "① Rust：cargo test"
 
 step "② 注入脚本与前端安全对等 / 联机界面：node --test"
 node --test app/src-tauri/tests/shell_bridge.test.mjs
-if [ "$SMOKE" = 1 ] && [ "$(uname -s)" = "Darwin" ]; then
+if { [ "$SMOKE" = 1 ] || [ "$OFFSCREEN_ONLY" = 1 ]; } && [ "$(uname -s)" = "Darwin" ]; then
     [ -d app/node_modules ] || die "缺 app/node_modules（先：cd app && npm ci）"
     MDS_REQUIRE_WEB_RENDER_TESTS=1 node --test app/web/tests/safety-parity.test.mjs app/web/tests/practice-room.test.mjs app/web/tests/robot-telemetry.test.mjs app/web/tests/mac-cpu.test.mjs app/web/tests/mac-host-monitor.test.mjs app/web/tests/ai-control.test.mjs
 else
     node --test app/web/tests/safety-parity.test.mjs app/web/tests/practice-room.test.mjs app/web/tests/robot-telemetry.test.mjs app/web/tests/mac-cpu.test.mjs app/web/tests/mac-host-monitor.test.mjs app/web/tests/ai-control.test.mjs
 fi
 
+if [ "$OFFSCREEN_ONLY" = 1 ]; then
+    echo
+    echo "== test-tauri-shell.sh：日常无窗口检查通过（cargo test + node --test 含渲染断言，0 窗口）=="
+    echo "  注意：真实 WKWebView 冒烟（core / robot）未包含在 --offscreen-only 中，不计为已通过；全量验收请运行 bash scripts/test-tauri-shell.sh。"
+    matchsticks_exit_guard_exit 0
+fi
 if [ "$SMOKE" != 1 ]; then
     echo
     echo "== test-tauri-shell.sh：已按要求跳过冒烟（--no-smoke）=="

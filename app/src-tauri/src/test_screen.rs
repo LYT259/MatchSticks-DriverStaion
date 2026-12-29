@@ -36,6 +36,11 @@ mod imp {
         fn CGDisplayIsBuiltin(display: u32) -> i32;
     }
 
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {
+        static NSApp: Object;
+    }
+
     extern "C" {
         fn objc_getClass(name: *const c_char) -> Object;
         fn sel_registerName(name: *const c_char) -> Selector;
@@ -80,6 +85,12 @@ mod imp {
         let function: unsafe extern "C" fn(Object, Selector) -> u64 =
             std::mem::transmute(objc_msgSend as *const ());
         function(receiver, selector)
+    }
+
+    unsafe fn send_i64(receiver: Object, selector: Selector, argument: i64) -> bool {
+        let function: unsafe extern "C" fn(Object, Selector, i64) -> bool =
+            std::mem::transmute(objc_msgSend as *const ());
+        function(receiver, selector, argument)
     }
 
     unsafe fn send_point(receiver: Object, selector: Selector, point: Point) {
@@ -188,10 +199,63 @@ mod imp {
             Ok(format!("MDS_REFERENCE: window screen \"{target_name}\" id={target_id} built_in={built_in} bounds={bounds:?}"))
         }
     }
+
+    /// 仅限测试模式（WindowMode::Smoke）：设为 prohibited 策略，从系统层禁止测试进程激活应用或抢占前台焦点。
+    /// 生产模式（WindowMode::Normal）绝不调用。
+    pub fn prepare_non_activating_test_app() {
+        unsafe {
+            if !NSApp.is_null() {
+                // NSApplicationActivationPolicyProhibited = 2
+                let _ = send_i64(NSApp, selector("setActivationPolicy:"), 2);
+            }
+        }
+    }
+
+    /// 仅限测试模式：放置并核对目标屏后，以 `orderFront:`（不激活、不成为 key 窗口）显示窗口，
+    /// 显示后再次回读实际屏幕 ID，确认开盖时仍在内建屏（合盖时仍在主屏）。
+    pub fn show_window_without_activating(window: &WebviewWindow) -> Result<String, String> {
+        prepare_non_activating_test_app();
+        let placement = place_and_verify(window)?;
+        let ns_window = window.ns_window().map_err(|error| error.to_string())?;
+        unsafe {
+            let _ = send1(ns_window, selector("orderFront:"), std::ptr::null_mut());
+            let (expected_id, _) = target_display()?;
+            let actual_id = screen_id(send0(ns_window, selector("screen")))?;
+            if actual_id != expected_id {
+                let _ = send1(ns_window, selector("orderOut:"), std::ptr::null_mut());
+                return Err(format!("after orderFront expected display {expected_id}, got {actual_id}"));
+            }
+        }
+        Ok(placement)
+    }
+
+    /// 仅限测试模式：测试结束或暂不需要 WKWebView 渲染时立即隐藏窗口。
+    pub fn hide_window(window: &WebviewWindow) {
+        if let Ok(ns_window) = window.ns_window() {
+            unsafe {
+                let _ = send1(ns_window, selector("orderOut:"), std::ptr::null_mut());
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{place_and_verify, target_origin};
+pub use imp::{hide_window, place_and_verify, prepare_non_activating_test_app, show_window_without_activating, target_origin};
+
+#[cfg(not(target_os = "macos"))]
+pub fn prepare_non_activating_test_app() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn show_window_without_activating(window: &WebviewWindow) -> Result<String, String> {
+    let placement = place_and_verify(window)?;
+    window.show().map_err(|error| error.to_string())?;
+    Ok(placement)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn hide_window(window: &WebviewWindow) {
+    let _ = window.hide();
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn target_origin() -> Result<(f64, f64), String> {

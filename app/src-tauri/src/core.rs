@@ -437,11 +437,35 @@ pub fn spawn_smoke(app: AppHandle) {
             }
         }
         // ⑨ 严格 CSP 下页面照常加载（真 webview 加载的是打包后的 dist 页面）。
+        // 步骤 ①–⑧ 期间窗口保持隐藏以缩短上屏时间；直到这里验证真实 WKWebView 页面脚本与严格 CSP 时，
+        // 才在不激活应用、不置顶、不跨桌面的前提下短暂显示在内建屏并回读核对，验完立刻隐藏。
+        let mut window_shows = 0usize;
+        let mut shown_at: Option<Instant> = None;
+        if let Some(window) = app.get_webview_window("main") {
+            let (show_tx, show_rx) = std::sync::mpsc::channel();
+            let task_window = window.clone();
+            let _ = app.run_on_main_thread(move || {
+                let _ = show_tx.send(test_screen::show_window_without_activating(&task_window));
+            });
+            match show_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(placement)) => {
+                    window_shows = 1;
+                    shown_at = Some(Instant::now());
+                    eprintln!("MDS_SMOKE: show-for-webview {placement}");
+                }
+                Ok(Err(error)) => {
+                    check(false, format!("smoke window placement before webview check failed: {error}"));
+                }
+                Err(error) => {
+                    check(false, format!("smoke window show timed out on main thread: {error}"));
+                }
+            }
+        }
         // 正向证据一：页面自己上报「已加载 + #root 已挂载」。反向证据：页面自身没有触发任何 CSP 违规。
         // 正向证据二：现注一段没有 nonce 的内联脚本必须被拦——证明 CSP 真的在生效
         // （Tauri 2 经响应头下发 CSP，页面里没有 meta 标签，光看「没有违规」是空洞的）。
-        // 上面的后端断言跑得比页面加载快：这里等页面把报告送来（load 之后 1.5s）。
-        eprintln!("MDS_SMOKE: info page wait{}", probe_native::main_window_state(&app));
+        let state_during_webview = probe_native::main_window_state(&app);
+        eprintln!("MDS_SMOKE: info page wait{state_during_webview}");
         let mut loaded = None;
         let started_waiting = Instant::now();
         while loaded.is_none() && started_waiting.elapsed() < Duration::from_secs(15) {
@@ -465,6 +489,25 @@ pub fn spawn_smoke(app: AppHandle) {
         // 没有 nonce 的内联 <script> 被 script-src-elem 拦下
         let blocked = after.len() == page_violations.len() + 1 && after.last().is_some_and(|line| line.starts_with("script-src"));
         check(blocked, format!("strict CSP is enforced: an ad-hoc inline script is blocked (violations now: {})", after.len()));
+        let state_before_hide = probe_native::main_window_state(&app);
+        let visible_ms = shown_at.map(|started| started.elapsed().as_millis()).unwrap_or(0);
+        if let Some(window) = app.get_webview_window("main") {
+            let (hide_tx, hide_rx) = std::sync::mpsc::channel();
+            let task_window = window.clone();
+            let _ = app.run_on_main_thread(move || {
+                test_screen::hide_window(&task_window);
+                let _ = hide_tx.send(());
+            });
+            let _ = hide_rx.recv_timeout(Duration::from_secs(2));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            check(state_before_hide.contains("app active=false"),
+                  format!("smoke window never activated the application ({state_before_hide})"));
+            check(state_before_hide.contains("key=false"),
+                  format!("smoke window never stole key focus ({state_before_hide})"));
+        }
+        eprintln!("MDS_SMOKE: metrics mode={mode} windowShows={window_shows} visibleMs={visible_ms}{state_before_hide}");
         // #437：DSCore 资源包必须真实加载到英文表，DSClient 经 tr() 输出的 UDP 网卡绑定日志在英文下是英文译文
         // 而不是回退中文键。脚本以 -AppleLanguages "(en)" 启动冒烟，正向断言不依赖本机系统语言，Release 同样有效。
         let status_end = status_now();
@@ -497,7 +540,77 @@ pub fn spawn_smoke(app: AppHandle) {
 /// 进程没法可靠地让自己退出前台（macOS 14+ 的协同激活策略下 `deactivate` 可以被忽略），所以遮挡阶段排在任何
 /// `set_focus()` 之前量。
 pub fn spawn_ui_liveness_probe(app: AppHandle) {
-    if std::env::var("MDS_PROBE").as_deref() != Ok("ui-liveness") {
+    let probe_mode = std::env::var("MDS_PROBE").ok();
+    if probe_mode.as_deref() == Some("webview-smoke") {
+        // 无固定端口占用的真实 WKWebView 壳层校验：不启动 DSClient，只走与 MDS_SMOKE 步骤 ⑨ 相同的
+        // 非激活落屏显示、页面加载、严格 CSP 拦截、非抢焦核对与立即隐藏。不可替代 core/robot 全量冒烟。
+        std::thread::Builder::new().name("ds-webview-smoke-probe".into()).spawn(move || {
+            let state = app.state::<AppState>();
+            let mut failed = 0usize;
+            let mut check = |ok: bool, label: String| {
+                eprintln!("MDS_PROBE_WEBVIEW: {} {label}", if ok { "PASS" } else { "FAIL" });
+                if !ok { failed += 1; }
+            };
+            let mut window_shows = 0usize;
+            let mut shown_at: Option<Instant> = None;
+            if let Some(window) = app.get_webview_window("main") {
+                let (show_tx, show_rx) = std::sync::mpsc::channel();
+                let task_window = window.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let _ = show_tx.send(test_screen::show_window_without_activating(&task_window));
+                });
+                match show_rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(Ok(placement)) => {
+                        window_shows = 1;
+                        shown_at = Some(Instant::now());
+                        eprintln!("MDS_PROBE_WEBVIEW: show-for-webview {placement}");
+                    }
+                    Ok(Err(error)) => check(false, format!("window placement failed: {error}")),
+                    Err(error) => check(false, format!("window show timed out: {error}")),
+                }
+            }
+            let mut loaded = None;
+            let started = Instant::now();
+            while loaded.is_none() && started.elapsed() < Duration::from_secs(15) {
+                loaded = state.page_loaded.lock().ok().and_then(|guard| guard.clone());
+                if loaded.is_none() { std::thread::sleep(Duration::from_millis(100)); }
+            }
+            check(loaded.as_ref().is_some_and(|(url, mounted)| *mounted && (url.starts_with("tauri://localhost") || url.starts_with("http://tauri.localhost"))),
+                  format!("page loads and mounts under strict CSP: {loaded:?}"));
+            let page_violations = state.csp_violations.lock().map(|v| v.clone()).unwrap_or_default();
+            check(page_violations.is_empty(), format!("no CSP violations from page itself ({})", page_violations.len()));
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.eval("var probe=document.createElement('script');probe.textContent='window.__mds_csp_probe=1';document.head.appendChild(probe);");
+            }
+            std::thread::sleep(Duration::from_millis(800));
+            let after = state.csp_violations.lock().map(|v| v.clone()).unwrap_or_default();
+            let blocked = after.len() == page_violations.len() + 1 && after.last().is_some_and(|l| l.starts_with("script-src"));
+            check(blocked, format!("strict CSP blocks ad-hoc inline script (violations: {})", after.len()));
+            let state_before_hide = probe_native::main_window_state(&app);
+            let visible_ms = shown_at.map(|s| s.elapsed().as_millis()).unwrap_or(0);
+            if let Some(window) = app.get_webview_window("main") {
+                let (hide_tx, hide_rx) = std::sync::mpsc::channel();
+                let task_window = window.clone();
+                let _ = app.run_on_main_thread(move || {
+                    test_screen::hide_window(&task_window);
+                    let _ = hide_tx.send(());
+                });
+                let _ = hide_rx.recv_timeout(Duration::from_secs(2));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                check(state_before_hide.contains("app active=false"),
+                      format!("webview probe never activated app ({state_before_hide})"));
+                check(state_before_hide.contains("key=false"),
+                      format!("webview probe never stole key focus ({state_before_hide})"));
+            }
+            eprintln!("MDS_PROBE_WEBVIEW: metrics windowShows={window_shows} visibleMs={visible_ms}{state_before_hide}");
+            eprintln!("MDS_PROBE_WEBVIEW: {}", if failed == 0 { "ALL PASS".to_string() } else { format!("{failed} FAILED") });
+            std::process::exit(if failed == 0 { 0 } else { 1 });
+        }).ok();
+        return;
+    }
+    if probe_mode.as_deref() != Some("ui-liveness") {
         return;
     }
     std::thread::Builder::new().name("ds-ui-liveness-probe".into()).spawn(move || {
@@ -592,10 +705,10 @@ mod probe_native {
     fn window_state(window: Option<Object>) -> String {
         let Some(window) = window.filter(|window| !window.is_null()) else { return String::new() };
         // SAFETY: 三个都是无参的消息；地址来自 Tauri 的 ns_window()，主窗口存活期间有效。
-        let (visible, key, active) = unsafe {
-            (send(window, "occlusionState") & 0b10 != 0, send(window, "isKeyWindow") != 0, send(NSApp, "isActive") != 0)
+        let (visible, key, active, policy) = unsafe {
+            (send(window, "occlusionState") & 0b10 != 0, send(window, "isKeyWindow") != 0, send(NSApp, "isActive") != 0, send(NSApp, "activationPolicy"))
         };
-        format!(" [window visible={visible} key={key} app active={active}]")
+        format!(" [window visible={visible} key={key} app active={active} policy={policy}]")
     }
 
     /// 主窗口此刻的状态：WindowServer 是否认为它可见（NSWindowOcclusionStateVisible）、是否关键窗口、应用是否活跃。
@@ -631,15 +744,15 @@ pub fn spawn_reference(app: AppHandle) {
         use tauri::{Manager, Theme};
         let Some(window) = app.get_webview_window("main") else { eprintln!("MDS_REFERENCE: no main window"); std::process::exit(2) };
         let _ = window.set_decorations(false);
-        let _ = window.set_always_on_top(true);
         let _ = window.set_size(tauri::LogicalSize::new(1100.0, 720.0));
-        let _ = window.show();
-        let _ = window.set_focus();
         let window_for_task = window.clone();
         let (screen_tx, screen_rx) = std::sync::mpsc::channel();
         let placement = (|| -> Result<String, String> {
             window.app_handle().run_on_main_thread(move || {
-                let _ = screen_tx.send(test_screen::place_and_verify(&window_for_task));
+                test_screen::prepare_non_activating_test_app();
+                let verified = test_screen::place_and_verify(&window_for_task)
+                    .and_then(|_| test_screen::show_window_without_activating(&window_for_task));
+                let _ = screen_tx.send(verified);
             }).map_err(|error| error.to_string())?;
             screen_rx.recv().map_err(|error| error.to_string())?
         })();

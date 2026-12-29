@@ -270,10 +270,10 @@ func renderedRetina<V: View>(_ view: V, width: Int, height: Int) -> NSBitmapImag
     return stage.capture()
 }
 
-/// 常驻的离屏舞台：同一个窗口可以反复取图，也可以点里面的无障碍按钮（切页）。
+/// 常驻的不可见离屏舞台：不调用 orderFront、不移到屏幕外，同一个不可见窗口可反复取 2x 位图与进程内点击。
 @MainActor
 final class RenderStage<V: View> {
-    let window: NSWindow
+    let window: OffscreenBitmapWindow
     let hosting: NSHostingView<V>
     let width: Int
     let height: Int
@@ -281,49 +281,117 @@ final class RenderStage<V: View> {
     init(_ view: V, width: Int, height: Int) {
         self.width = width
         self.height = height
-        window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: width, height: height),
-                          styleMask: [.borderless], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.appearance = NSAppearance(named: .darkAqua)
+        Self.enableAccessibility()
+        let size = CGSize(width: width, height: height)
+        window = OffscreenBitmapWindow(size: size, styleMask: [.borderless], appearance: .darkAqua, scale: 2)
         hosting = NSHostingView(rootView: view)
+        hosting.sizingOptions = []
+        hosting.frame = NSRect(origin: .zero, size: size)
         window.contentView = hosting
-        window.orderFront(nil)
-        hosting.layoutSubtreeIfNeeded()
         window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        hosting.layoutSubtreeIfNeeded()
+    }
+
+    private static func enableAccessibility() {
+        NSApplication.shared.finishLaunching()
+        let selector = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        guard NSApp.responds(to: selector) else { return }
+        _ = NSApp.perform(selector, with: NSNumber(value: true), with: "AXEnhancedUserInterface")
+    }
+
+    private static func axAttribute(_ element: AnyObject, _ getter: String) -> Any? {
+        let selector = NSSelectorFromString(getter)
+        guard element.responds(to: selector) else { return nil }
+        return element.perform(selector)?.takeUnretainedValue()
+    }
+
+    private static func axFrame(_ element: AnyObject) -> CGRect {
+        let selector = NSSelectorFromString("accessibilityFrame")
+        guard element.responds(to: selector) else { return .zero }
+        typealias FrameIMP = @convention(c) (AnyObject, Selector) -> CGRect
+        return unsafeBitCast(element.method(for: selector), to: FrameIMP.self)(element, selector)
+    }
+
+    private static func axPress(_ element: AnyObject) -> Bool {
+        let selector = NSSelectorFromString("accessibilityPerformPress")
+        guard element.responds(to: selector) else { return false }
+        typealias PressIMP = @convention(c) (AnyObject, Selector) -> Bool
+        return unsafeBitCast(element.method(for: selector), to: PressIMP.self)(element, selector)
+    }
+
+    private func pressableNode(atTopLeftPoint target: CGPoint) -> AnyObject? {
+        // 不可见窗口原点在 (0, 0)，AppKit 左下角坐标系下 y = height - target.y。
+        // SwiftUI 的 accessibilityFrame 实测使用与 window.frame 一致的左下角坐标（原点在左下角，y 向上）。
+        let appKitPoint = CGPoint(x: window.frame.minX + target.x,
+                                  y: window.frame.minY + CGFloat(height) - target.y)
+        let pressSel = NSSelectorFromString("accessibilityPerformPress")
+        var best: (node: AnyObject, area: CGFloat)? = nil
+        func visit(_ object: Any, depth: Int) {
+            guard depth < 60 else { return }
+            let element = object as AnyObject
+            if element.responds(to: pressSel) {
+                let frame = Self.axFrame(element)
+                if frame.width > 0 && frame.height > 0 && frame.contains(appKitPoint) {
+                    let area = frame.width * frame.height
+                    if best == nil || area <= best!.area {
+                        best = (element, area)
+                    }
+                }
+            }
+            for child in Self.axAttribute(element, "accessibilityChildren") as? [Any] ?? [] {
+                visit(child, depth: depth + 1)
+            }
+        }
+        visit(hosting, depth: 0)
+        return best?.node
     }
 
     func capture() -> NSBitmapImageRep? {
+        guard !window.isVisible else { return nil }
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width * 2, pixelsHigh: height * 2,
                                          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
                                          isPlanar: false, colorSpaceName: .deviceRGB,
-                                         bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+                                         bytesPerRow: 0, bitsPerPixel: 0),
+              let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
         rep.size = NSSize(width: width, height: height)
         hosting.layoutSubtreeIfNeeded()
         window.layoutIfNeeded()
         NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        hosting.cacheDisplay(in: NSRect(x: 0, y: 0, width: width, height: height), to: rep)
-        NSGraphicsContext.current = nil
+        NSGraphicsContext.current = ctx
+        ctx.cgContext.scaleBy(x: 2, y: 2)
+        hosting.displayIgnoringOpacity(NSRect(x: 0, y: 0, width: width, height: height), in: ctx)
         NSGraphicsContext.restoreGraphicsState()
+        guard OffscreenBitmapContentCheck.inspect(rep).hasVisibleContent else { return nil }
         return rep
     }
 
-    /// 在内容区坐标 (x, y)（原点在左上角）真实地点一下鼠标，再等界面把这一下画完。
+    /// 在内容区坐标 (x, y)（原点在左上角）通过进程内无障碍树命中该位置的可按按钮并执行 press，
+    /// 无需窗口上屏，也不激活应用。
     func click(x: CGFloat, y: CGFloat) {
-        let point = NSPoint(x: x, y: CGFloat(height) - y)
-        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
-                                                  timestamp: ProcessInfo.processInfo.systemUptime,
-                                                  windowNumber: window.windowNumber, context: nil,
-                                                  eventNumber: 0, clickCount: 1, pressure: 1) else { continue }
-            window.sendEvent(event)
+        hosting.layoutSubtreeIfNeeded()
+        window.layoutIfNeeded()
+        var pressed = false
+        if let node = pressableNode(atTopLeftPoint: CGPoint(x: x, y: y)) {
+            pressed = Self.axPress(node)
         }
-        let deadline = Date().addingTimeInterval(0.3)
+        if !pressed {
+            let point = NSPoint(x: x, y: CGFloat(height) - y)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                                      timestamp: ProcessInfo.processInfo.systemUptime,
+                                                      windowNumber: window.windowNumber, context: nil,
+                                                      eventNumber: 0, clickCount: 1, pressure: 1) else { continue }
+                window.sendEvent(event)
+            }
+        }
+        let deadline = Date().addingTimeInterval(0.15)
         while Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
     }
 
     func close() {
-        window.orderOut(nil)
+        window.contentView = nil
         window.close()
     }
 }

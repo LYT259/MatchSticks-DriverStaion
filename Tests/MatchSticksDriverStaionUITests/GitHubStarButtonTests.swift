@@ -10,6 +10,10 @@ struct GitHubStarButtonTests {
 
     @MainActor
     static func main() {
+        guard SoundOutputMute.isMuted() else {
+            print("GitHubStarButtonTests: 测试必须静音；请设置 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1")
+            exit(2)
+        }
         var checks = 0
         var failures: [String] = []
         func check(_ condition: @autoclosure () -> Bool, _ name: String) {
@@ -28,16 +32,16 @@ struct GitHubStarButtonTests {
         var openedURLs: [URL] = []
         let host = NSHostingView(rootView: GitHubStarButton { openedURLs.append($0) })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 120, height: 50),
-                              styleMask: [.titled], backing: .buffered, defer: false)
+                              styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host
         host.frame = CGRect(x: 0, y: 0, width: 120, height: 50)
-        // 钩子开启时（MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin）先放到内建屏再显示，不落在外接主屏上。
-        WindowScreenPolicy.place(window)
-        window.orderFront(nil)
+        // 不可见离屏窗口：不调用 orderFront / makeKey，验证窗口未上屏、应用未抢焦点。
         window.layoutIfNeeded()
         host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        check(!window.isVisible, "offscreen star-button host window stays hidden")
+        check(!NSApp.isActive, "offscreen star-button test never activates the application")
 
         check(openedURLs.isEmpty, "rendering the button does not open the browser")
 
@@ -52,25 +56,25 @@ struct GitHubStarButtonTests {
         check(node.flatMap { axAttribute($0, "accessibilityValue") } == nil,
               "the control is a plain link, not a toggle showing star state")
 
-        let point = CGPoint(x: host.bounds.midX, y: host.bounds.midY)
-        let timestamp = ProcessInfo.processInfo.systemUptime
-        if let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
-                                        timestamp: timestamp, windowNumber: window.windowNumber,
-                                        context: nil, eventNumber: 0, clickCount: 1, pressure: 1),
-           let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
-                                       timestamp: timestamp, windowNumber: window.windowNumber,
-                                       context: nil, eventNumber: 1, clickCount: 1, pressure: 0) {
-            window.makeKey()
-            NSApp.postEvent(up, atStart: true)
-            NSApp.sendEvent(down)
-            if let pending = NSApp.nextEvent(matching: .leftMouseUp, until: Date(),
-                                              inMode: .default, dequeue: true) {
-                NSApp.sendEvent(pending)
+        let pressedViaAX = node.map(axPress) ?? false
+        if !pressedViaAX {
+            let point = CGPoint(x: host.bounds.midX, y: host.bounds.midY)
+            let timestamp = ProcessInfo.processInfo.systemUptime
+            if let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
+                                            timestamp: timestamp, windowNumber: window.windowNumber,
+                                            context: nil, eventNumber: 0, clickCount: 1, pressure: 1),
+               let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
+                                           timestamp: timestamp, windowNumber: window.windowNumber,
+                                           context: nil, eventNumber: 1, clickCount: 1, pressure: 0) {
+                window.sendEvent(down)
+                window.sendEvent(up)
+            } else {
+                check(false, "star-button test mouse events are created")
             }
-        } else {
-            check(false, "star-button test mouse events are created")
         }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        check(!window.isVisible && !NSApp.isActive,
+              "clicking the offscreen star button keeps the window hidden and never steals focus")
         check(openedURLs == [expectedURL],
               "one click opens the exact repository URL through the injected opener exactly once")
 
@@ -147,6 +151,13 @@ struct GitHubStarButtonTests {
         let selector = NSSelectorFromString(getter)
         guard element.responds(to: selector) else { return nil }
         return element.perform(selector)?.takeUnretainedValue()
+    }
+
+    private static func axPress(_ element: AnyObject) -> Bool {
+        let selector = NSSelectorFromString("accessibilityPerformPress")
+        guard element.responds(to: selector) else { return false }
+        typealias PressIMP = @convention(c) (AnyObject, Selector) -> Bool
+        return unsafeBitCast(element.method(for: selector), to: PressIMP.self)(element, selector)
     }
 
     private static func firstAccessibilityNode(role: String, in object: Any, depth: Int = 0) -> AnyObject? {
