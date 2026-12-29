@@ -251,6 +251,7 @@ sleep 1
 # 其余测试钩子四级同名导出：MATCHSTICKS_DRIVER_STAION_* 为新前缀，MATCHSTICKS_DRIVER_STATION_* /
 # MATCHSTICKS_DS_* / GHDS_* 保留给仍读旧名的兼容读取路径；四套取值一致，测试语义以新前缀为准。
 RUN_START_EPOCH="$(date +%s)"
+E2E_QUIT_PROBE_DELAY=40
 MATCHSTICKS_DRIVER_STAION_APPLICATION_SUPPORT="$SUPPORT_ROOT" \
 MATCHSTICKS_DRIVER_STAION_LOG_FILE="$WORK/e2e.log" MATCHSTICKS_DRIVER_STATION_LOG_FILE="$WORK/e2e.log" MATCHSTICKS_DS_LOG_FILE="$WORK/e2e.log" GHDS_LOG_FILE="$WORK/e2e.log" \
 MATCHSTICKS_DRIVER_STAION_AUTO_SIM=1 MATCHSTICKS_DRIVER_STATION_AUTO_SIM=1 MATCHSTICKS_DS_AUTO_SIM=1 GHDS_AUTO_SIM=1 \
@@ -258,7 +259,7 @@ MATCHSTICKS_DRIVER_STAION_DISABLE_UPDATE=1 MATCHSTICKS_DRIVER_STATION_DISABLE_UP
 MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin \
 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
 MATCHSTICKS_DRIVER_STAION_E2E_ENABLE_PROBE=3 \
-MATCHSTICKS_DRIVER_STAION_E2E_QUIT_PROBE=40 \
+MATCHSTICKS_DRIVER_STAION_E2E_QUIT_PROBE="$E2E_QUIT_PROBE_DELAY" \
 MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT="http://127.0.0.1:${RECEIVER_PORT}/v1/sessions" \
 MATCHSTICKS_DRIVER_STAION_E2E_DIAGNOSTICS_SHARING=1 \
   "$WORK/MatchSticksDriverStaion-E2E.app/Contents/MacOS/MatchSticksDriverStaion" >/dev/null 2>&1 &
@@ -447,54 +448,84 @@ grep -Eq "诊断记录已上传|Diagnostic log uploaded" "$WORK/e2e.log" 2>/dev/
 echo "  ✓ 失能后自动上传 1 份，替身校验通过，Outbox 已清空"
 
 E2E_STAGE="正常退出安全链"
-echo "▶ 正常退出安全链（本机模拟器使能中 NSApp.terminate；抓包末尾必须有 3 帧失能）"
-grep -Eq "E2E 退出探针|E2E quit probe" "$WORK/e2e.log" 2>/dev/null \
-    || fail "E2E 退出探针未启动"
-i=0
-while [ "$i" -lt 20 ] && kill -0 "$APP_PID" 2>/dev/null; do
-    sleep 1
-    i=$((i + 1))
-done
-if kill -0 "$APP_PID" 2>/dev/null; then
-    fail "正常退出探针 20s 内未退出"
-fi
-CAPTURE="$(find "$SUPPORT_ROOT/MatchSticksDriverStaion/captures" -type f -name '*.dsrec' -print 2>/dev/null | sort | tail -1)"
-[ -n "$CAPTURE" ] || fail "退出探针未产生 .dsrec 抓包"
-python3 - "$CAPTURE" <<'PY' || fail "正常退出抓包末尾不是连续 3 帧失能"
-import struct
-import sys
+echo "▶ 正常退出安全链（本机模拟器使能中 NSApp.terminate；抓包末尾必须有 3 帧非急停失能）"
+grep -Eq "E2E 退出探针：.*后使能并正常退出|E2E quit probe: enabling and terminating normally" "$WORK/e2e.log" 2>/dev/null \
+    || fail "E2E 退出探针未注册"
 
-raw = open(sys.argv[1], "rb").read()
-assert raw[:8] == b"GHDSREC1", "录制魔数错误"
-offset = 8
-controls = []
-while offset < len(raw):
-    assert offset + 9 <= len(raw), "记录头截断"
-    direction = raw[offset + 4]
-    length = struct.unpack(">I", raw[offset + 5:offset + 9])[0]
-    offset += 9
-    payload = raw[offset:offset + length]
-    assert len(payload) == length, "记录载荷截断"
-    offset += length
-    if direction == 0 and len(payload) >= 6 and payload[2] == 1:
-        controls.append((payload[3] & 0x04) != 0)
-trailing_disabled = 0
-for enabled in reversed(controls):
-    if enabled:
+# 阶段一：等待退出探针到达预定执行时间并调用 NSApp.terminate（区分「探针尚未到点 / 被急停或守卫拦截 / 已调用 NSApp.terminate」）。
+# 原实现从 25s 观测窗结束时就启动 20s 计数，其中约 15–16s 只是在等 40s 定时到来；这里改为先等到真正调用
+# NSApp.terminate（遇到 E-STOP 或安全守卫拦截立即失败，不空等），再从调用时刻起独立计时等待进程退出（#578）。
+PROBE_FIRE_DEADLINE=$((RUN_START_EPOCH + E2E_QUIT_PROBE_DELAY + 15))
+TERMINATE_CALLED_AT=""
+while kill -0 "$APP_PID" 2>/dev/null; do
+    if grep -Eq "E-STOP 触发|E-STOP triggered|被拦截（estopEngaged|blocked before (enable|termination) \(estopEngaged" "$WORK/e2e.log" 2>/dev/null; then
+        grep -E "E-STOP|E2E 退出探针|E2E quit probe" "$WORK/e2e.log" 2>/dev/null | tail -10 >&2 || true
+        fail "正常退出安全链被 E-STOP 中断（急停退出不能冒充正常退出）"
+    fi
+    if grep -Eq "E2E 退出探针：(触发阶段被拦截|终止阶段被拦截|安全门拒绝使能)|E2E quit probe: (blocked before enable|blocked before termination|safety gate refused enable)" "$WORK/e2e.log" 2>/dev/null; then
+        grep -E "E2E 退出探针|E2E quit probe" "$WORK/e2e.log" 2>/dev/null | tail -10 >&2 || true
+        fail "正常退出探针被安全守卫拦截，未执行 NSApp.terminate"
+    fi
+    if grep -Eq "E2E 退出探针：即将调用 NSApp\.terminate|E2E quit probe: invoking NSApp\.terminate" "$WORK/e2e.log" 2>/dev/null; then
+        TERMINATE_CALLED_AT="$(date +%s)"
         break
-    trailing_disabled += 1
-assert any(controls), "没有使能包，退出探针未覆盖使能中场景"
-assert trailing_disabled >= 3, f"末尾失能帧不足 3：{trailing_disabled}"
-print(f"正常退出抓包：{len(controls)} 个控制包，末尾连续 {trailing_disabled} 个失能包")
-PY
+    fi
+    if [ "$(date +%s)" -ge "$PROBE_FIRE_DEADLINE" ]; then
+        grep -E "E-STOP|E2E 退出探针|E2E quit probe" "$WORK/e2e.log" 2>/dev/null | tail -10 >&2 || true
+        fail "E2E 退出探针未在预定时间窗内进入 NSApp.terminate（起点已区分探针注册与实际调用）"
+    fi
+    sleep 0.5
+done
 
-# 先停进程再读正式域：确保 app 的设置写入已结算，不会在比较之后才落盘。
+# 阶段二：从实际调用 NSApp.terminate 起最多等 20s 确认进程自行正常退出（绝不强杀冒充正常退出）。
+if kill -0 "$APP_PID" 2>/dev/null; then
+    i=0
+    while [ "$i" -lt 40 ] && kill -0 "$APP_PID" 2>/dev/null; do
+        sleep 0.5
+        i=$((i + 1))
+    done
+fi
+if kill -0 "$APP_PID" 2>/dev/null; then
+    fail "NSApp.terminate 已调用，但应用 20s 内仍未退出（可能阻塞或退出被取消）"
+fi
+set +e
+wait "$APP_PID"
+APP_EXIT_CODE=$?
+set -e
+APP_PID=""
+
+CAPTURE="$(find "$SUPPORT_ROOT/MatchSticksDriverStaion/captures" -type f -name '*.dsrec' -print 2>/dev/null | LC_ALL=C sort | tail -1)"
+[ -n "$CAPTURE" ] || fail "退出探针未产生 .dsrec 抓包"
+QUIT_DIAG_FILE="$(find "$DIAG_DIR" -type f -name '*.mssession' -print 2>/dev/null | LC_ALL=C sort | sed -n '2p')" || true
+[ -n "$QUIT_DIAG_FILE" ] || fail "退出探针未产生独立的使能诊断会话 .mssession（第二份）"
+QUIT_CHECK="$(python3 scripts/check-e2e-normal-quit.py \
+    --capture "$CAPTURE" \
+    --log "$WORK/e2e.log" \
+    --quit-session "$QUIT_DIAG_FILE" \
+    --exit-code "$APP_EXIT_CODE" \
+    --min-enabled-phases 2 \
+    --min-trailing-disabled 3 2>&1)" \
+    || { echo "  ✗ 正常退出证据校验失败：${QUIT_CHECK}" >&2; fail "正常退出安全链证据不符合要求"; }
+echo "  ✓ ${QUIT_CHECK}"
+
+# 先停模拟器并核对端口/进程已释放，再读正式域：确保 app 的设置写入已结算，不会在比较之后才落盘。
 E2E_STAGE="正式域全量设置核对"
-echo "▶ 停打包版并核对正式域全量设置未被测试改动（键级比较，只输出变化键名）"
+echo "▶ 核对退出后进程与端口释放，并校验正式域全量设置未被测试改动（键级比较，只输出变化键名）"
 stop_packaged_app
-if kill -0 "$APP_PID" 2>/dev/null; then fail "打包版进程未在停止阶段退出"; fi
 stop_simulator
 stop_work_processes
+[ -z "$(work_app_pids)" ] || fail "退出后仍残留测试工作目录进程：$(work_app_pids | tr '\n' ' ')"
+i=0
+while [ "$i" -lt 10 ]; do
+    PORT_HOLDERS="$(lsof -nP -iTCP:6767 -iTCP:6768 -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 { print $1 "(" $2 ")" }' | sort -u | tr '\n' ' ' || true)"
+    PORT_HOLDERS="${PORT_HOLDERS}$(lsof -nP -iUDP:1110 -iUDP:1150 2>/dev/null | awk 'NR > 1 { print $1 "(" $2 ")" }' | sort -u | tr '\n' ' ' || true)"
+    [ -z "$(printf '%s' "$PORT_HOLDERS" | tr -d '[:space:]')" ] && break
+    sleep 0.3
+    i=$((i + 1))
+done
+[ -z "$(printf '%s' "$PORT_HOLDERS" | tr -d '[:space:]')" ] \
+    || fail "正常退出并停止模拟器后固定端口未释放：${PORT_HOLDERS}"
+sleep 1  # 等 cfprefsd 结算 app 已完成的偏好写入
 snapshot_production_domain "$WORK/production-after.plist"
 # 键级比较：打包 app 与正式版同一个 bundle id，SwiftUI Window 场景（main/mini）的窗口框架由 AppKit
 # 写进 UserDefaults.standard 的 NSWindow Frame <场景 id>，测试 suite 隔离覆盖不到这一层——这两个键

@@ -140,6 +140,39 @@ func sessionRecordingTests(_ check: @MainActor (@autoclosure () -> Bool, String)
           "使能中退出：抓包完整回放且末尾恰好保留三帧同步失能")
     check(text(lines("quit").last ?? [:], "reason") == "appQuit", "使能中退出：结束原因 = appQuit")
 
+    // ⑤b #598 回归：刚手动失能后立即正常退出（尚未经过 3 个 20ms 控制周期），handleAppWillTerminate 仍须同步补发 3 帧失能，
+    // 且保持原 operatorDisable 会话记录不造假、重复调用 handleAppWillTerminate 仍幂等。
+    let earlyDisableQuit = makeModel("early-disable-quit")
+    earlyDisableQuit.handleClientEventForTest(.commState(.connected(host: "127.0.0.1")))
+    earlyDisableQuit.setEnabled(true)
+    let earlyCaptureURL = directory("early-disable-quit-capture").appendingPathComponent("early-quit.dsrec")
+    let earlyBox = Mirror(reflecting: earlyDisableQuit).descendant("recorderBox") as? RecorderBox
+    check(earlyBox != nil, "提前失能后退出：取得现有抓包录制盒")
+    earlyBox?.start(directory: earlyCaptureURL.deletingLastPathComponent()) { $0.appendingPathComponent(earlyCaptureURL.lastPathComponent) }
+    earlyBox?.record(.controlOut, NICodec.controlPacket(seq: 1, control: enabledControl, request: RequestWord(),
+                                                        alliance: .red1, joysticks: []))
+    earlyDisableQuit.setEnabled(false)
+    var earlyDisableFlushes = 0
+    earlyDisableQuit.synchronousDisableSenderForTest = {
+        earlyDisableFlushes += 1
+        for seq in UInt16(2)...4 {
+            earlyBox?.record(.controlOut, NICodec.controlPacket(seq: seq, control: ControlWord(), request: RequestWord(),
+                                                                alliance: .red1, joysticks: []))
+        }
+    }
+    earlyDisableQuit.handleAppWillTerminate()
+    earlyDisableQuit.handleAppWillTerminate()
+    check(earlyDisableFlushes == 1, "提前失能后退出：handleAppWillTerminate 恰好补发一次同步 3 帧失能且幂等（#598，实际 \(earlyDisableFlushes)）")
+    check(earlyBox?.currentFileName == nil, "提前失能后退出：同步补帧后关闭抓包录制器")
+    let earlyReplay = try? ReplaySource(fileURL: earlyCaptureURL)
+    let earlyControls = earlyReplay?.records.filter { $0.direction == .controlOut }.compactMap { NICodec.decodeControl($0.payload) } ?? []
+    check(earlyControls.count == 4 && earlyControls.first?.control.enabled == true
+          && earlyControls.suffix(3).count == 3 && earlyControls.suffix(3).allSatisfy { !$0.control.enabled && !$0.control.estop },
+          "提前失能后退出：抓包末尾仍保证连续 3 帧非急停失能（#598）")
+    check(files("early-disable-quit").count == 1
+          && text(lines("early-disable-quit").last ?? [:], "reason") == "operatorDisable",
+          "提前失能后退出：保留原 operatorDisable 会话，不伪造第二份会话（#598）")
+
     // ⑥ 安全门拒绝的使能不建文件
     let denied = makeModel("denied")
     denied.commState = .searching
@@ -235,6 +268,7 @@ func sessionRecordingTests(_ check: @MainActor (@autoclosure () -> Bool, String)
     check(files("snapshot").isEmpty, "只取快照不建文件")
 
     sessionEndReasonOrderingTests(check, root: root)
+    realLoopbackQuitSafetyChainTests(check, root: root)
 }
 
 // MARK: #450 结束原因归类顺序：区分「真实看门狗/自动失能」与「MainActor 调度交错造成的误归类」
@@ -354,5 +388,154 @@ private func sessionEndReasonOrderingTests(_ check: @MainActor (@autoclosure () 
               "D 新一轮使能开始时不得继承空闲期残留的结束原因（实得 \(String(describing: model.sessionEndContextReasonForTest))）")
         model.setEnabled(false)
         model.finishSessionRecordingNow()
+    }
+}
+
+// MARK: #578 / #598 真实回环 UDP 控制环退出安全链（零固定端口冲突：临时 UDP 端口 + 真实 DSClient + 真实 .dsrec）
+
+@MainActor
+private func realLoopbackQuitSafetyChainTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void,
+                                              root: URL) {
+    let fileManager = FileManager.default
+    func pumpUntil(_ timeout: TimeInterval, _ predicate: @MainActor () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if predicate() { return true }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        return predicate()
+    }
+    func decodeControls(at url: URL) -> [NICodec.ControlPacket] {
+        guard let replay = try? ReplaySource(fileURL: url) else { return [] }
+        return replay.records.filter { $0.direction == .controlOut }.compactMap { NICodec.decodeControl($0.payload) }
+    }
+    func trailingDisabledCount(_ controls: [NICodec.ControlPacket], allowEstop: Bool) -> Int {
+        var count = 0
+        for pkt in controls.reversed() {
+            if pkt.control.enabled || (!allowEstop && pkt.control.estop) { break }
+            count += 1
+        }
+        return count
+    }
+    func latestSessionReason(in dir: URL) -> String? {
+        let files = ((try? fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == SessionLogFormat.fileExtension }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard let last = files.last else { return nil }
+        let rows = SessionLogReader.lines(in: (try? Data(contentsOf: last)) ?? Data())
+        return rows.last?["reason"] as? String
+    }
+
+    enum QuitMode { case enabledQuit, immediateEarlyDisableQuit, estopThenQuit }
+    let cases: [(String, QuitMode)] = [
+        ("loopback-enabled-quit", .enabledQuit),
+        ("loopback-early-disable-quit", .immediateEarlyDisableQuit),
+        ("loopback-estop-then-quit", .estopThenQuit),
+    ]
+
+    for (label, mode) in cases {
+        let robot = AISimRobot()
+        do {
+            try robot.start()
+        } catch {
+            check(false, "\(label): 启动临时端口回环模拟器失败（\(error)）")
+            continue
+        }
+        defer { robot.stop() }
+        guard let endpoint = robot.endpoint else {
+            check(false, "\(label): 临时端口回环模拟器无端点")
+            continue
+        }
+
+        let dir = root.appendingPathComponent(label, isDirectory: true)
+        let sessionsDir = dir.appendingPathComponent("sessions", isDirectory: true)
+        let capturesDir = dir.appendingPathComponent("captures", isDirectory: true)
+        try? fileManager.createDirectory(at: capturesDir, withIntermediateDirectories: true)
+
+        let client = DSClient()
+        client.updateConfig { cfg in
+            cfg.controlPort = endpoint.controlPort
+            cfg.responsePort = 0
+            cfg.tcpPort = 0
+        }
+        let tap = TestStopTap()
+        let model = DSModel(persistenceEnabled: false, globalStopTap: tap, client: client)
+        model.hidPoller = { [] }
+        model.soundsEnabled = false
+        model.enableDisableSoundsEnabled = false
+        model.estopSoundPlayer = {}
+        model.practiceAudio.playHandler = { _ in }
+        model.practiceAudio.finishHandler = {}
+        model.shortcuts.refresh()
+        model.manualIP = "127.0.0.1"
+        model.protocolKind = .ni
+        model.startSessionRecording(directory: sessionsDir,
+                                    outboxDirectory: dir.appendingPathComponent("outbox", isDirectory: true),
+                                    endpoints: [], monitorsSystemPath: false)
+
+        let captureURL = capturesDir.appendingPathComponent("\(label).dsrec")
+        let box = Mirror(reflecting: model).descendant("recorderBox") as? RecorderBox
+        box?.start(directory: capturesDir) { _ in captureURL }
+
+        let hbQueue = DispatchQueue(label: "test.loopback.quit.hb.\(label)")
+        let hbTimer = DispatchSource.makeTimerSource(queue: hbQueue)
+        hbTimer.schedule(deadline: .now(), repeating: .milliseconds(10))
+        hbTimer.setEventHandler { model.beatHeartbeatForAITest() }
+        hbTimer.resume()
+        defer {
+            hbTimer.cancel()
+            client.stop()
+        }
+
+        model.startClientForAITest()
+        let connected = pumpUntil(3.0) { model.commConnected }
+        check(connected, "\(label): 真实回环 UDP 建链成功")
+        guard connected else { continue }
+
+        model.setEnabled(true)
+        model.pollAndPublishSnapshot()
+        let sawEnabledOnWire = pumpUntil(2.0) {
+            model.enabled && model.robotStatus.enabled
+        }
+        check(sawEnabledOnWire, "\(label): 模拟器已实际回显 enabled=true")
+
+        switch mode {
+        case .enabledQuit:
+            model.handleAppWillTerminate()
+        case .immediateEarlyDisableQuit:
+            // 0ms 间隔：手动失能后立刻退出，验证 #598 在无 20ms 定时补发时仍同步送出 ≥3 帧失能
+            model.setEnabled(false)
+            model.handleAppWillTerminate()
+        case .estopThenQuit:
+            model.triggerEstop(source: .globalShortcut)
+            model.handleAppWillTerminate()
+        }
+
+        check(client.localUDPPortForTest == nil, "\(label): handleAppWillTerminate 退出后 UDP 端口已显式关闭释放")
+        check(box?.currentFileName == nil, "\(label): handleAppWillTerminate 后抓包器已关闭")
+        let controls = decodeControls(at: captureURL)
+        check(controls.contains { $0.control.enabled }, "\(label): 真实 .dsrec 抓包含有使能控制包（共 \(controls.count) 包）")
+
+        switch mode {
+        case .enabledQuit:
+            let trailing = trailingDisabledCount(controls, allowEstop: false)
+            check(trailing >= 3 && !controls.contains { $0.control.estop },
+                  "\(label): 使能态正常退出真实 .dsrec 末尾连续 ≥3 帧非急停失能（实得 \(trailing) 帧，急停包 0）")
+            check(latestSessionReason(in: sessionsDir) == "appQuit",
+                  "\(label): 使能态正常退出会话 reason=appQuit（实得 \(latestSessionReason(in: sessionsDir) ?? "nil")）")
+        case .immediateEarlyDisableQuit:
+            let trailing = trailingDisabledCount(controls, allowEstop: false)
+            check(trailing >= 3 && !controls.contains { $0.control.estop },
+                  "\(label): 刚手动失能后立即退出真实 .dsrec 末尾仍连续 ≥3 帧非急停失能（#598，实得 \(trailing) 帧）")
+            check(latestSessionReason(in: sessionsDir) == "operatorDisable",
+                  "\(label): 提前失能后退出保留原 operatorDisable 会话（实得 \(latestSessionReason(in: sessionsDir) ?? "nil")）")
+        case .estopThenQuit:
+            let trailingAny = trailingDisabledCount(controls, allowEstop: true)
+            let trailingEstop = controls.suffix(3).allSatisfy { !$0.control.enabled && $0.control.estop }
+            check(trailingAny >= 3 && trailingEstop,
+                  "\(label): 急停后退出真实 .dsrec 末尾连续 ≥3 帧保持 estop=1 且 enabled=0（实得 \(trailingAny) 帧）")
+            check(latestSessionReason(in: sessionsDir) == "estop",
+                  "\(label): 急停后退出会话保持 reason=estop，不冒充 appQuit（实得 \(latestSessionReason(in: sessionsDir) ?? "nil")）")
+        }
     }
 }

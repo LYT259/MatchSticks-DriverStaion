@@ -351,7 +351,7 @@ struct SafetyControlBar: View {
                 }
                 .buttonStyle(DSActionStyle())
                 Divider().frame(height: 36).padding(.horizontal, 3)
-                Button { model.triggerEstop() } label: {
+                Button { model.triggerEstop(source: .uiButton) } label: {
                     controlLabel(model.estopEngaged ? tr("急停已锁定") : tr("急停"), hint: "Space", symbol: "exclamationmark.octagon.fill")
                 }
                 .buttonStyle(DSActionStyle(color: DSTheme.danger, prominent: true))

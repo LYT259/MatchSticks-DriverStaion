@@ -690,21 +690,37 @@ func e2eProbeIsolationTests(_ check: @MainActor (@autoclosure () -> Bool, String
     check(!realBusyModel.enabled && realBusySchedule.actions.count == 3,
           "probe with real HeartbeatBox refuses to enable right after a >100ms main-thread gap")
 
-    // 退出探针内层终止：不再因窗口内已失能而卡死，但急停、换目标、代际变化仍严格拦截
+    // 退出探针内层终止：不再因窗口内已失能而卡死，但急停、换目标、代际变化仍严格拦截，
+    // 并且正常执行与每次拦截都在事件日志留痕，便于区分「未触发 / 守卫拦截 / 调用 NSApp.terminate 后阻塞」（#578）
     let (qDisable, qDisableSchedule) = makeE2EProbeModel()
     armE2EProbe(qDisable)
     qDisableSchedule.run(1)
+    check(qDisable.dsEvents.contains { $0.text.contains("已到达触发时间") },
+          "quit-probe outer callback logs when its scheduled trigger time arrives (#578)")
     qDisable.setEnabled(false)
     qDisableSchedule.run(2)
     check(qDisableSchedule.terminations == 1,
           "quit-probe termination still runs if already disabled inside its 1s window")
+    check(qDisable.dsEvents.contains { $0.text.contains("即将调用 NSApp.terminate 正常退出（enabled=false") },
+          "quit-probe logs NSApp.terminate invocation with enabled=false after early disable (#578)")
 
     let (qEstop, qEstopSchedule) = makeE2EProbeModel()
     armE2EProbe(qEstop)
     qEstopSchedule.run(1)
-    qEstop.triggerEstop()
+    qEstop.triggerEstop(source: .globalShortcut)
     qEstopSchedule.run(2)
     check(qEstopSchedule.terminations == 0, "quit-probe termination is still blocked by E-Stop")
+    check(qEstop.dsEvents.contains { $0.text.contains("终止阶段被拦截（estopEngaged）") },
+          "quit-probe logs explicit estopEngaged block reason instead of returning silently (#578)")
+
+    let (qOuterEstop, qOuterEstopSchedule) = makeE2EProbeModel()
+    armE2EProbe(qOuterEstop)
+    qOuterEstop.triggerEstop(source: .localShortcut)
+    qOuterEstopSchedule.run(1)
+    check(!qOuterEstop.enabled && qOuterEstopSchedule.terminations == 0,
+          "outer quit-probe enable is blocked when E-Stop is already latched")
+    check(qOuterEstop.dsEvents.contains { $0.text.contains("触发阶段被拦截（estopEngaged）") },
+          "outer quit-probe logs estopEngaged block reason (#578)")
 
     let (qTarget, qTargetSchedule) = makeE2EProbeModel()
     armE2EProbe(qTarget)
@@ -712,4 +728,42 @@ func e2eProbeIsolationTests(_ check: @MainActor (@autoclosure () -> Bool, String
     qTarget.manualIP = "192.0.2.2"
     qTargetSchedule.run(2)
     check(qTargetSchedule.terminations == 0, "quit-probe termination is still blocked by target change")
+    check(qTarget.dsEvents.contains { $0.text.contains("终止阶段被拦截（sessionGenerationChanged）") },
+          "quit-probe logs sessionGenerationChanged when target changes before termination (#578)")
+
+    let (qRefused, qRefusedSchedule) = makeE2EProbeModel()
+    armE2EProbe(qRefused)
+    qRefused.robotStatus.estop = true
+    qRefusedSchedule.run(1)
+    check(!qRefused.enabled && qRefusedSchedule.terminations == 0,
+          "refused quit-probe enable never calls termination")
+    check(qRefused.dsEvents.contains { $0.text.contains("安全门拒绝使能") },
+          "quit-probe logs explicit refusal when safety gate blocks enable (#578)")
+
+    // #578 E-STOP 来源诊断：不改变 dsEvents 的「E-STOP 触发（Space）」，但向 Diag 写明触发通道
+    let diagLogURL = scratch.appendingPathComponent("estop-source-diag.log")
+    try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+    let diagOpened = Diag.setFileOutput(path: diagLogURL.path)
+    defer { Diag.clearFileOutputForTest() }
+    check(diagOpened, "diagnostic file output opens cleanly for E-STOP source test")
+    let (srcGlobal, _) = makeE2EProbeModel()
+    srcGlobal.commState = .connected(host: "127.0.0.1")
+    srcGlobal.setEnabled(true)
+    check(srcGlobal.enabled, "E-STOP source fixture (global) is enabled before Space")
+    _ = srcGlobal.shortcuts.handleSafetyKey(code: 49, timestamp: 1001, source: .session)
+    let (srcLocal, _) = makeE2EProbeModel()
+    srcLocal.commState = .connected(host: "127.0.0.1")
+    srcLocal.setEnabled(true)
+    check(srcLocal.enabled, "E-STOP source fixture (local) is enabled before Space")
+    _ = srcLocal.shortcuts.handleSafetyKey(code: 49, timestamp: 1002, source: .local)
+    let (srcButton, _) = makeE2EProbeModel()
+    srcButton.triggerEstop(source: .uiButton)
+    let diagText = (try? String(contentsOf: diagLogURL, encoding: .utf8)) ?? ""
+    check(diagText.contains("E-STOP 来源诊断：source=sessionTap")
+          && diagText.contains("E-STOP 来源诊断：source=localKey")
+          && diagText.contains("E-STOP 来源诊断：source=uiButton"),
+          "Diag log distinguishes global sessionTap, localKey, and uiButton E-STOP origins (#578)")
+    check(srcGlobal.dsEvents.contains { $0.text.hasSuffix(tr("E-STOP 触发（Space）")) }
+          && srcLocal.dsEvents.contains { $0.text.hasSuffix(tr("E-STOP 触发（Space）")) },
+          "dsEvents keeps original E-STOP event format unchanged for compatibility")
 }
