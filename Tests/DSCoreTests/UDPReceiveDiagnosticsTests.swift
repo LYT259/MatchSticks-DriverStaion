@@ -173,16 +173,30 @@ private final class UDPProbeEvents: @unchecked Sendable {
     private var autoDisabledReasons: [String] = []
     private var enabledControlOut: UInt64 = 0
     private var controlOut: UInt64 = 0
+    /// autoDisabled 事件送达时同步执行的钩子：在控制环线程上、`DSClient` 为这次失联置闩锁之前被调用
+    /// （`emit` 是同步直调）。给需要「失联之后上层才做某事」这种确定先后的用例用（#615）。
+    /// 写入在测试线程、读取在控制环线程，两边都经这把锁。
+    private var autoDisabledHook: (() -> Void)?
+
+    func setAutoDisabledHook(_ hook: @escaping () -> Void) {
+        lock.lock()
+        autoDisabledHook = hook
+        lock.unlock()
+    }
 
     func handle(_ event: DSClient.Event) {
+        var hook: (() -> Void)?
         lock.lock()
         switch event {
         case .log(let line): logLines.append(line)
         case .commState(let state): states.append(state)
-        case .autoDisabled(let reason): autoDisabledReasons.append(reason)
+        case .autoDisabled(let reason):
+            autoDisabledReasons.append(reason)
+            hook = autoDisabledHook
         default: break
         }
         lock.unlock()
+        hook?()
     }
 
     func record(direction: RecordedDirection, data: Data) {
@@ -639,12 +653,17 @@ func udpResponderSilentTests() {
     }
     let acceptedBeforeStop = client.udpReceiveDiagnosticsNowForTest.accepted
     let receivedBeforeStop = responder.received
+    // 失联之后上层才请求使能：此后到闩锁解除前，线上一个使能包都不能有。
+    // 「失联之后」排成确定的先后——在 autoDisabled 事件送达的那一刻（控制环线程上、同一拍里，
+    // 早于 DSClient 置闩锁）同步请求。不能等测试线程看到事件再翻标志：等待是 10 ms 一轮的轮询、
+    // 控制环一拍 20 ms，只余几毫秒；runner 一卡就晚半拍，闩锁会先按「上层已是失能」解除，
+    // 重新建链后使能包照发（#615）。
+    events.setAutoDisabledHook { snapshotBox.enabled = true }
     responder.setMode(.silent)
 
     check(udpProbeWait(4.0) { events.autoDisabled.contains { $0.contains("communication lost") } },
           "对端不应答：按失联判定发 autoDisabled")
-    // 失联之后上层才请求使能：此后到闩锁解除前，线上一个使能包都不能有
-    snapshotBox.enabled = true
+    check(snapshotBox.enabled, "失联事件送达时上层已请求使能（先后与线程调度无关）")
     // 停答前在途的应答可能还会进一个：失联之后再取基线
     Thread.sleep(forTimeInterval: 0.2)
     let before = client.udpReceiveDiagnosticsNowForTest
