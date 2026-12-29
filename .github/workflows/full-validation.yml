@@ -297,11 +297,11 @@ jobs:
           test "$(wc -c < "$archive")" -gt 1000000000
           tar -xzf "$archive" -C "$RUNNER_TEMP"
           echo "SWIFT_ROOT=$RUNNER_TEMP/swift-6.4.2-RELEASE-ubuntu24.04" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/swift-6.4.2-RELEASE-ubuntu24.04/usr/bin" >> "$GITHUB_PATH"
 
       - name: Build and run DSCoreTests (native Linux)
         shell: bash
         env:
-          PATH: ${{ env.SWIFT_ROOT }}/usr/bin:${{ env.PATH }}
           MATCHSTICKS_DS_TEST_PORT_WAIT: 900
         run: |
           set -euo pipefail
