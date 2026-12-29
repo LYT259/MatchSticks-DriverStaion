@@ -948,7 +948,12 @@ final class UITestHostWindow: NSWindow {
             }
         }
         super.order(place, relativeTo: otherWin)
-        if place != .out { verifyPlacement() }
+        if place != .out {
+            verifyPlacement()
+            UITestWindowActivityTracker.shared.noteWindowShown(self)
+        } else {
+            UITestWindowActivityTracker.shared.noteWindowHidden(self)
+        }
     }
 
     @objc private func checkVisibleFrame(_ notification: Notification) {

@@ -65,7 +65,7 @@ cleanup() {
     stop_resource_monitor
     stop_controlled_load
     if [ -n "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; then
-        osascript -e "tell application \"System Events\" to set visible of (first process whose unix id is $APP_PID) to true" >/dev/null 2>&1 || true
+        # 清理阶段直接退出已隐藏的测试进程，不再通过 System Events 重新显示窗口干扰前台（#601）。
         kill -TERM "$APP_PID" 2>/dev/null || true
     fi
     if [ -n "$SIM_PID" ]; then kill -TERM "$SIM_PID" 2>/dev/null || true; fi

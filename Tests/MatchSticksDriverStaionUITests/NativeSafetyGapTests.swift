@@ -222,7 +222,8 @@ func nativeSafetyGapRemoteEstopTests(_ check: @MainActor (@autoclosure () -> Boo
 
 /// FIRST 急停方块：锁定态再点不能复位；复位是独立控件。走真实辅助功能树里的点击。
 @MainActor
-func nativeSafetyGapFirstEstopTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+func nativeSafetyGapFirstEstopTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void,
+                                    requireOnScreenWindow: Bool = false) {
     /// SwiftUI 的辅助功能树仅在辅助技术接入后才构建；只影响本测试进程。
     func setEnhancedUserInterface(_ enabled: Bool) {
         let selector = NSSelectorFromString("accessibilitySetValue:forAttribute:")
@@ -313,19 +314,32 @@ func nativeSafetyGapFirstEstopTests(_ check: @MainActor (@autoclosure () -> Bool
                                                                refresh: RobotRefreshFlow())
         .frame(width: 1280, height: 200))
     host.frame = NSRect(x: 0, y: 0, width: 1280, height: 200)
-    let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
-    window.appearance = NSAppearance(named: .darkAqua)
+    let window = OffscreenBitmapWindow(size: CGSize(width: 1280, height: 200),
+                                       styleMask: [.borderless], appearance: .darkAqua)
     window.contentView = host
-    // 钩子开启时先按策略落到内建屏（合盖时为主显示器）再显示，不落在外接主屏上；显示后回读实际所在屏。
-    WindowScreenPolicy.place(window)
-    window.orderFront(nil)
-    defer { window.orderOut(nil); window.close() }
-    check(window.screen === WindowScreenPolicy.targetScreen(),
-          "the FIRST e-stop accessibility window is shown on the target screen (actual \(window.screen?.localizedName ?? "none"))")
+    if requireOnScreenWindow {
+        // 真实窗口模式：按策略落到内建屏（合盖时为主显示器）再显示，显示后回读实际所在屏。
+        WindowScreenPolicy.place(window)
+        window.orderFront(nil)
+        UITestWindowActivityTracker.shared.noteWindowShown(window)
+        check(window.screen === WindowScreenPolicy.targetScreen(),
+              "the FIRST e-stop accessibility window is shown on the target screen (actual \(window.screen?.localizedName ?? "none"))")
+    }
+    defer {
+        if requireOnScreenWindow {
+            window.orderOut(nil)
+            UITestWindowActivityTracker.shared.noteWindowHidden(window)
+        }
+        window.contentView = nil
+        window.close()
+    }
     window.layoutIfNeeded()
     host.layoutSubtreeIfNeeded()
-    settle(0.4)
+    settle(requireOnScreenWindow ? 0.25 : 0.08)
+    if !requireOnScreenWindow {
+        check(!window.isVisible && !NSApp.isActive,
+              "the FIRST e-stop accessibility test stays offscreen without stealing focus")
+    }
 
     func label(_ node: AnyObject) -> String? { axAttribute(node, "accessibilityLabel") as? String }
     /// 状态框是 AXStaticText，读数在辅助功能值里（「Teleoperated, Disabled」），不在标签里。
@@ -384,7 +398,7 @@ func nativeSafetyGapFirstEstopTests(_ check: @MainActor (@autoclosure () -> Bool
     settle()
     let before = model.dsEvents.count
     let matchButton = findNode(in: host) { label($0) == "Match" }
-    let matchPath = press(matchButton, in: window, "Match 格", mouseOnly: true)
+    let matchPath = press(matchButton, in: window, "Match 格", mouseOnly: requireOnScreenWindow)
     // 日志行带时间戳前缀，所以按后缀比。
     let matchLogged = model.dsEvents.count > before ? model.dsEvents[before...].map(\.text).joined(separator: " | ") : ""
     check(!model.practiceActive && !model.practiceTimerScheduledForTest && model.dsEvents.count == before + 1
@@ -512,10 +526,11 @@ func nativeSafetyGapHIDGuardTests(_ check: @MainActor (@autoclosure () -> Bool, 
 
 /// 汇总入口（--safety-only 与全量运行各调一次）。
 @MainActor
-func nativeSafetyGapTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+func nativeSafetyGapTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void,
+                          requireOnScreenWindow: Bool = true) {
     nativeSafetyGapWireSlotTests(check)
     nativeSafetyGapRemoteEstopTests(check)
-    nativeSafetyGapFirstEstopTests(check)
+    nativeSafetyGapFirstEstopTests(check, requireOnScreenWindow: requireOnScreenWindow)
     nativeSafetyGapPracticeGateTests(check)
     nativeSafetyGapSessionBoundaryTests(check)
     nativeSafetyGapHIDGuardTests(check)

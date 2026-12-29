@@ -163,13 +163,13 @@ private func renderHostedGamepad(check: (@autoclosure () -> Bool, String) -> Voi
     let hosting = NSHostingView(rootView: GamepadSkinView(skin: .f310, state: .neutral)
         .frame(width: 520, height: 400))
     hosting.frame = NSRect(x: 0, y: 0, width: 520, height: 400)
-    let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 520, height: 400),
-                          styleMask: [.borderless], backing: .buffered, defer: false)
+    let window = OffscreenBitmapWindow(size: CGSize(width: 520, height: 400), styleMask: [.borderless])
     window.contentView = hosting
-    window.orderFront(nil)
-    defer { window.orderOut(nil); window.close() }
+    defer { window.contentView = nil; window.close() }
+    window.layoutIfNeeded()
     hosting.layoutSubtreeIfNeeded()
-    hosting.display()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    check(!window.isVisible && !NSApp.isActive, "托管手柄渲染窗口保持离屏且不抢焦点")
     let scenes = sceneViews(in: hosting)
     check(scenes.count == 2 && scenes.allSatisfy { $0.bounds.width > 0 && $0.bounds.height > 0 },
           "SwiftUI 正式布局包含两个有实际尺寸的三维摇杆视图")

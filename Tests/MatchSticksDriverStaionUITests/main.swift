@@ -65,8 +65,20 @@ struct UIStateTests {
             if !condition() { failures.append(name) }
         }
 
+        let offscreenOnly = CommandLine.arguments.contains("--offscreen-only")
+        let windowedOnly = CommandLine.arguments.contains("--windowed-only")
+        let printWindowMetrics = ProcessInfo.processInfo.environment["MATCHSTICKS_UI_METRICS"] == "1"
+        let activeTrackerMode = offscreenOnly ? "offscreen-only" : (windowedOnly ? "windowed-only" : "full")
+        // 在任何测试首次调 finishLaunching() 前先定好非激活策略：防止 macOS 在首次 finishLaunching() 时
+        // 把测试进程激活一次，产生不必要的焦点干扰。
+        _ = NSApplication.shared
+        NSApplication.shared.setActivationPolicy(offscreenOnly ? .prohibited : .accessory)
+        NSApplication.shared.finishLaunching()
+        UITestWindowActivityTracker.shared.start(mode: activeTrackerMode)
+
         var runLanguageMode = LanguageManager.shared.mode
         func runLanguageGroup(_ name: String, _ body: () -> Void) {
+            UITestWindowActivityTracker.shared.noteGroupExecuted(name)
             let previousMode = LanguageManager.shared.mode
             body()
             let currentMode = LanguageManager.shared.mode
@@ -79,6 +91,24 @@ struct UIStateTests {
         // 过滤入口与整轮运行的唯一出口（#387）：先删掉本次登记的全部测试设置 suite（删不掉的算失败），再打印结果、
         // 按结果退出。以前各入口直接 exit，只有 --ai-only / --ai-l10n-only 记得删，其余入口建的 suite 全留在偏好目录里。
         func finish(_ title: String, chineseStyle: Bool = false) -> Never {
+            let windowMetrics = UITestWindowActivityTracker.shared.finishAndReport(
+                shouldPrintMetrics: printWindowMetrics || offscreenOnly || windowedOnly
+            )
+            if offscreenOnly {
+                check(windowMetrics.visibleShowCount == 0,
+                      "offscreen-only 模式严禁显示任何窗口（实际显示 \(windowMetrics.visibleShowCount) 次）")
+                check(windowMetrics.keyWindowCount == 0,
+                      "offscreen-only 模式严禁窗口成为 key（实际 \(windowMetrics.keyWindowCount) 次）")
+                check(windowMetrics.activationCount == 0 && !NSApp.isActive,
+                      "offscreen-only 模式严禁激活应用抢焦点（实际激活 \(windowMetrics.activationCount) 次，isActive=\(NSApp.isActive)）")
+                check(windowMetrics.residualVisibleCount == 0,
+                      "offscreen-only 模式退出时不得残留可见窗口（实际 \(windowMetrics.residualVisibleCount)）")
+                check(checks > 2000,
+                      "offscreen-only 模式确实执行了完整无窗口用例集（实际 \(checks) 项断言）")
+            } else {
+                check(windowMetrics.residualVisibleCount == 0,
+                      "测试退出时不得残留可见窗口（实际 \(windowMetrics.residualVisibleCount)）")
+            }
             failures += TestSettingsSuite.deleteAll().map { "测试设置未释放：\($0)" }
             let currentMode = LanguageManager.shared.mode
             if currentMode != runLanguageMode {
@@ -237,6 +267,18 @@ struct UIStateTests {
         if CommandLine.arguments.contains("--room-only") {
             practiceRoomTests(check)
             finish("MatchSticks Driver Station practice room state")
+        }
+
+        if windowedOnly {
+            UITestDataIsolation.checks(check)
+            runLanguageGroup("miniDriverStationPresenterTests") { miniDriverStationPresenterTests(check) }
+            runLanguageGroup("gamepadSkinPickerInteractionTests") { gamepadSkinPickerInteractionTests(check) }
+            runLanguageGroup("gamepadSkinPickerCardRefreshTests") { gamepadSkinPickerCardRefreshTests(check) }
+            runLanguageGroup("nativeSafetyGapFirstEstopWindowedTests") {
+                nativeSafetyGapFirstEstopTests(check, requireOnScreenWindow: true)
+            }
+            runLanguageGroup("clickOutsideTextInputFocusTests") { clickOutsideTextInputFocusTests(check) }
+            finish("MatchSticks Driver Station windowed UI state")
         }
 
         // 数据目录门禁的判定规则，以及本进程确实带着可用的覆盖值启动（#338）。放在最前面：此时环境还没被后面的
@@ -637,9 +679,13 @@ struct UIStateTests {
         runLanguageGroup("f310XInputLifecycleTests") { f310XInputLifecycleTests(check) }
         runLanguageGroup("gamepadArtworkTests") { gamepadArtworkTests(check) }
         runLanguageGroup("gamepadSkinPickerTests") { gamepadSkinPickerTests(check) }
-        runLanguageGroup("gamepadSkinPickerInteractionTests") { gamepadSkinPickerInteractionTests(check) }
+        if !offscreenOnly {
+            runLanguageGroup("gamepadSkinPickerInteractionTests") { gamepadSkinPickerInteractionTests(check) }
+        }
         runLanguageGroup("gamepadSkinOverrideRefreshTests") { gamepadSkinOverrideRefreshTests(check) }
-        runLanguageGroup("gamepadSkinPickerCardRefreshTests") { gamepadSkinPickerCardRefreshTests(check) }
+        if !offscreenOnly {
+            runLanguageGroup("gamepadSkinPickerCardRefreshTests") { gamepadSkinPickerCardRefreshTests(check) }
+        }
         runLanguageGroup("gamepadKeyFeedbackTests") { gamepadKeyFeedbackTests(check) }
         runLanguageGroup("thumbstickMotionTests") { thumbstickMotionTests(check) }
         runLanguageGroup("thumbstickSceneTests") { thumbstickSceneTests(check) }
@@ -656,7 +702,9 @@ struct UIStateTests {
         runLanguageGroup("driverStationBrandTests") { driverStationBrandTests(check) }
         runLanguageGroup("permissionRuntimeMonitorTests") { permissionRuntimeMonitorTests(check) }
         runLanguageGroup("firewallVerificationProbeTests") { firewallVerificationProbeTests(check) }
-        runLanguageGroup("miniDriverStationTests") { miniDriverStationTests(check) }
+        runLanguageGroup("miniDriverStationTests") {
+            miniDriverStationTests(check, includeWindowedPresenter: !offscreenOnly)
+        }
         runLanguageGroup("firstDriverStationTests") { firstDriverStationTests(check) }
         runLanguageGroup("localNetworkDiscoveryTests") { localNetworkDiscoveryTests(check) }
         runLanguageGroup("updateChannelTests") { updateChannelTests(check) }
@@ -678,7 +726,9 @@ struct UIStateTests {
         runLanguageGroup("diagnosticsSharingTests") { diagnosticsSharingTests(check) }
         runLanguageGroup("safetyAcceptancePolishTests") { safetyAcceptancePolishTests(check) }
         runLanguageGroup("safetyHardeningTests") { safetyHardeningTests(check) }
-        runLanguageGroup("nativeSafetyGapTests") { nativeSafetyGapTests(check) }
+        runLanguageGroup("nativeSafetyGapTests") {
+            nativeSafetyGapTests(check, requireOnScreenWindow: !offscreenOnly)
+        }
         runLanguageGroup("aiControlPhase3Tests") { aiControlPhase3Tests(check) }
 
         // ③ Mac 状态重采样在后台：主线程睡眠（不跑 runloop）期间采样仍推进
@@ -1665,90 +1715,11 @@ struct UIStateTests {
         }
 
         // ===== 点击输入框外部退出编辑（2026-11-21）=====
-        // 真实 AppKit 焦点回归：字段编辑器存在 → 空白点击结束编辑且保留文字 → 重新聚焦后框内点击保持编辑。
-        // 再用 delegate 结束通知、按钮 target/action 与跨字段切换证明不是“无条件 resign 后 AppKit 又聚焦”。
-        let previousActivationPolicy = NSApplication.shared.activationPolicy()
-        NSApplication.shared.setActivationPolicy(.prohibited)
-        let focusWindow = UITestHostWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 320, height: 160),
-                                   styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        focusWindow.isReleasedWhenClosed = false
-        let focusContent = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 160))
-        focusWindow.contentView = focusContent
-        let focusField = NSTextField(frame: NSRect(x: 20, y: 100, width: 200, height: 24))
-        let secondField = NSTextField(frame: NSRect(x: 20, y: 60, width: 200, height: 24))
-        focusContent.addSubview(focusField)
-        focusContent.addSubview(secondField)
-        let focusProbe = FocusTestProbe()
-        focusField.delegate = focusProbe
-        let focusButton = NSButton(title: "Done", target: focusProbe,
-                                   action: #selector(FocusTestProbe.focusButtonClicked(_:)))
-        focusButton.frame = NSRect(x: 240, y: 96, width: 64, height: 28)
-        focusButton.bezelStyle = .rounded
-        focusContent.addSubview(focusButton)
-        focusWindow.orderFront(nil)
-        focusWindow.makeFirstResponder(focusField)
-
-        let focusModel = DSModel(globalStopTap: TestStopTap())
-        let shortcutManager = focusModel.shortcuts
-        shortcutManager.install()
-
-        func click(_ point: NSPoint) {
-            let timestamp = ProcessInfo.processInfo.systemUptime
-            guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
-                                                timestamp: timestamp,
-                                                windowNumber: focusWindow.windowNumber, context: nil,
-                                                eventNumber: 0, clickCount: 1, pressure: 1),
-                  let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
-                                              timestamp: timestamp,
-                                              windowNumber: focusWindow.windowNumber, context: nil,
-                                              eventNumber: 1, clickCount: 1, pressure: 0) else {
-                check(false, "synthetic left-click events are created")
-                return
-            }
-            // 按钮 / 新聚焦的文本视图会在 mouseDown 内跟踪 mouseUp；先把 up 入队，
-            // 让 AppKit 的跟踪循环取走它，否则 sendEvent(down) 会阻塞等待真实鼠标抬起。
-            NSApp.postEvent(up, atStart: true)
-            NSApp.sendEvent(down)
-            if let pendingUp = NSApp.nextEvent(matching: .leftMouseUp, until: Date(),
-                                              inMode: .default, dequeue: true) {
-                NSApp.sendEvent(pendingUp)
-            }
+        if !offscreenOnly {
+            runLanguageGroup("clickOutsideTextInputFocusTests") { clickOutsideTextInputFocusTests(check) }
+        } else {
+            print("[ui-offscreen-scope] 未包含以下需真实窗口专项（请另跑 --windowed-only 或默认全量）：miniDriverStationPresenterTests, gamepadSkinPickerInteractionTests, gamepadSkinPickerCardRefreshTests, clickOutsideTextInputFocusTests, nativeSafetyGapFirstEstopWindowedPlacement")
         }
-
-        focusField.stringValue = "2590"
-        focusField.selectText(nil)
-        // 初始化焦点本身可能产生结束编辑通知；之后的计数只反映交互导致的结束。
-        focusProbe.textEditingEndedCount = 0
-        // 保持 manager 与生产生命周期一致：应用常驻持有；鼠标监听闭包不捕获 self。
-        withExtendedLifetime(shortcutManager) {
-            check(focusField.currentEditor() != nil, "focused text field owns an active field editor")
-            click(NSPoint(x: 270, y: 30))
-            check(focusField.currentEditor() == nil, "clicking outside the text field ends editing")
-            check(focusProbe.textEditingEndedCount == 1,
-                  "clicking outside reports exactly one end-editing notification")
-            check(focusField.stringValue == "2590", "clicking outside keeps the entered text")
-            focusField.selectText(nil)
-            check(focusField.currentEditor() != nil, "refocusing the text field starts editing again")
-            click(NSPoint(x: 60, y: 112))
-            check(focusField.currentEditor() != nil, "clicking inside the text field keeps editing")
-            check(focusProbe.textEditingEndedCount == 1,
-                  "clicking inside does not end editing again")
-            check(focusField.stringValue == "2590", "clicking inside keeps the entered text")
-
-            click(NSPoint(x: 272, y: 110))
-            check(focusProbe.buttonActionCount == 1, "clicking the button triggers its action exactly once")
-            check(focusField.currentEditor() == nil, "clicking the button ends text editing")
-
-            focusField.selectText(nil)
-            check(focusField.currentEditor() != nil, "first field regains editing before the second-field click")
-            click(NSPoint(x: 60, y: 72))
-            check(focusField.currentEditor() == nil, "clicking the second field releases the first editor")
-            check(secondField.currentEditor() != nil, "clicking the second field starts editing there")
-        }
-        shortcutManager.uninstall()
-        focusWindow.orderOut(nil)
-        focusWindow.close()
-        NSApplication.shared.setActivationPolicy(previousActivationPolicy)
 
         let repositoryRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -2324,8 +2295,91 @@ struct UIStateTests {
         let leftoverSuites = TestSettingsSuite.deleteAll()
         check(leftoverSuites.isEmpty,
               "the test run leaves no settings suite plist behind (left: \(leftoverSuites.prefix(3).joined(separator: ", ")))")
-        finish("MatchSticks Driver Station UI state")
+        finish(offscreenOnly ? "MatchSticks Driver Station UI state (offscreen-only)" : "MatchSticks Driver Station UI state")
     }
+}
+
+/// 真实 AppKit 焦点回归：点击输入框外部退出编辑。保留在真实窗口专项与全量模式中运行。
+@MainActor
+private func clickOutsideTextInputFocusTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let previousActivationPolicy = NSApplication.shared.activationPolicy()
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    let focusWindow = UITestHostWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 320, height: 160),
+                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    focusWindow.isReleasedWhenClosed = false
+    let focusContent = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 160))
+    focusWindow.contentView = focusContent
+    let focusField = NSTextField(frame: NSRect(x: 20, y: 100, width: 200, height: 24))
+    let secondField = NSTextField(frame: NSRect(x: 20, y: 60, width: 200, height: 24))
+    focusContent.addSubview(focusField)
+    focusContent.addSubview(secondField)
+    let focusProbe = FocusTestProbe()
+    focusField.delegate = focusProbe
+    let focusButton = NSButton(title: "Done", target: focusProbe,
+                               action: #selector(FocusTestProbe.focusButtonClicked(_:)))
+    focusButton.frame = NSRect(x: 240, y: 96, width: 64, height: 28)
+    focusButton.bezelStyle = .rounded
+    focusContent.addSubview(focusButton)
+    focusWindow.orderFront(nil)
+    focusWindow.makeFirstResponder(focusField)
+
+    let focusModel = DSModel(globalStopTap: TestStopTap())
+    let shortcutManager = focusModel.shortcuts
+    shortcutManager.install()
+
+    func click(_ point: NSPoint) {
+        let timestamp = ProcessInfo.processInfo.systemUptime
+        guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
+                                            timestamp: timestamp,
+                                            windowNumber: focusWindow.windowNumber, context: nil,
+                                            eventNumber: 0, clickCount: 1, pressure: 1),
+              let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
+                                          timestamp: timestamp,
+                                          windowNumber: focusWindow.windowNumber, context: nil,
+                                          eventNumber: 1, clickCount: 1, pressure: 0) else {
+            check(false, "synthetic left-click events are created")
+            return
+        }
+        NSApp.postEvent(up, atStart: true)
+        NSApp.sendEvent(down)
+        if let pendingUp = NSApp.nextEvent(matching: .leftMouseUp, until: Date(),
+                                          inMode: .default, dequeue: true) {
+            NSApp.sendEvent(pendingUp)
+        }
+    }
+
+    focusField.stringValue = "2590"
+    focusField.selectText(nil)
+    focusProbe.textEditingEndedCount = 0
+    withExtendedLifetime(shortcutManager) {
+        check(focusField.currentEditor() != nil, "focused text field owns an active field editor")
+        click(NSPoint(x: 270, y: 30))
+        check(focusField.currentEditor() == nil, "clicking outside the text field ends editing")
+        check(focusProbe.textEditingEndedCount == 1,
+              "clicking outside reports exactly one end-editing notification")
+        check(focusField.stringValue == "2590", "clicking outside keeps the entered text")
+        focusField.selectText(nil)
+        check(focusField.currentEditor() != nil, "refocusing the text field starts editing again")
+        click(NSPoint(x: 60, y: 112))
+        check(focusField.currentEditor() != nil, "clicking inside the text field keeps editing")
+        check(focusProbe.textEditingEndedCount == 1,
+              "clicking inside does not end editing again")
+        check(focusField.stringValue == "2590", "clicking inside keeps the entered text")
+
+        click(NSPoint(x: 272, y: 110))
+        check(focusProbe.buttonActionCount == 1, "clicking the button triggers its action exactly once")
+        check(focusField.currentEditor() == nil, "clicking the button ends text editing")
+
+        focusField.selectText(nil)
+        check(focusField.currentEditor() != nil, "first field regains editing before the second-field click")
+        click(NSPoint(x: 60, y: 72))
+        check(focusField.currentEditor() == nil, "clicking the second field releases the first editor")
+        check(secondField.currentEditor() != nil, "clicking the second field starts editing there")
+    }
+    shortcutManager.uninstall()
+    focusWindow.orderOut(nil)
+    focusWindow.close()
+    NSApplication.shared.setActivationPolicy(previousActivationPolicy)
 }
 
 
@@ -2408,35 +2462,15 @@ private func renderedAllianceSelectionMatches(_ station: AllianceStation, red: C
 // 时间线区段的填充色与 PracticeTimingEditor 的私有配色一一对应：
 // 深蓝 Auto / 灰 Transition / 黄 Transition Shift·Endgame / 蓝·红 Alliance Shift。
 
-/// ImageRenderer 对 ScrollView 不出内容；整页用真实离屏窗口布局后 cacheDisplay 捕获（1 px = 1 pt）。
+/// ImageRenderer 对 ScrollView 不出内容；整页用不可见离屏 NSWindow 布局后经 displayIgnoringOpacity 绘制（1 px = 1 pt），
+/// 不调用 orderFront，不移出屏幕坐标，同时验证窗口未上屏、应用未抢焦点且图像非空白。
 @MainActor
 private func windowRenderedBitmap<V: View>(_ view: V, width: Int, height: Int) -> NSBitmapImageRep? {
-    let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: width, height: height),
-                          styleMask: [], backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
-    // 强制浅色：窗口默认跟系统外观，深色下面板白底/画布色会污染像素断言。
-    window.appearance = NSAppearance(named: .aqua)
-    let hosting = NSHostingView(rootView: view)
-    window.contentView = hosting
-    window.orderFront(nil)
-    hosting.layoutSubtreeIfNeeded()
-    window.layoutIfNeeded()
-    guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
-                                     bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-                                     isPlanar: false, colorSpaceName: .deviceRGB,
-                                     bytesPerRow: 0, bitsPerPixel: 0) else {
-        window.orderOut(nil)
-        window.close()
+    let rendered = renderOffscreenBitmap(view, width: width, height: height, scale: 1, appearance: .aqua, settleSeconds: 0.02)
+    guard rendered.windowWasHidden, rendered.appWasInactive, let rep = rendered.bitmap,
+          OffscreenBitmapContentCheck.inspect(rep).hasVisibleContent else {
         return nil
     }
-    rep.size = NSSize(width: width, height: height)
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-    hosting.cacheDisplay(in: NSRect(x: 0, y: 0, width: width, height: height), to: rep)
-    NSGraphicsContext.current = nil
-    NSGraphicsContext.restoreGraphicsState()
-    window.orderOut(nil)
-    window.close()
     dumpBitmapIfRequested(rep, name: "page-\(width)x\(height)")
     return rep
 }

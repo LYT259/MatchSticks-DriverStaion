@@ -12,7 +12,8 @@ import DSCore
 // ⑥ 机器人刷新反馈（真模型动作 + 旋转状态可结束/可再次触发/拒绝不空转）。
 
 @MainActor
-func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void,
+                            includeWindowedPresenter: Bool = true) {
     let repositoryRoot = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
@@ -152,7 +153,9 @@ func miniDriverStationTests(_ check: @MainActor (@autoclosure () -> Bool, String
     miniWindowAttachHandoffTests(check)
 
     // ===== ⑥ 真实 NSWindow 应用层：隐藏/恢复/关闭事件（永不无窗）=====
-    miniDriverStationPresenterTests(check)
+    if includeWindowedPresenter {
+        miniDriverStationPresenterTests(check)
+    }
     miniFloatingWindowTests(check)
 
     // ===== ⑦ 刷新反馈与模型动作 =====
@@ -591,7 +594,7 @@ private func miniDriverStationWindowFlowTests(_ check: @MainActor (@autoclosure 
 // MARK: - 真实 NSWindow 应用层（隐藏主窗 / 恢复主窗 / 真实关闭事件联动）
 
 @MainActor
-private func miniDriverStationPresenterTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+func miniDriverStationPresenterTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
     let previousActivationPolicy = NSApplication.shared.activationPolicy()
     NSApplication.shared.setActivationPolicy(.prohibited)
     defer { NSApplication.shared.setActivationPolicy(previousActivationPolicy) }
