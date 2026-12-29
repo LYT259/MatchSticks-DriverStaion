@@ -607,6 +607,9 @@ public struct RoomV2MemberInput: Equatable, Sendable {
     public var links: [RoomV2LinkInput]
     public var robot: RoomV2RobotInput?
     public var emergency: RoomV2EmergencyInput?
+    /// 该远端成员自身的机器人 / 急停证据是否已过期（对端失联、presence 无法确认或报告超时）。
+    /// 只对非本机成员生效：为 true 时机器人与急停输出 unknown + staleReport，并保留最后已知值；默认 false 保持原行为。
+    public var remoteEvidenceStale: Bool
 
     public init(
         memberID: UInt32,
@@ -620,7 +623,8 @@ public struct RoomV2MemberInput: Equatable, Sendable {
         freshHeartbeat: Bool = false,
         links: [RoomV2LinkInput] = [],
         robot: RoomV2RobotInput? = nil,
-        emergency: RoomV2EmergencyInput? = nil
+        emergency: RoomV2EmergencyInput? = nil,
+        remoteEvidenceStale: Bool = false
     ) {
         self.memberID = memberID
         self.deviceID = deviceID
@@ -634,11 +638,13 @@ public struct RoomV2MemberInput: Equatable, Sendable {
         self.links = links
         self.robot = robot
         self.emergency = emergency
+        self.remoteEvidenceStale = remoteEvidenceStale
     }
 }
 
 public struct RoomV2StateInput: Equatable, Sendable {
     public var roomID: UInt64
+    /// 6 位房间码。P2 汇聚器只保留 roomID，调用方没有房间码来源时传空串，视图输出 null（不补造）。
     public var roomCode: String
     public var hostMemberID: UInt32
     public var localMemberID: UInt32
@@ -908,6 +914,8 @@ public enum RoomStateViewBuilder {
         let members: [RoomViewMember] = input.members.map { member in
             let isHost = (member.memberID == input.hostMemberID)
             let isLocal = (member.memberID == input.localMemberID)
+            // 远端证据过期分两层：房主整体失联（hostStale），或该成员自身失联 / 报告超期（remoteEvidenceStale）。
+            let remoteEvidenceStale = !isLocal && (hostStale || member.remoteEvidenceStale)
             let device = RoomViewDevice(
                 deviceID: member.deviceID,
                 displayName: member.displayName,
@@ -978,7 +986,7 @@ public enum RoomStateViewBuilder {
                     updatedAtMs: localObsText,
                     stale: false
                 )
-            } else if hostStale {
+            } else if remoteEvidenceStale {
                 robot = RoomViewRobot(
                     connection: "unknown",
                     linkKind: "unknown",
@@ -1020,7 +1028,7 @@ public enum RoomStateViewBuilder {
                     stale: false,
                     lastKnownState: state
                 )
-            } else if hostStale {
+            } else if remoteEvidenceStale {
                 let lastKnown: String?
                 if let explicitLast = member.emergency?.lastKnownState, explicitLast != .unknown {
                     lastKnown = explicitLast.rawValue
@@ -1081,7 +1089,8 @@ public enum RoomStateViewBuilder {
         return RoomStateView(
             schemaVersion: RoomStateView.currentSchemaVersion,
             roomID: RoomUInt64Decimal.encode(input.roomID),
-            roomCode: input.roomCode,
+            // 空串表示调用方没有房间码来源：输出 null，不把空串当成房间码。
+            roomCode: input.roomCode.isEmpty ? nil : input.roomCode,
             protocolVersion: "msrm-v2",
             localMemberID: input.localMemberID,
             revision: RoomUInt64Decimal.encode(input.revision),
