@@ -57,7 +57,7 @@ docs/                                  协议档案 / 发版操作单（release-
 
 ## 分支模型
 
-`feat/*`、`fix/*`、`docs/*` → PR → **beta**（集成分支）→ 累计用户可感知改动达标后提醒用户 → **用户明确同意** → 重新跑三平台全量验证 → **stable**（稳定分支名 = `stable`；**主干与发布基线**，仓库默认分支；Latest Release 从 stable 打 tag）。GitHub Releases 的标题 = 产品名 + 版本号（= tag）：合入 `beta` 且三端全量通过的功能先有对应的 beta Pre-release（不标记为 Latest），`stable` 发布后才标记为 Latest Release——规则见 [发版工具包](release-kit.md) 第六节。
+`feat/*`、`fix/*`、`docs/*` → PR → **beta**（集成分支）→ 累计用户可感知改动达标后提醒用户 → **用户明确同意** → 重新跑三平台全量验证 → **stable**（稳定分支名 = `stable`；**主干与发布基线**，仓库默认分支；Latest Release 从 stable 打 tag）。GitHub Releases 的标题 = 产品名 + 版本号（= tag）：beta Pre-release 按累计用户收益择机发布（不标记为 Latest），`stable` 发布后才标记为 Latest Release——规则见 [发版工具包](release-kit.md) 第六节。
 
 ### 三平台全量验证（发版门禁）
 
@@ -106,11 +106,11 @@ macOS 自带的 `/bin/bash` 是 3.2，它同时开着 `set -e`、又设了 `trap
 
 完整操作单见 [发版工具包](release-kit.md)，决策见 [ADR-0003](decisions/0003-three-platform-validation.md) 与 [ADR-0009](decisions/0009-release-format-and-doc-languages.md)。
 
-应用内更新分 **stable** / **beta** 两条通道，读的是**同一个 appcast**（`releases/latest/download/appcast.xml`，即当前 Latest Release 的 `appcast.xml` 附件）：不带 `<sparkle:channel>` 的 stable 默认条目所有客户端可见，带 `<sparkle:channel>beta</sparkle:channel>` 的条目仅 beta 通道客户端可见；两条通道都经同一安全门安装。功能合入 `beta` 且三端全量通过后创建对应 beta Pre-release，并在**同一次 beta 发布操作**里把 beta 条目并入当前 Latest 的 appcast（stable 默认条目原样不动），未全绿不得发布；stable Latest 仍需用户批准 stable 链（合并与发版均须明确授权）。
+应用内更新分 **stable** / **beta** 两条通道，读的是**同一个 appcast**（`releases/latest/download/appcast.xml`，即当前 Latest Release 的 `appcast.xml` 附件）：不带 `<sparkle:channel>` 的 stable 默认条目所有客户端可见，带 `<sparkle:channel>beta</sparkle:channel>` 的条目仅 beta 通道客户端可见；两条通道都经同一安全门安装。功能合入 `beta` 且三端全量通过后，由负责交付的智能体决定是否创建对应 beta Pre-release。合并和全量通过均不自动触发发布。普通改动按批发布，优先等一项可独立试用的功能完成，或多项修复值得用户一起升级。影响安全、数据完整性或阻塞使用的修复可提前发布。纯文档、测试、内部 CI 和重构不单独发版。发布前核对上次 beta 以来的累计改动、目标 SHA 的三端全量结果和已有版本，避免多会话重复发布。暂缓时记录原因和下次评估条件，不创建 tag、Release 或更新 appcast。决定发布时，在**同一次 beta 发布操作**里把 beta 条目并入当前 Latest 的 appcast（stable 默认条目原样不动），未全绿不得发布；stable Latest 仍需用户批准 stable 链（合并与发版均须明确授权）。
 
 > **生产自动更新可用性前提（2026-11-24 回读，部分满足）**：仓库现为 Public，匿名 Latest appcast 返回 200；Cloudflare 镜像尚未部署。镜像部署并回读、真实客户端升级实测通过之前，**不得宣称现网应用内更新可用**，本地升级 E2E 也不构成生产可用证据。
 
-> **Release 标题与 Pre-release 规则（2026-11-24 起，2026-11-29 修订）**：GitHub Release 标题 = **产品名 + 版本号（= tag）**（2026-11-29 起；此前为「标题只写版本号（= tag）」，示例 `v0.1.0-alpha.8`），如 `MatchSticks Driver Station v0.1.0-alpha.8` / `MatchSticks Driver Station v0.1.0-beta.20261129.1`；不得在标题写改动内容、功能名、Phase、摘要或破折号；改动内容只放 Release 正文——英文在前，`<details>` 折叠简体中文，只有这两种语言；正文在 Assets 之上带平台下载对照表。GitHub 仓库首页与 Releases 页顶部只突出 Latest，完整列表才会展示所有带 Pre-release 标记的版本——所以每个合入 `beta` 且三端全量通过的功能都有一个对应的 beta Pre-release（不标记为 Latest）。历史 Release 本轮不改写（2026-11-24 口径，指当时那一轮）；其标题已于 2026-11-29 按用户点名统一为上述格式；批量改历史须另行点名。
+> **Release 标题与 Pre-release 规则（2026-11-24 起，2026-11-29 修订）**：GitHub Release 标题 = **产品名 + 版本号（= tag）**（2026-11-29 起；此前为「标题只写版本号（= tag）」，示例 `v0.1.0-alpha.8`），如 `MatchSticks Driver Station v0.1.0-alpha.8` / `MatchSticks Driver Station v0.1.0-beta.20261129.1`；不得在标题写改动内容、功能名、Phase、摘要或破折号；改动内容只放 Release 正文——英文在前，`<details>` 折叠简体中文，只有这两种语言；正文在 Assets 之上带平台下载对照表。GitHub 仓库首页与 Releases 页顶部只突出 Latest，完整列表才会展示所有带 Pre-release 标记的版本。同一版 beta 可覆盖多个合并提交，不标记为 Latest。历史 Release 本轮不改写（2026-11-24 口径，指当时那一轮）；其标题已于 2026-11-29 按用户点名统一为上述格式；批量改历史须另行点名。
 
 GitHub 仓库首页与 Releases 页顶部只突出 Latest，完整列表才会展示所有带 Pre-release 标记的版本。更新通道与连通性决策：[ADR-0004](decisions/0004-update-channels-and-connectivity.md)；协议核心可移植性 ADR：[ADR-0005](decisions/0005-portable-dscore-validation.md)。
 

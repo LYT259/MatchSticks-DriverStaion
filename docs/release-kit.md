@@ -4,7 +4,7 @@
 > 2026-11-23：发版前置 = 用户明确同意 + 三平台全量验证三端全过（[ADR-0003](decisions/0003-three-platform-validation.md)）；GitHub Actions 仅用于 Windows 全量验证。日常 beta 验证现按 [ADR-0033](decisions/0033-validation-coordination.md) 分级，专项不得用于发版。
 > 2026-12-06（[ADR-0019](decisions/0019-docs-only-validation-exemption.md)）：仅修改文档（`*.md`）、`.gitignore` 或 `scripts/test-docs.sh` 的纯文档改动合入 `beta` 时免跑三平台全量验证，只需通过 `scripts/test-docs.sh`；`stable` 合并与任何发版前仍须重新跑完整三平台全量验证。
 > 2026-11-23：appcast 改为 stable / beta 双渠道、**同一个 feed**——发布规则与授权边界见「五」（决策 [ADR-0004](decisions/0004-update-channels-and-connectivity.md)）。本文件只是操作单：2026-11-23 的文档修订**未执行任何**一次 beta / stable 发布，也没改过任何 Release 的附件。
-> 2026-11-24：**GitHub Release 标题只写版本号（= tag）**；功能合入 `beta` 且三端全量通过后创建对应 beta Pre-release（不标记为 Latest）。规则与可见性见「六」，决策见 [ADR-0003](decisions/0003-three-platform-validation.md) 第 7 节。**历史 Release 本轮不改写**——本次只是规则修订，没有改过任何历史 Release 的标题、正文、附件或标记。
+> 2026-12-29 起，beta 按累计用户收益择机发布。时机见第六节和 [ADR-0033](decisions/0033-validation-coordination.md)。历史 Release 保持不变，批量改历史须另行点名。
 > **生产自动更新可用性前提（2026-11-24 回读，部分满足）**：仓库现为 Public，匿名 Latest appcast 返回 200；Cloudflare 镜像尚未部署（2026-11-24 本机未能回读确认）。镜像部署并回读、真实客户端升级实测通过之前，**不得宣称现网应用内更新可用**。
 > 发版本身按「五」「六」的授权边界执行；本文件是发版当天的操作单。
 
@@ -111,11 +111,11 @@
 ### 授权边界（beta 与 stable 两条链都适用）
 
 - 现行持续授权只覆盖：功能分支提交 / push / PR / 合入 `beta`、本机替换 `.app`。
-- **beta Pre-release（用户 2026-11-24 规则，见「六」）**：发布前置只有两条硬条件——对应功能已合入 `beta`，且该 beta 树的三平台全量验证三端全部实际通过；两条都满足即按 5.1 创建对应 beta Pre-release，**未全绿不得发布**。创建 Pre-release 与替换当前 Latest Release 的 `appcast.xml` 附件（删除旧附件 + 上传新附件）是**同一次 beta 发布操作**，不拆成两次授权；但不得改动 stable 默认条目（stable 默认条目原样不动），不得标记为 Latest。
+- **beta Pre-release** 按第六节评估。决定发布时执行 5.1，未全绿不得发布。创建 Pre-release 与替换当前 Latest Release 的 `appcast.xml` 附件（删除旧附件 + 上传新附件）是**同一次 beta 发布操作**，不拆成两次授权；但不得改动 stable 默认条目（stable 默认条目原样不动），不得标记为 Latest。
 - **stable Latest 不在上述规则内**：stable 发版链（二）只在用户明确授权后执行（agent 只按分量提醒）。
 - 任何 GitHub Release 写操作连续失败 2 次停手，不自动重试；收到 abuse / 403 / 限流立即停手报告。
 
-### 5.1 发 beta（每个合入 `beta` 且三端全量通过的功能）
+### 5.1 发 beta（决定发布的批次）
 
 前提（缺一不发，见「六」）：对应功能已合入 `beta`，并已按「二」步骤 1 的同一标准跑过三平台全量验证、三端全部实际通过——**未全绿不得发布**。
 
@@ -197,7 +197,7 @@
 
 ### beta Pre-release：时机、门禁与 Latest 边界
 
-- **时机**：功能合入 `beta` 且三端全量通过后，创建对应 beta Pre-release（用户可感知的功能 / 改动批次；纯文档 / 内部 CI / 重构不算）；**未全绿不得发布**——任一端失败 / 未运行 / 跳过都不发。
+- **时机**：功能合入 `beta` 且三端全量通过后，由负责交付的智能体决定是否创建对应 beta Pre-release。合并和全量通过均不自动触发发布。普通改动按批发布，优先等一项可独立试用的功能完成，或多项修复值得用户一起升级。影响安全、数据完整性或阻塞使用的修复可提前发布。纯文档、测试、内部 CI 和重构不单独发版。发布前核对上次 beta 以来的累计改动、目标 SHA 的三端全量结果和已有版本，避免多会话重复发布。暂缓时记录原因和下次评估条件，不创建 tag、Release 或更新 appcast。**未全绿不得发布**——任一端失败 / 未运行 / 跳过都不发。
 - **同一次 beta 发布操作** = ① 创建 beta Pre-release（标题 = 产品名 + 版本号、勾选 Set as a pre-release、**不标记为 Latest**）+ ② 把 beta 条目并入当前 Latest Release 的 appcast（**stable 默认条目原样不动**）。步骤见「五、5.1」。
 - **Latest 边界**：beta Pre-release 永不标记 Latest；**stable Latest 仍需用户批准 stable 链**（按累计用户可感知改动分量提醒 → 用户明确同意 → 重新跑三平台全量验证三端全过 → 合并 `stable` → 发布并标记为 Latest Release，标题同样为产品名 + 版本号）。
 

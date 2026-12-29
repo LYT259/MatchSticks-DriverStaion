@@ -185,7 +185,11 @@ for doc in [development, release_kit] + rule_files:
     absent(doc, "标题写明 beta")
     # Pre-release 时机与门禁
     contains(doc, "功能合入 `beta` 且三端全量通过后")
-    contains(doc, "创建对应 beta Pre-release")
+    contains(doc, "决定是否创建对应 beta Pre-release")
+    contains(doc, "合并和全量通过均不自动触发发布")
+    contains(doc, "目标 SHA 的三端全量结果")
+    absent(doc, "两条都满足即按 5.1")
+    absent(doc, "每个合入 `beta` 且三端全量通过的功能")
     contains(doc, "未全绿不得发布")
     # Latest 边界
     contains(doc, "不标记为 Latest")
