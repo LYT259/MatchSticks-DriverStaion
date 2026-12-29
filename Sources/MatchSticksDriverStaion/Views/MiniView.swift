@@ -4,6 +4,9 @@ import DSCore
 struct MiniView: View {
     let model: DSModel
     let flow: DriverStationWindowFlow
+    /// 更新中心与自动化测试实例状态：带验收钩子的实例被重新打开时，Mini 上也给同样的提示（#619）。
+    var updates: UpdateCenter? = nil
+    var acceptance: AcceptanceInstanceContext? = nil
     @State private var refresh = RobotRefreshFlow()
     @ObservedObject private var language = LanguageManager.shared
     @Environment(\.openWindow) private var openWindow
@@ -20,6 +23,11 @@ struct MiniView: View {
                                                        knownMain: flow.attachedMainWindow)
                 }
                 flow.send(.miniWindowAppeared)
+            }
+            .overlay(alignment: .top) {
+                if let acceptance, let updates {
+                    AcceptanceReopenPromptOverlay(model: model, updates: updates, context: acceptance)
+                }
             }
     }
 }

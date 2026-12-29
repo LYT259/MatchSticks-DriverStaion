@@ -224,6 +224,8 @@ swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
   Sources/MatchSticksDriverStaion/MiniFloatingWindow.swift \
   Sources/MatchSticksDriverStaion/WindowChromeAccessory.swift \
   Sources/MatchSticksDriverStaion/WindowScreenPolicy.swift \
+  Sources/MatchSticksDriverStaion/AcceptanceInstancePolicy.swift \
+  Sources/MatchSticksDriverStaion/Views/AcceptanceInstanceBadge.swift \
   Tests/MatchSticksDriverStaionUITests/MiniDriverStationTests.swift \
   Tests/MatchSticksDriverStaionUITests/FIRSTDriverStationTests.swift \
   Tests/MatchSticksDriverStaionUITests/CANConsumptionTests.swift \
@@ -239,6 +241,7 @@ swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
   Tests/MatchSticksDriverStaionUITests/MacHardwareInterfaceTests.swift \
   Tests/MatchSticksDriverStaionUITests/RobotTelemetryTests.swift \
   Tests/MatchSticksDriverStaionUITests/AcceptanceHooksTests.swift \
+  Tests/MatchSticksDriverStaionUITests/AcceptanceInstanceTests.swift \
   Tests/MatchSticksDriverStaionUITests/SessionRecordingTests.swift \
   Tests/MatchSticksDriverStaionUITests/DiagnosticsSharingTests.swift \
   Tests/MatchSticksDriverStaionUITests/SafetyHardeningTests.swift \

@@ -105,6 +105,17 @@ final class DriverStationWindowFlow {
         guard mode == .mini else { return }
         perform(.showMiniOnly)
     }
+
+    /// 带验收钩子的实例接管了「重新打开」之后，SwiftUI 不再替它还原窗口（#619）：没有可见窗口时把
+    /// Mini（Mini 模式下主窗是有意收起的）带回屏幕，没有 Mini 就带回主窗口，不留一个没有窗口却在运行的实例。
+    /// show 可注入，测试不真的上屏。
+    func restoreVisibleWindowForReopen(show: @MainActor (NSWindow) -> Void = { $0.makeKeyAndOrderFront(nil) }) {
+        if let mini = attachedMiniWindow {
+            show(mini)
+        } else if let main = attachedMainWindow {
+            show(main)
+        }
+    }
 }
 
 // MARK: AppKit 应用层
