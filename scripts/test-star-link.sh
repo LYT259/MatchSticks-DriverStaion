@@ -22,6 +22,7 @@ swiftc -swift-version 5 -emit-library -emit-module -module-name DSCore \
   -o "$BUILD_DIR/libDSCore.dylib"
 app_sources=(
   Sources/MatchSticksDriverStaion/DSModel.swift
+  Sources/MatchSticksDriverStaion/BuiltInSimulatorController.swift
   Sources/MatchSticksDriverStaion/AIControlState.swift
   Sources/MatchSticksDriverStaion/AIDesktopHost.swift
   Sources/MatchSticksDriverStaion/DiagnosticsUploader.swift
