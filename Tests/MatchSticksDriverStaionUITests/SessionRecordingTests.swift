@@ -476,6 +476,7 @@ private func realLoopbackQuitSafetyChainTests(_ check: @MainActor (@autoclosure 
         let captureURL = capturesDir.appendingPathComponent("\(label).dsrec")
         let box = Mirror(reflecting: model).descendant("recorderBox") as? RecorderBox
         box?.start(directory: capturesDir) { _ in captureURL }
+        client.recordSink = { [box] dir, data in box?.record(dir, data) }
 
         let hbQueue = DispatchQueue(label: "test.loopback.quit.hb.\(label)")
         let hbTimer = DispatchSource.makeTimerSource(queue: hbQueue)

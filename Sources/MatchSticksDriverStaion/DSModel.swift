@@ -303,7 +303,6 @@ final class DSModel {
         client.snapshotProvider = { [weak aiHost] in aiHost?.currentControlSnapshot() ?? DSClient.Snapshot() }
         client.desktopFrameSent = { [weak aiHost] ids, sticks in aiHost?.recordTransmittedFrame(ids, joysticks: sticks) }
         client.heartbeatAge = { [heartbeatBox] in heartbeatBox.ageSeconds() }
-        client.recordSink = { [recorderBox] dir, data in recorderBox.record(dir, data) }
         client.eventHandler = { [weak self, weak aiHost] event in
             let model = self
             let ack = aiHost?.handleClientEventSynchronously(event, expectMainActorAck: model != nil)
