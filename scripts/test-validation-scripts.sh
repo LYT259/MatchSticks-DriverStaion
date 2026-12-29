@@ -258,6 +258,8 @@ assert_contains "PR 仅在批准提交信息下触发 Linux fallback" .github/wo
     "github.event.pull_request.head_commit.message, '允许使用 GitHub Linux 验证'"
 assert_contains "Linux fallback 使用 GitHub 托管 Ubuntu" .github/workflows/full-validation.yml 'runs-on: ubuntu-24.04'
 assert_contains "云端结果不冒充实体验证" .github/workflows/full-validation.yml '不冒充实体 SSH 主机验证'
+assert_contains "Linux fallback 通过 GITHUB_PATH 追加 Swift 工具链目录（#613）" .github/workflows/full-validation.yml '>> "$GITHUB_PATH"'
+assert_absent "Linux fallback 不得用 env.PATH 覆写系统 PATH（#613）" .github/workflows/full-validation.yml '${{ env.PATH }}'
 
 echo "== test-core：ss UDP 样例只按 Local Address:Port（第 4 列）过滤 =="
 ss_sample="UNCONN 0      0                                 0.0.0.0:4000 0.0.0.0:1150
