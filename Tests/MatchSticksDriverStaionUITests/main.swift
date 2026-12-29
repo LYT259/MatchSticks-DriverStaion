@@ -157,6 +157,11 @@ struct UIStateTests {
             finish("Audio mute and non-blocking playback")
         }
 
+        if CommandLine.arguments.contains("--acceptance-instance-only") {
+            acceptanceInstanceTests(check)
+            finish("Acceptance instance indicator and normal-mode relaunch")
+        }
+
         if CommandLine.arguments.contains("--diagnostics-sharing-only") {
             runLanguageGroup("diagnosticsSharingTests") { diagnosticsSharingTests(check) }
             finish("Diagnostics sharing")
@@ -727,6 +732,7 @@ struct UIStateTests {
         runLanguageGroup("robotTelemetryTests") { robotTelemetryTests(check) }
         runLanguageGroup("audioOutputMuteTests") { audioOutputMuteTests(check) }
         runLanguageGroup("windowScreenPolicyTests") { windowScreenPolicyTests(check) }
+        runLanguageGroup("acceptanceInstanceTests") { acceptanceInstanceTests(check) }
         runLanguageGroup("sessionRecordingTests") { sessionRecordingTests(check) }
         runLanguageGroup("diagnosticsSharingTests") { diagnosticsSharingTests(check) }
         runLanguageGroup("safetyAcceptancePolishTests") { safetyAcceptancePolishTests(check) }

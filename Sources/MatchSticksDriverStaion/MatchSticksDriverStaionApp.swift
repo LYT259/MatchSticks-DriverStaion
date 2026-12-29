@@ -10,6 +10,8 @@ struct MatchSticksDriverStaionApp: App {
     @State private var model = DSModel()
     @State private var updates = UpdateCenter()
     @State private var windowFlow = DriverStationWindowFlow()
+    /// 带验收钩子启动时（AI 会话 / E2E）在窗口上标明，并在人重新打开时给出回到正常模式的出路（#619）。
+    @State private var acceptance = AcceptanceInstanceContext()
     // SwiftUI 在 App.run() 阶段会安装自己的 NSApplication.delegate；在 init() 里直接赋值会被覆盖，
     // applicationShouldTerminateAfterLastWindowClosed 永远不会被调用（2026-11-29 真机验收发现）。
     // 官方做法是 NSApplicationDelegateAdaptor：SwiftUI 会把代理方法转发给它。
@@ -25,9 +27,17 @@ struct MatchSticksDriverStaionApp: App {
 
     var body: some Scene {
         Window("MatchSticks Driver Station", id: "main") {
-            RootView(model: model, updates: updates, windowFlow: windowFlow)
+            RootView(model: model, updates: updates, windowFlow: windowFlow, acceptance: acceptance)
                 .frame(minWidth: 1040, minHeight: 740)
                 .task {
+                    // 只有带验收钩子的实例才接管「重新打开」；没带钩子时处理器为 nil，SwiftUI 走默认分支（#619）。
+                    appDelegate.reopenHandler = acceptance.hooks.isActive
+                        ? { hasVisibleWindows in
+                            acceptance.noteReopen(hasVisibleWindows: hasVisibleWindows)
+                            // 接管之后 SwiftUI 不再还原窗口：没有可见窗口时把主窗口带回屏幕。
+                            if !hasVisibleWindows { windowFlow.restoreVisibleWindowForReopen() }
+                        }
+                        : nil
                     model.shortcuts.install()
                     model.start()
                     updates.attach(model: model)
@@ -47,14 +57,22 @@ struct MatchSticksDriverStaionApp: App {
         // 标准标题栏：原生 standardWindowButton（红绿灯/缩放）位置与行为，
         // 内容不自绘标题栏背景；宽横向驾驶台见 MiniConsoleBar。
         Window("Mini Driver Station", id: "mini") {
-            MiniView(model: model, flow: windowFlow)
+            MiniView(model: model, flow: windowFlow, updates: updates, acceptance: acceptance)
                 .frame(minWidth: 768, minHeight: MiniFloatingWindow.contentHeight)
                 .background(MiniFloatingWindowConfigurator())
                 .background(WindowIdentity(identifier: DriverStationWindowPresenter.miniWindowIdentifier,
                                            onAttach: { windowFlow.noteMiniWindowAttached($0) }))
-                // 标题栏右端：界面样式切换 + 返回完整驾驶台。不占两套官方界面的内容区。
+                // 标题栏右端：带验收钩子时先挂常驻标识（紧凑形式，标题栏放不下完整文案），再是界面样式切换 + 返回完整驾驶台。
+                // 都不占两套官方界面的内容区。
                 .background(WindowChromeAccessory {
-                    MiniChromeControls(model: model, windowFlow: windowFlow)
+                    if acceptance.showsBadge {
+                        HStack(spacing: 8) {
+                            AcceptanceInstanceBadge(hooks: acceptance.hooks, compact: true)
+                            MiniChromeControls(model: model, windowFlow: windowFlow)
+                        }
+                    } else {
+                        MiniChromeControls(model: model, windowFlow: windowFlow)
+                    }
                 })
                 .background(MiniWindowCloseObserver { windowFlow.send(.miniWindowClosed) })
         }
@@ -70,15 +88,19 @@ struct RootView: View {
     let model: DSModel
     let updates: UpdateCenter
     let windowFlow: DriverStationWindowFlow
+    /// 应用级的自动化测试实例状态；nil = 没有带验收钩子（测试与离屏基准截图的默认值）。
+    let acceptance: AcceptanceInstanceContext?
 
     @State private var room = PracticeRoomState()
     @State private var selection: Page = .operation
 
     /// 仅供 UI 基准截图工具（UiReferenceSnapshots）指定要渲染的页面；生产入口用默认值。
-    init(model: DSModel, updates: UpdateCenter, windowFlow: DriverStationWindowFlow, initialPage: Page = .operation) {
+    init(model: DSModel, updates: UpdateCenter, windowFlow: DriverStationWindowFlow, initialPage: Page = .operation,
+         acceptance: AcceptanceInstanceContext? = nil) {
         self.model = model
         self.updates = updates
         self.windowFlow = windowFlow
+        self.acceptance = acceptance
         _selection = State(initialValue: initialPage)
     }
 
@@ -130,6 +152,10 @@ struct RootView: View {
                 HStack(alignment: .center, spacing: 12) {
                     Text(selection.title).font(.system(size: 22, weight: .semibold))
                     Spacer(minLength: 12)
+                    // 带验收钩子的实例：标题行常驻标识，每个页面都在（#619）。
+                    if let acceptance, acceptance.showsBadge {
+                        AcceptanceInstanceBadge(hooks: acceptance.hooks)
+                    }
                     if ProcessInfo.processInfo.environment["MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY"] != "1" {
                         WindowChromeControls(windowFlow: windowFlow, updates: updates)
                     }
@@ -146,6 +172,12 @@ struct RootView: View {
                 SafetyControlBar(model: model, openPermissions: { windowFlow.send(.permissionsRequested) })
             }
             .background(DSTheme.canvas)
+            // 人重新打开带钩子的实例时的提示：浮在内容列顶部居中，只拦自身区域（#619）。
+            .overlay(alignment: .top) {
+                if let acceptance {
+                    AcceptanceReopenPromptOverlay(model: model, updates: updates, context: acceptance)
+                }
+            }
         }
         .background(DSTheme.canvas)
         .tint(DSTheme.accent)

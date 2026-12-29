@@ -747,6 +747,7 @@
 
 - 被测版本包含 #544 的诊断：搜索态 10 秒没有可用应答后写一行 `UDP 接收诊断：…`，之后每 30 秒一行，恢复时补 `UDP 接收恢复`；`MATCHSTICKS_DRIVER_STAION_UDP_RX_DIAGNOSTICS=0` 可关。诊断行把「期间套接字收到几个数据报、拒绝 / 解码失败 / 收发错误各几条、本地地址与出口接口索引、同端口具体地址占用」写在一行里。
 - DS 用测试钩子启动：`MATCHSTICKS_DRIVER_STAION_LOG_FILE=<ds.log>`、`MUTE_AUDIO=1`、`WINDOW_SCREEN=builtin`。
+  - 带钩子的实例只由测试会话自己操作与收尾，不要交给用户驾驶：钩子生效时音效音量为 0，而访达再双击只会切回这个已在运行的实例（#619）。用户要亲自驾驶时，先正常退出它，再由用户从访达 / Dock 自行打开。带钩子的实例在主窗口标题行与 Mini 标题栏有「自动化测试实例 · 已静音」标识，被重新打开时可「退出并以正常模式重开」（未使能、未连接、无急停时可用）。
 - 先跑一次 `bash scripts/udp-receive-evidence/kernel-experiment.sh` 留内核基线；`sudo -v` 后起采样器兼抓包：
   `python3 -I scripts/udp-receive-evidence/sample.py --nic en9 --out <目录> --interval 2 --duration 300 --log <ds.log> --tcpdump`（只读；过滤器比 12-25 多了 `icmp`）。
 - 基线：`lsof -nP -iUDP:1150 -iUDP:1110` 里只有 DS 的 `0.0.0.0:1150`。
