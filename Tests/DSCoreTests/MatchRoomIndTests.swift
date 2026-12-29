@@ -421,15 +421,114 @@ func indEnvelopeAndRealProductionV1BoundaryTests() {
     check(typeSet.isSubset(of: Set(1...13)), "encoded v1 command type codes stay within known 13 v1 types (no enable/reset type)")
 }
 
-// MARK: - 完整 P0 模型矩阵 + 离线复核（70 个通过场景 + 2 个显式记录的 P0 模型缺陷 #561/#562）
+// MARK: - 完整 P0 模型矩阵 + 离线复核（72 个场景全部通过；#561 / #562 两个 P0 模型缺陷已修复，由负向变异回归守着）
 
-private let indKnownP0ModelGapIDs: Set<String> = [
-    "fault.oneWay.allLinksMemberToHost", // Refs #561：房主端对成员诊断心跳 revision 误判 inconsistentState
-    "fault.windowEvictedReplay",         // Refs #562：seenMessages 窗口淘汰后旧命令键重放再次执行
+/// 原 72 个场景的 ID（任务一 10 + 任务二 34 + 任务三急停 21 + 安全 7）。目录今后加场景时，这 72 个仍单独计数、单独报告。
+private let indOriginalP0MatrixIDs: [String] = [
+    "links.onlyEthernet", "links.onlyWiFi", "links.onlyBluetooth", "links.ethernetWiFi", "links.ethernetBluetooth",
+    "links.wifiBluetooth", "links.threeLinks", "links.mixedPerDeviceA", "links.mixedPerDeviceB", "links.unassociatedAndRadioOnlyWiFi",
+    "fault.singleLinkLoss.ethernet", "fault.singleLinkLoss.wifi", "fault.singleLinkLoss.bluetooth",
+    "fault.twoLinkLoss.ethernetWiFi", "fault.twoLinkLoss.ethernetBluetooth", "fault.twoLinkLoss.wifiBluetooth",
+    "fault.allLinksHardLoss.member2", "fault.allMembersLinkLoss.HostAbort", "fault.silentBlackholeTimeout",
+    "fault.oneWay.allLinksMemberToHost", "fault.oneWay.singleLinkContinues",
+    "fault.flapping.singleLinkWhileTwoHealthy", "fault.flapping.twoLinksAlternatingWhileBtSteady",
+    "fault.delayJitterLossReorder.moderateContinues", "fault.delayJitterLossReorder.staleLateIgnored", "fault.lossStormAllLinksTimeout",
+    "fault.triplicateFanout.nonIdempotentDedup", "fault.duplicateMatchStartAfterAbort", "fault.windowEvictedReplay",
+    "fault.sameKeyDifferentPayload.member", "fault.sameKeyDifferentPayload.hostCommand",
+    "fault.lateOldConnection.attachmentAndInstance", "fault.lateOldConnection.linkInstanceReplaceKeepsSiblings",
+    "fault.staleHeartbeat.replayLowSeqForgedExpiredOldAttachment",
+    "fault.hostExit.gracefulClose", "fault.hostExit.crashSocketClosed", "fault.hostExit.crashSilentTimeout",
+    "fault.slowMember.blockedWriteAndBoundedBacklog",
+    "fault.reconnectIdentity.sameMatchNoResume", "fault.reconnectIdentity.newerMatchNotJoined", "fault.reconnectIdentity.wrongMembershipRejected",
+    "fault.version.v1BytesToV2NodeClosesOnlyThatLink", "fault.version.unknownVersionsZeroTo255", "fault.version.unknownAndMissingCapabilityBits",
+    "estop.origin.host", "estop.origin.normalReadyMember", "estop.origin.unassignedMember", "estop.origin.assignedNotReadyMember",
+    "estop.origin.hostUnassigned",
+    "estop.phase.lobby", "estop.phase.countdown", "estop.phase.auto", "estop.phase.transition", "estop.phase.teleop",
+    "estop.phase.finished", "estop.phase.lobbyAfterFinished",
+    "estop.simultaneousMultiple", "estop.highOrdinarySeqBeforeAndAfter", "estop.lowMessageIDKeyCollisionWithOrdinary",
+    "estop.linkSwitchDuringPropagation", "estop.duplicateAndPeerNotLatchedDisplay", "estop.manualResetOldDupAndNewLatch",
+    "estop.isolation.priorIncidentCatchup", "estop.isolation.localTriggerThenSyncLatchesOthers",
+    "estop.isolation.localTriggerManualResetSuppressesOldCatchup",
+    "safety.estopBeforeNetwork.originWritesBlocked", "safety.estopBeforeNetwork.hostRelayWritesBlocked",
+    "safety.returnAndLifecycleNotBlockedByNetwork", "safety.noRemoteResetForceEnableOrAutoResume",
+    "safety.robotLinkIndependentOfRoomLinks", "safety.stationAndReadyStateMachine", "safety.nonHostCannotForgeHostAuthority",
 ]
+
+/// 测试侧附加断言（#561）：房主不得被成员在途的落后心跳误停。独立判定规则在这几个场景里只核对成员续赛，
+/// 修复前房主被误停却没有一条规则报红，所以这里直接查各节点的终态。返回发现的问题，空数组表示通过。
+private func indFalseHostStopProblems(_ events: [IndTraceEvent], scenario: String,
+                                      healthyMembers: [UInt32], offlineMembers: [UInt32]) -> [String] {
+    var last: [UInt32: IndNodeSnapshot] = [:]
+    for e in events where e.scenario == scenario && e.type == "nodeState" {
+        if let nodeRaw = e.uint("node"), let snap = IndNodeSnapshot.fromTraceFields(e.fields) {
+            last[UInt32(truncatingIfNeeded: nodeRaw)] = snap
+        }
+    }
+    func describe(_ id: UInt32) -> String {
+        guard let s = last[id] else { return "node \(id) has no snapshot" }
+        return "node \(id) stage=\(s.stage) enabled=\(s.localEnabled) state=\(s.localMatchState) matchID=\(s.matchID.map(String.init) ?? "nil") reason=\(s.localAbortReason ?? "nil") ready=\(s.isReady)/\(s.readyConsent) participants=\(s.participantIDs)"
+    }
+    var problems: [String] = []
+    for id in [UInt32(1)] + healthyMembers {
+        guard let s = last[id] else { problems.append("\(scenario): missing final snapshot for node \(id)"); continue }
+        if s.localAbortReason != nil || !s.localEnabled || s.matchID == nil || s.localMatchState != "running" {
+            problems.append("\(scenario): healthy node falsely stopped — \(describe(id))")
+        }
+    }
+    for id in offlineMembers {
+        guard let s = last[id] else { problems.append("\(scenario): missing final snapshot for node \(id)"); continue }
+        if s.localEnabled || s.matchID != nil || s.isReady || s.readyConsent
+            || !(s.localAbortReason?.contains("heartbeatExpired") ?? false) {
+            problems.append("\(scenario): offline member not fail-closed — \(describe(id))")
+        }
+    }
+    let expectedParticipants = [1] + healthyMembers.map(Int.init)
+    if let host = last[1], Set(host.participantIDs) != Set(expectedParticipants) {
+        problems.append("\(scenario): host participants \(host.participantIDs) != \(expectedParticipants)")
+    }
+    return problems
+}
+
+/// 测试侧附加断言（#562）：seed 2213 里成员 2 的 Ready 命令被挤出窗口后重放，房主只能执行一次，
+/// 之后每份副本都按重复命令返回首次结果，房主 revision 不再前进。返回发现的问题，空数组表示通过。
+private func indEvictedReplayProblems(_ events: [IndTraceEvent], scenario: String) -> [String] {
+    let slice = events.filter { $0.scenario == scenario }
+    let readyDecisions = slice.filter {
+        $0.type == "msgDecision" && $0.uint("node") == 1 && $0.uint("from") == 2 && $0.text("msgKind") == "ready"
+    }
+    guard let first = readyDecisions.first else { return ["\(scenario): host never adjudicated a member ready command"] }
+    guard let key = first.text("messageKey"), first.text("decision") == "applied" else {
+        return ["\(scenario): first ready copy was \(first.text("decision") ?? "nil"), expected applied"]
+    }
+    var problems: [String] = []
+    let replays = readyDecisions.filter { $0.seq != first.seq }
+    let revisionAfterFirst = slice.first {
+        $0.type == "nodeState" && $0.uint("node") == 1 && $0.seq > first.seq
+    }?.uint("revision")
+    let finalRevision = slice.last(where: { $0.type == "nodeState" && $0.uint("node") == 1 })?.uint("revision")
+    if replays.count < 5 { problems.append("\(scenario): expected at least 5 replayed copies of the evicted ready command, saw \(replays.count)") }
+    for e in replays {
+        guard e.text("messageKey") == key, e.text("decision") == "duplicate" else {
+            problems.append("\(scenario): replayed ready copy at seq \(e.seq) adjudicated \(e.text("decision") ?? "nil")")
+            continue
+        }
+        let expected = revisionAfterFirst.map { "replayedCommandResult:applied:revision=\($0)" }
+        if e.text("reason") != expected {
+            problems.append("\(scenario): replayed ready copy at seq \(e.seq) returned '\(e.text("reason") ?? "")', expected \(expected ?? "nil")")
+        }
+    }
+    if finalRevision != revisionAfterFirst {
+        problems.append("\(scenario): host revision moved after the replays (\(revisionAfterFirst.map(String.init) ?? "nil") -> \(finalRevision.map(String.init) ?? "nil"))")
+    }
+    return problems
+}
 
 func indP0ModelFullMatrixOfflineVerifiedTests() {
     let specs = IndMatrixCatalog.fullSpecs()
+    let specIDs = Set(specs.map(\.id))
+    check(indOriginalP0MatrixIDs.count == 72 && Set(indOriginalP0MatrixIDs).count == 72
+              && indOriginalP0MatrixIDs.allSatisfy(specIDs.contains),
+          "catalog still contains every one of the original 72 P0 scenarios; current catalog has \(specs.count)")
     let startNs = DispatchTime.now().uptimeNanoseconds
     let bundle = IndMatrixRunner.buildBundle(
         specs: specs, catalogID: IndScenarioCatalog.fullMatrixCatalogID, target: indP0Target()
@@ -472,46 +571,91 @@ func indP0ModelFullMatrixOfflineVerifiedTests() {
     check(report.problems.isEmpty, "offline verifier found zero structural/omission/digest/consistency problems (\(report.problems.prefix(5).map { $0.rule }))")
     check(FileManager.default.fileExists(atPath: outDir + "/verification-report.json"),
           "offline report written to separate output directory")
-    check(report.verdict == .fail && report.verdict.exitCode == 1,
-          "overall P0 model matrix verdict must be fail because P0 model has known defects (got \(report.verdict.rawValue))")
+    check(report.verdict == .pass && report.verdict.exitCode == 0,
+          "overall P0 model matrix verdict is pass now that #561/#562 are fixed (got \(report.verdict.rawValue))")
+    check(report.failedCount == 0 && report.unverifiedCount == 0 && report.passedCount == report.assertionTotal,
+          "offline recomputation passes every assertion (\(report.passedCount)/\(report.assertionTotal), failed \(report.failedCount), unverified \(report.unverifiedCount))")
     check(!report.allowsClaimingPass(targetKind: "production"), "P0 model matrix never allows claiming production pass")
-    check(!report.allowsClaimingPass(targetKind: "p0-simulation-model"), "failing bundle does not allow claiming even model pass")
+    if report.baselineSHA != "unknown" {
+        check(report.allowsClaimingPass(targetKind: "p0-simulation-model"),
+              ".pass bundle allows claiming pass only for its exact P0 model scope")
+    }
 
-    // 在线记录与离线重算逐场景一致
-    let canonicalSpecIDs = Set(specs.map(\.id))
-    check(Set(report.scenarioStatuses.keys) == canonicalSpecIDs, "offline report covers every scenario ID")
+    // 落盘留证时，对归档位置的那一份再做一次只读离线复核，报告留在证据目录旁边，供独立验收对照
+    if let persistedDir, let exportRoot = ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_MULTILINK_EVIDENCE_DIR"] {
+        try? FileManager.default.createDirectory(atPath: (exportRoot as NSString).appendingPathComponent("offline-reports"),
+                                                 withIntermediateDirectories: true)
+        let reportDir = (exportRoot as NSString).appendingPathComponent("offline-reports/p0-model-matrix")
+        indRemoveDir(reportDir)
+        let archived = IndEvidenceVerifier.verify(directory: persistedDir, writeReportTo: reportDir)
+        check(archived.verdict == .pass && archived.problems.isEmpty && archived.scenarioStatuses == report.scenarioStatuses
+              && archived.passedCount == report.passedCount && archived.failedCount == 0 && archived.unverifiedCount == 0,
+              "archived P0 matrix evidence re-verifies .pass at its archive location with identical scenario statuses (got \(archived.verdict.rawValue), \(archived.problems.prefix(3).map { $0.rule }))")
+        check(FileManager.default.fileExists(atPath: reportDir + "/verification-report.json"),
+              "archived offline report written beside the evidence")
+    }
+
+    // 在线记录与离线重算逐场景、逐条规则一致，且每条都通过
+    check(Set(report.scenarioStatuses.keys) == specIDs, "offline report covers every scenario ID")
+    let statusesByScenario = Dictionary(grouping: report.recomputedAssertions, by: \.scenario)
     for spec in specs {
+        let records = bundle.assertions.filter { $0.scenario == spec.id }
         let expectedOnline: String = {
-            let records = bundle.assertions.filter { $0.scenario == spec.id }
             if records.contains(where: { $0.result.status == "failed" }) { return "failed" }
             if records.contains(where: { $0.result.status == "unverified" }) { return "unverified" }
             return "passed"
         }()
         check(report.scenarioStatuses[spec.id] == expectedOnline,
               "online/offline scenario status agree for \(spec.id): \(report.scenarioStatuses[spec.id] ?? "nil") vs \(expectedOnline)")
-
-        if !indKnownP0ModelGapIDs.contains(spec.id) {
-            check(report.scenarioStatuses[spec.id] == "passed",
-                  "P0 model scenario passes full ADR-0031 rule set: \(spec.id) (\(bundle.assertions.filter { $0.scenario == spec.id && $0.result.status != "passed" }.map { $0.result.ruleID }))")
-        }
+        let offlineStatuses = Dictionary((statusesByScenario[spec.id] ?? []).map { ($0.result.ruleID, $0.result.status) },
+                                         uniquingKeysWith: { first, _ in first })
+        let ruleMismatches = records.filter { offlineStatuses[$0.result.ruleID] != $0.result.status }
+            .map { "\($0.result.ruleID): online \($0.result.status) / offline \(offlineStatuses[$0.result.ruleID] ?? "missing")" }
+        check(ruleMismatches.isEmpty && offlineStatuses.count == records.count,
+              "online and offline agree rule by rule for \(spec.id) (\(records.count) rules; \(ruleMismatches))")
+        let notPassed = records.filter { $0.result.status != "passed" }.map { "\($0.result.ruleID):\($0.result.status)" }
+        check(expectedOnline == "passed" && notPassed.isEmpty,
+              "P0 model scenario passes full ADR-0031 rule set: \(spec.id) (\(notPassed))")
     }
 
-    // 两个 P0 原型模型缺陷必须被判定器和离线复核同时抓出来（Refs #561 / #562，缺陷修好后这里会提醒更新期望）
-    let failedRulesByScenario = Dictionary(grouping: report.recomputedAssertions.filter { $0.result.status == "failed" }, by: \.scenario)
-    let failedRules1 = Set((failedRulesByScenario["fault.oneWay.allLinksMemberToHost"] ?? []).map(\.result.ruleID))
-    check(failedRules1 == ["S-HOST-OFFLINE-BOOKKEEPING"],
-          "Refs #561: P0 host-heartbeat false inconsistentState is detected by exact expected rule (got \(failedRules1.sorted()))")
-    check((failedRulesByScenario["fault.oneWay.allLinksMemberToHost"] ?? []).allSatisfy { $0.result.status == "failed" }
-          && bundle.assertions.contains { $0.scenario == "fault.oneWay.allLinksMemberToHost" && $0.result.ruleID == "S-MEMBERS-FAIL-CLOSED" && $0.result.status == "passed" },
-          "Refs #561: affected member itself still fails closed properly; only host false-abort deviates")
+    // Refs #561 / #562：两个原缺陷场景全规则通过；修复前判红的三条规则逐条点名
+    for (scenario, formerlyFailed) in [("fault.oneWay.allLinksMemberToHost", ["S-HOST-OFFLINE-BOOKKEEPING"]),
+                                       ("fault.windowEvictedReplay", ["G-DEDUP-LATE-CONSISTENCY", "G-DEDUP-ONE-APPLIED-PER-KEY"])] {
+        let statuses = Dictionary((statusesByScenario[scenario] ?? []).map { ($0.result.ruleID, $0.result.status) },
+                                  uniquingKeysWith: { first, _ in first })
+        check(formerlyFailed.allSatisfy { statuses[$0] == "passed" },
+              "\(scenario): rules that used to catch the P0 model defect now pass — \(formerlyFailed.map { "\($0)=\(statuses[$0] ?? "missing")" })")
+        check(!(statusesByScenario[scenario] ?? []).contains { $0.result.status != "passed" },
+              "\(scenario): no failing or unverified rule remains (\((statusesByScenario[scenario] ?? []).filter { $0.result.status != "passed" }.map { $0.result.ruleID }))")
+    }
 
-    let failedRules2 = Set((failedRulesByScenario["fault.windowEvictedReplay"] ?? []).map(\.result.ruleID))
-    check(failedRules2 == Set(["G-DEDUP-LATE-CONSISTENCY", "G-DEDUP-ONE-APPLIED-PER-KEY"]),
-          "Refs #562: window-evicted command replay re-execution is caught by dedup rules (got \(failedRules2.sorted()))")
+    // Refs #561：房主不再被成员在途的落后心跳误停；真正离线的成员照旧标离线、清 Ready、移出当前局。
+    // seed 2204 是单子里的固定复现；seed 2208（延迟抖动）修复前房主同样被误停，只是没有规则看房主。
+    let seed2204Problems = indFalseHostStopProblems(bundle.canonicalEvents, scenario: "fault.oneWay.allLinksMemberToHost",
+                                                     healthyMembers: [3, 4, 5, 6], offlineMembers: [2])
+    check(seed2204Problems.isEmpty,
+          "Refs #561 seed 2204: host and members 3-6 keep running; member 2 is offline, disabled, not Ready, out of the match (\(seed2204Problems))")
+    let seed2208Problems = indFalseHostStopProblems(bundle.canonicalEvents, scenario: "fault.delayJitterLossReorder.moderateContinues",
+                                                     healthyMembers: [2, 3, 4, 5, 6], offlineMembers: [])
+    check(seed2208Problems.isEmpty,
+          "Refs #561 seed 2208: host keeps running through delay/jitter/loss too (\(seed2208Problems))")
 
-    // 通过数明确记录，绝不写成 72/72 通过
+    // Refs #562：窗口淘汰后重放的 Ready 命令只返回首次结果，不再次执行
+    let replayProblems = indEvictedReplayProblems(bundle.canonicalEvents, scenario: "fault.windowEvictedReplay")
+    check(replayProblems.isEmpty, "Refs #562 seed 2213: evicted ready command executes once, replays return the first result (\(replayProblems))")
+
+    // 旧连接迟到帧（seed 2216）：独立规则在这里只比对 revision / freshHeartbeatCount / acceptedCount，
+    // 这里直接看裁决——投给房主的旧 attachment 帧必须在副本裁决之前就被拒绝
+    let oldFrameProblems = indOldAttachmentFramesRejectedProblems(bundle.canonicalEvents,
+                                                                   scenario: "fault.lateOldConnection.attachmentAndInstance")
+    check(oldFrameProblems.isEmpty,
+          "seed 2216: every old-attachment frame reaching the host is rejected before replay handling (\(oldFrameProblems))")
+
+    // 通过数：原 72 个单独报告，目录若已加场景则完整矩阵也必须全过
+    let originalPassed = indOriginalP0MatrixIDs.filter { report.scenarioStatuses[$0] == "passed" }.count
+    check(originalPassed == 72, "all 72 original P0 model scenarios pass (got \(originalPassed)/72)")
     let passedScenarios = report.scenarioStatuses.values.filter { $0 == "passed" }.count
-    check(passedScenarios == specs.count - 2, "P0 model passes \(passedScenarios)/\(specs.count) scenarios (2 known P0 model gaps tracked in #561/#562)")
+    check(passedScenarios == specs.count && specs.count >= 72, "latest full matrix passes \(passedScenarios)/\(specs.count)")
 
     // 故障时间线与摘要内容包含必需字段（固定种子、SHA、清理情况）
     if let ftData = try? Data(contentsOf: URL(fileURLWithPath: targetVerifyDir + "/fault-timeline.json")),
@@ -527,7 +671,7 @@ func indP0ModelFullMatrixOfflineVerifiedTests() {
         print("  [evidence] P0 model matrix evidence written to \(persistedDir)")
     }
     let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1e9
-    print("  [indP0Matrix] \(passedScenarios)/\(specs.count) P0 model scenarios pass; #561/#562 model gaps caught; elapsed \(String(format: "%.2f", elapsed))s")
+    print("  [indP0Matrix] \(passedScenarios)/\(specs.count) P0 model scenarios pass (original 72: \(originalPassed)/72); verdict \(report.verdict.rawValue); elapsed \(String(format: "%.2f", elapsed))s")
 }
 
 // MARK: - 证据负例：错误行为、证据缺失、篡改、未验证、部分运行均不能算通过
@@ -985,12 +1129,44 @@ func indEvidenceVerifierNegativeControlsTests() {
     }
 }
 
-// MARK: - 行为负例：往 SUT 注入 16 种典型错误行为，证明判定器与离线复核都能抓到（不是看应用没崩）
+// MARK: - 行为负例：往 SUT 注入 18 种典型错误行为（含 #561 / #562 的原错误行为），证明判定器与离线复核都能抓到（不是看应用没崩）
 
 private struct IndMutationCase {
     let mutation: P0BehaviorMutation
     let scenarioID: String
     let mustFailRules: [String]
+    /// 独立规则看不到的偏差由测试侧断言补位：对修复后的模型必须返回空，对变异运行必须抓到问题
+    var extraDetection: ((_ events: [IndTraceEvent], _ scenario: String) -> [String])? = nil
+}
+
+/// 测试侧断言：投给房主的旧 attachment 帧必须在副本裁决之前就被拒绝。
+/// P0 模型修好 #562 之后，`trustAnyAttachment` 变异不再让旧 Ready 被执行（滑动窗口把远远落后的编号判迟到），
+/// 独立规则 S-STATE-FIELDS-EQUAL 只看 revision / freshHeartbeatCount / acceptedCount，因此看不到它（判定器补直接判据：#584）；
+/// 这里直接看裁决：带着非当前 attachment 的帧只要不是 rejected，就是被放行了。返回发现的问题，空数组表示通过。
+private func indOldAttachmentFramesRejectedProblems(_ events: [IndTraceEvent], scenario: String,
+                                                     member: UInt32 = 2) -> [String] {
+    let slice = events.filter { $0.scenario == scenario }
+    guard let start = slice.first(where: { $0.type == "checkpoint" && $0.text("checkpoint") == "beforeOldFrames" })?.seq else {
+        return ["\(scenario): missing beforeOldFrames checkpoint"]
+    }
+    let currentAttachment = slice.last(where: {
+        $0.type == "nodeState" && $0.seq < start && $0.uint("node") == UInt64(member)
+    })?.uint("attachmentID")
+    guard let currentAttachment else { return ["\(scenario): member \(member) has no snapshot before beforeOldFrames"] }
+    var problems: [String] = []
+    var rejected = 0
+    for e in slice where e.seq > start && e.type == "msgDecision" && e.uint("node") == 1 && e.uint("from") == UInt64(member) {
+        guard let attachment = e.uint("attachmentID"), attachment != currentAttachment else { continue }
+        if e.text("decision") == "rejected" {
+            rejected += 1
+        } else {
+            problems.append("\(scenario): frame with old attachment \(attachment) (\(e.text("msgKind") ?? ""), messageID \(e.uint("messageID") ?? 0)) reached adjudication as '\(e.text("decision") ?? "")' at seq \(e.seq)")
+        }
+    }
+    if rejected == 0 && problems.isEmpty {
+        problems.append("\(scenario): no old-attachment frame reached the host after beforeOldFrames (non-vacuity failed)")
+    }
+    return problems
 }
 
 func indBehavioralFaultDetectionTests() {
@@ -1015,8 +1191,12 @@ func indBehavioralFaultDetectionTests() {
                         mustFailRules: ["G-ROUTE-CRITICAL-AND-PRIORITY", "S-LINK-COMBO-AND-ROUTE"]),
         IndMutationCase(mutation: .ignoreSameKeyConflict, scenarioID: "fault.sameKeyDifferentPayload.member",
                         mustFailRules: ["S-CONFLICT-FAIL-CLOSED"]),
+        // 独立规则对「放行旧 attachment 帧」只有间接判据（旧 Ready 被执行 → acceptedCount 变化），
+        // P0 模型修好 #562 后那条消息被滑动窗口判迟到、不再执行，改由测试侧断言直接看「旧帧必须被拒绝」；
+        // 判定器补直接判据的事记在 #584
         IndMutationCase(mutation: .trustAnyAttachment, scenarioID: "fault.lateOldConnection.attachmentAndInstance",
-                        mustFailRules: ["S-STATE-FIELDS-EQUAL"]),
+                        mustFailRules: [],
+                        extraDetection: { indOldAttachmentFramesRejectedProblems($0, scenario: $1) }),
         IndMutationCase(mutation: .ignoreUnassignedOrigin, scenarioID: "estop.origin.unassignedMember",
                         mustFailRules: ["S-ESTOP-LATCHED-SUBSET"]),
         IndMutationCase(mutation: .readyWhileLatched, scenarioID: "estop.origin.normalReadyMember",
@@ -1027,6 +1207,11 @@ func indBehavioralFaultDetectionTests() {
                         mustFailRules: ["G-ROBOT-REPORT-LOCAL-ONLY"]),
         IndMutationCase(mutation: .filterEstopByOrdinaryWindow, scenarioID: "estop.lowMessageIDKeyCollisionWithOrdinary",
                         mustFailRules: ["S-ESTOP-LATCHED-SUBSET"]),
+        // #561 / #562 的原错误行为重新引入后，当初抓到它们的规则必须仍然判红
+        IndMutationCase(mutation: .hostJudgesMemberHeartbeatRevision, scenarioID: "fault.oneWay.allLinksMemberToHost",
+                        mustFailRules: ["S-HOST-OFFLINE-BOOKKEEPING"]),
+        IndMutationCase(mutation: .evictedReplayExecutesAgain, scenarioID: "fault.windowEvictedReplay",
+                        mustFailRules: ["G-DEDUP-LATE-CONSISTENCY", "G-DEDUP-ONE-APPLIED-PER-KEY"]),
     ]
 
     let allSpecs = IndMatrixCatalog.fullSpecs()
@@ -1054,8 +1239,40 @@ func indBehavioralFaultDetectionTests() {
             return adapter
         }
         let failedRulesOnline = Set(mutated.assertions.filter { $0.result.status == "failed" }.map(\.result.ruleID))
-        check(Set(mc.mustFailRules).isSubset(of: failedRulesOnline),
-              "mutation '\(mc.mutation.rawValue)' detected by online judge via \(mc.mustFailRules) (online failed: \(failedRulesOnline.sorted().prefix(8)))")
+        let failedDetailsOnline = mutated.assertions.filter { $0.result.status != "passed" }
+            .map { "\($0.result.ruleID)/\($0.result.status): \($0.result.detail.prefix(160))" }
+        // 可选留证：每个变异运行的证据包写到调用方指定目录，供独立验收离线复核负向结果
+        if let exportRoot = ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_MULTILINK_EVIDENCE_DIR"], !exportRoot.isEmpty {
+            let mutantDir = (exportRoot as NSString).appendingPathComponent("mutants/\(mc.mutation.rawValue)")
+            do {
+                try IndEvidenceWriter.writeBundle(dir: mutantDir, manifest: mutated.manifest, eventsData: mutated.eventsData,
+                                                  assertionsData: mutated.assertionsData, faultTimeline: mutated.faultTimeline,
+                                                  summary: mutated.summary, cleanup: mutated.cleanup)
+                // 归档位置再复核一次，报告留在旁边；靠独立规则抓的变异，离线重算同样必须判 fail
+                let reportDir = (exportRoot as NSString).appendingPathComponent("offline-reports/\(mc.mutation.rawValue)")
+                indRemoveDir(reportDir)
+                let archived = IndEvidenceVerifier.verify(directory: mutantDir, writeReportTo: reportDir)
+                if !mc.mustFailRules.isEmpty {
+                    let archivedFailed = Set(archived.recomputedAssertions.filter { $0.result.status == "failed" }.map(\.result.ruleID))
+                    check(archived.verdict == .fail && Set(mc.mustFailRules).isSubset(of: archivedFailed),
+                          "archived mutant evidence for '\(mc.mutation.rawValue)' re-verifies .fail offline via \(mc.mustFailRules) (got \(archived.verdict.rawValue), \(archivedFailed.sorted().prefix(6)))")
+                }
+            } catch {
+                check(false, "export mutant evidence for '\(mc.mutation.rawValue)' failed (must be new or empty): \(error)")
+            }
+        }
+        if !mc.mustFailRules.isEmpty {
+            check(Set(mc.mustFailRules).isSubset(of: failedRulesOnline),
+                  "mutation '\(mc.mutation.rawValue)' detected by online judge via \(mc.mustFailRules) (online failed: \(failedRulesOnline.sorted().prefix(8)); \(failedDetailsOnline.prefix(4)))")
+        }
+        if let extraDetection = mc.extraDetection {
+            let baselineProblems = extraDetection(baseline.canonicalEvents, spec.id)
+            check(baselineProblems.isEmpty,
+                  "fixed P0 model satisfies the test-side property standing in for a judge rule on '\(mc.mutation.rawValue)' (\(baselineProblems))")
+            let mutatedProblems = extraDetection(mutated.canonicalEvents, spec.id)
+            check(!mutatedProblems.isEmpty,
+                  "mutation '\(mc.mutation.rawValue)' is caught by the test-side property (independent rules see failed: \(failedRulesOnline.sorted()); \(mutatedProblems.prefix(3)))")
+        }
 
         let dir = indMakeTempDir("mutant-evidence")
         indRemoveDir(dir)
@@ -1065,11 +1282,14 @@ func indBehavioralFaultDetectionTests() {
                                               assertionsData: mutated.assertionsData, faultTimeline: mutated.faultTimeline,
                                               summary: mutated.summary, cleanup: mutated.cleanup)
             let report = IndEvidenceVerifier.verify(directory: dir)
-            check(report.verdict == .fail && report.exitCode == 1,
-                  "offline verifier rejects mutated behavior '\(mc.mutation.rawValue)' (got \(report.verdict.rawValue))")
-            let failedRulesOffline = Set(report.recomputedAssertions.filter { $0.result.status == "failed" }.map(\.result.ruleID))
-            check(Set(mc.mustFailRules).isSubset(of: failedRulesOffline),
-                  "offline recomputation independently catches '\(mc.mutation.rawValue)' via \(mc.mustFailRules) (offline failed: \(failedRulesOffline.sorted().prefix(8)))")
+            if !mc.mustFailRules.isEmpty {
+                check(report.verdict == .fail && report.exitCode == 1,
+                      "offline verifier rejects mutated behavior '\(mc.mutation.rawValue)' (got \(report.verdict.rawValue))")
+                let failedRulesOffline = Set(report.recomputedAssertions.filter { $0.result.status == "failed" }.map(\.result.ruleID))
+                check(Set(mc.mustFailRules).isSubset(of: failedRulesOffline),
+                      "offline recomputation independently catches '\(mc.mutation.rawValue)' via \(mc.mustFailRules) (offline failed: \(failedRulesOffline.sorted().prefix(8)))")
+            }
+            // 只靠测试侧断言的变异（mustFailRules 为空）离线复核器看不到：它只重算独立规则
             check(!report.allowsClaimingPass(targetKind: "p0-simulation-model") && !report.allowsClaimingPass(targetKind: "production"),
                   "mutated behavior evidence never allows pass claims")
         } catch {
@@ -1077,6 +1297,33 @@ func indBehavioralFaultDetectionTests() {
         }
         indRemoveDir(dir)
         check(!FileManager.default.fileExists(atPath: dir), "mutant evidence temp dir cleaned")
+    }
+
+    // 负向回归（#561 的第二处静默命中）：fault.delayJitterLossReorder.moderateContinues 的规则只核对成员 2 续赛，
+    // 修复前房主在同一场景也被误停，却没有任何独立规则报红。这里用测试侧的房主终态断言证明：
+    // 修好的模型房主不停；旧行为一旦重新引入，这条断言就抓得住。
+    if let spec = allSpecs.first(where: { $0.id == "fault.delayJitterLossReorder.moderateContinues" }) {
+        func runImpairment(_ mutation: P0BehaviorMutation) -> IndEvidenceBundleData {
+            IndMatrixRunner.buildBundle(
+                specs: [spec], catalogID: IndScenarioCatalog.fullMatrixCatalogID, target: indP0Target(), partial: true
+            ) { context in
+                let adapter = P0MultilinkNodeAdapter(context: context)
+                adapter.mutation = mutation
+                return adapter
+            }
+        }
+        let healthy: [UInt32] = [2, 3, 4, 5, 6]
+        let fixedProblems = indFalseHostStopProblems(runImpairment(.none).canonicalEvents,
+                                                     scenario: spec.id, healthyMembers: healthy, offlineMembers: [])
+        check(fixedProblems.isEmpty,
+              "fixed P0 model: host and every member keep running through delay/jitter/loss on seed \(spec.seed) (\(fixedProblems))")
+        let regressed = runImpairment(.hostJudgesMemberHeartbeatRevision)
+        let regressedProblems = indFalseHostStopProblems(regressed.canonicalEvents,
+                                                         scenario: spec.id, healthyMembers: healthy, offlineMembers: [])
+        check(regressedProblems.contains { $0.contains("healthy node falsely stopped — node 1") },
+              "re-introduced #561 behavior is caught by the host end-state assertion on seed \(spec.seed) (\(regressedProblems))")
+    } else {
+        check(false, "impairment scenario exists for the #561 host end-state negative control")
     }
 }
 
