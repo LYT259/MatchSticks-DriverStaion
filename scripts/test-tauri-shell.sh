@@ -28,6 +28,7 @@
 #   DEVELOPER_DIR                  macOS 上完整 Xcode 的路径（未设时默认 /Applications/Xcode.app）
 #   MATCHSTICKS_DS_TEST_PORT_WAIT  冒烟占用 UDP 1150/1110、TCP 1740（DSClient 协议固定端口）；共享锁或
 #                                  端口被其他实例占用时最多等待的秒数（默认 0 = 冲突即失败）。不得强杀他人进程。
+#                                  cargo test、node 测试、tauri 调试包与模拟器构建都在拿锁前完成；拿锁后复查端口再冒烟。
 #   MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN / _MUTE_AUDIO  由调用方（validate-all.sh）统一设置；
 #                                  未设时按 AGENTS.md 默认：内建屏 + 静音。
 # 依赖：Rust（cargo）、Node.js（>= 20）、app/node_modules（cd app && npm ci）。
@@ -110,6 +111,39 @@ if [ "$(uname -s)" != "Darwin" ]; then
     matchsticks_exit_guard_exit 0
 fi
 
+tauri_now_ms() {
+    local ms=""
+    ms="$(python3 -c 'import time; print(int(time.time() * 1000))' 2>/dev/null || true)"
+    case "$ms" in ''|*[!0-9]*) ms="$(( $(date +%s 2>/dev/null || echo 0) * 1000 ))" ;; esac
+    TAURI_NOW_MS="$ms"
+}
+tauri_emit_metric() { # $1=phase $2=duration_ms
+    local phase="$1" dur="$2"
+    case "$dur" in ''|*[!0-9]*) dur=0 ;; esac
+    printf 'MDS_METRICS {"schema":1,"event":"script_phase","script":"test-tauri-shell.sh","phase":"%s","duration_ms":%s,"pid":%s}\n' \
+        "$phase" "$dur" "$$" >&2 || true
+    if [ -n "${MATCHSTICKS_DS_METRICS_FILE:-}" ]; then
+        ( printf '{"schema":1,"event":"script_phase","script":"test-tauri-shell.sh","phase":"%s","duration_ms":%s,"pid":%s}\n' \
+            "$phase" "$dur" "$$" >> "$MATCHSTICKS_DS_METRICS_FILE" ) 2>/dev/null || true
+    fi
+    return 0
+}
+
+# 冒烟用的 Tauri 调试包与模拟器构建都不碰共享端口，在拿锁前完成（本工作树内产物，跨工作树不共享）。
+tauri_now_ms
+TAURI_PRELOCK_START_MS="$TAURI_NOW_MS"
+step "③ 构建 Tauri 调试包与模拟器（锁前准备，不打包）"
+build_out="$(cd app && npx tauri build --debug --no-bundle 2>&1)" || { printf '%s\n' "$build_out"; die "tauri build 失败"; }
+printf '%s\n' "$build_out" | tail -3
+bin="$(printf '%s\n' "$build_out" | sed -n 's/^.*Built application at: //p' | tail -1)"
+[ -n "$bin" ] && [ -x "$bin" ] || die "找不到 Tauri 构建产物（tauri build 没有输出 Built application at）"
+
+swift build --product MatchSticksDriverStaionSim
+SIM_BIN="$(swift build --show-bin-path | tail -1)/MatchSticksDriverStaionSim"
+[ -x "$SIM_BIN" ] || die "找不到模拟器可执行文件：$SIM_BIN"
+tauri_now_ms
+tauri_emit_metric "pre_lock_tauri_and_sim_build" "$((TAURI_NOW_MS - TAURI_PRELOCK_START_MS))" || true
+
 matchsticks_test_port_lock_acquire "test-tauri-shell.sh"
 busy="$(ports_busy)"
 if [ -n "$busy" ]; then
@@ -139,12 +173,6 @@ if [ -n "$busy" ]; then
 fi
 [ -d app/node_modules ] || die "缺 app/node_modules（先：cd app && npm ci）"
 
-step "③ 构建 Tauri 调试包（不打包；打生产 CSP 与打包后的页面）"
-build_out="$(cd app && npx tauri build --debug --no-bundle 2>&1)" || { printf '%s\n' "$build_out"; die "tauri build 失败"; }
-printf '%s\n' "$build_out" | tail -3
-bin="$(printf '%s\n' "$build_out" | sed -n 's/^.*Built application at: //p' | tail -1)"
-[ -n "$bin" ] && [ -x "$bin" ] || die "找不到 Tauri 构建产物（tauri build 没有输出 Built application at）"
-
 # AGENTS.md「工作流」：可见窗口落内建屏、全部测试静音。调用方（validate-all.sh）已设则沿用。
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN="${MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN:-builtin}"
 export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
@@ -172,9 +200,6 @@ step "④ 冒烟 core：不连机器人"
 run_smoke_en core "$PWD/.build/test-tauri-shell-smoke-core.log"
 
 step "⑤ 冒烟 robot：本脚本自己起一份 MatchSticksDriverStaionSim"
-swift build --product MatchSticksDriverStaionSim
-SIM_BIN="$(swift build --show-bin-path | tail -1)/MatchSticksDriverStaionSim"
-[ -x "$SIM_BIN" ] || die "找不到模拟器可执行文件：$SIM_BIN"
 "$SIM_BIN" --quiet --camera-port 0 --stdout-interval 0 >/dev/null 2>&1 &
 SIM_PID=$!
 i=0

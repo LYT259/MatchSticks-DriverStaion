@@ -436,6 +436,7 @@ EOF
     make_core_runner_mock "$dir/bin/swift"
     cat > "$dir/mock-bin/DSCoreTests" <<'EOF'
 #!/bin/bash
+if [ "${1:-}" = --filter ]; then echo scripts/test-core.sh >&2; exit 64; fi
 exec "$(dirname "$0")/../bin/swift" run DSCoreTests
 EOF
     chmod +x "$dir/mock-bin/DSCoreTests"
