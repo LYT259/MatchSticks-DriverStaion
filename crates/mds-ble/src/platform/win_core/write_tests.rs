@@ -113,7 +113,7 @@ fn a_write_over_the_budget_drops_only_that_member_and_releases_only_its_handles(
     // 超预算的是 A：只有它被显式断链，原因写明是超时；适配层被叫去释放的也只有 A 这一代句柄。
     let reason = rig.disconnect_reason(slow);
     assert!(reason.contains("timed out"), "reason: {reason}");
-    assert_eq!(rig.fake.released(), vec![(slow, slow_gen)]);
+    rig.expect_released(&[(slow, slow_gen)], "only the stalled member's handles come back");
     assert_eq!(rig.write(slow, &[2]), BleWriteResult::Unavailable);
     rig.quiet("the dropped member produces nothing further");
 
@@ -123,7 +123,7 @@ fn a_write_over_the_budget_drops_only_that_member_and_releases_only_its_handles(
         rig.ready(*peer);
     }
     assert!(!rig.drain().iter().any(|ev| MEMBERS[1..].iter().any(|p| disconnected(ev, *p))));
-    assert_eq!(rig.fake.released(), vec![(slow, slow_gen)]);
+    rig.expect_released(&[(slow, slow_gen)], "the healthy members' handles stay with the adapter");
     rig.settled();
 }
 
@@ -209,11 +209,7 @@ fn link_closed_during_in_flight_write_makes_its_completion_stale() {
     rig.fake.release(link.id, SendOutcome::Delivered);
     rig.quiet("a closed link gets no late ReadyToWrite");
     assert_eq!(rig.write(peer, &[2]), BleWriteResult::Unavailable);
-    assert_eq!(
-        rig.fake.released(),
-        vec![(peer, gen)],
-        "closing hands the handles back exactly once"
-    );
+    rig.expect_released(&[(peer, gen)], "closing hands the handles back exactly once");
     rig.all_released();
 }
 
@@ -239,7 +235,7 @@ fn reopened_link_is_a_new_generation_and_old_callbacks_cannot_touch_it() {
     rig.quiet("old generation's late completion");
     // 旧连接的「断开」通知迟到：不能摘掉新连接。
     assert!(!rig.core.tear_link(peer, Some(old_gen), "late disconnect from the old link"));
-    assert_eq!(rig.fake.released(), vec![(peer, old_gen)]);
+    rig.expect_released(&[(peer, old_gen)], "a stale disconnect releases nothing");
     assert_eq!(rig.write(peer, &[2]), BleWriteResult::Accepted);
     rig.ready(peer);
     assert_eq!(rig.fake.started_for(new.id), vec![vec![2]]);
@@ -268,11 +264,11 @@ fn write_failure_closes_the_link_once_and_tells_the_adapter_once() {
         assert_eq!(rig.write(peer, &[1]), BleWriteResult::Accepted);
         let reason = rig.disconnect_reason(peer);
         assert!(reason.contains(needle), "{failure:?} → {reason}");
-        assert_eq!(rig.fake.released(), vec![(peer, gen)], "handles come back exactly once");
+        rig.expect_released(&[(peer, gen)], "handles come back exactly once");
         assert_eq!(rig.write(peer, &[2]), BleWriteResult::Unavailable);
         assert_eq!(rig.fake.started_for(link.id).len(), 1, "a rejected fragment is never retried");
         rig.quiet("nothing after the link is gone");
-        assert_eq!(rig.fake.released(), vec![(peer, gen)]);
+        rig.expect_released(&[(peer, gen)], "nothing more comes back after the link is gone");
         // 已经摘掉的链路再收到「断开」通知：幂等，什么都不发生。
         assert!(!rig.core.tear_link(peer, Some(gen), "duplicate disconnect"));
         rig.quiet("a duplicate disconnect is ignored");
@@ -299,7 +295,7 @@ fn radio_off_closes_central_links_and_they_need_a_fresh_open_afterwards() {
         BlePlatformEvent::AdapterStateChanged(BleAdapterState::PoweredOff)
     );
     assert_eq!(rig.disconnect_reason(peer), "Bluetooth adapter is PoweredOff; link dropped");
-    assert_eq!(rig.fake.released(), vec![(peer, old_gen)], "radio off releases the link handles");
+    rig.expect_released(&[(peer, old_gen)], "radio off releases the link handles");
     rig.fake.release(link.id, SendOutcome::Delivered);
     rig.quiet("completion straddling a radio-off transition");
     assert_eq!(rig.write(peer, &[2]), BleWriteResult::Unavailable);
@@ -343,11 +339,11 @@ fn shutdown_releases_link_handles_and_ignores_late_completions() {
     assert_eq!(rig.write(peer, &[1]), BleWriteResult::Accepted);
     rig.wait_active(link.id, 1);
     rig.core.shutdown();
-    assert_eq!(rig.fake.released(), vec![(peer, gen)], "shutdown hands every handle back");
+    rig.expect_released(&[(peer, gen)], "shutdown hands every handle back");
     rig.fake.release(link.id, SendOutcome::Failed(SendFailure::Disconnected));
     rig.quiet("nothing after shutdown");
     assert_eq!(rig.write(peer, &[2]), BleWriteResult::Unavailable);
-    assert_eq!(rig.fake.released(), vec![(peer, gen)], "no second release for a late completion");
+    rig.expect_released(&[(peer, gen)], "no second release for a late completion");
     assert!(rig.drain().is_empty(), "shutdown emits nothing");
     rig.all_released();
 }

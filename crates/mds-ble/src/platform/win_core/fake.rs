@@ -809,6 +809,18 @@ impl Rig {
         assert!(self.fake.faults().is_empty(), "{:?}", self.fake.faults());
     }
 
+    /// 等归还账本恰好变成 `expected`。`PeerDisconnected` 是在状态锁里发出的，句柄要等调用方
+    /// 放锁之后才交给传输层归还；写失败那条路径的归还在发送线程池的线程上，测试线程收到
+    /// 断链事件时账本可能还没记上（Windows runner 上就是这样红的）。所以读账本一律先等。
+    pub(crate) fn expect_released(&self, expected: &[(u64, u64)], what: &str) {
+        assert!(
+            wait_until(WAIT, || self.fake.released() == expected),
+            "{what}: released {:?}, expected {:?}",
+            self.fake.released(),
+            expected
+        );
+    }
+
     /// 链路全都摘掉之后：适配层手里一份句柄都不剩。
     pub(crate) fn all_released(&self) {
         self.settled();

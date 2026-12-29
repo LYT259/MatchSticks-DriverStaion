@@ -156,7 +156,7 @@ fn a_failed_open_reports_exactly_one_disconnect_leaves_no_handles_and_the_peer_r
     assert!(reason.contains("CCCD subscribe") && reason.contains("Unreachable"), "{reason}");
     assert_eq!(rig.fake.opens_for(peer_b).len(), 2);
     let gen_b = rig.fake.opens_for(peer_b)[0].0;
-    assert_eq!(rig.fake.released(), vec![(peer_b, gen_b)], "partial handles go back on failure");
+    rig.expect_released(&[(peer_b, gen_b)], "partial handles go back on failure");
     rig.quiet("no second event for peer B");
 
     // 同一个对端重开是新的一次：地址簿条目还在，不需要重新扫描。
@@ -182,7 +182,7 @@ fn an_open_past_the_deadline_fails_loudly_and_a_late_platform_result_changes_not
     // 到期：按超时断链，上层不会一直占着一个「在建」名额。
     let reason = rig.disconnect_reason(peer);
     assert!(reason.contains("timed out"), "{reason}");
-    assert_eq!(rig.fake.released(), vec![(peer, gen)], "the timed-out subscribe released its handles");
+    rig.expect_released(&[(peer, gen)], "the timed-out subscribe released its handles");
     rig.quiet("nothing follows a timed-out open");
 
     // 平台步骤在到期之后才完成（替身这时才放行）：什么都不能发生。
@@ -213,7 +213,7 @@ fn close_link_during_the_subscribe_step_cancels_the_open_and_the_late_success_on
     // 平台步骤这时才成功：核心不认这条链路，只把句柄要回去；绝没有迟到的 PeerConnected。
     rig.fake.release_open(peer, OpenPlan::Succeed);
     rig.quiet("a cancelled open never connects");
-    assert_eq!(rig.fake.released(), vec![(peer, gen)]);
+    rig.expect_released(&[(peer, gen)], "a cancelled open's late success only returns its handles");
     assert!(rig.fake.live_handles().is_empty());
     assert_eq!(rig.write(peer, &[1]), BleWriteResult::Unavailable);
 
@@ -225,7 +225,7 @@ fn close_link_during_the_subscribe_step_cancels_the_open_and_the_late_success_on
     // 重新 open_link 是新一代，正常连上。
     let link = rig.open(peer);
     assert!(rig.core.open_gen(peer).unwrap() > gen);
-    assert_eq!(rig.fake.released(), vec![(peer, gen)], "the new link keeps its handles");
+    rig.expect_released(&[(peer, gen)], "the new link keeps its handles");
     assert_eq!(rig.write(peer, &[1]), BleWriteResult::Accepted);
     rig.ready(peer);
     assert_eq!(rig.fake.started_for(link.id), vec![vec![1]]);
@@ -302,7 +302,7 @@ fn a_remote_disconnect_with_a_stale_generation_cannot_touch_the_link() {
     // 现役的断开通知：只摘 A，句柄恰好还一次；B 不受影响。
     assert!(rig.core.tear_link(a, Some(gen_a), "WinRT ConnectionStatusChanged(Disconnected)"));
     assert_eq!(rig.disconnect_reason(a), "WinRT ConnectionStatusChanged(Disconnected)");
-    assert_eq!(rig.fake.released(), vec![(a, gen_a)]);
+    rig.expect_released(&[(a, gen_a)], "only A's handles come back, exactly once");
     assert_eq!(rig.write(a, &[2]), BleWriteResult::Unavailable);
     assert!(!rig.core.tear_link(a, Some(gen_a), "duplicate disconnect"));
     rig.quiet("duplicate disconnect is silent");
@@ -437,7 +437,7 @@ fn radio_off_cancels_pending_opens_and_releases_open_handles_then_everything_reo
             other => panic!("unexpected {other:?}"),
         }
     }
-    assert_eq!(rig.fake.released(), vec![(b, gen_b)]);
+    rig.expect_released(&[(b, gen_b)], "only the open link's handles come back");
     // A 的平台步骤这时才结束：不算数，也不发事件。
     rig.fake.release_open(a, OpenPlan::Succeed);
     rig.quiet("a cancelled open stays cancelled");
@@ -468,15 +468,14 @@ fn shutdown_releases_every_handle_and_silences_pending_opens() {
 
     rig.core.shutdown();
     // 已打开的 B 同步交还句柄；停机不发任何事件。
-    assert_eq!(rig.fake.released(), vec![(b, gen_b)]);
+    rig.expect_released(&[(b, gen_b)], "the open link's handles come back at shutdown");
     assert!(rig.drain().is_empty(), "shutdown emits nothing");
 
     // 在建的 A 之后才完成：核心不认，句柄交回去，仍然没有事件。
     rig.fake.release_open(a, OpenPlan::Succeed);
     rig.quiet("nothing after shutdown");
-    let mut released = rig.fake.released();
-    released.sort_unstable();
-    assert_eq!(released, vec![(a, gen_a), (b, gen_b)], "every handle is back exactly once");
+    // 归还顺序是确定的：B 在停机时同步归还，A 的迟到成功之后才在线程池线程上归还。
+    rig.expect_released(&[(b, gen_b), (a, gen_a)], "every handle is back exactly once");
     assert!(!rig.core.open_link(a), "no opens after shutdown");
     assert!(rig.drain().is_empty());
     rig.all_released();
