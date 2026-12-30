@@ -9,6 +9,7 @@ import io
 import json
 import os
 import random
+import re
 import shutil
 import tempfile
 from fractions import Fraction
@@ -372,6 +373,368 @@ def _cases():
     add("30-stale-report", "证据变了、报告没重算：verify 指出报告不是由当前证据算出来的", stale_report, "PASS", 0, (),
         extra=lambda r: _expect(r["codes"] == (0, 1, 0), "verify 退出码 报告新鲜 0 → 证据变了 1 → 重新分析 0，实得 %s" % (r["codes"],))
         + _expect("report.consistent" in r["stale"], "verify 点名是报告过期"))
+    cases += _marker_cases()
+    cases += _plan_cases()
+    return cases
+
+
+# ---- ⑯ 场景标记结构（#612）：逐设备、逐场景、逐实例核对原始标记 ----
+_BASE_BUNDLES = {}
+
+
+def _base_bundle(work, ids, repeats=None):
+    """同一组场景只合成一次，各条用例拷一份再改（合成是确定的，拷贝等价于重新生成）。"""
+    key = (tuple(ids), tuple(sorted((repeats or {}).items())))
+    if key not in _BASE_BUNDLES:
+        _BASE_BUNDLES[key] = synthesize(os.path.join(work, "base-%d" % len(_BASE_BUNDLES)), "st-base%d" % len(_BASE_BUNDLES),
+                                        list(ids), seed=37, repeats=repeats)[0]
+    return _BASE_BUNDLES[key]
+
+
+def _copy_base(work, name, ids, repeats=None):
+    target = os.path.join(work, name)
+    shutil.copytree(_base_bundle(work, ids, repeats), target)
+    return target
+
+
+def _mark(ev, sid, state, instance=1):
+    return next(e for e in ev if e["type"] == "scenario" and e["id"] == sid and e["state"] == state and e["instance"] == instance)
+
+
+def _at(ev, event):
+    return next(i for i, x in enumerate(ev) if x is event)
+
+
+def _insert(ev, index, event):
+    return ev[:index] + [event] + ev[index:]
+
+
+def _without(ev, *events):
+    return [x for x in ev if all(x is not e for e in events)]
+
+
+def _inner_index(ev, b, e):
+    i, j = _at(ev, b), _at(ev, e)
+    return (i + j) // 2
+
+
+def _last_t(ev):
+    return ev[-1]["t"]
+
+
+# 变换：只动一台（或几台）的场景标记，事件本身不动。时间戳保持单调不减。
+def _x_trailing_begin(ev):
+    b, e = _mark(ev, "A04", "begin"), _mark(ev, "A04", "end")
+    return ev + [dict(b, t=e["t"] + 1)]
+
+
+def _x_duplicate_pair(ev):
+    b, e = _mark(ev, "A04", "begin"), _mark(ev, "A04", "end")
+    return ev + [dict(b, t=e["t"] + 1), dict(e, t=e["t"] + 2)]
+
+
+def _x_leading_begin(ev):
+    b = _mark(ev, "A04", "begin")
+    return _insert(ev, _at(ev, b), dict(b))
+
+
+def _x_inner_begin(ev):
+    b, e = _mark(ev, "A04", "begin"), _mark(ev, "A04", "end")
+    k = _inner_index(ev, b, e)
+    return _insert(ev, k, dict(b, t=ev[k]["t"]))
+
+
+def _x_trailing_end(ev):
+    e = _mark(ev, "A04", "end")
+    return ev + [dict(e, t=e["t"] + 1)]
+
+
+def _x_inner_end(ev):
+    b, e = _mark(ev, "A04", "begin"), _mark(ev, "A04", "end")
+    k = _inner_index(ev, b, e)
+    return _insert(ev, k, dict(e, t=ev[k]["t"]))
+
+
+def _x_orphan_end_before(ev):
+    b, e = _mark(ev, "A04", "begin"), _mark(ev, "A04", "end")
+    return _insert(ev, _at(ev, b), dict(e, t=b["t"]))
+
+
+def _x_orphan_end_new_instance(ev):
+    e = _mark(ev, "A04", "end")
+    return ev + [dict(e, instance=2, t=e["t"] + 1)]
+
+
+def _x_missing_end(ev):
+    return _without(ev, _mark(ev, "A04", "end"))
+
+
+def _x_missing_begin(ev):
+    return _without(ev, _mark(ev, "A04", "begin"))
+
+
+def _x_no_marks(ev):
+    return [x for x in ev if x["type"] != "scenario"]
+
+
+def _x_early_end(ev):
+    b, e = _mark(ev, "A04", "begin"), _mark(ev, "A04", "end")
+    target = b["t"] + (e["t"] - b["t"]) // 10
+    k = next(i for i, x in enumerate(ev) if x["t"] >= target)
+    out = _without(ev, e)
+    return _insert(out, k, dict(e, t=out[k]["t"]))
+
+
+def _x_unplanned_one_device(ev):
+    t = _last_t(ev)
+    return ev + [{"type": "scenario", "id": "B09", "instance": 1, "state": "begin", "t": t + 1},
+                 {"type": "scenario", "id": "B09", "instance": 1, "state": "end", "t": t + 2}]
+
+
+def _x_nested(ev):
+    """A01 的标记挪进 A04 的标记之间：A04 里套着 A01。"""
+    a1b, a1e, a4b, a4e = _mark(ev, "A01", "begin"), _mark(ev, "A01", "end"), _mark(ev, "A04", "begin"), _mark(ev, "A04", "end")
+    out = _without(ev, a1b, a1e)
+    out = _insert(out, _at(out, a4b) + 1, dict(a1b, t=a4b["t"]))
+    return _insert(out, _at(out, a4e), dict(a1e, t=a4e["t"]))
+
+
+def _x_interleaved(ev):
+    """A04 在 A01 结束之前就开始：两个场景交错。"""
+    a1b, a4b = _mark(ev, "A01", "begin"), _mark(ev, "A04", "begin")
+    out = _without(ev, a4b)
+    return _insert(out, _at(out, a1b) + 1, dict(a4b, t=a1b["t"]))
+
+
+def _x_order_swapped(ev):
+    """只换标记的归属：D2 上 A04 先、A01 后，其余设备相反。每台自己的标记流都成对，但六台顺序不一致。"""
+    positions = [_mark(ev, "A01", "begin"), _mark(ev, "A01", "end"), _mark(ev, "A04", "begin"), _mark(ev, "A04", "end")]
+    out = list(ev)
+    for pos, new in zip(positions, [positions[2], positions[3], positions[0], positions[1]]):
+        out[_at(out, pos)] = dict(new, t=pos["t"])
+    return out
+
+
+def _x_overlap_instances(ev):
+    """第二个实例的开始压在第一个实例结束之前：同一场景两个实例重叠。"""
+    b2, e1 = _mark(ev, "A04", "begin", 2), _mark(ev, "A04", "end", 1)
+    out = _without(ev, b2)
+    return _insert(out, _at(out, e1), dict(b2, t=e1["t"]))
+
+
+def _cli_consistent(bundle, report):
+    """命令行退出码与 report.txt 的判定行都要与 report.json 一致（退出码、JSON、文字报告、最终判定四者一致）。"""
+    import contextlib
+    from .cli import main as cli_main
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        code = cli_main(["analyze", bundle, "--quiet", "--deterministic"])
+    with open(_path(bundle, "report.txt"), encoding="utf-8") as handle:
+        found = re.search(r"总体判定：(\S+)（退出码 (\d+)）", handle.read())
+    text = (found.group(1), int(found.group(2))) if found else (None, None)
+    want = (report["verdict"], report["exitCode"])
+    return _expect((report["verdict"], report["exitCode"], code) + text == want + (report["exitCode"],) + want,
+                   "命令行退出码 %s、文字报告 %s 应与 report.json 的 %s 一致" % (code, text, want))
+
+
+def _status(report, scope, check_id, want):
+    """某项检查（scope=None 取全局，否则取场景 A04#1 这类 '编号#实例'）的状态要等于 want；缺这项检查也算不成立。"""
+    if scope is None:
+        found = _global(report, check_id)
+    else:
+        sid, _sep, inst = scope.partition("#")
+        found = next((c for sc in report["scenarios"] if sc["id"] == sid and sc["instance"] == int(inst or 1)
+                      for c in sc["checks"] if c["id"] == check_id), None)
+    got = None if found is None else found["status"]
+    return _expect(got == want, "%s / %s 期望 %s，实得 %s" % (scope or "全局", check_id, want, got))
+
+
+def _names(report, check_id, *tokens):
+    """检查项的说明要点到这些设备 / 场景 / 实例 / 问题种类。"""
+    found = _global(report, check_id)
+    detail = (found or {}).get("detail", "")
+    return _expect(all(t in detail for t in tokens), "%s 的说明应点名 %s，实得「%s」" % (check_id, "、".join(tokens), detail))
+
+
+def _scenario_names(report, scope, check_id, *tokens):
+    sid, _sep, inst = scope.partition("#")
+    found = next((c for sc in report["scenarios"] if sc["id"] == sid and sc["instance"] == int(inst or 1)
+                  for c in sc["checks"] if c["id"] == check_id), None)
+    detail = (found or {}).get("detail", "")
+    return _expect(all(t in detail for t in tokens), "%s / %s 的说明应点名 %s，实得「%s」" % (scope, check_id, "、".join(tokens), detail))
+
+
+def _instance_status(report, scenario):
+    """'A04#1' 这个场景实例的判定。"""
+    sid, _sep, inst = scenario.partition("#")
+    return next((sc["status"] for sc in report["scenarios"] if sc["id"] == sid and sc["instance"] == int(inst or 1)), None)
+
+
+_NOT_PASS = ("FAIL", "INCONCLUSIVE", "NOT_RUN")
+
+
+def _marker_case(spec):
+    """一条标记反例：拷基线证据 → 改写若干台的标记 → 分析。spec 是 _marker_cases 表里的一行。"""
+    name, title, ids, transform, devices, verdict, boundaries, tokens, inst_status, cov_tokens, *rest = spec
+    repeats, scenario = (rest[0], rest[1]) if rest else (None, "A04#1")
+
+    def build(w):
+        bundle = _copy_base(w, name, ids, repeats)
+        for label in devices:
+            rewrite_events(bundle, label, transform)
+        report = _analyze(bundle)
+        return report, bundle
+
+    def extra(payload):
+        report, bundle = payload
+        problems = _status(report, None, "evidence.boundaries", boundaries)
+        if tokens:
+            problems += _names(report, "evidence.boundaries", *tokens)
+        got = _instance_status(report, scenario)
+        if inst_status == "NOT_PASS":
+            problems += _expect(got in _NOT_PASS, "场景 %s 不得 PASS，实得 %s" % (scenario, got))
+        else:
+            problems += _expect(got == inst_status, "场景 %s 期望 %s，实得 %s" % (scenario, inst_status, got))
+        if cov_tokens:
+            problems += _status(report, scenario, "evidence.coverage", "INCONCLUSIVE")
+            problems += _scenario_names(report, scenario, "evidence.coverage", *cov_tokens)
+        problems += _cli_consistent(bundle, report)
+        if verdict == "NOT_PASS":
+            problems += _expect(report["verdict"] in _NOT_PASS, "总体不得 PASS，实得 %s" % report["verdict"])
+        return problems
+    return {"name": name, "title": title, "build": build, "verdict": verdict, "code": None, "checks": (), "extra": extra}
+
+
+def _marker_cases():
+    """#612 反例矩阵。每条拷一份基线证据、按变换改写若干台的标记（干净篡改：重排 seq、重算凭据与清单），再分析。
+    期望：总体判定（NOT_PASS = 只要求不得 PASS）、evidence.boundaries 的状态与要点名的文本、场景实例的判定；
+    每条都核对命令行退出码、JSON 与文字报告一致。"""
+    table = [
+        # 名称、说明、场景、变换、改哪几台、总体判定、boundaries、说明要点名、实例判定、coverage 要点名
+        ("31-marker-trailing-begin", "⑯a 完整结束后再次开始但不闭合（#612 原始反例 1）", ["A04"], _x_trailing_begin, ["D2"],
+         "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "A04#1", "没有结束"), "INCONCLUSIVE", ("D2", "A04#1")),
+        ("32-marker-duplicate-pair", "⑯b 完整结束后追加一对空的开始 / 结束（#612 原始反例 2）", ["A04"], _x_duplicate_pair, ["D2"],
+         "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "A04#1", "重复开始", "重复结束"), "INCONCLUSIVE", ("D2", "A04#1")),
+        ("33-marker-leading-duplicate-begin", "⑯c 同一实例在开始之前又有一个开始", ["A04"], _x_leading_begin, ["D2"],
+         "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "A04#1", "重复开始"), "INCONCLUSIVE", ("D2", "A04#1")),
+        ("34-marker-inner-duplicate-begin", "⑯d 同一实例在场景中段又有一个开始", ["A04"], _x_inner_begin, ["D2"],
+         "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "A04#1", "重复开始"), "INCONCLUSIVE", ("D2", "A04#1")),
+        ("35-marker-trailing-end", "⑯e 同一实例结束后又有一个结束", ["A04"], _x_trailing_end, ["D2"],
+         "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "A04#1", "重复结束"), "INCONCLUSIVE", ("D2", "A04#1")),
+        ("36-marker-inner-duplicate-end", "⑯f 同一实例在场景中段又有一个结束（切片被截短，场景内检查另判 FAIL）", ["A04"], _x_inner_end, ["D2"],
+         "NOT_PASS", "INCONCLUSIVE", ("D2", "A04#1", "重复结束"), "NOT_PASS", ("D2", "A04#1")),
+        ("37-marker-trailing-begin-host", "⑯g 房主 D1 留下不闭合的开始：要点名房主", ["A04"], _x_trailing_begin, ["D1"],
+         "INCONCLUSIVE", "INCONCLUSIVE", ("D1", "A04#1", "没有结束"), "INCONCLUSIVE", ("D1", "A04#1")),
+        ("38-marker-trailing-begin-all", "⑯h 六台都留下不闭合的开始：六台逐台点名", ["A04"], _x_trailing_begin, ["D1", "D2", "D3", "D4", "D5", "D6"],
+         "INCONCLUSIVE", "INCONCLUSIVE", ("D1", "D2", "D6", "A04#1", "没有结束"), "INCONCLUSIVE", ("D2", "D6", "A04#1")),
+        ("39-marker-orphan-end-before", "⑯i 开始之前先有一个孤立的结束", ["A04"], _x_orphan_end_before, ["D2"],
+         "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "A04#1", "没有开始"), "INCONCLUSIVE", ("D2", "A04#1")),
+        ("40-marker-orphan-end-new-instance", "⑯j 只有一个结束、没有开始的实例 2", ["A04"], _x_orphan_end_new_instance, ["D2"],
+         "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "A04#2", "没有开始"), "INCONCLUSIVE", ("A04#2", "没有任何设备")),
+        ("41-marker-missing-end", "⑯k 对照：只删结束标记，原来就判 INCONCLUSIVE，现在还要点名设备与实例", ["A04"], _x_missing_end, ["D2"],
+         "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "A04#1", "没有结束"), "INCONCLUSIVE", ()),
+        ("42-marker-missing-begin", "⑯l 对照：只删开始标记（留下的结束成了孤立结束）", ["A04"], _x_missing_begin, ["D2"],
+         "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "A04#1", "没有开始"), "INCONCLUSIVE", ()),
+        ("43-marker-nested", "⑯m 两个计划内场景嵌套：D2 上 A01 的标记落在 A04 里", ["A01", "A04"], _x_nested, ["D2"],
+         "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "A01#1", "A04#1", "套着"), "INCONCLUSIVE", ("D2", "A04#1")),
+        ("44-marker-interleaved", "⑯n 两个计划内场景交错：A04 在 A01 结束前开始", ["A01", "A04"], _x_interleaved, ["D2"],
+         "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "A01#1", "A04#1", "交错"), "INCONCLUSIVE", ("D2", "A04#1")),
+        ("45-marker-order-swapped", "⑯o 一台的场景顺序与其他五台相反：每台自己都成对，但六台不一致", ["A01", "A04"], _x_order_swapped, ["D2"],
+         "NOT_PASS", "INCONCLUSIVE", ("D2", "顺序"), "NOT_PASS", ("D2", "A04#1")),
+        ("46-marker-no-marks-one-device", "⑯p 一台有记录但没有这个场景的任何标记：六台序列不一致要点名", ["A04"], _x_no_marks, ["D2"],
+         "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "顺序"), "INCONCLUSIVE", ()),
+        ("47-marker-unplanned-one-device", "⑯q 只有一台多打了计划外的场景标记：unplanned 与标记核对都要点名", ["A01"], _x_unplanned_one_device, ["D2"],
+         "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "B09#1", "顺序"), "PASS", (), None, "A01#1"),
+        ("48-marker-early-end", "⑯r 边界：结束标记提前 90%（时间跨度结构上看不出），由场景内检查判 FAIL", ["A04"], _x_early_end, ["D2"],
+         "NOT_PASS", "PASS", (), "NOT_PASS", ()),
+    ]
+    cases = [_marker_case(spec) for spec in table]
+
+    # 正例：合法的同一场景不同实例重复执行必须保持 PASS
+    def legal_repeats(ids, repeats, expect, title, name):
+        def build(w):
+            bundle = _copy_base(w, name, ids, repeats)
+            return _analyze(bundle), bundle
+
+        def extra(payload, expect=expect):
+            report, bundle = payload
+            got = {"%s#%s" % (sc["id"], sc["instance"]): sc["status"] for sc in report["scenarios"]}
+            problems = _expect(got == expect, "逐实例判定应为 %s，实得 %s" % (expect, got))
+            problems += _status(report, None, "evidence.boundaries", "PASS")
+            found = _global(report, "evidence.boundaries") or {}
+            problems += _expect((found.get("metrics") or {}).get("marks") == 6 * 2 * len(expect), "标记总数应为 %d" % (6 * 2 * len(expect)))
+            problems += _cli_consistent(bundle, report)
+            return problems
+        cases.append({"name": name, "title": title, "build": build, "verdict": "PASS", "code": 0, "checks": (), "extra": extra})
+    legal_repeats(["A04"], {"A04": 2}, {"A04#1": "PASS", "A04#2": "PASS"}, "⑯s 正例：同一场景两个实例都完整执行，保持 PASS", "49-marker-legal-repeat")
+    legal_repeats(["B09"], {"B09": 2}, {"B09#1": "PASS", "B09#2": "PASS"}, "⑯t 正例：带故障注入的场景重复执行，每个实例按自己的动作核对，保持 PASS", "50-marker-legal-repeat-actions")
+    legal_repeats(["A01", "A04"], {"A04": 3}, {"A01#1": "PASS", "A04#1": "PASS", "A04#2": "PASS", "A04#3": "PASS"},
+                  "⑯u 正例：两个场景、其中一个重复三次，保持 PASS", "50b-marker-legal-repeat-mixed")
+    # 合法的重复执行过了，再看同一场景两个实例重叠：第二次开始压在第一次结束之前
+    cases.append(_marker_case(("51-marker-overlap-instances", "⑯v 同一场景两个实例重叠：第二次开始压在第一次结束之前", ["A04"], _x_overlap_instances, ["D2"],
+                               "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "A04#1", "A04#2", "套着"), "INCONCLUSIVE", ("D2", "A04#2"),
+                               {"A04": 2}, "A04#2")))
+    return cases
+
+
+# ---- ⑰ 计划本身要成立（#627）：analyze / verify 先核对计划，不成立按「没法分析」退出 2 ----
+def _edit_plan(bundle, edit):
+    plan, _text = M.read_json(_path(bundle, "plan.json"))
+    edit(plan)
+    M.write_text(_path(bundle, "plan.json"), M.dump_json(plan) + "\n")
+    write_manifest(bundle, plan["testRunID"])
+
+
+def _plan_cases():
+    import contextlib
+    from .cli import main as cli_main
+
+    def run(bundle, *argv):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            return cli_main(list(argv)), err.getvalue()
+
+    def analyze_refuses(w, name, edit, token, rename_marks=False):
+        bundle = _copy_base(w, name, ["A04"])
+        if rename_marks:
+            for label in ("D1", "D2", "D3", "D4", "D5", "D6"):
+                rewrite_events(bundle, label, lambda ev: [dict(e, id="A99") if e["type"] == "scenario" else e for e in ev])
+        _edit_plan(bundle, edit)
+        try:
+            report = _analyze(bundle)
+        except M.Fatal as exc:
+            code, err = run(bundle, "analyze", bundle, "--quiet")
+            verify_code, verify_err = run(bundle, "verify", bundle)
+            return {"verdict": "NOT_ANALYZABLE", "exitCode": 2, "problems": [], "message": str(exc),
+                    "codes": (code, verify_code), "stderr": err + verify_err}
+        return {"verdict": report["verdict"], "exitCode": report["exitCode"], "problems": [], "codes": None, "stderr": ""}
+
+    def expect_refusal(token):
+        def extra(r, token=token):
+            return (_expect(r["verdict"] == "NOT_ANALYZABLE", "计划不成立时应抛 Fatal（没法分析），实得 %s" % r["verdict"])
+                    + _expect(r.get("codes") == (2, 2), "analyze 与 verify 都应退出 2，实得 %s" % (r.get("codes"),))
+                    + _expect(token in r.get("message", "") and token in r.get("stderr", ""), "原因要点名「%s」" % token))
+        return extra
+
+    def dup_entry(plan):
+        plan["scenarios"] = plan["scenarios"] + [dict(plan["scenarios"][0])]
+
+    def negative_param(plan):
+        plan["params"]["heartbeatIntervalMs"]["value"] = -5
+
+    def unknown_id(plan):
+        plan["scenarios"][0]["id"] = "A99"
+        plan["scenarioIds"] = ["A99"]
+
+    cases = [
+        {"name": "52-plan-duplicate-entry", "title": "⑰a 计划里同一场景重复登记：不成立，不得算成两个场景 PASS",
+         "build": lambda w: analyze_refuses(w, "p52", dup_entry, "重复"), "verdict": "NOT_ANALYZABLE", "code": 2, "checks": (),
+         "extra": expect_refusal("重复")},
+        {"name": "53-plan-negative-param", "title": "⑰b 计划里的实验参数为负：不成立，不得分析出 PASS",
+         "build": lambda w: analyze_refuses(w, "p53", negative_param, "heartbeatIntervalMs"), "verdict": "NOT_ANALYZABLE", "code": 2, "checks": (),
+         "extra": expect_refusal("heartbeatIntervalMs")},
+        {"name": "54-plan-unknown-scenario", "title": "⑰c 计划里写矩阵外的编号 A99、证据也打了 A99：没有检查逻辑，不得靠两项基础检查 PASS",
+         "build": lambda w: analyze_refuses(w, "p54", unknown_id, "A99", rename_marks=True), "verdict": "NOT_ANALYZABLE", "code": 2, "checks": (),
+         "extra": expect_refusal("A99")},
+    ]
     return cases
 
 
@@ -494,7 +857,10 @@ def run_selftest(work_dir=None, keep=False, verbose=False):
             payload = case["build"](work)
             report = payload[0] if isinstance(payload, tuple) else payload
             problems = []
-            if report["verdict"] != case["verdict"] or report["exitCode"] != case["code"]:
+            # 期望 NOT_PASS 的用例只要求总体不得 PASS（FAIL / INCONCLUSIVE / NOT_RUN 都算拦住了）；code 为 None 时不核退出码
+            verdict_ok = report["verdict"] == case["verdict"] if case["verdict"] != "NOT_PASS" else report["verdict"] in _NOT_PASS
+            code_ok = case["code"] is None or report["exitCode"] == case["code"]
+            if not verdict_ok or not code_ok:
                 problems.append("总体判定 %s（退出码 %s），期望 %s（%s）" % (report["verdict"], report["exitCode"], case["verdict"], case["code"]))
             for scenario_id, check_id, status in case["checks"]:
                 if scenario_id is None:
