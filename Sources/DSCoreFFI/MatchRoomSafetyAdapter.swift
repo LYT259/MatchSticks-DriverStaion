@@ -16,6 +16,9 @@ import DSCore
 //    - 保持 AI 控制期间的人类最高停机权限；
 //    - 严格区分六类停机语义，绝不将房间失联伪装成远端已执行急停；
 //    - 本轮不启用正式生产控制路径，不连接真实机器人（遵循 ADR-0031 P4 阶段边界）。
+// 5. 时钟域（Issue #583）：单调时钟（开机以来的秒）只服务期限、顺序与 `currentClockSeconds`；
+//    对外 `updatedAtMs` 是 P5 契约里的 Unix 毫秒，只由墙钟生成。两者分别注入、互不替代，
+//    墙钟再怎么跳变也进不了任何安全判断（ADR-0031 §4：跨电脑单调时钟不能直接比较，单调时间不能当时间戳）。
 
 // MARK: - 停机语义与停机键策略（扩展 ADR-0014 / ADR-0021 以支持 v2 房间全周期 Space 全场急停）
 
@@ -405,7 +408,10 @@ public final class MatchRoomSafetyAdapter: @unchecked Sendable {
     private let sink: any MatchRoomLocalSafetySink
     private let dispatchMode: MatchRoomSafetyDispatchMode
     private let synchronousTrace: Bool
+    /// 单调时钟：开机以来的秒，与 `MatchRoomSystemClock` 同源。只用来读 `currentClockSeconds`，绝不换算成时间戳输出。
     private let now: @Sendable () -> TimeInterval
+    /// 墙钟：Unix 纪元以来的秒。只用来生成对外 `updatedAtMs`；校时会让它前跳或后跳，所以绝不做任何安全判断的依据。
+    private let wallClockNow: @Sendable () -> TimeInterval
 
     private var transportPort: (any MatchRoomEmergencyTransportPort)?
     private var traceObserver: (@Sendable (MatchRoomSafetyTraceEvent) -> Void)?
@@ -436,16 +442,22 @@ public final class MatchRoomSafetyAdapter: @unchecked Sendable {
     private var localSafetyActuationCount = 0
     private var manualResetCount = 0
 
+    /// - Parameters:
+    ///   - now: 单调时钟（开机以来的秒），只供 `currentClockSeconds` 读取。
+    ///   - wallClockNow: 墙钟（Unix 纪元以来的秒），只供 `localV2EmergencyInput` / `peerV2EmergencyInput` /
+    ///     `localRoomObservation` 生成 `updatedAtMs`。测试分别注入两把可控时钟，不依赖真实等待。
     public init(sink: any MatchRoomLocalSafetySink,
                 transportPort: (any MatchRoomEmergencyTransportPort)? = nil,
                 dispatchMode: MatchRoomSafetyDispatchMode = .asyncBackground,
                 synchronousTrace: Bool = false,
-                now: @escaping @Sendable () -> TimeInterval = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 }) {
+                now: @escaping @Sendable () -> TimeInterval = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 },
+                wallClockNow: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 }) {
         self.sink = sink
         self.transportPort = transportPort
         self.dispatchMode = dispatchMode
         self.synchronousTrace = synchronousTrace
         self.now = now
+        self.wallClockNow = wallClockNow
         let initial = sink.readControlSnapshot()
         self.localEmergencyLatched = initial.estopLatched
         self.robotReportedEmergencyActive = initial.remoteEstopReported
@@ -1323,14 +1335,16 @@ public final class MatchRoomSafetyAdapter: @unchecked Sendable {
         withSafetyLock { engine.rejectedIncidentCount }
     }
 
+    /// 单调时钟读数（开机以来的秒）。仅供期限、顺序类调用方使用；它不是时间戳，不得写进任何对外时间字段。
     public var currentClockSeconds: TimeInterval { now() }
 
     // MARK: P5 只读状态契约直连投影（对接 RoomStatusContract.swift）
 
     /// 将本机急停观测投影为 P5 `RoomV2EmergencyInput`，供 `RoomStateViewBuilder.buildFromV2` 直接消费。
+    /// `updatedAtMs` 取观测时刻的墙钟；墙钟读数无法换算时为 nil（契约：未知时为 nil），状态本身照常输出。
     public func localV2EmergencyInput() -> RoomV2EmergencyInput {
         let control = sink.readControlSnapshot()
-        let updatedMs = currentClockMillis()
+        let updatedMs = currentWallClockMillis()
         return withSafetyLock {
             let latched = localEmergencyLatched || control.estopLatched
             let state: RoomV2EmergencyInput.State = latched ? .latched : .notLatched
@@ -1345,8 +1359,9 @@ public final class MatchRoomSafetyAdapter: @unchecked Sendable {
     }
 
     /// 将指定远端成员的急停视图投影为 P5 `RoomV2EmergencyInput`（失联/未知时诚实退化，绝不伪造已急停或已解除）。
+    /// `updatedAtMs` 取观测时刻的墙钟；从未登记的对端与未知状态不带时间戳。
     public func peerV2EmergencyInput(for memberID: MatchRoomMemberID) -> RoomV2EmergencyInput {
-        let updatedMs = currentClockMillis()
+        let updatedMs = currentWallClockMillis()
         return withSafetyLock {
             guard let view = engine.peerViews[memberID] else {
                 return RoomV2EmergencyInput(state: .unknown, updatedAtMs: nil, lastKnownState: nil)
@@ -1388,20 +1403,27 @@ public final class MatchRoomSafetyAdapter: @unchecked Sendable {
     }
 
     /// 将本机机器人连接与急停观测投影为 P5 `RoomLocalObservation`。
+    /// `updatedAtMs` 取观测时刻的墙钟；墙钟读数无法换算时为 nil。
     public func localRoomObservation() -> RoomLocalObservation {
         let control = sink.readControlSnapshot()
         let latched = withSafetyLock { localEmergencyLatched || control.estopLatched }
         return RoomLocalObservation(
             robotCommState: control.commConnected ? "connected" : "disconnected",
             localEstopLatched: latched,
-            updatedAtMs: currentClockMillis()
+            updatedAtMs: currentWallClockMillis()
         )
     }
 
-    private func currentClockMillis() -> UInt64 {
-        let secs = now()
-        guard secs.isFinite, secs >= 0 else { return 0 }
-        return UInt64((secs * 1000).rounded())
+    /// 把墙钟秒换算成 P5 契约的 Unix 毫秒。只在所有安全锁之外、由三个只读投影调用。
+    /// NaN、无穷、负数与超出 UInt64 的读数都是「不知道」，返回 nil 并由契约输出 null；
+    /// 绝不退化成 0（那是 1970 年，是一个错误的时间点），也绝不让 `UInt64(...)` 陷阱。
+    /// 秒 × 1000 先于整数换算做范围判断：有限且不小于 0 且小于 2^64 的结果才能安全转换。
+    private func currentWallClockMillis() -> UInt64? {
+        let seconds = wallClockNow()
+        guard seconds.isFinite, seconds >= 0 else { return nil }
+        let millis = seconds * 1000
+        guard millis.isFinite, millis >= 0, millis < 0x1p64 else { return nil }
+        return UInt64(millis.rounded())
     }
 
     // MARK: 内部辅助

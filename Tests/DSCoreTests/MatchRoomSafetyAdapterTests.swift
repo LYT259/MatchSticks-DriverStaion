@@ -1556,6 +1556,60 @@ private func verifyHumanSpaceOverridesActiveAI() {
     }
 }
 
+/// 按花括号配对，统计源码里出现在任一 `lockMarkers {...}` 块内部的 `needle` 次数；调用方先剥掉注释再传入。
+private func safetyAdapterCallsInsideBlock(_ text: String, needle: String, lockMarkers: [String]) -> Int {
+    var hits = 0
+    for marker in lockMarkers {
+        var search = text.startIndex
+        while let range = text[search...].range(of: marker) {
+            guard let open = text[range.lowerBound...].firstIndex(of: "{") else { break }
+            var depth = 0
+            var cursor = open
+            var close: String.Index?
+            while cursor < text.endIndex {
+                let ch = text[cursor]
+                if ch == "{" { depth += 1 } else if ch == "}" {
+                    depth -= 1
+                    if depth == 0 { close = cursor; break }
+                }
+                cursor = text.index(after: cursor)
+            }
+            if let close {
+                let body = String(text[open...close])
+                if body.contains(needle) { hits += 1 }
+                search = text.index(after: close)
+            } else {
+                break
+            }
+        }
+    }
+    return hits
+}
+
+/// 列出源码里每一处 `needle` 所在的最近外层 `func` / `init` 名（按行扫描，用于「某个调用只允许出现在哪几个函数里」的白名单守卫）。
+private func safetyAdapterEnclosingFunctions(_ text: String, needle: String) -> [String] {
+    var names: [String] = []
+    var current = "<none>"
+    for rawLine in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+        let line = String(rawLine)
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let declaration = trimmed.range(of: #"(?:^|\s)func\s+[A-Za-z_][A-Za-z0-9_]*\s*\("#, options: .regularExpression)
+        if let decl = declaration {
+            // 形如 "func localV2EmergencyInput("：取最后一个词并去掉 "("
+            let words = String(trimmed[decl]).split(separator: " ")
+            if let head = words.last {
+                current = String(head.prefix { $0 != "(" })
+            }
+        } else if trimmed.range(of: #"(?:^|\s)init\s*\("#, options: .regularExpression) != nil {
+            current = "init"
+        }
+        // 被搜索名字自己的 func 声明行不算一次调用
+        let isOwnDeclaration = declaration != nil && trimmed.contains("func " + needle)
+        if line.contains(needle) && !isOwnDeclaration { names.append(current) }
+    }
+    return names
+}
+
 private func verifySafetyAdapterStaticGuard() {
     let root = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
@@ -1587,32 +1641,7 @@ private func verifySafetyAdapterStaticGuard() {
 
     // 3. 锁内不得执行网络传输调用（含负样本自检）
     func callsInsideBlock(_ text: String, needle: String, lockMarkers: [String]) -> Int {
-        var hits = 0
-        for marker in lockMarkers {
-            var search = text.startIndex
-            while let range = text[search...].range(of: marker) {
-                guard let open = text[range.lowerBound...].firstIndex(of: "{") else { break }
-                var depth = 0
-                var cursor = open
-                var close: String.Index?
-                while cursor < text.endIndex {
-                    let ch = text[cursor]
-                    if ch == "{" { depth += 1 } else if ch == "}" {
-                        depth -= 1
-                        if depth == 0 { close = cursor; break }
-                    }
-                    cursor = text.index(after: cursor)
-                }
-                if let close {
-                    let body = String(text[open...close])
-                    if body.contains(needle) { hits += 1 }
-                    search = text.index(after: close)
-                } else {
-                    break
-                }
-            }
-        }
-        return hits
+        safetyAdapterCallsInsideBlock(text, needle: needle, lockMarkers: lockMarkers)
     }
 
     // 负样本自检：如果有人把 enqueueEmergencyOutbound 或 handoffOutbound 放进 withSafetyLock，守卫必须立即抓到
@@ -2370,4 +2399,380 @@ func matchRoomSafetyP2AggregatorBridgeTests() {
     } catch {
         check(false, "P3-P4 回环 TCP 端到端闭环异常：\(error)")
     }
+}
+
+// MARK: - 套件 10：对外时间戳的时间域（Issue #583）
+
+/// 每次读取都换一个离谱值的墙钟：模拟校时跳变、无穷、NaN 与溢出读数。
+private final class ChaosWallClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var step = 0
+    private let pattern: [TimeInterval] = [1_766_900_000, -5, 0, 1e19, .nan, 9e15, .infinity, 1_766_900_000, -1, 1e300]
+    func next() -> TimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        let value = pattern[step % pattern.count]
+        step += 1
+        return value
+    }
+}
+
+/// 同一段安全剧本分别配一把稳的墙钟和一把混乱的墙钟各跑一遍，返回可逐项对比的安全结果。
+private struct WallClockSafetyRun {
+    var snapshot: MatchRoomEmergencyReadOnlyState
+    var emergencyCalls: Int
+    var disableHistory: [(MatchRoomStopSemantic, String)]
+    var outboundCount: Int
+    var trace: [MatchRoomSafetyTraceEvent]
+    var states: [RoomV2EmergencyInput.State]
+}
+
+private func runWallClockSafetyScenario(sink: MockLocalSafetySink,
+                                        port: RecordingEmergencyTransportPort,
+                                        mono: SafetyManualClock,
+                                        wall: @escaping @Sendable () -> TimeInterval) -> WallClockSafetyRun {
+    let roomID = safetyRoomID(0x5830_0000_0000_0001)
+    let peer2 = safetyMemberID(2)
+    let peer3 = safetyMemberID(3)
+    let traceBox = TraceBox()
+    let adapter = MatchRoomSafetyAdapter(sink: sink, transportPort: port,
+                                         dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true,
+                                         now: { mono.now() }, wallClockNow: wall)
+    adapter.setTraceObserver { event in traceBox.append(event) }
+    var states: [RoomV2EmergencyInput.State] = []
+    func note() { states.append(adapter.localV2EmergencyInput().state) }
+
+    adapter.activateHostRoom(roomID: roomID, membershipID: safetyMembership(1))
+    adapter.registerPeer(memberID: peer2, membershipID: safetyMembership(2), online: true)
+    adapter.registerPeer(memberID: peer3, membershipID: safetyMembership(3), online: true)
+    note()
+    mono.advance(1)
+    adapter.recordPeerReportedEmergency(memberID: peer2, state: .latched, evidence: .hostReport,
+                                        originMemberID: peer2.rawValue, incidentSequence: 4)
+    note()
+    mono.advance(1)
+    _ = adapter.handleStopKey(.space, source: .global)
+    note()
+    mono.advance(1)
+    let remote = MatchRoomEmergencyIncident(roomID: roomID, originMemberID: peer3,
+                                            originMembershipID: safetyMembership(3), incidentSequence: 9)
+    _ = adapter.receiveNetworkEmergency(MatchRoomEmergencyEnvelope(
+        envelopeRoomID: roomID, transportSenderID: peer3, transportMembershipID: safetyMembership(3),
+        attachmentID: 1, linkKind: .ethernet, incident: remote))
+    // 同一副本再来一次：去重历史照常生效
+    _ = adapter.receiveNetworkEmergency(MatchRoomEmergencyEnvelope(
+        envelopeRoomID: roomID, transportSenderID: peer3, transportMembershipID: safetyMembership(3),
+        attachmentID: 1, linkKind: .ethernet, incident: remote))
+    note()
+    mono.advance(1)
+    adapter.onAllRoomLinksLost(reason: .allLinksLost)
+    note()
+    mono.advance(1)
+    _ = adapter.performManualLocalReset()
+    note()
+    mono.advance(1)
+    _ = adapter.handleStopKey(.space, source: .global)
+    note()
+    return WallClockSafetyRun(snapshot: adapter.readOnlySafetySnapshot(),
+                              emergencyCalls: sink.emergencyCallCount,
+                              disableHistory: sink.disableCallHistory,
+                              outboundCount: port.outbounds.count,
+                              trace: traceBox.all,
+                              states: states)
+}
+
+private final class TraceBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [MatchRoomSafetyTraceEvent] = []
+    func append(_ event: MatchRoomSafetyTraceEvent) { lock.lock(); events.append(event); lock.unlock() }
+    var all: [MatchRoomSafetyTraceEvent] { lock.lock(); defer { lock.unlock() }; return events }
+}
+
+/// P5 契约里 `updatedAtMs` 是 Unix 毫秒。适配器只用墙钟生成它；
+/// 单调时钟（开机以来的秒）只服务期限、顺序与 `currentClockSeconds`，两者分别注入，整组用例没有真实等待。
+func matchRoomSafetyWallClockDomainTests() {
+    let uptimeSeconds = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+    let roomID = safetyRoomID(0x5830_0000_0000_0001)
+
+    // A. 默认时钟：#583 原始复现（独立验收 time.log 里 updatedAtMs 曾与 uptime 相等）
+    do {
+        let sink = MockLocalSafetySink(label: "clock-default")
+        let before = Date().timeIntervalSince1970 * 1000
+        let unit = MatchRoomSafetyAdapter(sink: sink)
+        let after = Date().timeIntervalSince1970 * 1000
+        func nearWall(_ ms: UInt64?) -> Bool { ms.map { abs(Double($0) - (before + after) / 2) < 5_000 } ?? false }
+        func nearUptime(_ ms: UInt64?) -> Bool { ms.map { abs(Double($0) - uptimeSeconds * 1000) < 5_000 } ?? false }
+        let observation = unit.localRoomObservation().updatedAtMs
+        let emergency = unit.localV2EmergencyInput().updatedAtMs
+        let viewEmergency = unit.localRoomViewEmergency().updatedAtMs.flatMap(UInt64.init)
+        check(nearWall(observation) && !nearUptime(observation),
+              "default clocks: localRoomObservation.updatedAtMs is Unix ms (got \(observation.map(String.init) ?? "nil"))")
+        check(nearWall(emergency) && !nearUptime(emergency),
+              "default clocks: localV2EmergencyInput.updatedAtMs is Unix ms (got \(emergency.map(String.init) ?? "nil"))")
+        check(nearWall(viewEmergency) && !nearUptime(viewEmergency),
+              "default clocks: localRoomViewEmergency.updatedAtMs is a Unix ms decimal string (got \(viewEmergency.map(String.init) ?? "nil"))")
+        let monotonic = unit.currentClockSeconds
+        check(abs(monotonic - uptimeSeconds) < 5, "default monotonic clock stays uptime-based (got \(monotonic))")
+        check(abs(monotonic - Date().timeIntervalSince1970) > 86_400, "default monotonic clock is not the wall clock")
+    }
+
+    // B. Issue #583 的逐步复现：只注入单调时钟 now = 5.0，updatedAtMs 不得是 5000（1970-01-01T00:00:05Z）
+    do {
+        let sink = MockLocalSafetySink(label: "clock-issue")
+        let before = Date().timeIntervalSince1970 * 1000
+        let issue = MatchRoomSafetyAdapter(sink: sink, now: { 5.0 })
+        let after = Date().timeIntervalSince1970 * 1000
+        let leaked = issue.localRoomObservation().updatedAtMs
+        check(leaked != 5000 && leaked.map { abs(Double($0) - (before + after) / 2) < 5_000 } == true,
+              "Issue #583 repro: monotonic now=5.0 must not leak as updatedAtMs=5000 (got \(leaked.map(String.init) ?? "nil"))")
+        check(issue.currentClockSeconds == 5.0, "injected monotonic clock still drives currentClockSeconds")
+    }
+
+    // C. 分别注入：单调走、墙钟不走 → updatedAtMs 不动；墙钟走、单调不走 → updatedAtMs 跟着走
+    let mono = SafetyManualClock(100)
+    let wall = SafetyManualClock(1_766_900_000.123)
+    let sink = MockLocalSafetySink(label: "clock")
+    let adapter = MatchRoomSafetyAdapter(sink: sink,
+                                         dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true,
+                                         now: { mono.now() }, wallClockNow: { wall.now() })
+    adapter.activateHostRoom(roomID: roomID, membershipID: safetyMembership(1))
+    check(adapter.currentClockSeconds == 100, "injected monotonic clock drives currentClockSeconds")
+    check(adapter.localRoomObservation().updatedAtMs == 1_766_900_000_123, "injected wall clock drives localRoomObservation.updatedAtMs")
+    check(adapter.localV2EmergencyInput().updatedAtMs == 1_766_900_000_123, "injected wall clock drives localV2EmergencyInput.updatedAtMs")
+    mono.advance(50)
+    check(adapter.currentClockSeconds == 150, "monotonic clock advanced on its own")
+    check(adapter.localRoomObservation().updatedAtMs == 1_766_900_000_123, "monotonic progress alone must not move updatedAtMs")
+    check(adapter.localV2EmergencyInput().updatedAtMs == 1_766_900_000_123, "monotonic progress alone must not move emergency updatedAtMs")
+    wall.advance(2)
+    check(adapter.currentClockSeconds == 150, "wall clock progress alone must not move currentClockSeconds")
+    check(adapter.localRoomObservation().updatedAtMs == 1_766_900_002_123, "wall clock progress moves updatedAtMs")
+
+    // D. 墙钟前跳 / 后跳 / 校时：updatedAtMs 忠实跟随墙钟，安全态分毫不动
+    wall.advance(3_600)
+    let snapshotBeforeJumps = adapter.readOnlySafetySnapshot()
+    check(adapter.localRoomObservation().updatedAtMs == 1_766_903_602_123, "wall clock jump forward is reflected verbatim")
+    wall.advance(-5_400)
+    check(adapter.localRoomObservation().updatedAtMs == 1_766_898_202_123,
+          "wall clock jump backward is reflected verbatim (a display timestamp may go back; safety never reads it)")
+    check(adapter.readOnlySafetySnapshot() == snapshotBeforeJumps, "wall clock jumps do not change any safety state")
+
+    // E. 极端与无法换算的读数：按契约输出 nil（未知），不退化成 0（那是 1970 年），也绝不陷阱
+    let invalid: [(String, TimeInterval)] = [
+        ("NaN", .nan), ("+infinity", .infinity), ("-infinity", -.infinity),
+        ("negative", -1), ("tiny negative", -1e-9),
+        ("ms overflows to infinity", 1e300),
+        ("seconds = 1e19", 1e19),
+        ("ms = 2^64 exactly", 0x1p55),
+    ]
+    for (label, value) in invalid {
+        let bad = MatchRoomSafetyAdapter(sink: sink, wallClockNow: { value })
+        check(bad.localRoomObservation().updatedAtMs == nil, "invalid wall clock (\(label)) → updatedAtMs nil, not 0, no trap")
+        check(bad.localV2EmergencyInput().updatedAtMs == nil, "invalid wall clock (\(label)) → emergency updatedAtMs nil")
+        check(bad.localRoomViewEmergency().updatedAtMs == nil, "invalid wall clock (\(label)) → view updatedAtMs nil")
+        check(bad.readOnlySafetySnapshot() == MatchRoomSafetyAdapter(sink: sink).readOnlySafetySnapshot(),
+              "invalid wall clock (\(label)) does not change the safety snapshot")
+    }
+    // 可换算的边界：2^54 秒 × 1000 仍是 UInt64 内的精确整数；0 与 -0.0 都是合法的 0；毫秒按最近取整
+    check(MatchRoomSafetyAdapter(sink: sink, wallClockNow: { 0x1p54 }).localRoomObservation().updatedAtMs == 18_014_398_509_481_984_000,
+          "largest power-of-two seconds inside UInt64 encodes exactly")
+    check(MatchRoomSafetyAdapter(sink: sink, wallClockNow: { 0 }).localRoomObservation().updatedAtMs == 0, "epoch 0 is a valid 0")
+    check(MatchRoomSafetyAdapter(sink: sink, wallClockNow: { -0.0 }).localRoomObservation().updatedAtMs == 0, "-0.0 is a valid 0")
+    check(MatchRoomSafetyAdapter(sink: sink, wallClockNow: { 1_766_900_000.1234 }).localRoomObservation().updatedAtMs == 1_766_900_000_123,
+          "sub-millisecond 0.4 rounds down")
+    check(MatchRoomSafetyAdapter(sink: sink, wallClockNow: { 1_766_900_000.1236 }).localRoomObservation().updatedAtMs == 1_766_900_000_124,
+          "sub-millisecond 0.6 rounds up")
+    // 单调时钟一侧的离谱读数只影响 currentClockSeconds，不进任何 UInt64 换算
+    // 单调时钟一侧的离谱读数只影响 currentClockSeconds，不进任何 UInt64 换算
+    let crazyMono = MatchRoomSafetyAdapter(sink: sink, now: { 1e19 }, wallClockNow: { 1_766_900_000 })
+    check(crazyMono.currentClockSeconds == 1e19 && crazyMono.localRoomObservation().updatedAtMs == 1_766_900_000_000,
+          "a huge monotonic reading never reaches the updatedAtMs conversion")
+
+    // F. 各安全状态下的输出：本机锁存、远端锁存、未知、离线、复位、机器人回传急停
+    do {
+        let monoF = SafetyManualClock(100)
+        let wallF = SafetyManualClock(1_766_900_000)
+        let sinkF = MockLocalSafetySink(label: "states")
+        let host = MatchRoomSafetyAdapter(sink: sinkF, dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true,
+                                          now: { monoF.now() }, wallClockNow: { wallF.now() })
+        host.activateHostRoom(roomID: roomID, membershipID: safetyMembership(1))
+        host.registerPeer(memberID: safetyMemberID(2), membershipID: safetyMembership(2), online: true)
+        let localID = host.readOnlySafetySnapshot().localMemberID
+        var local = host.localV2EmergencyInput()
+        check(local.state == .notLatched && local.originMemberID == nil && local.incidentSequence == nil
+              && local.updatedAtMs == 1_766_900_000_000 && local.lastKnownState == .notLatched,
+              "initial: local notLatched with wall-clock updatedAtMs")
+        let unknown = host.peerV2EmergencyInput(for: safetyMemberID(99))
+        check(unknown.state == .unknown && unknown.updatedAtMs == nil && unknown.lastKnownState == nil,
+              "never-registered peer → unknown with nil timestamp")
+        let noReport = host.peerV2EmergencyInput(for: safetyMemberID(2))
+        check(noReport.state == .unknown && noReport.updatedAtMs == nil, "registered peer without a report → unknown with nil timestamp")
+        wallF.advance(1)
+        host.recordPeerReportedEmergency(memberID: safetyMemberID(2), state: .latched, evidence: .hostReport,
+                                         originMemberID: 2, incidentSequence: 4)
+        let peerLatched = host.peerV2EmergencyInput(for: safetyMemberID(2))
+        check(peerLatched.state == .latched && peerLatched.updatedAtMs == 1_766_900_001_000
+              && peerLatched.lastKnownState == .latched && peerLatched.originMemberID == 2 && peerLatched.incidentSequence == 4,
+              "peer-reported latched carries wall-clock updatedAtMs")
+        wallF.advance(1)
+        let action = host.handleStopKey(.space, source: .global)
+        local = host.localV2EmergencyInput()
+        check(action == .roomGlobalEmergency && local.state == .latched && local.updatedAtMs == 1_766_900_002_000
+              && local.originMemberID == localID && local.incidentSequence == 1,
+              "local Space → latched with the local event key and wall-clock updatedAtMs")
+        check(host.localRoomObservation().localEstopLatched && host.localRoomObservation().updatedAtMs == 1_766_900_002_000,
+              "local observation reports latched with the wall-clock timestamp")
+        check(sinkF.emergencyCallCount == 1, "local Space still actuates the local safety sink exactly once")
+        wallF.advance(1)
+        host.onAllRoomLinksLost(reason: .allLinksLost)
+        let stale = host.peerV2EmergencyInput(for: safetyMemberID(2))
+        check(stale.state == .unknown && stale.lastKnownState == .latched && stale.updatedAtMs == 1_766_900_003_000
+              && stale.originMemberID == 2, "offline peer → unknown + lastKnownState=latched, never notLatched")
+        check(host.localV2EmergencyInput().state == .latched, "link loss never clears the local latch")
+        wallF.advance(1)
+        let reset = host.performManualLocalReset()
+        local = host.localV2EmergencyInput()
+        check(reset && local.state == .notLatched && local.originMemberID == nil && local.incidentSequence == nil
+              && local.updatedAtMs == 1_766_900_004_000, "manual reset → notLatched with wall-clock updatedAtMs")
+        check(!host.localRoomObservation().localEstopLatched, "local observation reports unlatched after reset")
+        wallF.advance(1)
+        host.onRobotReportedEmergency(active: true)
+        check(host.localV2EmergencyInput().state == .notLatched && host.localV2EmergencyInput().updatedAtMs == 1_766_900_005_000,
+              "robot-reported emergency keeps the Space latch bit separate (existing ADR-0018 behavior unchanged)")
+        host.onRobotReportedEmergency(active: false)
+    }
+    // F8. 远端急停：房主收到成员事件 → 本机锁存，事件键是发起方的
+    do {
+        let wallR = SafetyManualClock(1_766_900_000)
+        let sinkR = MockLocalSafetySink(label: "remote")
+        let port = RecordingEmergencyTransportPort(label: "remoteTx")
+        let host = MatchRoomSafetyAdapter(sink: sinkR, transportPort: port,
+                                          dispatchMode: .synchronousAfterLocalSafety, synchronousTrace: true,
+                                          now: { 100 }, wallClockNow: { wallR.now() })
+        host.activateHostRoom(roomID: roomID, membershipID: safetyMembership(1))
+        host.registerPeer(memberID: safetyMemberID(2), membershipID: safetyMembership(2), online: true)
+        let incident = MatchRoomEmergencyIncident(roomID: roomID, originMemberID: safetyMemberID(2),
+                                                  originMembershipID: safetyMembership(2), incidentSequence: 7)
+        let result = host.receiveNetworkEmergency(MatchRoomEmergencyEnvelope(
+            envelopeRoomID: roomID, transportSenderID: safetyMemberID(2), transportMembershipID: safetyMembership(2),
+            attachmentID: 1, linkKind: .ethernet, incident: incident))
+        wallR.advance(0.5)
+        var applied: MatchRoomEmergencyIncident?
+        if case .appliedNew(let created, _) = result { applied = created }
+        let local = host.localV2EmergencyInput()
+        check(applied == incident && local.state == .latched && local.originMemberID == 2 && local.incidentSequence == 7
+              && local.updatedAtMs == 1_766_900_000_500, "remote emergency → latched with the originator's key and wall-clock updatedAtMs")
+        check(sinkR.emergencyCallCount == 1, "remote emergency still actuates the local safety sink exactly once")
+    }
+
+    // G. 墙钟再乱，安全结果也必须与墙钟平稳时逐项相同
+    do {
+        let steadySink = MockLocalSafetySink(label: "steady")
+        let steadyPort = RecordingEmergencyTransportPort(label: "steadyTx")
+        let steady = runWallClockSafetyScenario(sink: steadySink, port: steadyPort,
+                                                mono: SafetyManualClock(100), wall: { 1_766_900_000 })
+        let chaos = ChaosWallClock()
+        let chaosSink = MockLocalSafetySink(label: "chaos")
+        let chaosPort = RecordingEmergencyTransportPort(label: "chaosTx")
+        let wild = runWallClockSafetyScenario(sink: chaosSink, port: chaosPort,
+                                              mono: SafetyManualClock(100), wall: { chaos.next() })
+        check(steady.snapshot == wild.snapshot, "safety snapshot is identical under a chaotic wall clock")
+        check(steady.emergencyCalls == wild.emergencyCalls && steady.emergencyCalls == 3,
+              "emergency actuation count identical under a chaotic wall clock (got \(wild.emergencyCalls))")
+        check(steady.disableHistory.count == wild.disableHistory.count && steady.disableHistory.map(\.0) == wild.disableHistory.map(\.0),
+              "disable actuation order identical under a chaotic wall clock")
+        check(steady.outboundCount == wild.outboundCount, "outbound count identical under a chaotic wall clock")
+        check(steady.trace == wild.trace, "ordered safety trace identical under a chaotic wall clock")
+        check(steady.states == wild.states && wild.states == [.notLatched, .notLatched, .latched, .latched, .latched, .notLatched, .latched],
+              "emergency state sequence identical under a chaotic wall clock (got \(wild.states.map(\.rawValue)))")
+    }
+
+    // H. JSON 与消费者兼容：十进制 UInt64 字符串或显式 null；C ABI 入口不变
+    do {
+        let wallH = SafetyManualClock(1_766_900_000.123)
+        let sinkH = MockLocalSafetySink(label: "json")
+        let unit = MatchRoomSafetyAdapter(sink: sinkH, now: { 100 }, wallClockNow: { wallH.now() })
+        unit.activateHostRoom(roomID: roomID, membershipID: safetyMembership(1))
+        let input = RoomV2StateInput(
+            roomID: roomID.rawValue, roomCode: "005830", hostMemberID: 1, localMemberID: 1, revision: 1,
+            updatedAtMs: unit.localRoomObservation().updatedAtMs, hostFresh: true,
+            members: [RoomV2MemberInput(
+                memberID: 1, deviceID: "7f0a9e4c-0f5f-4b1e-a1e0-1f7c4a7a0f31", displayName: "Host",
+                os: RoomViewOS(family: "macOS", version: "26.2"), station: nil, ready: false,
+                presenceState: .online, freshHeartbeat: true, emergency: unit.localV2EmergencyInput())],
+            localObservation: unit.localRoomObservation())
+        let view = RoomStateViewBuilder.buildFromV2(input)
+        let object = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(view))) as? [String: Any]
+        check((object?["updatedAtMs"] as? String) == "1766900000123", "P5 view updatedAtMs is the exact Unix ms decimal string")
+        let member = (object?["members"] as? [[String: Any]])?.first
+        check(((member?["emergency"] as? [String: Any])?["updatedAtMs"] as? String) == "1766900000123"
+              && ((member?["emergency"] as? [String: Any])?["evidence"] as? String) == "localDirect",
+              "P5 member emergency carries the Unix ms decimal string with localDirect evidence")
+        // 墙钟无效 → JSON 显式 null（room.ts 与 PracticeRoomTopology 都把 null 当未知）
+        let brokenEmergency = MatchRoomSafetyAdapter(sink: sinkH, wallClockNow: { .nan }).localV2EmergencyInput()
+        let brokenView = RoomViewEmergency(state: brokenEmergency.state.rawValue,
+                                           evidence: MatchRoomEmergencyEvidence.localDirect.rawValue,
+                                           originMemberID: brokenEmergency.originMemberID,
+                                           incidentSequence: brokenEmergency.incidentSequence.map(RoomUInt64Decimal.encode),
+                                           updatedAtMs: brokenEmergency.updatedAtMs.map(RoomUInt64Decimal.encode),
+                                           stale: false, lastKnownState: brokenEmergency.lastKnownState?.rawValue)
+        let brokenObject = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(brokenView))) as? [String: Any]
+        check(brokenObject?["updatedAtMs"] is NSNull && (brokenObject?["state"] as? String) == "notLatched",
+              "invalid wall clock encodes updatedAtMs as explicit JSON null while the state stays truthful")
+        // C ABI：空指针仍返回 NULL；真实 core 的空闲视图仍是 schemaVersion 2 + 显式 null
+        check(ds_core_room_view_json(nil) == nil, "ds_core_room_view_json(nil) still returns NULL")
+        let bridge = CoreBridge(room: MatchRoomConfiguration(port: 0, bind: .loopback))
+        defer { bridge.stop() }
+        let pointer = OpaquePointer(Unmanaged.passUnretained(bridge).toOpaque())
+        var idle: [String: Any]?
+        if let cstr = ds_core_room_view_json(pointer) {
+            idle = (try? JSONSerialization.jsonObject(with: Data(String(cString: cstr).utf8))) as? [String: Any]
+            ds_core_free_string(cstr)
+        }
+        check((idle?["schemaVersion"] as? Int) == 2 && idle?["updatedAtMs"] is NSNull && (idle?["protocol"] as? String) == "none",
+              "C ABI ds_core_room_view_json still returns the idle schemaVersion 2 view with explicit null updatedAtMs")
+    }
+
+    // I. 静态守卫：墙钟只在三个只读投影里读取，绝不进 safetyLock，也绝不进任何安全判断
+    verifySafetyAdapterWallClockGuard()
+}
+
+private func verifySafetyAdapterWallClockGuard() {
+    let root = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    guard let source = try? String(contentsOf: root.appendingPathComponent("Sources/DSCoreFFI/MatchRoomSafetyAdapter.swift"), encoding: .utf8) else {
+        check(false, "读取 MatchRoomSafetyAdapter.swift 失败")
+        return
+    }
+    let code = source.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" })
+        .map { line in line.range(of: "//").map { String(line[..<$0.lowerBound]) } ?? String(line) }
+        .joined(separator: "\n")
+    let lockMarkers = ["withSafetyLock {", "withSafetyLock { ()"]
+    // 负样本自检：把墙钟读数放进安全锁，守卫必须抓到；放进投影函数则不在锁内
+    let badSample = "func a() {\n    withSafetyLock {\n        _ = currentWallClockMillis()\n        _ = wallClockNow()\n        _ = Date()\n    }\n}\n"
+    check(safetyAdapterCallsInsideBlock(badSample, needle: "currentWallClockMillis(", lockMarkers: lockMarkers) == 1
+          && safetyAdapterCallsInsideBlock(badSample, needle: "wallClockNow(", lockMarkers: lockMarkers) == 1
+          && safetyAdapterCallsInsideBlock(badSample, needle: "Date(", lockMarkers: lockMarkers) == 1,
+          "wall clock guard self-check: a wall clock read inside withSafetyLock is caught")
+    check(safetyAdapterCallsInsideBlock(code, needle: "currentWallClockMillis(", lockMarkers: lockMarkers) == 0,
+          "MatchRoomSafetyAdapter.swift never reads the wall clock inside withSafetyLock")
+    check(safetyAdapterCallsInsideBlock(code, needle: "wallClockNow(", lockMarkers: lockMarkers) == 0,
+          "MatchRoomSafetyAdapter.swift never evaluates the wall clock closure inside withSafetyLock")
+    check(safetyAdapterCallsInsideBlock(code, needle: "Date(", lockMarkers: lockMarkers) == 0,
+          "MatchRoomSafetyAdapter.swift never constructs a Date inside withSafetyLock")
+    // 白名单：墙钟换算只出现在三个只读投影里；墙钟闭包只在换算函数里调用；Date() 只在 init 的默认值里
+    // 负样本自检：把墙钟读取放进别的函数，归属守卫必须把它算到那个函数名下
+    let misplaced = "func someSafetyDecision() {\n    let t = currentWallClockMillis()\n}\nfunc localRoomObservation() {\n    _ = currentWallClockMillis()\n}\n"
+    check(safetyAdapterEnclosingFunctions(misplaced, needle: "currentWallClockMillis(") == ["someSafetyDecision", "localRoomObservation"],
+          "enclosing-function guard self-check: a wall clock read in any other function is attributed to it")
+    let converters = Set(safetyAdapterEnclosingFunctions(code, needle: "currentWallClockMillis("))
+    check(converters == ["localV2EmergencyInput", "peerV2EmergencyInput", "localRoomObservation"],
+          "currentWallClockMillis is only read by the three read-only projections (got \(converters.sorted()))")
+    check(Set(safetyAdapterEnclosingFunctions(code, needle: "wallClockNow(")) == ["currentWallClockMillis"],
+          "the wall clock closure is only evaluated inside currentWallClockMillis")
+    check(Set(safetyAdapterEnclosingFunctions(code, needle: "Date(")) == ["init"],
+          "Date() only appears as the default wall clock in init")
+    // 单调时钟默认值仍是 uptime；updatedAtMs 三个投影之外没人碰 currentClockMillis
+    check(!code.contains("currentClockMillis("), "the old monotonic-to-updatedAtMs conversion is gone")
 }

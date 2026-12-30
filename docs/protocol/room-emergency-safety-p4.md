@@ -41,6 +41,33 @@
 - **P5 只读状态契约（`RoomStatusContract.swift`）**：通过 `localV2EmergencyInput()`、`peerV2EmergencyInput(for:)`、`localRoomViewEmergency()`、`localRoomObservation()` 与 `readOnlySafetySnapshot()` 输出只读状态；UInt64 标识全部编码为十进制字符串，完全隔离期间明确标为 `partitionedLocalOnly`，不伪造远端收到急停。
 - **独立安全回归**：`MatchRoomSafetyAdapter` 支持注入可控时钟、自定义 `MatchRoomLocalSafetySink` 与可阻塞的 `MatchRoomEmergencyTransportPort`，同时提供对接真实 `CoreBridge` 的 `CoreBridgeRoomSafetySink`。
 
+## 时间字段与时钟域
+
+ADR-0031 第 4 节：跨电脑单调时钟不能直接比较，单调时间不能当时间戳。适配器因此持有两把分别注入的时钟，各管一件事（Issue #583）。
+
+| 时钟 | 默认来源 | 注入口 | 只用来做什么 |
+| --- | --- | --- | --- |
+| 单调时钟 | `DispatchTime` 的开机运行时间（秒），与 `MatchRoomSystemClock` 同源 | `now:` | `currentClockSeconds`；期限、顺序类调用方 |
+| 墙钟 | `Date().timeIntervalSince1970`（Unix 秒） | `wallClockNow:` | 三个只读投影里的 `updatedAtMs` |
+
+对外时间戳只有一个来源：
+
+| 字段 | 产生处 | 时钟域 | 取值规则 |
+| --- | --- | --- | --- |
+| `localV2EmergencyInput().updatedAtMs` | 本机急停观测 | 墙钟，Unix 毫秒 | 观测时刻的墙钟 |
+| `peerV2EmergencyInput(for:).updatedAtMs` | 远端急停观测 | 墙钟，Unix 毫秒 | 观测时刻的墙钟；从未登记的对端或状态未知时为 `nil` |
+| `localRoomObservation().updatedAtMs` | 本机机器人与锁存观测 | 墙钟，Unix 毫秒 | 观测时刻的墙钟 |
+| `localRoomViewEmergency().updatedAtMs` | 上者的 P5 视图字符串 | 墙钟，Unix 毫秒 | 同 `localV2EmergencyInput()` |
+| `currentClockSeconds` | 单调时钟读数 | 开机以来的秒 | 不是时间戳，不得写进任何对外时间字段 |
+| `triggerLocalEmergency(through:at:)` / `dispatchOutbound(_:through:at:)` 的 `at` | 调用方传入 | 调用方汇聚器的单调时钟 | 心跳期限、重放与去重，与 `MatchRoomMultilinkAggregator` 同源 |
+
+规则：
+
+- 墙钟读数是 NaN、无穷、负数，或乘 1000 后超出 UInt64，一律按契约输出 `nil`（视图里是 `null`）。不退化成 `0`，那是 1970 年；也不做 `UInt64(...)` 转换，避免陷阱。
+- 墙钟前跳、后跳或系统校时，`updatedAtMs` 忠实跟随。它是展示时间戳，可以倒退；任何锁存、失能、去重、转发和 Ready 门禁都不读它。
+- 墙钟只在三个只读投影里读取，且在所有安全锁之外。静态守卫盯着这两条，并有负样本自检。
+- 本节只覆盖 P4 适配器。v1 正式路径里 `CoreBridge` 与 `MatchRoomBridge` 写出的 `updatedAtMs` 默认仍是开机毫秒，由 Issue #628 跟踪。
+
 ## 实测范围与未验证边界
 
 本轮已在离线单机环境通过以下软件与回环验证：
@@ -51,6 +78,7 @@
 - 本机人工复位去重保留、同源乱序、房间销毁保持锁存、多线程复位与急停竞态压测（`matchRoomSafetyManualResetBoundary`）；
 - 六类停机语义、停机键真值表、真实 `CoreBridge` + `DSClient` 回环 NI 应答器与 `AISimRobot` 人类 Space 最高停机权限（`matchRoomSafetyStopSemanticsAndCoreLoop`）；
 - P4 → P5 `RoomStateViewBuilder.buildFromV2` 只读投影与 JSON 契约（`matchRoomSafetyReadOnlyContract`）；
+- 时间域：默认时钟与分别注入、墙钟前跳 / 后跳、极端与无法换算的读数、本机锁存 / 远端锁存 / 未知 / 离线 / 复位 / 机器人回传急停下的输出、混乱墙钟下安全结果逐项相同、P5 JSON 与 C ABI、墙钟不进安全锁的静态守卫（`matchRoomSafetyWallClockDomain`）；
 - P1 MSRM v2 真实 50 字节急停线缆帧编码/解码、普通高序号消息不吞低序号急停、畸形帧/错房间 fail-closed、重连线缆补送、`SafetyReport` 单向只读隔离，以及 MSRM v2 线缆帧经 `CoreBridge` 驱动本机回环 NI UDP 实发失能急停帧（`matchRoomSafetyMSRMv2WireIntegration`）；
 - P2 `MatchRoomMultilinkAggregator` 与 P3 回环 TCP（`MatchRoomVersionedHostTransport` + `MatchRoomMultilinkHostAdapter` / `MatchRoomMultilinkMemberAdapter` + `MatchRoomMultilinkSafetyPort`）正式对接：六节点真实三路汇聚与先本机后转发顺序、单路 `linkDown` 与全链路/心跳超时隔离、`hostAborted` 与失联语义隔离、`clearReady` / `roomTerminated` 保持锁存、`incidentReplayBatch` 重连补送与人工复位保留去重历史、真实 P2 汇聚器经 `CoreBridge` 驱动本机回环 NI UDP 实发失能急停帧，以及真实 P3 回环 TCP 成员按 Space 触发房主经 `consumeMultilinkEffects` 锁存急停（`matchRoomSafetyP2AggregatorBridge`）。
 
