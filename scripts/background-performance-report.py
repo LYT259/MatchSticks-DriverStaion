@@ -117,6 +117,63 @@ def tx_trace_metrics(tx_records, sim_trace, window_start, window_end):
     }
 
 
+def load_resources(path):
+    try:
+        if not path.exists():
+            return None, ["resource file is missing"]
+        lines = [line for line in path.read_text().splitlines() if line.strip()]
+    except OSError as error:
+        return None, [f"resource file cannot be read: {error}"]
+    if not lines:
+        return [], ["resource file is empty"]
+    resources = []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError as error:
+            return None, [f"resource sample is invalid JSON: {error}"]
+        if not isinstance(entry, dict):
+            return None, ["resource sample is not a JSON object"]
+        resources.append(entry)
+    return resources, []
+
+
+def resource_integrity_errors(resources, window_start_epoch, window_end_epoch):
+    errors = []
+    if len(resources) < 10:
+        errors.append(f"resource sample count {len(resources)} < 10")
+    times = []
+    for index, sample in enumerate(resources):
+        value = sample.get("at")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            errors.append(f"resource sample {index} has non-numeric at")
+            return errors
+        for field in ("loadAverage1", "processCpuPercentSum"):
+            metric = sample.get(field)
+            if isinstance(metric, bool) or not isinstance(metric, (int, float)):
+                errors.append(f"resource sample {index} has non-numeric {field}")
+                return errors
+        times.append(float(value))
+    if not times:
+        return errors
+    max_gap = 0.0
+    non_monotonic = False
+    for previous, current in zip(times, times[1:]):
+        gap = current - previous
+        if gap < 0:
+            non_monotonic = True
+        max_gap = max(max_gap, gap)
+    if non_monotonic:
+        errors.append("resource sample timestamps go backwards")
+    if max_gap > 3.0:
+        errors.append(f"resource sample max interval {max_gap:.3f}s exceeds 3s")
+    if window_start_epoch is not None and times[0] > window_start_epoch + 3:
+        errors.append(f"first resource sample is {times[0] - window_start_epoch:.3f}s after window start (> 3s)")
+    if window_end_epoch is not None and times[-1] < window_end_epoch - 3:
+        errors.append(f"last resource sample is {window_end_epoch - times[-1]:.3f}s before window end (> 3s)")
+    return errors
+
+
 def report(args):
     all_records = [json.loads(line) for line in args.stats_file.read_text().splitlines() if line.strip()]
     stats_start = max(0, args.stats_start_line - 1) if args.stats_start_line else 0
@@ -156,10 +213,17 @@ def report(args):
         sim_trace = [entry for record in trace_records for entry in record.get("trace", [])]
         summary.update(tx_trace_metrics(raw_tx[tx_start:], sim_trace, records[0]["at"], records[-1]["at"]))
     resources = []
+    resource_errors = []
     if args.resource_file:
-        resources = [json.loads(line) for line in args.resource_file.read_text().splitlines() if line.strip()]
-    load_max = max((sample["loadAverage1"] for sample in resources), default=0)
-    cpu_sum_max = max((sample["processCpuPercentSum"] for sample in resources), default=0)
+        loaded_resources, load_errors = load_resources(args.resource_file)
+        resource_errors.extend(load_errors)
+        if loaded_resources is not None:
+            resources = loaded_resources
+            resource_errors.extend(resource_integrity_errors(
+                resources, args.resource_window_start_epoch, args.resource_window_end_epoch
+            ))
+    load_max = max((sample.get("loadAverage1", 0) for sample in resources), default=0)
+    cpu_sum_max = max((sample.get("processCpuPercentSum", 0) for sample in resources), default=0)
     contention = args.logical_cpu_count > 0 and (
         load_max >= args.logical_cpu_count or cpu_sum_max >= args.logical_cpu_count * 80
     )
@@ -172,6 +236,7 @@ def report(args):
         "resourceContentionEvidence": contention,
     })
     diagnostic_errors = []
+    diagnostic_errors.extend(resource_errors)
     if summary["rawUdpObservationWindowSeconds"] < 4:
         diagnostic_errors.append("raw UDP observation window is too short")
     if args.require_packet_trace and summary["packetIntervalCount"] == 0:
@@ -215,6 +280,8 @@ def main():
     parser.add_argument("--tx-trace-file", type=Path)
     parser.add_argument("--tx-trace-start-line", type=int, default=0)
     parser.add_argument("--resource-file", type=Path)
+    parser.add_argument("--resource-window-start-epoch", type=float)
+    parser.add_argument("--resource-window-end-epoch", type=float)
     parser.add_argument("--logical-cpu-count", type=int, default=0)
     parser.add_argument("--controlled-load-workers", type=int, default=0)
     parser.add_argument("--output", type=Path, required=True)

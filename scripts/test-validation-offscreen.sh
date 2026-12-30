@@ -31,7 +31,7 @@ assert_absent() {
 }
 
 echo "== 1. Shell 语法检查 =="
-for script in scripts/test-ui.sh scripts/test-star-link.sh scripts/test-tauri-shell.sh scripts/test-background-performance.sh scripts/test-validation-offscreen.sh; do
+for script in scripts/test-ui.sh scripts/test-star-link.sh scripts/test-tauri-shell.sh scripts/test-background-performance.sh scripts/resource-monitor.sh scripts/test-validation-offscreen.sh; do
     if bash -n "$script"; then
         ok "语法通过：$script"
     else
@@ -79,6 +79,20 @@ assert_absent "test-background-performance.sh 清理阶段不再调用 set visib
 assert_contains "test-background-performance.sh 保留真实隐藏窗口步骤" scripts/test-background-performance.sh "to false"
 assert_contains "test-background-performance.sh 保留 185 秒观测（180 + 5）" scripts/test-background-performance.sh "sleep 180"
 assert_contains "test-background-performance.sh 保留 185 秒观测尾段" scripts/test-background-performance.sh "sleep 5"
+assert_contains "test-background-performance.sh 接入独立资源监视库" scripts/test-background-performance.sh "source scripts/resource-monitor.sh"
+assert_absent "test-background-performance.sh 不再内联无界资源监视函数" scripts/test-background-performance.sh "resource_monitor() {"
+assert_contains "test-background-performance.sh 退出清理先停监视且不因停监视失败跳过放锁" scripts/test-background-performance.sh "stop_resource_monitor || true"
+assert_contains "test-background-performance.sh 给报告传资源窗口终点时间戳" scripts/test-background-performance.sh '--resource-window-end-epoch "$RESOURCE_WINDOW_END_EPOCH"'
+assert_contains "resource-monitor.sh 提供停止文件明确停止机制" scripts/resource-monitor.sh "resources.monitor.stop"
+assert_contains "resource-monitor.sh 提供有界宽限循环" scripts/resource-monitor.sh 'while [ "$i" -lt "$ticks" ]'
+assert_contains "resource-monitor.sh 提供 KILL 有界兜底" scripts/resource-monitor.sh "kill -KILL"
+assert_contains "resource-monitor.sh 提供父进程死亡自清" scripts/resource-monitor.sh "parent-dead"
+assert_absent "resource-monitor.sh 库文件不调用退出保护安装器" scripts/resource-monitor.sh "matchsticks_exit_guard_install"
+if grep -v '^[[:space:]]*#' scripts/resource-monitor.sh | grep -q 'EXIT'; then
+    bad "resource-monitor.sh 库文件不安装 EXIT trap"
+else
+    ok "resource-monitor.sh 库文件不安装 EXIT trap"
+fi
 
 echo
 echo "离屏防回归守卫：${PASS} 项通过，${FAIL} 项失败"

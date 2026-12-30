@@ -161,10 +161,16 @@ summary = json.loads(Path(sys.argv[1]).read_text())
 assert summary["classification"] == "diagnostic-incomplete", summary
 PY
 
-cat >"$WORK/resources.jsonl" <<'EOF'
-{"at":1,"loadAverage1":30.0,"processCpuPercentSum":1600.0}
-{"at":2,"loadAverage1":31.0,"processCpuPercentSum":1650.0}
-EOF
+python3 - "$WORK/resources.jsonl" <<'PY'
+import json
+import sys
+from pathlib import Path
+rows = [
+    {"at": i, "loadAverage1": 31.0, "processCpuPercentSum": 1650.0}
+    for i in range(13)
+]
+Path(sys.argv[1]).write_text("".join(json.dumps(row) + "\n" for row in rows))
+PY
 set +e
 python3 scripts/background-performance-report.py \
     --stats-file "$WORK/sim-stats.jsonl" \
@@ -173,6 +179,8 @@ python3 scripts/background-performance-report.py \
     --log-start-line 0 \
     --final-log-start-line 3 \
     --resource-file "$WORK/resources.jsonl" \
+    --resource-window-start-epoch 0 \
+    --resource-window-end-epoch 12 \
     --logical-cpu-count 15 \
     --controlled-load-workers 30 \
     --output "$WORK/resource-summary.json" >"$WORK/resource-report.out" 2>&1
@@ -192,6 +200,100 @@ assert summary["loadAverage1Max"] == 31, summary
 assert summary["processCpuPercentSumMax"] == 1650, summary
 assert summary["watchdogTrips"] == 1, summary
 PY
+
+# 资源采样完整性硬门（#597）：窗口边界与 resources.jsonl 同为 date +%s epoch 秒，同域比较首末覆盖与间隙。
+# 基线 UDP 与逐包 trace 全部达标，确保负向用例只可能因资源采样完整性判 diagnostic-incomplete。
+RBASE="$WORK/resource-gate"
+mkdir -p "$RBASE"
+RS=1700000000
+RE=$((RS + 185))
+python3 - "$RBASE" "$RS" "$RE" <<'PY'
+import json
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+rs, re_ = int(sys.argv[2]), int(sys.argv[3])
+rows = []
+seq = 500
+for i in range(186):
+    at = 100.0 + i
+    trace = []
+    for j in range(1, 51):
+        trace.append({"at": round(at - 1.0 + j * 0.02, 6), "seq": seq})
+        seq = (seq + 1) & 0xFFFF
+    rows.append({"at": at, "packets": (i + 1) * 50, "trace": trace})
+(root / "stats.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+(root / "app.log").write_text("")
+
+def dump(name, times, load=3.0, cpu=120.0):
+    body = "".join(
+        json.dumps({"at": t, "loadAverage1": load, "processCpuPercentSum": cpu}) + "\n"
+        for t in times
+    )
+    (root / name).write_text(body)
+
+full_times = list(range(rs, re_ + 1))
+dump("complete.jsonl", full_times)
+dump("few.jsonl", full_times[:8])
+dump("late-first.jsonl", list(range(rs + 5, re_ + 1)))
+dump("early-last.jsonl", list(range(rs, rs + 41)))
+gap_times = [t for t in full_times if not (rs + 40 <= t < rs + 45)]
+dump("big-gap.jsonl", gap_times)
+dump("backwards.jsonl", full_times[:20] + [full_times[18]] + full_times[20:])
+(root / "empty.jsonl").write_text("")
+(root / "bad-json.jsonl").write_text('{"at":1700000000,"loadAverage1":3,"processCpuPercentSum":100}\nnot-json\n')
+PY
+
+run_resource_case() { # $1=名称 $2=资源文件路径 $3=期望 rc（0 或 1） $4=期望 classification
+    local name="$1"
+    local res="$2"
+    local want_rc="$3"
+    local want_class="$4"
+    local out="$RBASE/${name}.summary.json"
+    local rc
+    set +e
+    python3 scripts/background-performance-report.py \
+        --stats-file "$RBASE/stats.jsonl" \
+        --log-file "$RBASE/app.log" \
+        --stats-start-line 0 \
+        --log-start-line 0 \
+        --final-log-start-line 0 \
+        --require-packet-trace \
+        --resource-file "$res" \
+        --resource-window-start-epoch "$RS" \
+        --resource-window-end-epoch "$RE" \
+        --logical-cpu-count 10 \
+        --controlled-load-workers 0 \
+        --output "$out" >"$RBASE/$name.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -eq "$want_rc" ] || { echo "资源完整性用例 $name 退出码期望 ${want_rc}，实际 $rc" >&2; cat "$RBASE/$name.out" >&2; exit 1; }
+    python3 - "$out" "$want_class" "$name" <<'PY'
+import json
+import sys
+from pathlib import Path
+summary = json.loads(Path(sys.argv[1]).read_text())
+want = sys.argv[2]
+name = sys.argv[3]
+assert summary["classification"] == want, (name, summary["classification"], summary.get("diagnosticErrors"))
+assert "resourceSamples" in summary and "resourceContentionEvidence" in summary, summary.keys()
+if want == "passed":
+    assert summary["diagnosticErrors"] == [] and summary["errors"] == [], summary
+    assert len(summary["resourceSamples"]) == 186, len(summary["resourceSamples"])
+else:
+    assert summary["diagnosticErrors"], (name, "diagnostic-incomplete 必须有诊断错误说明")
+PY
+}
+
+run_resource_case complete "$RBASE/complete.jsonl" 0 passed
+run_resource_case missing "$RBASE/does-not-exist.jsonl" 1 diagnostic-incomplete
+run_resource_case empty "$RBASE/empty.jsonl" 1 diagnostic-incomplete
+run_resource_case few "$RBASE/few.jsonl" 1 diagnostic-incomplete
+run_resource_case late-first "$RBASE/late-first.jsonl" 1 diagnostic-incomplete
+run_resource_case early-last "$RBASE/early-last.jsonl" 1 diagnostic-incomplete
+run_resource_case big-gap "$RBASE/big-gap.jsonl" 1 diagnostic-incomplete
+run_resource_case backwards "$RBASE/backwards.jsonl" 1 diagnostic-incomplete
+run_resource_case bad-json "$RBASE/bad-json.jsonl" 1 diagnostic-incomplete
 
 python3 - <<'PY'
 from pathlib import Path
@@ -217,6 +319,25 @@ final_enabled_assert = script.index('printf \'%s\' "$STATUS" | grep -q \'"enable
 assert report_at < final_enabled_assert
 assert "REPORT_STATUS=$?" in script
 assert 'exit "$REPORT_STATUS"' in script
+assert "source scripts/resource-monitor.sh" in script
+assert "resource_monitor() {" not in script
+assert "stop_resource_monitor() {" not in script
+assert "sample_resources() {" not in script
+assert "stop_resource_monitor || true" in script
+assert '--resource-window-start-epoch "$RESOURCE_WINDOW_START_EPOCH"' in script
+assert '--resource-window-end-epoch "$RESOURCE_WINDOW_END_EPOCH"' in script
+assert script.index('RESOURCE_WINDOW_START_EPOCH="$(date +%s)"') < warmup
+assert script.index('RESOURCE_WINDOW_END_EPOCH="$(date +%s)"') > script.index("sleep 5", warmup)
+lib = Path("scripts/resource-monitor.sh").read_text()
+assert "resources.monitor.stop" in lib
+assert "kill -KILL" in lib
+assert 'while [ "$i" -lt "$ticks" ]' in lib
+assert "parent-dead" in lib and "max-lifetime" in lib
+assert "EXIT" not in "\n".join(line for line in lib.splitlines() if "trap " in line)
+rep = Path("scripts/background-performance-report.py").read_text()
+assert "def resource_integrity_errors(" in rep
+assert "resource sample max interval" in rep
+assert "diagnostic_errors.extend(resource_errors)" in rep
 sim = Path("Sources/MatchSticksDriverStaionSim/main.swift").read_text()
 assert "PacketTraceRecorder(enabled: args.packetTrace && args.statsFile != nil)" in sim
 PY
