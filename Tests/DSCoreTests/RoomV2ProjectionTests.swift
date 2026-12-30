@@ -1378,3 +1378,267 @@ private enum RoomV2V1Golden {
     static let legacyV2 =
         "{\"localMemberID\":1,\"members\":[{\"device\":{\"deviceID\":null,\"displayName\":\"Host\",\"os\":{\"distribution\":null,\"family\":\"unknown\",\"version\":null}},\"emergency\":{\"evidence\":\"localDirect\",\"incidentSequence\":null,\"lastKnownState\":\"notLatched\",\"originMemberID\":null,\"stale\":false,\"state\":\"notLatched\",\"updatedAtMs\":\"9000\"},\"isHost\":true,\"memberID\":1,\"presence\":{\"evidence\":\"localDirect\",\"stale\":false,\"state\":\"online\",\"updatedAtMs\":\"1000\"},\"ready\":false,\"robot\":{\"connection\":\"connected\",\"evidence\":\"localDirect\",\"linkKind\":\"unknown\",\"stale\":false,\"updatedAtMs\":\"9000\"},\"roomLinks\":[],\"station\":null},{\"device\":{\"deviceID\":null,\"displayName\":\"Peer\",\"os\":{\"distribution\":null,\"family\":\"unknown\",\"version\":null}},\"emergency\":{\"evidence\":\"unavailable\",\"incidentSequence\":null,\"lastKnownState\":\"latched\",\"originMemberID\":null,\"stale\":false,\"state\":\"unknown\",\"updatedAtMs\":\"1000\"},\"isHost\":false,\"memberID\":2,\"presence\":{\"evidence\":\"hostReport\",\"stale\":false,\"state\":\"offline\",\"updatedAtMs\":\"1000\"},\"ready\":false,\"robot\":{\"connection\":\"unknown\",\"evidence\":\"unavailable\",\"linkKind\":\"unknown\",\"stale\":false,\"updatedAtMs\":null},\"roomLinks\":[],\"station\":0}],\"protocol\":\"msrm-v2\",\"revision\":\"3\",\"roomCode\":\"009900\",\"roomID\":\"777\",\"schemaVersion\":2,\"source\":\"v2Authority\",\"stale\":false,\"updatedAtMs\":\"1000\"}"
 }
+
+// MARK: 12. #611：房主证据失效后不再把旧 Ready 输出为当前 Ready（覆盖项 1–8）
+
+/// 视图里逐人的「成员号:ready」，便于比较与失败信息。
+private func projReadyMap(_ view: RoomStateView) -> String {
+    view.members.map { "\($0.memberID):\($0.ready)" }.joined(separator: " ")
+}
+
+/// JSON 里逐人的 ready。SwiftUI 与 Tauri 两个界面都直接读这个键，不另算。
+private func projReadyFlags(_ view: RoomStateView) -> [Bool?]? {
+    (projJSON(view)["members"] as? [[String: Any]])?.map { $0["ready"] as? Bool }
+}
+
+/// 房主证据有效时，成员观察者的 Ready 与房主权威逐人一致；房主证据失效时全部为 false。
+/// 只在状态已稳定的时刻调用（poll 之后、重连握手完成之后）；poll 之前房主自己还没清 Ready，各视角允许暂时不同。
+private func checkReadyAgainstAuthority(_ net: ProjNet, _ label: String) {
+    let authority = projProject(net, projHost).view.members.map(\.ready)
+    for viewer in net.members {
+        let projection = projProject(net, viewer)
+        let expected = projection.hostFresh ? authority : authority.map { _ in false }
+        check(projection.view.members.map(\.ready) == expected,
+              "\(label)：观察者 \(viewer.rawValue) 的 Ready 与房主权威一致（房主证据\(projection.hostFresh ? "有效" : "失效")；实际 \(projReadyMap(projection.view))，房主权威 \(authority)）")
+    }
+}
+
+func roomStatusContractP2ProjectionHostLossReadyTests() {
+    let m2 = projMember(2)
+    let m3 = projMember(3)
+
+    /// 按 #611 原始复现步骤搭网：成员 2 = 红 2、成员 3 = 蓝 2，两人先后 Ready。
+    /// 第二项是成员 3 Ready 那一刻房主广播快照所用的 messageID，后面原样重放这份旧快照。
+    func readyNet() -> (net: ProjNet, oldSnapshotMessageID: UInt64) {
+        let net = ProjNet(memberCount: 2)
+        net.hostApply { $0.assigning(m2, to: .red2) }
+        net.hostApply { $0.assigning(m3, to: .blue2) }
+        net.step()
+        net.memberSend(m2, .ready, .readyRequest(true))
+        net.step()
+        let oldSnapshotMessageID = net.nodes[projHost]!.nextOutgoingMessageID
+        net.memberSend(m3, .ready, .readyRequest(true))
+        net.step()
+        return (net, oldSnapshotMessageID)
+    }
+
+    // ───── A. 房主正常、多名成员 Ready（覆盖项 1 / 8）
+    let (net, _) = readyNet()
+    check(projReadyMap(projProject(net, projHost).view) == "1:false 2:true 3:true",
+          "#611 夹具：房主视角成员 2、3 都 Ready（\(projReadyMap(projProject(net, projHost).view))）")
+    check(net.nodes[m3]!.peerSnapshot(for: m2) == nil && net.nodes[m2]!.peerSnapshot(for: m3) == nil,
+          "#611 夹具：成员之间没有对方的 peerSnapshot（星形拓扑，成员只连房主）")
+    let view3 = projProject(net, m3)
+    check(view3.hostFresh && view3.view.stale == false && projReadyMap(view3.view) == "1:false 2:true 3:true",
+          "#611 房主正常：成员 3 视角下成员 2 的 Ready 来自房主权威（没有本地快照也成立），本机 Ready 与权威一致（\(projReadyMap(view3.view))）")
+    check(projMember(view3.view, 2)!.presence.state == "unknown" && projMember(view3.view, 2)!.ready,
+          "#611 房主正常：第三方成员的 presence 仍是 unknown（没有观测来源），但 Ready 取自房主权威")
+    check(projReadyMap(projProject(net, m2).view) == "1:false 2:true 3:true",
+          "#611 房主正常：成员 2 视角与成员 3 一致（\(projReadyMap(projProject(net, m2).view))）")
+    check(projReadyFlags(view3.view) == [false, true, true],
+          "#611 JSON：两个界面直接读取的 members[].ready 与视图一致")
+    checkReadyAgainstAuthority(net, "#611 房主正常")
+
+    // ───── B. 房主心跳已过期、尚未 poll（覆盖项 2 / 4；#611 步骤 2–3）
+    net.silent.insert(projHost)
+    net.advance(0.9)
+    let before = projProject(net, m3)
+    check(!before.hostFresh && before.view.stale == true
+              && projHas(before.diagnostics) { if case .hostUnreachable(.heartbeatExpired) = $0 { return true }; return false },
+          "#611 夹具：房主心跳过期、尚未 poll，成员 3 的房主证据已失效")
+    check(projReadyMap(before.view) == "1:false 2:false 3:false",
+          "#611 未 poll：房主证据失效后没有任何成员仍显示 Ready（本机与没有本地快照的成员 2 都不再沿用旧权威；实际 \(projReadyMap(before.view))）")
+    check(before.input?.members.map(\.ready) == [false, false, false],
+          "#611 未 poll：交给 buildFromV2 的输入同样不带旧 Ready")
+    check(projReadyFlags(before.view) == [false, false, false] && (projJSON(before.view)["stale"] as? Bool) == true,
+          "#611 JSON：stale = true 时 members[].ready 全为 false（实际 \(String(describing: projReadyFlags(before.view)))）")
+    check(net.nodes[m3]!.localSnapshot.isReady
+              && net.nodes[m3]!.confirmedState!.readyMembers.contains(m2)
+              && net.nodes[m3]!.confirmedState!.readyMembers.contains(m3)
+              && net.nodes[m3]!.peerSnapshot(for: projHost)?.presence == .online,
+          "#611 只读：投影没有替汇聚器清 Ready（本机 localReady、权威 readyMembers 与房主的 P2 presence 都还是旧值，留给 poll 处理）")
+    check(projReadyMap(projProject(net, m2).view) == "1:false 2:false 3:false",
+          "#611 未 poll：成员 2 视角同样不保留旧 Ready（实际 \(projReadyMap(projProject(net, m2).view))）")
+
+    // ───── C. poll 后确认房主失联（覆盖项 3；#611 步骤 4）
+    net.pollAll()
+    let after = projProject(net, m3)
+    check(net.nodes[m3]!.localSnapshot.isReady == false && net.nodes[m3]!.peerSnapshot(for: projHost)?.presence == .offline,
+          "#611 夹具：poll 后汇聚器确认房主失联并清了本机 Ready")
+    check(projReadyMap(after.view) == "1:false 2:false 3:false",
+          "#611 poll 后：确认房主失联后，没有本地快照的成员 2 不再显示旧 Ready（实际 \(projReadyMap(after.view))）")
+    check(projComparable(after.view) == projComparable(before.view),
+          "#611 poll 前后视图一致：只读判定与汇聚器的失联规则是同一套（poll 前 \(projReadyMap(before.view))，poll 后 \(projReadyMap(after.view))）")
+    check(projReadyFlags(after.view) == [false, false, false], "#611 JSON：poll 后 members[].ready 仍全为 false")
+    checkReadyAgainstAuthority(net, "#611 poll 后")
+
+    // ───── D. 断线 → poll → 重连 → 旧消息迟到 → 重新确认（覆盖项 5 / 6 / 7 / 8）
+    let (rejoinNet, oldSnapshotMessageID) = readyNet()
+    check(projReadyMap(projProject(rejoinNet, projHost).view) == "1:false 2:true 3:true",
+          "#611 夹具：断线前房主视角两人 Ready")
+    let oldState = rejoinNet.nodes[projHost]!.confirmedState!
+    check(oldState.readyMembers.contains(m2) && oldState.readyMembers.contains(m3), "#611 夹具：断线前权威状态里两人都 Ready")
+    // 断线前那份「两人都 Ready」的房主快照，按房主当时的键与载荷重建，稍后原样重放。
+    let oldSnapshot = ProjMSRM.Message(
+        direction: .hostToMember,
+        key: ProjMSRM.MessageKey(roomID: rejoinNet.roomID, senderID: projHost, membershipID: projMembership(projHost),
+                                 attachmentID: 1, messageID: oldSnapshotMessageID),
+        kind: .snapshot, revision: oldState.revision, stateFingerprint: oldState.fingerprint, body: .state(oldState))
+    let oldFrame = projEncode(.ordinary(oldSnapshot))
+
+    // 成员 3 到房主的全部路径断开：只读投影立即判定房主证据失效（未 poll）。
+    for kind in ProjKind.allCases { for path in rejoinNet.hostPaths(for: m3, kind: kind) { rejoinNet.dropPath(host: path) } }
+    let cut = projProject(rejoinNet, m3)
+    check(!cut.hostFresh && cut.view.stale == true
+              && projHas(cut.diagnostics) { if case .hostUnreachable(.allLinksLost) = $0 { return true }; return false },
+          "#611 断线：到房主的路径全部断开，成员 3 的房主证据失效（未 poll）")
+    check(projReadyMap(cut.view) == "1:false 2:false 3:false",
+          "#611 断线：成员 3 视角下没有任何 Ready（实际 \(projReadyMap(cut.view))）")
+    let hostCut = projProject(rejoinNet, projHost).view
+    check(projReadyMap(hostCut) == "1:false 2:true 3:false" && hostCut.stale == false
+              && projMember(hostCut, 3)!.presence.state == "offline",
+          "#611 房主视角：只有断线的成员 3 离线并撤掉 Ready，成员 2 仍 Ready，房主自己的视图不过期（实际 \(projReadyMap(hostCut))）")
+
+    rejoinNet.pollAll()
+    let cutAfter = projProject(rejoinNet, m3)
+    check(projReadyMap(cutAfter.view) == "1:false 2:false 3:false"
+              && projComparable(cutAfter.view) == projComparable(cut.view),
+          "#611 断线后 poll：视图与 poll 前一致（\(projReadyMap(cutAfter.view))）")
+    check(!rejoinNet.nodes[m3]!.localSnapshot.isReady
+              && !rejoinNet.nodes[projHost]!.confirmedState!.readyMembers.contains(m3)
+              && rejoinNet.nodes[projHost]!.confirmedState!.readyMembers.contains(m2),
+          "#611 夹具：poll 后房主权威只清了成员 3 的 Ready，成员 2 不受影响")
+    checkReadyAgainstAuthority(rejoinNet, "#611 断线后 poll")
+
+    // 重连：经生产重连流程接回，房主证据恢复，但 Ready 不自动恢复。
+    check(rejoinNet.rejoin(m3, attachmentID: 2),
+          "#611 夹具：成员 3 经生产重连流程接回\n\(rejoinNet.trace.suffix(14).joined(separator: "\n"))")
+    rejoinNet.advance(0.3)
+    let rejoined = projProject(rejoinNet, m3)
+    check(rejoined.hostFresh && rejoined.view.stale == false, "#611 夹具：重连后房主证据恢复")
+    check(projReadyMap(rejoined.view) == "1:false 2:true 3:false",
+          "#611 重连后未重新确认：本机不恢复 Ready；成员 2 的 Ready 来自重连后新采纳的权威状态（实际 \(projReadyMap(rejoined.view))）")
+    check(projReadyFlags(rejoined.view) == [false, true, false], "#611 JSON：重连后本机 ready = false、成员 2 为 true")
+    checkReadyAgainstAuthority(rejoinNet, "#611 重连后")
+
+    // 旧消息迟到（房主 → 成员）：断线前那份「两人都 Ready」的旧快照原样重放，不复活 Ready。
+    guard let hostLink = rejoinNet.hostPaths(for: m3, kind: .ethernet).max(by: { $0.instanceID < $1.instanceID }) else {
+        check(false, "#611 夹具：重连后房主到成员 3 有以太网路径")
+        return
+    }
+    let adoptedRevision = rejoinNet.nodes[m3]!.confirmedState!.revision
+    let replayEffects = rejoinNet.dispatch(from: projHost, effects: [.enqueue(MatchRoomMultilinkPath.Outbound(
+        id: 0, link: hostLink, encoded: oldFrame, isCritical: true, enqueuedAt: rejoinNet.now))])
+    let replayAccepted = replayEffects.contains { if case .accepted = $0 { return true }; return false }
+    let replayDiscarded = replayEffects.contains {
+        if case .duplicate = $0 { return true }
+        if case .late = $0 { return true }
+        return false
+    }
+    check(!replayAccepted && replayDiscarded
+              && projReadyMap(projProject(rejoinNet, m3).view) == "1:false 2:true 3:false"
+              && rejoinNet.nodes[m3]!.confirmedState!.revision == adoptedRevision,
+          "#611 旧消息迟到：断线前的旧快照被生产汇聚器按重复 / 迟到丢弃，视图与已采纳的权威状态都不变（效果 \(replayEffects.map { String(describing: $0) }.prefix(3))）")
+
+    // 旧消息迟到（成员 → 房主）：成员 3 旧 attachment 的 Ready 被判迟到，房主权威与视图不变。
+    let staleKey = ProjMSRM.MessageKey(roomID: rejoinNet.roomID, senderID: m3, membershipID: projMembership(m3),
+                                       attachmentID: 1, messageID: 900)
+    let staleReady = ProjMSRM.Message(direction: .memberToHost, key: staleKey, kind: .ready,
+                                      revision: 0, stateFingerprint: 0, body: .readyRequest(true))
+    let lateEffects = rejoinNet.injectToHost(projEncode(.ordinary(staleReady)), from: m3, kind: .ethernet)
+    check(lateEffects.contains { if case .late(_, let reason) = $0 { return reason == "oldAttachment" }; return false }
+              && projReadyMap(projProject(rejoinNet, projHost).view) == "1:false 2:true 3:false",
+          "#611 旧消息迟到：旧 attachment 的 Ready 不改变房主权威与视图（效果 \(lateEffects.map { String(describing: $0) }.prefix(3))）")
+
+    // 重新确认：本机重新确认之前，即使房主权威里有本机也不算 Ready；确认后跟随权威恢复。
+    check(projMember(projProject(rejoinNet, m3).view, 3)!.ready == false, "#611 重新确认前：本机仍未 Ready")
+    var node3 = rejoinNet.nodes[m3]!
+    check(node3.acknowledgeLocalReady(), "#611 夹具：成员 3 本机重新确认 Ready 资格")
+    rejoinNet.nodes[m3] = node3
+    check(projReadyMap(projProject(rejoinNet, m3).view) == "1:false 2:true 3:false",
+          "#611 重新确认后、房主尚未采纳之前：本机仍未 Ready")
+    rejoinNet.memberSend(m3, .ready, .readyRequest(true))
+    rejoinNet.step()
+    let confirmed = projProject(rejoinNet, m3)
+    check(confirmed.hostFresh && confirmed.view.stale == false && projReadyMap(confirmed.view) == "1:false 2:true 3:true",
+          "#611 新鲜权威状态恢复后：重新确认的 Ready 正常显示（实际 \(projReadyMap(confirmed.view))）")
+    check(projReadyFlags(confirmed.view) == [false, true, true], "#611 JSON：恢复后的 Ready 与视图一致")
+    checkReadyAgainstAuthority(rejoinNet, "#611 重新确认后")
+}
+
+// MARK: 13. #611 契约层：buildFromV2 在房主证据失效时不输出 Ready
+
+/// 成员 3 的视角、房主证据已失效：成员 2 与本机在上一次权威状态里都是 Ready，到房主的路径已 down。
+/// 固定输入、不带时钟；它产出的规范化 JSON 同时钉在 SwiftUI 与 Tauri 两个界面的测试里（RoomV2HostLostReadyGolden）。
+private func projHostLostReadyInput() -> RoomV2StateInput {
+    let idle = RoomLocalObservation(robotCommState: "idle", localEstopLatched: false, updatedAtMs: 21_000)
+    return RoomV2StateInput(
+        roomID: 777, roomCode: "009900", hostMemberID: 1, localMemberID: 3, revision: 19, updatedAtMs: 20_000,
+        hostFresh: false,
+        members: [
+            RoomV2MemberInput(
+                memberID: 1, deviceID: "11111111-1111-4111-8111-111111111111", displayName: "Host",
+                os: RoomViewOS(family: "macOS", version: "15.2", distribution: nil), station: .red1, ready: false,
+                presenceState: .online, freshHeartbeat: true,
+                links: [RoomV2LinkInput(peerMemberID: 3, kind: .ethernet, state: .down)],
+                robot: nil, emergency: nil),
+            RoomV2MemberInput(
+                memberID: 2, deviceID: "22222222-2222-4222-8222-222222222222", displayName: "Peer",
+                os: .unknown, station: .blue1, ready: true, presenceState: .unknown),
+            RoomV2MemberInput(
+                memberID: 3, deviceID: "33333333-3333-4333-8333-333333333333", displayName: "Local Member",
+                os: RoomViewOS(family: "linux", version: "24.04", distribution: "ubuntu"), station: .blue2,
+                ready: true, presenceState: .online,
+                links: [RoomV2LinkInput(peerMemberID: 1, kind: .ethernet, state: .down)]),
+        ],
+        localObservation: idle)
+}
+
+func roomStatusContractV2HostLostReadyInvariantTests() {
+    // 成员视角、房主证据失效：调用方即使仍把 ready 传成 true，契约也不输出任何 Ready。
+    let lost = RoomStateViewBuilder.buildFromV2(projHostLostReadyInput())
+    check(lost.stale == true && projReadyMap(lost) == "1:false 2:false 3:false",
+          "#611 契约兜底：hostFresh = false 时 buildFromV2 不输出 Ready，即使输入里 ready 仍为 true（实际 \(projReadyMap(lost))）")
+    check(projReadyFlags(lost) == [false, false, false] && (projJSON(lost)["stale"] as? Bool) == true,
+          "#611 契约兜底：JSON 里 stale = true 且 members[].ready 全为 false")
+    check(lost.members[2].presence.state == "online" && lost.members[2].presence.evidence == "localDirect"
+              && lost.members[2].robot.connection == "disconnected" && lost.members[2].emergency.state == "notLatched",
+          "#611 契约兜底：只降 Ready，本机的在线 / 机器人 / 急停仍是本机直接事实")
+    check(lost.members[0].presence.state == "unknown" && lost.members[1].presence.state == "unknown"
+              && lost.members[0].roomLinks.allSatisfy { $0.state == "down" && $0.stale },
+          "#611 契约兜底：既有的过期降级（presence unknown、路径 down + stale）不变");
+    check(projCanonicalJSON(lost) == RoomV2HostLostReadyGolden.json,
+          "#611 契约兜底：房主证据失效视图的规范化 JSON 与三处共用的金样本一致\nACTUAL: \(projCanonicalJSON(lost))")
+    if let rawMembers = projJSON(lost)["members"] as? [[String: Any]], let first = rawMembers.first {
+        check(rawMembers.count == 3 && Set(first.keys) == ["memberID", "device", "isHost", "station", "ready", "presence", "roomLinks", "robot", "emergency"],
+              "#611 契约兜底：成员对象键集合与既有契约一致（未新增字段，两个界面的解析器不用改）")
+    } else {
+        check(false, "#611 契约兜底：成员数组可解析")
+    }
+
+    // 同一组输入、房主证据有效：来自房主的第三方 Ready 与本机 Ready 照常输出。
+    var fresh = projHostLostReadyInput()
+    fresh.hostFresh = true
+    fresh.members[0].links = [RoomV2LinkInput(peerMemberID: 3, kind: .ethernet, state: .available)]
+    fresh.members[2].links = [RoomV2LinkInput(peerMemberID: 1, kind: .ethernet, state: .available)]
+    let freshView = RoomStateViewBuilder.buildFromV2(fresh)
+    check(freshView.stale == false && projReadyMap(freshView) == "1:false 2:true 3:true",
+          "#611 契约兜底：hostFresh = true 时 Ready 原样输出，不因本次修复被隐藏（实际 \(projReadyMap(freshView))）")
+
+    // 房主视角：权威在本机，不看 hostFresh。
+    var hostSide = projHostLostReadyInput()
+    hostSide.localMemberID = 1
+    hostSide.hostFresh = false
+    hostSide.members[1].presenceState = .online
+    hostSide.members[2].presenceState = .online
+    let hostView = RoomStateViewBuilder.buildFromV2(hostSide)
+    check(hostView.stale == false && projReadyMap(hostView) == "1:false 2:true 3:true",
+          "#611 契约兜底：房主端的权威在本机，hostFresh 不影响 Ready（实际 \(projReadyMap(hostView))）")
+}
+
+/// 房主证据失效视图的规范化 JSON 金样本。同一份文本钉在 SwiftUI 与 Tauri 两个界面的测试里：
+/// 三处读的是同一份契约，`members[].ready` 在 `stale = true` 时必须全为 false。
+private enum RoomV2HostLostReadyGolden {
+    static let json =
+        "{\"localMemberID\":3,\"members\":[{\"device\":{\"deviceID\":\"11111111-1111-4111-8111-111111111111\",\"displayName\":\"Host\",\"os\":{\"distribution\":null,\"family\":\"macOS\",\"version\":\"15.2\"}},\"emergency\":{\"evidence\":\"staleReport\",\"incidentSequence\":null,\"lastKnownState\":null,\"originMemberID\":null,\"stale\":true,\"state\":\"unknown\",\"updatedAtMs\":\"20000\"},\"isHost\":true,\"memberID\":1,\"presence\":{\"evidence\":\"staleReport\",\"stale\":true,\"state\":\"unknown\",\"updatedAtMs\":\"20000\"},\"ready\":false,\"robot\":{\"connection\":\"unknown\",\"evidence\":\"staleReport\",\"linkKind\":\"unknown\",\"stale\":true,\"updatedAtMs\":\"20000\"},\"roomLinks\":[{\"kind\":\"ethernet\",\"peerMemberID\":3,\"stale\":true,\"state\":\"down\",\"updatedAtMs\":\"20000\"}],\"station\":0},{\"device\":{\"deviceID\":\"22222222-2222-4222-8222-222222222222\",\"displayName\":\"Peer\",\"os\":{\"distribution\":null,\"family\":\"unknown\",\"version\":null}},\"emergency\":{\"evidence\":\"staleReport\",\"incidentSequence\":null,\"lastKnownState\":null,\"originMemberID\":null,\"stale\":true,\"state\":\"unknown\",\"updatedAtMs\":\"20000\"},\"isHost\":false,\"memberID\":2,\"presence\":{\"evidence\":\"staleReport\",\"stale\":true,\"state\":\"unknown\",\"updatedAtMs\":\"20000\"},\"ready\":false,\"robot\":{\"connection\":\"unknown\",\"evidence\":\"staleReport\",\"linkKind\":\"unknown\",\"stale\":true,\"updatedAtMs\":\"20000\"},\"roomLinks\":[],\"station\":3},{\"device\":{\"deviceID\":\"33333333-3333-4333-8333-333333333333\",\"displayName\":\"Local Member\",\"os\":{\"distribution\":\"ubuntu\",\"family\":\"linux\",\"version\":\"24.04\"}},\"emergency\":{\"evidence\":\"localDirect\",\"incidentSequence\":null,\"lastKnownState\":\"notLatched\",\"originMemberID\":null,\"stale\":false,\"state\":\"notLatched\",\"updatedAtMs\":\"21000\"},\"isHost\":false,\"memberID\":3,\"presence\":{\"evidence\":\"localDirect\",\"stale\":false,\"state\":\"online\",\"updatedAtMs\":\"20000\"},\"ready\":false,\"robot\":{\"connection\":\"disconnected\",\"evidence\":\"localDirect\",\"linkKind\":\"unknown\",\"stale\":false,\"updatedAtMs\":\"21000\"},\"roomLinks\":[{\"kind\":\"ethernet\",\"peerMemberID\":1,\"stale\":false,\"state\":\"down\",\"updatedAtMs\":\"20000\"}],\"station\":4}],\"protocol\":\"msrm-v2\",\"revision\":\"19\",\"roomCode\":\"009900\",\"roomID\":\"777\",\"schemaVersion\":2,\"source\":\"v2Authority\",\"stale\":true,\"updatedAtMs\":\"20000\"}"
+}

@@ -7,7 +7,7 @@ import DSCore
 // - UInt64 与 128-bit 标识一律编码为十进制或规范小写 UUID 字符串，避免 JavaScript IEEE-754 精度丢失。
 // - memberID / localMemberID / peerMemberID / originMemberID 均为 UInt32 JSON 数字。
 // - 所有未知、缺失或过期字段保留明确语义，严禁根据设备名称猜测操作系统，严禁把房间在线推成机器人已连接，
-//   严禁在房主心跳/状态过期后继续保持远端在线，严禁提供远程复位/清除急停/强制使能字段。
+//   严禁在房主心跳/状态过期后继续保持远端在线或输出 Ready，严禁提供远程复位/清除急停/强制使能字段。
 
 /// 十进制无符号 64 位整数字符串的严格校验与格式化（跨 Swift / Rust / JS 无损传递）。
 public enum RoomUInt64Decimal {
@@ -600,6 +600,7 @@ public struct RoomV2MemberInput: Equatable, Sendable {
     public var displayName: String
     public var os: RoomViewOS
     public var station: AllianceStation?
+    /// 房主权威确认的 Ready。成员端只在 `hostFresh` 为 true 时输出：房主证据失效后旧值不再代表当前状态。
     public var ready: Bool
     public var presenceState: PresenceState
     public var presenceUpdatedAtMs: UInt64?
@@ -650,7 +651,8 @@ public struct RoomV2StateInput: Equatable, Sendable {
     public var localMemberID: UInt32
     public var revision: UInt64
     public var updatedAtMs: UInt64?
-    /// 成员端观察到的房主新鲜度；房主端恒为 true。为 false 时所有远端在线/机器人/急停证据自动降级为 stale/unknown。
+    /// 成员端观察到的房主新鲜度；房主端恒为 true。为 false 时所有远端在线/机器人/急停证据自动降级为 stale/unknown，
+    /// 且任何成员（含本机）都不输出 Ready：Ready 是房主确认的状态，房主证据失效后旧值不再代表当前状态。
     public var hostFresh: Bool
     public var members: [RoomV2MemberInput]
     public var localObservation: RoomLocalObservation
@@ -903,7 +905,7 @@ public enum RoomStateViewBuilder {
 
     /// 把 v2 多路/未分配/全场急停权威输入投影为 ADR-0031 P5 只读状态契约（`protocol: "msrm-v2"`）。
     /// 强制执行所有 ADR-0031 契约不变量：房主身份只认权威 hostMemberID、过期降级为 stale/unknown、
-    /// 不虚构星形拓扑外直连、不凭空伪造机器人连接、远端急停过期保留 lastKnownState 且不写“已解除”。
+    /// 房主证据失效时不输出任何 Ready、不虚构星形拓扑外直连、不凭空伪造机器人连接、远端急停过期保留 lastKnownState 且不写“已解除”。
     public static func buildFromV2(_ input: RoomV2StateInput) -> RoomStateView {
         let localIsHost = (input.localMemberID == input.hostMemberID)
         let hostStale = !localIsHost && !input.hostFresh
@@ -1073,12 +1075,16 @@ public enum RoomStateViewBuilder {
                 )
             }
 
+            // Ready 是房主确认的状态。成员端的房主证据失效后，旧 Ready 不再是当前事实：
+            // 与在线 / 机器人 / 急停证据一样降级，任何成员（含本机）都不输出 Ready（#611）。房主端的权威在本机，不受影响。
+            let ready = hostStale ? false : member.ready
+
             return RoomViewMember(
                 memberID: member.memberID,
                 device: device,
                 isHost: isHost,
                 station: member.station.map { Int($0.rawValue) },
-                ready: member.ready,
+                ready: ready,
                 presence: presence,
                 roomLinks: roomLinks,
                 robot: robot,

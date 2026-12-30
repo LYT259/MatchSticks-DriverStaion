@@ -687,4 +687,7 @@ func runAllRoomStatusContractTests() {
     runTest("roomStatusContractP2ProjectionReadOnly", roomStatusContractP2ProjectionReadOnlyTests)
     runTest("roomStatusContractP2ProjectionGuard", roomStatusContractP2ProjectionGuardTests)
     runTest("roomStatusContractV1CompatGuard", roomStatusContractV1CompatGuardTests)
+    // #611：房主证据失效后不把旧 Ready 输出为当前 Ready（投影层 + 契约层兜底）
+    runTest("roomStatusContractP2ProjectionHostLossReady", roomStatusContractP2ProjectionHostLossReadyTests)
+    runTest("roomStatusContractV2HostLostReadyInvariant", roomStatusContractV2HostLostReadyInvariantTests)
 }

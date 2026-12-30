@@ -34,7 +34,7 @@ projection.diagnostics   // 不进入 JSON 的诊断列表
 | `device.displayName` | 同上 | `#<memberID>` |
 | `isHost` | `memberID == 1`，只认权威记录 | — |
 | `station` | `localSnapshot` / `peerSnapshot(for:)`；不可观测成员取权威站位表 | `null` 表示未分配 |
-| `ready` | 权威 `readyMembers`、快照 `isReady` 与在线性三者同时成立 | `false` |
+| `ready` | 权威证据有效且 `readyMembers` 含该成员；有快照时还要求快照 `isReady` 与在线性同时成立（见第 3 节） | `false` |
 | `presence.state` | 本机 `online`；远端按第 3 节规则 | `unknown` |
 | `presence.evidence` | `localDirect` / `freshHeartbeat` / `hostReport` / `staleReport` / `unavailable` | — |
 | `presence.updatedAtMs` | `lastFreshPeerAt` 经墙钟锚点换算 | `null` |
@@ -55,6 +55,8 @@ projection.diagnostics   // 不进入 JSON 的诊断列表
 `presence == unknown`（心跳新鲜但状态指纹与已采纳权威状态不一致）映射为 `unknown`。`presence == protocolConflict` 同样映射为 `unknown`，冲突原因保留在 `diagnostics` 与链路状态里。
 
 本机条目恒为 `online` / `localDirect`。本机在不在，是直接事实，不随房主失联变化。
+
+Ready 的来源只有一处：已确认的权威状态。房主端的权威在本机，恒有效。成员端的权威证据就是到房主的证据，`hostFresh` 为 false 时（房主失联、路径全断、指纹不一致、房间终结），任何成员都不再输出 Ready。没有本地快照的第三方成员不再沿用旧的 `readyMembers`；本机也一样，汇聚器的 `localReady` 要到 `poll` 才清，视图不等它，所以 poll 前后一致。这只改视图，不替汇聚器清 Ready（#611）。`buildFromV2` 另有一道兜底：`hostFresh` 为 false 时一律输出 `false`，即使调用方仍把 `ready` 传成 true。v1 的 `buildFromV1` 不在本次修改范围内。
 
 ## 4. 星形拓扑下各视角能看到什么
 
@@ -119,3 +121,5 @@ swift run DSCoreTests
 ```
 
 `RoomV2ProjectionTests.swift` 用生产汇聚器搭内存星形网络，初次入房经生产 `acceptInitialJoin`、重连经 `acceptRejoin`，报文经真实编码字节投递，心跳走真实回显证明。覆盖一房主五成员、站位与 Ready、单双三路、单路与全部退出、心跳过期、协议冲突、指纹不一致、房主失联、机器人独立、急停四态、UInt64 与成员号极值、空房间、身份切换、六视角星形拓扑、重复投影与只读性、静态守卫，以及 `buildFromV1` 的规范化 JSON 金样本。
+
+#611 另有一组：房主正常时多名成员 Ready；房主心跳已过期但尚未 poll；poll 后确认房主失联；成员端看没有本地快照的第三方成员；路径全断、重连、旧快照与旧 attachment 的 Ready 迟到；重连后未重新确认；重新确认后恢复；房主视角与成员视角对照。`buildFromV2` 在 `hostFresh = false` 时的规范化 JSON 钉成金样本，同一份文本分别喂给 SwiftUI 与 Tauri 两个界面的适配器（`Tests/MatchSticksDriverStaionUITests/PracticeRoomTests.swift`、`app/web/tests/practice-room.test.mjs`），三处读的是同一份契约。
