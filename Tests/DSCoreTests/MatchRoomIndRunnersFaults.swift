@@ -31,6 +31,8 @@ enum IndFaultScenarioRunners {
         case "reconnectSameMatch": reconnectSameMatch(spec, world)
         case "reconnectNewerMatch": reconnectNewerMatch(spec, world)
         case "reconnectWrongMembership": reconnectWrongMembership(spec, world)
+        case "delayedOldReady": delayedOldReady(spec, world)
+        case "prematureNewAttachment": prematureNewAttachment(spec, world)
         case "versionFrames": versionFrames(spec, world)
         default: return false
         }
@@ -413,26 +415,41 @@ enum IndFaultScenarioRunners {
         world.mark("afterRejoin")
         world.mark("beforeOldFrames")
 
-        // 旧 attachment 心跳（哪怕换新的 messageID 与高 hb.sequence）发往房主；旧 matchStart 发往成员 2
+        // 旧 attachment 心跳（哪怕换新的 messageID 与高 hb.sequence）发往房主；旧 matchStart 发往成员 2。
+        // 目录里不设 oldHeartbeatMessageID / oldReadyMessageID / oldFrameOrder，走下面这组伪造形态；
+        // #584 的窗口负对照用目录之外的参数改写编号与顺序，证明判据不依赖旧帧落在滑动窗口哪一侧。
+        let oldHeartbeatMessageID = UInt64(spec.paramInt("oldHeartbeatMessageID") ?? 999_999)
+        let oldReadyMessageID = UInt64(spec.paramInt("oldReadyMessageID") ?? 888_888)
+        let oldFrameOrder = spec.paramStr("oldFrameOrder") ?? "heartbeatFirst"
         let fakeOldHbBody = IndHeartbeat(attachmentID: oldMemberAttachment, sequence: 999_999,
                                          echoAttachmentID: oldHbBody.echoAttachmentID, echoSequence: oldHbBody.echoSequence)
         let fakeOldHb = IndEnvelope(version: 2, kind: .heartbeat,
                                     key: IndMessageKey(roomID: world.roomID, senderID: 2,
                                                        membershipID: oldHbMember.envelope.key.membershipID,
-                                                       attachmentID: oldMemberAttachment, messageID: 999_999),
+                                                       attachmentID: oldMemberAttachment, messageID: oldHeartbeatMessageID),
                                     revision: oldHbMember.envelope.revision, stateFingerprint: oldHbMember.envelope.stateFingerprint,
                                     matchID: nil, payload: .heartbeat(fakeOldHbBody))
 
         world.runAction(nil, "injectOldAttachmentFrames") {
             let oldReadyEnv = IndEnvelope(version: 2, kind: .ready,
                 key: IndMessageKey(roomID: world.roomID, senderID: 2, membershipID: oldHbMember.envelope.key.membershipID,
-                                   attachmentID: oldMemberAttachment, messageID: 888_888),
+                                   attachmentID: oldMemberAttachment, messageID: oldReadyMessageID),
                 revision: oldStart.envelope.revision, stateFingerprint: oldStart.envelope.stateFingerprint,
                 matchID: nil, unicastOnly: false, payload: .readyBool(true))
+            let rawOldHb = try? IndEnvelopeCodec.encode(fakeOldHb)
+            // 每条链路按 oldFrameOrder 依次投递：heartbeatFirst = 旧心跳、旧 Ready、同一份旧心跳字节再投一次；
+            // readyFirst = 旧 Ready 在前；readyOnly / heartbeatOnly 只投一种。重复副本同样要在门禁处被拒绝，不能被判成 duplicate。
+            let sendsHeartbeat = oldFrameOrder != "readyOnly"
+            let sendsReady = oldFrameOrder != "heartbeatOnly"
             for kind in [IndLinkKind.wifi, .bluetooth] {
-                IndRunHelpers.injectEncoded(world, envelope: fakeOldHb, to: 1, from: 2, linkKind: kind)
-                IndRunHelpers.injectEncoded(world, envelope: oldReadyEnv, to: 1, from: 2, linkKind: kind)
-                if let raw = try? IndEnvelopeCodec.encode(fakeOldHb) {
+                if sendsReady, oldFrameOrder == "readyFirst" {
+                    IndRunHelpers.injectEncoded(world, envelope: oldReadyEnv, to: 1, from: 2, linkKind: kind)
+                }
+                if sendsHeartbeat { IndRunHelpers.injectEncoded(world, envelope: fakeOldHb, to: 1, from: 2, linkKind: kind) }
+                if sendsReady, oldFrameOrder != "readyFirst" {
+                    IndRunHelpers.injectEncoded(world, envelope: oldReadyEnv, to: 1, from: 2, linkKind: kind)
+                }
+                if sendsHeartbeat, let raw = rawOldHb {
                     _ = world.network.injectBytes(to: 1, from: 2, linkKind: kind,
                                                   linkInstanceID: world.network.currentInstanceID(member: 2, kind: kind),
                                                   bytes: raw, delayNs: 0, label: "oldAttachmentHb")
@@ -691,6 +708,83 @@ enum IndFaultScenarioRunners {
         }
         world.recordAllSnapshots(reason: "afterBad")
         world.mark("afterBad")
+    }
+
+    /// #584 边界一：迟到的真实旧 Ready。成员 2 在大厅里 Ready，断线重连后，重连前发出的 Ready(true) 副本才到房主。
+    /// 这份副本的 messageID 很小，对放行它的接收端来说落在任何滑动窗口之内，会被当成新命令执行、把 Ready 复活。
+    /// 与 seed 2216 的伪造帧不同：那里旧 Ready 恰好落在窗口外、即使放行也不执行，规则只看后果就会漏。
+    private static func delayedOldReady(_ spec: IndScenarioSpec, _ world: IndHarnessWorld) {
+        IndRunHelpers.prepareJoinedRoom(world)
+        IndRunHelpers.assignAllStations(world)
+        IndRunHelpers.setAllRobotConnected(world)
+        world.runAction(2, "requestReadyTrue") { world.adapter(2).setLocalReadyRequest(true) }
+        world.deliverAll(label: "readyDeliver")
+        guard let oldReady = world.lastWrittenEnvelope(msgKind: "ready", from: 2, to: 1) else { return }
+        world.exchangeHeartbeats(rounds: 1)
+
+        world.runAction(2, "dropAllLinks") {
+            for kind in IndLinkKind.allCases { world.network.disconnectPhysical(member: 2, kind: kind, notify: true) }
+        }
+        world.deliverAll()
+        world.mark("beforeReconnect")
+        world.advanceTime(byNs: spec.timings.heartbeatIntervalNs, deliver: true, pollAfter: false)
+        world.runAction(2, "startReconnect") { world.adapter(2).startReconnect(links: [.wifi, .bluetooth]) }
+        world.deliverAll()
+        world.exchangeHeartbeats(rounds: 2)
+        world.mark("afterReconnect")
+        world.mark("beforeOldFrames")
+
+        world.runAction(nil, "replayOldReadyAfterRejoin") {
+            for kind in [IndLinkKind.wifi, .bluetooth] {
+                _ = world.network.injectBytes(to: 1, from: 2, linkKind: kind,
+                                              linkInstanceID: world.network.currentInstanceID(member: 2, kind: kind),
+                                              bytes: oldReady.bytes, delayNs: 0, label: "oldReadyAfterRejoin")
+            }
+        }
+        world.network.deliverAllScheduled()
+        world.recordAllSnapshots(reason: "afterOldReadyReplay")
+        world.mark("afterOldFrames")
+    }
+
+    /// #584 边界二：抢在重连握手前的新 attachment 帧。成员 2 调用 startReconnect 后已切到新 attachment 并发出
+    /// reconnectRequest，但请求还在链路上未投递；此时一条带新 attachmentID 的心跳先于请求到达房主。
+    /// 房主此刻承诺的还是旧 attachment，这帧必须被拒绝；判据是「不等于承诺值」，不是「小于」。
+    /// 用 deliverSpecific 只投递这一帧，保证 beforePremature->afterPremature 窗口里只有它、reconnectAccepted 尚未发生；
+    /// messageID 取 777_777 避免与随后新序列的握手/心跳撞键触发同键冲突判据。随后再投递全部完成握手。
+    private static func prematureNewAttachment(_ spec: IndScenarioSpec, _ world: IndHarnessWorld) {
+        IndRunHelpers.prepareRunningMatch(world, phase: "teleop")
+        world.runAction(2, "dropAllLinks") {
+            for kind in IndLinkKind.allCases { world.network.disconnectPhysical(member: 2, kind: kind, notify: true) }
+        }
+        world.deliverAll()
+        world.mark("beforeReconnect")
+        world.advanceTime(byNs: spec.timings.heartbeatIntervalNs, deliver: true, pollAfter: false)
+        world.runAction(2, "startReconnect") { world.adapter(2).startReconnect(links: [.wifi]) }
+        guard let lastHb = world.lastWrittenEnvelope(msgKind: "heartbeat", from: 2, to: 1) else { return }
+        let newAttachment = world.adapter(2).snapshot().attachmentID
+        let premature = IndEnvelope(version: 2, kind: .heartbeat,
+            key: IndMessageKey(roomID: world.roomID, senderID: 2, membershipID: lastHb.envelope.key.membershipID,
+                               attachmentID: newAttachment, messageID: 777_777),
+            revision: lastHb.envelope.revision, stateFingerprint: lastHb.envelope.stateFingerprint, matchID: nil,
+            payload: .heartbeat(IndHeartbeat(attachmentID: newAttachment, sequence: 1, echoAttachmentID: nil, echoSequence: nil)))
+        world.mark("beforePremature")
+        var prematureItemID = -1
+        world.runAction(nil, "injectPrematureNewAttachmentHeartbeat") {
+            if let raw = try? IndEnvelopeCodec.encode(premature) {
+                prematureItemID = world.network.injectBytes(to: 1, from: 2, linkKind: .wifi,
+                                                            linkInstanceID: world.network.currentInstanceID(member: 2, kind: .wifi),
+                                                            bytes: raw, delayNs: 0, label: "prematureNewAttachmentHb")
+            }
+        }
+        if prematureItemID >= 0 {
+            _ = world.network.deliverSpecific(itemID: prematureItemID)
+        }
+        world.recordAllSnapshots(reason: "afterPrematureFrame")
+        world.mark("afterPremature")
+
+        world.deliverAll()
+        world.exchangeHeartbeats(rounds: 3)
+        world.mark("afterReconnect")
     }
 
     private static func versionFrames(_ spec: IndScenarioSpec, _ world: IndHarnessWorld) {

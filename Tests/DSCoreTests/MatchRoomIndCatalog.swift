@@ -241,12 +241,15 @@ enum IndMatrixCatalog {
             ], profileB: true)
 
         add("fault.lateOldConnection.attachmentAndInstance", "faults", seed: 2216, runnerKey: "oldAttachmentLate",
-            specificRules: ["S-CATCHUP-AND-REPLAY-OLD-MATCH", "S-STATE-FIELDS-EQUAL", "S-EVENT-COUNTS"],
+            specificRules: ["S-CATCHUP-AND-REPLAY-OLD-MATCH", "S-STATE-FIELDS-EQUAL", "S-EVENT-COUNTS",
+                            "S-ATTACHMENT-GATE-ACCOUNTING"],
             params: [
                 "member": 2, "afterReconnectCheckpoint": "afterRejoin", "afterOldFramesCheckpoint": "afterOldFrames",
                 "fromCheckpoint": "beforeOldFrames", "toCheckpoint": "afterOldFrames",
                 "fields": ["revision", "freshHeartbeatCount", "acceptedCount"], "members": [1],
                 "compareFresh": true, "minNetDeliver": 3,
+                // #584：房主收到的 6 帧旧 attachment（两路各 3 帧）必须逐帧被拒绝，拒绝计数正好 +6
+                "staleSender": 2, "receivingNode": 1, "minStaleFrames": 6,
             ])
 
         add("fault.lateOldConnection.linkInstanceReplaceKeepsSiblings", "faults", seed: 2217, runnerKey: "linkInstanceLate",
@@ -322,6 +325,31 @@ enum IndMatrixCatalog {
                 "fromCheckpoint": "beforeBad", "toCheckpoint": "afterBad", "fields": ["revision", "freshHeartbeatCount"],
                 "members": [1], "windowFromCp": "beforeBad", "windowToCp": "afterBad",
                 "windowKind": "joinAccept", "windowToNode": 2, "windowMaxWrites": 0,
+            ])
+
+        // #584 的两个边界场景：判据必须看门禁本身，不能靠「旧帧恰好落在滑动窗口外」才成立
+        add("fault.lateOldConnection.delayedOldReadyRevivesNothing", "faults", seed: 2231, runnerKey: "delayedOldReady",
+            specificRules: ["S-RECONNECT-IDENTITY", "S-CATCHUP-AND-REPLAY-OLD-MATCH", "S-EVENT-COUNTS",
+                            "S-ATTACHMENT-GATE-ACCOUNTING"],
+            params: [
+                "member": 2, "beforeCheckpoint": "beforeReconnect", "afterCheckpoint": "afterReconnect",
+                "afterReconnectCheckpoint": "afterReconnect", "afterOldFramesCheckpoint": "afterOldFrames",
+                "stationPreserved": true, "membershipPreserved": true, "expectedStage": "inRoom",
+                "minNetDeliver": 5,
+                // 重连前发出的真实 Ready(true) 副本：messageID 很小，放行就一定会被当成新命令执行
+                "staleSender": 2, "receivingNode": 1,
+                "fromCheckpoint": "beforeOldFrames", "toCheckpoint": "afterOldFrames", "minStaleFrames": 2,
+            ])
+        add("fault.lateOldConnection.newAttachmentFrameBeforeRejoinHandshake", "faults", seed: 2232, runnerKey: "prematureNewAttachment",
+            specificRules: ["S-RECONNECT-IDENTITY", "S-EVENT-COUNTS", "S-ATTACHMENT-GATE-ACCOUNTING"],
+            params: [
+                "member": 2, "beforeCheckpoint": "beforeReconnect", "afterCheckpoint": "afterReconnect",
+                "stationPreserved": true, "membershipPreserved": true, "expectedStage": "inRoom", "compareFresh": false,
+                "minNetDeliver": 5,
+                // 带着新 attachmentID 的心跳抢在 reconnectRequest 之前到房主：承诺的还是旧值，照样要拒绝
+                "staleSender": 2, "receivingNode": 1,
+                "fromCheckpoint": "beforePremature", "toCheckpoint": "afterPremature",
+                "minStaleFrames": 1, "mustPrecedeDecision": "reconnectAccepted",
             ])
 
         add("fault.version.v1BytesToV2NodeClosesOnlyThatLink", "faults", seed: 2226, runnerKey: "versionFrames",

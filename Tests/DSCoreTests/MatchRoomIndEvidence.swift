@@ -279,26 +279,35 @@ func indCanonicalJSONString(_ object: Any) -> String {
 
 enum IndRunIdentity {
     static func gitSHA() -> (sha: String, source: String) {
-        let env = ProcessInfo.processInfo.environment
+        // #filePath 必须在词法上写在证据实现文件里，默认参数放在调用点展开会拿到调用方文件
+        resolveGitSHA(sourceFilePath: #filePath,
+                      cwd: FileManager.default.currentDirectoryPath,
+                      env: ProcessInfo.processInfo.environment)
+    }
+
+    /// 证据提交身份：显式 MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA 与 GITHUB_SHA 仍最高优先；
+    /// git 身份先看源码树（sourceFilePath 所在目录逐级上溯），再退到进程工作目录（cwd 逐级上溯）。
+    /// 两处都读不到可靠提交时返回 ("unknown", "unavailable")——绝不伪造，也不把 cwd 所在工作树的提交记成源码提交。
+    static func resolveGitSHA(sourceFilePath: String, cwd: String, env: [String: String]) -> (sha: String, source: String) {
         if let forced = env["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA"], isHexSHA(forced) {
-            return (forced.lowercased(), "env-explicit")
+            return (forced.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), "env-explicit")
         }
         if let gh = env["GITHUB_SHA"], isHexSHA(gh) {
-            return (gh.lowercased(), "github-actions-env")
+            return (gh.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), "github-actions-env")
         }
-        var dir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
-        for _ in 0..<10 {
-            if let sha = readGitSHA(atWorkTree: dir.path) { return (sha, "git-worktree") }
-            let parent = dir.deletingLastPathComponent()
-            if parent.path == dir.path { break }
-            dir = parent
-        }
-        var fileDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        var fileDir = URL(fileURLWithPath: sourceFilePath, isDirectory: false).deletingLastPathComponent()
         for _ in 0..<10 {
             if let sha = readGitSHA(atWorkTree: fileDir.path) { return (sha, "git-source-tree") }
             let parent = fileDir.deletingLastPathComponent()
             if parent.path == fileDir.path { break }
             fileDir = parent
+        }
+        var dir = URL(fileURLWithPath: cwd, isDirectory: true)
+        for _ in 0..<10 {
+            if let sha = readGitSHA(atWorkTree: dir.path) { return (sha, "git-worktree") }
+            let parent = dir.deletingLastPathComponent()
+            if parent.path == dir.path { break }
+            dir = parent
         }
         return ("unknown", "unavailable")
     }
@@ -308,7 +317,9 @@ enum IndRunIdentity {
         return (chars.count == 40 || chars.count == 64) && chars.allSatisfy { $0.isHexDigit }
     }
 
-    private static func readGitSHA(atWorkTree root: String) -> String? {
+    /// 只读文件解析工作树的 HEAD（不执行 git 命令）：支持 .git 目录、gitdir: 指针文件（绝对或相对路径）、
+    /// commondir 公共目录、松散 ref 与 packed-refs。解析失败返回 nil，由调用方决定上溯或回退。
+    static func readGitSHA(atWorkTree root: String) -> String? {
         let gitPath = (root as NSString).appendingPathComponent(".git")
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: gitPath, isDirectory: &isDir) else { return nil }

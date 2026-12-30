@@ -1552,6 +1552,39 @@ test("联机第 4 步：真实前端契约、安全门与全状态渲染测试",
     assert.equal(outLive.byTestId.get("topo-robot-2").props["data-robot-state"], "unknown");
   });
 
+  await t.test("16-2. 缺陷回归（#611）：房主证据失效的 v2 视图经 buildLiveRoomTopology 后不显示任何 Ready（与 DSCoreTests、SwiftUI 测试共用同一份 JSON）", () => {
+    // 取自 DSCoreTests RoomV2ProjectionTests 的 RoomV2HostLostReadyGolden：成员 3 视角，stale = true，
+    // 上一次权威状态里成员 2、3 都 Ready；修复后契约在 hostFresh = false 时不再输出 Ready。
+    // 与 Tests/MatchSticksDriverStaionUITests/PracticeRoomTests.swift 的 #611 用例逐字相同。
+    const hostLostView = JSON.parse('{"localMemberID":3,"members":[{"device":{"deviceID":"11111111-1111-4111-8111-111111111111","displayName":"Host","os":{"distribution":null,"family":"macOS","version":"15.2"}},"emergency":{"evidence":"staleReport","incidentSequence":null,"lastKnownState":null,"originMemberID":null,"stale":true,"state":"unknown","updatedAtMs":"20000"},"isHost":true,"memberID":1,"presence":{"evidence":"staleReport","stale":true,"state":"unknown","updatedAtMs":"20000"},"ready":false,"robot":{"connection":"unknown","evidence":"staleReport","linkKind":"unknown","stale":true,"updatedAtMs":"20000"},"roomLinks":[{"kind":"ethernet","peerMemberID":3,"stale":true,"state":"down","updatedAtMs":"20000"}],"station":0},{"device":{"deviceID":"22222222-2222-4222-8222-222222222222","displayName":"Peer","os":{"distribution":null,"family":"unknown","version":null}},"emergency":{"evidence":"staleReport","incidentSequence":null,"lastKnownState":null,"originMemberID":null,"stale":true,"state":"unknown","updatedAtMs":"20000"},"isHost":false,"memberID":2,"presence":{"evidence":"staleReport","stale":true,"state":"unknown","updatedAtMs":"20000"},"ready":false,"robot":{"connection":"unknown","evidence":"staleReport","linkKind":"unknown","stale":true,"updatedAtMs":"20000"},"roomLinks":[],"station":3},{"device":{"deviceID":"33333333-3333-4333-8333-333333333333","displayName":"Local Member","os":{"distribution":"ubuntu","family":"linux","version":"24.04"}},"emergency":{"evidence":"localDirect","incidentSequence":null,"lastKnownState":"notLatched","originMemberID":null,"stale":false,"state":"notLatched","updatedAtMs":"21000"},"isHost":false,"memberID":3,"presence":{"evidence":"localDirect","stale":false,"state":"online","updatedAtMs":"20000"},"ready":false,"robot":{"connection":"disconnected","evidence":"localDirect","linkKind":"unknown","stale":false,"updatedAtMs":"21000"},"roomLinks":[{"kind":"ethernet","peerMemberID":1,"stale":false,"state":"down","updatedAtMs":"20000"}],"station":4}],"protocol":"msrm-v2","revision":"19","roomCode":"009900","roomID":"777","schemaVersion":2,"source":"v2Authority","stale":true,"updatedAtMs":"20000"}');
+    assert.equal(hostLostView.localMemberID, 3);
+    assert.deepEqual(hostLostView.members.map((m) => m.ready), [false, false, false], "golden sample itself carries no Ready");
+    const readyFlags = (room, status) => mod.RoomTopology.buildLiveRoomTopology(room, status).members.map((m) => m.isReady);
+    const idle = { commState: "idle" };
+
+    // A. 房主心跳已过期、桥接层还没切到 hostLost：stage 仍是 inRoom，本机 ready.consent 仍是 true。
+    //    这段窗口里只有契约能保护显示，拓扑不得显示任何 Ready。
+    const stillInRoom = makeStatus({ ...idle, room: makeRoom({
+      role: "member", stage: "inRoom", link: "connected", memberID: 3, view: hostLostView,
+      ready: { consent: true, canReady: false, refusal: "notConnected" },
+    }) });
+    assert.deepEqual(readyFlags(stillInRoom.room, stillInRoom), [false, false, false],
+      "host proof lost while stage is still inRoom: no node shows Ready (local consent is not enough)");
+    // B. 桥接层已切到 hostLost：同样不显示任何 Ready。
+    const hostLost = makeStatus({ ...idle, room: { ...stillInRoom.room, stage: "hostLost", link: "waiting" } });
+    assert.deepEqual(readyFlags(hostLost.room, hostLost), [false, false, false], "hostLost stage shows no Ready");
+    // C. 对照：同一视角、房主证据有效时，来自房主的第三方 Ready 与本机 Ready 照常显示，没有被整体隐藏。
+    const freshView = {
+      ...hostLostView, stale: false,
+      members: hostLostView.members.map((m) => ({ ...m, ready: m.memberID !== 1, presence: { ...m.presence, stale: false } })),
+    };
+    const fresh = makeStatus({ ...idle, room: makeRoom({
+      role: "member", stage: "inRoom", link: "connected", memberID: 3, view: freshView,
+      ready: { consent: true, canReady: false, refusal: "roomReady" },
+    }) });
+    assert.deepEqual(readyFlags(fresh.room, fresh), [false, true, true], "fresh host proof keeps host-reported third-party Ready and local Ready");
+  });
+
   await t.test("17. 隔离模拟预览模式：默认入口不展示模拟节点；打开后覆盖 1-6 台、未分配/部分/全部分配与零 IPC 调用", async () => {
     mod.PracticeRoomModule.resetRoomUiSessionForTests?.();
     setInvokeHandler(() => Promise.resolve({ ok: true, interfaces: [] }));

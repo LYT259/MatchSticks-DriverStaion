@@ -43,15 +43,16 @@ def build_bundle(bundle_dir, plan, export_dirs, prober_dir=None):
 
 
 def synthesize(work_dir, run_id, scenario_ids, seed=1, overrides=None, behavior=None, options=None, not_run=(),
-               a05_matches=20, app=SYNTHETIC_APP, devices=None):
+               a05_matches=20, app=SYNTHETIC_APP, devices=None, repeats=None):
     """跑一遍合成套件并建好证据目录。返回 (证据目录, 执行记录, 被拒绝的导入)。
-    scenario_ids 会被执行；not_run 只登记不执行。overrides 是显式覆盖的实验参数（只改 value，来源照写）。"""
+    scenario_ids 会被执行；not_run 只登记不执行。overrides 是显式覆盖的实验参数（只改 value，来源照写）。
+    repeats 是 {场景编号: 次数}：同一场景按实例号 1..n 连续执行多次，用来做「合法重复执行」的正例对照。"""
     from .catalog import DEFAULT_PARAMS
     overrides = dict(overrides or {})
     flat = {name: entry["value"] for name, entry in DEFAULT_PARAMS.items()}
     flat.update(overrides)
     sim, executed = S.run_suite(seed, list(scenario_ids) + [s for s in not_run], flat, matches_for_a05=a05_matches,
-                                behavior=behavior, options=options, not_run=not_run)
+                                behavior=behavior, options=options, not_run=not_run, repeats=repeats)
     plan = new_plan(run_id, executed, devices or synthetic_devices(), params_block(overrides), synthetic=True, seed=seed, app=app)
     export_dir = os.path.join(work_dir, "exports")
     export_sim(sim, export_dir, run_id, app, synthetic=True)

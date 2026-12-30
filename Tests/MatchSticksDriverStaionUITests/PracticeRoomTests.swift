@@ -380,6 +380,27 @@ private func runV2ContractAdapterTests(_ check: @MainActor (@autoclosure () -> B
         check(m3?.robotState == .unknown && m3?.emergencyDisplayKind == .staleExpired && m3?.emergencyLastKnownState == .latched,
               "stale peer degrades robot to unknown and E-Stop to staleExpired while retaining lastKnownState")
     }
+
+    // 4. #611：房主证据失效的 v2 视图（成员 3 视角，stale = true）。下面这段 JSON 与
+    //    Tests/DSCoreTests/RoomV2ProjectionTests.swift 的 RoomV2HostLostReadyGolden、
+    //    app/web/tests/practice-room.test.mjs 的 #611 用例逐字相同，都是 buildFromV2 在 hostFresh = false 时的输出。
+    //    SwiftUI 适配器直接读 members[].ready：不得显示任何 Ready（含本机与来自房主的第三方成员）。
+    let hostLostViewJSON = "{\"localMemberID\":3,\"members\":[{\"device\":{\"deviceID\":\"11111111-1111-4111-8111-111111111111\",\"displayName\":\"Host\",\"os\":{\"distribution\":null,\"family\":\"macOS\",\"version\":\"15.2\"}},\"emergency\":{\"evidence\":\"staleReport\",\"incidentSequence\":null,\"lastKnownState\":null,\"originMemberID\":null,\"stale\":true,\"state\":\"unknown\",\"updatedAtMs\":\"20000\"},\"isHost\":true,\"memberID\":1,\"presence\":{\"evidence\":\"staleReport\",\"stale\":true,\"state\":\"unknown\",\"updatedAtMs\":\"20000\"},\"ready\":false,\"robot\":{\"connection\":\"unknown\",\"evidence\":\"staleReport\",\"linkKind\":\"unknown\",\"stale\":true,\"updatedAtMs\":\"20000\"},\"roomLinks\":[{\"kind\":\"ethernet\",\"peerMemberID\":3,\"stale\":true,\"state\":\"down\",\"updatedAtMs\":\"20000\"}],\"station\":0},{\"device\":{\"deviceID\":\"22222222-2222-4222-8222-222222222222\",\"displayName\":\"Peer\",\"os\":{\"distribution\":null,\"family\":\"unknown\",\"version\":null}},\"emergency\":{\"evidence\":\"staleReport\",\"incidentSequence\":null,\"lastKnownState\":null,\"originMemberID\":null,\"stale\":true,\"state\":\"unknown\",\"updatedAtMs\":\"20000\"},\"isHost\":false,\"memberID\":2,\"presence\":{\"evidence\":\"staleReport\",\"stale\":true,\"state\":\"unknown\",\"updatedAtMs\":\"20000\"},\"ready\":false,\"robot\":{\"connection\":\"unknown\",\"evidence\":\"staleReport\",\"linkKind\":\"unknown\",\"stale\":true,\"updatedAtMs\":\"20000\"},\"roomLinks\":[],\"station\":3},{\"device\":{\"deviceID\":\"33333333-3333-4333-8333-333333333333\",\"displayName\":\"Local Member\",\"os\":{\"distribution\":\"ubuntu\",\"family\":\"linux\",\"version\":\"24.04\"}},\"emergency\":{\"evidence\":\"localDirect\",\"incidentSequence\":null,\"lastKnownState\":\"notLatched\",\"originMemberID\":null,\"stale\":false,\"state\":\"notLatched\",\"updatedAtMs\":\"21000\"},\"isHost\":false,\"memberID\":3,\"presence\":{\"evidence\":\"localDirect\",\"stale\":false,\"state\":\"online\",\"updatedAtMs\":\"20000\"},\"ready\":false,\"robot\":{\"connection\":\"disconnected\",\"evidence\":\"localDirect\",\"linkKind\":\"unknown\",\"stale\":false,\"updatedAtMs\":\"21000\"},\"roomLinks\":[{\"kind\":\"ethernet\",\"peerMemberID\":1,\"stale\":false,\"state\":\"down\",\"updatedAtMs\":\"20000\"}],\"station\":4}],\"protocol\":\"msrm-v2\",\"revision\":\"19\",\"roomCode\":\"009900\",\"roomID\":\"777\",\"schemaVersion\":2,\"source\":\"v2Authority\",\"stale\":true,\"updatedAtMs\":\"20000\"}"
+    let hostLostSnap = RoomTopologyLiveAdapter.buildFromV2JSON(
+        Data(hostLostViewJSON.utf8),
+        localObservation: PracticeRoomLocalObservation(teamNumber: 1234, commState: .idle, estopEngaged: false, canEnable: false),
+        viewerIsHost: false,
+        canAssignStations: false,
+        canKickMembers: false
+    )
+    check(hostLostSnap != nil, "#611 host-lost v2 view decodes cleanly")
+    if let hostLostSnap {
+        check(hostLostSnap.members.map(\.id) == ["1", "2", "3"], "#611 host-lost view lists members 1, 2, 3")
+        check(hostLostSnap.members.map(\.isReady) == [false, false, false],
+              "#611 SwiftUI shows no Ready once the host proof is lost, including local and host-reported third party")
+        check(hostLostSnap.members.map(\.presenceState) == [.unknown, .unknown, .online],
+              "#611 only Ready is dropped: remote presence stays unknown per contract, local stays online")
+    }
 }
 
 @MainActor

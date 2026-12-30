@@ -68,6 +68,7 @@ CHECK_TITLES = {
     "evidence.coverage": "六台设备的记录盖住整个场景",
     "evidence.members": "成员齐全、无重复、局次正确",
     "evidence.unplanned": "证据里的场景标记都在计划里，没有记录被悄悄跳过",
+    "evidence.boundaries": "每台的场景标记都成对、唯一、按顺序闭合，六台一致",
     "integrity.manifest": "清单登记的文件与摘要一致",
     "integrity.device": "采集端完整性凭据与记录一致",
     "integrity.sequence": "事件序号连续、时间不倒退、无坏行",
