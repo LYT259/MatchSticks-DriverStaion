@@ -206,7 +206,13 @@ case "$*" in
 esac
 EOF
 chmod +x "$timer_case/bin/git"
-echo 'echo full >> "$PWD/ran"' > "$timer_case/scripts/validate-all.sh"
+cat > "$timer_case/scripts/validate-all.sh" <<'EOF'
+#!/bin/bash
+# #624 用信号触发标记，避免回归时卡在 wait。只对自己的测试替身发信号。
+trap 'echo full >> "$PWD/ran"; exit 0' INT
+kill -INT "$$"
+exit 1
+EOF
 (
     cd "$timer_case"
     export PATH="$PWD/bin:$PATH" TIMER_HEAD="$SHA" TIMER_BASE="$CHANGED_SHA"
@@ -220,7 +226,8 @@ p.mkdir(parents=True)
     checked=os.environ["TIMER_HEAD"], checkout=os.getcwd(), count=1, due=26745,
     timer={"pid": 1, "start": "expired"})))
 PY
-    bash scripts/validate-beta.sh --watch
+    bash scripts/validate-beta.sh --watch </dev/null &
+    wait "$!"
     bash scripts/validate-beta.sh --watch
     bash scripts/validate-beta.sh --status > status.json
 )

@@ -63,7 +63,11 @@ def claim(path, pid, sha, kind, *contract):
     env = {k: v for k, v in os.environ.items() if k.startswith(
         ("MATCHSTICKS_", "GHDS_", "MDS_", "SWIFT", "CARGO_", "RUST", "SDKROOT"))
         or k in ("DEVELOPER_DIR", "PATH", "LANG", "LC_ALL", "GH_HOST", "GH_REPO")}
-    env.pop("MATCHSTICKS_DS_METRICS_FILE", None)
+    # 预检已将分支、工作流、等待上限、SSH 目标和实际 Linux 来源写进 contract。
+    # 显式填入默认值或仅授权了未使用的 fallback 不应另起一轮。
+    for name in ("METRICS_FILE", "WINDOWS_REF", "WINDOWS_WORKFLOW", "WINDOWS_WAIT",
+                 "LINUX_SSH_HOST", "LINUX_SWIFT_BIN", "LINUX_GITHUB_APPROVED"):
+        env.pop("MATCHSTICKS_DS_" + name, None)
     key = hashlib.sha256(json.dumps([sha, kind, contract, env], sort_keys=True).encode()).hexdigest()
     marker = path / (key + ".active")
     with locked(path):
