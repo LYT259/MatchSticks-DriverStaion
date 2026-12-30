@@ -29,6 +29,7 @@ func runMultilinkIndependentRegressionTests() {
     runTest("indP0ModelFullMatrixOfflineVerified", indP0ModelFullMatrixOfflineVerifiedTests)
     runTest("indEvidenceVerifierNegativeControls", indEvidenceVerifierNegativeControlsTests)
     runTest("indStaleAttachmentGateRuleUnit", indStaleAttachmentGateRuleUnitTests)
+    runTest("indEvidenceRunIdentitySHA", indEvidenceRunIdentitySHATests)
     runTest("indBehavioralFaultDetection", indBehavioralFaultDetectionTests)
 }
 
@@ -1690,4 +1691,209 @@ func indStaleAttachmentGateRuleUnitTests() {
 private extension Result {
     var isSuccessTest: Bool { if case .success = self { return true }; return false }
     var isRealSuccess: Bool { if case .success = self { return true }; return false }
+}
+
+// MARK: - #585 证据提交身份：源码树优先，不随启动 cwd 漂移，也不在无 .git 处伪造
+
+func indEvidenceRunIdentitySHATests() {
+    let fm = FileManager.default
+    func join(_ a: String, _ b: String) -> String { (a as NSString).appendingPathComponent(b) }
+    func mkdirs(_ path: String) {
+        do {
+            try fm.createDirectory(atPath: path, withIntermediateDirectories: true, attributes: nil)
+        } catch {
+            check(false, "identity fixture mkdir failed at \(path): \(error)")
+        }
+    }
+    func writeFile(_ path: String, _ content: String) {
+        do {
+            try fm.createDirectory(atPath: (path as NSString).deletingLastPathComponent,
+                                   withIntermediateDirectories: true, attributes: nil)
+            try content.write(toFile: path, atomically: true, encoding: .utf8)
+        } catch {
+            check(false, "identity fixture write failed at \(path): \(error)")
+        }
+    }
+    func makeHeadRepo(_ wt: String, _ head: String) {
+        writeFile(join(wt, ".git/HEAD"), head)
+    }
+    func makeBranchRepo(_ wt: String, _ branch: String, _ sha: String) {
+        makeHeadRepo(wt, "ref: refs/heads/\(branch)\n")
+        writeFile(join(wt, ".git/refs/heads/\(branch)"), "\(sha)\n")
+    }
+
+    let root = indMakeTempDir("ind-sha585-fixtures")
+    defer { indRemoveDir(root) }
+
+    let shaA = String(repeating: "a", count: 40)
+    let shaB = String(repeating: "b", count: 40)
+    let shaC = String(repeating: "c", count: 40)
+    let shaD = String(repeating: "d", count: 40)
+    let shaE = String(repeating: "e", count: 40)
+    let shaF = String(repeating: "f", count: 40)
+
+    // 1. readGitSHA 直接读各种 .git 布局
+    let detachedWT = join(root, "detached")
+    makeHeadRepo(detachedWT, shaF.uppercased() + "\n")
+    check(IndRunIdentity.readGitSHA(atWorkTree: detachedWT) == shaF,
+          "readGitSHA reads detached HEAD and lowercases uppercase hex")
+
+    let looseWT = join(root, "loose")
+    makeBranchRepo(looseWT, "feature/nested-branch", shaA)
+    check(IndRunIdentity.readGitSHA(atWorkTree: looseWT) == shaA,
+          "readGitSHA follows HEAD symref to nested loose ref path")
+
+    // 相对 gitdir: 指针文件 + 相对 commondir + ref 只存在公共目录松散 ref 里
+    let relWT = join(root, "wt-rel")
+    let relGitDir = join(root, "gitdirs/wt2")
+    let relCommon = join(root, "common-git")
+    writeFile(join(relWT, ".git"), "gitdir: ../gitdirs/wt2\n")
+    writeFile(join(relGitDir, "HEAD"), "ref: refs/heads/wt2\n")
+    writeFile(join(relGitDir, "commondir"), "../../common-git\n")
+    writeFile(join(relCommon, "refs/heads/wt2"), "\(shaC)\n")
+    check(IndRunIdentity.readGitSHA(atWorkTree: relWT) == shaC,
+          "readGitSHA resolves relative gitdir: and relative commondir to find common loose ref")
+
+    // 绝对 gitdir: 指针（Windows 路径前缀非 /，绝对指针用例只在类 Unix 跑）
+    #if !os(Windows)
+    let absWT = join(root, "wt-abs")
+    let absGitDir = join(root, "gitdirs/wt-abs-git")
+    writeFile(join(absWT, ".git"), "gitdir: \(absGitDir)\n")
+    writeFile(join(absGitDir, "HEAD"), "ref: refs/heads/wt-abs\n")
+    writeFile(join(absGitDir, "refs/heads/wt-abs"), "\(shaB)\n")
+    check(IndRunIdentity.readGitSHA(atWorkTree: absWT) == shaB,
+          "readGitSHA resolves absolute gitdir: pointer to worktree gitdir HEAD ref")
+    #endif
+
+    // packed-refs：跳过注释行与 ^peeled 行，精确匹配分支名，且松散 ref 优先于 packed-refs
+    let packWT = join(root, "wt-pack")
+    let packGitDir = join(root, "gitdirs/pack")
+    let packCommon = join(root, "common-pack")
+    writeFile(join(packWT, ".git"), "gitdir: ../gitdirs/pack\n")
+    writeFile(join(packGitDir, "HEAD"), "ref: refs/heads/packed-topic\n")
+    writeFile(join(packGitDir, "commondir"), "../../common-pack\n")
+    writeFile(join(packCommon, "packed-refs"),
+              "# pack-refs with: peeled fully-peeled\n\(shaD) refs/tags/v1\n^\(shaA)\n\(shaE) refs/heads/packed-topic\n")
+    check(IndRunIdentity.readGitSHA(atWorkTree: packWT) == shaE,
+          "readGitSHA finds ref in commonDir packed-refs ignoring comments and peeled lines")
+    writeFile(join(looseWT, ".git/packed-refs"), "\(shaE) refs/heads/feature/nested-branch\n")
+    check(IndRunIdentity.readGitSHA(atWorkTree: looseWT) == shaA,
+          "readGitSHA prefers loose ref over packed-refs for the same refname")
+
+    let emptyWT = join(root, "no-git-here")
+    mkdirs(emptyWT)
+    check(IndRunIdentity.readGitSHA(atWorkTree: emptyWT) == nil, "readGitSHA returns nil without .git")
+
+    let badPtrWT = join(root, "bad-pointer")
+    writeFile(join(badPtrWT, ".git"), "not a gitdir pointer\n")
+    check(IndRunIdentity.readGitSHA(atWorkTree: badPtrWT) == nil, "readGitSHA returns nil for malformed .git file")
+
+    let noHeadWT = join(root, "no-head")
+    mkdirs(join(noHeadWT, ".git"))
+    check(IndRunIdentity.readGitSHA(atWorkTree: noHeadWT) == nil, "readGitSHA returns nil when .git/HEAD missing")
+
+    let danglingWT = join(root, "dangling-ref")
+    makeHeadRepo(danglingWT, "ref: refs/heads/missing\n")
+    check(IndRunIdentity.readGitSHA(atWorkTree: danglingWT) == nil, "readGitSHA returns nil when ref target is missing")
+
+    // 2. resolveGitSHA：A 源码树与 B 工作目录各自有提交，验证不随 cwd 漂移
+    let treeA = join(root, "tree-A")
+    let treeB = join(root, "tree-B")
+    makeBranchRepo(treeA, "main", shaA)
+    makeHeadRepo(treeB, shaB)
+    let srcAFile = join(treeA, "Tests/DSCoreTests/MatchRoomIndEvidence.swift")
+    mkdirs((srcAFile as NSString).deletingLastPathComponent)
+    let cwdBDeep = join(treeB, "x/y/z")
+    mkdirs(cwdBDeep)
+
+    let crossDir = IndRunIdentity.resolveGitSHA(sourceFilePath: srcAFile, cwd: cwdBDeep, env: [:])
+    check(crossDir.sha == shaA && crossDir.source == "git-source-tree",
+          "#585 cross-worktree launch records source tree SHA, not cwd worktree SHA (got \(crossDir.sha)/\(crossDir.source), want \(shaA))")
+
+    let deepSrc = IndRunIdentity.resolveGitSHA(sourceFilePath: join(treeA, "Sources/A/B/C/File.swift"), cwd: treeB, env: [:])
+    check(deepSrc.sha == shaA && deepSrc.source == "git-source-tree",
+          "sourceFilePath walks up to enclosing git worktree root (\(deepSrc.sha)/\(deepSrc.source))")
+
+    let archiveSrcOnly = join(root, "src-archive-only/Tests/DSCoreTests/File.swift")
+    mkdirs((archiveSrcOnly as NSString).deletingLastPathComponent)
+    let cwdFallback = IndRunIdentity.resolveGitSHA(sourceFilePath: archiveSrcOnly, cwd: cwdBDeep, env: [:])
+    check(cwdFallback.sha == shaB && cwdFallback.source == "git-worktree",
+          "when source has no .git, cwd fallback still labels source as git-worktree (\(cwdFallback.sha)/\(cwdFallback.source))")
+
+    let missingSrc = join(root, "deleted-worktree/Tests/DSCoreTests/File.swift")
+    let archiveCwd = join(root, "archive-cwd")
+    mkdirs(archiveCwd)
+    let missingBoth = IndRunIdentity.resolveGitSHA(sourceFilePath: missingSrc, cwd: archiveCwd, env: [:])
+    check(missingBoth.sha == "unknown" && missingBoth.source == "unavailable",
+          "deleted/missing source path with non-git cwd yields unknown/unavailable instead of guessing (\(missingBoth.sha)/\(missingBoth.source))")
+
+    let movedTree = join(root, "moved-A")
+    makeBranchRepo(movedTree, "main", shaC)
+    let movedSrc = join(movedTree, "Tests/DSCoreTests/File.swift")
+    mkdirs((movedSrc as NSString).deletingLastPathComponent)
+    let movedResolved = IndRunIdentity.resolveGitSHA(sourceFilePath: movedSrc, cwd: cwdBDeep, env: [:])
+    check(movedResolved.sha == shaC && movedResolved.source == "git-source-tree",
+          "relocated source directory resolves its own git tree (\(movedResolved.sha)/\(movedResolved.source))")
+
+    let archiveRoot = join(root, "pure-git-archive")
+    let archiveFile = join(archiveRoot, "Tests/DSCoreTests/File.swift")
+    mkdirs((archiveFile as NSString).deletingLastPathComponent)
+    let pureArchive = IndRunIdentity.resolveGitSHA(sourceFilePath: archiveFile, cwd: archiveRoot, env: [:])
+    check(pureArchive.sha == "unknown" && pureArchive.source == "unavailable",
+          "git-archive layout with no .git in source or cwd resolves to unknown/unavailable (\(pureArchive.sha)/\(pureArchive.source))")
+
+    let envForcedArchive = IndRunIdentity.resolveGitSHA(
+        sourceFilePath: archiveFile, cwd: archiveRoot,
+        env: ["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA": shaD.uppercased()])
+    check(envForcedArchive.sha == shaD && envForcedArchive.source == "env-explicit",
+          "explicit MULTILINK_SHA works without .git and reports env-explicit")
+
+    let envBeatsBoth = IndRunIdentity.resolveGitSHA(
+        sourceFilePath: srcAFile, cwd: cwdBDeep,
+        env: ["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA": shaD.uppercased(), "GITHUB_SHA": shaE])
+    check(envBeatsBoth.sha == shaD && envBeatsBoth.source == "env-explicit",
+          "MULTILINK_SHA beats GITHUB_SHA and git trees")
+
+    let ghBeatsGit = IndRunIdentity.resolveGitSHA(
+        sourceFilePath: srcAFile, cwd: cwdBDeep,
+        env: ["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA": "not-a-sha", "GITHUB_SHA": shaE.uppercased()])
+    check(ghBeatsGit.sha == shaE && ghBeatsGit.source == "github-actions-env",
+          "GITHUB_SHA beats git trees when MULTILINK_SHA is absent or invalid")
+
+    let badEnvFallsToSource = IndRunIdentity.resolveGitSHA(
+        sourceFilePath: srcAFile, cwd: cwdBDeep,
+        env: ["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA": "bad", "GITHUB_SHA": "also-bad"])
+    check(badEnvFallsToSource.sha == shaA && badEnvFallsToSource.source == "git-source-tree",
+          "invalid env SHAs are ignored and fall through to source git SHA")
+
+    // 当前真实进程的无参 gitSHA() 与 resolver 自洽；p4ProductionSHAOverride 只在 unknown 时给显式夹具
+    let live = IndRunIdentity.gitSHA()
+    let knownSources = ["env-explicit", "github-actions-env", "git-source-tree", "git-worktree", "unavailable"]
+    check(knownSources.contains(live.source) && (live.sha == "unknown") == (live.source == "unavailable"),
+          "no-arg gitSHA() stays self-consistent on live process (sha=\(live.sha.prefix(8)), source=\(live.source))")
+    let expectedOverride: String? = live.sha == "unknown" ? "0123456789abcdef0123456789abcdef01234567" : nil
+    check(p4ProductionSHAOverride() == expectedOverride,
+          "p4ProductionSHAOverride is nil on real identity and fixture only on unknown (Linux git archive)")
+
+    // 3. P1IndSHA（P1/P2 证据 runSHA 共用）：同一「源码树优先」顺序与 40 位非全零约束
+    check(P1IndSHA.gitSHA(sourceFilePath: srcAFile, cwd: cwdBDeep, env: [:]) == shaA,
+          "P1IndSHA also prefers source tree over cwd worktree")
+    check(P1IndSHA.gitSHA(sourceFilePath: srcAFile, cwd: cwdBDeep,
+                          env: ["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA": shaD.uppercased()]) == shaD,
+          "P1IndSHA accepts explicit uppercase 40-hex env SHA and lowercases it")
+    let p1BadForced = P1IndSHA.gitSHA(
+        sourceFilePath: srcAFile, cwd: cwdBDeep,
+        env: ["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA": String(repeating: "1", count: 64), "GITHUB_SHA": shaE])
+    check(p1BadForced == shaE,
+          "P1IndSHA rejects non-40-hex MULTILINK_SHA and falls through to valid GITHUB_SHA")
+    let p1BothInvalid = P1IndSHA.gitSHA(
+        sourceFilePath: srcAFile, cwd: cwdBDeep,
+        env: ["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA": String(repeating: "0", count: 40),
+              "GITHUB_SHA": String(repeating: "2", count: 64)])
+    check(p1BothInvalid == shaA,
+          "P1IndSHA rejects all-zero 40-hex and 64-hex env SHAs, falls through to source git SHA")
+    check(P1IndSHA.gitSHA(sourceFilePath: archiveFile, cwd: archiveRoot, env: [:]) == nil,
+          "P1IndSHA returns nil on .git-less archive without env so caller can label fixture explicitly")
+    check(P1IndSHA.gitSHA(sourceFilePath: archiveFile, cwd: archiveRoot, env: ["GITHUB_SHA": shaE.uppercased()]) == shaE,
+          "P1IndSHA uses GITHUB_SHA on .git-less archive")
 }

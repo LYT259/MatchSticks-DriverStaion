@@ -80,69 +80,39 @@ enum P1IndCRC {
 
 enum P1IndSHA {
     static func gitSHA() -> String? {
+        gitSHA(sourceFilePath: #filePath,
+               cwd: FileManager.default.currentDirectoryPath,
+               env: ProcessInfo.processInfo.environment)
+    }
+
+    /// #585：与 IndRunIdentity 同一查找顺序——显式环境变量优先，其次源码树（#filePath 上溯），最后 cwd 上溯。
+    /// P1/P2 证据只收 40 位非全零十六进制提交号；复用 IndRunIdentity.readGitSHA 读 .git 布局，读不到时返回 nil，
+    /// 由 evidenceSHA() 走显式归档夹具，绝不把别的目录里的 HEAD 记成当前代码的提交。
+    static func gitSHA(sourceFilePath: String, cwd: String, env: [String: String]) -> String? {
         func isHex40(_ s: String) -> Bool {
             s.count == 40 && s.allSatisfy { $0.isHexDigit } && s != String(repeating: "0", count: 40)
         }
-        let env = ProcessInfo.processInfo.environment
-        if let forced = env["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA"], isHex40(forced) {
-            return forced.lowercased()
+        if let forced = env["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA"] {
+            let t = forced.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isHex40(t) { return t.lowercased() }
         }
-        if let gh = env["GITHUB_SHA"], isHex40(gh) {
-            return gh.lowercased()
+        if let gh = env["GITHUB_SHA"] {
+            let t = gh.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isHex40(t) { return t.lowercased() }
         }
-        func readGit(_ root: String) -> String? {
-            let gitPath = (root as NSString).appendingPathComponent(".git")
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: gitPath, isDirectory: &isDir) else { return nil }
-            let gitDir: String
-            if isDir.boolValue {
-                gitDir = gitPath
-            } else {
-                guard let text = try? String(contentsOfFile: gitPath, encoding: .utf8), text.hasPrefix("gitdir:") else { return nil }
-                var p = String(text.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !p.hasPrefix("/") { p = (root as NSString).appendingPathComponent(p) }
-                gitDir = (p as NSString).standardizingPath
-            }
-            var commonDir = gitDir
-            if let c = try? String(contentsOfFile: (gitDir as NSString).appendingPathComponent("commondir"), encoding: .utf8) {
-                var cp = c.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cp.hasPrefix("/") { cp = ((gitDir as NSString).appendingPathComponent(cp) as NSString).standardizingPath }
-                commonDir = cp
-            }
-            guard let headRaw = try? String(contentsOfFile: (gitDir as NSString).appendingPathComponent("HEAD"), encoding: .utf8) else { return nil }
-            let head = headRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if isHex40(head) { return head.lowercased() }
-            guard head.hasPrefix("ref: ") else { return nil }
-            let ref = String(head.dropFirst(5))
-            for dir in [gitDir, commonDir] {
-                if let t = try? String(contentsOfFile: (dir as NSString).appendingPathComponent(ref), encoding: .utf8) {
-                    let cand = t.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if isHex40(cand) { return cand.lowercased() }
-                }
-            }
-            for dir in [commonDir, gitDir] {
-                if let packed = try? String(contentsOfFile: (dir as NSString).appendingPathComponent("packed-refs"), encoding: .utf8) {
-                    for line in packed.split(separator: "\n") where !line.hasPrefix("#") && !line.hasPrefix("^") {
-                        let parts = line.split(separator: " ")
-                        if parts.count == 2, String(parts[1]) == ref, isHex40(String(parts[0])) { return String(parts[0]).lowercased() }
-                    }
-                }
-            }
-            return nil
-        }
-        var dir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        var fileDir = URL(fileURLWithPath: sourceFilePath, isDirectory: false).deletingLastPathComponent()
         for _ in 0..<10 {
-            if let s = readGit(dir.path) { return s }
-            let parent = dir.deletingLastPathComponent()
-            if parent.path == dir.path { break }
-            dir = parent
-        }
-        var fileDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        for _ in 0..<10 {
-            if let s = readGit(fileDir.path) { return s }
+            if let s = IndRunIdentity.readGitSHA(atWorkTree: fileDir.path), isHex40(s) { return s.lowercased() }
             let parent = fileDir.deletingLastPathComponent()
             if parent.path == fileDir.path { break }
             fileDir = parent
+        }
+        var dir = URL(fileURLWithPath: cwd, isDirectory: true)
+        for _ in 0..<10 {
+            if let s = IndRunIdentity.readGitSHA(atWorkTree: dir.path), isHex40(s) { return s.lowercased() }
+            let parent = dir.deletingLastPathComponent()
+            if parent.path == dir.path { break }
+            dir = parent
         }
         return nil
     }
