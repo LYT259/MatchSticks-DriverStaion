@@ -6,6 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/port-lock.sh
 source scripts/exit-guard.sh
+source scripts/resource-monitor.sh
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
@@ -35,27 +36,6 @@ else
     YES_BIN=""
 fi
 
-sample_resources() {
-    local at load1 cpu_sum
-    at="$(date +%s)"
-    load1="$(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}')"
-    cpu_sum="$(ps -A -o %cpu= 2>/dev/null | awk '{sum += $1} END {printf "%.2f", sum}')"
-    printf '{"at":%s,"loadAverage1":%s,"processCpuPercentSum":%s}\n' \
-        "$at" "${load1:-0}" "${cpu_sum:-0}" >>"$WORK/resources.jsonl"
-}
-resource_monitor() {
-    while true; do
-        sample_resources
-        sleep 1
-    done
-}
-stop_resource_monitor() {
-    if [ -n "$RESOURCE_MONITOR_PID" ]; then
-        kill -TERM "$RESOURCE_MONITOR_PID" 2>/dev/null || true
-        wait "$RESOURCE_MONITOR_PID" 2>/dev/null || true
-        RESOURCE_MONITOR_PID=""
-    fi
-}
 stop_controlled_load() {
     local pid
     for pid in ${LOAD_PIDS[@]+"${LOAD_PIDS[@]}"}; do kill -TERM "$pid" 2>/dev/null || true; done
@@ -63,7 +43,7 @@ stop_controlled_load() {
     LOAD_PIDS=()
 }
 cleanup() {
-    stop_resource_monitor
+    stop_resource_monitor || true
     stop_controlled_load
     if [ -n "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; then
         # 清理阶段直接退出已隐藏的测试进程，不再通过 System Events 重新显示窗口干扰前台（#601）。
@@ -82,7 +62,7 @@ cleanup() {
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then kill -9 "$pid" 2>/dev/null || true; fi
         if [ -n "$pid" ]; then wait "$pid" 2>/dev/null || true; fi
     done
-    for name in app.log sim-stats.jsonl sim.log status.json build.log resources.jsonl tx-trace.jsonl; do
+    for name in app.log sim-stats.jsonl sim.log status.json build.log resources.jsonl resources.lifecycle.log tx-trace.jsonl; do
         if [ -f "$WORK/$name" ]; then cp "$WORK/$name" "$RESULT_DIR/$name"; fi
     done
     defaults delete "$SUITE" >/dev/null 2>&1 || true
@@ -93,7 +73,8 @@ cleanup() {
     matchsticks_test_port_lock_release
 }
 matchsticks_exit_guard_install cleanup
-trap 'exit 130' INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 perf_now_ms() {
     local ms=""
@@ -194,6 +175,7 @@ HIDDEN="$(osascript -e "tell application \"System Events\" to get visible of (fi
 PACKET_OFFSET="$(wc -l <"$WORK/sim-stats.jsonl" | tr -d ' ')"
 STALL_OFFSET="$(wc -l <"$WORK/app.log" | tr -d ' ')"
 TX_TRACE_OFFSET="$( [ -f "$WORK/tx-trace.jsonl" ] && wc -l <"$WORK/tx-trace.jsonl" | tr -d ' ' || echo 0 )"
+RESOURCE_WINDOW_START_EPOCH="$(date +%s)"
 sample_resources
 resource_monitor &
 RESOURCE_MONITOR_PID=$!
@@ -212,6 +194,7 @@ FINAL_STALL_OFFSET="$(wc -l <"$WORK/app.log" | tr -d ' ')"
 sleep 5
 perf_now_ms
 perf_emit_metric "perf_observation_window" "hidden_window_observation" "$((PERF_NOW_MS - PERF_OBS_START_MS))" || true
+RESOURCE_WINDOW_END_EPOCH="$(date +%s)"
 stop_resource_monitor
 stop_controlled_load
 STATUS="$(curl -s --max-time 2 http://127.0.0.1:6768/api/status 2>/dev/null || true)"
@@ -227,6 +210,8 @@ python3 scripts/background-performance-report.py \
     --tx-trace-file "$WORK/tx-trace.jsonl" \
     --tx-trace-start-line "$TX_TRACE_OFFSET" \
     --resource-file "$WORK/resources.jsonl" \
+    --resource-window-start-epoch "$RESOURCE_WINDOW_START_EPOCH" \
+    --resource-window-end-epoch "$RESOURCE_WINDOW_END_EPOCH" \
     --logical-cpu-count "$LOGICAL_CPU_COUNT" \
     --controlled-load-workers "$LOAD_WORKERS" \
     --output "$RESULT_DIR/summary.json"
