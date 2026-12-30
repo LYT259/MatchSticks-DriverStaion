@@ -1253,8 +1253,9 @@ def _apply_links(sim, scenario_id):
 FAULT_OPS = ("linkDown", "linkUp", "heal", "hostCrash", "hostReturn")
 
 
-def run_suite(seed, scenario_ids, params, matches_for_a05=20, behavior=None, options=None, not_run=()):
-    """按顺序执行场景脚本。返回 (sim, 执行记录)；执行记录写进计划的 scenarios。"""
+def run_suite(seed, scenario_ids, params, matches_for_a05=20, behavior=None, options=None, not_run=(), repeats=None):
+    """按顺序执行场景脚本。返回 (sim, 执行记录)；执行记录写进计划的 scenarios。
+    repeats: {场景编号: 次数}，把同一场景连续执行多次，实例号依次 1..n（合法的重复执行，用来做正例对照）。"""
     options = dict(options or {})
     if behavior:
         options["behavior"] = behavior
@@ -1269,22 +1270,31 @@ def run_suite(seed, scenario_ids, params, matches_for_a05=20, behavior=None, opt
         sim.start_prober()
     executed = []
     for scenario_id in scenario_ids:
-        instance = 1
-        _apply_links(sim, scenario_id)
         sim.behavior = dict(options.get("behavior") or {})
         if scenario_id == "D09":
             sim.behavior.update(D09_BEHAVIOR)  # 负例：远程复位、强制使能、失联后自动恢复使能
-        sim.actions = []
-        sim.scenario(scenario_id, instance, "begin")
-        if scenario_id in not_run:
-            executed.append({"id": scenario_id, "instance": instance, "repeats": 1, "seed": seed, "run": False, "faults": []})
-        else:
-            if scenario_id == "A05":
-                _script_a05(sim, matches_for_a05)
+        count = max(1, int((repeats or {}).get(scenario_id, 1)))
+        runs = []  # 每个实例一条执行记录；多次执行时计划条目按实例号各存一份，单次执行仍与格式版本 1 的条目一样
+        for instance in range(1, count + 1):
+            _apply_links(sim, scenario_id)  # 每个实例都从场景声明的链路状态起步（上一个实例拔掉的链路要复原图）
+            sim.actions = []
+            sim.scenario(scenario_id, instance, "begin")
+            record = {"instance": instance}
+            if scenario_id in not_run:
+                record.update({"run": False, "faults": []})
             else:
-                SCRIPTS[scenario_id](sim)
-            executed.append({"id": scenario_id, "instance": instance, "repeats": 1, "seed": seed, "run": True,
-                             "actions": list(sim.actions), "faults": [a for a in sim.actions if a["op"] in FAULT_OPS]})
-        sim.run_for(sec(0.5))
-        sim.scenario(scenario_id, instance, "end")
+                if scenario_id == "A05":
+                    _script_a05(sim, matches_for_a05)
+                else:
+                    SCRIPTS[scenario_id](sim)
+                record.update({"run": True, "actions": list(sim.actions), "faults": [a for a in sim.actions if a["op"] in FAULT_OPS]})
+            sim.run_for(sec(0.5))
+            sim.scenario(scenario_id, instance, "end")
+            runs.append(record)
+        entry = {"id": scenario_id, "instance": 1, "repeats": count, "seed": seed}
+        if count == 1:
+            entry.update(runs[0])
+        else:
+            entry["instances"] = runs
+        executed.append(entry)
     return sim, executed

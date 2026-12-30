@@ -345,8 +345,15 @@ class Scenario:
         self.instance = instance
         self.slices = slices      # label → 事件切片（只含证据可用的设备）
         self.windows = windows    # label → (begin_t, end_t, has_end)
-        self.actions = [a for a in entry.get("actions", []) if isinstance(a, dict)]
+        self.actions = [a for a in self._entry_actions() if isinstance(a, dict)]
         self._cache = {}
+
+    def _entry_actions(self):
+        """这个实例的脚本动作。多次执行的计划条目按实例号各存一份（instances[]）；只执行一次的条目记在顶层 actions[]。"""
+        for item in self.entry.get("instances", []) or []:
+            if isinstance(item, dict) and item.get("instance") == self.instance:
+                return item.get("actions", [])
+        return self.entry.get("actions", [])
 
     def has(self, label):
         return label in self.slices
