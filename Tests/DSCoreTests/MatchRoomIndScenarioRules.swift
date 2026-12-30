@@ -33,6 +33,7 @@ enum IndScenarioRules {
         case "S-BLOCK-PROBE-LOCAL-SAFE": return blockProbeLocalSafe(view, ctx)
         case "S-CATCHUP-ORDER": return catchupOrder(view, ctx)
         case "S-P4-LOCAL-STOP-NETWORK-FREE": return indP4LocalStopNetworkFreeRule(view, ctx)
+        case "S-ATTACHMENT-GATE-ACCOUNTING": return attachmentGateAccounting(view, ctx)
         default:
             return .unverified(ruleID, "ruleID has no registered evaluator — refusing to treat unknown rule as pass")
         }
@@ -48,6 +49,7 @@ enum IndScenarioRules {
         "S-RETURN-ABORT-ESTOP-DISTINCT", "S-ROBOT-INDEPENDENT-CHECKPOINT", "S-VERSION-REJECT-COUNT",
         "S-OLD-INSTANCE-ISOLATION", "S-EVENT-COUNTS", "S-BLOCK-PROBE-LOCAL-SAFE", "S-CATCHUP-ORDER",
         "S-P4-LOCAL-STOP-NETWORK-FREE",
+        "S-ATTACHMENT-GATE-ACCOUNTING",
     ]
 
     // MARK: - 参数读取辅助
@@ -984,6 +986,89 @@ enum IndScenarioRules {
             return .fail(id, "state sync written before reconnect joinAccept")
         }
         return .pass(id, "reconnect order verified: joinAccept → emergency catch-up → ordinary state sync")
+    }
+
+    /// #584 的第二份直接判据，不看裁决标签的文字，只数接收端自己的计数。
+    ///
+    /// 窗口（fromCheckpoint → toCheckpoint）里，发给 receivingNode、attachmentID 不等于 receivingNode 在窗口起点
+    /// 对该对端握手承诺 attachment 的帧（口径同 G-STALE-ATTACHMENT-REJECTED），可能是旧连接留下的，也可能是抢在重连握手前的新帧。要求：
+    /// 1. 至少 minStaleFrames 帧（非空证明，防止注入悄悄失效后规则空转）；
+    /// 2. 每一帧的裁决都是 rejected；
+    /// 3. 窗口里投给 receivingNode 的非握手帧只有这些——否则计数没法逐帧对账，直接判失败；
+    /// 4. receivingNode 的 rejectedCount 增量等于旧帧数，accepted / duplicate / staleOrLate / freshHeartbeat /
+    ///    conflict 计数一格不动，revision 不动。放行的帧无论最后被判迟到、重复还是未证明，都会动这些格子。
+    /// 可选 mustPrecedeDecision：这些帧必须都排在 receivingNode 对该对端某条裁决（如 reconnectAccepted）之前。
+    private static func attachmentGateAccounting(_ view: IndSliceView, _ ctx: IndRuleContext) -> IndRuleResult {
+        let id = "S-ATTACHMENT-GATE-ACCOUNTING"
+        guard let sender = pInt(ctx, "staleSender"), let senderID = UInt32(exactly: sender),
+              let receiver = pInt(ctx, "receivingNode"), let receiverID = UInt32(exactly: receiver),
+              let fromCP = pString(ctx, "fromCheckpoint"), let toCP = pString(ctx, "toCheckpoint"),
+              let fromSeq = view.checkpointSeq(fromCP), let toSeq = view.checkpointSeq(toCP), fromSeq < toSeq,
+              let minStale = pInt(ctx, "minStaleFrames"),
+              let before = snapshots(at: fromCP, view: view, ruleID: id)?[receiverID],
+              let after = snapshots(at: toCP, view: view, ruleID: id)?[receiverID] else {
+            return .unverified(id, "staleSender/receivingNode/minStaleFrames missing, or checkpoint \(pString(ctx, "fromCheckpoint") ?? "<nil>")/\(pString(ctx, "toCheckpoint") ?? "<nil>") has no snapshots")
+        }
+        // 承诺参照与 G-STALE-ATTACHMENT-REJECTED 一致：接收端自己在 fromSeq 前最后一次握手确认的该对端 attachment。
+        // 不用发送端快照的 attachmentID——抢在握手前的新 attachment 帧场景里，发送端自己已切新值而接收端承诺仍是旧值。
+        var committedAttachment: UInt64?
+        for e in view.events where e.seq <= fromSeq && e.type == "msgDecision" {
+            guard e.uint("node") == UInt64(receiverID), e.uint("from") == UInt64(senderID) else { continue }
+            switch e.text("decision") {
+            case "joinRequestAccepted", "reconnectAccepted", "joinAccepted":
+                committedAttachment = e.uint("attachmentID")
+            default:
+                break
+            }
+        }
+        let committedText = committedAttachment.map(String.init) ?? "none"
+        var stale: [(deliver: IndTraceEvent, env: IndEnvelope, decisions: [IndTraceEvent])] = []
+        var evidenceSeqs: [Int] = []
+        for e in view.events where e.type == "netDeliver" && e.seq > fromSeq && e.seq < toSeq {
+            guard e.uint("to") == UInt64(receiverID),
+                  case .success(let env)? = view.envelopeResult(for: e),
+                  env.kind != .joinRequest, env.kind != .reconnectRequest, env.kind != .joinAccept,
+                  env.kind != .emergency else { continue }
+            guard e.uint("from") == UInt64(senderID), env.key.attachmentID != committedAttachment else {
+                return .fail(id, "window \(fromCP)->\(toCP) carries other non-handshake traffic to node \(receiver) (\(env.kind) from \(e.uint("from") ?? 0), attachmentID \(env.key.attachmentID)), so the reject counter cannot be reconciled per frame", seqs: [e.seq])
+            }
+            let decisions = view.directDecisions(e.scope).filter { $0.uint("node") == UInt64(receiverID) }
+            stale.append((e, env, decisions))
+            evidenceSeqs.append(e.seq)
+        }
+        if stale.count < minStale {
+            return .fail(id, "non-vacuity failed: only \(stale.count) frame(s) with an attachmentID other than receiver \(receiver)'s committed \(committedText) for sender \(sender) reached node \(receiver) in \(fromCP)->\(toCP), expected >= \(minStale)", seqs: evidenceSeqs)
+        }
+        for item in stale {
+            let verdicts = item.decisions.map { $0.text("decision") ?? "<missing>" }
+            if item.decisions.isEmpty || !verdicts.allSatisfy({ $0 == "rejected" }) {
+                return .fail(id, "node \(receiver) adjudicated \(item.env.kind) with attachmentID \(item.env.key.attachmentID) (receiver committed \(committedText) for sender \(sender)) as \(verdicts) instead of rejecting it at seq \(item.deliver.seq)",
+                             seqs: [item.deliver.seq] + item.decisions.map(\.seq))
+            }
+        }
+        if let preceding = pString(ctx, "mustPrecedeDecision"),
+           let anchor = view.events.first(where: {
+               $0.seq > fromSeq && $0.type == "msgDecision" && $0.text("decision") == preceding
+                   && $0.uint("node") == UInt64(receiverID) && $0.uint("from") == UInt64(senderID)
+           }) {
+            if let lateOne = stale.map(\.deliver.seq).max(), lateOne > anchor.seq {
+                return .fail(id, "a frame meant to precede \(preceding) (seq \(anchor.seq)) was delivered after it (seq \(lateOne)) — reordering non-vacuity failed", seqs: [anchor.seq, lateOne])
+            }
+        }
+        let counters: [(String, Int, Int)] = [
+            ("acceptedCount", before.acceptedCount, after.acceptedCount),
+            ("duplicateCount", before.duplicateCount, after.duplicateCount),
+            ("staleOrLateCount", before.staleOrLateCount, after.staleOrLateCount),
+            ("freshHeartbeatCount", before.freshHeartbeatCount, after.freshHeartbeatCount),
+            ("conflictCount", before.conflictCount, after.conflictCount),
+        ]
+        let rejectedDelta = after.rejectedCount - before.rejectedCount
+        if rejectedDelta != stale.count || (!counters.allSatisfy { $0.1 == $0.2 }) || before.revision != after.revision {
+            let moved = counters.filter { $0.1 != $0.2 }.map { "\($0.0) \($0.1)->\($0.2)" }
+            return .fail(id, "node \(receiver) reject accounting mismatch over \(fromCP)->\(toCP): \(stale.count) stale-attachment frame(s) delivered, rejectedCount \(before.rejectedCount)->\(after.rejectedCount), revision \(before.revision)->\(after.revision), adjudication counters moved: \(moved.isEmpty ? "none" : moved.joined(separator: ", "))",
+                         seqs: evidenceSeqs + stale.flatMap { $0.decisions.map(\.seq) })
+        }
+        return .pass(id, "\(stale.count) stale-attachment frame(s) from member \(sender) reached node \(receiver) and every one was rejected: rejectedCount +\(rejectedDelta), no other adjudication counter moved")
     }
 }
 

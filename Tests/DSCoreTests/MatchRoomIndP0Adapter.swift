@@ -26,6 +26,8 @@ enum P0BehaviorMutation: String {
     case hostJudgesMemberHeartbeatRevision
     /// 负向回归（#562）：窗口淘汰后的旧命令键重放被当成新命令再次执行
     case evictedReplayExecutesAgain
+    /// 负向对照（#584）：放行 attachment 不匹配的帧，但把裁决标签伪造成 rejected——标签看不出，接收端计数对不上
+    case staleAttachmentMislabelledRejected
 }
 
 final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
@@ -70,12 +72,17 @@ final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
     private var processedHandshakeKeys: Set<String> = []
 
 
-    init(context: IndNodeContext) {
+    /// 接收端每个发送者序列的滑动窗口容量；默认与 P0 模型一致，#584 的窗口负对照按档位改写
+    let replayWindowCapacity: Int
+
+    init(context: IndNodeContext, replayWindowCapacity: Int = 128) {
         self.context = context
         self.memberID = context.memberID
         self.isHost = context.memberID == 1
+        self.replayWindowCapacity = replayWindowCapacity
         self.node = Self.buildNode(context: context, memberID: memberID,
-                                   stage: .outside, membership: context.membershipID)
+                                   stage: .outside, membership: context.membershipID,
+                                   replayWindowCapacity: replayWindowCapacity)
     }
 
     /// 把模型级负向变异写到当前 node 上（适配器其余变异在各处理分支里就地判断）
@@ -88,14 +95,16 @@ final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
     private func rebuildNode(stage: MatchRoomMultilinkStage) {
         let previousLatch = context.safety.estopLatched
         let previousRobot = node.robot
-        node = Self.buildNode(context: context, memberID: memberID, stage: stage, membership: context.membershipID)
+        node = Self.buildNode(context: context, memberID: memberID, stage: stage, membership: context.membershipID,
+                              replayWindowCapacity: replayWindowCapacity)
         node.emergencyLatched = previousLatch
         node.robot = previousRobot
         applyModelMutations()
     }
 
     private static func buildNode(context: IndNodeContext, memberID: UInt32,
-                                  stage: MatchRoomMultilinkStage, membership: String) -> MatchRoomMultilinkNode {
+                                  stage: MatchRoomMultilinkStage, membership: String,
+                                  replayWindowCapacity: Int) -> MatchRoomMultilinkNode {
         let timings = context.timings
         return MatchRoomMultilinkNode(
             roomID: MatchRoomID(rawValue: context.roomID),
@@ -106,7 +115,8 @@ final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
             stage: stage,
             timings: MatchRoomMultilinkTimings(heartbeatInterval: TimeInterval(timings.heartbeatIntervalNs) / 1e9,
                                                proofLifetime: TimeInterval(timings.proofLifetimeNs) / 1e9,
-                                               peerTimeout: TimeInterval(timings.peerTimeoutNs) / 1e9)
+                                               peerTimeout: TimeInterval(timings.peerTimeoutNs) / 1e9),
+            replayWindowCapacity: replayWindowCapacity
         )
     }
 
@@ -718,11 +728,17 @@ final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
             return
         }
 
-        if mutation == .trustAnyAttachment, node.stage != .joining, env.kind != .heartbeat || env.kind == .heartbeat {
-            node.attachmentByPeer[MatchRoomMemberID(rawValue: from)] = env.key.attachmentID
-        }
-        let p0Message = toP0Message(env)
+        // #584：这两个变异只作用于「来源 attachment 门禁」一处——把 attachment 不等于本端握手承诺值的
+        // 非握手、非急停帧放进 node.receive，调用后立即恢复 attachmentByPeer，不改变模型对后续合法帧的承诺。
+        // staleAttachmentMislabelledRejected 进一步把这类帧的裁决标签伪造成 rejected（内部真计数照常变化）。
         let sender = MatchRoomMemberID(rawValue: from)
+        let committedAttachment = node.attachmentByPeer[sender]
+        let gatedFrameKind = env.kind != .joinRequest && env.kind != .reconnectRequest
+            && env.kind != .joinAccept && env.kind != .emergency
+        let bypassAttachmentGate = (mutation == .trustAnyAttachment || mutation == .staleAttachmentMislabelledRejected)
+            && node.stage == .inRoom && gatedFrameKind
+            && committedAttachment != env.key.attachmentID
+        let p0Message = toP0Message(env)
         let link = MatchRoomMultilinkLinkKind(rawValue: linkKind.rawValue)!
 
         if node.stage == .joining {
@@ -773,7 +789,9 @@ final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
         let beforeMatch = node.participatingMatchID
         let beforeStation = node.station
         let beforeSafetyApply = context.safety.estopApplyTotal
+        if bypassAttachmentGate { node.attachmentByPeer[sender] = env.key.attachmentID }
         node.receive(p0Message, from: sender, on: link, at: context.localNowSec)
+        if bypassAttachmentGate { node.attachmentByPeer[sender] = committedAttachment }
 
         let acceptedDelta = node.acceptedMessageCount - beforeAccepted
         let dupDelta = node.duplicateMessageCount - beforeDup
@@ -889,6 +907,10 @@ final class P0MultilinkNodeAdapter: IndSUTNodeAdapter {
             pendingConsentForNextMatch = false
         }
 
+        if mutation == .staleAttachmentMislabelledRejected, bypassAttachmentGate, rejectedDelta == 0 {
+            decision = "rejected"
+            reason = "mislabelled:really=\(decision)"
+        }
         context.emitDecision(decision, envelope: env, key: env.key, kindLabel: env.kind.label,
                              from: from, link: linkKind, instanceID: linkInstanceID, reason: reason)
         tickLocalTimeline(allowEnable: false)

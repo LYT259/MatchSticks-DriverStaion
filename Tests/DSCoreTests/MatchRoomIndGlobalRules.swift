@@ -450,6 +450,7 @@ enum IndGlobalRules {
         "G-ESTOP-VALID-ORIGIN-ON-DELIVER",
         "G-HANDSHAKE-SINGLE-RECIPIENT",
         "G-ESTOP-INCIDENT-WRITE-AFTER-LATCH",
+        "G-STALE-ATTACHMENT-REJECTED",
     ]
 
     static func evaluate(_ ruleID: String, view: IndSliceView, ctx: IndRuleContext) -> IndRuleResult? {
@@ -476,6 +477,7 @@ enum IndGlobalRules {
         case "G-ESTOP-VALID-ORIGIN-ON-DELIVER": return estopValidOriginOnDeliver(view)
         case "G-HANDSHAKE-SINGLE-RECIPIENT": return handshakeSingleRecipient(view)
         case "G-ESTOP-INCIDENT-WRITE-AFTER-LATCH": return estopIncidentWriteAfterLatch(view)
+        case "G-STALE-ATTACHMENT-REJECTED": return staleAttachmentRejected(view)
         default: return nil
         }
     }
@@ -985,12 +987,17 @@ enum IndGlobalRules {
                         return .fail(id, "exact duplicate non-heartbeat adjudicated as \(decision) at seq \(e.seq)", seqs: [e.seq])
                     }
                 } else if env.kind != .heartbeat && env.kind != .emergency {
-                    // 同键不同载荷：必须失能并中止/进入状态不一致处理
+                    // 同键不同载荷：要么失能并中止/进入状态不一致处理，要么在门禁处把这一帧干净拒掉
+                    // （decision == rejected 且不执行、不动 revision / acceptedCount）。门禁拒绝本身就是 fail-closed：
+                    // 旧 attachment 帧即使撞上历史 messageID，也只该被丢掉，不该因此把当前健康局拖停。
                     do {
                         let conflictDelta = post.conflictCount > prevSnap.conflictCount
                         let abortedOrConflict = post.localEnabled == false
                             && (post.localAbortReason != nil || post.stage == "waitingReconnect" || conflictDelta)
-                        if !abortedOrConflict {
+                        let rejectedAtGate = decision == "rejected"
+                            && post.revision == prevSnap.revision
+                            && post.acceptedCount == prevSnap.acceptedCount
+                        if !abortedOrConflict && !rejectedAtGate {
                             return .fail(id, "same message key with different content did not fail closed at seq \(e.seq)", seqs: [e.seq])
                         }
                     }
@@ -1304,6 +1311,56 @@ extension IndGlobalRules {
             }
         }
         return .pass(id, "joinAccept strictly single-recipient and handshake requests target host only")
+    }
+}
+
+extension IndGlobalRules {
+    /// #584 的直接判据：旧 attachment 帧（以及尚无握手承诺就到的帧）必须在来源门禁处被拒绝，不能进入副本裁决。
+    ///
+    /// 「当前 attachment」取接收节点自己握手时承诺的值：房主发出 joinRequestAccepted / reconnectAccepted、
+    /// 成员发出 joinAccepted 的那条消息键里的 attachmentID。此后来自同一对端、attachmentID 不等于承诺值的
+    /// 普通帧与心跳，裁决只能是 rejected。判据逐帧成立，不看 Ready、revision 有没有变，也不看 messageID
+    /// 落在滑动窗口的哪一侧——窗口位置只决定放行之后有没有可见后果，不决定帧该不该被放行。
+    ///
+    /// 握手帧自带新的 attachmentID，是承诺的来源，不在此列。急停帧也不在此列：ADR-0031 只约定旧 attachment
+    /// 的开赛、Ready 和心跳不能补入，急停按独立事件键处理，生产 P4 引擎也不按 attachment 拒绝急停。
+    static func staleAttachmentRejected(_ view: IndSliceView) -> IndRuleResult {
+        let id = "G-STALE-ATTACHMENT-REJECTED"
+        var committed: [UInt32: [UInt32: UInt64]] = [:]
+        var checked = 0
+        for e in view.events {
+            if e.type == "msgDecision" {
+                guard let nodeRaw = e.uint("node"), nodeRaw <= UInt32.max,
+                      let fromRaw = e.uint("from"), fromRaw <= UInt32.max else { continue }
+                switch e.text("decision") {
+                case "joinRequestAccepted", "reconnectAccepted", "joinAccepted":
+                    if let attachment = e.uint("attachmentID") {
+                        committed[UInt32(nodeRaw), default: [:]][UInt32(fromRaw)] = attachment
+                    }
+                default:
+                    break
+                }
+                continue
+            }
+            guard e.type == "netDeliver",
+                  let toRaw = e.uint("to"), toRaw <= UInt32.max,
+                  let fromRaw = e.uint("from"), fromRaw <= UInt32.max,
+                  case .success(let env)? = view.envelopeResult(for: e),
+                  env.kind != .joinRequest, env.kind != .reconnectRequest, env.kind != .joinAccept,
+                  env.kind != .emergency else { continue }
+            let to = UInt32(toRaw), from = UInt32(fromRaw)
+            let expected = committed[to]?[from]
+            guard expected != env.key.attachmentID else { continue }
+            checked += 1
+            let decisions = view.directDecisions(e.scope).filter { $0.uint("node") == toRaw }
+            let verdicts = decisions.map { $0.text("decision") ?? "<missing>" }
+            if decisions.isEmpty || !verdicts.allSatisfy({ $0 == "rejected" }) {
+                let expectedText = expected.map(String.init) ?? "none"
+                return .fail(id, "node \(to) let a frame through the attachment gate: \(env.kind) from \(from) with attachmentID \(env.key.attachmentID) (committed \(expectedText)), messageID \(env.key.messageID), adjudicated \(verdicts) at seq \(e.seq)",
+                             seqs: [e.seq] + decisions.map(\.seq))
+            }
+        }
+        return .pass(id, "\(checked) frames with an uncommitted attachmentID were all rejected at the source gate")
     }
 }
 
