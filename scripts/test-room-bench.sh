@@ -48,6 +48,16 @@ wait_until() { # $1=秒数；其余参数为条件命令
         elapsed=$((elapsed + 1))
     done
 }
+wait_bounded() { # $1=秒数 $2=本测试起的进程号：等到它退出就返回它的退出码；超时返回 124
+    # 不用裸 wait：被测脚本若收不到信号会一直活着，整趟验证就挂在这一行（#624）
+    local timeout="$1" pid="$2" elapsed=0
+    while running "$pid"; do
+        [ "$elapsed" -lt "$((timeout * 10))" ] || return 124
+        sleep 0.1
+        elapsed=$((elapsed + 1))
+    done
+    wait "$pid" 2>/dev/null
+}
 
 # 夹具：睡到超时的进程、桩编排器、旁观者
 mkdir -p "$WORK/fixtures" "$WORK/bin" "$WORK/mockbin" "$WORK/nopython" "$WORK/nolsof" "$WORK/noscan"
@@ -104,14 +114,9 @@ cat > "$WORK/fixtures/spectator.sh" <<'EOF'
 # 直接换成 sleep，一个人一个进程，结束时不会留下子进程
 exec sleep 300
 EOF
-cat > "$WORK/fixtures/launcher.sh" <<'EOF'
-#!/bin/bash
-# 后台起的作业里 bash 会把 INT 设成忽略，被测脚本就 trap 不到；这里恢复成默认再 exec
-trap - INT QUIT
-cd "$1"
-shift
-exec "$@"
-EOF
+# 被测脚本的入口垫片：把继承来的「INT 被忽略」设回默认再 exec（整条链路当后台作业起时也一样，
+# #624）；垫片本体入库，test-validation-scripts.sh 有它的回归
+cp scripts/fixtures/int-default-launcher.sh "$WORK/fixtures/launcher.sh"
 chmod +x "$WORK/fixtures/"*
 export ROOM_BENCH_FIXTURES="$WORK/fixtures"
 # 「列不出会话成员」的用例：认得出占位进程（ps、sed 在），但没有 python3
@@ -1250,7 +1255,15 @@ for signal in INT TERM; do
     wait_until 10 sleepers_count_is 2 || bad "中断用例：桩编排器没有起够两个子进程"
     kill -"$signal" "$SCRIPT_PID"
     E2E_RC=0
-    wait "$SCRIPT_PID" 2>/dev/null || E2E_RC=$?
+    wait_bounded 30 "$SCRIPT_PID" || E2E_RC=$?
+    if [ "$E2E_RC" = 124 ]; then
+        # 30 秒没退：信号多半被继承忽略了（#624）。记一条失败，再用 TERM 收掉它——TERM 不在后台作业
+        # 忽略之列——让后面的断言照常去查，不让整趟测试挂在这里
+        bad "被 ${signal} 打断：30 秒内没有退出，信号多半被继承忽略了"
+        kill -TERM "$SCRIPT_PID" 2>/dev/null || true
+        wait_until 10 not_running "$SCRIPT_PID" || { kill -KILL "$SCRIPT_PID" 2>/dev/null || true; }
+        E2E_RC=""
+    fi
     check "被 ${signal} 打断：退出码 130" '[ "$E2E_RC" = 130 ]' \
         'printf "（实际退出码 %s；日志末尾：%s）" "$E2E_RC" "$(tail -3 "$WORK/e2e-$signal.log" | tr "\\n" " ")"'
     check "被 ${signal} 打断：编排器与子进程都没了，锁已放开" 'eventually_nothing_left && [ ! -e "$WORK/e2e.lock" ]'
