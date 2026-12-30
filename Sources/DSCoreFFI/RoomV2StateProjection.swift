@@ -9,6 +9,7 @@ import DSCore
 // - 汇聚器不携带的数据（房间码、显示名、设备标识、系统版本、远端安全报告、墙钟时间）由调用方显式提供，
 //   缺来源就输出 nil / unknown，不从房间在线、Ready、队号或网络类型推断；
 // - 在线性只按心跳回显证明与状态确认期限判定，规则与汇聚器 poll 完全一致（只读镜像），不引入新的超时参数；
+// - Ready 只在权威证据有效时输出：成员端房主证据失效后不沿用旧的 readyMembers（#611），只读、不替汇聚器清 Ready；
 // - protocolConflict 的 presence 对外映射为 unknown，冲突详情保留在 diagnostics 与链路状态里；
 // - 单调时钟只与本机墙钟锚点做差，绝不把单调时间当作 Unix 时间戳输出。
 
@@ -216,7 +217,7 @@ public enum RoomV2StateProjector {
 
         let members = memberIDs.map { memberID in
             memberInput(memberID, memberIDs: memberIDs, state: state, aggregator: aggregator, localID: localID,
-                        now: now, context: context, diagnostics: &diagnostics)
+                        hostFresh: hostFresh, now: now, context: context, diagnostics: &diagnostics)
         }
 
         let input = RoomV2StateInput(
@@ -309,6 +310,7 @@ public enum RoomV2StateProjector {
                                     state: MatchRoomMultilinkProtocol.State,
                                     aggregator: MatchRoomMultilinkAggregator,
                                     localID: MatchRoomMemberID,
+                                    hostFresh: Bool,
                                     now: TimeInterval,
                                     context: RoomV2ProjectionContext,
                                     diagnostics: inout [RoomV2ProjectionDiagnostic]) -> RoomV2MemberInput {
@@ -363,8 +365,14 @@ public enum RoomV2StateProjector {
         // 站位与 Ready 只来自已确认的权威状态；对端失联或无法确认时不保留 Ready。
         let station = snapshot?.station
             ?? state.assignments.first(where: { $0.memberID == memberID })?.station
+        // Ready 是房主确认过的事实，只在权威证据仍然有效时才输出（#611）：
+        // - 成员端的房主证据失效（房主失联、路径全断、指纹不一致）后，旧的 readyMembers 不再代表当前状态，
+        //   任何成员都不再显示 Ready——包括没有本地快照的第三方成员，以及本机（汇聚器的 localReady 要到 poll 才清）；
+        // - 房主端的权威就在本机，恒有效；
+        // - 有快照的条目还要求该快照仍 Ready 且在线；成员端看非房主成员只有权威状态这一个来源。
+        // 只读：这里不替汇聚器清 Ready，只决定视图里怎么呈现。
         let authoritativeReady = state.readyMembers.contains(memberID)
-        let ready = authoritativeReady && (snapshot == nil || (snapshot?.isReady == true && live))
+        let ready = authoritativeReady && hostFresh && (snapshot.map { $0.isReady && live } ?? true)
 
         // 房间路径只描述本机真实注册的路径：本机条目列出到各对端的链路，
         // 对端条目列出同一批链路的另一端，成员端看非房主成员没有链路来源。
