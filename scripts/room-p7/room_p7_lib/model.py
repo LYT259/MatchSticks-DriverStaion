@@ -254,6 +254,7 @@ def load_plan(path):
 
 def validate_plan(plan):
     """计划本身的结构校验，返回问题描述（空 = 合法）。"""
+    from .catalog import SCENARIO_BY_ID
     problems = []
 
     def need(cond, message):
@@ -322,6 +323,7 @@ def validate_plan(plan):
             sid = sc.get("id")
             need(isinstance(sid, str) and sid not in seen, "场景 id 缺失或重复：%r" % sid)
             seen.add(sid)
+            need(isinstance(sid, str) and sid in SCENARIO_BY_ID, "场景 %s 不在场景矩阵里（用 catalog 查看）" % sid)
             need(as_int(sc.get("repeats")) is not None and as_int(sc.get("repeats")) >= 1, "场景 %s 的 repeats 必须 ≥ 1" % sid)
             need(as_int(sc.get("seed")) is not None, "场景 %s 缺少 seed" % sid)
 
