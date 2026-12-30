@@ -406,6 +406,7 @@ public final class MatchRoomSafetyAdapter: @unchecked Sendable {
     private let dispatchMode: MatchRoomSafetyDispatchMode
     private let synchronousTrace: Bool
     private let now: @Sendable () -> TimeInterval
+    private let wallClockNow: @Sendable () -> TimeInterval
 
     private var transportPort: (any MatchRoomEmergencyTransportPort)?
     private var traceObserver: (@Sendable (MatchRoomSafetyTraceEvent) -> Void)?
@@ -440,12 +441,14 @@ public final class MatchRoomSafetyAdapter: @unchecked Sendable {
                 transportPort: (any MatchRoomEmergencyTransportPort)? = nil,
                 dispatchMode: MatchRoomSafetyDispatchMode = .asyncBackground,
                 synchronousTrace: Bool = false,
-                now: @escaping @Sendable () -> TimeInterval = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 }) {
+                now: @escaping @Sendable () -> TimeInterval = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 },
+                wallClockNow: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 }) {
         self.sink = sink
         self.transportPort = transportPort
         self.dispatchMode = dispatchMode
         self.synchronousTrace = synchronousTrace
         self.now = now
+        self.wallClockNow = wallClockNow
         let initial = sink.readControlSnapshot()
         self.localEmergencyLatched = initial.estopLatched
         self.robotReportedEmergencyActive = initial.remoteEstopReported
