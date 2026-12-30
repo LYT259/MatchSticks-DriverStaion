@@ -28,6 +28,7 @@ func runMultilinkIndependentRegressionTests() {
     runTest("indEnvelopeAndRealProductionV1Boundary", indEnvelopeAndRealProductionV1BoundaryTests)
     runTest("indP0ModelFullMatrixOfflineVerified", indP0ModelFullMatrixOfflineVerifiedTests)
     runTest("indEvidenceVerifierNegativeControls", indEvidenceVerifierNegativeControlsTests)
+    runTest("indStaleAttachmentGateRuleUnit", indStaleAttachmentGateRuleUnitTests)
     runTest("indBehavioralFaultDetection", indBehavioralFaultDetectionTests)
 }
 
@@ -74,7 +75,8 @@ func indCatalogDeterminismAndClockTests() {
         (6, "延迟抖动丢包乱序", ["fault.delayJitterLossReorder.moderateContinues", "fault.delayJitterLossReorder.staleLateIgnored", "fault.lossStormAllLinksTimeout"]),
         (7, "同一事件三链路重复到达", ["fault.triplicateFanout.nonIdempotentDedup", "fault.duplicateMatchStartAfterAbort"]),
         (8, "同一消息键不同内容", ["fault.sameKeyDifferentPayload.member", "fault.sameKeyDifferentPayload.hostCommand"]),
-        (9, "旧连接迟到消息", ["fault.lateOldConnection.attachmentAndInstance", "fault.lateOldConnection.linkInstanceReplaceKeepsSiblings"]),
+        (9, "旧连接迟到消息", ["fault.lateOldConnection.attachmentAndInstance", "fault.lateOldConnection.linkInstanceReplaceKeepsSiblings",
+                            "fault.lateOldConnection.delayedOldReadyRevivesNothing", "fault.lateOldConnection.newAttachmentFrameBeforeRejoinHandshake"]),
         (10, "旧心跳不能延长在线证明", ["fault.staleHeartbeat.replayLowSeqForgedExpiredOldAttachment"]),
         (11, "房主正常退出和异常退出", ["fault.hostExit.gracefulClose", "fault.hostExit.crashSocketClosed", "fault.hostExit.crashSilentTimeout"]),
         (12, "慢成员写入阻塞队列积压", ["fault.slowMember.blockedWriteAndBoundedBacklog"]),
@@ -644,8 +646,8 @@ func indP0ModelFullMatrixOfflineVerifiedTests() {
     let replayProblems = indEvictedReplayProblems(bundle.canonicalEvents, scenario: "fault.windowEvictedReplay")
     check(replayProblems.isEmpty, "Refs #562 seed 2213: evicted ready command executes once, replays return the first result (\(replayProblems))")
 
-    // 旧连接迟到帧（seed 2216）：独立规则在这里只比对 revision / freshHeartbeatCount / acceptedCount，
-    // 这里直接看裁决——投给房主的旧 attachment 帧必须在副本裁决之前就被拒绝
+    // 旧连接迟到帧（seed 2216）：#584 起 G-STALE-ATTACHMENT-REJECTED 与 S-ATTACHMENT-GATE-ACCOUNTING 已在上面判过；
+    // 这里再保留一份不经规则评估器的直接核对，双保险确认投给房主的旧 attachment 帧全在副本裁决前被拒
     let oldFrameProblems = indOldAttachmentFramesRejectedProblems(bundle.canonicalEvents,
                                                                    scenario: "fault.lateOldConnection.attachmentAndInstance")
     check(oldFrameProblems.isEmpty,
@@ -1129,20 +1131,19 @@ func indEvidenceVerifierNegativeControlsTests() {
     }
 }
 
-// MARK: - 行为负例：往 SUT 注入 18 种典型错误行为（含 #561 / #562 的原错误行为），证明判定器与离线复核都能抓到（不是看应用没崩）
+// MARK: - 行为负例：往 SUT 注入典型错误行为（含 #561 / #562 的原错误行为、#584 的伪造标签对照），证明判定器与离线复核都能抓到（不是看应用没崩）
 
 private struct IndMutationCase {
     let mutation: P0BehaviorMutation
     let scenarioID: String
     let mustFailRules: [String]
-    /// 独立规则看不到的偏差由测试侧断言补位：对修复后的模型必须返回空，对变异运行必须抓到问题
-    var extraDetection: ((_ events: [IndTraceEvent], _ scenario: String) -> [String])? = nil
+    /// 这条变异下必须照样通过的规则：用来点明哪些判据对它是瞎的，证明各判据互补而不是重复
+    var mustPassRules: [String] = []
 }
 
-/// 测试侧断言：投给房主的旧 attachment 帧必须在副本裁决之前就被拒绝。
-/// P0 模型修好 #562 之后，`trustAnyAttachment` 变异不再让旧 Ready 被执行（滑动窗口把远远落后的编号判迟到），
-/// 独立规则 S-STATE-FIELDS-EQUAL 只看 revision / freshHeartbeatCount / acceptedCount，因此看不到它（判定器补直接判据：#584）；
-/// 这里直接看裁决：带着非当前 attachment 的帧只要不是 rejected，就是被放行了。返回发现的问题，空数组表示通过。
+/// 测试侧附加断言：投给房主的旧 attachment 帧必须在副本裁决之前就被拒绝。
+/// #584 起这件事由独立规则 G-STALE-ATTACHMENT-REJECTED / S-ATTACHMENT-GATE-ACCOUNTING 判定（在线与离线重算都走规则）；
+/// 这里保留一份不经规则评估器、直接读 trace 的同口径核对，给矩阵里的 seed 2216 再对一遍。返回发现的问题，空数组表示通过。
 private func indOldAttachmentFramesRejectedProblems(_ events: [IndTraceEvent], scenario: String,
                                                      member: UInt32 = 2) -> [String] {
     let slice = events.filter { $0.scenario == scenario }
@@ -1191,12 +1192,26 @@ func indBehavioralFaultDetectionTests() {
                         mustFailRules: ["G-ROUTE-CRITICAL-AND-PRIORITY", "S-LINK-COMBO-AND-ROUTE"]),
         IndMutationCase(mutation: .ignoreSameKeyConflict, scenarioID: "fault.sameKeyDifferentPayload.member",
                         mustFailRules: ["S-CONFLICT-FAIL-CLOSED"]),
-        // 独立规则对「放行旧 attachment 帧」只有间接判据（旧 Ready 被执行 → acceptedCount 变化），
-        // P0 模型修好 #562 后那条消息被滑动窗口判迟到、不再执行，改由测试侧断言直接看「旧帧必须被拒绝」；
-        // 判定器补直接判据的事记在 #584
+        // #584：放行 attachment 不匹配的帧，由两条直接判据抓——G-STALE-ATTACHMENT-REJECTED 逐帧看裁决，
+        // S-ATTACHMENT-GATE-ACCOUNTING 对接收端自己的计数。三个场景是三种旧帧形态：
+        // 伪造帧且编号落在窗口外（2216，修好 #562 后即使放行也不执行，只看后果的 S-STATE-FIELDS-EQUAL 是瞎的）、
+        // 迟到的真实旧 Ready 且编号在窗口内（2231，放行就复活 Ready）、抢在重连握手前的新 attachment 心跳（2232，按「不等于」判）。
+        // 2218 里那条 attachment 不对的心跳由同一条全局规则抓。
         IndMutationCase(mutation: .trustAnyAttachment, scenarioID: "fault.lateOldConnection.attachmentAndInstance",
-                        mustFailRules: [],
-                        extraDetection: { indOldAttachmentFramesRejectedProblems($0, scenario: $1) }),
+                        mustFailRules: ["G-STALE-ATTACHMENT-REJECTED", "S-ATTACHMENT-GATE-ACCOUNTING"],
+                        mustPassRules: ["S-STATE-FIELDS-EQUAL"]),
+        IndMutationCase(mutation: .trustAnyAttachment, scenarioID: "fault.lateOldConnection.delayedOldReadyRevivesNothing",
+                        mustFailRules: ["G-STALE-ATTACHMENT-REJECTED", "S-ATTACHMENT-GATE-ACCOUNTING",
+                                        "S-CATCHUP-AND-REPLAY-OLD-MATCH"]),
+        IndMutationCase(mutation: .trustAnyAttachment, scenarioID: "fault.lateOldConnection.newAttachmentFrameBeforeRejoinHandshake",
+                        mustFailRules: ["G-STALE-ATTACHMENT-REJECTED", "S-ATTACHMENT-GATE-ACCOUNTING"],
+                        mustPassRules: ["S-RECONNECT-IDENTITY"]),
+        IndMutationCase(mutation: .trustAnyAttachment, scenarioID: "fault.staleHeartbeat.replayLowSeqForgedExpiredOldAttachment",
+                        mustFailRules: ["G-STALE-ATTACHMENT-REJECTED"]),
+        // 把裁决标签伪造成 rejected：逐帧看标签的那条规则被骗过，计数对账的那条必须抓到
+        IndMutationCase(mutation: .staleAttachmentMislabelledRejected, scenarioID: "fault.lateOldConnection.attachmentAndInstance",
+                        mustFailRules: ["S-ATTACHMENT-GATE-ACCOUNTING"],
+                        mustPassRules: ["G-STALE-ATTACHMENT-REJECTED"]),
         IndMutationCase(mutation: .ignoreUnassignedOrigin, scenarioID: "estop.origin.unassignedMember",
                         mustFailRules: ["S-ESTOP-LATCHED-SUBSET"]),
         IndMutationCase(mutation: .readyWhileLatched, scenarioID: "estop.origin.normalReadyMember",
@@ -1220,7 +1235,8 @@ func indBehavioralFaultDetectionTests() {
             check(false, "mutation case scenario \(mc.scenarioID) exists")
             continue
         }
-        check(mc.mustFailRules.allSatisfy { spec.allRuleIDs.contains($0) },
+        check(mc.mustFailRules.allSatisfy { spec.allRuleIDs.contains($0) }
+              && mc.mustPassRules.allSatisfy { spec.allRuleIDs.contains($0) },
               "expected detector rules for \(mc.mutation.rawValue) are registered for \(spec.id)")
 
         // 对照 1：同一目标不注入行为变异时必须全规则通过
@@ -1243,19 +1259,22 @@ func indBehavioralFaultDetectionTests() {
             .map { "\($0.result.ruleID)/\($0.result.status): \($0.result.detail.prefix(160))" }
         // 可选留证：每个变异运行的证据包写到调用方指定目录，供独立验收离线复核负向结果
         if let exportRoot = ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_MULTILINK_EVIDENCE_DIR"], !exportRoot.isEmpty {
-            let mutantDir = (exportRoot as NSString).appendingPathComponent("mutants/\(mc.mutation.rawValue)")
+            // 同一变异会挂多个场景（如 trustAnyAttachment × 4）：按 变异/场景 分目录，互不覆盖且每个都是新目录
+            let mutantDir = (exportRoot as NSString).appendingPathComponent("mutants/\(mc.mutation.rawValue)/\(mc.scenarioID)")
             do {
                 try IndEvidenceWriter.writeBundle(dir: mutantDir, manifest: mutated.manifest, eventsData: mutated.eventsData,
                                                   assertionsData: mutated.assertionsData, faultTimeline: mutated.faultTimeline,
                                                   summary: mutated.summary, cleanup: mutated.cleanup)
                 // 归档位置再复核一次，报告留在旁边；靠独立规则抓的变异，离线重算同样必须判 fail
-                let reportDir = (exportRoot as NSString).appendingPathComponent("offline-reports/\(mc.mutation.rawValue)")
+                let reportDir = (exportRoot as NSString).appendingPathComponent("offline-reports/\(mc.mutation.rawValue)/\(mc.scenarioID)")
                 indRemoveDir(reportDir)
                 let archived = IndEvidenceVerifier.verify(directory: mutantDir, writeReportTo: reportDir)
-                if !mc.mustFailRules.isEmpty {
-                    let archivedFailed = Set(archived.recomputedAssertions.filter { $0.result.status == "failed" }.map(\.result.ruleID))
-                    check(archived.verdict == .fail && Set(mc.mustFailRules).isSubset(of: archivedFailed),
-                          "archived mutant evidence for '\(mc.mutation.rawValue)' re-verifies .fail offline via \(mc.mustFailRules) (got \(archived.verdict.rawValue), \(archivedFailed.sorted().prefix(6)))")
+                let archivedFailed = Set(archived.recomputedAssertions.filter { $0.result.status == "failed" }.map(\.result.ruleID))
+                let archivedPassed = Set(archived.recomputedAssertions.filter { $0.result.status == "passed" }.map(\.result.ruleID))
+                if !mc.mustFailRules.isEmpty || !mc.mustPassRules.isEmpty {
+                    check(archived.verdict == .fail && Set(mc.mustFailRules).isSubset(of: archivedFailed)
+                          && Set(mc.mustPassRules).isSubset(of: archivedPassed),
+                          "archived mutant evidence for '\(mc.mutation.rawValue)' re-verifies .fail offline via \(mc.mustFailRules) and stays blind via \(mc.mustPassRules) (got \(archived.verdict.rawValue), failed \(archivedFailed.sorted().prefix(6)), passed-of-interest \(archivedPassed.intersection(Set(mc.mustPassRules)).sorted()))")
                 }
             } catch {
                 check(false, "export mutant evidence for '\(mc.mutation.rawValue)' failed (must be new or empty): \(error)")
@@ -1265,13 +1284,10 @@ func indBehavioralFaultDetectionTests() {
             check(Set(mc.mustFailRules).isSubset(of: failedRulesOnline),
                   "mutation '\(mc.mutation.rawValue)' detected by online judge via \(mc.mustFailRules) (online failed: \(failedRulesOnline.sorted().prefix(8)); \(failedDetailsOnline.prefix(4)))")
         }
-        if let extraDetection = mc.extraDetection {
-            let baselineProblems = extraDetection(baseline.canonicalEvents, spec.id)
-            check(baselineProblems.isEmpty,
-                  "fixed P0 model satisfies the test-side property standing in for a judge rule on '\(mc.mutation.rawValue)' (\(baselineProblems))")
-            let mutatedProblems = extraDetection(mutated.canonicalEvents, spec.id)
-            check(!mutatedProblems.isEmpty,
-                  "mutation '\(mc.mutation.rawValue)' is caught by the test-side property (independent rules see failed: \(failedRulesOnline.sorted()); \(mutatedProblems.prefix(3)))")
+        if !mc.mustPassRules.isEmpty {
+            let passedRulesOnline = Set(mutated.assertions.filter { $0.result.status == "passed" }.map(\.result.ruleID))
+            check(Set(mc.mustPassRules).isSubset(of: passedRulesOnline),
+                  "mutation '\(mc.mutation.rawValue)' is invisible to \(mc.mustPassRules) online — those criteria do not stand in for the detector rules (passed: \(passedRulesOnline.intersection(Set(mc.mustPassRules)).sorted()))")
         }
 
         let dir = indMakeTempDir("mutant-evidence")
@@ -1288,8 +1304,13 @@ func indBehavioralFaultDetectionTests() {
                 let failedRulesOffline = Set(report.recomputedAssertions.filter { $0.result.status == "failed" }.map(\.result.ruleID))
                 check(Set(mc.mustFailRules).isSubset(of: failedRulesOffline),
                       "offline recomputation independently catches '\(mc.mutation.rawValue)' via \(mc.mustFailRules) (offline failed: \(failedRulesOffline.sorted().prefix(8)))")
+                if !mc.mustPassRules.isEmpty {
+                    let passedRulesOffline = Set(report.recomputedAssertions.filter { $0.result.status == "passed" }.map(\.result.ruleID))
+                    check(Set(mc.mustPassRules).isSubset(of: passedRulesOffline),
+                          "offline recomputation is likewise blind to '\(mc.mutation.rawValue)' via \(mc.mustPassRules) (passed: \(passedRulesOffline.intersection(Set(mc.mustPassRules)).sorted()))")
+                }
             }
-            // 只靠测试侧断言的变异（mustFailRules 为空）离线复核器看不到：它只重算独立规则
+            // 任何变异证据都不得宣称通过：partial 运行本就不给 pass，这里对规则抓到的每个变异再钉一道
             check(!report.allowsClaimingPass(targetKind: "p0-simulation-model") && !report.allowsClaimingPass(targetKind: "production"),
                   "mutated behavior evidence never allows pass claims")
         } catch {
@@ -1297,6 +1318,63 @@ func indBehavioralFaultDetectionTests() {
         }
         indRemoveDir(dir)
         check(!FileManager.default.fileExists(atPath: dir), "mutant evidence temp dir cleaned")
+    }
+
+    // #584「消息窗口变化」负对照：判据不能依赖旧帧的 messageID 落在滑动窗口哪一侧，也不能依赖接收端的窗口容量。
+    // 用目录之外的临时参数跑 seed 2216：旧心跳 / 旧 Ready 的编号与到达顺序各换一种，窗口容量各换一档。
+    // 这些组合不进目录（目录是离线复核的对照基准），所以只看在线判定：
+    // 正常模型在每种组合下全规则通过；trustAnyAttachment 变异在每种组合下都被两条直接判据抓到。
+    if let baseSpec = allSpecs.first(where: { $0.id == "fault.lateOldConnection.attachmentAndInstance" }) {
+        struct WindowVariant {
+            let name: String
+            let params: [String: Any]
+            let capacity: Int
+            let staleFrames: Int
+        }
+        let variants: [WindowVariant] = [
+            WindowVariant(name: "catalog-shape-capacity-1", params: [:], capacity: 1, staleFrames: 6),
+            WindowVariant(name: "catalog-shape-capacity-4", params: [:], capacity: 4, staleFrames: 6),
+            WindowVariant(name: "ready-first", params: ["oldFrameOrder": "readyFirst"], capacity: 128, staleFrames: 6),
+            WindowVariant(name: "low-message-ids", params: ["oldHeartbeatMessageID": 2, "oldReadyMessageID": 1], capacity: 128, staleFrames: 6),
+            WindowVariant(name: "wide-window-1m", params: [:], capacity: 1_000_000, staleFrames: 6),
+            WindowVariant(name: "ready-only", params: ["oldFrameOrder": "readyOnly"], capacity: 128, staleFrames: 2),
+            WindowVariant(name: "heartbeat-only", params: ["oldFrameOrder": "heartbeatOnly"], capacity: 128, staleFrames: 4),
+        ]
+        let gateRules = ["G-STALE-ATTACHMENT-REJECTED", "S-ATTACHMENT-GATE-ACCOUNTING"]
+        for variant in variants {
+            var spec = baseSpec
+            for (key, value) in variant.params { spec.params[key] = value }
+            spec.params["minStaleFrames"] = variant.staleFrames
+            func run(_ mutation: P0BehaviorMutation) -> IndEvidenceBundleData {
+                IndMatrixRunner.buildBundle(
+                    specs: [spec], catalogID: IndScenarioCatalog.fullMatrixCatalogID, target: indP0Target(), partial: true
+                ) { context in
+                    let adapter = P0MultilinkNodeAdapter(context: context, replayWindowCapacity: variant.capacity)
+                    adapter.mutation = mutation
+                    return adapter
+                }
+            }
+            let clean = run(.none)
+            let cleanNotPassed = clean.assertions.filter { $0.result.status != "passed" }
+                .map { "\($0.result.ruleID):\($0.result.status) \($0.result.detail.prefix(120))" }
+            check(cleanNotPassed.isEmpty,
+                  "window variant '\(variant.name)': fixed P0 model passes every rule (stale frames injected: \(variant.staleFrames)) (\(cleanNotPassed.prefix(3)))")
+
+            let mutant = run(.trustAnyAttachment)
+            let mutantFailed = Set(mutant.assertions.filter { $0.result.status == "failed" }.map(\.result.ruleID))
+            check(Set(gateRules).isSubset(of: mutantFailed),
+                  "window variant '\(variant.name)': letting stale-attachment frames through is caught by both gate criteria regardless of messageID, order or window capacity (failed: \(mutantFailed.sorted()))")
+            // 对照：窗口位置确实左右「后果」——编号落在窗口外时只看后果的 S-STATE-FIELDS-EQUAL 看不见，落在窗口内时才看见。
+            // 这正是 #584 的起因：规则必须看门禁，不能看后果。
+            let consequenceSeen = mutantFailed.contains("S-STATE-FIELDS-EQUAL")
+            if variant.name == "catalog-shape-capacity-1" || variant.name == "catalog-shape-capacity-4" {
+                check(!consequenceSeen, "window variant '\(variant.name)': old Ready lands outside the replay window, so the consequence-only rule stays blind (that is the #584 gap)")
+            } else if variant.name != "heartbeat-only" {
+                check(consequenceSeen, "window variant '\(variant.name)': old Ready lands inside the replay window and executes, so the consequence-only rule happens to see it too")
+            }
+        }
+    } else {
+        check(false, "seed 2216 scenario exists for the #584 window negative controls")
     }
 
     // 负向回归（#561 的第二处静默命中）：fault.delayJitterLossReorder.moderateContinues 的规则只核对成员 2 续赛，
@@ -1325,6 +1403,288 @@ func indBehavioralFaultDetectionTests() {
     } else {
         check(false, "impairment scenario exists for the #561 host end-state negative control")
     }
+}
+
+// MARK: - #584 直接判据的最小用例：不跑场景，手工拼 trace 逐条验证规则本身判红、判绿
+
+/// 手工拼一段结构合法的 trace：每次投递占一个 deliver 作用域，netInject 带字节、netDeliver 投递、随后是接收端的裁决。
+private struct IndGateTraceBuilder {
+    private(set) var events: [IndTraceEvent] = []
+    private var nextScope = 1
+    private var nextItem = 1
+    private(set) var lastDeliverSeq = 0
+
+    private mutating func append(_ type: String, scope: Int, fields: [String: Any]) {
+        events.append(IndTraceEvent(seq: events.count, scenario: "synthetic-gate", scope: scope,
+                                    simTimeNs: UInt64(events.count) * 1_000_000, type: type, fields: fields))
+    }
+
+    /// 接收端在握手里承诺的 attachment（不走投递，直接记一条裁决）
+    mutating func commit(node: UInt32, from: UInt32, decision: String, attachment: UInt64) {
+        append("msgDecision", scope: 0, fields: [
+            "node": node, "from": from, "linkKind": "ethernet", "linkInstanceID": 1, "decision": decision,
+            "msgKind": "joinAccept", "messageKey": NSNull(), "roomID": 0, "messageID": 0,
+            "attachmentID": attachment, "reason": "", "deviceClockNs": 0,
+        ])
+    }
+
+    /// 检查点与快照：放在同一个非零 checkpoint 作用域里，与 world.mark 的结构一致
+    mutating func checkpoint(_ name: String, snapshots: [IndNodeSnapshot]) {
+        let scope = nextScope
+        nextScope += 1
+        append("scopeBegin", scope: 0, fields: ["kind": "checkpoint", "label": name,
+                                                 "scopeID": scope, "parentScope": 0])
+        append("checkpoint", scope: scope, fields: ["checkpoint": name])
+        for snap in snapshots {
+            var fields = snap.jsonFields()
+            fields["reason"] = "checkpoint:\(name)"
+            fields["deviceClockNs"] = 0
+            append("nodeState", scope: scope, fields: fields)
+        }
+        append("scopeEnd", scope: 0, fields: ["closedScope": scope])
+    }
+
+    /// 一次投递。decisions 是接收端在同一 deliver 作用域里记下的裁决，空数组表示什么都没记
+    mutating func deliver(node to: UInt32, from: UInt32, kind: IndMessageKind, attachment: UInt64,
+                          messageID: UInt64 = 7, decisions: [String]) {
+        let scope = nextScope
+        nextScope += 1
+        append("scopeBegin", scope: 0, fields: ["kind": "deliver", "label": "deliver:\(from)->\(to)",
+                                                 "scopeID": scope, "parentScope": 0, "node": to])
+        let item = nextItem
+        nextItem += 1
+        let envelope = IndEnvelope(version: 2, kind: kind,
+            key: IndMessageKey(roomID: 0x1234_5678_9ABC_DEF0, senderID: from, membershipID: String(repeating: "ab", count: 16),
+                               attachmentID: attachment, messageID: messageID),
+            revision: 3, stateFingerprint: 0x0A0B_0C0D, matchID: nil, payload: .none)
+        let bytes = (try? IndEnvelopeCodec.encode(envelope)) ?? []
+        append("netInject", scope: scope, fields: [
+            "itemID": item, "node": from, "target": to, "linkKind": "ethernet", "linkInstanceID": 1,
+            "bytesHex": indBytesToHex(bytes), "payloadDigest": indDigest(bytes), "msgKind": kind.label,
+            "deviceClockNs": 0,
+        ])
+        append("netDeliver", scope: scope, fields: [
+            "itemID": item, "copyIndex": 0, "sourceKind": "inject", "from": from, "to": to,
+            "linkKind": "ethernet", "linkInstanceID": 1, "payloadDigest": indDigest(bytes),
+            "sentSimTimeNs": 0, "recvSimTimeNs": 0, "sentDeviceClockNs": 0, "recvDeviceClockNs": 0,
+        ])
+        lastDeliverSeq = events.count - 1
+        for decision in decisions {
+            append("msgDecision", scope: scope, fields: [
+                "node": to, "from": from, "linkKind": "ethernet", "linkInstanceID": 1, "decision": decision,
+                "msgKind": kind.label, "messageKey": envelope.key.canonicalString, "roomID": envelope.key.roomID,
+                "messageID": messageID, "attachmentID": attachment, "reason": "", "deviceClockNs": 0,
+            ])
+        }
+        append("scopeEnd", scope: 0, fields: ["closedScope": scope])
+    }
+}
+
+func indStaleAttachmentGateRuleUnitTests() {
+    let ruleID = "G-STALE-ATTACHMENT-REJECTED"
+    let ctx = IndRuleContext(scenarioID: "synthetic-gate", roomID: 0x1234_5678_9ABC_DEF0, timings: IndSimTimings.profileA,
+                             params: [:], targetKind: "p0-simulation-model")
+    func judge(_ build: (inout IndGateTraceBuilder) -> Void) -> IndRuleResult {
+        var builder = IndGateTraceBuilder()
+        build(&builder)
+        let first = IndScenarioRules.evaluate(ruleID, view: IndSliceView(events: builder.events), ctx: ctx)
+        // 规则是纯计算：同一批 trace 两次评估逐字一致（在线落盘与离线重算比对的就是这个）
+        let second = IndScenarioRules.evaluate(ruleID, view: IndSliceView(events: builder.events), ctx: ctx)
+        if second.status != first.status || second.detail != first.detail || second.evidenceSeqs != first.evidenceSeqs {
+            return .fail(ruleID, "rule is not deterministic: \(first.status)/\(first.detail) vs \(second.status)/\(second.detail)")
+        }
+        return first
+    }
+    func commitReconnect(_ b: inout IndGateTraceBuilder, attachment: UInt64 = 2) {
+        b.commit(node: 1, from: 2, decision: "reconnectAccepted", attachment: attachment)
+    }
+
+    // 判红：房主承诺了成员 2 的 attachment 2，之后 attachment 1 的帧只要不是 rejected，就是放行。
+    // seed 2216 的变异运行里出现过的三种裁决逐条判红，另外补「什么都没记」
+    for verdict in ["late", "duplicate", "unprovenHeartbeat", "applied"] {
+        let result = judge { b in
+            commitReconnect(&b)
+            b.deliver(node: 1, from: 2, kind: .ready, attachment: 1, messageID: 888_888, decisions: [verdict])
+        }
+        check(result.status == "failed" && result.evidenceSeqs.first != nil,
+              "old-attachment Ready adjudicated '\(verdict)' fails the gate rule (\(result.status): \(result.detail.prefix(110)))")
+    }
+    let silent = judge { b in
+        commitReconnect(&b)
+        b.deliver(node: 1, from: 2, kind: .heartbeat, attachment: 1, messageID: 999_999, decisions: [])
+    }
+    check(silent.status == "failed", "old-attachment heartbeat with no recorded verdict fails the gate rule (\(silent.status))")
+
+    // 判绿：逐帧 rejected
+    let rejected = judge { b in
+        commitReconnect(&b)
+        b.deliver(node: 1, from: 2, kind: .heartbeat, attachment: 1, decisions: ["rejected"])
+        b.deliver(node: 1, from: 2, kind: .ready, attachment: 1, decisions: ["rejected"])
+        b.deliver(node: 1, from: 2, kind: .heartbeat, attachment: 1, messageID: 999_998, decisions: ["rejected"])
+    }
+    check(rejected.status == "passed" && rejected.detail.hasPrefix("3 frames"),
+          "three rejected stale frames pass the gate rule and are counted (\(rejected.status): \(rejected.detail))")
+
+    // 判绿：attachment 等于承诺值的帧不受这条规则约束
+    let matching = judge { b in
+        commitReconnect(&b)
+        b.deliver(node: 1, from: 2, kind: .ready, attachment: 2, decisions: ["applied"])
+        b.deliver(node: 1, from: 2, kind: .heartbeat, attachment: 2, decisions: ["freshHeartbeat"])
+    }
+    check(matching.status == "passed" && matching.detail.hasPrefix("0 frames"),
+          "frames on the committed attachment are outside the rule (\(matching.status): \(matching.detail))")
+
+    // 判红：没有承诺就到的帧（对端从没握过手）也必须拒绝；判绿：拒绝了就通过
+    let uncommitted = judge { b in
+        b.deliver(node: 1, from: 3, kind: .ready, attachment: 2, decisions: ["applied"])
+    }
+    check(uncommitted.status == "failed", "frame from a peer with no handshake commitment is not admitted (\(uncommitted.status))")
+    let uncommittedRejected = judge { b in
+        b.deliver(node: 1, from: 3, kind: .ready, attachment: 2, decisions: ["rejected"])
+    }
+    check(uncommittedRejected.status == "passed", "rejecting an uncommitted frame passes (\(uncommittedRejected.status))")
+
+    // 判红：按「不等于」判，不按「小于」——抢在重连握手前的新 attachment 帧同样要拒绝
+    let premature = judge { b in
+        commitReconnect(&b, attachment: 1)
+        b.deliver(node: 1, from: 2, kind: .heartbeat, attachment: 2, messageID: 1, decisions: ["unprovenHeartbeat"])
+    }
+    check(premature.status == "failed", "a not-yet-committed newer attachment is also gated (\(premature.status))")
+
+    // 承诺按对端分开：成员 2 承诺过，不代表成员 3 的帧也算有承诺
+    let otherPeer = judge { b in
+        commitReconnect(&b)
+        b.deliver(node: 1, from: 3, kind: .heartbeat, attachment: 2, decisions: ["unprovenHeartbeat"])
+    }
+    check(otherPeer.status == "failed", "commitments are per peer (\(otherPeer.status))")
+
+    // 承诺随握手更新：先 1 后 2，此后 attachment 1 的帧要拒绝、attachment 2 的帧不受约束
+    let recommit = judge { b in
+        b.commit(node: 1, from: 2, decision: "joinRequestAccepted", attachment: 1)
+        b.deliver(node: 1, from: 2, kind: .ready, attachment: 1, decisions: ["applied"])
+        commitReconnect(&b, attachment: 2)
+        b.deliver(node: 1, from: 2, kind: .ready, attachment: 1, decisions: ["rejected"])
+        b.deliver(node: 1, from: 2, kind: .ready, attachment: 2, decisions: ["applied"])
+    }
+    check(recommit.status == "passed" && recommit.detail.hasPrefix("1 frames"),
+          "commitment follows the latest handshake (\(recommit.status): \(recommit.detail))")
+
+    // 成员一侧：joinAccepted 承诺的是房主的 attachment，之后房主的旧 attachment 帧同样要拒绝
+    let member = judge { b in
+        b.commit(node: 2, from: 1, decision: "joinAccepted", attachment: 4)
+        b.deliver(node: 2, from: 1, kind: .matchStart, attachment: 3, decisions: ["duplicate"])
+    }
+    check(member.status == "failed", "member side gates the host's stale attachment too (\(member.status))")
+
+    // 不在本规则范围：握手帧自带新 attachmentID，是承诺的来源；急停按独立事件键处理
+    let outOfScope = judge { b in
+        commitReconnect(&b)
+        b.deliver(node: 1, from: 2, kind: .reconnectRequest, attachment: 3, decisions: ["reconnectAccepted"])
+        b.deliver(node: 1, from: 2, kind: .emergency, attachment: 1, decisions: ["emergencyNew"])
+        b.deliver(node: 2, from: 1, kind: .joinAccept, attachment: 9, decisions: ["joinAccepted"])
+    }
+    check(outOfScope.status == "passed" && outOfScope.detail.hasPrefix("0 frames"),
+          "handshake and emergency frames are outside the gate rule (\(outOfScope.status): \(outOfScope.detail))")
+
+    // S-ATTACHMENT-GATE-ACCOUNTING：不看标签本身信不信，而是拿接收端 rejectedCount 与裁决计数逐帧对账。
+    // 与 G-STALE-ATTACHMENT-REJECTED 成对验证：伪造标签能骗过逐帧看标签的规则，但骗不过计数对账。
+    let accountingID = "S-ATTACHMENT-GATE-ACCOUNTING"
+    func gateSnap(rejected: Int, accepted: Int = 10, duplicate: Int = 2, staleLate: Int = 3,
+                  fresh: Int = 5, revision: UInt64 = 7, attachment: UInt64 = 1) -> IndNodeSnapshot {
+        IndNodeSnapshot(memberID: 1, alive: true, stage: "inRoom", station: 0, isReady: false,
+                        readyConsent: false, revision: revision, fingerprint: 0x0A0B_0C0D,
+                        localMatchState: "idle", matchID: nil, localAbortReason: nil, localEnabled: false,
+                        robotConnection: "disconnected", robotLinkKind: "unknown", estopLatched: false,
+                        sutEstopLatched: false, estopApplyTotal: 0, abortCount: 0, disableCount: 0,
+                        attachmentID: attachment, membershipID: String(repeating: "ab", count: 16),
+                        presenceHost: "online", lastFreshHostLocalNs: nil, freshHeartbeatCount: fresh,
+                        acceptedCount: accepted, duplicateCount: duplicate, staleOrLateCount: staleLate,
+                        rejectedCount: rejected, conflictCount: 0, participantIDs: [], roomLinks: [])
+    }
+    func judgeBoth(params: [String: Any], build: (inout IndGateTraceBuilder) -> Void) -> (IndRuleResult, IndRuleResult) {
+        var builder = IndGateTraceBuilder()
+        build(&builder)
+        let view = IndSliceView(events: builder.events)
+        let sCtx = IndRuleContext(scenarioID: "synthetic-gate", roomID: 0x1234_5678_9ABC_DEF0,
+                                  timings: IndSimTimings.profileA, params: params, targetKind: "p0-simulation-model")
+        let s1 = IndScenarioRules.evaluate(accountingID, view: view, ctx: sCtx)
+        let s2 = IndScenarioRules.evaluate(accountingID, view: view, ctx: sCtx)
+        let g = IndScenarioRules.evaluate(ruleID, view: view, ctx: ctx)
+        if s1.status != s2.status || s1.detail != s2.detail || s1.evidenceSeqs != s2.evidenceSeqs {
+            return (.fail(accountingID, "S-ATTACHMENT-GATE-ACCOUNTING not deterministic"), g)
+        }
+        return (s1, g)
+    }
+    let twoStaleParams: [String: Any] = [
+        "staleSender": 2, "receivingNode": 1, "fromCheckpoint": "from", "toCheckpoint": "to", "minStaleFrames": 2,
+    ]
+
+    // 干净拒绝且计数对得上：全过。承诺参照取接收端（att=2），即使发送端快照里自己已是 att=3 也不混淆
+    let cleanAccounting = judgeBoth(params: twoStaleParams) { b in
+        b.commit(node: 1, from: 2, decision: "reconnectAccepted", attachment: 2)
+        b.checkpoint("from", snapshots: [gateSnap(rejected: 4, attachment: 2)])
+        b.deliver(node: 1, from: 2, kind: .heartbeat, attachment: 1, messageID: 900_001, decisions: ["rejected"])
+        b.deliver(node: 1, from: 2, kind: .ready, attachment: 1, messageID: 900_002, decisions: ["rejected"])
+        b.checkpoint("to", snapshots: [gateSnap(rejected: 6, attachment: 2)])
+    }
+    check(cleanAccounting.0.status == "passed" && cleanAccounting.1.status == "passed",
+          "S-ACCOUNTING passes clean rejection accounting keyed by receiver commitment (\(cleanAccounting.0.status): \(cleanAccounting.0.detail))")
+
+    // 伪造标签：每帧标签都是 rejected（G-STALE 被骗过），但 rejectedCount 一格没动、duplicate/staleOrLate 动了
+    let mislabelledAccounting = judgeBoth(params: twoStaleParams) { b in
+        b.commit(node: 1, from: 2, decision: "reconnectAccepted", attachment: 2)
+        b.checkpoint("from", snapshots: [gateSnap(rejected: 4, attachment: 2)])
+        b.deliver(node: 1, from: 2, kind: .heartbeat, attachment: 1, messageID: 900_001, decisions: ["rejected"])
+        b.deliver(node: 1, from: 2, kind: .ready, attachment: 1, messageID: 900_002, decisions: ["rejected"])
+        b.checkpoint("to", snapshots: [gateSnap(rejected: 4, duplicate: 3, staleLate: 4, attachment: 2)])
+    }
+    check(mislabelledAccounting.0.status == "failed" && mislabelledAccounting.1.status == "passed",
+          "S-ACCOUNTING catches mislabelled 'rejected' frames that G-STALE cannot see (S=\(mislabelledAccounting.0.status), G=\(mislabelledAccounting.1.status))")
+
+    // 非空证明：只到 1 帧但要求至少 2 帧，即使这 1 帧拒了且计数对上，也不准空转通过
+    let nonVacuity = judgeBoth(params: twoStaleParams) { b in
+        b.commit(node: 1, from: 2, decision: "reconnectAccepted", attachment: 2)
+        b.checkpoint("from", snapshots: [gateSnap(rejected: 4, attachment: 2)])
+        b.deliver(node: 1, from: 2, kind: .heartbeat, attachment: 1, messageID: 900_001, decisions: ["rejected"])
+        b.checkpoint("to", snapshots: [gateSnap(rejected: 5, attachment: 2)])
+    }
+    check(nonVacuity.0.status == "failed" && nonVacuity.1.status == "passed",
+          "S-ACCOUNTING fails closed on non-vacuity shortfall (S=\(nonVacuity.0.status))")
+
+    // 窗口混入承诺内正常流量：计数没法逐帧对账，S-ACCOUNTING 拒绝判绿；该正常帧本身不受 G-STALE 约束
+    let mixedWindow = judgeBoth(params: twoStaleParams) { b in
+        b.commit(node: 1, from: 2, decision: "reconnectAccepted", attachment: 2)
+        b.checkpoint("from", snapshots: [gateSnap(rejected: 4, attachment: 2)])
+        b.deliver(node: 1, from: 2, kind: .heartbeat, attachment: 1, messageID: 900_001, decisions: ["rejected"])
+        b.deliver(node: 1, from: 2, kind: .heartbeat, attachment: 2, messageID: 15, decisions: ["freshHeartbeat"])
+        b.checkpoint("to", snapshots: [gateSnap(rejected: 5, fresh: 6, attachment: 2)])
+    }
+    check(mixedWindow.0.status == "failed" && mixedWindow.1.status == "passed",
+          "S-ACCOUNTING refuses unreconcilable mixed windows (S=\(mixedWindow.0.status))")
+
+    // 抢在握手前的新 attachment 帧：发送端快照已到 att=2，接收端承诺仍是 att=1；
+    // 该帧排在 reconnectAccepted 之前且被拒、rejectedCount +1 → 两条规则都过；若排到 reconnectAccepted 之后则 S-ACCOUNTING 判红
+    var prematureParams = twoStaleParams
+    prematureParams["minStaleFrames"] = 1
+    prematureParams["mustPrecedeDecision"] = "reconnectAccepted"
+    let prematureOk = judgeBoth(params: prematureParams) { b in
+        b.commit(node: 1, from: 2, decision: "joinRequestAccepted", attachment: 1)
+        b.checkpoint("from", snapshots: [gateSnap(rejected: 4, attachment: 1)])
+        b.deliver(node: 1, from: 2, kind: .heartbeat, attachment: 2, messageID: 777_777, decisions: ["rejected"])
+        b.checkpoint("to", snapshots: [gateSnap(rejected: 5, attachment: 1)])
+        b.commit(node: 1, from: 2, decision: "reconnectAccepted", attachment: 2)
+    }
+    check(prematureOk.0.status == "passed" && prematureOk.1.status == "passed",
+          "premature new-attachment frame before handshake is judged against the old receiver commitment (S=\(prematureOk.0.status), G=\(prematureOk.1.status))")
+    let prematureTooLate = judgeBoth(params: prematureParams) { b in
+        b.commit(node: 1, from: 2, decision: "joinRequestAccepted", attachment: 1)
+        b.checkpoint("from", snapshots: [gateSnap(rejected: 4, attachment: 1)])
+        b.commit(node: 1, from: 2, decision: "reconnectAccepted", attachment: 2)
+        b.deliver(node: 1, from: 2, kind: .heartbeat, attachment: 2, messageID: 777_777, decisions: ["rejected"])
+        b.checkpoint("to", snapshots: [gateSnap(rejected: 5, attachment: 1)])
+    }
+    check(prematureTooLate.0.status == "failed" && prematureTooLate.1.status == "passed",
+          "mustPrecedeDecision fails when the frame actually arrived after reconnectAccepted (S=\(prematureTooLate.0.status))")
 }
 
 private extension Result {
