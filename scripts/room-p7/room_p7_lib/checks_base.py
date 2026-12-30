@@ -255,6 +255,81 @@ def rejoins(events):
     return out
 
 
+# ---- 场景标记流（#612）----
+class MarkStream:
+    """一台设备的场景标记按序号核对的结果。
+    pairs 只收录这台设备上唯一、成对、没有被别的场景套住或穿插的 (id, instance)：
+        (begin 在 events 里的下标, end 下标, begin 在标记序列里的位置)
+    有过任何问题的 (id, instance) 不进 pairs（已经收进去的也撤掉），问题按 (id, instance) 归在 issues 里。"""
+
+    __slots__ = ("sequence", "pairs", "problems", "_issues")
+
+    def __init__(self):
+        self.sequence = []    # [(id, instance, state)]，按序号
+        self.pairs = {}
+        self.problems = []    # [{"id", "instance", "state", "seq", "kind", "detail"}]，按出现顺序
+        self._issues = {}
+
+    @property
+    def clean(self):
+        return not self.problems
+
+    def issues(self, key):
+        """这个 (id, instance) 在这台设备上的问题说明（空 = 干净）。"""
+        return ["%s#%s %s" % (item["id"], item["instance"], item["detail"]) for item in self._issues.get(key, ())]
+
+    def _flag(self, event, key, kind, detail):
+        item = {"id": key[0], "instance": key[1], "state": event["state"], "seq": event["seq"], "kind": kind, "detail": detail}
+        self.problems.append(item)
+        self._issues.setdefault(key, []).append(item)
+        self.pairs.pop(key, None)
+
+
+def scan_marks(events):
+    """逐个核对一台设备的场景标记。
+    合法 = begin / end 严格成对交替，同一个 (id, instance) 只开始、结束各一次，不嵌套、不交错，
+    记录结束时没有未闭合的开始。任何一处不对，涉及的 (id, instance) 都不再可信，切片时不得当作边界。"""
+    stream = MarkStream()
+    done = set()   # 已经完整走完一对的 (id, instance)
+    stack = []     # 已开始还没结束的 [(key, begin 下标, begin 事件, begin 在标记序列里的位置)]，最后一个是最近的
+    for index, e in enumerate(events):
+        if e["type"] != "scenario":
+            continue
+        key = (e["id"], e["instance"])
+        stream.sequence.append(key + (e["state"],))
+        if e["state"] == "begin":
+            repeated = key in done or any(item[0] == key for item in stack)
+            if stack and stack[-1][0] != key:
+                outer = stack[-1]
+                stream._flag(e, key, "nested", "开始（seq %d）嵌套在 %s#%s（seq %d 开始）里" % (e["seq"], outer[0][0], outer[0][1], outer[2]["seq"]))
+                stream._flag(outer[2], outer[0], "containsNested", "记录里套着 %s#%s（seq %d 开始）" % (key[0], key[1], e["seq"]))
+            if repeated:
+                stream._flag(e, key, "duplicateBegin", "重复开始（seq %d）" % e["seq"])
+            stack.append((key, index, e, len(stream.sequence) - 1))
+            continue
+        position = next((i for i in range(len(stack) - 1, -1, -1) if stack[i][0] == key), None)
+        if position is None:
+            if key in done:
+                stream._flag(e, key, "duplicateEnd", "重复结束（seq %d）" % e["seq"])
+            else:
+                stream._flag(e, key, "orphanEnd", "结束（seq %d）之前没有开始标记" % e["seq"])
+            continue
+        if position != len(stack) - 1:
+            inner = stack[-1]
+            stream._flag(e, key, "interleaved", "结束（seq %d）时 %s#%s（seq %d 开始）还没结束，两个场景交错" % (e["seq"], inner[0][0], inner[0][1], inner[2]["seq"]))
+            stream._flag(inner[2], inner[0], "interleaved", "与 %s#%s 的结束（seq %d）交错" % (key[0], key[1], e["seq"]))
+        if key in done:
+            stream._flag(e, key, "duplicateEnd", "重复结束（seq %d）" % e["seq"])
+        else:
+            done.add(key)
+            if key not in stream._issues:
+                stream.pairs[key] = (stack[position][1], index, stack[position][3])
+        del stack[position]
+    for key, _index, event, _pos in stack:
+        stream._flag(event, key, "unclosed", "开始（seq %d）之后没有结束标记" % event["seq"])
+    return stream
+
+
 # ---- 上下文 ----
 class Ctx:
     def __init__(self, bundle):
@@ -281,6 +356,47 @@ class Ctx:
             anchors, notes = self._anchors(dev, probe_ids.get(label, {}))
             self.aligns[label] = A.Alignment(anchors, self.settings.get("maxDriftPpm", 100), self.settings.get("maxExtrapolateS", 120))
             self.align_notes[label] = notes
+        self._mark_audit = None
+
+    def mark_audit(self):
+        """逐台场景标记流的核对结果（整个分析只算一次，缓存到 self._mark_audit）。
+        disagree 只在标记流本身干净的设备之间比顺序：多数投票定参考，平票优先含更小编号（D1 优先）的一组；
+        少数派从第一个与参考不一致的标记位置 at（sequence 下标）起不可信。"""
+        if self._mark_audit is not None:
+            return self._mark_audit
+
+        def order(label):
+            return M.DEFAULT_DEVICES.index(label) if label in M.DEFAULT_DEVICES else len(M.DEFAULT_DEVICES)
+
+        labels = sorted(self.usable, key=lambda l: (order(l), l))
+        streams = {label: scan_marks(self.usable[label].events) for label in labels}
+        groups = {}
+        for label in labels:
+            if streams[label].clean:
+                groups.setdefault(tuple(streams[label].sequence), []).append(label)
+        disagree = {}
+        if groups:
+            ref_labels = min(groups.values(), key=lambda members: (-len(members), order(members[0])))
+            ref_seq = streams[ref_labels[0]].sequence
+            ref_names = "、".join(ref_labels)
+
+            def describe(sequence, index):
+                if index >= len(sequence):
+                    return "没有标记"
+                sid, inst, state = sequence[index]
+                return "%s#%s %s" % (sid, inst, state)
+
+            for label in labels:
+                if label in ref_labels or not streams[label].clean:
+                    continue
+                seq = streams[label].sequence
+                at = next((i for i in range(max(len(seq), len(ref_seq)))
+                           if i >= len(seq) or i >= len(ref_seq) or seq[i] != ref_seq[i]), max(len(seq), len(ref_seq)))
+                detail = "%s 的场景标记顺序与 %s 不一致：第 %d 个标记 %s 是 %s，其余是 %s" % (
+                    label, ref_names, at + 1, label, describe(seq, at), describe(ref_seq, at))
+                disagree[label] = {"at": at, "detail": detail}
+        self._mark_audit = {"streams": streams, "disagree": disagree}
+        return self._mark_audit
 
     def _probe_ids(self):
         """探针机原始记录 → {设备编号: {ping id: (T1, T2)}}。"""
@@ -336,9 +452,10 @@ class Ctx:
 
 
 class Scenario:
-    def __init__(self, ctx, entry, instance, slices, windows, full=None):
+    def __init__(self, ctx, entry, instance, slices, windows, full=None, issues=None):
         self.ctx = ctx
         self.full = full or {}      # label → 这台设备的完整记录（场景切片之后的部分用来核对记录有没有断）
+        self.issues = issues or {}  # label → 该实例边界问题的说明列表（证据在，但边界不可信）
         self.entry = entry
         self.id = entry["id"]
         self.spec = SCENARIO_BY_ID.get(self.id, {})
@@ -388,7 +505,8 @@ class Scenario:
         return self._cache[key]
 
     def missing(self):
-        return {label: self.ctx.unavailable.get(label, ["没有可用证据"]) for label in self.ctx.labels if label not in self.slices}
+        return {label: self.ctx.unavailable.get(label, ["没有可用证据"]) for label in self.ctx.labels
+                if label not in self.slices and label not in self.issues}
 
     def present(self, roles=None):
         if roles == "members":
@@ -436,12 +554,13 @@ class Scenario:
 # ---- 证据 ----
 def check_evidence_coverage(ctx, sc):
     problems = []
-    for label in sc.present():
-        _begin, _end, has_end = sc.window(label)
-        if not has_end:
-            problems.append("%s 的记录在场景结束前就断了（没有结束标记）" % label)
-        if any(e["type"] == "clockAnomaly" for e in sc.ev(label)):
+    for label in ctx.labels:
+        if label in sc.issues:
+            problems.append("%s：%s" % (label, "；".join(str(x) for x in sc.issues[label])))
+        elif label in sc.slices and any(e["type"] == "clockAnomaly" for e in sc.ev(label)):
             problems.append("%s 的采集端报告了时钟异常" % label)
+    if not sc.present():
+        problems.append("没有任何设备留下这个场景实例的开始标记，切片无从谈起")
     if problems:
         return [Check("evidence.coverage", INCONCLUSIVE, _join(problems))]
     return [Check("evidence.coverage", PASS, "六台设备的记录都盖住了整个场景" if len(sc.present()) == len(ctx.labels) else "")]

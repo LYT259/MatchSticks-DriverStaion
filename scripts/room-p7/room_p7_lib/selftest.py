@@ -629,7 +629,7 @@ def _marker_cases():
         ("39-marker-orphan-end-before", "⑯i 开始之前先有一个孤立的结束", ["A04"], _x_orphan_end_before, ["D2"],
          "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "A04#1", "没有开始"), "INCONCLUSIVE", ("D2", "A04#1")),
         ("40-marker-orphan-end-new-instance", "⑯j 只有一个结束、没有开始的实例 2", ["A04"], _x_orphan_end_new_instance, ["D2"],
-         "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "A04#2", "没有开始"), "INCONCLUSIVE", ("A04#2", "没有任何设备")),
+         "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "A04#2", "没有开始"), "NOT_PASS", ("D2", "A04#2", "没有任何设备"), None, "A04#2"),
         ("41-marker-missing-end", "⑯k 对照：只删结束标记，原来就判 INCONCLUSIVE，现在还要点名设备与实例", ["A04"], _x_missing_end, ["D2"],
          "INCONCLUSIVE", "INCONCLUSIVE", ("D2", "A04#1", "没有结束"), "INCONCLUSIVE", ()),
         ("42-marker-missing-begin", "⑯l 对照：只删开始标记（留下的结束成了孤立结束）", ["A04"], _x_missing_begin, ["D2"],

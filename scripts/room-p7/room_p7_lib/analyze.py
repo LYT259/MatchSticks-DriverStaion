@@ -25,9 +25,9 @@ from .checks_base import CHECK_TITLES
 
 # 每个场景都先过这两项：证据站不站得住，再谈别的
 BASE_CHECKS = ("evidence.coverage", "evidence.members")
-# 不分场景的全局检查：完整性 → 整份记录的安全扫描 → 计划外的场景标记 → 时间对齐
+# 不分场景的全局检查：完整性 → 整份记录的安全扫描 → 计划外的场景标记 → 场景标记边界 → 时间对齐
 GLOBAL_CHECKS = ("integrity.manifest", "integrity.device", "integrity.sequence", "integrity.identity", "integrity.privacy",
-                 "safety.wholeRecord", "evidence.unplanned", "alignment.devices")
+                 "safety.wholeRecord", "evidence.unplanned", "evidence.boundaries", "alignment.devices")
 
 CHECKS = {
     "evidence.coverage": check_evidence_coverage, "evidence.members": check_evidence_members,
@@ -139,31 +139,66 @@ def completeness_checks(ctx, plan):
     return [Check(cid, PASS, "证据里的 %d 个场景标记都在计划里，没有哪一段记录被悄悄跳过" % marks)]
 
 
+def check_evidence_boundaries(ctx):
+    """逐台核对场景标记流：begin/end 成对、唯一、不嵌套不交错、没有未闭合，且干净的设备之间顺序一致。"""
+    cid = "evidence.boundaries"
+    audit = ctx.mark_audit()
+    grouped = {}
+    raw_count = 0
+    for label in sorted(audit["streams"]):
+        for item in audit["streams"][label].problems:
+            raw_count += 1
+            key = (label, item["id"], item["instance"])
+            grouped.setdefault(key, []).append(item)
+    entries = []
+    for (label, sid, inst), items in grouped.items():
+        items.sort(key=lambda item: item["seq"])
+        entries.append((label, items[0]["seq"], "%s %s#%s %s" % (label, sid, inst, "，".join(item["detail"] for item in items))))
+    entries.sort(key=lambda entry: (entry[0], entry[1]))
+    details = [entry[2] for entry in entries] + [audit["disagree"][label]["detail"] for label in sorted(audit["disagree"])]
+    marks = sum(len(stream.sequence) for stream in audit["streams"].values())
+    if not marks:
+        return [Check(cid, NOT_RUN, "证据里没有场景标记，没有可核对的")]
+    if details:
+        metrics = {"marks": marks, "problems": raw_count,
+                   "disagree": {label: audit["disagree"][label]["at"] for label in sorted(audit["disagree"])}}
+        return [Check(cid, INCONCLUSIVE, _join(details), metrics=metrics)]
+    return [Check(cid, PASS, "%d 个场景标记逐台成对、唯一、按顺序闭合，六台一致" % marks, metrics={"marks": marks})]
+
+
 # ---- 场景 ----
 def _slices(ctx, scenario_id, instance):
-    """按场景编号与实例号切出每台设备的事件片段。返回 (slices, windows, 出现过该场景的设备)。
-    按序号切而不是按时间切：相邻场景的结束与开始发生在同一时刻，按时间切会把下一场景开头的事件混进来。"""
-    slices, windows, seen = {}, {}, []
-    for label, dev in ctx.usable.items():
-        events = dev.events
-        first = next((i for i, e in enumerate(events) if e["type"] == "scenario" and e.get("id") == scenario_id
-                      and e.get("instance") == instance and e["state"] == "begin"), None)
-        if first is None:
-            continue
-        seen.append(label)
-        last = next((i for i, e in enumerate(events) if i > first and e["type"] == "scenario" and e.get("id") == scenario_id
-                     and e.get("instance") == instance and e["state"] == "end"), None)
-        piece = events[first:] if last is None else events[first:last + 1]
-        slices[label] = piece
-        windows[label] = (piece[0]["t"], piece[-1]["t"], last is not None)
-    return slices, windows, seen
+    """按场景编号与实例号切出每台设备的事件片段。返回 (slices, windows, seen, issues)。
+    只切成对且唯一的干净标记（按序号切，不按时间切）；边界有问题或标记顺序在分歧点之后不可信的设备放进 issues。"""
+    audit = ctx.mark_audit()
+    key = (scenario_id, instance)
+    slices, windows, seen, issues = {}, {}, [], {}
+    for label in sorted(audit["streams"]):
+        stream = audit["streams"][label]
+        events = ctx.usable[label].events
+        if label in audit["disagree"]:
+            at = audit["disagree"][label]["at"]
+            begin_pos = next((i for i, item in enumerate(stream.sequence) if item[0] == key[0] and item[1] == key[1]
+                              and item[2] == "begin"), None)
+            if begin_pos is None or at <= begin_pos:
+                issues[label] = [audit["disagree"][label]["detail"]]
+                continue
+        if key in stream.pairs:
+            begin_i, end_i, _pos = stream.pairs[key]
+            piece = events[begin_i:end_i + 1]
+            slices[label] = piece
+            windows[label] = (piece[0]["t"], piece[-1]["t"], True)
+            seen.append(label)
+        elif stream.issues(key):
+            issues[label] = stream.issues(key)
+    return slices, windows, seen, issues
 
 
 def run_scenario(ctx, entry, instance):
     scenario_id = entry.get("id")
     spec = SCENARIO_BY_ID.get(scenario_id, {})
-    slices, windows, seen = _slices(ctx, scenario_id, instance)
-    sc = Scenario(ctx, entry, instance, slices, windows, full={label: dev.events for label, dev in ctx.usable.items()})
+    slices, windows, seen, issues = _slices(ctx, scenario_id, instance)
+    sc = Scenario(ctx, entry, instance, slices, windows, full={label: dev.events for label, dev in ctx.usable.items()}, issues=issues)
     checks = []
     for cid in BASE_CHECKS:
         checks += CHECKS[cid](ctx, sc)
@@ -225,7 +260,8 @@ def analyze(bundle_dir, deterministic=False):
                 results.append({"id": scenario_id, "title": spec.get("title", scenario_id), "group": spec.get("group", "?"),
                                 "instance": instance, "status": NOT_RUN, "negative": bool(spec.get("negative")),
                                 "notRunReason": "证据里没有这个场景实例的记录", "safetyFailures": [], "checks": []})
-    globals_ = global_checks(bundle) + CS.check_safety_whole_record(ctx) + completeness_checks(ctx, plan) + alignment_checks(ctx, bundle)
+    globals_ = (global_checks(bundle) + CS.check_safety_whole_record(ctx) + completeness_checks(ctx, plan)
+                + check_evidence_boundaries(ctx) + alignment_checks(ctx, bundle))
     statuses = [c.status for c in globals_] + [r["status"] for r in results]
     if any(s == FAIL for s in statuses):
         verdict = FAIL
