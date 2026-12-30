@@ -130,6 +130,12 @@ class BatchTests(unittest.TestCase):
         lead, run = enter()
         self.assertEqual("lead", lead)
         self.assertEqual(["follow", run], enter())
+        with mock.patch.dict(os.environ, MATCHSTICKS_DS_WINDOWS_REF="beta",
+                             MATCHSTICKS_DS_LINUX_GITHUB_APPROVED="允许",
+                             MATCHSTICKS_DS_WINDOWS_WORKFLOW="full-validation.yml"):
+            self.assertEqual(["follow", run], enter())
+        with mock.patch.dict(os.environ, MDS_SMOKE_FLOAT="different"):
+            self.assertEqual("lead", enter()[0])
         for kw in (dict(kind="core"), dict(head="0"*40), dict(host="two"),
                    dict(kind="fresh"), dict(kind="stable"), dict(kind="stable")):
             self.assertEqual("lead", enter(**kw)[0])
