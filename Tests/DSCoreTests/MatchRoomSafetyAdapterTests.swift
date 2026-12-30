@@ -1593,16 +1593,19 @@ private func safetyAdapterEnclosingFunctions(_ text: String, needle: String) -> 
     for rawLine in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
         let line = String(rawLine)
         let trimmed = line.trimmingCharacters(in: .whitespaces)
-        if let decl = trimmed.range(of: #"(?:^|\s)func\s+[A-Za-z_][A-Za-z0-9_]*\s*\("#, options: .regularExpression) {
+        let declaration = trimmed.range(of: #"(?:^|\s)func\s+[A-Za-z_][A-Za-z0-9_]*\s*\("#, options: .regularExpression)
+        if let decl = declaration {
             // 形如 "func localV2EmergencyInput("：取最后一个词并去掉 "("
-            let declaration = String(trimmed[decl]).split(separator: " ")
-            if let head = declaration.last {
+            let words = String(trimmed[decl]).split(separator: " ")
+            if let head = words.last {
                 current = String(head.prefix { $0 != "(" })
             }
         } else if trimmed.range(of: #"(?:^|\s)init\s*\("#, options: .regularExpression) != nil {
             current = "init"
         }
-        if line.contains(needle) { names.append(current) }
+        // 被搜索名字自己的 func 声明行不算一次调用
+        let isOwnDeclaration = declaration != nil && trimmed.contains("func " + needle)
+        if line.contains(needle) && !isOwnDeclaration { names.append(current) }
     }
     return names
 }
@@ -2759,6 +2762,10 @@ private func verifySafetyAdapterWallClockGuard() {
     check(safetyAdapterCallsInsideBlock(code, needle: "Date(", lockMarkers: lockMarkers) == 0,
           "MatchRoomSafetyAdapter.swift never constructs a Date inside withSafetyLock")
     // 白名单：墙钟换算只出现在三个只读投影里；墙钟闭包只在换算函数里调用；Date() 只在 init 的默认值里
+    // 负样本自检：把墙钟读取放进别的函数，归属守卫必须把它算到那个函数名下
+    let misplaced = "func someSafetyDecision() {\n    let t = currentWallClockMillis()\n}\nfunc localRoomObservation() {\n    _ = currentWallClockMillis()\n}\n"
+    check(safetyAdapterEnclosingFunctions(misplaced, needle: "currentWallClockMillis(") == ["someSafetyDecision", "localRoomObservation"],
+          "enclosing-function guard self-check: a wall clock read in any other function is attributed to it")
     let converters = Set(safetyAdapterEnclosingFunctions(code, needle: "currentWallClockMillis("))
     check(converters == ["localV2EmergencyInput", "peerV2EmergencyInput", "localRoomObservation"],
           "currentWallClockMillis is only read by the three read-only projections (got \(converters.sorted()))")
