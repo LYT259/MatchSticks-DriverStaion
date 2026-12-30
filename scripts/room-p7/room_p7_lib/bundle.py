@@ -249,6 +249,9 @@ class Bundle:
     def __init__(self, bundle_dir):
         self.dir = bundle_dir
         self.plan = M.load_plan(os.path.join(bundle_dir, "plan.json"))
+        problems = M.validate_plan(self.plan)
+        if problems:
+            raise M.Fatal("计划不成立：\n  - " + "\n  - ".join(problems))
         self.manifest_problems, self.manifest = M.check_manifest(bundle_dir)
         self.devices = {}
         self.absent = []
