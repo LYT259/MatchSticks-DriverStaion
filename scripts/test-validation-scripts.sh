@@ -2110,6 +2110,50 @@ assert_contains "分支不符对照：预检报告无法访问 origin" "${ref_mi
 assert_absent "分支不符对照：预检失败不启动 Mac 构建" "${ref_mismatch_dir}/commands.log" "swift	build"
 assert_absent "分支不符对照：预检失败不归档 Linux" "${ref_mismatch_dir}/commands.log" 'git	archive'
 
+# #624：整条链路作为非交互 shell 的后台作业起时，SIGINT 被继承忽略（调度器 validate-beta.sh 正是这样起
+# validate-all.sh 的）。入口垫片要把它设回默认，被测脚本的 trap 才收得到 INT；垫片换回旧写法
+# （trap - INT QUIT 再 exec）时本用例失败。
+int_dir="$WORK/int-default-launcher"
+mkdir -p "$int_dir"
+printf '%s\n' '#!/bin/bash' "trap 'exit 130' INT TERM" 'echo ready' 'while :; do sleep 0.1; done' > "$int_dir/victim.sh"
+cat > "$int_dir/inner.sh" <<'EOF'
+#!/bin/bash
+# 与 test-room-bench.sh 的中断用例同样的起法与发信号方式，只是等待加了 5 秒上限
+set +e
+set -m
+bash "$1" "$2" bash "$2/victim.sh" > "$2/out.log" 2>&1 &
+set +m
+pid=$!
+i=0
+while [ "$i" -lt 50 ]; do
+    grep -q ready "$2/out.log" 2>/dev/null && break
+    sleep 0.1
+    i=$((i + 1))
+done
+kill -INT "$pid"
+i=0
+while [ "$i" -lt 50 ]; do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+    i=$((i + 1))
+done
+if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    exit 3
+fi
+wait "$pid"
+EOF
+set +e
+int_rc=0
+bash -c 'bash "$1/inner.sh" "$2" "$1" </dev/null & wait $!' _ "$int_dir" "$ROOT/scripts/fixtures/int-default-launcher.sh" || int_rc=$?
+set -e
+if [ "$int_rc" = 130 ]; then
+    ok "#624 整条链路当后台作业起：被测脚本照样收得到 INT（退出码 130）"
+else
+    bad "#624 整条链路当后台作业起：被测脚本没有收到 INT（得到退出码 ${int_rc}）"
+fi
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     echo "validation script tests: $PASS passed"
