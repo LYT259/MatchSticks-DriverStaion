@@ -14,7 +14,9 @@ use std::fmt;
 
 #[cfg(feature = "swift-ffi")]
 pub mod ffi;
+pub mod msrm_v2;
 pub mod platform;
+pub mod relay;
 
 /// ADR-0030 §5 fixed GATT characteristic UUIDs (derived from `MSRM_BLE_NS` in `DSCore`).
 pub const CHAR_ROOM_META_UUID: &str = "0747efea-4b19-54f9-b3ab-2bb920583bd7";

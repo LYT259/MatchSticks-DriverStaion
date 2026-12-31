@@ -1,18 +1,21 @@
 //! Headless Stage P1 BLE GATT prototype CLI (`mds-ble-proto`, ADR-0030).
 //!
 //! Subcommands:
-//! - `probe`     : Inspect local BLE hardware, permissions, D-Bus policy, and zero-GPL status.
-//! - `self-test` : Offline in-memory FFI + Swift DSCore Host/Client round-trip verification (Direction A & B).
-//! - `host`      : Run a real BLE Host using Swift DSCore `MatchRoomBluetoothHostEngine` + platform BLE I/O.
-//! - `join`      : Run a real BLE Member using Swift DSCore `MatchRoomBluetoothClientEngine` + platform BLE I/O.
+//! - `probe`           : Inspect local BLE hardware, permissions, D-Bus policy, and zero-GPL status.
+//! - `self-test`       : Offline in-memory FFI + Swift DSCore Host/Client round-trip verification (Direction A & B).
+//! - `relay-self-test` : Offline MSRM v2 multi-frame priority relay + BT-SAR fault-injection + FFI loopback self-test.
+//! - `host`            : Run a real BLE Host using Swift DSCore `MatchRoomBluetoothHostEngine` + platform BLE I/O.
+//! - `join`            : Run a real BLE Member using Swift DSCore `MatchRoomBluetoothClientEngine` + platform BLE I/O.
 
 use mds_ble::ffi::{
     decode_room_meta, encode_room_meta, service_uuid, SwiftClientEngine, SwiftHostEngine,
 };
+use mds_ble::msrm_v2::{BT_SAR_BOUNDED_BLE_MTU, BT_SAR_MIN_PAYLOAD_MTU};
 use mds_ble::platform::{create_backend, probe_hardware};
+use mds_ble::relay::run_msrm_v2_relay_self_test;
 use mds_ble::{
-    BleAdapterState, BlePlatformBackend, BlePlatformEvent, BleRole, BleTopology, BleWriteResult,
-    LatencySummary,
+    clamp_payload_limit, BleAdapterState, BlePlatformBackend, BlePlatformEvent, BleRole,
+    BleTopology, BleWriteResult, LatencySummary,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -28,6 +31,7 @@ fn usage() -> &'static str {
      USAGE:\n\
        mds-ble-proto probe\n\
        mds-ble-proto self-test\n\
+       mds-ble-proto relay-self-test [--mtu <20..512>] [--seed <u64>] [--topology <a|b|both>]\n\
        mds-ble-proto host --topology <a|b> [--name <name>] [--seed <u64>] [--duration <secs>]\n\
                           [--auto-start] [--auto-start-delay <secs>] [--auto-abort-after <secs>]\n\
                           [--auto-close-after <secs>] [--auto-secs <n>] [--teleop-secs <n>] [--endgame-secs <n>]\n\
@@ -62,6 +66,7 @@ fn main() {
     let rc = match cmd {
         "probe" => run_probe(),
         "self-test" => run_self_test(),
+        "relay-self-test" => run_relay_self_test(&args[1..]),
         "host" => run_host(&args[1..]),
         "join" => run_join(&args[1..]),
         "-h" | "--help" | "help" => {
@@ -217,12 +222,20 @@ impl BlePlatformBackend for MockEndpoint {
 }
 
 fn run_mock_topology(topology: BleTopology) -> Result<(), String> {
+    run_mock_topology_with_mtu(topology, 244, true)
+}
+
+fn run_mock_topology_with_mtu(
+    topology: BleTopology,
+    mtu: i32,
+    emit_event: bool,
+) -> Result<(), String> {
     let (h_tx, h_rx) = mpsc::channel();
     let (c_tx, c_rx) = mpsc::channel();
     let bus = Arc::new(MockBus {
         host_events: h_tx,
         client_events: c_tx,
-        mtu: 244,
+        mtu: clamp_payload_limit(mtu.max(0) as usize),
         host_adv: Mutex::new(None),
         client_adv: Mutex::new(None),
     });
@@ -382,12 +395,14 @@ fn run_mock_topology(topology: BleTopology) -> Result<(), String> {
     }
 
     host.close_room();
-    emit_jsonl(json!({
-        "type": "selfTestPass",
-        "topology": topology.label(),
-        "roomCode": code,
-        "serviceUUID": expected_uuid,
-    }));
+    if emit_event {
+        emit_jsonl(json!({
+            "type": "selfTestPass",
+            "topology": topology.label(),
+            "roomCode": code,
+            "serviceUUID": expected_uuid,
+        }));
+    }
     Ok(())
 }
 
@@ -398,6 +413,78 @@ fn run_self_test() -> i32 {
             return 1;
         }
     }
+    0
+}
+
+fn run_relay_self_test(args: &[String]) -> i32 {
+    let mtu: usize = parse_flag_value(args, "--mtu")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(BT_SAR_BOUNDED_BLE_MTU);
+    let clamped_mtu = clamp_payload_limit(mtu) as usize;
+    let seed: u64 = parse_flag_value(args, "--seed")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0x5EED_2026);
+    let topologies: Vec<BleTopology> = match parse_flag_value(args, "--topology") {
+        None => vec![BleTopology::HostPeripheral, BleTopology::HostCentral],
+        Some(raw) if raw.eq_ignore_ascii_case("both") => {
+            vec![BleTopology::HostPeripheral, BleTopology::HostCentral]
+        }
+        Some(raw) => match BleTopology::from_cli_str(&raw) {
+            Some(t) => vec![t],
+            None => {
+                eprintln!("invalid --topology value: {raw} (expected a|b|both)");
+                return 2;
+            }
+        },
+    };
+
+    // 1. Run pure-Rust MSRM v2 priority relay + deterministic fault-injection battery.
+    let report = run_msrm_v2_relay_self_test(seed, clamped_mtu);
+    if !report.all_passed() {
+        emit_jsonl(json!({
+            "type": "relaySelfTestFail",
+            "stage": "msrmV2Relay",
+            "report": report,
+        }));
+        return 1;
+    }
+
+    // 2. Run real DSCoreBluetoothProtoFFI SAR round-trips across requested topologies at both
+    //    bounded MTU and 20B minimum fallback MTU.
+    let mut ffi_checks = Vec::new();
+    for topo in &topologies {
+        for check_mtu in [clamped_mtu as i32, BT_SAR_MIN_PAYLOAD_MTU as i32] {
+            if let Err(err) = run_mock_topology_with_mtu(*topo, check_mtu, false) {
+                emit_jsonl(json!({
+                    "type": "relaySelfTestFail",
+                    "stage": "swiftFfiSar",
+                    "topology": topo.label(),
+                    "mtu": check_mtu,
+                    "detail": err,
+                }));
+                return 1;
+            }
+            ffi_checks.push(json!({
+                "topology": topo.label(),
+                "mtu": check_mtu,
+                "passed": true,
+            }));
+        }
+    }
+
+    emit_jsonl(json!({
+        "type": "relaySelfTestPass",
+        "prototypeOnly": true,
+        "hardwareVerified": false,
+        "physicalWindowsBle552Verified": false,
+        "realRobotSafetyVerified": false,
+        "seed": seed,
+        "boundedMtu": clamped_mtu,
+        "minimumMtu": BT_SAR_MIN_PAYLOAD_MTU,
+        "scenarioCount": report.scenarios.len(),
+        "scenarios": report.scenarios,
+        "ffiSarChecks": ffi_checks,
+    }));
     0
 }
 
