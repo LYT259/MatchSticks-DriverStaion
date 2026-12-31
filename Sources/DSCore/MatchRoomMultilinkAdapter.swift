@@ -12,6 +12,70 @@ public protocol MatchRoomMultilinkLinkConnection: AnyObject {
     func close()
 }
 
+/// P3 适配器在单把内部状态锁内原子采集的只读投影快照。
+/// 全程零写入、不调用 `poll`，保证时钟读数 `now`、权威状态、本机与对端快照、路径快照、终结状态与显示名目录来自同一瞬间。
+/// `now` 为适配器单调时钟读数，仅用于在线性与时效判定，绝不能作为 Unix 墙钟时间戳输出。
+public struct MatchRoomMultilinkProjectionSnapshot: Sendable, Equatable {
+    public enum Role: String, Hashable, Sendable {
+        case host
+        case member
+    }
+
+    public let role: Role
+    public let roomID: MatchRoomID?
+    public let roomCode: MatchRoomCode
+    public let localMemberID: MatchRoomMemberID?
+    public let now: TimeInterval
+    public let timings: MatchRoomMultilinkAggregator.Timings
+    public let confirmedState: MatchRoomMultilinkProtocol.State?
+    public let localSnapshot: MatchRoomMultilinkPeerSnapshot?
+    public let peerSnapshots: [MatchRoomMemberID: MatchRoomMultilinkPeerSnapshot]
+    public let pathSnapshots: [MatchRoomMemberID: [MatchRoomMultilinkPath.Snapshot]]
+    public let terminationReason: MatchRoomMultilinkAbortReason?
+    public var terminated: Bool { terminationReason != nil }
+    public let isStopped: Bool
+    public let localDisplayName: String?
+    public let memberDisplayNames: [MatchRoomMemberID: String]
+
+    public init(role: Role,
+                roomID: MatchRoomID?,
+                roomCode: MatchRoomCode,
+                localMemberID: MatchRoomMemberID?,
+                now: TimeInterval,
+                timings: MatchRoomMultilinkAggregator.Timings,
+                confirmedState: MatchRoomMultilinkProtocol.State?,
+                localSnapshot: MatchRoomMultilinkPeerSnapshot?,
+                peerSnapshots: [MatchRoomMemberID: MatchRoomMultilinkPeerSnapshot],
+                pathSnapshots: [MatchRoomMemberID: [MatchRoomMultilinkPath.Snapshot]],
+                terminationReason: MatchRoomMultilinkAbortReason?,
+                isStopped: Bool,
+                localDisplayName: String? = nil,
+                memberDisplayNames: [MatchRoomMemberID: String] = [:]) {
+        self.role = role
+        self.roomID = roomID
+        self.roomCode = roomCode
+        self.localMemberID = localMemberID
+        self.now = now
+        self.timings = timings
+        self.confirmedState = confirmedState
+        self.localSnapshot = localSnapshot
+        self.peerSnapshots = peerSnapshots
+        self.pathSnapshots = pathSnapshots
+        self.terminationReason = terminationReason
+        self.isStopped = isStopped
+        self.localDisplayName = localDisplayName
+        self.memberDisplayNames = memberDisplayNames
+    }
+
+    public func peerSnapshot(for memberID: MatchRoomMemberID) -> MatchRoomMultilinkPeerSnapshot? {
+        peerSnapshots[memberID]
+    }
+
+    public func pathSnapshots(for memberID: MatchRoomMemberID) -> [MatchRoomMultilinkPath.Snapshot] {
+        pathSnapshots[memberID] ?? []
+    }
+}
+
 private final class MatchRoomMultilinkAdapterEndpoint {
     let connection: any MatchRoomMultilinkLinkConnection
     let kind: MatchRoomMultilinkPath.Kind
@@ -462,9 +526,12 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
 
     public let roomID: MatchRoomID
     public let roomCode: MatchRoomCode
+    public let timings: MatchRoomMultilinkAggregator.Timings
+    public let localDisplayName: String?
     private let engine: MatchRoomMultilinkAdapterEngine
 
     private var handshakeReceipts: [MatchRoomMultilinkProtocol.MessageKey: HandshakeReceipt] = [:]
+    private var memberDisplayNames: [MatchRoomMemberID: String] = [:]
     private struct IncidentReplayState {
         var cursor: MatchRoomMultilinkProtocol.Incident?
         var remaining = 0
@@ -482,9 +549,13 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
                 localMembershipID: MatchRoomMultilinkProtocol.MembershipID,
                 timings: MatchRoomMultilinkAggregator.Timings,
                 queueLimits: MatchRoomMultilinkPath.Limits, dedupWindow: Int,
-                clock: any MatchRoomClock = MatchRoomSystemClock()) {
+                clock: any MatchRoomClock = MatchRoomSystemClock(),
+                localDisplayName: String? = nil) {
         self.roomID = roomID
         self.roomCode = roomCode
+        self.timings = timings
+        let trimmedName = localDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.localDisplayName = (trimmedName?.isEmpty == false) ? trimmedName : nil
         let state = MatchRoomMultilinkProtocol.State.initial(memberIDs: [.host])!
         var aggregator = MatchRoomMultilinkAggregator(roomID: roomID, localMemberID: .host,
             localMembershipID: localMembershipID, localAttachmentID: 1, timings: timings,
@@ -521,6 +592,76 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
 
     public func pathSnapshots(for memberID: MatchRoomMemberID) -> [MatchRoomMultilinkPath.Snapshot] {
         engine.read { $0?.pathSnapshots(for: memberID) ?? [] }
+    }
+
+    /// 在单把内部状态锁内原子读取投影快照（严格只读、不触发 `poll`、不修改任何成员或链路状态）。
+    public func projectionSnapshot() -> MatchRoomMultilinkProjectionSnapshot {
+        engine.read { aggregator in
+            let now = engine.now()
+            let stopped = engine.isStoppedLocked
+            var names = memberDisplayNames
+            if let localDisplayName { names[.host] = localDisplayName }
+            guard let aggregator else {
+                return MatchRoomMultilinkProjectionSnapshot(
+                    role: .host,
+                    roomID: roomID,
+                    roomCode: roomCode,
+                    localMemberID: .host,
+                    now: now,
+                    timings: timings,
+                    confirmedState: nil,
+                    localSnapshot: nil,
+                    peerSnapshots: [:],
+                    pathSnapshots: [:],
+                    terminationReason: nil,
+                    isStopped: stopped,
+                    localDisplayName: localDisplayName,
+                    memberDisplayNames: names
+                )
+            }
+            var candidatePeerIDs = Set<MatchRoomMemberID>()
+            if let state = aggregator.confirmedState {
+                for assignment in state.assignments where assignment.memberID != .host {
+                    candidatePeerIDs.insert(assignment.memberID)
+                }
+            }
+            for memberID in memberDisplayNames.keys where memberID != .host {
+                candidatePeerIDs.insert(memberID)
+            }
+            for memberID in replayStates.keys where memberID != .host {
+                candidatePeerIDs.insert(memberID)
+            }
+            for raw in 2...UInt32(MatchRoomProtocol.maxMembers) {
+                candidatePeerIDs.insert(MatchRoomMemberID(rawValue: raw))
+            }
+            var peers: [MatchRoomMemberID: MatchRoomMultilinkPeerSnapshot] = [:]
+            var paths: [MatchRoomMemberID: [MatchRoomMultilinkPath.Snapshot]] = [:]
+            for memberID in candidatePeerIDs {
+                if let peer = aggregator.peerSnapshot(for: memberID) {
+                    peers[memberID] = peer
+                }
+                let memberPaths = aggregator.pathSnapshots(for: memberID)
+                if !memberPaths.isEmpty {
+                    paths[memberID] = memberPaths
+                }
+            }
+            return MatchRoomMultilinkProjectionSnapshot(
+                role: .host,
+                roomID: aggregator.roomID,
+                roomCode: roomCode,
+                localMemberID: aggregator.localMemberID,
+                now: now,
+                timings: aggregator.timings,
+                confirmedState: aggregator.confirmedState,
+                localSnapshot: aggregator.localSnapshot,
+                peerSnapshots: peers,
+                pathSnapshots: paths,
+                terminationReason: aggregator.terminatedReason,
+                isStopped: stopped,
+                localDisplayName: localDisplayName,
+                memberDisplayNames: names
+            )
+        }
     }
 
     public func attach(_ connection: any MatchRoomMultilinkLinkConnection,
@@ -673,6 +814,7 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
             handshakeReceipts = handshakeReceipts.filter { $0.value.memberID != memberID }
             engine.removePeerConnections(memberID)
             replayStates.removeValue(forKey: memberID)
+            memberDisplayNames.removeValue(forKey: memberID)
             var effects: [MatchRoomMultilinkEffect] = []
             if let snapshot = aggregator.makeStateMessage(.snapshot) {
                 for assignment in next.assignments where assignment.memberID != .host {
@@ -934,6 +1076,9 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
             return rejectHandshake(message, reason: .invalidRequest, endpoint: endpoint, aggregator: &aggregator)
         }
         engine.commit(association)
+        if case .join(let join) = message.body {
+            memberDisplayNames[memberID] = join.displayName
+        }
         remember(message.key, request: data, response: accepted.0, memberID: memberID,
                  attachmentID: message.key.attachmentID, aggregator: aggregator)
         var effects = accepted.1
@@ -993,6 +1138,9 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
             return rejectHandshake(message, reason: .invalidRequest, endpoint: endpoint, aggregator: &aggregator)
         }
         engine.commit(association)
+        if case .join(let join) = message.body {
+            memberDisplayNames[memberID] = join.displayName
+        }
         remember(message.key, request: data, response: response, memberID: memberID,
                  attachmentID: message.key.attachmentID, aggregator: aggregator)
         var effects = accepted
@@ -1042,8 +1190,9 @@ public final class MatchRoomMultilinkHostAdapter: @unchecked Sendable {
 public final class MatchRoomMultilinkMemberAdapter: @unchecked Sendable {
     public let roomCode: MatchRoomCode
     private let displayName: String
+    public var localDisplayName: String { displayName }
     private let membershipID: MatchRoomMultilinkProtocol.MembershipID
-    private let timings: MatchRoomMultilinkAggregator.Timings
+    public let timings: MatchRoomMultilinkAggregator.Timings
     private let queueLimits: MatchRoomMultilinkPath.Limits
     private let dedupWindow: Int
     private let engine: MatchRoomMultilinkAdapterEngine
@@ -1089,6 +1238,64 @@ public final class MatchRoomMultilinkMemberAdapter: @unchecked Sendable {
     public var localSnapshot: MatchRoomMultilinkPeerSnapshot? { engine.read { $0?.localSnapshot } }
     public func pathSnapshots() -> [MatchRoomMultilinkPath.Snapshot] {
         engine.read { $0?.pathSnapshots(for: .host) ?? [] }
+    }
+
+    /// 在单把内部状态锁内原子读取投影快照（严格只读、不触发 `poll`、不修改任何成员或链路状态）。
+    /// 成员端捕获 `.host` 对端快照与路径快照，以及本机显示名；尚未收到初次 JoinAccept 前权威状态为空。
+    public func projectionSnapshot() -> MatchRoomMultilinkProjectionSnapshot {
+        engine.read { aggregator in
+            let now = engine.now()
+            let stopped = engine.isStoppedLocked
+            let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedLocalName: String? = trimmedName.isEmpty ? nil : trimmedName
+            guard let aggregator else {
+                return MatchRoomMultilinkProjectionSnapshot(
+                    role: .member,
+                    roomID: nil,
+                    roomCode: roomCode,
+                    localMemberID: nil,
+                    now: now,
+                    timings: timings,
+                    confirmedState: nil,
+                    localSnapshot: nil,
+                    peerSnapshots: [:],
+                    pathSnapshots: [:],
+                    terminationReason: nil,
+                    isStopped: stopped,
+                    localDisplayName: resolvedLocalName,
+                    memberDisplayNames: [:]
+                )
+            }
+            var peers: [MatchRoomMemberID: MatchRoomMultilinkPeerSnapshot] = [:]
+            if let host = aggregator.peerSnapshot(for: .host) {
+                peers[.host] = host
+            }
+            var paths: [MatchRoomMemberID: [MatchRoomMultilinkPath.Snapshot]] = [:]
+            let hostPaths = aggregator.pathSnapshots(for: .host)
+            if !hostPaths.isEmpty {
+                paths[.host] = hostPaths
+            }
+            var names: [MatchRoomMemberID: String] = [:]
+            if let resolvedLocalName {
+                names[aggregator.localMemberID] = resolvedLocalName
+            }
+            return MatchRoomMultilinkProjectionSnapshot(
+                role: .member,
+                roomID: aggregator.roomID,
+                roomCode: roomCode,
+                localMemberID: aggregator.localMemberID,
+                now: now,
+                timings: aggregator.timings,
+                confirmedState: aggregator.confirmedState,
+                localSnapshot: aggregator.localSnapshot,
+                peerSnapshots: peers,
+                pathSnapshots: paths,
+                terminationReason: aggregator.terminatedReason,
+                isStopped: stopped,
+                localDisplayName: resolvedLocalName,
+                memberDisplayNames: names
+            )
+        }
     }
 
     public func attach(_ connection: any MatchRoomMultilinkLinkConnection,

@@ -2,23 +2,49 @@
 
 本文是 ADR-0031 P5 的工程接口：把生产 P2 汇聚器的真实快照换算成 `RoomV2StateInput`，再由 `RoomStateViewBuilder.buildFromV2` 生成 `RoomStateView`（`schemaVersion = 2`）。实现只有 Foundation 与 DSCore 依赖，文件是 `Sources/DSCoreFFI/RoomV2StateProjection.swift`。
 
-本轮只交付转换层和测试。`MatchRoomBridge` 仍走 `buildFromV1`，生产 v2 房间没有启用。
+本轮交付 P3 单锁原子快照到 P5 投影的只读转换层和回归测试。`MatchRoomBridge` 仍走 `buildFromV1`，桌面端生产 v2 房间尚未切换启用。
 
-P3 传输适配（PR #596，[msrm-v2-transport.md](msrm-v2-transport.md)）已合入。`MatchRoomMultilinkHostAdapter` 与 `MatchRoomMultilinkMemberAdapter` 持有汇聚器，但还没有提供投影需要的完整只读入口，接入前要先补（见第 6、7 节）。
+P3 传输适配（PR #596，[msrm-v2-transport.md](msrm-v2-transport.md)）已补齐单锁原子只读接口 `projectionSnapshot()`，P5 可直接投影 `MatchRoomMultilinkHostAdapter` 与 `MatchRoomMultilinkMemberAdapter`，不再需要经逐项访问器拼凑快照（见第 1、6、7 节）。
 
 ## 1. 入口
 
 ```swift
+// 方式一：直接投影生产 P2 汇聚器
 let projection = RoomV2StateProjector.project(aggregator, at: now, context: context)
+
+// 方式二：从 P3 房主 / 成员适配器单锁原子采样并投影
+let hostProjection = RoomV2StateProjector.project(
+    hostAdapter: host,
+    localObservation: localObservation,
+    localDeviceID: localDeviceID,
+    localOS: localOS,
+    wallClockMs: wallClockMs,
+    localEmergency: localEmergency,
+    peerReports: peerReports,
+    reportLifetime: reportLifetime
+)
+let memberProjection = RoomV2StateProjector.project(
+    memberAdapter: member,
+    localObservation: localObservation,
+    localDeviceID: localDeviceID,
+    localOS: localOS,
+    wallClockMs: wallClockMs,
+    localEmergency: localEmergency,
+    peerReports: peerReports,
+    reportLifetime: reportLifetime
+)
+
+// 方式三：先由适配器采集单锁原子快照，再投影（适合需要先查终结原因或复用快照的场景）
+let snapshot = host.projectionSnapshot()
+let snapProjection = RoomV2StateProjector.project(snapshot, context: context)
+
 projection.view          // RoomStateView，可直接编码为 JSON
 projection.input         // 交给 buildFromV2 的输入，没有权威状态时为 nil
 projection.hostFresh     // 成员端观察到的房主证据是否有效；房主端恒为 true
 projection.diagnostics   // 不进入 JSON 的诊断列表
 ```
 
-投影是纯函数。它不调用汇聚器的任何 mutating 接口（含 `poll`），不建链路，不收发报文，不碰机器人和安全门。`now` 必须与汇聚器的注入时钟同源。
-
-投影的输入是汇聚器本体。P3 适配器目前只公开逐项只读访问器，每次读取单独加锁；没有公开汇聚器、`timings` 和终结原因，成员适配器也没有 `peerSnapshot(for: .host)`。在 P3 补齐之前，适配器还不能直接喂给投影。
+投影与 `projectionSnapshot()` 均严格只读。它们不调用汇聚器或适配器的任何写入接口（含 `poll`），不建链路，不收发报文，不碰机器人和安全门。直接传汇聚器时，`now` 必须与汇聚器的注入时钟同源；经 P3 适配器投影时，`now` 在同一把内部锁内直接取自适配器时钟，仅用于在线性与时效判定，绝不写入 `updatedAtMs`。
 
 ## 2. 每个 P5 字段的真实来源
 
@@ -77,51 +103,54 @@ P2 汇聚器把 `safetyState` 作为 `.accepted` 透传而不保存，报告由�
 
 `reportLifetime` 没有默认值。正式数值等真实网络测量后核定，在那之前传 `nil`。
 
-## 6. 仍需 P3、P4 或宿主提供的数据
+## 6. P3、P4 与宿主数据归属
 
-| 数据 | 提供方 | 说明 |
+| 数据 | 提供方 | 现状 |
 | --- | --- | --- |
-| 汇聚器本体、`timings`、终结原因、成员端的 `peerSnapshot(for: .host)`、同一把锁内的一致读取 | P3 适配器 | 目前都未公开，投影接适配器之前要先补；逐项访问器分开加锁，拼不出一致快照 |
-| `roomCode` | P3 适配器 | `MatchRoomMultilinkHostAdapter.roomCode` 与 `MatchRoomMultilinkMemberAdapter.roomCode` 已持有 |
-| 本机 `displayName` | 宿主 | 成员适配器构造时传入但未公开；建适配器的桥接层自己保留 |
-| 远端 `displayName` | P3 握手层 | Join 带 displayName，房主适配器的握手回执未公开；需要成员目录接口 |
-| 远端 `deviceID`、`os` | 需扩展协议或另行同步 | 现有 v2 报文不带 |
-| `wallClockMs` | 宿主 | 汇聚器只有单调时钟；缺了就全部 `null`，不要拿单调时钟顶替 |
-| `localObservation` | `CoreBridge.roomLocalObservationLocked()` | 已有 |
-| `localEmergency` | P4 `MatchRoomSafetyAdapter.localV2EmergencyInput()` | 提供 `originMemberID` / `incidentSequence`。注意 #583：该接口的 `updatedAtMs` 目前是开机单调毫秒，而投影会把它原样带进视图；接入时先把这个字段置 `nil`，或等 #583 修复后再直接传入 |
+| 一致只读快照（`role`、`roomID`、`roomCode`、`localMemberID`、`now`、`timings`、`confirmedState`、`localSnapshot`、`peerSnapshots`、`pathSnapshots`、`terminationReason` / `terminated`、`isStopped`、`localDisplayName`、`memberDisplayNames`） | P3 适配器 `projectionSnapshot()` | 已提供。房主端捕获全部成员的 `peerSnapshots` / `pathSnapshots` 及握手登记的 `memberDisplayNames`；成员端捕获 `.host` 的快照与路径以及本机显示名；全部在同一把内部锁内原子读取、零写入 |
+| 本机 `displayName` | P3 适配器或宿主 | 成员适配器已从构造参数 `displayName` 带入快照；房主适配器支持可选 `localDisplayName`，调用方也可在投影入口显式覆盖 |
+| 远端 `displayName` | P3 握手层（房主侧） / 宿主目录（成员侧） | 房主适配器在入房与重连握手提交后自动记录并随 `projectionSnapshot()` 流出，被拒绝或回滚的握手不入表，`removePeer` 同步清理；v2 `JoinAccept` 不携带其他成员名称，成员侧需由调用方经 `peerDirectory` 提供，缺省回退 `#<memberID>` |
+| 远端 `deviceID`、`os` | 需扩展协议或另行同步 | 现有 v2 报文不带，未提供时保持 `null` / `unknown`，绝不凭名称猜测 |
+| `wallClockMs` | 宿主 | 汇聚器与适配器时钟均为单调时钟；缺了就全部 `null`，绝不拿 `snapshot.now` 顶替 |
+| `localObservation` | `CoreBridge.roomLocalObservationLocked()` 或 P4 `localRoomObservation()` | 已有 |
+| `localEmergency` | P4 `MatchRoomSafetyAdapter.localV2EmergencyInput()` | 提供 `originMemberID` / `incidentSequence`；#583 已修复（PR #637），该接口 `updatedAtMs` 已改由墙钟生成，不可换算时返回 `nil` |
 | `peerReports` | 桥接层 | 从 `.accepted(.safetyState)` 收集；事件键从 `.emergency(Incident)` 取。P3 的 `MatchRoomMultilinkSafetyPort` 只搬运 `Incident`，不保存报告 |
-| `now` | 建适配器时传入的 `MatchRoomClock` | 桥接层持有同一个时钟对象，与汇聚器同源；P3 适配器自身不对外给读数 |
 
 ## 7. MatchRoomBridge 怎么接
 
-接入点是 `MatchRoomBridge.renderLocked`，现在只调用 `buildFromV1`。等 P3 适配器补上只读入口、P4 桥接（PR #581）合入后：
+接入点是 `MatchRoomBridge.renderLocked`，目前仍只调用 `buildFromV1`，桌面端生产 v2 房间切换尚未启用。后续接入时：
 
-1. 房间是 v2 时，从该房间的 P3 适配器一次读出一致的只读快照（权威状态、本机与对端快照、路径、`timings`、终结原因），连同适配器时钟的 `now` 和 `roomCode`，构造 `RoomV2ProjectionContext`。P3 侧要补的入口见第 6 节。
-2. `localObservation` 用 `core.roomLocalObservationLocked()`；`localDeviceID` / `localOS` 用 `MatchRoomConfiguration` 里已有的值。
-3. 远端身份目录与报告由会话层维护，每次渲染时传入。
-4. `status.view = RoomV2StateProjector.project(...).view`，其余渲染路径不变。
+1. 房间是 v2 时，直接调用 `RoomV2StateProjector.project(hostAdapter:...)` 或 `RoomV2StateProjector.project(memberAdapter:...)`（内部通过 `projectionSnapshot()` 一次完成单锁原子采样）。
+2. `localObservation` 用 `core.roomLocalObservationLocked()`；`localDeviceID` / `localOS` 用 `MatchRoomConfiguration` 里已有的值；`wallClockMs` 用宿主当前 Unix 毫秒；`localEmergency` 取自 P4 `MatchRoomSafetyAdapter.localV2EmergencyInput()`。
+3. 远端安全报告与补充身份目录由会话层维护，每次渲染时经 `peerReports` / `peerDirectory` 传入。
+4. `status.view = projection.view`，其余渲染路径不变。
 
 `ds_core_room_view_json` 与 `pollJSON` 里的 `room.view` 自动跟随，C ABI 签名不变。诊断列表可以写日志，后续 UI 需要时再另立契约。
 
-`RoomV2MemberInput.remoteEvidenceStale` 是本次新增的可选输入，默认 `false`。它让房主端能表达“某个成员自己失联了，它上次的机器人 / 急停报告只能算最后已知值”。`buildFromV2` 另有一处兼容修改：`roomCode` 为空串时输出 `null`。
+`RoomV2MemberInput.remoteEvidenceStale` 是可选输入，默认 `false`。它让房主端能表达“某个成员自己失联了，它上次的机器人 / 急停报告只能算最后已知值”。`buildFromV2` 对空串 `roomCode` 输出 `null`。
 
 ## 8. 已知边界
 
-- #580、#582：同一 attachment 的 JoinAccept 副本在新路径上无法重放或被拒。P3（PR #596）已在汇聚器加入确认历史与副本去重（`acceptInitialJoin`、`joinAcceptHistory`），两单仍 OPEN 待独立验收。投影层只反映汇聚器当前采纳的状态，不掩盖也不接管。
+- 桌面运行时仍停留在 v1：`MatchRoomBridge` 尚未切到 v2 适配器，本轮只补齐 P3 到 P5 的只读快照与投影接口。
+- #580、#582：同一 attachment 的 JoinAccept 副本在新路径上无法重放或被拒。P3（PR #596）已在汇聚器加入确认历史与副本去重（`acceptInitialJoin`、`joinAcceptHistory`），两单仍待独立验收。投影层只反映汇聚器当前采纳的状态，不掩盖也不接管。
 - `connecting` 链路状态：生产汇聚器不暴露 `registerConnecting`，目前不会产生该状态。投影已按四种状态映射，P3 暴露后自动生效。
 - 成员端看不到其他成员的在线性，这是星形拓扑的事实，不是缺漏。
-- 终结后的房间：`confirmedState` 是终止前最后采纳的状态，远端全部 `unknown`，路径随 P2 排空转入 `down`。桥接层应按 P2 约定退役房间对象。
+- 终结后的房间：`confirmedState` 是终止前最后采纳的状态，远端全部 `unknown`，路径随 P2 排空转入 `down`。`projectionSnapshot()` 保留 `terminationReason` / `terminated = true`，投影会在 `diagnostics` 输出 `.roomTerminated(reason)`，桥接层应按 P2 约定退役房间对象。
 - `buildFromV2` 对房主端不设 `stale`。房间终结由 `diagnostics.roomTerminated` 表达。
-- 投影不校验调用方给的 `updatedAtMs`（`localEmergency` 与远端报告里的同名字段）是不是 Unix 毫秒，会原样带进视图。#583 修复前接入 P4 输入须先把它置 `nil`（见第 6 节）。
+- 投影不校验调用方给的 `updatedAtMs`（`localEmergency` 与远端报告里的同名字段）是不是 Unix 毫秒，会原样带进视图；适配器自身的单调时钟 `snapshot.now` 绝不会写入 `updatedAtMs`。
 
 ## 9. 测试
 
 ```bash
 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
 MATCHSTICKS_DRIVER_STAION_TEST_ONLY=roomStatusContract \
-swift run DSCoreTests
+MATCHSTICKS_DS_TEST_PORT_WAIT=600 \
+bash scripts/test-core.sh
 ```
 
-`RoomV2ProjectionTests.swift` 用生产汇聚器搭内存星形网络，初次入房经生产 `acceptInitialJoin`、重连经 `acceptRejoin`，报文经真实编码字节投递，心跳走真实回显证明。覆盖一房主五成员、站位与 Ready、单双三路、单路与全部退出、心跳过期、协议冲突、指纹不一致、房主失联、机器人独立、急停四态、UInt64 与成员号极值、空房间、身份切换、六视角星形拓扑、重复投影与只读性、静态守卫，以及 `buildFromV1` 的规范化 JSON 金样本。
+`RoomV2ProjectionTests.swift` 覆盖两组真实生产路径：
 
-#611 另有一组：房主正常时多名成员 Ready；房主心跳已过期但尚未 poll；poll 后确认房主失联；成员端看没有本地快照的第三方成员；路径全断、重连、旧快照与旧 attachment 的 Ready 迟到；重连后未重新确认；重新确认后恢复；房主视角与成员视角对照。`buildFromV2` 在 `hostFresh = false` 时的规范化 JSON 钉成金样本，同一份文本分别喂给 SwiftUI 与 Tauri 两个界面的适配器（`Tests/MatchSticksDriverStaionUITests/PracticeRoomTests.swift`、`app/web/tests/practice-room.test.mjs`），三处读的是同一份契约。
+- **P2 汇聚器内存星形网**：初次入房经生产 `acceptInitialJoin`、重连经 `acceptRejoin`，报文经真实编码字节投递，心跳走真实回显证明。覆盖一房主五成员、站位与 Ready、单双三路、单路与全部退出、心跳过期、协议冲突、指纹不一致、房主失联、机器人独立、急停四态、UInt64 与成员号极值、空房间、身份切换、六视角星形拓扑、重复投影与只读性、静态守卫，以及 `buildFromV1` 的规范化 JSON 金样本。
+- **P3 适配器单锁原子快照直连 P5**：驱动真实 `MatchRoomMultilinkHostAdapter` 与 `MatchRoomMultilinkMemberAdapter` 经注入通道完成多成员入房与 Ready、显示名自动传播与失败握手隔离、`removePeer` 目录清理、房主失联在 `poll` 前后同步清 Ready（#611）、单路丢失与全断重连恢复、协议冲突终结快照与 `stop()` 停止快照、单调时钟与墙钟严格分离（#583）、重复只读投影零写入零副作用、以及 `onEffects` 内重入读取无死锁与静态守卫。
+
+#611 另有一组契约兜底回归：`buildFromV2` 在 `hostFresh = false` 时的规范化 JSON 钉成金样本，同一份文本分别喂给 SwiftUI 与 Tauri 两个界面的适配器（`Tests/MatchSticksDriverStaionUITests/PracticeRoomTests.swift`、`app/web/tests/practice-room.test.mjs`），三处读的是同一份契约。

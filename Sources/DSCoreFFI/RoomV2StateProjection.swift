@@ -165,7 +165,7 @@ public struct RoomV2Projection: Sendable {
     public let diagnostics: [RoomV2ProjectionDiagnostic]
 }
 
-/// 把生产 P2 汇聚器的真实快照投影为 P5 只读状态。全部入口均为纯函数，不改变汇聚器。
+/// 把生产 P2 汇聚器或 P3 适配器只读快照投影为 P5 只读状态。全部入口均为纯只读函数，不改变汇聚器或适配器状态。
 public enum RoomV2StateProjector {
     /// - Parameters:
     ///   - aggregator: 生产 P2 汇聚器（值语义，本函数只读）。
@@ -174,19 +174,172 @@ public enum RoomV2StateProjector {
     public static func project(_ aggregator: MatchRoomMultilinkAggregator,
                                at now: TimeInterval,
                                context: RoomV2ProjectionContext) -> RoomV2Projection {
+        let source = ProjectionSource(
+            roomID: aggregator.roomID,
+            localMemberID: aggregator.localMemberID,
+            confirmedState: aggregator.confirmedState,
+            terminationReason: aggregator.terminatedReason,
+            timings: aggregator.timings,
+            localSnapshot: aggregator.localSnapshot,
+            peerSnapshot: { aggregator.peerSnapshot(for: $0) },
+            pathSnapshots: { aggregator.pathSnapshots(for: $0) }
+        )
+        return project(source: source, at: now, context: context)
+    }
+
+    /// 把 P3 适配器单锁原子采集的只读快照投影为 P5 状态。
+    /// 自动合入快照中的 `roomCode`、本机显示名与握手阶段记录的远端显示名（`context` 显式给出的字段优先）。
+    /// 快照里的 `now` 为适配器单调时钟读数，只用于在线性与时效判定，绝不写入 `updatedAtMs`（#583）。
+    public static func project(_ snapshot: MatchRoomMultilinkProjectionSnapshot,
+                               context: RoomV2ProjectionContext) -> RoomV2Projection {
+        let source = ProjectionSource(
+            roomID: snapshot.roomID,
+            localMemberID: snapshot.localMemberID,
+            confirmedState: snapshot.confirmedState,
+            terminationReason: snapshot.terminationReason,
+            timings: snapshot.timings,
+            localSnapshot: snapshot.localSnapshot,
+            peerSnapshot: { snapshot.peerSnapshots[$0] },
+            pathSnapshots: { snapshot.pathSnapshots[$0] ?? [] }
+        )
+        let resolvedContext = mergedContext(base: context, snapshot: snapshot)
+        return project(source: source, at: snapshot.now, context: resolvedContext)
+    }
+
+    /// 从 P3 房主适配器单锁原子采样并投影为 P5 只读状态（零写入、不调用 `poll`）。
+    public static func project(hostAdapter: MatchRoomMultilinkHostAdapter,
+                               context: RoomV2ProjectionContext) -> RoomV2Projection {
+        project(hostAdapter.projectionSnapshot(), context: context)
+    }
+
+    /// 从 P3 房主适配器单锁原子采样并投影为 P5 只读状态（零写入、不调用 `poll`）。
+    public static func project(
+        hostAdapter: MatchRoomMultilinkHostAdapter,
+        localObservation: RoomLocalObservation,
+        localDisplayName: String? = nil,
+        localDeviceID: String? = nil,
+        localOS: RoomViewOS = .unknown,
+        wallClockMs: UInt64? = nil,
+        localEmergency: RoomV2EmergencyInput? = nil,
+        localRobotLinkKind: RoomV2RobotInput.LinkKind? = nil,
+        peerDirectory: [MatchRoomMemberID: RoomV2PeerIdentity] = [:],
+        peerReports: [MatchRoomMemberID: RoomV2PeerReportInput] = [:],
+        reportLifetime: TimeInterval? = nil
+    ) -> RoomV2Projection {
+        let snapshot = hostAdapter.projectionSnapshot()
+        let context = RoomV2ProjectionContext(
+            localObservation: localObservation,
+            localDisplayName: localDisplayName,
+            localDeviceID: localDeviceID,
+            localOS: localOS,
+            roomCode: snapshot.roomCode.rawValue,
+            wallClockMs: wallClockMs,
+            localEmergency: localEmergency,
+            localRobotLinkKind: localRobotLinkKind,
+            peerDirectory: peerDirectory,
+            peerReports: peerReports,
+            reportLifetime: reportLifetime
+        )
+        return project(snapshot, context: context)
+    }
+
+    /// 从 P3 成员适配器单锁原子采样并投影为 P5 只读状态（零写入、不调用 `poll`）。
+    public static func project(memberAdapter: MatchRoomMultilinkMemberAdapter,
+                               context: RoomV2ProjectionContext) -> RoomV2Projection {
+        project(memberAdapter.projectionSnapshot(), context: context)
+    }
+
+    /// 从 P3 成员适配器单锁原子采样并投影为 P5 只读状态（零写入、不调用 `poll`）。
+    public static func project(
+        memberAdapter: MatchRoomMultilinkMemberAdapter,
+        localObservation: RoomLocalObservation,
+        localDisplayName: String? = nil,
+        localDeviceID: String? = nil,
+        localOS: RoomViewOS = .unknown,
+        wallClockMs: UInt64? = nil,
+        localEmergency: RoomV2EmergencyInput? = nil,
+        localRobotLinkKind: RoomV2RobotInput.LinkKind? = nil,
+        peerDirectory: [MatchRoomMemberID: RoomV2PeerIdentity] = [:],
+        peerReports: [MatchRoomMemberID: RoomV2PeerReportInput] = [:],
+        reportLifetime: TimeInterval? = nil
+    ) -> RoomV2Projection {
+        let snapshot = memberAdapter.projectionSnapshot()
+        let context = RoomV2ProjectionContext(
+            localObservation: localObservation,
+            localDisplayName: localDisplayName,
+            localDeviceID: localDeviceID,
+            localOS: localOS,
+            roomCode: snapshot.roomCode.rawValue,
+            wallClockMs: wallClockMs,
+            localEmergency: localEmergency,
+            localRobotLinkKind: localRobotLinkKind,
+            peerDirectory: peerDirectory,
+            peerReports: peerReports,
+            reportLifetime: reportLifetime
+        )
+        return project(snapshot, context: context)
+    }
+
+    // MARK: 私有：统一投影核心、在线性、链路与成员条目
+
+    private struct ProjectionSource {
+        let roomID: MatchRoomID?
+        let localMemberID: MatchRoomMemberID?
+        let confirmedState: MatchRoomMultilinkProtocol.State?
+        let terminationReason: MatchRoomMultilinkAbortReason?
+        let timings: MatchRoomMultilinkAggregator.Timings
+        let localSnapshot: MatchRoomMultilinkPeerSnapshot?
+        let peerSnapshot: (MatchRoomMemberID) -> MatchRoomMultilinkPeerSnapshot?
+        let pathSnapshots: (MatchRoomMemberID) -> [MatchRoomMultilinkPath.Snapshot]
+    }
+
+    private static func mergedContext(base: RoomV2ProjectionContext,
+                                      snapshot: MatchRoomMultilinkProjectionSnapshot) -> RoomV2ProjectionContext {
+        var merged = base
+        if merged.roomCode == nil {
+            merged.roomCode = snapshot.roomCode.rawValue
+        }
+        let explicitLocal = merged.localDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if explicitLocal == nil || explicitLocal?.isEmpty == true {
+            merged.localDisplayName = snapshot.localDisplayName
+                ?? snapshot.localMemberID.flatMap { snapshot.memberDisplayNames[$0] }
+        }
+        for (memberID, displayName) in snapshot.memberDisplayNames where memberID != snapshot.localMemberID {
+            let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if var existing = merged.peerDirectory[memberID] {
+                if existing.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    existing.displayName = displayName
+                    merged.peerDirectory[memberID] = existing
+                }
+            } else {
+                merged.peerDirectory[memberID] = RoomV2PeerIdentity(
+                    displayName: displayName,
+                    deviceID: nil,
+                    os: .unknown
+                )
+            }
+        }
+        return merged
+    }
+
+    private static func project(source: ProjectionSource,
+                                at now: TimeInterval,
+                                context: RoomV2ProjectionContext) -> RoomV2Projection {
         var diagnostics: [RoomV2ProjectionDiagnostic] = []
         guard now.isFinite else {
             diagnostics.append(.invalidClock)
             return RoomV2Projection(input: nil, view: .idle, hostFresh: false, diagnostics: diagnostics)
         }
-        guard let state = aggregator.confirmedState else {
+        guard let state = source.confirmedState,
+              let roomID = source.roomID,
+              let localID = source.localMemberID else {
             diagnostics.append(.noAuthoritativeState)
             return RoomV2Projection(input: nil, view: .idle, hostFresh: false, diagnostics: diagnostics)
         }
-        if let reason = aggregator.terminatedReason { diagnostics.append(.roomTerminated(reason)) }
+        if let reason = source.terminationReason { diagnostics.append(.roomTerminated(reason)) }
         if context.wallClockMs == nil { diagnostics.append(.wallClockUnavailable) }
 
-        let localID = aggregator.localMemberID
         var memberIDs = state.assignments.map(\.memberID)
         if !memberIDs.contains(localID) {
             memberIDs.append(localID)
@@ -198,9 +351,9 @@ public enum RoomV2StateProjector {
         let hostFresh: Bool
         if localID == .host {
             hostFresh = true
-        } else if let host = aggregator.peerSnapshot(for: .host) {
-            switch liveness(host, links: aggregator.pathSnapshots(for: .host),
-                            timings: aggregator.timings, now: now) {
+        } else if let host = source.peerSnapshot(.host) {
+            switch liveness(host, links: source.pathSnapshots(.host),
+                            timings: source.timings, now: now) {
             case .live:
                 hostFresh = true
             case .offline(let reason):
@@ -216,12 +369,12 @@ public enum RoomV2StateProjector {
         }
 
         let members = memberIDs.map { memberID in
-            memberInput(memberID, memberIDs: memberIDs, state: state, aggregator: aggregator, localID: localID,
+            memberInput(memberID, memberIDs: memberIDs, state: state, source: source, localID: localID,
                         hostFresh: hostFresh, now: now, context: context, diagnostics: &diagnostics)
         }
 
         let input = RoomV2StateInput(
-            roomID: aggregator.roomID.rawValue,
+            roomID: roomID.rawValue,
             roomCode: context.roomCode ?? "",
             hostMemberID: MatchRoomMemberID.host.rawValue,
             localMemberID: localID.rawValue,
@@ -234,8 +387,6 @@ public enum RoomV2StateProjector {
         return RoomV2Projection(input: input, view: RoomStateViewBuilder.buildFromV2(input),
                                 hostFresh: hostFresh, diagnostics: diagnostics)
     }
-
-    // MARK: 私有：在线性、链路与成员条目
 
     /// 与 `MatchRoomMultilinkAggregator.poll` 同一套失联规则，但只读、不改状态。
     /// 汇聚器此前已判离线的对端快照不携带原因，reason 为 nil。
@@ -308,14 +459,14 @@ public enum RoomV2StateProjector {
     private static func memberInput(_ memberID: MatchRoomMemberID,
                                     memberIDs: [MatchRoomMemberID],
                                     state: MatchRoomMultilinkProtocol.State,
-                                    aggregator: MatchRoomMultilinkAggregator,
+                                    source: ProjectionSource,
                                     localID: MatchRoomMemberID,
                                     hostFresh: Bool,
                                     now: TimeInterval,
                                     context: RoomV2ProjectionContext,
                                     diagnostics: inout [RoomV2ProjectionDiagnostic]) -> RoomV2MemberInput {
         let isLocal = (memberID == localID)
-        let snapshot = isLocal ? aggregator.localSnapshot : aggregator.peerSnapshot(for: memberID)
+        let snapshot = isLocal ? source.localSnapshot : source.peerSnapshot(memberID)
 
         // 设备身份：本机来自上下文，远端来自身份目录；都没有就只剩占位与 unknown。
         let identity: RoomV2PeerIdentity?
@@ -343,8 +494,8 @@ public enum RoomV2StateProjector {
             observable = true
         } else if let snapshot {
             observable = true
-            switch liveness(snapshot, links: aggregator.pathSnapshots(for: memberID),
-                            timings: aggregator.timings, now: now) {
+            switch liveness(snapshot, links: source.pathSnapshots(memberID),
+                            timings: source.timings, now: now) {
             case .live:
                 presenceState = .online
                 freshHeartbeat = (snapshot.lastFreshPeerAt != nil)
@@ -380,12 +531,12 @@ public enum RoomV2StateProjector {
         if isLocal {
             var collected: [RoomV2LinkInput] = []
             for peer in memberIDs where peer != localID {
-                collected.append(contentsOf: collapsedLinks(aggregator.pathSnapshots(for: peer),
+                collected.append(contentsOf: collapsedLinks(source.pathSnapshots(peer),
                                                             peerMemberID: peer, diagnostics: &diagnostics))
             }
             links = collected
         } else if snapshot != nil {
-            links = collapsedLinks(aggregator.pathSnapshots(for: memberID), peerMemberID: localID,
+            links = collapsedLinks(source.pathSnapshots(memberID), peerMemberID: localID,
                                    diagnostics: &diagnostics)
         } else {
             links = []
