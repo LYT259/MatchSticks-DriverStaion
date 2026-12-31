@@ -40,6 +40,7 @@ struct OperationView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .reportLayoutFrame(.operationLeftColumn)
                     VStack(alignment: .leading, spacing: 18) {
                         DSPanel(title: tr("练习赛"), fillHeight: true) {
                             VStack(alignment: .leading, spacing: 14) {
@@ -77,15 +78,19 @@ struct OperationView: View {
                                 }
                             }
                         }
+                        .reportLayoutFrame(.operationPracticePanel)
                         if model.practiceSeasonYear == 2022 {
                             timeoutPanel
                         }
                         maintenancePanel
+                            .reportLayoutFrame(.operationMaintenancePanel)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .reportLayoutFrame(.operationRightColumn)
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 matchTimelinePanel
+                    .reportLayoutFrame(.operationTimelinePanel)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(24)

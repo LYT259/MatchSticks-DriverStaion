@@ -157,6 +157,16 @@ struct UIStateTests {
             finish("Audio mute and non-blocking playback")
         }
 
+        if CommandLine.arguments.contains("--desktop-layout-only") {
+            desktopLayoutGeometryTests(check)
+            finish("Desktop layout geometry")
+        }
+
+        if CommandLine.arguments.contains("--double-click-only") {
+            mainWindowDoubleClickTests(check)
+            finish("MainWindowDoubleClick regression")
+        }
+
         if CommandLine.arguments.contains("--acceptance-instance-only") {
             acceptanceInstanceTests(check)
             finish("Acceptance instance indicator and normal-mode relaunch")
@@ -475,31 +485,8 @@ struct UIStateTests {
         flow3.downloadCompleted(version: "x")
         if case .blocked(let r) = flow3.requestRestart() { check(r == tx("驾驶台状态未接入（安全门保守阻断）"), "missing gate provider blocks conservatively") } else { check(false, "expected conservative block") }
 
-        // 主窗口标题栏双击：AppleActionOnDoubleClick 纯解析（无窗口、无 UserDefaults 依赖）
-        check(MainWindowDoubleClickAction.resolve(nil) == .zoom, "unset double-click preference falls back to zoom")
-        check(MainWindowDoubleClickAction.resolve("Maximize") == .zoom, "Maximize preference zooms")
-        check(MainWindowDoubleClickAction.resolve("Zoom") == .zoom, "Zoom preference zooms")
-        check(MainWindowDoubleClickAction.resolve("Fill") == .fillFallbackZoom,
-              "Fill preference uses public performZoom fallback (not native Fill)")
-        check(MainWindowDoubleClickAction.resolve("Minimize") == .minimize, "Minimize preference minimizes")
-        check(MainWindowDoubleClickAction.resolve("None") == .none, "None preference leaves the window alone")
-        check(MainWindowDoubleClickAction.resolve("FutureValue") == .none, "unknown preference leaves the window alone")
-
-        // 主窗口标题栏双击：纯门控（空白标题栏才放行）
-        func gate(clickCount: Int = 2, host: Bool = true, fullScreen: Bool = false,
-                  above: Bool = true, control: Bool = false, sheet: Bool = false) -> Bool {
-            MainWindowDoubleClickGate(clickCount: clickCount, isHostWindow: host,
-                                      isFullScreen: fullScreen, isAboveContentLayoutMaxY: above,
-                                      isInteractiveControl: control, hasAttachedSheet: sheet)
-                .allowsDoubleClick
-        }
-        check(gate(), "blank titlebar double click is allowed")
-        check(!gate(clickCount: 1), "single click is not a titlebar double click")
-        check(!gate(host: false), "clicks from other windows are ignored")
-        check(!gate(fullScreen: true), "full screen clicks are ignored")
-        check(!gate(above: false), "content-area clicks are ignored")
-        check(!gate(control: true), "clicks on interactive controls are ignored")
-        check(!gate(sheet: true), "clicks while a sheet is attached are ignored")
+        // 主窗口标题栏双击与 #620 无边框窗口回归
+        runLanguageGroup("mainWindowDoubleClickTests") { mainWindowDoubleClickTests(check) }
 
         // ===== OM5P UI stall / 控制环性能回归（2026-11-14）=====
 
@@ -2311,6 +2298,234 @@ struct UIStateTests {
               "the test run leaves no settings suite plist behind (left: \(leftoverSuites.prefix(3).joined(separator: ", ")))")
         finish(offscreenOnly ? "MatchSticks Driver Station UI state (offscreen-only)" : "MatchSticks Driver Station UI state")
     }
+}
+
+/// 主窗口标题栏双击回归 + Issue #620 无边框窗口宿主鼠标松键回归。
+@MainActor
+private func mainWindowDoubleClickTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    // 1. AppleActionOnDoubleClick 纯解析（无窗口、无 UserDefaults 依赖）
+    check(MainWindowDoubleClickAction.resolve(nil) == .zoom, "unset double-click preference falls back to zoom")
+    check(MainWindowDoubleClickAction.resolve("Maximize") == .zoom, "Maximize preference zooms")
+    check(MainWindowDoubleClickAction.resolve("Zoom") == .zoom, "Zoom preference zooms")
+    check(MainWindowDoubleClickAction.resolve("Fill") == .fillFallbackZoom,
+          "Fill preference uses public performZoom fallback (not native Fill)")
+    check(MainWindowDoubleClickAction.resolve("Minimize") == .minimize, "Minimize preference minimizes")
+    check(MainWindowDoubleClickAction.resolve("None") == .none, "None preference leaves the window alone")
+    check(MainWindowDoubleClickAction.resolve("FutureValue") == .none, "unknown preference leaves the window alone")
+
+    // 2. 纯门控（空白标题栏才放行）
+    func gate(clickCount: Int = 2, host: Bool = true, fullScreen: Bool = false,
+              above: Bool = true, control: Bool = false, sheet: Bool = false) -> Bool {
+        MainWindowDoubleClickGate(clickCount: clickCount, isHostWindow: host,
+                                  isFullScreen: fullScreen, isAboveContentLayoutMaxY: above,
+                                  isInteractiveControl: control, hasAttachedSheet: sheet)
+            .allowsDoubleClick
+    }
+    check(gate(), "blank titlebar double click is allowed")
+    check(!gate(clickCount: 1), "single click is not a titlebar double click")
+    check(!gate(host: false), "clicks from other windows are ignored")
+    check(!gate(fullScreen: true), "full screen clicks are ignored")
+    check(!gate(above: false), "content-area clicks are ignored")
+    check(!gate(control: true), "clicks on interactive controls are ignored")
+    check(!gate(sheet: true), "clicks while a sheet is attached are ignored")
+
+    // 2b. 惰性短路：非双击 / 非宿主 / 全屏 / 内容区 / 带 sheet 时不得调用 isInteractiveControl（#620）
+    func evalLazy(clickCount: Int = 2, host: Bool = true, fullScreen: Bool = false,
+                  above: Bool = true, sheet: Bool = false, controlResult: Bool = false) -> (allowed: Bool, probed: Int) {
+        var probed = 0
+        let allowed = MainWindowDoubleClickGate.evaluate(
+            clickCount: clickCount,
+            isHostWindow: host,
+            isFullScreen: fullScreen,
+            isAboveContentLayoutMaxY: above,
+            hasAttachedSheet: sheet,
+            isInteractiveControl: {
+                probed += 1
+                return controlResult
+            }
+        )
+        return (allowed, probed)
+    }
+    let singleClick = evalLazy(clickCount: 1)
+    check(!singleClick.allowed && singleClick.probed == 0, "#620: 单击松键惰性短路，不探测交互控件")
+    let otherWin = evalLazy(host: false)
+    check(!otherWin.allowed && otherWin.probed == 0, "#620: 其他窗口松键惰性短路，不探测交互控件")
+    let fullScreenClick = evalLazy(fullScreen: true)
+    check(!fullScreenClick.allowed && fullScreenClick.probed == 0, "#620: 全屏松键惰性短路，不探测交互控件")
+    let contentClick = evalLazy(above: false)
+    check(!contentClick.allowed && contentClick.probed == 0, "#620: 内容区双击惰性短路，不探测交互控件")
+    let sheetClick = evalLazy(sheet: true)
+    check(!sheetClick.allowed && sheetClick.probed == 0, "#620: 附加 sheet 时惰性短路，不探测交互控件")
+    let blankDouble = evalLazy(controlResult: false)
+    check(blankDouble.allowed && blankDouble.probed == 1, "#620: 空白标题栏双击恰好探测一次并放行")
+    let controlDouble = evalLazy(controlResult: true)
+    check(!controlDouble.allowed && controlDouble.probed == 1, "#620: 标题栏交互控件双击恰好探测一次并拒绝")
+
+    // 3. Issue #620 回归：无边框窗口宿主 RootView 时，任意窗口的鼠标松键都不得抛 NSInternalInconsistencyException
+    let previousSkipChrome = ProcessInfo.processInfo.environment["MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY"]
+    setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", "1", 1)
+    defer {
+        if let previousSkipChrome {
+            setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", previousSkipChrome, 1)
+        } else {
+            unsetenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY")
+        }
+    }
+
+    let suite = TestSettingsSuite.make("org.ghfrc.driverstation.test.uitests.doubleclick620")
+    defer { suite.delete() }
+    let model = DSModel(settingsDefaults: suite.defaults, persistenceEnabled: false, globalStopTap: TestStopTap())
+    let rootView = RootView(model: model, updates: UpdateCenter(), windowFlow: DriverStationWindowFlow())
+    let host = NSHostingView(rootView: rootView)
+    host.sizingOptions = []
+    let borderlessSize = CGSize(width: 1180, height: 820)
+    let borderlessWindow = OffscreenBitmapWindow(size: borderlessSize, styleMask: [.borderless])
+    host.frame = NSRect(origin: .zero, size: borderlessSize)
+    borderlessWindow.contentView = host
+    let otherWindow = OffscreenBitmapWindow(size: CGSize(width: 320, height: 160), styleMask: [.titled, .closable])
+    otherWindow.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 160))
+    defer {
+        borderlessWindow.contentView = nil
+        borderlessWindow.close()
+        otherWindow.contentView = nil
+        otherWindow.close()
+    }
+    borderlessWindow.layoutIfNeeded()
+    host.layoutSubtreeIfNeeded()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    check(!borderlessWindow.isVisible && !otherWindow.isVisible,
+          "#620: 无边框 RootView 回归测试窗口保持离屏不显示")
+
+    func sendMouseUp(to target: NSWindow, at point: NSPoint, clickCount: Int) {
+        guard let up = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: point,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: target.windowNumber,
+            context: nil,
+            eventNumber: clickCount,
+            clickCount: clickCount,
+            pressure: 0
+        ) else {
+            check(false, "#620: 构造 leftMouseUp 测试事件")
+            return
+        }
+        NSApp.sendEvent(up)
+    }
+
+    // 3a. 复现 #620 场景：无边框 RootView 存活时，向另一个窗口发送普通单击松键
+    sendMouseUp(to: otherWindow, at: NSPoint(x: 80, y: 40), clickCount: 1)
+    // 3b. 向无边框窗口自身发送单击与顶边双击松键
+    sendMouseUp(to: borderlessWindow, at: NSPoint(x: 200, y: 400), clickCount: 1)
+    sendMouseUp(to: borderlessWindow, at: NSPoint(x: 200, y: borderlessSize.height), clickCount: 2)
+    // 3c. 模拟旧用例只调 close() 未先摘 contentView，再发一次松键
+    borderlessWindow.close()
+    sendMouseUp(to: otherWindow, at: NSPoint(x: 120, y: 60), clickCount: 1)
+    check(true, "#620: 无边框窗口宿主 RootView 收到鼠标松键后未抛异常且进程存活")
+
+    // 测试结束后干净摘除内容视图与事件监视器，避免跨用例泄漏
+    borderlessWindow.contentView = nil
+    otherWindow.contentView = nil
+    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    check(borderlessWindow.contentView == nil && !borderlessWindow.isVisible,
+          "#620: 测试结束后干净摘除无边框宿主并释放监视器")
+
+    // 4. knownControlViews(in:) 与正常带标题栏主窗口双击缩放/排除交互控件行为不变
+    let probeView = MainWindowDoubleClickView()
+    check(!MainWindowDoubleClickView.supportsTitlebarAccessories(in: borderlessWindow)
+          && probeView.knownControlViews(in: borderlessWindow).isEmpty,
+          "#620: 无边框窗口不查询 titlebarAccessoryViewControllers，安全返回空控件列表")
+
+    final class DoubleClickSpyWindow: NSWindow {
+        var zoomCount = 0
+        var miniaturizeCount = 0
+        override func performZoom(_ sender: Any?) { zoomCount += 1 }
+        override func performMiniaturize(_ sender: Any?) { miniaturizeCount += 1 }
+    }
+
+    let titledWindow = DoubleClickSpyWindow(
+        contentRect: NSRect(x: -20_000, y: -20_000, width: 720, height: 480),
+        styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+        backing: .buffered,
+        defer: false
+    )
+    titledWindow.titleVisibility = .hidden
+    titledWindow.titlebarAppearsTransparent = true
+    titledWindow.isReleasedWhenClosed = false
+    let titledContent = NSView(frame: NSRect(x: 0, y: 0, width: 720, height: 480))
+    let titlebarButton = NSButton(title: "Action", target: nil, action: nil)
+    let titlebarMidY = (titledWindow.contentLayoutRect.maxY + titledWindow.frame.height) / 2
+    titlebarButton.frame = NSRect(x: 260, y: titledWindow.contentLayoutRect.maxY + 2, width: 80, height: 22)
+    titledContent.addSubview(titlebarButton)
+    let handlerView = MainWindowDoubleClickView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+    var currentAction: MainWindowDoubleClickAction = .zoom
+    handlerView.actionProvider = { currentAction }
+    titledContent.addSubview(handlerView)
+    titledWindow.contentView = titledContent
+
+    let accessory = NSTitlebarAccessoryViewController()
+    let accessoryView = NSView(frame: NSRect(x: 0, y: 0, width: 72, height: 22))
+    accessory.view = accessoryView
+    accessory.layoutAttribute = .right
+    titledWindow.addTitlebarAccessoryViewController(accessory)
+    titledWindow.layoutIfNeeded()
+    defer {
+        titledWindow.contentView = nil
+        if let idx = titledWindow.titlebarAccessoryViewControllers.firstIndex(where: { $0 === accessory }) {
+            titledWindow.removeTitlebarAccessoryViewController(at: idx)
+        }
+        titledWindow.close()
+    }
+
+    let known = handlerView.knownControlViews(in: titledWindow)
+    check(MainWindowDoubleClickView.supportsTitlebarAccessories(in: titledWindow)
+          && known.contains(where: { $0 === accessoryView })
+          && known.contains(where: { $0 === titledWindow.standardWindowButton(.closeButton) }),
+          "#620: 带标题栏窗口正常返回标准窗口按钮与标题栏附属视图")
+
+    let blankTitlebarPoint = NSPoint(x: 420, y: titlebarMidY)
+    sendMouseUp(to: titledWindow, at: blankTitlebarPoint, clickCount: 1)
+    check(titledWindow.zoomCount == 0, "#620: 带标题栏窗口单击标题栏不触发缩放")
+
+    sendMouseUp(to: titledWindow, at: NSPoint(x: 420, y: titledWindow.contentLayoutRect.maxY - 24), clickCount: 2)
+    check(titledWindow.zoomCount == 0, "#620: 双击内容区不触发标题栏缩放")
+
+    if let closeButton = titledWindow.standardWindowButton(.closeButton) {
+        let closeCenter = closeButton.convert(NSPoint(x: closeButton.bounds.midX, y: closeButton.bounds.midY), to: nil)
+        sendMouseUp(to: titledWindow, at: closeCenter, clickCount: 2)
+        check(titledWindow.zoomCount == 0, "#620: 双击标准窗口按钮不触发标题栏缩放")
+    } else {
+        check(false, "#620: 带标题栏窗口具备标准关闭按钮")
+    }
+
+    let accessoryCenter = accessoryView.convert(NSPoint(x: accessoryView.bounds.midX, y: accessoryView.bounds.midY), to: nil)
+    sendMouseUp(to: titledWindow, at: accessoryCenter, clickCount: 2)
+    check(titledWindow.zoomCount == 0, "#620: 双击标题栏附属视图不触发标题栏缩放")
+
+    let buttonCenter = titlebarButton.convert(NSPoint(x: titlebarButton.bounds.midX, y: titlebarButton.bounds.midY), to: nil)
+    sendMouseUp(to: titledWindow, at: buttonCenter, clickCount: 2)
+    check(titledWindow.zoomCount == 0, "#620: 双击标题栏区域内的 NSControl 按钮不触发标题栏缩放")
+
+    sendMouseUp(to: titledWindow, at: blankTitlebarPoint, clickCount: 2)
+    check(titledWindow.zoomCount == 1 && titledWindow.miniaturizeCount == 0,
+          "#620: 正常带标题栏窗口双击空白标题栏保持缩放行为（zoomCount=\(titledWindow.zoomCount)）")
+
+    currentAction = .minimize
+    sendMouseUp(to: titledWindow, at: blankTitlebarPoint, clickCount: 2)
+    check(titledWindow.miniaturizeCount == 1,
+          "#620: 双击偏好为 Minimize 时保持最小化行为（miniaturizeCount=\(titledWindow.miniaturizeCount)）")
+
+    currentAction = .none
+    sendMouseUp(to: titledWindow, at: blankTitlebarPoint, clickCount: 2)
+    check(titledWindow.zoomCount == 1 && titledWindow.miniaturizeCount == 1,
+          "#620: 双击偏好为 None 时不触发窗口动作")
+
+    currentAction = .zoom
+    titledWindow.contentView = nil
+    sendMouseUp(to: titledWindow, at: blankTitlebarPoint, clickCount: 2)
+    check(titledWindow.zoomCount == 1 && !titledWindow.isVisible,
+          "#620: 摘除视图后监视器已注销，不再触发窗口动作且全程离屏")
 }
 
 /// 真实 AppKit 焦点回归：点击输入框外部退出编辑。保留在真实窗口专项与全量模式中运行。

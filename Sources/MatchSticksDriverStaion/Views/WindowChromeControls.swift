@@ -15,11 +15,14 @@ struct WindowChromeControls: View {
             Button { windowFlow.send(.miniEntryTapped) } label: {
                 Label(tr("迷你驾驶台"), systemImage: "pip")
                     .labelStyle(.titleAndIcon)
+                    .lineLimit(1)
             }
             .buttonStyle(DSActionStyle())
             .help(tr("切换到迷你驾驶台；主窗口将隐藏，关闭迷你窗口即可返回。"))
             UpdateBadge(flow: updates.flow) { updates.requestRestartAndRelaunch() }
             GitHubStarButton()
         }
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
