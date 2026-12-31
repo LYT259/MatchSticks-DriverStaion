@@ -11,13 +11,14 @@
     "test": "node --test \"test/**/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "dev": "wrangler dev --local --port 8787",
-    "deploy": "wrangler deploy",
-    "deploy:pages": "npm run bundle:pages && cd pages && wrangler pages deploy . --branch main",
+    "deploy": "node scripts/run-wrangler.mjs deploy",
+    "deploy:pages": "npm run bundle:pages && node scripts/run-wrangler.mjs --dir pages pages deploy . --branch main",
     "bundle:pages": "wrangler deploy --dry-run --outdir .pages-build && node -e \"fs.copyFileSync('.pages-build/index.js','pages/_worker.js')\"",
-    "secret:pages": "wrangler pages secret put ACCESS_KEY --project-name matchsticks-diagnostics",
-    "project:pages": "wrangler pages project create matchsticks-diagnostics --production-branch main",
-    "db:create": "wrangler d1 create matchsticks-diagnostics",
-    "db:init": "wrangler d1 execute matchsticks-diagnostics --remote --file=schema.sql --yes"
+    "secret:worker": "node scripts/run-wrangler.mjs secret put ACCESS_KEY",
+    "secret:pages": "node scripts/run-wrangler.mjs --dir pages pages secret put ACCESS_KEY --project-name matchsticks-diag",
+    "project:pages": "node scripts/run-wrangler.mjs --dir pages pages project create matchsticks-diag --production-branch main",
+    "db:create": "node scripts/run-wrangler.mjs d1 create matchsticks-diagnostics",
+    "db:init": "node scripts/run-wrangler.mjs d1 execute matchsticks-diagnostics --remote --file=schema.sql --yes"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.0.0",

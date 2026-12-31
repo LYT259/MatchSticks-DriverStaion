@@ -1,5 +1,5 @@
 -- 使能诊断记录的接收端（ADR-0011）：Cloudflare D1，SQLite。
--- 建库：wrangler d1 execute matchsticks-diagnostics --remote --file=schema.sql
+-- 建库：npm run db:init（经 scripts/run-wrangler.mjs 锁定目标账号）
 -- 幂等：全部 IF NOT EXISTS，可重复执行。
 
 CREATE TABLE IF NOT EXISTS sessions (

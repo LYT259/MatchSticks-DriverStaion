@@ -458,7 +458,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
          services/diagnostics-worker/README.md。测试可用 MS_DIAGNOSTICS_ENDPOINT= 覆盖或留空（留空 = 不提供共享开关）；
          运行期应用还认 MATCHSTICKS_DRIVER_STAION_DIAGNOSTICS_ENDPOINT。 -->
     <key>MSDiagnosticsEndpoint</key>
-    <string>${MS_DIAGNOSTICS_ENDPOINT-https://matchsticks-diagnostics.pages.dev/v1/sessions https://matchsticks-diagnostics.liuyutong259.workers.dev/v1/sessions}</string>
+    <string>${MS_DIAGNOSTICS_ENDPOINT-https://matchsticks-diag.pages.dev/v1/sessions https://matchsticks-diagnostics.lyt-4e0.workers.dev/v1/sessions}</string>
 </dict>
 </plist>
 PLIST

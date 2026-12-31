@@ -1,13 +1,21 @@
 # 使能诊断记录的接收端（ADR-0011）。部署步骤见本目录 README.md。
 # 免费额度内运行：Workers Free + D1 Free（单个库 500 MB），不需要绑卡。
+# 固定指向个人 Cloudflare 账号 LYT，防止 Wrangler 默认发到其他账号。
 
+account_id = "4e0ccd3aa96796ce80153e6741f1bb8b"
 name = "matchsticks-diagnostics"
 main = "src/index.ts"
 compatibility_date = "2026-11-01"
 workers_dev = true
 
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
 [[d1_databases]]
 binding = "DB"
 database_name = "matchsticks-diagnostics"
-# 2026-11-30 由 `npm run db:create` 建立；本地 `npm run dev` 用的是本地模拟库，与此无关。
-database_id = "da109971-5d68-43b9-9e0d-d49fd5c714ab"
+# 2026-12-31 迁移至个人账号 LYT 时新建；本地 `npm run dev` 用的是本地模拟库，与此无关。
+database_id = "6d5d066d-a521-4d64-a3e0-77b389674816"

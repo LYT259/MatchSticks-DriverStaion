@@ -20,8 +20,8 @@ npm run dev          # 本地起在 http://127.0.0.1:8787，D1 用本地模拟
 
 | 部署目标 | 地址 | 国内直连 |
 | --- | --- | --- |
-| Pages Functions | `https://matchsticks-diagnostics.pages.dev` | 能通，应用的第一顺位 |
-| Workers | `https://matchsticks-diagnostics.liuyutong259.workers.dev` | 不通，要代理；第二顺位 |
+| Pages Functions | `https://matchsticks-diag.pages.dev` | 能通，应用的第一顺位 |
+| Workers | `https://matchsticks-diagnostics.lyt-4e0.workers.dev` | 不通，要代理；第二顺位 |
 
 两者是同一份代码、同一个库。`workers.dev` 在国内被污染了 DNS，TLS 握手也会被拦；`pages.dev` 两样都没有。
 2026-11-30 从国内家庭宽带绑定物理网卡实测，IPv4 和 IPv6 都通。依据与取舍见 [ADR-0013](../../docs/decisions/0013-diagnostics-upload-via-pages-and-endpoint-rotation.md)。
@@ -30,17 +30,23 @@ npm run dev          # 本地起在 http://127.0.0.1:8787，D1 用本地模拟
 
 访问口令保存在部署者本机 `~/.ghds-release-keys/diagnostics-access-key`，不入库。
 
-## 首次部署
+## 账号归属与首次部署
+
+接收端归属个人 Cloudflare 账号 `LYT`（`4e0ccd3aa96796ce80153e6741f1bb8b`）。`wrangler.toml` 与 `scripts/run-wrangler.mjs` 都固定绑定该账号；若环境变量里的 `CLOUDFLARE_ACCOUNT_ID` 指向其他账号，脚本会直接拒绝执行，防止误发到外部账号。
+
+自动化或非交互部署时，请在 `LYT` 的 Account settings 创建最小权限 **Account API Token**（`D1 Write`、`Pages Write`、`Workers Admin` / `Workers Scripts Write`、`Account Settings Read`）并经 `CLOUDFLARE_API_TOKEN` 传入，不要使用 User 级 Token。
 
 ```bash
 npm run db:create    # 建库，把输出的 database_id 填进两份 wrangler.toml（根目录一份、pages/ 一份）
 npm run db:init      # 建表（schema.sql 可重复执行）
 
-npx wrangler secret put ACCESS_KEY   # Workers 的清单页口令，自己生成一个长随机串
+# Workers 的清单页口令（stdin 注入，去掉末尾换行，不打印到终端或日志）
+tr -d '\r\n' < ~/.ghds-release-keys/diagnostics-access-key | npm run secret:worker
 npm run deploy                        # → workers.dev
 
-npm run project:pages                 # Pages 项目，只需建一次
-npm run secret:pages                  # 口令。一定要在部署之前设；部署后才设的，要重新部署一次才生效
+npm run project:pages                 # Pages 项目（matchsticks-diag），只需建一次
+# 口令一定要在部署之前设；部署后才设的，要重新部署一次才生效
+tr -d '\r\n' < ~/.ghds-release-keys/diagnostics-access-key | npm run secret:pages
 npm run deploy:pages                  # → pages.dev
 ```
 
