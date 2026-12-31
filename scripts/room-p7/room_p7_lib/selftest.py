@@ -858,6 +858,46 @@ def _issue639_cases():
                   "checks": [(None, "evidence.boundaries", "INCONCLUSIVE"), (None, "evidence.unplanned", "PASS")],
                   "extra": dirty_order_extra})
 
+    def synth_repeat(w):
+        # 同一 run_id + 同一 seed，才要求 manifestSHA256 也逐字节一致（run_id 会进 plan / device / integrity）。
+        first, _executed1, rejected1 = synthesize(os.path.join(w, "n58a"), "st-n58-repeat", ["B03"], seed=20261231)
+        second, _executed2, rejected2 = synthesize(os.path.join(w, "n58b"), "st-n58-repeat", ["B03"], seed=20261231)
+        problems = []
+        if rejected1 or rejected2:
+            problems.append("合成导入被拒：%s / %s" % (rejected1, rejected2))
+        for label in M.DEFAULT_DEVICES:
+            path1 = _path(first, "devices", label, "events.jsonl")
+            path2 = _path(second, "devices", label, "events.jsonl")
+            with open(path1, "rb") as handle1, open(path2, "rb") as handle2:
+                data1, data2 = handle1.read(), handle2.read()
+            if data1 != data2:
+                problems.append("%s 的 events.jsonl 两次不一致（%d 字节 vs %d 字节）" % (label, len(data1), len(data2)))
+            elif not data1:
+                problems.append("%s 的 events.jsonl 为空" % label)
+        manifest1, manifest2 = _path(first, "manifest.json"), _path(second, "manifest.json")
+        with open(manifest1, "rb") as handle1, open(manifest2, "rb") as handle2:
+            raw1, raw2 = handle1.read(), handle2.read()
+        if raw1 != raw2:
+            problems.append("manifest.json 两次没有逐字节一致")
+        report1, report2 = _analyze(first), _analyze(second)
+        sha1, sha2 = report1["input"]["manifestSHA256"], report2["input"]["manifestSHA256"]
+        raw_sha = M.sha256_file(manifest1)
+        if sha1 != sha2:
+            problems.append("report.input.manifestSHA256 两次不一致：%s vs %s" % (sha1, sha2))
+        if sha1 != raw_sha:
+            problems.append("report.input.manifestSHA256 与 manifest 实际哈希不一致：%s vs %s" % (sha1, raw_sha))
+        if report1["verdict"] != "PASS" or report2["verdict"] != "PASS":
+            problems.append("两次合成证据分析都应 PASS，实得 %s / %s" % (report1["verdict"], report2["verdict"]))
+        report = {"verdict": "PASS" if not problems else "FAIL", "exitCode": 0 if not problems else 1,
+                  "scenarios": [], "global": [], "problems": problems, "manifestSHA256": raw_sha}
+        return report, problems
+
+    def synth_repeat_extra(payload):
+        _report, problems = payload
+        return ["同种子两次 synthesize 逐字节核对不成立：" + item for item in problems]
+
+    cases.append({"name": "58-synth-same-seed-repeatable", "title": "⑱d 同进程、同 seed 两次 synthesize（B03 含蓝牙链路）：六台 events.jsonl 与 manifestSHA256 逐字节一致",
+                  "build": synth_repeat, "verdict": "PASS", "code": 0, "checks": (), "extra": synth_repeat_extra})
     return cases
 
 
