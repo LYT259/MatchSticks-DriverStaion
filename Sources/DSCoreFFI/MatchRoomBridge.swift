@@ -967,7 +967,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
             timings: session.configuration.timings,
             capturedAtMonotonic: capturedMono,
             hostHeartbeatAgeAtCapture: hbAge,
-            hostStateAgeAtCapture: hbAge
+            hostStateAgeAtCapture: 0
         )
         withStateLock {
             guard self.v2Session === session, self.v2Epoch == context.epoch, self.v2SessionActiveFlag else { return }
@@ -2211,9 +2211,9 @@ public final class MatchRoomBridge: @unchecked Sendable {
     func readyBlockedLocked() -> CoreBridge.Refusal? {
         withStateLock {
             if let v2 = v2CachedState {
-                if v2.safety.canSetReady { return nil }
                 if v2.role == .member && v2.localMemberID == nil { return .notInRoom }
                 if v2.role == .member && !v2HostFreshLocked(v2) { return .hostLost }
+                if v2.safety.canSetReady { return nil }
                 return .notInLobby
             }
             if let host { return host.snapshot?.state.isLobby == true ? nil : .notInLobby }
@@ -2331,6 +2331,8 @@ public final class MatchRoomBridge: @unchecked Sendable {
         reconcileConsentLocked(core)
         var status = RoomStatus()
         var activeV2Safety: MatchRoomEmergencyReadOnlyState?
+        var activeV2HostFresh = true
+        var activeV2LocalLatched = false
         withStateLock {
             status.lastError = lastError
             status.events = events
@@ -2338,6 +2340,9 @@ public final class MatchRoomBridge: @unchecked Sendable {
             if let v2 = v2CachedState {
                 let live = liveV2ViewLocked(from: v2, core: core)
                 activeV2Safety = v2.safety
+                activeV2HostFresh = live.hostFresh
+                activeV2LocalLatched = live.view.members
+                    .first(where: { $0.memberID == live.view.localMemberID })?.emergency.state == "latched"
                 switch v2.role {
                 case .host:
                     status.role = "host"
@@ -2452,10 +2457,11 @@ public final class MatchRoomBridge: @unchecked Sendable {
             run.reason = v2Safety.stopSemantics.lastStopDetail
             status.run = run
             let refusal = core.roomReadyRefusalLocked()
+            let canReady = activeV2HostFresh && v2Safety.canSetReady && refusal == nil
             status.ready = RoomStatus.Ready(
-                consent: v2Safety.readyConsent,
-                canReady: v2Safety.canSetReady,
-                refusal: v2Safety.canSetReady ? nil : (refusal?.rawValue ?? Code.v2OperationRejected)
+                consent: (activeV2HostFresh && !activeV2LocalLatched) ? v2Safety.readyConsent : false,
+                canReady: canReady,
+                refusal: canReady ? nil : (refusal?.rawValue ?? Code.v2OperationRejected)
             )
             status.controlsLocked = core.roomRun.locksControl || roomMatchActiveLocked()
             return status

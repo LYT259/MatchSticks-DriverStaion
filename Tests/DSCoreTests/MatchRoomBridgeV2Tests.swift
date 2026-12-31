@@ -1010,7 +1010,8 @@ private func matchRoomBridgeV2StaleReadyAndWallClockTests() {
 
     // Part B：可控单调钟与可控墙钟（#583）+ 未调用 v2_poll 的只读过期清 Ready（#611）
     do {
-        let mono = BridgeV2Clock(start: 100.0)
+        let hostMono = BridgeV2Clock(start: 100.0)
+        let memberMono = BridgeV2Clock(start: 100.0)
         let wall = BridgeV2WallClock(start: 1_767_225_600.0)
         let timings = MatchRoomMultilinkAggregator.Timings(
             heartbeatInterval: 0.2,
@@ -1018,8 +1019,8 @@ private func matchRoomBridgeV2StaleReadyAndWallClockTests() {
             peerTimeout: 1.5,
             stateConfirmationTimeout: 1.0
         )
-        let host = makeBridgeV2Node(seed: 0x2511, clock: mono, wallClockNow: { wall.now() }, v2Timings: timings)
-        let member = makeBridgeV2Node(seed: 0x2512, clock: mono, wallClockNow: { wall.now() }, v2Timings: timings)
+        let host = makeBridgeV2Node(seed: 0x2511, clock: hostMono, wallClockNow: { wall.now() }, v2Timings: timings)
+        let member = makeBridgeV2Node(seed: 0x2512, clock: memberMono, wallClockNow: { wall.now() }, v2Timings: timings)
         defer {
             _ = bridgeV2Call(member.bridge, "v2_stop")
             _ = bridgeV2Call(host.bridge, "v2_stop")
@@ -1054,11 +1055,13 @@ private func matchRoomBridgeV2StaleReadyAndWallClockTests() {
         }, "Part B 成员确认双方 Ready")
 
         // 推进两次心跳确认，确保单调时钟锚点新鲜
-        mono.advance(by: 0.25)
+        hostMono.advance(by: 0.25)
+        memberMono.advance(by: 0.25)
         _ = bridgeV2Call(host.bridge, "v2_poll", ["force": true])
         _ = bridgeV2Call(member.bridge, "v2_poll", ["force": true])
         Thread.sleep(forTimeInterval: 0.08)
-        mono.advance(by: 0.25)
+        hostMono.advance(by: 0.25)
+        memberMono.advance(by: 0.25)
         _ = bridgeV2Call(host.bridge, "v2_poll", ["force": true])
         _ = bridgeV2Call(member.bridge, "v2_poll", ["force": true])
         check(bridgeV2Wait(2) {
@@ -1090,24 +1093,81 @@ private func matchRoomBridgeV2StaleReadyAndWallClockTests() {
               && nanStatus?.members.allSatisfy(\.ready) == true,
               "Part B 墙钟 NaN 时 status 输出 updatedAtMs=nil 且绝不泄露单调钟（#583）")
 
-        // 3) 仅推进单调钟越过 peerTimeout 且【不调用 v2_poll】：直读与 status 均只读清零展示 Ready，零失能副作用（#611）
+        // 2b) 回归：stateConfirmationTimeout(1.0s) <= hbAge(1.1s) < peerTimeout(1.5s) 且收到新状态确认时，绝不误判为 stale
+        wall.set(1_767_225_610.0)
+        let revBeforeMidWindow = RoomUInt64Decimal.parse(bridgeV2RoomViewFromStatus(member.bridge)?.revision ?? "0") ?? 0
+        hostMono.advance(by: 0.1)
+        memberMono.advance(by: 1.1)
+        check(bridgeV2Call(host.bridge, "v2_set_ready", ["ready": false]).ok
+              && bridgeV2Call(host.bridge, "v2_set_ready", ["ready": true]).ok,
+              "Part B 房主在成员侧 hbAge=1.1s 时发送新状态确认（不发心跳）")
+        let midOK = bridgeV2Wait(3) {
+            guard let v = bridgeV2RoomViewFromStatus(member.bridge),
+                  let rev = RoomUInt64Decimal.parse(v.revision) else { return false }
+            return rev >= revBeforeMidWindow + 2 && !v.stale && v.members.allSatisfy(\.ready)
+        }
+        let midSnap = bridgeV2RoomViewFromStatus(member.bridge)
+        let midHostPresenceMs = midSnap?.members.first(where: { $0.memberID == 1 })?.presence.updatedAtMs.flatMap(RoomUInt64Decimal.parse)
+        let midUpdatedAtMs = midSnap?.updatedAtMs.flatMap(RoomUInt64Decimal.parse)
+        let midHbAgeMs: UInt64? = (midUpdatedAtMs != nil && midHostPresenceMs != nil && midUpdatedAtMs! >= midHostPresenceMs!)
+            ? (midUpdatedAtMs! - midHostPresenceMs!) : nil
+        check(midOK && midHbAgeMs == 1100,
+              "Part B hbAge(1.1s) 介于 stateConfirmationTimeout(1.0s) 与 peerTimeout(1.5s) 之间且状态新鲜时，status 保持非 stale 且全员 Ready（beforeRev=\(revBeforeMidWindow), rev=\(midSnap?.revision ?? "nil"), stale=\(String(describing: midSnap?.stale)), hbAgeMs=\(String(describing: midHbAgeMs))）")
+        let midWindowPoll = bridgeV2PollStatus(member.bridge)
+        check(midWindowPoll.room?.stage == "inRoom"
+              && midWindowPoll.room?.view.stale == false
+              && midWindowPoll.room?.ready.canReady == true
+              && midWindowPoll.room?.ready.consent == true
+              && midWindowPoll.room?.ready.refusal == nil,
+              "Part B hbAge=1.1s 区间内直读 pollJSON 不误判 hostLost（stage=\(midWindowPoll.room?.stage ?? "nil"), stale=\(String(describing: midWindowPoll.room?.view.stale))）")
+
+        // 2c) 回归：机器人断联或 CoreBridge 直接急停锁存时，直读 pollJSON().room.ready 立即反映 canReady=false 与准确 refusal
+        member.bridge.handleClientEvent(.commState(.idle))
+        let discPoll = bridgeV2PollStatus(member.bridge)
+        check(discPoll.room?.ready.canReady == false && discPoll.room?.ready.refusal == "notConnected",
+              "Part B 机器人断联后直读 pollJSON().room.ready 立即报 canReady=false / refusal=notConnected（实际 canReady=\(String(describing: discPoll.room?.ready.canReady)) refusal=\(discPoll.room?.ready.refusal ?? "nil")）")
+        markBridgeV2RobotReady(member.bridge)
+        member.bridge.triggerEstop()
+        let estopPoll = bridgeV2PollStatus(member.bridge)
+        check(estopPoll.room?.ready.canReady == false
+              && estopPoll.room?.ready.refusal == "estopLatched"
+              && estopPoll.room?.ready.consent == false,
+              "Part B CoreBridge 直接急停后直读 pollJSON().room.ready 立即报 canReady=false / refusal=estopLatched / consent=false（实际 canReady=\(String(describing: estopPoll.room?.ready.canReady)) refusal=\(estopPoll.room?.ready.refusal ?? "nil") consent=\(String(describing: estopPoll.room?.ready.consent))）")
+        member.bridge.clearEstop()
+        let restoredPoll = bridgeV2PollStatus(member.bridge)
+        check(restoredPoll.room?.ready.canReady == true && restoredPoll.room?.ready.refusal == nil,
+              "Part B 清除急停且恢复连接后 ready.canReady 恢复为 true")
+
+        // 3) 仅推进单调钟越过 peerTimeout 且【不调用 v2_poll】：直读与 status 均只读清零展示 Ready、ready.canReady/consent，零失能副作用（#611）
         member.probe.reset()
         wall.set(1_767_225_650.0)
-        mono.advance(by: 5.0)
+        memberMono.advance(by: 5.0)
         let staleDirect = bridgeV2DirectRoomView(member.bridge)
-        let stalePoll = bridgeV2PollStatus(member.bridge).room?.view
+        let stalePollEnvelope = bridgeV2PollStatus(member.bridge)
+        let stalePoll = stalePollEnvelope.room?.view
         check(staleDirect?.stale == true && staleDirect?.updatedAtMs == "1767225650000"
               && staleDirect?.members.count == 2 && staleDirect?.members.allSatisfy { !$0.ready } == true,
               "Part B 未 poll 单调钟超时：直读 roomViewJSON 立即标记 stale 并清零全部展示 Ready（#611）")
-        check(stalePoll?.stale == true && stalePoll?.members.allSatisfy { !$0.ready } == true,
-              "Part B 未 poll 单调钟超时：pollJSON 立即标记 stale 并清零全部展示 Ready（#611）")
+        check(stalePoll?.stale == true && stalePoll?.members.allSatisfy { !$0.ready } == true
+              && stalePollEnvelope.room?.stage == "hostLost"
+              && stalePollEnvelope.room?.ready.canReady == false
+              && stalePollEnvelope.room?.ready.refusal == "hostLost"
+              && stalePollEnvelope.room?.ready.consent == false,
+              "Part B 未 poll 单调钟超时：pollJSON 立即报 hostLost、stale=true、canReady=false、refusal=hostLost、consent=false（#611）")
         check(member.probe.count == 0,
               "Part B 只读 renderLocked 绝不调用 poll 或产生失能副作用")
 
+        let staleStatusReply = bridgeV2Call(member.bridge, "status")
+        let staleStatusRoom = staleStatusReply.json["room"] as? [String: Any]
+        let staleStatusReady = staleStatusRoom?["ready"] as? [String: Any]
         let staleStatus = bridgeV2RoomViewFromStatus(member.bridge)
         check(staleStatus?.stale == true && staleStatus?.updatedAtMs == "1767225650000"
-              && staleStatus?.members.allSatisfy { !$0.ready } == true && member.probe.count == 0,
-              "Part B 未 poll 单调钟超时：status 立即标记 stale 并清零全部展示 Ready，且零状态篡改（#611）")
+              && staleStatus?.members.allSatisfy { !$0.ready } == true
+              && (staleStatusReady?["canReady"] as? Bool) == false
+              && (staleStatusReady?["refusal"] as? String) == "hostLost"
+              && (staleStatusReady?["consent"] as? Bool) == false
+              && member.probe.count == 0,
+              "Part B 未 poll 单调钟超时：status 立即标记 stale、清零全部展示 Ready 与 ready.canReady/consent，且零状态篡改（#611）")
 
         // 显式调用 v2_poll 才真正进入 roomLinkLoss 失能（且仍绝不锁存急停）
         let pollReply = bridgeV2Call(member.bridge, "v2_poll", ["force": true])
