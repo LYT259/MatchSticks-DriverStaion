@@ -23,7 +23,8 @@
 
 房主适配器提供：
 
-- `confirmedState`、`localSnapshot`、`peerSnapshot(for:)`、`pathSnapshots(for:)`。
+- `confirmedState`、`localSnapshot`、`peerSnapshot(for:)`、`pathSnapshots(for:)`、`timings`、`localDisplayName`。
+- `projectionSnapshot()`：在单把内部状态锁内原子采集只读 `MatchRoomMultilinkProjectionSnapshot`（含 `role`、`roomID`、`roomCode`、`localMemberID`、`now`、`timings`、`confirmedState`、`localSnapshot`、全部成员的 `peerSnapshots` 与 `pathSnapshots`、`terminationReason` / `terminated`、`isStopped`、`localDisplayName` 与已提交握手登记的 `memberDisplayNames`）。严格只读、不触发 `poll`、不修改状态，可在 `onEffects` 回调内安全调用。
 - `activeConnectionCount`：实际挂接端点数，停止后为 0；成员适配器也有同一接口。`isStopped` 可读取终态门闩。
 - `update(_:kind:at:)`：更新房主权威状态，并用指定的状态消息类型广播。
 - `sendLog(_:to:at:)`：发送非关键日志，由汇聚器选路。
@@ -34,12 +35,13 @@
 
 成员适配器提供：
 
-- `localMemberID`、`confirmedState`、`localSnapshot`、`pathSnapshots()`。
+- `localMemberID`、`confirmedState`、`localSnapshot`、`pathSnapshots()`、`timings`、`localDisplayName`。
+- `projectionSnapshot()`：在单把内部状态锁内原子采集只读 `MatchRoomMultilinkProjectionSnapshot`，捕获 `.host` 的 `peerSnapshots[.host]` 与 `pathSnapshots[.host]`、权威状态、终结状态与本机显示名；初次 `JoinAccept` 到达前 `confirmedState` / `localMemberID` / `roomID` 均为 `nil`。
 - `send(_:body:at:)`：创建并发送普通成员消息，例如 `.ready` / `.readyRequest`。
 - `sendEmergency(_:at:)`：本机已锁存后，向房主的全部可用链路发送 `Incident`。
 - `poll(at:)`、`acknowledgeLocalReady()`、`stop()`。
 
-省略急停接口的 `at` 时使用适配器自己的时钟。Ready 和比赛资格仍由上层本机会话裁决。适配器只把成员 Ready 请求交给房主权威处理；它不提供远程使能、远程解除急停或机器人连接接口。
+省略急停接口的 `at` 时使用适配器自己的时钟。Ready 和比赛资格仍由上层本机会话裁决。适配器只把成员 Ready 请求交给房主权威处理；它不提供远程使能、远程解除急停或机器人连接接口。P5 投影可直接调用 `RoomV2StateProjector.project(hostAdapter:...)` 或 `RoomV2StateProjector.project(memberAdapter:...)` 消费原子快照（见 [msrm-v2-p5-projection.md](msrm-v2-p5-projection.md)）；桌面端 `MatchRoomBridge` 仍走 v1，未切到生产 v2。
 
 ```swift
 member.onEffects = { effects in

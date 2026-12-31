@@ -627,6 +627,8 @@ func roomStatusContractP2ProjectionStationsReadyTests() {
     let hostAfterStale = projProject(net, projHost).view
     check(projMember(hostAfterStale, 2)?.ready == false && projMember(hostAfterStale, 2)?.presence.state == "online",
           "P5 投影：旧身份的报文不改变当前视图")
+
+    p3AdapterProjectionJoinReadyAndDisplayNameTests()
 }
 
 // MARK: 3. 单路 / 双路 / 三路、单路退出、全部退出、心跳过期但普通报文持续到达（覆盖项 4 / 5 / 6）
@@ -746,6 +748,8 @@ func roomStatusContractP2ProjectionLinksTests() {
     let polled = quiet.poll(at: 0.5)
     check(polled.contains { if case .peerOffline(let id, let reason) = $0 { return id == m2 && reason == .stateUnconfirmed }; return false },
           "P5 投影：汇聚器 poll 给出同一结论（只读镜像与 poll 规则一致）")
+
+    p3AdapterProjectionLinksLossRecoveryTests()
 }
 
 // MARK: 4. protocolConflict 与状态指纹不一致（覆盖项 7）
@@ -826,6 +830,8 @@ func roomStatusContractP2ProjectionConflictTests() {
           "P5 投影：成员 3 侧诊断同样保留终结原因（终态拒绝 inconsistentState）")
     check(member3Projection.view.members.allSatisfy { $0.memberID == 3 || $0.presence.state == "unknown" },
           "P5 投影：成员 3 视角下除本机外全部 unknown")
+
+    p3AdapterProjectionTerminatedAndStoppedTests()
 }
 
 // MARK: 5. 房主失联后全部远端证据退化（覆盖项 8）
@@ -1212,6 +1218,7 @@ func roomStatusContractP2ProjectionBoundaryTests() {
           "P5 投影：权威站位表缺本机时补入本机条目并记诊断")
 
     // __P5_PART3D__
+    p3AdapterProjectionWallClockAndBoundaryTests()
 }
 
 // MARK: 9. 同一快照重复投影稳定、状态读取不改变汇聚器行为（覆盖项 14）
@@ -1264,6 +1271,8 @@ func roomStatusContractP2ProjectionReadOnlyTests() {
     }
     check(net.all.map { projFingerprint(net.nodes[$0]!, net.all) } == networkBefore,
           "P5 投影：读取全部观察者视图后，六个节点的可读状态都不变")
+
+    p3AdapterProjectionReadOnlyAndReentrancyTests()
 }
 
 // MARK: 10. 静态守卫：投影层只读、无网络 / 控制 / 桥接依赖
@@ -1295,21 +1304,66 @@ func roomStatusContractP2ProjectionGuardTests() {
     for symbol in forbidden {
         check(!code.contains(symbol), "RoomV2StateProjection.swift must never reference `\(symbol)`")
     }
-    // 汇聚器的全部 mutating 入口：投影只读，一个都不许调用。
+    // 汇聚器与 P3 适配器的全部 mutating / 写入入口：投影只读，一个都不许调用。
     let mutatingAPIs = [
         "poll(", "receive(", "send(", "updateAuthoritativeState(", "registerLink(", "removeLink(", "addPeer(", "removePeer(",
         "prepareRejoin(", "cancelRejoin(", "acknowledgeLocalReady(", "acceptRejoin(", "preparePeerRejoin(", "makeRejoin(",
         "makeMessage(", "makeStateMessage(", "makeHeartbeat(", "recordResult(", "failOutbound(", "completeOutbound(",
         "incidentReplayBatch(", "markProtocolConflict(", "registerConnecting(", "markAvailable(", "notePacket(",
+        "attach(", "update(", "sendLog(", "sendEmergency(", "replayIncidents(", "stop(",
     ]
     for api in mutatingAPIs {
-        check(!code.contains(api), "RoomV2StateProjection.swift must never call the mutating aggregator API `\(api)`")
+        check(!code.contains(api), "RoomV2StateProjection.swift must never call the mutating aggregator/adapter API `\(api)`")
     }
+    check(code.contains(".projectionSnapshot()"), "RoomV2StateProjection.swift reads P3 adapters strictly via projectionSnapshot()")
     check(!code.contains("mutating") && !code.contains("inout MatchRoomMultilinkAggregator"),
           "RoomV2StateProjection.swift declares no mutating func and never takes the aggregator inout")
     check(code.contains("RoomStateViewBuilder.buildFromV2("), "RoomV2StateProjection.swift builds the view through RoomStateViewBuilder.buildFromV2 only")
     check(!code.contains("RoomViewMember(") && !code.contains("RoomStateView("),
           "RoomV2StateProjection.swift never constructs RoomStateView / RoomViewMember directly (single invariant-enforcing builder)")
+
+    // 静态核对 P3 适配器两个 projectionSnapshot() 只走 engine.read，绝不调用 perform / poll / 断链或写动作。
+    if let adapterSource = try? String(contentsOf: root.appendingPathComponent("Sources/DSCore/MatchRoomMultilinkAdapter.swift"),
+                                       encoding: .utf8) {
+        let adapterLines = adapterSource
+            .split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" })
+            .map { line -> String in
+                let text = String(line)
+                return text.range(of: "//").map { String(text[..<$0.lowerBound]) } ?? text
+            }
+        var bodies: [String] = []
+        var idx = 0
+        while idx < adapterLines.count {
+            if adapterLines[idx].contains("func projectionSnapshot()") {
+                var depth = 0
+                var sawOpen = false
+                var collected: [String] = []
+                while idx < adapterLines.count {
+                    let line = adapterLines[idx]
+                    collected.append(line)
+                    for ch in line {
+                        if ch == "{" { depth += 1; sawOpen = true }
+                        else if ch == "}" { depth -= 1 }
+                    }
+                    idx += 1
+                    if sawOpen && depth == 0 { break }
+                }
+                bodies.append(collected.joined(separator: "\n"))
+            } else {
+                idx += 1
+            }
+        }
+        check(bodies.count == 2, "MatchRoomMultilinkAdapter.swift defines exactly 2 projectionSnapshot() methods (host + member, found \(bodies.count))")
+        for (offset, body) in bodies.enumerated() {
+            check(body.contains("engine.read"), "projectionSnapshot() #\(offset + 1) acquires the single adapter lock via engine.read")
+            for forbiddenOp in ["perform(", "poll(", "closeLocked(", "removeLocked(", "enqueueRawLocked(", "closeAll("] {
+                check(!body.contains(forbiddenOp),
+                      "projectionSnapshot() #\(offset + 1) must stay strictly read-only and never call `\(forbiddenOp)`")
+            }
+        }
+    } else {
+        check(false, "MatchRoomMultilinkAdapter.swift is readable")
+    }
 }
 
 // MARK: 11. v1 旧消费者兼容守卫（覆盖项 12）：固定输入钉住 buildFromV1 的规范化 JSON
@@ -1561,6 +1615,8 @@ func roomStatusContractP2ProjectionHostLossReadyTests() {
           "#611 新鲜权威状态恢复后：重新确认的 Ready 正常显示（实际 \(projReadyMap(confirmed.view))）")
     check(projReadyFlags(confirmed.view) == [false, true, true], "#611 JSON：恢复后的 Ready 与视图一致")
     checkReadyAgainstAuthority(rejoinNet, "#611 重新确认后")
+
+    p3AdapterProjectionHostLossReadyTests()
 }
 
 // MARK: 13. #611 契约层：buildFromV2 在房主证据失效时不输出 Ready
@@ -1638,4 +1694,639 @@ func roomStatusContractV2HostLostReadyInvariantTests() {
 private enum RoomV2HostLostReadyGolden {
     static let json =
         "{\"localMemberID\":3,\"members\":[{\"device\":{\"deviceID\":\"11111111-1111-4111-8111-111111111111\",\"displayName\":\"Host\",\"os\":{\"distribution\":null,\"family\":\"macOS\",\"version\":\"15.2\"}},\"emergency\":{\"evidence\":\"staleReport\",\"incidentSequence\":null,\"lastKnownState\":null,\"originMemberID\":null,\"stale\":true,\"state\":\"unknown\",\"updatedAtMs\":\"20000\"},\"isHost\":true,\"memberID\":1,\"presence\":{\"evidence\":\"staleReport\",\"stale\":true,\"state\":\"unknown\",\"updatedAtMs\":\"20000\"},\"ready\":false,\"robot\":{\"connection\":\"unknown\",\"evidence\":\"staleReport\",\"linkKind\":\"unknown\",\"stale\":true,\"updatedAtMs\":\"20000\"},\"roomLinks\":[{\"kind\":\"ethernet\",\"peerMemberID\":3,\"stale\":true,\"state\":\"down\",\"updatedAtMs\":\"20000\"}],\"station\":0},{\"device\":{\"deviceID\":\"22222222-2222-4222-8222-222222222222\",\"displayName\":\"Peer\",\"os\":{\"distribution\":null,\"family\":\"unknown\",\"version\":null}},\"emergency\":{\"evidence\":\"staleReport\",\"incidentSequence\":null,\"lastKnownState\":null,\"originMemberID\":null,\"stale\":true,\"state\":\"unknown\",\"updatedAtMs\":\"20000\"},\"isHost\":false,\"memberID\":2,\"presence\":{\"evidence\":\"staleReport\",\"stale\":true,\"state\":\"unknown\",\"updatedAtMs\":\"20000\"},\"ready\":false,\"robot\":{\"connection\":\"unknown\",\"evidence\":\"staleReport\",\"linkKind\":\"unknown\",\"stale\":true,\"updatedAtMs\":\"20000\"},\"roomLinks\":[],\"station\":3},{\"device\":{\"deviceID\":\"33333333-3333-4333-8333-333333333333\",\"displayName\":\"Local Member\",\"os\":{\"distribution\":\"ubuntu\",\"family\":\"linux\",\"version\":\"24.04\"}},\"emergency\":{\"evidence\":\"localDirect\",\"incidentSequence\":null,\"lastKnownState\":\"notLatched\",\"originMemberID\":null,\"stale\":false,\"state\":\"notLatched\",\"updatedAtMs\":\"21000\"},\"isHost\":false,\"memberID\":3,\"presence\":{\"evidence\":\"localDirect\",\"stale\":false,\"state\":\"online\",\"updatedAtMs\":\"20000\"},\"ready\":false,\"robot\":{\"connection\":\"disconnected\",\"evidence\":\"localDirect\",\"linkKind\":\"unknown\",\"stale\":false,\"updatedAtMs\":\"21000\"},\"roomLinks\":[{\"kind\":\"ethernet\",\"peerMemberID\":1,\"stale\":false,\"state\":\"down\",\"updatedAtMs\":\"20000\"}],\"station\":4}],\"protocol\":\"msrm-v2\",\"revision\":\"19\",\"roomCode\":\"009900\",\"roomID\":\"777\",\"schemaVersion\":2,\"source\":\"v2Authority\",\"stale\":true,\"updatedAtMs\":\"20000\"}"
+}
+
+// MARK: 14. P3 适配器单锁原子快照 → P5 投影端到端回归（真实 MatchRoomMultilinkHostAdapter + MemberAdapter）
+
+private final class ProjAdapterLink: MatchRoomMultilinkLinkConnection {
+    var onFrame: ((Data) -> Void)?
+    var onClose: ((String) -> Void)?
+    weak var peer: ProjAdapterLink?
+    var dropOutgoing = false
+    var writes: [Data] = []
+    private(set) var closeCount = 0
+
+    func write(_ data: Data, completion: @escaping (MatchRoomMultilinkWriteOutcome) -> Void) {
+        writes.append(data)
+        if !dropOutgoing {
+            peer?.onFrame?(data)
+        }
+        completion(.completed)
+    }
+
+    func close() { closeCount += 1 }
+
+    func drop() {
+        onClose?("injectedLinkLoss")
+        peer?.onClose?("injectedLinkLoss")
+    }
+}
+
+private final class ProjAdapterRig {
+    let clock = MatchRoomLoopbackClock()
+    let roomID: MatchRoomID
+    let roomCode: MatchRoomCode
+    let host: MatchRoomMultilinkHostAdapter
+    var members: [MatchRoomMultilinkMemberAdapter] = []
+    var linkPairs: [(member: MatchRoomMultilinkMemberAdapter, kind: ProjKind,
+                     client: ProjAdapterLink, server: ProjAdapterLink)] = []
+
+    init(roomID: MatchRoomID = projRoomID,
+         roomCode: MatchRoomCode = MatchRoomCode("000123")!,
+         hostDisplayName: String? = "HostMac") {
+        self.roomID = roomID
+        self.roomCode = roomCode
+        self.clock.time = 0
+        self.host = MatchRoomMultilinkHostAdapter(
+            roomID: roomID,
+            roomCode: roomCode,
+            localMembershipID: projMembership(projHost),
+            timings: projTimings(),
+            queueLimits: projLimits(),
+            dedupWindow: 32,
+            clock: clock,
+            localDisplayName: hostDisplayName
+        )
+    }
+
+    @discardableResult
+    func addMember(seed: UInt32, displayName: String,
+                   kinds: [ProjKind] = [.ethernet, .wifi],
+                   instance: UInt64 = 1) -> MatchRoomMultilinkMemberAdapter {
+        let member = MatchRoomMultilinkMemberAdapter(
+            roomCode: roomCode,
+            displayName: displayName,
+            localMembershipID: projMembership(projMember(seed)),
+            timings: projTimings(),
+            queueLimits: projLimits(),
+            dedupWindow: 32,
+            clock: clock
+        )
+        members.append(member)
+        for kind in kinds {
+            _ = attach(member, kind: kind, instance: instance)
+        }
+        return member
+    }
+
+    @discardableResult
+    func attach(_ member: MatchRoomMultilinkMemberAdapter, kind: ProjKind,
+                instance: UInt64) -> (client: ProjAdapterLink, server: ProjAdapterLink) {
+        let client = ProjAdapterLink()
+        let server = ProjAdapterLink()
+        client.peer = server
+        server.peer = client
+        linkPairs.append((member: member, kind: kind, client: client, server: server))
+        host.attach(server, kind: kind, instanceID: instance, at: clock.time)
+        member.attach(client, kind: kind, instanceID: instance, at: clock.time)
+        return (client, server)
+    }
+
+    func links(for member: MatchRoomMultilinkMemberAdapter,
+               kind: ProjKind? = nil) -> [(client: ProjAdapterLink, server: ProjAdapterLink)] {
+        linkPairs.filter { pair in
+            pair.member === member && (kind == nil || pair.kind == kind)
+        }.map { ($0.client, $0.server) }
+    }
+
+    func heartbeatPass(step: TimeInterval = 0.1, pollHost: Bool = true, pollMembers: Bool = true) {
+        clock.time += step
+        for _ in 0..<2 {
+            if pollHost { host.poll(at: clock.time) }
+            if pollMembers {
+                for member in members { member.poll(at: clock.time) }
+            }
+        }
+    }
+
+    func totalWrites() -> Int {
+        linkPairs.reduce(0) { $0 + $1.client.writes.count + $1.server.writes.count }
+    }
+}
+
+private let projIdleObs = RoomLocalObservation(robotCommState: "idle", localEstopLatched: false, updatedAtMs: nil)
+
+private func p3AdapterProjectionJoinReadyAndDisplayNameTests() {
+    let rig = ProjAdapterRig(hostDisplayName: "HostMac")
+    let member2 = rig.addMember(seed: 2, displayName: "MemberWin11", kinds: [.ethernet, .wifi])
+    let member3 = rig.addMember(seed: 3, displayName: "MemberLinux", kinds: [.ethernet, .bluetooth])
+    rig.heartbeatPass()
+
+    // 1) 单锁原子快照字段核对（房主端 + 成员端）
+    let hostSnap = rig.host.projectionSnapshot()
+    let m2Snap = member2.projectionSnapshot()
+    let m3Snap = member3.projectionSnapshot()
+    check(hostSnap.role == .host && hostSnap.roomID == rig.roomID && hostSnap.roomCode == rig.roomCode
+            && hostSnap.localMemberID == .host && hostSnap.now == rig.clock.time
+            && hostSnap.timings == projTimings() && hostSnap.terminationReason == nil && !hostSnap.terminated
+            && !hostSnap.isStopped && hostSnap.localSnapshot != nil,
+          "P3→P5 快照：房主单锁原子快照完整捕获 role / roomID / roomCode / now / timings / 终结态 / localSnapshot")
+    check(hostSnap.peerSnapshots.keys.sorted() == [projMember(2), projMember(3)]
+            && hostSnap.pathSnapshots(for: projMember(2)).count == 2
+            && hostSnap.pathSnapshots(for: projMember(3)).count == 2,
+          "P3→P5 快照：房主快照捕获全部成员的 peerSnapshot 与多路 pathSnapshots")
+    check(hostSnap.localDisplayName == "HostMac"
+            && hostSnap.memberDisplayNames == [.host: "HostMac", projMember(2): "MemberWin11", projMember(3): "MemberLinux"],
+          "P3→P5 快照：房主快照捕获本机显示名与握手阶段登记的全部远端显示名")
+
+    check(m2Snap.role == .member && m2Snap.roomID == rig.roomID && m2Snap.roomCode == rig.roomCode
+            && m2Snap.localMemberID == projMember(2) && m2Snap.now == rig.clock.time
+            && m2Snap.timings == projTimings() && m2Snap.terminationReason == nil && !m2Snap.terminated
+            && !m2Snap.isStopped && m2Snap.localSnapshot != nil
+            && m2Snap.peerSnapshots.keys.sorted() == [.host]
+            && m2Snap.pathSnapshots(for: .host).count == 2,
+          "P3→P5 快照：成员单锁原子快照捕获 .host 对端快照、路径快照与本机元数据")
+    check(m2Snap.localDisplayName == "MemberWin11" && m2Snap.memberDisplayNames == [projMember(2): "MemberWin11"]
+            && m3Snap.localDisplayName == "MemberLinux" && m3Snap.memberDisplayNames == [projMember(3): "MemberLinux"],
+          "P3→P5 快照：成员快照捕获本机显示名")
+
+    // 2) 显示名传播：调用方不传 localDisplayName / peerDirectory，P3 握手显示名自动流入 P5 视图，且绝不猜 OS 或 deviceID。
+    let wallMs = projWallBase + 100
+    let hostAutoProj = RoomV2StateProjector.project(
+        hostAdapter: rig.host,
+        localObservation: projIdleObs,
+        localDeviceID: projDeviceID(projHost),
+        localOS: projOS(projHost),
+        wallClockMs: wallMs
+    )
+    check(hostAutoProj.hostFresh && !hostAutoProj.view.stale && hostAutoProj.view.roomCode == "000123",
+          "P3→P5 投影：房主适配器直投 P5 视图新鲜且保留带前导零的房间码")
+    check(projMember(hostAutoProj.view, 1)?.device.displayName == "HostMac"
+            && projMember(hostAutoProj.view, 2)?.device.displayName == "MemberWin11"
+            && projMember(hostAutoProj.view, 3)?.device.displayName == "MemberLinux",
+          "P3→P5 投影：房主端自动传播本机与全部握手成员的 displayName")
+    check(projMember(hostAutoProj.view, 2)?.device.deviceID == nil
+            && projMember(hostAutoProj.view, 2)?.device.os == .unknown
+            && projMember(hostAutoProj.view, 3)?.device.os == .unknown,
+          "P3→P5 投影：未提供远端 deviceID / os 时保持 nil / unknown，绝不按 MemberWin11 / MemberLinux 猜测系统")
+    check(!projHas(hostAutoProj.diagnostics) { if case .localIdentityUnavailable = $0 { return true }; return false }
+            && !projHas(hostAutoProj.diagnostics) { if case .peerIdentityUnavailable = $0 { return true }; return false },
+          "P3→P5 投影：握手显示名已就位时不误报 identityUnavailable")
+
+    // 调用方显式 peerDirectory 可补齐 deviceID / os（空 displayName 时仍沿用 P3 握手名，非空则以调用方为准）。
+    let enriched = RoomV2StateProjector.project(
+        hostAdapter: rig.host,
+        localObservation: projIdleObs,
+        wallClockMs: wallMs,
+        peerDirectory: [
+            projMember(2): RoomV2PeerIdentity(displayName: "", deviceID: projDeviceID(projMember(2)), os: projOS(projMember(2))),
+            projMember(3): RoomV2PeerIdentity(displayName: "Custom Linux", deviceID: projDeviceID(projMember(3)), os: projOS(projMember(3))),
+        ]
+    )
+    check(projMember(enriched.view, 2)?.device.displayName == "MemberWin11"
+            && projMember(enriched.view, 2)?.device.deviceID == projDeviceID(projMember(2))
+            && projMember(enriched.view, 2)?.device.os == projOS(projMember(2))
+            && projMember(enriched.view, 3)?.device.displayName == "Custom Linux",
+          "P3→P5 投影：peerDirectory 可补充 deviceID / os，并在空名时保留 P3 握手名、非空时优先调用方")
+
+    // 成员端自动传播本机 displayName；未提供远端目录时房主与第三方成员诚实回退为 #<id>。
+    let m2AutoProj = RoomV2StateProjector.project(
+        memberAdapter: member2,
+        localObservation: projIdleObs,
+        localDeviceID: projDeviceID(projMember(2)),
+        localOS: projOS(projMember(2)),
+        wallClockMs: wallMs
+    )
+    check(m2AutoProj.hostFresh && !m2AutoProj.view.stale
+            && projMember(m2AutoProj.view, 2)?.device.displayName == "MemberWin11"
+            && projMember(m2AutoProj.view, 1)?.device.displayName == "#1"
+            && projMember(m2AutoProj.view, 3)?.device.displayName == "#3",
+          "P3→P5 投影：成员端自动传播本机显示名，无远端目录时其他成员诚实回退为 #<id>")
+    check(projHas(m2AutoProj.diagnostics) { if case .peerIdentityUnavailable(.host) = $0 { return true }; return false },
+          "P3→P5 投影：成员端缺少房主目录项时记 peerIdentityUnavailable(.host)")
+
+    // 房主未传 localDisplayName 时回退 #1 并记 localIdentityUnavailable。
+    let unnamedRig = ProjAdapterRig(hostDisplayName: nil)
+    let unnamedProj = RoomV2StateProjector.project(hostAdapter: unnamedRig.host, localObservation: projIdleObs, wallClockMs: wallMs)
+    check(projMember(unnamedProj.view, 1)?.device.displayName == "#1"
+            && projHas(unnamedProj.diagnostics) { if case .localIdentityUnavailable = $0 { return true }; return false },
+          "P3→P5 投影：未提供房主 localDisplayName 时回退 #1 并记诊断")
+
+    // 失败 / 被拒绝的握手不得污染房主 memberDisplayNames。
+    let intruder = MatchRoomMultilinkMemberAdapter(
+        roomCode: MatchRoomCode("999999")!,
+        displayName: "Intruder",
+        localMembershipID: projMembership(projMember(6)),
+        timings: projTimings(),
+        queueLimits: projLimits(),
+        dedupWindow: 32,
+        clock: rig.clock
+    )
+    let badClient = ProjAdapterLink()
+    let badServer = ProjAdapterLink()
+    badClient.peer = badServer
+    badServer.peer = badClient
+    rig.host.attach(badServer, kind: .ethernet, instanceID: 1, at: rig.clock.time)
+    intruder.attach(badClient, kind: .ethernet, instanceID: 1, at: rig.clock.time)
+    check(!rig.host.projectionSnapshot().memberDisplayNames.values.contains("Intruder"),
+          "P3→P5 投影：被拒绝的错误房间码握手不会污染 memberDisplayNames")
+
+    // 3) 站位分配 + 多成员 Ready 端到端通过真实 P3 适配器同步并投影
+    guard let s1 = rig.host.confirmedState?.assigning(projMember(2), to: .red2),
+          let s2 = s1.assigning(projMember(3), to: .blue2) else {
+        check(false, "P3→P5 夹具：房主为成员 2、3 分配站位")
+        return
+    }
+    check(rig.host.update(s2, kind: .station, at: rig.clock.time), "P3→P5 夹具：房主广播站位")
+    check(member2.send(.ready, body: .readyRequest(true), at: rig.clock.time), "P3→P5 夹具：成员 2 发送 Ready")
+    check(member3.send(.ready, body: .readyRequest(true), at: rig.clock.time), "P3→P5 夹具：成员 3 发送 Ready")
+    rig.heartbeatPass()
+
+    let hostReadyView = RoomV2StateProjector.project(hostAdapter: rig.host, localObservation: projIdleObs, wallClockMs: projWallBase + 200).view
+    let m2ReadyView = RoomV2StateProjector.project(memberAdapter: member2, localObservation: projIdleObs, wallClockMs: projWallBase + 200).view
+    let m3ReadyView = RoomV2StateProjector.project(memberAdapter: member3, localObservation: projIdleObs, wallClockMs: projWallBase + 200).view
+    check(projReadyMap(hostReadyView) == "1:false 2:true 3:true"
+            && projReadyMap(m2ReadyView) == "1:false 2:true 3:true"
+            && projReadyMap(m3ReadyView) == "1:false 2:true 3:true",
+          "P3→P5 投影：多成员经真实 P3 适配器 Ready 后，房主与各成员投影的 Ready 与权威一致")
+    check(projMember(hostReadyView, 2)?.station == 1 && projMember(hostReadyView, 3)?.station == 4
+            && projMember(m2ReadyView, 2)?.station == 1 && projMember(m3ReadyView, 3)?.station == 4,
+          "P3→P5 投影：站位分配在房主与成员适配器投影中一致")
+
+    // 4) removePeer 后，memberDisplayNames / peerSnapshots / pathSnapshots 同步清理
+    rig.host.removePeer(projMember(3))
+    let afterRemoveSnap = rig.host.projectionSnapshot()
+    check(afterRemoveSnap.peerSnapshots[projMember(3)] == nil
+            && afterRemoveSnap.pathSnapshots[projMember(3)] == nil
+            && afterRemoveSnap.memberDisplayNames[projMember(3)] == nil
+            && afterRemoveSnap.confirmedState?.assignments.map(\.memberID) == [.host, projMember(2)],
+          "P3→P5 快照：removePeer 后成员快照、路径与显示名目录同步移除")
+}
+
+private func p3AdapterProjectionHostLossReadyTests() {
+    let rig = ProjAdapterRig(hostDisplayName: "HostMac")
+    let member2 = rig.addMember(seed: 2, displayName: "Member2", kinds: [.ethernet, .wifi])
+    let member3 = rig.addMember(seed: 3, displayName: "Member3", kinds: [.ethernet, .wifi])
+    rig.heartbeatPass()
+
+    guard let s1 = rig.host.confirmedState?.assigning(projMember(2), to: .red2),
+          let s2 = s1.assigning(projMember(3), to: .blue2) else {
+        check(false, "P3→P5 #611 夹具：站位分配")
+        return
+    }
+    check(rig.host.update(s2, kind: .station, at: rig.clock.time), "P3→P5 #611 夹具：广播站位")
+    check(member2.send(.ready, body: .readyRequest(true), at: rig.clock.time), "P3→P5 #611 夹具：成员 2 Ready")
+    check(member3.send(.ready, body: .readyRequest(true), at: rig.clock.time), "P3→P5 #611 夹具：成员 3 Ready")
+    rig.heartbeatPass()
+
+    let freshM3 = RoomV2StateProjector.project(memberAdapter: member3, localObservation: projIdleObs, wallClockMs: projWallBase + 200)
+    check(freshM3.hostFresh && !freshM3.view.stale && projReadyMap(freshM3.view) == "1:false 2:true 3:true",
+          "P3→P5 #611：房主正常时真实成员适配器投影输出成员 2 与本机均为 Ready")
+
+    // 房主停止发送心跳，推进单调时钟越过 peerTimeout，且暂不调用 member3.poll：
+    for pair in rig.linkPairs { pair.server.dropOutgoing = true }
+    rig.clock.time += 0.9
+    let beforePoll = RoomV2StateProjector.project(memberAdapter: member3, localObservation: projIdleObs, wallClockMs: projWallBase + 1100)
+    check(!beforePoll.hostFresh && beforePoll.view.stale
+            && projReadyMap(beforePoll.view) == "1:false 2:false 3:false"
+            && projReadyFlags(beforePoll.view) == [false, false, false],
+          "P3→P5 #611 未 poll：房主心跳过期后成员适配器投影立即清除全部 Ready（含本机与第三方成员）")
+    check(projHas(beforePoll.diagnostics) {
+        if case .hostUnreachable(.heartbeatExpired) = $0 { return true }; return false
+    }, "P3→P5 #611 未 poll：诊断记录 hostUnreachable(.heartbeatExpired)")
+    check(projMember(beforePoll.view, 1)?.presence.state == "unknown"
+            && projMember(beforePoll.view, 1)?.presence.evidence == "staleReport"
+            && projMember(beforePoll.view, 3)?.presence.state == "online"
+            && projMember(beforePoll.view, 3)?.presence.evidence == "localDirect",
+          "P3→P5 #611 未 poll：房主退化为 unknown / staleReport，本机仍为 online / localDirect")
+    // 严格只读：poll 前适配器内部状态未被投影改动
+    let snapBeforePoll = member3.projectionSnapshot()
+    check(snapBeforePoll.peerSnapshots[.host]?.presence == .online
+            && snapBeforePoll.localSnapshot?.isReady == true
+            && snapBeforePoll.confirmedState?.readyMembers == [projMember(2), projMember(3)],
+          "P3→P5 #611 只读：投影未修改真实成员适配器的 peer presence、localReady 或权威状态")
+
+    // 调用 member3.poll 后：汇聚器确认房主离线并清本机 Ready，投影结果与 poll 前一致
+    member3.poll(at: rig.clock.time)
+    let snapAfterPoll = member3.projectionSnapshot()
+    check(snapAfterPoll.peerSnapshots[.host]?.presence == .offline && snapAfterPoll.localSnapshot?.isReady == false,
+          "P3→P5 #611 夹具：member3.poll 后汇聚器确认房主离线并清本机 Ready")
+    let afterPoll = RoomV2StateProjector.project(memberAdapter: member3, localObservation: projIdleObs, wallClockMs: projWallBase + 1100)
+    check(!afterPoll.hostFresh && afterPoll.view.stale
+            && projReadyMap(afterPoll.view) == "1:false 2:false 3:false"
+            && projComparable(afterPoll.view) == projComparable(beforePoll.view),
+          "P3→P5 #611 poll 后：成员适配器投影与 poll 前视图完全一致")
+}
+
+private func p3AdapterProjectionLinksLossRecoveryTests() {
+    let rig = ProjAdapterRig(hostDisplayName: "HostMac")
+    let member2 = rig.addMember(seed: 2, displayName: "Member2", kinds: [.ethernet, .wifi])
+    rig.heartbeatPass()
+
+    guard let assigned = rig.host.confirmedState?.assigning(projMember(2), to: .red2) else {
+        check(false, "P3→P5 链路夹具：分配站位")
+        return
+    }
+    check(rig.host.update(assigned, kind: .station, at: rig.clock.time), "P3→P5 链路夹具：广播站位")
+    check(member2.send(.ready, body: .readyRequest(true), at: rig.clock.time), "P3→P5 链路夹具：成员 2 Ready")
+    rig.heartbeatPass()
+
+    // 1) 单路 Wi-Fi 断开：以太网仍健康，双方投影保持在线、Ready、以太网 available + Wi-Fi down
+    rig.links(for: member2, kind: .wifi).first?.client.drop()
+    rig.heartbeatPass()
+    let hostOneDown = RoomV2StateProjector.project(hostAdapter: rig.host, localObservation: projIdleObs, wallClockMs: projWallBase + 300)
+    let m2OneDown = RoomV2StateProjector.project(memberAdapter: member2, localObservation: projIdleObs, wallClockMs: projWallBase + 300)
+    check(projMember(hostOneDown.view, 2)?.presence.state == "online"
+            && projMember(hostOneDown.view, 2)?.ready == true
+            && projLinks(projMember(hostOneDown.view, 2)!, "ethernet").first?.state == "available"
+            && projLinks(projMember(hostOneDown.view, 2)!, "wifi").first?.state == "down",
+          "P3→P5 链路：单路 Wi-Fi 断开后房主端投影保持在线与 Ready，Wi-Fi 呈现 down")
+    check(m2OneDown.hostFresh && !m2OneDown.view.stale
+            && projMember(m2OneDown.view, 2)?.ready == true
+            && projLinks(projMember(m2OneDown.view, 1)!, "ethernet").first?.state == "available"
+            && projLinks(projMember(m2OneDown.view, 1)!, "wifi").first?.state == "down",
+          "P3→P5 链路：单路 Wi-Fi 断开后成员端投影保持房主新鲜、以太网可用、Wi-Fi down")
+
+    // 2) 最后一路以太网也断开：双方全部链路 down，房主端判离线并撤 Ready，成员端 hostFresh = false / stale = true / Ready 全清
+    rig.links(for: member2, kind: .ethernet).first?.client.drop()
+    let hostAllDown = RoomV2StateProjector.project(hostAdapter: rig.host, localObservation: projIdleObs, wallClockMs: projWallBase + 400)
+    let m2AllDown = RoomV2StateProjector.project(memberAdapter: member2, localObservation: projIdleObs, wallClockMs: projWallBase + 400)
+    check(projMember(hostAllDown.view, 2)?.presence.state == "offline"
+            && projMember(hostAllDown.view, 2)?.ready == false
+            && projMember(hostAllDown.view, 2)!.roomLinks.allSatisfy { $0.state == "down" },
+          "P3→P5 链路：全链路断开后房主端投影判成员 2 离线、撤 Ready 且路径全 down")
+    check(!m2AllDown.hostFresh && m2AllDown.view.stale
+            && projMember(m2AllDown.view, 2)?.ready == false
+            && projMember(m2AllDown.view, 1)!.roomLinks.allSatisfy { $0.state == "down" && $0.stale },
+          "P3→P5 链路：全链路断开后成员端投影 hostFresh = false、stale = true、Ready 清零、路径 down + stale")
+
+    // 3) 经真实 P3 适配器以新 instanceID 重连并恢复心跳：路径折叠为新一代 available、站位保留、Ready 须显式重新确认
+    rig.heartbeatPass()
+    _ = rig.attach(member2, kind: .ethernet, instance: 2)
+    rig.heartbeatPass()
+    let hostRejoined = RoomV2StateProjector.project(hostAdapter: rig.host, localObservation: projIdleObs, wallClockMs: projWallBase + 600)
+    let m2Rejoined = RoomV2StateProjector.project(memberAdapter: member2, localObservation: projIdleObs, wallClockMs: projWallBase + 600)
+    check(projMember(hostRejoined.view, 2)?.presence.state == "online"
+            && projMember(hostRejoined.view, 2)?.station == 1
+            && projMember(hostRejoined.view, 2)?.ready == false
+            && projLinks(projMember(hostRejoined.view, 2)!, "ethernet").count == 1
+            && projLinks(projMember(hostRejoined.view, 2)!, "ethernet").first?.state == "available",
+          "P3→P5 链路恢复：重连后房主端恢复在线、以太网折叠为单条新一代 available、保留站位且不自动恢复 Ready")
+    check(m2Rejoined.hostFresh && !m2Rejoined.view.stale
+            && projMember(m2Rejoined.view, 2)?.station == 1
+            && projMember(m2Rejoined.view, 2)?.ready == false
+            && projLinks(projMember(m2Rejoined.view, 1)!, "ethernet").count == 1
+            && projLinks(projMember(m2Rejoined.view, 1)!, "ethernet").first?.state == "available",
+          "P3→P5 链路恢复：重连后成员端恢复房主新鲜、以太网折叠为新一代 available、Ready 仍为 false")
+
+    check(member2.acknowledgeLocalReady(), "P3→P5 链路恢复：成员显式重新确认 Ready 资格")
+    check(member2.send(.ready, body: .readyRequest(true), at: rig.clock.time), "P3→P5 链路恢复：成员重新发 Ready")
+    rig.heartbeatPass()
+    let m2ReadyAgain = RoomV2StateProjector.project(memberAdapter: member2, localObservation: projIdleObs, wallClockMs: projWallBase + 700)
+    check(projMember(m2ReadyAgain.view, 2)?.ready == true,
+          "P3→P5 链路恢复：显式重新确认并经权威采纳后 Ready 正常恢复")
+}
+
+private func p3AdapterProjectionTerminatedAndStoppedTests() {
+    // A. 协议冲突终结房间：注入同键异载荷帧，核对房主与健康成员的终结快照与投影
+    let rig = ProjAdapterRig(hostDisplayName: "HostMac")
+    let member2 = rig.addMember(seed: 2, displayName: "Member2", kinds: [.ethernet, .wifi])
+    let member3 = rig.addMember(seed: 3, displayName: "Member3", kinds: [.ethernet])
+    rig.heartbeatPass()
+
+    guard let assigned = rig.host.confirmedState?.assigning(projMember(2), to: .red2)?.assigning(projMember(3), to: .blue2) else {
+        check(false, "P3→P5 终结夹具：站位分配")
+        return
+    }
+    _ = rig.host.update(assigned, kind: .station, at: rig.clock.time)
+    _ = member2.send(.ready, body: .readyRequest(true), at: rig.clock.time)
+    _ = member3.send(.ready, body: .readyRequest(true), at: rig.clock.time)
+    rig.heartbeatPass()
+
+    check(member2.send(.log, body: .data(Data("first-log".utf8)), at: rig.clock.time),
+          "P3→P5 终结夹具：成员 2 发送首份日志")
+    guard let ethPair = rig.links(for: member2, kind: .ethernet).first,
+          let wifiPair = rig.links(for: member2, kind: .wifi).first,
+          let rawLog = ethPair.client.writes.last,
+          case .success(.ordinary(var forged)) = MatchRoomMultilinkCodec.decode(rawLog),
+          forged.kind == .log else {
+        check(false, "P3→P5 终结夹具：捕获成员 2 的日志帧以构造同键异载荷冲突")
+        return
+    }
+    forged.body = .data(Data("conflicting-log".utf8))
+    wifiPair.server.onFrame?(projEncode(.ordinary(forged)))
+
+    let hostTermSnap = rig.host.projectionSnapshot()
+    let m3TermSnap = member3.projectionSnapshot()
+    check(hostTermSnap.terminated && hostTermSnap.terminationReason == .messageConflict,
+          "P3→P5 终结快照：房主原子快照准确记录 terminationReason == .messageConflict")
+    check(m3TermSnap.terminated && m3TermSnap.terminationReason == .inconsistentState,
+          "P3→P5 终结快照：健康成员 3 收到终态拒绝后原子快照准确记录 terminationReason == .inconsistentState")
+
+    let hostTermProj = RoomV2StateProjector.project(hostAdapter: rig.host, localObservation: projIdleObs, wallClockMs: projWallBase + 500)
+    check(projHas(hostTermProj.diagnostics) { if case .roomTerminated(.messageConflict) = $0 { return true }; return false }
+            && projHas(hostTermProj.diagnostics) { if case .presenceProtocolConflict(let id) = $0 { return id == projMember(2) }; return false }
+            && hostTermProj.view.members.allSatisfy { !$0.ready }
+            && projMember(hostTermProj.view, 2)?.presence.state == "unknown"
+            && projMember(hostTermProj.view, 2)!.roomLinks.allSatisfy { $0.state == "protocolConflict" },
+          "P3→P5 终结投影：房主侧保留 roomTerminated / presenceProtocolConflict / 路径 protocolConflict 且全员无 Ready")
+
+    let m3TermProj = RoomV2StateProjector.project(memberAdapter: member3, localObservation: projIdleObs, wallClockMs: projWallBase + 500)
+    check(!m3TermProj.hostFresh && m3TermProj.view.stale
+            && projHas(m3TermProj.diagnostics) { if case .roomTerminated(.inconsistentState) = $0 { return true }; return false }
+            && m3TermProj.view.members.allSatisfy { !$0.ready }
+            && m3TermProj.view.members.allSatisfy { $0.memberID == 3 || $0.presence.state == "unknown" },
+          "P3→P5 终结投影：成员 3 侧 hostFresh = false、stale = true、保留 roomTerminated(.inconsistentState) 且远端全 unknown")
+
+    // B. stop() 终态门闩：停止后 projectionSnapshot() 仍可安全只读调用且标记 isStopped = true
+    let stopRig = ProjAdapterRig(hostDisplayName: "StopHost")
+    let stopMember = stopRig.addMember(seed: 2, displayName: "StopMember", kinds: [.ethernet])
+    stopRig.heartbeatPass()
+    stopMember.stop()
+    stopRig.host.stop()
+    let stoppedHostSnap = stopRig.host.projectionSnapshot()
+    let stoppedMemberSnap = stopMember.projectionSnapshot()
+    check(stoppedHostSnap.isStopped && !stoppedHostSnap.terminated
+            && stoppedMemberSnap.isStopped && !stoppedMemberSnap.terminated,
+          "P3→P5 停止快照：stop() 后 isStopped = true 且与协议冲突 terminated 区分")
+    let stoppedMemberProj = RoomV2StateProjector.project(memberAdapter: stopMember, localObservation: projIdleObs, wallClockMs: projWallBase + 600)
+    check(!stoppedMemberProj.hostFresh && stoppedMemberProj.view.stale
+            && stoppedMemberProj.view.members.allSatisfy { !$0.ready },
+          "P3→P5 停止投影：stop() 后成员视图退化为 stale、无 Ready，不崩溃")
+}
+
+private func p3AdapterProjectionWallClockAndBoundaryTests() {
+    // 1) 未收到 JoinAccept 的成员适配器：返回 idle + noAuthoritativeState，保留 localDisplayName 与 roomCode
+    let clock = MatchRoomLoopbackClock()
+    clock.time = 12.5
+    let pending = MatchRoomMultilinkMemberAdapter(
+        roomCode: MatchRoomCode("004218")!,
+        displayName: "PendingDS",
+        localMembershipID: projMembership(projMember(2)),
+        timings: projTimings(),
+        queueLimits: projLimits(),
+        dedupWindow: 16,
+        clock: clock
+    )
+    let pendingSnap = pending.projectionSnapshot()
+    check(pendingSnap.role == .member && pendingSnap.roomID == nil && pendingSnap.localMemberID == nil
+            && pendingSnap.roomCode.rawValue == "004218" && pendingSnap.now == 12.5
+            && pendingSnap.confirmedState == nil && pendingSnap.localSnapshot == nil
+            && pendingSnap.peerSnapshots.isEmpty && pendingSnap.pathSnapshots.isEmpty
+            && pendingSnap.terminationReason == nil && !pendingSnap.terminated && !pendingSnap.isStopped
+            && pendingSnap.localDisplayName == "PendingDS" && pendingSnap.memberDisplayNames.isEmpty,
+          "P3→P5 边界：未完成初次入房的成员快照字段诚实为 nil / 空")
+    let pendingProj = RoomV2StateProjector.project(memberAdapter: pending, localObservation: projIdleObs, wallClockMs: projWallBase)
+    check(pendingProj.view == .idle && pendingProj.input == nil && !pendingProj.hostFresh
+            && pendingProj.diagnostics == [.noAuthoritativeState],
+          "P3→P5 边界：未完成初次入房的成员投影退回 idle 并记 noAuthoritativeState")
+
+    // 2) #583 单调时钟与墙钟严格分离：单调时间绝不泄漏进 updatedAtMs；传入墙钟锚点时按差值换算
+    let rig = ProjAdapterRig(hostDisplayName: "ClockHost")
+    rig.clock.time = 4321.5
+    let member2 = rig.addMember(seed: 2, displayName: "ClockMember", kinds: [.ethernet])
+    rig.heartbeatPass(step: 0.1) // clock.time == 4321.6, lastFreshPeerAt == 4321.6
+    rig.clock.time += 0.2        // clock.time == 4321.8, delta == 0.2s == 200ms
+
+    let noWallHost = RoomV2StateProjector.project(hostAdapter: rig.host, localObservation: projIdleObs, wallClockMs: nil)
+    let noWallMember = RoomV2StateProjector.project(memberAdapter: member2, localObservation: projIdleObs, wallClockMs: nil)
+    check(noWallHost.view.updatedAtMs == nil && noWallHost.view.members.allSatisfy { $0.presence.updatedAtMs == nil }
+            && projHas(noWallHost.diagnostics) { if case .wallClockUnavailable = $0 { return true }; return false },
+          "P3→P5 #583：房主端未传墙钟时所有 updatedAtMs 为 nil，绝不把单调时钟 4321.8s 写进时间戳")
+    check(noWallMember.view.updatedAtMs == nil && noWallMember.view.members.allSatisfy { $0.presence.updatedAtMs == nil }
+            && projHas(noWallMember.diagnostics) { if case .wallClockUnavailable = $0 { return true }; return false },
+          "P3→P5 #583：成员端未传墙钟时所有 updatedAtMs 为 nil，绝不把单调时钟写进时间戳")
+
+    let anchorMs: UInt64 = projWallBase + 5_000
+    let peerReport = RoomV2PeerReportInput(
+        robot: RoomV2RobotInput(connection: .connected, linkKind: .wifi),
+        emergency: RoomV2EmergencyInput(state: .latched, originMemberID: 2, incidentSequence: 9, lastKnownState: .latched),
+        reportedAt: rig.clock.time - 0.05
+    )
+    let localEmg = RoomV2EmergencyInput(state: .latched, originMemberID: 2, incidentSequence: 9,
+                                        updatedAtMs: anchorMs, lastKnownState: .latched)
+    let latchedObs = RoomLocalObservation(robotCommState: "connected", localEstopLatched: true, updatedAtMs: anchorMs)
+    let withWallHost = RoomV2StateProjector.project(
+        hostAdapter: rig.host,
+        localObservation: latchedObs,
+        localDeviceID: projDeviceID(projHost),
+        localOS: projOS(projHost),
+        wallClockMs: anchorMs,
+        localEmergency: localEmg,
+        localRobotLinkKind: .ethernet,
+        peerReports: [projMember(2): peerReport],
+        reportLifetime: 0.5
+    )
+    check(withWallHost.view.updatedAtMs == String(anchorMs)
+            && projMember(withWallHost.view, 2)?.presence.updatedAtMs == String(anchorMs - 200),
+          "P3→P5 #583：提供墙钟锚点时按单调差值换算对端 presence.updatedAtMs（期望 \(anchorMs - 200)，实际 \(projMember(withWallHost.view, 2)?.presence.updatedAtMs ?? "nil")）")
+    check(projMember(withWallHost.view, 1)?.robot.connection == "connected"
+            && projMember(withWallHost.view, 1)?.robot.linkKind == "ethernet"
+            && projMember(withWallHost.view, 1)?.emergency.state == "latched"
+            && projMember(withWallHost.view, 1)?.emergency.originMemberID == 2
+            && projMember(withWallHost.view, 1)?.emergency.incidentSequence == "9"
+            && projMember(withWallHost.view, 1)?.emergency.updatedAtMs == String(anchorMs)
+            && projMember(withWallHost.view, 2)?.robot.connection == "connected"
+            && projMember(withWallHost.view, 2)?.robot.linkKind == "wifi"
+            && projMember(withWallHost.view, 2)?.emergency.state == "latched",
+          "P3→P5 投影：localObservation / localEmergency / localRobotLinkKind / peerReports / reportLifetime 全字段穿透一致")
+
+    // snapshot / context 入口与 adapter 快捷入口逐字段一致
+    let viaContext = RoomV2StateProjector.project(
+        hostAdapter: rig.host,
+        context: RoomV2ProjectionContext(
+            localObservation: latchedObs,
+            localDeviceID: projDeviceID(projHost),
+            localOS: projOS(projHost),
+            wallClockMs: anchorMs,
+            localEmergency: localEmg,
+            localRobotLinkKind: .ethernet,
+            peerReports: [projMember(2): peerReport],
+            reportLifetime: 0.5
+        )
+    )
+    let viaSnapshot = RoomV2StateProjector.project(
+        rig.host.projectionSnapshot(),
+        context: RoomV2ProjectionContext(
+            localObservation: latchedObs,
+            localDeviceID: projDeviceID(projHost),
+            localOS: projOS(projHost),
+            wallClockMs: anchorMs,
+            localEmergency: localEmg,
+            localRobotLinkKind: .ethernet,
+            peerReports: [projMember(2): peerReport],
+            reportLifetime: 0.5
+        )
+    )
+    check(viaContext.view == withWallHost.view && viaContext.input == withWallHost.input
+            && viaSnapshot.view == withWallHost.view && viaSnapshot.diagnostics == withWallHost.diagnostics,
+          "P3→P5 投影：project(hostAdapter:...) / project(hostAdapter:context:) / project(snapshot, context:) 输出逐字段一致")
+
+    // 3) 非法时钟读数（NaN）：房主与成员适配器投影都退回 idle + invalidClock
+    rig.clock.time = .nan
+    let nanHost = RoomV2StateProjector.project(hostAdapter: rig.host, localObservation: projIdleObs, wallClockMs: anchorMs)
+    let nanMember = RoomV2StateProjector.project(memberAdapter: member2, localObservation: projIdleObs, wallClockMs: anchorMs)
+    check(nanHost.view == .idle && nanHost.diagnostics == [.invalidClock]
+            && nanMember.view == .idle && nanMember.diagnostics == [.invalidClock],
+          "P3→P5 边界：适配器时钟为 NaN 时房主与成员投影均退回 idle 并记 invalidClock")
+}
+
+private func p3AdapterProjectionReadOnlyAndReentrancyTests() {
+    let rig = ProjAdapterRig(hostDisplayName: "ReadOnlyHost")
+    let member2 = rig.addMember(seed: 2, displayName: "ReadOnlyMember", kinds: [.ethernet, .wifi])
+    rig.heartbeatPass()
+    if let assigned = rig.host.confirmedState?.assigning(projMember(2), to: .red2) {
+        _ = rig.host.update(assigned, kind: .station, at: rig.clock.time)
+        _ = member2.send(.ready, body: .readyRequest(true), at: rig.clock.time)
+        rig.heartbeatPass()
+    }
+
+    // 推进到心跳过期之后（未 poll）：重复投影最容易暴露误调 poll 或误改状态
+    rig.clock.time += 0.9
+    var hostEffectsFired = 0
+    var memberEffectsFired = 0
+    rig.host.onEffects = { hostEffectsFired += $0.count }
+    member2.onEffects = { memberEffectsFired += $0.count }
+
+    let hostSnapBefore = rig.host.projectionSnapshot()
+    let memberSnapBefore = member2.projectionSnapshot()
+    let writesBefore = rig.totalWrites()
+    let hostConnBefore = rig.host.activeConnectionCount
+    let memberConnBefore = member2.activeConnectionCount
+
+    var firstHostProj: RoomV2Projection?
+    var firstMemberProj: RoomV2Projection?
+    for _ in 0..<10 {
+        let hp = RoomV2StateProjector.project(hostAdapter: rig.host, localObservation: projIdleObs, wallClockMs: projWallBase + 1000)
+        let mp = RoomV2StateProjector.project(memberAdapter: member2, localObservation: projIdleObs, wallClockMs: projWallBase + 1000)
+        if let firstHostProj {
+            check(hp.view == firstHostProj.view && hp.input == firstHostProj.input
+                    && hp.hostFresh == firstHostProj.hostFresh && hp.diagnostics == firstHostProj.diagnostics,
+                  "P3→P5 只读稳定性：房主适配器连续 10 次投影结果逐字段一致")
+        } else {
+            firstHostProj = hp
+        }
+        if let firstMemberProj {
+            check(mp.view == firstMemberProj.view && mp.input == firstMemberProj.input
+                    && mp.hostFresh == firstMemberProj.hostFresh && mp.diagnostics == firstMemberProj.diagnostics,
+                  "P3→P5 只读稳定性：成员适配器连续 10 次投影结果逐字段一致")
+        } else {
+            firstMemberProj = mp
+        }
+        check(rig.host.projectionSnapshot() == hostSnapBefore && member2.projectionSnapshot() == memberSnapBefore,
+              "P3→P5 只读不变性：反复投影前后房主与成员的原子快照逐字段不变")
+    }
+    check(rig.totalWrites() == writesBefore && hostEffectsFired == 0 && memberEffectsFired == 0
+            && rig.host.activeConnectionCount == hostConnBefore && member2.activeConnectionCount == memberConnBefore,
+          "P3→P5 只读不变性：反复投影零网络写入、零 onEffects 触发、活跃连接数不变")
+
+    // 重入安全：在 onEffects 回调内同步调用 projectionSnapshot() 与 project(...) 绝不死锁
+    let reentrantRig = ProjAdapterRig(hostDisplayName: "ReentrantHost")
+    let reentrantMember = reentrantRig.addMember(seed: 2, displayName: "ReentrantMember", kinds: [.ethernet])
+    reentrantRig.heartbeatPass()
+    var hostCallbackViews = 0
+    var memberCallbackViews = 0
+    reentrantRig.host.onEffects = { _ in
+        let proj = RoomV2StateProjector.project(hostAdapter: reentrantRig.host, localObservation: projIdleObs, wallClockMs: projWallBase)
+        if proj.view.protocolVersion == "msrm-v2" { hostCallbackViews += 1 }
+    }
+    reentrantMember.onEffects = { _ in
+        let proj = RoomV2StateProjector.project(memberAdapter: reentrantMember, localObservation: projIdleObs, wallClockMs: projWallBase)
+        if proj.view.protocolVersion == "msrm-v2" { memberCallbackViews += 1 }
+    }
+    if let next = reentrantRig.host.confirmedState?.assigning(projMember(2), to: .blue1) {
+        _ = reentrantRig.host.update(next, kind: .station, at: reentrantRig.clock.time)
+    }
+    check(hostCallbackViews > 0 && memberCallbackViews > 0,
+          "P3→P5 锁安全：在 onEffects 回调内读取 projectionSnapshot() 与投影无死锁且视图有效（host=\(hostCallbackViews), member=\(memberCallbackViews)）")
 }
