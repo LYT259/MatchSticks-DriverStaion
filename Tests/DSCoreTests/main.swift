@@ -986,6 +986,14 @@ runAllRoomStatusContractTests()
 inIsolatedLane {
     runTest("roomP7EvidenceExporterUnit", roomP7EvidenceExporterUnitTests)
     runTest("roomP7EvidenceExporterCrossCheck", roomP7EvidenceExporterCrossCheckTests)
+    // MSRM v2 显式门控运行时会话（P3 多路 + P4 安全适配 + P5 只读投影 + P7 可选证据导出；127.0.0.1:0 回环）
+    runTest("roomV2RuntimeSessionGateAndSafetyBoundary", roomV2RuntimeSessionGateAndSafetyBoundaryTests)
+    runTest("roomV2RuntimeSessionLoopbackJoinStationReadyP5", roomV2RuntimeSessionLoopbackJoinStationReadyP5Tests)
+    runTest("roomV2RuntimeSessionMultipathSingleLinkDrop", roomV2RuntimeSessionMultipathSingleLinkDropTests)
+    runTest("roomV2RuntimeSessionSpaceEstopLocalFirstAndNoRemoteReset", roomV2RuntimeSessionSpaceEstopLocalFirstAndNoRemoteResetTests)
+    runTest("roomV2RuntimeSessionReturnAndHostAbortNoEstop", roomV2RuntimeSessionReturnAndHostAbortNoEstopTests)
+    runTest("roomV2RuntimeSessionHostLossClearsDisplayedReadyAndClocks", roomV2RuntimeSessionHostLossClearsDisplayedReadyAndClocksTests)
+    runTest("roomV2RuntimeSessionLiveP7ExportAndValidate", roomV2RuntimeSessionLiveP7ExportAndValidateTests)
 }
 // 双语（放最后：enTableTests 会临时切 shared 语言并在 defer 恢复 system）
 runTest("languageResolve", languageResolveTests)
