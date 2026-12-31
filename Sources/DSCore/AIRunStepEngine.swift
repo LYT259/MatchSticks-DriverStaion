@@ -379,7 +379,9 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
     private var frames: [AIIPCControlFrame] = []
     /// 最后一帧已经入队
     private var closed = false
+    private var finishing = false
     private var abortRequest: AIDenial?
+    private var abortInFlight = 0
     private var sequence: Int64 = 0
 
     // 以下只在引擎线程上用
@@ -466,10 +468,13 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
         condition.lock()
         let active = !closed
         if abortRequest == nil { abortRequest = denial }
+        if active { abortInFlight += 1 }
         condition.unlock()
         guard active else { return }
-        plane.finishRunStep(session: session, generation: generation ?? 0, code: denial.code, reason: denial.reason)
+        let earlier = plane.finishRunStep(session: session, generation: generation ?? 0, code: denial.code, reason: denial.reason)
         condition.lock()
+        if let earlier { abortRequest = earlier }
+        abortInFlight -= 1
         condition.broadcast()
         condition.unlock()
     }
@@ -506,6 +511,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
         var frame = result.objectValue ?? [:]
         frame["seq"] = .int(sequence)
         frames.append(AIIPCControlFrame(result: .object(frame), final: final, failure: failure))
+        if final { closed = true }
         condition.broadcast()
         condition.unlock()
     }
@@ -650,20 +656,42 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
 
     /// 收尾。只允许一个线程走到这里；返回之前控制面已经失能归零，最后一帧已经入队。
     private func finish(_ failure: AIDenial?, endReason: String? = nil) -> Bool {
-        var effectiveFailure = failure ?? pendingAbort()
         condition.lock()
-        if closed {
+        if finishing || closed {
             condition.unlock()
             return true
         }
-        closed = true
+        // abort() 可能正在同步执行 plane.finishRunStep()；等它把控制面已登记的更早停止原因带回后再统一归因，
+        // 全程不持 condition 锁跨 plane.queue，避免锁序反转（#643）。
+        while abortInFlight > 0 {
+            condition.wait()
+        }
+        if finishing || closed {
+            condition.unlock()
+            return true
+        }
+        finishing = true
+        let abortDenial = abortRequest
         condition.unlock()
+
+        // caller abort() 先于引擎线程清掉 runStepOwner 时，step() 侧捕获到的 run_step_not_active 只是次生现象，
+        // 必须归因到触发本次收尾的 abortDenial（#643）；非中止路径的真实 run_step_not_active 保持原样。
+        var effectiveFailure: AIDenial?
+        if let failure, failure.reason != "run_step_not_active" {
+            effectiveFailure = failure
+        } else {
+            effectiveFailure = abortDenial ?? failure
+        }
+
         let elapsed = enabledNanos == 0 ? 0 : Double(clock.now() - enabledNanos) / 1_000_000_000
         // 先失能归零，再组报告：报告里记的是收尾那一刻的样子
         let cancellation = plane.finishRunStep(session: session, generation: generation ?? 0,
                                                code: effectiveFailure?.code,
                                                reason: effectiveFailure?.reason ?? endReason ?? "duration_elapsed")
-        if effectiveFailure == nil { effectiveFailure = cancellation }
+        if let cancellation,
+           effectiveFailure == nil || effectiveFailure?.reason == "run_step_not_active" || effectiveFailure == abortDenial {
+            effectiveFailure = cancellation
+        }
         // elapsedS 记实际经过的时间：顺延过的试验会比 durationS 长一点，如实报
         let outcome = AIRunStepReport.Outcome(request: request, series: series, applied: applied, stepWritten: stepWritten,
                                               ticks: ticks, elapsed: elapsed, failure: effectiveFailure,
