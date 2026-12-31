@@ -540,6 +540,14 @@
 - [ ] Windows 与 Linux X11 真实桌面上，分别在应用后台和文本输入焦点下按全局 Return / Space；只停本车并联动作废本机局次，按键照常传给其他应用。撤销或使监听失效后，Ready / 使能被拒并显示 `globalStopUnavailable`，恢复后仍须人工操作。
 - [ ] Linux Wayland 单测：全局停机状态为 `notSupported`，Ready 与真实机器人使能按设计被 `globalStopUnavailable` 拒绝；不得把 XWayland 局部按键当全局监听，也不扩大回环探针豁免。
 
+**双机无机器人实测补记（2026-12-31，`beta@9bc5b3d`，仅 macOS ↔ Linux，缺 Windows 第三端）**
+
+- 范围与边界：使用无头 `DSCore`、`libDSCoreFFI` 与 `scripts/room-5b-cross-host.sh` 在 macOS（arm64）与物理 Linux（x86_64）间执行零机器人、零使能实测。缺 Windows 第三端，不含桌面 GUI、X11 / Wayland 全局热键与 5C 真机，本节全部复选框与三平台对照表保持未勾待测。
+- 预检与时钟：`preflight` 在 git SHA 与归档 SHA-256 两模式下均通过，双机 TCP 19795 及 UDP 19795 / 19796 空闲；SSH 往返标定最小 RTT 324–338 ms（±162–169 ms），另以 UDP 往返标定复核真实时钟偏移约 2.9 ms（RTT 2.4–2.5 ms，±1.2 ms）。双端 `interfaces` 均过滤 `utun` / `bridge` / `awdl` / `lo` 等虚拟接口，仅返回物理网卡。
+- `macOS Host` ↔ `Linux Member`（真实 LAN）：UDP 19795 凭码发现 4.1 ms（核心，含前导零房间码）/ 21.5 ms（FFI），TCP 19795 凭发现与手填 `<LAN-IP>` 入房均通过，局中只占 TCP / UDP 19795（零占用 1110 / 1150 / 1740）。重复站位拒收 `stationOccupied`，无机器人 `set_ready` 拒收 `notConnected`，5/2/5 同步局次与房主 `abortMatch`（传播约 41 ms）通过，收尾 0 套接字 0 线程。`collect` 与 `verify --require-pass` 通过：同 SHA、跨平台、1,660 条控制包零使能；UDP 标定五阶段最大差 31.7 ms（上界 32.9 ms），SSH 标定上界 334.8 ms，均低于 350 ms 门限。
+- `Linux Host` ↔ `macOS Member`：直连 LAN 方向因当前 macOS CLI 上下文缺少本地网络授权，RFC1918 出站返回 `EHOSTUNREACH`（errno 65），UDP 19795 发现 0 命中（与 2B-1 权限诊断一致）。改经叠加网手填 `<Overlay-IP>` 完成反向建链、站位唯一性、零机器人 `notConnected` 门禁与 5/2/5 同步局次，`collect` 与 `verify --require-pass` 通过：1,922 条控制包零使能，UDP 标定五阶段最大差 18.5 ms（上界 19.7 ms），SSH 标定上界 321.6 ms，收尾 0 套接字 0 线程。
+- 蓝牙原型实机探测（`crates/mds-ble`，实验性原型，零机器人控制，不触碰 Windows 实机 BLE #552）：`two-host-relay-check.sh --probe-pair` 证实双机实机射频均就绪（macOS CoreBluetooth `PoweredOn`，Linux BlueZ 5.85 + `zbus 5` 零 GPL 链接）；双端离线 `--mock` 基线（明确标注离线模拟）均通过。实机空中联测中，macOS 作为 Central 的两向（`macOS Host` 方向 B 与 `Linux Host` 方向 A，含 512 B ATT MTU、入房 RTT 61.6–91.6 ms、Ready RTT 中位 44.8–59.6 ms、完整开赛及强断链至 `disableAndAbort` 121.5 ms）均打通；Linux BlueZ Central 连接 macOS Peripheral 的两向在 `Device1.Connect` / 缓存 UUID 刷新处卡滞，已建单 #683。
+
 ### 2P-3. 5C：免改 Radio 双链路真机台架
 
 > 安全红线：全程从失能态开始。任何使能前，逐台确认机器人架空脱轮、物理急停在手、输出隔离已复核。破坏性项目先在失能态演练取证与停止动作，再逐台进入使能专项。
