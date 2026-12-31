@@ -23,7 +23,7 @@ if [ -f "${REPO_ROOT}/scripts/build-tuning.sh" ]; then
     source "${REPO_ROOT}/scripts/build-tuning.sh"
 fi
 
-echo "[1/5] Building Swift DSCoreBluetoothProtoFFI..."
+echo "[1/6] Building Swift DSCoreBluetoothProtoFFI..."
 if declare -F matchsticks_swift_build >/dev/null 2>&1; then
     (cd "${REPO_ROOT}" && matchsticks_swift_build --product DSCoreBluetoothProtoFFI)
 else
@@ -47,16 +47,17 @@ run_cargo() {
     fi
 }
 
-echo "[2/5] Running Rust crates/mds-ble tests (default and no-default features)..."
+echo "[2/6] Running Rust crates/mds-ble tests (default and no-default features)..."
 (cd "${CRATE_DIR}" && run_cargo test --locked)
 (cd "${CRATE_DIR}" && run_cargo test --locked --no-default-features)
 
-echo "[3/5] Running cargo check --all-targets (default and no-default features)..."
+echo "[3/6] Running cargo check --all-targets (default and no-default features)..."
 (cd "${CRATE_DIR}" && run_cargo check --locked --all-targets)
 (cd "${CRATE_DIR}" && run_cargo check --locked --all-targets --no-default-features)
 
-echo "[4/5] Running headless mds-ble-proto self-test (Direction A & Direction B) and checking linkage..."
+echo "[4/6] Running headless mds-ble-proto self-test, relay-self-test, and checking linkage..."
 (cd "${CRATE_DIR}" && run_cargo run --locked --bin mds-ble-proto -- self-test)
+(cd "${CRATE_DIR}" && run_cargo run --locked --bin mds-ble-proto -- relay-self-test)
 
 BIN_PATH="${CARGO_TARGET_DIR:-${CRATE_DIR}/target}/debug/mds-ble-proto"
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -80,7 +81,15 @@ if [ -n "${LINKED}" ]; then
     fi
 fi
 
-echo "[5/5] Running cross-target build-script regression (#533)..."
+echo "[5/6] Running offline two-host-relay-check.sh --mock self-test..."
+bash "${SCRIPT_DIR}/two-host-relay-check.sh" --mock --bin "${BIN_PATH}" >/dev/null
+bash "${SCRIPT_DIR}/two-host-relay-check.sh" --plan --remote-ssh "example-peer" >/dev/null
+if env -u MDS_BLE_REMOTE_SSH bash "${SCRIPT_DIR}/two-host-relay-check.sh" --plan >/dev/null 2>&1; then
+    echo "ERROR: two-host-relay-check.sh --plan must fail closed when --remote-ssh is omitted" >&2
+    exit 1
+fi
+
+echo "[6/6] Running cross-target build-script regression (#533)..."
 env -u DSCORE_BT_PROTO_FFI_DIR bash "${SCRIPT_DIR}/test-cross-build.sh"
 
-echo "PASS: Stage P1 crates/mds-ble offline verification succeeded (0 GPL libraries linked)."
+echo "PASS: Stage P1/P3 crates/mds-ble offline verification succeeded (0 GPL libraries linked)."
