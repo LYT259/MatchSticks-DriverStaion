@@ -12,10 +12,33 @@ import DSCore
 
 @MainActor
 func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    runV1ReadyTests(check)
     runPreviewModeTests(check)
     runV2ContractAdapterTests(check)
     runLiveLoopbackTransportTests(check)
     runGeometryAndResponsiveLayoutTests(check)
+}
+
+@MainActor
+private func runV1ReadyTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let snapshot = MatchRoomSnapshot(
+        roomCode: MatchRoomCode("004218")!, state: .lobby, schedule: MatchRoomSchedule(),
+        members: [
+            MatchRoomMemberInfo(id: .host, name: "Host", station: .red1, isHost: true, isReady: false, editGrants: [], isConnected: true),
+            MatchRoomMemberInfo(id: .init(rawValue: 2), name: "Local", station: .red2, isHost: false, isReady: true, editGrants: [], isConnected: true),
+            MatchRoomMemberInfo(id: .init(rawValue: 3), name: "Peer", station: .blue1, isHost: false, isReady: true, editGrants: [], isConnected: true),
+        ])
+    for stale in [false, true] {
+        let topology = RoomTopologyLiveAdapter.buildFromV1(
+            snapshot: snapshot, roomID: nil, revision: 5, localMemberID: .init(rawValue: 2),
+            viewerIsHost: false, isStale: stale, canAssignStations: false, canKickMembers: false,
+            localDeviceID: nil, localOSVersion: "15", localObservation: .init(), updatedAtMs: nil)
+        check(topology.members.map(\.isReady) == [false, !stale, !stale],
+              "#629 v1 stale=\(stale) 同时处理本机和第三方 Ready")
+        check(topology.members.map(\.presenceState) == (stale ? [.unknown, .online, .unknown] : [.online, .online, .online]),
+              "#629 v1 stale=\(stale) 本机在线，失联时远端未知")
+    }
+    check(snapshot.members.map(\.isReady) == [false, true, true], "#629 不改写旧快照")
 }
 
 @MainActor
@@ -379,6 +402,27 @@ private func runV2ContractAdapterTests(_ check: @MainActor (@autoclosure () -> B
               "stale peer degrades presence to unknown (never stays green)")
         check(m3?.robotState == .unknown && m3?.emergencyDisplayKind == .staleExpired && m3?.emergencyLastKnownState == .latched,
               "stale peer degrades robot to unknown and E-Stop to staleExpired while retaining lastKnownState")
+    }
+
+    // 旧 v1 桥接器可能在 stale 视图里仍带着本机和第三方的 Ready。
+    if var v1 = try? JSONSerialization.jsonObject(with: Data(goldenJSON.utf8)) as? [String: Any],
+       var members = v1["members"] as? [[String: Any]], members.count == 3 {
+        v1["protocol"] = "msrm-v1"
+        v1["source"] = "v1Bridge"
+        v1["localMemberID"] = 2
+        members[2]["presence"] = members[1]["presence"]
+        members[2]["ready"] = true
+        v1["members"] = members
+        for stale in [false, true] {
+            v1["stale"] = stale
+            let data = (try? JSONSerialization.data(withJSONObject: v1)) ?? Data()
+            let topology = RoomTopologyLiveAdapter.buildFromV2JSON(
+                data, localObservation: .init(), viewerIsHost: false, canAssignStations: false, canKickMembers: false)
+            check(topology?.members.map(\.isReady) == [false, !stale, !stale],
+                  "#629 v1 JSON stale=\(stale) 本机与远端 Ready 一致")
+        }
+    } else {
+        check(false, "#629 无法准备旧 v1 视图")
     }
 
     // 4. #611：房主证据失效的 v2 视图（成员 3 视角，stale = true）。下面这段 JSON 与

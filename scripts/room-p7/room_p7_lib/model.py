@@ -58,9 +58,9 @@ LINK_KIND_SPEC = "enum:" + ",".join(LINK_KINDS)
 PHASE_SPEC = "enum:" + ",".join(PHASES)
 
 # 每种事件必须存在的字段及读取类型。证据字段被改成字符串 / 布尔 / 负数时在这里就拦下。
-# ? 结尾 = 可选；|null = 允许 null。
+# ? 结尾 = 可选；|null = 允许 null；posint = 正整数（≥ 1）。
 EVENT_SPECS = {
-    "scenario": {"id": "str", "instance": "int", "state": "enum:begin,end"},
+    "scenario": {"id": "str", "instance": "posint", "state": "enum:begin,end"},
     "probe": {"id": "int", "dir": "enum:rx,tx"},
     "anchor": {"ref": "str", "refTimeNs": "int", "errNs": "int", "src": "str"},
     "clock": {"domain": "str", "probeDomain": "str?"},
@@ -468,6 +468,8 @@ def validate_event(obj):
         ok = True
         if base == "int":
             ok = as_int(value) is not None
+        elif base == "posint":
+            ok = as_int(value) is not None and value >= 1
         elif base == "bool":
             ok = type(value) is bool
         elif base == "str":
@@ -477,7 +479,10 @@ def validate_event(obj):
         elif base.startswith("enum:"):
             ok = isinstance(value, str) and value in base[len("enum:"):].split(",")
         if not ok:
-            problems.append("字段 %s 与类型 %s 不符" % (name, spec))
+            if spec == "posint":
+                problems.append("字段 %s 必须是正整数（≥ 1）" % name)
+            else:
+                problems.append("字段 %s 与类型 %s 不符" % (name, spec))
     if kind == "msg":
         problems.extend(check_msg_event(obj))
     if problems:

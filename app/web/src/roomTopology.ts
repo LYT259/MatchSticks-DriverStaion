@@ -278,7 +278,8 @@ export function buildLiveRoomTopology(room: RoomStatus, status: CoreStatus): Roo
 
     const members: TopologyComputerNode[] = parsedView.members.map((vm) => {
       const isLocal = localMemberId !== null && vm.memberID === localMemberId;
-      const isReady = isLocal ? (inActiveStage ? (vm.ready && room.ready.consent) : false) : vm.ready;
+      const isReady = (isV2 || !isStale) && vm.ready
+        && (!isLocal || (inActiveStage && room.ready.consent));
       const remoteStale = !isLocal && (isStale || vm.presence.stale);
 
       const presenceState: RoomPresenceState = isLocal
@@ -394,7 +395,7 @@ export function buildLiveRoomTopology(room: RoomStatus, status: CoreStatus): Roo
   const members: TopologyComputerNode[] = snapshot.members.map((rawMember) => {
     const isLocal = isLocalRoomMember(rawMember, room);
     const station = normalizeStation(rawMember.station);
-    const isReady = isLocal ? localConfirmedReady : rawMember.isReady;
+    const isReady = !isStale && (isLocal ? localConfirmedReady : rawMember.isReady);
     const presenceState: RoomPresenceState = isLocal
       ? "online"
       : isStale

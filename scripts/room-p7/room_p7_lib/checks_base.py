@@ -330,6 +330,21 @@ def scan_marks(events):
     return stream
 
 
+def recognized_instances(stream):
+    """这台设备上已经「既有开始又有结束」的实例序列，按第一次 begin 的先后排列。
+    尾部未闭合、重复等边界问题只让受影响的实例不可切片，不抹掉其余已经成对的实例——
+    跨机顺序比对仍要用它们，否则脏流设备上的顺序颠倒会被整台跳过。"""
+    ordered, seen, ended = [], set(), set()
+    for scenario_id, instance, state in stream.sequence:
+        key = (scenario_id, instance)
+        if state == "end":
+            ended.add(key)
+        elif key not in seen:
+            seen.add(key)
+            ordered.append(key)
+    return [key for key in ordered if key in ended]
+
+
 # ---- 上下文 ----
 class Ctx:
     def __init__(self, bundle):
@@ -360,7 +375,9 @@ class Ctx:
 
     def mark_audit(self):
         """逐台场景标记流的核对结果（整个分析只算一次，缓存到 self._mark_audit）。
-        disagree 只在标记流本身干净的设备之间比顺序：多数投票定参考，平票优先含更小编号（D1 优先）的一组；
+        disagree 的参考序列由标记流本身干净的设备按多数投票决定，平票优先含更小编号（D1 优先）的一组；
+        标记流不干净的设备不整台跳过：其已成对识别的实例序列仍与参考比对，顺序颠倒一样记 disagree，
+        尾部未闭合 / 重复只影响它自己涉及的实例。没有干净设备时，在有成对实例的设备间按多数序列定参考。
         少数派从第一个与参考不一致的标记位置 at（sequence 下标）起不可信。"""
         if self._mark_audit is not None:
             return self._mark_audit
@@ -370,14 +387,25 @@ class Ctx:
 
         labels = sorted(self.usable, key=lambda l: (order(l), l))
         streams = {label: scan_marks(self.usable[label].events) for label in labels}
+        recognized = {label: recognized_instances(streams[label]) for label in labels}
         groups = {}
         for label in labels:
             if streams[label].clean:
                 groups.setdefault(tuple(streams[label].sequence), []).append(label)
         disagree = {}
+        ref_labels = []
         if groups:
             ref_labels = min(groups.values(), key=lambda members: (-len(members), order(members[0])))
-            ref_seq = streams[ref_labels[0]].sequence
+        else:
+            # 没有一台干净时，仍可在有成对实例的设备间按多数序列核对顺序；整台没有成对实例的跳过。
+            order_groups = {}
+            for label in labels:
+                if recognized[label]:
+                    order_groups.setdefault(tuple(recognized[label]), []).append(label)
+            if order_groups:
+                ref_labels = min(order_groups.values(), key=lambda members: (-len(members), order(members[0])))
+        if ref_labels:
+            ref_order = recognized[ref_labels[0]]
             ref_names = "、".join(ref_labels)
 
             def describe(sequence, index):
@@ -387,13 +415,28 @@ class Ctx:
                 return "%s#%s %s" % (sid, inst, state)
 
             for label in labels:
-                if label in ref_labels or not streams[label].clean:
+                if label in ref_labels:
                     continue
-                seq = streams[label].sequence
-                at = next((i for i in range(max(len(seq), len(ref_seq)))
-                           if i >= len(seq) or i >= len(ref_seq) or seq[i] != ref_seq[i]), max(len(seq), len(ref_seq)))
+                own_seq = streams[label].sequence
+                own_order = recognized[label]
+                if not streams[label].clean and not own_order:
+                    continue  # 整台没有成对实例：顺序无从谈起，问题已由逐条边界核对点名
+                total = max(len(own_order), len(ref_order))
+                at_key = next((i for i in range(total)
+                               if i >= len(own_order) or i >= len(ref_order) or own_order[i] != ref_order[i]), total)
+                if at_key == total:
+                    continue
+                if at_key < len(own_order):
+                    at = next((i for i, item in enumerate(own_seq)
+                               if item[0] == own_order[at_key][0] and item[1] == own_order[at_key][1]
+                               and item[2] == "begin"), len(own_seq))
+                    own_desc = describe(own_seq, at)
+                else:
+                    at = len(own_seq)
+                    own_desc = "没有标记"
+                ref_desc = ("%s#%s begin" % ref_order[at_key]) if at_key < len(ref_order) else "没有标记"
                 detail = "%s 的场景标记顺序与 %s 不一致：第 %d 个标记 %s 是 %s，其余是 %s" % (
-                    label, ref_names, at + 1, label, describe(seq, at), describe(ref_seq, at))
+                    label, ref_names, at + 1, label, own_desc, ref_desc)
                 disagree[label] = {"at": at, "detail": detail}
         self._mark_audit = {"streams": streams, "disagree": disagree}
         return self._mark_audit

@@ -375,6 +375,7 @@ def _cases():
         + _expect("report.consistent" in r["stale"], "verify 点名是报告过期"))
     cases += _marker_cases()
     cases += _plan_cases()
+    cases += _issue639_cases()
     return cases
 
 
@@ -569,6 +570,13 @@ def _instance_status(report, scenario):
     return next((sc["status"] for sc in report["scenarios"] if sc["id"] == sid and sc["instance"] == int(inst or 1)), None)
 
 
+def _instance_check(report, scenario, check_id):
+    """'A04#1' 这个场景实例的某项检查（返回检查字典；没有则为 None）。"""
+    sid, _sep, inst = scenario.partition("#")
+    return next((c for sc in report["scenarios"] if sc["id"] == sid and sc["instance"] == int(inst or 1)
+                 for c in sc["checks"] if c["id"] == check_id), None)
+
+
 _NOT_PASS = ("FAIL", "INCONCLUSIVE", "NOT_RUN")
 
 
@@ -735,6 +743,161 @@ def _plan_cases():
          "build": lambda w: analyze_refuses(w, "p54", unknown_id, "A99", rename_marks=True), "verdict": "NOT_ANALYZABLE", "code": 2, "checks": (),
          "extra": expect_refusal("A99")},
     ]
+    return cases
+
+
+# ---- ⑱ #639 / #630 边界回归：实例范围、脏流跨机顺序、同种子合成可重放 ----
+def _issue639_cases():
+    cases = []
+
+    def instance_zero(w):
+        bundle = _copy_base(w, "n55", ["A04"], {"A04": 2})
+        _edit_plan(bundle, lambda plan: plan["scenarios"][0].__setitem__("repeats", 1))
+        for label in ("D1", "D2", "D3", "D4", "D5", "D6"):
+            rewrite_events(bundle, label, lambda ev: [
+                dict(e, instance=0) if e["type"] == "scenario" and e["id"] == "A04" and e.get("instance") == 2 else e
+                for e in ev])
+        return _analyze(bundle), bundle
+
+    def instance_zero_extra(payload):
+        report, bundle = payload
+        problems = []
+        detail = (_global(report, "integrity.sequence") or {}).get("detail", "")
+        problems += _expect("instance" in detail and "正整数" in detail,
+                            "integrity.sequence 要点名 instance 必须是正整数，实得「%s」" % detail)
+        zero, zero_problems = M.validate_event(
+            {"seq": 1, "t": 1, "type": "scenario", "id": "A04", "instance": 0, "state": "begin"})
+        negative, negative_problems = M.validate_event(
+            {"seq": 1, "t": 1, "type": "scenario", "id": "A04", "instance": -1, "state": "begin"})
+        problems += _expect(zero is None and any("instance" in item for item in zero_problems),
+                            "instance=0 必须按非法事件字段拦下")
+        problems += _expect(negative is None and any("instance" in item for item in negative_problems),
+                            "instance=-1 必须按非法事件字段拦下")
+        problems += _expect(M.EVENT_SPECS["scenario"]["instance"] == "posint",
+                            "EVENT_SPECS['scenario']['instance'] 必须是正整数规格")
+        problems += _expect(_instance_status(report, "A04#0") in (None, "FAIL", "INCONCLUSIVE", "NOT_RUN"),
+                            "A04#0 不得 PASS，实得 %s" % _instance_status(report, "A04#0"))
+        problems += _cli_consistent(bundle, report)
+        return problems
+
+    cases.append({"name": "55-instance-zero-invalid", "title": "⑱a 计划 repeats=1，六台出现 A04#0 与 A04#1：instance=0 按非法事件字段拦下",
+                  "build": instance_zero, "verdict": "FAIL", "code": 1,
+                  "checks": [(None, "integrity.sequence", "FAIL")], "extra": instance_zero_extra})
+
+    def over_repeats(w):
+        bundle = _copy_base(w, "n56", ["A04"], {"A04": 2})
+        _edit_plan(bundle, lambda plan: plan["scenarios"][0].__setitem__("repeats", 1))
+        return _analyze(bundle), bundle
+
+    def over_repeats_extra(payload):
+        report, bundle = payload
+        unplanned = _global(report, "evidence.unplanned") or {}
+        metrics = unplanned.get("metrics") or {}
+        detail = unplanned.get("detail") or ""
+        problems = []
+        problems += _expect(metrics.get("unplanned") == ["A04#2"],
+                            "evidence.unplanned 指标应为 ['A04#2']，实得 %s" % (metrics.get("unplanned"),))
+        problems += _expect(metrics.get("beyondRepeats") == ["A04#2"],
+                            "beyondRepeats 指标应为 ['A04#2']，实得 %s" % (metrics.get("beyondRepeats"),))
+        problems += _expect("A04#2" in detail and "repeats=1" in detail,
+                            "unplanned 说明要点名 A04#2 超出 repeats=1，实得「%s」" % detail)
+        statuses = {"%s#%s" % (sc["id"], sc["instance"]): sc["status"] for sc in report["scenarios"]}
+        problems += _expect(statuses == {"A04#1": "PASS", "A04#2": "INCONCLUSIVE"},
+                            "A04#1 应 PASS、A04#2 应 INCONCLUSIVE，实得 %s" % statuses)
+        extra_check = _instance_check(report, "A04#2", "evidence.unplanned")
+        problems += _expect(extra_check is not None and extra_check["status"] == "INCONCLUSIVE",
+                            "A04#2 单项应记 evidence.unplanned=INCONCLUSIVE")
+        problems += _cli_consistent(bundle, report)
+        return problems
+
+    cases.append({"name": "56-unplanned-over-repeats", "title": "⑱b 计划 repeats=1 却完整执行 A04#1 与 A04#2：超计划实例标为计划外、总体 INCONCLUSIVE",
+                  "build": over_repeats, "verdict": "INCONCLUSIVE", "code": 3,
+                  "checks": [(None, "evidence.unplanned", "INCONCLUSIVE"), (None, "evidence.boundaries", "PASS")],
+                  "extra": over_repeats_extra})
+
+    def dirty_order(w):
+        bundle = _copy_base(w, "n57", ["A01"], {"A01": 2})
+
+        def swap_and_leave_open(events):
+            out = [dict(e, instance=3 - e["instance"]) if e["type"] == "scenario" and e["id"] == "A01" else e
+                   for e in events]
+            out.append({"seq": 0, "t": out[-1]["t"] + 1, "type": "scenario", "id": "A01", "instance": 1,
+                        "state": "begin"})
+            return out
+
+        rewrite_events(bundle, "D2", swap_and_leave_open)
+        return _analyze(bundle), bundle
+
+    def dirty_order_extra(payload):
+        report, bundle = payload
+        boundaries = _global(report, "evidence.boundaries") or {}
+        detail = boundaries.get("detail") or ""
+        metrics = boundaries.get("metrics") or {}
+        problems = []
+        problems += _expect(all(token in detail for token in ("D2", "A01#2", "A01#1", "顺序", "不一致")),
+                            "boundaries 要点名 D2 的 A01#2 / A01#1 顺序不一致，实得「%s」" % detail)
+        problems += _expect("重复" in detail or "没有结束" in detail,
+                            "原有的 A01#1 重复/未闭合边界问题仍要点名，实得「%s」" % detail)
+        problems += _expect((metrics.get("disagree") or {}).get("D2") == 0,
+                            "disagree 指标应点名 D2 且从第 1 个标记起分歧，实得 %s" % (metrics.get("disagree"),))
+        statuses = {"%s#%s" % (sc["id"], sc["instance"]): sc["status"] for sc in report["scenarios"]}
+        problems += _expect(statuses == {"A01#1": "INCONCLUSIVE", "A01#2": "INCONCLUSIVE"},
+                            "A01#1 与 A01#2 都应 INCONCLUSIVE，实得 %s" % statuses)
+        for key in ("A01#1", "A01#2"):
+            coverage = _instance_check(report, key, "evidence.coverage")
+            cov_detail = "" if coverage is None else (coverage.get("detail") or "")
+            problems += _expect(coverage is not None and coverage["status"] == "INCONCLUSIVE"
+                                and "D2" in cov_detail and "顺序" in cov_detail,
+                                "%s 的 evidence.coverage 应点名 D2 顺序异常，实得 %s" % (
+                                    key, None if coverage is None else coverage.get("status")))
+        problems += _cli_consistent(bundle, report)
+        return problems
+
+    cases.append({"name": "57-dirty-stream-order-swap", "title": "⑱c 脏标记流设备（尾部未闭合）仍参与跨机顺序核对：D2 交换 A01#2/#1 被抓到，A01#2 不再单项 PASS",
+                  "build": dirty_order, "verdict": "INCONCLUSIVE", "code": 3,
+                  "checks": [(None, "evidence.boundaries", "INCONCLUSIVE"), (None, "evidence.unplanned", "PASS")],
+                  "extra": dirty_order_extra})
+
+    def synth_repeat(w):
+        # 同一 run_id + 同一 seed，才要求 manifestSHA256 也逐字节一致（run_id 会进 plan / device / integrity）。
+        first, _executed1, rejected1 = synthesize(os.path.join(w, "n58a"), "st-n58-repeat", ["B03"], seed=20261231)
+        second, _executed2, rejected2 = synthesize(os.path.join(w, "n58b"), "st-n58-repeat", ["B03"], seed=20261231)
+        problems = []
+        if rejected1 or rejected2:
+            problems.append("合成导入被拒：%s / %s" % (rejected1, rejected2))
+        for label in M.DEFAULT_DEVICES:
+            path1 = _path(first, "devices", label, "events.jsonl")
+            path2 = _path(second, "devices", label, "events.jsonl")
+            with open(path1, "rb") as handle1, open(path2, "rb") as handle2:
+                data1, data2 = handle1.read(), handle2.read()
+            if data1 != data2:
+                problems.append("%s 的 events.jsonl 两次不一致（%d 字节 vs %d 字节）" % (label, len(data1), len(data2)))
+            elif not data1:
+                problems.append("%s 的 events.jsonl 为空" % label)
+        manifest1, manifest2 = _path(first, "manifest.json"), _path(second, "manifest.json")
+        with open(manifest1, "rb") as handle1, open(manifest2, "rb") as handle2:
+            raw1, raw2 = handle1.read(), handle2.read()
+        if raw1 != raw2:
+            problems.append("manifest.json 两次没有逐字节一致")
+        report1, report2 = _analyze(first), _analyze(second)
+        sha1, sha2 = report1["input"]["manifestSHA256"], report2["input"]["manifestSHA256"]
+        raw_sha = M.sha256_file(manifest1)
+        if sha1 != sha2:
+            problems.append("report.input.manifestSHA256 两次不一致：%s vs %s" % (sha1, sha2))
+        if sha1 != raw_sha:
+            problems.append("report.input.manifestSHA256 与 manifest 实际哈希不一致：%s vs %s" % (sha1, raw_sha))
+        if report1["verdict"] != "PASS" or report2["verdict"] != "PASS":
+            problems.append("两次合成证据分析都应 PASS，实得 %s / %s" % (report1["verdict"], report2["verdict"]))
+        report = {"verdict": "PASS" if not problems else "FAIL", "exitCode": 0 if not problems else 1,
+                  "scenarios": [], "global": [], "problems": problems, "manifestSHA256": raw_sha}
+        return report, problems
+
+    def synth_repeat_extra(payload):
+        _report, problems = payload
+        return ["同种子两次 synthesize 逐字节核对不成立：" + item for item in problems]
+
+    cases.append({"name": "58-synth-same-seed-repeatable", "title": "⑱d 同进程、同 seed 两次 synthesize（B03 含蓝牙链路）：六台 events.jsonl 与 manifestSHA256 逐字节一致",
+                  "build": synth_repeat, "verdict": "PASS", "code": 0, "checks": (), "extra": synth_repeat_extra})
     return cases
 
 
