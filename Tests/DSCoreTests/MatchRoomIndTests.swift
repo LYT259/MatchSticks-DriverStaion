@@ -2150,11 +2150,13 @@ func indEvidenceRunIdentitySHATests() {
         func runGit(_ repoDir: String, _ args: [String]) -> (status: Int32, stdout: String) {
             let p = Process()
             p.executableURL = gitURL
-            p.arguments = ["-C", repoDir, "-c", "user.name=Test", "-c", "user.email=test@example.com",
-                           "-c", "commit.gpgsign=false"] + args
+            p.arguments = ["-C", repoDir, "-c", "core.hooksPath=", "-c", "user.name=Test",
+                           "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"] + args
             let stripped: Set<String> = [
                 "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
                 "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+                "GIT_TEMPLATE_DIR",
             ]
             var env: [String: String] = [:]
             for (k, v) in ProcessInfo.processInfo.environment where !stripped.contains(k.uppercased()) {
@@ -2181,9 +2183,9 @@ func indEvidenceRunIdentitySHATests() {
         let realExtra = join(realRepo, "Tests/DSCoreTests/Extra.swift")
         writeFile(realTracked, "let v = 1\n")
         writeFile(realExtra, "let e = 1\n")
-        let initRes = runGit(realRepo, ["init"])
+        let initRes = runGit(realRepo, ["init", "--template="])
         let addRes = runGit(realRepo, ["add", "."])
-        let commitRes = runGit(realRepo, ["commit", "-m", "init"])
+        let commitRes = runGit(realRepo, ["commit", "--no-verify", "-m", "init"])
         let headRes = runGit(realRepo, ["rev-parse", "HEAD"])
         let realHead = headRes.stdout.lowercased()
         check(initRes.status == 0 && addRes.status == 0 && commitRes.status == 0 && realHead.count == 40,
@@ -2257,7 +2259,7 @@ func indEvidenceRunIdentitySHATests() {
               "#660 staged deletion must be dirty-worktree/unknown (got \(stagedRmRes.sha)/\(stagedRmRes.source))")
 
         // 提交该改动后重新构建：恢复 git-source-tree 并指向新提交 SHA
-        check(runGit(realRepo, ["commit", "-m", "remove extra"]).status == 0, "#660 commit after staged rm succeeded")
+        check(runGit(realRepo, ["commit", "--no-verify", "-m", "remove extra"]).status == 0, "#660 commit after staged rm succeeded")
         let newHead = runGit(realRepo, ["rev-parse", "HEAD"]).stdout.lowercased()
         setMtimeOrFail(realBin, Date().addingTimeInterval(120))
         let committedRes = IndRunIdentity.resolveGitSHA(sourceFilePath: realTracked, cwd: cwdBDeep, env: [:], executablePath: realBin)
