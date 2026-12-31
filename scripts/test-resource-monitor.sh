@@ -916,6 +916,161 @@ EOF
     pass "硬上限兜底：注入 max=2s 时监视按 max-lifetime 自行退出（wait 收到退出码 2，实测 ${wait_ms}ms）"
 }
 
+case_sample_tool_missing() {
+    local case_dir="$WORK/sample-tool-missing"
+    local tool
+    local src
+    local rc=0
+    local direct
+    local variant
+    local mon
+    local mon_rc
+    mkdir -p "$case_dir"
+    # 隔离 PATH：只保留指定工具，缺失 sysctl/ps 属真实故障注入（#640）
+    make_isolated_bin() { # $1=目录；$2...=保留的工具名（从真实 PATH 建符号链接）
+        local dir="$1" t
+        shift
+        mkdir -p "$dir"
+        for t in "$@"; do
+            src="$(command -v "$t" 2>/dev/null || true)"
+            [ -n "$src" ] || fail "本机缺少 ${t}，无法构造隔离 PATH"
+            ln -sf "$src" "$dir/$t"
+        done
+    }
+    make_isolated_bin "$case_dir/bin-no-tools" bash date awk
+    make_isolated_bin "$case_dir/bin-no-sysctl" bash date awk ps
+    make_isolated_bin "$case_dir/bin-no-ps" bash date awk sysctl
+    for variant in no-tools no-sysctl no-ps; do
+        direct="$case_dir/$variant"
+        mkdir -p "$direct"
+        run_bounded 10 "$direct/out.log" bash -c 'WORK="$1"; source "$2/resource-monitor.sh"; export PATH="$3"; sample_resources' \
+            _ "$direct" "$SOURCE_SCRIPTS_DIR" "$case_dir/bin-$variant" || rc=$?
+        [ "$rc" -ne 0 ] || fail "隔离 PATH 缺采样工具（${variant}）时 sample_resources 仍返回 0（#640 静默写 0）"
+        if [ -s "$direct/resources.jsonl" ]; then
+            fail "隔离 PATH 缺采样工具（${variant}）时仍写入了 resources.jsonl：$(cat "$direct/resources.jsonl")"
+        fi
+        rc=0
+    done
+    pass "隔离 PATH 缺 sysctl/ps（含只缺其一）：sample_resources 非零失败且不写 resources.jsonl"
+
+    # 监视循环：采样工具缺失时监视以 sample-error（exit 3）快速退出并记录 lifecycle
+    local mon_dir="$case_dir/monitor"
+    mkdir -p "$mon_dir"
+    cat >"$mon_dir/monitor-fail.sh" <<'EOF'
+#!/bin/bash
+set -uo pipefail
+WORK="$1"
+LIB="$2"
+PATH_BIN="$3"
+source "$LIB/resource-monitor.sh"
+( export PATH="$PATH_BIN"; resource_monitor ) &
+pid=$!
+echo "$pid" >"$WORK/mon.pid"
+i=0
+while [ "$i" -lt 50 ]; do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+    i=$((i + 1))
+done
+if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    exit 9
+fi
+rc=0
+wait "$pid" 2>/dev/null || rc=$?
+echo "$rc" >"$WORK/mon.rc"
+EOF
+    run_bounded 12 "$mon_dir/mf.out" bash "$mon_dir/monitor-fail.sh" "$mon_dir" "$SOURCE_SCRIPTS_DIR" "$case_dir/bin-no-tools" || rc=$?
+    [ "$rc" -eq 0 ] || fail "缺采样工具的监视未快速退出（外层 rc=${rc}）"
+    mon="$(cat "$mon_dir/mon.pid")"
+    mon_rc="$(cat "$mon_dir/mon.rc" 2>/dev/null || true)"
+    [ "$mon_rc" = "3" ] || fail "缺采样工具的监视期望 exit 3，实际 ${mon_rc:-空}"
+    assert_exit_reason "$mon_dir/resources.lifecycle.log" "sample-error" "$mon" 0 "" || fail "缺采样工具的监视 lifecycle 未记录 sample-error"
+    if pid_alive "$mon"; then fail "sample-error 退出后监视子壳 $mon 仍存活"; fi
+    assert_no_tracked_alive
+    pass "缺采样工具的监视：sample-error（exit 3）快速退出并记录 lifecycle，无残留"
+}
+
+case_report_sample_hardening() {
+    local case_dir="$WORK/report-sample-hardening"
+    local rbase="$case_dir/base"
+    local rs=1700000000
+    local re_=$((rs + 185))
+    local name
+    mkdir -p "$rbase"
+    make_report_baseline "$rbase"
+    python3 - "$rbase" "$rs" "$re_" <<'PY'
+import json
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+rs, re_ = int(sys.argv[2]), int(sys.argv[3])
+full = list(range(rs, re_ + 1))
+valid = [{"at": t, "loadAverage1": 3.0, "processCpuPercentSum": 120.0} for t in full]
+body = "".join(json.dumps(row) + "\n" for row in valid)
+
+
+def replace_row(needle_row, replacement_text):
+    needle = json.dumps(needle_row) + "\n"
+    assert body.count(needle) == 1
+    return body.replace(needle, replacement_text + "\n", 1)
+
+
+sample = valid[10]
+(root / "nan-at.jsonl").write_text(
+    replace_row(sample, '{"at": NaN, "loadAverage1": 3.0, "processCpuPercentSum": 120.0}'))
+(root / "inf-load.jsonl").write_text(
+    replace_row(sample, '{"at": %d, "loadAverage1": Infinity, "processCpuPercentSum": 120.0}' % sample["at"]))
+(root / "neginf-cpu.jsonl").write_text(
+    replace_row(sample, '{"at": %d, "loadAverage1": 3.0, "processCpuPercentSum": -Infinity}' % sample["at"]))
+neg = [{"at": t, "loadAverage1": -5.0, "processCpuPercentSum": -10.0} for t in full]
+(root / "neg-metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in neg))
+PY
+    for name in nan-at inf-load neginf-cpu neg-metrics; do
+        run_report_expect "$name" "$rbase/$name.jsonl" "$rs" "$re_" 1 diagnostic-incomplete "$rbase"
+    done
+    python3 - "$rbase/neg-metrics.summary.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+summary = json.loads(Path(sys.argv[1]).read_text())
+assert summary["loadAverage1Max"] == -5, summary
+assert summary["processCpuPercentSumMax"] == -10, summary
+PY
+    # summary.json 严格 RFC 8259：不允许裸 NaN/Infinity token（#640）
+    python3 - "$rbase" <<'PY'
+import json
+import math
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+
+
+def reject(value):
+    raise ValueError("non-finite token %r" % value)
+
+
+for name in ("nan-at", "inf-load", "neginf-cpu", "neg-metrics"):
+    text = (root / (name + ".summary.json")).read_text()
+    summary = json.loads(text, parse_constant=reject)
+    assert summary["classification"] == "diagnostic-incomplete", (name, summary["classification"])
+
+    def walk(value):
+        if isinstance(value, float):
+            assert math.isfinite(value), (name, value)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+        elif isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+
+    walk(summary)
+PY
+    pass "报告拒绝 NaN/Infinity/-Infinity 与负数样本（diagnostic-incomplete，rc=1），summary.json 严格 RFC 8259"
+}
+
 run_mutation() { # $1=变异名 $2=目标用例；要求子进程非零退出且输出至少一条 ✗ 断言失败
     local name="$1"
     local target="$2"
@@ -949,6 +1104,19 @@ elif name == "no-report-resource-gate":
     sub(rep, 'diagnostic_errors.extend(resource_errors)', 'diagnostic_errors.extend([]) # mutant')
 elif name == "no-max-gap-check":
     sub(rep, 'if max_gap > 3.0:', 'if False: # mutant')
+elif name == "silent-sysctl-zero":
+    sub(lib,
+        '''load1="$(sysctl -n vm.loadavg 2>/dev/null | awk 'NF >= 2 && $2 ~ /^[0-9]+([.][0-9]+)?$/ {print $2; found=1} END {exit found ? 0 : 1}' 2>/dev/null)" || return 2''',
+        '''load1="$(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}' 2>/dev/null || true)"
+    case "${load1:-}" in ''|*[!0-9.]*) load1="0" ;; esac''')
+elif name == "silent-ps-zero":
+    sub(lib,
+        '''ps_out="$(ps -A -o %cpu= 2>/dev/null)" || return 2
+    [ -n "$ps_out" ] || return 2''',
+        '''ps_out="$(ps -A -o %cpu= 2>/dev/null || true)"
+    [ -n "$ps_out" ] || true''')
+elif name == "no-negative-metric-reject":
+    sub(rep, 'if metric < 0:', 'if False: # mutant')
 else:
     raise SystemExit(f"unknown mutation {name}")
 PY
@@ -974,6 +1142,9 @@ case_mutations() {
     run_mutation no-parent-dead parent-dead
     run_mutation no-report-resource-gate early-exit-report
     run_mutation no-max-gap-check early-exit-report
+    run_mutation silent-sysctl-zero sample-tool-missing
+    run_mutation silent-ps-zero sample-tool-missing
+    run_mutation no-negative-metric-reject report-sample-hardening
     find "$tmp_base" -maxdepth 1 -type d -name 'matchsticks-resource-monitor-tests.*' 2>/dev/null | LC_ALL=C sort >"$after"
     cmp -s "$before" "$after" || fail "变异复跑后残留了临时目录（$(comm -13 "$before" "$after")）"
 }
@@ -989,6 +1160,8 @@ ALL_CASES=(
     startup-failure
     no-collateral-kill
     max-lifetime
+    sample-tool-missing
+    report-sample-hardening
     mutations
 )
 
@@ -1006,6 +1179,8 @@ run_named_case() {
         startup-failure) case_startup_failure ;;
         no-collateral-kill) case_no_collateral_kill ;;
         max-lifetime) case_max_lifetime ;;
+        sample-tool-missing) case_sample_tool_missing ;;
+        report-sample-hardening) case_report_sample_hardening ;;
         mutations) case_mutations ;;
         *) fail "未知用例名：$1" ;;
     esac

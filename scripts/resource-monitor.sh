@@ -50,13 +50,16 @@ sample_resources() {
     [ -n "$work" ] || return 1
     local at
     local load1
+    local ps_out
     local cpu_sum
     at="$(date +%s 2>/dev/null)" || return 1
     case "$at" in ''|*[!0-9]*) return 1 ;; esac
-    load1="$(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}' 2>/dev/null || true)"
-    cpu_sum="$(ps -A -o %cpu= 2>/dev/null | awk '{sum += $1} END {printf "%.2f", sum}' 2>/dev/null || true)"
-    case "${load1:-}" in ''|*[!0-9.]*) load1="0" ;; esac
-    case "${cpu_sum:-}" in ''|*[!0-9.]*) cpu_sum="0" ;; esac
+    # 关键系统采样工具（sysctl/ps）缺失或失败时非零返回，绝不静默写 0（#640）；
+    # awk 在 END 按「是否采到合法数值」定退出码：空输出、非数值一并判失败。
+    load1="$(sysctl -n vm.loadavg 2>/dev/null | awk 'NF >= 2 && $2 ~ /^[0-9]+([.][0-9]+)?$/ {print $2; found=1} END {exit found ? 0 : 1}' 2>/dev/null)" || return 2
+    ps_out="$(ps -A -o %cpu= 2>/dev/null)" || return 2
+    [ -n "$ps_out" ] || return 2
+    cpu_sum="$(printf '%s\n' "$ps_out" | awk '{sum += $1} END {printf "%.2f", sum}' 2>/dev/null)" || return 2
     printf '{"at":%s,"loadAverage1":%s,"processCpuPercentSum":%s}\n' \
         "$at" "$load1" "$cpu_sum" >>"$work/resources.jsonl" || return 1
     return 0
