@@ -2376,7 +2376,9 @@ assert_contains "test-background-performance.sh 使用 --host-arch-only" scripts
 assert_contains "test-e2e.sh 仍保持默认 universal + DMG 构建" scripts/test-e2e.sh 'bash scripts/build-app.sh "'
 assert_absent "test-e2e.sh 不跳过双架构 universal 检查" scripts/test-e2e.sh '--host-arch-only'
 assert_contains "test-tauri-shell.sh 启用分桶共享 Cargo 缓存" scripts/test-tauri-shell.sh 'matchsticks_cargo_prepare_env tauri'
+assert_contains "test-tauri-shell.sh 显式导出当前工作树 DSCORE_FFI_DIR 避免跨工作树 rpath 失效" scripts/test-tauri-shell.sh 'export DSCORE_FFI_DIR='
 assert_contains "test-mds-ble.sh 启用分桶共享 Cargo 缓存" crates/mds-ble/scripts/test-mds-ble.sh 'matchsticks_cargo_prepare_env mds-ble'
+assert_contains "test-mds-ble.sh 显式导出当前工作树 DSCORE_BT_PROTO_FFI_DIR 避免跨工作树 rpath 失效" crates/mds-ble/scripts/test-mds-ble.sh 'export DSCORE_BT_PROTO_FFI_DIR='
 
 # build-tuning.sh 行为回归：限核、降权、共享 CARGO_TARGET_DIR 与 --fresh 隔离
 tuning_out="$(

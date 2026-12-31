@@ -29,6 +29,9 @@ if declare -F matchsticks_swift_build >/dev/null 2>&1; then
 else
     (cd "${REPO_ROOT}" && swift build --product DSCoreBluetoothProtoFFI)
 fi
+# 跨工作树共享 CARGO_TARGET_DIR 时显式传入当前工作树的 Swift 产物目录，触发 build.rs 的
+# cargo:rerun-if-env-changed=DSCORE_BT_PROTO_FFI_DIR，避免沿用已删除旧工作树的 -Wl,-rpath。
+export DSCORE_BT_PROTO_FFI_DIR="${DSCORE_BT_PROTO_FFI_DIR:-$(cd "${REPO_ROOT}" && swift build --show-bin-path | tail -1)}"
 
 if declare -F matchsticks_cargo_prepare_env >/dev/null 2>&1; then
     (cd "${REPO_ROOT}" && true)
@@ -78,6 +81,6 @@ if [ -n "${LINKED}" ]; then
 fi
 
 echo "[5/5] Running cross-target build-script regression (#533)..."
-bash "${SCRIPT_DIR}/test-cross-build.sh"
+env -u DSCORE_BT_PROTO_FFI_DIR bash "${SCRIPT_DIR}/test-cross-build.sh"
 
 echo "PASS: Stage P1 crates/mds-ble offline verification succeeded (0 GPL libraries linked)."

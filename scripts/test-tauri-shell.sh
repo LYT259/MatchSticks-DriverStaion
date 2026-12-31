@@ -94,12 +94,15 @@ echo "== test-tauri-shell.sh [$(uname -s)] =="
 need cargo "Rust 工具链，见 https://rustup.rs"
 need node "Node.js >= 20"
 
-step "⓪ 构建 Rust 测试要链接的 DSCoreFFI 动态库（build.rs 的链接与 rpath 指向 .build/debug）"
+step "⓪ 构建 Rust 测试要链接的 DSCoreFFI 动态库（build.rs 的链接与 rpath 指向当前工作树 Swift 产物目录）"
 if declare -F matchsticks_swift_build >/dev/null 2>&1; then
     matchsticks_swift_build --product DSCoreFFI
 else
     swift build --product DSCoreFFI
 fi
+# 跨工作树共享 CARGO_TARGET_DIR 时显式传入当前工作树的 Swift 产物目录，触发 build.rs 的
+# cargo:rerun-if-env-changed=DSCORE_FFI_DIR，避免沿用已删除旧工作树的 -Wl,-rpath。
+export DSCORE_FFI_DIR="${DSCORE_FFI_DIR:-$(swift build --show-bin-path | tail -1)}"
 
 if declare -F matchsticks_cargo_prepare_env >/dev/null 2>&1; then
     matchsticks_cargo_prepare_env tauri
