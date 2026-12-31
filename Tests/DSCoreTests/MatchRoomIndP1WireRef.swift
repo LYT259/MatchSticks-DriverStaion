@@ -83,11 +83,13 @@ enum P1IndSHA {
         liveSHA
     }
 
-    private static let liveSHA: String? = resolveIdentity(
+    private static let liveIdentity: (sha: String, source: String)? = resolveIdentity(
         sourceFilePath: #filePath,
         cwd: FileManager.default.currentDirectoryPath,
         env: ProcessInfo.processInfo.environment
-    )?.sha
+    )
+
+    private static let liveSHA: String? = liveIdentity?.sha
 
     private static func isHex40(_ s: String) -> Bool {
         s.count == 40 && s.allSatisfy { $0.isHexDigit } && s != String(repeating: "0", count: 40)
@@ -127,19 +129,20 @@ enum P1IndSHA {
     }
 
     static func originLabel(for sha: String) -> String {
-        originLabel(for: sha, sourceFilePath: #filePath,
-                    cwd: FileManager.default.currentDirectoryPath,
-                    env: ProcessInfo.processInfo.environment)
+        originLabel(for: sha, identity: liveIdentity)
     }
 
     /// originLabel 与 IndRunIdentity.source 口径一致：只有确实命中当前可信身份才标 git-source-tree / env-explicit / github-actions-env，
     /// 否则对调用方传入值标 caller-or-env-supplied-sha，对无 git 夹具标 explicit-test-fixture-for-git-archive，绝不伪造来源。
     static func originLabel(for sha: String, sourceFilePath: String, cwd: String, env: [String: String],
                             executablePath: String? = nil) -> String {
+        originLabel(for: sha, identity: resolveIdentity(sourceFilePath: sourceFilePath, cwd: cwd, env: env, executablePath: executablePath))
+    }
+
+    private static func originLabel(for sha: String, identity: (sha: String, source: String)?) -> String {
         let normalized = sha.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let trusted = resolveIdentity(sourceFilePath: sourceFilePath, cwd: cwd, env: env, executablePath: executablePath),
-           trusted.sha == normalized {
-            return trusted.source
+        if let identity, identity.sha == normalized {
+            return identity.source
         }
         return normalized == archiveFixtureSHA ? "explicit-test-fixture-for-git-archive" : "caller-or-env-supplied-sha"
     }
