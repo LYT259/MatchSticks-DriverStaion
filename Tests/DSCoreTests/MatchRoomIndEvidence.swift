@@ -341,13 +341,13 @@ enum IndRunIdentity {
               isHexSHA(headInfo.sha) else {
             return ("unknown", "unavailable")
         }
+        if workTreeHasUncommittedChanges(workTreeRoot: workTreeRoot, gitDir: git.gitDir) {
+            return ("unknown", "dirty-worktree")
+        }
         let tolerance: TimeInterval = 0.05
         if headInfo.headMtime.timeIntervalSince(binaryMtime) > tolerance
             || headInfo.refMtime.timeIntervalSince(binaryMtime) > tolerance {
             return ("unknown", "stale-after-build")
-        }
-        if workTreeHasUncommittedChanges(workTreeRoot: workTreeRoot, gitDir: git.gitDir) {
-            return ("unknown", "dirty-worktree")
         }
         return (headInfo.sha, "git-source-tree")
     }
