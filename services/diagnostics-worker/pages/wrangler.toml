@@ -7,12 +7,13 @@
 # 这里的 _worker.js 不入库：`npm run bundle:pages` 从上级目录的同一份源码生成。
 # Pages 命令只认文件名 wrangler.toml、不接受 --config，所以配置放在本目录、部署时切进来。
 # 注意：Pages 的 secret 要在部署之前设好；部署之后才设的话，需要重新部署一次才生效。
+# 部署目标账号为个人 Cloudflare 账号 LYT（4e0ccd3aa96796ce80153e6741f1bb8b），由 ../scripts/run-wrangler.mjs 强制锁定。
 
-name = "matchsticks-diagnostics"
+name = "matchsticks-diag"
 pages_build_output_dir = "."
 compatibility_date = "2026-11-01"
 
 [[d1_databases]]
 binding = "DB"
 database_name = "matchsticks-diagnostics"
-database_id = "da109971-5d68-43b9-9e0d-d49fd5c714ab"
+database_id = "6d5d066d-a521-4d64-a3e0-77b389674816"
