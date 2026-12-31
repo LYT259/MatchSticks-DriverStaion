@@ -1585,6 +1585,38 @@ test("联机第 4 步：真实前端契约、安全门与全状态渲染测试",
     assert.deepEqual(readyFlags(fresh.room, fresh), [false, true, true], "fresh host proof keeps host-reported third-party Ready and local Ready");
   });
 
+  await t.test("16-3. #629 v1 失联与重连时，本机和第三方都不沿用旧 Ready", () => {
+    const members = [1, 2, 3].map((id) => ({
+      id, name: "DS " + id, station: id - 1, isHost: id === 1, isReady: id !== 1, isConnected: true, editGrants: [],
+    }));
+    const snapshot = { roomCode: "004218", state: { kind: "lobby" }, members };
+    const view = {
+      schemaVersion: 2, protocol: "msrm-v1", source: "v1Bridge", revision: "5", localMemberID: 2, stale: false,
+      members: members.map((m) => ({
+        memberID: m.id, isHost: m.isHost, ready: m.isReady, presence: { state: "online", stale: false },
+      })),
+    };
+    const results = [];
+    for (const parsed of [true, false]) {
+      const flags = (stage, stale = false, consent = true) => {
+        const room = makeRoom({
+          role: "member", memberID: 2, local: members[1], stage, snapshot,
+          view: parsed ? { ...view, stale } : undefined, ready: { consent },
+        });
+        const topology = mod.RoomTopology.buildLiveRoomTopology(room, makeStatus({ room }));
+        assert.equal(topology.revision, parsed ? "5" : "0");
+        return topology.members.map((m) => m.isReady);
+      };
+      assert.deepEqual(flags("inRoom"), [false, true, true]);
+      assert.deepEqual(flags("inRoom", false, false), [false, false, true]);
+      results.push(flags("hostLost"), flags("rejoining"));
+      if (parsed) results.push(flags("inRoom", true));
+    }
+    assert.deepEqual(results, Array(5).fill([false, false, false]), "v1 视图与旧快照在房主证据失效时都应清除 Ready");
+    assert.deepEqual(members.map((m) => m.isReady), [false, true, true]);
+    assert.deepEqual(view.members.map((m) => m.ready), [false, true, true]);
+  });
+
   await t.test("17. 隔离模拟预览模式：默认入口不展示模拟节点；打开后覆盖 1-6 台、未分配/部分/全部分配与零 IPC 调用", async () => {
     mod.PracticeRoomModule.resetRoomUiSessionForTests?.();
     setInvokeHandler(() => Promise.resolve({ ok: true, interfaces: [] }));

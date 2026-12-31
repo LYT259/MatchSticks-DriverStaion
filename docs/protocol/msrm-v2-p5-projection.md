@@ -56,7 +56,9 @@ projection.diagnostics   // 不进入 JSON 的诊断列表
 
 本机条目恒为 `online` / `localDirect`。本机在不在，是直接事实，不随房主失联变化。
 
-Ready 的来源只有一处：已确认的权威状态。房主端的权威在本机，恒有效。成员端的权威证据就是到房主的证据，`hostFresh` 为 false 时（房主失联、路径全断、指纹不一致、房间终结），任何成员都不再输出 Ready。没有本地快照的第三方成员不再沿用旧的 `readyMembers`；本机也一样，汇聚器的 `localReady` 要到 `poll` 才清，视图不等它，所以 poll 前后一致。这只改视图，不替汇聚器清 Ready（#611）。`buildFromV2` 另有一道兜底：`hostFresh` 为 false 时一律输出 `false`，即使调用方仍把 `ready` 传成 true。v1 的 `buildFromV1` 不在本次修改范围内。
+Ready 的来源只有一处：已确认的权威状态。房主端的权威在本机，恒有效。成员端的权威证据就是到房主的证据，`hostFresh` 为 false 时（房主失联、路径全断、指纹不一致、房间终结），任何成员都不再输出 Ready。没有本地快照的第三方成员不再沿用旧的 `readyMembers`；本机也一样，汇聚器的 `localReady` 要到 `poll` 才清，视图不等它，所以 poll 前后一致。这只改视图，不替汇聚器清 Ready（#611）。`buildFromV2` 另有一道兜底：`hostFresh` 为 false 时一律输出 `false`，即使调用方仍把 `ready` 传成 true。
+
+桌面 v1 也遵守这一约定（#629）。成员进入 `hostLost` 或 `rejoining` 后，`buildFromV1`、SwiftUI 和 Tauri 将本机与远端的 Ready 都显示为未准备，保留原快照。
 
 ## 4. 星形拓扑下各视角能看到什么
 

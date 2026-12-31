@@ -46,7 +46,8 @@ private struct RoomNode {
 /// 一座桥加一个观测补发失能帧的探针。`ports` 给了就带真实控制环（隔离端口）并走真实时钟，否则控制环不起、时间冻结。
 private func makeRoomNode(seed: UInt64, ports: (control: UInt16, response: UInt16, tcp: UInt16)? = nil,
                           now: (() -> Date)? = nil,
-                          roomClock: (any MatchRoomClock)? = nil) -> RoomNode {
+                          roomClock: (any MatchRoomClock)? = nil,
+                          wallClockNow: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 }) -> RoomNode {
     let client = DSClient()
     if let ports {
         client.updateConfig { configuration in
@@ -60,7 +61,7 @@ private func makeRoomNode(seed: UInt64, ports: (control: UInt16, response: UInt1
                             room: MatchRoomConfiguration(port: 0, bind: .loopback, timings: roomBridgeTimings,
                                                          tickInterval: 0.05, reconnectInterval: 0.2,
                                                          discoveryTimeout: 1.0, clock: roomClock ?? MatchRoomSystemClock(),
-                                                         random: roomBridgeRandom(seed)))
+                                                         random: roomBridgeRandom(seed), wallClockNow: wallClockNow))
     let probe = RoomDisableProbe()
     bridge.setDisableSenderForTest { probe.record($0) }
     return RoomNode(bridge: bridge, probe: probe)
@@ -441,8 +442,69 @@ private func roomBridgeReadyGateTests() {
 
 // MARK: ② 时间线：Auto → Transition → Teleop → 结束自动失能（成员侧，输出由用例注入）
 
+private func roomBridgeWallClockTests() {
+    let monotonic = RoomSteppingClock(5)
+    let wall = RoomSteppingClock(1_766_900_000.125)
+    var config = MatchRoomConfiguration(port: 0, bind: .loopback, clock: monotonic, random: roomBridgeRandom(628))
+    config.wallClockNow = { wall.now() }
+    let bridge = CoreBridge(now: { Date(timeIntervalSince1970: monotonic.now()) }, room: config)
+    defer {
+        _ = roomCall(bridge, "close_room")
+        bridge.stop()
+    }
+    guard roomCall(bridge, "host_create", ["hostName": "Host", "loopback": true, "port": 0]).ok else {
+        check(false, "#628 回环建房")
+        return
+    }
+    func expectStamps(room: String?, local: String?, _ label: String) {
+        let view = path(polledRoom(bridge), "view")
+        let me = (path(view, "members") as? [[String: Any]])?.first
+        for (key, value, expected) in [("room", path(view, "updatedAtMs"), room),
+                                      ("presence", path(me, "presence.updatedAtMs"), room),
+                                      ("robot", path(me, "robot.updatedAtMs"), local),
+                                      ("emergency", path(me, "emergency.updatedAtMs"), local)] {
+            check(expected.map { value as? String == $0 } ?? (value is NSNull),
+                  "#628 \(label) \(key) 实际 \(String(describing: value))，预期 \(expected ?? "null")")
+        }
+    }
+    let created = "1766900000125"
+    expectStamps(room: created, local: created, "建房")
+    wall.set(1_766_900_010.1256)
+    bridge.handleClientEvent(.commState(.searching))
+    expectStamps(room: created, local: "1766900010126", "墙钟前跳，只更新本机观测")
+    wall.set(1_766_899_000)
+    expectStamps(room: created, local: "1766900010126", "读视图不刷新时间戳")
+    feed(bridge, [.local(.joined(.host))])
+    expectStamps(room: "1766899000000", local: "1766900010126", "墙钟倒退，只更新房间")
+    wall.set(.nan)
+    bridge.handleClientEvent(.commState(.idle))
+    expectStamps(room: "1766899000000", local: nil, "无效本机时钟不能借用房间时间")
+    let readings: [Double] = [.nan, .infinity, -.infinity, -0.0001, 0x1p64 / 1000, 1e19, .greatestFiniteMagnitude, 0]
+    for (index, seconds) in readings.enumerated() {
+        wall.set(seconds)
+        feed(bridge, [.local(.joined(.host))])
+        bridge.handleClientEvent(.commState(index.isMultiple(of: 2) ? .searching : .idle))
+        let expected = seconds == 0 ? "0" : nil
+        expectStamps(room: expected, local: expected, "墙钟 \(seconds)")
+        check(!control(bridge).enabled && !roomConsent(bridge), "#628 墙钟异常不使能、不授予 Ready")
+    }
+    func heartbeatAge() -> Int? {
+        let status = try? JSONSerialization.jsonObject(with: Data(bridge.pollJSON().utf8))
+        return number(status, "heartbeatAgeMillis")
+    }
+    check(heartbeatAge() == 0, "#628 墙钟跳变不影响心跳")
+    monotonic.set(5.25)
+    check(heartbeatAge() == 250, "#628 心跳只跟随单调时钟")
+    expectStamps(room: "0", local: "0", "单调时钟推进不改观测")
+}
+
 private func roomBridgeTimelineTests() {
-    guard let pair = makeRoomPair() else { return }
+    roomBridgeWallClockTests()
+    let wall = RoomSteppingClock(1_766_900_000)
+    let clock = RoomSteppingClock(MatchRoomSystemClock().now())
+    guard let pair = makeRoomPair(member: { _ in
+        makeRoomNode(seed: 0xB0D2, roomClock: clock, wallClockNow: { wall.now() })
+    }) else { return }
     defer { pair.stopAll() }
     let node = pair.members[0]
     let member = node.bridge
@@ -461,6 +523,14 @@ private func roomBridgeTimelineTests() {
     check(runState(member) == "armed" && !control(member).enabled, "采纳同步开赛：armed，未到时刻不使能")
     check(number(roomView(member), "run.matchID") == 1, "局次号记下")
     check(controlsLocked(member) && bridgeStatus(member).configLocked, "武装即上运行态配置锁")
+
+    for seconds in [1_900_000_000.0, 1_600_000_000.0] {
+        wall.set(seconds)
+        check(number(roomView(member), "run.startIn") == 2 && !control(member).enabled,
+              "#628 墙钟前跳或倒退不改变武装倒计时和使能状态")
+    }
+    clock.set(clock.now() + 0.25)
+    check(path(roomView(member), "run.startIn") as? Double == 1.75, "#628 倒计时只随单调时钟推进")
 
     // 统一开赛时刻：过门禁后以房间站位、Autonomous 起跑
     feed(member, [.local(.matchStarted(bridgeMatch(1)))])
