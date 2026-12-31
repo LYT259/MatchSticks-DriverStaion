@@ -499,10 +499,10 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
         }
     }
 
-    private func pendingAbort() -> AIDenial? {
+    private func hasPendingAbort() -> Bool {
         condition.lock()
         defer { condition.unlock() }
-        return abortRequest
+        return abortRequest != nil
     }
 
     private func emit(_ result: AIJSON, final: Bool, failure: AIDenial? = nil) {
@@ -518,7 +518,9 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
 
     /// 走一拍。返回 true 表示试验已经收尾、最后一帧已经交出。每一拍都先看调用方与控制面的取消。
     private func step() -> Bool {
-        if let denial = pendingAbort() { return finish(denial) }
+        // 不在此快照 abortRequest 传给 finish()：若 abort() 正执行 plane.finishRunStep()，
+        // 必须由 finish() 等 abortInFlight 归零后再读最终归因，避免把先到的 halt/急停原因覆盖成 session_ended（#643）。
+        if hasPendingAbort() { return finish(nil) }
         if let denial = plane.runStepCancellation(session: session, generation: generation ?? 0) { return finish(denial) }
         if let wrapUp = plane.runStepOwnerWrapUp(session: session, generation: generation ?? 0) {
             return finish(nil, endReason: wrapUp)
@@ -550,7 +552,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
             ticks += 1
             if settled > request.settleTicks { phase = .arm }
             // 等待也可能很长（2 秒）：这期间对端没了就别再使能
-            return pendingAbort().map { finish($0) } ?? false
+            return hasPendingAbort() ? finish(nil) : false
         case .arm:
             let lease: AILeaseGuard.Lease
             do {
@@ -562,7 +564,7 @@ public final class AIRunStepEngine: AIIPCControlStream, @unchecked Sendable {
             }
             leaseID = lease.id
             // 中止请求可能恰好插在使能之前：使能之后立刻再看一眼，不留一段没人管的使能
-            if let denial = pendingAbort() { return finish(denial) }
+            if hasPendingAbort() { return finish(nil) }
             if let step = request.step {
                 do {
                     _ = try plane.writeNT(step.params, session: session, duringRunStep: true, generation: generation ?? 0)

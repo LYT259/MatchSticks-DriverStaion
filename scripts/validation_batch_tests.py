@@ -127,34 +127,45 @@ class BatchTests(unittest.TestCase):
     def test_same_contract_only_and_owner_recovery(self):
         def enter(kind="full", head=self.base, host="one"):
             return capture(state.claim, self.work, os.getpid(), head, kind, host).split()
-        lead, run = enter()
-        self.assertEqual("lead", lead)
-        self.assertEqual(["follow", run], enter())
-        with mock.patch.dict(os.environ, MATCHSTICKS_DS_WINDOWS_REF="beta",
-                             MATCHSTICKS_DS_LINUX_GITHUB_APPROVED="允许",
-                             MATCHSTICKS_DS_WINDOWS_WORKFLOW="full-validation.yml",
-                             MATCHSTICKS_DS_TEST_PORT_WAIT="14400",
-                             MATCHSTICKS_DS_BUILD_JOBS="4",
-                             MATCHSTICKS_DS_BUILD_NICE="10",
-                             CARGO_TARGET_DIR="/tmp/shared-cargo",
-                             PATH="/custom/a:" + os.environ.get("PATH", "")):
+        # 隔离外层 validate-all.sh --fresh / --stable 导出的 MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS=180
+        # 及外部残留的 MDS_SMOKE_FLOAT，避免基准 enter() 与覆写为 180 时契约相同而假失败。
+        base_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS", "MDS_SMOKE_FLOAT")
+        }
+        with mock.patch.dict(os.environ, base_env, clear=True):
+            lead, run = enter()
+            self.assertEqual("lead", lead)
             self.assertEqual(["follow", run], enter())
-        with mock.patch.dict(os.environ, MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS="180"):
+            with mock.patch.dict(os.environ, MATCHSTICKS_DS_WINDOWS_REF="beta",
+                                 MATCHSTICKS_DS_LINUX_GITHUB_APPROVED="允许",
+                                 MATCHSTICKS_DS_WINDOWS_WORKFLOW="full-validation.yml",
+                                 MATCHSTICKS_DS_TEST_PORT_WAIT="14400",
+                                 MATCHSTICKS_DS_BUILD_JOBS="4",
+                                 MATCHSTICKS_DS_BUILD_NICE="10",
+                                 CARGO_TARGET_DIR="/tmp/shared-cargo",
+                                 PATH="/custom/a:" + os.environ.get("PATH", "")):
+                self.assertEqual(["follow", run], enter())
+            with mock.patch.dict(os.environ, MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS="180"):
+                lead180, run180 = enter()
+                self.assertEqual("lead", lead180)
+                self.assertEqual(["follow", run180], enter())
+            with mock.patch.dict(os.environ, MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS="60"):
+                self.assertEqual("lead", enter()[0])
+            with mock.patch.dict(os.environ, MDS_SMOKE_FLOAT="different"):
+                self.assertEqual("lead", enter()[0])
+            for kw in (dict(kind="core"), dict(head="0"*40), dict(host="two"),
+                       dict(kind="fresh"), dict(kind="stable"), dict(kind="stable")):
+                self.assertEqual("lead", enter(**kw)[0])
+            state.finish(self.work, run, os.getpid(), 1)
+            self.assertEqual("1", capture(state.status, self.work, run, self.base))
+            new, run = enter()
+            self.assertEqual("lead", new)
+            owner = self.work / run / "owner.json"
+            state.write(owner, dict(state.read(owner), start="上次启动"))
+            with self.assertRaises(RuntimeError):
+                state.status(self.work, run, self.base)
             self.assertEqual("lead", enter()[0])
-        with mock.patch.dict(os.environ, MDS_SMOKE_FLOAT="different"):
-            self.assertEqual("lead", enter()[0])
-        for kw in (dict(kind="core"), dict(head="0"*40), dict(host="two"),
-                   dict(kind="fresh"), dict(kind="stable"), dict(kind="stable")):
-            self.assertEqual("lead", enter(**kw)[0])
-        state.finish(self.work, run, os.getpid(), 1)
-        self.assertEqual("1", capture(state.status, self.work, run, self.base))
-        new, run = enter()
-        self.assertEqual("lead", new)
-        owner = self.work / run / "owner.json"
-        state.write(owner, dict(state.read(owner), start="上次启动"))
-        with self.assertRaises(RuntimeError):
-            state.status(self.work, run, self.base)
-        self.assertEqual("lead", enter()[0])
 
     def test_attach_supersedes_older_beta_runner_only(self):
         self.assertEqual("full", self.call("begin", self.base, "--merge"))
