@@ -132,3 +132,111 @@ fn negative_controls_reject_unknown_fields_and_missing_icons() {
         "反向对照失败：缺失图标必须被拦截"
     );
 }
+
+/// 根据 Linux 打包安装目标（如 `/usr/lib/matchsticks-driver-station/libDSCoreFFI.so`）
+/// 推导 `/usr/bin/<exe>` 对应的 `$ORIGIN` 相对 rpath。
+fn compute_origin_relative_rpath(installed_so: &Path) -> Result<String, String> {
+    let raw = installed_so
+        .to_str()
+        .ok_or_else(|| "安装路径不是合法 UTF-8".to_string())?;
+    if !raw.starts_with("/usr/") {
+        return Err(format!("Linux 打包 .so 安装路径必须位于 /usr/ 下：{raw}"));
+    }
+    let parent = installed_so
+        .parent()
+        .and_then(Path::to_str)
+        .ok_or_else(|| format!("缺少父目录：{raw}"))?;
+    let rel_under_usr = parent
+        .strip_prefix("/usr/")
+        .ok_or_else(|| format!("无法剥离 /usr/ 前缀：{parent}"))?;
+    if rel_under_usr.is_empty() || rel_under_usr.split('/').any(|seg| seg.is_empty() || seg == "..") {
+        return Err(format!("非法安装子目录：{parent}"));
+    }
+    Ok(format!("$ORIGIN/../{rel_under_usr}"))
+}
+
+#[test]
+fn linux_rpath_matches_packaged_ffi_layout_and_pipeline_scripts_exist() {
+    let base_val = read_json("tauri.conf.json");
+    let linux_overlay = read_json("tauri.linux.conf.json");
+    let linux_cfg: Config = serde_json::from_value(merge_configs(&base_val, &linux_overlay))
+        .expect("Linux 合并配置必须通过 Tauri v2 Config 解析");
+
+    let build_rs_path = manifest_dir().join("build.rs");
+    let build_rs = std::fs::read_to_string(&build_rs_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", build_rs_path.display()));
+
+    // build.rs 严禁硬编码绝对开发者路径
+    for forbidden in ["/home/", "/Users/", "/root/", "C:\\Users\\"] {
+        assert!(
+            !build_rs.contains(forbidden),
+            "build.rs 不得包含绝对开发者路径片段：{forbidden}"
+        );
+    }
+
+    // tauri.linux.conf.json 中每个 .so 安装目录都必须被 build.rs 的 $ORIGIN rpath 覆盖
+    assert!(
+        !linux_cfg.bundle.linux.deb.files.is_empty(),
+        "Linux deb.files 不能为空"
+    );
+    assert_eq!(
+        linux_cfg.bundle.linux.deb.files, linux_cfg.bundle.linux.appimage.files,
+        "Linux deb.files 与 appimage.files 必须保持完全一致"
+    );
+    for installed_dest in linux_cfg.bundle.linux.deb.files.keys() {
+        let expected_origin = compute_origin_relative_rpath(installed_dest)
+            .expect("Linux 打包 FFI 目标路径必须可推导 $ORIGIN 相对 rpath");
+        let expected_rpath_arg = format!("-Wl,-rpath,$ORIGIN:{expected_origin}");
+        assert!(
+            build_rs.contains(&expected_rpath_arg),
+            "build.rs 缺少与 {} 对齐的相对 rpath 参数 {}",
+            installed_dest.display(),
+            expected_rpath_arg
+        );
+    }
+
+    // 确认 Linux 打包与链接审计流水线脚本在仓库根落盘
+    let repo_root = manifest_dir()
+        .parent()
+        .and_then(Path::parent)
+        .expect("manifest_dir 位于 <repo>/app/src-tauri")
+        .to_path_buf();
+    for rel in [
+        "scripts/build-tauri-linux.sh",
+        "scripts/test-tauri-linux-bundle.sh",
+        "app/scripts/stage-ffi-bundle.mjs",
+        "app/scripts/verify-linux-bundle.mjs",
+    ] {
+        assert!(
+            repo_root.join(rel).is_file(),
+            "缺少 Linux 打包与链接审计流水线文件：{rel}"
+        );
+    }
+}
+
+#[test]
+fn negative_control_detects_linux_rpath_layout_mismatch() {
+    let valid = compute_origin_relative_rpath(Path::new(
+        "/usr/lib/matchsticks-driver-station/libDSCoreFFI.so",
+    ))
+    .expect("合法 /usr/lib 路径应推导成功");
+    assert_eq!(valid, "$ORIGIN/../lib/matchsticks-driver-station");
+
+    let drifted = compute_origin_relative_rpath(Path::new(
+        "/usr/lib/other-product/libDSCoreFFI.so",
+    ))
+    .expect("漂移路径应推导出不同 rpath");
+    assert_ne!(
+        drifted, "$ORIGIN/../lib/matchsticks-driver-station",
+        "反向对照失败：安装目录漂移必须导致 rpath 对齐校验不匹配"
+    );
+
+    assert!(
+        compute_origin_relative_rpath(Path::new("/home/builder/libDSCoreFFI.so")).is_err(),
+        "反向对照失败：非 /usr/ 下的开发者目录必须被拒绝"
+    );
+    assert!(
+        compute_origin_relative_rpath(Path::new("/usr/lib/../etc/libDSCoreFFI.so")).is_err(),
+        "反向对照失败：含 .. 的路径穿越必须被拒绝"
+    );
+}
