@@ -675,10 +675,7 @@ private func roomStatusContractLiveLoopbackAndCABITests() {
 // MARK: 6. 静态安全守卫
 
 private func roomStatusContractSafetyGuardsTests() {
-    let root = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
+    let root = dsTestsRepoRoot()
     let contractPath = root.appendingPathComponent("Sources/DSCoreFFI/RoomStatusContract.swift")
     guard let source = try? String(contentsOf: contractPath, encoding: .utf8) else {
         check(false, "RoomStatusContract.swift is readable")

@@ -213,6 +213,8 @@ if [ "$PLATFORM" != "macOS" ] && [ -f Package.resolved ] && [ -e .git ] && comma
 fi
 
 # 实体 Linux 归档目录（无 .git）在常规 full/core 模式下尝试受控增量编译缓存（非阻塞锁，冲突自动回退原地编译；ADR-0035）。
+# 防止调用方残留的 MATCHSTICKS_DS_SOURCE_ROOT 污染正常路径；仅在命中 Linux 增量缓存构建时由本脚本显式绑定到当前归档根目录（#658）。
+unset MATCHSTICKS_DS_SOURCE_ROOT
 CORE_LINUX_CACHE_USED=0
 CORE_EXTRA_LD_PATH=""
 if [ "$PLATFORM" = "Linux" ] && [ "${MATCHSTICKS_DS_LINUX_INCREMENTAL_CACHE:-0}" = "1" ] \
@@ -248,7 +250,7 @@ if [ "$PLATFORM" = "Linux" ] && [ "${MATCHSTICKS_DS_LINUX_INCREMENTAL_CACHE:-0}"
         [ -d "$cache_src/.build" ] && cache_hit=true
         mkdir -p "$cache_src"
         rsync -a --delete --checksum \
-            --exclude '.build' --exclude 'swiftpm-cache' --exclude 'clang-module-cache' --exclude 'Package.resolved' \
+            --exclude '.git' --exclude '.build' --exclude 'swiftpm-cache' --exclude 'clang-module-cache' --exclude 'Package.resolved' \
             "$PWD/" "$cache_src/"
         (
             cd "$cache_src"
@@ -268,6 +270,9 @@ if [ "$PLATFORM" = "Linux" ] && [ "${MATCHSTICKS_DS_LINUX_INCREMENTAL_CACHE:-0}"
         release_linux_cache_lock
         CORE_LINUX_CACHE_USED=1
         CORE_EXTRA_LD_PATH="$BIN"
+        # 缓存产物编译自共享 cache_src，运行期把源码静态守卫根目录显式钉回本次独立归档目录 $PWD，
+        # 避免放锁后其他并发会话改写 cache_src 污染当前测试进程（#658）。
+        export MATCHSTICKS_DS_SOURCE_ROOT="$PWD"
         printf 'MDS_METRICS {"schema":1,"event":"build_cache","cache":"linux_incremental","hit":%s,"pid":%s}\n' \
             "$cache_hit" "$$" >&2 || true
         if [ -n "${MATCHSTICKS_DS_METRICS_FILE:-}" ]; then

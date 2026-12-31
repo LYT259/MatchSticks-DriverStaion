@@ -1947,10 +1947,7 @@ func roomSourceSlice(_ raw: String, from start: String, to end: String) -> Strin
 }
 
 private func roomTransportSourceSlice(from start: String, to end: String) -> String? {
-    let url = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()   // Tests/DSCoreTests
-        .deletingLastPathComponent()   // Tests
-        .deletingLastPathComponent()   // 包根
+    let url = dsTestsRepoRoot()
         .appendingPathComponent("Sources/DSCore/MatchRoomTransport.swift")
     guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
     return roomSourceSlice(raw, from: start, to: end)

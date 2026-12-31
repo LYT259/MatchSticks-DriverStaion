@@ -630,10 +630,7 @@ func matchRoomRequestIDTests() {
 
     // 房主与成员端的请求号计数都走同一条回绕规则。两份状态机里不许再有裸的 +1：
     // 数到 UInt32.max 时它会溢出——调试构建直接崩溃，发布构建回绕到 0，而 0 固定属于心跳。
-    let sources = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()   // Tests/DSCoreTests
-        .deletingLastPathComponent()   // Tests
-        .deletingLastPathComponent()   // 包根
+    let sources = dsTestsRepoRoot()
         .appendingPathComponent("Sources/DSCore")
     for file in ["MatchRoomHost.swift", "MatchRoomClient.swift"] {
         guard let text = try? String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8) else {
@@ -805,10 +802,7 @@ func matchRoomSafetyBoundaryTests() {
         "V2Transport.swift:2: references clearEmergency",
     ], "the MSRM v2 transport guard catches force-enable and emergency clear operations")
 
-    let sources = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()   // Tests/DSCoreTests
-        .deletingLastPathComponent()   // Tests
-        .deletingLastPathComponent()   // 包根
+    let sources = dsTestsRepoRoot()
         .appendingPathComponent("Sources/DSCore")
     let present = ((try? FileManager.default.contentsOfDirectory(at: sources, includingPropertiesForKeys: nil)) ?? [])
         .filter { $0.lastPathComponent.hasPrefix("MatchRoom") && $0.pathExtension == "swift" }

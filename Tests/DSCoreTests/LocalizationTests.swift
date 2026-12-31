@@ -142,10 +142,7 @@ func enTableTests() {
 #if DEBUG
 /// 运行时加载的英文表必须与当前源码树 en.lproj/Localizable.strings 逐键一致（防旧资源包副本、空表或解析遗漏）。
 func localizationRuntimeTableTests() {
-    let root = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
+    let root = dsTestsRepoRoot()
     let sourceURL = root.appendingPathComponent("Sources/DSCore/Resources/en.lproj/Localizable.strings")
     guard let sourceText = try? String(contentsOf: sourceURL, encoding: .utf8) else {
         check(false, "源码 en.lproj/Localizable.strings 必须可读")
@@ -168,10 +165,7 @@ func localizationRuntimeTableTests() {
 #endif
 
 func localizationSourceCoverageTests() {
-    let root = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
+    let root = dsTestsRepoRoot()
     let sources = root.appendingPathComponent("Sources")
     let tableURL = root.appendingPathComponent(
         "Sources/DSCore/Resources/en.lproj/Localizable.strings"
@@ -302,10 +296,7 @@ func localizationNoDuplicateKeysTests() {
         check(false, "#510 合成目录夹具构造失败：\(error)")
     }
 
-    let root = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
+    let root = dsTestsRepoRoot()
     let stringsFiles = findStringsFilesForDuplicateCheck(in: root)
     check(!stringsFiles.isEmpty, "#463 防呆：至少扫描到一个 .strings 文件（路径解析失败时不允许空跑判绿）")
     check(stringsFiles.contains { $0.path.hasSuffix("Sources/DSCore/Resources/en.lproj/Localizable.strings") },

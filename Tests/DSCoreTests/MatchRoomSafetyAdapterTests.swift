@@ -1611,10 +1611,7 @@ private func safetyAdapterEnclosingFunctions(_ text: String, needle: String) -> 
 }
 
 private func verifySafetyAdapterStaticGuard() {
-    let root = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
+    let root = dsTestsRepoRoot()
     let adapterPath = root.appendingPathComponent("Sources/DSCoreFFI/MatchRoomSafetyAdapter.swift")
     guard let source = try? String(contentsOf: adapterPath, encoding: .utf8) else {
         check(false, "读取 MatchRoomSafetyAdapter.swift 失败")
@@ -2737,10 +2734,7 @@ func matchRoomSafetyWallClockDomainTests() {
 }
 
 private func verifySafetyAdapterWallClockGuard() {
-    let root = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
+    let root = dsTestsRepoRoot()
     guard let source = try? String(contentsOf: root.appendingPathComponent("Sources/DSCoreFFI/MatchRoomSafetyAdapter.swift"), encoding: .utf8) else {
         check(false, "读取 MatchRoomSafetyAdapter.swift 失败")
         return
