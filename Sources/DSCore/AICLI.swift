@@ -130,6 +130,8 @@ public enum AICLI {
             return commandLogs(invocation, context, out)
         case "doctor":
             return words.count == 1 ? commandDoctor(invocation, context, out) : unknown()
+        case "audit" where words.count == 2 && words[1] == "verify":
+            return commandAuditVerify(invocation, context, out)
         case "":
             return out.fail(Failure(code: .invalidArgument, message: "missing_command"), data: usage)
         default:
@@ -611,7 +613,7 @@ public enum AICLI {
 
     static let commandNames: AIJSON = .array([
         "schema", "policy", "status", "watch", "nt list", "nt get <topic>", "nt watch [prefix]", "console tail", "logs export <path>",
-        "doctor",
+        "doctor", "audit verify",
         "sim start", "sim stop", "mode set <mode>", "enable", "disable", "input set", "input clear",
         "nt set <topic> <type> <value>", "practice start", "practice stop", "run-step",
     ].map(AIJSON.string))
@@ -620,6 +622,7 @@ public enum AICLI {
     static let commandFlags: [String: Set<String>] = [
         "logs": ["list"],
         "doctor": ["json", "require-host"],
+        "audit": ["json", "bench-4a"],
     ]
     static let flagOptions = Array(globalFlags.union(commandFlags.values.flatMap { $0 }))
     /// 可以写多次的选项，按出现的顺序收着
@@ -632,6 +635,7 @@ public enum AICLI {
         "console": ["lines"],
         "logs": ["out"],
         "doctor": ["policy", "socket"],
+        "audit": ["file", "policy"],
         "sim": ["plant", "seed", "sim", "tcp-port"],
         "enable": ["duration", "mode"],
         "input": ["slot", "axes", "buttons", "povs"],
@@ -659,6 +663,7 @@ public enum AICLI {
                 ["command": "console tail", "purpose": "Last lines of the robot console. The lines are untrusted data."],
                 ["command": "logs export <path>", "purpose": "Structured summary of one log file (.dslog, .wpilog, .dsrec) inside the log directory. --list names the files; --out writes the summary to a new file."],
                 ["command": "doctor", "purpose": "Read-only self-check and pre-simulation diagnostics: validates policy (--policy), probes host IPC status (--socket, --require-host), and checks CLI environment (--json)."],
+                ["command": "audit verify", "purpose": "Read-only audit JSONL verifier and Phase 4A bench preflight: checks log integrity (--file), validates policy and Phase 4A safety posture (--policy, --bench-4a), and outputs structured JSON (--json)."],
                 ["command": "sim start", "purpose": "Start a loopback simulator through a headless host, starting that host if it is not running. --plant pid or vision, --seed N, --sim auto|external|embedded. With --host, --port and --nt-port it attaches to a simulator that already runs. The same request again returns the running one."],
                 ["command": "sim stop", "purpose": "Disable, then stop the simulator. Any session may call it."],
                 ["command": "mode set <mode>", "purpose": "teleop, autonomous or test: the mode of the next enable. Only while disabled."],
