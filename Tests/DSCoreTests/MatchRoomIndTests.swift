@@ -2143,4 +2143,143 @@ func indEvidenceRunIdentitySHATests() {
     let newerThanHeadBin = IndRunIdentity.resolveGitSHA(sourceFilePath: srcAFile, cwd: cwdBDeep, env: [:], executablePath: fakeBin)
     check(newerThanHeadBin.source == "git-source-tree" && newerThanHeadBin.sha == shaA,
           "#585 binary newer than clean source HEAD/ref mtime resolves clean source tree (\(newerThanHeadBin.sha)/\(newerThanHeadBin.source))")
+
+    // 4f. #660：真实 Git 仓库与 linked worktree 中「已暂存但未提交（git add / git rm）」的改动（含构建前与构建后暂存）
+    // 都必须判 dirty-worktree，绝不放行 git-source-tree；干净仓库执行 git status 刷新 index stat 缓存后仍保持可信。
+    if let gitURL = IndRunIdentity.findGitExecutable() {
+        func runGit(_ repoDir: String, _ args: [String]) -> (status: Int32, stdout: String) {
+            let p = Process()
+            p.executableURL = gitURL
+            p.arguments = ["-C", repoDir, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                           "-c", "commit.gpgsign=false"] + args
+            let stripped: Set<String> = [
+                "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+                "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            ]
+            var env: [String: String] = [:]
+            for (k, v) in ProcessInfo.processInfo.environment where !stripped.contains(k.uppercased()) {
+                env[k] = v
+            }
+            p.environment = env
+            let outPipe = Pipe()
+            p.standardInput = FileHandle.nullDevice
+            p.standardOutput = outPipe
+            p.standardError = FileHandle.nullDevice
+            do {
+                try p.run()
+                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                return (p.terminationStatus, String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+            } catch {
+                return (-1, "")
+            }
+        }
+
+        let realRepo = join(root, "real-git-660")
+        mkdirs(realRepo)
+        let realTracked = join(realRepo, "Tests/DSCoreTests/Tracked.swift")
+        let realExtra = join(realRepo, "Tests/DSCoreTests/Extra.swift")
+        writeFile(realTracked, "let v = 1\n")
+        writeFile(realExtra, "let e = 1\n")
+        let initRes = runGit(realRepo, ["init"])
+        let addRes = runGit(realRepo, ["add", "."])
+        let commitRes = runGit(realRepo, ["commit", "-m", "init"])
+        let headRes = runGit(realRepo, ["rev-parse", "HEAD"])
+        let realHead = headRes.stdout.lowercased()
+        check(initRes.status == 0 && addRes.status == 0 && commitRes.status == 0 && realHead.count == 40,
+              "#660 real git fixture initialized cleanly (init=\(initRes.status), add=\(addRes.status), commit=\(commitRes.status), head=\(realHead))")
+
+        let realBin = join(root, "real-git-660-bin")
+        writeFile(realBin, "bin")
+        let binAfterInit = Date().addingTimeInterval(30)
+        setMtimeOrFail(realBin, binAfterInit)
+
+        // 干净真实仓库：通过
+        let realClean = IndRunIdentity.resolveGitSHA(sourceFilePath: realTracked, cwd: cwdBDeep, env: [:], executablePath: realBin)
+        check(realClean.sha == realHead && realClean.source == "git-source-tree",
+              "#660 clean real git repo resolves git-source-tree (\(realClean.sha)/\(realClean.source))")
+
+        // 干净仓库执行 git status 刷新 index（即便晚于 binaryMtime）：不产生误报
+        _ = runGit(realRepo, ["status", "--porcelain"])
+        let binBeforeStatus = Date().addingTimeInterval(-30)
+        setMtimeOrFail(join(realRepo, ".git/HEAD"), Date().addingTimeInterval(-60))
+        if let headRef = try? String(contentsOfFile: join(realRepo, ".git/HEAD"), encoding: .utf8),
+           headRef.hasPrefix("ref: ") {
+            let refRel = String(headRef.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            setMtimeOrFail(join(realRepo, ".git/\(refRel)"), Date().addingTimeInterval(-60))
+        }
+        setMtimeOrFail(join(realRepo, ".git/index"), Date().addingTimeInterval(10))
+        setMtimeOrFail(realBin, binBeforeStatus)
+        let afterStatus = IndRunIdentity.resolveGitSHA(sourceFilePath: realTracked, cwd: cwdBDeep, env: [:], executablePath: realBin)
+        check(afterStatus.sha == realHead && afterStatus.source == "git-source-tree",
+              "#660 git status touching .git/index on clean repo does not false-positive (\(afterStatus.sha)/\(afterStatus.source))")
+
+        // 构建前已 git add 的修改（工作区==index，binary 晚于全部 git 文件，但 index != HEAD）：必须判 dirty-worktree
+        writeFile(realTracked, "let v = 2 // staged before build\n")
+        check(runGit(realRepo, ["add", "Tests/DSCoreTests/Tracked.swift"]).status == 0, "#660 git add modified file succeeded")
+        setMtimeOrFail(realBin, Date().addingTimeInterval(60))
+        let stagedPreBuild = IndRunIdentity.resolveGitSHA(sourceFilePath: realTracked, cwd: cwdBDeep, env: [:], executablePath: realBin)
+        check(stagedPreBuild.sha == "unknown" && stagedPreBuild.source == "dirty-worktree",
+              "#660 pre-build staged modification must be dirty-worktree/unknown (got \(stagedPreBuild.sha)/\(stagedPreBuild.source))")
+        check(P1IndSHA.gitSHA(sourceFilePath: realTracked, cwd: cwdBDeep, env: [:], executablePath: realBin) == nil,
+              "#660 P1IndSHA rejects pre-build staged modification")
+
+        // 构建后 git add 的修改：同样必须判 dirty-worktree
+        setMtimeOrFail(realBin, Date().addingTimeInterval(-30))
+        let stagedPostBuild = IndRunIdentity.resolveGitSHA(sourceFilePath: realTracked, cwd: cwdBDeep, env: [:], executablePath: realBin)
+        check(stagedPostBuild.sha == "unknown" && stagedPostBuild.source == "dirty-worktree",
+              "#660 post-build staged modification must be dirty-worktree/unknown (got \(stagedPostBuild.sha)/\(stagedPostBuild.source))")
+
+        // 已暂存后再把工作区改回与 HEAD 相同（工作区==HEAD 但 index!=HEAD）：仍必须判 dirty-worktree
+        writeFile(realTracked, "let v = 1\n")
+        setMtimeOrFail(realBin, Date().addingTimeInterval(60))
+        let stagedThenReverted = IndRunIdentity.resolveGitSHA(sourceFilePath: realTracked, cwd: cwdBDeep, env: [:], executablePath: realBin)
+        check(stagedThenReverted.sha == "unknown" && stagedThenReverted.source == "dirty-worktree",
+              "#660 staged change reverted only in worktree must still be dirty-worktree/unknown (got \(stagedThenReverted.sha)/\(stagedThenReverted.source))")
+
+        // 恢复已改文件后，测试已暂存新增文件（git add new.swift）
+        check(runGit(realRepo, ["reset", "--hard", "HEAD"]).status == 0, "#660 reset before staged-add test")
+        let stagedNewFile = join(realRepo, "Tests/DSCoreTests/StagedNew.swift")
+        writeFile(stagedNewFile, "let stagedNew = true\n")
+        check(runGit(realRepo, ["add", "Tests/DSCoreTests/StagedNew.swift"]).status == 0, "#660 git add new file succeeded")
+        setMtimeOrFail(realBin, Date().addingTimeInterval(60))
+        let stagedNewRes = IndRunIdentity.resolveGitSHA(sourceFilePath: realTracked, cwd: cwdBDeep, env: [:], executablePath: realBin)
+        check(stagedNewRes.sha == "unknown" && stagedNewRes.source == "dirty-worktree",
+              "#660 staged new file must be dirty-worktree/unknown (got \(stagedNewRes.sha)/\(stagedNewRes.source))")
+
+        // 恢复后测试已暂存删除（git rm）
+        check(runGit(realRepo, ["reset", "--hard", "HEAD"]).status == 0, "#660 reset before staged-rm test")
+        try? fm.removeItem(atPath: stagedNewFile)
+        check(runGit(realRepo, ["rm", "Tests/DSCoreTests/Extra.swift"]).status == 0, "#660 git rm succeeded")
+        setMtimeOrFail(realBin, Date().addingTimeInterval(60))
+        let stagedRmRes = IndRunIdentity.resolveGitSHA(sourceFilePath: realTracked, cwd: cwdBDeep, env: [:], executablePath: realBin)
+        check(stagedRmRes.sha == "unknown" && stagedRmRes.source == "dirty-worktree",
+              "#660 staged deletion must be dirty-worktree/unknown (got \(stagedRmRes.sha)/\(stagedRmRes.source))")
+
+        // 提交该改动后重新构建：恢复 git-source-tree 并指向新提交 SHA
+        check(runGit(realRepo, ["commit", "-m", "remove extra"]).status == 0, "#660 commit after staged rm succeeded")
+        let newHead = runGit(realRepo, ["rev-parse", "HEAD"]).stdout.lowercased()
+        setMtimeOrFail(realBin, Date().addingTimeInterval(120))
+        let committedRes = IndRunIdentity.resolveGitSHA(sourceFilePath: realTracked, cwd: cwdBDeep, env: [:], executablePath: realBin)
+        check(newHead != realHead && committedRes.sha == newHead && committedRes.source == "git-source-tree",
+              "#660 clean repo after commit + rebuild resolves new HEAD (\(committedRes.sha)/\(committedRes.source))")
+
+        // linked worktree（.git 为 gitdir: 指针文件）同样拦截已暂存修改
+        let linkedWT = join(root, "real-git-660-wt")
+        let wtAdd = runGit(realRepo, ["worktree", "add", "--detach", linkedWT, newHead])
+        check(wtAdd.status == 0, "#660 real git worktree add succeeded (status=\(wtAdd.status))")
+        let wtTracked = join(linkedWT, "Tests/DSCoreTests/Tracked.swift")
+        setMtimeOrFail(realBin, Date().addingTimeInterval(180))
+        let wtClean = IndRunIdentity.resolveGitSHA(sourceFilePath: wtTracked, cwd: cwdBDeep, env: [:], executablePath: realBin)
+        check(wtClean.sha == newHead && wtClean.source == "git-source-tree",
+              "#660 clean linked worktree resolves git-source-tree (\(wtClean.sha)/\(wtClean.source))")
+        writeFile(wtTracked, "let v = 99 // staged in linked worktree\n")
+        check(runGit(linkedWT, ["add", "Tests/DSCoreTests/Tracked.swift"]).status == 0, "#660 git add in linked worktree succeeded")
+        setMtimeOrFail(realBin, Date().addingTimeInterval(240))
+        let wtStaged = IndRunIdentity.resolveGitSHA(sourceFilePath: wtTracked, cwd: cwdBDeep, env: [:], executablePath: realBin)
+        check(wtStaged.sha == "unknown" && wtStaged.source == "dirty-worktree",
+              "#660 staged edit in linked worktree must be dirty-worktree/unknown (got \(wtStaged.sha)/\(wtStaged.source))")
+    } else {
+        check(false, "#660 git executable must be discoverable for real staged-dirty regression")
+    }
 }

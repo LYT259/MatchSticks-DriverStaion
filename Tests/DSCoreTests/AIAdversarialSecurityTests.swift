@@ -48,13 +48,22 @@ private func aiAdvAudit(_ rig: AIPhase2Rig) -> [AIAuditRecord] {
 }
 
 private func aiAdvAuditIsContiguous(_ rig: AIPhase2Rig) -> Bool {
-    guard let audit = rig.host.audit, let records = try? audit.read(), !records.isEmpty,
-          let exported = try? audit.exportJSONL() else { return false }
-    let sequences = records.map(\.sequence).sorted()
-    let expected = Array(Int64(1)...Int64(records.count))
-    let lines = String(decoding: exported, as: UTF8.self).split(separator: "\n")
-    return sequences == expected && lines.count == records.count
-        && lines.allSatisfy { (try? AIJSON.decode(Data($0.utf8))) != nil }
+    // 单次持锁快照（#661）：通过一次 exportJSONL() 读取全部记录，避免 audit.read() 与 exportJSONL()
+    // 两次独立读取之间并发落入会话结束审计导致条数错位。
+    guard let audit = rig.host.audit, let exported = try? audit.exportJSONL() else { return false }
+    let text = String(decoding: exported, as: UTF8.self)
+    guard !text.isEmpty, text.hasSuffix("\n") else { return false }
+    let lines = text.dropLast().split(separator: "\n", omittingEmptySubsequences: false)
+    guard !lines.isEmpty else { return false }
+    var sequences: [Int64] = []
+    sequences.reserveCapacity(lines.count)
+    for line in lines {
+        guard !line.isEmpty,
+              let json = try? AIJSON.decode(Data(line.utf8)),
+              let record = AIAuditRecord.fromJSON(json) else { return false }
+        sequences.append(record.sequence)
+    }
+    return sequences == Array(Int64(1)...Int64(sequences.count))
 }
 
 private func aiAdvIsDenial(_ denial: AIDenial?, _ code: AIErrorCode, _ reason: String? = nil) -> Bool {
@@ -779,10 +788,11 @@ private func aiAdversarialProcessAndLeaseFailureTests() {
     expired.close()
     check(aiAdvWait {
         let records = aiAdvAudit(rig).filter { $0.action == "control.disable" }
-        return ["session_ended", "lease_renewal_overdue"].allSatisfy { reason in
-            records.contains { $0.reason == reason }
-        }
-    }, "process death, socket loss and lease expiry all leave durable disable audit records")
+        return rig.host.activeSessionCount == 1
+            && ["session_ended", "lease_renewal_overdue"].allSatisfy { reason in
+                records.contains { $0.reason == reason }
+            }
+    }, "process death, socket loss and lease expiry all leave durable disable audit records and release the session")
     check(aiAdvAuditIsContiguous(rig),
           "the complete failure audit is valid JSONL with contiguous sequence numbers from 1")
 }
