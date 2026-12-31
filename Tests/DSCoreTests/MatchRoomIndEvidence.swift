@@ -715,14 +715,20 @@ enum IndRunIdentity {
     }
 
     /// 跟踪文件脏改动检测：
-    /// 1) 离线解析 .git/index，比对工作区相对暂存区的未合并项、文件缺失、尺寸与 git blob SHA-1；
-    /// 2) 对包含真实对象库（commonDir/objects）的仓库，再校验暂存区（index）相对 HEAD 树是否一致
-    ///    （git diff-index --quiet --cached HEAD --），拦截已 git add 但未提交的改/增/删（#660）。
-    /// index 缺失/损坏或对象库存在但无法确认 index==HEAD 时一律 fail-closed 判脏。
+    /// 1) 校验 .git/index 存在且结构完整（缺失或损坏一律 fail-closed 判脏）；
+    /// 2) 对包含真实对象库（commonDir/objects）的仓库，通过只读 git status（--no-optional-locks
+    ///    --porcelain=v1 --untracked-files=no --ignore-submodules=all）一次核对「HEAD ↔ 暂存区 ↔ 工作区」，
+    ///    既拦截构建前/后已 git add 或 git rm 但未提交的改动（#660），又正确遵循 Windows core.autocrlf / .gitattributes；
+    /// 3) 对不含对象库的轻量单测夹具，继续走纯 Swift 离线 .git/index blob SHA-1 比对。
     private static func workTreeHasUncommittedChanges(workTreeRoot: String, gitDir: String, commonDir: String) -> Bool {
         let indexPath = (gitDir as NSString).appendingPathComponent("index")
         guard let entries = parseIndexEntries(at: indexPath) else { return true }
         let fm = FileManager.default
+        let objectsDir = (commonDir as NSString).appendingPathComponent("objects")
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: objectsDir, isDirectory: &isDir), isDir.boolValue {
+            return realGitRepoHasTrackedChanges(workTreeRoot: workTreeRoot, gitDir: gitDir)
+        }
         for entry in entries {
             if entry.skipWorktree || entry.intentToAdd { continue }
             if entry.stage != 0 { return true }
@@ -743,7 +749,7 @@ enum IndRunIdentity {
                   content.count == Int(entry.size) else { return true }
             if gitBlobSHA1(ofData: content) != entry.blobSHA1 { return true }
         }
-        return indexHasStagedChangesAgainstHead(workTreeRoot: workTreeRoot, gitDir: gitDir, commonDir: commonDir)
+        return false
     }
 
     static func findGitExecutable(env: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
@@ -779,22 +785,15 @@ enum IndRunIdentity {
         return nil
     }
 
-    private static func indexHasStagedChangesAgainstHead(workTreeRoot: String, gitDir: String, commonDir: String) -> Bool {
-        let fm = FileManager.default
-        let objectsDir = (commonDir as NSString).appendingPathComponent("objects")
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: objectsDir, isDirectory: &isDir), isDir.boolValue else {
-            // 仅含 HEAD/refs/index 的轻量单测夹具不含对象库，保留纯离线 index 校验。
-            return false
-        }
+    private static func realGitRepoHasTrackedChanges(workTreeRoot: String, gitDir: String) -> Bool {
         guard let gitURL = findGitExecutable() else {
-            // 真实 Git 仓库却无法执行 git 核对暂存区与 HEAD 一致性：fail-closed 判脏。
+            // 真实 Git 仓库却无法执行 git 核对暂存区与工作区一致性：fail-closed 判脏。
             return true
         }
         let process = Process()
         process.executableURL = gitURL
-        process.arguments = ["--git-dir", gitDir, "--work-tree", workTreeRoot,
-                             "diff-index", "--quiet", "--cached", "HEAD", "--"]
+        process.arguments = ["--no-optional-locks", "--git-dir", gitDir, "--work-tree", workTreeRoot,
+                             "status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=all"]
         let strippedKeys: Set<String> = [
             "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
             "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -804,13 +803,15 @@ enum IndRunIdentity {
             cleanEnv[k] = v
         }
         process.environment = cleanEnv
+        let stdout = Pipe()
         process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
+        process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
         do {
             try process.run()
+            let data = stdout.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            return process.terminationStatus != 0
+            return process.terminationStatus != 0 || !data.isEmpty
         } catch {
             return true
         }

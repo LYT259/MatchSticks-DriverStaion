@@ -2230,6 +2230,13 @@ func indEvidenceRunIdentitySHATests() {
         check(stagedPostBuild.sha == "unknown" && stagedPostBuild.source == "dirty-worktree",
               "#660 post-build staged modification must be dirty-worktree/unknown (got \(stagedPostBuild.sha)/\(stagedPostBuild.source))")
 
+        // 已暂存后再把工作区改回与 HEAD 相同（工作区==HEAD 但 index!=HEAD）：仍必须判 dirty-worktree
+        writeFile(realTracked, "let v = 1\n")
+        setMtimeOrFail(realBin, Date().addingTimeInterval(60))
+        let stagedThenReverted = IndRunIdentity.resolveGitSHA(sourceFilePath: realTracked, cwd: cwdBDeep, env: [:], executablePath: realBin)
+        check(stagedThenReverted.sha == "unknown" && stagedThenReverted.source == "dirty-worktree",
+              "#660 staged change reverted only in worktree must still be dirty-worktree/unknown (got \(stagedThenReverted.sha)/\(stagedThenReverted.source))")
+
         // 恢复已改文件后，测试已暂存新增文件（git add new.swift）
         check(runGit(realRepo, ["reset", "--hard", "HEAD"]).status == 0, "#660 reset before staged-add test")
         let stagedNewFile = join(realRepo, "Tests/DSCoreTests/StagedNew.swift")
