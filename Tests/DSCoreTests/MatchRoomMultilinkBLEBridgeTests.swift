@@ -729,7 +729,31 @@ func matchRoomMultilinkBLEBridgeSlowPeerIsolationTests() {
           && txBridge.peerQueuedBytes(peer2) > 0,
           "healthy peers drain completely while slow peer remains isolated in outbox")
 
-    // 推进单调时钟越过 sendStallTimeout（默认 2.0s）：仅摘除 peer2
+    // 推进单调时钟越过 sendStallTimeout（默认 2.0s）：验证 flushRound 自身也能摘除背压卡滞的慢对端
+    let flushStallDriver = BLEBridgeLoopbackDriver(defaultPayloadLimit: 185)
+    let flushStallBridge = try! MatchRoomMultilinkBLEBridge(driver: flushStallDriver,
+                                                            gate: .experimentalBridgeOptIn,
+                                                            clock: clock)
+    try! flushStallBridge.onPeerConnected(peer1, mtuPayload: 185, at: clock.now())
+    try! flushStallBridge.onPeerConnected(peer2, mtuPayload: 185, at: clock.now())
+    flushStallDriver.backpressuredPeers.insert(peer2)
+    _ = try! flushStallBridge.broadcast(emergency, at: clock.now())
+    _ = flushStallBridge.flushRound(at: clock.now() + 0.01, maxChunksPerPeer: 16)
+    check(flushStallBridge.isPeerConnected(peer2) && flushStallBridge.peerQueuedBytes(peer2) > 0,
+          "peer2 enters waitingWriteReady under backpressure before stall deadline")
+    _ = flushStallBridge.flushRound(at: clock.now() + 2.05, maxChunksPerPeer: 16)
+    let flushStallEvents = flushStallBridge.drainEvents()
+    check(!flushStallBridge.isPeerConnected(peer2)
+          && flushStallBridge.peerQueuedBytes(peer2) == 0
+          && flushStallBridge.isPeerConnected(peer1)
+          && flushStallEvents.contains(where: {
+              if case .peerDropped(let p, _, .sendStalled) = $0 { return p == peer2 }
+              return false
+          }),
+          "flushRound drops a backpressured slow peer once sendStallTimeout expires while leaving healthy peers intact")
+    flushStallBridge.stop()
+
+    // 推进单调时钟越过 sendStallTimeout（默认 2.0s）：仅摘除 peer2（经 step）
     clock.time += 2.05
     txBridge.step(at: clock.now())
     let p2Stats = txBridge.peerStats(peer2)
@@ -1010,6 +1034,68 @@ func matchRoomMultilinkBLEBridgeAdapterRecoveryTests() {
     check(hsWrite == .failed("handshakeTimedOut") && hsClose == "handshakeTimedOut"
           && !silentEvents.contains(where: { if case .emergencyReceived = $0 { return true }; return false }),
           "silent handshake times out cleanly without forging emergency")
+
+    // 驱动侧静默切到非 poweredOn（未额外调用 onAdapterStateChanged）：flushRound / step / open 均必须 fail-closed 清理且不伪造急停
+    let silentOffPeer = MatchRoomBluetoothPeerID(rawValue: 81)
+    let silentOffFlushDriver = BLEBridgeLoopbackDriver(defaultPayloadLimit: 185)
+    let silentOffFlushBridge = try! MatchRoomMultilinkBLEBridge(driver: silentOffFlushDriver,
+                                                                gate: .experimentalBridgeOptIn,
+                                                                clock: clock)
+    var silentOffFlushEvents: [MatchRoomMultilinkBLEBridgeEvent] = []
+    silentOffFlushBridge.onEvent = { silentOffFlushEvents.append($0) }
+    try! silentOffFlushBridge.onPeerConnected(silentOffPeer, mtuPayload: 185, at: clock.now())
+    let silentOffFlushConn = try! silentOffFlushBridge.makeConnection(for: silentOffPeer)
+    var silentOffFlushClose: String?
+    silentOffFlushConn.onClose = { silentOffFlushClose = $0 }
+    silentOffFlushDriver.adapterState = .poweredOff
+    check(silentOffFlushBridge.flushRound(at: clock.now(), maxChunksPerPeer: 16) == 0
+          && !silentOffFlushBridge.isPeerConnected(silentOffPeer)
+          && silentOffFlushClose == "adapterUnavailable(poweredOff)"
+          && !silentOffFlushEvents.contains(where: { if case .emergencyReceived = $0 { return true }; return false }),
+          "flushRound detects driver adapter power-off and tears down BLE links fail-closed without forging emergency")
+    silentOffFlushBridge.stop()
+
+    let silentOffStepDriver = BLEBridgeLoopbackDriver(defaultPayloadLimit: 185)
+    let silentOffStepBridge = try! MatchRoomMultilinkBLEBridge(driver: silentOffStepDriver,
+                                                               gate: .experimentalBridgeOptIn,
+                                                               clock: clock)
+    var silentOffStepEvents: [MatchRoomMultilinkBLEBridgeEvent] = []
+    silentOffStepBridge.onEvent = { silentOffStepEvents.append($0) }
+    try! silentOffStepBridge.onPeerConnected(silentOffPeer, mtuPayload: 185, at: clock.now())
+    let silentOffStepConn = try! silentOffStepBridge.makeConnection(for: silentOffPeer)
+    var silentOffStepClose: String?
+    silentOffStepConn.onClose = { silentOffStepClose = $0 }
+    silentOffStepDriver.adapterState = .unauthorized
+    silentOffStepBridge.step(at: clock.now())
+    check(!silentOffStepBridge.isPeerConnected(silentOffPeer)
+          && silentOffStepClose == "adapterUnavailable(unauthorized)"
+          && !silentOffStepEvents.contains(where: { if case .emergencyReceived = $0 { return true }; return false }),
+          "step detects driver adapter unauthorized state on idle peer and tears down cleanly without forging emergency")
+    silentOffStepBridge.stop()
+
+    let silentOffOpenDriver = BLEBridgeLoopbackDriver(defaultPayloadLimit: 185)
+    let silentOffOpenBridge = try! MatchRoomMultilinkBLEBridge(driver: silentOffOpenDriver,
+                                                               gate: .experimentalBridgeOptIn,
+                                                               clock: clock)
+    let silentOffOpenConn = try! silentOffOpenBridge.makeConnection(for: MatchRoomBluetoothPeerID(rawValue: 82))
+    var silentOffOpenClose: String?
+    silentOffOpenConn.onClose = { silentOffOpenClose = $0 }
+    silentOffOpenDriver.adapterState = .poweredOff
+    check(!silentOffOpenConn.open() && silentOffOpenClose == "adapterUnavailable(poweredOff)",
+          "open() detects driver adapter power-off and closes with adapterUnavailable(poweredOff)")
+    silentOffOpenBridge.stop()
+
+    // 在已停止（但适配器仍 poweredOn）的桥接器上关闭/调用 open()：必须报告 stopped，绝非 adapterUnavailable(poweredOn)
+    let stoppedPendingDriver = BLEBridgeLoopbackDriver(defaultPayloadLimit: 185)
+    let stoppedPendingBridge = try! MatchRoomMultilinkBLEBridge(driver: stoppedPendingDriver,
+                                                                gate: .experimentalBridgeOptIn,
+                                                                clock: clock)
+    let pendingConnBeforeStop = try! stoppedPendingBridge.makeConnection(for: MatchRoomBluetoothPeerID(rawValue: 83))
+    var pendingStopClose: String?
+    pendingConnBeforeStop.onClose = { pendingStopClose = $0 }
+    stoppedPendingBridge.stop()
+    check(pendingStopClose == "stopped" && !pendingConnBeforeStop.open(),
+          "stopped bridge closes pending connection with 'stopped' and rejects open() even when adapter is poweredOn")
 
     pair.hostBridge.stop()
     pair.memberBridge.stop()

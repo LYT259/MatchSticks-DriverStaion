@@ -578,8 +578,9 @@ private struct BridgePeerOutbox {
     mutating func nextStep(at now: TimeInterval,
                            mtu: MatchRoomBluetoothMTU,
                            stallTimeout: TimeInterval) -> NextStep {
-        if driverCallInFlight || waitingWriteReady { return .stop }
+        if driverCallInFlight { return .stop }
         if isStalled(at: now, timeout: stallTimeout) { return .drop(.sendStalled) }
+        if waitingWriteReady { return .stop }
 
         if inFlight == nil {
             guard let nextFrame = popHighestPriority() else { return .stop }
@@ -1345,6 +1346,10 @@ public final class MatchRoomMultilinkBLEBridge: @unchecked Sendable {
         var eventsToEmit: [MatchRoomMultilinkBLEBridgeEvent] = []
 
         lock.lock()
+        guard !stopped else {
+            lock.unlock()
+            return
+        }
         currentAdapterState = newState
         let stateEvent = MatchRoomMultilinkBLEBridgeEvent.adapterStateChanged(newState)
         eventBuffer.append(stateEvent)
@@ -1521,7 +1526,17 @@ public final class MatchRoomMultilinkBLEBridge: @unchecked Sendable {
     public func flushRound(at now: TimeInterval? = nil, maxChunksPerPeer: Int = 64) -> Int {
         guard maxChunksPerPeer > 0 else { return 0 }
         let ts = resolve(now)
-        guard driver.adapterState == .poweredOn else { return 0 }
+
+        lock.lock()
+        let alreadyStopped = stopped
+        lock.unlock()
+        guard !alreadyStopped else { return 0 }
+
+        let liveAdapter = driver.adapterState
+        if liveAdapter != .poweredOn {
+            onAdapterStateChanged(liveAdapter)
+            return 0
+        }
 
         lock.lock()
         guard !stopped, currentAdapterState == .poweredOn else {
@@ -1541,6 +1556,18 @@ public final class MatchRoomMultilinkBLEBridge: @unchecked Sendable {
     /// 周期维护：检查每个对端的半帧重组超时、慢对端发送滞留超时与待建链握手超时，并对可写对端续传。
     public func step(at now: TimeInterval? = nil) {
         let ts = resolve(now)
+
+        lock.lock()
+        let alreadyStopped = stopped
+        lock.unlock()
+        guard !alreadyStopped else { return }
+
+        let liveAdapter = driver.adapterState
+        if liveAdapter != .poweredOn {
+            onAdapterStateChanged(liveAdapter)
+            return
+        }
+
         var cleanups: [DropCleanup] = []
         var timedOutPending: [(((String) -> Void)?, ((MatchRoomMultilinkWriteOutcome) -> Void)?)] = []
         var flushCandidates: [MatchRoomBluetoothPeerID] = []
@@ -1755,9 +1782,15 @@ public final class MatchRoomMultilinkBLEBridge: @unchecked Sendable {
 
     fileprivate func openLinkForConnection(_ connection: MatchRoomMultilinkBLEBridgeConnection) -> Bool {
         lock.lock()
-        if stopped || currentAdapterState != .poweredOn {
+        if stopped {
             lock.unlock()
-            closeConnection(connection, reason: .adapterUnavailable(adapterState))
+            closeConnection(connection, reason: .stopped)
+            return false
+        }
+        if currentAdapterState != .poweredOn {
+            let state = currentAdapterState
+            lock.unlock()
+            closeConnection(connection, reason: .adapterUnavailable(state))
             return false
         }
         if let active = peers[connection.peerID], active.connection === connection {
@@ -1769,6 +1802,13 @@ public final class MatchRoomMultilinkBLEBridge: @unchecked Sendable {
             return false
         }
         lock.unlock()
+
+        let liveAdapter = driver.adapterState
+        if liveAdapter != .poweredOn {
+            onAdapterStateChanged(liveAdapter)
+            closeConnection(connection, reason: .adapterUnavailable(liveAdapter))
+            return false
+        }
 
         let opened = driver.openLink(to: connection.peerID)
         if !opened {
