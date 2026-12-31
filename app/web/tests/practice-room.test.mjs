@@ -2064,4 +2064,443 @@ test("联机第 4 步：真实前端契约、安全门与全状态渲染测试",
     assert.equal(mod.hasCJK(enOut.html), false, `v2 英文模式泄漏中文：${enOut.html.match(/[\u2e80-\u9fff]+/g)}`);
     assert.equal(/All Stopped|Remote Reset|Clear E-Stop/i.test(enOut.html), false);
   });
+
+  await t.test("22. MSRM v2 多路并发渲染（Ethernet + Wi-Fi + Bluetooth 同边）、协议冲突、过期链路与满三路几何零遮挡", async () => {
+    const makeMember = (id, name, isHost, station, roomLinks) => ({
+      memberID: id,
+      isHost,
+      device: {
+        deviceID: `11111111-2222-4333-8444-55555555550${id}`,
+        displayName: name,
+        os: id === 1
+          ? { family: "macOS", version: "15.4", distribution: null }
+          : id === 2
+            ? { family: "windows", version: "10.0.22631", distribution: null }
+            : { family: "linux", version: "24.04", distribution: "ubuntu" },
+      },
+      station,
+      ready: false,
+      presence: { state: "online", evidence: isHost ? "localDirect" : "freshHeartbeat", updatedAtMs: "1797240010000", stale: false },
+      roomLinks,
+      robot: { connection: "connected", linkKind: "ethernet", evidence: isHost ? "localDirect" : "hostReport", updatedAtMs: "1797240010000", stale: false },
+      emergency: { state: "notLatched", originMemberID: null, incidentSequence: null, evidence: isHost ? "localDirect" : "hostReport", updatedAtMs: "1797240010000", stale: false, lastKnownState: "notLatched" },
+    });
+
+    const view = {
+      schemaVersion: 2,
+      protocol: "msrm-v2",
+      roomID: "90071992547409961",
+      roomCode: "004218",
+      revision: "120",
+      localMemberID: 1,
+      source: "v2Authority",
+      updatedAtMs: "1797240010000",
+      stale: false,
+      members: [
+        makeMember(1, "Host-Mac", true, null, [
+          { peerMemberID: 2, kind: "bluetooth", state: "available", updatedAtMs: "1797240010000", stale: false },
+          { peerMemberID: 2, kind: "wifi", state: "connecting", updatedAtMs: "1797240010000", stale: false },
+          { peerMemberID: 2, kind: "ethernet", state: "available", updatedAtMs: "1797240010000", stale: false },
+          { peerMemberID: 3, kind: "ethernet", state: "down", updatedAtMs: "1797240010000", stale: false },
+          { peerMemberID: 3, kind: "wifi", state: "protocolConflict", updatedAtMs: "1797240010000", stale: false },
+          { peerMemberID: 3, kind: "bluetooth", state: "available", updatedAtMs: "1797240010000", stale: false },
+          { peerMemberID: 4, kind: "bluetooth", state: "down", updatedAtMs: "1797240001000", stale: true },
+        ]),
+        makeMember(2, "Peer-Win11", false, 3, [
+          { peerMemberID: 1, kind: "ethernet", state: "available", updatedAtMs: "1797240010000", stale: false },
+          { peerMemberID: 1, kind: "wifi", state: "available", updatedAtMs: "1797240010000", stale: false },
+          { peerMemberID: 1, kind: "bluetooth", state: "available", updatedAtMs: "1797240010000", stale: false },
+        ]),
+        makeMember(3, "Peer-Ubuntu", false, null, [
+          { peerMemberID: 1, kind: "ethernet", state: "down", updatedAtMs: "1797240010000", stale: false },
+          { peerMemberID: 1, kind: "wifi", state: "protocolConflict", updatedAtMs: "1797240010000", stale: false },
+          { peerMemberID: 1, kind: "bluetooth", state: "available", updatedAtMs: "1797240010000", stale: false },
+        ]),
+        makeMember(4, "Peer-Stale", false, 1, [
+          { peerMemberID: 1, kind: "bluetooth", state: "down", updatedAtMs: "1797240001000", stale: true },
+        ]),
+      ],
+    };
+
+    const room = makeRoom({ role: "host", stage: "hosting", roomCode: "004218", link: "connected", view });
+    const topo = mod.RoomTopology.buildLiveRoomTopology(room, makeStatus({ room }));
+    assert.ok(topo, "纯 v2 view（无旧 snapshot）应可直接构建拓扑模型");
+    assert.deepEqual(topo.peerLinks.map((l) => l.id), ["1-2", "1-3", "1-4"], "星形拓扑不得伪造非房主直连边");
+
+    const edge12 = topo.peerLinks.find((l) => l.id === "1-2");
+    assert.deepEqual(edge12.transports.map((x) => x.kind), ["ethernet", "wifi", "bluetooth"], "三路同边按固定顺序排列");
+    assert.deepEqual(edge12.transports.map((x) => x.status), ["connected", "degraded", "connected"], "端点状态冲突取保守值（connecting -> degraded）");
+    assert.equal(edge12.stale, false);
+
+    const edge13 = topo.peerLinks.find((l) => l.id === "1-3");
+    assert.deepEqual(edge13.transports.map((x) => x.kind), ["ethernet", "wifi", "bluetooth"]);
+    assert.equal(edge13.transports.find((x) => x.kind === "wifi").status, "interrupted");
+    assert.equal(edge13.transports.find((x) => x.kind === "wifi").conflict, true, "protocolConflict 应保留 conflict 标记");
+    assert.equal(mod.RoomTopology.overallPeerLinkStatus(edge13.transports), "connected", "蓝牙仍可用时整体边保持连通");
+
+    const edge14 = topo.peerLinks.find((l) => l.id === "1-4");
+    assert.equal(edge14.stale, true, "过期链路必须保留 stale=true");
+
+    const tm = mount(mod.PracticeRoomTopology, { model: topo, forcedWidth: 823 }, "zh");
+    await tm.flush();
+    assert.equal(tm.current().byTestId.get("topo-peer-badge-1-2").props["data-transports"], "ethernet,wifi,bluetooth");
+    assert.equal(tm.current().byTestId.get("topo-peer-transport-1-2-ethernet").props["data-status"], "connected");
+    assert.equal(tm.current().byTestId.get("topo-peer-transport-1-2-wifi").props["data-status"], "degraded");
+    assert.equal(tm.current().byTestId.get("topo-peer-transport-1-2-bluetooth").props["data-status"], "connected");
+    assert.equal(tm.current().byTestId.get("topo-peer-transport-1-3-wifi").props["data-conflict"], "true");
+    assert.equal(tm.current().byTestId.get("topo-peer-badge-1-4").props["data-stale"], "true");
+    assert.equal(tm.current().byTestId.get("topo-peer-line-1-4").props["data-stale"], "true");
+
+    // 选中 Host 展开检查器：验证协议冲突与过期链路标签在中文与英文下均正确呈现且零中文泄漏
+    tm.current().byTestId.get("topo-computer-1").props.onClick();
+    await tm.flush();
+    assert.ok(tm.current().byTestId.has("topo-inspector-link-1-3-wifi"));
+    assert.match(tm.current().html, /协议冲突/);
+    assert.ok(tm.current().byTestId.has("topo-inspector-peer-link-stale-1-4"));
+
+    tm.rerender({ model: topo, forcedWidth: 823 }, "en");
+    assert.match(tm.current().html, /Protocol Conflict/);
+    assert.equal(mod.hasCJK(tm.current().html), false, "英文模式多路与协议冲突检查器不得泄漏中文");
+    tm.unmount();
+
+    // 6 台全部未分配 + 全部 5 条边同时满载 Ethernet+Wi-Fi+Bluetooth 几何零遮挡
+    const fullTripleModel = mod.RoomTopology.createTopologyPreviewScenario("sixAllUnassigned");
+    fullTripleModel.peerLinks = fullTripleModel.peerLinks.map((l) => ({
+      ...l,
+      transports: [
+        { kind: "ethernet", status: "connected" },
+        { kind: "wifi", status: "degraded" },
+        { kind: "bluetooth", status: "connected" },
+      ],
+    }));
+    for (const width of [490, 764, 823, 1163]) {
+      const layout = mod.RoomTopology.computeRoomTopologyLayout(fullTripleModel, width);
+      for (let i = 0; i < layout.peerLinks.length; i += 1) {
+        const pl = layout.peerLinks[i];
+        for (const c of layout.computers) {
+          assert.equal(mod.RoomTopology.rectsOverlap(pl.badgeRect, c.rect, 1), false, `满三路@${width} 链路胶囊 ${pl.link.id} 不得遮挡电脑 ${c.member.id}`);
+          assert.equal(mod.RoomTopology.rectsOverlap(pl.badgeRect, c.robotRect, 1), false, `满三路@${width} 链路胶囊 ${pl.link.id} 不得遮挡机器人 ${c.member.id}`);
+        }
+        for (let j = i + 1; j < layout.peerLinks.length; j += 1) {
+          assert.equal(mod.RoomTopology.rectsOverlap(pl.badgeRect, layout.peerLinks[j].badgeRect, 1), false, `满三路@${width} 链路胶囊不得互相重叠`);
+        }
+      }
+    }
+  });
+
+  await t.test("23. MSRM v2 remoteEvidenceStale：房主正常时失联/超期成员的机器人与急停报告明确标示过期，不误改离线/在线语义", async () => {
+    // 严格对应 RoomV2StateProjector / buildFromV2：
+    // - 房主自身健康（view.stale = false）
+    // - 成员 2 已离线（presence = offline, presence.stale = false），但其机器人与急停报告均因失联而 remoteEvidenceStale=true（lastKnownState=latched）
+    // - 成员 3 仍在线（presence = online, presence.stale = false），但仅机器人报告超过 reportLifetime（robot.stale = true）
+    const view = {
+      schemaVersion: 2,
+      protocol: "msrm-v2",
+      roomID: "90071992547409962",
+      roomCode: "004218",
+      revision: "130",
+      localMemberID: 1,
+      source: "v2Authority",
+      updatedAtMs: "1797240020000",
+      stale: false,
+      members: [
+        {
+          memberID: 1,
+          isHost: true,
+          device: { deviceID: "11111111-2222-4333-8444-555555555501", displayName: "Host-Mac", os: { family: "macOS", version: "15.4", distribution: null } },
+          station: 0,
+          ready: false,
+          presence: { state: "online", evidence: "localDirect", updatedAtMs: "1797240020000", stale: false },
+          roomLinks: [
+            { peerMemberID: 2, kind: "ethernet", state: "down", updatedAtMs: "1797240010000", stale: false },
+            { peerMemberID: 3, kind: "wifi", state: "available", updatedAtMs: "1797240020000", stale: false },
+          ],
+          robot: { connection: "connected", linkKind: "ethernet", evidence: "localDirect", updatedAtMs: "1797240020000", stale: false },
+          emergency: { state: "notLatched", originMemberID: null, incidentSequence: null, evidence: "localDirect", updatedAtMs: "1797240020000", stale: false, lastKnownState: "notLatched" },
+        },
+        {
+          memberID: 2,
+          isHost: false,
+          device: { deviceID: "11111111-2222-4333-8444-555555555502", displayName: "Dropped-Peer", os: { family: "windows", version: "10.0.22631", distribution: null } },
+          station: 3,
+          ready: false,
+          presence: { state: "offline", evidence: "hostReport", updatedAtMs: "1797240010000", stale: false },
+          roomLinks: [
+            { peerMemberID: 1, kind: "ethernet", state: "down", updatedAtMs: "1797240010000", stale: false },
+          ],
+          robot: { connection: "unknown", linkKind: "unknown", evidence: "staleReport", updatedAtMs: "1797240010000", stale: true },
+          emergency: { state: "unknown", originMemberID: 2, incidentSequence: "90071992547409955", evidence: "staleReport", updatedAtMs: "1797240010000", stale: true, lastKnownState: "latched" },
+        },
+        {
+          memberID: 3,
+          isHost: false,
+          device: { deviceID: "11111111-2222-4333-8444-555555555503", displayName: "Aged-Robot-Peer", os: { family: "linux", version: "24.04", distribution: "ubuntu" } },
+          station: null,
+          ready: false,
+          presence: { state: "online", evidence: "freshHeartbeat", updatedAtMs: "1797240020000", stale: false },
+          roomLinks: [
+            { peerMemberID: 1, kind: "wifi", state: "available", updatedAtMs: "1797240020000", stale: false },
+          ],
+          robot: { connection: "unknown", linkKind: "unknown", evidence: "staleReport", updatedAtMs: "1797240005000", stale: true },
+          emergency: { state: "notLatched", originMemberID: null, incidentSequence: null, evidence: "hostReport", updatedAtMs: "1797240020000", stale: false, lastKnownState: "notLatched" },
+        },
+      ],
+    };
+
+    const room = makeRoom({ role: "host", stage: "hosting", roomCode: "004218", link: "connected", view });
+    const topo = mod.RoomTopology.buildLiveRoomTopology(room, makeStatus({ room }));
+    assert.equal(topo.isStale, false, "房主健康时整体快照不标记为 stale");
+
+    const hostNode = topo.members.find((m) => m.id === 1);
+    const droppedNode = topo.members.find((m) => m.id === 2);
+    const agedNode = topo.members.find((m) => m.id === 3);
+
+    assert.equal(hostNode.remoteEvidenceStale, false, "本机直采绝不标为远端过期");
+    assert.equal(droppedNode.presenceState, "offline", "失联成员保持 offline 而非丢失离线事实");
+    assert.equal(droppedNode.presenceStale, false);
+    assert.equal(droppedNode.robotStale, true);
+    assert.equal(droppedNode.emergencyStale, true);
+    assert.equal(droppedNode.remoteEvidenceStale, true);
+    assert.equal(droppedNode.emergencyLastKnownState, "latched");
+    assert.equal(agedNode.presenceState, "online");
+    assert.equal(agedNode.robotStale, true);
+    assert.equal(agedNode.emergencyStale, false);
+    assert.equal(agedNode.remoteEvidenceStale, true, "仅机器人报告超期也必须置 remoteEvidenceStale=true");
+
+    const tm = mount(mod.PracticeRoomTopology, { model: topo, forcedWidth: 823 }, "zh");
+    await tm.flush();
+    // 顶部安全条必须浮出远端报告过期、最后已知急停已锁存（已过期）、触发来源与事件序号
+    assert.ok(tm.current().byTestId.has("topo-safety-strip"));
+    assert.ok(tm.current().byTestId.has("topo-remote-evidence-stale"));
+    assert.ok(tm.current().byTestId.has("topo-estop-stale-expired"));
+    assert.ok(tm.current().byTestId.has("topo-estop-stale-last-latched"));
+    assert.ok(tm.current().byTestId.has("topo-estop-origin"));
+    assert.equal(tm.current().byTestId.get("topo-estop-origin").props["data-origin-member-id"], "2");
+    assert.match(tm.current().html, /Dropped-Peer \(#2\)/);
+    assert.ok(tm.current().byTestId.has("topo-estop-incident"));
+    assert.match(tm.current().html, /90071992547409955/);
+    assert.equal(/全场已停止|All Stopped|解除急停|远程复位|强制使能/.test(tm.current().html), false);
+
+    // 卡片与机器人芯片显式反映 remoteEvidenceStale / robotStale
+    assert.equal(tm.current().byTestId.get("topo-computer-2").props["data-presence"], "offline");
+    assert.equal(tm.current().byTestId.get("topo-computer-2").props["data-remote-evidence-stale"], "true");
+    assert.ok(tm.current().byTestId.has("topo-stale-pill-2"));
+    assert.equal(tm.current().byTestId.get("topo-robot-2").props["data-stale"], "true");
+    assert.equal(tm.current().byTestId.get("topo-robot-link-badge-2").props["data-stale"], "true");
+    assert.equal(tm.current().byTestId.get("topo-robot-line-2").props["data-stale"], "true");
+    assert.equal(tm.current().byTestId.get("topo-computer-3").props["data-remote-evidence-stale"], "true");
+    assert.ok(tm.current().byTestId.has("topo-stale-pill-3"));
+    assert.equal(tm.current().byTestId.get("topo-robot-1").props["data-stale"], "false");
+
+    // 选中失联成员 2：检查器应展示远端报告已过期、机器人报告已过期、触发来源与最后已知急停已锁存
+    tm.current().byTestId.get("topo-computer-2").props.onClick();
+    await tm.flush();
+    assert.ok(tm.current().byTestId.has("topo-inspector-stale"));
+    assert.ok(tm.current().byTestId.has("topo-inspector-robot-stale"));
+    assert.ok(tm.current().byTestId.has("topo-inspector-emergency-origin"));
+    assert.ok(tm.current().byTestId.has("topo-inspector-emergency-last-known"));
+    assert.match(tm.current().html, /最后已知：已锁存/);
+
+    // 英文模式零中文泄漏
+    tm.rerender({ model: topo, forcedWidth: 823 }, "en");
+    assert.equal(mod.hasCJK(tm.current().html), false, `remoteEvidenceStale 英文模式泄漏中文：${tm.current().html.match(/[\u2e80-\u9fff]+/g)}`);
+    assert.match(tm.current().html, /Stale remote evidence/);
+    assert.match(tm.current().html, /Origin: Dropped-Peer \(#2\)/);
+    assert.equal(/All Stopped|Remote Reset|Clear E-Stop/i.test(tm.current().html), false);
+    tm.unmount();
+  });
+
+  await t.test("24. MSRM v2 房间级急停徽章与触发源展示、freshHeartbeat 远端锁存与 6 台全未分配圆圈布局", async () => {
+    const view = {
+      schemaVersion: 2,
+      protocol: "msrm-v2",
+      roomID: "18446744073709551601",
+      roomCode: "000777",
+      revision: "200",
+      localMemberID: 1,
+      source: "v2Authority",
+      updatedAtMs: "1797240030000",
+      stale: false,
+      members: [
+        {
+          memberID: 1,
+          isHost: true,
+          device: { deviceID: "11111111-2222-4333-8444-555555555601", displayName: "Host-Alpha", os: { family: "macOS", version: "15.4", distribution: null } },
+          station: null,
+          ready: false,
+          presence: { state: "online", evidence: "localDirect", updatedAtMs: "1797240030000", stale: false },
+          roomLinks: [2, 3, 4, 5, 6].map((id) => ({ peerMemberID: id, kind: "ethernet", state: "available", updatedAtMs: "1797240030000", stale: false })),
+          robot: { connection: "connected", linkKind: "ethernet", evidence: "localDirect", updatedAtMs: "1797240030000", stale: false },
+          emergency: { state: "latched", originMemberID: 2, incidentSequence: "18446744073709551600", evidence: "localDirect", updatedAtMs: "1797240030000", stale: false, lastKnownState: "latched" },
+        },
+        {
+          memberID: 2,
+          isHost: false,
+          device: { deviceID: "11111111-2222-4333-8444-555555555602", displayName: "Peer-Bravo", os: { family: "windows", version: "10.0.22631", distribution: null } },
+          station: null,
+          ready: false,
+          presence: { state: "online", evidence: "freshHeartbeat", updatedAtMs: "1797240030000", stale: false },
+          roomLinks: [{ peerMemberID: 1, kind: "ethernet", state: "available", updatedAtMs: "1797240030000", stale: false }],
+          robot: { connection: "connected", linkKind: "wifi", evidence: "hostReport", updatedAtMs: "1797240030000", stale: false },
+          emergency: { state: "latched", originMemberID: 2, incidentSequence: "18446744073709551600", evidence: "freshHeartbeat", updatedAtMs: "1797240030000", stale: false, lastKnownState: "latched" },
+        },
+        {
+          memberID: 3,
+          isHost: false,
+          device: { deviceID: "11111111-2222-4333-8444-555555555603", displayName: "Peer-Charlie", os: { family: "linux", version: "24.04", distribution: "ubuntu" } },
+          station: null,
+          ready: false,
+          presence: { state: "offline", evidence: "hostReport", updatedAtMs: "1797240020000", stale: false },
+          roomLinks: [{ peerMemberID: 1, kind: "ethernet", state: "down", updatedAtMs: "1797240020000", stale: false }],
+          robot: { connection: "unknown", linkKind: "unknown", evidence: "staleReport", updatedAtMs: "1797240020000", stale: true },
+          emergency: { state: "unknown", originMemberID: 2, incidentSequence: "18446744073709551600", evidence: "staleReport", updatedAtMs: "1797240020000", stale: true, lastKnownState: "latched" },
+        },
+        {
+          memberID: 4,
+          isHost: false,
+          device: { deviceID: null, displayName: "Peer-Delta", os: { family: "unknown", version: null, distribution: null } },
+          station: null,
+          ready: false,
+          presence: { state: "online", evidence: "hostReport", updatedAtMs: "1797240030000", stale: false },
+          roomLinks: [{ peerMemberID: 1, kind: "ethernet", state: "available", updatedAtMs: "1797240030000", stale: false }],
+          robot: { connection: "unknown", linkKind: "unknown", evidence: "unavailable", updatedAtMs: null, stale: false },
+          emergency: { state: "unknown", originMemberID: null, incidentSequence: null, evidence: "unavailable", updatedAtMs: null, stale: false, lastKnownState: null },
+        },
+        {
+          memberID: 5,
+          isHost: false,
+          device: { deviceID: "11111111-2222-4333-8444-555555555605", displayName: "Peer-Echo", os: { family: "windows", version: "10.0.19045", distribution: null } },
+          station: null,
+          ready: false,
+          presence: { state: "online", evidence: "hostReport", updatedAtMs: "1797240030000", stale: false },
+          roomLinks: [{ peerMemberID: 1, kind: "ethernet", state: "available", updatedAtMs: "1797240030000", stale: false }],
+          robot: { connection: "disconnected", linkKind: "unknown", evidence: "hostReport", updatedAtMs: "1797240030000", stale: false },
+          emergency: { state: "notLatched", originMemberID: null, incidentSequence: null, evidence: "hostReport", updatedAtMs: "1797240030000", stale: false, lastKnownState: "notLatched" },
+        },
+        {
+          memberID: 6,
+          isHost: false,
+          device: { deviceID: "11111111-2222-4333-8444-555555555606", displayName: "Peer-Foxtrot", os: { family: "linux", version: "42", distribution: "fedora" } },
+          station: null,
+          ready: false,
+          presence: { state: "online", evidence: "hostReport", updatedAtMs: "1797240030000", stale: false },
+          roomLinks: [{ peerMemberID: 1, kind: "ethernet", state: "available", updatedAtMs: "1797240030000", stale: false }],
+          robot: { connection: "disconnected", linkKind: "unknown", evidence: "hostReport", updatedAtMs: "1797240030000", stale: false },
+          emergency: { state: "notLatched", originMemberID: null, incidentSequence: null, evidence: "hostReport", updatedAtMs: "1797240030000", stale: false, lastKnownState: "notLatched" },
+        },
+      ],
+    };
+
+    const room = makeRoom({ role: "host", stage: "hosting", roomCode: "000777", link: "connected", view });
+    const topo = mod.RoomTopology.buildLiveRoomTopology(room, makeStatus({ estopLatched: true, room }));
+    assert.equal(topo.members.every((m) => m.station === null), true, "6 台电脑均处于未分配圆圈");
+    assert.equal(mod.RoomTopology.classifyEmergencyDisplay(topo.members.find((m) => m.id === 2)), "remoteLatched", "freshHeartbeat 急停锁存应归类为 remoteLatched");
+
+    const summary = mod.RoomTopology.summarizeRoomTopologySafety(topo);
+    assert.equal(summary.hasRoomWideEstop, true);
+    assert.deepEqual(summary.activeOrigins, [{ memberId: 2, displayName: "Peer-Bravo" }]);
+    assert.deepEqual(summary.incidentSequences, ["18446744073709551600"]);
+
+    const outZh = render(mod.PracticeRoomTopology, { model: topo, forcedWidth: 823 }, "zh");
+    assert.ok(outZh.byTestId.has("topo-estop-room-badge"));
+    assert.ok(outZh.byTestId.has("topo-estop-origin"));
+    assert.match(outZh.html, /触发来源：Peer-Bravo \(#2\)/);
+    assert.match(outZh.html, /事件 #18446744073709551600/);
+    assert.equal(outZh.byTestId.get("topo-computer-2").props["data-emergency-origin"], "true");
+    assert.equal(outZh.byTestId.get("topo-computer-1").props["data-emergency-origin"], "false");
+    for (let id = 1; id <= 6; id += 1) {
+      assert.equal(outZh.byTestId.get(`topo-computer-${id}`).props["data-station"], "unassigned");
+    }
+
+    const outEn = render(mod.PracticeRoomTopology, { model: topo, forcedWidth: 823 }, "en");
+    assert.equal(mod.hasCJK(outEn.html), false, `v2 房间急停英文模式泄漏中文：${outEn.html.match(/[\u2e80-\u9fff]+/g)}`);
+    assert.match(outEn.html, /Room E-Stop Active/);
+    assert.match(outEn.html, /Origin: Peer-Bravo \(#2\)/);
+    assert.match(outEn.html, /Incident #18446744073709551600/);
+  });
+
+  await t.test("25. 纵深防御（#611 + #629）：v2 房主失联/重连或 stale=true 时即便残留旧 ready=true 也全部清除，且远端与链路降级为过期", () => {
+    const retainedV2View = {
+      schemaVersion: 2,
+      protocol: "msrm-v2",
+      roomID: "90071992547409970",
+      roomCode: "004218",
+      revision: "44",
+      localMemberID: 3,
+      source: "v2Authority",
+      updatedAtMs: "1797240040000",
+      stale: false,
+      members: [
+        {
+          memberID: 1,
+          isHost: true,
+          device: { deviceID: "11111111-1111-4111-8111-111111111111", displayName: "Host", os: { family: "macOS", version: "15.4", distribution: null } },
+          station: 0,
+          ready: true,
+          presence: { state: "online", evidence: "freshHeartbeat", updatedAtMs: "1797240040000", stale: false },
+          roomLinks: [{ peerMemberID: 3, kind: "ethernet", state: "available", updatedAtMs: "1797240040000", stale: false }],
+          robot: { connection: "connected", linkKind: "ethernet", evidence: "hostReport", updatedAtMs: "1797240040000", stale: false },
+          emergency: { state: "notLatched", originMemberID: null, incidentSequence: null, evidence: "hostReport", updatedAtMs: "1797240040000", stale: false, lastKnownState: "notLatched" },
+        },
+        {
+          memberID: 2,
+          isHost: false,
+          device: { deviceID: "22222222-2222-4222-8222-222222222222", displayName: "Peer-2", os: { family: "windows", version: "10.0.22631", distribution: null } },
+          station: 3,
+          ready: true,
+          presence: { state: "online", evidence: "hostReport", updatedAtMs: "1797240040000", stale: false },
+          roomLinks: [],
+          robot: { connection: "connected", linkKind: "wifi", evidence: "hostReport", updatedAtMs: "1797240040000", stale: false },
+          emergency: { state: "notLatched", originMemberID: null, incidentSequence: null, evidence: "hostReport", updatedAtMs: "1797240040000", stale: false, lastKnownState: "notLatched" },
+        },
+        {
+          memberID: 3,
+          isHost: false,
+          device: { deviceID: "33333333-3333-4333-8333-333333333333", displayName: "Local-3", os: { family: "linux", version: "24.04", distribution: "ubuntu" } },
+          station: 4,
+          ready: true,
+          presence: { state: "online", evidence: "localDirect", updatedAtMs: "1797240040000", stale: false },
+          roomLinks: [{ peerMemberID: 1, kind: "ethernet", state: "available", updatedAtMs: "1797240040000", stale: false }],
+          robot: { connection: "connected", linkKind: "ethernet", evidence: "localDirect", updatedAtMs: "1797240040000", stale: false },
+          emergency: { state: "notLatched", originMemberID: null, incidentSequence: null, evidence: "localDirect", updatedAtMs: "1797240040000", stale: false, lastKnownState: "notLatched" },
+        },
+      ],
+    };
+
+    const runCase = (stage, viewStale) => {
+      const room = makeRoom({
+        role: "member",
+        stage,
+        memberID: 3,
+        roomCode: "004218",
+        link: stage === "inRoom" ? "connected" : "waiting",
+        ready: { consent: true, canReady: false, refusal: "hostLost" },
+        view: { ...retainedV2View, stale: viewStale },
+      });
+      return mod.RoomTopology.buildLiveRoomTopology(room, makeStatus({ commState: "connected", room }));
+    };
+
+    // 正常对照：房主证据新鲜时三方 Ready 均保留
+    const freshTopo = runCase("inRoom", false);
+    assert.deepEqual(freshTopo.members.map((m) => m.isReady), [true, true, true]);
+    assert.equal(freshTopo.isStale, false);
+
+    // 房主失联 / 重连 / 视图过期：即便旧 view 里仍残留 ready=true，也必须全部清零，远端降级为 unknown+stale，本机直采保留
+    for (const [stage, viewStale] of [["hostLost", false], ["rejoining", false], ["inRoom", true]]) {
+      const staleTopo = runCase(stage, viewStale);
+      assert.equal(staleTopo.isStale, true, `${stage}/stale=${viewStale} 应标记整体 stale`);
+      assert.deepEqual(staleTopo.members.map((m) => m.isReady), [false, false, false], `${stage}/stale=${viewStale} 不得保留任何旧 Ready`);
+      for (const remote of staleTopo.members.filter((m) => !m.isLocal)) {
+        assert.equal(remote.presenceState, "unknown");
+        assert.equal(remote.robotState, "unknown");
+        assert.equal(remote.emergencyState, "unknown");
+        assert.equal(remote.remoteEvidenceStale, true);
+      }
+      const local = staleTopo.members.find((m) => m.isLocal);
+      assert.equal(local.presenceState, "online");
+      assert.equal(local.robotState, "connected");
+      assert.equal(local.remoteEvidenceStale, false);
+      assert.equal(staleTopo.peerLinks.every((l) => l.stale === true), true, "房主失联时全部边应标记 stale");
+    }
+  });
 });
