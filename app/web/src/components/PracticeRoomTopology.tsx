@@ -7,6 +7,8 @@ import { ROOM_STATIONS, stationLabel } from "../room";
 import {
   classifyEmergencyDisplay,
   computeRoomTopologyLayout,
+  isMemberRemoteEvidenceStale,
+  summarizeRoomTopologySafety,
   type ComputerPlatform,
   type EmergencyDisplayKind,
   type PeerTransportKind,
@@ -61,14 +63,24 @@ registerTranslations({
   "仅反映各节点直接观测或最新有效报告，不代表未回报节点已停止。":
     "Reflects direct local observation and fresh reports only; unreported or stale peers are not confirmed stopped.",
   "急停锁存与状态新鲜度提示": "E-Stop Latch & Freshness Notice",
+  "房间急停已触发": "Room E-Stop Active",
+  "触发来源：%@ (#%d)": "Origin: %@ (#%d)",
   "本机已锁存：%@": "Local latched: %@",
   "已收到远端锁存报告：%@": "Remote latch reported: %@",
   "最后已知状态已过期：%@": "Last-known state expired: %@",
+  "最后已知急停已锁存（已过期）：%@": "Last-known E-Stop latched (expired): %@",
+  "远端报告已过期：%@": "Stale remote evidence: %@",
+  "远端报告已过期": "Stale Remote Evidence",
+  "机器人报告已过期": "Robot Report Stale",
   "对端状态未知：%@": "Peer status unknown: %@",
   "房主状态已过期，远端在线/机器人/急停状态均已降级为未知。":
     "Host state has expired; remote presence, robot, and E-Stop states are degraded to unknown.",
+  "失联或超期成员的机器人/急停报告已过期并降级为未知，不代表该节点已停止或安全。":
+    "Robot and E-Stop reports for disconnected or aged peers have expired and degraded to unknown; they are not confirmed stopped or safe.",
+  "（已过期）": " (Stale)",
   "急停": "E-STOP",
   "过期": "Stale",
+  "协议冲突": "Protocol Conflict",
   "事件 #%@": "Incident #%@",
   "触发成员 #%d": "Origin #%d",
   "最后已知：已锁存": "Last known: Latched",
@@ -518,25 +530,15 @@ export function PracticeRoomTopology({
       .filter((item): item is { link: TopologyPeerLink; peer: TopologyComputerNode } => item !== null);
   }, [model.members, model.peerLinks, selectedMember]);
 
-  const emergencySummary = useMemo(() => {
-    const localLatched: TopologyComputerNode[] = [];
-    const remoteLatched: TopologyComputerNode[] = [];
-    const staleExpired: TopologyComputerNode[] = [];
-    const unknownPeers: TopologyComputerNode[] = [];
-    for (const m of model.members) {
-      const kind = classifyEmergencyDisplay(m);
-      if (kind === "localLatched") localLatched.push(m);
-      else if (kind === "remoteLatched") remoteLatched.push(m);
-      else if (kind === "staleExpired") staleExpired.push(m);
-      else if (kind === "unknown") unknownPeers.push(m);
-    }
-    const shouldShow =
-      model.isStale ||
-      localLatched.length > 0 ||
-      remoteLatched.length > 0 ||
-      staleExpired.length > 0;
-    return { localLatched, remoteLatched, staleExpired, unknownPeers, shouldShow };
-  }, [model.members, model.isStale]);
+  const emergencySummary = useMemo(() => summarizeRoomTopologySafety(model), [model]);
+  const memberById = useMemo(() => new Map(model.members.map((m) => [m.id, m])), [model.members]);
+
+  const formatOriginLabel = (memberId: number): string => {
+    const originNode = memberById.get(memberId);
+    return originNode
+      ? format("触发来源：%@ (#%d)", originNode.name, memberId)
+      : format("触发成员 #%d", memberId);
+  };
 
   const hintText = selectedMember && canInteractAssign
     ? model.canUnassignStations
@@ -554,15 +556,20 @@ export function PracticeRoomTopology({
       data-protocol={model.protocolVersion}
       data-stale={model.isStale ? "true" : "false"}
     >
-      {emergencySummary.shouldShow ? (
+      {emergencySummary.shouldShowStrip ? (
         <div
-          className={`topo-safety-strip${emergencySummary.localLatched.length > 0 || emergencySummary.remoteLatched.length > 0 ? " tone-danger" : " tone-warning"}`}
+          className={`topo-safety-strip${emergencySummary.hasRoomWideEstop ? " tone-danger" : " tone-warning"}`}
           role="status"
           data-testid="topo-safety-strip"
         >
           <div className="topo-safety-strip-head">
             <span className="topo-safety-strip-title">{t("急停锁存与状态新鲜度提示")}</span>
             <div className="topo-safety-strip-badges">
+              {emergencySummary.hasRoomWideEstop ? (
+                <span className="badge tone-danger" data-testid="topo-estop-room-badge">
+                  {t("房间急停已触发")}
+                </span>
+              ) : null}
               {emergencySummary.localLatched.length > 0 ? (
                 <span className="badge tone-danger" data-testid="topo-estop-local-latched">
                   {format("本机已锁存：%@", emergencySummary.localLatched.map((m) => m.name).join(", "))}
@@ -573,9 +580,40 @@ export function PracticeRoomTopology({
                   {format("已收到远端锁存报告：%@", emergencySummary.remoteLatched.map((m) => m.name).join(", "))}
                 </span>
               ) : null}
+              {emergencySummary.activeOrigins.map((origin) => (
+                <span
+                  key={`origin-${origin.memberId}`}
+                  className="badge tone-danger mono"
+                  data-testid="topo-estop-origin"
+                  data-origin-member-id={String(origin.memberId)}
+                >
+                  {origin.displayName
+                    ? format("触发来源：%@ (#%d)", origin.displayName, origin.memberId)
+                    : format("触发成员 #%d", origin.memberId)}
+                </span>
+              ))}
+              {emergencySummary.incidentSequences.map((seq) => (
+                <span
+                  key={`inc-${seq}`}
+                  className="badge secondary mono"
+                  data-testid="topo-estop-incident"
+                >
+                  {format("事件 #%@", seq)}
+                </span>
+              ))}
               {emergencySummary.staleExpired.length > 0 ? (
                 <span className="badge tone-warning" data-testid="topo-estop-stale-expired">
                   {format("最后已知状态已过期：%@", emergencySummary.staleExpired.map((m) => m.name).join(", "))}
+                </span>
+              ) : null}
+              {emergencySummary.staleLastKnownLatched.length > 0 ? (
+                <span className="badge tone-warning" data-testid="topo-estop-stale-last-latched">
+                  {format("最后已知急停已锁存（已过期）：%@", emergencySummary.staleLastKnownLatched.map((m) => m.name).join(", "))}
+                </span>
+              ) : null}
+              {!model.isStale && emergencySummary.staleRemoteEvidence.length > 0 ? (
+                <span className="badge tone-warning" data-testid="topo-remote-evidence-stale">
+                  {format("远端报告已过期：%@", emergencySummary.staleRemoteEvidence.map((m) => m.name).join(", "))}
                 </span>
               ) : null}
               {emergencySummary.unknownPeers.length > 0 ? (
@@ -588,7 +626,9 @@ export function PracticeRoomTopology({
           <div className="topo-safety-strip-note">
             {model.isStale
               ? t("房主状态已过期，远端在线/机器人/急停状态均已降级为未知。")
-              : t("仅反映各节点直接观测或最新有效报告，不代表未回报节点已停止。")}
+              : emergencySummary.staleRemoteEvidence.length > 0
+                ? t("失联或超期成员的机器人/急停报告已过期并降级为未知，不代表该节点已停止或安全。")
+                : t("仅反映各节点直接观测或最新有效报告，不代表未回报节点已停止。")}
           </div>
         </div>
       ) : null}
@@ -652,8 +692,10 @@ export function PracticeRoomTopology({
             {layout.peerLinks.map((pl) => (
               <path
                 key={pl.link.id}
-                className={`topo-peer-line status-${pl.overallStatus}`}
+                className={`topo-peer-line status-${pl.overallStatus}${pl.link.stale ? " is-stale" : ""}`}
                 data-testid={`topo-peer-line-${pl.link.id}`}
+                data-stale={pl.link.stale ? "true" : "false"}
+                data-transports={pl.link.transports.map((tr) => tr.kind).join(",")}
                 d={`M ${pl.from.x} ${pl.from.y} Q ${pl.control.x} ${pl.control.y} ${pl.to.x} ${pl.to.y}`}
               />
             ))}
@@ -662,8 +704,9 @@ export function PracticeRoomTopology({
             {layout.computers.map((c) => (
               <line
                 key={`rline-${c.member.id}`}
-                className={`topo-robot-line state-${c.member.robotState}`}
+                className={`topo-robot-line state-${c.member.robotState}${c.member.robotStale ? " is-stale" : ""}`}
                 data-testid={`topo-robot-line-${c.member.id}`}
+                data-stale={c.member.robotStale ? "true" : "false"}
                 x1={c.robotLineStart.x}
                 y1={c.robotLineStart.y}
                 x2={c.robotLineEnd.x}
@@ -768,16 +811,22 @@ export function PracticeRoomTopology({
           {layout.peerLinks.map((pl) => (
             <div
               key={`pbadge-${pl.link.id}`}
-              className={`topo-peer-badge status-${pl.overallStatus}`}
+              className={`topo-peer-badge status-${pl.overallStatus}${pl.link.stale ? " is-stale" : ""}`}
               data-testid={`topo-peer-badge-${pl.link.id}`}
+              data-stale={pl.link.stale ? "true" : "false"}
+              data-transports={pl.link.transports.map((tr) => tr.kind).join(",")}
               style={{
                 width: `${pl.badgeRect.w}px`,
                 height: `${pl.badgeRect.h}px`,
                 transform: `translate3d(${pl.badgeRect.x}px, ${pl.badgeRect.y}px, 0)`,
               }}
-              title={pl.link.transports
-                .map((tr) => `${transportKindLabel(tr.kind)}: ${transportStatusLabel(tr.status)}`)
-                .join(" · ")}
+              title={
+                pl.link.transports
+                  .map((tr) =>
+                    `${transportKindLabel(tr.kind)}: ${tr.conflict ? t("协议冲突") : transportStatusLabel(tr.status)}`,
+                  )
+                  .join(" · ") + (pl.link.stale ? ` · ${t("数据已过期")}` : "")
+              }
             >
               {pl.link.transports.map((tr) => (
                 <span
@@ -785,6 +834,7 @@ export function PracticeRoomTopology({
                   className={`topo-transport-icon status-${tr.status}`}
                   data-testid={`topo-peer-transport-${pl.link.id}-${tr.kind}`}
                   data-status={tr.status}
+                  data-conflict={tr.conflict ? "true" : "false"}
                 >
                   <TransportGlyph kind={tr.kind} status={tr.status} size={11} />
                 </span>
@@ -796,14 +846,15 @@ export function PracticeRoomTopology({
           {layout.computers.map((c) => (
             <div
               key={`rbadge-${c.member.id}`}
-              className={`topo-robot-link-badge state-${c.member.robotState}`}
+              className={`topo-robot-link-badge state-${c.member.robotState}${c.member.robotStale ? " is-stale" : ""}`}
               data-testid={`topo-robot-link-badge-${c.member.id}`}
               data-robot-state={c.member.robotState}
               data-robot-medium={c.member.robotMedium}
+              data-stale={c.member.robotStale ? "true" : "false"}
               style={{
                 transform: `translate3d(${c.robotBadgeCenter.x - 10}px, ${c.robotBadgeCenter.y - 10}px, 0)`,
               }}
-              title={`${t("机器人连接")}: ${robotStateLabel(c.member.robotState)} (${robotMediumLabel(c.member.robotMedium)})`}
+              title={`${t("机器人连接")}: ${robotStateLabel(c.member.robotState)} (${robotMediumLabel(c.member.robotMedium)})${c.member.robotStale ? ` · ${t("远端报告已过期")}` : ""}`}
             >
               <TransportGlyph
                 kind={robotBadgeGlyphKind(c.member)}
@@ -818,11 +869,12 @@ export function PracticeRoomTopology({
             <button
               key={`robot-${c.member.id}`}
               type="button"
-              className={`topo-robot state-${c.member.robotState}`}
+              className={`topo-robot state-${c.member.robotState}${c.member.robotStale ? " is-stale" : ""}`}
               data-testid={`topo-robot-${c.member.id}`}
               data-robot-state={c.member.robotState}
-              aria-label={format("%@ 的机器人（%@）", c.member.name, robotStateLabel(c.member.robotState))}
-              title={`${c.member.name} · ${t("机器人")}: ${robotStateLabel(c.member.robotState)} · ${robotMediumLabel(c.member.robotMedium)}`}
+              data-stale={c.member.robotStale ? "true" : "false"}
+              aria-label={`${format("%@ 的机器人（%@）", c.member.name, robotStateLabel(c.member.robotState))}${c.member.robotStale ? t("（已过期）") : ""}`}
+              title={`${c.member.name} · ${t("机器人")}: ${robotStateLabel(c.member.robotState)} · ${robotMediumLabel(c.member.robotMedium)}${c.member.robotStale ? ` · ${t("远端报告已过期")}` : ""}`}
               style={{
                 width: `${c.robotRect.w}px`,
                 height: `${c.robotRect.h}px`,
@@ -842,17 +894,37 @@ export function PracticeRoomTopology({
             const m = c.member;
             const isSelected = activeSelectedId === m.id;
             const emergencyKind = classifyEmergencyDisplay(m);
+            const isLatched = emergencyKind === "localLatched" || emergencyKind === "remoteLatched";
+            const isOrigin = isLatched && m.emergencyOriginMemberId === m.id;
+            const remoteEvidenceStale = m.remoteEvidenceStale || isMemberRemoteEvidenceStale(m);
             const presenceCls = m.presenceState === "online" ? "online" : m.presenceState === "offline" ? "offline" : "unknown";
             const cls = [
               "topo-computer",
               m.isLocal ? "is-local" : "",
               isSelected ? "is-selected" : "",
               m.presenceState === "offline" ? "is-offline" : "",
-              m.presenceState === "unknown" || m.presenceStale ? "is-stale" : "",
-              emergencyKind === "localLatched" || emergencyKind === "remoteLatched" ? "is-estop" : "",
+              m.presenceState === "unknown" || m.presenceStale || remoteEvidenceStale ? "is-stale" : "",
+              isLatched ? "is-estop" : "",
+              isOrigin ? "is-estop-origin" : "",
             ]
               .filter(Boolean)
               .join(" ");
+            const estopPillTitle = isLatched
+              ? [
+                emergencyDisplayLabel(emergencyKind, m.emergencyLastKnownState),
+                m.emergencyOriginMemberId !== null ? formatOriginLabel(m.emergencyOriginMemberId) : null,
+                m.emergencyIncidentSequence ? format("事件 #%@", m.emergencyIncidentSequence) : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")
+              : "";
+            const stalePillTitle = emergencyKind === "staleExpired" && m.robotStale
+              ? `${emergencyDisplayLabel(emergencyKind, m.emergencyLastKnownState)} · ${t("机器人报告已过期")}`
+              : emergencyKind === "staleExpired"
+                ? emergencyDisplayLabel(emergencyKind, m.emergencyLastKnownState)
+                : m.robotStale
+                  ? t("机器人报告已过期")
+                  : t("数据已过期");
             return (
               <button
                 key={`pc-${m.id}`}
@@ -861,8 +933,10 @@ export function PracticeRoomTopology({
                 data-testid={`topo-computer-${m.id}`}
                 data-platform={m.platform}
                 data-presence={m.presenceState}
-                data-stale={m.presenceStale ? "true" : "false"}
+                data-stale={m.presenceStale || remoteEvidenceStale ? "true" : "false"}
+                data-remote-evidence-stale={remoteEvidenceStale ? "true" : "false"}
                 data-emergency={emergencyKind}
+                data-emergency-origin={isOrigin ? "true" : "false"}
                 data-station={m.station === null ? "unassigned" : String(m.station)}
                 data-simulated={m.isSimulated ? "true" : "false"}
                 aria-pressed={isSelected}
@@ -898,21 +972,19 @@ export function PracticeRoomTopology({
                     title={presenceLabel(m.presenceState)}
                   />
                   <span className="topo-os-tag">{platformShortLabel(m.platform)}</span>
-                  {emergencyKind === "localLatched" || emergencyKind === "remoteLatched" ? (
+                  {isLatched ? (
                     <span
                       className="topo-mini-tag estop"
                       data-testid={`topo-estop-pill-${m.id}`}
-                      title={emergencyDisplayLabel(emergencyKind, m.emergencyLastKnownState)}
+                      title={estopPillTitle}
                     >
                       {t("急停")}
                     </span>
-                  ) : emergencyKind === "staleExpired" || m.presenceStale ? (
+                  ) : emergencyKind === "staleExpired" || remoteEvidenceStale ? (
                     <span
                       className="topo-mini-tag stale"
                       data-testid={`topo-stale-pill-${m.id}`}
-                      title={emergencyKind === "staleExpired"
-                        ? emergencyDisplayLabel(emergencyKind, m.emergencyLastKnownState)
-                        : t("数据已过期")}
+                      title={stalePillTitle}
                     >
                       {t("过期")}
                     </span>
@@ -953,8 +1025,12 @@ export function PracticeRoomTopology({
             <span className={`badge ${presenceBadgeTone}`} data-testid="topo-inspector-presence">
               {presenceLabel(selectedMember.presenceState)}
             </span>
-            {selectedMember.presenceStale || model.isStale ? (
-              <span className="badge tone-warning" data-testid="topo-inspector-stale">{t("数据已过期")}</span>
+            {selectedMember.remoteEvidenceStale || selectedMember.presenceStale || model.isStale ? (
+              <span className="badge tone-warning" data-testid="topo-inspector-stale">
+                {!model.isStale && !selectedMember.presenceStale && selectedMember.remoteEvidenceStale
+                  ? t("远端报告已过期")
+                  : t("数据已过期")}
+              </span>
             ) : null}
             <span className={`badge ${selectedMember.isReady ? "tone-success" : "secondary"}`}>
               {selectedMember.isReady ? t("已准备") : t("未准备")}
@@ -996,12 +1072,16 @@ export function PracticeRoomTopology({
                   </span>
                 ) : null}
                 {selectedMember.emergencyOriginMemberId !== null ? (
-                  <span className="badge secondary mono">
-                    {format("触发成员 #%d", selectedMember.emergencyOriginMemberId)}
+                  <span
+                    className="badge secondary mono"
+                    data-testid="topo-inspector-emergency-origin"
+                    data-origin-member-id={String(selectedMember.emergencyOriginMemberId)}
+                  >
+                    {formatOriginLabel(selectedMember.emergencyOriginMemberId)}
                   </span>
                 ) : null}
                 {selectedEmergencyKind === "staleExpired" && selectedMember.emergencyLastKnownState ? (
-                  <span className="badge secondary">
+                  <span className="badge secondary" data-testid="topo-inspector-emergency-last-known">
                     {selectedMember.emergencyLastKnownState === "latched"
                       ? t("最后已知：已锁存")
                       : t("最后已知：未锁存")}
@@ -1023,6 +1103,7 @@ export function PracticeRoomTopology({
                           ? "tone-danger"
                           : "secondary"
                   }`}
+                  data-testid="topo-inspector-robot-state"
                 >
                   {robotStateLabel(selectedMember.robotState)}
                 </span>
@@ -1034,9 +1115,14 @@ export function PracticeRoomTopology({
                   />
                   {robotMediumLabel(selectedMember.robotMedium)}
                 </span>
-                <span className="badge secondary">
+                <span className="badge secondary" data-testid="topo-inspector-robot-evidence">
                   {evidenceSourceLabel(selectedMember.robotEvidence)}
                 </span>
+                {selectedMember.robotStale ? (
+                  <span className="badge tone-warning" data-testid="topo-inspector-robot-stale">
+                    {t("机器人报告已过期")}
+                  </span>
+                ) : null}
                 {model.isSimulatedPreview && onPreviewCycleRobot ? (
                   <button
                     type="button"
@@ -1082,21 +1168,34 @@ export function PracticeRoomTopology({
                             </button>
                           );
                         })
-                        : link.transports.map((tr) => (
-                          <span
-                            key={tr.kind}
-                            className={`badge ${
-                              tr.status === "connected"
-                                ? "tone-accent"
-                                : tr.status === "degraded"
-                                  ? "tone-warning"
-                                  : "tone-danger"
-                            }`}
-                          >
-                            <TransportGlyph kind={tr.kind} status={tr.status} size={11} />
-                            {transportKindLabel(tr.kind)} · {transportStatusLabel(tr.status)}
-                          </span>
-                        ))}
+                        : (
+                          <>
+                            {link.transports.map((tr) => (
+                              <span
+                                key={tr.kind}
+                                className={`badge ${
+                                  tr.status === "connected"
+                                    ? "tone-accent"
+                                    : tr.status === "degraded"
+                                      ? "tone-warning"
+                                      : "tone-danger"
+                                }`}
+                                data-testid={`topo-inspector-link-${link.id}-${tr.kind}`}
+                              >
+                                <TransportGlyph kind={tr.kind} status={tr.status} size={11} />
+                                {transportKindLabel(tr.kind)} · {tr.conflict ? t("协议冲突") : transportStatusLabel(tr.status)}
+                              </span>
+                            ))}
+                            {link.stale ? (
+                              <span
+                                className="badge tone-warning"
+                                data-testid={`topo-inspector-peer-link-stale-${link.id}`}
+                              >
+                                {t("数据已过期")}
+                              </span>
+                            ) : null}
+                          </>
+                        )}
                     </span>
                   ))
                 )}

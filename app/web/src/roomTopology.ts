@@ -51,6 +51,8 @@ export type PeerTransportStatus = "connected" | "degraded" | "interrupted";
 export interface PeerTransport {
   kind: PeerTransportKind;
   status: PeerTransportStatus;
+  /** True when the underlying v2 link reported `protocolConflict`. */
+  conflict?: boolean;
 }
 
 export interface TopologyPeerLink {
@@ -79,6 +81,8 @@ export interface TopologyComputerNode {
   presenceState: RoomPresenceState;
   presenceEvidence: RoomEvidenceSource;
   presenceStale: boolean;
+  /** True when any remote evidence (presence, robot, or E-Stop) is stale/expired (e.g. disconnected member or aged report). Never true for local direct facts. */
+  remoteEvidenceStale: boolean;
   robotState: RobotConnectionState;
   robotMedium: RobotLinkMedium;
   robotEvidence: RoomEvidenceSource;
@@ -161,13 +165,113 @@ export function classifyEmergencyDisplay(member: Pick<
   if (member.emergencyStale || member.emergencyEvidence === "staleReport") {
     return "staleExpired";
   }
-  if (member.emergencyState === "latched" && member.emergencyEvidence === "hostReport") {
+  if (
+    member.emergencyState === "latched" &&
+    (member.emergencyEvidence === "hostReport" || member.emergencyEvidence === "freshHeartbeat")
+  ) {
     return "remoteLatched";
   }
   if (member.emergencyState === "notLatched") {
     return "notLatched";
   }
   return "unknown";
+}
+
+/** True when a remote member has stale/expired presence, robot, or E-Stop evidence. Local direct facts are never stale. */
+export function isMemberRemoteEvidenceStale(
+  member: Pick<TopologyComputerNode, "isLocal" | "presenceStale" | "robotStale" | "emergencyStale">,
+): boolean {
+  return !member.isLocal && (member.presenceStale || member.robotStale || member.emergencyStale);
+}
+
+export interface RoomEmergencyOriginInfo {
+  memberId: number;
+  displayName: string | null;
+}
+
+export interface RoomTopologySafetySummary {
+  localLatched: TopologyComputerNode[];
+  remoteLatched: TopologyComputerNode[];
+  staleExpired: TopologyComputerNode[];
+  staleLastKnownLatched: TopologyComputerNode[];
+  staleRemoteEvidence: TopologyComputerNode[];
+  unknownPeers: TopologyComputerNode[];
+  activeOrigins: RoomEmergencyOriginInfo[];
+  incidentSequences: string[];
+  hasRoomWideEstop: boolean;
+  shouldShowStrip: boolean;
+}
+
+/** Summarizes room-wide E-Stop latches, trigger origin(s), incident sequences, and stale remote evidence without ever claiming unconfirmed "All Stopped". */
+export function summarizeRoomTopologySafety(model: Pick<RoomTopologyModel, "members" | "isStale">): RoomTopologySafetySummary {
+  const localLatched: TopologyComputerNode[] = [];
+  const remoteLatched: TopologyComputerNode[] = [];
+  const staleExpired: TopologyComputerNode[] = [];
+  const staleLastKnownLatched: TopologyComputerNode[] = [];
+  const staleRemoteEvidence: TopologyComputerNode[] = [];
+  const unknownPeers: TopologyComputerNode[] = [];
+
+  const byId = new Map<number, TopologyComputerNode>(model.members.map((m) => [m.id, m]));
+  const originIds = new Set<number>();
+  const incidentSet = new Set<string>();
+
+  for (const m of model.members) {
+    const kind = classifyEmergencyDisplay(m);
+    if (kind === "localLatched") {
+      localLatched.push(m);
+      if (m.emergencyOriginMemberId !== null) originIds.add(m.emergencyOriginMemberId);
+      if (m.emergencyIncidentSequence) incidentSet.add(m.emergencyIncidentSequence);
+    } else if (kind === "remoteLatched") {
+      remoteLatched.push(m);
+      if (m.emergencyOriginMemberId !== null) originIds.add(m.emergencyOriginMemberId);
+      if (m.emergencyIncidentSequence) incidentSet.add(m.emergencyIncidentSequence);
+    } else if (kind === "staleExpired") {
+      staleExpired.push(m);
+      if (m.emergencyLastKnownState === "latched") {
+        staleLastKnownLatched.push(m);
+        if (m.emergencyOriginMemberId !== null) originIds.add(m.emergencyOriginMemberId);
+        if (m.emergencyIncidentSequence) incidentSet.add(m.emergencyIncidentSequence);
+      }
+    } else if (kind === "unknown") {
+      unknownPeers.push(m);
+    }
+
+    if (m.remoteEvidenceStale || isMemberRemoteEvidenceStale(m)) {
+      staleRemoteEvidence.push(m);
+    }
+  }
+
+  const activeOrigins: RoomEmergencyOriginInfo[] = Array.from(originIds)
+    .sort((a, b) => a - b)
+    .map((memberId) => ({
+      memberId,
+      displayName: byId.get(memberId)?.name ?? null,
+    }));
+
+  const incidentSequences = Array.from(incidentSet).sort((a, b) => {
+    if (a.length !== b.length) return a.length - b.length;
+    return a.localeCompare(b);
+  });
+
+  const hasRoomWideEstop = localLatched.length > 0 || remoteLatched.length > 0;
+  const shouldShowStrip =
+    model.isStale ||
+    hasRoomWideEstop ||
+    staleExpired.length > 0 ||
+    staleRemoteEvidence.length > 0;
+
+  return {
+    localLatched,
+    remoteLatched,
+    staleExpired,
+    staleLastKnownLatched,
+    staleRemoteEvidence,
+    unknownPeers,
+    activeOrigins,
+    incidentSequences,
+    hasRoomWideEstop,
+    shouldShowStrip,
+  };
 }
 
 function deriveLocalRobotState(status: CoreStatus, room: RoomStatus): RobotConnectionState {
@@ -204,9 +308,17 @@ function mapViewLinkState(state: "available" | "connecting" | "down" | "protocol
 const TRANSPORT_ORDER: PeerTransportKind[] = ["ethernet", "wifi", "bluetooth", "lan"];
 
 /** Deduplicates directed `member.roomLinks` into undirected peer edges without inventing any missing links. */
-function buildPeerLinksFromView(view: RoomStateView): TopologyPeerLink[] {
+function buildPeerLinksFromView(view: RoomStateView, forceStale = false): TopologyPeerLink[] {
   const validIds = new Set(view.members.map((m) => m.memberID));
-  const edgeMap = new Map<string, { fromId: number; toId: number; transports: Map<PeerTransportKind, PeerTransportStatus>; stale: boolean }>();
+  const edgeMap = new Map<
+    string,
+    {
+      fromId: number;
+      toId: number;
+      transports: Map<PeerTransportKind, { status: PeerTransportStatus; conflict: boolean }>;
+      stale: boolean;
+    }
+  >();
 
   const statusRank = (s: PeerTransportStatus): number => (s === "connected" ? 3 : s === "degraded" ? 2 : 1);
 
@@ -218,15 +330,22 @@ function buildPeerLinksFromView(view: RoomStateView): TopologyPeerLink[] {
       const id = `${fromId}-${toId}`;
       let edge = edgeMap.get(id);
       if (!edge) {
-        edge = { fromId, toId, transports: new Map(), stale: false };
+        edge = { fromId, toId, transports: new Map(), stale: view.stale || forceStale };
         edgeMap.set(id, edge);
       }
-      if (link.stale) edge.stale = true;
+      if (link.stale || view.stale || forceStale) edge.stale = true;
       const mapped = mapViewLinkState(link.state);
+      const isConflict = link.state === "protocolConflict";
       const existing = edge.transports.get(link.kind);
       // Prefer the stricter/more conservative status when endpoints disagree (e.g. local sees down/connecting while stale remote said available).
-      if (!existing || statusRank(mapped) < statusRank(existing)) {
-        edge.transports.set(link.kind, mapped);
+      if (!existing) {
+        edge.transports.set(link.kind, { status: mapped, conflict: isConflict });
+      } else {
+        const nextStatus = statusRank(mapped) < statusRank(existing.status) ? mapped : existing.status;
+        edge.transports.set(link.kind, {
+          status: nextStatus,
+          conflict: existing.conflict || isConflict,
+        });
       }
     }
   }
@@ -239,7 +358,7 @@ function buildPeerLinksFromView(view: RoomStateView): TopologyPeerLink[] {
       toId: edge.toId,
       transports: Array.from(edge.transports.entries())
         .sort(([a], [b]) => TRANSPORT_ORDER.indexOf(a) - TRANSPORT_ORDER.indexOf(b))
-        .map(([kind, status]) => ({ kind, status })),
+        .map(([kind, entry]) => (entry.conflict ? { kind, status: entry.status, conflict: true } : { kind, status: entry.status })),
       stale: edge.stale,
     }));
 }
@@ -278,18 +397,20 @@ export function buildLiveRoomTopology(room: RoomStatus, status: CoreStatus): Roo
 
     const members: TopologyComputerNode[] = parsedView.members.map((vm) => {
       const isLocal = localMemberId !== null && vm.memberID === localMemberId;
-      const isReady = (isV2 || !isStale) && vm.ready
+      // Fail-closed Ready clearing on host proof loss (#611 for v2, #629 for v1):
+      // when `isStale` is true (host unreachable / rejoining / stale view), no node may display Ready.
+      const isReady = !isStale && vm.ready
         && (!isLocal || (inActiveStage && room.ready.consent));
-      const remoteStale = !isLocal && (isStale || vm.presence.stale);
+      const presenceStale = !isLocal && (isStale || vm.presence.stale || vm.presence.evidence === "staleReport");
 
       const presenceState: RoomPresenceState = isLocal
         ? "online"
-        : remoteStale
+        : presenceStale
           ? "unknown"
           : vm.presence.state;
       const presenceEvidence: RoomEvidenceSource = isLocal
         ? "localDirect"
-        : remoteStale
+        : presenceStale
           ? "staleReport"
           : vm.presence.evidence;
 
@@ -302,7 +423,7 @@ export function buildLiveRoomTopology(room: RoomStatus, status: CoreStatus): Roo
         robotMedium = deriveLocalRobotMedium(robotState, vm.robot.linkKind);
         robotEvidence = "localDirect";
         robotStale = false;
-      } else if (isStale || vm.robot.stale) {
+      } else if (isStale || vm.robot.stale || vm.robot.evidence === "staleReport") {
         robotState = "unknown";
         robotMedium = "unknown";
         robotEvidence = "staleReport";
@@ -314,7 +435,7 @@ export function buildLiveRoomTopology(room: RoomStatus, status: CoreStatus): Roo
         robotStale = false;
       }
 
-      const emergencyStale = !isLocal && (isStale || vm.emergency.stale);
+      const emergencyStale = !isLocal && (isStale || vm.emergency.stale || vm.emergency.evidence === "staleReport");
       const emergencyState: RoomViewEmergencyState = isLocal
         ? (status.estopLatched || vm.emergency.state === "latched" ? "latched" : "notLatched")
         : emergencyStale
@@ -325,6 +446,13 @@ export function buildLiveRoomTopology(room: RoomStatus, status: CoreStatus): Roo
         : emergencyStale
           ? "staleReport"
           : vm.emergency.evidence;
+      const emergencyOriginMemberId = isLocal
+        ? (emergencyState === "latched" ? (vm.emergency.originMemberID ?? localMemberId) : null)
+        : vm.emergency.originMemberID;
+      const emergencyLastKnownState = isLocal
+        ? (vm.emergency.lastKnownState ?? (emergencyState === "latched" ? "latched" : "notLatched"))
+        : vm.emergency.lastKnownState;
+      const remoteEvidenceStale = !isLocal && (presenceStale || robotStale || emergencyStale);
 
       return {
         id: vm.memberID,
@@ -342,7 +470,8 @@ export function buildLiveRoomTopology(room: RoomStatus, status: CoreStatus): Roo
         roomConnected: presenceState === "online",
         presenceState,
         presenceEvidence,
-        presenceStale: !isLocal && (remoteStale || vm.presence.stale),
+        presenceStale,
+        remoteEvidenceStale,
         robotState,
         robotMedium,
         robotEvidence,
@@ -351,14 +480,14 @@ export function buildLiveRoomTopology(room: RoomStatus, status: CoreStatus): Roo
         emergencyState,
         emergencyEvidence,
         emergencyStale,
-        emergencyOriginMemberId: vm.emergency.originMemberID,
+        emergencyOriginMemberId,
         emergencyIncidentSequence: vm.emergency.incidentSequence,
-        emergencyLastKnownState: vm.emergency.lastKnownState,
+        emergencyLastKnownState,
         updatedAtMs: vm.presence.updatedAtMs ?? parsedView.updatedAtMs,
       };
     });
 
-    const peerLinks = buildPeerLinksFromView(parsedView);
+    const peerLinks = buildPeerLinksFromView(parsedView, isStale);
     const dataSource: RoomTopologyModel["dataSource"] =
       parsedView.source === "v2Authority"
         ? "v2Authority"
@@ -426,6 +555,7 @@ export function buildLiveRoomTopology(room: RoomStatus, status: CoreStatus): Roo
       presenceState,
       presenceEvidence,
       presenceStale: !isLocal && isStale,
+      remoteEvidenceStale: !isLocal && isStale,
       robotState: isLocal ? localRobotState : "unknown",
       robotMedium: isLocal ? localRobotMedium : "unknown",
       robotEvidence: isLocal ? "localDirect" : isStale ? "staleReport" : "unavailable",
@@ -1260,6 +1390,7 @@ function makeBaseSixMembers(): TopologyComputerNode[] {
       presenceState: "online",
       presenceEvidence: "localDirect",
       presenceStale: false,
+      remoteEvidenceStale: false,
       robotState: "connected",
       robotMedium: "ethernet",
       robotEvidence: "localDirect",
@@ -1290,6 +1421,7 @@ function makeBaseSixMembers(): TopologyComputerNode[] {
       presenceState: "online",
       presenceEvidence: "freshHeartbeat",
       presenceStale: false,
+      remoteEvidenceStale: false,
       robotState: "connected",
       robotMedium: "wifi",
       robotEvidence: "hostReport",
@@ -1320,6 +1452,7 @@ function makeBaseSixMembers(): TopologyComputerNode[] {
       presenceState: "online",
       presenceEvidence: "freshHeartbeat",
       presenceStale: false,
+      remoteEvidenceStale: false,
       robotState: "connecting",
       robotMedium: "wifi",
       robotEvidence: "hostReport",
@@ -1350,6 +1483,7 @@ function makeBaseSixMembers(): TopologyComputerNode[] {
       presenceState: "online",
       presenceEvidence: "freshHeartbeat",
       presenceStale: false,
+      remoteEvidenceStale: false,
       robotState: "disconnected",
       robotMedium: "none",
       robotEvidence: "hostReport",
@@ -1380,6 +1514,7 @@ function makeBaseSixMembers(): TopologyComputerNode[] {
       presenceState: "online",
       presenceEvidence: "freshHeartbeat",
       presenceStale: false,
+      remoteEvidenceStale: false,
       robotState: "interrupted",
       robotMedium: "ethernet",
       robotEvidence: "hostReport",
@@ -1410,6 +1545,7 @@ function makeBaseSixMembers(): TopologyComputerNode[] {
       presenceState: "online",
       presenceEvidence: "freshHeartbeat",
       presenceStale: false,
+      remoteEvidenceStale: false,
       robotState: "unknown",
       robotMedium: "unknown",
       robotEvidence: "unavailable",
@@ -1662,6 +1798,7 @@ export function createTopologyPreviewScenario(scenario: TopologyPreviewScenarioI
       members[2].presenceState = "unknown";
       members[2].presenceEvidence = "staleReport";
       members[2].presenceStale = true;
+      members[2].remoteEvidenceStale = true;
       members[2].robotState = "unknown";
       members[2].robotMedium = "unknown";
       members[2].robotEvidence = "staleReport";
