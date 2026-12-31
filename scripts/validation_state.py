@@ -69,7 +69,7 @@ def claim(path, pid, sha, kind, *contract):
                  "WINDOWS_POLL_SECONDS", "TEST_PORT_WAIT", "LINUX_SSH_HOST",
                  "LINUX_SWIFT_BIN", "LINUX_GITHUB_APPROVED", "LINUX_INCREMENTAL_CACHE",
                  "BUILD_JOBS", "BUILD_NICE", "TEST_JOBS", "CORE_WORKERS",
-                 "MAC_WAVE_JOBS", "FRESH_BUILD"):
+                 "ISOLATED_WORKERS", "MAC_WAVE_JOBS", "FRESH_BUILD"):
         env.pop("MATCHSTICKS_DS_" + name, None)
     for name in ("CARGO_TARGET_DIR", "CARGO_BUILD_JOBS"):
         env.pop(name, None)

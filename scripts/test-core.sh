@@ -365,18 +365,37 @@ CORE_WORKERS="${MATCHSTICKS_DS_CORE_WORKERS:-$(core_default_workers)}"
 case "$CORE_WORKERS" in ''|*[!0-9]*) CORE_WORKERS=1 ;; esac
 [ "$CORE_WORKERS" -lt 1 ] && CORE_WORKERS=1
 
+core_default_isolated_workers() {
+    local cpus=4
+    if [ "$PLATFORM" = "Linux" ]; then
+        cpus="$(nproc 2>/dev/null || echo 4)"
+        case "$cpus" in ''|*[!0-9]*) cpus=2 ;; esac
+        if [ "$cpus" -ge 8 ]; then cpus=4; elif [ "$cpus" -ge 2 ]; then cpus=2; else cpus=1; fi
+    else
+        cpus="$CORE_WORKERS"
+    fi
+    [ "$cpus" -gt "$CORE_WORKERS" ] && cpus="$CORE_WORKERS"
+    [ "$cpus" -lt 1 ] && cpus=1
+    printf '%s\n' "$cpus"
+}
+
+ISOLATED_WORKERS="${MATCHSTICKS_DS_ISOLATED_WORKERS:-$(core_default_isolated_workers)}"
+case "$ISOLATED_WORKERS" in ''|*[!0-9]*) ISOLATED_WORKERS=1 ;; esac
+[ "$ISOLATED_WORKERS" -lt 1 ] && ISOLATED_WORKERS=1
+
 raw_filter="${MATCHSTICKS_DRIVER_STAION_TEST_ONLY-}"
 IS_FULL_RUN=1
 case "$raw_filter" in
     *[![:space:]]*) IS_FULL_RUN=0 ;;
 esac
 
-USE_TWO_LANE=0
+LANE_MODE="single"
 if [ "$IS_FULL_RUN" -eq 1 ] && [ "$CORE_WORKERS" -gt 1 ] && [ -n "$EXEC" ]; then
     lanes_out="$(MATCHSTICKS_DRIVER_STAION_TEST_ONLY=controlPacketGoldenMin run_dscoretests --supports-lanes 2>/dev/null | tr -d '\r' || true)"
-    if [ "$lanes_out" = "lanes:pure,fixed-port" ]; then
-        USE_TWO_LANE=1
-    fi
+    case "$lanes_out" in
+        lanes:pure,isolated,fixed-port) LANE_MODE="three" ;;
+        lanes:pure,fixed-port) LANE_MODE="two" ;;
+    esac
 fi
 
 parse_run_log() { # $1=log_file -> sets PARSED_CHECKS PARSED_FAILURES PARSED_PASS_SUITES PARSED_FAIL_SUITES
@@ -395,6 +414,90 @@ parse_run_log() { # $1=log_file -> sets PARSED_CHECKS PARSED_FAILURES PARSED_PAS
     return 0
 }
 
+run_parallel_lane() { # $1=lane $2=workers $3=metric_phase $4=use_nice(0|1) -> sets LANE_CHECKS LANE_PASS_SUITES LANE_FAIL_SUITES
+    local lane="$1" workers="$2" metric_phase="$3" use_nice="$4"
+    local start_ms i idx pid shard_log shard_rc failed=0
+    local rcs=()
+    LANE_CHECKS=0
+    LANE_PASS_SUITES=0
+    LANE_FAIL_SUITES=0
+    core_now_ms
+    start_ms="$CORE_NOW_MS"
+    CORE_CHILD_PIDS=()
+    i=1
+    while [ "$i" -le "$workers" ]; do
+        shard_log="$CORE_SHARD_DIR/${lane}-${i}.log"
+        if [ "$use_nice" -eq 1 ] && [ "$PLATFORM" = "macOS" ] && [ "${MATCHSTICKS_DS_BUILD_NICE:-10}" -gt 0 ] 2>/dev/null && command -v nice >/dev/null 2>&1; then
+            if [ -n "$CORE_EXTRA_LD_PATH" ]; then
+                LD_LIBRARY_PATH="${CORE_EXTRA_LD_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                MATCHSTICKS_DRIVER_STAION_TEST_LANE="$lane" \
+                MATCHSTICKS_DRIVER_STAION_TEST_SHARD="${i}/${workers}" \
+                    nice -n "${MATCHSTICKS_DS_BUILD_NICE:-10}" "$EXEC" > "$shard_log" 2>&1 &
+            else
+                MATCHSTICKS_DRIVER_STAION_TEST_LANE="$lane" \
+                MATCHSTICKS_DRIVER_STAION_TEST_SHARD="${i}/${workers}" \
+                    nice -n "${MATCHSTICKS_DS_BUILD_NICE:-10}" "$EXEC" > "$shard_log" 2>&1 &
+            fi
+        else
+            if [ -n "$CORE_EXTRA_LD_PATH" ]; then
+                LD_LIBRARY_PATH="${CORE_EXTRA_LD_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                MATCHSTICKS_DRIVER_STAION_TEST_LANE="$lane" \
+                MATCHSTICKS_DRIVER_STAION_TEST_SHARD="${i}/${workers}" \
+                    "$EXEC" > "$shard_log" 2>&1 &
+            else
+                MATCHSTICKS_DRIVER_STAION_TEST_LANE="$lane" \
+                MATCHSTICKS_DRIVER_STAION_TEST_SHARD="${i}/${workers}" \
+                    "$EXEC" > "$shard_log" 2>&1 &
+            fi
+        fi
+        CORE_CHILD_PIDS+=("$!")
+        i=$((i + 1))
+    done
+
+    idx=0
+    while [ "$idx" -lt "${#CORE_CHILD_PIDS[@]}" ]; do
+        pid="${CORE_CHILD_PIDS[$idx]}"
+        shard_rc=0
+        set +e
+        wait "$pid"
+        shard_rc=$?
+        set -e
+        rcs+=("$shard_rc")
+        idx=$((idx + 1))
+    done
+    CORE_CHILD_PIDS=()
+    core_now_ms
+    core_emit_metric "$metric_phase" "$((CORE_NOW_MS - start_ms))" || true
+
+    i=1
+    while [ "$i" -le "$workers" ]; do
+        shard_log="$CORE_SHARD_DIR/${lane}-${i}.log"
+        shard_rc="${rcs[$((i - 1))]}"
+        echo "-- ${lane} 分片 ${i}/${workers}（rc=${shard_rc}）--"
+        cat "$shard_log"
+        if [ "$shard_rc" -ne 0 ]; then
+            failed="$shard_rc"
+        else
+            if ! parse_run_log "$shard_log"; then
+                echo "test-core.sh: ${lane} 分片 ${i}/${workers} 退出 0 但缺少结果行（拒绝假绿，#428）" >&2
+                failed=1
+            elif [ "$PARSED_FAILURES" != "0" ] || [ "$PARSED_FAIL_SUITES" -ne 0 ] || [ "$PARSED_PASS_SUITES" -lt 1 ]; then
+                echo "test-core.sh: ${lane} 分片 ${i}/${workers} 结果异常（checks=${PARSED_CHECKS}, failures=${PARSED_FAILURES}, pass=${PARSED_PASS_SUITES}, fail=${PARSED_FAIL_SUITES}）" >&2
+                failed=1
+            else
+                LANE_CHECKS=$((LANE_CHECKS + PARSED_CHECKS))
+                LANE_PASS_SUITES=$((LANE_PASS_SUITES + PARSED_PASS_SUITES))
+                LANE_FAIL_SUITES=$((LANE_FAIL_SUITES + PARSED_FAIL_SUITES))
+            fi
+        fi
+        i=$((i + 1))
+    done
+    if [ "$failed" -ne 0 ]; then
+        echo "${COVERAGE_LINE_PREFIX} 退出码 ${failed}${COVERAGE_LINE_SUFFIX}"
+        matchsticks_exit_guard_exit "$failed"
+    fi
+}
+
 FULL_MIN_CHECKS=10000
 FULL_MIN_SUITES=200
 COVERAGE_LINE_PREFIX="== test-core.sh [$PLATFORM]"
@@ -403,92 +506,32 @@ COVERAGE_LINE_SUFFIX="（覆盖：DSCore 协议/控制环/安全/日志/映射/�
 core_now_ms
 CORE_TOTAL_RUN_START_MS="$CORE_NOW_MS"
 
-if [ "$USE_TWO_LANE" -eq 1 ]; then
-    # 双车道执行（ADR-0035）：
-    #   1) 纯内存计算车道（pure）：零固定端口、零 socket，在拿端口锁之前按 CORE_WORKERS 路并行执行；
-    #   2) 固定端口车道（fixed-port）：拿机器级端口锁后单进程串行执行，锁持有时间缩短一个量级。
+if [ "$LANE_MODE" != "single" ]; then
+    # 多车道执行（ADR-0035）：
+    #   1) pure（纯内存 CPU 计算，零真实 socket/线程）：拿锁前按 CORE_WORKERS 路并行（Mac 附带 nice 降权）；
+    #   2) isolated（三车道时启用；127.0.0.1:0 临时端口与 UUID 隔离回环）：在 pure 全部结束后、拿锁前按 ISOLATED_WORKERS 路并行，
+    #      不与 pure 的高 CPU 计算重叠，避免小核机器线程调度饥饿；
+    #   3) fixed-port（固定端口/DSClient/CoreBridge/高敏竞态）：拿机器级端口锁后单进程串行执行。
     CORE_SHARD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-test-core-shards.XXXXXX")"
-    echo "== 双车道运行：pure ${CORE_WORKERS} 路并行（锁外） + fixed-port 串行（锁内）=="
-    core_now_ms
-    PURE_START_MS="$CORE_NOW_MS"
-    CORE_CHILD_PIDS=()
-    PURE_RCS=()
-    i=1
-    while [ "$i" -le "$CORE_WORKERS" ]; do
-        shard_log="$CORE_SHARD_DIR/pure-${i}.log"
-        if [ "$PLATFORM" = "macOS" ] && [ "${MATCHSTICKS_DS_BUILD_NICE:-10}" -gt 0 ] 2>/dev/null && command -v nice >/dev/null 2>&1; then
-            if [ -n "$CORE_EXTRA_LD_PATH" ]; then
-                LD_LIBRARY_PATH="${CORE_EXTRA_LD_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-                MATCHSTICKS_DRIVER_STAION_TEST_LANE=pure \
-                MATCHSTICKS_DRIVER_STAION_TEST_SHARD="${i}/${CORE_WORKERS}" \
-                    nice -n "${MATCHSTICKS_DS_BUILD_NICE:-10}" "$EXEC" > "$shard_log" 2>&1 &
-            else
-                MATCHSTICKS_DRIVER_STAION_TEST_LANE=pure \
-                MATCHSTICKS_DRIVER_STAION_TEST_SHARD="${i}/${CORE_WORKERS}" \
-                    nice -n "${MATCHSTICKS_DS_BUILD_NICE:-10}" "$EXEC" > "$shard_log" 2>&1 &
-            fi
-        else
-            if [ -n "$CORE_EXTRA_LD_PATH" ]; then
-                LD_LIBRARY_PATH="${CORE_EXTRA_LD_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-                MATCHSTICKS_DRIVER_STAION_TEST_LANE=pure \
-                MATCHSTICKS_DRIVER_STAION_TEST_SHARD="${i}/${CORE_WORKERS}" \
-                    "$EXEC" > "$shard_log" 2>&1 &
-            else
-                MATCHSTICKS_DRIVER_STAION_TEST_LANE=pure \
-                MATCHSTICKS_DRIVER_STAION_TEST_SHARD="${i}/${CORE_WORKERS}" \
-                    "$EXEC" > "$shard_log" 2>&1 &
-            fi
-        fi
-        CORE_CHILD_PIDS+=("$!")
-        i=$((i + 1))
-    done
+    if [ "$LANE_MODE" = "three" ]; then
+        echo "== 三车道运行：pure ${CORE_WORKERS} 路（锁外）→ isolated ${ISOLATED_WORKERS} 路（锁外）→ fixed-port 串行（锁内）=="
+    else
+        echo "== 双车道运行：pure ${CORE_WORKERS} 路并行（锁外） + fixed-port 串行（锁内）=="
+    fi
 
-    PURE_FAILED=0
-    PURE_CHECKS=0
-    PURE_PASS_SUITES=0
-    PURE_FAIL_SUITES=0
-    idx=0
-    while [ "$idx" -lt "${#CORE_CHILD_PIDS[@]}" ]; do
-        shard_num=$((idx + 1))
-        pid="${CORE_CHILD_PIDS[$idx]}"
-        shard_rc=0
-        set +e
-        wait "$pid"
-        shard_rc=$?
-        set -e
-        PURE_RCS+=("$shard_rc")
-        idx=$((idx + 1))
-    done
-    CORE_CHILD_PIDS=()
-    core_now_ms
-    core_emit_metric "dscoretests_pure_parallel" "$((CORE_NOW_MS - PURE_START_MS))" || true
+    run_parallel_lane "pure" "$CORE_WORKERS" "dscoretests_pure_parallel" 1
+    PURE_CHECKS="$LANE_CHECKS"
+    PURE_PASS_SUITES="$LANE_PASS_SUITES"
+    PURE_FAIL_SUITES="$LANE_FAIL_SUITES"
 
-    i=1
-    while [ "$i" -le "$CORE_WORKERS" ]; do
-        shard_log="$CORE_SHARD_DIR/pure-${i}.log"
-        shard_rc="${PURE_RCS[$((i - 1))]}"
-        echo "-- pure 分片 ${i}/${CORE_WORKERS}（rc=${shard_rc}）--"
-        cat "$shard_log"
-        if [ "$shard_rc" -ne 0 ]; then
-            PURE_FAILED="$shard_rc"
-        else
-            if ! parse_run_log "$shard_log"; then
-                echo "test-core.sh: pure 分片 ${i}/${CORE_WORKERS} 退出 0 但缺少结果行（拒绝假绿，#428）" >&2
-                PURE_FAILED=1
-            elif [ "$PARSED_FAILURES" != "0" ] || [ "$PARSED_FAIL_SUITES" -ne 0 ] || [ "$PARSED_PASS_SUITES" -lt 1 ]; then
-                echo "test-core.sh: pure 分片 ${i}/${CORE_WORKERS} 结果异常（checks=${PARSED_CHECKS}, failures=${PARSED_FAILURES}, pass=${PARSED_PASS_SUITES}, fail=${PARSED_FAIL_SUITES}）" >&2
-                PURE_FAILED=1
-            else
-                PURE_CHECKS=$((PURE_CHECKS + PARSED_CHECKS))
-                PURE_PASS_SUITES=$((PURE_PASS_SUITES + PARSED_PASS_SUITES))
-                PURE_FAIL_SUITES=$((PURE_FAIL_SUITES + PARSED_FAIL_SUITES))
-            fi
-        fi
-        i=$((i + 1))
-    done
-    if [ "$PURE_FAILED" -ne 0 ]; then
-        echo "${COVERAGE_LINE_PREFIX} 退出码 ${PURE_FAILED}${COVERAGE_LINE_SUFFIX}"
-        matchsticks_exit_guard_exit "$PURE_FAILED"
+    ISO_CHECKS=0
+    ISO_PASS_SUITES=0
+    ISO_FAIL_SUITES=0
+    if [ "$LANE_MODE" = "three" ]; then
+        run_parallel_lane "isolated" "$ISOLATED_WORKERS" "dscoretests_isolated_parallel" 0
+        ISO_CHECKS="$LANE_CHECKS"
+        ISO_PASS_SUITES="$LANE_PASS_SUITES"
+        ISO_FAIL_SUITES="$LANE_FAIL_SUITES"
     fi
 
     # 仅在进入固定端口车道时持锁，极大缩短同机多会话等待窗口。
@@ -559,12 +602,17 @@ if [ "$USE_TWO_LANE" -eq 1 ]; then
         matchsticks_exit_guard_exit 1
     fi
 
-    result_checks=$((PURE_CHECKS + PARSED_CHECKS))
-    pass_suites=$((PURE_PASS_SUITES + PARSED_PASS_SUITES))
-    fail_suites=$((PURE_FAIL_SUITES + PARSED_FAIL_SUITES))
+    result_checks=$((PURE_CHECKS + ISO_CHECKS + PARSED_CHECKS))
+    pass_suites=$((PURE_PASS_SUITES + ISO_PASS_SUITES + PARSED_PASS_SUITES))
+    fail_suites=$((PURE_FAIL_SUITES + ISO_FAIL_SUITES + PARSED_FAIL_SUITES))
     printf '\n%s checks, 0 failures\n' "$result_checks"
-    printf 'matched suites: %s (pure=%s across %s shards, fixed-port=%s)\n' \
-        "$pass_suites" "$PURE_PASS_SUITES" "$CORE_WORKERS" "$PARSED_PASS_SUITES"
+    if [ "$LANE_MODE" = "three" ]; then
+        printf 'matched suites: %s (pure=%s across %s shards, isolated=%s across %s shards, fixed-port=%s)\n' \
+            "$pass_suites" "$PURE_PASS_SUITES" "$CORE_WORKERS" "$ISO_PASS_SUITES" "$ISOLATED_WORKERS" "$PARSED_PASS_SUITES"
+    else
+        printf 'matched suites: %s (pure=%s across %s shards, fixed-port=%s)\n' \
+            "$pass_suites" "$PURE_PASS_SUITES" "$CORE_WORKERS" "$PARSED_PASS_SUITES"
+    fi
 
     if [ "$result_checks" -lt "$FULL_MIN_CHECKS" ] || [ "$pass_suites" -lt "$FULL_MIN_SUITES" ] || [ "$fail_suites" -ne 0 ]; then
         echo "test-core.sh: 全量汇总未达下限（${result_checks} checks，PASS 套件 ${pass_suites}，FAIL 套件 ${fail_suites}；要求 checks≥${FULL_MIN_CHECKS}、PASS 套件≥${FULL_MIN_SUITES}）" >&2

@@ -18,7 +18,7 @@ if CommandLine.arguments.dropFirst().first == "--ai-audit-ownership-helper" {
 }
 
 if CommandLine.arguments.dropFirst().first == "--supports-lanes" {
-    print("lanes:pure,fixed-port")
+    print("lanes:pure,isolated,fixed-port")
     exit(0)
 }
 
@@ -159,17 +159,20 @@ let testOnlyFilter: String? = {
 
 enum TestLane: String {
     case pure = "pure"
+    case isolated = "isolated"
     case fixedPort = "fixed-port"
 }
 
 // 车道与分片（ADR-0035）：默认固定端口车道（fail-closed，新增套件未显式标记一律按 fixed-port 串行持锁执行）。
+// 三车道分离：pure（纯内存 CPU 计算，零真实 socket/线程）→ isolated（127.0.0.1:0 临时端口/UUID 隔离回环，
+// 不与 pure 的高 CPU 负载重叠，避免小核机器线程调度饥饿）→ fixed-port（固定端口/DSClient/CoreBridge/高敏竞态，持锁串行）。
 // 仅当未设置 TEST_ONLY 时生效；非法值 fail-closed 退出 64。
 let testLaneFilter: TestLane? = {
     guard let raw = ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_TEST_LANE"] else { return nil }
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty || trimmed == "all" { return nil }
     if let lane = TestLane(rawValue: trimmed) { return lane }
-    let hint = "DSCoreTests: 非法 MATCHSTICKS_DRIVER_STAION_TEST_LANE=\(trimmed)（允许：all / pure / fixed-port）\n"
+    let hint = "DSCoreTests: 非法 MATCHSTICKS_DRIVER_STAION_TEST_LANE=\(trimmed)（允许：all / pure / isolated / fixed-port）\n"
     FileHandle.standardError.write(Data(hint.utf8))
     exit(64)
 }()
@@ -192,35 +195,19 @@ let testTimingEnabled: Bool = {
     ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_TEST_TIMING"] == "1"
 }()
 
-// 按实测耗时分三段（NT4+传输层 / ind* 纯计算 / AI+开放问题）做 4 路 LPT 均衡分配（ADR-0035），
-// 避免重套件撞在同一分片，且让四路同步穿越 CPU 密集段以降低与网络回环段的相互干扰；
+// 按实测耗时分别对 pure 车道与 isolated 车道做 LPT 均衡分配（ADR-0035）：
+// 槽位 0..3 同时满足 4 路分片（0/1/2/3）与 2 路分片（偶 0+2 vs 奇 1+3）均衡；
 // 每个套件仍确定性映射到唯一槽位（bucket % total + 1），数学上保证全部分片互不重叠且并集等于全量。
 private let heavyPureSuiteSlots: [String: Int] = [
-    // 段 1（ind* 之前）：NT4 与 MatchRoom 传输层（127.0.0.1:0 临时端口）
-    "nt4StartStopStageStress": 0,                    // ~15.0s
-    "matchRoomTransportStopReportsLingeringThread": 0, // ~5.0s
-    "nt4DescriptorOwnership": 1,                     // ~11.2s
-    "matchRoomTransportEndToEnd": 1,                 // ~7.1s
-    "matchRoomTransportHostileStream": 1,            // ~3s
-    "nt4WriterLeakDetection": 2,                     // ~7.6s
-    "nt4LargeFrameAccepted": 2,                      // ~6.4s
-    "matchRoomTransportHostileHost": 2,              // ~5.4s
-    "nt4WriterStress": 3,                            // ~4s
-    "nt4SlowClientNeverBlocksCaller": 3,             // ~4s
-    "nt4SendTimeoutDrop": 3,                         // ~3s
-    "nt4QueueOverflowDrop": 3,                       // ~3s
-    "matchRoomDiscoveryLoopback": 3,                 // ~2.4s
-    "matchRoomTransportLinkLost": 3,                 // ~3s
-
-    // 段 2：ind* 纯计算离线复核
-    "indP4ProdMatrixNegativeControls": 0,            // ~55s
-    "indP0ModelFullMatrixOfflineVerified": 1,        // ~40s
-    "indBehavioralFaultDetection": 2,                // ~26s
-    "indEvidenceVerifierNegativeControls": 3,        // ~22s
-    "indP4ProdAsyncMatrix": 3,                       // ~21s
-    "indP4ProdSyncMatrix": 2,                        // ~14s
-    "indEvidenceRunIdentitySHA": 1,                  // ~7s
-    "indP2ProdFaultMatrix": 2,                       // ~8s
+    // pure 车道：ind* 纯计算离线复核
+    "indP4ProdMatrixNegativeControls": 0,            // ~47s
+    "indP0ModelFullMatrixOfflineVerified": 1,        // ~33s
+    "indBehavioralFaultDetection": 2,                // ~22s
+    "indEvidenceVerifierNegativeControls": 3,        // ~19s
+    "indP4ProdAsyncMatrix": 3,                       // ~17s
+    "indP4ProdSyncMatrix": 2,                        // ~12s
+    "indEvidenceRunIdentitySHA": 1,                  // ~6s
+    "indP2ProdFaultMatrix": 2,                       // ~7s
     "indP1EvidenceAndOracleNegativeControls": 3,     // ~3s
     "indP2ProdPathDifferential": 3,                  // ~3s
     "indP1CodecDifferentialAndFaultBytes": 2,        // ~3s
@@ -229,30 +216,42 @@ private let heavyPureSuiteSlots: [String: Int] = [
     "indP1HeartbeatFaultAndOfflineReplay": 1,        // ~0.4s
     "indP1DiscoveryMetaAndNegotiateDifferential": 3, // ~0.2s
 
-    // 段 3（ind* 之后）：AI Phase 1/2（无 CoreBridge）与开放问题传输层（127.0.0.1:0 + UUID 隔离目录/管道）
+    // isolated 车道：127.0.0.1:0 临时端口与 UUID 隔离目录/管道（4 路 ~59s/片，2 路 ~119s/片）
     "aiPhase2HeadlessRunStepPID": 0,                 // ~24s
-    "aiIssue206PracticeSafety": 0,                   // ~7.7s
+    "nt4StartStopStageStress": 0,                    // ~15s
+    "aiIssue206PracticeSafety": 0,                   // ~7.5s
+    "matchRoomTransportStopReportsLingeringThread": 0, // ~5s
     "matchRoomTransportInboundFlood": 0,             // ~4.5s
     "aiIPCHostPolicyCut": 0,                         // ~2.4s
-    "aiPhase2HeadlessSimulator": 1,                  // ~16.4s
+    "aiPhase2HeadlessSimulator": 1,                  // ~17s
+    "nt4DescriptorOwnership": 1,                     // ~11s
     "aiPhase2ProcessDaemon": 1,                      // ~8s
-    "aiIssue287RunStepTailStall": 1,                 // ~7.4s
+    "aiIssue287RunStepTailStall": 1,                 // ~7.2s
+    "matchRoomTransportEndToEnd": 1,                 // ~7.1s
     "aiCLIWithHost": 1,                              // ~4.9s
     "matchRoomTransportDrainDeadlineFollowsClock": 1, // ~3.7s
     "aiIPCHostNT4AndLogs": 1,                        // ~2.1s
-    "aiPhase2HeadlessRunStepVision": 2,              // ~11.5s
-    "aiPhase2HeadlessRunStepLifecycle": 2,           // ~8s
-    "aiCLIDirectNT4": 2,                             // ~7.3s
-    "aiIssue312SimLifecycleStaleThreadsAcrossRestarts": 2, // ~7.2s
+    "aiPhase2HeadlessRunStepVision": 2,              // ~11.8s
+    "aiPhase2HeadlessRunStepLifecycle": 2,           // ~9.5s
+    "nt4WriterLeakDetection": 2,                     // ~7.7s
+    "aiCLIDirectNT4": 2,                             // ~7.2s
+    "nt4LargeFrameAccepted": 2,                      // ~6.4s
+    "matchRoomTransportHostileHost": 2,              // ~5.4s
+    "aiPhase2HeadlessCLI": 2,                        // ~4.7s
     "aiIPCHostAbuse": 2,                             // ~3.6s
-    "matchRoomMultilinkTCPStopRace": 2,              // ~3.1s
-    "aiPhase2ProcessKill": 3,                        // ~7s
-    "aiPhase2ProcessRunStepSignal": 3,               // ~7s
-    "aiPhase2ProcessTwoSessionStop": 3,              // ~7s
-    "aiPhase2HeadlessDaemon": 3,                     // ~6s
-    "aiPhase2HeadlessCLI": 3,                        // ~6s
-    "aiPhase2HeadlessControl": 3,                    // ~5s
-    "aiPhase2HeadlessAbort": 3,                      // ~5s
+    "matchRoomTransportHostileStream": 2,            // ~3s
+    "matchRoomDiscoveryLoopback": 3,                 // ~9.1s
+    "aiPhase2HeadlessAbort": 3,                      // ~8.6s
+    "aiPhase2ProcessKill": 3,                        // ~6s
+    "aiPhase2ProcessRunStepSignal": 3,               // ~6s
+    "aiPhase2ProcessTwoSessionStop": 3,              // ~6s
+    "nt4WriterStress": 3,                            // ~6.2s
+    "aiIssue402StopOwnership": 3,                    // ~5.9s
+    "aiPhase2HeadlessDaemon": 3,                     // ~5.4s
+    "aiPhase2HeadlessControl": 3,                    // ~5.1s
+    "nt4SlowClientNeverBlocksCaller": 3,             // ~2.7s
+    "nt4SendTimeoutDrop": 3,                         // ~2.6s
+    "matchRoomTransportLinkLost": 3,                 // ~2.6s
 ]
 
 nonisolated(unsafe) var currentTestLane: TestLane = .fixedPort
@@ -263,6 +262,13 @@ nonisolated(unsafe) var suiteTimings: [(name: String, ms: Int)] = []
 func inPureLane(_ body: () -> Void) {
     let prev = currentTestLane
     currentTestLane = .pure
+    defer { currentTestLane = prev }
+    body()
+}
+
+func inIsolatedLane(_ body: () -> Void) {
+    let prev = currentTestLane
+    currentTestLane = .isolated
     defer { currentTestLane = prev }
     body()
 }
@@ -596,7 +602,7 @@ runTest("tcpFrameNeverOverflows", tcpFrameNeverOverflowsTests)
 runTest("brokenPipeDoesNotKillProcess", brokenPipeDoesNotKillProcessTests)
 runTest("webuiBoundarySocket", webuiBoundarySocketTests)
 runTest("webuiAdmission", webuiAdmissionTests)
-inPureLane {
+inIsolatedLane {
     runTest("nt4LargeFrameAccepted", nt4LargeFrameAcceptedTests)
 }
 runTest("loopbackIntegration", loopbackIntegrationTest)
@@ -677,7 +683,7 @@ inPureLane {
     runTest("matchRoomLoopbackRoomLostDeadline", matchRoomLoopbackRoomLostDeadlineTests)
 }
 // 联机练习房间传输层与局域网发现（ADR-0020；真实 socket、真实线程，全部绑 127.0.0.1 + 临时端口 0，零固定端口与全局状态）
-inPureLane {
+inIsolatedLane {
     runTest("matchRoomFrameStream", matchRoomFrameStreamTests)
     runTest("matchRoomTransportBinding", matchRoomTransportBindingTests)
     runTest("matchRoomTransportUnicastIsolation", matchRoomTransportUnicastIsolationTests)
@@ -824,18 +830,21 @@ inPureLane {
     runTest("matchRoomMultilinkReviewStop", matchRoomMultilinkReviewStopTests)
     runTest("matchRoomMultilinkAdapterRevisionLimit", matchRoomMultilinkAdapterRevisionLimitTests)
 }
-inPureLane {
+inIsolatedLane {
     runTest("matchRoomMultilinkTCPVersionIsolation", matchRoomMultilinkTCPVersionIsolationTests)
     runTest("matchRoomMultilinkTCPLinkLossRejoin", matchRoomMultilinkTCPLinkLossRejoinTests)
     runTest("matchRoomMultilinkTCPFailedStartReleasesListener", matchRoomMultilinkTCPFailedStartReleasesListenerTests)
     runTest("matchRoomMultilinkTCPConnectionTable", matchRoomMultilinkTCPConnectionTableTests)
     runTest("matchRoomMultilinkTCPSharedLegacyStop", matchRoomMultilinkTCPSharedLegacyStopTests)
-    runTest("matchRoomMultilinkTCPStopRace", matchRoomMultilinkTCPStopRaceTests)
     runTest("matchRoomMultilinkTCPLegacyAlreadyRunning", matchRoomMultilinkTCPLegacyAlreadyRunningTests)
     runTest("matchRoomMultilinkTCPResourceAccounting", matchRoomMultilinkTCPResourceAccountingTests)
     runTest("matchRoomMultilinkTCPRetiredConnectionRelease", matchRoomMultilinkTCPRetiredConnectionReleaseTests)
     runTest("matchRoomMultilinkTCPStartStopSerialization", matchRoomMultilinkTCPStartStopSerializationTests)
     runTest("matchRoomMultilinkTCPClassifierValidation", matchRoomMultilinkTCPClassifierValidationTests)
+}
+// 线程停机竞态压测（对同机多进程 CPU 调度敏感）：保留在 fixed-port 锁内串行执行。
+runTest("matchRoomMultilinkTCPStopRace", matchRoomMultilinkTCPStopRaceTests)
+inPureLane {
     runTest("matchRoomMultilinkBLEGateAndVersion", matchRoomMultilinkBLEGateAndVersionTests)
     runTest("matchRoomMultilinkBLEWithTCPLifecycle", matchRoomMultilinkBLEWithTCPLifecycleTests)
     runTest("matchRoomMultilinkBLEAttachBeforeOpen", matchRoomMultilinkBLEAttachBeforeOpenTests)
@@ -848,8 +857,10 @@ inPureLane {
     runTest("matchRoomMultilinkBLEChannelInjection", matchRoomMultilinkBLEChannelInjectionTests)
     // 联机练习房间 5A 联测驱动的证据分析（Tests/DSCoreRoomBenchEvidence）：切点、同步偏差与迟到量都拿已知时间戳核对，不占端口
     runRoomBenchEvidenceTests()
+}
+inIsolatedLane {
     // AI 专用 CLI Phase 1 & Phase 2（ADR-0022 / ADR-0023）：全部使用 127.0.0.1:0 临时端口与 UUID 隔离目录/管道，
-    // 不触碰固定端口 1110/1150/1740 或 DSClient/CoreBridge（Phase 3 宿主桥接仍留在下方 fixed-port 车道）。
+    // 不触碰固定端口 1110/1150/1740 或 DSClient/CoreBridge（Phase 3 宿主桥接与 #268 并发停机竞态仍留在 fixed-port 车道）。
     runAllAICoreTests()
     runAllNT4ClientTests()
     aiRunLocalTransportTests()
@@ -867,9 +878,10 @@ inPureLane {
     runAIIssue427Tests()
     runAllAIAdversarialSecurityTests()
 }
-// Phase 3 宿主桥接使用真实 DSClient + CoreBridge，保留在 fixed-port 车道串行持锁运行。
+// Phase 3 宿主桥接（真实 DSClient + CoreBridge）与 #268（微秒级并发起停线程收尾检查）保留在 fixed-port 车道串行持锁运行。
 runAIPhase3HostBridgeTests()
-inPureLane {
+runAIIssue268Tests()
+inIsolatedLane {
     #if DEBUG
     runAIIssue208Tests()
     runAIIssue209Tests()
@@ -879,8 +891,6 @@ inPureLane {
     // #287：run-step 收尾前被抢占的拍要补做（注入时钟，只在调试构建里能注入）
     runAIIssue287Tests()
     #endif
-    // #268：仿真机器人起停的生命周期（顺序、并发、停在启动途中）
-    runAIIssue268Tests()
     // #279：按行分帧只找没找过的字节（扫描量、慢机器下的短超时、分段 / 多行 / 超限 / 关闭的边界）
     runAIIssue279Tests()
     // #397：空闲撤权倒计时只在计时器真的在走时下发（守卫状态矩阵、撤权落点、租约与保护不变、桌面快照形态；只用公开接口）

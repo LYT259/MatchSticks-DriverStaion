@@ -2489,7 +2489,7 @@ cat > "$lane_dir/mock-bin/DSCoreTests" <<'EOF'
 #!/bin/bash
 set -euo pipefail
 if [ "${1:-}" = "--filter" ]; then echo "scripts/test-core.sh" >&2; exit 64; fi
-if [ "${1:-}" = "--supports-lanes" ]; then echo "lanes:pure,fixed-port"; exit 0; fi
+if [ "${1:-}" = "--supports-lanes" ]; then echo "${MOCK_LANES_CAP:-lanes:pure,fixed-port}"; exit 0; fi
 filter="${MATCHSTICKS_DRIVER_STAION_TEST_ONLY-}"
 if [ "$filter" = "__mds_zero_match_probe_428__" ]; then exit 1; fi
 if [ "$filter" = "controlPacketGoldenMin" ]; then
@@ -2510,6 +2510,11 @@ if [ "$lane" = "pure" ]; then
     fi
     for ((i = 1; i <= 75; i++)); do echo "  PASS  pure_${shard}_${i}"; done
     printf '\n4000 checks, 0 failures\n'
+    exit 0
+fi
+if [ "$lane" = "isolated" ]; then
+    for ((i = 1; i <= 50; i++)); do echo "  PASS  iso_${shard}_${i}"; done
+    printf '\n3000 checks, 0 failures\n'
     exit 0
 fi
 if [ "$lane" = "fixed-port" ]; then
@@ -2584,6 +2589,39 @@ if [ "$lane_empty_rc" -ne 0 ]; then
     ok "双车道负例：pure 分片 0 套件空跑即使退出 0 也被拦截（rc=${lane_empty_rc}）"
 else
     bad "双车道负例：pure 分片空跑未拦截"
+fi
+
+# 三车道正向：pure（3 路）全部完成后才启动 isolated（2 路），两者全部完成后才拿固定端口锁跑 fixed-port
+: > "$lane_trace"
+three_rc=0
+(
+    cd "$lane_dir"
+    clear_fixture_env
+    env -u MATCHSTICKS_DRIVER_STAION_TEST_ONLY \
+        PATH="$lane_dir/bin:$PATH" TMPDIR="$lane_dir/tmp" \
+        VALIDATION_TEST_CORE_BIN="$lane_dir/mock-bin" LANE_TRACE="$lane_trace" \
+        MOCK_LANES_CAP="lanes:pure,isolated,fixed-port" \
+        MATCHSTICKS_DS_CORE_WORKERS=3 MATCHSTICKS_DS_ISOLATED_WORKERS=2 \
+        MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
+        bash scripts/test-core.sh
+) > "$lane_dir/three.out" 2>&1 || three_rc=$?
+if [ "$three_rc" -eq 0 ]; then
+    ok "test-core.sh 三车道（3 路 pure → 2 路 isolated → fixed-port）汇总通过（rc=0）"
+else
+    bad "test-core.sh 三车道汇总失败（rc=${three_rc}）：$(tail -n 10 "$lane_dir/three.out")"
+fi
+assert_contains "三车道汇总准确累加 checks（3*4000+2*3000+5000=23000）" "$lane_dir/three.out" '23000 checks, 0 failures'
+assert_contains "三车道汇总准确累加套件数（225+100+80=405）" "$lane_dir/three.out" 'matched suites: 405 (pure=225 across 3 shards, isolated=100 across 2 shards, fixed-port=80)'
+t_pure_last="$(grep -n '^RUN lane=pure ' "$lane_trace" | tail -1 | cut -d: -f1)"
+t_iso_first="$(grep -n '^RUN lane=isolated ' "$lane_trace" | head -1 | cut -d: -f1)"
+t_iso_last="$(grep -n '^RUN lane=isolated ' "$lane_trace" | tail -1 | cut -d: -f1)"
+t_lock_line="$(grep -n '^LOCK_ACQUIRE ' "$lane_trace" | head -1 | cut -d: -f1)"
+t_fixed_line="$(grep -n '^RUN lane=fixed-port ' "$lane_trace" | head -1 | cut -d: -f1)"
+if [ -n "$t_pure_last" ] && [ -n "$t_iso_first" ] && [ -n "$t_iso_last" ] && [ -n "$t_lock_line" ] && [ -n "$t_fixed_line" ] \
+    && [ "$t_pure_last" -lt "$t_iso_first" ] && [ "$t_iso_last" -lt "$t_lock_line" ] && [ "$t_lock_line" -lt "$t_fixed_line" ]; then
+    ok "三车道严格分阶段顺序：pure 全部完成后才起 isolated，两者均在拿锁前完成，fixed-port 严格在锁内"
+else
+    bad "三车道分阶段时序异常（pure_last=${t_pure_last:-空} iso=${t_iso_first:-空}..${t_iso_last:-空} lock=${t_lock_line:-空} fixed=${t_fixed_line:-空}）"
 fi
 
 # ADR-0035 阶段 3：validate-all.sh Mac 纯离线波次并行、信号处置保留（#624）、向 test-ui.sh 透传 SKIP_PREBUILD，以及波次吞错拦截
