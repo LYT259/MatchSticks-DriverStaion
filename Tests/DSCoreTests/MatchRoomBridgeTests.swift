@@ -1847,7 +1847,7 @@ private func roomBridgeCallsOutsideLock(_ source: String, _ needle: String, mark
 }
 
 private func roomBridgeGuardTests() {
-    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let root = dsTestsRepoRoot()
     func read(_ name: String) -> String {
         guard let text = try? String(contentsOf: root.appendingPathComponent("Sources/DSCoreFFI").appendingPathComponent(name), encoding: .utf8) else {
             preconditionFailure("读不到 Sources/DSCoreFFI/\(name)")

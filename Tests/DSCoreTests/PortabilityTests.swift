@@ -510,10 +510,22 @@ private func socketCompatBoundarySelfChecks(regexes: [NSRegularExpression]) {
 }
 
 func socketCompatBoundaryTests() {
-    let sourcesDir = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()   // Tests/DSCoreTests
-        .deletingLastPathComponent()   // Tests
-        .deletingLastPathComponent()   // 包根
+    // #658：dsTestsRepoRoot 优先使用显式 MATCHSTICKS_DS_SOURCE_ROOT，空串或空白回退 #filePath
+    let fakeOverride = "/tmp/mds-source-root-override-658"
+    let overridden = dsTestsRepoRoot(sourceFilePath: "/cache/Tests/DSCoreTests/PortabilityTests.swift",
+                                     env: ["MATCHSTICKS_DS_SOURCE_ROOT": "  \(fakeOverride)  "])
+    check(overridden.standardizedFileURL.path == URL(fileURLWithPath: fakeOverride).standardizedFileURL.path,
+          "#658 dsTestsRepoRoot 优先使用 MATCHSTICKS_DS_SOURCE_ROOT（got \(overridden.path)）")
+    let fallbackBlank = dsTestsRepoRoot(sourceFilePath: "/cache/Tests/DSCoreTests/PortabilityTests.swift",
+                                        env: ["MATCHSTICKS_DS_SOURCE_ROOT": "   "])
+    check(fallbackBlank.standardizedFileURL.path == URL(fileURLWithPath: "/cache").standardizedFileURL.path,
+          "#658 空白 MATCHSTICKS_DS_SOURCE_ROOT 回退到 #filePath 推导包根（got \(fallbackBlank.path)）")
+    let fallbackMissing = dsTestsRepoRoot(sourceFilePath: "/cache/Tests/DSCoreTests/PortabilityTests.swift",
+                                          env: [:])
+    check(fallbackMissing.standardizedFileURL.path == URL(fileURLWithPath: "/cache").standardizedFileURL.path,
+          "#658 未设环境变量时回退到 #filePath 推导包根（got \(fallbackMissing.path)）")
+
+    let sourcesDir = dsTestsRepoRoot()
         .appendingPathComponent("Sources/DSCore")
     let files = ((try? FileManager.default.contentsOfDirectory(at: sourcesDir, includingPropertiesForKeys: nil)) ?? [])
         .filter { $0.pathExtension == "swift" && $0.lastPathComponent != "SocketCompat.swift" }

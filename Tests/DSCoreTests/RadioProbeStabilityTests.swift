@@ -564,10 +564,7 @@ private func radioProbeStabilityStopRestartTests() {
 // MARK: 9 Radio 状态只来自探测结果，不读机器人通信状态（源码守卫）
 
 private func radioProbeStabilityIgnoresRobotCommTests() {
-    let root = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
+    let root = dsTestsRepoRoot()
     guard let source = try? String(contentsOf: root.appendingPathComponent("Sources/DSCore/RadioProbe.swift"), encoding: .utf8) else {
         check(false, "RadioProbe.swift is readable")
         return

@@ -410,8 +410,10 @@ assert '--tx-trace-start-line "$TX_TRACE_OFFSET"' in script
 assert "--resource-file \"$WORK/resources.jsonl\"" in script
 assert "--controlled-load-workers \"$LOAD_WORKERS\"" in script
 assert "--logical-cpu-count \"$LOGICAL_CPU_COUNT\"" in script
+assert 'OBSERVE_SECONDS="${MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS:-180}"' in script
+assert 'if [ "$OBSERVE_SECONDS" -lt 30 ]; then' in script
 hidden = script.index("# Hide only this test instance")
-warmup = script.index("sleep 180", hidden)
+warmup = script.index('sleep "$OBSERVE_SECONDS"', hidden)
 assert script.index('PACKET_OFFSET="$(wc -l', hidden) < warmup
 assert script.index('STALL_OFFSET="$(wc -l', hidden) < warmup
 assert 'FINAL_STALL_OFFSET="$(wc -l' in script[warmup:]

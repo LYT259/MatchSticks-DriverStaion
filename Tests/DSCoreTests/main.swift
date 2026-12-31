@@ -149,6 +149,23 @@ func check(_ cond: Bool, _ label: String, file: StaticString = #file, line: UInt
     if !cond { failures.append("\(file):\(line) — \(label)") }
 }
 
+/// 定位当前待测源码树根目录（仅供源码静态守卫与本地化表检查使用；严禁用于 IndRunIdentity / #585 提交身份判定）。
+/// Linux 增量缓存构建下二进制在共享缓存目录编译（#filePath 指向共享缓存），由 scripts/test-core.sh 显式传入
+/// MATCHSTICKS_DS_SOURCE_ROOT 绑定本次独立归档目录，避免并发会话改写缓存目录造成串读（#658）。
+func dsTestsRepoRoot(
+    sourceFilePath: String = #filePath,
+    env: [String: String] = ProcessInfo.processInfo.environment
+) -> URL {
+    if let override = env["MATCHSTICKS_DS_SOURCE_ROOT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !override.isEmpty {
+        return URL(fileURLWithPath: override, isDirectory: true)
+    }
+    return URL(fileURLWithPath: sourceFilePath)
+        .deletingLastPathComponent()   // Tests/DSCoreTests
+        .deletingLastPathComponent()   // Tests
+        .deletingLastPathComponent()   // 包根
+}
+
 // 本地定位用：MATCHSTICKS_DRIVER_STAION_TEST_ONLY=<子串> 只跑名字包含该子串的测试；
 // 不设或只含空白字符 = 全量（空串绝不等于「一个都不跑」）。非空过滤 0 套件匹配在末尾判失败。
 let testOnlyFilter: String? = {

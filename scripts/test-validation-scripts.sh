@@ -2647,6 +2647,164 @@ else
     ok "Mac 纯离线波次同样拦截以 0 退出却在 stderr 吞掉错误的脚本（#386）"
 fi
 
+# #659：test-ui.sh 与 test-star-link.sh 必须调用 build-tuning.sh 真实导出的 matchsticks_run_build_cmd
+assert_absent "test-ui.sh 不再引用不存在的 matchsticks_run_throttled（#659）" scripts/test-ui.sh 'matchsticks_run_throttled'
+assert_absent "test-star-link.sh 不再引用不存在的 matchsticks_run_throttled（#659）" scripts/test-star-link.sh 'matchsticks_run_throttled'
+assert_contains "test-ui.sh 接入 matchsticks_run_build_cmd（#659）" scripts/test-ui.sh 'matchsticks_run_build_cmd'
+assert_contains "test-star-link.sh 接入 matchsticks_run_build_cmd（#659）" scripts/test-star-link.sh 'matchsticks_run_build_cmd'
+
+throttle_dir="$WORK/issue-659-throttle"
+mkdir -p "$throttle_dir/bin"
+cat > "$throttle_dir/bin/nice" <<'EOF'
+#!/bin/bash
+printf 'NICE %s\n' "$*" >> "$THROTTLE_LOG"
+shift 2
+exec "$@"
+EOF
+cat > "$throttle_dir/bin/swiftc" <<'EOF'
+#!/bin/bash
+printf 'SWIFTC %s\n' "$*" >> "$THROTTLE_LOG"
+EOF
+chmod +x "$throttle_dir/bin/nice" "$throttle_dir/bin/swiftc"
+sed -n '/^ui_run_swiftc()/,/^}/p' scripts/test-ui.sh > "$throttle_dir/ui_fn.sh"
+sed -n '/^star_run_swiftc()/,/^}/p' scripts/test-star-link.sh > "$throttle_dir/star_fn.sh"
+: > "$throttle_dir/log"
+(
+    export PATH="$throttle_dir/bin:$PATH" THROTTLE_LOG="$throttle_dir/log"
+    source scripts/build-tuning.sh
+    source "$throttle_dir/ui_fn.sh"
+    source "$throttle_dir/star_fn.sh"
+    MATCHSTICKS_DS_BUILD_NICE=10 MATCHSTICKS_DS_BUILD_JOBS=4 ui_run_swiftc ui_a.swift
+    MATCHSTICKS_DS_BUILD_NICE=10 MATCHSTICKS_DS_BUILD_JOBS=0 ui_run_swiftc ui_b.swift
+    MATCHSTICKS_DS_BUILD_NICE=10 MATCHSTICKS_DS_BUILD_JOBS=4 star_run_swiftc star_a.swift
+    MATCHSTICKS_DS_BUILD_NICE=10 MATCHSTICKS_DS_BUILD_JOBS=0 star_run_swiftc star_b.swift
+)
+assert_contains "ui_run_swiftc 在 JOBS=4 时经 nice -n 10 降权并注入 -j 4（#659）" "$throttle_dir/log" 'NICE -n 10 swiftc -j 4 ui_a.swift'
+assert_contains "ui_run_swiftc 在 JOBS=0 时仍经 nice -n 10 降权（#659）" "$throttle_dir/log" 'NICE -n 10 swiftc ui_b.swift'
+assert_contains "star_run_swiftc 在 JOBS=4 时经 nice -n 10 降权并注入 -j 4（#659）" "$throttle_dir/log" 'NICE -n 10 swiftc -j 4 star_a.swift'
+assert_contains "star_run_swiftc 在 JOBS=0 时仍经 nice -n 10 降权（#659）" "$throttle_dir/log" 'NICE -n 10 swiftc star_b.swift'
+
+# #658：Linux 增量缓存运行时显式绑定 MATCHSTICKS_DS_SOURCE_ROOT 到本次独立目录；非缓存路径必须清除外部残留环境变量
+cache_root_dir="$WORK/issue-658-linux-cache-root"
+make_core_fixture "$cache_root_dir"
+printf '%s\n' '#!/bin/bash' 'echo "exit-guard 回归全部通过（fixture）"' > "$cache_root_dir/scripts/test-exit-guard.sh"
+cat > "$cache_root_dir/bin/uname" <<'EOF'
+#!/bin/bash
+echo Linux
+EOF
+cat > "$cache_root_dir/bin/nproc" <<'EOF'
+#!/bin/bash
+echo 4
+EOF
+cat > "$cache_root_dir/bin/ss" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+cat > "$cache_root_dir/bin/rsync" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+printf 'RSYNC %s\n' "$*" >> "$CACHE_RSYNC_LOG"
+src="${@: -2:1}"
+dst="${@: -1:1}"
+mkdir -p "$dst"
+EOF
+cat > "$cache_root_dir/bin/swift" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+if [ "${1:-}" = "--version" ]; then
+    echo "Swift version 6.4.2-mock"
+    exit 0
+fi
+if [ "${1:-}" = "build" ] && [[ " $* " == *" --show-bin-path "* ]]; then
+    mkdir -p "$PWD/.build/debug"
+    echo "$PWD/.build/debug"
+    exit 0
+fi
+if [ "${1:-}" = "build" ]; then
+    mkdir -p "$PWD/.build/debug"
+    cp "$CACHE_MOCK_EXEC" "$PWD/.build/debug/DSCoreTests"
+    chmod +x "$PWD/.build/debug/DSCoreTests"
+    exit 0
+fi
+exit 0
+EOF
+cat > "$cache_root_dir/mock-bin/DSCoreTests" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+printf 'SRCROOT=%s lane=%s only=%s arg1=%s\n' \
+    "${MATCHSTICKS_DS_SOURCE_ROOT-<unset>}" \
+    "${MATCHSTICKS_DRIVER_STAION_TEST_LANE:-all}" \
+    "${MATCHSTICKS_DRIVER_STAION_TEST_ONLY:-}" \
+    "${1:-}" >> "$SRCROOT_TRACE"
+if [ "${1:-}" = "--filter" ]; then echo "scripts/test-core.sh" >&2; exit 64; fi
+if [ "${1:-}" = "--supports-lanes" ]; then echo "lanes:pure,isolated,fixed-port"; exit 0; fi
+filter="${MATCHSTICKS_DRIVER_STAION_TEST_ONLY-}"
+if [ "$filter" = "__mds_zero_match_probe_428__" ]; then exit 1; fi
+if [ "$filter" = "controlPacketGoldenMin" ]; then
+    printf '  PASS  controlPacketGoldenMin\n\n2 checks, 0 failures\n'
+    exit 0
+fi
+lane="${MATCHSTICKS_DRIVER_STAION_TEST_LANE:-all}"
+for ((i = 1; i <= 80; i++)); do echo "  PASS  s_${lane}_${i}"; done
+printf '\n5000 checks, 0 failures\n'
+EOF
+chmod +x "$cache_root_dir/bin/"{uname,nproc,ss,rsync,swift} "$cache_root_dir/mock-bin/DSCoreTests"
+
+cache_root_real="$(cd "$cache_root_dir" && pwd -P)"
+: > "$cache_root_dir/rsync.log"
+: > "$cache_root_dir/srcroot-cached.log"
+cached_rc=0
+(
+    cd "$cache_root_dir"
+    clear_fixture_env
+    env -u MATCHSTICKS_DRIVER_STAION_TEST_ONLY \
+        PATH="$cache_root_dir/bin:$PATH" TMPDIR="$cache_root_dir/tmp" \
+        CACHE_RSYNC_LOG="$cache_root_dir/rsync.log" \
+        CACHE_MOCK_EXEC="$cache_root_dir/mock-bin/DSCoreTests" \
+        SRCROOT_TRACE="$cache_root_dir/srcroot-cached.log" \
+        MATCHSTICKS_DS_LINUX_INCREMENTAL_CACHE=1 \
+        MATCHSTICKS_DS_CORE_WORKERS=2 MATCHSTICKS_DS_ISOLATED_WORKERS=2 \
+        MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
+        bash scripts/test-core.sh
+) > "$cache_root_dir/cached.out" 2>&1 || cached_rc=$?
+if [ "$cached_rc" -eq 0 ]; then
+    ok "Linux 增量缓存夹具下 test-core.sh 三车道执行通过（#658）"
+else
+    bad "Linux 增量缓存夹具失败（rc=${cached_rc}）：$(tail -n 10 "$cache_root_dir/cached.out")"
+fi
+assert_contains "Linux 增量缓存 rsync 显式排除 .git（#658）" "$cache_root_dir/rsync.log" '--exclude .git'
+if [ -s "$cache_root_dir/srcroot-cached.log" ] \
+    && ! grep -Fv "SRCROOT=${cache_root_real} " "$cache_root_dir/srcroot-cached.log" >/dev/null; then
+    ok "Linux 增量缓存下全部探针与三车道均显式绑定 MATCHSTICKS_DS_SOURCE_ROOT 到本次独立目录（#658）"
+else
+    bad "Linux 增量缓存未把 MATCHSTICKS_DS_SOURCE_ROOT 绑定到独立目录：$(cat "$cache_root_dir/srcroot-cached.log")"
+fi
+
+: > "$cache_root_dir/srcroot-uncached.log"
+uncached_rc=0
+(
+    cd "$cache_root_dir"
+    clear_fixture_env
+    env -u MATCHSTICKS_DRIVER_STAION_TEST_ONLY \
+        PATH="$cache_root_dir/bin:$PATH" TMPDIR="$cache_root_dir/tmp" \
+        CACHE_RSYNC_LOG="$cache_root_dir/rsync.log" \
+        CACHE_MOCK_EXEC="$cache_root_dir/mock-bin/DSCoreTests" \
+        SRCROOT_TRACE="$cache_root_dir/srcroot-uncached.log" \
+        MATCHSTICKS_DS_LINUX_INCREMENTAL_CACHE=0 \
+        MATCHSTICKS_DS_SOURCE_ROOT="/bogus/ambient/leaked/path" \
+        MATCHSTICKS_DS_CORE_WORKERS=2 MATCHSTICKS_DS_ISOLATED_WORKERS=2 \
+        MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
+        bash scripts/test-core.sh
+) > "$cache_root_dir/uncached.out" 2>&1 || uncached_rc=$?
+if [ "$uncached_rc" -eq 0 ] \
+    && [ -s "$cache_root_dir/srcroot-uncached.log" ] \
+    && ! grep -Fv 'SRCROOT=<unset> ' "$cache_root_dir/srcroot-uncached.log" >/dev/null; then
+    ok "非缓存路径清除外部残留 MATCHSTICKS_DS_SOURCE_ROOT，不接受调用方污染（#658）"
+else
+    bad "非缓存路径未清除外部 MATCHSTICKS_DS_SOURCE_ROOT（rc=${uncached_rc}）：$(cat "$cache_root_dir/srcroot-uncached.log")"
+fi
+assert_absent "IndRunIdentity（#585）严禁读取 MATCHSTICKS_DS_SOURCE_ROOT（#658 隔离边界）" Tests/DSCoreTests/MatchRoomIndEvidence.swift 'MATCHSTICKS_DS_SOURCE_ROOT'
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     echo "validation script tests: $PASS passed"

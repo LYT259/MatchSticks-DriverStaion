@@ -133,8 +133,12 @@ ui_run_swiftc() {
     if declare -F matchsticks_resolve_build_jobs >/dev/null 2>&1; then
         jobs="$(matchsticks_resolve_build_jobs)"
     fi
-    if declare -F matchsticks_run_throttled >/dev/null 2>&1 && [ -n "$jobs" ]; then
-        matchsticks_run_throttled swiftc -j "$jobs" "$@"
+    if declare -F matchsticks_run_build_cmd >/dev/null 2>&1; then
+        if [ -n "$jobs" ]; then
+            matchsticks_run_build_cmd swiftc -j "$jobs" "$@"
+        else
+            matchsticks_run_build_cmd swiftc "$@"
+        fi
     elif [ -n "$jobs" ]; then
         swiftc -j "$jobs" "$@"
     else

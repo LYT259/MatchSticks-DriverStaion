@@ -1269,10 +1269,7 @@ func roomStatusContractP2ProjectionReadOnlyTests() {
 // MARK: 10. 静态守卫：投影层只读、无网络 / 控制 / 桥接依赖
 
 func roomStatusContractP2ProjectionGuardTests() {
-    let root = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
+    let root = dsTestsRepoRoot()
     guard let source = try? String(contentsOf: root.appendingPathComponent("Sources/DSCoreFFI/RoomV2StateProjection.swift"),
                                    encoding: .utf8) else {
         check(false, "RoomV2StateProjection.swift is readable")

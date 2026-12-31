@@ -415,10 +415,7 @@ func matchRoomDiscoveryUnencodableRoomTests() {
 /// 从源码里切出 `start` 到 `end` 之间的那一段；两个标记都必须恰好出现一次，而且切出来不能是空的。
 /// 切片与换行的处理见 roomSourceSlice（MatchRoomTransportTests）。
 private func discoverySourceSlice(from start: String, to end: String) -> String? {
-    let url = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()   // Tests/DSCoreTests
-        .deletingLastPathComponent()   // Tests
-        .deletingLastPathComponent()   // 包根
+    let url = dsTestsRepoRoot()
         .appendingPathComponent("Sources/DSCore/MatchRoomDiscovery.swift")
     guard let raw = try? String(contentsOf: url, encoding: .utf8),
           raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: end).count == 2 else { return nil }
