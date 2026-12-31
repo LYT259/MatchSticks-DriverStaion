@@ -261,6 +261,12 @@ fn late_inbound_callbacks_from_a_closed_or_previous_generation_are_dropped() {
     rig.open(peer);
     let old_gen = rig.core.open_gen(peer).unwrap();
     assert!(rig.core.deliver_link_inbound(peer, old_gen, vec![1]));
+    match rig.next("accepted inbound fragment from current generation") {
+        BlePlatformEvent::FragmentReceived { peer_id, bytes } => {
+            assert_eq!((peer_id, bytes), (peer, vec![1]), "accepted fragment is delivered once")
+        }
+        other => panic!("expected FragmentReceived, got {other:?}"),
+    }
     assert!(!rig.core.deliver_link_inbound(peer, old_gen, Vec::new()), "empty payloads are refused");
     assert!(!rig.core.deliver_link_inbound(peer, old_gen + 1, vec![1]), "a wrong generation is refused");
 

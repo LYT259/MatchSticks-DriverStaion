@@ -398,6 +398,59 @@ mod tests {
             "Linux close_link must clear discovered_devices entry so a later ad can be discovered again");
     }
 
+    /// 测试替身自身的防吞事件回归：并发事件乱序完成时，`next_matching` 跳过的事件必须保留且顺序不乱。
+    #[test]
+    fn rig_matching_helpers_never_swallow_skipped_events() {
+        use super::backend::Role;
+        use super::fake::rig_starting_at;
+        use crate::{BleAdapterState, BlePlatformEvent};
+
+        fn disc(id: u64) -> BlePlatformEvent {
+            BlePlatformEvent::PeerDiscovered {
+                peer_id: id,
+                meta_bytes: vec![id as u8; 4],
+                rssi: Some(-50),
+            }
+        }
+
+        // 1. B 先于 A 到达：读 A 时跳过 B，B 绝不被吞（断言 drain 立即拿到 B，不等超时）。
+        let rig1 = rig_starting_at(Role::Central, Timings::for_tests(), BleAdapterState::PoweredOn);
+        rig1.core.events.send(disc(202)).unwrap();
+        rig1.core.events.send(disc(101)).unwrap();
+        assert_eq!(rig1.expect_discovered(101), vec![101u8; 4]);
+        let remaining1 = rig1.drain();
+        assert!(
+            remaining1.iter().any(|e| matches!(e, BlePlatformEvent::PeerDiscovered { peer_id: 202, .. })),
+            "event skipped by expect_discovered must remain readable instead of being swallowed (got {remaining1:?})"
+        );
+        rig1.settled();
+
+        // 2. 缓冲区里的匹配项直接返回（不访问通道）；跳过的 Log 与发现按原 FIFO 顺序经 next() 读回。
+        let rig2 = rig_starting_at(Role::Central, Timings::for_tests(), BleAdapterState::PoweredOn);
+        rig2.core.events.send(BlePlatformEvent::Log("first-log".to_owned())).unwrap();
+        rig2.core.events.send(disc(51)).unwrap();
+        rig2.core.events.send(disc(52)).unwrap();
+        assert_eq!(rig2.expect_discovered(52), vec![52u8; 4]);
+        assert_eq!(rig2.next("first-log"), BlePlatformEvent::Log("first-log".to_owned()));
+        assert_eq!(rig2.expect_discovered(51), vec![51u8; 4]);
+        rig2.quiet("all events consumed exactly once in order");
+        rig2.settled();
+
+        // 3. 连续两个已缓存对端：expect_discovered 第二次直接从缓存返回，不再碰通道。
+        let rig3 = rig_starting_at(Role::Central, Timings::for_tests(), BleAdapterState::PoweredOn);
+        rig3.core.events.send(disc(62)).unwrap();
+        rig3.core.events.send(disc(61)).unwrap();
+        assert_eq!(rig3.expect_discovered(61), vec![61u8; 4]);
+        assert_eq!(rig3.expect_discovered(62), vec![62u8; 4]);
+        // 同样覆盖 expect_link_up / disconnect_reason 共用的 next_matching 路径
+        rig3.core.events.send(BlePlatformEvent::PeerConnected { peer_id: 502, mtu_payload: 128 }).unwrap();
+        rig3.core.events.send(BlePlatformEvent::PeerConnected { peer_id: 501, mtu_payload: 244 }).unwrap();
+        assert_eq!(rig3.expect_link_up(501), 244);
+        assert_eq!(rig3.expect_link_up(502), 128);
+        rig3.quiet("peer connected events matched out of order without loss");
+        rig3.settled();
+    }
+
     #[test]
     fn parse_uuid_handles_formats_and_rejects_garbage_without_panic() {
         let expected: ServiceId = 0x0747_efea_4b19_54f9_b3ab_2bb9_2058_3bd7;

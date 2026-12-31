@@ -13,7 +13,8 @@ use super::links::{OpenFailure, OpenedLink};
 use super::send::{SendFailure, SendOutcome};
 use super::{ServiceId, Timings};
 use crate::{BleAdapterState, BleAdvertisingFailReason, BlePlatformEvent, BleWriteResult};
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
@@ -779,6 +780,8 @@ pub(crate) struct Rig {
     pub(crate) core: Arc<BackendCore<FakeTransport>>,
     pub(crate) fake: Arc<FakeControl>,
     pub(crate) rx: Receiver<BlePlatformEvent>,
+    /// `next_matching` 跳过的未匹配事件暂存在这里，绝不吞掉；所有读取助手按原到达顺序读取（含乱序完成场景）。
+    pending: RefCell<VecDeque<BlePlatformEvent>>,
 }
 
 pub(crate) fn rig(role: Role, timings: Timings) -> Rig {
@@ -796,7 +799,7 @@ pub(crate) fn rig_starting_at(role: Role, timings: Timings, state: BleAdapterSta
         tx,
         state,
     ));
-    Rig { core, fake, rx }
+    Rig { core, fake, rx, pending: RefCell::new(VecDeque::new()) }
 }
 
 /// 启动时没读到射频的 Central 后端。
@@ -868,6 +871,9 @@ impl Rig {
     }
 
     pub(crate) fn next(&self, what: &str) -> BlePlatformEvent {
+        if let Some(ev) = self.pending.borrow_mut().pop_front() {
+            return ev;
+        }
         match self.rx.recv_timeout(WAIT) {
             Ok(ev) => ev,
             Err(mpsc::RecvTimeoutError::Timeout) => panic!("timed out waiting for {what}"),
@@ -877,15 +883,31 @@ impl Rig {
         }
     }
 
+    /// 等满足 `pred` 的事件：先在暂存的未消费事件里找（保持其余暂存事件原顺序），再从通道取；
+    /// 跳过的事件压入暂存尾部而不丢弃，后续 `next` / `next_matching` / `drain` / `quiet` 都能读到它们。
     pub(crate) fn next_matching(
         &self,
         what: &str,
         pred: impl Fn(&BlePlatformEvent) -> bool,
     ) -> BlePlatformEvent {
         loop {
-            let ev = self.next(what);
-            if pred(&ev) {
-                return ev;
+            {
+                let mut pending = self.pending.borrow_mut();
+                if let Some(idx) = pending.iter().position(|e| pred(e)) {
+                    return pending.remove(idx).expect("index checked");
+                }
+            }
+            match self.rx.recv_timeout(WAIT) {
+                Ok(ev) => {
+                    if pred(&ev) {
+                        return ev;
+                    }
+                    self.pending.borrow_mut().push_back(ev);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("timed out waiting for {what}"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("event channel closed while waiting for {what}")
+                }
             }
         }
     }
@@ -954,7 +976,7 @@ impl Rig {
 
     /// 把通道里剩下的事件全部取出来（给「全程没有多余事件」类断言用）。
     pub(crate) fn drain(&self) -> Vec<BlePlatformEvent> {
-        let mut out = Vec::new();
+        let mut out: Vec<BlePlatformEvent> = self.pending.borrow_mut().drain(..).collect();
         while let Ok(ev) = self.rx.try_recv() {
             out.push(ev);
         }
@@ -962,6 +984,9 @@ impl Rig {
     }
 
     pub(crate) fn quiet(&self, what: &str) {
+        if let Some(ev) = self.pending.borrow().front() {
+            panic!("unexpected buffered event while {what}: {ev:?}");
+        }
         match self.rx.recv_timeout(QUIET) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(ev) => panic!("unexpected event while {what}: {ev:?}"),
