@@ -2586,14 +2586,16 @@ else
     bad "双车道负例：pure 分片空跑未拦截"
 fi
 
-# ADR-0035 阶段 3：validate-all.sh Mac 纯离线波次并行、向 test-ui.sh 透传 SKIP_PREBUILD，以及波次吞错拦截
+# ADR-0035 阶段 3：validate-all.sh Mac 纯离线波次并行、信号处置保留（#624）、向 test-ui.sh 透传 SKIP_PREBUILD，以及波次吞错拦截
 wave_dir="$(make_fixture adr35-mac-wave)"
 printf '%s\n' '#!/bin/bash' 'printf "ui-skip-prebuild=%s\n" "${MATCHSTICKS_DS_SKIP_PREBUILD:-0}" >> "$VALIDATION_TEST_LOG"' > "$wave_dir/scripts/test-ui.sh"
+printf '%s\n' '#!/bin/bash' 'trap "exit 130" INT' 'if [ -n "$(trap -p INT)" ]; then printf "wave-int-trap=ok\n" >> "$VALIDATION_TEST_LOG"; else echo "INT trap ignored" >&2; exit 1; fi' > "$wave_dir/scripts/test-icon.sh"
 if run_validation "$wave_dir"; then
     ok "Mac 纯离线波次并行模式下三端 mock 流程正常通过"
 else
     bad "Mac 纯离线波次并行失败：$(tail -n 8 "$wave_dir/stdout")"
 fi
+assert_contains "Mac 纯离线波次子脚本保留 SIGINT 默认处置可正常装 trap（#624）" "$wave_dir/commands.log" 'wave-int-trap=ok'
 assert_contains "validate-all 预构建后向 test-ui.sh 透传 MATCHSTICKS_DS_SKIP_PREBUILD=1" "$wave_dir/commands.log" 'ui-skip-prebuild=1'
 assert_contains "Mac 纯离线波次日志记录完成提示" "$wave_dir/stdout" 'Mac 纯离线波次完成'
 

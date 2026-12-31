@@ -176,7 +176,7 @@ worker_cleanup() {
     local wp
     for wp in ${MAC_WAVE_PIDS[@]+"${MAC_WAVE_PIDS[@]}"}; do
         [ -n "$wp" ] || continue
-        kill -TERM "$wp" 2>/dev/null || true
+        kill -TERM -- "-$wp" "$wp" 2>/dev/null || true
     done
     for wp in ${MAC_WAVE_PIDS[@]+"${MAC_WAVE_PIDS[@]}"}; do
         [ -n "$wp" ] || continue
@@ -549,13 +549,18 @@ mac_run_offline_wave() { # $@=offline steps; 受控并发（默认 3 路），�
             local out_f="$MAC_STEP_ERR_DIR/${base}.out"
             local err_f="$MAC_STEP_ERR_DIR/${base}.err"
             MAC_DETAIL="$MAC_DETAIL · $base"
+            # 非交互 Bash 在无作业控制的 & 子进程中会忽略 SIGINT/SIGQUIT（#624），
+            # 导致 test-resource-monitor.sh 等信号回归无法安装 INT trap；开启 set -m 让每个波次任务
+            # 在独立进程组内保留默认信号处置，并在异常中止时按进程组整树回收。
+            set -m
             case "$step" in
                 scripts/test-port-lock.sh|scripts/test-validation-scripts.sh)
-                    MATCHSTICKS_DS_METRICS_FILE="" bash "$step" > "$out_f" 2> "$err_f" & ;;
+                    MATCHSTICKS_DS_METRICS_FILE="" bash "$step" </dev/null > "$out_f" 2> "$err_f" & ;;
                 *)
-                    bash "$step" > "$out_f" 2> "$err_f" & ;;
+                    bash "$step" </dev/null > "$out_f" 2> "$err_f" & ;;
             esac
             local pid=$!
+            set +m
             active_pids+=("$pid")
             active_steps+=("$step")
             active_starts+=("$SECONDS")
@@ -603,7 +608,7 @@ mac_run_offline_wave() { # $@=offline steps; 受控并发（默认 3 路），�
         MAC_WAVE_PIDS=(${active_pids[@]+"${active_pids[@]}"})
         if [ -n "$failed_msg" ]; then
             for pid in ${active_pids[@]+"${active_pids[@]}"}; do
-                kill -TERM "$pid" 2>/dev/null || true
+                kill -TERM -- "-$pid" "$pid" 2>/dev/null || true
             done
             for pid in ${active_pids[@]+"${active_pids[@]}"}; do
                 wait "$pid" 2>/dev/null || true
