@@ -882,7 +882,8 @@ public enum RoomStateViewBuilder {
                 device: device,
                 isHost: isHost,
                 station: Int(member.station.rawValue),
-                ready: member.isReady,
+                // 本机与其他成员的 Ready 都依赖房主的最新确认，旧快照只保留在状态机中。
+                ready: !hostStale && member.isReady,
                 presence: presence,
                 roomLinks: roomLinks,
                 robot: robot,

@@ -328,7 +328,33 @@ private func roomStatusContractOSAndDeviceIdentityTests() {
 
 // MARK: 4. 过期证据退化、急停四态与星形拓扑不虚构
 
+private func checkV1ReadyAfterHostLoss() {
+    let snapshot = MatchRoomSnapshot(
+        roomCode: MatchRoomCode("004218")!, state: .lobby, schedule: MatchRoomSchedule(),
+        members: [
+            MatchRoomMemberInfo(id: .host, name: "Host", station: .red1, isHost: true, isReady: false, editGrants: [], isConnected: true),
+            MatchRoomMemberInfo(id: .init(rawValue: 2), name: "Local", station: .red2, isHost: false, isReady: true, editGrants: [], isConnected: true),
+            MatchRoomMemberInfo(id: .init(rawValue: 3), name: "Peer", station: .blue1, isHost: false, isReady: true, editGrants: [], isConnected: true),
+        ])
+    for (role, stage, link) in [("member", "inRoom", "connected"), ("member", "hostLost", "waiting"),
+                                ("member", "rejoining", "connecting"), ("host", "hosting", "idle")] {
+        let stale = stage == "hostLost" || stage == "rejoining"
+        let view = RoomStateViewBuilder.buildFromV1(
+            roomID: 123, roomCode: "004218", revision: 5, role: role, stage: stage, link: link,
+            localMemberID: role == "host" ? 1 : 2, localDeviceID: "10000000-0000-4000-8000-000000000001",
+            localOS: RoomViewOS(family: "macOS", version: nil, distribution: nil),
+            snapshot: snapshot, roomUpdatedAtMs: 5000,
+            localObservation: RoomLocalObservation(robotCommState: "idle", localEstopLatched: false, updatedAtMs: nil))
+        check(view.stale == stale && view.members.map(\.ready) == [false, !stale, !stale],
+              "#629 v1 \(stage) 本机和第三方 Ready 应随房主证据变化，实际 \(view.members.map(\.ready))")
+        check(view.members.last?.presence.state == (stale ? "unknown" : "online"),
+              "#629 v1 \(stage) 第三方在线状态与房主证据一致")
+    }
+    check(snapshot.members.map(\.isReady) == [false, true, true], "#629 保留底层快照")
+}
+
 private func roomStatusContractUnknownStaleAndEmergencyTests() {
+    checkV1ReadyAfterHostLoss()
     // 成员端（localMemberID = 2），房主新鲜度已过期（hostFresh = false）
     let staleInput = RoomV2StateInput(
         roomID: 777,
