@@ -982,6 +982,11 @@ inPureLane {
 }
 // ADR-0031 P5：联机房间版本化状态契约、JS 整数安全与 C ABI 兼容测试
 runAllRoomStatusContractTests()
+// ADR-0031 P7：生产只读证据采集与磁盘导出（纯 Swift SHA-256、边界拒收与 room-p7 跨校验）
+inIsolatedLane {
+    runTest("roomP7EvidenceExporterUnit", roomP7EvidenceExporterUnitTests)
+    runTest("roomP7EvidenceExporterCrossCheck", roomP7EvidenceExporterCrossCheckTests)
+}
 // 双语（放最后：enTableTests 会临时切 shared 语言并在 defer 恢复 system）
 runTest("languageResolve", languageResolveTests)
 runTest("languageManager", languageManagerTests)
