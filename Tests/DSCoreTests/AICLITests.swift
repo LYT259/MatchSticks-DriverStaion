@@ -40,18 +40,23 @@ final class AICLIRun {
     private let err: AICLISink
 
     /// noDataLimitMs 把直连 nt watch「等第一条数据」的上限缩短，用例不必真等 5 秒。
-    init(_ arguments: [String], environment: [String: String] = [:], noDataLimitMs: Int64 = AICLI.noDataLimitMs) {
+    init(_ arguments: [String], environment: [String: String] = [:], noDataLimitMs: Int64 = AICLI.noDataLimitMs,
+         exposeEnvironmentKeys: Bool = false) {
         self.arguments = arguments
         let out = AICLISink()
         let err = AICLISink()
         self.out = out
         self.err = err
-        exitCode = AICLI.run(AICLI.Context(
+        var context = AICLI.Context(
             arguments: arguments,
             environment: { environment[$0] },
             stdout: { out.append($0) },
             stderr: { err.append($0) }
-        ), noDataLimitMs: noDataLimitMs)
+        )
+        if exposeEnvironmentKeys {
+            context.environmentKeys = { Array(environment.keys) }
+        }
+        exitCode = AICLI.run(context, noDataLimitMs: noDataLimitMs)
     }
 
     var outLines: [String] { out.all }
@@ -142,7 +147,7 @@ func aiCLIContractTests() {
     // 不带参数：打印用法，退出码 2
     let bare = AICLIRun([], environment: environment)
     aiCLIFailure(bare, .invalidArgument, "missing_command", "no arguments")
-    check(bare.first["commands"].arrayValue?.count == 20
+    check(bare.first["commands"].arrayValue?.count == 21
           && (bare.first["notAvailable"].stringValue ?? "").contains("no command to reset the e-stop"),
           "a failed run still prints the usage")
     check(AICLIRun(["schema"], environment: environment).exitCode == 0, "the command word alone is enough")
@@ -154,9 +159,14 @@ func aiCLIContractTests() {
     check(usage["name"].stringValue == AICLI.name, "usage names the tool")
     check(usage["commands"].arrayValue?.compactMap { $0["command"].stringValue }
           == ["schema", "policy", "status", "watch", "nt list", "nt get <topic>", "nt watch [prefix]", "console tail", "logs export <path>",
+              "doctor",
               "sim start", "sim stop", "mode set <mode>", "enable", "disable", "input set", "input clear",
               "nt set <topic> <type> <value>", "practice start", "practice stop", "run-step"],
-          "usage lists the nine read-only commands and then the control commands")
+          "usage lists the read-only commands and then the control commands")
+    let doctorPurpose = usage["commands"].arrayValue?.compactMap { ($0["command"].stringValue == "doctor") ? $0["purpose"].stringValue : nil }.first ?? ""
+    check(["--policy", "--socket", "--json", "--require-host"].allSatisfy { doctorPurpose.contains($0) },
+          "usage documents doctor and its options (\(doctorPurpose))")
+    check(AICLIRun(["doctor", "--help"], environment: environment).exitCode == 0, "doctor --help exits 0")
     check(usage["notAvailable"].stringValue?.contains("no command to reset the e-stop") == true, "usage states what does not exist")
     let statusPurpose = usage["commands"].arrayValue?.compactMap { ($0["command"].stringValue == "status") ? $0["purpose"].stringValue : nil }.first ?? ""
     check(["--count", "--duration-ms", "--interval-ms"].allSatisfy { statusPurpose.contains($0) },
@@ -191,6 +201,22 @@ func aiCLIContractTests() {
         (["console", "tail", "--lines", "0"], "INVALID_ARGUMENT", "invalid_lines"),
         (["status", "--out", "somewhere"], "INVALID_ARGUMENT", "unknown_option_--out"),
         (["nt", "list", "--lines", "5"], "INVALID_ARGUMENT", "unknown_option_--lines"),
+        (["doctor", "--bogus"], "INVALID_ARGUMENT", "unknown_option_--bogus"),
+        (["doctor", "--enable"], "INVALID_ARGUMENT", "unknown_option_--enable"),
+        (["doctor", "--list"], "INVALID_ARGUMENT", "unknown_option_--list"),
+        (["doctor", "--json=true"], "INVALID_ARGUMENT", "unknown_option_--json"),
+        (["doctor", "--require-host=1"], "INVALID_ARGUMENT", "unknown_option_--require-host"),
+        (["doctor", "--policy"], "INVALID_ARGUMENT", "option_--policy_needs_a_value"),
+        (["doctor", "--socket"], "INVALID_ARGUMENT", "option_--socket_needs_a_value"),
+        (["doctor", "--policy", ""], "INVALID_ARGUMENT", "option_--policy_is_empty"),
+        (["doctor", "--socket", ""], "INVALID_ARGUMENT", "option_--socket_is_empty"),
+        (["doctor", "--socket", "/tmp/a.sock", "--endpoint", "/tmp/b.sock"], "INVALID_ARGUMENT", "conflicting_socket_and_endpoint"),
+        (["doctor", "--timeout-ms", "50"], "INVALID_ARGUMENT", "invalid_timeout_ms"),
+        (["doctor", "--timeout-ms", "5001"], "INVALID_ARGUMENT", "invalid_timeout_ms"),
+        (["status", "--json"], "INVALID_ARGUMENT", "unknown_option_--json"),
+        (["status", "--require-host"], "INVALID_ARGUMENT", "unknown_option_--require-host"),
+        (["status", "--policy", "/tmp/p.json"], "INVALID_ARGUMENT", "unknown_option_--policy"),
+        (["status", "--socket", "/tmp/s.sock"], "INVALID_ARGUMENT", "unknown_option_--socket"),
     ]
     for (arguments, code, message) in bad {
         let run = AICLIRun(arguments, environment: environment)
@@ -198,6 +224,13 @@ func aiCLIContractTests() {
         check(run.exitCode == 2 && aiCLIError(run)?.code == code && aiCLIError(run)?.message == message,
               "\(arguments.joined(separator: " ")) is \(code) \(message) (got \(String(describing: aiCLIError(run))))")
     }
+    aiCLIFailure(AICLIRun(["doctor", "--host", "10.0.0.2"], environment: environment),
+                 .deniedByPolicy, "non_loopback_target", "doctor refuses non-loopback --host")
+    aiCLIFailure(AICLIRun(["doctor", "--socket", "relative/path"], environment: environment),
+                 .invalidArgument, "invalid_endpoint", "doctor refuses relative --socket")
+    aiCLIFailure(AICLIRun(["doctor", "extra"], environment: environment),
+                 .methodNotFound, "unknown_command", "doctor takes no extra positional words")
+    aiCLIDoctorStaticReadOnlyGuard()
     aiCLIFailure(AICLIRun([String(repeating: "a", count: 5_000)], environment: environment),
                  .invalidArgument, "argument_too_long", "an absurdly long argument")
     aiCLIFailure(AICLIRun(["--endpoint", "relative/path", "status"], environment: environment),
@@ -427,6 +460,9 @@ func aiCLIHeadlessTests() {
                  .unavailable, "log_directory_not_found", "no local log directory")
     aiCLIFailure(AICLIRun(["logs", "export", "session.dslog"], environment: environment),
                  .unavailable, "log_directory_not_found", "no local log directory")
+
+    // doctor 无宿主 / 策略边界 / 环境自检
+    aiCLIDoctorHeadlessTests()
 }
 
 // MARK: 有桌面宿主
@@ -552,6 +588,9 @@ func aiCLIWithHostTests() {
         check(summary.exitCode == 0 && summary.first["result"]["summary"]["entryCount"].intValue == 5,
               "logs export reads through the host")
     }
+
+    // doctor 配合运行中的宿主（mock 宿主、无头宿主、异常状态）
+    aiCLIDoctorWithHostTests()
 }
 
 // MARK: 直连 NT4
@@ -788,5 +827,527 @@ func aiCLIProcessTests() {
         check(mode.code == 2 && mode.json.first?["error"]["code"].stringValue == "METHOD_NOT_FOUND"
               && mode.json.first?["error"]["message"].stringValue == "unknown_command",
               "a bare mode command returns a structured error instead of indexing past the word list")
+    }
+
+    // 真进程 doctor 覆盖：--help、无宿主、--require-host、健康运行宿主 + simOnly 策略、损坏策略、未知选项
+    let doctorDir = aiTempDirectory("cli-process-doctor")
+    defer { try? FileManager.default.removeItem(at: doctorDir) }
+    environment[AppSupportDirectory.overrideEnvironmentKey] = doctorDir.path
+    environment.removeValue(forKey: AIPolicyFile.pathEnvironment)
+    environment.removeValue(forKey: AILocalEndpoint.tokenEnvironment)
+    environment.removeValue(forKey: AILocalEndpoint.headlessTokenEnvironment)
+    #if os(Windows)
+    environment.removeValue(forKey: AILocalEndpoint.directoryEnvironment)
+    #else
+    environment.removeValue(forKey: AILocalEndpoint.pipeEnvironment)
+    #endif
+
+    if let help = run(["--help"], "process --help doctor") {
+        let commands = help.json.first?["result"]["commands"].arrayValue?.compactMap { $0["command"].stringValue } ?? []
+        check(help.code == 0 && commands.contains("doctor"), "the real process --help lists doctor")
+    }
+    if let offline = run(["doctor", "--json"], "process doctor offline") {
+        let result = offline.json.first?["result"] ?? [:]
+        check(offline.code == 0 && offline.err.isEmpty
+              && result["readOnly"].boolValue == true
+              && result["readyForSimulation"].boolValue == false
+              && result["host"]["reachable"].boolValue == false
+              && result["policy"]["effectiveLevel"].stringValue == "simOnly",
+              "the real process doctor reports structured offline diagnostics with exit 0")
+    }
+    if let required = run(["doctor", "--json", "--require-host"], "process doctor --require-host offline") {
+        let first = required.json.first ?? [:]
+        check(required.code == AIErrorCode.unavailable.exitCode
+              && first["ok"].boolValue == false
+              && first["error"]["code"].stringValue == "UNAVAILABLE"
+              && first["result"]["readyForSimulation"].boolValue == false
+              && first["result"]["host"]["reachable"].boolValue == false,
+              "the real process doctor --require-host fails closed when no host is reachable")
+    }
+    let validPolicyPath = doctorDir.appendingPathComponent("valid-sim-policy.json").path
+    let validPolicyData = Data("{\"level\":\"simOnly\",\"guardrails\":{\"allowRealRobot\":false,\"maxStickMagnitude\":0.75,\"maxEnableDurationSeconds\":90}}".utf8)
+    _ = FileManager.default.createFile(atPath: validPolicyPath, contents: validPolicyData)
+    if let fixture = try? AITestHost(label: "cli-proc-doc", policy: AIPolicy(level: .simOnly), publishTokenFile: true) {
+        defer { fixture.cleanup() }
+        if aiStart(fixture),
+           let healthy = run(["doctor", "--json", "--require-host",
+                              "--policy", validPolicyPath,
+                              "--socket", fixture.endpoint.address,
+                              "--token-file", fixture.tokenFile], "process doctor healthy host") {
+            let result = healthy.json.first?["result"] ?? [:]
+            check(healthy.code == 0 && healthy.err.isEmpty
+                  && result["verdict"].stringValue == "pass"
+                  && result["readyForSimulation"].boolValue == true
+                  && result["policy"]["effectiveLevel"].stringValue == "simOnly"
+                  && result["policy"]["allowRealRobot"].boolValue == false
+                  && result["policy"]["maxStickMagnitude"].doubleValue == 0.75
+                  && result["policy"]["maxEnableDurationSeconds"].doubleValue == 90
+                  && result["host"]["reachable"].boolValue == true
+                  && result["host"]["protocolVersion"].intValue == AIIPC.protocolVersion,
+                  "the real process doctor passes with healthy host and valid simOnly policy")
+        }
+    } else {
+        check(false, "a host fixture starts for real-process doctor test")
+    }
+    let badPolicyPath = doctorDir.appendingPathComponent("bad-policy.json").path
+    _ = FileManager.default.createFile(atPath: badPolicyPath, contents: Data("{\"level\":\"simOnly\",\"unknown\":1}".utf8))
+    if let malformed = run(["doctor", "--json", "--policy", badPolicyPath], "process doctor malformed policy") {
+        let first = malformed.json.first ?? [:]
+        check(malformed.code == AIErrorCode.corruptFile.exitCode
+              && first["ok"].boolValue == false
+              && first["result"]["readyForSimulation"].boolValue == false
+              && first["result"]["policy"]["source"].stringValue == "failedClosed"
+              && first["result"]["policy"]["effectiveLevel"].stringValue == "readOnly"
+              && first["result"]["policy"]["allowRealRobot"].boolValue == false,
+              "the real process doctor fails closed on malformed policy without escalating permissions")
+    }
+    if let unknownFlag = run(["doctor", "--unknown-flag"], "process doctor unknown flag") {
+        check(unknownFlag.code == 2
+              && unknownFlag.json.first?["error"]["code"].stringValue == "INVALID_ARGUMENT"
+              && unknownFlag.json.first?["error"]["message"].stringValue == "unknown_option_--unknown-flag",
+              "the real process doctor rejects unknown flags with exit code 2")
+    }
+}
+
+// MARK: doctor 静态只读守卫与单元/集成测试
+
+private final class AIDoctorCustomSource: AIIPCDataSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private let snapshot: AIJSON
+    private(set) var reads = 0
+    var logRoot: URL? { nil }
+
+    init(snapshot: AIJSON) {
+        self.snapshot = snapshot
+    }
+
+    func statusSnapshot() -> AIJSON {
+        lock.lock()
+        reads += 1
+        lock.unlock()
+        return snapshot
+    }
+
+    func consoleTail(lines: Int) -> [AIJSON] { [] }
+}
+
+private func aiCLIDoctorStaticReadOnlyGuard() {
+    let doctorFile = dsTestsRepoRoot().appendingPathComponent("Sources/DSCore/AICLIDoctor.swift")
+    guard let source = try? String(contentsOf: doctorFile, encoding: .utf8) else {
+        check(false, "AICLIDoctor.swift must be readable for the static read-only guard")
+        return
+    }
+    let codeLines = source
+        .split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" })
+        .map { line -> String in
+            let text = String(line)
+            if let comment = text.range(of: "//") { return String(text[..<comment.lowerBound]) }
+            return text
+        }
+    let code = codeLines.joined(separator: "\n")
+
+    // 禁止出现控制/写动作调用或文件写/进程拉起调用
+    let forbiddenTokens = [
+        "\"enable\"", "\"disable\"", "\"arm\"", "\"run.step\"", "\"nt.write\"", "\"nt.set\"",
+        "\"input.set\"", "\"input.clear\"", "\"mode.set\"", "\"sim.start\"", "\"sim.stop\"",
+        "\"practice.start\"", "\"practice.stop\"", "\"lease.renew\"",
+        "client.stream(", "openControlHost(", "controlCall(", "spawnDaemon(",
+        "humanUpdate(", "sendDisableNow(", "writeFile(", "createFile(", "createDirectory(", "removeItem(",
+        "tr(",
+    ]
+    let matchedForbidden = forbiddenTokens.filter { code.contains($0) }
+    check(matchedForbidden.isEmpty,
+          "AICLIDoctor.swift stays strictly read-only with no control or write calls (found: \(matchedForbidden))")
+
+    // 验证所有 client.call(...) 调用只能是只读 RPC（schema / status）
+    let callRegex = try! NSRegularExpression(pattern: #"\bclient\.call\(\s*"([^"]+)""#)
+    let range = NSRange(code.startIndex..., in: code)
+    let rpcMethods = callRegex.matches(in: code, range: range).compactMap { match -> String? in
+        guard let methodRange = Range(match.range(at: 1), in: code) else { return nil }
+        return String(code[methodRange])
+    }
+    let allowedRPCs: Set<String> = ["schema", "status"]
+    check(rpcMethods.contains("status") && rpcMethods.allSatisfy(allowedRPCs.contains),
+          "AICLIDoctor.swift only calls read-only IPC methods (\(rpcMethods))")
+    check(code.contains("AIPolicyFile.load("),
+          "AICLIDoctor.swift loads policy files via AIPolicyFile.load")
+}
+
+private func aiCLIDoctorCheck(_ report: AIJSON, id: String) -> AIJSON {
+    (report["checks"].arrayValue ?? []).first { $0["id"].stringValue == id } ?? [:]
+}
+
+private func aiCLIDoctorHeadlessTests() {
+    var environment = aiCLIEmptyEnvironment()
+    defer { aiCLIDiscard(environment) }
+    let root = aiTempDirectory("cli-doctor-headless")
+    defer { try? FileManager.default.removeItem(at: root) }
+    environment[AppSupportDirectory.overrideEnvironmentKey] = root.path
+
+    // 1. 无运行宿主且无 --require-host：不崩溃，结构化报告退出码 0，readyForSimulation=false
+    let offline = AICLIRun(["doctor", "--json"], environment: environment)
+    aiCLIContract(offline, "doctor offline", stdoutLines: 1)
+    check(offline.exitCode == 0 && offline.errLines.isEmpty, "doctor without --require-host exits 0 when host is offline")
+    let offlineResult = offline.first["result"]
+    check(offlineResult["readOnly"].boolValue == true
+          && offlineResult["verdict"].stringValue == "warn"
+          && offlineResult["readyForSimulation"].boolValue == false
+          && offlineResult["requireHost"].boolValue == false,
+          "offline doctor reports readOnly=true, verdict=warn and readyForSimulation=false")
+    check(aiCLIDoctorCheck(offlineResult, id: "policy")["verdict"].stringValue == "pass"
+          && offlineResult["policy"]["source"].stringValue == "default"
+          && offlineResult["policy"]["effectiveLevel"].stringValue == "simOnly"
+          && offlineResult["policy"]["allowRealRobot"].boolValue == false
+          && offlineResult["policy"]["failSafePosture"].boolValue == true,
+          "default policy check reports simOnly fail-safe defaults")
+    check(aiCLIDoctorCheck(offlineResult, id: "host")["verdict"].stringValue == "warn"
+          && aiCLIDoctorCheck(offlineResult, id: "host")["reason"].stringValue == "host_unreachable"
+          && offlineResult["host"]["reachable"].boolValue == false,
+          "offline host check reports unreachable warning")
+    check(aiCLIDoctorCheck(offlineResult, id: "environment")["verdict"].stringValue == "pass",
+          "clean environment check passes")
+
+    // 2. 不可达套接字 + --require-host：fail-closed 非零退出码，结构化报告完整保留
+    #if os(Windows)
+    let unreachableSocket = "\\\\.\\pipe\\MatchSticks-AI-Doctor-Missing-\(UUID().uuidString)"
+    #else
+    let unreachableSocket = "/tmp/msds-doc-missing-\(UUID().uuidString.prefix(8)).sock"
+    #endif
+    let softSocket = AICLIRun(["doctor", "--json", "--socket", unreachableSocket, "--timeout-ms", "200"], environment: environment)
+    aiCLIContract(softSocket, "doctor unreachable socket without require-host", stdoutLines: 1)
+    check(softSocket.exitCode == 0 && softSocket.first["result"]["host"]["reachable"].boolValue == false
+          && softSocket.first["result"]["host"]["endpoint"].stringValue == unreachableSocket
+          && softSocket.first["result"]["readyForSimulation"].boolValue == false,
+          "unreachable --socket without --require-host returns structured non-crashing report")
+
+    let hardSocket = AICLIRun(["doctor", "--json", "--require-host", "--socket", unreachableSocket, "--timeout-ms", "200"],
+                              environment: environment)
+    aiCLIFailure(hardSocket, .unavailable, "desktop_host_not_running", "doctor unreachable socket with --require-host")
+    check(hardSocket.first["result"]["readyForSimulation"].boolValue == false
+          && hardSocket.first["result"]["requireHost"].boolValue == true
+          && aiCLIDoctorCheck(hardSocket.first["result"], id: "host")["verdict"].stringValue == "fail"
+          && hardSocket.first["result"]["host"]["reachable"].boolValue == false,
+          "unreachable --socket with --require-host fails closed with structured report")
+
+    // 3. 损坏 / 未知键 / 缺失显式策略文件：严格 fail-closed，绝不放宽权限
+    let malformedPath = root.appendingPathComponent("malformed.json").path
+    _ = FileManager.default.createFile(atPath: malformedPath, contents: Data("{not-json".utf8))
+    let malformed = AICLIRun(["doctor", "--json", "--policy", malformedPath], environment: environment)
+    aiCLIFailure(malformed, .corruptFile, "policy_file_invalid_json", "doctor malformed policy json")
+    check(malformed.first["result"]["readyForSimulation"].boolValue == false
+          && malformed.first["result"]["policy"]["source"].stringValue == "failedClosed"
+          && malformed.first["result"]["policy"]["effectiveLevel"].stringValue == "readOnly"
+          && malformed.first["result"]["policy"]["allowRealRobot"].boolValue == false
+          && malformed.first["result"]["policy"]["maxStickMagnitude"].doubleValue == 0
+          && malformed.first["result"]["policy"]["maxEnableDurationSeconds"].doubleValue == 0
+          && aiCLIDoctorCheck(malformed.first["result"], id: "policy")["verdict"].stringValue == "fail",
+          "malformed policy fails closed to readOnly with zero control limits")
+
+    let unknownKeyPath = root.appendingPathComponent("unknown-key.json").path
+    _ = FileManager.default.createFile(atPath: unknownKeyPath,
+                                       contents: Data("{\"level\":\"simOnly\",\"escalate\":true}".utf8))
+    let unknownKey = AICLIRun(["doctor", "--json", "--policy", unknownKeyPath], environment: environment)
+    aiCLIFailure(unknownKey, .corruptFile, "policy_file_unknown_key_escalate", "doctor unknown key policy")
+    check(unknownKey.first["result"]["policy"]["source"].stringValue == "failedClosed"
+          && unknownKey.first["result"]["policy"]["effectiveLevel"].stringValue == "readOnly"
+          && unknownKey.first["result"]["readyForSimulation"].boolValue == false,
+          "unknown policy key fails closed to readOnly")
+
+    let missingExplicitPath = root.appendingPathComponent("does-not-exist.json").path
+    let missingExplicit = AICLIRun(["doctor", "--json", "--policy", missingExplicitPath], environment: environment)
+    aiCLIFailure(missingExplicit, .notFound, "policy_file_not_found", "doctor explicit missing policy path")
+    check(missingExplicit.first["result"]["policy"]["source"].stringValue == "failedClosed"
+          && missingExplicit.first["result"]["policy"]["effectiveLevel"].stringValue == "readOnly"
+          && missingExplicit.first["result"]["readyForSimulation"].boolValue == false,
+          "explicit missing --policy fails closed without falling back to simOnly")
+
+    // 4. 符号链接策略（指向合法策略与悬空链接均必须 fail-closed）
+    #if !os(Windows)
+    let validTarget = root.appendingPathComponent("real-sim-policy.json").path
+    _ = FileManager.default.createFile(atPath: validTarget, contents: Data("{\"level\":\"simOnly\"}".utf8))
+    let symlinkPath = root.appendingPathComponent("symlink-policy.json").path
+    try? FileManager.default.createSymbolicLink(atPath: symlinkPath, withDestinationPath: validTarget)
+    let symlinkRun = AICLIRun(["doctor", "--json", "--policy", symlinkPath], environment: environment)
+    aiCLIFailure(symlinkRun, .ioError, "policy_file_is_symbolic_link", "doctor symlink policy")
+    check(symlinkRun.first["result"]["policy"]["source"].stringValue == "failedClosed"
+          && symlinkRun.first["result"]["policy"]["effectiveLevel"].stringValue == "readOnly"
+          && symlinkRun.first["result"]["policy"]["allowRealRobot"].boolValue == false
+          && symlinkRun.first["result"]["readyForSimulation"].boolValue == false,
+          "symlink policy fails closed to readOnly and never escalates permissions")
+
+    let danglingPath = root.appendingPathComponent("dangling-policy.json").path
+    try? FileManager.default.createSymbolicLink(atPath: danglingPath, withDestinationPath: root.appendingPathComponent("absent.json").path)
+    let danglingRun = AICLIRun(["doctor", "--json", "--policy", danglingPath], environment: environment)
+    aiCLIFailure(danglingRun, .ioError, "policy_file_is_symbolic_link", "doctor dangling symlink policy")
+    check(danglingRun.first["result"]["policy"]["effectiveLevel"].stringValue == "readOnly",
+          "dangling symlink policy also fails closed to readOnly")
+    #endif
+
+    // 5. 企图在策略文件中请求 fullAccess / allowRealRobot：被无头天花板钳回 simOnly 且显式告警
+    let clampedPath = root.appendingPathComponent("clamped-policy.json").path
+    _ = FileManager.default.createFile(
+        atPath: clampedPath,
+        contents: Data("{\"level\":\"fullAccess\",\"guardrails\":{\"allowRealRobot\":true,\"allowRebootRoboRIO\":true}}".utf8)
+    )
+    let clamped = AICLIRun(["doctor", "--json", "--policy", clampedPath], environment: environment)
+    aiCLIContract(clamped, "doctor clamped policy", stdoutLines: 1)
+    check(clamped.exitCode == 0
+          && aiCLIDoctorCheck(clamped.first["result"], id: "policy")["verdict"].stringValue == "warn"
+          && aiCLIDoctorCheck(clamped.first["result"], id: "policy")["reason"].stringValue == "policy_clamped_to_sim_only_ceiling"
+          && clamped.first["result"]["policy"]["effectiveLevel"].stringValue == "simOnly"
+          && clamped.first["result"]["policy"]["requestedLevel"].stringValue == "fullAccess"
+          && clamped.first["result"]["policy"]["allowRealRobot"].boolValue == false
+          && clamped.first["result"]["policy"]["requestedAllowRealRobot"].boolValue == true
+          && clamped.first["result"]["policy"]["clampedToCeiling"].boolValue == true
+          && clamped.first["result"]["policy"]["failSafePosture"].boolValue == true,
+          "fullAccess/allowRealRobot policy file is clamped to fail-safe simOnly and highlighted as warn")
+
+    // 6. 合法 readOnly 策略文件：安全但不能用于仿真控制
+    let readOnlyPath = root.appendingPathComponent("readonly-policy.json").path
+    _ = FileManager.default.createFile(atPath: readOnlyPath, contents: Data("{\"level\":\"readOnly\"}".utf8))
+    let readOnlyRun = AICLIRun(["doctor", "--json", "--policy", readOnlyPath], environment: environment)
+    check(readOnlyRun.exitCode == 0
+          && aiCLIDoctorCheck(readOnlyRun.first["result"], id: "policy")["verdict"].stringValue == "warn"
+          && readOnlyRun.first["result"]["policy"]["effectiveLevel"].stringValue == "readOnly"
+          && readOnlyRun.first["result"]["policy"]["simulationPermitted"].boolValue == false
+          && readOnlyRun.first["result"]["readyForSimulation"].boolValue == false,
+          "valid readOnly policy warns that simulation control is disabled")
+
+    // 7. 环境变量自检：未知拼写偏差、任意未登记 AI 前缀变量、目录与管道冲突、--policy 覆盖环境变量
+    var dirtyEnv = environment
+    dirtyEnv["MATCHSTICKS_DRIVER_STATION_AI_POLICY_FILE"] = validPolicySamplePath(in: root)
+    dirtyEnv["MSDS_AI_EXTRA_BOGUS"] = "1"
+    dirtyEnv[AILocalEndpoint.directoryEnvironment] = "/tmp/msds-dir-conflict"
+    dirtyEnv[AILocalEndpoint.pipeEnvironment] = "\\\\.\\pipe\\MatchSticks-Conflict"
+    dirtyEnv[AIPolicyFile.pathEnvironment] = readOnlyPath
+    let envCheckRun = AICLIRun(["doctor", "--json", "--policy", clampedPath], environment: dirtyEnv, exposeEnvironmentKeys: true)
+    aiCLIContract(envCheckRun, "doctor environment warnings", stdoutLines: 1)
+    let envDetails = envCheckRun.first["result"]["environment"]
+    let unknowns = envDetails["unknownOverrides"].arrayValue?.compactMap(\.stringValue) ?? []
+    let conflicts = envDetails["conflictingOverrides"].arrayValue?.compactMap(\.stringValue) ?? []
+    check(envCheckRun.exitCode == 0
+          && aiCLIDoctorCheck(envCheckRun.first["result"], id: "environment")["verdict"].stringValue == "warn"
+          && unknowns.contains("MATCHSTICKS_DRIVER_STATION_AI_POLICY_FILE")
+          && unknowns.contains("MSDS_AI_EXTRA_BOGUS")
+          && conflicts.contains("conflicting_ipc_dir_and_pipe")
+          && conflicts.contains("policy_flag_overrides_env"),
+          "environment check surfaces unknown and conflicting AI env overrides (unknowns=\(unknowns), conflicts=\(conflicts))")
+}
+
+private func validPolicySamplePath(in root: URL) -> String {
+    let path = root.appendingPathComponent("valid-sim-only.json").path
+    let json = "{\"level\":\"simOnly\",\"guardrails\":{\"allowRealRobot\":false,\"maxStickMagnitude\":0.6,\"maxEnableDurationSeconds\":120}}"
+    _ = FileManager.default.createFile(atPath: path, contents: Data(json.utf8))
+    return path
+}
+
+private func aiCLIDoctorWithHostTests() {
+    let root = aiTempDirectory("cli-doctor-host")
+    defer { try? FileManager.default.removeItem(at: root) }
+    var baseEnv = aiCLIEmptyEnvironment()
+    defer { aiCLIDiscard(baseEnv) }
+    baseEnv[AppSupportDirectory.overrideEnvironmentKey] = root.path
+    let policyPath = validPolicySamplePath(in: root)
+
+    // 1. 健康运行中的 mock 宿主（simOnly）+ 合法 simOnly 策略：全部 pass，readyForSimulation == true
+    if let fixture = try? AITestHost(label: "doc-sim-host", policy: AIPolicy(level: .simOnly), publishTokenFile: true) {
+        defer { fixture.cleanup() }
+        if aiStart(fixture) {
+            let run = AICLIRun(["doctor", "--json", "--require-host",
+                                "--policy", policyPath,
+                                "--socket", fixture.endpoint.address,
+                                "--token-file", fixture.tokenFile], environment: baseEnv)
+            aiCLIContract(run, "doctor healthy mock host", stdoutLines: 1)
+            let result = run.first["result"]
+            check(run.exitCode == 0 && run.errLines.isEmpty
+                  && result["readOnly"].boolValue == true
+                  && result["verdict"].stringValue == "pass"
+                  && result["readyForSimulation"].boolValue == true
+                  && result["summary"]["pass"].intValue == 3
+                  && result["summary"]["warn"].intValue == 0
+                  && result["summary"]["fail"].intValue == 0,
+                  "doctor passes with healthy simOnly host and valid simOnly policy (\(result))")
+            check(result["policy"]["effectiveLevel"].stringValue == "simOnly"
+                  && result["policy"]["allowRealRobot"].boolValue == false
+                  && result["policy"]["maxStickMagnitude"].doubleValue == 0.6
+                  && result["policy"]["maxEnableDurationSeconds"].doubleValue == 120
+                  && result["policy"]["failSafePosture"].boolValue == true,
+                  "doctor reports effective policy guardrails accurately")
+            check(result["host"]["reachable"].boolValue == true
+                  && result["host"]["protocolVersion"].intValue == AIIPC.protocolVersion
+                  && result["host"]["schemaVersion"].intValue == AIIPC.protocolVersion
+                  && result["host"]["hostEffectiveLevel"].stringValue == "simOnly"
+                  && result["host"]["statusAvailable"].boolValue == true
+                  && result["host"]["activeMode"].stringValue == "disabled"
+                  && result["host"]["robotEnabled"].boolValue == false
+                  && result["host"]["auditStatus"].stringValue == "not_reported",
+                  "doctor reports host IPC status fields accurately")
+            check(fixture.authority.current.level == .simOnly && fixture.source?.statusReads == 1,
+                  "doctor performs exactly one read-only status RPC and never mutates host policy")
+
+            // 即使宿主健康，符号链接/损坏策略仍然 fail-closed
+            let badPolicy = root.appendingPathComponent("host-bad-policy.json").path
+            _ = FileManager.default.createFile(atPath: badPolicy, contents: Data("{\"level\":\"bogus\"}".utf8))
+            let badRun = AICLIRun(["doctor", "--json", "--require-host",
+                                   "--policy", badPolicy,
+                                   "--socket", fixture.endpoint.address,
+                                   "--token-file", fixture.tokenFile], environment: baseEnv)
+            aiCLIFailure(badRun, .corruptFile, "policy_file_invalid_level", "doctor invalid policy with healthy host")
+            check(badRun.first["result"]["readyForSimulation"].boolValue == false
+                  && badRun.first["result"]["policy"]["effectiveLevel"].stringValue == "readOnly"
+                  && badRun.first["result"]["host"]["reachable"].boolValue == true,
+                  "invalid policy still fails closed even when host is healthy")
+
+            // 错误令牌：UNAUTHORIZED fail-closed
+            let wrongToken = fixture.tokenFile + ".wrong"
+            _ = try? AITokenFile.write(Array(repeating: 0x3C, count: 32), toPath: wrongToken)
+            let badAuth = AICLIRun(["doctor", "--json", "--policy", policyPath,
+                                    "--socket", fixture.endpoint.address, "--token-file", wrongToken], environment: baseEnv)
+            aiCLIFailure(badAuth, .unauthorized, "session_token_rejected", "doctor wrong token")
+            check(badAuth.first["result"]["readyForSimulation"].boolValue == false
+                  && aiCLIDoctorCheck(badAuth.first["result"], id: "host")["verdict"].stringValue == "fail",
+                  "wrong token fails host check and sets readyForSimulation=false")
+        }
+    } else {
+        check(false, "a simOnly host fixture is built for doctor tests")
+    }
+
+    // 2. 真实无头宿主（AIHeadlessHost）+ 合法 simOnly 策略：通过只读自检且绝不改变控制面状态
+    var headlessEnv = baseEnv
+    #if os(Windows)
+    headlessEnv[AILocalEndpoint.headlessTokenEnvironment] = root.appendingPathComponent("ai-cli-headless.token").path
+    #endif
+    var headlessOptions = AIHeadlessHost.Options()
+    headlessOptions.environment = { headlessEnv[$0] }
+    headlessOptions.policyFilePath = policyPath
+    headlessOptions.auditDirectory = root.appendingPathComponent("headless-audit").path
+    headlessOptions.startClock = false
+    if let headless = try? AIHeadlessHost(options: headlessOptions) {
+        defer { headless.stop() }
+        do {
+            try headless.start()
+            let run = AICLIRun(["doctor", "--json", "--require-host", "--policy", policyPath], environment: headlessEnv)
+            aiCLIContract(run, "doctor real headless host", stdoutLines: 1)
+            let result = run.first["result"]
+            check(run.exitCode == 0
+                  && result["verdict"].stringValue == "pass"
+                  && result["readyForSimulation"].boolValue == true
+                  && result["host"]["reachable"].boolValue == true
+                  && result["host"]["hostKind"].stringValue == "headless"
+                  && result["host"]["hostCeiling"].stringValue == "sim-only"
+                  && result["host"]["controlBackendAttached"].boolValue == true
+                  && result["host"]["robotConnected"].boolValue == false
+                  && result["host"]["activeMode"].stringValue == "teleop"
+                  && result["host"]["remoteEstopReported"].boolValue == false,
+                  "doctor inspects a real AIHeadlessHost cleanly and reports readyForSimulation=true")
+            check(!headless.plane.isRobotEnabled && !headless.plane.isAttached,
+                  "doctor never arms or attaches the headless host control plane")
+        } catch {
+            check(false, "AIHeadlessHost starts for doctor test (\(error))")
+        }
+    } else {
+        check(false, "AIHeadlessHost initializes for doctor test")
+    }
+
+    // 3. 宿主回报急停锁存 / 审计写盘健康与不健康
+    func runCustomSnapshot(_ label: String, snapshot: AIJSON) -> AICLIRun? {
+        #if os(Windows)
+        let endpoint = AILocalEndpoint(address: "\\\\.\\pipe\\MatchSticks-AI-Doc-\(UUID().uuidString)")
+        let tokenDir = aiTempDirectory(label)
+        let tokenFile = tokenDir.path + "\\ai-cli.token"
+        #else
+        guard let socketDir = aiShortTempDirectory(label) else { return nil }
+        let endpoint = AILocalEndpoint(address: socketDir.path + "/ai-cli.sock")
+        let tokenDir = socketDir
+        let tokenFile = socketDir.path + "/ai-cli.token"
+        #endif
+        defer { try? FileManager.default.removeItem(at: tokenDir) }
+        let source = AIDoctorCustomSource(snapshot: snapshot)
+        var options = AIIPCHost.Options()
+        options.publishTokenFile = true
+        options.tokenFilePath = tokenFile
+        guard let host = try? AIIPCHost(endpoint: endpoint, policy: AIPolicyAuthority(policy: AIPolicy(level: .simOnly)),
+                                        source: source, options: options) else { return nil }
+        defer { host.stop() }
+        do { try host.start() } catch { return nil }
+        return AICLIRun(["doctor", "--json", "--require-host",
+                         "--policy", policyPath,
+                         "--socket", endpoint.address,
+                         "--token-file", tokenFile], environment: baseEnv)
+    }
+
+    if let estopRun = runCustomSnapshot("doc-estop", snapshot: [
+        "connected": true, "enabled": false, "mode": .int(Int64(NIMode.teleoperated.rawValue)),
+        "estop": true, "remoteEstop": false, "watchdogHealthy": true, "audit": ["writeHealthy": true],
+    ]) {
+        aiCLIFailure(estopRun, .blockedBySafetyGate, "estop_engaged", "doctor host with e-stop engaged")
+        check(estopRun.first["result"]["readyForSimulation"].boolValue == false
+              && estopRun.first["result"]["host"]["estopEngaged"].boolValue == true
+              && estopRun.first["result"]["host"]["robotConnected"].boolValue == true
+              && estopRun.first["result"]["host"]["activeMode"].stringValue == "teleop"
+              && estopRun.first["result"]["host"]["auditWriteHealthy"].boolValue == true,
+              "doctor surfaces e-stop engaged and blocks readyForSimulation")
+    } else {
+        check(false, "custom e-stop snapshot host starts")
+    }
+
+    if let auditBadRun = runCustomSnapshot("doc-audit-bad", snapshot: [
+        "connected": true, "enabled": false, "mode": .int(Int64(NIMode.autonomous.rawValue)),
+        "estop": false, "remoteEstop": false, "watchdogHealthy": true, "audit": ["writeHealthy": false],
+    ]) {
+        aiCLIFailure(auditBadRun, .unavailable, "audit_write_unhealthy", "doctor host with unhealthy audit")
+        check(auditBadRun.first["result"]["readyForSimulation"].boolValue == false
+              && auditBadRun.first["result"]["host"]["auditWriteHealthy"].boolValue == false
+              && auditBadRun.first["result"]["host"]["auditStatus"].stringValue == "unhealthy"
+              && auditBadRun.first["result"]["host"]["activeMode"].stringValue == "autonomous",
+              "doctor fails closed when host reports audit write-health unhealthy")
+    } else {
+        check(false, "custom unhealthy audit snapshot host starts")
+    }
+
+    if let auditGoodRun = runCustomSnapshot("doc-audit-ok", snapshot: [
+        "connected": true, "enabled": false, "mode": .int(Int64(NIMode.test.rawValue)),
+        "estop": false, "remoteEstop": false, "watchdogHealthy": true, "audit": ["writeHealthy": true],
+    ]) {
+        aiCLIContract(auditGoodRun, "doctor host with healthy audit", stdoutLines: 1)
+        check(auditGoodRun.exitCode == 0
+              && auditGoodRun.first["result"]["readyForSimulation"].boolValue == true
+              && auditGoodRun.first["result"]["host"]["auditWriteHealthy"].boolValue == true
+              && auditGoodRun.first["result"]["host"]["auditStatus"].stringValue == "healthy"
+              && auditGoodRun.first["result"]["host"]["activeMode"].stringValue == "test",
+              "doctor passes when host reports healthy safety and audit write-health")
+    } else {
+        check(false, "custom healthy audit snapshot host starts")
+    }
+
+    // 4. 宿主策略为 readOnly 与 off 时的诊断降级
+    if let roHost = try? AITestHost(label: "doc-ro", policy: AIPolicy(level: .readOnly), publishTokenFile: true) {
+        defer { roHost.cleanup() }
+        if aiStart(roHost) {
+            let run = AICLIRun(["doctor", "--json", "--policy", policyPath,
+                                "--socket", roHost.endpoint.address, "--token-file", roHost.tokenFile], environment: baseEnv)
+            check(run.exitCode == 0
+                  && aiCLIDoctorCheck(run.first["result"], id: "host")["verdict"].stringValue == "warn"
+                  && aiCLIDoctorCheck(run.first["result"], id: "host")["reason"].stringValue == "host_policy_read_only"
+                  && run.first["result"]["readyForSimulation"].boolValue == false,
+                  "readOnly host reports warn and readyForSimulation=false")
+        }
+    }
+    if let offHost = try? AITestHost(label: "doc-off", policy: AIPolicy(level: .off), publishTokenFile: true) {
+        defer { offHost.cleanup() }
+        if aiStart(offHost) {
+            let soft = AICLIRun(["doctor", "--json", "--policy", policyPath,
+                                 "--socket", offHost.endpoint.address, "--token-file", offHost.tokenFile], environment: baseEnv)
+            check(soft.exitCode == 0
+                  && aiCLIDoctorCheck(soft.first["result"], id: "host")["verdict"].stringValue == "warn"
+                  && aiCLIDoctorCheck(soft.first["result"], id: "host")["reason"].stringValue == "host_ai_interface_off"
+                  && soft.first["result"]["readyForSimulation"].boolValue == false,
+                  "Off host warns without --require-host and sets readyForSimulation=false")
+            let hard = AICLIRun(["doctor", "--json", "--require-host", "--policy", policyPath,
+                                 "--socket", offHost.endpoint.address, "--token-file", offHost.tokenFile], environment: baseEnv)
+            aiCLIFailure(hard, .deniedByPolicy, "ai_interface_off", "Off host with --require-host")
+            check(hard.first["result"]["readyForSimulation"].boolValue == false,
+                  "Off host with --require-host fails closed")
+        }
     }
 }

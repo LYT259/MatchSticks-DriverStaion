@@ -221,9 +221,9 @@ func aiPhase2SchemaWordingTests() {
     check(help.exitCode == 0, "--help succeeds")
     let commands = help.first["result"]["commands"].arrayValue?.compactMap { $0["command"].stringValue } ?? []
     check(commands == ["schema", "policy", "status", "watch", "nt list", "nt get <topic>", "nt watch [prefix]", "console tail",
-                       "logs export <path>", "sim start", "sim stop", "mode set <mode>", "enable", "disable", "input set",
+                       "logs export <path>", "doctor", "sim start", "sim stop", "mode set <mode>", "enable", "disable", "input set",
                        "input clear", "nt set <topic> <type> <value>", "practice start", "practice stop", "run-step"],
-          "usage lists the read-only nine and then the control commands (\(commands))")
+          "usage lists the read-only commands and then the control commands (\(commands))")
     let notAvailable = help.first["result"]["notAvailable"].stringValue ?? ""
     check(notAvailable.contains("no command to reset the e-stop") && notAvailable.contains("change the AI policy")
           && !notAvailable.contains("no command to enable"),
