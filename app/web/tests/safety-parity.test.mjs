@@ -981,6 +981,10 @@ if (HAS_NODE_MODULES) {
       assert.ok(roomIdx > extIdx && aiIdx > roomIdx, `${lang}: 联机练习赛与 AI 控制与权限应在扩展分组内`);
       assert.match(html, /data-testid="nav-room"[\s\S]*?nav-dot live/, `${lang}: 联机房间状态提示应保留`);
       assert.match(html, /data-testid="nav-ai"[\s\S]*?nav-dot danger/, `${lang}: AI 状态指示点应保留`);
+      const scrollIdx = html.indexOf('data-testid="sidebar-scroll"');
+      const footerIdx = html.indexOf('data-testid="sidebar-footer"');
+      assert.ok(scrollIdx >= 0 && extIdx > scrollIdx && footerIdx > aiIdx,
+        `${lang}: 侧栏导航区应可独立滚动，底部队伍与练习安全说明固定在外`);
       if (lang === "en") {
         assert.equal(mod.hasCJK(html), false, "英文侧栏不得泄漏中文");
       }
@@ -997,8 +1001,26 @@ if (HAS_NODE_MODULES) {
       assert.ok(restartIdx > rightIdx && rebootIdx > rightIdx, `${lang}: 机器人维护应位于右栏`);
       assert.ok(timelineIdx > rebootIdx, `${lang}: 比赛时间线应位于机器人维护下方并横跨两栏`);
       assert.ok(opHtml.includes("op-panel-fill"), `${lang}: 左右栏顶部卡片应启用自然等高拉伸`);
+      assert.doesNotMatch(opHtml, /data-testid="restart-code"[^>]*disabled/, `${lang}: 已连接且失能时允许重启机器人程序`);
+      assert.doesNotMatch(opHtml, /data-testid="reboot-controller"[^>]*disabled/, `${lang}: 已连接且失能时允许重启控制器`);
       if (lang === "en") {
         assert.equal(mod.hasCJK(opHtml), false, "英文驾驶页不得泄漏中文");
+      }
+
+      // 运行态配置锁与维护锁在右移后 100% 保留：未连接 / 使能中 / Practice 中禁止维护与切模式，急停锁存保留重启排障能力
+      for (const [stateName, statusFixture, expectMaintDisabled, expectModeDisabled] of [
+        ["disconnected", mod.referenceStatus("disconnected"), true, false],
+        ["enabled", mod.referenceStatus("enabled"), true, true],
+        ["practice", mod.referenceStatus("practice"), true, true],
+        ["estop", mod.referenceStatus("estop"), false, false],
+      ]) {
+        const rendered = render(mod.OperationPage, { status: statusFixture, derived: mod.derive(statusFixture), onNavigate: () => {} }, lang);
+        const isRestartDisabled = /data-testid="restart-code"[^>]*disabled/.test(rendered.html);
+        const isRebootDisabled = /data-testid="reboot-controller"[^>]*disabled/.test(rendered.html);
+        const isModeDisabled = /data-testid="mode-0"[^>]*disabled/.test(rendered.html);
+        assert.equal(isRestartDisabled, expectMaintDisabled, `${lang}/${stateName}: 重启机器人程序禁用态应与安全锁一致`);
+        assert.equal(isRebootDisabled, expectMaintDisabled, `${lang}/${stateName}: 重启控制器禁用态应与安全锁一致`);
+        assert.equal(isModeDisabled, expectModeDisabled, `${lang}/${stateName}: 驾驶模式运行态配置锁应保持生效`);
       }
     }
   });

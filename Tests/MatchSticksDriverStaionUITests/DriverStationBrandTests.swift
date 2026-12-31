@@ -137,6 +137,7 @@ func driverStationBrandTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
         check(false, "OperationView places Robot Maintenance in the right column below Practice Match and above Match Timeline")
     }
     sidebarLayoutAndClippingTests(check)
+    desktopLayoutGeometryTests(check)
 }
 
 // MARK: - #361 侧栏布局、真实 2x 像素裁切与动态缩放回归
@@ -966,4 +967,304 @@ private func brandTextObservations(in bitmap: NSBitmapImageRep) -> [(text: Strin
         guard let candidate = observation.topCandidates(1).first else { return nil }
         return (candidate.string, Int((1 - observation.boundingBox.maxY) * CGFloat(bitmap.pixelsHigh)))
     }.sorted { $0.top < $1.top }
+}
+
+// MARK: - §0.1 桌面布局几何与 2x 截图回归（侧栏三分组、右上角留白、驾驶页维护区右移与底边齐平）
+
+private final class DesktopLayoutObserverBox {
+    var sidebar = RootSidebarGeometry()
+    var layout = DesktopLayoutGeometry()
+}
+
+private struct DesktopLayoutObservedRootView: View {
+    let model: DSModel
+    let updates: UpdateCenter
+    let windowFlow: DriverStationWindowFlow
+    let initialPage: RootView.Page
+    let acceptance: AcceptanceInstanceContext?
+    let scheme: ColorScheme
+    let box: DesktopLayoutObserverBox
+
+    var body: some View {
+        RootView(
+            model: model,
+            updates: updates,
+            windowFlow: windowFlow,
+            initialPage: initialPage,
+            acceptance: acceptance
+        )
+        .environment(\.colorScheme, scheme)
+        .onPreferenceChange(RootSidebarGeometryKey.self) { geometry in
+            box.sidebar = geometry
+        }
+        .onPreferenceChange(DesktopLayoutGeometryKey.self) { geometry in
+            box.layout = geometry
+        }
+    }
+}
+
+@MainActor
+func desktopLayoutGeometryTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let previousMode = LanguageManager.shared.mode
+    let previousSkipChrome = ProcessInfo.processInfo.environment["MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY"]
+    let previousAppearance = NSApplication.shared.appearance
+    // 本测试验证真实主窗口右上角 WindowChromeControls 的留白与对齐，必须显式启用它。
+    unsetenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY")
+    defer {
+        LanguageManager.shared.setMode(previousMode)
+        NSApplication.shared.appearance = previousAppearance
+        if let previousSkipChrome {
+            setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", previousSkipChrome, 1)
+        } else {
+            unsetenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY")
+        }
+    }
+
+    LanguageManager.shared.setMode(.english)
+    let englishTableLoaded = tr("扩展") == "Extensions"
+        && tr("机器人维护") == "Robot Maintenance"
+        && tr("迷你驾驶台") == "Mini Driver Station"
+    check(ProcessInfo.processInfo.environment["DSCORE_RESOURCE_BUNDLE"] == nil || englishTableLoaded,
+          "§0.1: 指定 DSCORE_RESOURCE_BUNDLE 时必须加载真实英文表（扩展/机器人维护/迷你驾驶台）")
+
+    let snapshotDir: URL? = ProcessInfo.processInfo.environment["MATCHSTICKS_DS_LAYOUT_SNAPSHOT_DIR"].flatMap { raw in
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let url = URL(fileURLWithPath: trimmed, isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    let iconsDir = Bundle.module.bundleURL.appendingPathComponent("Contents/Resources/AppIcons")
+    func makeModel(team: Int = 1234, connected: Bool = true, enabled: Bool = false, estop: Bool = false) -> (DSModel, TestSettingsSuite.Handle) {
+        let suite = TestSettingsSuite.make("org.ghfrc.driverstation.test.layout")
+        let model = DSModel(
+            settingsDefaults: suite.defaults,
+            persistenceEnabled: false,
+            globalStopTap: TestStopTap(),
+            configureAppIcon: { center in
+                center.artworkLoader = { NSImage(contentsOf: iconsDir.appendingPathComponent("\($0).png")) }
+                center.applier = { _ in }
+            }
+        )
+        model.appIconCenter.reapply()
+        model.teamNumber = team
+        if connected {
+            model.commState = .connected(host: "10.12.34.2")
+            model.robotTrace.hasRobotCode = true
+            model.batteryVolts = 12.42
+        }
+        if enabled {
+            model.setEnabled(true)
+        }
+        if estop {
+            model.triggerEstop()
+        }
+        return (model, suite)
+    }
+
+    enum UpdateBadgeFixture {
+        case none
+        case downloading(Int)
+        case ready
+    }
+
+    func renderCase(
+        label: String,
+        size: CGSize,
+        scheme: ColorScheme,
+        language: LanguageMode,
+        page: RootView.Page,
+        model: DSModel,
+        badge: UpdateBadgeFixture = .none,
+        acceptance: AcceptanceInstanceContext? = nil,
+        verifyOperationColumns: Bool = false
+    ) {
+        LanguageManager.shared.setMode(language)
+        let updates = UpdateCenter()
+        switch badge {
+        case .none:
+            break
+        case .downloading(let pct):
+            updates.flow.downloadStarted(version: "0.2.99-beta")
+            updates.flow.downloadProgress(Double(pct) / 100.0)
+        case .ready:
+            updates.flow.gateStateProvider = { UpdateSafetyGate.State(enabled: false, commConnected: false, estopEngaged: false) }
+            updates.flow.downloadStarted(version: "0.2.99-beta")
+            updates.flow.downloadCompleted(version: "0.2.99-beta")
+        }
+
+        let box = DesktopLayoutObserverBox()
+        let root = DesktopLayoutObservedRootView(
+            model: model,
+            updates: updates,
+            windowFlow: DriverStationWindowFlow(),
+            initialPage: page,
+            acceptance: acceptance,
+            scheme: scheme,
+            box: box
+        )
+        let hosting = NSHostingView(rootView: root)
+        hosting.sizingOptions = []
+        let window = OffscreenBitmapWindow(
+            size: size,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            appearance: scheme == .dark ? .darkAqua : .aqua,
+            scale: 2
+        )
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        hosting.frame = NSRect(origin: .zero, size: size)
+        window.contentView = hosting
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+
+        check(!window.isVisible, "§0.1(\(label)): 布局回归窗口保持离屏不显示")
+
+        if let snapshotDir,
+           let rep = NSBitmapImageRep(
+               bitmapDataPlanes: nil,
+               pixelsWide: Int(size.width * 2),
+               pixelsHigh: Int(size.height * 2),
+               bitsPerSample: 8,
+               samplesPerPixel: 4,
+               hasAlpha: true,
+               isPlanar: false,
+               colorSpaceName: .deviceRGB,
+               bytesPerRow: 0,
+               bitsPerPixel: 0
+           ),
+           let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = ctx
+            ctx.cgContext.scaleBy(x: 2, y: 2)
+            hosting.displayIgnoringOpacity(hosting.bounds, in: ctx)
+            NSGraphicsContext.restoreGraphicsState()
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: snapshotDir.appendingPathComponent("swiftui-\(label)@2x.png"))
+            }
+        }
+
+        let sb = box.sidebar.frames
+        let ly = box.layout.frames
+
+        // 1. 侧栏三分组顺序与成员归属
+        let opTitle = tr("操作")
+        let monTitle = tr("监测")
+        let extTitle = tr("扩展")
+        if let gOp = sb[.groupTitle(opTitle)],
+           let gMon = sb[.groupTitle(monTitle)],
+           let gExt = sb[.groupTitle(extTitle)],
+           let rOp = sb[.nav(.operation)],
+           let rSetup = sb[.nav(.setup)],
+           let rUsb = sb[.nav(.usb)],
+           let rMac = sb[.nav(.mac)],
+           let rRoom = sb[.nav(.room)],
+           let rAI = sb[.nav(.ai)],
+           let rSettings = sb[.nav(.settings)] {
+            check(gOp.maxY <= rOp.minY + 1
+                  && rOp.maxY <= rSetup.minY + 1
+                  && rSetup.maxY <= rUsb.minY + 1
+                  && rUsb.maxY < gMon.minY
+                  && gMon.maxY <= rMac.minY + 1
+                  && gMon.maxY < gExt.minY,
+                  "§0.1(\(label)): 侧栏按 操作 -> 监测 -> 扩展 严格分三组")
+            check(gExt.maxY <= rRoom.minY + 1 && rRoom.maxY <= rAI.minY + 1 && rAI.maxY < rSettings.minY,
+                  "§0.1(\(label)): 联机练习赛与 AI 控制与权限位于扩展分组内且在设置之上")
+        } else {
+            check(false, "§0.1(\(label)): 侧栏三分组与导航几何上报完整")
+        }
+
+        // 2. 右上角 WindowChromeControls 留白与对齐（与状态栏右缘齐平，与页面标题不重叠、不折行）
+        if let mainBounds = ly[.mainColumnBounds],
+           let titleRect = ly[.headerTitle],
+           let chromeRect = ly[.windowChromeControls],
+           let statusRect = ly[.statusBar],
+           let safetyRect = ly[.safetyBar] {
+            let rightInset = mainBounds.maxX - chromeRect.maxX
+            let statusRightInset = mainBounds.maxX - statusRect.maxX
+            let titleChromeGap = chromeRect.minX - titleRect.maxX
+            let verticalCenterDelta = abs(chromeRect.midY - titleRect.midY)
+            if snapshotDir != nil {
+                print("LAYOUT_METRICS \(label) chrome=\(chromeRect) title=\(titleRect) status=\(statusRect) rightInset=\(rightInset) statusRightInset=\(statusRightInset) topInset=\(chromeRect.minY) gap=\(titleChromeGap)")
+            }
+            check(abs(rightInset - 24) <= 1.5 && abs(chromeRect.maxX - statusRect.maxX) <= 1.5,
+                  "§0.1(\(label)): 右上角控件右留白 24pt 且与状态栏右缘齐平（rightInset=\(rightInset), statusRightInset=\(statusRightInset)）")
+            check(chromeRect.minY >= 14 && verticalCenterDelta <= 2.5,
+                  "§0.1(\(label)): 右上角控件顶部留白协调且与页面标题垂直居中（minY=\(chromeRect.minY), centerDelta=\(verticalCenterDelta)）")
+            check(titleChromeGap >= 10 && titleRect.height <= 32 && chromeRect.height <= 38,
+                  "§0.1(\(label)): 页面标题与右上角控件无重叠、无折行截断（gap=\(titleChromeGap), titleH=\(titleRect.height), chromeH=\(chromeRect.height)）")
+            check(statusRect.maxY < safetyRect.minY && safetyRect.height >= 64,
+                  "§0.1(\(label)): 状态栏与底部安全控制条互不遮挡")
+        } else {
+            check(false, "§0.1(\(label)): 主栏/标题/右上角控件/状态栏/安全条几何上报完整")
+        }
+
+        // 3. 驾驶页：机器人维护位于右栏且在练习赛下方、比赛时间线上方；左右两栏底边齐平；时间线横跨两栏
+        if verifyOperationColumns {
+            if let leftCol = ly[.operationLeftColumn],
+               let rightCol = ly[.operationRightColumn],
+               let practice = ly[.operationPracticePanel],
+               let maintenance = ly[.operationMaintenancePanel],
+               let timeline = ly[.operationTimelinePanel],
+               let statusRect = ly[.statusBar] {
+                let bottomDelta = abs(leftCol.maxY - rightCol.maxY)
+                if snapshotDir != nil {
+                    print("OP_METRICS \(label) left=\(leftCol) right=\(rightCol) bottomDelta=\(bottomDelta) maint=\(maintenance) timeline=\(timeline)")
+                }
+                check(leftCol.maxX < rightCol.minX,
+                      "§0.1(\(label)): 驾驶页左右两栏并排且无重叠（leftMaxX=\(leftCol.maxX), rightMinX=\(rightCol.minX)）")
+                check(maintenance.minX >= rightCol.minX - 1 && maintenance.maxX <= rightCol.maxX + 1,
+                      "§0.1(\(label)): 机器人维护位于右栏内（maint=\(maintenance), rightCol=\(rightCol)）")
+                check(maintenance.minY >= practice.maxY + 14 && maintenance.maxY <= timeline.minY - 14,
+                      "§0.1(\(label)): 机器人维护位于练习赛下方、比赛时间线上方（practiceMaxY=\(practice.maxY), maint=\(maintenance.minY)...\(maintenance.maxY), timelineMinY=\(timeline.minY)）")
+                check(bottomDelta <= 1.0,
+                      "§0.1(\(label)): 驾驶页左右两栏底边齐平（delta=\(bottomDelta)pt）")
+                check(abs(timeline.minX - leftCol.minX) <= 1.0
+                      && abs(timeline.maxX - rightCol.maxX) <= 1.0
+                      && abs(timeline.minX - statusRect.minX) <= 1.5
+                      && abs(timeline.maxX - statusRect.maxX) <= 1.5,
+                      "§0.1(\(label)): 比赛时间线横跨两栏并与状态栏左右外缘对齐（timeline=\(timeline.minX)...\(timeline.maxX), cols=\(leftCol.minX)...\(rightCol.maxX)）")
+            } else {
+                check(false, "§0.1(\(label)): 驾驶页双栏/维护/时间线几何上报完整")
+            }
+        }
+    }
+
+    let languages: [LanguageMode] = englishTableLoaded ? [.chinese, .english] : [.chinese]
+    let (connModel, connSuite) = makeModel(team: 1234, connected: true)
+    defer { connSuite.delete() }
+    let (enabledModel, enabledSuite) = makeModel(team: 1234, connected: true, enabled: true)
+    defer { enabledSuite.delete() }
+    let (estopModel, estopSuite) = makeModel(team: 1234, connected: true, estop: true)
+    defer { estopSuite.delete() }
+
+    for lang in languages {
+        let tag = lang == .english ? "en" : "zh"
+        renderCase(label: "op-1180x820-\(tag)-light", size: CGSize(width: 1180, height: 820), scheme: .light, language: lang, page: .operation, model: connModel, badge: .ready, verifyOperationColumns: true)
+        renderCase(label: "op-1180x820-\(tag)-dark", size: CGSize(width: 1180, height: 820), scheme: .dark, language: lang, page: .operation, model: connModel, badge: .downloading(68), verifyOperationColumns: true)
+        renderCase(label: "op-1040x740-\(tag)-light", size: CGSize(width: 1040, height: 740), scheme: .light, language: lang, page: .operation, model: connModel, badge: .ready, verifyOperationColumns: true)
+        renderCase(label: "op-1040x740-\(tag)-dark", size: CGSize(width: 1040, height: 740), scheme: .dark, language: lang, page: .operation, model: connModel, badge: .downloading(68), verifyOperationColumns: true)
+        renderCase(label: "room-1180x820-\(tag)-light", size: CGSize(width: 1180, height: 820), scheme: .light, language: lang, page: .room, model: connModel)
+        renderCase(label: "room-1040x740-\(tag)-dark", size: CGSize(width: 1040, height: 740), scheme: .dark, language: lang, page: .room, model: connModel)
+    }
+
+    let primaryLang: LanguageMode = englishTableLoaded ? .english : .chinese
+    let primaryTag = primaryLang == .english ? "en" : "zh"
+    renderCase(label: "op-1180x820-\(primaryTag)-enabled-light", size: CGSize(width: 1180, height: 820), scheme: .light, language: primaryLang, page: .operation, model: enabledModel, verifyOperationColumns: true)
+    renderCase(label: "op-1180x820-\(primaryTag)-estop-dark", size: CGSize(width: 1180, height: 820), scheme: .dark, language: primaryLang, page: .operation, model: estopModel, verifyOperationColumns: true)
+
+    let hooked = AcceptanceInstanceContext(
+        environment: ["MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO": "1", "MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN": "builtin"],
+        processEnvironment: [:],
+        bundlePath: "/Applications/MatchSticks Driver Station.app"
+    )
+    renderCase(label: "ai-1040x740-\(primaryTag)-chrome-stress-light", size: CGSize(width: 1040, height: 740), scheme: .light, language: primaryLang, page: .ai, model: connModel, badge: .downloading(84), acceptance: hooked)
 }

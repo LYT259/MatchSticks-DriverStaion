@@ -150,7 +150,11 @@ struct RootView: View {
                 .ignoresSafeArea(.container, edges: .vertical)
             VStack(spacing: 0) {
                 HStack(alignment: .center, spacing: 12) {
-                    Text(selection.title).font(.system(size: 22, weight: .semibold))
+                    Text(selection.title)
+                        .font(.system(size: 22, weight: .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .reportLayoutFrame(.headerTitle)
                     Spacer(minLength: 12)
                     // 带验收钩子的实例：标题行常驻标识，每个页面都在（#619）。
                     if let acceptance, acceptance.showsBadge {
@@ -158,6 +162,7 @@ struct RootView: View {
                     }
                     if ProcessInfo.processInfo.environment["MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY"] != "1" {
                         WindowChromeControls(windowFlow: windowFlow, updates: updates)
+                            .reportLayoutFrame(.windowChromeControls)
                     }
                 }
                 .padding(.horizontal, 24).padding(.top, 20).padding(.bottom, 16)
@@ -165,13 +170,17 @@ struct RootView: View {
                             openConnection: { selection = .setup },
                             openJoysticks: { selection = .usb },
                             openAI: { selection = .ai })
+                    .reportLayoutFrame(.statusBar)
                     .padding(.horizontal, 24).padding(.bottom, 16)
                 Divider()
                 pageContent.frame(maxWidth: .infinity, maxHeight: .infinity)
                 Divider()
                 SafetyControlBar(model: model, openPermissions: { windowFlow.send(.permissionsRequested) })
+                    .reportLayoutFrame(.safetyBar)
             }
             .background(DSTheme.canvas)
+            .reportLayoutFrame(.mainColumnBounds)
+            .coordinateSpace(name: DesktopLayoutGeometry.coordinateSpaceName)
             // 人重新打开带钩子的实例时的提示：浮在内容列顶部居中，只拦自身区域（#619）。
             .overlay(alignment: .top) {
                 if let acceptance {
@@ -294,6 +303,7 @@ struct RootView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(DSTheme.textSecondary)
                 .padding(.leading, 12).padding(.bottom, 3)
+                .reportSidebarFrame(.groupTitle(title))
             ForEach(pages, id: \.self) { navRow($0) }
         }
     }
@@ -428,6 +438,7 @@ enum RootSidebarElement: Hashable, Sendable {
     case sidebarBounds
     case scrollViewport
     case brand
+    case groupTitle(String)
     case nav(RootView.Page)
     case teamStatus
     case practiceNotice
@@ -452,6 +463,45 @@ private extension View {
                 Color.clear.preference(
                     key: RootSidebarGeometryKey.self,
                     value: RootSidebarGeometry(frames: [element: proxy.frame(in: .named(RootSidebarGeometry.coordinateSpaceName))])
+                )
+            }
+        )
+    }
+}
+
+/// 主内容区与驾驶页布局几何上报（用于 §0.1 右上角留白、驾驶页双栏对齐与时间线跨栏回归测试）。
+enum DesktopLayoutElement: Hashable, Sendable {
+    case mainColumnBounds
+    case headerTitle
+    case windowChromeControls
+    case statusBar
+    case safetyBar
+    case operationLeftColumn
+    case operationRightColumn
+    case operationPracticePanel
+    case operationMaintenancePanel
+    case operationTimelinePanel
+}
+
+struct DesktopLayoutGeometry: Equatable {
+    static let coordinateSpaceName = "matchsticks.desktopLayout"
+    var frames: [DesktopLayoutElement: CGRect] = [:]
+}
+
+struct DesktopLayoutGeometryKey: PreferenceKey {
+    static let defaultValue = DesktopLayoutGeometry()
+    static func reduce(value: inout DesktopLayoutGeometry, nextValue: () -> DesktopLayoutGeometry) {
+        value.frames.merge(nextValue().frames) { _, newer in newer }
+    }
+}
+
+extension View {
+    func reportLayoutFrame(_ element: DesktopLayoutElement) -> some View {
+        background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: DesktopLayoutGeometryKey.self,
+                    value: DesktopLayoutGeometry(frames: [element: proxy.frame(in: .named(DesktopLayoutGeometry.coordinateSpaceName))])
                 )
             }
         )
