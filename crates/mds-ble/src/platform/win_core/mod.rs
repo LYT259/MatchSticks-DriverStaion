@@ -1,4 +1,4 @@
-//! Windows 后端的平台无关核心（#549 / #550 / #551 / #552）。
+//! Windows 后端的平台无关核心（#549 / #550 / #551 / #552 / #593 / #603 / #616）。
 //!
 //! [`super::windows`] 只保留 WinRT 调用，经 [`backend::Transport`] 把平台 I/O 交给这里调度。
 //! 本模块不依赖任何 WinRT 类型，所以三平台都能编译；离线测试用可控替身实现 `Transport`，
@@ -14,6 +14,7 @@
 //!   `FragmentReceived`，`PeerDisconnected` 一定晚于它之前收到的所有分片。
 
 pub(crate) mod adapter;
+pub(crate) mod adv;
 pub(crate) mod backend;
 pub(crate) mod links;
 pub(crate) mod pool;
@@ -22,6 +23,8 @@ pub(crate) mod send;
 
 #[cfg(test)]
 mod adapter_tests;
+#[cfg(test)]
+mod adv_tests;
 #[cfg(test)]
 mod backend_tests;
 #[cfg(test)]
@@ -110,6 +113,10 @@ pub(crate) const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// 到期即按超时断链，上层不会一直占着一个「在建」名额。
 pub(crate) const OPEN_LINK_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Peripheral 首次建树（CreateAsync + 3× CreateCharacteristicAsync + StartAdvertising）的总期限（#593）。
+/// 跑在有界线程池工作线程上，每一步另受 GATT_SETUP_TIMEOUT（10s）与 `still_wanted` 约束。
+pub(crate) const GATT_SERVER_BUILD_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// 后端所有超时与退避参数。生产用 [`Timings::default`]，测试注入缩短的值。
 #[derive(Clone, Debug)]
 pub(crate) struct Timings {
@@ -119,6 +126,8 @@ pub(crate) struct Timings {
     pub open_timeout: Duration,
     /// 同一个地址两次「连上去读元数据」之间的最小间隔。
     pub discovery_retry: Duration,
+    /// Peripheral 首次建树 GATT 服务的总期限（工作线程上执行，#593）。
+    pub gatt_build_timeout: Duration,
     /// 线程池线程空闲多久后退出。
     pub worker_idle: Duration,
 }
@@ -129,6 +138,7 @@ impl Default for Timings {
             send_timeout: SEND_TIMEOUT,
             open_timeout: OPEN_LINK_TIMEOUT,
             discovery_retry: DISCOVERY_RETRY_INTERVAL,
+            gatt_build_timeout: GATT_SERVER_BUILD_TIMEOUT,
             worker_idle: Duration::from_secs(10),
         }
     }
@@ -142,6 +152,7 @@ impl Timings {
             send_timeout: Duration::from_millis(600),
             open_timeout: Duration::from_secs(5),
             discovery_retry: Duration::from_millis(150),
+            gatt_build_timeout: Duration::from_secs(10),
             worker_idle: Duration::from_millis(150),
         }
     }
@@ -166,15 +177,21 @@ mod tests {
         assert!(!src.contains(broadcast_notify));
         assert!(src.contains("NotifyValueForSubscribedClientAsync"));
 
-        // stop_advertising must never drop/take provider or clear subscribers or close handles.
+        // stop_advertising 委托核心停播并作废在途建树代次；平台侧 stop_server_advertising 只 StopAdvertising，
+        // 绝不 drop/take provider 或拆订阅者与句柄（#593）。
         let stop_start = src.find("    fn stop_advertising(&self) {").unwrap();
         let stop_end = src[stop_start..].find("    fn start_scanning(").unwrap() + stop_start;
         let stop_body = &src[stop_start..stop_end];
-        assert!(stop_body.contains("StopAdvertising()"));
-        for forbidden in [".take()", "None", "clear()", ".remove(", "Close(", "Remove"] {
+        assert!(stop_body.contains("self.core.stop_advertising()"));
+        assert!(!stop_body.contains("wait_op!"));
+        let pstop_start = src.find("    fn stop_server_advertising(&self, handles: &WinServerHandles) {").unwrap();
+        let pstop_end = src[pstop_start..].find("\n    }\n").unwrap() + pstop_start;
+        let pstop_body = &src[pstop_start..pstop_end];
+        assert!(pstop_body.contains("StopAdvertising()"));
+        for forbidden in [".take()", "clear()", ".remove(", "Close(", "Remove"] {
             assert!(
-                !stop_body.contains(forbidden),
-                "stop_advertising must not contain {forbidden}"
+                !pstop_body.contains(forbidden),
+                "stop_server_advertising must not contain {forbidden}"
             );
         }
 
@@ -257,6 +274,181 @@ mod tests {
         ] {
             assert!(src.contains(remove_api), "missing {remove_api}");
         }
+    }
+
+    /// #616：`windows.rs` 里 watcher 安装、旧 Stopped 清理与后台重启都必须按 scan_gen 对号。
+    #[test]
+    fn windows_source_binds_watcher_lifecycle_and_launch_failures_to_scan_generation() {
+        let src = include_str!("../windows.rs").replace("\r\n", "\n");
+        let src = src.as_str();
+        let launch_start = src.find("    fn launch_watcher(&self, target_guid: GUID, scan_gen: u64) -> bool {").unwrap();
+        let launch_end = src[launch_start..].find("    fn on_watcher_stopped(").unwrap() + launch_start;
+        let launch_body = &src[launch_start..launch_end];
+        assert!(
+            launch_body.matches("self.core.scan_is_live(scan_gen)").count() >= 2,
+            "launch_watcher must check scan_is_live before taking the old watcher and again before installing"
+        );
+        assert!(launch_body.contains("guard.watcher_gen = Some(scan_gen)"));
+
+        let stopped_start = src.find("    fn on_watcher_stopped(").unwrap();
+        let stopped_end = src[stopped_start..].find("    fn schedule_scan_restart(").unwrap() + stopped_start;
+        let stopped_body = &src[stopped_start..stopped_end];
+        let gate_at = stopped_body.find("if guard.watcher_gen == Some(scan_gen) {").unwrap();
+        let clear_at = stopped_body.find("guard.watcher = None;").unwrap();
+        assert!(gate_at < clear_at, "on_watcher_stopped must only clear a watcher cache owned by scan_gen");
+
+        assert!(src.contains("self.core.scan_launch_failed(scan_gen, true);"));
+        assert!(src.contains("self.core.scan_launch_failed(scan_gen, false);"));
+        assert!(!src.contains("self.core.scan_launch_failed(true)"));
+        assert!(!src.contains("self.core.scan_launch_failed(false)"));
+    }
+
+    /// #593：start_advertising 调用线程（Swift FFI box.lock 内）绝不执行 WinRT 异步等待；
+    /// CreateAsync / CreateCharacteristicAsync 只在 Transport::build_server 中（由核心排到链路线程池）。
+    #[test]
+    fn windows_source_builds_peripheral_gatt_off_caller_thread() {
+        let src = include_str!("../windows.rs").replace("\r\n", "\n");
+        let strip_comments = |text: &str| -> String {
+            text.lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let clean = strip_comments(&src);
+        let clean = clean.as_str();
+
+        let start_at = clean.find("    fn start_advertising(&self, service_uuid: &str, meta_bytes: &[u8]) -> bool {").unwrap();
+        let stop_at = clean[start_at..].find("    fn stop_advertising(&self) {").unwrap() + start_at;
+        let body = &clean[start_at..stop_at];
+        assert!(body.contains("self.core.start_advertising("), "start_advertising must delegate to core");
+        for blocking in ["wait_op!", "wait_future(", "CreateAsync", "CreateCharacteristicAsync"] {
+            assert!(!body.contains(blocking), "start_advertising must not call {blocking} on caller thread");
+        }
+
+        let bs_at = clean.find("    fn build_server(").unwrap();
+        let bs_end = clean[bs_at..].find("    fn start_server_advertising(").unwrap() + bs_at;
+        let bs_body = &clean[bs_at..bs_end];
+        assert!(bs_body.contains("GattServiceProvider::CreateAsync"));
+        assert!(bs_body.contains("CreateCharacteristicAsync"));
+        assert!(bs_body.contains("StartAdvertisingWithParameters"));
+        assert!(bs_body.contains("still_wanted"));
+    }
+
+    /// #603：扫描被系统停掉且放弃重启 / 重启排不上线程池时，不能只写日志，必须通知核心上报扫描停止。
+    #[test]
+    fn windows_source_reports_abandoned_scan_instead_of_only_logging() {
+        let src = include_str!("../windows.rs").replace("\r\n", "\n");
+        let src = src.as_str();
+        let sched_start = src.find("    fn schedule_scan_restart(").unwrap();
+        let sched_end = src[sched_start..].find("impl BlePlatformBackend for WindowsBleBackend").unwrap() + sched_start;
+        let sched_body = &src[sched_start..sched_end];
+        assert!(
+            sched_body.matches(".notify_scan_abandoned(").count() >= 2,
+            "both budget exhaustion and unschedulable restart must notify the core (notify_scan_abandoned)"
+        );
+        assert!(sched_body.contains("BleScanStopReason::RestartBudgetExhausted"));
+        assert!(sched_body.contains("BleScanStopReason::AbnormalStop"));
+    }
+
+    /// #602：macOS 桥接与 Linux BlueZ 后端的发现/建链契约必须与 Windows「每扫描会话首报、断链后可再报、
+    /// open_link 失败有回调、元数据读取不吞掉 open_link 通知订阅」对齐（三平台都跑的源码守卫）。
+    #[test]
+    fn macos_and_linux_discovery_lifecycle_matches_cross_platform_contract() {
+        let m = include_str!("../macos_cb.m").replace("\r\n", "\n");
+        let m_clean = m
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let m_src = m_clean.as_str();
+
+        let dc_start = m_src.find("- (void)peripheral:(CBPeripheral *)peripheral didDiscoverCharacteristicsForService:").unwrap();
+        let dc_end = m_src[dc_start..].find("- (void)peripheral:(CBPeripheral *)peripheral didUpdateValueForCharacteristic:").unwrap() + dc_start;
+        let dc_body = &m_src[dc_start..dc_end];
+        assert!(!dc_body.contains("else if (rec.wantOpenLink"),
+            "open_link must not be skipped just because RoomMeta was not read first");
+        assert!(dc_body.contains("[self failOpenLinkIfRequested:rec peripheral:peripheral detail:"));
+
+        let uv_start = dc_end;
+        let uv_end = m_src[uv_start..].find("- (void)peripheral:(CBPeripheral *)peripheral didUpdateNotificationStateForCharacteristic:").unwrap() + uv_start;
+        let uv_body = &m_src[uv_start..uv_end];
+        let discover_cb = uv_body.find("self.onDiscover(self.ctx").unwrap();
+        let notify_after = uv_body[discover_cb..].find("setNotifyValue:YES").unwrap() + discover_cb;
+        assert!(discover_cb < notify_after, "meta read completion must still subscribe notify when wantOpenLink is set");
+        assert!(uv_body.contains("rec.wantOpenLink && rec.notifyChar && !rec.notifyActive"));
+
+        for fn_sig in [
+            "- (void)centralManager:(CBCentralManager *)central didFailToConnectPeripheral:",
+            "- (void)centralManager:(CBCentralManager *)central didDisconnectPeripheral:",
+        ] {
+            let s = m_src.find(fn_sig).unwrap();
+            let e = m_src[s..].find("\n}\n").unwrap() + s;
+            let body = &m_src[s..e];
+            assert!(body.contains("rec.metaDelivered = NO;"), "{fn_sig} must reset metaDelivered so link reappearance can re-report");
+            assert!(body.contains("rec.wantOpenLink = NO;"), "{fn_sig} must clear wantOpenLink");
+        }
+
+        let scan_start = m_src.find("uint8_t mds_cb_start_scanning(").unwrap();
+        let scan_end = m_src[scan_start..].find("void mds_cb_stop_scanning(").unwrap() + scan_start;
+        assert!(m_src[scan_start..scan_end].contains("rec.metaDelivered = NO;"),
+            "a new macOS scan session must allow re-reporting known peers once like Windows/Linux");
+
+        let l = include_str!("../linux.rs").replace("\r\n", "\n");
+        assert!(l.contains("discovered_devices.retain(|_, pid| *pid != peer_id);"),
+            "Linux close_link must clear discovered_devices entry so a later ad can be discovered again");
+    }
+
+    /// 测试替身自身的防吞事件回归：并发事件乱序完成时，`next_matching` 跳过的事件必须保留且顺序不乱。
+    #[test]
+    fn rig_matching_helpers_never_swallow_skipped_events() {
+        use super::backend::Role;
+        use super::fake::rig_starting_at;
+        use crate::{BleAdapterState, BlePlatformEvent};
+
+        fn disc(id: u64) -> BlePlatformEvent {
+            BlePlatformEvent::PeerDiscovered {
+                peer_id: id,
+                meta_bytes: vec![id as u8; 4],
+                rssi: Some(-50),
+            }
+        }
+
+        // 1. B 先于 A 到达：读 A 时跳过 B，B 绝不被吞（断言 drain 立即拿到 B，不等超时）。
+        let rig1 = rig_starting_at(Role::Central, Timings::for_tests(), BleAdapterState::PoweredOn);
+        rig1.core.events.send(disc(202)).unwrap();
+        rig1.core.events.send(disc(101)).unwrap();
+        assert_eq!(rig1.expect_discovered(101), vec![101u8; 4]);
+        let remaining1 = rig1.drain();
+        assert!(
+            remaining1.iter().any(|e| matches!(e, BlePlatformEvent::PeerDiscovered { peer_id: 202, .. })),
+            "event skipped by expect_discovered must remain readable instead of being swallowed (got {remaining1:?})"
+        );
+        rig1.settled();
+
+        // 2. 缓冲区里的匹配项直接返回（不访问通道）；跳过的 Log 与发现按原 FIFO 顺序经 next() 读回。
+        let rig2 = rig_starting_at(Role::Central, Timings::for_tests(), BleAdapterState::PoweredOn);
+        rig2.core.events.send(BlePlatformEvent::Log("first-log".to_owned())).unwrap();
+        rig2.core.events.send(disc(51)).unwrap();
+        rig2.core.events.send(disc(52)).unwrap();
+        assert_eq!(rig2.expect_discovered(52), vec![52u8; 4]);
+        assert_eq!(rig2.next("first-log"), BlePlatformEvent::Log("first-log".to_owned()));
+        assert_eq!(rig2.expect_discovered(51), vec![51u8; 4]);
+        rig2.quiet("all events consumed exactly once in order");
+        rig2.settled();
+
+        // 3. 连续两个已缓存对端：expect_discovered 第二次直接从缓存返回，不再碰通道。
+        let rig3 = rig_starting_at(Role::Central, Timings::for_tests(), BleAdapterState::PoweredOn);
+        rig3.core.events.send(disc(62)).unwrap();
+        rig3.core.events.send(disc(61)).unwrap();
+        assert_eq!(rig3.expect_discovered(61), vec![61u8; 4]);
+        assert_eq!(rig3.expect_discovered(62), vec![62u8; 4]);
+        // 同样覆盖 expect_link_up / disconnect_reason 共用的 next_matching 路径
+        rig3.core.events.send(BlePlatformEvent::PeerConnected { peer_id: 502, mtu_payload: 128 }).unwrap();
+        rig3.core.events.send(BlePlatformEvent::PeerConnected { peer_id: 501, mtu_payload: 244 }).unwrap();
+        assert_eq!(rig3.expect_link_up(501), 244);
+        assert_eq!(rig3.expect_link_up(502), 128);
+        rig3.quiet("peer connected events matched out of order without loss");
+        rig3.settled();
     }
 
     #[test]

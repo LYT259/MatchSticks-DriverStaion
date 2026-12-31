@@ -9,23 +9,27 @@
 //!   resolve, CCCD subscribe) run on the bounded link pool, so neither WinRT callbacks nor the
 //!   caller's thread ever wait on WinRT (#551).
 //! - Peripheral mode: `GattServiceProvider` + `GattLocalCharacteristic` + strict 2-argument unicast
-//!   `NotifyValueForSubscribedClientAsync(buf, client)`. `stop_advertising` only stops advertisement
-//!   and never tears down the live GATT service or subscribed clients.
+//!   `NotifyValueForSubscribedClientAsync(buf, client)`. The first GATT service build
+//!   (`CreateAsync` / `CreateCharacteristicAsync` / `StartAdvertising`) runs on the bounded link
+//!   pool (`Transport::build_server`), never on the caller's thread (#593). `stop_advertising` only
+//!   stops advertisement and never tears down the live GATT service or subscribed clients.
 //!
 //! This file is only the WinRT adapter. Everything that decides *when* a fragment is sent, which peer a
-//! completion belongs to, what a late callback means, or which peers are known / opening / open lives
-//! in `super::win_core`, where it runs on every platform under offline tests. Here a platform write
-//! or link-setup step is started and awaited on a worker thread (`Transport::notify` /
-//! `Transport::write` / `Transport::open_link`); the caller's thread never waits on WinRT
-//! (#549 / #550 / #551).
+//! completion belongs to, what a late callback means, which peers are known / opening / open, or which
+//! advertising build generation is current lives in `super::win_core`, where it runs on every platform
+//! under offline tests. Here a platform write, link-setup or GATT build step is started and awaited on
+//! a worker thread (`Transport::notify` / `Transport::write` / `Transport::open_link` /
+//! `Transport::build_server`); the caller's thread never waits on WinRT (#549 / #550 / #551 / #593).
 
+use super::win_core::adv::ServerBuildFailure;
 use super::win_core::backend::{BackendCore, Role, SubscribedClientInfo, Transport};
 use super::win_core::links::{OpenFailure, OpenedLink};
 use super::win_core::send::{SendFailure, SendOutcome};
 use super::win_core::{adapter_state_for_radio, BtErrorKind, RadioKind, ServiceId, Timings};
 use crate::{
-    clamp_att_mtu_to_payload, clamp_payload_limit, BleAdapterState, BleGattRole, BlePlatformBackend,
-    BlePlatformEvent, BleProbeReport, BleRole, BleTopology, BleWriteResult, CHAR_ROOM_META_UUID,
+    clamp_att_mtu_to_payload, clamp_payload_limit, BleAdapterState, BleAdvertisingFailReason,
+    BleGattRole, BlePlatformBackend, BlePlatformEvent, BleProbeReport, BleRole, BleScanStopReason,
+    BleTopology, BleWriteResult, CHAR_ROOM_META_UUID,
 };
 use std::fmt;
 use std::future::Future;
@@ -522,11 +526,144 @@ fn central_mtu_payload(session: &Option<GattSession>, fallback: i32) -> i32 {
         .unwrap_or(fallback)
 }
 
-/// `win_core::Transport` 的 WinRT 实现。这里的每个方法都会阻塞到完成或超时，
-/// 所以只允许在线程池的工作线程上调用。
+/// Peripheral 一套建好的 GATT 服务句柄：由 `win_core` 跨 `stop_advertising` 缓存复用，
+/// 释放时（换服务或停机或过期建树）由核心交还给 `Transport::release_server`。
+#[derive(Clone)]
+struct WinServerHandles {
+    provider: GattServiceProvider,
+    _meta_char: GattLocalCharacteristic,
+    inbound_char: GattLocalCharacteristic,
+    notify_char: GattLocalCharacteristic,
+    write_token: i64,
+    sub_token: i64,
+}
+
+/// 建树途中的半成品：任何一步失败或被取消，析构时把已创建的 provider 与回调全部放回去（#593）。
+/// 只有全部成功且 `StartAdvertisingWithParameters` 已启动后才经 [`PartialServer::hand_off`] 交出。
+struct PartialServer {
+    provider: Option<GattServiceProvider>,
+    meta_char: Option<GattLocalCharacteristic>,
+    in_char: Option<GattLocalCharacteristic>,
+    out_char: Option<GattLocalCharacteristic>,
+    w_token: Option<i64>,
+    s_token: Option<i64>,
+    handed_off: bool,
+}
+
+impl PartialServer {
+    fn new() -> Self {
+        Self {
+            provider: None,
+            meta_char: None,
+            in_char: None,
+            out_char: None,
+            w_token: None,
+            s_token: None,
+            handed_off: false,
+        }
+    }
+
+    fn hand_off(mut self) -> WinServerHandles {
+        self.handed_off = true;
+        WinServerHandles {
+            provider: self.provider.take().expect("provider set"),
+            _meta_char: self.meta_char.take().expect("meta char set"),
+            inbound_char: self.in_char.take().expect("in char set"),
+            notify_char: self.out_char.take().expect("out char set"),
+            write_token: self.w_token.take().expect("write token set"),
+            sub_token: self.s_token.take().expect("sub token set"),
+        }
+    }
+}
+
+impl Drop for PartialServer {
+    fn drop(&mut self) {
+        if self.handed_off {
+            return;
+        }
+        cleanup_partial_server(
+            self.provider.as_ref(),
+            self.w_token,
+            self.s_token,
+            self.in_char.as_ref(),
+            self.out_char.as_ref(),
+        );
+    }
+}
+
+fn cleanup_partial_server(
+    provider: Option<&GattServiceProvider>,
+    w_token: Option<i64>,
+    s_token: Option<i64>,
+    in_char: Option<&GattLocalCharacteristic>,
+    out_char: Option<&GattLocalCharacteristic>,
+) {
+    if let (Some(ch), Some(t)) = (in_char, w_token) {
+        let _ = ch.RemoveWriteRequested(t);
+    }
+    if let (Some(ch), Some(t)) = (out_char, s_token) {
+        let _ = ch.RemoveSubscribedClientsChanged(t);
+    }
+    if let Some(p) = provider {
+        let _ = p.StopAdvertising();
+    }
+}
+
+fn release_win_server(handles: WinServerHandles) {
+    let _ = handles.inbound_char.RemoveWriteRequested(handles.write_token);
+    let _ = handles.notify_char.RemoveSubscribedClientsChanged(handles.sub_token);
+    let _ = handles.provider.StopAdvertising();
+}
+
+fn server_step_budget(
+    deadline: Instant,
+    cap: Duration,
+    step: &'static str,
+    kind: BleAdvertisingFailReason,
+    still_wanted: &dyn Fn() -> bool,
+) -> Result<Duration, ServerBuildFailure> {
+    match step_budget(deadline, cap, step, still_wanted) {
+        Ok(budget) => Ok(budget),
+        Err(OpenFailure::Cancelled) => Err(ServerBuildFailure::Cancelled),
+        Err(OpenFailure::TimedOut(step)) => Err(ServerBuildFailure::TimedOut { kind, step }),
+        Err(OpenFailure::Failed { step, detail }) => Err(ServerBuildFailure::Failed {
+            kind,
+            step,
+            detail,
+            adapter_state: None,
+        }),
+    }
+}
+
+fn server_wait_err(e: WaitError, step: &'static str, kind: BleAdvertisingFailReason) -> ServerBuildFailure {
+    match e {
+        WaitError::TimedOut => ServerBuildFailure::TimedOut { kind, step },
+        WaitError::Failed(err) => {
+            let adapter_state = hresult_kind(&err).adapter_state();
+            ServerBuildFailure::Failed {
+                kind,
+                step,
+                detail: err.to_string(),
+                adapter_state,
+            }
+        }
+    }
+}
+
+fn make_server_adv_params() -> Result<GattServiceProviderAdvertisingParameters, String> {
+    let p = GattServiceProviderAdvertisingParameters::new().map_err(|e| e.to_string())?;
+    p.SetIsConnectable(true).map_err(|e| e.to_string())?;
+    p.SetIsDiscoverable(true).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+/// `win_core::Transport` 的 WinRT 实现。这里的写 / 建链 / 建树方法都会阻塞到完成或超时，
+/// 只允许在线程池的工作线程上调用（复用 provider 的启动/更新广播参数是同步非异步 WinRT 方法，很快）。
 struct WinRtTransport {
     /// 构造完成后回填（核心先于后端建好）：建链时要登记通知回调，收尾时要借线程池。
     core: OnceLock<Weak<BackendCore<WinRtTransport>>>,
+    outbound_uuid: String,
+    inbound_uuid: String,
 }
 
 impl WinRtTransport {
@@ -884,6 +1021,385 @@ impl Transport for WinRtTransport {
             release_win_link(handles, false);
         }
     }
+
+    type ServerHandles = WinServerHandles;
+
+    /// #593：首次建树 GATT 服务（CreateAsync + 3× CreateCharacteristicAsync + StartAdvertising）。
+    /// 只在链路线程池的工作线程上被核心调用；每一步之前核对 `still_wanted`，半成品由 `PartialServer` 回收。
+    fn build_server(
+        &self,
+        service: ServiceId,
+        meta: &[u8],
+        deadline: Instant,
+        still_wanted: &dyn Fn() -> bool,
+    ) -> Result<WinServerHandles, ServerBuildFailure> {
+        use BleAdvertisingFailReason as FailKind;
+        let svc_guid = GUID::from_u128(service);
+        let meta_guid = parse_guid(CHAR_ROOM_META_UUID).map_err(|e| ServerBuildFailure::Failed {
+            kind: FailKind::GattSetupFailed,
+            step: "parse RoomMeta uuid",
+            detail: e,
+            adapter_state: None,
+        })?;
+        let in_guid = parse_guid(&self.inbound_uuid).map_err(|e| ServerBuildFailure::Failed {
+            kind: FailKind::GattSetupFailed,
+            step: "parse inbound uuid",
+            detail: e,
+            adapter_state: None,
+        })?;
+        let out_guid = parse_guid(&self.outbound_uuid).map_err(|e| ServerBuildFailure::Failed {
+            kind: FailKind::GattSetupFailed,
+            step: "parse outbound uuid",
+            detail: e,
+            adapter_state: None,
+        })?;
+
+        let mut part = PartialServer::new();
+
+        // 1. GattServiceProvider::CreateAsync（适配器级错误经 hresult / BluetoothError 映射）。
+        const CREATE_STEP: &str = "GattServiceProvider::CreateAsync";
+        let budget = server_step_budget(deadline, GATT_SETUP_TIMEOUT, CREATE_STEP, FailKind::GattSetupFailed, still_wanted)?;
+        let create_op = GattServiceProvider::CreateAsync(svc_guid).map_err(|e| {
+            let adapter_state = hresult_kind(&e).adapter_state();
+            ServerBuildFailure::Failed {
+                kind: FailKind::GattSetupFailed,
+                step: CREATE_STEP,
+                detail: format!("start failed: {e}"),
+                adapter_state,
+            }
+        })?;
+        let create_res = wait_op!(create_op, budget)
+            .map_err(|e| server_wait_err(e, CREATE_STEP, FailKind::GattSetupFailed))?;
+        if create_res.Error().ok() != Some(BluetoothError::Success) {
+            let bt_err = create_res.Error().ok();
+            return Err(ServerBuildFailure::Failed {
+                kind: FailKind::GattSetupFailed,
+                step: CREATE_STEP,
+                detail: format!("BluetoothError={bt_err:?}"),
+                adapter_state: bt_error_kind(bt_err).adapter_state(),
+            });
+        }
+        let provider = create_res
+            .ServiceProvider()
+            .map_err(|e| ServerBuildFailure::Failed {
+                kind: FailKind::GattSetupFailed,
+                step: CREATE_STEP,
+                detail: format!("ServiceProvider failed: {e}"),
+                adapter_state: hresult_kind(&e).adapter_state(),
+            })?;
+        let service_obj = provider.Service().map_err(|e| ServerBuildFailure::Failed {
+            kind: FailKind::GattSetupFailed,
+            step: "GattServiceProvider::Service",
+            detail: e.to_string(),
+            adapter_state: None,
+        })?;
+        part.provider = Some(provider);
+
+        // 2. RoomMeta Read characteristic（静态值）。
+        const META_STEP: &str = "CreateCharacteristicAsync(RoomMeta)";
+        let meta_params = GattLocalCharacteristicParameters::new().map_err(|e| ServerBuildFailure::Failed {
+            kind: FailKind::GattSetupFailed,
+            step: META_STEP,
+            detail: e.to_string(),
+            adapter_state: None,
+        })?;
+        meta_params
+            .SetCharacteristicProperties(GattCharacteristicProperties::Read)
+            .map_err(|e| ServerBuildFailure::Failed {
+                kind: FailKind::GattSetupFailed,
+                step: META_STEP,
+                detail: e.to_string(),
+                adapter_state: None,
+            })?;
+        meta_params
+            .SetReadProtectionLevel(GattProtectionLevel::Plain)
+            .map_err(|e| ServerBuildFailure::Failed {
+                kind: FailKind::GattSetupFailed,
+                step: META_STEP,
+                detail: e.to_string(),
+                adapter_state: None,
+            })?;
+        let meta_buf = buffer_from_slice(meta).map_err(|e| ServerBuildFailure::Failed {
+            kind: FailKind::GattSetupFailed,
+            step: META_STEP,
+            detail: e,
+            adapter_state: None,
+        })?;
+        meta_params
+            .SetStaticValue(&meta_buf)
+            .map_err(|e| ServerBuildFailure::Failed {
+                kind: FailKind::GattSetupFailed,
+                step: META_STEP,
+                detail: e.to_string(),
+                adapter_state: None,
+            })?;
+        let budget = server_step_budget(deadline, GATT_SETUP_TIMEOUT, META_STEP, FailKind::GattSetupFailed, still_wanted)?;
+        let m_op = service_obj
+            .CreateCharacteristicAsync(meta_guid, &meta_params)
+            .map_err(|e| server_wait_err(WaitError::Failed(e), META_STEP, FailKind::GattSetupFailed))?;
+        let meta_res = wait_op!(m_op, budget)
+            .map_err(|e| server_wait_err(e, META_STEP, FailKind::GattSetupFailed))?;
+        if meta_res.Error().ok() != Some(BluetoothError::Success) {
+            let bt_err = meta_res.Error().ok();
+            return Err(ServerBuildFailure::Failed {
+                kind: FailKind::GattSetupFailed,
+                step: META_STEP,
+                detail: format!("BluetoothError={bt_err:?}"),
+                adapter_state: bt_error_kind(bt_err).adapter_state(),
+            });
+        }
+        let meta_char = meta_res.Characteristic().map_err(|e| ServerBuildFailure::Failed {
+            kind: FailKind::GattSetupFailed,
+            step: META_STEP,
+            detail: e.to_string(),
+            adapter_state: hresult_kind(&e).adapter_state(),
+        })?;
+        part.meta_char = Some(meta_char);
+
+        // 3. Inbound Write characteristic。
+        const IN_STEP: &str = "CreateCharacteristicAsync(inbound)";
+        let in_params = GattLocalCharacteristicParameters::new().map_err(|e| ServerBuildFailure::Failed {
+            kind: FailKind::GattSetupFailed,
+            step: IN_STEP,
+            detail: e.to_string(),
+            adapter_state: None,
+        })?;
+        in_params
+            .SetCharacteristicProperties(
+                GattCharacteristicProperties::Write | GattCharacteristicProperties::WriteWithoutResponse,
+            )
+            .map_err(|e| ServerBuildFailure::Failed {
+                kind: FailKind::GattSetupFailed,
+                step: IN_STEP,
+                detail: e.to_string(),
+                adapter_state: None,
+            })?;
+        in_params
+            .SetWriteProtectionLevel(GattProtectionLevel::Plain)
+            .map_err(|e| ServerBuildFailure::Failed {
+                kind: FailKind::GattSetupFailed,
+                step: IN_STEP,
+                detail: e.to_string(),
+                adapter_state: None,
+            })?;
+        let budget = server_step_budget(deadline, GATT_SETUP_TIMEOUT, IN_STEP, FailKind::GattSetupFailed, still_wanted)?;
+        let in_op = service_obj
+            .CreateCharacteristicAsync(in_guid, &in_params)
+            .map_err(|e| server_wait_err(WaitError::Failed(e), IN_STEP, FailKind::GattSetupFailed))?;
+        let in_res = wait_op!(in_op, budget)
+            .map_err(|e| server_wait_err(e, IN_STEP, FailKind::GattSetupFailed))?;
+        if in_res.Error().ok() != Some(BluetoothError::Success) {
+            let bt_err = in_res.Error().ok();
+            return Err(ServerBuildFailure::Failed {
+                kind: FailKind::GattSetupFailed,
+                step: IN_STEP,
+                detail: format!("BluetoothError={bt_err:?}"),
+                adapter_state: bt_error_kind(bt_err).adapter_state(),
+            });
+        }
+        let in_char = in_res.Characteristic().map_err(|e| ServerBuildFailure::Failed {
+            kind: FailKind::GattSetupFailed,
+            step: IN_STEP,
+            detail: e.to_string(),
+            adapter_state: hresult_kind(&e).adapter_state(),
+        })?;
+        part.in_char = Some(in_char.clone());
+
+        let weak_core = self.core_weak().map_err(|e| ServerBuildFailure::Failed {
+            kind: FailKind::GattSetupFailed,
+            step: "core weak handle",
+            detail: e.reason(),
+            adapter_state: None,
+        })?;
+        let w_token = in_char
+            .WriteRequested(&TypedEventHandler::new(
+                move |_sender: Ref<'_, GattLocalCharacteristic>,
+                      args: Ref<'_, GattWriteRequestedEventArgs>|
+                      -> windows::core::Result<()> {
+                    let Some(a) = args.as_ref() else { return Ok(()); };
+                    // Hold a WinRT deferral so GetRequestAsync + Respond complete before server timeout.
+                    let _deferral = DeferralGuard(a.GetDeferral().ok());
+                    let dev_key = a.Session().ok().and_then(|s| session_device_key(&s));
+
+                    let Ok(op) = a.GetRequestAsync() else { return Ok(()); };
+                    let req: GattWriteRequest = match wait_op!(op, WRITE_REQUEST_TIMEOUT) {
+                        Ok(r) => r,
+                        Err(_) => return Ok(()),
+                    };
+                    let is_with_response =
+                        req.Option().ok() == Some(GattWriteOption::WriteWithResponse);
+                    let offset_ok = req.Offset().ok() == Some(0);
+                    let bytes_opt = if offset_ok {
+                        req.Value().ok().and_then(|b| slice_from_buffer(&b).ok())
+                    } else {
+                        None
+                    };
+
+                    // 身份认不出、后端已停机、或这个客户端被本地撤销过：一律不收（fail-closed）。
+                    let mut accepted = false;
+                    if let (Some(key), Some(bytes)) = (dev_key, bytes_opt) {
+                        if let Some(core) = weak_core.upgrade() {
+                            accepted = core.deliver_inbound(&key, bytes);
+                        }
+                    }
+
+                    if is_with_response {
+                        if accepted {
+                            let _ = req.Respond();
+                        } else if let Ok(code) = GattProtocolError::InvalidPdu() {
+                            let _ = req.RespondWithProtocolError(code);
+                        } else {
+                            let _ = req.Respond();
+                        }
+                    }
+                    Ok(())
+                },
+            ))
+            .map_err(|e| ServerBuildFailure::Failed {
+                kind: FailKind::GattSetupFailed,
+                step: "WriteRequested register",
+                detail: format!("{e}"),
+                adapter_state: hresult_kind(&e).adapter_state(),
+            })?;
+        part.w_token = Some(w_token);
+
+        // 4. Outbound Notify characteristic (strict per-client unicast)。
+        const OUT_STEP: &str = "CreateCharacteristicAsync(outbound)";
+        let out_params = GattLocalCharacteristicParameters::new().map_err(|e| ServerBuildFailure::Failed {
+            kind: FailKind::GattSetupFailed,
+            step: OUT_STEP,
+            detail: e.to_string(),
+            adapter_state: None,
+        })?;
+        out_params
+            .SetCharacteristicProperties(GattCharacteristicProperties::Notify)
+            .map_err(|e| ServerBuildFailure::Failed {
+                kind: FailKind::GattSetupFailed,
+                step: OUT_STEP,
+                detail: e.to_string(),
+                adapter_state: None,
+            })?;
+        out_params
+            .SetReadProtectionLevel(GattProtectionLevel::Plain)
+            .map_err(|e| ServerBuildFailure::Failed {
+                kind: FailKind::GattSetupFailed,
+                step: OUT_STEP,
+                detail: e.to_string(),
+                adapter_state: None,
+            })?;
+        let budget = server_step_budget(deadline, GATT_SETUP_TIMEOUT, OUT_STEP, FailKind::GattSetupFailed, still_wanted)?;
+        let out_op = service_obj
+            .CreateCharacteristicAsync(out_guid, &out_params)
+            .map_err(|e| server_wait_err(WaitError::Failed(e), OUT_STEP, FailKind::GattSetupFailed))?;
+        let out_res = wait_op!(out_op, budget)
+            .map_err(|e| server_wait_err(e, OUT_STEP, FailKind::GattSetupFailed))?;
+        if out_res.Error().ok() != Some(BluetoothError::Success) {
+            let bt_err = out_res.Error().ok();
+            return Err(ServerBuildFailure::Failed {
+                kind: FailKind::GattSetupFailed,
+                step: OUT_STEP,
+                detail: format!("BluetoothError={bt_err:?}"),
+                adapter_state: bt_error_kind(bt_err).adapter_state(),
+            });
+        }
+        let out_char = out_res.Characteristic().map_err(|e| ServerBuildFailure::Failed {
+            kind: FailKind::GattSetupFailed,
+            step: OUT_STEP,
+            detail: e.to_string(),
+            adapter_state: hresult_kind(&e).adapter_state(),
+        })?;
+        part.out_char = Some(out_char.clone());
+
+        let weak_core = self.core_weak().map_err(|e| ServerBuildFailure::Failed {
+            kind: FailKind::GattSetupFailed,
+            step: "core weak handle",
+            detail: e.reason(),
+            adapter_state: None,
+        })?;
+        let s_token = out_char
+            .SubscribedClientsChanged(&TypedEventHandler::new(
+                move |sender: Ref<'_, GattLocalCharacteristic>,
+                      _args: Ref<'_, IInspectable>|
+                      -> windows::core::Result<()> {
+                    let Some(ch) = sender.as_ref() else { return Ok(()); };
+                    let Ok(list) = ch.SubscribedClients() else { return Ok(()); };
+                    // 只把「谁在场 + 它的句柄 + MTU」报给核心；连上 / 离开的判定与事件都在那边。
+                    let mut present: Vec<SubscribedClientInfo<WinNotifyTarget>> = Vec::new();
+                    for client in &list {
+                        let Some(session) = client.Session().ok() else { continue; };
+                        let Some(key) = session_device_key(&session) else { continue; };
+                        let mtu = client_mtu_payload(&client, &session);
+                        present.push(SubscribedClientInfo {
+                            key,
+                            target: WinNotifyTarget {
+                                char: ch.clone(),
+                                client,
+                            },
+                            mtu_payload: mtu,
+                        });
+                    }
+                    if let Some(core) = weak_core.upgrade() {
+                        core.on_subscriptions_changed(present);
+                    }
+                    Ok(())
+                },
+            ))
+            .map_err(|e| ServerBuildFailure::Failed {
+                kind: FailKind::GattSetupFailed,
+                step: "SubscribedClientsChanged register",
+                detail: format!("{e}"),
+                adapter_state: hresult_kind(&e).adapter_state(),
+            })?;
+        part.s_token = Some(s_token);
+
+        // 5. 建树完成，在线程池工作线程上启动广播。
+        const START_STEP: &str = "StartAdvertisingWithParameters";
+        let _budget = server_step_budget(deadline, GATT_SETUP_TIMEOUT, START_STEP, FailKind::StartAdvertisingFailed, still_wanted)?;
+        let adv_params = make_server_adv_params().map_err(|detail| ServerBuildFailure::Failed {
+            kind: FailKind::StartAdvertisingFailed,
+            step: START_STEP,
+            detail,
+            adapter_state: None,
+        })?;
+        part.provider
+            .as_ref()
+            .expect("provider set")
+            .StartAdvertisingWithParameters(&adv_params)
+            .map_err(|e| ServerBuildFailure::Failed {
+                kind: FailKind::StartAdvertisingFailed,
+                step: START_STEP,
+                detail: e.to_string(),
+                adapter_state: hresult_kind(&e).adapter_state(),
+            })?;
+
+        Ok(part.hand_off())
+    }
+
+    fn start_server_advertising(&self, handles: &WinServerHandles) -> Result<(), String> {
+        let provider = &handles.provider;
+        let params = make_server_adv_params()?;
+        let status = provider.AdvertisementStatus().ok();
+        let started = matches!(
+            status,
+            Some(GattServiceProviderAdvertisementStatus::Started)
+                | Some(GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData)
+        );
+        if started {
+            provider.UpdateAdvertisingParameters(&params)
+        } else {
+            provider.StartAdvertisingWithParameters(&params)
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    fn stop_server_advertising(&self, handles: &WinServerHandles) {
+        // Stop BLE advertisement only; keep GattServiceProvider & subscribed clients alive for active links.
+        let _ = handles.provider.StopAdvertising();
+    }
+
+    fn release_server(&self, handles: WinServerHandles) {
+        release_win_server(handles);
+    }
 }
 
 /// 只放 WinRT 句柄与两边的同步簿记。适配器状态、地址簿、链路表、每对端的发送门闩都在
@@ -892,18 +1408,12 @@ struct WinState {
     shut_down: bool,
     radio: Option<Radio>,
     radio_state_token: Option<i64>,
-    // Peripheral GATT server (kept alive across stop_advertising until shutdown).
-    service_guid: Option<GUID>,
-    provider: Option<GattServiceProvider>,
-    meta_char: Option<GattLocalCharacteristic>,
-    inbound_char: Option<GattLocalCharacteristic>,
-    notify_local: Option<GattLocalCharacteristic>,
-    write_token: Option<i64>,
-    sub_token: Option<i64>,
-    // Central scanner. 扫描代次与地址簿在核心里；这里只有 watcher 和它的回调。
+    // Peripheral GATT server 句柄由核心 adv 状态统一持有（跨 stop_advertising 复用，#593）。
+    // Central scanner. 扫描代次与地址簿在核心里；这里只有 watcher 和它的回调，以及这份 watcher 属于哪一代。
     watcher: Option<BluetoothLEAdvertisementWatcher>,
     watcher_received_token: Option<i64>,
     watcher_stopped_token: Option<i64>,
+    watcher_gen: Option<u64>,
     scanning_uuid: Option<GUID>,
 }
 
@@ -971,21 +1481,17 @@ impl WindowsBleBackend {
             shut_down: false,
             radio: None,
             radio_state_token: None,
-            service_guid: None,
-            provider: None,
-            meta_char: None,
-            inbound_char: None,
-            notify_local: None,
-            write_token: None,
-            sub_token: None,
             watcher: None,
             watcher_received_token: None,
             watcher_stopped_token: None,
+            watcher_gen: None,
             scanning_uuid: None,
         }));
 
         let transport = Arc::new(WinRtTransport {
             core: OnceLock::new(),
+            outbound_uuid: outbound_uuid.to_owned(),
+            inbound_uuid: inbound_uuid.to_owned(),
         });
         let core = Arc::new(BackendCore::new(
             if is_peripheral {
@@ -1141,39 +1647,21 @@ impl WindowsBleBackend {
         })
     }
 
-    fn cleanup_peripheral_setup_partial(
-        provider: Option<&GattServiceProvider>,
-        w_token: Option<i64>,
-        s_token: Option<i64>,
-        in_char: Option<&GattLocalCharacteristic>,
-        out_char: Option<&GattLocalCharacteristic>,
-    ) {
-        if let (Some(ch), Some(t)) = (in_char, w_token) {
-            let _ = ch.RemoveWriteRequested(t);
-        }
-        if let (Some(ch), Some(t)) = (out_char, s_token) {
-            let _ = ch.RemoveSubscribedClientsChanged(t);
-        }
-        if let Some(p) = provider {
-            let _ = p.StopAdvertising();
-        }
-    }
-
     /// watcher 被系统异常停掉之后的自动重启：用核心批准的预算与代次，不动上层的预算。
     fn restart_scanning(&self, target_guid: GUID) -> bool {
         let Some(scan_gen) = self.core.restart_scan(target_guid.to_u128()) else {
             return false;
         };
-        // 没起来就保留「是被系统停的」这个记号，后台恢复还能再试一次。
+        // 没起来就保留「是被系统停的」这个记号，后台恢复还能再试一次；代次对不上时核心忽略这次回写（#616）。
         let launched = self.launch_watcher(target_guid, scan_gen);
         if !launched {
-            self.core.scan_launch_failed(true);
+            self.core.scan_launch_failed(scan_gen, true);
         }
         launched
     }
 
     /// 起一个绑定到 `scan_gen` 这一代的 watcher。两个调用方（明确开始、自动重启）只差在
-    /// 代次从哪来；失败时各自决定这一代怎么作废。
+    /// 代次从哪来；失败时各自决定这一代怎么作废。安装前后都核对核心代次，过期任务绝不碰新一代 watcher（#616）。
     fn launch_watcher(&self, target_guid: GUID, scan_gen: u64) -> bool {
         if self.adapter_state() != BleAdapterState::PoweredOn {
             let _ = self.events.send(BlePlatformEvent::Log(
@@ -1184,10 +1672,11 @@ impl WindowsBleBackend {
         let Some(uuids) = self.char_uuids_for_service(target_guid) else {
             return false;
         };
-        // 上一代 watcher 的句柄如果还在，先注销掉；核心里那一代已经作废。
+        // 上一代 watcher 的句柄如果还在，先注销掉；但前提仍是 `scan_gen` 还在核心活着，
+        // 否则后台迟到的重启会把上层刚装好的新 watcher 摘掉。
         let retired = {
             let mut guard = lock_win_state(&self.state);
-            if guard.shut_down {
+            if guard.shut_down || !self.core.scan_is_live(scan_gen) {
                 return false;
             }
             (
@@ -1291,16 +1780,26 @@ impl WindowsBleBackend {
 
         match setup {
             Ok((watcher, r_token, s_token)) => {
-                let mut guard = lock_win_state(&self.state);
-                if guard.shut_down {
-                    drop(guard);
-                    retire_watcher(Some(watcher), Some(r_token), Some(s_token));
-                    return false;
-                }
-                guard.watcher = Some(watcher);
-                guard.watcher_received_token = Some(r_token);
-                guard.watcher_stopped_token = Some(s_token);
-                guard.scanning_uuid = Some(target_guid);
+                let old = {
+                    let mut guard = lock_win_state(&self.state);
+                    if guard.shut_down || !self.core.scan_is_live(scan_gen) {
+                        drop(guard);
+                        retire_watcher(Some(watcher), Some(r_token), Some(s_token));
+                        return false;
+                    }
+                    let old = (
+                        guard.watcher.take(),
+                        guard.watcher_received_token.take(),
+                        guard.watcher_stopped_token.take(),
+                    );
+                    guard.watcher = Some(watcher);
+                    guard.watcher_received_token = Some(r_token);
+                    guard.watcher_stopped_token = Some(s_token);
+                    guard.watcher_gen = Some(scan_gen);
+                    guard.scanning_uuid = Some(target_guid);
+                    old
+                };
+                retire_watcher(old.0, old.1, old.2);
                 true
             }
             Err(e) => {
@@ -1312,7 +1811,7 @@ impl WindowsBleBackend {
         }
     }
 
-    /// watcher 被系统异常停掉（核心已经把这一代作废）：清掉 watcher 缓存，然后——
+    /// watcher 被系统异常停掉（核心已经把这一代作废）：清掉属于这一代的 watcher 缓存，然后——
     /// - 错误本身说明适配器不可用（射频被关 / 被策略禁用 / 不支持）：直接按它上报适配器状态；
     /// - 其余情况（没带错误、资源被占、未知错误）：先重探射频、按真实状态上报（射频关了上层
     ///   就此停掉假扫描），射频仍然开着就按退避自动重启 watcher。
@@ -1323,11 +1822,19 @@ impl WindowsBleBackend {
             if guard.shut_down {
                 return;
             }
-            // watcher 已经自己停了：丢掉句柄与回调登记，不再 Stop，也不在它自己的回调里注销它。
-            guard.scanning_uuid = None;
-            guard.watcher = None;
-            guard.watcher_received_token = None;
-            guard.watcher_stopped_token = None;
+            // 只有缓存里那份 watcher 确实属于 `scan_gen` 才清缓存；若上层已装好更新一代，绝不清新 watcher（#616）。
+            // watcher 已经自己停了：丢掉句柄与回调引用，不再 Stop，也不在它自己的回调里注销它。
+            if guard.watcher_gen == Some(scan_gen) {
+                guard.scanning_uuid = None;
+                guard.watcher = None;
+                guard.watcher_received_token = None;
+                guard.watcher_stopped_token = None;
+                guard.watcher_gen = None;
+            }
+        }
+        if !self.core.scan_was_aborted() {
+            // 上层在 `scan_stopped` 作废这一代之后已经另外开扫或主动停扫：按上层意图来，不再重启。
+            return;
         }
         if let Some(state) = kind.adapter_state() {
             self.core.adapter_state_changed(state);
@@ -1347,6 +1854,9 @@ impl WindowsBleBackend {
         let events = self.events.clone();
         let submitted = self.core.offload(Box::new(move || {
             let Some(backend) = weak_self.upgrade() else { return };
+            if !core.scan_was_aborted() {
+                return;
+            }
             // 先弄清射频的真实状态：关了就上报，不会再重启。
             let state = backend.read_radio_state();
             core.adapter_state_changed(state);
@@ -1359,6 +1869,8 @@ impl WindowsBleBackend {
             }
             loop {
                 let Some(delay) = core.scan_restart_delay() else {
+                    // #603：预算用尽且射频仍开着时上报 ScanningStopped（核心保证只报一次，且上层已干预则不发）。
+                    core.notify_scan_abandoned(BleScanStopReason::RestartBudgetExhausted);
                     let _ = events.send(BlePlatformEvent::Log(format!(
                         "Windows scan (generation {scan_gen}) stopped by the system and could not be restarted; giving up"
                     )));
@@ -1372,12 +1884,16 @@ impl WindowsBleBackend {
                     )));
                     return;
                 }
-                if !backend.core.scan_was_aborted() {
+                if !backend.core.scan_was_aborted()
+                    || backend.core.adapter_state() != BleAdapterState::PoweredOn
+                {
                     return;
                 }
             }
         }));
         if !submitted {
+            // #603：重启任务根本排不进线程池，扫描不会自动恢复，同样按异常停止上报。
+            self.core.notify_scan_abandoned(BleScanStopReason::AbnormalStop);
             let _ = self.events.send(BlePlatformEvent::Log(format!(
                 "Windows scan (generation {scan_gen}) stopped by the system; restart could not be scheduled"
             )));
@@ -1402,348 +1918,15 @@ impl BlePlatformBackend for WindowsBleBackend {
         let Ok(svc_guid) = parse_guid(service_uuid) else {
             return false;
         };
-        let Ok(meta_guid) = parse_guid(CHAR_ROOM_META_UUID) else {
-            return false;
-        };
-        let Ok(in_guid) = parse_guid(&self.inbound_uuid) else {
-            return false;
-        };
-        let Ok(out_guid) = parse_guid(&self.outbound_uuid) else {
-            return false;
-        };
-
-        let make_adv_params = || -> Result<GattServiceProviderAdvertisingParameters, String> {
-            let p = GattServiceProviderAdvertisingParameters::new().map_err(|e| e.to_string())?;
-            p.SetIsConnectable(true).map_err(|e| e.to_string())?;
-            p.SetIsDiscoverable(true).map_err(|e| e.to_string())?;
-            Ok(p)
-        };
-
-        // Reuse existing GATT service for the same service UUID so restarting advertisement never
-        // destroys active links, characteristics, or subscribed clients.
-        if self.core.adapter_state() != BleAdapterState::PoweredOn {
-            return false;
-        }
-        let existing = {
-            let guard = lock_win_state(&self.state);
-            if guard.shut_down {
-                return false;
-            }
-            if guard.service_guid == Some(svc_guid) {
-                match (&guard.provider, &guard.notify_local, &guard.inbound_char) {
-                    (Some(p), Some(_), Some(_)) => Some(p.clone()),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(provider) = existing {
-            let res = make_adv_params().and_then(|params| {
-                let status = provider.AdvertisementStatus().ok();
-                let started = matches!(
-                    status,
-                    Some(GattServiceProviderAdvertisementStatus::Started)
-                        | Some(GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData)
-                );
-                if started {
-                    provider.UpdateAdvertisingParameters(&params)
-                } else {
-                    provider.StartAdvertisingWithParameters(&params)
-                }
-                .map_err(|e| e.to_string())
-            });
-            return match res {
-                Ok(()) => true,
-                Err(e) => {
-                    let _ = self.events.send(BlePlatformEvent::Log(format!(
-                        "Windows StartAdvertising (reuse provider) failed: {e}"
-                    )));
-                    false
-                }
-            };
-        }
-
-        let mut in_char_partial: Option<GattLocalCharacteristic> = None;
-        let mut out_char_partial: Option<GattLocalCharacteristic> = None;
-        let mut w_token_partial: Option<i64> = None;
-        let mut s_token_partial: Option<i64> = None;
-        let mut provider_partial: Option<GattServiceProvider> = None;
-        // `CreateAsync` 报的是适配器级别的错误（射频不可用 / 被策略禁用 / 不支持）时记下类别，
-        // 失败后据此上报适配器状态，上层才分得清是哪一类问题。
-        let mut create_error: Option<BtErrorKind> = None;
-
-        let setup: Result<
-            (
-                GattServiceProvider,
-                GattLocalCharacteristic,
-                GattLocalCharacteristic,
-                GattLocalCharacteristic,
-                i64,
-                i64,
-            ),
-            String,
-        > = (|| {
-            let meta_buf = buffer_from_slice(meta_bytes)?;
-            let create_op = GattServiceProvider::CreateAsync(svc_guid)
-                .map_err(|e| format!("GattServiceProvider::CreateAsync start failed: {e}"))?;
-            let create_res = wait_op!(create_op, GATT_SETUP_TIMEOUT).map_err(|e| {
-                if let WaitError::Failed(err) = &e {
-                    create_error = Some(hresult_kind(err));
-                }
-                format!("GattServiceProvider::CreateAsync failed: {e}")
-            })?;
-            if create_res.Error().ok() != Some(BluetoothError::Success) {
-                create_error = Some(bt_error_kind(create_res.Error().ok()));
-                return Err(format!(
-                    "CreateAsync BluetoothError={:?}",
-                    create_res.Error().ok()
-                ));
-            }
-            let provider = create_res
-                .ServiceProvider()
-                .map_err(|e| format!("CreateAsync ServiceProvider failed: {e}"))?;
-            provider_partial = Some(provider.clone());
-            let service = provider.Service().map_err(|e| e.to_string())?;
-
-            // RoomMeta Read characteristic (static value served directly by WinRT GATT server).
-            let meta_params = GattLocalCharacteristicParameters::new().map_err(|e| e.to_string())?;
-            meta_params
-                .SetCharacteristicProperties(GattCharacteristicProperties::Read)
-                .map_err(|e| e.to_string())?;
-            meta_params
-                .SetReadProtectionLevel(GattProtectionLevel::Plain)
-                .map_err(|e| e.to_string())?;
-            meta_params
-                .SetStaticValue(&meta_buf)
-                .map_err(|e| e.to_string())?;
-            let m_op = service
-                .CreateCharacteristicAsync(meta_guid, &meta_params)
-                .map_err(|e| format!("CreateCharacteristicAsync(RoomMeta) start failed: {e}"))?;
-            let meta_res = wait_op!(m_op, GATT_SETUP_TIMEOUT)
-                .map_err(|e| format!("CreateCharacteristicAsync(RoomMeta) failed: {e}"))?;
-            if meta_res.Error().ok() != Some(BluetoothError::Success) {
-                return Err(format!(
-                    "CreateCharacteristicAsync(RoomMeta) error={:?}",
-                    meta_res.Error().ok()
-                ));
-            }
-            let meta_char = meta_res.Characteristic().map_err(|e| e.to_string())?;
-
-            // Inbound Write characteristic.
-            let in_params = GattLocalCharacteristicParameters::new().map_err(|e| e.to_string())?;
-            in_params
-                .SetCharacteristicProperties(
-                    GattCharacteristicProperties::Write
-                        | GattCharacteristicProperties::WriteWithoutResponse,
-                )
-                .map_err(|e| e.to_string())?;
-            in_params
-                .SetWriteProtectionLevel(GattProtectionLevel::Plain)
-                .map_err(|e| e.to_string())?;
-            let in_op = service
-                .CreateCharacteristicAsync(in_guid, &in_params)
-                .map_err(|e| format!("CreateCharacteristicAsync(inbound) start failed: {e}"))?;
-            let in_res = wait_op!(in_op, GATT_SETUP_TIMEOUT)
-                .map_err(|e| format!("CreateCharacteristicAsync(inbound) failed: {e}"))?;
-            if in_res.Error().ok() != Some(BluetoothError::Success) {
-                return Err(format!(
-                    "CreateCharacteristicAsync(inbound) error={:?}",
-                    in_res.Error().ok()
-                ));
-            }
-            let in_char = in_res.Characteristic().map_err(|e| e.to_string())?;
-            in_char_partial = Some(in_char.clone());
-
-            let weak_core = Arc::downgrade(&self.core);
-            let w_token = in_char
-                .WriteRequested(&TypedEventHandler::new(
-                    move |_sender: Ref<'_, GattLocalCharacteristic>,
-                          args: Ref<'_, GattWriteRequestedEventArgs>|
-                          -> windows::core::Result<()> {
-                        let Some(a) = args.as_ref() else { return Ok(()); };
-                        // Hold a WinRT deferral so GetRequestAsync + Respond complete before server timeout.
-                        let _deferral = DeferralGuard(a.GetDeferral().ok());
-                        let dev_key = a.Session().ok().and_then(|s| session_device_key(&s));
-
-                        let Ok(op) = a.GetRequestAsync() else { return Ok(()); };
-                        let req: GattWriteRequest = match wait_op!(op, WRITE_REQUEST_TIMEOUT) {
-                            Ok(r) => r,
-                            Err(_) => return Ok(()),
-                        };
-                        let is_with_response =
-                            req.Option().ok() == Some(GattWriteOption::WriteWithResponse);
-                        let offset_ok = req.Offset().ok() == Some(0);
-                        let bytes_opt = if offset_ok {
-                            req.Value().ok().and_then(|b| slice_from_buffer(&b).ok())
-                        } else {
-                            None
-                        };
-
-                        // 身份认不出、后端已停机、或这个客户端被本地撤销过：一律不收（fail-closed）。
-                        let mut accepted = false;
-                        if let (Some(key), Some(bytes)) = (dev_key, bytes_opt) {
-                            if let Some(core) = weak_core.upgrade() {
-                                accepted = core.deliver_inbound(&key, bytes);
-                            }
-                        }
-
-                        if is_with_response {
-                            if accepted {
-                                let _ = req.Respond();
-                            } else if let Ok(code) = GattProtocolError::InvalidPdu() {
-                                let _ = req.RespondWithProtocolError(code);
-                            } else {
-                                let _ = req.Respond();
-                            }
-                        }
-                        Ok(())
-                    },
-                ))
-                .map_err(|e| format!("WriteRequested register failed: {e}"))?;
-            w_token_partial = Some(w_token);
-
-            // Outbound Notify characteristic (strict per-client unicast).
-            let out_params = GattLocalCharacteristicParameters::new().map_err(|e| e.to_string())?;
-            out_params
-                .SetCharacteristicProperties(GattCharacteristicProperties::Notify)
-                .map_err(|e| e.to_string())?;
-            out_params
-                .SetReadProtectionLevel(GattProtectionLevel::Plain)
-                .map_err(|e| e.to_string())?;
-            let out_op = service
-                .CreateCharacteristicAsync(out_guid, &out_params)
-                .map_err(|e| format!("CreateCharacteristicAsync(outbound) start failed: {e}"))?;
-            let out_res = wait_op!(out_op, GATT_SETUP_TIMEOUT)
-                .map_err(|e| format!("CreateCharacteristicAsync(outbound) failed: {e}"))?;
-            if out_res.Error().ok() != Some(BluetoothError::Success) {
-                return Err(format!(
-                    "CreateCharacteristicAsync(outbound) error={:?}",
-                    out_res.Error().ok()
-                ));
-            }
-            let out_char = out_res.Characteristic().map_err(|e| e.to_string())?;
-            out_char_partial = Some(out_char.clone());
-
-            let weak_core = Arc::downgrade(&self.core);
-            let s_token = out_char
-                .SubscribedClientsChanged(&TypedEventHandler::new(
-                    move |sender: Ref<'_, GattLocalCharacteristic>,
-                          _args: Ref<'_, IInspectable>|
-                          -> windows::core::Result<()> {
-                        let Some(ch) = sender.as_ref() else { return Ok(()); };
-                        let Ok(list) = ch.SubscribedClients() else { return Ok(()); };
-                        // 只把「谁在场 + 它的句柄 + MTU」报给核心；连上 / 离开的判定与事件都在那边。
-                        let mut present: Vec<SubscribedClientInfo<WinNotifyTarget>> = Vec::new();
-                        for client in &list {
-                            let Some(session) = client.Session().ok() else { continue; };
-                            let Some(key) = session_device_key(&session) else { continue; };
-                            let mtu = client_mtu_payload(&client, &session);
-                            present.push(SubscribedClientInfo {
-                                key,
-                                target: WinNotifyTarget {
-                                    char: ch.clone(),
-                                    client,
-                                },
-                                mtu_payload: mtu,
-                            });
-                        }
-                        if let Some(core) = weak_core.upgrade() {
-                            core.on_subscriptions_changed(present);
-                        }
-                        Ok(())
-                    },
-                ))
-                .map_err(|e| format!("SubscribedClientsChanged register failed: {e}"))?;
-            s_token_partial = Some(s_token);
-
-            let adv_params = make_adv_params()?;
-            provider
-                .StartAdvertisingWithParameters(&adv_params)
-                .map_err(|e| format!("StartAdvertisingWithParameters failed: {e}"))?;
-
-            Ok((provider, meta_char, in_char, out_char, w_token, s_token))
-        })();
-
-        match setup {
-            Ok((provider, meta_char, in_char, out_char, w_token, s_token)) => {
-                let old_cleanup = {
-                    let mut guard = lock_win_state(&self.state);
-                    if guard.shut_down {
-                        None
-                    } else {
-                        let old = (
-                            guard.provider.take(),
-                            guard.inbound_char.take(),
-                            guard.notify_local.take(),
-                            guard.write_token.take(),
-                            guard.sub_token.take(),
-                        );
-                        guard.service_guid = Some(svc_guid);
-                        guard.provider = Some(provider.clone());
-                        guard.meta_char = Some(meta_char);
-                        guard.inbound_char = Some(in_char.clone());
-                        guard.notify_local = Some(out_char.clone());
-                        guard.write_token = Some(w_token);
-                        guard.sub_token = Some(s_token);
-                        Some(old)
-                    }
-                };
-                if let Some((old_p, old_in, old_out, old_wt, old_st)) = old_cleanup {
-                    if let (Some(ch), Some(t)) = (old_in, old_wt) {
-                        let _ = ch.RemoveWriteRequested(t);
-                    }
-                    if let (Some(ch), Some(t)) = (old_out, old_st) {
-                        let _ = ch.RemoveSubscribedClientsChanged(t);
-                    }
-                    if let Some(p) = old_p {
-                        let _ = p.StopAdvertising();
-                    }
-                    true
-                } else {
-                    Self::cleanup_peripheral_setup_partial(
-                        Some(&provider),
-                        Some(w_token),
-                        Some(s_token),
-                        Some(&in_char),
-                        Some(&out_char),
-                    );
-                    false
-                }
-            }
-            Err(e) => {
-                Self::cleanup_peripheral_setup_partial(
-                    provider_partial.as_ref(),
-                    w_token_partial,
-                    s_token_partial,
-                    in_char_partial.as_ref(),
-                    out_char_partial.as_ref(),
-                );
-                // 射频不可用 / 被策略禁用 / 不支持：这就是适配器现在的状态，像射频事件一样上报。
-                if let Some(kind) = create_error {
-                    if let Some(state) = kind.adapter_state() {
-                        self.core.adapter_state_changed(state);
-                        self.recover_radio_if_unlistened();
-                    }
-                }
-                let _ = self
-                    .events
-                    .send(BlePlatformEvent::Log(format!("Windows StartAdvertising failed: {e}")));
-                false
-            }
-        }
+        // #593：首次建树 GATT 服务移到核心有界线程池上异步跑；这里只登记受理就返回，
+        // 绝不在持有 Swift FFI box.lock 的调用线程上等 CreateAsync / CreateCharacteristicAsync。
+        // 建树失败由核心事后发 BlePlatformEvent::AdvertisingFailed；同服务复用走 start_server_advertising。
+        self.core.start_advertising(svc_guid.to_u128(), meta_bytes)
     }
 
     fn stop_advertising(&self) {
-        let provider = {
-            let guard = lock_win_state(&self.state);
-            guard.provider.clone()
-        };
-        // Stop BLE advertisement only; keep GattServiceProvider & subscribed clients alive
-        // for active links (essential for Direction B after host connects).
-        if let Some(p) = provider {
-            let _ = p.StopAdvertising();
-        }
+        // Stop BLE advertisement only; core keeps provider/subscribers and cancels in-flight build by gen.
+        self.core.stop_advertising();
     }
 
     fn start_scanning(&self, service_uuid: &str) -> bool {
@@ -1765,7 +1948,7 @@ impl BlePlatformBackend for WindowsBleBackend {
         };
         let launched = self.launch_watcher(target_guid, scan_gen);
         if !launched {
-            self.core.scan_launch_failed(false);
+            self.core.scan_launch_failed(scan_gen, false);
         }
         launched
     }
@@ -1777,6 +1960,7 @@ impl BlePlatformBackend for WindowsBleBackend {
         let retired = {
             let mut guard = lock_win_state(&self.state);
             guard.scanning_uuid = None;
+            guard.watcher_gen = None;
             (
                 guard.watcher.take(),
                 guard.watcher_received_token.take(),
@@ -1817,41 +2001,22 @@ impl BlePlatformBackend for WindowsBleBackend {
     }
 
     fn shutdown(&self) {
-        // 先让核心关门：此后所有迟到回调（在途写完成、建链完成、订阅变化、射频事件）一律作废，
-        // 已打开链路的句柄同步交还（不再清 CCCD）。
+        // 先让核心关门：此后所有迟到回调（在途写完成、建树完成、建链完成、订阅变化、射频事件）一律作废，
+        // 已打开链路句柄与缓存的 GATT provider 由核心交还传输层释放（release_server / release_link）。
         self.core.shutdown();
         self.stop_scanning();
 
-        let (radio, radio_token, provider, in_char, out_char, w_token, s_token) = {
+        let (radio, radio_token) = {
             let mut guard = lock_win_state(&self.state);
             if guard.shut_down {
                 return;
             }
             guard.shut_down = true;
-            guard.service_guid = None;
-            guard.meta_char = None;
-            (
-                guard.radio.take(),
-                guard.radio_state_token.take(),
-                guard.provider.take(),
-                guard.inbound_char.take(),
-                guard.notify_local.take(),
-                guard.write_token.take(),
-                guard.sub_token.take(),
-            )
+            (guard.radio.take(), guard.radio_state_token.take())
         };
 
         if let (Some(r), Some(t)) = (radio, radio_token) {
             let _ = r.RemoveStateChanged(t);
-        }
-        if let (Some(ch), Some(t)) = (in_char, w_token) {
-            let _ = ch.RemoveWriteRequested(t);
-        }
-        if let (Some(ch), Some(t)) = (out_char, s_token) {
-            let _ = ch.RemoveSubscribedClientsChanged(t);
-        }
-        if let Some(p) = provider {
-            let _ = p.StopAdvertising();
         }
     }
 }

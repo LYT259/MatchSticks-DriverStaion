@@ -507,6 +507,48 @@ func matchRoomBluetoothDiscoveryUUIDAndMetaTests() {
     }
 }
 
+/// 异步建链驱动替身：`openLink` 只返回受理结果，连接/断链回调由测试显式驱动（模拟 macOS / Windows #551 异步建链）。
+private final class AsyncOpenMockDriver: MatchRoomBluetoothDriver {
+    let topology: MatchRoomBluetoothTopology
+    var adapterState: MatchRoomBluetoothAdapterState = .poweredOn
+    var canActivelyDisconnectPeer: Bool
+    var openLinkResult = true
+    var openedPeers: [MatchRoomBluetoothPeerID] = []
+    var openAttempts: [MatchRoomBluetoothPeerID] = []
+    var closedPeers: [MatchRoomBluetoothPeerID] = []
+    var writtenFragments: [(Data, MatchRoomBluetoothPeerID)] = []
+    var advertisingActive = false
+    var scanningActive = false
+
+    init(topology: MatchRoomBluetoothTopology, canActivelyDisconnectPeer: Bool = true) {
+        self.topology = topology
+        self.canActivelyDisconnectPeer = canActivelyDisconnectPeer
+    }
+
+    func startAdvertising(serviceUUID: MatchRoomBluetoothUUID, meta: MatchRoomBluetoothMeta) -> Bool {
+        advertisingActive = true
+        return adapterState == .poweredOn
+    }
+    func stopAdvertising() { advertisingActive = false }
+    func startScanning(serviceUUID: MatchRoomBluetoothUUID) -> Bool {
+        scanningActive = true
+        return adapterState == .poweredOn
+    }
+    func stopScanning() { scanningActive = false }
+    func openLink(to peer: MatchRoomBluetoothPeerID) -> Bool {
+        openAttempts.append(peer)
+        guard openLinkResult else { return false }
+        openedPeers.append(peer)
+        return true
+    }
+    func closeLink(_ peer: MatchRoomBluetoothPeerID) { closedPeers.append(peer) }
+    func writeFragment(_ fragment: Data, to peer: MatchRoomBluetoothPeerID) -> MatchRoomBluetoothWriteResult {
+        writtenFragments.append((fragment, peer))
+        return .accepted
+    }
+    func negotiatedMTU(for peer: MatchRoomBluetoothPeerID) -> MatchRoomBluetoothMTU { .typicalDLE }
+}
+
 // MARK: 4. 仿真测试夹具（支持方向 A 与方向 B）
 
 private final class BluetoothSimRig {
@@ -646,6 +688,433 @@ private final class BluetoothSimRig {
     }
 }
 
+private final class Bt602Clock: MatchRoomClock, @unchecked Sendable {
+    var t: TimeInterval = 100
+    func now() -> TimeInterval { t }
+}
+
+private struct Bt602LinkKey: Hashable { let a: Int; let b: Int
+    init(_ x: Int, _ y: Int) { a = min(x, y); b = max(x, y) }
+}
+
+/// 忠实模拟 Windows / macOS 平台契约的平台驱动：
+/// - 每个扫描会话对每个对端只上报一次发现（Windows reported / macOS metaDelivered 行为）；
+/// - openLink 异步完成（延迟若干 tick 才回调 connect，不阻塞调用线程）；
+/// - writeFragment 按 GATT 链路搬运真实 BT-SAR 字节到对端 driverDidReceiveFragment。
+private final class Bt602Platform {
+    let topology: MatchRoomBluetoothTopology
+    let clock = Bt602Clock()
+    var ads: [Int: (uuid: MatchRoomBluetoothUUID, meta: Data)] = [:]
+    var scans: [Int: (uuid: MatchRoomBluetoothUUID, session: Int)] = [:]
+    var scanSessionCounter = 0
+    var reportedInSession: [Int: Set<Int>] = [:]
+    var links: Set<Bt602LinkKey> = []
+    var pendingOpens: [(from: Int, to: Int, dueTick: Int)] = []
+    var fragQueues: [Int: [(from: Int, data: Data)]] = [:]
+    var tickCount = 0
+    var connectDelayTicks = 2
+    var failOpenFor: Set<Int> = []
+    var failOpenRemaining: [Int: Int] = [:]
+    var asyncFailOnceTargets: Set<Int> = []
+    var hostWrites: [(toNode: Int, data: Data)] = []
+
+    var hostEngine: MatchRoomBluetoothHostEngine?
+    var clientEngines: [Int: MatchRoomBluetoothClientEngine] = [:]
+    var nodeDrivers: [Int: Bt602NodeDriver] = [:]
+
+    init(topology: MatchRoomBluetoothTopology) { self.topology = topology }
+
+    // 节点 0 = 房主，1...5 = 成员。host 看到的 client i 句柄 = 100+i；client 看到的 host 句柄 = 1。
+    func peerHandle(on node: Int, forOther other: Int) -> UInt64 {
+        other == 0 ? 1 : UInt64(100 + other)
+    }
+    func nodeForPeerHandle(on node: Int, handle: UInt64) -> Int? {
+        if node == 0 {
+            guard handle >= 101, handle <= 100 + 5 else { return nil }
+            return Int(handle) - 100
+        } else {
+            return handle == 1 ? 0 : nil
+        }
+    }
+
+    func setAd(node: Int, uuid: MatchRoomBluetoothUUID, meta: MatchRoomBluetoothMeta) -> Bool {
+        guard let data = try? meta.encode() else { return false }
+        ads[node] = (uuid, data)
+        return true
+    }
+
+    func requestOpen(from: Int, to: Int) -> Bool {
+        if failOpenFor.contains(to) { return false }
+        if let n = failOpenRemaining[to], n > 0 {
+            failOpenRemaining[to] = n - 1
+            return false
+        }
+        if links.contains(Bt602LinkKey(from, to)) { return true }
+        pendingOpens.append((from, to, tickCount + connectDelayTicks))
+        return true
+    }
+
+    func closeLink(from: Int, other: Int) {
+        links.remove(Bt602LinkKey(from, other))
+        pendingOpens.removeAll { ($0.from == from && $0.to == other) || ($0.from == other && $0.to == from) }
+        // 通知对端断链（与真实平台一致）
+        if other == 0 {
+            hostEngine?.driverDidDisconnectPeer(MatchRoomBluetoothPeerID(rawValue: peerHandle(on: 0, forOther: from)), at: clock.now())
+        } else {
+            clientEngines[other]?.driverDidDisconnectLink(peer: MatchRoomBluetoothPeerID(rawValue: peerHandle(on: other, forOther: 0)), reason: .peerDisconnected, at: clock.now())
+        }
+    }
+
+    func write(from: Int, targetPeer: UInt64, bytes: Data) -> MatchRoomBluetoothWriteResult {
+        guard let to = nodeForPeerHandle(on: from, handle: targetPeer), links.contains(Bt602LinkKey(from, to)) else { return .unavailable }
+        if from == 0 { hostWrites.append((toNode: to, data: bytes)) }
+        fragQueues[to, default: []].append((from, bytes))
+        return .accepted
+    }
+
+    func pump() {
+        tickCount += 1
+        clock.t += 0.02
+
+        // 1. 广播 ↔ 扫描匹配：每扫描会话每个对端最多上报一次发现
+        for scanner in scans.keys.sorted() {
+            guard let scan = scans[scanner] else { continue }
+            for advertiser in ads.keys.sorted() where advertiser != scanner {
+                guard let ad = ads[advertiser], ad.uuid == scan.uuid else { continue }
+                var reported = reportedInSession[scanner] ?? []
+                guard !reported.contains(advertiser) else { continue }
+                guard case .success(let meta) = MatchRoomBluetoothMeta.decode(ad.meta) else { continue }
+                reported.insert(advertiser)
+                reportedInSession[scanner] = reported
+                let ph = peerHandle(on: scanner, forOther: advertiser)
+                if scanner == 0 {
+                    hostEngine?.driverDidDiscoverPeer(MatchRoomBluetoothPeerID(rawValue: ph), meta: meta, at: clock.now())
+                } else {
+                    clientEngines[scanner]?.driverDidDiscoverHost(MatchRoomBluetoothPeerID(rawValue: ph), meta: meta, at: clock.now())
+                }
+            }
+        }
+
+        // 2. 到期的异步建链完成
+        let due = pendingOpens.filter { $0.dueTick <= tickCount }
+        pendingOpens.removeAll { $0.dueTick <= tickCount }
+        for op in due {
+            let key = Bt602LinkKey(op.from, op.to)
+            if links.contains(key) { continue }
+            let targetClient = op.from == 0 ? op.to : op.from
+            if asyncFailOnceTargets.remove(targetClient) != nil {
+                if op.from == 0 {
+                    hostEngine?.driverDidDisconnectPeer(MatchRoomBluetoothPeerID(rawValue: UInt64(100 + targetClient)), at: clock.now())
+                } else {
+                    clientEngines[op.from]?.driverDidDisconnectLink(peer: MatchRoomBluetoothPeerID(rawValue: 1), reason: .peerDisconnected, at: clock.now())
+                }
+                continue
+            }
+            links.insert(key)
+            let hPeer = peerHandle(on: 0, forOther: op.from == 0 ? op.to : op.from)
+            let cNode = op.from == 0 ? op.to : op.from
+            hostEngine?.driverDidConnectPeer(MatchRoomBluetoothPeerID(rawValue: hPeer), at: clock.now())
+            clientEngines[cNode]?.driverDidConnectLink(MatchRoomBluetoothPeerID(rawValue: 1), at: clock.now())
+        }
+
+        // 3. 投递链路分片
+        for node in fragQueues.keys.sorted() {
+            let items = fragQueues[node] ?? []
+            fragQueues[node] = []
+            for item in items {
+                guard links.contains(Bt602LinkKey(node, item.from)) else { continue }
+                if node == 0 {
+                    hostEngine?.driverDidReceiveFragment(item.data, from: MatchRoomBluetoothPeerID(rawValue: peerHandle(on: 0, forOther: item.from)), at: clock.now())
+                } else {
+                    clientEngines[node]?.driverDidReceiveFragment(item.data, from: MatchRoomBluetoothPeerID(rawValue: 1), at: clock.now())
+                }
+            }
+        }
+
+        // 4. 推进引擎 step
+        hostEngine?.step(at: clock.now())
+        for i in 1...5 { clientEngines[i]?.step(at: clock.now()) }
+    }
+}
+
+private final class Bt602NodeDriver: MatchRoomBluetoothDriver {
+    let platform: Bt602Platform
+    let node: Int
+    let topology: MatchRoomBluetoothTopology
+    var adapterState: MatchRoomBluetoothAdapterState = .poweredOn
+    var canActivelyDisconnectPeer: Bool
+    var openedPeers: [MatchRoomBluetoothPeerID] = []
+    var closedPeers: [MatchRoomBluetoothPeerID] = []
+
+    init(platform: Bt602Platform, node: Int, topology: MatchRoomBluetoothTopology, canActivelyDisconnectPeer: Bool) {
+        self.platform = platform
+        self.node = node
+        self.topology = topology
+        self.canActivelyDisconnectPeer = canActivelyDisconnectPeer
+    }
+    func startAdvertising(serviceUUID: MatchRoomBluetoothUUID, meta: MatchRoomBluetoothMeta) -> Bool {
+        platform.setAd(node: node, uuid: serviceUUID, meta: meta)
+    }
+    func stopAdvertising() { platform.ads.removeValue(forKey: node) }
+    func startScanning(serviceUUID: MatchRoomBluetoothUUID) -> Bool {
+        platform.scanSessionCounter += 1
+        platform.scans[node] = (serviceUUID, platform.scanSessionCounter)
+        platform.reportedInSession[node] = []
+        return true
+    }
+    func stopScanning() { platform.scans.removeValue(forKey: node) }
+    func openLink(to peer: MatchRoomBluetoothPeerID) -> Bool {
+        openedPeers.append(peer)
+        guard let other = platform.nodeForPeerHandle(on: node, handle: peer.rawValue) else { return false }
+        return platform.requestOpen(from: node, to: other)
+    }
+    func closeLink(_ peer: MatchRoomBluetoothPeerID) {
+        closedPeers.append(peer)
+        if let other = platform.nodeForPeerHandle(on: node, handle: peer.rawValue) {
+            platform.closeLink(from: node, other: other)
+        }
+    }
+    func writeFragment(_ fragment: Data, to peer: MatchRoomBluetoothPeerID) -> MatchRoomBluetoothWriteResult {
+        platform.write(from: node, targetPeer: peer.rawValue, bytes: fragment)
+    }
+    func negotiatedMTU(for peer: MatchRoomBluetoothPeerID) -> MatchRoomBluetoothMTU { .typicalDLE }
+}
+
+private func bt602RunConcurrentSim(topo: MatchRoomBluetoothTopology, failOpensForFirstTargets: Bool = false) -> (Bool, String) {
+    let plat = Bt602Platform(topology: topo)
+    let hDrv = Bt602NodeDriver(platform: plat, node: 0, topology: topo, canActivelyDisconnectPeer: topo == .hostCentral)
+    let h = MatchRoomBluetoothHostEngine(driver: hDrv, random: MatchRoomRandomSource(seeded: MatchRoomSeededGenerator(seed: 602)), clock: plat.clock)
+    plat.hostEngine = h
+    plat.nodeDrivers[0] = hDrv
+    final class EvBuf { var evs: [MatchRoomBluetoothEngineEvent] = [] }
+    let ebuf = EvBuf()
+    h.onEvent = { ebuf.evs.append($0) }
+    _ = h.createRoom(name: "H602", at: plat.clock.now())
+    guard let code = h.host.roomCode else { return (false, "no room code") }
+
+    var drivers: [Bt602NodeDriver] = []
+    for i in 1...5 {
+        let d = Bt602NodeDriver(platform: plat, node: i, topology: topo, canActivelyDisconnectPeer: true)
+        let c = MatchRoomBluetoothClientEngine(driver: d, random: MatchRoomRandomSource(seeded: MatchRoomSeededGenerator(seed: UInt64(1000 + i))), clock: plat.clock)
+        plat.clientEngines[i] = c
+        plat.nodeDrivers[i] = d
+        drivers.append(d)
+    }
+    // 全员同一时刻并发入房（方向 A 先开扫 → 发现后同一时刻 join；方向 B 同一时刻广播 join）
+    let t0 = plat.clock.now()
+    if topo == .hostPeripheral {
+        for i in 1...5 { _ = plat.clientEngines[i]!.startDiscovery(code: code, at: t0) }
+        plat.pump() // 完成全部 5 个对端的真实发现回调（每会话只报一次）
+        let hits = (1...5).map { plat.clientEngines[$0]!.discoveredHits.first(where: { $0.roomCode == code })?.peerID }
+        guard hits.allSatisfy({ $0 != nil }) else { return (false, "not all 5 clients discovered host via ads") }
+        for i in 1...5 {
+            _ = plat.clientEngines[i]!.join(code: code, name: "M\(i)", targetPeer: hits[i - 1], at: plat.clock.now())
+        }
+    } else {
+        for i in 1...5 { _ = plat.clientEngines[i]!.join(code: code, name: "M\(i)", at: plat.clock.now()) }
+    }
+
+    var maxUnassociated = 0
+    var ticksToAllJoin: Int? = nil
+    for step in 1...250 {
+        plat.pump()
+        let unassoc = h.activePeerIDs.filter { h.associatedMemberID(for: $0) == nil }.count
+        maxUnassociated = max(maxUnassociated, unassoc)
+        if ticksToAllJoin == nil, (1...5).allSatisfy({ plat.clientEngines[$0]!.client.stage == .inRoom }) {
+            ticksToAllJoin = step
+            break
+        }
+    }
+    let okMembers = h.host.members.count == 6
+    let allIn = (1...5).allSatisfy { plat.clientEngines[$0]!.client.stage == .inRoom }
+    let noRevoke = !(0..<1).contains(99) && h.revokedPeerIDs.isEmpty
+    let summary = "topo=\(topo == .hostPeripheral ? "A" : "B") members=\(h.host.members.count) allIn=\(allIn) revoked=\(h.revokedPeerIDs.count) maxUnassoc=\(maxUnassociated) ticks=\(String(describing: ticksToAllJoin))"
+    bt602UnicastAudit(plat, h, topo == .hostPeripheral ? "A" : "B")
+    return (okMembers && allIn && noRevoke && maxUnassociated <= h.limits.maxHandshaking, summary)
+}
+
+
+private func bt602UnicastAudit(_ plat: Bt602Platform, _ h: MatchRoomBluetoothHostEngine, _ label: String) {
+    for i in 1...5 {
+        var reasm = MatchRoomBluetoothReassembler()
+        var ts = plat.clock.now()
+        var joinedSeen = 0
+        for w in plat.hostWrites where w.toNode == i {
+            ts += 0.001
+            if case .success(.frame(let frame)) = reasm.receive(w.data, at: ts),
+               case .success(.event(let ev)) = MatchRoomFrame.decode(frame),
+               case .joined(_, let mid, _, _, _) = ev {
+                joinedSeen += 1
+                check(h.associatedMemberID(for: MatchRoomBluetoothPeerID(rawValue: UInt64(100 + i))) == mid,
+                      "#602 \(label) reassembled .joined on link \(i) belongs to that peer's own memberID")
+            }
+        }
+        check(joinedSeen == 1, "#602 \(label) link \(i) received exactly one .joined frame (got \(joinedSeen))")
+    }
+}
+
+private func bt602ConcurrentJoinChecks() {
+    for topo in [MatchRoomBluetoothTopology.hostPeripheral, .hostCentral] {
+        let (ok, summary) = bt602RunConcurrentSim(topo: topo)
+        check(ok, "#602 5-member simultaneous discovery+handshake fills all 6 seats cleanly: \(summary)")
+    }
+    do {
+        let rig = BluetoothSimRig(topology: .hostPeripheral, seed: 0x0602_0001)
+        guard case .success(let code) = rig.hostEngine.createRoom(name: "ConcurrentHost", at: rig.clock.now()) else {
+            check(false, "#602 sim bus host created room"); return
+        }
+        for i in 1...5 { _ = rig.addMember("M\(i)") }
+        let t0 = rig.clock.now()
+        for node in rig.members { _ = node.engine.startDiscovery(code: code, at: t0) }
+        rig.bus.pump()
+        let hits = rig.members.map { $0.engine.discoveredHits.first(where: { $0.roomCode == code })?.peerID }
+        check(hits.allSatisfy { $0 != nil }, "#602 sim bus all 5 clients discovered host via real ads")
+        for (idx, node) in rig.members.enumerated() {
+            _ = node.engine.join(code: code, name: "DS \(node.key)", targetPeer: hits[idx], at: t0)
+        }
+        rig.advance(1.0)
+        check(rig.hostEngine.host.members.count == 6, "#602 sim bus direction A 6 seats filled concurrently")
+        for node in rig.members {
+            check(node.engine.client.stage == .inRoom, "#602 sim bus direction A \(node.key) inRoom")
+        }
+        check(rig.hostEngine.revokedPeerIDs.isEmpty,
+              "#602 sim bus direction A no joining member software-revoked")
+    }
+
+    // A. 方向 B：5 个成员同时被发现（每会话仅 1 次发现回调），第 5 个先同步 openLink=false 一次再成功；另测异步 open_link 失败一次后重排成功。
+    for mode in ["syncFailOnce", "asyncFailOnce"] {
+        let plat = Bt602Platform(topology: .hostCentral)
+        let hDrv = Bt602NodeDriver(platform: plat, node: 0, topology: .hostCentral, canActivelyDisconnectPeer: true)
+        let h = MatchRoomBluetoothHostEngine(driver: hDrv, random: MatchRoomRandomSource(seeded: MatchRoomSeededGenerator(seed: 6022)), clock: plat.clock)
+        plat.hostEngine = h
+        _ = h.createRoom(name: "HB", at: plat.clock.now())
+        let code = h.host.roomCode!
+        for i in 1...5 {
+            let d = Bt602NodeDriver(platform: plat, node: i, topology: .hostCentral, canActivelyDisconnectPeer: true)
+            let c = MatchRoomBluetoothClientEngine(driver: d, random: MatchRoomRandomSource(seeded: MatchRoomSeededGenerator(seed: UInt64(2000 + i))), clock: plat.clock)
+            plat.clientEngines[i] = c
+        }
+        if mode == "syncFailOnce" {
+            plat.failOpenRemaining[5] = 1
+        } else {
+            plat.asyncFailOnceTargets.insert(5)
+        }
+        for i in 1...5 { _ = plat.clientEngines[i]!.join(code: code, name: "M\(i)", at: plat.clock.now()) }
+        var allJoinedTick: Int? = nil
+        for step in 1...300 {
+            plat.pump()
+            if (1...5).allSatisfy({ plat.clientEngines[$0]!.client.stage == .inRoom }) { allJoinedTick = step; break }
+        }
+        check(allJoinedTick != nil && h.host.members.count == 6,
+              "#602 dirB \(mode) of queued 5th recovers via engine queue without second discovery (tick=\(String(describing: allJoinedTick)), members=\(h.host.members.count))")
+        let opened105 = hDrv.openedPeers.filter { $0.rawValue == 105 }.count
+        check(opened105 == 2, "#602 dirB \(mode) peer 5 opened exactly twice (1 failure + 1 retry), got \(opened105)")
+        // 字节级单播审计：对每个成员重组房主发给它的全部 BT-SAR 字节流，出现的每个 .joined memberID 都必须等于它自己的 memberID。
+        for i in 1...5 {
+            var reasm = MatchRoomBluetoothReassembler()
+            var t = plat.clock.now()
+            for w in plat.hostWrites where w.toNode == i {
+                t += 0.001
+                if case .success(.frame(let frame)) = reasm.receive(w.data, at: t),
+                   case .success(.event(let ev)) = MatchRoomFrame.decode(frame),
+                   case .joined(_, let mid, _, _, _) = ev {
+                    check(plat.clientEngines[i]!.client.localMember?.id == mid,
+                          "#602 \(mode) unicast .joined for peer \(i) carries its own memberID only")
+                }
+            }
+        }
+    }
+
+    // B. 持续 openLink=false 的对端最多尝试 3 次即停止，不无限重试。
+    do {
+        final class CountingFailDriver: MatchRoomBluetoothDriver {
+            let topology: MatchRoomBluetoothTopology = .hostCentral
+            var adapterState: MatchRoomBluetoothAdapterState = .poweredOn
+            var canActivelyDisconnectPeer: Bool { true }
+            var calls: [MatchRoomBluetoothPeerID] = []
+            func startAdvertising(serviceUUID: MatchRoomBluetoothUUID, meta: MatchRoomBluetoothMeta) -> Bool { true }
+            func stopAdvertising() {}
+            func startScanning(serviceUUID: MatchRoomBluetoothUUID) -> Bool { true }
+            func stopScanning() {}
+            func openLink(to peer: MatchRoomBluetoothPeerID) -> Bool { calls.append(peer); return false }
+            func closeLink(_ peer: MatchRoomBluetoothPeerID) {}
+            func writeFragment(_ fragment: Data, to peer: MatchRoomBluetoothPeerID) -> MatchRoomBluetoothWriteResult { .accepted }
+            func negotiatedMTU(for peer: MatchRoomBluetoothPeerID) -> MatchRoomBluetoothMTU { .typicalDLE }
+        }
+        let md = MatchRoomBluetoothMeta(topology: .hostCentral, displayName: "m")
+        let badPeer = MatchRoomBluetoothPeerID(rawValue: 555)
+        let cd = CountingFailDriver()
+        let h2 = MatchRoomBluetoothHostEngine(driver: cd, random: MatchRoomRandomSource(seeded: MatchRoomSeededGenerator(seed: 1)))
+        _ = h2.createRoom(name: "HB3", at: 0)
+        h2.driverDidDiscoverPeer(badPeer, meta: md, at: 0)
+        for k in 1...40 { h2.step(at: Double(k) * 0.5) }
+        check(cd.calls.filter { $0 == badPeer }.count == 3,
+              "#602 persistent failing peer attempted exactly max 3 times then stopped (got \(cd.calls.count))")
+    }
+
+    // C. 方向 A：队列容量上限（超限拒入并撤销）、排队中断链剪除、暂存分片防洪上限。
+    do {
+        var lim = MatchRoomBluetoothLimits()
+        lim.maxHandshaking = 4
+        lim.maxPendingHandshakes = 6 // 小上限便于测试（>= maxHandshaking 合法）
+        let drv = AsyncOpenMockDriver(topology: .hostPeripheral, canActivelyDisconnectPeer: false)
+        let h = MatchRoomBluetoothHostEngine(driver: drv, random: MatchRoomRandomSource(seeded: MatchRoomSeededGenerator(seed: 6024)), limits: lim)
+        var ev: [MatchRoomBluetoothEngineEvent] = []
+        h.onEvent = { ev.append($0) }
+        _ = h.createRoom(name: "HAQ", at: 0)
+        // 前 4 个占满握手槽
+        for pid in 1...4 { h.driverDidConnectPeer(MatchRoomBluetoothPeerID(rawValue: UInt64(pid)), at: 0) }
+        // 接下来 6 个进队列（peer 10...15），再 2 个超队列容量（peer 16、17）被 handshakingLimit 拒绝并软件撤销
+        for pid in 10...15 { h.driverDidConnectPeer(MatchRoomBluetoothPeerID(rawValue: UInt64(pid)), at: 0.1) }
+        let queuedEvCount = ev.filter { if case .peerQueuedForHandshake = $0 { return true }; return false }.count
+        check(queuedEvCount == 6, "#602 direction A queued events respect maxPendingHandshakes=6 (got \(queuedEvCount))")
+        for pid in 16...17 { h.driverDidConnectPeer(MatchRoomBluetoothPeerID(rawValue: UInt64(pid)), at: 0.2) }
+        check(h.revokedPeerIDs.contains(MatchRoomBluetoothPeerID(rawValue: 16)) && h.revokedPeerIDs.contains(MatchRoomBluetoothPeerID(rawValue: 17)),
+              "#602 beyond queue cap falls back to explicit handshakingLimit revoke (anti-flood)")
+        for pid in 10...15 {
+            check(!h.revokedPeerIDs.contains(MatchRoomBluetoothPeerID(rawValue: UInt64(pid))), "#602 queued peer \(pid) NOT software-revoked")
+        }
+
+        // 队列里的 peer 12 断链 → 被剪除；peer 13 发 65 片小分片超过 64 片上限 → sendQueueOverflow 撤销。
+        h.driverDidDisconnectPeer(MatchRoomBluetoothPeerID(rawValue: 12), at: 0.3)
+        for k in 0..<65 {
+            h.driverDidReceiveFragment(Data([0x03, UInt8(k & 0xFF), 0, 1, 0x4D]), from: MatchRoomBluetoothPeerID(rawValue: 13), at: 0.4)
+        }
+        check(ev.contains(.peerDropped(MatchRoomBluetoothPeerID(rawValue: 13), .sendQueueOverflow)),
+              "#602 queued peer exceeding per-peer fragment buffer cap is dropped with sendQueueOverflow")
+        check(!h.revokedPeerIDs.contains(MatchRoomBluetoothPeerID(rawValue: 14)),
+              "#602 other queued peers unaffected by peer 13 flood isolation")
+
+        // 排队中的 10 和 11 也各自发来真实 joinRoom（暂存在队列里，不应提前处理）。
+        for pid in [10, 11] {
+            let cmd = MatchRoomCommand.joinRoom(requestID: UInt32(pid), roomCode: h.host.roomCode!, name: "M\(pid)", resumeToken: MatchRoomResumeToken(rawValue: UInt64(1000 + pid)))
+            var frag = MatchRoomBluetoothFragmenter()
+            if let frame = try? MatchRoomFrame.encode(.command(cmd)), case .success(let frags) = frag.fragment(frame, mtu: .typicalDLE) {
+                for f in frags { h.driverDidReceiveFragment(f, from: MatchRoomBluetoothPeerID(rawValue: UInt64(pid)), at: 0.45) }
+            }
+        }
+        check(h.associatedMemberID(for: MatchRoomBluetoothPeerID(rawValue: 10)) == nil
+                && h.associatedMemberID(for: MatchRoomBluetoothPeerID(rawValue: 11)) == nil,
+              "#602 queued peers joinRoom held while handshaking slots full (no bypass of maxHandshaking)")
+
+        // 让 1、2 两个握手位完成入房（构造真实 MSRM joinRoom 经 BT-SAR 分片），槽位空出后按 FIFO 接纳并回放 10、11 的 joinRoom。
+        for pid in [1, 2] {
+            let cmd = MatchRoomCommand.joinRoom(requestID: UInt32(pid), roomCode: h.host.roomCode!, name: "M\(pid)", resumeToken: MatchRoomResumeToken(rawValue: UInt64(1000 + pid)))
+            var frag = MatchRoomBluetoothFragmenter()
+            guard let frame = try? MatchRoomFrame.encode(.command(cmd)), case .success(let frags) = frag.fragment(frame, mtu: .typicalDLE) else {
+                check(false, "build joinRoom frame failed"); continue
+            }
+            for f in frags { h.driverDidReceiveFragment(f, from: MatchRoomBluetoothPeerID(rawValue: UInt64(pid)), at: 0.5) }
+        }
+        check(h.associatedMemberID(for: MatchRoomBluetoothPeerID(rawValue: 10)) != nil
+                && h.associatedMemberID(for: MatchRoomBluetoothPeerID(rawValue: 11)) != nil,
+              "#602 queued peers 10 and 11 admitted in FIFO order after slots freed")
+        check(h.associatedMemberID(for: MatchRoomBluetoothPeerID(rawValue: 12)) == nil
+                && !h.activePeerIDs.contains(MatchRoomBluetoothPeerID(rawValue: 12)),
+              "#602 disconnected queued peer 12 never admitted later")
+    }
+}
+
 // MARK: 5. 6 机满员（1 房主 + 5 成员）方向 A / 方向 B 完整闭环 + 可复现性
 
 func matchRoomBluetoothSimSixNodeFullCycleTests() {
@@ -777,6 +1246,9 @@ func matchRoomBluetoothSimSixNodeFullCycleTests() {
     let firstRun = runSeededFingerprint(seed: 0x1234_ABCD)
     let secondRun = runSeededFingerprint(seed: 0x1234_ABCD)
     check(firstRun == secondRun && firstRun.1 > 0, "seeded Bluetooth simulation is 100% deterministic (\(firstRun))")
+
+    // #602：5 名成员同一时刻并发「发现 + 异步建链 + 真实 BT-SAR 握手」（严格每扫描会话只报一次发现，不依赖重播报）。
+    bt602ConcurrentJoinChecks()
 }
 
 // MARK: 6. audience == .sender 严格单播隔离与离线丢弃
@@ -1234,9 +1706,72 @@ func matchRoomBluetoothSimFailClosedSafetyTests() {
         check(!m1.engine.client.isReady && !m1.engine.client.isParticipating,
               "Direction B reattached member has Ready cleared and does not join active match")
     }
+
+    // 9. #594：方向 A 异步建链尚未连上就收到断链/建链失败 → 立即清 pendingJoin、明确报入房失败，
+    //    且迟到的 PeerConnected 绝不续接陈旧 pendingJoin。
+    do {
+        let drv = AsyncOpenMockDriver(topology: .hostPeripheral)
+        let eng = MatchRoomBluetoothClientEngine(
+            driver: drv,
+            random: MatchRoomRandomSource(seeded: MatchRoomSeededGenerator(seed: 0x594))
+        )
+        var out: [MatchRoomOutput] = []
+        var ev: [MatchRoomBluetoothEngineEvent] = []
+        eng.onOutput = { out.append(contentsOf: $0) }
+        eng.onEvent = { ev.append($0) }
+        let code = MatchRoomCode("654321")!
+        let hostPeer = MatchRoomBluetoothPeerID(rawValue: 501)
+
+        let firstJoinAccepted: Bool = { if case .success = eng.join(code: code, name: "Member A", targetPeer: hostPeer, at: 10) { return true }; return false }()
+        check(firstJoinAccepted
+                && drv.openedPeers == [hostPeer] && eng.connectedPeerID == nil,
+              "#594 precondition: openLink accepted asynchronously, link not yet connected")
+        eng.driverDidDisconnectLink(peer: hostPeer, reason: .peerDisconnected, at: 10.1)
+        check(eng.client.stage == .entry
+                && out.contains { if case .local(.joinFailed) = $0 { return true }; return false },
+              "#594 failed-to-connect disconnect produces explicit joinFailed output and stays at entry")
+        check(ev.contains { if case .linkDown = $0 { return true }; return false },
+              "#594 failed-to-connect disconnect emits linkDown diagnostic event")
+
+        out.removeAll()
+        ev.removeAll()
+        eng.driverDidConnectLink(hostPeer, at: 10.5)
+        check(eng.client.stage == .entry && out.isEmpty && drv.closedPeers.contains(hostPeer),
+              "#594 late PeerConnected after failed open is closed and never resumes stale pendingJoin")
+
+        // 其他对端的断链与连接都不能误清/误用本次 pendingJoin；目标对端随后连上仍可正常入房。
+        let drv2 = AsyncOpenMockDriver(topology: .hostPeripheral)
+        let eng2 = MatchRoomBluetoothClientEngine(driver: drv2)
+        var out2: [MatchRoomOutput] = []
+        eng2.onOutput = { out2.append(contentsOf: $0) }
+        let otherPeer = MatchRoomBluetoothPeerID(rawValue: 999)
+        _ = eng2.join(code: code, name: "Member A", targetPeer: hostPeer, at: 30)
+        eng2.driverDidDisconnectLink(peer: otherPeer, reason: .peerDisconnected, at: 30.1)
+        eng2.driverDidConnectLink(otherPeer, at: 30.2)
+        check(out2.isEmpty && eng2.client.stage == .entry && drv2.closedPeers.contains(otherPeer),
+              "#594 disconnect/connect from a different peer neither clears pendingJoin nor consumes it")
+        eng2.driverDidConnectLink(hostPeer, at: 30.3)
+        check(eng2.client.stage == .joining && eng2.connectedPeerID == hostPeer,
+              "#594 target peer can still connect normally after unrelated peer callbacks")
+
+        // 已连上健康链路时，别的链路迟到的断链不能误杀当前链路。
+        eng2.driverDidDisconnectLink(peer: otherPeer, reason: .peerDisconnected, at: 30.4)
+        check(eng2.connectedPeerID == hostPeer, "#594 stale disconnect for other peer never drops current connected link")
+
+        // 同步 openLink 返回 false 的旧路径仍然报 linkOpenFailed 且不残留状态。
+        let syncDrv = AsyncOpenMockDriver(topology: .hostPeripheral)
+        syncDrv.openLinkResult = false
+        let syncEng = MatchRoomBluetoothClientEngine(driver: syncDrv)
+        let syncFailedLinkOpen: Bool = { if case .failure(.linkOpenFailed) = syncEng.join(code: code, name: "M", targetPeer: hostPeer, at: 20) { return true }; return false }()
+        check(syncFailedLinkOpen
+                && syncEng.client.stage == .entry,
+              "#594 synchronous openLink=false still returns linkOpenFailed cleanly")
+    }
 }
 
 // MARK: 9. Stage P1 原型 C ABI（DSCoreBluetoothProtoFFI）跨平台回归
+
+private var q602Events: [String] = []
 
 private final class ProtoFFICrossWire {
     var hostHandle: OpaquePointer?
@@ -1459,7 +1994,356 @@ func matchRoomBluetoothProtoFFITests() {
     }
 
     // 断链触发 fail-closed disableAndAbort 经 C ABI JSON 输出
-    _ = mds_ble_client_on_disconnect(client, 0)
+    _ = mds_ble_client_on_disconnect(client, 1, 0)
     check(wire.clientOutputs.contains { $0.contains("\"kind\":\"disableAndAbort\"") && $0.contains("\"reason\":\"hostLost\"") },
           "C ABI disconnect delivers disableAndAbort(hostLost) JSON (got \(wire.clientOutputs))")
+
+    // #603：平台扫描停止事件（适配器仍 poweredOn，但扫描不再进行且不会自动重启）跨 C ABI 清理假扫描状态
+    do {
+        final class ScanBox {
+            var stops = 0
+            var events: [String] = []
+            var outputs: [String] = []
+        }
+        let sbox = ScanBox()
+        let sctx = Unmanaged.passUnretained(sbox).toOpaque()
+        let hostB = mds_ble_host_new(
+            sctx, 1, 1, 0x6030_0001,
+            { _, _, _, _ in 1 }, { _ in },
+            { _, _ in 1 }, { ctx in
+                if let ctx { Unmanaged<ScanBox>.fromOpaque(ctx).takeUnretainedValue().stops += 1 }
+            },
+            { _, _ in 1 }, { _, _ in },
+            { _, _, _, _ in 0 }, { _, _ in 244 },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<ScanBox>.fromOpaque(ctx).takeUnretainedValue().outputs.append(String(cString: json))
+            },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<ScanBox>.fromOpaque(ctx).takeUnretainedValue().events.append(String(cString: json))
+            })
+        let clientA = mds_ble_client_new(
+            sctx, 0, 0x6030_0002,
+            { _, _, _, _ in 1 }, { _ in },
+            { _, _ in 1 }, { ctx in
+                if let ctx { Unmanaged<ScanBox>.fromOpaque(ctx).takeUnretainedValue().stops += 1 }
+            },
+            { _, _ in 1 }, { _, _ in },
+            { _, _, _, _ in 0 }, { _, _ in 244 },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<ScanBox>.fromOpaque(ctx).takeUnretainedValue().outputs.append(String(cString: json))
+            },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<ScanBox>.fromOpaque(ctx).takeUnretainedValue().events.append(String(cString: json))
+            })
+        guard let hostB, let clientA else {
+            check(false, "#603 C ABI created separate host-B and client-A handles")
+            return
+        }
+        defer {
+            mds_ble_client_free(clientA)
+            mds_ble_host_free(hostB)
+        }
+
+        func clientJSONStatus() -> String {
+            guard let p = mds_ble_client_status_json(clientA) else { return "" }
+            defer { mds_ble_free_string(p) }
+            return String(cString: p)
+        }
+        func hostBJSONStatus() -> String {
+            guard let p = mds_ble_host_status_json(hostB) else { return "" }
+            defer { mds_ble_free_string(p) }
+            return String(cString: p)
+        }
+
+        check("654321".withCString { mds_ble_client_start_discovery(clientA, $0, nil) } == 0,
+              "#603 client started discovery")
+        check(clientJSONStatus().contains("\"scanning\":true"),
+              "#603 client status reports scanning=true while discovery active")
+        sbox.events.removeAll()
+        let clientStopsBefore = sbox.stops
+        check(mds_ble_client_on_scan_stopped(clientA, 0) == 0,
+              "#603 mds_ble_client_on_scan_stopped accepts reason code 0")
+        check(clientJSONStatus().contains("\"scanning\":false"),
+              "#603 client clears fake scanning state on platform scan stop")
+        check(sbox.events.contains { $0.contains("\"event\":\"platformScanningStopped\"") && $0.contains("restartBudgetExhausted") }
+                && sbox.events.contains { $0.contains("\"event\":\"scanningStopped\"") },
+              "#603 client emits reasoned platformScanningStopped and standard scanningStopped events")
+        check(sbox.stops == clientStopsBefore + 1 && sbox.outputs.isEmpty,
+              "#603 scan stop cleans driver scanning once and does not emit room failure output")
+
+        let evCountAfterStop = sbox.events.count
+        _ = mds_ble_client_on_scan_stopped(clientA, 0)
+        check(sbox.events.count == evCountAfterStop,
+              "#603 duplicate platform scan stop is idempotent (no repeated stop events)")
+        check(mds_ble_client_on_scan_stopped(clientA, 99) == -2 && sbox.events.count == evCountAfterStop,
+              "#603 unknown scan stop reason code rejected without emitting events")
+
+        check("654321".withCString { mds_ble_client_start_discovery(clientA, $0, nil) } == 0
+                && clientJSONStatus().contains("\"scanning\":true"),
+              "#603 caller can explicitly restart discovery after platform scan stop")
+
+        var codeB = [CChar](repeating: 0, count: 16)
+        check("Host B Scan".withCString { mds_ble_host_create_room(hostB, $0, &codeB, codeB.count) } == 0
+                && hostBJSONStatus().contains("\"scanning\":true"),
+              "#603 direction B host createRoom starts scanning (scanning=true)")
+        sbox.events.removeAll()
+        check(mds_ble_host_on_scan_stopped(hostB, 1) == 0
+                && hostBJSONStatus().contains("\"scanning\":false")
+                && hostBJSONStatus().contains("\"isHosting\":true")
+                && sbox.events.contains { $0.contains("\"event\":\"platformScanningStopped\"") && $0.contains("abnormalStop") }
+                && sbox.events.contains { $0.contains("\"event\":\"scanningStopped\"") }
+                && sbox.outputs.allSatisfy { !$0.contains("disableAndAbort") },
+              "#603 direction B host clears scanningUUID and emits scan stop events without closing room or disabling")
+
+        let hostEventsBefore = wire.hostEvents.count
+        check(mds_ble_host_on_scan_stopped(host, 1) == 0
+                && wire.hostEvents.count == hostEventsBefore,
+              "#603 scan stop on non-scanning direction A host is a no-op (advertisedUUID untouched)")
+    }
+
+    // #593：平台异步广播失败回传（startAdvertising 已受理返回 true，随后建树/启动失败）跨 C ABI 回传
+    do {
+        final class AdvBox {
+            var starts = 0
+            var stops = 0
+            var closes = 0
+            var events: [String] = []
+            var outputs: [String] = []
+        }
+        let abox = AdvBox()
+        let actx = Unmanaged.passUnretained(abox).toOpaque()
+        let clientB = mds_ble_client_new(
+            actx, 1, 0x5930_0001,
+            { ctx, _, _, _ in
+                if let ctx { Unmanaged<AdvBox>.fromOpaque(ctx).takeUnretainedValue().starts += 1 }
+                return 1 // 模拟 Windows 异步建树：当场返回已受理
+            },
+            { ctx in
+                if let ctx { Unmanaged<AdvBox>.fromOpaque(ctx).takeUnretainedValue().stops += 1 }
+            },
+            { _, _ in 0 }, { _ in },
+            { _, _ in 0 },
+            { ctx, _ in
+                if let ctx { Unmanaged<AdvBox>.fromOpaque(ctx).takeUnretainedValue().closes += 1 }
+            },
+            { _, _, _, _ in 0 }, { _, _ in 244 },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<AdvBox>.fromOpaque(ctx).takeUnretainedValue().outputs.append(String(cString: json))
+            },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<AdvBox>.fromOpaque(ctx).takeUnretainedValue().events.append(String(cString: json))
+            })
+        let hostA = mds_ble_host_new(
+            actx, 0, 0, 0x5930_0002,
+            { _, _, _, _ in 1 }, { _ in },
+            { _, _ in 0 }, { _ in },
+            { _, _ in 0 }, { _, _ in },
+            { _, _, _, _ in 0 }, { _, _ in 244 },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<AdvBox>.fromOpaque(ctx).takeUnretainedValue().outputs.append(String(cString: json))
+            },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<AdvBox>.fromOpaque(ctx).takeUnretainedValue().events.append(String(cString: json))
+            })
+        guard let clientB, let hostA else {
+            check(false, "#593 C ABI created direction B client and direction A host handles")
+            return
+        }
+        defer {
+            mds_ble_client_free(clientB)
+            mds_ble_host_free(hostA)
+        }
+
+        func cStatus() -> String {
+            guard let p = mds_ble_client_status_json(clientB) else { return "" }
+            defer { mds_ble_free_string(p) }
+            return String(cString: p)
+        }
+        func hStatus() -> String {
+            guard let p = mds_ble_host_status_json(hostA) else { return "" }
+            defer { mds_ble_free_string(p) }
+            return String(cString: p)
+        }
+
+        let joinRC = "654321".withCString { code in
+            "Member B".withCString { name in mds_ble_client_join(clientB, code, name, 0) }
+        }
+        check(joinRC == 0 && cStatus().contains("\"advertising\":true"),
+              "#593 async startAdvertising accepted and client marks advertising=true")
+        for _ in 0..<10 { _ = mds_ble_client_step(clientB) }
+        check(cStatus().contains("\"advertising\":true") && cStatus().contains("\"stage\":\"entry\""),
+              "#593 step() runs freely while async advertising setup is in flight (no stall, no premature join fail)")
+
+        abox.events.removeAll()
+        abox.outputs.removeAll()
+        let advStopsBefore = abox.stops
+        check(mds_ble_client_on_advertising_failed(clientB, 0) == 0,
+              "#593 mds_ble_client_on_advertising_failed accepts reason 0")
+        check(cStatus().contains("\"advertising\":false") && cStatus().contains("\"stage\":\"entry\""),
+              "#593 async advertising failure clears client advertisedUUID")
+        check(abox.events.contains { $0.contains("\"event\":\"advertisingFailed\"") && $0.contains("gattSetupFailed") }
+                && abox.events.contains { $0.contains("\"event\":\"advertisingStopped\"") },
+              "#593 client emits advertisingFailed(reason) and advertisingStopped events")
+        check(abox.outputs.filter { $0.contains("\"event\":\"joinFailed\"") }.count == 1
+                && abox.stops == advStopsBefore + 1,
+              "#593 pending join fails explicitly once on async advertising failure (no silent stall)")
+
+        // 异步广播失败清理 pendingJoin 后，迟到的对端连接回调必须关闭且不得续接入房。
+        let closesBeforeLate = abox.closes
+        _ = mds_ble_client_on_connect(clientB, 77)
+        check(abox.closes == closesBeforeLate + 1 && abox.closes > 0 && cStatus().contains("\"stage\":\"entry\""),
+              "#593 late host connection after failed advertising is closed and never resumes stale join")
+
+        let evAfterFirst = abox.events.count
+        let outAfterFirst = abox.outputs.count
+        _ = mds_ble_client_on_advertising_failed(clientB, 0)
+        check(abox.events.count == evAfterFirst && abox.outputs.count == outAfterFirst,
+              "#593 duplicate async advertising failure is idempotent")
+        check(mds_ble_client_on_advertising_failed(clientB, 99) == -2 && abox.events.count == evAfterFirst,
+              "#593 invalid advertising fail reason rejected")
+
+        let retryRC = "654321".withCString { code in
+            "Member B".withCString { name in mds_ble_client_join(clientB, code, name, 0) }
+        }
+        check(retryRC == 0 && cStatus().contains("\"advertising\":true"),
+              "#593 client can retry advertising join after async failure")
+        abox.events.removeAll()
+        _ = mds_ble_client_on_advertising_failed(clientB, 1)
+        check(cStatus().contains("\"advertising\":false")
+                && abox.events.contains { $0.contains("startAdvertisingFailed") },
+              "#593 reason 1 maps to startAdvertisingFailed")
+
+        abox.events.removeAll()
+        abox.outputs.removeAll()
+        var codeA = [CChar](repeating: 0, count: 16)
+        check("Host A Adv".withCString { mds_ble_host_create_room(hostA, $0, &codeA, codeA.count) } == 0
+                && hStatus().contains("\"advertising\":true"),
+              "#593 direction A host starts advertising")
+        check(mds_ble_host_on_advertising_failed(hostA, 0) == 0
+                && hStatus().contains("\"advertising\":false")
+                && hStatus().contains("\"isHosting\":true")
+                && abox.events.contains { $0.contains("\"event\":\"advertisingFailed\"") }
+                && abox.outputs.allSatisfy { !$0.contains("disableAndAbort") },
+              "#593 host async advertising failure clears advertisedUUID without faking adapter power state")
+    }
+
+    // #594：mds_ble_client_on_disconnect 带 peer_id 精确对号——建链未连上即断链立即报入房失败，拒绝陈旧/异端连接续接
+    do {
+        final class DiscBox {
+            var closed: [UInt64] = []
+            var outputs: [String] = []
+            var events: [String] = []
+        }
+        let dbox = DiscBox()
+        let dctx = Unmanaged.passUnretained(dbox).toOpaque()
+        let ch = mds_ble_client_new(
+            dctx, 0, 0x5940_0001,
+            { _, _, _, _ in 1 }, { _ in },
+            { _, _ in 1 }, { _ in },
+            { _, _ in 1 }, // openLink 异步受理：不在这里回调 on_connect
+            { ctx, peer in
+                if let ctx { Unmanaged<DiscBox>.fromOpaque(ctx).takeUnretainedValue().closed.append(peer) }
+            },
+            { _, _, _, _ in 0 }, { _, _ in 244 },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<DiscBox>.fromOpaque(ctx).takeUnretainedValue().outputs.append(String(cString: json))
+            },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<DiscBox>.fromOpaque(ctx).takeUnretainedValue().events.append(String(cString: json))
+            })
+        guard let ch else {
+            check(false, "#594 C ABI client handle created")
+            return
+        }
+        defer { mds_ble_client_free(ch) }
+
+        func cStage() -> String {
+            guard let p = mds_ble_client_status_json(ch) else { return "" }
+            defer { mds_ble_free_string(p) }
+            return String(cString: p)
+        }
+
+        check("654321".withCString { mds_ble_client_start_discovery(ch, $0, nil) } == 0, "#594 client discovery started")
+        var metaBuf = [UInt8](repeating: 0, count: 64)
+        let mlen = "Host 594".withCString { mds_ble_encode_room_meta(0, $0, &metaBuf, metaBuf.count) }
+        check(mlen > 0, "#594 RoomMeta encoded")
+        _ = metaBuf.withUnsafeBytes { raw in
+            mds_ble_client_on_discover(ch, 42, raw.bindMemory(to: UInt8.self).baseAddress, Int(mlen))
+        }
+        let jrc = "654321".withCString { code in
+            "M594".withCString { name in mds_ble_client_join(ch, code, name, 42) }
+        }
+        check(jrc == 0 && cStage().contains("\"stage\":\"entry\""), "#594 async join accepted for peer 42")
+
+        // 别的对端 43 断链/连上都与 42 的 pendingJoin 无关。
+        _ = mds_ble_client_on_disconnect(ch, 43, 0)
+        check(dbox.outputs.isEmpty, "#594 disconnect of different peer 43 does not fail pending join to peer 42")
+        _ = mds_ble_client_on_connect(ch, 43)
+        check(dbox.closed.contains(43) && cStage().contains("\"stage\":\"entry\""),
+              "#594 connect from non-target peer 43 is closed and does not consume pendingJoin")
+
+        // 目标对端 42 建链失败断链：清 pendingJoin + 报 joinFailed + 发 linkDown。
+        check(mds_ble_client_on_disconnect(ch, 42, 0) == 0, "#594 on_disconnect with peer 42 succeeds")
+        check(dbox.outputs.filter { $0.contains("\"event\":\"joinFailed\"") }.count == 1
+                && dbox.events.contains { $0.contains("\"event\":\"linkDown\"") },
+              "#594 matching peer disconnect before link-up emits exactly one joinFailed and linkDown")
+
+        // 迟到的 peer 42 连接绝不续接：被 closeLink 关掉且 stage 保持 entry、无新输出。
+        let outCount = dbox.outputs.count
+        _ = mds_ble_client_on_connect(ch, 42)
+        check(dbox.closed.last == 42 && cStage().contains("\"stage\":\"entry\"") && dbox.outputs.count == outCount,
+              "#594 late PeerConnected for failed target is closed and never resumes stale join")
+
+        // peer_id = 0（未指定对端）也仍能清理 pendingJoin 并明确报失败。
+        _ = "654321".withCString { code in
+            "M594".withCString { name in mds_ble_client_join(ch, code, name, 42) }
+        }
+        _ = mds_ble_client_on_disconnect(ch, 0, 1)
+        check(dbox.outputs.filter { $0.contains("\"event\":\"joinFailed\"") }.count == 2
+                && dbox.events.contains { $0.contains("\"reason\":\"explicitDisconnect\"") },
+              "#594 peer_id=0 unspecified disconnect still resolves pending join and preserves reasonCode")
+    }
+
+    // #602：方向 A 房主在 C ABI 路径下把超握手并发第 5 个对端排入队列并发出 peerQueuedForHandshake JSON 事件
+    do {
+        let qHost = mds_ble_host_new(
+            nil, 0, 0, 0x6020_00C1,
+            { _, _, _, _ in 1 }, { _ in },
+            { _, _ in 0 }, { _ in },
+            { _, _ in 0 }, { _, _ in },
+            { _, _, _, _ in 0 }, { _, _ in 244 },
+            nil,
+            { _, json in
+                guard let json else { return }
+                q602Events.append(String(cString: json))
+            })
+        q602Events.removeAll()
+        guard let qHost else {
+            check(false, "#602 C ABI qHost created"); return
+        }
+        defer {
+            mds_ble_host_free(qHost)
+            q602Events.removeAll()
+        }
+        var codeQ = [CChar](repeating: 0, count: 16)
+        check("Host Q".withCString { mds_ble_host_create_room(qHost, $0, &codeQ, codeQ.count) } == 0, "#602 C ABI host Q created")
+        q602Events.removeAll()
+        for pid: UInt64 in [3001, 3002, 3003, 3004, 3005] {
+            _ = mds_ble_host_on_connect(qHost, pid)
+        }
+        check(q602Events.contains { $0.contains("\"event\":\"peerQueuedForHandshake\"") && $0.contains("\"peerID\":3005") },
+              "#602 C ABI queued 5th peer emits peerQueuedForHandshake JSON event")
+        let droppedQ = q602Events.filter { $0.contains("\"event\":\"peerDropped\"") }.count
+        check(droppedQ == 0, "#602 C ABI queued 5th peer not dropped with handshakingLimit (got \(droppedQ))")
+    }
 }

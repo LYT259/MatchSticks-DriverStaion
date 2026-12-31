@@ -308,6 +308,8 @@ fn run_mock_topology(topology: BleTopology) -> Result<(), String> {
                     }
                     BlePlatformEvent::ReadyToWrite { peer_id } => host.on_ready_to_write(peer_id),
                     BlePlatformEvent::AdapterStateChanged(st) => host.on_adapter_state(st),
+                    BlePlatformEvent::ScanningStopped { reason } => host.on_scan_stopped(reason),
+                    BlePlatformEvent::AdvertisingFailed { reason } => host.on_advertising_failed(reason),
                     BlePlatformEvent::Log(_) => {}
                 }
             }
@@ -323,12 +325,14 @@ fn run_mock_topology(topology: BleTopology) -> Result<(), String> {
                         let _ = client.join(code, "SelfTest Member", peer_id);
                     }
                     BlePlatformEvent::PeerConnected { peer_id, .. } => client.on_connect(peer_id),
-                    BlePlatformEvent::PeerDisconnected { .. } => client.on_disconnect(false),
+                    BlePlatformEvent::PeerDisconnected { peer_id, .. } => client.on_disconnect(peer_id, false),
                     BlePlatformEvent::FragmentReceived { peer_id, bytes } => {
                         client.on_fragment(peer_id, &bytes)
                     }
                     BlePlatformEvent::ReadyToWrite { .. } => client.on_ready_to_write(),
                     BlePlatformEvent::AdapterStateChanged(st) => client.on_adapter_state(st),
+                    BlePlatformEvent::ScanningStopped { reason } => client.on_scan_stopped(reason),
+                    BlePlatformEvent::AdvertisingFailed { reason } => client.on_advertising_failed(reason),
                     BlePlatformEvent::Log(_) => {}
                 }
             }
@@ -364,7 +368,7 @@ fn run_mock_topology(topology: BleTopology) -> Result<(), String> {
     }
 
     // Fail-closed disconnect must immediately yield disableAndAbort on client.
-    client.on_disconnect(false);
+    client.on_disconnect(0, false);
     let aborted = client_outputs
         .lock()
         .unwrap()
@@ -573,6 +577,24 @@ fn run_host(args: &[String]) -> i32 {
                 }
                 BlePlatformEvent::ReadyToWrite { peer_id } => {
                     engine.on_ready_to_write(peer_id);
+                }
+                BlePlatformEvent::ScanningStopped { reason } => {
+                    emit_jsonl(json!({
+                        "ts_ms": started.elapsed().as_secs_f64() * 1000.0,
+                        "side": "host",
+                        "type": "scanningStopped",
+                        "reason": reason.label(),
+                    }));
+                    engine.on_scan_stopped(reason);
+                }
+                BlePlatformEvent::AdvertisingFailed { reason } => {
+                    emit_jsonl(json!({
+                        "ts_ms": started.elapsed().as_secs_f64() * 1000.0,
+                        "side": "host",
+                        "type": "advertisingFailed",
+                        "reason": reason.label(),
+                    }));
+                    engine.on_advertising_failed(reason);
                 }
                 BlePlatformEvent::Log(msg) => {
                     emit_jsonl(json!({
@@ -923,7 +945,7 @@ fn run_join(args: &[String]) -> i32 {
                         "peerID": peer_id,
                         "reason": reason
                     }));
-                    engine.on_disconnect(false);
+                    engine.on_disconnect(peer_id, false);
                 }
                 BlePlatformEvent::FragmentReceived { peer_id, bytes } => {
                     frags_rx += 1;
@@ -945,6 +967,24 @@ fn run_join(args: &[String]) -> i32 {
                 }
                 BlePlatformEvent::ReadyToWrite { .. } => {
                     engine.on_ready_to_write();
+                }
+                BlePlatformEvent::ScanningStopped { reason } => {
+                    emit_jsonl(json!({
+                        "ts_ms": started.elapsed().as_secs_f64() * 1000.0,
+                        "side": "client",
+                        "type": "scanningStopped",
+                        "reason": reason.label(),
+                    }));
+                    engine.on_scan_stopped(reason);
+                }
+                BlePlatformEvent::AdvertisingFailed { reason } => {
+                    emit_jsonl(json!({
+                        "ts_ms": started.elapsed().as_secs_f64() * 1000.0,
+                        "side": "client",
+                        "type": "advertisingFailed",
+                        "reason": reason.label(),
+                    }));
+                    engine.on_advertising_failed(reason);
                 }
                 BlePlatformEvent::Log(msg) => {
                     emit_jsonl(json!({
@@ -1001,7 +1041,7 @@ fn run_join(args: &[String]) -> i32 {
                         backend.close_link(pid);
                         // For Peripheral backends that cannot force-disconnect Central locally, also notify engine drop.
                         if topology == BleTopology::HostCentral {
-                            engine.on_disconnect(false);
+                            engine.on_disconnect(pid, false);
                         }
                     }
                 }

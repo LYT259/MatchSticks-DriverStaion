@@ -1,6 +1,9 @@
 //! Safe Rust wrapper over `DSCoreBluetoothProtoFFI` C ABI (`Sources/DSCoreBluetoothProtoFFI/`).
 
-use crate::{BleAdapterState, BlePlatformBackend, BleTopology, BleWriteResult};
+use crate::{
+    BleAdapterState, BleAdvertisingFailReason, BlePlatformBackend, BleScanStopReason, BleTopology,
+    BleWriteResult,
+};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{Arc, Mutex};
 
@@ -92,6 +95,8 @@ extern "C" {
     ) -> i32;
     fn mds_ble_host_on_ready_to_write(handle: *mut MdsBleHostOpaque, peer_id: u64) -> i32;
     fn mds_ble_host_on_adapter_state(handle: *mut MdsBleHostOpaque, state: u8) -> i32;
+    fn mds_ble_host_on_scan_stopped(handle: *mut MdsBleHostOpaque, reason: u8) -> i32;
+    fn mds_ble_host_on_advertising_failed(handle: *mut MdsBleHostOpaque, reason: u8) -> i32;
     fn mds_ble_host_status_json(handle: *mut MdsBleHostOpaque) -> *mut c_char;
 
     fn mds_ble_client_new(
@@ -133,7 +138,7 @@ extern "C" {
         meta_len: usize,
     ) -> i32;
     fn mds_ble_client_on_connect(handle: *mut MdsBleClientOpaque, peer_id: u64) -> i32;
-    fn mds_ble_client_on_disconnect(handle: *mut MdsBleClientOpaque, reason_code: u8) -> i32;
+    fn mds_ble_client_on_disconnect(handle: *mut MdsBleClientOpaque, peer_id: u64, reason_code: u8) -> i32;
     fn mds_ble_client_on_fragment(
         handle: *mut MdsBleClientOpaque,
         peer_id: u64,
@@ -142,6 +147,8 @@ extern "C" {
     ) -> i32;
     fn mds_ble_client_on_ready_to_write(handle: *mut MdsBleClientOpaque) -> i32;
     fn mds_ble_client_on_adapter_state(handle: *mut MdsBleClientOpaque, state: u8) -> i32;
+    fn mds_ble_client_on_scan_stopped(handle: *mut MdsBleClientOpaque, reason: u8) -> i32;
+    fn mds_ble_client_on_advertising_failed(handle: *mut MdsBleClientOpaque, reason: u8) -> i32;
     fn mds_ble_client_status_json(handle: *mut MdsBleClientOpaque) -> *mut c_char;
 
     fn mds_ble_free_string(s: *mut c_char);
@@ -473,6 +480,18 @@ impl SwiftHostEngine {
         }
     }
 
+    pub fn on_scan_stopped(&self, reason: BleScanStopReason) {
+        unsafe {
+            mds_ble_host_on_scan_stopped(self.handle, reason as u8);
+        }
+    }
+
+    pub fn on_advertising_failed(&self, reason: BleAdvertisingFailReason) {
+        unsafe {
+            mds_ble_host_on_advertising_failed(self.handle, reason as u8);
+        }
+    }
+
     pub fn status_json(&self) -> String {
         let ptr = unsafe { mds_ble_host_status_json(self.handle) };
         take_swift_string(ptr)
@@ -608,9 +627,9 @@ impl SwiftClientEngine {
         }
     }
 
-    pub fn on_disconnect(&self, explicit: bool) {
+    pub fn on_disconnect(&self, peer_id: u64, explicit: bool) {
         unsafe {
-            mds_ble_client_on_disconnect(self.handle, u8::from(explicit));
+            mds_ble_client_on_disconnect(self.handle, peer_id, u8::from(explicit));
         }
     }
 
@@ -629,6 +648,18 @@ impl SwiftClientEngine {
     pub fn on_adapter_state(&self, state: BleAdapterState) {
         unsafe {
             mds_ble_client_on_adapter_state(self.handle, state as u8);
+        }
+    }
+
+    pub fn on_scan_stopped(&self, reason: BleScanStopReason) {
+        unsafe {
+            mds_ble_client_on_scan_stopped(self.handle, reason as u8);
+        }
+    }
+
+    pub fn on_advertising_failed(&self, reason: BleAdvertisingFailReason) {
+        unsafe {
+            mds_ble_client_on_advertising_failed(self.handle, reason as u8);
         }
     }
 
@@ -689,5 +720,65 @@ mod tests {
         let (topo, name) = decode_room_meta(&meta).unwrap();
         assert_eq!(topo, BleTopology::HostCentral);
         assert_eq!(name, "Linux AX210");
+    }
+
+    struct StubBackend {
+        closed: Mutex<Vec<u64>>,
+    }
+
+    impl BlePlatformBackend for StubBackend {
+        fn adapter_state(&self) -> BleAdapterState { BleAdapterState::PoweredOn }
+        fn can_actively_disconnect_peer(&self) -> bool { true }
+        fn start_advertising(&self, _u: &str, _m: &[u8]) -> bool { true }
+        fn stop_advertising(&self) {}
+        fn start_scanning(&self, _u: &str) -> bool { true }
+        fn stop_scanning(&self) {}
+        fn open_link(&self, _p: u64) -> bool { true }
+        fn close_link(&self, p: u64) { self.closed.lock().unwrap().push(p); }
+        fn write_fragment(&self, _p: u64, _f: &[u8]) -> BleWriteResult { BleWriteResult::Accepted }
+        fn negotiated_mtu_payload(&self, _p: u64) -> i32 { 244 }
+        fn shutdown(&self) {}
+    }
+
+    #[test]
+    fn client_disconnect_before_link_up_clears_pending_join_and_closes_late_connect() {
+        let backend = Arc::new(StubBackend { closed: Mutex::new(Vec::new()) });
+        let outputs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let o_clone = Arc::clone(&outputs);
+        let client = SwiftClientEngine::new(
+            backend.clone(),
+            BleTopology::HostPeripheral,
+            0x594,
+            move |j| o_clone.lock().unwrap().push(j),
+            |_| {},
+        )
+        .expect("client created");
+        client.start_discovery("000123", None).unwrap();
+        let meta = encode_room_meta(BleTopology::HostPeripheral, "H").unwrap();
+        client.on_discover(42, &meta);
+        client.join("000123", "M", 42).unwrap();
+        assert!(client.status_json().contains("\"stage\":\"entry\""));
+
+        // 别的对端断链与连接不影响 42 的 pendingJoin。
+        client.on_disconnect(43, false);
+        assert!(outputs.lock().unwrap().is_empty());
+        client.on_connect(43);
+        assert!(backend.closed.lock().unwrap().contains(&43));
+        assert!(client.status_json().contains("\"stage\":\"entry\""));
+
+        // 目标对端 42 建链失败断链：报 joinFailed，清 pendingJoin。
+        client.on_disconnect(42, false);
+        assert_eq!(
+            outputs.lock().unwrap().iter().filter(|s| s.contains("joinFailed")).count(),
+            1
+        );
+        // 迟到连接被关闭，绝不续接入房。
+        client.on_connect(42);
+        assert!(client.status_json().contains("\"stage\":\"entry\""));
+        assert!(backend.closed.lock().unwrap().contains(&42));
+        assert_eq!(
+            outputs.lock().unwrap().iter().filter(|s| s.contains("joinFailed")).count(),
+            1
+        );
     }
 }

@@ -78,6 +78,64 @@ impl BleAdapterState {
     }
 }
 
+/// Why the platform stopped scanning while the adapter itself is still usable (#603).
+/// Adapter power / permission loss still goes through `AdapterStateChanged`; this variant is only
+/// for "adapter still PoweredOn, but scanning is no longer running and will not auto-restart".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum BleScanStopReason {
+    /// Abnormal watcher stop exhausted the bounded auto-restart budget.
+    RestartBudgetExhausted = 0,
+    /// Abnormal stop could not be restarted (e.g. restart could not be scheduled).
+    AbnormalStop = 1,
+}
+
+impl BleScanStopReason {
+    pub fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::RestartBudgetExhausted),
+            1 => Some(Self::AbnormalStop),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RestartBudgetExhausted => "restartBudgetExhausted",
+            Self::AbnormalStop => "abnormalStop",
+        }
+    }
+}
+
+/// Why an accepted asynchronous `start_advertising` later failed (#593).
+/// Synchronous rejections still return `false` from `start_advertising`; this event is only for
+/// failures discovered after `start_advertising` returned `true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum BleAdvertisingFailReason {
+    /// `CreateAsync` or `CreateCharacteristicAsync` GATT tree construction failed / timed out.
+    GattSetupFailed = 0,
+    /// GATT tree was built, but `StartAdvertisingWithParameters` failed.
+    StartAdvertisingFailed = 1,
+}
+
+impl BleAdvertisingFailReason {
+    pub fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::GattSetupFailed),
+            1 => Some(Self::StartAdvertisingFailed),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GattSetupFailed => "gattSetupFailed",
+            Self::StartAdvertisingFailed => "startAdvertisingFailed",
+        }
+    }
+}
+
 /// Result of submitting a single BT-SAR fragment to the platform BLE stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
@@ -180,6 +238,16 @@ pub enum BlePlatformEvent {
     },
     ReadyToWrite {
         peer_id: u64,
+    },
+    /// Scanning stopped on the platform and will not auto-restart, while adapter is still `PoweredOn` (#603).
+    /// Upper layer must clear its "scanning" state rather than showing a fake active scan.
+    ScanningStopped {
+        reason: BleScanStopReason,
+    },
+    /// Advertising failed asynchronously after `start_advertising` had returned `true` (#593).
+    /// Upper layer must clear its `advertisedUUID` state (and fail an in-flight join if one is pending).
+    AdvertisingFailed {
+        reason: BleAdvertisingFailReason,
     },
     Log(String),
 }
@@ -296,6 +364,24 @@ mod tests {
                 (CHAR_CLIENT_TO_HOST_UUID, CHAR_HOST_TO_CLIENT_UUID)
             );
         }
+    }
+
+    #[test]
+    fn advertising_fail_reason_codes_are_stable_and_reject_unknown_values() {
+        assert_eq!(BleAdvertisingFailReason::from_u8(0), Some(BleAdvertisingFailReason::GattSetupFailed));
+        assert_eq!(BleAdvertisingFailReason::from_u8(1), Some(BleAdvertisingFailReason::StartAdvertisingFailed));
+        assert_eq!(BleAdvertisingFailReason::from_u8(2), None);
+        assert_ne!(BleAdvertisingFailReason::GattSetupFailed.label(), BleAdvertisingFailReason::StartAdvertisingFailed.label());
+    }
+
+    #[test]
+    fn scan_stop_reason_codes_are_stable_and_reject_unknown_values() {
+        assert_eq!(BleScanStopReason::from_u8(0), Some(BleScanStopReason::RestartBudgetExhausted));
+        assert_eq!(BleScanStopReason::from_u8(1), Some(BleScanStopReason::AbnormalStop));
+        assert_eq!(BleScanStopReason::from_u8(2), None);
+        assert_eq!(BleScanStopReason::RestartBudgetExhausted as u8, 0);
+        assert_eq!(BleScanStopReason::AbnormalStop as u8, 1);
+        assert_ne!(BleScanStopReason::RestartBudgetExhausted.label(), BleScanStopReason::AbnormalStop.label());
     }
 
     #[test]

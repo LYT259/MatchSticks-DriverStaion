@@ -143,3 +143,61 @@ macOS `CBPeripheralManager` 拒绝 `ServiceData` 与 `ManufacturerData`，Window
    - 当 Linux 作 Central 去连接 macOS Peripheral 时，Linux 能在 `101–403 ms` 内扫到 128-bit 服务 UUID；但因 macOS `CBPeripheralManager` 广播 `AdvertisingFlags=0x1a`（双模 BR/EDR+LE）及公开地址，默认非 `--experimental` 且 `ControllerMode=dual` 的 BlueZ 5.85 调用 `Device1.Connect()` 会按 `select_conn_bearer()` 优先拉起 Classic BR/EDR SDP/HFP/A2DP 并被 MacBook 拒绝超时（`PreferredBearer="le"` / `Bearer.LE1.Connect()` 仅在实验模式下生效，`ConnectProfile(0x1801)` 亦返回不支持）。
    - 该问题同时影响方向 A1 与方向 B2，是后续 Stage P1 补测 Windows 及 Stage P2 拓扑定稿必须纳入的真实平台约束（原型代码已暴露 `PreferredBearer="le"` / `Bearer.LE1.Connect()` 优先探测，并同步修复了实机发现的两处协议与驱动缺陷：`MatchRoomBluetoothClientEngine.step()` 在 `.entry` 期误停发现，以及三平台 `stop_advertising()` 误卸载活跃 GATT 服务）。
 4. **macOS `.app` TCC 探测**：无 `.app` 包壳的裸 CLI 进程无 `NSBluetoothAlwaysUsageDescription`，`CBManager.authorization=notDetermined` 且拒绝进入 `PoweredOn`；经 `scripts/sign-app.sh` 签发的最小 ad-hoc `.app`（外层固定 `identifier` DR，改版重签更换 `CDHash` 后外层 DR 不变）通过 `codesign --verify --deep --strict` 且完整跑通上述双机无线实测。独立双击经 LaunchServices 启动的跨升级 TCC 持久化仍须在后续接入 Tauri `.app` 时人工确认一次。
+
+## 原型状态与跨层契约补充（2026-12-31，仅补充状态与契约说明）
+
+本节只补充 #616、#603、#594、#602、#593 五张原型缺陷单修复后的契约说明，不改上文既有决策正文。关联的 #552 保持 OPEN 待独立验收；本原型仍停留在 Stage P0/P1 原型阶段，不接入正式桌面 UI、不启用生产蓝牙通道、不改 TCP/UDP 19795 局域网实现。本轮验证均为纯离线与软件层验证，Windows 实体蓝牙无线互通、方向 A/B 实机对比与 Stage P2 满员压测仍未测。
+
+### 1. 平台事件与 C ABI 扩展
+
+`BlePlatformEvent` 在原 7 个变体基础上新增两个变体，适配器掉电、撤权、不支持仍走原有 `AdapterStateChanged`，不混用：
+
+- `ScanningStopped { reason: BleScanStopReason }`：适配器仍是 `PoweredOn`，但平台扫描已停止且不再自动重启。`BleScanStopReason` 取值 `restartBudgetExhausted = 0`、`abnormalStop = 1`。Windows 核心 `notify_scan_abandoned` 持锁一次性消费 `aborted` 标记：仅当后端未停机、适配器仍 `PoweredOn`、`scan_active == false` 且 `aborted == true` 时发出并清 `aborted`。上层已主动停扫或另开新扫、显式开扫当场失败、射频关闭或射频已恢复时都不发。`adapter_state_changed` 在非 `PoweredOn` 时同步作废 `central` 扫描活动与 `aborted` 记号。
+- `AdvertisingFailed { reason: BleAdvertisingFailReason }`：`start_advertising` 已同步返回 `true` 受理后，异步建树或启动广播失败才发。`BleAdvertisingFailReason` 取值 `gattSetupFailed = 0`、`startAdvertisingFailed = 1`。同步返回 `false` 的当场拒绝（角色不对、射频非 `PoweredOn`、停机、线程池拒收、同服务复用启动失败）只走同步返回值与 `Log`，不重复发异步失败。
+
+C ABI 对应新增 `mds_ble_host_on_scan_stopped` / `mds_ble_client_on_scan_stopped`（reason code 非法返回 `-2`）与 `mds_ble_host_on_advertising_failed` / `mds_ble_client_on_advertising_failed`（非法 reason code 返回 `-2`），C 头 `mds_ble_proto_ffi.h` 同步列出常量。`mds-ble-proto` 的 host/join 事件循环将 `ScanningStopped` 与 `AdvertisingFailed` 分别转为 `type = scanningStopped` / `advertisingFailed` 的 JSON 行并投递给对应 Swift 引擎；`status_json` 新增 `scanning` 与 `advertising` 两个布尔字段。
+
+Swift `MatchRoomBluetoothEngineEvent` 新增三个诊断事件：
+
+- `platformScanningStopped(MatchRoomBluetoothScanStopReason)`：伴随标准 `.scanningStopped` 一起发出。
+- `advertisingFailed(MatchRoomBluetoothAdvertisingFailReason)`：伴随标准 `.advertisingStopped` 一起发出。
+- `peerQueuedForHandshake(MatchRoomBluetoothPeerID)`：对端因握手并发上限进入待握手队列时发出（区别于软件拉黑的 `.peerRevokedInSoftware`）。
+
+引擎行为：
+
+- `driverDidStopScanning(_:)`（Host / Client 同名）：仅在 `scanningUUID != nil` 时清 `scanningUUID`、调 `driver.stopScanning()`、发 `.platformScanningStopped` 与 `.scanningStopped`，重复调用幂等。房主不关房、不触发 `disableAndAbort`，由调用方决定是否重新 `startDiscovery`。
+- `driverDidFailAdvertising(_:)`（Host / Client 同名）：仅在 `advertisedUUID != nil` 时清 `advertisedUUID`、调 `driver.stopAdvertising()`、发 `.advertisingFailed` 与 `.advertisingStopped`，重复调用幂等。Client 若处于方向 B 待房主拉入的入房期（`.entry`、`pendingJoin != nil`、`connectedPeerID == nil`），清 `pendingJoin` 与 `targetHostPeerID` 并产出 `.local(.joinFailed(.noResponse))`；后续迟到的连接因 `pendingJoin` 为空被关闭，不续接。Host 只清广播状态，不谎报适配器状态；适配器级故障由 `AdapterStateChanged` 路径独立处理。
+
+### 2. Windows 扫描代次与 Peripheral 异步建树（#616、#593）
+
+- `scan_launch_failed(scan_gen, keep_aborted) -> bool`：持锁核对 `scan_is_live(scan_gen)`，只对当前仍在进行的一代生效并返回是否生效。`windows.rs` 的 `WinState` 用 `watcher_gen` 记录当前缓存 watcher 属于哪一代：`launch_watcher` 摘旧 watcher 前和安装新 watcher 落锁时都核对核心 `scan_is_live(scan_gen)`，过期后台启动只回收本地新建 watcher；`on_watcher_stopped` 只在 `watcher_gen == Some(scan_gen)` 时清缓存，且核心 `aborted` 已被上层意图清除时不再调度重启；后台重启循环在 `aborted` 已清或适配器非 `PoweredOn` 时退出。
+- Peripheral 首次建树走 `Transport::build_server`：在既有有界链路线程池 `link_pool`（8 工作线程、32 队列）上跑 `CreateAsync`、3× `CreateCharacteristicAsync` 与 `StartAdvertisingWithParameters`。总期限 `GATT_SERVER_BUILD_TIMEOUT = 30s`，单步上限仍受 `GATT_SETUP_TIMEOUT = 10s` 约束；每步前用 `still_wanted` 核对核心 `adv.gen`，半成品由 RAII 守卫回收。`win_core` 的 `AdvState` 管代次：建树途中停播、换服务、射频关闭或停机都会使迟到结果失效，迟到成功只在锁外经 `release_server` 归还句柄，迟到失败静默丢弃。同一服务建树幂等去重；已建好的同服务 provider 跨 `stop_advertising` 保留复用，`stop_server_advertising` 只停广播不拆服务与订阅客户端。
+
+### 3. 建链失败断链与 `peer_id` 契约（#594）
+
+`mds_ble_client_on_disconnect` 签名为 `(handle, peer_id, reason_code)`：`peer_id == 0` 表示未指定对端（兼容只报断链事件的调用），非 0 为断链对端；`reason_code` 仍为 `0 = peerDisconnected`、`1 = explicitDisconnect`。`SwiftClientEngine::on_disconnect(peer_id, explicit)` 与 `mds-ble-proto` 同步传入真实对端（无对端的自测与手动兜底路径传 `0` 或已知目标）。
+
+`MatchRoomBluetoothClientEngine` 的 `PendingJoin` 记录 `targetPeer`（方向 A 为指定目标，方向 B 为 `nil`）。`driverDidDisconnectLink(peer:reason:at:)` 规则：
+
+- `connectedPeerID == nil` 且处于 `.entry` 且 `pendingJoin != nil`：仅在 `peer == nil` 或等于 `targetPeer ?? targetHostPeerID` 时清 `pendingJoin` 与 `targetHostPeerID`，发出 `.linkDown(reason)` 并交付 `.local(.joinFailed(.noResponse))`；其它对端的断链不影响本次 `pendingJoin`。
+- `connectedPeerID != nil`：若 `peer` 非空且不等于 `connectedPeerID`，视为旧链路的迟到断链通知，不摘除当前健康连接；否则走原 `dropLinkFailClosed`。
+- `driverDidConnectLink` 在 `.entry` 期核对 `pending.targetPeer`：非目标对端的连接直接 `driver.closeLink` 关闭，不消费 `pendingJoin`。`pendingJoin` 清空后迟到的 `PeerConnected` 也一律关闭，绝不误续接。
+
+### 4. 五成员并发入房的有界待握手队列与三端发现契约（#602）
+
+`MatchRoomBluetoothLimits` 新增 `maxPendingHandshakes`（默认 `16`，`isValid` 要求 `maxHandshaking <= maxPendingHandshakes <= 1024`）。`maxHandshaking` 限制的是同时在 `peers` 内未关联成员的握手数，该上限不被队列绕过：
+
+- 方向 B（房主 = Central）：`driverDidDiscoverPeer` 把未发现中/未在建链的对端去重排入有界 `pendingDiscoveries` FIFO。`drainPendingDiscoveries` 只在 `handshakingCount + openingPeers.count < maxHandshaking` 且连接总数不超 `maxConnections` 时出队 `openLink`；单对端最多 3 次 `open_link` 尝试，失败退避 `0.5s`，队列 TTL 为 `2 * handshakeTimeout`。同步 `openLink` 返回 `false` 的重排项 `retryAt = now + 0.5`（大于本次 drain 固定的 `now`），保证单次 drain 有限终止。`isDrainingPending` 防同步回调重入。`driverDidDisconnectPeer` 在链路尚在 `openingPeers`（异步建链未连上就失败）时按同一预算重排，否则按原断链处理。成员关联成功（`associate`）清零该对端重试计数。槽位释放由连接、断链、入站分片、`step` 统一驱动 drain。
+- 方向 A（房主 = Peripheral）：`driverDidConnectPeer` 仅在 `handshakingCount >= maxHandshaking` 且 `activeNonRevokedCount < maxConnections` 时把新订阅者放入 `queuedPeers` FIFO（`queuedPeersOrder`），发 `.peerQueuedForHandshake`，不进 `revokedPeerIDs`、不 `closeLink`。队列满（超 `maxPendingHandshakes`）仍按 `.handshakingLimit` 拒绝/撤销以防洪。排队对端的入站分片只做有界暂存（每对端最多 64 片、最多 `2 * maxFrameSize` = 2048 字节），超暂存上限按 `.sendQueueOverflow` 走原撤销隔离；不在槽位外处理分片。槽位空出后按 FIFO 创建 `PeerState`、发 `.peerConnected` 并回放暂存分片，经正常 BT-SAR 重组与 `MatchRoomHost` 权威裁决、`.joined` 单播回复完成入房。排队项 TTL 为 `min(handshakeTimeout, joinTimeout)`，超期按 `.handshakeTimedOut` 撤销；排队期间断链由 `driverDidDisconnectPeer` 剪除；`closeRoom` 与适配器非 `PoweredOn` 清空全部待握手队列与重试计数。
+- 安全边界不变：`connectionLimit` 仍立即拒绝；SAR 损坏、帧解码错误、慢对端队列溢出或滞留、`eventFromPeer` 等真实违规照旧走 `dropPeer` / 软件拉黑，被拉黑对端持续拒收后续分片直到真实退订重订阅；`audience == .sender` 的 `.joined` / `.rejected` 仍只写目标对端，目标离线或已撤销记 `.unicastUndeliverable` 绝不降级广播。
+
+三端发现行为核对后的统一口径：
+
+- 每次新的扫描会话（`start_scanning`）对每个可见对端至少上报一次 `PeerDiscovered`；同一扫描会话内不依赖平台周期性重播报。Windows 每次 `start_scan` 清 `reported`；macOS 在 `mds_cb_start_scanning` 对未处于连接态的记录重置 `metaDelivered`；Linux 每次 `StartScanning` 清 `discovered_devices`。
+- 断链 / 关链后允许同会话后续广告再次触发发现：Windows `to_known` / `teardown` 清 `reported`；macOS `didDisconnectPeripheral` 与 `didFailToConnectPeripheral` 重置 `metaDelivered = NO`；Linux `CloseLink` 在 Central 分支同步 `discovered_devices.retain` 移除该对端。
+- macOS Central 侧配套修正（`macos_cb.m`）：元数据尚未读完且 `open_link` 已到达时，先读完 `RoomMeta` 再在 `didUpdateValue` 的 `onDiscover` 之后按 `wantOpenLink` 补订阅 `setNotifyValue`（`didUpdateNotificationState` 的 `!notifyActive` 守卫保证 `onConnect` 只发一次），消除「发现连上读元数据与房主 `open_link` 并发导致漏订阅通知」。`didDiscoverServices` / `didDiscoverCharacteristics` 出错、目标服务或通知特征缺失、元数据读取失败且 `wantOpenLink` 为真时，统一走 `failOpenLinkIfRequested` 取消连接并发一条 `onDisconnect`（先清 `wantOpenLink`），使每次被受理的 `open_link` 在 macOS 上也以 `PeerConnected` 或 `PeerDisconnected` 之一收尾；`didFailToConnectPeripheral` 同步清 `wantOpenLink` 与旧特征句柄。
+
+验证口径（如实记录）：
+
+- 五单均留有修复前失败证据（行为单测红或源码守卫红）及变异红证据，并全部在隔离提交树上独立验证过 Rust 默认/无默认 `cargo test`、`swift build DSCoreBluetoothProtoFFI` / `DSCoreTests` 与跨目标 `-D warnings` 检查；`scripts/test-mds-ble-build.sh` 全套（含 A/B self-test 与 0 GPL 链接检查）通过。
+- 上述均属于纯离线软件层与内存/替身仿真验证。Windows 实体蓝牙无线互通、方向 A/B 实机并发表现、macOS TCC 实机授权交互与 Stage P2 满员共存压测仍需按 `docs/bench-checklist.md` 与下文门禁在真实硬件阶段补测，不在本轮宣称完成。

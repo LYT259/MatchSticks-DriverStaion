@@ -7,10 +7,10 @@
 //!   `Radio.StateChanged` 或重建后端）；扫描被系统异常停掉而射频仍开着，就按退避自动重启
 //!   watcher，重启满次数即停并写日志。任何一条路径都不会无限重试。
 
-use crate::BleAdapterState;
+use crate::{BleAdapterState, BlePlatformEvent, BleScanStopReason};
 use std::time::{Duration, Instant};
 
-use super::backend::{BackendCore, Role, Transport};
+use super::backend::{emit, BackendCore, Role, Transport};
 use super::ServiceId;
 
 /// WinRT `RadioState` 的中性表示。
@@ -198,19 +198,22 @@ impl<T: Transport> BackendCore<T> {
         self.lock().central.aborted
     }
 
-    /// watcher 没能起来：把这一代作废。`keep_aborted` 为真时（这次本来就是异常停止后的自动
-    /// 重启）重新带上「是被系统停的」记号，后台恢复还能再试一次；上层明确要求的那次失败就不带。
+    /// watcher 没能起来：只把 `scan_gen` 这一代作废（#616）。`scan_gen` 已经不是当前仍在进行
+    /// 的一代（上层后来停过扫、或另外开了新扫描，旧异步结果晚到）时什么都不做，返回 `false`。
+    /// 命中现役这一代时返回 `true`：`keep_aborted` 为真（这次本来就是异常停止后的自动重启）
+    /// 重新带上「是被系统停的」记号，后台恢复还能再试一次；上层明确要求的那次失败就不带。
     #[cfg(any(target_os = "windows", test))]
-    pub(crate) fn scan_launch_failed(&self, keep_aborted: bool) {
+    pub(crate) fn scan_launch_failed(&self, scan_gen: u64, keep_aborted: bool) -> bool {
         if self.role != Role::Central {
-            return;
+            return false;
         }
         let mut st = self.lock();
-        if st.shut_down {
-            return;
+        if st.shut_down || !st.central.scan_is_live(scan_gen) {
+            return false;
         }
         st.central.scan_active = false;
         st.central.aborted = keep_aborted;
+        true
     }
 
     /// 扫描被系统异常停掉之后，下一次自动重启要等多久。返回 `None` 表示不再重启
@@ -226,13 +229,33 @@ impl<T: Transport> BackendCore<T> {
         st.recovery.next_restart_delay()
     }
 
+    /// #603：平台扫描异常停止且不再重启（预算用尽或重启排不上线程池），适配器仍开着：
+    /// 一次性消费 `aborted` 标记并发 `ScanningStopped` 事件，保证同一次停摆只报一次。
+    /// 若上层已经主动停扫 / 另外开扫（`aborted` 已清、`scan_active` 已恢复），或射频已不在 `PoweredOn`
+    /// （那种情况走 `AdapterStateChanged`），返回 `false` 且不发事件。
+    pub(crate) fn notify_scan_abandoned(&self, reason: BleScanStopReason) -> bool {
+        if self.role != Role::Central {
+            return false;
+        }
+        let mut st = self.lock();
+        if st.shut_down
+            || st.adapter_state != BleAdapterState::PoweredOn
+            || st.central.scan_active
+            || !st.central.aborted
+        {
+            return false;
+        }
+        st.central.aborted = false;
+        emit(&self.events, BlePlatformEvent::ScanningStopped { reason });
+        true
+    }
+
     /// 后台任务里的退避等待；后端停机时立刻返回。
     pub(crate) fn sleep(&self, total: Duration) {
         sleep_unless(|| self.lock().shut_down, total);
     }
 
-    /// 测试断言用：这一代扫描是否还在进行。
-    #[cfg(test)]
+    /// 这一代扫描是否还在进行（`windows.rs` 安装 watcher 前后核对代次归属用，#616）。
     pub(crate) fn scan_is_live(&self, scan_gen: u64) -> bool {
         self.lock().central.scan_is_live(scan_gen)
     }

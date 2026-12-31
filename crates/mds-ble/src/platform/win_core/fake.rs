@@ -7,12 +7,14 @@
 //! `still_wanted`，订阅一开始就持有句柄，之后任何失败路径都把句柄放回去；读元数据读完
 //! 不留任何句柄。链路、句柄在替身里只是编号，账本记得每一份交出去的句柄有没有被要回去。
 
+use super::adv::ServerBuildFailure;
 use super::backend::{BackendCore, Role, SubscribedClientInfo, Transport};
 use super::links::{OpenFailure, OpenedLink};
 use super::send::{SendFailure, SendOutcome};
-use super::Timings;
-use crate::{BleAdapterState, BlePlatformEvent, BleWriteResult};
-use std::collections::{HashMap, HashSet};
+use super::{ServiceId, Timings};
+use crate::{BleAdapterState, BleAdvertisingFailReason, BlePlatformEvent, BleWriteResult};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
@@ -91,6 +93,41 @@ struct MetaCtl {
     plans: HashMap<u64, Result<(), &'static str>>,
 }
 
+/// Peripheral GATT 建树计划。
+#[derive(Clone, Debug)]
+pub(crate) enum ServerPlan {
+    Succeed,
+    /// 模拟平台操作在取消/停播边界恰好成功并交出了句柄：即便 `still_wanted` 已变 false 也返回 `Ok`，
+    /// 用来验证核心自己的代次核对会把迟到句柄原样要回（不依赖传输层自觉）。
+    SucceedIgnoringCancel,
+    Fail {
+        step: &'static str,
+        detail: &'static str,
+        adapter_state: Option<BleAdapterState>,
+        kind: BleAdvertisingFailReason,
+    },
+}
+
+/// Peripheral 一套建好的 GATT 服务句柄（替身用编号表示）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FakeServerHandles {
+    pub(crate) id: u64,
+    pub(crate) service: ServiceId,
+}
+
+#[derive(Default)]
+struct ServerFakeState {
+    held: HashSet<ServiceId>,
+    plans: HashMap<ServiceId, ServerPlan>,
+    attempts: Vec<ServiceId>,
+    threads: HashSet<std::thread::ThreadId>,
+    live: HashMap<u64, ServiceId>,
+    released: Vec<u64>,
+    stopped_adv: usize,
+    reuse_starts: usize,
+    reuse_fail: bool,
+}
+
 pub(crate) struct FakeControl {
     started: Mutex<Vec<SendRecord>>,
     active: Mutex<HashMap<u32, usize>>,
@@ -111,6 +148,9 @@ pub(crate) struct FakeControl {
     metas: Mutex<Vec<u64>>,
     meta_ctl: Mutex<MetaCtl>,
     meta_wake: Condvar,
+    server_ctl: Mutex<ServerFakeState>,
+    server_wake: Condvar,
+    next_server: AtomicU32,
     /// 替身发现的不一致（例如句柄被带着别的代次还回来）。测试收尾时断言它为空。
     faults: Mutex<Vec<String>>,
 }
@@ -398,6 +438,127 @@ impl FakeControl {
         }
         false
     }
+
+    // ----- Peripheral GATT 服务建树（#593） --------------------------------
+
+    pub(crate) fn hold_server_build(&self, service: ServiceId) {
+        self.server_ctl.lock().unwrap().held.insert(service);
+    }
+
+    pub(crate) fn release_server_build(&self, service: ServiceId, plan: ServerPlan) {
+        let mut st = self.server_ctl.lock().unwrap();
+        st.held.remove(&service);
+        st.plans.insert(service, plan);
+        drop(st);
+        self.server_wake.notify_all();
+    }
+
+    pub(crate) fn plan_server(&self, service: ServiceId, plan: ServerPlan) {
+        let mut st = self.server_ctl.lock().unwrap();
+        st.plans.insert(service, plan);
+        drop(st);
+        self.server_wake.notify_all();
+    }
+
+    pub(crate) fn plan_reuse_start_fail(&self, fail: bool) {
+        self.server_ctl.lock().unwrap().reuse_fail = fail;
+    }
+
+    pub(crate) fn server_attempts(&self, service: ServiceId) -> usize {
+        self.server_ctl
+            .lock()
+            .unwrap()
+            .attempts
+            .iter()
+            .filter(|s| **s == service)
+            .count()
+    }
+
+    pub(crate) fn total_server_attempts(&self) -> usize {
+        self.server_ctl.lock().unwrap().attempts.len()
+    }
+
+    pub(crate) fn server_ran_on(&self, thread: std::thread::ThreadId) -> bool {
+        self.server_ctl.lock().unwrap().threads.contains(&thread)
+    }
+
+    pub(crate) fn live_server_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.server_ctl.lock().unwrap().live.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    pub(crate) fn released_server_ids(&self) -> Vec<u64> {
+        self.server_ctl.lock().unwrap().released.clone()
+    }
+
+    pub(crate) fn stopped_adv_count(&self) -> usize {
+        self.server_ctl.lock().unwrap().stopped_adv
+    }
+
+    pub(crate) fn reuse_start_count(&self) -> usize {
+        self.server_ctl.lock().unwrap().reuse_starts
+    }
+
+    fn run_server_build(
+        &self,
+        service: ServiceId,
+        deadline: Instant,
+        still_wanted: &dyn Fn() -> bool,
+    ) -> Result<FakeServerHandles, ServerBuildFailure> {
+        {
+            let mut st = self.server_ctl.lock().unwrap();
+            st.threads.insert(std::thread::current().id());
+            st.attempts.push(service);
+        }
+        // 平台操作一旦发起就要等它完成或超时（工作线程上），完成后再核对核心 still_wanted。
+        {
+            let mut st = self.server_ctl.lock().unwrap();
+            while st.held.contains(&service) {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(ServerBuildFailure::TimedOut {
+                        kind: BleAdvertisingFailReason::GattSetupFailed,
+                        step: "held GATT build",
+                    });
+                }
+                let (guard, _waited) = self
+                    .server_wake
+                    .wait_timeout(st, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = guard;
+            }
+        }
+        let plan = self
+            .server_ctl
+            .lock()
+            .unwrap()
+            .plans
+            .get(&service)
+            .cloned()
+            .unwrap_or(ServerPlan::Succeed);
+        if !still_wanted() && !matches!(plan, ServerPlan::SucceedIgnoringCancel) {
+            return Err(ServerBuildFailure::Cancelled);
+        }
+        match plan {
+            ServerPlan::Fail {
+                step,
+                detail,
+                adapter_state,
+                kind,
+            } => Err(ServerBuildFailure::Failed {
+                kind,
+                step,
+                detail: detail.to_owned(),
+                adapter_state,
+            }),
+            ServerPlan::Succeed | ServerPlan::SucceedIgnoringCancel => {
+                let id = self.next_server.fetch_add(1, Ordering::SeqCst) as u64;
+                self.server_ctl.lock().unwrap().live.insert(id, service);
+                Ok(FakeServerHandles { id, service })
+            }
+        }
+    }
 }
 
 pub(crate) struct FakeTransport {
@@ -424,6 +585,9 @@ impl FakeTransport {
             metas: Mutex::new(Vec::new()),
             meta_ctl: Mutex::new(MetaCtl::default()),
             meta_wake: Condvar::new(),
+            server_ctl: Mutex::new(ServerFakeState::default()),
+            server_wake: Condvar::new(),
+            next_server: AtomicU32::new(1),
             faults: Mutex::new(Vec::new()),
         });
         (Self { ctl: Arc::clone(&ctl) }, ctl)
@@ -435,6 +599,7 @@ impl Transport for FakeTransport {
     type Link = FakeLink;
     type Target = FakePeer;
     type Handles = FakeHandles;
+    type ServerHandles = FakeServerHandles;
 
     fn notify(
         &self,
@@ -552,6 +717,51 @@ impl Transport for FakeTransport {
         }
         self.ctl.released.lock().unwrap().push((peer_id, link_gen));
     }
+
+    fn build_server(
+        &self,
+        service: ServiceId,
+        _meta: &[u8],
+        deadline: Instant,
+        still_wanted: &dyn Fn() -> bool,
+    ) -> Result<FakeServerHandles, ServerBuildFailure> {
+        self.ctl.run_server_build(service, deadline, still_wanted)
+    }
+
+    fn start_server_advertising(&self, handles: &FakeServerHandles) -> Result<(), String> {
+        let mut st = self.ctl.server_ctl.lock().unwrap();
+        if !st.live.contains_key(&handles.id) {
+            self.ctl
+                .faults
+                .lock()
+                .unwrap()
+                .push(format!("reuse start on released server {}", handles.id));
+        }
+        st.reuse_starts += 1;
+        if st.reuse_fail {
+            return Err("fake reuse StartAdvertising failed".to_owned());
+        }
+        Ok(())
+    }
+
+    fn stop_server_advertising(&self, _handles: &FakeServerHandles) {
+        self.ctl.server_ctl.lock().unwrap().stopped_adv += 1;
+    }
+
+    fn release_server(&self, handles: FakeServerHandles) {
+        let mut st = self.ctl.server_ctl.lock().unwrap();
+        if st.live.remove(&handles.id) != Some(handles.service) {
+            self.ctl
+                .faults
+                .lock()
+                .unwrap()
+                .push(format!(
+                    "server handle {} (service {}) released twice or mismatched",
+                    handles.id, handles.service
+                ));
+        }
+        st.released.push(handles.id);
+    }
 }
 
 /// 轮询到条件成立或超时；超时返回 false（由调用方断言失败）。
@@ -570,6 +780,8 @@ pub(crate) struct Rig {
     pub(crate) core: Arc<BackendCore<FakeTransport>>,
     pub(crate) fake: Arc<FakeControl>,
     pub(crate) rx: Receiver<BlePlatformEvent>,
+    /// `next_matching` 跳过的未匹配事件暂存在这里，绝不吞掉；所有读取助手按原到达顺序读取（含乱序完成场景）。
+    pending: RefCell<VecDeque<BlePlatformEvent>>,
 }
 
 pub(crate) fn rig(role: Role, timings: Timings) -> Rig {
@@ -587,7 +799,7 @@ pub(crate) fn rig_starting_at(role: Role, timings: Timings, state: BleAdapterSta
         tx,
         state,
     ));
-    Rig { core, fake, rx }
+    Rig { core, fake, rx, pending: RefCell::new(VecDeque::new()) }
 }
 
 /// 启动时没读到射频的 Central 后端。
@@ -659,6 +871,9 @@ impl Rig {
     }
 
     pub(crate) fn next(&self, what: &str) -> BlePlatformEvent {
+        if let Some(ev) = self.pending.borrow_mut().pop_front() {
+            return ev;
+        }
         match self.rx.recv_timeout(WAIT) {
             Ok(ev) => ev,
             Err(mpsc::RecvTimeoutError::Timeout) => panic!("timed out waiting for {what}"),
@@ -668,15 +883,31 @@ impl Rig {
         }
     }
 
+    /// 等满足 `pred` 的事件：先在暂存的未消费事件里找（保持其余暂存事件原顺序），再从通道取；
+    /// 跳过的事件压入暂存尾部而不丢弃，后续 `next` / `next_matching` / `drain` / `quiet` 都能读到它们。
     pub(crate) fn next_matching(
         &self,
         what: &str,
         pred: impl Fn(&BlePlatformEvent) -> bool,
     ) -> BlePlatformEvent {
         loop {
-            let ev = self.next(what);
-            if pred(&ev) {
-                return ev;
+            {
+                let mut pending = self.pending.borrow_mut();
+                if let Some(idx) = pending.iter().position(|e| pred(e)) {
+                    return pending.remove(idx).expect("index checked");
+                }
+            }
+            match self.rx.recv_timeout(WAIT) {
+                Ok(ev) => {
+                    if pred(&ev) {
+                        return ev;
+                    }
+                    self.pending.borrow_mut().push_back(ev);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("timed out waiting for {what}"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("event channel closed while waiting for {what}")
+                }
             }
         }
     }
@@ -745,7 +976,7 @@ impl Rig {
 
     /// 把通道里剩下的事件全部取出来（给「全程没有多余事件」类断言用）。
     pub(crate) fn drain(&self) -> Vec<BlePlatformEvent> {
-        let mut out = Vec::new();
+        let mut out: Vec<BlePlatformEvent> = self.pending.borrow_mut().drain(..).collect();
         while let Ok(ev) = self.rx.try_recv() {
             out.push(ev);
         }
@@ -753,6 +984,9 @@ impl Rig {
     }
 
     pub(crate) fn quiet(&self, what: &str) {
+        if let Some(ev) = self.pending.borrow().front() {
+            panic!("unexpected buffered event while {what}: {ev:?}");
+        }
         match self.rx.recv_timeout(QUIET) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(ev) => panic!("unexpected event while {what}: {ev:?}"),
