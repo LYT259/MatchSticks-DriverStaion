@@ -353,8 +353,8 @@ func nt4StopReleasesListenerTests() {
           "NT4 stop() 端口释放：连过客户端的每一轮，stop() 一返回同一个监听地址带地址复用当场能再绑上（\(again.judged) 轮里被本进程的套接字挡住 \(again.blockedByOwnSocket) 轮\(again.bindFailed.isEmpty ? "" : "，\(again.bindFailed.count) 轮别的错误 \(again.bindFailed)")）")
     #endif
 
-    nt4OwnedDescriptorProbeSelfChecks()
     #if !os(Windows)
+    nt4OwnedDescriptorProbeSelfChecks()
     nt4StopDrainTimeoutContractChecks()
     #endif
 }
