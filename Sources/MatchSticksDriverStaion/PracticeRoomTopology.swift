@@ -15,6 +15,56 @@ enum RoomProtocolKind: String, Equatable, Sendable {
     case none = "none"
 }
 
+/// Practice-room-scoped bilingual copy for MSRM v2 parity strings not yet present in DSCore's shared table.
+/// Reads `LanguageManager.shared.currentEffective` directly so both Chinese and English stay complete
+/// with zero Chinese leakage in English mode and without touching `Sources/DSCore/*`.
+enum PracticeRoomL10n {
+    struct Entry: Equatable, Sendable {
+        let zh: String
+        let en: String
+    }
+
+    static let roomEstopActive = Entry(zh: "房间急停已触发", en: "Room E-Stop Active")
+    static let originWithNameFormat = Entry(zh: "触发来源：%@ (#%d)", en: "Origin: %@ (#%d)")
+    static let staleLastKnownLatchedFormat = Entry(
+        zh: "最后已知急停已锁存（已过期）：%@",
+        en: "Last-known E-Stop latched (expired): %@"
+    )
+    static let staleRemoteEvidenceListFormat = Entry(
+        zh: "远端报告已过期：%@",
+        en: "Stale remote evidence: %@"
+    )
+    static let staleRemoteEvidence = Entry(zh: "远端报告已过期", en: "Stale Remote Evidence")
+    static let robotReportStale = Entry(zh: "机器人报告已过期", en: "Robot Report Stale")
+    static let staleRemoteEvidenceFootnote = Entry(
+        zh: "失联或超期成员的机器人/急停报告已过期并降级为未知，不代表该节点已停止或安全。",
+        en: "Robot and E-Stop reports for disconnected or aged peers have expired and degraded to unknown; they are not confirmed stopped or safe."
+    )
+    static let staleSuffix = Entry(zh: "（已过期）", en: " (Stale)")
+    static let protocolConflict = Entry(zh: "协议冲突", en: "Protocol Conflict")
+    static let lastKnownLatched = Entry(zh: "最后已知：已锁存", en: "Last known: Latched")
+    static let lastKnownNotLatched = Entry(zh: "最后已知：未锁存", en: "Last known: Not Latched")
+
+    static let allEntries: [Entry] = [
+        roomEstopActive,
+        originWithNameFormat,
+        staleLastKnownLatchedFormat,
+        staleRemoteEvidenceListFormat,
+        staleRemoteEvidence,
+        robotReportStale,
+        staleRemoteEvidenceFootnote,
+        staleSuffix,
+        protocolConflict,
+        lastKnownLatched,
+        lastKnownNotLatched,
+    ]
+
+    static func text(_ entry: Entry, _ args: CVarArg...) -> String {
+        let format = LanguageManager.shared.currentEffective == .english ? entry.en : entry.zh
+        return args.isEmpty ? format : String(format: format, arguments: args)
+    }
+}
+
 enum RoomDataSourceKind: String, Equatable, Sendable {
     case v1Bridge
     case v2Authority
@@ -291,6 +341,12 @@ enum RoomPeerTransportStatus: String, CaseIterable, Equatable, Sendable {
 struct RoomPeerTransport: Equatable, Hashable, Sendable {
     var kind: RoomPeerTransportKind
     var status: RoomPeerTransportStatus
+    /// True when the underlying v2 link reported `protocolConflict`.
+    var conflict: Bool = false
+
+    var localizedStatusLabel: String {
+        conflict ? PracticeRoomL10n.text(PracticeRoomL10n.protocolConflict) : status.localizedLabel
+    }
 }
 
 struct RoomTopologyPeerLink: Identifiable, Equatable, Sendable {
@@ -325,6 +381,9 @@ struct RoomTopologyMember: Identifiable, Equatable, Sendable {
     var presenceState: RoomPresenceState = .online
     var presenceEvidence: RoomEvidenceSource = .unavailable
     var presenceStale: Bool = false
+    /// True when any remote evidence (presence, robot, or E-Stop) is stale/expired (e.g. disconnected peer or aged report).
+    /// Local direct facts are never stale.
+    var remoteEvidenceStale: Bool = false
     var robotState: RoomRobotConnectionState
     var robotMedium: RoomRobotLinkMedium
     var robotEvidence: RoomEvidenceSource = .unavailable
@@ -338,20 +397,37 @@ struct RoomTopologyMember: Identifiable, Equatable, Sendable {
     var emergencyLastKnownState: RoomEmergencyLastKnown? = nil
     var updatedAtMs: String? = nil
 
-    var emergencyDisplayKind: RoomEmergencyDisplayKind {
-        if emergencyState == .latched && emergencyEvidence == .localDirect {
+    /// True when a remote member has stale/expired presence, robot, or E-Stop evidence. Local direct facts are never stale.
+    var hasStaleRemoteEvidence: Bool {
+        !isLocal && (remoteEvidenceStale || presenceStale || robotStale || emergencyStale)
+    }
+
+    static func classifyEmergencyDisplay(
+        state: RoomEmergencyState,
+        evidence: RoomEvidenceSource,
+        stale: Bool
+    ) -> RoomEmergencyDisplayKind {
+        if state == .latched && evidence == .localDirect {
             return .localLatched
         }
-        if emergencyStale || emergencyEvidence == .staleReport {
+        if stale || evidence == .staleReport {
             return .staleExpired
         }
-        if emergencyState == .latched && emergencyEvidence == .hostReport {
+        if state == .latched && (evidence == .hostReport || evidence == .freshHeartbeat) {
             return .remoteLatched
         }
-        if emergencyState == .notLatched {
+        if state == .notLatched {
             return .notLatched
         }
         return .unknown
+    }
+
+    var emergencyDisplayKind: RoomEmergencyDisplayKind {
+        Self.classifyEmergencyDisplay(
+            state: emergencyState,
+            evidence: emergencyEvidence,
+            stale: emergencyStale
+        )
     }
 
     var osDetailLabel: String {
@@ -374,6 +450,105 @@ struct RoomTopologyMember: Identifiable, Equatable, Sendable {
     }
 }
 
+struct RoomEmergencyOriginInfo: Identifiable, Equatable, Sendable {
+    let memberID: UInt32
+    let displayName: String?
+
+    var id: UInt32 { memberID }
+
+    var localizedLabel: String {
+        if let displayName, !displayName.isEmpty {
+            return PracticeRoomL10n.text(PracticeRoomL10n.originWithNameFormat, displayName, Int(memberID))
+        }
+        return tr("触发成员 #%d", Int(memberID))
+    }
+}
+
+/// Summarizes room-wide E-Stop latches, trigger origin(s), incident sequences, and stale remote evidence
+/// without ever claiming unconfirmed "All Stopped" or exposing remote reset/clear semantics.
+struct RoomTopologySafetySummary: Equatable, Sendable {
+    let localLatched: [RoomTopologyMember]
+    let remoteLatched: [RoomTopologyMember]
+    let staleExpired: [RoomTopologyMember]
+    let staleLastKnownLatched: [RoomTopologyMember]
+    let staleRemoteEvidence: [RoomTopologyMember]
+    let unknownPeers: [RoomTopologyMember]
+    let activeOrigins: [RoomEmergencyOriginInfo]
+    let incidentSequences: [String]
+    let hasRoomWideEstop: Bool
+    let shouldShowStrip: Bool
+
+    static func summarize(_ snapshot: RoomTopologySnapshot) -> RoomTopologySafetySummary {
+        var localLatched: [RoomTopologyMember] = []
+        var remoteLatched: [RoomTopologyMember] = []
+        var staleExpired: [RoomTopologyMember] = []
+        var staleLastKnownLatched: [RoomTopologyMember] = []
+        var staleRemoteEvidence: [RoomTopologyMember] = []
+        var unknownPeers: [RoomTopologyMember] = []
+        var originIDs = Set<UInt32>()
+        var incidentSet = Set<String>()
+
+        for member in snapshot.members {
+            switch member.emergencyDisplayKind {
+            case .localLatched:
+                localLatched.append(member)
+                if let origin = member.emergencyOriginMemberID { originIDs.insert(origin) }
+                if let seq = member.emergencyIncidentSequence, !seq.isEmpty { incidentSet.insert(seq) }
+            case .remoteLatched:
+                remoteLatched.append(member)
+                if let origin = member.emergencyOriginMemberID { originIDs.insert(origin) }
+                if let seq = member.emergencyIncidentSequence, !seq.isEmpty { incidentSet.insert(seq) }
+            case .staleExpired:
+                staleExpired.append(member)
+                if member.emergencyLastKnownState == .latched {
+                    staleLastKnownLatched.append(member)
+                    if let origin = member.emergencyOriginMemberID { originIDs.insert(origin) }
+                    if let seq = member.emergencyIncidentSequence, !seq.isEmpty { incidentSet.insert(seq) }
+                }
+            case .unknown:
+                unknownPeers.append(member)
+            case .notLatched:
+                break
+            }
+
+            if member.hasStaleRemoteEvidence {
+                staleRemoteEvidence.append(member)
+            }
+        }
+
+        let activeOrigins = originIDs.sorted().map { originID in
+            RoomEmergencyOriginInfo(
+                memberID: originID,
+                displayName: snapshot.member(forOriginID: originID)?.name
+            )
+        }
+
+        let incidentSequences = incidentSet.sorted { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count < rhs.count }
+            return lhs < rhs
+        }
+
+        let hasRoomWideEstop = !localLatched.isEmpty || !remoteLatched.isEmpty
+        let shouldShowStrip = snapshot.isStale
+            || hasRoomWideEstop
+            || !staleExpired.isEmpty
+            || !staleRemoteEvidence.isEmpty
+
+        return RoomTopologySafetySummary(
+            localLatched: localLatched,
+            remoteLatched: remoteLatched,
+            staleExpired: staleExpired,
+            staleLastKnownLatched: staleLastKnownLatched,
+            staleRemoteEvidence: staleRemoteEvidence,
+            unknownPeers: unknownPeers,
+            activeOrigins: activeOrigins,
+            incidentSequences: incidentSequences,
+            hasRoomWideEstop: hasRoomWideEstop,
+            shouldShowStrip: shouldShowStrip
+        )
+    }
+}
+
 struct RoomTopologySnapshot: Equatable, Sendable {
     var isSimulatedPreview: Bool
     var protocolKind: RoomProtocolKind = .none
@@ -390,6 +565,37 @@ struct RoomTopologySnapshot: Equatable, Sendable {
     var canKickMembers: Bool
     var members: [RoomTopologyMember]
     var peerLinks: [RoomTopologyPeerLink]
+
+    var safetySummary: RoomTopologySafetySummary {
+        RoomTopologySafetySummary.summarize(self)
+    }
+
+    var hasStaleRemoteEvidence: Bool {
+        members.contains(where: \.hasStaleRemoteEvidence)
+    }
+
+    func member(forOriginID originID: UInt32) -> RoomTopologyMember? {
+        let exact = String(originID)
+        if let matched = members.first(where: { $0.id == exact }) {
+            return matched
+        }
+        if originID == 1, !members.contains(where: { $0.id == "1" }) {
+            return members.first(where: \.isHost)
+        }
+        return nil
+    }
+
+    func isEmergencyOrigin(_ member: RoomTopologyMember) -> Bool {
+        let kind = member.emergencyDisplayKind
+        guard kind == .localLatched || kind == .remoteLatched,
+              let originID = member.emergencyOriginMemberID else {
+            return false
+        }
+        if member.id == String(originID) {
+            return true
+        }
+        return originID == 1 && member.isHost && !members.contains(where: { $0.id == "1" })
+    }
 }
 
 /// Read-only local DS observation injected from `DSModel` into `PracticeRoomState`.
@@ -484,6 +690,7 @@ enum RoomTopologyLiveAdapter {
                 presenceState: presence,
                 presenceEvidence: presenceEvidence,
                 presenceStale: remoteStale,
+                remoteEvidenceStale: remoteStale,
                 robotState: isLocal ? localObservation.robotState : .unknown,
                 robotMedium: isLocal ? localObservation.robotMedium : .unknown,
                 robotEvidence: isLocal ? .localDirect : (remoteStale ? .staleReport : .unavailable),
@@ -492,7 +699,7 @@ enum RoomTopologyLiveAdapter {
                 emergencyState: emergencyState,
                 emergencyEvidence: emergencyEvidence,
                 emergencyStale: remoteStale,
-                emergencyOriginMemberID: nil,
+                emergencyOriginMemberID: (isLocal && localObservation.estopEngaged) ? localIDValue : nil,
                 emergencyIncidentSequence: nil,
                 emergencyLastKnownState: isLocal ? (localObservation.estopEngaged ? .latched : .notLatched) : nil,
                 updatedAtMs: updatedStr
@@ -621,7 +828,8 @@ enum RoomTopologyLiveAdapter {
         localObservation: PracticeRoomLocalObservation,
         viewerIsHost: Bool,
         canAssignStations: Bool,
-        canKickMembers: Bool
+        canKickMembers: Bool,
+        forceStale: Bool = false
     ) -> RoomTopologySnapshot? {
         guard let wire = try? JSONDecoder().decode(WireRoomStateView.self, from: data),
               wire.schemaVersion == 2,
@@ -633,18 +841,18 @@ enum RoomTopologyLiveAdapter {
         let roomID: String? = isValidUInt64Decimal(wire.roomID) ? wire.roomID : nil
         let updatedAtMs: String? = isValidUInt64Decimal(wire.updatedAtMs) ? wire.updatedAtMs : nil
         let isV2 = protocolKind == .msrmV2
-        let isStale = wire.stale
+        let isStale = wire.stale || (!viewerIsHost && forceStale)
 
         let members: [RoomTopologyMember] = wire.members.map { wm in
             let isLocal = wire.localMemberID != nil && wm.memberID == wire.localMemberID
-            let remoteStale = !isLocal && (isStale || wm.presence.stale)
+            let presenceStale = !isLocal && (isStale || wm.presence.stale || wm.presence.evidence == "staleReport")
 
             let presenceState: RoomPresenceState
             let presenceEvidence: RoomEvidenceSource
             if isLocal {
                 presenceState = .online
                 presenceEvidence = .localDirect
-            } else if remoteStale {
+            } else if presenceStale {
                 presenceState = .unknown
                 presenceEvidence = .staleReport
             } else {
@@ -665,7 +873,7 @@ enum RoomTopologyLiveAdapter {
                 }
                 robotEvidence = .localDirect
                 robotStale = false
-            } else if isStale || wm.robot.stale {
+            } else if isStale || wm.robot.stale || wm.robot.evidence == "staleReport" {
                 robotState = .unknown
                 robotMedium = .unknown
                 robotEvidence = .staleReport
@@ -677,7 +885,7 @@ enum RoomTopologyLiveAdapter {
                 robotStale = false
             }
 
-            let emergencyStale = !isLocal && (isStale || wm.emergency.stale)
+            let emergencyStale = !isLocal && (isStale || wm.emergency.stale || wm.emergency.evidence == "staleReport")
             let emergencyState: RoomEmergencyState
             let emergencyEvidence: RoomEvidenceSource
             if isLocal {
@@ -692,6 +900,10 @@ enum RoomTopologyLiveAdapter {
                 emergencyEvidence = RoomEvidenceSource(rawValue: wm.emergency.evidence) ?? .unavailable
             }
 
+            let emergencyOriginMemberID: UInt32? = isLocal
+                ? (emergencyState == .latched ? (wm.emergency.originMemberID ?? wire.localMemberID) : nil)
+                : wm.emergency.originMemberID
+
             let station: AllianceStation? = wm.station.flatMap { raw in
                 (0...5).contains(raw) ? AllianceStation(rawValue: UInt8(raw)) : nil
             }
@@ -701,7 +913,11 @@ enum RoomTopologyLiveAdapter {
                 distribution: wm.device.os.distribution
             )
             let seq: String? = isValidUInt64Decimal(wm.emergency.incidentSequence) ? wm.emergency.incidentSequence : nil
-            let lastKnown: RoomEmergencyLastKnown? = wm.emergency.lastKnownState.flatMap(RoomEmergencyLastKnown.init(rawValue:))
+            let parsedLastKnown: RoomEmergencyLastKnown? = wm.emergency.lastKnownState.flatMap(RoomEmergencyLastKnown.init(rawValue:))
+            let lastKnown: RoomEmergencyLastKnown? = isLocal
+                ? (parsedLastKnown ?? (emergencyState == .latched ? .latched : .notLatched))
+                : parsedLastKnown
+            let remoteEvidenceStale = !isLocal && (presenceStale || robotStale || emergencyStale)
 
             return RoomTopologyMember(
                 id: String(wm.memberID),
@@ -715,11 +931,14 @@ enum RoomTopologyLiveAdapter {
                 osVersion: wm.device.os.version,
                 osDistribution: wm.device.os.distribution,
                 station: station,
-                isReady: (isV2 || !isStale) && wm.ready,
+                // Fail-closed Ready clearing on host proof loss (#611 for v2, #629 for v1):
+                // when `isStale` is true (host unreachable / rejoining / stale view), no node may display Ready.
+                isReady: !isStale && wm.ready,
                 roomConnected: presenceState == .online,
                 presenceState: presenceState,
                 presenceEvidence: presenceEvidence,
-                presenceStale: remoteStale,
+                presenceStale: presenceStale,
+                remoteEvidenceStale: remoteEvidenceStale,
                 robotState: robotState,
                 robotMedium: robotMedium,
                 robotEvidence: robotEvidence,
@@ -728,7 +947,7 @@ enum RoomTopologyLiveAdapter {
                 emergencyState: emergencyState,
                 emergencyEvidence: emergencyEvidence,
                 emergencyStale: emergencyStale,
-                emergencyOriginMemberID: wm.emergency.originMemberID,
+                emergencyOriginMemberID: emergencyOriginMemberID,
                 emergencyIncidentSequence: seq,
                 emergencyLastKnownState: lastKnown,
                 updatedAtMs: isValidUInt64Decimal(wm.presence.updatedAtMs) ? wm.presence.updatedAtMs : updatedAtMs
@@ -737,7 +956,7 @@ enum RoomTopologyLiveAdapter {
 
         // Deduplicate directed links into undirected edges conservatively; never fabricate missing peer links.
         let validIDs = Set(wire.members.map(\.memberID))
-        var edgeTransports: [String: (from: UInt32, to: UInt32, map: [RoomPeerTransportKind: RoomPeerTransportStatus], stale: Bool)] = [:]
+        var edgeTransports: [String: (from: UInt32, to: UInt32, map: [RoomPeerTransportKind: (status: RoomPeerTransportStatus, conflict: Bool)], stale: Bool)] = [:]
         func statusRank(_ s: RoomPeerTransportStatus) -> Int {
             switch s {
             case .connected: return 3
@@ -756,14 +975,14 @@ enum RoomTopologyLiveAdapter {
                 let mapped: RoomPeerTransportStatus = link.state == "available"
                     ? .connected
                     : (link.state == "connecting" ? .degraded : .interrupted)
-                var entry = edgeTransports[key] ?? (low, high, [:], false)
+                let isConflict = link.state == "protocolConflict"
+                var entry = edgeTransports[key] ?? (low, high, [:], isStale)
                 if link.stale || isStale { entry.stale = true }
                 if let existing = entry.map[kind] {
-                    if statusRank(mapped) < statusRank(existing) {
-                        entry.map[kind] = mapped
-                    }
+                    let nextStatus = statusRank(mapped) < statusRank(existing.status) ? mapped : existing.status
+                    entry.map[kind] = (nextStatus, existing.conflict || isConflict)
                 } else {
-                    entry.map[kind] = mapped
+                    entry.map[kind] = (mapped, isConflict)
                 }
                 edgeTransports[key] = entry
             }
@@ -774,7 +993,7 @@ enum RoomTopologyLiveAdapter {
             .map { key, entry in
                 let sortedTransports = entry.map
                     .sorted { $0.key.sortOrder < $1.key.sortOrder }
-                    .map { RoomPeerTransport(kind: $0.key, status: $0.value) }
+                    .map { RoomPeerTransport(kind: $0.key, status: $0.value.status, conflict: $0.value.conflict) }
                 return RoomTopologyPeerLink(
                     id: key,
                     fromID: String(entry.from),
@@ -802,9 +1021,9 @@ enum RoomTopologyLiveAdapter {
             isStale: isStale,
             localMemberID: wire.localMemberID.map(String.init),
             viewerIsHost: viewerIsHost,
-            canAssignStations: canAssignStations,
-            canUnassignStations: isV2 && canAssignStations,
-            canKickMembers: canKickMembers,
+            canAssignStations: canAssignStations && !isStale,
+            canUnassignStations: isV2 && canAssignStations && !isStale,
+            canKickMembers: canKickMembers && !isStale,
             members: members,
             peerLinks: peerLinks
         )
@@ -906,7 +1125,7 @@ struct RoomTopologyLayout: Equatable, Sendable {
             let compactWide = safeWidth < 810
             let outerPad: CGFloat = compactWide ? 6 : 8
             outerRobotGap = compactWide ? 28 : 34
-            let allianceW: CGFloat = compactWide ? 116 : (safeWidth >= 1020 ? 144 : 128)
+            let allianceW: CGFloat = compactWide ? 116 : (safeWidth >= 1020 ? 144 : (safeWidth >= 860 ? 136 : 128))
             let allianceH: CGFloat = 356
             height = 468
             let allianceTop = ((height - allianceH) / 2).rounded()

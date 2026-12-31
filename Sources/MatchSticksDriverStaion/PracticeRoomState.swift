@@ -64,6 +64,7 @@ struct PracticeRoomMember: Identifiable, Equatable, Sendable {
     var presenceState: RoomPresenceState = .online
     var presenceEvidence: RoomEvidenceSource = .unavailable
     var presenceStale: Bool = false
+    var remoteEvidenceStale: Bool = false
     var robotState: RoomRobotConnectionState = .disconnected
     var robotMedium: RoomRobotLinkMedium = .none
     var robotEvidence: RoomEvidenceSource = .unavailable
@@ -76,6 +77,19 @@ struct PracticeRoomMember: Identifiable, Equatable, Sendable {
     var emergencyIncidentSequence: String? = nil
     var emergencyLastKnownState: RoomEmergencyLastKnown? = nil
     var isSimulated: Bool = true
+
+    var emergencyDisplayKind: RoomEmergencyDisplayKind {
+        RoomTopologyMember.classifyEmergencyDisplay(
+            state: emergencyState,
+            evidence: emergencyEvidence,
+            stale: emergencyStale
+        )
+    }
+
+    func hasStaleRemoteEvidence(localMemberID: String?) -> Bool {
+        let isLocal = (localMemberID != nil && id == localMemberID)
+        return !isLocal && (remoteEvidenceStale || presenceStale || robotStale || emergencyStale)
+    }
 }
 
 /// 联机练习房间状态管理器（SwiftUI 端 ADR-0031 P6）：
@@ -115,6 +129,7 @@ final class PracticeRoomState {
     private(set) var currentPhase: PracticeRoomPhase = .auto
     private(set) var participantIDs: [String] = []
     private(set) var activePreset: PracticeRoomSimulationPreset = .sixAllUnassigned
+    private(set) var previewTopologyOverride: RoomTopologySnapshot? = nil
 
     /// Fail-closed safety hook invoked whenever DSCore emits `.disableAndAbort`.
     /// Never called to enable the robot.
@@ -228,6 +243,9 @@ final class PracticeRoomState {
         if !isPreviewMode, let liveTopologyCache {
             return liveTopologyCache
         }
+        if isPreviewMode, let previewTopologyOverride {
+            return previewTopologyOverride
+        }
         return RoomTopologySnapshot(
             isSimulatedPreview: isPreviewMode,
             protocolKind: isPreviewMode ? .msrmV2 : .none,
@@ -239,27 +257,30 @@ final class PracticeRoomState {
             isStale: isHostLostOrStale,
             localMemberID: localMemberID,
             viewerIsHost: isHost,
-            canAssignStations: isHost && stage == .lobby,
-            canUnassignStations: isPreviewMode && isHost && stage == .lobby,
-            canKickMembers: isHost && stage == .lobby,
+            canAssignStations: isHost && stage == .lobby && !isHostLostOrStale,
+            canUnassignStations: isPreviewMode && isHost && stage == .lobby && !isHostLostOrStale,
+            canKickMembers: isHost && stage == .lobby && !isHostLostOrStale,
             members: members.map { member in
-                RoomTopologyMember(
+                let isLocal = member.id == localMemberID
+                let remoteStale = !isLocal && (member.remoteEvidenceStale || member.presenceStale || member.robotStale || member.emergencyStale)
+                return RoomTopologyMember(
                     id: member.id,
                     deviceID: member.deviceID,
                     name: member.name,
                     isHost: member.isHost,
-                    isLocal: member.id == localMemberID,
+                    isLocal: isLocal,
                     isSimulated: member.isSimulated,
                     platform: member.platform,
                     osFamily: member.osFamily,
                     osVersion: member.osVersion,
                     osDistribution: member.osDistribution,
                     station: member.station,
-                    isReady: member.isReady,
+                    isReady: !isHostLostOrStale && member.isReady,
                     roomConnected: member.roomConnected,
                     presenceState: member.presenceState,
                     presenceEvidence: member.presenceEvidence,
                     presenceStale: member.presenceStale,
+                    remoteEvidenceStale: remoteStale,
                     robotState: member.robotState,
                     robotMedium: member.robotMedium,
                     robotEvidence: member.robotEvidence,
@@ -354,6 +375,54 @@ final class PracticeRoomState {
         localMemberID = "ds-h"
         loadDemoRoom(preset: preset)
         applyPreset(preset)
+    }
+
+    /// Strictly preview/test-only: loads a read-only `RoomTopologySnapshot` (such as one decoded via
+    /// `RoomTopologyLiveAdapter.buildFromV2JSON`) into isolated preview mode without opening sockets
+    /// or touching live room transport / robot control.
+    func loadReadOnlyTopologyForPreview(_ snapshot: RoomTopologySnapshot) {
+        stopLiveTransports()
+        mode = .preview
+        resetState(preserveMode: true)
+        roomCode = snapshot.roomCode
+        stage = .lobby
+        isHost = snapshot.viewerIsHost
+        localMemberID = snapshot.localMemberID
+        isHostLostOrStale = snapshot.isStale
+        peerLinks = snapshot.peerLinks
+        members = snapshot.members.map { node in
+            PracticeRoomMember(
+                id: node.id,
+                deviceID: node.deviceID,
+                name: node.name,
+                isHost: node.isHost,
+                station: node.station,
+                isReady: !snapshot.isStale && node.isReady,
+                platform: node.platform,
+                osFamily: node.osFamily,
+                osVersion: node.osVersion,
+                osDistribution: node.osDistribution,
+                roomConnected: node.roomConnected,
+                presenceState: node.presenceState,
+                presenceEvidence: node.presenceEvidence,
+                presenceStale: node.presenceStale,
+                remoteEvidenceStale: node.hasStaleRemoteEvidence,
+                robotState: node.robotState,
+                robotMedium: node.robotMedium,
+                robotEvidence: node.robotEvidence,
+                robotStale: node.robotStale,
+                robotLabel: node.robotLabel,
+                emergencyState: node.emergencyState,
+                emergencyEvidence: node.emergencyEvidence,
+                emergencyStale: node.emergencyStale,
+                emergencyOriginMemberID: node.emergencyOriginMemberID,
+                emergencyIncidentSequence: node.emergencyIncidentSequence,
+                emergencyLastKnownState: node.emergencyLastKnownState,
+                isSimulated: node.isSimulated
+            )
+        }
+        previewTopologyOverride = snapshot
+        ensureValidSelectionAndPermissions()
     }
 
     func exitPreviewMode() {
@@ -894,6 +963,7 @@ final class PracticeRoomState {
                 presenceState: node.presenceState,
                 presenceEvidence: node.presenceEvidence,
                 presenceStale: node.presenceStale,
+                remoteEvidenceStale: node.remoteEvidenceStale,
                 robotState: node.robotState,
                 robotMedium: node.robotMedium,
                 robotEvidence: node.robotEvidence,
@@ -991,6 +1061,7 @@ final class PracticeRoomState {
 
     func applyPreset(_ preset: PracticeRoomSimulationPreset) {
         guard isPreviewMode, stage == .lobby else { return }
+        previewTopologyOverride = nil
         activePreset = preset
         isHostLostOrStale = false
         switch preset {
@@ -1107,7 +1178,7 @@ final class PracticeRoomState {
             list[1].station = .blue1
             list[1].isReady = false
             list[1].emergencyState = .latched
-            list[1].emergencyEvidence = .hostReport
+            list[1].emergencyEvidence = .freshHeartbeat
             list[1].emergencyOriginMemberID = 1
             list[1].emergencyIncidentSequence = "90071992547409931"
             list[1].emergencyLastKnownState = .latched
@@ -1115,9 +1186,10 @@ final class PracticeRoomState {
             list[2].station = .red2
             list[2].isReady = false
             list[2].roomConnected = false
-            list[2].presenceState = .unknown
-            list[2].presenceEvidence = .staleReport
-            list[2].presenceStale = true
+            list[2].presenceState = .offline
+            list[2].presenceEvidence = .hostReport
+            list[2].presenceStale = false
+            list[2].remoteEvidenceStale = true
             list[2].robotState = .unknown
             list[2].robotMedium = .unknown
             list[2].robotEvidence = .staleReport
@@ -1125,10 +1197,17 @@ final class PracticeRoomState {
             list[2].emergencyState = .unknown
             list[2].emergencyEvidence = .staleReport
             list[2].emergencyStale = true
+            list[2].emergencyOriginMemberID = 1
+            list[2].emergencyIncidentSequence = "90071992547409931"
             list[2].emergencyLastKnownState = .latched
 
             list[3].station = .blue2
             list[3].isReady = false
+            list[3].remoteEvidenceStale = true
+            list[3].robotState = .unknown
+            list[3].robotMedium = .unknown
+            list[3].robotEvidence = .staleReport
+            list[3].robotStale = true
             list[3].emergencyState = .unknown
             list[3].emergencyEvidence = .unavailable
             list[3].emergencyLastKnownState = nil
@@ -1151,7 +1230,28 @@ final class PracticeRoomState {
             list[5].emergencyEvidence = .unavailable
 
             members = list
-            peerLinks = Self.baseSixPeerLinks
+            peerLinks = [
+                RoomTopologyPeerLink(id: "ds-h-ds-a", fromID: "ds-h", toID: "ds-a", transports: [
+                    RoomPeerTransport(kind: .ethernet, status: .connected),
+                    RoomPeerTransport(kind: .wifi, status: .connected),
+                    RoomPeerTransport(kind: .bluetooth, status: .connected),
+                ]),
+                RoomTopologyPeerLink(id: "ds-h-ds-b", fromID: "ds-h", toID: "ds-b", transports: [
+                    RoomPeerTransport(kind: .ethernet, status: .interrupted),
+                    RoomPeerTransport(kind: .wifi, status: .interrupted, conflict: true),
+                ], isStale: true),
+                RoomTopologyPeerLink(id: "ds-h-ds-c", fromID: "ds-h", toID: "ds-c", transports: [
+                    RoomPeerTransport(kind: .ethernet, status: .connected),
+                    RoomPeerTransport(kind: .wifi, status: .degraded),
+                ]),
+                RoomTopologyPeerLink(id: "ds-h-ds-d", fromID: "ds-h", toID: "ds-d", transports: [
+                    RoomPeerTransport(kind: .bluetooth, status: .connected),
+                ]),
+                RoomTopologyPeerLink(id: "ds-h-ds-e", fromID: "ds-h", toID: "ds-e", transports: [
+                    RoomPeerTransport(kind: .wifi, status: .connected),
+                    RoomPeerTransport(kind: .bluetooth, status: .connected),
+                ]),
+            ]
             ensureValidSelectionAndPermissions()
 
         case .memberPerspective:
@@ -1172,6 +1272,7 @@ final class PracticeRoomState {
 
     func setSimulatedMemberCount(_ count: Int) {
         guard isPreviewMode, stage == .lobby else { return }
+        previewTopologyOverride = nil
         let clamped = max(1, min(6, count))
         let existingByID = Dictionary(uniqueKeysWithValues: members.map { ($0.id, $0) })
         var nextMembers: [PracticeRoomMember] = []
@@ -1294,6 +1395,7 @@ final class PracticeRoomState {
         liveLinkSummary = ""
         isHostLostOrStale = false
         liveTopologyCache = nil
+        previewTopologyOverride = nil
     }
 
     private static let baseSixMembers: [PracticeRoomMember] = [

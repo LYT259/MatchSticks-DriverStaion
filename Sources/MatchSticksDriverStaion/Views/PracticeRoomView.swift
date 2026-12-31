@@ -402,11 +402,12 @@ struct PracticeRoomView: View {
 
     private var roomCodeHeader: some View {
         let topo = room.topologySnapshot
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
+        return VStack(alignment: .leading, spacing: 6) {
+            PracticeRoomBadgeFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                 Text(tr("房间码"))
                     .font(.system(size: 12))
                     .foregroundStyle(DSTheme.textSecondary)
+                    .padding(.vertical, 3)
                 DSBadge(text: room.isHost ? tr("房主") : tr("参赛队员"),
                         color: DSTheme.accent,
                         symbol: room.isHost ? "crown.fill" : "person.fill")
@@ -421,9 +422,17 @@ struct PracticeRoomView: View {
                     if !room.boundEndpointDescription.isEmpty {
                         DSBadge(text: room.boundEndpointDescription, color: DSTheme.textSecondary)
                     }
-                    if topo.isStale {
-                        DSBadge(text: tr("数据已过期"), color: DSTheme.warning)
-                    }
+                } else if topo.protocolKind == .msrmV2 {
+                    DSBadge(text: tr("MSRM v2 房间"), color: DSTheme.textSecondary)
+                }
+                if topo.isStale {
+                    DSBadge(text: tr("数据已过期"), color: DSTheme.warning, symbol: "exclamationmark.triangle.fill")
+                } else if topo.hasStaleRemoteEvidence {
+                    DSBadge(
+                        text: PracticeRoomL10n.text(PracticeRoomL10n.staleRemoteEvidence),
+                        color: DSTheme.warning,
+                        symbol: "clock.badge.exclamationmark"
+                    )
                 }
             }
             Text(room.roomCode)
@@ -474,34 +483,48 @@ struct PracticeRoomView: View {
     }
 
     private func memberRow(_ member: PracticeRoomMember) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
+        let topo = room.topologySnapshot
+        let isLocal = room.localMember?.id == member.id
+        let hasStaleEvidence = member.hasStaleRemoteEvidence(localMemberID: room.localMemberID)
+        let emergencyKind = member.emergencyDisplayKind
+        let isLatched = emergencyKind == .localLatched || emergencyKind == .remoteLatched
+
+        return HStack(alignment: .center, spacing: 12) {
+            PracticeRoomBadgeFlowLayout(horizontalSpacing: 6, verticalSpacing: 4) {
                 HStack(spacing: 6) {
                     RoomPlatformGlyphView(platform: member.platform, size: 13)
                     Text(member.name)
                         .font(.system(size: 13, weight: .semibold))
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(1)
                     Text(member.platform.shortLabel)
                         .font(.caption)
                         .foregroundStyle(DSTheme.textSecondary)
-                    if member.isHost {
-                        DSBadge(text: tr("房主"), color: DSTheme.accent, symbol: "crown.fill")
-                    }
-                    if room.localMember?.id == member.id {
-                        DSBadge(text: tr("本机"), color: DSTheme.accent)
-                    }
-                    if member.isSimulated {
-                        DSBadge(text: tr("模拟"), color: DSTheme.warning, symbol: "sparkles")
-                    }
-                    if member.presenceState == .offline {
-                        DSBadge(text: tr("房间离线"), color: DSTheme.warning)
-                    } else if member.presenceState == .unknown {
-                        DSBadge(text: tr("在线状态未知"), color: DSTheme.textSecondary)
-                    }
+                }
+                .padding(.vertical, 2)
+                if member.isHost {
+                    DSBadge(text: tr("房主"), color: DSTheme.accent, symbol: "crown.fill")
+                }
+                if isLocal {
+                    DSBadge(text: tr("本机"), color: DSTheme.accent)
+                }
+                if member.isSimulated {
+                    DSBadge(text: tr("模拟"), color: DSTheme.warning, symbol: "sparkles")
+                }
+                if member.presenceState == .offline {
+                    DSBadge(text: tr("房间离线"), color: DSTheme.warning)
+                } else if member.presenceState == .unknown {
+                    DSBadge(text: tr("在线状态未知"), color: DSTheme.textSecondary)
+                }
+                if isLatched {
+                    DSBadge(text: tr("急停"), color: DSTheme.danger, symbol: "exclamationmark.octagon.fill")
+                } else if hasStaleEvidence {
+                    let staleText = (!topo.isStale && !member.presenceStale)
+                        ? PracticeRoomL10n.text(PracticeRoomL10n.staleRemoteEvidence)
+                        : tr("数据已过期")
+                    DSBadge(text: staleText, color: DSTheme.warning, symbol: "clock.badge.exclamationmark")
                 }
             }
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
             memberStation(member)
             readyBadge(member)
             if room.isHost, !member.isHost {
@@ -601,14 +624,16 @@ struct PracticeRoomView: View {
     }
 
     private var readyButton: some View {
-        Button {
+        let isStale = room.isHostLostOrStale || room.topologySnapshot.isStale
+        let isLocalReady = !isStale && (room.localMember?.isReady == true)
+        return Button {
             room.toggleLocalReady()
         } label: {
-            Label(room.localMember?.isReady == true ? tr("取消准备") : tr("准备就绪"),
-                  systemImage: room.localMember?.isReady == true ? "xmark.circle" : "checkmark.circle")
+            Label(isLocalReady ? tr("取消准备") : tr("准备就绪"),
+                  systemImage: isLocalReady ? "xmark.circle" : "checkmark.circle")
         }
-        .buttonStyle(DSActionStyle(color: DSTheme.success, prominent: room.localMember?.isReady != true))
-        .disabled(room.localMember == nil || room.isHostLostOrStale)
+        .buttonStyle(DSActionStyle(color: DSTheme.success, prominent: !isLocalReady))
+        .disabled(room.localMember == nil || isStale)
     }
 
     @ViewBuilder
@@ -1014,7 +1039,7 @@ struct PracticeRoomView: View {
     }
 
     private func readyBadge(_ member: PracticeRoomMember) -> some View {
-        let isReady = member.isReady
+        let isReady = !room.topologySnapshot.isStale && member.isReady
         return DSBadge(
             text: isReady ? tr("已准备") : tr("未准备"),
             color: isReady ? DSTheme.success : DSTheme.textSecondary,

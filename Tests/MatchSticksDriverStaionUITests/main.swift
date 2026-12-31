@@ -289,6 +289,16 @@ struct UIStateTests {
             finish("MatchSticks Driver Station practice room state")
         }
 
+        if let index = CommandLine.arguments.firstIndex(of: "--room-snapshots"), index + 1 < CommandLine.arguments.count {
+            let directory = URL(fileURLWithPath: CommandLine.arguments[index + 1], isDirectory: true)
+            let result = renderPracticeRoomVisualSnapshots(into: directory)
+            var failed = result.failed
+            failed += TestSettingsSuite.deleteAll().map { "测试设置未释放：\($0)" }
+            print("Practice room snapshots: \(result.written) written, \(failed.count) failed → \(directory.path)")
+            for failure in failed { print("FAIL: \(failure)") }
+            exit(failed.isEmpty ? 0 : 1)
+        }
+
         if windowedOnly {
             UITestDataIsolation.checks(check)
             runLanguageGroup("miniDriverStationPresenterTests") { miniDriverStationPresenterTests(check) }
