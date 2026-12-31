@@ -259,6 +259,33 @@ mod tests {
         }
     }
 
+    /// #616：`windows.rs` 里 watcher 安装、旧 Stopped 清理与后台重启都必须按 scan_gen 对号。
+    #[test]
+    fn windows_source_binds_watcher_lifecycle_and_launch_failures_to_scan_generation() {
+        let src = include_str!("../windows.rs").replace("\r\n", "\n");
+        let src = src.as_str();
+        let launch_start = src.find("    fn launch_watcher(&self, target_guid: GUID, scan_gen: u64) -> bool {").unwrap();
+        let launch_end = src[launch_start..].find("    fn on_watcher_stopped(").unwrap() + launch_start;
+        let launch_body = &src[launch_start..launch_end];
+        assert!(
+            launch_body.matches("self.core.scan_is_live(scan_gen)").count() >= 2,
+            "launch_watcher must check scan_is_live before taking the old watcher and again before installing"
+        );
+        assert!(launch_body.contains("guard.watcher_gen = Some(scan_gen)"));
+
+        let stopped_start = src.find("    fn on_watcher_stopped(").unwrap();
+        let stopped_end = src[stopped_start..].find("    fn schedule_scan_restart(").unwrap() + stopped_start;
+        let stopped_body = &src[stopped_start..stopped_end];
+        let gate_at = stopped_body.find("if guard.watcher_gen == Some(scan_gen) {").unwrap();
+        let clear_at = stopped_body.find("guard.watcher = None;").unwrap();
+        assert!(gate_at < clear_at, "on_watcher_stopped must only clear a watcher cache owned by scan_gen");
+
+        assert!(src.contains("self.core.scan_launch_failed(scan_gen, true);"));
+        assert!(src.contains("self.core.scan_launch_failed(scan_gen, false);"));
+        assert!(!src.contains("self.core.scan_launch_failed(true)"));
+        assert!(!src.contains("self.core.scan_launch_failed(false)"));
+    }
+
     #[test]
     fn parse_uuid_handles_formats_and_rejects_garbage_without_panic() {
         let expected: ServiceId = 0x0747_efea_4b19_54f9_b3ab_2bb9_2058_3bd7;

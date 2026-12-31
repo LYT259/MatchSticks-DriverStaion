@@ -900,10 +900,11 @@ struct WinState {
     notify_local: Option<GattLocalCharacteristic>,
     write_token: Option<i64>,
     sub_token: Option<i64>,
-    // Central scanner. 扫描代次与地址簿在核心里；这里只有 watcher 和它的回调。
+    // Central scanner. 扫描代次与地址簿在核心里；这里只有 watcher 和它的回调，以及这份 watcher 属于哪一代。
     watcher: Option<BluetoothLEAdvertisementWatcher>,
     watcher_received_token: Option<i64>,
     watcher_stopped_token: Option<i64>,
+    watcher_gen: Option<u64>,
     scanning_uuid: Option<GUID>,
 }
 
@@ -981,6 +982,7 @@ impl WindowsBleBackend {
             watcher: None,
             watcher_received_token: None,
             watcher_stopped_token: None,
+            watcher_gen: None,
             scanning_uuid: None,
         }));
 
@@ -1164,16 +1166,16 @@ impl WindowsBleBackend {
         let Some(scan_gen) = self.core.restart_scan(target_guid.to_u128()) else {
             return false;
         };
-        // 没起来就保留「是被系统停的」这个记号，后台恢复还能再试一次。
+        // 没起来就保留「是被系统停的」这个记号，后台恢复还能再试一次；代次对不上时核心忽略这次回写（#616）。
         let launched = self.launch_watcher(target_guid, scan_gen);
         if !launched {
-            self.core.scan_launch_failed(true);
+            self.core.scan_launch_failed(scan_gen, true);
         }
         launched
     }
 
     /// 起一个绑定到 `scan_gen` 这一代的 watcher。两个调用方（明确开始、自动重启）只差在
-    /// 代次从哪来；失败时各自决定这一代怎么作废。
+    /// 代次从哪来；失败时各自决定这一代怎么作废。安装前后都核对核心代次，过期任务绝不碰新一代 watcher（#616）。
     fn launch_watcher(&self, target_guid: GUID, scan_gen: u64) -> bool {
         if self.adapter_state() != BleAdapterState::PoweredOn {
             let _ = self.events.send(BlePlatformEvent::Log(
@@ -1184,10 +1186,11 @@ impl WindowsBleBackend {
         let Some(uuids) = self.char_uuids_for_service(target_guid) else {
             return false;
         };
-        // 上一代 watcher 的句柄如果还在，先注销掉；核心里那一代已经作废。
+        // 上一代 watcher 的句柄如果还在，先注销掉；但前提仍是 `scan_gen` 还在核心活着，
+        // 否则后台迟到的重启会把上层刚装好的新 watcher 摘掉。
         let retired = {
             let mut guard = lock_win_state(&self.state);
-            if guard.shut_down {
+            if guard.shut_down || !self.core.scan_is_live(scan_gen) {
                 return false;
             }
             (
@@ -1291,16 +1294,26 @@ impl WindowsBleBackend {
 
         match setup {
             Ok((watcher, r_token, s_token)) => {
-                let mut guard = lock_win_state(&self.state);
-                if guard.shut_down {
-                    drop(guard);
-                    retire_watcher(Some(watcher), Some(r_token), Some(s_token));
-                    return false;
-                }
-                guard.watcher = Some(watcher);
-                guard.watcher_received_token = Some(r_token);
-                guard.watcher_stopped_token = Some(s_token);
-                guard.scanning_uuid = Some(target_guid);
+                let old = {
+                    let mut guard = lock_win_state(&self.state);
+                    if guard.shut_down || !self.core.scan_is_live(scan_gen) {
+                        drop(guard);
+                        retire_watcher(Some(watcher), Some(r_token), Some(s_token));
+                        return false;
+                    }
+                    let old = (
+                        guard.watcher.take(),
+                        guard.watcher_received_token.take(),
+                        guard.watcher_stopped_token.take(),
+                    );
+                    guard.watcher = Some(watcher);
+                    guard.watcher_received_token = Some(r_token);
+                    guard.watcher_stopped_token = Some(s_token);
+                    guard.watcher_gen = Some(scan_gen);
+                    guard.scanning_uuid = Some(target_guid);
+                    old
+                };
+                retire_watcher(old.0, old.1, old.2);
                 true
             }
             Err(e) => {
@@ -1312,7 +1325,7 @@ impl WindowsBleBackend {
         }
     }
 
-    /// watcher 被系统异常停掉（核心已经把这一代作废）：清掉 watcher 缓存，然后——
+    /// watcher 被系统异常停掉（核心已经把这一代作废）：清掉属于这一代的 watcher 缓存，然后——
     /// - 错误本身说明适配器不可用（射频被关 / 被策略禁用 / 不支持）：直接按它上报适配器状态；
     /// - 其余情况（没带错误、资源被占、未知错误）：先重探射频、按真实状态上报（射频关了上层
     ///   就此停掉假扫描），射频仍然开着就按退避自动重启 watcher。
@@ -1323,11 +1336,19 @@ impl WindowsBleBackend {
             if guard.shut_down {
                 return;
             }
-            // watcher 已经自己停了：丢掉句柄与回调登记，不再 Stop，也不在它自己的回调里注销它。
-            guard.scanning_uuid = None;
-            guard.watcher = None;
-            guard.watcher_received_token = None;
-            guard.watcher_stopped_token = None;
+            // 只有缓存里那份 watcher 确实属于 `scan_gen` 才清缓存；若上层已装好更新一代，绝不清新 watcher（#616）。
+            // watcher 已经自己停了：丢掉句柄与回调引用，不再 Stop，也不在它自己的回调里注销它。
+            if guard.watcher_gen == Some(scan_gen) {
+                guard.scanning_uuid = None;
+                guard.watcher = None;
+                guard.watcher_received_token = None;
+                guard.watcher_stopped_token = None;
+                guard.watcher_gen = None;
+            }
+        }
+        if !self.core.scan_was_aborted() {
+            // 上层在 `scan_stopped` 作废这一代之后已经另外开扫或主动停扫：按上层意图来，不再重启。
+            return;
         }
         if let Some(state) = kind.adapter_state() {
             self.core.adapter_state_changed(state);
@@ -1347,6 +1368,9 @@ impl WindowsBleBackend {
         let events = self.events.clone();
         let submitted = self.core.offload(Box::new(move || {
             let Some(backend) = weak_self.upgrade() else { return };
+            if !core.scan_was_aborted() {
+                return;
+            }
             // 先弄清射频的真实状态：关了就上报，不会再重启。
             let state = backend.read_radio_state();
             core.adapter_state_changed(state);
@@ -1372,7 +1396,9 @@ impl WindowsBleBackend {
                     )));
                     return;
                 }
-                if !backend.core.scan_was_aborted() {
+                if !backend.core.scan_was_aborted()
+                    || backend.core.adapter_state() != BleAdapterState::PoweredOn
+                {
                     return;
                 }
             }
@@ -1765,7 +1791,7 @@ impl BlePlatformBackend for WindowsBleBackend {
         };
         let launched = self.launch_watcher(target_guid, scan_gen);
         if !launched {
-            self.core.scan_launch_failed(false);
+            self.core.scan_launch_failed(scan_gen, false);
         }
         launched
     }
@@ -1777,6 +1803,7 @@ impl BlePlatformBackend for WindowsBleBackend {
         let retired = {
             let mut guard = lock_win_state(&self.state);
             guard.scanning_uuid = None;
+            guard.watcher_gen = None;
             (
                 guard.watcher.take(),
                 guard.watcher_received_token.take(),

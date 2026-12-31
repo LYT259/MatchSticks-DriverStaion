@@ -192,10 +192,10 @@ fn only_an_aborted_scan_is_restarted_and_never_after_the_user_intervenes() {
     // watcher 没起来：保留「被系统停的」记号时后台恢复还能再试；上层明确要求的那次失败后就不保留。
     assert!(rig.core.scan_stopped(second));
     let third = rig.core.restart_scan(SERVICE).unwrap();
-    rig.core.scan_launch_failed(true);
+    assert!(rig.core.scan_launch_failed(third, true));
     assert!(!rig.core.scan_is_live(third));
-    let _fourth = rig.core.restart_scan(SERVICE).expect("the aborted mark was kept");
-    rig.core.scan_launch_failed(false);
+    let fourth = rig.core.restart_scan(SERVICE).expect("the aborted mark was kept");
+    assert!(rig.core.scan_launch_failed(fourth, false));
     assert_eq!(rig.core.restart_scan(SERVICE), None, "a failed explicit start is not retried");
 
     // 异常停止后上层主动停扫或另外开扫：按上层的意图来，不再自动重启。
@@ -211,6 +211,62 @@ fn only_an_aborted_scan_is_restarted_and_never_after_the_user_intervenes() {
     assert_eq!(rig.core.restart_scan(SERVICE), None, "the user already started a new scan");
     rig.core.shutdown();
     assert!(rig.core.scan_stopped(_seventh) == false, "nothing is abnormal after shutdown");
+}
+
+// ---------------------------------------------------------------------------
+// #616：过期的异步启动失败绝不取消新一代扫描，也绝不重新激活已主动停掉的扫描
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_stale_launch_failure_never_cancels_a_newer_live_scan() {
+    let rig = central();
+    let first = rig.scan();
+    assert!(rig.core.scan_stopped(first));
+    let second = rig.core.restart_scan(SERVICE).expect("aborted scan restarts");
+
+    // 第 2 代还在创建 watcher 期间：上层先主动停扫、记录新请求，再开第 3 代。
+    rig.core.stop_scan();
+    rig.core.note_scan_requested();
+    let third = rig.scan();
+    assert!(third > second && rig.core.scan_is_live(third), "gen {third} is live");
+
+    // 第 2 代迟到的启动失败现在才到。
+    assert!(!rig.core.scan_launch_failed(second, true), "stale gen failure is rejected");
+    assert!(
+        rig.core.scan_is_live(third),
+        "a stale gen-{second} launch failure must never cancel live gen {third}"
+    );
+    assert!(!rig.core.scan_is_live(second), "old gen {second} stays dead");
+
+    // 第 3 代的发现照常上报。
+    rig.discover(third, A);
+    let peer = rig.core.peer_id_for_addr(A).unwrap();
+    rig.expect_discovered(peer);
+    rig.settled();
+}
+
+#[test]
+fn a_stale_launch_failure_never_revives_a_stopped_scan() {
+    let rig = central();
+    let first = rig.scan();
+    assert!(rig.core.scan_stopped(first));
+    let second = rig.core.restart_scan(SERVICE).expect("aborted scan restarts");
+
+    // 第 2 代还在创建 watcher 期间上层主动停扫。
+    rig.core.stop_scan();
+    assert!(!rig.core.scan_is_live(second));
+    assert_eq!(rig.core.restart_scan(SERVICE), None, "stopped by user: no auto restart");
+
+    // 第 2 代迟到的启动失败不得把 aborted 重新置回 true。
+    assert!(!rig.core.scan_launch_failed(second, true), "stale gen failure is rejected");
+    assert!(!rig.core.scan_is_live(second), "stopped scan stays inactive");
+    assert_eq!(
+        rig.core.restart_scan(SERVICE),
+        None,
+        "a late launch failure from gen {second} must not re-arm auto restart"
+    );
+    rig.quiet("no scan event is resurrected");
+    rig.settled();
 }
 
 // ---------------------------------------------------------------------------
