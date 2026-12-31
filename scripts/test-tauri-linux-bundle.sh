@@ -14,7 +14,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
+# 隔离外层环境（如 validate-all.sh 导出的 Linux 远端工具链路径），避免污染离线测试与默认 --dry-run 计划
+unset MATCHSTICKS_DS_LINUX_SWIFT_BIN MDS_READELF_BIN MDS_LDD_BIN
 source scripts/exit-guard.sh
+
+run_build_isolated() {
+    env -u MATCHSTICKS_DS_LINUX_SWIFT_BIN -u MDS_READELF_BIN -u MDS_LDD_BIN \
+        bash scripts/build-tauri-linux.sh "$@"
+}
 
 WORK=""
 cleanup() {
@@ -166,7 +173,7 @@ fi
 
 dry_out_dir="${WORK}/never-created-dry-run-dir"
 dry_json="${WORK}/dry-run.json"
-if bash scripts/build-tauri-linux.sh --dry-run --profile debug --skip-web --out-dir "${dry_out_dir}" --json > "${dry_json}"; then
+if run_build_isolated --dry-run --profile debug --skip-web --out-dir "${dry_out_dir}" --json > "${dry_json}"; then
     if [ ! -e "${dry_out_dir}" ] && node -e '
         const fs = require("node:fs");
         const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
@@ -184,7 +191,7 @@ else
 fi
 
 dry_default_json="${WORK}/dry-default.json"
-if bash scripts/build-tauri-linux.sh --dry-run --json > "${dry_default_json}"; then
+if run_build_isolated --dry-run --json > "${dry_default_json}"; then
     if node -e '
         const fs = require("node:fs");
         const raw = fs.readFileSync(process.argv[1], "utf8");
@@ -198,6 +205,52 @@ if bash scripts/build-tauri-linux.sh --dry-run --json > "${dry_default_json}"; t
     fi
 else
     bad "默认 --dry-run --json 失败"
+fi
+
+dry_isolated_json="${WORK}/dry-isolated.json"
+if (
+    export MATCHSTICKS_DS_LINUX_SWIFT_BIN="/home/example/swift"
+    export MDS_READELF_BIN="/home/example/readelf"
+    export MDS_LDD_BIN="/home/example/ldd"
+    run_build_isolated --dry-run --json
+) > "${dry_isolated_json}"; then
+    if node -e '
+        const fs = require("node:fs");
+        const raw = fs.readFileSync(process.argv[1], "utf8");
+        const data = JSON.parse(raw);
+        const byId = Object.fromEntries(data.stages.map((s) => [s.id, s.command]));
+        if (data.ok !== true || data.mode !== "dry-run") process.exit(1);
+        if (byId.swift !== "swift build -c release --product DSCoreFFI") process.exit(2);
+        if (!byId.verify.includes("--readelf readelf --ldd ldd")) process.exit(3);
+        if (/\/Users\/|\/home\//.test(raw)) process.exit(4);
+    ' "${dry_isolated_json}"; then
+        ok "外层含 /home/example/* 工具链变量时，隔离默认 --dry-run --json 不受污染"
+    else
+        bad "隔离默认 --dry-run --json 仍受外层工具链环境变量污染"
+    fi
+else
+    bad "隔离默认 --dry-run --json 回归用例失败"
+fi
+
+dry_override_json="${WORK}/dry-override.json"
+if MATCHSTICKS_DS_LINUX_SWIFT_BIN="/opt/custom-swift/bin/swift" \
+    MDS_READELF_BIN="/opt/custom-binutils/bin/readelf" \
+    MDS_LDD_BIN="/opt/custom-libc/bin/ldd" \
+    bash scripts/build-tauri-linux.sh --dry-run --json > "${dry_override_json}"; then
+    if node -e '
+        const fs = require("node:fs");
+        const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+        const byId = Object.fromEntries(data.stages.map((s) => [s.id, s.command]));
+        if (data.ok !== true || data.mode !== "dry-run") process.exit(1);
+        if (byId.swift !== "/opt/custom-swift/bin/swift build -c release --product DSCoreFFI") process.exit(2);
+        if (!byId.verify.includes("--readelf /opt/custom-binutils/bin/readelf --ldd /opt/custom-libc/bin/ldd")) process.exit(3);
+    ' "${dry_override_json}"; then
+        ok "显式向 build-tauri-linux.sh 传入 MATCHSTICKS_DS_LINUX_SWIFT_BIN/MDS_READELF_BIN/MDS_LDD_BIN 仍正常生效"
+    else
+        bad "显式工具链环境变量覆盖未在 build-tauri-linux.sh --dry-run --json 中生效"
+    fi
+else
+    bad "显式工具链环境变量覆盖 --dry-run --json 失败"
 fi
 
 echo "-- [3/5] 暂存 + SHA-256 + mock readelf/ldd 正向闭环与 --verify-only --"
