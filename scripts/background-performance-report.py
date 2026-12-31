@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import math
 from pathlib import Path
+
+
+def _reject_non_finite_constant(value):
+    raise ValueError(f"non-finite JSON number: {value}")
 
 
 def udp_intervals(records):
@@ -129,9 +134,9 @@ def load_resources(path):
     resources = []
     for line in lines:
         try:
-            entry = json.loads(line)
-        except json.JSONDecodeError as error:
-            return None, [f"resource sample is invalid JSON: {error}"]
+            entry = json.loads(line, parse_constant=_reject_non_finite_constant)
+        except (json.JSONDecodeError, ValueError) as error:
+            return None, [f"resource sample is invalid: {error}"]
         if not isinstance(entry, dict):
             return None, ["resource sample is not a JSON object"]
         resources.append(entry)
@@ -148,10 +153,22 @@ def resource_integrity_errors(resources, window_start_epoch, window_end_epoch):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             errors.append(f"resource sample {index} has non-numeric at")
             return errors
+        if not math.isfinite(value):
+            errors.append(f"resource sample {index} has non-finite at")
+            return errors
+        if value < 0:
+            errors.append(f"resource sample {index} has negative at")
+            return errors
         for field in ("loadAverage1", "processCpuPercentSum"):
             metric = sample.get(field)
             if isinstance(metric, bool) or not isinstance(metric, (int, float)):
                 errors.append(f"resource sample {index} has non-numeric {field}")
+                return errors
+            if not math.isfinite(metric):
+                errors.append(f"resource sample {index} has non-finite {field}")
+                return errors
+            if metric < 0:
+                errors.append(f"resource sample {index} has negative {field}")
                 return errors
         times.append(float(value))
     if not times:
@@ -262,8 +279,9 @@ def report(args):
         summary["classification"] = "passed"
     summary["diagnosticErrors"] = diagnostic_errors
     summary["errors"] = diagnostic_errors + performance_errors
-    args.output.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    payload = json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    args.output.write_text(payload)
+    print(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False))
     if summary["classification"] == "resource-insufficient":
         return 75
     return 1 if summary["errors"] else 0

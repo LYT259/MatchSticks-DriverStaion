@@ -295,6 +295,110 @@ run_resource_case big-gap "$RBASE/big-gap.jsonl" 1 diagnostic-incomplete
 run_resource_case backwards "$RBASE/backwards.jsonl" 1 diagnostic-incomplete
 run_resource_case bad-json "$RBASE/bad-json.jsonl" 1 diagnostic-incomplete
 
+# #640：非有限（NaN/Infinity/-Infinity）与负数资源样本必须被拒收——diagnostic-incomplete、rc=1，
+# 且落盘的 summary.json 保持严格 RFC 8259（不允许裸 NaN/Infinity token）。
+python3 - "$RBASE" <<'PY'
+import json
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+rs = 1700000000
+re_ = rs + 185
+full = list(range(rs, re_ + 1))
+valid = [{"at": t, "loadAverage1": 3.0, "processCpuPercentSum": 120.0} for t in full]
+body = "".join(json.dumps(row) + "\n" for row in valid)
+
+
+def replace_row(needle_row, replacement_text):
+    needle = json.dumps(needle_row) + "\n"
+    assert body.count(needle) == 1, body.count(needle)
+    return body.replace(needle, replacement_text + "\n", 1)
+
+
+sample = valid[10]
+(root / "nan-at.jsonl").write_text(
+    replace_row(sample, '{"at": NaN, "loadAverage1": 3.0, "processCpuPercentSum": 120.0}'))
+(root / "inf-load.jsonl").write_text(
+    replace_row(sample, '{"at": %d, "loadAverage1": Infinity, "processCpuPercentSum": 120.0}' % sample["at"]))
+(root / "neginf-cpu.jsonl").write_text(
+    replace_row(sample, '{"at": %d, "loadAverage1": 3.0, "processCpuPercentSum": -Infinity}' % sample["at"]))
+neg = [{"at": t, "loadAverage1": -5.0, "processCpuPercentSum": -10.0} for t in full]
+(root / "neg-metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in neg))
+neg_at = [dict(row) for row in valid]
+neg_at[10] = {"at": -1.0, "loadAverage1": 3.0, "processCpuPercentSum": 120.0}
+(root / "neg-at.jsonl").write_text("".join(json.dumps(row) + "\n" for row in neg_at))
+PY
+
+run_nonfinite_case() { # $1=名称 $2=资源文件路径；期望 rc=1、diagnostic-incomplete、输出严格 RFC 8259
+    local name="$1"
+    local res="$2"
+    local out="$RBASE/${name}.summary.json"
+    local rc
+    set +e
+    python3 scripts/background-performance-report.py \
+        --stats-file "$RBASE/stats.jsonl" \
+        --log-file "$RBASE/app.log" \
+        --stats-start-line 0 \
+        --log-start-line 0 \
+        --final-log-start-line 0 \
+        --require-packet-trace \
+        --resource-file "$res" \
+        --resource-window-start-epoch "$RS" \
+        --resource-window-end-epoch "$RE" \
+        --logical-cpu-count 10 \
+        --controlled-load-workers 0 \
+        --output "$out" >"$RBASE/${name}.out" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -eq 1 ] || { echo "#640 用例 $name 退出码期望 1，实际 $rc" >&2; cat "$RBASE/${name}.out" >&2; exit 1; }
+    python3 - "$out" "$name" <<'PY'
+import json
+import math
+import sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text()
+name = sys.argv[2]
+
+
+def reject(value):
+    raise ValueError("non-finite token %r" % value)
+
+
+summary = json.loads(text, parse_constant=reject)
+assert summary["classification"] == "diagnostic-incomplete", (name, summary["classification"])
+assert summary["diagnosticErrors"], (name, summary)
+
+
+def walk(value):
+    if isinstance(value, float):
+        assert math.isfinite(value), (name, value)
+    elif isinstance(value, list):
+        for item in value:
+            walk(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            walk(item)
+
+
+walk(summary)
+PY
+}
+
+run_nonfinite_case nan-at "$RBASE/nan-at.jsonl"
+run_nonfinite_case inf-load "$RBASE/inf-load.jsonl"
+run_nonfinite_case neginf-cpu "$RBASE/neginf-cpu.jsonl"
+run_nonfinite_case neg-metrics "$RBASE/neg-metrics.jsonl"
+run_nonfinite_case neg-at "$RBASE/neg-at.jsonl"
+python3 - "$RBASE/neg-metrics.summary.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+summary = json.loads(Path(sys.argv[1]).read_text())
+assert summary["loadAverage1Max"] == -5, summary
+assert summary["processCpuPercentSumMax"] == -10, summary
+PY
+echo "  ✓ #640 非有限/负数资源样本全部 diagnostic-incomplete（rc=1），summary.json 无裸 NaN/Infinity"
+
 python3 - <<'PY'
 from pathlib import Path
 script = Path("scripts/test-background-performance.sh").read_text()

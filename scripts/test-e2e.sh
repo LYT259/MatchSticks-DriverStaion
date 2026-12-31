@@ -19,7 +19,7 @@
 #      恰好收到 1 份且 id 与本地记录一致，Outbox 清空。
 # 全部产物来自 build-app.sh 打出的 .app（含包内 MatchSticksDriverStaionSim）。
 #
-# 隔离与清理：每次运行 mktemp 独立 WORK；前置发现已有的 MatchSticksDriverStaion /
+# 隔离与清理：每次运行 mktemp 独立 WORK；拿锁后发现已有的 MatchSticksDriverStaion /
 # MatchSticksDriverStation / MatchSticksDS / GHDS / 模拟器进程直接退出报告（旧进程名仅用于冲突
 # 检测），绝不 pkill -x 或按宽匹配抢占；结束只清理由本脚本记录的 PID 或唯一 WORK 路径下的进程。
 # 测试设置只写 org.ghfrc.driverstation.test.* suite。
@@ -27,7 +27,8 @@
 # 失败诊断（#450）：只有完整跑到末尾才置 E2E_SUCCEEDED=1；任何失败、信号中断或未跑完末尾的退出，
 # cleanup 在删掉临时 WORK 之前先把 e2e.log、全部 .mssession、替身接收端记录转存到 $TMPDIR 下独立的
 # matchsticks-e2e-failure.* 目录（0700），并把触发 autoDisabled / 看门狗的关键行与 end 行打印到 stderr。
-# 预检阶段（WORK 尚未创建，如端口被别的会话占用）不产生保留目录。进程、测试设置 suite、端口锁在成败两路都照常清理；
+# 拿锁前的准备阶段（WORK 尚未创建）不产生保留目录；拿锁后的进程/端口冲突照常转存失败诊断。
+# 进程、测试设置 suite、端口锁在成败两路都照常清理；
 # 成功路径零残留，也不会产生失败诊断目录。
 #
 # 屏幕与声音（AGENTS.md「工作流」）：被测 App 以 MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin 启动，
@@ -203,10 +204,7 @@ e2e_emit_metric() { # $1=phase $2=duration_ms
     return 0
 }
 
-# 拿锁前先做一次只读预检（快速失败、不占锁做构建）；构建在锁前完成，锁内临近启动还会再复查。
-require_no_existing_processes
-require_fixed_ports_free
-
+# 构建在锁前完成；进程/端口冲突只在拿锁之后复查（#642：锁前不得因其他会话合法持锁运行而失败）。
 WORK="$(mktemp -d "$TMP_BASE/matchsticks-driver-staion-packaged-e2e.XXXXXX")"
 SUPPORT_ROOT="$WORK/support"
 mkdir -p "$SUPPORT_ROOT"
