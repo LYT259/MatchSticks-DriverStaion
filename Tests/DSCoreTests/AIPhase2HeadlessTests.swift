@@ -1802,11 +1802,9 @@ func aiP2RunStepLifecycleTests() {
     }
 
     // 原调用方主动中止准备中的流：同样是已登记试验的停止。
-    // #643：caller abort 的零误使能与失能契约全部钉死并加强（收发屏障前后读数 + isEnabledNow + 控制面状态），
-    // 控制面终止原因钉死 lastEnd.session_ended（abort() 同步写好后才返回）。
-    // 终帧 reason 在生产竞态（AIRunStepEngine.step():515→516 被 abort() 的 finishRunStep 提前清掉 runStepOwner 时
-    // 报 run_step_not_active，证据与修法见 https://github.com/LYT259/MatchSticks-DriverStaion/issues/643#issuecomment-8241248660）修复前不在此断言；不把 run_step_not_active 写成预期，
-    // 终帧 session_ended 归因由下方 sessionEnded 路径继续严格断言。生产修复后此处可直接恢复 final.reason 断言。
+    // #643：生产侧已在 AIRunStepEngine.abort()/finish() 消除 runStepOwner 清空与 step() 检查之间的归因竞态，
+    // 这里严格同时断言终帧（status=aborted / code=TIMEOUT_AUTO_DISABLED / reason=session_ended）、
+    // 控制面 lastEnd 以及零误使能收发屏障；再做一轮紧密并发回归确认不退化为 run_step_not_active。
     do {
         guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(), session: "caller") else {
             check(false, "#370/#371: the caller-abort run starts")
@@ -1819,8 +1817,10 @@ func aiP2RunStepLifecycleTests() {
         let final = aiP2LifecycleFinal(stream)
         let after = aiP2AccountedEnabledPackets(robot)
         check(final != nil && final?["status"].stringValue == "aborted"
+              && final?["code"].stringValue == "TIMEOUT_AUTO_DISABLED"
+              && final?["reason"].stringValue == "session_ended"
               && robot.enabledPacketCount == before && after == before && !robot.isEnabledNow,
-              "caller abort ends the settling run without enabling (barrier \(before) -> \(after), finalCount \(robot.enabledPacketCount), final=\(String(describing: final)))")
+              "caller abort ends the settling run with session_ended and without enabling (barrier \(before) -> \(after), finalCount \(robot.enabledPacketCount), final=\(String(describing: final)))")
         let status = host.statusSnapshot()
         let control = status["control"]
         let lastEnd = status["lastEnd"]
@@ -1829,6 +1829,57 @@ func aiP2RunStepLifecycleTests() {
               && lastEnd["reason"].stringValue == "session_ended"
               && lastEnd["code"].stringValue == "TIMEOUT_AUTO_DISABLED",
               "caller abort keeps session_ended lastEnd and disabled idle control (control=\(control), lease=\(status["lease"]), lastEnd=\(lastEnd))")
+    }
+
+    // #643 回归：高密交错调用 startControlStream + abort()（覆盖 0..2ms 极短窗口），终帧始终归因到 session_ended，
+    // 绝不再漏出次生的 run_step_not_active，也不得丢失终帧或产生误使能包。
+    do {
+        let burstBefore = aiP2AccountedEnabledPackets(robot)
+        var nonSessionEnded = 0
+        var sampleBadFinal: String = ""
+        for i in 0..<40 {
+            guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(settleTicks: 10), session: "caller-race-\(i)") else {
+                check(false, "#643 burst[\(i)]: run.step starts")
+                break
+            }
+            if i % 4 == 1 { Thread.sleep(forTimeInterval: 0.0005) }
+            else if i % 4 == 2 { Thread.sleep(forTimeInterval: 0.001) }
+            else if i % 4 == 3 { Thread.sleep(forTimeInterval: 0.002) }
+            stream.abort()
+            let final = aiP2LifecycleFinal(stream)
+            if final?["status"].stringValue != "aborted"
+                || final?["code"].stringValue != "TIMEOUT_AUTO_DISABLED"
+                || final?["reason"].stringValue != "session_ended" {
+                nonSessionEnded += 1
+                if sampleBadFinal.isEmpty { sampleBadFinal = "iter=\(i) final=\(String(describing: final))" }
+            }
+        }
+        let burstAfter = aiP2AccountedEnabledPackets(robot)
+        check(nonSessionEnded == 0 && burstAfter == burstBefore && !robot.isEnabledNow,
+              "#643: 40 rapid caller aborts always emit session_ended without enabling (bad=\(nonSessionEnded) \(sampleBadFinal), enabled \(burstBefore)->\(burstAfter))")
+    }
+
+    // #643 回归：外部 halt 先到再并发 caller abort，控制面先登记的 ABORTED_BY_HUMAN 停止原因不得被 session_ended 覆盖。
+    do {
+        var lostHaltReason = 0
+        var sampleBad: String = ""
+        for i in 0..<10 {
+            guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(settleTicks: 10), session: "halt-abort-\(i)") else {
+                check(false, "#643 halt+abort[\(i)]: run.step starts")
+                break
+            }
+            host.plane.halt(reason: "human_priority_\(i)")
+            stream.abort()
+            let final = aiP2LifecycleFinal(stream)
+            if final?["status"].stringValue != "aborted"
+                || final?["code"].stringValue != "ABORTED_BY_HUMAN"
+                || final?["reason"].stringValue != "human_priority_\(i)" {
+                lostHaltReason += 1
+                if sampleBad.isEmpty { sampleBad = "iter=\(i) final=\(String(describing: final))" }
+            }
+        }
+        check(lostHaltReason == 0,
+              "#643: concurrent caller abort never overwrites an earlier halt reason (bad=\(lostHaltReason) \(sampleBad))")
     }
 
     // IPC 会话结束的后端通知与全局停机入口，在准备阶段也走同一份取消登记。
