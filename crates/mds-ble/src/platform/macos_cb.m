@@ -421,8 +421,16 @@ uint8_t mds_cb_probe_state(int32_t *out_auth_raw) {
     (void)central;
     MDSBlePeerRecord *rec = self.periphUuidToRecord[peripheral.identifier.UUIDString];
     if (!rec) return;
+    BOOL shouldNotify = rec.wantOpenLink;
+    rec.notifyActive = NO;
+    rec.wantOpenLink = NO;
+    rec.inFlightWrite = NO;
+    rec.metaChar = nil;
+    rec.writeChar = nil;
+    rec.notifyChar = nil;
+    rec.metaDelivered = NO;
     [self emitLog:[NSString stringWithFormat:@"macOS failed to connect peer=%llu: %@", rec.peerId, error.localizedDescription]];
-    if (rec.wantOpenLink && self.onDisconnect && !self.shuttingDown) {
+    if (shouldNotify && self.onDisconnect && !self.shuttingDown) {
         self.onDisconnect(self.ctx, rec.peerId, error ? error.localizedDescription.UTF8String : "connect failed");
     }
 }
@@ -438,9 +446,20 @@ uint8_t mds_cb_probe_state(int32_t *out_auth_raw) {
     rec.metaChar = nil;
     rec.writeChar = nil;
     rec.notifyChar = nil;
+    rec.metaDelivered = NO;
     [self emitLog:[NSString stringWithFormat:@"macOS disconnected peer=%llu err=%@", rec.peerId, error.localizedDescription]];
     if (wasActive && self.onDisconnect && !self.shuttingDown) {
         self.onDisconnect(self.ctx, rec.peerId, error ? error.localizedDescription.UTF8String : "peripheral disconnected");
+    }
+}
+
+- (void)failOpenLinkIfRequested:(MDSBlePeerRecord *)rec peripheral:(CBPeripheral *)peripheral detail:(NSString *)detail {
+    if (!rec.wantOpenLink) return;
+    rec.wantOpenLink = NO;
+    rec.notifyActive = NO;
+    [self.centralManager cancelPeripheralConnection:peripheral];
+    if (self.onDisconnect && !self.shuttingDown) {
+        self.onDisconnect(self.ctx, rec.peerId, detail.UTF8String);
     }
 }
 
@@ -449,6 +468,7 @@ uint8_t mds_cb_probe_state(int32_t *out_auth_raw) {
     if (!rec) return;
     if (error) {
         [self emitLog:[NSString stringWithFormat:@"macOS didDiscoverServices error: %@", error.localizedDescription]];
+        [self failOpenLinkIfRequested:rec peripheral:peripheral detail:[NSString stringWithFormat:@"service discovery failed: %@", error.localizedDescription]];
         return;
     }
     for (CBService *svc in peripheral.services) {
@@ -457,6 +477,9 @@ uint8_t mds_cb_probe_state(int32_t *out_auth_raw) {
             return;
         }
     }
+    if (rec.wantOpenLink) {
+        [self failOpenLinkIfRequested:rec peripheral:peripheral detail:@"target service not found"];
+    }
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverCharacteristicsForService:(CBService *)service error:(NSError *)error {
@@ -464,6 +487,7 @@ uint8_t mds_cb_probe_state(int32_t *out_auth_raw) {
     if (!rec) return;
     if (error) {
         [self emitLog:[NSString stringWithFormat:@"macOS didDiscoverCharacteristics error: %@", error.localizedDescription]];
+        [self failOpenLinkIfRequested:rec peripheral:peripheral detail:[NSString stringWithFormat:@"characteristic discovery failed: %@", error.localizedDescription]];
         return;
     }
     for (CBCharacteristic *ch in service.characteristics) {
@@ -471,9 +495,17 @@ uint8_t mds_cb_probe_state(int32_t *out_auth_raw) {
         else if ([ch.UUID isEqual:self.outboundUUID]) rec.writeChar = ch;
         else if ([ch.UUID isEqual:self.inboundUUID]) rec.notifyChar = ch;
     }
+    if (rec.wantOpenLink && !rec.notifyChar) {
+        [self failOpenLinkIfRequested:rec peripheral:peripheral detail:@"notify characteristic not found"];
+        return;
+    }
+    // 先读 RoomMeta（若本扫描会话还没读过），读完在 didUpdateValueForCharacteristic 里再补订阅 notify（#602）；
+    // 若 metaDelivered 已为真则直接订阅。这样 open_link 撞上在途元数据读取也不会漏掉 setNotifyValue。
     if (rec.metaChar && !rec.metaDelivered) {
         [peripheral readValueForCharacteristic:rec.metaChar];
-    } else if (rec.wantOpenLink && rec.notifyChar && !rec.notifyActive) {
+        return;
+    }
+    if (rec.wantOpenLink && rec.notifyChar && !rec.notifyActive) {
         [peripheral setNotifyValue:YES forCharacteristic:rec.notifyChar];
     }
 }
@@ -483,6 +515,7 @@ uint8_t mds_cb_probe_state(int32_t *out_auth_raw) {
     if (!rec) return;
     if (error) {
         [self emitLog:[NSString stringWithFormat:@"macOS didUpdateValue error: %@", error.localizedDescription]];
+        [self failOpenLinkIfRequested:rec peripheral:peripheral detail:[NSString stringWithFormat:@"RoomMeta read failed: %@", error.localizedDescription]];
         return;
     }
     NSData *val = characteristic.value;
@@ -493,6 +526,10 @@ uint8_t mds_cb_probe_state(int32_t *out_auth_raw) {
         [self emitLog:[NSString stringWithFormat:@"macOS read RoomMeta (%luB) from peer=%llu", (unsigned long)val.length, rec.peerId]];
         if (self.onDiscover && !self.shuttingDown) {
             self.onDiscover(self.ctx, rec.peerId, (const uint8_t *)val.bytes, val.length, rec.rssi);
+        }
+        // onDiscover 可能同步触发上层 open_link（win_core 之外 macOS 原本就是如此）；open_link 已自行发起订阅时不重复。
+        if (rec.wantOpenLink && rec.notifyChar && !rec.notifyActive) {
+            [peripheral setNotifyValue:YES forCharacteristic:rec.notifyChar];
         }
         return;
     }
@@ -620,6 +657,13 @@ uint8_t mds_cb_start_scanning(void *handle, const char *service_uuid) {
         __block uint8_t ok = 0;
         dispatch_sync(ctrl.queue, ^{
             if (ctrl.isPeripheral || ctrl.adapterState != 0) return;
+            // 与 Windows（每次 start_scan 清 reported）和 Linux（StartScanning 清 discovered_devices）一致：
+            // 新的扫描会话允许重新上报发现；同一扫描会话内仍靠引擎侧排队与再建链，不依赖平台重播报（#602）。
+            for (MDSBlePeerRecord *rec in ctrl.periphUuidToRecord.allValues) {
+                if (rec.peripheral.state != CBPeripheralStateConnected) {
+                    rec.metaDelivered = NO;
+                }
+            }
             ctrl.targetScanServiceUUID = [CBUUID UUIDWithString:uuidStr];
             ctrl.wantScanning = YES;
             [ctrl startScanIfReady];

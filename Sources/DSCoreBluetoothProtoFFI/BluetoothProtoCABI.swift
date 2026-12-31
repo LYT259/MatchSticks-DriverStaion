@@ -315,6 +315,8 @@ private func encodeEventJSON(_ event: MatchRoomBluetoothEngineEvent) -> String {
         return "{\"event\":\"peerDiscovered\",\"peerID\":\(peer.rawValue),\"name\":\(jsonEscape(meta.displayName)),\"topology\":\(meta.topology.rawValue)}"
     case .peerConnected(let peer):
         return "{\"event\":\"peerConnected\",\"peerID\":\(peer.rawValue)}"
+    case .peerQueuedForHandshake(let peer):
+        return "{\"event\":\"peerQueuedForHandshake\",\"peerID\":\(peer.rawValue)}"
     case .peerDropped(let peer, let reason):
         return "{\"event\":\"peerDropped\",\"peerID\":\(peer.rawValue),\"reason\":\(jsonEscape("\(reason)"))}"
     case .peerRevokedInSoftware(let peer):

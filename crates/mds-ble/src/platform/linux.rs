@@ -1259,6 +1259,9 @@ async fn run_bluez_actor(
                             None
                         }
                     };
+                    // #602：与 Windows（close/teardown 清 reported）和 macOS（断链清 metaDelivered）一致，
+                    // 本地关链后允许同一扫描会话后续广播重新触发发现上报；不依赖周期性重播报。
+                    discovered_devices.retain(|_, pid| *pid != peer_id);
                     if let Some((dev_path, notify_path)) = dev_opt {
                         if let Ok(np) = Proxy::new(
                             &conn,

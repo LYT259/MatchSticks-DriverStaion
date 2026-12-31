@@ -80,6 +80,8 @@ public enum MatchRoomBluetoothError: Error, Sendable, Hashable, CustomStringConv
 public struct MatchRoomBluetoothLimits: Sendable, Hashable {
     public var maxConnections: Int = 6
     public var maxHandshaking: Int = 4
+    /// 握手并发槽位占满时的有界待握手队列容量（方向 B 待建链发现、方向 A 待接纳订阅者共用，#602）。
+    public var maxPendingHandshakes: Int = 16
     public var handshakeTimeout: TimeInterval = 6
     public var reassemblyTimeout: TimeInterval = MatchRoomBluetoothSAR.defaultReassemblyTimeout
     public var sendQueueFrames: Int = 64
@@ -91,6 +93,7 @@ public struct MatchRoomBluetoothLimits: Sendable, Hashable {
     public var isValid: Bool {
         maxConnections >= MatchRoomProtocol.maxMembers
             && maxHandshaking > 0 && maxHandshaking <= maxConnections
+            && maxPendingHandshakes >= maxHandshaking && maxPendingHandshakes <= 1024
             && handshakeTimeout.isFinite && handshakeTimeout > 0
             && reassemblyTimeout.isFinite && reassemblyTimeout > 0
             && sendQueueFrames > 0 && sendQueueBytes >= MatchRoomProtocol.maxFrameSize
@@ -151,6 +154,8 @@ public enum MatchRoomBluetoothEngineEvent: Sendable, Hashable {
     case platformScanningStopped(MatchRoomBluetoothScanStopReason)
     case peerDiscovered(MatchRoomBluetoothPeerID, MatchRoomBluetoothMeta)
     case peerConnected(MatchRoomBluetoothPeerID)
+    /// 握手并发已满，对端已排入有界待握手队列等待槽位（区别于安全违规的软件拉黑，#602）。
+    case peerQueuedForHandshake(MatchRoomBluetoothPeerID)
     case peerDropped(MatchRoomBluetoothPeerID, MatchRoomBluetoothPeerDropReason)
     /// 平台无法物理强踢单个 Central（例如 macOS / Windows 方向 A Peripheral）时，软件层已撤销并隔离该对端。
     case peerRevokedInSoftware(MatchRoomBluetoothPeerID)
@@ -375,9 +380,37 @@ public final class MatchRoomBluetoothHostEngine {
         return state.memberID
     }
 
+    private struct PendingDiscoveryItem {
+        let peer: MatchRoomBluetoothPeerID
+        let attempts: Int
+        let retryAt: TimeInterval
+        let enqueuedAt: TimeInterval
+    }
+
+    private struct QueuedPeerItem {
+        let peer: MatchRoomBluetoothPeerID
+        let queuedAt: TimeInterval
+        var fragments: [Data]
+        var bufferedBytes: Int
+    }
+
     private let clock: any MatchRoomClock
     private var peers: [MatchRoomBluetoothPeerID: PeerState] = [:]
     private var openingPeers: Set<MatchRoomBluetoothPeerID> = []
+    /// #602 方向 B：已发现但因握手槽位/连接上限暂未发起 open_link 的有界 FIFO 队列（按对端去重）。
+    private var pendingDiscoveries: [PendingDiscoveryItem] = []
+    /// #602 方向 B：每个对端在本次关联成功前的累计 open_link 尝试数（上限防无限重试）。
+    private var peerOpenAttempts: [MatchRoomBluetoothPeerID: Int] = [:]
+    /// #602 方向 A：已订阅但因握手并发已满而待接纳的对端 FIFO 及其有界暂存分片（绝不进软件黑名单）。
+    private var queuedPeersOrder: [MatchRoomBluetoothPeerID] = []
+    private var queuedPeers: [MatchRoomBluetoothPeerID: QueuedPeerItem] = [:]
+    /// 防止 open_link 同步回调或回放分片时重入 drain 循环。
+    private var isDrainingPending = false
+
+    private let maxOpenAttemptsPerPeer = 3
+    private let openRetryInterval: TimeInterval = 0.5
+    private let maxQueuedInboundFragments = 64
+    private var maxQueuedInboundBytes: Int { MatchRoomProtocol.maxFrameSize * 2 }
 
     public init(driver: any MatchRoomBluetoothDriver,
                 random: MatchRoomRandomSource = .system,
@@ -482,7 +515,7 @@ public final class MatchRoomBluetoothHostEngine {
         for peerID in activeIDs {
             dropPeer(peerID, reason: .roomClosed)
         }
-        openingPeers.removeAll()
+        clearPendingHandshakeQueues()
     }
 
     /// 测试与诊断专用入口：直接向权威状态机提交来自某句柄的命令，用于构造「单播目标在回复瞬间已离线」场景。
@@ -497,20 +530,22 @@ public final class MatchRoomBluetoothHostEngine {
 
     // MARK: BLE 驱动事件回调
 
-    /// 方向 B（房主 = Central）：扫描发现广播中的成员后主动发起连接。
+    /// 方向 B（房主 = Central）：扫描发现广播中的成员后主动发起连接；槽位满时排入有界待握手队列（#602）。
     public func driverDidDiscoverPeer(_ peer: MatchRoomBluetoothPeerID,
                                       meta: MatchRoomBluetoothMeta,
                                       at now: TimeInterval? = nil) {
+        let ts = resolve(now)
         guard host.isHosting, driver.adapterState == .poweredOn, driver.topology == .hostCentral else { return }
         guard meta.topology == .hostCentral else { return }
         emit(.peerDiscovered(peer, meta))
         guard peers[peer] == nil, !openingPeers.contains(peer), !revokedPeerIDs.contains(peer) else { return }
-        guard activeNonRevokedCount + openingPeers.count < limits.maxConnections else { return }
-        guard handshakingCount + openingPeers.count < limits.maxHandshaking else { return }
-        openingPeers.insert(peer)
-        if !driver.openLink(to: peer) {
-            openingPeers.remove(peer)
+        if !pendingDiscoveries.contains(where: { $0.peer == peer }) {
+            let attempts = peerOpenAttempts[peer] ?? 0
+            if attempts < maxOpenAttemptsPerPeer, pendingDiscoveries.count < limits.maxPendingHandshakes {
+                pendingDiscoveries.append(PendingDiscoveryItem(peer: peer, attempts: attempts, retryAt: ts, enqueuedAt: ts))
+            }
         }
+        drainPendingHandshakes(at: ts)
     }
 
     public func driverDidConnectPeer(_ peer: MatchRoomBluetoothPeerID, at now: TimeInterval? = nil) {
@@ -526,20 +561,53 @@ public final class MatchRoomBluetoothHostEngine {
             return
         }
         if handshakingCount >= limits.maxHandshaking {
+            if driver.topology == .hostPeripheral, !revokedPeerIDs.contains(peer) {
+                // #602 方向 A：第 5 个订阅者只是撞上握手并发上限，不软件拉黑也不物理强断；进有界待接纳队列。
+                if queuedPeers[peer] != nil {
+                    return
+                }
+                guard queuedPeers.count < limits.maxPendingHandshakes else {
+                    disconnectOrRevoke(peer, reason: .handshakingLimit)
+                    return
+                }
+                queuedPeers[peer] = QueuedPeerItem(peer: peer, queuedAt: ts, fragments: [], bufferedBytes: 0)
+                queuedPeersOrder.append(peer)
+                emit(.peerQueuedForHandshake(peer))
+                return
+            }
             disconnectOrRevoke(peer, reason: .handshakingLimit)
             return
         }
         revokedPeerIDs.remove(peer)
         peers[peer] = PeerState(id: peer, openedAt: ts, limits: limits)
         emit(.peerConnected(peer))
+        drainPendingHandshakes(at: ts)
     }
 
     public func driverDidDisconnectPeer(_ peer: MatchRoomBluetoothPeerID, at now: TimeInterval? = nil) {
-        openingPeers.remove(peer)
-        guard let existing = peers.removeValue(forKey: peer) else { return }
+        let ts = resolve(now)
+        if queuedPeers.removeValue(forKey: peer) != nil {
+            queuedPeersOrder.removeAll { $0 == peer }
+        }
+        let removedOpening = openingPeers.remove(peer)
+        guard let existing = peers.removeValue(forKey: peer) else {
+            // #602 方向 B：异步 open_link 尚未连上就失败回调 PeerDisconnected 时，在有界次数内重新排队。
+            if removedOpening != nil, host.isHosting, driver.adapterState == .poweredOn,
+               driver.topology == .hostCentral, !revokedPeerIDs.contains(peer) {
+                let attempts = peerOpenAttempts[peer] ?? 0
+                if attempts < maxOpenAttemptsPerPeer, pendingDiscoveries.count < limits.maxPendingHandshakes {
+                    pendingDiscoveries.append(
+                        PendingDiscoveryItem(peer: peer, attempts: attempts, retryAt: ts + openRetryInterval, enqueuedAt: ts)
+                    )
+                }
+                drainPendingHandshakes(at: ts)
+            }
+            return
+        }
         existing.outbox.clear()
         revokedPeerIDs.remove(peer)
         emit(.peerDropped(peer, .peerDisconnected))
+        drainPendingHandshakes(at: ts)
     }
 
     public func driverDidReceiveFragment(_ fragment: Data,
@@ -547,6 +615,20 @@ public final class MatchRoomBluetoothHostEngine {
                                          at now: TimeInterval? = nil) {
         let ts = resolve(now)
         guard host.isHosting, driver.adapterState == .poweredOn else { return }
+        if var queued = queuedPeers[peer] {
+            // #602 方向 A：待接纳对端只暂存有界原始分片，不在槽位之外推进状态机；超暂存上限按泛洪撤销。
+            guard queued.fragments.count + 1 <= maxQueuedInboundFragments,
+                  queued.bufferedBytes + fragment.count <= maxQueuedInboundBytes else {
+                queuedPeers.removeValue(forKey: peer)
+                queuedPeersOrder.removeAll { $0 == peer }
+                disconnectOrRevoke(peer, reason: .sendQueueOverflow)
+                return
+            }
+            queued.fragments.append(fragment)
+            queued.bufferedBytes += fragment.count
+            queuedPeers[peer] = queued
+            return
+        }
         guard let state = peers[peer], !state.revoked else { return }
 
         switch state.reassembler.receive(fragment, at: ts) {
@@ -566,6 +648,7 @@ public final class MatchRoomBluetoothHostEngine {
                 let outputs = host.receive(command, from: sender, at: ts)
                 applyHostOutputs(outputs, sourcePeer: peer, at: ts)
                 reconcileMembers(at: ts)
+                drainPendingHandshakes(at: ts)
             }
         }
     }
@@ -616,11 +699,11 @@ public final class MatchRoomBluetoothHostEngine {
         for peerID in activeIDs {
             dropPeer(peerID, reason: .adapterUnavailable(newState))
         }
-        openingPeers.removeAll()
+        clearPendingHandshakeQueues()
     }
 
-    /// 平台扫描已停止且不会再自动重启（适配器仍 poweredOn）：清除假「扫描中」状态并通知上层。
-    /// 上层可按需重新开扫；重复通知幂等，绝不重复发停止事件，也不因扫描停摆误关房。
+    /// 平台异步广播失败（startAdvertising 受理后建树 / 启动失败，#593）：清除假「广播中」状态并通知上层。
+    /// 适配器级别的原因会另外经 `driverDidChangeAdapterState` 走既有安全链；重复通知幂等。
     public func driverDidStopScanning(_ reason: MatchRoomBluetoothScanStopReason) {
         guard scanningUUID != nil else { return }
         scanningUUID = nil
@@ -658,6 +741,7 @@ public final class MatchRoomBluetoothHostEngine {
             }
         }
         reconcileMembers(at: ts)
+        drainPendingHandshakes(at: ts)
     }
 
     // MARK: 内部路由与隔离
@@ -745,6 +829,91 @@ public final class MatchRoomBluetoothHostEngine {
             dropPeer(oldID, reason: .superseded)
         }
         newPeer.memberID = memberID
+        peerOpenAttempts.removeValue(forKey: newPeer.id)
+    }
+
+    // MARK: #602 有界待握手队列（方向 B 待建链发现、方向 A 待接纳订阅者）
+
+    private func clearPendingHandshakeQueues() {
+        openingPeers.removeAll()
+        pendingDiscoveries.removeAll()
+        peerOpenAttempts.removeAll()
+        queuedPeersOrder.removeAll()
+        queuedPeers.removeAll()
+    }
+
+    private func drainPendingHandshakes(at now: TimeInterval) {
+        guard !isDrainingPending else { return }
+        guard host.isHosting, driver.adapterState == .poweredOn else { return }
+        isDrainingPending = true
+        defer { isDrainingPending = false }
+
+        switch driver.topology {
+        case .hostCentral:
+            drainPendingDiscoveries(at: now)
+        case .hostPeripheral:
+            drainQueuedPeers(at: now)
+        }
+    }
+
+    private func drainPendingDiscoveries(at now: TimeInterval) {
+        let queueTTL = limits.handshakeTimeout * 2
+        pendingDiscoveries.removeAll { now - $0.enqueuedAt >= queueTTL }
+
+        // 每个候选在循环开始都从队列移除；同步 openLink=false 的重排项 retryAt = now + 正间隔（> now），
+        // 所以单次 drain 循环必然有限终止，绝不自旋。
+        while handshakingCount + openingPeers.count < limits.maxHandshaking,
+              activeNonRevokedCount + openingPeers.count < limits.maxConnections {
+            guard let idx = pendingDiscoveries.firstIndex(where: { $0.retryAt <= now }) else { return }
+            let item = pendingDiscoveries.remove(at: idx)
+            guard peers[item.peer] == nil, !openingPeers.contains(item.peer), !revokedPeerIDs.contains(item.peer) else {
+                continue
+            }
+            peerOpenAttempts[item.peer] = item.attempts + 1
+            openingPeers.insert(item.peer)
+            if !driver.openLink(to: item.peer) {
+                openingPeers.remove(item.peer)
+                let nextAttempts = item.attempts + 1
+                if nextAttempts < maxOpenAttemptsPerPeer, host.isHosting, driver.adapterState == .poweredOn {
+                    pendingDiscoveries.append(
+                        PendingDiscoveryItem(
+                            peer: item.peer,
+                            attempts: nextAttempts,
+                            retryAt: now + openRetryInterval,
+                            enqueuedAt: item.enqueuedAt
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private func drainQueuedPeers(at now: TimeInterval) {
+        let queueTTL = min(limits.handshakeTimeout, timings.joinTimeout)
+        let expired = queuedPeersOrder.filter { pid in
+            guard let item = queuedPeers[pid] else { return false }
+            return now - item.queuedAt >= queueTTL
+        }.sorted()
+        for pid in expired {
+            queuedPeers.removeValue(forKey: pid)
+            queuedPeersOrder.removeAll { $0 == pid }
+            disconnectOrRevoke(pid, reason: .handshakeTimedOut)
+        }
+
+        while handshakingCount < limits.maxHandshaking,
+              activeNonRevokedCount < limits.maxConnections,
+              !queuedPeersOrder.isEmpty {
+            let peer = queuedPeersOrder.removeFirst()
+            guard let item = queuedPeers.removeValue(forKey: peer) else { continue }
+            guard host.isHosting, driver.adapterState == .poweredOn,
+                  !revokedPeerIDs.contains(peer), peers[peer] == nil else { continue }
+            peers[peer] = PeerState(id: peer, openedAt: now, limits: limits)
+            emit(.peerConnected(peer))
+            for frag in item.fragments {
+                guard peers[peer] != nil, peers[peer]?.revoked == false else { break }
+                driverDidReceiveFragment(frag, from: peer, at: now)
+            }
+        }
     }
 
     private func enqueueAndFlush(_ frameData: Data, to peer: PeerState, isUnicast: Bool, at now: TimeInterval) {

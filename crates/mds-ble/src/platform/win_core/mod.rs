@@ -302,6 +302,54 @@ mod tests {
         assert!(sched_body.contains("BleScanStopReason::AbnormalStop"));
     }
 
+    /// #602：macOS 桥接与 Linux BlueZ 后端的发现/建链契约必须与 Windows「每扫描会话首报、断链后可再报、
+    /// open_link 失败有回调、元数据读取不吞掉 open_link 通知订阅」对齐（三平台都跑的源码守卫）。
+    #[test]
+    fn macos_and_linux_discovery_lifecycle_matches_cross_platform_contract() {
+        let m = include_str!("../macos_cb.m").replace("\r\n", "\n");
+        let m_clean = m
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let m_src = m_clean.as_str();
+
+        let dc_start = m_src.find("- (void)peripheral:(CBPeripheral *)peripheral didDiscoverCharacteristicsForService:").unwrap();
+        let dc_end = m_src[dc_start..].find("- (void)peripheral:(CBPeripheral *)peripheral didUpdateValueForCharacteristic:").unwrap() + dc_start;
+        let dc_body = &m_src[dc_start..dc_end];
+        assert!(!dc_body.contains("else if (rec.wantOpenLink"),
+            "open_link must not be skipped just because RoomMeta was not read first");
+        assert!(dc_body.contains("[self failOpenLinkIfRequested:rec peripheral:peripheral detail:"));
+
+        let uv_start = dc_end;
+        let uv_end = m_src[uv_start..].find("- (void)peripheral:(CBPeripheral *)peripheral didUpdateNotificationStateForCharacteristic:").unwrap() + uv_start;
+        let uv_body = &m_src[uv_start..uv_end];
+        let discover_cb = uv_body.find("self.onDiscover(self.ctx").unwrap();
+        let notify_after = uv_body[discover_cb..].find("setNotifyValue:YES").unwrap() + discover_cb;
+        assert!(discover_cb < notify_after, "meta read completion must still subscribe notify when wantOpenLink is set");
+        assert!(uv_body.contains("rec.wantOpenLink && rec.notifyChar && !rec.notifyActive"));
+
+        for fn_sig in [
+            "- (void)centralManager:(CBCentralManager *)central didFailToConnectPeripheral:",
+            "- (void)centralManager:(CBCentralManager *)central didDisconnectPeripheral:",
+        ] {
+            let s = m_src.find(fn_sig).unwrap();
+            let e = m_src[s..].find("\n}\n").unwrap() + s;
+            let body = &m_src[s..e];
+            assert!(body.contains("rec.metaDelivered = NO;"), "{fn_sig} must reset metaDelivered so link reappearance can re-report");
+            assert!(body.contains("rec.wantOpenLink = NO;"), "{fn_sig} must clear wantOpenLink");
+        }
+
+        let scan_start = m_src.find("uint8_t mds_cb_start_scanning(").unwrap();
+        let scan_end = m_src[scan_start..].find("void mds_cb_stop_scanning(").unwrap() + scan_start;
+        assert!(m_src[scan_start..scan_end].contains("rec.metaDelivered = NO;"),
+            "a new macOS scan session must allow re-reporting known peers once like Windows/Linux");
+
+        let l = include_str!("../linux.rs").replace("\r\n", "\n");
+        assert!(l.contains("discovered_devices.retain(|_, pid| *pid != peer_id);"),
+            "Linux close_link must clear discovered_devices entry so a later ad can be discovered again");
+    }
+
     #[test]
     fn parse_uuid_handles_formats_and_rejects_garbage_without_panic() {
         let expected: ServiceId = 0x0747_efea_4b19_54f9_b3ab_2bb9_2058_3bd7;
