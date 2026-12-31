@@ -107,6 +107,35 @@ impl BleScanStopReason {
     }
 }
 
+/// Why an accepted asynchronous `start_advertising` later failed (#593).
+/// Synchronous rejections still return `false` from `start_advertising`; this event is only for
+/// failures discovered after `start_advertising` returned `true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum BleAdvertisingFailReason {
+    /// `CreateAsync` or `CreateCharacteristicAsync` GATT tree construction failed / timed out.
+    GattSetupFailed = 0,
+    /// GATT tree was built, but `StartAdvertisingWithParameters` failed.
+    StartAdvertisingFailed = 1,
+}
+
+impl BleAdvertisingFailReason {
+    pub fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::GattSetupFailed),
+            1 => Some(Self::StartAdvertisingFailed),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GattSetupFailed => "gattSetupFailed",
+            Self::StartAdvertisingFailed => "startAdvertisingFailed",
+        }
+    }
+}
+
 /// Result of submitting a single BT-SAR fragment to the platform BLE stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
@@ -214,6 +243,11 @@ pub enum BlePlatformEvent {
     /// Upper layer must clear its "scanning" state rather than showing a fake active scan.
     ScanningStopped {
         reason: BleScanStopReason,
+    },
+    /// Advertising failed asynchronously after `start_advertising` had returned `true` (#593).
+    /// Upper layer must clear its `advertisedUUID` state (and fail an in-flight join if one is pending).
+    AdvertisingFailed {
+        reason: BleAdvertisingFailReason,
     },
     Log(String),
 }
@@ -330,6 +364,14 @@ mod tests {
                 (CHAR_CLIENT_TO_HOST_UUID, CHAR_HOST_TO_CLIENT_UUID)
             );
         }
+    }
+
+    #[test]
+    fn advertising_fail_reason_codes_are_stable_and_reject_unknown_values() {
+        assert_eq!(BleAdvertisingFailReason::from_u8(0), Some(BleAdvertisingFailReason::GattSetupFailed));
+        assert_eq!(BleAdvertisingFailReason::from_u8(1), Some(BleAdvertisingFailReason::StartAdvertisingFailed));
+        assert_eq!(BleAdvertisingFailReason::from_u8(2), None);
+        assert_ne!(BleAdvertisingFailReason::GattSetupFailed.label(), BleAdvertisingFailReason::StartAdvertisingFailed.label());
     }
 
     #[test]

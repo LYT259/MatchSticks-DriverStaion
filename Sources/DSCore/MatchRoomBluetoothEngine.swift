@@ -48,6 +48,19 @@ public enum MatchRoomBluetoothScanStopReason: Sendable, Hashable, CustomStringCo
     }
 }
 
+/// 异步广播失败原因（startAdvertising 已受理返回 true 后，建树或启动广播失败，#593）。
+public enum MatchRoomBluetoothAdvertisingFailReason: Sendable, Hashable, CustomStringConvertible {
+    case gattSetupFailed
+    case startAdvertisingFailed
+
+    public var description: String {
+        switch self {
+        case .gattSetupFailed: return "gattSetupFailed"
+        case .startAdvertisingFailed: return "startAdvertisingFailed"
+        }
+    }
+}
+
 public enum MatchRoomBluetoothError: Error, Sendable, Hashable, CustomStringConvertible {
     case bluetoothPoweredOff
     case bluetoothUnauthorized
@@ -148,6 +161,8 @@ public enum MatchRoomBluetoothClientDropReason: Sendable, Hashable {
 public enum MatchRoomBluetoothEngineEvent: Sendable, Hashable {
     case advertisingStarted(MatchRoomBluetoothUUID)
     case advertisingStopped
+    /// 平台异步广播失败（区别于上层主动停播的 `.advertisingStopped`），`advertisedUUID` 已被清除。
+    case advertisingFailed(MatchRoomBluetoothAdvertisingFailReason)
     case scanningStarted(MatchRoomBluetoothUUID)
     case scanningStopped
     /// 平台在适配器仍供电时停止扫描且放弃自动重启（区别于上层主动停扫的 `.scanningStopped`）。
@@ -704,6 +719,16 @@ public final class MatchRoomBluetoothHostEngine {
 
     /// 平台异步广播失败（startAdvertising 受理后建树 / 启动失败，#593）：清除假「广播中」状态并通知上层。
     /// 适配器级别的原因会另外经 `driverDidChangeAdapterState` 走既有安全链；重复通知幂等。
+    public func driverDidFailAdvertising(_ reason: MatchRoomBluetoothAdvertisingFailReason) {
+        guard advertisedUUID != nil else { return }
+        advertisedUUID = nil
+        driver.stopAdvertising()
+        emit(.advertisingFailed(reason))
+        emit(.advertisingStopped)
+    }
+
+    /// 平台扫描已停止且不会再自动重启（适配器仍 poweredOn）：清除假「扫描中」状态并通知上层。
+    /// 上层可按需重新开扫；重复通知幂等，绝不重复发停止事件，也不因扫描停摆误关房。
     public func driverDidStopScanning(_ reason: MatchRoomBluetoothScanStopReason) {
         guard scanningUUID != nil else { return }
         scanningUUID = nil
@@ -1363,6 +1388,22 @@ public final class MatchRoomBluetoothClientEngine {
                 closeCurrentLinkOnly(reason: .adapterUnavailable(newState))
             }
             stopRadioDiscovery()
+        }
+    }
+
+    /// 平台异步广播失败（startAdvertising 受理后建树 / 启动失败，#593）：清除假「广播中」状态。
+    /// 若成员正处于方向 B 等待房主拉入的入房阶段（pendingJoin != nil 且尚未连上），清掉 pendingJoin
+    /// 并向调用方产出明确入房失败（`.local(.joinFailed(.noResponse))`），避免静默卡住或被迟到链路续接。
+    public func driverDidFailAdvertising(_ reason: MatchRoomBluetoothAdvertisingFailReason) {
+        guard advertisedUUID != nil else { return }
+        advertisedUUID = nil
+        driver.stopAdvertising()
+        emit(.advertisingFailed(reason))
+        emit(.advertisingStopped)
+        if client.stage == .entry, pendingJoin != nil, connectedPeerID == nil {
+            pendingJoin = nil
+            targetHostPeerID = nil
+            deliverLocalOutputs([.local(.joinFailed(.noResponse))])
         }
     }
 

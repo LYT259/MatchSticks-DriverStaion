@@ -220,6 +220,14 @@ private func decodeScanStopReason(_ raw: UInt8) -> MatchRoomBluetoothScanStopRea
     }
 }
 
+private func decodeAdvertisingFailReason(_ raw: UInt8) -> MatchRoomBluetoothAdvertisingFailReason? {
+    switch raw {
+    case 0: return .gattSetupFailed
+    case 1: return .startAdvertisingFailed
+    default: return nil
+    }
+}
+
 private func allocateCString(_ text: String) -> UnsafeMutablePointer<CChar> {
     let utf8 = Array(text.utf8)
     let ptr = UnsafeMutablePointer<CChar>.allocate(capacity: utf8.count + 1)
@@ -305,6 +313,8 @@ private func encodeEventJSON(_ event: MatchRoomBluetoothEngineEvent) -> String {
         return "{\"event\":\"advertisingStarted\",\"uuid\":\(jsonEscape(uuid.uuidString))}"
     case .advertisingStopped:
         return "{\"event\":\"advertisingStopped\"}"
+    case .advertisingFailed(let reason):
+        return "{\"event\":\"advertisingFailed\",\"reason\":\(jsonEscape(reason.description))}"
     case .scanningStarted(let uuid):
         return "{\"event\":\"scanningStarted\",\"uuid\":\(jsonEscape(uuid.uuidString))}"
     case .scanningStopped:
@@ -602,6 +612,15 @@ public func mds_ble_host_on_scan_stopped(_ ptr: OpaquePointer?, _ reasonRaw: UIn
     return 0
 }
 
+@_cdecl("mds_ble_host_on_advertising_failed")
+public func mds_ble_host_on_advertising_failed(_ ptr: OpaquePointer?, _ reasonRaw: UInt8) -> Int32 {
+    guard let box = hostBox(ptr) else { return -1 }
+    guard let reason = decodeAdvertisingFailReason(reasonRaw) else { return -2 }
+    box.lock.lock(); defer { box.lock.unlock() }
+    box.engine.driverDidFailAdvertising(reason)
+    return 0
+}
+
 @_cdecl("mds_ble_host_status_json")
 public func mds_ble_host_status_json(_ ptr: OpaquePointer?) -> UnsafeMutablePointer<CChar>? {
     guard let box = hostBox(ptr) else { return nil }
@@ -618,7 +637,7 @@ public func mds_ble_host_status_json(_ ptr: OpaquePointer?) -> UnsafeMutablePoin
     let membersJSON = host.members.map { member in
         "{\"id\":\(member.id.rawValue),\"name\":\(jsonEscape(member.name)),\"station\":\(member.station.rawValue),\"isHost\":\(member.isHost),\"isReady\":\(member.isReady),\"isConnected\":\(member.isConnected)}"
     }.joined(separator: ",")
-    let json = "{\"isHosting\":\(host.isHosting),\"roomCode\":\(code),\"revision\":\(host.revision),\"state\":\(jsonEscape(stateKind)),\"activePeers\":\(box.engine.activePeerIDs.count),\"scanning\":\(box.engine.scanningUUID != nil),\"members\":[\(membersJSON)]}"
+    let json = "{\"isHosting\":\(host.isHosting),\"roomCode\":\(code),\"revision\":\(host.revision),\"state\":\(jsonEscape(stateKind)),\"activePeers\":\(box.engine.activePeerIDs.count),\"scanning\":\(box.engine.scanningUUID != nil),\"advertising\":\(box.engine.advertisedUUID != nil),\"members\":[\(membersJSON)]}"
     return allocateCString(json)
 }
 
@@ -801,6 +820,15 @@ public func mds_ble_client_on_scan_stopped(_ ptr: OpaquePointer?, _ reasonRaw: U
     return 0
 }
 
+@_cdecl("mds_ble_client_on_advertising_failed")
+public func mds_ble_client_on_advertising_failed(_ ptr: OpaquePointer?, _ reasonRaw: UInt8) -> Int32 {
+    guard let box = clientBox(ptr) else { return -1 }
+    guard let reason = decodeAdvertisingFailReason(reasonRaw) else { return -2 }
+    box.lock.lock(); defer { box.lock.unlock() }
+    box.engine.driverDidFailAdvertising(reason)
+    return 0
+}
+
 @_cdecl("mds_ble_client_status_json")
 public func mds_ble_client_status_json(_ ptr: OpaquePointer?) -> UnsafeMutablePointer<CChar>? {
     guard let box = clientBox(ptr) else { return nil }
@@ -817,7 +845,7 @@ public func mds_ble_client_status_json(_ ptr: OpaquePointer?) -> UnsafeMutablePo
     let memberStr = client.memberID.map { "\($0.rawValue)" } ?? "null"
     let revStr = client.revision.map { "\($0)" } ?? "null"
     let phaseStr = client.currentPhase.map { jsonEscape("\($0)") } ?? "null"
-    let json = "{\"stage\":\(jsonEscape(stageStr)),\"memberID\":\(memberStr),\"revision\":\(revStr),\"isReady\":\(client.isReady),\"isParticipating\":\(client.isParticipating),\"phase\":\(phaseStr),\"scanning\":\(box.engine.scanningUUID != nil),\"hits\":\(box.engine.discoveredHits.count)}"
+    let json = "{\"stage\":\(jsonEscape(stageStr)),\"memberID\":\(memberStr),\"revision\":\(revStr),\"isReady\":\(client.isReady),\"isParticipating\":\(client.isParticipating),\"phase\":\(phaseStr),\"scanning\":\(box.engine.scanningUUID != nil),\"advertising\":\(box.engine.advertisedUUID != nil),\"hits\":\(box.engine.discoveredHits.count)}"
     return allocateCString(json)
 }
 

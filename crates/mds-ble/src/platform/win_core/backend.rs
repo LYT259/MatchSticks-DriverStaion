@@ -14,13 +14,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::adapter::Recovery;
+use super::adv::{AdvState, ServerBuildFailure};
 use super::links::LinkTable;
 use super::pool::WorkerPool;
 #[cfg(test)]
 use super::pool::PoolStats;
 use super::roster::ClientRoster;
 use super::send::{Completion, SendFailure, SendOutcome, SendScheduler, Submit};
-use super::{OpenFailure, OpenedLink, Timings, MAX_LINK_QUEUE, MAX_LINK_WORKERS, MAX_POOL_QUEUE, MAX_SEND_WORKERS};
+use super::{
+    OpenFailure, OpenedLink, ServiceId, Timings, MAX_LINK_QUEUE, MAX_LINK_WORKERS, MAX_POOL_QUEUE,
+    MAX_SEND_WORKERS,
+};
 
 /// 平台 I/O 抽象：`windows.rs` 用 WinRT 实现，离线测试用可控替身实现。
 pub(crate) trait Transport: Send + Sync + 'static {
@@ -32,6 +36,8 @@ pub(crate) trait Transport: Send + Sync + 'static {
     type Target: Clone + Send + 'static;
     /// Central 一条已打开链路的全部平台句柄。链路摘掉时核心把它交还给 [`Transport::release_link`]。
     type Handles: Send + 'static;
+    /// Peripheral 建好的 GATT 服务与回调句柄（由核心跨 stop_advertising 缓存复用）。
+    type ServerHandles: Clone + Send + 'static;
 
     /// 向单个已订阅客户端发一片通知，阻塞到完成或超时。
     /// 只在发送线程池的工作线程上调用；实现不得再回头调用核心。
@@ -64,6 +70,28 @@ pub(crate) trait Transport: Send + Sync + 'static {
     /// 调用线程上等待平台 I/O；需要等待的收尾（例如清 CCCD）由实现自己丢到后台
     /// （可以经 [`BackendCore::offload`]）。调用时核心不持锁。
     fn release_link(&self, peer_id: u64, link_gen: u64, handles: Self::Handles);
+
+    /// Peripheral 首次建树 GATT 服务（`CreateAsync` + 3× `CreateCharacteristicAsync`）并在成功时
+    /// `StartAdvertising`。只在链路线程池工作线程上调用，阻塞到 `deadline`。
+    /// 每个平台步骤之前核对 `still_wanted()`，为 false 立即收手并返回 `ServerBuildFailure::Cancelled`；
+    /// 任何 `Err` 路径实现必须自己清理已创建的半成品 provider / 特征回调，不留下孤儿句柄。
+    /// 实现不得回头调用核心的其他方法。
+    fn build_server(
+        &self,
+        service: ServiceId,
+        meta: &[u8],
+        deadline: Instant,
+        still_wanted: &dyn Fn() -> bool,
+    ) -> Result<Self::ServerHandles, ServerBuildFailure>;
+
+    /// 对已建好的 GATT provider 重新启动 / 更新广播参数（同步非 `*Async` WinRT 方法，调用很快）。
+    fn start_server_advertising(&self, handles: &Self::ServerHandles) -> Result<(), String>;
+
+    /// 只停广播，不拆 GATT 服务与订阅客户端。
+    fn stop_server_advertising(&self, handles: &Self::ServerHandles);
+
+    /// 彻底释放一套 Peripheral GATT 服务句柄（注销特征回调并 StopAdvertising），不等待 `*Async`。
+    fn release_server(&self, handles: Self::ServerHandles);
 }
 
 /// 平台报上来的一个在场订阅客户端。
@@ -101,6 +129,8 @@ pub(super) struct CoreState<T: Transport> {
     pub(super) send: SendScheduler,
     /// 后台恢复的预算（射频重探、扫描自动重启），见 [`super::adapter`]。
     pub(super) recovery: Recovery,
+    /// Peripheral GATT 服务建树与复用状态（#593）。
+    pub(super) adv: AdvState<T::ServerHandles>,
 }
 
 pub(crate) struct BackendCore<T: Transport> {
@@ -153,6 +183,7 @@ impl<T: Transport> BackendCore<T> {
                 central: LinkTable::default(),
                 send: SendScheduler::default(),
                 recovery: Recovery::default(),
+                adv: AdvState::default(),
             }),
             send_pool,
             link_pool,
@@ -196,6 +227,9 @@ impl<T: Transport> BackendCore<T> {
             st.adapter_state = new;
             if new != BleAdapterState::PoweredOn {
                 st.central.stop_scan();
+                st.adv.gen = st.adv.gen.wrapping_add(1).max(1);
+                st.adv.building_gen = None;
+                st.adv.building_service = None;
                 st.send.close_all();
                 let (o, h) = st.central.demote_all();
                 openings = o;
@@ -383,16 +417,23 @@ impl<T: Transport> BackendCore<T> {
     /// 停机：此后不再发任何事件，迟到的回调一律丢弃，线程池排空后退出。
     /// Central 已打开的链路句柄同步交还传输层（此刻不再清 CCCD）。
     pub(crate) fn shutdown(&self) {
-        let handles = {
+        let (handles, server) = {
             let mut st = self.lock();
             st.shut_down = true;
             st.send.close_all();
             st.clients.clear();
             st.roster = ClientRoster::default();
-            st.central.demote_all().1
+            st.adv.gen = st.adv.gen.wrapping_add(1).max(1);
+            st.adv.building_gen = None;
+            st.adv.building_service = None;
+            st.adv.server_service = None;
+            (st.central.demote_all().1, st.adv.server.take())
         };
         for (peer_id, gen, h) in handles {
             self.transport.release_link(peer_id, gen, h);
+        }
+        if let Some(s) = server {
+            self.transport.release_server(s);
         }
         self.send_pool.shutdown();
         self.link_pool.shutdown();
@@ -483,14 +524,18 @@ impl<T: Transport> Drop for BackendCore<T> {
     fn drop(&mut self) {
         // 没显式 shutdown 就被丢弃：同样关门、作废在途，并丢弃尚未开始的排队任务，
         // 打破「排队任务持有核心」的引用环，让线程自然退出。
-        let handles = {
+        let (handles, server) = {
             let mut st = self.lock();
             st.shut_down = true;
             st.send.close_all();
-            st.central.demote_all().1
+            st.adv.server_service = None;
+            (st.central.demote_all().1, st.adv.server.take())
         };
         for (peer_id, gen, h) in handles {
             self.transport.release_link(peer_id, gen, h);
+        }
+        if let Some(s) = server {
+            self.transport.release_server(s);
         }
         self.send_pool.discard_queued();
         self.link_pool.discard_queued();

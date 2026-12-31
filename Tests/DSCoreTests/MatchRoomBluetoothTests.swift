@@ -2105,6 +2105,136 @@ func matchRoomBluetoothProtoFFITests() {
               "#603 scan stop on non-scanning direction A host is a no-op (advertisedUUID untouched)")
     }
 
+    // #593：平台异步广播失败回传（startAdvertising 已受理返回 true，随后建树/启动失败）跨 C ABI 回传
+    do {
+        final class AdvBox {
+            var starts = 0
+            var stops = 0
+            var closes = 0
+            var events: [String] = []
+            var outputs: [String] = []
+        }
+        let abox = AdvBox()
+        let actx = Unmanaged.passUnretained(abox).toOpaque()
+        let clientB = mds_ble_client_new(
+            actx, 1, 0x5930_0001,
+            { ctx, _, _, _ in
+                if let ctx { Unmanaged<AdvBox>.fromOpaque(ctx).takeUnretainedValue().starts += 1 }
+                return 1 // 模拟 Windows 异步建树：当场返回已受理
+            },
+            { ctx in
+                if let ctx { Unmanaged<AdvBox>.fromOpaque(ctx).takeUnretainedValue().stops += 1 }
+            },
+            { _, _ in 0 }, { _ in },
+            { _, _ in 0 },
+            { ctx, _ in
+                if let ctx { Unmanaged<AdvBox>.fromOpaque(ctx).takeUnretainedValue().closes += 1 }
+            },
+            { _, _, _, _ in 0 }, { _, _ in 244 },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<AdvBox>.fromOpaque(ctx).takeUnretainedValue().outputs.append(String(cString: json))
+            },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<AdvBox>.fromOpaque(ctx).takeUnretainedValue().events.append(String(cString: json))
+            })
+        let hostA = mds_ble_host_new(
+            actx, 0, 0, 0x5930_0002,
+            { _, _, _, _ in 1 }, { _ in },
+            { _, _ in 0 }, { _ in },
+            { _, _ in 0 }, { _, _ in },
+            { _, _, _, _ in 0 }, { _, _ in 244 },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<AdvBox>.fromOpaque(ctx).takeUnretainedValue().outputs.append(String(cString: json))
+            },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<AdvBox>.fromOpaque(ctx).takeUnretainedValue().events.append(String(cString: json))
+            })
+        guard let clientB, let hostA else {
+            check(false, "#593 C ABI created direction B client and direction A host handles")
+            return
+        }
+        defer {
+            mds_ble_client_free(clientB)
+            mds_ble_host_free(hostA)
+        }
+
+        func cStatus() -> String {
+            guard let p = mds_ble_client_status_json(clientB) else { return "" }
+            defer { mds_ble_free_string(p) }
+            return String(cString: p)
+        }
+        func hStatus() -> String {
+            guard let p = mds_ble_host_status_json(hostA) else { return "" }
+            defer { mds_ble_free_string(p) }
+            return String(cString: p)
+        }
+
+        let joinRC = "654321".withCString { code in
+            "Member B".withCString { name in mds_ble_client_join(clientB, code, name, 0) }
+        }
+        check(joinRC == 0 && cStatus().contains("\"advertising\":true"),
+              "#593 async startAdvertising accepted and client marks advertising=true")
+        for _ in 0..<10 { _ = mds_ble_client_step(clientB) }
+        check(cStatus().contains("\"advertising\":true") && cStatus().contains("\"stage\":\"entry\""),
+              "#593 step() runs freely while async advertising setup is in flight (no stall, no premature join fail)")
+
+        abox.events.removeAll()
+        abox.outputs.removeAll()
+        let advStopsBefore = abox.stops
+        check(mds_ble_client_on_advertising_failed(clientB, 0) == 0,
+              "#593 mds_ble_client_on_advertising_failed accepts reason 0")
+        check(cStatus().contains("\"advertising\":false") && cStatus().contains("\"stage\":\"entry\""),
+              "#593 async advertising failure clears client advertisedUUID")
+        check(abox.events.contains { $0.contains("\"event\":\"advertisingFailed\"") && $0.contains("gattSetupFailed") }
+                && abox.events.contains { $0.contains("\"event\":\"advertisingStopped\"") },
+              "#593 client emits advertisingFailed(reason) and advertisingStopped events")
+        check(abox.outputs.filter { $0.contains("\"event\":\"joinFailed\"") }.count == 1
+                && abox.stops == advStopsBefore + 1,
+              "#593 pending join fails explicitly once on async advertising failure (no silent stall)")
+
+        // 异步广播失败清理 pendingJoin 后，迟到的对端连接回调必须关闭且不得续接入房。
+        let closesBeforeLate = abox.closes
+        _ = mds_ble_client_on_connect(clientB, 77)
+        check(abox.closes == closesBeforeLate + 1 && abox.closes > 0 && cStatus().contains("\"stage\":\"entry\""),
+              "#593 late host connection after failed advertising is closed and never resumes stale join")
+
+        let evAfterFirst = abox.events.count
+        let outAfterFirst = abox.outputs.count
+        _ = mds_ble_client_on_advertising_failed(clientB, 0)
+        check(abox.events.count == evAfterFirst && abox.outputs.count == outAfterFirst,
+              "#593 duplicate async advertising failure is idempotent")
+        check(mds_ble_client_on_advertising_failed(clientB, 99) == -2 && abox.events.count == evAfterFirst,
+              "#593 invalid advertising fail reason rejected")
+
+        let retryRC = "654321".withCString { code in
+            "Member B".withCString { name in mds_ble_client_join(clientB, code, name, 0) }
+        }
+        check(retryRC == 0 && cStatus().contains("\"advertising\":true"),
+              "#593 client can retry advertising join after async failure")
+        abox.events.removeAll()
+        _ = mds_ble_client_on_advertising_failed(clientB, 1)
+        check(cStatus().contains("\"advertising\":false")
+                && abox.events.contains { $0.contains("startAdvertisingFailed") },
+              "#593 reason 1 maps to startAdvertisingFailed")
+
+        abox.events.removeAll()
+        abox.outputs.removeAll()
+        var codeA = [CChar](repeating: 0, count: 16)
+        check("Host A Adv".withCString { mds_ble_host_create_room(hostA, $0, &codeA, codeA.count) } == 0
+                && hStatus().contains("\"advertising\":true"),
+              "#593 direction A host starts advertising")
+        check(mds_ble_host_on_advertising_failed(hostA, 0) == 0
+                && hStatus().contains("\"advertising\":false")
+                && hStatus().contains("\"isHosting\":true")
+                && abox.events.contains { $0.contains("\"event\":\"advertisingFailed\"") }
+                && abox.outputs.allSatisfy { !$0.contains("disableAndAbort") },
+              "#593 host async advertising failure clears advertisedUUID without faking adapter power state")
+    }
+
     // #594：mds_ble_client_on_disconnect 带 peer_id 精确对号——建链未连上即断链立即报入房失败，拒绝陈旧/异端连接续接
     do {
         final class DiscBox {

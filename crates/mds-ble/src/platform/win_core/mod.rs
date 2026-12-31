@@ -1,4 +1,4 @@
-//! Windows 后端的平台无关核心（#549 / #550 / #551 / #552）。
+//! Windows 后端的平台无关核心（#549 / #550 / #551 / #552 / #593 / #603 / #616）。
 //!
 //! [`super::windows`] 只保留 WinRT 调用，经 [`backend::Transport`] 把平台 I/O 交给这里调度。
 //! 本模块不依赖任何 WinRT 类型，所以三平台都能编译；离线测试用可控替身实现 `Transport`，
@@ -14,6 +14,7 @@
 //!   `FragmentReceived`，`PeerDisconnected` 一定晚于它之前收到的所有分片。
 
 pub(crate) mod adapter;
+pub(crate) mod adv;
 pub(crate) mod backend;
 pub(crate) mod links;
 pub(crate) mod pool;
@@ -22,6 +23,8 @@ pub(crate) mod send;
 
 #[cfg(test)]
 mod adapter_tests;
+#[cfg(test)]
+mod adv_tests;
 #[cfg(test)]
 mod backend_tests;
 #[cfg(test)]
@@ -110,6 +113,10 @@ pub(crate) const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// 到期即按超时断链，上层不会一直占着一个「在建」名额。
 pub(crate) const OPEN_LINK_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Peripheral 首次建树（CreateAsync + 3× CreateCharacteristicAsync + StartAdvertising）的总期限（#593）。
+/// 跑在有界线程池工作线程上，每一步另受 GATT_SETUP_TIMEOUT（10s）与 `still_wanted` 约束。
+pub(crate) const GATT_SERVER_BUILD_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// 后端所有超时与退避参数。生产用 [`Timings::default`]，测试注入缩短的值。
 #[derive(Clone, Debug)]
 pub(crate) struct Timings {
@@ -119,6 +126,8 @@ pub(crate) struct Timings {
     pub open_timeout: Duration,
     /// 同一个地址两次「连上去读元数据」之间的最小间隔。
     pub discovery_retry: Duration,
+    /// Peripheral 首次建树 GATT 服务的总期限（工作线程上执行，#593）。
+    pub gatt_build_timeout: Duration,
     /// 线程池线程空闲多久后退出。
     pub worker_idle: Duration,
 }
@@ -129,6 +138,7 @@ impl Default for Timings {
             send_timeout: SEND_TIMEOUT,
             open_timeout: OPEN_LINK_TIMEOUT,
             discovery_retry: DISCOVERY_RETRY_INTERVAL,
+            gatt_build_timeout: GATT_SERVER_BUILD_TIMEOUT,
             worker_idle: Duration::from_secs(10),
         }
     }
@@ -142,6 +152,7 @@ impl Timings {
             send_timeout: Duration::from_millis(600),
             open_timeout: Duration::from_secs(5),
             discovery_retry: Duration::from_millis(150),
+            gatt_build_timeout: Duration::from_secs(10),
             worker_idle: Duration::from_millis(150),
         }
     }
@@ -166,15 +177,21 @@ mod tests {
         assert!(!src.contains(broadcast_notify));
         assert!(src.contains("NotifyValueForSubscribedClientAsync"));
 
-        // stop_advertising must never drop/take provider or clear subscribers or close handles.
+        // stop_advertising 委托核心停播并作废在途建树代次；平台侧 stop_server_advertising 只 StopAdvertising，
+        // 绝不 drop/take provider 或拆订阅者与句柄（#593）。
         let stop_start = src.find("    fn stop_advertising(&self) {").unwrap();
         let stop_end = src[stop_start..].find("    fn start_scanning(").unwrap() + stop_start;
         let stop_body = &src[stop_start..stop_end];
-        assert!(stop_body.contains("StopAdvertising()"));
-        for forbidden in [".take()", "None", "clear()", ".remove(", "Close(", "Remove"] {
+        assert!(stop_body.contains("self.core.stop_advertising()"));
+        assert!(!stop_body.contains("wait_op!"));
+        let pstop_start = src.find("    fn stop_server_advertising(&self, handles: &WinServerHandles) {").unwrap();
+        let pstop_end = src[pstop_start..].find("\n    }\n").unwrap() + pstop_start;
+        let pstop_body = &src[pstop_start..pstop_end];
+        assert!(pstop_body.contains("StopAdvertising()"));
+        for forbidden in [".take()", "clear()", ".remove(", "Close(", "Remove"] {
             assert!(
-                !stop_body.contains(forbidden),
-                "stop_advertising must not contain {forbidden}"
+                !pstop_body.contains(forbidden),
+                "stop_server_advertising must not contain {forbidden}"
             );
         }
 
@@ -284,6 +301,37 @@ mod tests {
         assert!(src.contains("self.core.scan_launch_failed(scan_gen, false);"));
         assert!(!src.contains("self.core.scan_launch_failed(true)"));
         assert!(!src.contains("self.core.scan_launch_failed(false)"));
+    }
+
+    /// #593：start_advertising 调用线程（Swift FFI box.lock 内）绝不执行 WinRT 异步等待；
+    /// CreateAsync / CreateCharacteristicAsync 只在 Transport::build_server 中（由核心排到链路线程池）。
+    #[test]
+    fn windows_source_builds_peripheral_gatt_off_caller_thread() {
+        let src = include_str!("../windows.rs").replace("\r\n", "\n");
+        let strip_comments = |text: &str| -> String {
+            text.lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let clean = strip_comments(&src);
+        let clean = clean.as_str();
+
+        let start_at = clean.find("    fn start_advertising(&self, service_uuid: &str, meta_bytes: &[u8]) -> bool {").unwrap();
+        let stop_at = clean[start_at..].find("    fn stop_advertising(&self) {").unwrap() + start_at;
+        let body = &clean[start_at..stop_at];
+        assert!(body.contains("self.core.start_advertising("), "start_advertising must delegate to core");
+        for blocking in ["wait_op!", "wait_future(", "CreateAsync", "CreateCharacteristicAsync"] {
+            assert!(!body.contains(blocking), "start_advertising must not call {blocking} on caller thread");
+        }
+
+        let bs_at = clean.find("    fn build_server(").unwrap();
+        let bs_end = clean[bs_at..].find("    fn start_server_advertising(").unwrap() + bs_at;
+        let bs_body = &clean[bs_at..bs_end];
+        assert!(bs_body.contains("GattServiceProvider::CreateAsync"));
+        assert!(bs_body.contains("CreateCharacteristicAsync"));
+        assert!(bs_body.contains("StartAdvertisingWithParameters"));
+        assert!(bs_body.contains("still_wanted"));
     }
 
     /// #603：扫描被系统停掉且放弃重启 / 重启排不上线程池时，不能只写日志，必须通知核心上报扫描停止。

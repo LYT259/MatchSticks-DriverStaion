@@ -309,6 +309,7 @@ fn run_mock_topology(topology: BleTopology) -> Result<(), String> {
                     BlePlatformEvent::ReadyToWrite { peer_id } => host.on_ready_to_write(peer_id),
                     BlePlatformEvent::AdapterStateChanged(st) => host.on_adapter_state(st),
                     BlePlatformEvent::ScanningStopped { reason } => host.on_scan_stopped(reason),
+                    BlePlatformEvent::AdvertisingFailed { reason } => host.on_advertising_failed(reason),
                     BlePlatformEvent::Log(_) => {}
                 }
             }
@@ -331,6 +332,7 @@ fn run_mock_topology(topology: BleTopology) -> Result<(), String> {
                     BlePlatformEvent::ReadyToWrite { .. } => client.on_ready_to_write(),
                     BlePlatformEvent::AdapterStateChanged(st) => client.on_adapter_state(st),
                     BlePlatformEvent::ScanningStopped { reason } => client.on_scan_stopped(reason),
+                    BlePlatformEvent::AdvertisingFailed { reason } => client.on_advertising_failed(reason),
                     BlePlatformEvent::Log(_) => {}
                 }
             }
@@ -584,6 +586,15 @@ fn run_host(args: &[String]) -> i32 {
                         "reason": reason.label(),
                     }));
                     engine.on_scan_stopped(reason);
+                }
+                BlePlatformEvent::AdvertisingFailed { reason } => {
+                    emit_jsonl(json!({
+                        "ts_ms": started.elapsed().as_secs_f64() * 1000.0,
+                        "side": "host",
+                        "type": "advertisingFailed",
+                        "reason": reason.label(),
+                    }));
+                    engine.on_advertising_failed(reason);
                 }
                 BlePlatformEvent::Log(msg) => {
                     emit_jsonl(json!({
@@ -965,6 +976,15 @@ fn run_join(args: &[String]) -> i32 {
                         "reason": reason.label(),
                     }));
                     engine.on_scan_stopped(reason);
+                }
+                BlePlatformEvent::AdvertisingFailed { reason } => {
+                    emit_jsonl(json!({
+                        "ts_ms": started.elapsed().as_secs_f64() * 1000.0,
+                        "side": "client",
+                        "type": "advertisingFailed",
+                        "reason": reason.label(),
+                    }));
+                    engine.on_advertising_failed(reason);
                 }
                 BlePlatformEvent::Log(msg) => {
                     emit_jsonl(json!({

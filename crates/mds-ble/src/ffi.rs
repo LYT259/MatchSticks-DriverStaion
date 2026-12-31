@@ -1,6 +1,9 @@
 //! Safe Rust wrapper over `DSCoreBluetoothProtoFFI` C ABI (`Sources/DSCoreBluetoothProtoFFI/`).
 
-use crate::{BleAdapterState, BlePlatformBackend, BleScanStopReason, BleTopology, BleWriteResult};
+use crate::{
+    BleAdapterState, BleAdvertisingFailReason, BlePlatformBackend, BleScanStopReason, BleTopology,
+    BleWriteResult,
+};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{Arc, Mutex};
 
@@ -93,6 +96,7 @@ extern "C" {
     fn mds_ble_host_on_ready_to_write(handle: *mut MdsBleHostOpaque, peer_id: u64) -> i32;
     fn mds_ble_host_on_adapter_state(handle: *mut MdsBleHostOpaque, state: u8) -> i32;
     fn mds_ble_host_on_scan_stopped(handle: *mut MdsBleHostOpaque, reason: u8) -> i32;
+    fn mds_ble_host_on_advertising_failed(handle: *mut MdsBleHostOpaque, reason: u8) -> i32;
     fn mds_ble_host_status_json(handle: *mut MdsBleHostOpaque) -> *mut c_char;
 
     fn mds_ble_client_new(
@@ -144,6 +148,7 @@ extern "C" {
     fn mds_ble_client_on_ready_to_write(handle: *mut MdsBleClientOpaque) -> i32;
     fn mds_ble_client_on_adapter_state(handle: *mut MdsBleClientOpaque, state: u8) -> i32;
     fn mds_ble_client_on_scan_stopped(handle: *mut MdsBleClientOpaque, reason: u8) -> i32;
+    fn mds_ble_client_on_advertising_failed(handle: *mut MdsBleClientOpaque, reason: u8) -> i32;
     fn mds_ble_client_status_json(handle: *mut MdsBleClientOpaque) -> *mut c_char;
 
     fn mds_ble_free_string(s: *mut c_char);
@@ -481,6 +486,12 @@ impl SwiftHostEngine {
         }
     }
 
+    pub fn on_advertising_failed(&self, reason: BleAdvertisingFailReason) {
+        unsafe {
+            mds_ble_host_on_advertising_failed(self.handle, reason as u8);
+        }
+    }
+
     pub fn status_json(&self) -> String {
         let ptr = unsafe { mds_ble_host_status_json(self.handle) };
         take_swift_string(ptr)
@@ -643,6 +654,12 @@ impl SwiftClientEngine {
     pub fn on_scan_stopped(&self, reason: BleScanStopReason) {
         unsafe {
             mds_ble_client_on_scan_stopped(self.handle, reason as u8);
+        }
+    }
+
+    pub fn on_advertising_failed(&self, reason: BleAdvertisingFailReason) {
+        unsafe {
+            mds_ble_client_on_advertising_failed(self.handle, reason as u8);
         }
     }
 
