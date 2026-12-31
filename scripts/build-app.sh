@@ -1,8 +1,10 @@
 #!/bin/bash
 # MatchSticks Driver Station 打包：universal .app + ad-hoc 签名 + DMG + SHA256
-# 用法：scripts/build-app.sh [版本号，默认 0.1.0] [--app-only]
+# 用法：scripts/build-app.sh [版本号，默认 0.1.0] [--app-only] [--host-arch-only]
 #   默认保持原行为：universal .app + ad-hoc 签名 + DMG + SHA256。
 #   --app-only（或 MATCHSTICKS_APP_ONLY=1）只产 .app 并跳过 DMG/stage/SHA256，供不需要 DMG 的测试副本使用。
+#   --host-arch-only（或 MATCHSTICKS_HOST_ARCH_ONLY=1）仅编当前宿主架构，供本机回归副本减半编译与发热（ADR-0035）；
+#   默认发布打包与 test-e2e.sh 保持 universal（arm64 + x86_64）。
 #   SwiftPM 每次照常执行增量构建（只指定进包的 3 个 product，不连带编测试与台架 target，也绝不跳过编译检查）；
 #   图标 icns/Assets.car 是本工作树 .build 内按输入内容哈希 + 工具链/系统版本缓存的纯派生产物，
 #   命中前核对 SHA256，装入 .app 前后仍跑完整 assetutil 深色变体硬门与 sign-app.sh 重签 + codesign 深校验。
@@ -10,6 +12,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/exit-guard.sh
+if [ -f scripts/build-tuning.sh ]; then
+    source scripts/build-tuning.sh
+fi
 
 VERSION=""
 APP_ONLY="${MATCHSTICKS_APP_ONLY:-0}"
@@ -17,15 +22,21 @@ case "$APP_ONLY" in
     1|true) APP_ONLY=1 ;;
     *) APP_ONLY=0 ;;
 esac
+HOST_ARCH_ONLY="${MATCHSTICKS_HOST_ARCH_ONLY:-0}"
+case "$HOST_ARCH_ONLY" in
+    1|true) HOST_ARCH_ONLY=1 ;;
+    *) HOST_ARCH_ONLY=0 ;;
+esac
 for arg in "$@"; do
     case "$arg" in
         --app-only|--no-dmg) APP_ONLY=1 ;;
+        --host-arch-only) HOST_ARCH_ONLY=1 ;;
         -h|--help) sed -n '2,/^set -euo pipefail/{/^set -euo pipefail/!p;}' "$0"; exit 0 ;;
         *)
             if [ -z "$VERSION" ]; then
                 VERSION="$arg"
             else
-                echo "用法: scripts/build-app.sh [版本号] [--app-only]" >&2
+                echo "用法: scripts/build-app.sh [版本号] [--app-only] [--host-arch-only]" >&2
                 exit 2
             fi
             ;;
@@ -92,18 +103,37 @@ TOTAL_START_MS="$BUILD_APP_NOW_MS"
 build_app_metric_field "$VERSION"
 VERSION_JSON="$BUILD_APP_FIELD"
 
-echo "▶ 构建 universal release（arm64 + x86_64，仅打包所需 product）"
+build_app_swift_build() {
+    if declare -F matchsticks_swift_build >/dev/null 2>&1; then
+        matchsticks_swift_build "$@"
+    else
+        swift build "$@"
+    fi
+}
+
+if [ "$HOST_ARCH_ONLY" -eq 1 ]; then
+    HOST_BUILD_ARCH="$(uname -m)"
+    ARCH_FLAGS=(--arch "$HOST_BUILD_ARCH")
+    echo "▶ 构建宿主架构 release（${HOST_BUILD_ARCH}，仅打包所需 product）"
+else
+    ARCH_FLAGS=(--arch arm64 --arch x86_64)
+    echo "▶ 构建 universal release（arm64 + x86_64，仅打包所需 product）"
+fi
 build_app_now_ms
 SWIFT_BUILD_START_MS="$BUILD_APP_NOW_MS"
 # SwiftPM 重复 --product 只取最后一个（实测 2.10 工具链），按 product 分三次调；同一 .build 共享 DSCore 等增量对象缓存。
-swift build -c release --arch arm64 --arch x86_64 --product MatchSticksDriverStaion
-swift build -c release --arch arm64 --arch x86_64 --product MatchSticksDriverStaionSim
-swift build -c release --arch arm64 --arch x86_64 --product MatchSticksDriverStaionCLI
+build_app_swift_build -c release "${ARCH_FLAGS[@]}" --product MatchSticksDriverStaion
+build_app_swift_build -c release "${ARCH_FLAGS[@]}" --product MatchSticksDriverStaionSim
+build_app_swift_build -c release "${ARCH_FLAGS[@]}" --product MatchSticksDriverStaionCLI
+RESOLVED_BIN_DIR="$(swift build -c release "${ARCH_FLAGS[@]}" --show-bin-path 2>/dev/null | tail -1 || true)"
+if [ -n "$RESOLVED_BIN_DIR" ] && [ -x "$RESOLVED_BIN_DIR/MatchSticksDriverStaion" ]; then
+    BUILD_DIR="$RESOLVED_BIN_DIR"
+fi
 lipo -info "$BUILD_DIR/MatchSticksDriverStaion"
 lipo -info "$BUILD_DIR/MatchSticksDriverStaionSim"
 lipo -info "$BUILD_DIR/MatchSticksDriverStaionCLI"
 build_app_now_ms
-build_app_emit_metric "{\"schema\":1,\"event\":\"build_phase\",\"phase\":\"swift_build\",\"scope\":\"app-products\",\"version\":\"$VERSION_JSON\",\"duration_ms\":$((BUILD_APP_NOW_MS - SWIFT_BUILD_START_MS)),\"pid\":$$}" || true
+build_app_emit_metric "{\"schema\":1,\"event\":\"build_phase\",\"phase\":\"swift_build\",\"scope\":\"app-products\",\"host_arch_only\":$([ "$HOST_ARCH_ONLY" -eq 1 ] && echo true || echo false),\"version\":\"$VERSION_JSON\",\"duration_ms\":$((BUILD_APP_NOW_MS - SWIFT_BUILD_START_MS)),\"pid\":$$}" || true
 
 echo "▶ 组装 .app"
 build_app_now_ms
@@ -474,7 +504,7 @@ build_app_emit_metric "{\"schema\":1,\"event\":\"build_phase\",\"phase\":\"sign_
 
 if [ "$APP_ONLY" -eq 1 ]; then
   build_app_now_ms
-  build_app_emit_metric "{\"schema\":1,\"event\":\"build_summary\",\"version\":\"$VERSION_JSON\",\"app_only\":true,\"icon_cache_hit\":$([ "$ICON_CACHE_HIT" -eq 1 ] && echo true || echo false),\"total_ms\":$((BUILD_APP_NOW_MS - TOTAL_START_MS)),\"pid\":$$}" || true
+  build_app_emit_metric "{\"schema\":1,\"event\":\"build_summary\",\"version\":\"$VERSION_JSON\",\"app_only\":true,\"host_arch_only\":$([ "$HOST_ARCH_ONLY" -eq 1 ] && echo true || echo false),\"icon_cache_hit\":$([ "$ICON_CACHE_HIT" -eq 1 ] && echo true || echo false),\"total_ms\":$((BUILD_APP_NOW_MS - TOTAL_START_MS)),\"pid\":$$}" || true
   echo "✅ 完成（仅 .app）：$APP"
   matchsticks_exit_guard_exit 0
 fi
@@ -650,6 +680,6 @@ echo "▶ SHA256"
 build_app_now_ms
 build_app_emit_metric "{\"schema\":1,\"event\":\"build_phase\",\"phase\":\"dmg\",\"version\":\"$VERSION_JSON\",\"duration_ms\":$((BUILD_APP_NOW_MS - DMG_START_MS)),\"pid\":$$}" || true
 build_app_now_ms
-build_app_emit_metric "{\"schema\":1,\"event\":\"build_summary\",\"version\":\"$VERSION_JSON\",\"app_only\":false,\"icon_cache_hit\":$([ "$ICON_CACHE_HIT" -eq 1 ] && echo true || echo false),\"total_ms\":$((BUILD_APP_NOW_MS - TOTAL_START_MS)),\"pid\":$$}" || true
+build_app_emit_metric "{\"schema\":1,\"event\":\"build_summary\",\"version\":\"$VERSION_JSON\",\"app_only\":false,\"host_arch_only\":$([ "$HOST_ARCH_ONLY" -eq 1 ] && echo true || echo false),\"icon_cache_hit\":$([ "$ICON_CACHE_HIT" -eq 1 ] && echo true || echo false),\"total_ms\":$((BUILD_APP_NOW_MS - TOTAL_START_MS)),\"pid\":$$}" || true
 echo "✅ 完成：$APP / $DMG"
 matchsticks_exit_guard_finish

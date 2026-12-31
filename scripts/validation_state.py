@@ -59,15 +59,19 @@ def alive(record):
 def claim(path, pid, sha, kind, *contract):
     if not re.fullmatch("[0-9a-f]{40}", sha):
         raise ValueError("必须使用完整提交号")
-    # 只存摘要。当前目录、会话号、临时目录等不影响验证契约。
+    # 只存摘要。当前目录、会话号、临时目录、等待预算与构建调优参数不影响验证契约（ADR-0035）。
     env = {k: v for k, v in os.environ.items() if k.startswith(
         ("MATCHSTICKS_", "GHDS_", "MDS_", "SWIFT", "CARGO_", "RUST", "SDKROOT"))
-        or k in ("DEVELOPER_DIR", "PATH", "LANG", "LC_ALL", "GH_HOST", "GH_REPO")}
+        or k in ("DEVELOPER_DIR", "LANG", "LC_ALL", "GH_HOST", "GH_REPO")}
     # 预检已将分支、工作流、等待上限、SSH 目标和实际 Linux 来源写进 contract。
-    # 显式填入默认值或仅授权了未使用的 fallback 不应另起一轮。
+    # 显式填入默认值、仅授权未使用的 fallback、或调节等待/并发/缓存参数均不应另起重复验证。
     for name in ("METRICS_FILE", "WINDOWS_REF", "WINDOWS_WORKFLOW", "WINDOWS_WAIT",
-                 "LINUX_SSH_HOST", "LINUX_SWIFT_BIN", "LINUX_GITHUB_APPROVED"):
+                 "WINDOWS_POLL_SECONDS", "TEST_PORT_WAIT", "LINUX_SSH_HOST",
+                 "LINUX_SWIFT_BIN", "LINUX_GITHUB_APPROVED", "LINUX_INCREMENTAL_CACHE",
+                 "BUILD_JOBS", "BUILD_NICE", "TEST_JOBS", "FRESH_BUILD"):
         env.pop("MATCHSTICKS_DS_" + name, None)
+    for name in ("CARGO_TARGET_DIR", "CARGO_BUILD_JOBS"):
+        env.pop(name, None)
     key = hashlib.sha256(json.dumps([sha, kind, contract, env], sort_keys=True).encode()).hexdigest()
     marker = path / (key + ".active")
     with locked(path):

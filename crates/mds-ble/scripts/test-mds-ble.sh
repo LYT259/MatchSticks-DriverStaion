@@ -19,21 +19,43 @@ fi
 export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
 
+if [ -f "${REPO_ROOT}/scripts/build-tuning.sh" ]; then
+    source "${REPO_ROOT}/scripts/build-tuning.sh"
+fi
+
 echo "[1/5] Building Swift DSCoreBluetoothProtoFFI..."
-(cd "${REPO_ROOT}" && swift build --product DSCoreBluetoothProtoFFI)
+if declare -F matchsticks_swift_build >/dev/null 2>&1; then
+    (cd "${REPO_ROOT}" && matchsticks_swift_build --product DSCoreBluetoothProtoFFI)
+else
+    (cd "${REPO_ROOT}" && swift build --product DSCoreBluetoothProtoFFI)
+fi
+
+if declare -F matchsticks_cargo_prepare_env >/dev/null 2>&1; then
+    (cd "${REPO_ROOT}" && true)
+    pushd "${REPO_ROOT}" >/dev/null
+    matchsticks_cargo_prepare_env mds-ble
+    popd >/dev/null
+fi
+run_cargo() {
+    if declare -F matchsticks_run_build_cmd >/dev/null 2>&1; then
+        matchsticks_run_build_cmd cargo "$@"
+    else
+        cargo "$@"
+    fi
+}
 
 echo "[2/5] Running Rust crates/mds-ble tests (default and no-default features)..."
-(cd "${CRATE_DIR}" && cargo test --locked)
-(cd "${CRATE_DIR}" && cargo test --locked --no-default-features)
+(cd "${CRATE_DIR}" && run_cargo test --locked)
+(cd "${CRATE_DIR}" && run_cargo test --locked --no-default-features)
 
 echo "[3/5] Running cargo check --all-targets (default and no-default features)..."
-(cd "${CRATE_DIR}" && cargo check --locked --all-targets)
-(cd "${CRATE_DIR}" && cargo check --locked --all-targets --no-default-features)
+(cd "${CRATE_DIR}" && run_cargo check --locked --all-targets)
+(cd "${CRATE_DIR}" && run_cargo check --locked --all-targets --no-default-features)
 
 echo "[4/5] Running headless mds-ble-proto self-test (Direction A & Direction B) and checking linkage..."
-(cd "${CRATE_DIR}" && cargo run --locked --bin mds-ble-proto -- self-test)
+(cd "${CRATE_DIR}" && run_cargo run --locked --bin mds-ble-proto -- self-test)
 
-BIN_PATH="${CRATE_DIR}/target/debug/mds-ble-proto"
+BIN_PATH="${CARGO_TARGET_DIR:-${CRATE_DIR}/target}/debug/mds-ble-proto"
 if [ "$(uname -s)" = "Darwin" ]; then
     LINKED="$(otool -L "${BIN_PATH}")"
     echo "${LINKED}"

@@ -77,8 +77,10 @@ assert_contains "test-tauri-shell.sh --offscreen-only 明确声明未运行真�
 echo "== 5. 后台性能测试清理阶段不重显窗口守卫（#601）=="
 assert_absent "test-background-performance.sh 清理阶段不再调用 set visible ... to true" scripts/test-background-performance.sh "to true"
 assert_contains "test-background-performance.sh 保留真实隐藏窗口步骤" scripts/test-background-performance.sh "to false"
-assert_contains "test-background-performance.sh 保留 185 秒观测（180 + 5）" scripts/test-background-performance.sh "sleep 180"
+assert_contains "test-background-performance.sh 独立运行默认保留 185 秒观测（180 + 5）" scripts/test-background-performance.sh 'OBSERVE_SECONDS="${MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS:-180}"'
+assert_contains "test-background-performance.sh 拒绝过短观测窗（<30s）" scripts/test-background-performance.sh 'if [ "$OBSERVE_SECONDS" -lt 30 ]; then'
 assert_contains "test-background-performance.sh 保留 185 秒观测尾段" scripts/test-background-performance.sh "sleep 5"
+assert_contains "validate-all.sh 在 --stable / --fresh 保留 180 秒主观测窗" scripts/validate-all.sh 'MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS="${MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS:-180}"'
 assert_contains "test-background-performance.sh 接入独立资源监视库" scripts/test-background-performance.sh "source scripts/resource-monitor.sh"
 assert_absent "test-background-performance.sh 不再内联无界资源监视函数" scripts/test-background-performance.sh "resource_monitor() {"
 assert_contains "test-background-performance.sh 退出清理先停监视且不因停监视失败跳过放锁" scripts/test-background-performance.sh "stop_resource_monitor || true"

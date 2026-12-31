@@ -120,9 +120,35 @@ def main():
             else:
                 print(state["head"] + "\t" + state["checkout"])
             return
+        if op == "detach":
+            pid = int(args[0])
+            cur = state.get("runner")
+            if cur and cur.get("pid") == pid:
+                state.pop("runner", None)
+                write(db, state)
+            return
         head = args[0]
         if not re.fullmatch("[a-f0-9]{40}", head):
             raise ValueError("无效的 beta 提交")
+        if op == "attach":
+            pid = int(args[1])
+            start = identity(pid)
+            if not start:
+                raise RuntimeError("调用进程已退出")
+            prev = state.get("runner")
+            supersede = ""
+            if prev and prev.get("pid") != pid and alive(prev):
+                prev_head = prev.get("head", "")
+                if prev_head and prev_head != head and subprocess.run(
+                        ["git", "merge-base", "--is-ancestor", prev_head, head]).returncode == 0:
+                    supersede = f"{prev['pid']}\t{prev_head}\t{prev['start']}"
+            # 同一提交已有活跃执行者时保留原登记，由 validate-all.sh 订阅共享结果，不覆盖也不抢占。
+            if not (prev and prev.get("head") == head and alive(prev)):
+                state["runner"] = dict(pid=pid, start=start, head=head)
+                write(db, state)
+            if supersede:
+                print(supersede)
+            return
         if op == "begin":
             now = int(time.time())
             old = state.get("head")
@@ -139,6 +165,7 @@ def main():
             print(action)
         elif op == "end":
             action, remote = args[1:]
+            runner = state.get("runner")
             if state.get("head") != head:
                 raise RuntimeError("已有更新的登记，保留待验批次")
             if action == "full":
@@ -147,6 +174,8 @@ def main():
                 raise RuntimeError("验收计划已变化，不能推进专项记录")
             else:
                 state["checked"] = head
+            if runner and runner.get("head") != head and alive(runner):
+                state["runner"] = runner
             if remote != head:
                 state.update(next_head=remote, blocked=True)
                 write(db, state)

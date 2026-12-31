@@ -40,6 +40,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/port-lock.sh
 source scripts/exit-guard.sh
+if [ -f scripts/build-tuning.sh ]; then
+    source scripts/build-tuning.sh
+fi
 
 SMOKE=1
 OFFSCREEN_ONLY=0
@@ -92,10 +95,22 @@ need cargo "Rust 工具链，见 https://rustup.rs"
 need node "Node.js >= 20"
 
 step "⓪ 构建 Rust 测试要链接的 DSCoreFFI 动态库（build.rs 的链接与 rpath 指向 .build/debug）"
-swift build --product DSCoreFFI
+if declare -F matchsticks_swift_build >/dev/null 2>&1; then
+    matchsticks_swift_build --product DSCoreFFI
+else
+    swift build --product DSCoreFFI
+fi
+
+if declare -F matchsticks_cargo_prepare_env >/dev/null 2>&1; then
+    matchsticks_cargo_prepare_env tauri
+fi
 
 step "① Rust：cargo test"
-(cd app/src-tauri && cargo test)
+if declare -F matchsticks_run_build_cmd >/dev/null 2>&1; then
+    (cd app/src-tauri && matchsticks_run_build_cmd cargo test)
+else
+    (cd app/src-tauri && cargo test)
+fi
 
 step "② 注入脚本与前端安全对等 / 联机界面：node --test"
 node --test app/src-tauri/tests/shell_bridge.test.mjs
@@ -145,12 +160,20 @@ tauri_emit_metric() { # $1=phase $2=duration_ms
 tauri_now_ms
 TAURI_PRELOCK_START_MS="$TAURI_NOW_MS"
 step "③ 构建 Tauri 调试包与模拟器（锁前准备，不打包）"
-build_out="$(cd app && npx tauri build --debug --no-bundle 2>&1)" || { printf '%s\n' "$build_out"; die "tauri build 失败"; }
+if declare -F matchsticks_run_build_cmd >/dev/null 2>&1; then
+    build_out="$(cd app && matchsticks_run_build_cmd npx tauri build --debug --no-bundle 2>&1)" || { printf '%s\n' "$build_out"; die "tauri build 失败"; }
+else
+    build_out="$(cd app && npx tauri build --debug --no-bundle 2>&1)" || { printf '%s\n' "$build_out"; die "tauri build 失败"; }
+fi
 printf '%s\n' "$build_out" | tail -3
 bin="$(printf '%s\n' "$build_out" | sed -n 's/^.*Built application at: //p' | tail -1)"
 [ -n "$bin" ] && [ -x "$bin" ] || die "找不到 Tauri 构建产物（tauri build 没有输出 Built application at）"
 
-swift build --product MatchSticksDriverStaionSim
+if declare -F matchsticks_swift_build >/dev/null 2>&1; then
+    matchsticks_swift_build --product MatchSticksDriverStaionSim
+else
+    swift build --product MatchSticksDriverStaionSim
+fi
 SIM_BIN="$(swift build --show-bin-path | tail -1)/MatchSticksDriverStaionSim"
 [ -x "$SIM_BIN" ] || die "找不到模拟器可执行文件：$SIM_BIN"
 tauri_now_ms
@@ -165,7 +188,7 @@ if [ -n "$busy" ]; then
         waited=0
         quiet=0
         while [ "$waited" -lt "$PORT_WAIT" ]; do
-            sleep 10; waited=$((waited + 10))
+            sleep 2; waited=$((waited + 2))
             busy="$(ports_busy)"
             if [ -z "$busy" ]; then
                 # 连续两次空闲才起跑：降低与并行的其他验证实例同时启动、互相抢端口的概率

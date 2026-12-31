@@ -72,6 +72,9 @@ export GIT_TERMINAL_PROMPT=0  # 凭据不可用时让 git 立即失败，不在�
 cd "$(dirname "$0")/.."
 REPO_ROOT="$PWD"
 source scripts/exit-guard.sh
+if [ -f scripts/build-tuning.sh ]; then
+    source scripts/build-tuning.sh
+fi
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
 export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 
@@ -80,6 +83,7 @@ SWIFT_BIN="${MATCHSTICKS_DS_LINUX_SWIFT_BIN:-swift}"
 WORKFLOW="${MATCHSTICKS_DS_WINDOWS_WORKFLOW:-full-validation.yml}"
 WINDOWS_REF="${MATCHSTICKS_DS_WINDOWS_REF:-}"
 WINDOWS_WAIT="${MATCHSTICKS_DS_WINDOWS_WAIT:-90}"
+WINDOWS_POLL_SECONDS="${MATCHSTICKS_DS_WINDOWS_POLL_SECONDS:-10}"
 MATCHSTICKS_DS_TEST_PORT_WAIT="${MATCHSTICKS_DS_TEST_PORT_WAIT:-900}"
 LINUX_GITHUB_APPROVAL="${MATCHSTICKS_DS_LINUX_GITHUB_APPROVED:-}"
 LINUX_MODE="ssh"
@@ -243,6 +247,9 @@ preflight() {
     esac
     case "$WINDOWS_WAIT" in
         ''|*[!0-9]*) pf "MATCHSTICKS_DS_WINDOWS_WAIT 必须是非负整数分钟数（得到：${WINDOWS_WAIT}）" ;;
+    esac
+    case "$WINDOWS_POLL_SECONDS" in
+        ''|0|*[!0-9]*) pf "MATCHSTICKS_DS_WINDOWS_POLL_SECONDS 必须是正整数秒数（得到：${WINDOWS_POLL_SECONDS}）" ;;
     esac
     # 远端 swift 路径会被拼进远端 shell 命令：只接受纯路径字符（拒绝空格/引号/分号等），防止误配置变成任意命令
     case "$SWIFT_BIN" in
@@ -428,7 +435,20 @@ MAC_STATUS="运行中"
 MAC_DETAIL="swift build"
 mac_fail() { MAC_STATUS="失败"; MAC_DETAIL="${MAC_DETAIL} ✗"; fail "Mac $*"; }
 head_unchanged || mac_fail "开始前 HEAD 已改变或无法复核"
-[ "$KIND" = core ] || swift build || mac_fail "swift build 失败"
+if [ "$KIND" = fresh ] || [ "$KIND" = stable ]; then
+    export MATCHSTICKS_DS_FRESH_BUILD=1
+    export MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS="${MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS:-180}"
+else
+    export MATCHSTICKS_DS_FRESH_BUILD="${MATCHSTICKS_DS_FRESH_BUILD:-0}"
+    export MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS="${MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS:-60}"
+fi
+if [ "$KIND" != core ]; then
+    if declare -F matchsticks_swift_build >/dev/null 2>&1; then
+        matchsticks_swift_build || mac_fail "swift build 失败"
+    else
+        swift build || mac_fail "swift build 失败"
+    fi
+fi
 # 被吞掉的错误：下级脚本靠退出码判成败，但展开错误出在 "$(...)" 或 <(...) 里时，各版本的 bash 都让外层命令
 # 照常成功，脚本接着跑到末尾、以 0 退出，只在 stderr 留一行 bash 自己报的错（scripts/exit-guard.sh 看不到这一种，#386）。
 # 所以每个脚本的 stderr 经 fifo 由后台作业转送：照常透传给本脚本的 stderr，另存一份供下面的检查。
@@ -544,9 +564,19 @@ git archive --format=tar "$HEAD_SHA" | "${SSH[@]}" "tar -xf - -C '$REMOTE_DIR'"
 archive_status=("${PIPESTATUS[@]}")
 [ "${archive_status[0]}" = "0" ] || linux_fail "git archive ${HEAD_SHA} 失败（退出码 ${archive_status[0]}；141 = 远端提前关闭了管道，原因见上方 ssh/tar 报错）"
 [ "${archive_status[1]}" = "0" ] || linux_fail "远端解包失败（ssh / tar 退出码 ${archive_status[1]}）"
-copy_sparkle_cache_if_available
-# 远端 PATH 沿用上面实际探测成功的 swift；SwiftPM/Clang 缓存全部留在本次目录，不写根分区默认缓存位置
-remote_test_env="${REMOTE_PATH_PREFIX}SWIFTPM_CACHE_PATH='${REMOTE_DIR}/swiftpm-cache' SWIFTPM_MANIFEST_CACHE=local CLANG_MODULE_CACHE_PATH='${REMOTE_DIR}/clang-module-cache' "
+# Package.swift 已按 #if os(macOS) 条件化 Sparkle 后，Linux 无需再传 Sparkle 缓存（ADR-0035）。
+if ! grep -Fq '#if os(macOS)' Package.swift 2>/dev/null; then
+    copy_sparkle_cache_if_available
+fi
+# 远端 PATH 沿用上面实际探测成功的 swift；SwiftPM/Clang 缓存全部留在本次目录，不写根分区默认缓存位置。
+# 常规 full/core 启用受控增量编译缓存（非阻塞锁、rsync --checksum 同步同一 SHA）；--fresh/--stable 禁用以保冷编复验。
+linux_inc_cache=1
+if [ "$KIND" = fresh ] || [ "$KIND" = stable ]; then
+    linux_inc_cache=0
+elif [ "${MATCHSTICKS_DS_LINUX_INCREMENTAL_CACHE+x}" = "x" ]; then
+    linux_inc_cache="$MATCHSTICKS_DS_LINUX_INCREMENTAL_CACHE"
+fi
+remote_test_env="${REMOTE_PATH_PREFIX}SWIFTPM_CACHE_PATH='${REMOTE_DIR}/swiftpm-cache' SWIFTPM_MANIFEST_CACHE=local CLANG_MODULE_CACHE_PATH='${REMOTE_DIR}/clang-module-cache' MATCHSTICKS_DS_LINUX_INCREMENTAL_CACHE=${linux_inc_cache} "
 if ! "${SSH[@]}" "cd '$REMOTE_DIR' && ${remote_test_env}MATCHSTICKS_DS_TEST_PORT_WAIT=${MATCHSTICKS_DS_TEST_PORT_WAIT} bash scripts/test-core.sh"; then
     linux_fail "主机 $HOST 上 DSCoreTests 失败"
 fi
@@ -632,10 +662,13 @@ PUSH_ID=""
 DISPATCH_ID=""
 OLD_IDS=""
 refresh_runs
-# push 和验证入口接近同时启动时，先给 GitHub 短暂的索引时间。
+# push 和验证入口接近同时启动时，先给 GitHub 短暂的索引时间（按 5s 渐进探测，出现即继续）。
 if [ "${#RUN_IDS[@]}" -eq 0 ] && [ "$WINDOWS_REF" = beta ]; then
-    sleep 15
-    refresh_runs
+    for _ in 1 2 3; do
+        sleep 5
+        refresh_runs
+        [ "${#RUN_IDS[@]}" -eq 0 ] || break
+    done
 fi
 if [ "$KIND" = stable ] || [ "$KIND" = fresh ] || [ "$LINUX_MODE" = github ]; then
     # 常规补测只加一个 Linux 作业。复验和 stable 在云端重新跑两端。
@@ -689,8 +722,8 @@ EOF
         DISPATCH_ID="$(printf '%s\n' "$dispatch" | sed -nE 's|^.*/actions/runs/([0-9]+)/*$|\1|p')"
         echo "已 dispatch 一次（${WORKFLOW}@${WINDOWS_REF}，期望 headSha=${HEAD_SHA}）；等待运行出现……"
         appeared=0
-        for _ in $(seq 1 40); do
-            sleep 15
+        for _ in $(seq 1 120); do
+            sleep 5
             refresh_runs
             if [ "$dispatch_seen" = 1 ]; then appeared=1; break; fi
         done
@@ -721,7 +754,7 @@ while :; do
     [ -z "$bad" ] || windows_fail "Actions 运行未通过：${bad}（不自动重试、不重新 dispatch）"
     [ "$pending" = "0" ] && break
     [ "$SECONDS" -lt "$deadline" ] || windows_fail "Actions 运行未在 ${WINDOWS_WAIT} 分钟内完成（$(describe_runs)）"
-    sleep 30
+    sleep "$WINDOWS_POLL_SECONDS"
     refresh_runs
     WINDOWS_DETAIL="$(describe_runs)"
 done

@@ -20,6 +20,7 @@ APP_PID=""
 SIM_PID=""
 RESOURCE_MONITOR_PID=""
 LOAD_WORKERS="${MATCHSTICKS_DRIVER_STAION_PERF_LOAD_WORKERS:-0}"
+OBSERVE_SECONDS="${MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS:-180}"
 LOGICAL_CPU_COUNT="$(sysctl -n hw.logicalcpu 2>/dev/null || echo 0)"
 LOAD_PIDS=()
 
@@ -27,6 +28,12 @@ fail() { echo "✗ $1" >&2; exit 1; }
 case "$LOAD_WORKERS" in
     ''|*[!0-9]*) fail "MATCHSTICKS_DRIVER_STAION_PERF_LOAD_WORKERS 必须是非负整数" ;;
 esac
+case "$OBSERVE_SECONDS" in
+    ''|*[!0-9]*) fail "MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS 必须是整数秒数（≥30）" ;;
+esac
+if [ "$OBSERVE_SECONDS" -lt 30 ]; then
+    fail "MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS 不得小于 30 秒（得到：${OBSERVE_SECONDS}）"
+fi
 case "$LOGICAL_CPU_COUNT" in
     ''|*[!0-9]*) fail "无法读取逻辑 CPU 数" ;;
 esac
@@ -114,8 +121,8 @@ preflight_ports_and_processes_free() {
 # 进程/端口冲突只在拿锁之后复查（#642：锁前不得因其他会话合法持锁运行而失败）。
 perf_now_ms
 PERF_PRELOCK_START_MS="$PERF_NOW_MS"
-echo "▶ 构建未使能的后台调度回归副本（锁前构建，仅 .app）"
-bash scripts/build-app.sh 0.0.0-backgroundtest --app-only >"$WORK/build.log" 2>&1
+echo "▶ 构建未使能的后台调度回归副本（锁前构建，仅 .app + 宿主架构）"
+bash scripts/build-app.sh 0.0.0-backgroundtest --app-only --host-arch-only >"$WORK/build.log" 2>&1
 cp -R "dist/MatchSticks Driver Station.app" "$WORK/BackgroundPerformance.app"
 defaults write "$SUITE" matchsticks.language -string chinese
 perf_now_ms
@@ -186,10 +193,10 @@ if [ "$LOAD_WORKERS" -gt 0 ]; then
         LOAD_PIDS+=("$!")
     done
 fi
-echo "▶ 隐藏窗口 185 秒；检查整段真实 UDP 节拍、主线程停顿与看门狗"
+echo "▶ 隐藏窗口 $((OBSERVE_SECONDS + 5)) 秒（主窗 ${OBSERVE_SECONDS}s + 尾段 5s）；检查整段真实 UDP 节拍、主线程停顿与看门狗"
 perf_now_ms
 PERF_OBS_START_MS="$PERF_NOW_MS"
-sleep 180
+sleep "$OBSERVE_SECONDS"
 FINAL_STALL_OFFSET="$(wc -l <"$WORK/app.log" | tr -d ' ')"
 sleep 5
 perf_now_ms

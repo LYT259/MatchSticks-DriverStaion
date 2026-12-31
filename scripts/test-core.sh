@@ -40,6 +40,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/port-lock.sh
 source scripts/exit-guard.sh
+if [ -f scripts/build-tuning.sh ]; then
+    source scripts/build-tuning.sh
+fi
 
 # Windows `netstat -ano` 过滤：UDP 行没有 State 列，只看本地端口 1150/1110；TCP 只认 1740 的 LISTENING
 netstat_filter() {
@@ -83,6 +86,21 @@ fi
 CORE_RUN_LOG=""
 CORE_PROBE_DIR=""
 CORE_CHILD_PID=""
+CORE_RESOLVED_BACKUP=""
+LINUX_CACHE_LOCK_HELD=""
+LINUX_CACHE_LOCK_OWNER=""
+release_linux_cache_lock() {
+    if [ -n "${LINUX_CACHE_LOCK_HELD:-}" ] && [ -d "${LINUX_CACHE_LOCK_HELD:-}" ]; then
+        local cur=""
+        [ -f "${LINUX_CACHE_LOCK_HELD}/owner" ] && cur="$(cat "${LINUX_CACHE_LOCK_HELD}/owner" 2>/dev/null || true)"
+        if [ "$cur" = "$LINUX_CACHE_LOCK_OWNER" ]; then
+            rm -f "${LINUX_CACHE_LOCK_HELD}/owner" 2>/dev/null || true
+            rmdir "$LINUX_CACHE_LOCK_HELD" 2>/dev/null || true
+        fi
+    fi
+    LINUX_CACHE_LOCK_HELD=""
+    LINUX_CACHE_LOCK_OWNER=""
+}
 cleanup_test_core() {
     if [ -n "${CORE_CHILD_PID:-}" ]; then
         kill -TERM "$CORE_CHILD_PID" 2>/dev/null || true
@@ -97,6 +115,14 @@ cleanup_test_core() {
         wait "$CORE_CHILD_PID" 2>/dev/null || true
         CORE_CHILD_PID=""
     fi
+    if [ -n "${CORE_RESOLVED_BACKUP:-}" ]; then
+        if [ ! -f Package.resolved ] && [ -f "$CORE_RESOLVED_BACKUP" ]; then
+            cp "$CORE_RESOLVED_BACKUP" Package.resolved 2>/dev/null || true
+        fi
+        rm -f "$CORE_RESOLVED_BACKUP" 2>/dev/null || true
+        CORE_RESOLVED_BACKUP=""
+    fi
+    release_linux_cache_lock || true
     if [ -n "${CORE_RUN_LOG:-}" ]; then
         rm -f "$CORE_RUN_LOG" 2>/dev/null || true
     fi
@@ -147,12 +173,99 @@ core_now_ms
 CORE_BUILD_START_MS="$CORE_NOW_MS"
 echo "== 退出状态保护回归（scripts/test-exit-guard.sh）=="
 bash scripts/test-exit-guard.sh
-# AI 只读 CLI 一并构建：它的进程入口只有十几行，DSCoreTests 里有一组用例直接拿这个可执行文件跑
-swift build --product MatchSticksDriverStaionCLI ${CONFIG[@]+"${CONFIG[@]}"}
-swift build --product DSCoreTests ${CONFIG[@]+"${CONFIG[@]}"}
-BIN="$(swift build --show-bin-path ${CONFIG[@]+"${CONFIG[@]}"} | tail -1)"
-# Windows（Git Bash）：SwiftPM 输出的是反斜杠路径，转成 MSYS 路径再给 [ -x ] 与执行用
-if command -v cygpath >/dev/null 2>&1; then BIN="$(cygpath -u "$BIN")"; fi
+
+core_swift_build() {
+    if declare -F matchsticks_swift_build >/dev/null 2>&1; then
+        matchsticks_swift_build "$@"
+    else
+        swift build "$@"
+    fi
+}
+
+# 非 macOS 在真实 git 工作树中运行 swift build 时（#if os(macOS) 后无外部依赖），SwiftPM 会顺手移除空 Package.resolved；
+# 若构建前 Package.resolved 未被修改且被跟踪，先备份并在收尾恢复，保持开发工作树干净。
+if [ "$PLATFORM" != "macOS" ] && [ -f Package.resolved ] && [ -e .git ] && command -v git >/dev/null 2>&1; then
+    if git ls-files --error-unmatch Package.resolved >/dev/null 2>&1 && git diff --quiet -- Package.resolved 2>/dev/null; then
+        CORE_RESOLVED_BACKUP="$(mktemp "${TMPDIR:-/tmp}/matchsticks-resolved.XXXXXX")"
+        cp Package.resolved "$CORE_RESOLVED_BACKUP"
+    fi
+fi
+
+# 实体 Linux 归档目录（无 .git）在常规 full/core 模式下尝试受控增量编译缓存（非阻塞锁，冲突自动回退原地编译；ADR-0035）。
+CORE_LINUX_CACHE_USED=0
+CORE_EXTRA_LD_PATH=""
+if [ "$PLATFORM" = "Linux" ] && [ "${MATCHSTICKS_DS_LINUX_INCREMENTAL_CACHE:-0}" = "1" ] \
+    && [ ! -e .git ] && command -v rsync >/dev/null 2>&1; then
+    cache_lock="${TMPDIR:-/tmp}/matchsticks-driver-staion-linux-build-cache.lock"
+    cache_acquired=0
+    for _ in 1 2; do
+        if mkdir "$cache_lock" 2>/dev/null; then
+            LINUX_CACHE_LOCK_OWNER="$$.$(date +%s).$RANDOM"
+            printf '%s\n' "$LINUX_CACHE_LOCK_OWNER" > "$cache_lock/owner"
+            LINUX_CACHE_LOCK_HELD="$cache_lock"
+            cache_acquired=1
+            break
+        fi
+        stale_owner=""
+        [ -f "$cache_lock/owner" ] && stale_owner="$(cat "$cache_lock/owner" 2>/dev/null || true)"
+        stale_pid="${stale_owner%%.*}"
+        case "$stale_pid" in
+            ''|0|*[!0-9]*) ;;
+            *)
+                if ! kill -0 "$stale_pid" 2>/dev/null; then
+                    stale_mv="${cache_lock}.reap.$$"
+                    if [ ! -e "$stale_mv" ] && mv "$cache_lock" "$stale_mv" 2>/dev/null; then
+                        rm -rf "$stale_mv" 2>/dev/null || true
+                    fi
+                fi ;;
+        esac
+    done
+    if [ "$cache_acquired" -eq 1 ]; then
+        swift_tag="$(swift --version 2>&1 | head -1 | cksum | awk '{print $1}')"
+        cache_src="${TMPDIR:-/tmp}/matchsticks-driver-staion-linux-build-cache/v1-${swift_tag}/src"
+        cache_hit=false
+        [ -d "$cache_src/.build" ] && cache_hit=true
+        mkdir -p "$cache_src"
+        rsync -a --delete --checksum \
+            --exclude '.build' --exclude 'swiftpm-cache' --exclude 'clang-module-cache' --exclude 'Package.resolved' \
+            "$PWD/" "$cache_src/"
+        (
+            cd "$cache_src"
+            core_swift_build --product MatchSticksDriverStaionCLI ${CONFIG[@]+"${CONFIG[@]}"}
+            core_swift_build --product DSCoreTests ${CONFIG[@]+"${CONFIG[@]}"}
+        )
+        cache_bin="$(cd "$cache_src" && swift build --show-bin-path ${CONFIG[@]+"${CONFIG[@]}"} | tail -1)"
+        BIN="$PWD/.build/cached-bin"
+        rm -rf "$BIN"
+        mkdir -p "$BIN"
+        for item in MatchSticksDriverStaionCLI DSCoreTests; do
+            [ -f "$cache_bin/$item" ] && cp -a "$cache_bin/$item" "$BIN/"
+        done
+        for item in "$cache_bin"/*.so "$cache_bin"/*.so.* "$cache_bin"/*.resources "$cache_bin"/*.bundle; do
+            [ -e "$item" ] && cp -a "$item" "$BIN/"
+        done
+        release_linux_cache_lock
+        CORE_LINUX_CACHE_USED=1
+        CORE_EXTRA_LD_PATH="$BIN"
+        printf 'MDS_METRICS {"schema":1,"event":"build_cache","cache":"linux_incremental","hit":%s,"pid":%s}\n' \
+            "$cache_hit" "$$" >&2 || true
+        if [ -n "${MATCHSTICKS_DS_METRICS_FILE:-}" ]; then
+            ( printf '{"schema":1,"event":"build_cache","cache":"linux_incremental","hit":%s,"pid":%s}\n' \
+                "$cache_hit" "$$" >> "$MATCHSTICKS_DS_METRICS_FILE" ) 2>/dev/null || true
+        fi
+    else
+        echo "test-core.sh: Linux 增量编译缓存锁被另一会话占用，回退本次目录独立构建" >&2
+    fi
+fi
+
+if [ "$CORE_LINUX_CACHE_USED" -eq 0 ]; then
+    # AI 只读 CLI 一并构建：它的进程入口只有十几行，DSCoreTests 里有一组用例直接拿这个可执行文件跑
+    core_swift_build --product MatchSticksDriverStaionCLI ${CONFIG[@]+"${CONFIG[@]}"}
+    core_swift_build --product DSCoreTests ${CONFIG[@]+"${CONFIG[@]}"}
+    BIN="$(swift build --show-bin-path ${CONFIG[@]+"${CONFIG[@]}"} | tail -1)"
+    # Windows（Git Bash）：SwiftPM 输出的是反斜杠路径，转成 MSYS 路径再给 [ -x ] 与执行用
+    if command -v cygpath >/dev/null 2>&1; then BIN="$(cygpath -u "$BIN")"; fi
+fi
 if [ -x "$BIN/DSCoreTests" ]; then
     EXEC="$BIN/DSCoreTests"
 elif [ -x "$BIN/DSCoreTests.exe" ]; then
@@ -162,7 +275,11 @@ else
 fi
 run_dscoretests() {
     if [ -n "$EXEC" ]; then
-        "$EXEC"
+        if [ -n "$CORE_EXTRA_LD_PATH" ]; then
+            LD_LIBRARY_PATH="${CORE_EXTRA_LD_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$EXEC"
+        else
+            "$EXEC"
+        fi
     else
         swift run DSCoreTests ${CONFIG[@]+"${CONFIG[@]}"}
     fi
@@ -180,7 +297,7 @@ if [ -n "$busy" ]; then
         waited=0
         quiet=0
         while [ $waited -lt "$PORT_WAIT" ]; do
-            sleep 10; waited=$((waited + 10))
+            sleep 2; waited=$((waited + 2))
             busy="$(ports_busy)"
             if [ -z "$busy" ]; then
                 # 连续两次空闲才起跑：降低与并行的其他验证实例同时启动、互相抢端口的概率
@@ -237,7 +354,11 @@ core_now_ms
 CORE_RUN_START_MS="$CORE_NOW_MS"
 set +e
 if [ -n "$EXEC" ]; then
-    "$EXEC" > "$CORE_RUN_LOG" 2>&1 &
+    if [ -n "$CORE_EXTRA_LD_PATH" ]; then
+        LD_LIBRARY_PATH="${CORE_EXTRA_LD_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$EXEC" > "$CORE_RUN_LOG" 2>&1 &
+    else
+        "$EXEC" > "$CORE_RUN_LOG" 2>&1 &
+    fi
 else
     swift run DSCoreTests ${CONFIG[@]+"${CONFIG[@]}"} > "$CORE_RUN_LOG" 2>&1 &
 fi

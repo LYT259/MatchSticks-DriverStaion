@@ -25,7 +25,7 @@ REMOTE_DIR="/tmp/matchsticks-driver-staion-validation.abc123"
 make_fixture() { # $1=名称；向 stdout 输出临时夹具目录
     local dir="$WORK/$1"
     mkdir -p "$dir/scripts" "$dir/bin" "$dir/.github/workflows" "$dir/tmp" "$dir/app/node_modules"
-    cp scripts/validate-all.sh scripts/validation_state.py scripts/exit-guard.sh "$dir/scripts/"
+    cp scripts/validate-all.sh scripts/validation_state.py scripts/exit-guard.sh scripts/build-tuning.sh "$dir/scripts/"
     printf '%s\n' '#!/bin/sh' 'exit 0' > "$dir/scripts/test-core.sh"
     printf '%s\n' '#!/bin/sh' 'printf "tauri-step-ran\n" >> "$VALIDATION_TEST_LOG"' 'exit 0' > "$dir/scripts/test-tauri-shell.sh"
     : > "$dir/Package.swift"
@@ -142,7 +142,7 @@ printf '${ttool}\\t%s\\n' "\$*" >> "\$VALIDATION_TEST_LOG"
 exit 0
 EOF_TOOL
     done
-    printf '%s\n' '#!/bin/bash' '[ "$1" = 15 ] || /bin/sleep "$@"' > "$dir/bin/sleep"
+    printf '%s\n' '#!/bin/bash' 'case "$1" in 5|10|15) exit 0 ;; esac; /bin/sleep "$@"' > "$dir/bin/sleep"
     chmod +x "$dir/bin/"*
     printf '%s\n' "$dir"
 }
@@ -2362,6 +2362,116 @@ kill "$neg_app" 2>/dev/null || true
 kill "$neg_port" 2>/dev/null || true
 wait "$neg_app" 2>/dev/null || true
 wait "$neg_port" 2>/dev/null || true
+
+echo "== ADR-0035：条件 Sparkle、去重收敛、温控限核、共享 Cargo 缓存与分层观测窗 =="
+assert_contains "Package.swift 用 #if os(macOS) 条件化 Sparkle" Package.swift '#if os(macOS)'
+assert_contains "full-validation.yml 固定 SHA 启用 Windows Swift 缓存" .github/workflows/full-validation.yml 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830'
+assert_contains "build-app.sh 支持 --host-arch-only 宿主单架构测试构建" scripts/build-app.sh '--host-arch-only'
+assert_contains "test-update.sh 使用 --host-arch-only 减少测试期双架构编译" scripts/test-update.sh '--app-only --host-arch-only'
+assert_contains "test-background-performance.sh 使用 --host-arch-only" scripts/test-background-performance.sh '--app-only --host-arch-only'
+assert_contains "test-e2e.sh 仍保持默认 universal + DMG 构建" scripts/test-e2e.sh 'bash scripts/build-app.sh "'
+assert_absent "test-e2e.sh 不跳过双架构 universal 检查" scripts/test-e2e.sh '--host-arch-only'
+assert_contains "test-tauri-shell.sh 启用分桶共享 Cargo 缓存" scripts/test-tauri-shell.sh 'matchsticks_cargo_prepare_env tauri'
+assert_contains "test-mds-ble.sh 启用分桶共享 Cargo 缓存" crates/mds-ble/scripts/test-mds-ble.sh 'matchsticks_cargo_prepare_env mds-ble'
+
+# build-tuning.sh 行为回归：限核、降权、共享 CARGO_TARGET_DIR 与 --fresh 隔离
+tuning_out="$(
+    unset MATCHSTICKS_DS_BUILD_JOBS MATCHSTICKS_DS_BUILD_NICE CARGO_TARGET_DIR CARGO_BUILD_JOBS MATCHSTICKS_DS_FRESH_BUILD
+    source scripts/build-tuning.sh
+    j="$(matchsticks_resolve_build_jobs)"
+    n="$(matchsticks_resolve_build_nice)"
+    matchsticks_cargo_prepare_env tauri
+    printf 'jobs=%s\nnice=%s\ntarget=%s\n' "$j" "$n" "${CARGO_TARGET_DIR:-}"
+)"
+if [ "$(uname -s)" = "Darwin" ]; then
+    grep -Eq '^jobs=[2-6]$' <<< "$tuning_out" && ok "macOS 默认编译限核落在 2..6 均衡档" || bad "macOS 默认编译限核异常：$tuning_out"
+    grep -Fq 'nice=10' <<< "$tuning_out" && ok "macOS 默认编译降权为 nice 10" || bad "macOS 默认降权异常：$tuning_out"
+fi
+grep -Fq '/matchsticks-cargo-target/tauri' <<< "$tuning_out" \
+    && ok "常规模式共享 CARGO_TARGET_DIR 指向共享 git 目录下 tauri 桶" \
+    || bad "共享 CARGO_TARGET_DIR 未生效：$tuning_out"
+
+fresh_target="$(
+    unset CARGO_TARGET_DIR
+    MATCHSTICKS_DS_FRESH_BUILD=1
+    source scripts/build-tuning.sh
+    matchsticks_cargo_prepare_env tauri
+    printf '%s' "${CARGO_TARGET_DIR:-}"
+)"
+if [ -z "$fresh_target" ]; then
+    ok "MATCHSTICKS_DS_FRESH_BUILD=1 时不复用共享 CARGO_TARGET_DIR"
+else
+    bad "MATCHSTICKS_DS_FRESH_BUILD=1 仍设置了共享目录：$fresh_target"
+fi
+
+# validate-all.sh 透传分层观测窗与 Linux 增量缓存开关
+perf_full_dir="$(make_fixture adr35-full-env)"
+printf '%s\n' '#!/bin/bash' 'printf "perf=%s fresh=%s\n" "${MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS:-}" "${MATCHSTICKS_DS_FRESH_BUILD:-}" >> "$VALIDATION_TEST_LOG"' > "$perf_full_dir/scripts/test-core.sh"
+run_validation "$perf_full_dir" || bad "ADR-0035 full 环境变量夹具失败"
+assert_contains "常规 full 透传 60s 后台观测窗与非 fresh 标记" "$perf_full_dir/commands.log" 'perf=60 fresh=0'
+assert_contains "常规 full 启用 Linux 增量构建缓存开关" "$perf_full_dir/commands.log" 'MATCHSTICKS_DS_LINUX_INCREMENTAL_CACHE=1'
+
+perf_stable_dir="$(make_fixture adr35-stable-env)"
+printf '%s\n' '#!/bin/bash' 'printf "perf=%s fresh=%s\n" "${MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS:-}" "${MATCHSTICKS_DS_FRESH_BUILD:-}" >> "$VALIDATION_TEST_LOG"' > "$perf_stable_dir/scripts/test-core.sh"
+run_validation "$perf_stable_dir" --stable || bad "ADR-0035 stable 环境变量夹具失败"
+assert_contains "--stable 保持完整 180s 后台观测窗与 fresh=1" "$perf_stable_dir/commands.log" 'perf=180 fresh=1'
+assert_contains "--stable 禁用 Linux 增量缓存以保证冷编" "$perf_stable_dir/commands.log" 'MATCHSTICKS_DS_LINUX_INCREMENTAL_CACHE=0'
+
+# 后台性能观测窗硬下限负对照（<30s 必须拒绝）
+if MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS=10 bash scripts/test-background-performance.sh >/dev/null 2>&1; then
+    bad "test-background-performance.sh 放行了小于 30s 的观测窗"
+else
+    ok "test-background-performance.sh 拒绝小于 30s 的观测窗"
+fi
+
+# validate-beta.sh 端到端自动让位测试：旧提交活跃时，新提交启动会向旧提交发 TERM 并正常收尾
+sup_dir="$WORK/supersede-beta"
+mkdir -p "$sup_dir/scripts" "$sup_dir/bin" "$sup_dir/.git"
+cp scripts/{validate-beta.sh,validation_batch.py,validation_state.py,exit-guard.sh} "$sup_dir/scripts/"
+cat > "$sup_dir/bin/git" <<'EOF'
+#!/bin/bash
+set -eu
+case "$*" in
+    'rev-parse --git-common-dir') echo "$PWD/.git" ;;
+    'rev-parse --verify HEAD') echo "$SUP_HEAD" ;;
+    'status --porcelain') ;;
+    'ls-remote --exit-code --heads origin refs/heads/beta') printf '%s\trefs/heads/beta\n' "$SUP_HEAD" ;;
+    'merge-base --is-ancestor '*)
+        if [ "$3" = "$SUP_OLD" ] && [ "$4" = "$SUP_NEW" ]; then exit 0; else exit 1; fi ;;
+    'log --first-parent '*) printf '%s 12346\n%s 12345\n' "$SUP_NEW" "$SUP_OLD" ;;
+    'diff '*'--raw '*) printf ':100644 100644 0000000 1111111 M\0Sources/DSCore/A.swift\0' ;;
+    *) exit 41 ;;
+esac
+EOF
+chmod +x "$sup_dir/bin/git"
+cat > "$sup_dir/scripts/validate-all.sh" <<'EOF'
+#!/bin/bash
+if [ "$SUP_ROLE" = old ]; then
+    trap 'echo old-terminated > "$PWD/old.term"; exit 143' TERM
+    echo ready > "$PWD/old.ready"
+    while :; do sleep 0.1; done
+else
+    echo new-ran > "$PWD/new.ran"
+    exit 0
+fi
+EOF
+chmod +x "$sup_dir/scripts/validate-all.sh"
+(
+    cd "$sup_dir"
+    export PATH="$PWD/bin:$PATH" SUP_OLD="$SHA" SUP_NEW="$CHANGED_SHA"
+    SUP_HEAD="$SHA" SUP_ROLE=old bash scripts/validate-beta.sh >old.log 2>&1 &
+    old_beta=$!
+    i=0
+    while [ ! -f old.ready ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+    SUP_HEAD="$CHANGED_SHA" SUP_ROLE=new bash scripts/validate-beta.sh >new.log 2>&1
+    new_rc=$?
+    old_rc=0
+    wait "$old_beta" || old_rc=$?
+    printf '%s %s\n' "$old_rc" "$new_rc" > rcs.txt
+)
+assert_contains "新 beta 提交平滑中止旧 beta 验证" "$sup_dir/old.term" 'old-terminated'
+assert_contains "新 beta 提交正常接管并跑完" "$sup_dir/new.ran" 'new-ran'
+assert_contains "新 beta 日志记录平滑中止提示" "$sup_dir/new.log" '平滑中止已过时的旧 beta 验证'
 
 echo
 if [ "$FAIL" -eq 0 ]; then

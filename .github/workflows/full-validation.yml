@@ -101,6 +101,27 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      - name: Cache SwiftPM build artifacts (Windows)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .build
+          key: win-swift-6.4.2-build-${{ hashFiles('Package.swift', 'Sources/DSCore/**', 'Sources/DSCoreFFI/**', 'Sources/DSCoreBluetoothProtoFFI/**', 'Sources/MatchSticksDriverStaionCLI/**', 'Tests/DSCoreTests/**', 'Tests/DSCoreRoomBenchEvidence/**') }}
+          restore-keys: |
+            win-swift-6.4.2-build-
+
+      - name: Cache Rust mds-ble dependencies and target (Windows)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            crates/mds-ble/target
+          key: win-mds-ble-cargo-${{ hashFiles('crates/mds-ble/Cargo.lock', 'crates/mds-ble/**') }}
+          restore-keys: |
+            win-mds-ble-cargo-${{ hashFiles('crates/mds-ble/Cargo.lock') }}
+            win-mds-ble-cargo-
+
       - name: Install Swift 6.4.2 (swift.org, pinned URL) and locate the toolchain, SDK and Visual Studio
         shell: pwsh
         run: |
@@ -292,6 +313,14 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Cache SwiftPM build artifacts (Linux fallback)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .build
+          key: linux-swift-6.4.2-build-${{ hashFiles('Package.swift', 'Sources/DSCore/**', 'Sources/DSCoreFFI/**', 'Sources/DSCoreBluetoothProtoFFI/**', 'Sources/MatchSticksDriverStaionCLI/**', 'Tests/DSCoreTests/**', 'Tests/DSCoreRoomBenchEvidence/**') }}
+          restore-keys: |
+            linux-swift-6.4.2-build-
 
       - name: Install Swift 6.4.2 (swift.org, pinned URL)
         shell: bash

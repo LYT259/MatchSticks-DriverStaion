@@ -286,12 +286,12 @@ UPDATE_PRELOCK_START_MS="$UPDATE_NOW_MS"
 KEY="$WORK/test-ed25519"
 PUB="$(swift scripts/sign-update.swift genkey "$KEY" | sed -n '1s/.*：//p')"
 [ -n "$PUB" ] || fail "测试公钥解析失败"
-echo "▶ 构建三个本地版本（9.9.8 旧版 / 9.9.9 stable / 9.9.10 beta，universal release，锁前构建，仅 .app）"
-SU_PUBLIC_ED_KEY="$PUB" bash scripts/build-app.sh 9.9.8 --app-only >/dev/null
+echo "▶ 构建三个本地版本（9.9.8 旧版 / 9.9.9 stable / 9.9.10 beta，宿主架构 release，锁前构建，仅 .app）"
+SU_PUBLIC_ED_KEY="$PUB" bash scripts/build-app.sh 9.9.8 --app-only --host-arch-only >/dev/null
 cp -R "dist/MatchSticks Driver Station.app" "$WORK/old.app"
-SU_PUBLIC_ED_KEY="$PUB" bash scripts/build-app.sh 9.9.9 --app-only >/dev/null
+SU_PUBLIC_ED_KEY="$PUB" bash scripts/build-app.sh 9.9.9 --app-only --host-arch-only >/dev/null
 cp -R "dist/MatchSticks Driver Station.app" "$WORK/new.app"
-SU_PUBLIC_ED_KEY="$PUB" bash scripts/build-app.sh 9.9.10 --app-only >/dev/null
+SU_PUBLIC_ED_KEY="$PUB" bash scripts/build-app.sh 9.9.10 --app-only --host-arch-only >/dev/null
 cp -R "dist/MatchSticks Driver Station.app" "$WORK/beta.app"
 update_now_ms
 update_emit_metric "pre_lock_keygen_and_three_apps" "$((UPDATE_NOW_MS - UPDATE_PRELOCK_START_MS))" || true
