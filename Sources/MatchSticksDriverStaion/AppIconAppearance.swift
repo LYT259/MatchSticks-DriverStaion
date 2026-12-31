@@ -33,6 +33,11 @@ enum AppIconArtwork {
         "app-icon-day", "app-icon-night", "app-icon-mono-day", "app-icon-mono-night",
     ]
 
+    /// 联机模式左侧栏品牌图标的四张白名单图稿（仅用于侧栏品牌区，不影响 Dock 图标）。
+    static let wirelessWhitelist: Set<String> = [
+        "wireless-day", "wireless-night", "wireless-mono-day", "wireless-mono-night",
+    ]
+
     /// 已加载图稿缓存的 bundle 键上限：生产只用 .module 一个 bundle，额外槽位留给预览 / 测试 bundle。
     /// 每个 bundle 只缓存白名单内文件，故总条目数也不超过 maxCachedBundles × whitelist.count。
     static let maxCachedBundles = 16
@@ -96,10 +101,18 @@ enum AppIconArtwork {
         }
     }
 
-    /// 按白名单文件名加载（清单外一律 nil；不接受的路径形态同样被清单拒绝）。
-    /// 白名单在缓存与文件系统之前拒绝；命中缓存返回同一实例，未命中才读盘一次。
-    static func image(fileName: String, bundle: Bundle = .module) -> NSImage? {
-        guard whitelist.contains(fileName),
+    /// 联机模式样式 × 深浅 → 无线双摇杆图稿文件名。
+    static func wirelessFileName(style: IconStyle, dark: Bool) -> String {
+        switch (style, dark) {
+        case (.color, false): return "wireless-day"
+        case (.color, true): return "wireless-night"
+        case (.monochrome, false): return "wireless-mono-day"
+        case (.monochrome, true): return "wireless-mono-night"
+        }
+    }
+
+    private static func loadAllowedImage(fileName: String, allowed: Set<String>, bundle: Bundle) -> NSImage? {
+        guard allowed.contains(fileName),
               let url = bundle.url(forResource: fileName, withExtension: "png") else { return nil }
         let bundlePath = bundle.bundlePath
         if let cached = loadedImages.image(fileName: fileName, bundlePath: bundlePath) { return cached }
@@ -107,9 +120,25 @@ enum AppIconArtwork {
         return loadedImages.cachedOrStore(image, fileName: fileName, bundlePath: bundlePath)
     }
 
+    /// 按白名单文件名加载（清单外一律 nil；不接受的路径形态同样被清单拒绝）。
+    /// 白名单在缓存与文件系统之前拒绝；命中缓存返回同一实例，未命中才读盘一次。
+    static func image(fileName: String, bundle: Bundle = .module) -> NSImage? {
+        loadAllowedImage(fileName: fileName, allowed: whitelist, bundle: bundle)
+    }
+
     /// 按样式 × 深浅加载白名单图稿。
     static func image(style: IconStyle, dark: Bool, bundle: Bundle = .module) -> NSImage? {
         image(fileName: fileName(style: style, dark: dark), bundle: bundle)
+    }
+
+    /// 按联机模式无线图稿白名单文件名加载（清单外一律 nil）。
+    static func wirelessImage(fileName: String, bundle: Bundle = .module) -> NSImage? {
+        loadAllowedImage(fileName: fileName, allowed: wirelessWhitelist, bundle: bundle)
+    }
+
+    /// 按样式 × 深浅加载联机模式无线双摇杆图稿。
+    static func wirelessImage(style: IconStyle, dark: Bool, bundle: Bundle = .module) -> NSImage? {
+        wirelessImage(fileName: wirelessFileName(style: style, dark: dark), bundle: bundle)
     }
 }
 
@@ -132,11 +161,13 @@ final class AppIconCenter {
 
     private(set) var pushedFileNames: [String] = []
     private(set) var artwork: NSImage?
+    private(set) var wirelessArtwork: NSImage?
 
     var style: IconStyle = .color
     var mode: AppearanceMode = .system
 
     @ObservationIgnored var artworkLoader: (String) -> NSImage? = { AppIconArtwork.image(fileName: $0) }
+    @ObservationIgnored var wirelessArtworkLoader: (String) -> NSImage? = { AppIconArtwork.wirelessImage(fileName: $0) }
     @ObservationIgnored var systemDarkProvider: () -> Bool = { AppIconCenter.systemPrefersDark() }
     @ObservationIgnored var applier: (NSImage) -> Void = { NSApplication.shared.applicationIconImage = $0 }
     /// 系统深浅切换的通知中心：默认仍是 DistributedNotificationCenter.default()，生产跟随系统逻辑不变；
@@ -157,10 +188,19 @@ final class AppIconCenter {
     func reapply() {
         let dark = mode == .system ? systemDarkProvider() : mode == .dark
         let name = AppIconArtwork.fileName(style: style, dark: dark)
+        let wirelessName = AppIconArtwork.wirelessFileName(style: style, dark: dark)
+        let wirelessImage = wirelessArtworkLoader(wirelessName)
         guard let image = artworkLoader(name) else { return }
         pushedFileNames.append(name)
         artwork = image
+        wirelessArtwork = wirelessImage
         applier(image)
+    }
+
+    /// 左侧栏品牌图标：进入联机模式时切换为无线双摇杆样式，其余模式保持默认图稿；
+    /// 无线图稿缺失时安全回退默认图稿，绝不改变 Dock 图标。
+    func sidebarArtwork(isMultiplayerMode: Bool) -> NSImage? {
+        isMultiplayerMode ? (wirelessArtwork ?? artwork) : artwork
     }
 
     /// 监听系统深浅切换（默认订阅分布式通知中心）：仅跟随系统模式重推；固定浅色/深色不受影响。

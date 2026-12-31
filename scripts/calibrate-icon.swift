@@ -37,6 +37,8 @@ let originalsDir = repoRoot.appendingPathComponent("scripts/icon-assets/original
 let defaultMaskURL = repoRoot.appendingPathComponent("scripts/icon-assets/baseplate-mask-1024.png")
 
 let artworkNames = ["app-icon-day.png", "app-icon-night.png", "app-icon-mono-day.png", "app-icon-mono-night.png"]
+let wirelessArtworkNames = ["wireless-day.png", "wireless-night.png", "wireless-mono-day.png", "wireless-mono-night.png"]
+let allNormalizeArtworkNames = artworkNames + wirelessArtworkNames
 
 func fail(_ message: String) -> Never {
     FileHandle.standardError.write(Data(("✗ calibrate-icon: \(message)\n").utf8))
@@ -270,11 +272,11 @@ if mode == "mask" {
 } else if mode == "normalize" {
     guard let outDir = option("--out") else { fail("normalize 需要 --out <目录>") }
     let mask = loadBitmap(option("--mask", default: defaultMaskURL.path)!)
-    for name in artworkNames {
+    for name in allNormalizeArtworkNames {
         let original = loadBitmap(originalsDir.appendingPathComponent(name).path)
         savePNG(normalizeBitmap(original: original, mask: mask), to: URL(fileURLWithPath: outDir).appendingPathComponent(name).path)
     }
-    print("normalized 4 artworks to \(outDir)")
+    print("normalized \(allNormalizeArtworkNames.count) artworks to \(outDir)")
 } else if mode == "full-bleed" {
     guard let outDir = option("--out") else { fail("full-bleed 需要 --out <目录>") }
     let mask = loadBitmap(option("--mask", default: defaultMaskURL.path)!)
