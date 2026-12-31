@@ -448,7 +448,7 @@ enum IndRunIdentity {
               isHexSHA(headInfo.sha) else {
             return ("unknown", "unavailable")
         }
-        if workTreeHasUncommittedChanges(workTreeRoot: workTreeRoot, gitDir: git.gitDir) {
+        if workTreeHasUncommittedChanges(workTreeRoot: workTreeRoot, gitDir: git.gitDir, commonDir: git.commonDir) {
             return ("unknown", "dirty-worktree")
         }
         let tolerance: TimeInterval = 0.05
@@ -714,9 +714,12 @@ enum IndRunIdentity {
         return entries
     }
 
-    /// 不调用 git 命令的跟踪文件脏改动检测：解析 .git/index，比对未合并项、文件缺失、尺寸与 git blob SHA-1。
-    /// index 缺失或解析失败按不可信（脏）处理，绝不伪造干净工作树。
-    private static func workTreeHasUncommittedChanges(workTreeRoot: String, gitDir: String) -> Bool {
+    /// 跟踪文件脏改动检测：
+    /// 1) 离线解析 .git/index，比对工作区相对暂存区的未合并项、文件缺失、尺寸与 git blob SHA-1；
+    /// 2) 对包含真实对象库（commonDir/objects）的仓库，再校验暂存区（index）相对 HEAD 树是否一致
+    ///    （git diff-index --quiet --cached HEAD --），拦截已 git add 但未提交的改/增/删（#660）。
+    /// index 缺失/损坏或对象库存在但无法确认 index==HEAD 时一律 fail-closed 判脏。
+    private static func workTreeHasUncommittedChanges(workTreeRoot: String, gitDir: String, commonDir: String) -> Bool {
         let indexPath = (gitDir as NSString).appendingPathComponent("index")
         guard let entries = parseIndexEntries(at: indexPath) else { return true }
         let fm = FileManager.default
@@ -740,7 +743,77 @@ enum IndRunIdentity {
                   content.count == Int(entry.size) else { return true }
             if gitBlobSHA1(ofData: content) != entry.blobSHA1 { return true }
         }
-        return false
+        return indexHasStagedChangesAgainstHead(workTreeRoot: workTreeRoot, gitDir: gitDir, commonDir: commonDir)
+    }
+
+    static func findGitExecutable(env: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
+        let fm = FileManager.default
+        #if os(Windows)
+        let separator: Character = ";"
+        let names = ["git.exe", "git"]
+        let fallbacks = [
+            "C:\\Program Files\\Git\\cmd\\git.exe",
+            "C:\\Program Files\\Git\\bin\\git.exe",
+            "C:\\Program Files (x86)\\Git\\cmd\\git.exe",
+        ]
+        #else
+        let separator: Character = ":"
+        let names = ["git"]
+        let fallbacks = ["/usr/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"]
+        #endif
+        if let pathVal = env.first(where: { $0.key.caseInsensitiveCompare("PATH") == .orderedSame })?.value {
+            for rawDir in pathVal.split(separator: separator) {
+                let dir = String(rawDir).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !dir.isEmpty else { continue }
+                for name in names {
+                    let candidate = (dir as NSString).appendingPathComponent(name)
+                    if fm.isExecutableFile(atPath: candidate) {
+                        return URL(fileURLWithPath: candidate)
+                    }
+                }
+            }
+        }
+        for candidate in fallbacks where fm.isExecutableFile(atPath: candidate) {
+            return URL(fileURLWithPath: candidate)
+        }
+        return nil
+    }
+
+    private static func indexHasStagedChangesAgainstHead(workTreeRoot: String, gitDir: String, commonDir: String) -> Bool {
+        let fm = FileManager.default
+        let objectsDir = (commonDir as NSString).appendingPathComponent("objects")
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: objectsDir, isDirectory: &isDir), isDir.boolValue else {
+            // 仅含 HEAD/refs/index 的轻量单测夹具不含对象库，保留纯离线 index 校验。
+            return false
+        }
+        guard let gitURL = findGitExecutable() else {
+            // 真实 Git 仓库却无法执行 git 核对暂存区与 HEAD 一致性：fail-closed 判脏。
+            return true
+        }
+        let process = Process()
+        process.executableURL = gitURL
+        process.arguments = ["--git-dir", gitDir, "--work-tree", workTreeRoot,
+                             "diff-index", "--quiet", "--cached", "HEAD", "--"]
+        let strippedKeys: Set<String> = [
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ]
+        var cleanEnv: [String: String] = [:]
+        for (k, v) in ProcessInfo.processInfo.environment where !strippedKeys.contains(k.uppercased()) {
+            cleanEnv[k] = v
+        }
+        process.environment = cleanEnv
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus != 0
+        } catch {
+            return true
+        }
     }
 
     private static func gitBlobSHA1(ofData data: Data) -> [UInt8] {

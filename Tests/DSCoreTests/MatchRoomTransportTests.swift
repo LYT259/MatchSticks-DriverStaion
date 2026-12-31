@@ -2988,15 +2988,18 @@ func matchRoomTransportRoomLostDeadlineTests() {
     defer { early.member.stop(); early.host.stop() }
     guard interruptAfterHandshake(early, firstRejoinClock: deadline - 2) else { return }
     early.clock.set(deadline - 0.1)
-    let earlyAccepted = roomWireWait(5, until: { early.member.stage == .inRoom && early.host.rejoins.count == 2 })
+    let earlyAccepted = roomWireWait(5, until: {
+        early.member.stage == .inRoom && early.host.rejoins.count == 2
+            && early.outputs.local.filter { $0 == .reattached }.count == 1
+    })
     let earlyRejoins = early.host.rejoins
     check(earlyAccepted,
-          "before the deadline: the cached rejoin is sent and accepted (stage=\(early.member.stage), link=\(early.member.linkState), rejoins=[\(rejoinDigest(earlyRejoins))])")
+          "before the deadline: the cached rejoin is sent and accepted (stage=\(early.member.stage), link=\(early.member.linkState), rejoins=[\(rejoinDigest(earlyRejoins))], reattached=\(early.outputs.local.filter { $0 == .reattached }.count))")
     check(earlyRejoins.count == 2 && earlyRejoins[0].command == earlyRejoins[1].command,
           "before the deadline: the retried handshake keeps its request ID and resume token (count=\(earlyRejoins.count), stage=\(early.member.stage), link=\(early.member.linkState), rejoins=[\(rejoinDigest(earlyRejoins))])")
     check(early.member.memberID == early.originalMember && !early.member.isReady && early.member.match == nil
           && early.outputs.local.filter { $0 == .reattached }.count == 1,
-          "before the deadline: duplicate requests and replies restore the same identity exactly once, not Ready")
+          "before the deadline: duplicate requests and replies restore the same identity exactly once, not Ready (memberID=\(String(describing: early.member.memberID)), original=\(early.originalMember), ready=\(early.member.isReady), match=\(String(describing: early.member.match)), reattached=\(early.outputs.local.filter { $0 == .reattached }.count))")
     early.clock.set(deadline + 1)
     early.member.dropLink()
     check(roomWireWait(3, until: { early.member.stage == .hostLost }), "a second real disconnect is observed")
