@@ -39,14 +39,16 @@ struct IndVerifyReport {
     var baselineSHA: String
     var partial: Bool
     var negativeControl: String
+    var shaSource: String = ""
 
     var damagedProblems: [IndVerifyProblem] { problems.filter(\.damaged) }
     var unverifiedProblems: [IndVerifyProblem] { problems.filter { !$0.damaged } }
 
-    /// 是否允许宣称“某指定生产范围已验证通过”。model-only / partial / negativeControl / 缺 SHA 一律 false。
+    /// 是否允许宣称“某指定生产范围已验证通过”。model-only 跨 target / partial / negativeControl / 缺 SHA / 非可信 shaSource 一律 false。
     func allowsClaimingPass(targetKind requiredKind: String) -> Bool {
         verdict == .pass && targetKind == requiredKind && !partial && negativeControl.isEmpty
             && baselineSHA != "unknown" && !baselineSHA.isEmpty
+            && IndRunIdentity.isTrustedEvidenceSource(shaSource)
     }
 
     /// 调用方把“未验证”与“部分通过”直接判失败时的严格门禁。
@@ -57,13 +59,15 @@ struct IndVerifyReport {
         [
             "schemaVersion": NSNumber(value: 1),
             "verdict": verdict.rawValue,
-            "exitCode": NSNumber(value: verdict.exitCode),
+            "exitCode": NSNumber(value: exitCode),
             "assertionTotal": NSNumber(value: assertionTotal),
             "passed": NSNumber(value: passedCount),
             "failed": NSNumber(value: failedCount),
             "unverified": NSNumber(value: unverifiedCount),
             "targetKind": targetKind,
             "baselineSHA": baselineSHA,
+            "shaSource": shaSource,
+            "allowsClaimingPass": allowsClaimingPass(targetKind: targetKind),
             "partial": partial,
             "negativeControl": negativeControl,
             "problems": problems.map { ["severity": $0.damaged ? "damaged" : "unverified", "rule": $0.rule, "detail": $0.detail] },
@@ -146,12 +150,13 @@ enum IndEvidenceVerifier {
                                    unverifiedCount: 0, targetKind: "", baselineSHA: "", partial: false, negativeControl: "")
         }
         _ = targetAdapter
+        let shaSource = (manifest["shaSource"] as? String) ?? "missing"
 
         guard let canonicalSpecs = IndScenarioCatalog.specs(forCatalog: catalogID) else {
             return IndVerifyReport(verdict: .cannotAnalyze,
                                    problems: [IndVerifyProblem(damaged: true, rule: "EVIDENCE-UNKNOWN-CATALOG", detail: "catalogID \(catalogID) not registered in verifier code")],
                                    recomputedAssertions: [], scenarioStatuses: [:], assertionTotal: 0, passedCount: 0, failedCount: 0,
-                                   unverifiedCount: 0, targetKind: targetKind, baselineSHA: baselineSHA, partial: partial, negativeControl: negativeControl)
+                                   unverifiedCount: 0, targetKind: targetKind, baselineSHA: baselineSHA, partial: partial, negativeControl: negativeControl, shaSource: shaSource)
         }
         let canonicalByID = Dictionary(uniqueKeysWithValues: canonicalSpecs.map { ($0.id, $0) })
 
@@ -160,6 +165,9 @@ enum IndEvidenceVerifier {
         }
         if !negativeControl.isEmpty {
             damaged("EVIDENCE-NEGATIVE-CONTROL-TAGGED", "evidence explicitly marked negativeControl='\(negativeControl)' — cannot be a clean pass")
+        }
+        if !IndRunIdentity.isTrustedEvidenceSource(shaSource) {
+            unverified("EVIDENCE-UNTRUSTED-SHA-SOURCE", "manifest shaSource '\(shaSource)' is not a trusted identity (cwd fallback, post-build HEAD drift, dirty worktree or unavailable SHA cannot claim pass)")
         }
 
         // 解析 scenarioPlan 并与代码目录逐项核对
@@ -450,12 +458,13 @@ enum IndEvidenceVerifier {
         return IndVerifyReport(verdict: finalVerdict, problems: problems, recomputedAssertions: recomputed,
                                scenarioStatuses: scenarioStatuses, assertionTotal: recomputed.count,
                                passedCount: recompPassed, failedCount: recompFailed, unverifiedCount: recompUnverified,
-                               targetKind: targetKind, baselineSHA: baselineSHA, partial: partial, negativeControl: negativeControl)
+                               targetKind: targetKind, baselineSHA: baselineSHA, partial: partial, negativeControl: negativeControl, shaSource: shaSource)
     }
 
     private static func finalizeEarlyFail(problems: [IndVerifyProblem], recomputed: [IndAssertionRecord],
                                           scenarioStatuses: [String: String], targetKind: String,
-                                          baselineSHA: String, partial: Bool, negativeControl: String) -> IndVerifyReport {
+                                          baselineSHA: String, partial: Bool, negativeControl: String,
+                                          shaSource: String = "") -> IndVerifyReport {
         var copy = problems
         if !copy.contains(where: \.damaged) {
             copy.append(IndVerifyProblem(damaged: true, rule: "EVIDENCE-REQUIRED-STRUCTURE-INVALID", detail: "required structured evidence invalid"))
@@ -466,7 +475,7 @@ enum IndEvidenceVerifier {
         return IndVerifyReport(verdict: .fail, problems: copy, recomputedAssertions: recomputed,
                                scenarioStatuses: scenarioStatuses, assertionTotal: recomputed.count,
                                passedCount: passed, failedCount: failed, unverifiedCount: unv,
-                               targetKind: targetKind, baselineSHA: baselineSHA, partial: partial, negativeControl: negativeControl)
+                               targetKind: targetKind, baselineSHA: baselineSHA, partial: partial, negativeControl: negativeControl, shaSource: shaSource)
     }
 
 }

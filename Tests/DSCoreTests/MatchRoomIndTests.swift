@@ -571,17 +571,33 @@ func indP0ModelFullMatrixOfflineVerifiedTests() {
     }
 
     let report = IndEvidenceVerifier.verify(directory: targetVerifyDir, writeReportTo: outDir)
-    check(report.problems.isEmpty, "offline verifier found zero structural/omission/digest/consistency problems (\(report.problems.prefix(5).map { $0.rule }))")
+    let bundleSource = (bundle.manifest["shaSource"] as? String) ?? ""
+    let bundleSHA = (bundle.manifest["baselineSHA"] as? String) ?? ""
+    let identityTrusted = IndRunIdentity.isTrustedEvidenceSource(bundleSource) && !bundleSHA.isEmpty && bundleSHA != "unknown"
+    let expectedIdentityVerdict: IndVerifyVerdict = identityTrusted ? .pass : .unverified
+    check(report.damagedProblems.isEmpty, "offline verifier found zero structural/omission/digest/consistency problems (\(report.damagedProblems.prefix(5).map { $0.rule }))")
+    if identityTrusted {
+        check(report.problems.isEmpty, "trusted identity bundle has zero verifier problems (\(report.problems.map { $0.rule }))")
+    } else {
+        check(report.problems.contains { $0.rule == "EVIDENCE-UNTRUSTED-SHA-SOURCE" && !$0.damaged },
+              "untrusted identity bundle explicitly flagged by EVIDENCE-UNTRUSTED-SHA-SOURCE")
+    }
     check(FileManager.default.fileExists(atPath: outDir + "/verification-report.json"),
           "offline report written to separate output directory")
-    check(report.verdict == .pass && report.verdict.exitCode == 0,
-          "overall P0 model matrix verdict is pass now that #561/#562 are fixed (got \(report.verdict.rawValue))")
+    check(report.verdict == expectedIdentityVerdict && report.verdict.exitCode == expectedIdentityVerdict.exitCode,
+          "P0 model matrix verdict is pass with trusted identity and unverified without it (got \(report.verdict.rawValue), source=\(bundleSource))")
     check(report.failedCount == 0 && report.unverifiedCount == 0 && report.passedCount == report.assertionTotal,
           "offline recomputation passes every assertion (\(report.passedCount)/\(report.assertionTotal), failed \(report.failedCount), unverified \(report.unverifiedCount))")
     check(!report.allowsClaimingPass(targetKind: "production"), "P0 model matrix never allows claiming production pass")
-    if report.baselineSHA != "unknown" {
-        check(report.allowsClaimingPass(targetKind: "p0-simulation-model"),
-              ".pass bundle allows claiming pass only for its exact P0 model scope")
+    check(report.allowsClaimingPass(targetKind: "p0-simulation-model") == identityTrusted,
+          "P0 model allowsClaimingPass is true iff shaSource is trusted (source=\(bundleSource), allow=\(report.allowsClaimingPass(targetKind: "p0-simulation-model")))")
+    if let summaryData = try? Data(contentsOf: URL(fileURLWithPath: targetVerifyDir + "/summary.json")),
+       let summaryObj = (try? JSONSerialization.jsonObject(with: summaryData)) as? [String: Any] {
+        check((summaryObj["verdict"] as? String) == expectedIdentityVerdict.rawValue
+              && (identityTrusted || summaryObj["verdict"] as? String != "pass"),
+              "persisted summary.json verdict matches identity trust (\(String(describing: summaryObj["verdict"])))")
+    } else {
+        check(false, "summary.json readable for identity verdict check")
     }
 
     // 落盘留证时，对归档位置的那一份再做一次只读离线复核，报告留在证据目录旁边，供独立验收对照
@@ -591,9 +607,11 @@ func indP0ModelFullMatrixOfflineVerifiedTests() {
         let reportDir = (exportRoot as NSString).appendingPathComponent("offline-reports/p0-model-matrix")
         indRemoveDir(reportDir)
         let archived = IndEvidenceVerifier.verify(directory: persistedDir, writeReportTo: reportDir)
-        check(archived.verdict == .pass && archived.problems.isEmpty && archived.scenarioStatuses == report.scenarioStatuses
-              && archived.passedCount == report.passedCount && archived.failedCount == 0 && archived.unverifiedCount == 0,
-              "archived P0 matrix evidence re-verifies .pass at its archive location with identical scenario statuses (got \(archived.verdict.rawValue), \(archived.problems.prefix(3).map { $0.rule }))")
+        check(archived.verdict == expectedIdentityVerdict && archived.damagedProblems.isEmpty
+              && archived.scenarioStatuses == report.scenarioStatuses
+              && archived.passedCount == report.passedCount && archived.failedCount == 0 && archived.unverifiedCount == 0
+              && archived.allowsClaimingPass(targetKind: "p0-simulation-model") == identityTrusted,
+              "archived P0 matrix evidence re-verifies expected identity-aware verdict at archive location with identical scenario statuses (got \(archived.verdict.rawValue), \(archived.problems.prefix(3).map { $0.rule }))")
         check(FileManager.default.fileExists(atPath: reportDir + "/verification-report.json"),
               "archived offline report written beside the evidence")
     }
@@ -1714,12 +1732,68 @@ func indEvidenceRunIdentitySHATests() {
             check(false, "identity fixture write failed at \(path): \(error)")
         }
     }
+    let oldDate = Date(timeIntervalSince1970: 1_700_000_000)
+    func setMtimeOrFail(_ path: String, _ date: Date) {
+        do { try fm.setAttributes([.modificationDate: date], ofItemAtPath: path) }
+        catch { check(false, "fixture set mtime failed: \(error)") }
+    }
+    func idxHexBytes(_ hex: String) -> [UInt8] {
+        var out: [UInt8] = []
+        var i = hex.startIndex
+        while i < hex.endIndex {
+            let j = hex.index(i, offsetBy: 2, limitedBy: hex.endIndex) ?? hex.endIndex
+            if let b = UInt8(hex[i..<j], radix: 16) { out.append(b) }
+            i = j
+        }
+        return out
+    }
+    func appendU32BE(_ v: UInt32, _ d: inout Data) {
+        var be = v.bigEndian
+        withUnsafeBytes(of: &be) { d.append(contentsOf: $0) }
+    }
+    func appendU16BE(_ v: UInt16, _ d: inout Data) {
+        var be = v.bigEndian
+        withUnsafeBytes(of: &be) { d.append(contentsOf: $0) }
+    }
+    @discardableResult
+    func writeIndexEntries(_ wt: String, _ entries: [(String, UInt32, String)]) -> String {
+        var data = Data([0x44, 0x49, 0x52, 0x43])
+        appendU32BE(2, &data)
+        appendU32BE(UInt32(entries.count), &data)
+        for (path, size, sha1Hex) in entries {
+            appendU32BE(1_700_000_000, &data); appendU32BE(0, &data)
+            appendU32BE(1_700_000_000, &data); appendU32BE(0, &data)
+            appendU32BE(1, &data); appendU32BE(1, &data); appendU32BE(0o100644, &data)
+            appendU32BE(501, &data); appendU32BE(20, &data); appendU32BE(size, &data)
+            data.append(contentsOf: idxHexBytes(sha1Hex))
+            let pathBytes = Array(path.utf8)
+            appendU16BE(UInt16(pathBytes.count & 0x0FFF), &data)
+            data.append(contentsOf: pathBytes)
+            let rawLen = 62 + pathBytes.count
+            let rem = rawLen % 8
+            data.append(contentsOf: [UInt8](repeating: 0, count: rem == 0 ? 8 : (8 - rem)))
+        }
+        data.append(contentsOf: [UInt8](repeating: 0, count: 20))
+        let indexPath = join(wt, ".git/index")
+        mkdirs((indexPath as NSString).deletingLastPathComponent)
+        do { try data.write(to: URL(fileURLWithPath: indexPath), options: [.atomic]) }
+        catch { check(false, "fixture index write failed: \(error)") }
+        setMtimeOrFail(indexPath, oldDate)
+        return indexPath
+    }
+    @discardableResult
+    func writeIndexV2(_ wt: String, _ path: String, _ size: UInt32, _ sha1Hex: String) -> String {
+        writeIndexEntries(wt, [(path, size, sha1Hex)])
+    }
     func makeHeadRepo(_ wt: String, _ head: String) {
         writeFile(join(wt, ".git/HEAD"), head)
+        setMtimeOrFail(join(wt, ".git/HEAD"), oldDate)
+        writeIndexEntries(wt, [])
     }
     func makeBranchRepo(_ wt: String, _ branch: String, _ sha: String) {
         makeHeadRepo(wt, "ref: refs/heads/\(branch)\n")
         writeFile(join(wt, ".git/refs/heads/\(branch)"), "\(sha)\n")
+        setMtimeOrFail(join(wt, ".git/refs/heads/\(branch)"), oldDate)
     }
 
     let root = indMakeTempDir("ind-sha585-fixtures")
@@ -1810,6 +1884,7 @@ func indEvidenceRunIdentitySHATests() {
     check(crossDir.sha == shaA && crossDir.source == "git-source-tree",
           "#585 cross-worktree launch records source tree SHA, not cwd worktree SHA (got \(crossDir.sha)/\(crossDir.source), want \(shaA))")
 
+    mkdirs(join(treeA, "Sources/A/B/C"))
     let deepSrc = IndRunIdentity.resolveGitSHA(sourceFilePath: join(treeA, "Sources/A/B/C/File.swift"), cwd: treeB, env: [:])
     check(deepSrc.sha == shaA && deepSrc.source == "git-source-tree",
           "sourceFilePath walks up to enclosing git worktree root (\(deepSrc.sha)/\(deepSrc.source))")
@@ -1817,8 +1892,8 @@ func indEvidenceRunIdentitySHATests() {
     let archiveSrcOnly = join(root, "src-archive-only/Tests/DSCoreTests/File.swift")
     mkdirs((archiveSrcOnly as NSString).deletingLastPathComponent)
     let cwdFallback = IndRunIdentity.resolveGitSHA(sourceFilePath: archiveSrcOnly, cwd: cwdBDeep, env: [:])
-    check(cwdFallback.sha == shaB && cwdFallback.source == "git-worktree",
-          "when source has no .git, cwd fallback still labels source as git-worktree (\(cwdFallback.sha)/\(cwdFallback.source))")
+    check(cwdFallback.sha == "unknown" && cwdFallback.source == "unavailable",
+          "#585 rework: when source has no .git, never fall back to cwd worktree (\(cwdFallback.sha)/\(cwdFallback.source))")
 
     let missingSrc = join(root, "deleted-worktree/Tests/DSCoreTests/File.swift")
     let archiveCwd = join(root, "archive-cwd")
@@ -1868,8 +1943,8 @@ func indEvidenceRunIdentitySHATests() {
 
     // 当前真实进程的无参 gitSHA() 与 resolver 自洽；p4ProductionSHAOverride 只在 unknown 时给显式夹具
     let live = IndRunIdentity.gitSHA()
-    let knownSources = ["env-explicit", "github-actions-env", "git-source-tree", "git-worktree", "unavailable"]
-    check(knownSources.contains(live.source) && (live.sha == "unknown") == (live.source == "unavailable"),
+    let knownSources = ["env-explicit", "github-actions-env", "git-source-tree", "unavailable", "stale-after-build", "dirty-worktree"]
+    check(knownSources.contains(live.source) && (live.sha == "unknown") == !IndRunIdentity.isTrustedEvidenceSource(live.source),
           "no-arg gitSHA() stays self-consistent on live process (sha=\(live.sha.prefix(8)), source=\(live.source))")
     let expectedOverride: String? = live.sha == "unknown" ? "0123456789abcdef0123456789abcdef01234567" : nil
     check(p4ProductionSHAOverride() == expectedOverride,
@@ -1896,4 +1971,176 @@ func indEvidenceRunIdentitySHATests() {
           "P1IndSHA returns nil on .git-less archive without env so caller can label fixture explicitly")
     check(P1IndSHA.gitSHA(sourceFilePath: archiveFile, cwd: archiveRoot, env: ["GITHUB_SHA": shaE.uppercased()]) == shaE,
           "P1IndSHA uses GITHUB_SHA on .git-less archive")
+
+    // 4. #585 返工负对照：禁止 cwd 回退、构建后 HEAD/ref/packed-refs 移动、dirty 跟踪文件与不可信 shaSource 放行
+    let trackedRel = "Tests/DSCoreTests/Tracked.swift"
+    let cleanTrackedContent = "let trackedValue = 1\n"
+    let cleanTrackedSHA1 = "7e626cc759e907aa594f061a01b5ef4a973b769a"
+    let cleanTrackedSize: UInt32 = 21
+
+    // 4a. cwd 指向无关 Git 仓库 B 深处，源码树无 .git 或已删除：一律 unknown/unavailable（P1 为 nil），绝不借用 cwd
+    let delSrcInB = IndRunIdentity.resolveGitSHA(sourceFilePath: missingSrc, cwd: cwdBDeep, env: [:])
+    check(delSrcInB.sha == "unknown" && delSrcInB.source == "unavailable",
+          "#585 rework: deleted source tree never falls back to unrelated cwd repo B (\(delSrcInB.sha)/\(delSrcInB.source))")
+    let archiveSrcInB = IndRunIdentity.resolveGitSHA(sourceFilePath: archiveSrcOnly, cwd: cwdBDeep, env: [:])
+    check(archiveSrcInB.sha == "unknown" && archiveSrcInB.source == "unavailable",
+          "#585 rework: .git-less archive source launched in unrelated git cwd B returns unknown/unavailable (\(archiveSrcInB.sha)/\(archiveSrcInB.source))")
+    check(P1IndSHA.gitSHA(sourceFilePath: missingSrc, cwd: cwdBDeep, env: [:]) == nil,
+          "#585 rework: P1IndSHA never falls back to cwd repo B for deleted source")
+    check(P1IndSHA.gitSHA(sourceFilePath: archiveSrcOnly, cwd: cwdBDeep, env: [:]) == nil,
+          "#585 rework: P1IndSHA never falls back to cwd repo B for .git-less archive source")
+    let envStillWorksDeleted = IndRunIdentity.resolveGitSHA(
+        sourceFilePath: missingSrc, cwd: cwdBDeep,
+        env: ["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA": shaD])
+    check(envStillWorksDeleted.sha == shaD && envStillWorksDeleted.source == "env-explicit",
+          "#585 rework: explicit MULTILINK_SHA still overrides deleted source tree")
+
+    // 4b. 构建后 HEAD / 松散 ref / packed-refs mtime 晚于二进制构建时间：判 stale-after-build 且 sha 不冒用当前 HEAD
+    let futureDate = Date().addingTimeInterval(3600)
+    let staleHeadWT = join(root, "stale-head-wt")
+    makeBranchRepo(staleHeadWT, "main", shaA)
+    writeIndexV2(staleHeadWT, trackedRel, cleanTrackedSize, cleanTrackedSHA1)
+    writeFile(join(staleHeadWT, trackedRel), cleanTrackedContent)
+    setMtimeOrFail(join(staleHeadWT, trackedRel), oldDate)
+    setMtimeOrFail(join(staleHeadWT, ".git/refs/heads/main"), oldDate)
+    setMtimeOrFail(join(staleHeadWT, ".git/HEAD"), futureDate)
+    let staleHeadSrc = join(staleHeadWT, "Tests/DSCoreTests/File.swift")
+    let staleHeadRes = IndRunIdentity.resolveGitSHA(sourceFilePath: staleHeadSrc, cwd: staleHeadWT, env: [:])
+    check(staleHeadRes.source == "stale-after-build" && staleHeadRes.sha == "unknown",
+          "#585 rework: HEAD moved after binary build must be stale-after-build/unknown, got \(staleHeadRes.sha)/\(staleHeadRes.source)")
+    check(P1IndSHA.gitSHA(sourceFilePath: staleHeadSrc, cwd: staleHeadWT, env: [:]) == nil,
+          "#585 rework: P1IndSHA rejects HEAD moved after build")
+
+    let staleRefWT = join(root, "stale-ref-wt")
+    makeBranchRepo(staleRefWT, "main", shaA)
+    writeIndexV2(staleRefWT, trackedRel, cleanTrackedSize, cleanTrackedSHA1)
+    writeFile(join(staleRefWT, trackedRel), cleanTrackedContent)
+    setMtimeOrFail(join(staleRefWT, trackedRel), oldDate)
+    setMtimeOrFail(join(staleRefWT, ".git/HEAD"), oldDate)
+    setMtimeOrFail(join(staleRefWT, ".git/refs/heads/main"), futureDate)
+    let staleRefRes = IndRunIdentity.resolveGitSHA(sourceFilePath: join(staleRefWT, trackedRel), cwd: staleRefWT, env: [:])
+    check(staleRefRes.source == "stale-after-build" && staleRefRes.sha == "unknown",
+          "#585 rework: loose branch ref moved after build must be stale-after-build/unknown, got \(staleRefRes.sha)/\(staleRefRes.source)")
+
+    let stalePackedWT = join(root, "stale-packed-wt")
+    makeHeadRepo(stalePackedWT, "ref: refs/heads/packed-main\n")
+    writeFile(join(stalePackedWT, ".git/packed-refs"), "\(shaA) refs/heads/packed-main\n")
+    writeIndexV2(stalePackedWT, trackedRel, cleanTrackedSize, cleanTrackedSHA1)
+    writeFile(join(stalePackedWT, trackedRel), cleanTrackedContent)
+    setMtimeOrFail(join(stalePackedWT, trackedRel), oldDate)
+    setMtimeOrFail(join(stalePackedWT, ".git/HEAD"), oldDate)
+    setMtimeOrFail(join(stalePackedWT, ".git/packed-refs"), futureDate)
+    let stalePackedRes = IndRunIdentity.resolveGitSHA(sourceFilePath: join(stalePackedWT, trackedRel), cwd: stalePackedWT, env: [:])
+    check(stalePackedRes.source == "stale-after-build" && stalePackedRes.sha == "unknown",
+          "#585 rework: packed-refs ref moved after build must be stale-after-build/unknown, got \(stalePackedRes.sha)/\(stalePackedRes.source)")
+
+    // 干净且 HEAD/ref 早于构建的对照夹具：仍判 git-source-tree
+    let cleanOldWT = join(root, "clean-old-wt")
+    makeBranchRepo(cleanOldWT, "main", shaA)
+    writeIndexV2(cleanOldWT, trackedRel, cleanTrackedSize, cleanTrackedSHA1)
+    writeFile(join(cleanOldWT, trackedRel), cleanTrackedContent)
+    setMtimeOrFail(join(cleanOldWT, trackedRel), oldDate)
+    setMtimeOrFail(join(cleanOldWT, ".git/HEAD"), oldDate)
+    setMtimeOrFail(join(cleanOldWT, ".git/refs/heads/main"), oldDate)
+    let cleanOldSrc = join(cleanOldWT, trackedRel)
+    let cleanOldRes = IndRunIdentity.resolveGitSHA(sourceFilePath: cleanOldSrc, cwd: cwdBDeep, env: [:])
+    check(cleanOldRes.sha == shaA && cleanOldRes.source == "git-source-tree",
+          "#585 rework: clean source tree whose HEAD/ref predate binary keeps git-source-tree (\(cleanOldRes.sha)/\(cleanOldRes.source))")
+    check(P1IndSHA.gitSHA(sourceFilePath: cleanOldSrc, cwd: cwdBDeep, env: [:]) == shaA,
+          "#585 rework: P1IndSHA returns source tree sha for clean pre-build HEAD")
+
+    // 4c. dirty 跟踪文件（HEAD/ref/index mtime 全早于构建，仅内容偏离 index）：异尺寸与同尺寸都必须判 dirty-worktree
+    let dirtySizeWT = join(root, "dirty-size-wt")
+    makeBranchRepo(dirtySizeWT, "main", shaA)
+    writeIndexV2(dirtySizeWT, trackedRel, cleanTrackedSize, cleanTrackedSHA1)
+    writeFile(join(dirtySizeWT, trackedRel), "let trackedValue = 222 // dirty after build\n")
+    setMtimeOrFail(join(dirtySizeWT, trackedRel), oldDate)
+    setMtimeOrFail(join(dirtySizeWT, ".git/HEAD"), oldDate)
+    setMtimeOrFail(join(dirtySizeWT, ".git/refs/heads/main"), oldDate)
+    let dirtySizeRes = IndRunIdentity.resolveGitSHA(sourceFilePath: join(dirtySizeWT, trackedRel), cwd: dirtySizeWT, env: [:])
+    check(dirtySizeRes.sha == "unknown" && dirtySizeRes.source == "dirty-worktree",
+          "#585 rework: size-changed tracked dirty file yields dirty-worktree/unknown (\(dirtySizeRes.sha)/\(dirtySizeRes.source))")
+    check(P1IndSHA.gitSHA(sourceFilePath: join(dirtySizeWT, trackedRel), cwd: dirtySizeWT, env: [:]) == nil,
+          "#585 rework: P1IndSHA rejects dirty size-changed worktree")
+
+    let dirtySameSizeWT = join(root, "dirty-samesize-wt")
+    makeBranchRepo(dirtySameSizeWT, "main", shaA)
+    writeIndexV2(dirtySameSizeWT, trackedRel, cleanTrackedSize, cleanTrackedSHA1)
+    writeFile(join(dirtySameSizeWT, trackedRel), "let trackedValue = 9\n")
+    setMtimeOrFail(join(dirtySameSizeWT, trackedRel), oldDate)
+    setMtimeOrFail(join(dirtySameSizeWT, ".git/HEAD"), oldDate)
+    setMtimeOrFail(join(dirtySameSizeWT, ".git/refs/heads/main"), oldDate)
+    let dirtySameSizeRes = IndRunIdentity.resolveGitSHA(sourceFilePath: join(dirtySameSizeWT, trackedRel), cwd: dirtySameSizeWT, env: [:])
+    check(dirtySameSizeRes.sha == "unknown" && dirtySameSizeRes.source == "dirty-worktree",
+          "#585 rework: same-size content-modified tracked file detected via blob hash as dirty-worktree (\(dirtySameSizeRes.sha)/\(dirtySameSizeRes.source))")
+
+    // 4d. IndEvidenceVerifier 对非可信 shaSource 一律拒判 pass 与 allowsClaimingPass；可信白名单仍放行
+    let verifierBaseBundle = IndMatrixRunner.buildBundle(
+        specs: IndMatrixCatalog.cohortSpecs(), catalogID: IndScenarioCatalog.cohortCatalogID, target: indP0Target(),
+        baselineSHAOverride: shaE
+    ) { P0MultilinkNodeAdapter(context: $0) }
+    for (sourceTag, claimedSHA, trustedExpect) in [
+        ("git-worktree", shaB, false),
+        ("stale-after-build", shaB, false),
+        ("dirty-worktree", shaA, false),
+        ("unavailable", "unknown", false),
+        ("unknown", shaB, false),
+        ("git-source-tree", shaA, true),
+        ("env-explicit", shaD, true),
+        ("github-actions-env", shaE, true),
+        ("explicit-test-fixture", shaE, true),
+    ] {
+        let vdir = indMakeTempDir("sha-source-gate-\(sourceTag)")
+        indRemoveDir(vdir)
+        try? IndEvidenceWriter.writeBundle(
+            dir: vdir, manifest: verifierBaseBundle.manifest, eventsData: verifierBaseBundle.eventsData,
+            assertionsData: verifierBaseBundle.assertionsData, faultTimeline: verifierBaseBundle.faultTimeline,
+            summary: verifierBaseBundle.summary, cleanup: verifierBaseBundle.cleanup)
+        if let mData = try? Data(contentsOf: URL(fileURLWithPath: vdir + "/manifest.json")),
+           var m = (try? JSONSerialization.jsonObject(with: mData)) as? [String: Any],
+           let sData = try? Data(contentsOf: URL(fileURLWithPath: vdir + "/summary.json")),
+           var s = (try? JSONSerialization.jsonObject(with: sData)) as? [String: Any] {
+            m["shaSource"] = sourceTag
+            m["baselineSHA"] = claimedSHA
+            s["baselineSHA"] = claimedSHA
+            _ = writeJSONObj(m, to: vdir + "/manifest.json")
+            _ = writeJSONObj(s, to: vdir + "/summary.json")
+        }
+        let vr = IndEvidenceVerifier.verify(directory: vdir)
+        check(!trustedExpect || (vr.verdict == .pass && vr.allowsClaimingPass(targetKind: "p0-simulation-model")),
+              "#585 shaSource '\(sourceTag)' (trusted) should pass and allow exact model scope, got \(vr.verdict.rawValue)")
+        check(trustedExpect || (vr.verdict != .pass && !vr.allowsClaimingPass(targetKind: "p0-simulation-model")),
+              "#585 shaSource '\(sourceTag)' (untrusted) must not verify pass or allow claiming pass, got \(vr.verdict.rawValue), allow=\(vr.allowsClaimingPass(targetKind: "p0-simulation-model"))")
+        indRemoveDir(vdir)
+    }
+
+    // 4e. P1IndSHA.originLabel 与 IndRunIdentity.source 口径一致，不伪造来源标签；显式 executablePath mtime 门禁生效
+    check(P1IndSHA.originLabel(for: shaA, sourceFilePath: srcAFile, cwd: cwdBDeep, env: [:]) == "git-source-tree",
+          "#585 originLabel matches IndRunIdentity source for clean source tree")
+    check(P1IndSHA.originLabel(for: shaD, sourceFilePath: archiveFile, cwd: cwdBDeep,
+                               env: ["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA": shaD]) == "env-explicit",
+          "#585 originLabel matches IndRunIdentity source env-explicit")
+    check(P1IndSHA.originLabel(for: shaE, sourceFilePath: archiveFile, cwd: cwdBDeep,
+                               env: ["GITHUB_SHA": shaE]) == "github-actions-env",
+          "#585 originLabel matches IndRunIdentity source github-actions-env")
+    check(P1IndSHA.originLabel(for: shaB, sourceFilePath: archiveFile, cwd: cwdBDeep, env: [:]) == "caller-or-env-supplied-sha",
+          "#585 originLabel never labels cwd-B sha as git source when source tree has no identity")
+    check(P1IndSHA.originLabel(for: shaA, sourceFilePath: staleHeadSrc, cwd: staleHeadWT, env: [:]) == "caller-or-env-supplied-sha",
+          "#585 originLabel never labels stale-after-build sha as clean git source")
+    check(P1IndSHA.originLabel(for: shaA, sourceFilePath: join(dirtySizeWT, trackedRel), cwd: dirtySizeWT, env: [:]) == "caller-or-env-supplied-sha",
+          "#585 originLabel never labels dirty worktree sha as clean git source")
+    check(P1IndSHA.originLabel(for: P1IndSHA.archiveFixtureSHA, sourceFilePath: archiveFile, cwd: cwdBDeep, env: [:])
+          == "explicit-test-fixture-for-git-archive",
+          "#585 originLabel marks explicit archive fixture honestly")
+
+    let fakeBin = join(root, "fake-binary")
+    writeFile(fakeBin, "fake-executable")
+    setMtimeOrFail(fakeBin, Date(timeIntervalSince1970: 1_600_000_000))
+    let olderThanHeadBin = IndRunIdentity.resolveGitSHA(sourceFilePath: srcAFile, cwd: srcAFile, env: [:], executablePath: fakeBin)
+    check(olderThanHeadBin.source == "stale-after-build" && olderThanHeadBin.sha == "unknown",
+          "#585 binary older than source HEAD/ref mtime must be stale-after-build (got \(olderThanHeadBin.sha)/\(olderThanHeadBin.source))")
+    setMtimeOrFail(fakeBin, Date(timeIntervalSince1970: 1_800_000_000))
+    let newerThanHeadBin = IndRunIdentity.resolveGitSHA(sourceFilePath: srcAFile, cwd: cwdBDeep, env: [:], executablePath: fakeBin)
+    check(newerThanHeadBin.source == "git-source-tree" && newerThanHeadBin.sha == shaA,
+          "#585 binary newer than clean source HEAD/ref mtime resolves clean source tree (\(newerThanHeadBin.sha)/\(newerThanHeadBin.source))")
 }

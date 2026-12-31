@@ -278,38 +278,78 @@ func indCanonicalJSONString(_ object: Any) -> String {
 }
 
 enum IndRunIdentity {
-    static func gitSHA() -> (sha: String, source: String) {
-        // #filePath 必须在词法上写在证据实现文件里，默认参数放在调用点展开会拿到调用方文件
-        resolveGitSHA(sourceFilePath: #filePath,
-                      cwd: FileManager.default.currentDirectoryPath,
-                      env: ProcessInfo.processInfo.environment)
+    /// 可信证据来源白名单：干净且 HEAD 未在构建后移动的源码树、显式受信环境变量、测试代码显式注入的夹具。
+    /// cwd 所在仓库（git-worktree）、构建后 HEAD 漂移（stale-after-build）、脏工作树（dirty-worktree）与不可用（unavailable）一律不可信。
+    static let trustedEvidenceSources: Set<String> = [
+        "git-source-tree", "env-explicit", "github-actions-env", "explicit-test-fixture",
+    ]
+
+    static func isTrustedEvidenceSource(_ source: String) -> Bool {
+        trustedEvidenceSources.contains(source)
     }
 
-    /// 证据提交身份：显式 MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA 与 GITHUB_SHA 仍最高优先；
-    /// git 身份先看源码树（sourceFilePath 所在目录逐级上溯），再退到进程工作目录（cwd 逐级上溯）。
-    /// 两处都读不到可靠提交时返回 ("unknown", "unavailable")——绝不伪造，也不把 cwd 所在工作树的提交记成源码提交。
-    static func resolveGitSHA(sourceFilePath: String, cwd: String, env: [String: String]) -> (sha: String, source: String) {
+    static func gitSHA() -> (sha: String, source: String) {
+        // #filePath 必须在词法上写在证据实现文件里，默认参数放在调用点展开会拿到调用方文件
+        liveIdentity
+    }
+
+    private static let liveIdentity: (sha: String, source: String) = resolveGitSHA(
+        sourceFilePath: #filePath,
+        cwd: FileManager.default.currentDirectoryPath,
+        env: ProcessInfo.processInfo.environment
+    )
+
+    /// 证据提交身份：显式 MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA 与 GITHUB_SHA 最高优先；否则只看源码树（sourceFilePath 上溯）。
+    /// cwd 形参仅为兼容既有调用签名保留，绝不用于查找 Git 工作树或借用其提交；找不到可靠归属时返回 ("unknown", "unavailable")。
+    /// 源码树 HEAD / 松散 ref / packed-refs 在可执行文件构建后被移动时返回 ("unknown", "stale-after-build")；
+    /// 源码树存在未提交跟踪文件改动（或 index 无法核验）时返回 ("unknown", "dirty-worktree")。
+    static func resolveGitSHA(sourceFilePath: String, cwd: String, env: [String: String],
+                              executablePath: String? = nil) -> (sha: String, source: String) {
         if let forced = env["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA"], isHexSHA(forced) {
             return (forced.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), "env-explicit")
         }
         if let gh = env["GITHUB_SHA"], isHexSHA(gh) {
             return (gh.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), "github-actions-env")
         }
-        var fileDir = URL(fileURLWithPath: sourceFilePath, isDirectory: false).deletingLastPathComponent()
+        return resolveSourceTreeGitSHA(sourceFilePath: sourceFilePath, executablePath: executablePath)
+    }
+
+    /// 仅依据源码树归属提交（不读 env、不读 cwd）。只有 HEAD/ref 未在二进制构建后移动、index 可解析且跟踪文件内容与 index 一致时返回 git-source-tree。
+    static func resolveSourceTreeGitSHA(sourceFilePath: String, executablePath: String? = nil) -> (sha: String, source: String) {
+        let fm = FileManager.default
+        var fileDir = URL(fileURLWithPath: sourceFilePath, isDirectory: false)
+            .deletingLastPathComponent().standardizedFileURL
+        var dirIsDir: ObjCBool = false
+        guard fm.fileExists(atPath: fileDir.path, isDirectory: &dirIsDir), dirIsDir.boolValue else {
+            return ("unknown", "unavailable")
+        }
+        var root: String?
+        var layout: (gitDir: String, commonDir: String)?
         for _ in 0..<10 {
-            if let sha = readGitSHA(atWorkTree: fileDir.path) { return (sha, "git-source-tree") }
+            if let l = gitLayout(atWorkTree: fileDir.path) {
+                root = fileDir.path
+                layout = l
+                break
+            }
             let parent = fileDir.deletingLastPathComponent()
             if parent.path == fileDir.path { break }
             fileDir = parent
         }
-        var dir = URL(fileURLWithPath: cwd, isDirectory: true)
-        for _ in 0..<10 {
-            if let sha = readGitSHA(atWorkTree: dir.path) { return (sha, "git-worktree") }
-            let parent = dir.deletingLastPathComponent()
-            if parent.path == dir.path { break }
-            dir = parent
+        guard let workTreeRoot = root, let git = layout,
+              let binaryMtime = executableModificationDate(executablePath: executablePath),
+              let headInfo = readHeadInfo(atWorkTree: workTreeRoot, layout: git),
+              isHexSHA(headInfo.sha) else {
+            return ("unknown", "unavailable")
         }
-        return ("unknown", "unavailable")
+        let tolerance: TimeInterval = 0.05
+        if headInfo.headMtime.timeIntervalSince(binaryMtime) > tolerance
+            || headInfo.refMtime.timeIntervalSince(binaryMtime) > tolerance {
+            return ("unknown", "stale-after-build")
+        }
+        if workTreeHasUncommittedChanges(workTreeRoot: workTreeRoot, gitDir: git.gitDir) {
+            return ("unknown", "dirty-worktree")
+        }
+        return (headInfo.sha, "git-source-tree")
     }
 
     private static func isHexSHA(_ s: String) -> Bool {
@@ -317,9 +357,51 @@ enum IndRunIdentity {
         return (chars.count == 40 || chars.count == 64) && chars.allSatisfy { $0.isHexDigit }
     }
 
-    /// 只读文件解析工作树的 HEAD（不执行 git 命令）：支持 .git 目录、gitdir: 指针文件（绝对或相对路径）、
-    /// commondir 公共目录、松散 ref 与 packed-refs。解析失败返回 nil，由调用方决定上溯或回退。
-    static func readGitSHA(atWorkTree root: String) -> String? {
+    private static func modificationDate(of path: String) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+    }
+
+    private static func executableModificationDate(executablePath: String?) -> Date? {
+        let fm = FileManager.default
+        if let explicit = executablePath, !explicit.isEmpty {
+            return resolvedFileURLPath(explicit, fm: fm).flatMap { modificationDate(of: $0) }
+        }
+        var candidates: [String] = []
+        if let p = Bundle.main.executablePath, !p.isEmpty { candidates.append(p) }
+        #if os(Linux)
+        if let p = try? fm.destinationOfSymbolicLink(atPath: "/proc/self/exe"), !p.isEmpty {
+            candidates.insert(p, at: 0)
+        }
+        #endif
+        if let p = CommandLine.arguments.first, !p.isEmpty { candidates.append(p) }
+        for candidate in candidates {
+            if let resolved = resolvedFileURLPath(candidate, fm: fm), let d = modificationDate(of: resolved) {
+                return d
+            }
+        }
+        return nil
+    }
+
+    private static func resolvedFileURLPath(_ rawPath: String, fm: FileManager) -> String? {
+        var path = rawPath
+        if !(path as NSString).isAbsolutePath {
+            if path.contains("/") || path.contains("\\") {
+                path = (fm.currentDirectoryPath as NSString).appendingPathComponent(path)
+            } else if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+                for dir in pathEnv.split(separator: ":").map(String.init) where !dir.isEmpty {
+                    let full = (dir as NSString).appendingPathComponent(path)
+                    if fm.isExecutableFile(atPath: full) {
+                        path = full
+                        break
+                    }
+                }
+            }
+        }
+        guard fm.fileExists(atPath: path) else { return nil }
+        return URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+    }
+
+    private static func gitLayout(atWorkTree root: String) -> (gitDir: String, commonDir: String)? {
         let gitPath = (root as NSString).appendingPathComponent(".git")
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: gitPath, isDirectory: &isDir) else { return nil }
@@ -330,7 +412,7 @@ enum IndRunIdentity {
             guard let text = try? String(contentsOfFile: gitPath, encoding: .utf8),
                   text.hasPrefix("gitdir:") else { return nil }
             var path = String(text.dropFirst("gitdir:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !path.hasPrefix("/") {
+            if !(path as NSString).isAbsolutePath {
                 path = (root as NSString).appendingPathComponent(path)
             }
             gitDir = (path as NSString).standardizingPath
@@ -339,22 +421,73 @@ enum IndRunIdentity {
         let commonFile = (gitDir as NSString).appendingPathComponent("commondir")
         if let common = try? String(contentsOfFile: commonFile, encoding: .utf8) {
             var commonPath = common.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !commonPath.hasPrefix("/") { commonPath = ((gitDir as NSString).appendingPathComponent(commonPath) as NSString).standardizingPath }
+            if !(commonPath as NSString).isAbsolutePath {
+                commonPath = ((gitDir as NSString).appendingPathComponent(commonPath) as NSString).standardizingPath
+            }
             commonDir = commonPath
         }
-        guard let headRaw = try? String(contentsOfFile: (gitDir as NSString).appendingPathComponent("HEAD"), encoding: .utf8) else { return nil }
+        return (gitDir, commonDir)
+    }
+
+    private struct HeadInfo {
+        let sha: String
+        let headMtime: Date
+        let refMtime: Date
+    }
+
+    private static func readHeadInfo(atWorkTree root: String, layout: (gitDir: String, commonDir: String)) -> HeadInfo? {
+        let headPath = (layout.gitDir as NSString).appendingPathComponent("HEAD")
+        guard let headRaw = try? String(contentsOfFile: headPath, encoding: .utf8),
+              let headMtime = modificationDate(of: headPath) else { return nil }
+        let head = headRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isHexSHA(head) {
+            return HeadInfo(sha: head.lowercased(), headMtime: headMtime, refMtime: headMtime)
+        }
+        guard head.hasPrefix("ref: ") else { return nil }
+        let refName = String(head.dropFirst("ref: ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !refName.isEmpty, !refName.hasPrefix("/"), !refName.contains(".."), !refName.contains("\\") else { return nil }
+        for baseDir in [layout.gitDir, layout.commonDir] {
+            let looseRef = (baseDir as NSString).appendingPathComponent(refName)
+            if let shaText = try? String(contentsOfFile: looseRef, encoding: .utf8) {
+                let candidate = shaText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if isHexSHA(candidate), let mtime = modificationDate(of: looseRef) {
+                    return HeadInfo(sha: candidate.lowercased(), headMtime: headMtime, refMtime: mtime)
+                }
+            }
+        }
+        for packedDir in [layout.commonDir, layout.gitDir] {
+            let packedPath = (packedDir as NSString).appendingPathComponent("packed-refs")
+            if let packed = try? String(contentsOfFile: packedPath, encoding: .utf8),
+               let mtime = modificationDate(of: packedPath) {
+                for line in packed.split(separator: "\n") where !line.hasPrefix("#") && !line.hasPrefix("^") {
+                    let parts = line.split(separator: " ")
+                    if parts.count == 2, String(parts[1]) == refName, isHexSHA(String(parts[0])) {
+                        return HeadInfo(sha: String(parts[0]).lowercased(), headMtime: headMtime, refMtime: mtime)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 只读文件解析工作树的 HEAD（不执行 git 命令）：支持 .git 目录、gitdir: 指针文件（绝对或相对路径）、
+    /// commondir 公共目录、松散 ref 与 packed-refs。解析失败返回 nil，由调用方决定上溯。
+    static func readGitSHA(atWorkTree root: String) -> String? {
+        guard let layout = gitLayout(atWorkTree: root) else { return nil }
+        let headPath = (layout.gitDir as NSString).appendingPathComponent("HEAD")
+        guard let headRaw = try? String(contentsOfFile: headPath, encoding: .utf8) else { return nil }
         let head = headRaw.trimmingCharacters(in: .whitespacesAndNewlines)
         if isHexSHA(head) { return head.lowercased() }
         guard head.hasPrefix("ref: ") else { return nil }
         let refName = String(head.dropFirst("ref: ".count))
-        for baseDir in [gitDir, commonDir] {
+        for baseDir in [layout.gitDir, layout.commonDir] {
             let looseRef = (baseDir as NSString).appendingPathComponent(refName)
             if let shaText = try? String(contentsOfFile: looseRef, encoding: .utf8) {
                 let candidate = shaText.trimmingCharacters(in: .whitespacesAndNewlines)
                 if isHexSHA(candidate) { return candidate.lowercased() }
             }
         }
-        for packedDir in [commonDir, gitDir] {
+        for packedDir in [layout.commonDir, layout.gitDir] {
             let packedPath = (packedDir as NSString).appendingPathComponent("packed-refs")
             if let packed = try? String(contentsOfFile: packedPath, encoding: .utf8) {
                 for line in packed.split(separator: "\n") where !line.hasPrefix("#") && !line.hasPrefix("^") {
@@ -366,6 +499,148 @@ enum IndRunIdentity {
             }
         }
         return nil
+    }
+
+    private struct IndIndexEntry {
+        let path: String
+        let size: UInt32
+        let mode: UInt32
+        let blobSHA1: [UInt8]
+        let stage: Int
+        let skipWorktree: Bool
+        let intentToAdd: Bool
+    }
+
+    private static func u16BE(_ data: Data, at offset: Int) -> UInt16? {
+        let i = data.startIndex + offset
+        guard offset >= 0, i + 2 <= data.endIndex else { return nil }
+        return (UInt16(data[i]) << 8) | UInt16(data[i + 1])
+    }
+
+    private static func u32BE(_ data: Data, at offset: Int) -> UInt32? {
+        let i = data.startIndex + offset
+        guard offset >= 0, i + 4 <= data.endIndex else { return nil }
+        return (UInt32(data[i]) << 24) | (UInt32(data[i + 1]) << 16) | (UInt32(data[i + 2]) << 8) | UInt32(data[i + 3])
+    }
+
+    /// git index v4 路径压缩前缀长度使用的 git varint（与 git varint.c decode_varint 一致）。
+    private static func decodeGitVarint(_ data: Data, start: Int) -> (value: UInt64, next: Int)? {
+        var idx = data.startIndex + start
+        guard idx < data.endIndex else { return nil }
+        var byte = data[idx]
+        var value = UInt64(byte & 0x7F)
+        while byte & 0x80 != 0 {
+            idx += 1
+            guard idx < data.endIndex else { return nil }
+            value &+= 1
+            if value == 0 || (value >> 57) != 0 { return nil }
+            byte = data[idx]
+            value = (value << 7) | UInt64(byte & 0x7F)
+        }
+        return (value, (idx - data.startIndex) + 1)
+    }
+
+    private static func parseIndexEntries(at indexPath: String) -> [IndIndexEntry]? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: indexPath), options: [.mappedIfSafe]),
+              data.count >= 32 else { return nil }
+        let base = data.startIndex
+        guard data[base] == 0x44, data[base + 1] == 0x49, data[base + 2] == 0x52, data[base + 3] == 0x43,
+              let version = u32BE(data, at: 4), (2...4).contains(version),
+              let count32 = u32BE(data, at: 8) else { return nil }
+        let count = Int(count32)
+        guard count <= 2_000_000, Int64(count) * 62 <= Int64(data.count - 32) else { return nil }
+
+        var cursor = 12
+        var previousPath: [UInt8] = []
+        var entries: [IndIndexEntry] = []
+        entries.reserveCapacity(count)
+        for _ in 0..<count {
+            let entryStart = cursor
+            guard entryStart + 62 <= data.count - 20,
+                  let mode = u32BE(data, at: entryStart + 24),
+                  let size = u32BE(data, at: entryStart + 36),
+                  let flags = u16BE(data, at: entryStart + 60) else { return nil }
+            let blobSHA1 = Array(data[(base + entryStart + 40)..<(base + entryStart + 60)])
+            var baseLen = 62
+            var skipWorktree = false
+            var intentToAdd = false
+            if flags & 0x4000 != 0 {
+                guard entryStart + 64 <= data.count - 20,
+                      let flags2 = u16BE(data, at: entryStart + 62) else { return nil }
+                baseLen = 64
+                intentToAdd = (flags2 & 0x2000) != 0
+                skipWorktree = (flags2 & 0x4000) != 0
+            }
+            let stage = Int((flags & 0x3000) >> 12)
+            let pathStart = entryStart + baseLen
+            guard pathStart < data.count else { return nil }
+
+            let pathBytes: [UInt8]
+            if version < 4 {
+                let searchRange = (base + pathStart)..<data.endIndex
+                guard let nulIdx = data[searchRange].firstIndex(of: 0) else { return nil }
+                let nameLen = nulIdx - (base + pathStart)
+                let entryLen = ((baseLen + nameLen + 8) & ~7)
+                let nextCursor = entryStart + entryLen
+                guard entryLen >= baseLen + 1, nextCursor <= data.count - 20 else { return nil }
+                pathBytes = Array(data[(base + pathStart)..<(base + pathStart + nameLen)])
+                cursor = nextCursor
+            } else {
+                guard let (stripRaw, nextPos) = decodeGitVarint(data, start: pathStart),
+                      stripRaw <= UInt64(previousPath.count) else { return nil }
+                let suffixStart = nextPos
+                guard suffixStart < data.count else { return nil }
+                let searchRange = (base + suffixStart)..<data.endIndex
+                guard let nulIdx = data[searchRange].firstIndex(of: 0) else { return nil }
+                let nulOffset = nulIdx - base
+                guard nulOffset + 1 <= data.count - 20 else { return nil }
+                let prefixCount = previousPath.count - Int(stripRaw)
+                pathBytes = Array(previousPath[0..<prefixCount]) + Array(data[(base + suffixStart)..<(base + nulOffset)])
+                previousPath = pathBytes
+                cursor = nulOffset + 1
+            }
+            guard !pathBytes.isEmpty, let path = String(bytes: pathBytes, encoding: .utf8) else { return nil }
+            entries.append(IndIndexEntry(path: path, size: size, mode: mode, blobSHA1: blobSHA1,
+                                         stage: stage, skipWorktree: skipWorktree, intentToAdd: intentToAdd))
+        }
+        guard cursor <= data.count - 20 else { return nil }
+        return entries
+    }
+
+    /// 不调用 git 命令的跟踪文件脏改动检测：解析 .git/index，比对未合并项、文件缺失、尺寸与 git blob SHA-1。
+    /// index 缺失或解析失败按不可信（脏）处理，绝不伪造干净工作树。
+    private static func workTreeHasUncommittedChanges(workTreeRoot: String, gitDir: String) -> Bool {
+        let indexPath = (gitDir as NSString).appendingPathComponent("index")
+        guard let entries = parseIndexEntries(at: indexPath) else { return true }
+        let fm = FileManager.default
+        for entry in entries {
+            if entry.skipWorktree || entry.intentToAdd { continue }
+            if entry.stage != 0 { return true }
+            let components = entry.path.split(separator: "/", omittingEmptySubsequences: false)
+            guard !entry.path.isEmpty, !entry.path.hasPrefix("/"), !components.contains("..") else { return true }
+            let fullPath = (workTreeRoot as NSString).appendingPathComponent(entry.path)
+            let kind = entry.mode & 0o170000
+            if kind == 0o160000 { continue } // gitlink/submodule 指针不以文件 blob 存储
+            guard let attrs = try? fm.attributesOfItem(atPath: fullPath) else { return true }
+            if kind == 0o120000 || (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+                guard let target = try? fm.destinationOfSymbolicLink(atPath: fullPath) else { return true }
+                let linkData = Data(Array(target.utf8))
+                if gitBlobSHA1(ofData: linkData) != entry.blobSHA1 { return true }
+                continue
+            }
+            guard let fileSize = (attrs[.size] as? NSNumber)?.uint32Value, fileSize == entry.size else { return true }
+            guard let content = try? Data(contentsOf: URL(fileURLWithPath: fullPath), options: [.mappedIfSafe]),
+                  content.count == Int(entry.size) else { return true }
+            if gitBlobSHA1(ofData: content) != entry.blobSHA1 { return true }
+        }
+        return false
+    }
+
+    private static func gitBlobSHA1(ofData data: Data) -> [UInt8] {
+        var hasher = IndPureSHA1()
+        hasher.update(Data("blob \(data.count)\0".utf8))
+        hasher.update(data)
+        return hasher.finalize()
     }
 
     static func platformName() -> String {
@@ -386,6 +661,97 @@ enum IndRunIdentity {
         #else
         return "release"
         #endif
+    }
+}
+
+/// 零依赖纯 Swift SHA-1（RFC 3174），仅用于离线比对 git blob 哈希，避免引入平台 CryptoKit / 外部 git 进程依赖。
+private struct IndPureSHA1 {
+    private var state: [UInt32] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0]
+    private var pending: [UInt8] = []
+    private var byteCount: UInt64 = 0
+
+    mutating func update(_ data: Data) {
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = raw.baseAddress, raw.count > 0 else { return }
+            updateBytes(base.assumingMemoryBound(to: UInt8.self), count: raw.count)
+        }
+    }
+
+    private mutating func updateBytes(_ ptr: UnsafePointer<UInt8>, count: Int) {
+        byteCount &+= UInt64(count)
+        var offset = 0
+        if !pending.isEmpty {
+            let take = min(64 - pending.count, count)
+            pending.append(contentsOf: UnsafeBufferPointer(start: ptr, count: take))
+            offset += take
+            if pending.count == 64 {
+                let block = pending
+                compress(block)
+                pending.removeAll(keepingCapacity: true)
+            }
+        }
+        while offset + 64 <= count {
+            let block = Array(UnsafeBufferPointer(start: ptr.advanced(by: offset), count: 64))
+            compress(block)
+            offset += 64
+        }
+        if offset < count {
+            pending.append(contentsOf: UnsafeBufferPointer(start: ptr.advanced(by: offset), count: count - offset))
+        }
+    }
+
+    mutating func finalize() -> [UInt8] {
+        let bitLength = byteCount &* 8
+        pending.append(0x80)
+        if pending.count > 56 {
+            pending.append(contentsOf: [UInt8](repeating: 0, count: 64 - pending.count))
+            let block = pending
+            compress(block)
+            pending.removeAll(keepingCapacity: true)
+        }
+        pending.append(contentsOf: [UInt8](repeating: 0, count: 56 - pending.count))
+        var lenBE = bitLength.bigEndian
+        withUnsafeBytes(of: &lenBE) { pending.append(contentsOf: $0) }
+        let lastBlock = pending
+        compress(lastBlock)
+        pending.removeAll(keepingCapacity: true)
+        var out: [UInt8] = []
+        out.reserveCapacity(20)
+        for word in state {
+            out.append(UInt8((word >> 24) & 0xFF))
+            out.append(UInt8((word >> 16) & 0xFF))
+            out.append(UInt8((word >> 8) & 0xFF))
+            out.append(UInt8(word & 0xFF))
+        }
+        return out
+    }
+
+    private mutating func compress(_ block: [UInt8]) {
+        var w = [UInt32](repeating: 0, count: 80)
+        for i in 0..<16 {
+            let b = i * 4
+            w[i] = (UInt32(block[b]) << 24) | (UInt32(block[b + 1]) << 16) | (UInt32(block[b + 2]) << 8) | UInt32(block[b + 3])
+        }
+        for i in 16..<80 {
+            w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+        }
+        var a = state[0], b = state[1], c = state[2], d = state[3], e = state[4]
+        for i in 0..<80 {
+            let f: UInt32, k: UInt32
+            switch i {
+            case 0..<20: f = (b & c) | (~b & d); k = 0x5A827999
+            case 20..<40: f = b ^ c ^ d; k = 0x6ED9EBA1
+            case 40..<60: f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC
+            default: f = b ^ c ^ d; k = 0xCA62C1D6
+            }
+            let temp = rotl(a, 5) &+ f &+ e &+ k &+ w[i]
+            e = d; d = c; c = rotl(b, 30); b = a; a = temp
+        }
+        state[0] &+= a; state[1] &+= b; state[2] &+= c; state[3] &+= d; state[4] &+= e
+    }
+
+    private func rotl(_ x: UInt32, _ n: UInt32) -> UInt32 {
+        (x << n) | (x >> (32 - n))
     }
 }
 
@@ -420,11 +786,20 @@ enum IndEvidenceWriter {
                             summary: [String: Any],
                             cleanup: [String: Any]) throws {
         try prepareFreshDirectory(dir)
+        // 身份来源不可信时，落盘 summary 自身也不能把干净断言谎报为整包 pass（离线复核按同一规则给出 unverified）。
+        var summaryOut = summary
+        let shaSource = (manifest["shaSource"] as? String) ?? "missing"
+        let baselineSHA = (manifest["baselineSHA"] as? String) ?? ""
+        let identityTrusted = IndRunIdentity.isTrustedEvidenceSource(shaSource)
+            && !baselineSHA.isEmpty && baselineSHA != "unknown"
+        if !identityTrusted, (summaryOut["verdict"] as? String) == IndVerifyVerdict.pass.rawValue {
+            summaryOut["verdict"] = IndVerifyVerdict.unverified.rawValue
+        }
         try writeJSON(manifest, name: "manifest.json", into: dir)
         try writeFile(eventsData, name: "events.jsonl", into: dir)
         try writeFile(assertionsData, name: "assertions.jsonl", into: dir)
         try writeJSON(faultTimeline, name: "fault-timeline.json", into: dir)
         try writeJSON(cleanup, name: "cleanup.json", into: dir)
-        try writeJSON(summary, name: "summary.json", into: dir)
+        try writeJSON(summaryOut, name: "summary.json", into: dir)
     }
 }
