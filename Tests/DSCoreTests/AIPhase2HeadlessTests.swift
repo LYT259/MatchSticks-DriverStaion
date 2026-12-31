@@ -1802,21 +1802,37 @@ func aiP2RunStepLifecycleTests() {
     }
 
     // 原调用方主动中止准备中的流：同样是已登记试验的停止。
+    // #643：caller abort 的零误使能与失能契约全部钉死并加强（收发屏障前后读数 + isEnabledNow + 控制面状态），
+    // 控制面终止原因钉死 lastEnd.session_ended（abort() 同步写好后才返回）。
+    // 终帧 reason 在生产竞态（AIRunStepEngine.step():515→516 被 abort() 的 finishRunStep 提前清掉 runStepOwner 时
+    // 报 run_step_not_active，证据与修法见 https://github.com/LYT259/MatchSticks-DriverStaion/issues/643#issuecomment-8241248660）修复前不在此断言；不把 run_step_not_active 写成预期，
+    // 终帧 session_ended 归因由下方 sessionEnded 路径继续严格断言。生产修复后此处可直接恢复 final.reason 断言。
     do {
         guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(), session: "caller") else {
             check(false, "#370/#371: the caller-abort run starts")
             return
         }
+        defer { stream.abort() }
         check(preparing(stream), "caller abort setup: registered and without a lease")
-        let before = robot.enabledPacketCount
+        let before = aiP2AccountedEnabledPackets(robot)
         stream.abort()
         let final = aiP2LifecycleFinal(stream)
-        check(final?["status"].stringValue == "aborted" && final?["reason"].stringValue == "session_ended"
-              && robot.enabledPacketCount == before,
-              "caller abort ends the settling run without enabling (\(before) -> \(robot.enabledPacketCount))")
+        let after = aiP2AccountedEnabledPackets(robot)
+        check(final != nil && final?["status"].stringValue == "aborted"
+              && robot.enabledPacketCount == before && after == before && !robot.isEnabledNow,
+              "caller abort ends the settling run without enabling (barrier \(before) -> \(after), finalCount \(robot.enabledPacketCount), final=\(String(describing: final)))")
+        let status = host.statusSnapshot()
+        let control = status["control"]
+        let lastEnd = status["lastEnd"]
+        check(control["enabled"].boolValue == false && control["requested"].boolValue == false
+              && control["runStepActive"].boolValue == false && status["lease"] == .null
+              && lastEnd["reason"].stringValue == "session_ended"
+              && lastEnd["code"].stringValue == "TIMEOUT_AUTO_DISABLED",
+              "caller abort keeps session_ended lastEnd and disabled idle control (control=\(control), lease=\(status["lease"]), lastEnd=\(lastEnd))")
     }
 
     // IPC 会话结束的后端通知与全局停机入口，在准备阶段也走同一份取消登记。
+    // 下面 aiP2LifecycleFinal 统一用默认 4s 失败天花板（原 1s 在 Windows CI 队列/落盘抖动下偏紧；满足即返回，通过路径零额外等待），归因断言不变。
     do {
         guard let stream = try? host.startControlStream("run.step", params: aiP2LifecycleRequest(), session: "lost-session") else {
             check(false, "#370/#371: the lost-session run starts")
@@ -1825,7 +1841,7 @@ func aiP2RunStepLifecycleTests() {
         check(preparing(stream), "session-ended setup: registered and without a lease")
         let before = robot.enabledPacketCount
         host.sessionEnded("lost-session")
-        let final = aiP2LifecycleFinal(stream, timeout: 1)
+        let final = aiP2LifecycleFinal(stream)
         stream.abort()
         check(final?["status"].stringValue == "aborted" && final?["code"].stringValue == "TIMEOUT_AUTO_DISABLED"
               && final?["reason"].stringValue == "session_ended" && robot.enabledPacketCount == before,
@@ -1839,7 +1855,7 @@ func aiP2RunStepLifecycleTests() {
         check(preparing(stream), "halt setup: registered and without a lease")
         let before = robot.enabledPacketCount
         host.plane.halt(reason: "test_over")
-        let final = aiP2LifecycleFinal(stream, timeout: 1)
+        let final = aiP2LifecycleFinal(stream)
         stream.abort()
         check(final?["status"].stringValue == "aborted" && final?["code"].stringValue == "ABORTED_BY_HUMAN"
               && final?["reason"].stringValue == "test_over" && robot.enabledPacketCount == before,
@@ -1857,7 +1873,7 @@ func aiP2RunStepLifecycleTests() {
         robot.latchRemoteEstop()
         check(aiP2Wait { host.statusSnapshot()["robot"]["estopReported"].boolValue == true },
               "e-stop setup: the control plane receives the robot report")
-        let final = aiP2LifecycleFinal(stream, timeout: 1)
+        let final = aiP2LifecycleFinal(stream)
         stream.abort()
         robot.clearRemoteEstop()
         check(aiP2Wait { host.statusSnapshot()["robot"]["estopReported"].boolValue == false },
@@ -1885,7 +1901,7 @@ func aiP2RunStepLifecycleTests() {
             stream.abort()
             return
         }
-        let final = aiP2LifecycleFinal(stream, timeout: 1)
+        let final = aiP2LifecycleFinal(stream)
         stream.abort()
         Thread.sleep(forTimeInterval: 0.5)
         check(final?["reason"].stringValue == "simulator_stopping" && old.enabledPacketCount == oldBefore

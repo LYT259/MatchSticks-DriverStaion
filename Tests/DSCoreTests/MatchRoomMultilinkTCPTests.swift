@@ -109,25 +109,54 @@ func matchRoomMultilinkTCPVersionIsolationTests() {
 }
 
 func matchRoomMultilinkTCPLinkLossRejoinTests() {
+    runTCPLinkLossRejoinScenario(firstKind: .ethernet)
+    runTCPLinkLossRejoinScenario(firstKind: .wifi)
+}
+
+private func runTCPLinkLossRejoinScenario(firstKind: MatchRoomMultilinkPath.Kind) {
+    let secondKind: MatchRoomMultilinkPath.Kind = firstKind == .ethernet ? .wifi : .ethernet
     let host = tcpTestHost()
     let member = tcpTestMember()
-    let classifier = TCPTestPathClassifier([.ethernet, .wifi, .ethernet])
+    // 与下面「先接哪条」一致的期望分类顺序；因果屏障保证消费顺序严格等于这个数组
+    let kinds: [MatchRoomMultilinkPath.Kind] = firstKind == .ethernet
+        ? [.ethernet, .wifi, .ethernet] : [.wifi, .ethernet, .ethernet]
+    let classifier = TCPTestPathClassifier(kinds)
     let server = MatchRoomVersionedHostTransport(binding: .loopback, port: 0, multilink: host,
                                                 pathClassifier: classifier.classify)
     let endpoint = try! server.start()
-    let ethernet = tcpTestAttach(member, endpoint: endpoint, kind: .ethernet, instance: 1)
-    let wifi = tcpTestAttach(member, endpoint: endpoint, kind: .wifi, instance: 1)
-    check(roomWireWait(6) { member.localMemberID == tcpTestMemberID
-          && host.pathSnapshots(for: tcpTestMemberID).filter { $0.state == .available }.count == 2 },
-          "P3 two real TCP paths are simultaneously associated")
+    let first = tcpTestAttach(member, endpoint: endpoint, kind: firstKind, instance: 1)
+    // #638：pathClassifier 在每条连接独立的 RoomVersionGate 线程里并发调用；回环上入参接口相同，
+    // FIFO 分类器只能保证出队顺序等于调用先后。必须先等第一条已按 firstKind 分类并关联（FIFO 首项已被它消费），
+    // 再发起第二条连接，消除「host 的 .wifi 绑到客户端 ethernet socket」的分类顺序竞态。
+    let firstClassified = roomWireWait(6) {
+        host.pathSnapshots(for: tcpTestMemberID).contains {
+            $0.link.kind == firstKind && $0.state == .available
+        }
+    }
+    check(firstClassified,
+          "P3 first TCP path classified and associated before second connects (first=\(firstKind), hostPaths=\(host.pathSnapshots(for: tcpTestMemberID)))")
+    let second = tcpTestAttach(member, endpoint: endpoint, kind: secondKind, instance: 1)
+    let ethernet = firstKind == .ethernet ? first : second
+    let wifi = firstKind == .wifi ? first : second
+    check(roomWireWait(6) {
+        let paths = host.pathSnapshots(for: tcpTestMemberID)
+        return member.localMemberID == tcpTestMemberID
+            && paths.filter { $0.state == .available }.count == 2
+            && paths.contains { $0.link.kind == .ethernet && $0.state == .available }
+            && paths.contains { $0.link.kind == .wifi && $0.state == .available }
+    }, "P3 two real TCP paths are simultaneously associated (first=\(firstKind), hostPaths=\(host.pathSnapshots(for: tcpTestMemberID)))")
     let match = tcpTestReadyMatch(host, member)
     check(host.update(match, kind: .matchStart, at: MatchRoomSystemClock().now())
           && roomWireWait(2) { member.localSnapshot?.participatingMatchID == match.matchID },
           "P3 TCP match reaches the member")
     wifi.close()
-    check(roomWireWait(2) { host.pathSnapshots(for: tcpTestMemberID).first {
-        $0.link.kind == .wifi && $0.state == .down
-    } != nil }, "P3 real Wi-Fi socket closes independently")
+    // 事件驱动链路：wifi.close() 在返回前已 shutdown(SHUT_RDWR)，host 读线程 poll 一醒即 removeLink 置 .down（0 次 poll tick），
+    // 2s 上界保持原值；同时核对 host 侧 Ethernet 链路仍 .available 与 member 比赛未丢（#638）
+    check(roomWireWait(2) {
+        let paths = host.pathSnapshots(for: tcpTestMemberID)
+        return paths.contains { $0.link.kind == .wifi && $0.state == .down }
+            && paths.contains { $0.link.kind == .ethernet && $0.state == .available }
+    }, "P3 real Wi-Fi socket closes independently (first=\(firstKind), hostPaths=\(host.pathSnapshots(for: tcpTestMemberID)), memberPaths=\(member.pathSnapshots()))")
     check(member.localSnapshot?.participatingMatchID == match.matchID,
           "P3 one real socket loss preserves the session over the other path")
     ethernet.close()
