@@ -303,6 +303,7 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
 
     private var peerDirectory: [MatchRoomMemberID: RoomV2PeerIdentity] = [:]
     private var peerReports: [MatchRoomMemberID: RoomV2PeerReportInput] = [:]
+    private var hostPeerAttachments: [MatchRoomMemberID: (membershipID: MatchRoomMultilinkProtocol.MembershipID, attachmentID: UInt64)] = [:]
     private var p7ExporterValue: RoomP7EvidenceExporter?
 
     // P7 结构化变化去重状态（避免重复 poll 刷出重复的 station/ready/state/link/presence 事件）
@@ -549,6 +550,7 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
                 nextHostInstanceByKind.removeAll()
                 resetP7TrackersLocked()
                 peerReports.removeAll()
+                hostPeerAttachments.removeAll()
             }
 
             safetyAdapter.setTransportPort(MatchRoomMultilinkSafetyPort(host: hostAdapter))
@@ -632,6 +634,7 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
                 nextHostInstanceByKind.removeAll()
                 resetP7TrackersLocked()
                 peerReports.removeAll()
+                hostPeerAttachments.removeAll()
             }
 
             safetyAdapter.setTransportPort(MatchRoomMultilinkSafetyPort(member: memberAdapter))
@@ -908,6 +911,7 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
         withStateLock {
             peerReports.removeValue(forKey: memberID)
             peerDirectory.removeValue(forKey: memberID)
+            hostPeerAttachments.removeValue(forKey: memberID)
         }
         syncP7FromSnapshot(host.projectionSnapshot())
     }
@@ -1185,6 +1189,7 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
             lastAdapterPollAt = nil
             nextMemberInstanceByKind.removeAll()
             nextHostInstanceByKind.removeAll()
+            hostPeerAttachments.removeAll()
             resetP7TrackersLocked()
             return (previous, conns, retired)
         }
@@ -1226,17 +1231,54 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
 
     // MARK: - 私有：P3 效果消费（房主端与成员端）
 
+    /// 判定对端是否仍具备房主 Space 全场急停转发的传输可达性（与 P5 大厅修订确认 / 展示新鲜度严格分域）：
+    /// - `.online` 与 `.unknown`（大厅修订刚递增、在途旧修订心跳尚未回显确认但心跳仍新鲜）只要仍持有 `.available` 路径，
+    ///   就必须留在房主急停扇出目标集合中，绝不能因修订号瞬时未确认而被踢出急停转发（Issue #688）；
+    /// - `.offline`、`.protocolConflict` 或已无任何 `.available` 路径的对端不得视为急停转发可达。
+    private static func isPeerReachableForEmergencyRelay(
+        _ peerSnapshot: MatchRoomMultilinkPeerSnapshot,
+        paths: [MatchRoomMultilinkPath.Snapshot]
+    ) -> Bool {
+        switch peerSnapshot.presence {
+        case .online, .unknown:
+            return paths.contains(where: { $0.state == .available })
+        case .offline, .protocolConflict:
+            return false
+        }
+    }
+
     private func handleHostEffects(_ effects: [MatchRoomMultilinkEffect]) {
         guard case .host(let host, _) = currentAdapter() else { return }
         let snapshot = host.projectionSnapshot()
 
-        // 0) 同步所有已认证成员到 P4 安全适配层，确保急停来源验证表实时完整。
+        // 0) 同步所有已认证成员到 P4 安全适配层，确保急停来源验证表与扇出目标实时完整。
+        //    此处 `online` 仅表示急停扇出的传输可达性，绝不改变 P5 投影对 `.unknown` / `.offline` 的诚实降级。
         for (memberID, peerSnap) in snapshot.peerSnapshots where memberID != .host {
+            let paths = snapshot.pathSnapshots[memberID] ?? []
+            let relayReachable = Self.isPeerReachableForEmergencyRelay(peerSnap, paths: paths)
+            let previous = withStateLock { () -> (membershipID: MatchRoomMultilinkProtocol.MembershipID, attachmentID: UInt64)? in
+                let prev = hostPeerAttachments[memberID]
+                if relayReachable || prev == nil || prev!.membershipID != peerSnap.membershipID {
+                    hostPeerAttachments[memberID] = (membershipID: peerSnap.membershipID, attachmentID: peerSnap.attachmentID)
+                }
+                return prev
+            }
+            let isRejoin = relayReachable
+                && previous != nil
+                && previous!.membershipID == peerSnap.membershipID
+                && peerSnap.attachmentID > previous!.attachmentID
+
             safetyAdapter.registerPeer(
                 memberID: memberID,
                 membershipID: MatchRoomMembershipID(peerSnap.membershipID),
-                online: peerSnap.presence == .online
+                online: relayReachable
             )
+            if isRejoin {
+                _ = safetyAdapter.onHostPeerReconnected(
+                    memberID: memberID,
+                    membershipID: MatchRoomMembershipID(peerSnap.membershipID)
+                )
+            }
         }
 
         var localDisabledInBatch = false
