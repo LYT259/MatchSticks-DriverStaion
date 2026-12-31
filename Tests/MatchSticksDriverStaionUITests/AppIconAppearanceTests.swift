@@ -83,6 +83,76 @@ func appIconAppearanceTests(_ check: @MainActor (@autoclosure () -> Bool, String
         check(AppIconArtwork.image(fileName: "rogue-icon", bundle: artworkBundle) == nil &&
               AppIconArtwork.image(fileName: "rogue-icon", bundle: artworkBundle) == nil,
               "refused and missing lookups stay nil — nothing poisoned ever enters the cache")
+
+        // ===== B2/C-wireless. 联机模式无线双摇杆四图白名单、隔离与缓存 =====
+        check(AppIconArtwork.wirelessWhitelist == ["wireless-day", "wireless-night", "wireless-mono-day", "wireless-mono-night"],
+              "the wireless icon artwork whitelist is exactly the four bundled wireless files")
+        check(AppIconArtwork.wirelessFileName(style: .color, dark: false) == "wireless-day" &&
+              AppIconArtwork.wirelessFileName(style: .color, dark: true) == "wireless-night" &&
+              AppIconArtwork.wirelessFileName(style: .monochrome, dark: false) == "wireless-mono-day" &&
+              AppIconArtwork.wirelessFileName(style: .monochrome, dark: true) == "wireless-mono-night",
+              "each style/darkness pair maps to its wireless artwork file")
+        // 必须先拷贝完资源再实例化 Bundle（Foundation.Bundle 会在首次查询后缓存目录索引）
+        let fullBundleDirectory = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("MatchSticks-DriverStaion-appicon-full-\(UUID().uuidString).bundle", isDirectory: true)
+        let fullResourcesDirectory = fullBundleDirectory.appendingPathComponent("Contents/Resources", isDirectory: true)
+        try? FileManager.default.createDirectory(at: fullResourcesDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fullBundleDirectory) }
+        for name in AppIconArtwork.whitelist.union(AppIconArtwork.wirelessWhitelist) {
+            try? FileManager.default.copyItem(at: iconDirectory.appendingPathComponent("\(name).png"),
+                                              to: fullResourcesDirectory.appendingPathComponent("\(name).png"))
+        }
+        try? FileManager.default.copyItem(at: iconDirectory.appendingPathComponent("app-icon-day.png"),
+                                          to: fullResourcesDirectory.appendingPathComponent("rogue-icon.png"))
+        if let fullBundle = Bundle(path: fullBundleDirectory.path) {
+            for style in IconStyle.allCases {
+                for dark in [false, true] {
+                    let image = AppIconArtwork.wirelessImage(style: style, dark: dark, bundle: fullBundle)
+                    check(image != nil && image!.size.width > 0 && image!.size.height > 0,
+                          "wireless \(style.rawValue)/dark=\(dark) artwork loads as a valid image from the bundle")
+                }
+            }
+            check(AppIconArtwork.image(fileName: "wireless-day", bundle: fullBundle) == nil,
+                  "default icon loader refuses wireless artwork names")
+            check(AppIconArtwork.wirelessImage(fileName: "app-icon-day", bundle: fullBundle) == nil &&
+                  AppIconArtwork.wirelessImage(fileName: "rogue-icon", bundle: fullBundle) == nil,
+                  "wireless icon loader refuses default and unknown artwork names")
+            let firstWireless = AppIconArtwork.wirelessImage(fileName: "wireless-day", bundle: fullBundle)
+            let secondWireless = AppIconArtwork.wirelessImage(fileName: "wireless-day", bundle: fullBundle)
+            check(firstWireless != nil && firstWireless === secondWireless,
+                  "reloading the same wireless artwork returns the identical cached NSImage")
+
+            // AppIconCenter: sidebarArtwork 在联机模式下切无线图，Dock 与 pushedFileNames 始终保持默认图；无线图缺失时回退默认图
+            let center = AppIconCenter()
+            var dockPushed: [NSImage] = []
+            center.artworkLoader = { AppIconArtwork.image(fileName: $0, bundle: fullBundle) }
+            center.wirelessArtworkLoader = { AppIconArtwork.wirelessImage(fileName: $0, bundle: fullBundle) }
+            center.systemDarkProvider = { false }
+            center.applier = { dockPushed.append($0) }
+            center.update(style: .color, mode: .light)
+            let expectedDefaultDay = AppIconArtwork.image(fileName: "app-icon-day", bundle: fullBundle)
+            let expectedWirelessDay = AppIconArtwork.wirelessImage(fileName: "wireless-day", bundle: fullBundle)
+            check(center.sidebarArtwork(isMultiplayerMode: false) === expectedDefaultDay &&
+                  center.sidebarArtwork(isMultiplayerMode: true) === expectedWirelessDay &&
+                  center.pushedFileNames == ["app-icon-day"] &&
+                  dockPushed.last === expectedDefaultDay,
+                  "AppIconCenter switches sidebarArtwork to wireless in multiplayer mode without altering Dock icon")
+            center.update(style: .monochrome, mode: .dark)
+            let expectedDefaultMonoDark = AppIconArtwork.image(fileName: "app-icon-mono-night", bundle: fullBundle)
+            let expectedWirelessMonoDark = AppIconArtwork.wirelessImage(fileName: "wireless-mono-night", bundle: fullBundle)
+            check(center.sidebarArtwork(isMultiplayerMode: false) === expectedDefaultMonoDark &&
+                  center.sidebarArtwork(isMultiplayerMode: true) === expectedWirelessMonoDark &&
+                  center.pushedFileNames == ["app-icon-day", "app-icon-mono-night"] &&
+                  dockPushed.last === expectedDefaultMonoDark,
+                  "changing style/appearance updates both default and wireless sidebar artworks while keeping Dock default")
+            center.wirelessArtworkLoader = { _ in nil }
+            center.reapply()
+            check(center.wirelessArtwork == nil &&
+                  center.sidebarArtwork(isMultiplayerMode: true) === expectedDefaultMonoDark,
+                  "missing wireless artwork safely falls back to the default artwork in sidebar")
+        } else {
+            check(false, "full artwork test bundle loads")
+        }
     } else {
         check(false, "test artwork bundles load")
     }

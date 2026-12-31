@@ -100,9 +100,9 @@ func driverStationBrandTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let rootSource = (try? String(contentsOf: repositoryRoot.appendingPathComponent(
         "Sources/MatchSticksDriverStaion/MatchSticksDriverStaionApp.swift"), encoding: .utf8)) ?? ""
-    check(rootSource.contains("DriverStationBrandView(model: model)") &&
+    check(rootSource.contains("DriverStationBrandView(model: model, isMultiplayerMode: room.isInRoom)") &&
           !rootSource.contains("tr(\"机器人驾驶台\")"),
-          "the actual sidebar embeds the branded view and no longer translates the old subtitle")
+          "the actual sidebar embeds the branded view bound to multiplayer room state and no longer translates the old subtitle")
 
     let suiteName = TestSettingsSuite.register("org.ghfrc.driverstation.test.brand.startup")
     let defaults = UserDefaults(suiteName: suiteName)!
@@ -138,6 +138,7 @@ func driverStationBrandTests(_ check: @MainActor (@autoclosure () -> Bool, Strin
     }
     sidebarLayoutAndClippingTests(check)
     desktopLayoutGeometryTests(check)
+    multiplayerSidebarBrandIconTests(check)
 }
 
 // MARK: - #361 侧栏布局、真实 2x 像素裁切与动态缩放回归
@@ -1267,4 +1268,255 @@ func desktopLayoutGeometryTests(_ check: @MainActor (@autoclosure () -> Bool, St
         bundlePath: "/Applications/MatchSticks Driver Station.app"
     )
     renderCase(label: "ai-1040x740-\(primaryTag)-chrome-stress-light", size: CGSize(width: 1040, height: 740), scheme: .light, language: primaryLang, page: .ai, model: connModel, badge: .downloading(84), acceptance: hooked)
+}
+
+// MARK: - 联机模式左侧栏品牌图标切换回归（含真实 RootView + 8 张校准图稿像素核对与 2x 截图导出）
+
+@MainActor
+private func multiplayerSidebarBrandIconTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let brandRed = NSColor.red
+    let brandBlue = NSColor.blue
+    let brandGreen = NSColor.green
+    let brandYellow = NSColor.yellow
+
+    func solid(_ color: NSColor) -> NSImage {
+        NSImage(size: NSSize(width: 8, height: 8), flipped: false) { rect in
+            color.setFill()
+            rect.fill()
+            return true
+        }
+    }
+
+    let defaultColor = solid(brandRed)
+    let defaultMono = solid(brandBlue)
+    let wirelessColor = solid(brandGreen)
+    let wirelessMono = solid(brandYellow)
+
+    // 1. 合成色块像素级验证：默认 <-> 联机切换、彩色/单色联动、布局零偏移、Dock 保持默认图标
+    let suite = TestSettingsSuite.make("org.ghfrc.driverstation.test.brand.wireless")
+    defer { suite.delete() }
+    let model = DSModel(settingsDefaults: suite.defaults, persistenceEnabled: false)
+    var dockImage: NSImage?
+    model.appIconCenter.artworkLoader = { $0 == "app-icon-day" ? defaultColor : defaultMono }
+    model.appIconCenter.wirelessArtworkLoader = { $0 == "wireless-day" ? wirelessColor : wirelessMono }
+    model.appIconCenter.applier = { dockImage = $0 }
+    model.iconStyle = .color
+    model.iconAppearance = .light
+    model.appearanceMode = .light
+
+    let host = NSHostingView(rootView: DriverStationBrandView(model: model, isMultiplayerMode: false).background(DSTheme.sidebar))
+    let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 176, height: 150),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
+    window.contentView = host
+    host.frame = CGRect(x: 0, y: 0, width: 176, height: 150)
+    window.isReleasedWhenClosed = false
+    defer {
+        window.contentView = nil
+        window.close()
+    }
+
+    func snapHost() -> NSBitmapImageRep? {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return nil }
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        return bitmap
+    }
+
+    guard let defaultSnap = snapHost(),
+          let defaultBounds = brandColorBounds(in: defaultSnap, matching: brandRed) else {
+        check(false, "wireless brand: default mode renders default color icon")
+        return
+    }
+    check(dockImage === defaultColor, "wireless brand: Dock uses default color icon before multiplayer")
+
+    host.rootView = DriverStationBrandView(model: model, isMultiplayerMode: true).background(DSTheme.sidebar)
+    guard let multiplayerSnap = snapHost(),
+          let wirelessBounds = brandColorBounds(in: multiplayerSnap, matching: brandGreen) else {
+        check(false, "wireless brand: entering multiplayer switches sidebar icon to wireless artwork")
+        return
+    }
+    check(wirelessBounds.top == defaultBounds.top && wirelessBounds.bottom == defaultBounds.bottom,
+          "wireless brand: switching to wireless icon keeps exact vertical bounds without layout shift")
+    check(dockImage === defaultColor && model.appIconCenter.pushedFileNames.allSatisfy { $0.hasPrefix("app-icon-") },
+          "wireless brand: entering multiplayer does not alter Dock icon")
+
+    model.iconStyle = .monochrome
+    guard let multiplayerMonoSnap = snapHost(),
+          let wirelessMonoBounds = brandColorBounds(in: multiplayerMonoSnap, matching: brandYellow) else {
+        check(false, "wireless brand: changing iconStyle in multiplayer renders monochrome wireless artwork")
+        return
+    }
+    check(wirelessMonoBounds.top == defaultBounds.top && wirelessMonoBounds.bottom == defaultBounds.bottom,
+          "wireless brand: monochrome wireless artwork keeps exact vertical bounds")
+    check(dockImage === defaultMono, "wireless brand: Dock follows monochrome default artwork while sidebar shows monochrome wireless")
+
+    host.rootView = DriverStationBrandView(model: model, isMultiplayerMode: false).background(DSTheme.sidebar)
+    guard let backToDefaultSnap = snapHost(),
+          brandColorBounds(in: backToDefaultSnap, matching: brandBlue) != nil else {
+        check(false, "wireless brand: exiting multiplayer restores default monochrome icon")
+        return
+    }
+
+    // 2. 端到端 RootView + PracticeRoomState + 真实 8 张校准 PNG 像素差异与恢复核对
+    let repositoryRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let iconsDir = repositoryRoot.appendingPathComponent("Sources/MatchSticksDriverStaion/Resources/AppIcons")
+    let previousSkipChrome = ProcessInfo.processInfo.environment["MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY"]
+    setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", "1", 1)
+    defer {
+        if let previousSkipChrome {
+            setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", previousSkipChrome, 1)
+        } else {
+            unsetenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY")
+        }
+    }
+
+    let snapshotDir: URL? = ProcessInfo.processInfo.environment["MATCHSTICKS_DS_WIRELESS_BRAND_SNAPSHOT_DIR"].flatMap { raw in
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let url = URL(fileURLWithPath: trimmed, isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    let rootSuite = TestSettingsSuite.make("org.ghfrc.driverstation.test.brand.wireless.root")
+    defer { rootSuite.delete() }
+    let rootModel = DSModel(settingsDefaults: rootSuite.defaults, persistenceEnabled: false) { center in
+        center.artworkLoader = { NSImage(contentsOf: iconsDir.appendingPathComponent("\($0).png")) }
+        center.wirelessArtworkLoader = { NSImage(contentsOf: iconsDir.appendingPathComponent("\($0).png")) }
+        center.systemDarkProvider = { false }
+        center.applier = { _ in }
+    }
+    rootModel.teamNumber = 2590
+    rootModel.iconStyle = .color
+    rootModel.iconAppearance = .light
+
+    let rootSize = CGSize(width: 1040, height: 740)
+    func capture2x(_ hosting: NSView, _ win: NSWindow, snapshotName: String? = nil) -> NSBitmapImageRep? {
+        win.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        win.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int(rootSize.width * 2),
+            pixelsHigh: Int(rootSize.height * 2),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ), let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        ctx.cgContext.scaleBy(x: 2, y: 2)
+        hosting.displayIgnoringOpacity(hosting.bounds, in: ctx)
+        NSGraphicsContext.restoreGraphicsState()
+        if let snapshotDir, let snapshotName, let data = rep.representation(using: .png, properties: [:]) {
+            try? data.write(to: snapshotDir.appendingPathComponent("\(snapshotName)@2x.png"))
+        }
+        return rep
+    }
+
+    func renderRoot2x(page: RootView.Page, scheme: ColorScheme, inMultiplayer: Bool, snapshotName: String? = nil) -> NSBitmapImageRep? {
+        let localRoom = PracticeRoomState()
+        if inMultiplayer { localRoom.enterPreviewMode() }
+        defer { localRoom.shutdown() }
+        let rootView = RootView(model: rootModel, updates: UpdateCenter(), windowFlow: DriverStationWindowFlow(),
+                                initialPage: page, room: localRoom)
+            .environment(\.colorScheme, scheme)
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.sizingOptions = []
+        let win = NSWindow(contentRect: NSRect(origin: NSPoint(x: -20_000, y: -20_000), size: rootSize),
+                           styleMask: .borderless, backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        win.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        win.contentView = hosting
+        defer {
+            win.contentView = nil
+            win.close()
+        }
+        return capture2x(hosting, win, snapshotName: snapshotName)
+    }
+
+    // 对比顶部左侧栏品牌图标 2x 区域（x: 130..<262, y: 50..<176）像素变化率
+    func iconRegionDiffCount(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep) -> Int {
+        var diffs = 0
+        for y in 50..<176 {
+            for x in 130..<262 {
+                if let ca = a.colorAt(x: x, y: y), let cb = b.colorAt(x: x, y: y) {
+                    let delta = abs(ca.redComponent - cb.redComponent)
+                        + abs(ca.greenComponent - cb.greenComponent)
+                        + abs(ca.blueComponent - cb.blueComponent)
+                    if delta > 0.15 { diffs += 1 }
+                }
+            }
+        }
+        return diffs
+    }
+
+    // 2a. 同一存活 RootView 内活体切换：默认 -> 进入联机模式 -> 退出联机模式（不重建窗口，直接验证 @Observable 实时刷新）
+    let liveRoom = PracticeRoomState()
+    let liveRoot = RootView(model: rootModel, updates: UpdateCenter(), windowFlow: DriverStationWindowFlow(),
+                            initialPage: .operation, room: liveRoom)
+        .environment(\.colorScheme, .light)
+    let liveHosting = NSHostingView(rootView: liveRoot)
+    liveHosting.sizingOptions = []
+    let liveWin = NSWindow(contentRect: NSRect(origin: NSPoint(x: -20_000, y: -20_000), size: rootSize),
+                           styleMask: .borderless, backing: .buffered, defer: false)
+    liveWin.isReleasedWhenClosed = false
+    liveWin.appearance = NSAppearance(named: .aqua)
+    liveWin.contentView = liveHosting
+    defer {
+        liveWin.contentView = nil
+        liveWin.close()
+        liveRoom.shutdown()
+    }
+
+    check(!liveRoom.isInRoom, "wireless root: room initially outside multiplayer mode")
+    guard let beforeRoomOnOp = capture2x(liveHosting, liveWin, snapshotName: "brand-default-op-light") else {
+        check(false, "wireless root: renders default state snapshot")
+        return
+    }
+
+    liveRoom.enterPreviewMode()
+    check(liveRoom.isInRoom, "wireless root: entering preview room activates multiplayer mode")
+    guard let inRoomOnOp = capture2x(liveHosting, liveWin, snapshotName: "brand-wireless-op-light") else {
+        check(false, "wireless root: renders live multiplayer snapshot on Operation page")
+        return
+    }
+    let switchDiff = iconRegionDiffCount(beforeRoomOnOp, inRoomOnOp)
+    check(switchDiff > 1500,
+          "wireless root: entering multiplayer room visibly changes sidebar brand icon pixels on Operation page (diff=\(switchDiff))")
+
+    liveRoom.exitPreviewMode()
+    check(!liveRoom.isInRoom, "wireless root: exiting room deactivates multiplayer mode")
+    guard let afterExitOnOp = capture2x(liveHosting, liveWin, snapshotName: "brand-restored-op-light") else {
+        check(false, "wireless root: renders restored default snapshot")
+        return
+    }
+    check(iconRegionDiffCount(beforeRoomOnOp, afterExitOnOp) == 0,
+          "wireless root: exiting multiplayer room restores default brand icon pixel-for-pixel")
+
+    // 2b. 独立页面/外观对照：未入房入口页保持默认；入房后 Room 与 Operation 页图标完全一致；深色与单色正常渲染
+    guard let beforeRoomOnRoomEntry = renderRoot2x(page: .room, scheme: .light, inMultiplayer: false, snapshotName: "brand-default-room-entry-light"),
+          let inRoomOnRoom = renderRoot2x(page: .room, scheme: .light, inMultiplayer: true, snapshotName: "brand-wireless-room-light") else {
+        check(false, "wireless root: renders room entry and multiplayer room snapshots")
+        return
+    }
+    check(iconRegionDiffCount(beforeRoomOnOp, beforeRoomOnRoomEntry) == 0,
+          "wireless root: viewing Multiplayer entry page before joining/creating room keeps default brand icon")
+    check(iconRegionDiffCount(inRoomOnRoom, inRoomOnOp) == 0,
+          "wireless root: wireless sidebar brand icon stays identical across Room and Operation pages while in room")
+
+    rootModel.iconAppearance = .dark
+    let inRoomDark = renderRoot2x(page: .room, scheme: .dark, inMultiplayer: true, snapshotName: "brand-wireless-room-dark")
+    check(inRoomDark != nil, "wireless root: renders dark wireless sidebar snapshot")
+    rootModel.iconStyle = .monochrome
+    rootModel.iconAppearance = .light
+    let inRoomMono = renderRoot2x(page: .room, scheme: .light, inMultiplayer: true, snapshotName: "brand-wireless-room-mono-light")
+    check(inRoomMono != nil, "wireless root: renders monochrome wireless sidebar snapshot")
+    rootModel.iconAppearance = .dark
+    let inRoomMonoDark = renderRoot2x(page: .room, scheme: .dark, inMultiplayer: true, snapshotName: "brand-wireless-room-mono-dark")
+    check(inRoomMonoDark != nil, "wireless root: renders monochrome dark wireless sidebar snapshot")
 }

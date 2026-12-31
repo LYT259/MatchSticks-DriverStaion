@@ -6,6 +6,10 @@ import iconDay from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIc
 import iconNight from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-night.png";
 import iconMonoDay from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-mono-day.png";
 import iconMonoNight from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/app-icon-mono-night.png";
+import wirelessDay from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/wireless-day.png";
+import wirelessNight from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/wireless-night.png";
+import wirelessMonoDay from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/wireless-mono-day.png";
+import wirelessMonoNight from "../../../../Sources/MatchSticksDriverStaion/Resources/AppIcons/wireless-mono-night.png";
 
 export type Page = "operation" | "room" | "ai" | "setup" | "joysticks" | "mac" | "robot" | "camera" | "messages" | "permissions" | "settings";
 export type IconStyle = "color" | "monochrome";
@@ -30,12 +34,33 @@ export function pageTitle(page: Page): string {
   return PAGES.find((p) => p.id === page)?.title() ?? "";
 }
 
-/** DriverStationBrandView: app icon (style × system appearance, same four artworks as AppIconArtwork). */
-export function Brand({ iconStyle = "color", systemDark = false }: { iconStyle?: IconStyle; systemDark?: boolean }) {
-  const icon = iconStyle === "monochrome" ? (systemDark ? iconMonoNight : iconMonoDay) : (systemDark ? iconNight : iconDay);
+export function isMultiplayerSidebarMode(room?: RoomStatus): boolean {
+  return Boolean(room && (room.role !== "none" || room.stage !== "idle"));
+}
+
+export function resolveSidebarBrandIcon(
+  iconStyle: IconStyle = "color",
+  systemDark = false,
+  multiplayer = false,
+): string {
+  if (multiplayer) {
+    return iconStyle === "monochrome"
+      ? (systemDark ? wirelessMonoNight : wirelessMonoDay)
+      : (systemDark ? wirelessNight : wirelessDay);
+  }
+  return iconStyle === "monochrome"
+    ? (systemDark ? iconMonoNight : iconMonoDay)
+    : (systemDark ? iconNight : iconDay);
+}
+
+/** DriverStationBrandView: app icon (style × system appearance, switching to wireless artwork in multiplayer mode). */
+export function Brand({ iconStyle = "color", systemDark = false, multiplayer = false }: {
+  iconStyle?: IconStyle; systemDark?: boolean; multiplayer?: boolean;
+}) {
+  const icon = resolveSidebarBrandIcon(iconStyle, systemDark, multiplayer);
   return (
     <div className="brand">
-      <img className="brand-icon" src={icon} alt="" />
+      <img className="brand-icon" src={icon} alt="" data-testid="brand-icon" data-icon-variant={multiplayer ? "wireless" : "default"} />
       <h1 className="brand-title">MatchSticks Driver Station</h1>
     </div>
   );
@@ -70,7 +95,7 @@ export function Sidebar({ current, onSelect, team, iconStyle, systemDark, room, 
   return (
     <nav className="sidebar">
       <div className="sidebar-scroll" data-testid="sidebar-scroll">
-        <Brand iconStyle={iconStyle} systemDark={systemDark} />
+        <Brand iconStyle={iconStyle} systemDark={systemDark} multiplayer={isMultiplayerSidebarMode(room)} />
         <div className="nav-group" data-testid="nav-group-operation">
           <h2 className="nav-group-title">{t("操作")}</h2>
           <NavRow page={by("operation")} current={current} onSelect={onSelect} />

@@ -24,8 +24,12 @@ ICON_SRC="$ROOT/Sources/MatchSticksDriverStaion/Resources/AppIcons"
 MASK="$ASSETS/baseplate-mask-1024.png"
 ORIG="$ASSETS/originals"
 
+ALL_ARTWORKS=(
+  app-icon-day.png app-icon-night.png app-icon-mono-day.png app-icon-mono-night.png
+  wireless-day.png wireless-night.png wireless-mono-day.png wireless-mono-night.png
+)
 for F in "$GEO"; do [ -f "$F" ] || { echo "test-icon-geometry.sh: 缺测量工具：$F" >&2; exit 1; }; done
-for M in app-icon-day.png app-icon-night.png app-icon-mono-day.png app-icon-mono-night.png; do
+for M in "${ALL_ARTWORKS[@]}"; do
   [ -f "$ICON_SRC/$M" ] || { echo "test-icon-geometry.sh: 图稿缺失：$ICON_SRC/$M" >&2; exit 1; }
 done
 
@@ -83,8 +87,8 @@ else
   bad "参考掩膜缺失：$MASK"; MASK_OK=0
 fi
 
-echo "▶ T1+T2 四张图稿：可见底板 824±4 与掩膜对齐；alpha 不越掩膜、实心区铺满、IoU≥0.995"
-for M in app-icon-day.png app-icon-night.png app-icon-mono-day.png app-icon-mono-night.png; do
+echo "▶ T1+T2 八张图稿（默认 + 联机无线）：可见底板 824±4 与掩膜对齐；alpha 不越掩膜、实心区铺满、IoU≥0.995"
+for M in "${ALL_ARTWORKS[@]}"; do
   if [ "$MASK_OK" != "1" ]; then bad "$M 跳过（掩膜未就位）"; continue; fi
   if ! measure "$ICON_SRC/$M"; then bad "$M 无法测量"; continue; fi
   SIDE="$(jget "$TMP/m.json" 'd["visibleSide"]')"
@@ -120,15 +124,15 @@ for M in app-icon-day.png app-icon-night.png app-icon-mono-day.png app-icon-mono
   fi
 done
 
-echo "▶ T3 normalize 可重复：从原稿再生四稿逐字节一致"
+echo "▶ T3 normalize 可重复：从原稿再生八稿逐字节一致"
 if [ -f "$CAL" ]; then
   REGEN_OK=1
-  for M in app-icon-day.png app-icon-night.png app-icon-mono-day.png app-icon-mono-night.png; do
+  for M in "${ALL_ARTWORKS[@]}"; do
     if [ ! -f "$ORIG/$M" ]; then bad "原稿缺失：$ORIG/$M"; REGEN_OK=0; continue; fi
   done
   if [ "$REGEN_OK" = "1" ]; then
     if swift "$CAL" normalize --out "$TMP/regen" >"$TMP/cal.log" 2>&1; then
-      for M in app-icon-day.png app-icon-night.png app-icon-mono-day.png app-icon-mono-night.png; do
+      for M in "${ALL_ARTWORKS[@]}"; do
         if cmp -s "$TMP/regen/$M" "$ICON_SRC/$M"; then
           ok "$M 再生逐字节一致"
         else

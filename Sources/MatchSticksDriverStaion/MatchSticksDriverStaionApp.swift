@@ -91,16 +91,17 @@ struct RootView: View {
     /// 应用级的自动化测试实例状态；nil = 没有带验收钩子（测试与离屏基准截图的默认值）。
     let acceptance: AcceptanceInstanceContext?
 
-    @State private var room = PracticeRoomState()
+    @State private var room: PracticeRoomState
     @State private var selection: Page = .operation
 
-    /// 仅供 UI 基准截图工具（UiReferenceSnapshots）指定要渲染的页面；生产入口用默认值。
+    /// 仅供 UI 基准截图工具（UiReferenceSnapshots）及测试指定初始页面与房间状态；生产入口用默认值。
     init(model: DSModel, updates: UpdateCenter, windowFlow: DriverStationWindowFlow, initialPage: Page = .operation,
-         acceptance: AcceptanceInstanceContext? = nil) {
+         acceptance: AcceptanceInstanceContext? = nil, room: PracticeRoomState? = nil) {
         self.model = model
         self.updates = updates
         self.windowFlow = windowFlow
         self.acceptance = acceptance
+        _room = State(initialValue: room ?? PracticeRoomState())
         _selection = State(initialValue: initialPage)
     }
 
@@ -249,7 +250,7 @@ struct RootView: View {
             GeometryReader { proxy in
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 0) {
-                        DriverStationBrandView(model: model)
+                        DriverStationBrandView(model: model, isMultiplayerMode: room.isInRoom)
                             .reportSidebarFrame(.brand)
                             .padding(.horizontal, 22).padding(.top, 28).padding(.bottom, 14)
                         navGroup(tr("操作"), pages: [.operation, .setup, .usb])

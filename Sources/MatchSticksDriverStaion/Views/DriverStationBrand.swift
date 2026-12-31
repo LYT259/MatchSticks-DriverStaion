@@ -3,10 +3,12 @@ import DSCore
 
 struct DriverStationBrandView: View {
     @Bindable var model: DSModel
+    var isMultiplayerMode: Bool = false
 
     var body: some View {
         VStack(alignment: .center, spacing: 12) {
-            Image(nsImage: model.appIconCenter.artwork ?? NSApplication.shared.applicationIconImage)
+            Image(nsImage: model.appIconCenter.sidebarArtwork(isMultiplayerMode: isMultiplayerMode)
+                  ?? NSApplication.shared.applicationIconImage)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
                 .frame(width: 56, height: 56)

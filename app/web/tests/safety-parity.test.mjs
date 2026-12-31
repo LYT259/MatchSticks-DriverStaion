@@ -134,7 +134,7 @@ async function loadFrontendHarness() {
     export { referenceStatus, referenceAIFixture } from "./reference";
     export { SafetyBar } from "./shell/SafetyBar";
     export { StatusBar } from "./shell/StatusBar";
-    export { Sidebar } from "./shell/Sidebar";
+    export { Sidebar, Brand, isMultiplayerSidebarMode, resolveSidebarBrandIcon } from "./shell/Sidebar";
     export { PermissionsPage } from "./pages/PermissionsPage";
     export * as OperationModule from "./pages/OperationPage";
     export { OperationPage } from "./pages/OperationPage";
@@ -209,7 +209,10 @@ async function loadFrontendHarness() {
             }
             return { contents: "", loader: "js" };
           });
-          build.onLoad({ filter: /.*/, namespace: "mds-asset" }, () => ({ contents: `export default "";`, loader: "js" }));
+          build.onLoad({ filter: /.*/, namespace: "mds-asset" }, (args) => ({
+            contents: `export default ${JSON.stringify(args.path)};`,
+            loader: "js",
+          }));
         },
       },
     ],
@@ -1021,6 +1024,75 @@ if (HAS_NODE_MODULES) {
         assert.equal(isRestartDisabled, expectMaintDisabled, `${lang}/${stateName}: 重启机器人程序禁用态应与安全锁一致`);
         assert.equal(isRebootDisabled, expectMaintDisabled, `${lang}/${stateName}: 重启控制器禁用态应与安全锁一致`);
         assert.equal(isModeDisabled, expectModeDisabled, `${lang}/${stateName}: 驾驶模式运行态配置锁应保持生效`);
+      }
+    }
+  });
+
+  test("联机模式左侧栏品牌图标：入房/建房切换无线双摇杆图稿，其余模式保持默认图稿", async () => {
+    const { mod, render } = await harnessPromise;
+
+    // 1. 联机模式判定：未入房 / idle 为 false，任一联机角色或活动阶段为 true
+    assert.equal(mod.isMultiplayerSidebarMode(undefined), false, "缺少 room 时不是联机模式");
+    assert.equal(mod.isMultiplayerSidebarMode({ role: "none", stage: "idle" }), false, "idle + none 不是联机模式");
+    for (const activeRoom of [
+      { role: "host", stage: "hosting" },
+      { role: "host", stage: "inRoom" },
+      { role: "member", stage: "joining" },
+      { role: "member", stage: "rejoining" },
+      { role: "member", stage: "inRoom" },
+      { role: "member", stage: "hostLost" },
+      { role: "none", stage: "joining" },
+    ]) {
+      assert.equal(mod.isMultiplayerSidebarMode(activeRoom), true, `${activeRoom.role}/${activeRoom.stage} 应判为联机模式`);
+    }
+
+    // 2. 8 组合图稿映射（彩色/单色 × 浅/深 × 默认/联机）
+    const cases = [
+      ["color", false, false, "app-icon-day.png", "default"],
+      ["color", true, false, "app-icon-night.png", "default"],
+      ["monochrome", false, false, "app-icon-mono-day.png", "default"],
+      ["monochrome", true, false, "app-icon-mono-night.png", "default"],
+      ["color", false, true, "wireless-day.png", "wireless"],
+      ["color", true, true, "wireless-night.png", "wireless"],
+      ["monochrome", false, true, "wireless-mono-day.png", "wireless"],
+      ["monochrome", true, true, "wireless-mono-night.png", "wireless"],
+    ];
+    for (const [iconStyle, systemDark, multiplayer, expectedFile, expectedVariant] of cases) {
+      const resolved = mod.resolveSidebarBrandIcon(iconStyle, systemDark, multiplayer);
+      assert.ok(String(resolved).includes(expectedFile),
+        `${iconStyle}/dark=${systemDark}/mp=${multiplayer} 应解析到 ${expectedFile}，实际 ${resolved}`);
+      const rendered = render(mod.Brand, { iconStyle, systemDark, multiplayer }, "zh");
+      assert.ok(rendered.html.includes(`data-icon-variant="${expectedVariant}"`),
+        `Brand(${iconStyle}/${systemDark}/${multiplayer}) 应标记 data-icon-variant="${expectedVariant}"`);
+      assert.ok(rendered.html.includes(expectedFile),
+        `Brand(${iconStyle}/${systemDark}/${multiplayer}) 应渲染 ${expectedFile}`);
+    }
+
+    // 3. Sidebar 端到端切换：入口页未入房保持默认；入房后无论在 room 页还是切回 operation 页均显示无线图；退房恢复默认
+    const idleRoom = { role: "none", stage: "idle", controlsLocked: false, run: { state: "idle" } };
+    const hostRoom = { role: "host", stage: "hosting", controlsLocked: false, run: { state: "idle" } };
+    const memberRoom = { role: "member", stage: "inRoom", controlsLocked: true, run: { state: "running" } };
+
+    for (const lang of ["zh", "en"]) {
+      mod.forceLanguage(lang);
+      const defaultOp = render(mod.Sidebar, { current: "operation", onSelect: () => {}, team: 1234, room: idleRoom }, lang);
+      const defaultRoomEntry = render(mod.Sidebar, { current: "room", onSelect: () => {}, team: 1234, room: idleRoom }, lang);
+      const hostOnRoom = render(mod.Sidebar, { current: "room", onSelect: () => {}, team: 1234, room: hostRoom }, lang);
+      const memberOnOp = render(mod.Sidebar, { current: "operation", onSelect: () => {}, team: 1234, iconStyle: "monochrome", systemDark: true, room: memberRoom }, lang);
+      const restoredOp = render(mod.Sidebar, { current: "operation", onSelect: () => {}, team: 1234, room: idleRoom }, lang);
+
+      assert.ok(defaultOp.html.includes('data-icon-variant="default"') && defaultOp.html.includes("app-icon-day.png"),
+        `${lang}: 非联机驾驶页应显示默认图标`);
+      assert.ok(defaultRoomEntry.html.includes('data-icon-variant="default"') && defaultRoomEntry.html.includes("app-icon-day.png"),
+        `${lang}: 未建房/未入房的联机入口页仍保持默认图标`);
+      assert.ok(hostOnRoom.html.includes('data-icon-variant="wireless"') && hostOnRoom.html.includes("wireless-day.png"),
+        `${lang}: 建房进入联机模式后侧栏图标应切换为无线样式`);
+      assert.ok(memberOnOp.html.includes('data-icon-variant="wireless"') && memberOnOp.html.includes("wireless-mono-night.png"),
+        `${lang}: 联机中切回驾驶页仍保持无线样式并跟随单色/深色偏好`);
+      assert.ok(restoredOp.html.includes('data-icon-variant="default"') && restoredOp.html.includes("app-icon-day.png"),
+        `${lang}: 离开联机模式后恢复默认图标`);
+      if (lang === "en") {
+        assert.equal(mod.hasCJK(hostOnRoom.html), false, "英文联机态侧栏不得泄漏中文");
       }
     }
   });
