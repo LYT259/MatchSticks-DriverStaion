@@ -406,6 +406,42 @@ while true; do
 done
 EOF
 
+cat > "${MOCK_BIN}/mock-sudo" <<'EOF'
+#!/bin/sh
+set -eu
+trace_file="${MOCK_SUDO_TRACE:-}"
+if [ "${1:-}" = "-n" ]; then
+    shift
+fi
+case "${1:-}" in
+    true)
+        if [ -n "${trace_file}" ]; then
+            printf 'SUDO_TRUE\n' >> "${trace_file}"
+        fi
+        if [ "${MOCK_SUDO_FAIL_AUTH:-0}" = "1" ]; then
+            echo "sudo: a password is required" >&2
+            exit 1
+        fi
+        exit 0
+        ;;
+    kill)
+        shift
+        sig="${1:-}"
+        pid="${2:-}"
+        if [ -n "${trace_file}" ]; then
+            printf 'SUDO_KILL=%s\n' "${sig}" >> "${trace_file}"
+        fi
+        exec /bin/kill "${sig}" "${pid}"
+        ;;
+    *)
+        if [ -n "${trace_file}" ]; then
+            printf 'SUDO_EXEC=%s\n' "${1:-}" >> "${trace_file}"
+        fi
+        exec "$@"
+        ;;
+esac
+EOF
+
 chmod +x "${MOCK_BIN}"/mock-*
 
 export BENCH_CAPTURE_CODESIGN_BIN="${MOCK_BIN}/mock-codesign"
@@ -417,6 +453,7 @@ export BENCH_CAPTURE_SW_VERS_BIN="${MOCK_BIN}/mock-sw_vers"
 export BENCH_CAPTURE_UNAME_BIN="${MOCK_BIN}/mock-uname"
 export BENCH_CAPTURE_PGREP_BIN="${MOCK_BIN}/mock-pgrep"
 export BENCH_CAPTURE_TCPDUMP_BIN="${MOCK_BIN}/mock-tcpdump"
+export BENCH_CAPTURE_SUDO_BIN="${MOCK_BIN}/mock-sudo"
 
 echo "== 3. preflight 离线模拟测试（通过 + 坏签名 + 端口占用 + 坏架构）=="
 # 3a 使用本机真实 plutil 校验 Info.plist 解析，其余用例切 mock-plutil 保持整套测试 <5s
@@ -658,7 +695,7 @@ assert_eq "verify 拒绝 manifest 路径穿越" "1" "${V_TRAV_RC}"
 assert_eq "verify 拒绝损坏的 manifest.json" "1" "${V_BAD_RC}"
 
 echo "== 5. capture --tcpdump 模拟抓包与 INT/TERM 有界收尾 =="
-# 并行拉起 4 个互不干扰的离线模拟抓包用例（独立目录与追踪文件），缩短总耗时到 <5s
+# 并行拉起 5 个互不干扰的离线模拟抓包用例（含 --sudo 路径与无凭据 fail-closed），缩短总耗时到 <5s
 TRACE_TERM="${WORK}/tcpdump-term.trace"
 READY_TERM="${WORK}/tcpdump-term.ready"
 TRACE_INT="${WORK}/tcpdump-int.trace"
@@ -666,6 +703,9 @@ READY_INT="${WORK}/tcpdump-int.ready"
 TRACE_STUB="${WORK}/tcpdump-stub.trace"
 READY_STUB="${WORK}/tcpdump-stub.ready"
 TRACE_DUR="${WORK}/tcpdump-dur.trace"
+TRACE_SUDO_WRAP="${WORK}/sudo-wrap.trace"
+TRACE_SUDO_TD="${WORK}/tcpdump-sudo.trace"
+READY_SUDO="${WORK}/tcpdump-sudo.ready"
 
 # 5a. SIGTERM 触发平滑收尾
 MOCK_TCPDUMP_TRACE="${TRACE_TERM}" \
@@ -709,7 +749,34 @@ BENCH_CAPTURE_NOW_UTC=20260106T120800Z \
     >"${WORK}/tcp-dur.out" 2>"${WORK}/tcp-dur.err" &
 CAP_DUR_PID=$!
 
-# 5b. SIGINT 触发平滑收尾与 5a/5c/5d 并行启动（恢复 SIGINT 默认处置，避免非交互 & 屏蔽 SIGINT）
+# 5e. --tcpdump --sudo 经 sudo -n 探活与发信号（防 macOS 提权进程 EPERM）
+MOCK_SUDO_TRACE="${TRACE_SUDO_WRAP}" \
+MOCK_TCPDUMP_TRACE="${TRACE_SUDO_TD}" \
+BENCH_CAPTURE_READY_FILE="${READY_SUDO}" \
+BENCH_CAPTURE_NOW_UTC=20260106T120900Z \
+    /bin/bash "${SCRIPT}" capture \
+    --out "${WORK}/out-tcp-sudo" \
+    --support-dir "${MOCK_SUPPORT}" \
+    --app "${MOCK_APP}" \
+    --tcpdump \
+    --sudo \
+    --iface en9 \
+    >"${WORK}/tcp-sudo.out" 2>"${WORK}/tcp-sudo.err" &
+CAP_SUDO_PID=$!
+
+# 5f. --tcpdump --sudo 无缓存凭据时 fail-closed 且不创建输出目录
+MOCK_SUDO_FAIL_AUTH=1 \
+    /bin/bash "${SCRIPT}" capture \
+    --out "${WORK}/out-tcp-sudo-denied" \
+    --support-dir "${MOCK_SUPPORT}" \
+    --app "${MOCK_APP}" \
+    --tcpdump \
+    --sudo \
+    --iface en9 \
+    >"${WORK}/tcp-sudo-denied.out" 2>"${WORK}/tcp-sudo-denied.err" &
+CAP_SUDO_DENIED_PID=$!
+
+# 5b. SIGINT 触发平滑收尾与 5a/5c/5d/5e 并行启动（恢复 SIGINT 默认处置，避免非交互 & 屏蔽 SIGINT）
 python3 -I - "${SCRIPT}" "${WORK}/out-tcp-int" "${MOCK_SUPPORT}" "${MOCK_APP}" "${TRACE_INT}" "${READY_INT}" <<'PY' >"${WORK}/tcp-int.out" 2>"${WORK}/tcp-int.err" &
 import os, signal, subprocess, sys, time
 
@@ -749,7 +816,7 @@ assert proc.returncode == 0, "SIGINT 退出码应为 0，实际 %s，stderr=%s" 
 PY
 CAP_INT_PID=$!
 
-TEST_ACTIVE_PIDS=("${CAP_TERM_PID}" "${CAP_INT_PID}" "${CAP_STUB_PID}" "${CAP_DUR_PID}")
+TEST_ACTIVE_PIDS=("${CAP_TERM_PID}" "${CAP_INT_PID}" "${CAP_STUB_PID}" "${CAP_DUR_PID}" "${CAP_SUDO_PID}" "${CAP_SUDO_DENIED_PID}")
 
 if wait_for_file "${READY_TERM}" 80 && wait_for_pattern "${TRACE_TERM}" "ARMED" 80; then
     ok "capture --tcpdump 启动模拟 tcpdump 就绪（SIGTERM 用例）"
@@ -758,6 +825,14 @@ else
 fi
 MOCK_TD_PID="$(cat "${READY_TERM}" 2>/dev/null || true)"
 kill -TERM "${CAP_TERM_PID}" 2>/dev/null || true
+
+if wait_for_file "${READY_SUDO}" 80 && wait_for_pattern "${TRACE_SUDO_TD}" "ARMED" 80; then
+    ok "capture --tcpdump --sudo 启动模拟 tcpdump 就绪"
+else
+    bad "capture --tcpdump --sudo 未在预期时间内就绪"
+fi
+SUDO_TD_PID="$(cat "${READY_SUDO}" 2>/dev/null || true)"
+kill -TERM "${CAP_SUDO_PID}" 2>/dev/null || true
 
 if wait_for_file "${READY_STUB}" 80 && wait_for_pattern "${TRACE_STUB}" "ARMED" 80; then
     ok "顽固 tcpdump 用例启动就绪"
@@ -771,6 +846,10 @@ CAP_TERM_RC=0
 wait "${CAP_TERM_PID}" || CAP_TERM_RC=$?
 CAP_INT_RC=0
 wait "${CAP_INT_PID}" || CAP_INT_RC=$?
+CAP_SUDO_RC=0
+wait "${CAP_SUDO_PID}" || CAP_SUDO_RC=$?
+CAP_SUDO_DENIED_RC=0
+wait "${CAP_SUDO_DENIED_PID}" || CAP_SUDO_DENIED_RC=$?
 CAP_STUB_RC=0
 wait "${CAP_STUB_PID}" || CAP_STUB_RC=$?
 STUB_ELAPSED=$((SECONDS - STUB_START))
@@ -797,9 +876,28 @@ BUNDLE_TCP_TERM="${WORK}/out-tcp-term/bench-capture-20260106T120500Z"
 BUNDLE_TCP_INT="${WORK}/out-tcp-int/bench-capture-20260106T120600Z"
 BUNDLE_TCP_STUB="${WORK}/out-tcp-stub/bench-capture-20260106T120700Z"
 BUNDLE_TCP_DUR="${WORK}/out-tcp-dur/bench-capture-20260106T120800Z"
+BUNDLE_TCP_SUDO="${WORK}/out-tcp-sudo/bench-capture-20260106T120900Z"
 
 assert_contains "capture.pcap 写入平滑退出尾标" "${BUNDLE_TCP_TERM}/network/capture.pcap" "MOCK_PCAP_CLEAN_TRAILER"
 assert_contains "SIGINT 用例同样向模拟 tcpdump 发送 SIGTERM" "${TRACE_INT}" "SIG_TERM_RECEIVED"
+assert_eq "capture --tcpdump --sudo 平滑收尾退出 0" "0" "${CAP_SUDO_RC}"
+assert_contains "--sudo 预检调用 sudo -n true" "${TRACE_SUDO_WRAP}" "SUDO_TRUE"
+assert_contains "--sudo 启动经 sudo -n tcpdump" "${TRACE_SUDO_WRAP}" "SUDO_EXEC=${MOCK_BIN}/mock-tcpdump"
+assert_contains "--sudo 探活经 sudo -n kill -0" "${TRACE_SUDO_WRAP}" "SUDO_KILL=-0"
+assert_contains "--sudo 停止经 sudo -n kill -TERM" "${TRACE_SUDO_WRAP}" "SUDO_KILL=-TERM"
+assert_contains "--sudo 下模拟 tcpdump 收到 SIGTERM" "${TRACE_SUDO_TD}" "SIG_TERM_RECEIVED"
+assert_contains "--sudo capture.pcap 写入平滑退出尾标" "${BUNDLE_TCP_SUDO}/network/capture.pcap" "MOCK_PCAP_CLEAN_TRAILER"
+if [ -n "${SUDO_TD_PID}" ] && kill -0 "${SUDO_TD_PID}" 2>/dev/null; then
+    bad "--sudo 模拟 tcpdump 进程未退出（pid=${SUDO_TD_PID}）"
+else
+    ok "--sudo 模拟 tcpdump 进程已彻底退出"
+fi
+assert_eq "--sudo 无缓存凭据 fail-closed 退出 1" "1" "${CAP_SUDO_DENIED_RC}"
+if [ ! -e "${WORK}/out-tcp-sudo-denied" ]; then
+    ok "--sudo 预检失败时不残留输出目录"
+else
+    bad "--sudo 预检失败却创建了输出目录"
+fi
 assert_eq "顽固 tcpdump 超时强杀后仍正常收口退出 0" "0" "${CAP_STUB_RC}"
 if [ "${STUB_ELAPSED}" -le 4 ]; then
     ok "顽固 tcpdump 在有界时间内结束（耗时 ${STUB_ELAPSED}s）"
@@ -818,7 +916,8 @@ python3 -I - \
     "${BUNDLE_TCP_TERM}/metadata/metadata.json" \
     "${BUNDLE_TCP_INT}/metadata/metadata.json" \
     "${BUNDLE_TCP_STUB}/metadata/metadata.json" \
-    "${BUNDLE_TCP_DUR}/metadata/metadata.json" <<'PY'
+    "${BUNDLE_TCP_DUR}/metadata/metadata.json" \
+    "${BUNDLE_TCP_SUDO}/metadata/metadata.json" <<'PY'
 import json, sys
 
 with open(sys.argv[1], "r", encoding="utf-8") as h:
@@ -842,8 +941,14 @@ with open(sys.argv[4], "r", encoding="utf-8") as h:
     m_dur = json.load(h)
 assert m_dur["stopReason"] == "duration_elapsed", m_dur["stopReason"]
 assert m_dur["tcpdump"]["shutdownStatus"] == "sigterm_clean", m_dur["tcpdump"]["shutdownStatus"]
+
+with open(sys.argv[5], "r", encoding="utf-8") as h:
+    m_sudo = json.load(h)
+assert m_sudo["stopReason"] == "signal:TERM", m_sudo["stopReason"]
+assert m_sudo["tcpdump"]["shutdownStatus"] == "sigterm_clean", m_sudo["tcpdump"]["shutdownStatus"]
+assert m_sudo["tcpdump"]["pcapCaptured"] is True
 PY
-ok "4 组 capture --tcpdump 元数据核对全部通过"
+ok "5 组 capture --tcpdump 元数据核对全部通过"
 
 /bin/bash "${SCRIPT}" verify "${BUNDLE_TCP_TERM}" >"${WORK}/vt-term.out" 2>"${WORK}/vt-term.err" &
 VT_TERM_PID=$!
@@ -853,16 +958,20 @@ VT_INT_PID=$!
 VT_STUB_PID=$!
 /bin/bash "${SCRIPT}" verify "${BUNDLE_TCP_DUR}" >"${WORK}/vt-dur.out" 2>"${WORK}/vt-dur.err" &
 VT_DUR_PID=$!
+/bin/bash "${SCRIPT}" verify "${BUNDLE_TCP_SUDO}" >"${WORK}/vt-sudo.out" 2>"${WORK}/vt-sudo.err" &
+VT_SUDO_PID=$!
 
 VT_TERM_RC=0; wait "${VT_TERM_PID}" || VT_TERM_RC=$?
 VT_INT_RC=0; wait "${VT_INT_PID}" || VT_INT_RC=$?
 VT_STUB_RC=0; wait "${VT_STUB_PID}" || VT_STUB_RC=$?
 VT_DUR_RC=0; wait "${VT_DUR_PID}" || VT_DUR_RC=$?
+VT_SUDO_RC=0; wait "${VT_SUDO_PID}" || VT_SUDO_RC=$?
 
 assert_eq "verify SIGTERM 抓包证据包通过" "0" "${VT_TERM_RC}"
 assert_eq "verify SIGINT 抓包证据包通过" "0" "${VT_INT_RC}"
 assert_eq "verify 超时强杀抓包证据包通过" "0" "${VT_STUB_RC}"
 assert_eq "verify 定时抓包证据包通过" "0" "${VT_DUR_RC}"
+assert_eq "verify --sudo 抓包证据包通过" "0" "${VT_SUDO_RC}"
 
 echo ""
 echo "test-bench-capture 汇总：${PASS_COUNT} passed, ${FAIL_COUNT} failed"

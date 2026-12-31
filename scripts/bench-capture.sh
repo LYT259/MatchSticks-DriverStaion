@@ -20,6 +20,7 @@ source "${BENCH_CAPTURE_SCRIPT_DIR}/exit-guard.sh"
 
 # 运行态（供清理钩子有界收尾）
 BENCH_TCPDUMP_PID=""
+BENCH_TCPDUMP_USE_SUDO=0
 BENCH_TCPDUMP_SHUTDOWN_TIMEOUT="${BENCH_CAPTURE_TCPDUMP_SHUTDOWN_TIMEOUT:-5}"
 BENCH_TCPDUMP_SHUTDOWN_STATUS="skipped"
 BENCH_CAPTURE_STOP_REQUESTED=0
@@ -37,45 +38,64 @@ BENCH_SW_VERS_BIN="${BENCH_CAPTURE_SW_VERS_BIN:-sw_vers}"
 BENCH_UNAME_BIN="${BENCH_CAPTURE_UNAME_BIN:-uname}"
 BENCH_PGREP_BIN="${BENCH_CAPTURE_PGREP_BIN:-pgrep}"
 BENCH_TCPDUMP_BIN="${BENCH_CAPTURE_TCPDUMP_BIN:-tcpdump}"
+BENCH_SUDO_BIN="${BENCH_CAPTURE_SUDO_BIN:-sudo}"
 
 BENCH_BPF_FILTER="udp port 1110 or udp port 1150 or udp port 5353 or tcp port 1740 or tcp port 80"
+
+bench_tcpdump_signal() {
+    local sig="$1"
+    local pid="$2"
+    if [ "${BENCH_TCPDUMP_USE_SUDO}" -eq 1 ]; then
+        "${BENCH_SUDO_BIN}" -n kill "-${sig}" "${pid}" 2>/dev/null
+    else
+        kill "-${sig}" "${pid}" 2>/dev/null
+    fi
+}
+
+bench_tcpdump_is_alive() {
+    local pid="$1"
+    bench_tcpdump_signal 0 "${pid}"
+}
 
 bench_stop_tcpdump_bounded() {
     local pid="${BENCH_TCPDUMP_PID}"
     if [ -z "${pid}" ]; then
+        BENCH_TCPDUMP_USE_SUDO=0
         return 0
     fi
     BENCH_TCPDUMP_PID=""
 
-    if ! kill -0 "${pid}" 2>/dev/null; then
+    if ! bench_tcpdump_is_alive "${pid}"; then
         wait "${pid}" 2>/dev/null || true
         if [ "${BENCH_TCPDUMP_SHUTDOWN_STATUS}" = "running" ]; then
             BENCH_TCPDUMP_SHUTDOWN_STATUS="exited_before_stop"
         fi
+        BENCH_TCPDUMP_USE_SUDO=0
         return 0
     fi
 
-    kill -TERM "${pid}" 2>/dev/null || true
+    bench_tcpdump_signal TERM "${pid}" || true
     local max_ticks=$((BENCH_TCPDUMP_SHUTDOWN_TIMEOUT * 10))
     if [ "${max_ticks}" -lt 1 ]; then
         max_ticks=10
     fi
     local tick=0
     while [ "${tick}" -lt "${max_ticks}" ]; do
-        if ! kill -0 "${pid}" 2>/dev/null; then
+        if ! bench_tcpdump_is_alive "${pid}"; then
             wait "${pid}" 2>/dev/null || true
             BENCH_TCPDUMP_SHUTDOWN_STATUS="sigterm_clean"
+            BENCH_TCPDUMP_USE_SUDO=0
             return 0
         fi
         sleep 0.1
         tick=$((tick + 1))
     done
 
-    if kill -0 "${pid}" 2>/dev/null; then
-        kill -KILL "${pid}" 2>/dev/null || true
+    if bench_tcpdump_is_alive "${pid}"; then
+        bench_tcpdump_signal KILL "${pid}" || true
         local kill_tick=0
         while [ "${kill_tick}" -lt 20 ]; do
-            if ! kill -0 "${pid}" 2>/dev/null; then
+            if ! bench_tcpdump_is_alive "${pid}"; then
                 break
             fi
             sleep 0.1
@@ -83,11 +103,13 @@ bench_stop_tcpdump_bounded() {
         done
         wait "${pid}" 2>/dev/null || true
         BENCH_TCPDUMP_SHUTDOWN_STATUS="sigkill_after_timeout"
+        BENCH_TCPDUMP_USE_SUDO=0
         return 0
     fi
 
     wait "${pid}" 2>/dev/null || true
     BENCH_TCPDUMP_SHUTDOWN_STATUS="sigterm_clean"
+    BENCH_TCPDUMP_USE_SUDO=0
     return 0
 }
 
@@ -162,6 +184,7 @@ bench_usage_capture() {
   --sudo                              以 sudo -n 启动 tcpdump（不弹密码，无缓存凭据即失败）
   --label <标签>                      追加到证据目录名的短标签（仅允许 A-Za-z0-9._-，最长 48 字符）
   --tcpdump-bin <命令>                覆盖 tcpdump 可执行文件（离线测试用）
+  --sudo-bin <命令>                   覆盖 sudo 可执行文件（离线测试用）
   -h, --help                          显示本帮助
 EOF
 }
@@ -662,6 +685,11 @@ bench_cmd_capture() {
                 BENCH_TCPDUMP_BIN="$2"
                 shift 2
                 ;;
+            --sudo-bin)
+                bench_require_arg_value "$1" "$#"
+                BENCH_SUDO_BIN="$2"
+                shift 2
+                ;;
             -h|--help)
                 bench_usage_capture
                 matchsticks_exit_guard_exit 0
@@ -724,7 +752,7 @@ bench_cmd_capture() {
             bench_die 1 "找不到 tcpdump 可执行文件：${BENCH_TCPDUMP_BIN}"
         fi
         if [ "${use_sudo}" -eq 1 ]; then
-            if ! command -v sudo >/dev/null 2>&1 || ! sudo -n true >/dev/null 2>&1; then
+            if ! command -v "${BENCH_SUDO_BIN}" >/dev/null 2>&1 || ! "${BENCH_SUDO_BIN}" -n true >/dev/null 2>&1; then
                 bench_die 1 "指定了 --sudo 但 sudo -n 无缓存凭据（本脚本不交互询问密码）"
             fi
         fi
@@ -879,8 +907,10 @@ bench_cmd_capture() {
     if [ "${tcpdump_mode}" = "yes" ]; then
         local tcpdump_cmd=()
         if [ "${use_sudo}" -eq 1 ]; then
-            tcpdump_cmd=(sudo -n "${BENCH_TCPDUMP_BIN}")
+            BENCH_TCPDUMP_USE_SUDO=1
+            tcpdump_cmd=("${BENCH_SUDO_BIN}" -n "${BENCH_TCPDUMP_BIN}")
         else
+            BENCH_TCPDUMP_USE_SUDO=0
             tcpdump_cmd=("${BENCH_TCPDUMP_BIN}")
         fi
 
@@ -895,10 +925,11 @@ bench_cmd_capture() {
 
         # 确认 tcpdump 启动后没有立刻报错退出
         sleep 0.1
-        if ! kill -0 "${BENCH_TCPDUMP_PID}" 2>/dev/null; then
+        if ! bench_tcpdump_is_alive "${BENCH_TCPDUMP_PID}"; then
             local early_rc=0
             wait "${BENCH_TCPDUMP_PID}" 2>/dev/null || early_rc=$?
             BENCH_TCPDUMP_PID=""
+            BENCH_TCPDUMP_USE_SUDO=0
             if [ "${early_rc}" -ne 0 ]; then
                 local td_err=""
                 td_err="$(tr '\n' ' ' < "${tcpdump_log}" | cut -c1-240)"
@@ -915,7 +946,7 @@ bench_cmd_capture() {
             local elapsed_ticks=0
             local duration_ticks=$((duration * 10))
             while [ "${BENCH_CAPTURE_STOP_REQUESTED}" -eq 0 ]; do
-                if ! kill -0 "${BENCH_TCPDUMP_PID}" 2>/dev/null; then
+                if ! bench_tcpdump_is_alive "${BENCH_TCPDUMP_PID}"; then
                     stop_reason="tcpdump_exited"
                     break
                 fi
