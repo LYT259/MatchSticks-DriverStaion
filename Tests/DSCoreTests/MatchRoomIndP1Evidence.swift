@@ -26,6 +26,9 @@ enum P1IndJSON {
 
     static func parseJSONLStrict(_ data: Data) -> (rows: [[String: Any]]?, problem: String?) {
         guard !data.isEmpty, data.last == 10 else { return (nil, "jsonl empty or missing trailing newline") }
+        if let fast = indFastParseJSONLObjects(data) {
+            return (fast, nil)
+        }
         var body = data
         body.removeLast()
         let lines = body.split(separator: 10, omittingEmptySubsequences: false)

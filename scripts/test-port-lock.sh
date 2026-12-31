@@ -93,7 +93,7 @@ assert_build_before_lock() { # $1=脚本名 $2=构建调用中的固定串
     [ -n "$b_line" ] && [ -n "$a_line" ] && [ "$b_line" -lt "$a_line" ] \
         || fail "$script 构建准备未全部放在拿锁之前（build=${b_line:-无} lock=${a_line:-无}）"
 }
-assert_build_before_lock test-core.sh 'swift build --product DSCoreTests'
+assert_build_before_lock test-core.sh '--product DSCoreTests'
 assert_build_before_lock test-e2e.sh 'bash scripts/build-app.sh'
 assert_build_before_lock test-update.sh 'bash scripts/build-app.sh'
 assert_build_before_lock test-background-performance.sh 'bash scripts/build-app.sh'

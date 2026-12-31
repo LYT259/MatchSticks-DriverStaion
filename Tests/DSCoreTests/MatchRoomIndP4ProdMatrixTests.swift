@@ -380,9 +380,11 @@ func indP4ProdMatrixNegativeControls() {
 }
 
 func runMultilinkP4ProductionRegressionTests() {
-    runTest("indP4ProdSyncMatrix", indP4ProdSyncMatrixTests)
-    runTest("indP4ProdAsyncMatrix", indP4ProdAsyncMatrixTests)
-    runTest("indP4ProdMatrixNegativeControls", indP4ProdMatrixNegativeControls)
+    inPureLane {
+        runTest("indP4ProdSyncMatrix", indP4ProdSyncMatrixTests)
+        runTest("indP4ProdAsyncMatrix", indP4ProdAsyncMatrixTests)
+        runTest("indP4ProdMatrixNegativeControls", indP4ProdMatrixNegativeControls)
+    }
     runTest("indP4ProdWireBytesAndSafetyReport", indP4ProdWireBytesAndSafetyReport)
     runTest("indP4ProdStopKeyAndGates", indP4ProdStopKeyAndGates)
     runTest("indP4ProdConcurrencyAndCoreBridge", indP4ProdConcurrencyAndCoreBridge)

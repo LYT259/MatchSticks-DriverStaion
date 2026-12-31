@@ -6,27 +6,53 @@ import DSCore
 // 只用共享基础类型的公开约束（MatchRoomCode / MatchRoomText / AllianceStation）。
 
 enum P1IndHex {
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+    private static let nibbleTable: [UInt8] = {
+        var t = [UInt8](repeating: 0xFF, count: 256)
+        for i in 0..<10 { t[48 + i] = UInt8(i) }
+        for i in 0..<6 { t[97 + i] = UInt8(10 + i); t[65 + i] = UInt8(10 + i) }
+        return t
+    }()
+
     static func bytes(_ hex: String) -> [UInt8] {
+        let utf8 = hex.utf8
         var out: [UInt8] = []
-        var idx = hex.startIndex
-        while idx < hex.endIndex {
-            let next = hex.index(idx, offsetBy: 2, limitedBy: hex.endIndex) ?? hex.endIndex
-            guard next > idx, let v = UInt8(hex[idx..<next], radix: 16) else { break }
-            out.append(v)
-            idx = next
+        out.reserveCapacity(utf8.count / 2)
+        var it = utf8.makeIterator()
+        while let b0 = it.next() {
+            let hi = nibbleTable[Int(b0)]
+            guard hi != 0xFF else { break }
+            guard let b1 = it.next() else {
+                out.append(hi)
+                break
+            }
+            let lo = nibbleTable[Int(b1)]
+            guard lo != 0xFF else { break }
+            out.append((hi << 4) | lo)
         }
         return out
     }
 
     static func hex(_ bytes: [UInt8]) -> String {
-        let chars: [Character] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
-        var out = ""
-        out.reserveCapacity(bytes.count * 2)
-        for b in bytes {
-            out.append(chars[Int(b >> 4)])
-            out.append(chars[Int(b & 0x0F)])
+        if bytes.isEmpty { return "" }
+        var out = [UInt8](repeating: 0, count: bytes.count &* 2)
+        hexDigits.withUnsafeBufferPointer { tbl in
+            bytes.withUnsafeBufferPointer { src in
+                out.withUnsafeMutableBufferPointer { dst in
+                    guard let tp = tbl.baseAddress, let sp = src.baseAddress, let dp = dst.baseAddress else { return }
+                    var i = 0
+                    let n = src.count
+                    while i < n {
+                        let b = Int(sp[i])
+                        let o = i &* 2
+                        dp[o] = tp[b >> 4]
+                        dp[o &+ 1] = tp[b & 0x0F]
+                        i &+= 1
+                    }
+                }
+            }
         }
-        return out
+        return String(decoding: out, as: UTF8.self)
     }
 
     static func dataHex(_ data: Data) -> String { hex(Array(data)) }
@@ -61,16 +87,29 @@ struct P1IndPRNG {
 }
 
 enum P1IndCRC {
-    // 位运算反射 CRC32C（多项式 0x82F63B78，初值/终值 0xFFFFFFFF），独立交叉验证 P1 的 CRC32C。
+    // 独立 256 项反射 CRC32C 查表（多项式 0x82F63B78，初值/终值 0xFFFFFFFF），与生产 DSCore.CRC32C 独立交叉验证。
+    private static let table: [UInt32] = {
+        var t = [UInt32](repeating: 0, count: 256)
+        for i in 0..<256 {
+            var c = UInt32(i)
+            for _ in 0..<8 {
+                c = (c & 1) != 0 ? ((c >> 1) ^ 0x82F6_3B78) : (c >> 1)
+            }
+            t[i] = c
+        }
+        return t
+    }()
+
     static func checksum(_ bytes: [UInt8]) -> UInt32 {
         var crc: UInt32 = 0xFFFF_FFFF
-        for byte in bytes {
-            crc ^= UInt32(byte)
-            for _ in 0..<8 {
-                if crc & 1 != 0 {
-                    crc = (crc >> 1) ^ 0x82F6_3B78
-                } else {
-                    crc >>= 1
+        table.withUnsafeBufferPointer { tbl in
+            bytes.withUnsafeBufferPointer { src in
+                guard let tp = tbl.baseAddress, let sp = src.baseAddress else { return }
+                var i = 0
+                let n = src.count
+                while i < n {
+                    crc = (crc >> 8) ^ tp[Int((crc ^ UInt32(sp[i])) & 0xFF)]
+                    i &+= 1
                 }
             }
         }
@@ -83,11 +122,23 @@ enum P1IndSHA {
         liveSHA
     }
 
-    private static let liveIdentity: (sha: String, source: String)? = resolveIdentity(
-        sourceFilePath: #filePath,
-        cwd: FileManager.default.currentDirectoryPath,
-        env: ProcessInfo.processInfo.environment
-    )
+    private static let liveIdentity: (sha: String, source: String)? = {
+        let env = ProcessInfo.processInfo.environment
+        if let forced = env["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA"] {
+            let t = forced.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isHex40(t) { return (t.lowercased(), "env-explicit") }
+        }
+        if let gh = env["GITHUB_SHA"] {
+            let t = gh.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isHex40(t) { return (t.lowercased(), "github-actions-env") }
+        }
+        // 复用 IndRunIdentity 同进程只扫一次的源码树身份（同属 Tests/DSCoreTests），避免重复全仓库 SHA-1。
+        let tree = IndRunIdentity.cachedSourceTreeGitSHA()
+        if tree.source == "git-source-tree", isHex40(tree.sha) {
+            return (tree.sha.lowercased(), tree.source)
+        }
+        return nil
+    }()
 
     private static let liveSHA: String? = liveIdentity?.sha
 

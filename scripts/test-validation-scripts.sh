@@ -25,7 +25,7 @@ REMOTE_DIR="/tmp/matchsticks-driver-staion-validation.abc123"
 make_fixture() { # $1=名称；向 stdout 输出临时夹具目录
     local dir="$WORK/$1"
     mkdir -p "$dir/scripts" "$dir/bin" "$dir/.github/workflows" "$dir/tmp" "$dir/app/node_modules"
-    cp scripts/validate-all.sh scripts/validation_state.py scripts/exit-guard.sh "$dir/scripts/"
+    cp scripts/validate-all.sh scripts/validation_state.py scripts/exit-guard.sh scripts/build-tuning.sh "$dir/scripts/"
     printf '%s\n' '#!/bin/sh' 'exit 0' > "$dir/scripts/test-core.sh"
     printf '%s\n' '#!/bin/sh' 'printf "tauri-step-ran\n" >> "$VALIDATION_TEST_LOG"' 'exit 0' > "$dir/scripts/test-tauri-shell.sh"
     : > "$dir/Package.swift"
@@ -142,7 +142,7 @@ printf '${ttool}\\t%s\\n' "\$*" >> "\$VALIDATION_TEST_LOG"
 exit 0
 EOF_TOOL
     done
-    printf '%s\n' '#!/bin/bash' '[ "$1" = 15 ] || /bin/sleep "$@"' > "$dir/bin/sleep"
+    printf '%s\n' '#!/bin/bash' 'case "$1" in 5|10|15) exit 0 ;; esac; /bin/sleep "$@"' > "$dir/bin/sleep"
     chmod +x "$dir/bin/"*
     printf '%s\n' "$dir"
 }
@@ -512,6 +512,10 @@ assert_absent "SwiftPM 不再收到原始 --release" "$core_dir/swift.log" '|--r
 assert_contains "test-core 在构建之前先跑退出状态保护的回归（#386）" "$core_dir/stdout" 'exit-guard 回归全部通过'
 
 echo "== test-core：结果行与全量下限防假绿（#428）=="
+# 上方 --release 用例已完整验证过真实 scripts/test-exit-guard.sh；本节 14 个过滤/汇总/探针边界复用同一夹具，
+# 替换夹具内 test-exit-guard.sh 为轻桩，避免重复跑 14 遍完全相同的 8s 退出保护套（下方环境变量泄漏用例仍跑真实套）。
+printf '%s\n' '#!/bin/bash' 'echo "exit-guard 回归全部通过（fixture）"' > "$core_dir/scripts/test-exit-guard.sh"
+chmod +x "$core_dir/scripts/test-exit-guard.sh"
 core_case_status() { # $1=模式 $2=过滤值 $3=描述 $4=期望（ok | nonzero）
     local mode="$1" filter="$2" desc="$3" expected="$4"
     : > "$core_dir/swift.log"
@@ -2362,6 +2366,244 @@ kill "$neg_app" 2>/dev/null || true
 kill "$neg_port" 2>/dev/null || true
 wait "$neg_app" 2>/dev/null || true
 wait "$neg_port" 2>/dev/null || true
+
+echo "== ADR-0035：条件 Sparkle、去重收敛、温控限核、共享 Cargo 缓存与分层观测窗 =="
+assert_contains "Package.swift 用 #if os(macOS) 条件化 Sparkle" Package.swift '#if os(macOS)'
+assert_contains "full-validation.yml 固定 SHA 启用 Windows Swift 缓存" .github/workflows/full-validation.yml 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830'
+assert_contains "build-app.sh 支持 --host-arch-only 宿主单架构测试构建" scripts/build-app.sh '--host-arch-only'
+assert_contains "test-update.sh 使用 --host-arch-only 减少测试期双架构编译" scripts/test-update.sh '--app-only --host-arch-only'
+assert_contains "test-background-performance.sh 使用 --host-arch-only" scripts/test-background-performance.sh '--app-only --host-arch-only'
+assert_contains "test-e2e.sh 仍保持默认 universal + DMG 构建" scripts/test-e2e.sh 'bash scripts/build-app.sh "'
+assert_absent "test-e2e.sh 不跳过双架构 universal 检查" scripts/test-e2e.sh '--host-arch-only'
+assert_contains "test-tauri-shell.sh 启用分桶共享 Cargo 缓存" scripts/test-tauri-shell.sh 'matchsticks_cargo_prepare_env tauri'
+assert_contains "test-mds-ble.sh 启用分桶共享 Cargo 缓存" crates/mds-ble/scripts/test-mds-ble.sh 'matchsticks_cargo_prepare_env mds-ble'
+
+# build-tuning.sh 行为回归：限核、降权、共享 CARGO_TARGET_DIR 与 --fresh 隔离
+tuning_out="$(
+    unset MATCHSTICKS_DS_BUILD_JOBS MATCHSTICKS_DS_BUILD_NICE CARGO_TARGET_DIR CARGO_BUILD_JOBS MATCHSTICKS_DS_FRESH_BUILD
+    source scripts/build-tuning.sh
+    j="$(matchsticks_resolve_build_jobs)"
+    n="$(matchsticks_resolve_build_nice)"
+    matchsticks_cargo_prepare_env tauri
+    printf 'jobs=%s\nnice=%s\ntarget=%s\n' "$j" "$n" "${CARGO_TARGET_DIR:-}"
+)"
+if [ "$(uname -s)" = "Darwin" ]; then
+    grep -Eq '^jobs=[2-6]$' <<< "$tuning_out" && ok "macOS 默认编译限核落在 2..6 均衡档" || bad "macOS 默认编译限核异常：$tuning_out"
+    grep -Fq 'nice=10' <<< "$tuning_out" && ok "macOS 默认编译降权为 nice 10" || bad "macOS 默认降权异常：$tuning_out"
+fi
+grep -Fq '/matchsticks-cargo-target/tauri' <<< "$tuning_out" \
+    && ok "常规模式共享 CARGO_TARGET_DIR 指向共享 git 目录下 tauri 桶" \
+    || bad "共享 CARGO_TARGET_DIR 未生效：$tuning_out"
+
+fresh_target="$(
+    unset CARGO_TARGET_DIR
+    MATCHSTICKS_DS_FRESH_BUILD=1
+    source scripts/build-tuning.sh
+    matchsticks_cargo_prepare_env tauri
+    printf '%s' "${CARGO_TARGET_DIR:-}"
+)"
+if [ -z "$fresh_target" ]; then
+    ok "MATCHSTICKS_DS_FRESH_BUILD=1 时不复用共享 CARGO_TARGET_DIR"
+else
+    bad "MATCHSTICKS_DS_FRESH_BUILD=1 仍设置了共享目录：$fresh_target"
+fi
+
+# validate-all.sh 透传分层观测窗与 Linux 增量缓存开关
+perf_full_dir="$(make_fixture adr35-full-env)"
+printf '%s\n' '#!/bin/bash' 'printf "perf=%s fresh=%s\n" "${MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS:-}" "${MATCHSTICKS_DS_FRESH_BUILD:-}" >> "$VALIDATION_TEST_LOG"' > "$perf_full_dir/scripts/test-core.sh"
+run_validation "$perf_full_dir" || bad "ADR-0035 full 环境变量夹具失败"
+assert_contains "常规 full 透传 60s 后台观测窗与非 fresh 标记" "$perf_full_dir/commands.log" 'perf=60 fresh=0'
+assert_contains "常规 full 启用 Linux 增量构建缓存开关" "$perf_full_dir/commands.log" 'MATCHSTICKS_DS_LINUX_INCREMENTAL_CACHE=1'
+
+perf_stable_dir="$(make_fixture adr35-stable-env)"
+printf '%s\n' '#!/bin/bash' 'printf "perf=%s fresh=%s\n" "${MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS:-}" "${MATCHSTICKS_DS_FRESH_BUILD:-}" >> "$VALIDATION_TEST_LOG"' > "$perf_stable_dir/scripts/test-core.sh"
+run_validation "$perf_stable_dir" --stable || bad "ADR-0035 stable 环境变量夹具失败"
+assert_contains "--stable 保持完整 180s 后台观测窗与 fresh=1" "$perf_stable_dir/commands.log" 'perf=180 fresh=1'
+assert_contains "--stable 禁用 Linux 增量缓存以保证冷编" "$perf_stable_dir/commands.log" 'MATCHSTICKS_DS_LINUX_INCREMENTAL_CACHE=0'
+
+# 后台性能观测窗硬下限负对照（<30s 必须拒绝）
+if MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS=10 bash scripts/test-background-performance.sh >/dev/null 2>&1; then
+    bad "test-background-performance.sh 放行了小于 30s 的观测窗"
+else
+    ok "test-background-performance.sh 拒绝小于 30s 的观测窗"
+fi
+
+# validate-beta.sh 端到端自动让位测试：旧提交活跃时，新提交启动会向旧提交发 TERM 并正常收尾
+sup_dir="$WORK/supersede-beta"
+mkdir -p "$sup_dir/scripts" "$sup_dir/bin" "$sup_dir/.git"
+cp scripts/{validate-beta.sh,validation_batch.py,validation_state.py,exit-guard.sh} "$sup_dir/scripts/"
+cat > "$sup_dir/bin/git" <<'EOF'
+#!/bin/bash
+set -eu
+case "$*" in
+    'rev-parse --git-common-dir') echo "$PWD/.git" ;;
+    'rev-parse --verify HEAD') echo "$SUP_HEAD" ;;
+    'status --porcelain') ;;
+    'ls-remote --exit-code --heads origin refs/heads/beta') printf '%s\trefs/heads/beta\n' "$SUP_HEAD" ;;
+    'merge-base --is-ancestor '*)
+        if [ "$3" = "$SUP_OLD" ] && [ "$4" = "$SUP_NEW" ]; then exit 0; else exit 1; fi ;;
+    'log --first-parent '*) printf '%s 12346\n%s 12345\n' "$SUP_NEW" "$SUP_OLD" ;;
+    'diff '*'--raw '*) printf ':100644 100644 0000000 1111111 M\0Sources/DSCore/A.swift\0' ;;
+    *) exit 41 ;;
+esac
+EOF
+chmod +x "$sup_dir/bin/git"
+cat > "$sup_dir/scripts/validate-all.sh" <<'EOF'
+#!/bin/bash
+if [ "$SUP_ROLE" = old ]; then
+    trap 'echo old-terminated > "$PWD/old.term"; exit 143' TERM
+    echo ready > "$PWD/old.ready"
+    while :; do sleep 0.1; done
+else
+    echo new-ran > "$PWD/new.ran"
+    exit 0
+fi
+EOF
+chmod +x "$sup_dir/scripts/validate-all.sh"
+(
+    cd "$sup_dir"
+    export PATH="$PWD/bin:$PATH" SUP_OLD="$SHA" SUP_NEW="$CHANGED_SHA"
+    SUP_HEAD="$SHA" SUP_ROLE=old bash scripts/validate-beta.sh >old.log 2>&1 &
+    old_beta=$!
+    i=0
+    while [ ! -f old.ready ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+    SUP_HEAD="$CHANGED_SHA" SUP_ROLE=new bash scripts/validate-beta.sh >new.log 2>&1
+    new_rc=$?
+    old_rc=0
+    wait "$old_beta" || old_rc=$?
+    printf '%s %s\n' "$old_rc" "$new_rc" > rcs.txt
+)
+assert_contains "新 beta 提交平滑中止旧 beta 验证" "$sup_dir/old.term" 'old-terminated'
+assert_contains "新 beta 提交正常接管并跑完" "$sup_dir/new.ran" 'new-ran'
+assert_contains "新 beta 日志记录平滑中止提示" "$sup_dir/new.log" '平滑中止已过时的旧 beta 验证'
+
+# ADR-0035 阶段 2：test-core.sh 双车道（锁外 pure 分片并行 + 锁内 fixed-port 串行）与防漏/防假绿回归
+lane_dir="$WORK/test-core-two-lane"
+make_core_fixture "$lane_dir"
+printf '%s\n' '#!/bin/bash' 'echo "exit-guard 回归全部通过（fixture）"' > "$lane_dir/scripts/test-exit-guard.sh"
+cat > "$lane_dir/scripts/port-lock.sh" <<'EOF'
+matchsticks_test_port_lock_acquire() { echo "LOCK_ACQUIRE $1" >> "$LANE_TRACE"; }
+matchsticks_test_port_lock_release() { echo "LOCK_RELEASE" >> "$LANE_TRACE"; }
+EOF
+cat > "$lane_dir/mock-bin/DSCoreTests" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+if [ "${1:-}" = "--filter" ]; then echo "scripts/test-core.sh" >&2; exit 64; fi
+if [ "${1:-}" = "--supports-lanes" ]; then echo "lanes:pure,fixed-port"; exit 0; fi
+filter="${MATCHSTICKS_DRIVER_STAION_TEST_ONLY-}"
+if [ "$filter" = "__mds_zero_match_probe_428__" ]; then exit 1; fi
+if [ "$filter" = "controlPacketGoldenMin" ]; then
+    printf '  PASS  controlPacketGoldenMin\n\n2 checks, 0 failures\n'
+    exit 0
+fi
+lane="${MATCHSTICKS_DRIVER_STAION_TEST_LANE:-all}"
+shard="${MATCHSTICKS_DRIVER_STAION_TEST_SHARD:-none}"
+printf 'RUN lane=%s shard=%s\n' "$lane" "$shard" >> "$LANE_TRACE"
+if [ "$lane" = "pure" ]; then
+    if [ "${LANE_FAIL_SHARD:-}" = "$shard" ]; then
+        printf '  FAIL  pureFail\n\n10 checks, 1 failures\n'
+        exit 1
+    fi
+    if [ "${LANE_EMPTY_SHARD:-}" = "$shard" ]; then
+        printf '\n1 checks, 0 failures\n'
+        exit 0
+    fi
+    for ((i = 1; i <= 75; i++)); do echo "  PASS  pure_${shard}_${i}"; done
+    printf '\n4000 checks, 0 failures\n'
+    exit 0
+fi
+if [ "$lane" = "fixed-port" ]; then
+    for ((i = 1; i <= 80; i++)); do echo "  PASS  fixed_${i}"; done
+    printf '\n5000 checks, 0 failures\n'
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$lane_dir/mock-bin/DSCoreTests"
+
+lane_trace="$lane_dir/trace.log"
+: > "$lane_trace"
+lane_rc=0
+(
+    cd "$lane_dir"
+    clear_fixture_env
+    env -u MATCHSTICKS_DRIVER_STAION_TEST_ONLY \
+        PATH="$lane_dir/bin:$PATH" TMPDIR="$lane_dir/tmp" \
+        VALIDATION_TEST_CORE_BIN="$lane_dir/mock-bin" LANE_TRACE="$lane_trace" \
+        MATCHSTICKS_DS_CORE_WORKERS=3 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
+        bash scripts/test-core.sh
+) > "$lane_dir/stdout" 2>&1 || lane_rc=$?
+if [ "$lane_rc" -eq 0 ]; then
+    ok "test-core.sh 双车道（3 路 pure + fixed-port）汇总通过（rc=0）"
+else
+    bad "test-core.sh 双车道汇总失败（rc=${lane_rc}）：$(tail -n 10 "$lane_dir/stdout")"
+fi
+assert_contains "双车道汇总准确累加 checks（3*4000+5000=17000）" "$lane_dir/stdout" '17000 checks, 0 failures'
+assert_contains "双车道汇总准确累加套件数（3*75+80=305）" "$lane_dir/stdout" 'matched suites: 305 (pure=225 across 3 shards, fixed-port=80)'
+lock_line="$(grep -n '^LOCK_ACQUIRE ' "$lane_trace" | head -1 | cut -d: -f1)"
+pure_last="$(grep -n '^RUN lane=pure ' "$lane_trace" | tail -1 | cut -d: -f1)"
+fixed_line="$(grep -n '^RUN lane=fixed-port ' "$lane_trace" | head -1 | cut -d: -f1)"
+if [ -n "$lock_line" ] && [ -n "$pure_last" ] && [ -n "$fixed_line" ] \
+    && [ "$pure_last" -lt "$lock_line" ] && [ "$lock_line" -lt "$fixed_line" ]; then
+    ok "pure 分片全部在拿固定端口锁之前完成，fixed-port 严格在锁内运行"
+else
+    bad "双车道加锁时序异常（pure_last=${pure_last:-空} lock=${lock_line:-空} fixed=${fixed_line:-空}）"
+fi
+
+# 双车道负例：任一 pure 分片失败或 0 套件空跑必须拦截且不进入 fixed-port
+: > "$lane_trace"
+lane_fail_rc=0
+(
+    cd "$lane_dir"
+    clear_fixture_env
+    env -u MATCHSTICKS_DRIVER_STAION_TEST_ONLY \
+        PATH="$lane_dir/bin:$PATH" TMPDIR="$lane_dir/tmp" \
+        VALIDATION_TEST_CORE_BIN="$lane_dir/mock-bin" LANE_TRACE="$lane_trace" \
+        LANE_FAIL_SHARD="2/3" MATCHSTICKS_DS_CORE_WORKERS=3 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
+        bash scripts/test-core.sh
+) > "$lane_dir/fail.out" 2>&1 || lane_fail_rc=$?
+if [ "$lane_fail_rc" -ne 0 ]; then
+    ok "双车道负例：任一 pure 分片失败时整趟判失败（rc=${lane_fail_rc}）"
+else
+    bad "双车道负例：pure 分片失败却退出 0"
+fi
+assert_absent "pure 分片失败后不进入拿锁与 fixed-port" "$lane_trace" 'LOCK_ACQUIRE'
+
+: > "$lane_trace"
+lane_empty_rc=0
+(
+    cd "$lane_dir"
+    clear_fixture_env
+    env -u MATCHSTICKS_DRIVER_STAION_TEST_ONLY \
+        PATH="$lane_dir/bin:$PATH" TMPDIR="$lane_dir/tmp" \
+        VALIDATION_TEST_CORE_BIN="$lane_dir/mock-bin" LANE_TRACE="$lane_trace" \
+        LANE_EMPTY_SHARD="3/3" MATCHSTICKS_DS_CORE_WORKERS=3 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
+        bash scripts/test-core.sh
+) > "$lane_dir/empty.out" 2>&1 || lane_empty_rc=$?
+if [ "$lane_empty_rc" -ne 0 ]; then
+    ok "双车道负例：pure 分片 0 套件空跑即使退出 0 也被拦截（rc=${lane_empty_rc}）"
+else
+    bad "双车道负例：pure 分片空跑未拦截"
+fi
+
+# ADR-0035 阶段 3：validate-all.sh Mac 纯离线波次并行、向 test-ui.sh 透传 SKIP_PREBUILD，以及波次吞错拦截
+wave_dir="$(make_fixture adr35-mac-wave)"
+printf '%s\n' '#!/bin/bash' 'printf "ui-skip-prebuild=%s\n" "${MATCHSTICKS_DS_SKIP_PREBUILD:-0}" >> "$VALIDATION_TEST_LOG"' > "$wave_dir/scripts/test-ui.sh"
+if run_validation "$wave_dir"; then
+    ok "Mac 纯离线波次并行模式下三端 mock 流程正常通过"
+else
+    bad "Mac 纯离线波次并行失败：$(tail -n 8 "$wave_dir/stdout")"
+fi
+assert_contains "validate-all 预构建后向 test-ui.sh 透传 MATCHSTICKS_DS_SKIP_PREBUILD=1" "$wave_dir/commands.log" 'ui-skip-prebuild=1'
+assert_contains "Mac 纯离线波次日志记录完成提示" "$wave_dir/stdout" 'Mac 纯离线波次完成'
+
+wave_swallow_dir="$(make_fixture adr35-wave-swallow)"
+printf '%s\n' '#!/bin/bash' 'echo "scripts/test-icon.sh: line 9: BAD_VAR: unbound variable" >&2' 'exit 0' > "$wave_swallow_dir/scripts/test-icon.sh"
+if run_validation "$wave_swallow_dir"; then
+    bad "Mac 纯离线波次中脚本以 0 退出但 stderr 吞掉未定义变量错误，竟然通过"
+else
+    ok "Mac 纯离线波次同样拦截以 0 退出却在 stderr 吞掉错误的脚本（#386）"
+fi
 
 echo
 if [ "$FAIL" -eq 0 ]; then

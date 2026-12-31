@@ -5,10 +5,27 @@ cd "$(dirname "$0")/.."
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
 export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 source scripts/exit-guard.sh
+if [ -f scripts/build-tuning.sh ]; then
+    source scripts/build-tuning.sh
+fi
 
 if [ -z "${DEVELOPER_DIR:-}" ] && [ -d /Applications/Xcode.app ]; then
   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
+
+star_run_swiftc() {
+    local jobs=""
+    if declare -F matchsticks_resolve_build_jobs >/dev/null 2>&1; then
+        jobs="$(matchsticks_resolve_build_jobs)"
+    fi
+    if declare -F matchsticks_run_throttled >/dev/null 2>&1 && [ -n "$jobs" ]; then
+        matchsticks_run_throttled swiftc -j "$jobs" "$@"
+    elif [ -n "$jobs" ]; then
+        swiftc -j "$jobs" "$@"
+    else
+        swiftc "$@"
+    fi
+}
 
 BUILD_DIR=".build/star-link-test"
 matchsticks_exit_guard_install 'rm -rf "$BUILD_DIR"'
@@ -18,7 +35,7 @@ import Foundation
 extension Bundle { static let module = Bundle.main }
 EOF
 
-swiftc -swift-version 5 -emit-library -emit-module -module-name DSCore \
+star_run_swiftc -swift-version 5 -emit-library -emit-module -module-name DSCore \
   -emit-module-path "$BUILD_DIR/DSCore.swiftmodule" \
   Sources/DSCore/*.swift "$BUILD_DIR/BundleModuleShim.swift" \
   -o "$BUILD_DIR/libDSCore.dylib"
@@ -71,7 +88,7 @@ else
   echo "Integration checklist: merge feat/auto-update-channels, then rerun test-star-link.sh to compile Sources/MatchSticksDriverStaion/UpdateChannel.swift."
 fi
 
-swiftc -parse-as-library -swift-version 5 \
+star_run_swiftc -parse-as-library -swift-version 5 \
   -I "$BUILD_DIR" -L "$BUILD_DIR" -lDSCore \
   "${app_sources[@]}" \
   "$BUILD_DIR/BundleModuleShim.swift" \

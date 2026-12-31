@@ -101,6 +101,27 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      - name: Cache SwiftPM build artifacts (Windows)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .build
+          key: win-swift-6.4.2-build-${{ hashFiles('Package.swift', 'Sources/DSCore/**', 'Sources/DSCoreFFI/**', 'Sources/DSCoreBluetoothProtoFFI/**', 'Sources/MatchSticksDriverStaionCLI/**', 'Tests/DSCoreTests/**', 'Tests/DSCoreRoomBenchEvidence/**') }}
+          restore-keys: |
+            win-swift-6.4.2-build-
+
+      - name: Cache Rust mds-ble dependencies and target (Windows)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            crates/mds-ble/target
+          key: win-mds-ble-cargo-${{ hashFiles('crates/mds-ble/Cargo.lock', 'crates/mds-ble/**') }}
+          restore-keys: |
+            win-mds-ble-cargo-${{ hashFiles('crates/mds-ble/Cargo.lock') }}
+            win-mds-ble-cargo-
+
       - name: Install Swift 6.4.2 (swift.org, pinned URL) and locate the toolchain, SDK and Visual Studio
         shell: pwsh
         run: |
@@ -224,6 +245,9 @@ jobs:
           swift --version
           if errorlevel 1 exit 1
           echo SDKROOT=%SDKROOT%
+          rem actions/cache on Windows may restore .build\debug as a file symlink (<SYMLINK>) instead of <SYMLINKD>; clear before swift build so SwiftPM recreates a valid link.
+          if exist ".build\debug" (del /f /q ".build\debug" 2>nul & rmdir ".build\debug" 2>nul)
+          set "MATCHSTICKS_DRIVER_STAION_TEST_TIMING=1"
           "C:\Program Files\Git\bin\bash.exe" scripts/test-core.sh && exit /b 0
           rem test-core.sh failed: the lines below only collect evidence. No retry; the step still fails.
           echo ::group::Diagnosis - verbose SwiftPM output. The step above already failed.
@@ -256,7 +280,7 @@ jobs:
           call "%VCVARSALL%" x64
           if errorlevel 1 (echo vcvarsall.bat failed & exit 1)
           if not defined SWIFT_RUNTIME_BIN (echo SWIFT_RUNTIME_BIN was not located by the toolchain step & exit 1)
-          set "PATH=%CD%\.build\debug;%SWIFT_ROOT%\bin;%SWIFT_RUNTIME_BIN%;%PATH%"
+          set "PATH=%SWIFT_ROOT%\bin;%SWIFT_RUNTIME_BIN%;%PATH%"
           if not defined SDKROOT_VALUE (echo SDKROOT was not located by the toolchain step & exit 1)
           set "SDKROOT=%SDKROOT_VALUE%"
           where cargo >nul 2>&1
@@ -267,10 +291,15 @@ jobs:
           if errorlevel 1 exit 1
           cargo --version
           if errorlevel 1 exit 1
+          if exist ".build\debug" (del /f /q ".build\debug" 2>nul & rmdir ".build\debug" 2>nul)
           swift build --product DSCoreBluetoothProtoFFI
           if errorlevel 1 (echo DSCoreBluetoothProtoFFI build failed & exit 1)
-          if not exist ".build\debug\DSCoreBluetoothProtoFFI.dll" (echo DSCoreBluetoothProtoFFI.dll missing & dir .build\debug & exit 1)
-          if not exist ".build\debug\DSCoreBluetoothProtoFFI.lib" (echo DSCoreBluetoothProtoFFI.lib missing & dir .build\debug & exit 1)
+          for /f "usebackq delims=" %%i in (`swift build --show-bin-path`) do set "SWIFT_BIN_PATH=%%i"
+          if not defined SWIFT_BIN_PATH (echo swift build --show-bin-path returned empty & exit 1)
+          set "DSCORE_BT_PROTO_FFI_DIR=%SWIFT_BIN_PATH%"
+          set "PATH=%SWIFT_BIN_PATH%;%CD%\.build\debug;%PATH%"
+          if not exist "%SWIFT_BIN_PATH%\DSCoreBluetoothProtoFFI.dll" (echo DSCoreBluetoothProtoFFI.dll missing in %SWIFT_BIN_PATH% & dir "%SWIFT_BIN_PATH%" & exit 1)
+          if not exist "%SWIFT_BIN_PATH%\DSCoreBluetoothProtoFFI.lib" (echo DSCoreBluetoothProtoFFI.lib missing in %SWIFT_BIN_PATH% & dir "%SWIFT_BIN_PATH%" & exit 1)
           cargo check --locked --manifest-path crates\mds-ble\Cargo.toml --target x86_64-pc-windows-msvc --all-targets
           if errorlevel 1 exit 1
           cargo test --locked --manifest-path crates\mds-ble\Cargo.toml --target x86_64-pc-windows-msvc
@@ -292,6 +321,14 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Cache SwiftPM build artifacts (Linux fallback)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .build
+          key: linux-swift-6.4.2-build-${{ hashFiles('Package.swift', 'Sources/DSCore/**', 'Sources/DSCoreFFI/**', 'Sources/DSCoreBluetoothProtoFFI/**', 'Sources/MatchSticksDriverStaionCLI/**', 'Tests/DSCoreTests/**', 'Tests/DSCoreRoomBenchEvidence/**') }}
+          restore-keys: |
+            linux-swift-6.4.2-build-
 
       - name: Install Swift 6.4.2 (swift.org, pinned URL)
         shell: bash

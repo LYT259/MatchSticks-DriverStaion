@@ -16,7 +16,14 @@ fi
 unset _VALIDATION_SIGNALS_RESET
 cd "$(dirname "$0")/.."
 source scripts/exit-guard.sh
-matchsticks_exit_guard_install
+BETA_ATTACHED=0
+beta_cleanup() {
+    if [ "$BETA_ATTACHED" = 1 ]; then
+        python3 -IB scripts/validation_batch.py detach "$$" >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+matchsticks_exit_guard_install beta_cleanup
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 export GIT_TERMINAL_PROMPT=0
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
@@ -98,6 +105,26 @@ if [ -n "$dirty" ] || [ "$tip" != "$head" ]; then
 fi
 action="$(batch begin "$head" "$mode")"
 echo "beta $head · $action"
+if [ "$action" != obsolete ] && [ "$action" != idle ]; then
+    superseded="$(batch attach "$head" "$$" || true)"
+    BETA_ATTACHED=1
+    if [ -n "$superseded" ]; then
+        old_pid="${superseded%%$'\t'*}"
+        rest="${superseded#*$'\t'}"
+        old_head="${rest%%$'\t'*}"
+        old_start="${rest#*$'\t'}"
+        cur_start="$(/bin/ps -p "$old_pid" -o lstart= 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
+        if [ -n "$old_pid" ] && [ -n "$cur_start" ] && [ "$cur_start" = "$old_start" ]; then
+            echo "新提交 $head 接管验收，平滑中止已过时的旧 beta 验证 pid=${old_pid}（${old_head}）"
+            kill -TERM "$old_pid" 2>/dev/null || true
+            wait_i=0
+            while [ "$wait_i" -lt 75 ] && kill -0 "$old_pid" 2>/dev/null; do
+                sleep 0.2
+                wait_i=$((wait_i + 1))
+            done
+        fi
+    fi
+fi
 case "$action" in
     obsolete) matchsticks_exit_guard_exit 0 ;;
     full) run_matrix ;;

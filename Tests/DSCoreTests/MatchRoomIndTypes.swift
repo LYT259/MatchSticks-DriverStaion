@@ -253,58 +253,73 @@ struct IndByteReader {
     }
 }
 
+private let indHexChars: [Character] = Array("0123456789abcdef")
+private let indHexUTF8: [UInt8] = Array("0123456789abcdef".utf8)
+private let indHexNibbleTable: [UInt8] = {
+    var t = [UInt8](repeating: 255, count: 256)
+    for i in 0..<10 { t[48 + i] = UInt8(i) }
+    for i in 0..<6 { t[97 + i] = UInt8(10 + i); t[65 + i] = UInt8(10 + i) }
+    return t
+}()
+
 func indHexDigit(_ n: UInt8) -> Character {
-    let table = Array("0123456789abcdef")
-    return table[Int(n & 0x0F)]
+    indHexChars[Int(n & 0x0F)]
 }
 
 func indBytesToHex(_ bytes: [UInt8]) -> String {
-    var out = ""
-    out.reserveCapacity(bytes.count * 2)
-    let table = Array("0123456789abcdef")
-    for b in bytes {
-        out.append(table[Int(b >> 4)])
-        out.append(table[Int(b & 0x0F)])
+    if bytes.isEmpty { return "" }
+    var out = [UInt8](repeating: 0, count: bytes.count &* 2)
+    indHexUTF8.withUnsafeBufferPointer { tbl in
+        bytes.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                guard let tp = tbl.baseAddress, let sp = src.baseAddress, let dp = dst.baseAddress else { return }
+                var i = 0
+                let n = src.count
+                while i < n {
+                    let b = Int(sp[i])
+                    let o = i &* 2
+                    dp[o] = tp[b >> 4]
+                    dp[o &+ 1] = tp[b & 0x0F]
+                    i &+= 1
+                }
+            }
+        }
     }
-    return out
+    return String(decoding: out, as: UTF8.self)
 }
 
 func indHexString(_ value: UInt64, width: Int = 0) -> String {
     if value == 0 { return String(repeating: "0", count: max(1, width)) }
     var v = value
-    var chars: [Character] = []
-    let table = Array("0123456789abcdef")
+    var rev = [UInt8]()
+    rev.reserveCapacity(max(16, width))
     while v > 0 {
-        chars.append(table[Int(v & 0xF)])
+        rev.append(indHexUTF8[Int(v & 0xF)])
         v >>= 4
     }
-    while chars.count < width { chars.append("0") }
-    return String(chars.reversed())
+    while rev.count < width { rev.append(48) }
+    rev.reverse()
+    return String(decoding: rev, as: UTF8.self)
 }
 
 func indHexToBytes(_ hex: String) -> [UInt8] {
-    let raw = Array(hex.utf8)
-    var clean: [UInt8] = []
-    clean.reserveCapacity(raw.count)
-    for b in raw where b != 45 && b != 32 { clean.append(b) }
-    guard clean.count % 2 == 0 else { return [] }
-    func nib(_ v: UInt8) -> UInt8 {
-        if v >= 48 && v <= 57 { return v - 48 }
-        if v >= 97 && v <= 102 { return v - 87 }
-        if v >= 65 && v <= 70 { return v - 55 }
-        return 255
-    }
     var out: [UInt8] = []
-    out.reserveCapacity(clean.count / 2)
-    var i = 0
-    while i < clean.count {
-        let hi = nib(clean[i])
-        let lo = nib(clean[i + 1])
-        if hi == 255 || lo == 255 { return [] }
-        out.append((hi << 4) | lo)
-        i += 2
+    out.reserveCapacity(hex.utf8.count / 2)
+    var hasHi = false
+    var hiNib: UInt8 = 0
+    for b in hex.utf8 {
+        if b == 45 || b == 32 { continue }
+        let nib = indHexNibbleTable[Int(b)]
+        if nib == 255 { return [] }
+        if !hasHi {
+            hiNib = nib
+            hasHi = true
+        } else {
+            out.append((hiNib << 4) | nib)
+            hasHi = false
+        }
     }
-    return out
+    return hasHi ? [] : out
 }
 
 func indDigest(_ bytes: [UInt8]) -> String {

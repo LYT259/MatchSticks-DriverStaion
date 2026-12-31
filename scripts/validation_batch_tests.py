@@ -132,8 +132,15 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(["follow", run], enter())
         with mock.patch.dict(os.environ, MATCHSTICKS_DS_WINDOWS_REF="beta",
                              MATCHSTICKS_DS_LINUX_GITHUB_APPROVED="允许",
-                             MATCHSTICKS_DS_WINDOWS_WORKFLOW="full-validation.yml"):
+                             MATCHSTICKS_DS_WINDOWS_WORKFLOW="full-validation.yml",
+                             MATCHSTICKS_DS_TEST_PORT_WAIT="14400",
+                             MATCHSTICKS_DS_BUILD_JOBS="4",
+                             MATCHSTICKS_DS_BUILD_NICE="10",
+                             CARGO_TARGET_DIR="/tmp/shared-cargo",
+                             PATH="/custom/a:" + os.environ.get("PATH", "")):
             self.assertEqual(["follow", run], enter())
+        with mock.patch.dict(os.environ, MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS="180"):
+            self.assertEqual("lead", enter()[0])
         with mock.patch.dict(os.environ, MDS_SMOKE_FLOAT="different"):
             self.assertEqual("lead", enter()[0])
         for kw in (dict(kind="core"), dict(head="0"*40), dict(host="two"),
@@ -148,6 +155,33 @@ class BatchTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             state.status(self.work, run, self.base)
         self.assertEqual("lead", enter()[0])
+
+    def test_attach_supersedes_older_beta_runner_only(self):
+        self.assertEqual("full", self.call("begin", self.base, "--merge"))
+        sleeper = subprocess.Popen(["/bin/sleep", "30"])
+        self.addCleanup(lambda: (sleeper.terminate(), sleeper.wait()))
+        self.assertEqual("", self.call("attach", self.base, str(sleeper.pid)))
+        # 同 SHA 再 attach 不触发让位
+        self.assertEqual("", self.call("attach", self.base, str(os.getpid())))
+        db = json.loads(self.call("status"))
+        self.assertEqual(sleeper.pid, db["runner"]["pid"])
+        # 更新提交登记后 attach 返回旧执行者 pid/head/start
+        newer = self.commit("Sources/DSCore/X.swift")
+        self.assertEqual("full", self.call("begin", newer, "--merge"))
+        superseded = self.call("attach", newer, str(os.getpid()))
+        parts = superseded.split("\t")
+        self.assertEqual(3, len(parts))
+        self.assertEqual(str(sleeper.pid), parts[0])
+        self.assertEqual(self.base, parts[1])
+        self.assertTrue(parts[2])
+        db = json.loads(self.call("status"))
+        self.assertEqual(os.getpid(), db["runner"]["pid"])
+        self.assertEqual(newer, db["runner"]["head"])
+        # detach 只清自己的记录
+        self.call("detach", str(sleeper.pid))
+        self.assertIn("runner", json.loads(self.call("status")))
+        self.call("detach", str(os.getpid()))
+        self.assertNotIn("runner", json.loads(self.call("status")))
 
 
 if __name__ == "__main__":

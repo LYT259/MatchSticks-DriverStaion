@@ -72,6 +72,9 @@ export GIT_TERMINAL_PROMPT=0  # 凭据不可用时让 git 立即失败，不在�
 cd "$(dirname "$0")/.."
 REPO_ROOT="$PWD"
 source scripts/exit-guard.sh
+if [ -f scripts/build-tuning.sh ]; then
+    source scripts/build-tuning.sh
+fi
 export MATCHSTICKS_DRIVER_STAION_WINDOW_SCREEN=builtin
 export MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1
 
@@ -80,6 +83,7 @@ SWIFT_BIN="${MATCHSTICKS_DS_LINUX_SWIFT_BIN:-swift}"
 WORKFLOW="${MATCHSTICKS_DS_WINDOWS_WORKFLOW:-full-validation.yml}"
 WINDOWS_REF="${MATCHSTICKS_DS_WINDOWS_REF:-}"
 WINDOWS_WAIT="${MATCHSTICKS_DS_WINDOWS_WAIT:-90}"
+WINDOWS_POLL_SECONDS="${MATCHSTICKS_DS_WINDOWS_POLL_SECONDS:-10}"
 MATCHSTICKS_DS_TEST_PORT_WAIT="${MATCHSTICKS_DS_TEST_PORT_WAIT:-900}"
 LINUX_GITHUB_APPROVAL="${MATCHSTICKS_DS_LINUX_GITHUB_APPROVED:-}"
 LINUX_MODE="ssh"
@@ -122,6 +126,7 @@ HEAD_SHA=""
 REMOTE_DIR=""
 MAC_STEP_ERR_DIR=""   # Mac 脚本 stderr 副本所在的临时目录（空 = 还没建）
 MAC_STEP_RELAY_PID="" # 正在替某个 Mac 脚本转送 stderr 的后台作业（空 = 没有）
+MAC_WAVE_PIDS=()      # Mac 纯离线并行波次当前在跑的后台子进程 PID
 
 summary() {
     if [ "$KIND" = core ]; then echo "仅三端核心专项，非全量验收"; fi
@@ -168,6 +173,16 @@ worker_cleanup() {
             *" $MAC_STEP_RELAY_PID "*) kill "$MAC_STEP_RELAY_PID" 2>/dev/null ;;
         esac
     fi
+    local wp
+    for wp in ${MAC_WAVE_PIDS[@]+"${MAC_WAVE_PIDS[@]}"}; do
+        [ -n "$wp" ] || continue
+        kill -TERM "$wp" 2>/dev/null || true
+    done
+    for wp in ${MAC_WAVE_PIDS[@]+"${MAC_WAVE_PIDS[@]}"}; do
+        [ -n "$wp" ] || continue
+        wait "$wp" 2>/dev/null || true
+    done
+    MAC_WAVE_PIDS=()
     [ -z "$MAC_STEP_ERR_DIR" ] || rm -rf "$MAC_STEP_ERR_DIR"
     return "$cleanup_failed"
 }
@@ -243,6 +258,9 @@ preflight() {
     esac
     case "$WINDOWS_WAIT" in
         ''|*[!0-9]*) pf "MATCHSTICKS_DS_WINDOWS_WAIT 必须是非负整数分钟数（得到：${WINDOWS_WAIT}）" ;;
+    esac
+    case "$WINDOWS_POLL_SECONDS" in
+        ''|0|*[!0-9]*) pf "MATCHSTICKS_DS_WINDOWS_POLL_SECONDS 必须是正整数秒数（得到：${WINDOWS_POLL_SECONDS}）" ;;
     esac
     # 远端 swift 路径会被拼进远端 shell 命令：只接受纯路径字符（拒绝空格/引号/分号等），防止误配置变成任意命令
     case "$SWIFT_BIN" in
@@ -420,28 +438,56 @@ mac_step_relay_stderr() { # 后台作业：stdin 是 fifo；逐行立即写到�
     [ -z "$line" ] || { printf '%s' "$line" >> "$step_err"; printf '%s' "$line" >&2; }
 }
 
-run_mac() {
-# ---- [1/4] Mac：当前 HEAD ----
-echo
-echo "== [1/4] Mac 本机：commit=$HEAD_SHA =="
-MAC_STATUS="运行中"
-MAC_DETAIL="swift build"
-mac_fail() { MAC_STATUS="失败"; MAC_DETAIL="${MAC_DETAIL} ✗"; fail "Mac $*"; }
-head_unchanged || mac_fail "开始前 HEAD 已改变或无法复核"
-[ "$KIND" = core ] || swift build || mac_fail "swift build 失败"
-# 被吞掉的错误：下级脚本靠退出码判成败，但展开错误出在 "$(...)" 或 <(...) 里时，各版本的 bash 都让外层命令
-# 照常成功，脚本接着跑到末尾、以 0 退出，只在 stderr 留一行 bash 自己报的错（scripts/exit-guard.sh 看不到这一种，#386）。
-# 所以每个脚本的 stderr 经 fifo 由后台作业转送：照常透传给本脚本的 stderr，另存一份供下面的检查。
-# 不用 tee：它的输出经 stdio 整块缓冲，本脚本的输出不是终端时（重定向进日志），下级脚本的 stderr 要等它退出或攒够
-# 一整块才落到日志里，次序全乱。副本文件名用脚本名（清单里的路径都是 scripts/ 下的一层）。
-MAC_STEP_ERR_DIR="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-validate-all-stderr.XXXXXX")" \
-    || mac_fail "建不出存放 stderr 副本的临时目录"
-for step in "${MAC_STEPS[@]}"; do
-    step_start=$SECONDS
+# 纯离线隔离脚本白名单（ADR-0035）：仅收录确认不碰固定端口、不起 App/GUI、不跑实时性能观测窗、各自使用
+# 独立 mktemp 临时目录的脚本；未来新增 scripts/test-*.sh 默认 fail-closed 走串行通道。
+mac_is_offline_wave_step() { # $1=step path
+    case "$1" in
+        scripts/test-validation-scripts.sh|\
+        scripts/test-ui-data-isolation.sh|\
+        scripts/test-resource-monitor.sh|\
+        scripts/test-room-p7.sh|\
+        scripts/test-room-bench.sh|\
+        scripts/test-port-lock.sh|\
+        scripts/test-star-link.sh|\
+        scripts/test-mds-ble-build.sh|\
+        scripts/test-codesign-requirement.sh|\
+        scripts/test-icon.sh|\
+        scripts/test-icon-gate.sh|\
+        scripts/test-icon-geometry.sh|\
+        scripts/test-install-channel.sh|\
+        scripts/test-release-key.sh|\
+        scripts/test-update-feed-server.sh|\
+        scripts/test-diagnostics-worker.sh|\
+        scripts/test-defaults-domain-diff.sh|\
+        scripts/test-docs.sh|\
+        scripts/test-exit-guard.sh|\
+        scripts/test-validation-offscreen.sh|\
+        scripts/test-background-performance-report.sh)
+            return 0 ;;
+        *)
+            return 1 ;;
+    esac
+}
+
+mac_offline_wave_priority() { # $1=step path -> 越小越先调度（按耗时降序 LPT 均衡三路）
+    case "$1" in
+        scripts/test-validation-scripts.sh) echo 10 ;;
+        scripts/test-ui-data-isolation.sh) echo 20 ;;
+        scripts/test-resource-monitor.sh) echo 30 ;;
+        scripts/test-room-p7.sh) echo 40 ;;
+        scripts/test-room-bench.sh) echo 50 ;;
+        scripts/test-port-lock.sh) echo 60 ;;
+        scripts/test-mds-ble-build.sh) echo 70 ;;
+        scripts/test-star-link.sh) echo 80 ;;
+        *) echo 90 ;;
+    esac
+}
+
+mac_run_serial_step() { # $1=step path
+    local step="$1" step_start=$SECONDS step_err step_status=0 step_wait=0 step_swallowed
     echo "-- Mac：$step"
     MAC_DETAIL="$MAC_DETAIL · ${step#scripts/}"
     step_err="$MAC_STEP_ERR_DIR/${step#scripts/}.err"
-    step_status=0
     mkfifo "$step_err.pipe" || mac_fail "建不出管道 $step_err.pipe"
     # 转送放在后台作业里：不开作业控制时后台作业不跟着 Ctrl-C 一起死，被打断的那一轮里脚本收尾写到 stderr 的内容照样透传
     mac_step_relay_stderr < "$step_err.pipe" &
@@ -449,10 +495,15 @@ for step in "${MAC_STEPS[@]}"; do
     case "$step" in
         scripts/test-port-lock.sh|scripts/test-validation-scripts.sh)
             MATCHSTICKS_DS_METRICS_FILE="" bash "$step" 2> "$step_err.pipe" || step_status=$? ;;
+        scripts/test-ui.sh)
+            if [ "$KIND" != core ]; then
+                MATCHSTICKS_DS_SKIP_PREBUILD=1 bash "$step" 2> "$step_err.pipe" || step_status=$?
+            else
+                bash "$step" 2> "$step_err.pipe" || step_status=$?
+            fi ;;
         *) bash "$step" 2> "$step_err.pipe" || step_status=$? ;;
     esac
     # 写端全部关了转送才退出。有进程一直抓着这条 stderr 不放时它不退出：最多等 5 秒，然后收掉自己的这个作业
-    step_wait=0
     while kill -0 "$MAC_STEP_RELAY_PID" 2>/dev/null && [ "$step_wait" -lt 50 ]; do
         sleep 0.1
         step_wait=$((step_wait + 1))
@@ -471,7 +522,149 @@ for step in "${MAC_STEPS[@]}"; do
         printf '%s\n' "$step_swallowed" | sed 's/^/    /' >&2
         mac_fail "$step 以 0 退出，但 stderr 里有 bash 自己报的错（上面带缩进的行）：错误被吞掉了，按失败处理"
     fi
+}
+
+mac_run_offline_wave() { # $@=offline steps; 受控并发（默认 3 路），完整保留逐脚本退出码与 stderr 吞错检查（#386）
+    local max_jobs="${MATCHSTICKS_DS_MAC_WAVE_JOBS:-3}"
+    case "$max_jobs" in ''|*[!0-9]*) max_jobs=1 ;; esac
+    [ "$max_jobs" -lt 1 ] && max_jobs=1
+    if [ "$max_jobs" -eq 1 ] || [ "$#" -le 1 ]; then
+        local s
+        for s in "$@"; do mac_run_serial_step "$s"; done
+        return 0
+    fi
+    local ordered=() line s
+    while IFS= read -r line; do
+        [ -n "$line" ] && ordered+=("${line#* }")
+    done < <(for s in "$@"; do printf '%03d %s\n' "$(mac_offline_wave_priority "$s")" "$s"; done | LC_ALL=C sort)
+
+    echo "-- Mac 纯离线波次（${#ordered[@]} 个隔离脚本，最多 ${max_jobs} 路并行；固定端口/GUI/后台性能观测窗严格独占）--"
+    local wave_start=$SECONDS
+    local active_pids=() active_steps=() active_starts=()
+    local next_idx=0 total="${#ordered[@]}" failed_msg=""
+    while [ "$next_idx" -lt "$total" ] || [ "${#active_pids[@]}" -gt 0 ]; do
+        while [ -z "$failed_msg" ] && [ "$next_idx" -lt "$total" ] && [ "${#active_pids[@]}" -lt "$max_jobs" ]; do
+            local step="${ordered[$next_idx]}"
+            local base="${step#scripts/}"
+            local out_f="$MAC_STEP_ERR_DIR/${base}.out"
+            local err_f="$MAC_STEP_ERR_DIR/${base}.err"
+            MAC_DETAIL="$MAC_DETAIL · $base"
+            case "$step" in
+                scripts/test-port-lock.sh|scripts/test-validation-scripts.sh)
+                    MATCHSTICKS_DS_METRICS_FILE="" bash "$step" > "$out_f" 2> "$err_f" & ;;
+                *)
+                    bash "$step" > "$out_f" 2> "$err_f" & ;;
+            esac
+            local pid=$!
+            active_pids+=("$pid")
+            active_steps+=("$step")
+            active_starts+=("$SECONDS")
+            MAC_WAVE_PIDS=("${active_pids[@]}")
+            next_idx=$((next_idx + 1))
+        done
+
+        local progressed=0 i=0
+        local new_pids=() new_steps=() new_starts=()
+        while [ "$i" -lt "${#active_pids[@]}" ]; do
+            local pid="${active_pids[$i]}"
+            local step="${active_steps[$i]}"
+            local started_at="${active_starts[$i]}"
+            if kill -0 "$pid" 2>/dev/null; then
+                new_pids+=("$pid")
+                new_steps+=("$step")
+                new_starts+=("$started_at")
+            else
+                progressed=1
+                local rc=0
+                wait "$pid" || rc=$?
+                local base="${step#scripts/}"
+                local out_f="$MAC_STEP_ERR_DIR/${base}.out"
+                local err_f="$MAC_STEP_ERR_DIR/${base}.err"
+                echo "-- Mac：$step"
+                [ -s "$out_f" ] && cat "$out_f"
+                [ -s "$err_f" ] && cat "$err_f" >&2
+                echo "Mac $step 耗时 $((SECONDS - started_at))s · rc=$rc"
+                if [ "$rc" -ne 0 ] && [ -z "$failed_msg" ]; then
+                    failed_msg="$step 失败"
+                elif [ "$rc" -eq 0 ] && [ -z "$failed_msg" ]; then
+                    local step_swallowed
+                    step_swallowed="$(mac_step_swallowed_errors "$err_f")"
+                    if [ -n "$step_swallowed" ]; then
+                        printf '%s\n' "$step_swallowed" | sed 's/^/    /' >&2
+                        failed_msg="$step 以 0 退出，但 stderr 里有 bash 自己报的错（上面带缩进的行）：错误被吞掉了，按失败处理"
+                    fi
+                fi
+            fi
+            i=$((i + 1))
+        done
+        active_pids=(${new_pids[@]+"${new_pids[@]}"})
+        active_steps=(${new_steps[@]+"${new_steps[@]}"})
+        active_starts=(${new_starts[@]+"${new_starts[@]}"})
+        MAC_WAVE_PIDS=(${active_pids[@]+"${active_pids[@]}"})
+        if [ -n "$failed_msg" ]; then
+            for pid in ${active_pids[@]+"${active_pids[@]}"}; do
+                kill -TERM "$pid" 2>/dev/null || true
+            done
+            for pid in ${active_pids[@]+"${active_pids[@]}"}; do
+                wait "$pid" 2>/dev/null || true
+            done
+            MAC_WAVE_PIDS=()
+            mac_fail "$failed_msg"
+        fi
+        [ "$progressed" -eq 1 ] || sleep 0.2
+    done
+    echo "Mac 纯离线波次完成（${total} 个脚本），总耗时 $((SECONDS - wave_start))s"
+}
+
+run_mac() {
+# ---- [1/4] Mac：当前 HEAD ----
+echo
+echo "== [1/4] Mac 本机：commit=$HEAD_SHA =="
+MAC_STATUS="运行中"
+MAC_DETAIL="swift build"
+mac_fail() { MAC_STATUS="失败"; MAC_DETAIL="${MAC_DETAIL} ✗"; fail "Mac $*"; }
+head_unchanged || mac_fail "开始前 HEAD 已改变或无法复核"
+if [ "$KIND" = fresh ] || [ "$KIND" = stable ]; then
+    export MATCHSTICKS_DS_FRESH_BUILD=1
+    export MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS="${MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS:-180}"
+else
+    export MATCHSTICKS_DS_FRESH_BUILD="${MATCHSTICKS_DS_FRESH_BUILD:-0}"
+    export MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS="${MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS:-60}"
+fi
+if [ "$KIND" != core ]; then
+    if declare -F matchsticks_swift_build >/dev/null 2>&1; then
+        matchsticks_swift_build || mac_fail "swift build 失败"
+    else
+        swift build || mac_fail "swift build 失败"
+    fi
+fi
+# 被吞掉的错误：下级脚本靠退出码判成败，但展开错误出在 "$(...)" 或 <(...) 里时，各版本的 bash 都让外层命令
+# 照常成功，脚本接着跑到末尾、以 0 退出，只在 stderr 留一行 bash 自己报的错（scripts/exit-guard.sh 看不到这一种，#386）。
+# 所以每个脚本的 stderr 经 fifo 或独立文件另存一份供下面的检查。
+MAC_STEP_ERR_DIR="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-validate-all-stderr.XXXXXX")" \
+    || mac_fail "建不出存放 stderr 副本的临时目录"
+
+local serial_before=() offline_wave=() serial_after=() step
+for step in "${MAC_STEPS[@]}"; do
+    if [ "$step" = "scripts/test-core.sh" ]; then
+        serial_before+=("$step")
+    elif mac_is_offline_wave_step "$step"; then
+        offline_wave+=("$step")
+    else
+        serial_after+=("$step")
+    fi
 done
+
+for step in ${serial_before[@]+"${serial_before[@]}"}; do
+    mac_run_serial_step "$step"
+done
+if [ "${#offline_wave[@]}" -gt 0 ]; then
+    mac_run_offline_wave "${offline_wave[@]}"
+fi
+for step in ${serial_after[@]+"${serial_after[@]}"}; do
+    mac_run_serial_step "$step"
+done
+
 rm -rf "$MAC_STEP_ERR_DIR"
 MAC_STEP_ERR_DIR=""
 MAC_STATUS="通过"
@@ -544,9 +737,19 @@ git archive --format=tar "$HEAD_SHA" | "${SSH[@]}" "tar -xf - -C '$REMOTE_DIR'"
 archive_status=("${PIPESTATUS[@]}")
 [ "${archive_status[0]}" = "0" ] || linux_fail "git archive ${HEAD_SHA} 失败（退出码 ${archive_status[0]}；141 = 远端提前关闭了管道，原因见上方 ssh/tar 报错）"
 [ "${archive_status[1]}" = "0" ] || linux_fail "远端解包失败（ssh / tar 退出码 ${archive_status[1]}）"
-copy_sparkle_cache_if_available
-# 远端 PATH 沿用上面实际探测成功的 swift；SwiftPM/Clang 缓存全部留在本次目录，不写根分区默认缓存位置
-remote_test_env="${REMOTE_PATH_PREFIX}SWIFTPM_CACHE_PATH='${REMOTE_DIR}/swiftpm-cache' SWIFTPM_MANIFEST_CACHE=local CLANG_MODULE_CACHE_PATH='${REMOTE_DIR}/clang-module-cache' "
+# Package.swift 已按 #if os(macOS) 条件化 Sparkle 后，Linux 无需再传 Sparkle 缓存（ADR-0035）。
+if ! grep -Fq '#if os(macOS)' Package.swift 2>/dev/null; then
+    copy_sparkle_cache_if_available
+fi
+# 远端 PATH 沿用上面实际探测成功的 swift；SwiftPM/Clang 缓存全部留在本次目录，不写根分区默认缓存位置。
+# 常规 full/core 启用受控增量编译缓存（非阻塞锁、rsync --checksum 同步同一 SHA）；--fresh/--stable 禁用以保冷编复验。
+linux_inc_cache=1
+if [ "$KIND" = fresh ] || [ "$KIND" = stable ]; then
+    linux_inc_cache=0
+elif [ "${MATCHSTICKS_DS_LINUX_INCREMENTAL_CACHE+x}" = "x" ]; then
+    linux_inc_cache="$MATCHSTICKS_DS_LINUX_INCREMENTAL_CACHE"
+fi
+remote_test_env="${REMOTE_PATH_PREFIX}SWIFTPM_CACHE_PATH='${REMOTE_DIR}/swiftpm-cache' SWIFTPM_MANIFEST_CACHE=local CLANG_MODULE_CACHE_PATH='${REMOTE_DIR}/clang-module-cache' MATCHSTICKS_DS_LINUX_INCREMENTAL_CACHE=${linux_inc_cache} "
 if ! "${SSH[@]}" "cd '$REMOTE_DIR' && ${remote_test_env}MATCHSTICKS_DS_TEST_PORT_WAIT=${MATCHSTICKS_DS_TEST_PORT_WAIT} bash scripts/test-core.sh"; then
     linux_fail "主机 $HOST 上 DSCoreTests 失败"
 fi
@@ -632,10 +835,13 @@ PUSH_ID=""
 DISPATCH_ID=""
 OLD_IDS=""
 refresh_runs
-# push 和验证入口接近同时启动时，先给 GitHub 短暂的索引时间。
+# push 和验证入口接近同时启动时，先给 GitHub 短暂的索引时间（按 5s 渐进探测，出现即继续）。
 if [ "${#RUN_IDS[@]}" -eq 0 ] && [ "$WINDOWS_REF" = beta ]; then
-    sleep 15
-    refresh_runs
+    for _ in 1 2 3; do
+        sleep 5
+        refresh_runs
+        [ "${#RUN_IDS[@]}" -eq 0 ] || break
+    done
 fi
 if [ "$KIND" = stable ] || [ "$KIND" = fresh ] || [ "$LINUX_MODE" = github ]; then
     # 常规补测只加一个 Linux 作业。复验和 stable 在云端重新跑两端。
@@ -689,8 +895,8 @@ EOF
         DISPATCH_ID="$(printf '%s\n' "$dispatch" | sed -nE 's|^.*/actions/runs/([0-9]+)/*$|\1|p')"
         echo "已 dispatch 一次（${WORKFLOW}@${WINDOWS_REF}，期望 headSha=${HEAD_SHA}）；等待运行出现……"
         appeared=0
-        for _ in $(seq 1 40); do
-            sleep 15
+        for _ in $(seq 1 120); do
+            sleep 5
             refresh_runs
             if [ "$dispatch_seen" = 1 ]; then appeared=1; break; fi
         done
@@ -721,7 +927,7 @@ while :; do
     [ -z "$bad" ] || windows_fail "Actions 运行未通过：${bad}（不自动重试、不重新 dispatch）"
     [ "$pending" = "0" ] && break
     [ "$SECONDS" -lt "$deadline" ] || windows_fail "Actions 运行未在 ${WINDOWS_WAIT} 分钟内完成（$(describe_runs)）"
-    sleep 30
+    sleep "$WINDOWS_POLL_SECONDS"
     refresh_runs
     WINDOWS_DETAIL="$(describe_runs)"
 done
@@ -814,7 +1020,7 @@ while :; do
     fi
     [ "$pending" = 1 ] || break
     [ "$((SECONDS - STARTED))" -lt 14400 ] || fail "并行验证超过 4 小时"
-    sleep 1
+    sleep 0.2
 done
 head_unchanged || fail "结束时 HEAD 不一致"
 changes="$(git status --porcelain)" || fail "无法确认工作树"

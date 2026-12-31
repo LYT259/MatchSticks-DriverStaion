@@ -17,6 +17,11 @@ if CommandLine.arguments.dropFirst().first == "--ai-audit-ownership-helper" {
     aiAuditOwnershipHelperMain()
 }
 
+if CommandLine.arguments.dropFirst().first == "--supports-lanes" {
+    print("lanes:pure,fixed-port")
+    exit(0)
+}
+
 // 自定义 runner 不解析 SwiftPM 的 --filter。静默忽略会让局部检查意外占用固定端口。
 if CommandLine.arguments.dropFirst().contains(where: { $0 == "--filter" || $0.hasPrefix("--filter=") }) {
     let hint = "DSCoreTests 不支持 --filter。请用 MATCHSTICKS_DRIVER_STAION_TEST_ONLY=用例名子串 bash scripts/test-core.sh，经端口锁运行。\n"
@@ -151,13 +156,141 @@ let testOnlyFilter: String? = {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     return trimmed.isEmpty ? nil : trimmed
 }()
+
+enum TestLane: String {
+    case pure = "pure"
+    case fixedPort = "fixed-port"
+}
+
+// 车道与分片（ADR-0035）：默认固定端口车道（fail-closed，新增套件未显式标记一律按 fixed-port 串行持锁执行）。
+// 仅当未设置 TEST_ONLY 时生效；非法值 fail-closed 退出 64。
+let testLaneFilter: TestLane? = {
+    guard let raw = ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_TEST_LANE"] else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty || trimmed == "all" { return nil }
+    if let lane = TestLane(rawValue: trimmed) { return lane }
+    let hint = "DSCoreTests: 非法 MATCHSTICKS_DRIVER_STAION_TEST_LANE=\(trimmed)（允许：all / pure / fixed-port）\n"
+    FileHandle.standardError.write(Data(hint.utf8))
+    exit(64)
+}()
+
+let testShardConfig: (index: Int, total: Int)? = {
+    guard let raw = ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_TEST_SHARD"] else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return nil }
+    let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+    guard parts.count == 2, let idx = Int(parts[0]), let total = Int(parts[1]),
+          total >= 1, idx >= 1, idx <= total else {
+        let hint = "DSCoreTests: 非法 MATCHSTICKS_DRIVER_STAION_TEST_SHARD=\(trimmed)（格式为 <i>/<N>，1 <= i <= N）\n"
+        FileHandle.standardError.write(Data(hint.utf8))
+        exit(64)
+    }
+    return (idx, total)
+}()
+
+let testTimingEnabled: Bool = {
+    ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_TEST_TIMING"] == "1"
+}()
+
+// 按实测耗时分三段（NT4+传输层 / ind* 纯计算 / AI+开放问题）做 4 路 LPT 均衡分配（ADR-0035），
+// 避免重套件撞在同一分片，且让四路同步穿越 CPU 密集段以降低与网络回环段的相互干扰；
+// 每个套件仍确定性映射到唯一槽位（bucket % total + 1），数学上保证全部分片互不重叠且并集等于全量。
+private let heavyPureSuiteSlots: [String: Int] = [
+    // 段 1（ind* 之前）：NT4 与 MatchRoom 传输层（127.0.0.1:0 临时端口）
+    "nt4StartStopStageStress": 0,                    // ~15.0s
+    "matchRoomTransportStopReportsLingeringThread": 0, // ~5.0s
+    "nt4DescriptorOwnership": 1,                     // ~11.2s
+    "matchRoomTransportEndToEnd": 1,                 // ~7.1s
+    "matchRoomTransportHostileStream": 1,            // ~3s
+    "nt4WriterLeakDetection": 2,                     // ~7.6s
+    "nt4LargeFrameAccepted": 2,                      // ~6.4s
+    "matchRoomTransportHostileHost": 2,              // ~5.4s
+    "nt4WriterStress": 3,                            // ~4s
+    "nt4SlowClientNeverBlocksCaller": 3,             // ~4s
+    "nt4SendTimeoutDrop": 3,                         // ~3s
+    "nt4QueueOverflowDrop": 3,                       // ~3s
+    "matchRoomDiscoveryLoopback": 3,                 // ~2.4s
+    "matchRoomTransportLinkLost": 3,                 // ~3s
+
+    // 段 2：ind* 纯计算离线复核
+    "indP4ProdMatrixNegativeControls": 0,            // ~55s
+    "indP0ModelFullMatrixOfflineVerified": 1,        // ~40s
+    "indBehavioralFaultDetection": 2,                // ~26s
+    "indEvidenceVerifierNegativeControls": 3,        // ~22s
+    "indP4ProdAsyncMatrix": 3,                       // ~21s
+    "indP4ProdSyncMatrix": 2,                        // ~14s
+    "indEvidenceRunIdentitySHA": 1,                  // ~7s
+    "indP2ProdFaultMatrix": 2,                       // ~8s
+    "indP1EvidenceAndOracleNegativeControls": 3,     // ~3s
+    "indP2ProdPathDifferential": 3,                  // ~3s
+    "indP1CodecDifferentialAndFaultBytes": 2,        // ~3s
+    "indP2ProdHostileAndNegative": 1,                // ~1.6s
+    "indCatalogDeterminismAndClock": 3,              // ~1s
+    "indP1HeartbeatFaultAndOfflineReplay": 1,        // ~0.4s
+    "indP1DiscoveryMetaAndNegotiateDifferential": 3, // ~0.2s
+
+    // 段 3（ind* 之后）：AI Phase 1/2（无 CoreBridge）与开放问题传输层（127.0.0.1:0 + UUID 隔离目录/管道）
+    "aiPhase2HeadlessRunStepPID": 0,                 // ~24s
+    "aiIssue206PracticeSafety": 0,                   // ~7.7s
+    "matchRoomTransportInboundFlood": 0,             // ~4.5s
+    "aiIPCHostPolicyCut": 0,                         // ~2.4s
+    "aiPhase2HeadlessSimulator": 1,                  // ~16.4s
+    "aiPhase2ProcessDaemon": 1,                      // ~8s
+    "aiIssue287RunStepTailStall": 1,                 // ~7.4s
+    "aiCLIWithHost": 1,                              // ~4.9s
+    "matchRoomTransportDrainDeadlineFollowsClock": 1, // ~3.7s
+    "aiIPCHostNT4AndLogs": 1,                        // ~2.1s
+    "aiPhase2HeadlessRunStepVision": 2,              // ~11.5s
+    "aiPhase2HeadlessRunStepLifecycle": 2,           // ~8s
+    "aiCLIDirectNT4": 2,                             // ~7.3s
+    "aiIssue312SimLifecycleStaleThreadsAcrossRestarts": 2, // ~7.2s
+    "aiIPCHostAbuse": 2,                             // ~3.6s
+    "matchRoomMultilinkTCPStopRace": 2,              // ~3.1s
+    "aiPhase2ProcessKill": 3,                        // ~7s
+    "aiPhase2ProcessRunStepSignal": 3,               // ~7s
+    "aiPhase2ProcessTwoSessionStop": 3,              // ~7s
+    "aiPhase2HeadlessDaemon": 3,                     // ~6s
+    "aiPhase2HeadlessCLI": 3,                        // ~6s
+    "aiPhase2HeadlessControl": 3,                    // ~5s
+    "aiPhase2HeadlessAbort": 3,                      // ~5s
+]
+
+nonisolated(unsafe) var currentTestLane: TestLane = .fixedPort
+nonisolated(unsafe) var normalLaneSuiteCounter = 0
 nonisolated(unsafe) var matchedTestSuites = 0
+nonisolated(unsafe) var suiteTimings: [(name: String, ms: Int)] = []
+
+func inPureLane(_ body: () -> Void) {
+    let prev = currentTestLane
+    currentTestLane = .pure
+    defer { currentTestLane = prev }
+    body()
+}
 
 func runTest(_ name: String, _ body: () -> Void) {
-    if let testOnlyFilter, !name.localizedCaseInsensitiveContains(testOnlyFilter) { return }
+    if let testOnlyFilter {
+        if !name.localizedCaseInsensitiveContains(testOnlyFilter) { return }
+    } else {
+        if let testLaneFilter, currentTestLane != testLaneFilter { return }
+        if let shard = testShardConfig {
+            let bucket: Int
+            if let heavy = heavyPureSuiteSlots[name] {
+                bucket = heavy
+            } else {
+                bucket = normalLaneSuiteCounter
+                normalLaneSuiteCounter += 1
+            }
+            if (bucket % shard.total) + 1 != shard.index { return }
+        }
+    }
     matchedTestSuites += 1
     let before = failures.count
+    let startNs = testTimingEnabled ? DispatchTime.now().uptimeNanoseconds : 0
     body()
+    if testTimingEnabled {
+        let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000)
+        suiteTimings.append((name: name, ms: elapsedMs))
+    }
     print(failures.count == before ? "  PASS  \(name)" : "  FAIL  \(name)")
 }
 
@@ -418,25 +551,27 @@ if aiIssue208MetricsChildRequested() { exit(0) }
 setvbuf(stdout, nil, _IOLBF, 0) // 行缓冲：崩溃前也能看到进度（Windows UCRT 无等价行缓冲语义）
 #endif
 print("DSCore 协议回归测试")
-runTest("controlPacketGoldenMin", controlPacketGoldenMin)
-runTest("controlPacketGoldenJoystick", controlPacketGoldenJoystick)
-runTest("controlPacketDateAndTimezoneTags", controlPacketDateAndTimezoneTags)
-runTest("controlDecodeRoundTrip", controlDecodeRoundTrip)
-runTest("responseGoldenHeader", responseGoldenHeader)
-runTest("responseDecodeTags", responseDecodeTags)
-runTest("rio1UnknownDiskLayoutIsNotInvented", rio1UnknownDiskLayoutIsNotInvented)
-runTest("rio1CPUCountAndCoreGolden", rio1CPUCountAndCoreGolden)
-runTest("responseRejectsWrongVersionAndShortData", responseRejectsWrongVersionAndShortData)
-runTest("malformedTagBounds", malformedTagBounds)
-runTest("tcpFrameSplitAcrossChunks", tcpFrameSplitAcrossChunks)
-runTest("tcpVersionTagParse", tcpVersionTagParse)
-runTest("tcpErrorAndStdoutParse", tcpErrorAndStdoutParse)
-runTest("allianceStationSemantics", allianceStationSemantics)
-runTest("axisEncodingSaturation", axisEncodingSaturation)
-runTest("xinputAxisOrderDirewolfLayout", xinputAxisOrderDirewolfLayout)
-runTest("xinputAxisOrderNonXboxPassthrough", xinputAxisOrderNonXboxPassthrough)
-runTest("xinputAxisOrderRejectsNonSignatures", xinputAxisOrderRejectsNonSignatures)
-runTest("xinputAxisOrderApplyBoundsSafety", xinputAxisOrderApplyBoundsSafety)
+inPureLane {
+    runTest("controlPacketGoldenMin", controlPacketGoldenMin)
+    runTest("controlPacketGoldenJoystick", controlPacketGoldenJoystick)
+    runTest("controlPacketDateAndTimezoneTags", controlPacketDateAndTimezoneTags)
+    runTest("controlDecodeRoundTrip", controlDecodeRoundTrip)
+    runTest("responseGoldenHeader", responseGoldenHeader)
+    runTest("responseDecodeTags", responseDecodeTags)
+    runTest("rio1UnknownDiskLayoutIsNotInvented", rio1UnknownDiskLayoutIsNotInvented)
+    runTest("rio1CPUCountAndCoreGolden", rio1CPUCountAndCoreGolden)
+    runTest("responseRejectsWrongVersionAndShortData", responseRejectsWrongVersionAndShortData)
+    runTest("malformedTagBounds", malformedTagBounds)
+    runTest("tcpFrameSplitAcrossChunks", tcpFrameSplitAcrossChunks)
+    runTest("tcpVersionTagParse", tcpVersionTagParse)
+    runTest("tcpErrorAndStdoutParse", tcpErrorAndStdoutParse)
+    runTest("allianceStationSemantics", allianceStationSemantics)
+    runTest("axisEncodingSaturation", axisEncodingSaturation)
+    runTest("xinputAxisOrderDirewolfLayout", xinputAxisOrderDirewolfLayout)
+    runTest("xinputAxisOrderNonXboxPassthrough", xinputAxisOrderNonXboxPassthrough)
+    runTest("xinputAxisOrderRejectsNonSignatures", xinputAxisOrderRejectsNonSignatures)
+    runTest("xinputAxisOrderApplyBoundsSafety", xinputAxisOrderApplyBoundsSafety)
+}
 runTest("directInterfaceSelection", directInterfaceSelectionTests)
 runTest("directInterfaceLoopbackBinding", directInterfaceLoopbackBindingTests)
 runTest("directInterfaceBindFailureSafety", directInterfaceBindFailureSafetyTests)
@@ -461,7 +596,9 @@ runTest("tcpFrameNeverOverflows", tcpFrameNeverOverflowsTests)
 runTest("brokenPipeDoesNotKillProcess", brokenPipeDoesNotKillProcessTests)
 runTest("webuiBoundarySocket", webuiBoundarySocketTests)
 runTest("webuiAdmission", webuiAdmissionTests)
-runTest("nt4LargeFrameAccepted", nt4LargeFrameAcceptedTests)
+inPureLane {
+    runTest("nt4LargeFrameAccepted", nt4LargeFrameAcceptedTests)
+}
 runTest("loopbackIntegration", loopbackIntegrationTest)
 runTest("dateTagLifecycle", dateTagLifecycleTests)
 // #544：UDP 接收路径诊断计数、同端口具体地址占用（macOS 可稳定复现 DS 侧特征）、目标往返切换、对端不应答
@@ -501,88 +638,97 @@ runTest("socketCompatTransportOptions", socketCompatTransportOptionTests)
 runTest("socketCompatSendTimeoutCarry", socketCompatSendTimeoutCarryTests)
 runTest("socketCompatBoundary", socketCompatBoundaryTests)
 // 联机练习房间协议与房主权威核心（ADR-0017；纯内存回环，不绑 socket、不启动 App、不接触机器人）
-runTest("matchRoomCodecRoundTrip", matchRoomCodecRoundTripTests)
-runTest("matchRoomCodecMalformedInput", matchRoomCodecMalformedInputTests)
-runTest("matchRoomSnapshotValidation", matchRoomSnapshotValidationTests)
-runTest("matchRoomEventSemantics", matchRoomEventSemanticsTests)
-runTest("matchRoomRequestID", matchRoomRequestIDTests)
-runTest("matchRoomNumericLimits", matchRoomNumericLimitsTests)
-runTest("matchRoomRandomSourceConcurrency", matchRoomRandomSourceConcurrencyTests)
-runTest("matchRoomCodeReproducibility", matchRoomCodeTests)
-runTest("matchRoomSafetyBoundary", matchRoomSafetyBoundaryTests)
-runTest("matchRoomLoopbackLobby", matchRoomLoopbackLobbyTests)
-runTest("matchRoomLoopbackAuthorization", matchRoomLoopbackAuthorizationTests)
-runTest("matchRoomLoopbackStartSnapshot", matchRoomLoopbackStartSnapshotTests)
-runTest("matchRoomLoopbackTimeline", matchRoomLoopbackTimelineTests)
-runTest("matchRoomLoopbackReconnect", matchRoomLoopbackReconnectTests)
-runTest("matchRoomLoopbackOneWayLink", matchRoomLoopbackOneWayLinkTests)
-runTest("matchRoomLoopbackStaleFrames", matchRoomLoopbackStaleFrameTests)
-runTest("matchRoomLoopbackLeakedReplies", matchRoomLoopbackLeakedReplyTests)
-runTest("matchRoomLoopbackHostLost", matchRoomLoopbackHostLostTests)
-runTest("matchRoomLoopbackJoinFailures", matchRoomLoopbackJoinFailureTests)
-runTest("matchRoomLoopbackReservation", matchRoomLoopbackReservationTests)
-runTest("matchRoomLoopbackMissedStart", matchRoomLoopbackMissedStartTests)
-runTest("matchRoomLoopbackLostStartFrame", matchRoomLoopbackLostStartFrameTests)
-runTest("matchRoomLoopbackLostEndFrame", matchRoomLoopbackLostEndFrameTests)
-runTest("matchRoomLoopbackFinishedSnapshot", matchRoomLoopbackFinishedSnapshotTests)
-runTest("matchRoomLoopbackRevision", matchRoomLoopbackRevisionTests)
-runTest("matchRoomLoopbackSkippedMatch", matchRoomLoopbackSkippedMatchTests)
-runTest("matchRoomLoopbackHostToken", matchRoomLoopbackHostTokenTests)
-runTest("matchRoomLoopbackForeignRoomCode", matchRoomLoopbackForeignRoomCodeTests)
-runTest("matchRoomLoopbackClockFilter", matchRoomLoopbackClockFilterTests)
-// 第 1 步评审留下的三处纯核心修正，加上传输层重连要用的 linkRestored（纯内存回环）
-runTest("matchRoomLoopbackRejoinRoomIdentity", matchRoomLoopbackRejoinRoomIdentityTests)
-runTest("matchRoomLoopbackNewerMatchSnapshot", matchRoomLoopbackNewerMatchSnapshotTests)
-runTest("matchRoomLoopbackForgedLead", matchRoomLoopbackForgedLeadTests)
-runTest("matchRoomLoopbackOverflowingLead", matchRoomLoopbackOverflowingLeadTests)
-runTest("matchRoomLoopbackLinkRestored", matchRoomLoopbackLinkRestoredTests)
-runTest("matchRoomLoopbackRoomLostDeadline", matchRoomLoopbackRoomLostDeadlineTests)
-// 联机练习房间传输层与局域网发现（ADR-0020；真实 socket、真实线程，全部绑 127.0.0.1 + 临时端口 0）
-runTest("matchRoomFrameStream", matchRoomFrameStreamTests)
-runTest("matchRoomTransportBinding", matchRoomTransportBindingTests)
-runTest("matchRoomTransportUnicastIsolation", matchRoomTransportUnicastIsolationTests)
-runTest("matchRoomTransportSourceMapping", matchRoomTransportSourceMappingTests)
-runTest("matchRoomTransportLinkLost", matchRoomTransportLinkLostTests)
-runTest("matchRoomTransportHostileStream", matchRoomTransportHostileStreamTests)
-runTest("matchRoomTransportHostileHost", matchRoomTransportHostileHostTests)
-runTest("matchRoomTransportStartStop", matchRoomTransportStartStopTests)
-runTest("matchRoomTransportEndToEnd", matchRoomTransportEndToEndTests)
-// 局域网发现：报文与网卡筛选是纯函数，应答端与查询端在 127.0.0.1 的临时端口上经真实 UDP 往返
-runTest("matchRoomDiscoveryPacket", matchRoomDiscoveryPacketTests)
-runTest("matchRoomDiscoveryEncodingSafety", matchRoomDiscoveryEncodingSafetyTests)
-runTest("matchRoomDiscoveryUnencodableRoom", matchRoomDiscoveryUnencodableRoomTests)
-runTest("matchRoomDiscoveryOversizedName", matchRoomDiscoveryOversizedNameTests)
-runTest("matchRoomDiscoveryBroadcastPin", matchRoomDiscoveryBroadcastPinTests)
-runTest("matchRoomDiscoveryInterfaces", matchRoomDiscoveryInterfacesTests)
-runTest("matchRoomDiscoveryLoopback", matchRoomDiscoveryLoopbackTests)
+inPureLane {
+    runTest("matchRoomCodecRoundTrip", matchRoomCodecRoundTripTests)
+    runTest("matchRoomCodecMalformedInput", matchRoomCodecMalformedInputTests)
+    runTest("matchRoomSnapshotValidation", matchRoomSnapshotValidationTests)
+    runTest("matchRoomEventSemantics", matchRoomEventSemanticsTests)
+    runTest("matchRoomRequestID", matchRoomRequestIDTests)
+    runTest("matchRoomNumericLimits", matchRoomNumericLimitsTests)
+    runTest("matchRoomRandomSourceConcurrency", matchRoomRandomSourceConcurrencyTests)
+    runTest("matchRoomCodeReproducibility", matchRoomCodeTests)
+    runTest("matchRoomSafetyBoundary", matchRoomSafetyBoundaryTests)
+    runTest("matchRoomLoopbackLobby", matchRoomLoopbackLobbyTests)
+    runTest("matchRoomLoopbackAuthorization", matchRoomLoopbackAuthorizationTests)
+    runTest("matchRoomLoopbackStartSnapshot", matchRoomLoopbackStartSnapshotTests)
+    runTest("matchRoomLoopbackTimeline", matchRoomLoopbackTimelineTests)
+    runTest("matchRoomLoopbackReconnect", matchRoomLoopbackReconnectTests)
+    runTest("matchRoomLoopbackOneWayLink", matchRoomLoopbackOneWayLinkTests)
+    runTest("matchRoomLoopbackStaleFrames", matchRoomLoopbackStaleFrameTests)
+    runTest("matchRoomLoopbackLeakedReplies", matchRoomLoopbackLeakedReplyTests)
+    runTest("matchRoomLoopbackHostLost", matchRoomLoopbackHostLostTests)
+    runTest("matchRoomLoopbackJoinFailures", matchRoomLoopbackJoinFailureTests)
+    runTest("matchRoomLoopbackReservation", matchRoomLoopbackReservationTests)
+    runTest("matchRoomLoopbackMissedStart", matchRoomLoopbackMissedStartTests)
+    runTest("matchRoomLoopbackLostStartFrame", matchRoomLoopbackLostStartFrameTests)
+    runTest("matchRoomLoopbackLostEndFrame", matchRoomLoopbackLostEndFrameTests)
+    runTest("matchRoomLoopbackFinishedSnapshot", matchRoomLoopbackFinishedSnapshotTests)
+    runTest("matchRoomLoopbackRevision", matchRoomLoopbackRevisionTests)
+    runTest("matchRoomLoopbackSkippedMatch", matchRoomLoopbackSkippedMatchTests)
+    runTest("matchRoomLoopbackHostToken", matchRoomLoopbackHostTokenTests)
+    runTest("matchRoomLoopbackForeignRoomCode", matchRoomLoopbackForeignRoomCodeTests)
+    runTest("matchRoomLoopbackClockFilter", matchRoomLoopbackClockFilterTests)
+    // 第 1 步评审留下的三处纯核心修正，加上传输层重连要用的 linkRestored（纯内存回环）
+    runTest("matchRoomLoopbackRejoinRoomIdentity", matchRoomLoopbackRejoinRoomIdentityTests)
+    runTest("matchRoomLoopbackNewerMatchSnapshot", matchRoomLoopbackNewerMatchSnapshotTests)
+    runTest("matchRoomLoopbackForgedLead", matchRoomLoopbackForgedLeadTests)
+    runTest("matchRoomLoopbackOverflowingLead", matchRoomLoopbackOverflowingLeadTests)
+    runTest("matchRoomLoopbackLinkRestored", matchRoomLoopbackLinkRestoredTests)
+    runTest("matchRoomLoopbackRoomLostDeadline", matchRoomLoopbackRoomLostDeadlineTests)
+}
+// 联机练习房间传输层与局域网发现（ADR-0020；真实 socket、真实线程，全部绑 127.0.0.1 + 临时端口 0，零固定端口与全局状态）
+inPureLane {
+    runTest("matchRoomFrameStream", matchRoomFrameStreamTests)
+    runTest("matchRoomTransportBinding", matchRoomTransportBindingTests)
+    runTest("matchRoomTransportUnicastIsolation", matchRoomTransportUnicastIsolationTests)
+    runTest("matchRoomTransportSourceMapping", matchRoomTransportSourceMappingTests)
+    runTest("matchRoomTransportLinkLost", matchRoomTransportLinkLostTests)
+    runTest("matchRoomTransportHostileStream", matchRoomTransportHostileStreamTests)
+    runTest("matchRoomTransportHostileHost", matchRoomTransportHostileHostTests)
+    runTest("matchRoomTransportStartStop", matchRoomTransportStartStopTests)
+    runTest("matchRoomTransportEndToEnd", matchRoomTransportEndToEndTests)
+    // 局域网发现：报文与网卡筛选是纯函数，应答端与查询端在 127.0.0.1 的临时端口上经真实 UDP 往返
+    runTest("matchRoomDiscoveryPacket", matchRoomDiscoveryPacketTests)
+    runTest("matchRoomDiscoveryEncodingSafety", matchRoomDiscoveryEncodingSafetyTests)
+    runTest("matchRoomDiscoveryUnencodableRoom", matchRoomDiscoveryUnencodableRoomTests)
+    runTest("matchRoomDiscoveryOversizedName", matchRoomDiscoveryOversizedNameTests)
+    runTest("matchRoomDiscoveryBroadcastPin", matchRoomDiscoveryBroadcastPinTests)
+    runTest("matchRoomDiscoveryInterfaces", matchRoomDiscoveryInterfacesTests)
+    runTest("matchRoomDiscoveryLoopback", matchRoomDiscoveryLoopbackTests)
+}
 // 联机练习房间蓝牙 Stage P0 内存协议仿真（ADR-0030；纯软件可控时钟，零平台依赖、不占端口）
-runTest("matchRoomBluetoothSARRoundTrip", matchRoomBluetoothSARRoundTripTests)
-runTest("matchRoomBluetoothSARMalformedFailClosed", matchRoomBluetoothSARMalformedFailClosedTests)
-runTest("matchRoomBluetoothDiscoveryUUIDAndMeta", matchRoomBluetoothDiscoveryUUIDAndMetaTests)
-runTest("matchRoomBluetoothSimSixNodeFullCycle", matchRoomBluetoothSimSixNodeFullCycleTests)
-runTest("matchRoomBluetoothSimUnicastIsolation", matchRoomBluetoothSimUnicastIsolationTests)
-runTest("matchRoomBluetoothSimSlowPeerIsolation", matchRoomBluetoothSimSlowPeerIsolationTests)
-runTest("matchRoomBluetoothSimFailClosedSafety", matchRoomBluetoothSimFailClosedSafetyTests)
-runTest("matchRoomBluetoothProtoFFI", matchRoomBluetoothProtoFFITests)
-// 联机练习房间多路通信与全场急停 Stage P0（ADR-0031；纯测试目录原型，零生产接线）
-runTest("matchRoomMultilinkRouting", matchRoomMultilinkRoutingTests)
-runTest("matchRoomMultilinkReplication", matchRoomMultilinkReplicationTests)
-runTest("matchRoomMultilinkFreshness", matchRoomMultilinkFreshnessTests)
-runTest("matchRoomMultilinkEmergency", matchRoomMultilinkEmergencyTests)
-runTest("matchRoomMultilinkFailure", matchRoomMultilinkFailureTests)
-runTest("matchRoomMultilinkSession", matchRoomMultilinkSessionTests)
-runMultilinkIndependentRegressionTests()
-// MSRM v2 Stage P1：生产协议与严格编解码，不启动网络或本机控制（ADR-0031）
-runTest("matchRoomMultilinkV2RoundTrip", matchRoomMultilinkV2RoundTripTests)
-runTest("matchRoomMultilinkV2Golden", matchRoomMultilinkV2GoldenTests)
-runTest("matchRoomMultilinkV2Lifecycle", matchRoomMultilinkV2LifecycleTests)
-runTest("matchRoomMultilinkV2Heartbeat", matchRoomMultilinkV2HeartbeatTests)
-runTest("matchRoomMultilinkV2Negotiation", matchRoomMultilinkV2NegotiationTests)
-runTest("matchRoomMultilinkV2MalformedInput", matchRoomMultilinkV2MalformedInputTests)
-runTest("matchRoomMultilinkV2ReviewRegression", matchRoomMultilinkV2ReviewRegressionTests)
-runMultilinkP1ProductionRegressionTests()
+inPureLane {
+    runTest("matchRoomBluetoothSARRoundTrip", matchRoomBluetoothSARRoundTripTests)
+    runTest("matchRoomBluetoothSARMalformedFailClosed", matchRoomBluetoothSARMalformedFailClosedTests)
+    runTest("matchRoomBluetoothDiscoveryUUIDAndMeta", matchRoomBluetoothDiscoveryUUIDAndMetaTests)
+    runTest("matchRoomBluetoothSimSixNodeFullCycle", matchRoomBluetoothSimSixNodeFullCycleTests)
+    runTest("matchRoomBluetoothSimUnicastIsolation", matchRoomBluetoothSimUnicastIsolationTests)
+    runTest("matchRoomBluetoothSimSlowPeerIsolation", matchRoomBluetoothSimSlowPeerIsolationTests)
+    runTest("matchRoomBluetoothSimFailClosedSafety", matchRoomBluetoothSimFailClosedSafetyTests)
+    runTest("matchRoomBluetoothProtoFFI", matchRoomBluetoothProtoFFITests)
+    // 联机练习房间多路通信与全场急停 Stage P0（ADR-0031；纯测试目录原型，零生产接线）
+    runTest("matchRoomMultilinkRouting", matchRoomMultilinkRoutingTests)
+    runTest("matchRoomMultilinkReplication", matchRoomMultilinkReplicationTests)
+    runTest("matchRoomMultilinkFreshness", matchRoomMultilinkFreshnessTests)
+    runTest("matchRoomMultilinkEmergency", matchRoomMultilinkEmergencyTests)
+    runTest("matchRoomMultilinkFailure", matchRoomMultilinkFailureTests)
+    runTest("matchRoomMultilinkSession", matchRoomMultilinkSessionTests)
+    runMultilinkIndependentRegressionTests()
+    // MSRM v2 Stage P1：生产协议与严格编解码，不启动网络或本机控制（ADR-0031）
+    runTest("matchRoomMultilinkV2RoundTrip", matchRoomMultilinkV2RoundTripTests)
+    runTest("matchRoomMultilinkV2Golden", matchRoomMultilinkV2GoldenTests)
+    runTest("matchRoomMultilinkV2Lifecycle", matchRoomMultilinkV2LifecycleTests)
+    runTest("matchRoomMultilinkV2Heartbeat", matchRoomMultilinkV2HeartbeatTests)
+    runTest("matchRoomMultilinkV2Negotiation", matchRoomMultilinkV2NegotiationTests)
+    runTest("matchRoomMultilinkV2MalformedInput", matchRoomMultilinkV2MalformedInputTests)
+    runTest("matchRoomMultilinkV2ReviewRegression", matchRoomMultilinkV2ReviewRegressionTests)
+    runMultilinkP1ProductionRegressionTests()
+}
+// P4 内部自行划分 pure（3 组纯内存矩阵）与 fixed-port（3 组直接/CoreBridge）
 runMultilinkP4ProductionRegressionTests()
-runMultilinkP2ProductionRegressionTests()
+inPureLane {
+    runMultilinkP2ProductionRegressionTests()
+}
 // 联机练习房间全场急停、本机安全状态机与 P4 安全适配层（ADR-0031 Stage P4；可控时钟、独立模拟器与回环验证，未接生产控制路径）
 runTest("matchRoomSafetyIncidentPure", matchRoomSafetyIncidentPureTests)
 runTest("matchRoomSafetyLocalPriorityOrdering", matchRoomSafetyLocalPriorityOrderingTests)
@@ -594,191 +740,200 @@ runTest("matchRoomSafetyMSRMv2WireIntegration", matchRoomSafetyMSRMv2WireIntegra
 runTest("matchRoomSafetyP2AggregatorBridge", matchRoomSafetyP2AggregatorBridgeTests)
 runTest("matchRoomSafetyWallClockDomain", matchRoomSafetyWallClockDomainTests)
 // MSRM v2 Stage P2：纯链路注册表、路由与流控（ADR-0031）
-runTest("matchRoomMultilinkPathRegistry", matchRoomMultilinkPathRegistryTests)
-runTest("matchRoomMultilinkRouter", matchRoomMultilinkRouterTests)
-runTest("matchRoomMultilinkFlowControl", matchRoomMultilinkFlowControlTests)
-runTest("matchRoomMultilinkByteBudget", matchRoomMultilinkByteBudgetTests)
-runTest("matchRoomMultilinkAggregatorReplication", matchRoomMultilinkAggregatorReplicationTests)
-runTest("matchRoomMultilinkAggregatorHeartbeat", matchRoomMultilinkAggregatorHeartbeatTests)
-runTest("matchRoomMultilinkAggregatorEmergency", matchRoomMultilinkAggregatorEmergencyTests)
-runTest("matchRoomMultilinkAggregatorReconnect", matchRoomMultilinkAggregatorReconnectTests)
-runTest("matchRoomMultilinkAggregatorTimeout", matchRoomMultilinkAggregatorTimeoutTests)
-runTest("matchRoomMultilinkConflictReview", matchRoomMultilinkConflictReviewTests)
-runTest("matchRoomMultilinkHeartbeatReview", matchRoomMultilinkHeartbeatReviewTests)
-runTest("matchRoomMultilinkDedupReview", matchRoomMultilinkDedupReviewTests)
-runTest("matchRoomMultilinkTimeoutReview", matchRoomMultilinkTimeoutReviewTests)
-runTest("matchRoomMultilinkTimingReview", matchRoomMultilinkTimingReviewTests)
-runTest("matchRoomMultilinkReconnectReview", matchRoomMultilinkReconnectReviewTests)
-runTest("matchRoomMultilinkEmergencyRelayReview", matchRoomMultilinkEmergencyRelayReviewTests)
-runTest("matchRoomMultilinkPathGenerationReview", matchRoomMultilinkPathGenerationReviewTests)
-runTest("matchRoomMultilinkPathStateReview", matchRoomMultilinkPathStateReviewTests)
-runTest("matchRoomMultilinkHostStateReview", matchRoomMultilinkHostStateReviewTests)
-runTest("matchRoomMultilinkHostLossReview", matchRoomMultilinkHostLossReviewTests)
-runTest("matchRoomMultilinkLifecycleReview", matchRoomMultilinkLifecycleReviewTests)
-runTest("matchRoomMultilinkCommandResultReview", matchRoomMultilinkCommandResultReviewTests)
-runTest("matchRoomMultilinkPathContractReview", matchRoomMultilinkPathContractReviewTests)
-runTest("matchRoomMultilinkLocalIncidentReview", matchRoomMultilinkLocalIncidentReviewTests)
-runTest("matchRoomMultilinkConflictRecoveryReview", matchRoomMultilinkConflictRecoveryReviewTests)
-runTest("matchRoomMultilinkLobbyHeartbeatReview", matchRoomMultilinkLobbyHeartbeatReviewTests)
-runTest("matchRoomMultilinkStateEndReview", matchRoomMultilinkStateEndReviewTests)
-runTest("matchRoomMultilinkMatchSequenceReview", matchRoomMultilinkMatchSequenceReviewTests)
-runTest("matchRoomMultilinkAttachmentWindowReview", matchRoomMultilinkAttachmentWindowReviewTests)
-runTest("matchRoomMultilinkIncidentReplayReview", matchRoomMultilinkIncidentReplayReviewTests)
-runTest("matchRoomMultilinkOutboundIdentityReview", matchRoomMultilinkOutboundIdentityReviewTests)
-runTest("matchRoomMultilinkRejoinRequestReview", matchRoomMultilinkRejoinRequestReviewTests)
-runTest("matchRoomMultilinkHostConfirmReview", matchRoomMultilinkHostConfirmReviewTests)
-runTest("matchRoomMultilinkConflictIsolationReview", matchRoomMultilinkConflictIsolationReviewTests)
-runTest("matchRoomMultilinkPeerEvidenceReview", matchRoomMultilinkPeerEvidenceReviewTests)
-runTest("matchRoomMultilinkLinkLifecycleReview", matchRoomMultilinkLinkLifecycleReviewTests)
-runTest("matchRoomMultilinkHandshakeBoundaryReview", matchRoomMultilinkHandshakeBoundaryReviewTests)
-runTest("matchRoomMultilinkFailedRejoinReview", matchRoomMultilinkFailedRejoinReviewTests)
-runTest("matchRoomMultilinkNextMatchReadyReview", matchRoomMultilinkNextMatchReadyReviewTests)
-runTest("matchRoomMultilinkOutboundScopeReview", matchRoomMultilinkOutboundScopeReviewTests)
-runTest("matchRoomMultilinkEmergencyDedupReview", matchRoomMultilinkEmergencyDedupReviewTests)
-runTest("matchRoomMultilinkReadyEvidenceReview", matchRoomMultilinkReadyEvidenceReviewTests)
-runTest("matchRoomMultilinkTimingAdmissionReview", matchRoomMultilinkTimingAdmissionReviewTests)
-runTest("matchRoomMultilinkPollOrderReview", matchRoomMultilinkPollOrderReviewTests)
-runTest("matchRoomMultilinkConfirmAdmissionReview", matchRoomMultilinkConfirmAdmissionReviewTests)
-runTest("matchRoomMultilinkRejoinSnapshotReview", matchRoomMultilinkRejoinSnapshotReviewTests)
-runTest("matchRoomMultilinkHostPendingReview", matchRoomMultilinkHostPendingReviewTests)
-runTest("matchRoomMultilinkIncidentCompletionReview", matchRoomMultilinkIncidentCompletionReviewTests)
-runTest("matchRoomMultilinkReplayNewHistoryReview", matchRoomMultilinkReplayNewHistoryReviewTests)
-runTest("matchRoomMultilinkFullRejoinReview", matchRoomMultilinkFullRejoinReviewTests)
-runTest("matchRoomMultilinkPendingAvailabilityReview", matchRoomMultilinkPendingAvailabilityReviewTests)
-runTest("matchRoomMultilinkReplayOverflowReview", matchRoomMultilinkReplayOverflowReviewTests)
-runTest("matchRoomMultilinkTerminalMarkerReview", matchRoomMultilinkTerminalMarkerReviewTests)
-runTest("matchRoomMultilinkConflictDrainReview", matchRoomMultilinkConflictDrainReviewTests)
-runTest("matchRoomMultilinkDirectLobbyReadyReview", matchRoomMultilinkDirectLobbyReadyReviewTests)
-runTest("matchRoomMultilinkJoinAcceptReplayReview", matchRoomMultilinkJoinAcceptReplayReviewTests)
-runTest("matchRoomMultilinkJoinAcceptAttachmentReview", matchRoomMultilinkJoinAcceptAttachmentReviewTests)
-runTest("matchRoomMultilinkReviewStateAuthority", matchRoomMultilinkReviewStateAuthorityTests)
-runTest("matchRoomMultilinkReviewUpdateAndRemoval", matchRoomMultilinkReviewUpdateAndRemovalTests)
-runTest("matchRoomMultilinkReviewConnectionIdentity", matchRoomMultilinkReviewConnectionIdentityTests)
-runTest("matchRoomMultilinkReviewRoomFull", matchRoomMultilinkReviewRoomFullTests)
-runTest("matchRoomMultilinkReviewBoundedRejection", matchRoomMultilinkReviewBoundedRejectionTests)
-runTest("matchRoomMultilinkReviewDeliveryOrder", matchRoomMultilinkReviewDeliveryOrderTests)
-runTest("matchRoomMultilinkReviewIncident", matchRoomMultilinkReviewIncidentTests)
-runTest("matchRoomMultilinkReviewSafetyPort", matchRoomMultilinkReviewSafetyPortTests)
-runTest("matchRoomMultilinkReviewIncidentBatching", matchRoomMultilinkReviewIncidentBatchingTests)
-runTest("matchRoomMultilinkReviewTerminalReplay", matchRoomMultilinkReviewTerminalReplayTests)
-runTest("matchRoomMultilinkReviewThirdPartyReplayGate", matchRoomMultilinkReviewThirdPartyReplayGateTests)
-runTest("matchRoomMultilinkReviewRetirementChain", matchRoomMultilinkReviewRetirementChainTests)
-runTest("matchRoomMultilinkReviewStaleSnapshotGate", matchRoomMultilinkReviewStaleSnapshotGateTests)
-runTest("matchRoomMultilinkEntryDispatch", matchRoomMultilinkEntryDispatchTests)
-runTest("matchRoomMultilinkAdapterJoinRouting", matchRoomMultilinkAdapterJoinRoutingTests)
-runTest("matchRoomMultilinkAdapterLossRejoin", matchRoomMultilinkAdapterLossRejoinTests)
-runTest("matchRoomMultilinkAdapterRejectedRejoin", matchRoomMultilinkAdapterRejectedRejoinTests)
-runTest("matchRoomMultilinkAdapterFaultIsolation", matchRoomMultilinkAdapterFaultIsolationTests)
-runTest("matchRoomMultilinkAdapterSixNode", matchRoomMultilinkAdapterSixNodeTests)
-runTest("matchRoomMultilinkAdapterLifecycle", matchRoomMultilinkAdapterLifecycleTests)
-runTest("matchRoomMultilinkReviewRejoinRollback", matchRoomMultilinkReviewRejoinRollbackTests)
-runTest("matchRoomMultilinkReviewCandidateConfirmation", matchRoomMultilinkReviewCandidateConfirmationTests)
-runTest("matchRoomMultilinkReviewHandshakeHistory", matchRoomMultilinkReviewHandshakeHistoryTests)
-runTest("matchRoomMultilinkReviewStop", matchRoomMultilinkReviewStopTests)
-runTest("matchRoomMultilinkAdapterRevisionLimit", matchRoomMultilinkAdapterRevisionLimitTests)
-runTest("matchRoomMultilinkTCPVersionIsolation", matchRoomMultilinkTCPVersionIsolationTests)
-runTest("matchRoomMultilinkTCPLinkLossRejoin", matchRoomMultilinkTCPLinkLossRejoinTests)
-runTest("matchRoomMultilinkTCPFailedStartReleasesListener", matchRoomMultilinkTCPFailedStartReleasesListenerTests)
-runTest("matchRoomMultilinkTCPConnectionTable", matchRoomMultilinkTCPConnectionTableTests)
-runTest("matchRoomMultilinkTCPSharedLegacyStop", matchRoomMultilinkTCPSharedLegacyStopTests)
-runTest("matchRoomMultilinkTCPStopRace", matchRoomMultilinkTCPStopRaceTests)
-runTest("matchRoomMultilinkTCPLegacyAlreadyRunning", matchRoomMultilinkTCPLegacyAlreadyRunningTests)
-runTest("matchRoomMultilinkTCPResourceAccounting", matchRoomMultilinkTCPResourceAccountingTests)
-runTest("matchRoomMultilinkTCPRetiredConnectionRelease", matchRoomMultilinkTCPRetiredConnectionReleaseTests)
-runTest("matchRoomMultilinkTCPStartStopSerialization", matchRoomMultilinkTCPStartStopSerializationTests)
-runTest("matchRoomMultilinkTCPClassifierValidation", matchRoomMultilinkTCPClassifierValidationTests)
-runTest("matchRoomMultilinkBLEGateAndVersion", matchRoomMultilinkBLEGateAndVersionTests)
-runTest("matchRoomMultilinkBLEWithTCPLifecycle", matchRoomMultilinkBLEWithTCPLifecycleTests)
-runTest("matchRoomMultilinkBLEAttachBeforeOpen", matchRoomMultilinkBLEAttachBeforeOpenTests)
-runTest("matchRoomMultilinkBLETimeout", matchRoomMultilinkBLETimeoutTests)
-runTest("matchRoomMultilinkBLEStandaloneCleanup", matchRoomMultilinkBLEStandaloneCleanupTests)
-runTest("matchRoomMultilinkBLEReentrancy", matchRoomMultilinkBLEReentrancyTests)
-runTest("matchRoomMultilinkBLEInstanceReplacement", matchRoomMultilinkBLEInstanceReplacementTests)
-runTest("matchRoomMultilinkBLEWriteState", matchRoomMultilinkBLEWriteStateTests)
-runTest("matchRoomMultilinkBLEHandshakeTimeout", matchRoomMultilinkBLEHandshakeTimeoutTests)
-runTest("matchRoomMultilinkBLEChannelInjection", matchRoomMultilinkBLEChannelInjectionTests)
-// 联机练习房间 5A 联测驱动的证据分析（Tests/DSCoreRoomBenchEvidence）：切点、同步偏差与迟到量都拿已知时间戳核对，不占端口
-runRoomBenchEvidenceTests()
-// AI 专用 CLI Phase 1（ADR-0022）：纯内核安全引擎、机器人侧 NT4 客户端、受保护本机 IPC、只读 CLI 底座。
-// 租约与仲裁用注入的时钟；NT4 与 IPC 都走真实本机回环（隔离端口 / 隔离目录），不碰固定端口。
-runAllAICoreTests()
-runAllNT4ClientTests()
-aiRunLocalTransportTests()
-aiRunIPCHostTests()
-runAILogExportTests()
-runAICLITests()
-// AI 专用 CLI Phase 2（ADR-0023）：只用 Phase 1 公开接口的协议契约（方法表 / 命令行语法 / schema 文字），先红后绿
-runAIPhase2ContractTests()
-// Phase 2 的内核（ADR-0023）：无头天花板与策略文件、两个被控对象、run-step 的指标与请求校验、回环硬锁的判定
-runAIPhase2KernelTests()
-runAIPhase2HeadlessTests()
-// #402：停机请求按归属分别记账——租约持有者主动收尾时，另一会话准备中的试验是被停机请求中止的
-runAIIssue402Tests()
-// #427：run.step 已使能且租约是它自己的，持有者不带原因自停无错误码；准备期取消与跨会话归因不退
-runAIIssue427Tests()
-runAllAIAdversarialSecurityTests()
+inPureLane {
+    runTest("matchRoomMultilinkPathRegistry", matchRoomMultilinkPathRegistryTests)
+    runTest("matchRoomMultilinkRouter", matchRoomMultilinkRouterTests)
+    runTest("matchRoomMultilinkFlowControl", matchRoomMultilinkFlowControlTests)
+    runTest("matchRoomMultilinkByteBudget", matchRoomMultilinkByteBudgetTests)
+    runTest("matchRoomMultilinkAggregatorReplication", matchRoomMultilinkAggregatorReplicationTests)
+    runTest("matchRoomMultilinkAggregatorHeartbeat", matchRoomMultilinkAggregatorHeartbeatTests)
+    runTest("matchRoomMultilinkAggregatorEmergency", matchRoomMultilinkAggregatorEmergencyTests)
+    runTest("matchRoomMultilinkAggregatorReconnect", matchRoomMultilinkAggregatorReconnectTests)
+    runTest("matchRoomMultilinkAggregatorTimeout", matchRoomMultilinkAggregatorTimeoutTests)
+    runTest("matchRoomMultilinkConflictReview", matchRoomMultilinkConflictReviewTests)
+    runTest("matchRoomMultilinkHeartbeatReview", matchRoomMultilinkHeartbeatReviewTests)
+    runTest("matchRoomMultilinkDedupReview", matchRoomMultilinkDedupReviewTests)
+    runTest("matchRoomMultilinkTimeoutReview", matchRoomMultilinkTimeoutReviewTests)
+    runTest("matchRoomMultilinkTimingReview", matchRoomMultilinkTimingReviewTests)
+    runTest("matchRoomMultilinkReconnectReview", matchRoomMultilinkReconnectReviewTests)
+    runTest("matchRoomMultilinkEmergencyRelayReview", matchRoomMultilinkEmergencyRelayReviewTests)
+    runTest("matchRoomMultilinkPathGenerationReview", matchRoomMultilinkPathGenerationReviewTests)
+    runTest("matchRoomMultilinkPathStateReview", matchRoomMultilinkPathStateReviewTests)
+    runTest("matchRoomMultilinkHostStateReview", matchRoomMultilinkHostStateReviewTests)
+    runTest("matchRoomMultilinkHostLossReview", matchRoomMultilinkHostLossReviewTests)
+    runTest("matchRoomMultilinkLifecycleReview", matchRoomMultilinkLifecycleReviewTests)
+    runTest("matchRoomMultilinkCommandResultReview", matchRoomMultilinkCommandResultReviewTests)
+    runTest("matchRoomMultilinkPathContractReview", matchRoomMultilinkPathContractReviewTests)
+    runTest("matchRoomMultilinkLocalIncidentReview", matchRoomMultilinkLocalIncidentReviewTests)
+    runTest("matchRoomMultilinkConflictRecoveryReview", matchRoomMultilinkConflictRecoveryReviewTests)
+    runTest("matchRoomMultilinkLobbyHeartbeatReview", matchRoomMultilinkLobbyHeartbeatReviewTests)
+    runTest("matchRoomMultilinkStateEndReview", matchRoomMultilinkStateEndReviewTests)
+    runTest("matchRoomMultilinkMatchSequenceReview", matchRoomMultilinkMatchSequenceReviewTests)
+    runTest("matchRoomMultilinkAttachmentWindowReview", matchRoomMultilinkAttachmentWindowReviewTests)
+    runTest("matchRoomMultilinkIncidentReplayReview", matchRoomMultilinkIncidentReplayReviewTests)
+    runTest("matchRoomMultilinkOutboundIdentityReview", matchRoomMultilinkOutboundIdentityReviewTests)
+    runTest("matchRoomMultilinkRejoinRequestReview", matchRoomMultilinkRejoinRequestReviewTests)
+    runTest("matchRoomMultilinkHostConfirmReview", matchRoomMultilinkHostConfirmReviewTests)
+    runTest("matchRoomMultilinkConflictIsolationReview", matchRoomMultilinkConflictIsolationReviewTests)
+    runTest("matchRoomMultilinkPeerEvidenceReview", matchRoomMultilinkPeerEvidenceReviewTests)
+    runTest("matchRoomMultilinkLinkLifecycleReview", matchRoomMultilinkLinkLifecycleReviewTests)
+    runTest("matchRoomMultilinkHandshakeBoundaryReview", matchRoomMultilinkHandshakeBoundaryReviewTests)
+    runTest("matchRoomMultilinkFailedRejoinReview", matchRoomMultilinkFailedRejoinReviewTests)
+    runTest("matchRoomMultilinkNextMatchReadyReview", matchRoomMultilinkNextMatchReadyReviewTests)
+    runTest("matchRoomMultilinkOutboundScopeReview", matchRoomMultilinkOutboundScopeReviewTests)
+    runTest("matchRoomMultilinkEmergencyDedupReview", matchRoomMultilinkEmergencyDedupReviewTests)
+    runTest("matchRoomMultilinkReadyEvidenceReview", matchRoomMultilinkReadyEvidenceReviewTests)
+    runTest("matchRoomMultilinkTimingAdmissionReview", matchRoomMultilinkTimingAdmissionReviewTests)
+    runTest("matchRoomMultilinkPollOrderReview", matchRoomMultilinkPollOrderReviewTests)
+    runTest("matchRoomMultilinkConfirmAdmissionReview", matchRoomMultilinkConfirmAdmissionReviewTests)
+    runTest("matchRoomMultilinkRejoinSnapshotReview", matchRoomMultilinkRejoinSnapshotReviewTests)
+    runTest("matchRoomMultilinkHostPendingReview", matchRoomMultilinkHostPendingReviewTests)
+    runTest("matchRoomMultilinkIncidentCompletionReview", matchRoomMultilinkIncidentCompletionReviewTests)
+    runTest("matchRoomMultilinkReplayNewHistoryReview", matchRoomMultilinkReplayNewHistoryReviewTests)
+    runTest("matchRoomMultilinkFullRejoinReview", matchRoomMultilinkFullRejoinReviewTests)
+    runTest("matchRoomMultilinkPendingAvailabilityReview", matchRoomMultilinkPendingAvailabilityReviewTests)
+    runTest("matchRoomMultilinkReplayOverflowReview", matchRoomMultilinkReplayOverflowReviewTests)
+    runTest("matchRoomMultilinkTerminalMarkerReview", matchRoomMultilinkTerminalMarkerReviewTests)
+    runTest("matchRoomMultilinkConflictDrainReview", matchRoomMultilinkConflictDrainReviewTests)
+    runTest("matchRoomMultilinkDirectLobbyReadyReview", matchRoomMultilinkDirectLobbyReadyReviewTests)
+    runTest("matchRoomMultilinkJoinAcceptReplayReview", matchRoomMultilinkJoinAcceptReplayReviewTests)
+    runTest("matchRoomMultilinkJoinAcceptAttachmentReview", matchRoomMultilinkJoinAcceptAttachmentReviewTests)
+    runTest("matchRoomMultilinkReviewStateAuthority", matchRoomMultilinkReviewStateAuthorityTests)
+    runTest("matchRoomMultilinkReviewUpdateAndRemoval", matchRoomMultilinkReviewUpdateAndRemovalTests)
+    runTest("matchRoomMultilinkReviewConnectionIdentity", matchRoomMultilinkReviewConnectionIdentityTests)
+    runTest("matchRoomMultilinkReviewRoomFull", matchRoomMultilinkReviewRoomFullTests)
+    runTest("matchRoomMultilinkReviewBoundedRejection", matchRoomMultilinkReviewBoundedRejectionTests)
+    runTest("matchRoomMultilinkReviewDeliveryOrder", matchRoomMultilinkReviewDeliveryOrderTests)
+    runTest("matchRoomMultilinkReviewIncident", matchRoomMultilinkReviewIncidentTests)
+    runTest("matchRoomMultilinkReviewSafetyPort", matchRoomMultilinkReviewSafetyPortTests)
+    runTest("matchRoomMultilinkReviewIncidentBatching", matchRoomMultilinkReviewIncidentBatchingTests)
+    runTest("matchRoomMultilinkReviewTerminalReplay", matchRoomMultilinkReviewTerminalReplayTests)
+    runTest("matchRoomMultilinkReviewThirdPartyReplayGate", matchRoomMultilinkReviewThirdPartyReplayGateTests)
+    runTest("matchRoomMultilinkReviewRetirementChain", matchRoomMultilinkReviewRetirementChainTests)
+    runTest("matchRoomMultilinkReviewStaleSnapshotGate", matchRoomMultilinkReviewStaleSnapshotGateTests)
+    runTest("matchRoomMultilinkEntryDispatch", matchRoomMultilinkEntryDispatchTests)
+    runTest("matchRoomMultilinkAdapterJoinRouting", matchRoomMultilinkAdapterJoinRoutingTests)
+    runTest("matchRoomMultilinkAdapterLossRejoin", matchRoomMultilinkAdapterLossRejoinTests)
+    runTest("matchRoomMultilinkAdapterRejectedRejoin", matchRoomMultilinkAdapterRejectedRejoinTests)
+    runTest("matchRoomMultilinkAdapterFaultIsolation", matchRoomMultilinkAdapterFaultIsolationTests)
+    runTest("matchRoomMultilinkAdapterSixNode", matchRoomMultilinkAdapterSixNodeTests)
+    runTest("matchRoomMultilinkAdapterLifecycle", matchRoomMultilinkAdapterLifecycleTests)
+    runTest("matchRoomMultilinkReviewRejoinRollback", matchRoomMultilinkReviewRejoinRollbackTests)
+    runTest("matchRoomMultilinkReviewCandidateConfirmation", matchRoomMultilinkReviewCandidateConfirmationTests)
+    runTest("matchRoomMultilinkReviewHandshakeHistory", matchRoomMultilinkReviewHandshakeHistoryTests)
+    runTest("matchRoomMultilinkReviewStop", matchRoomMultilinkReviewStopTests)
+    runTest("matchRoomMultilinkAdapterRevisionLimit", matchRoomMultilinkAdapterRevisionLimitTests)
+}
+inPureLane {
+    runTest("matchRoomMultilinkTCPVersionIsolation", matchRoomMultilinkTCPVersionIsolationTests)
+    runTest("matchRoomMultilinkTCPLinkLossRejoin", matchRoomMultilinkTCPLinkLossRejoinTests)
+    runTest("matchRoomMultilinkTCPFailedStartReleasesListener", matchRoomMultilinkTCPFailedStartReleasesListenerTests)
+    runTest("matchRoomMultilinkTCPConnectionTable", matchRoomMultilinkTCPConnectionTableTests)
+    runTest("matchRoomMultilinkTCPSharedLegacyStop", matchRoomMultilinkTCPSharedLegacyStopTests)
+    runTest("matchRoomMultilinkTCPStopRace", matchRoomMultilinkTCPStopRaceTests)
+    runTest("matchRoomMultilinkTCPLegacyAlreadyRunning", matchRoomMultilinkTCPLegacyAlreadyRunningTests)
+    runTest("matchRoomMultilinkTCPResourceAccounting", matchRoomMultilinkTCPResourceAccountingTests)
+    runTest("matchRoomMultilinkTCPRetiredConnectionRelease", matchRoomMultilinkTCPRetiredConnectionReleaseTests)
+    runTest("matchRoomMultilinkTCPStartStopSerialization", matchRoomMultilinkTCPStartStopSerializationTests)
+    runTest("matchRoomMultilinkTCPClassifierValidation", matchRoomMultilinkTCPClassifierValidationTests)
+    runTest("matchRoomMultilinkBLEGateAndVersion", matchRoomMultilinkBLEGateAndVersionTests)
+    runTest("matchRoomMultilinkBLEWithTCPLifecycle", matchRoomMultilinkBLEWithTCPLifecycleTests)
+    runTest("matchRoomMultilinkBLEAttachBeforeOpen", matchRoomMultilinkBLEAttachBeforeOpenTests)
+    runTest("matchRoomMultilinkBLETimeout", matchRoomMultilinkBLETimeoutTests)
+    runTest("matchRoomMultilinkBLEStandaloneCleanup", matchRoomMultilinkBLEStandaloneCleanupTests)
+    runTest("matchRoomMultilinkBLEReentrancy", matchRoomMultilinkBLEReentrancyTests)
+    runTest("matchRoomMultilinkBLEInstanceReplacement", matchRoomMultilinkBLEInstanceReplacementTests)
+    runTest("matchRoomMultilinkBLEWriteState", matchRoomMultilinkBLEWriteStateTests)
+    runTest("matchRoomMultilinkBLEHandshakeTimeout", matchRoomMultilinkBLEHandshakeTimeoutTests)
+    runTest("matchRoomMultilinkBLEChannelInjection", matchRoomMultilinkBLEChannelInjectionTests)
+    // 联机练习房间 5A 联测驱动的证据分析（Tests/DSCoreRoomBenchEvidence）：切点、同步偏差与迟到量都拿已知时间戳核对，不占端口
+    runRoomBenchEvidenceTests()
+    // AI 专用 CLI Phase 1 & Phase 2（ADR-0022 / ADR-0023）：全部使用 127.0.0.1:0 临时端口与 UUID 隔离目录/管道，
+    // 不触碰固定端口 1110/1150/1740 或 DSClient/CoreBridge（Phase 3 宿主桥接仍留在下方 fixed-port 车道）。
+    runAllAICoreTests()
+    runAllNT4ClientTests()
+    aiRunLocalTransportTests()
+    aiRunIPCHostTests()
+    runAILogExportTests()
+    runAICLITests()
+    // AI 专用 CLI Phase 2（ADR-0023）：只用 Phase 1 公开接口的协议契约（方法表 / 命令行语法 / schema 文字），先红后绿
+    runAIPhase2ContractTests()
+    // Phase 2 的内核（ADR-0023）：无头天花板与策略文件、两个被控对象、run-step 的指标与请求校验、回环硬锁的判定
+    runAIPhase2KernelTests()
+    runAIPhase2HeadlessTests()
+    // #402：停机请求按归属分别记账——租约持有者主动收尾时，另一会话准备中的试验是被停机请求中止的
+    runAIIssue402Tests()
+    // #427：run.step 已使能且租约是它自己的，持有者不带原因自停无错误码；准备期取消与跨会话归因不退
+    runAIIssue427Tests()
+    runAllAIAdversarialSecurityTests()
+}
+// Phase 3 宿主桥接使用真实 DSClient + CoreBridge，保留在 fixed-port 车道串行持锁运行。
 runAIPhase3HostBridgeTests()
-#if DEBUG
-runAIIssue208Tests()
-runAIIssue209Tests()
-runAIIssue271Tests()
-// #282：上一轮控制环的迟到事件不改写停止之后或新一轮的状态（冒充回调，只有调试构建里有这道测试缝）
-runAIIssue282Tests()
-// #287：run-step 收尾前被抢占的拍要补做（注入时钟，只在调试构建里能注入）
-runAIIssue287Tests()
-#endif
-// #268：仿真机器人起停的生命周期（顺序、并发、停在启动途中）
-runAIIssue268Tests()
-// #279：按行分帧只找没找过的字节（扫描量、慢机器下的短超时、分段 / 多行 / 超限 / 关闭的边界）
-runAIIssue279Tests()
-// #397：空闲撤权倒计时只在计时器真的在走时下发（守卫状态矩阵、撤权落点、租约与保护不变、桌面快照形态；只用公开接口）
-runAIIssue397Tests()
-// PR #141 评审修复：入站流饿不死成员端的周期推进、发现套接字的网卡绑定、描述符归属、房主写路径、边界
-runTest("matchRoomTransportInboundFlood", matchRoomTransportInboundFloodTests)
-runTest("matchRoomSocketOwnerRetire", matchRoomSocketOwnerRetireTests)
-#if DEBUG
-runTest("matchRoomSocketOwnerRelease", matchRoomSocketOwnerReleaseTests)
-runTest("aiCloseOnceRelease", aiCloseOnceReleaseTests)
-#endif
-runTest("closeResourceImmediateRebind", closeResourceImmediateRebindTests)
-runTest("matchRoomTransportStopReleasesLateLink", matchRoomTransportStopReleasesLateLinkTests)
-runTest("matchRoomTransportHandshakingLimitAtAdmission", matchRoomTransportHandshakingLimitAtAdmissionTests)
-runTest("matchRoomTransportSlowPeerIsolation", matchRoomTransportSlowPeerIsolationTests)
-runTest("matchRoomTransportStalledQueueTimesOut", matchRoomTransportStalledQueueTimesOutTests)
-runTest("matchRoomTransportCloseRoomBoundedDrain", matchRoomTransportCloseRoomBoundedDrainTests)
-runTest("matchRoomTransportSendTimeoutCarries", matchRoomTransportSendTimeoutCarriesTests)
-runTest("matchRoomTransportRoomLostDeadline", matchRoomTransportRoomLostDeadlineTests)
-// 联机练习房间传输层：四个公开 Issue 的回归（#153 / #155 / #156 / #151）
-runTest("matchRoomTransportSafetyBeforeSendLeave", matchRoomTransportSafetyBeforeSendLeaveTests)
-runTest("matchRoomTransportSafetyBeforeSendRoomClosed", matchRoomTransportSafetyBeforeSendRoomClosedTests)
-runTest("matchRoomTransportSafetyBeforeSendLinkLost", matchRoomTransportSafetyBeforeSendLinkLostTests)
-runTest("matchRoomTransportStopCutsStuckWriter", matchRoomTransportStopCutsStuckWriterTests)
-runTest("matchRoomTransportStopReportsLingeringThread", matchRoomTransportStopReportsLingeringThreadTests)
-runTest("matchRoomTransportDrainBoundWithEmptyQueue", matchRoomTransportDrainBoundWithEmptyQueueTests)
-runTest("matchRoomTransportStallTimeoutFollowsClock", matchRoomTransportStallTimeoutFollowsClockTests)
-runTest("matchRoomTransportDrainDeadlineFollowsClock", matchRoomTransportDrainDeadlineFollowsClockTests)
-runTest("matchRoomTransportReadBudgetFollowsClock", matchRoomTransportReadBudgetFollowsClockTests)
-runTest("matchRoomClientClockWindowMatchesReference", matchRoomClientClockWindowMatchesReferenceTests)
-runTest("matchRoomClientClockWindowHighRate", matchRoomClientClockWindowHighRateTests)
-runTest("matchRoomClientRejoinPendingAtRoomLost", matchRoomClientRejoinPendingAtRoomLostTests)
-// #455：重连请求挂着的时候房主关房，成员收到本房间的关房帧就按关房结束
-runTest("matchRoomClientRejoinHearsRoomClosed", matchRoomClientRejoinHearsRoomClosedTests)
-runTest("matchRoomClientRoomLostDeadline", matchRoomClientRoomLostDeadlineTests)
+inPureLane {
+    #if DEBUG
+    runAIIssue208Tests()
+    runAIIssue209Tests()
+    runAIIssue271Tests()
+    // #282：上一轮控制环的迟到事件不改写停止之后或新一轮的状态（冒充回调，只有调试构建里有这道测试缝）
+    runAIIssue282Tests()
+    // #287：run-step 收尾前被抢占的拍要补做（注入时钟，只在调试构建里能注入）
+    runAIIssue287Tests()
+    #endif
+    // #268：仿真机器人起停的生命周期（顺序、并发、停在启动途中）
+    runAIIssue268Tests()
+    // #279：按行分帧只找没找过的字节（扫描量、慢机器下的短超时、分段 / 多行 / 超限 / 关闭的边界）
+    runAIIssue279Tests()
+    // #397：空闲撤权倒计时只在计时器真的在走时下发（守卫状态矩阵、撤权落点、租约与保护不变、桌面快照形态；只用公开接口）
+    runAIIssue397Tests()
+    // PR #141 评审修复：入站流饿不死成员端的周期推进、发现套接字的网卡绑定、描述符归属、房主写路径、边界
+    runTest("matchRoomTransportInboundFlood", matchRoomTransportInboundFloodTests)
+    runTest("matchRoomSocketOwnerRetire", matchRoomSocketOwnerRetireTests)
+    #if DEBUG
+    runTest("matchRoomSocketOwnerRelease", matchRoomSocketOwnerReleaseTests)
+    runTest("aiCloseOnceRelease", aiCloseOnceReleaseTests)
+    #endif
+    runTest("closeResourceImmediateRebind", closeResourceImmediateRebindTests)
+    runTest("matchRoomTransportStopReleasesLateLink", matchRoomTransportStopReleasesLateLinkTests)
+    runTest("matchRoomTransportHandshakingLimitAtAdmission", matchRoomTransportHandshakingLimitAtAdmissionTests)
+    runTest("matchRoomTransportSlowPeerIsolation", matchRoomTransportSlowPeerIsolationTests)
+    runTest("matchRoomTransportStalledQueueTimesOut", matchRoomTransportStalledQueueTimesOutTests)
+    runTest("matchRoomTransportCloseRoomBoundedDrain", matchRoomTransportCloseRoomBoundedDrainTests)
+    runTest("matchRoomTransportSendTimeoutCarries", matchRoomTransportSendTimeoutCarriesTests)
+    runTest("matchRoomTransportRoomLostDeadline", matchRoomTransportRoomLostDeadlineTests)
+    // 联机练习房间传输层：四个公开 Issue 的回归（#153 / #155 / #156 / #151）
+    runTest("matchRoomTransportSafetyBeforeSendLeave", matchRoomTransportSafetyBeforeSendLeaveTests)
+    runTest("matchRoomTransportSafetyBeforeSendRoomClosed", matchRoomTransportSafetyBeforeSendRoomClosedTests)
+    runTest("matchRoomTransportSafetyBeforeSendLinkLost", matchRoomTransportSafetyBeforeSendLinkLostTests)
+    runTest("matchRoomTransportStopCutsStuckWriter", matchRoomTransportStopCutsStuckWriterTests)
+    runTest("matchRoomTransportStopReportsLingeringThread", matchRoomTransportStopReportsLingeringThreadTests)
+    runTest("matchRoomTransportDrainBoundWithEmptyQueue", matchRoomTransportDrainBoundWithEmptyQueueTests)
+    runTest("matchRoomTransportStallTimeoutFollowsClock", matchRoomTransportStallTimeoutFollowsClockTests)
+    runTest("matchRoomTransportDrainDeadlineFollowsClock", matchRoomTransportDrainDeadlineFollowsClockTests)
+    runTest("matchRoomTransportReadBudgetFollowsClock", matchRoomTransportReadBudgetFollowsClockTests)
+    runTest("matchRoomClientClockWindowMatchesReference", matchRoomClientClockWindowMatchesReferenceTests)
+    runTest("matchRoomClientClockWindowHighRate", matchRoomClientClockWindowHighRateTests)
+    runTest("matchRoomClientRejoinPendingAtRoomLost", matchRoomClientRejoinPendingAtRoomLostTests)
+    // #455：重连请求挂着的时候房主关房，成员收到本房间的关房帧就按关房结束
+    runTest("matchRoomClientRejoinHearsRoomClosed", matchRoomClientRejoinHearsRoomClosedTests)
+    runTest("matchRoomClientRoomLostDeadline", matchRoomClientRoomLostDeadlineTests)
+}
 // 手柄造型（GamepadProfile：识别/映射/容错；轴序样本锚定 2026-11-18 真机实测）
-runTest("gamepadProfileDetection", gamepadProfileDetectionTests)
-runTest("gamepadFamilySupport", gamepadFamilySupportTests)
-runTest("gamepadProfileDirewolfState", gamepadProfileDirewolfStateTests)
-runTest("gamepadProfileDirewolfPhysicalInput", gamepadProfileDirewolfPhysicalInputTests)
-runTest("gamepadProfileDirewolfCalibration", gamepadProfileDirewolfCalibrationTests)
-runTest("gamepadProfileF310State", gamepadProfileF310StateTests)
-runTest("gamepadProfileF310XInputState", gamepadProfileF310XInputStateTests)
-runTest("gamepadProfileExtreme3DProState", gamepadProfileExtreme3DProStateTests)
-runTest("gamepadProfileDualsenseState", gamepadProfileDualsenseStateTests)
-runTest("gamepadProfileDualshock4State", gamepadProfileDualshock4StateTests)
-runTest("gamepadDirectionAndPolarity", gamepadDirectionAndPolarityTests)
-runTest("gamepadProfileGenericState", gamepadProfileGenericStateTests)
-runTest("gamepadProfileRobustness", gamepadProfileRobustnessTests)
-runTest("gamepadDisplayName", gamepadDisplayNameTests)
+inPureLane {
+    runTest("gamepadProfileDetection", gamepadProfileDetectionTests)
+    runTest("gamepadFamilySupport", gamepadFamilySupportTests)
+    runTest("gamepadProfileDirewolfState", gamepadProfileDirewolfStateTests)
+    runTest("gamepadProfileDirewolfPhysicalInput", gamepadProfileDirewolfPhysicalInputTests)
+    runTest("gamepadProfileDirewolfCalibration", gamepadProfileDirewolfCalibrationTests)
+    runTest("gamepadProfileF310State", gamepadProfileF310StateTests)
+    runTest("gamepadProfileF310XInputState", gamepadProfileF310XInputStateTests)
+    runTest("gamepadProfileExtreme3DProState", gamepadProfileExtreme3DProStateTests)
+    runTest("gamepadProfileDualsenseState", gamepadProfileDualsenseStateTests)
+    runTest("gamepadProfileDualshock4State", gamepadProfileDualshock4StateTests)
+    runTest("gamepadDirectionAndPolarity", gamepadDirectionAndPolarityTests)
+    runTest("gamepadProfileGenericState", gamepadProfileGenericStateTests)
+    runTest("gamepadProfileRobustness", gamepadProfileRobustnessTests)
+    runTest("gamepadDisplayName", gamepadDisplayNameTests)
+}
 // 品牌改名迁移（env 四级兼容 / 设置前缀 / 数据目录三旧源链 / 旧录制魔数）
 runTest("environmentCompatibility", environmentCompatibilityTests)
 runTest("settingsLegacyMigration", settingsMigrationTests)
@@ -795,7 +950,9 @@ runTest("legacyReplayMagic", legacyReplayCompatibilityTests)
 runAllControlLoopThroughputTests()
 runAllSessionLogTests()
 // 诊断记录上传队列（退避 / 超限 / 拒绝不重试 / 落盘恢复 / 请求体封帧 / 清单拼装）
-runAllDiagnosticsQueueTests()
+inPureLane {
+    runAllDiagnosticsQueueTests()
+}
 // ADR-0031 P5：联机房间版本化状态契约、JS 整数安全与 C ABI 兼容测试
 runAllRoomStatusContractTests()
 // 双语（放最后：enTableTests 会临时切 shared 语言并在 defer 恢复 system）
@@ -820,5 +977,12 @@ check(matchedTestSuites > 0,
 
 print("\n\(checks) checks, \(failures.count) failures")
 print("matched suites: \(matchedTestSuites)")
+if testTimingEnabled {
+    let top = suiteTimings.sorted { $0.ms > $1.ms }.prefix(25)
+    print("[timing] top slow suites:")
+    for item in top {
+        print("  \(item.ms)ms  \(item.name)")
+    }
+}
 for f in failures { print("  ✗ \(f)") }
 exit(failures.isEmpty ? 0 : 1)

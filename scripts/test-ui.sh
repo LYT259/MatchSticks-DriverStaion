@@ -65,6 +65,9 @@ source scripts/ui-test-data-isolation.sh
 # 退出状态保护（#386，scripts/exit-guard.sh）：macOS 自带的 bash 3.2 在 set -e + EXIT trap 下遇到未定义变量这类展开错误时，
 # 是带着 0 进 EXIT trap 的。没跑到脚本末尾却要以 0 退出，一律算失败，不给假绿；清理只在主壳里、由 trap 跑一次
 source scripts/exit-guard.sh
+if [ -f scripts/build-tuning.sh ]; then
+    source scripts/build-tuning.sh
+fi
 # 收尾顺序：先结束宿主、删自建的数据目录；再删脚本自己的设置 suite；最后是测试设置 suite 的登记簿
 #（#387）：宿主建的 suite 由宿主自己删，宿主崩溃、被杀、带过滤参数提前 exit 时没删的，脚本按登记簿删，
 # 延迟复核之后删登记簿——还有删不掉的，这一步返回非零，整趟算失败。放在最后：它要等一会儿。
@@ -88,7 +91,13 @@ fi
 # 2022–2026 官方 FMS Audience Module 的内嵌 Foghorn 均为此原始文件。
 echo "767354f7dead260f2bf5d1b65cac710ceec0c035fff6e5c7dfab86a7e02cc761  Sources/MatchSticksDriverStaion/Resources/FOGHORN.wav" | shasum -a 256 -c -
 
-swift build   # 先确认主工程可构建（常规门禁）
+if [ "${MATCHSTICKS_DS_SKIP_PREBUILD:-0}" != "1" ]; then
+    if declare -F matchsticks_swift_build >/dev/null 2>&1; then
+        matchsticks_swift_build   # 先确认主工程可构建（常规门禁）
+    else
+        swift build   # 先确认主工程可构建（常规门禁）
+    fi
+fi
 mkdir -p .build/uitest
 # 手工编译无 SPM 资源代码生成：Bundle.module 指向按 SwiftPM 扁平结构组装的测试资源包。
 # 手柄与倒数音频按 SwiftPM .process 的真实平铺布局组装。DSCore 英文表不在 libDSCore.dylib 旁边，
@@ -119,140 +128,193 @@ if [ "$MATCHSTICKS_UI_TEST_REAL_RESOURCES" = 1 ]; then
         exit 1
     }
 fi
-swiftc -swift-version 5 -emit-library -emit-module -module-name DSCore \
-  -emit-module-path .build/uitest/DSCore.swiftmodule \
-  Sources/DSCore/*.swift .build/uitest/BundleModuleShim.swift -o .build/uitest/libDSCore.dylib
+ui_run_swiftc() {
+    local jobs=""
+    if declare -F matchsticks_resolve_build_jobs >/dev/null 2>&1; then
+        jobs="$(matchsticks_resolve_build_jobs)"
+    fi
+    if declare -F matchsticks_run_throttled >/dev/null 2>&1 && [ -n "$jobs" ]; then
+        matchsticks_run_throttled swiftc -j "$jobs" "$@"
+    elif [ -n "$jobs" ]; then
+        swiftc -j "$jobs" "$@"
+    else
+        swiftc "$@"
+    fi
+}
+
+ui_use_binary_cache=0
+if [ "${MATCHSTICKS_DS_FRESH_BUILD:-0}" != "1" ] && [ "${MATCHSTICKS_UI_TEST_NO_CACHE:-0}" != "1" ] \
+    && [ -f Sources/DSCore/DSClient.swift ] && [ -f Sources/DSCore/NIPackets.swift ] \
+    && command -v shasum >/dev/null 2>&1; then
+    ui_use_binary_cache=1
+fi
+
+DSCORE_SWIFTC_SOURCES=( Sources/DSCore/*.swift .build/uitest/BundleModuleShim.swift )
+dscore_cache_key=""
+dscore_cache_hit=0
+if [ "$ui_use_binary_cache" -eq 1 ]; then
+    swiftc_ver="$(swiftc --version 2>&1 | head -1 || true)"
+    dscore_cache_key="$( { printf '%s\n' "$swiftc_ver" "${DEVELOPER_DIR:-}"; shasum -a 256 "${DSCORE_SWIFTC_SOURCES[@]}" | LC_ALL=C sort; } | shasum -a 256 | awk '{print $1}' )"
+    if [ -f .build/uitest/libDSCore.dylib ] && [ -f .build/uitest/DSCore.swiftmodule ] \
+        && [ -f .build/uitest/dscore.sha256 ] && [ "$(cat .build/uitest/dscore.sha256 2>/dev/null || true)" = "$dscore_cache_key" ]; then
+        dscore_cache_hit=1
+    fi
+fi
+if [ "$dscore_cache_hit" -eq 0 ]; then
+    ui_run_swiftc -swift-version 5 -emit-library -emit-module -module-name DSCore \
+      -emit-module-path .build/uitest/DSCore.swiftmodule \
+      "${DSCORE_SWIFTC_SOURCES[@]}" -o .build/uitest/libDSCore.dylib
+    [ -n "$dscore_cache_key" ] && printf '%s\n' "$dscore_cache_key" > .build/uitest/dscore.sha256
+fi
+
 SPARKLE_FW="$(ls -d .build/artifacts/sparkle/Sparkle/Sparkle.xcframework/*/Sparkle.framework 2>/dev/null | head -1)"
 if [ -z "$SPARKLE_FW" ]; then echo "test-ui.sh: Sparkle.framework not found under .build/artifacts (run swift build first)"; exit 1; fi
-swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
-  -I .build/uitest -L .build/uitest -lDSCore \
-  -F "$(dirname "$SPARKLE_FW")" -framework Sparkle -Xlinker -rpath -Xlinker "$(dirname "$SPARKLE_FW")" \
-  Sources/MatchSticksDriverStaion/MatchSticksDriverStaionApp.swift Sources/MatchSticksDriverStaion/DSModel.swift Sources/MatchSticksDriverStaion/BuiltInSimulatorController.swift Sources/MatchSticksDriverStaion/MiniReferenceStyle.swift \
-  Sources/MatchSticksDriverStaion/AIControlState.swift \
-  Sources/MatchSticksDriverStaion/AIDesktopHost.swift \
-  Sources/MatchSticksDriverStaion/Views/AIControlView.swift \
-  Sources/MatchSticksDriverStaion/LocalNetworkDiscovery.swift \
-  Sources/MatchSticksDriverStaion/PermissionRuntimeMonitor.swift \
-  Sources/MatchSticksDriverStaion/FirewallVerificationProbe.swift \
-  Sources/MatchSticksDriverStaion/HIDInputManager.swift \
-  Sources/MatchSticksDriverStaion/MacStatusMonitor.swift Sources/MatchSticksDriverStaion/PracticeRoomTopology.swift Sources/MatchSticksDriverStaion/PracticeRoomState.swift \
-  Sources/MatchSticksDriverStaion/MacHardware.swift \
-  Sources/MatchSticksDriverStaion/MacHardwareSources.swift Sources/MatchSticksDriverStaion/Views/DSStyle.swift \
-  Sources/MatchSticksDriverStaion/Views/DSControls.swift Sources/MatchSticksDriverStaion/PracticeAudioPlayer.swift \
-  Sources/MatchSticksDriverStaion/AudioOutputPolicy.swift \
-  Sources/MatchSticksDriverStaion/PracticeCountdownSpeech.swift \
-  Sources/MatchSticksDriverStaion/AppLifecycle.swift \
-  Sources/MatchSticksDriverStaion/UpdateFlow.swift Sources/MatchSticksDriverStaion/UpdateChannel.swift \
-  Sources/MatchSticksDriverStaion/UpdateCheckScheduler.swift Sources/MatchSticksDriverStaion/UpdateReachability.swift \
-  Sources/MatchSticksDriverStaion/UpdateProbeTransport.swift Sources/MatchSticksDriverStaion/UpdateRequestRouting.swift \
-  Sources/MatchSticksDriverStaion/UpdateRequestTransport.swift Sources/MatchSticksDriverStaion/Views/UpdateBadge.swift \
-  Sources/MatchSticksDriverStaion/DiagnosticsUploader.swift \
-  Sources/MatchSticksDriverStaion/MainWindowDoubleClick.swift \
-  Sources/MatchSticksDriverStaion/UpdateCenter.swift \
-  Sources/MatchSticksDriverStaion/Views/DSStatusBar.swift \
-  Sources/MatchSticksDriverStaion/Views/SetupView.swift \
-  Sources/MatchSticksDriverStaion/Views/CameraView.swift \
-  Sources/MatchSticksDriverStaion/Views/GitHubStarButton.swift \
-  Sources/MatchSticksDriverStaion/Views/MacStatusView.swift \
-  Sources/MatchSticksDriverStaion/Views/MessagesView.swift \
-  Sources/MatchSticksDriverStaion/Views/RobotHistoryView.swift \
-  Sources/MatchSticksDriverStaion/Views/RobotView.swift \
-  Sources/MatchSticksDriverStaion/Views/WindowChromeControls.swift \
-  .build/uitest/BundleModuleShim.swift Sources/MatchSticksDriverStaion/Shortcuts.swift \
-  Sources/MatchSticksDriverStaion/XInputUSB/F310XInputReport.swift \
-  Sources/MatchSticksDriverStaion/XInputUSB/F310XInputLifecycle.swift \
-  Sources/MatchSticksDriverStaion/XInputUSB/F310XInputManager.swift \
-  Sources/MatchSticksDriverStaion/GamepadInputManager.swift \
-  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ThumbstickMotion.swift \
-  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ThumbstickSceneView.swift \
-  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ArtworkContour.swift \
-  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/FlightGripSurface.swift \
-  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/FlightStickSceneView.swift \
-  Sources/MatchSticksDriverStaion/Views/OperationView.swift \
-  Sources/MatchSticksDriverStaion/Views/PracticeTimingEditor.swift Sources/MatchSticksDriverStaion/Views/PracticeRoomTopologyView.swift Sources/MatchSticksDriverStaion/Views/PracticeRoomView.swift \
-  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadArtwork.swift \
-  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadArtworkOverlay.swift \
-  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadKeyShapes.swift \
-  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadKeyHighlight.swift \
-  Sources/MatchSticksDriverStaion/Views/GamepadSkinView.swift \
-  Sources/MatchSticksDriverStaion/Views/USBDevicesView.swift \
-  Sources/MatchSticksDriverStaion/AppIconAppearance.swift \
-  Sources/MatchSticksDriverStaion/Views/DriverStationBrand.swift \
-  Sources/MatchSticksDriverStaion/Views/AppIconAppearanceCards.swift \
-  Sources/MatchSticksDriverStaion/Views/PermissionsView.swift \
-  Sources/MatchSticksDriverStaion/Views/SettingsView.swift \
-  Tests/MatchSticksDriverStaionUITests/UiReferenceSnapshots.swift \
-  Tests/MatchSticksDriverStaionUITests/OffscreenRenderSupport.swift \
-  Tests/MatchSticksDriverStaionUITests/TestText.swift \
-  Tests/MatchSticksDriverStaionUITests/main.swift Tests/MatchSticksDriverStaionUITests/F310XInputReportTests.swift \
-  Tests/MatchSticksDriverStaionUITests/UpdateChannelTests.swift \
-  Tests/MatchSticksDriverStaionUITests/SelectControlToggleTests.swift \
-  Tests/MatchSticksDriverStaionUITests/UpdateSchedulerTests.swift \
-  Tests/MatchSticksDriverStaionUITests/UpdateReachabilityTests.swift \
-  Tests/MatchSticksDriverStaionUITests/UpdateRequestRoutingTests.swift \
-  Tests/MatchSticksDriverStaionUITests/UpdateBadgeBehaviorTests.swift \
-  Tests/MatchSticksDriverStaionUITests/AppLifecycleTests.swift \
-  Tests/MatchSticksDriverStaionUITests/F310XInputLifecycleTests.swift \
-  Tests/MatchSticksDriverStaionUITests/GamepadArtworkTests.swift Tests/MatchSticksDriverStaionUITests/GamepadSkinPickerTests.swift \
-  Tests/MatchSticksDriverStaionUITests/GamepadSkinPickerInteractionTests.swift \
-  Tests/MatchSticksDriverStaionUITests/GamepadKeyFeedbackTests.swift \
-  Tests/MatchSticksDriverStaionUITests/ThumbstickMotionTests.swift \
-  Tests/MatchSticksDriverStaionUITests/ThumbstickSceneTests.swift \
-  Tests/MatchSticksDriverStaionUITests/FlightGripSurfaceTests.swift \
-  Tests/MatchSticksDriverStaionUITests/FlightStickSceneTests.swift \
-  Tests/MatchSticksDriverStaionUITests/DirewolfArtworkTests.swift \
-  Tests/MatchSticksDriverStaionUITests/ArtworkIntegrityTests.swift \
-  Tests/MatchSticksDriverStaionUITests/GamepadRenderingTests.swift Tests/MatchSticksDriverStaionUITests/GamepadTriggerRangeTests.swift \
-  Tests/MatchSticksDriverStaionUITests/JoystickSlotOrderingTests.swift \
-  Tests/MatchSticksDriverStaionUITests/JoystickDeviceIdentityTests.swift \
-  Tests/MatchSticksDriverStaionUITests/JoystickCardInteractionTests.swift \
-  Tests/MatchSticksDriverStaionUITests/AppIconAppearanceTests.swift \
-  Tests/MatchSticksDriverStaionUITests/DriverStationBrandTests.swift \
-  Sources/MatchSticksDriverStaion/Views/MiniNIClassicView.swift \
-  Sources/MatchSticksDriverStaion/Views/MiniView.swift Sources/MatchSticksDriverStaion/MiniDriverStation.swift \
-  Sources/MatchSticksDriverStaion/AppFonts.swift \
-  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSSkin.swift \
-  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSControls.swift \
-  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSPresentation.swift \
-  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSMainPage.swift \
-  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSGamepadPage.swift \
-  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSSettingsPage.swift \
-  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSLogPage.swift \
-  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSCameraPage.swift \
-  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSReportingPage.swift \
-  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDriverStationView.swift \
-  Sources/MatchSticksDriverStaion/MiniFloatingWindow.swift \
-  Sources/MatchSticksDriverStaion/WindowChromeAccessory.swift \
-  Sources/MatchSticksDriverStaion/WindowScreenPolicy.swift \
-  Sources/MatchSticksDriverStaion/AcceptanceInstancePolicy.swift \
-  Sources/MatchSticksDriverStaion/Views/AcceptanceInstanceBadge.swift \
-  Tests/MatchSticksDriverStaionUITests/MiniDriverStationTests.swift \
-  Tests/MatchSticksDriverStaionUITests/FIRSTDriverStationTests.swift \
-  Tests/MatchSticksDriverStaionUITests/CANConsumptionTests.swift \
-  Tests/MatchSticksDriverStaionUITests/LocalNetworkDiscoveryTests.swift \
-  Tests/MatchSticksDriverStaionUITests/GlobalSafetyShortcutTests.swift \
-  Tests/MatchSticksDriverStaionUITests/E2EProbeIsolationTests.swift \
-  Tests/MatchSticksDriverStaionUITests/PermissionRuntimeMonitorTests.swift \
-  Tests/MatchSticksDriverStaionUITests/FirewallVerificationProbeTests.swift \
-  Tests/MatchSticksDriverStaionUITests/PracticeProgressTests.swift \
-  Tests/MatchSticksDriverStaionUITests/PracticeRoomTests.swift \
-  Tests/MatchSticksDriverStaionUITests/PracticeCountdownSpeechTests.swift \
-  Tests/MatchSticksDriverStaionUITests/MacHardwareMonitoringTests.swift \
-  Tests/MatchSticksDriverStaionUITests/MacHardwareInterfaceTests.swift \
-  Tests/MatchSticksDriverStaionUITests/RobotTelemetryTests.swift \
-  Tests/MatchSticksDriverStaionUITests/AcceptanceHooksTests.swift \
-  Tests/MatchSticksDriverStaionUITests/AcceptanceInstanceTests.swift \
-  Tests/MatchSticksDriverStaionUITests/SessionRecordingTests.swift \
-  Tests/MatchSticksDriverStaionUITests/DiagnosticsSharingTests.swift \
-  Tests/MatchSticksDriverStaionUITests/SafetyHardeningTests.swift \
-  Tests/MatchSticksDriverStaionUITests/SafetyAcceptancePolishTests.swift \
-  Tests/MatchSticksDriverStaionUITests/NativeSafetyGapTests.swift \
-  Tests/MatchSticksDriverStaionUITests/AIControlPhase3Tests.swift \
-  Tests/MatchSticksDriverStaionUITests/BuiltInSimulatorConnectionTests.swift \
-  Tests/MatchSticksDriverStaionUITests/TestSettingsSuite.swift \
-  Tests/MatchSticksDriverStaionUITests/TestSettingsSuiteTests.swift \
-  Tests/MatchSticksDriverStaionUITests/UITestDataIsolation.swift \
-  -o .build/MatchSticksDriverStaionUIStateTests
+
+UI_SWIFTC_SOURCES=(
+  Sources/MatchSticksDriverStaion/MatchSticksDriverStaionApp.swift Sources/MatchSticksDriverStaion/DSModel.swift Sources/MatchSticksDriverStaion/BuiltInSimulatorController.swift Sources/MatchSticksDriverStaion/MiniReferenceStyle.swift
+  Sources/MatchSticksDriverStaion/AIControlState.swift
+  Sources/MatchSticksDriverStaion/AIDesktopHost.swift
+  Sources/MatchSticksDriverStaion/Views/AIControlView.swift
+  Sources/MatchSticksDriverStaion/LocalNetworkDiscovery.swift
+  Sources/MatchSticksDriverStaion/PermissionRuntimeMonitor.swift
+  Sources/MatchSticksDriverStaion/FirewallVerificationProbe.swift
+  Sources/MatchSticksDriverStaion/HIDInputManager.swift
+  Sources/MatchSticksDriverStaion/MacStatusMonitor.swift Sources/MatchSticksDriverStaion/PracticeRoomTopology.swift Sources/MatchSticksDriverStaion/PracticeRoomState.swift
+  Sources/MatchSticksDriverStaion/MacHardware.swift
+  Sources/MatchSticksDriverStaion/MacHardwareSources.swift Sources/MatchSticksDriverStaion/Views/DSStyle.swift
+  Sources/MatchSticksDriverStaion/Views/DSControls.swift Sources/MatchSticksDriverStaion/PracticeAudioPlayer.swift
+  Sources/MatchSticksDriverStaion/AudioOutputPolicy.swift
+  Sources/MatchSticksDriverStaion/PracticeCountdownSpeech.swift
+  Sources/MatchSticksDriverStaion/AppLifecycle.swift
+  Sources/MatchSticksDriverStaion/UpdateFlow.swift Sources/MatchSticksDriverStaion/UpdateChannel.swift
+  Sources/MatchSticksDriverStaion/UpdateCheckScheduler.swift Sources/MatchSticksDriverStaion/UpdateReachability.swift
+  Sources/MatchSticksDriverStaion/UpdateProbeTransport.swift Sources/MatchSticksDriverStaion/UpdateRequestRouting.swift
+  Sources/MatchSticksDriverStaion/UpdateRequestTransport.swift Sources/MatchSticksDriverStaion/Views/UpdateBadge.swift
+  Sources/MatchSticksDriverStaion/DiagnosticsUploader.swift
+  Sources/MatchSticksDriverStaion/MainWindowDoubleClick.swift
+  Sources/MatchSticksDriverStaion/UpdateCenter.swift
+  Sources/MatchSticksDriverStaion/Views/DSStatusBar.swift
+  Sources/MatchSticksDriverStaion/Views/SetupView.swift
+  Sources/MatchSticksDriverStaion/Views/CameraView.swift
+  Sources/MatchSticksDriverStaion/Views/GitHubStarButton.swift
+  Sources/MatchSticksDriverStaion/Views/MacStatusView.swift
+  Sources/MatchSticksDriverStaion/Views/MessagesView.swift
+  Sources/MatchSticksDriverStaion/Views/RobotHistoryView.swift
+  Sources/MatchSticksDriverStaion/Views/RobotView.swift
+  Sources/MatchSticksDriverStaion/Views/WindowChromeControls.swift
+  .build/uitest/BundleModuleShim.swift Sources/MatchSticksDriverStaion/Shortcuts.swift
+  Sources/MatchSticksDriverStaion/XInputUSB/F310XInputReport.swift
+  Sources/MatchSticksDriverStaion/XInputUSB/F310XInputLifecycle.swift
+  Sources/MatchSticksDriverStaion/XInputUSB/F310XInputManager.swift
+  Sources/MatchSticksDriverStaion/GamepadInputManager.swift
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ThumbstickMotion.swift
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ThumbstickSceneView.swift
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/ArtworkContour.swift
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/FlightGripSurface.swift
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/FlightStickSceneView.swift
+  Sources/MatchSticksDriverStaion/Views/OperationView.swift
+  Sources/MatchSticksDriverStaion/Views/PracticeTimingEditor.swift Sources/MatchSticksDriverStaion/Views/PracticeRoomTopologyView.swift Sources/MatchSticksDriverStaion/Views/PracticeRoomView.swift
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadArtwork.swift
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadArtworkOverlay.swift
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadKeyShapes.swift
+  Sources/MatchSticksDriverStaion/Views/GamepadArtwork/GamepadKeyHighlight.swift
+  Sources/MatchSticksDriverStaion/Views/GamepadSkinView.swift
+  Sources/MatchSticksDriverStaion/Views/USBDevicesView.swift
+  Sources/MatchSticksDriverStaion/AppIconAppearance.swift
+  Sources/MatchSticksDriverStaion/Views/DriverStationBrand.swift
+  Sources/MatchSticksDriverStaion/Views/AppIconAppearanceCards.swift
+  Sources/MatchSticksDriverStaion/Views/PermissionsView.swift
+  Sources/MatchSticksDriverStaion/Views/SettingsView.swift
+  Tests/MatchSticksDriverStaionUITests/UiReferenceSnapshots.swift
+  Tests/MatchSticksDriverStaionUITests/OffscreenRenderSupport.swift
+  Tests/MatchSticksDriverStaionUITests/TestText.swift
+  Tests/MatchSticksDriverStaionUITests/main.swift Tests/MatchSticksDriverStaionUITests/F310XInputReportTests.swift
+  Tests/MatchSticksDriverStaionUITests/UpdateChannelTests.swift
+  Tests/MatchSticksDriverStaionUITests/SelectControlToggleTests.swift
+  Tests/MatchSticksDriverStaionUITests/UpdateSchedulerTests.swift
+  Tests/MatchSticksDriverStaionUITests/UpdateReachabilityTests.swift
+  Tests/MatchSticksDriverStaionUITests/UpdateRequestRoutingTests.swift
+  Tests/MatchSticksDriverStaionUITests/UpdateBadgeBehaviorTests.swift
+  Tests/MatchSticksDriverStaionUITests/AppLifecycleTests.swift
+  Tests/MatchSticksDriverStaionUITests/F310XInputLifecycleTests.swift
+  Tests/MatchSticksDriverStaionUITests/GamepadArtworkTests.swift Tests/MatchSticksDriverStaionUITests/GamepadSkinPickerTests.swift
+  Tests/MatchSticksDriverStaionUITests/GamepadSkinPickerInteractionTests.swift
+  Tests/MatchSticksDriverStaionUITests/GamepadKeyFeedbackTests.swift
+  Tests/MatchSticksDriverStaionUITests/ThumbstickMotionTests.swift
+  Tests/MatchSticksDriverStaionUITests/ThumbstickSceneTests.swift
+  Tests/MatchSticksDriverStaionUITests/FlightGripSurfaceTests.swift
+  Tests/MatchSticksDriverStaionUITests/FlightStickSceneTests.swift
+  Tests/MatchSticksDriverStaionUITests/DirewolfArtworkTests.swift
+  Tests/MatchSticksDriverStaionUITests/ArtworkIntegrityTests.swift
+  Tests/MatchSticksDriverStaionUITests/GamepadRenderingTests.swift Tests/MatchSticksDriverStaionUITests/GamepadTriggerRangeTests.swift
+  Tests/MatchSticksDriverStaionUITests/JoystickSlotOrderingTests.swift
+  Tests/MatchSticksDriverStaionUITests/JoystickDeviceIdentityTests.swift
+  Tests/MatchSticksDriverStaionUITests/JoystickCardInteractionTests.swift
+  Tests/MatchSticksDriverStaionUITests/AppIconAppearanceTests.swift
+  Tests/MatchSticksDriverStaionUITests/DriverStationBrandTests.swift
+  Sources/MatchSticksDriverStaion/Views/MiniNIClassicView.swift
+  Sources/MatchSticksDriverStaion/Views/MiniView.swift Sources/MatchSticksDriverStaion/MiniDriverStation.swift
+  Sources/MatchSticksDriverStaion/AppFonts.swift
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSSkin.swift
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSControls.swift
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSPresentation.swift
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSMainPage.swift
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSGamepadPage.swift
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSSettingsPage.swift
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSLogPage.swift
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSCameraPage.swift
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDSReportingPage.swift
+  Sources/MatchSticksDriverStaion/Views/FIRSTDriverStation/FIRSTDriverStationView.swift
+  Sources/MatchSticksDriverStaion/MiniFloatingWindow.swift
+  Sources/MatchSticksDriverStaion/WindowChromeAccessory.swift
+  Sources/MatchSticksDriverStaion/WindowScreenPolicy.swift
+  Sources/MatchSticksDriverStaion/AcceptanceInstancePolicy.swift
+  Sources/MatchSticksDriverStaion/Views/AcceptanceInstanceBadge.swift
+  Tests/MatchSticksDriverStaionUITests/MiniDriverStationTests.swift
+  Tests/MatchSticksDriverStaionUITests/FIRSTDriverStationTests.swift
+  Tests/MatchSticksDriverStaionUITests/CANConsumptionTests.swift
+  Tests/MatchSticksDriverStaionUITests/LocalNetworkDiscoveryTests.swift
+  Tests/MatchSticksDriverStaionUITests/GlobalSafetyShortcutTests.swift
+  Tests/MatchSticksDriverStaionUITests/E2EProbeIsolationTests.swift
+  Tests/MatchSticksDriverStaionUITests/PermissionRuntimeMonitorTests.swift
+  Tests/MatchSticksDriverStaionUITests/FirewallVerificationProbeTests.swift
+  Tests/MatchSticksDriverStaionUITests/PracticeProgressTests.swift
+  Tests/MatchSticksDriverStaionUITests/PracticeRoomTests.swift
+  Tests/MatchSticksDriverStaionUITests/PracticeCountdownSpeechTests.swift
+  Tests/MatchSticksDriverStaionUITests/MacHardwareMonitoringTests.swift
+  Tests/MatchSticksDriverStaionUITests/MacHardwareInterfaceTests.swift
+  Tests/MatchSticksDriverStaionUITests/RobotTelemetryTests.swift
+  Tests/MatchSticksDriverStaionUITests/AcceptanceHooksTests.swift
+  Tests/MatchSticksDriverStaionUITests/AcceptanceInstanceTests.swift
+  Tests/MatchSticksDriverStaionUITests/SessionRecordingTests.swift
+  Tests/MatchSticksDriverStaionUITests/DiagnosticsSharingTests.swift
+  Tests/MatchSticksDriverStaionUITests/SafetyHardeningTests.swift
+  Tests/MatchSticksDriverStaionUITests/SafetyAcceptancePolishTests.swift
+  Tests/MatchSticksDriverStaionUITests/NativeSafetyGapTests.swift
+  Tests/MatchSticksDriverStaionUITests/AIControlPhase3Tests.swift
+  Tests/MatchSticksDriverStaionUITests/BuiltInSimulatorConnectionTests.swift
+  Tests/MatchSticksDriverStaionUITests/TestSettingsSuite.swift
+  Tests/MatchSticksDriverStaionUITests/TestSettingsSuiteTests.swift
+  Tests/MatchSticksDriverStaionUITests/UITestDataIsolation.swift
+)
+
+ui_cache_key=""
+ui_cache_hit=0
+if [ "$ui_use_binary_cache" -eq 1 ]; then
+    ui_cache_key="$( { printf '%s\n' "$dscore_cache_key" "$SPARKLE_FW"; shasum -a 256 "${UI_SWIFTC_SOURCES[@]}"; } | shasum -a 256 | awk '{print $1}' )"
+    if [ -x .build/MatchSticksDriverStaionUIStateTests ] \
+        && [ -f .build/uitest/uistate.sha256 ] && [ "$(cat .build/uitest/uistate.sha256 2>/dev/null || true)" = "$ui_cache_key" ]; then
+        ui_cache_hit=1
+    fi
+fi
+if [ "$ui_cache_hit" -eq 0 ]; then
+    ui_run_swiftc -parse-as-library -swift-version 5 -DMATCHSTICKS_DS_UI_TEST_BUNDLE \
+      -I .build/uitest -L .build/uitest -lDSCore \
+      -F "$(dirname "$SPARKLE_FW")" -framework Sparkle -Xlinker -rpath -Xlinker "$(dirname "$SPARKLE_FW")" \
+      "${UI_SWIFTC_SOURCES[@]}" \
+      -o .build/MatchSticksDriverStaionUIStateTests
+    [ -n "$ui_cache_key" ] && printf '%s\n' "$ui_cache_key" > .build/uitest/uistate.sha256
+fi
 # 门禁自检（#338）：去掉数据目录覆盖值启动真实宿主，它必须拒绝启动。--safety-only 里有真的会写 Outbox 的用例
 # （sessionRecordingTests），门禁失灵时才写得出来。
 matchsticks_ui_test_guard_selfcheck .build/MatchSticksDriverStaionUIStateTests --safety-only

@@ -138,6 +138,10 @@ final class IndTraceRecorder {
 
     func setField(_ key: String, value: Any, onEventAtSeq seq: Int) {
         lock.lock(); defer { lock.unlock() }
+        if seq >= 0, seq < eventsStorage.count, eventsStorage[seq].seq == seq {
+            eventsStorage[seq].fields[key] = value
+            return
+        }
         guard let idx = eventsStorage.firstIndex(where: { $0.seq == seq }) else { return }
         eventsStorage[idx].fields[key] = value
     }
@@ -157,11 +161,17 @@ enum IndStrict {
     static func uint(_ object: [String: Any], _ key: String) -> UInt64? { EvidenceValue.unsignedInteger(object[key]) }
     static func signedInt64(_ object: [String: Any], _ key: String) -> Int64? {
         guard let number = object[key] as? NSNumber, !(object[key] is String) else { return nil }
-        let code = String(cString: number.objCType)
-        switch code {
-        case "q", "i", "s", "l": return number.int64Value
-        case "Q", "I", "S", "L": return number.int64Value >= 0 ? number.int64Value : nil
-        default: return nil
+        let ptr = number.objCType
+        let first = ptr[0]
+        guard first != 0, ptr[1] == 0 else { return nil }
+        switch first {
+        case 0x71 /* 'q' */, 0x69 /* 'i' */, 0x73 /* 's' */, 0x6C /* 'l' */:
+            return number.int64Value
+        case 0x51 /* 'Q' */, 0x49 /* 'I' */, 0x53 /* 'S' */, 0x4C /* 'L' */:
+            let v = number.int64Value
+            return v >= 0 ? v : nil
+        default:
+            return nil
         }
     }
     static func timestamp(_ object: [String: Any], _ key: String) -> UInt64? { EvidenceValue.timestamp(object[key]) }

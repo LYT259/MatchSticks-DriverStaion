@@ -8,20 +8,29 @@ import Foundation
 /// 严格取 JSON 里的标量。不走 NSNumber 的宽松桥接：各平台的桥接规则不一样（布尔能当数字用），而一份证据该不该被认，三端必须一个口径。
 /// JSONSerialization 解析出来的数字，整数是 q / i / s / l / Q 这些类型码，小数是 d / f，布尔是 c。
 public enum EvidenceValue {
+    @inline(__always)
+    private static func singleTypeByte(_ number: NSNumber) -> CChar? {
+        let ptr = number.objCType
+        let first = ptr[0]
+        guard first != 0, ptr[1] == 0 else { return nil }
+        return first
+    }
+
     /// 只认 JSON 的 true / false。
     public static func flag(_ value: Any?) -> Bool? {
-        guard let number = value as? NSNumber, !(value is String), typeCode(number) == "c" else { return nil }
+        guard let number = value as? NSNumber, !(value is String), singleTypeByte(number) == 0x63 /* 'c' */ else { return nil }
         return number.boolValue
     }
 
     /// 不带小数点、不带指数、不是负数的整数。布尔、字符串、小数、负数、超出 64 位的都不认。
     public static func unsignedInteger(_ value: Any?) -> UInt64? {
-        guard let number = value as? NSNumber, !(value is String) else { return nil }
-        switch typeCode(number) {
-        case "q", "i", "s", "l":
-            guard number.int64Value >= 0 else { return nil }
-            return UInt64(number.int64Value)
-        case "Q", "I", "S", "L":
+        guard let number = value as? NSNumber, !(value is String), let code = singleTypeByte(number) else { return nil }
+        switch code {
+        case 0x71 /* 'q' */, 0x69 /* 'i' */, 0x73 /* 's' */, 0x6C /* 'l' */:
+            let v = number.int64Value
+            guard v >= 0 else { return nil }
+            return UInt64(v)
+        case 0x51 /* 'Q' */, 0x49 /* 'I' */, 0x53 /* 'S' */, 0x4C /* 'L' */:
             return number.uint64Value
         default:
             return nil
@@ -36,16 +45,18 @@ public enum EvidenceValue {
 
     /// 有限的正数（合格上限这一类量）。布尔、字符串、零、负数、无穷大都不认。
     public static func positiveNumber(_ value: Any?) -> Double? {
-        guard let number = value as? NSNumber, !(value is String), typeCode(number) != "c" else { return nil }
-        guard number.doubleValue.isFinite, number.doubleValue > 0 else { return nil }
-        return number.doubleValue
+        guard let number = value as? NSNumber, !(value is String), singleTypeByte(number) != 0x63 /* 'c' */ else { return nil }
+        let v = number.doubleValue
+        guard v.isFinite, v > 0 else { return nil }
+        return v
     }
 
     /// 有限的非负数（记下的毫秒数这一类量）。布尔、字符串、负数、无穷大都不认。
     public static func nonNegativeNumber(_ value: Any?) -> Double? {
-        guard let number = value as? NSNumber, !(value is String), typeCode(number) != "c" else { return nil }
-        guard number.doubleValue.isFinite, number.doubleValue >= 0 else { return nil }
-        return number.doubleValue
+        guard let number = value as? NSNumber, !(value is String), singleTypeByte(number) != 0x63 /* 'c' */ else { return nil }
+        let v = number.doubleValue
+        guard v.isFinite, v >= 0 else { return nil }
+        return v
     }
 
     public static func text(_ value: Any?) -> String? { value as? String }
@@ -58,13 +69,11 @@ public enum EvidenceValue {
         if isNull(value) { return "null" }
         if value == nil { return "没有这一项" }
         if let text = value as? String { return "字符串「\(text)」" }
-        if let number = value as? NSNumber { return typeCode(number) == "c" ? "布尔值 \(number)" : "数字 \(number)" }
+        if let number = value as? NSNumber { return singleTypeByte(number) == 0x63 ? "布尔值 \(number)" : "数字 \(number)" }
         if value is [Any] { return "数组" }
         if value is [String: Any] { return "对象" }
         return "别的类型"
     }
-
-    private static func typeCode(_ number: NSNumber) -> String { String(cString: number.objCType) }
 
     /// 把一份文件的全文解析成 JSON 对象；解析不了、或者顶层不是对象，返回 nil。
     static func parseObject(_ text: String) -> [String: Any]? {

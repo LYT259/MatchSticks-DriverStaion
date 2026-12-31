@@ -53,34 +53,27 @@ enum IndMatrixRunner {
             }
 
             let baseSeq = mergedEvents.count
-            var shifted: [IndTraceEvent] = []
-            shifted.reserveCapacity(traceEvents.count)
+            mergedEvents.reserveCapacity(baseSeq + traceEvents.count)
             for (offset, e) in traceEvents.enumerated() {
-                shifted.append(IndTraceEvent(seq: baseSeq + offset, scenario: spec.id, scope: e.scope,
-                                             simTimeNs: e.simTimeNs, type: e.type, fields: e.fields))
-            }
-            mergedEvents.append(contentsOf: shifted)
-        }
-
-        // 合并后 faultID 按场景加前缀保证全包唯一；fault-timeline 直接从事件流同步生成。
-        var renamedEvents: [IndTraceEvent] = []
-        renamedEvents.reserveCapacity(mergedEvents.count)
-        for e in mergedEvents {
-            if (e.type == "faultInjected" || e.type == "faultCleared"), let origFID = e.text("faultID") {
-                var f = e.fields
-                f["faultID"] = "\(e.scenario)|\(origFID)"
-                renamedEvents.append(IndTraceEvent(seq: e.seq, scenario: e.scenario, scope: e.scope,
-                                                   simTimeNs: e.simTimeNs, type: e.type, fields: f))
-            } else {
-                renamedEvents.append(e)
+                if (e.type == "faultInjected" || e.type == "faultCleared"), let origFID = e.text("faultID") {
+                    var f = e.fields
+                    f["faultID"] = "\(spec.id)|\(origFID)"
+                    mergedEvents.append(IndTraceEvent(seq: baseSeq + offset, scenario: spec.id, scope: e.scope,
+                                                      simTimeNs: e.simTimeNs, type: e.type, fields: f))
+                } else {
+                    mergedEvents.append(IndTraceEvent(seq: baseSeq + offset, scenario: spec.id, scope: e.scope,
+                                                      simTimeNs: e.simTimeNs, type: e.type, fields: e.fields))
+                }
             }
         }
-        mergedEvents = renamedEvents
 
+        // fault-timeline 直接从事件流同步生成（按 faultID 记录最新索引，O(N) 避免 O(F²) 扫描）。
         var timelineEntries: [[String: Any]] = []
+        var latestFaultIndexByID: [String: Int] = [:]
         for e in mergedEvents {
             if e.type == "faultInjected", let fid = e.text("faultID") {
                 let params = (e.fields["parameters"] as? [String: Any]) ?? [:]
+                latestFaultIndexByID[fid] = timelineEntries.count
                 timelineEntries.append([
                     "faultID": fid, "scenario": e.scenario,
                     "kind": e.text("faultKind") ?? "", "target": e.text("target") ?? "",
@@ -88,13 +81,10 @@ enum IndMatrixRunner {
                     "startSeq": NSNumber(value: e.seq), "startSimTimeNs": NSNumber(value: e.simTimeNs),
                     "endSeq": NSNull(), "endSimTimeNs": NSNull(), "cleared": false,
                 ])
-            } else if e.type == "faultCleared", let fid = e.text("faultID") {
-                for idx in timelineEntries.indices.reversed() where (timelineEntries[idx]["faultID"] as? String) == fid {
-                    timelineEntries[idx]["endSeq"] = NSNumber(value: e.seq)
-                    timelineEntries[idx]["endSimTimeNs"] = NSNumber(value: e.simTimeNs)
-                    timelineEntries[idx]["cleared"] = true
-                    break
-                }
+            } else if e.type == "faultCleared", let fid = e.text("faultID"), let idx = latestFaultIndexByID[fid] {
+                timelineEntries[idx]["endSeq"] = NSNumber(value: e.seq)
+                timelineEntries[idx]["endSimTimeNs"] = NSNumber(value: e.simTimeNs)
+                timelineEntries[idx]["cleared"] = true
             }
         }
         faults = timelineEntries
