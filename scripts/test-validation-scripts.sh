@@ -512,6 +512,10 @@ assert_absent "SwiftPM 不再收到原始 --release" "$core_dir/swift.log" '|--r
 assert_contains "test-core 在构建之前先跑退出状态保护的回归（#386）" "$core_dir/stdout" 'exit-guard 回归全部通过'
 
 echo "== test-core：结果行与全量下限防假绿（#428）=="
+# 上方 --release 用例已完整验证过真实 scripts/test-exit-guard.sh；本节 14 个过滤/汇总/探针边界复用同一夹具，
+# 替换夹具内 test-exit-guard.sh 为轻桩，避免重复跑 14 遍完全相同的 8s 退出保护套（下方环境变量泄漏用例仍跑真实套）。
+printf '%s\n' '#!/bin/bash' 'echo "exit-guard 回归全部通过（fixture）"' > "$core_dir/scripts/test-exit-guard.sh"
+chmod +x "$core_dir/scripts/test-exit-guard.sh"
 core_case_status() { # $1=模式 $2=过滤值 $3=描述 $4=期望（ok | nonzero）
     local mode="$1" filter="$2" desc="$3" expected="$4"
     : > "$core_dir/swift.log"
@@ -2472,6 +2476,134 @@ chmod +x "$sup_dir/scripts/validate-all.sh"
 assert_contains "新 beta 提交平滑中止旧 beta 验证" "$sup_dir/old.term" 'old-terminated'
 assert_contains "新 beta 提交正常接管并跑完" "$sup_dir/new.ran" 'new-ran'
 assert_contains "新 beta 日志记录平滑中止提示" "$sup_dir/new.log" '平滑中止已过时的旧 beta 验证'
+
+# ADR-0035 阶段 2：test-core.sh 双车道（锁外 pure 分片并行 + 锁内 fixed-port 串行）与防漏/防假绿回归
+lane_dir="$WORK/test-core-two-lane"
+make_core_fixture "$lane_dir"
+printf '%s\n' '#!/bin/bash' 'echo "exit-guard 回归全部通过（fixture）"' > "$lane_dir/scripts/test-exit-guard.sh"
+cat > "$lane_dir/scripts/port-lock.sh" <<'EOF'
+matchsticks_test_port_lock_acquire() { echo "LOCK_ACQUIRE $1" >> "$LANE_TRACE"; }
+matchsticks_test_port_lock_release() { echo "LOCK_RELEASE" >> "$LANE_TRACE"; }
+EOF
+cat > "$lane_dir/mock-bin/DSCoreTests" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+if [ "${1:-}" = "--filter" ]; then echo "scripts/test-core.sh" >&2; exit 64; fi
+if [ "${1:-}" = "--supports-lanes" ]; then echo "lanes:pure,fixed-port"; exit 0; fi
+filter="${MATCHSTICKS_DRIVER_STAION_TEST_ONLY-}"
+if [ "$filter" = "__mds_zero_match_probe_428__" ]; then exit 1; fi
+if [ "$filter" = "controlPacketGoldenMin" ]; then
+    printf '  PASS  controlPacketGoldenMin\n\n2 checks, 0 failures\n'
+    exit 0
+fi
+lane="${MATCHSTICKS_DRIVER_STAION_TEST_LANE:-all}"
+shard="${MATCHSTICKS_DRIVER_STAION_TEST_SHARD:-none}"
+printf 'RUN lane=%s shard=%s\n' "$lane" "$shard" >> "$LANE_TRACE"
+if [ "$lane" = "pure" ]; then
+    if [ "${LANE_FAIL_SHARD:-}" = "$shard" ]; then
+        printf '  FAIL  pureFail\n\n10 checks, 1 failures\n'
+        exit 1
+    fi
+    if [ "${LANE_EMPTY_SHARD:-}" = "$shard" ]; then
+        printf '\n1 checks, 0 failures\n'
+        exit 0
+    fi
+    for ((i = 1; i <= 75; i++)); do echo "  PASS  pure_${shard}_${i}"; done
+    printf '\n4000 checks, 0 failures\n'
+    exit 0
+fi
+if [ "$lane" = "fixed-port" ]; then
+    for ((i = 1; i <= 80; i++)); do echo "  PASS  fixed_${i}"; done
+    printf '\n5000 checks, 0 failures\n'
+    exit 0
+fi
+exit 1
+EOF
+chmod +x "$lane_dir/mock-bin/DSCoreTests"
+
+lane_trace="$lane_dir/trace.log"
+: > "$lane_trace"
+lane_rc=0
+(
+    cd "$lane_dir"
+    clear_fixture_env
+    env -u MATCHSTICKS_DRIVER_STAION_TEST_ONLY \
+        PATH="$lane_dir/bin:$PATH" TMPDIR="$lane_dir/tmp" \
+        VALIDATION_TEST_CORE_BIN="$lane_dir/mock-bin" LANE_TRACE="$lane_trace" \
+        MATCHSTICKS_DS_CORE_WORKERS=3 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
+        bash scripts/test-core.sh
+) > "$lane_dir/stdout" 2>&1 || lane_rc=$?
+if [ "$lane_rc" -eq 0 ]; then
+    ok "test-core.sh 双车道（3 路 pure + fixed-port）汇总通过（rc=0）"
+else
+    bad "test-core.sh 双车道汇总失败（rc=${lane_rc}）：$(tail -n 10 "$lane_dir/stdout")"
+fi
+assert_contains "双车道汇总准确累加 checks（3*4000+5000=17000）" "$lane_dir/stdout" '17000 checks, 0 failures'
+assert_contains "双车道汇总准确累加套件数（3*75+80=305）" "$lane_dir/stdout" 'matched suites: 305 (pure=225 across 3 shards, fixed-port=80)'
+lock_line="$(grep -n '^LOCK_ACQUIRE ' "$lane_trace" | head -1 | cut -d: -f1)"
+pure_last="$(grep -n '^RUN lane=pure ' "$lane_trace" | tail -1 | cut -d: -f1)"
+fixed_line="$(grep -n '^RUN lane=fixed-port ' "$lane_trace" | head -1 | cut -d: -f1)"
+if [ -n "$lock_line" ] && [ -n "$pure_last" ] && [ -n "$fixed_line" ] \
+    && [ "$pure_last" -lt "$lock_line" ] && [ "$lock_line" -lt "$fixed_line" ]; then
+    ok "pure 分片全部在拿固定端口锁之前完成，fixed-port 严格在锁内运行"
+else
+    bad "双车道加锁时序异常（pure_last=${pure_last:-空} lock=${lock_line:-空} fixed=${fixed_line:-空}）"
+fi
+
+# 双车道负例：任一 pure 分片失败或 0 套件空跑必须拦截且不进入 fixed-port
+: > "$lane_trace"
+lane_fail_rc=0
+(
+    cd "$lane_dir"
+    clear_fixture_env
+    env -u MATCHSTICKS_DRIVER_STAION_TEST_ONLY \
+        PATH="$lane_dir/bin:$PATH" TMPDIR="$lane_dir/tmp" \
+        VALIDATION_TEST_CORE_BIN="$lane_dir/mock-bin" LANE_TRACE="$lane_trace" \
+        LANE_FAIL_SHARD="2/3" MATCHSTICKS_DS_CORE_WORKERS=3 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
+        bash scripts/test-core.sh
+) > "$lane_dir/fail.out" 2>&1 || lane_fail_rc=$?
+if [ "$lane_fail_rc" -ne 0 ]; then
+    ok "双车道负例：任一 pure 分片失败时整趟判失败（rc=${lane_fail_rc}）"
+else
+    bad "双车道负例：pure 分片失败却退出 0"
+fi
+assert_absent "pure 分片失败后不进入拿锁与 fixed-port" "$lane_trace" 'LOCK_ACQUIRE'
+
+: > "$lane_trace"
+lane_empty_rc=0
+(
+    cd "$lane_dir"
+    clear_fixture_env
+    env -u MATCHSTICKS_DRIVER_STAION_TEST_ONLY \
+        PATH="$lane_dir/bin:$PATH" TMPDIR="$lane_dir/tmp" \
+        VALIDATION_TEST_CORE_BIN="$lane_dir/mock-bin" LANE_TRACE="$lane_trace" \
+        LANE_EMPTY_SHARD="3/3" MATCHSTICKS_DS_CORE_WORKERS=3 MATCHSTICKS_DRIVER_STAION_MUTE_AUDIO=1 \
+        bash scripts/test-core.sh
+) > "$lane_dir/empty.out" 2>&1 || lane_empty_rc=$?
+if [ "$lane_empty_rc" -ne 0 ]; then
+    ok "双车道负例：pure 分片 0 套件空跑即使退出 0 也被拦截（rc=${lane_empty_rc}）"
+else
+    bad "双车道负例：pure 分片空跑未拦截"
+fi
+
+# ADR-0035 阶段 3：validate-all.sh Mac 纯离线波次并行、向 test-ui.sh 透传 SKIP_PREBUILD，以及波次吞错拦截
+wave_dir="$(make_fixture adr35-mac-wave)"
+printf '%s\n' '#!/bin/bash' 'printf "ui-skip-prebuild=%s\n" "${MATCHSTICKS_DS_SKIP_PREBUILD:-0}" >> "$VALIDATION_TEST_LOG"' > "$wave_dir/scripts/test-ui.sh"
+if run_validation "$wave_dir"; then
+    ok "Mac 纯离线波次并行模式下三端 mock 流程正常通过"
+else
+    bad "Mac 纯离线波次并行失败：$(tail -n 8 "$wave_dir/stdout")"
+fi
+assert_contains "validate-all 预构建后向 test-ui.sh 透传 MATCHSTICKS_DS_SKIP_PREBUILD=1" "$wave_dir/commands.log" 'ui-skip-prebuild=1'
+assert_contains "Mac 纯离线波次日志记录完成提示" "$wave_dir/stdout" 'Mac 纯离线波次完成'
+
+wave_swallow_dir="$(make_fixture adr35-wave-swallow)"
+printf '%s\n' '#!/bin/bash' 'echo "scripts/test-icon.sh: line 9: BAD_VAR: unbound variable" >&2' 'exit 0' > "$wave_swallow_dir/scripts/test-icon.sh"
+if run_validation "$wave_swallow_dir"; then
+    bad "Mac 纯离线波次中脚本以 0 退出但 stderr 吞掉未定义变量错误，竟然通过"
+else
+    ok "Mac 纯离线波次同样拦截以 0 退出却在 stderr 吞掉错误的脚本（#386）"
+fi
 
 echo
 if [ "$FAIL" -eq 0 ]; then

@@ -82,12 +82,27 @@ matchsticks_ui_test_suite_delete() { # $1=suite 名
 }
 
 # 删掉一份登记簿里列出的全部 suite（不跳过任何名字）。读不了的登记簿不动它。
+# macOS 上密集测试会登记 180+ 个 suite；按最多 8 路并发调用 defaults delete + rm，保持逐域经 cfprefsd 清理的语义不变。
 matchsticks_ui_test_ledger_delete_all() { # $1=登记簿文件
-    local name
+    local name pids=() count=0
     [ -f "$1" ] && [ ! -L "$1" ] || return 0
     while IFS= read -r name || [ -n "$name" ]; do
-        matchsticks_ui_test_suite_delete "$name"
+        matchsticks_ui_test_suite_name_ok "$name" || continue
+        (
+            defaults delete "$name" >/dev/null 2>&1 || true
+            rm -f "$HOME/Library/Preferences/$name.plist" 2>/dev/null || true
+        ) &
+        pids+=("$!")
+        count=$((count + 1))
+        if [ "$count" -ge 8 ]; then
+            wait "${pids[@]}" 2>/dev/null || true
+            pids=()
+            count=0
+        fi
     done < "$1"
+    if [ "${#pids[@]}" -gt 0 ]; then
+        wait "${pids[@]}" 2>/dev/null || true
+    fi
     return 0
 }
 

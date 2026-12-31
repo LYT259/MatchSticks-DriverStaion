@@ -35,12 +35,26 @@ ADR-0033 与 ADR-0034 落地后，常规三端全量验证仍需 34–46 分钟�
 - `scripts/test-background-performance.sh` 支持 `MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS`（硬下限 ≥ 30s，独立运行默认 180s + 5s 尾段不变）。`validate-all.sh` 在常规 `beta` 全量默认传 `60`（App Nap 通常 10–30s 触发，60s 仍完整执行 50Hz / UI 停顿 / 看门狗 / ≥10 采样资源门禁），在 `--stable` 与 `--fresh` 保持完整 `180` 秒。
 - 缩短验证等待轮询间隔：Actions 状态轮询默认由 30s 调至 10s，dispatch 等待与端口重试由 15s/10s 调至 5s/2s；仍遵守不自动重试失败的 GitHub 纪律。
 
-### 4. 后续演进（同决策分阶段实施）
+### 4. `DSCoreTests` 双车道分片并行与离线验证热点优化（阶段 2）
 
-- 第二阶段：拆分 `DSCoreTests` 的纯内存/临时端口套件（锁外分片并行）与固定端口套件（拿锁串行），并优化离线矩阵/验证器热点与测试编译优化选项。
-- 第三阶段：收敛 Mac 端 `test-ui.sh` / `test-star-link.sh` 重复全量编译、`test-validation-scripts.sh` 夹具并行与纯离线测试脚本轻量分组并发（严格避开后台性能观测窗）。
+- `Tests/DSCoreTests/main.swift` 增加 `--supports-lanes` 能力声明与 `MATCHSTICKS_DRIVER_STAION_TEST_LANE=all|pure|fixed-port`、`MATCHSTICKS_DRIVER_STAION_TEST_SHARD=<i>/<N>`（均 fail-closed，非法值退出 64）：
+  - **默认 fail-closed 归入 `fixed-port`**：任何新增套件未显式包入 `inPureLane { ... }` 时自动按固定端口车道在锁内串行执行。
+  - **纯内存车道（`pure`）**：仅包含零 socket、零固定端口、零 `DSClient`/`CoreBridge`、零 `UserDefaults`/`LanguageManager` 共享状态的纯计算与 `UUID()` 隔离临时目录套件（覆盖 P0/P1/P2/P4 矩阵与离线复核、MatchRoom 内存回环/BLE/多路非 TCP、RoomBenchEvidence、手柄映射、诊断队列等）。重套件按实测耗时做 4 路 LPT 槽位分配，数学上保证各分片互不重叠且并集严格等于全量。
+  - `scripts/test-core.sh` 在全量模式且检测到 `--supports-lanes` 时：先在锁外跑完 3 项毫秒级过滤探针，再在拿固定端口锁之前以 `MATCHSTICKS_DS_CORE_WORKERS`（默认 Mac/Linux/Windows 均不超过 4 路；Mac 上对纯计算分片附加 `nice -n 10`）并行跑完所有 `pure` 分片，逐片核对退出码、结果行、0 失败与至少 1 个 PASS 套件；全部通过后才拿固定端口锁串行跑 `fixed-port` 车道并汇总总 checks / 总 PASS 套件，仍执行 `checks ≥ 10000` 与 `PASS 套件 ≥ 200` 全量下限。固定端口锁持有时间从 14 分钟量级压至约 20–30 秒。
+- 热点纯算法优化（零断言缩减、语义逐字节一致）：
+  - `IndPureSHA1` 消除每 64 字节的堆数组分配，并与 `P1IndSHA` 同进程共享单次源码树身份扫描，消除重复全仓库 SHA-1；
+  - `P1IndCRC` 改用独立 256 项查表实现（同多项式 `0x82F63B78`，仍独立于生产 `DSCore.CRC32C`）；`P1IndHex` / `indBytesToHex` / `indHexToBytes` 改用静态 ASCII UTF-8 查表；
+  - `EvidenceValue` 与 `IndStrict.signedInt64` 直接检查 `NSNumber.objCType` 单字节而非每次构造 `String`；
+  - `IndEventJSONL.parse` / `IndAssertionRecord.parseJSONL` / `P1IndJSON.parseJSONLStrict` 在无空行时使用 `[...]` 单次 `JSONSerialization.jsonObject` 快路径，遇任何异常自动回退逐行解析以保留精确行号与规则码；
+  - `IndTraceRecorder.setField` 改为 O(1) 索引快路径，`IndMatrixRunner.buildBundle` 故障时间线改为 O(N) 索引映射。
+
+### 5. Mac 端 UI / 离线脚本提速与纯离线并发波次（阶段 3）
+
+- `scripts/test-ui.sh` 与 `scripts/test-star-link.sh` 接入 `scripts/build-tuning.sh` 并在 `swiftc` 上启用 `-j <jobs>` + `nice -n 10`。`test-ui.sh` 在 `validate-all.sh` 刚完成 `swift build` 后经 `MATCHSTICKS_DS_SKIP_PREBUILD=1` 跳过重复 `swift build`，并在非 `--fresh` 时按源码内容与工具链版本 SHA-256 缓存 `.build/uitest/libDSCore.dylib` 与 `.build/MatchSticksDriverStaionUIStateTests`（任一源码改动即自动重编）。
+- `TestSettingsSuite.deleteAll()`（`DSCoreTests` 与 `MatchSticksDriverStaionUITests` 两份保持同步）与 `scripts/ui-test-data-isolation.sh` 的登记簿清理改为最多 8 路并发调用 `defaults delete` + 删 plist，保持逐域经 `cfprefsd` 清理与延迟复核语义不变。
+- `scripts/validate-all.sh` 的 Mac 端将白名单内的 21 个纯离线隔离脚本放入受控并发波次（`MATCHSTICKS_DS_MAC_WAVE_JOBS`，默认 3 路，按耗时降序调度），逐脚本保留退出码与 `#386` stderr 吞错检查；固定端口、GUI 与 `test-background-performance.sh` 观测窗（及任何未来新增未入白名单的脚本）严格串行独占运行。
 
 ## 后果
 
 - 所有安全断言、三端同 SHA 核对、静音与内建屏约束、`--fresh` / `--stable` 全冷编与完整 185s 后台性能门禁保持不变。
-- 多会话重复叠跑、Linux 无效 Sparkle 拉取与跨工作树 Rust 冷编大幅减少；本机笔记本编译峰值核数与热量受控。
+- 三平台常规验证由 34–46 分钟（多会话冲突时 60–90+ 分钟）大幅收敛，固定端口锁冲突窗口压缩一个量级，本机笔记本编译与测试峰值核数与热量受控。

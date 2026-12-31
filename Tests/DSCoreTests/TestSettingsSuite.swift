@@ -112,14 +112,61 @@ enum TestSettingsSuite {
     static func deleteAll() -> [String] {
         lock.lock()
         defer { lock.unlock() }
-        var notClean: [String] = []
+        var candidates: [(name: String, deletedBefore: Bool, path: String)] = []
+        candidates.reserveCapacity(registered.count)
         for name in registered {
             let deletedBefore = deleted.contains(name)
             let path = plistURL(for: name).path
             if deletedBefore && !FileManager.default.fileExists(atPath: path) { continue }
-            deleteLocked(name)
-            if !FileManager.default.fileExists(atPath: path) && !deletedBefore { continue }
-            notClean.append(name)   // 删了还在盘上，或者删过之后又出现了
+            candidates.append((name, deletedBefore, path))
+        }
+        #if os(macOS)
+        if candidates.count > 1 {
+            // 先在进程内统一移除持久域并同步，再分批并行（最多 8 路）调 /usr/bin/defaults delete 经 cfprefsd 清理并删空 plist。
+            var validNames: [String] = []
+            validNames.reserveCapacity(candidates.count)
+            for item in candidates {
+                guard let defaults = UserDefaults(suiteName: item.name) else { continue }
+                deleted.insert(item.name)
+                defaults.removePersistentDomain(forName: item.name)
+                CFPreferencesSynchronize(item.name as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+                validNames.append(item.name)
+            }
+            let batchSize = 8
+            var index = 0
+            while index < validNames.count {
+                let end = min(index + batchSize, validNames.count)
+                var processes: [(name: String, process: Process)] = []
+                processes.reserveCapacity(end - index)
+                for i in index..<end {
+                    let name = validNames[i]
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+                    process.arguments = ["delete", name]
+                    process.standardOutput = FileHandle.nullDevice
+                    process.standardError = FileHandle.nullDevice
+                    if (try? process.run()) != nil {
+                        processes.append((name, process))
+                    } else {
+                        try? FileManager.default.removeItem(at: plistURL(for: name))
+                    }
+                }
+                for entry in processes {
+                    entry.process.waitUntilExit()
+                    try? FileManager.default.removeItem(at: plistURL(for: entry.name))
+                }
+                index = end
+            }
+        } else {
+            for item in candidates { deleteLocked(item.name) }
+        }
+        #else
+        for item in candidates { deleteLocked(item.name) }
+        #endif
+        var notClean: [String] = []
+        for item in candidates {
+            if !FileManager.default.fileExists(atPath: item.path) && !item.deletedBefore { continue }
+            notClean.append(item.name)   // 删了还在盘上，或者删过之后又出现了
         }
         #if os(macOS)
         if !ledgerKeptForCaller { removeLedger() }
