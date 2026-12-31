@@ -872,6 +872,7 @@ inPureLane {
     runTest("matchRoomMultilinkBLEWriteState", matchRoomMultilinkBLEWriteStateTests)
     runTest("matchRoomMultilinkBLEHandshakeTimeout", matchRoomMultilinkBLEHandshakeTimeoutTests)
     runTest("matchRoomMultilinkBLEChannelInjection", matchRoomMultilinkBLEChannelInjectionTests)
+    runAllMatchRoomMultilinkBLEBridgeTests()
     // 联机练习房间 5A 联测驱动的证据分析（Tests/DSCoreRoomBenchEvidence）：切点、同步偏差与迟到量都拿已知时间戳核对，不占端口
     runRoomBenchEvidenceTests()
 }

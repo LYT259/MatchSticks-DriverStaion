@@ -656,6 +656,7 @@ private let roomCoreFiles = ["MatchRoomClient.swift", "MatchRoomCode.swift", "Ma
                              "MatchRoomHost.swift", "MatchRoomProtocol.swift", "MatchRoomSupport.swift"]
 /// 传输层与局域网发现（ADR-0020）：只做搬运，裁决仍全在纯核心。
 private let roomTransportFiles = ["MatchRoomDiscovery.swift", "MatchRoomMultilinkAdapter.swift",
+                                  "MatchRoomMultilinkBLEBridge.swift",
                                   "MatchRoomMultilinkBLETransport.swift", "MatchRoomMultilinkTCPTransport.swift",
                                   "MatchRoomMultilinkTransport.swift", "MatchRoomTransport.swift"]
 /// 蓝牙 Stage P0 纯 Swift 协议仿真核心（ADR-0030）：零平台依赖，只允许 import Foundation。

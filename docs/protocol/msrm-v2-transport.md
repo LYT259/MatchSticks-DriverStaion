@@ -112,7 +112,14 @@ connection.start()
 
 `MatchRoomBluetoothMultilinkConnection` 复用 `MatchRoomBluetoothDriver` 和 BT-SAR。原重组器默认仍只接受 v1；v2 必须显式指定 `expectedVersion: 2`。
 
-只有 `gate: .simulationOnly` 才能创建连接。`.productionDisabled` 返回 `MatchRoomMultilinkBluetoothError.productionGateClosed`，没有默认生产启用入口。平台驱动通过 `driverDidConnectLink`、`driverDidReceiveFragment`、`driverDidBecomeReadyToWrite`、`driverDidDisconnectLink`、`driverDidChangeAdapterState` 和 `step` 注入实际事件。
+只有 `gate: .simulationOnly` 或显式 `gate: .experimentalBridgeOptIn` 才能创建连接；默认门控严格保持 `.productionDisabled`，返回 `MatchRoomMultilinkBluetoothError.productionGateClosed`，生产路径不会隐式启用蓝牙。平台驱动通过 `driverDidConnectLink`、`driverDidReceiveFragment`、`driverDidBecomeReadyToWrite`、`driverDidDisconnectLink`、`driverDidChangeAdapterState` 和 `step` 注入实际事件。
+
+实验性桥接层 `MatchRoomMultilinkBLEBridge`（`Sources/DSCore/MatchRoomMultilinkBLEBridge.swift`）只接受显式 `gate: .experimentalBridgeOptIn`，对接 `DSCoreBluetoothProtoFFI`（`mds_ble_proto_ffi.h`）与 `crates/mds-ble` 契约：
+
+- 通过 `MatchRoomMultilinkBLELinkDriver` / `MatchRoomMultilinkBLEFFIVTableDriver` 统一映射适配器状态（`poweredOn` / `poweredOff` / `unauthorized` / `unsupported`）、分片写结果（`accepted` / `backpressured` / `unavailable`）与 `20...512B` MTU 钳制（覆盖 `20B` / `23B` / `185B` 小 MTU）。
+- 每对端独立维护 BT-SAR（强制 MSRM v2）与有界优先级出站队列：急停事件抢占队首并受专用保留字节保护，批量帧在反压下可丢弃，慢对端卡滞超时仅摘除该对端而不阻塞健康对端。
+- 适配器断电、撤权、不支持或对端断链时仅将 BLE 路径标为 `.down` 并清空半帧与队列，绝不伪造急停事件，也不阻塞健康以太网 / Wi-Fi 路径；恢复 `.poweredOn` 后按新代次重新建链。
+- 该桥接层属于软件原型契约，不构成物理 Windows 蓝牙（#552）、实体射频或真机安全已验证的证据。
 
 允许先 `attach` 再 `open()`；连接会暂存一条握手直到 `driverDidConnectLink`，超过 `handshakeTimeout` 会以 `handshakeTimedOut` 完成失败并关闭。底层已建链时可先 `open()` 再 `attach`。`isConnected` 可读取就绪状态。`open()` 由调用方触发，后续建立和超时由调用方或 `bus.stepAll()` / `poll` 驱动。
 

@@ -3,6 +3,17 @@ import Foundation
 public enum MatchRoomMultilinkBluetoothGate: Sendable, Hashable {
     case productionDisabled
     case simulationOnly
+    case experimentalBridgeOptIn
+
+    public static let defaultGate: MatchRoomMultilinkBluetoothGate = .productionDisabled
+
+    public var permitsMultilinkConnection: Bool {
+        self == .simulationOnly || self == .experimentalBridgeOptIn
+    }
+
+    public var permitsExperimentalBridge: Bool {
+        self == .experimentalBridgeOptIn
+    }
 }
 
 public enum MatchRoomMultilinkBluetoothError: Error, Sendable, Hashable {
@@ -159,9 +170,9 @@ public final class MatchRoomBluetoothMultilinkConnection: MatchRoomMultilinkLink
     /// 默认队列与超时沿用 ADR-0030 原型护栏，不是实测核定的生产期限。
     public init(driver: any MatchRoomBluetoothDriver, peer: MatchRoomBluetoothPeerID,
                 limits: MatchRoomBluetoothLimits = MatchRoomBluetoothLimits(),
-                gate: MatchRoomMultilinkBluetoothGate,
+                gate: MatchRoomMultilinkBluetoothGate = .productionDisabled,
                 clock: any MatchRoomClock = MatchRoomSystemClock()) throws {
-        guard gate == .simulationOnly else { throw MatchRoomMultilinkBluetoothError.productionGateClosed }
+        guard gate.permitsMultilinkConnection else { throw MatchRoomMultilinkBluetoothError.productionGateClosed }
         guard driver.adapterState == .poweredOn else { throw MatchRoomMultilinkBluetoothError.adapterUnavailable }
         guard limits.isValid else { throw MatchRoomMultilinkBluetoothError.invalidLimits }
         self.driver = driver
