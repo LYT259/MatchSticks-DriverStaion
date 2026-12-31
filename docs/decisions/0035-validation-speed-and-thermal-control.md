@@ -39,7 +39,7 @@ ADR-0033 与 ADR-0034 落地后，常规三端全量验证仍需 34–46 分钟�
 
 - `Tests/DSCoreTests/main.swift` 增加 `--supports-lanes` 能力声明与 `MATCHSTICKS_DRIVER_STAION_TEST_LANE=all|pure|fixed-port`、`MATCHSTICKS_DRIVER_STAION_TEST_SHARD=<i>/<N>`（均 fail-closed，非法值退出 64）：
   - **默认 fail-closed 归入 `fixed-port`**：任何新增套件未显式包入 `inPureLane { ... }` 时自动按固定端口车道在锁内串行执行。
-  - **纯内存车道（`pure`）**：仅包含零 socket、零固定端口、零 `DSClient`/`CoreBridge`、零 `UserDefaults`/`LanguageManager` 共享状态的纯计算与 `UUID()` 隔离临时目录套件（覆盖 P0/P1/P2/P4 矩阵与离线复核、MatchRoom 内存回环/BLE/多路非 TCP、RoomBenchEvidence、手柄映射、诊断队列等）。重套件按实测耗时做 4 路 LPT 槽位分配，数学上保证各分片互不重叠且并集严格等于全量。
+  - **锁外隔离并行车道（`pure`）**：仅包含零固定端口（`1110/1150/1740/12730–12732`）、零 `DSClient`/`CoreBridge`/`RadioProbe`、零 `UserDefaults`/`LanguageManager` 共享状态的纯计算及 `127.0.0.1:0` 临时端口 / `UUID()` 隔离临时目录与管道套件（覆盖 P0/P1/P2/P4 矩阵与离线复核、NT4 回环、MatchRoom 内存/传输/发现/多路 TCP+BLE、AI Phase 1/2 独立内核/CLI/IPC/无头回归、RoomBenchEvidence、手柄映射、诊断队列等）。重套件按实测耗时分三段（NT4+传输层 / `ind*` 纯计算 / AI+开放问题）做 4 路 LPT 槽位分配，数学上保证各分片互不重叠且并集严格等于全量。
   - `scripts/test-core.sh` 在全量模式且检测到 `--supports-lanes` 时：先在锁外跑完 3 项毫秒级过滤探针，再在拿固定端口锁之前以 `MATCHSTICKS_DS_CORE_WORKERS`（默认 Mac/Linux/Windows 均不超过 4 路；Mac 上对纯计算分片附加 `nice -n 10`）并行跑完所有 `pure` 分片，逐片核对退出码、结果行、0 失败与至少 1 个 PASS 套件；全部通过后才拿固定端口锁串行跑 `fixed-port` 车道并汇总总 checks / 总 PASS 套件，仍执行 `checks ≥ 10000` 与 `PASS 套件 ≥ 200` 全量下限。固定端口锁持有时间从 14 分钟量级压至约 20–30 秒。
 - 热点纯算法优化（零断言缩减、语义逐字节一致）：
   - `IndPureSHA1` 消除每 64 字节的堆数组分配，并与 `P1IndSHA` 同进程共享单次源码树身份扫描，消除重复全仓库 SHA-1；

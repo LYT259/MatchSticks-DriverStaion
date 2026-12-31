@@ -192,24 +192,67 @@ let testTimingEnabled: Bool = {
     ProcessInfo.processInfo.environment["MATCHSTICKS_DRIVER_STAION_TEST_TIMING"] == "1"
 }()
 
-// 按实测耗时做 4 路 LPT 均衡分配（ADR-0035），避免重套件撞在同一分片；
+// 按实测耗时分三段（NT4+传输层 / ind* 纯计算 / AI+开放问题）做 4 路 LPT 均衡分配（ADR-0035），
+// 避免重套件撞在同一分片，且让四路同步穿越 CPU 密集段以降低与网络回环段的相互干扰；
 // 每个套件仍确定性映射到唯一槽位（bucket % total + 1），数学上保证全部分片互不重叠且并集等于全量。
 private let heavyPureSuiteSlots: [String: Int] = [
+    // 段 1（ind* 之前）：NT4 与 MatchRoom 传输层（127.0.0.1:0 临时端口）
+    "nt4StartStopStageStress": 0,                    // ~15.0s
+    "matchRoomTransportStopReportsLingeringThread": 0, // ~5.0s
+    "nt4DescriptorOwnership": 1,                     // ~11.2s
+    "matchRoomTransportEndToEnd": 1,                 // ~7.1s
+    "matchRoomTransportHostileStream": 1,            // ~3s
+    "nt4WriterLeakDetection": 2,                     // ~7.6s
+    "nt4LargeFrameAccepted": 2,                      // ~6.4s
+    "matchRoomTransportHostileHost": 2,              // ~5.4s
+    "nt4WriterStress": 3,                            // ~4s
+    "nt4SlowClientNeverBlocksCaller": 3,             // ~4s
+    "nt4SendTimeoutDrop": 3,                         // ~3s
+    "nt4QueueOverflowDrop": 3,                       // ~3s
+    "matchRoomDiscoveryLoopback": 3,                 // ~2.4s
+    "matchRoomTransportLinkLost": 3,                 // ~3s
+
+    // 段 2：ind* 纯计算离线复核
     "indP4ProdMatrixNegativeControls": 0,            // ~55s
-    "indP0ModelFullMatrixOfflineVerified": 1,        // ~44s
-    "indBehavioralFaultDetection": 2,                // ~29s
-    "indEvidenceVerifierNegativeControls": 3,        // ~24s
+    "indP0ModelFullMatrixOfflineVerified": 1,        // ~40s
+    "indBehavioralFaultDetection": 2,                // ~26s
+    "indEvidenceVerifierNegativeControls": 3,        // ~22s
     "indP4ProdAsyncMatrix": 3,                       // ~21s
-    "indP4ProdSyncMatrix": 2,                        // ~16s
-    "indEvidenceRunIdentitySHA": 1,                  // ~9s
-    "indP2ProdFaultMatrix": 2,                       // ~7s
-    "indP1EvidenceAndOracleNegativeControls": 3,     // ~3.5s
-    "indP2ProdPathDifferential": 3,                  // ~3.1s
-    "indP1CodecDifferentialAndFaultBytes": 2,        // ~3.0s
+    "indP4ProdSyncMatrix": 2,                        // ~14s
+    "indEvidenceRunIdentitySHA": 1,                  // ~7s
+    "indP2ProdFaultMatrix": 2,                       // ~8s
+    "indP1EvidenceAndOracleNegativeControls": 3,     // ~3s
+    "indP2ProdPathDifferential": 3,                  // ~3s
+    "indP1CodecDifferentialAndFaultBytes": 2,        // ~3s
     "indP2ProdHostileAndNegative": 1,                // ~1.6s
-    "indCatalogDeterminismAndClock": 3,              // ~1.1s
-    "indP1HeartbeatFaultAndOfflineReplay": 1,        // ~0.8s
+    "indCatalogDeterminismAndClock": 3,              // ~1s
+    "indP1HeartbeatFaultAndOfflineReplay": 1,        // ~0.4s
     "indP1DiscoveryMetaAndNegotiateDifferential": 3, // ~0.2s
+
+    // 段 3（ind* 之后）：AI Phase 1/2（无 CoreBridge）与开放问题传输层（127.0.0.1:0 + UUID 隔离目录/管道）
+    "aiPhase2HeadlessRunStepPID": 0,                 // ~24s
+    "aiIssue206PracticeSafety": 0,                   // ~7.7s
+    "matchRoomTransportInboundFlood": 0,             // ~4.5s
+    "aiIPCHostPolicyCut": 0,                         // ~2.4s
+    "aiPhase2HeadlessSimulator": 1,                  // ~16.4s
+    "aiPhase2ProcessDaemon": 1,                      // ~8s
+    "aiIssue287RunStepTailStall": 1,                 // ~7.4s
+    "aiCLIWithHost": 1,                              // ~4.9s
+    "matchRoomTransportDrainDeadlineFollowsClock": 1, // ~3.7s
+    "aiIPCHostNT4AndLogs": 1,                        // ~2.1s
+    "aiPhase2HeadlessRunStepVision": 2,              // ~11.5s
+    "aiPhase2HeadlessRunStepLifecycle": 2,           // ~8s
+    "aiCLIDirectNT4": 2,                             // ~7.3s
+    "aiIssue312SimLifecycleStaleThreadsAcrossRestarts": 2, // ~7.2s
+    "aiIPCHostAbuse": 2,                             // ~3.6s
+    "matchRoomMultilinkTCPStopRace": 2,              // ~3.1s
+    "aiPhase2ProcessKill": 3,                        // ~7s
+    "aiPhase2ProcessRunStepSignal": 3,               // ~7s
+    "aiPhase2ProcessTwoSessionStop": 3,              // ~7s
+    "aiPhase2HeadlessDaemon": 3,                     // ~6s
+    "aiPhase2HeadlessCLI": 3,                        // ~6s
+    "aiPhase2HeadlessControl": 3,                    // ~5s
+    "aiPhase2HeadlessAbort": 3,                      // ~5s
 ]
 
 nonisolated(unsafe) var currentTestLane: TestLane = .fixedPort
@@ -553,7 +596,9 @@ runTest("tcpFrameNeverOverflows", tcpFrameNeverOverflowsTests)
 runTest("brokenPipeDoesNotKillProcess", brokenPipeDoesNotKillProcessTests)
 runTest("webuiBoundarySocket", webuiBoundarySocketTests)
 runTest("webuiAdmission", webuiAdmissionTests)
-runTest("nt4LargeFrameAccepted", nt4LargeFrameAcceptedTests)
+inPureLane {
+    runTest("nt4LargeFrameAccepted", nt4LargeFrameAcceptedTests)
+}
 runTest("loopbackIntegration", loopbackIntegrationTest)
 runTest("dateTagLifecycle", dateTagLifecycleTests)
 // #544：UDP 接收路径诊断计数、同端口具体地址占用（macOS 可稳定复现 DS 侧特征）、目标往返切换、对端不应答
@@ -631,24 +676,26 @@ inPureLane {
     runTest("matchRoomLoopbackLinkRestored", matchRoomLoopbackLinkRestoredTests)
     runTest("matchRoomLoopbackRoomLostDeadline", matchRoomLoopbackRoomLostDeadlineTests)
 }
-// 联机练习房间传输层与局域网发现（ADR-0020；真实 socket、真实线程，全部绑 127.0.0.1 + 临时端口 0）
-runTest("matchRoomFrameStream", matchRoomFrameStreamTests)
-runTest("matchRoomTransportBinding", matchRoomTransportBindingTests)
-runTest("matchRoomTransportUnicastIsolation", matchRoomTransportUnicastIsolationTests)
-runTest("matchRoomTransportSourceMapping", matchRoomTransportSourceMappingTests)
-runTest("matchRoomTransportLinkLost", matchRoomTransportLinkLostTests)
-runTest("matchRoomTransportHostileStream", matchRoomTransportHostileStreamTests)
-runTest("matchRoomTransportHostileHost", matchRoomTransportHostileHostTests)
-runTest("matchRoomTransportStartStop", matchRoomTransportStartStopTests)
-runTest("matchRoomTransportEndToEnd", matchRoomTransportEndToEndTests)
-// 局域网发现：报文与网卡筛选是纯函数，应答端与查询端在 127.0.0.1 的临时端口上经真实 UDP 往返
-runTest("matchRoomDiscoveryPacket", matchRoomDiscoveryPacketTests)
-runTest("matchRoomDiscoveryEncodingSafety", matchRoomDiscoveryEncodingSafetyTests)
-runTest("matchRoomDiscoveryUnencodableRoom", matchRoomDiscoveryUnencodableRoomTests)
-runTest("matchRoomDiscoveryOversizedName", matchRoomDiscoveryOversizedNameTests)
-runTest("matchRoomDiscoveryBroadcastPin", matchRoomDiscoveryBroadcastPinTests)
-runTest("matchRoomDiscoveryInterfaces", matchRoomDiscoveryInterfacesTests)
-runTest("matchRoomDiscoveryLoopback", matchRoomDiscoveryLoopbackTests)
+// 联机练习房间传输层与局域网发现（ADR-0020；真实 socket、真实线程，全部绑 127.0.0.1 + 临时端口 0，零固定端口与全局状态）
+inPureLane {
+    runTest("matchRoomFrameStream", matchRoomFrameStreamTests)
+    runTest("matchRoomTransportBinding", matchRoomTransportBindingTests)
+    runTest("matchRoomTransportUnicastIsolation", matchRoomTransportUnicastIsolationTests)
+    runTest("matchRoomTransportSourceMapping", matchRoomTransportSourceMappingTests)
+    runTest("matchRoomTransportLinkLost", matchRoomTransportLinkLostTests)
+    runTest("matchRoomTransportHostileStream", matchRoomTransportHostileStreamTests)
+    runTest("matchRoomTransportHostileHost", matchRoomTransportHostileHostTests)
+    runTest("matchRoomTransportStartStop", matchRoomTransportStartStopTests)
+    runTest("matchRoomTransportEndToEnd", matchRoomTransportEndToEndTests)
+    // 局域网发现：报文与网卡筛选是纯函数，应答端与查询端在 127.0.0.1 的临时端口上经真实 UDP 往返
+    runTest("matchRoomDiscoveryPacket", matchRoomDiscoveryPacketTests)
+    runTest("matchRoomDiscoveryEncodingSafety", matchRoomDiscoveryEncodingSafetyTests)
+    runTest("matchRoomDiscoveryUnencodableRoom", matchRoomDiscoveryUnencodableRoomTests)
+    runTest("matchRoomDiscoveryOversizedName", matchRoomDiscoveryOversizedNameTests)
+    runTest("matchRoomDiscoveryBroadcastPin", matchRoomDiscoveryBroadcastPinTests)
+    runTest("matchRoomDiscoveryInterfaces", matchRoomDiscoveryInterfacesTests)
+    runTest("matchRoomDiscoveryLoopback", matchRoomDiscoveryLoopbackTests)
+}
 // 联机练习房间蓝牙 Stage P0 内存协议仿真（ADR-0030；纯软件可控时钟，零平台依赖、不占端口）
 inPureLane {
     runTest("matchRoomBluetoothSARRoundTrip", matchRoomBluetoothSARRoundTripTests)
@@ -777,18 +824,18 @@ inPureLane {
     runTest("matchRoomMultilinkReviewStop", matchRoomMultilinkReviewStopTests)
     runTest("matchRoomMultilinkAdapterRevisionLimit", matchRoomMultilinkAdapterRevisionLimitTests)
 }
-runTest("matchRoomMultilinkTCPVersionIsolation", matchRoomMultilinkTCPVersionIsolationTests)
-runTest("matchRoomMultilinkTCPLinkLossRejoin", matchRoomMultilinkTCPLinkLossRejoinTests)
-runTest("matchRoomMultilinkTCPFailedStartReleasesListener", matchRoomMultilinkTCPFailedStartReleasesListenerTests)
-runTest("matchRoomMultilinkTCPConnectionTable", matchRoomMultilinkTCPConnectionTableTests)
-runTest("matchRoomMultilinkTCPSharedLegacyStop", matchRoomMultilinkTCPSharedLegacyStopTests)
-runTest("matchRoomMultilinkTCPStopRace", matchRoomMultilinkTCPStopRaceTests)
-runTest("matchRoomMultilinkTCPLegacyAlreadyRunning", matchRoomMultilinkTCPLegacyAlreadyRunningTests)
-runTest("matchRoomMultilinkTCPResourceAccounting", matchRoomMultilinkTCPResourceAccountingTests)
-runTest("matchRoomMultilinkTCPRetiredConnectionRelease", matchRoomMultilinkTCPRetiredConnectionReleaseTests)
-runTest("matchRoomMultilinkTCPStartStopSerialization", matchRoomMultilinkTCPStartStopSerializationTests)
-runTest("matchRoomMultilinkTCPClassifierValidation", matchRoomMultilinkTCPClassifierValidationTests)
 inPureLane {
+    runTest("matchRoomMultilinkTCPVersionIsolation", matchRoomMultilinkTCPVersionIsolationTests)
+    runTest("matchRoomMultilinkTCPLinkLossRejoin", matchRoomMultilinkTCPLinkLossRejoinTests)
+    runTest("matchRoomMultilinkTCPFailedStartReleasesListener", matchRoomMultilinkTCPFailedStartReleasesListenerTests)
+    runTest("matchRoomMultilinkTCPConnectionTable", matchRoomMultilinkTCPConnectionTableTests)
+    runTest("matchRoomMultilinkTCPSharedLegacyStop", matchRoomMultilinkTCPSharedLegacyStopTests)
+    runTest("matchRoomMultilinkTCPStopRace", matchRoomMultilinkTCPStopRaceTests)
+    runTest("matchRoomMultilinkTCPLegacyAlreadyRunning", matchRoomMultilinkTCPLegacyAlreadyRunningTests)
+    runTest("matchRoomMultilinkTCPResourceAccounting", matchRoomMultilinkTCPResourceAccountingTests)
+    runTest("matchRoomMultilinkTCPRetiredConnectionRelease", matchRoomMultilinkTCPRetiredConnectionReleaseTests)
+    runTest("matchRoomMultilinkTCPStartStopSerialization", matchRoomMultilinkTCPStartStopSerializationTests)
+    runTest("matchRoomMultilinkTCPClassifierValidation", matchRoomMultilinkTCPClassifierValidationTests)
     runTest("matchRoomMultilinkBLEGateAndVersion", matchRoomMultilinkBLEGateAndVersionTests)
     runTest("matchRoomMultilinkBLEWithTCPLifecycle", matchRoomMultilinkBLEWithTCPLifecycleTests)
     runTest("matchRoomMultilinkBLEAttachBeforeOpen", matchRoomMultilinkBLEAttachBeforeOpenTests)
@@ -801,72 +848,75 @@ inPureLane {
     runTest("matchRoomMultilinkBLEChannelInjection", matchRoomMultilinkBLEChannelInjectionTests)
     // 联机练习房间 5A 联测驱动的证据分析（Tests/DSCoreRoomBenchEvidence）：切点、同步偏差与迟到量都拿已知时间戳核对，不占端口
     runRoomBenchEvidenceTests()
+    // AI 专用 CLI Phase 1 & Phase 2（ADR-0022 / ADR-0023）：全部使用 127.0.0.1:0 临时端口与 UUID 隔离目录/管道，
+    // 不触碰固定端口 1110/1150/1740 或 DSClient/CoreBridge（Phase 3 宿主桥接仍留在下方 fixed-port 车道）。
+    runAllAICoreTests()
+    runAllNT4ClientTests()
+    aiRunLocalTransportTests()
+    aiRunIPCHostTests()
+    runAILogExportTests()
+    runAICLITests()
+    // AI 专用 CLI Phase 2（ADR-0023）：只用 Phase 1 公开接口的协议契约（方法表 / 命令行语法 / schema 文字），先红后绿
+    runAIPhase2ContractTests()
+    // Phase 2 的内核（ADR-0023）：无头天花板与策略文件、两个被控对象、run-step 的指标与请求校验、回环硬锁的判定
+    runAIPhase2KernelTests()
+    runAIPhase2HeadlessTests()
+    // #402：停机请求按归属分别记账——租约持有者主动收尾时，另一会话准备中的试验是被停机请求中止的
+    runAIIssue402Tests()
+    // #427：run.step 已使能且租约是它自己的，持有者不带原因自停无错误码；准备期取消与跨会话归因不退
+    runAIIssue427Tests()
+    runAllAIAdversarialSecurityTests()
 }
-// AI 专用 CLI Phase 1（ADR-0022）：纯内核安全引擎、机器人侧 NT4 客户端、受保护本机 IPC、只读 CLI 底座。
-// 租约与仲裁用注入的时钟；NT4 与 IPC 都走真实本机回环（隔离端口 / 隔离目录），不碰固定端口。
-runAllAICoreTests()
-runAllNT4ClientTests()
-aiRunLocalTransportTests()
-aiRunIPCHostTests()
-runAILogExportTests()
-runAICLITests()
-// AI 专用 CLI Phase 2（ADR-0023）：只用 Phase 1 公开接口的协议契约（方法表 / 命令行语法 / schema 文字），先红后绿
-runAIPhase2ContractTests()
-// Phase 2 的内核（ADR-0023）：无头天花板与策略文件、两个被控对象、run-step 的指标与请求校验、回环硬锁的判定
-runAIPhase2KernelTests()
-runAIPhase2HeadlessTests()
-// #402：停机请求按归属分别记账——租约持有者主动收尾时，另一会话准备中的试验是被停机请求中止的
-runAIIssue402Tests()
-// #427：run.step 已使能且租约是它自己的，持有者不带原因自停无错误码；准备期取消与跨会话归因不退
-runAIIssue427Tests()
-runAllAIAdversarialSecurityTests()
+// Phase 3 宿主桥接使用真实 DSClient + CoreBridge，保留在 fixed-port 车道串行持锁运行。
 runAIPhase3HostBridgeTests()
-#if DEBUG
-runAIIssue208Tests()
-runAIIssue209Tests()
-runAIIssue271Tests()
-// #282：上一轮控制环的迟到事件不改写停止之后或新一轮的状态（冒充回调，只有调试构建里有这道测试缝）
-runAIIssue282Tests()
-// #287：run-step 收尾前被抢占的拍要补做（注入时钟，只在调试构建里能注入）
-runAIIssue287Tests()
-#endif
-// #268：仿真机器人起停的生命周期（顺序、并发、停在启动途中）
-runAIIssue268Tests()
-// #279：按行分帧只找没找过的字节（扫描量、慢机器下的短超时、分段 / 多行 / 超限 / 关闭的边界）
-runAIIssue279Tests()
-// #397：空闲撤权倒计时只在计时器真的在走时下发（守卫状态矩阵、撤权落点、租约与保护不变、桌面快照形态；只用公开接口）
-runAIIssue397Tests()
-// PR #141 评审修复：入站流饿不死成员端的周期推进、发现套接字的网卡绑定、描述符归属、房主写路径、边界
-runTest("matchRoomTransportInboundFlood", matchRoomTransportInboundFloodTests)
-runTest("matchRoomSocketOwnerRetire", matchRoomSocketOwnerRetireTests)
-#if DEBUG
-runTest("matchRoomSocketOwnerRelease", matchRoomSocketOwnerReleaseTests)
-runTest("aiCloseOnceRelease", aiCloseOnceReleaseTests)
-#endif
-runTest("closeResourceImmediateRebind", closeResourceImmediateRebindTests)
-runTest("matchRoomTransportStopReleasesLateLink", matchRoomTransportStopReleasesLateLinkTests)
-runTest("matchRoomTransportHandshakingLimitAtAdmission", matchRoomTransportHandshakingLimitAtAdmissionTests)
-runTest("matchRoomTransportSlowPeerIsolation", matchRoomTransportSlowPeerIsolationTests)
-runTest("matchRoomTransportStalledQueueTimesOut", matchRoomTransportStalledQueueTimesOutTests)
-runTest("matchRoomTransportCloseRoomBoundedDrain", matchRoomTransportCloseRoomBoundedDrainTests)
-runTest("matchRoomTransportSendTimeoutCarries", matchRoomTransportSendTimeoutCarriesTests)
-runTest("matchRoomTransportRoomLostDeadline", matchRoomTransportRoomLostDeadlineTests)
-// 联机练习房间传输层：四个公开 Issue 的回归（#153 / #155 / #156 / #151）
-runTest("matchRoomTransportSafetyBeforeSendLeave", matchRoomTransportSafetyBeforeSendLeaveTests)
-runTest("matchRoomTransportSafetyBeforeSendRoomClosed", matchRoomTransportSafetyBeforeSendRoomClosedTests)
-runTest("matchRoomTransportSafetyBeforeSendLinkLost", matchRoomTransportSafetyBeforeSendLinkLostTests)
-runTest("matchRoomTransportStopCutsStuckWriter", matchRoomTransportStopCutsStuckWriterTests)
-runTest("matchRoomTransportStopReportsLingeringThread", matchRoomTransportStopReportsLingeringThreadTests)
-runTest("matchRoomTransportDrainBoundWithEmptyQueue", matchRoomTransportDrainBoundWithEmptyQueueTests)
-runTest("matchRoomTransportStallTimeoutFollowsClock", matchRoomTransportStallTimeoutFollowsClockTests)
-runTest("matchRoomTransportDrainDeadlineFollowsClock", matchRoomTransportDrainDeadlineFollowsClockTests)
-runTest("matchRoomTransportReadBudgetFollowsClock", matchRoomTransportReadBudgetFollowsClockTests)
-runTest("matchRoomClientClockWindowMatchesReference", matchRoomClientClockWindowMatchesReferenceTests)
-runTest("matchRoomClientClockWindowHighRate", matchRoomClientClockWindowHighRateTests)
-runTest("matchRoomClientRejoinPendingAtRoomLost", matchRoomClientRejoinPendingAtRoomLostTests)
-// #455：重连请求挂着的时候房主关房，成员收到本房间的关房帧就按关房结束
-runTest("matchRoomClientRejoinHearsRoomClosed", matchRoomClientRejoinHearsRoomClosedTests)
-runTest("matchRoomClientRoomLostDeadline", matchRoomClientRoomLostDeadlineTests)
+inPureLane {
+    #if DEBUG
+    runAIIssue208Tests()
+    runAIIssue209Tests()
+    runAIIssue271Tests()
+    // #282：上一轮控制环的迟到事件不改写停止之后或新一轮的状态（冒充回调，只有调试构建里有这道测试缝）
+    runAIIssue282Tests()
+    // #287：run-step 收尾前被抢占的拍要补做（注入时钟，只在调试构建里能注入）
+    runAIIssue287Tests()
+    #endif
+    // #268：仿真机器人起停的生命周期（顺序、并发、停在启动途中）
+    runAIIssue268Tests()
+    // #279：按行分帧只找没找过的字节（扫描量、慢机器下的短超时、分段 / 多行 / 超限 / 关闭的边界）
+    runAIIssue279Tests()
+    // #397：空闲撤权倒计时只在计时器真的在走时下发（守卫状态矩阵、撤权落点、租约与保护不变、桌面快照形态；只用公开接口）
+    runAIIssue397Tests()
+    // PR #141 评审修复：入站流饿不死成员端的周期推进、发现套接字的网卡绑定、描述符归属、房主写路径、边界
+    runTest("matchRoomTransportInboundFlood", matchRoomTransportInboundFloodTests)
+    runTest("matchRoomSocketOwnerRetire", matchRoomSocketOwnerRetireTests)
+    #if DEBUG
+    runTest("matchRoomSocketOwnerRelease", matchRoomSocketOwnerReleaseTests)
+    runTest("aiCloseOnceRelease", aiCloseOnceReleaseTests)
+    #endif
+    runTest("closeResourceImmediateRebind", closeResourceImmediateRebindTests)
+    runTest("matchRoomTransportStopReleasesLateLink", matchRoomTransportStopReleasesLateLinkTests)
+    runTest("matchRoomTransportHandshakingLimitAtAdmission", matchRoomTransportHandshakingLimitAtAdmissionTests)
+    runTest("matchRoomTransportSlowPeerIsolation", matchRoomTransportSlowPeerIsolationTests)
+    runTest("matchRoomTransportStalledQueueTimesOut", matchRoomTransportStalledQueueTimesOutTests)
+    runTest("matchRoomTransportCloseRoomBoundedDrain", matchRoomTransportCloseRoomBoundedDrainTests)
+    runTest("matchRoomTransportSendTimeoutCarries", matchRoomTransportSendTimeoutCarriesTests)
+    runTest("matchRoomTransportRoomLostDeadline", matchRoomTransportRoomLostDeadlineTests)
+    // 联机练习房间传输层：四个公开 Issue 的回归（#153 / #155 / #156 / #151）
+    runTest("matchRoomTransportSafetyBeforeSendLeave", matchRoomTransportSafetyBeforeSendLeaveTests)
+    runTest("matchRoomTransportSafetyBeforeSendRoomClosed", matchRoomTransportSafetyBeforeSendRoomClosedTests)
+    runTest("matchRoomTransportSafetyBeforeSendLinkLost", matchRoomTransportSafetyBeforeSendLinkLostTests)
+    runTest("matchRoomTransportStopCutsStuckWriter", matchRoomTransportStopCutsStuckWriterTests)
+    runTest("matchRoomTransportStopReportsLingeringThread", matchRoomTransportStopReportsLingeringThreadTests)
+    runTest("matchRoomTransportDrainBoundWithEmptyQueue", matchRoomTransportDrainBoundWithEmptyQueueTests)
+    runTest("matchRoomTransportStallTimeoutFollowsClock", matchRoomTransportStallTimeoutFollowsClockTests)
+    runTest("matchRoomTransportDrainDeadlineFollowsClock", matchRoomTransportDrainDeadlineFollowsClockTests)
+    runTest("matchRoomTransportReadBudgetFollowsClock", matchRoomTransportReadBudgetFollowsClockTests)
+    runTest("matchRoomClientClockWindowMatchesReference", matchRoomClientClockWindowMatchesReferenceTests)
+    runTest("matchRoomClientClockWindowHighRate", matchRoomClientClockWindowHighRateTests)
+    runTest("matchRoomClientRejoinPendingAtRoomLost", matchRoomClientRejoinPendingAtRoomLostTests)
+    // #455：重连请求挂着的时候房主关房，成员收到本房间的关房帧就按关房结束
+    runTest("matchRoomClientRejoinHearsRoomClosed", matchRoomClientRejoinHearsRoomClosedTests)
+    runTest("matchRoomClientRoomLostDeadline", matchRoomClientRoomLostDeadlineTests)
+}
 // 手柄造型（GamepadProfile：识别/映射/容错；轴序样本锚定 2026-11-18 真机实测）
 inPureLane {
     runTest("gamepadProfileDetection", gamepadProfileDetectionTests)
