@@ -171,29 +171,95 @@ private final class RuntimeTraceRecorder: @unchecked Sendable {
 }
 
 private final class RuntimeMemoryLinkConnection: MatchRoomMultilinkLinkConnection, @unchecked Sendable {
+    private let lock = NSLock()
     weak var peer: RuntimeMemoryLinkConnection?
     var onFrame: ((Data) -> Void)?
     var onClose: ((String) -> Void)?
     private var closed = false
+    /// 可选过滤回调：返回 `false` 时扣留该帧（模拟在途网络延迟而不关闭连接），返回 `true` 时立即投递对端。
+    var shouldDeliverFrame: (@Sendable (Data) -> Bool)?
+    private var heldFrames: [Data] = []
+
+    var isClosed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed
+    }
+
+    var heldFrameCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return heldFrames.count
+    }
 
     func write(_ data: Data, completion: @escaping (MatchRoomMultilinkWriteOutcome) -> Void) {
-        guard !closed, let peer, !peer.closed else {
+        let target: RuntimeMemoryLinkConnection?
+        let deliverNow: Bool
+        lock.lock()
+        if closed {
+            lock.unlock()
             completion(.failed("closed"))
             return
         }
-        peer.onFrame?(data)
+        target = peer
+        let filter = shouldDeliverFrame
+        deliverNow = filter?(data) ?? true
+        if !deliverNow {
+            heldFrames.append(data)
+        }
+        lock.unlock()
+
+        guard let target, !target.isClosed else {
+            completion(.failed("closed"))
+            return
+        }
+        if deliverNow {
+            target.deliver(data)
+        }
         completion(.completed)
     }
 
+    func flushHeldFrames() {
+        let frames: [Data]
+        let target: RuntimeMemoryLinkConnection?
+        lock.lock()
+        frames = heldFrames
+        heldFrames.removeAll()
+        target = closed ? nil : peer
+        lock.unlock()
+        guard let target, !target.isClosed else { return }
+        for frame in frames {
+            target.deliver(frame)
+        }
+    }
+
+    private func deliver(_ data: Data) {
+        let handler: ((Data) -> Void)?
+        lock.lock()
+        handler = closed ? nil : onFrame
+        lock.unlock()
+        handler?(data)
+    }
+
     func close() {
-        guard !closed else { return }
+        let cb: ((String) -> Void)?
+        let peerToClose: RuntimeMemoryLinkConnection?
+        lock.lock()
+        guard !closed else {
+            lock.unlock()
+            return
+        }
         closed = true
-        let cb = onClose
+        cb = onClose
         onClose = nil
         onFrame = nil
+        heldFrames.removeAll()
+        peerToClose = peer
+        lock.unlock()
+
         cb?("closed")
-        if let peer, !peer.closed {
-            peer.close()
+        if let peerToClose, !peerToClose.isClosed {
+            peerToClose.close()
         }
     }
 }
@@ -770,6 +836,319 @@ func roomV2RuntimeSessionSpaceEstopLocalFirstAndNoRemoteResetTests() {
     host.stop()
     check(runtimeWait(4) { host.transportResourcesIdle && memberA.transportResourcesIdle && memberB.transportResourcesIdle },
           "Space E-stop test releases all sockets and threads")
+
+    // Issue #688 确定性回归：连通成员处于 .unknown presence 时房主 Space 急停仍必须扇出 + 离线/移除负向守卫
+    roomV2RuntimeSessionUnknownPresenceEstopRelayAndOfflineNegativeTests()
+}
+
+private func roomV2RuntimeSessionUnknownPresenceEstopRelayAndOfflineNegativeTests() {
+    let monoClock = RuntimeTestClock(start: 200.0)
+    let wallClock = RuntimeTestWallClock(start: 1_767_230_000.0)
+    let hostSink = RuntimeTestSafetySink()
+    let memberASink = RuntimeTestSafetySink()
+    let memberBSink = RuntimeTestSafetySink()
+
+    let host = RoomV2RuntimeSession(
+        configuration: runtimeLoopbackConfig(
+            seed: 351,
+            clock: monoClock,
+            wallClockNow: { wallClock.now() },
+            dispatchMode: .asyncBackground,
+            synchronousTrace: true
+        ),
+        safetySink: hostSink
+    )
+    let memberA = RoomV2RuntimeSession(
+        configuration: runtimeLoopbackConfig(
+            seed: 352,
+            clock: monoClock,
+            wallClockNow: { wallClock.now() },
+            dispatchMode: .asyncBackground,
+            synchronousTrace: true
+        ),
+        safetySink: memberASink
+    )
+    let memberB = RoomV2RuntimeSession(
+        configuration: runtimeLoopbackConfig(
+            seed: 353,
+            clock: monoClock,
+            wallClockNow: { wallClock.now() },
+            dispatchMode: .asyncBackground,
+            synchronousTrace: true
+        ),
+        safetySink: memberBSink
+    )
+    defer {
+        memberB.stop()
+        memberA.stop()
+        host.stop()
+    }
+
+    let hostTrace = RuntimeTraceRecorder()
+    host.onSafetyTrace = { hostTrace.append($0) }
+
+    guard let hostInfo = try? host.createHost(displayName: "Det Host", startTransport: false) else {
+        check(false, "deterministic unknown-presence host created")
+        return
+    }
+    check((try? memberA.joinMember(roomCode: hostInfo.roomCode, displayName: "Det Member A", endpoint: nil)) != nil,
+          "deterministic member A created")
+    check((try? memberB.joinMember(roomCode: hostInfo.roomCode, displayName: "Det Member B", endpoint: nil)) != nil,
+          "deterministic member B created")
+
+    let hostConnA = RuntimeMemoryLinkConnection()
+    let memberConnA = RuntimeMemoryLinkConnection()
+    hostConnA.peer = memberConnA
+    memberConnA.peer = hostConnA
+
+    let hostConnB = RuntimeMemoryLinkConnection()
+    let memberConnB = RuntimeMemoryLinkConnection()
+    hostConnB.peer = memberConnB
+    memberConnB.peer = hostConnB
+
+    check((try? host.attachHostLink(hostConnA, kind: .ethernet, instanceID: 1, at: monoClock.now())) != nil
+          && (try? memberA.attachMemberLink(memberConnA, kind: .ethernet, instanceID: 1, at: monoClock.now())) != nil,
+          "deterministic member A attached")
+    check((try? host.attachHostLink(hostConnB, kind: .ethernet, instanceID: 2, at: monoClock.now())) != nil
+          && (try? memberB.attachMemberLink(memberConnB, kind: .ethernet, instanceID: 1, at: monoClock.now())) != nil,
+          "deterministic member B attached")
+
+    guard let idA = memberA.localMemberID, let idB = memberB.localMemberID else {
+        check(false, "deterministic members obtained IDs")
+        return
+    }
+
+    // 1) 建立稳定 .online 基线：分配站位、全员 Ready、上报安全报告、推进两轮心跳确认修订号一致
+    check(host.assignStation(.red1, for: .host)
+          && host.assignStation(.red2, for: idA)
+          && host.assignStation(.blue1, for: idB),
+          "deterministic stations assigned")
+    check(host.setReady(true) && memberA.setReady(true) && memberB.setReady(true),
+          "deterministic all 3 Ready")
+    check(memberA.publishLocalSafetyReport(robotConnection: .connected, robotLinkKind: .ethernet)
+          && memberB.publishLocalSafetyReport(robotConnection: .connected, robotLinkKind: .ethernet),
+          "deterministic members publish safety reports")
+    for _ in 0..<2 {
+        monoClock.advance(by: 0.15)
+        host.poll()
+        memberA.poll()
+        memberB.poll()
+    }
+    let baselineProj = host.snapshotProjection()
+    check(baselineProj.hostFresh && !baselineProj.view.stale
+          && baselineProj.view.members.allSatisfy { $0.presence.state == "online" && $0.ready },
+          "deterministic baseline has all 3 nodes .online and Ready")
+
+    // 2) 确定性复现 Issue #688：
+    //    扣留房主下发的 station 更新帧（保持 TCP 链路完全存活且不关闭），
+    //    随后让成员 A 与成员 B 发送携带旧修订号的新鲜心跳，使房主将两者 presence 精确置为 .unknown。
+    hostConnA.shouldDeliverFrame = { _ in false }
+    hostConnB.shouldDeliverFrame = { _ in false }
+    check(host.assignStation(.red3, for: idA), "host bumps revision via station reassignment while updates are in flight")
+    check(hostConnA.heldFrameCount >= 1 && hostConnB.heldFrameCount >= 1,
+          "station update frames deterministically held in flight (a=\(hostConnA.heldFrameCount), b=\(hostConnB.heldFrameCount))")
+
+    // 放开后续帧投递（暂不冲刷旧 station 帧，确保急停帧走真实存活链路，同时成员仍未确认新修订号）
+    hostConnA.shouldDeliverFrame = nil
+    hostConnB.shouldDeliverFrame = nil
+
+    monoClock.advance(by: 0.15)
+    memberA.poll()
+    memberB.poll()
+
+    // 3) 断言 .unknown 前置态与 P5 诚实降级不变量（#611 / #583）：
+    //    - 两个成员在房主侧均为 .unknown，且底层 .ethernet 路径仍为 .available；
+    //    - P5 投影绝不把 .unknown 成员伪报为 online/fresh/ready，并如实将旧安全报告标记为 stale；
+    //    - updatedAtMs 仍严格取自墙钟而非单调时钟。
+    let unknownProj = host.snapshotProjection()
+    let unknownA = unknownProj.view.members.first(where: { $0.memberID == idA.rawValue })
+    let unknownB = unknownProj.view.members.first(where: { $0.memberID == idB.rawValue })
+    check(unknownA?.presence.state == "unknown" && unknownB?.presence.state == "unknown"
+          && unknownProj.diagnostics.contains(.presenceUnconfirmed(idA))
+          && unknownProj.diagnostics.contains(.presenceUnconfirmed(idB)),
+          "host deterministically observes BOTH connected peers in .unknown presence (a=\(unknownA?.presence.state ?? "nil"), b=\(unknownB?.presence.state ?? "nil"))")
+    check(unknownA?.ready == false && unknownB?.ready == false,
+          "P5 projection clears displayed Ready for .unknown-presence peers (#611)")
+    check(unknownA?.robot.stale == true && unknownA?.emergency.stale == true
+          && unknownProj.diagnostics.contains(.peerReportExpired(idA))
+          && unknownProj.diagnostics.contains(.peerReportExpired(idB)),
+          "P5 projection marks peer safety reports stale while presence is .unknown")
+    check(unknownProj.view.updatedAtMs == "1767230000000",
+          "P5 updatedAtMs remains strictly bound to wall clock (#583)")
+    check(host.pathSnapshots(for: idA).contains(where: { $0.state == .available })
+          && host.pathSnapshots(for: idB).contains(where: { $0.state == .available }),
+          "both .unknown peers still hold live .available transport paths")
+
+    // 4) 核心安全回归断言：在全部连通成员都处于 .unknown presence 的瞬间，房主按下 Space 全场急停！
+    //    必须先本机锁存，再向 [idA, idB] 扇出 .relayToMembers，令所有连通成员立刻锁存，且无远程复位。
+    let hostEstopRes = host.triggerLocalSpaceEstop(scope: .global)
+    host.flushSafetyQueuesForTest()
+    if case .relayToMembers(let incident, let targets) = hostEstopRes.outbound {
+        check(incident.originMemberID == .host && targets == [idA, idB],
+              "host Space E-stop emits .relayToMembers for ALL live .unknown-presence peers (targets=\(targets.map(\.rawValue)))")
+    } else {
+        check(false,
+              "host Space E-stop MUST NOT skip .relayToMembers when connected peers are in .unknown presence (outbound=\(String(describing: hostEstopRes.outbound)))")
+    }
+    check(hostSink.estopLatched && memberASink.estopLatched && memberBSink.estopLatched
+          && memberA.readOnlySafetySnapshot().localEmergencyState == "latched"
+          && memberB.readOnlySafetySnapshot().localEmergencyState == "latched"
+          && memberA.readOnlySafetySnapshot().activeLatchOriginMemberID == MatchRoomMemberID.host.rawValue
+          && memberB.readOnlySafetySnapshot().activeLatchOriginMemberID == MatchRoomMemberID.host.rawValue,
+          "ALL connected .unknown-presence members receive Space E-stop and latch locally (h=\(hostSink.estopLatched), a=\(memberASink.estopLatched), b=\(memberBSink.estopLatched))")
+
+    let trace = hostTrace.snapshot
+    let idxLatch = trace.firstIndex { if case .localLatchRecorded = $0 { return true }; return false }
+    let idxSinkStart = trace.firstIndex { if case .localSafetySinkStarted(.roomGlobalEmergency, _) = $0 { return true }; return false }
+    let idxSinkDone = trace.firstIndex { if case .localSafetySinkCompleted(.roomGlobalEmergency, _) = $0 { return true }; return false }
+    let idxTxStart = trace.firstIndex { if case .transportEnqueueStarted = $0 { return true }; return false }
+    check(idxLatch != nil && idxSinkStart != nil && idxSinkDone != nil && idxTxStart != nil
+          && idxLatch! < idxSinkStart! && idxSinkStart! < idxSinkDone! && idxSinkDone! < idxTxStart!,
+          "host Space E-stop preserves strict local-first ordering before relay fan-out")
+
+    // 房主本机复位绝不能解锁成员 A/B
+    check(host.resetLocalEstop(), "host manually resets local E-stop")
+    check(!hostSink.estopLatched && memberASink.estopLatched && memberBSink.estopLatched,
+          "host local reset NEVER unlocks members latched during .unknown presence")
+
+    // 5) 成员侧房主 presence == .unknown（#611 展示清 Ready + 仍能接收房主 Space 急停）
+    hostConnA.flushHeldFrames()
+    hostConnB.flushHeldFrames()
+    check(memberA.resetLocalEstop() && memberB.resetLocalEstop(), "members manually reset local E-stop")
+    check(host.setReady(true) && memberA.setReady(true) && memberB.setReady(true), "all 3 Ready again after reset")
+    for _ in 0..<2 {
+        monoClock.advance(by: 0.15)
+        host.poll()
+        memberA.poll()
+        memberB.poll()
+    }
+    check(memberA.snapshotProjection().hostFresh && memberA.snapshotView().members.allSatisfy(\.ready),
+          "member A sees fresh host and all Ready before member-side .unknown check")
+
+    // 仅扣留发给成员 A 的 .station 帧，放行后续房主新修订号心跳，使成员 A 将房主标记为 .unknown
+    hostConnA.shouldDeliverFrame = { data in
+        if case .success(.ordinary(let msg)) = MatchRoomMultilinkCodec.decode(data), msg.kind == .station {
+            return false
+        }
+        return true
+    }
+    check(host.assignStation(.blue2, for: idB), "host bumps revision for member B while member A .station frame is held")
+    monoClock.advance(by: 0.15)
+    host.poll()
+
+    let memberAUnknownProj = memberA.snapshotProjection()
+    check(!memberAUnknownProj.hostFresh && memberAUnknownProj.view.stale
+          && memberAUnknownProj.diagnostics.contains(.hostPresenceUnconfirmed)
+          && memberAUnknownProj.view.members.allSatisfy { !$0.ready },
+          "member-side .unknown host marks P5 stale and clears displayed Ready for ALL members (#611)")
+
+    hostConnA.shouldDeliverFrame = nil
+    _ = host.triggerLocalSpaceEstop(scope: .global)
+    host.flushSafetyQueuesForTest()
+    check(hostSink.estopLatched && memberASink.estopLatched && memberBSink.estopLatched,
+          "member A still latches Host Space E-stop while viewing host presence as .unknown")
+
+    // 6) 负向回归：真正 .offline 的成员与被移除的成员绝不能被伪装在线，也不应进入急停转发目标或被误报为 fresh
+    hostConnA.flushHeldFrames()
+    check(host.resetLocalEstop() && memberA.resetLocalEstop() && memberB.resetLocalEstop(),
+          "all 3 reset before offline/removed negative checks")
+    for _ in 0..<2 {
+        monoClock.advance(by: 0.15)
+        host.poll()
+        memberA.poll()
+        memberB.poll()
+    }
+    check(memberB.publishLocalSafetyReport(robotConnection: .connected, robotLinkKind: .ethernet),
+          "member B publishes fresh notLatched safety report before disconnecting")
+    check(host.safetyAdapter.peerV2EmergencyInput(for: idB).state == .notLatched,
+          "host safetyAdapter observes member B notLatched while online")
+
+    // 6a) 成员 B 全部链路断开 -> .offline
+    memberB.dropAllMemberPaths()
+    monoClock.advance(by: 0.15)
+    host.poll(force: true)
+    memberA.poll(force: true)
+
+    let offlineBProj = host.snapshotProjection()
+    let offlineBView = offlineBProj.view.members.first(where: { $0.memberID == idB.rawValue })
+    check(offlineBView?.presence.state == "offline" && offlineBView?.ready == false
+          && offlineBView?.robot.stale == true && offlineBView?.emergency.stale == true
+          && offlineBProj.diagnostics.contains(where: {
+              if case .peerOffline(idB, _) = $0 { return true }
+              return false
+          }),
+          "genuinely disconnected member B is honestly reported .offline / not-ready / stale in P5")
+    let offlineBEmergencyInput = host.safetyAdapter.peerV2EmergencyInput(for: idB)
+    check(offlineBEmergencyInput.state == .unknown
+          && offlineBEmergencyInput.updatedAtMs == nil
+          && offlineBEmergencyInput.lastKnownState == nil,
+          "offline notLatched peer degrades to unknown/unavailable in safetyAdapter.peerV2EmergencyInput")
+
+    let relayExcludingOffline = host.triggerLocalSpaceEstop(scope: .foreground)
+    host.flushSafetyQueuesForTest()
+    if case .relayToMembers(_, let targets) = relayExcludingOffline.outbound {
+        check(targets == [idA], "host Space E-stop relays ONLY to live connected [idA], excluding offline idB (targets=\(targets.map(\.rawValue)))")
+    } else {
+        check(false, "host Space E-stop should still relay to live idA while idB is offline")
+    }
+    check(memberASink.estopLatched && !memberBSink.estopLatched,
+          "live idA latches while disconnected idB does not receive frames")
+
+    // 6b) 已锁存成员 A 上报 latched 后断链 -> peerV2EmergencyInput 退化为 unknown + lastKnownState=.latched（stale），绝不伪报新鲜态
+    check(memberA.publishLocalSafetyReport(robotConnection: .connected, robotLinkKind: .ethernet),
+          "latched member A publishes safety report before disconnecting")
+    check(host.safetyAdapter.peerV2EmergencyInput(for: idA).state == .latched,
+          "host observes member A latched before disconnect")
+    check(host.resetLocalEstop() && memberA.resetLocalEstop(), "host and member A reset before member A disconnects")
+    // 保留 memberA 在 host.safetyAdapter 里的 latched 报告（未重发 notLatched），再断开成员 A 全部链路
+    memberA.dropAllMemberPaths()
+    monoClock.advance(by: 0.15)
+    host.poll(force: true)
+
+    let offlineAEmergencyInput = host.safetyAdapter.peerV2EmergencyInput(for: idA)
+    check(offlineAEmergencyInput.state == .unknown && offlineAEmergencyInput.lastKnownState == .latched,
+          "disconnected previously-latched peer degrades honestly to unknown + lastKnownState=.latched")
+    let bothOfflineProj = host.snapshotProjection()
+    check(bothOfflineProj.view.members.first(where: { $0.memberID == idA.rawValue })?.presence.state == "offline"
+          && bothOfflineProj.view.members.first(where: { $0.memberID == idA.rawValue })?.ready == false,
+          "P5 reports disconnected member A as .offline and not Ready")
+
+    // 全员离线时房主按下 Space：本机仍同步锁存，且不伪造任何在线转发目标
+    let allOfflineRes = host.triggerLocalSpaceEstop(scope: .global)
+    host.flushSafetyQueuesForTest()
+    check(allOfflineRes.localLatched && hostSink.estopLatched && allOfflineRes.outbound == nil,
+          "host Space E-stop with all peers offline latches locally and emits no fake relay targets")
+
+    // 6c) 离线期间房主触发过的新急停事件，在成员 A 重连（rejoin）后必须补送令成员 A 锁存
+    let hostConnA2 = RuntimeMemoryLinkConnection()
+    let memberConnA2 = RuntimeMemoryLinkConnection()
+    hostConnA2.peer = memberConnA2
+    memberConnA2.peer = hostConnA2
+    check((try? host.attachHostLink(hostConnA2, kind: .ethernet, instanceID: 3, at: monoClock.now())) != nil
+          && (try? memberA.attachMemberLink(memberConnA2, kind: .ethernet, instanceID: 2, at: monoClock.now())) != nil,
+          "member A reconnects over new link instance")
+    host.flushSafetyQueuesForTest()
+    check(memberASink.estopLatched && memberA.readOnlySafetySnapshot().localEmergencyState == "latched",
+          "rejoining member A receives retained Host Space E-stop triggered while all peers were offline")
+
+    // 6d) 房主移除成员 B：不再出现在 P5 与安全适配层，也不进入后续急停转发目标
+    host.removePeer(idB)
+    let afterRemoveProj = host.snapshotProjection()
+    check(!afterRemoveProj.view.members.contains(where: { $0.memberID == idB.rawValue }),
+          "removed member B no longer appears in host P5 projection")
+    let removedBEmergency = host.safetyAdapter.peerV2EmergencyInput(for: idB)
+    check(removedBEmergency.state == .unknown && removedBEmergency.updatedAtMs == nil && removedBEmergency.lastKnownState == nil,
+          "removed member B has no stale/faked safetyAdapter peer emergency entry")
+
+    check(host.resetLocalEstop() && memberA.resetLocalEstop(), "reset host and member A after rejoin")
+    let afterRemoveEstop = host.triggerLocalSpaceEstop(scope: .foreground)
+    host.flushSafetyQueuesForTest()
+    if case .relayToMembers(_, let targets) = afterRemoveEstop.outbound {
+        check(targets == [idA], "after removePeer(idB), host Space E-stop targets only live [idA] (targets=\(targets.map(\.rawValue)))")
+    } else {
+        check(false, "host Space E-stop should relay to reconnected live idA after removing idB")
+    }
+    check(memberASink.estopLatched, "reconnected member A latches on subsequent host Space E-stop")
 }
 
 // MARK: - 5. Return（本机失能）与房主中止本局（host-abort）绝不升级为全场急停
