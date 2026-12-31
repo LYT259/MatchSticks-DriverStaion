@@ -308,6 +308,7 @@ fn run_mock_topology(topology: BleTopology) -> Result<(), String> {
                     }
                     BlePlatformEvent::ReadyToWrite { peer_id } => host.on_ready_to_write(peer_id),
                     BlePlatformEvent::AdapterStateChanged(st) => host.on_adapter_state(st),
+                    BlePlatformEvent::ScanningStopped { reason } => host.on_scan_stopped(reason),
                     BlePlatformEvent::Log(_) => {}
                 }
             }
@@ -329,6 +330,7 @@ fn run_mock_topology(topology: BleTopology) -> Result<(), String> {
                     }
                     BlePlatformEvent::ReadyToWrite { .. } => client.on_ready_to_write(),
                     BlePlatformEvent::AdapterStateChanged(st) => client.on_adapter_state(st),
+                    BlePlatformEvent::ScanningStopped { reason } => client.on_scan_stopped(reason),
                     BlePlatformEvent::Log(_) => {}
                 }
             }
@@ -573,6 +575,15 @@ fn run_host(args: &[String]) -> i32 {
                 }
                 BlePlatformEvent::ReadyToWrite { peer_id } => {
                     engine.on_ready_to_write(peer_id);
+                }
+                BlePlatformEvent::ScanningStopped { reason } => {
+                    emit_jsonl(json!({
+                        "ts_ms": started.elapsed().as_secs_f64() * 1000.0,
+                        "side": "host",
+                        "type": "scanningStopped",
+                        "reason": reason.label(),
+                    }));
+                    engine.on_scan_stopped(reason);
                 }
                 BlePlatformEvent::Log(msg) => {
                     emit_jsonl(json!({
@@ -945,6 +956,15 @@ fn run_join(args: &[String]) -> i32 {
                 }
                 BlePlatformEvent::ReadyToWrite { .. } => {
                     engine.on_ready_to_write();
+                }
+                BlePlatformEvent::ScanningStopped { reason } => {
+                    emit_jsonl(json!({
+                        "ts_ms": started.elapsed().as_secs_f64() * 1000.0,
+                        "side": "client",
+                        "type": "scanningStopped",
+                        "reason": reason.label(),
+                    }));
+                    engine.on_scan_stopped(reason);
                 }
                 BlePlatformEvent::Log(msg) => {
                     emit_jsonl(json!({

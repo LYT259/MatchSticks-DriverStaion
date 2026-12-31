@@ -286,6 +286,22 @@ mod tests {
         assert!(!src.contains("self.core.scan_launch_failed(false)"));
     }
 
+    /// #603：扫描被系统停掉且放弃重启 / 重启排不上线程池时，不能只写日志，必须通知核心上报扫描停止。
+    #[test]
+    fn windows_source_reports_abandoned_scan_instead_of_only_logging() {
+        let src = include_str!("../windows.rs").replace("\r\n", "\n");
+        let src = src.as_str();
+        let sched_start = src.find("    fn schedule_scan_restart(").unwrap();
+        let sched_end = src[sched_start..].find("impl BlePlatformBackend for WindowsBleBackend").unwrap() + sched_start;
+        let sched_body = &src[sched_start..sched_end];
+        assert!(
+            sched_body.matches(".notify_scan_abandoned(").count() >= 2,
+            "both budget exhaustion and unschedulable restart must notify the core (notify_scan_abandoned)"
+        );
+        assert!(sched_body.contains("BleScanStopReason::RestartBudgetExhausted"));
+        assert!(sched_body.contains("BleScanStopReason::AbnormalStop"));
+    }
+
     #[test]
     fn parse_uuid_handles_formats_and_rejects_garbage_without_panic() {
         let expected: ServiceId = 0x0747_efea_4b19_54f9_b3ab_2bb9_2058_3bd7;

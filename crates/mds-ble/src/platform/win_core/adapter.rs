@@ -7,10 +7,10 @@
 //!   `Radio.StateChanged` 或重建后端）；扫描被系统异常停掉而射频仍开着，就按退避自动重启
 //!   watcher，重启满次数即停并写日志。任何一条路径都不会无限重试。
 
-use crate::BleAdapterState;
+use crate::{BleAdapterState, BlePlatformEvent, BleScanStopReason};
 use std::time::{Duration, Instant};
 
-use super::backend::{BackendCore, Role, Transport};
+use super::backend::{emit, BackendCore, Role, Transport};
 use super::ServiceId;
 
 /// WinRT `RadioState` 的中性表示。
@@ -227,6 +227,27 @@ impl<T: Transport> BackendCore<T> {
             return None;
         }
         st.recovery.next_restart_delay()
+    }
+
+    /// #603：平台扫描异常停止且不再重启（预算用尽或重启排不上线程池），适配器仍开着：
+    /// 一次性消费 `aborted` 标记并发 `ScanningStopped` 事件，保证同一次停摆只报一次。
+    /// 若上层已经主动停扫 / 另外开扫（`aborted` 已清、`scan_active` 已恢复），或射频已不在 `PoweredOn`
+    /// （那种情况走 `AdapterStateChanged`），返回 `false` 且不发事件。
+    pub(crate) fn notify_scan_abandoned(&self, reason: BleScanStopReason) -> bool {
+        if self.role != Role::Central {
+            return false;
+        }
+        let mut st = self.lock();
+        if st.shut_down
+            || st.adapter_state != BleAdapterState::PoweredOn
+            || st.central.scan_active
+            || !st.central.aborted
+        {
+            return false;
+        }
+        st.central.aborted = false;
+        emit(&self.events, BlePlatformEvent::ScanningStopped { reason });
+        true
     }
 
     /// 后台任务里的退避等待；后端停机时立刻返回。

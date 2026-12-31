@@ -1462,4 +1462,111 @@ func matchRoomBluetoothProtoFFITests() {
     _ = mds_ble_client_on_disconnect(client, 0)
     check(wire.clientOutputs.contains { $0.contains("\"kind\":\"disableAndAbort\"") && $0.contains("\"reason\":\"hostLost\"") },
           "C ABI disconnect delivers disableAndAbort(hostLost) JSON (got \(wire.clientOutputs))")
+
+    // #603：平台扫描停止事件（适配器仍 poweredOn，但扫描不再进行且不会自动重启）跨 C ABI 清理假扫描状态
+    do {
+        final class ScanBox {
+            var stops = 0
+            var events: [String] = []
+            var outputs: [String] = []
+        }
+        let sbox = ScanBox()
+        let sctx = Unmanaged.passUnretained(sbox).toOpaque()
+        let hostB = mds_ble_host_new(
+            sctx, 1, 1, 0x6030_0001,
+            { _, _, _, _ in 1 }, { _ in },
+            { _, _ in 1 }, { ctx in
+                if let ctx { Unmanaged<ScanBox>.fromOpaque(ctx).takeUnretainedValue().stops += 1 }
+            },
+            { _, _ in 1 }, { _, _ in },
+            { _, _, _, _ in 0 }, { _, _ in 244 },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<ScanBox>.fromOpaque(ctx).takeUnretainedValue().outputs.append(String(cString: json))
+            },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<ScanBox>.fromOpaque(ctx).takeUnretainedValue().events.append(String(cString: json))
+            })
+        let clientA = mds_ble_client_new(
+            sctx, 0, 0x6030_0002,
+            { _, _, _, _ in 1 }, { _ in },
+            { _, _ in 1 }, { ctx in
+                if let ctx { Unmanaged<ScanBox>.fromOpaque(ctx).takeUnretainedValue().stops += 1 }
+            },
+            { _, _ in 1 }, { _, _ in },
+            { _, _, _, _ in 0 }, { _, _ in 244 },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<ScanBox>.fromOpaque(ctx).takeUnretainedValue().outputs.append(String(cString: json))
+            },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<ScanBox>.fromOpaque(ctx).takeUnretainedValue().events.append(String(cString: json))
+            })
+        guard let hostB, let clientA else {
+            check(false, "#603 C ABI created separate host-B and client-A handles")
+            return
+        }
+        defer {
+            mds_ble_client_free(clientA)
+            mds_ble_host_free(hostB)
+        }
+
+        func clientJSONStatus() -> String {
+            guard let p = mds_ble_client_status_json(clientA) else { return "" }
+            defer { mds_ble_free_string(p) }
+            return String(cString: p)
+        }
+        func hostBJSONStatus() -> String {
+            guard let p = mds_ble_host_status_json(hostB) else { return "" }
+            defer { mds_ble_free_string(p) }
+            return String(cString: p)
+        }
+
+        check("654321".withCString { mds_ble_client_start_discovery(clientA, $0, nil) } == 0,
+              "#603 client started discovery")
+        check(clientJSONStatus().contains("\"scanning\":true"),
+              "#603 client status reports scanning=true while discovery active")
+        sbox.events.removeAll()
+        let clientStopsBefore = sbox.stops
+        check(mds_ble_client_on_scan_stopped(clientA, 0) == 0,
+              "#603 mds_ble_client_on_scan_stopped accepts reason code 0")
+        check(clientJSONStatus().contains("\"scanning\":false"),
+              "#603 client clears fake scanning state on platform scan stop")
+        check(sbox.events.contains { $0.contains("\"event\":\"platformScanningStopped\"") && $0.contains("restartBudgetExhausted") }
+                && sbox.events.contains { $0.contains("\"event\":\"scanningStopped\"") },
+              "#603 client emits reasoned platformScanningStopped and standard scanningStopped events")
+        check(sbox.stops == clientStopsBefore + 1 && sbox.outputs.isEmpty,
+              "#603 scan stop cleans driver scanning once and does not emit room failure output")
+
+        let evCountAfterStop = sbox.events.count
+        _ = mds_ble_client_on_scan_stopped(clientA, 0)
+        check(sbox.events.count == evCountAfterStop,
+              "#603 duplicate platform scan stop is idempotent (no repeated stop events)")
+        check(mds_ble_client_on_scan_stopped(clientA, 99) == -2 && sbox.events.count == evCountAfterStop,
+              "#603 unknown scan stop reason code rejected without emitting events")
+
+        check("654321".withCString { mds_ble_client_start_discovery(clientA, $0, nil) } == 0
+                && clientJSONStatus().contains("\"scanning\":true"),
+              "#603 caller can explicitly restart discovery after platform scan stop")
+
+        var codeB = [CChar](repeating: 0, count: 16)
+        check("Host B Scan".withCString { mds_ble_host_create_room(hostB, $0, &codeB, codeB.count) } == 0
+                && hostBJSONStatus().contains("\"scanning\":true"),
+              "#603 direction B host createRoom starts scanning (scanning=true)")
+        sbox.events.removeAll()
+        check(mds_ble_host_on_scan_stopped(hostB, 1) == 0
+                && hostBJSONStatus().contains("\"scanning\":false")
+                && hostBJSONStatus().contains("\"isHosting\":true")
+                && sbox.events.contains { $0.contains("\"event\":\"platformScanningStopped\"") && $0.contains("abnormalStop") }
+                && sbox.events.contains { $0.contains("\"event\":\"scanningStopped\"") }
+                && sbox.outputs.allSatisfy { !$0.contains("disableAndAbort") },
+              "#603 direction B host clears scanningUUID and emits scan stop events without closing room or disabling")
+
+        let hostEventsBefore = wire.hostEvents.count
+        check(mds_ble_host_on_scan_stopped(host, 1) == 0
+                && wire.hostEvents.count == hostEventsBefore,
+              "#603 scan stop on non-scanning direction A host is a no-op (advertisedUUID untouched)")
+    }
 }

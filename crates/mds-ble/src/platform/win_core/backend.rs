@@ -195,6 +195,7 @@ impl<T: Transport> BackendCore<T> {
             }
             st.adapter_state = new;
             if new != BleAdapterState::PoweredOn {
+                st.central.stop_scan();
                 st.send.close_all();
                 let (o, h) = st.central.demote_all();
                 openings = o;

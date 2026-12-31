@@ -40,6 +40,12 @@ enum {
     MDS_BLE_CHAR_HOST_TO_CLIENT = 2,
 };
 
+/* Reason codes for mds_ble_*_on_scan_stopped: adapter is still PoweredOn, but scanning stopped. */
+enum {
+    MDS_BLE_SCAN_STOP_RESTART_BUDGET_EXHAUSTED = 0,
+    MDS_BLE_SCAN_STOP_ABNORMAL                 = 1,
+};
+
 typedef struct mds_ble_host mds_ble_host_t;
 typedef struct mds_ble_client mds_ble_client_t;
 
@@ -89,6 +95,7 @@ int32_t mds_ble_host_on_disconnect(mds_ble_host_t *handle, uint64_t peer_id);
 int32_t mds_ble_host_on_fragment(mds_ble_host_t *handle, uint64_t peer_id, const uint8_t *bytes, size_t len);
 int32_t mds_ble_host_on_ready_to_write(mds_ble_host_t *handle, uint64_t peer_id);
 int32_t mds_ble_host_on_adapter_state(mds_ble_host_t *handle, uint8_t state);
+int32_t mds_ble_host_on_scan_stopped(mds_ble_host_t *handle, uint8_t reason_code);
 char   *mds_ble_host_status_json(mds_ble_host_t *handle);
 
 /* --- Client prototype engine ------------------------------------------------------------------ */
@@ -119,6 +126,7 @@ int32_t mds_ble_client_on_disconnect(mds_ble_client_t *handle, uint8_t reason_co
 int32_t mds_ble_client_on_fragment(mds_ble_client_t *handle, uint64_t peer_id, const uint8_t *bytes, size_t len);
 int32_t mds_ble_client_on_ready_to_write(mds_ble_client_t *handle);
 int32_t mds_ble_client_on_adapter_state(mds_ble_client_t *handle, uint8_t state);
+int32_t mds_ble_client_on_scan_stopped(mds_ble_client_t *handle, uint8_t reason_code);
 char   *mds_ble_client_status_json(mds_ble_client_t *handle);
 
 /* Free any heap UTF-8 string returned by mds_ble_*_status_json. */

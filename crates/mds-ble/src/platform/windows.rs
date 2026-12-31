@@ -25,7 +25,8 @@ use super::win_core::send::{SendFailure, SendOutcome};
 use super::win_core::{adapter_state_for_radio, BtErrorKind, RadioKind, ServiceId, Timings};
 use crate::{
     clamp_att_mtu_to_payload, clamp_payload_limit, BleAdapterState, BleGattRole, BlePlatformBackend,
-    BlePlatformEvent, BleProbeReport, BleRole, BleTopology, BleWriteResult, CHAR_ROOM_META_UUID,
+    BlePlatformEvent, BleProbeReport, BleRole, BleScanStopReason, BleTopology, BleWriteResult,
+    CHAR_ROOM_META_UUID,
 };
 use std::fmt;
 use std::future::Future;
@@ -1383,6 +1384,8 @@ impl WindowsBleBackend {
             }
             loop {
                 let Some(delay) = core.scan_restart_delay() else {
+                    // #603：预算用尽且射频仍开着时上报 ScanningStopped（核心保证只报一次，且上层已干预则不发）。
+                    core.notify_scan_abandoned(BleScanStopReason::RestartBudgetExhausted);
                     let _ = events.send(BlePlatformEvent::Log(format!(
                         "Windows scan (generation {scan_gen}) stopped by the system and could not be restarted; giving up"
                     )));
@@ -1404,6 +1407,8 @@ impl WindowsBleBackend {
             }
         }));
         if !submitted {
+            // #603：重启任务根本排不进线程池，扫描不会自动恢复，同样按异常停止上报。
+            self.core.notify_scan_abandoned(BleScanStopReason::AbnormalStop);
             let _ = self.events.send(BlePlatformEvent::Log(format!(
                 "Windows scan (generation {scan_gen}) stopped by the system; restart could not be scheduled"
             )));

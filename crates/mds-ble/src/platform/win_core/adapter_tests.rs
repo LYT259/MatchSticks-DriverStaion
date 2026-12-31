@@ -270,6 +270,89 @@ fn a_stale_launch_failure_never_revives_a_stopped_scan() {
 }
 
 // ---------------------------------------------------------------------------
+// #603：平台扫描停止且不再自动重启（适配器仍 PoweredOn）时上报 ScanningStopped
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_abandoned_scan_reports_scanning_stopped_once_and_only_when_still_unattended() {
+    use crate::BleScanStopReason;
+
+    // 1. 异常停止 → 放弃重启：恰好一条 ScanningStopped，之后绝不重复。
+    let rig = central();
+    let first = rig.scan();
+    assert!(rig.core.scan_stopped(first));
+    assert!(rig.core.notify_scan_abandoned(BleScanStopReason::RestartBudgetExhausted));
+    assert_eq!(
+        rig.next("ScanningStopped(RestartBudgetExhausted)"),
+        BlePlatformEvent::ScanningStopped { reason: BleScanStopReason::RestartBudgetExhausted }
+    );
+    assert!(!rig.core.notify_scan_abandoned(BleScanStopReason::RestartBudgetExhausted));
+    assert!(!rig.core.notify_scan_abandoned(BleScanStopReason::AbnormalStop));
+    rig.quiet("abandoned scan stop is reported once per episode");
+    rig.settled();
+
+    // 2. 异常停止后上层主动停扫：不报 ScanningStopped。
+    let rig = central();
+    let first = rig.scan();
+    assert!(rig.core.scan_stopped(first));
+    rig.core.stop_scan();
+    assert!(!rig.core.notify_scan_abandoned(BleScanStopReason::RestartBudgetExhausted));
+    rig.quiet("user stop never reports an extra scan-stopped event");
+    rig.settled();
+
+    // 3. 异常停止后上层另开新扫描：旧事件的任务不得对新扫描发 ScanningStopped。
+    let rig = central();
+    let first = rig.scan();
+    assert!(rig.core.scan_stopped(first));
+    let second = rig.scan();
+    assert!(!rig.core.notify_scan_abandoned(BleScanStopReason::RestartBudgetExhausted));
+    assert!(rig.core.scan_is_live(second));
+    rig.quiet("a newer live scan is not reported as stopped");
+    rig.settled();
+
+    // 4. 射频先关了（走 AdapterStateChanged）或后来又恢复：都不补发 ScanningStopped。
+    let rig = central();
+    let first = rig.scan();
+    assert!(rig.core.scan_stopped(first));
+    rig.core.adapter_state_changed(BleAdapterState::PoweredOff);
+    assert_eq!(
+        rig.next("AdapterStateChanged(PoweredOff)"),
+        BlePlatformEvent::AdapterStateChanged(BleAdapterState::PoweredOff)
+    );
+    assert!(!rig.core.notify_scan_abandoned(BleScanStopReason::RestartBudgetExhausted));
+    rig.core.adapter_state_changed(BleAdapterState::PoweredOn);
+    assert_eq!(
+        rig.next("AdapterStateChanged(PoweredOn)"),
+        BlePlatformEvent::AdapterStateChanged(BleAdapterState::PoweredOn)
+    );
+    assert!(!rig.core.notify_scan_abandoned(BleScanStopReason::RestartBudgetExhausted));
+    rig.quiet("radio power cycle owns recovery via AdapterStateChanged, not ScanningStopped");
+    rig.settled();
+
+    // 5. 显式开扫当场失败（上层已从 start_scanning=false 同步得知）：不重复发异步 ScanningStopped。
+    //    自动重启失败（保留 aborted）且后续预算耗尽：发 RestartBudgetExhausted。
+    let rig = central();
+    let explicit = rig.scan();
+    assert!(rig.core.scan_launch_failed(explicit, false));
+    assert!(!rig.core.notify_scan_abandoned(BleScanStopReason::RestartBudgetExhausted));
+
+    let s1 = rig.scan();
+    assert!(rig.core.scan_stopped(s1));
+    let s2 = rig.core.restart_scan(SERVICE).unwrap();
+    assert!(rig.core.scan_launch_failed(s2, true));
+    assert!(rig.core.notify_scan_abandoned(BleScanStopReason::RestartBudgetExhausted));
+    assert_eq!(
+        rig.next("ScanningStopped after auto-restart launch failure"),
+        BlePlatformEvent::ScanningStopped { reason: BleScanStopReason::RestartBudgetExhausted }
+    );
+
+    // 外设角色永不发 Central 扫描停止事件。
+    let periph = super::fake::peripheral(STUCK);
+    assert!(!periph.core.notify_scan_abandoned(BleScanStopReason::AbnormalStop));
+    rig.settled();
+}
+
+// ---------------------------------------------------------------------------
 // 有界恢复：不会无限重试，停机即止
 // ---------------------------------------------------------------------------
 

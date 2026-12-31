@@ -35,6 +35,19 @@ public enum MatchRoomBluetoothAdapterState: Sendable, Hashable {
     case unsupported
 }
 
+/// 平台扫描停止原因（适配器仍处于 poweredOn，但扫描已不再进行且不会自动重启，#603）。
+public enum MatchRoomBluetoothScanStopReason: Sendable, Hashable, CustomStringConvertible {
+    case restartBudgetExhausted
+    case abnormalStop
+
+    public var description: String {
+        switch self {
+        case .restartBudgetExhausted: return "restartBudgetExhausted"
+        case .abnormalStop: return "abnormalStop"
+        }
+    }
+}
+
 public enum MatchRoomBluetoothError: Error, Sendable, Hashable, CustomStringConvertible {
     case bluetoothPoweredOff
     case bluetoothUnauthorized
@@ -134,6 +147,8 @@ public enum MatchRoomBluetoothEngineEvent: Sendable, Hashable {
     case advertisingStopped
     case scanningStarted(MatchRoomBluetoothUUID)
     case scanningStopped
+    /// 平台在适配器仍供电时停止扫描且放弃自动重启（区别于上层主动停扫的 `.scanningStopped`）。
+    case platformScanningStopped(MatchRoomBluetoothScanStopReason)
     case peerDiscovered(MatchRoomBluetoothPeerID, MatchRoomBluetoothMeta)
     case peerConnected(MatchRoomBluetoothPeerID)
     case peerDropped(MatchRoomBluetoothPeerID, MatchRoomBluetoothPeerDropReason)
@@ -602,6 +617,16 @@ public final class MatchRoomBluetoothHostEngine {
             dropPeer(peerID, reason: .adapterUnavailable(newState))
         }
         openingPeers.removeAll()
+    }
+
+    /// 平台扫描已停止且不会再自动重启（适配器仍 poweredOn）：清除假「扫描中」状态并通知上层。
+    /// 上层可按需重新开扫；重复通知幂等，绝不重复发停止事件，也不因扫描停摆误关房。
+    public func driverDidStopScanning(_ reason: MatchRoomBluetoothScanStopReason) {
+        guard scanningUUID != nil else { return }
+        scanningUUID = nil
+        driver.stopScanning()
+        emit(.platformScanningStopped(reason))
+        emit(.scanningStopped)
     }
 
     /// 周期推进：驱动房主权威 poll、握手超时、半帧超时、发送滞留超时与队列刷新。
@@ -1142,6 +1167,15 @@ public final class MatchRoomBluetoothClientEngine {
             }
             stopRadioDiscovery()
         }
+    }
+
+    /// 平台扫描已停止且不会再自动重启（适配器仍 poweredOn）：清除假「扫描中」状态并通知上层。
+    public func driverDidStopScanning(_ reason: MatchRoomBluetoothScanStopReason) {
+        guard scanningUUID != nil else { return }
+        scanningUUID = nil
+        driver.stopScanning()
+        emit(.platformScanningStopped(reason))
+        emit(.scanningStopped)
     }
 
     /// 周期推进：检查半帧超时、发送滞留超时与成员端状态机（心跳、5s 房主超时、30s 总期限、时间线）。
