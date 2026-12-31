@@ -55,3 +55,6 @@ services/diagnostics-worker/.wrangler/
 # Pages 部署产物（由 npm run bundle:pages 从同一份代码生成，不入库；pages/wrangler.toml 入库）
 services/diagnostics-worker/pages/_worker.js
 services/diagnostics-worker/.pages-build/
+
+# 本地私有参考素材与归档（原始全量音频、路由器配置文档、图标原稿等，只留工作区本地，不入公开库）
+local-assets/
