@@ -454,6 +454,61 @@ func socketCompatSendTimeoutCarryTests() {
 // 不导入 getaddrinfoA（2026-11-24 首次真实 Windows 运行实测），业务文件里的解析分支既编不过也不该存在。
 // 修复前 RED：DSClient.swift 对已连接 TCP 套接字调 close(fd)；其后 DSClient.swift 直接调 getaddrinfo。
 
+private func socketCompatSourceLines(_ text: String) -> [String] {
+    // Character 级切行（\r\n 在 Swift 里是单个字素簇）：Foundation components(separatedBy:) 在 Windows/Linux
+    // 切不开 \r\n，会把整份文件并为 1 行，随后被首个 // 当注释整体跳过（#592）。三种换行统一按字素切。
+    text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" || $0 == "\r" })
+        .map(String.init)
+}
+
+private func socketCompatBoundaryViolations(fileName: String, text: String, regexes: [NSRegularExpression]) -> [String] {
+    var violations: [String] = []
+    for (index, line) in socketCompatSourceLines(text).enumerated() {
+        let code: Substring
+        if let comment = line.range(of: "//") { code = line[..<comment.lowerBound] } else { code = line[...] }
+        let base = String(code)
+        for regex in regexes {
+            for match in regex.matches(in: base, range: NSRange(base.startIndex..., in: base)) {
+                guard let whole = Range(match.range(at: 1), in: base),
+                      let name = Range(match.range(at: 2), in: base) else { continue }
+                let before = base[..<whole.lowerBound].trimmingCharacters(in: .whitespaces)
+                if before.hasSuffix("func") { continue }   // Swift 方法声明，不是 C 调用
+                violations.append("\(fileName):\(index + 1): \(base[name.lowerBound...].prefix(60))")
+            }
+        }
+    }
+    return violations
+}
+
+private func socketCompatBoundarySelfChecks(regexes: [NSRegularExpression]) {
+    let mixed = socketCompatSourceLines("// a\r\nb\rc\nd\n")
+    check(mixed == ["// a", "b", "c", "d", ""],
+          "#592 换行自检：CRLF/CR/LF 混排切成 4 行内容加末尾空行（实得 \(mixed)）")
+
+    let sampleLines = [
+        "// leading comment mentioning setsockopt(fd, 0, 0, nil, 0)",
+        "    // second comment mentioning close(fd) and bind(fd, 0, 0)",
+        "#if os(macOS)",
+        "let badOpt = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, 4)",
+        "_ = close(fd)",
+        "SocketCompat.setsockopt(fd)",
+        "socket.connect(to: peer)",
+        "func accept(client)",
+        "#endif",
+    ]
+    var byLabel: [String: [String]] = [:]
+    for (label, newline) in [("LF", "\n"), ("CRLF", "\r\n"), ("CR", "\r")] {
+        let text = sampleLines.joined(separator: newline)
+        let found = socketCompatBoundaryViolations(fileName: "Sample.swift", text: text, regexes: regexes)
+        byLabel[label] = found
+        check(found.count == 2 && found[0].contains("Sample.swift:4:") && found[1].contains("Sample.swift:5:")
+              && found[0].contains("setsockopt(") && found[1].contains("close(fd)"),
+              "#592 负对照（\(label)）：首个 // 之后的 setsockopt( 与 close(fd) 必拦且行号为 4/5，注释与封装调用不误报（实得 \(found)）")
+    }
+    check(byLabel["LF"] == byLabel["CRLF"] && byLabel["CRLF"] == byLabel["CR"],
+          "#592 三种换行样本的扫描结果逐字一致（LF=\(byLabel["LF"] ?? []), CRLF=\(byLabel["CRLF"] ?? []), CR=\(byLabel["CR"] ?? [])）")
+}
+
 func socketCompatBoundaryTests() {
     let sourcesDir = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()   // Tests/DSCoreTests
@@ -487,22 +542,10 @@ func socketCompatBoundaryTests() {
             violations.append("\(file.lastPathComponent): 无法读取")
             continue
         }
-        for (index, line) in text.components(separatedBy: "\n").enumerated() {
-            let code: Substring
-            if let comment = line.range(of: "//") { code = line[..<comment.lowerBound] } else { code = line[...] }
-            let base = String(code)
-            for regex in regexes {
-                for match in regex.matches(in: base, range: NSRange(base.startIndex..., in: base)) {
-                    guard let whole = Range(match.range(at: 1), in: base),
-                          let name = Range(match.range(at: 2), in: base) else { continue }
-                    let before = base[..<whole.lowerBound].trimmingCharacters(in: .whitespaces)
-                    if before.hasSuffix("func") { continue }   // Swift 方法声明，不是 C 调用
-                    violations.append("\(file.lastPathComponent):\(index + 1): \(base[name.lowerBound...].prefix(60))")
-                }
-            }
-        }
+        violations += socketCompatBoundaryViolations(fileName: file.lastPathComponent, text: text, regexes: regexes)
     }
     check(violations.isEmpty,
           violations.isEmpty ? "DSCore 除 SocketCompat.swift 外没有直接的套接字 C 调用"
                              : "以下位置绕过了 SocketCompat（Windows 上会编译失败或行为错误）：\(violations)")
+    socketCompatBoundarySelfChecks(regexes: regexes)
 }

@@ -96,8 +96,17 @@ private final class P4ProdSafetySink: MatchRoomLocalSafetySink, @unchecked Senda
 
 private final class P4ProdTransportPort: MatchRoomEmergencyTransportPort, @unchecked Sendable {
     weak var owner: P4SafetyNodeAdapter?
+    private let replayDelayForTest: TimeInterval
+
+    init(replayDelayForTest: TimeInterval = 0) {
+        self.replayDelayForTest = replayDelayForTest
+    }
 
     func enqueueEmergencyOutbound(_ outbound: MatchRoomEmergencyOutbound) {
+        // 仅在测试显式注入时拖慢 transportQueue 上的补送出站（墙钟延迟，不改仿真时钟）
+        if replayDelayForTest > 0, case .replayToMember = outbound {
+            Thread.sleep(forTimeInterval: replayDelayForTest)
+        }
         owner?.emitOutbound(outbound)
     }
 }
@@ -129,7 +138,10 @@ final class P4SafetyNodeAdapter: IndSUTNodeAdapter {
     private var hostRoomOpen = false
     private var processedHandshakeKeys: Set<String> = []
 
-    init(context: IndNodeContext, dispatchMode: MatchRoomSafetyDispatchMode) {
+    private static let reconnectOrderRegressionLock = NSLock()
+    nonisolated(unsafe) private static var didRunReconnectOrderRegression = false
+
+    init(context: IndNodeContext, dispatchMode: MatchRoomSafetyDispatchMode, replayDelayForTest: TimeInterval = 0) {
         self.dispatchMode = dispatchMode
         self.context = context
         self.memberID = context.memberID
@@ -137,7 +149,7 @@ final class P4SafetyNodeAdapter: IndSUTNodeAdapter {
         let ownM = p4ProdMembership(fromHex: context.membershipID)
         self.ownMembership = ownM
         let sink = P4ProdSafetySink(context: context)
-        let port = P4ProdTransportPort()
+        let port = P4ProdTransportPort(replayDelayForTest: replayDelayForTest)
         self.sink = sink
         self.port = port
         self.p4 = MatchRoomSafetyAdapter(sink: sink, transportPort: port,
@@ -173,6 +185,20 @@ final class P4SafetyNodeAdapter: IndSUTNodeAdapter {
                 break
             }
         }
+        Self.runReconnectOrderRegressionOnce()
+    }
+
+    // 不改动运行器注册文件的前提下挂进现有 P4 套件：借本进程首次构造 P4SafetyNodeAdapter 的机会，
+    // 在完全独立的回归世界（独立 trace/network）里跑一次重连补送排序回归；嵌套构造本类时由锁与标记跳过，避免递归。
+    private static func runReconnectOrderRegressionOnce() {
+        reconnectOrderRegressionLock.lock()
+        if didRunReconnectOrderRegression {
+            reconnectOrderRegressionLock.unlock()
+            return
+        }
+        didRunReconnectOrderRegression = true
+        reconnectOrderRegressionLock.unlock()
+        runP4ProdReconnectCatchupOrderRegressionChecks()
     }
 
     func noteLocalAbort(_ reason: String, estop: Bool) {
@@ -649,6 +675,9 @@ final class P4SafetyNodeAdapter: IndSUTNodeAdapter {
                                  from: from, link: linkKind, instanceID: instanceID)
             sendJoinAccept(to: from, reconnect: true)
             _ = p4.onHostPeerReconnected(memberID: MatchRoomMemberID(rawValue: from), membershipID: p4ProdMembership(fromHex: env.key.membershipID))
+            // #641：.asyncBackground 下补送急停由 transportQueue 异步执行；先排空串行发送队列再发普通状态，
+            // 保证 joinAccept → 补送急停 → 普通状态同步的线上写出顺序（S-CATCHUP-ORDER），也避免并发改网络夹具。
+            context.flushAsyncWork?()
             broadcastOrdinaryState(kind: .safetyState)
             context.flushAsyncWork?()
             return
@@ -856,4 +885,49 @@ final class P4SafetyNodeAdapter: IndSUTNodeAdapter {
     }
 }
 
+func runP4ProdReconnectCatchupOrderRegressionChecks() {
+    let specs = IndP4ProductionCatalog.specs().filter { $0.id == "estop.isolation.priorIncidentCatchup" }
+    check(specs.count == 1, "#641 回归夹具定位 priorIncidentCatchup 场景（匹配 \(specs.count) 个）")
+    guard specs.count == 1 else { return }
 
+    // 在 transportQueue 上给 .replayToMember 补送注入 0.2s 墙钟延迟，稳定复现高负载下普通状态抢跑
+    let bundle = IndMatrixRunner.buildBundle(
+        specs: specs, catalogID: IndP4ProductionCatalog.asyncCatalogID,
+        target: [
+            "kind": IndP4ProductionCatalog.targetKind,
+            "adapter": "MatchRoomSafetyAdapter",
+            "dispatchMode": "asyncBackground",
+            "scope": "reconnect catch-up ordering under injected transportQueue replay delay",
+        ],
+        partial: true,
+        baselineSHAOverride: p4ProductionSHAOverride(),
+        factory: { context in
+            P4SafetyNodeAdapter(context: context, dispatchMode: .asyncBackground, replayDelayForTest: 0.2)
+        }
+    )
+
+    let catchup = bundle.assertions.filter { $0.result.ruleID == "S-CATCHUP-ORDER" }
+    let failed = bundle.assertions.filter { $0.result.status != "passed" }
+    for r in failed.prefix(4) {
+        print("  [P4-CATCHUP-ORDER-REGRESS] \(r.result.ruleID) \(r.result.status): \(r.result.detail)")
+    }
+    check(catchup.count == 1 && failed.isEmpty && catchup.allSatisfy { $0.result.status == "passed" },
+          "#641 transportQueue 补送延迟 0.2s 下 S-CATCHUP-ORDER 与全部在线规则通过（失败 \(failed.count)/\(bundle.assertions.count)，S-CATCHUP-ORDER=\(catchup.map { $0.result.status })）")
+
+    let dir = (NSTemporaryDirectory() as NSString).appendingPathComponent("p4-catchup-order-reg-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    do {
+        try IndEvidenceWriter.writeBundle(dir: dir, manifest: bundle.manifest, eventsData: bundle.eventsData,
+                                          assertionsData: bundle.assertionsData, faultTimeline: bundle.faultTimeline,
+                                          summary: bundle.summary, cleanup: bundle.cleanup)
+    } catch {
+        check(false, "#641 回归证据写盘成功（\(error)）")
+        return
+    }
+    // partial=true 子集证据：verifier 按声明的子集重算并如实标 partial，不会给整包 .pass；核对重算断言本身与零损坏
+    let report = IndEvidenceVerifier.verify(directory: dir)
+    let offlineCatchup = report.recomputedAssertions.filter { $0.result.ruleID == "S-CATCHUP-ORDER" }
+    check(offlineCatchup.count == 1 && offlineCatchup.allSatisfy { $0.result.status == "passed" }
+          && report.failedCount == 0 && report.damagedProblems.isEmpty,
+          "#641 回归证据离线重算 S-CATCHUP-ORDER 通过（recomputed=\(offlineCatchup.map { $0.result.status }), failed=\(report.failedCount), damaged=\(report.damagedProblems.prefix(3).map { "\($0.rule): \($0.detail)" })）")
+}
