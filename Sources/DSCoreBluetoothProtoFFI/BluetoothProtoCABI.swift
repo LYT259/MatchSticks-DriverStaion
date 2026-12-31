@@ -752,12 +752,14 @@ public func mds_ble_client_on_connect(_ ptr: OpaquePointer?, _ peerID: UInt64) -
     return 0
 }
 
+/// `peerID` 为断开的对端编号；传 0 表示未指定对端（兼容只报断链事件的后端）。
 @_cdecl("mds_ble_client_on_disconnect")
-public func mds_ble_client_on_disconnect(_ ptr: OpaquePointer?, _ reasonCode: UInt8) -> Int32 {
+public func mds_ble_client_on_disconnect(_ ptr: OpaquePointer?, _ peerID: UInt64, _ reasonCode: UInt8) -> Int32 {
     guard let box = clientBox(ptr) else { return -1 }
     let reason: MatchRoomBluetoothClientDropReason = reasonCode == 1 ? .explicitDisconnect : .peerDisconnected
+    let peer = peerID == 0 ? nil : MatchRoomBluetoothPeerID(rawValue: peerID)
     box.lock.lock(); defer { box.lock.unlock() }
-    box.engine.driverDidDisconnectLink(reason: reason)
+    box.engine.driverDidDisconnectLink(peer: peer, reason: reason)
     return 0
 }
 

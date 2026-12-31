@@ -849,6 +849,8 @@ public final class MatchRoomBluetoothClientEngine {
     private struct PendingJoin {
         let code: MatchRoomCode
         let name: String
+        /// 方向 A 指定建链目标；方向 B（成员广播等房主连入）为 nil。
+        let targetPeer: MatchRoomBluetoothPeerID?
     }
 
     public let driver: any MatchRoomBluetoothDriver
@@ -937,15 +939,14 @@ public final class MatchRoomBluetoothClientEngine {
 
         isSessionDestroyed = false
         isReconnectSuspended = false
-        pendingJoin = PendingJoin(code: code, name: name)
 
         switch driver.topology {
         case .hostPeripheral:
             let resolvedPeer = targetPeer ?? discoveredHits.last(where: { $0.roomCode == code })?.peerID
             guard let peer = resolvedPeer else {
-                pendingJoin = nil
                 return .failure(.targetPeerMissing)
             }
+            pendingJoin = PendingJoin(code: code, name: name, targetPeer: peer)
             targetHostPeerID = peer
             stopRadioDiscovery()
             guard driver.openLink(to: peer) else {
@@ -955,6 +956,7 @@ public final class MatchRoomBluetoothClientEngine {
             return .success(())
 
         case .hostCentral:
+            pendingJoin = PendingJoin(code: code, name: name, targetPeer: nil)
             stopRadioDiscovery()
             let uuid = MatchRoomBluetoothDiscovery.serviceUUID(for: code, topology: .hostCentral)
             let meta = MatchRoomBluetoothMeta(topology: .hostCentral, displayName: name)
@@ -1056,6 +1058,11 @@ public final class MatchRoomBluetoothClientEngine {
                 driver.closeLink(peer)
                 return
             }
+            if let expected = pending.targetPeer, expected != peer {
+                // 非本次入房目标对端的连接（如扫描读元数据留下的旧链路 / 迟到连接）绝不消费 pendingJoin（#594）。
+                driver.closeLink(peer)
+                return
+            }
             pendingJoin = nil
             connectedPeerID = peer
             targetHostPeerID = peer
@@ -1087,9 +1094,30 @@ public final class MatchRoomBluetoothClientEngine {
         }
     }
 
-    public func driverDidDisconnectLink(reason: MatchRoomBluetoothClientDropReason = .peerDisconnected,
+    /// 底层链路断开或异步建链失败回调。`peer` 为断开的对端（nil 表示调用方未指定对端，按当前链路/待入房目标处理）。
+    /// 修复 #594：尚未连上（connectedPeerID == nil）且 pendingJoin 仍在时收到匹配对端的断链，
+    /// 立即清理 pendingJoin、产出 `.linkDown` 与 `.local(.joinFailed(.noResponse))`，避免静默卡死或被迟到连接误续接。
+    public func driverDidDisconnectLink(peer: MatchRoomBluetoothPeerID? = nil,
+                                        reason: MatchRoomBluetoothClientDropReason = .peerDisconnected,
                                         at now: TimeInterval? = nil) {
         let ts = resolve(now)
+        if connectedPeerID == nil {
+            if client.stage == .entry, let pending = pendingJoin {
+                let expected = pending.targetPeer ?? targetHostPeerID
+                let matches = peer == nil || expected == nil || expected == peer
+                if matches {
+                    pendingJoin = nil
+                    targetHostPeerID = nil
+                    emit(.linkDown(reason))
+                    deliverLocalOutputs([.local(.joinFailed(.noResponse))])
+                }
+            }
+            return
+        }
+        if let peer, peer != connectedPeerID {
+            // 当前已有健康链路时，其他链路迟到的断链通知不得误杀当前连接。
+            return
+        }
         dropLinkFailClosed(reason: reason, at: ts, callCloseLink: false)
     }
 
@@ -1629,11 +1657,11 @@ public final class MatchRoomBluetoothSimulatedBus {
         let now = clock.now()
         if let firstDriver = drivers[first] {
             firstDriver.hostEngine?.driverDidDisconnectPeer(second, at: now)
-            firstDriver.clientEngine?.driverDidDisconnectLink(reason: .peerDisconnected, at: now)
+            firstDriver.clientEngine?.driverDidDisconnectLink(peer: second, reason: .peerDisconnected, at: now)
         }
         if let secondDriver = drivers[second] {
             secondDriver.hostEngine?.driverDidDisconnectPeer(first, at: now)
-            secondDriver.clientEngine?.driverDidDisconnectLink(reason: .peerDisconnected, at: now)
+            secondDriver.clientEngine?.driverDidDisconnectLink(peer: first, reason: .peerDisconnected, at: now)
         }
         for channel in channels {
             if let channelID = channel.channel(for: first) {
@@ -1680,7 +1708,7 @@ public final class MatchRoomBluetoothSimulatedBus {
             for remote in affectedPeers {
                 if let remoteDriver = drivers[remote] {
                     remoteDriver.hostEngine?.driverDidDisconnectPeer(peer, at: now)
-                    remoteDriver.clientEngine?.driverDidDisconnectLink(reason: .peerDisconnected, at: now)
+                    remoteDriver.clientEngine?.driverDidDisconnectLink(peer: peer, reason: .peerDisconnected, at: now)
                     remoteDriver.multilinkConnections[peer]?.values.forEach {
                         $0.driverDidDisconnectLink(reason: .peerDisconnected, at: now)
                     }
@@ -1825,7 +1853,7 @@ public final class MatchRoomBluetoothSimulatedBus {
         let now = clock.now()
         if let targetDriver = drivers[target] {
             targetDriver.hostEngine?.driverDidDisconnectPeer(initiator, at: now)
-            targetDriver.clientEngine?.driverDidDisconnectLink(reason: .peerDisconnected, at: now)
+            targetDriver.clientEngine?.driverDidDisconnectLink(peer: initiator, reason: .peerDisconnected, at: now)
             targetDriver.legacyMultilinkConnection(for: initiator)?
                 .driverDidDisconnectLink(reason: .peerDisconnected, at: now)
         }

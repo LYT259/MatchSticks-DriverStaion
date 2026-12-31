@@ -122,7 +122,8 @@ int32_t           mds_ble_client_step(mds_ble_client_t *handle);
 
 int32_t mds_ble_client_on_discover(mds_ble_client_t *handle, uint64_t peer_id, const uint8_t *meta_bytes, size_t meta_len);
 int32_t mds_ble_client_on_connect(mds_ble_client_t *handle, uint64_t peer_id);
-int32_t mds_ble_client_on_disconnect(mds_ble_client_t *handle, uint8_t reason_code);
+/* peer_id identifies the disconnected peer; pass 0 when unspecified. reason_code: 0=peerDisconnected, 1=explicitDisconnect. */
+int32_t mds_ble_client_on_disconnect(mds_ble_client_t *handle, uint64_t peer_id, uint8_t reason_code);
 int32_t mds_ble_client_on_fragment(mds_ble_client_t *handle, uint64_t peer_id, const uint8_t *bytes, size_t len);
 int32_t mds_ble_client_on_ready_to_write(mds_ble_client_t *handle);
 int32_t mds_ble_client_on_adapter_state(mds_ble_client_t *handle, uint8_t state);

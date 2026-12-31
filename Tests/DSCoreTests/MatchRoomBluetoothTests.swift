@@ -507,6 +507,46 @@ func matchRoomBluetoothDiscoveryUUIDAndMetaTests() {
     }
 }
 
+/// 异步建链驱动替身：`openLink` 只返回受理结果，连接/断链回调由测试显式驱动（模拟 macOS / Windows #551 异步建链）。
+private final class AsyncOpenMockDriver: MatchRoomBluetoothDriver {
+    let topology: MatchRoomBluetoothTopology
+    var adapterState: MatchRoomBluetoothAdapterState = .poweredOn
+    var canActivelyDisconnectPeer: Bool
+    var openLinkResult = true
+    var openedPeers: [MatchRoomBluetoothPeerID] = []
+    var closedPeers: [MatchRoomBluetoothPeerID] = []
+    var writtenFragments: [(Data, MatchRoomBluetoothPeerID)] = []
+    var advertisingActive = false
+    var scanningActive = false
+
+    init(topology: MatchRoomBluetoothTopology, canActivelyDisconnectPeer: Bool = true) {
+        self.topology = topology
+        self.canActivelyDisconnectPeer = canActivelyDisconnectPeer
+    }
+
+    func startAdvertising(serviceUUID: MatchRoomBluetoothUUID, meta: MatchRoomBluetoothMeta) -> Bool {
+        advertisingActive = true
+        return adapterState == .poweredOn
+    }
+    func stopAdvertising() { advertisingActive = false }
+    func startScanning(serviceUUID: MatchRoomBluetoothUUID) -> Bool {
+        scanningActive = true
+        return adapterState == .poweredOn
+    }
+    func stopScanning() { scanningActive = false }
+    func openLink(to peer: MatchRoomBluetoothPeerID) -> Bool {
+        guard openLinkResult else { return false }
+        openedPeers.append(peer)
+        return true
+    }
+    func closeLink(_ peer: MatchRoomBluetoothPeerID) { closedPeers.append(peer) }
+    func writeFragment(_ fragment: Data, to peer: MatchRoomBluetoothPeerID) -> MatchRoomBluetoothWriteResult {
+        writtenFragments.append((fragment, peer))
+        return .accepted
+    }
+    func negotiatedMTU(for peer: MatchRoomBluetoothPeerID) -> MatchRoomBluetoothMTU { .typicalDLE }
+}
+
 // MARK: 4. 仿真测试夹具（支持方向 A 与方向 B）
 
 private final class BluetoothSimRig {
@@ -1234,6 +1274,67 @@ func matchRoomBluetoothSimFailClosedSafetyTests() {
         check(!m1.engine.client.isReady && !m1.engine.client.isParticipating,
               "Direction B reattached member has Ready cleared and does not join active match")
     }
+
+    // 9. #594：方向 A 异步建链尚未连上就收到断链/建链失败 → 立即清 pendingJoin、明确报入房失败，
+    //    且迟到的 PeerConnected 绝不续接陈旧 pendingJoin。
+    do {
+        let drv = AsyncOpenMockDriver(topology: .hostPeripheral)
+        let eng = MatchRoomBluetoothClientEngine(
+            driver: drv,
+            random: MatchRoomRandomSource(seeded: MatchRoomSeededGenerator(seed: 0x594))
+        )
+        var out: [MatchRoomOutput] = []
+        var ev: [MatchRoomBluetoothEngineEvent] = []
+        eng.onOutput = { out.append(contentsOf: $0) }
+        eng.onEvent = { ev.append($0) }
+        let code = MatchRoomCode("654321")!
+        let hostPeer = MatchRoomBluetoothPeerID(rawValue: 501)
+
+        let firstJoinAccepted: Bool = { if case .success = eng.join(code: code, name: "Member A", targetPeer: hostPeer, at: 10) { return true }; return false }()
+        check(firstJoinAccepted
+                && drv.openedPeers == [hostPeer] && eng.connectedPeerID == nil,
+              "#594 precondition: openLink accepted asynchronously, link not yet connected")
+        eng.driverDidDisconnectLink(peer: hostPeer, reason: .peerDisconnected, at: 10.1)
+        check(eng.client.stage == .entry
+                && out.contains { if case .local(.joinFailed) = $0 { return true }; return false },
+              "#594 failed-to-connect disconnect produces explicit joinFailed output and stays at entry")
+        check(ev.contains { if case .linkDown = $0 { return true }; return false },
+              "#594 failed-to-connect disconnect emits linkDown diagnostic event")
+
+        out.removeAll()
+        ev.removeAll()
+        eng.driverDidConnectLink(hostPeer, at: 10.5)
+        check(eng.client.stage == .entry && out.isEmpty && drv.closedPeers.contains(hostPeer),
+              "#594 late PeerConnected after failed open is closed and never resumes stale pendingJoin")
+
+        // 其他对端的断链与连接都不能误清/误用本次 pendingJoin；目标对端随后连上仍可正常入房。
+        let drv2 = AsyncOpenMockDriver(topology: .hostPeripheral)
+        let eng2 = MatchRoomBluetoothClientEngine(driver: drv2)
+        var out2: [MatchRoomOutput] = []
+        eng2.onOutput = { out2.append(contentsOf: $0) }
+        let otherPeer = MatchRoomBluetoothPeerID(rawValue: 999)
+        _ = eng2.join(code: code, name: "Member A", targetPeer: hostPeer, at: 30)
+        eng2.driverDidDisconnectLink(peer: otherPeer, reason: .peerDisconnected, at: 30.1)
+        eng2.driverDidConnectLink(otherPeer, at: 30.2)
+        check(out2.isEmpty && eng2.client.stage == .entry && drv2.closedPeers.contains(otherPeer),
+              "#594 disconnect/connect from a different peer neither clears pendingJoin nor consumes it")
+        eng2.driverDidConnectLink(hostPeer, at: 30.3)
+        check(eng2.client.stage == .joining && eng2.connectedPeerID == hostPeer,
+              "#594 target peer can still connect normally after unrelated peer callbacks")
+
+        // 已连上健康链路时，别的链路迟到的断链不能误杀当前链路。
+        eng2.driverDidDisconnectLink(peer: otherPeer, reason: .peerDisconnected, at: 30.4)
+        check(eng2.connectedPeerID == hostPeer, "#594 stale disconnect for other peer never drops current connected link")
+
+        // 同步 openLink 返回 false 的旧路径仍然报 linkOpenFailed 且不残留状态。
+        let syncDrv = AsyncOpenMockDriver(topology: .hostPeripheral)
+        syncDrv.openLinkResult = false
+        let syncEng = MatchRoomBluetoothClientEngine(driver: syncDrv)
+        let syncFailedLinkOpen: Bool = { if case .failure(.linkOpenFailed) = syncEng.join(code: code, name: "M", targetPeer: hostPeer, at: 20) { return true }; return false }()
+        check(syncFailedLinkOpen
+                && syncEng.client.stage == .entry,
+              "#594 synchronous openLink=false still returns linkOpenFailed cleanly")
+    }
 }
 
 // MARK: 9. Stage P1 原型 C ABI（DSCoreBluetoothProtoFFI）跨平台回归
@@ -1459,7 +1560,7 @@ func matchRoomBluetoothProtoFFITests() {
     }
 
     // 断链触发 fail-closed disableAndAbort 经 C ABI JSON 输出
-    _ = mds_ble_client_on_disconnect(client, 0)
+    _ = mds_ble_client_on_disconnect(client, 1, 0)
     check(wire.clientOutputs.contains { $0.contains("\"kind\":\"disableAndAbort\"") && $0.contains("\"reason\":\"hostLost\"") },
           "C ABI disconnect delivers disableAndAbort(hostLost) JSON (got \(wire.clientOutputs))")
 
@@ -1568,5 +1669,84 @@ func matchRoomBluetoothProtoFFITests() {
         check(mds_ble_host_on_scan_stopped(host, 1) == 0
                 && wire.hostEvents.count == hostEventsBefore,
               "#603 scan stop on non-scanning direction A host is a no-op (advertisedUUID untouched)")
+    }
+
+    // #594：mds_ble_client_on_disconnect 带 peer_id 精确对号——建链未连上即断链立即报入房失败，拒绝陈旧/异端连接续接
+    do {
+        final class DiscBox {
+            var closed: [UInt64] = []
+            var outputs: [String] = []
+            var events: [String] = []
+        }
+        let dbox = DiscBox()
+        let dctx = Unmanaged.passUnretained(dbox).toOpaque()
+        let ch = mds_ble_client_new(
+            dctx, 0, 0x5940_0001,
+            { _, _, _, _ in 1 }, { _ in },
+            { _, _ in 1 }, { _ in },
+            { _, _ in 1 }, // openLink 异步受理：不在这里回调 on_connect
+            { ctx, peer in
+                if let ctx { Unmanaged<DiscBox>.fromOpaque(ctx).takeUnretainedValue().closed.append(peer) }
+            },
+            { _, _, _, _ in 0 }, { _, _ in 244 },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<DiscBox>.fromOpaque(ctx).takeUnretainedValue().outputs.append(String(cString: json))
+            },
+            { ctx, json in
+                guard let ctx, let json else { return }
+                Unmanaged<DiscBox>.fromOpaque(ctx).takeUnretainedValue().events.append(String(cString: json))
+            })
+        guard let ch else {
+            check(false, "#594 C ABI client handle created")
+            return
+        }
+        defer { mds_ble_client_free(ch) }
+
+        func cStage() -> String {
+            guard let p = mds_ble_client_status_json(ch) else { return "" }
+            defer { mds_ble_free_string(p) }
+            return String(cString: p)
+        }
+
+        check("654321".withCString { mds_ble_client_start_discovery(ch, $0, nil) } == 0, "#594 client discovery started")
+        var metaBuf = [UInt8](repeating: 0, count: 64)
+        let mlen = "Host 594".withCString { mds_ble_encode_room_meta(0, $0, &metaBuf, metaBuf.count) }
+        check(mlen > 0, "#594 RoomMeta encoded")
+        _ = metaBuf.withUnsafeBytes { raw in
+            mds_ble_client_on_discover(ch, 42, raw.bindMemory(to: UInt8.self).baseAddress, Int(mlen))
+        }
+        let jrc = "654321".withCString { code in
+            "M594".withCString { name in mds_ble_client_join(ch, code, name, 42) }
+        }
+        check(jrc == 0 && cStage().contains("\"stage\":\"entry\""), "#594 async join accepted for peer 42")
+
+        // 别的对端 43 断链/连上都与 42 的 pendingJoin 无关。
+        _ = mds_ble_client_on_disconnect(ch, 43, 0)
+        check(dbox.outputs.isEmpty, "#594 disconnect of different peer 43 does not fail pending join to peer 42")
+        _ = mds_ble_client_on_connect(ch, 43)
+        check(dbox.closed.contains(43) && cStage().contains("\"stage\":\"entry\""),
+              "#594 connect from non-target peer 43 is closed and does not consume pendingJoin")
+
+        // 目标对端 42 建链失败断链：清 pendingJoin + 报 joinFailed + 发 linkDown。
+        check(mds_ble_client_on_disconnect(ch, 42, 0) == 0, "#594 on_disconnect with peer 42 succeeds")
+        check(dbox.outputs.filter { $0.contains("\"event\":\"joinFailed\"") }.count == 1
+                && dbox.events.contains { $0.contains("\"event\":\"linkDown\"") },
+              "#594 matching peer disconnect before link-up emits exactly one joinFailed and linkDown")
+
+        // 迟到的 peer 42 连接绝不续接：被 closeLink 关掉且 stage 保持 entry、无新输出。
+        let outCount = dbox.outputs.count
+        _ = mds_ble_client_on_connect(ch, 42)
+        check(dbox.closed.last == 42 && cStage().contains("\"stage\":\"entry\"") && dbox.outputs.count == outCount,
+              "#594 late PeerConnected for failed target is closed and never resumes stale join")
+
+        // peer_id = 0（未指定对端）也仍能清理 pendingJoin 并明确报失败。
+        _ = "654321".withCString { code in
+            "M594".withCString { name in mds_ble_client_join(ch, code, name, 42) }
+        }
+        _ = mds_ble_client_on_disconnect(ch, 0, 1)
+        check(dbox.outputs.filter { $0.contains("\"event\":\"joinFailed\"") }.count == 2
+                && dbox.events.contains { $0.contains("\"reason\":\"explicitDisconnect\"") },
+              "#594 peer_id=0 unspecified disconnect still resolves pending join and preserves reasonCode")
     }
 }
