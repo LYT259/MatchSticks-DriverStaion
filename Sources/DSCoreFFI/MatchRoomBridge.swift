@@ -220,6 +220,8 @@ public struct MatchRoomConfiguration: Sendable {
     public var reconnectInterval: TimeInterval
     public var discoveryTimeout: TimeInterval
     public var clock: any MatchRoomClock
+    /// 只供只读视图记录 Unix 时间。锁内读取，注入的时钟须快速返回且不得回调桥接层。
+    public var wallClockNow: @Sendable () -> TimeInterval
     public var random: MatchRoomRandomSource
     /// 本机持久安装 UUID（测试可直接注入；为 nil 时按 deviceIDStorageURL 加载或生成内存随机 UUID）。
     public var deviceID: String?
@@ -238,7 +240,8 @@ public struct MatchRoomConfiguration: Sendable {
                 random: MatchRoomRandomSource = .system,
                 deviceID: String? = nil,
                 deviceIDStorageURL: URL? = nil,
-                localOS: RoomViewOS? = nil) {
+                localOS: RoomViewOS? = nil,
+                wallClockNow: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 }) {
         self.port = port
         self.bind = bind
         self.timings = timings
@@ -247,6 +250,7 @@ public struct MatchRoomConfiguration: Sendable {
         self.reconnectInterval = reconnectInterval ?? min(timings.heartbeatInterval, 1)
         self.discoveryTimeout = discoveryTimeout
         self.clock = clock
+        self.wallClockNow = wallClockNow
         self.random = random
         self.deviceID = deviceID
         self.deviceIDStorageURL = deviceIDStorageURL
@@ -681,7 +685,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
                 self.binding = binding.status
                 hostName = arguments.hostName
                 hostRevision = createdRevision
-                roomUpdatedAtMs = currentClockMs()
+                roomUpdatedAtMs = currentWallClockMillis()
             }
             core.roomResetLocked()
             pushEventLocked("stage", value: "hosting")
@@ -848,7 +852,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
                 self.binding = binding.status
                 hostName = hit?.hostName ?? address
                 hostRevision = 0
-                roomUpdatedAtMs = currentClockMs()
+                roomUpdatedAtMs = currentWallClockMillis()
             }
             core.roomResetLocked()
         }
@@ -1322,7 +1326,6 @@ public final class MatchRoomBridge: @unchecked Sendable {
         reconcileMatchOverLocked(core)
         reconcileConsentLocked(core)
         var status = RoomStatus()
-        let localObservation = core.roomLocalObservationLocked()
         withStateLock {
             status.lastError = lastError
             status.events = events
@@ -1401,7 +1404,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
                 localOS: localOS,
                 snapshot: rawSnapshot,
                 roomUpdatedAtMs: roomUpdatedAtMs,
-                localObservation: localObservation
+                localObservation: core.roomLocalObservationLocked(roomUpdatedAtMs: roomUpdatedAtMs)
             )
         }
         status.run = runLocked(core)
@@ -1463,7 +1466,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
                 if let rev = Self.maxRevision(in: outputs), source === host {
                     if rev > hostRevision { hostRevision = rev }
                 }
-                roomUpdatedAtMs = currentClockMs()
+                roomUpdatedAtMs = currentWallClockMillis()
             }
             for output in outputs { consume(output, core: core) }
         }
@@ -1475,14 +1478,17 @@ public final class MatchRoomBridge: @unchecked Sendable {
             if let rev = Self.maxRevision(in: outputs), rev > hostRevision {
                 hostRevision = rev
             }
-            roomUpdatedAtMs = currentClockMs()
+            roomUpdatedAtMs = currentWallClockMillis()
         }
     }
 
-    private func currentClockMs() -> UInt64 {
-        let secs = configuration.clock.now()
-        guard secs.isFinite, secs >= 0 else { return 0 }
-        return UInt64((secs * 1000).rounded())
+    /// 仅用于 v1 视图的 updatedAtMs。期限和倒计时仍只读 configuration.clock。
+    func currentWallClockMillis() -> UInt64? {
+        let seconds = configuration.wallClockNow()
+        guard seconds.isFinite, seconds >= 0 else { return nil }
+        let millis = (seconds * 1000).rounded()
+        guard millis.isFinite, millis < 0x1p64 else { return nil }
+        return UInt64(millis)
     }
 
     private static func maxRevision(in outputs: [MatchRoomOutput]) -> UInt64? {

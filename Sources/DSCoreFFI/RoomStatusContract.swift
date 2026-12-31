@@ -704,7 +704,8 @@ public enum RoomStateViewBuilder {
         let effectiveLocalID: UInt32 = localMemberID ?? (role == "host" ? MatchRoomMemberID.host.rawValue : 0)
         let hostID = snapshot.members.first(where: \.isHost)?.id.rawValue ?? MatchRoomMemberID.host.rawValue
         let roomUpdatedText = roomUpdatedAtMs.map(RoomUInt64Decimal.encode)
-        let localObsText = localObservation.updatedAtMs.map(RoomUInt64Decimal.encode) ?? roomUpdatedText
+        // v1 桥接层已为首次本机观测前的状态补上房间时间，nil 表示没有可信的时间戳。
+        let localObsText = localObservation.updatedAtMs.map(RoomUInt64Decimal.encode)
 
         let members: [RoomViewMember] = snapshot.members.map { member in
             let memberID = member.id.rawValue

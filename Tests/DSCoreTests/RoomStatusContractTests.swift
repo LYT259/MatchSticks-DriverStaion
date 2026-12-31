@@ -500,6 +500,7 @@ private func roomStatusContractLiveLoopbackAndCABITests() {
           "C ABI ds_core_room_view_json reports idle schemaVersion 2 before hosting")
 
     // 房主建房
+    let beforeCreate = Date().timeIntervalSince1970
     let createReplyText = hostBridge.roomCall("host_create", jsonArguments: "{\"hostName\":\"HostMac\",\"loopback\":true,\"port\":0}")
     guard let createReply = decodeJSONObject(createReplyText),
           (createReply["ok"] as? Bool) == true,
@@ -532,6 +533,14 @@ private func roomStatusContractLiveLoopbackAndCABITests() {
     let hostSelfConnected = (connectedView?["members"] as? [[String: Any]])?.first
     let hostRobot = hostSelfConnected?["robot"] as? [String: Any]
     let hostEmergency = hostSelfConnected?["emergency"] as? [String: Any]
+    let afterConnect = Date().timeIntervalSince1970
+    let presence = hostSelfConnected?["presence"] as? [String: Any]
+    for (field, value) in [("room", cabiAfterCreate), ("presence", presence), ("robot", hostRobot), ("emergency", hostEmergency)] {
+        let raw = value?["updatedAtMs"] as? String
+        let millis = raw.flatMap(UInt64.init)
+        check(millis.map { Double($0) >= beforeCreate * 1000 - 1 && Double($0) <= afterConnect * 1000 + 1 } == true,
+              "#628 C ABI \(field) 应输出 Unix 毫秒，实际 \(raw ?? "nil")")
+    }
     check((hostRobot?["connection"] as? String) == "connected" && (hostRobot?["linkKind"] as? String) == "unknown" &&
           (hostRobot?["evidence"] as? String) == "localDirect",
           "local robot connected reflects real DSClient commState while keeping unknown physical medium honest")

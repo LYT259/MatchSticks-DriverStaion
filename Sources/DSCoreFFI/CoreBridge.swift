@@ -198,6 +198,7 @@ public final class CoreBridge: @unchecked Sendable {
     private var estopLatched = false
     /// 本机机器人连接或急停锁存最近变更的毫秒时间戳（ADR-0031 P5 状态契约用，只在实际变更时更新）。
     private var localObservationUpdatedAtMs: UInt64?
+    private var hasLocalObservation = false
     private var heartbeatAt: Date
     private var status = Status()
     private var logRing: [String] = []
@@ -278,17 +279,18 @@ public final class CoreBridge: @unchecked Sendable {
     }
 
     /// 供 MatchRoomBridge.renderLocked 读取本机机器人与急停观测（只读，锁内调用）。
-    func roomLocalObservationLocked() -> RoomLocalObservation {
+    func roomLocalObservationLocked(roomUpdatedAtMs: UInt64?) -> RoomLocalObservation {
         RoomLocalObservation(
             robotCommState: status.commState,
             localEstopLatched: estopLatched,
-            updatedAtMs: localObservationUpdatedAtMs
+            // 只在尚无本机观测时回退。发生过变更但墙钟无效时，保留 null。
+            updatedAtMs: hasLocalObservation ? localObservationUpdatedAtMs : roomUpdatedAtMs
         )
     }
 
     private func recordLocalObservationChangeLocked() {
-        let secs = now().timeIntervalSince1970
-        localObservationUpdatedAtMs = secs.isFinite && secs >= 0 ? UInt64((secs * 1000).rounded()) : 0
+        hasLocalObservation = true
+        localObservationUpdatedAtMs = room.currentWallClockMillis()
     }
 
     /// 测试钩子：把一段房间输出直接交给桥接层，等价于传输层 onOutput 交来的那一段。
