@@ -99,27 +99,46 @@ struct IndAssertionRecord {
         guard !data.isEmpty, data.last == 10 else {
             return (nil, [("EVIDENCE-JSONL-INCOMPLETE", "assertions.jsonl empty or missing trailing newline")])
         }
-        var body = data
-        body.removeLast()
-        let rawLines = body.split(separator: 10, omittingEmptySubsequences: false)
-        var records: [IndAssertionRecord] = []
-        for (index, lineSub) in rawLines.enumerated() {
-            if lineSub.isEmpty {
-                problems.append(("EVIDENCE-JSONL-EMPTY-LINE", "assertions.jsonl line \(index + 1) is empty"))
-                continue
+        let objects: [[String: Any]]
+        let lineCount: Int
+        if let fastObjects = indFastParseJSONLObjects(data) {
+            objects = fastObjects
+            lineCount = fastObjects.count
+        } else {
+            var body = data
+            body.removeLast()
+            let rawLines = body.split(separator: 10, omittingEmptySubsequences: false)
+            lineCount = rawLines.count
+            var parsedObjs: [[String: Any]] = []
+            parsedObjs.reserveCapacity(rawLines.count)
+            for (index, lineSub) in rawLines.enumerated() {
+                if lineSub.isEmpty {
+                    problems.append(("EVIDENCE-JSONL-EMPTY-LINE", "assertions.jsonl line \(index + 1) is empty"))
+                    continue
+                }
+                let lineData = Data(lineSub)
+                guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
+                    problems.append(("EVIDENCE-ASSERTION-FIELDS", "assertions.jsonl line \(index + 1) has invalid or missing typed fields"))
+                    continue
+                }
+                parsedObjs.append(obj)
             }
-            let lineData = Data(lineSub)
-            guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                  let scenario = IndStrict.text(obj, "scenario"),
+            objects = parsedObjs
+        }
+        var records: [IndAssertionRecord] = []
+        records.reserveCapacity(objects.count)
+        for (index, obj) in objects.enumerated() {
+            guard let scenario = IndStrict.text(obj, "scenario"),
                   let ruleID = IndStrict.text(obj, "ruleID"),
                   let status = IndStrict.text(obj, "status"),
-                  ["passed", "failed", "unverified"].contains(status),
+                  (status == "passed" || status == "failed" || status == "unverified"),
                   let detail = IndStrict.text(obj, "detail"),
                   let seqArr = IndStrict.array(obj, "evidenceSeqs") else {
                 problems.append(("EVIDENCE-ASSERTION-FIELDS", "assertions.jsonl line \(index + 1) has invalid or missing typed fields"))
                 continue
             }
             var seqs: [Int] = []
+            seqs.reserveCapacity(seqArr.count)
             var seqOK = true
             for item in seqArr {
                 guard let u = EvidenceValue.unsignedInteger(item), u <= UInt64(Int.max) else { seqOK = false; break }
@@ -131,8 +150,8 @@ struct IndAssertionRecord {
             }
             records.append(IndAssertionRecord(scenario: scenario, result: IndRuleResult(ruleID, status: status, detail: detail, evidenceSeqs: seqs)))
         }
-        if let hint = expectedLineCountHint, rawLines.count != hint {
-            problems.append(("EVIDENCE-ASSERTION-COUNT-MISMATCH", "assertions.jsonl line count \(rawLines.count) != expected hint \(hint)"))
+        if let hint = expectedLineCountHint, lineCount != hint {
+            problems.append(("EVIDENCE-ASSERTION-COUNT-MISMATCH", "assertions.jsonl line count \(lineCount) != expected hint \(hint)"))
         }
         return (problems.isEmpty ? records : nil, problems)
     }
@@ -218,6 +237,55 @@ enum IndEventSchema {
     }
 }
 
+/// JSONL 批量快路径：按 RFC 8259，合法 JSON 字符串不含裸 LF（0x0A），因此无空行时将每行间 LF 替换为逗号
+/// 并包裹为 `[...]` 做一次 JSONSerialization.jsonObject 解析，与逐行解析数学等价；任一异常（空行、语法错、
+/// 非对象、单行多对象导致元素数 != 行数）立即返回 nil，由调用方回退逐行解析以保留精确行号与错误规则码。
+func indFastParseJSONLObjects(_ data: Data) -> [[String: Any]]? {
+    let bodyLen = data.count - 1
+    guard bodyLen > 0 else { return nil }
+    var buf = [UInt8](repeating: 0, count: bodyLen + 2)
+    var lineCount = 1
+    var invalid = false
+    data.withUnsafeBytes { raw in
+        guard let src = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { invalid = true; return }
+        if src[0] == 10 || src[bodyLen - 1] == 10 {
+            invalid = true
+            return
+        }
+        buf.withUnsafeMutableBufferPointer { dstBuf in
+            guard let dst = dstBuf.baseAddress else { invalid = true; return }
+            dst[0] = 0x5B // '['
+            var i = 0
+            var prevLF = false
+            while i < bodyLen {
+                let b = src[i]
+                if b == 10 {
+                    if prevLF { invalid = true; return }
+                    dst[i + 1] = 0x2C // ','
+                    lineCount += 1
+                    prevLF = true
+                } else {
+                    dst[i + 1] = b
+                    prevLF = false
+                }
+                i &+= 1
+            }
+            dst[bodyLen + 1] = 0x5D // ']'
+        }
+    }
+    guard !invalid else { return nil }
+    let arrayData = Data(buf)
+    guard let parsed = try? JSONSerialization.jsonObject(with: arrayData) as? [Any],
+          parsed.count == lineCount else { return nil }
+    var out: [[String: Any]] = []
+    out.reserveCapacity(lineCount)
+    for item in parsed {
+        guard let obj = item as? [String: Any] else { return nil }
+        out.append(obj)
+    }
+    return out
+}
+
 enum IndEventJSONL {
     static func serialize(_ events: [IndTraceEvent]) -> Data {
         var data = Data()
@@ -236,9 +304,33 @@ enum IndEventJSONL {
         guard data.last == 10 else {
             return ([], [("EVIDENCE-TRAILING-LINE-INCOMPLETE", "events.jsonl does not end with newline (partial last line)")])
         }
+        if let fastObjects = indFastParseJSONLObjects(data) {
+            events.reserveCapacity(fastObjects.count)
+            for (index, obj) in fastObjects.enumerated() {
+                guard let seq = IndStrict.int(obj, "seq"), let scenario = IndStrict.text(obj, "scenario"),
+                      let scope = IndStrict.int(obj, "scope"), let simTime = EvidenceValue.timestamp(obj["simTimeNs"]),
+                      let type = IndStrict.text(obj, "type") else {
+                    problems.append(("EVIDENCE-EVENT-HEADER-FIELDS", "events.jsonl line \(index + 1) header fields invalid/missing"))
+                    continue
+                }
+                var fields = obj
+                fields.removeValue(forKey: "seq")
+                fields.removeValue(forKey: "scenario")
+                fields.removeValue(forKey: "scope")
+                fields.removeValue(forKey: "simTimeNs")
+                fields.removeValue(forKey: "type")
+                let event = IndTraceEvent(seq: seq, scenario: scenario, scope: scope, simTimeNs: simTime, type: type, fields: fields)
+                if let schemaErr = IndEventSchema.validate(event, lineIndex: index + 1) {
+                    problems.append(("EVIDENCE-EVENT-SCHEMA", schemaErr))
+                }
+                events.append(event)
+            }
+            return (events, problems)
+        }
         var body = data
         body.removeLast()
         let rawLines = body.split(separator: 10, omittingEmptySubsequences: false)
+        events.reserveCapacity(rawLines.count)
         for (index, lineSub) in rawLines.enumerated() {
             if lineSub.isEmpty {
                 problems.append(("EVIDENCE-JSONL-EMPTY-LINE", "events.jsonl line \(index + 1) is empty"))
@@ -293,11 +385,26 @@ enum IndRunIdentity {
         liveIdentity
     }
 
-    private static let liveIdentity: (sha: String, source: String) = resolveGitSHA(
+    private static let liveSourceTree: (sha: String, source: String) = resolveSourceTreeGitSHA(
         sourceFilePath: #filePath,
-        cwd: FileManager.default.currentDirectoryPath,
-        env: ProcessInfo.processInfo.environment
+        executablePath: nil
     )
+
+    /// 进程内共享的源码树提交身份（只扫描一次 .git/index 与 blob 哈希，供 IndRunIdentity 与 P1IndSHA 复用）。
+    static func cachedSourceTreeGitSHA() -> (sha: String, source: String) {
+        liveSourceTree
+    }
+
+    private static let liveIdentity: (sha: String, source: String) = {
+        let env = ProcessInfo.processInfo.environment
+        if let forced = env["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA"], isHexSHA(forced) {
+            return (forced.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), "env-explicit")
+        }
+        if let gh = env["GITHUB_SHA"], isHexSHA(gh) {
+            return (gh.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), "github-actions-env")
+        }
+        return liveSourceTree
+    }()
 
     /// 证据提交身份：显式 MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA 与 GITHUB_SHA 最高优先；否则只看源码树（sourceFilePath 上溯）。
     /// cwd 形参仅为兼容既有调用签名保留，绝不用于查找 Git 工作树或借用其提交；找不到可靠归属时返回 ("unknown", "unavailable")。
@@ -666,9 +773,18 @@ enum IndRunIdentity {
 
 /// 零依赖纯 Swift SHA-1（RFC 3174），仅用于离线比对 git blob 哈希，避免引入平台 CryptoKit / 外部 git 进程依赖。
 private struct IndPureSHA1 {
-    private var state: [UInt32] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0]
+    private var s0: UInt32 = 0x67452301
+    private var s1: UInt32 = 0xEFCDAB89
+    private var s2: UInt32 = 0x98BADCFE
+    private var s3: UInt32 = 0x10325476
+    private var s4: UInt32 = 0xC3D2E1F0
     private var pending: [UInt8] = []
+    private var w: [UInt32] = [UInt32](repeating: 0, count: 80)
     private var byteCount: UInt64 = 0
+
+    init() {
+        pending.reserveCapacity(64)
+    }
 
     mutating func update(_ data: Data) {
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
@@ -685,14 +801,12 @@ private struct IndPureSHA1 {
             pending.append(contentsOf: UnsafeBufferPointer(start: ptr, count: take))
             offset += take
             if pending.count == 64 {
-                let block = pending
-                compress(block)
+                compressPending()
                 pending.removeAll(keepingCapacity: true)
             }
         }
         while offset + 64 <= count {
-            let block = Array(UnsafeBufferPointer(start: ptr.advanced(by: offset), count: 64))
-            compress(block)
+            compressPointer(ptr.advanced(by: offset))
             offset += 64
         }
         if offset < count {
@@ -704,54 +818,81 @@ private struct IndPureSHA1 {
         let bitLength = byteCount &* 8
         pending.append(0x80)
         if pending.count > 56 {
-            pending.append(contentsOf: [UInt8](repeating: 0, count: 64 - pending.count))
-            let block = pending
-            compress(block)
+            while pending.count < 64 { pending.append(0) }
+            compressPending()
             pending.removeAll(keepingCapacity: true)
         }
-        pending.append(contentsOf: [UInt8](repeating: 0, count: 56 - pending.count))
+        while pending.count < 56 { pending.append(0) }
         var lenBE = bitLength.bigEndian
         withUnsafeBytes(of: &lenBE) { pending.append(contentsOf: $0) }
-        let lastBlock = pending
-        compress(lastBlock)
+        compressPending()
         pending.removeAll(keepingCapacity: true)
-        var out: [UInt8] = []
-        out.reserveCapacity(20)
-        for word in state {
-            out.append(UInt8((word >> 24) & 0xFF))
-            out.append(UInt8((word >> 16) & 0xFF))
-            out.append(UInt8((word >> 8) & 0xFF))
-            out.append(UInt8(word & 0xFF))
-        }
+        var out = [UInt8](repeating: 0, count: 20)
+        let words = (s0, s1, s2, s3, s4)
+        out[0] = UInt8((words.0 >> 24) & 0xFF); out[1] = UInt8((words.0 >> 16) & 0xFF)
+        out[2] = UInt8((words.0 >> 8) & 0xFF);  out[3] = UInt8(words.0 & 0xFF)
+        out[4] = UInt8((words.1 >> 24) & 0xFF); out[5] = UInt8((words.1 >> 16) & 0xFF)
+        out[6] = UInt8((words.1 >> 8) & 0xFF);  out[7] = UInt8(words.1 & 0xFF)
+        out[8] = UInt8((words.2 >> 24) & 0xFF); out[9] = UInt8((words.2 >> 16) & 0xFF)
+        out[10] = UInt8((words.2 >> 8) & 0xFF); out[11] = UInt8(words.2 & 0xFF)
+        out[12] = UInt8((words.3 >> 24) & 0xFF); out[13] = UInt8((words.3 >> 16) & 0xFF)
+        out[14] = UInt8((words.3 >> 8) & 0xFF); out[15] = UInt8(words.3 & 0xFF)
+        out[16] = UInt8((words.4 >> 24) & 0xFF); out[17] = UInt8((words.4 >> 16) & 0xFF)
+        out[18] = UInt8((words.4 >> 8) & 0xFF); out[19] = UInt8(words.4 & 0xFF)
         return out
     }
 
-    private mutating func compress(_ block: [UInt8]) {
-        var w = [UInt32](repeating: 0, count: 80)
-        for i in 0..<16 {
-            let b = i * 4
-            w[i] = (UInt32(block[b]) << 24) | (UInt32(block[b + 1]) << 16) | (UInt32(block[b + 2]) << 8) | UInt32(block[b + 3])
+    private mutating func compressPending() {
+        let local = pending
+        local.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            compressPointer(base)
         }
-        for i in 16..<80 {
-            w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
-        }
-        var a = state[0], b = state[1], c = state[2], d = state[3], e = state[4]
-        for i in 0..<80 {
-            let f: UInt32, k: UInt32
-            switch i {
-            case 0..<20: f = (b & c) | (~b & d); k = 0x5A827999
-            case 20..<40: f = b ^ c ^ d; k = 0x6ED9EBA1
-            case 40..<60: f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC
-            default: f = b ^ c ^ d; k = 0xCA62C1D6
-            }
-            let temp = rotl(a, 5) &+ f &+ e &+ k &+ w[i]
-            e = d; d = c; c = rotl(b, 30); b = a; a = temp
-        }
-        state[0] &+= a; state[1] &+= b; state[2] &+= c; state[3] &+= d; state[4] &+= e
     }
 
-    private func rotl(_ x: UInt32, _ n: UInt32) -> UInt32 {
-        (x << n) | (x >> (32 - n))
+    private mutating func compressPointer(_ block: UnsafePointer<UInt8>) {
+        var a = s0, b = s1, c = s2, d = s3, e = s4
+        w.withUnsafeMutableBufferPointer { wBuf in
+            guard let wp = wBuf.baseAddress else { return }
+            var i = 0
+            while i < 16 {
+                let o = i &* 4
+                wp[i] = (UInt32(block[o]) << 24) | (UInt32(block[o &+ 1]) << 16)
+                    | (UInt32(block[o &+ 2]) << 8) | UInt32(block[o &+ 3])
+                i &+= 1
+            }
+            while i < 80 {
+                let x = wp[i &- 3] ^ wp[i &- 8] ^ wp[i &- 14] ^ wp[i &- 16]
+                wp[i] = (x << 1) | (x >> 31)
+                i &+= 1
+            }
+            i = 0
+            while i < 20 {
+                let f = (b & c) | (~b & d)
+                let temp = ((a << 5) | (a >> 27)) &+ f &+ e &+ 0x5A827999 &+ wp[i]
+                e = d; d = c; c = (b << 30) | (b >> 2); b = a; a = temp
+                i &+= 1
+            }
+            while i < 40 {
+                let f = b ^ c ^ d
+                let temp = ((a << 5) | (a >> 27)) &+ f &+ e &+ 0x6ED9EBA1 &+ wp[i]
+                e = d; d = c; c = (b << 30) | (b >> 2); b = a; a = temp
+                i &+= 1
+            }
+            while i < 60 {
+                let f = (b & c) | (b & d) | (c & d)
+                let temp = ((a << 5) | (a >> 27)) &+ f &+ e &+ 0x8F1BBCDC &+ wp[i]
+                e = d; d = c; c = (b << 30) | (b >> 2); b = a; a = temp
+                i &+= 1
+            }
+            while i < 80 {
+                let f = b ^ c ^ d
+                let temp = ((a << 5) | (a >> 27)) &+ f &+ e &+ 0xCA62C1D6 &+ wp[i]
+                e = d; d = c; c = (b << 30) | (b >> 2); b = a; a = temp
+                i &+= 1
+            }
+        }
+        s0 &+= a; s1 &+= b; s2 &+= c; s3 &+= d; s4 &+= e
     }
 }
 

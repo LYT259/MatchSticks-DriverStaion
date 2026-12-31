@@ -85,7 +85,9 @@ fi
 # 子进程先收尾、临时文件清理完再释放端口锁；信号与异常退出由 EXIT trap 触发同一清理。
 CORE_RUN_LOG=""
 CORE_PROBE_DIR=""
+CORE_SHARD_DIR=""
 CORE_CHILD_PID=""
+CORE_CHILD_PIDS=()
 CORE_RESOLVED_BACKUP=""
 LINUX_CACHE_LOCK_HELD=""
 LINUX_CACHE_LOCK_OWNER=""
@@ -101,20 +103,36 @@ release_linux_cache_lock() {
     LINUX_CACHE_LOCK_HELD=""
     LINUX_CACHE_LOCK_OWNER=""
 }
-cleanup_test_core() {
-    if [ -n "${CORE_CHILD_PID:-}" ]; then
-        kill -TERM "$CORE_CHILD_PID" 2>/dev/null || true
-        local i=0
-        while [ "$i" -lt 15 ] && kill -0 "$CORE_CHILD_PID" 2>/dev/null; do
-            sleep 0.2
-            i=$((i + 1))
+core_terminate_pids() {
+    local pids=() p i=0 alive=0
+    [ -n "${CORE_CHILD_PID:-}" ] && pids+=("$CORE_CHILD_PID")
+    for p in ${CORE_CHILD_PIDS[@]+"${CORE_CHILD_PIDS[@]}"}; do
+        [ -n "$p" ] && pids+=("$p")
+    done
+    [ "${#pids[@]}" -gt 0 ] || return 0
+    for p in "${pids[@]}"; do
+        kill -TERM "$p" 2>/dev/null || true
+    done
+    while [ "$i" -lt 15 ]; do
+        alive=0
+        for p in "${pids[@]}"; do
+            if kill -0 "$p" 2>/dev/null; then alive=1; break; fi
         done
-        if kill -0 "$CORE_CHILD_PID" 2>/dev/null; then
-            kill -KILL "$CORE_CHILD_PID" 2>/dev/null || true
+        [ "$alive" -eq 0 ] && break
+        sleep 0.2
+        i=$((i + 1))
+    done
+    for p in "${pids[@]}"; do
+        if kill -0 "$p" 2>/dev/null; then
+            kill -KILL "$p" 2>/dev/null || true
         fi
-        wait "$CORE_CHILD_PID" 2>/dev/null || true
-        CORE_CHILD_PID=""
-    fi
+        wait "$p" 2>/dev/null || true
+    done
+    CORE_CHILD_PID=""
+    CORE_CHILD_PIDS=()
+}
+cleanup_test_core() {
+    core_terminate_pids
     if [ -n "${CORE_RESOLVED_BACKUP:-}" ]; then
         if [ ! -f Package.resolved ] && [ -f "$CORE_RESOLVED_BACKUP" ]; then
             cp "$CORE_RESOLVED_BACKUP" Package.resolved 2>/dev/null || true
@@ -125,6 +143,9 @@ cleanup_test_core() {
     release_linux_cache_lock || true
     if [ -n "${CORE_RUN_LOG:-}" ]; then
         rm -f "$CORE_RUN_LOG" 2>/dev/null || true
+    fi
+    if [ -n "${CORE_SHARD_DIR:-}" ]; then
+        rm -rf -- "$CORE_SHARD_DIR" 2>/dev/null || true
     fi
     if [ -n "${CORE_PROBE_DIR:-}" ]; then
         rm -rf -- "$CORE_PROBE_DIR" 2>/dev/null || true
@@ -276,9 +297,9 @@ fi
 run_dscoretests() {
     if [ -n "$EXEC" ]; then
         if [ -n "$CORE_EXTRA_LD_PATH" ]; then
-            LD_LIBRARY_PATH="${CORE_EXTRA_LD_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$EXEC"
+            LD_LIBRARY_PATH="${CORE_EXTRA_LD_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$EXEC" "$@"
         else
-            "$EXEC"
+            "$EXEC" "$@"
         fi
     else
         swift run DSCoreTests ${CONFIG[@]+"${CONFIG[@]}"}
@@ -287,7 +308,273 @@ run_dscoretests() {
 core_now_ms
 core_emit_metric "pre_lock_build_and_exit_guard" "$((CORE_NOW_MS - CORE_BUILD_START_MS))" || true
 
-# 拿锁覆盖端口预检到清理结束；锁内构建已挪走，临近启动时现场复查固定端口。
+# 防止外部残留的 lane/shard 环境变量导致漏跑全量：test-core.sh 自己编排双车道，绝不接受调用方缩容。
+unset MATCHSTICKS_DRIVER_STAION_TEST_LANE MATCHSTICKS_DRIVER_STAION_TEST_SHARD
+
+# 快速过滤探针（不跑网络套件、毫秒级，也不碰固定端口）：0 匹配必须非 0 退出；已知纯编解码套件必须命中并通过。
+# 直接验证本次构建出的真实 DSCoreTests，防止运行器自身退回「空跑也退出 0」（#428）。
+CORE_PROBE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-test-core-probe.XXXXXX")"
+# 防止 --filter 被静默忽略（#607）。即使回退也只会执行纯编码用例。
+if [ -n "$EXEC" ]; then
+    invalid_rc=0
+    MATCHSTICKS_DRIVER_STAION_TEST_ONLY=controlPacketGoldenMin run_dscoretests --filter localization \
+        > "$CORE_PROBE_DIR/invalid.out" 2>&1 || invalid_rc=$?
+    if [ "$invalid_rc" -ne 64 ] || ! grep -q 'scripts/test-core.sh' "$CORE_PROBE_DIR/invalid.out"; then
+        echo "DSCoreTests 必须在运行前拒绝 --filter 并提示带锁入口（#607）" >&2
+        matchsticks_exit_guard_exit 1
+    fi
+fi
+set +e
+MATCHSTICKS_DRIVER_STAION_TEST_ONLY="__mds_zero_match_probe_428__" run_dscoretests > "$CORE_PROBE_DIR/zero.out" 2>&1
+ZERO_PROBE_RC=$?
+set -e
+if [ "$ZERO_PROBE_RC" -eq 0 ]; then
+    echo "test-core.sh: 过滤探针失败——0 套件匹配时 DSCoreTests 仍退出 0（拒绝空跑假绿，#428）：" >&2
+    tail -n 10 "$CORE_PROBE_DIR/zero.out" >&2
+    matchsticks_exit_guard_exit 1
+fi
+
+set +e
+MATCHSTICKS_DRIVER_STAION_TEST_ONLY="controlPacketGoldenMin" run_dscoretests > "$CORE_PROBE_DIR/one.out" 2>&1
+ONE_PROBE_RC=$?
+set -e
+if [ "$ONE_PROBE_RC" -ne 0 ] || ! grep -q '^  PASS  controlPacketGoldenMin$' "$CORE_PROBE_DIR/one.out" || ! grep -Eq '^[0-9]+ checks, 0 failures$' "$CORE_PROBE_DIR/one.out"; then
+    echo "test-core.sh: 过滤探针失败——controlPacketGoldenMin 未正常匹配并通过（rc=${ONE_PROBE_RC}，#428）：" >&2
+    tail -n 15 "$CORE_PROBE_DIR/one.out" >&2
+    matchsticks_exit_guard_exit 1
+fi
+
+core_default_workers() {
+    local cpus=4
+    if [ "$PLATFORM" = "macOS" ]; then
+        cpus="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+        [ "$cpus" -gt 4 ] && cpus=4
+    elif [ "$PLATFORM" = "Linux" ]; then
+        cpus="$(nproc 2>/dev/null || echo 4)"
+        [ "$cpus" -gt 4 ] && cpus=4
+    elif [ "$PLATFORM" = "Windows" ]; then
+        cpus="${NUMBER_OF_PROCESSORS:-4}"
+        [ "$cpus" -gt 4 ] && cpus=4
+    fi
+    case "$cpus" in ''|*[!0-9]*) cpus=2 ;; esac
+    [ "$cpus" -lt 1 ] && cpus=1
+    printf '%s\n' "$cpus"
+}
+
+CORE_WORKERS="${MATCHSTICKS_DS_CORE_WORKERS:-$(core_default_workers)}"
+case "$CORE_WORKERS" in ''|*[!0-9]*) CORE_WORKERS=1 ;; esac
+[ "$CORE_WORKERS" -lt 1 ] && CORE_WORKERS=1
+
+raw_filter="${MATCHSTICKS_DRIVER_STAION_TEST_ONLY-}"
+IS_FULL_RUN=1
+case "$raw_filter" in
+    *[![:space:]]*) IS_FULL_RUN=0 ;;
+esac
+
+USE_TWO_LANE=0
+if [ "$IS_FULL_RUN" -eq 1 ] && [ "$CORE_WORKERS" -gt 1 ] && [ -n "$EXEC" ]; then
+    lanes_out="$(MATCHSTICKS_DRIVER_STAION_TEST_ONLY=controlPacketGoldenMin run_dscoretests --supports-lanes 2>/dev/null | tr -d '\r' || true)"
+    if [ "$lanes_out" = "lanes:pure,fixed-port" ]; then
+        USE_TWO_LANE=1
+    fi
+fi
+
+parse_run_log() { # $1=log_file -> sets PARSED_CHECKS PARSED_FAILURES PARSED_PASS_SUITES PARSED_FAIL_SUITES
+    local log_file="$1" summary_line rest
+    PARSED_CHECKS=0
+    PARSED_FAILURES=-1
+    PARSED_PASS_SUITES="$(tr -d '\r' < "$log_file" | grep -E -c '^  PASS  ' || true)"
+    PARSED_FAIL_SUITES="$(tr -d '\r' < "$log_file" | grep -E -c '^  FAIL  ' || true)"
+    summary_line="$(tr -d '\r' < "$log_file" | grep -E '^[0-9]+ checks, [0-9]+ failures$' | tail -n 1 || true)"
+    if [ -z "$summary_line" ]; then
+        return 1
+    fi
+    PARSED_CHECKS="${summary_line%% checks,*}"
+    rest="${summary_line#* checks, }"
+    PARSED_FAILURES="${rest%% failures}"
+    return 0
+}
+
+FULL_MIN_CHECKS=10000
+FULL_MIN_SUITES=200
+COVERAGE_LINE_PREFIX="== test-core.sh [$PLATFORM]"
+COVERAGE_LINE_SUFFIX="（覆盖：DSCore 协议/控制环/安全/日志/映射/迁移/双语/WebUI/SocketCompat/联机房间/AI 只读 CLI；不含 macOS App/UI/E2E）=="
+
+core_now_ms
+CORE_TOTAL_RUN_START_MS="$CORE_NOW_MS"
+
+if [ "$USE_TWO_LANE" -eq 1 ]; then
+    # 双车道执行（ADR-0035）：
+    #   1) 纯内存计算车道（pure）：零固定端口、零 socket，在拿端口锁之前按 CORE_WORKERS 路并行执行；
+    #   2) 固定端口车道（fixed-port）：拿机器级端口锁后单进程串行执行，锁持有时间缩短一个量级。
+    CORE_SHARD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-test-core-shards.XXXXXX")"
+    echo "== 双车道运行：pure ${CORE_WORKERS} 路并行（锁外） + fixed-port 串行（锁内）=="
+    core_now_ms
+    PURE_START_MS="$CORE_NOW_MS"
+    CORE_CHILD_PIDS=()
+    PURE_RCS=()
+    i=1
+    while [ "$i" -le "$CORE_WORKERS" ]; do
+        shard_log="$CORE_SHARD_DIR/pure-${i}.log"
+        if [ "$PLATFORM" = "macOS" ] && [ "${MATCHSTICKS_DS_BUILD_NICE:-10}" -gt 0 ] 2>/dev/null && command -v nice >/dev/null 2>&1; then
+            if [ -n "$CORE_EXTRA_LD_PATH" ]; then
+                LD_LIBRARY_PATH="${CORE_EXTRA_LD_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                MATCHSTICKS_DRIVER_STAION_TEST_LANE=pure \
+                MATCHSTICKS_DRIVER_STAION_TEST_SHARD="${i}/${CORE_WORKERS}" \
+                    nice -n "${MATCHSTICKS_DS_BUILD_NICE:-10}" "$EXEC" > "$shard_log" 2>&1 &
+            else
+                MATCHSTICKS_DRIVER_STAION_TEST_LANE=pure \
+                MATCHSTICKS_DRIVER_STAION_TEST_SHARD="${i}/${CORE_WORKERS}" \
+                    nice -n "${MATCHSTICKS_DS_BUILD_NICE:-10}" "$EXEC" > "$shard_log" 2>&1 &
+            fi
+        else
+            if [ -n "$CORE_EXTRA_LD_PATH" ]; then
+                LD_LIBRARY_PATH="${CORE_EXTRA_LD_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                MATCHSTICKS_DRIVER_STAION_TEST_LANE=pure \
+                MATCHSTICKS_DRIVER_STAION_TEST_SHARD="${i}/${CORE_WORKERS}" \
+                    "$EXEC" > "$shard_log" 2>&1 &
+            else
+                MATCHSTICKS_DRIVER_STAION_TEST_LANE=pure \
+                MATCHSTICKS_DRIVER_STAION_TEST_SHARD="${i}/${CORE_WORKERS}" \
+                    "$EXEC" > "$shard_log" 2>&1 &
+            fi
+        fi
+        CORE_CHILD_PIDS+=("$!")
+        i=$((i + 1))
+    done
+
+    PURE_FAILED=0
+    PURE_CHECKS=0
+    PURE_PASS_SUITES=0
+    PURE_FAIL_SUITES=0
+    idx=0
+    while [ "$idx" -lt "${#CORE_CHILD_PIDS[@]}" ]; do
+        shard_num=$((idx + 1))
+        pid="${CORE_CHILD_PIDS[$idx]}"
+        shard_rc=0
+        set +e
+        wait "$pid"
+        shard_rc=$?
+        set -e
+        PURE_RCS+=("$shard_rc")
+        idx=$((idx + 1))
+    done
+    CORE_CHILD_PIDS=()
+    core_now_ms
+    core_emit_metric "dscoretests_pure_parallel" "$((CORE_NOW_MS - PURE_START_MS))" || true
+
+    i=1
+    while [ "$i" -le "$CORE_WORKERS" ]; do
+        shard_log="$CORE_SHARD_DIR/pure-${i}.log"
+        shard_rc="${PURE_RCS[$((i - 1))]}"
+        echo "-- pure 分片 ${i}/${CORE_WORKERS}（rc=${shard_rc}）--"
+        cat "$shard_log"
+        if [ "$shard_rc" -ne 0 ]; then
+            PURE_FAILED="$shard_rc"
+        else
+            if ! parse_run_log "$shard_log"; then
+                echo "test-core.sh: pure 分片 ${i}/${CORE_WORKERS} 退出 0 但缺少结果行（拒绝假绿，#428）" >&2
+                PURE_FAILED=1
+            elif [ "$PARSED_FAILURES" != "0" ] || [ "$PARSED_FAIL_SUITES" -ne 0 ] || [ "$PARSED_PASS_SUITES" -lt 1 ]; then
+                echo "test-core.sh: pure 分片 ${i}/${CORE_WORKERS} 结果异常（checks=${PARSED_CHECKS}, failures=${PARSED_FAILURES}, pass=${PARSED_PASS_SUITES}, fail=${PARSED_FAIL_SUITES}）" >&2
+                PURE_FAILED=1
+            else
+                PURE_CHECKS=$((PURE_CHECKS + PARSED_CHECKS))
+                PURE_PASS_SUITES=$((PURE_PASS_SUITES + PARSED_PASS_SUITES))
+                PURE_FAIL_SUITES=$((PURE_FAIL_SUITES + PARSED_FAIL_SUITES))
+            fi
+        fi
+        i=$((i + 1))
+    done
+    if [ "$PURE_FAILED" -ne 0 ]; then
+        echo "${COVERAGE_LINE_PREFIX} 退出码 ${PURE_FAILED}${COVERAGE_LINE_SUFFIX}"
+        matchsticks_exit_guard_exit "$PURE_FAILED"
+    fi
+
+    # 仅在进入固定端口车道时持锁，极大缩短同机多会话等待窗口。
+    matchsticks_test_port_lock_acquire "test-core.sh"
+    busy="$(ports_busy)"
+    if [ -n "$busy" ]; then
+        if [ "$PORT_WAIT" -gt 0 ]; then
+            echo "test-core.sh: 测试端口被占用，最多等待 ${PORT_WAIT}s（只读探测，不抢占）：" >&2
+            echo "$busy" >&2
+            waited=0
+            quiet=0
+            while [ $waited -lt "$PORT_WAIT" ]; do
+                sleep 2; waited=$((waited + 2))
+                busy="$(ports_busy)"
+                if [ -z "$busy" ]; then
+                    quiet=$((quiet + 1))
+                    [ "$quiet" -ge 2 ] && break
+                else
+                    quiet=0
+                fi
+            done
+        fi
+        if [ -n "$busy" ]; then
+            echo "test-core.sh: UDP 1150/1110 或 TCP 1740 被其他进程占用（如下），DSClient 固定绑定 1150，无法并行：" >&2
+            echo "$busy" >&2
+            echo "  处置：等占用者结束，或设置 MATCHSTICKS_DS_TEST_PORT_WAIT=<秒数> 让本脚本等待；不得强杀他人进程。" >&2
+            exit 3
+        fi
+    fi
+
+    CORE_RUN_LOG="$(mktemp "${TMPDIR:-/tmp}/matchsticks-test-core-run.XXXXXX")"
+    core_now_ms
+    FIXED_START_MS="$CORE_NOW_MS"
+    set +e
+    if [ -n "$CORE_EXTRA_LD_PATH" ]; then
+        LD_LIBRARY_PATH="${CORE_EXTRA_LD_PATH}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        MATCHSTICKS_DRIVER_STAION_TEST_LANE=fixed-port \
+            "$EXEC" > "$CORE_RUN_LOG" 2>&1 &
+    else
+        MATCHSTICKS_DRIVER_STAION_TEST_LANE=fixed-port \
+            "$EXEC" > "$CORE_RUN_LOG" 2>&1 &
+    fi
+    CORE_CHILD_PID=$!
+    wait "$CORE_CHILD_PID"
+    RC=$?
+    CORE_CHILD_PID=""
+    echo "-- fixed-port 车道（rc=${RC}）--"
+    cat "$CORE_RUN_LOG"
+    cat_rc=$?
+    if [ "$RC" -eq 0 ] && [ "$cat_rc" -ne 0 ]; then
+        RC="$cat_rc"
+    fi
+    set -e
+    core_now_ms
+    core_emit_metric "dscoretests_fixed_port" "$((CORE_NOW_MS - FIXED_START_MS))" || true
+    core_emit_metric "dscoretests_run" "$((CORE_NOW_MS - CORE_TOTAL_RUN_START_MS))" || true
+
+    if [ "$RC" -ne 0 ]; then
+        echo "${COVERAGE_LINE_PREFIX} 退出码 ${RC}${COVERAGE_LINE_SUFFIX}"
+        matchsticks_exit_guard_exit "$RC"
+    fi
+    if ! parse_run_log "$CORE_RUN_LOG"; then
+        echo "test-core.sh: fixed-port 车道退出 0 但缺少「<N> checks, <M> failures」结果行（拒绝假绿，#428）" >&2
+        matchsticks_exit_guard_exit 1
+    fi
+    if [ "$PARSED_FAILURES" != "0" ] || [ "$PARSED_FAIL_SUITES" -ne 0 ] || [ "$PARSED_PASS_SUITES" -lt 1 ]; then
+        echo "test-core.sh: fixed-port 车道结果异常（checks=${PARSED_CHECKS}, failures=${PARSED_FAILURES}, pass=${PARSED_PASS_SUITES}, fail=${PARSED_FAIL_SUITES}）" >&2
+        matchsticks_exit_guard_exit 1
+    fi
+
+    result_checks=$((PURE_CHECKS + PARSED_CHECKS))
+    pass_suites=$((PURE_PASS_SUITES + PARSED_PASS_SUITES))
+    fail_suites=$((PURE_FAIL_SUITES + PARSED_FAIL_SUITES))
+    printf '\n%s checks, 0 failures\n' "$result_checks"
+    printf 'matched suites: %s (pure=%s across %s shards, fixed-port=%s)\n' \
+        "$pass_suites" "$PURE_PASS_SUITES" "$CORE_WORKERS" "$PARSED_PASS_SUITES"
+
+    if [ "$result_checks" -lt "$FULL_MIN_CHECKS" ] || [ "$pass_suites" -lt "$FULL_MIN_SUITES" ] || [ "$fail_suites" -ne 0 ]; then
+        echo "test-core.sh: 全量汇总未达下限（${result_checks} checks，PASS 套件 ${pass_suites}，FAIL 套件 ${fail_suites}；要求 checks≥${FULL_MIN_CHECKS}、PASS 套件≥${FULL_MIN_SUITES}）" >&2
+        matchsticks_exit_guard_exit 1
+    fi
+
+    echo "${COVERAGE_LINE_PREFIX} 退出码 0${COVERAGE_LINE_SUFFIX}"
+else
+
+# 单进程回退路径（局部过滤 / MATCHSTICKS_DS_CORE_WORKERS=1 / 非车道化运行器）：拿锁覆盖端口预检到清理结束。
 matchsticks_test_port_lock_acquire "test-core.sh"
 busy="$(ports_busy)"
 if [ -n "$busy" ]; then
@@ -316,39 +603,6 @@ if [ -n "$busy" ]; then
     fi
 fi
 
-# 快速过滤探针（不跑网络套件、毫秒级）：0 匹配必须非 0 退出；已知纯编解码套件必须命中并通过。
-# 直接验证本次构建出的真实 DSCoreTests，防止运行器自身退回「空跑也退出 0」（#428）。
-CORE_PROBE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/matchsticks-test-core-probe.XXXXXX")"
-# 防止 --filter 被静默忽略（#607）。即使回退也只会执行纯编码用例。
-if [ -n "$EXEC" ]; then
-    invalid_rc=0
-    MATCHSTICKS_DRIVER_STAION_TEST_ONLY=controlPacketGoldenMin "$EXEC" --filter localization \
-        > "$CORE_PROBE_DIR/invalid.out" 2>&1 || invalid_rc=$?
-    if [ "$invalid_rc" -ne 64 ] || ! grep -q 'scripts/test-core.sh' "$CORE_PROBE_DIR/invalid.out"; then
-        echo "DSCoreTests 必须在运行前拒绝 --filter 并提示带锁入口（#607）" >&2
-        matchsticks_exit_guard_exit 1
-    fi
-fi
-set +e
-MATCHSTICKS_DRIVER_STAION_TEST_ONLY="__mds_zero_match_probe_428__" run_dscoretests > "$CORE_PROBE_DIR/zero.out" 2>&1
-ZERO_PROBE_RC=$?
-set -e
-if [ "$ZERO_PROBE_RC" -eq 0 ]; then
-    echo "test-core.sh: 过滤探针失败——0 套件匹配时 DSCoreTests 仍退出 0（拒绝空跑假绿，#428）：" >&2
-    tail -n 10 "$CORE_PROBE_DIR/zero.out" >&2
-    matchsticks_exit_guard_exit 1
-fi
-
-set +e
-MATCHSTICKS_DRIVER_STAION_TEST_ONLY="controlPacketGoldenMin" run_dscoretests > "$CORE_PROBE_DIR/one.out" 2>&1
-ONE_PROBE_RC=$?
-set -e
-if [ "$ONE_PROBE_RC" -ne 0 ] || ! grep -q '^  PASS  controlPacketGoldenMin$' "$CORE_PROBE_DIR/one.out" || ! grep -Eq '^[0-9]+ checks, 0 failures$' "$CORE_PROBE_DIR/one.out"; then
-    echo "test-core.sh: 过滤探针失败——controlPacketGoldenMin 未正常匹配并通过（rc=${ONE_PROBE_RC}，#428）：" >&2
-    tail -n 15 "$CORE_PROBE_DIR/one.out" >&2
-    matchsticks_exit_guard_exit 1
-fi
-
 CORE_RUN_LOG="$(mktemp "${TMPDIR:-/tmp}/matchsticks-test-core-run.XXXXXX")"
 core_now_ms
 CORE_RUN_START_MS="$CORE_NOW_MS"
@@ -375,45 +629,41 @@ set -e
 core_now_ms
 core_emit_metric "dscoretests_run" "$((CORE_NOW_MS - CORE_RUN_START_MS))" || true
 
-COVERAGE_LINE="== test-core.sh [$PLATFORM] 退出码 ${RC}（覆盖：DSCore 协议/控制环/安全/日志/映射/迁移/双语/WebUI/SocketCompat/联机房间/AI 只读 CLI；不含 macOS App/UI/E2E）=="
+COVERAGE_LINE="${COVERAGE_LINE_PREFIX} 退出码 ${RC}${COVERAGE_LINE_SUFFIX}"
 if [ "$RC" -ne 0 ]; then
     echo "$COVERAGE_LINE"
     matchsticks_exit_guard_exit "$RC"
 fi
 
 # 二进制以 0 退出仍核对结果行、PASS/FAIL 套件行与全量下限，防止空跑或抽样冒充全量（#428）
-summary_line="$(grep -E '^[0-9]+ checks, [0-9]+ failures$' "$CORE_RUN_LOG" | tail -n 1 || true)"
-pass_suites="$(grep -E -c '^  PASS  ' "$CORE_RUN_LOG" || true)"
-fail_suites="$(grep -E -c '^  FAIL  ' "$CORE_RUN_LOG" || true)"
-if [ -z "$summary_line" ]; then
+if ! parse_run_log "$CORE_RUN_LOG"; then
     echo "test-core.sh: DSCoreTests 退出 0，但缺少「<N> checks, <M> failures」结果行（拒绝假绿，#428）" >&2
     matchsticks_exit_guard_exit 1
 fi
-result_checks="${summary_line%% checks,*}"
-result_rest="${summary_line#* checks, }"
-result_failures="${result_rest%% failures}"
+result_checks="$PARSED_CHECKS"
+result_failures="$PARSED_FAILURES"
+pass_suites="$PARSED_PASS_SUITES"
+fail_suites="$PARSED_FAIL_SUITES"
 if [ "$result_failures" != "0" ] || [ "$fail_suites" -ne 0 ]; then
-    echo "test-core.sh: 结果行或套件行含失败（${summary_line}，FAIL 套件 ${fail_suites}），按失败处理" >&2
+    echo "test-core.sh: 结果行或套件行含失败（${result_checks} checks, ${result_failures} failures，FAIL 套件 ${fail_suites}），按失败处理" >&2
     matchsticks_exit_guard_exit 1
 fi
 
-FULL_MIN_CHECKS=10000
-FULL_MIN_SUITES=200
-raw_filter="${MATCHSTICKS_DRIVER_STAION_TEST_ONLY-}"
 case "$raw_filter" in
     *[![:space:]]*)
         if [ "$pass_suites" -lt 1 ]; then
-            echo "test-core.sh: 过滤运行未匹配到任何 PASS 套件（${summary_line}），拒绝空跑假绿（#428）" >&2
+            echo "test-core.sh: 过滤运行未匹配到任何 PASS 套件（${result_checks} checks, 0 failures），拒绝空跑假绿（#428）" >&2
             matchsticks_exit_guard_exit 1
         fi
         ;;
     *)
         if [ "$result_checks" -lt "$FULL_MIN_CHECKS" ] || [ "$pass_suites" -lt "$FULL_MIN_SUITES" ]; then
-            echo "test-core.sh: 全量结果未达下限（${summary_line}，PASS 套件 ${pass_suites}；要求 checks≥${FULL_MIN_CHECKS}、PASS 套件≥${FULL_MIN_SUITES}），空跑/抽样不得冒充全量（#428）" >&2
+            echo "test-core.sh: 全量结果未达下限（${result_checks} checks，PASS 套件 ${pass_suites}；要求 checks≥${FULL_MIN_CHECKS}、PASS 套件≥${FULL_MIN_SUITES}），空跑/抽样不得冒充全量（#428）" >&2
             matchsticks_exit_guard_exit 1
         fi
         ;;
 esac
 
 echo "$COVERAGE_LINE"
+fi
 matchsticks_exit_guard_finish

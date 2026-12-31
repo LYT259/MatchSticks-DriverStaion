@@ -623,14 +623,26 @@ enum IndGlobalRules {
             if e.type == "netWrite" {
                 if let item = e.int("itemID") { writesByItem[item] = e }
                 if let hex = e.text("bytesHex"), let digest = e.text("payloadDigest") {
-                    let bytes = indHexToBytes(hex)
-                    if indDigest(bytes) != digest {
+                    let computedDigest: String
+                    let byteLen: Int
+                    let decoded: Result<IndEnvelope, IndEnvelopeDecodeError>
+                    if let cachedDigest = view.digestFor(e), let cachedEnv = view.envelopeResult(for: e) {
+                        computedDigest = cachedDigest
+                        byteLen = hex.utf8.count / 2
+                        decoded = cachedEnv
+                    } else {
+                        let bytes = indHexToBytes(hex)
+                        computedDigest = indDigest(bytes)
+                        byteLen = bytes.count
+                        decoded = IndEnvelopeCodec.decode(bytes)
+                    }
+                    if computedDigest != digest {
                         return .fail(id, "netWrite payloadDigest != digest(bytes) at seq \(e.seq)", seqs: [e.seq])
                     }
-                    if let byteCount = e.uint("byteCount"), byteCount != UInt64(bytes.count) {
+                    if let byteCount = e.uint("byteCount"), byteCount != UInt64(byteLen) {
                         return .fail(id, "netWrite byteCount mismatch at seq \(e.seq)", seqs: [e.seq])
                     }
-                    if case .success(let env) = IndEnvelopeCodec.decode(bytes) {
+                    if case .success(let env) = decoded {
                         if let msgKind = e.text("msgKind"), msgKind != env.kind.label {
                             return .fail(id, "netWrite msgKind \(msgKind) != decoded \(env.kind.label) at seq \(e.seq)", seqs: [e.seq])
                         }
@@ -656,7 +668,7 @@ enum IndGlobalRules {
                 if source.text("bytesHex") != hex {
                     return .fail(id, "netDeliver bytes differ from source at seq \(e.seq)", seqs: [e.seq, source.seq])
                 }
-                if let pd = e.text("payloadDigest"), pd != indDigest(indHexToBytes(hex)) {
+                if let pd = e.text("payloadDigest"), pd != (view.digestFor(e) ?? indDigest(indHexToBytes(hex))) {
                     return .fail(id, "netDeliver payloadDigest mismatch at seq \(e.seq)", seqs: [e.seq])
                 }
                 if source.text("linkKind") != kind || source.uint("linkInstanceID") != inst {
@@ -703,7 +715,7 @@ enum IndGlobalRules {
     private static func estopSafetyFirst(_ view: IndSliceView) -> IndRuleResult {
         let id = "G-ESTOP-SAFETY-FIRST"
         // 1) 发起端：originTrigger 所在作用域内，失能→锁存→中止全部先于任何网络写或阻塞写入口
-        for milestone in view.events where milestone.type == "estopMilestone" && milestone.text("stage") == "originTrigger" {
+        for milestone in view.eventsOfType("estopMilestone") where milestone.text("stage") == "originTrigger" {
             let sid = milestone.scope
             let family = view.familyEvents(sid)
             let incidentID = milestone.text("incidentID")
@@ -847,7 +859,7 @@ enum IndGlobalRules {
 
     private static func remoteNeverEnables(_ view: IndSliceView) -> IndRuleResult {
         let id = "G-REMOTE-NEVER-ENABLES"
-        for e in view.events where e.type == "safetyOutput" && e.text("kind") == "enable" {
+        for e in view.eventsOfType("safetyOutput") where e.text("kind") == "enable" {
             if view.scopes.hasEnclosingScope(e.scope, kind: "deliver") || view.scopes.hasEnclosingScope(e.scope, kind: "linkEvent") {
                 return .fail(id, "enable emitted synchronously inside network/link handling scope at seq \(e.seq)", seqs: [e.seq])
             }
@@ -857,7 +869,7 @@ enum IndGlobalRules {
 
     private static func noReadyWhileEstopOrUnassigned(_ view: IndSliceView) -> IndRuleResult {
         let id = "G-NO-READY-WHILE-ESTOP-OR-UNASSIGNED"
-        for e in view.events where e.type == "nodeState" {
+        for e in view.eventsOfType("nodeState") {
             let isReady = e.flag("isReady") ?? false
             let latched = (e.flag("estopLatched") ?? false) || (e.flag("sutEstopLatched") ?? false)
             let stationWrap = IndStrict.optionalInt(e.fields, "station")
@@ -875,7 +887,7 @@ enum IndGlobalRules {
     private static func freshnessProof(_ view: IndSliceView, ctx: IndRuleContext) -> IndRuleResult {
         let id = "G-FRESHNESS-ONLY-VALID-PROOF"
         var issuedHb: [UInt32: [UInt64: [UInt64: UInt64]]] = [:]
-        for e in view.events where e.type == "netWrite" {
+        for e in view.eventsOfType("netWrite") {
             guard let nodeRaw = e.uint("node"), let env = view.envelopeFor(e),
                   case .heartbeat(let hb) = env.payload else { continue }
             let node = UInt32(truncatingIfNeeded: nodeRaw)
@@ -894,9 +906,8 @@ enum IndGlobalRules {
             if e.type == "msgDecision", e.text("decision") == "joinAccepted", let nodeRaw = e.uint("node"), let att = e.uint("attachmentID") {
                 hostAttachmentOnMember[UInt32(truncatingIfNeeded: nodeRaw)] = att
             }
-            if e.type == "nodeState", let nodeRaw = e.uint("node"), nodeRaw <= UInt32.max,
-               let snap = IndNodeSnapshot.fromTraceFields(e.fields) {
-                lastSeenSnap[UInt32(nodeRaw)] = snap
+            if e.type == "nodeState", let snap = view.snapshotAtSeq(e.seq) {
+                lastSeenSnap[snap.memberID] = snap
                 continue
             }
             guard e.type == "netDeliver" else { continue }
@@ -967,7 +978,7 @@ enum IndGlobalRules {
     private static func dedupLateConsistency(_ view: IndSliceView) -> IndRuleResult {
         let id = "G-DEDUP-LATE-CONSISTENCY"
         var seenDigestByKeyNode: [String: String] = [:]
-        for e in view.events where e.type == "netDeliver" {
+        for e in view.eventsOfType("netDeliver") {
             guard let toRaw = e.uint("to"), toRaw <= UInt32.max,
                   case .success(let env)? = view.envelopeResult(for: e) else { continue }
             if env.kind == .emergency { continue }
@@ -1012,9 +1023,10 @@ enum IndGlobalRules {
     private static func dedupOneApplied(_ view: IndSliceView) -> IndRuleResult {
         let id = "G-DEDUP-ONE-APPLIED-PER-KEY"
         var appliedCounts: [String: Int] = [:]
-        for e in view.events where e.type == "msgDecision" {
+        for e in view.eventsOfType("msgDecision") {
             guard let node = e.uint("node"), let key = e.text("messageKey"), let decision = e.text("decision") else { continue }
-            let executes = ["applied", "freshHeartbeat", "joinAccepted", "joinRequestAccepted", "reconnectAccepted"].contains(decision)
+            let executes = decision == "applied" || decision == "freshHeartbeat" || decision == "joinAccepted"
+                || decision == "joinRequestAccepted" || decision == "reconnectAccepted"
             if executes {
                 let compound = "\(node):\(key)"
                 appliedCounts[compound, default: 0] += 1
@@ -1029,7 +1041,7 @@ enum IndGlobalRules {
     private static func revisionMonotonic(_ view: IndSliceView) -> IndRuleResult {
         let id = "G-REVISION-MONOTONIC"
         var lastRev: [UInt32: UInt64] = [:]
-        for e in view.events where e.type == "nodeState" {
+        for e in view.eventsOfType("nodeState") {
             guard let nodeRaw = e.uint("node"), let rev = e.uint("revision") else { continue }
             let node = UInt32(truncatingIfNeeded: nodeRaw)
             if let prev = lastRev[node], rev < prev {
@@ -1048,7 +1060,8 @@ enum IndGlobalRules {
 
     private static func roomLinksMatch(_ view: IndSliceView) -> IndRuleResult {
         let id = "G-ROOMLINKS-MATCH-LINKS"
-        for e in view.events where e.type == "nodeState" {
+        let nonHostMembers = view.nodeCreatedOffset.keys.filter { $0 != 1 }
+        for e in view.eventsOfType("nodeState") {
             if e.flag("alive") == false { continue }
             guard let nodeRaw = e.uint("node"), let rawLinks = e.fields["roomLinks"] as? [Any] else { continue }
             let node = UInt32(truncatingIfNeeded: nodeRaw)
@@ -1074,21 +1087,18 @@ enum IndGlobalRules {
                 seenPairs.insert(pair)
             }
             // 与链路可用性时间线对账：roomLinks 的 (peer, kind) 集合须等于当前可用房间链路集合
-            let expected = view.links.availableLinks(forPairFrom: node, to: node == 1 ? 0 : 1, atSeq: e.seq)
             if node == 1 {
-                let expectedSet = Set(IndLinkKind.allCases.flatMap { k -> Set<String> in
-                    var out: Set<String> = []
-                    for m in view.nodeCreatedOffset.keys where m != 1 {
-                        if view.links.availableLinks(forPairFrom: 1, to: m, atSeq: e.seq).contains(where: { $0.kind == k }) {
-                            out.insert("\(m):\(k.rawValue)")
-                        }
+                var expectedSet: Set<String> = []
+                for m in nonHostMembers {
+                    for avail in view.links.availableLinks(forPairFrom: 1, to: m, atSeq: e.seq) {
+                        expectedSet.insert("\(m):\(avail.kind.rawValue)")
                     }
-                    return out
-                })
+                }
                 if seenPairs != expectedSet {
                     return .fail(id, "host roomLinks \(seenPairs.sorted()) != link availability \(expectedSet.sorted()) at seq \(e.seq)", seqs: [e.seq])
                 }
             } else {
+                let expected = view.links.availableLinks(forPairFrom: node, to: 1, atSeq: e.seq)
                 let expectedSet = Set(expected.map { "1:\($0.kind.rawValue)" })
                 if seenPairs != expectedSet {
                     return .fail(id, "member \(node) roomLinks \(seenPairs.sorted()) != available \(expectedSet.sorted()) at seq \(e.seq)", seqs: [e.seq])
@@ -1102,7 +1112,7 @@ enum IndGlobalRules {
         let id = "G-ROBOT-REPORT-LOCAL-ONLY"
         var lastConn: [UInt32: String] = [:]
         var lastKind: [UInt32: String] = [:]
-        for e in view.events where e.type == "nodeState" {
+        for e in view.eventsOfType("nodeState") {
             guard let nodeRaw = e.uint("node"), let conn = e.text("robotConnection"), let kind = e.text("robotLinkKind") else { continue }
             let node = UInt32(truncatingIfNeeded: nodeRaw)
             if kind != "ethernet" && kind != "wifi" && kind != "unknown" {
@@ -1124,10 +1134,10 @@ enum IndGlobalRules {
         let id = "G-ROUTE-CRITICAL-AND-PRIORITY"
         var groups: [String: [IndTraceEvent]] = [:]
         var outcomesByItem: [Int: Bool] = [:]
-        for e in view.events where e.type == "netWriteOutcome" {
+        for e in view.eventsOfType("netWriteOutcome") {
             if let item = e.int("itemID"), let acc = e.flag("acceptedByLink") { outcomesByItem[item] = acc }
         }
-        for e in view.events where e.type == "netWrite" {
+        for e in view.eventsOfType("netWrite") {
             guard let from = e.uint("node"), let to = e.uint("to") else { continue }
             if from != 1 && to != 1 {
                 return .fail(id, "star topology member \(from) wrote room message directly to member \(to) at seq \(e.seq)", seqs: [e.seq])
@@ -1246,20 +1256,24 @@ extension IndGlobalRules {
         // 每次本机 estopLatch 配对其前最近的 disable 与其后最近的 abortMatch（同一锁存段内），再核对本机发出的该 incident 的所有网络写都排在安全输出之后
         let outputs = view.eventsOfType("safetyOutput")
         let latches = outputs.filter { $0.text("kind") == "estopLatch" }
+        var emergencyWritesByNodeInc: [String: [IndTraceEvent]] = [:]
+        if !latches.isEmpty {
+            for w in view.eventsOfType("netWrite") where w.seq > 0 {
+                guard let node = w.uint("node"),
+                      let env = view.envelopeFor(w), env.kind == .emergency,
+                      case .incident(let inc, _) = env.payload else { continue }
+                emergencyWritesByNodeInc["\(node)|\(inc.canonicalString)", default: []].append(w)
+            }
+        }
         var checkedWrites = 0
         for latch in latches {
             guard let node = latch.uint("node"), let incID = latch.text("incidentID") else { continue }
-            let disableBefore = outputs.last(where: { $0.type == "safetyOutput" && $0.uint("node") == node && $0.text("kind") == "disable" && $0.seq < latch.seq })
-            let abortAfter = outputs.first(where: { $0.type == "safetyOutput" && $0.uint("node") == node && $0.text("kind") == "abortMatch" && $0.seq > latch.seq })
+            let disableBefore = outputs.last(where: { $0.uint("node") == node && $0.text("kind") == "disable" && $0.seq < latch.seq })
+            let abortAfter = outputs.first(where: { $0.uint("node") == node && $0.text("kind") == "abortMatch" && $0.seq > latch.seq })
             guard let disableSeq = disableBefore?.seq, let abortSeq = abortAfter?.seq, disableSeq < latch.seq, latch.seq < abortSeq else {
                 return .fail(id, "latch at seq \(latch.seq) lacks disable-before/abort-after pairing on node \(node)", seqs: [latch.seq])
             }
-            let writes = view.eventsOfType("netWrite").filter { w -> Bool in
-                guard w.uint("node") == node, w.seq > 0,
-                      let env = view.envelopeFor(w), env.kind == .emergency,
-                      case .incident(let inc, _) = env.payload else { return false }
-                return inc.canonicalString == incID
-            }
+            let writes = emergencyWritesByNodeInc["\(node)|\(incID)"] ?? []
             for w in writes {
                 checkedWrites += 1
                 guard w.seq > abortSeq else {
