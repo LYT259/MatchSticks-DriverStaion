@@ -1835,8 +1835,8 @@ func runAllPhase2Tests() {
     runTest("mrcClientScenario", mrcClientScenario)
     runTest("msgPackTests", msgPackTests)
     runTest("protobufLiteTests", protobufLiteTests)
-    // 以下 NT4 回环测试全部绑定 127.0.0.1:0 临时端口且无全局状态共享，归入锁外并行车道（ADR-0035）
-    inPureLane {
+    // 以下 NT4 回环测试全部绑定 127.0.0.1:0 临时端口且无全局状态共享，归入锁外 isolated 并行车道（ADR-0035）
+    inIsolatedLane {
         runTest("nt4ServerTests", nt4ServerTests)
         runTest("nt4LoopbackIsolation", nt4LoopbackIsolationTests)
         runTest("nt4LifecycleHardening", nt4LifecycleHardeningTests)

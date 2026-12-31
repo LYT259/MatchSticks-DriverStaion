@@ -35,12 +35,13 @@ ADR-0033 与 ADR-0034 落地后，常规三端全量验证仍需 34–46 分钟�
 - `scripts/test-background-performance.sh` 支持 `MATCHSTICKS_DRIVER_STAION_PERF_OBSERVE_SECONDS`（硬下限 ≥ 30s，独立运行默认 180s + 5s 尾段不变）。`validate-all.sh` 在常规 `beta` 全量默认传 `60`（App Nap 通常 10–30s 触发，60s 仍完整执行 50Hz / UI 停顿 / 看门狗 / ≥10 采样资源门禁），在 `--stable` 与 `--fresh` 保持完整 `180` 秒。
 - 缩短验证等待轮询间隔：Actions 状态轮询默认由 30s 调至 10s，dispatch 等待与端口重试由 15s/10s 调至 5s/2s；仍遵守不自动重试失败的 GitHub 纪律。
 
-### 4. `DSCoreTests` 双车道分片并行与离线验证热点优化（阶段 2）
+### 4. `DSCoreTests` 三车道分片并行与离线验证热点优化（阶段 2）
 
-- `Tests/DSCoreTests/main.swift` 增加 `--supports-lanes` 能力声明与 `MATCHSTICKS_DRIVER_STAION_TEST_LANE=all|pure|fixed-port`、`MATCHSTICKS_DRIVER_STAION_TEST_SHARD=<i>/<N>`（均 fail-closed，非法值退出 64）：
-  - **默认 fail-closed 归入 `fixed-port`**：任何新增套件未显式包入 `inPureLane { ... }` 时自动按固定端口车道在锁内串行执行。
-  - **锁外隔离并行车道（`pure`）**：仅包含零固定端口（`1110/1150/1740/12730–12732`）、零 `DSClient`/`CoreBridge`/`RadioProbe`、零 `UserDefaults`/`LanguageManager` 共享状态的纯计算及 `127.0.0.1:0` 临时端口 / `UUID()` 隔离临时目录与管道套件（覆盖 P0/P1/P2/P4 矩阵与离线复核、NT4 回环、MatchRoom 内存/传输/发现/多路 TCP+BLE、AI Phase 1/2 独立内核/CLI/IPC/无头回归、RoomBenchEvidence、手柄映射、诊断队列等）。重套件按实测耗时分三段（NT4+传输层 / `ind*` 纯计算 / AI+开放问题）做 4 路 LPT 槽位分配，数学上保证各分片互不重叠且并集严格等于全量。
-  - `scripts/test-core.sh` 在全量模式且检测到 `--supports-lanes` 时：先在锁外跑完 3 项毫秒级过滤探针，再在拿固定端口锁之前以 `MATCHSTICKS_DS_CORE_WORKERS`（默认 Mac/Linux/Windows 均不超过 4 路；Mac 上对纯计算分片附加 `nice -n 10`）并行跑完所有 `pure` 分片，逐片核对退出码、结果行、0 失败与至少 1 个 PASS 套件；全部通过后才拿固定端口锁串行跑 `fixed-port` 车道并汇总总 checks / 总 PASS 套件，仍执行 `checks ≥ 10000` 与 `PASS 套件 ≥ 200` 全量下限。固定端口锁持有时间从 14 分钟量级压至约 20–30 秒。
+- `Tests/DSCoreTests/main.swift` 增加 `--supports-lanes` 能力声明与 `MATCHSTICKS_DRIVER_STAION_TEST_LANE=all|pure|isolated|fixed-port`、`MATCHSTICKS_DRIVER_STAION_TEST_SHARD=<i>/<N>`（均 fail-closed，非法值退出 64）：
+  - **默认 fail-closed 归入 `fixed-port`**：任何新增套件未显式标记时自动按固定端口车道在锁内串行执行；固定端口（`1110/1150/1740/12730–12732`）、`DSClient`/`CoreBridge`/`RadioProbe`、`UserDefaults`/`LanguageManager` 及对微秒级线程停机敏感的竞态压测（`#268` 与 `matchRoomMultilinkTCPStopRace`）均留在 `fixed-port`。
+  - **纯内存计算车道（`pure`）**：仅包含零真实 socket、零线程停机竞态、100% 确定性的纯内存计算与离线复核套件（225 组：P0/P1/P2/P4 矩阵与离线复核、MatchRoom 内存回环/BLE/编解码/多路纯状态、RoomBenchEvidence、手柄映射、诊断队列等）。
+  - **临时端口隔离车道（`isolated`）**：仅包含零固定端口、使用 `127.0.0.1:0` 临时端口与 `UUID()` 隔离目录/管道的回环套件（NT4 回环、MatchRoom 传输/发现/多路非竞态 TCP、AI Phase 1/2 独立内核/CLI/IPC/无头回归）。
+  - `scripts/test-core.sh` 在全量模式且检测到 `--supports-lanes` 时按顺序分三段执行：**① 锁外 `pure` 并行**（`MATCHSTICKS_DS_CORE_WORKERS`，默认 ≤ 4 路，Mac 附带 `nice -n 10`）→ **② 锁外 `isolated` 并行**（`MATCHSTICKS_DS_ISOLATED_WORKERS`，Mac/Windows 默认 ≤ 4 路、≤ 4 核 Linux 默认 ≤ 2 路，且完全不与 `pure` 的高 CPU 负载重叠，消除小核主机线程调度饥饿）→ **③ 拿固定端口锁串行跑 `fixed-port`**，最后汇总总 checks / 总 PASS 套件，仍执行 `checks ≥ 10000` 与 `PASS 套件 ≥ 200` 全量下限。重套件按 4 路与 2 路双均衡 LPT 槽位映射，数学上保证全部分片互不重叠且并集严格等于全量。
 - 热点纯算法优化（零断言缩减、语义逐字节一致）：
   - `IndPureSHA1` 消除每 64 字节的堆数组分配，并与 `P1IndSHA` 同进程共享单次源码树身份扫描，消除重复全仓库 SHA-1；
   - `P1IndCRC` 改用独立 256 项查表实现（同多项式 `0x82F63B78`，仍独立于生产 `DSCore.CRC32C`）；`P1IndHex` / `indBytesToHex` / `indHexToBytes` 改用静态 ASCII UTF-8 查表；
