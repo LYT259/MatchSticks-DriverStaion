@@ -18,7 +18,8 @@ import Musl
 // nt4CloseOnceReleaseTests 钉住。只用系统分配的回环端口，不碰任何固定端口。
 //
 // 什么算失败，按归属来。权威的一项是描述符：stop() 一返回，本服务器这轮用过的监听描述符和接入的连接都得已经关掉
-// （fcntl 跟住编号，只认本进程的套接字，进程外的事影响不到它）。往同一个口上重绑、在同一个口上重启也试，这是调用方
+// （按 TCP 回环归属 + 内核套接字实例身份追踪，不认编号表象；0.5s 排空超时例外另由确定性契约自检核对）。
+// 往同一个口上重绑、在同一个口上重启也试，这是调用方
 // 实际会做的事；但端口号是系统分的，同一台机器上别的进程的套接字可能恰好拿到同一个号。绑不上、起不来的时候先查
 // 本进程在这个口上还挂没挂套接字：挂了才是没放干净；一个都没有就是别人的，只记一笔，不算失败。
 // Windows 上没有 fcntl，也没有描述符表可查：描述符那一项不量，重绑照原样判（那边的 runner 上没有别的进程在抢号）。
@@ -55,33 +56,80 @@ private func nt4StartWithRetry(_ server: NT4Server) -> UInt16? {
 }
 
 #if !os(Windows)
-/// 本服务器的一个描述符关之前的样子。关掉之后编号随时会分给别人，所以之后只按样子认，不按编号认
+#if os(Linux)
+private let nt4OwnedStreamSocketType = Int32(SOCK_STREAM.rawValue)
+#else
+private let nt4OwnedStreamSocketType = SOCK_STREAM
+#endif
+
+/// 本服务器的一个监听/接入套接字实例。归属按「TCP 流式 + 127.0.0.1 本地地址 + 角色一致 + 内核套接字实例身份」认：
+/// 同端口 UDP 套接字、绑在别的本地 IP 上的套接字不进快照；实例 close(2) 后即使 fd 编号被新套接字复用也不会误报仍开（#634）。
 private struct NT4OwnedDescriptor {
     let fd: Int32
-    let localPort: UInt16
-    let peerPort: UInt16?
+    let tokenA: UInt64
+    let tokenB: UInt64
 
-    /// 只收本地地址落在监听口上的：监听，和服务器接入的连接
-    init?(_ fd: Int32, listenerPort: UInt16) {
-        guard let local = SocketCompat.localAddress(fd), SocketCompat.port(of: local) == listenerPort else { return nil }
-        self.fd = fd
-        localPort = listenerPort
-        peerPort = SocketCompat.peerAddress(fd).map { SocketCompat.port(of: $0) }
+    /// 单次只读内核查询取当前 fd 所指套接字的实例身份；绝不 dup 套接字（dup 会多占引用计数导致真关不掉）。
+    /// Linux 用 socket inode（st_ino/st_dev，关闭或复用后必不同）；macOS 上 socket 的 fstat st_ino 恒为 0，
+    /// 改用 proc_pidfdinfo 的 insi_gencnt（TCP 表内单调递增代际号）与 soi_protocol。
+    private static func identity(of fd: Int32) -> (UInt64, UInt64)? {
+        #if os(Linux)
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { return nil }
+        return (UInt64(st.st_ino), UInt64(st.st_dev))
+        #elseif canImport(Darwin)
+        var info = socket_fdinfo()
+        let size = Int32(MemoryLayout<socket_fdinfo>.size)
+        guard proc_pidfdinfo(getpid(), fd, Int32(PROC_PIDFDSOCKETINFO), &info, size) > 0 else { return nil }
+        return (UInt64(info.psi.soi_proto.pri_in.insi_gencnt), UInt64(UInt32(info.psi.soi_protocol)))
+        #else
+        return nil
+        #endif
     }
 
-    /// 这个编号上挂的还是它
+    private static func socketType(_ fd: Int32) -> Int32? {
+        var type: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) == 0 else { return nil }
+        return type
+    }
+
+    private static func isListening(_ fd: Int32) -> Bool? {
+        var value: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, Int32(SO_ACCEPTCONN), &value, &length) == 0 else { return nil }
+        return value != 0
+    }
+
+    /// 只收本服务器回环监听（peer 为 nil 且 SO_ACCEPTCONN）和本服务器接入的连接（peer 非 nil 且非监听）
+    init?(_ fd: Int32, listenerPort: UInt16) {
+        guard Self.socketType(fd) == nt4OwnedStreamSocketType,
+              let local = SocketCompat.localAddress(fd),
+              SocketCompat.port(of: local) == listenerPort,
+              local.sin_addr.s_addr == SocketCompat.loopbackAddress(port: 0).sin_addr.s_addr,
+              let listening = Self.isListening(fd),
+              listening == (SocketCompat.peerAddress(fd) == nil),
+              let token = Self.identity(of: fd) else { return nil }
+        self.fd = fd
+        tokenA = token.0
+        tokenB = token.1
+    }
+
+    /// 这个内核套接字实例还没执行 close(2)（编号本身是否被复用不影响判定）
     var isStillOpen: Bool {
-        guard fcntl(fd, F_GETFD) >= 0, let local = SocketCompat.localAddress(fd),
-              SocketCompat.port(of: local) == localPort else { return false }
-        return SocketCompat.peerAddress(fd).map { SocketCompat.port(of: $0) } == peerPort
+        guard let token = Self.identity(of: fd) else { return false }
+        return token.0 == tokenA && token.1 == tokenB
     }
 }
 
-/// 本进程里占着这个口的套接字：本地地址落在这个口上的，也就是监听和服务器接入的连接。
-/// 测试手里的客户端对端才是这个口，不算
+/// 本进程里占着这个 TCP 口的流式套接字（同端口 UDP 不会造成 TCP bind 的 EADDRINUSE，不算挡口）
 private func nt4SocketsHolding(port: UInt16) -> [Int] {
     nt4OpenSocketDescriptors().filter { descriptor in
-        SocketCompat.localAddress(Int32(descriptor)).map { SocketCompat.port(of: $0) == port } ?? false
+        let fd = Int32(descriptor)
+        var type: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) == 0, type == nt4OwnedStreamSocketType else { return false }
+        return SocketCompat.localAddress(fd).map { SocketCompat.port(of: $0) == port } ?? false
     }.sorted()
 }
 #endif
@@ -304,7 +352,154 @@ func nt4StopReleasesListenerTests() {
     check(again.blockedByOwnSocket == 0 && again.bindFailed.isEmpty,
           "NT4 stop() 端口释放：连过客户端的每一轮，stop() 一返回同一个监听地址带地址复用当场能再绑上（\(again.judged) 轮里被本进程的套接字挡住 \(again.blockedByOwnSocket) 轮\(again.bindFailed.isEmpty ? "" : "，\(again.bindFailed.count) 轮别的错误 \(again.bindFailed)")）")
     #endif
+
+    nt4OwnedDescriptorProbeSelfChecks()
+    #if !os(Windows)
+    nt4StopDrainTimeoutContractChecks()
+    #endif
 }
+
+#if !os(Windows)
+private func nt4OwnedDescriptorProbeSelfChecks() {
+    // 1. 同端口 UDP 共存：TCP 监听已关（当场不带复用 TCP bind 成功），UDP 不应被算进 owned
+    let server = NT4Server(port: 0)
+    guard let port = nt4StartAndWait(server) else {
+        server.stop()
+        check(false, "#634 探针自检：回环 NT4 监听能起来")
+        return
+    }
+    let udp = SocketCompat.udpSocket()
+    var udpAddr = SocketCompat.loopbackAddress(port: port)
+    let udpBound = udp >= 0 && SocketCompat.bindSocket(udp, &udpAddr) == 0
+    check(udpBound, "#634 探针自检：同端口 UDP 套接字绑定成功（与 TCP 端口空间独立）")
+    let owned = nt4OpenSocketDescriptors().compactMap { NT4OwnedDescriptor(Int32($0), listenerPort: port) }
+    server.stop()
+    let tcpRebind = nt4BindProbe(port: port, reuse: false)
+    let stillOpenCount = owned.filter(\.isStillOpen).count
+    if udp >= 0 { SocketCompat.closeSocket(udp) }
+    check(tcpRebind == nil, "#634 探针自检：stop() 后监听 TCP 端口当场不带复用可绑（errno=\(String(describing: tcpRebind))）")
+    check(stillOpenCount == 0,
+          "#634 归属探针：同端口 UDP 不得混入监听/接入 TCP 描述符，stop() 后仍开着数应为 0（实得 \(stillOpenCount)）")
+
+    // 2. fd 编号复用：旧监听实例已 close(2)，编号被同端口同角色新监听占用时，旧描述符不得报仍开着
+    let fdA = SocketCompat.tcpSocket()
+    var bindA = SocketCompat.loopbackAddress(port: 0)
+    guard fdA >= 0, SocketCompat.bindSocket(fdA, &bindA) == 0, SocketCompat.listenSocket(fdA, backlog: 8) == 0 else {
+        if fdA >= 0 { SocketCompat.closeSocket(fdA) }
+        check(false, "#634 复用自检：临时监听 A 创建成功")
+        return
+    }
+    let portA = SocketCompat.localAddress(fdA).map { SocketCompat.port(of: $0) } ?? 0
+    let descA = portA > 0 ? NT4OwnedDescriptor(fdA, listenerPort: portA) : nil
+    check(descA != nil && descA?.isStillOpen == true, "#634 正对照：存活监听 A 被归属探针识别且仍开着")
+    SocketCompat.closeSocket(fdA)
+    let afterCloseA = descA?.isStillOpen ?? false
+
+    let fdB = SocketCompat.tcpSocket()
+    var bindB = SocketCompat.loopbackAddress(port: portA)
+    if fdB >= 0 { SocketCompat.setReuseAddress(fdB) }
+    let bindBOK = fdB >= 0 && SocketCompat.bindSocket(fdB, &bindB) == 0 && SocketCompat.listenSocket(fdB, backlog: 8) == 0
+    if fdB >= 0 {
+        if bindBOK && fdB != fdA { _ = dup2(fdB, fdA) }
+        if fdB != fdA { SocketCompat.closeSocket(fdB) }
+    }
+    let afterReuseB = descA?.isStillOpen ?? false
+    SocketCompat.closeSocket(fdA)
+    check(!afterCloseA, "#634 负对照：监听 A close(2) 后探针应立即报已关")
+    check(bindBOK && !afterReuseB,
+          "#634 负对照：fd 编号被同端口同角色新监听复用时，旧实例仍报未关（B 就绪=\(bindBOK)，旧探针报开着=\(afterReuseB)）")
+
+    // 3. 本地地址过滤：只绑通配地址（0.0.0.0）的套接字不算绑在 127.0.0.1 的回环监听
+    let fdW = SocketCompat.tcpSocket()
+    var bindW = SocketCompat.anyAddress(port: 0)
+    if fdW >= 0 { SocketCompat.setReuseAddress(fdW) }
+    let boundW = fdW >= 0 && SocketCompat.bindSocket(fdW, &bindW) == 0
+    let portW = fdW >= 0 ? (SocketCompat.localAddress(fdW).map { SocketCompat.port(of: $0) } ?? 0) : 0
+    let wildcardAccepted = boundW && portW > 0 && NT4OwnedDescriptor(fdW, listenerPort: portW) != nil
+    if fdW >= 0 { SocketCompat.closeSocket(fdW) }
+    check(!wildcardAccepted, "#634 归属过滤：非 127.0.0.1 本地地址（0.0.0.0）的同端口套接字不混入回环监听")
+}
+
+/// 文档允许的排空超时例外（0.5s）与「真泄漏」分开：门控停住一个监听器 withSocket，stop() 等满上限先回时，
+/// 描述符确实未 close、端口确实还占着（与 #634 当场可重绑相反）；放行门控后迟回线程完成 close(2)，
+/// 在明确有界窗口内最终释放、isReleased 变真、端口可重绑且重起监听成功。
+private func nt4StopDrainTimeoutContractChecks() {
+    final class HandleBox: @unchecked Sendable {
+        let lock = NSLock()
+        var handle: CloseOnce?
+    }
+    let box = HandleBox()
+    let registered = DispatchSemaphore(value: 0)
+    let parked = DispatchSemaphore(value: 0)
+    let gate = DispatchSemaphore(value: 0)
+    let server = NT4Server(port: 0)
+    server.listenerStartHookForTest = { stage, handle in
+        guard stage == .registered else { return }
+        box.lock.lock()
+        let first = box.handle == nil
+        if first { box.handle = handle }
+        box.lock.unlock()
+        if first { registered.signal() }
+    }
+    defer {
+        server.listenerStartHookForTest = nil
+        gate.signal()
+        server.stop()
+    }
+    guard let port = nt4StartAndWait(server) else {
+        check(false, "#634 排空契约自检：回环监听起来")
+        return
+    }
+    let gotHook = registered.wait(timeout: .now() + 2) == .success
+    box.lock.lock()
+    let handle = box.handle
+    box.lock.unlock()
+    guard gotHook, let handle else {
+        check(false, "#634 排空契约自检：拿到监听器 CloseOnce 句柄")
+        return
+    }
+
+    Thread {
+        _ = handle.withSocket { _ -> Bool in
+            parked.signal()
+            _ = gate.wait(timeout: .now() + .seconds(10))
+            return true
+        }
+    }.start()
+    let parkedOK = parked.wait(timeout: .now() + 2) == .success
+    check(parkedOK, "#634 排空契约自检：监听器上一个受控调用已停住（inFlight=1）")
+    guard parkedOK else { return }
+
+    let owned = nt4OpenSocketDescriptors().compactMap { NT4OwnedDescriptor(Int32($0), listenerPort: port) }
+    let stopBegan = Date()
+    server.stop()
+    let stopSeconds = Date().timeIntervalSince(stopBegan)
+
+    check(stopSeconds >= 0.45 && stopSeconds < 3.0,
+          "#634 排空契约：inFlight 未归零时 stop() 等满默认 0.5s 排空上限才返回（实测 \(String(format: "%.0f", stopSeconds * 1000)) ms）")
+    check(!handle.isReleased, "#634 排空契约：超时返回时 handle.isReleased 如实为假")
+    // 注意 Linux 上 retire 已对监听 fd 发过 shutdown(SHUT_RDWR)，未 close(2) 时 bind 可能已能成功；
+    // 因此这里只钉「isReleased 为假且 fd 内核实例确实仍开着」，真正的端口重绑核对放在放行 close(2) 之后
+    let openDuringDrainTimeout = owned.filter(\.isStillOpen).count
+    check(openDuringDrainTimeout > 0 && !handle.isReleased,
+          "#634 排空契约：超时返回后 close(2) 尚未执行、监听 fd 实例仍开着（开着 \(openDuringDrainTimeout) 个，isReleased=\(handle.isReleased)）")
+
+    gate.signal()
+    let releasedDeadline = Date().addingTimeInterval(5)
+    var eventuallyReleased = false
+    while Date() < releasedDeadline {
+        if handle.isReleased && owned.allSatisfy({ !$0.isStillOpen }) {
+            eventuallyReleased = true
+            break
+        }
+        usleep(10_000)
+    }
+    check(eventuallyReleased && handle.isReleased,
+          "#634 排空契约：放行后迟回线程完成 close(2)，5s 内句柄与监听实例全部释放（isReleased=\(handle.isReleased)）")
+    check(nt4BindProbe(port: port, reuse: false) == nil,
+          "#634 排空契约：最终释放后同一端口不带复用可当场重绑，无泄漏")
+}
+#endif
 
 // MARK: 快速重启时旧监听不得改写新一轮状态（#369）
 
