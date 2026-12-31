@@ -18,12 +18,33 @@ struct MainWindowDoubleClickGate: Equatable {
     let hasAttachedSheet: Bool
 
     var allowsDoubleClick: Bool {
-        clickCount == 2
-            && isHostWindow
-            && !isFullScreen
-            && isAboveContentLayoutMaxY
-            && !isInteractiveControl
-            && !hasAttachedSheet
+        Self.evaluate(
+            clickCount: clickCount,
+            isHostWindow: isHostWindow,
+            isFullScreen: isFullScreen,
+            isAboveContentLayoutMaxY: isAboveContentLayoutMaxY,
+            hasAttachedSheet: hasAttachedSheet,
+            isInteractiveControl: { isInteractiveControl }
+        )
+    }
+
+    /// 惰性短路门控：非双击、非宿主窗口、全屏、内容区或存在 sheet 时立即返回 false，
+    /// 不触发 `isInteractiveControl` 的视图遍历与命中测试（#620）。
+    static func evaluate(
+        clickCount: Int,
+        isHostWindow: Bool,
+        isFullScreen: Bool,
+        isAboveContentLayoutMaxY: Bool,
+        hasAttachedSheet: Bool,
+        isInteractiveControl: () -> Bool
+    ) -> Bool {
+        guard clickCount == 2,
+              isHostWindow,
+              !isFullScreen,
+              isAboveContentLayoutMaxY,
+              !hasAttachedSheet
+        else { return false }
+        return !isInteractiveControl()
     }
 }
 
@@ -63,6 +84,11 @@ struct MainWindowDoubleClickHandler: NSViewRepresentable {
 
 final class MainWindowDoubleClickView: NSView {
     private var monitor: Any?
+    var actionProvider: () -> MainWindowDoubleClickAction = { MainWindowDoubleClickAction.current() }
+
+    static func supportsTitlebarAccessories(in window: NSWindow) -> Bool {
+        window.styleMask.contains(.titled)
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -86,18 +112,20 @@ final class MainWindowDoubleClickView: NSView {
     }
 
     private func handle(_ event: NSEvent) -> NSEvent? {
-        guard let window else { return event }
-        let gate = MainWindowDoubleClickGate(
+        guard let window, Self.supportsTitlebarAccessories(in: window) else { return event }
+        let allowsDoubleClick = MainWindowDoubleClickGate.evaluate(
             clickCount: event.clickCount,
             isHostWindow: event.window === window,
             isFullScreen: window.styleMask.contains(.fullScreen),
             isAboveContentLayoutMaxY: event.locationInWindow.y >= window.contentLayoutRect.maxY,
-            isInteractiveControl: hasInteractiveControl(at: event.locationInWindow, in: window),
-            hasAttachedSheet: window.attachedSheet != nil
+            hasAttachedSheet: window.attachedSheet != nil,
+            isInteractiveControl: { [self] in
+                hasInteractiveControl(at: event.locationInWindow, in: window)
+            }
         )
-        guard gate.allowsDoubleClick else { return event }
+        guard allowsDoubleClick else { return event }
 
-        switch MainWindowDoubleClickAction.current() {
+        switch actionProvider() {
         case .zoom, .fillFallbackZoom:
             window.performZoom(nil)
             return nil
@@ -129,7 +157,10 @@ final class MainWindowDoubleClickView: NSView {
         return false
     }
 
-    private func knownControlViews(in window: NSWindow) -> [NSView] {
+    func knownControlViews(in window: NSWindow) -> [NSView] {
+        // AppKit 对无 `.titled` 样式的窗口访问 titlebarAccessoryViewControllers 会抛出
+        // NSInternalInconsistencyException（#620）；无标题栏窗口安全返回空数组。
+        guard Self.supportsTitlebarAccessories(in: window) else { return [] }
         let buttonTypes: [NSWindow.ButtonType] = [
             .closeButton, .miniaturizeButton, .zoomButton,
             .toolbarButton, .documentIconButton, .documentVersionsButton,
