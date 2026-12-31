@@ -134,21 +134,23 @@ IP / MAC 地址、私有网络信息、邮箱。导入与分析各做一次扫�
 
 ## 9. 生产观测接口接入清单
 
-下面是分析器需要、而生产软件目前没有导出的量。接入时只增加采集与导出，不为工具方便改协议。
+下面是分析器需要的采集与导出项。接入时只增加只读观测与落盘，不为工具方便改协议。
 
-| 接口 | 现状 | 需要补的 |
+`Sources/DSCoreFFI/RoomP7EvidenceExporter.swift` 已提供线程安全、有界内存、纯 Swift SHA-256 的 format v1 只读记录器与原子导出器（落盘 `device.json` / `events.jsonl` / `integrity.json`，并与 `scripts/room-p7/room_p7.py` 的 `validate` / `import` / `verify` 完成跨校验）。下表区分「落盘采集器已提供事件类型与导出格式」与「生产运行链路尚未挂载上报钩子」的真实边界：
+
+| 接口 | 现状 | 仍需补的 |
 |---|---|---|
-| 房间事件落盘 | `RoomStatus.events` 只有 50 条内存环，没有时间戳 | 带单调时间戳的 room / station / ready / state / match 事件写到文件 |
-| 链路与消息日志 | 没有结构化落盘 | link 状态变化；msg 收发的 kind、方向、messageID、attachmentID、revision，dup / late / conflict 标记 |
-| 急停链路观测 | 没有按键、锁存、安全输出的带时间戳记录 | key、latch、safety 事件；急停事件的收到、转发、补送 |
-| 心跳证明 | 没有新鲜证明与在线判定的记录 | heartbeat 的 hbSeq / echoSeq、presence 变化及依据 |
-| 控制包时间戳 | 只有 `tickHook` / SessionRecorder | controlOut 常开记录：enabled、mode、estop、ctlSeq |
-| 发现耗时 | 没有事件 | discovery start / hit |
-| 机器人侧观测 | 无 | robotLink 采样与 robotObs 控制字回显（需要观察端） |
-| 凭证泄漏审计 | 无 | 抓包端的 leakScan 结果 |
-| 采集端完整性 | 无 | integrity.json：SHA-256、行数、首末序号、截断与时钟异常标记 |
-| 匿名身份导出 | 无 | device.json：编号、角色、成员号、平台、构建版本与完整 SHA、时钟域 |
-| 探针机 | 无 | 独立进程定时 ping，记往返时刻 |
+| 房间事件落盘 | `RoomP7EvidenceExporter` 已支持 `room` / `station` / `ready` / `state` / `match` 与 `scenario` 标记的单调时间戳落盘；生产 `MatchRoomBridge` 尚未挂载 | 在生产房间桥接只读回调挂载上报，不阻塞控制与网络线程 |
+| 链路与消息日志 | `RoomP7EvidenceExporter` 已支持 `iface` / `link` / `badFrame` 与全部 16 类 `msg`（`dup` / `late` / `conflict`、信封键、无 `membershipID`） | 在生产多路适配器只读旁路接入事件记录 |
+| 急停链路观测 | `RoomP7EvidenceExporter` 已支持 `key` / `latch` / `safety` 与急停 `msg` 事件 | 在安全适配层只读旁路接入按键、锁存与转发观测 |
+| 心跳证明 | `RoomP7EvidenceExporter` 已支持 `heartbeat`（`hbSeq` / `echoSeq` / `revision` / `fp`）与 `presence` 事件 | 在心跳与在线判定更新处只读旁路接入 |
+| 控制包时间戳 | `RoomP7EvidenceExporter` 已支持 `controlOut`（`enabled` / `mode` / `estop` / `ctlSeq`）；生产仍只有 `tickHook` / SessionRecorder | 将 `controlOut` 只读观测接到生产发送回调 |
+| 发现耗时 | `RoomP7EvidenceExporter` 已支持 `discovery`（`start` / `hit` / `stop` / `fail`） | 在局域网 / 蓝牙发现起止点只读旁路接入 |
+| 机器人侧观测 | `RoomP7EvidenceExporter` 已支持 `robotLink` 与 `robotObs` 事件格式及 `robotObserver` 设备类型 | 生产机器人链路采样与独立观察端接入 |
+| 凭证泄漏审计 | `RoomP7EvidenceExporter` 已支持 `leakScan` 事件格式，并对写入文本做隐私红线拒收 | 抓包端单播凭证字节扫描接入 |
+| 采集端完整性 | **已落地**：`RoomP7EvidenceExporter` 原子输出 `integrity.json`（纯 Swift SHA-256、字节数、行数、首末序号、`truncated` 截断上限标记、`clockAnomalies` 时钟异常计数），通过 `room_p7.py` 跨校验 | 后续如需防导入前整包重算篡改，再补采集端签名（见第 10 节） |
+| 匿名身份导出 | **已落地**：`RoomP7EvidenceExporter` 原子输出 `device.json`（匿名 `label`、角色、成员号、三平台系统版本、构建版本与完整 40 位 SHA、接口、蓝牙角色与时钟域），拒绝主机名/UUID/凭证 | 由上层运行配置注入本次 `testRunID`、匿名编号与构建 SHA |
+| 探针机 | `RoomP7EvidenceExporter` 已支持本机 `probe` / `anchor` / `clock` 事件记录 | 独立探针进程定时 ping 并写 `prober/P0/probe.jsonl` |
 
 ## 10. 已知限制
 
