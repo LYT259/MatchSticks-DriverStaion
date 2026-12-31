@@ -53,7 +53,7 @@
 
 | type | 字段 | 说明 |
 |---|---|---|
-| `scenario` | `id` `instance` `state`=begin/end | 场景边界。分析器按它切片，按序号切，不按时间切。同一个 (id,instance) 只能各出现一次 begin/end（begin 在前、end 在后，不嵌套、不交错、不重叠、记录结束时不留未闭合）；六台标记必须一致；不一致或残缺的分析结果不得 PASS |
+| `scenario` | `id` `instance` `state`=begin/end | 场景边界。`instance` 必须是正整数（≥ 1；`0` 或负数按非法事件字段处理）。分析器按它切片，按序号切，不按时间切。同一个 (id,instance) 只能各出现一次 begin/end（begin 在前、end 在后，不嵌套、不交错、不重叠、记录结束时不留未闭合）；六台标记必须一致；不一致或残缺的分析结果不得 PASS |
 | `clock` | `domain` `probeDomain?` | 事件时钟域；探针若用另一个时钟域要写 `probeDomain` |
 | `clockAnomaly` | `detail` | 采集端自己发现的时钟异常 |
 | `probe` | `id` `dir`=rx/tx | 探针 ping 在本机的收到与回包时刻 |
@@ -120,9 +120,10 @@ IP / MAC 地址、私有网络信息、邮箱。导入与分析各做一次扫�
 不分场景的全局核对里，管「原始记录与报告对不对得上」的有：
 - `safety.wholeRecord` 把每台的整份记录按同一组安全规则扫一遍（使能只出现在在房间且局次运行期间、停机之后零使能、
   锁存只由本机人工复位解除、同一个急停事件不再次锁存）。没打场景标记、标记打错、场景之间发生的违规一样判安全类失败。
-- `evidence.unplanned` 核对证据里的场景标记是否都在计划里。计划外的标记记 INCONCLUSIVE 并点名，不悄悄跳过。
-- `evidence.boundaries` 逐台核对场景标记流：begin/end 成对、每个 (id,instance) 唯一、不嵌套、不交错、记录结束时无未闭合，
-  且标记流干净的各台之间场景顺序一致（多数投票定参考，平票取含更小编号的一组）。没有场景标记记 NOT_RUN；有任何残缺或顺序分歧记
+- `evidence.unplanned` 核对证据里的场景标记是否都在计划里，并且每个观测到的 `instance` 都落在该场景计划 `repeats` 的 `1..repeats` 内。
+  计划外的场景、超出 `repeats` 的实例（例如计划 `repeats=1` 却出现 `A04#2`）都记 INCONCLUSIVE 并点名，不悄悄跳过，也不当作合法执行。
+- `evidence.boundaries` 逐台核对场景标记流：begin/end 成对、每个 (id,instance) 唯一、不嵌套、不交错、记录结束时无未闭合；
+  各台**已成对识别**的实例序列参与跨机顺序比对（即使某台还有尾部未闭合/重复等边界问题，也不整台跳过；多数投票定参考，平票取含更小编号的一组）。没有场景标记记 NOT_RUN；有任何残缺或顺序分歧记
   INCONCLUSIVE，点名设备、场景#实例与问题（顺序不一致点名从第几个标记起分歧）。只切干净成对的标记：边界不可信的设备在该实例里不切片，
   由场景内 `evidence.coverage` 点名（INCONCLUSIVE）；分歧位置在该实例 begin 之后的设备不受连带，分歧点之前的场景实例仍可正常判 PASS。
 

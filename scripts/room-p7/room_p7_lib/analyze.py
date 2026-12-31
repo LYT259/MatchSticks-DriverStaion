@@ -118,24 +118,51 @@ def alignment_checks(ctx, bundle):
 
 def completeness_checks(ctx, plan):
     """原始记录与报告的完整性核对：证据里的每个场景标记都要在报告里有着落。
-    分析只按计划里的场景逐个做，计划外的标记（现场多跑了、编号写错了）不核对就会被悄悄跳过。"""
+    分析只按计划里的场景与实例范围逐个做：计划外的场景（现场多跑了、编号写错了）和超出计划 repeats
+    的额外实例（例如 repeats=1 却出现 #2）不核对就会被悄悄跳过，或靠多跑 / 错号拿到 PASS。"""
     cid = "evidence.unplanned"
-    planned = {entry.get("id") for entry in plan.get("scenarios", []) if isinstance(entry, dict)}
-    seen, marks = {}, 0
+    planned = {}
+    for entry in plan.get("scenarios", []):
+        if not isinstance(entry, dict):
+            continue
+        scenario_id = entry.get("id")
+        repeat = entry.get("repeats")
+        if scenario_id is not None:
+            planned[scenario_id] = repeat if isinstance(repeat, int) and repeat >= 1 else 1
+    seen, beyond, marks = {}, set(), 0
     for label, dev in ctx.usable.items():
         for e in dev.events:
             if e["type"] != "scenario":
                 continue
             marks += 1
-            if e.get("id") not in planned:
-                seen.setdefault((e.get("id"), e.get("instance")), []).append(label)
+            scenario_id, instance = e.get("id"), e.get("instance")
+            repeat = planned.get(scenario_id)
+            if repeat is None:
+                why = "计划里没有这个场景"
+            elif not (1 <= instance <= repeat):
+                why = "计划只登记 repeats=%d，允许的实例号是 1..%d" % (repeat, repeat)
+                beyond.add((scenario_id, instance))
+            else:
+                continue
+            item = seen.setdefault((scenario_id, instance), {"labels": [], "why": why})
+            item["labels"].append(label)
     if not marks:
         return [Check(cid, NOT_RUN, "证据里没有场景标记，没有可核对的")]
     order = sorted(seen, key=lambda k: (str(k[0]), k[1] or 0))
     if order:
-        items = ["%s#%s（%s）" % (sid, inst, "、".join(sorted(set(seen[(sid, inst)])))) for sid, inst in order]
-        return [Check(cid, INCONCLUSIVE, "证据里有计划之外的场景标记，报告没有分析它们：" + _join(items)
-                      + "。把它们写进计划或改正标记后再分析", metrics={"unplanned": ["%s#%s" % key for key in order]})]
+        items = []
+        for scenario_id, instance in order:
+            labels = "、".join(sorted(set(seen[(scenario_id, instance)]["labels"])))
+            if (scenario_id, instance) in beyond:
+                items.append("%s#%s（%s；%s）" % (scenario_id, instance, labels, seen[(scenario_id, instance)]["why"]))
+            else:
+                items.append("%s#%s（%s）" % (scenario_id, instance, labels))
+        detail = "证据里有计划之外的场景标记，报告没有分析它们：" + _join(items) + "。把它们写进计划或改正标记后再分析"
+        metrics = {"unplanned": ["%s#%s" % key for key in order]}
+        if beyond:
+            detail += " 超出计划 repeats 的实例不得当作合法执行。"
+            metrics["beyondRepeats"] = ["%s#%s" % key for key in sorted(beyond, key=lambda k: (str(k[0]), k[1] or 0))]
+        return [Check(cid, INCONCLUSIVE, detail, metrics=metrics)]
     return [Check(cid, PASS, "证据里的 %d 个场景标记都在计划里，没有哪一段记录被悄悄跳过" % marks)]
 
 
@@ -255,7 +282,17 @@ def analyze(bundle_dir, deterministic=False):
         planned = sorted(set(instances) | set(range(1, repeat + 1)))
         for instance in planned:
             if instance in instances:
-                results.append(run_scenario(ctx, entry, instance))
+                result = run_scenario(ctx, entry, instance)
+                if not (1 <= instance <= repeat):
+                    # 超计划实例仍按证据切片核对以便报告暴露问题，但绝不能被当作合法执行：
+                    # 标成计划外实例并记 INCONCLUSIVE，由全局 evidence.unplanned 与总体判定一起拦住。
+                    result["unplanned"] = True
+                    result["checks"].append(Check(
+                        "evidence.unplanned", INCONCLUSIVE,
+                        "场景实例 %s#%s 不在计划范围内（计划 repeats=%d，允许 1..%d），不得当作合法执行"
+                        % (scenario_id, instance, repeat, repeat)).to_json())
+                    result["status"] = scenario_status([c["status"] for c in result["checks"]])
+                results.append(result)
             else:
                 results.append({"id": scenario_id, "title": spec.get("title", scenario_id), "group": spec.get("group", "?"),
                                 "instance": instance, "status": NOT_RUN, "negative": bool(spec.get("negative")),
