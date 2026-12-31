@@ -205,7 +205,7 @@ wait_file_lines() { # $1=文件 $2=最小非空行数 $3=超时十分之一秒�
 }
 
 now_ms() {
-    python3 -c 'import time; print(int(time.time() * 1000))' 2>/dev/null || printf '%s' "$(( $(date +%s) * 1000 ))"
+    python3 -c 'import time; print(int(time.monotonic() * 1000))' 2>/dev/null || printf '%s' "$(( $(date +%s) * 1000 ))"
 }
 
 kv_get() { # $1=key $2=file（只读 key=value 文本，不 source 文件）
@@ -888,14 +888,14 @@ WORK="$1"
 LIB="$2"
 export MATCHSTICKS_DRIVER_STAION_RESOURCE_MONITOR_MAX_SECONDS=2
 source "$LIB/resource-monitor.sh"
+t0=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
 resource_monitor &
 RESOURCE_MONITOR_PID=$!
 mp="$RESOURCE_MONITOR_PID"
 echo "$mp" >"$WORK/mon.pid"
-t0=$(python3 -c 'import time; print(int(time.time()*1000))')
 wrc=0
 wait "$RESOURCE_MONITOR_PID" 2>/dev/null || wrc=$?
-t1=$(python3 -c 'import time; print(int(time.time()*1000))')
+t1=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
 {
     echo "wait_ms=$((t1 - t0))"
     echo "wait_rc=$wrc"
@@ -914,6 +914,66 @@ EOF
     if pid_alive "$mon"; then fail "max-lifetime 后监视仍存活"; fi
     assert_no_tracked_alive
     pass "硬上限兜底：注入 max=2s 时监视按 max-lifetime 自行退出（wait 收到退出码 2，实测 ${wait_ms}ms）"
+}
+
+case_max_lifetime_boundary() { # 回归 #687：整秒末尾（.94s/.97s）启动及无亚秒时钟降级时，max=2s 均不得早退（< 1.5s）
+    local case_dir="$WORK/max-lifetime-boundary"
+    local sub_dir
+    local spec
+    local phase
+    local mode
+    local rc
+    local mon
+    local wait_rc
+    local wait_ms
+    local summary=""
+    mkdir -p "$case_dir"
+    cat >"$case_dir/run-aligned.sh" <<'EOF'
+#!/bin/bash
+set -uo pipefail
+WORK="$1"
+LIB="$2"
+PHASE="$3"
+MODE="$4"
+export MATCHSTICKS_DRIVER_STAION_RESOURCE_MONITOR_MAX_SECONDS=2
+source "$LIB/resource-monitor.sh"
+if [ "$MODE" = "seconds-fallback" ]; then
+    resource_monitor_now_ms() { return 1; }
+fi
+t0=$(python3 -c 'import sys,time; p=float(sys.argv[1]); n=time.time(); t=int(n)+p; t+=1.0 if t<=n+0.02 else 0.0; time.sleep(t-n); print(int(time.monotonic()*1000))' "$PHASE")
+resource_monitor &
+RESOURCE_MONITOR_PID=$!
+mp="$RESOURCE_MONITOR_PID"
+echo "$mp" >"$WORK/mon.pid"
+wrc=0
+wait "$RESOURCE_MONITOR_PID" 2>/dev/null || wrc=$?
+t1=$(python3 -c 'import time; print(int(time.monotonic()*1000))')
+{
+    echo "wait_ms=$((t1 - t0))"
+    echo "wait_rc=$wrc"
+} >"$WORK/result.env"
+EOF
+    for spec in "0.94:monotonic" "0.97:monotonic" "0.95:seconds-fallback"; do
+        phase="${spec%%:*}"
+        mode="${spec#*:}"
+        sub_dir="$case_dir/${mode}-${phase}"
+        mkdir -p "$sub_dir"
+        rc=0
+        run_bounded 15 "$sub_dir/out.log" bash "$case_dir/run-aligned.sh" "$sub_dir" "$SOURCE_SCRIPTS_DIR" "$phase" "$mode" || rc=$?
+        [ "$rc" -eq 0 ] || fail "max-lifetime 边界夹具（${mode}@${phase}s）未在超时内结束（rc=${rc}）"
+        mon="$(cat "$sub_dir/mon.pid")"
+        wait_rc="$(kv_get wait_rc "$sub_dir/result.env")"
+        wait_ms="$(kv_get wait_ms "$sub_dir/result.env")"
+        [ "$wait_rc" = "2" ] || fail "max-lifetime 边界（${mode}@${phase}s）退出码期望 2，实际 ${wait_rc:-空}"
+        case "$wait_ms" in ''|*[!0-9]*) fail "max-lifetime 边界（${mode}@${phase}s）缺少有效时长记录" ;; esac
+        [ "$wait_ms" -ge 1500 ] && [ "$wait_ms" -le 6000 ] || fail "max-lifetime 边界（${mode}@${phase}s）2s 上限早退或超时：${wait_ms}ms"
+        assert_exit_reason "$sub_dir/resources.lifecycle.log" "max-lifetime" "$mon" 1 "" || fail "max-lifetime 边界（${mode}@${phase}s）lifecycle 断言失败"
+        check_samples_file "$sub_dir/resources.jsonl" 1 || fail "max-lifetime 边界（${mode}@${phase}s）采样文件断言失败"
+        if pid_alive "$mon"; then fail "max-lifetime 边界（${mode}@${phase}s）后监视仍存活"; fi
+        summary="${summary}${summary:+，}${mode}@${phase}s=${wait_ms}ms"
+    done
+    assert_no_tracked_alive
+    pass "硬上限整秒边界与降级回归（#687）：max=2s 均以 rc=2 及时退出且未早退（${summary}）"
 }
 
 case_sample_tool_missing() {
@@ -1117,6 +1177,10 @@ elif name == "silent-ps-zero":
     [ -n "$ps_out" ] || true''')
 elif name == "no-negative-metric-reject":
     sub(rep, 'if metric < 0:', 'if False: # mutant')
+elif name == "integer-seconds-max-lifetime":
+    sub(lib,
+        'if resource_monitor_lifetime_exceeded "$max_seconds" "$elapsed_seconds" "$wall_clock_jumped" "$samples" "$start_ms"; then',
+        'if [ $((SECONDS - start_seconds)) -ge "$max_seconds" ]; then # mutant: integer SECONDS')
 else:
     raise SystemExit(f"unknown mutation {name}")
 PY
@@ -1145,6 +1209,7 @@ case_mutations() {
     run_mutation silent-sysctl-zero sample-tool-missing
     run_mutation silent-ps-zero sample-tool-missing
     run_mutation no-negative-metric-reject report-sample-hardening
+    run_mutation integer-seconds-max-lifetime max-lifetime-boundary
     find "$tmp_base" -maxdepth 1 -type d -name 'matchsticks-resource-monitor-tests.*' 2>/dev/null | LC_ALL=C sort >"$after"
     cmp -s "$before" "$after" || fail "变异复跑后残留了临时目录（$(comm -13 "$before" "$after")）"
 }
@@ -1160,6 +1225,7 @@ ALL_CASES=(
     startup-failure
     no-collateral-kill
     max-lifetime
+    max-lifetime-boundary
     sample-tool-missing
     report-sample-hardening
     mutations
@@ -1179,6 +1245,7 @@ run_named_case() {
         startup-failure) case_startup_failure ;;
         no-collateral-kill) case_no_collateral_kill ;;
         max-lifetime) case_max_lifetime ;;
+        max-lifetime-boundary) case_max_lifetime_boundary ;;
         sample-tool-missing) case_sample_tool_missing ;;
         report-sample-hardening) case_report_sample_hardening ;;
         mutations) case_mutations ;;
