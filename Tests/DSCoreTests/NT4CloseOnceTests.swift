@@ -62,7 +62,7 @@ private let nt4OwnedStreamSocketType = Int32(SOCK_STREAM.rawValue)
 private let nt4OwnedStreamSocketType = SOCK_STREAM
 #endif
 
-/// 本服务器的一个监听/接入套接字实例。归属按「TCP 流式 + 127.0.0.1 本地地址 + 角色一致 + 内核套接字实例身份」认：
+/// 本服务器的一个监听/接入套接字实例。归属按「TCP 流式 + 127.0.0.1 本地地址 + 端口一致 + 内核套接字实例身份」认：
 /// 同端口 UDP 套接字、绑在别的本地 IP 上的套接字不进快照；实例 close(2) 后即使 fd 编号被新套接字复用也不会误报仍开（#634）。
 private struct NT4OwnedDescriptor {
     let fd: Int32
@@ -94,21 +94,13 @@ private struct NT4OwnedDescriptor {
         return type
     }
 
-    private static func isListening(_ fd: Int32) -> Bool? {
-        var value: Int32 = 0
-        var length = socklen_t(MemoryLayout<Int32>.size)
-        guard getsockopt(fd, SOL_SOCKET, Int32(SO_ACCEPTCONN), &value, &length) == 0 else { return nil }
-        return value != 0
-    }
-
-    /// 只收本服务器回环监听（peer 为 nil 且 SO_ACCEPTCONN）和本服务器接入的连接（peer 非 nil 且非监听）
+    /// 只收本地地址为 127.0.0.1、端口等于监听口的流式 TCP（监听与接入连接）。不用 SO_ACCEPTCONN：
+    /// XNU 不支持 getsockopt(SO_ACCEPTCONN)（返回 ENOPROTOOPT），同地址同端口的流式 TCP 归属由内核实例身份锁定即可
     init?(_ fd: Int32, listenerPort: UInt16) {
         guard Self.socketType(fd) == nt4OwnedStreamSocketType,
               let local = SocketCompat.localAddress(fd),
               SocketCompat.port(of: local) == listenerPort,
               local.sin_addr.s_addr == SocketCompat.loopbackAddress(port: 0).sin_addr.s_addr,
-              let listening = Self.isListening(fd),
-              listening == (SocketCompat.peerAddress(fd) == nil),
               let token = Self.identity(of: fd) else { return nil }
         self.fd = fd
         tokenA = token.0
