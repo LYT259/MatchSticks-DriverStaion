@@ -1104,12 +1104,12 @@ public enum RoomP7Timestamp: Equatable, Sendable {
         case .milliseconds(let ms):
             guard ms.isFinite, ms >= 0, ms <= 9_223_372_036_854.0 else { return nil }
             let scaled = (ms * 1_000_000.0).rounded()
-            guard scaled.isFinite, scaled >= 0, scaled <= Double(Int64.max) else { return nil }
+            guard scaled.isFinite, scaled >= 0, scaled < Double(Int64.max) else { return nil }
             return Int64(scaled)
         case .seconds(let sec):
             guard sec.isFinite, sec >= 0, sec <= 9_223_372_036.0 else { return nil }
             let scaled = (sec * 1_000_000_000.0).rounded()
-            guard scaled.isFinite, scaled >= 0, scaled <= Double(Int64.max) else { return nil }
+            guard scaled.isFinite, scaled >= 0, scaled < Double(Int64.max) else { return nil }
             return Int64(scaled)
         }
     }
@@ -1523,11 +1523,13 @@ private func validatePayload(_ payload: RoomP7EventPayload) -> RoomP7RejectionRe
 
 private func validateWallClockMs(_ wallClockMs: Double?) -> (valid: Bool, value: Int64?) {
     guard let wallClockMs else { return (true, nil) }
-    guard wallClockMs.isFinite, wallClockMs >= 0, wallClockMs <= Double(Int64.max) else {
+    // IEEE-754 binary64 中 Double(Int64.max) 向上舍入到 2^63（9223372036854775808.0），
+    // 严格小于 Double(Int64.max) 才能保证 Int64(rounded) 永不溢出触发运行时 trap。
+    guard wallClockMs.isFinite, wallClockMs >= 0, wallClockMs < Double(Int64.max) else {
         return (false, nil)
     }
     let rounded = wallClockMs.rounded()
-    guard rounded.isFinite, rounded >= 0, rounded <= Double(Int64.max) else {
+    guard rounded.isFinite, rounded >= 0, rounded < Double(Int64.max) else {
         return (false, nil)
     }
     return (true, Int64(rounded))
@@ -2030,6 +2032,8 @@ public final class RoomP7EvidenceExporter: @unchecked Sendable {
             if deviceEntry.bytes != deviceData.count {
                 problems.append("device.json byte length mismatch")
             }
+        } else {
+            problems.append("integrity.json missing files['device.json']")
         }
 
         return RoomP7VerificationResult(isValid: problems.isEmpty, problems: problems)

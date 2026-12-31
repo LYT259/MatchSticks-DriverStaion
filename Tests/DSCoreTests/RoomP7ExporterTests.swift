@@ -265,8 +265,8 @@ private func p7FailClosedRejectionTests() {
         check(out == .rejected(.invalidTimestamp), "invalid timestamp rejected fail-closed: \(badTs)")
     }
 
-    // 非法墙钟
-    for badWall in [Double.nan, Double.infinity, -Double.infinity, -1.0] {
+    // 非法墙钟（含 Double(Int64.max) == 2^63 向上舍入边界，必须故障关闭而非运行时 trap）
+    for badWall in [Double.nan, Double.infinity, -Double.infinity, -1.0, Double(Int64.max), Double(Int64.max) * 2.0] {
         let out = exporter.record(.note(text: "x"), at: .nanoseconds(100), wallClockMs: badWall)
         check(out == .rejected(.invalidWallClock), "invalid wallClockMs rejected fail-closed: \(badWall)")
     }
@@ -476,6 +476,38 @@ private func p7AtomicExportAndSymlinkGuardTests() {
         let bad = RoomP7EvidenceExporter.verifyExportDirectory(outDir, expectedTestRunID: "p7-unit-01", expectedLabel: "D1")
         check(!bad.isValid, "tampered events.jsonl fails offline verification")
         try? original.write(to: eventsURL)
+    }
+
+    // 篡改 device.json 必须被自检拦截
+    let deviceURL = outDir.appendingPathComponent("device.json")
+    if let originalDevice = try? Data(contentsOf: deviceURL) {
+        var tamperedDevice = originalDevice
+        tamperedDevice.append(Data(" ".utf8))
+        try? tamperedDevice.write(to: deviceURL)
+        let badDevice = RoomP7EvidenceExporter.verifyExportDirectory(outDir, expectedTestRunID: "p7-unit-01", expectedLabel: "D1")
+        check(!badDevice.isValid && badDevice.problems.contains(where: { $0.contains("device.json") }),
+              "tampered device.json fails offline verification (got \(badDevice.problems))")
+        try? originalDevice.write(to: deviceURL)
+    }
+
+    // integrity.json 中删掉 files['device.json'] 登记项必须被自检拦截（fail-closed）
+    let integrityURL = outDir.appendingPathComponent("integrity.json")
+    if let originalIntegrity = try? Data(contentsOf: integrityURL),
+       var rootObj = (try? JSONSerialization.jsonObject(with: originalIntegrity)) as? [String: Any],
+       var filesObj = rootObj["files"] as? [String: Any] {
+        filesObj.removeValue(forKey: "device.json")
+        rootObj["files"] = filesObj
+        if let stripped = try? JSONSerialization.data(withJSONObject: rootObj, options: [.sortedKeys]) {
+            try? stripped.write(to: integrityURL)
+            let missingDeviceEntry = RoomP7EvidenceExporter.verifyExportDirectory(
+                outDir,
+                expectedTestRunID: "p7-unit-01",
+                expectedLabel: "D1"
+            )
+            check(!missingDeviceEntry.isValid && missingDeviceEntry.problems.contains(where: { $0.contains("device.json") }),
+                  "missing files['device.json'] entry fails offline verification (got \(missingDeviceEntry.problems))")
+            try? originalIntegrity.write(to: integrityURL)
+        }
     }
 
     // 符号链接目标必须拒绝（POSIX）
