@@ -15,6 +15,8 @@ func practiceRoomTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> 
     runV1ReadyTests(check)
     runPreviewModeTests(check)
     runV2ContractAdapterTests(check)
+    runV2StaleMultiLinkAndOriginParityTests(check)
+    runV2BilingualAndRenderTests(check)
     runLiveLoopbackTransportTests(check)
     runGeometryAndResponsiveLayoutTests(check)
 }
@@ -445,6 +447,692 @@ private func runV2ContractAdapterTests(_ check: @MainActor (@autoclosure () -> B
         check(hostLostSnap.members.map(\.presenceState) == [.unknown, .unknown, .online],
               "#611 only Ready is dropped: remote presence stays unknown per contract, local stays online")
     }
+}
+
+// MARK: - MSRM v2 Parity Fixtures & Tests (remoteEvidenceStale, #611/#629, Multi-Link, Origin, Bilingual)
+
+private enum PracticeRoomV2ParityFixtures {
+    static let healthyMultiLinkJSON = """
+    {
+      "schemaVersion": 2,
+      "protocol": "msrm-v2",
+      "roomID": "90071992547409961",
+      "roomCode": "004218",
+      "revision": "120",
+      "localMemberID": 1,
+      "source": "v2Authority",
+      "updatedAtMs": "1797240010000",
+      "stale": false,
+      "members": [
+        {
+          "memberID": 1,
+          "isHost": true,
+          "device": {
+            "deviceID": "11111111-2222-4333-8444-555555555501",
+            "displayName": "Host-Mac",
+            "os": { "family": "macOS", "version": "15.4", "distribution": null }
+          },
+          "station": null,
+          "ready": true,
+          "presence": { "state": "online", "evidence": "localDirect", "updatedAtMs": "1797240010000", "stale": false },
+          "roomLinks": [
+            { "peerMemberID": 2, "kind": "bluetooth", "state": "available", "updatedAtMs": "1797240010000", "stale": false },
+            { "peerMemberID": 2, "kind": "wifi", "state": "connecting", "updatedAtMs": "1797240010000", "stale": false },
+            { "peerMemberID": 2, "kind": "ethernet", "state": "available", "updatedAtMs": "1797240010000", "stale": false },
+            { "peerMemberID": 3, "kind": "ethernet", "state": "down", "updatedAtMs": "1797240010000", "stale": false },
+            { "peerMemberID": 3, "kind": "wifi", "state": "protocolConflict", "updatedAtMs": "1797240010000", "stale": false },
+            { "peerMemberID": 3, "kind": "bluetooth", "state": "available", "updatedAtMs": "1797240010000", "stale": false },
+            { "peerMemberID": 4, "kind": "ethernet", "state": "available", "updatedAtMs": "1797240010000", "stale": false },
+            { "peerMemberID": 4, "kind": "wifi", "state": "available", "updatedAtMs": "1797240010000", "stale": false },
+            { "peerMemberID": 4, "kind": "bluetooth", "state": "available", "updatedAtMs": "1797240010000", "stale": false }
+          ],
+          "robot": { "connection": "connected", "linkKind": "ethernet", "evidence": "localDirect", "updatedAtMs": "1797240010000", "stale": false },
+          "emergency": { "state": "notLatched", "originMemberID": null, "incidentSequence": null, "evidence": "localDirect", "updatedAtMs": "1797240010000", "stale": false, "lastKnownState": "notLatched" }
+        },
+        {
+          "memberID": 2,
+          "isHost": false,
+          "device": {
+            "deviceID": "11111111-2222-4333-8444-555555555502",
+            "displayName": "Peer-Win11",
+            "os": { "family": "windows", "version": "10.0.22631", "distribution": null }
+          },
+          "station": 3,
+          "ready": true,
+          "presence": { "state": "online", "evidence": "freshHeartbeat", "updatedAtMs": "1797240010000", "stale": false },
+          "roomLinks": [
+            { "peerMemberID": 1, "kind": "ethernet", "state": "available", "updatedAtMs": "1797240010000", "stale": false },
+            { "peerMemberID": 1, "kind": "wifi", "state": "available", "updatedAtMs": "1797240010000", "stale": false },
+            { "peerMemberID": 1, "kind": "bluetooth", "state": "available", "updatedAtMs": "1797240010000", "stale": false }
+          ],
+          "robot": { "connection": "connected", "linkKind": "wifi", "evidence": "hostReport", "updatedAtMs": "1797240010000", "stale": false },
+          "emergency": { "state": "notLatched", "originMemberID": null, "incidentSequence": null, "evidence": "hostReport", "updatedAtMs": "1797240010000", "stale": false, "lastKnownState": "notLatched" }
+        },
+        {
+          "memberID": 3,
+          "isHost": false,
+          "device": {
+            "deviceID": "11111111-2222-4333-8444-555555555503",
+            "displayName": "Peer-Ubuntu",
+            "os": { "family": "linux", "version": "24.04", "distribution": "ubuntu" }
+          },
+          "station": null,
+          "ready": false,
+          "presence": { "state": "online", "evidence": "freshHeartbeat", "updatedAtMs": "1797240010000", "stale": false },
+          "roomLinks": [
+            { "peerMemberID": 1, "kind": "ethernet", "state": "down", "updatedAtMs": "1797240010000", "stale": false },
+            { "peerMemberID": 1, "kind": "wifi", "state": "protocolConflict", "updatedAtMs": "1797240010000", "stale": false },
+            { "peerMemberID": 1, "kind": "bluetooth", "state": "available", "updatedAtMs": "1797240010000", "stale": false }
+          ],
+          "robot": { "connection": "disconnected", "linkKind": "unknown", "evidence": "hostReport", "updatedAtMs": "1797240010000", "stale": false },
+          "emergency": { "state": "notLatched", "originMemberID": null, "incidentSequence": null, "evidence": "hostReport", "updatedAtMs": "1797240010000", "stale": false, "lastKnownState": "notLatched" }
+        },
+        {
+          "memberID": 4,
+          "isHost": false,
+          "device": {
+            "deviceID": "11111111-2222-4333-8444-555555555504",
+            "displayName": "Peer-Win10",
+            "os": { "family": "windows", "version": "10.0.19045", "distribution": null }
+          },
+          "station": 0,
+          "ready": true,
+          "presence": { "state": "online", "evidence": "freshHeartbeat", "updatedAtMs": "1797240010000", "stale": false },
+          "roomLinks": [
+            { "peerMemberID": 1, "kind": "ethernet", "state": "available", "updatedAtMs": "1797240010000", "stale": false },
+            { "peerMemberID": 1, "kind": "wifi", "state": "available", "updatedAtMs": "1797240010000", "stale": false },
+            { "peerMemberID": 1, "kind": "bluetooth", "state": "available", "updatedAtMs": "1797240010000", "stale": false }
+          ],
+          "robot": { "connection": "connected", "linkKind": "ethernet", "evidence": "hostReport", "updatedAtMs": "1797240010000", "stale": false },
+          "emergency": { "state": "notLatched", "originMemberID": null, "incidentSequence": null, "evidence": "hostReport", "updatedAtMs": "1797240010000", "stale": false, "lastKnownState": "notLatched" }
+        }
+      ]
+    }
+    """
+
+    static let remoteEvidenceStaleAndOriginJSON = """
+    {
+      "schemaVersion": 2,
+      "protocol": "msrm-v2",
+      "roomID": "90071992547409962",
+      "roomCode": "004218",
+      "revision": "130",
+      "localMemberID": 1,
+      "source": "v2Authority",
+      "updatedAtMs": "1797240020000",
+      "stale": false,
+      "members": [
+        {
+          "memberID": 1,
+          "isHost": true,
+          "device": {
+            "deviceID": "11111111-2222-4333-8444-555555555501",
+            "displayName": "Host-Mac",
+            "os": { "family": "macOS", "version": "15.4", "distribution": null }
+          },
+          "station": 0,
+          "ready": false,
+          "presence": { "state": "online", "evidence": "localDirect", "updatedAtMs": "1797240020000", "stale": false },
+          "roomLinks": [
+            { "peerMemberID": 2, "kind": "ethernet", "state": "down", "updatedAtMs": "1797240010000", "stale": true },
+            { "peerMemberID": 2, "kind": "wifi", "state": "protocolConflict", "updatedAtMs": "1797240010000", "stale": true },
+            { "peerMemberID": 3, "kind": "wifi", "state": "available", "updatedAtMs": "1797240020000", "stale": false },
+            { "peerMemberID": 3, "kind": "bluetooth", "state": "available", "updatedAtMs": "1797240020000", "stale": false },
+            { "peerMemberID": 4, "kind": "ethernet", "state": "available", "updatedAtMs": "1797240020000", "stale": false }
+          ],
+          "robot": { "connection": "connected", "linkKind": "ethernet", "evidence": "localDirect", "updatedAtMs": "1797240020000", "stale": false },
+          "emergency": { "state": "latched", "originMemberID": 4, "incidentSequence": "90071992547409955", "evidence": "localDirect", "updatedAtMs": "1797240020000", "stale": false, "lastKnownState": "latched" }
+        },
+        {
+          "memberID": 2,
+          "isHost": false,
+          "device": {
+            "deviceID": "11111111-2222-4333-8444-555555555502",
+            "displayName": "Dropped-Peer",
+            "os": { "family": "windows", "version": "10.0.22631", "distribution": null }
+          },
+          "station": 3,
+          "ready": false,
+          "presence": { "state": "offline", "evidence": "hostReport", "updatedAtMs": "1797240010000", "stale": false },
+          "roomLinks": [
+            { "peerMemberID": 1, "kind": "ethernet", "state": "down", "updatedAtMs": "1797240010000", "stale": true },
+            { "peerMemberID": 1, "kind": "wifi", "state": "protocolConflict", "updatedAtMs": "1797240010000", "stale": true }
+          ],
+          "robot": { "connection": "unknown", "linkKind": "unknown", "evidence": "staleReport", "updatedAtMs": "1797240010000", "stale": true },
+          "emergency": { "state": "unknown", "originMemberID": 4, "incidentSequence": "90071992547409955", "evidence": "staleReport", "updatedAtMs": "1797240010000", "stale": true, "lastKnownState": "latched" }
+        },
+        {
+          "memberID": 3,
+          "isHost": false,
+          "device": {
+            "deviceID": "11111111-2222-4333-8444-555555555503",
+            "displayName": "Aged-Robot",
+            "os": { "family": "linux", "version": "24.04", "distribution": "ubuntu" }
+          },
+          "station": null,
+          "ready": false,
+          "presence": { "state": "online", "evidence": "freshHeartbeat", "updatedAtMs": "1797240020000", "stale": false },
+          "roomLinks": [
+            { "peerMemberID": 1, "kind": "wifi", "state": "available", "updatedAtMs": "1797240020000", "stale": false },
+            { "peerMemberID": 1, "kind": "bluetooth", "state": "available", "updatedAtMs": "1797240020000", "stale": false }
+          ],
+          "robot": { "connection": "unknown", "linkKind": "unknown", "evidence": "staleReport", "updatedAtMs": "1797240005000", "stale": true },
+          "emergency": { "state": "notLatched", "originMemberID": null, "incidentSequence": null, "evidence": "hostReport", "updatedAtMs": "1797240020000", "stale": false, "lastKnownState": "notLatched" }
+        },
+        {
+          "memberID": 4,
+          "isHost": false,
+          "device": {
+            "deviceID": "11111111-2222-4333-8444-555555555504",
+            "displayName": "Origin-Peer",
+            "os": { "family": "windows", "version": "10.0.19045", "distribution": null }
+          },
+          "station": 1,
+          "ready": false,
+          "presence": { "state": "online", "evidence": "freshHeartbeat", "updatedAtMs": "1797240020000", "stale": false },
+          "roomLinks": [
+            { "peerMemberID": 1, "kind": "ethernet", "state": "available", "updatedAtMs": "1797240020000", "stale": false }
+          ],
+          "robot": { "connection": "connected", "linkKind": "ethernet", "evidence": "hostReport", "updatedAtMs": "1797240020000", "stale": false },
+          "emergency": { "state": "latched", "originMemberID": 4, "incidentSequence": "90071992547409955", "evidence": "freshHeartbeat", "updatedAtMs": "1797240020000", "stale": false, "lastKnownState": "latched" }
+        }
+      ]
+    }
+    """
+
+    static let retainedReadyV2JSON = """
+    {
+      "schemaVersion": 2,
+      "protocol": "msrm-v2",
+      "roomID": "90071992547409970",
+      "roomCode": "004218",
+      "revision": "44",
+      "localMemberID": 3,
+      "source": "v2Authority",
+      "updatedAtMs": "1797240040000",
+      "stale": false,
+      "members": [
+        {
+          "memberID": 1,
+          "isHost": true,
+          "device": {
+            "deviceID": "11111111-1111-4111-8111-111111111111",
+            "displayName": "Host",
+            "os": { "family": "macOS", "version": "15.4", "distribution": null }
+          },
+          "station": 0,
+          "ready": true,
+          "presence": { "state": "online", "evidence": "freshHeartbeat", "updatedAtMs": "1797240040000", "stale": false },
+          "roomLinks": [
+            { "peerMemberID": 3, "kind": "ethernet", "state": "available", "updatedAtMs": "1797240040000", "stale": false }
+          ],
+          "robot": { "connection": "connected", "linkKind": "ethernet", "evidence": "hostReport", "updatedAtMs": "1797240040000", "stale": false },
+          "emergency": { "state": "notLatched", "originMemberID": null, "incidentSequence": null, "evidence": "hostReport", "updatedAtMs": "1797240040000", "stale": false, "lastKnownState": "notLatched" }
+        },
+        {
+          "memberID": 2,
+          "isHost": false,
+          "device": {
+            "deviceID": "22222222-2222-4222-8222-222222222222",
+            "displayName": "Peer-2",
+            "os": { "family": "windows", "version": "10.0.22631", "distribution": null }
+          },
+          "station": 3,
+          "ready": true,
+          "presence": { "state": "online", "evidence": "hostReport", "updatedAtMs": "1797240040000", "stale": false },
+          "roomLinks": [],
+          "robot": { "connection": "connected", "linkKind": "wifi", "evidence": "hostReport", "updatedAtMs": "1797240040000", "stale": false },
+          "emergency": { "state": "notLatched", "originMemberID": null, "incidentSequence": null, "evidence": "hostReport", "updatedAtMs": "1797240040000", "stale": false, "lastKnownState": "notLatched" }
+        },
+        {
+          "memberID": 3,
+          "isHost": false,
+          "device": {
+            "deviceID": "33333333-3333-4333-8333-333333333333",
+            "displayName": "Local-3",
+            "os": { "family": "linux", "version": "24.04", "distribution": "ubuntu" }
+          },
+          "station": 4,
+          "ready": true,
+          "presence": { "state": "online", "evidence": "localDirect", "updatedAtMs": "1797240040000", "stale": false },
+          "roomLinks": [
+            { "peerMemberID": 1, "kind": "ethernet", "state": "available", "updatedAtMs": "1797240040000", "stale": false }
+          ],
+          "robot": { "connection": "connected", "linkKind": "ethernet", "evidence": "localDirect", "updatedAtMs": "1797240040000", "stale": false },
+          "emergency": { "state": "notLatched", "originMemberID": null, "incidentSequence": null, "evidence": "localDirect", "updatedAtMs": "1797240040000", "stale": false, "lastKnownState": "notLatched" }
+        }
+      ]
+    }
+    """
+}
+
+@MainActor
+private func runV2StaleMultiLinkAndOriginParityTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    // 1. Multi-link (Ethernet + Wi-Fi + Bluetooth), conservative conflict merge, and protocolConflict tracking
+    let healthyObs = PracticeRoomLocalObservation(teamNumber: 1234, commState: .connected(host: "10.12.34.2"), estopEngaged: false, canEnable: true)
+    let multiSnap = RoomTopologyLiveAdapter.buildFromV2JSON(
+        Data(PracticeRoomV2ParityFixtures.healthyMultiLinkJSON.utf8),
+        localObservation: healthyObs,
+        viewerIsHost: true,
+        canAssignStations: true,
+        canKickMembers: true
+    )
+    check(multiSnap != nil, "MSRM v2 multi-link fixture decodes cleanly")
+    if let multiSnap {
+        check(!multiSnap.isStale && !multiSnap.hasStaleRemoteEvidence,
+              "healthy multi-link fixture has no stale host or remote evidence")
+        check(!multiSnap.safetySummary.shouldShowStrip,
+              "healthy multi-link fixture without E-Stop or stale evidence hides safety strip")
+        check(multiSnap.peerLinks.map(\.id) == ["1-2", "1-3", "1-4"],
+              "multi-link star topology never fabricates non-host edges")
+
+        let edge12 = multiSnap.peerLinks.first { $0.id == "1-2" }
+        check(edge12?.transports.map(\.kind) == [.ethernet, .wifi, .bluetooth],
+              "3-way multi-link keeps canonical Ethernet -> Wi-Fi -> Bluetooth order")
+        check(edge12?.transports.map(\.status) == [.connected, .degraded, .connected],
+              "conflicting endpoint link states resolve conservatively (connecting -> degraded)")
+        check(edge12?.transports.allSatisfy { !$0.conflict } == true,
+              "healthy/degraded transports do not set protocolConflict")
+
+        let edge13 = multiSnap.peerLinks.first { $0.id == "1-3" }
+        check(edge13?.transports.map(\.kind) == [.ethernet, .wifi, .bluetooth],
+              "edge 1-3 preserves all 3 transports")
+        let wifi13 = edge13?.transports.first { $0.kind == .wifi }
+        check(wifi13?.status == .interrupted && wifi13?.conflict == true,
+              "protocolConflict maps to interrupted + conflict=true")
+        check(edge13?.overallStatus == .connected,
+              "remaining available Bluetooth transport keeps overall peer link connected")
+
+        // Full 6-node unassigned circle with all 5 edges carrying 3 transports stays overlap-free at all widths
+        let tripleSim = PracticeRoomState(previewMode: true)
+        tripleSim.createRoom()
+        tripleSim.applyPreset(.sixAllUnassigned)
+        var tripleSnap = tripleSim.topologySnapshot
+        tripleSnap.peerLinks = tripleSnap.peerLinks.map { link in
+            RoomTopologyPeerLink(
+                id: link.id,
+                fromID: link.fromID,
+                toID: link.toID,
+                transports: [
+                    RoomPeerTransport(kind: .ethernet, status: .connected),
+                    RoomPeerTransport(kind: .wifi, status: .degraded),
+                    RoomPeerTransport(kind: .bluetooth, status: .connected),
+                ],
+                isStale: false
+            )
+        }
+        for w: CGFloat in [490, 764, 823, 890, 1163] {
+            let layout = RoomTopologyLayout.compute(snapshot: tripleSnap, width: w)
+            verifyTopologyGeometry(layout, label: "tripleMultiLink@\(Int(w))", check: check)
+        }
+    }
+
+    // 2. remoteEvidenceStale (disconnected peer + online aged-robot peer) + room-wide E-Stop origin + freshHeartbeat remote latch
+    let estopObs = PracticeRoomLocalObservation(teamNumber: 1234, commState: .connected(host: "10.12.34.2"), estopEngaged: true, canEnable: false)
+    let staleSnap = RoomTopologyLiveAdapter.buildFromV2JSON(
+        Data(PracticeRoomV2ParityFixtures.remoteEvidenceStaleAndOriginJSON.utf8),
+        localObservation: estopObs,
+        viewerIsHost: true,
+        canAssignStations: true,
+        canKickMembers: true
+    )
+    check(staleSnap != nil, "remoteEvidenceStale + origin fixture decodes cleanly")
+    if let staleSnap {
+        check(!staleSnap.isStale, "healthy host keeps overall snapshot isStale=false")
+        check(staleSnap.hasStaleRemoteEvidence, "snapshot reports hasStaleRemoteEvidence when any remote peer has stale evidence")
+
+        let hostNode = staleSnap.members.first { $0.id == "1" }
+        let droppedNode = staleSnap.members.first { $0.id == "2" }
+        let agedNode = staleSnap.members.first { $0.id == "3" }
+        let originNode = staleSnap.members.first { $0.id == "4" }
+
+        check(hostNode?.remoteEvidenceStale == false && hostNode?.hasStaleRemoteEvidence == false,
+              "local direct host facts are never marked remoteEvidenceStale")
+        check(droppedNode?.presenceState == .offline && droppedNode?.presenceStale == false,
+              "disconnected peer preserves honest offline presence when host is healthy")
+        check(droppedNode?.robotStale == true && droppedNode?.robotState == .unknown,
+              "disconnected peer degrades robot status to unknown + robotStale")
+        check(droppedNode?.emergencyStale == true && droppedNode?.emergencyDisplayKind == .staleExpired && droppedNode?.emergencyLastKnownState == .latched,
+              "disconnected peer degrades E-Stop to staleExpired while retaining lastKnownState=latched")
+        check(droppedNode?.remoteEvidenceStale == true && droppedNode?.hasStaleRemoteEvidence == true,
+              "disconnected peer with stale robot/E-Stop sets remoteEvidenceStale=true")
+        check(agedNode?.presenceState == .online && agedNode?.presenceStale == false,
+              "online peer with aged robot report stays presence=online")
+        check(agedNode?.robotStale == true && agedNode?.emergencyStale == false && agedNode?.remoteEvidenceStale == true,
+              "robot-only aged report sets remoteEvidenceStale=true without mutating fresh E-Stop")
+        check(originNode?.emergencyDisplayKind == .remoteLatched,
+              "freshHeartbeat remote E-Stop latch classifies as remoteLatched")
+        if let originNode, let hostNode {
+            check(staleSnap.isEmergencyOrigin(originNode) && !staleSnap.isEmergencyOrigin(hostNode),
+                  "isEmergencyOrigin highlights member 4 (Origin-Peer) and not member 1")
+        }
+        let edge12 = staleSnap.peerLinks.first { $0.id == "1-2" }
+        check(edge12?.isStale == true && edge12?.transports.first(where: { $0.kind == .wifi })?.conflict == true,
+              "stale peer link preserves both isStale and protocolConflict")
+
+        let summary = staleSnap.safetySummary
+        check(summary.shouldShowStrip && summary.hasRoomWideEstop,
+              "safety summary triggers strip and marks room-wide E-Stop active")
+        check(summary.localLatched.map(\.id) == ["1"] && summary.remoteLatched.map(\.id) == ["4"],
+              "safety summary separates localDirect latch from freshHeartbeat remote latch")
+        check(summary.staleExpired.map(\.id) == ["2"] && summary.staleLastKnownLatched.map(\.id) == ["2"],
+              "safety summary surfaces stale expired and last-known-latched peers")
+        check(summary.staleRemoteEvidence.map(\.id) == ["2", "3"],
+              "safety summary collects every remote peer with stale robot/E-Stop/presence evidence")
+        check(summary.activeOrigins == [RoomEmergencyOriginInfo(memberID: 4, displayName: "Origin-Peer")],
+              "safety summary resolves emergencyOriginMemberID to Origin-Peer (#4)")
+        check(summary.incidentSequences == ["90071992547409955"],
+              "safety summary preserves UInt64 incident sequence string")
+    }
+
+    // 3. evidence == "staleReport" alone triggers stale flags even if boolean `stale` was false
+    if var obj = try? JSONSerialization.jsonObject(with: Data(PracticeRoomV2ParityFixtures.remoteEvidenceStaleAndOriginJSON.utf8)) as? [String: Any],
+       var members = obj["members"] as? [[String: Any]], members.count == 4,
+       var robot = members[2]["robot"] as? [String: Any] {
+        robot["stale"] = false
+        robot["evidence"] = "staleReport"
+        robot["connection"] = "connected"
+        members[2]["robot"] = robot
+        obj["members"] = members
+        let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+        let parsed = RoomTopologyLiveAdapter.buildFromV2JSON(
+            data, localObservation: estopObs, viewerIsHost: true, canAssignStations: true, canKickMembers: true)
+        let m3 = parsed?.members.first { $0.id == "3" }
+        check(m3?.robotStale == true && m3?.robotState == .unknown && m3?.remoteEvidenceStale == true,
+              "evidence=staleReport forces robot unknown + remoteEvidenceStale even when stale flag is false")
+    } else {
+        check(false, "failed to prepare staleReport-evidence test fixture")
+    }
+
+    // 4. Defense-in-depth (#611 + #629): stale MSRM v2 view MUST clear Ready on EVERY node (even if JSON carried ready=true)
+    let memberObs = PracticeRoomLocalObservation(teamNumber: 254, commState: .connected(host: "10.2.54.2"), estopEngaged: false, canEnable: true)
+    let freshV2 = RoomTopologyLiveAdapter.buildFromV2JSON(
+        Data(PracticeRoomV2ParityFixtures.retainedReadyV2JSON.utf8),
+        localObservation: memberObs,
+        viewerIsHost: false,
+        canAssignStations: false,
+        canKickMembers: false,
+        forceStale: false
+    )
+    check(freshV2?.isStale == false && freshV2?.members.map(\.isReady) == [true, true, true],
+          "fresh v2 control case preserves Ready across all 3 members")
+
+    // Case A: wire stale = true while JSON still has ready = true on all 3 members
+    if var obj = try? JSONSerialization.jsonObject(with: Data(PracticeRoomV2ParityFixtures.retainedReadyV2JSON.utf8)) as? [String: Any] {
+        obj["stale"] = true
+        let staleWireData = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+        let staleCases: [(String, RoomTopologySnapshot?)] = [
+            ("wire.stale=true", RoomTopologyLiveAdapter.buildFromV2JSON(
+                staleWireData, localObservation: memberObs, viewerIsHost: false, canAssignStations: false, canKickMembers: false, forceStale: false)),
+            ("forceStale=true (hostLost/rejoining)", RoomTopologyLiveAdapter.buildFromV2JSON(
+                Data(PracticeRoomV2ParityFixtures.retainedReadyV2JSON.utf8), localObservation: memberObs, viewerIsHost: false, canAssignStations: false, canKickMembers: false, forceStale: true)),
+        ]
+        for (label, snap) in staleCases {
+            check(snap != nil, "#611/#629 \(label) decodes")
+            if let snap {
+                check(snap.isStale, "#611/#629 \(label) marks snapshot stale")
+                check(snap.members.map(\.isReady) == [false, false, false],
+                      "#611/#629 \(label) clears Ready on host, third-party peer, and local member even when JSON retained ready=true")
+                check(snap.members.filter { !$0.isLocal }.allSatisfy {
+                    $0.presenceState == .unknown && $0.robotState == .unknown && $0.emergencyState == .unknown && $0.remoteEvidenceStale
+                }, "#611/#629 \(label) degrades all remote members to unknown + remoteEvidenceStale")
+                let local = snap.members.first(where: \.isLocal)
+                check(local?.presenceState == .online && local?.robotState == .connected && local?.remoteEvidenceStale == false,
+                      "#611/#629 \(label) preserves local direct online/robot facts without marking local remoteEvidenceStale")
+                check(snap.peerLinks.allSatisfy(\.isStale),
+                      "#611/#629 \(label) marks all peer links stale")
+                check(!snap.canAssignStations && !snap.canUnassignStations && !snap.canKickMembers,
+                      "#611/#629 \(label) blocks host mutations while stale")
+            }
+        }
+    } else {
+        check(false, "failed to prepare #611/#629 retained-ready v2 fixture")
+    }
+}
+
+@MainActor
+private func runV2BilingualAndRenderTests(_ check: @MainActor (@autoclosure () -> Bool, String) -> Void) {
+    let previousMode = LanguageManager.shared.mode
+    defer { LanguageManager.shared.setMode(previousMode) }
+
+    func containsCJK(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            (0x2E80...0x9FFF).contains(scalar.value) || (0xF900...0xFAFF).contains(scalar.value)
+        }
+    }
+    let forbiddenChinese = ["全场已停止", "远程复位", "解除急停", "强制使能"]
+    let forbiddenEnglish = ["all stopped", "remote reset", "clear e-stop", "force enable"]
+
+    // 1. Bilingual catalog & dynamic label checks (ZH + EN)
+    LanguageManager.shared.setMode(.chinese)
+    for entry in PracticeRoomL10n.allEntries {
+        let zh = PracticeRoomL10n.text(entry)
+        check(!zh.isEmpty && zh == entry.zh, "PracticeRoomL10n ZH matches entry: \(entry.zh)")
+        check(!forbiddenChinese.contains { zh.contains($0) }, "PracticeRoomL10n ZH never uses forbidden safety wording: \(zh)")
+    }
+    let originZH = RoomEmergencyOriginInfo(memberID: 4, displayName: "Origin-Peer").localizedLabel
+    check(originZH == "触发来源：Origin-Peer (#4)", "ZH origin label formats display name and member ID")
+    let conflictZH = RoomPeerTransport(kind: .wifi, status: .interrupted, conflict: true).localizedStatusLabel
+    check(conflictZH == "协议冲突", "ZH protocolConflict label renders cleanly")
+
+    LanguageManager.shared.setMode(.english)
+    for entry in PracticeRoomL10n.allEntries {
+        let en = PracticeRoomL10n.text(entry)
+        check(!en.isEmpty && en == entry.en, "PracticeRoomL10n EN matches entry: \(entry.en)")
+        check(!containsCJK(en), "PracticeRoomL10n EN has zero CJK leakage: \(en)")
+        let lowered = en.lowercased()
+        check(!forbiddenEnglish.contains { lowered.contains($0) }, "PracticeRoomL10n EN never uses forbidden safety wording: \(en)")
+    }
+    let originEN = RoomEmergencyOriginInfo(memberID: 4, displayName: "Origin-Peer").localizedLabel
+    check(originEN == "Origin: Origin-Peer (#4)" && !containsCJK(originEN),
+          "EN origin label formats display name and member ID without CJK")
+    let conflictEN = RoomPeerTransport(kind: .wifi, status: .interrupted, conflict: true).localizedStatusLabel
+    check(conflictEN == "Protocol Conflict" && !containsCJK(conflictEN),
+          "EN protocolConflict label renders without CJK")
+
+    // 2. PracticeRoomBadgeFlowLayout wraps cleanly within tight container bounds (zero horizontal overflow)
+    let flowHost = NSHostingView(rootView: PracticeRoomBadgeFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+        ForEach(0..<6, id: \.self) { _ in
+            Color.clear.frame(width: 90, height: 22)
+        }
+    }.frame(width: 240))
+    flowHost.layoutSubtreeIfNeeded()
+    check(flowHost.fittingSize.width <= 240.5 && flowHost.fittingSize.height >= 70,
+          "PracticeRoomBadgeFlowLayout wraps 6x90pt badges inside 240pt width into 3 rows without clipping")
+
+    // 3. Offscreen SwiftUI rendering checks across Light/Dark & ZH/EN (healthy multi-link + remoteEvidenceStale + inspector open)
+    let estopObs = PracticeRoomLocalObservation(teamNumber: 1234, commState: .connected(host: "10.12.34.2"), estopEngaged: true, canEnable: false)
+    if let staleSnap = RoomTopologyLiveAdapter.buildFromV2JSON(
+        Data(PracticeRoomV2ParityFixtures.remoteEvidenceStaleAndOriginJSON.utf8),
+        localObservation: estopObs,
+        viewerIsHost: true,
+        canAssignStations: true,
+        canKickMembers: true
+    ) {
+        let renderConfigs: [(String, LanguageMode, ColorScheme, NSAppearance.Name)] = [
+            ("zh-light", .chinese, .light, .aqua),
+            ("en-dark", .english, .dark, .darkAqua),
+        ]
+        for (tag, lang, scheme, appearance) in renderConfigs {
+            LanguageManager.shared.setMode(lang)
+            let view = PracticeRoomTopologyView(snapshot: staleSnap, initialSelectedMemberID: "2")
+                .padding(12)
+                .frame(width: 860, height: 820, alignment: .topLeading)
+                .background(DSTheme.canvas)
+                .environment(\.colorScheme, scheme)
+            let rendered = renderOffscreenBitmap(view, width: 860, height: 820, scale: 1, appearance: appearance)
+            check(rendered.windowWasHidden && rendered.appWasInactive,
+                  "offscreen v2 topology render [\(tag)] keeps window hidden and app inactive")
+            if let bitmap = rendered.bitmap {
+                let metrics = OffscreenBitmapContentCheck.inspect(bitmap, stride: 10)
+                check(metrics.hasVisibleContent,
+                      "offscreen v2 topology render [\(tag)] produces non-blank visible content (buckets=\(metrics.distinctBuckets))")
+            } else {
+                check(false, "offscreen v2 topology render [\(tag)] produces bitmap")
+            }
+        }
+
+        // Also verify PracticeRoomState.loadReadOnlyTopologyForPreview + PracticeRoomView offscreen render
+        LanguageManager.shared.setMode(.chinese)
+        let previewRoom = PracticeRoomState(previewMode: true)
+        defer { previewRoom.shutdown() }
+        previewRoom.loadReadOnlyTopologyForPreview(staleSnap)
+        check(previewRoom.isPreviewMode && previewRoom.topologySnapshot == staleSnap,
+              "loadReadOnlyTopologyForPreview exposes exact read-only v2 snapshot in preview mode")
+        let roomView = PracticeRoomView(room: previewRoom)
+            .frame(width: 920, height: 820)
+            .background(DSTheme.canvas)
+            .environment(\.colorScheme, .light)
+        let roomRendered = renderOffscreenBitmap(roomView, width: 920, height: 820, scale: 1, appearance: .aqua)
+        check(roomRendered.windowWasHidden && roomRendered.bitmap.map { OffscreenBitmapContentCheck.inspect($0, stride: 10).hasVisibleContent } == true,
+              "offscreen PracticeRoomView with v2 stale snapshot renders visibly without showing window")
+    } else {
+        check(false, "failed to decode v2 stale snapshot for offscreen render check")
+    }
+}
+
+/// Captures deterministic 2x full-window screenshots of the updated Practice Room MSRM v2 states
+/// for visual inspection (`--room-snapshots <output-dir>`). Runs strictly offscreen at 2x scale.
+@MainActor
+func renderPracticeRoomVisualSnapshots(into directory: URL) -> (written: Int, failed: [String]) {
+    let previousSkipChrome = ProcessInfo.processInfo.environment["MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY"]
+    setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", "1", 1)
+    defer {
+        if let previousSkipChrome {
+            setenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY", previousSkipChrome, 1)
+        } else {
+            unsetenv("MATCHSTICKS_DS_SKIP_CHROME_ACCESSORY")
+        }
+    }
+    let previousLang = LanguageManager.shared.mode
+    defer { LanguageManager.shared.setMode(previousLang) }
+
+    do {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    } catch {
+        return (0, ["create directory failed: \(error.localizedDescription)"])
+    }
+
+    let repositoryRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let iconsDir = repositoryRoot.appendingPathComponent("Sources/MatchSticksDriverStaion/Resources/AppIcons")
+
+    let healthyObs = PracticeRoomLocalObservation(teamNumber: 1234, commState: .connected(host: "10.12.34.2"), estopEngaged: false, canEnable: true)
+    let estopObs = PracticeRoomLocalObservation(teamNumber: 1234, commState: .connected(host: "10.12.34.2"), estopEngaged: true, canEnable: false)
+    let memberObs = PracticeRoomLocalObservation(teamNumber: 254, commState: .connected(host: "10.2.54.2"), estopEngaged: false, canEnable: true)
+
+    guard let healthySnap = RoomTopologyLiveAdapter.buildFromV2JSON(
+        Data(PracticeRoomV2ParityFixtures.healthyMultiLinkJSON.utf8),
+        localObservation: healthyObs,
+        viewerIsHost: true,
+        canAssignStations: true,
+        canKickMembers: true
+    ),
+    let staleEstopSnap = RoomTopologyLiveAdapter.buildFromV2JSON(
+        Data(PracticeRoomV2ParityFixtures.remoteEvidenceStaleAndOriginJSON.utf8),
+        localObservation: estopObs,
+        viewerIsHost: true,
+        canAssignStations: true,
+        canKickMembers: true
+    ),
+    let hostLostSnap = RoomTopologyLiveAdapter.buildFromV2JSON(
+        Data(PracticeRoomV2ParityFixtures.retainedReadyV2JSON.utf8),
+        localObservation: memberObs,
+        viewerIsHost: false,
+        canAssignStations: false,
+        canKickMembers: false,
+        forceStale: true
+    ) else {
+        return (0, ["failed to decode MSRM v2 fixtures"])
+    }
+
+    struct Scene {
+        let filename: String
+        let snapshot: RoomTopologySnapshot
+        let language: LanguageMode
+        let scheme: ColorScheme
+        let appearance: NSAppearance.Name
+        let estopOnModel: Bool
+        let inspectorMemberID: String?
+    }
+
+    let scenes: [Scene] = [
+        Scene(filename: "practice-room-v2-healthy-light-zh@2x.png", snapshot: healthySnap, language: .chinese, scheme: .light, appearance: .aqua, estopOnModel: false, inspectorMemberID: nil),
+        Scene(filename: "practice-room-v2-stale-estop-light-zh@2x.png", snapshot: staleEstopSnap, language: .chinese, scheme: .light, appearance: .aqua, estopOnModel: true, inspectorMemberID: nil),
+        Scene(filename: "practice-room-v2-stale-estop-dark-en@2x.png", snapshot: staleEstopSnap, language: .english, scheme: .dark, appearance: .darkAqua, estopOnModel: true, inspectorMemberID: nil),
+        Scene(filename: "practice-room-v2-host-lost-light-en@2x.png", snapshot: hostLostSnap, language: .english, scheme: .light, appearance: .aqua, estopOnModel: false, inspectorMemberID: nil),
+        Scene(filename: "practice-room-v2-inspector-stale-dark-en@2x.png", snapshot: staleEstopSnap, language: .english, scheme: .dark, appearance: .darkAqua, estopOnModel: true, inspectorMemberID: "2"),
+    ]
+
+    var written = 0
+    var failed: [String] = []
+
+    for scene in scenes {
+        LanguageManager.shared.setMode(scene.language)
+        if let selectedID = scene.inspectorMemberID {
+            let topoView = PracticeRoomTopologyView(snapshot: scene.snapshot, initialSelectedMemberID: selectedID)
+                .padding(20)
+                .frame(width: 1180, height: 920, alignment: .topLeading)
+                .background(DSTheme.canvas)
+                .environment(\.colorScheme, scene.scheme)
+            let rendered = renderOffscreenBitmap(topoView, width: 1180, height: 920, scale: 2, appearance: scene.appearance, settleSeconds: 0.08)
+            guard let rep = rendered.bitmap, let png = rep.representation(using: .png, properties: [:]) else {
+                failed.append("\(scene.filename): render or PNG encode failed")
+                continue
+            }
+            do {
+                try png.write(to: directory.appendingPathComponent(scene.filename))
+                written += 1
+            } catch {
+                failed.append("\(scene.filename): \(error.localizedDescription)")
+            }
+            continue
+        }
+
+        let suite = TestSettingsSuite.make("org.ghfrc.driverstation.test.room.snapshot")
+        let model = DSModel(settingsDefaults: suite.defaults, persistenceEnabled: false) { center in
+            center.artworkLoader = { NSImage(contentsOf: iconsDir.appendingPathComponent("\($0).png")) }
+            center.wirelessArtworkLoader = { NSImage(contentsOf: iconsDir.appendingPathComponent("\($0).png")) }
+            center.systemDarkProvider = { scene.scheme == .dark }
+            center.applier = { _ in }
+        }
+        model.teamNumber = 1234
+        model.commState = .connected(host: "10.12.34.2")
+        model.robotTrace.hasRobotCode = true
+        model.batteryVolts = 12.42
+        if scene.estopOnModel {
+            model.triggerEstop()
+        }
+
+        let room = PracticeRoomState(previewMode: true)
+        room.loadReadOnlyTopologyForPreview(scene.snapshot)
+        let rootView = RootView(
+            model: model,
+            updates: UpdateCenter(),
+            windowFlow: DriverStationWindowFlow(),
+            initialPage: .room,
+            room: room
+        )
+        .environment(\.colorScheme, scene.scheme)
+
+        // Full-window 1180x1320 @ 2x (2360x2640 px) so header, safety strip, full topology canvas, legend, and safety bar are all visible together.
+        let rendered = renderOffscreenBitmap(rootView, width: 1180, height: 1320, scale: 2, appearance: scene.appearance, settleSeconds: 0.08)
+        room.shutdown()
+        suite.delete()
+
+        guard let rep = rendered.bitmap, let png = rep.representation(using: .png, properties: [:]) else {
+            failed.append("\(scene.filename): render or PNG encode failed")
+            continue
+        }
+        do {
+            try png.write(to: directory.appendingPathComponent(scene.filename))
+            written += 1
+        } catch {
+            failed.append("\(scene.filename): \(error.localizedDescription)")
+        }
+    }
+
+    return (written, failed)
 }
 
 @MainActor
