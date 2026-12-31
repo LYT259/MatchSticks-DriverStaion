@@ -240,7 +240,7 @@ class Sim:
             return msec(0.3 + self.rng.random() * 1.2)
         if kind == "wifi":
             return msec(2 + self.rng.random() * 16)
-        return msec(max(15, random.lognormvariate(3.6, 0.5)))
+        return msec(max(15, self.rng.lognormvariate(3.6, 0.5)))
 
     def link_down(self, member, kind, detection_s=None, silent=False):
         self.actions.append({"op": "linkDown", "device": member.label, "kind": kind, "silent": silent})
