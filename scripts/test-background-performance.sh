@@ -110,8 +110,8 @@ preflight_ports_and_processes_free() {
     fi
 }
 
-# 锁前先做一次只读预检快速失败；构建与拷贝在拿锁前完成，避免重编译干扰测量或拖长持锁。
-preflight_ports_and_processes_free
+# 构建与拷贝在拿锁前完成，避免重编译干扰测量或拖长持锁；
+# 进程/端口冲突只在拿锁之后复查（#642：锁前不得因其他会话合法持锁运行而失败）。
 perf_now_ms
 PERF_PRELOCK_START_MS="$PERF_NOW_MS"
 echo "▶ 构建未使能的后台调度回归副本（锁前构建，仅 .app）"

@@ -2154,6 +2154,215 @@ else
     bad "#624 整条链路当后台作业起：被测脚本没有收到 INT（得到退出码 ${int_rc}）"
 fi
 
+echo "== #642 锁前预检收敛：锁前不得因进程/端口竞争失败，拿锁后复查不放松 =="
+# 结构回归：三份固定端口测试入口里，进程/端口冲突检查函数（require_no_existing_processes /
+# require_fixed_ports_free / preflight_ports_and_processes_free）的调用行一律只能在拿锁之后出现；
+# 拿锁后还必须保留至少一次复查（fail-closed 不放松）。只统计裸调用行，函数定义行不计。
+check_no_prelock_preflight() { # $1=脚本路径；违规时向 stdout 逐行报告并返回非零
+    local script="$1"
+    local acquire_line
+    local fn
+    local line_no
+    local seen_after
+    local bad=0
+    acquire_line="$(grep -n -F 'matchsticks_test_port_lock_acquire "' "$script" | head -1 | cut -d: -f1)"
+    if [ -z "$acquire_line" ]; then
+        echo "$script: 找不到 matchsticks_test_port_lock_acquire 调用"
+        return 1
+    fi
+    for fn in require_no_existing_processes require_fixed_ports_free preflight_ports_and_processes_free; do
+        grep -Fq "$fn()" "$script" || continue
+        seen_after=0
+        while IFS= read -r line_no; do
+            [ -n "$line_no" ] || continue
+            if [ "$line_no" -lt "$acquire_line" ]; then
+                echo "$script:$line_no: 锁前出现 ${fn}（#642：会破坏 FIFO 排队）"
+                bad=1
+            else
+                seen_after=1
+            fi
+        done < <(awk -v fn="$fn" '{ line = $0; sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line); if (line == fn) print NR }' "$script")
+        if [ "$seen_after" -eq 0 ]; then
+            echo "$script: 拿锁之后没有 ${fn} 复查（#642：拿锁后的冲突复查不可丢）"
+            bad=1
+        fi
+    done
+    return "$bad"
+}
+
+for script in test-update.sh test-e2e.sh test-background-performance.sh; do
+    if violations="$(check_no_prelock_preflight "scripts/$script")"; then
+        ok "$script 无锁前进程/端口预检，拿锁后复查保留"
+    else
+        bad "$script 锁前预检违反 #642：$violations"
+    fi
+done
+
+# 阳性对照：往副本的锁前重新塞回一次进程检查，结构检查必须抓得到（防结构断言假绿）
+control642="$WORK/port-lock-642-control"
+mkdir -p "$control642"
+cp scripts/test-e2e.sh "$control642/test-e2e.sh"
+python3 -I - "$control642/test-e2e.sh" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+needle = 'matchsticks_test_port_lock_acquire "test-e2e.sh"'
+assert text.count(needle) == 1, text.count(needle)
+open(path, "w", encoding="utf-8").write(text.replace(needle, 'require_no_existing_processes\n' + needle, 1))
+PY
+if check_no_prelock_preflight "$control642/test-e2e.sh" > "$control642/report.txt" 2>&1; then
+    bad "阳性对照：锁前重新塞入 require_no_existing_processes 的副本未被结构检查抓到"
+else
+    ok "阳性对照：结构检查确实能抓回锁前预检回归"
+fi
+
+# 行为回归：会话 A 持 FIFO 锁并占用测试进程/端口；会话 B 设 MATCHSTICKS_DS_TEST_PORT_WAIT 排队，
+# 不在锁前失败；A 释放后 B 拿锁、复查通过。检查函数取自真实 test-e2e.sh（进程名与端口替换为
+# 夹具专用目标，逻辑与真实复查一致），锁本体用真实的 scripts/port-lock.sh。
+q642="$WORK/port-lock-642-behavior"
+mkdir -p "$q642/scripts"
+cp scripts/port-lock.sh scripts/exit-guard.sh "$q642/scripts/"
+{
+    awk '/^require_no_existing_processes\(\) \{/,/^\}/' scripts/test-e2e.sh \
+        | sed 's/for name in .*GHDSSim; do/for name in Mds642FixtureApp; do/'
+    awk '/^require_fixed_ports_free\(\) \{/,/^\}/' scripts/test-e2e.sh \
+        | sed -e 's/6767/59967/g' -e 's/6768/59968/g' -e 's/1740/59940/g' -e 's/1110/59910/g' -e 's/1150/59950/g'
+} > "$q642/scripts/checks642.sh"
+grep -q 'require_no_existing_processes()' "$q642/scripts/checks642.sh" || fail "642 夹具：require_no_existing_processes 抽取失败"
+grep -q '59967' "$q642/scripts/checks642.sh" || fail "642 夹具：require_fixed_ports_free 端口替换失败"
+
+cat > "$q642/scripts/runner642.sh" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+ROOT="$1"
+LOCK="$2"
+MARK="$3"
+source "$ROOT/scripts/port-lock.sh"
+source "$ROOT/scripts/checks642.sh"
+trap matchsticks_test_port_lock_release EXIT
+trap 'exit 143' TERM
+fail() { echo "✗ 642-runner $1" >&2; exit 1; }
+# 无锁快检：纯参数/文件存在检查（不涉及端口与测试进程竞争）
+[ -f "$ROOT/scripts/port-lock.sh" ] || fail "port-lock.sh 缺失"
+[ -n "$MARK" ] || fail "缺少标记参数"
+# 模拟锁前构建（真实脚本的 build-app.sh 全在拿锁之前完成）
+sleep 0.3
+# 进入固定端口 FIFO 锁队列
+matchsticks_test_port_lock_acquire "test-642-runner" "$LOCK"
+echo "acquired" > "$MARK"
+# 拿锁后立即复查进程与端口（与真实脚本拿锁后的复查一致）
+require_no_existing_processes
+require_fixed_ports_free
+echo "postlock-ok" >> "$MARK"
+exit 0
+EOF
+
+cat > "$q642/scripts/holder642.sh" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+ROOT="$1"
+LOCK="$2"
+source "$ROOT/scripts/port-lock.sh"
+APP_PID=""
+PORT_PID=""
+cleanup() {
+    matchsticks_test_port_lock_release || true
+    [ -n "$APP_PID" ] && kill "$APP_PID" 2>/dev/null || true
+    [ -n "$PORT_PID" ] && kill "$PORT_PID" 2>/dev/null || true
+    [ -n "$APP_PID" ] && wait "$APP_PID" 2>/dev/null || true
+    [ -n "$PORT_PID" ] && wait "$PORT_PID" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+matchsticks_test_port_lock_acquire "test-642-holder" "$LOCK"
+# 模拟持锁会话的隔离测试实例（Mds642FixtureApp）与测试端口（UDP 59910）
+perl -e 'exec {"/bin/sleep"} "Mds642FixtureApp", "300"' &
+APP_PID=$!
+perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new(LocalAddr=>"0.0.0.0",LocalPort=>59910,Proto=>"udp") or die "bind failed"; sleep 300' &
+PORT_PID=$!
+echo ready > "$ROOT/holder.ready"
+while [ ! -e "$ROOT/release-a" ]; do sleep 0.1; done
+kill "$APP_PID" 2>/dev/null || true
+kill "$PORT_PID" 2>/dev/null || true
+wait "$APP_PID" 2>/dev/null || true
+wait "$PORT_PID" 2>/dev/null || true
+APP_PID=""
+PORT_PID=""
+exit 0
+EOF
+
+q_lock="$q642/behavior.lock"
+rm -f "$q642/release-a" "$q642/holder.ready"
+MATCHSTICKS_DS_TEST_PORT_WAIT=30 bash "$q642/scripts/holder642.sh" "$q642" "$q_lock" >"$q642/holder.out" 2>&1 &
+holder_pid=$!
+i=0
+while [ ! -f "$q642/holder.ready" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+if [ ! -f "$q642/holder.ready" ]; then
+    kill -TERM "$holder_pid" 2>/dev/null || true
+    wait "$holder_pid" 2>/dev/null || true
+    fail "642 夹具：会话 A 未在 10s 内持锁就绪（$(cat "$q642/holder.out")）"
+fi
+pgrep -x Mds642FixtureApp >/dev/null 2>&1 || fail "642 夹具：会话 A 的测试实例进程未起"
+MATCHSTICKS_DS_TEST_PORT_WAIT=30 bash "$q642/scripts/runner642.sh" "$q642" "$q_lock" "$q642/b-acquired.txt" >"$q642/b.out" 2>&1 &
+b_pid=$!
+sleep 2
+if kill -0 "$b_pid" 2>/dev/null; then
+    ok "会话 B 在会话 A 持锁期间排队等待（未在锁前失败退出）"
+else
+    bad "会话 B 在锁前就退出了：$(cat "$q642/b.out")"
+fi
+[ ! -e "$q642/b-acquired.txt" ] || bad "会话 B 在会话 A 释放前进入了临界区"
+touch "$q642/release-a"
+i=0
+while kill -0 "$b_pid" 2>/dev/null && [ "$i" -lt 120 ]; do sleep 0.1; i=$((i + 1)); done
+if kill -0 "$b_pid" 2>/dev/null; then
+    kill -TERM "$b_pid" 2>/dev/null || true
+    wait "$b_pid" 2>/dev/null || true
+    kill -TERM "$holder_pid" 2>/dev/null || true
+    wait "$holder_pid" 2>/dev/null || true
+    bad "会话 B 在会话 A 释放后 12s 内未完成排队接管"
+else
+    b_rc=0
+    wait "$b_pid" 2>/dev/null || b_rc=$?
+    wait "$holder_pid" 2>/dev/null || true
+    if [ "$b_rc" -eq 0 ] && [ -f "$q642/b-acquired.txt" ] && grep -q 'postlock-ok' "$q642/b-acquired.txt"; then
+        ok "会话 A 释放后会话 B 拿锁并通过拿锁后的进程/端口复查"
+    else
+        bad "会话 B 排队后未正常完成（rc=${b_rc}）：$(cat "$q642/b.out")"
+    fi
+    grep -q '"event":"port_lock_wait"' "$q642/b.out" || bad "会话 B 没有记录 port_lock_wait 指标"
+    grep -qE '"queue_wait_ms":[1-9][0-9]*' "$q642/b.out" || bad "会话 B 的排队等待时长记录为 0（未真正排队）"
+fi
+
+# 负对照：锁空闲但外部进程/端口仍被占用时，拿锁后复查必须失败，且绝不强杀外部进程
+q_neg="$q642/negative"
+mkdir -p "$q_neg"
+perl -e 'exec {"/bin/sleep"} "Mds642FixtureApp", "300"' &
+neg_app=$!
+perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new(LocalAddr=>"0.0.0.0",LocalPort=>59910,Proto=>"udp") or die "bind failed"; sleep 300' &
+neg_port=$!
+sleep 0.5
+neg_rc=0
+MATCHSTICKS_DS_TEST_PORT_WAIT=30 bash "$q642/scripts/runner642.sh" "$q642" "$q_neg/lock" "$q_neg/marker.txt" >"$q_neg/out.txt" 2>&1 || neg_rc=$?
+if [ "$neg_rc" -ne 0 ] && [ -f "$q_neg/marker.txt" ] && grep -q 'acquired' "$q_neg/marker.txt" \
+    && ! grep -q 'postlock-ok' "$q_neg/marker.txt"; then
+    ok "负对照：拿锁后仍被外部进程/端口占用时立即失败（rc=${neg_rc}）"
+else
+    bad "负对照未按预期失败（rc=${neg_rc}）：$(cat "$q_neg/out.txt")"
+fi
+grep -q 'Mds642FixtureApp' "$q_neg/out.txt" && grep -q '不会强杀' "$q_neg/out.txt" \
+    && ok "负对照：失败说明点名外部进程且声明不抢占" \
+    || bad "负对照：失败说明未点名外部进程或未声明不抢占"
+if kill -0 "$neg_app" 2>/dev/null && kill -0 "$neg_port" 2>/dev/null; then
+    ok "负对照：外部进程与端口占用者未被强杀"
+else
+    bad "负对照：外部进程被测试强杀（安全红线）"
+fi
+kill "$neg_app" 2>/dev/null || true
+kill "$neg_port" 2>/dev/null || true
+wait "$neg_app" 2>/dev/null || true
+wait "$neg_port" 2>/dev/null || true
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     echo "validation script tests: $PASS passed"

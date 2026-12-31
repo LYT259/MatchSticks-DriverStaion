@@ -27,7 +27,7 @@
 # A 先跑才能保证 A 对 legA.log 的「重启后继承测试环境」断言不是被别的 leg 的重启满足的。
 #
 # 隔离与清理：每次运行 mktemp 独立 WORK；不 pkill -x、不按宽匹配清进程，也不抢占
-# 其他会话的 8123；前置发现已有 GHDS/MatchSticksDriverStaion/模拟器直接退出报告。测试副本的
+# 其他会话的 8123；拿锁后发现已有 GHDS/MatchSticksDriverStaion/模拟器直接退出报告。测试副本的
 # Info.plist 注入 LSEnvironment（LaunchServices 重启后仍继承测试设置）和 Sparkle 的
 # SUDefaultsDomain（Sparkle 偏好也落测试 suite），随后重新 ad-hoc 签名；beta 渠道 leg 使用
 # 第二个独立 suite（预写 updateChannel=beta）；正式域 org.ghfrc.driverstation 做全量 UserDefaults
@@ -263,9 +263,8 @@ snapshot_production_domain() {
     if [ "$#" -ge 1 ]; then printf '%s' "$payload" > "$1"; fi
 }
 
-# 拿锁前先做只读进程预检快速失败；构建、密钥与 .app 副本准备全部在锁前、本 run 独立的 WORK/SUITE 内完成。
-require_no_existing_processes
-
+# 构建、密钥与 .app 副本准备全部在锁前、本 run 独立的 WORK/SUITE 内完成；
+# 进程/端口冲突只在拿锁之后复查（#642：锁前不得因其他会话合法持锁运行而失败）。
 WORK="$(mktemp -d "$TMP_BASE/matchsticks-driver-staion-update-e2e.XXXXXX")"
 mkdir -p "$WORK/web"
 HTTP_REQUEST_LOG="$WORK/http-requests.log"
