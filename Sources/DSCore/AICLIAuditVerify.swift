@@ -1191,22 +1191,40 @@ public enum AICLIAuditVerify {
                         ]
                     ))
                     noteIntegrityFailure(.corruptFile, "audit_sequence_regression", detail: "line \(currentLineNumber) seq \(seq)")
-                } else if prev < Int64.max && seq > prev + 1 {
-                    let missing = seq - prev - 1
-                    sequenceGaps += 1
-                    collector.append(Anomaly(
-                        kind: "sequence_gap",
-                        severity: .error,
-                        line: currentLineNumber,
-                        message: "sequence gap: expected \(prev + 1), found \(seq) (\(missing) missing)",
-                        details: [
-                            "previous": .int(prev),
-                            "expected": .int(prev + 1),
-                            "actual": .int(seq),
-                            "missingCount": .int(missing),
-                        ]
-                    ))
-                    noteIntegrityFailure(.corruptFile, "audit_sequence_gap", detail: "line \(currentLineNumber) seq \(seq)")
+                } else {
+                    if prev < Int64.max && seq > prev + 1 {
+                        let missing = seq - prev - 1
+                        sequenceGaps += 1
+                        collector.append(Anomaly(
+                            kind: "sequence_gap",
+                            severity: .error,
+                            line: currentLineNumber,
+                            message: "sequence gap: expected \(prev + 1), found \(seq) (\(missing) missing)",
+                            details: [
+                                "previous": .int(prev),
+                                "expected": .int(prev + 1),
+                                "actual": .int(seq),
+                                "missingCount": .int(missing),
+                            ]
+                        ))
+                        noteIntegrityFailure(.corruptFile, "audit_sequence_gap", detail: "line \(currentLineNumber) seq \(seq)")
+                    }
+                    if seenSequences.contains(seq) {
+                        sequenceDuplicates += 1
+                        collector.append(Anomaly(
+                            kind: "sequence_duplicate",
+                            severity: .error,
+                            line: currentLineNumber,
+                            message: "duplicate sequence number \(seq) already seen earlier",
+                            details: [
+                                "previous": .int(prev),
+                                "actual": .int(seq),
+                                "expected": prev < Int64.max ? .int(prev + 1) : .null,
+                                "afterRegression": true,
+                            ]
+                        ))
+                        noteIntegrityFailure(.corruptFile, "audit_sequence_duplicate", detail: "line \(currentLineNumber) seq \(seq)")
+                    }
                 }
             }
             seenSequences.insert(seq)
@@ -1344,25 +1362,66 @@ public enum AICLIAuditVerify {
     }
 
     /// 识别审计 params 中的目标信息。遵循 AIPolicyTarget 的 fail-closed 原则：
-    /// 显式非回环/真机标记判为真机；显式核实回环标记判为回环；缺目标元数据时判为未核实（在 4A 下按真机拦截）。
+    /// 显式非回环/真机标记判为真机；仅在显式布尔 verifiedLoopback/targetLoopback == true 且全部主机字段为回环且无冲突时才判为已核实回环；
+    /// 非布尔标志、未带核实标记的 localhost/127.0.0.1 或缺失目标元数据一律判为未核实（在 4A 下按真机拦截）。
     private static func classifyAuditTarget(_ params: AIJSON) -> TargetClassification {
         guard let object = params.objectValue else {
             return .unverified(host: nil, reason: "no_target_metadata")
         }
 
-        // 先查显式真机/非回环布尔标记
-        if object["realRobot"]?.boolValue == true || object["allowRealRobot"]?.boolValue == true {
-            return .explicitRealRobot(host: extractHostString(object), reason: "explicit_real_robot_flag")
-        }
-        if object["verifiedLoopback"]?.boolValue == false || object["targetLoopback"]?.boolValue == false {
-            return .explicitRealRobot(host: extractHostString(object), reason: "loopback_flag_false")
-        }
-        if let targetObj = object["target"]?.objectValue,
-           targetObj["verifiedLoopback"]?.boolValue == false || targetObj["targetLoopback"]?.boolValue == false {
-            return .explicitRealRobot(host: extractHostString(object), reason: "target_loopback_flag_false")
+        // 先查显式真机布尔标记（非布尔值按 fail-closed 拒绝放行）
+        for key in ["realRobot", "allowRealRobot"] {
+            if let value = object[key], !value.isNull {
+                guard let flag = value.boolValue else {
+                    return .unverified(host: extractHostString(object), reason: "non_boolean_real_robot_flag")
+                }
+                if flag {
+                    return .explicitRealRobot(host: extractHostString(object), reason: "explicit_real_robot_flag")
+                }
+            }
         }
 
-        // 再查所有可能出现的主机/地址字符串字段
+        // 再查全部可能的回环核实布尔标志（任意一处为 false 判真机，任意一处非布尔 fail-closed，冲突不得互盖）
+        var loopbackFlagValues: [AIJSON] = []
+        if let v = object["verifiedLoopback"], !v.isNull { loopbackFlagValues.append(v) }
+        if let v = object["targetLoopback"], !v.isNull { loopbackFlagValues.append(v) }
+        if let targetObj = object["target"]?.objectValue {
+            if let v = targetObj["verifiedLoopback"], !v.isNull { loopbackFlagValues.append(v) }
+            if let v = targetObj["targetLoopback"], !v.isNull { loopbackFlagValues.append(v) }
+        }
+        var hasExplicitLoopbackTrue = false
+        var hasNonBooleanLoopbackFlag = false
+        for value in loopbackFlagValues {
+            if let flag = value.boolValue {
+                if !flag {
+                    return .explicitRealRobot(host: extractHostString(object), reason: "loopback_flag_false")
+                }
+                hasExplicitLoopbackTrue = true
+            } else {
+                hasNonBooleanLoopbackFlag = true
+            }
+        }
+
+        // 检查所有主机/目标字段的类型与回环合法性
+        let hostKeys = ["host", "peer", "address", "robotHost", "configuredHost"]
+        var hasMalformedHostField = false
+        for key in hostKeys {
+            if let value = object[key], !value.isNull, value.stringValue == nil {
+                hasMalformedHostField = true
+            }
+        }
+        if let targetValue = object["target"], !targetValue.isNull,
+           targetValue.stringValue == nil, targetValue.objectValue == nil {
+            hasMalformedHostField = true
+        }
+        if let targetObj = object["target"]?.objectValue {
+            for key in ["host", "peer", "address"] {
+                if let value = targetObj[key], !value.isNull, value.stringValue == nil {
+                    hasMalformedHostField = true
+                }
+            }
+        }
+
         let hostCandidates = extractAllHostStrings(object)
         for candidate in hostCandidates {
             if !AIPolicy.isLoopbackHost(candidate) {
@@ -1371,21 +1430,20 @@ public enum AICLIAuditVerify {
             }
         }
 
-        // 显式核实的回环布尔标记（且上面未发现任何非回环主机）
-        if object["verifiedLoopback"]?.boolValue == true || object["targetLoopback"]?.boolValue == true {
-            return .provenLoopback(host: hostCandidates.first.map { AIUntrustedData.sanitizedText($0, maximumBytes: 128) })
+        if hasNonBooleanLoopbackFlag {
+            return .unverified(host: extractHostString(object), reason: "non_boolean_loopback_flag")
         }
-        if let targetObj = object["target"]?.objectValue,
-           targetObj["verifiedLoopback"]?.boolValue == true || targetObj["targetLoopback"]?.boolValue == true {
+        if hasMalformedHostField {
+            return .unverified(host: extractHostString(object), reason: "malformed_target_field")
+        }
+
+        // 严格对齐 AIPolicyTarget：只有显式布尔 verifiedLoopback / targetLoopback == true 才算已核实回环；
+        // 裸 localhost / 127.0.0.1 缺少核实标记时一律按未核实（真机）处理。
+        if hasExplicitLoopbackTrue {
             return .provenLoopback(host: hostCandidates.first.map { AIUntrustedData.sanitizedText($0, maximumBytes: 128) })
         }
 
-        // 所有显式主机字段均存在且均为回环字面量，但未带 verifiedLoopback=true：若明确标注了回环主机，仍归为已标注回环
-        if let firstHost = hostCandidates.first {
-            return .provenLoopback(host: AIUntrustedData.sanitizedText(firstHost, maximumBytes: 128))
-        }
-
-        return .unverified(host: nil, reason: "unverified_target_treated_as_real_robot")
+        return .unverified(host: extractHostString(object), reason: "unverified_target_treated_as_real_robot")
     }
 
     private static func extractHostString(_ object: [String: AIJSON]) -> String? {
@@ -1556,10 +1614,13 @@ public enum AICLIAuditVerify {
         if bench4a {
             // (a) 用合成的非回环真机目标逐模式校验：真机使能必须被拒绝（不得放行，也不得在 4A 开放真机使能）
             let realTarget = AIPolicyTarget(host: "10.0.0.2")
+            let probeDuration = rules.maxEnableDurationSeconds > 0
+                ? min(1.0, rules.maxEnableDurationSeconds)
+                : 1.0
             var allowsUnapprovedEnable = false
             var permitsApprovalEnable = false
             for mode in AIRobotMode.allCases {
-                let decision = inspected.evaluate(.enable(mode: mode, target: realTarget, duration: 1))
+                let decision = inspected.evaluate(.enable(mode: mode, target: realTarget, duration: probeDuration))
                 switch decision {
                 case .allowed:
                     allowsUnapprovedEnable = true
@@ -1670,6 +1731,16 @@ public enum AICLIAuditVerify {
                         kind: "policy_control_guardrail_enabled_in_read_only",
                         message: "read-only/off policy must not enable allowVirtualInput or allowNT4Write",
                         details: ["allowVirtualInput": .bool(rules.allowVirtualInput), "allowNT4Write": .bool(rules.allowNT4Write)]
+                    ))
+                }
+                if !rules.allowedModes.isEmpty {
+                    disallowsRealRobotEnable = false
+                    violations.append(PolicyFinding(
+                        kind: "policy_allowed_modes_non_empty_in_read_only",
+                        message: "read-only/off policy must have empty allowedModes",
+                        details: [
+                            "allowedModes": .array(AIRobotMode.allCases.filter { rules.allowedModes.contains($0) }.map { .string($0.rawValue) }),
+                        ]
                     ))
                 }
             } else if inspected.level == .simOnly && rules.maxEnableDurationSeconds > bench4aMaxSimEnableDurationSeconds {

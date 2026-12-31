@@ -425,6 +425,47 @@ private func aiCLIAuditVerifyIntegrityTests() {
           && aiAuditVerifyHasAnomaly(regRun.first["result"], kind: "sequence_regression", severity: "error"),
           "sequence regression is detected along with duplicate revisit")
 
+    // 回退后重新递增命中已出现序号：[1, 3, 2, 3] 与 [1, 5, 2, 5] 都必须检出 sequence_duplicate
+    let regRevisitStepURL = root.appendingPathComponent("seq-reg-revisit-step.jsonl")
+    aiAuditVerifyWrite(
+        [
+            aiAuditVerifyLine(seq: 1, action: "status", decision: .allowed),
+            aiAuditVerifyLine(seq: 3, action: "status", decision: .allowed),
+            aiAuditVerifyLine(seq: 2, action: "status", decision: .allowed),
+            aiAuditVerifyLine(seq: 3, action: "policy", decision: .allowed),
+        ].joined(separator: "\n") + "\n",
+        to: regRevisitStepURL
+    )
+    let regRevisitStepRun = AICLIRun(["audit", "verify", "--file", regRevisitStepURL.path, "--json"], environment: environment)
+    aiCLIFailure(regRevisitStepRun, .corruptFile, "audit_sequence_gap", "sequence [1, 3, 2, 3] revisit duplicate")
+    check(regRevisitStepRun.first["result"]["summary"]["sequenceRange"]["gaps"].intValue == 1
+          && regRevisitStepRun.first["result"]["summary"]["sequenceRange"]["regressions"].intValue == 1
+          && regRevisitStepRun.first["result"]["summary"]["sequenceRange"]["duplicates"].intValue == 1
+          && aiAuditVerifyAnomalies(regRevisitStepRun.first["result"]).contains {
+              $0["kind"].stringValue == "sequence_duplicate" && $0["line"].intValue == 4
+          },
+          "[1, 3, 2, 3] emits sequence_duplicate on line 4 after regression")
+
+    let regRevisitGapURL = root.appendingPathComponent("seq-reg-revisit-gap.jsonl")
+    aiAuditVerifyWrite(
+        [
+            aiAuditVerifyLine(seq: 1, action: "status", decision: .allowed),
+            aiAuditVerifyLine(seq: 5, action: "status", decision: .allowed),
+            aiAuditVerifyLine(seq: 2, action: "status", decision: .allowed),
+            aiAuditVerifyLine(seq: 5, action: "policy", decision: .allowed),
+        ].joined(separator: "\n") + "\n",
+        to: regRevisitGapURL
+    )
+    let regRevisitGapRun = AICLIRun(["audit", "verify", "--file", regRevisitGapURL.path, "--json"], environment: environment)
+    aiCLIFailure(regRevisitGapRun, .corruptFile, "audit_sequence_gap", "sequence [1, 5, 2, 5] revisit duplicate with gap")
+    check(regRevisitGapRun.first["result"]["summary"]["sequenceRange"]["gaps"].intValue == 2
+          && regRevisitGapRun.first["result"]["summary"]["sequenceRange"]["regressions"].intValue == 1
+          && regRevisitGapRun.first["result"]["summary"]["sequenceRange"]["duplicates"].intValue == 1
+          && aiAuditVerifyAnomalies(regRevisitGapRun.first["result"]).contains {
+              $0["kind"].stringValue == "sequence_duplicate" && $0["line"].intValue == 4
+          },
+          "[1, 5, 2, 5] emits both sequence_gap and sequence_duplicate on line 4")
+
     // Int64.max 边界：不得发生算术溢出崩溃
     let maxSeqURL = root.appendingPathComponent("seq-max.jsonl")
     aiAuditVerifyWrite(
@@ -566,6 +607,9 @@ private func aiCLIAuditVerifyBench4ATests() {
         ("full-access-unapproved",
          "{\"level\":\"fullAccess\",\"guardrails\":{\"allowRealRobot\":true,\"requirePerEnableApproval\":false}}",
          "policy_allows_unapproved_real_robot_enable"),
+        ("subsecond-unapproved-real",
+         "{\"level\":\"benchTuning\",\"guardrails\":{\"allowRealRobot\":true,\"requirePerEnableApproval\":false,\"maxEnableDurationSeconds\":0.5}}",
+         "policy_allows_unapproved_real_robot_enable"),
         ("bench-tuning-real",
          "{\"level\":\"benchTuning\",\"guardrails\":{\"allowRealRobot\":true,\"requirePerEnableApproval\":true}}",
          "policy_permits_real_robot_enable_in_bench_4a"),
@@ -593,6 +637,9 @@ private func aiCLIAuditVerifyBench4ATests() {
         ("readonly-virtual-input",
          "{\"level\":\"readOnly\",\"guardrails\":{\"allowVirtualInput\":true}}",
          "policy_control_guardrail_enabled_in_read_only"),
+        ("readonly-allowed-modes",
+         "{\"level\":\"readOnly\",\"guardrails\":{\"allowedModes\":[\"teleop\"]}}",
+         "policy_allowed_modes_non_empty_in_read_only"),
         ("unsafe-lease-interval",
          "{\"level\":\"readOnly\",\"guardrails\":{\"leaseIntervalSeconds\":30}}",
          "policy_lease_interval_exceeds_safe_bound"),
@@ -722,6 +769,31 @@ private func aiCLIAuditVerifyBench4ATests() {
           && loopbackRun.first["result"]["bench4a"]["loopbackEnableCount"].intValue == 1
           && aiAuditVerifyHasAnomaly(loopbackRun.first["result"], kind: "loopback_enable_observed_in_bench_4a", severity: "warning"),
           "proven loopback simulator enable warns without being misclassified as a real-robot enable")
+
+    // 裸 localhost / 127.0.0.1 缺少布尔 verifiedLoopback=true，以及非布尔/冲突 verifiedLoopback：全部 fail-closed 拦截
+    let unverifiedLoopbackCases: [(name: String, params: AIJSON)] = [
+        ("bare-localhost", ["mode": "teleop", "duration": 1, "host": "localhost"]),
+        ("bare-127", ["mode": "teleop", "duration": 1, "host": "127.0.0.1"]),
+        ("string-false-flag", ["mode": "teleop", "duration": 1, "host": "127.0.0.1", "verifiedLoopback": "false"]),
+        ("string-true-flag", ["mode": "teleop", "duration": 1, "host": "127.0.0.1", "verifiedLoopback": "true"]),
+        ("conflicting-flags", ["mode": "teleop", "duration": 1, "host": "127.0.0.1", "verifiedLoopback": true, "targetLoopback": false]),
+        ("non-loopback-with-true-flag", ["mode": "teleop", "duration": 1, "host": "10.0.0.2", "verifiedLoopback": true]),
+    ]
+    for item in unverifiedLoopbackCases {
+        let caseURL = root.appendingPathComponent("bench4a-\(item.name).jsonl")
+        aiAuditVerifyWrite(
+            aiAuditVerifyLine(seq: 1, action: "enable", params: item.params, decision: .allowed) + "\n",
+            to: caseURL
+        )
+        let run = AICLIRun(["audit", "verify", "--file", caseURL.path, "--policy", readOnlyPolicyURL.path, "--bench-4a", "--json"],
+                           environment: environment)
+        aiCLIFailure(run, .deniedByPolicy, "bench_4a_real_robot_enable_detected",
+                     "bench-4a fails closed on \(item.name)")
+        check(run.first["result"]["bench4aPassed"].boolValue == false
+              && run.first["result"]["bench4a"]["realRobotEnableCount"].intValue == 1
+              && run.first["result"]["bench4a"]["loopbackEnableCount"].intValue == 0,
+              "\(item.name) is rejected as unverified/real-robot enable rather than proven loopback")
+    }
 }
 
 // MARK: 4. 严格只读不落盘守卫（mtime / SHA-256 / 目录项 / 符号链接 / 静态源码守卫）
