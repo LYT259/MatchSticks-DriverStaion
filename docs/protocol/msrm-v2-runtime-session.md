@@ -55,13 +55,15 @@
 5. **锁序零反转**：
    - `stateLock` 只保护纯内存元数据，绝不在持有 `stateLock` 时调用 P3 适配器、TCP 传输、P4 安全适配层或 P7 磁盘导出。
 
-## 5. 未来一步接入 MatchRoomBridge 的挂接方案
+## 5. MatchRoomBridge 显式门控接入状态
 
-本轮不改动 `Sources/DSCoreFFI/MatchRoomBridge.swift`、`CoreBridge.swift` 与桌面 UI。待真实多机（6 机）与实体机器人台架门禁通过后，切入 `MatchRoomBridge` 只需一步：
+`Sources/DSCoreFFI/MatchRoomBridge.swift` 已完成显式门控接入，`CoreBridge.swift`、`CABI.swift` 与桌面 UI 保持零改动，生产默认路径仍为 v1：
 
-1. 在 `MatchRoomBridge` 配置中新增显式开关（默认仍为 `RoomV2RuntimeGate.disabled`，保持 v1 为默认路径），并在桥接层持有一个可选的 `v2Session: RoomV2RuntimeSession?`，构造时传入既有的 `CoreBridgeRoomSafetySink(core: core)` 与 `configuration.clock` / `configuration.wallClockNow` / `localDeviceID` / `localOS`。
-2. 命令路由按开关分流：`createRoom` → `v2Session.createHost(...)`，`joinRoom` → `v2Session.joinMember(...)`，`assignStation` / `setReady` / `startMatch` / `abortMatch` / `leaveRoom` / `closeRoom` 分别转发到同名方法；全局/前台 Space 与 Return 键直连 `triggerLocalSpaceEstop` / `triggerLocalReturnDisable`。
-3. 在 `MatchRoomBridge.renderLocked(_:)`（当前第 1324–1416 行）中，当 `v2Session?.isActive == true` 时将 `status.view = v2Session.snapshotView()`，替代 `RoomStateViewBuilder.buildFromV1(...)`。`ds_core_room_view_json` 与 `pollJSON` 的 C ABI 契约自动复用，无需改签名。
+1. **Fail-closed 默认门控**：`MatchRoomConfiguration.v2Gate` 与 `MatchRoomBridge.init(configuration:v2Gate:)` 均默认 `.disabled`。门控关闭时不创建 `RoomV2RuntimeSession`，所有 `v2_*` 命令直接返回结构化错误 `v2GateDisabled`，v1 行为与响应字段零变化。
+2. **零破坏性 JSON 命令扩展**：通过既有 `MatchRoomBridge.perform(_:jsonArguments:)`（及 C ABI `ds_core_room_call`）暴露 15 条显式门控命令：`v2_host_create`、`v2_member_join`、`v2_member_add_path`、`v2_member_drop_path`、`v2_assign_station`、`v2_set_ready`、`v2_start_match`、`v2_abort_match`、`v2_return_to_lobby`、`v2_trigger_space_estop`、`v2_trigger_return_disable`、`v2_reset_local_estop`、`v2_poll`、`v2_export_p7_bundle`、`v2_stop`。`MatchRoomBridge.Operation.all` 保持 v1 原表不变，新增列表放在 `Operation.v2All`。
+3. **严格互斥与锁序**：v1 与 v2 活跃会话互斥（分别拒返 `v1Active` / `v2Active`）。所有 `RoomV2RuntimeSession` 调用与投影采样均在 `core.lock` 与 `stateLock` 之外完成，桥接锁序维持 `operationLock → v2Session → core.lock → stateLock → transport.state`，零反转、零自死锁。
+4. **只读视图与安全不变量**：v2 活跃时，`status`、`pollJSON` 与 `ds_core_room_view_json` 返回 P5 `RoomStateView`（`protocol = "msrm-v2"`、`source = "v2Authority"`），遵守 #611（房主断联或单调钟超时只读清展示 Ready，不改底层状态）与 #583（单调钟与墙钟严格分域）；`v2_trigger_space_estop` 经 `CoreBridgeRoomSafetySink` 本机优先锁存后再扇出且无远端复位；`v2_trigger_return_disable` 仅本机失能；`v2_stop` 绝不解除本机急停锁存。
+5. **未完成边界**：回环验证见 `Tests/DSCoreTests/MatchRoomBridgeV2Tests.swift`；桌面端默认切到 v2、真实 6 机跨平台混合组网与实体 roboRIO / SystemCore 台架验证仍未执行。
 
 ## 6. 当前验证范围与未验证边界
 

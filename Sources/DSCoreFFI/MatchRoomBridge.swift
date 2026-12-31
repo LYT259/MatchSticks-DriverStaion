@@ -151,17 +151,38 @@ public struct RoomStatus: Codable, Equatable, Sendable {
     public var view: RoomStateView = .idle
 }
 
+/// `v2_export_p7_bundle` 成功时的 P7 导出摘要（只含结构化元信息与校验和）。
+public struct RoomP7ExportSummary: Codable, Equatable, Sendable {
+    public var directory: String
+    public var lineCount: Int
+    public var truncated: Bool
+    public var clockAnomalies: Int
+    public var droppedEventCount: Int
+    public var deviceSHA256: String
+    public var eventsSHA256: String
+    public var writtenAt: String
+}
+
 /// 一次房间命令的结果。ok 为 false 时 code 是 ADR-0024 第 5 节的错误码；room 是命令返回那一刻的完整房间状态。
 public struct RoomReply: Codable, Equatable, Sendable {
     public var ok: Bool
     public var code: String?
     public var detail: String?
     public var room: RoomStatus
-    /// host_create 成功：房间码与实际端口。
+    /// host_create / v2_host_create / v2_member_join 成功：房间码与实际端口。
     public var roomCode: String?
     public var roomPort: Int?
     /// interfaces：可选的比赛网卡。
     public var interfaces: [RoomMatchInterface]?
+    /// v2_host_create 成功：房间 ID（十进制 UInt64 字符串）；v1 响应始终为 nil（不输出键）。
+    public var roomID: String? = nil
+    /// v2_member_join / v2_member_add_path / v2_member_drop_path：路径介质与实例号（十进制 UInt64 字符串）。
+    public var pathKind: String? = nil
+    public var pathInstanceID: String? = nil
+    /// v2_* 命令返回的 P4 本机只读安全快照；v1 响应始终为 nil（不输出键）。
+    public var v2Safety: MatchRoomEmergencyReadOnlyState? = nil
+    /// v2_export_p7_bundle 成功时的导出摘要；其他响应为 nil。
+    public var p7Export: RoomP7ExportSummary? = nil
 }
 
 // MARK: - 本机联机局次
@@ -229,6 +250,20 @@ public struct MatchRoomConfiguration: Sendable {
     public var deviceIDStorageURL: URL?
     /// 可选的本机 OS 覆盖（仅测试注入；默认自动实测当前宿主操作系统）。
     public var localOS: RoomViewOS?
+    /// 显式 MSRM v2 运行时门控（默认 `.disabled` fail-closed；生产 v1 路径保持零变化）。
+    public var v2Gate: RoomV2RuntimeGate
+    /// 可选的 MSRM v2 多路时间参数覆盖（默认 nil，使用 `RoomV2RuntimeSession.Configuration` 默认值）。
+    public var v2Timings: MatchRoomMultilinkAggregator.Timings?
+    /// MSRM v2 急停出站派发模式（默认 `.asyncBackground` 隔离慢链路）。
+    public var v2EmergencyDispatchMode: MatchRoomSafetyDispatchMode
+    /// 可选的 MSRM v2 远端安全报告时效上限（默认 nil）。
+    public var v2ReportLifetime: TimeInterval?
+    /// 可选的 MSRM v2 本机机器人物理介质提示（默认 nil）。
+    public var v2RobotLinkKind: RoomV2RobotInput.LinkKind?
+    /// 可选的 MSRM v2 P7 证据采集器（默认 nil）。
+    public var v2P7Exporter: RoomP7EvidenceExporter?
+    /// 可选的 MSRM v2 房主端 TCP 链路分类器（默认 nil，由回环/测试按需注入）。
+    public var v2PathClassifier: (@Sendable (MatchRoomTCPLocalInterface) -> MatchRoomMultilinkPath.Kind?)?
 
     public init(port: UInt16 = MatchRoomTransportDefaults.port,
                 bind: MatchRoomTransportBinding = .any,
@@ -241,7 +276,14 @@ public struct MatchRoomConfiguration: Sendable {
                 deviceID: String? = nil,
                 deviceIDStorageURL: URL? = nil,
                 localOS: RoomViewOS? = nil,
-                wallClockNow: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 }) {
+                wallClockNow: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 },
+                v2Gate: RoomV2RuntimeGate = .disabled,
+                v2Timings: MatchRoomMultilinkAggregator.Timings? = nil,
+                v2EmergencyDispatchMode: MatchRoomSafetyDispatchMode = .asyncBackground,
+                v2ReportLifetime: TimeInterval? = nil,
+                v2RobotLinkKind: RoomV2RobotInput.LinkKind? = nil,
+                v2P7Exporter: RoomP7EvidenceExporter? = nil,
+                v2PathClassifier: (@Sendable (MatchRoomTCPLocalInterface) -> MatchRoomMultilinkPath.Kind?)? = nil) {
         self.port = port
         self.bind = bind
         self.timings = timings
@@ -255,6 +297,13 @@ public struct MatchRoomConfiguration: Sendable {
         self.deviceID = deviceID
         self.deviceIDStorageURL = deviceIDStorageURL
         self.localOS = localOS
+        self.v2Gate = v2Gate
+        self.v2Timings = v2Timings
+        self.v2EmergencyDispatchMode = v2EmergencyDispatchMode
+        self.v2ReportLifetime = v2ReportLifetime
+        self.v2RobotLinkKind = v2RobotLinkKind
+        self.v2P7Exporter = v2P7Exporter
+        self.v2PathClassifier = v2PathClassifier
     }
 
     /// 生产配置：端口 19795、按系统路由，时间参数取 ADR-0017 的默认值。
@@ -343,6 +392,29 @@ public final class MatchRoomBridge: @unchecked Sendable {
         public static let all: [String] = [status, interfaces, hostCreate, discoveryStart, discoveryCancel, join, leave,
                                            kickMember, setReady, assignStation, setEditGrant, setDuration, startMatch,
                                            abortMatch, returnToLobby, closeRoom]
+
+        // 显式门控的 MSRM v2 生命周期命令（默认 fail-closed，仅在 v2Gate 显式开启时放行；不进入 v1 的 all 表）。
+        public static let v2HostCreate = "v2_host_create"
+        public static let v2MemberJoin = "v2_member_join"
+        public static let v2MemberAddPath = "v2_member_add_path"
+        public static let v2MemberDropPath = "v2_member_drop_path"
+        public static let v2AssignStation = "v2_assign_station"
+        public static let v2SetReady = "v2_set_ready"
+        public static let v2StartMatch = "v2_start_match"
+        public static let v2AbortMatch = "v2_abort_match"
+        public static let v2ReturnToLobby = "v2_return_to_lobby"
+        public static let v2TriggerSpaceEstop = "v2_trigger_space_estop"
+        public static let v2TriggerReturnDisable = "v2_trigger_return_disable"
+        public static let v2ResetLocalEstop = "v2_reset_local_estop"
+        public static let v2Poll = "v2_poll"
+        public static let v2ExportP7Bundle = "v2_export_p7_bundle"
+        public static let v2Stop = "v2_stop"
+        public static let v2All: [String] = [
+            v2HostCreate, v2MemberJoin, v2MemberAddPath, v2MemberDropPath,
+            v2AssignStation, v2SetReady, v2StartMatch, v2AbortMatch, v2ReturnToLobby,
+            v2TriggerSpaceEstop, v2TriggerReturnDisable, v2ResetLocalEstop,
+            v2Poll, v2ExportP7Bundle, v2Stop,
+        ]
     }
 
     /// 桥接层自己的错误码（ADR-0024 第 5 节）。安全门的原因码沿用 CoreBridge.Refusal 的原名，
@@ -370,6 +442,16 @@ public final class MatchRoomBridge: @unchecked Sendable {
         static let socketFailed = "socketFailed"
         static let discoveryFailed = "discoveryFailed"
         static let bridgeError = "bridgeError"
+        static let v2GateDisabled = "v2GateDisabled"
+        static let v1Active = "v1Active"
+        static let v2Active = "v2Active"
+        static let v2NotActive = "v2NotActive"
+        static let v2WrongRole = "v2WrongRole"
+        static let v2InvalidPathKind = "v2InvalidPathKind"
+        static let v2PathNotFound = "v2PathNotFound"
+        static let v2OperationRejected = "v2OperationRejected"
+        static let v2P7NotAttached = "v2P7NotAttached"
+        static let v2P7ExportFailed = "v2P7ExportFailed"
     }
 
     /// 本机联机局次作废的原因码（run.reason，ADR-0024 第 6 节）。
@@ -416,8 +498,9 @@ public final class MatchRoomBridge: @unchecked Sendable {
         }
     }
 
-    init(configuration: MatchRoomConfiguration) {
+    public init(configuration: MatchRoomConfiguration, v2Gate: RoomV2RuntimeGate = .disabled) {
         self.configuration = configuration
+        self.v2Gate = (v2Gate != .disabled) ? v2Gate : configuration.v2Gate
         if let explicit = RoomDeviceIDValidator.normalize(configuration.deviceID) {
             self.localDeviceID = explicit
         } else if let url = configuration.deviceIDStorageURL {
@@ -428,6 +511,8 @@ public final class MatchRoomBridge: @unchecked Sendable {
         self.localOS = configuration.localOS ?? RoomLocalOSDetector.current()
     }
 
+    /// MSRM v2 运行时门控状态（默认 `.disabled` fail-closed）。
+    public let v2Gate: RoomV2RuntimeGate
     private let configuration: MatchRoomConfiguration
     private let localDeviceID: String
     private let localOS: RoomViewOS
@@ -441,7 +526,23 @@ public final class MatchRoomBridge: @unchecked Sendable {
     /// 锁序：operationLock → core.lock → stateLock → transport.state；stateLock 从不跨着传输层调用持有
     /// （stop() / start() / 写连接都在锁外）。用递归锁：renderLocked 之类在 core.lock 内逐段取它，
     /// 嵌套的落点函数（对账、事件环）不必先解锁，锁序仍是 core.lock → stateLock，绝不会反过来拿 core.lock。
+    /// MSRM v2 锁序补充：绝不在持有 core.lock 或 stateLock 时调用 RoomV2RuntimeSession（其内部经
+    /// CoreBridgeRoomSafetySink 获取 core.lock）；所有 v2 会话调用与投影采样一律在锁外完成，仅把纯值快照存入 stateLock。
     private let stateLock = NSRecursiveLock()
+
+    /// 锁外采样后缓存的 MSRM v2 只读快照（纯值，供 renderLocked 在 core.lock → stateLock 内零阻塞读取）。
+    private struct V2CachedState {
+        var role: RoomV2RuntimeRole
+        var roomCode: String?
+        var port: Int?
+        var localMemberID: Int?
+        var projection: RoomV2Projection
+        var safety: MatchRoomEmergencyReadOnlyState
+        var timings: MatchRoomMultilinkAggregator.Timings
+        var capturedAtMonotonic: TimeInterval
+        var hostHeartbeatAgeAtCapture: TimeInterval
+        var hostStateAgeAtCapture: TimeInterval
+    }
 
     // 以下状态全部归 stateLock 保护（#203 之前归 CoreBridge.lock；CoreBridge 经 withRoomLock 进来自会再拿 stateLock）。
     private var host: MatchRoomHostTransport?
@@ -468,6 +569,18 @@ public final class MatchRoomBridge: @unchecked Sendable {
     /// 房主端最新权威修订号与房间状态最近更新时间戳（ADR-0031 P5；仅在权威输出或阶段变化时更新，读取不自增）。
     private var hostRevision: UInt64 = 0
     private var roomUpdatedAtMs: UInt64?
+    /// 显式门控的 MSRM v2 运行时会话引用及只读状态缓存（全部归 stateLock 保护；调用会话方法必须在锁外）。
+    private var v2Session: RoomV2RuntimeSession?
+    private var v2SessionActiveFlag = false
+    private var v2Epoch: UInt64 = 0
+    private var v2CachedState: V2CachedState?
+    private var v2MemberHostAddress: String?
+    private var v2MemberHostPort: Int?
+
+    /// 当前是否处于活跃的 MSRM v2 会话中（只读内存标志，不触碰 RoomV2RuntimeSession 锁）。
+    public var isV2Active: Bool {
+        withStateLock { v2SessionActiveFlag }
+    }
 
     func attach(to core: CoreBridge) {
         self.core = core
@@ -491,6 +604,11 @@ public final class MatchRoomBridge: @unchecked Sendable {
         var roomCode: String?
         var roomPort: Int?
         var interfaces: [RoomMatchInterface]?
+        var roomID: String?
+        var pathKind: String?
+        var pathInstanceID: String?
+        var v2Safety: MatchRoomEmergencyReadOnlyState?
+        var p7Export: RoomP7ExportSummary?
     }
 
     private struct ResolvedBinding {
@@ -522,9 +640,13 @@ public final class MatchRoomBridge: @unchecked Sendable {
             if takeUnreadyRequest() { withdrawReady() }
         }
         let outcome = dispatch(core, operation, jsonArguments)
+        // 在拿 core.lock / stateLock 之前刷新活跃的 v2 只读投影缓存，严格遵守锁序不持有锁跨过 RoomV2RuntimeSession。
+        refreshV2CacheOutsideLocks()
         let room = core.withRoomLock { renderLocked(core) }
         return encode(RoomReply(ok: outcome.code == nil, code: outcome.code, detail: outcome.detail, room: room,
-                                roomCode: outcome.roomCode, roomPort: outcome.roomPort, interfaces: outcome.interfaces))
+                                roomCode: outcome.roomCode, roomPort: outcome.roomPort, interfaces: outcome.interfaces,
+                                roomID: outcome.roomID, pathKind: outcome.pathKind, pathInstanceID: outcome.pathInstanceID,
+                                v2Safety: outcome.v2Safety, p7Export: outcome.p7Export))
     }
 
     private func dispatch(_ core: CoreBridge, _ operation: String, _ jsonArguments: String) -> Outcome {
@@ -534,33 +656,63 @@ public final class MatchRoomBridge: @unchecked Sendable {
         case Operation.interfaces:
             return withArguments(core, operation, jsonArguments) { (_: NoArguments) in Outcome(interfaces: Self.matchInterfaces()) }
         case Operation.hostCreate:
-            return withArguments(core, operation, jsonArguments) { self.hostCreate(core, $0) }
+            return withV1Only(core, operation, jsonArguments) { self.hostCreate(core, $0) }
         case Operation.discoveryStart:
-            return withArguments(core, operation, jsonArguments) { self.discoveryStart(core, $0) }
+            return withV1Only(core, operation, jsonArguments) { self.discoveryStart(core, $0) }
         case Operation.discoveryCancel:
             return withArguments(core, operation, jsonArguments) { (_: NoArguments) in self.discoveryCancel(core) }
         case Operation.join:
-            return withArguments(core, operation, jsonArguments) { self.join(core, $0) }
+            return withV1Only(core, operation, jsonArguments) { self.join(core, $0) }
         case Operation.leave:
-            return withArguments(core, operation, jsonArguments) { (_: NoArguments) in self.leave(core) }
+            return withV1Only(core, operation, jsonArguments) { (_: NoArguments) in self.leave(core) }
         case Operation.kickMember:
-            return withArguments(core, operation, jsonArguments) { self.kickMember(core, $0) }
+            return withV1Only(core, operation, jsonArguments) { self.kickMember(core, $0) }
         case Operation.setReady:
-            return withArguments(core, operation, jsonArguments) { self.setReady(core, $0) }
+            return withV1Only(core, operation, jsonArguments) { self.setReady(core, $0) }
         case Operation.assignStation:
-            return withArguments(core, operation, jsonArguments) { self.assignStation(core, $0) }
+            return withV1Only(core, operation, jsonArguments) { self.assignStation(core, $0) }
         case Operation.setEditGrant:
-            return withArguments(core, operation, jsonArguments) { self.setEditGrant(core, $0) }
+            return withV1Only(core, operation, jsonArguments) { self.setEditGrant(core, $0) }
         case Operation.setDuration:
-            return withArguments(core, operation, jsonArguments) { self.setDuration(core, $0) }
+            return withV1Only(core, operation, jsonArguments) { self.setDuration(core, $0) }
         case Operation.startMatch:
-            return withArguments(core, operation, jsonArguments) { (_: NoArguments) in self.startMatch(core) }
+            return withV1Only(core, operation, jsonArguments) { (_: NoArguments) in self.startMatch(core) }
         case Operation.abortMatch:
-            return withArguments(core, operation, jsonArguments) { (_: NoArguments) in self.abortMatch(core) }
+            return withV1Only(core, operation, jsonArguments) { (_: NoArguments) in self.abortMatch(core) }
         case Operation.returnToLobby:
-            return withArguments(core, operation, jsonArguments) { (_: NoArguments) in self.returnToLobby(core) }
+            return withV1Only(core, operation, jsonArguments) { (_: NoArguments) in self.returnToLobby(core) }
         case Operation.closeRoom:
-            return withArguments(core, operation, jsonArguments) { (_: NoArguments) in self.closeRoom(core) }
+            return withV1Only(core, operation, jsonArguments) { (_: NoArguments) in self.closeRoom(core) }
+        case Operation.v2HostCreate:
+            return withV2Gate(core, operation, jsonArguments) { self.v2HostCreate(core, $0) }
+        case Operation.v2MemberJoin:
+            return withV2Gate(core, operation, jsonArguments) { self.v2MemberJoin(core, $0) }
+        case Operation.v2MemberAddPath:
+            return withV2Gate(core, operation, jsonArguments) { self.v2MemberAddPath(core, $0) }
+        case Operation.v2MemberDropPath:
+            return withV2Gate(core, operation, jsonArguments) { self.v2MemberDropPath(core, $0) }
+        case Operation.v2AssignStation:
+            return withV2Gate(core, operation, jsonArguments) { self.v2AssignStation(core, $0) }
+        case Operation.v2SetReady:
+            return withV2Gate(core, operation, jsonArguments) { self.v2SetReady(core, $0) }
+        case Operation.v2StartMatch:
+            return withV2Gate(core, operation, jsonArguments) { self.v2StartMatch(core, $0) }
+        case Operation.v2AbortMatch:
+            return withV2Gate(core, operation, jsonArguments) { (_: NoArguments) in self.v2AbortMatch(core) }
+        case Operation.v2ReturnToLobby:
+            return withV2Gate(core, operation, jsonArguments) { (_: NoArguments) in self.v2ReturnToLobby(core) }
+        case Operation.v2TriggerSpaceEstop:
+            return withV2Gate(core, operation, jsonArguments) { self.v2TriggerSpaceEstop(core, $0) }
+        case Operation.v2TriggerReturnDisable:
+            return withV2Gate(core, operation, jsonArguments) { self.v2TriggerReturnDisable(core, $0) }
+        case Operation.v2ResetLocalEstop:
+            return withV2Gate(core, operation, jsonArguments) { (_: NoArguments) in self.v2ResetLocalEstop(core) }
+        case Operation.v2Poll:
+            return withV2Gate(core, operation, jsonArguments) { self.v2Poll(core, $0) }
+        case Operation.v2ExportP7Bundle:
+            return withV2Gate(core, operation, jsonArguments) { self.v2ExportP7Bundle(core, $0) }
+        case Operation.v2Stop:
+            return withV2Gate(core, operation, jsonArguments) { (_: NoArguments) in self.v2Stop(core) }
         default:
             return rejected(core, operation, Code.unknownOperation)
         }
@@ -620,6 +772,766 @@ public final class MatchRoomBridge: @unchecked Sendable {
     private struct DurationArguments: Decodable {
         var phase: Int
         var seconds: Int
+    }
+
+    // MARK: MSRM v2 命令参数（显式门控）
+
+    private struct V2UInt64Argument: Decodable {
+        let value: UInt64
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if (try? container.decode(Bool.self)) != nil {
+                throw DecodingError.dataCorruptedError(in: container, debugDescription: "boolean is not a valid UInt64")
+            }
+            if let raw = try? container.decode(UInt64.self) {
+                value = raw
+            } else if let text = try? container.decode(String.self),
+                      let parsed = RoomUInt64Decimal.parse(text) {
+                value = parsed
+            } else {
+                throw DecodingError.dataCorruptedError(
+                    in: container,
+                    debugDescription: "expected unsigned integer or canonical decimal string"
+                )
+            }
+        }
+    }
+
+    private struct V2HostCreateArguments: Decodable {
+        var displayName: String?
+        var hostName: String?
+        var roomCode: String?
+        var interface: String?
+        var port: Int?
+        var loopback: Bool?
+        var startTransport: Bool?
+    }
+
+    private struct V2MemberJoinArguments: Decodable {
+        var roomCode: String
+        var displayName: String?
+        var name: String?
+        var hostAddress: String?
+        var port: Int?
+        var pathKind: String?
+        var interface: String?
+        var loopback: Bool?
+    }
+
+    private struct V2MemberAddPathArguments: Decodable {
+        var hostAddress: String?
+        var port: Int?
+        var pathKind: String
+        var interface: String?
+        var loopback: Bool?
+    }
+
+    private struct V2MemberDropPathArguments: Decodable {
+        var pathKind: String?
+        var instanceID: V2UInt64Argument?
+        var all: Bool?
+    }
+
+    private struct V2AssignStationArguments: Decodable {
+        var memberID: Int
+        var station: Int?
+    }
+
+    private struct V2StartMatchArguments: Decodable {
+        var matchID: Int?
+        var phase: String?
+    }
+
+    private struct V2KeyScopeArguments: Decodable {
+        var scope: String?
+    }
+
+    private struct V2PollArguments: Decodable {
+        var force: Bool?
+        var now: Double?
+    }
+
+    private struct V2ExportP7Arguments: Decodable {
+        var directory: String
+        var overwrite: Bool?
+        var writtenAt: String?
+    }
+
+    // MARK: MSRM v2 显式门控与互斥辅助
+
+    private func withV1Only<Arguments: Decodable>(_ core: CoreBridge, _ operation: String, _ jsonArguments: String,
+                                                  _ body: (Arguments) -> Outcome) -> Outcome {
+        withArguments(core, operation, jsonArguments) { arguments in
+            if withStateLock({ v2SessionActiveFlag }) {
+                return rejected(core, operation, Code.v2Active, "an MSRM v2 session is active; use v2_* operations")
+            }
+            return body(arguments)
+        }
+    }
+
+    private func withV2Gate<Arguments: Decodable>(_ core: CoreBridge, _ operation: String, _ jsonArguments: String,
+                                                  _ body: (Arguments) -> Outcome) -> Outcome {
+        guard v2Gate == .experimentalLoopbackOrLAN else {
+            return rejected(core, operation, Code.v2GateDisabled, "MSRM v2 runtime gate is disabled")
+        }
+        return withArguments(core, operation, jsonArguments, body)
+    }
+
+    private func isV1ActiveLocked() -> Bool {
+        if host != nil { return true }
+        if let client, client.stage != .entry { return true }
+        if search?.isRunning == true { return true }
+        return false
+    }
+
+    /// 懒创建 RoomV2RuntimeSession（绝不在持有 core.lock 或 stateLock 时调用）。
+    private func ensureV2Session(_ core: CoreBridge) -> RoomV2RuntimeSession {
+        if let existing = withStateLock({ v2Session }) {
+            return existing
+        }
+        var v2Config = RoomV2RuntimeSession.Configuration(
+            gate: v2Gate,
+            clock: configuration.clock,
+            wallClockNow: configuration.wallClockNow,
+            random: configuration.random,
+            localDeviceID: localDeviceID,
+            localOS: localOS,
+            localRobotLinkKind: configuration.v2RobotLinkKind,
+            reportLifetime: configuration.v2ReportLifetime,
+            emergencyDispatchMode: configuration.v2EmergencyDispatchMode
+        )
+        if let customTimings = configuration.v2Timings {
+            v2Config.timings = customTimings
+        }
+        let created = RoomV2RuntimeSession(
+            configuration: v2Config,
+            safetySink: CoreBridgeRoomSafetySink(core: core),
+            p7Exporter: configuration.v2P7Exporter
+        )
+        created.onMultilinkEffects = { [weak self] _ in
+            self?.refreshV2CacheOutsideLocks()
+        }
+        created.onSafetyTrace = { [weak self] _ in
+            self?.refreshV2CacheOutsideLocks()
+        }
+        return withStateLock {
+            if let existing = v2Session {
+                return existing
+            }
+            v2Session = created
+            return created
+        }
+    }
+
+    /// 在不持有 core.lock 与 stateLock 的前提下采样 v2 只读状态，供 renderLocked 锁内纯内存读取。
+    private func refreshV2CacheOutsideLocks() {
+        let context: (session: RoomV2RuntimeSession, epoch: UInt64)? = withStateLock {
+            guard v2SessionActiveFlag, let session = v2Session else { return nil }
+            return (session, v2Epoch)
+        }
+        guard let context else { return }
+        let session = context.session
+        let active = session.isActive
+        guard active else {
+            withStateLock {
+                guard self.v2Session === session, self.v2Epoch == context.epoch else { return }
+                self.v2SessionActiveFlag = false
+                self.v2CachedState = nil
+            }
+            return
+        }
+        let projection = session.snapshotProjection()
+        let role = session.role
+        let roomCode = session.roomCode?.rawValue
+        let port = session.hostEndpoint.map { Int($0.port) }
+        let localMemberID = session.localMemberID.map { Int($0.rawValue) }
+        let safety = session.readOnlySafetySnapshot()
+        let capturedMono = configuration.clock.now()
+        var hbAge: TimeInterval = 0
+        if role == .member,
+           let input = projection.input,
+           let anchorMs = input.updatedAtMs,
+           let hostMember = input.members.first(where: { $0.memberID == input.hostMemberID }),
+           let hostPresenceMs = hostMember.presenceUpdatedAtMs,
+           anchorMs >= hostPresenceMs {
+            hbAge = Double(anchorMs - hostPresenceMs) / 1000.0
+        }
+        let cached = V2CachedState(
+            role: role,
+            roomCode: roomCode,
+            port: port,
+            localMemberID: localMemberID,
+            projection: projection,
+            safety: safety,
+            timings: session.configuration.timings,
+            capturedAtMonotonic: capturedMono,
+            hostHeartbeatAgeAtCapture: hbAge,
+            hostStateAgeAtCapture: hbAge
+        )
+        withStateLock {
+            guard self.v2Session === session, self.v2Epoch == context.epoch, self.v2SessionActiveFlag else { return }
+            self.v2CachedState = cached
+        }
+    }
+
+    private enum V2SessionLookup {
+        case active(RoomV2RuntimeSession)
+        case refused(Outcome)
+    }
+
+    private func requireActiveV2Session(_ core: CoreBridge, _ operation: String,
+                                        expectedRole: RoomV2RuntimeRole? = nil) -> V2SessionLookup {
+        let checkResult: (v1Active: Bool, v2Active: Bool, session: RoomV2RuntimeSession?) = withStateLock {
+            (isV1ActiveLocked(), v2SessionActiveFlag, v2Session)
+        }
+        if checkResult.v1Active {
+            return .refused(rejected(core, operation, Code.v1Active, "an MSRM v1 session is active"))
+        }
+        guard checkResult.v2Active, let session = checkResult.session, session.isActive else {
+            return .refused(rejected(core, operation, Code.v2NotActive, "no active MSRM v2 session"))
+        }
+        if let expectedRole, session.role != expectedRole {
+            return .refused(rejected(core, operation, Code.v2WrongRole, "expected v2 role: \(expectedRole.rawValue)"))
+        }
+        return .active(session)
+    }
+
+    private static func v2PathKind(_ raw: String, allowBluetooth: Bool) -> MatchRoomMultilinkPath.Kind? {
+        switch raw {
+        case "ethernet": return .ethernet
+        case "wifi": return .wifi
+        case "bluetooth": return allowBluetooth ? .bluetooth : nil
+        default: return nil
+        }
+    }
+
+    private static func v2KeyScope(_ raw: String?, defaultScope: RoomP7KeyScope) -> RoomP7KeyScope? {
+        guard let raw else { return defaultScope }
+        switch raw {
+        case "global": return .global
+        case "foreground": return .foreground
+        default: return nil
+        }
+    }
+
+    private static func v2ErrorOutcome(_ error: RoomV2RuntimeError) -> (String, String?) {
+        switch error {
+        case .gateDisabled: return (Code.v2GateDisabled, "MSRM v2 runtime gate is disabled")
+        case .alreadyActive: return (Code.v2Active, "an MSRM v2 session is already active")
+        case .notActive: return (Code.v2NotActive, "no active MSRM v2 session")
+        case .wrongRole(let expected): return (Code.v2WrongRole, "expected v2 role: \(expected.rawValue)")
+        case .invalidConfiguration(let detail): return (Code.invalidArgument, detail)
+        case .invalidDisplayName(let name): return (Code.invalidName, name)
+        case .invalidEndpoint(let ep): return (Code.invalidAddress, ep)
+        case .transportFailed(let detail): return (Code.socketFailed, detail)
+        case .p7ExporterNotAttached: return (Code.v2P7NotAttached, "no P7 evidence exporter is attached")
+        case .exportFailed(let err): return (Code.v2P7ExportFailed, "\(err)")
+        }
+    }
+
+    // MARK: MSRM v2 生命周期命令（全部在锁外调用 RoomV2RuntimeSession）
+
+    private func v2HostCreate(_ core: CoreBridge, _ arguments: V2HostCreateArguments) -> Outcome {
+        let operation = Operation.v2HostCreate
+        guard let rawName = arguments.displayName ?? arguments.hostName,
+              MatchRoomText.isValidName(rawName) else {
+            return rejected(core, operation, Code.invalidName)
+        }
+        var resolvedCode: MatchRoomCode?
+        if let rawCode = arguments.roomCode {
+            guard let parsed = MatchRoomCode(rawCode) else {
+                return rejected(core, operation, Code.invalidRoomCode)
+            }
+            resolvedCode = parsed
+        }
+        let resolvedBinding: ResolvedBinding
+        switch Self.resolveBinding(loopback: arguments.loopback, interface: arguments.interface, fallback: configuration.bind) {
+        case .resolved(let value): resolvedBinding = value
+        case .refused(let outcome): return rejected(core, operation, outcome)
+        }
+        guard let port = Self.port(arguments.port, fallback: configuration.port) else {
+            return rejected(core, operation, Code.invalidArgument, "port must be an integer in 0...65535")
+        }
+        let occupied: Outcome? = core.withRoomLock {
+            withStateLock {
+                if isV1ActiveLocked() {
+                    return Outcome(code: Code.v1Active, detail: "an MSRM v1 session is active")
+                }
+                if v2SessionActiveFlag {
+                    return Outcome(code: Code.v2Active, detail: "an MSRM v2 session is already active")
+                }
+                return nil
+            }
+        }
+        if let occupied { return rejected(core, operation, occupied) }
+
+        let session = ensureV2Session(core)
+        let startEpoch: UInt64 = withStateLock {
+            v2Epoch &+= 1
+            v2SessionActiveFlag = true
+            return v2Epoch
+        }
+        let info: RoomV2HostSessionInfo
+        do {
+            info = try session.createHost(
+                displayName: rawName,
+                roomCode: resolvedCode,
+                binding: resolvedBinding.transport,
+                port: UInt16(port),
+                startTransport: arguments.startTransport ?? true,
+                pathClassifier: configuration.v2PathClassifier
+            )
+        } catch let error as RoomV2RuntimeError {
+            withStateLock {
+                if v2Epoch == startEpoch {
+                    v2Epoch &+= 1
+                    v2SessionActiveFlag = false
+                    v2CachedState = nil
+                }
+            }
+            let mapped = Self.v2ErrorOutcome(error)
+            return rejected(core, operation, mapped.0, mapped.1)
+        } catch {
+            withStateLock {
+                if v2Epoch == startEpoch {
+                    v2Epoch &+= 1
+                    v2SessionActiveFlag = false
+                    v2CachedState = nil
+                }
+            }
+            return rejected(core, operation, Code.socketFailed, "\(error)")
+        }
+
+        core.withRoomLock {
+            withStateLock {
+                self.binding = resolvedBinding.status
+                self.v2MemberHostAddress = nil
+                self.v2MemberHostPort = nil
+            }
+            pushEventLocked("v2Stage", value: "hosting")
+            core.appendLog("MSRM v2 room \(info.roomCode.rawValue) hosted")
+        }
+        return Outcome(
+            roomCode: info.roomCode.rawValue,
+            roomPort: info.endpoint.map { Int($0.port) },
+            roomID: RoomUInt64Decimal.encode(info.roomID.rawValue),
+            v2Safety: session.readOnlySafetySnapshot()
+        )
+    }
+
+    private func v2MemberJoin(_ core: CoreBridge, _ arguments: V2MemberJoinArguments) -> Outcome {
+        let operation = Operation.v2MemberJoin
+        guard let code = MatchRoomCode(arguments.roomCode) else {
+            return rejected(core, operation, Code.invalidRoomCode)
+        }
+        guard let rawName = arguments.displayName ?? arguments.name,
+              MatchRoomText.isValidName(rawName) else {
+            return rejected(core, operation, Code.invalidName)
+        }
+        let pathKindRaw = arguments.pathKind ?? "ethernet"
+        guard let pathKind = Self.v2PathKind(pathKindRaw, allowBluetooth: false) else {
+            return rejected(core, operation, Code.v2InvalidPathKind, "TCP pathKind must be ethernet or wifi")
+        }
+        let resolvedBinding: ResolvedBinding
+        switch Self.resolveBinding(loopback: arguments.loopback, interface: arguments.interface, fallback: configuration.bind) {
+        case .resolved(let value): resolvedBinding = value
+        case .refused(let outcome): return rejected(core, operation, outcome)
+        }
+
+        var endpoint: MatchRoomTransportEndpoint?
+        var savedAddress: String?
+        var savedPort: Int?
+        if let givenAddress = arguments.hostAddress {
+            guard !givenAddress.isEmpty, SocketCompat.parseIPv4(givenAddress) != nil else {
+                return rejected(core, operation, Code.invalidAddress)
+            }
+            guard let resolvedPort = Self.port(arguments.port, fallback: configuration.port), resolvedPort > 0 else {
+                return rejected(core, operation, Code.invalidArgument, "port must be an integer in 1...65535")
+            }
+            endpoint = MatchRoomTransportEndpoint(host: givenAddress, port: UInt16(resolvedPort))
+            savedAddress = givenAddress
+            savedPort = resolvedPort
+        } else if arguments.port != nil {
+            return rejected(core, operation, Code.invalidAddress, "hostAddress is required when port is provided")
+        }
+
+        let occupied: Outcome? = core.withRoomLock {
+            withStateLock {
+                if isV1ActiveLocked() {
+                    return Outcome(code: Code.v1Active, detail: "an MSRM v1 session is active")
+                }
+                if v2SessionActiveFlag {
+                    return Outcome(code: Code.v2Active, detail: "an MSRM v2 session is already active")
+                }
+                return nil
+            }
+        }
+        if let occupied { return rejected(core, operation, occupied) }
+
+        let session = ensureV2Session(core)
+        let startState: (epoch: UInt64, previousBinding: RoomStatusBinding) = withStateLock {
+            let prev = self.binding
+            v2Epoch &+= 1
+            v2SessionActiveFlag = true
+            self.binding = resolvedBinding.status
+            self.v2MemberHostAddress = savedAddress
+            self.v2MemberHostPort = savedPort
+            return (v2Epoch, prev)
+        }
+        let info: RoomV2MemberJoinInfo
+        do {
+            info = try session.joinMember(
+                roomCode: code,
+                displayName: rawName,
+                endpoint: endpoint,
+                binding: resolvedBinding.transport,
+                pathKind: pathKind
+            )
+        } catch let error as RoomV2RuntimeError {
+            withStateLock {
+                if v2Epoch == startState.epoch {
+                    v2Epoch &+= 1
+                    v2SessionActiveFlag = false
+                    v2CachedState = nil
+                    self.binding = startState.previousBinding
+                    v2MemberHostAddress = nil
+                    v2MemberHostPort = nil
+                }
+            }
+            let mapped = Self.v2ErrorOutcome(error)
+            return rejected(core, operation, mapped.0, mapped.1)
+        } catch {
+            withStateLock {
+                if v2Epoch == startState.epoch {
+                    v2Epoch &+= 1
+                    v2SessionActiveFlag = false
+                    v2CachedState = nil
+                    self.binding = startState.previousBinding
+                    v2MemberHostAddress = nil
+                    v2MemberHostPort = nil
+                }
+            }
+            return rejected(core, operation, Code.socketFailed, "\(error)")
+        }
+
+        core.withRoomLock {
+            pushEventLocked("v2Stage", value: "joining")
+            core.appendLog("MSRM v2 member joining room \(info.roomCode.rawValue)")
+        }
+        return Outcome(
+            roomCode: info.roomCode.rawValue,
+            roomPort: savedPort,
+            pathKind: info.initialPath?.kind.jsonName,
+            pathInstanceID: info.initialPath.map { RoomUInt64Decimal.encode($0.instanceID) },
+            v2Safety: session.readOnlySafetySnapshot()
+        )
+    }
+
+    private func v2MemberAddPath(_ core: CoreBridge, _ arguments: V2MemberAddPathArguments) -> Outcome {
+        let operation = Operation.v2MemberAddPath
+        guard let kind = Self.v2PathKind(arguments.pathKind, allowBluetooth: false) else {
+            return rejected(core, operation, Code.v2InvalidPathKind, "TCP pathKind must be ethernet or wifi")
+        }
+        let resolvedBinding: ResolvedBinding
+        switch Self.resolveBinding(loopback: arguments.loopback, interface: arguments.interface, fallback: configuration.bind) {
+        case .resolved(let value): resolvedBinding = value
+        case .refused(let outcome): return rejected(core, operation, outcome)
+        }
+        let savedEndpoint = withStateLock { (address: v2MemberHostAddress, port: v2MemberHostPort) }
+        let address = arguments.hostAddress ?? savedEndpoint.address
+        guard let address, !address.isEmpty, SocketCompat.parseIPv4(address) != nil else {
+            return rejected(core, operation, Code.invalidAddress)
+        }
+        let rawPort = arguments.port ?? savedEndpoint.port
+        guard let rawPort, (1...65_535).contains(rawPort) else {
+            return rejected(core, operation, Code.invalidArgument, "port must be an integer in 1...65535")
+        }
+        let session: RoomV2RuntimeSession
+        switch requireActiveV2Session(core, operation, expectedRole: .member) {
+        case .active(let active): session = active
+        case .refused(let failure): return failure
+        }
+
+        let endpoint = MatchRoomTransportEndpoint(host: address, port: UInt16(rawPort))
+        let handle: RoomV2MemberPathHandle
+        do {
+            handle = try session.connectMemberPath(endpoint: endpoint, binding: resolvedBinding.transport, kind: kind)
+        } catch let error as RoomV2RuntimeError {
+            let mapped = Self.v2ErrorOutcome(error)
+            return rejected(core, operation, mapped.0, mapped.1)
+        } catch {
+            return rejected(core, operation, Code.socketFailed, "\(error)")
+        }
+        withStateLock {
+            if v2MemberHostAddress == nil { v2MemberHostAddress = address }
+            if v2MemberHostPort == nil { v2MemberHostPort = rawPort }
+        }
+        return Outcome(
+            pathKind: handle.kind.jsonName,
+            pathInstanceID: RoomUInt64Decimal.encode(handle.instanceID),
+            v2Safety: session.readOnlySafetySnapshot()
+        )
+    }
+
+    private func v2MemberDropPath(_ core: CoreBridge, _ arguments: V2MemberDropPathArguments) -> Outcome {
+        let operation = Operation.v2MemberDropPath
+        let session: RoomV2RuntimeSession
+        switch requireActiveV2Session(core, operation, expectedRole: .member) {
+        case .active(let active): session = active
+        case .refused(let failure): return failure
+        }
+        if arguments.all == true {
+            session.dropAllMemberPaths()
+            return Outcome(v2Safety: session.readOnlySafetySnapshot())
+        }
+        guard let rawKind = arguments.pathKind,
+              let kind = Self.v2PathKind(rawKind, allowBluetooth: true) else {
+            return rejected(core, operation, Code.v2InvalidPathKind)
+        }
+        guard let instanceID = arguments.instanceID?.value, instanceID > 0 else {
+            return rejected(core, operation, Code.invalidArgument, "instanceID must be a positive integer")
+        }
+        let handle = RoomV2MemberPathHandle(kind: kind, instanceID: instanceID)
+        guard session.dropMemberPath(handle) else {
+            return rejected(core, operation, Code.v2PathNotFound, "member path not found")
+        }
+        return Outcome(
+            pathKind: handle.kind.jsonName,
+            pathInstanceID: RoomUInt64Decimal.encode(handle.instanceID),
+            v2Safety: session.readOnlySafetySnapshot()
+        )
+    }
+
+    private func v2AssignStation(_ core: CoreBridge, _ arguments: V2AssignStationArguments) -> Outcome {
+        let operation = Operation.v2AssignStation
+        guard let memberID = Self.memberID(arguments.memberID) else {
+            return rejected(core, operation, Code.invalidMember)
+        }
+        var station: AllianceStation?
+        if let rawStation = arguments.station {
+            guard let parsed = Self.station(rawStation) else {
+                return rejected(core, operation, Code.invalidStation)
+            }
+            station = parsed
+        }
+        let session: RoomV2RuntimeSession
+        switch requireActiveV2Session(core, operation, expectedRole: .host) {
+        case .active(let active): session = active
+        case .refused(let failure): return failure
+        }
+        guard session.assignStation(station, for: memberID) else {
+            return rejected(core, operation, Code.v2OperationRejected, "assignStation rejected")
+        }
+        return Outcome(v2Safety: session.readOnlySafetySnapshot())
+    }
+
+    private func v2SetReady(_ core: CoreBridge, _ arguments: ReadyArguments) -> Outcome {
+        let operation = Operation.v2SetReady
+        let session: RoomV2RuntimeSession
+        switch requireActiveV2Session(core, operation) {
+        case .active(let active): session = active
+        case .refused(let failure): return failure
+        }
+        guard session.setReady(arguments.ready) else {
+            return rejected(core, operation, Code.v2OperationRejected, "setReady rejected by safety gate or room state")
+        }
+        return Outcome(v2Safety: session.readOnlySafetySnapshot())
+    }
+
+    private func v2StartMatch(_ core: CoreBridge, _ arguments: V2StartMatchArguments) -> Outcome {
+        let operation = Operation.v2StartMatch
+        var resolvedMatchID: MatchRoomMatchID?
+        if let rawMatchID = arguments.matchID {
+            guard let u32 = UInt32(exactly: rawMatchID), u32 >= 1 else {
+                return rejected(core, operation, Code.invalidArgument, "matchID must be an integer >= 1")
+            }
+            resolvedMatchID = MatchRoomMatchID(rawValue: u32)
+        }
+        let resolvedPhase: MatchRoomMultilinkProtocol.Phase
+        switch arguments.phase ?? "auto" {
+        case "auto": resolvedPhase = .auto
+        case "countdown": resolvedPhase = .countdown
+        default: return rejected(core, operation, Code.invalidPhase)
+        }
+        let session: RoomV2RuntimeSession
+        switch requireActiveV2Session(core, operation, expectedRole: .host) {
+        case .active(let active): session = active
+        case .refused(let failure): return failure
+        }
+        guard session.startMatch(matchID: resolvedMatchID, phase: resolvedPhase) else {
+            return rejected(core, operation, Code.v2OperationRejected, "startMatch rejected")
+        }
+        return Outcome(v2Safety: session.readOnlySafetySnapshot())
+    }
+
+    private func v2AbortMatch(_ core: CoreBridge) -> Outcome {
+        let operation = Operation.v2AbortMatch
+        let session: RoomV2RuntimeSession
+        switch requireActiveV2Session(core, operation, expectedRole: .host) {
+        case .active(let active): session = active
+        case .refused(let failure): return failure
+        }
+        guard session.abortMatch() else {
+            return rejected(core, operation, Code.v2OperationRejected, "abortMatch rejected")
+        }
+        return Outcome(v2Safety: session.readOnlySafetySnapshot())
+    }
+
+    private func v2ReturnToLobby(_ core: CoreBridge) -> Outcome {
+        let operation = Operation.v2ReturnToLobby
+        let session: RoomV2RuntimeSession
+        switch requireActiveV2Session(core, operation, expectedRole: .host) {
+        case .active(let active): session = active
+        case .refused(let failure): return failure
+        }
+        guard session.returnToLobby() else {
+            return rejected(core, operation, Code.v2OperationRejected, "returnToLobby rejected")
+        }
+        return Outcome(v2Safety: session.readOnlySafetySnapshot())
+    }
+
+    private func v2TriggerSpaceEstop(_ core: CoreBridge, _ arguments: V2KeyScopeArguments) -> Outcome {
+        let operation = Operation.v2TriggerSpaceEstop
+        guard let scope = Self.v2KeyScope(arguments.scope, defaultScope: .global) else {
+            return rejected(core, operation, Code.invalidArgument, "scope must be global or foreground")
+        }
+        let session: RoomV2RuntimeSession
+        switch requireActiveV2Session(core, operation) {
+        case .active(let active): session = active
+        case .refused(let failure): return failure
+        }
+        // 本机优先：RoomV2RuntimeSession 经 MatchRoomSafetyAdapter + CoreBridgeRoomSafetySink 先同步锁存本机急停，再经 P3 多路扇出。
+        _ = session.triggerLocalSpaceEstop(scope: scope)
+        return Outcome(v2Safety: session.readOnlySafetySnapshot())
+    }
+
+    private func v2TriggerReturnDisable(_ core: CoreBridge, _ arguments: V2KeyScopeArguments) -> Outcome {
+        let operation = Operation.v2TriggerReturnDisable
+        guard let scope = Self.v2KeyScope(arguments.scope, defaultScope: .foreground) else {
+            return rejected(core, operation, Code.invalidArgument, "scope must be global or foreground")
+        }
+        let session: RoomV2RuntimeSession
+        switch requireActiveV2Session(core, operation) {
+        case .active(let active): session = active
+        case .refused(let failure): return failure
+        }
+        session.triggerLocalReturnDisable(scope: scope)
+        return Outcome(v2Safety: session.readOnlySafetySnapshot())
+    }
+
+    private func v2ResetLocalEstop(_ core: CoreBridge) -> Outcome {
+        let operation = Operation.v2ResetLocalEstop
+        let checkResult: (v1Active: Bool, session: RoomV2RuntimeSession?) = withStateLock {
+            (isV1ActiveLocked(), v2Session)
+        }
+        if checkResult.v1Active {
+            return rejected(core, operation, Code.v1Active, "an MSRM v1 session is active")
+        }
+        guard let session = checkResult.session else {
+            return rejected(core, operation, Code.v2NotActive, "no MSRM v2 session initialized")
+        }
+        // 仅限本机显式人工复位，绝不向房间网络发送复位帧。
+        guard session.resetLocalEstop() else {
+            return rejected(core, operation, Code.v2OperationRejected, "local E-stop latch was not cleared")
+        }
+        return Outcome(v2Safety: session.readOnlySafetySnapshot())
+    }
+
+    private func v2Poll(_ core: CoreBridge, _ arguments: V2PollArguments) -> Outcome {
+        let operation = Operation.v2Poll
+        if let explicitNow = arguments.now, !explicitNow.isFinite {
+            return rejected(core, operation, Code.invalidArgument, "now must be a finite number")
+        }
+        let session: RoomV2RuntimeSession
+        switch requireActiveV2Session(core, operation) {
+        case .active(let active): session = active
+        case .refused(let failure): return failure
+        }
+        session.poll(at: arguments.now, force: arguments.force ?? false)
+        return Outcome(v2Safety: session.readOnlySafetySnapshot())
+    }
+
+    private func v2ExportP7Bundle(_ core: CoreBridge, _ arguments: V2ExportP7Arguments) -> Outcome {
+        let operation = Operation.v2ExportP7Bundle
+        if withStateLock({ isV1ActiveLocked() }) {
+            return rejected(core, operation, Code.v1Active, "an MSRM v1 session is active")
+        }
+        let dir = arguments.directory.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !dir.isEmpty else {
+            return rejected(core, operation, Code.invalidArgument, "directory must be a non-empty path")
+        }
+        let directoryURL = URL(fileURLWithPath: dir, isDirectory: true)
+        let overwrite = arguments.overwrite ?? false
+        let session = withStateLock { v2Session }
+        let result: RoomP7ExportResult
+        do {
+            if let session {
+                result = try session.exportP7Bundle(to: directoryURL, overwrite: overwrite, writtenAt: arguments.writtenAt)
+            } else if let exporter = configuration.v2P7Exporter {
+                result = try exporter.export(to: directoryURL, overwrite: overwrite, writtenAt: arguments.writtenAt)
+            } else {
+                return rejected(core, operation, Code.v2P7NotAttached, "no P7 evidence exporter is attached")
+            }
+        } catch let error as RoomV2RuntimeError {
+            let mapped = Self.v2ErrorOutcome(error)
+            return rejected(core, operation, mapped.0, mapped.1)
+        } catch let error as RoomP7ExportError {
+            return rejected(core, operation, Code.v2P7ExportFailed, "\(error)")
+        } catch {
+            return rejected(core, operation, Code.v2P7ExportFailed, "\(error)")
+        }
+        let summary = RoomP7ExportSummary(
+            directory: result.directoryURL.path,
+            lineCount: result.lineCount,
+            truncated: result.truncated,
+            clockAnomalies: result.clockAnomalies,
+            droppedEventCount: result.droppedEventCount,
+            deviceSHA256: result.deviceSHA256,
+            eventsSHA256: result.eventsSHA256,
+            writtenAt: result.writtenAt
+        )
+        return Outcome(v2Safety: session?.readOnlySafetySnapshot(), p7Export: summary)
+    }
+
+    private func v2Stop(_ core: CoreBridge) -> Outcome {
+        let operation = Operation.v2Stop
+        let snapshot: (v1Active: Bool, wasActive: Bool, session: RoomV2RuntimeSession?) = withStateLock {
+            let v1 = isV1ActiveLocked()
+            if v1 { return (true, false, nil) }
+            let active = v2SessionActiveFlag
+            v2Epoch &+= 1
+            v2SessionActiveFlag = false
+            v2CachedState = nil
+            v2MemberHostAddress = nil
+            v2MemberHostPort = nil
+            return (false, active, v2Session)
+        }
+        if snapshot.v1Active {
+            return rejected(core, operation, Code.v1Active, "an MSRM v1 session is active")
+        }
+        // 在锁外停止会话；绝不解除既有的本机急停锁存。
+        if let session = snapshot.session {
+            session.stop()
+        }
+        if snapshot.wasActive {
+            core.withRoomLock {
+                pushEventLocked("v2Stage", value: "idle")
+            }
+        }
+        return Outcome(v2Safety: snapshot.session?.readOnlySafetySnapshot())
+    }
+
+    private func stopV2SessionForShutdown() {
+        let session: RoomV2RuntimeSession? = withStateLock {
+            v2Epoch &+= 1
+            v2SessionActiveFlag = false
+            v2CachedState = nil
+            v2MemberHostAddress = nil
+            v2MemberHostPort = nil
+            return v2Session
+        }
+        session?.stop()
     }
 
     // MARK: 命令：建房、发现、入房、离房
@@ -1127,6 +2039,7 @@ public final class MatchRoomBridge: @unchecked Sendable {
         closeHost()
         retireClient()
         withStateLock { search }?.cancel()
+        stopV2SessionForShutdown()
     }
 
     private func closeHost() {
@@ -1285,6 +2198,9 @@ public final class MatchRoomBridge: @unchecked Sendable {
     /// 本机此刻在不在一间房里：房主开着房，或成员已入房 / 失联等待中。
     func isInRoomLocked() -> Bool {
         withStateLock {
+            if let v2 = v2CachedState {
+                return v2.role == .host || v2.localMemberID != nil
+            }
             if host != nil { return true }
             guard let client else { return false }
             return client.stage == .inRoom || client.stage == .hostLost
@@ -1294,6 +2210,12 @@ public final class MatchRoomBridge: @unchecked Sendable {
     /// Ready 的前置状态（安全门之前）：不在房间里、链路失联、房间不在大厅。
     func readyBlockedLocked() -> CoreBridge.Refusal? {
         withStateLock {
+            if let v2 = v2CachedState {
+                if v2.safety.canSetReady { return nil }
+                if v2.role == .member && v2.localMemberID == nil { return .notInRoom }
+                if v2.role == .member && !v2HostFreshLocked(v2) { return .hostLost }
+                return .notInLobby
+            }
             if let host { return host.snapshot?.state.isLobby == true ? nil : .notInLobby }
             guard let client else { return .notInRoom }
             switch client.stage {
@@ -1313,11 +2235,93 @@ public final class MatchRoomBridge: @unchecked Sendable {
     /// 房间里的比赛武装或进行中（房主权威快照说了算）。本机参不参赛都一样。
     func roomMatchActiveLocked() -> Bool {
         withStateLock {
+            if let v2 = v2CachedState {
+                return v2.safety.localMatchState == "armed" || v2.safety.localMatchState == "running"
+            }
             switch snapshotStateLocked() {
             case .armed, .running: return true
             case .lobby, .finished, nil: return false
             }
         }
+    }
+
+    private func v2HostFreshLocked(_ cached: V2CachedState) -> Bool {
+        if cached.role == .host { return true }
+        guard cached.projection.hostFresh else { return false }
+        let nowMono = configuration.clock.now()
+        guard nowMono.isFinite, nowMono >= cached.capturedAtMonotonic else { return false }
+        let delta = nowMono - cached.capturedAtMonotonic
+        return (delta + cached.hostHeartbeatAgeAtCapture) < cached.timings.peerTimeout
+            && (delta + cached.hostStateAgeAtCapture) < cached.timings.stateConfirmationTimeout
+    }
+
+    /// 在 core.lock → stateLock 内基于缓存快照与实时单调钟/墙钟/本机观测生成只读 P5 视图（绝不调用 RoomV2RuntimeSession，
+    /// 绝不调用 poll 或修改底层状态，严格遵守 #611 过期清 Ready 与 #583 单调钟/墙钟分离）。
+    private func liveV2ViewLocked(from cached: V2CachedState, core: CoreBridge) -> (view: RoomStateView, hostFresh: Bool) {
+        let liveHostFresh = v2HostFreshLocked(cached)
+        guard var input = cached.projection.input else {
+            return (cached.projection.view, liveHostFresh)
+        }
+        let liveWallMs = currentWallClockMillis()
+        let coreObs = core.roomLocalObservationLocked(roomUpdatedAtMs: liveWallMs)
+        let effectiveLatched = coreObs.localEstopLatched || cached.safety.localEmergencyState == "latched"
+        let effectiveObs = RoomLocalObservation(
+            robotCommState: coreObs.robotCommState,
+            localEstopLatched: effectiveLatched,
+            updatedAtMs: liveWallMs
+        )
+        if liveWallMs == input.updatedAtMs
+            && liveHostFresh == input.hostFresh
+            && effectiveObs.robotCommState == input.localObservation.robotCommState
+            && effectiveObs.localEstopLatched == input.localObservation.localEstopLatched {
+            return (cached.projection.view, liveHostFresh)
+        }
+
+        let nowMono = configuration.clock.now()
+        let elapsedSinceCapture: TimeInterval = (nowMono.isFinite && nowMono >= cached.capturedAtMonotonic)
+            ? (nowMono - cached.capturedAtMonotonic)
+            : 0
+        input.updatedAtMs = liveWallMs
+        input.hostFresh = liveHostFresh
+        input.localObservation = effectiveObs
+        for idx in input.members.indices {
+            let isLocal = input.members[idx].memberID == input.localMemberID
+            if !liveHostFresh {
+                input.members[idx].ready = false
+            }
+            if isLocal {
+                input.members[idx].presenceUpdatedAtMs = liveWallMs
+                if var emergency = input.members[idx].emergency {
+                    emergency.state = effectiveLatched ? .latched : .notLatched
+                    emergency.lastKnownState = emergency.state
+                    emergency.updatedAtMs = liveWallMs
+                    if !effectiveLatched {
+                        emergency.originMemberID = nil
+                        emergency.incidentSequence = nil
+                    }
+                    input.members[idx].emergency = emergency
+                }
+            } else if let liveWallMs {
+                if cached.role == .member,
+                   input.members[idx].memberID == input.hostMemberID,
+                   input.members[idx].presenceUpdatedAtMs != nil {
+                    let ageMs = (elapsedSinceCapture + cached.hostHeartbeatAgeAtCapture) * 1000
+                    if ageMs.isFinite, ageMs >= 0, ageMs < Double(UInt64.max) {
+                        let ageU64 = UInt64(ageMs.rounded())
+                        input.members[idx].presenceUpdatedAtMs = liveWallMs >= ageU64 ? (liveWallMs - ageU64) : nil
+                    } else {
+                        input.members[idx].presenceUpdatedAtMs = nil
+                    }
+                }
+            } else {
+                input.members[idx].presenceUpdatedAtMs = nil
+                if var emergency = input.members[idx].emergency {
+                    emergency.updatedAtMs = nil
+                    input.members[idx].emergency = emergency
+                }
+            }
+        }
+        return (RoomStateViewBuilder.buildFromV2(input), liveHostFresh)
     }
 
     /// 交给前端的完整房间状态（CoreBridge 的锁内）。只读传输层的视图：那些视图只拿传输层自己的状态锁。
@@ -1326,10 +2330,44 @@ public final class MatchRoomBridge: @unchecked Sendable {
         reconcileMatchOverLocked(core)
         reconcileConsentLocked(core)
         var status = RoomStatus()
+        var activeV2Safety: MatchRoomEmergencyReadOnlyState?
         withStateLock {
             status.lastError = lastError
             status.events = events
             status.binding = binding
+            if let v2 = v2CachedState {
+                let live = liveV2ViewLocked(from: v2, core: core)
+                activeV2Safety = v2.safety
+                switch v2.role {
+                case .host:
+                    status.role = "host"
+                    status.stage = "hosting"
+                    status.link = "idle"
+                    status.roomCode = v2.roomCode
+                    status.port = v2.port
+                    status.memberID = v2.localMemberID
+                case .member:
+                    status.role = "member"
+                    status.roomCode = v2.roomCode
+                    status.port = v2.port ?? v2MemberHostPort
+                    status.hostAddress = v2MemberHostAddress
+                    status.memberID = v2.localMemberID
+                    if v2.localMemberID == nil {
+                        status.stage = "joining"
+                        status.link = "connecting"
+                    } else if live.hostFresh {
+                        status.stage = "inRoom"
+                        status.link = "connected"
+                    } else {
+                        status.stage = "hostLost"
+                        status.link = "waiting"
+                    }
+                case .idle:
+                    break
+                }
+                status.view = live.view
+                return
+            }
             var rawSnapshot: MatchRoomSnapshot?
             var rawRoomID: UInt64?
             var rawRevision: UInt64 = 0
@@ -1406,6 +2444,21 @@ public final class MatchRoomBridge: @unchecked Sendable {
                 roomUpdatedAtMs: roomUpdatedAtMs,
                 localObservation: core.roomLocalObservationLocked(roomUpdatedAtMs: roomUpdatedAtMs)
             )
+        }
+        if let v2Safety = activeV2Safety {
+            var run = RoomStatus.Run()
+            run.state = v2Safety.localMatchState
+            run.matchID = v2Safety.localMatchID.map { Int($0) }
+            run.reason = v2Safety.stopSemantics.lastStopDetail
+            status.run = run
+            let refusal = core.roomReadyRefusalLocked()
+            status.ready = RoomStatus.Ready(
+                consent: v2Safety.readyConsent,
+                canReady: v2Safety.canSetReady,
+                refusal: v2Safety.canSetReady ? nil : (refusal?.rawValue ?? Code.v2OperationRejected)
+            )
+            status.controlsLocked = core.roomRun.locksControl || roomMatchActiveLocked()
+            return status
         }
         status.run = runLocked(core)
         let refusal = core.roomReadyRefusalLocked()
@@ -1684,13 +2737,14 @@ public final class MatchRoomBridge: @unchecked Sendable {
             key = nil
         }
         switch key {
-        case "hostName", "name": return Code.invalidName
+        case "hostName", "name", "displayName": return Code.invalidName
         case "roomCode": return Code.invalidRoomCode
         case "hostAddress": return Code.invalidAddress
         case "phase": return Code.invalidPhase
         case "station": return Code.invalidStation
         case "seconds": return Code.invalidDuration
         case "memberID": return Code.invalidMember
+        case "pathKind": return Code.v2InvalidPathKind
         default: return Code.invalidArgument
         }
     }
