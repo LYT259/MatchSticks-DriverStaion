@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["deb", "appimage"],
+    "category": "Utility",
+    "linux": {
+      "deb": {
+        "section": "utils",
+        "priority": "optional",
+        "files": {
+          "/usr/lib/matchsticks-driver-station/libDSCoreFFI.so": "../../.build/release/libDSCoreFFI.so"
+        }
+      },
+      "appimage": {
+        "bundleMediaFramework": false,
+        "files": {
+          "/usr/lib/matchsticks-driver-station/libDSCoreFFI.so": "../../.build/release/libDSCoreFFI.so"
+        }
+      }
+    }
+  }
+}
