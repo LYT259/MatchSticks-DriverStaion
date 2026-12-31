@@ -11,8 +11,18 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", dir.display());
     println!("cargo:rustc-link-lib=dylib=DSCoreFFI");
     println!("cargo:rerun-if-env-changed=DSCORE_FFI_DIR");
-    // Dev convenience on macOS: find the dylib next to the SwiftPM build dir without DYLD_LIBRARY_PATH.
-    if cfg!(target_os = "macos") {
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        // Dev convenience on macOS: find the dylib next to the SwiftPM build dir without DYLD_LIBRARY_PATH.
+        Ok("macos") => {
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+        }
+        // Linux packaged layout (.deb / AppImage): executable in <prefix>/bin,
+        // libDSCoreFFI.so in <prefix>/lib/matchsticks-driver-station.
+        Ok("linux") => {
+            println!(
+                "cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN:$ORIGIN/../lib/matchsticks-driver-station"
+            );
+        }
+        _ => {}
     }
 }
