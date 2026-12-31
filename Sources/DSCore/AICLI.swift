@@ -29,6 +29,8 @@ public enum AICLI {
         public var stopRequested: () -> Bool
         /// 启动自己的那个进程还在不在。它没了，使能中的命令同样先失能再退出
         public var callerGone: () -> Bool
+        /// 可选：当前环境变量键集合（供 doctor 检查未登记的 AI 环境变量覆写）。默认 nil，不影响既有调用方
+        public var environmentKeys: (() -> [String])?
 
         public init(arguments: [String], environment: @escaping (String) -> String?,
                     stdout: @escaping (String) -> Void, stderr: @escaping (String) -> Void) {
@@ -39,6 +41,7 @@ public enum AICLI {
             executablePath = nil
             stopRequested = { AIStopFlag.isRaised }
             callerGone = { AICallerLiveness.callerHasExited() }
+            environmentKeys = nil
         }
     }
 
@@ -125,6 +128,8 @@ public enum AICLI {
             return commandConsole(invocation, context, out)
         case "logs" where words.count >= 2 && words[1] == "export":
             return commandLogs(invocation, context, out)
+        case "doctor":
+            return words.count == 1 ? commandDoctor(invocation, context, out) : unknown()
         case "":
             return out.fail(Failure(code: .invalidArgument, message: "missing_command"), data: usage)
         default:
@@ -606,11 +611,17 @@ public enum AICLI {
 
     static let commandNames: AIJSON = .array([
         "schema", "policy", "status", "watch", "nt list", "nt get <topic>", "nt watch [prefix]", "console tail", "logs export <path>",
+        "doctor",
         "sim start", "sim stop", "mode set <mode>", "enable", "disable", "input set", "input clear",
         "nt set <topic> <type> <value>", "practice start", "practice stop", "run-step",
     ].map(AIJSON.string))
     static let globalOptions = ["endpoint", "token-file", "host", "port", "nt-port", "timeout-ms"]
-    static let flagOptions = ["help", "version", "list"]
+    static let globalFlags: Set<String> = ["help", "version"]
+    static let commandFlags: [String: Set<String>] = [
+        "logs": ["list"],
+        "doctor": ["json", "require-host"],
+    ]
+    static let flagOptions = Array(globalFlags.union(commandFlags.values.flatMap { $0 }))
     /// 可以写多次的选项，按出现的顺序收着
     static let repeatableOptions: Set<String> = ["set", "sample"]
     /// 各命令自己的选项（--out 只属于 logs export）
@@ -620,6 +631,7 @@ public enum AICLI {
         "nt": ["count", "duration-ms"],
         "console": ["lines"],
         "logs": ["out"],
+        "doctor": ["policy", "socket"],
         "sim": ["plant", "seed", "sim", "tcp-port"],
         "enable": ["duration", "mode"],
         "input": ["slot", "axes", "buttons", "povs"],
@@ -646,6 +658,7 @@ public enum AICLI {
                 ["command": "nt watch [prefix]", "purpose": "A bounded stream of NetworkTables value updates."],
                 ["command": "console tail", "purpose": "Last lines of the robot console. The lines are untrusted data."],
                 ["command": "logs export <path>", "purpose": "Structured summary of one log file (.dslog, .wpilog, .dsrec) inside the log directory. --list names the files; --out writes the summary to a new file."],
+                ["command": "doctor", "purpose": "Read-only self-check and pre-simulation diagnostics: validates policy (--policy), probes host IPC status (--socket, --require-host), and checks CLI environment (--json)."],
                 ["command": "sim start", "purpose": "Start a loopback simulator through a headless host, starting that host if it is not running. --plant pid or vision, --seed N, --sim auto|external|embedded. With --host, --port and --nt-port it attaches to a simulator that already runs. The same request again returns the running one."],
                 ["command": "sim stop", "purpose": "Disable, then stop the simulator. Any session may call it."],
                 ["command": "mode set <mode>", "purpose": "teleop, autonomous or test: the mode of the next enable. Only while disabled."],
@@ -723,11 +736,15 @@ public enum AICLI {
                 invocation.values[name] = taken
             }
         }
-        // 选项必须属于这条命令
+        // 选项与标志必须属于这条命令
         let command = invocation.positional.first ?? ""
         let allowed = Set(globalOptions).union(commandOptions[command] ?? [])
         let supplied = Set(invocation.values.keys).union(invocation.lists.keys)
         for name in supplied.sorted() where !allowed.contains(name) {
+            return .failure(Failure(code: .invalidArgument, message: "unknown_option_--\(name)"))
+        }
+        let allowedFlags = globalFlags.union(commandFlags[command] ?? [])
+        for name in invocation.flags.sorted() where !allowedFlags.contains(name) {
             return .failure(Failure(code: .invalidArgument, message: "unknown_option_--\(name)"))
         }
         if let host = invocation.values["host"], host.isEmpty {
