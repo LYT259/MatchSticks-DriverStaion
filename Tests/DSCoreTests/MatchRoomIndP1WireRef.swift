@@ -80,42 +80,45 @@ enum P1IndCRC {
 
 enum P1IndSHA {
     static func gitSHA() -> String? {
-        gitSHA(sourceFilePath: #filePath,
-               cwd: FileManager.default.currentDirectoryPath,
-               env: ProcessInfo.processInfo.environment)
+        liveSHA
     }
 
-    /// #585：与 IndRunIdentity 同一查找顺序——显式环境变量优先，其次源码树（#filePath 上溯），最后 cwd 上溯。
-    /// P1/P2 证据只收 40 位非全零十六进制提交号；复用 IndRunIdentity.readGitSHA 读 .git 布局，读不到时返回 nil，
-    /// 由 evidenceSHA() 走显式归档夹具，绝不把别的目录里的 HEAD 记成当前代码的提交。
-    static func gitSHA(sourceFilePath: String, cwd: String, env: [String: String]) -> String? {
-        func isHex40(_ s: String) -> Bool {
-            s.count == 40 && s.allSatisfy { $0.isHexDigit } && s != String(repeating: "0", count: 40)
-        }
+    private static let liveIdentity: (sha: String, source: String)? = resolveIdentity(
+        sourceFilePath: #filePath,
+        cwd: FileManager.default.currentDirectoryPath,
+        env: ProcessInfo.processInfo.environment
+    )
+
+    private static let liveSHA: String? = liveIdentity?.sha
+
+    private static func isHex40(_ s: String) -> Bool {
+        s.count == 40 && s.allSatisfy { $0.isHexDigit } && s != String(repeating: "0", count: 40)
+    }
+
+    /// #585：与 IndRunIdentity 完全同源——显式环境变量优先，其次源码树（#filePath 上溯，含构建后 HEAD/dirty 门禁），绝不回退 cwd。
+    /// P1/P2 证据只收 40 位非全零十六进制提交号；源码身份不可信或不可用返回 nil，由 evidenceSHA() 走显式夹具并如实标注 originLabel。
+    static func gitSHA(sourceFilePath: String, cwd: String, env: [String: String],
+                       executablePath: String? = nil) -> String? {
+        resolveIdentity(sourceFilePath: sourceFilePath, cwd: cwd, env: env, executablePath: executablePath)?.sha
+    }
+
+    private static func resolveIdentity(sourceFilePath: String, cwd: String, env: [String: String],
+                                        executablePath: String? = nil) -> (sha: String, source: String)? {
         if let forced = env["MATCHSTICKS_DRIVER_STAION_MULTILINK_SHA"] {
             let t = forced.trimmingCharacters(in: .whitespacesAndNewlines)
-            if isHex40(t) { return t.lowercased() }
+            if isHex40(t) { return (t.lowercased(), "env-explicit") }
         }
         if let gh = env["GITHUB_SHA"] {
             let t = gh.trimmingCharacters(in: .whitespacesAndNewlines)
-            if isHex40(t) { return t.lowercased() }
+            if isHex40(t) { return (t.lowercased(), "github-actions-env") }
         }
-        var fileDir = URL(fileURLWithPath: sourceFilePath, isDirectory: false).deletingLastPathComponent()
-        for _ in 0..<10 {
-            if let s = IndRunIdentity.readGitSHA(atWorkTree: fileDir.path), isHex40(s) { return s.lowercased() }
-            let parent = fileDir.deletingLastPathComponent()
-            if parent.path == fileDir.path { break }
-            fileDir = parent
-        }
-        var dir = URL(fileURLWithPath: cwd, isDirectory: true)
-        for _ in 0..<10 {
-            if let s = IndRunIdentity.readGitSHA(atWorkTree: dir.path), isHex40(s) { return s.lowercased() }
-            let parent = dir.deletingLastPathComponent()
-            if parent.path == dir.path { break }
-            dir = parent
+        let tree = IndRunIdentity.resolveSourceTreeGitSHA(sourceFilePath: sourceFilePath, executablePath: executablePath)
+        if tree.source == "git-source-tree", isHex40(tree.sha) {
+            return (tree.sha.lowercased(), tree.source)
         }
         return nil
     }
+
     // git archive 无 .git 时的显式测试夹具 SHA：仅用于在 Linux 无 .git 树测试 allowsClaiming 门禁逻辑，
     // manifest 的 runSHAOrigin 会明确标为 explicit-test-fixture-for-git-archive，绝不冒充真实提交。
     static let archiveFixtureSHA = "0123456789abcdef0123456789abcdef01234567"
@@ -126,8 +129,22 @@ enum P1IndSHA {
     }
 
     static func originLabel(for sha: String) -> String {
-        if let real = gitSHA(), real == sha { return "git-or-ci-commit-sha" }
-        return sha == archiveFixtureSHA ? "explicit-test-fixture-for-git-archive" : "caller-or-env-supplied-sha"
+        originLabel(for: sha, identity: liveIdentity)
+    }
+
+    /// originLabel 与 IndRunIdentity.source 口径一致：只有确实命中当前可信身份才标 git-source-tree / env-explicit / github-actions-env，
+    /// 否则对调用方传入值标 caller-or-env-supplied-sha，对无 git 夹具标 explicit-test-fixture-for-git-archive，绝不伪造来源。
+    static func originLabel(for sha: String, sourceFilePath: String, cwd: String, env: [String: String],
+                            executablePath: String? = nil) -> String {
+        originLabel(for: sha, identity: resolveIdentity(sourceFilePath: sourceFilePath, cwd: cwd, env: env, executablePath: executablePath))
+    }
+
+    private static func originLabel(for sha: String, identity: (sha: String, source: String)?) -> String {
+        let normalized = sha.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let identity, identity.sha == normalized {
+            return identity.source
+        }
+        return normalized == archiveFixtureSHA ? "explicit-test-fixture-for-git-archive" : "caller-or-env-supplied-sha"
     }
 }
 
