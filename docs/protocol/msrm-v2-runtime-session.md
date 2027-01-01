@@ -99,9 +99,15 @@
 - 房主断联与未 `poll` 过期态只读清展示 Ready（#611）及单调钟/墙钟分离（#583）；
 - 真实回环与三链路混合会话自动采集并导出 P7 证据包（A01 / B01），经离线自检与 `scripts/room-p7/room_p7.py validate` 校验通过。
 
+已完成两机无机器人实验验证（复用入口：`scripts/room-v2-cross-host.sh`，离线回归：`scripts/test-room-v2-cross-host.sh`，默认 `.disabled` 门控、必须显式传 `--experimental-opt-in`，零机器人使能、零 v1 默认路径改动）：
+
+- **环境与角色**：在 1 台 macOS（arm64）与 1 台物理 Linux（Ubuntu 26.04 x86_64）间完成两轮真实 TCP 试验（同一提交基线 `a0b9ac33`）。第 1 轮为 macOS 房主 ↔ Linux 成员，经局域网双物理网卡（有线 + Wi-Fi）并行建链；第 2 轮为 Linux 房主 ↔ macOS 成员，因非交互 macOS CLI 上下文缺少本地网络 TCC 授权，向 RFC1918 局域网出站返回 `EHOSTUNREACH`（errno 65），改经叠加网完成双 TCP 路径反向验证。
+- **通过的协议与安全项**：双路 TCP 建链、Match 1 中断开有线路径后第二条 TCP 路径跨过 `proofLifetime` 维持局次不断（0 失能、0 急停）、未分配站位前 Ready 拒收、成员 Return 本机失能隔离、房主 `abortMatch()` 不升级急停、存活单路进入 Match 2 后房主与成员双向 Space 急停（均满足本机先锁存落点后网络扇出、`.relayToMembers`、对端本机直接锁存，且对方复位或下发状态更新均不解锁本机急停，仅本机 `resetLocalEstop()` 解锁）、停机后 0 套接字 0 线程。
+- **双机 P7 证据联检**：两轮双端均原子导出 `device.json` / `events.jsonl` / `integrity.json`（`synthetic = false`，0 时钟异常），经 `scripts/room-p7/room_p7.py` 执行 `validate` / `import` / `verify` 均退出 0；`analyze`（场景 `D01`）在两轮均给出 `FAIL = 0`、`safetyFailures = 0`，`integrity.*`、`estop.originOrder`、`estop.relayOrder`、`estop.noRemoteReset` 全 PASS，两端远端锁存均记为 `localDirect`。因缺少 `D3–D6` 四台主机、外部时钟探针锚点与机器人控制包，`analyze` 总体如实判定 `INCONCLUSIVE`（退出码 3）。
+
 尚未验证（明确留待后续阶段）：
 
 - 真实 6 台异构电脑（macOS / Windows / Linux）混合组网与多路无线/物理蓝牙无线电切换；
 - 物理 Windows BLE 硬件链路（#552）；
-- 实体 roboRIO / SystemCore 台架上的真实使能、Space 全场急停停车时延与断联恢复；
+- 实体 roboRIO / SystemCore 台架（含 5C）上的真实使能、Space 全场急停停车时延与断联恢复；
 - `MatchRoomBridge` 桌面端正式切换与 UI 联调。
