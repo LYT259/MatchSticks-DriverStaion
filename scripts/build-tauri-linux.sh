@@ -2,12 +2,14 @@
 # scripts/build-tauri-linux.sh — 确定性 Linux Tauri 桌面装配与链接验证流水线
 #
 # 顺序编排并校验 Linux Tauri 装配的五个阶段：
-#   1. swift      : 构建 DSCoreFFI 共享库（libDSCoreFFI.so）
-#   2. stage-ffi  : 调用 node app/scripts/stage-ffi-bundle.mjs --platform linux 暂存并校验 SHA-256 清单
+#   1. swift      : 以相对 $ORIGIN rpath 构建 DSCoreFFI 共享库（libDSCoreFFI.so，禁止嵌入工具链绝对路径）
+#   2. stage-ffi  : 调用 node app/scripts/stage-ffi-bundle.mjs --platform linux 暂存 libDSCoreFFI.so 与
+#                   非系统 Swift 运行库 .so（排除 glibc/libstdc++/libgcc_s 等系统基座库）并校验 SHA-256 清单
 #   3. web        : 构建 app/web Vite 生产前端产物
 #   4. cargo      : 构建 app/src-tauri 可执行文件（tauri/custom-protocol）并装配至 <out-dir>/bin/
-#   5. verify     : 调用 node app/scripts/verify-linux-bundle.mjs 审计 SHA-256、readelf -d 相对 $ORIGIN rpath、
-#                   libDSCoreFFI.so 动态链接与 ldd 解析，拒绝绝对开发者路径泄漏与缺失 .so 依赖
+#   5. verify     : 调用 node app/scripts/verify-linux-bundle.mjs 审计 SHA-256、readelf -d 相对 $ORIGIN rpath
+#                   与 ldd 解析（同时覆盖 Tauri 二进制、libDSCoreFFI.so 及全部打包 Swift 运行库 .so），
+#                   拒绝绝对开发者路径泄漏、非 $ORIGIN 解析与缺失 .so 依赖
 #
 # 用法：
 #   bash scripts/build-tauri-linux.sh [选项]
@@ -21,6 +23,8 @@
 #   --verify-only            跳过全部编译与复制阶段，仅校验已有暂存目录与目标二进制
 #   --out-dir <dir>          输出装配根目录（默认：dist/tauri-linux-<profile>）
 #   --ffi-dir <dir>          覆盖 libDSCoreFFI.so 源目录（默认：.build/<profile>）
+#   --swift-lib-dir <dir>    覆盖 Linux Swift 运行库目录（--runtime-lib-dir 别名，或环境变量 MDS_LINUX_SWIFT_LIB_DIR）
+#   --no-bundle-swift-runtime 跳过收集非系统 Swift 运行库 .so（仅用于离线单文件夹具调试）
 #   --binary <path>          覆盖待审计二进制路径（默认：<out-dir>/bin/matchsticks-driver-station）
 #   --readelf <bin>          覆盖 readelf 可执行文件（或环境变量 MDS_READELF_BIN）
 #   --ldd <bin>              覆盖 ldd 可执行文件（或环境变量 MDS_LDD_BIN）
@@ -60,8 +64,10 @@ SKIP_CARGO=0
 VERIFY_ONLY=0
 JSON_MODE=0
 ALLOW_LD_LIBRARY_PATH=0
+BUNDLE_SWIFT_RUNTIME=1
 OUT_DIR=""
 FFI_DIR=""
+SWIFT_LIB_DIR="${MDS_LINUX_SWIFT_LIB_DIR:-}"
 BINARY_OVERRIDE=""
 READELF_BIN="${MDS_READELF_BIN:-readelf}"
 LDD_BIN="${MDS_LDD_BIN:-ldd}"
@@ -138,6 +144,26 @@ while [ "$#" -gt 0 ]; do
             ;;
         --allow-ld-library-path)
             ALLOW_LD_LIBRARY_PATH=1
+            shift
+            ;;
+        --no-bundle-swift-runtime)
+            BUNDLE_SWIFT_RUNTIME=0
+            shift
+            ;;
+        --swift-lib-dir|--runtime-lib-dir)
+            [ "$#" -ge 2 ] || emit_cli_error "MISSING_FLAG_VALUE" "参数 $1 需要目录路径"
+            require_flag_value "$1" "$2"
+            SWIFT_LIB_DIR="$2"
+            shift 2
+            ;;
+        --swift-lib-dir=*)
+            SWIFT_LIB_DIR="${1#--swift-lib-dir=}"
+            require_flag_value "--swift-lib-dir" "${SWIFT_LIB_DIR}"
+            shift
+            ;;
+        --runtime-lib-dir=*)
+            SWIFT_LIB_DIR="${1#--runtime-lib-dir=}"
+            require_flag_value "--runtime-lib-dir" "${SWIFT_LIB_DIR}"
             shift
             ;;
         --profile)
@@ -263,8 +289,12 @@ if [ "${DRY_RUN}" -eq 1 ]; then
     MODE="dry-run"
 fi
 
-SWIFT_CMD_TEXT="${SWIFT_BIN} build -c ${PROFILE} --product DSCoreFFI"
-STAGE_CMD_TEXT="node app/scripts/stage-ffi-bundle.mjs --platform linux --ffi-dir ${FFI_DIR} --out-dir ${FFI_STAGE_DIR} && node app/scripts/stage-ffi-bundle.mjs --check --platform linux --out-dir ${FFI_STAGE_DIR}"
+SWIFT_CMD_TEXT="${SWIFT_BIN} build -c ${PROFILE} --product DSCoreFFI --disable-local-rpath -Xswiftc -no-stdlib-rpath -Xswiftc -no-toolchain-stdlib-rpath -Xlinker -rpath -Xlinker '\$ORIGIN'"
+if [ "${BUNDLE_SWIFT_RUNTIME}" -eq 1 ] && [ -n "${SWIFT_LIB_DIR}" ]; then
+    STAGE_CMD_TEXT="node app/scripts/stage-ffi-bundle.mjs --platform linux --ffi-dir ${FFI_DIR} --runtime-lib-dir ${SWIFT_LIB_DIR} --readelf ${READELF_BIN} --out-dir ${FFI_STAGE_DIR} && node app/scripts/stage-ffi-bundle.mjs --check --platform linux --out-dir ${FFI_STAGE_DIR}"
+else
+    STAGE_CMD_TEXT="node app/scripts/stage-ffi-bundle.mjs --platform linux --ffi-dir ${FFI_DIR} --readelf ${READELF_BIN} --out-dir ${FFI_STAGE_DIR} && node app/scripts/stage-ffi-bundle.mjs --check --platform linux --out-dir ${FFI_STAGE_DIR}"
+fi
 WEB_CMD_TEXT="npm --prefix app run build"
 if [ "${PROFILE}" = "release" ]; then
     CARGO_CMD_TEXT="cargo build --manifest-path app/src-tauri/Cargo.toml --release --features tauri/custom-protocol"
@@ -300,6 +330,7 @@ emit_report_json() {
     MDS_SKIP_SWIFT="${SKIP_SWIFT}" \
     MDS_SKIP_WEB="${SKIP_WEB}" \
     MDS_SKIP_CARGO="${SKIP_CARGO}" \
+    MDS_BUNDLE_SWIFT_RUNTIME="${BUNDLE_SWIFT_RUNTIME}" \
     MDS_OUT_DIR="${OUT_DIR}" \
     MDS_FFI_DIR="${FFI_DIR}" \
     MDS_FFI_STAGE_DIR="${FFI_STAGE_DIR}" \
@@ -349,6 +380,7 @@ emit_report_json() {
                 skipSwift: process.env.MDS_SKIP_SWIFT === "1",
                 skipWeb: process.env.MDS_SKIP_WEB === "1",
                 skipCargo: process.env.MDS_SKIP_CARGO === "1",
+                bundleSwiftRuntime: process.env.MDS_BUNDLE_SWIFT_RUNTIME === "1",
             },
             paths: {
                 outDir: process.env.MDS_OUT_DIR,
@@ -427,9 +459,60 @@ run_stage_cmd() {
     fi
 }
 
+resolve_swift_runtime_lib_dir() {
+    local candidate="" target_info="" resolved_bin=""
+    if [ -n "${SWIFT_LIB_DIR}" ]; then
+        printf '%s\n' "${SWIFT_LIB_DIR%/}"
+        return 0
+    fi
+    if command -v "${SWIFT_BIN}" >/dev/null 2>&1; then
+        target_info="$("${SWIFT_BIN}" -print-target-info 2>/dev/null || true)"
+        if [ -n "${target_info}" ]; then
+            candidate="$(MDS_TARGET_INFO="${target_info}" node -e '
+                const fs = require("node:fs");
+                const path = require("node:path");
+                try {
+                    const info = JSON.parse(process.env.MDS_TARGET_INFO || "{}");
+                    const dirs = info?.paths?.runtimeLibraryPaths;
+                    if (Array.isArray(dirs)) {
+                        for (const d of dirs) {
+                            if (typeof d === "string" && fs.existsSync(path.join(d, "libswiftCore.so"))) {
+                                process.stdout.write(d);
+                                break;
+                            }
+                        }
+                    }
+                } catch {}
+            ' 2>/dev/null || true)"
+            if [ -n "${candidate}" ] && [ -d "${candidate}" ]; then
+                printf '%s\n' "${candidate%/}"
+                return 0
+            fi
+        fi
+        resolved_bin="$(command -v "${SWIFT_BIN}")"
+        resolved_bin="$(node -e '
+            const fs = require("node:fs");
+            try { process.stdout.write(fs.realpathSync(process.argv[1])); }
+            catch { process.stdout.write(process.argv[1]); }
+        ' "${resolved_bin}" 2>/dev/null || printf '%s' "${resolved_bin}")"
+        candidate="$(dirname "${resolved_bin}")/../lib/swift/linux"
+        if [ -d "${candidate}" ] && [ -f "${candidate}/libswiftCore.so" ]; then
+            (cd "${candidate}" && pwd -P)
+            return 0
+        fi
+    fi
+    for candidate in /usr/lib/swift/linux /usr/local/lib/swift/linux; do
+        if [ -d "${candidate}" ] && [ -f "${candidate}/libswiftCore.so" ]; then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # ---- Stage 1: Swift DSCoreFFI ----
 if [ "${RUN_SWIFT}" -eq 1 ]; then
-    log_info "== [1/5] Swift DSCoreFFI (${PROFILE}) =="
+    log_info "== [1/5] Swift DSCoreFFI (${PROFILE}, relocatable \$ORIGIN rpath) =="
     if [ "${HOST_OS}" != "Linux" ]; then
         STAGE_SWIFT_STATUS="failed"
         fail_pipeline "UNSUPPORTED_HOST_OS" 1 "编译 Linux libDSCoreFFI.so 需要在 Linux 主机执行（当前宿主：${HOST_OS}；离线调试请使用 --dry-run、--skip-swift 或 --verify-only）"
@@ -438,26 +521,52 @@ if [ "${RUN_SWIFT}" -eq 1 ]; then
         STAGE_SWIFT_STATUS="failed"
         fail_pipeline "MISSING_SWIFT" 1 "找不到 swift 可执行文件：${SWIFT_BIN}"
     }
-    if ! run_stage_cmd "${SWIFT_BIN}" build -c "${PROFILE}" --product DSCoreFFI; then
+    swift_build_args=(
+        build
+        -c "${PROFILE}"
+        --product DSCoreFFI
+        --disable-local-rpath
+        -Xswiftc -no-stdlib-rpath
+        -Xswiftc -no-toolchain-stdlib-rpath
+        -Xlinker -rpath -Xlinker '$ORIGIN'
+    )
+    swift_exec_path="${PATH}"
+    case "${SWIFT_BIN}" in
+        */*) swift_exec_path="$(dirname "${SWIFT_BIN}"):${PATH}" ;;
+    esac
+    if ! (export PATH="${swift_exec_path}"; run_stage_cmd "${SWIFT_BIN}" "${swift_build_args[@]}"); then
         STAGE_SWIFT_STATUS="failed"
         fail_pipeline "SWIFT_BUILD_FAILED" 1 "swift build -c ${PROFILE} --product DSCoreFFI 失败"
     fi
-    swift_bin_dir="$("${SWIFT_BIN}" build --show-bin-path -c "${PROFILE}" | tail -1)"
+    swift_bin_dir="$(PATH="${swift_exec_path}" "${SWIFT_BIN}" build --show-bin-path -c "${PROFILE}" | tail -1)"
     if [ -n "${swift_bin_dir}" ] && [ -f "${swift_bin_dir}/libDSCoreFFI.so" ]; then
         FFI_DIR="${swift_bin_dir}"
     fi
     STAGE_SWIFT_STATUS="passed"
 fi
 
-# ---- Stage 2: Stage FFI + SHA-256 manifest ----
+# ---- Stage 2: Stage FFI + Swift runtime .so + SHA-256 manifest ----
 if [ "${RUN_STAGE}" -eq 1 ]; then
-    log_info "== [2/5] Stage FFI (stage-ffi-bundle.mjs --platform linux) =="
+    log_info "== [2/5] Stage FFI & Swift runtime .so (stage-ffi-bundle.mjs --platform linux) =="
+    effective_swift_lib_dir="${SWIFT_LIB_DIR}"
+    if [ "${BUNDLE_SWIFT_RUNTIME}" -eq 1 ] && [ -z "${effective_swift_lib_dir}" ] && [ "${HOST_OS}" = "Linux" ]; then
+        if ! effective_swift_lib_dir="$(resolve_swift_runtime_lib_dir)"; then
+            STAGE_STAGE_STATUS="failed"
+            fail_pipeline "MISSING_SWIFT_LIB_DIR" 1 "找不到 Linux Swift 运行库目录（请通过 --swift-lib-dir 或 MDS_LINUX_SWIFT_LIB_DIR 指定含 libswiftCore.so 的目录）"
+        fi
+    fi
+    stage_args=(
+        app/scripts/stage-ffi-bundle.mjs
+        --platform linux
+        --ffi-dir "${FFI_DIR}"
+        --out-dir "${FFI_STAGE_DIR}"
+        --json
+    )
+    if [ "${BUNDLE_SWIFT_RUNTIME}" -eq 1 ] && [ -n "${effective_swift_lib_dir}" ]; then
+        stage_args+=(--runtime-lib-dir "${effective_swift_lib_dir}" --readelf "${READELF_BIN}")
+    fi
     stage_rc=0
-    node app/scripts/stage-ffi-bundle.mjs \
-        --platform linux \
-        --ffi-dir "${FFI_DIR}" \
-        --out-dir "${FFI_STAGE_DIR}" \
-        --json > "${STAGE_JSON_FILE}" || stage_rc=$?
+    node "${stage_args[@]}" > "${STAGE_JSON_FILE}" || stage_rc=$?
     if [ "${stage_rc}" -ne 0 ]; then
         STAGE_STAGE_STATUS="failed"
         if [ "${JSON_MODE}" -eq 0 ] && [ -s "${STAGE_JSON_FILE}" ]; then
@@ -479,7 +588,15 @@ if [ "${RUN_STAGE}" -eq 1 ]; then
         fail_pipeline "STAGE_FFI_CHECK_FAILED" 1 "stage-ffi-bundle.mjs --check 校验失败（退出码 ${check_rc}）"
     fi
     if [ "${JSON_MODE}" -eq 0 ]; then
-        log_info "  staged: ${FFI_STAGE_DIR}/libDSCoreFFI.so (manifest verified)"
+        staged_summary="$(node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const files = data.files || [];
+            const runtime = files.filter((f) => f.role === "runtime").length;
+            const ffi = files.length - runtime;
+            process.stdout.write(`${files.length} file(s): ${ffi} ffi + ${runtime} runtime`);
+        ' "${STAGE_JSON_FILE}" 2>/dev/null || echo "verified")"
+        log_info "  staged: ${FFI_STAGE_DIR} (${staged_summary}, manifest verified)"
     fi
     STAGE_STAGE_STATUS="passed"
 fi

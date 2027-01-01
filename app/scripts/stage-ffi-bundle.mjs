@@ -5,10 +5,16 @@
 //   - app/src-tauri/tauri.linux.conf.json  (bundle.linux.deb.files & bundle.linux.appimage.files)
 //   - app/src-tauri/tauri.windows.conf.json (bundle.resources)
 //
+// On Linux, when `--runtime-lib-dir` (or `--swift-lib-dir`) is supplied, also discovers and
+// stages the transitive non-system Swift runtime `.so` dependencies of `libDSCoreFFI.so`
+// (excluding glibc/libgcc/libstdc++/kernel base libs) into the same `$ORIGIN` directory and
+// records them with `role: "runtime"` and SHA-256 digests in the bundle manifest.
+//
 // Fail-closed on missing files, symlink sources/targets, empty files, path traversal,
 // config drift, or SHA-256 / size mismatch against the generated bundle manifest.
 // Uses Node.js built-in modules only (zero third-party dependencies).
 
+import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   copyFileSync,
@@ -32,8 +38,252 @@ export const REPO_ROOT = path.resolve(APP_DIR, "..");
 export const MANIFEST_SCHEMA_VERSION = 1;
 const SUPPORTED_PLATFORMS = new Set(["linux", "windows"]);
 const SAFE_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const SAFE_SONAME_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
+const SAFE_SHARED_LIB_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\.so(?:\.[0-9A-Za-z._-]+)*$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
+
+// Linux system base shared libraries provided by the target OS (glibc / libgcc / libstdc++ / loader).
+// These MUST NOT be bundled into the app's `$ORIGIN` library directory.
+export const LINUX_SYSTEM_BASE_LIB_PATTERNS = Object.freeze([
+  /^libc\.so(?:\.[0-9]+)*$/,
+  /^libm\.so(?:\.[0-9]+)*$/,
+  /^libpthread\.so(?:\.[0-9]+)*$/,
+  /^libdl\.so(?:\.[0-9]+)*$/,
+  /^librt\.so(?:\.[0-9]+)*$/,
+  /^libresolv\.so(?:\.[0-9]+)*$/,
+  /^libutil\.so(?:\.[0-9]+)*$/,
+  /^libnsl\.so(?:\.[0-9]+)*$/,
+  /^libanl\.so(?:\.[0-9]+)*$/,
+  /^libcrypt\.so(?:\.[0-9]+)*$/,
+  /^libgcc_s\.so(?:\.[0-9]+)*$/,
+  /^libstdc\+\+\.so(?:\.[0-9]+)*$/,
+  /^libatomic\.so(?:\.[0-9]+)*$/,
+  /^ld-linux(?:-[A-Za-z0-9_]+)*\.so(?:\.[0-9]+)*$/,
+  /^ld-musl-[A-Za-z0-9_]+\.so(?:\.[0-9]+)*$/,
+  /^linux-vdso\.so(?:\.[0-9]+)*$/,
+  /^linux-gate\.so(?:\.[0-9]+)*$/,
+]);
+
+/**
+ * Returns true if `filename` is a standard Linux base system library (glibc, libm, libstdc++,
+ * libgcc_s, dynamic loader, or kernel vDSO) that must come from the target OS rather than the bundle.
+ */
+export function isLinuxSystemBaseLib(filename) {
+  if (typeof filename !== "string") return false;
+  const trimmed = filename.trim();
+  if (trimmed.length === 0) return false;
+  return LINUX_SYSTEM_BASE_LIB_PATTERNS.some((re) => re.test(trimmed));
+}
+
+/**
+ * Parses `DT_NEEDED` shared library names from `readelf -d` / `llvm-readelf -d` output
+ * (supports both English and localized `readelf` labels).
+ */
+export function parseElfNeededLibs(output) {
+  const needed = [];
+  let rawTagCount = 0;
+  const lines = String(output ?? "").split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^0x[0-9a-fA-F]+\s+\([A-Z0-9_]+\)/.test(line)) {
+      rawTagCount += 1;
+    }
+    const match = line.match(/\(NEEDED\)\s+[^\[\n]*\[([^\]]*)\]/);
+    if (match) {
+      needed.push(match[1]);
+    }
+  }
+  return { needed, rawTagCount };
+}
+
+function validateSafeSoname(name, label) {
+  assertNoNullByte(name, label);
+  if (
+    name.length === 0 ||
+    name === "." ||
+    name === ".." ||
+    name.includes("/") ||
+    name.includes("\\") ||
+    WINDOWS_DRIVE_RE.test(name) ||
+    !SAFE_SONAME_RE.test(name)
+  ) {
+    throw makeError("PATH_TRAVERSAL", `${label} is not a safe flat library soname: ${name}`, name);
+  }
+}
+
+function runReadelfDynamic(readelfBin, targetPath) {
+  const env = { ...process.env, LC_ALL: "C", LANG: "C" };
+  const proc = spawnSync(readelfBin, ["-d", targetPath], {
+    encoding: "utf8",
+    env,
+  });
+  if (proc.error) {
+    throw makeError("READELF_FAILED", `${readelfBin}: ${proc.error.message}`, path.basename(targetPath));
+  }
+  if (proc.status !== 0) {
+    const detail = (proc.stderr || proc.stdout || "").trim();
+    throw makeError(
+      "READELF_FAILED",
+      `${readelfBin} -d ${path.basename(targetPath)} exited with code ${proc.status}: ${detail}`,
+      path.basename(targetPath),
+    );
+  }
+  return proc.stdout ?? "";
+}
+
+function normalizeDirList(value) {
+  if (!value) return [];
+  if (Array.isArray(value)) {
+    return value.filter((v) => typeof v === "string" && v.trim() !== "");
+  }
+  if (typeof value === "string" && value.trim() !== "") {
+    return [value];
+  }
+  return [];
+}
+
+/**
+ * Discovers the transitive closure of non-system Linux shared library dependencies
+ * (e.g. Swift runtime `.so` files) required by `primaryFfiPath` using `readelf -d`.
+ */
+export function collectLinuxRuntimeDeps(options) {
+  const {
+    primaryFfiPath,
+    primaryFfiFilename = path.basename(primaryFfiPath),
+    primaryInstallDir = "/usr/lib/matchsticks-driver-station",
+    runtimeLibDirs = [],
+    ffiDir = null,
+    outDir = null,
+    readelfBin = process.env.MDS_READELF_BIN || "readelf",
+  } = options ?? {};
+
+  const searchDirs = [];
+  for (const dir of [...runtimeLibDirs, ...(ffiDir ? [ffiDir] : [])]) {
+    const resolved = path.resolve(dir);
+    if (!searchDirs.includes(resolved)) {
+      searchDirs.push(resolved);
+    }
+  }
+
+  const visited = new Set([primaryFfiFilename]);
+  const queue = [{ filename: primaryFfiFilename, filePath: primaryFfiPath }];
+  const discovered = [];
+  const errors = [];
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+    let stdout;
+    try {
+      stdout = runReadelfDynamic(readelfBin, current.filePath);
+    } catch (err) {
+      errors.push(normalizeThrownError(err));
+      continue;
+    }
+
+    const parsed = parseElfNeededLibs(stdout);
+    if (parsed.rawTagCount === 0 && parsed.needed.length === 0) {
+      errors.push(
+        makeError(
+          "READELF_UNPARSEABLE",
+          `readelf -d returned no ELF dynamic section tags for ${current.filename}`,
+          current.filename,
+        ),
+      );
+      continue;
+    }
+
+    for (const rawDep of parsed.needed) {
+      try {
+        validateSafeSoname(rawDep, `DT_NEEDED of ${current.filename}`);
+      } catch (err) {
+        errors.push(normalizeThrownError(err));
+        continue;
+      }
+
+      if (visited.has(rawDep)) continue;
+      if (isLinuxSystemBaseLib(rawDep)) continue;
+      visited.add(rawDep);
+
+      try {
+        validateSafeFilename(rawDep, `Linux runtime dependency of ${current.filename}`);
+        if (!SAFE_SHARED_LIB_RE.test(rawDep)) {
+          throw makeError(
+            "INVALID_RUNTIME_DEP",
+            `Non-system DT_NEEDED entry is not a valid shared library filename: ${rawDep}`,
+            rawDep,
+          );
+        }
+      } catch (err) {
+        errors.push(normalizeThrownError(err));
+        continue;
+      }
+
+      let foundPath = null;
+      for (const dir of searchDirs) {
+        const candidate = path.resolve(dir, rawDep);
+        const rel = path.relative(dir, candidate);
+        if (rel !== rawDep) continue;
+        if (lstatSafe(candidate)) {
+          foundPath = candidate;
+          break;
+        }
+      }
+
+      if (!foundPath) {
+        errors.push(
+          makeError(
+            "MISSING_RUNTIME_DEP",
+            `Required non-system shared library '${rawDep}' (needed by ${current.filename}) not found in runtime library search path(s)`,
+            rawDep,
+          ),
+        );
+        continue;
+      }
+
+      try {
+        const st = validateRegularNonEmptyFile(foundPath, rawDep, "Linux runtime dependency source");
+        const targetPath = outDir ? path.resolve(outDir, rawDep) : null;
+        if (outDir && targetPath) {
+          const relTarget = path.relative(outDir, targetPath);
+          if (relTarget !== rawDep) {
+            throw makeError("PATH_TRAVERSAL", `Target path escapes --out-dir: ${rawDep}`, rawDep);
+          }
+          const existingDst = lstatSafe(targetPath);
+          if (existingDst) {
+            if (existingDst.isSymbolicLink()) {
+              throw makeError("SYMLINK_TARGET", `Refusing to overwrite symbolic link destination: ${rawDep}`, rawDep);
+            }
+            if (!existingDst.isFile()) {
+              throw makeError("NOT_REGULAR_FILE", `Destination exists and is not a regular file: ${rawDep}`, rawDep);
+            }
+          }
+        }
+
+        const bundleTarget = path.posix.join(primaryInstallDir, rawDep);
+        discovered.push({
+          entry: {
+            filename: rawDep,
+            role: "runtime",
+            configSource: null,
+            defaultTargetPath: targetPath,
+            bundleTarget,
+            targetPath,
+          },
+          srcPath: foundPath,
+          size: st.size,
+        });
+        queue.push({ filename: rawDep, filePath: foundPath });
+      } catch (err) {
+        errors.push(normalizeThrownError(err));
+      }
+    }
+  }
+
+  discovered.sort((a, b) => (a.entry.filename < b.entry.filename ? -1 : a.entry.filename > b.entry.filename ? 1 : 0));
+  return { entries: discovered, errors };
+}
 
 function makeError(code, message, file = null) {
   return file ? { code, file, message } : { code, message };
@@ -467,8 +717,19 @@ function resolveTargetPaths(spec, outDirOpt, manifestOpt) {
  * `tauri.<platform>.conf.json` (or `--out-dir`), and writes a deterministic SHA-256 manifest.
  */
 export function stageFfiBundle(options) {
-  const { platform, ffiDir, crtDir = null, outDir = null, configPath = null, manifestPath: manifestOpt = null, repoRoot = null } = options;
+  const {
+    platform,
+    ffiDir,
+    crtDir = null,
+    runtimeLibDir = null,
+    readelfBin = process.env.MDS_READELF_BIN || "readelf",
+    outDir = null,
+    configPath = null,
+    manifestPath: manifestOpt = null,
+    repoRoot = null,
+  } = options;
   const errors = [];
+  const rawRuntimeLibDirs = normalizeDirList(runtimeLibDir);
 
   if (!SUPPORTED_PLATFORMS.has(platform)) {
     return {
@@ -497,6 +758,15 @@ export function stageFfiBundle(options) {
       files: [],
     };
   }
+  if (platform === "windows" && rawRuntimeLibDirs.length > 0) {
+    return {
+      ok: false,
+      mode: "stage",
+      platform,
+      errors: [makeError("INVALID_ARG", "--runtime-lib-dir is only valid with --platform linux")],
+      files: [],
+    };
+  }
 
   let spec;
   try {
@@ -507,10 +777,14 @@ export function stageFfiBundle(options) {
 
   const ffiDirAbs = path.resolve(ffiDir);
   const crtDirAbs = crtDir ? path.resolve(crtDir) : null;
+  const runtimeLibDirsAbs = rawRuntimeLibDirs.map((dir) => path.resolve(dir));
 
   try {
     ensureRealDirectoryExists(ffiDirAbs, "--ffi-dir");
     if (crtDirAbs) ensureRealDirectoryExists(crtDirAbs, "--crt-dir");
+    for (const dir of runtimeLibDirsAbs) {
+      ensureRealDirectoryExists(dir, "--runtime-lib-dir");
+    }
   } catch (err) {
     return {
       ok: false,
@@ -562,6 +836,33 @@ export function stageFfiBundle(options) {
       errors.push(normalizeThrownError(err));
     }
   }
+  if (platform === "linux" && runtimeLibDirsAbs.length > 0 && errors.length === 0) {
+    const primaryValidated = validatedSources.find(({ entry }) => isPrimaryFfiFilename("linux", entry.filename));
+    if (primaryValidated) {
+      const primaryInstallDir = path.posix.dirname(primaryValidated.entry.bundleTarget);
+      const collected = collectLinuxRuntimeDeps({
+        primaryFfiPath: primaryValidated.srcPath,
+        primaryFfiFilename: primaryValidated.entry.filename,
+        primaryInstallDir,
+        runtimeLibDirs: runtimeLibDirsAbs,
+        ffiDir: ffiDirAbs,
+        outDir: targets.effectiveOutDir,
+        readelfBin,
+      });
+      for (const err of collected.errors) {
+        errors.push(err);
+      }
+      const existingNames = new Set(validatedSources.map(({ entry }) => entry.filename));
+      for (const runtimeItem of collected.entries) {
+        if (!existingNames.has(runtimeItem.entry.filename)) {
+          existingNames.add(runtimeItem.entry.filename);
+          validatedSources.push(runtimeItem);
+        }
+      }
+      validatedSources.sort((a, b) => (a.entry.filename < b.entry.filename ? -1 : a.entry.filename > b.entry.filename ? 1 : 0));
+    }
+  }
+
   const existingManifest = lstatSafe(targets.manifestPath);
   if (existingManifest) {
     if (existingManifest.isSymbolicLink()) {
@@ -778,13 +1079,70 @@ export function checkFfiBundle(options) {
   }
 
   const requiredNames = new Set(targets.resolvedEntries.map((e) => e.filename));
-  for (const name of manifestByFilename.keys()) {
-    if (!requiredNames.has(name)) {
+  const primaryLinuxEntry = platform === "linux"
+    ? targets.resolvedEntries.find((e) => isPrimaryFfiFilename("linux", e.filename)) ?? null
+    : null;
+  const primaryLinuxInstallDir = primaryLinuxEntry
+    ? path.posix.dirname(primaryLinuxEntry.bundleTarget)
+    : null;
+  const extraRuntimeEntries = [];
+
+  for (const [name, item] of manifestByFilename.entries()) {
+    if (requiredNames.has(name)) continue;
+    if (platform === "linux" && item.role === "runtime") {
+      if (!SAFE_SHARED_LIB_RE.test(name)) {
+        errors.push(
+          makeError(
+            "INVALID_RUNTIME_ENTRY",
+            `Manifest Linux runtime entry is not a valid shared library filename: ${name}`,
+            name,
+          ),
+        );
+        continue;
+      }
+      if (isLinuxSystemBaseLib(name)) {
+        errors.push(
+          makeError(
+            "INVALID_RUNTIME_ENTRY",
+            `Manifest Linux runtime entry must not bundle system base library: ${name}`,
+            name,
+          ),
+        );
+        continue;
+      }
+      const expectedTarget = primaryLinuxInstallDir ? path.posix.join(primaryLinuxInstallDir, name) : null;
+      if (typeof item.bundleTarget !== "string" || (expectedTarget && item.bundleTarget !== expectedTarget)) {
+        errors.push(
+          makeError(
+            "INVALID_MANIFEST_TARGET",
+            `Manifest Linux runtime entry '${name}' has invalid bundleTarget '${String(item.bundleTarget)}' (expected '${expectedTarget}')`,
+            name,
+          ),
+        );
+        continue;
+      }
+      const targetPath = path.resolve(targets.effectiveOutDir, name);
+      if (path.relative(targets.effectiveOutDir, targetPath) !== name) {
+        errors.push(makeError("PATH_TRAVERSAL", `Target path escapes staged directory: ${name}`, name));
+        continue;
+      }
+      extraRuntimeEntries.push({
+        filename: name,
+        role: "runtime",
+        configSource: null,
+        bundleTarget: item.bundleTarget,
+        targetPath,
+      });
+    } else {
       errors.push(makeError("UNEXPECTED_MANIFEST_ENTRY", `Manifest contains unexpected file not in Tauri config: ${name}`, name));
     }
   }
 
-  for (const entry of targets.resolvedEntries) {
+  const allEntriesToVerify = [...targets.resolvedEntries, ...extraRuntimeEntries].sort((a, b) =>
+    a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0,
+  );
+
+  for (const entry of allEntriesToVerify) {
     const manifestEntry = manifestByFilename.get(entry.filename);
     if (!manifestEntry) {
       errors.push(makeError("MISSING_MANIFEST_ENTRY", `Manifest is missing required file: ${entry.filename}`, entry.filename));
@@ -853,6 +1211,8 @@ export function parseCliArgs(argv) {
     platform: null,
     ffiDir: null,
     crtDir: null,
+    runtimeLibDir: [],
+    readelfBin: null,
     outDir: null,
     configPath: null,
     manifestPath: null,
@@ -865,9 +1225,14 @@ export function parseCliArgs(argv) {
     ["--platform", "platform"],
     ["--ffi-dir", "ffiDir"],
     ["--crt-dir", "crtDir"],
+    ["--readelf", "readelfBin"],
     ["--out-dir", "outDir"],
     ["--config", "configPath"],
     ["--manifest", "manifestPath"],
+  ]);
+  const multiValueFlags = new Map([
+    ["--runtime-lib-dir", "runtimeLibDir"],
+    ["--swift-lib-dir", "runtimeLibDir"],
   ]);
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -894,7 +1259,8 @@ export function parseCliArgs(argv) {
     }
 
     const field = valueFlags.get(flag);
-    if (!field) {
+    const multiField = multiValueFlags.get(flag);
+    if (!field && !multiField) {
       throw makeError("UNKNOWN_FLAG", `Unknown argument: ${raw}`);
     }
 
@@ -909,20 +1275,26 @@ export function parseCliArgs(argv) {
     if (typeof value !== "string" || value.trim() === "") {
       throw makeError("EMPTY_FLAG_VALUE", `Flag ${flag} requires a non-empty value`);
     }
-    opts[field] = value;
+    if (multiField) {
+      opts[multiField].push(value);
+    } else {
+      opts[field] = value;
+    }
   }
 
   return opts;
 }
 
 const USAGE_TEXT = `Usage:
-  node app/scripts/stage-ffi-bundle.mjs --platform <linux|windows> --ffi-dir <dir> [--crt-dir <dir>] [--out-dir <dir>] [--manifest <file>] [--config <file>] [--json]
+  node app/scripts/stage-ffi-bundle.mjs --platform <linux|windows> --ffi-dir <dir> [--crt-dir <dir>] [--runtime-lib-dir <dir>] [--readelf <bin>] [--out-dir <dir>] [--manifest <file>] [--config <file>] [--json]
   node app/scripts/stage-ffi-bundle.mjs --check --platform <linux|windows> [--out-dir <dir>] [--manifest <file>] [--config <file>] [--json]
 
 Options:
   --platform <linux|windows>  Target packaging platform (reads tauri.<platform>.conf.json)
   --ffi-dir <dir>             Directory containing built DSCoreFFI library (.so / .dll)
   --crt-dir <dir>             Directory containing Windows VC++ CRT redistributable DLLs
+  --runtime-lib-dir <dir>     Linux only: directory containing Swift runtime .so deps (--swift-lib-dir alias; repeatable)
+  --readelf <bin>             Override readelf executable for Linux runtime dependency discovery (or env MDS_READELF_BIN)
   --out-dir <dir>             Override output directory (defaults to paths in Tauri config)
   --manifest <file>           Override manifest JSON path
   --config <file>             Override Tauri platform overlay config path
@@ -960,7 +1332,12 @@ export function runCli(argv, io = { stdout: (s) => process.stdout.write(s), stde
     return 2;
   }
 
-  const result = opts.check ? checkFfiBundle(opts) : stageFfiBundle(opts);
+  const result = opts.check
+    ? checkFfiBundle(opts)
+    : stageFfiBundle({
+        ...opts,
+        readelfBin: opts.readelfBin ?? (process.env.MDS_READELF_BIN || "readelf"),
+      });
 
   if (opts.json) {
     io.stdout(`${JSON.stringify(result, null, 2)}\n`);
