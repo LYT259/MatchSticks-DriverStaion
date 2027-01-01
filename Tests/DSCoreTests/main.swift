@@ -995,6 +995,7 @@ inIsolatedLane {
     runTest("roomV2RuntimeSessionReturnAndHostAbortNoEstop", roomV2RuntimeSessionReturnAndHostAbortNoEstopTests)
     runTest("roomV2RuntimeSessionHostLossClearsDisplayedReadyAndClocks", roomV2RuntimeSessionHostLossClearsDisplayedReadyAndClocksTests)
     runTest("roomV2RuntimeSessionLiveP7ExportAndValidate", roomV2RuntimeSessionLiveP7ExportAndValidateTests)
+    runAllRoomV2RuntimeSessionBLETests()
     // MSRM v2 显式门控接入 MatchRoomBridge（127.0.0.1:0 临时端口回环，零固定端口）
     runAllMatchRoomBridgeV2Tests()
 }

@@ -1,21 +1,25 @@
 import Foundation
 import DSCore
 
-// MARK: - ADR-0031 MSRM v2 显式门控运行时会话（P3 多路 + P4 安全适配 + P5 只读投影 + P7 可选证据导出）
+// MARK: - ADR-0031 MSRM v2 显式门控运行时会话（P3 多路 TCP + 实验性 BLE 桥 + P4 安全适配 + P5 只读投影 + P7 可选证据导出）
 //
 // 职责与边界：
 // 1. 仅导入 `Foundation` 与 `DSCore`；不接触 `MatchRoomBridge`（桌面 v1 生产路径保持零改动）、
-//    `CoreBridge`、`DSClient`、`ControlWord`、`RadioProbe` 或任何 UI/网络框架。
-// 2. 显式门控（`RoomV2RuntimeGate`）：默认 `.disabled`（fail-closed），绝不隐式激活任何套接字或会话；
-//    只有显式开启 `.experimentalLoopbackOrLAN` 时才允许建房、入房或建立连接。
+//    `CoreBridge`、`DSClient`、`ControlWord`、`RadioProbe` 或任何 UI/网络/系统蓝牙框架。
+// 2. 显式门控（`RoomV2RuntimeGate` 与 `MatchRoomMultilinkBluetoothGate`）：
+//    - 会话门控默认 `.disabled`（fail-closed），绝不隐式激活任何套接字或会话；
+//      只有显式开启 `.experimentalLoopbackOrLAN` 时才允许建房、入房或建立连接；
+//    - 实验性 BLE 链路桥额外要求 `MatchRoomMultilinkBluetoothGate.experimentalBridgeOptIn`（默认 `.productionDisabled`），
+//      适配器断电 / 撤权 / 断链仅摘除 BLE 路径，绝不伪造急停，也不中断健康 TCP 路径。
 // 3. 安全底线（不可妥协）：
 //    - Space 全场急停经 `MatchRoomSafetyAdapter` 先同步执行本机急停锁存与安全失能，
-//      释放全部安全锁后再经 P3 多路链路扇出；绝不提供或接受远程复位与远程强制使能；
+//      释放全部安全锁后再经 P3 多路链路（含 BLE 队首优先队列）扇出；绝不提供或接受远程复位与远程强制使能；
+//    - 持有活跃 `.bluetooth`（或 TCP）路径的已连通对端即使处于 `.unknown` 修订确认态，仍留在房主 Space 急停转发集合中（#688）；
 //    - Return（本机失能）与房主中止本局（host-abort）绝不升级为全场急停，绝不锁存急停或发送急停帧；
 //    - 房主失联或权威证据过期时，P5 投影按 #611 清除展示 Ready，只读不篡改底层状态；
 //    - 单调时钟（`clock`）与墙钟（`wallClockNow` / `updatedAtMs`）严格分域（#583），单调时间绝不写入 `updatedAtMs`。
-// 4. 锁纪律：`stateLock` 仅保护纯内存元数据，绝不在持有 `stateLock` 时调用 P3 适配器、TCP 传输、
-//    P4 安全适配层或 P7 磁盘导出，彻底杜绝与 P3 `deliveryLock` / P4 `actuationLock` 的锁序反转。
+// 4. 锁纪律：`stateLock` 为纯叶子锁，仅保护纯内存元数据，绝不在持有 `stateLock` 时调用 P3 适配器、TCP 传输、
+//    BLE 链路桥/连接、P4 安全适配层或 P7 磁盘导出，彻底杜绝与 P3 `deliveryLock` / BLE `lock` / P4 `actuationLock` 的锁序反转。
 
 /// MSRM v2 运行时会话的显式门控。
 /// 默认 `.disabled`（fail-closed），确保 v2 运行时不会在未显式选择的情况下激活。
@@ -95,6 +99,44 @@ public struct RoomV2MemberJoinInfo: Equatable, Sendable {
         self.roomCode = roomCode
         self.membershipID = membershipID
         self.initialPath = initialPath
+    }
+}
+
+/// 实验性 BLE 链路桥的显式门控配置（默认 fail-closed，绝不隐式激活任何蓝牙传输）。
+/// 仅用于软件契约与三链路（TCP 以太网 + TCP Wi-Fi + 实验性 BLE 桥）融合验证，
+/// 不宣称物理 Windows BLE（#552）或实体机器人台架已通过验证。
+public struct RoomV2BLEBridgeConfiguration: Sendable, Hashable {
+    /// 显式 BLE 桥接门控；默认 `.productionDisabled`（fail-closed），仅显式指定 `.experimentalBridgeOptIn` 时放行。
+    public var gate: MatchRoomMultilinkBluetoothGate
+    /// BLE 链路队列与超时护栏（原型暂定值，非真实硬件核定期限）。
+    public var limits: MatchRoomMultilinkBLEBridgeLimits
+    /// 房主端启用 BLE 桥时是否启动 RoomMeta v2 广播（默认 `false`）。
+    public var startAdvertising: Bool
+    /// 成员端接入 BLE 路径时是否启动扫描（默认 `false`）。
+    public var startScanning: Bool
+    /// 成员端接入 BLE 路径时是否自动调用 `connection.open()`（默认 `true`）。
+    public var autoOpen: Bool
+    /// 成员端连接的远端房主 BLE 对端标识（默认 `1`）。
+    public var peerID: MatchRoomBluetoothPeerID
+    /// 每次 `poll` 推进 BLE 桥冲刷时每个活跃对端的最大分片数（默认 `64`）。
+    public var maxFlushChunksPerPeer: Int
+
+    public init(
+        gate: MatchRoomMultilinkBluetoothGate = .productionDisabled,
+        limits: MatchRoomMultilinkBLEBridgeLimits = MatchRoomMultilinkBLEBridgeLimits(),
+        startAdvertising: Bool = false,
+        startScanning: Bool = false,
+        autoOpen: Bool = true,
+        peerID: MatchRoomBluetoothPeerID = MatchRoomBluetoothPeerID(rawValue: 1),
+        maxFlushChunksPerPeer: Int = 64
+    ) {
+        self.gate = gate
+        self.limits = limits
+        self.startAdvertising = startAdvertising
+        self.startScanning = startScanning
+        self.autoOpen = autoOpen
+        self.peerID = peerID
+        self.maxFlushChunksPerPeer = maxFlushChunksPerPeer
     }
 }
 
@@ -212,6 +254,37 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
         let instanceID: UInt64
     }
 
+    private struct HostBLEBridgeState {
+        let bridge: MatchRoomMultilinkBLEBridge
+        let ownedBySession: Bool
+        let maxFlushChunksPerPeer: Int
+        let previousOnEvent: ((MatchRoomMultilinkBLEBridgeEvent) -> Void)?
+    }
+
+    private struct HostBLEPeerRecord {
+        let connection: MatchRoomMultilinkBLEBridgeConnection
+        let generation: UInt64?
+        let instanceID: UInt64
+    }
+
+    private struct MemberBLEPathState {
+        let bridge: MatchRoomMultilinkBLEBridge
+        let connection: MatchRoomMultilinkBLEBridgeConnection
+        let peerID: MatchRoomBluetoothPeerID
+        let ownedBySession: Bool
+        let maxFlushChunksPerPeer: Int
+    }
+
+    private struct MemberBLEBridgeHook {
+        let bridge: MatchRoomMultilinkBLEBridge
+        let previousOnEvent: ((MatchRoomMultilinkBLEBridgeEvent) -> Void)?
+    }
+
+    private struct BLEPollTarget {
+        let bridge: MatchRoomMultilinkBLEBridge
+        let maxFlushChunksPerPeer: Int
+    }
+
     /// 保证并发 TCP 读线程采样 `engine.now()` 绝不领先于正在进入 `adapter.poll(at:)` 的时间戳，
     /// 彻底消除多核调度下微秒级时序竞态引发的误报 `heartbeatExpired`（`now < lastFreshPeerAt`），
     /// 同时严格保持单调不减。仅用于单调时钟域，绝不参与墙钟（#583）。
@@ -300,22 +373,28 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
     private var retiredMemberTCPConnections: [MatchRoomTCPMultilinkConnection] = []
     private var nextMemberInstanceByKind: [MatchRoomMultilinkPath.Kind: UInt64] = [:]
     private var nextHostInstanceByKind: [MatchRoomMultilinkPath.Kind: UInt64] = [:]
+    private var hostBLEBridgeState: HostBLEBridgeState?
+    private var hostBLEConnections: [MatchRoomBluetoothPeerID: HostBLEPeerRecord] = [:]
+    private var memberBLEPaths: [RoomV2MemberPathHandle: MemberBLEPathState] = [:]
+    private var memberBLEBridgeHooks: [ObjectIdentifier: MemberBLEBridgeHook] = [:]
 
     private var peerDirectory: [MatchRoomMemberID: RoomV2PeerIdentity] = [:]
     private var peerReports: [MatchRoomMemberID: RoomV2PeerReportInput] = [:]
     private var hostPeerAttachments: [MatchRoomMemberID: (membershipID: MatchRoomMultilinkProtocol.MembershipID, attachmentID: UInt64)] = [:]
     private var p7ExporterValue: RoomP7EvidenceExporter?
 
-    // P7 结构化变化去重状态（避免重复 poll 刷出重复的 station/ready/state/link/presence 事件）
+    // P7 结构化变化去重状态（避免重复 poll 刷出重复的 station/ready/state/link/presence/iface 事件）
     private var lastP7StateDigest: P7StateDigest?
     private var lastP7Stations: [MatchRoomMemberID: AllianceStation?] = [:]
     private var lastP7ReadyMembers: Set<MatchRoomMemberID> = []
     private var lastP7LinkStates: [P7LinkKey: MatchRoomMultilinkPath.State] = [:]
     private var lastP7Presence: [MatchRoomMemberID: MatchRoomMultilinkPresence] = [:]
+    private var lastP7BLEIfaceAvailable: Bool?
     private var pendingLatchIncidents: [MatchRoomEmergencyIncident?] = []
 
     private var safetyTraceCallback: (@Sendable (MatchRoomSafetyTraceEvent) -> Void)?
     private var multilinkEffectsCallback: (@Sendable ([MatchRoomMultilinkEffect]) -> Void)?
+    private var bleBridgeEventCallback: (@Sendable (MatchRoomMultilinkBLEBridgeEvent) -> Void)?
 
     public var onSafetyTrace: (@Sendable (MatchRoomSafetyTraceEvent) -> Void)? {
         get { withStateLock { safetyTraceCallback } }
@@ -325,6 +404,12 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
     public var onMultilinkEffects: (@Sendable ([MatchRoomMultilinkEffect]) -> Void)? {
         get { withStateLock { multilinkEffectsCallback } }
         set { withStateLock { multilinkEffectsCallback = newValue } }
+    }
+
+    /// 可选的实验性 BLE 链路桥事件回调（绝不在持 `stateLock` 时触发）。
+    public var onBLEBridgeEvent: (@Sendable (MatchRoomMultilinkBLEBridgeEvent) -> Void)? {
+        get { withStateLock { bleBridgeEventCallback } }
+        set { withStateLock { bleBridgeEventCallback = newValue } }
     }
 
     public init(
@@ -435,11 +520,23 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
         safetyAdapter.readOnlySafetySnapshot()
     }
 
+    /// 当前房主端挂载的实验性 BLE 链路桥（未启用或非房主角色时为 `nil`）。
+    public var hostBLEBridge: MatchRoomMultilinkBLEBridge? {
+        withStateLock { hostBLEBridgeState?.bridge }
+    }
+
+    /// 查询成员端指定 `.bluetooth` 路径句柄背后的实验性 BLE 链路桥。
+    public func memberBLEBridge(for handle: RoomV2MemberPathHandle) -> MatchRoomMultilinkBLEBridge? {
+        withStateLock { memberBLEPaths[handle]?.bridge }
+    }
+
     public var transportResourcesIdle: Bool {
-        let (transport, activeTCP, retiredTCP): (
+        let (transport, activeTCP, retiredTCP, hostBLE, memberBLEBridges): (
             MatchRoomVersionedHostTransport?,
             [MatchRoomTCPMultilinkConnection],
-            [MatchRoomTCPMultilinkConnection]
+            [MatchRoomTCPMultilinkConnection],
+            MatchRoomMultilinkBLEBridge?,
+            [MatchRoomMultilinkBLEBridge]
         ) = withStateLock {
             let t: MatchRoomVersionedHostTransport?
             if case .host(_, let hostTransport) = activeRuntime {
@@ -448,11 +545,14 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
                 t = nil
             }
             let active = memberConnections.values.compactMap { $0 as? MatchRoomTCPMultilinkConnection }
-            return (t, active, retiredMemberTCPConnections)
+            let bleBridges = Array(memberBLEPaths.values.map(\.bridge))
+            return (t, active, retiredMemberTCPConnections, hostBLEBridgeState?.bridge, bleBridges)
         }
         if let transport, !transport.resources.isIdle { return false }
         for conn in activeTCP where !conn.resources.isIdle { return false }
         for conn in retiredTCP where !conn.resources.isIdle { return false }
+        if let hostBLE, !hostBLE.isStopped { return false }
+        for bridge in memberBLEBridges where !bridge.isStopped { return false }
         return true
     }
 
@@ -764,17 +864,36 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
     /// 断开成员端单条指定链路（不停止整个会话，也不影响其余健康链路）。
     @discardableResult
     public func dropMemberPath(_ handle: RoomV2MemberPathHandle) -> Bool {
-        let removed: (any MatchRoomMultilinkLinkConnection)? = withStateLock {
+        let removed: (
+            connection: any MatchRoomMultilinkLinkConnection,
+            bleState: MemberBLEPathState?,
+            detachedHook: MemberBLEBridgeHook?
+        )? = withStateLock {
             guard let conn = memberConnections.removeValue(forKey: handle) else { return nil }
             if let tcp = conn as? MatchRoomTCPMultilinkConnection {
                 retiredMemberTCPConnections.append(tcp)
             }
+            let bleState = memberBLEPaths.removeValue(forKey: handle)
+            var detachedHook: MemberBLEBridgeHook?
+            if let bleState {
+                let bridgeID = ObjectIdentifier(bleState.bridge)
+                let stillReferenced = memberBLEPaths.values.contains { ObjectIdentifier($0.bridge) == bridgeID }
+                if !stillReferenced {
+                    detachedHook = memberBLEBridgeHooks.removeValue(forKey: bridgeID)
+                }
+            }
             let key = P7LinkKey(peer: MatchRoomMemberID.host.rawValue, kind: handle.kind, instanceID: handle.instanceID)
             lastP7LinkStates[key] = .down
-            return conn
+            return (conn, bleState, detachedHook)
         }
         guard let removed else { return false }
-        removed.close()
+        removed.connection.close()
+        if let detachedHook = removed.detachedHook {
+            detachedHook.bridge.onEvent = detachedHook.previousOnEvent
+        }
+        if let bleState = removed.bleState, bleState.ownedBySession {
+            bleState.bridge.stop()
+        }
         recordP7(.link(
             peer: Int(MatchRoomMemberID.host.rawValue),
             kind: RoomP7LinkKind(multilinkKind: handle.kind),
@@ -793,6 +912,244 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
         }
     }
 
+    // MARK: - 3b. 实验性 BLE 链路桥接入（房主端与成员端，三链路融合）
+
+    /// 房主端按显式门控启用实验性 BLE 链路桥（与 TCP 以太网 / Wi-Fi 监听并行运行，实现三链路融合）。
+    /// 默认 fail-closed：仅当会话门控为 `.experimentalLoopbackOrLAN`、`config.gate == .experimentalBridgeOptIn`
+    /// 且当前角色为 `.host` 时放行；在 `stop()` 时自动停止并释放。
+    @discardableResult
+    public func enableHostBLEBridge(
+        driver: any MatchRoomMultilinkBLELinkDriver,
+        config: RoomV2BLEBridgeConfiguration = RoomV2BLEBridgeConfiguration()
+    ) throws -> MatchRoomMultilinkBLEBridge {
+        try validateExperimentalBLEGate(config: config)
+        guard case .host = currentAdapter() else {
+            throw isActive ? RoomV2RuntimeError.wrongRole(expected: .host) : RoomV2RuntimeError.notActive
+        }
+        guard withStateLock({ hostBLEBridgeState == nil }) else {
+            throw RoomV2RuntimeError.alreadyActive
+        }
+        let bridge = try mapBLEBridgeError {
+            try MatchRoomMultilinkBLEBridge(
+                driver: driver,
+                limits: config.limits,
+                gate: config.gate,
+                clock: adapterClock
+            )
+        }
+        do {
+            try installHostBLEBridge(
+                bridge,
+                startAdvertising: config.startAdvertising,
+                maxFlushChunksPerPeer: config.maxFlushChunksPerPeer,
+                ownedBySession: true
+            )
+        } catch {
+            bridge.stop()
+            throw error
+        }
+        return bridge
+    }
+
+    /// 房主端挂接外部已构造的显式门控 `MatchRoomMultilinkBLEBridge`（与 TCP 监听并行运行；`stop()` 时统一停止）。
+    public func attachHostBLEBridge(
+        _ bridge: MatchRoomMultilinkBLEBridge,
+        startAdvertising: Bool = false,
+        maxFlushChunksPerPeer: Int = 64
+    ) throws {
+        guard gate == .experimentalLoopbackOrLAN else {
+            throw RoomV2RuntimeError.gateDisabled
+        }
+        guard bridge.gate.permitsExperimentalBridge else {
+            throw RoomV2RuntimeError.gateDisabled
+        }
+        guard maxFlushChunksPerPeer > 0 else {
+            throw RoomV2RuntimeError.invalidConfiguration("maxFlushChunksPerPeer must be > 0")
+        }
+        guard case .host = currentAdapter() else {
+            throw isActive ? RoomV2RuntimeError.wrongRole(expected: .host) : RoomV2RuntimeError.notActive
+        }
+        guard !bridge.isStopped else {
+            throw RoomV2RuntimeError.transportFailed("bleBridgeStopped")
+        }
+        guard bridge.adapterState == .poweredOn, bridge.driver.adapterState == .poweredOn else {
+            throw RoomV2RuntimeError.transportFailed("bleAdapterUnavailable")
+        }
+        try installHostBLEBridge(
+            bridge,
+            startAdvertising: startAdvertising,
+            maxFlushChunksPerPeer: maxFlushChunksPerPeer,
+            ownedBySession: false
+        )
+    }
+
+    /// 房主端为指定 BLE 对端预先派发并挂接 `.bluetooth` 链路端点（支持先 attach 后 `onPeerConnected`，
+    /// 也支持在对端已连接后显式绑定；动态入站对端也会在 `onPeerConnected` 时自动挂接）。
+    @discardableResult
+    public func attachHostBLEPeer(
+        _ peerID: MatchRoomBluetoothPeerID,
+        instanceID: UInt64? = nil,
+        at now: TimeInterval? = nil
+    ) throws -> MatchRoomMultilinkBLEBridgeConnection {
+        guard gate == .experimentalLoopbackOrLAN else {
+            throw RoomV2RuntimeError.gateDisabled
+        }
+        if let instanceID, instanceID == 0 {
+            throw RoomV2RuntimeError.invalidConfiguration("instanceID must be > 0")
+        }
+        let lookup: (host: MatchRoomMultilinkHostAdapter, bridge: MatchRoomMultilinkBLEBridge)? = withStateLock {
+            guard case .host(let hostAdapter, _) = activeRuntime else { return nil }
+            guard let bridge = hostBLEBridgeState?.bridge else { return nil }
+            return (hostAdapter, bridge)
+        }
+        guard let lookup else {
+            switch currentAdapter() {
+            case .host:
+                throw RoomV2RuntimeError.transportFailed("hostBLEBridgeNotEnabled")
+            case .member:
+                throw RoomV2RuntimeError.wrongRole(expected: .host)
+            case .idle, .starting:
+                throw RoomV2RuntimeError.notActive
+            }
+        }
+
+        let conn = try mapBLEBridgeError {
+            try lookup.bridge.makeConnection(for: peerID)
+        }
+        let boundGen = conn.generation
+
+        let resolvedInstance: UInt64? = withStateLock {
+            guard case .host = activeRuntime, hostBLEBridgeState?.bridge === lookup.bridge else {
+                return nil
+            }
+            let inst: UInt64
+            if let explicit = instanceID {
+                inst = explicit
+                let currentMax = nextHostInstanceByKind[.bluetooth] ?? 0
+                if explicit > currentMax {
+                    nextHostInstanceByKind[.bluetooth] = explicit
+                }
+            } else {
+                inst = allocateHostInstanceIDLocked(for: .bluetooth)
+            }
+            hostBLEConnections[peerID] = HostBLEPeerRecord(
+                connection: conn,
+                generation: boundGen,
+                instanceID: inst
+            )
+            return inst
+        }
+        guard let resolvedInstance else {
+            conn.close()
+            throw RoomV2RuntimeError.notActive
+        }
+
+        lookup.host.attach(conn, kind: .bluetooth, instanceID: resolvedInstance, at: now ?? adapterClock.now())
+        return conn
+    }
+
+    /// 房主端停用实验性 BLE 桥（仅停止 BLE 广播与 BLE 路径，绝不影响仍在运行的 TCP 路径与本机急停锁存）。
+    public func disableHostBLEBridge() {
+        let detached: (state: HostBLEBridgeState?, emitIfaceDown: Bool) = withStateLock {
+            let previous = hostBLEBridgeState
+            hostBLEBridgeState = nil
+            hostBLEConnections.removeAll()
+            let emitDown = (previous != nil) && (lastP7BLEIfaceAvailable == true)
+            if emitDown {
+                lastP7BLEIfaceAvailable = false
+            }
+            return (previous, emitDown)
+        }
+        if let previous = detached.state {
+            previous.bridge.onEvent = previous.previousOnEvent
+            previous.bridge.stop()
+        }
+        if detached.emitIfaceDown {
+            recordP7(.iface(kind: .bluetooth, available: false))
+        }
+        if case .host(let hostAdapter, _) = currentAdapter() {
+            syncP7FromSnapshot(hostAdapter.projectionSnapshot())
+        }
+    }
+
+    /// 成员端通过 `MatchRoomMultilinkBLELinkDriver` 新增一条显式门控的实验性 BLE 路径
+    /// （可与已有 TCP 以太网 / Wi-Fi 路径并联实现三链路融合，也可在 `endpoint == nil` 时作为唯一链路入房）。
+    @discardableResult
+    public func connectMemberBLEPath(
+        driver: any MatchRoomMultilinkBLELinkDriver,
+        config: RoomV2BLEBridgeConfiguration = RoomV2BLEBridgeConfiguration()
+    ) throws -> RoomV2MemberPathHandle {
+        try validateExperimentalBLEGate(config: config)
+        guard case .member = currentAdapter() else {
+            throw isActive ? RoomV2RuntimeError.wrongRole(expected: .member) : RoomV2RuntimeError.notActive
+        }
+        let bridge = try mapBLEBridgeError {
+            try MatchRoomMultilinkBLEBridge(
+                driver: driver,
+                limits: config.limits,
+                gate: config.gate,
+                clock: adapterClock
+            )
+        }
+        do {
+            return try installMemberBLEPath(
+                bridge: bridge,
+                peerID: config.peerID,
+                autoOpen: config.autoOpen,
+                startScanning: config.startScanning,
+                maxFlushChunksPerPeer: config.maxFlushChunksPerPeer,
+                ownedBySession: true
+            )
+        } catch {
+            bridge.stop()
+            throw error
+        }
+    }
+
+    /// 成员端挂接外部已构造的显式门控 `MatchRoomMultilinkBLEBridge` 作为 `.bluetooth` 多路路径。
+    @discardableResult
+    public func connectMemberBLEPath(
+        bridge: MatchRoomMultilinkBLEBridge,
+        peerID: MatchRoomBluetoothPeerID = MatchRoomBluetoothPeerID(rawValue: 1),
+        autoOpen: Bool = true,
+        startScanning: Bool = false,
+        maxFlushChunksPerPeer: Int = 64
+    ) throws -> RoomV2MemberPathHandle {
+        guard gate == .experimentalLoopbackOrLAN else {
+            throw RoomV2RuntimeError.gateDisabled
+        }
+        guard bridge.gate.permitsExperimentalBridge else {
+            throw RoomV2RuntimeError.gateDisabled
+        }
+        guard maxFlushChunksPerPeer > 0 else {
+            throw RoomV2RuntimeError.invalidConfiguration("maxFlushChunksPerPeer must be > 0")
+        }
+        guard case .member = currentAdapter() else {
+            throw isActive ? RoomV2RuntimeError.wrongRole(expected: .member) : RoomV2RuntimeError.notActive
+        }
+        guard !bridge.isStopped else {
+            throw RoomV2RuntimeError.transportFailed("bleBridgeStopped")
+        }
+        guard bridge.adapterState == .poweredOn, bridge.driver.adapterState == .poweredOn else {
+            throw RoomV2RuntimeError.transportFailed("bleAdapterUnavailable")
+        }
+        return try installMemberBLEPath(
+            bridge: bridge,
+            peerID: peerID,
+            autoOpen: autoOpen,
+            startScanning: startScanning,
+            maxFlushChunksPerPeer: maxFlushChunksPerPeer,
+            ownedBySession: false
+        )
+    }
+
+    /// 断开成员端单条 `.bluetooth` BLE 路径（不影响其余健康 TCP 路径，不伪造急停）。
+    @discardableResult
+    public func dropMemberBLEPath(_ handle: RoomV2MemberPathHandle) -> Bool {
+        guard handle.kind == .bluetooth else { return false }
+        return dropMemberPath(handle)
+    }
+
     // MARK: - 4. 周期推进、站位、Ready 与局次控制
 
     /// 推进多路适配器心跳与超时状态机，并同步 P7 状态增量。
@@ -804,6 +1161,14 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
         let timestamp = adapterClock.beginPoll(explicitNow: now)
         defer { adapterClock.endPoll() }
         guard timestamp.isFinite else { return }
+
+        // 先推进所有活跃实验性 BLE 桥的适配器状态检测、半帧重组/滞留/握手超时与待续传分片；
+        // 绝不持有 stateLock，且不受 P3 心跳节流间隔阻碍。
+        let bleTargets = snapshotBLEPollTargets()
+        for target in bleTargets {
+            target.bridge.step(at: timestamp)
+        }
+
         let shouldPollAdapter: Bool = withStateLock {
             guard !force, let last = lastAdapterPollAt else {
                 lastAdapterPollAt = timestamp
@@ -815,16 +1180,32 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
             }
             return false
         }
-        guard shouldPollAdapter else { return }
-        switch currentAdapter() {
-        case .host(let host, _):
-            host.poll(at: timestamp)
-            syncP7FromSnapshot(host.projectionSnapshot())
-        case .member(let member):
-            member.poll(at: timestamp)
-            syncP7FromSnapshot(member.projectionSnapshot())
-        case .idle, .starting:
-            break
+
+        if shouldPollAdapter {
+            switch currentAdapter() {
+            case .host(let host, _):
+                host.poll(at: timestamp)
+            case .member(let member):
+                member.poll(at: timestamp)
+            case .idle, .starting:
+                break
+            }
+        }
+
+        let postTargets = shouldPollAdapter ? snapshotBLEPollTargets() : bleTargets
+        for target in postTargets {
+            _ = target.bridge.flushRound(at: timestamp, maxChunksPerPeer: target.maxFlushChunksPerPeer)
+        }
+
+        if shouldPollAdapter || !bleTargets.isEmpty || !postTargets.isEmpty {
+            switch currentAdapter() {
+            case .host(let host, _):
+                syncP7FromSnapshot(host.projectionSnapshot())
+            case .member(let member):
+                syncP7FromSnapshot(member.projectionSnapshot())
+            case .idle, .starting:
+                break
+            }
         }
     }
 
@@ -1173,7 +1554,11 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
         let detached: (
             runtime: ActiveRuntime,
             connections: [any MatchRoomMultilinkLinkConnection],
-            retiredTCP: [MatchRoomTCPMultilinkConnection]
+            retiredTCP: [MatchRoomTCPMultilinkConnection],
+            hostBLE: HostBLEBridgeState?,
+            memberBLEStates: [MemberBLEPathState],
+            memberBLEHooks: [MemberBLEBridgeHook],
+            emitBLEIfaceDown: Bool
         ) = withStateLock {
             let previous = activeRuntime
             activeRuntime = .idle
@@ -1181,6 +1566,14 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
             memberConnections.removeAll()
             let retired = retiredMemberTCPConnections
             retiredMemberTCPConnections.removeAll()
+            let previousHostBLE = hostBLEBridgeState
+            hostBLEBridgeState = nil
+            hostBLEConnections.removeAll()
+            let previousMemberBLE = Array(memberBLEPaths.values)
+            memberBLEPaths.removeAll()
+            let previousMemberHooks = Array(memberBLEBridgeHooks.values)
+            memberBLEBridgeHooks.removeAll()
+            let emitBLEDown = (lastP7BLEIfaceAvailable == true)
             localDisplayNameValue = nil
             localMembershipIDValue = nil
             knownHostMembershipID = nil
@@ -1191,10 +1584,18 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
             nextHostInstanceByKind.removeAll()
             hostPeerAttachments.removeAll()
             resetP7TrackersLocked()
-            return (previous, conns, retired)
+            return (previous, conns, retired, previousHostBLE, previousMemberBLE, previousMemberHooks, emitBLEDown)
         }
 
         safetyAdapter.setTransportPort(nil)
+
+        // 先解除 BLE 桥事件钩子，避免停机清理回调重入已关闭会话。
+        if let hostBLE = detached.hostBLE {
+            hostBLE.bridge.onEvent = hostBLE.previousOnEvent
+        }
+        for hook in detached.memberBLEHooks {
+            hook.bridge.onEvent = hook.previousOnEvent
+        }
 
         switch detached.runtime {
         case .host(let host, let transport):
@@ -1208,6 +1609,10 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
             break
         }
 
+        if let hostBLE = detached.hostBLE {
+            hostBLE.bridge.stop()
+        }
+
         for conn in detached.connections {
             if let tcp = conn as? MatchRoomTCPMultilinkConnection {
                 tcp.stopAndWait()
@@ -1219,8 +1624,19 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
             tcp.stopAndWait()
         }
 
+        var stoppedBLEIDs = Set<ObjectIdentifier>()
+        for entry in detached.memberBLEStates {
+            let id = ObjectIdentifier(entry.bridge)
+            if stoppedBLEIDs.insert(id).inserted {
+                entry.bridge.stop()
+            }
+        }
+
         safetyAdapter.destroyRoomSession()
 
+        if detached.emitBLEIfaceDown {
+            recordP7(.iface(kind: .bluetooth, available: false))
+        }
         switch detached.runtime {
         case .host, .member:
             recordP7(.room(state: .outside, role: .none, memberID: 0, attachmentID: 0))
@@ -1292,7 +1708,9 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
             let deliveredMembership = peerSnap?.membershipID ?? incident.originMembershipID
             let attachmentID = peerSnap?.attachmentID ?? 1
             let linkKind = snapshot.pathSnapshots[incident.originMemberID]?
-                .first(where: { $0.state == .available })?.link.kind ?? .ethernet
+                .first(where: { $0.state == .available })?.link.kind
+                ?? snapshot.pathSnapshots[incident.originMemberID]?.first?.link.kind
+                ?? .ethernet
 
             let result = safetyAdapter.receiveMSRMv2EmergencyIncident(
                 incident,
@@ -1420,7 +1838,9 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
             guard let hostMembershipID = snapshot.peerSnapshots[.host]?.membershipID
                     ?? withStateLock({ knownHostMembershipID }) else { continue }
             let linkKind = snapshot.pathSnapshots[.host]?
-                .first(where: { $0.state == .available })?.link.kind ?? .ethernet
+                .first(where: { $0.state == .available })?.link.kind
+                ?? snapshot.pathSnapshots[.host]?.first?.link.kind
+                ?? .ethernet
 
             let result = safetyAdapter.receiveMSRMv2EmergencyIncident(
                 incident,
@@ -1687,6 +2107,7 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
         let peerID = message.key.senderID
         let linkKind = snapshot.pathSnapshots[peerID]?
             .first(where: { $0.state == .available })?.link.kind
+            ?? snapshot.pathSnapshots[peerID]?.first?.link.kind
         recordP7(.msg(.heartbeatRx(
             link: linkKind.map { RoomP7LinkKind(multilinkKind: $0) },
             dup: false,
@@ -1917,18 +2338,26 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
 
     private func allocateMemberInstanceID(for kind: MatchRoomMultilinkPath.Kind) -> UInt64 {
         withStateLock {
-            let next = (nextMemberInstanceByKind[kind] ?? 0) + 1
-            nextMemberInstanceByKind[kind] = next
-            return next
+            allocateMemberInstanceIDLocked(for: kind)
         }
+    }
+
+    private func allocateMemberInstanceIDLocked(for kind: MatchRoomMultilinkPath.Kind) -> UInt64 {
+        let next = (nextMemberInstanceByKind[kind] ?? 0) + 1
+        nextMemberInstanceByKind[kind] = next
+        return next
     }
 
     private func allocateHostInstanceID(for kind: MatchRoomMultilinkPath.Kind) -> UInt64 {
         withStateLock {
-            let next = (nextHostInstanceByKind[kind] ?? 0) + 1
-            nextHostInstanceByKind[kind] = next
-            return next
+            allocateHostInstanceIDLocked(for: kind)
         }
+    }
+
+    private func allocateHostInstanceIDLocked(for kind: MatchRoomMultilinkPath.Kind) -> UInt64 {
+        let next = (nextHostInstanceByKind[kind] ?? 0) + 1
+        nextHostInstanceByKind[kind] = next
+        return next
     }
 
     private func resetP7TrackersLocked() {
@@ -1937,6 +2366,380 @@ public final class RoomV2RuntimeSession: @unchecked Sendable {
         lastP7ReadyMembers.removeAll()
         lastP7LinkStates.removeAll()
         lastP7Presence.removeAll()
+        lastP7BLEIfaceAvailable = nil
         pendingLatchIncidents.removeAll()
+    }
+
+    // MARK: - 私有：实验性 BLE 桥接装配、事件消费与轮询目标快照（严格无锁反转）
+
+    private func validateExperimentalBLEGate(config: RoomV2BLEBridgeConfiguration) throws {
+        guard gate == .experimentalLoopbackOrLAN else {
+            throw RoomV2RuntimeError.gateDisabled
+        }
+        guard config.gate.permitsExperimentalBridge else {
+            throw RoomV2RuntimeError.gateDisabled
+        }
+        guard config.limits.isValid else {
+            throw RoomV2RuntimeError.invalidConfiguration("invalid BLE bridge limits")
+        }
+        guard config.maxFlushChunksPerPeer > 0 else {
+            throw RoomV2RuntimeError.invalidConfiguration("maxFlushChunksPerPeer must be > 0")
+        }
+    }
+
+    private func mapBLEBridgeError<T>(_ body: () throws -> T) throws -> T {
+        do {
+            return try body()
+        } catch let error as MatchRoomMultilinkBLEBridgeError {
+            switch error {
+            case .productionGateClosed:
+                throw RoomV2RuntimeError.gateDisabled
+            case .invalidLimits:
+                throw RoomV2RuntimeError.invalidConfiguration("invalid BLE bridge limits")
+            default:
+                throw RoomV2RuntimeError.transportFailed("\(error)")
+            }
+        } catch let error as RoomV2RuntimeError {
+            throw error
+        } catch {
+            throw RoomV2RuntimeError.transportFailed("\(error)")
+        }
+    }
+
+    private func installHostBLEBridge(
+        _ bridge: MatchRoomMultilinkBLEBridge,
+        startAdvertising: Bool,
+        maxFlushChunksPerPeer: Int,
+        ownedBySession: Bool
+    ) throws {
+        let previousOnEvent = bridge.onEvent
+        let installed: (host: MatchRoomMultilinkHostAdapter, displayName: String?) = try withStateLock {
+            guard case .host(let hostAdapter, _) = activeRuntime else {
+                let activeNow: Bool
+                switch activeRuntime {
+                case .host, .member: activeNow = true
+                case .idle, .starting: activeNow = false
+                }
+                throw activeNow ? RoomV2RuntimeError.wrongRole(expected: .host) : RoomV2RuntimeError.notActive
+            }
+            guard hostBLEBridgeState == nil else {
+                throw RoomV2RuntimeError.alreadyActive
+            }
+            hostBLEBridgeState = HostBLEBridgeState(
+                bridge: bridge,
+                ownedBySession: ownedBySession,
+                maxFlushChunksPerPeer: maxFlushChunksPerPeer,
+                previousOnEvent: previousOnEvent
+            )
+            return (hostAdapter, localDisplayNameValue)
+        }
+
+        bridge.onEvent = { [weak self, weak bridge] event in
+            self?.handleHostBLEBridgeEvent(bridge: bridge, event: event, previous: previousOnEvent)
+        }
+
+        if startAdvertising {
+            let started = bridge.startAdvertising(
+                roomCode: installed.host.roomCode,
+                displayName: installed.displayName ?? "Host"
+            )
+            if !started {
+                withStateLock {
+                    if hostBLEBridgeState?.bridge === bridge {
+                        hostBLEBridgeState = nil
+                        hostBLEConnections.removeAll()
+                    }
+                }
+                bridge.onEvent = previousOnEvent
+                throw RoomV2RuntimeError.transportFailed("bleAdvertisingFailed")
+            }
+        }
+
+        recordP7BLEIfaceIfChanged(available: true)
+
+        // 若桥接器在挂接前已有活跃对端，立即为每个活跃对端派发并挂接 P3 `.bluetooth` 端点。
+        for peerID in bridge.activePeerIDs {
+            ensureHostBLEPeerAttached(
+                peerID: peerID,
+                expectedGeneration: bridge.peerGeneration(peerID),
+                bridge: bridge
+            )
+        }
+    }
+
+    private func installMemberBLEPath(
+        bridge: MatchRoomMultilinkBLEBridge,
+        peerID: MatchRoomBluetoothPeerID,
+        autoOpen: Bool,
+        startScanning: Bool,
+        maxFlushChunksPerPeer: Int,
+        ownedBySession: Bool
+    ) throws -> RoomV2MemberPathHandle {
+        guard case .member(let memberAdapter) = currentAdapter() else {
+            throw isActive ? RoomV2RuntimeError.wrongRole(expected: .member) : RoomV2RuntimeError.notActive
+        }
+
+        if startScanning {
+            guard bridge.startScanning(roomCode: memberAdapter.roomCode) else {
+                throw RoomV2RuntimeError.transportFailed("bleScanningFailed")
+            }
+        }
+
+        let conn: MatchRoomMultilinkBLEBridgeConnection
+        do {
+            conn = try mapBLEBridgeError {
+                try bridge.makeConnection(for: peerID)
+            }
+        } catch {
+            if startScanning && !ownedBySession {
+                bridge.stopScanning()
+            }
+            throw error
+        }
+
+        let bridgeID = ObjectIdentifier(bridge)
+        let needsHookCheck = withStateLock { memberBLEBridgeHooks[bridgeID] == nil }
+        let capturedPreviousOnEvent: ((MatchRoomMultilinkBLEBridgeEvent) -> Void)? = needsHookCheck ? bridge.onEvent : nil
+
+        let installed: (
+            member: MatchRoomMultilinkMemberAdapter,
+            handle: RoomV2MemberPathHandle,
+            shouldInstallHook: Bool
+        )? = withStateLock {
+            guard case .member(let currentMember) = activeRuntime else { return nil }
+            let instanceID = allocateMemberInstanceIDLocked(for: .bluetooth)
+            let handle = RoomV2MemberPathHandle(kind: .bluetooth, instanceID: instanceID)
+            memberConnections[handle] = conn
+            memberBLEPaths[handle] = MemberBLEPathState(
+                bridge: bridge,
+                connection: conn,
+                peerID: peerID,
+                ownedBySession: ownedBySession,
+                maxFlushChunksPerPeer: maxFlushChunksPerPeer
+            )
+            let shouldInstall: Bool
+            if memberBLEBridgeHooks[bridgeID] == nil {
+                memberBLEBridgeHooks[bridgeID] = MemberBLEBridgeHook(
+                    bridge: bridge,
+                    previousOnEvent: capturedPreviousOnEvent
+                )
+                shouldInstall = true
+            } else {
+                shouldInstall = false
+            }
+            return (currentMember, handle, shouldInstall)
+        }
+
+        guard let installed else {
+            conn.close()
+            if startScanning && !ownedBySession {
+                bridge.stopScanning()
+            }
+            throw RoomV2RuntimeError.notActive
+        }
+
+        if installed.shouldInstallHook {
+            bridge.onEvent = { [weak self, weak bridge] event in
+                self?.handleMemberBLEBridgeEvent(bridge: bridge, event: event, previous: capturedPreviousOnEvent)
+            }
+        }
+
+        recordP7BLEIfaceIfChanged(available: true)
+        recordP7(.link(
+            peer: Int(MatchRoomMemberID.host.rawValue),
+            kind: .bluetooth,
+            inst: Int(clamping: installed.handle.instanceID),
+            state: .connecting,
+            reason: "bleDial"
+        ))
+
+        installed.member.attach(conn, kind: .bluetooth, instanceID: installed.handle.instanceID, at: adapterClock.now())
+
+        if autoOpen {
+            let opened = conn.open()
+            if !opened {
+                let detachedHook: MemberBLEBridgeHook? = withStateLock {
+                    _ = memberConnections.removeValue(forKey: installed.handle)
+                    _ = memberBLEPaths.removeValue(forKey: installed.handle)
+                    let stillReferenced = memberBLEPaths.values.contains { ObjectIdentifier($0.bridge) == bridgeID }
+                    let key = P7LinkKey(
+                        peer: MatchRoomMemberID.host.rawValue,
+                        kind: .bluetooth,
+                        instanceID: installed.handle.instanceID
+                    )
+                    lastP7LinkStates[key] = .down
+                    return stillReferenced ? nil : memberBLEBridgeHooks.removeValue(forKey: bridgeID)
+                }
+                if let detachedHook {
+                    detachedHook.bridge.onEvent = detachedHook.previousOnEvent
+                }
+                if startScanning && !ownedBySession {
+                    bridge.stopScanning()
+                }
+                recordP7(.link(
+                    peer: Int(MatchRoomMemberID.host.rawValue),
+                    kind: .bluetooth,
+                    inst: Int(clamping: installed.handle.instanceID),
+                    state: .down,
+                    reason: "bleOpenFailed"
+                ))
+                throw RoomV2RuntimeError.transportFailed("bleOpenFailed")
+            }
+        }
+
+        return installed.handle
+    }
+
+    private func ensureHostBLEPeerAttached(
+        peerID: MatchRoomBluetoothPeerID,
+        expectedGeneration: UInt64?,
+        bridge: MatchRoomMultilinkBLEBridge
+    ) {
+        let preCheck: (host: MatchRoomMultilinkHostAdapter, existing: MatchRoomMultilinkBLEBridgeConnection?)? = withStateLock {
+            guard case .host(let hostAdapter, _) = activeRuntime,
+                  hostBLEBridgeState?.bridge === bridge else {
+                return nil
+            }
+            return (hostAdapter, hostBLEConnections[peerID]?.connection)
+        }
+        guard let preCheck else { return }
+
+        // 绝不在持 stateLock 时访问 conn.generation / conn.isConnected（后者会获取 bridge.lock）。
+        if let existing = preCheck.existing,
+           existing.isConnected,
+           let expectedGeneration,
+           existing.generation == expectedGeneration {
+            return
+        }
+
+        guard let conn = try? bridge.makeConnection(for: peerID) else { return }
+        guard let boundGen = conn.generation, conn.isConnected else {
+            conn.close()
+            return
+        }
+
+        let attachSpec: (host: MatchRoomMultilinkHostAdapter, instanceID: UInt64)? = withStateLock {
+            guard case .host(let hostAdapter, _) = activeRuntime,
+                  hostBLEBridgeState?.bridge === bridge else {
+                return nil
+            }
+            if let existing = hostBLEConnections[peerID], existing.generation == boundGen {
+                return nil
+            }
+            let inst = allocateHostInstanceIDLocked(for: .bluetooth)
+            hostBLEConnections[peerID] = HostBLEPeerRecord(
+                connection: conn,
+                generation: boundGen,
+                instanceID: inst
+            )
+            return (hostAdapter, inst)
+        }
+        guard let attachSpec else {
+            conn.close()
+            return
+        }
+
+        attachSpec.host.attach(conn, kind: .bluetooth, instanceID: attachSpec.instanceID, at: adapterClock.now())
+    }
+
+    private func handleHostBLEBridgeEvent(
+        bridge: MatchRoomMultilinkBLEBridge?,
+        event: MatchRoomMultilinkBLEBridgeEvent,
+        previous: ((MatchRoomMultilinkBLEBridgeEvent) -> Void)?
+    ) {
+        if let bridge {
+            switch event {
+            case .peerConnected(let peerID, let generation, _):
+                ensureHostBLEPeerAttached(peerID: peerID, expectedGeneration: generation, bridge: bridge)
+            case .peerDropped(let peerID, let generation, let reason):
+                let existing = withStateLock { hostBLEConnections[peerID]?.connection }
+                if let existing {
+                    let existingGen = existing.generation
+                    if existingGen == nil || existingGen == generation {
+                        withStateLock {
+                            if hostBLEConnections[peerID]?.connection === existing {
+                                hostBLEConnections.removeValue(forKey: peerID)
+                            }
+                        }
+                    }
+                }
+                recordP7BLEBadFrameIfNeeded(reason: reason)
+            case .adapterStateChanged(let state):
+                recordP7BLEIfaceIfChanged(available: state == .poweredOn)
+            default:
+                break
+            }
+        }
+        previous?(event)
+        withStateLock({ bleBridgeEventCallback })?(event)
+    }
+
+    private func handleMemberBLEBridgeEvent(
+        bridge: MatchRoomMultilinkBLEBridge?,
+        event: MatchRoomMultilinkBLEBridgeEvent,
+        previous: ((MatchRoomMultilinkBLEBridgeEvent) -> Void)?
+    ) {
+        if bridge != nil {
+            switch event {
+            case .peerDropped(_, _, let reason):
+                recordP7BLEBadFrameIfNeeded(reason: reason)
+            case .adapterStateChanged(let state):
+                recordP7BLEIfaceIfChanged(available: state == .poweredOn)
+            default:
+                break
+            }
+        }
+        previous?(event)
+        withStateLock({ bleBridgeEventCallback })?(event)
+    }
+
+    private func snapshotBLEPollTargets() -> [BLEPollTarget] {
+        withStateLock {
+            var seen = Set<ObjectIdentifier>()
+            var result: [BLEPollTarget] = []
+            if let hostBLE = hostBLEBridgeState {
+                let id = ObjectIdentifier(hostBLE.bridge)
+                if seen.insert(id).inserted {
+                    result.append(BLEPollTarget(
+                        bridge: hostBLE.bridge,
+                        maxFlushChunksPerPeer: hostBLE.maxFlushChunksPerPeer
+                    ))
+                }
+            }
+            for entry in memberBLEPaths.values {
+                let id = ObjectIdentifier(entry.bridge)
+                if seen.insert(id).inserted {
+                    result.append(BLEPollTarget(
+                        bridge: entry.bridge,
+                        maxFlushChunksPerPeer: entry.maxFlushChunksPerPeer
+                    ))
+                }
+            }
+            return result
+        }
+    }
+
+    private func recordP7BLEIfaceIfChanged(available: Bool) {
+        let shouldEmit: Bool = withStateLock {
+            guard p7ExporterValue != nil else { return false }
+            if lastP7BLEIfaceAvailable == available { return false }
+            lastP7BLEIfaceAvailable = available
+            return true
+        }
+        guard shouldEmit else { return }
+        recordP7(.iface(kind: .bluetooth, available: available))
+    }
+
+    private func recordP7BLEBadFrameIfNeeded(reason: MatchRoomMultilinkBLEPeerDropReason) {
+        switch reason {
+        case .sarError, .decodeError, .protocolConflict:
+            recordP7(.badFrame(
+                link: "bluetooth",
+                action: .rejected,
+                detail: Self.sanitizeP7Reason(reason.description, fallback: "bleBadFrame")
+            ))
+        default:
+            break
+        }
     }
 }
